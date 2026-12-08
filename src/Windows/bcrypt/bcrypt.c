@@ -56,6 +56,8 @@ __declspec(dllimport) NTSTATUS NTAPI NtTcosCrypto(ULONG64 *arguments);
 #define OP_GCM 5
 #define OP_EC 6
 #define OP_RSA 7
+#define OP_RSA_KEY 8
+#define OP_DES 9
 #define K_MD5 0
 #define K_SHA1 1
 #define K_SHA256 2
@@ -63,7 +65,7 @@ __declspec(dllimport) NTSTATUS NTAPI NtTcosCrypto(ULONG64 *arguments);
 #define K_SHA512 4
 #define K_MD4 6
 
-enum { A_MD4 = 1, A_MD5, A_SHA1, A_SHA256, A_SHA384, A_SHA512, A_AES, A_RC4, A_RNG, A_ECDSA, A_ECDH, A_RSA, A_PBKDF2, A_HKDF };
+enum { A_MD4 = 1, A_MD5, A_SHA1, A_SHA256, A_SHA384, A_SHA512, A_AES, A_RC4, A_RNG, A_ECDSA, A_ECDH, A_RSA, A_PBKDF2, A_HKDF, A_DES, A_3DES, A_3DES_112, A_LAST = A_3DES_112 };
 enum { M_ECB = 0, M_CBC = 1, M_CFB = 2, M_GCM = 4 };
 
 #define MAGIC_ALG 0x41474342u      /* 'BCGA' */
@@ -76,7 +78,7 @@ typedef struct Alg {
   int id;
   int curve;            /* ECDSA/ECDH: 0 P-256, 1 P-384 */
   int mode;
-  DWORD message_block;  /* CFB: bytes of feedback (1 or 16) */
+  DWORD message_block;  /* CFB: bytes of feedback (1, or the block: 16 for AES, 8 for the DES family) */
   BOOL hmac;
   BOOL pseudo;
 } Alg;
@@ -107,10 +109,12 @@ typedef struct Key {
   BYTE priv[48];
   BOOL has_priv, finalized;
   BYTE pub[97];
-  BYTE modulus[512];
-  DWORD modulus_size;
-  BYTE exponent[8];
-  DWORD exponent_size;
+  BYTE *rsa;            /* RSA: the key as a BCRYPT_RSAKEY_BLOB (RSA1 public, RSA3 full private; heap) */
+  DWORD rsa_size;
+  const BYTE *modulus, *exponent;   /* (into rsa) */
+  DWORD modulus_size, exponent_size;
+  DWORD rsa_bits;       /* the key's length (BitLength), or for a pair not finalized yet the length asked for */
+  BOOL rsa_private;
 } Key;
 
 typedef struct Secret {
@@ -144,7 +148,7 @@ static NTSTATUS call(ULONG64 op, ULONG64 a1, ULONG64 a2, ULONG64 a3, ULONG64 a4,
 
 /* ----------------------------------------------------------------------------------------------------------------------------- algorithms */
 
-static const WCHAR *const names[] = {0, L"MD4", L"MD5", L"SHA1", L"SHA256", L"SHA384", L"SHA512", L"AES", L"RC4", L"RNG", L"ECDSA", L"ECDH", L"RSA", L"PBKDF2", L"HKDF"};
+static const WCHAR *const names[] = {0, L"MD4", L"MD5", L"SHA1", L"SHA256", L"SHA384", L"SHA512", L"AES", L"RC4", L"RNG", L"ECDSA", L"ECDH", L"RSA", L"PBKDF2", L"HKDF", L"DES", L"3DES", L"3DES_112"};
 
 static int kernel_hash_of(int id) {
   switch (id) {
@@ -173,8 +177,15 @@ static int hash_by_name(const WCHAR *name) {
   return 0;
 }
 
+static BOOL is_des(int id) { return id == A_DES || id == A_3DES || id == A_3DES_112; }
+static BOOL is_block_cipher(int id) { return id == A_AES || is_des(id); }
+static DWORD cipher_block(int id) { return id == A_AES ? 16 : 8; }
+/* The DES family's key material: DES 8 bytes, two-key triple DES (K1 K2 K1) 16, three-key 24; and the bits of strength. */
+static DWORD des_key_bytes(int id) { return id == A_DES ? 8 : id == A_3DES ? 24 : 16; }
+static DWORD des_strength(int id) { return id == A_DES ? 56 : id == A_3DES ? 168 : 112; }
+
 /* The algorithms that have a handle of their own value (BCRYPT_SHA256_ALG_HANDLE ...): a few static objects. */
-static Alg g_pseudo[32];
+static Alg g_pseudo[64];      /* (indexed by the handle's value >> 4: 0x11 .. 0x391) */
 static Alg *pseudo_alg(ULONG_PTR h) {
   int id = 0, mode = M_CBC;
   BOOL hmac = FALSE;
@@ -194,6 +205,15 @@ static Alg *pseudo_alg(ULONG_PTR h) {
     case 0xd1: id = A_SHA512; hmac = TRUE; break;
     case 0xe1: id = A_RSA; break;
     case 0x131: id = A_MD4; hmac = TRUE; break;
+    case 0x141: id = A_3DES; mode = M_CBC; break;
+    case 0x151: id = A_3DES; mode = M_ECB; break;
+    case 0x161: id = A_3DES; mode = M_CFB; break;
+    case 0x171: id = A_3DES_112; mode = M_CBC; break;
+    case 0x181: id = A_3DES_112; mode = M_ECB; break;
+    case 0x191: id = A_3DES_112; mode = M_CFB; break;
+    case 0x1f1: id = A_DES; mode = M_CBC; break;
+    case 0x201: id = A_DES; mode = M_ECB; break;
+    case 0x211: id = A_DES; mode = M_CFB; break;
     case 0x1a1: id = A_AES; mode = M_CBC; break;
     case 0x1b1: id = A_AES; mode = M_ECB; break;
     case 0x1c1: id = A_AES; mode = M_CFB; break;
@@ -201,8 +221,12 @@ static Alg *pseudo_alg(ULONG_PTR h) {
     case 0x391: id = A_HKDF; break;
     default: return 0;
   }
-  Alg *a = &g_pseudo[(h >> 4) & 31];
-  if (a->magic != MAGIC_ALG) { a->magic = MAGIC_ALG; a->id = id; a->mode = mode; a->hmac = hmac; a->message_block = id == A_AES && mode == M_CFB ? 1 : 16; a->pseudo = TRUE; }
+  Alg *a = &g_pseudo[(h >> 4) & 63];
+  if (a->magic != MAGIC_ALG) {
+    a->id = id; a->mode = mode; a->hmac = hmac; a->pseudo = TRUE;
+    a->message_block = is_block_cipher(id) && mode == M_CFB ? 1 : is_block_cipher(id) ? cipher_block(id) : 16;
+    a->magic = MAGIC_ALG;
+  }
   return a;
 }
 static Alg *alg_of(BCRYPT_ALG_HANDLE h) {
@@ -219,12 +243,12 @@ EXPORT NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *out, LPCWS
   if (!out || !id) return ST_INVALID_PARAMETER;
   if (flags & ~(ULONG)(BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG | 0x2 /* CAPI_AES_FLAG */ | 0x4 /* MULTI_FLAG */)) return ST_INVALID_PARAMETER;
   int found = 0, curve = 0;
-  for (int i = A_MD4; i <= A_HKDF; ++i) if (i != A_ECDSA && i != A_ECDH && wide_equal(id, names[i])) { found = i; break; }
+  for (int i = A_MD4; i <= A_LAST; ++i) if (i != A_ECDSA && i != A_ECDH && wide_equal(id, names[i])) { found = i; break; }
   if (!found && wide_equal(id, L"RSA_SIGN")) found = A_RSA;
   if (!found && (wide_equal(id, L"ECDSA_P256") || wide_equal(id, L"ECDSA_P384"))) { found = A_ECDSA; curve = wide_equal(id, L"ECDSA_P384"); }
   if (!found && (wide_equal(id, L"ECDH_P256") || wide_equal(id, L"ECDH_P384"))) { found = A_ECDH; curve = wide_equal(id, L"ECDH_P384"); }
   if (!found) {
-    if (wide_equal(id, L"MD2") || wide_equal(id, L"3DES") || wide_equal(id, L"DES") || wide_equal(id, L"RC2") || wide_equal(id, L"ECDSA_P521") || wide_equal(id, L"ECDH_P521") ||
+    if (wide_equal(id, L"MD2") || wide_equal(id, L"DESX") || wide_equal(id, L"RC2") || wide_equal(id, L"ECDSA_P521") || wide_equal(id, L"ECDH_P521") ||
         wide_equal(id, L"AES-CMAC") || wide_equal(id, L"AES-GMAC") || wide_equal(id, L"DSA") || wide_equal(id, L"DH")) return ST_NOT_SUPPORTED;
     return ST_NOT_FOUND;
   }
@@ -235,7 +259,7 @@ EXPORT NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *out, LPCWS
   a->id = found;
   a->curve = curve;
   a->mode = M_CBC;
-  a->message_block = found == A_AES ? 1 : 16;
+  a->message_block = is_block_cipher(found) ? 1 : 16;
   a->hmac = (flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0;
   *out = a;
   return ST_SUCCESS;
@@ -297,16 +321,24 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (wide_equal(property, BCRYPT_HASH_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_length(a->id), out, capacity, result); }
   if (wide_equal(property, BCRYPT_HASH_BLOCK_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_block(a->id), out, capacity, result); }
   if (wide_equal(property, L"IsKeyedHash")) return give_dword(a->hmac, out, capacity, result);
-  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) { if (a->id != A_AES) return ST_NOT_SUPPORTED; return give_dword(16, out, capacity, result); }
+  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) { if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED; return give_dword(cipher_block(a->id), out, capacity, result); }
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
-    if (a->id != A_AES) return ST_NOT_SUPPORTED;
+    if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
+    /* (Windows answers the buffer BCRYPT_CHAINING_MODE takes, 64 bytes, whatever the name's length) */
+    WCHAR name[32];
+    xmemset(name, 0, sizeof name);
     const WCHAR *n = mode_name(key ? key->mode : a->mode);
-    return give(n, wide_size(n), out, capacity, result);
+    xmemcpy(name, n, wide_size(n));
+    return give(name, sizeof name, out, capacity, result);
   }
-  if (wide_equal(property, L"MessageBlockLength")) { if (a->id != A_AES) return ST_NOT_SUPPORTED; return give_dword(key ? key->message_block : a->message_block, out, capacity, result); }
+  if (wide_equal(property, L"MessageBlockLength")) { if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED; return give_dword(key ? key->message_block : a->message_block, out, capacity, result); }
+  if (is_des(a->id) && (wide_equal(property, BCRYPT_KEY_LENGTH) || wide_equal(property, BCRYPT_KEY_STRENGTH))) {
+    /* the key length counts the parity bits (64, 128, 192); the strength does not (56, 112, 168) */
+    return give_dword(wide_equal(property, BCRYPT_KEY_STRENGTH) ? des_strength(a->id) : des_key_bytes(a->id) * 8, out, capacity, result);
+  }
   if (wide_equal(property, BCRYPT_KEY_LENGTH) || wide_equal(property, BCRYPT_KEY_STRENGTH)) {
     if (key && key->kind == KEY_SYMMETRIC) return give_dword(key->secret_size * 8, out, capacity, result);
-    if (key && key->kind == KEY_RSA) return give_dword(key->modulus_size * 8, out, capacity, result);
+    if (key && key->kind == KEY_RSA) return give_dword(key->rsa_bits, out, capacity, result);
     if (a->id == A_ECDSA || a->id == A_ECDH) return give_dword(a->curve ? 384 : 256, out, capacity, result);
     if (a->id == A_AES) return give_dword(256, out, capacity, result);
     return ST_NOT_SUPPORTED;
@@ -315,6 +347,7 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     BCRYPT_KEY_LENGTHS_STRUCT s;
     if (a->id == A_AES) { s.dwMinLength = 128; s.dwMaxLength = 256; s.dwIncrement = 64; }
     else if (a->id == A_RC4) { s.dwMinLength = 40; s.dwMaxLength = 2048; s.dwIncrement = 8; }
+    else if (is_des(a->id)) { s.dwMinLength = s.dwMaxLength = des_key_bytes(a->id) * 8; s.dwIncrement = 0; }
     else if (a->id == A_ECDSA || a->id == A_ECDH) { s.dwMinLength = 256; s.dwMaxLength = 384; s.dwIncrement = 128; }
     else if (a->id == A_RSA) { s.dwMinLength = 512; s.dwMaxLength = 16384; s.dwIncrement = 64; }
     else return ST_NOT_SUPPORTED;
@@ -328,8 +361,12 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   }
   if (wide_equal(property, BCRYPT_SIGNATURE_LENGTH)) {
     if (a->id == A_ECDSA) return give_dword(a->curve ? 96 : 64, out, capacity, result);
-    if (key && key->kind == KEY_RSA) return give_dword(key->modulus_size, out, capacity, result);
+    if (key && key->kind == KEY_RSA) return give_dword((key->rsa_bits + 7) / 8, out, capacity, result);
     return ST_NOT_SUPPORTED;
+  }
+  if (wide_equal(property, BCRYPT_PADDING_SCHEMES)) {
+    if (a->id != A_RSA) return ST_NOT_SUPPORTED;
+    return give_dword(BCRYPT_SUPPORTED_PAD_PKCS1_ENC | BCRYPT_SUPPORTED_PAD_PKCS1_SIG | BCRYPT_SUPPORTED_PAD_OAEP | BCRYPT_SUPPORTED_PAD_PSS, out, capacity, result);
   }
   if (wide_equal(property, L"ProviderHandle") || wide_equal(property, L"InitializationVector")) return ST_NOT_SUPPORTED;
   return ST_NOT_SUPPORTED;
@@ -343,22 +380,33 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (!alg && !key) return ST_INVALID_HANDLE;
   Alg *a = alg ? alg : key->alg;
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
-    if (a->id != A_AES || size < 2 || size > 64 || a->pseudo) return a->pseudo ? ST_ACCESS_DENIED_ : ST_INVALID_PARAMETER;
+    if (!is_block_cipher(a->id) || !input) return ST_INVALID_PARAMETER;
+    if (a->pseudo) return ST_ACCESS_DENIED_;
+    /* Windows reads the mode's name up to its terminator, whatever size is given (callers pass 0); a name longer than any mode is not one */
     WCHAR text[32];
-    if (size / 2 >= 32) return ST_INVALID_PARAMETER;
-    xmemcpy(text, input, size);
-    text[size / 2 - 1 < 31 ? size / 2 : 31] = 0;
-    text[31] = 0;
+    const WCHAR *given = (const WCHAR *)input;
+    DWORD n = 0;
+    while (n < 31 && given[n]) { text[n] = given[n]; ++n; }
+    if (given[n]) return ST_NOT_SUPPORTED;
+    text[n] = 0;
     int m = mode_by_name(text);
-    if (m < 0) return ST_NOT_SUPPORTED;
+    if (m < 0 || (m == M_GCM && a->id != A_AES)) return ST_NOT_SUPPORTED;
     if (key) key->mode = m; else a->mode = m;
     return ST_SUCCESS;
   }
   if (wide_equal(property, L"MessageBlockLength")) {
-    if (size != 4 || a->id != A_AES) return ST_INVALID_PARAMETER;
+    if (size != 4 || !is_block_cipher(a->id)) return ST_INVALID_PARAMETER;
     DWORD v = *(DWORD *)input;
-    if (v != 1 && v != 16) return ST_INVALID_PARAMETER;
+    if (v != 1 && v != cipher_block(a->id)) return ST_INVALID_PARAMETER;
     if (key) key->message_block = v; else a->message_block = v;
+    return ST_SUCCESS;
+  }
+  if (key && key->kind == KEY_RSA && wide_equal(property, BCRYPT_KEY_LENGTH)) {
+    if (size != sizeof(DWORD)) return ST_INVALID_PARAMETER;
+    const DWORD bits = *(const DWORD *)input;
+    if (key->finalized) return ST_SUCCESS;      /* (Windows takes it and keeps the key it has: the length is the key's own once it exists) */
+    if (bits < 512 || bits > 16384 || bits % 64) return ST_INVALID_PARAMETER;
+    key->rsa_bits = bits;
     return ST_SUCCESS;
   }
   if (key && key->alg->id == A_HKDF) {
@@ -523,6 +571,7 @@ static NTSTATUS new_symmetric(Alg *a, const BYTE *secret, ULONG size, Key **out)
   switch (a->id) {
     case A_AES: if (size != 16 && size != 24 && size != 32) return ST_INVALID_PARAMETER; break;
     case A_RC4: if (size < 5 || size > 64) return ST_INVALID_PARAMETER; break;
+    case A_DES: case A_3DES: case A_3DES_112: if (size != des_key_bytes(a->id)) return ST_INVALID_PARAMETER; break;
     case A_PBKDF2: case A_HKDF: break;
     default: if (!(a->hmac && hash_length(a->id))) return ST_NOT_SUPPORTED;
   }
@@ -558,6 +607,7 @@ static void key_free(Key *k) {
   k->magic = 0;
   wipe_and_release(k->secret, k->secret_size);
   wipe_and_release(k->salt, k->salt_size);
+  wipe_and_release(k->rsa, k->rsa_size);
   xmemset(k, 0, sizeof *k);
   release(k);
 }
@@ -580,9 +630,15 @@ EXPORT NTSTATUS WINAPI BCryptDuplicateKey(BCRYPT_KEY_HANDLE h, BCRYPT_KEY_HANDLE
   *c = *k;
   c->secret = alloc(k->secret_size ? k->secret_size : 1);
   c->salt = alloc(k->salt_size ? k->salt_size : 1);
-  if (!c->secret || !c->salt) { release(c->secret); release(c->salt); release(c); return ST_NO_MEMORY; }
+  c->rsa = k->rsa ? alloc(k->rsa_size) : 0;
+  if (!c->secret || !c->salt || (k->rsa && !c->rsa)) { release(c->secret); release(c->salt); release(c->rsa); release(c); return ST_NO_MEMORY; }
   xmemcpy(c->secret, k->secret, k->secret_size);
   xmemcpy(c->salt, k->salt, k->salt_size);
+  if (k->rsa) {
+    xmemcpy(c->rsa, k->rsa, k->rsa_size);
+    c->exponent = c->rsa + (k->exponent - k->rsa);
+    c->modulus = c->rsa + (k->modulus - k->rsa);
+  }
   *out = c;
   return ST_SUCCESS;
 }
@@ -650,23 +706,124 @@ static NTSTATUS import_ec(Alg *a, const BYTE *input, ULONG size, BOOL private_bl
   return ST_SUCCESS;
 }
 
-static NTSTATUS import_rsa_public(Alg *a, const BYTE *input, ULONG size, Key **out) {
-  BCRYPT_RSAKEY_BLOB *hd = (BCRYPT_RSAKEY_BLOB *)input;
-  if (size < sizeof *hd || hd->Magic != MAGIC_RSA_PUB) return ST_INVALID_PARAMETER;
-  if (hd->cbPublicExp == 0 || hd->cbPublicExp > 8 || hd->cbModulus == 0 || hd->cbModulus > 512) return ST_INVALID_PARAMETER;
-  if (size - sizeof *hd < (ULONG64)hd->cbPublicExp + hd->cbModulus) return ST_INVALID_PARAMETER;
+/* RSA keys keep their blob: RSA1 for a public key, RSA3 (every CRT value) for a private one. A private blob without them (RSA2, or a
+ * legacy CAPI blob's primes) is completed by the kernel, which checks n = p q on the way. */
+#define NTE_BAD_DATA_ ((NTSTATUS)0x80090005)
+#define MAGIC_RSA_PRIV 0x32415352u
+#define MAGIC_RSA_FULL 0x33415352u
+#define RSA_MAX_BYTES 2048u      /* 16384-bit keys */
+
+static ULONG rsa_full_size(ULONG e, ULONG n, ULONG p, ULONG q) { return sizeof(BCRYPT_RSAKEY_BLOB) + e + 2 * n + 3 * p + 2 * q; }
+
+/* The key takes the blob (heap memory, owned from now on). */
+static void rsa_adopt(Key *k, BYTE *blob, ULONG size) {
+  const BCRYPT_RSAKEY_BLOB *hd = (const BCRYPT_RSAKEY_BLOB *)blob;
+  k->rsa = blob;
+  k->rsa_size = size;
+  k->exponent = blob + sizeof *hd;
+  k->exponent_size = hd->cbPublicExp;
+  k->modulus = k->exponent + hd->cbPublicExp;
+  k->modulus_size = hd->cbModulus;
+  k->rsa_bits = hd->BitLength;
+  k->rsa_private = hd->Magic == MAGIC_RSA_FULL;
+  k->finalized = TRUE;
+}
+
+static Key *rsa_key(Alg *a) {
   Key *k = alloc(sizeof(Key));
-  if (!k) return ST_NO_MEMORY;
+  if (!k) return 0;
   k->magic = MAGIC_KEY;
   k->alg = a;
   k->kind = KEY_RSA;
-  k->exponent_size = hd->cbPublicExp;
-  k->modulus_size = hd->cbModulus;
-  xmemcpy(k->exponent, input + sizeof *hd, hd->cbPublicExp);
-  xmemcpy(k->modulus, input + sizeof *hd + hd->cbPublicExp, hd->cbModulus);
-  k->finalized = TRUE;
+  return k;
+}
+
+/* A blob's sizes must add up to exactly `size` (Windows answers NTE_BAD_DATA otherwise). */
+static NTSTATUS rsa_check_blob(const BYTE *input, ULONG size, DWORD magic) {
+  const BCRYPT_RSAKEY_BLOB *hd = (const BCRYPT_RSAKEY_BLOB *)input;
+  if (size < sizeof *hd || hd->Magic != magic) return ST_INVALID_PARAMETER;
+  if (!hd->cbPublicExp || !hd->cbModulus || hd->cbPublicExp > 8 || hd->cbModulus > RSA_MAX_BYTES || hd->cbPrime1 > RSA_MAX_BYTES || hd->cbPrime2 > RSA_MAX_BYTES) return NTE_BAD_DATA_;
+  ULONG64 need = sizeof *hd + (ULONG64)hd->cbPublicExp + hd->cbModulus;
+  if (magic != MAGIC_RSA_PUB) {
+    if (!hd->cbPrime1 || !hd->cbPrime2) return NTE_BAD_DATA_;
+    need += (ULONG64)hd->cbPrime1 + hd->cbPrime2;
+    if (magic == MAGIC_RSA_FULL) need += 2ull * hd->cbPrime1 + hd->cbPrime2 + hd->cbModulus;
+  }
+  return size == need ? ST_SUCCESS : NTE_BAD_DATA_;
+}
+
+/* The full private blob of a private one (RSA2 or RSA3), from the kernel. */
+static NTSTATUS rsa_complete(const BYTE *input, ULONG size, BYTE **out, ULONG *out_size) {
+  const BCRYPT_RSAKEY_BLOB *hd = (const BCRYPT_RSAKEY_BLOB *)input;
+  ULONG full = rsa_full_size(hd->cbPublicExp, hd->cbModulus, hd->cbPrime1, hd->cbPrime2), made = 0;
+  BYTE *blob = alloc(full);
+  if (!blob) return ST_NO_MEMORY;
+  ULONG64 w[14] = {OP_RSA_KEY, 2, P(input), size, 0, 0, P(blob), full, 0, 0, 0, 0, 0, P(&made)};
+  NTSTATUS s = NtTcosCrypto(w);
+  if (s < 0 || made != full) { wipe_and_release(blob, full); return s < 0 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER; }
+  *out = blob;
+  *out_size = full;
+  return ST_SUCCESS;
+}
+
+static NTSTATUS import_rsa(Alg *a, const BYTE *input, ULONG size, DWORD magic, Key **out) {
+  NTSTATUS s = rsa_check_blob(input, size, magic);
+  if (s < 0) return s;
+  BYTE *blob;
+  ULONG blob_size;
+  if (magic == MAGIC_RSA_PRIV) {
+    s = rsa_complete(input, size, &blob, &blob_size);
+    if (s < 0) return s;
+  } else {
+    if (magic == MAGIC_RSA_FULL) {      /* (checked like the others: n = p q, and the CRT values are what they must be for them) */
+      BYTE *check;
+      ULONG check_size;
+      s = rsa_complete(input, size, &check, &check_size);
+      if (s < 0) return s;
+      wipe_and_release(check, check_size);
+    }
+    blob = alloc(size);
+    if (!blob) return ST_NO_MEMORY;
+    xmemcpy(blob, input, size);
+    blob_size = size;
+  }
+  Key *k = rsa_key(a);
+  if (!k) { wipe_and_release(blob, blob_size); return ST_NO_MEMORY; }
+  rsa_adopt(k, blob, blob_size);
   *out = k;
   return ST_SUCCESS;
+}
+
+/* Legacy CAPI blobs: BLOBHEADER (bType 6 public / 7 private, bVersion 2, aiKeyAlg), RSAPUBKEY ('RSA1' / 'RSA2', bitlen, pubexp), then the
+ * modulus and (private) p, q, dp, dq, qinv, d, all little-endian, n and d bitlen / 8 bytes, the others bitlen / 16. */
+static void reverse_into(BYTE *out, const BYTE *in, ULONG n) { for (ULONG i = 0; i < n; ++i) out[i] = in[n - 1 - i]; }
+
+static NTSTATUS import_rsa_legacy(Alg *a, const BYTE *input, ULONG size, BOOL private_blob, Key **out) {
+  if (size < 20) return ST_INVALID_PARAMETER;
+  const BYTE type = input[0], version = input[1];
+  DWORD magic, bits, pubexp;
+  xmemcpy(&magic, input + 8, 4);
+  xmemcpy(&bits, input + 12, 4);
+  xmemcpy(&pubexp, input + 16, 4);
+  if (type != (private_blob ? 7 : 6) || version != 2 || magic != (private_blob ? MAGIC_RSA_PRIV : MAGIC_RSA_PUB) || !bits || bits % 16 || bits / 8 > RSA_MAX_BYTES || !pubexp)
+    return ST_INVALID_PARAMETER;
+  const ULONG n = bits / 8, h = bits / 16;
+  if (size < 20 + n + (private_blob ? 5 * h + n : 0)) return ST_INVALID_PARAMETER;
+  ULONG e = pubexp > 0xFFFFFF ? 4 : pubexp > 0xFFFF ? 3 : pubexp > 0xFF ? 2 : 1;
+  ULONG blob_size = private_blob ? sizeof(BCRYPT_RSAKEY_BLOB) + e + n + 2 * h : sizeof(BCRYPT_RSAKEY_BLOB) + e + n;
+  BYTE *blob = alloc(blob_size);
+  if (!blob) return ST_NO_MEMORY;
+  BCRYPT_RSAKEY_BLOB hd = {private_blob ? MAGIC_RSA_PRIV : MAGIC_RSA_PUB, bits, e, n, private_blob ? h : 0, private_blob ? h : 0};
+  xmemcpy(blob, &hd, sizeof hd);
+  for (ULONG i = 0; i < e; ++i) blob[sizeof hd + i] = (BYTE)(pubexp >> (8 * (e - 1 - i)));
+  reverse_into(blob + sizeof hd + e, input + 20, n);
+  if (private_blob) {
+    reverse_into(blob + sizeof hd + e + n, input + 20 + n, h);
+    reverse_into(blob + sizeof hd + e + n + h, input + 20 + n + h, h);
+  }
+  NTSTATUS s = import_rsa(a, blob, blob_size, hd.Magic, out);
+  wipe_and_release(blob, blob_size);
+  return s;
 }
 
 EXPORT NTSTATUS WINAPI BCryptImportKeyPair(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HANDLE import_key, LPCWSTR type, BCRYPT_KEY_HANDLE *out, PUCHAR input, ULONG size, ULONG flags) {
@@ -681,7 +838,14 @@ EXPORT NTSTATUS WINAPI BCryptImportKeyPair(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HANDL
     else if (wide_equal(type, BCRYPT_ECCPRIVATE_BLOB) || wide_equal(type, BCRYPT_PRIVATE_KEY_BLOB)) s = import_ec(a, input, size, TRUE, &k);
     else return ST_NOT_SUPPORTED;
   } else if (a->id == A_RSA) {
-    if (wide_equal(type, BCRYPT_RSAPUBLIC_BLOB) || wide_equal(type, BCRYPT_PUBLIC_KEY_BLOB)) s = import_rsa_public(a, input, size, &k);
+    const DWORD magic = size >= 4 ? *(const DWORD *)input : 0;
+    if (wide_equal(type, BCRYPT_RSAPUBLIC_BLOB)) s = import_rsa(a, input, size, MAGIC_RSA_PUB, &k);
+    else if (wide_equal(type, BCRYPT_RSAPRIVATE_BLOB)) s = import_rsa(a, input, size, MAGIC_RSA_PRIV, &k);
+    else if (wide_equal(type, BCRYPT_RSAFULLPRIVATE_BLOB)) s = import_rsa(a, input, size, MAGIC_RSA_FULL, &k);
+    else if (wide_equal(type, BCRYPT_PUBLIC_KEY_BLOB) || wide_equal(type, BCRYPT_PRIVATE_KEY_BLOB))     /* (the magic says which) */
+      s = magic == MAGIC_RSA_PUB || magic == MAGIC_RSA_PRIV || magic == MAGIC_RSA_FULL ? import_rsa(a, input, size, magic, &k) : ST_INVALID_PARAMETER;
+    else if (wide_equal(type, LEGACY_RSAPRIVATE_BLOB)) s = import_rsa_legacy(a, input, size, TRUE, &k);
+    else if (wide_equal(type, LEGACY_RSAPUBLIC_BLOB)) s = import_rsa_legacy(a, input, size, FALSE, &k);
     else return ST_NOT_SUPPORTED;
   } else {
     return ST_NOT_SUPPORTED;
@@ -727,15 +891,52 @@ EXPORT NTSTATUS WINAPI BCryptExportKey(BCRYPT_KEY_HANDLE h, BCRYPT_KEY_HANDLE ex
     return ST_SUCCESS;
   }
   if (k->kind == KEY_RSA) {
-    if (!wide_equal(type, BCRYPT_RSAPUBLIC_BLOB) && !wide_equal(type, BCRYPT_PUBLIC_KEY_BLOB)) return ST_NOT_SUPPORTED;
-    ULONG need = sizeof(BCRYPT_RSAKEY_BLOB) + k->exponent_size + k->modulus_size;
+    if (!k->finalized) return ST_INVALID_HANDLE;
+    const BCRYPT_RSAKEY_BLOB *kh = (const BCRYPT_RSAKEY_BLOB *)k->rsa;
+    const ULONG e = kh->cbPublicExp, n = kh->cbModulus, p1 = kh->cbPrime1, p2 = kh->cbPrime2;
+    const BOOL legacy = wide_equal(type, LEGACY_RSAPRIVATE_BLOB) || wide_equal(type, LEGACY_RSAPUBLIC_BLOB);
+    DWORD magic;
+    if (wide_equal(type, BCRYPT_RSAPUBLIC_BLOB) || wide_equal(type, BCRYPT_PUBLIC_KEY_BLOB) || wide_equal(type, LEGACY_RSAPUBLIC_BLOB)) magic = MAGIC_RSA_PUB;
+    else if (wide_equal(type, BCRYPT_RSAPRIVATE_BLOB) || wide_equal(type, BCRYPT_PRIVATE_KEY_BLOB) || wide_equal(type, LEGACY_RSAPRIVATE_BLOB)) magic = MAGIC_RSA_PRIV;
+    else if (wide_equal(type, BCRYPT_RSAFULLPRIVATE_BLOB)) magic = MAGIC_RSA_FULL;
+    else return ST_NOT_SUPPORTED;
+    if (magic != MAGIC_RSA_PUB && !k->rsa_private) return ST_INVALID_PARAMETER;
+    if (legacy) {
+      /* CAPI's layout: every part little-endian at bitlen / 8 (n, d) or bitlen / 16 bytes (the rest), the exponent a DWORD */
+      const ULONG bits = k->rsa_bits, ln = bits / 8, lh = bits / 16;
+      if (bits % 16 || e > 4 || n > ln || p1 > lh || p2 > lh) return ST_NOT_SUPPORTED;
+      const BOOL priv = magic != MAGIC_RSA_PUB;
+      ULONG need = 20 + ln + (priv ? 5 * lh + ln : 0);
+      *result = need;
+      if (!out) return ST_SUCCESS;
+      if (capacity < need) return ST_BUFFER_TOO_SMALL;
+      xmemset(out, 0, need);
+      out[0] = priv ? 7 : 6;
+      out[1] = 2;
+      DWORD alg = 0xa400, pubexp = 0;      /* CALG_RSA_KEYX */
+      for (ULONG i = 0; i < e; ++i) pubexp = (pubexp << 8) | k->exponent[i];
+      DWORD m = priv ? MAGIC_RSA_PRIV : MAGIC_RSA_PUB;
+      xmemcpy(out + 4, &alg, 4);
+      xmemcpy(out + 8, &m, 4);
+      xmemcpy(out + 12, &bits, 4);
+      xmemcpy(out + 16, &pubexp, 4);
+      const BYTE *part = k->modulus;
+      reverse_into(out + 20, part, n);
+      if (priv) {
+        const ULONG sizes[6] = {p1, p2, p1, p2, p1, n}, room[6] = {lh, lh, lh, lh, lh, ln};
+        BYTE *at = out + 20 + ln;
+        part += n;
+        for (int i = 0; i < 6; ++i) { reverse_into(at, part, sizes[i]); part += sizes[i]; at += room[i]; }
+      }
+      return ST_SUCCESS;
+    }
+    ULONG need = magic == MAGIC_RSA_PUB ? sizeof *kh + e + n : magic == MAGIC_RSA_PRIV ? sizeof *kh + e + n + p1 + p2 : k->rsa_size;
     *result = need;
     if (!out) return ST_SUCCESS;
     if (capacity < need) return ST_BUFFER_TOO_SMALL;
-    BCRYPT_RSAKEY_BLOB hd = {MAGIC_RSA_PUB, k->modulus_size * 8, k->exponent_size, k->modulus_size, 0, 0};
+    BCRYPT_RSAKEY_BLOB hd = {magic, k->rsa_bits, e, n, magic == MAGIC_RSA_PUB ? 0 : p1, magic == MAGIC_RSA_PUB ? 0 : p2};
     xmemcpy(out, &hd, sizeof hd);
-    xmemcpy(out + sizeof hd, k->exponent, k->exponent_size);
-    xmemcpy(out + sizeof hd + k->exponent_size, k->modulus, k->modulus_size);
+    xmemcpy(out + sizeof hd, k->rsa + sizeof hd, need - sizeof hd);
     return ST_SUCCESS;
   }
   return ST_INVALID_HANDLE;
@@ -747,7 +948,15 @@ EXPORT NTSTATUS WINAPI BCryptGenerateKeyPair(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HAN
   Alg *a = alg_of(h);
   if (!a) return ST_INVALID_HANDLE;
   if (!out || flags) return ST_INVALID_PARAMETER;
-  if (a->id != A_ECDSA && a->id != A_ECDH) return ST_NOT_SUPPORTED;      /* (RSA key generation is not done) */
+  if (a->id == A_RSA) {
+    if (length < 512 || length > 16384 || length % 64) return ST_INVALID_PARAMETER;
+    Key *k = rsa_key(a);
+    if (!k) return ST_NO_MEMORY;
+    k->rsa_bits = length;
+    *out = k;
+    return ST_SUCCESS;
+  }
+  if (a->id != A_ECDSA && a->id != A_ECDH) return ST_NOT_SUPPORTED;
   if (length && length != (a->curve ? 384u : 256u)) return ST_INVALID_PARAMETER;
   Key *k = alloc(sizeof(Key));
   if (!k) return ST_NO_MEMORY;
@@ -762,7 +971,18 @@ EXPORT NTSTATUS WINAPI BCryptFinalizeKeyPair(BCRYPT_KEY_HANDLE h, ULONG flags) {
   Key *k = key_of(h);
   if (!k) return ST_INVALID_HANDLE;
   if (flags) return ST_INVALID_PARAMETER;
-  if (k->kind != KEY_EC || k->finalized) return ST_INVALID_HANDLE;
+  if (k->finalized || (k->kind != KEY_EC && k->kind != KEY_RSA)) return ST_INVALID_HANDLE;
+  if (k->kind == KEY_RSA) {
+    /* e = 65537; the blob's size follows from the length (two primes of half of it, the exponent in 3 bytes) */
+    const ULONG bits = k->rsa_bits, n = (bits + 7) / 8, p1 = ((bits + 1) / 2 + 7) / 8, p2 = (bits / 2 + 7) / 8, size = rsa_full_size(3, n, p1, p2);
+    BYTE *blob = alloc(size);
+    if (!blob) return ST_NO_MEMORY;
+    ULONG64 w[14] = {OP_RSA_KEY, 1, 0, 0, 0, 0, P(blob), size, 0, 0, 0, 0, bits, 65537};
+    NTSTATUS s = NtTcosCrypto(w);
+    if (s < 0) { wipe_and_release(blob, size); return s; }
+    rsa_adopt(k, blob, size);
+    return ST_SUCCESS;
+  }
   DWORD fs = field_size(k->alg->curve);
   NTSTATUS s = call(OP_EC, 1, k->alg->curve, 0, 0, 0, 0, 0, 0, P(k->priv), 0, 0);
   if (s < 0) return s;
@@ -775,15 +995,89 @@ EXPORT NTSTATUS WINAPI BCryptFinalizeKeyPair(BCRYPT_KEY_HANDLE h, ULONG flags) {
 
 /* ----------------------------------------------------------------------------------------------------------------------------- encryption */
 
-static NTSTATUS aes_run(Key *k, int mode, BOOL encrypt, BYTE *iv, const BYTE *in, BYTE *out, ULONG size) {
+/* The kernel's code of a hash named in a padding info: for PKCS #1 signatures MD2 is 7 and no name 255 (the data signed as it is); -1 if
+ * the name is not a hash. */
+static int rsa_hash_code(const WCHAR *name, BOOL pkcs1) {
+  if (!name) return pkcs1 ? 255 : -1;
+  if (pkcs1 && wide_equal(name, L"MD2")) return 7;
+  int id = hash_by_name(name);
+  return id ? kernel_hash_of(id) : -1;
+}
+/* A padding info that names an algorithm that is not a hash (AES, RSA ...): Windows answers STATUS_NOT_SUPPORTED, and STATUS_INVALID_PARAMETER for
+ * a name it does not know. */
+static BOOL rsa_named_algorithm(const WCHAR *name) {
+  if (!name) return FALSE;
+  for (int id = 0; id < (int)(sizeof names / sizeof names[0]); ++id) if (names[id] && wide_equal(name, names[id])) return TRUE;
+  return FALSE;
+}
+static DWORD rsa_bytes(Key *k) {
+  DWORD i = 0;
+  while (i < k->modulus_size && !k->modulus[i]) ++i;
+  return k->modulus_size - i;
+}
+
+/* RSA encryption: BCRYPT_PAD_NONE (the input is the modulus' size), BCRYPT_PAD_PKCS1, BCRYPT_PAD_OAEP (BCRYPT_OAEP_PADDING_INFO). A size query
+ * (no output) answers the modulus' size, or for decryption the plaintext's. */
+static NTSTATUS rsa_crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags, BOOL encrypt) {
+  if (!k->finalized) return ST_INVALID_HANDLE;
+  ULONG padding;
+  if (flags == BCRYPT_PAD_NONE) padding = 0;
+  else if (flags == BCRYPT_PAD_PKCS1) padding = 1;
+  else if (flags == BCRYPT_PAD_OAEP) padding = 3;
+  else return ST_INVALID_PARAMETER;
+  const DWORD bytes = rsa_bytes(k);
+  BCRYPT_OAEP_PADDING_INFO *oaep = info;
+  int hash = 1;
+  if (encrypt) {
+    /* (Windows answers the size, and a buffer too small, before it looks at the padding information) */
+    *result = bytes;
+    if (!out) return ST_SUCCESS;
+    if (capacity < bytes) return ST_BUFFER_TOO_SMALL;
+  }
+  if (padding == 3) {
+    if (!oaep) return ST_INVALID_PARAMETER;      /* (only an encryption's size query goes without the padding info) */
+    hash = rsa_hash_code(oaep->pszAlgId, FALSE);
+    if (hash < 0 || hash == 6 || (!oaep->pbLabel && oaep->cbLabel)) return ST_INVALID_PARAMETER;
+  }
+  static const BYTE nothing = 0;
+  if (encrypt) {
+    ULONG made = 0;
+    ULONG64 w[14] = {OP_RSA_KEY, 5, P(k->rsa), k->rsa_size, P(in ? in : &nothing), size, P(out), capacity, padding, hash,
+                     P(oaep && oaep->pbLabel ? oaep->pbLabel : &nothing), oaep ? oaep->cbLabel : 0, 0, P(&made)};
+    NTSTATUS s = NtTcosCrypto(w);
+    if (s >= 0) *result = made;
+    return s;
+  }
+  if (!k->rsa_private) return ST_INVALID_PARAMETER;
+  if (size < bytes) return ST_INVALID_PARAMETER;
+  BYTE *plain = alloc(bytes);
+  if (!plain) return ST_NO_MEMORY;
+  ULONG made = 0;
+  ULONG64 w[14] = {OP_RSA_KEY, 4, P(k->rsa), k->rsa_size, P(in), bytes, P(plain), bytes, padding, hash, P(oaep && oaep->pbLabel ? oaep->pbLabel : &nothing),
+                   oaep ? oaep->cbLabel : 0, 0, P(&made)};
+  NTSTATUS s = NtTcosCrypto(w);
+  if (s >= 0) {
+    *result = made;
+    if (out) {
+      if (capacity < made) s = ST_BUFFER_TOO_SMALL;
+      else xmemcpy(out, plain, made);
+    }
+  }
+  wipe_and_release(plain, bytes);
+  return s;
+}
+
+/* AES and the DES family in the kernel: modes 0 ECB, 1 CBC, 2 CFB with the block as feedback, 3 CFB-8; the chaining value is written back to iv. */
+static NTSTATUS block_run(Key *k, int mode, BOOL encrypt, BYTE *iv, const BYTE *in, BYTE *out, ULONG size) {
   int kernel_mode = mode == M_ECB ? 0 : mode == M_CBC ? 1 : (k->message_block == 1 ? 3 : 2);
   static const BYTE nothing = 0;
-  return call(OP_AES, kernel_mode, encrypt, P(k->secret), k->secret_size, kernel_mode ? P(iv) : 0, P(in ? in : &nothing), P(out), size, 0, 0, 0);
+  return call(is_des(k->alg->id) ? OP_DES : OP_AES, kernel_mode, encrypt, P(k->secret), k->secret_size, kernel_mode ? P(iv) : 0, P(in ? in : &nothing), P(out), size, 0, 0, 0);
 }
 
 static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULONG iv_size, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags, BOOL encrypt) {
   if (!k) return ST_INVALID_HANDLE;
   if (!result || (!in && size)) return ST_INVALID_PARAMETER;
+  if (k->kind == KEY_RSA) return iv || iv_size ? ST_INVALID_PARAMETER : rsa_crypt(k, in, size, info, out, capacity, result, flags, encrypt);
   if (k->kind != KEY_SYMMETRIC) return ST_NOT_SUPPORTED;
   if (k->alg->id == A_RC4) {
     if (flags || info) return ST_INVALID_PARAMETER;
@@ -802,8 +1096,9 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
     s[257] = (BYTE)j;
     return ST_SUCCESS;
   }
-  if (k->alg->id != A_AES) return ST_NOT_SUPPORTED;
+  if (!is_block_cipher(k->alg->id)) return ST_NOT_SUPPORTED;
   int mode = k->mode;
+  const ULONG bs = cipher_block(k->alg->id);
   if (mode == M_GCM) {
     BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO *ai = info;
     if (flags || !ai || ai->cbSize != sizeof *ai || ai->dwInfoVersion != 1) return ST_INVALID_PARAMETER;
@@ -827,17 +1122,17 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   if (info) return ST_INVALID_PARAMETER;
   if (flags & ~(ULONG)BCRYPT_BLOCK_PADDING) return ST_INVALID_PARAMETER;
   BOOL pad = (flags & BCRYPT_BLOCK_PADDING) != 0;
-  if (mode != M_ECB) { if (!iv || iv_size < 16) return ST_INVALID_PARAMETER; }
+  if (mode != M_ECB) { if (!iv || iv_size < bs) return ST_INVALID_PARAMETER; }
   else if (iv) return ST_INVALID_PARAMETER;
   if (mode == M_CFB && pad) return ST_INVALID_PARAMETER;
   BOOL whole = mode != M_CFB;
   ULONG padded = size;
   if (encrypt) {
-    if (pad) padded = (size / 16 + 1) * 16;
-    else if (whole && size % 16) return ST_INVALID_BUFFER_SIZE;
+    if (pad) padded = (size / bs + 1) * bs;
+    else if (whole && size % bs) return ST_INVALID_BUFFER_SIZE;
     *result = padded;
   } else {
-    if (whole && (size % 16 || (pad && size == 0))) return ST_INVALID_BUFFER_SIZE;
+    if (whole && (size % bs || (pad && size == 0))) return ST_INVALID_BUFFER_SIZE;
     *result = size;      /* (shortened by the padding once the data is decrypted) */
   }
   if (!out) return ST_SUCCESS;
@@ -845,27 +1140,27 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   if (!plain) return ST_NO_MEMORY;
   NTSTATUS s;
   BYTE chain[16];
-  if (iv) xmemcpy(chain, iv, 16);
+  if (iv) xmemcpy(chain, iv, bs);
   if (encrypt) {
     if (capacity < padded) { release(plain); return ST_BUFFER_TOO_SMALL; }
     if (size) xmemcpy(plain, in, size);
     for (ULONG i = size; i < padded; ++i) plain[i] = (BYTE)(padded - size);
-    s = aes_run(k, mode, TRUE, chain, plain, plain, padded);
-    if (s >= 0) { xmemcpy(out, plain, padded); if (iv) xmemcpy(iv, chain, 16); }
+    s = block_run(k, mode, TRUE, chain, plain, plain, padded);
+    if (s >= 0) { xmemcpy(out, plain, padded); if (iv) xmemcpy(iv, chain, bs); }
   } else {
     if (capacity < size && pad == FALSE) { release(plain); return ST_BUFFER_TOO_SMALL; }
-    s = aes_run(k, mode, FALSE, chain, in, plain, size);
+    s = block_run(k, mode, FALSE, chain, in, plain, size);
     if (s >= 0) {
       ULONG n = size;
       if (pad) {
         BYTE p = size ? plain[size - 1] : 0;
-        if (p == 0 || p > 16 || p > size) s = ST_INVALID_PARAMETER;
+        if (p == 0 || p > bs || p > size) s = ST_INVALID_PARAMETER;
         else { for (ULONG i = size - p; i < size; ++i) if (plain[i] != p) s = ST_INVALID_PARAMETER; n = size - p; }
       }
       if (s >= 0) {
         *result = n;
         if (capacity < n) s = ST_BUFFER_TOO_SMALL;
-        else { xmemcpy(out, plain, n); if (iv) xmemcpy(iv, chain, 16); }
+        else { xmemcpy(out, plain, n); if (iv) xmemcpy(iv, chain, bs); }
       }
     }
   }
@@ -882,13 +1177,35 @@ EXPORT NTSTATUS WINAPI BCryptDecrypt(BCRYPT_KEY_HANDLE h, PUCHAR in, ULONG size,
 
 /* ----------------------------------------------------------------------------------------------------------------------------- signatures */
 
-static int hash_of_padding(const WCHAR *name) { int id = name ? hash_by_name(name) : 0; return id && id != A_MD4 ? id : 0; }
+
+/* RSA signatures: BCRYPT_PAD_PKCS1 (BCRYPT_PKCS1_PADDING_INFO; no hash name signs the digest without a DigestInfo) or BCRYPT_PAD_PSS
+ * (BCRYPT_PSS_PADDING_INFO with the salt's length). */
+static NTSTATUS rsa_sign(Key *k, VOID *padding, PUCHAR digest, ULONG digest_size, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags) {
+  if (!k->finalized) return ST_INVALID_HANDLE;
+  if ((flags != BCRYPT_PAD_PKCS1 && flags != BCRYPT_PAD_PSS) || !padding) return ST_INVALID_PARAMETER;
+  const DWORD bytes = rsa_bytes(k);
+  *result = bytes;      /* (a size query answers for a public key too, and needs no digest) */
+  if (!out) return ST_SUCCESS;
+  if (capacity < bytes) return ST_BUFFER_TOO_SMALL;
+  if (!k->rsa_private || !digest || !digest_size) return ST_INVALID_PARAMETER;
+  const BOOL pss = flags == BCRYPT_PAD_PSS;
+  int hash = rsa_hash_code(*(const WCHAR **)padding, !pss);
+  if (hash < 0) return rsa_named_algorithm(*(const WCHAR **)padding) ? ST_NOT_SUPPORTED : ST_INVALID_PARAMETER;
+  if (pss && hash == 6) return ST_INVALID_PARAMETER;
+  ULONG made = 0;
+  ULONG64 w[14] = {OP_RSA_KEY, 3, P(k->rsa), k->rsa_size, P(digest), digest_size, P(out), capacity, pss ? 2 : 1, hash, 0, 0,
+                   pss ? ((BCRYPT_PSS_PADDING_INFO *)padding)->cbSalt : 0, P(&made)};
+  NTSTATUS s = NtTcosCrypto(w);
+  return s < 0 ? ST_INVALID_PARAMETER : ST_SUCCESS;
+}
 
 EXPORT NTSTATUS WINAPI BCryptSignHash(BCRYPT_KEY_HANDLE h, VOID *padding, PUCHAR digest, ULONG digest_size, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags) {
-  (void)padding;
   Key *k = key_of(h);
   if (!k) return ST_INVALID_HANDLE;
-  if (!result || !digest || !digest_size || flags) return ST_INVALID_PARAMETER;
+  if (!result) return ST_INVALID_PARAMETER;
+  if (k->kind == KEY_RSA) return rsa_sign(k, padding, digest, digest_size, out, capacity, result, flags);
+  if (!digest || !digest_size) return ST_INVALID_PARAMETER;
+  if (flags) return ST_INVALID_PARAMETER;
   if (k->kind != KEY_EC || k->alg->id != A_ECDSA) return ST_NOT_SUPPORTED;
   if (!k->finalized || !k->has_priv) return ST_INVALID_HANDLE;
   DWORD fs = field_size(k->alg->curve);
@@ -910,12 +1227,15 @@ EXPORT NTSTATUS WINAPI BCryptVerifySignature(BCRYPT_KEY_HANDLE h, VOID *padding,
   if (k->kind == KEY_RSA) {
     int pss = flags == BCRYPT_PAD_PSS;
     if (flags != BCRYPT_PAD_PKCS1 && !pss) return ST_INVALID_PARAMETER;
-    if (!padding) return ST_INVALID_PARAMETER;
-    int id = hash_of_padding(*(const WCHAR **)padding);
-    if (!id) return ST_INVALID_PARAMETER;
-    if (digest_size != hash_length(id)) return ST_INVALID_PARAMETER;
-    if (pss && ((BCRYPT_PSS_PADDING_INFO *)padding)->cbSalt != hash_length(id)) return ST_NOT_SUPPORTED;
-    return call(OP_RSA, pss, kernel_hash_of(id), P(k->modulus), k->modulus_size, P(k->exponent), k->exponent_size, P(digest), P(signature), signature_size, 0, 0);
+    if (!padding || !k->finalized) return ST_INVALID_PARAMETER;
+    int hash = rsa_hash_code(*(const WCHAR **)padding, !pss);
+    if (hash < 0) return rsa_named_algorithm(*(const WCHAR **)padding) ? ST_NOT_SUPPORTED : ST_INVALID_PARAMETER;
+    if (pss && hash == 6) return ST_INVALID_PARAMETER;
+    if (hash != 255 && digest_size != hash_length(hash == 7 ? A_MD5 : hash_by_name(*(const WCHAR **)padding))) return ST_INVALID_PARAMETER;
+    if (signature_size != rsa_bytes(k)) return ST_INVALID_SIGNATURE;
+    ULONG64 w[14] = {OP_RSA, pss, hash, P(k->modulus), k->modulus_size, P(k->exponent), k->exponent_size, P(digest), P(signature), signature_size, digest_size,
+                     pss ? ((BCRYPT_PSS_PADDING_INFO *)padding)->cbSalt + 1ull : 0, 0, 0};
+    return NtTcosCrypto(w);
   }
   return ST_NOT_SUPPORTED;
 }
@@ -1040,7 +1360,7 @@ EXPORT NTSTATUS WINAPI BCryptGetFipsAlgorithmMode(BOOLEAN *enabled) {
 /* BCryptEnumAlgorithms: the operations are the CRYPT_*_OPERATION flags (cipher 1, hash 2, asymmetric encryption 4, secret agreement 8, signature 16, rng 32). */
 EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRYPT_ALGORITHM_IDENTIFIER **list, ULONG flags) {
   static const struct { const WCHAR *name; ULONG cls, ops; } table[] = {
-      {L"AES", 1, 1}, {L"RC4", 1, 1}, {L"MD4", 2, 2}, {L"MD5", 2, 2}, {L"SHA1", 2, 2}, {L"SHA256", 2, 2}, {L"SHA384", 2, 2}, {L"SHA512", 2, 2},
+      {L"AES", 1, 1}, {L"RC4", 1, 1}, {L"DES", 1, 1}, {L"3DES", 1, 1}, {L"3DES_112", 1, 1}, {L"MD4", 2, 2}, {L"MD5", 2, 2}, {L"SHA1", 2, 2}, {L"SHA256", 2, 2}, {L"SHA384", 2, 2}, {L"SHA512", 2, 2},
       {L"RSA", 3, 4 | 16}, {L"ECDH_P256", 4, 8}, {L"ECDH_P384", 4, 8}, {L"ECDSA_P256", 3, 16}, {L"ECDSA_P384", 3, 16}, {L"RNG", 6, 32}, {L"PBKDF2", 5, 0}, {L"HKDF", 5, 0}};
   if (!count || !list || flags) return ST_INVALID_PARAMETER;
   ULONG n = 0, chars = 0;

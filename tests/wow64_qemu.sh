@@ -37,16 +37,19 @@
 #   cab64    the same source built for x86-64 (mini_installer is a 64-bit program).
 # Passes if all the checks of each pass and the autorun sees exit code 42. Uses its own build folder (build-wow64-qemu) so the normal build keeps no
 # autorun. Needs i686-w64-mingw32-gcc.
+#   ncrypt32 tests/windows/ncrypt32.c: ncrypt.dll's software key storage provider - what Chrome's elevation service does for app-bound encryption (a machine
+#            AES key made, encrypted with, and opened from disk by a second process), AES against FIPS-197 and bcrypt.dll, RSA, ECDSA, ECDH, the enumerations.
+#   ncrypt64 the same source built for x86-64 (Chrome's elevation service is a 64-bit program).
 #   share32  tests/windows/d3dsharetest.c: Direct3D shared handles - resources, heaps and fences between two devices and with a second process that inherits the
 #            handles, and gdi32's D3DKMT sharing functions with a 32-bit program's structures.
-# Usage: tests/wow64_qemu.sh [hello32] [crt32] [seh32] [gui32] [lib32] [old32] [dx32] [d3d11test] [d3d10test] [d3d9test] [d3d8test] [ddrawtest] [d3dimtest] [com32] [com64] [xml32] [cab32] [cab64] [share32] [d3d12videotest] [d3d11videotest] [d3d12encodetest] [d3d12encodecodectest]      (no arguments: all)
+# Usage: tests/wow64_qemu.sh [hello32] [crt32] [seh32] [gui32] [lib32] [old32] [dx32] [d3d11test] [d3d10test] [d3d9test] [d3d8test] [ddrawtest] [d3dimtest] [com32] [com64] [xml32] [cab32] [cab64] [share32] [d3d12videotest] [d3d11videotest] [d3d12encodetest] [d3d12encodecodectest] [ncrypt32] [ncrypt64]      (no arguments: all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 build=${BUILD:-build-wow64-qemu}
 work=${TMPDIR:-/tmp}/tcos-wow64-qemu
 rm -rf "$work"; mkdir -p "$work"
 programs=("$@")
-[ ${#programs[@]} -eq 0 ] && programs=(hello32 crt32 seh32 gui32 lib32 old32 dx32 d3d11test d3d10test d3d9test d3d8test ddrawtest d3dimtest com32 com64 xml32 cab32 cab64 share32 d3d12videotest d3d11videotest d3d12encodetest d3d12encodecodectest d3dproxytest reg32 reg64)
+[ ${#programs[@]} -eq 0 ] && programs=(hello32 crt32 seh32 gui32 lib32 old32 dx32 d3d11test d3d10test d3d9test d3d8test ddrawtest d3dimtest com32 com64 xml32 cab32 cab64 share32 d3d12videotest d3d11videotest d3d12encodetest d3d12encodecodectest d3dproxytest reg32 reg64 ncrypt32 ncrypt64)
 i686-w64-mingw32-gcc -O1 -ffreestanding -nostdlib -Isrc/Windows -Wl,--entry=_start32 -Wl,--subsystem,console -o "$work/hello32.exe" tests/windows/hello32.c
 i686-w64-mingw32-gcc -O1 -o "$work/crt32.exe" tests/windows/crt32.c
 i686-w64-mingw32-gcc -O1 -shared -o "$work/plug32.dll" tests/windows/plug32.c      # (a library crt32 loads while it runs)
@@ -115,6 +118,8 @@ if command -v x86_64-w64-mingw32-gcc >/dev/null; then x86_64-w64-mingw32-gcc -O1
 # (the registry's two views, from a 32-bit and a 64-bit program)
 i686-w64-mingw32-gcc -O1 -o "$work/reg32.exe" tests/windows/reg32.c -ladvapi32 -lntdll
 if command -v x86_64-w64-mingw32-gcc >/dev/null; then x86_64-w64-mingw32-gcc -O1 -o "$work/reg64.exe" tests/windows/reg32.c -ladvapi32 -lntdll; fi
+i686-w64-mingw32-gcc -O1 -o "$work/ncrypt32.exe" tests/windows/ncrypt32.c -lncrypt -lbcrypt
+if command -v x86_64-w64-mingw32-gcc >/dev/null; then x86_64-w64-mingw32-gcc -O1 -o "$work/ncrypt64.exe" tests/windows/ncrypt32.c -lncrypt -lbcrypt; fi
 i686-w64-mingw32-gcc -O1 -o "$work/share32.exe" tests/windows/d3dsharetest.c -ld3d11 -ld3d12 -ldxgi -luuid -ldxguid
 # (Direct3D 12 and 11 video as 32-bit programs: the DXVA structures and the video interfaces' 32-bit layouts)
 i686-w64-mingw32-gcc -O1 -o "$work/d3d12videotest.exe" tests/windows/d3d12videotest.c -ld3d12 -ldxgi -luuid -ldxguid

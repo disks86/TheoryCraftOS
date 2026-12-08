@@ -474,17 +474,60 @@ void Aes::cfb128(const uint8_t iv[16], ByteView data, bool decrypt) const {
 namespace {
 #include "Crypto/DesTables.inc"
 
-uint64_t permute(uint64_t in, uint32_t in_bits, const uint8_t* table, uint32_t out_bits) {
+constexpr uint64_t permute(uint64_t in, uint32_t in_bits, const uint8_t* table, uint32_t out_bits) {
   uint64_t out = 0;
   for (uint32_t i = 0; i < out_bits; ++i) out = (out << 1) | ((in >> (in_bits - 1 - table[i])) & 1);
   return out;
 }
+
+// The round function's S-boxes and P permutation in one table: kSp[box][six bits] is P applied to that box's four output bits in their
+// place, so a round is eight lookups ORed together instead of eight S-box lookups and a 32-step permutation.
+struct DesSpTable {
+  uint32_t sp[8][64];
+};
+constexpr DesSpTable make_des_sp() {
+  DesSpTable t{};
+  for (uint32_t box = 0; box < 8; ++box) {
+    for (uint32_t six = 0; six < 64; ++six) {
+      const uint32_t row = ((six >> 4) & 2) | (six & 1), col = (six >> 1) & 15;
+      const uint64_t s = static_cast<uint64_t>(kSBox[box * 64 + row * 16 + col]) << (28 - 4 * box);
+      t.sp[box][six] = static_cast<uint32_t>(permute(s, 32, kP, 32));
+    }
+  }
+  return t;
+}
+constexpr DesSpTable kDesSp = make_des_sp();
+
+constexpr uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+// The expansion as rounds() does it: six bits per box out of R by shifts. Proved equal to FIPS 46-3's E table for every input bit (the
+// expansion is linear, so single bits are enough).
+constexpr uint64_t des_expand(uint32_t r) {
+  const uint32_t y = rotr32(r, 1);
+  uint64_t e = 0;
+  for (uint32_t box = 0; box < 7; ++box) e = (e << 6) | ((y >> (26 - 4 * box)) & 63);
+  return (e << 6) | (((r << 1) | (r >> 31)) & 63);
+}
+constexpr bool des_expansion_matches() {
+  for (uint32_t bit = 0; bit < 32; ++bit) {
+    if (des_expand(1u << bit) != permute(1u << bit, 32, kExpansion, 48)) return false;
+  }
+  return true;
+}
+static_assert(des_expansion_matches(), "the shifted expansion must equal the E table");
+
+uint64_t load_be64(const uint8_t in[8]) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v = (v << 8) | in[i];
+  return v;
+}
+void store_be64(uint64_t v, uint8_t out[8]) {
+  for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>(v >> (56 - 8 * i));
+}
 }  // namespace
 
 void Des::set_key(const uint8_t key[8]) {
-  uint64_t k = 0;
-  for (int i = 0; i < 8; ++i) k = (k << 8) | key[i];
-  const uint64_t cd = permute(k, 64, kPc1, 56);
+  const uint64_t cd = permute(load_be64(key), 64, kPc1, 56);
   uint32_t c = static_cast<uint32_t>(cd >> 28) & 0x0FFFFFFF, d = static_cast<uint32_t>(cd) & 0x0FFFFFFF;
   for (int round = 0; round < 16; ++round) {
     for (int r = 0; r < kRotations[round]; ++r) {
@@ -495,28 +538,29 @@ void Des::set_key(const uint8_t key[8]) {
   }
 }
 
-void Des::block(const uint8_t in[8], uint8_t out[8], bool decrypt) const {
-  uint64_t v = 0;
-  for (int i = 0; i < 8; ++i) v = (v << 8) | in[i];
-  v = permute(v, 64, kIp, 64);
-  uint32_t l = static_cast<uint32_t>(v >> 32), r = static_cast<uint32_t>(v);
+// The 16 rounds, between the initial and final permutations. Box i takes bits 4i .. 4i+5 (1-based from the top, bit 0 being bit 32) of
+// R as the expansion picks them: the top six bits of R rotated right by one, then every four bits further down; the last box wraps round.
+void Des::rounds(uint32_t& left, uint32_t& right, bool decrypt) const {
+  uint32_t l = left, r = right;
   for (int round = 0; round < 16; ++round) {
     const uint64_t key = subkeys_[decrypt ? 15 - round : round];
-    const uint64_t e = permute(r, 32, kExpansion, 48) ^ key;
-    uint32_t s = 0;
-    for (int box = 0; box < 8; ++box) {
-      const uint32_t six = static_cast<uint32_t>(e >> (42 - 6 * box)) & 0x3F;
-      const uint32_t row = ((six >> 4) & 2) | (six & 1), col = (six >> 1) & 15;
-      s = (s << 4) | kSBox[box * 64 + row * 16 + col];
-    }
-    const uint32_t f = static_cast<uint32_t>(permute(s, 32, kP, 32));
+    const uint32_t y = rotr32(r, 1);
+    uint32_t f = 0;
+    for (uint32_t box = 0; box < 7; ++box) f |= kDesSp.sp[box][((y >> (26 - 4 * box)) ^ static_cast<uint32_t>(key >> (42 - 6 * box))) & 63];
+    f |= kDesSp.sp[7][(((r << 1) | (r >> 31)) ^ static_cast<uint32_t>(key)) & 63];
     const uint32_t next = l ^ f;
     l = r;
     r = next;
   }
-  const uint64_t pre = (static_cast<uint64_t>(r) << 32) | l;  // the halves are swapped before the final permutation
-  const uint64_t result = permute(pre, 64, kFp, 64);
-  for (int i = 0; i < 8; ++i) out[i] = static_cast<uint8_t>(result >> (56 - 8 * i));
+  left = r;  // the halves are swapped before the final permutation
+  right = l;
+}
+
+void Des::block(const uint8_t in[8], uint8_t out[8], bool decrypt) const {
+  const uint64_t v = permute(load_be64(in), 64, kIp, 64);
+  uint32_t l = static_cast<uint32_t>(v >> 32), r = static_cast<uint32_t>(v);
+  rounds(l, r, decrypt);
+  store_be64(permute((static_cast<uint64_t>(l) << 32) | r, 64, kFp, 64), out);
 }
 
 void Des::cbc(const uint8_t iv[8], ByteView data, bool decrypt) const {
@@ -538,6 +582,34 @@ void Des::cbc(const uint8_t iv[8], ByteView data, bool decrypt) const {
       for (int i = 0; i < 8; ++i) p[i] = chain[i] = out[i];
     }
   }
+}
+
+bool TripleDes::set_key(ConstByteView key) {
+  if (key.size() != 8 && key.size() != 16 && key.size() != 24) [[unlikely]] {
+    return false;
+  }
+  keys_ = static_cast<uint32_t>(key.size() / 8);
+  des_[0].set_key(key.data());
+  if (keys_ > 1) {
+    des_[1].set_key(key.data() + 8);
+    des_[2].set_key(key.data() + (keys_ == 3 ? 16 : 0));      // (two keys: K1 K2 K1)
+  }
+  return true;
+}
+
+// EDE: E(K3, D(K2, E(K1, x))), and the reverse. Between the stages the final permutation and the next initial one cancel, so a stage
+// starts from the (already swapped) halves the one before it ended with.
+void TripleDes::block(const uint8_t in[8], uint8_t out[8], bool decrypt) const {
+  if (keys_ == 1) {
+    des_[0].block(in, out, decrypt);
+    return;
+  }
+  const uint64_t v = permute(load_be64(in), 64, kIp, 64);
+  uint32_t l = static_cast<uint32_t>(v >> 32), r = static_cast<uint32_t>(v);
+  des_[decrypt ? 2 : 0].rounds(l, r, decrypt);
+  des_[1].rounds(l, r, !decrypt);
+  des_[decrypt ? 0 : 2].rounds(l, r, decrypt);
+  store_be64(permute((static_cast<uint64_t>(l) << 32) | r, 64, kFp, 64), out);
 }
 
 void md4(ConstByteView data, uint8_t out[16]) {

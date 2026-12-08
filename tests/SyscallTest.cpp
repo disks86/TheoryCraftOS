@@ -487,6 +487,52 @@ static void test_crypto() {
   CHECK(run({4, 1, 1, K, 16, Y, D, O, 17}) == kNtInvalidParameter);      // CBC wants whole blocks
   CHECK(run({4, 1, 1, K, 15, Y, D, O, 16}) == kNtInvalidParameter);      // not an AES key
   CHECK(run({4, 9, 1, K, 16, Y, D, O, 16}) == kNtInvalidParameter);
+  // DES and triple DES (operation 9) against OpenSSL: SP 800-67's three keys and plaintext, the two-key form (K1 K2 K1) and single DES, in
+  // ECB, CBC, CFB-64 and CFB-8; every one decrypts back, and the chaining value that comes back continues the stream.
+  {
+    struct DesCase {
+      uint32_t key_size, mode;
+      const char* cipher;
+    };
+    static const DesCase cases[] = {
+        {24, 0, "a826fd8ce53b855fcce21c8112256fe668d5c05dd9b6b900"}, {24, 1, "ad7ff467a5ff0161ac76c53ab6e7df516eb0807b06690f67"},
+        {24, 2, "5bf2add57f9a3729f7e99fdba0c72760d6924986c5d7651e"}, {24, 3, "5b556cd531a0f85dcd8f49ba6fbf67c9972d51e0106dfa22"},
+        {16, 0, "c44862f70cf2fbdc9077d0909fa91b884cabd61fc58e0cbb"}, {16, 1, "972d1736cd05d61ec72cdd0dcdd4300cad64e578b0d447e4"},
+        {8, 0, "a28e91724c4bba31167e47ec24f71d632c1a917234425365"},  {8, 1, "dbe02f6073edb718bd011d6a6a2ac0f651b288ae1cfc8025"},
+        {8, 2, "084565691182fe2d005c3d74230455dc365b47589d60bbaa"},  {8, 3, "08e0d51f1445c0f061ffbbaf1974705907bee89369c26df3"}};
+    static const uint8_t key[24] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01,
+                                    0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23};
+    static const uint8_t iv[8] = {0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87};
+    const char* plain = "The qufck brown fox jump";
+    for (const DesCase& c : cases) {
+      for (int i = 0; i < 24; ++i) mem.bytes[K - kBase + i] = key[i];
+      for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
+      mem.put(D, plain);
+      CHECK(run({9, c.mode, 1, K, c.key_size, c.mode ? Y : 0, D, O, 24}) == 0 && hex_of(mem, O, 24) == c.cipher);
+      if (c.mode == 1 || c.mode == 2) CHECK(hex_of(mem, Y, 8) == hex_of(mem, O + 16, 8));      // (the last block of ciphertext)
+      if (c.mode == 3) CHECK(hex_of(mem, Y, 8) == hex_of(mem, O + 16, 8));      // (the last eight bytes of it)
+      for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
+      CHECK(run({9, c.mode, 0, K, c.key_size, c.mode ? Y : 0, O, X, 24}) == 0 && hex_of(mem, X, 24) == hex_of(mem, D, 24));
+      // in two calls, the chaining value carried between them
+      if (c.mode) {
+        for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
+        CHECK(run({9, c.mode, 1, K, c.key_size, Y, D, X, 16}) == 0 && run({9, c.mode, 1, K, c.key_size, Y, D + 16, X + 16, 8}) == 0);
+        CHECK(hex_of(mem, X, 24) == c.cipher);
+      }
+    }
+    // CFB-64 takes a last partial block: 21 bytes are OpenSSL's first 21
+    for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
+    CHECK(run({9, 2, 1, K, 24, Y, D, O, 21}) == 0 && hex_of(mem, O, 21) == "5bf2add57f9a3729f7e99fdba0c72760d6924986c5");
+    for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
+    CHECK(run({9, 2, 0, K, 24, Y, O, X, 21}) == 0 && hex_of(mem, X, 21) == hex_of(mem, D, 21));
+    CHECK(run({9, 0, 1, K, 24, 0, D, O, 12}) == kNtInvalidParameter);      // ECB and CBC want whole blocks
+    CHECK(run({9, 1, 1, K, 24, Y, D, O, 20}) == kNtInvalidParameter);
+    CHECK(run({9, 1, 1, K, 20, Y, D, O, 16}) == kNtInvalidParameter);      // a key of 8, 16 or 24 bytes
+    CHECK(run({9, 1, 1, K, 0, Y, D, O, 16}) == kNtInvalidParameter);
+    CHECK(run({9, 1, 1, K, 24, 0, D, O, 16}) == kNtInvalidParameter);      // a chaining mode needs its IV
+    CHECK(run({9, 4, 1, K, 24, Y, D, O, 16}) == kNtInvalidParameter);
+    CHECK(run({9, 1, 1, K, 24, 0x10, D, O, 16}) == kNtAccessViolation);
+  }
   // AES-GCM: round trip, a flipped tag or data byte is refused, and nothing is released
   for (int i = 0; i < 12; ++i) mem.bytes[Y - kBase + i] = uint8_t(i);
   mem.put(D, "authenticated message");

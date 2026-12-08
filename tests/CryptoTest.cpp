@@ -88,8 +88,138 @@ static void test_smb_primitives() {
   CHECK(!kdf_hmac_sha256(view(k), text("a"), text("b"), ByteView(expect, 33)) );
 }
 
+// A deterministic random source for the RSA tests: SHA-256 of a counter.
+class CounterRandom final : public IRandom {
+ public:
+  bool fill(ByteView out) override {
+    for (uint64_t i = 0; i < out.size(); ++i) {
+      if (used_ == 32) {
+        uint8_t c[8];
+        for (int k = 0; k < 8; ++k) c[k] = uint8_t(counter_ >> (8 * k));
+        ++counter_;
+        hash(HashKind::Sha256, ConstByteView(c, 8), block_);
+        used_ = 0;
+      }
+      out[i] = block_[used_++];
+    }
+    return true;
+  }
+
+ private:
+  uint64_t counter_ = 0;
+  uint8_t block_[32] = {};
+  uint32_t used_ = 32;
+};
+
+static void put_le32(std::vector<uint8_t>& b, uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); }
+
+// RSA private keys: a key made by OpenSSL (its CRT values and its PKCS #1 v1.5 signature and ciphertexts as the reference), key
+// generation, sign/verify and encrypt/decrypt round trips with every padding, and truncated and bit-flipped blobs and ciphertexts.
+static void test_rsa_private() {
+  const std::vector<uint8_t> n = unhex("b3cb414789caa03cdb2e4dff09a04cc41038f2085b24f09c40aeecfd9a1828280c8f9a0553674d9c78da7d7d076b24fbe702180262729cc161bdfda0fd0e56032cfdaa24a9018015c5d54d7a722f2f2554f98167800857a88384b54c9602d9457b6b6cdca785c0583eea5c4cf200d388805cfbd3fe89b8ff5f27e250207f140d");
+  const std::vector<uint8_t> p = unhex("dcda0f7469aaa764b640ac140c36c92b83240898b6ff9309ca0892c272b8032096204707179a7060ba1515bd7c5cb591e9be025082ca0c8f2aecd04b95dd3a93");
+  const std::vector<uint8_t> q = unhex("d0686acc747838fd3bc1503dd63651a25c973f392ca4b74cf3004753abe4d1041d948a0fa2aa309f5ff6ac8f0d95b404ae72d351bc308ff32ff51b2036057adf");
+  const std::vector<uint8_t> dp = unhex("01cbd0365d29a324e18a931bb2a1bb6f1c28eddcf8180a05195c8a7d045bd4c2ae15e31dfea625e5d37d9a68a91b43eac4e0e3b9ede660c5c54e99bf139ff1fb");
+  const std::vector<uint8_t> dq = unhex("077d29114dc22032215a91fa96defed1f9c7c992d162dddf5b001090162633c89513885e8576de266bf95e3c09bdee6918a7b1a6473feb7c4ea5dd22ac2e483b");
+  const std::vector<uint8_t> qinv = unhex("b793592542bd3016920cd88be72a6f11cc1533bcb347cd441981fc45a274bff67a4765ae10ae82258dc2c0a196b16d04243449ca8d6c4a926c0b9e259d3b8640");
+  const std::vector<uint8_t> e = unhex("010001");
+  const std::vector<uint8_t> digest = unhex("5d17b55590d7a05f7ec386f9e8ec0de6f4f78bfefd7f6a5bac6f067298609eab");
+  const std::vector<uint8_t> sig = unhex("378c6fc7f69c06a02685864f53f48194bc94185e33fa36560a353d6f5ffa683563f129faf9804e62d92cf3c4cbbada0dbe71454b515537eb7aee9abe2a07e6fcbd37a943e64c053d2650a682f95e0b2f7876a7d7a6b66f2ffd31b7fc097226829f4fa50efc7ed1b0f046b89dde7141a95de5739f15d25dd54d132ea5ea79cf25");
+  const std::vector<uint8_t> c1 = unhex("6dfeddef2e4829492473febed35b9141874fdd18c72645ea4479397d4aeecb06499522824951f3a1aafde2caf7300085a3c2b6283bb0645addce8b47501e4a4c7f02faf412b4e5f46ae72c5b22d2854e433fb16f6609792c31c01538a3f4687687308a76b5b1af60e8a32640e0ca4a7fca8e47e0d56e7e1fc20939fe79fbfae7");
+  const std::vector<uint8_t> c2 = unhex("4e5cb4d26f0717b0575edce7243375792ad60d826e2d5fe717213b478544023fc896141676caae64d1d09ae697a44af38b548979915de44011e85224e7f967a40e1edecd70baa4cf67835d330544c6cdc88b5bf3a7722e0554bdb9f2e7051883cfd954e2056217ec7257e152ec73d71770bb4e4617252541260b354a136c0572");
+
+  // the private blob (RSA2) as Windows lays it out
+  std::vector<uint8_t> blob;
+  put_le32(blob, kRsaPrivateMagic); put_le32(blob, 1024); put_le32(blob, 3); put_le32(blob, 128); put_le32(blob, 64); put_le32(blob, 64);
+  blob.insert(blob.end(), e.begin(), e.end()); blob.insert(blob.end(), n.begin(), n.end());
+  blob.insert(blob.end(), p.begin(), p.end()); blob.insert(blob.end(), q.begin(), q.end());
+  RsaKeyParts parts;
+  CHECK(rsa_parse_blob(view(blob), &parts) && parts.magic == kRsaPrivateMagic && parts.prime2.size() == 64);
+  for (size_t cut = 0; cut < blob.size(); cut += 7) CHECK(!rsa_parse_blob(ConstByteView(blob.data(), cut), &parts));   // truncated
+  std::vector<uint8_t> longer = blob;
+  longer.push_back(0);
+  CHECK(!rsa_parse_blob(view(longer), &parts));
+
+  std::vector<uint8_t> full(rsa_full_blob_size(3, 128, 64, 64));
+  CHECK(full.size() == 24 + 3 + 128 * 2 + 64 * 5);
+  CHECK(rsa_complete(view(blob), ByteView(full.data(), full.size())));
+  CHECK(rsa_parse_blob(view(full), &parts) && parts.magic == kRsaFullPrivateMagic);
+  CHECK(same_bytes(parts.exponent1.data(), dp.data(), 64) && same_bytes(parts.exponent2.data(), dq.data(), 64) && same_bytes(parts.coefficient.data(), qinv.data(), 64));
+  for (size_t bit = 0; bit < 64 * 8; bit += 61) {   // a flipped bit in a prime: n = p q no longer holds
+    std::vector<uint8_t> bad = blob;
+    bad[24 + 3 + 128 + bit / 8] ^= uint8_t(1u << (bit % 8));
+    std::vector<uint8_t> out(full.size());
+    CHECK(!rsa_complete(view(bad), ByteView(out.data(), out.size())));
+  }
+
+  CounterRandom random;
+  std::vector<uint8_t> s(128);
+  CHECK(rsa_sign(RsaPadding::Pkcs1V15, RsaDigest::Sha256, HashKind::Sha256, 0, parts, view(digest), random, ByteView(s.data(), s.size())));
+  CHECK(s == sig);   // PKCS #1 v1.5 is deterministic: OpenSSL's signature
+  CHECK(rsa_verify(RsaPadding::Pkcs1V15, HashKind::Sha256, view(n), view(e), digest.data(), view(s)));
+  CHECK(!rsa_sign(RsaPadding::Pkcs1V15, RsaDigest::Sha256, HashKind::Sha256, 0, parts, ConstByteView(digest.data(), 20), random, ByteView(s.data(), s.size())));
+  CHECK(rsa_sign(RsaPadding::Pkcs1V15, RsaDigest::None, HashKind::Sha256, 0, parts, view(digest), random, ByteView(s.data(), s.size())));
+  CHECK(rsa_verify_ex(RsaPadding::Pkcs1V15, RsaDigest::None, HashKind::Sha256, 0, view(n), view(e), view(digest), view(s)));
+  CHECK(!rsa_verify(RsaPadding::Pkcs1V15, HashKind::Sha256, view(n), view(e), digest.data(), view(s)));
+  for (uint32_t salt : {0u, 20u, 32u, 62u}) {
+    CHECK(rsa_sign(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, salt, parts, view(digest), random, ByteView(s.data(), s.size())));
+    CHECK(rsa_verify_ex(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, salt, view(n), view(e), view(digest), view(s)));
+    CHECK(!rsa_verify_ex(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, salt + 1, view(n), view(e), view(digest), view(s)));
+  }
+  CHECK(!rsa_sign(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, 128, parts, view(digest), random, ByteView(s.data(), s.size())));   // salt too long
+
+  std::vector<uint8_t> plain(128);
+  int64_t length = rsa_decrypt(RsaEncryption::Pkcs1V15, HashKind::Sha1, ConstByteView(), parts, view(c1), ByteView(plain.data(), plain.size()));
+  CHECK(length == 16 && same_bytes(plain.data(), "secret for pkcs1", 16));
+  length = rsa_decrypt(RsaEncryption::Oaep, HashKind::Sha256, ConstByteView(), parts, view(c2), ByteView(plain.data(), plain.size()));
+  CHECK(length == 15 && same_bytes(plain.data(), "secret for oaep", 15));
+  CHECK(rsa_decrypt(RsaEncryption::Oaep, HashKind::Sha1, ConstByteView(), parts, view(c2), ByteView(plain.data(), plain.size())) == -1);
+  CHECK(rsa_decrypt(RsaEncryption::Oaep, HashKind::Sha256, text("label"), parts, view(c2), ByteView(plain.data(), plain.size())) == -1);
+  CHECK(rsa_decrypt(RsaEncryption::Oaep, HashKind::Sha256, ConstByteView(), parts, view(c1), ByteView(plain.data(), plain.size())) == -1);
+  for (size_t bit = 0; bit < 1024; bit += 37) {
+    std::vector<uint8_t> bad = c1;
+    bad[bit / 8] ^= uint8_t(1u << (bit % 8));
+    CHECK(rsa_decrypt(RsaEncryption::Pkcs1V15, HashKind::Sha1, ConstByteView(), parts, view(bad), ByteView(plain.data(), plain.size())) != 16 ||
+          !same_bytes(plain.data(), "secret for pkcs1", 16));
+  }
+  CHECK(rsa_decrypt(RsaEncryption::Pkcs1V15, HashKind::Sha1, ConstByteView(), parts, view(n), ByteView(plain.data(), plain.size())) == -1);   // not below n
+
+  std::vector<uint8_t> cipher(128);
+  for (RsaEncryption padding : {RsaEncryption::Pkcs1V15, RsaEncryption::Oaep}) {
+    CHECK(rsa_encrypt(padding, HashKind::Sha384, text("x"), view(n), view(e), text("Hello world"), random, ByteView(cipher.data(), cipher.size())));
+    CHECK(rsa_decrypt(padding, HashKind::Sha384, text("x"), parts, view(cipher), ByteView(plain.data(), plain.size())) == 11 && same_bytes(plain.data(), "Hello world", 11));
+  }
+  std::vector<uint8_t> big_message(117, 'a');
+  CHECK(rsa_encrypt(RsaEncryption::Pkcs1V15, HashKind::Sha1, ConstByteView(), view(n), view(e), view(big_message), random, ByteView(cipher.data(), cipher.size())));
+  big_message.push_back('a');
+  CHECK(!rsa_encrypt(RsaEncryption::Pkcs1V15, HashKind::Sha1, ConstByteView(), view(n), view(e), view(big_message), random, ByteView(cipher.data(), cipher.size())));
+  CHECK(!rsa_encrypt(RsaEncryption::None, HashKind::Sha1, ConstByteView(), view(n), view(e), text("short"), random, ByteView(cipher.data(), cipher.size())));
+  std::vector<uint8_t> raw(128, 0x11);
+  CHECK(rsa_encrypt(RsaEncryption::None, HashKind::Sha1, ConstByteView(), view(n), view(e), view(raw), random, ByteView(cipher.data(), cipher.size())));
+  CHECK(rsa_decrypt(RsaEncryption::None, HashKind::Sha1, ConstByteView(), parts, view(cipher), ByteView(plain.data(), plain.size())) == 128 && plain == raw);
+
+  // generation: 512 and 1024 bits (and an odd size), each key checked by completing its own primes again and by a round trip
+  for (uint32_t bits : {512u, 1024u, 1032u}) {
+    std::vector<uint8_t> key(rsa_generated_blob_size(bits, 65537));
+    CHECK(rsa_generate(bits, 65537, random, ByteView(key.data(), key.size())));
+    RsaKeyParts made;
+    CHECK(rsa_parse_blob(view(key), &made) && made.magic == kRsaFullPrivateMagic && made.bit_length == bits && rsa_modulus_bits(made.modulus) == bits);
+    std::vector<uint8_t> again(key.size());
+    std::vector<uint8_t> priv(key.begin(), key.begin() + 24 + 3 + made.modulus.size() + made.prime1.size() + made.prime2.size());
+    priv[0] = 'R'; priv[1] = 'S'; priv[2] = 'A'; priv[3] = '2';
+    CHECK(rsa_complete(view(priv), ByteView(again.data(), again.size())) && again == key);
+    const uint32_t k = (bits + 7) / 8;
+    std::vector<uint8_t> sg(k);
+    CHECK(rsa_sign(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, 20, made, view(digest), random, ByteView(sg.data(), sg.size())));
+    CHECK(rsa_verify_ex(RsaPadding::Pss, RsaDigest::None, HashKind::Sha256, 20, made.modulus, made.exponent, view(digest), view(sg)));
+  }
+  std::vector<uint8_t> tiny(rsa_generated_blob_size(512, 65537));
+  CHECK(!rsa_generate(504, 65537, random, ByteView(tiny.data(), tiny.size())) && !rsa_generate(512, 65536, random, ByteView(tiny.data(), tiny.size())));
+}
+
 int main() {
   test_smb_primitives();
+  test_rsa_private();
   // Published vectors.
   uint8_t d[64];
   hash(HashKind::Md5, text("abc"), d);
@@ -157,6 +287,44 @@ int main() {
     CHECK(hex(out, 8) == "85e813540f0ab405");
     des.decrypt_block(out, back);
     CHECK(memcmp(back, pt.data(), 8) == 0);
+  }
+  // Triple DES: NIST SP 800-67's example, the two-key form, and the identities that tie it to single DES (one key, and three equal keys,
+  // are DES); then many blocks round trip.
+  {
+    TripleDes tdes;
+    uint8_t out[8], back[8], single[8];
+    const std::vector<uint8_t> key = unhex("0123456789abcdef23456789abcdef01456789abcdef0123"), pt = unhex("54686520717566636b2062726f776e20666f78206a756d70");
+    CHECK(tdes.set_key(view(key)));
+    const char* want[3] = {"a826fd8ce53b855f", "cce21c8112256fe6", "68d5c05dd9b6b900"};
+    for (int b = 0; b < 3; ++b) {
+      tdes.encrypt_block(pt.data() + 8 * b, out);
+      CHECK(hex(out, 8) == want[b]);
+      tdes.decrypt_block(out, back);
+      CHECK(memcmp(back, pt.data() + 8 * b, 8) == 0);
+    }
+    CHECK(tdes.set_key(ConstByteView(key.data(), 16)));
+    tdes.encrypt_block(pt.data(), out);
+    CHECK(hex(out, 8) == "c44862f70cf2fbdc");      // (OpenSSL's des-ede)
+    CHECK(!tdes.set_key(ConstByteView(key.data(), 12)) && !tdes.set_key(ConstByteView(key.data(), 0)));
+    Des des;
+    des.set_key(key.data());
+    std::vector<uint8_t> same(24);
+    for (int i = 0; i < 24; ++i) same[i] = key[i % 8];
+    uint8_t block[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    for (int round = 0; round < 1000; ++round) {
+      des.encrypt_block(block, single);
+      CHECK(tdes.set_key(ConstByteView(key.data(), 8)));
+      tdes.encrypt_block(block, out);
+      CHECK(memcmp(out, single, 8) == 0);
+      CHECK(tdes.set_key(view(same)));
+      tdes.encrypt_block(block, out);
+      CHECK(memcmp(out, single, 8) == 0);
+      CHECK(tdes.set_key(view(key)));
+      tdes.encrypt_block(block, out);
+      tdes.decrypt_block(out, back);
+      CHECK(memcmp(back, block, 8) == 0);
+      for (int i = 0; i < 8; ++i) block[i] = out[i];
+    }
   }
   // OpenSSL's answers, with the message fed whole and in odd pieces.
   for (const HashVector& v : kHashVectors) {
