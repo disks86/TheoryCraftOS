@@ -9,10 +9,14 @@ Direct3D 10 and 10.1 are this device too, with a second face on it and on its ob
 
 A device is a Direct3D 12 device, one command queue and one command list. The immediate context only remembers what is bound; a draw works
 out the Direct3D 12 pipeline of that state, sets on the list what changed since the last draw, and records the draw. The list is sent (the
-queue runs it before it returns) when something has to be seen: `Flush`, a `Map` that reads, a `Present`, a query's `End`, a texture the list
-drew into (or cleared, or copied into) that a draw samples, a texture the list sampled that becomes a target or is copied into. The kernel
-keeps a texture bound the way a list first uses it, which is why those cases split the list (also a copy into or a clear of a texture the list
-sampled, and a copy out of one it wrote).
+queue runs it before it returns) when something has to be seen: `Flush`, a `Map` that reads, a `Present`, an event query's `End`, a copy into
+a texture the list sampled (a copy, a resolve, an update, an unordered access view's writes), a copy out of one it wrote, and a full constant
+ring or descriptor heap. Drawing does not split it, whatever the order: a texture the list drew into or cleared is sampled by a later draw as
+the list left it, and a texture the list sampled becomes a target (or is cleared) with nothing sent - the kernel takes it out of the texture
+units when the pass that draws into it begins, and the device runs the list in order. That is what DXVK and zink do with one command buffer
+a frame; a renderer that goes back and forth between two targets (blur, bloom, depth of field) used to send a list for every such pass.
+Unigine Heaven: 7.7 lists a frame became 2 (the present and one full constant ring), and with the frames shown from the GPU's memory
+([Venus.md](Venus.md), `present()`) 88.5 became 110.7 frames a second on Venus, both run at the same time on one host.
 
 **Writes to what a recorded draw reads** do not send the list. Sending it is a whole trip to the GPU and back, and Chrome (ANGLE, for Skia)
 writes the buffer a recorded draw reads all the time: `Map` with `WRITE_DISCARD`, `UpdateSubresource`, buffer copies, and a different offset

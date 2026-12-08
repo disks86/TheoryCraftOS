@@ -59,6 +59,7 @@ VkResult VKAPI_CALL t_CreateInstance(const VkInstanceCreateInfo* ci, const VkAll
 extern "C" {
 const TcosKernelVulkan* tcos_kernel_vulkan(void) { return &g_table; }
 bool tcos_kernel_vulkan_available(void) { return g_gipa != nullptr; }
+uint32_t tcos_kernel_vulkan_memory_resource(VkDeviceMemory) { return 0; }   // (the host's memory is no virtio-gpu blob: presents copy)
 void* tcos_kvk_alloc(size_t bytes) { return calloc(1, bytes ? bytes : 1); }
 void tcos_kvk_free(void* p) { free(p); }
 void tcos_kvk_trace(const char* text) { printf("  %s\n", text); }

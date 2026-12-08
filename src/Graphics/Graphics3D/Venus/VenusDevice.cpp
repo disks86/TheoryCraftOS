@@ -92,6 +92,7 @@ VenusDevice::~VenusDevice() {
   spare_buffer_count_ = 0, spare_buffer_bytes_ = 0;
   for (StageBlock& b : stage_blocks_) free_memory(&b.memory);
   free_memory(&staging_);
+  screen_.forget_host_pixels(tcos_kernel_vulkan_memory_resource(present_staging_.memory));
   free_memory(&present_staging_);
   if (fence_) vk().DestroyFence(device(), fence_, nullptr);
   if (present_fence_) vk().DestroyFence(device(), present_fence_, nullptr);
@@ -1850,8 +1851,9 @@ VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32
 }
 
 // ---- presentation ----------------------------------------------------------------------------------------------------------------------------------
-// The image's pixels go to the virtio-gpu's 2D screen (the display driver's own: monitors, layouts, the console's comeback all work as they do for every 2D
-// present). One copy through guest memory per frame.
+// The image's pixels go into a buffer of host-visible memory, which the screen shows where it is when it can (below: no copy through the guest), and otherwise to
+// the virtio-gpu's 2D screen (the display driver's own: monitors, layouts, the console's comeback all work as they do for every 2D present; one copy through
+// guest memory per frame).
 // The frame read back without the queue being kept: the copy is recorded into present()'s own command buffer and submitted behind whatever is on the queue
 // (what drew the image was submitted before), and the wait for it holds only the lock of the presents - the other callers go on submitting meanwhile, and a
 // submit one of them left running is not waited for here.
@@ -1866,6 +1868,8 @@ bool VenusDevice::present_alongside(VenusImage& v) {
     queue_lock_.lock();   // (the device's memory window is its callers' in turn)
     const bool made = make_memory(count * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &fresh);
     if (made) {
+      // (the screen may be showing the old one's memory: it lets go of it first)
+      screen_.forget_host_pixels(tcos_kernel_vulkan_memory_resource(present_staging_.memory));
       free_memory(&present_staging_);
       present_staging_ = fresh;
     }
@@ -1903,6 +1907,12 @@ bool VenusDevice::present_alongside(VenusImage& v) {
   }
   vk().ResetCommandBuffer(present_cb_, 0);
   if (!ok) return false;
+  // The frame is in the staging buffer, which is memory of the host's GPU that the virtio-gpu knows as a blob: a screen that can show such memory shows it where
+  // it is, and no pixel comes through the guest (what a swapchain is to DXVK and zink). Otherwise - an image whose red and blue are turned around, another size
+  // than the screen's, a host without a dma-buf of the memory - the pixels are copied to the 2D screen as before.
+  if (!v.swaps_rb() && e.width <= 0x3FFFFFFFu &&
+      screen_.show_host_pixels(tcos_kernel_vulkan_memory_resource(present_staging_.memory), e.width, e.height, e.width * 4))
+    return true;
   ArrayView<uint32_t> words;   // (B8G8R8A8 rows are 0xAARRGGBB words)
   if (!ByteView(present_staging_.map, count * 4).try_cast<uint32_t>(&words)) return false;
   if (v.swaps_rb())

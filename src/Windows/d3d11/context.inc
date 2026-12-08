@@ -313,12 +313,17 @@ static void record_pending_clears(Dev *d) {
   }
 }
 
-/* A list does not write a texture (draw into it, clear it, copy into it) after it sampled it: the list is sent first, because the kernel keeps a texture a
- * list's draws sampled bound as a texture for the whole list. The other way round needs nothing: a texture the list drew into, cleared or copied into is
- * sampled by a later draw of the same list as the list left it (d3d11test: "sampled after the list drew into it", on Venus and virgl). The list used to be sent
- * for that too, since 2026-11-20, when Chrome showed stale pixels on virgl with long lists; a deferred renderer samples what it has just drawn in every pass,
- * and Heaven sent 80 lists a frame, each a submit that waited for the one before. */
+/* A list does not copy into a texture (a copy, a resolve, an update, an unordered access view's writes, a view's own target written back) after it sampled it:
+ * the list is sent first. Drawing into it and clearing it need nothing: the kernel takes a texture out of the units when a pass that draws into it begins
+ * (Adapter.cpp, unbind_textures_drawn), the draws recorded before sampled it as it was then, and the device runs the list's commands in their order - what
+ * DXVK and zink do with one command buffer, where a render pass ends and the next begins. A list used to be sent for those too ("the kernel keeps a texture a
+ * list's draws sampled bound as a texture for the whole list": it does not), and a renderer that goes back and forth between two targets - blur, bloom, depth of
+ * field - writes what it has just sampled in every such pass: counted in Heaven, 5.4 of the 7.7 lists of a frame (d3d11test: "drawn into after the list sampled
+ * it", on Venus, virgl and the CPU renderer). The other way round needs nothing either: a texture the list drew into, cleared or copied into is sampled by a
+ * later draw of the same list as the list left it ("sampled after the list drew into it"; the list used to be sent for that from 2026-11-20, when Chrome showed
+ * stale pixels on virgl with long lists, until 2026-11-30: Heaven sent 80 lists a frame, each a submit that waited for the one before). */
 static void tex_before_write(Dev *d, const Tex *t) { settle(d, t->sampled); }
+static void tex_before_draw(Dev *d, const Tex *t) { (void)d, (void)t; }
 static void tex_before_read(Dev *d, const Tex *t) { (void)d, (void)t; }
 
 /* What texture slot `i` of the table holds: the pixel shader's, else the first of the other stages' that has one bound (they share the kernel's units). */
@@ -943,14 +948,14 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
   for (UINT k = 0; k < 5; ++k) if (declaring[k] && declaring[k]->wider) view_count = SRV_SLOTS;      /* (a register above t15: its own slot, which no plan moves) */
   /* (what views drew into the textures sampled goes into them first: rtshadow.inc) */
   for (UINT i = 0; i < view_count; ++i) if (slot_view(c, i) && slot_view(c, i)->tex) tex_sync(d, slot_view(c, i)->tex);
-  /* (a texture the list's draws sampled cannot become its target: the kernel keeps it bound as a texture for the whole list; a view with a target of its own is
-   * drawn into there, loaded from the texture when that changed) */
+  /* (a texture the list's draws sampled becomes its target with nothing sent: tex_before_draw; a view with a target of its own is drawn into there, loaded from
+   * the texture when that changed) */
   for (UINT i = 0; i < c->rtv_count; ++i) {
     if (c->rtv[i]->scratch) rtv_load(d, c->rtv[i], FALSE);
     else if (c->rtv[i]->buf) rtv_buffer_load(d, c->rtv[i]);      /* (a buffer's: its target holds the buffer's elements) */
-    else tex_before_write(d, c->rtv[i]->tex);
+    else tex_before_draw(d, c->rtv[i]->tex);
   }
-  if (c->dsv) tex_before_write(d, c->dsv->tex);
+  if (c->dsv) tex_before_draw(d, c->dsv->tex);
   /* (sampled after the list has drawn into it, cleared it or copied into it, it is as the list left it: tex_before_read) */
   for (UINT i = 0; i < view_count; ++i) if (slot_view(c, i) && slot_view(c, i)->tex) tex_before_read(d, slot_view(c, i)->tex);
   {
@@ -1615,7 +1620,7 @@ static void STDMETHODCALLTYPE ctx_ClearRenderTargetView(Ctx *c, ID3D11RenderTarg
   const UINT8 mask = v->plane_format ? (v->plane ? 3 : 1) : tex_format_mask(v->tex->fmt);
   for (UINT k = 0; k < 4; ++k) if (!(mask >> k & 1)) kept[k] = k == 3 ? 1.0f : 0.0f;
   if (v->scratch) rtv_load(c->dev, v, TRUE);      /* (all of it: nothing to load) */
-  else tex_before_write(c->dev, v->tex);
+  else tex_before_draw(c->dev, v->tex);
   ID3D12GraphicsCommandList_ClearRenderTargetView(c->dev->list, v->handle, kept, 0, NULL);
   v->tex->used = v->tex->written = c->dev->epoch;
   c->dev->recorded = 1;
@@ -1641,7 +1646,7 @@ static void STDMETHODCALLTYPE ctx_ClearDepthStencilView(Ctx *c, ID3D11DepthStenc
     if (flags & D3D11_CLEAR_DEPTH) p->depth = depth;
     if (flags & D3D11_CLEAR_STENCIL) p->stencil = stencil;
   }
-  tex_before_write(d, v->tex);
+  tex_before_draw(d, v->tex);
   ID3D12GraphicsCommandList_ClearDepthStencilView(d->list, v->handle, (D3D12_CLEAR_FLAGS)(flags & 3), depth, stencil, 0, NULL);
   v->tex->used = v->tex->written = d->epoch;
   d->recorded = 1;

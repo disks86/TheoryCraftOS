@@ -69,6 +69,8 @@ typedef struct TcosKernelVulkan {
 /* The table (the same object every call). The backend opens the system's render node when an instance is made: vkCreateInstance fails
  * (VK_ERROR_INCOMPATIBLE_DRIVER) when the machine has no virtio-gpu with the Venus context type, blobs and a host-visible window. */
 const TcosKernelVulkan *tcos_kernel_vulkan(void);
+/* The virtio-gpu blob resource a mapped allocation is (0: not mapped): what a scanout can show (VenusDevice::present). */
+uint32_t tcos_kernel_vulkan_memory_resource(VkDeviceMemory memory);
 /* Whether the system's render node offers Venus with the wire format this protocol speaks (opens and closes a probe session). */
 bool tcos_kernel_vulkan_available(void);
 

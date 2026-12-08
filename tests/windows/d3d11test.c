@@ -526,6 +526,39 @@ static void test_sampled_after_drawn(void) {
     check(blue(pixel(SIZE / 4, SIZE * 5 / 8)) == 255, "sampled after the list drew into it: what the list drew");
     check(blue(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 0 && red(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 0, "... and what it drew after that, for the draw that follows");
     ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+    /* The other way round, as a blur that goes back and forth between two targets does it: the texture sampled (black, on the left), then drawn into - a blue
+     * triangle that covers it, by a draw, not a clear -, then sampled again (on the right), with nothing sent in between. The first draw has what the texture held
+     * when it was recorded, the second what the draw into it left. */
+    {
+      ID3D11Buffer *blue_triangle = triangle(0.5f, 0.0f, 0.0f, 1.0f);
+      const D3D11_VIEWPORT small = {0, 0, 2, 2, 0, 1};
+      begin(NULL);
+      clear(0, 0, 0);
+      bind_floats(vertices);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+      ID3D11DeviceContext_PSSetSamplers(g_context, 0, 1, &sampler);
+      ID3D11DeviceContext_RSSetViewports(g_context, 1, &left);
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+      ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &into, NULL);
+      ID3D11DeviceContext_RSSetViewports(g_context, 1, &small);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+      set_matrix(4, 4, 0, 0);      /* (the triangle covers the whole of the 2 x 2 texture) */
+      bind_floats(blue_triangle);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      begin(NULL);
+      bind_floats(vertices);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_tex, NULL, 0);
+      ID3D11DeviceContext_RSSetViewports(g_context, 1, &right);
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &view);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      read_target();
+      check(blue(pixel(SIZE / 4, SIZE * 5 / 8)) == 0 && red(pixel(SIZE / 4, SIZE * 5 / 8)) == 0, "drawn into after the list sampled it: the draw before has what it held then");
+      check(blue(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 255 && red(pixel(SIZE * 3 / 4, SIZE * 5 / 8)) == 0, "... and the draw after what was drawn into it");
+      ID3D11DeviceContext_PSSetShaderResources(g_context, 0, 1, &none);
+      if (blue_triangle) ID3D11Buffer_Release(blue_triangle);
+    }
     if (vertices) ID3D11Buffer_Release(vertices);
   }
   if (sampler) ID3D11SamplerState_Release(sampler);

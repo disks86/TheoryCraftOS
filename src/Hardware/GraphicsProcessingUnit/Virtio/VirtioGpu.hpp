@@ -134,6 +134,8 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   // Shows resource `id` (size w x h) on the screen and flushes it. The 2D screen comes back
   // on the next present() of this class.
   bool show_resource(uint32_t id, uint32_t width, uint32_t height);
+  bool show_host_pixels(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride_bytes) override;
+  void forget_host_pixels(uint32_t resource) override;
   allocators::IAllocator& allocator() { return *allocator_; }
   // The PCI function it is (what the render node's /sys entries describe) and its configuration space.
   const PciDeviceInfo& pci_device() const { return device_; }
@@ -288,6 +290,7 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   uint64_t resource_bytes_ = 0;   // live 3D resources, see add_resource_bytes()
   uint32_t screen_resource_ = 0;  // the 2D framebuffer resource
   uint32_t shown_resource_ = 0;   // what the scanout currently shows
+  uint32_t refused_blob_ = 0;     // a blob the host would not show (show_host_pixels): not asked again
   ByteView backing_;
   uint32_t current_ = 0;
   // The size the host gave the first display when the driver started (its window, QEMU's xres/yres), offered as the mode after the fixed ones when

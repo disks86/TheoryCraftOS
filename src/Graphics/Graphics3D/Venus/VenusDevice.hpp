@@ -30,7 +30,8 @@
 //    with a dynamic offset. Textures, storage buffers and images are descriptor sets of the pipeline's layout, made once per binding shape and reused.
 //  - submit() records the CommandRecorder's list into a Vulkan command buffer, submits it and waits for its fence: every call that comes after it sees its results
 //    (as the interface says), and nothing it used can be in flight when it returns.
-//  - present() copies the image into the virtio-gpu's own 2D screen (VirtioGpu::blit + present), which every monitor layout and the console already use.
+//  - present() copies the image into host-visible memory that the virtio-gpu shows where it is (IGraphicsProcessingUnit::show_host_pixels: a blob scanout), or,
+//    where that cannot be, into the virtio-gpu's own 2D screen (VirtioGpu::blit + present), which every monitor layout and the console already use.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"

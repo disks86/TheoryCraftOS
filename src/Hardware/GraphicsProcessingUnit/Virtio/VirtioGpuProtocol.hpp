@@ -133,6 +133,15 @@ struct SetScanout {
   uint32_t scanout_id, resource_id;
 };
 
+// SET_SCANOUT_BLOB: a scanout shows a rectangle of a blob resource whose bytes are rows of pixels (plane 0's stride and offset; the other planes are unused).
+struct SetScanoutBlob {
+  ControlHeader header;
+  Rect rect;
+  uint32_t scanout_id, resource_id, width, height, format, padding;
+  uint32_t strides[4], offsets[4];
+};
+static_assert(sizeof(SetScanoutBlob) == 96, "wire size");
+
 struct ResourceFlush {
   ControlHeader header;
   Rect rect;
