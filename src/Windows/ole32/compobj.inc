@@ -56,6 +56,9 @@ static LONG g_mta_usage;              /* CoIncrementMTAUsage calls not yet undon
 static BOOL g_main_sta_taken;
 static DWORD g_main_sta_thread;
 static BOOL g_security_initialized;
+/* The blanket new proxies start with (CoInitializeSecurity can change it): connect-level authentication, identify-level impersonation, as on Windows. */
+static DWORD g_default_authn_level = RPC_C_AUTHN_LEVEL_CONNECT;
+static DWORD g_default_impersonation = RPC_C_IMP_LEVEL_IDENTIFY;
 
 typedef struct InitSpy { struct InitSpy *next; IInitializeSpy *spy; DWORD id; DWORD thread; } InitSpy;
 static InitSpy *g_init_spies;
@@ -890,10 +893,15 @@ EXPORT HRESULT WINAPI CoGetInstanceFromIStorage(COSERVERINFO *server, CLSID *cls
 
 EXPORT HRESULT WINAPI CoInitializeSecurity(PSECURITY_DESCRIPTOR sd, LONG count, SOLE_AUTHENTICATION_SERVICE *services, void *reserved1, DWORD level, DWORD impersonation,
                                            void *auth_list, DWORD capabilities, void *reserved3) {
-  (void)sd; (void)count; (void)services; (void)reserved1; (void)level; (void)impersonation; (void)auth_list; (void)capabilities; (void)reserved3;
+  (void)sd; (void)count; (void)services; (void)reserved1; (void)auth_list; (void)capabilities; (void)reserved3;
   if (!com_initialized()) return CO_E_NOTINITIALIZED;
+  if ((level > RPC_C_AUTHN_LEVEL_PKT_PRIVACY && level != RPC_C_AUTHN_LEVEL_DEFAULT) || impersonation > RPC_C_IMP_LEVEL_DELEGATE) return E_INVALIDARG;
   lock();
+  if (g_security_initialized) { unlock(); return RPC_E_TOO_LATE; }      /* (once per process, as on Windows) */
   g_security_initialized = TRUE;
+  /* (the blanket the process's proxies start with; RPC_C_AUTHN_LEVEL_DEFAULT and RPC_C_IMP_LEVEL_DEFAULT keep COM's own) */
+  if (level != RPC_C_AUTHN_LEVEL_DEFAULT) g_default_authn_level = level;
+  if (impersonation != RPC_C_IMP_LEVEL_DEFAULT) g_default_impersonation = impersonation;
   unlock();
   return S_OK;
 }
@@ -925,12 +933,31 @@ EXPORT HRESULT WINAPI CoCopyProxy(IUnknown *proxy, IUnknown **copy) {
   IClientSecurity_Release(cs);
   return hr;
 }
+/* The server's side of the call this thread carries out: its call context's IServerSecurity (remote.inc), as Windows' functions are. */
 EXPORT HRESULT WINAPI CoQueryClientBlanket(DWORD *authn, DWORD *authz, OLECHAR **server, DWORD *level, DWORD *impersonation, RPC_AUTHZ_HANDLE *privs, DWORD *caps) {
-  (void)authn; (void)authz; (void)server; (void)level; (void)impersonation; (void)privs; (void)caps;
-  return RPC_E_CALL_COMPLETE;
+  IServerSecurity *security = NULL;
+  HRESULT hr = CoGetCallContext(&IID_IServerSecurity, (void **)&security);
+  if (FAILED(hr)) return hr;
+  hr = IServerSecurity_QueryBlanket(security, authn, authz, server, level, impersonation, privs, caps);
+  IServerSecurity_Release(security);
+  return hr;
 }
-EXPORT HRESULT WINAPI CoImpersonateClient(void) { return RPC_E_CALL_COMPLETE; }
-EXPORT HRESULT WINAPI CoRevertToSelf(void) { return S_OK; }
+EXPORT HRESULT WINAPI CoImpersonateClient(void) {
+  IServerSecurity *security = NULL;
+  HRESULT hr = CoGetCallContext(&IID_IServerSecurity, (void **)&security);
+  if (FAILED(hr)) return hr;
+  hr = IServerSecurity_ImpersonateClient(security);
+  IServerSecurity_Release(security);
+  return hr;
+}
+EXPORT HRESULT WINAPI CoRevertToSelf(void) {
+  IServerSecurity *security = NULL;
+  HRESULT hr = CoGetCallContext(&IID_IServerSecurity, (void **)&security);
+  if (FAILED(hr)) return hr;
+  hr = IServerSecurity_RevertToSelf(security);
+  IServerSecurity_Release(security);
+  return hr;
+}
 EXPORT HRESULT WINAPI CoSwitchCallContext(IUnknown *new_context, IUnknown **old_context) {
   ThreadData *td = thread_data(TRUE);
   if (!td || !old_context) return E_INVALIDARG;

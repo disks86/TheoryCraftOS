@@ -51,6 +51,7 @@
 typedef int PROPVAR_CHANGE_FLAGS;
 
 #include "../tcos_chkstk.h"      /* (the compiler's stack probe: the stack grows through its guard page) */
+#include "../tcos_com_call.h"      /* (the call context's description for rpcrt4.dll) */
 
 #define EXPORT __declspec(dllexport)
 
