@@ -18,8 +18,9 @@
 
 // Display Settings. At the top is a picture of the monitors (a MonitorMap): drag a monitor next to another to set where it is in relation to
 // the others, and the desktop follows at once. Click one to select it; under the picture are what it says about itself (maker, serial number,
-// physical size and density, native mode) and what it shows now, and three lists to change that: the resolution, the refresh rate and the scale
-// (the DPI of the desktop: 100 % is 96 dpi, 200 % 192 dpi). The lists offer only what the monitor and the graphics device can both do: the
+// physical size and density, native mode) and what it shows now, and four lists to change that: the resolution, the refresh rate, the orientation
+// (Landscape, Portrait and both flipped: how the monitor stands, its picture turned to match) and the scale (the DPI of the desktop: 100 % is
+// 96 dpi, 200 % 192 dpi). The lists offer only what the monitor and the graphics device can both do: the
 // resolutions are those of the monitor's EDID that the device can show, the refresh rates those the monitor takes at the chosen resolution (and the
 // device can set; a device that cannot set one shows the rate in use, greyed), the scales those that leave at least 640x480 on the monitor.
 // Make Primary puts the taskbar on the selected monitor.
@@ -65,7 +66,7 @@ class DisplaySettings : public gui::Frame {
  public:
   static constexpr uint32_t kInfoLines = 5, kMaxResolutions = 64, kMaxRates = 16, kMaxScales = 8, kConfirmSeconds = 15, kMoreSeconds = 60;
   // The window's height, and what the Graphics group adds to it (the group takes most of the free space under the lists first).
-  static constexpr uint32_t kHeight = 500, kGraphicsHeight = 104, kGraphicsSlack = 44;
+  static constexpr uint32_t kHeight = 528, kGraphicsHeight = 104, kGraphicsSlack = 44;
 
   explicit DisplaySettings(allocators::IAllocator& allocator);
 
@@ -124,6 +125,8 @@ class DisplaySettings : public gui::Frame {
   gui::DropDown& resolution_list() { return resolution_; }
   gui::DropDown& refresh_list() { return refresh_; }
   gui::DropDown& scale_list() { return scale_; }
+  // Landscape, Portrait, Landscape (flipped), Portrait (flipped): item i turns the monitor by i quarter turns clockwise (hardware::MonitorRotation).
+  gui::DropDown& orientation_list() { return orientation_; }
   gui::Label& info_line(uint32_t index) { return info_[index]; }
   gui::Button& primary_button() { return primary_button_; }
   gui::Button& apply_button() { return apply_button_; }
@@ -151,6 +154,7 @@ class DisplaySettings : public gui::Frame {
   static void on_cancel(void* self, gui::Control&);
   static void on_restore(void* self, gui::Control&);
   static void on_list_chosen(void* self, gui::Control&);
+  static void on_orientation_chosen(void* self, gui::Control&);
   static void on_move_left(void* self, gui::Control&);
   static void on_move_right(void* self, gui::Control&);
   static void on_move_up(void* self, gui::Control&);
@@ -161,7 +165,10 @@ class DisplaySettings : public gui::Frame {
   void update_graphics();            // the Graphics group, from the switch's state
   void show_keep_question();         // (again, with the seconds that are left)
   void fill_lists();                 // the three lists for the selected monitor (what is in use is chosen)
-  void fill_dependent_lists();       // the refresh rates and scales for the resolution chosen in the first list
+  // The refresh rates, orientations and scales for the resolution chosen in the first list; `keep_orientation`: the orientation chosen stays
+  // chosen (else the one in use is).
+  void fill_dependent_lists(bool keep_orientation = false);
+  hardware::MonitorRotation chosen_rotation() const;
   void update_details();
   void update_buttons();
   bool make_real();                  // the applier, or true without one
@@ -177,7 +184,7 @@ class DisplaySettings : public gui::Frame {
   MonitorMap map_;
   StackColumn body_;       // top to bottom, the order Tab takes: the picture, the details, the lists, the buttons
   StackRow buttons_;       // left to right: Make Primary, Restore Previous, the space, OK, Cancel, Apply
-  gui::Panel details_, settings_, resolution_row_, refresh_row_, scale_row_, filler_, spacer_, gap_a_, gap_b_, gap_c_;
+  gui::Panel details_, settings_, resolution_row_, refresh_row_, orientation_row_, scale_row_, filler_, spacer_, gap_a_, gap_b_, gap_c_;
   gui::Panel graphics_, graphics_row_;   // the Graphics group, and the row its button is in (left aligned)
   gui::Label graphics_heading_, graphics_line_, graphics_note_;
   gui::Button graphics_button_;
@@ -186,8 +193,8 @@ class DisplaySettings : public gui::Frame {
   gui::ContextMenu map_menu_;
   gui::MenuItem *primary_item_ = nullptr, *move_items_[4] = {};
   gui::Label info_[kInfoLines];
-  gui::Label resolution_label_, refresh_label_, scale_label_;
-  gui::DropDown resolution_, refresh_, scale_;
+  gui::Label resolution_label_, refresh_label_, orientation_label_, scale_label_;
+  gui::DropDown resolution_, refresh_, orientation_, scale_;
   gui::Button primary_button_, restore_button_, ok_button_, cancel_button_, apply_button_;
   hardware::MonitorMode resolutions_[kMaxResolutions];
   uint32_t resolution_count_ = 0;

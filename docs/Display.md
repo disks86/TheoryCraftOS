@@ -1,4 +1,4 @@
-# Display scale (HiDPI)
+# Display scale (HiDPI) and rotation
 
 Display Settings gives each monitor a scale from 100 % to 400 %, in steps of 25 % (`hardware::SystemMonitors::set_scale`). The desktop's layout is in **units**: a monitor's
 rectangle is its pixels divided by its scale (`MonitorLayout`), and the desktop, its windows, input and every program's coordinates are in units.
@@ -143,6 +143,45 @@ surface rectangles, and the cursor. It also sets the system DPI to 96 x the scal
 - Messages a program posts or sends itself keep the coordinates it put in them. The `WM_SYSCOMMAND` the desktop uses to place a window carries
   device pixels, which go back to the kernel unread.
 
+## Rotation
+
+A monitor can stand turned: `MonitorSlot::rotation` (`hardware::MonitorRotation`, `src/Hardware/Monitor/MonitorRotation.hpp`) says how far it is
+turned clockwise from its natural position. `Rotate90` is a monitor whose top edge is now on the right, Linux's
+`DRM_MODE_PANEL_ORIENTATION_RIGHT_UP` (the Steam Deck's 800x1280 panel). DRM shows that with `DRM_MODE_ROTATE_270`, because its rotations are
+anticlockwise.
+
+- **The layout.** A slot keeps its mode as the monitor scans it out (`physical_width` x `physical_height`), and its rectangle is that mode turned
+  and divided by the scale. A 800x1280 panel turned 90 has a 1280x800 rectangle. `MonitorLayout::set_rotation` turns a monitor and places it next
+  to the others again if it now overlaps one, as a mode change does. `SystemMonitors::set_rotation` also drops a scale that no longer leaves
+  640x480 the other way up. The surface still holds every monitor's pixels as they scan out (`physical_placements`), so the display device and
+  its driver know nothing of rotation.
+- **Drawing.** The desktop is drawn upright and turned on its way to the monitor's pixels:
+  - `MonitorDisplay` (one scale): a turned monitor always goes through it (`SystemMonitors::needs_compositing`). Its damage is gathered into
+    strips of `kRotateBlock` (16) pixel rows. Each strip is filled in 16 x 16 blocks, so the gather walks at most 16 source rows while their lines
+    are in L1, and each strip is blitted as one rectangle. Scaling uses the same column and row maps, so a turned and scaled monitor costs one
+    pass.
+  - `MonitorRenderers` (mixed scales): a turned monitor's view has its turned size, and `Placed` turns what the software renderer presents
+    (blits, fills, pixels). While any monitor is turned the views are drawn on the CPU (no GPU compose).
+  - `rotate_gather` checks the area, the output and every source row and column it reads once per call against the views it was given, and then
+    indexes without a check per pixel.
+- **Input.** A tablet, a touchscreen and a pen report positions over the pixels as they are shown (QEMU's window shows the surface; a panel's
+  touchscreen is mounted with the panel), not over the desktop. The desktop's input pump asks `SystemMonitors::absolute_to_desktop`
+  (`Desktop::set_absolute_map`, set in `main.cpp`): the position is scaled to the display device's surface, the monitor whose pixels hold it is
+  found (`MonitorLayout::surface_to_desktop`, the nearest one in a gap), and the pixel is turned back and divided by that monitor's scale. This
+  also makes an absolute device correct on several monitors whose layout is not their row of pixels. Relative mice move in desktop units and
+  need nothing.
+- **Built-in panels mounted turned.** `SystemMonitors::set_panel_orientation(rotation, native width, native height)`. The kernel calls it after
+  reading SMBIOS when `valve::identify` knows the machine (the Deck LCD "Jupiter" and OLED "Galileo": `Rotate90`, 800x1280). The built-in
+  panel is the monitor on an `Internal` connector, or the only monitor of a display device without connectors (the firmware's framebuffer). It
+  is turned whenever it runs at its native portrait scan-out, and shown as it is at that size turned. The Deck's GOP framebuffer is already
+  1280x800, so on the firmware framebuffer nothing changes. This is applied at start, when the quirk is set, and on every resolution change.
+- **Display Settings** has an Orientation list between the refresh rate and the scale: Landscape, Portrait, Landscape (flipped) and Portrait
+  (flipped). Each is named by the shape the desktop gets at the chosen resolution, so on the Deck `Rotate90` is "Landscape". Like the other
+  settings it is asked about ("Keep these display settings?", Revert by default), and Restore Previous takes it back (`SystemMonitors::State`
+  holds the slots' rotation).
+- **Testing in QEMU.** `-DTCOS_DISPLAY_ROTATION=90` (or 0, 180, 270) turns the primary monitor at boot. The QEMU window then shows the desktop on
+  its side, as an unrotated panel would scan it out.
+
 ## The screen size at boot
 
 The boot switches the display GPU to 1024 x 768 before it prints anything (`src/main.cpp`), and a GPU that shows one display keeps the size its screen
@@ -153,6 +192,18 @@ fixed list when it is not one of them (`VirtioGpu::host_mode_`, taken when the d
 starts at 1024 x 768.
 
 ## Not done
+
+- Rotation:
+  - The rotation is not saved across boots (neither is the rest of the layout). Panels with a known mounting come back turned from the SMBIOS
+    quirk. Only Valve's machines are in that table: Linux's other `drm_panel_orientation_quirks` entries (GPD, OneXPlayer, Lenovo and Asus
+    tablets) are not carried over. EDID has no field for the mounting. DisplayID 2.0 can report it, but no panel seen so far does, so nothing
+    reads it.
+  - Turned monitors are always composed on the CPU, including when a GPU device could compose them. Display planes that rotate in hardware
+    (AMD DCN, Intel display rotation, `DRM_MODE_ROTATE_*` for Linux programs) are not used, and Linux programs that read a connector's
+    `panel orientation` property are not told it.
+  - The console shown when the desktop ends (`show_single_display`) is not turned.
+  - A touchscreen on one of several monitors spans the whole surface, not only its own monitor: nothing says which monitor a touch device
+    belongs to.
 
 - Monitors at different scales:
   - X programs are not told per monitor (one screen, one `Xft.dpi`: the largest scale); their pictures are filtered down on smaller monitors.
@@ -190,4 +241,6 @@ starts at 1024 x 768.
 | The desktop at scale 2: the session told 2, a window enlarged, then drawn on the device at twice its place when the program draws at the scale | `tests/run_host_tests.sh GuiTest` (`test_windows_hidpi`) |
 | Wayland at 200 % and 150 % (`wl_output.scale` 2, fractional 180, a fractional client's viewported buffer drawn 1:1) | `tests/run_host_tests.sh WaylandServerTest` (`test_mapping`) |
 | Windows DPI virtualization at 200 % and 150 %, the change from one to the other (`WM_DPICHANGED` with 144 dpi and the suggested rectangle, applied by DefWindowProc; the unaware window's units unchanged), and DPI hosting (a default-hosting child takes the aware tree's awareness, `SetParent` across awarenesses refused, a mixed-hosting unaware child of an aware window drawn on its own surface and scaled into the window's, put back over what the window paints). An unaware program: its rectangles, client size, surface size and drawing, mouse lParam and `MSG.pt`, `GetCursorPos`, DPI and screen metrics, and moves both from the desktop (`WM_SIZE` in units) and from the program. An aware program: device-pixel rectangles, 192 dpi, its mouse, and its surface drawn 1:1. The desktop in units both ways | `tests/run_host_tests.sh Win32kUserTest` (`test_dpi_virtualization`) |
+| Rotation: the mappings (every pixel and rectangle of every rotation, inverse, bijective), the blocked gather against a per-pixel reference (random sizes, areas, scales, bases, pitches) and damaged arguments refused (areas past the edge, short outputs and sources, maps out of range, a flipped bit), the layout's turned rectangles and surface-to-desktop mapping, `MonitorDisplay` and `MonitorRenderers` with turned and scaled monitors, the Deck's panel turned at 800x1280 only, absolute input through it, the scale dropped when turning | `tests/run_host_tests.sh MonitorRotationTest` |
+| Display Settings' Orientation list (named choices, apply, the keep question, Revert) and the input pump's absolute map | `tests/run_host_tests.sh GuiTest` |
 | No regression at scale 1 in a real run: `tests/windows/user32test.c` in QEMU | `scripts/winetest.sh user32 tcos` |

@@ -287,6 +287,9 @@ class Desktop {
   // The pens: a pen over a program's window that reads pens (a Wayland client with a tablet seat) goes to it, else it moves the pointer. `emulation`, if
   // given, is the mouse made of the same pens (hardware::PenMouse), which is turned off: the desktop does that itself. Call before the input runs.
   void set_pens(hardware::IPen* pens, hardware::PenMouse* emulation);
+  // Where an absolute position (tablet, touchscreen, pen) is on the desktop, when the monitors' pixels are not the desktop as it is (a monitor
+  // turned or scaled): see gui::InputPump::set_absolute_map. Null: scaled to the desktop.
+  void set_absolute_map(gui::InputPump::AbsoluteMap map, void* context) { input_.set_absolute_map(map, context); }
   Win32Windows& wayland_windows() { return wayland_windows_; }
   // The machine's figures for the computer manager (nullptr: none). It must outlive the desktop.
   void set_system_monitor(ISystemMonitor* monitor) { computer_manager_.set_monitor(monitor); }

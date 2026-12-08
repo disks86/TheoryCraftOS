@@ -41,13 +41,15 @@ uint32_t MonitorLayout::enabled_count() const {
   return n;
 }
 
-bool MonitorLayout::add(uint32_t id, uint32_t width, uint32_t height) {
+bool MonitorLayout::add(uint32_t id, uint32_t width, uint32_t height, MonitorRotation rotation) {
   if (slots_.count() >= kMaxMonitors || find(id) >= 0 || width == 0 || height == 0) return false;
   MonitorSlot slot;
   slot.id = id;
-  slot.rect = {slots_.count() ? bounds().right() : 0, 0, width, height};   // (to the right of the others)
   slot.physical_width = width;
   slot.physical_height = height;
+  slot.rotation = rotation;
+  const MonitorSize turned = slot.oriented_size();
+  slot.rect = {slots_.count() ? bounds().right() : 0, 0, turned.width, turned.height};   // (to the right of the others)
   slot.primary = slots_.count() == 0;
   if (!slots_.push_back(slot)) [[unlikely]] return false;
   pack_row();
@@ -102,11 +104,12 @@ bool MonitorLayout::resize(uint32_t id, uint32_t width, uint32_t height) {
   const int32_t i = find(id);
   if (i < 0 || width == 0 || height == 0) return false;
   MonitorSlot& slot = slots_[static_cast<uint64_t>(i)];
-  slot.rect.width = width;
-  slot.rect.height = height;
   slot.physical_width = width;   // (a plain resize is a mode of that size at 100 %)
   slot.physical_height = height;
   slot.scale_percent = 100;
+  const MonitorSize turned = slot.oriented_size();
+  slot.rect.width = turned.width;
+  slot.rect.height = turned.height;
   pack_row();
   return true;
 }
@@ -244,8 +247,9 @@ bool MonitorLayout::set_mode(uint32_t id, uint32_t width, uint32_t height, uint3
   slot.physical_width = width;
   slot.physical_height = height;
   slot.scale_percent = scale_percent;
-  slot.rect.width = logical_size(width, scale_percent);
-  slot.rect.height = logical_size(height, scale_percent);
+  const MonitorSize turned = slot.oriented_size();
+  slot.rect.width = logical_size(turned.width, scale_percent);
+  slot.rect.height = logical_size(turned.height, scale_percent);
   // Grown over a neighbour: it goes to the nearest free place beside the others (which may be where it is not).
   bool over = false;
   for (uint64_t k = 0; k < slots_.count(); ++k)
@@ -386,6 +390,50 @@ void MonitorLayout::repair() {
     x += static_cast<int32_t>(slots_[i].rect.width);
   }
   normalize();
+}
+
+bool MonitorLayout::set_rotation(uint32_t id, MonitorRotation rotation) {
+  const int32_t i = find(id);
+  if (i < 0) return false;
+  MonitorSlot& slot = slots_[static_cast<uint64_t>(i)];
+  if (slot.rotation == rotation) return true;
+  slot.rotation = rotation;
+  if (slot.physical_width == 0 || slot.physical_height == 0) [[unlikely]] return true;   // (no mode yet: the rectangle follows when one is set)
+  return set_mode(id, slot.physical_width, slot.physical_height, slot.scale_percent ? slot.scale_percent : 100);
+}
+
+bool MonitorLayout::surface_to_desktop(ArrayView<const ScanoutPlacement> physical, uint32_t sx, uint32_t sy, int32_t* x, int32_t* y) const {
+  const MonitorSlot* best = nullptr;
+  const ScanoutPlacement* best_place = nullptr;
+  uint64_t best_distance = ~uint64_t{0};
+  for (uint64_t i = 0; i < slots_.count(); ++i) {
+    const MonitorSlot& s = slots_[i];
+    if (!s.enabled) continue;
+    for (const ScanoutPlacement& p : physical) {
+      if (p.connector != s.id || p.width == 0 || p.height == 0) continue;
+      // The distance from the pixel to the placement (0 inside it): a pixel off every monitor goes to the nearest.
+      const uint64_t dx = sx < p.x ? p.x - sx : sx - p.x >= p.width ? uint64_t{sx} - p.x - p.width + 1 : 0;
+      const uint64_t dy = sy < p.y ? p.y - sy : sy - p.y >= p.height ? uint64_t{sy} - p.y - p.height + 1 : 0;
+      const uint64_t d = dx * dx + dy * dy;
+      if (d < best_distance) {
+        best_distance = d;
+        best = &s;
+        best_place = &p;
+      }
+    }
+  }
+  if (!best) return false;
+  const ScanoutPlacement& p = *best_place;
+  // The pixel on the monitor (clamped into it), turned back to the way the user sees it.
+  const uint32_t px = sx < p.x ? 0 : sx - p.x >= p.width ? p.width - 1 : sx - p.x;
+  const uint32_t py = sy < p.y ? 0 : sy - p.y >= p.height ? p.height - 1 : sy - p.y;
+  const MonitorPoint o = rotate_to_oriented(best->rotation, MonitorSize{p.width, p.height}, MonitorPoint{px, py});
+  const MonitorSize turned = rotated_size(best->rotation, MonitorSize{p.width, p.height});
+  // Then into the monitor's rectangle (its pixels are its rectangle at its scale, whatever the scale).
+  const uint64_t lx = uint64_t{o.x} * best->rect.width / turned.width, ly = uint64_t{o.y} * best->rect.height / turned.height;
+  *x = best->rect.x + static_cast<int32_t>(lx < best->rect.width ? lx : best->rect.width - 1);
+  *y = best->rect.y + static_cast<int32_t>(ly < best->rect.height ? ly : best->rect.height - 1);
+  return true;
 }
 
 }  // namespace hardware

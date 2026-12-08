@@ -858,6 +858,7 @@ add_executable(BOOTX64
   src/Hardware/Monitor/Monitor.cpp
   src/Hardware/Monitor/MonitorDisplay.cpp
   src/Hardware/Monitor/MonitorRenderers.cpp
+  src/Hardware/Monitor/MonitorRotation.cpp
   src/Hardware/Monitor/MonitorLayout.cpp
   src/Hardware/Monitor/SystemMonitors.cpp
   src/Hardware/MidiDevice/Mpu401.cpp
@@ -1782,6 +1783,13 @@ target_compile_definitions(BOOTX64 PRIVATE "TCOS_WINGET_SELFTEST_RUN_ARGUMENTS=\
 option(TCOS_WINGET_SELFTEST_KEEP "Leave the package of TCOS_WINGET_SELFTEST installed (to read its files out of the image afterwards)" OFF)
 if(TCOS_WINGET_SELFTEST_KEEP)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_WINGET_SELFTEST_KEEP=1)
+endif()
+set(TCOS_DISPLAY_ROTATION "" CACHE STRING "Turn the primary monitor by this many degrees clockwise at boot (0, 90, 180 or 270; testing display rotation)")
+if(NOT TCOS_DISPLAY_ROTATION STREQUAL "")
+  if(NOT TCOS_DISPLAY_ROTATION MATCHES "^(0|90|180|270)$")
+    message(FATAL_ERROR "TCOS_DISPLAY_ROTATION must be 0, 90, 180 or 270")
+  endif()
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_DISPLAY_ROTATION=${TCOS_DISPLAY_ROTATION})
 endif()
 set(TCOS_AUTORUN "" CACHE STRING "A program on the primary disk to start when the desktop is up")
 set(TCOS_AUTORUN_ARGUMENTS "" CACHE STRING "Its arguments (;-separated)")

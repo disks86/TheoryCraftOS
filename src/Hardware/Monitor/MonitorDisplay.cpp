@@ -61,6 +61,10 @@ bool MonitorDisplay::update(const MonitorLayout& layout, const ScanoutPlacement*
     e.pw = place->width;
     e.ph = place->height;
     e.scale = s.scale_percent ? s.scale_percent : 100;
+    e.rotation = s.rotation;
+    const MonitorSize turned = rotated_size(e.rotation, MonitorSize{e.pw, e.ph});
+    e.ow = turned.width;
+    e.oh = turned.height;
     for (const MonitorTarget& t : targets) {   // (a monitor of another GPU: its pixels are on that GPU's surface)
       if (t.id != s.id) continue;
       if (!t.gpu) return false;
@@ -75,9 +79,12 @@ bool MonitorDisplay::update(const MonitorLayout& layout, const ScanoutPlacement*
       e.device = d + 1;
       break;
     }
-    if (e.scale != e.unit || e.lx != static_cast<int32_t>(e.px) || e.ly != static_cast<int32_t>(e.py) || e.lw != e.pw || e.lh != e.ph || e.device) scaling = true;
-    if (e.scale != e.unit) map_words += uint64_t{e.pw} + e.ph;
-    if (e.pw > widest) widest = e.pw;
+    const bool turned_entry = e.rotation != MonitorRotation::Rotate0;
+    if (e.scale != e.unit || turned_entry || e.lx != static_cast<int32_t>(e.px) || e.ly != static_cast<int32_t>(e.py) || e.lw != e.pw || e.lh != e.ph || e.device)
+      scaling = true;
+    if (e.scale != e.unit || turned_entry) map_words += uint64_t{e.ow} + e.oh;
+    const uint32_t buffer = turned_entry ? e.pw * kRotateBlock : e.pw;   // (a turned monitor is copied in strips of kRotateBlock rows)
+    if (buffer > widest) widest = buffer;
     if (e.lx + static_cast<int32_t>(e.lw) > right) right = e.lx + static_cast<int32_t>(e.lw);
     if (e.ly + static_cast<int32_t>(e.lh) > bottom) bottom = e.ly + static_cast<int32_t>(e.lh);
   }
@@ -92,15 +99,16 @@ bool MonitorDisplay::update(const MonitorLayout& layout, const ScanoutPlacement*
   uint32_t* next = maps;
   for (uint32_t i = 0; i < n; ++i) {
     Entry& e = fresh[i];
-    if (e.scale == e.unit) continue;
+    if (e.scale == e.unit && e.rotation == MonitorRotation::Rotate0) continue;
     e.xmap = next;
-    next += e.pw;
+    next += e.ow;
     e.ymap = next;
-    next += e.ph;
-    for (uint32_t x = 0; x < e.pw; ++x) e.xmap[x] = static_cast<uint32_t>(uint64_t{x} * e.unit / e.scale);   // (the column the pixel shows)
-    for (uint32_t y = 0; y < e.ph; ++y) e.ymap[y] = static_cast<uint32_t>(uint64_t{y} * e.unit / e.scale);
-    for (uint32_t x = 0; x < e.pw; ++x) if (e.xmap[x] >= e.lw) e.xmap[x] = e.lw - 1;      // (never past the monitor's part of the picture)
-    for (uint32_t y = 0; y < e.ph; ++y) if (e.ymap[y] >= e.lh) e.ymap[y] = e.lh - 1;
+    next += e.oh;
+    // (in the orientation the user sees: the column the pixel shows; identity at the render scale, for a monitor that is only turned)
+    for (uint32_t x = 0; x < e.ow; ++x) e.xmap[x] = static_cast<uint32_t>(uint64_t{x} * e.unit / e.scale);
+    for (uint32_t y = 0; y < e.oh; ++y) e.ymap[y] = static_cast<uint32_t>(uint64_t{y} * e.unit / e.scale);
+    for (uint32_t x = 0; x < e.ow; ++x) e.xmap[x] = e.xmap[x] < e.lw ? e.xmap[x] : e.lw - 1;      // (never past the monitor's part of the picture)
+    for (uint32_t y = 0; y < e.oh; ++y) e.ymap[y] = e.ymap[y] < e.lh ? e.ymap[y] : e.lh - 1;
   }
   release();
   maps_ = maps;
@@ -118,7 +126,10 @@ bool MonitorDisplay::update(const MonitorLayout& layout, const ScanoutPlacement*
 }
 
 void MonitorDisplay::blit(uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh, const uint32_t* pixels, uint32_t pitch) {
+  if (bw == 0 || bh == 0 || !pixels) [[unlikely]] return;
   const int64_t x0 = bx, y0 = by, x1 = int64_t{bx} + bw, y1 = int64_t{by} + bh;
+  // (the blit interface hands a pointer and a pitch, as the display devices take them: the rectangle's extent, for the turned copy's checks)
+  const ArrayView<const uint32_t> source(pixels, uint64_t{bh - 1} * pitch + bw);
   for (uint32_t i = 0; i < count_; ++i) {
     const Entry& e = entries_[i];
     // The part of the rectangle that is on this monitor (desktop coordinates).
@@ -126,12 +137,12 @@ void MonitorDisplay::blit(uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh, co
     const int64_t ix1 = x1 < int64_t{e.lx} + e.lw ? x1 : int64_t{e.lx} + e.lw, iy1 = y1 < int64_t{e.ly} + e.lh ? y1 : int64_t{e.ly} + e.lh;
     if (ix1 <= ix0 || iy1 <= iy0) continue;
     if (e.device == 0) {
-      copy(e, gpu_, x0, y0, ix0, iy0, ix1, iy1, pixels, pitch);
+      copy(e, gpu_, x0, y0, ix0, iy0, ix1, iy1, pixels, pitch, source);
       continue;
     }
     Device& d = devices_[e.device - 1];   // (another GPU: its screen, under its guard)
     if (d.guard) d.guard->acquire();
-    copy(e, *d.gpu, x0, y0, ix0, iy0, ix1, iy1, pixels, pitch);
+    copy(e, *d.gpu, x0, y0, ix0, iy0, ix1, iy1, pixels, pitch, source);
     d.dirty = true;
     if (d.guard) d.guard->release();
   }
@@ -139,8 +150,8 @@ void MonitorDisplay::blit(uint32_t bx, uint32_t by, uint32_t bw, uint32_t bh, co
 
 // Copies the part (ix0, iy0)-(ix1, iy1) of the rectangle whose top left is (x0, y0) to the monitor's pixels on `to`.
 void MonitorDisplay::copy(const Entry& e, IGraphicsProcessingUnit& to, int64_t x0, int64_t y0, int64_t ix0, int64_t iy0, int64_t ix1, int64_t iy1,
-                          const uint32_t* pixels, uint32_t pitch) {
-  if (e.scale == e.unit) {   // one copy
+                          const uint32_t* pixels, uint32_t pitch, ArrayView<const uint32_t> source) {
+  if (e.scale == e.unit && e.rotation == MonitorRotation::Rotate0) {   // one copy
     to.blit(e.px + static_cast<uint32_t>(ix0 - e.lx), e.py + static_cast<uint32_t>(iy0 - e.ly), static_cast<uint32_t>(ix1 - ix0), static_cast<uint32_t>(iy1 - iy0),
             pixels + (iy0 - y0) * pitch + (ix0 - x0), pitch);
     return;
@@ -148,13 +159,33 @@ void MonitorDisplay::copy(const Entry& e, IGraphicsProcessingUnit& to, int64_t x
   // Resampled: the monitor's pixel columns / rows that show the desktop columns / rows of the rectangle (see update(): pixel p shows floor(p * unit / scale)).
   const int64_t rx0 = ix0 - e.lx, rx1 = ix1 - e.lx, ry0 = iy0 - e.ly, ry1 = iy1 - e.ly;
   const int64_t u = e.unit;
+  // (in the orientation the user sees, which is the pixels' own for a monitor that is not turned)
   int64_t pxa = (rx0 * e.scale + u - 1) / u, pxb = (rx1 * e.scale + u - 1) / u;
   int64_t pya = (ry0 * e.scale + u - 1) / u, pyb = (ry1 * e.scale + u - 1) / u;
-  if (rx1 == int64_t{e.lw}) pxb = e.pw;      // (the last columns and rows, which update() points at the edge of the picture)
-  if (ry1 == int64_t{e.lh}) pyb = e.ph;
-  if (pxb > e.pw) pxb = e.pw;
-  if (pyb > e.ph) pyb = e.ph;
+  if (rx1 == int64_t{e.lw}) pxb = e.ow;      // (the last columns and rows, which update() points at the edge of the picture)
+  if (ry1 == int64_t{e.lh}) pyb = e.oh;
+  if (pxb > e.ow) pxb = e.ow;
+  if (pyb > e.oh) pyb = e.oh;
   if (pxb <= pxa || pyb <= pya) return;
+  if (e.rotation != MonitorRotation::Rotate0) {   // turned: the pixels that show this part, a strip of rows at a time
+    const MonitorSize oriented{e.ow, e.oh};
+    const MonitorPixels area = rotate_rect_to_physical(e.rotation, oriented,
+        MonitorPixels{uint32_t(pxa), uint32_t(pya), uint32_t(pxb - pxa), uint32_t(pyb - pya)});
+    RotatedSource from;
+    from.pixels = source;
+    from.pitch = pitch;
+    from.column_base = e.lx - x0;
+    from.row_base = e.ly - y0;
+    from.columns = ArrayView<const uint32_t>(e.xmap, e.ow);
+    from.rows = ArrayView<const uint32_t>(e.ymap, e.oh);
+    const ArrayView<uint32_t> strip(row_, row_capacity_);
+    for (uint32_t y = 0; y < area.height; y += kRotateBlock) {
+      const uint32_t rows = area.height - y < kRotateBlock ? area.height - y : kRotateBlock;
+      if (!rotate_gather(e.rotation, oriented, MonitorPixels{area.x, area.y + y, area.width, rows}, from, strip, area.width)) [[unlikely]] return;
+      to.blit(e.px + area.x, e.py + area.y + y, area.width, rows, row_, area.width);
+    }
+    return;
+  }
   const uint32_t columns = static_cast<uint32_t>(pxb - pxa);
   for (int64_t py = pya; py < pyb; ++py) {
     const uint32_t* source = pixels + (e.ly + static_cast<int64_t>(e.ymap[py]) - y0) * pitch + (e.lx - x0);

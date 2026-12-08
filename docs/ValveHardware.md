@@ -61,7 +61,9 @@ model, the APU and the panel. The boot log prints it after the SMBIOS line.
 
 Both panels are 800x1280 portrait panels mounted on their side (Linux's `DRM_MODE_PANEL_ORIENTATION_RIGHT_UP`). The firmware's
 framebuffer (GOP) is already turned to 1280x800 landscape, so the desktop is the right way up on the firmware framebuffer. A display
-driver that sets its own mode has to rotate the picture, and the OS has no screen rotation yet (see Gaps). The lowest backlight level
+driver that sets its own mode has to rotate the picture. The kernel tells the monitors so after reading SMBIOS
+(`SystemMonitors::set_panel_orientation(Rotate90, 800, 1280)`), and the built-in panel is turned whenever it runs at 800x1280. See
+[Display.md](Display.md#rotation). The lowest backlight level
 that the panel still shows is 1, as in Linux.
 
 ### Platform device (VLV0100)
@@ -124,8 +126,9 @@ headsets out of the layout, including when they are hot-plugged.
 - **Steam Machine (2026) and Steam Frame identification.** Valve has not published the SMBIOS names or PCI ids of either machine, and no
   primary source gives them. A Valve machine that is not a Deck is the `Unknown` model. On the Steam Machine, its built-in controller
   receiver (`28DE:1305`) is supported.
-- **Screen rotation.** The Deck's panel is portrait. The firmware framebuffer is already landscape, but a native display driver mode would
-  be sideways until the renderer can rotate.
+- **Screen rotation on real hardware.** The panel is turned in software (see [Display.md](Display.md#rotation)), which is tested in QEMU
+  with a forced rotation. It has not been run on a Deck with a display driver that sets the 800x1280 mode, and the Deck's touchscreen has not
+  been checked against the turned panel.
 - **Deck audio** (AMD ACP with the NAU8821 codec and the CS35L41 amplifiers) is not driven.
 - **Classic Bluetooth HID SET_REPORT** (feature-report writes over HIDP) is not implemented. No Valve controller needs it.
 - **External USB hubs.** The USB host controllers here address devices on root ports only. The Valve Index connects through a USB hub

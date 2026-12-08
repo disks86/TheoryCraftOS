@@ -31,13 +31,24 @@ void InputPump::set_cursor(int32_t x, int32_t y) {
   window_.mouse_move(x_, y_);
 }
 
+void InputPump::absolute_position(uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* out_x, int32_t* out_y) const {
+  const int32_t right = static_cast<int32_t>(window_.bounds().width) - 1, bottom = static_cast<int32_t>(window_.bounds().height) - 1;
+  int32_t px = x_, py = y_;
+  const bool mapped = max_x && max_y && absolute_map_ && absolute_map_(absolute_context_, x, max_x, y, max_y, &px, &py);   // (the monitors know)
+  if (!mapped) {
+    px = max_x ? static_cast<int32_t>(static_cast<uint64_t>(x) * (right + 1) / (uint64_t{max_x} + 1)) : px;
+    py = max_y ? static_cast<int32_t>(static_cast<uint64_t>(y) * (bottom + 1) / (uint64_t{max_y} + 1)) : py;
+  }
+  *out_x = px < 0 ? 0 : px > right ? right : px;
+  *out_y = py < 0 ? 0 : py > bottom ? bottom : py;
+}
+
 void InputPump::deliver(const hardware::MouseEvent& m) {
   const int32_t max_x = static_cast<int32_t>(window_.bounds().width) - 1;
   const int32_t max_y = static_cast<int32_t>(window_.bounds().height) - 1;
   int32_t x = x_, y = y_;
   if (m.absolute) {
-    x = m.max_x ? static_cast<int32_t>(static_cast<uint64_t>(m.x) * (max_x + 1) / (uint64_t{m.max_x} + 1)) : x;
-    y = m.max_y ? static_cast<int32_t>(static_cast<uint64_t>(m.y) * (max_y + 1) / (uint64_t{m.max_y} + 1)) : y;
+    absolute_position(m.x, m.max_x, m.y, m.max_y, &x, &y);
   } else {
     x += m.dx;
     y += m.dy;
@@ -101,11 +112,8 @@ uint32_t InputPump::pump() {
   hardware::TouchEvent t;
   while (touch_ && touch_->poll(&t)) {
     ++events;
-    const int32_t max_x = static_cast<int32_t>(window_.bounds().width) - 1, max_y = static_cast<int32_t>(window_.bounds().height) - 1;
-    int32_t x = t.max_x ? static_cast<int32_t>(static_cast<uint64_t>(t.x) * (max_x + 1) / (uint64_t{t.max_x} + 1)) : x_;
-    int32_t y = t.max_y ? static_cast<int32_t>(static_cast<uint64_t>(t.y) * (max_y + 1) / (uint64_t{t.max_y} + 1)) : y_;
-    x = x < 0 ? 0 : x > max_x ? max_x : x;
-    y = y < 0 ? 0 : y > max_y ? max_y : y;
+    int32_t x = x_, y = y_;
+    absolute_position(t.x, t.max_x, t.y, t.max_y, &x, &y);
     if (touch_tap_ && touch_tap_(touch_context_, t, x, y)) continue;      // (a program's window has it)
     // pointer emulation: the first contact nobody took is the left button where it is
     const bool down = t.phase == hardware::TouchPhase::Down || t.phase == hardware::TouchPhase::Motion;
@@ -138,11 +146,8 @@ uint32_t InputPump::pump() {
   hardware::PenEvent p;
   while (pen_ && pen_->poll(&p)) {
     ++events;
-    const int32_t max_x = static_cast<int32_t>(window_.bounds().width) - 1, max_y = static_cast<int32_t>(window_.bounds().height) - 1;
-    int32_t x = p.max_x ? static_cast<int32_t>(static_cast<uint64_t>(p.x) * (max_x + 1) / (uint64_t{p.max_x} + 1)) : x_;
-    int32_t y = p.max_y ? static_cast<int32_t>(static_cast<uint64_t>(p.y) * (max_y + 1) / (uint64_t{p.max_y} + 1)) : y_;
-    x = x < 0 ? 0 : x > max_x ? max_x : x;
-    y = y < 0 ? 0 : y > max_y ? max_y : y;
+    int32_t x = x_, y = y_;
+    absolute_position(p.x, p.max_x, p.y, p.max_y, &x, &y);
     uint8_t buttons = 0;
     uint32_t px = pen_x_, py = pen_y_;
     bool in_range = p.in_range;
