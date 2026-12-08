@@ -254,6 +254,10 @@ class VenusDevice final : public IGraphicsDevice {
   VenusQueryReadback* query_readback(VenusSlot& slot);
   // The lock of the pipelines' variants and descriptor sets and of the descriptor pools: recordings on several threads draw with the same pipelines.
   kernel::Mutex& pipeline_lock() { return pipeline_lock_; }
+  // The epoch of the descriptor sets the pipelines keep (VenusPipeline::set_for): a set written in an earlier one is not looked up, since a view it names
+  // may be gone and its handle another view's. An image that destroys its views moves it on.
+  uint64_t set_epoch() const { return __atomic_load_n(&set_epoch_, __ATOMIC_ACQUIRE); }
+  void views_destroyed() { __atomic_add_fetch(&set_epoch_, 1, __ATOMIC_RELEASE); }
   // The lock of what the device's objects make once and keep, which recordings on several threads look up: an image's views, the samplers.
   kernel::Mutex& objects_lock() { return objects_lock_; }
   // Sparse memory bound and unbound on the queue (VenusImage::set_residency), and waited for. False if the host refused it.
@@ -316,6 +320,7 @@ class VenusDevice final : public IGraphicsDevice {
   List<VenusImage*> resolve_scratches_;
   kernel::Mutex scratch_lock_;        // what recordings make once for all of them: the resolve pipelines and scratch images, the rate attachment (never taken
                                       // with the queue's lock held: making them takes that)
+  uint64_t set_epoch_ = 1;
   kernel::Mutex pipeline_lock_;       // pipeline_lock() (taken after the queue's lock, never before it)
   kernel::Mutex objects_lock_;        // objects_lock() (a leaf: nothing is taken while it is held)
   RateAttachment rate_attachment_;
@@ -387,5 +392,15 @@ class VenusDevice final : public IGraphicsDevice {
   bool clock_interrupted_ = false;
   bool initialized_ = false;
 };
+
+// What the Venus device did since the boot, for the measurements of a run (the autorun's report): the draws and dispatches it wrote, the descriptor sets
+// it wrote for them and the descriptors in those, the sets it bound, the constant blocks it copied, the submits (and those that ran what was recorded in the
+// middle of a recording), and how often a recording waited for the oldest pending submit before it could start.
+struct VenusWorkCounts {
+  enum : uint32_t { kDraws, kSetsWritten, kDescriptorsWritten, kSetsBound, kConstantBlocks, kSetsReused, kSubmits, kMidwayFlushes, kSlotWaits, kFenceWaits, kCount };
+  uint64_t counts[kCount] = {};
+};
+VenusWorkCounts venus_work_counts();
+void venus_count(uint32_t which, uint64_t n);
 
 }  // namespace graphics

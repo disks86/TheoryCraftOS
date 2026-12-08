@@ -148,8 +148,9 @@ void VenusDevice::destroy_pipeline(IPipeline* pipeline) {
 
 VenusPipeline::~VenusPipeline() {
   const TcosKernelVulkan& vk = device_.vk();
-  for (const Set& s : sets_) vk.FreeDescriptorSets(device_.device(), s.pool, 1, &s.set);
   for (Variant& v : variants_) {
+    if (v.sets)
+      for (uint64_t i = 0; i < v.sets->sets.count(); ++i) vk.FreeDescriptorSets(device_.device(), v.sets->pools[i], 1, &v.sets->sets[i]);
     if (v.pipeline) vk.DestroyPipeline(device_.device(), v.pipeline, nullptr);
     if (v.layout) vk.DestroyPipelineLayout(device_.device(), v.layout, nullptr);
     if (v.set_layout) vk.DestroyDescriptorSetLayout(device_.device(), v.set_layout, nullptr);
@@ -172,42 +173,113 @@ VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
 
 void VenusPipeline::reset_sets(uint32_t slot) {
   kernel::ScopedMutex hold(device_.pipeline_lock());
-  for (Set& s : sets_)
-    if (s.user == slot + 1) s.user = 0;
-  for (Variant& v : variants_) v.set_cursor = 0;
+  const uint32_t keep = ~(1u << slot);
+  for (Variant& v : variants_)
+    if (v.sets)
+      for (uint32_t& users : v.sets->users.view()) users &= keep;
 }
 
-VkDescriptorSet VenusPipeline::next_set(Variant& v, uint32_t slot) {
+namespace {
+
+// (a set is looked up by this: every handle and number of its writes, mixed)
+uint64_t hash_of(ArrayView<const VenusSetWrite> content) {
+  uint64_t h = 0x9e3779b97f4a7c15ull;
+  auto mix = [&](uint64_t x) {
+    h ^= x;
+    h *= 0xff51afd7ed558ccdull;
+    h ^= h >> 29;
+  };
+  for (const VenusSetWrite& w : content) {
+    // (the addresses of the handles: what the handles are compared by)
+    mix(reinterpret_cast<uint64_t>(w.sampler)), mix(reinterpret_cast<uint64_t>(w.view)), mix(reinterpret_cast<uint64_t>(w.buffer));
+    mix(reinterpret_cast<uint64_t>(w.texel)), mix(w.offset), mix(w.range);
+  }
+  return h;
+}
+
+}  // namespace
+
+VkDescriptorSet VenusPipeline::set_for(Variant& v, uint32_t slot, ArrayView<VkWriteDescriptorSet> writes, ArrayView<const VenusSetWrite> content, bool keep, bool* reused) {
+  *reused = false;
   kernel::ScopedMutex hold(device_.pipeline_lock());
-  // (the variant's sets are in sets_ in the order they were made: the next free one is looked for after the last one handed out - none before it has been
-  // given back since, or the cursor would be at the start again: reset_sets)
-  const uint16_t user = static_cast<uint16_t>(slot + 1);
-  for (uint64_t i = v.set_cursor; i < sets_.count(); ++i)
-    if (sets_[i].variant == &v && sets_[i].user == 0) {   // (one another recording, or a submit still running, wrote is that one's)
-      sets_[i].user = user;
-      v.set_cursor = static_cast<uint32_t>(i + 1);
-      return sets_[i].set;
+  if (!v.sets) {
+    v.sets = UniquePointer<SetCache>::make(device_.allocator(), device_.allocator());
+    if (!v.sets) [[unlikely]] return nullptr;
+    v.sets->stride = static_cast<uint32_t>(content.size());
+  }
+  SetCache& c = *v.sets;
+  if (content.size() != c.stride || writes.size() != c.stride) [[unlikely]] return nullptr;   // (a variant's sets have the variant's writes)
+  const uint32_t user = 1u << slot;
+  const uint64_t epoch = device_.set_epoch();
+  const uint64_t hash = hash_of(content);
+  const uint32_t bucket = static_cast<uint32_t>(hash) & (SetCache::kBuckets - 1);
+  if (keep) {
+    for (uint32_t i = c.heads[bucket]; i != SetCache::kNone; i = c.next[i]) {
+      if (c.hashes[i] != hash || c.epochs[i] != epoch) continue;
+      const ArrayView<const VenusSetWrite> held = c.contents.view().subview(uint64_t{i} * c.stride, c.stride);
+      bool same = true;
+      for (uint32_t k = 0; same && k < c.stride; ++k) same = held[k] == content[k];
+      if (!same) continue;
+      c.users[i] |= user;
+      *reused = true;
+      return c.sets[i];
     }
-  // (another set of the layout: from the device's newest pool, or a new pool)
-  VkDescriptorPool pool = device_.descriptor_pool_current();
-  VkDescriptorSet set = nullptr;
-  VkDescriptorSetAllocateInfo ai = vk_struct<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-  ai.descriptorSetCount = 1, ai.pSetLayouts = &v.set_layout;
-  for (uint32_t attempt = 0; attempt < 2 && !set; ++attempt) {
-    if (!pool) pool = device_.descriptor_pool();
-    if (!pool) return nullptr;
-    ai.descriptorPool = pool;
-    if (device_.vk().AllocateDescriptorSets(device_.device(), &ai, &set) != VK_SUCCESS) set = nullptr, pool = nullptr;
   }
-  if (!set) return nullptr;
-  Set s;
-  s.variant = &v, s.set = set, s.pool = pool, s.user = user;
-  if (!sets_.push_back(s)) {
-    device_.vk().FreeDescriptorSets(device_.device(), pool, 1, &set);
-    return nullptr;
+  // (no set holds it: one that is free is written - once the variant has kKept, so that what the sets hold stays for the draws and frames to come - or
+  // another is made)
+  uint32_t at = SetCache::kNone;
+  const uint32_t count = static_cast<uint32_t>(c.sets.count());
+  if (count >= SetCache::kKept) {
+    for (uint32_t tried = 0; tried < count; ++tried) {
+      const uint32_t i = c.cursor + tried < count ? c.cursor + tried : c.cursor + tried - count;
+      if (c.users[i] == 0) {
+        at = i;
+        break;
+      }
+    }
+    if (at != SetCache::kNone) {
+      c.cursor = at + 1 < count ? at + 1 : 0;
+      if (c.epochs[at] != 0) {
+        // (out of the chain it was found through)
+        uint32_t* link = &c.heads[static_cast<uint32_t>(c.hashes[at]) & (SetCache::kBuckets - 1)];
+        while (*link != SetCache::kNone && *link != at) link = &c.next[*link];
+        if (*link == at) *link = c.next[at];
+        c.epochs[at] = 0;
+      }
+    }
   }
-  v.set_cursor = static_cast<uint32_t>(sets_.count());
-  return set;
+  if (at == SetCache::kNone) {
+    // (another set of the layout: from the device's newest pool, or a new pool)
+    if (!c.sets.reserve(count + 1) || !c.pools.reserve(count + 1) || !c.users.reserve(count + 1) || !c.hashes.reserve(count + 1) || !c.epochs.reserve(count + 1) ||
+        !c.next.reserve(count + 1) || !c.contents.reserve((uint64_t{count} + 1) * c.stride)) [[unlikely]]
+      return nullptr;
+    VkDescriptorPool pool = device_.descriptor_pool_current();
+    VkDescriptorSet set = nullptr;
+    VkDescriptorSetAllocateInfo ai = vk_struct<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+    ai.descriptorSetCount = 1, ai.pSetLayouts = &v.set_layout;
+    for (uint32_t attempt = 0; attempt < 2 && !set; ++attempt) {
+      if (!pool) pool = device_.descriptor_pool();
+      if (!pool) [[unlikely]] return nullptr;
+      ai.descriptorPool = pool;
+      if (device_.vk().AllocateDescriptorSets(device_.device(), &ai, &set) != VK_SUCCESS) set = nullptr, pool = nullptr;
+    }
+    if (!set) [[unlikely]] return nullptr;
+    // (room was reserved: these do not fail)
+    (void)c.sets.push_back(set), (void)c.pools.push_back(pool), (void)c.users.push_back(0), (void)c.hashes.push_back(0), (void)c.epochs.push_back(0);
+    (void)c.next.push_back(SetCache::kNone), (void)c.contents.append(content);
+    at = count;
+  }
+  (void)c.contents.view().subview(uint64_t{at} * c.stride, c.stride).copy_from(content);
+  c.hashes[at] = hash;
+  c.users[at] = user;
+  if (keep) {
+    c.epochs[at] = epoch;
+    c.next[at] = c.heads[bucket];
+    c.heads[bucket] = at;
+  }
+  for (VkWriteDescriptorSet& w : writes) w.dstSet = c.sets[at];
+  device_.vk().UpdateDescriptorSets(device_.device(), static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+  return c.sets[at];
 }
 
 namespace {

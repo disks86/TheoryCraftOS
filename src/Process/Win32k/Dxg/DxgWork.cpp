@@ -320,7 +320,12 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
   if (device == 0) return kStatusInvalidParameter;
   if (type != kEscapeDriverPrivate) return kStatusNotSupported;      // VidMm, VidSch, DMM, TDR control ... are Windows' own escapes
   if (data == 0 || size == 0 || size > kMaxEscapeData) return kStatusInvalidParameter;
-  ByteBuffer request(s.allocator()), reply(s.allocator());
+  // (the request in a buffer the kernel can keep: the bytes a WriteBuffers escape brings - a game's constants, megabytes for every list - stay in it until
+  // they are written into their buffers, where they would be copied for the hand-over and again for the queue)
+  SharedPointer<ByteBuffer> kept = SharedPointer<ByteBuffer>::make(s.allocator(), s.allocator());
+  if (!kept) [[unlikely]] return status::kNoMemory;
+  ByteBuffer& request = *kept;
+  ByteBuffer reply(s.allocator());
   if (!read_blob(call, data, size, &request, kMaxEscapeData)) return kStatusAccessViolation;
   {
     // A realtime context puts a process's work before everybody else's: as on Windows (a GLOBAL_REALTIME queue of Direct3D 12), only for a process whose token
@@ -337,7 +342,7 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
   // (not cleared: the kernel writes every byte of the reply below reply_bytes, and only those go back - Kernel::escape)
   if (!reply.append_unwritten(size)) [[unlikely]] return status::kNoMemory;
   uint32_t reply_bytes = 0;
-  const uint32_t st = s.kernel().escape(s.pid(), device, request.view(), reply.writable_view(), &reply_bytes);
+  const uint32_t st = s.kernel().escape(s.pid(), device, request.view(), reply.writable_view(), &reply_bytes, &kept);
   if (st != status::kSuccess) [[unlikely]] return st;
   if (reply_bytes > size) [[unlikely]] return status::kInvalidDeviceState;
   // (the reply goes into the same buffer, as private driver data does)

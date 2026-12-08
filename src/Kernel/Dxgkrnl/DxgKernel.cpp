@@ -138,7 +138,7 @@ bool handles_of_device(const Table& table, Handle device, List<Handle>& out) {
 }  // namespace
 
 struct Kernel::Deferred {
-  explicit Deferred(allocators::IAllocator& allocator) : handles(allocator), ranges(allocator), bytes(allocator) {}
+  explicit Deferred(allocators::IAllocator& allocator) : handles(allocator), ranges(allocator), views(allocator), bytes(allocator) {}
   struct Range {
     uint64_t offset = 0, size = 0;
   };
@@ -152,6 +152,8 @@ struct Kernel::Deferred {
   List<Handle> handles;               // its allocation list, or the buffers written
   List<Range> ranges;                 // where in each buffer
   ByteBuffer bytes;                   // ... and what, one buffer's bytes after another's; or a WriteDescriptors escape from its heap word on
+  SharedPointer<ByteBuffer> shared;   // buffers written whose bytes lie in a buffer of the caller's that is kept (write_buffers' owner): `views`, not `bytes`
+  List<ConstByteView> views;          // ... each buffer's bytes in it
   uint64_t cost = 0;                  // the bytes it holds
 };
 
@@ -224,9 +226,9 @@ void Kernel::drain_locked() {
       BufferWrite w;
       w.allocation = d->handles[i];
       w.offset = d->ranges[i].offset;
-      w.bytes = d->bytes.view().subview(at, d->ranges[i].size);
+      w.bytes = d->shared ? d->views[i] : d->bytes.view().subview(at, d->ranges[i].size);
       at += d->ranges[i].size;
-      if (write_buffers_locked(d->pid, ArrayView<const BufferWrite>(&w, 1)) != status::kSuccess) count_handed_over(true);
+      if (write_buffers_locked(d->pid, ArrayView<const BufferWrite>(&w, 1), d->shared ? &d->shared : nullptr) != status::kSuccess) count_handed_over(true);
     }
   }
 }
@@ -734,23 +736,34 @@ NtStatus Kernel::destroy_allocation(ProcessId pid, Handle allocation) {
   return status::kSuccess;
 }
 
-NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes) {
+NtStatus Kernel::write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes, const SharedPointer<ByteBuffer>* owner) {
+  {
+    uint64_t bytes = 0;
+    for (const BufferWrite& w : writes) bytes += w.bytes.size();
+    count_buffer_writes(writes.size(), bytes);
+  }
   if (deferring() && !writes.empty() && writes.size() <= kMaxAllocationList) {
     UniquePointer<Deferred> d = UniquePointer<Deferred>::make(allocator_, allocator_);
     bool ok = static_cast<bool>(d);
     if (ok) d->pid = pid, d->kind = Deferred::Kind::Buffers;
+    const bool kept = ok && owner && *owner;
+    if (kept) d->shared = *owner;
+    uint64_t total = 0;
+    for (const BufferWrite& w : writes) total += w.bytes.size();
+    // (room for all of them at once: growing as each is added copied what was there, again and again)
+    if (ok && !kept) ok = d->bytes.reserve_more(total);
     for (const BufferWrite& w : writes) {
       if (!ok) break;
-      ok = d->handles.push_back(w.allocation) && d->ranges.push_back(Deferred::Range{w.offset, w.bytes.size()}) && d->bytes.append(w.bytes);
+      ok = d->handles.push_back(w.allocation) && d->ranges.push_back(Deferred::Range{w.offset, w.bytes.size()}) && (kept ? d->views.push_back(w.bytes) : d->bytes.append(w.bytes));
     }
-    if (ok) d->cost = d->bytes.size();
+    if (ok) d->cost = total;
     if (ok && defer(d)) return status::kSuccess;
   }
   Entry g(*this);
-  return write_buffers_locked(pid, writes);
+  return write_buffers_locked(pid, writes, owner);
 }
 
-NtStatus Kernel::write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes) {
+NtStatus Kernel::write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes, const SharedPointer<ByteBuffer>* owner) {
   Process* p = find_process(pid);
   if (!p) [[unlikely]] return status::kInvalidHandle;
   for (const BufferWrite& w : writes) {
@@ -770,7 +783,7 @@ NtStatus Kernel::write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite
     if (Adapter* adapter = adapter_of_locked(a)) {
       if (adapter->allocation_in_use(a)) {
         ContextObject* user = w.bytes.empty() ? nullptr : adapter->sole_user(a);
-        if (user && adapter->queue_write(*user, rec->allocation, w.offset, w.bytes) == status::kSuccess) {
+        if (user && adapter->queue_write(*user, rec->allocation, w.offset, w.bytes, owner) == status::kSuccess) {
           queued_locked();
           continue;
         }
@@ -1966,7 +1979,7 @@ NtStatus Kernel::write_descriptors_locked(ProcessId pid, ConstByteView request) 
   return in.at_end() ? status::kSuccess : status::kInvalidParameter;
 }
 
-NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply) {
+NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply, const SharedPointer<ByteBuffer>* owner) {
   switch (static_cast<EscapeOp>(op)) {
     case EscapeOp::CreateRootSignature: {
       const uint32_t bytes = in.le32();
@@ -2116,7 +2129,7 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
         in.skip((4 - sizes[i] % 4) % 4);
       }
       if (!in.ok() || !in.at_end()) [[unlikely]] return status::kInvalidParameter;
-      return write_buffers(pid, writes.view());
+      return write_buffers(pid, writes.view(), owner);
     }
     case EscapeOp::QuerySync: {
       const Handle sync = in.le32();
@@ -2140,7 +2153,7 @@ NtStatus Kernel::escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteRea
   }
 }
 
-NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, ByteView reply, uint32_t* reply_bytes) {
+NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, ByteView reply, uint32_t* reply_bytes, const SharedPointer<ByteBuffer>* owner) {
   {
     // (the Direct3D 12 operations call the public methods, which take the lock themselves)
     ByteReader peek(request);
@@ -2148,7 +2161,7 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
     if (peek.ok() && first >= static_cast<uint32_t>(EscapeOp::CreateRootSignature)) {
       *reply_bytes = 0;
       ByteWriter w(reply);
-      const NtStatus st = escape_d3d12(pid, device, first, peek, w, reply);
+      const NtStatus st = escape_d3d12(pid, device, first, peek, w, reply, owner);
       if (st != status::kSuccess) [[unlikely]] return st;
       if (!w.ok()) return status::kBufferTooSmall;
       *reply_bytes = static_cast<uint32_t>(w.position());

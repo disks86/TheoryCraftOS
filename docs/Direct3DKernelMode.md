@@ -35,6 +35,11 @@ system calls are thin.
   bytes; every entry checked before any is written, a buffer busy on a queued submission run first or `STATUS_DEVICE_BUSY`) and reads a readback buffer's
   mapped range with `ReadBuffers` (op 20), and a buffer's backing keeps the range the CPU changed (`note_cpu_write_range`), so only that range is uploaded.
   `Map`/`Unmap` honour their read and written ranges (null for everything, empty for nothing). Heaven: 14.1 -> 14.3-14.6 FPS; its profile is now flat.
+  The bytes of a `WriteBuffers` escape are copied twice on their way - out of the program into the request, and from the request into the buffers' backing
+  when their turn comes: the request is a buffer the kernel keeps (`Kernel::escape`'s and `write_buffers`' `owner`, a `SharedPointer<ByteBuffer>` the
+  win32k layer reads the request into), which the write handed over to the worker and the write queued behind the work that uses the buffer hold instead of
+  a copy each (Heaven's Direct3D 11 sends 2.3 MiB of constants a frame through it, in three calls; `d3d12.dll` builds the request in memory it keeps
+  from one submission to the next; Heaven 145.2 -> 155.7 FPS as a pair, with the descriptor sets the Venus device keeps). The autorun's report counts them: "buffer writes <buffers> in <calls> calls, KiB <bytes>".
 
 ## Memory (VidMm)
 

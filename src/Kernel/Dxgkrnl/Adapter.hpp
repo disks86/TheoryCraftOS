@@ -79,9 +79,13 @@ struct WorkCounts {
   uint64_t caller_ns = 0;
   uint64_t handed_over = 0;
   uint64_t handed_over_refused = 0;
+  uint64_t buffer_write_calls = 0;      // (WriteBuffers escapes: the buffers' new bytes a program sends before its lists)
+  uint64_t buffer_writes = 0;           // (the buffers in them)
+  uint64_t buffer_write_bytes = 0;
 };
 WorkCounts work_counts();
 void count_handed_over(bool refused);
+void count_buffer_writes(uint64_t buffers, uint64_t bytes);
 // The GPU scheduler's clock as the adapters read it (nanoseconds; nullptr: the time stamp counter's, gpusched::clock_ns). For tests, which give work a made-up cost.
 void set_scheduler_clock(uint64_t (*clock_ns)());
 // How long a command stream runs before it lets others in when others are waiting - it stops between two passes, and goes on when the scheduler picks its
@@ -144,7 +148,8 @@ class Adapter {
   ContextObject* sole_user(const Allocation& a) const;
   // A write of `bytes` into the buffer `a` at `offset`, in its turn after the context's queued work (which is what uses `a`): the program need not wait for
   // that work, and its later streams on the context see the bytes. kGraphicsTryAgainLater when the queue is full.
-  NtStatus queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes);
+  // (`owner`: the buffer `bytes` lie in, kept by the queued write instead of a copy of them)
+  NtStatus queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes, const SharedPointer<ByteBuffer>* owner = nullptr);
   // The GPU scheduler this adapter's contexts are entities of.
   gpusched::IScheduler& scheduler() { return *scheduler_; }
   // A context's two priorities, -7 .. 7 (gpusched's entity): `in_process` orders its process's contexts (D3DKMTSetContextInProcessSchedulingPriority); the other

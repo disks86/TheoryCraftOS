@@ -240,6 +240,13 @@ struct VenusQueryReadback {
 // Where a submit gave up (IGraphicsDevice::last_submit_failure): the line of this file of the first refusal of the last submit that failed, 0 none. One number
 // for the device: the caller that was refused asks at once.
 static uint32_t g_submit_failure_line = 0;
+static uint64_t g_work_counts[VenusWorkCounts::kCount] = {};
+VenusWorkCounts venus_work_counts() {
+  VenusWorkCounts c;
+  for (uint32_t i = 0; i < VenusWorkCounts::kCount; ++i) c.counts[i] = __atomic_load_n(&g_work_counts[i], __ATOMIC_RELAXED);
+  return c;
+}
+void venus_count(uint32_t which, uint64_t n) { __atomic_fetch_add(&g_work_counts[which], n, __ATOMIC_RELAXED); }
 #define VENUS_SUBMIT_FAILED fail(__LINE__)
 
 namespace {
@@ -272,18 +279,7 @@ struct VenusEncoding {
   // stencil reference, the vertex buffers and often every binding of the descriptor set). Forgotten - forget_sent() - when the command buffer is begun anew,
   // or the recording drew something of its own into it.
   static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
-  struct SentWrite {
-    uint32_t binding = 0;
-    VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLER;
-    VkSampler sampler = nullptr;
-    VkImageView view = nullptr;
-    VkBuffer buffer = nullptr;
-    VkDeviceSize offset = 0, range = 0;
-    VkBufferView texel = nullptr;
-    bool operator==(const SentWrite& o) const {
-      return binding == o.binding && type == o.type && sampler == o.sampler && view == o.view && buffer == o.buffer && offset == o.offset && range == o.range && texel == o.texel;
-    }
-  };
+  using SentWrite = VenusSetWrite;
   struct Sent {
     bool viewports = false;
     uint32_t viewport_count = 0;
@@ -382,6 +378,7 @@ struct VenusEncoding {
   static constexpr uint32_t kMaxFills = 256;   // (bindings of stream output buffers a submit makes)
   Fill fills_[kMaxFills];
   uint32_t fill_count_ = 0;
+  uint32_t work_[VenusWorkCounts::kCount] = {};   // (venus_work_counts: added to the device's at the submit)
   uint32_t slots_used_ = 0;
   bool so_active_ = false;
   uint32_t so_used_ = 0;
@@ -1090,6 +1087,7 @@ uint32_t VenusCommands::constants_offset(bool* ok, uint32_t rows) {
   system.le32(view_id_), system.le32(view_viewport_), system.le32(view_layer_), system.le32(0);
   constants_at_ = at;
   ring_used_ = at + kBlock;
+  ++work_[VenusWorkCounts::kConstantBlocks];
   constants_dirty_ = false;
   return at;
 }
@@ -1263,30 +1261,36 @@ bool VenusCommands::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, 
   }
   // The same variant with the same bindings as the last draw: its set has them already. (Draws only: a dispatch has its own binding point and is rare.)
   const bool graphics = point == VK_PIPELINE_BIND_POINT_GRAPHICS;
-  bool same = graphics && sent_.set_variant == &v && sent_.set && sent_.write_count == n;
-  for (uint32_t i = 0; same && i < n; ++i) {
-    const SentWrite w = {writes[i].dstBinding, writes[i].descriptorType, image_infos[i].sampler, image_infos[i].imageView, buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range, texel_views[i]};
-    same = w == sent_.writes[i];
+  SentWrite content[kMaxWrites];
+  // (what a set may be found by later: views and samplers, which live as long as their images and the device, and the constants' ring. A buffer view is
+  // this recording's, and a storage buffer may be destroyed while the set that names it is kept: such a set is written for this draw only)
+  bool keep = true;
+  for (uint32_t i = 0; i < n; ++i) {
+    content[i] = {writes[i].dstBinding, writes[i].descriptorType, image_infos[i].sampler, image_infos[i].imageView, buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range, texel_views[i]};
+    keep = keep & (texel_views[i] == nullptr) & (buffer_infos[i].buffer == nullptr || writes[i].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
   }
+  bool same = graphics && sent_.set_variant == &v && sent_.set && sent_.write_count == n;
+  for (uint32_t i = 0; same && i < n; ++i) same = content[i] == sent_.writes[i];
   if (same) {
     set = sent_.set;
   } else {
-    set = p.next_set(v, slot_->index);
+    bool reused = false;
+    set = p.set_for(v, slot_->index, ArrayView<VkWriteDescriptorSet>(writes, n), ArrayView<const SentWrite>(content, n), keep, &reused);
     if (!set) {
       // (a set this submit has not used is free again after a flush - which starts another command buffer: the caller binds everything again)
       if (!flush_midway()) return VENUS_SUBMIT_FAILED;
       return bind_resources(p, v, point);
     }
-    for (uint32_t i = 0; i < n; ++i) writes[i].dstSet = set;
-    vk_.UpdateDescriptorSets(d_.device(), n, writes, 0, nullptr);
+    if (reused) ++work_[VenusWorkCounts::kSetsReused];
+    else ++work_[VenusWorkCounts::kSetsWritten], work_[VenusWorkCounts::kDescriptorsWritten] += n;
     if (graphics) {
       sent_.set_variant = &v, sent_.set = set, sent_.write_count = n;
-      for (uint32_t i = 0; i < n; ++i)
-        sent_.writes[i] = {writes[i].dstBinding, writes[i].descriptorType, image_infos[i].sampler, image_infos[i].imageView, buffer_infos[i].buffer, buffer_infos[i].offset, buffer_infos[i].range, texel_views[i]};
+      for (uint32_t i = 0; i < n; ++i) sent_.writes[i] = content[i];
     }
   }
   if (graphics && sent_.bound_set == set && sent_.bound_layout == v.layout && sent_.bound_offset == offset) return true;
   vk_.CmdBindDescriptorSets(cb_, point, v.layout, 0, 1, &set, 1, &offset);
+  ++work_[VenusWorkCounts::kSetsBound];
   if (graphics) sent_.bound_set = set, sent_.bound_layout = v.layout, sent_.bound_offset = offset;
   return true;
 }
@@ -1364,6 +1368,7 @@ bool VenusCommands::draw_now(bool indexed, uint32_t count, uint32_t first, int32
   // are left out)
   const bool stand_in = desc.stand_in_fragment && current_[kCatStatistics] >= 0;
   if (stand_in) segment_close(kCatStatistics), segment_open(kCatStatistics, true);
+  ++work_[VenusWorkCounts::kDraws];
   if (indexed) {
     vk_.CmdBindIndexBuffer(cb_, index_->buffer(), index_offset_, index_type_ == IndexType::Uint32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     vk_.CmdDrawIndexed(cb_, count, instance_count, first, vertex_offset, first_instance);
@@ -1394,6 +1399,7 @@ bool VenusCommands::dispatch_now(uint32_t groups_x, uint32_t groups_y, uint32_t 
   if (flushes != flushes_ && !bind_resources(*compute_, *v, VK_PIPELINE_BIND_POINT_COMPUTE)) return VENUS_SUBMIT_FAILED;   // (a flush started a new command buffer: bound again)
   vk_.CmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline);
   vk_.CmdDispatch(cb_, groups_x, groups_y, groups_z);
+  ++work_[VenusWorkCounts::kDraws];
   barrier();   // (what the dispatch wrote is there for everything after it)
   return true;
 }
@@ -1408,6 +1414,7 @@ bool VenusCommands::flush_midway() {
   if (rendering_) vk_.CmdEndRendering(cb_);
   rendering_ = false;
   mark_buffers(d_.lock_submit());
+  ++work_[VenusWorkCounts::kMidwayFlushes];
   begun_ = false;
   const bool done = d_.finish_slot(*slot_, reset_from_, used_, false);
   for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) reset_from_[k] = used_[k];   // (the pools' queries so far keep their counts: read when the recording ends)
@@ -2061,6 +2068,11 @@ bool VenusCommands::submit_recording() {
     client_ = gpusched::caller().client;
     const uint64_t serial = d_.lock_submit();
     mark_buffers(serial);
+    ++work_[VenusWorkCounts::kSubmits];
+    for (uint32_t i = 0; i < VenusWorkCounts::kCount; ++i) {
+      if (work_[i]) venus_count(i, work_[i]);
+      work_[i] = 0;
+    }
     begun_ = false;
     done = d_.finish_slot(*slot_, reset_from_, used_, leave_running);
     if (leave_running && done) {
