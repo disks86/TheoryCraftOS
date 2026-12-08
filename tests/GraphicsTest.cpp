@@ -641,6 +641,27 @@ static void test_scaled(Rig& g, TestAllocator& a) {
   r.draw_image_scaled(img, {1, 0, 1, 1}, {30, 30, 6, 6}, ImageFilter::Bilinear);
   g.read();
   CHECK(g.at(30, 30) == kGreen && g.at(35, 35) == kGreen && g.at(33, 32) == kGreen);
+  // A picture whose fourth byte is not alpha (0x00RRGGBB: a Windows program's window surface) copied with Replace at a fractional scale keeps its
+  // colours, as at a whole scale (Nearest), not black.
+  {
+    Surface x = make_surface(a, 2, 2);
+    x.row(0)[0] = 0x00FF0000; x.row(0)[1] = 0x0000FF00; x.row(1)[0] = 0x000000FF; x.row(1)[1] = 0x00FFFFFF;
+    g.reset();
+    r.set_blend(BlendMode::Replace);
+    r.draw_image_scaled(x, {0, 0, 2, 2}, {50, 50, 3, 3}, ImageFilter::Bilinear);
+    r.draw_image_scaled(x, {0, 0, 2, 2}, {60, 50, 4, 4}, ImageFilter::Nearest);
+    r.set_blend(BlendMode::Alpha);
+    g.read();
+    CHECK((g.at(50, 50) & 0xFFFFFF) == 0xFF0000 && (g.at(52, 50) & 0xFFFFFF) == 0x00FF00 && (g.at(50, 52) & 0xFFFFFF) == 0x0000FF && (g.at(52, 52) & 0xFFFFFF) == 0xFFFFFF);
+    CHECK((g.at(51, 51) & 0xFFFFFF) != 0);      // (between the four: their mix)
+    CHECK((g.at(60, 50) & 0xFFFFFF) == 0xFF0000 && (g.at(63, 53) & 0xFFFFFF) == 0xFFFFFF);
+    // drawn over something with Alpha it is still invisible
+    g.reset();
+    r.draw_image_scaled(x, {0, 0, 2, 2}, {50, 50, 3, 3}, ImageFilter::Bilinear);
+    g.read();
+    CHECK(g.at(50, 50) == kBlack && g.at(51, 51) == kBlack && g.at(52, 52) == kBlack);
+    release_view(a, x.pixels);
+  }
   // Downscale picks an in-range texel; a partly transparent texel blends.
   img.row(0)[0] = 0x80FF0000;
   g.reset();
