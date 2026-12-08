@@ -310,7 +310,7 @@ static void STDMETHODCALLTYPE d10tex3_GetDesc(ID3D10Texture3D *p, D3D10_TEXTURE3
 static void STDMETHODCALLTYPE d10view_GetResource(void *p, ID3D10Resource **out) {
   if (!out) return;
   View *v = (View *)D10(p);
-  Child *r = v->tex ? &v->tex->c : &v->buf->c;
+  Child *r = v->buf ? &v->buf->c : &v->tex->c;      /* (a buffer's render target view also has the target it draws into) */
   *out = d10_face(r);
   if (*out) child_ref(r);
 }

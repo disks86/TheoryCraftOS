@@ -271,7 +271,10 @@ typedef struct Shader {
   BOOL uav_beyond;                        /* it declares one past u63 */
   UINT group[3];                          /* a compute shader's threads in a group (dcl_thread_group) */
   UINT gs_instances;                      /* a geometry shader's instances (dcl_gs_instance_count; 0: one) */
-  UINT program_type;                      /* the shader's stage by its version token (D3D10_SB_TOKENIZED_PROGRAM_TYPE: 0 pixel, 1 vertex, 2 geometry, 3 hull, 4 domain, 5 compute) */
+  UINT program_type;                      /* the shader's stage by its version token (D3D10_SB_TOKENIZED_PROGRAM_TYPE: 0 pixel, 1 vertex, 2 geometry, 3 hull, 4 domain, 5 compute;
+                                           * ~0u: no SHDR / SHEX part) */
+  UINT model;                             /* its shader model, major << 4 | minor (0x40 .. 0x50) */
+  BOOL level9;                            /* compiled for 4_0_level_9_x: it has the Aon9 part, Direct3D 9's code of the same */
   int feedback;                           /* it has tiled resources tier 2's instructions: the _s lookups (0xDB .. 0xE9) or check_access_fully_mapped (0xEA) */
   UINT out_vertices;                      /* the vertices of a primitive a geometry shader puts out (dcl_output_topology: 1, 2 or 3; 0 not declared) */
   /* CreateGeometryShaderWithStreamOutput: what is captured, the strides of the buffers and the stream that is drawn (D3D11_SO_NO_RASTERIZED_STREAM: none). The
@@ -911,7 +914,7 @@ static HRESULT buf_gpu_read(Dev *d, Buf *b, UINT64 offset, UINT64 bytes, void *o
 static BOOL buffer_desc_valid(const D3D11_BUFFER_DESC *desc, const D3D11_SUBRESOURCE_DATA *initial) {
   const UINT bind = desc->BindFlags, misc = desc->MiscFlags;
   const UINT known_bind = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_STREAM_OUTPUT |
-                          D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;      /* (a buffer may be a render target: the view of one is refused, docs/Direct3D11.md) */
+                          D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET;      /* (a buffer may be a render target: rtv_buffer_create) */
   if (desc->ByteWidth == 0 || desc->ByteWidth > (256u << 20) || (bind & ~known_bind)) return FALSE;
   /* (tiled buffers and tile pools - TiledResourcesTier 1: of default usage without CPU access, not shared; a tile pool is bound to nothing, a whole number of 64 KiB tiles; a
    * tiled buffer is not a constant buffer - its constants could not be read here, where constant buffers are the CPU's memory - and has no initial data) */
@@ -959,8 +962,8 @@ static HRESULT STDMETHODCALLTYPE dev_CreateBuffer(Dev *d, const D3D11_BUFFER_DES
     if (FAILED(hr)) { dx_Release(OBJ(b)); return hr; }
     return give(b, (void **)out);
   }
-  if (desc->Usage == D3D11_USAGE_DEFAULT && (desc->BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT))) {
-    /* (the GPU writes it: a buffer of its memory, which unordered access views and stream output may name) */
+  if (desc->Usage == D3D11_USAGE_DEFAULT && (desc->BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_RENDER_TARGET))) {
+    /* (the GPU writes it: a buffer of its memory, which unordered access views, stream output and render target views may name) */
     b->gpu = 1;
     b->bytes = (desc->ByteWidth + 15u) & ~15u;
     b->res = make_buffer_flags(d, D3D12_HEAP_TYPE_DEFAULT, b->bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -1569,10 +1572,13 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
     return E_INVALIDARG;
   }
   const BOOL cube = (desc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE) != 0;
-  if (cube && (desc.ArraySize % 6 || desc.Width != desc.Height)) return E_INVALIDARG;
+  /* (a cube: square, of six slices or more - Windows takes any number from six; its cube views are of whole cubes, and the slices past the last whole one are seen through
+   * 2D array views. Direct3D 12 below - and the kernel - keep a whole number of cubes: the last is filled out with slices the program never sees) */
+  if (cube && (desc.ArraySize < 6 || desc.Width != desc.Height)) return E_INVALIDARG;
   const BOOL all_levels = !res && dev_all_levels(d);
   if (cube && desc.ArraySize != 6 && !all_levels) { tex_refused(&desc, "an array of cubes"); return DXGI_ERROR_UNSUPPORTED; }
   if (desc.ArraySize > 256) { tex_refused(&desc, "an array of more than 256"); return E_INVALIDARG; }
+  const UINT stored_slices = cube ? (desc.ArraySize + 5u) / 6u * 6u : desc.ArraySize;      /* (Direct3D 12's: whole cubes) */
   const BOOL layered = cube || slices || desc.ArraySize > 1;
   /* (a render target of levels on a device below that keeps one level of a target - or of layers, on one that does not draw into them -: the kernel draws into images of one
    * level there, so the texture is drawn into through targets of its own) */
@@ -1615,7 +1621,7 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
   if (!t) return E_OUTOFMEMORY;
   tex_dxgi_init(t);
   t->desc = desc;
-  t->kind = slices ? 1 : cube ? (desc.ArraySize == 6 ? 3 : 5) : desc.ArraySize > 1 && !planar ? 2 : 0;      /* (a planar array: each slice an image of its own below) */
+  t->kind = slices ? 1 : cube ? (stored_slices == 6 ? 3 : 5) : desc.ArraySize > 1 && !planar ? 2 : 0;      /* (a planar array: each slice an image of its own below) */
   t->shadowed = shadowed;
   t->version = 1;
   t->slices = slices ? slices : 1;
@@ -1659,7 +1665,7 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
   } else {
     D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     D3D12_RESOURCE_DESC rd = {slices ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, desc.Width, desc.Height,
-                              (UINT16)(slices ? slices : desc.ArraySize), (UINT16)t->kmips, t->stored, {desc.SampleDesc.Count, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+                              (UINT16)(slices ? slices : stored_slices), (UINT16)t->kmips, t->stored, {desc.SampleDesc.Count, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
     if ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) && !shadowed) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (t->depth) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (t->depth && !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) rd.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;      /* (not read by shaders: kept as a depth buffer alone) */
@@ -1790,12 +1796,12 @@ static Tex *tex_of_resource(ID3D11Resource *resource) {
 }
 static void STDMETHODCALLTYPE view_GetResource(View *v, ID3D11Resource **out) {
   if (!out) return;
-  DxObj *r = v->tex ? OBJ(v->tex) : OBJ(v->buf);
+  DxObj *r = v->buf ? OBJ(v->buf) : OBJ(v->tex);      /* (a buffer's render target view also has the target it draws into: View.tex) */
   child_ref(r);
   *out = (ID3D11Resource *)r;
 }
 /* The list that last used what a view is of. */
-static UINT view_used(const View *v) { return v->tex ? v->tex->used : v->buf->used; }
+static UINT view_used(const View *v) { return v->buf ? v->buf->used : v->tex->used; }
 static void view_release_resource(View *v) { unhold(v->tex); unhold(v->buf); }
 static void rtv_shadow_destroy(Dev *d, View *v);      /* (rtshadow.inc) */
 static void rtv_destroy(DxObj *o) {
@@ -1803,7 +1809,10 @@ static void rtv_destroy(DxObj *o) {
   Dev *d = v->c.dev;
   if (v->scratch) { EnterCriticalSection(&d->lock); rtv_shadow_destroy(d, v); LeaveCriticalSection(&d->lock); }
   settle(d, v->tex->used);
+  if (v->buf) settle(d, v->buf->used);
   if (d->rtv_free_count < RTV_SLOTS) d->rtv_free[d->rtv_free_count++] = v->slot;
+  if (v->link && !v->scratch) ID3D12Resource_Release(v->link);      /* (a buffer's view: the copies' buffer) */
+  unhold(v->buf);
   unhold(v->tex);
   child_destroy(o);
 }
@@ -1913,12 +1922,65 @@ static BOOL planar_view(const Tex *t, DXGI_FORMAT format, INT plane_slice, BOOL 
 }
 
 static BOOL rtv_subresource(const Tex *t, const D3D11_RENDER_TARGET_VIEW_DESC *desc, UINT *level, UINT *layer);
+static BOOL rtv_desc_fit(const Tex *t, D3D11_RENDER_TARGET_VIEW_DESC *desc);
+static BOOL format_is_typeless(DXGI_FORMAT f);      /* (device.inc) */
 static HRESULT rtv_shadow_make(Dev *d, View *v, UINT level, UINT layer);
+static Buf *buf_of_resource(ID3D11Resource *resource);      /* (context.inc) */
+/* A render target view of a buffer (D3D11_RTV_DIMENSION_BUFFER): ElementWidth elements of the view's format from ElementOffset, drawn as a target ElementWidth texels wide and
+ * one high - texel x is element x. The kernel draws into images, so the view draws into a target of its own (View.tex: a hidden texture of the view's format and size, which
+ * only the view holds) and the buffer (View.buf) is what the program sees: before each draw into the view the target is loaded from the buffer's elements, and right after
+ * it (and after a clear) what it holds is copied back into them (rtshadow.inc rtv_buffer_load / rtv_buffer_store; the copies go through View.link, recorded in order with
+ * the draws). The buffer is one of the GPU's memory (dev_CreateBuffer: a default buffer that may be a render target). */
+static HRESULT rtv_buffer_create(Dev *d, Buf *b, const D3D11_RENDER_TARGET_VIEW_DESC *desc, INT plane_slice, ID3D11RenderTargetView **out) {
+  if (!desc || desc->ViewDimension != D3D11_RTV_DIMENSION_BUFFER || plane_slice > 0 || !(b->desc.BindFlags & D3D11_BIND_RENDER_TARGET) || !b->gpu)
+    return E_INVALIDARG;
+  /* (a typed format that may be drawn into - not typeless, depth, block-compressed or video -, of whole elements within the buffer, at most
+   * D3D11_REQ_RENDER_TO_BUFFER_WINDOW_WIDTH of them) */
+  const TexFormat *f = tex_format_use(desc->Format, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT);
+  if (!f || !(f->flags & FMT_TARGET) || (f->flags & (FMT_DEPTH | FMT_BLOCK | FMT_SAMPLE | FMT_PLANAR | FMT_YUV))) return E_INVALIDARG;
+  if (desc->Buffer.ElementWidth > D3D11_REQ_RENDER_TO_BUFFER_WINDOW_WIDTH) return E_INVALIDARG;
+  View range;
+  memset(&range, 0, sizeof range);
+  if (!buffer_view_range(b, desc->Format, FALSE, desc->Buffer.ElementOffset, desc->Buffer.ElementWidth, &range) || range.stride != f->stored_bpp) return E_INVALIDARG;
+  if (!out) return S_FALSE;
+  const D3D11_TEXTURE2D_DESC target = {desc->Buffer.ElementWidth, 1, 1, 1, desc->Format, {1, 0}, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0, 0};
+  Tex *t = NULL;
+  HRESULT hr = tex_make(d, &target, 0, NULL, &t);
+  if (FAILED(hr) || !t) return FAILED(hr) ? hr : E_OUTOFMEMORY;
+  hold(t);      /* (the view's alone: the program never sees it, and it keeps no reference to the device) */
+  child_Release(&t->c);
+  EnterCriticalSection(&d->lock);
+  if (d->rtv_free_count == 0) { LeaveCriticalSection(&d->lock); unhold(t); return E_OUTOFMEMORY; }
+  View *v = child_new(sizeof *v, d, &rtv_vtbl, g_rtv_iids, rtv_destroy);
+  if (!v) { LeaveCriticalSection(&d->lock); unhold(t); return E_OUTOFMEMORY; }
+  v->slot = d->rtv_free[--d->rtv_free_count];
+  LeaveCriticalSection(&d->lock);
+  v->tex = t;
+  hold(b);
+  v->buf = b;
+  v->offset = range.offset;
+  v->size = range.size;
+  v->stride = range.stride;
+  v->format = range.format;
+  v->desc.rtv = *desc;
+  v->width = desc->Buffer.ElementWidth;
+  v->height = 1;
+  v->link_pitch = (v->width * t->stored_bpp + 255u) & ~255u;
+  v->link = make_buffer(d, D3D12_HEAP_TYPE_DEFAULT, v->link_pitch);
+  if (!v->link) { dx_Release(OBJ(v)); return E_OUTOFMEMORY; }
+  v->handle = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(d->rtv_heap);
+  v->handle.ptr += (SIZE_T)v->slot * ID3D12Device_GetDescriptorHandleIncrementSize(d->d12, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+  ID3D12Device_CreateRenderTargetView(d->d12, t->res, NULL, v->handle);
+  return give(v, (void **)out);
+}
 static HRESULT rtv_create(Dev *d, ID3D11Resource *resource, const D3D11_RENDER_TARGET_VIEW_DESC *desc, INT plane_slice, ID3D11RenderTargetView **out) {
   if (out) *out = NULL;
+  Buf *b = buf_of_resource(resource);
+  if (b) return rtv_buffer_create(d, b, desc, plane_slice, out);
   Tex *t = tex_of_resource(resource);
   if (!t || !(t->desc.BindFlags & D3D11_BIND_RENDER_TARGET)) return E_INVALIDARG;
   UINT level = 0, layer = 0, plane = 0;
+  D3D11_RENDER_TARGET_VIEW_DESC fitted;
   if (t->planar) {
     if (!desc || (desc->ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D && desc->ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2DARRAY)) return E_INVALIDARG;
     const BOOL array = desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
@@ -1928,7 +1990,15 @@ static HRESULT rtv_create(Dev *d, ID3D11Resource *resource, const D3D11_RENDER_T
   } else {
     if (plane_slice > 0) return E_INVALIDARG;      /* (a format of one plane) */
     if ((t->fmt->flags & FMT_YUV) && (!desc || !yuv_view_ok(t->desc.Format, desc->Format, TRUE))) return E_INVALIDARG;      /* (AYUV: as R8G8B8A8) */
+    if (desc) {
+      /* (a dimension, level and layers the texture has, the layers -1 stands for counted. The format is not held to the texture's: Windows draws into a swap chain's
+       * UNORM buffers through sRGB views) */
+      fitted = *desc;
+      if (!rtv_desc_fit(t, &fitted) || format_is_typeless(fitted.Format)) return E_INVALIDARG;      /* (a view's format has a type) */
+      desc = &fitted;
+    }
     if (desc && !rtv_subresource(t, desc, &level, &layer)) return E_INVALIDARG;
+    if (!(t->fmt->flags & FMT_YUV) && format_is_typeless(t->desc.Format) && (!desc || desc->Format == DXGI_FORMAT_UNKNOWN)) return E_INVALIDARG;      /* (a typeless texture is seen through a typed format of its family, which the view names) */
     if (!t->shadowed && level >= t->kmips) return E_INVALIDARG;      /* (a level Direct3D 12 below keeps: all of them, on a device that has levels of every image) */
     /* (an array, cube or volume the kernel keeps layered takes any layer; a packed YUV array's slices are images of their own below: a view may be of any of them) */
     if (!t->shadowed && layer && t->kind == 0 && !(t->fmt->flags & FMT_YUV)) return E_INVALIDARG;
@@ -1996,7 +2066,8 @@ static HRESULT rtv_create(Dev *d, ID3D11Resource *resource, const D3D11_RENDER_T
     if (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY) first = desc->Texture2DArray.FirstArraySlice, count = desc->Texture2DArray.ArraySize;
     if (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE1DARRAY) first = desc->Texture1DArray.FirstArraySlice, count = desc->Texture1DArray.ArraySize;
     if (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE3D) first = desc->Texture3D.FirstWSlice, count = desc->Texture3D.WSize;
-    if (desc && (desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D || desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE1D)) count = 1;
+    if (desc && desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY) first = desc->Texture2DMSArray.FirstArraySlice, count = desc->Texture2DMSArray.ArraySize;      /* (of a texture of one sample) */
+    if (desc && (desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D || desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE1D || desc->ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DMS)) count = 1;
     if (t->kind == 1) {
       r.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE3D;
       r.Texture3D.MipSlice = level;
@@ -2278,7 +2349,9 @@ static BOOL srv_range(const Tex *t, const D3D11_SHADER_RESOURCE_VIEW_DESC *desc,
     case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
       if (!cube) return FALSE;
       l0 = desc->TextureCubeArray.MostDetailedMip, n = desc->TextureCubeArray.MipLevels, f = desc->TextureCubeArray.First2DArrayFace;
-      c = desc->TextureCubeArray.NumCubes == (UINT)-1 ? (UINT)-1 : desc->TextureCubeArray.NumCubes > 0xFFFFFFFFu / 6 ? 0 : desc->TextureCubeArray.NumCubes * 6;
+      /* (-1: the whole cubes from the first face on) */
+      c = desc->TextureCubeArray.NumCubes == (UINT)-1 ? (f < t->desc.ArraySize ? (t->desc.ArraySize - f) / 6 * 6 : 0)
+          : desc->TextureCubeArray.NumCubes > 0xFFFFFFFFu / 6 ? 0 : desc->TextureCubeArray.NumCubes * 6;
       break;
     default: return FALSE;
   }
@@ -2317,6 +2390,10 @@ static HRESULT srv_create(Dev *d, ID3D11Resource *resource, const D3D11_SHADER_R
   /* (a typeless texture is seen through a format of its family: there is none to take for UNKNOWN or no description; and a view's format is not typeless) */
   if (format_is_typeless(t->desc.Format) && (!desc || desc->Format == DXGI_FORMAT_UNKNOWN)) return E_INVALIDARG;
   if (desc && !t->depth && format_is_typeless(desc->Format)) return E_INVALIDARG;
+  /* (a typed texture is seen through its own format: another - even of its family, UNORM as UINT or sRGB - is a typeless texture's to choose) */
+  if (desc && !t->depth && !t->planar && !(t->fmt->flags & FMT_YUV) && !format_is_typeless(t->desc.Format) && desc->Format != DXGI_FORMAT_UNKNOWN &&
+      desc->Format != t->desc.Format)
+    return E_INVALIDARG;
   if (!out) return S_FALSE;
   View *v = child_new(sizeof *v, d, &srv_vtbl, g_srv_iids, srv_destroy);
   if (!v) return E_OUTOFMEMORY;
@@ -2356,7 +2433,9 @@ static HRESULT srv_create(Dev *d, ID3D11Resource *resource, const D3D11_SHADER_R
       case 1: v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D; v->desc.srv.Texture3D.MipLevels = t->desc.MipLevels; break;
       case 2: v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY; v->desc.srv.Texture2DArray.MipLevels = t->desc.MipLevels; v->desc.srv.Texture2DArray.ArraySize = t->desc.ArraySize; break;
       case 3: v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE; v->desc.srv.TextureCube.MipLevels = t->desc.MipLevels; break;
-      case 5: v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY; v->desc.srv.TextureCubeArray.MipLevels = t->desc.MipLevels; v->desc.srv.TextureCubeArray.NumCubes = t->desc.ArraySize / 6; break;
+      /* (a cube of 7 .. 11 slices: one whole cube, seen as a cube) */
+      case 5: if (t->desc.ArraySize < 12) { v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE; v->desc.srv.TextureCube.MipLevels = t->desc.MipLevels; break; }
+        v->desc.srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY; v->desc.srv.TextureCubeArray.MipLevels = t->desc.MipLevels; v->desc.srv.TextureCubeArray.NumCubes = t->desc.ArraySize / 6; break;
       default: v->desc.srv.ViewDimension = t->desc.SampleDesc.Count > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DMS : D3D11_SRV_DIMENSION_TEXTURE2D; v->desc.srv.Texture2D.MipLevels = t->desc.MipLevels; break;
     }
     if (t->desc.SampleDesc.Count > 1 && t->kind == 2) {   /* (a multisampled array, all of it) */
@@ -2490,6 +2569,7 @@ static void shader_constants(Shader *s) {
     UINT version;
     memcpy(&version, code, 4);
     s->program_type = version >> 16;
+    s->model = version & 0xFFu;
     for (UINT w = 2; w < words;) {
       UINT token, length;
       memcpy(&token, code + 4 * w, 4);
@@ -2550,7 +2630,37 @@ static void shader_constants(Shader *s) {
   for (UINT slot = 0; slot < CONSTANT_SLOTS; ++slot) s->registers += s->cb_registers[slot];
 }
 
-static HRESULT shader_make(Dev *d, const void *code, SIZE_T bytes, const void *vtbl, const GUID *const *iids, ID3D11ClassLinkage *linkage, void **out) {
+/* Whether a DXBC container has a part of `tag`. */
+static BOOL dxbc_has_part(const BYTE *b, SIZE_T bytes, const char tag[4]) {
+  if (bytes < 32 || memcmp(b, "DXBC", 4) != 0) return FALSE;
+  UINT parts;
+  memcpy(&parts, b + 28, 4);
+  for (UINT i = 0; i < parts && i < 32 && 32 + 4 * (SIZE_T)i + 4 <= bytes; ++i) {
+    UINT at;
+    memcpy(&at, b + 32 + 4 * i, 4);
+    if (at <= bytes && bytes - at >= 8 && memcmp(b + at, tag, 4) == 0) return TRUE;
+  }
+  return FALSE;
+}
+/* Whether a shader's stage is one of `stages` (bits of D3D10_SB_TOKENIZED_PROGRAM_TYPE) and its model one the device's feature level runs, as the runtime checks: 9_x runs the
+ * vertex and pixel shaders of 4_0_level_9_x alone, 10_0 shader model 4.0, 10_1 4.1, 11_0 and up 5.0; hull and domain shaders are 5.0's, compute shaders 4.x's (on 10_x, as
+ * ComputeShaders_Plus_RawAndStructuredBuffers_Via_Shader_4_x) or 5.0's. */
+static BOOL shader_fits(const Dev *d, const Shader *s, UINT stages) {
+  if (s->program_type > 5 || !(stages & (1u << s->program_type))) return FALSE;
+  const UINT major = s->model >> 4, minor = s->model & 15u;
+  if (major < 4 || major > 5 || (major == 4 && minor > 1) || (major == 5 && minor > 0)) return FALSE;
+  if (d->level < D3D_FEATURE_LEVEL_10_0) return s->level9 && s->model == 0x40 && (s->program_type == 0 || s->program_type == 1);
+  if (s->program_type == 3 || s->program_type == 4) return major == 5 && d->level >= D3D_FEATURE_LEVEL_11_0;
+  const UINT highest = d->level >= D3D_FEATURE_LEVEL_11_0 ? 0x50u : d->level >= D3D_FEATURE_LEVEL_10_1 ? 0x41u : 0x40u;
+  return s->model <= highest;
+}
+#define STAGE_PS (1u << 0)
+#define STAGE_VS (1u << 1)
+#define STAGE_GS (1u << 2)
+#define STAGE_HS (1u << 3)
+#define STAGE_DS (1u << 4)
+#define STAGE_CS (1u << 5)
+static HRESULT shader_make(Dev *d, const void *code, SIZE_T bytes, UINT stages, const void *vtbl, const GUID *const *iids, ID3D11ClassLinkage *linkage, void **out) {
   if (out) *out = NULL;
   if (!code || bytes < 32 || bytes > TCOS_MAX_SHADER_BYTES) return E_INVALIDARG;
   Shader *s = child_new(sizeof *s, d, vtbl, iids, shader_destroy);
@@ -2560,7 +2670,11 @@ static HRESULT shader_make(Dev *d, const void *code, SIZE_T bytes, const void *v
   memcpy(s->code, code, bytes);
   s->bytes = bytes;
   memset(s->tex_kind, 0xFF, sizeof s->tex_kind);
+  s->program_type = ~0u;
   shader_constants(s);
+  s->level9 = dxbc_has_part(s->code, s->bytes, "Aon9");
+  /* (the code of another stage, or of a model the feature level does not run: E_INVALIDARG) */
+  if (!shader_fits(d, s, stages)) { dx_Release(OBJ(s)); return E_INVALIDARG; }
   if (s->registers * 16 > CONSTANT_BLOCK) { dx_Release(OBJ(s)); return E_INVALIDARG; }
   /* (a shader of tiled resources tier 2's instructions on a device of a lower tier: E_INVALIDARG, as Windows' runtime refuses it) */
   if (s->feedback && dev_tiled_tier(d) < D3D11_TILED_RESOURCES_TIER_2) { dx_Release(OBJ(s)); return E_INVALIDARG; }
@@ -2574,20 +2688,20 @@ static HRESULT shader_make(Dev *d, const void *code, SIZE_T bytes, const void *v
   return give(s, out);
 }
 static HRESULT STDMETHODCALLTYPE dev_CreateVertexShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11VertexShader **out) {
-  return shader_make(d, code, bytes, &vs_vtbl, g_vs_iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_VS, &vs_vtbl, g_vs_iids, linkage, (void **)out);
 }
 static HRESULT STDMETHODCALLTYPE dev_CreatePixelShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11PixelShader **out) {
-  return shader_make(d, code, bytes, &ps_vtbl, g_ps_iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_PS, &ps_vtbl, g_ps_iids, linkage, (void **)out);
 }
 /* (geometry, hull and domain shaders go into the pipeline as they are: the kernel takes gs_4_0 / gs_5_0, hs_5_0 and ds_5_0; see docs/Direct3DKernelMode.md) */
 static HRESULT STDMETHODCALLTYPE dev_CreateGeometryShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11GeometryShader **out) {
-  return shader_make(d, code, bytes, &gs_vtbl, g_gs_iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_GS, &gs_vtbl, g_gs_iids, linkage, (void **)out);
 }
 static HRESULT STDMETHODCALLTYPE dev_CreateHullShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11HullShader **out) {
-  return shader_make(d, code, bytes, &hs_vtbl, g_hs_iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_HS, &hs_vtbl, g_hs_iids, linkage, (void **)out);
 }
 static HRESULT STDMETHODCALLTYPE dev_CreateDomainShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11DomainShader **out) {
-  return shader_make(d, code, bytes, &ds_vtbl, g_ds_iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_DS, &ds_vtbl, g_ds_iids, linkage, (void **)out);
 }
 /* A geometry shader whose outputs go into stream output buffers, or the code of a vertex or domain shader whose outputs do (there is then no geometry stage). */
 static HRESULT STDMETHODCALLTYPE dev_CreateGeometryShaderWithStreamOutput(Dev *d, const void *code, SIZE_T bytes, const D3D11_SO_DECLARATION_ENTRY *entries, UINT count,
@@ -2610,7 +2724,7 @@ static HRESULT STDMETHODCALLTYPE dev_CreateGeometryShaderWithStreamOutput(Dev *d
   for (UINT slot = 0; slot < 4; ++slot)
     if (components[slot] && slot < stride_count && strides[slot] && strides[slot] < components[slot] * 4) return E_INVALIDARG;      /* (a record wider than its stride) */
   Shader *s = NULL;
-  HRESULT hr = shader_make(d, code, bytes, &gs_vtbl, g_gs_iids, linkage, (void **)&s);
+  HRESULT hr = shader_make(d, code, bytes, STAGE_GS | STAGE_VS | STAGE_DS, &gs_vtbl, g_gs_iids, linkage, (void **)&s);
   if (FAILED(hr)) return hr;
   if (s->program_type != 1 && s->program_type != 2 && s->program_type != 4) { dx_Release(OBJ(s)); return E_INVALIDARG; }
   s->so_only = s->program_type != 2;
@@ -2641,7 +2755,7 @@ static HRESULT STDMETHODCALLTYPE dev_CreateGeometryShaderWithStreamOutput(Dev *d
 static HRESULT STDMETHODCALLTYPE dev_CreateComputeShader(Dev *d, const void *code, SIZE_T bytes, ID3D11ClassLinkage *linkage, ID3D11ComputeShader **out) {
   extern const ID3D11ComputeShaderVtbl cs_vtbl;
   static const GUID *const iids[] = {&IID_ID3D11DeviceChild, &IID_ID3D11ComputeShader, NULL};
-  return shader_make(d, code, bytes, &cs_vtbl, iids, linkage, (void **)out);
+  return shader_make(d, code, bytes, STAGE_CS, &cs_vtbl, iids, linkage, (void **)out);
 }
 
 /* ---- input layouts ----------------------------------------------------------------------------------------------------------------------------------------------- */

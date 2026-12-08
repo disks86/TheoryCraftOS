@@ -26,6 +26,9 @@ static void get_range(void **slots, UINT capacity, UINT start, UINT count, void 
 static void unbind_reads_of(Ctx *c, const void *resource, BOOL compute);
 static BOOL compute_prepare(Ctx *c);
 static void rtv_load(Dev *d, struct View *v, BOOL whole);
+static void rtv_buffer_load(Dev *d, struct View *v);
+static void rtv_buffer_store(Dev *d, struct View *v);
+static void rtv_buffers_drawn(Ctx *c);
 static void set_instances(Ctx *c, UINT stage, ID3D11ClassInstance *const *instances, UINT count);
 
 /* ---- pipelines ------------------------------------------------------------------------------------------------------------------------------------- */
@@ -944,6 +947,7 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
    * drawn into there, loaded from the texture when that changed) */
   for (UINT i = 0; i < c->rtv_count; ++i) {
     if (c->rtv[i]->scratch) rtv_load(d, c->rtv[i], FALSE);
+    else if (c->rtv[i]->buf) rtv_buffer_load(d, c->rtv[i]);      /* (a buffer's: its target holds the buffer's elements) */
     else tex_before_write(d, c->rtv[i]->tex);
   }
   if (c->dsv) tex_before_write(d, c->dsv->tex);
@@ -1408,6 +1412,7 @@ static void draw_any(Ctx *c, BOOL indexed, UINT count, UINT instances, UINT star
   measure_draw(d);
   if (indexed) ID3D12GraphicsCommandList_DrawIndexedInstanced(d->list, count, instances, start, base_vertex, start_instance);
   else ID3D12GraphicsCommandList_DrawInstanced(d->list, count, instances, start, start_instance);
+  rtv_buffers_drawn(c);
   UNLOCK(c);
 }
 static void STDMETHODCALLTYPE ctx_Draw(Ctx *c, UINT count, UINT start) {
@@ -1434,6 +1439,7 @@ static void draw_indirect(Ctx *c, BOOL indexed, ID3D11Buffer *buffer, UINT offse
   measure_draw(d);
   ID3D12GraphicsCommandList_ExecuteIndirect(d->list, indexed ? d->sig_draw_indexed : d->sig_draw, 1, b->res, offset, NULL, 0);
   b->used = d->epoch;
+  rtv_buffers_drawn(c);
   UNLOCK(c);
 }
 static void STDMETHODCALLTYPE ctx_DrawInstancedIndirect(Ctx *c, ID3D11Buffer *buffer, UINT offset) {
@@ -1474,7 +1480,7 @@ static void STDMETHODCALLTYPE ctx_DrawAuto(Ctx *c) {
 /* ---- compute ------------------------------------------------------------------------------------------------------------------------------------------ */
 
 /* The resource a view is of. */
-static const void *view_resource(const View *v) { return v->tex ? (const void *)v->tex : (const void *)v->buf; }
+static const void *view_resource(const View *v) { return v->buf ? (const void *)v->buf : (const void *)v->tex; }      /* (a buffer's render target view: the buffer) */
 /* Direct3D 11 keeps a resource from being read and written at once: binding it for writing takes it out of every shader-resource slot, and a shader-resource binding
  * of what is bound for writing is left empty. These are the views that write: the compute shader's unordered access views (`compute`), or the render targets,
  * the depth buffer and the pixel shader's unordered access views. */
@@ -1613,6 +1619,7 @@ static void STDMETHODCALLTYPE ctx_ClearRenderTargetView(Ctx *c, ID3D11RenderTarg
   ID3D12GraphicsCommandList_ClearRenderTargetView(c->dev->list, v->handle, kept, 0, NULL);
   v->tex->used = v->tex->written = c->dev->epoch;
   c->dev->recorded = 1;
+  if (v->buf) rtv_buffer_store(c->dev, v);      /* (a buffer's view: the cleared elements into the buffer) */
   UNLOCK(c);
 }
 static void STDMETHODCALLTYPE ctx_ClearDepthStencilView(Ctx *c, ID3D11DepthStencilView *view, UINT flags, FLOAT depth, UINT8 stencil) {

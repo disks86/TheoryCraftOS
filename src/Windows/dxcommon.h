@@ -893,45 +893,59 @@ static void dx_drop_private(DxPrivate *p) {
   else mem_free(p->data);
   mem_free(p);
 }
+/* Private data, as Windows keeps it for Direct3D 10 / 11 / 12 and DXGI objects:
+ * - SetPrivateData with data replaces what the GUID had (an interface is released); with none it removes it: S_OK, or S_FALSE when there was nothing to remove.
+ * - SetPrivateDataInterface keeps a reference to the object; with no object it stores a null pointer as data (sizeof(void *) bytes), which GetPrivateData gives back.
+ * - GetPrivateData: E_INVALIDARG without a size; DXGI_ERROR_NOT_FOUND (size 0) for a GUID with nothing; with no buffer, the size alone (S_OK); a buffer smaller than
+ *   the data DXGI_ERROR_MORE_DATA with the size; else the data (an interface AddRef'd) and its size. */
+#define DX_ERROR_NOT_FOUND ((HRESULT)0x887A0002)
+#define DX_ERROR_MORE_DATA ((HRESULT)0x887A0003)
 static HRESULT STDMETHODCALLTYPE dx_SetPrivateData(DxObj *o, REFGUID guid, UINT size, const void *data) {
   EnterCriticalSection(&g_private_lock);
   DxPrivate **pp = dx_find_private(o, guid);
-  if (*pp) { DxPrivate *old = *pp; *pp = old->next; dx_drop_private(old); }
-  if (data && size) {
-    DxPrivate *p = mem_alloc(sizeof *p);
-    void *copy = p ? mem_alloc(size) : NULL;
-    if (!p || !copy) { mem_free(p); mem_free(copy); LeaveCriticalSection(&g_private_lock); return E_OUTOFMEMORY; }
-    memcpy(copy, data, size);
-    p->guid = *guid; p->size = size; p->data = copy; p->next = o->priv; o->priv = p;
+  DxPrivate *old = *pp;
+  if (!data) {
+    if (old) { *pp = old->next; dx_drop_private(old); }
+    LeaveCriticalSection(&g_private_lock);
+    return old ? S_OK : S_FALSE;
   }
+  if (size == 0xFFFFFFFFu) { LeaveCriticalSection(&g_private_lock); return E_OUTOFMEMORY; }      /* (the size that marks an interface: no 4 GiB copy is made either) */
+  DxPrivate *p = mem_alloc(sizeof *p);
+  void *copy = p ? mem_alloc(size ? size : 1) : NULL;
+  if (!p || !copy) { mem_free(p); mem_free(copy); LeaveCriticalSection(&g_private_lock); return E_OUTOFMEMORY; }
+  memcpy(copy, data, size);
+  if (old) { *pp = old->next; dx_drop_private(old); }
+  p->guid = *guid; p->size = size; p->data = copy; p->next = o->priv; o->priv = p;
   LeaveCriticalSection(&g_private_lock);
   return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE dx_SetPrivateDataInterface(DxObj *o, REFGUID guid, const IUnknown *object) {
+  if (!object) return dx_SetPrivateData(o, guid, sizeof object, &object);      /* (a null pointer, kept as data) */
+  DxPrivate *p = mem_alloc(sizeof *p);
+  if (!p) return E_OUTOFMEMORY;
+  ((IUnknown *)object)->lpVtbl->AddRef((IUnknown *)object);
   EnterCriticalSection(&g_private_lock);
   DxPrivate **pp = dx_find_private(o, guid);
   if (*pp) { DxPrivate *old = *pp; *pp = old->next; dx_drop_private(old); }
-  if (object) {
-    DxPrivate *p = mem_alloc(sizeof *p);
-    if (!p) { LeaveCriticalSection(&g_private_lock); return E_OUTOFMEMORY; }
-    ((IUnknown *)object)->lpVtbl->AddRef((IUnknown *)object);
-    p->guid = *guid; p->size = 0xFFFFFFFFu; p->data = (void *)object; p->next = o->priv; o->priv = p;
-  }
+  p->guid = *guid; p->size = 0xFFFFFFFFu; p->data = (void *)object; p->next = o->priv; o->priv = p;
   LeaveCriticalSection(&g_private_lock);
   return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE dx_GetPrivateData(DxObj *o, REFGUID guid, UINT *size, void *data) {
-  HRESULT hr = ((HRESULT)0x887A0002);
+  if (!size) return E_INVALIDARG;
   EnterCriticalSection(&g_private_lock);
-  DxPrivate *p = *dx_find_private(o, guid);
-  if (p && p->size == 0xFFFFFFFFu) {
-    if (*size < sizeof(void *)) hr = 0x8007007A;      /* ERROR_INSUFFICIENT_BUFFER */
-    else { *(void **)data = p->data; ((IUnknown *)p->data)->lpVtbl->AddRef((IUnknown *)p->data); *size = sizeof(void *); hr = S_OK; }
-  } else if (p) {
-    if (*size < p->size) { *size = p->size; hr = 0x8007007A; }
-    else { memcpy(data, p->data, p->size); *size = p->size; hr = S_OK; }
-  } else {
+  const DxPrivate *p = *dx_find_private(o, guid);
+  HRESULT hr = S_OK;
+  if (!p) {
     *size = 0;
+    hr = DX_ERROR_NOT_FOUND;
+  } else {
+    const BOOL object = p->size == 0xFFFFFFFFu;
+    const UINT stored = object ? (UINT)sizeof(void *) : p->size;
+    if (data && *size < stored) hr = DX_ERROR_MORE_DATA;
+    else if (data && object) { ((IUnknown *)p->data)->lpVtbl->AddRef((IUnknown *)p->data); memcpy(data, &p->data, sizeof(void *)); }
+    else if (data) memcpy(data, p->data, stored);
+    *size = stored;
   }
   LeaveCriticalSection(&g_private_lock);
   return hr;
