@@ -454,6 +454,7 @@ class Adapter::StreamRunner {
     device_patch_points_ = 0;
     cb_->begin();
     invalidate_bindings();   // (a new command buffer has none of what the root arguments bound)
+    for (LoweredUnit& done : lowered_) done.valid = false;   // (nor a unit's binding as lower_texture left it: the units bound below are bound as the stream has them)
     raster_sent_ = false;   // (a new command buffer has the rasterizer state's defaults: the next draw sends the stream's)
     // (the queries still open go on in this command buffer: a segment each)
     for (StreamQuery& q : queries_.view())
@@ -1168,6 +1169,7 @@ class Adapter::StreamRunner {
     const uint32_t unit = p.le32(), index = p.le32(), filter = p.le32(), au = p.le32(), av = p.le32(), mip = p.le32();
     const float bias = bits_float(p.le32()), min_lod = bits_float(p.le32()), max_lod = bits_float(p.le32());
     const uint32_t view = p.ok() && !p.at_end() ? p.le32() : 0;   // (the optional tenth word: texture_view_word)
+    if (unit < graphics::kMaxTextureUnits) lowered_[unit].valid = false;   // (lower_texture notes the words again when this binds)
     // (optionally after it the view: the first level and the count of levels, the first layer and the count of layers, a count of 0 to the last; kFeature2MipmappedLayers)
     const bool has_view = p.ok() && !p.at_end();
     uint32_t base_level = 0, level_count = 0, first_layer = 0, layer_count = 0;
@@ -1265,6 +1267,7 @@ class Adapter::StreamRunner {
         rebind_unit(u, sampler);
         texture_stencil_[u] = sampler.stencil;
         texture_sampler_[u] = sampler;
+        lowered_[u].valid = false;   // (no longer the sampler its words say)
         break;
       }
     }
@@ -3385,8 +3388,32 @@ class Adapter::StreamRunner {
                          __builtin_bit_cast(uint32_t, sampler.border_rgba[2]), __builtin_bit_cast(uint32_t, sampler.border_rgba[3])})
         packet.put32(w);
     }
-    ByteReader reader(packet.view());
-    return bind_texture(reader);
+    // (the binding the unit already has, word for word: nothing is bound again - a draw's root tables name the same textures as the draw before it for most
+    // units, and binding each again for every draw was a third of running a stream, and made the device write its descriptor set and constants anew. What
+    // depends on more than the words is still looked at: the allocation's state, and the pass drawing where the unit would read.)
+    const ConstByteView words = packet.view();
+    if (unit < graphics::kMaxTextureUnits) {
+      LoweredUnit& done = lowered_[unit];
+      if (done.valid && done.exec == exec_ && texture_bound_[unit] && texture_alloc_[unit] == a && words.size() != 0 && ConstByteView(done.words, done.size).equals(words)) {
+        if (!use(a, state::kPixelShaderResource | state::kNonPixelShaderResource)) [[unlikely]] return refuse(__LINE__);
+        if (in_pass_ && drawn_in_pass(unit)) [[unlikely]] {
+          texture_bound_[unit] = false;
+          done.valid = false;
+          return refuse(__LINE__);
+        }
+        return status::kSuccess;
+      }
+    }
+    ByteReader reader(words);
+    const NtStatus s = bind_texture(reader);   // (forgets the unit's words)
+    if (s == status::kSuccess && unit < graphics::kMaxTextureUnits && words.size() <= sizeof(LoweredUnit::words)) {
+      LoweredUnit& done = lowered_[unit];
+      (void)ByteView(done.words, sizeof done.words).first(words.size()).copy_from(words);
+      done.size = static_cast<uint32_t>(words.size());
+      done.exec = exec_;
+      done.valid = true;
+    }
+    return s;
   }
 
   NtStatus lower_uav(uint32_t slot, Allocation* a, uint64_t offset, uint64_t size) {
@@ -3491,6 +3518,14 @@ class Adapter::StreamRunner {
   uint32_t strip_triangle_ = 0;      // the position of the triangle being made in its strip (for the winding)
   bool index_rebind_ = false;        // the device's bound indices are a draw's own, not the stream's
   List<graphics::IBuffer*> transient_;   // index buffers made for expanded draws, destroyed when the commands have run
+  // What lower_texture last bound a unit with: the words of its bind (WordPacket), in the walk of the kind `exec` says. Good while `valid`: until anything else
+  // binds the unit or changes its sampler, or the command buffer is another one.
+  struct LoweredUnit {
+    uint8_t words[24 * 4];
+    uint32_t size = 0;
+    bool valid = false, exec = false;
+  };
+  LoweredUnit lowered_[graphics::kMaxTextureUnits];
   bool texture_bound_[graphics::kMaxTextureUnits] = {};
   const Allocation* texture_alloc_[graphics::kMaxTextureUnits] = {};
   bool texture_stencil_[graphics::kMaxTextureUnits] = {};   // (the unit reads a depth buffer's stencil plane)
