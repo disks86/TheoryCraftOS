@@ -86,7 +86,9 @@ static HRESULT query_make(Dev *d, const D3D11_QUERY_DESC *desc, BOOL predicate, 
   static const GUID *const pred_iids[] = {&IID_ID3D11DeviceChild, &IID_ID3D11Asynchronous, &IID_ID3D11Query, &IID_ID3D11Query1, &IID_ID3D11Predicate, NULL};
   if (out) *out = NULL;
   if (!desc || (desc->MiscFlags & ~(UINT)D3D11_QUERY_MISC_PREDICATEHINT) || query_data_size(desc->Query) == 0) return E_INVALIDARG;
-  if (predicate && !query_is_predicate(desc->Query)) return E_INVALIDARG;
+  /* (CreatePredicate makes the two predicates of Direct3D 10's: occlusion, and the overflow of any stream. A stream's own overflow predicate is CreateQuery's - it is an
+   * ID3D11Predicate all the same -, as Windows) */
+  if (predicate && desc->Query != D3D11_QUERY_OCCLUSION_PREDICATE && desc->Query != D3D11_QUERY_SO_OVERFLOW_PREDICATE) return E_INVALIDARG;
   if ((desc->MiscFlags & D3D11_QUERY_MISC_PREDICATEHINT) && !query_is_predicate(desc->Query)) return E_INVALIDARG;
   /* (what the kernel measures needs its queries: an adapter without them has none of these) */
   if (!query_measurable(d, desc->Query)) return DXGI_ERROR_UNSUPPORTED;

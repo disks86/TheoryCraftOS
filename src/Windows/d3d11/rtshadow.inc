@@ -45,6 +45,42 @@ static BOOL rtv_subresource(const Tex *t, const D3D11_RENDER_TARGET_VIEW_DESC *d
   return *layer < have;
 }
 
+/* A render target view's description as Windows keeps it, checked against the texture: a dimension the texture can be seen as (a volume's views are 3D, a 1D texture's 1D
+ * or 1D arrays, any other's 2D, 2D arrays or - of any number of samples, as Windows takes them - multisampled; a multisampled texture's are multisampled), a level it has,
+ * and layers (a volume's slices of the level) it has, -1 standing for all of them from the first - which the description is given back with. FALSE for any other. */
+static BOOL rtv_desc_fit(const Tex *t, D3D11_RENDER_TARGET_VIEW_DESC *desc) {
+  const BOOL volume = t->kind == 1, one_d = t->one_d, multisampled = t->desc.SampleDesc.Count > 1;
+  UINT level = 0, *first = NULL, *size = NULL;
+  switch (desc->ViewDimension) {
+    case D3D11_RTV_DIMENSION_TEXTURE1D: if (!one_d) return FALSE; level = desc->Texture1D.MipSlice; break;
+    case D3D11_RTV_DIMENSION_TEXTURE1DARRAY:
+      if (!one_d) return FALSE;
+      level = desc->Texture1DArray.MipSlice, first = &desc->Texture1DArray.FirstArraySlice, size = &desc->Texture1DArray.ArraySize;
+      break;
+    case D3D11_RTV_DIMENSION_TEXTURE2D: if (one_d || volume || multisampled) return FALSE; level = desc->Texture2D.MipSlice; break;
+    case D3D11_RTV_DIMENSION_TEXTURE2DARRAY:
+      if (one_d || volume || multisampled) return FALSE;
+      level = desc->Texture2DArray.MipSlice, first = &desc->Texture2DArray.FirstArraySlice, size = &desc->Texture2DArray.ArraySize;
+      break;
+    case D3D11_RTV_DIMENSION_TEXTURE2DMS: if (one_d || volume) return FALSE; break;
+    case D3D11_RTV_DIMENSION_TEXTURE2DMSARRAY:
+      if (one_d || volume) return FALSE;
+      first = &desc->Texture2DMSArray.FirstArraySlice, size = &desc->Texture2DMSArray.ArraySize;
+      break;
+    case D3D11_RTV_DIMENSION_TEXTURE3D:
+      if (!volume) return FALSE;
+      level = desc->Texture3D.MipSlice, first = &desc->Texture3D.FirstWSlice, size = &desc->Texture3D.WSize;
+      break;
+    default: return FALSE;
+  }
+  if (level >= t->desc.MipLevels) return FALSE;
+  if (!first) return TRUE;
+  const UINT have = volume ? mip_size(t->slices, level) : t->desc.ArraySize;
+  if (*first >= have) return FALSE;
+  if (*size == (UINT)-1) *size = have - *first;
+  return *size != 0 && *size <= have - *first;
+}
+
 static HRESULT rtv_shadow_make(Dev *d, View *v, UINT level, UINT layer) {
   Tex *t = v->tex;
   const UINT w = mip_size(t->desc.Width, level), h = mip_size(t->desc.Height, level);
@@ -86,6 +122,33 @@ static void rtv_copy(Dev *d, View *v, ID3D12Resource *image, UINT sub, UINT z, B
   }
   d->recorded = 1;
 }
+/* A buffer's render target view (d3d11.c rtv_buffer_create): its target loaded from the buffer's elements, before a draw into it - the draw may blend with them, or
+ * leave texels alone -, and what the target holds copied back into them after the draw or a clear. Both go through the view's link buffer (elements at any offset of the
+ * buffer, the image's row from the start of the link), recorded in order with the draws. */
+static void rtv_buffer_load(Dev *d, View *v) {
+  Tex *t = v->tex;
+  Buf *b = v->buf;
+  tex_before_write(d, t);
+  ID3D12GraphicsCommandList_CopyBufferRegion(d->list, v->link, 0, b->res, v->offset, v->size);
+  rtv_copy(d, v, t->res, 0, 0, FALSE);
+  b->used = d->epoch;
+  t->used = t->written = d->epoch;
+}
+static void rtv_buffer_store(Dev *d, View *v) {
+  Tex *t = v->tex;
+  Buf *b = v->buf;
+  rtv_copy(d, v, t->res, 0, 0, TRUE);
+  ID3D12GraphicsCommandList_CopyBufferRegion(d->list, b->res, v->offset, v->link, 0, v->size);
+  t->used = d->epoch;
+  b->used = b->written = d->epoch;
+  ++b->version;
+  d->recorded = 1;
+}
+/* After a draw: what it drew into buffers' render target views goes into the buffers. */
+static void rtv_buffers_drawn(Ctx *c) {
+  for (UINT i = 0; i < c->rtv_count; ++i) if (c->rtv[i]->buf) rtv_buffer_store(c->dev, c->rtv[i]);
+}
+
 /* The subresource of the texture a view is of, and the slice of a volume's; FALSE for a level the kernel does not keep (Tex.kmips). */
 static BOOL rtv_target_sub(const View *v, UINT *sub, UINT *z) {
   const Tex *t = v->tex;

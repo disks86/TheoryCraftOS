@@ -2144,6 +2144,66 @@ static void test_uav_only_draw(void) {
   ID3D11Buffer_Release(hits);
 }
 
+/* A render target view of a buffer: elements of the view's format drawn as a target ElementWidth texels wide and one high. A clear fills the view's elements, a draw writes
+ * the elements its pixels cover, and the buffer's other bytes - and the view's elements the draw does not cover - stay as they were. */
+static void test_buffer_render_target(void) {
+  float initial[64 * 4];
+  for (UINT i = 0; i < 64 * 4; ++i) initial[i] = (float)i;
+  ID3D11Buffer *buffer = make_buffer(D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, 0, initial, sizeof initial);
+  D3D11_RENDER_TARGET_VIEW_DESC desc;
+  memset(&desc, 0, sizeof desc);
+  desc.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+  desc.ViewDimension = D3D11_RTV_DIMENSION_BUFFER;
+  desc.Buffer.ElementOffset = 8;
+  desc.Buffer.ElementWidth = 16;
+  ID3D11RenderTargetView *view = NULL, *refused = (ID3D11RenderTargetView *)1;
+  const HRESULT hr = buffer ? ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)buffer, &desc, &view) : E_FAIL;
+  check(hr == S_OK && view, "a render target view of 16 elements of a buffer");
+  if (!view) { if (buffer) ID3D11Buffer_Release(buffer); return; }
+  ID3D11Resource *resource = NULL;
+  D3D11_RENDER_TARGET_VIEW_DESC got;
+  ID3D11RenderTargetView_GetResource(view, &resource);
+  ID3D11RenderTargetView_GetDesc(view, &got);
+  check(resource == (ID3D11Resource *)buffer && got.ViewDimension == D3D11_RTV_DIMENSION_BUFFER && got.Format == desc.Format && got.Buffer.ElementOffset == 8 &&
+            got.Buffer.ElementWidth == 16,
+        "the view is of the buffer, with the description it was made with");
+  if (resource) ID3D11Resource_Release(resource);
+  check(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)buffer, NULL, &refused) == E_INVALIDARG && !refused, "a buffer's view needs a description");
+  desc.Buffer.ElementWidth = 57;
+  refused = (ID3D11RenderTargetView *)1;
+  check(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)buffer, &desc, &refused) == E_INVALIDARG && !refused, "a view past the buffer's end is refused");
+  desc.Buffer.ElementWidth = 16;
+  desc.Format = DXGI_FORMAT_R32G32B32A32_TYPELESS;
+  check(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)buffer, &desc, &refused) == E_INVALIDARG, "a typeless view of a buffer is refused");
+
+  const float colour[4] = {1, 2, 3, 4};
+  ID3D11DeviceContext_ClearRenderTargetView(g_context, view, colour);
+  begin(NULL);
+  D3D11_VIEWPORT viewport = {0, 0, 16, 1, 0, 1};
+  ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &view, NULL);
+  ID3D11DeviceContext_RSSetViewports(g_context, 1, &viewport);
+  ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+  /* (the left half of the target: elements 8 .. 15 of the buffer) */
+  const VertexF v[6] = {{-1, -1, 0.5f, 0.5f, 0.25f, 0.125f, 1}, {0, -1, 0.5f, 0.5f, 0.25f, 0.125f, 1}, {-1, 1, 0.5f, 0.5f, 0.25f, 0.125f, 1},
+                        {0, -1, 0.5f, 0.5f, 0.25f, 0.125f, 1},  {0, 1, 0.5f, 0.5f, 0.25f, 0.125f, 1},  {-1, 1, 0.5f, 0.5f, 0.25f, 0.125f, 1}};
+  ID3D11Buffer *vertices = make_buffer(D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, v, sizeof v);
+  bind_floats(vertices);
+  ID3D11DeviceContext_Draw(g_context, 6, 0);
+  ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &g_target_view, NULL);
+  float out[64 * 4];
+  int ok = read_buffer(buffer, out, sizeof out), wrong = 0;
+  for (UINT e = 0; ok && e < 64; ++e)
+    for (UINT k = 0; k < 4; ++k) {
+      const float drawn[4] = {0.5f, 0.25f, 0.125f, 1};
+      const float want = e >= 8 && e < 16 ? drawn[k] : e >= 16 && e < 24 ? colour[k] : initial[e * 4 + k];
+      if (out[e * 4 + k] != want && !wrong++) printf("d3d11test: (buffer target: element %u channel %u = %g, not %g)\n", e, k, out[e * 4 + k], want);
+    }
+  check(ok && wrong == 0, "a clear and a draw into a buffer's view write its elements, and only those the draw covers");
+  ID3D11Buffer_Release(vertices);
+  ID3D11RenderTargetView_Release(view);
+  ID3D11Buffer_Release(buffer);
+}
+
 /* ---- the pixel shader's unordered access views, queries, predication ----------------------------------------------------------------------------------- */
 
 static void test_pixel_uav_and_queries(void) {
@@ -2272,7 +2332,8 @@ static void test_stream_output(void) {
   ID3D11Predicate *overflow = NULL;
   const D3D11_QUERY_DESC stats_desc = {D3D11_QUERY_SO_STATISTICS_STREAM0, 0}, overflow_desc = {D3D11_QUERY_SO_OVERFLOW_PREDICATE_STREAM0, 0};
   ID3D11Device_CreateQuery(g_device, &stats_desc, &so_stats);
-  ID3D11Device_CreatePredicate(g_device, &overflow_desc, &overflow);
+  /* (a stream's own overflow predicate is CreateQuery's, and an ID3D11Predicate all the same: CreatePredicate refuses it, as Windows) */
+  ID3D11Device_CreateQuery(g_device, &overflow_desc, (ID3D11Query **)&overflow);
   check(captured && small && so_stats && overflow, "stream output buffers, a statistics query of stream 0 and its overflow predicate");
   if (!captured || !small || !so_stats || !overflow) return;
 
@@ -2387,7 +2448,7 @@ static void test_simultaneous_queries(void) {
   ID3D11Device_CreateQuery(g_device, &so_all_desc, &so_all);
   ID3D11Device_CreatePredicate(g_device, &predicate_desc, &visible);
   ID3D11Device_CreatePredicate(g_device, &overflow_desc, &overflow);
-  ID3D11Device_CreatePredicate(g_device, &overflow1_desc, &overflow1);
+  ID3D11Device_CreateQuery(g_device, &overflow1_desc, (ID3D11Query **)&overflow1);      /* (a stream's own one is CreateQuery's) */
   ID3D11Query *hinted = NULL;
   const D3D11_QUERY_DESC hint_desc = {D3D11_QUERY_OCCLUSION, D3D11_QUERY_MISC_PREDICATEHINT};
   check(so && target && occlusion && inner && again && stats && so_stats && so_all && visible && overflow && overflow1 &&
@@ -7169,6 +7230,7 @@ int main(void) {
       test_typed_buffers();
       test_append_consume();
       test_uav_only_draw();
+      test_buffer_render_target();
       test_pixel_uav_and_queries();
       test_stream_output();
       test_simultaneous_queries();
