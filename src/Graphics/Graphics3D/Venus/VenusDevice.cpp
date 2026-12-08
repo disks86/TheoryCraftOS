@@ -17,7 +17,7 @@
  */
 
 // The Venus device's resources: the device itself, formats, buffers, images and their CPU transfers, samplers, presentation (VenusDevice.hpp). Pipelines are in
-// VenusPipeline.cpp, the command replay in VenusSubmit.cpp.
+// VenusPipeline.cpp, the command buffer and submit in VenusSubmit.cpp.
 #include "Utility/AllocatedView.hpp"
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
 #include "GpuScheduler/GpuThread.hpp"
@@ -32,13 +32,12 @@
 namespace graphics {
 
 namespace {
-constexpr uint64_t kConstantRingBytes = 32u << 20;   // (a submit's constant blocks: kVenusConstantRows rows, ~15.6 KiB, each - ~2100 draws; more and the submit is split)
 constexpr uint64_t kStagingStart = 4u << 20;
 }  // namespace
 
 VenusDevice::VenusDevice(allocators::IAllocator& allocator, hardware::IGraphicsProcessingUnit& screen, MemoryAccount account, void* account_context)
     : allocator_(allocator), screen_(screen), account_(account), account_context_(account_context), pools_(allocator), samplers_(allocator), resolve_pipelines_(allocator),
-      slots_{Slot(allocator), Slot(allocator), Slot(allocator), Slot(allocator)}, staged_(allocator), spare_commands_(allocator) {}
+      resolve_scratches_(allocator), slots_(allocator), staged_(allocator), spare_commands_(allocator) {}
 
 void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
   char text[200];
@@ -63,7 +62,6 @@ void VenusDevice::trace(StringView what, uint32_t line, StringView message) {
 }
 
 VenusDevice::~VenusDevice() {
-  replays_.stop();   // (what it still holds is replayed first; nothing is handed over any more)
   for (VenusCommands* c : spare_commands_.view()) free_commands(c);   // (none has results pending: destroy_command_buffer settled them)
   spare_commands_.clear();
   if (!ctx_.opened()) return;
@@ -75,19 +73,22 @@ VenusDevice::~VenusDevice() {
     destroy_shader_module(r.fs);
     destroy_shader_module(r.vs);
   }
-  destroy_image(resolve_scratch_);
+  for (VenusImage* scratch : resolve_scratches_.view()) destroy_image(scratch);
+  resolve_scratches_.clear();
   free_rate_attachment();
   for (CachedSampler& s : samplers_) vk().DestroySampler(device(), s.sampler, nullptr);
   for (VkDescriptorPool p : pools_) vk().DestroyDescriptorPool(device(), p, nullptr);
-  for (Slot& slot : slots_) {
+  for (UniquePointer<VenusSlot>& held : slots_.view()) {
+    VenusSlot& slot = *held;
     for (VkQueryPool p : slot.pools)
       if (p) vk().DestroyQueryPool(device(), p, nullptr);
-    free_memory(&slot.constants);
+    for (VenusMemory& ring : slot.rings.view()) free_memory(&ring);
     free_memory(&slot.query_results);
+    free_memory(&slot.so_counters);
     if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
   }
+  slots_.clear();
   free_memory(&feedback_);
-  free_memory(&so_counters_);
   for (uint32_t i = 0; i < spare_buffer_count_; ++i) free_memory(&spare_buffers_[i]);
   spare_buffer_count_ = 0, spare_buffer_bytes_ = 0;
   for (StageBlock& b : stage_blocks_) free_memory(&b.memory);
@@ -104,8 +105,8 @@ VenusDevice::~VenusDevice() {
 bool VenusDevice::initialize() {
   if (!ctx_.open()) return false;
   const VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, ctx_.queue_family()};
-  VkCommandBuffer buffers[1 + kSubmitSlots] = {};
-  const VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, nullptr, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 + kSubmitSlots};
+  VkCommandBuffer buffers[1] = {};
+  const VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, nullptr, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
   const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
   if (vk().CreateCommandPool(device(), &pci, nullptr, &pool_) != VK_SUCCESS) {
     pool_ = nullptr;
@@ -116,18 +117,9 @@ bool VenusDevice::initialize() {
   ai.commandPool = pool_;
   bool made = vk().AllocateCommandBuffers(device(), &ai, buffers) == VK_SUCCESS;
   if (made && vk().CreateFence(device(), &fci, nullptr, &fence_) != VK_SUCCESS) fence_ = nullptr, made = false;
-  for (Slot& slot : slots_) {
-    if (made && vk().CreateFence(device(), &fci, nullptr, &slot.fence) != VK_SUCCESS) slot.fence = nullptr, made = false;
-    made = made && make_memory(kConstantRingBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &slot.constants);
-  }
   made = made && make_memory(4096, 0, &feedback_);
   if (!made || !staging(kStagingStart)) {
     free_memory(&feedback_);
-    for (Slot& slot : slots_) {
-      if (slot.fence) vk().DestroyFence(device(), slot.fence, nullptr);
-      slot.fence = nullptr;
-      free_memory(&slot.constants);
-    }
     if (fence_) vk().DestroyFence(device(), fence_, nullptr);
     fence_ = nullptr;
     if (pool_) vk().DestroyCommandPool(device(), pool_, nullptr);
@@ -136,7 +128,6 @@ bool VenusDevice::initialize() {
     return false;
   }
   once_ = buffers[0];
-  for (uint32_t i = 0; i < kSubmitSlots; ++i) slots_[i].cb = buffers[1 + i];
   // (present()'s own pool, command buffer and fence: a command pool is one thread's at a time, and the display's frames are read back while others record)
   if (vk().CreateCommandPool(device(), &pci, nullptr, &present_pool_) == VK_SUCCESS) {
     VkCommandBufferAllocateInfo pai = cai;
@@ -326,7 +317,6 @@ void VenusDevice::add_video_memory(int64_t bytes) {
 }
 
 bool VenusDevice::lock_queue() {
-  wait_replays();   // (what was handed to the replay thread comes first: it is part of what is pending)
   queue_lock_.lock();
   settle_locked();
   (void)flush_staged_locked();   // (buffer writes that wait for a submit to copy them in: VenusDevice::stage_write)
@@ -334,12 +324,95 @@ bool VenusDevice::lock_queue() {
 }
 void VenusDevice::unlock_queue() { queue_lock_.unlock(); }
 
-// A submit left running (finish_main's leave_running) waited for, its command buffer reset, and what it used let go of. A wait that fails (the host lost the
+// ---- slots ------------------------------------------------------------------------------------------------------------------------------------------------
+VenusSlot* VenusDevice::make_slot_locked() {
+  if (slots_.count() >= kMaxSlots) [[unlikely]] return nullptr;
+  UniquePointer<VenusSlot> slot = UniquePointer<VenusSlot>::make(allocator_, allocator_);
+  if (!slot) [[unlikely]] return nullptr;
+  // (the device's command pool is the queue's lock's: its buffers are begun and ended by the recordings, each its own, but allocated here)
+  VkCommandBuffer buffers[2] = {};
+  const VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, pool_, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 2};
+  const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+  if (vk().AllocateCommandBuffers(device(), &ai, buffers) != VK_SUCCESS) [[unlikely]] return nullptr;
+  if (vk().CreateFence(device(), &fci, nullptr, &slot->fence) != VK_SUCCESS) [[unlikely]] {
+    vk().FreeCommandBuffers(device(), pool_, 2, buffers);
+    return nullptr;
+  }
+  slot->cb = buffers[0], slot->ahead = buffers[1];
+  slot->index = static_cast<uint32_t>(slots_.count());
+  VenusSlot* made = slot.get();
+  if (!slots_.push_back(static_cast<UniquePointer<VenusSlot>&&>(slot))) [[unlikely]] {
+    vk().DestroyFence(device(), made->fence, nullptr);
+    vk().FreeCommandBuffers(device(), pool_, 2, buffers);
+    return nullptr;
+  }
+  return made;
+}
+
+VenusSlot* VenusDevice::oldest_pending_locked(uint64_t up_to) {
+  VenusSlot* oldest = nullptr;
+  for (UniquePointer<VenusSlot>& held : slots_.view())
+    if (held->state == VenusSlot::State::Pending && held->serial <= up_to && (!oldest || held->serial < oldest->serial)) oldest = held.get();
+  return oldest;
+}
+
+// A free slot, else a new one. No more than kSubmitSlots - 1 submits are left pending behind the recording that starts here, however many slots other
+// recordings made: the oldest are waited for first (which the kernel mostly knows without asking: VenusDevice::completed) and their slots are free then.
+VenusSlot* VenusDevice::acquire_slot() {
+  kernel::ScopedMutex hold(queue_lock_);
+  uint32_t pending = 0;
+  for (const UniquePointer<VenusSlot>& held : slots_.view()) pending += held->state == VenusSlot::State::Pending;
+  for (; pending >= kSubmitSlots; --pending) {
+    // (the oldest pending submit's: the host has had the ones after it for as long)
+    VenusSlot* oldest = oldest_pending_locked();
+    if (!oldest) [[unlikely]] break;
+    settle_slot_locked(*oldest);
+  }
+  VenusSlot* take = nullptr;
+  for (UniquePointer<VenusSlot>& held : slots_.view())
+    if (held->state == VenusSlot::State::Free) {
+      take = held.get();
+      break;
+    }
+  if (!take) take = make_slot_locked();
+  if (!take) {
+    // (kMaxSlots slots, or no memory for another: a pending submit's, once that is through)
+    take = oldest_pending_locked();
+    if (!take) [[unlikely]] return nullptr;   // (every slot is a recording's)
+    settle_slot_locked(*take);
+  }
+  const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+  if (vk().BeginCommandBuffer(take->cb, &bi) != VK_SUCCESS) [[unlikely]] return nullptr;
+  take->state = VenusSlot::State::Recording;
+  return take;
+}
+
+bool VenusDevice::rebegin_slot(VenusSlot& slot) {
+  const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+  return vk().BeginCommandBuffer(slot.cb, &bi) == VK_SUCCESS;
+}
+
+void VenusDevice::release_slot(VenusSlot& slot) {
+  kernel::ScopedMutex hold(queue_lock_);
+  vk().ResetCommandBuffer(slot.cb, 0);   // (whatever was recorded and not submitted goes)
+  slot.state = VenusSlot::State::Free;
+}
+
+// The GPU is through with what the slot submitted (or it was not submitted at all).
+void VenusDevice::slot_done_locked(VenusSlot& slot) {
+  vk().ResetCommandBuffer(slot.cb, 0);
+  if (slot.ahead_used) vk().ResetCommandBuffer(slot.ahead, 0);
+  slot.ahead_used = false;
+  for (VkBufferView v : slot.retired_views) vk().DestroyBufferView(device(), v, nullptr);
+  slot.retired_views.clear();
+  for (VenusPipeline* p : slot.retired_sets) p->reset_sets(slot.index);
+  slot.retired_sets.clear();
+}
+
+// A submit left running (finish_slot's leave_running) waited for, its command buffer reset, and what it used let go of. A wait that fails (the host lost the
 // device, or 20 s passed) leaves nothing pending all the same: the device is lost then, and whatever comes next fails on its own.
-void VenusDevice::settle_slot_locked(uint32_t index, bool through) {
-  Slot& slot = slots_[index];
-  if (!slot.pending) return;
-  slot.pending = false;
+void VenusDevice::settle_slot_locked(VenusSlot& slot, bool through) {
+  if (slot.state != VenusSlot::State::Pending) return;
   bool waited = true;
   // (a submit with a later one behind it: the word says when the queue is past it, within the time the host's GPU takes - looked at for as long as a wait
   // for the host only yields (vk_venus.inc's VN_SPIN_NS), a question about its fence being a round trip that takes that long by itself)
@@ -358,12 +431,9 @@ void VenusDevice::settle_slot_locked(uint32_t index, bool through) {
     gpusched::IDeferredWork* sink = __atomic_load_n(&deferred_sink_, __ATOMIC_ACQUIRE);
     if (sink) sink->waited_for(slot.client, after > before ? after - before : 0);
   }
-  finish_readback_locked(index, waited);
-  vk().ResetCommandBuffer(slot.cb, 0);
-  for (VkBufferView v : slot.retired_views) vk().DestroyBufferView(device(), v, nullptr);
-  slot.retired_views.clear();
-  for (VenusPipeline* p : slot.retired_sets) p->reset_sets(index);
-  slot.retired_sets.clear();
+  finish_readback_locked(slot, waited);
+  slot_done_locked(slot);
+  slot.state = VenusSlot::State::Free;
   if (slot.serial > done_serial_) __atomic_store_n(&done_serial_, slot.serial, __ATOMIC_RELEASE);
 }
 
@@ -376,49 +446,37 @@ uint32_t VenusDevice::feedback_word() const {
 void VenusDevice::settle_locked() {
   // (the oldest first: a submit is through when those before it are; the newest is the one waited for, the others are through with it)
   for (;;) {
-    uint32_t oldest = kSubmitSlots, pending = 0;
-    for (uint32_t i = 0; i < kSubmitSlots; ++i) {
-      if (!slots_[i].pending) continue;
-      ++pending;
-      if (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial) oldest = i;
-    }
-    if (oldest == kSubmitSlots) return;
-    if (pending > 1 && !completed(slots_[oldest].serial)) {
+    VenusSlot* oldest = oldest_pending_locked();
+    if (!oldest) return;
+    VenusSlot* newest = oldest;
+    for (UniquePointer<VenusSlot>& held : slots_.view())
+      if (held->state == VenusSlot::State::Pending && held->serial > newest->serial) newest = held.get();
+    if (newest != oldest && !completed(oldest->serial)) {
       // (one wait, for the newest, instead of one for each)
-      uint32_t newest = oldest;
-      for (uint32_t i = 0; i < kSubmitSlots; ++i)
-        if (slots_[i].pending && slots_[i].serial > slots_[newest].serial) newest = i;
-      const uint64_t last = slots_[newest].serial;
-      settle_slot_locked(newest);
-      for (;;) {   // (the rest, oldest first)
-        uint32_t next = kSubmitSlots;
-        for (uint32_t i = 0; i < kSubmitSlots; ++i)
-          if (slots_[i].pending && (next == kSubmitSlots || slots_[i].serial < slots_[next].serial)) next = i;
-        if (next == kSubmitSlots) break;
-        settle_slot_locked(next, slots_[next].serial < last);
-      }
+      const uint64_t last = newest->serial;
+      settle_slot_locked(*newest);
+      while (VenusSlot* next = oldest_pending_locked()) settle_slot_locked(*next, next->serial < last);   // (the rest, oldest first)
       return;
     }
-    settle_slot_locked(oldest);
+    settle_slot_locked(*oldest);
   }
 }
 
 void VenusDevice::settle_through(uint64_t serial) {
   if (serial <= __atomic_load_n(&done_serial_, __ATOMIC_ACQUIRE)) return;
   if (executed(serial)) return;   // (its commands have run: what it wrote is there to read, though its slot is not let go of yet)
-  queue_lock_.lock();
-  for (;;) {
-    uint32_t oldest = kSubmitSlots;
-    for (uint32_t i = 0; i < kSubmitSlots; ++i)
-      if (slots_[i].pending && slots_[i].serial <= serial && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
-    if (oldest == kSubmitSlots) break;
-    settle_slot_locked(oldest);
-  }
-  queue_lock_.unlock();
+  settle_submit(serial);
 }
 
-bool VenusDevice::retire_sets(VenusPipeline* pipeline) {
-  List<VenusPipeline*>& retired = slots_[slot_].retired_sets;
+bool VenusDevice::retire_view(VenusSlot& slot, VkBufferView view) { return slot.retired_views.push_back(view); }
+
+void VenusDevice::drop_retired(VenusSlot& slot) {
+  slot.retired_views.clear();
+  slot.retired_sets.clear();
+}
+
+bool VenusDevice::retire_sets(VenusSlot& slot, VenusPipeline* pipeline) {
+  List<VenusPipeline*>& retired = slot.retired_sets;
   for (VenusPipeline* p : retired)
     if (p == pipeline) return true;
   return retired.push_back(pipeline);
@@ -426,7 +484,6 @@ bool VenusDevice::retire_sets(VenusPipeline* pipeline) {
 
 bool VenusBuffer::read_back() {
   if (staged_writes()) device_.settle();   // (bytes written to it that still wait to be copied in: with everything else)
-  device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
   device_.settle_through(used_serial());   // (the last submit that may have written it)
   return true;
 }
@@ -498,11 +555,30 @@ VkDescriptorPool VenusDevice::descriptor_pool() {
   return p;
 }
 
-VenusMemory* VenusDevice::query_results() {
-  VenusMemory& m = slots_[slot_].query_results;
+// (the device's memory window is its callers' in turn: memory a recording asks for while it is written is made with the queue's lock)
+VenusMemory* VenusDevice::query_results(VenusSlot& slot) {
+  VenusMemory& m = slot.query_results;
   if (m.map) return &m;
+  kernel::ScopedMutex hold(queue_lock_);
   if (!make_memory(kQueryResultBytes, 0, &m)) [[unlikely]] return nullptr;
   return &m;
+}
+
+ConstByteView VenusDevice::query_results_of(const VenusSlot& slot) const {
+  return slot.query_results.map ? ConstByteView(slot.query_results.map, slot.query_results.size) : ConstByteView();
+}
+
+VenusMemory* VenusDevice::ring_chunk(VenusSlot& slot, uint32_t index) {
+  if (index < slot.rings.count()) return &slot.rings[index];
+  if (index != slot.rings.count() || index >= kRingChunks) return nullptr;
+  kernel::ScopedMutex hold(queue_lock_);
+  VenusMemory chunk;
+  if (!make_memory(kRingChunkBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &chunk)) [[unlikely]] return nullptr;
+  if (!slot.rings.push_back(chunk)) [[unlikely]] {
+    free_memory(&chunk);
+    return nullptr;
+  }
+  return &slot.rings[index];
 }
 
 bool VenusDevice::wait_submit_ran(uint64_t serial, uint64_t client) {
@@ -526,19 +602,12 @@ bool VenusDevice::wait_submit_ran(uint64_t serial, uint64_t client) {
 }
 
 void VenusDevice::settle_submit(uint64_t serial) {
-  queue_lock_.lock();
-  for (;;) {
-    uint32_t oldest = kSubmitSlots;
-    for (uint32_t i = 0; i < kSubmitSlots; ++i)
-      if (slots_[i].pending && slots_[i].serial <= serial && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
-    if (oldest == kSubmitSlots) break;
-    settle_slot_locked(oldest);
-  }
-  queue_lock_.unlock();
+  kernel::ScopedMutex hold(queue_lock_);
+  while (VenusSlot* oldest = oldest_pending_locked(serial)) settle_slot_locked(*oldest);
 }
 
-VkQueryPool VenusDevice::query_pool_of(uint32_t slot, QueryPoolKind kind) {
-  VkQueryPool* pools_by_kind_ = slots_[slot].pools;
+VkQueryPool VenusDevice::query_pool_of(VenusSlot& slot, QueryPoolKind kind) {
+  VkQueryPool* pools_by_kind_ = slot.pools;
   if (pools_by_kind_[kind]) return pools_by_kind_[kind];
   VkQueryPoolCreateInfo ci = vk_struct<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
   ci.queryCount = kind == kPoolTimestamps ? kTimestamps : kQuerySegments;
@@ -559,18 +628,26 @@ VkQueryPool VenusDevice::query_pool_of(uint32_t slot, QueryPoolKind kind) {
   return pools_by_kind_[kind];
 }
 
-VenusMemory* VenusDevice::stream_output_counters() {
-  if (!so_counters_.buffer && !make_memory(kStreamOutputCounters * 4, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, &so_counters_)) return nullptr;
-  return &so_counters_;
+VenusMemory* VenusDevice::stream_output_counters(VenusSlot& slot) {
+  if (slot.so_counters.buffer) return &slot.so_counters;
+  kernel::ScopedMutex hold(queue_lock_);
+  if (!make_memory(kStreamOutputCounters * 4, VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT, &slot.so_counters)) [[unlikely]] return nullptr;
+  return &slot.so_counters;
 }
 
 // ---- resolves --------------------------------------------------------------------------------------------------------------------------------------
 VenusImage* VenusDevice::resolve_scratch(Format format, Extent2D extent) {
-  if (resolve_scratch_ && resolve_scratch_->format() == format && resolve_scratch_->extent().width == extent.width && resolve_scratch_->extent().height == extent.height)
-    return resolve_scratch_;
-  destroy_image(resolve_scratch_);
-  resolve_scratch_ = static_cast<VenusImage*>(create_image({extent, format, kImageColorAttachment}));
-  return resolve_scratch_;
+  kernel::ScopedMutex hold(scratch_lock_);
+  for (VenusImage* scratch : resolve_scratches_.view())
+    if (scratch->format() == format && scratch->extent().width == extent.width && scratch->extent().height == extent.height) return scratch;
+  if (resolve_scratches_.count() >= kResolveScratches) [[unlikely]] return nullptr;
+  VenusImage* scratch = static_cast<VenusImage*>(create_image({extent, format, kImageColorAttachment}));
+  if (!scratch) [[unlikely]] return nullptr;
+  if (!resolve_scratches_.push_back(scratch)) [[unlikely]] {
+    destroy_image(scratch);
+    return nullptr;
+  }
+  return scratch;
 }
 
 void VenusDevice::free_rate_attachment() {
@@ -582,8 +659,9 @@ void VenusDevice::free_rate_attachment() {
   rate_attachment_ = RateAttachment();
 }
 
-const VenusDevice::RateAttachment* VenusDevice::rate_attachment(VkCommandBuffer cb) {
+const VenusDevice::RateAttachment* VenusDevice::rate_attachment() {
   if (!ctx_.caps().shading_rate || !ctx_.caps().shading_rate_texel) return nullptr;
+  kernel::ScopedMutex hold(scratch_lock_);
   if (rate_attachment_.view) return &rate_attachment_;
   // (one image for every target there may be: it never has to grow while a command buffer refers to it)
   const uint32_t texel = ctx_.caps().shading_rate_texel;
@@ -617,24 +695,32 @@ const VenusDevice::RateAttachment* VenusDevice::rate_attachment(VkCommandBuffer 
     free_rate_attachment();
     return nullptr;
   }
-  rate_attachment_.width = rate_attachment_.height = side;
   accounted_rate_ = req.size;
   add_video_memory(static_cast<int64_t>(accounted_rate_));
-  // (in GENERAL from here on, as every image of the device)
+  // (in GENERAL from here on, as every image of the device: by a submit of its own, so that whichever recording is submitted first finds it so)
+  const VkImage image = rate_attachment_.image;
+  const bool moved = run_once([&](VkCommandBuffer cb) {
   VkImageMemoryBarrier2 b = vk_struct<VkImageMemoryBarrier2>(VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2);
   b.srcStageMask = VK_PIPELINE_STAGE_2_NONE, b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
   b.dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
   b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
   b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  b.image = rate_attachment_.image;
+  b.image = image;
   b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
   di.imageMemoryBarrierCount = 1, di.pImageMemoryBarriers = &b;
   vk().CmdPipelineBarrier2(cb, &di);
+  });
+  if (!moved) [[unlikely]] {
+    free_rate_attachment();
+    return nullptr;
+  }
+  rate_attachment_.width = rate_attachment_.height = side;
   return &rate_attachment_;
 }
 
 VenusPipeline* VenusDevice::extreme_resolve_pipeline(VkFormat target, uint32_t samples, bool greatest) {
+  kernel::ScopedMutex hold(scratch_lock_);
   for (const ResolvePipeline& r : resolve_pipelines_)
     if (r.target == target && r.samples == samples && r.greatest == greatest) return r.pipeline;
   // (a triangle over the target from the vertex number: (-1, -1), (3, -1), (-1, 3); the fragment shader takes every sample at its pixel and keeps the least or greatest)
@@ -816,6 +902,7 @@ float clamp_lod(float v, float lo, float hi) { return !(v >= lo) ? lo : v > hi ?
 // The sampler of a SamplerDesc (VirglDevice's rules: integer textures point-sampled, r always clamped to the edge, no comparison - the shaders compare -, a border
 // only when an axis clamps to it, anisotropy only with linear filtering). Made once each.
 VkSampler VenusDevice::sampler_for(const SamplerDesc& d, bool integer) {
+  kernel::ScopedMutex hold(objects_lock_);   // (recordings on several threads look their samplers up)
   for (const CachedSampler& c : samplers_.view())   // (the view: a walk without a call for each element - every bound texture comes through here)
     if (c.integer == integer && same_sampler(c.desc, d)) return c.sampler;
   // (reductions need the host's samplerFilterMinmax)
@@ -886,7 +973,7 @@ IBuffer* VenusDevice::create_buffer(uint64_t size, uint32_t usage) {
   void* memory = allocator_.allocate_aligned(sizeof(VenusBuffer), alignof(VenusBuffer));
   if (!memory) [[unlikely]] return nullptr;
   VenusBuffer* b = new (memory) VenusBuffer(*this, size);
-  // (a stream output buffer has a word more than it shows: a binding to its very end is bound one byte longer, Replay::begin_stream_output)
+  // (a stream output buffer has a word more than it shows: a binding to its very end is bound one byte longer, VenusCommands::begin_stream_output)
   const uint64_t room = (usage & kBufferStreamOutput) ? size + 4 : size;
   const uint64_t bytes = buffer_block_bytes(room);
   if (!take_spare_buffer(bytes, &b->memory_) && !make_memory(bytes, u, &b->memory_)) {
@@ -941,7 +1028,6 @@ bool VenusDevice::keep_spare_buffer(const VenusMemory& m) {
 
 ByteView VenusBuffer::map() {
   if (staged_writes()) device_.settle();   // (bytes written to it that still wait to be copied in: with everything else)
-  device_.wait_replay(replay_number());   // (a recording that uses it and is still to be replayed: used_serial_ is that one's once it has been)
   device_.settle_through(used_serial());   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
   return ByteView(memory_.map, size_);
 }
@@ -951,9 +1037,9 @@ bool VenusBuffer::write(uint64_t offset, ConstByteView bytes, bool whole) {
   ByteView range;
   if (!ByteView(memory_.map, size_).try_subview(offset, bytes.size(), &range)) [[unlikely]] return false;
   if (bytes.size() == 0) return true;
-  // (in place when nothing still to run uses it: no write of it waits, no recording that uses it is still to be replayed, and the last submit that used it has
-  // run. Otherwise behind them, without waiting; and when the staging memory cannot take it, as map() would.)
-  const bool idle = !staged_writes() && device_.replayed(replay_number()) && device_.submit_ran(used_serial());
+  // (in place when nothing still to run uses it: no write of it waits and the last submit that used it has run. Otherwise behind them, without waiting; and
+  // when the staging memory cannot take it, as map() would.)
+  const bool idle = !staged_writes() && device_.submit_ran(used_serial());
   if (!idle && device_.stage_write(*this, offset, bytes)) return true;
   if (!idle) range = map().subview(offset, bytes.size());
   return range.copy_from(bytes);
@@ -961,9 +1047,8 @@ bool VenusBuffer::write(uint64_t offset, ConstByteView bytes, bool whole) {
 
 // ---- writes of buffers that submits still running use ----------------------------------------------------------------------------------------------------
 // The bytes are kept in staging memory and copied into the buffer on the queue, by the next submit that may come after the write: the submits before it read
-// what the buffer held, the ones after it what was written, and nobody waits. A write has the number of the last recording handed to the replay thread when
-// it was made: a recording replayed there takes the writes made before it was handed over (its own number is higher), a submit run by its caller takes all
-// (it waited for the replay thread). Whatever takes the queue (lock_queue) copies in what is left and waits for it.
+// what the buffer held, the ones after it what was written, and nobody waits: a submit's first command buffer (the slot's `ahead`) copies in every write
+// made before it. Whatever takes the queue (lock_queue) copies in what is left and waits for it.
 bool VenusDevice::stage_write(VenusBuffer& buffer, uint64_t offset, ConstByteView bytes) {
   StagedWrite w;
   w.buffer = &buffer, w.to = offset;
@@ -1005,7 +1090,7 @@ bool VenusDevice::stage_bytes(ConstByteView bytes, StagedWrite w) {
   if (block == kStageBlocks) return false;   // (all in use: the caller waits, as it did)
   struct Unlock { kernel::Mutex& m; ~Unlock() { m.unlock(); } } g{staged_lock_};
   StageBlock& b = stage_blocks_[block];
-  w.block = block, w.from = b.filled, w.size = size, w.after = replays_.started() ? replays_.pushed() : 0;
+  w.block = block, w.from = b.filled, w.size = size;
   w.region.bufferOffset = w.from;
   if (!ByteView(b.memory.map, kStageBlockBytes).subview(b.filled, size).copy_from(bytes) || !staged_.push_back(w)) [[unlikely]] return false;
   b.filled += (size + 15) & ~uint64_t{15};   // (a multiple of every texel size)
@@ -1016,12 +1101,11 @@ bool VenusDevice::stage_bytes(ConstByteView bytes, StagedWrite w) {
   return true;
 }
 
-// The writes made before recording `before` was handed over, copied in at the start of command buffer `cb`, which is submit `serial`.
-void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t serial) {
+// The writes that wait, copied in by command buffer `cb`, which runs first in submit `serial`.
+void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
   kernel::ScopedMutex g(staged_lock_);
   uint64_t taken = 0;
   for (const StagedWrite& w : staged_.view()) {
-    if (w.after >= before) break;   // (in the order they were made)
     StageBlock& b = stage_blocks_[w.block];
     if (taken == 0) {
       // (the staging memory's bytes, written by the CPU, and whatever came before: done and visible to the copies)
@@ -1045,7 +1129,7 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t before, uint64_t seri
     ++taken;
   }
   if (taken == 0) return;
-  for (uint64_t i = 0; i < taken; ++i) (void)staged_.remove_at(0);   // (a handful at most)
+  staged_.clear();
   // (what the copies wrote, before anything in the submit reads it)
   VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
   mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1063,7 +1147,7 @@ bool VenusDevice::flush_staged_locked() {
   }
   const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
   if (vk().BeginCommandBuffer(once_, &bi) != VK_SUCCESS) [[unlikely]] return false;
-  copy_staged(once_, ~uint64_t{0}, 0);   // (waited for here: the blocks and the buffers are free of it at once)
+  copy_staged(once_, 0);   // (waited for here: the blocks and the buffers are free of it at once)
   bool ok = vk().EndCommandBuffer(once_) == VK_SUCCESS;
   if (ok) {
     VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -1763,6 +1847,7 @@ bool VenusImage::generate_mipmaps() {
 // A view of the image for sampling: its kind, levels and layers (made once each). The stencil plane of a depth image reads (0, s, 0, 1); its depth (d, 0, 0, 1);
 // A8Unorm (0, 0, 0, a).
 VkImageView VenusImage::sampled_view(const TextureView& v, bool stencil) {
+  kernel::ScopedMutex hold(device_.objects_lock());   // (recordings on several threads look the image's views up)
   for (const View& c : views_)
     if (!c.storage && c.stencil == stencil && c.v.kind == v.kind && c.v.base_level == v.base_level && c.v.level_count == v.level_count &&
         c.v.first_layer == v.first_layer && c.v.layer_count == v.layer_count)
@@ -1813,6 +1898,7 @@ VkImageView VenusImage::whole_view(bool stencil) {
 
 // A storage view: one level, a run of layers (a volume's slices: the whole level as a 3D view), in `format` (the image's or a same-size reinterpretation).
 VkImageView VenusImage::storage_view(uint32_t level, uint32_t first_layer, uint32_t layer_count, VkFormat format) {
+  kernel::ScopedMutex hold(device_.objects_lock());   // (recordings on several threads look the image's views up)
   for (const View& c : views_)
     if (c.storage && c.v.base_level == level && c.v.first_layer == first_layer && c.v.layer_count == layer_count && c.format == format) return c.view;
   VkImageViewCreateInfo ci = vk_struct<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
@@ -1835,6 +1921,7 @@ VkImageView VenusImage::storage_view(uint32_t level, uint32_t first_layer, uint3
 
 // An attachment view: one level, a run of layers (a volume's slices through its 2D-array compatibility).
 VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32_t layer_count) {
+  kernel::ScopedMutex hold(device_.objects_lock());   // (recordings on several threads look the image's views up)
   for (const Target& t : targets_)
     if (t.level == level && t.first == first_layer && t.count == layer_count) return t.view;
   VkImageViewCreateInfo ci = vk_struct<VkImageViewCreateInfo>(VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
@@ -1863,7 +1950,6 @@ VkImageView VenusImage::target_view(uint32_t level, uint32_t first_layer, uint32
 bool VenusDevice::present_alongside(VenusImage& v) {
   const Extent2D e = v.extent();
   const uint64_t count = uint64_t{e.width} * e.height;
-  wait_replays();   // (what drew the image may still be with the replay thread: the copy goes behind it)
   if (staged_pending()) settle();   // (and texels written to it may wait for a submit to copy them in)
   kernel::ScopedMutex one(present_lock_);
   if (present_staging_.size < count * 4) {

@@ -64,7 +64,7 @@ class ScheduledDevice final : public IGraphicsDevice, private gpusched::IDeferre
       if (queue) return inner_.submit_on_queue(queue, commands);
       if (!inner_.submit_start(commands)) [[unlikely]] return false;
     }
-    // (outside the gate: a device that replays the recording on its own thread is waited for here, and the other clients' calls go on meanwhile)
+    // (outside the gate: a device that left the submit running for this caller is waited for here, and the other clients' calls go on meanwhile)
     return inner_.submit_finish(commands);
   }
   bool submit_on_queue(uint32_t queue, ICommandBuffer* commands) override { Pass p(*this); return inner_.submit_on_queue(queue, commands); }

@@ -337,7 +337,7 @@ below, 5.4 µs after; 55 to 74 frames a second). Work whose answer is the same a
   in a handful of copies).
 - **Compressed blocks.** Whether an RGB DXT1 image has a texel the device would show transparent is read from its blocks once per version of the image.
 - **Command buffers.** The accelerator records into one of up to four command buffers (`WebGlAccelerator::take_commands`). A device that goes on with
-  a submit after `submit()` returned (Venus: its replay thread) still has the buffer just submitted, and beginning that buffer again waits for it - the
+  a submit after `submit()` returned (Venus: the submit is left running, its counts still to come) still has the buffer just submitted, and beginning that buffer again waits for it - the
   thread that draws would run one after the other with the device's thread, not beside it, at every batch and at every frame shown. After a submit the
   recording goes into a buffer the device is done with; only with all four at the device does a begin wait, which bounds how far ahead the recording
   runs. (Heaven: 74 to 82 frames a second; showing a frame from 1.55 ms to 0.15 ms.)
