@@ -854,7 +854,8 @@ half. Still stubs: `CtfImmGetGlobalIMEStatus`, `CtfImmGetGuidAtom`, `CtfImmNotif
 secrets; handles are pointers with a magic number, the pseudo-handles such as `BCRYPT_SHA256_ALG_HANDLE` are static objects) and the arithmetic is done by the kernel with `src/Crypto`, through
 one service, **`NtTcosCrypto`** (service 507, `src/Process/WindowsCrypto.cpp`). It takes a pointer to 14 numbers: the operation and its parameters (pointers into the program, lengths, codes).
 Operations: 1 hash/HMAC (MD2, MD4, MD5, SHA-1/224/256/384/512, and AES-CMAC), 2 PBKDF2, 3 HKDF, 4 AES (ECB, CBC, CFB-128, CFB-8; the chaining value is written back), 5 AES-GCM (12 byte nonce, 16 byte tag),
-6 elliptic curves (P-256, P-384, P-521: new scalar, public point, ECDH, ECDSA sign and verify; Curve25519: new scalar, public u, X25519), 7 RSA verification (PKCS #1 v1.5 with any DigestInfo or none, PSS with any salt),
+6 elliptic curves (P-256, P-384, P-521, and from curve 4 the Brainpool curves, P-192, P-224, secp192k1, secp256k1 and the X9.62 prime curves: new scalar,
+public point, ECDH, ECDSA sign and verify; curve 3 Curve25519: new scalar, public u, X25519), 7 RSA verification (PKCS #1 v1.5 with any DigestInfo or none, PSS with any salt),
 8 RSA private keys (sub-operations 1 generate, 2 complete a private blob into a full one, 3 sign, 4 decrypt, 5 encrypt; keys of 512 to 16384 bits held as `BCRYPT_RSAKEY_BLOB`s;
 PKCS #1 v1.5, PSS and OAEP padding and none; the private operation is CRT with a Montgomery ladder and constant-time reductions, and its result is checked
 with the public key before it is given out; `src/Crypto/Rsa.cpp`), 9 the 8-byte block ciphers (word 9 picks one: 0 DES and triple DES, `crypto::TripleDes`, an 8-, 16- or 24-byte key; 1 DESX,
@@ -888,7 +889,11 @@ bytes, RFC 7748's X25519 in the kernel as curve 3 of operation 6; ECDSA refuses 
 under `HKLM\SYSTEM\CurrentControlSet\Control\Cryptography\Configuration` and `...\Providers` as Windows keeps them; the Default and SSL contexts and the Microsoft Primitive and
 SSL Protocol providers are written there on first use, and a change raises the registered events (a watcher thread on `NtNotifyChangeKey`). `CRYPT_DOMAIN` tables answer
 `STATUS_NOT_SUPPORTED`, and `OpenAlgorithmProvider` with an implementation other than `MS_PRIMITIVE_PROVIDER` answers `STATUS_NOT_FOUND` (this bcrypt is the only provider).
-Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): the Brainpool and other named curves, AES-CCM with chained calls, the provider-side interface tables
+the other named curves in the generic ECDH and ECDSA providers (`brainpoolP160r1` to `brainpoolP512t1`, `nistP192`/`secP192r1`/`x962P192v1`,
+`nistP224`/`secP224r1`, `secP192k1`, `secP256k1`, `x962P192v2`/`v3`, `x962P239v1` to `v3`, and `x962P256v1` for P-256; the generic ECC blobs;
+`BCRYPT_ECC_CURVE_NAME_LIST`).
+Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): the named curves whose order is longer than their field (`secP160r1`, `secP160r2`,
+`secP224k1`), the WTLS, NUMS and WAPI curves and explicit curves (`BCRYPT_ECC_PARAMETERS`), AES-CCM with chained calls, the provider-side interface tables
 (`GetCipherInterface`, `GetHashInterface` and the other `Get*Interface` exports, which hand out a provider DLL's function tables) and `BCryptSetAuditingInterface` (LSA auditing)
 (`src/Windows/stubs/bcrypt.inc`). Tests: `SyscallTest` (known answers
 of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c` (the DLL itself, run on the emulator with `tests/emulated_windows.sh tests/windows/bcrypttest.c`).
