@@ -25,6 +25,24 @@ interface ITcosTest : IUnknown {
 interface ITcosTest2 : ITcosTest {
   HRESULT Count([out, retval] LONG *calls);
   HRESULT Length([in] LPWSTR text, [in] LPWSTR none, [out] LONG *length, [out] LPWSTR *upper);
+  /* (an object handed out as IDispatch, as Google's updater does with its IAppBundleWeb, IAppWeb and ICurrentState) */
+  HRESULT Automation([out, retval] IDispatch **object);
+  /* (floating point: a 64-bit program passes the first ones in XMM registers, the rest on the stack) */
+  HRESULT Floats([in] double a, [in] float b, [in] double c, [in] float d, [in] double e, [out] double *sum, [out] float *half);
+  HRESULT Pointer([in] ULONG_PTR value, [out] ULONG_PTR *back);
+  HRESULT Lengths([in] SAFEARRAY(BSTR) words, [out, retval] SAFEARRAY(LONG) *lengths);
+  HRESULT Money([in] DECIMAL value, [in, out] DECIMAL *sum);
+  /* (what the server sees of its caller: the call context's blanket, impersonation, rpcrt4's view of the call; `seen` has a bit for each check it passed) */
+  HRESULT Caller([out] LONG *pid, [out] LONG *level, [out] LONG *impersonation, [out] LONG *seen, [out] BSTR *user);
+}
+
+/* A dual interface: called through its virtual table, or by name through IDispatch. */
+[object, dual, oleautomation, uuid(7C051A04-5C0D-4E57-9A52-544353434F01)]
+interface ITcosAuto : IDispatch {
+  [id(1), propget] HRESULT Value([out, retval] LONG *value);
+  [id(1), propput] HRESULT Value([in] LONG value);
+  [id(2)] HRESULT Join([in] BSTR first, [in, out] BSTR *second, [in, out] VARIANT *third, [out, retval] BSTR *joined);
+  [id(3)] HRESULT Raise([in] LONG code);
 }
 
 [uuid(7C051A0F-5C0D-4E57-9A52-544353434F01), version(1.0)]
@@ -33,4 +51,5 @@ library TcosComTest {
   [uuid(7C051A10-5C0D-4E57-9A52-544353434F01)] coclass TcosTest { [default] interface ITcosTest2; };
   [uuid(7C051A11-5C0D-4E57-9A52-544353434F01)] coclass TcosServiceTest { [default] interface ITcosTest2; };
   interface ITcosCallback;
+  interface ITcosAuto;
 }

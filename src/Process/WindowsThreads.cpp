@@ -985,9 +985,17 @@ uint32_t nt_set_information_thread(Process& p, const SyscallRequest& r) {
   if (thread_handle_lacks(p, r.args[0], uint32_t(r.args[1]) == 38 ? (0x20 | 0x400) : 0x20)) return 0xC0000022u;      // THREAD_SET_INFORMATION (THREAD_SET_LIMITED_INFORMATION is enough to name a thread)
   const uint32_t info_class = uint32_t(r.args[1]), length = uint32_t(r.args[3]);
   if (info_class == 5) {      // ThreadImpersonationToken: the thread impersonates the token (0: it stops); any thread, another program's too (the token service finds it)
-    if (length != 8) return kInfoLengthMismatch;
+    // (a HANDLE: four bytes from a 32-bit program, which a handle value always fits in)
+    const bool caller32 = p.arch() == UserArch::X86_32;
+    if (length != (caller32 ? 4u : 8u)) [[unlikely]] return kInfoLengthMismatch;
     uint64_t token = 0;
-    if (!p.read_user_u64(r.args[2], &token)) return kAccessViolation;
+    if (caller32) {
+      uint8_t narrow[4] = {};
+      if (r.args[2] == 0 || !p.read_user(r.args[2], ByteView(narrow, 4))) [[unlikely]] return kAccessViolation;
+      token = uint64_t{narrow[0]} | uint64_t{narrow[1]} << 8 | uint64_t{narrow[2]} << 16 | uint64_t{narrow[3]} << 24;
+    } else if (!p.read_user_u64(r.args[2], &token)) [[unlikely]] {
+      return kAccessViolation;
+    }
     SyscallRequest forward;
     forward.args[0] = 5 /* TCOS_TOKEN_SET_THREAD */;
     forward.args[1] = r.args[0];
