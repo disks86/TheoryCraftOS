@@ -22,6 +22,7 @@
 namespace hardware {
 
 bool LegacyHostController::device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const {
+  kernel::ScopedMutex lock_guard(lock_);
   const DeviceState* d = state(port);
   if (!d || !out || !d->present) return false;
   *out = d->descriptor;
@@ -29,6 +30,7 @@ bool LegacyHostController::device_descriptor(uint32_t port, UsbDeviceDescriptor*
 }
 
 bool LegacyHostController::configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const {
+  kernel::ScopedMutex lock_guard(lock_);
   const DeviceState* d = state(port);
   if (!d || !d->present || !d->config_length || buffer.empty()) return false;
   buffer.copy_from(ConstByteView(d->config).first(d->config_length).at_most(buffer.size()));  // as much as fits
@@ -91,6 +93,7 @@ bool LegacyHostController::enumerate_device(uint32_t port, bool low_speed) {
   if (!control_transfer(port, 0x80, 6, 0x0100, 0, ByteView(buffer).first(sizeof(UsbDeviceDescriptor)), true)) [[unlikely]] return fail();
   bytes_of(d->descriptor).copy_from(ConstByteView(buffer).first(sizeof(UsbDeviceDescriptor)));
   d->present = true;
+  __atomic_add_fetch(&generation_[port], 1, __ATOMIC_ACQ_REL);
 
   // Cache the first configuration for class drivers; a device without a readable
   // one is still enumerated, just not usable by them.
@@ -104,6 +107,59 @@ bool LegacyHostController::enumerate_device(uint32_t port, bool low_speed) {
     }
   }
   return true;
+}
+
+void LegacyHostController::release_device(uint32_t port) {
+  DeviceState* d = state(port);
+  if (!d) [[unlikely]] return;
+  if (d->present) __atomic_add_fetch(&generation_[port], 1, __ATOMIC_ACQ_REL);
+  close_device(port);
+  *d = DeviceState{};
+}
+
+uint32_t LegacyHostController::port_generation(uint32_t port) const {
+  return is_handle(port) && port < kMaxHandles ? __atomic_load_n(&generation_[port], __ATOMIC_ACQUIRE) : 0;
+}
+
+bool LegacyHostController::poll_hotplug(UsbHotplugEvent* event) {
+  if (!event) [[unlikely]] return false;
+  {
+    kernel::ScopedMutex lock_guard(lock_);
+    if (poll_root_ports(event)) return true;
+  }
+  return hubs_.poll(event);   // (outside the lock: the hub driver's requests take it themselves)
+}
+
+bool LegacyHostController::child_port_info(uint32_t port, UsbPortInfo* out) const {
+  kernel::ScopedMutex lock_guard(lock_);
+  const DeviceState* d = hubs_.is_child_handle(port) ? state(port) : nullptr;
+  if (!d || !out) [[unlikely]] return false;
+  out->connected = d->present;
+  out->speed = !d->present ? UsbSpeed::Unknown : d->low_speed ? UsbSpeed::Low : UsbSpeed::Full;
+  return true;
+}
+
+// A full-speed hub needs nothing from a UHCI or OHCI controller: there are no translators to set up, and the controller itself sends the
+// preamble that lets a low-speed packet through the hub.
+bool LegacyHostController::configure_hub(uint32_t handle, const UsbHubSetup& setup) {
+  (void)setup;
+  const DeviceState* d = state(handle);
+  return d && d->present;
+}
+
+bool LegacyHostController::enumerate_child(uint32_t handle, const UsbDeviceLocation& location) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!hubs_.is_child_handle(handle) || !state(handle)) [[unlikely]] return false;
+  // These controllers speak full and low speed only (a high-speed hub would be on the EHCI controller).
+  if (location.speed != UsbSpeed::Low && location.speed != UsbSpeed::Full) [[unlikely]] return false;
+  release_device(handle);
+  return enumerate_device(handle, location.speed == UsbSpeed::Low);
+}
+
+void LegacyHostController::release_child(uint32_t handle) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!hubs_.is_child_handle(handle)) [[unlikely]] return;
+  release_device(handle);
 }
 
 }  // namespace hardware

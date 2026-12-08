@@ -20,6 +20,7 @@
 #include "Kernel/Delay.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/Bus/Usb/Hub/UsbHubTree.hpp"
 #include "Hardware/Bus/Usb/IUsbHostController.hpp"
 #include "Kernel/Sync.hpp"
 #include "uefi.hpp"
@@ -30,8 +31,17 @@ namespace hardware {
 // speed) whose root ports each carry at most one device, enumerated the same way.
 // The base does the enumeration sequence and the control-request API; a derived
 // controller supplies the pipe handling and the root-port logic.
-class LegacyHostController : public IUsbHostController {
+// The part UHCI and OHCI share: the standard device requests, enumeration, the hubs behind their root ports (full-speed hubs, with low-
+// and full-speed devices; the controller sends the preamble for a low-speed device behind one by itself) and hot-plug, on the root
+// ports and the hubs' ports. Devices behind hubs get the handles ("ports") after the root ports.
+class LegacyHostController : public IUsbHostController, private IUsbHubHost {
  public:
+  static constexpr uint32_t kMaxRootPorts = 15;
+  static constexpr uint32_t kMaxHandles = kMaxRootPorts + UsbHubTree::kMaxDevices;
+
+  bool supports_hotplug() const override { return true; }
+  bool poll_hotplug(UsbHotplugEvent* event) override;
+  uint32_t port_generation(uint32_t port) const override;
   bool device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const override;
   bool configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const override;
   bool set_configuration(uint32_t port, uint8_t configuration) override;
@@ -69,15 +79,32 @@ class LegacyHostController : public IUsbHostController {
   // Throws away everything the controller holds for a device.
   virtual void close_device(uint32_t port) = 0;
 
-  // Address 0 -> descriptor -> SET_ADDRESS -> descriptors. True if the device is usable.
+  // Address 0 -> descriptor -> SET_ADDRESS -> descriptors. True if the device is usable (its generation moved).
   bool enumerate_device(uint32_t port, bool low_speed);
+  // Lets go of an enumerated device (its generation moves).
+  void release_device(uint32_t port);
+  // Root ports: a device plugged in or out since the last look, at most one (called with the lock held). The controller's own registers.
+  virtual bool poll_root_ports(UsbHotplugEvent* event) = 0;
+  // A handle of a device behind a hub: as it was enumerated.
+  bool child_port_info(uint32_t port, UsbPortInfo* out) const;
+  bool is_handle(uint32_t port) const { return port < root_port_count() || hubs_.is_child_handle(port); }
+  uint32_t handle_count() const { return root_port_count() ? hubs_.handle_count() : 0; }
+
+  // IUsbHubHost (root_port_count() comes from the controller).
+  IUsbHostController& hub_controller() override { return *this; }
+  bool configure_hub(uint32_t handle, const UsbHubSetup& setup) override;
+  bool enumerate_child(uint32_t handle, const UsbDeviceLocation& location) override;
+  void release_child(uint32_t handle) override;
+  void hub_sleep_ms(uint32_t ms) override { delay_us(uint64_t{ms} * 1000); }
   void delay_us(uint64_t us) const { hardware::delay_us(us); }
 
-  kernel::Mutex lock_;  // one thread in the controller at a time
+  mutable kernel::Mutex lock_;  // one thread in the controller at a time
   const IPciBus& pci_;
   PciDeviceInfo device_;
   allocators::IAllocator& allocator_;
   efi::SystemTable* st_;
+  UsbHubTree hubs_{*this};
+  uint32_t generation_[kMaxHandles] = {};
 };
 
 }  // namespace hardware

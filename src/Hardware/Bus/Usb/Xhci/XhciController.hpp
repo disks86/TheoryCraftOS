@@ -19,6 +19,7 @@
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/Bus/Usb/Hub/UsbHubTree.hpp"
 #include "Hardware/Bus/Usb/Xhci/IXhciController.hpp"
 #include "Hardware/Bus/Usb/Xhci/XhciRing.hpp"
 #include "Kernel/Sync.hpp"
@@ -31,12 +32,16 @@ namespace hardware {
 // Polling xHCI driver. initialize() takes the controller from the firmware,
 // resets and starts it, then for every connected root port: resets the port,
 // enables a device slot, addresses the device and reads its device descriptor.
-// Devices stay addressed (slot and EP0 ring kept) for later class drivers.
+// Devices stay addressed (slot and EP0 ring kept) for later class drivers. Hubs among them are taken up by
+// the hub driver (UsbHubTree), and the devices behind them are addressed with their route string and, for
+// low- and full-speed devices behind a high-speed hub, their transaction translator: they get the handles
+// ("ports") after the root ports.
 // shutdown() resets the controller and hands it back to the firmware. Interrupts
 // are not used; every wait polls the event ring.
-class XhciController final : public IXhciController {
+class XhciController final : public IXhciController, private IUsbHubHost {
  public:
   static constexpr uint32_t kMaxPorts = 32;
+  static constexpr uint32_t kMaxHandles = kMaxPorts + UsbHubTree::kMaxDevices;   // root ports, then devices behind hubs
 
   XhciController(const IPciBus& pci, const PciDeviceInfo& device, allocators::IAllocator& allocator,
                  efi::SystemTable* st)
@@ -50,7 +55,7 @@ class XhciController final : public IXhciController {
   uint32_t max_device_slots() const override { return max_slots_; }
   bool uses_64_byte_contexts() const override { return context_size_ == 64; }
 
-  uint32_t port_count() const override { return ports_; }
+  uint32_t port_count() const override { return ports_ ? hubs_.handle_count() : 0; }
   bool port_info(uint32_t port, UsbPortInfo* out) const override;
   bool device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const override;
   bool configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const override;
@@ -148,6 +153,7 @@ class XhciController final : public IXhciController {
     bool present = false;
     uint8_t slot = 0;
     uint32_t speed_id = 0;
+    uint32_t root_port = 0;      // the root port the device (or the chain of hubs it is behind) is plugged into
     uint16_t max_packet0 = 0;
     ByteView output_context;  // 33 contexts each (input: control + slot + 31 endpoints)
     ByteView input_context;
@@ -175,8 +181,20 @@ class XhciController final : public IXhciController {
 
   // Device enumeration.
   bool reset_port(uint32_t port);
+  bool poll_root_ports(UsbHotplugEvent* event);   // with the lock held
   bool enumerate_port(uint32_t port);
-  bool address_device(uint32_t port, Device& d);
+  // Addresses the device: on a root port when `location` is null, else behind the hubs it names.
+  bool address_device(uint32_t port, Device& d, const UsbDeviceLocation* location = nullptr);
+  bool read_descriptors(uint32_t handle, Device& d);
+  bool handle_valid(uint32_t handle) const { return handle < ports_ || hubs_.is_child_handle(handle); }
+
+  // IUsbHubHost: the hub driver's way in.
+  IUsbHostController& hub_controller() override { return *this; }
+  uint32_t root_port_count() const override { return ports_; }
+  bool configure_hub(uint32_t handle, const UsbHubSetup& setup) override;
+  bool enumerate_child(uint32_t handle, const UsbDeviceLocation& location) override;
+  void release_child(uint32_t handle) override;
+  void hub_sleep_ms(uint32_t ms) override { delay_us(uint64_t{ms} * 1000); }
   bool update_max_packet(Device& d, uint16_t max_packet);
   bool transfer(Device& d, uint8_t request_type, uint8_t request, uint16_t value, uint16_t index,
                 uint16_t length, bool data_in, const uint8_t* out_data = nullptr);
@@ -226,11 +244,12 @@ class XhciController final : public IXhciController {
   bool ac64_ = false;
   bool owns_controller_ = false;  // firmware drivers are detached
 
-  Device devices_[kMaxPorts];
-  uint32_t generation_[kMaxPorts] = {};     // bumped when a device on the port is enumerated or released
+  Device devices_[kMaxHandles];
+  uint32_t generation_[kMaxHandles] = {};   // bumped when a device on the port (handle) is enumerated or released
   bool pending_connect_[kMaxPorts] = {};    // enumerate the port on the next poll_hotplug() (a device that came back, or a failed attempt)
   uint8_t attempts_[kMaxPorts] = {};        // failed enumerations since the device appeared
   uint32_t hotplug_cursor_ = 0;
+  UsbHubTree hubs_{*this};
 };
 
 }  // namespace hardware

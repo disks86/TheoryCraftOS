@@ -35,6 +35,9 @@ constexpr uint32_t kBulkTimeoutMs = 5000;
 uint32_t low(uint64_t v) { return static_cast<uint32_t>(v); }
 uint32_t high(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
 uint64_t address_of(const void* p) { return reinterpret_cast<uint64_t>(p); }
+// The queue head a schedule link points at. Queue heads are allocated below 4 GiB in identity-mapped memory (make_queue_head checks),
+// so the link's address is the head's own; the low five bits are the link's type and terminate flags.
+Qh* queue_head_at(uint32_t link) { return reinterpret_cast<Qh*>(uint64_t{link & ~0x1Fu}); }
 }  // namespace
 
 // ---------------------------------------------------------------- helpers
@@ -83,8 +86,13 @@ bool EhciController::initialize() {
       write32(port_register(port), (read32(port_register(port)) & ~kPortWriteOneToClear) | kPortPower);
   }
   delay_us(200000);
-  for (uint32_t port = 0; port < ports_; ++port)
+  for (uint32_t port = 0; port < ports_; ++port) {
+    // Acknowledge the connect change first: one that comes after this is a device plugged in later, which poll_hotplug() takes up.
+    const uint32_t status = read32(port_register(port));
+    if (status & kPortConnectChange) write32(port_register(port), (status & ~kPortWriteOneToClear) | kPortConnectChange);
     if (read32(port_register(port)) & kPortConnected) enumerate_port(port);
+  }
+  hubs_.settle();   // the hubs among those devices, and what is plugged into them
   return true;
 }
 
@@ -156,7 +164,8 @@ void EhciController::shutdown() {
     wait_for(op_ + kOpUsbSts, kStsHalted, kStsHalted, 1000);
   }
   running_ = false;
-  for (Device& d : devices_) release_device(d);
+  for (uint32_t i = kMaxHandles; i-- > 0;) release_device(devices_[i]);   // (devices behind hubs before the hubs)
+  hubs_.clear();
   allocator_.deallocate(async_head_);
   release_view(allocator_, pool_);
   release_view(allocator_, frame_list_);
@@ -174,7 +183,7 @@ void EhciController::shutdown() {
 
 // ---------------------------------------------------------------- queue heads
 
-Qh* EhciController::make_queue_head(uint8_t address, uint8_t endpoint, uint16_t max_packet, bool control) {
+Qh* EhciController::make_queue_head(const Device& d, uint8_t address, uint8_t endpoint, uint16_t max_packet, bool control) {
   Qh* qh = static_cast<Qh*>(allocator_.allocate_dma(sizeof(Qh), 64));
   if (!qh) [[unlikely]] return nullptr;
   if (address_of(qh) >> 32) {
@@ -182,9 +191,13 @@ Qh* EhciController::make_queue_head(uint8_t address, uint8_t endpoint, uint16_t 
     return nullptr;
   }
   __builtin_memset(qh, 0, sizeof(Qh));
-  qh->characteristics = (address & 0x7F) | (uint32_t{endpoint} << 8) | kEndpointSpeedHigh |
-                        (control ? kEndpointDataToggleFromTd : 0) | (uint32_t{max_packet} << 16);
+  const bool high_speed = d.speed == UsbSpeed::High;
+  const uint32_t speed = high_speed ? kEndpointSpeedHigh : d.speed == UsbSpeed::Low ? kEndpointSpeedLow : kEndpointSpeedFull;
+  qh->characteristics = (address & 0x7F) | (uint32_t{endpoint} << 8) | speed | (control ? kEndpointDataToggleFromTd : 0) |
+                        (uint32_t{max_packet} << 16) | (control && !high_speed ? kEndpointControlNotHigh : 0);
   qh->capabilities = 1u << 30;  // one transaction per micro-frame
+  // Full and low speed: split transactions through the translator of the high-speed hub the device hangs off (EHCI 4.12).
+  if (!high_speed) qh->capabilities |= (uint32_t{d.tt_address} << kCapHubAddressShift) | (uint32_t{d.tt_port} << kCapHubPortShift);
   qh->overlay.next = kLinkTerminate;
   qh->overlay.alternate = kLinkTerminate;
   return qh;
@@ -207,6 +220,53 @@ void EhciController::link_periodic(Qh* qh) {
   periodic_first_ = qh;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   for (uint32_t i = 0; i < kFrameListEntries; ++i) frame_list_[i] = low(address_of(qh)) | kLinkTypeQueueHead;
+}
+
+// Takes a queue head out of the asynchronous ring, then rings the async advance doorbell: once the controller answers, it has let go of
+// every head it might have been holding on to (EHCI 4.8.2), and the head can be freed.
+void EhciController::unlink_async(Qh* qh) {
+  if (!qh || !async_head_) return;
+  Qh* previous = async_head_;
+  bool found = false;
+  for (uint32_t n = 0; n < 4 * kMaxHandles * (kMaxEndpoints + 1) && !found; ++n) {
+    Qh* next = queue_head_at(previous->horizontal);
+    if (next == async_head_) break;   // around the ring: not linked
+    if (next == qh) {
+      previous->horizontal = qh->horizontal;
+      found = true;
+    } else {
+      previous = next;
+    }
+  }
+  if (!found || !running_) return;
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  write32(op_ + kOpUsbSts, kStsAsyncAdvance);   // (write-one-to-clear: a stale acknowledgement)
+  write32(op_ + kOpUsbCmd, read32(op_ + kOpUsbCmd) | kCmdAsyncAdvance);
+  if (!wait_for(op_ + kOpUsbSts, kStsAsyncAdvance, kStsAsyncAdvance, 50)) [[unlikely]] delay_us(2000);
+  write32(op_ + kOpUsbSts, kStsAsyncAdvance);
+}
+
+// Takes a queue head out of the periodic chain (and the frame list when it was the first), then waits out the frame the controller may
+// still be working on it in.
+void EhciController::unlink_periodic(Qh* qh) {
+  if (!qh || !periodic_first_) return;
+  if (periodic_first_ == qh) {
+    periodic_first_ = (qh->horizontal & kLinkTerminate) ? nullptr : queue_head_at(qh->horizontal);
+    const uint32_t entry = periodic_first_ ? low(address_of(periodic_first_)) | kLinkTypeQueueHead : kLinkTerminate;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (uint32_t i = 0; i < kFrameListEntries; ++i) frame_list_[i] = entry;
+  } else {
+    for (Qh* previous = periodic_first_; previous && !(previous->horizontal & kLinkTerminate);) {
+      Qh* next = queue_head_at(previous->horizontal);
+      if (next == qh) {
+        previous->horizontal = qh->horizontal;
+        break;
+      }
+      previous = next;
+    }
+  }
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  if (running_) delay_us(2000);   // two frames: whatever the controller cached of the chain is used up
 }
 
 // After a stall, error or timeout: park the queue head, wait for the controller
@@ -272,6 +332,12 @@ bool EhciController::run(Qh* qh, ArrayView<Qtd> descriptors, uint32_t timeout_ms
 // ---------------------------------------------------------------- ports
 
 bool EhciController::port_info(uint32_t port, UsbPortInfo* out) const {
+  if (hubs_.is_child_handle(port) && out) {   // a device behind a hub: as it was enumerated
+    kernel::ScopedMutex lock_guard(lock_);
+    out->connected = devices_[port].present;
+    out->speed = devices_[port].present ? devices_[port].speed : UsbSpeed::Unknown;
+    return true;
+  }
   if (port >= ports_ || !out) return false;
   const uint32_t status = read32(port_register(port));
   out->connected = status & kPortConnected;
@@ -306,12 +372,16 @@ bool EhciController::reset_port(uint32_t port) {
 // ---------------------------------------------------------------- devices
 
 void EhciController::release_device(Device& d) {
+  if (d.present) __atomic_add_fetch(&generation_[&d - devices_], 1, __ATOMIC_ACQ_REL);
   for (Endpoint& e : d.endpoints) {
+    if (e.qh && e.periodic) unlink_periodic(e.qh);
+    else if (e.qh) unlink_async(e.qh);
     free_queue_head(e.qh);
     allocator_.deallocate(e.qtd);
     release_view(allocator_, e.buffer);
     e = Endpoint{};
   }
+  unlink_async(d.control_qh);
   free_queue_head(d.control_qh);
   d.control_qh = nullptr;
   d.present = false;
@@ -346,11 +416,26 @@ bool EhciController::control(Device& d, uint8_t request_type, uint8_t request, u
 bool EhciController::enumerate_port(uint32_t port) {
   Device& d = devices_[port];
   if (!reset_port(port)) [[unlikely]] return false;
-  d.control_qh = make_queue_head(0, 0, 64, true);  // high-speed devices always have 64-byte EP0 packets
-  if (!d.control_qh) return false;
-  link_async(d.control_qh);
+  d.speed = UsbSpeed::High;
+  d.tt_address = d.tt_port = 0;
+  d.root_port = port;
+  return enumerate_device(port, d);
+}
 
-  const uint8_t address = static_cast<uint8_t>(port + 1);
+bool EhciController::enumerate_device(uint32_t handle, Device& d) {
+  const bool high_speed = d.speed == UsbSpeed::High;
+  d.control_qh = make_queue_head(d, 0, 0, high_speed ? 64 : 8, true);  // high-speed devices always have 64-byte EP0 packets
+  if (!d.control_qh) [[unlikely]] return false;
+  link_async(d.control_qh);
+  if (!high_speed) {
+    // The first 8 bytes of the device descriptor tell the real EP0 packet size of a full-speed device (a low-speed one has 8).
+    if (!control(d, 0x80, 6, 0x0100, 0, 8, true)) [[unlikely]] return release_device(d), false;
+    uint32_t max_packet = control_data()[7];
+    if (d.speed == UsbSpeed::Low || (max_packet != 8 && max_packet != 16 && max_packet != 32 && max_packet != 64)) max_packet = 8;
+    d.control_qh->characteristics = (d.control_qh->characteristics & ~(0x7FFu << 16)) | (max_packet << 16);
+  }
+
+  const uint8_t address = static_cast<uint8_t>(handle + 1);
   if (!control(d, 0x80, 6, 0x0100, 0, sizeof(UsbDeviceDescriptor), true)) return release_device(d), false;
   bytes_of(d.descriptor).copy_from(control_data().first(sizeof(UsbDeviceDescriptor)));
   if (!control(d, 0x00, 5, address, 0, 0, false)) return release_device(d), false;
@@ -358,6 +443,7 @@ bool EhciController::enumerate_port(uint32_t port) {
   d.control_qh->characteristics = (d.control_qh->characteristics & ~0x7Fu) | address;
   d.address = address;
   d.present = true;
+  __atomic_add_fetch(&generation_[handle], 1, __ATOMIC_ACQ_REL);
 
   // Cache the first configuration for class drivers; a device without a readable
   // one is still enumerated, just not usable by them.
@@ -374,13 +460,15 @@ bool EhciController::enumerate_port(uint32_t port) {
 // ---------------------------------------------------------- class driver API
 
 bool EhciController::device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const {
+  kernel::ScopedMutex lock_guard(lock_);
   if (port >= ports_ || !out || !devices_[port].present) return false;
   *out = devices_[port].descriptor;
   return true;
 }
 
 bool EhciController::configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const {
-  if (port >= ports_ || !devices_[port].present || !devices_[port].config_length || buffer.empty()) return false;
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!handle_valid(port) || !devices_[port].present || !devices_[port].config_length || buffer.empty()) return false;
   const Device& d = devices_[port];
   buffer.copy_from(ConstByteView(d.config).first(d.config_length).at_most(buffer.size()));  // as much as fits
   if (length) *length = d.config_length;
@@ -389,7 +477,7 @@ bool EhciController::configuration_descriptor(uint32_t port, ByteView buffer, ui
 
 bool EhciController::set_configuration(uint32_t port, uint8_t configuration) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   if (d.configuration == configuration) return true;
   if (!control(d, 0x00, 9, configuration, 0, 0, false)) return false;
@@ -400,14 +488,14 @@ bool EhciController::set_configuration(uint32_t port, uint8_t configuration) {
 bool EhciController::control_out(uint32_t port, uint8_t request_type, uint8_t request, uint16_t value,
                                  uint16_t index) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   return control(devices_[port], request_type, request, value, index, 0, false);
 }
 
 bool EhciController::control_in(uint32_t port, uint8_t request_type, uint8_t request, uint16_t value,
                                 uint16_t index, ByteView buffer) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || buffer.empty() || buffer.size() > 4096) return false;
+  if (!handle_valid(port) || !devices_[port].present || buffer.empty() || buffer.size() > 4096) return false;
   if (!control(devices_[port], request_type, request, value, index, static_cast<uint16_t>(buffer.size()), true)) return false;
   buffer.copy_from(control_data().first(buffer.size()));
   return true;
@@ -432,7 +520,7 @@ bool EhciController::start_bulk_in_stream(uint32_t port, uint8_t endpoint_addres
 
 bool EhciController::start_in_queue(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, bool periodic) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !(endpoint_address & 0x80) || !max_packet) return false;
+  if (!handle_valid(port) || !devices_[port].present || !(endpoint_address & 0x80) || !max_packet) return false;
   Device& d = devices_[port];
   if (find_endpoint(d, endpoint_address)) return true;
   Endpoint* e = nullptr;
@@ -443,7 +531,7 @@ bool EhciController::start_in_queue(uint32_t port, uint8_t endpoint_address, uin
     }
   if (!e) return false;
 
-  e->qh = make_queue_head(d.address, endpoint_address & 0x0F, max_packet, false);
+  e->qh = make_queue_head(d, d.address, endpoint_address & 0x0F, max_packet, false);
   e->qtd = allocate_dma_view<Qtd>(allocator_, 1, 64).data();
   e->buffer = allocate_dma_view<uint8_t>(allocator_, max_packet < 64 ? 64 : max_packet, 64);
   if (!e->qh || !e->qtd || e->buffer.empty() || (address_of(e->qtd) >> 32) || !reachable(e->buffer.data(), max_packet)) {
@@ -456,7 +544,9 @@ bool EhciController::start_in_queue(uint32_t port, uint8_t endpoint_address, uin
   e->address = endpoint_address;
   e->max_packet = max_packet;
   e->interrupt = true;   // (read like one)
-  if (periodic) e->qh->capabilities |= 0x01;  // start-split mask: micro-frame 0 of every frame
+  e->periodic = periodic;
+  if (periodic) e->qh->capabilities |= kCapStartSplitMask;  // micro-frame 0 of every frame (the start-split one for full and low speed)
+  if (periodic && d.speed != UsbSpeed::High) e->qh->capabilities |= kCapCompleteSplitMask;
   fill_qtd(e->qtd, kTokenPidIn, address_of(e->buffer.data()), max_packet, 0, true);
   e->qh->overlay.next = low(address_of(e->qtd));  // armed before the head becomes visible
   if (periodic) link_periodic(e->qh);
@@ -467,7 +557,7 @@ bool EhciController::start_in_queue(uint32_t port, uint8_t endpoint_address, uin
 
 bool EhciController::poll_interrupt_in(uint32_t port, uint8_t endpoint_address, ByteView buffer, uint16_t* length) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Endpoint* e = find_endpoint(devices_[port], endpoint_address);
   if (!e || !e->interrupt) return false;
   const uint32_t token = reinterpret_cast<volatile Qtd*>(e->qtd)->token;
@@ -488,12 +578,12 @@ bool EhciController::poll_interrupt_in(uint32_t port, uint8_t endpoint_address, 
 
 bool EhciController::start_bulk_endpoint(uint32_t port, uint8_t endpoint_address, uint16_t max_packet) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !max_packet) return false;
+  if (!handle_valid(port) || !devices_[port].present || !max_packet) return false;
   Device& d = devices_[port];
   if (find_endpoint(d, endpoint_address)) return true;
   for (Endpoint& e : d.endpoints) {
     if (e.active || e.qh) continue;
-    e.qh = make_queue_head(d.address, endpoint_address & 0x0F, max_packet, false);
+    e.qh = make_queue_head(d, d.address, endpoint_address & 0x0F, max_packet, false);
     if (!e.qh) return false;
     e.address = endpoint_address;
     e.max_packet = max_packet;
@@ -509,7 +599,7 @@ bool EhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
   kernel::ScopedMutex lock_guard(lock_);
   if (transferred) *transferred = 0;
   const uint32_t length = static_cast<uint32_t>(data.size());
-  if (port >= ports_ || !devices_[port].present || data.size() > 0x10000) return false;
+  if (!handle_valid(port) || !devices_[port].present || data.size() > 0x10000) return false;
   Endpoint* e = find_endpoint(devices_[port], endpoint_address);
   if (!e || e->interrupt || (length && !reachable(data.data(), length))) return false;
 
@@ -530,11 +620,89 @@ bool EhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
 
 bool EhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Endpoint* e = find_endpoint(devices_[port], endpoint_address);
   if (!e || e->interrupt) return false;
   recover_queue_head(e->qh);
   return true;
+}
+
+// ------------------------------------------------------------- hot-plug and hubs
+
+uint32_t EhciController::port_generation(uint32_t port) const {
+  return handle_valid(port) ? __atomic_load_n(&generation_[port], __ATOMIC_ACQUIRE) : 0;
+}
+
+bool EhciController::poll_hotplug(UsbHotplugEvent* event) {
+  if (!event) [[unlikely]] return false;
+  {
+    kernel::ScopedMutex lock_guard(lock_);
+    if (!running_) return false;
+    if (poll_root_ports(event)) return true;
+  }
+  return hubs_.poll(event);   // (outside the lock: the hub driver's requests take it themselves)
+}
+
+// Root ports: a device that went is released (the hub driver then lets go of whatever was behind it); a new one is debounced and reset,
+// and enumerated if it is high speed (reset_port() hands a slower one to the companion controller, which takes it up in its own poll).
+bool EhciController::poll_root_ports(UsbHotplugEvent* event) {
+  for (uint32_t port = 0; port < ports_; ++port) {
+    const uint64_t reg = port_register(port);
+    const uint32_t status = read32(reg);
+    if (status & kPortOwner) continue;   // the companion's
+    const bool changed = status & kPortConnectChange;
+    const bool connected = status & kPortConnected;
+    if (changed) write32(reg, (status & ~kPortWriteOneToClear) | kPortConnectChange);   // acknowledge
+    Device& d = devices_[port];
+    if (d.present && (!connected || changed)) {   // unplugged (possibly replaced before this look: the new one comes next time)
+      release_device(d);
+      replugged_[port] = connected;
+      *event = UsbHotplugEvent{0, port, false};
+      return true;
+    }
+    if (!connected) {
+      replugged_[port] = false;
+      continue;
+    }
+    if (d.present || !(changed || replugged_[port])) continue;
+    replugged_[port] = false;
+    delay_us(100000);   // connect debounce (USB 2.0 7.1.7.3)
+    if (enumerate_port(port)) {
+      *event = UsbHotplugEvent{0, port, true};
+      return true;
+    }
+  }
+  return false;
+}
+
+// A high-speed hub's translator needs nothing set up on the EHCI side: each full- or low-speed queue head names it (hub address, port).
+bool EhciController::configure_hub(uint32_t handle, const UsbHubSetup& setup) {
+  (void)setup;
+  kernel::ScopedMutex lock_guard(lock_);
+  return handle_valid(handle) && devices_[handle].present;
+}
+
+bool EhciController::enumerate_child(uint32_t handle, const UsbDeviceLocation& location) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!running_ || !hubs_.is_child_handle(handle) || location.root_port >= ports_) [[unlikely]] return false;
+  const bool high_speed = location.speed == UsbSpeed::High;
+  const bool slow = location.speed == UsbSpeed::Full || location.speed == UsbSpeed::Low;
+  // EHCI is a USB 2.0 controller: high speed directly, full and low speed only through a high-speed hub's translator.
+  if (!high_speed && !(slow && location.translated)) [[unlikely]] return false;
+  if (slow && (!handle_valid(location.tt_hub) || !devices_[location.tt_hub].present)) [[unlikely]] return false;
+  Device& d = devices_[handle];
+  release_device(d);
+  d.speed = location.speed;
+  d.root_port = location.root_port;
+  d.tt_address = slow ? devices_[location.tt_hub].address : 0;
+  d.tt_port = slow ? location.tt_port : 0;
+  return enumerate_device(handle, d);
+}
+
+void EhciController::release_child(uint32_t handle) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!hubs_.is_child_handle(handle)) [[unlikely]] return;
+  release_device(devices_[handle]);
 }
 
 }  // namespace hardware

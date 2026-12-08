@@ -45,6 +45,18 @@ uint16_t default_max_packet(uint32_t speed_id) {
   }
 }
 
+// The default speed ids (PSIV) of the USB 2.0 and 3.x protocols (xHCI 7.2.2.1.3.1); 0 for an unknown speed.
+uint32_t speed_id_of(UsbSpeed speed) {
+  switch (speed) {
+    case UsbSpeed::Full:      return 1;
+    case UsbSpeed::Low:       return 2;
+    case UsbSpeed::High:      return 3;
+    case UsbSpeed::Super:     return 4;
+    case UsbSpeed::SuperPlus: return 5;
+    default:                  return 0;
+  }
+}
+
 UsbSpeed to_usb_speed(uint32_t id) {
   switch (id) {
     case 1:  return UsbSpeed::Full;
@@ -122,6 +134,7 @@ bool XhciController::initialize() {
     if (status & kPortConnectChange) write32(port_register(port), (status & kPortPreserveMask) | kPortConnectChange);
     if (read32(port_register(port)) & kPortConnected) enumerate_port(port);
   }
+  hubs_.settle();   // the hubs among those devices, and what is plugged into them
   return true;
 }
 
@@ -203,7 +216,8 @@ bool XhciController::start() {
 }
 
 void XhciController::shutdown() {
-  for (Device& d : devices_) release_device(d);
+  for (uint32_t i = kMaxHandles; i-- > 0;) release_device(devices_[i]);   // (devices behind hubs before the hubs)
+  hubs_.clear();
   if (cap_ && running_) {
     write32(op_ + kOpUsbCmd, read32(op_ + kOpUsbCmd) & ~kCmdRun);
     wait_for(op_ + kOpUsbSts, kStsHalted, kStsHalted, 1000);
@@ -259,7 +273,13 @@ bool XhciController::run_command(uint64_t parameter, uint32_t control, Trb* comp
 // ---------------------------------------------------------------- ports
 
 bool XhciController::port_info(uint32_t port, UsbPortInfo* out) const {
-  if (port >= ports_ || !out) return false;
+  if (!handle_valid(port) || !out) return false;
+  if (port >= ports_) {   // a device behind a hub: as it was enumerated
+    kernel::ScopedMutex lock_guard(lock_);
+    out->connected = devices_[port].present;
+    out->speed = devices_[port].present ? to_usb_speed(devices_[port].speed_id) : UsbSpeed::Unknown;
+    return true;
+  }
   const uint32_t status = read32(port_register(port));
   out->connected = status & kPortConnected;
   out->speed = to_usb_speed(port_speed_id(status));
@@ -268,7 +288,7 @@ bool XhciController::port_info(uint32_t port, UsbPortInfo* out) const {
 
 bool XhciController::device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !out || !devices_[port].present) return false;
+  if (!handle_valid(port) || !out || !devices_[port].present) return false;
   *out = devices_[port].descriptor;
   return true;
 }
@@ -287,12 +307,19 @@ bool XhciController::reset_port(uint32_t port) {
 }
 
 uint32_t XhciController::port_generation(uint32_t port) const {
-  return port < ports_ ? __atomic_load_n(&generation_[port], __ATOMIC_ACQUIRE) : 0;
+  return handle_valid(port) ? __atomic_load_n(&generation_[port], __ATOMIC_ACQUIRE) : 0;
 }
 
 bool XhciController::poll_hotplug(UsbHotplugEvent* event) {
-  kernel::ScopedMutex lock_guard(lock_);
-  if (!running_ || !event || ports_ == 0) return false;
+  {
+    kernel::ScopedMutex lock_guard(lock_);
+    if (!running_ || !event || ports_ == 0) return false;
+    if (poll_root_ports(event)) return true;
+  }
+  return hubs_.poll(event);   // (outside the lock: the hub driver's requests take it themselves)
+}
+
+bool XhciController::poll_root_ports(UsbHotplugEvent* event) {
   pump_events();
   for (uint32_t n = 0; n < ports_; ++n) {
     const uint32_t port = (hotplug_cursor_ + n) % ports_;
@@ -362,11 +389,16 @@ bool XhciController::enumerate_port(uint32_t port) {
   Device& d = devices_[port];
   if (!reset_port(port)) [[unlikely]] return false;
   d.speed_id = port_speed_id(read32(port_register(port)));
+  d.root_port = port;
   if (!address_device(port, d)) {
     release_device(d);
     return false;
   }
+  return read_descriptors(port, d);
+}
 
+// After the device was addressed: its real EP0 packet size, its device descriptor and first configuration. Releases it on failure.
+bool XhciController::read_descriptors(uint32_t port, Device& d) {
   // The first 8 bytes of the device descriptor tell the real EP0 packet size.
   if (!transfer(d, 0x80, 6, 0x0100, 0, 8, true)) [[unlikely]] {
     release_device(d);
@@ -399,7 +431,7 @@ bool XhciController::enumerate_port(uint32_t port) {
   return true;
 }
 
-bool XhciController::address_device(uint32_t port, Device& d) {
+bool XhciController::address_device(uint32_t port, Device& d, const UsbDeviceLocation* location) {
   Trb completion;
   if (!run_command(0, kTrbEnableSlot << 10, &completion)) return false;
   d.slot = completion.control >> 24;
@@ -423,7 +455,19 @@ bool XhciController::address_device(uint32_t port, Device& d) {
   control[1] = (1u << 0) | (1u << 1);  // add flags: slot context and EP0
   const ArrayView<uint32_t> slot = context_at(d.input_context, 1);
   slot[0] = (d.speed_id << 20) | (1u << 27);  // one context entry (EP0)
-  slot[1] = (port + 1) << 16;                 // root hub port numbers start at 1
+  slot[1] = (d.root_port + 1) << 16;          // root hub port numbers start at 1
+  if (location) {
+    // Behind hubs: the route string names the hub port at each tier; a low- or full-speed device behind a high-speed hub also names the
+    // hub (by its slot) and port whose transaction translator it is reached through (xHCI 6.2.2, 4.3.3).
+    slot[0] |= location->route & 0xFFFFFu;
+    if (location->translated) {
+      const Device& tt = devices_[location->tt_hub];
+      if (!tt.present || !tt.slot) [[unlikely]] return false;
+      slot[0] |= uint32_t{location->tt_multi} << 25;
+      slot[2] = uint32_t{tt.slot} | (uint32_t{location->tt_port} << 8);
+    }
+  }
+  (void)port;
   const ArrayView<uint32_t> ep0 = context_at(d.input_context, 2);
   ep0[1] = (3u << 1) | (4u << 3) | (uint32_t{d.max_packet0} << 16);  // CErr 3, control endpoint
   const uint64_t ring = d.control_ring.address() | d.control_ring.cycle();  // DCS
@@ -433,6 +477,51 @@ bool XhciController::address_device(uint32_t port, Device& d) {
 
   return run_command(reinterpret_cast<uint64_t>(d.input_context.data()),
                      (kTrbAddressDevice << 10) | (uint32_t{d.slot} << 24), &completion);
+}
+
+// ------------------------------------------------------------ hubs
+
+bool XhciController::enumerate_child(uint32_t handle, const UsbDeviceLocation& location) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!running_ || !hubs_.is_child_handle(handle) || location.root_port >= ports_ || !handle_valid(location.parent)) [[unlikely]]
+    return false;
+  if (location.translated && !handle_valid(location.tt_hub)) [[unlikely]] return false;
+  Device& d = devices_[handle];
+  release_device(d);   // (a free handle holds nothing; this only makes sure)
+  d.speed_id = speed_id_of(location.speed);
+  if (d.speed_id == 0) [[unlikely]] return false;
+  d.root_port = location.root_port;
+  if (!address_device(handle, d, &location)) [[unlikely]] {
+    release_device(d);
+    return false;
+  }
+  return read_descriptors(handle, d);
+}
+
+void XhciController::release_child(uint32_t handle) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!hubs_.is_child_handle(handle)) [[unlikely]] return;
+  release_device(devices_[handle]);
+}
+
+// Tells the controller the device is a hub: the slot context's Hub flag, its number of ports, and for a high-speed hub its translator's
+// think time and whether it has one per port (xHCI 6.2.2). Configure Endpoint takes these fields; a 0.95 controller reads them from an
+// Evaluate Context command instead (4.6.7).
+bool XhciController::configure_hub(uint32_t handle, const UsbHubSetup& setup) {
+  kernel::ScopedMutex lock_guard(lock_);
+  if (!handle_valid(handle) || !devices_[handle].present) [[unlikely]] return false;
+  Device& d = devices_[handle];
+  d.input_context.fill(0);
+  const ArrayView<uint32_t> control = context_at(d.input_context, 0);
+  control[1] = 1u << 0;   // the slot context only
+  const ArrayView<uint32_t> slot = context_at(d.input_context, 1);
+  slot.copy_from(context_at(d.output_context, 0).first(8));
+  slot[0] = (slot[0] & ~(1u << 25)) | (1u << 26) | (uint32_t{setup.multi_tt && d.speed_id == 3} << 25);
+  slot[1] = (slot[1] & 0x00FFFFFFu) | (uint32_t{setup.ports} << 24);
+  if (d.speed_id == 3) slot[2] = (slot[2] & ~(3u << 16)) | (uint32_t{setup.think_time & 3u} << 16);
+  const uint32_t command = version_ < 0x0100 ? kTrbEvaluateContext : kTrbConfigureEndpoint;
+  Trb completion;
+  return run_command(reinterpret_cast<uint64_t>(d.input_context.data()), (command << 10) | (uint32_t{d.slot} << 24), &completion);
 }
 
 bool XhciController::update_max_packet(Device& d, uint16_t max_packet) {
@@ -481,7 +570,7 @@ bool XhciController::transfer(Device& d, uint8_t request_type, uint8_t request, 
 
 bool XhciController::configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !devices_[port].config_length || buffer.empty()) return false;
+  if (!handle_valid(port) || !devices_[port].present || !devices_[port].config_length || buffer.empty()) return false;
   const Device& d = devices_[port];
   buffer.copy_from(ConstByteView(d.config).first(d.config_length).at_most(buffer.size()));  // as much as fits
   if (length) *length = d.config_length;
@@ -490,7 +579,7 @@ bool XhciController::configuration_descriptor(uint32_t port, ByteView buffer, ui
 
 bool XhciController::set_configuration(uint32_t port, uint8_t configuration) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   if (d.configuration == configuration) return true;
   if (!transfer(d, 0x00, 9, configuration, 0, 0, false)) [[unlikely]] return false;
@@ -501,20 +590,20 @@ bool XhciController::set_configuration(uint32_t port, uint8_t configuration) {
 bool XhciController::control_out(uint32_t port, uint8_t request_type, uint8_t request,
                                  uint16_t value, uint16_t index) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   return transfer(devices_[port], request_type, request, value, index, 0, false);
 }
 
 bool XhciController::control_out_data(uint32_t port, uint8_t request_type, uint8_t request, uint16_t value, uint16_t index, ConstByteView data) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || data.size() > 4096) return false;
+  if (!handle_valid(port) || !devices_[port].present || data.size() > 4096) return false;
   return transfer(devices_[port], request_type, request, value, index, static_cast<uint16_t>(data.size()), false, data.data());
 }
 
 bool XhciController::control_in(uint32_t port, uint8_t request_type, uint8_t request, uint16_t value,
                                 uint16_t index, ByteView buffer) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || buffer.empty() || buffer.size() > 4096) return false;
+  if (!handle_valid(port) || !devices_[port].present || buffer.empty() || buffer.size() > 4096) return false;
   if (!transfer(devices_[port], request_type, request, value, index, static_cast<uint16_t>(buffer.size()), true)) [[unlikely]]
     return false;
   buffer.copy_from(buffer_.first(buffer.size()));
@@ -553,7 +642,7 @@ uint32_t XhciController::interval_exponent(const Device& d, uint8_t interval) {
 
 bool XhciController::start_in_endpoint(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, uint8_t interval, bool bulk) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !(endpoint_address & 0x80)) return false;
+  if (!handle_valid(port) || !devices_[port].present || !(endpoint_address & 0x80)) return false;
   Device& d = devices_[port];
   InterruptEndpoint* e = nullptr;
   for (InterruptEndpoint& candidate : d.endpoints) {
@@ -650,7 +739,7 @@ void XhciController::pump_events() {
 
 bool XhciController::poll_interrupt_in(uint32_t port, uint8_t endpoint_address, ByteView buffer, uint16_t* length) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   pump_events();
   for (InterruptEndpoint& e : d.endpoints) {
@@ -681,7 +770,7 @@ bool XhciController::interrupt_out(uint32_t port, uint8_t endpoint_address, Cons
   ByteView staging;
   {
     kernel::ScopedMutex lock_guard(lock_);
-    if (port >= ports_ || !devices_[port].present) return false;
+    if (!handle_valid(port) || !devices_[port].present) return false;
     for (BulkEndpoint& e : devices_[port].bulk) {
       if (!e.active || e.address != endpoint_address || e.out_buffer.empty()) continue;
       if (data.size() > e.out_buffer.size()) [[unlikely]] return false;
@@ -698,7 +787,7 @@ bool XhciController::interrupt_out(uint32_t port, uint8_t endpoint_address, Cons
 
 uint32_t XhciController::max_bulk_streams(uint32_t port) const {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || devices_[port].speed_id < 4 || max_stream_array_ < 2) return 0;   // (SuperSpeed and above only)
+  if (!handle_valid(port) || !devices_[port].present || devices_[port].speed_id < 4 || max_stream_array_ < 2) return 0;   // (SuperSpeed and above only)
   const uint32_t controller = max_stream_array_ - 1;
   return controller < BulkEndpoint::kMaxStreams ? controller : BulkEndpoint::kMaxStreams;
 }
@@ -720,7 +809,7 @@ void XhciController::release_bulk(BulkEndpoint& e) {
 // whose entries 1..streams point at a transfer ring each (SCT 1: a primary transfer ring).
 bool XhciController::start_bulk(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, uint32_t streams, int32_t interrupt_interval) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !max_packet || streams > BulkEndpoint::kMaxStreams) return false;
+  if (!handle_valid(port) || !devices_[port].present || !max_packet || streams > BulkEndpoint::kMaxStreams) return false;
   Device& d = devices_[port];
   BulkEndpoint* e = nullptr;
   for (BulkEndpoint& candidate : d.bulk) {
@@ -803,7 +892,7 @@ bool XhciController::start_bulk(uint32_t port, uint8_t endpoint_address, uint16_
 bool XhciController::submit_bulk(uint32_t port, uint8_t endpoint_address, uint16_t stream, ByteView data, uint32_t* token) {
   kernel::ScopedMutex lock_guard(lock_);
   const uint32_t length = static_cast<uint32_t>(data.size());
-  if (port >= ports_ || !devices_[port].present || data.size() > 0x10000) return false;
+  if (!handle_valid(port) || !devices_[port].present || data.size() > 0x10000) return false;
   const uint64_t address = reinterpret_cast<uint64_t>(data.data());
   if (length && ((address & ~0xFFFFull) != ((address + length - 1) & ~0xFFFFull) || !dma_reachable(data.data()))) return false;
   Device& d = devices_[port];
@@ -835,7 +924,7 @@ bool XhciController::submit_bulk(uint32_t port, uint8_t endpoint_address, uint16
 // so the controller never looks at the abandoned one, and a doorbell for each stream that still has transfers queued, which restarts it.
 bool XhciController::cancel_bulk(uint32_t port, uint32_t token) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (token >= kMaxPendingBulk || !pending_[token].used || pending_[token].port != port || port >= ports_ || !devices_[port].present) return false;
+  if (token >= kMaxPendingBulk || !pending_[token].used || pending_[token].port != port || !handle_valid(port) || !devices_[port].present) return false;
   pump_events();
   PendingBulk& p = pending_[token];
   if (p.done) {   // it ended after all
@@ -884,7 +973,7 @@ bool XhciController::poll_bulk(uint32_t port, uint32_t token, bool* ok, uint32_t
   if (token >= kMaxPendingBulk || !pending_[token].used || pending_[token].port != port) return true;   // (not a transfer: nothing to wait for)
   pump_events();
   PendingBulk& p = pending_[token];
-  if (!p.done && port < ports_ && !(read32(port_register(port)) & kPortConnected)) p.done = true;   // unplugged: it will not end by itself
+  if (!p.done && handle_valid(port) && !(read32(port_register(devices_[port].root_port)) & kPortConnected)) p.done = true;   // unplugged: it will not end by itself
   if (!p.done) return false;
   *ok = p.ok;
   *transferred = p.transferred;
@@ -896,7 +985,7 @@ bool XhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
   kernel::ScopedMutex lock_guard(lock_);
   if (transferred) *transferred = 0;
   const uint32_t length = static_cast<uint32_t>(data.size());
-  if (port >= ports_ || !devices_[port].present || data.size() > 0x10000) return false;
+  if (!handle_valid(port) || !devices_[port].present || data.size() > 0x10000) return false;
   const uint64_t address = reinterpret_cast<uint64_t>(data.data());
   if (length && ((address & ~0xFFFFull) != ((address + length - 1) & ~0xFFFFull) || !dma_reachable(data.data())))
     return false;
@@ -911,7 +1000,7 @@ bool XhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
     bool arrived = false;
     for (uint32_t waited = 0; waited < 5000 && !arrived; waited += 100) {
       arrived = wait_event(kTrbTransferEvent, trb, &event, 100);
-      if (!arrived && !(read32(port_register(port)) & kPortConnected)) return false;
+      if (!arrived && (!d.present || !(read32(port_register(d.root_port)) & kPortConnected))) return false;
     }
     if (!arrived) return false;
     const uint32_t code = completion_code(event.status);
@@ -924,7 +1013,7 @@ bool XhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
 
 bool XhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!handle_valid(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   for (BulkEndpoint& e : d.bulk) {
     if (!e.active || e.address != endpoint_address) continue;
@@ -942,7 +1031,7 @@ bool XhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address
 // -------------------------------------------------------- isochronous endpoints
 
 XhciController::IsoEndpoint* XhciController::find_iso(uint32_t port, uint8_t endpoint_address) {
-  if (port >= ports_ || !devices_[port].present) return nullptr;
+  if (!handle_valid(port) || !devices_[port].present) return nullptr;
   for (UniquePointer<IsoEndpoint>& e : devices_[port].iso)
     if (e && e->address == endpoint_address) return e.get();
   return nullptr;
@@ -995,7 +1084,7 @@ void XhciController::handle_iso_event(IsoEndpoint& e, const Trb& event) {
 
 bool XhciController::start_iso_endpoint(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, uint8_t interval) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || max_packet == 0 || max_packet > 1024 || interval == 0 || interval > 16) return false;
+  if (!handle_valid(port) || !devices_[port].present || max_packet == 0 || max_packet > 1024 || interval == 0 || interval > 16) return false;
   Device& d = devices_[port];
   if (IsoEndpoint* running = find_iso(port, endpoint_address)) return running->max_packet == max_packet;   // already running as asked
   UniquePointer<IsoEndpoint>* free_slot = nullptr;

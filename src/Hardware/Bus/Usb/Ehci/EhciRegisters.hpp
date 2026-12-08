@@ -39,7 +39,9 @@ constexpr uint32_t kOpCtrlDsSegment = 0x10, kOpPeriodicListBase = 0x14, kOpAsync
 constexpr uint32_t kOpConfigFlag = 0x40, kOpPortSc = 0x44;
 
 constexpr uint32_t kCmdRun = 1u << 0, kCmdReset = 1u << 1, kCmdPeriodicEnable = 1u << 4, kCmdAsyncEnable = 1u << 5;
+constexpr uint32_t kCmdAsyncAdvance = 1u << 6;   // interrupt on async advance doorbell
 constexpr uint32_t kCmdInterruptThreshold8 = 8u << 16;
+constexpr uint32_t kStsAsyncAdvance = 1u << 5;
 constexpr uint32_t kStsHalted = 1u << 12, kStsPeriodicActive = 1u << 14, kStsAsyncActive = 1u << 15;
 
 // PORTSC bits.
@@ -80,7 +82,12 @@ struct alignas(32) Qtd : QtdFields {
 static_assert(sizeof(Qtd) == 64);
 
 constexpr uint32_t kEndpointHeadOfList = 1u << 15, kEndpointDataToggleFromTd = 1u << 14;
-constexpr uint32_t kEndpointSpeedHigh = 2u << 12;
+constexpr uint32_t kEndpointSpeedFull = 0u << 12, kEndpointSpeedLow = 1u << 12, kEndpointSpeedHigh = 2u << 12;
+constexpr uint32_t kEndpointControlNotHigh = 1u << 27;   // C: a full- or low-speed control endpoint (split transactions)
+// Queue head capabilities: the translator's hub address 22:16 and port 29:23; split masks for a periodic full- or low-speed endpoint:
+// start-split in micro-frame 0, complete-splits in micro-frames 2, 3 and 4 (EHCI 4.12.2).
+constexpr uint32_t kCapHubAddressShift = 16, kCapHubPortShift = 23;
+constexpr uint32_t kCapStartSplitMask = 0x01, kCapCompleteSplitMask = 0x1Cu << 8;
 
 // Queue head: one per endpoint. The overlay holds the qTD being worked on.
 struct alignas(32) Qh {

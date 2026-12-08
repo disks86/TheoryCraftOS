@@ -128,9 +128,6 @@ headsets out of the layout, including when they are hot-plugged.
   be sideways until the renderer can rotate.
 - **Deck audio** (AMD ACP with the NAU8821 codec and the CS35L41 amplifiers) is not driven.
 - **Classic Bluetooth HID SET_REPORT** (feature-report writes over HIDP) is not implemented. No Valve controller needs it.
-- **External USB hubs.** The USB host controllers here address devices on root ports only. The Valve Index connects through a USB hub
-  inside the headset, so its parts (the Lighthouse receiver, the Watchman dongles, the camera and the audio device) are reached only
-  once hub support exists. A Watchman dongle or a controller plugged straight into a root port works.
 - **Wired VR devices.** The Vive wand on its cable (`28DE:2012`) and the wired trackers (`28DE:2022`, and `28DE:2300` when it is a
   tracker) send their buttons in a report that no source read documents. Monado declares its layout but never uses it. They are
   listed in the parts catalogue but not driven.
