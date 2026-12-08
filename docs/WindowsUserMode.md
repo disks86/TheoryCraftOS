@@ -891,11 +891,14 @@ SSL Protocol providers are written there on first use, and a change raises the r
 `STATUS_NOT_SUPPORTED`, and `OpenAlgorithmProvider` with an implementation other than `MS_PRIMITIVE_PROVIDER` answers `STATUS_NOT_FOUND` (this bcrypt is the only provider).
 the other named curves in the generic ECDH and ECDSA providers (`brainpoolP160r1` to `brainpoolP512t1`, `nistP192`/`secP192r1`/`x962P192v1`,
 `nistP224`/`secP224r1`, `secP192k1`, `secP256k1`, `x962P192v2`/`v3`, `x962P239v1` to `v3`, and `x962P256v1` for P-256; the generic ECC blobs;
-`BCRYPT_ECC_CURVE_NAME_LIST`).
-Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): the named curves whose order is longer than their field (`secP160r1`, `secP160r2`,
-`secP224k1`), the WTLS, NUMS and WAPI curves and explicit curves (`BCRYPT_ECC_PARAMETERS`), AES-CCM with chained calls, the provider-side interface tables
-(`GetCipherInterface`, `GetHashInterface` and the other `Get*Interface` exports, which hand out a provider DLL's function tables) and `BCryptSetAuditingInterface` (LSA auditing)
-(`src/Windows/stubs/bcrypt.inc`). Tests: `SyscallTest` (known answers
+`BCRYPT_ECC_CURVE_NAME_LIST`), AES-CCM in chained calls (`BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG`: the CTR keystream as the data comes, the CBC-MAC at the last
+call, when B0's length is known; the key keeps the AAD and the chain's plaintext until then), and the provider interface (`GetCipherInterface`, `GetHashInterface`
+(version 2, with the multi-hash functions), `GetAsymmetricEncryptionInterface`, `GetSecretAgreementInterface`, `GetSignatureInterface`, `GetRngInterface`: the tables of
+the CNG provider kit's `bcrypt_provider.h`, holding this DLL's own functions; an algorithm of another class answers `STATUS_NOT_SUPPORTED`). `BCryptEnumAlgorithms` gives
+each algorithm's interface class (DSA and ECDSA signature, the KDFs key derivation).
+Not done (they answer `STATUS_NOT_SUPPORTED`): the named curves whose order is longer than their field (`secP160r1`, `secP160r2`,
+`secP224k1`), the WTLS, NUMS and WAPI curves and explicit curves (`BCRYPT_ECC_PARAMETERS`), and `BCryptSetAuditingInterface` (LSA's registration of its auditing
+callbacks: undocumented in every SDK and the provider kit, and there is no LSA audit log here). Tests: `SyscallTest` (known answers
 of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c` (the DLL itself, run on the emulator with `tests/emulated_windows.sh tests/windows/bcrypttest.c`).
 
 ## ncrypt.dll
@@ -903,23 +906,32 @@ of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c`
 `src/Windows/ncrypt/ncrypt.c` is the Microsoft Software Key Storage Provider (`MS_KEY_STORAGE_PROVIDER`, the only provider; `NULL` names it too). Chrome's elevation service
 needs it for app-bound encryption: it opens a machine key by name, makes an AES key when there is none (`NTE_BAD_KEYSET`), and encrypts and decrypts with no padding
 information (AES-CBC with a zero IV). Handles are entries of a list under an SRW lock (providers counted by their keys, keys, secrets); the cryptography is bcrypt.dll's.
-Keys: RSA (512 to 16384 bits, default 1024), ECDSA and ECDH P-256 / P-384, AES (128, 192, 256, default 256), DES (64), 3DES (192), 3DES_112 (128), DESX (192; generated DES
+Keys: RSA (512 to 16384 bits, default 1024), ECDSA and ECDH P-256 / P-384 / P-521, the generic ECDSA and ECDH on any of bcrypt's curves (`NCRYPT_ECC_CURVE_NAME_PROPERTY`
+before finalizing, or a length of 256, 384 or 521 for the NIST curve; ECDH on `curve25519` too; a generic ECC blob names its curve in `NCRYPTBUFFER_ECC_CURVE_NAME`),
+DSA (512 to 1024 bits in steps of 64, 2048 and 3072, default 1024; the domain from `BCRYPT_DSA_PARAMETERS` set before finalizing, or a new one), DH (512 to 4096 bits,
+default 1024; `BCRYPT_DH_PARAMETERS`, or the well-known group of the length), the key derivation keys `SP800_108_CTR_HMAC`, `SP800_56A_CONCAT`, `PBKDF2` and `CAPI_KDF`
+(8 to 16384 bits, default 256; from a `CipherKeyBlob` or random; `KeyDerivation`; their secret is never exported), AES (128, 192, 256, default 256), DES (64), 3DES (192), 3DES_112 (128), DESX (192; generated DES
 keys, and DESX's DES key, have odd parity) and RC2 (16 to 128 bits in steps of 8, default 128; the effective key length is the key's length). A `CipherKeyBlob` holds the algorithm's name and then a `BCRYPT_KEY_DATA_BLOB` (the bare key is taken on import too). A key with a name is kept in a file of its own, named after
 the MD5 of the lower-case name, in `%APPDATA%\Microsoft\Crypto\Keys`, or `%ALLUSERSPROFILE%\Microsoft\Crypto\Keys` with `NCRYPT_MACHINE_KEY_FLAG`: "TCNK", a version, the
-algorithm, length, export policy, key usage and flags, the name, and the private key protected by DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE` for machine keys),
+algorithm, length, export policy, key usage and flags, the name, a generic curve key's curve name (version 2; version 1 files are still read), and the private key protected by DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE` for machine keys),
 written to a `.new` file and moved into place. Done: `OpenStorageProvider`, `Create`/`Open`/`Finalize`/`Delete`/`Import`/`ExportKey` (bcrypt's blob types, `CipherKeyBlob`, the
-legacy RSA blobs, `NCRYPTBUFFER_PKCS_KEY_NAME`, `NCRYPT_DO_NOT_FINALIZE_FLAG`; the export policy enforced and only narrowed once a key is finalized), `Get`/`SetProperty`
+legacy RSA, DSA and DH blobs, the DSA and DH blobs, `NCRYPTBUFFER_PKCS_KEY_NAME`, `NCRYPT_DO_NOT_FINALIZE_FLAG` (for ephemeral keys too: the export policy is set
+before finalizing), PKCS #8 (`src/Windows/ncrypt/pkcs8.inc`: RSA, EC on every named curve but curve25519, DSA; `PrivateKeyInfo` and RFC 5958's `OneAsymmetricKey`; with
+`NCRYPTBUFFER_PKCS_SECRET` an `EncryptedPrivateKeyInfo`, exported in the scheme of `NCRYPTBUFFER_PKCS_ALG_OID`/`NCRYPTBUFFER_PKCS_ALG_PARAM` and imported from any of:
+PKCS #12's six SHA-1 PBEs (RC4, RC2, two- and three-key triple DES), PBES1 (MD5 or SHA-1 with DES or RC2), PBES2 (PBKDF2 with HMAC-SHA-1/224/256/384/512 and
+AES-CBC, DES-EDE3-CBC, DES-CBC or RC2-CBC)); the export policy enforced and only narrowed once a key is finalized), `Get`/`SetProperty`
 (name, unique name, algorithm and group, length(s), block length, chaining mode, auth tag lengths, signature and public key length, export policy, key usage, key
 type, UI policy, curve name, certificate, use context, window handle, last modified, version, security descriptor and its support, provider handle, implementation type,
 maximum name length), `Encrypt`/`Decrypt` (RSA; AES with `NCRYPT_CIPHER_PADDING_INFO` or none), `SignHash`/`VerifySignature`,
-`SecretAgreement`/`DeriveKey`, `EnumAlgorithms`/`EnumKeys`/`EnumStorageProviders`, `IsAlgSupported`, `IsKeyHandle`, `NotifyChangeKey`, `FreeBuffer`/`FreeObject`.
-Not done (`NTE_NOT_SUPPORTED`): DSA and DH keys, PKCS #8 and wrapped blobs, per-key security descriptors (a key's file has
-the folder's), the UI protection policy's dialogs (`NCRYPT_UI_PROTECT_KEY_FLAG`), `KeyDerivation`, `CreateClaim`/`VerifyClaim`, `TranslateHandle` (CAPI keys). Tests:
+`SecretAgreement`/`DeriveKey` (ECDH, DH), `KeyDerivation`, `EnumAlgorithms`/`EnumKeys`/`EnumStorageProviders`, `IsAlgSupported`, `IsKeyHandle`, `NotifyChangeKey`, `FreeBuffer`/`FreeObject`.
+Not done (`NTE_NOT_SUPPORTED`): wrapped blobs (an import or export key), PKCS #8 of DH and curve25519 keys, explicit curves and multi-prime RSA keys in PKCS #8,
+per-key security descriptors (a key's file has the folder's), the UI protection policy's dialogs (`NCRYPT_UI_PROTECT_KEY_FLAG`), `CreateClaim`/`VerifyClaim`, `TranslateHandle` (CAPI keys). Tests:
 `CryptoTest` (the kernel's RSA against OpenSSL, triple DES against SP 800-67, RC2 against all of RFC 2268's vectors, DESX against OpenSSL), `SyscallTest`
 (operation 9 against OpenSSL in every mode and key size, DESX and RC2 included), Wine's `ncrypt`
-(all but `NCryptIsAlgSupported(DSA)`) and `bcrypt` (the RSA, DES and 3DES tests pass), and `tests/wow64_qemu.sh ncrypt32 ncrypt64` (`tests/windows/ncrypt32.c`: Chrome's
+and `bcrypt` (both in full), and `tests/wow64_qemu.sh ncrypt32 ncrypt64` (`tests/windows/ncrypt32.c`: Chrome's
 flow with the key reopened by a second process, AES against FIPS-197 and bcrypt, 3DES against SP 800-67, the DES family's, DESX's and RC2's bcrypt handles against OpenSSL and RFC 2268, RC2 and DESX keys in ncrypt, RSA, ECDSA,
-ECDH, the enumerations).
+ECDH, DSA and DH keys, the generic curve keys (persisted, and a generic public blob), the KDF keys against RFC 6070, PKCS #8 against OpenSSL's blobs in every scheme
+(and two encrypted exports computed apart), chained AES-CCM against one call, the provider interface tables, the enumerations).
 
 ## cabinet.dll
 

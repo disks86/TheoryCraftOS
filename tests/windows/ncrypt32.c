@@ -546,6 +546,59 @@ static void macs_and_aead(void) {
   check(BCryptGenerateSymmetricKey(BCRYPT_AES_CCM_ALG_HANDLE, &k, NULL, 0, key, 24, 0) == 0 && BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == 0 &&
         hex_is(out, 37, "0b4f7968de491cd91f1dd4423ec26ab848ed9691d1330d6cb6b5e99541b3f526a319328758") && hex_is(tag, 8, "769e252c64990a46"),
         "BCRYPT_AES_CCM_ALG_HANDLE, AES-192, a 12-byte nonce and an 8-byte tag: OpenSSL's");
+  /* the same message in chained calls (16 + 16 + 5 bytes, then 32 + 5, then everything in the last call), and back the same way */
+  static const ULONG splits[3][3] = {{16, 16, 5}, {32, 5, 0}, {37, 0, 0}};
+  for (int n = 0; n < 3; ++n) {
+    BYTE chained[64], mac[16], context[16], tag2[16];
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 12; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag2; info.cbTag = 8;
+    info.pbMacContext = mac; info.cbMacContext = sizeof mac;
+    ULONG at = 0, parts = splits[n][2] ? 3 : splits[n][1] ? 2 : 1;
+    int ok = 1;
+    for (ULONG part = 0; part < parts; ++part) {
+      if (part + 1 < parts) info.dwFlags |= BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG; else info.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+      ok &= BCryptEncrypt(k, pt + at, splits[n][part], &info, NULL, 0, chained + at, splits[n][part], &size, 0) == 0 && size == splits[n][part];
+      at += splits[n][part];
+    }
+    char line[120];
+    snprintf(line, sizeof line, "AES-CCM chained (%lu parts): the same ciphertext and tag as in one call", (unsigned long)parts);
+    check(ok && hex_is(chained, 37, "0b4f7968de491cd91f1dd4423ec26ab848ed9691d1330d6cb6b5e99541b3f526a319328758") && hex_is(tag2, 8, "769e252c64990a46") && (parts == 1 || (info.cbData == 37 &&
+              info.cbAAD == 20)) && !(info.dwFlags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG),
+          line);
+    info.dwFlags = 0;
+    info.pbMacContext = context;
+    at = 0;
+    ok = 1;
+    memset(back, 0, sizeof back);
+    for (ULONG part = 0; part < parts; ++part) {
+      if (part + 1 < parts) info.dwFlags |= BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG; else info.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+      ok &= BCryptDecrypt(k, chained + at, splits[n][part], &info, NULL, 0, back + at, splits[n][part], &size, 0) == 0;
+      at += splits[n][part];
+    }
+    check(ok && memcmp(back, pt, 37) == 0, "and decrypted in the same parts");
+  }
+  {
+    BYTE chained[64], mac[16], tag2[16];
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 13; info.pbTag = tag2; info.cbTag = 16; info.pbMacContext = mac; info.cbMacContext = sizeof mac;
+    info.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    check(BCryptEncrypt(k, pt, 10, &info, NULL, 0, chained, sizeof chained, &size, 0) == STATUS_INVALID_BUFFER_SIZE, "AES-CCM chained: a part that is not whole blocks");
+    check(BCryptEncrypt(k, pt, 32, &info, NULL, 0, chained, sizeof chained, &size, 0) == 0, "AES-CCM chained without AAD: the first part");
+    info.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    check(BCryptEncrypt(k, pt + 32, 5, &info, NULL, 0, chained + 32, 5, &size, 0) == 0, "and the last");
+    BYTE single[64], tag3[16];
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 13; info.pbTag = tag3; info.cbTag = 16;
+    check(BCryptEncrypt(k, pt, 37, &info, NULL, 0, single, sizeof single, &size, 0) == 0 && memcmp(single, chained, 37) == 0 && memcmp(tag2, tag3, 16) == 0,
+          "the same as one call");
+    tag2[0] ^= 1;
+    BCRYPT_INIT_AUTH_MODE_INFO(info);
+    info.pbNonce = nonce; info.cbNonce = 13; info.pbTag = tag2; info.cbTag = 16; info.pbMacContext = mac; info.cbMacContext = sizeof mac;
+    info.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    BCryptDecrypt(k, chained, 32, &info, NULL, 0, back, sizeof back, &size, 0);
+    info.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+    check(BCryptDecrypt(k, chained + 32, 5, &info, NULL, 0, back + 32, 5, &size, 0) == STATUS_AUTH_TAG_MISMATCH, "AES-CCM chained: a changed tag: STATUS_AUTH_TAG_MISMATCH");
+  }
   BCryptDestroyKey(k);
 }
 
@@ -1694,6 +1747,481 @@ static void configuration(void) {
   check_status(BCryptCreateMultiHash(BCRYPT_SHA256_ALG_HANDLE, &multi, 2, NULL, 0, NULL, 0, 0), STATUS_INVALID_PARAMETER, "without BCRYPT_MULTI_FLAG: INVALID_PARAMETER");
 }
 
+/* ------------------------------------------------------------------------------------------------------------------------- DSA, DH, curves, KDF keys, PKCS #8 */
+
+#include "ncrypt_pkcs8_vectors.h"
+#ifndef NCRYPTBUFFER_ECC_CURVE_NAME
+#define NCRYPTBUFFER_ECC_CURVE_NAME 60
+#endif
+#ifndef NCRYPT_ECC_CURVE_NAME_PROPERTY
+#define NCRYPT_ECC_CURVE_NAME_PROPERTY L"ECCCurveName"
+#endif
+#ifndef BCRYPT_ECDSA_ALGORITHM
+#define BCRYPT_ECDSA_ALGORITHM L"ECDSA"
+#endif
+#ifndef BCRYPT_ECDH_ALGORITHM
+#define BCRYPT_ECDH_ALGORITHM L"ECDH"
+#endif
+
+static int wide_property_is(NCRYPT_HANDLE h, const WCHAR *property, const WCHAR *want) {
+  WCHAR text[64];
+  DWORD size = 0;
+  return NCryptGetProperty(h, property, (PBYTE)text, sizeof text, &size, 0) == ERROR_SUCCESS && wcscmp(text, want) == 0;
+}
+static DWORD dword_property(NCRYPT_HANDLE h, const WCHAR *property) {
+  DWORD v = 0, size = 0;
+  return NCryptGetProperty(h, property, (PBYTE)&v, sizeof v, &size, 0) == ERROR_SUCCESS ? v : 0xFFFFFFFF;
+}
+
+/* A key signs a digest and verifies it; a changed digest does not verify. */
+static int signs(NCRYPT_KEY_HANDLE key, DWORD digest_size) {
+  BYTE digest[64], signature[512];
+  DWORD size = 0;
+  for (DWORD i = 0; i < digest_size; ++i) digest[i] = (BYTE)(i * 7 + 1);
+  if (NCryptSignHash(key, NULL, digest, digest_size, signature, sizeof signature, &size, 0) != ERROR_SUCCESS) return 0;
+  if (NCryptVerifySignature(key, NULL, digest, digest_size, signature, size, 0) != ERROR_SUCCESS) return 0;
+  digest[0] ^= 1;
+  return NCryptVerifySignature(key, NULL, digest, digest_size, signature, size, 0) == NTE_BAD_SIGNATURE;
+}
+
+/* The secret two keys agree on, as raw bytes. */
+static DWORD agree(NCRYPT_KEY_HANDLE a, NCRYPT_KEY_HANDLE b, BYTE *out, DWORD capacity) {
+  NCRYPT_SECRET_HANDLE secret = 0;
+  DWORD size = 0;
+  if (NCryptSecretAgreement(a, b, &secret, 0) != ERROR_SUCCESS) return 0;
+  if (NCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, out, capacity, &size, 0) != ERROR_SUCCESS) size = 0;
+  NCryptFreeObject(secret);
+  return size;
+}
+
+static NCRYPT_KEY_HANDLE new_key(NCRYPT_PROV_HANDLE provider, const WCHAR *algorithm, const WCHAR *curve, DWORD length) {
+  NCRYPT_KEY_HANDLE key = 0;
+  if (NCryptCreatePersistedKey(provider, &key, algorithm, NULL, 0, 0) != ERROR_SUCCESS) return 0;
+  if (curve && NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE)curve, (DWORD)(wcslen(curve) + 1) * 2, 0) != ERROR_SUCCESS) { NCryptFreeObject(key); return 0; }
+  if (length && NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&length, sizeof length, 0) != ERROR_SUCCESS) { NCryptFreeObject(key); return 0; }
+  if (NCryptFinalizeKey(key, 0) != ERROR_SUCCESS) { NCryptFreeObject(key); return 0; }
+  return key;
+}
+
+static void dsa_dh_keys(NCRYPT_PROV_HANDLE provider) {
+  check_status(NCryptIsAlgSupported(provider, BCRYPT_DSA_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(DSA)");
+  check_status(NCryptIsAlgSupported(provider, BCRYPT_DH_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(DH)");
+  check_status(NCryptIsAlgSupported(provider, BCRYPT_ECDSA_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(ECDSA)");
+  check_status(NCryptIsAlgSupported(provider, BCRYPT_PBKDF2_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(PBKDF2)");
+  /* DSA: a new 1024-bit key and domain, a second key in the same domain */
+  NCRYPT_KEY_HANDLE dsa = new_key(provider, BCRYPT_DSA_ALGORITHM, NULL, 0);
+  check(dsa != 0, "DSA: a new key (1024 bits by default)");
+  if (dsa) {
+    check(dword_property(dsa, NCRYPT_LENGTH_PROPERTY) == 1024 && dword_property(dsa, BCRYPT_SIGNATURE_LENGTH) == 40, "DSA: 1024 bits, 40-byte signatures");
+    check(wide_property_is(dsa, NCRYPT_ALGORITHM_GROUP_PROPERTY, L"DSA"), "DSA: the algorithm group");
+    check(signs(dsa, 20), "DSA: signs and verifies a SHA-1 digest");
+    BYTE params[1024], params2[1024];
+    DWORD size = 0, size2 = 0;
+    check_status(NCryptGetProperty(dsa, BCRYPT_DSA_PARAMETERS, params, sizeof params, &size, 0), ERROR_SUCCESS, "DSA: the key's BCRYPT_DSA_PARAMETERS");
+    NCRYPT_KEY_HANDLE second = 0;
+    if (NCryptCreatePersistedKey(provider, &second, BCRYPT_DSA_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+      check_status(NCryptSetProperty(second, BCRYPT_DSA_PARAMETERS, params, size, 0), ERROR_SUCCESS, "DSA: the domain set on a second key");
+      check_status(NCryptFinalizeKey(second, 0), ERROR_SUCCESS, "DSA: the second key finalized in it");
+      check(NCryptGetProperty(second, BCRYPT_DSA_PARAMETERS, params2, sizeof params2, &size2, 0) == ERROR_SUCCESS && size2 == size && memcmp(params, params2, size) == 0,
+            "DSA: both keys have the same domain");
+      check_status(NCryptSetProperty(second, BCRYPT_DSA_PARAMETERS, params, size, 0), NTE_BAD_KEY_STATE, "DSA: no new domain once finalized");
+      BYTE blob[1024];
+      DWORD blob_size = 0;
+      check_status(NCryptExportKey(second, 0, BCRYPT_DSA_PUBLIC_BLOB, NULL, blob, sizeof blob, &blob_size, 0), ERROR_SUCCESS, "DSA: the public blob");
+      check_status(NCryptExportKey(second, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, blob, sizeof blob, &blob_size, 0), NTE_INVALID_PARAMETER, "DSA: no ECC blob of it");
+      NCryptFreeObject(second);
+    }
+    NCryptFreeObject(dsa);
+  }
+  DWORD bad = 1536;
+  NCRYPT_KEY_HANDLE k = 0;
+  if (NCryptCreatePersistedKey(provider, &k, BCRYPT_DSA_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+    check_status(NCryptSetProperty(k, NCRYPT_LENGTH_PROPERTY, (PBYTE)&bad, sizeof bad, 0), NTE_INVALID_PARAMETER, "DSA: no 1536-bit keys");
+    NCryptFreeObject(k);
+  }
+  /* DH: two keys of one group agree on a secret */
+  NCRYPT_KEY_HANDLE a = new_key(provider, BCRYPT_DH_ALGORITHM, NULL, 0), b = 0;
+  check(a != 0, "DH: a new key (1024 bits)");
+  if (a) {
+    BYTE params[1100];
+    DWORD size = 0;
+    check_status(NCryptGetProperty(a, BCRYPT_DH_PARAMETERS, params, sizeof params, &size, 0), ERROR_SUCCESS, "DH: the key's BCRYPT_DH_PARAMETERS");
+    if (NCryptCreatePersistedKey(provider, &b, BCRYPT_DH_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+      check_status(NCryptSetProperty(b, BCRYPT_DH_PARAMETERS, params, size, 0), ERROR_SUCCESS, "DH: the group set on a second key");
+      check_status(NCryptFinalizeKey(b, 0), ERROR_SUCCESS, "DH: the second key finalized");
+      BYTE ab[512], ba[512];
+      const DWORD n1 = agree(a, b, ab, sizeof ab), n2 = agree(b, a, ba, sizeof ba);
+      check(n1 == 128 && n2 == 128 && memcmp(ab, ba, n1) == 0, "DH: both sides agree on the same 128-byte secret");
+      check_status(NCryptSignHash(a, NULL, ab, 20, ba, sizeof ba, &size, 0), NTE_NOT_SUPPORTED, "DH: does not sign");
+      NCryptFreeObject(b);
+    }
+    NCryptFreeObject(a);
+  }
+}
+
+static void curve_keys(NCRYPT_PROV_HANDLE provider) {
+  /* the generic ECDSA on a named curve */
+  NCRYPT_KEY_HANDLE key = new_key(provider, BCRYPT_ECDSA_ALGORITHM, L"brainpoolP384r1", 0);
+  check(key != 0, "ECDSA on brainpoolP384r1: a new key");
+  if (key) {
+    check(wide_property_is(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, L"brainpoolP384r1") && dword_property(key, NCRYPT_LENGTH_PROPERTY) == 384 &&
+              dword_property(key, BCRYPT_SIGNATURE_LENGTH) == 96,
+          "ECDSA on brainpoolP384r1: its curve, 384 bits, 96-byte signatures");
+    check(signs(key, 48), "ECDSA on brainpoolP384r1: signs and verifies");
+    /* its public blob comes back in with the curve named in the parameters, and verifies what the key signed */
+    BYTE blob[256], digest[32], signature[128];
+    DWORD size = 0, signature_size = 0;
+    memset(digest, 0x5a, sizeof digest);
+    NCryptSignHash(key, NULL, digest, sizeof digest, signature, sizeof signature, &signature_size, 0);
+    check_status(NCryptExportKey(key, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, blob, sizeof blob, &size, 0), ERROR_SUCCESS, "ECDSA on brainpoolP384r1: the public blob");
+    check(*(DWORD *)blob == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC, "the generic ECDSA magic");
+    NCryptBuffer curve = {sizeof L"brainpoolP384r1", NCRYPTBUFFER_ECC_CURVE_NAME, (void *)L"brainpoolP384r1"};
+    NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 1, &curve};
+    NCRYPT_KEY_HANDLE pub = 0;
+    check_status(NCryptImportKey(provider, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &pub, blob, size, 0), NTE_INVALID_PARAMETER, "a generic blob without its curve: NTE_INVALID_PARAMETER");
+    check_status(NCryptImportKey(provider, 0, BCRYPT_ECCPUBLIC_BLOB, &desc, &pub, blob, size, 0), ERROR_SUCCESS, "a generic blob with NCRYPTBUFFER_ECC_CURVE_NAME");
+    if (pub) {
+      check(NCryptVerifySignature(pub, NULL, digest, sizeof digest, signature, signature_size, 0) == ERROR_SUCCESS, "the imported public key verifies the signature");
+      check(wide_property_is(pub, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA") && wide_property_is(pub, NCRYPT_ECC_CURVE_NAME_PROPERTY, L"brainpoolP384r1"), "and is ECDSA on brainpoolP384r1");
+      NCryptFreeObject(pub);
+    }
+    NCryptFreeObject(key);
+  }
+  key = new_key(provider, BCRYPT_ECDSA_ALGORITHM, NULL, 384);
+  check(key && wide_property_is(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, L"nistP384") && signs(key, 48), "ECDSA with only a length of 384: nistP384");
+  if (key) NCryptFreeObject(key);
+  if (NCryptCreatePersistedKey(provider, &key, BCRYPT_ECDSA_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+    DWORD odd = 300;
+    check_status(NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (PBYTE)&odd, sizeof odd, 0), NTE_INVALID_PARAMETER, "ECDSA: a length that names no curve");
+    check_status(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE)L"noSuchCurve", sizeof L"noSuchCurve", 0), NTE_INVALID_PARAMETER, "ECDSA: a curve that is not there");
+    check_status(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE)L"curve25519", sizeof L"curve25519", 0), NTE_INVALID_PARAMETER, "ECDSA: not on curve25519");
+    NCryptFreeObject(key);
+  }
+  if (NCryptCreatePersistedKey(provider, &key, BCRYPT_ECDSA_P256_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+    check_status(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE)L"nistP384", sizeof L"nistP384", 0), NTE_NOT_SUPPORTED, "ECDSA_P256: its curve is fixed");
+    NCryptFreeObject(key);
+  }
+  /* a persisted key on secP256k1 keeps its curve */
+  static const WCHAR name[] = L"TheoryCraftOS " NAME L" curve key";
+  key = 0;
+  if (NCryptCreatePersistedKey(provider, &key, BCRYPT_ECDSA_ALGORITHM, name, 0, NCRYPT_OVERWRITE_KEY_FLAG) == ERROR_SUCCESS) {
+    check_status(NCryptSetProperty(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, (PBYTE)L"secP256k1", sizeof L"secP256k1", 0), ERROR_SUCCESS, "a named key on secP256k1");
+    check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "finalized (written)");
+    NCryptFreeObject(key);
+    key = 0;
+    check_status(NCryptOpenKey(provider, &key, name, 0, 0), ERROR_SUCCESS, "opened again");
+    if (key) {
+      check(wide_property_is(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, L"secP256k1") && wide_property_is(key, NCRYPT_ALGORITHM_PROPERTY, L"ECDSA") && signs(key, 32),
+            "it is ECDSA on secP256k1 and signs");
+      check_status(NCryptDeleteKey(key, 0), ERROR_SUCCESS, "deleted");
+    }
+  }
+  /* the generic ECDH on curve25519 and on brainpoolP256r1 */
+  static const WCHAR *const curves[2] = {L"curve25519", L"brainpoolP256r1"};
+  for (int i = 0; i < 2; ++i) {
+    NCRYPT_KEY_HANDLE a = new_key(provider, BCRYPT_ECDH_ALGORITHM, curves[i], 0), b = new_key(provider, BCRYPT_ECDH_ALGORITHM, curves[i], 0);
+    BYTE ab[64], ba[64];
+    const DWORD n1 = a && b ? agree(a, b, ab, sizeof ab) : 0, n2 = a && b ? agree(b, a, ba, sizeof ba) : 0;
+    char line[120];
+    snprintf(line, sizeof line, "ECDH on %ls: both sides agree", curves[i]);
+    check(n1 == 32 && n2 == 32 && memcmp(ab, ba, 32) == 0, line);
+    if (a) NCryptFreeObject(a);
+    if (b) NCryptFreeObject(b);
+  }
+}
+
+static void kdf_keys(NCRYPT_PROV_HANDLE provider) {
+  /* PBKDF2 key from a cipher key blob: RFC 6070's first vector */
+  BYTE blob[sizeof(NCRYPT_KEY_BLOB_HEADER) + sizeof L"PBKDF2" + 8];
+  NCRYPT_KEY_BLOB_HEADER hd = {sizeof hd, NCRYPT_CIPHER_KEY_BLOB_MAGIC, sizeof L"PBKDF2", 8};
+  memcpy(blob, &hd, sizeof hd);
+  memcpy(blob + sizeof hd, L"PBKDF2", sizeof L"PBKDF2");
+  memcpy(blob + sizeof hd + sizeof L"PBKDF2", "password", 8);
+  NCRYPT_KEY_HANDLE key = 0;
+  check_status(NCryptImportKey(provider, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, &key, blob, sizeof blob, 0), ERROR_SUCCESS, "PBKDF2: a key from a cipher key blob");
+  if (key) {
+    ULONGLONG iterations = 1;
+    NCryptBuffer buffers[3] = {{sizeof BCRYPT_SHA1_ALGORITHM, KDF_HASH_ALGORITHM, (void *)BCRYPT_SHA1_ALGORITHM}, {4, KDF_SALT, (void *)"salt"},
+                               {sizeof iterations, KDF_ITERATION_COUNT, &iterations}};
+    NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 3, buffers};
+    BYTE out[20];
+    DWORD size = 0;
+    check(NCryptKeyDerivation(key, &desc, out, sizeof out, &size, 0) == ERROR_SUCCESS && size == 20 && hex_is(out, 20, "0c60c80f961f0e71f3a9b524af6012062fe037a6"),
+          "NCryptKeyDerivation: PBKDF2-HMAC-SHA1 gives RFC 6070's answer");
+    check(wide_property_is(key, NCRYPT_ALGORITHM_GROUP_PROPERTY, L"KEY_DERIVATION") && dword_property(key, NCRYPT_LENGTH_PROPERTY) == 64, "PBKDF2: its group and length");
+    check_status(NCryptExportKey(key, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, blob, sizeof blob, &size, 0), NTE_NOT_SUPPORTED, "PBKDF2: its secret is not exported");
+    check_status(NCryptKeyDerivation(key, &desc, NULL, 0, &size, 0), NTE_INVALID_PARAMETER, "NCryptKeyDerivation with no output");
+    NCryptFreeObject(key);
+  }
+  /* a persisted SP800-108 key derives the same after being opened again */
+  static const WCHAR name[] = L"TheoryCraftOS " NAME L" kdf key";
+  NCryptBuffer label[2] = {{sizeof BCRYPT_SHA256_ALGORITHM, KDF_HASH_ALGORITHM, (void *)BCRYPT_SHA256_ALGORITHM}, {5, KDF_LABEL, (void *)"label"}};
+  NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 2, label};
+  BYTE first[40], again[40];
+  DWORD size = 0;
+  key = 0;
+  if (NCryptCreatePersistedKey(provider, &key, BCRYPT_SP800108_CTR_HMAC_ALGORITHM, name, 0, NCRYPT_OVERWRITE_KEY_FLAG) == ERROR_SUCCESS) {
+    check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "SP800_108_CTR_HMAC: a named key (256 random bits)");
+    check(NCryptKeyDerivation(key, &desc, first, sizeof first, &size, 0) == ERROR_SUCCESS && size == 40, "SP800_108_CTR_HMAC: 40 bytes derived");
+    NCryptFreeObject(key);
+    key = 0;
+    check_status(NCryptOpenKey(provider, &key, name, 0, 0), ERROR_SUCCESS, "SP800_108_CTR_HMAC: opened again");
+    if (key) {
+      check(NCryptKeyDerivation(key, &desc, again, sizeof again, &size, 0) == ERROR_SUCCESS && memcmp(first, again, 40) == 0, "and derives the same bytes");
+      NCryptDeleteKey(key, 0);
+    }
+  }
+  key = new_key(provider, BCRYPT_AES_ALGORITHM, NULL, 0);
+  if (key) {
+    check_status(NCryptKeyDerivation(key, &desc, first, sizeof first, &size, 0), NTE_NOT_SUPPORTED, "NCryptKeyDerivation of an AES key: NTE_NOT_SUPPORTED");
+    NCryptFreeObject(key);
+  }
+}
+
+/* A PKCS #8 blob imported (with its password if it has one), exportable; 0 if that fails. */
+static NCRYPT_KEY_HANDLE import_p8(NCRYPT_PROV_HANDLE provider, const BYTE *blob, DWORD size, const WCHAR *password, DWORD policy, SECURITY_STATUS *status) {
+  NCryptBuffer secret = {password ? (DWORD)(wcslen(password) + 1) * 2 : 0, NCRYPTBUFFER_PKCS_SECRET, (void *)password};
+  NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 1, &secret};
+  NCRYPT_KEY_HANDLE key = 0;
+  *status = NCryptImportKey(provider, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, password ? &desc : NULL, &key, (PBYTE)blob, size, NCRYPT_DO_NOT_FINALIZE_FLAG);
+  if (*status != ERROR_SUCCESS) return 0;
+  if ((*status = NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (PBYTE)&policy, sizeof policy, 0)) != ERROR_SUCCESS ||
+      (*status = NCryptFinalizeKey(key, 0)) != ERROR_SUCCESS) {
+    NCryptFreeObject(key);
+    return 0;
+  }
+  return key;
+}
+/* The key's plain PKCS #8 blob is `want`. */
+static int exports_as(NCRYPT_KEY_HANDLE key, const BYTE *want, DWORD want_size) {
+  BYTE out[1024];
+  DWORD size = 0;
+  return NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, out, sizeof out, &size, 0) == ERROR_SUCCESS && size == want_size && memcmp(out, want, size) == 0;
+}
+
+static void pkcs8(NCRYPT_PROV_HANDLE provider) {
+  static const struct {
+    const char *what;
+    const BYTE *blob;
+    DWORD size;
+    const WCHAR *algorithm, *curve;
+    DWORD bits;
+  } plain[] = {
+      {"RSA 1024", kP8_rsa, sizeof kP8_rsa, L"RSA", NULL, 1024},
+      {"P-256", kP8_p256, sizeof kP8_p256, L"ECDSA_P256", NULL, 256},
+      {"brainpoolP256r1", kP8_bp256, sizeof kP8_bp256, L"ECDSA", L"brainpoolP256r1", 256},
+      {"P-521", kP8_p521, sizeof kP8_p521, L"ECDSA_P521", NULL, 521},
+      {"DSA 1024/160", kP8_dsa1, sizeof kP8_dsa1, L"DSA", NULL, 1024},
+      {"DSA 2048/256", kP8_dsa2, sizeof kP8_dsa2, L"DSA", NULL, 2048},
+  };
+  const DWORD plaintext = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+  SECURITY_STATUS status;
+  char line[200];
+  for (size_t i = 0; i < sizeof plain / sizeof plain[0]; ++i) {
+    NCRYPT_KEY_HANDLE key = import_p8(provider, plain[i].blob, plain[i].size, NULL, plaintext, &status);
+    snprintf(line, sizeof line, "PKCS #8 %s: imported (0x%08lx)", plain[i].what, (unsigned long)status);
+    check(key != 0, line);
+    if (!key) continue;
+    snprintf(line, sizeof line, "PKCS #8 %s: %ls of %lu bits", plain[i].what, plain[i].algorithm, (unsigned long)plain[i].bits);
+    check(wide_property_is(key, NCRYPT_ALGORITHM_PROPERTY, plain[i].algorithm) && dword_property(key, NCRYPT_LENGTH_PROPERTY) == plain[i].bits &&
+              (!plain[i].curve || wide_property_is(key, NCRYPT_ECC_CURVE_NAME_PROPERTY, plain[i].curve)),
+          line);
+    snprintf(line, sizeof line, "PKCS #8 %s: exported again, the same bytes as OpenSSL's", plain[i].what);
+    check(exports_as(key, plain[i].blob, plain[i].size), line);
+    if (wcscmp(plain[i].algorithm, L"RSA") != 0) {
+      snprintf(line, sizeof line, "PKCS #8 %s: signs", plain[i].what);
+      check(signs(key, plain[i].blob == kP8_dsa1 ? 20 : 32), line);      /* (a FIPS 186-2 DSA key signs SHA-1 digests) */
+    }
+    NCryptFreeObject(key);
+  }
+  /* encrypted blobs: every scheme opened, the key the same as the plain one */
+  static const struct {
+    const char *what;
+    const BYTE *blob;
+    DWORD size;
+    const WCHAR *password;
+    const BYTE *plain;
+    DWORD plain_size;
+  } encrypted[] = {
+      {"PBES2 AES-256-CBC, HMAC-SHA-256 (a non-ASCII password)", kP8_pbes2_aes256_sha256, sizeof kP8_pbes2_aes256_sha256, L"pässwörd", kP8_p256, sizeof kP8_p256},
+      {"PKCS #12 3-key triple DES", kP8_p12_3des, sizeof kP8_p12_3des, L"test", kP8_rsa, sizeof kP8_rsa},
+      {"PKCS #12 2-key triple DES", kP8_p12_2des, sizeof kP8_p12_2des, L"test", kP8_rsa, sizeof kP8_rsa},
+      {"PKCS #12 40-bit RC2", kP8_p12_rc2_40, sizeof kP8_p12_rc2_40, L"test", kP8_bp256, sizeof kP8_bp256},
+      {"PKCS #12 128-bit RC2", kP8_p12_rc2_128, sizeof kP8_p12_rc2_128, L"test", kP8_bp256, sizeof kP8_bp256},
+      {"PKCS #12 128-bit RC4", kP8_p12_rc4_128, sizeof kP8_p12_rc4_128, L"test", kP8_dsa1, sizeof kP8_dsa1},
+      {"PKCS #12 40-bit RC4", kP8_p12_rc4_40, sizeof kP8_p12_rc4_40, L"test", kP8_dsa1, sizeof kP8_dsa1},
+      {"PBES1 MD5 and DES", kP8_pbes1_md5_des, sizeof kP8_pbes1_md5_des, L"secret", kP8_p521, sizeof kP8_p521},
+      {"PBES1 SHA-1 and RC2", kP8_pbes1_sha1_rc2, sizeof kP8_pbes1_sha1_rc2, L"secret", kP8_p521, sizeof kP8_p521},
+      {"PBES2 DES-EDE3-CBC, HMAC-SHA-1", kP8_pbes2_3des_sha1, sizeof kP8_pbes2_3des_sha1, L"secret", kP8_dsa2, sizeof kP8_dsa2},
+      {"PBES2 AES-128-CBC, HMAC-SHA-224", kP8_pbes2_aes128_sha224, sizeof kP8_pbes2_aes128_sha224, L"secret", kP8_dsa2, sizeof kP8_dsa2},
+      {"PBES2 AES-192-CBC, HMAC-SHA-512", kP8_pbes2_aes192_sha512, sizeof kP8_pbes2_aes192_sha512, L"secret", kP8_rsa, sizeof kP8_rsa},
+      {"PBES2 RC2-CBC, HMAC-SHA-384", kP8_pbes2_rc2_sha384, sizeof kP8_pbes2_rc2_sha384, L"secret", kP8_rsa, sizeof kP8_rsa},
+      {"PBES2 DES-CBC, HMAC-SHA-1", kP8_pbes2_des_sha1, sizeof kP8_pbes2_des_sha1, L"secret", kP8_rsa, sizeof kP8_rsa},
+  };
+  for (size_t i = 0; i < sizeof encrypted / sizeof encrypted[0]; ++i) {
+    NCRYPT_KEY_HANDLE key = import_p8(provider, encrypted[i].blob, encrypted[i].size, encrypted[i].password, plaintext, &status);
+    snprintf(line, sizeof line, "PKCS #8 %s: opened (0x%08lx) and the same key", encrypted[i].what, (unsigned long)status);
+    check(key && exports_as(key, encrypted[i].plain, encrypted[i].plain_size), line);
+    if (key) NCryptFreeObject(key);
+  }
+  NCRYPT_KEY_HANDLE key = import_p8(provider, kP8_pbes2_aes256_sha256, sizeof kP8_pbes2_aes256_sha256, L"wrong", plaintext, &status);
+  check_status(status, NTE_BAD_DATA, "PKCS #8: the wrong password: NTE_BAD_DATA");
+  key = import_p8(provider, kP8_pbes2_aes256_sha256, sizeof kP8_pbes2_aes256_sha256, NULL, plaintext, &status);
+  check_status(status, NTE_BAD_DATA, "PKCS #8: an encrypted blob without a password: NTE_BAD_DATA");
+  BYTE cut[sizeof kP8_p256];
+  memcpy(cut, kP8_p256, sizeof cut);
+  key = import_p8(provider, cut, sizeof cut - 1, NULL, plaintext, &status);
+  check_status(status, NTE_BAD_DATA, "PKCS #8: a blob cut short: NTE_BAD_DATA");
+  int flips_refused = 1;
+  for (DWORD at = 0; at < sizeof cut; ++at) {
+    /* a flipped bit in the structure is refused, or in the scalar gives another valid key; never a crash */
+    cut[at] ^= 0x10;
+    key = import_p8(provider, cut, sizeof cut, NULL, plaintext, &status);
+    if (key) NCryptFreeObject(key);
+    if (at < 36 && status == ERROR_SUCCESS) flips_refused = 0;
+    cut[at] ^= 0x10;
+  }
+  check(flips_refused, "PKCS #8: a flipped bit in the header or algorithm is refused");
+  /* encrypted export: deterministic with the parameters given, as computed apart (Python and OpenSSL) */
+  key = import_p8(provider, kP8_p256, sizeof kP8_p256, NULL, NCRYPT_ALLOW_EXPORT_FLAG, &status);
+  if (key) {
+    BYTE out[1024];
+    DWORD size = 0;
+    check_status(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, out, sizeof out, &size, 0), NTE_NOT_SUPPORTED,
+                 "PKCS #8: no plain export without NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG");
+    static const WCHAR password[] = L"pässwörd";
+    static char oid[] = "1.2.840.113549.1.5.13";
+    NCryptBuffer buffers[3] = {{sizeof password, NCRYPTBUFFER_PKCS_SECRET, (void *)password}, {sizeof oid, NCRYPTBUFFER_PKCS_ALG_OID, oid},
+                               {sizeof kPbes2Params, NCRYPTBUFFER_PKCS_ALG_PARAM, (void *)kPbes2Params}};
+    NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 3, buffers};
+    check(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, out, sizeof out, &size, 0) == ERROR_SUCCESS && size == sizeof kPbes2Out &&
+              memcmp(out, kPbes2Out, size) == 0,
+          "PKCS #8: exported with PBES2 (PBKDF2-HMAC-SHA-256, AES-256-CBC): the expected bytes");
+    desc.cBuffers = 1;
+    check_status(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, out, sizeof out, &size, 0), NTE_INVALID_PARAMETER, "PKCS #8: a password without a scheme");
+    NCryptFreeObject(key);
+  }
+  key = import_p8(provider, kP8_rsa, sizeof kP8_rsa, NULL, NCRYPT_ALLOW_EXPORT_FLAG, &status);
+  if (key) {
+    BYTE out[1024];
+    DWORD size = 0;
+    static char oid[] = "1.2.840.113549.1.12.1.3";
+    NCryptBuffer buffers[3] = {{sizeof L"test", NCRYPTBUFFER_PKCS_SECRET, (void *)L"test"}, {sizeof oid, NCRYPTBUFFER_PKCS_ALG_OID, oid},
+                               {sizeof kP12Params, NCRYPTBUFFER_PKCS_ALG_PARAM, (void *)kP12Params}};
+    NCryptBufferDesc desc = {NCRYPTBUFFER_VERSION, 3, buffers};
+    check(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, &desc, out, sizeof out, &size, 0) == ERROR_SUCCESS && size == sizeof kP12Out &&
+              memcmp(out, kP12Out, size) == 0,
+          "PKCS #8: exported with pbeWithSHAAnd3-KeyTripleDES-CBC: the expected bytes");
+    NCRYPT_KEY_HANDLE back = import_p8(provider, out, size, L"test", NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, &status);
+    check(back && exports_as(back, kP8_rsa, sizeof kP8_rsa), "and imported again, the same key");
+    if (back) NCryptFreeObject(back);
+    NCryptFreeObject(key);
+  }
+  /* DH keys have no PKCS #8 here */
+  key = new_key(provider, BCRYPT_DH_ALGORITHM, NULL, 0);
+  if (key) {
+    DWORD policy = NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, size = 0;
+    BYTE out[16];
+    NCryptFreeObject(key);
+    key = 0;
+    if (NCryptCreatePersistedKey(provider, &key, BCRYPT_DH_ALGORITHM, NULL, 0, 0) == ERROR_SUCCESS) {
+      NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (PBYTE)&policy, sizeof policy, 0);
+      NCryptFinalizeKey(key, 0);
+      check_status(NCryptExportKey(key, 0, NCRYPT_PKCS8_PRIVATE_KEY_BLOB, NULL, out, sizeof out, &size, 0), NTE_NOT_SUPPORTED, "PKCS #8 of a DH key: NTE_NOT_SUPPORTED");
+      NCryptFreeObject(key);
+    }
+  }
+}
+
+/* bcrypt.dll's provider interface: the function tables of the primitive provider, used the way the CNG router uses a provider's */
+typedef NTSTATUS(WINAPI *OpenFn)(BCRYPT_ALG_HANDLE *, LPCWSTR, ULONG);
+typedef NTSTATUS(WINAPI *GenKeyFn)(BCRYPT_ALG_HANDLE, BCRYPT_KEY_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS(WINAPI *CryptFn)(BCRYPT_KEY_HANDLE, PUCHAR, ULONG, VOID *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+typedef NTSTATUS(WINAPI *CloseFn)(BCRYPT_ALG_HANDLE, ULONG);
+typedef NTSTATUS(WINAPI *DestroyFn)(BCRYPT_KEY_HANDLE);
+typedef NTSTATUS(WINAPI *CreateHashFn)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS(WINAPI *HashDataFn)(BCRYPT_HASH_HANDLE, PUCHAR, ULONG, ULONG);
+typedef NTSTATUS(WINAPI *GenRandomFn)(BCRYPT_ALG_HANDLE, PUCHAR, ULONG, ULONG);
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property; CloseFn close; GenKeyFn generate_key; CryptFn encrypt, decrypt;
+                 void *import_key, *export_key, *duplicate_key; DestroyFn destroy_key; } CipherTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property; CloseFn close; CreateHashFn create_hash; HashDataFn hash_data,
+                 finish_hash; void *duplicate_hash; DestroyFn destroy_hash; void *create_multi_hash, *process_multi_operations; } HashTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property; CloseFn close; GenRandomFn gen_random; } RngTable;
+typedef NTSTATUS(WINAPI *GetInterfaceFn)(LPCWSTR, LPCWSTR, void **, ULONG);
+typedef NTSTATUS(WINAPI *GetRngInterfaceFn)(LPCWSTR, void **, ULONG);
+
+static void provider_interfaces(void) {
+  HMODULE bcrypt = GetModuleHandleA("bcrypt.dll");
+  GetInterfaceFn get_cipher = (GetInterfaceFn)(void *)GetProcAddress(bcrypt, "GetCipherInterface"), get_hash = (GetInterfaceFn)(void *)GetProcAddress(bcrypt, "GetHashInterface"),
+                 get_signature = (GetInterfaceFn)(void *)GetProcAddress(bcrypt, "GetSignatureInterface"),
+                 get_secret = (GetInterfaceFn)(void *)GetProcAddress(bcrypt, "GetSecretAgreementInterface"),
+                 get_asymmetric = (GetInterfaceFn)(void *)GetProcAddress(bcrypt, "GetAsymmetricEncryptionInterface");
+  GetRngInterfaceFn get_rng = (GetRngInterfaceFn)(void *)GetProcAddress(bcrypt, "GetRngInterface");
+  check(get_cipher && get_hash && get_signature && get_secret && get_asymmetric && get_rng, "bcrypt.dll exports the Get*Interface functions");
+  if (!get_cipher || !get_hash || !get_signature || !get_secret || !get_asymmetric || !get_rng) return;
+  CipherTable *cipher = NULL;
+  check_status(get_cipher(MS_PRIMITIVE_PROVIDER, L"AES", (void **)&cipher, 0), 0, "GetCipherInterface(AES)");
+  if (cipher) {
+    /* FIPS-197 C.1 through the table */
+    static const BYTE key[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    BYTE block[16] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff}, out[16];
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_KEY_HANDLE k = NULL;
+    ULONG size = 0;
+    check(cipher->version.MajorVersion == 1 && cipher->open(&alg, L"AES", 0) == 0 &&
+              BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == 0 &&
+              cipher->generate_key(alg, &k, NULL, 0, (PUCHAR)key, 16, 0) == 0 && cipher->encrypt(k, block, 16, NULL, NULL, 0, out, 16, &size, 0) == 0 &&
+              hex_is(out, 16, "69c4e0d86a7b0430d8cdb78070b4c55a"),
+          "the cipher table: AES gives FIPS-197's answer");
+    if (k) cipher->destroy_key(k);
+    if (alg) cipher->close(alg, 0);
+  }
+  HashTable *hash = NULL;
+  check_status(get_hash(NULL, L"SHA256", (void **)&hash, 0), 0, "GetHashInterface(SHA256), no provider named");
+  if (hash) {
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BCRYPT_HASH_HANDLE h = NULL;
+    BYTE digest[32];
+    check(hash->version.MajorVersion == 2 && hash->open(&alg, L"SHA256", 0) == 0 && hash->create_hash(alg, &h, NULL, 0, NULL, 0, 0) == 0 &&
+              hash->hash_data(h, (PUCHAR)"abc", 3, 0) == 0 && hash->finish_hash(h, digest, 32, 0) == 0 &&
+              hex_is(digest, 32, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+          "the hash table (version 2): SHA-256 of \"abc\"");
+    if (h) hash->destroy_hash(h);
+    if (alg) hash->close(alg, 0);
+  }
+  RngTable *rng = NULL;
+  check_status(get_rng(MS_PRIMITIVE_PROVIDER, (void **)&rng, 0), 0, "GetRngInterface");
+  if (rng) {
+    BCRYPT_ALG_HANDLE alg = NULL;
+    BYTE random[32] = {0}, zero[32] = {0};
+    check(rng->open(&alg, L"RNG", 0) == 0 && rng->gen_random(alg, random, 32, 0) == 0 && memcmp(random, zero, 32) != 0, "the rng table makes random bytes");
+    if (alg) rng->close(alg, 0);
+  }
+  void *table = NULL;
+  check_status(get_signature(NULL, L"ECDSA_P256", &table, 0), 0, "GetSignatureInterface(ECDSA_P256)");
+  check_status(get_signature(NULL, L"RSA_SIGN", &table, 0), 0, "GetSignatureInterface(RSA_SIGN)");
+  check_status(get_secret(NULL, L"DH", &table, 0), 0, "GetSecretAgreementInterface(DH)");
+  check_status(get_asymmetric(NULL, L"RSA", &table, 0), 0, "GetAsymmetricEncryptionInterface(RSA)");
+  check_status(get_signature(NULL, L"AES", &table, 0), STATUS_NOT_SUPPORTED, "GetSignatureInterface(AES): not that interface's");
+  check_status(get_cipher(NULL, L"NoSuchAlgorithm", &table, 0), (SECURITY_STATUS)0xC0000225, "GetCipherInterface of no algorithm: STATUS_NOT_FOUND");
+  check_status(get_cipher(L"Some Other Provider", L"AES", &table, 0), (SECURITY_STATUS)0xC0000225, "another provider: STATUS_NOT_FOUND");
+  check_status(get_cipher(NULL, L"AES", NULL, 0), STATUS_INVALID_PARAMETER, "no table pointer: STATUS_INVALID_PARAMETER");
+  /* BCryptEnumAlgorithms reports each algorithm's interface class */
+  ULONG count = 0;
+  BCRYPT_ALGORITHM_IDENTIFIER *list = NULL;
+  int classes = 0;
+  if (BCryptEnumAlgorithms(0, &count, &list, 0) == 0) {
+    for (ULONG i = 0; i < count; ++i) {
+      classes += wcscmp(list[i].pszName, L"DSA") == 0 && list[i].dwClass == BCRYPT_SIGNATURE_INTERFACE;
+      classes += wcscmp(list[i].pszName, L"ECDSA_P256") == 0 && list[i].dwClass == BCRYPT_SIGNATURE_INTERFACE;
+      classes += wcscmp(list[i].pszName, L"PBKDF2") == 0 && list[i].dwClass == BCRYPT_KEY_DERIVATION_INTERFACE;
+      classes += wcscmp(list[i].pszName, L"RSA") == 0 && list[i].dwClass == BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE;
+    }
+    BCryptFreeBuffer(list);
+  }
+  check(classes == 4, "BCryptEnumAlgorithms: DSA and ECDSA signature, PBKDF2 key derivation, RSA asymmetric encryption");
+}
+
 static void enumerations(NCRYPT_PROV_HANDLE provider) {
   DWORD count = 0;
   NCryptProviderName *providers = NULL;
@@ -1745,6 +2273,11 @@ int main(int argc, char **argv) {
   configuration();
   curve25519();
   other_curves();
+  dsa_dh_keys(provider);
+  curve_keys(provider);
+  kdf_keys(provider);
+  pkcs8(provider);
+  provider_interfaces();
   enumerations(provider);
   check_status(NCryptFreeObject(provider), ERROR_SUCCESS, "NCryptFreeObject of the provider");
   printf(g_failed == 0 ? NAME ": all %d checks passed\n" : NAME ": %d checks passed, some FAILED\n", g_passed);
