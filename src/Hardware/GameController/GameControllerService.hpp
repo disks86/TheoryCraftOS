@@ -44,6 +44,7 @@ class GameControllerService {
   static constexpr uint32_t kMaxPlayers = 8;
   static constexpr uint32_t kMaxIdle = 24;          // pads that are plugged in but not connected (a wireless receiver's or adapter's unpaired channels)
   static constexpr uint32_t kRoundsPerScan = 64;     // (a round is about 4 ms)
+  static constexpr uint32_t kInUseRounds = 500;      // a pad is in use (IGameController::set_in_use) while a program read it in the last ~2 s
 
   // `usb` may be null: then only added controllers are served.
   GameControllerService(IUsbBus* usb, allocators::IAllocator& allocator);
@@ -73,8 +74,11 @@ class GameControllerService {
   [[nodiscard]] bool set_light(uint32_t player, uint8_t red, uint8_t green, uint8_t blue);
   uint32_t count() const;
 
-  // Whether the device on a root port is a game controller this service takes (so that keyboard and mouse drivers leave it alone).
+  // Whether the device on a root port is a game controller this service takes whole (so that keyboard and mouse drivers leave it alone).
   static bool is_game_controller(IUsbHostController& host, uint32_t port);
+  // Whether one interface of a device that is shared with the keyboard and mouse drivers (Valve's controllers, whose firmware also drives a
+  // keyboard and a mouse) is this service's.
+  static bool claims_interface(IUsbHostController& host, uint32_t port, uint8_t interface_number);
 
   uint32_t added() const { return added_; }
   uint32_t removed() const { return removed_; }
@@ -84,6 +88,8 @@ class GameControllerService {
     UniquePointer<IGameController> controller;
     gamepad::Output output;
     uint32_t packet = 0;
+    mutable uint32_t read_round = 0;   // when a program last read the slot (0: never), under mutex_
+    bool in_use = false;
   };
   static void thread_main(void* self);
   void scan_all();                                   // (locked) every port
@@ -106,6 +112,7 @@ class GameControllerService {
   bool stop_ = false;
   bool started_ = false;
   uint32_t added_ = 0, removed_ = 0;
+  uint32_t round_ = 0;
 };
 
 }  // namespace hardware

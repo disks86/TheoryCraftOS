@@ -142,10 +142,17 @@ void SystemMonitors::enumerate(uint32_t source) {
   }
 }
 
+// A head-mounted display (EdidInfo::non_desktop) is driven but left out of the desktop, as Linux does with its non-desktop connectors.
+bool SystemMonitors::is_headset(const Monitor& monitor) {
+  const EdidInfo* edid = monitor.edid();
+  return edid && edid->non_desktop;
+}
+
 // A monitor that was plugged in: its place is to the right of the others, unless that makes the desktop bigger than can be built.
 bool SystemMonitors::add_to_layout(uint32_t id) {
   const Monitor* m = find(id);
   if (!m || layout_.count() >= MonitorLayout::kMaxMonitors) return false;
+  if (is_headset(*m)) return false;   // (a VR headset's picture is the VR runtime's, not part of the desktop)
   uint64_t pixels = 0;
   for (uint32_t i = 0; i < layout_.count(); ++i)
     if (layout_.at(i).enabled) pixels += uint64_t{layout_.at(i).physical_width} * layout_.at(i).physical_height;
@@ -171,7 +178,7 @@ void SystemMonitors::initialize() {
   uint64_t pixels = 0;
   for (uint64_t i = 0; i < monitors_.count(); ++i) {
     const Monitor& m = monitors_[i];
-    if (!m.connected()) continue;
+    if (!m.connected() || is_headset(m)) continue;
     if (!multi_ && layout_.count() >= 1) break;
     const MonitorMode mode = m.current_mode();
     pixels += uint64_t{mode.width} * mode.height;
@@ -191,7 +198,7 @@ void SystemMonitors::initialize() {
     uint32_t added = 0;
     for (uint64_t i = first; i < monitors_.count(); ++i) {
       const Monitor& m = monitors_[i];
-      if (!m.connected()) continue;
+      if (!m.connected() || is_headset(m)) continue;
       if (!sources_[s].multi && added >= 1) break;
       const MonitorMode mode = m.current_mode();
       if (pixels + uint64_t{mode.width} * mode.height > kMaxDesktopPixels || layout_.count() >= MonitorLayout::kMaxMonitors) break;
@@ -444,7 +451,7 @@ bool SystemMonitors::poll_source(uint32_t source) {
     Monitor* known = find_mutable(id);
     if (!known) {   // a connector that was not there before
       add_connector(source, i, info);
-      if (info.connected && !add_to_layout(id)) ++waiting_;
+      if (const Monitor* added = find(id); info.connected && added && !is_headset(*added) && !add_to_layout(id)) ++waiting_;
       changed = true;
       continue;
     }
@@ -456,7 +463,9 @@ bool SystemMonitors::poll_source(uint32_t source) {
       const uint32_t length = from->read_edid(i, ByteView(edid));
       const MonitorMode kept = known->current_mode();
       known->set(id, info, ConstByteView(edid, length), fallback_number(id));
-      if (slot >= 0) {   // its place is still there: it shows at the size the place has
+      if (is_headset(*known)) {   // a headset where a monitor was: its place goes (a headset has none)
+        if (slot >= 0) layout_.remove(id);
+      } else if (slot >= 0) {   // its place is still there: it shows at the size the place has
         MonitorMode m = kept;
         m.preferred = false;
         known->set_current_mode(m);
@@ -466,9 +475,10 @@ bool SystemMonitors::poll_source(uint32_t source) {
         if (!add_to_layout(id)) ++waiting_;
       }
     } else {
+      const bool headset = is_headset(*known);
       known->set_connected(false);
       if (slot >= 0) layout_.set_enabled(id, false);
-      else if (waiting_) --waiting_;
+      else if (waiting_ && !headset) --waiting_;
     }
   }
   return changed;

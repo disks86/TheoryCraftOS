@@ -71,6 +71,10 @@ class SystemInput {
   // its HID interfaces are tried, it says true for the ones to leave alone. Called from the thread that polls. Call before initialize(); may be null.
   using UsbFilter = bool (*)(void* context, IUsbHostController& host, uint32_t port);
   void set_usb_filter(UsbFilter filter, void* context) { usb_filter_ = filter; usb_filter_context_ = context; }
+  // One interface of a device that is shared with another driver (Valve's controllers: the firmware's keyboard and mouse are ours, the controller
+  // interface is the game controllers'): true for the interfaces to leave alone. May be null.
+  using UsbInterfaceFilter = bool (*)(void* context, IUsbHostController& host, uint32_t port, uint8_t interface_number);
+  void set_usb_interface_filter(UsbInterfaceFilter filter, void* context) { usb_interface_filter_ = filter; usb_interface_filter_context_ = context; }
 
   // The VirtualBox guest device, if there is one: its host-sent pointer position replaces the PS/2 mouse's movement. Call before initialize().
   void set_vmmdev(VmmDev* vmm) { vmm_ = vmm; }
@@ -152,6 +156,8 @@ class SystemInput {
   void* notifier_context_ = nullptr;
   UsbFilter usb_filter_ = nullptr;
   void* usb_filter_context_ = nullptr;
+  UsbInterfaceFilter usb_interface_filter_ = nullptr;
+  void* usb_interface_filter_context_ = nullptr;
   kernel::Thread* service_ = nullptr;
   bool stop_ = false;
 };

@@ -31,6 +31,7 @@
 #include "Hardware/Backlight/IntelPchBacklight.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Hardware/Power/Thermal.hpp"
+#include "Hardware/Platform/Valve/SteamDeckAcpi.hpp"
 #include "Hardware/Sensor/AcpiAmbientLight.hpp"
 #include "Hardware/Sensor/SensorHub.hpp"
 
@@ -485,6 +486,79 @@ static void test_ambient_light() {
   CHECK(!none.initialize());
 }
 
+// The Steam Deck's VLV0100 as its firmware has it: readings from named values, writes stored into them, the USB-C notify from an EC query.
+static void test_steam_deck() {
+  auto getter = [](const char* m, const char* value) { return method(m, 0, cat({b({0xA4}), path(value)})); };
+  auto setter = [](const char* m, const char* value) { return method(m, 1, cat({b({0x70, 0x68}), path(value)})); };   // Store(Arg0, value)
+  const Bytes vlv = device("VLV0", cat({name_def("_HID", str("VLV0100")),
+      name_def("RPM", num(3120)), name_def("TGT", num(2000)), name_def("FOK", num(1)), name_def("BTMP", num(31)), name_def("PDV", num(15000)),
+      name_def("PDA", num(2850)), name_def("LIM", num(100)), name_def("RATE", num(100)), name_def("LED", num(0)), name_def("MULT", num(3)),
+      name_def("STAT", num(0x09)), name_def("CPWR", num(1)),
+      getter("FANR", "RPM"), getter("FSSR", "TGT"), setter("FANS", "TGT"), getter("FANC", "FOK"), getter("BATT", "BTMP"), getter("PDVL", "PDV"),
+      getter("PDAM", "PDA"), getter("FCBL", "LIM"), setter("SFBL", "LIM"), getter("GCHR", "RATE"), setter("CHGR", "RATE"), setter("CHBV", "LED"),
+      getter("GLDM", "MULT"), setter("SLDM", "MULT"), getter("PDCS", "STAT"), method("PDFW", 0, cat({b({0xA4}), num(0x0109)})),
+      method("BOID", 0, cat({b({0xA4}), num(6)})), setter("SCBP", "CPWR")}));
+  const Bytes ec = device("EC0", cat({name_def("_HID", num(0x090CD041)), name_def("_GPE", num(0x24)), method("_Q60", 0, notify("\\_SB.VLV0", 0x80))}));
+  const Bytes dsdt = make_table("DSDT", scope("\\_SB", cat({ec, vlv})));
+  const Bytes fadt = make_fadt();
+  const ConstByteView tables[1] = {ConstByteView(dsdt.data(), dsdt.size())};
+  TestAllocator alloc;
+  FakeHost host;
+  FakePorts ports;
+  AcpiEvents events(host, ports, alloc);
+  CHECK(events.initialize(tables, 1, ConstByteView(fadt.data(), fadt.size())) && events.enable_acpi_mode() && events.enable_embedded_controller());
+  acpi::AmlInterpreter& vm = events.interpreter();
+  Node* node = SteamDeckAcpi::find_device(vm);
+  CHECK(node != nullptr);
+  SteamDeckAcpi deck(vm, node);
+  CHECK(deck.initialize());
+  CHECK(deck.channel_count(MonitorChannel::Temperature) == 1 && deck.channel_count(MonitorChannel::Fan) == 1 && deck.channel_count(MonitorChannel::Voltage) == 1);
+  CHECK(deck.channel_count(MonitorChannel::Pwm) == 0 && !deck.pwm(0) && !deck.set_pwm_duty(0, 10) && !deck.set_pwm_mode(0, PwmMode::Manual));
+  CHECK(strcmp(deck.label(MonitorChannel::Fan, 0), "Fan") == 0 && deck.label(MonitorChannel::Fan, 1) == nullptr);
+  CHECK(deck.temperature_millicelsius(0).value_or(0) == 31000 && !deck.temperature_millicelsius(1));
+  CHECK(deck.fan_rpm(0).value_or(0) == 3120 && deck.voltage_millivolts(0).value_or(0) == 15000);
+  CHECK(deck.fan_target_rpm().value_or(0) == 2000 && deck.set_fan_target_rpm(4500) && deck.fan_target_rpm().value_or(0) == 4500);
+  CHECK(!deck.set_fan_target_rpm(SteamDeckAcpi::kMaxFanRpm + 1) && deck.fan_target_rpm().value_or(0) == 4500);
+  CHECK(deck.fan_fault().has_value() && !*deck.fan_fault());
+  CHECK(deck.usb_c_current_milliamps().value_or(0) == 2850);
+  Optional<SteamDeckUsbC> usb = deck.usb_c_status();
+  CHECK(usb && usb->attached && usb->host);
+  CHECK(deck.charge_limit_percent().value_or(0) == 100 && deck.set_charge_limit_percent(80) && deck.charge_limit_percent().value_or(0) == 80);
+  CHECK(!deck.set_charge_limit_percent(101) && deck.charge_limit_percent().value_or(0) == 80);
+  CHECK(deck.set_charge_rate_percent(50) && deck.charge_rate_percent().value_or(0) == 50);
+  CHECK(deck.set_led_brightness_percent(40) && !deck.set_led_brightness_percent(101));
+  uint64_t led = 0;
+  CHECK(vm.evaluate_integer("\\_SB.VLV0.LED", &led) && led == 40);
+  CHECK(deck.led_multiplier().value_or(0) == 3 && deck.set_led_multiplier(1) && deck.led_multiplier().value_or(0) == 1);
+  CHECK(deck.pd_firmware_version().value_or(0) == 0x0109 && deck.board_id().value_or(0) == 6);
+  uint64_t power = 1;
+  CHECK(deck.set_controller_power(false) && vm.evaluate_integer("\\_SB.VLV0.CPWR", &power) && power == 0);
+  // The firmware says the port changed (EC query 0x60 notifies the device with 0x80); other notifications are not this.
+  CHECK(events.add_listener(&deck));
+  host.ec_events.push_back(0x60);
+  ports.raise(0x24);
+  events.poll();
+  CHECK(deck.usb_c_changes() == 1);
+  deck.on_notify(node, 0x81);
+  deck.on_notify(nullptr, 0x80);
+  CHECK(deck.usb_c_changes() == 1);
+  // Out-of-range readings are no readings; a device without Valve's methods is not the Deck's.
+  CHECK(deck.set_charge_rate_percent(100));
+  const Bytes bogus = device("VLV0", cat({name_def("_HID", str("VLV0100")), name_def("BTMP", num(9000)), getter("BATT", "BTMP")}));
+  const Bytes empty = device("VLV1", cat({name_def("_HID", str("VLV0100"))}));
+  const Bytes dsdt2 = make_table("DSDT", scope("\\_SB", cat({bogus, empty})));
+  const ConstByteView tables2[1] = {ConstByteView(dsdt2.data(), dsdt2.size())};
+  AcpiEvents events2(host, ports, alloc);
+  CHECK(events2.initialize(tables2, 1, ConstByteView(fadt.data(), fadt.size())));
+  SteamDeckAcpi odd(events2.interpreter(), SteamDeckAcpi::find_device(events2.interpreter()));
+  CHECK(odd.initialize() && odd.channel_count(MonitorChannel::Fan) == 0 && !odd.fan_rpm(0) && !odd.temperature_millicelsius(0) && !odd.fan_target_rpm());
+  CHECK(!odd.set_charge_limit_percent(50) && !odd.usb_c_status());
+  SteamDeckAcpi none(events2.interpreter(), events2.interpreter().find("\\_SB.VLV1"));
+  CHECK(!none.initialize());
+  SteamDeckAcpi null_device(events2.interpreter(), nullptr);
+  CHECK(!null_device.initialize());
+}
+
 static Bytes thermal_zone(const char* n, const Bytes& body) { return cat({b({0x5B, 0x85}), pkg(cat({path(n), body}))}); }
 
 static void test_thermal_zones() {
@@ -516,6 +590,7 @@ static void test_thermal_zones() {
 int main() {
   test_thermal_zones();
   test_ambient_light();
+  test_steam_deck();
   test_dell_wmi();
   test_backlight();
   test_fadt();

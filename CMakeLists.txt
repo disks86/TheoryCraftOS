@@ -869,6 +869,8 @@ add_executable(BOOTX64
   src/Hardware/Firmware/Smbios.cpp
   src/Hardware/Platform/Framework/FrameworkPlatform.cpp
   src/Hardware/Platform/Framework/LedMatrix.cpp
+  src/Hardware/Platform/Valve/SteamDeckAcpi.cpp
+  src/Hardware/Platform/Valve/ValvePlatform.cpp
   src/Hardware/MidiDevice/Usb/UsbMidiDescriptors.cpp
   src/Hardware/MidiDevice/Usb/UsbMidiDevice.cpp
   src/Hardware/MidiDevice/Usb/UsbMidiService.cpp
@@ -884,6 +886,11 @@ add_executable(BOOTX64
   src/Hardware/GameController/Usb/UsbXbox360Wireless.cpp
   src/Hardware/GameController/Usb/XboxWirelessAdapter.cpp
   src/Hardware/GameController/Usb/XboxWirelessFrames.cpp
+  src/Hardware/GameController/Valve/SteamProtocol.cpp
+  src/Hardware/GameController/Valve/UsbSteamController.cpp
+  src/Hardware/VirtualReality/VrDeviceService.cpp
+  src/Hardware/VirtualReality/Valve/LighthouseProtocol.cpp
+  src/Hardware/VirtualReality/Valve/UsbLighthouse.cpp
   src/Hardware/GameController/Bluetooth/BluetoothGamepad.cpp
   src/Midi/LiveSynth.cpp
   src/Media/Audio/Pcm.cpp

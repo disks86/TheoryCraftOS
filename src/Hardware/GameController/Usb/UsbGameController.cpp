@@ -21,6 +21,7 @@
 #include "Hardware/GameController/GameControllerCatalog.hpp"
 #include "Hardware/GameController/SonyProtocol.hpp"
 #include "Hardware/GameController/SwitchProtocol.hpp"
+#include "Hardware/GameController/Valve/UsbSteamController.hpp"
 #include "Hardware/GameController/XboxProtocol.hpp"
 
 namespace hardware {
@@ -121,6 +122,10 @@ bool probe_usb_game_controller(IUsbHostController& host, uint32_t port, UsbGameC
   *out = UsbGameControllerProbe{};
   UsbDeviceDescriptor device;
   if (!host.device_descriptor(port, &device)) return false;
+  {
+    const uint16_t vendor = device.vendor_id, product = device.product_id;   // (copies: the descriptor is packed)
+    if (steam_usb_device(vendor, product) != SteamUsbDevice::None) return false;   // (Valve/UsbSteamController drives those)
+  }
   uint8_t config[512];
   uint16_t length = 0;
   if (!host.configuration_descriptor(port, ByteView(config), &length)) return false;
@@ -283,6 +288,8 @@ bool UsbGameController::decode(ConstByteView report) {
       }
       return hid_.decode(data, &state_);
     }
+    case gamepad::Protocol::SteamController:   // (Valve/UsbSteamController's)
+    case gamepad::Protocol::SteamDeck:
     case gamepad::Protocol::None:
       break;
   }
@@ -328,6 +335,8 @@ bool UsbGameController::set_output(const gamepad::Output& output) {
       if (!handshake_done() || output.player == before.player) return output.low_frequency == 0 && output.high_frequency == 0;   // (no rumble)
       return send(ConstByteView(message).first(nintendo::encode_player_leds(sequence_++, output.player, ByteView(message))));
     case gamepad::Protocol::Hid:
+    case gamepad::Protocol::SteamController:
+    case gamepad::Protocol::SteamDeck:
     case gamepad::Protocol::None:
       break;
   }

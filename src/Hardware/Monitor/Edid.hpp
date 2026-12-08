@@ -59,6 +59,9 @@ struct EdidInfo {
   uint8_t extension_blocks = 0;
   bool has_audio = false;           // CTA basic audio
   bool hdmi = false;                // a CTA vendor block with the HDMI id
+  // A head-mounted display (Valve Index, HTC Vive, Windows Mixed Reality ...): its picture belongs to a VR runtime, not to the desktop. Set by
+  // Microsoft's HMD vendor block (CTA), a DisplayID 2.0 primary use case of VR or AR, or the list of headsets that say neither.
+  bool non_desktop = false;
   EdidTiming timings[kMaxTimings];
   uint32_t timing_count = 0;
   int32_t preferred = -1;           // index into timings of the preferred (native) mode, -1: none
@@ -71,6 +74,9 @@ struct EdidInfo {
   uint32_t diagonal_inches_x10() const;
   uint32_t dpi() const;
 };
+
+// Whether a monitor of this PNP id and product code is a headset that does not mark itself (Linux's EDID_QUIRK_NON_DESKTOP list).
+bool edid_is_known_headset(const char* pnp, uint16_t product_code);
 
 // True if `data` starts like an EDID (the 8-byte header) and holds at least the base block.
 bool looks_like_edid(ConstByteView data);

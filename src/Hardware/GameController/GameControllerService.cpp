@@ -20,6 +20,7 @@
 #include "Hardware/GameController/Usb/UsbGameController.hpp"
 #include "Hardware/GameController/Usb/UsbXbox360Wireless.hpp"
 #include "Hardware/GameController/Usb/XboxWirelessAdapter.hpp"
+#include "Hardware/GameController/Valve/UsbSteamController.hpp"
 #include "Kernel/Thread.hpp"
 #include "Utility/String.hpp"
 
@@ -45,7 +46,11 @@ GameControllerService::~GameControllerService() { stop(); }
 
 bool GameControllerService::is_game_controller(IUsbHostController& host, uint32_t port) {
   UsbGameControllerProbe probe;
-  return probe_usb_game_controller(host, port, &probe);
+  return probe_usb_game_controller(host, port, &probe);   // (false for Valve's controllers: their devices are shared, claims_interface())
+}
+
+bool GameControllerService::claims_interface(IUsbHostController& host, uint32_t port, uint8_t interface_number) {
+  return steam_claims_interface(host, port, interface_number);
 }
 
 void GameControllerService::notify(const char* name, const char* what, int32_t player) {
@@ -81,6 +86,9 @@ int32_t GameControllerService::place(UniquePointer<IGameController> controller) 
     Slot& s = slots_[i];
     if (s.controller) continue;
     s.controller = util::move(controller);
+    s.read_round = 0;
+    s.in_use = false;
+    s.controller->set_in_use(false);             // (a pad back from a disconnection starts unused in its new slot)
     s.output = gamepad::Output();
     s.output.player = static_cast<uint8_t>(i < 4 ? i + 1 : 0);
     s.output.red = kPlayerColours[i].r;
@@ -102,6 +110,18 @@ void GameControllerService::take_up(IUsbHostController& host, uint32_t port) {
     UsbDeviceDescriptor d;
     if (host.device_descriptor(port, &d)) {
       const uint16_t vendor = d.vendor_id, product = d.product_id;   // (copies: the descriptor is packed)
+      // Valve's controllers: a pad per controller interface (a receiver's wait until a controller pairs).
+      if (const SteamUsbDevice steam = steam_usb_device(vendor, product); steam != SteamUsbDevice::None) {
+        SteamUsbChannel channels[steam::kReceiverChannels];
+        const uint32_t n = find_steam_channels(host, port, ArrayView<SteamUsbChannel>(channels));
+        for (uint32_t i = 0; i < n; ++i) {
+          UniquePointer<UsbSteamController> pad = UniquePointer<UsbSteamController>::make(allocator_, host, port, channels[i], steam, vendor, product);
+          if (!pad || !pad->initialize()) [[unlikely]] continue;
+          if (is_steam_receiver(steam)) park(UniquePointer<IGameController>(util::move(pad)));
+          else (void)place(UniquePointer<IGameController>(util::move(pad)));
+        }
+        return;
+      }
       if (is_xbox_wireless_adapter(vendor, product)) {
         UniquePointer<IGameController> pads[XboxWirelessAdapter::kMaxClients];
         const uint32_t n = open_xbox_wireless_adapter(host, port, allocator_, ArrayView<UniquePointer<IGameController>>(pads));
@@ -218,11 +238,18 @@ void GameControllerService::thread_main(void* self) {
 
 void GameControllerService::step(bool scan) {
   kernel::ScopedMutex lock(mutex_);
+  ++round_;
   for (Slot& s : slots_) {
     if (!s.controller) continue;
     const gamepad::State before = s.controller->state();
     s.controller->poll();
     if (!same_state(before, s.controller->state())) ++s.packet;
+    // In use while a program has read the slot within kInUseRounds.
+    const bool used = s.read_round != 0 && round_ - s.read_round < kInUseRounds;
+    if (used != s.in_use) {
+      s.in_use = used;
+      s.controller->set_in_use(used);
+    }
   }
   for (UniquePointer<IGameController>& idle : idle_)
     if (idle) idle->poll();
@@ -241,6 +268,7 @@ int32_t GameControllerService::add(UniquePointer<IGameController> controller) {
 bool GameControllerService::snapshot(uint32_t player, gamepad::State* state, uint32_t* packet) const {
   kernel::ScopedMutex lock(mutex_);
   if (player >= kMaxPlayers || !slots_[player].controller) return false;
+  slots_[player].read_round = round_ ? round_ : 1;
   if (state) *state = slots_[player].controller->state();
   if (packet) *packet = slots_[player].packet;
   return true;
@@ -257,6 +285,7 @@ bool GameControllerService::set_vibration(uint32_t player, uint16_t low_frequenc
   kernel::ScopedMutex lock(mutex_);
   if (player >= kMaxPlayers || !slots_[player].controller) return false;
   Slot& s = slots_[player];
+  s.read_round = round_ ? round_ : 1;
   if (!(s.controller->info().capabilities & gamepad::kCapRumble)) return false;
   s.output.low_frequency = low_frequency;
   s.output.high_frequency = high_frequency;

@@ -68,6 +68,7 @@ uint32_t SystemInput::take_up(IUsbHostController& host_controller, uint32_t port
   if (count > 4) count = 4;
   for (uint32_t i = 0; i < count; ++i) {
     const UsbHidInterface& iface = interfaces[i];
+    if (usb_interface_filter_ && usb_interface_filter_(usb_interface_filter_context_, host_controller, port, iface.number)) continue;   // (another driver's)
     if (iface.is_boot_keyboard()) {
       if (auto* k = make<UsbHidKeyboard>(*host, port, iface)) {
         if (k->initialize() && keyboards_.add(k)) {
