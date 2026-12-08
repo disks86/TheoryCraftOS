@@ -182,6 +182,36 @@ anticlockwise.
 - **Testing in QEMU.** `-DTCOS_DISPLAY_ROTATION=90` (or 0, 180, 270) turns the primary monitor at boot. The QEMU window then shows the desktop on
   its side, as an unrotated panel would scan it out.
 
+## The layout across a restart
+
+The monitor layout is kept in the system settings (`"display"/"layout"`, in `/AppStore/System/system.db`) and put back at the next start
+(`src/Hardware/Monitor/MonitorLayoutStore.hpp`). It holds every monitor's resolution, refresh rate, scale, rotation and place, and which
+monitor is the primary.
+
+- **Who a monitor is.** A monitor is recognized by its EDID: the maker, the product code, the serial number and a CRC of the serial-number text.
+  A monitor without an EDID is recognized by its connector name (`port.VGA-1`). Identical monitors without serial numbers are told apart by
+  the connector they are on.
+- **The text.** It starts with a header line (`tcos-monitor-layout 1`), then has one `m` line of `name=value` fields per monitor, and ends with
+  a CRC-32 of everything before it. A text that is cut short, has a changed byte, or holds a field out of range, missing, repeated or unknown is
+  refused whole, and the default layout is used.
+- **Saving.** The desktop saves whenever the monitors settle (`Desktop::save_monitor_layout`, which writes only when the text changed):
+  - a change made real by Display Settings, but only once it is kept (`DisplaySettings::unconfirmed()` is true while "Keep these display
+    settings?" is open; the kept handler saves on Keep);
+  - Revert and Restore Previous;
+  - a hot plug.
+  Nothing is saved before the restore at start has run, so the default layout at boot never overwrites the saved one.
+- **Restoring.** `Desktop::restore_monitor_layout`, called in `main.cpp` once the settings and the display changer are set, before the
+  desktop runs. Each monitor that is there and was saved gets back its resolution, refresh rate, rotation and scale, through
+  `SystemMonitors`' own checks. A setting that the monitor or device no longer offers is left as it is and counted.
+  - Places and the primary come back only when every monitor in use was in the saved layout (the same set, as on Windows), every setting was
+    taken, and the places still touch without overlapping. Otherwise the monitors are put in the default row (`Partial`).
+  - A built-in panel's saved rotation wins over its mounting quirk, so a Deck turned back by the user stays that way.
+  - If the device cannot show the restored layout, the layout from start comes back.
+  - The setting `"display"/"restore_layout"` (true by default) turns restoring off.
+  - The boot log says `Monitors: restored the saved layout`, or that only some monitors were known, or that the saved text was damaged.
+- **Builds with `TCOS_DISPLAY_ROTATION`** do not restore: the forced rotation wins and is saved, so the next build without the option starts
+  turned. The QEMU test of the layout across a restart uses that.
+
 ## The screen size at boot
 
 The boot switches the display GPU to 1024 x 768 before it prints anything (`src/main.cpp`), and a GPU that shows one display keeps the size its screen
@@ -194,8 +224,7 @@ starts at 1024 x 768.
 ## Not done
 
 - Rotation:
-  - The rotation is not saved across boots (neither is the rest of the layout). Panels with a known mounting come back turned from the SMBIOS
-    quirk. Only Valve's machines are in that table: Linux's other `drm_panel_orientation_quirks` entries (GPD, OneXPlayer, Lenovo and Asus
+  - Only Valve's machines are in the built-in panel table: Linux's other `drm_panel_orientation_quirks` entries (GPD, OneXPlayer, Lenovo and Asus
     tablets) are not carried over. EDID has no field for the mounting. DisplayID 2.0 can report it, but no panel seen so far does, so nothing
     reads it.
   - Turned monitors are always composed on the CPU, including when a GPU device could compose them. Display planes that rotate in hardware
@@ -242,5 +271,6 @@ starts at 1024 x 768.
 | Wayland at 200 % and 150 % (`wl_output.scale` 2, fractional 180, a fractional client's viewported buffer drawn 1:1) | `tests/run_host_tests.sh WaylandServerTest` (`test_mapping`) |
 | Windows DPI virtualization at 200 % and 150 %, the change from one to the other (`WM_DPICHANGED` with 144 dpi and the suggested rectangle, applied by DefWindowProc; the unaware window's units unchanged), and DPI hosting (a default-hosting child takes the aware tree's awareness, `SetParent` across awarenesses refused, a mixed-hosting unaware child of an aware window drawn on its own surface and scaled into the window's, put back over what the window paints). An unaware program: its rectangles, client size, surface size and drawing, mouse lParam and `MSG.pt`, `GetCursorPos`, DPI and screen metrics, and moves both from the desktop (`WM_SIZE` in units) and from the program. An aware program: device-pixel rectangles, 192 dpi, its mouse, and its surface drawn 1:1. The desktop in units both ways | `tests/run_host_tests.sh Win32kUserTest` (`test_dpi_virtualization`) |
 | Rotation: the mappings (every pixel and rectangle of every rotation, inverse, bijective), the blocked gather against a per-pixel reference (random sizes, areas, scales, bases, pitches) and damaged arguments refused (areas past the edge, short outputs and sources, maps out of range, a flipped bit), the layout's turned rectangles and surface-to-desktop mapping, `MonitorDisplay` and `MonitorRenderers` with turned and scaled monitors, the Deck's panel turned at 800x1280 only, absolute input through it, the scale dropped when turning | `tests/run_host_tests.sh MonitorRotationTest` |
-| Display Settings' Orientation list (named choices, apply, the keep question, Revert) and the input pump's absolute map | `tests/run_host_tests.sh GuiTest` |
+| Display Settings' Orientation list (named choices, apply, the keep question, Revert, Keep and the kept handler, not saved while unconfirmed) and the input pump's absolute map | `tests/run_host_tests.sh GuiTest` |
+| The layout across a restart: a layout changed every way (mode, scale, rotation, places, primary) written and restored exactly on a fresh start; the text cut at every length and every bit flipped (refused, nothing changed); forged texts with a good checksum (out-of-range and missing, repeated or unknown fields, a monitor twice, too many); another set of monitors (partial, default row), none known, a mode no longer offered; identical monitors without serials and one without EDID; the Deck's panel turned back by the user | `tests/run_host_tests.sh MonitorLayoutStoreTest` |
 | No regression at scale 1 in a real run: `tests/windows/user32test.c` in QEMU | `scripts/winetest.sh user32 tcos` |

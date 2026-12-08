@@ -1397,13 +1397,21 @@ static void test_desktop_monitors() {
     CHECK(ds.orientation_list().item(0) == StringView("Landscape") && ds.orientation_list().item(1) == StringView("Portrait") &&
           ds.orientation_list().item(2) == StringView("Landscape (flipped)") && ds.orientation_list().item(3) == StringView("Portrait (flipped)"));
     const hardware::MonitorRect landscape = sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect;
+    static int kept_count = 0;      // (the desktop saves the layout when it is kept, never while it waits for the answer)
+    ds.set_kept_handler([](void*) { ++kept_count; }, nullptr);
+    CHECK(!ds.unconfirmed());
     ds.orientation_list().set_selected_index(1);
-    CHECK(ds.pending() && ds.apply_settings() && ds.asking() && sm.rotation_of(0) == hardware::MonitorRotation::Rotate90);
+    CHECK(ds.pending() && ds.apply_settings() && ds.asking() && ds.unconfirmed() && kept_count == 0 && sm.rotation_of(0) == hardware::MonitorRotation::Rotate90);
     const hardware::MonitorRect portrait = sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect;
     CHECK(portrait.width == landscape.height && portrait.height == landscape.width);
     CHECK(ds.info_line(3).text().find(StringView("turned 90 degrees")) != StringView::npos);
     ds.revert_changes();
-    CHECK(!ds.asking() && sm.rotation_of(0) == hardware::MonitorRotation::Rotate0 && ds.orientation_list().selected_index() == 0);
+    CHECK(!ds.asking() && !ds.unconfirmed() && kept_count == 0 && sm.rotation_of(0) == hardware::MonitorRotation::Rotate0 && ds.orientation_list().selected_index() == 0);
+    ds.orientation_list().set_selected_index(3);
+    CHECK(ds.apply_settings() && ds.unconfirmed());
+    ds.keep_changes();
+    CHECK(!ds.unconfirmed() && kept_count == 1 && sm.rotation_of(0) == hardware::MonitorRotation::Rotate270);
+    CHECK(ds.restore_previous() && sm.rotation_of(0) == hardware::MonitorRotation::Rotate0);
     CHECK(sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect.width == landscape.width);
 
     // A monitor pulled out: its windows go to the one that is left, and the pointer can no longer go there.

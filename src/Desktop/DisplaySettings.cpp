@@ -708,13 +708,16 @@ bool DisplaySettings::apply_settings() {
   if (ok && (new_rate || (new_size && rate >= 0 && static_cast<uint32_t>(rate) < rate_count_ && refresh_.enabled() && rates_[rate] != wanted.refresh_millihz))) ok = monitors_->set_refresh(id, rates_[rate]);
   if (ok && new_rotation) ok = monitors_->set_rotation(id, rotation);      // (before the scale: which scales fit depends on it)
   if (ok && new_scale) ok = monitors_->set_scale(id, scales_[scale]);
+  confirming_ = confirm_ && manager();   // (what is made real now is not kept until it is answered: unconfirmed() says so to whoever saves it)
   if (!ok || !make_real()) {   // it did not work: everything goes back
+    confirming_ = false;
     monitors_->restore(before_);
     make_real();
     before_ = hardware::SystemMonitors::State();
     refresh();
     return false;
   }
+  confirming_ = false;
   refresh();
   if (!confirm_ || !manager()) {   // nobody to ask: the settings are kept
     previous_ = before_;
@@ -730,6 +733,7 @@ bool DisplaySettings::apply_settings() {
     question_ = Question::None;
     previous_ = before_;
     before_ = hardware::SystemMonitors::State();
+    if (kept_) kept_(kept_context_);
   }
   update_buttons();
   return true;
@@ -784,6 +788,7 @@ void DisplaySettings::keep_changes() {
   question_ = Question::None;
   previous_ = before_;      // (Restore Previous can still take them back)
   before_ = hardware::SystemMonitors::State();
+  if (kept_) kept_(kept_context_);
   if (confirm_ && confirm_->showing()) confirm_->close();
   update_details();
   if (close_when_kept_) {
