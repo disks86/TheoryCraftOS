@@ -288,8 +288,11 @@ Gaps of the kernel's Venus device:
   queue up. A command buffer that does not allow it (`defer_completion`), and one with stream output, is waited for in submit(). `map()` waits for a running submit
   even for a buffer it does not use. Every creation call (images, pipelines, descriptor sets) is a round trip to the host. A pipeline's first draw with a new binding
   shape compiles a variant on the host.
-* present() copies the frame through guest memory into the virtio-gpu's 2D screen; the host's image is not scanned out directly (a blob scanout would need the host
-  image exported as a dma-buf).
+* present() shows the frame from the host GPU's memory (a blob scanout of the staging buffer) only when the host's display is known to show such a scanout:
+  QEMU answers `SET_SCANOUT_BLOB` with success for every display, but its SDL window then shows nothing and keeps its last picture, and the guest cannot see
+  which display it has. Whoever starts QEMU says so with the fw_cfg file `opt/org.theorycraftos/blob-scanout` holding `1` (`hardware::QemuDisplay`): the run
+  targets pass it for the GTK, egl-headless and D-Bus displays, and `scripts/qemu-run.py` when it swaps the window for egl-headless. Without the file (the SDL
+  window, QEMU started by hand) the frame is copied through guest memory into the virtio-gpu's 2D screen, which every display shows.
 * Images are always in the GENERAL layout (no compression a driver keeps for attachment layouts); barriers are full memory barriers at every pass, dispatch and storing
   draw, not the narrow ones Vulkan allows.
 * As on virgl: depth resolves to the least or greatest sample are not offered (`kFeatureResolveModes`).

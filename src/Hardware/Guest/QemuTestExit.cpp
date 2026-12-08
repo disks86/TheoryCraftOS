@@ -93,6 +93,16 @@ bool QemuFwCfg::read(const FwCfgFile& file, ByteView out) {
   return true;
 }
 
+bool QemuDisplay::shows_blob_scanouts() {
+  if (!probed_) {
+    uint8_t content[1] = {};
+    const Optional<FwCfgFile> file = QemuFwCfg::find(kFwCfgName);
+    shows_ = file.has_value() && file->size >= sizeof content && QemuFwCfg::read(*file, ByteView(content)) && content_allows(ConstByteView(content));
+    probed_ = true;
+  }
+  return shows_;
+}
+
 bool QemuTestExit::probe() {
   if (!probed_) {
     enabled_ = QemuFwCfg::find(kFwCfgName).has_value();
@@ -114,6 +124,7 @@ bool QemuTestExit::exit(uint8_t value) {
 bool QemuFwCfg::present() { return false; }
 Optional<FwCfgFile> QemuFwCfg::find(StringView) { return {}; }
 bool QemuFwCfg::read(const FwCfgFile&, ByteView) { return false; }
+bool QemuDisplay::shows_blob_scanouts() { return false; }
 bool QemuTestExit::probe() {
   probed_ = true;
   return false;

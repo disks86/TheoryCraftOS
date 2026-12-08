@@ -64,6 +64,19 @@ int main() {
   file = fw_cfg_match_entry(ConstByteView(entry), wanted);
   CHECK(file && file->size == 0x01020304 && file->select == 0xBEEF);
 
+  // The display's file (hardware::QemuDisplay): found by its name, and only content starting with '1' says that blob scanouts are shown.
+  make_entry(entry, 1, 0x0026, "opt/org.theorycraftos/blob-scanout");
+  CHECK(fw_cfg_match_entry(ConstByteView(entry), QemuDisplay::kFwCfgName).has_value());
+  CHECK(!fw_cfg_match_entry(ConstByteView(entry), wanted).has_value());
+  const uint8_t yes[] = {'1'}, yes_newline[] = {'1', '\n'}, no[] = {'0'}, zero[] = {0}, flipped[] = {'1' ^ 0x01};
+  CHECK(QemuDisplay::content_allows(ConstByteView(yes)));
+  CHECK(QemuDisplay::content_allows(ConstByteView(yes_newline)));
+  CHECK(!QemuDisplay::content_allows(ConstByteView(no)));
+  CHECK(!QemuDisplay::content_allows(ConstByteView(zero)));
+  CHECK(!QemuDisplay::content_allows(ConstByteView(flipped)));
+  CHECK(!QemuDisplay::content_allows(ConstByteView()));      // (an empty file)
+  CHECK(!QemuDisplay::shows_blob_scanouts());                 // (a host test has no fw_cfg device)
+
   // Other names: a prefix of the wanted one, one longer, one differing in its last byte, QEMU's own files.
   const char* others[] = {"opt/org.theorycraftos/test-exi", "opt/org.theorycraftos/test-exit2", "opt/org.theorycraftos/test-exiT",
                           "etc/boot-menu-wait", "bootorder", ""};

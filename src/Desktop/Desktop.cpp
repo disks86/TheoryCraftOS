@@ -1674,9 +1674,9 @@ void Desktop::pump(uint64_t uptime_us) {
       stall_reported_us_ = uptime_us;
       char text[64] = "desktop: no frame drawn for    s although the window changed\n";
       const uint64_t seconds = (uptime_us - stall_since_us_) / 1000000;
-      text[26] = seconds >= 100 ? static_cast<char>('0' + (seconds / 100) % 10) : ' ';
-      text[27] = seconds >= 10 ? static_cast<char>('0' + (seconds / 10) % 10) : ' ';
-      text[28] = static_cast<char>('0' + seconds % 10);
+      text[27] = seconds >= 100 ? static_cast<char>('0' + (seconds / 100) % 10) : ' ';
+      text[28] = seconds >= 10 ? static_cast<char>('0' + (seconds / 10) % 10) : ' ';
+      text[29] = static_cast<char>('0' + seconds % 10);
       diagnostic_(text);
     }
   }

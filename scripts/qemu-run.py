@@ -68,6 +68,9 @@ PANIC_LINE = re.compile(r"\*\*\* KERNEL PANIC")
 
 # hardware::QemuTestExit: the fw_cfg file that asks for it and the port of the device. QEMU exits with (value << 1) | 1.
 TEST_EXIT_FW_CFG = "opt/org.theorycraftos/test-exit"
+# hardware::QemuDisplay: the fw_cfg file that tells the guest this display shows a virtio-gpu blob scanout (the Venus desktop straight from the host GPU's
+# memory). egl-headless does; QEMU's SDL window accepts the scanout and shows nothing, so a run that keeps the build's window passes only what CMake gave.
+BLOB_SCANOUT_FW_CFG = "opt/org.theorycraftos/blob-scanout"
 TEST_EXIT_PORT = 0xF4
 GUEST_EXIT_STATUS = {1: PASSED, 3: FAILED}
 
@@ -131,7 +134,12 @@ def load_machine(args, build, log):
         if a in ("-accel", "-enable-kvm") or (a == "-machine" and value and "accel=" in value):
             have_accel = True
         if a == "-display" and not args.display:
-            out += ["-display", "egl-headless" if value and "gl=on" in value else "none"]
+            if value and "gl=on" in value:
+                out += ["-display", "egl-headless"]
+                if not any(BLOB_SCANOUT_FW_CFG in r for r in rest):
+                    out += ["-fw_cfg", f"name={BLOB_SCANOUT_FW_CFG},string=1"]
+            else:
+                out += ["-display", "none"]
             i += 2
             continue
         if a == "-audiodev" and value and not args.audio:

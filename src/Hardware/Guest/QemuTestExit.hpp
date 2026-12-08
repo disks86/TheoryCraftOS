@@ -55,6 +55,23 @@ class QemuFwCfg {
   [[nodiscard]] static bool read(const FwCfgFile& file, ByteView out);
 };
 
+// What the host's display does with a blob scanout (a virtio-gpu SET_SCANOUT_BLOB of the host 3D device's memory). QEMU answers the command with success
+// whatever its display is, but only some displays show the picture: GTK, egl-headless and D-Bus do, the SDL window shows nothing and keeps its last frame.
+// The guest cannot see which one it has, so whoever starts QEMU says so with the fw_cfg file kFwCfgName holding "1" (the run targets and
+// scripts/qemu-run.py pass it for the displays that do). Without it the answer is no, and frames are copied through the guest, which every display shows.
+class QemuDisplay {
+ public:
+  static constexpr StringView kFwCfgName = "opt/org.theorycraftos/blob-scanout";
+  // What the file's content says: true only for content that starts with '1'.
+  [[nodiscard]] static bool content_allows(ConstByteView content) { return !content.empty() && content[0] == '1'; }
+  // Reads the file (once; later calls answer from memory).
+  [[nodiscard]] static bool shows_blob_scanouts();
+
+ private:
+  static inline bool probed_ = false;
+  static inline bool shows_ = false;
+};
+
 // QEMU's isa-debug-exit device, for unattended test runs: writing value v to its port makes QEMU exit at once with status (v << 1) | 1.
 // It acts only when the host asked for it with the fw_cfg file kFwCfgName (scripts/qemu-run.py passes it together with
 // -device isa-debug-exit,iobase=0xf4), so an interactive run, real hardware or another hypervisor never has its port written.
