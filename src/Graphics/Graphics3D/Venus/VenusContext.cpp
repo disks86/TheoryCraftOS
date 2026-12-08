@@ -210,6 +210,7 @@ bool VenusContext::open() {
   caps_.null_descriptor = enabled(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && robust2.nullDescriptor;
   caps_.robust_buffer_access2 = enabled(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && robust2.robustBufferAccess2;
   caps_.robust_image_access2 = enabled(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && robust2.robustImageAccess2;
+  caps_.robust_buffer_access = f.robustBufferAccess;   // (enabled with the other features of 1.0 the host has)
   caps_.depth_bias_float = enabled(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME) && bias.depthBiasControl && bias.floatRepresentation && bias.depthBiasExact;
   caps_.depth_bounds = f.depthBounds;
   caps_.sampler_minmax = v12.samplerFilterMinmax;

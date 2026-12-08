@@ -1500,9 +1500,10 @@ class Adapter::StreamRunner {
     if (count == 0) return status::kSuccess;
     if (!exec_) return status::kSuccess;
 
-    if (indexed && vertices && pipeline_->per_vertex_slots()) {
+    if (indexed && vertices && pipeline_->per_vertex_slots() && !(adapter_.caps_.features3 & graphics::kFeature3BoundedVertexReads)) {
       // The index values: every vertex the draw can reach must be inside the vertex buffers. (The lowest and highest index of the run, scanned once for each
-      // contents of the buffer: Adapter::IndexRange.)
+      // contents of the buffer: Adapter::IndexRange.) Not on a device that bounds the reads itself (kFeature3BoundedVertexReads): there a vertex past the end
+      // reads zeros, as Direct3D has it, and reading every index of every draw here - a pass over megabytes of indices a frame - was the price of refusing it.
       const bool strip = topology_ == Topology::TriangleStrip || topology_ == Topology::LineStrip || topology_ == Topology::TriangleFan;
       const uint64_t start = index_offset_ + uint64_t{first} * index_bytes_;
       const uint8_t cut = strip ? static_cast<uint8_t>(static_cast<uint32_t>(strip_cut_) + 1) : 0;

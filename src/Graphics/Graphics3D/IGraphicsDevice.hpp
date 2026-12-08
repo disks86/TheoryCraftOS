@@ -1548,6 +1548,10 @@ enum DeviceFeature3 : uint32_t {
   // A vertex buffer slot of stride 0 (GraphicsPipelineDesc::vertex_stride / slot_strides): every vertex, or instance, reads the same element; its attributes lie within
   // the first kMaxVertexStride bytes.
   kFeature3ZeroStride = 1u << 25,
+  // The device keeps a draw's vertex reads inside the vertex buffers itself: a vertex an index names past the end of a buffer reads zeros, or bytes of that same
+  // buffer, and nothing else (Vulkan's robustBufferAccess; Direct3D reads zeros there). Whoever records for a device without it must look at the index values of
+  // every indexed draw before it runs, since such a device follows an index wherever it points.
+  kFeature3BoundedVertexReads = 1u << 26,
   // With kFeature2ShadingRate: the device's coarse pixels stop at 2x2 - the 2x4, 4x2 and 4x4 rates are made 2x2 (Direct3D's AdditionalShadingRatesSupported FALSE; the
   // Venus device on hosts such as RADV whose fragment sizes end there). Without it a device that has the feature takes every rate.
   kFeature3CoarsePixels2x2Only = 1u << 23,

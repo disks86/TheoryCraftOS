@@ -125,6 +125,11 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
 * **Resources**: buffers are host-visible coherent memory the kernel maps (IBuffer::map is that memory); images are device-local, optimal and always in the GENERAL layout;
   CPU transfers go through a staging buffer, 0xAARRGGBB words or WidePixels' Vec4s, rows top first (Vulkan's own order: there are no flips anywhere). R8G8B8A8 images and
   8-bit storage images are RGBA with red and blue turned around on the CPU, as on virgl.
+* **The recording** (`CommandRecorder`, every device's): a command is 80 bytes (`PackedCommand`), and what only some commands have - a pass's targets, a texture's
+  sampler and view, a viewport or rectangle, a storage view - is in lists beside them; a device reads each as a `RecordedCommand` (the same fields, the large
+  ones by reference). It was 456 bytes a command, written by the thread that runs a stream and read again by the replay thread.
+* **Vertex reads are bounded by the host** (`robustBufferAccess`, enabled when the host has it): the device says so (`kFeature3BoundedVertexReads`), and the
+  Direct3D layer then does not read a draw's indices to check them against the vertex buffers.
 * **submit()** replays the `CommandRecorder` list (VirglDevice's refusals; nothing outlives a submit; a pass resets the pipeline) into a Vulkan command buffer, submits it
   and waits for its fence, so it is as synchronous as the interface says - unless the command buffer allows otherwise (`ICommandBuffer::defer_completion`, which the
   Direct3D layer's command buffers do: it reaches allocations only through `map()`, `read_back()` and the images' calls). Such a submit without stream output or a

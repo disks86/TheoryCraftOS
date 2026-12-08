@@ -219,6 +219,9 @@ DeviceInfo VenusDevice::info() const {
   // (a slot with no buffer is VK_NULL_HANDLE, robustness2's null descriptor: its attributes read 0, 0, 0 and 0 or 1 as the format has; Vulkan takes bindings of stride 0)
   if (c.null_descriptor) i.features3 |= kFeature3NullVertexBuffers;
   i.features3 |= kFeature3ZeroStride;
+  // (robustBufferAccess: an index that names a vertex past the end of a vertex buffer reads zeros or bytes of that same buffer - each is a VkBuffer of its own -, so
+  // nobody has to read a draw's indices first to see that they stay inside)
+  if (c.robust_buffer_access) i.features3 |= kFeature3BoundedVertexReads;
   i.sample_counts = sample_counts_ & ((1u << 2) | (1u << 4) | (1u << 8));
   if (i.sample_counts) i.features |= kFeatureMultisample | kFeatureDepthResolve, i.features2 |= kFeature2ColorResolveModes;
   // (gap pass 5, each where the host has what it takes: programmable sample positions - dynamic sample locations of one sample and of every offered count, a quad's
