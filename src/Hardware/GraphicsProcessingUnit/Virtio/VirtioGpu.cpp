@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu.hpp"
+#include "Hardware/Guest/QemuTestExit.hpp"
 #include "Utility/ByteStream.hpp"
 #include <new>
 #include "Kernel/Apic.hpp"
@@ -685,9 +686,11 @@ bool VirtioGpu::show_resource(uint32_t id, uint32_t width, uint32_t height) {
 // A blob of the host's 3D memory holding the desktop as rows of B8G8R8X8 pixels is what the monitors show: no pixel goes through the guest. The first frame
 // of a blob points the scanouts at it (each monitor of the layout at its rectangle); the frames after only say that it changed. False when this screen cannot
 // (no blobs, another size than the screen's) or the host will not (a blob it has no dma-buf of): the caller copies the pixels instead, and is not asked again
-// for that blob.
+// for that blob. Nor is it tried on a host whose display is not known to show a blob scanout (hardware::QemuDisplay): QEMU answers the command with success
+// there too and then shows nothing, so the screen would keep its last picture for good.
 bool VirtioGpu::show_host_pixels(uint32_t resource, uint32_t w, uint32_t h, uint32_t stride_bytes) {
   if (!ready_ || !has_blob() || !resource || resource == refused_blob_ || w != width() || h != height() || stride_bytes < w * 4) return false;
+  if (!QemuDisplay::shows_blob_scanouts()) return false;
   if (shown_resource_ != resource) {
     auto show = [&](uint32_t scanout, const virtio_gpu::Rect& r) {
       SetScanoutBlob blob{};
