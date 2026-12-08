@@ -75,6 +75,8 @@ class ByteBuffer {
     size_ += count;
     return true;
   }
+  // Room for `count` more bytes, so that appending them one part at a time does not grow - and copy - the buffer at each. False if memory ran out.
+  bool reserve_more(uint64_t count) { return count <= UINT64_MAX - size_ && reserve(size_ + count); }
   bool put_zeros(uint64_t count) {
     if (count > UINT64_MAX - size_ || !reserve(size_ + count)) [[unlikely]] return false;
     storage_.subview(size_, count).fill(0);

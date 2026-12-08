@@ -101,6 +101,7 @@
 #include "Graphics/GraphicsPool.hpp"
 #include "Graphics/SystemDxg.hpp"
 #include "Process/Win32k/Win32kWindowPictures.hpp"
+#include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
 #include "Kernel/Dxgkrnl/Adapter.hpp"
 #include "Kernel/Dxgkrnl/Conformance.hpp"
 #include "Graphics/SystemGraphics.hpp"
@@ -2939,6 +2940,18 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::puts(" (");
         console::put_dec(static_cast<int64_t>(gl_work.queue_full));
         console::puts(" for a full queue)\n");
+        {
+          // (what the Venus device wrote for it: docs/Venus.md)
+          const graphics::VenusWorkCounts venus = graphics::venus_work_counts();
+          static constexpr const char* kNames[graphics::VenusWorkCounts::kCount] = {"draws ", ", sets written ", ", descriptors ", ", sets bound ", ", constant blocks ", ", sets found written ",
+                                                                                   ", submits ", ", in the middle ", ", waits for a slot ", ", for a fence "};
+          console::puts("autorun: venus ");
+          for (uint32_t i = 0; i < graphics::VenusWorkCounts::kCount; ++i) {
+            console::puts(kNames[i]);
+            console::put_dec(static_cast<int64_t>(venus.counts[i]));
+          }
+          console::puts("\n");
+        }
         console::puts("autorun: direct3d pieces ");
         console::put_dec(static_cast<int64_t>(work.pieces));
         console::puts(", run by callers ");
@@ -2951,6 +2964,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         console::put_dec(static_cast<int64_t>(work.handed_over));
         console::puts(", refused ");
         console::put_dec(static_cast<int64_t>(work.handed_over_refused));
+        console::puts(", buffer writes ");
+        console::put_dec(static_cast<int64_t>(work.buffer_writes));
+        console::puts(" in ");
+        console::put_dec(static_cast<int64_t>(work.buffer_write_calls));
+        console::puts(" calls, KiB ");
+        console::put_dec(static_cast<int64_t>(work.buffer_write_bytes / 1024));
         console::puts("\n");
         const process::win32k::pictures::Counts shown = process::win32k::pictures::counts();      // (how the desktop showed what Direct3D programs presented)
         console::puts("autorun: window pictures drawn in place ");

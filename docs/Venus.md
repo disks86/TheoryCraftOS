@@ -144,6 +144,16 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
   resolve pipelines, scratch images and the shading-rate attachment (made once under a lock of their own, and kept), the slots and the device's memory
   window (the queue's lock, taken only for the moment a slot or memory is asked for). A bound texture's view and sampler are looked up by the first draw
   that uses the binding and kept while it stays bound.
+* **Descriptor sets are kept by what they hold** (`VenusPipeline::set_for`, `SetCache`): a variant's sets are found by a hash of their writes - views,
+  samplers, the constants' ring -, so a draw whose bindings some set already holds (the material of an earlier draw, or of the frame before) gets that
+  set and nothing is written; only a set no recording and no pending submit uses (`users`, a bit a slot) is written again, and only once the variant has
+  1024 (`kKept`). A set that names a buffer view or a storage buffer is written for its draw alone (those live no longer than the recording, or may be
+  destroyed while the set is kept), and when an image destroys its views the device's set epoch moves on (`views_destroyed`), which takes every set
+  written before out of the lookup - a view's handle may be given to another view. Heaven's Direct3D 11 wrote 377 sets a frame (3 770 descriptors,
+  each a command the host decodes); it writes 1.4 now and finds the rest written. The frame rate did not change with it (141.7 and 140.7 FPS as a pair):
+  the program's own thread is what limits Heaven, not the kernel's stream thread or the host.
+* **What the device did** is counted (`venus_work_counts`, printed by the autorun: draws, sets written and found written, descriptors, sets bound,
+  constant blocks, submits, waits for a slot and for a fence).
 * **Vertex reads are bounded by the host** (`robustBufferAccess`, enabled when the host has it): the device says so (`kFeature3BoundedVertexReads`), and the
   Direct3D layer then does not read a draw's indices to check them against the vertex buffers.
 * **submit()** ends the recording's command buffer (nothing outlives a submit; a pass resets the pipeline) and submits it, with a command buffer ahead of it that

@@ -366,6 +366,7 @@ VenusSlot* VenusDevice::acquire_slot() {
     // (the oldest pending submit's: the host has had the ones after it for as long)
     VenusSlot* oldest = oldest_pending_locked();
     if (!oldest) [[unlikely]] break;
+    venus_count(VenusWorkCounts::kSlotWaits, 1);
     settle_slot_locked(*oldest);
   }
   VenusSlot* take = nullptr;
@@ -498,6 +499,7 @@ bool VenusDevice::bind_sparse(const VkBindSparseInfo& info) {
 
 bool VenusDevice::wait_fence(VkFence fence) {
   // (the backend polls the host; 20 s, as virgl's 3D commands wait for a cold shader compile)
+  venus_count(VenusWorkCounts::kFenceWaits, 1);
   const VkResult r = vk().WaitForFences(device(), 1, &fence, VK_TRUE, 20ull * 1000 * 1000 * 1000);
   vk().ResetFences(device(), 1, &fence);
   return r == VK_SUCCESS;
@@ -1183,6 +1185,7 @@ VenusImage::VenusImage(VenusDevice& device, const ImageDesc& desc) : device_(dev
 
 VenusImage::~VenusImage() {
   const TcosKernelVulkan& vk = device_.vk();
+  if (views_.count()) device_.views_destroyed();   // (the descriptor sets that name them are not looked up again)
   for (const View& v : views_) vk.DestroyImageView(device_.device(), v.view, nullptr);
   for (const Target& t : targets_) vk.DestroyImageView(device_.device(), t.view, nullptr);
   if (image_) vk.DestroyImage(device_.device(), image_, nullptr);
@@ -1351,6 +1354,7 @@ bool VenusImage::make_sparse(const ImageResidency& r) {
       shaped = true;
   if (!shaped) return false;   // (Direct3D's tile is not the host's block for this format: no residency)
   // the old image goes (the memory manager writes the contents after the binding)
+  if (views_.count()) device_.views_destroyed();
   for (const View& v : views_) vk.DestroyImageView(device_.device(), v.view, nullptr);
   for (const Target& t : targets_) vk.DestroyImageView(device_.device(), t.view, nullptr);
   views_.clear(), targets_.clear();

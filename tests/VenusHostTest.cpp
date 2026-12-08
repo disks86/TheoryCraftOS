@@ -417,6 +417,108 @@ int main() {
     if (fs) locked.destroy_shader_module(fs);
     if (vs) locked.destroy_shader_module(vs);
   }
+  // The descriptor sets a pipeline keeps (VenusPipeline::set_for): a draw whose bindings a set already holds gets that set and writes nothing; a texture
+  // that is destroyed takes what named it out of the lookup, whatever handle the next one gets; and past the sets a variant keeps, the free ones are
+  // written again without a draw getting another draw's textures.
+  {
+    static const char kVs[] = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[0]\n  2: END\n";
+    static const char kFs[] = "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n  0: TEX OUT[0], IN[0], SAMP[0], 2D\n  1: END\n";
+    graphics::ShaderModuleDesc vd, fd;
+    vd.stage = graphics::ShaderStage::Vertex, vd.tgsi = kVs;
+    fd.stage = graphics::ShaderStage::Fragment, fd.tgsi = kFs;
+    graphics::IShaderModule* vs = device.create_shader_module(vd);
+    graphics::IShaderModule* fs = device.create_shader_module(fd);
+    graphics::GraphicsPipelineDesc pd;
+    pd.vertex_shader = vs, pd.fragment_shader = fs, pd.vertex_stride = 16, pd.attribute_count = 1;
+    pd.attributes[0] = {0, graphics::VertexFormat::Float4, 0};
+    pd.cull_mode = graphics::CullMode::None;
+    graphics::IPipeline* pipe = vs && fs ? device.create_graphics_pipeline(pd) : nullptr;
+    const float tri[12] = {-1, -1, 0.5f, 1, 3, -1, 0.5f, 1, -1, 3, 0.5f, 1};
+    graphics::IBuffer* vb = device.create_buffer(sizeof tri, graphics::kBufferVertex);
+    if (vb) {
+      memcpy(vb->map().data(), tri, sizeof tri);
+      vb->unmap();
+    }
+    graphics::IImage* target = device.create_image({{4, 4}, graphics::Format::B8G8R8A8Unorm, graphics::kImageColorAttachment | graphics::kImageSampled});
+    graphics::ICommandBuffer* cb = device.create_command_buffer();
+    auto texture_of = [&](uint32_t colour) {
+      graphics::IImage* t = device.create_image({{1, 1}, graphics::Format::B8G8R8A8Unorm, graphics::kImageSampled});
+      if (t && !t->write_pixels(ArrayView<const uint32_t>(&colour, 1))) device.destroy_image(t), t = nullptr;
+      return t;
+    };
+    // draws the target full of each of `textures` in turn (the last one stays), each through the sampler of its number in `bias`, and reads a pixel
+    auto drawn = [&](ArrayView<graphics::IImage* const> textures, uint32_t first_bias, uint32_t* pixel) {
+      graphics::RenderPassBegin pass;
+      pass.color = target;
+      pass.clear_color = true;
+      cb->begin();
+      cb->begin_render_pass(pass);
+      cb->bind_pipeline(pipe);
+      cb->bind_vertex_buffer(vb);
+      uint32_t bias = first_bias;
+      for (graphics::IImage* t : textures) {
+        graphics::SamplerDesc sampler;
+        sampler.lod_bias = static_cast<float>(bias++) / 1024.0f;   // (a sampler of its own for each number: a set's content of its own)
+        cb->bind_texture(0, t, sampler);
+        cb->draw(3);
+      }
+      cb->end_render_pass();
+      uint32_t px[16] = {};
+      const bool ok = cb->end() && device.submit(cb) && target->read_pixels(ArrayView<uint32_t>(px, 16));
+      *pixel = px[5];
+      return ok;
+    };
+    auto count = [](uint32_t which) { return graphics::venus_work_counts().counts[which]; };
+    bool ok = pipe && vb && target && cb;
+    uint32_t px = 0;
+    // (the same two textures drawn again: the second time no set is written)
+    graphics::IImage* red = ok ? texture_of(0xFFFF0000) : nullptr;
+    graphics::IImage* blue = ok ? texture_of(0xFF0000FF) : nullptr;
+    ok = ok && red && blue;
+    graphics::IImage* const both[] = {blue, red, blue, red};
+    ok = ok && drawn(ArrayView<graphics::IImage* const>(both, 4).first(2), 0, &px) && px == 0xFFFF0000;
+    const uint64_t written = count(graphics::VenusWorkCounts::kSetsWritten), reused = count(graphics::VenusWorkCounts::kSetsReused);
+    ok = ok && drawn(ArrayView<graphics::IImage* const>(both, 4).subview(1, 2), 1, &px) && px == 0xFF0000FF;   // (red with sampler 1 is held, blue with 2 is new)
+    ok = ok && drawn(ArrayView<graphics::IImage* const>(both, 4).first(2), 0, &px) && px == 0xFFFF0000;
+    const uint64_t written_after = count(graphics::VenusWorkCounts::kSetsWritten), reused_after = count(graphics::VenusWorkCounts::kSetsReused);
+    const bool found = ok && written_after == written + 1 && reused_after == reused + 3;
+    printf("  descriptor sets kept: %s (written %llu, found written %llu)\n", found ? "right" : "FAILED", static_cast<unsigned long long>(written_after - written),
+           static_cast<unsigned long long>(reused_after - reused));
+    if (!found) ++g_failed;
+    // (a texture destroyed and another made, which may get its handles: the draw shows the new one's colour, every time)
+    bool fresh = ok;
+    for (uint32_t i = 0; fresh && i < 16; ++i) {
+      const uint32_t colour = 0xFF000000 | (i * 16 + 8) << 8 | (i & 1 ? 0xFF : 0);
+      device.destroy_image(red);
+      red = texture_of(colour);
+      graphics::IImage* const one[] = {red};
+      fresh = red && drawn(ArrayView<graphics::IImage* const>(one, 1), 0, &px) && px == colour;
+    }
+    printf("  descriptor sets, a texture made again: %s (0x%08x)\n", fresh ? "right" : "FAILED", px);
+    if (!fresh) ++g_failed;
+    // (more contents than a variant keeps sets, over three submits: the sets of the first are written again for the third's, and each draw still has
+    // its own texture - the last draw of each submit is read)
+    bool turned = fresh && red && blue;
+    {
+      std::vector<graphics::IImage*> many(700);
+      for (uint32_t pass = 0; turned && pass < 4; ++pass) {
+        for (uint32_t i = 0; i < many.size(); ++i) many[i] = (i + pass) & 1 ? red : blue;
+        const uint32_t want = (many.size() - 1 + pass) & 1 ? px : 0xFF0000FF;   // (px: red's colour now)
+        uint32_t got = 0;
+        turned = drawn(ArrayView<graphics::IImage* const>(many.data(), many.size()), 16 + (pass % 2) * 700, &got) && got == want;
+      }
+    }
+    printf("  descriptor sets, more than are kept: %s\n", turned ? "right" : "FAILED");
+    if (!turned) ++g_failed;
+    if (cb) device.destroy_command_buffer(cb);
+    if (blue) device.destroy_image(blue);
+    if (red) device.destroy_image(red);
+    if (target) device.destroy_image(target);
+    if (vb) device.destroy_buffer(vb);
+    if (pipe) device.destroy_pipeline(pipe);
+    if (fs) device.destroy_shader_module(fs);
+    if (vs) device.destroy_shader_module(vs);
+  }
   // what format_caps says of each format is what create_image does (the kernel hands the caps to user mode as format support)
   for (uint32_t fi = 64; fi < 128; ++fi) {
     const graphics::Format f = static_cast<graphics::Format>(fi);

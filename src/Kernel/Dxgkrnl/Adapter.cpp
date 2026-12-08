@@ -53,7 +53,15 @@ WorkCounts work_counts() {
   c.caller_ns = __atomic_load_n(&g_work_counts.caller_ns, __ATOMIC_RELAXED);
   c.handed_over = __atomic_load_n(&g_work_counts.handed_over, __ATOMIC_RELAXED);
   c.handed_over_refused = __atomic_load_n(&g_work_counts.handed_over_refused, __ATOMIC_RELAXED);
+  c.buffer_write_calls = __atomic_load_n(&g_work_counts.buffer_write_calls, __ATOMIC_RELAXED);
+  c.buffer_writes = __atomic_load_n(&g_work_counts.buffer_writes, __ATOMIC_RELAXED);
+  c.buffer_write_bytes = __atomic_load_n(&g_work_counts.buffer_write_bytes, __ATOMIC_RELAXED);
   return c;
+}
+void count_buffer_writes(uint64_t buffers, uint64_t bytes) {
+  __atomic_fetch_add(&g_work_counts.buffer_write_calls, 1, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_work_counts.buffer_writes, buffers, __ATOMIC_RELAXED);
+  __atomic_fetch_add(&g_work_counts.buffer_write_bytes, bytes, __ATOMIC_RELAXED);
 }
 void count_handed_over(bool refused) { __atomic_fetch_add(refused ? &g_work_counts.handed_over_refused : &g_work_counts.handed_over, 1, __ATOMIC_RELAXED); }
 void set_pipeline_trace(PipelineTrace trace) { g_pipeline_trace = trace; }
@@ -4258,12 +4266,17 @@ ContextObject* Adapter::sole_user(const Allocation& a) const {
   return nullptr;
 }
 
-NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes) {
+NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes, const SharedPointer<ByteBuffer>* owner) {
   if (!a || !a->is_buffer()) [[unlikely]] return status::kInvalidParameter;
   const uint64_t size = a->backing().size();
   if (offset > size || bytes.size() > size - offset) [[unlikely]] return status::kInvalidParameter;
   UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
-  if (!s || !s->commands.append(bytes)) [[unlikely]] return status::kNoMemory;
+  if (!s) [[unlikely]] return status::kNoMemory;
+  if (owner && *owner) {
+    s->held = *owner, s->held_bytes = bytes;
+  } else if (!s->commands.append(bytes)) [[unlikely]] {
+    return status::kNoMemory;
+  }
   s->value = offset;
   if (!s->allocations.push_back(a)) [[unlikely]] return status::kNoMemory;
   s->kind = SubmissionKind::Write;   // (from here on the submission owes the allocation a write_done)
@@ -4277,9 +4290,10 @@ void Adapter::execute_write(Submission& s) {
   Allocation& a = *s.allocations[0];
   complete_pending_results(a);
   if (a.gpu_newer() && !a.manager().read_back(a)) return;
+  const ConstByteView bytes = s.held ? s.held_bytes : s.commands.view();
   ByteView into;
-  if (!a.writable_backing().try_subview(s.value, s.commands.size(), &into) || !into.copy_from(s.commands.view())) return;
-  a.manager().note_cpu_write_range(a, s.value, s.commands.size());
+  if (!a.writable_backing().try_subview(s.value, bytes.size(), &into) || !into.copy_from(bytes)) return;
+  a.manager().note_cpu_write_range(a, s.value, bytes.size());
 }
 
 ContextObject* Adapter::sole_heap_user(const DescriptorHeapObject& heap) const {

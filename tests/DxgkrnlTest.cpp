@@ -1136,7 +1136,16 @@ void test_handed_over() {
       const float v[21] = {-1, -1, 0.5f, c, 0, 1 - c, 1, 3, -1, 0.5f, c, 0, 1 - c, 1, -1, 3, 0.5f, c, 0, 1 - c, 1};
       Kernel::BufferWrite w;
       w.allocation = vb, w.bytes = floats(v, 21);
-      ok = ok && e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1)) == status::kSuccess;
+      if (i & 1) {
+        // (every other one in a buffer the kernel keeps instead of a copy - an escape's request -, which nobody else holds once the call is back: the
+        // write handed over, and the one queued behind the stream, have it until the bytes are in the vertex buffer)
+        SharedPointer<ByteBuffer> kept = SharedPointer<ByteBuffer>::make(e.allocator, e.allocator);
+        ok = ok && kept && kept->append(w.bytes);
+        if (ok) w.bytes = kept->view();
+        ok = ok && e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1), &kept) == status::kSuccess;
+      } else {
+        ok = ok && e.kernel.write_buffers(kPid, ArrayView<const Kernel::BufferWrite>(&w, 1)) == status::kSuccess;
+      }
       CommandWriter s(e.allocator);
       s.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
       s.bind_pipeline(pipe);

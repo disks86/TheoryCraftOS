@@ -295,7 +295,9 @@ class Kernel {
     uint64_t offset = 0;
     ConstByteView bytes;
   };
-  NtStatus write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes);
+  // (`owner`: the buffer the writes' bytes lie in, which whoever keeps them for later - a write handed over, a write queued behind the work that uses the
+  // buffer - then keeps instead of a copy of the bytes: an escape's request, megabytes of a game's constants for every list)
+  NtStatus write_buffers(ProcessId pid, ArrayView<const BufferWrite> writes, const SharedPointer<ByteBuffer>* owner = nullptr);
   // Reads bytes of buffers into `out`, one range after another (each padded to a word): queued work that uses one is run first and query results due in the range
   // are counted, as for a lock; what the GPU wrote there comes back from the device (that range alone: VidMm::read_back_range). Checked first, as write_buffers.
   struct BufferRead {
@@ -342,7 +344,8 @@ class Kernel {
   NtStatus destroy_pipeline(ProcessId pid, Handle pipeline);
   // A driver escape: the reply goes into `reply`, *reply_bytes of it. Every byte below *reply_bytes is written by the call - through a ByteWriter from the start of
   // `reply`, with no reserved holes - so the caller need not clear the buffer first (win32k does not: replies of a stream's size were a twentieth of the cost).
-  NtStatus escape(ProcessId pid, Handle device, ConstByteView request, ByteView reply, uint32_t* reply_bytes);
+  // (`owner`: the buffer `request` is the bytes of, when the caller made it one that can be kept - write_buffers)
+  NtStatus escape(ProcessId pid, Handle device, ConstByteView request, ByteView reply, uint32_t* reply_bytes, const SharedPointer<ByteBuffer>* owner = nullptr);
 
   // Runs every adapter's queues. Called by every call that can unblock work; a kernel thread may call it too.
   bool pump();
@@ -372,7 +375,7 @@ class Kernel {
   bool defer(UniquePointer<Deferred>& entry);
   void drain_locked();
   NtStatus render_locked(ProcessId pid, Handle context, UniquePointer<Submission> stream, ConstByteView commands, ArrayView<const Handle> allocation_list);
-  NtStatus write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes);
+  NtStatus write_buffers_locked(ProcessId pid, ArrayView<const BufferWrite> writes, const SharedPointer<ByteBuffer>* owner = nullptr);
   NtStatus write_descriptors_locked(ProcessId pid, ConstByteView request);
   NtStatus signal_sync_gpu_locked(ProcessId pid, Handle context, Handle sync, uint64_t value, bool handed_over);
   void make_room_locked(Adapter& adapter, ContextObject& context, uint64_t bytes);
@@ -385,7 +388,7 @@ class Kernel {
   bool pump_locked();
   // Work was queued: the signal's thread runs it, or (without one) this thread now.
   void queued_locked();
-  NtStatus escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply);
+  NtStatus escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply, const SharedPointer<ByteBuffer>* owner);
   void destroy_device_locked(Process& p, Handle device);
   void close_process_locked(ProcessId pid);
   NtStatus create_shader_locked(Process& p, Handle device, const ShaderDesc& desc, Handle* shader);

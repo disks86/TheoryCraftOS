@@ -259,7 +259,10 @@ struct Submission {
   uint64_t value = 0;
   // Present: allocations[0] is the source, allocations[1] the destination (if any).
   PresentArgs present;
-  // Write: `commands` are the bytes that go into the buffer allocations[0] at offset `value`, once the work queued before it has run.
+  // Write: `commands` are the bytes that go into the buffer allocations[0] at offset `value`, once the work queued before it has run - or `held_bytes`, of
+  // the buffer `held` that the write keeps (the request they came in: Kernel::write_buffers), when that is set.
+  SharedPointer<ByteBuffer> held;
+  ConstByteView held_bytes;
   // Descriptors: these go into the heap heaps[0], once the streams queued before it - which read the heap when they run - have run.
   List<QueuedDescriptor> descriptors;
 };

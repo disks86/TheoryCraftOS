@@ -241,10 +241,26 @@ static_assert(kVenusSystemRow != kRasterizerRegister && kVenusSystemRow >= kSamp
 constexpr uint32_t kVariantSampleLocations = 1u << 0;   // the sample positions set (kFeature2SamplePositions) are the rasterizer's: dynamic sample locations
 constexpr uint32_t kVariantViewOffsets = 1u << 1;       // view instancing adds to the primitives' viewport and layer (kFeature2ViewInstancing): the last stage writes both
 
+// One write of a descriptor set: what a set holds is its writes, in the order VenusCommands::bind_resources makes them.
+// (No member has an initializer: bind_resources has room for the most writes a set can have and fills what the variant has - initializing all of it was
+// some kilobytes written for every draw.)
+struct VenusSetWrite {
+  uint32_t binding;
+  VkDescriptorType type;
+  VkSampler sampler;
+  VkImageView view;
+  VkBuffer buffer;
+  VkDeviceSize offset, range;
+  VkBufferView texel;
+  bool operator==(const VenusSetWrite& o) const {
+    return binding == o.binding && type == o.type && sampler == o.sampler && view == o.view && buffer == o.buffer && offset == o.offset && range == o.range && texel == o.texel;
+  }
+};
+
 class VenusPipeline final : public IPipeline {
  public:
-  VenusPipeline(VenusDevice& device, const GraphicsPipelineDesc& desc) : device_(device), desc_(desc), variants_(device.allocator()), sets_(device.allocator()) {}
-  VenusPipeline(VenusDevice& device, const VenusShaderModule* compute) : device_(device), compute_(compute), variants_(device.allocator()), sets_(device.allocator()) {}
+  VenusPipeline(VenusDevice& device, const GraphicsPipelineDesc& desc) : device_(device), desc_(desc), variants_(device.allocator()) {}
+  VenusPipeline(VenusDevice& device, const VenusShaderModule* compute) : device_(device), compute_(compute), variants_(device.allocator()) {}
   ~VenusPipeline();
   bool compute() const { return compute_ != nullptr; }
   // The recording that noted the pipeline last (VenusCommands::note_pipeline: each draw notes its pipeline, and a recording keeps each once). Recordings on
@@ -272,6 +288,28 @@ class VenusPipeline final : public IPipeline {
     return rows;
   }
 
+  // A variant's descriptor sets, each field in a list of its own (the walks - who uses a set, which hash it has - read one field of many sets). A set is
+  // found by the hash of what it holds (`heads`, then `next`: a chain for each of kBuckets), and holds it as long as the device's set epoch is the one it
+  // was written in - VenusDevice::set_epoch, which moves on when an image's views are destroyed and their handles may name other views.
+  struct SetCache {
+    static constexpr uint32_t kBuckets = 256;   // (a power of two)
+    static constexpr uint32_t kNone = ~0u;
+    // (so many sets are made before one that is free is written again and what it held forgotten: more than a scene's materials by some way)
+    static constexpr uint32_t kKept = 1024;
+    explicit SetCache(allocators::IAllocator& a) : sets(a), pools(a), users(a), hashes(a), epochs(a), next(a), contents(a) {
+      for (uint32_t& h : heads) h = kNone;
+    }
+    uint32_t stride = 0;                  // (the writes of a set: the same for every set of a variant)
+    uint32_t cursor = 0;                  // (where the next free set is looked for once kKept are made)
+    uint32_t heads[kBuckets];
+    List<VkDescriptorSet> sets;
+    List<VkDescriptorPool> pools;
+    List<uint32_t> users;                 // (a bit for each slot whose recording uses the set; 0: free to be written again)
+    List<uint64_t> hashes;
+    List<uint64_t> epochs;                // (the set epoch it was written in; 0: not in a chain)
+    List<uint32_t> next;
+    List<VenusSetWrite> contents;         // (`stride` for each set)
+  };
   // A variant made for one binding shape.
   struct Variant {
     VenusVariantKey key;
@@ -285,14 +323,17 @@ class VenusPipeline final : public IPipeline {
     const VenusShaderModule* stage_module[tgsi::kMaxStages] = {};   // (whose TgsiBindings number the stage's storage)
     uint32_t stage_count = 0;
     bool constants = false;
-    uint32_t set_cursor = 0;          // (where in the pipeline's sets the next free one of this variant is looked for: next_set; under the device's pipeline lock)
+    UniquePointer<SetCache> sets;     // (the variant's descriptor sets: set_for; under the device's pipeline lock)
   };
   // The variant for `key`, made on first use. nullptr when the shaders do not compile for it or the host refuses the pipeline. (Takes the device's pipeline
-  // lock: what it gives stays where it is, and nothing of it but set_cursor changes once it is made.)
+  // lock: what it gives stays where it is, and nothing of it but its sets changes once it is made.)
   Variant* variant(const VenusVariantKey& key);
-  // A descriptor set of the variant's layout that no recording and no submit still running uses (made once, reused by later ones), marked as the slot's.
-  // nullptr when the pool is out of sets. (Takes the device's pipeline lock.)
-  VkDescriptorSet next_set(Variant& v, uint32_t slot);
+  // A descriptor set of the variant's layout that holds `content` (what `writes` write, one for one), marked as used by the slot's recording. The variant
+  // keeps the sets it has written by what is in them: a draw whose bindings some set already holds - the same material as an earlier draw, or as a frame
+  // before - gets that set and nothing is written (`reused`); otherwise a set no recording and no submit still running uses is written here. `keep` false:
+  // the content is not looked up later (it names what lives no longer than the recording). nullptr when the pool is out of sets. (Takes the device's
+  // pipeline lock, and writes the set under it: a recording on another thread that finds the set finds it written.)
+  VkDescriptorSet set_for(Variant& v, uint32_t slot, ArrayView<VkWriteDescriptorSet> writes, ArrayView<const VenusSetWrite> content, bool keep, bool* reused);
   // The sets the recording of slot `slot` used are free again (its submit is through, or it was given up). (Takes the device's pipeline lock.)
   void reset_sets(uint32_t slot);
 
@@ -306,13 +347,6 @@ class VenusPipeline final : public IPipeline {
   uint8_t binding_slot_[kMaxVertexBuffers] = {};
   uint32_t binding_count_ = 0;
   Hive<Variant> variants_;   // (pointers to variants stay valid while others are made)
-  struct Set {
-    const Variant* variant = nullptr;
-    VkDescriptorSet set = nullptr;
-    VkDescriptorPool pool = nullptr;
-    uint16_t user = 0;   // (the slot, plus one, of the recording that uses it; 0: free)
-  };
-  List<Set> sets_;
 };
 
 // What a recording has for itself until the GPU is through with it (VenusDevice.hpp, "Slots"). Its state and numbers are the device's, under the queue's

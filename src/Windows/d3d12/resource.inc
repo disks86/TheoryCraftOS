@@ -172,7 +172,19 @@ static void res_push_batch(Dev *dev, PushEntry *e, UINT n) {
   if (!n) return;
   SIZE_T bytes = 8 + (SIZE_T)n * 16;
   for (UINT i = 0; i < n; ++i) bytes += (SIZE_T)((e[i].hi - e[i].lo + 3) & ~(UINT64)3);
-  UINT *request = mem_alloc(bytes);
+  /* (the request in memory that is kept from one submission to the next - under g_lock, as res_push_all calls this -: megabytes of a game's constants, allocated and
+   * freed for every list, were the heap's work) */
+  static UINT *scratch;
+  static SIZE_T scratch_bytes;
+  if (bytes > scratch_bytes) {
+    const SIZE_T wanted = bytes < (256u << 10) ? (256u << 10) : bytes;
+    UINT *bigger = mem_alloc(wanted);
+    if (bigger) {
+      if (scratch) mem_free(scratch);
+      scratch = bigger, scratch_bytes = wanted;
+    }
+  }
+  UINT *request = bytes <= scratch_bytes ? scratch : NULL;
   NTSTATUS st = (NTSTATUS)0xC0000017;
   if (request) {
     UINT w = 0;
@@ -192,7 +204,6 @@ static void res_push_batch(Dev *dev, PushEntry *e, UINT n) {
       data += (size + 3) & ~(SIZE_T)3;
     }
     st = kmt_escape(dev->adapter, dev->kdev, request, (UINT)bytes);
-    mem_free(request);
   }
   for (UINT i = 0; i < n; ++i) {
     Resource *r = e[i].r;
