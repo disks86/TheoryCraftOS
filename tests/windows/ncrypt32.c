@@ -37,6 +37,9 @@
 #define NAME "ncrypt32"
 #define KEY_NAME L"TheoryCraftOS ncrypt32 key1"
 #endif
+#ifndef STATUS_NOT_SUPPORTED
+#define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
+#endif
 
 static int g_passed, g_failed;
 static void check(int ok, const char *what) {
@@ -309,6 +312,111 @@ static void des_family(NCRYPT_PROV_HANDLE provider) {
   BCryptDestroyKey(bkey);
 }
 
+/* DESX and RC2: bcrypt.dll's handles against OpenSSL (desx-cbc, rc2-ecb/cbc/cfb, rc2-40-cbc, rc2-64-cbc) and RFC 2268, the effective key
+ * length set on a provider and on a key, and ncrypt keys of both generated, exported and used. */
+static void desx_rc2(NCRYPT_PROV_HANDLE provider) {
+  BCRYPT_KEY_HANDLE bkey = NULL;
+  BYTE out[48], back[48], ivb[8];
+  ULONG bsize = 0;
+  DWORD value = 0;
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptGenerateSymmetricKey(BCRYPT_DESX_CBC_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 24, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, ivb, 8, out, sizeof out, &bsize, 0) == 0 && bsize == 24 &&
+        hex_is(out, 24, "5d8ca310632e279a8c5d82b0010fa087784b8a327c6ae74d"), "BCRYPT_DESX_CBC_ALG_HANDLE: OpenSSL's desx-cbc");
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptDecrypt(bkey, out, 24, NULL, ivb, 8, back, sizeof back, &bsize, 0) == 0 && bsize == 24 && memcmp(back, kTdesPlain, 24) == 0, "and back");
+  check(BCryptGetProperty(bkey, BCRYPT_KEY_LENGTH, (BYTE *)&value, sizeof value, &bsize, 0) == 0 && value == 192, "a DESX key is 192 bits");
+  BCryptDestroyKey(bkey);
+  check(BCryptGenerateSymmetricKey(BCRYPT_DESX_ECB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == STATUS_INVALID_PARAMETER, "and no other length");
+
+  check(BCryptGenerateSymmetricKey(BCRYPT_RC2_ECB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, NULL, 0, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "428e4f82ef4f85e83b1eaf84998224f3b360c3836da727ad"), "BCRYPT_RC2_ECB_ALG_HANDLE: rc2-ecb, 128 bits");
+  check(BCryptGetProperty(bkey, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, &bsize, 0) == 0 && value == 128 && bsize == 4,
+        "its effective key length is the key's own, 128");
+  BCryptDestroyKey(bkey);
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptGenerateSymmetricKey(BCRYPT_RC2_CFB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == 0 &&
+        BCryptSetProperty(bkey, L"MessageBlockLength", (BYTE *)&(DWORD){8}, 4, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, ivb, 8, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "382dace23807ced728be4220e34098a2a52fcb2ef2fab776"), "BCRYPT_RC2_CFB_ALG_HANDLE with 8-byte feedback: rc2-cfb");
+  BCryptDestroyKey(bkey);
+
+  BCRYPT_ALG_HANDLE rc2 = NULL;
+  check(BCryptOpenAlgorithmProvider(&rc2, BCRYPT_RC2_ALGORITHM, NULL, 0) == 0, "BCryptOpenAlgorithmProvider: RC2");
+  BCRYPT_KEY_LENGTHS_STRUCT lengths = {0};
+  check(BCryptGetProperty(rc2, BCRYPT_KEY_LENGTHS, (BYTE *)&lengths, sizeof lengths, &bsize, 0) == 0 && lengths.dwMinLength == 16 &&
+        lengths.dwMaxLength == 128 && lengths.dwIncrement == 8, "keys of 16 to 128 bits in steps of 8");
+  check(BCryptGetProperty(rc2, BCRYPT_BLOCK_LENGTH, (BYTE *)&value, sizeof value, &bsize, 0) == 0 && value == 8, "8-byte blocks");
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptGenerateSymmetricKey(rc2, &bkey, NULL, 0, (BYTE *)kTdesKey, 5, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, ivb, 8, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "78c1b543810255222067af7a5c03d131d825198f3b6d02d3"), "a 40-bit key in CBC: rc2-40-cbc");
+  BCryptDestroyKey(bkey);
+  check(BCryptGenerateSymmetricKey(rc2, &bkey, NULL, 0, (BYTE *)kTdesKey, 1, 0) == STATUS_INVALID_PARAMETER &&
+        BCryptGenerateSymmetricKey(rc2, &bkey, NULL, 0, (BYTE *)kTdesKey, 17, 0) == STATUS_INVALID_PARAMETER, "but not of 8 or 136 bits");
+  /* RFC 2268's sixth and seventh vectors: the same 128-bit key with an effective length of 64 bits (set on the provider), then 128 (on the key) */
+  static const BYTE rfc_key[16] = {0x88, 0xbc, 0xa9, 0x0e, 0x90, 0x87, 0x5a, 0x7f, 0x0f, 0x79, 0xc3, 0x84, 0x62, 0x7b, 0xaf, 0xb2};
+  static const BYTE zero[8] = {0};
+  value = 64;
+  check(BCryptSetProperty(rc2, BCRYPT_CHAINING_MODE, (BYTE *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) == 0 &&
+        BCryptSetProperty(rc2, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, 0) == 0, "BCRYPT_EFFECTIVE_KEY_LENGTH of 64 on the provider");
+  check(BCryptGenerateSymmetricKey(rc2, &bkey, NULL, 0, (BYTE *)rfc_key, 16, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)zero, 8, NULL, NULL, 0, out, sizeof out, &bsize, 0) == 0 && hex_is(out, 8, "1a807d272bbe5db1"),
+        "a key made after it has it: RFC 2268's vector 6");
+  value = 128;
+  check(BCryptSetProperty(bkey, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)zero, 8, NULL, NULL, 0, out, sizeof out, &bsize, 0) == 0 && hex_is(out, 8, "2269552ab0f85ca6"),
+        "128 set on the key: vector 7");
+  value = 0;
+  check(BCryptSetProperty(bkey, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, 0) == STATUS_INVALID_PARAMETER, "0 bits is no length");
+  check(BCryptGetProperty(bkey, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, &bsize, 0) == 0 && value == 128, "and leaves 128");
+  BCryptDestroyKey(bkey);
+  BCRYPT_ALG_HANDLE aes = NULL;
+  BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, NULL, 0);
+  check(BCryptGetProperty(aes, BCRYPT_EFFECTIVE_KEY_LENGTH, (BYTE *)&value, sizeof value, &bsize, 0) == STATUS_NOT_SUPPORTED, "AES has no effective key length");
+  BCryptCloseAlgorithmProvider(aes, 0);
+  BCryptCloseAlgorithmProvider(rc2, 0);
+
+  /* ncrypt: a 64-bit RC2 key and a DESX key, generated, exported, imported again and used */
+  NCRYPT_KEY_HANDLE key = 0, again = 0;
+  DWORD size = 0, policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG, length = 64;
+  BYTE exported[100];
+  check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_RC2_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: RC2");
+  check_status(NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&length, sizeof length, 0), ERROR_SUCCESS, "of 64 bits");
+  length = 60;
+  check_status(NCryptSetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&length, sizeof length, 0), NTE_INVALID_PARAMETER, "(not 60)");
+  NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&policy, sizeof policy, 0);
+  check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "NCryptFinalizeKey generates it");
+  check(NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&value, sizeof value, &size, 0) == ERROR_SUCCESS && value == 64, "64 bits long");
+  check(NCryptExportKey(key, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, exported, sizeof exported, &size, 0) == ERROR_SUCCESS &&
+        size == sizeof(NCRYPT_KEY_BLOB_HEADER) + sizeof L"RC2" + sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + 8, "exported as a CipherKeyBlob of 8 bytes");
+  check(NCryptImportKey(provider, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, &again, exported, size, 0) == ERROR_SUCCESS, "which imports again");
+  check(NCryptEncrypt(key, (BYTE *)kTdesPlain, 24, NULL, out, sizeof out, &size, 0) == ERROR_SUCCESS && size == 24 &&
+        NCryptDecrypt(again, out, 24, NULL, back, sizeof back, &size, 0) == ERROR_SUCCESS && memcmp(back, kTdesPlain, 24) == 0,
+        "and the copy decrypts what the key encrypts");
+  NCryptFreeObject(again);
+  NCryptFreeObject(key);
+
+  key = 0;
+  check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_DESX_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: DESX");
+  NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&policy, sizeof policy, 0);
+  check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "NCryptFinalizeKey generates it");
+  check(NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&value, sizeof value, &size, 0) == ERROR_SUCCESS && value == 192, "192 bits long");
+  const DWORD at = sizeof(NCRYPT_KEY_BLOB_HEADER) + sizeof L"DESX" + sizeof(BCRYPT_KEY_DATA_BLOB_HEADER);
+  int parity = NCryptExportKey(key, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, exported, sizeof exported, &size, 0) == ERROR_SUCCESS && size == at + 24;
+  for (DWORD i = 0; parity && i < 8; ++i) parity = __builtin_popcount(exported[at + i]) & 1;
+  check(parity, "exported: 24 bytes, the DES key's of odd parity");
+  BYTE iv[8];
+  memcpy(iv, kTdesIv, 8);
+  NCRYPT_CIPHER_PADDING_INFO info = {sizeof info, NCRYPT_CIPHER_BLOCK_PADDING_FLAG, iv, 8, NULL, 0};
+  check(NCryptEncrypt(key, (BYTE *)kTdesPlain, 21, &info, out, sizeof out, &size, NCRYPT_PAD_CIPHER_FLAG) == ERROR_SUCCESS && size == 24, "DESX, padded");
+  memcpy(iv, kTdesIv, 8);
+  check(NCryptDecrypt(key, out, 24, &info, back, sizeof back, &size, NCRYPT_PAD_CIPHER_FLAG) == ERROR_SUCCESS && size == 21 &&
+        memcmp(back, kTdesPlain, 21) == 0, "decrypts to the 21 bytes");
+  NCryptFreeObject(key);
+}
+
 static void rsa(NCRYPT_PROV_HANDLE provider) {
   NCRYPT_KEY_HANDLE key = 0;
   check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_RSA_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: an ephemeral RSA key");
@@ -430,8 +538,9 @@ static void enumerations(NCRYPT_PROV_HANDLE provider) {
   check(aes, "AES among them");
   int des = 0;
   for (DWORD i = 0; i < count; ++i) des += wcscmp(algorithms[i].pszName, L"DES") == 0 || wcscmp(algorithms[i].pszName, L"3DES") == 0 ||
-                                           wcscmp(algorithms[i].pszName, L"3DES_112") == 0;
-  check(des == 3, "and DES, 3DES and 3DES_112");
+                                           wcscmp(algorithms[i].pszName, L"3DES_112") == 0 || wcscmp(algorithms[i].pszName, L"DESX") == 0 ||
+                                           wcscmp(algorithms[i].pszName, L"RC2") == 0;
+  check(des == 5, "and DES, 3DES, 3DES_112, DESX and RC2");
   if (algorithms) NCryptFreeBuffer(algorithms);
   check_status(NCryptIsAlgSupported(provider, BCRYPT_RSA_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(RSA)");
   check_status(NCryptIsAlgSupported(provider, BCRYPT_3DES_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(3DES)");
@@ -454,6 +563,7 @@ int main(int argc, char **argv) {
   chrome_flow(provider);
   aes_vector(provider);
   des_family(provider);
+  desx_rc2(provider);
   rsa(provider);
   ecc(provider);
   enumerations(provider);

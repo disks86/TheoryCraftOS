@@ -493,13 +493,19 @@ static void test_crypto() {
     struct DesCase {
       uint32_t key_size, mode;
       const char* cipher;
+      uint32_t kind = 0, bits = 0;      // (word 9: 0 the DES family, 1 DESX, 2 RC2; word 10: RC2's effective key length)
     };
     static const DesCase cases[] = {
         {24, 0, "a826fd8ce53b855fcce21c8112256fe668d5c05dd9b6b900"}, {24, 1, "ad7ff467a5ff0161ac76c53ab6e7df516eb0807b06690f67"},
         {24, 2, "5bf2add57f9a3729f7e99fdba0c72760d6924986c5d7651e"}, {24, 3, "5b556cd531a0f85dcd8f49ba6fbf67c9972d51e0106dfa22"},
         {16, 0, "c44862f70cf2fbdc9077d0909fa91b884cabd61fc58e0cbb"}, {16, 1, "972d1736cd05d61ec72cdd0dcdd4300cad64e578b0d447e4"},
         {8, 0, "a28e91724c4bba31167e47ec24f71d632c1a917234425365"},  {8, 1, "dbe02f6073edb718bd011d6a6a2ac0f651b288ae1cfc8025"},
-        {8, 2, "084565691182fe2d005c3d74230455dc365b47589d60bbaa"},  {8, 3, "08e0d51f1445c0f061ffbbaf1974705907bee89369c26df3"}};
+        {8, 2, "084565691182fe2d005c3d74230455dc365b47589d60bbaa"},  {8, 3, "08e0d51f1445c0f061ffbbaf1974705907bee89369c26df3"},
+        // DESX (OpenSSL's desx-cbc), and RC2 with a 128-bit key (effective 128), a 40-bit and a 64-bit key (effective as long)
+        {24, 1, "5d8ca310632e279a8c5d82b0010fa087784b8a327c6ae74d", 1}, {24, 0, nullptr, 1}, {24, 2, nullptr, 1}, {24, 3, nullptr, 1},
+        {16, 0, "428e4f82ef4f85e83b1eaf84998224f3b360c3836da727ad", 2, 128}, {16, 1, "ea733e261727ced2786f883b8613e76280b306ea1371a6d3", 2, 128},
+        {16, 2, "382dace23807ced728be4220e34098a2a52fcb2ef2fab776", 2, 128}, {16, 3, nullptr, 2, 128},
+        {5, 1, "78c1b543810255222067af7a5c03d131d825198f3b6d02d3", 2, 40},   {8, 1, "82ad1f77ee936f752305c2009b6a17a7b74a25e5fcbb8b21", 2, 64}};
     static const uint8_t key[24] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01,
                                     0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23};
     static const uint8_t iv[8] = {0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87};
@@ -508,16 +514,18 @@ static void test_crypto() {
       for (int i = 0; i < 24; ++i) mem.bytes[K - kBase + i] = key[i];
       for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
       mem.put(D, plain);
-      CHECK(run({9, c.mode, 1, K, c.key_size, c.mode ? Y : 0, D, O, 24}) == 0 && hex_of(mem, O, 24) == c.cipher);
+      CHECK(run({9, c.mode, 1, K, c.key_size, c.mode ? Y : 0, D, O, 24, c.kind, c.bits}) == 0);
+      CHECK(c.cipher ? hex_of(mem, O, 24) == c.cipher : hex_of(mem, O, 24) != hex_of(mem, D, 24));
+      const std::string sealed = hex_of(mem, O, 24);
       if (c.mode == 1 || c.mode == 2) CHECK(hex_of(mem, Y, 8) == hex_of(mem, O + 16, 8));      // (the last block of ciphertext)
       if (c.mode == 3) CHECK(hex_of(mem, Y, 8) == hex_of(mem, O + 16, 8));      // (the last eight bytes of it)
       for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
-      CHECK(run({9, c.mode, 0, K, c.key_size, c.mode ? Y : 0, O, X, 24}) == 0 && hex_of(mem, X, 24) == hex_of(mem, D, 24));
+      CHECK(run({9, c.mode, 0, K, c.key_size, c.mode ? Y : 0, O, X, 24, c.kind, c.bits}) == 0 && hex_of(mem, X, 24) == hex_of(mem, D, 24));
       // in two calls, the chaining value carried between them
       if (c.mode) {
         for (int i = 0; i < 8; ++i) mem.bytes[Y - kBase + i] = iv[i];
-        CHECK(run({9, c.mode, 1, K, c.key_size, Y, D, X, 16}) == 0 && run({9, c.mode, 1, K, c.key_size, Y, D + 16, X + 16, 8}) == 0);
-        CHECK(hex_of(mem, X, 24) == c.cipher);
+        CHECK(run({9, c.mode, 1, K, c.key_size, Y, D, X, 16, c.kind, c.bits}) == 0 && run({9, c.mode, 1, K, c.key_size, Y, D + 16, X + 16, 8, c.kind, c.bits}) == 0);
+        CHECK(hex_of(mem, X, 24) == sealed);
       }
     }
     // CFB-64 takes a last partial block: 21 bytes are OpenSSL's first 21
@@ -532,6 +540,12 @@ static void test_crypto() {
     CHECK(run({9, 1, 1, K, 24, 0, D, O, 16}) == kNtInvalidParameter);      // a chaining mode needs its IV
     CHECK(run({9, 4, 1, K, 24, Y, D, O, 16}) == kNtInvalidParameter);
     CHECK(run({9, 1, 1, K, 24, 0x10, D, O, 16}) == kNtAccessViolation);
+    CHECK(run({9, 1, 1, K, 16, Y, D, O, 16, 1}) == kNtInvalidParameter);           // DESX wants 24 bytes
+    CHECK(run({9, 1, 1, K, 16, Y, D, O, 16, 2, 0}) == kNtInvalidParameter);        // RC2: an effective length of 1 to 1024 bits
+    CHECK(run({9, 1, 1, K, 16, Y, D, O, 16, 2, 1025}) == kNtInvalidParameter);
+    CHECK(run({9, 1, 1, K, 0, Y, D, O, 16, 2, 64}) == kNtInvalidParameter);        // and a key of 1 to 128 bytes
+    CHECK(run({9, 1, 1, K, 129, Y, D, O, 16, 2, 64}) == kNtInvalidParameter);
+    CHECK(run({9, 1, 1, K, 16, Y, D, O, 16, 3}) == kNtInvalidParameter);           // no fourth cipher
   }
   // AES-GCM: round trip, a flipped tag or data byte is refused, and nothing is released
   for (int i = 0; i < 12; ++i) mem.bytes[Y - kBase + i] = uint8_t(i);

@@ -22,12 +22,14 @@
  *   ECDSA_P256/P384, ECDH_P256/P384: signatures, secret agreement (NCryptSecretAgreement, NCryptDeriveKey)
  *   AES          128/192/256 bits (default 256): NCryptEncrypt / NCryptDecrypt in the key's chaining mode (CBC by default, ECB, CFB), with no padding
  *                and a zero IV unless an NCRYPT_CIPHER_PADDING_INFO (NCRYPT_PAD_CIPHER_FLAG) brings an IV and block padding
- *   DES (64 bits), 3DES (192: three keys), 3DES_112 (128: two keys): the same as AES with 8-byte blocks; generated keys have odd parity
+ *   DES (64 bits), 3DES (192: three keys), 3DES_112 (128: two keys), DESX (192: the DES key and two whitening keys): the same as AES with
+ *                8-byte blocks; generated keys have odd parity in their DES keys
+ *   RC2          16..128 bits (step 8, default 128), 8-byte blocks, its effective key length the key's own
  * The cryptography is bcrypt.dll's (and, under it, the kernel's). A key with a name is persisted: a file per key in %APPDATA%\Microsoft\Crypto\Keys
  * (%ALLUSERSPROFILE%\Microsoft\Crypto\Keys for NCRYPT_MACHINE_KEY_FLAG) named after the MD5 of the lower-case name, holding the key's properties
  * and its private blob protected with DPAPI (the machine's key for machine keys), as Windows keeps them. Export follows the export policy
  * (NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG for private blobs) and every operation the key usage property.
- * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA, DH, DESX / RC2 keys and P-521 curves (bcrypt.dll
+ * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA, DH and P-521 curves (bcrypt.dll
  * has no such keys), PKCS #8 and wrapped (export / import key) blobs, per-key security descriptors (there are no access checks), key attestation
  * claims (TPM keys only) and CAPI handle translation. Other providers (smart cards, the TPM's Platform Crypto Provider) are not installed:
  * NTE_PROV_DLL_NOT_FOUND. The protection descriptor, stream and Ssl* exports stay stubs (src/Windows/stubs/ncrypt.inc); the BCrypt* exports are
@@ -131,7 +133,7 @@ static SECURITY_STATUS from_nt(NTSTATUS s) {
 
 /* ------------------------------------------------------------------------------------------------------------------------- algorithms */
 
-enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_DES, ALG_3DES, ALG_3DES_112, ALG_COUNT };
+enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_DES, ALG_3DES, ALG_3DES_112, ALG_DESX, ALG_RC2, ALG_COUNT };
 
 static const struct Algorithm {
   const WCHAR *name, *group;
@@ -148,6 +150,8 @@ static const struct Algorithm {
     {L"DES", L"DES", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {64, 64, 0, 64}},
     {L"3DES", L"3DES", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {192, 192, 0, 192}},
     {L"3DES_112", L"3DES_112", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {128, 128, 0, 128}},
+    {L"DESX", L"DESX", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {192, 192, 0, 192}},
+    {L"RC2", L"RC2", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {16, 128, 8, 128}},
 };
 
 static int algorithm_by_name(const WCHAR *name) {
@@ -155,8 +159,8 @@ static int algorithm_by_name(const WCHAR *name) {
   return 0;
 }
 static BOOL is_ec(int alg) { return alg >= ALG_ECDSA_P256 && alg <= ALG_ECDH_P384; }
-/* The block ciphers (AES and the DES family): key data blobs, chaining modes, an IV. */
-static BOOL is_cipher(int alg) { return alg >= ALG_AES && alg <= ALG_3DES_112; }
+/* The block ciphers (AES, the DES family, DESX and RC2): key data blobs, chaining modes, an IV. */
+static BOOL is_cipher(int alg) { return alg >= ALG_AES && alg <= ALG_RC2; }
 static DWORD cipher_block(int alg) { return alg == ALG_AES ? 16 : 8; }
 
 /* bcrypt.dll's algorithm handles, opened once. */
@@ -800,9 +804,11 @@ EXPORT SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE key, DWORD fla
   } else {
     BYTE secret[32];
     s = BCryptGenRandom(NULL, secret, k->length / 8, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
-    if (s >= 0 && k->alg != ALG_AES) {
-      /* DES keys get odd parity in each byte's low bit, as CryptoAPI's providers make them (the cipher ignores those bits) */
-      for (DWORD i = 0; i < k->length / 8; ++i) {
+    if (s >= 0 && k->alg != ALG_AES && k->alg != ALG_RC2) {
+      /* DES keys get odd parity in each byte's low bit, as CryptoAPI's providers make them (the cipher ignores those bits); DESX's
+       * whitening keys are not DES keys and keep all their bits */
+      const DWORD des_bytes = k->alg == ALG_DESX ? 8 : k->length / 8;
+      for (DWORD i = 0; i < des_bytes; ++i) {
         BYTE b = (BYTE)(secret[i] & 0xFE), ones = 0;
         for (BYTE v = b; v; v &= (BYTE)(v - 1)) ++ones;
         secret[i] = (BYTE)(b | ((ones & 1) ^ 1));

@@ -38,7 +38,7 @@
 # Passes if all the checks of each pass and the autorun sees exit code 42. Uses its own build folder (build-wow64-qemu) so the normal build keeps no
 # autorun. Needs i686-w64-mingw32-gcc.
 #   ncrypt32 tests/windows/ncrypt32.c: ncrypt.dll's software key storage provider - what Chrome's elevation service does for app-bound encryption (a machine
-#            AES key made, encrypted with, and opened from disk by a second process), AES against FIPS-197 and bcrypt.dll, RSA, ECDSA, ECDH, the enumerations.
+#            AES key made, encrypted with, and opened from disk by a second process), AES against FIPS-197 and bcrypt.dll, the DES family, DESX and RC2, RSA, ECDSA, ECDH, the enumerations.
 #   ncrypt64 the same source built for x86-64 (Chrome's elevation service is a 64-bit program).
 #   share32  tests/windows/d3dsharetest.c: Direct3D shared handles - resources, heaps and fences between two devices and with a second process that inherits the
 #            handles, and gdi32's D3DKMT sharing functions with a 32-bit program's structures.

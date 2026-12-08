@@ -326,6 +326,64 @@ int main() {
       for (int i = 0; i < 8; ++i) block[i] = out[i];
     }
   }
+  // DESX: OpenSSL's desx answer, the round trip, and that zero whitening keys make it DES.
+  {
+    Desx desx;
+    uint8_t out[8], back[8], single[8];
+    const std::vector<uint8_t> key = unhex("0123456789abcdef1011121314151617f0e0d0c0b0a09080"), pt = unhex("0123456789abcde7");
+    CHECK(desx.set_key(view(key)));
+    desx.encrypt_block(pt.data(), out);
+    CHECK(hex(out, 8) == "2b3eb2211da14ee4");
+    desx.decrypt_block(out, back);
+    CHECK(memcmp(back, pt.data(), 8) == 0);
+    std::vector<uint8_t> plain = key;
+    for (int i = 8; i < 24; ++i) plain[i] = 0;
+    CHECK(desx.set_key(view(plain)));
+    desx.encrypt_block(pt.data(), out);
+    Des des;
+    des.set_key(key.data());
+    des.encrypt_block(pt.data(), single);
+    CHECK(memcmp(out, single, 8) == 0);
+    CHECK(!desx.set_key(ConstByteView(key.data(), 16)) && !desx.set_key(ConstByteView(key.data(), 8)));
+  }
+  // RC2: every test vector of RFC 2268 (section 5), each decrypted again, and the limits of the key and effective lengths.
+  {
+    struct Rc2Vector { const char* key; uint32_t bits; const char* plain; const char* cipher; };
+    const Rc2Vector vectors[] = {
+      {"0000000000000000", 63, "0000000000000000", "ebb773f993278eff"},
+      {"ffffffffffffffff", 64, "ffffffffffffffff", "278b27e42e2f0d49"},
+      {"3000000000000000", 64, "1000000000000001", "30649edf9be7d2c2"},
+      {"88", 64, "0000000000000000", "61a8a244adacccf0"},
+      {"88bca90e90875a", 64, "0000000000000000", "6ccf4308974c267f"},
+      {"88bca90e90875a7f0f79c384627bafb2", 64, "0000000000000000", "1a807d272bbe5db1"},
+      {"88bca90e90875a7f0f79c384627bafb2", 128, "0000000000000000", "2269552ab0f85ca6"},
+      {"88bca90e90875a7f0f79c384627bafb216f80a6f85920584c42fceb0be255daf1e", 129, "0000000000000000", "5b78d3a43dfff1f1"},
+    };
+    for (const Rc2Vector& v : vectors) {
+      Rc2 rc2;
+      uint8_t out[8], back[8];
+      const std::vector<uint8_t> key = unhex(v.key), pt = unhex(v.plain);
+      CHECK(rc2.set_key(view(key), v.bits));
+      rc2.encrypt_block(pt.data(), out);
+      CHECK(hex(out, 8) == v.cipher);
+      rc2.decrypt_block(out, back);
+      CHECK(memcmp(back, pt.data(), 8) == 0);
+    }
+    Rc2 rc2;
+    std::vector<uint8_t> big(129, 0x5a);
+    CHECK(!rc2.set_key(ConstByteView(big.data(), 0), 64) && !rc2.set_key(view(big), 64));
+    CHECK(!rc2.set_key(ConstByteView(big.data(), 16), 0) && !rc2.set_key(ConstByteView(big.data(), 16), 1025));
+    CHECK(rc2.set_key(ConstByteView(big.data(), 128), 1024) && rc2.set_key(ConstByteView(big.data(), 1), 1));
+    uint8_t block[8] = {1, 2, 3, 4, 5, 6, 7, 8}, out[8], back[8];
+    for (int round = 0; round < 1000; ++round) {
+      CHECK(rc2.set_key(ConstByteView(big.data(), 1 + round % 128), 1 + uint32_t(round * 7) % 1024));
+      rc2.encrypt_block(block, out);
+      rc2.decrypt_block(out, back);
+      CHECK(memcmp(back, block, 8) == 0);
+      for (int i = 0; i < 8; ++i) block[i] = out[i];
+      big[round % 129] = out[0];
+    }
+  }
   // OpenSSL's answers, with the message fed whole and in odd pieces.
   for (const HashVector& v : kHashVectors) {
     const std::vector<uint8_t> m = unhex(v.message);
