@@ -410,6 +410,147 @@ static void test_pixel_constants(void) {
   if (vertices) ID3D11Buffer_Release(vertices);
 }
 
+/* Constant buffers over the draws of one list: a buffer bound to draw after draw, bound again after another, rewritten between draws (Map with discard,
+ * UpdateSubresource), a window of one, no buffer at all. Each draw reads the constants as they were when it was made. */
+static void test_constants_over_draws(void) {
+  float colours[128][4];
+  memset(colours, 0, sizeof colours);
+  for (int i = 0; i < 128; ++i) { colours[i][1] = 1; colours[i][3] = 1; }
+  ID3D11Buffer *green_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, colours, 64 * 16);
+  for (int i = 0; i < 64; ++i) { colours[i][0] = 1; colours[i][1] = 0; }
+  ID3D11Buffer *red_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, colours, 64 * 16);
+  ID3D11Buffer *window_buffer = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, colours, 128 * 16);      /* (64 of red, then 64 of green) */
+  ID3D11Buffer *dynamic = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, 64 * 16);
+  ID3D11Buffer *vertices = triangle(0.5f, 0.1f, 0.1f, 0.1f);
+  ID3D11DeviceContext1 *context1 = NULL;
+  ID3D11DeviceContext_QueryInterface(g_context, &IID_ID3D11DeviceContext1, (void **)&context1);
+  check(green_buffer && red_buffer && window_buffer && dynamic && vertices && context1, "constant buffers for the draws of one list");
+  if (!green_buffer || !red_buffer || !window_buffer || !dynamic || !vertices || !context1) return;
+  begin(NULL);
+  clear(0, 0, 0);
+  bind_floats(vertices);
+  ID3D11DeviceContext_PSSetShader(g_context, g_ps_cbuf, NULL, 0);
+  int cell = 0;
+#define NEXT_CELL() do { const D3D11_VIEWPORT v_ = {(float)(cell % 4 * 16), (float)(cell / 4 * 16), 16, 16, 0, 1}; ID3D11DeviceContext_RSSetViewports(g_context, 1, &v_); ++cell; } while (0)
+#define FILL_DYNAMIC(r, g, b) do { D3D11_MAPPED_SUBRESOURCE m_; \
+    if (SUCCEEDED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)dynamic, 0, D3D11_MAP_WRITE_DISCARD, 0, &m_)) && m_.pData) { \
+      for (int i_ = 0; i_ < 64; ++i_) { float *k_ = (float *)m_.pData + i_ * 4; k_[0] = (r); k_[1] = (g); k_[2] = (b); k_[3] = 1; } \
+      ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)dynamic, 0); } } while (0)
+  ID3D11Buffer *none = NULL;
+  /* 0, 1: one buffer for two draws; 2: another; 3: the first again */
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &green_buffer);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &red_buffer);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &green_buffer);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 4, 5, 6: a dynamic buffer written anew before each draw */
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &dynamic);
+  FILL_DYNAMIC(0, 0, 1);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  FILL_DYNAMIC(1, 0, 0);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  FILL_DYNAMIC(0, 1, 0);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 7: the first buffer after UpdateSubresource made it blue (the draws before keep its green) */
+  for (int i = 0; i < 64; ++i) { colours[i][0] = 0; colours[i][1] = 0; colours[i][2] = 1; }
+  ID3D11DeviceContext_UpdateSubresource(g_context, (ID3D11Resource *)green_buffer, 0, NULL, colours, 0, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &green_buffer);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 8: no buffer: zeros, and the tenth of the vertex colour alone; 9: the dynamic one again, as it was left */
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &none);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &dynamic);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 10, 11: the two halves of one buffer as windows, the second half first; 12: the whole of it (its first 64 are what the shader reads) */
+  UINT first = 64, number = 64;
+  ID3D11DeviceContext1_PSSetConstantBuffers1(context1, 0, 1, &window_buffer, &first, &number);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  first = 0;
+  ID3D11DeviceContext1_PSSetConstantBuffers1(context1, 0, 1, &window_buffer, &first, &number);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &window_buffer);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 13: a window shorter than the shader's buffer: the constants past it read zero (the shader reads k[3 ..] and k[.. 63]: half the red) */
+  first = 0, number = 16;
+  ID3D11DeviceContext1_PSSetConstantBuffers1(context1, 0, 1, &window_buffer, &first, &number);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  /* 14: the vertex shader's matrix rewritten (half the size) with the pixel shader's buffer as it is; 15: and back */
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &red_buffer);
+  set_matrix(0.5f, 0.5f, 0, 0);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+  set_matrix(1, 1, 0, 0);
+  NEXT_CELL(); ID3D11DeviceContext_Draw(g_context, 3, 0);
+#undef NEXT_CELL
+#undef FILL_DYNAMIC
+  read_target();
+#define AT(n) pixel((n) % 4 * 16 + 8, (n) / 4 * 16 + 9)
+/* (the shader adds a tenth of the vertex colour: a channel the constants leave at 0 reads 3) */
+#define CLOSE_TO(v, want) ((want) ? (v) == 255 : (v) < 10)
+#define IS(n, r, g, b) (CLOSE_TO(red(AT(n)), r) && CLOSE_TO(green(AT(n)), g) && CLOSE_TO(blue(AT(n)), b))
+  check(IS(0, 0, 255, 0) && IS(1, 0, 255, 0) && IS(2, 255, 0, 0) && IS(3, 0, 255, 0), "one constant buffer for two draws, another, the first again: each draw its own");
+  check(IS(4, 0, 0, 255) && IS(5, 255, 0, 0) && IS(6, 0, 255, 0), "a dynamic constant buffer written anew (Map with discard) before each of three draws of one list");
+  check(IS(7, 0, 0, 255) && IS(0, 0, 255, 0) && IS(3, 0, 255, 0), "UpdateSubresource of a constant buffer between draws: the draws before it keep what it held");
+  check(red(AT(8)) < 10 && green(AT(8)) < 10 && blue(AT(8)) < 10 && (AT(8) & 0xFFFFFFu) != 0 && IS(9, 0, 255, 0), "no constant buffer bound reads zeros; the dynamic one after it as it was left");
+  check(IS(10, 0, 255, 0) && IS(11, 255, 0, 0) && IS(12, 255, 0, 0), "two windows of one constant buffer (PSSetConstantBuffers1), then the whole of it");
+  check(red(AT(13)) > 120 && red(AT(13)) < 135 && green(AT(13)) < 10, "a window shorter than the shader's buffer: zeros past it");
+  check(IS(14, 255, 0, 0) && (pixel(2 * 16 + 8, 3 * 16 + 13) & 0xFFFFFFu) == 0 && IS(15, 255, 0, 0) && red(pixel(3 * 16 + 8, 3 * 16 + 13)) == 255,
+        "the vertex shader's constants rewritten between draws with the pixel shader's as they are");
+  if (!IS(0, 0, 255, 0) || !IS(6, 0, 255, 0) || !IS(12, 255, 0, 0) || red(AT(13)) < 120 || red(AT(13)) > 135) for (int n = 0; n < 16; ++n) printf("d3d11test: (cell %d: %08x)\n", n, (unsigned)AT(n));
+#undef AT
+#undef IS
+#undef CLOSE_TO
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &none);
+  ID3D11DeviceContext1_Release(context1);
+  ID3D11Buffer_Release(green_buffer);
+  ID3D11Buffer_Release(red_buffer);
+  ID3D11Buffer_Release(window_buffer);
+  ID3D11Buffer_Release(dynamic);
+  ID3D11Buffer_Release(vertices);
+}
+
+/* More draws than the runtime keeps in one command list (d3d11.dll sends the list every LIST_DRAWS draws, 256, so that the kernel runs it while the program
+ * records on): 900 draws, one for each of 900 cells of two pixels, with nothing read between them. What is bound - shaders, buffers, targets, the blend state -
+ * carries over from list to list, and a dynamic constant buffer written before each draw is each draw's own. */
+static void test_many_draws(void) {
+  ID3D11Buffer *dynamic = make_buffer(D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE, NULL, 64 * 16);
+  ID3D11Buffer *vertices = triangle(0.5f, 0, 0, 0);
+  check(dynamic && vertices, "a dynamic constant buffer and a triangle for many draws");
+  if (!dynamic || !vertices) return;
+  begin(NULL);
+  clear(0, 0, 0);
+  bind_floats(vertices);
+  ID3D11DeviceContext_PSSetShader(g_context, g_ps_cbuf, NULL, 0);
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &dynamic);
+  set_matrix(4, 4, 0, 0);      /* (the triangle covers the whole of its cell) */
+  enum { DRAWS = 900 };
+  for (int n = 0; n < DRAWS; ++n) {
+    const D3D11_VIEWPORT cell = {(float)(n % 32 * 2), (float)(n / 32 * 2), 2, 2, 0, 1};
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ID3D11DeviceContext_Map(g_context, (ID3D11Resource *)dynamic, 0, D3D11_MAP_WRITE_DISCARD, 0, &m)) && m.pData) {
+      for (int i = 0; i < 64; ++i) { float *k = (float *)m.pData + i * 4; k[0] = (float)(n % 3 == 0); k[1] = (float)(n % 3 == 1); k[2] = (float)(n % 3 == 2); k[3] = 1; }
+      ID3D11DeviceContext_Unmap(g_context, (ID3D11Resource *)dynamic, 0);
+    }
+    ID3D11DeviceContext_RSSetViewports(g_context, 1, &cell);
+    ID3D11DeviceContext_Draw(g_context, 3, 0);
+  }
+  read_target();
+  int good = 0, untouched = 0;
+  for (int n = 0; n < 32 * 32; ++n) {
+    const UINT32 p = pixel(n % 32 * 2, n / 32 * 2);
+    if (n < DRAWS) good += red(p) == (n % 3 == 0 ? 255 : 0) && green(p) == (n % 3 == 1 ? 255 : 0) && blue(p) == (n % 3 == 2 ? 255 : 0);
+    else untouched += (p & 0xFFFFFFu) == 0;
+  }
+  check(good == DRAWS && untouched == 32 * 32 - DRAWS, "900 draws with nothing read between them: each cell its own colour, across the lists they were sent in");
+  if (good != DRAWS) printf("d3d11test: (%d of %d right, %d untouched)\n", good, (int)DRAWS, untouched);
+  ID3D11Buffer *none = NULL;
+  ID3D11DeviceContext_PSSetConstantBuffers(g_context, 0, 1, &none);
+  set_matrix(1, 1, 0, 0);
+  ID3D11Buffer_Release(dynamic);
+  ID3D11Buffer_Release(vertices);
+}
+
 static void test_texture(void) {
   /* ps_tex: the texture at twice the vertex colour's red and green, times the vertex colour. The colour (0.1, 0.1, 1) samples the first of 2 x 2
    * texels and keeps its blue. */
@@ -7240,6 +7381,8 @@ int main(void) {
       test_rewrite_in_one_list();
       test_streamed_offsets();
       test_pixel_constants();
+      test_constants_over_draws();
+      test_many_draws();
       test_texture();
       test_sampled_after_drawn();
       test_depth_and_blend();

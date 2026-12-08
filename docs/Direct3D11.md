@@ -18,6 +18,15 @@ a frame; a renderer that goes back and forth between two targets (blur, bloom, d
 Unigine Heaven: 7.7 lists a frame became 2 (the present and one full constant ring), and with the frames shown from the GPU's memory
 ([Venus.md](Venus.md), `present()`) 88.5 became 110.7 frames a second on Venus, both run at the same time on one host.
 
+A list is also sent after 256 draws (`LIST_DRAWS`), with nothing to be seen yet: the kernel's stream thread runs it while the program records
+the next draws. A frame left as one or two long lists has that thread idle for most of the time the program takes to record them, and the
+program waiting at the present for all of it. Heaven (about 1200 draws a frame) sent a list only when the megabyte of the constant ring was
+full, 2.8 times a frame: 198 frames a second alone on the host, 211 to 213 with 256 draws a list, 208 with 512. That the ring filling was
+what paced the lists showed when a change that halved the constants sent (each constant buffer's bytes kept once in the ring and named by
+the draws, instead of a block of all of them for every draw) made Heaven slower, 164 frames a second: fewer, longer lists. With the same
+256 draws a list that change still ran behind the block for every draw (206 to 207), its longer stream costing more than the copies it
+saved, so it was not kept (the branch `claude/constant-segments-experiment` has it).
+
 **Writes to what a recorded draw reads** do not send the list. Sending it is a whole trip to the GPU and back, and Chrome (ANGLE, for Skia)
 writes the buffer a recorded draw reads all the time: `Map` with `WRITE_DISCARD`, `UpdateSubresource`, buffer copies, and a different offset
 into its streaming vertex buffer for every batch, which makes a new converted copy (see the input layouts below). Sending the list for each of
