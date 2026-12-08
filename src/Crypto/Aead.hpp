@@ -28,10 +28,19 @@ constexpr uint32_t kAeadNonceSize = 12, kAeadTagSize = 16;
 
 class AesGcm {
  public:
-  // 16 or 32 byte key (AES-128 / AES-256).
+  // 16, 24 or 32 byte key (AES-128 / AES-192 / AES-256).
   bool set_key(ConstByteView key);
   void seal(const uint8_t nonce[12], ConstByteView aad, ByteView data, uint8_t tag[16]) const;
   bool open(const uint8_t nonce[12], ConstByteView aad, ByteView data, const uint8_t tag[16]) const;
+
+  // The parts of GCM (NIST SP 800-38D) for a message that comes in pieces, as CNG's chained calls give it. `y` is the GHASH value so far
+  // (16 bytes, big-endian; all zero to start). Every piece but the last of the AAD, and of the data, must be whole blocks.
+  // Absorbs `data` into `y`, a last partial block zero-padded.
+  void ghash(uint8_t y[16], ConstByteView data) const;
+  // Encrypts or decrypts `data` in place with the key stream from block `first_block` of the data on (counter 2 + first_block).
+  void ctr_at(const uint8_t nonce[12], uint64_t first_block, ByteView data) const;
+  // The tag of a message whose AAD and ciphertext (aad_bytes and data_bytes long) are absorbed in `y`.
+  void finish(const uint8_t nonce[12], const uint8_t y[16], uint64_t aad_bytes, uint64_t data_bytes, uint8_t tag[16]) const;
 
  private:
   void ctr(const uint8_t nonce[12], ByteView data) const;  // from counter 2
@@ -39,6 +48,14 @@ class AesGcm {
   Aes aes_;
   uint64_t h_hi_ = 0, h_lo_ = 0;
 };
+
+// AES-CCM (NIST SP 800-38C, RFC 3610) under `aes`: a nonce of 7 to 13 bytes, a tag of 4 to 16 bytes in steps of 2, AAD of any length, and a
+// message no longer than the length field the nonce leaves (15 - nonce bytes) can count. aes_ccm_sizes() is false for anything else.
+// seal() encrypts `data` in place and writes tag.size() bytes of tag; open() checks the tag first (in constant time) and decrypts in place
+// only if it is right.
+bool aes_ccm_sizes(uint64_t nonce_bytes, uint64_t tag_bytes, uint64_t data_bytes);
+bool aes_ccm_seal(const Aes& aes, ConstByteView nonce, ConstByteView aad, ByteView data, ByteView tag);
+bool aes_ccm_open(const Aes& aes, ConstByteView nonce, ConstByteView aad, ByteView data, ConstByteView tag);
 
 class ChaCha20Poly1305 {
  public:

@@ -26,6 +26,7 @@
 #include "Process/HostArch.hpp"
 #include "Process/Syscall.hpp"
 #include "Process/WindowsSyscalls.hpp"
+#include "Crypto/Ecc.hpp"
 
 using namespace process;
 
@@ -560,10 +561,90 @@ static void test_crypto() {
   mem.bytes[TAG - kBase] ^= 1; mem.bytes[O - kBase + 3] ^= 0x80;
   CHECK(run({5, 0, K, 16, Y, 12, AAD, 6, O, 21, X, TAG}) == 0xC000A002u);
   CHECK(run({5, 1, K, 16, Y, 8, AAD, 6, D, 21, O, TAG}) == 0xC00000BBu);      // only 12 byte nonces
+  // MD2 (hash 7), HMAC-MD2 and HMAC-MD4 (an independent MD2 and OpenSSL's HMAC-MD4; a key longer than the block is hashed first), and AES-CMAC
+  // (hash 8) with a 128-bit (RFC 4493) and a 256-bit key (OpenSSL)
+  mem.put(D, "abc");
+  CHECK(run({1, 7, 0, D, 3, 0, 0, O}) == 0 && hex_of(mem, O, 16) == "da853b0d3f88d99b30283a69e6ded6bb");
+  mem.put(D, "The quick brown fox jumps over the lazy dog");
+  mem.put(K, "key");
+  CHECK(run({1, 7, 1, D, 43, K, 3, O}) == 0 && hex_of(mem, O, 16) == "13758b9534bfb38d850457814613b0c1");
+  CHECK(run({1, 6, 1, D, 43, K, 3, O}) == 0 && hex_of(mem, O, 16) == "8d3366c440a9c65124ab0b5f4ca27338");
+  for (int i = 0; i < 100; ++i) mem.bytes[X - kBase + i] = uint8_t(i);
+  CHECK(run({1, 7, 1, D, 43, X, 100, O}) == 0 && hex_of(mem, O, 16) == "fda42240138e353a2a95f8631ca7a7d8");
+  CHECK(run({1, 6, 1, D, 43, X, 100, O}) == 0 && hex_of(mem, O, 16) == "bbf22deaef8ad708e4c143f86811008d");
+  {
+    static const uint8_t cmac_key[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+    static const uint8_t cmac_msg[16] = {0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a};
+    for (int i = 0; i < 16; ++i) { mem.bytes[K - kBase + i] = cmac_key[i]; mem.bytes[D - kBase + i] = cmac_msg[i]; }
+    CHECK(run({1, 8, 0, D, 16, K, 16, O}) == 0 && hex_of(mem, O, 16) == "070a16b46b4d4144f79bdd9dd04a287c");
+    for (int i = 0; i < 32; ++i) mem.bytes[K - kBase + i] = uint8_t(i);
+    for (int i = 0; i < 64; ++i) mem.bytes[D - kBase + i] = uint8_t(i * 7 + 1);
+    CHECK(run({1, 8, 0, D, 40, K, 32, O}) == 0 && hex_of(mem, O, 16) == "ec245fd6101e7c47ba8b1bedb2e1d53f");
+    CHECK(run({1, 8, 0, D, 40, K, 20, O}) == kNtInvalidParameter);
+  }
+  // AES-GCM in pieces (operation 10) and AES-CCM (operation 11) against OpenSSL: the key 00..1f, nonce a0.., AAD 40.. (20 bytes), data 10..
+  // (37 bytes)
+  {
+    const uint64_t N = kBase + 0x1000, A20 = kBase + 0x1020, P37 = kBase + 0x1040, G = kBase + 0x1080, T = kBase + 0x10A0, C = kBase + 0x1100,
+                   B = kBase + 0x1180;
+    for (int i = 0; i < 32; ++i) mem.bytes[K - kBase + i] = uint8_t(i);
+    for (int i = 0; i < 13; ++i) mem.bytes[N - kBase + i] = uint8_t(0xa0 + i);
+    for (int i = 0; i < 20; ++i) mem.bytes[A20 - kBase + i] = uint8_t(0x40 + i);
+    for (int i = 0; i < 37; ++i) mem.bytes[P37 - kBase + i] = uint8_t(0x10 + i);
+    auto zero_state = [&] { for (int i = 0; i < 16; ++i) mem.bytes[G - kBase + i] = 0; };
+    const char* gcm_ct = "ba972aa86a9c251d9261af1b5a0fae7f73cf012ba7321b880d395bb06ea0a187aa9277023b";
+    zero_state();
+    CHECK(run({10, 1, K, 16, N, A20, 20, P37, 37, C, G, T, 0, 1 | (16 << 8)}) == 0);      // one piece
+    CHECK(hex_of(mem, C, 37) == gcm_ct && hex_of(mem, T, 16) == "835eec4fbfed930b59455e8122ee61d3");
+    // in pieces: the AAD alone, then 16 + 16 bytes, then the last 5 with the tag; a 12-byte tag is the full tag's first 12 bytes
+    zero_state();
+    CHECK(run({10, 1, K, 16, N, A20, 20, 0, 0, C, G, T, 0, 0}) == 0);
+    CHECK(run({10, 1, K, 16, N, 0, 0, P37, 32, C, G, T, 20, 0}) == 0);
+    CHECK(run({10, 1, K, 16, N, 0, 0, P37 + 32, 5, C + 32, G, T, 20 | (uint64_t(32) << 32), 1 | (12 << 8)}) == 0);
+    CHECK(hex_of(mem, C, 37) == gcm_ct && hex_of(mem, T, 12) == "835eec4fbfed930b59455e81");
+    // decryption with the 12-byte tag; a changed tag byte is refused and no data comes out
+    zero_state();
+    for (int i = 0; i < 37; ++i) mem.bytes[B - kBase + i] = 0;
+    CHECK(run({10, 0, K, 16, N, A20, 20, C, 37, B, G, T, 0, 1 | (12 << 8)}) == 0 && hex_of(mem, B, 37) == hex_of(mem, P37, 37));
+    mem.bytes[T - kBase + 11] ^= 1;
+    zero_state();
+    for (int i = 0; i < 37; ++i) mem.bytes[B - kBase + i] = 0;
+    CHECK(run({10, 0, K, 16, N, A20, 20, C, 37, B, G, T, 0, 1 | (12 << 8)}) == 0xC000A002u && mem.bytes[B - kBase] == 0);
+    // AES-192
+    zero_state();
+    CHECK(run({10, 1, K, 24, N, A20, 20, P37, 37, C, G, T, 0, 1 | (16 << 8)}) == 0);
+    CHECK(hex_of(mem, C, 37) == "2b73ac71ed460e64e62ca5daf3c0ea66b4360931b91768febaa500c05a9f9614bb6ff69fec" && hex_of(mem, T, 16) == "81a713278d8efb9d207d28788020f2f4");
+    // pieces that are not whole blocks before the last, AAD after data, a tag of 0 or 17 bytes, unknown flags, a bad key
+    zero_state();
+    CHECK(run({10, 1, K, 16, N, 0, 0, P37, 5, C, G, T, 0, 0}) == 0);
+    CHECK(run({10, 1, K, 16, N, 0, 0, P37, 5, C, G, T, uint64_t(5) << 32, 0}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 4, 0, 0, C, G, T, uint64_t(16) << 32, 0}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 4, 0, 0, C, G, T, 3, 0}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 20, P37, 37, C, G, T, 0, 1}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 20, P37, 37, C, G, T, 0, 1 | (17 << 8)}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 20, P37, 37, C, G, T, 0, 4}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 20, N, A20, 20, P37, 37, C, G, T, 0, 1 | (16 << 8)}) == kNtInvalidParameter);
+    CHECK(run({10, 1, K, 16, N, A20, 20, P37, 37, C, 0x10, T, 0, 1 | (16 << 8)}) == kNtAccessViolation);
+    // CCM
+    CHECK(run({11, 1, K, 16, N, 13, A20, 20, P37, 37, C, T, 16}) == 0);
+    CHECK(hex_of(mem, C, 37) == "49bc52c763bb0af75c8c8f63a8a40cf314abaef7afcbfbb53da0857fa3bda5f2fba5e90c62" && hex_of(mem, T, 16) == "5fd336005bffbc133c1f171620203ae9");
+    CHECK(run({11, 0, K, 16, N, 13, A20, 20, C, 37, B, T, 16}) == 0 && hex_of(mem, B, 37) == hex_of(mem, P37, 37));
+    CHECK(run({11, 1, K, 24, N, 12, A20, 20, P37, 37, C, T, 8}) == 0);
+    CHECK(hex_of(mem, C, 37) == "0b4f7968de491cd91f1dd4423ec26ab848ed9691d1330d6cb6b5e99541b3f526a319328758" && hex_of(mem, T, 8) == "769e252c64990a46");
+    mem.bytes[C - kBase + 36] ^= 0x40;
+    for (int i = 0; i < 37; ++i) mem.bytes[B - kBase + i] = 0;
+    CHECK(run({11, 0, K, 24, N, 12, A20, 20, C, 37, B, T, 8}) == 0xC000A002u && mem.bytes[B - kBase] == 0);
+    CHECK(run({11, 1, K, 16, N, 6, A20, 20, P37, 37, C, T, 16}) == kNtInvalidParameter);      // nonces of 7 to 13 bytes
+    CHECK(run({11, 1, K, 16, N, 14, A20, 20, P37, 37, C, T, 16}) == kNtInvalidParameter);
+    CHECK(run({11, 1, K, 16, N, 13, A20, 20, P37, 37, C, T, 5}) == kNtInvalidParameter);      // even tags of 4 to 16 bytes
+    CHECK(run({11, 1, K, 16, N, 13, A20, 20, P37, 37, C, T, 18}) == kNtInvalidParameter);
+    CHECK(run({11, 1, K, 16, N, 13, A20, 20, 0xDEAD0000, 37, C, T, 16}) == kNtAccessViolation);
+  }
   // Elliptic curves: two key pairs agree on the secret; a signature checks and a changed digest does not
-  for (uint32_t curve = 0; curve <= 1; ++curve) {
-    const uint32_t fs = curve ? 48 : 32, ps = 1 + 2 * fs;
-    const uint64_t PA = kBase + 0x100, PB = kBase + 0x180, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500, S2 = kBase + 0x540, SIG = kBase + 0x600, DG = kBase + 0x700;
+  // (the NIST curves, then brainpoolP160r1, brainpoolP256r1, brainpoolP512t1, secp256k1 and x962P239v3: the kernel numbers the curves after P-521 from 4)
+  for (uint32_t curve : {0u, 1u, 2u, 4u, 10u, 17u, 21u, 26u}) {
+    const uint32_t fs = crypto::ec_field_size(static_cast<crypto::EcCurve>(curve < 3 ? curve : curve - 1)), ps = 1 + 2 * fs;
+    const uint64_t PA = kBase + 0x100, PB = kBase + 0x180, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500, S2 = kBase + 0x560, SIG = kBase + 0x600, DG = kBase + 0x700;
     CHECK(run({6, 1, curve, 0, 0, 0, 0, 0, 0, PA}) == 0 && run({6, 1, curve, 0, 0, 0, 0, 0, 0, PB}) == 0);
     CHECK(run({6, 2, curve, PA, fs, 0, 0, 0, 0, QA}) == 0 && run({6, 2, curve, PB, fs, 0, 0, 0, 0, QB}) == 0);
     CHECK(mem.bytes[QA - kBase] == 4);
@@ -579,7 +660,53 @@ static void test_crypto() {
     CHECK(run({6, 3, curve, PA, fs, QB, ps, 0, 0, S1}) == kNtInvalidParameter);
     CHECK(run({6, 5, curve, QA, ps, DG, 32, SIG, 2 * fs - 1, 0}) == 0xC000A000u);      // truncated signature
   }
-  CHECK(run({6, 1, 5, 0, 0, 0, 0, 0, 0, O}) == kNtInvalidParameter);      // no such curve
+  CHECK(run({6, 1, crypto::kEcCurveCount + 1, 0, 0, 0, 0, 0, 0, O}) == kNtInvalidParameter);      // no such curve
+  // Curve25519 (curve 3): RFC 7748's vector (6.1), its "point" 04 || u || zeros, the secret most significant byte first, and an all-zero result refused
+  {
+    const uint64_t PA = kBase + 0x100, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500;
+    auto put = [&](uint64_t at, const char* hex) {
+      for (int i = 0; hex[2 * i]; ++i) {
+        auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+        mem.bytes[at - kBase + i] = uint8_t(nib(hex[2 * i]) * 16 + nib(hex[2 * i + 1]));
+      }
+    };
+    put(PA, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    CHECK(run({6, 2, 3, PA, 32, 0, 0, 0, 0, QA}) == 0);
+    CHECK(hex_of(mem, QA, 65) == "04" "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" "0000000000000000000000000000000000000000000000000000000000000000");
+    put(QB, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+    CHECK(run({6, 3, 3, PA, 32, QB, 32, 0, 0, S1}) == 0);
+    CHECK(hex_of(mem, S1, 32) == "4217161e3c9bf076339ed147c9217ee0250f3580f43b8e72e12dcea45b9d5d4a");
+    CHECK(run({6, 1, 3, 0, 0, 0, 0, 0, 0, S1}) == 0);
+    for (int i = 0; i < 32; ++i) mem.bytes[QB - kBase + i] = 0;      // u = 0: a point of small order, whose secret is zero
+    CHECK(run({6, 3, 3, PA, 32, QB, 32, 0, 0, S1}) == kNtInvalidParameter);
+    CHECK(run({6, 2, 3, PA, 31, 0, 0, 0, 0, QA}) == kNtInvalidParameter);
+  }
+  // DSA (operation 12): a 512-bit FIPS 186-2 domain, a key in it, a signature; then modular exponentiation (operation 13)
+  {
+    const uint64_t P = kBase + 0x1200, Q = kBase + 0x1240, G = kBase + 0x1260, SEED = kBase + 0x12A0, CNT = kBase + 0x12C0, X = kBase + 0x12D0,
+                   Y = kBase + 0x1300, Y2 = kBase + 0x1340, DG = kBase + 0x1380, SIG = kBase + 0x13A0;
+    CHECK(run({12, 1, 2, P, 64, Q, 20, G, SEED, 20, CNT}) == 0);
+    CHECK((mem.bytes[P - kBase] & 0x80) && (mem.bytes[Q - kBase] & 0x80) && (mem.bytes[P - kBase + 63] & 1) && (mem.bytes[Q - kBase + 19] & 1));
+    CHECK(mem.bytes[CNT - kBase + 2] == 0 && mem.bytes[CNT - kBase + 3] == 0 && (mem.bytes[CNT - kBase + 1] < 16));      // counter < 4096
+    CHECK(run({12, 2, P, 64, Q, 20, G, X, Y}) == 0);
+    CHECK(run({12, 3, P, 64, Q, 20, G, X, Y2}) == 0 && hex_of(mem, Y, 64) == hex_of(mem, Y2, 64));
+    for (int i = 0; i < 20; ++i) mem.bytes[DG - kBase + i] = uint8_t(i * 9);
+    CHECK(run({12, 4, P, 64, Q, 20, G, X, DG, 20, SIG}) == 0);
+    CHECK(run({12, 5, P, 64, Q, 20, G, Y, DG, 20, SIG}) == 0);
+    mem.bytes[SIG - kBase + 39] ^= 1;
+    CHECK(run({12, 5, P, 64, Q, 20, G, Y, DG, 20, SIG}) == 0xC000A000u);
+    CHECK(run({12, 1, 3, P, 64, Q, 20, G, SEED, 20, CNT}) == kNtInvalidParameter);      // no such standard
+    CHECK(run({12, 1, 2, P, 64, Q, 32, G, SEED, 20, CNT}) == kNtInvalidParameter);      // FIPS 186-2 has a 160-bit q
+    CHECK(run({12, 4, P, 64, Q, 20, G, X, DG, 0, SIG}) == kNtInvalidParameter);         // no digest
+    CHECK(run({12, 6}) == kNtInvalidParameter);
+    // 2^10 mod 1009 = 15; an even modulus is refused
+    mem.bytes[DG - kBase] = 0x03; mem.bytes[DG - kBase + 1] = 0xf1; mem.bytes[DG - kBase + 2] = 2; mem.bytes[DG - kBase + 3] = 10;
+    CHECK(run({13, DG, 2, DG + 2, 1, DG + 3, 1, SIG, 1}) == 0 && hex_of(mem, SIG, 2) == "000f");
+    CHECK(run({13, DG, 2, DG + 2, 1, DG + 3, 1, SIG, 0}) == 0 && hex_of(mem, SIG, 2) == "000f");
+    mem.bytes[DG - kBase + 1] = 0xf0;
+    CHECK(run({13, DG, 2, DG + 2, 1, DG + 3, 1, SIG, 1}) == kNtInvalidParameter);
+    CHECK(run({13, DG, 0, DG + 2, 1, DG + 3, 1, SIG, 1}) == kNtInvalidParameter);
+  }
   // bad pointers, lengths and operations
   CHECK(run({1, 2, 0, 0xDEAD0000, 3, 0, 0, O}) == kNtAccessViolation);
   CHECK(run({1, 2, 0, D, 3, 0, 0, 0xDEAD0000}) == kNtAccessViolation);

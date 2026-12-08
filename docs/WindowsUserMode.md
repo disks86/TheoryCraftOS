@@ -853,12 +853,15 @@ half. Still stubs: `CtfImmGetGlobalIMEStatus`, `CtfImmGetGuidAtom`, `CtfImmNotif
 `src/Windows/bcrypt/bcrypt.c` implements the primitives of Cryptography API: Next Generation. The DLL keeps what CNG keeps in its callers' objects (providers, hash objects, keys, shared
 secrets; handles are pointers with a magic number, the pseudo-handles such as `BCRYPT_SHA256_ALG_HANDLE` are static objects) and the arithmetic is done by the kernel with `src/Crypto`, through
 one service, **`NtTcosCrypto`** (service 507, `src/Process/WindowsCrypto.cpp`). It takes a pointer to 14 numbers: the operation and its parameters (pointers into the program, lengths, codes).
-Operations: 1 hash/HMAC (MD4, MD5, SHA-1/224/256/384/512), 2 PBKDF2, 3 HKDF, 4 AES (ECB, CBC, CFB-128, CFB-8; the chaining value is written back), 5 AES-GCM (12 byte nonce, 16 byte tag),
-6 elliptic curves (P-256, P-384: new scalar, public point, ECDH, ECDSA sign and verify), 7 RSA verification (PKCS #1 v1.5 with any DigestInfo or none, PSS with any salt),
+Operations: 1 hash/HMAC (MD2, MD4, MD5, SHA-1/224/256/384/512, and AES-CMAC), 2 PBKDF2, 3 HKDF, 4 AES (ECB, CBC, CFB-128, CFB-8; the chaining value is written back), 5 AES-GCM (12 byte nonce, 16 byte tag),
+6 elliptic curves (P-256, P-384, P-521, and from curve 4 the Brainpool curves, P-192, P-224, secp192k1, secp256k1 and the X9.62 prime curves: new scalar,
+public point, ECDH, ECDSA sign and verify; curve 3 Curve25519: new scalar, public u, X25519), 7 RSA verification (PKCS #1 v1.5 with any DigestInfo or none, PSS with any salt),
 8 RSA private keys (sub-operations 1 generate, 2 complete a private blob into a full one, 3 sign, 4 decrypt, 5 encrypt; keys of 512 to 16384 bits held as `BCRYPT_RSAKEY_BLOB`s;
 PKCS #1 v1.5, PSS and OAEP padding and none; the private operation is CRT with a Montgomery ladder and constant-time reductions, and its result is checked
 with the public key before it is given out; `src/Crypto/Rsa.cpp`), 9 the 8-byte block ciphers (word 9 picks one: 0 DES and triple DES, `crypto::TripleDes`, an 8-, 16- or 24-byte key; 1 DESX,
-`crypto::Desx`, 24 bytes; 2 RC2, `crypto::Rc2`, 1 to 128 bytes with the effective key length in word 10; ECB, CBC, CFB-64, CFB-8; the chaining value is written back). Every length is bounded, every pointer is checked, and a tag or signature that
+`crypto::Desx`, 24 bytes; 2 RC2, `crypto::Rc2`, 1 to 128 bytes with the effective key length in word 10; ECB, CBC, CFB-64, CFB-8; the chaining value is written back), 10 one piece of an AES-GCM message (SP 800-38D: one-shot, chained calls and GMAC), 11 AES-CCM (SP 800-38C),
+12 DSA (`src/Crypto/Dsa.cpp`: 1 a FIPS 186-2 or 186-4 domain from a seed, 2 a key pair, 3 y from x, 4 sign, 5 verify; p of 512 to 3072 bits with a 160- or 256-bit q),
+13 a modular power for Diffie-Hellman (a constant-time ladder for a secret exponent). Every length is bounded, every pointer is checked, and a tag or signature that
 does not match is an NTSTATUS (`STATUS_AUTH_TAG_MISMATCH`, `STATUS_INVALID_SIGNATURE`), not output. Random bytes come from `NtQuerySystemInformation` class 0x1000.
 
 Done: `BCryptOpenAlgorithmProvider`/`Close`, `Get`/`SetProperty` (object, hash and block lengths, algorithm name, chaining mode, key length(s), tag lengths, signature length),
@@ -866,14 +869,33 @@ Done: `BCryptOpenAlgorithmProvider`/`Close`, `Get`/`SetProperty` (object, hash a
 `GenerateSymmetricKey`, `Import`/`ExportKey` (`KeyDataBlob`, ECC and RSA public blobs), `Encrypt`/`Decrypt` (AES, DES, 3DES, 3DES_112, DESX and RC2 in ECB, CBC and CFB with PKCS #7 padding, AES-GCM with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, RC4 in the DLL;
 the pseudo-handles `BCRYPT_DES_*`/`BCRYPT_3DES_*`/`BCRYPT_3DES_112_*`/`BCRYPT_DESX_*`/`BCRYPT_RC2_*_ALG_HANDLE`; DES key lengths count the parity bits, strengths do not
 (DESX: 192 and 184); RC2 keys of 16 to 128 bits with `BCRYPT_EFFECTIVE_KEY_LENGTH` (1 to 1024 bits) settable on the provider, for the keys made after, and on a key;
-unset, a key's effective length is its own length),
+unset, a key's effective length is its own length; a chained mode called without an IV goes on from the chaining value the key's last call left, as Windows does;
+`BCRYPT_OPAQUE_KEY_BLOB` for symmetric keys),
 `GenerateKeyPair`/`FinalizeKeyPair`/`ImportKeyPair` (ECDSA and ECDH; imported points are checked to be on the curve and a private blob to match its point; RSA of 512 to 16384 bits
 with e = 65537, the length settable until the key is finalized; RSA public, private and full private blobs and the CAPI `LEGACY_RSA*` blobs both ways, a private blob completed
 by the kernel), `SignHash`/`VerifySignature` (ECDSA; RSA PKCS #1 and PSS), RSA `Encrypt`/`Decrypt` (none, PKCS #1, OAEP with a label), `SecretAgreement`,
-`DeriveKey` (HASH, HMAC, TRUNCATE), `DeriveKeyPBKDF2`, `KeyDerivation` (PBKDF2 and HKDF), `EnumAlgorithms`, `FreeBuffer`, `GetFipsAlgorithmMode`.
-Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): MD2 hashing (an MD2 DigestInfo is signed and checked), AES-CCM/CMAC/GMAC, P-521, DSA, DH,
-RSA public exponents above 32 bits in a key that is generated or completed, wrapped keys (`BCRYPT_AES_WRAP_KEY_BLOB`), AES-GCM with a shortened tag
-on decryption or with chained calls, SP800-108/TLS PRF/CAPI KDFs, and the context and provider registration functions (`src/Windows/stubs/bcrypt.inc`). Tests: `SyscallTest` (known answers
+`DeriveKey` (HASH, HMAC with `KDF_USE_SECRET_AS_HMAC_KEY_FLAG`, TRUNCATE, TLS_PRF for SSL 3.0, TLS 1.0/1.1/1.2 and DTLS, SP800_56A_CONCAT, HKDF; the secret is
+big-endian to every KDF and little-endian only from TRUNCATE, as on Windows), `DeriveKeyPBKDF2`, `DeriveKeyCapi` (CryptDeriveKey's expansion, always for AES and
+triple DES keys from a hash outside SHA-2; the hash is used up), `KeyDerivation` (PBKDF2, HKDF, TLS1_1_KDF, TLS1_2_KDF, SP800_108_CTR_HMAC with a label and context
+or `KDF_GENERIC_PARAMETER`, SP800_56A_CONCAT, CAPI_KDF; their pseudo-handles), MD2, AES-CMAC and AES-GMAC hashes, AES-CCM and AES-GCM with short tags and chained calls,
+P-521, DSA (FIPS 186-2 keys of 512 to 1024 bits with V1 blobs, FIPS 186-3 keys of 2048 and 3072 bits with V2 blobs, the CryptoAPI DSS blobs, `BCRYPT_DSA_PARAMETERS`)
+and DH (512 to 4096 bits: the RFC 2409/3526 groups where the length has one, a new domain otherwise; `BCRYPT_DH_PARAMETERS`, the CryptoAPI DH blobs), RSA public
+exponents of up to 64 bits, `BCRYPT_AES_WRAP_KEY_BLOB` (RFC 3394, with an AES key), `EnumAlgorithms`, `FreeBuffer`, `GetFipsAlgorithmMode`,
+Curve25519 in the generic ECDH provider (`BCRYPT_ECC_CURVE_NAME` "curve25519"; keys of 255 bits, strength 253, the generic `ECDH_PUBLIC/PRIVATE_GENERIC` blobs with u and 32 zero
+bytes, RFC 7748's X25519 in the kernel as curve 3 of operation 6; ECDSA refuses the curve with `STATUS_NOT_SUPPORTED`, as Windows does),
+`CreateMultiHash`/`ProcessMultiOperations` (`BCRYPT_MULTI_FLAG`, `BCRYPT_MULTI_OBJECT_LENGTH`), and the CNG configuration: `Create`/`Delete`/`Enum`/`Query`/`ConfigureContext`,
+`Add`/`Remove`/`Enum`/`Query`/`ConfigureContextFunction`, `Add`/`RemoveContextFunctionProvider`, `Set`/`Query`/`EnumContextFunctionProviders`, `Set`/`Query`/`EnumContextFunctionProperty`,
+`Register`/`Unregister`/`QueryProviderRegistration`/`EnumRegisteredProviders`, `EnumProviders`, `ResolveProviders` and `Register`/`UnregisterConfigChangeNotify`, kept in the registry
+under `HKLM\SYSTEM\CurrentControlSet\Control\Cryptography\Configuration` and `...\Providers` as Windows keeps them; the Default and SSL contexts and the Microsoft Primitive and
+SSL Protocol providers are written there on first use, and a change raises the registered events (a watcher thread on `NtNotifyChangeKey`). `CRYPT_DOMAIN` tables answer
+`STATUS_NOT_SUPPORTED`, and `OpenAlgorithmProvider` with an implementation other than `MS_PRIMITIVE_PROVIDER` answers `STATUS_NOT_FOUND` (this bcrypt is the only provider).
+the other named curves in the generic ECDH and ECDSA providers (`brainpoolP160r1` to `brainpoolP512t1`, `nistP192`/`secP192r1`/`x962P192v1`,
+`nistP224`/`secP224r1`, `secP192k1`, `secP256k1`, `x962P192v2`/`v3`, `x962P239v1` to `v3`, and `x962P256v1` for P-256; the generic ECC blobs;
+`BCRYPT_ECC_CURVE_NAME_LIST`).
+Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): the named curves whose order is longer than their field (`secP160r1`, `secP160r2`,
+`secP224k1`), the WTLS, NUMS and WAPI curves and explicit curves (`BCRYPT_ECC_PARAMETERS`), AES-CCM with chained calls, the provider-side interface tables
+(`GetCipherInterface`, `GetHashInterface` and the other `Get*Interface` exports, which hand out a provider DLL's function tables) and `BCryptSetAuditingInterface` (LSA auditing)
+(`src/Windows/stubs/bcrypt.inc`). Tests: `SyscallTest` (known answers
 of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c` (the DLL itself, run on the emulator with `tests/emulated_windows.sh tests/windows/bcrypttest.c`).
 
 ## ncrypt.dll
@@ -891,7 +913,7 @@ legacy RSA blobs, `NCRYPTBUFFER_PKCS_KEY_NAME`, `NCRYPT_DO_NOT_FINALIZE_FLAG`; t
 type, UI policy, curve name, certificate, use context, window handle, last modified, version, security descriptor and its support, provider handle, implementation type,
 maximum name length), `Encrypt`/`Decrypt` (RSA; AES with `NCRYPT_CIPHER_PADDING_INFO` or none), `SignHash`/`VerifySignature`,
 `SecretAgreement`/`DeriveKey`, `EnumAlgorithms`/`EnumKeys`/`EnumStorageProviders`, `IsAlgSupported`, `IsKeyHandle`, `NotifyChangeKey`, `FreeBuffer`/`FreeObject`.
-Not done (`NTE_NOT_SUPPORTED`): DSA, DH and P-521 keys (bcrypt has none), PKCS #8 and wrapped blobs, per-key security descriptors (a key's file has
+Not done (`NTE_NOT_SUPPORTED`): DSA and DH keys, PKCS #8 and wrapped blobs, per-key security descriptors (a key's file has
 the folder's), the UI protection policy's dialogs (`NCRYPT_UI_PROTECT_KEY_FLAG`), `KeyDerivation`, `CreateClaim`/`VerifyClaim`, `TranslateHandle` (CAPI keys). Tests:
 `CryptoTest` (the kernel's RSA against OpenSSL, triple DES against SP 800-67, RC2 against all of RFC 2268's vectors, DESX against OpenSSL), `SyscallTest`
 (operation 9 against OpenSSL in every mode and key size, DESX and RC2 included), Wine's `ncrypt`

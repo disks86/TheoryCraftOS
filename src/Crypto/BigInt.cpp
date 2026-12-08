@@ -274,7 +274,7 @@ void Mont<N>::reduce(ConstByteView value_be, Num* out) const {
 }
 
 template class Mont<130>;
-template class Mont<12>;
+template class Mont<17>;
 template class Mont<514>;
 template class Mont<258>;
 

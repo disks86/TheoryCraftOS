@@ -19,7 +19,7 @@
 /* ncrypt.dll for TheoryCraftOS: the CNG key storage router with one provider, the Microsoft Software Key Storage Provider (MS_KEY_STORAGE_PROVIDER,
  * also what a NULL name opens). Its keys:
  *   RSA          512..16384 bits (step 8, default 1024): PKCS #1 v1.5 and PSS signatures, encryption with no padding, PKCS #1 v1.5 and OAEP
- *   ECDSA_P256/P384, ECDH_P256/P384: signatures, secret agreement (NCryptSecretAgreement, NCryptDeriveKey)
+ *   ECDSA_P256/P384/P521, ECDH_P256/P384/P521: signatures, secret agreement (NCryptSecretAgreement, NCryptDeriveKey)
  *   AES          128/192/256 bits (default 256): NCryptEncrypt / NCryptDecrypt in the key's chaining mode (CBC by default, ECB, CFB), with no padding
  *                and a zero IV unless an NCRYPT_CIPHER_PADDING_INFO (NCRYPT_PAD_CIPHER_FLAG) brings an IV and block padding
  *   DES (64 bits), 3DES (192: three keys), 3DES_112 (128: two keys), DESX (192: the DES key and two whitening keys): the same as AES with
@@ -29,8 +29,7 @@
  * (%ALLUSERSPROFILE%\Microsoft\Crypto\Keys for NCRYPT_MACHINE_KEY_FLAG) named after the MD5 of the lower-case name, holding the key's properties
  * and its private blob protected with DPAPI (the machine's key for machine keys), as Windows keeps them. Export follows the export policy
  * (NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG for private blobs) and every operation the key usage property.
- * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA, DH and P-521 curves (bcrypt.dll
- * has no such keys), PKCS #8 and wrapped (export / import key) blobs, per-key security descriptors (there are no access checks), key attestation
+ * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA and DH keys, PKCS #8 and wrapped (export / import key) blobs, per-key security descriptors (there are no access checks), key attestation
  * claims (TPM keys only) and CAPI handle translation. Other providers (smart cards, the TPM's Platform Crypto Provider) are not installed:
  * NTE_PROV_DLL_NOT_FOUND. The protection descriptor, stream and Ssl* exports stay stubs (src/Windows/stubs/ncrypt.inc); the BCrypt* exports are
  * forwarders to bcrypt.dll (ncrypt.def). */
@@ -72,6 +71,7 @@ __declspec(dllimport) NTSTATUS NTAPI NtTcosCrypto(ULONG64 *arguments);
 #ifndef BCRYPT_ECC_CURVE_NISTP256
 #define BCRYPT_ECC_CURVE_NISTP256 L"nistP256"
 #define BCRYPT_ECC_CURVE_NISTP384 L"nistP384"
+#define BCRYPT_ECC_CURVE_NISTP521 L"nistP521"
 #endif
 
 /* ------------------------------------------------------------------------------------------------------------------------- memory, text */
@@ -133,7 +133,8 @@ static SECURITY_STATUS from_nt(NTSTATUS s) {
 
 /* ------------------------------------------------------------------------------------------------------------------------- algorithms */
 
-enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_DES, ALG_3DES, ALG_3DES_112, ALG_DESX, ALG_RC2, ALG_COUNT };
+enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_DES, ALG_3DES, ALG_3DES_112, ALG_DESX, ALG_RC2, ALG_ECDSA_P521,
+       ALG_ECDH_P521, ALG_COUNT };      /* (a key file holds the number: new algorithms go at the end) */
 
 static const struct Algorithm {
   const WCHAR *name, *group;
@@ -152,13 +153,17 @@ static const struct Algorithm {
     {L"3DES_112", L"3DES_112", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {128, 128, 0, 128}},
     {L"DESX", L"DESX", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {192, 192, 0, 192}},
     {L"RC2", L"RC2", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {16, 128, 8, 128}},
+    {L"ECDSA_P521", L"ECDSA", NCRYPT_SIGNATURE_INTERFACE, NCRYPT_SIGNATURE_OPERATION, {521, 521, 0, 521}},
+    {L"ECDH_P521", L"ECDH", NCRYPT_SECRET_AGREEMENT_INTERFACE, NCRYPT_SECRET_AGREEMENT_OPERATION, {521, 521, 0, 521}},
 };
 
 static int algorithm_by_name(const WCHAR *name) {
   for (int i = 1; i < ALG_COUNT; ++i) if (wequal(name, algorithms[i].name)) return i;
   return 0;
 }
-static BOOL is_ec(int alg) { return alg >= ALG_ECDSA_P256 && alg <= ALG_ECDH_P384; }
+static BOOL is_ecdsa(int alg) { return alg == ALG_ECDSA_P256 || alg == ALG_ECDSA_P384 || alg == ALG_ECDSA_P521; }
+static BOOL is_ecdh(int alg) { return alg == ALG_ECDH_P256 || alg == ALG_ECDH_P384 || alg == ALG_ECDH_P521; }
+static BOOL is_ec(int alg) { return is_ecdsa(alg) || is_ecdh(alg); }
 /* The block ciphers (AES, the DES family, DESX and RC2): key data blobs, chaining modes, an IV. */
 static BOOL is_cipher(int alg) { return alg >= ALG_AES && alg <= ALG_RC2; }
 static DWORD cipher_block(int alg) { return alg == ALG_AES ? 16 : 8; }
@@ -845,6 +850,8 @@ static int algorithm_of_magic(DWORD magic) {
     case BCRYPT_ECDSA_PUBLIC_P384_MAGIC: case BCRYPT_ECDSA_PRIVATE_P384_MAGIC: return ALG_ECDSA_P384;
     case BCRYPT_ECDH_PUBLIC_P256_MAGIC: case BCRYPT_ECDH_PRIVATE_P256_MAGIC: return ALG_ECDH_P256;
     case BCRYPT_ECDH_PUBLIC_P384_MAGIC: case BCRYPT_ECDH_PRIVATE_P384_MAGIC: return ALG_ECDH_P384;
+    case BCRYPT_ECDSA_PUBLIC_P521_MAGIC: case BCRYPT_ECDSA_PRIVATE_P521_MAGIC: return ALG_ECDSA_P521;
+    case BCRYPT_ECDH_PUBLIC_P521_MAGIC: case BCRYPT_ECDH_PRIVATE_P521_MAGIC: return ALG_ECDH_P521;
   }
   return 0;
 }
@@ -1027,7 +1034,7 @@ static SECURITY_STATUS key_property(Key *k, LPCWSTR property, PBYTE out, DWORD c
   }
   if (wequal(property, BCRYPT_SIGNATURE_LENGTH)) {
     if (k->alg == ALG_RSA) return give_dword((k->length + 7) / 8, out, capacity, result);
-    if (k->alg == ALG_ECDSA_P256 || k->alg == ALG_ECDSA_P384) return give_dword(k->length / 4, out, capacity, result);
+    if (is_ecdsa(k->alg)) return give_dword(2 * ((k->length + 7) / 8), out, capacity, result);      /* (r and s, P-521's 66 bytes each) */
     return E_UNSUPPORTED;
   }
   if (wequal(property, NCRYPT_CHAINING_MODE_PROPERTY)) return is_cipher(k->alg) ? give_text(chaining_modes[k->chaining], out, capacity, result) : E_UNSUPPORTED;
@@ -1038,7 +1045,7 @@ static SECURITY_STATUS key_property(Key *k, LPCWSTR property, PBYTE out, DWORD c
   }
   if (wequal(property, NCRYPT_ECC_CURVE_NAME_PROPERTY)) {
     if (!is_ec(k->alg)) return E_UNSUPPORTED;
-    return give_text(k->length == 256 ? BCRYPT_ECC_CURVE_NISTP256 : BCRYPT_ECC_CURVE_NISTP384, out, capacity, result);
+    return give_text(k->length == 256 ? BCRYPT_ECC_CURVE_NISTP256 : k->length == 384 ? BCRYPT_ECC_CURVE_NISTP384 : BCRYPT_ECC_CURVE_NISTP521, out, capacity, result);
   }
   if (wequal(property, NCRYPT_EXPORT_POLICY_PROPERTY)) return give_dword(k->export_policy, out, capacity, result);
   if (wequal(property, NCRYPT_KEY_USAGE_PROPERTY)) return give_dword(k->key_usage, out, capacity, result);
@@ -1278,7 +1285,7 @@ EXPORT SECURITY_STATUS WINAPI NCryptSignHash(NCRYPT_KEY_HANDLE key, VOID *paddin
   if (flags & ~(DWORD)SIGN_FLAGS) return E_FLAGS;
   SECURITY_STATUS r = usable(key, NCRYPT_ALLOW_SIGNING_FLAG, &k);
   if (r != ST_OK) return r;
-  if (k->alg != ALG_RSA && k->alg != ALG_ECDSA_P256 && k->alg != ALG_ECDSA_P384) return E_UNSUPPORTED;
+  if (k->alg != ALG_RSA && !is_ecdsa(k->alg)) return E_UNSUPPORTED;
   flags &= ~(DWORD)NCRYPT_SILENT_FLAG;
   if (k->alg != ALG_RSA && flags) return E_PARAM;
   ULONG made = 0;
@@ -1294,7 +1301,7 @@ EXPORT SECURITY_STATUS WINAPI NCryptVerifySignature(NCRYPT_KEY_HANDLE key, VOID 
   if (flags & ~(DWORD)SIGN_FLAGS) return E_FLAGS;
   SECURITY_STATUS r = usable(key, NCRYPT_ALLOW_SIGNING_FLAG, &k);
   if (r != ST_OK) return r;
-  if (k->alg != ALG_RSA && k->alg != ALG_ECDSA_P256 && k->alg != ALG_ECDSA_P384) return E_UNSUPPORTED;
+  if (k->alg != ALG_RSA && !is_ecdsa(k->alg)) return E_UNSUPPORTED;
   flags &= ~(DWORD)NCRYPT_SILENT_FLAG;
   if (k->alg == ALG_RSA ? size != (k->length + 7) / 8 : flags != 0) return E_PARAM;
   return from_nt(BCryptVerifySignature(k->handle, padding, hash, hash_size, signature, size, flags));
@@ -1309,7 +1316,7 @@ EXPORT SECURITY_STATUS WINAPI NCryptSecretAgreement(NCRYPT_KEY_HANDLE private_ke
   SECURITY_STATUS r = usable(private_key, NCRYPT_ALLOW_KEY_AGREEMENT_FLAG, &a);
   if (r != ST_OK) return r;
   if ((r = usable(public_key, NCRYPT_ALLOW_KEY_AGREEMENT_FLAG, &b)) != ST_OK) return r;
-  if ((a->alg != ALG_ECDH_P256 && a->alg != ALG_ECDH_P384) || a->alg != b->alg) return E_PARAM;
+  if (!is_ecdh(a->alg) || a->alg != b->alg) return E_PARAM;
   Secret *s = alloc(sizeof(Secret));
   if (!s) return E_MEMORY;
   NTSTATUS st = BCryptSecretAgreement(a->handle, b->handle, &s->handle, 0);

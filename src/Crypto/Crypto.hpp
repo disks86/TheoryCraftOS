@@ -67,6 +67,10 @@ bool hkdf_expand(HashKind kind, ConstByteView prk, ConstByteView info, ByteView 
 // MD4 (RFC 1320), 16 bytes into `out`. Broken as a hash: it is here because NTLM's password hash is defined with it. Nothing new may use it.
 void md4(ConstByteView data, uint8_t out[16]);
 
+// MD2 (RFC 1319), 16 bytes into `out`. Broken as a hash: it is here because CNG and old certificates (md2WithRSAEncryption) name it. Nothing
+// new may use it. Its S-box lookups depend on the data.
+void md2(ConstByteView data, uint8_t out[16]);
+
 // The counter mode key derivation of NIST SP 800-108 with HMAC-SHA-256 as the PRF (what SMB 3 derives its keys with): `out.size()` bytes
 // (at most 32) from `key`, `label` and `context` (both used as given, a zero byte between them, the length in bits at the end).
 bool kdf_hmac_sha256(ConstByteView key, ConstByteView label, ConstByteView context, ByteView out);
@@ -88,7 +92,7 @@ class Aes {
   uint32_t rounds_ = 0;
 };
 
-// AES-CMAC (RFC 4493) of `data` under a 128-bit key: 16 bytes into `mac`. False for a key that is not 16 bytes.
+// AES-CMAC (RFC 4493, NIST SP 800-38B) of `data` under a 128-, 192- or 256-bit key: 16 bytes into `mac`. False for a key of any other length.
 bool aes_cmac(ConstByteView key, ConstByteView data, uint8_t mac[16]);
 
 // Single DES (FIPS 46-3) and CBC mode: RFC 3414's privacy protocol. The 8-byte key's parity bits are ignored.
