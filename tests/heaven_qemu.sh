@@ -25,7 +25,7 @@
 #   MINUTES (default 25) QEMU's time limit; WIDTH x HEIGHT (default 1280x720); TESSELLATION (DISABLED, MODERATE, NORMAL, EXTREME; default NORMAL,
 #   which Direct3D 9 does not have); QUALITY (LOW, MEDIUM, HIGH, ULTRA; default HIGH); GPU_BACKEND (AUTO, VENUS, VIRGL; default AUTO) with
 #   STD=1 for the standard VGA card (no 3D device: the CPU renderer draws); VENUS=off to leave Venus off the device (virgl: the host's OpenGL; Venus, the host's Vulkan, is the default); BENCHMARK=0 to run the demo without the benchmark (it does not quit; MINUTES ends it); PROFILE=<n>: after the
-#   n-th screenshot a 60-second sampling profile (scripts/qemu-profile.py) into $work/profile.txt.
+#   n-th screenshot a sampling profile (scripts/qemu-profile.py) of PROFILE_SECONDS (default 60) into $work/profile.txt.
 # Uses its own build folder (build-heaven-qemu, BUILD= to change); screenshots and logs go in WORK (default $TMPDIR/tcos-heaven-<api>).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -100,7 +100,7 @@ while kill -0 $qemu_pid 2>/dev/null; do
   python3 -I scripts/vnc-screenshot.py "$vnc" "$work/shot-$(printf %03d $n).png" 2>/dev/null || true
   # PROFILE=<minute>: a sampling profile of the CPUs for 60 seconds from that minute on, into $work/profile.txt (scripts/qemu-profile.py)
   if [ -n "${PROFILE:-}" ] && [ "$n" = "$PROFILE" ]; then
-    python3 -I scripts/qemu-profile.py "$monitor" 60 "$build/BOOTX64.efi" "$build/debugcon.log" "$build/windows" "$build/windows32" > "$work/profile.txt" 2>&1 || true
+    python3 -I scripts/qemu-profile.py "$monitor" "${PROFILE_SECONDS:-60}" "$build/BOOTX64.efi" "$build/debugcon.log" "$build/windows" "$build/windows32" > "$work/profile.txt" 2>&1 || true
   fi
   # (the autorun reports the program's end; the engine has quit once cmd.exe has)
   # (AFTER=<seconds>: screenshots go on that long after it ended - to see whether the screen catches up)

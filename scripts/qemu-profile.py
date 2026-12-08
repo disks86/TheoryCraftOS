@@ -20,6 +20,11 @@
 # kernel's symbols (BOOTX64.efi, loaded at the TCOS_IMAGE_BASE the boot prints) and by the symbols of the user-mode modules the
 # kernel's program report lists ("  module <name> at <base>", found in the given folders by name). Idle CPUs (HLT) are counted apart.
 # The second line of the report gives the CPUs and how many of them each module keeps busy. QEMU_PROFILE_ROWS=<n> lists that many places (60 otherwise).
+# QEMU_PROFILE_FOLDED=<file>: call stacks too. The machine is stopped for each sample, and for every CPU in the kernel 3 KiB of its stack above RSP are read
+# and the words that name kernel code taken as the return addresses, QEMU_PROFILE_DEPTH of them (12 otherwise): a scan, not an unwind, so a stale word can
+# show as a caller that is none. The file gets one line a stack, outermost first, "a;b;c <count>" (the folded form flame graph tools
+# take); user-mode samples are one frame. The guest runs 4 ms between two samples and stands still while one is read, so there are far fewer samples a second
+# than without and the guest is somewhat slower meanwhile.
 # Usage: scripts/qemu-profile.py <monitor socket> <seconds> <BOOTX64.efi> <debugcon.log> [dll folder...]
 import collections
 import os
@@ -97,13 +102,51 @@ def main():
             data += chunk
         return data.decode(errors="replace")
 
-    command("")
+    # (everything the monitor has said so far - its greeting and first prompt - is read away, so that each command below gets its own answer and not the one before)
+    s.sendall(b"\n")
+    s.settimeout(0.5)
+    try:
+        while s.recv(65536):
+            pass
+    except socket.timeout:
+        pass
+    s.settimeout(5)
+    folded = os.environ.get("QEMU_PROFILE_FOLDED")
+    depth = int(os.environ.get("QEMU_PROFILE_DEPTH", "12"))
+    kernel_text = None
+    if folded:
+        try:
+            early = open(log_file, "rb").read().decode(errors="replace")
+            em = re.search(r"TCOS_IMAGE_BASE=0x([0-9a-fA-F]+)", early)
+            table = symbols(kernel_file, int(em.group(1), 16) if em else None)
+            if table:
+                kernel_text = (table[0][0], table[-1][0] + 0x100000)
+        except OSError:
+            pass
+    stacks = collections.Counter()
+    kWindowWords = 384   # (3 KiB of stack: a dozen frames of ordinary size)
+    kRunSeconds = 0.004
+
+    def words(address, count):
+        """`count` 64-bit words of the guest's memory at `address` (fewer when it cannot be read)."""
+        text = command(f"x /{count}gx {address:#x}")
+        found = []
+        # (the lines of the dump only, "<address>: 0x<word> 0x<word>": the monitor echoes the command, address and all, before them)
+        for line in re.findall(r"^[0-9a-fA-F]{16}:((?: 0x[0-9a-fA-F]{16})+)\s*$", text, re.M):
+            found.extend(int(w, 16) for w in line.split())
+        return found
+
+    def in_kernel(address):
+        return kernel_text is not None and kernel_text[0] <= address < kernel_text[1]
+
     samples = collections.Counter()
     idle = 0
     total = 0
     rounds = 0
     end = time.time() + seconds
     while time.time() < end:
+        if folded:
+            command("stop")
         text = command("info registers -a")
         rounds += 1
         for m in re.finditer(r"(?:RIP|EIP)=([0-9a-fA-F]+)[^\n]*?HLT=(\d)", text):
@@ -112,6 +155,30 @@ def main():
                 idle += 1
                 continue
             samples[int(m.group(1), 16)] += 1
+        if folded:
+            # (each CPU's block of the answer: its RIP, RSP and RBP)
+            for block in re.split(r"\n(?=\S*CPU#\d+)", text):
+                rip = re.search(r"RIP=([0-9a-fA-F]{16})[^\n]*?HLT=(\d)", block)
+                rsp = re.search(r"RSP=([0-9a-fA-F]{16})", block)
+                if not rip or rip.group(2) == "1":
+                    continue
+                pc = int(rip.group(1), 16)
+                chain = [pc]
+                if in_kernel(pc) and rsp:
+                    # (one read of the stack above RSP: the frames of the chain lie in it, each a saved RBP and the return address after it)
+                    # (read as that CPU: the monitor reads memory the way its current CPU addresses it, and one in a 32-bit program cuts the address short)
+                    number = re.search(r"CPU#(\d+)", block)
+                    if number:
+                        command(f"cpu {number.group(1)}")
+                    base = int(rsp.group(1), 16)
+                    window = words(base, kWindowWords)
+                    # (the words of it that name kernel code, nearest first: return addresses, in the order of the calls. The kernel's frames are not a chain to
+                    # follow - its compiler points RBP into the middle of a large frame - so this is a scan, and a word a finished call left behind in a part
+                    # of a frame that was not written since reads as one more caller: the nearest callers are the ones to trust)
+                    chain.extend([w for w in window if in_kernel(w)][:depth])
+                stacks[tuple(chain)] += 1
+            command("cont")
+            time.sleep(kRunSeconds)   # (the guest runs most of the time: a sample taken right after the last would mostly find what waits for QEMU)
     log = open(log_file, "rb").read().decode(errors="replace")
     m = re.search(r"TCOS_IMAGE_BASE=0x([0-9a-fA-F]+)", log)
     kernel = symbols(kernel_file, int(m.group(1), 16) if m else None)
@@ -165,6 +232,21 @@ def main():
                     if address >= base and (best is None or base > best[0]):
                         best = (base, module, table)
                 f.write(f"{address:#x} {count} {best[1] if best else '-'} {hex(address - best[0]) if best else '-'}\n")
+    if folded:
+        def named(address):
+            if kernel and kernel[0][0] <= address < kernel[-1][0] + 0x100000:
+                return lookup(kernel, address) or hex(address)
+            best = None
+            for base, module, table in tables:
+                if address >= base and (best is None or base > best[0]):
+                    best = (base, module, table)
+            return (best[1] + "!" + (lookup(best[2], address) or hex(address - best[0]))) if best else hex(address)
+        lines = collections.Counter()
+        for chain, count in stacks.items():
+            lines[";".join(named(a).replace(";", ",").replace(" ", "") for a in reversed(chain))] += count
+        with open(folded, "w") as f:
+            for line, count in lines.most_common():
+                f.write(f"{line} {count}\n")
     busy = total - idle
     print(f"{total} samples, {idle} idle ({100.0 * idle / max(total, 1):.1f}%), {busy} busy")
     # (how many CPUs' worth of work each module is: one thread that never waits is 1.00)
