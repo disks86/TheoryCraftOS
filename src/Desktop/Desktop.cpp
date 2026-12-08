@@ -231,6 +231,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   window_.add(&surface_);
   window_.show_cursor(mouse != nullptr);
   display_settings_.set_applier(&Desktop::apply_changes_thunk, this);
+  display_settings_.set_kept_handler([](void* self) { (void)static_cast<Desktop*>(self)->save_monitor_layout(); }, this);
   display_settings_.set_confirm_dialog(&display_confirm_dialog_);
   display_settings_.set_pauser(&Desktop::pause_drawing_thunk, this);
   display_settings_.set_notice_dialog(&notice_dialog_);
@@ -1244,6 +1245,7 @@ bool Desktop::apply_monitor_changes() {
     monitors_->reapply();
   }
   monitors_changed();
+  if (ok && !display_settings_.unconfirmed()) (void)save_monitor_layout();   // (settled: kept for the next start)
   // The pointer goes to the middle of the primary monitor if it was left outside the new desktop.
   const hardware::MonitorSlot* primary = monitors_->layout().primary();
   const gui::Point at = input_.cursor();
@@ -1253,6 +1255,39 @@ bool Desktop::apply_monitor_changes() {
     input_.set_cursor(at.x, at.y);   // (kept inside what is there now)
   window_.mark_dirty();
   return ok;
+}
+
+bool Desktop::save_monitor_layout() {
+  if (!monitors_ || !settings_ || !monitor_layout_restored_) return false;
+  String text(allocator_);
+  if (!hardware::encode_monitor_layout(*monitors_, &text)) [[unlikely]] return false;
+  String before(allocator_);
+  if (settings_->get_text("display", "layout", &before) && before.view() == text.view()) return true;   // (unchanged: no write)
+  return settings_->set_text("display", "layout", text.view());
+}
+
+hardware::LayoutRestore Desktop::restore_monitor_layout(bool use_saved) {
+  hardware::LayoutRestore result;
+  if (!monitors_ || !settings_) return result;
+  monitor_layout_restored_ = true;
+  if (!use_saved) {   // (the layout at start wins, and is what is kept)
+    (void)save_monitor_layout();
+    return result;
+  }
+  String text(allocator_);
+  if (!settings_->get_bool("display", "restore_layout", true) || !settings_->get_text("display", "layout", &text)) return result;
+  hardware::SystemMonitors::State before;
+  monitors_->save(&before);
+  result = hardware::restore_monitor_layout(*monitors_, text.view());
+  if (result.status == hardware::LayoutRestore::Status::Restored || result.status == hardware::LayoutRestore::Status::Partial) {
+    if (!apply_monitor_changes()) [[unlikely]] {   // (the device would not show it: back to what it showed at start)
+      (void)monitors_->restore(before);
+      (void)apply_monitor_changes();
+      result.status = hardware::LayoutRestore::Status::NoMatch;
+    }
+    display_settings_.refresh();
+  }
+  return result;
 }
 
 void Desktop::monitors_changed() {

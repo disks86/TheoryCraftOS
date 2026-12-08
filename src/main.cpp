@@ -2638,6 +2638,21 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     VBoxDisplayContext vbox_display{&monitors, &desktop};
     guest.set_display_request_handler(on_vbox_display_request, &vbox_display);
     desktop.set_display_changer(&DisplayPipeline::apply, &display_pipeline);
+    // The monitors as they were left: resolutions, rates, scales, rotations, places and the primary (Display Settings' choices, kept in the settings).
+#ifdef TCOS_DISPLAY_ROTATION
+    constexpr bool kUseSavedLayout = false;      // (the forced rotation wins, and is saved: the next build without it starts turned)
+#else
+    constexpr bool kUseSavedLayout = true;
+#endif
+    switch (desktop.restore_monitor_layout(kUseSavedLayout).status) {
+      case hardware::LayoutRestore::Status::Restored:
+        Entry(Level::Ok, "Monitors").text("restored the saved layout: desktop ").dec(monitors.desktop_width()).text("x").dec(monitors.desktop_height()); break;
+      case hardware::LayoutRestore::Status::Partial:
+        Entry(Level::Info, "Monitors").text("restored the saved settings of the monitors that were known; the others are in the default row"); break;
+      case hardware::LayoutRestore::Status::Damaged:
+        Entry(Level::Warning, "Monitors").text("the saved layout was damaged: the default layout is used"); break;
+      case hardware::LayoutRestore::Status::NoMatch: break;
+    }
     desktop.set_hardware_inventory(&inventory);
     desktop.set_device_details(&inventory);
     desktop.set_network_details(&network_details);

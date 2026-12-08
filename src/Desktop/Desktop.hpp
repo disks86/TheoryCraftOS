@@ -58,6 +58,7 @@
 #include "Browser/ServiceWorker.hpp"
 #include "Desktop/BrowserStore.hpp"
 #include "Desktop/SessionStore.hpp"
+#include "Hardware/Monitor/MonitorLayoutStore.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/InstalledApps.hpp"
@@ -318,6 +319,14 @@ class Desktop {
   // Makes what was changed in the monitors (their places, resolutions, scales) real: drawing stops for a moment, the display changer runs, the window
   // takes the new renderer and its size, drawing goes on, and the taskbar and the work areas are redone. False if the changer failed.
   bool apply_monitor_changes();
+  // --- The monitor layout across a restart (hardware::MonitorLayoutStore): every resolution, refresh rate, scale, rotation, place and the primary,
+  // kept in the settings as "display"/"layout" (it needs set_settings() and set_monitors()). save_monitor_layout() writes it, which the desktop
+  // does whenever the monitors settle (a change made real and not waiting for "Keep these display settings?", a change kept, a hot plug), but
+  // never before restore_monitor_layout() ran. restore_monitor_layout() puts the saved layout back on the monitors that are there and shows it
+  // (through the display changer): call it once at start, before the desktop runs. The setting "display"/"restore_layout" (true by default)
+  // switches the restoring off. `use_saved` false: the layout at start is kept as it is and saved (a build that forces a rotation).
+  bool save_monitor_layout();
+  hardware::LayoutRestore restore_monitor_layout(bool use_saved = true);
   // The layout of `monitors` changed (a monitor came or went, or the order was changed): the taskbar, work areas and pointer limits are redone.
   void monitors_changed();
   DisplaySettings& display_settings() { return display_settings_; }
@@ -570,6 +579,7 @@ class Desktop {
   hardware::SystemVideoCodecs* media_codecs_ = nullptr;
   const hardware::IClock* media_clock_ = nullptr;
   database::local::SystemSettings* settings_ = nullptr;
+  bool monitor_layout_restored_ = false;      // (saving waits for it: the layout at start is the default one)
   String database_url_;
   UniquePointer<SessionStore> sessions_;
   UniquePointer<BrowserStore> browser_store_;

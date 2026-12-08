@@ -76,6 +76,13 @@ class DisplaySettings : public gui::Frame {
   // only reach the layout.
   using Applier = bool (*)(void* context);
   void set_applier(Applier applier, void* context) { applier_ = applier; applier_context_ = context; }
+  // Told when new settings are kept (the answer Keep, or settings that could not be asked about): the moment to save them. The applier's own changes
+  // are final unless unconfirmed() says otherwise.
+  using Kept = void (*)(void* context);
+  void set_kept_handler(Kept kept, void* context) { kept_ = kept; kept_context_ = context; }
+  // True while what the monitors show waits for the answer to "Keep these display settings?" (from just before the applier runs): it must not
+  // be saved yet.
+  bool unconfirmed() const { return asking_ || confirming_; }
   // Where "keep these settings?" and "apply the changes?" are asked (nullptr: new settings are kept without asking, and closing drops what was
   // not applied). It must outlive the window.
   void set_confirm_dialog(gui::MessageDialog* dialog) { confirm_ = dialog; }
@@ -176,6 +183,9 @@ class DisplaySettings : public gui::Frame {
   hardware::SystemMonitors* monitors_ = nullptr;
   Applier applier_ = nullptr;
   void* applier_context_ = nullptr;
+  Kept kept_ = nullptr;
+  void* kept_context_ = nullptr;
+  bool confirming_ = false;
   gui::MessageDialog* confirm_ = nullptr;
   gui::NoticeDialog* notices_ = nullptr;
   hardware::IBuiltInScreenSwitch* graphics_switch_ = nullptr;

@@ -858,6 +858,7 @@ add_executable(BOOTX64
   src/Hardware/Monitor/Monitor.cpp
   src/Hardware/Monitor/MonitorDisplay.cpp
   src/Hardware/Monitor/MonitorRenderers.cpp
+  src/Hardware/Monitor/MonitorLayoutStore.cpp
   src/Hardware/Monitor/MonitorRotation.cpp
   src/Hardware/Monitor/MonitorLayout.cpp
   src/Hardware/Monitor/SystemMonitors.cpp
