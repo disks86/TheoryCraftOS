@@ -16,10 +16,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The Venus device's objects (VenusDevice.hpp): buffers, images, shader modules, pipelines and command buffers. Destructors are not virtual: the device destroys
+// The Venus device's objects (VenusDevice.hpp): buffers, images, shader modules, pipelines and the slots of recordings (the command buffers themselves are
+// VenusSubmit.cpp's). Destructors are not virtual: the device destroys
 // each through its own type (destroy_buffer casts to VenusBuffer, and so on).
 #pragma once
-#include "Graphics/Graphics3D/CommandRecorder.hpp"
 #include "Graphics/Graphics3D/Venus/TgsiSpirv.hpp"
 #include "Graphics/Graphics3D/Venus/TgsiText.hpp"
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
@@ -47,17 +47,17 @@ class VenusBuffer final : public IBuffer {
   // Writes of it that wait in the device's staging memory (VenusDevice::stage_write; counted under the device's lock of them, read by anyone).
   uint32_t staged_writes() const { return __atomic_load_n(&staged_writes_, __ATOMIC_ACQUIRE); }
   void add_staged_writes(int32_t n) { __atomic_fetch_add(&staged_writes_, static_cast<uint32_t>(n), __ATOMIC_ACQ_REL); }
-  // The last recording handed to the device's replay thread that uses it (VenusDevice::submit): the CPU's view waits for that one to have been replayed
-  // first - used_serial_ is only written then.
-  void replayed_by(uint64_t number) { __atomic_store_n(&replay_number_, number, __ATOMIC_RELEASE); }
-  uint64_t replay_number() const { return __atomic_load_n(&replay_number_, __ATOMIC_ACQUIRE); }
+  // The recording that noted the buffer last (VenusCommands::note_buffer: a recording keeps the buffers it uses, to mark them with its submit's number).
+  // Read and written by recordings on several threads: a stamp that is another recording's only makes the buffer be noted again.
+  uint64_t noted_by() const { return __atomic_load_n(&noted_by_, __ATOMIC_RELAXED); }
+  void set_noted_by(uint64_t stamp) { __atomic_store_n(&noted_by_, stamp, __ATOMIC_RELAXED); }
 
  private:
   friend class VenusDevice;
   VenusDevice& device_;
   uint64_t size_;
   uint64_t used_serial_ = 0;
-  uint64_t replay_number_ = 0;
+  uint64_t noted_by_ = 0;
   uint32_t staged_writes_ = 0;
   VenusMemory memory_;
 };
@@ -247,9 +247,10 @@ class VenusPipeline final : public IPipeline {
   VenusPipeline(VenusDevice& device, const VenusShaderModule* compute) : device_(device), compute_(compute), variants_(device.allocator()), sets_(device.allocator()) {}
   ~VenusPipeline();
   bool compute() const { return compute_ != nullptr; }
-  // The recording that noted the pipeline last (Replay::note_pipeline: each draw notes its pipeline, and a recording keeps each once).
-  uint64_t noted_by() const { return noted_by_; }
-  void set_noted_by(uint64_t stamp) { noted_by_ = stamp; }
+  // The recording that noted the pipeline last (VenusCommands::note_pipeline: each draw notes its pipeline, and a recording keeps each once). Recordings on
+  // several threads draw with one pipeline: a stamp that is another's only makes the recording look through its own list.
+  uint64_t noted_by() const { return __atomic_load_n(&noted_by_, __ATOMIC_RELAXED); }
+  void set_noted_by(uint64_t stamp) { __atomic_store_n(&noted_by_, stamp, __ATOMIC_RELAXED); }
   const GraphicsPipelineDesc& desc() const { return desc_; }
   const VenusShaderModule* compute_module() const { return compute_; }
   // The vertex buffer slot binding b of the pipeline's vertex input reads, and how many bindings there are.
@@ -257,7 +258,7 @@ class VenusPipeline final : public IPipeline {
   uint32_t binding_count() const { return binding_count_; }
   // The stages' modules, in the order of the pipeline's stage slots (CompileOptions::stage_slot).
   uint32_t stage_modules(const VenusShaderModule** out) const;
-  // The rows of a draw's constants any of its stages declares (~0u: all): the rows a constant block of a draw with it needs written (Replay::constants_offset).
+  // The rows of a draw's constants any of its stages declares (~0u: all): the rows a constant block of a draw with it needs written (VenusCommands::constants_offset).
   uint32_t constant_bytes() const override {
     const uint32_t rows = constant_rows();
     return rows > kMaxShaderConstantBytes / 16 ? ~0u : rows * 16;
@@ -284,20 +285,16 @@ class VenusPipeline final : public IPipeline {
     const VenusShaderModule* stage_module[tgsi::kMaxStages] = {};   // (whose TgsiBindings number the stage's storage)
     uint32_t stage_count = 0;
     bool constants = false;
-    uint32_t sets_used = 0;           // this submit's
-    uint32_t set_cursor = 0;          // (where in the pipeline's sets the next one of this variant is looked for: next_set)
+    uint32_t set_cursor = 0;          // (where in the pipeline's sets the next free one of this variant is looked for: next_set; under the device's pipeline lock)
   };
-  // The variant for `key`, made on first use. nullptr when the shaders do not compile for it or the host refuses the pipeline.
+  // The variant for `key`, made on first use. nullptr when the shaders do not compile for it or the host refuses the pipeline. (Takes the device's pipeline
+  // lock: what it gives stays where it is, and nothing of it but set_cursor changes once it is made.)
   Variant* variant(const VenusVariantKey& key);
-  // A descriptor set of the variant's layout that no submit still running uses (made once, reused by later submits), marked as the recording submit's.
-  // nullptr when the pool is out of sets.
-  VkDescriptorSet next_set(Variant& v);
-  // The sets the submit of slot `slot` used are free again (it is through).
-  void reset_sets(uint32_t slot) {
-    for (Set& s : sets_)
-      if (s.user == slot + 1) s.user = 0;
-    for (Variant& v : variants_) v.sets_used = 0, v.set_cursor = 0;
-  }
+  // A descriptor set of the variant's layout that no recording and no submit still running uses (made once, reused by later ones), marked as the slot's.
+  // nullptr when the pool is out of sets. (Takes the device's pipeline lock.)
+  VkDescriptorSet next_set(Variant& v, uint32_t slot);
+  // The sets the recording of slot `slot` used are free again (its submit is through, or it was given up). (Takes the device's pipeline lock.)
+  void reset_sets(uint32_t slot);
 
  private:
   uint64_t noted_by_ = 0;
@@ -313,63 +310,31 @@ class VenusPipeline final : public IPipeline {
     const Variant* variant = nullptr;
     VkDescriptorSet set = nullptr;
     VkDescriptorPool pool = nullptr;
-    uint8_t user = 0;   // (the slot, plus one, of the submit that uses it; 0: free)
+    uint16_t user = 0;   // (the slot, plus one, of the recording that uses it; 0: free)
   };
   List<Set> sets_;
 };
 
-// The command buffer: CommandRecorder's list, replayed by VenusDevice::submit.
-class VenusCommands final : public CommandRecorder {
- public:
-  VenusCommands(VenusDevice& device, allocators::IAllocator& allocator) : CommandRecorder(allocator), device_(device) {}
-  void defer_completion(bool defer) override { defer_completion_ = defer; }
-  bool completion_deferred() const { return defer_completion_; }
-  // The counts of a submit the device left running (ICommandBuffer::defer_completion) come when it has been waited for: asking for one waits.
-  void begin() override {
-    device_.wait_replay(replay_number());
-    if (results_pending()) device_.settle();
-    CommandRecorder::begin();
-  }
-  bool query_value(uint32_t slot, uint32_t index, uint64_t* value) const override {
-    device_.wait_replay(replay_number());
-    if (results_pending()) device_.settle();
-    return CommandRecorder::query_value(slot, index, value);
-  }
-  bool query_results_ready() const override { return !replay_number() && !results_pending(); }
-  // Handed to the device's replay thread and not replayed yet: its number there (0: not). Set and cleared by the device (under its lock of the spare
-  // command buffers, with `orphaned`); read by anyone.
-  uint64_t replay_number() const { return __atomic_load_n(&replay_number_, __ATOMIC_ACQUIRE); }
-  void set_replay_number(uint64_t number) { __atomic_store_n(&replay_number_, number, __ATOMIC_RELEASE); }
-  // Given back (destroy_command_buffer) while the replay thread still had it, or while its counts were still to come: the device lets go of it when both are over.
-  bool orphaned() const { return orphaned_; }
-  void set_orphaned(bool orphaned) { orphaned_ = orphaned; }
-  // Whose work the recording is (the GPU scheduler's client of the thread that submitted it): the replay thread acts for it.
-  uint64_t client() const { return client_; }
-  void set_client(uint64_t client) { client_ = client; }
-  // Handed to the replay thread by a submit whose caller waits for it (VenusDevice::submit_start): the number submit_finish waits for (0: not), and, once that
-  // one is done, where the replay gave up plus one (0: it did not). The submitting thread's, but for the replay thread's one write of the failure.
-  uint64_t awaited_number() const { return awaited_number_; }
-  void set_awaited_number(uint64_t number) { awaited_number_ = number; }
-  // (the number of its submit when the replay thread left that running for the caller to wait for: submit_finish; 0 when the thread waited itself)
-  uint64_t awaited_serial() const { return __atomic_load_n(&awaited_serial_, __ATOMIC_ACQUIRE); }
-  void set_awaited_serial(uint64_t serial) { __atomic_store_n(&awaited_serial_, serial, __ATOMIC_RELEASE); }
-  uint32_t awaited_failure() const { return __atomic_load_n(&awaited_failure_, __ATOMIC_ACQUIRE); }
-  void set_awaited_failure(uint32_t line_plus_one) { __atomic_store_n(&awaited_failure_, line_plus_one, __ATOMIC_RELEASE); }
-  // Nothing recorded and no results, without waiting for anything (the device's, when it lets go of an orphan).
-  void reset_recording() { CommandRecorder::begin(); }
-  bool results_pending() const { return __atomic_load_n(&results_pending_, __ATOMIC_ACQUIRE); }
-  void set_results_pending(bool pending) { __atomic_store_n(&results_pending_, pending, __ATOMIC_RELEASE); }   // (the device's, under the queue's lock)
-
- private:
-  VenusDevice& device_;
-  bool defer_completion_ = false;
-  bool results_pending_ = false;
-  uint64_t replay_number_ = 0;
-  bool orphaned_ = false;
-  uint64_t client_ = 0;
-  uint64_t awaited_number_ = 0;
-  uint64_t awaited_serial_ = 0;
-  uint32_t awaited_failure_ = 0;
+// What a recording has for itself until the GPU is through with it (VenusDevice.hpp, "Slots"). Its state and numbers are the device's, under the queue's
+// lock; the rest is the recording's while it has the slot and the device's while the slot is pending.
+struct VenusSlot {
+  explicit VenusSlot(allocators::IAllocator& allocator) : rings(allocator), retired_views(allocator), retired_sets(allocator) {}
+  enum class State : uint8_t { Free, Recording, Pending };
+  uint32_t index = 0;                          // (its place among the device's slots: what a pipeline's descriptor sets are marked with)
+  State state = State::Free;
+  bool ahead_used = false;                     // (`ahead` was recorded into for the last submit: reset with `cb`)
+  VkCommandBuffer cb = nullptr;                // the recording's commands
+  VkCommandBuffer ahead = nullptr;             // what a submit runs before them: staged writes copied in, query pools reset
+  VkFence fence = nullptr;
+  List<VenusMemory> rings;                     // the chunks of constant blocks (VenusDevice::ring_chunk)
+  VkQueryPool pools[VenusDevice::kPoolKinds] = {};
+  uint64_t serial = 0;                         // (pending: its submit's number)
+  uint64_t client = 0;                         // (whose work it is: the GPU scheduler's client of the thread that submitted it)
+  List<VkBufferView> retired_views;            // (the buffer views its recording made)
+  List<VenusPipeline*> retired_sets;           // (the pipelines whose descriptor sets it uses)
+  VenusQueryReadback* readback = nullptr;      // (its queries, when the submit is left running)
+  VenusMemory query_results;                   // (where the submit copies their results: VenusDevice::query_results)
+  VenusMemory so_counters;                     // (VenusDevice::stream_output_counters)
 };
 
 }  // namespace graphics

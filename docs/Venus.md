@@ -125,23 +125,41 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
 * **Resources**: buffers are host-visible coherent memory the kernel maps (IBuffer::map is that memory); images are device-local, optimal and always in the GENERAL layout;
   CPU transfers go through a staging buffer, 0xAARRGGBB words or WidePixels' Vec4s, rows top first (Vulkan's own order: there are no flips anywhere). R8G8B8A8 images and
   8-bit storage images are RGBA with red and blue turned around on the CPU, as on virgl.
-* **The recording** (`CommandRecorder`, every device's): a command is 80 bytes (`PackedCommand`), and what only some commands have - a pass's targets, a texture's
-  sampler and view, a viewport or rectangle, a storage view - is in lists beside them; a device reads each as a `RecordedCommand` (the same fields, the large
-  ones by reference). It was 456 bytes a command, written by the thread that runs a stream and read again by the replay thread.
+* **A command buffer writes the host's commands as it is recorded** (`VenusCommands`, `VenusSubmit.cpp`). There is no list of recorded commands and no
+  second pass over them: a bind is kept as state, and a draw writes its pipeline, descriptor set, dynamic state and draw call into the Vulkan command
+  buffer of the recording's **slot** (`VenusSlot`: that command buffer and one that runs ahead of it, a fence, the chunks of constant blocks, the query
+  pools and where their results are copied, the stream output counters). The first command takes the slot (`VenusDevice::acquire_slot`), `submit()` ends
+  the command buffer and gives it to the queue (`finish_slot`), and the slot is the device's until the GPU is through with it. Four submits may be pending
+  (`kSubmitSlots`: the recording after that waits for the oldest); recordings open at the same time - each thread's - have a slot each, up to `kMaxSlots`.
+  A command the device refuses (VirglDevice's refusals) fails the submit as before: the first refusal's line is kept, the commands after it are dropped,
+  and `submit()` runs what came before and returns false. Before this a draw was written four times on its way to the host - by d3d11, by d3d12 into the
+  kernel's stream, by the kernel into a `CommandRecorder` list, and by a replay thread from that list into Vulkan -; the last two are one step now, and
+  the replay thread (with the hand-over, the waits for it and its copy of every command and constant block) is gone. The other devices still record with
+  `CommandRecorder`. What follows from writing at once: state the recording reads is read when the command is called, not at the submit (a buffer's
+  stream output fill, so two open recordings must not append to one buffer); a recording that uses up its eight chunks of constant blocks or the
+  descriptor sets runs what it has before going on (`flush_midway`), so that part has run even if the recording is given up afterwards; a recording given
+  up still names its pipelines until `begin()` or its destruction, so they outlive it; and a 33rd recording open at the same time is refused.
+* **What recordings on several threads share** is locked where it is kept, since recording is no longer one thread's work under the queue's lock: the
+  pipelines' variants and descriptor sets and the descriptor pools (`VenusDevice::pipeline_lock`), an image's views and the samplers (`objects_lock`), the
+  resolve pipelines, scratch images and the shading-rate attachment (made once under a lock of their own, and kept), the slots and the device's memory
+  window (the queue's lock, taken only for the moment a slot or memory is asked for). A bound texture's view and sampler are looked up by the first draw
+  that uses the binding and kept while it stays bound.
 * **Vertex reads are bounded by the host** (`robustBufferAccess`, enabled when the host has it): the device says so (`kFeature3BoundedVertexReads`), and the
   Direct3D layer then does not read a draw's indices to check them against the vertex buffers.
-* **submit()** replays the `CommandRecorder` list (VirglDevice's refusals; nothing outlives a submit; a pass resets the pipeline) into a Vulkan command buffer, submits it
-  and waits for its fence, so it is as synchronous as the interface says - unless the command buffer allows otherwise (`ICommandBuffer::defer_completion`, which the
-  Direct3D layer's command buffers do: it reaches allocations only through `map()`, `read_back()` and the images' calls). Such a submit without stream output or a
-  disjoint-clock query is left running: the next to take the queue's lock waits for it (`settle_locked`: the next submit, an upload or readback, `map()`,
+* **submit()** ends the recording's command buffer (nothing outlives a submit; a pass resets the pipeline) and submits it, with a command buffer ahead of it that
+  resets the query pools the recording counts in and copies in the buffer and image writes that did not wait for the submits before (`stage_write`). A caller
+  that waits (`submit_finish`, outside the scheduler's gate) waits for the submit's number in the feedback word, so it is as synchronous as the interface says -
+  unless the command buffer allows otherwise (`ICommandBuffer::defer_completion`, which the
+  Direct3D layer's command buffers do: it reaches allocations only through `map()`, `read_back()` and the images' calls). A submit without stream output or a
+  disjoint-clock query is left running: whoever takes the queue's lock waits for it (`settle_locked`: the next submit, an upload or readback, `map()`,
   `read_back()`, the destroys, a count asked of its command buffer), then counts its queries into its command buffer (`VenusQueryReadback`, before the next submit
   resets the pools) and lets go of its buffer views and descriptor sets. What the GL translator needs is offered as on virgl (`DeviceLimits::depth_bias` - glPolygonOffset as
   Vulkan's depth bias, for the polygon mode the pipeline draws in -, `sampled_depth`, `stencil` with D32_SFLOAT_S8_UINT), and the kernel's choice of Venus
   compares those limits too. The GPU works while the CPU records the next list. The device's format properties are asked
   for once when it opens (`VenusContext::format_properties`). Each pass, dispatch and storing draw is fenced off by a full memory barrier (what GL gives virgl
-  implicitly). Constants go into a per-submit ring (32 MiB) bound with a dynamic offset (960 rows of push block, then the samplers' comparison rows, the rasterizer's row and
+  implicitly). Constants go into the slot's chunks of constant blocks (8 MiB each, up to eight, made as recordings need them) bound with a dynamic offset (960 rows of push block, then the samplers' comparison rows, the rasterizer's row and
   the system row: more than any push constant range); of each block only the rows the pipeline's stages declare (`declared_constant_rows`, shared with virgl) and the
-  device's rows are written. A submit that fills the ring or the descriptor pool is split. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
+  device's rows are written. A recording that fills all eight chunks, or finds the host out of descriptor sets, runs what it has at that point (`flush_midway`) and goes on. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
   host ticks times `timestampPeriod`; stream output is transform feedback whose counter is seeded with the binding's offset, so appends across draws and pipelines work;
   resolves are vkCmdResolveImage (through a scratch image and a blit when the formats differ), a rendering resolve from sample 0 for depth, and an internal TGSI pipeline
   for the least or greatest sample.

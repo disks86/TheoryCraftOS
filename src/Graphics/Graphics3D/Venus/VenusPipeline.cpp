@@ -85,7 +85,6 @@ IShaderModule* VenusDevice::create_shader_module(const ShaderModuleDesc& desc) {
 }
 
 void VenusDevice::destroy_shader_module(IShaderModule* module) {
-  wait_replays();   // (a recording still to be replayed may make a pipeline's variant from it)
   if (!module) return;
   VenusShaderModule* m = static_cast<VenusShaderModule*>(module);
   m->~VenusShaderModule();
@@ -158,6 +157,7 @@ VenusPipeline::~VenusPipeline() {
 }
 
 VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
+  kernel::ScopedMutex hold(device_.pipeline_lock());   // (recordings on several threads draw with the pipeline; a variant being made is made once)
   for (Variant& v : variants_)
     if (v.key == key) return v.pipeline ? &v : nullptr;
   Variant* v = variants_.emplace();
@@ -170,14 +170,22 @@ VenusPipeline::Variant* VenusPipeline::variant(const VenusVariantKey& key) {
   return v;
 }
 
-VkDescriptorSet VenusPipeline::next_set(Variant& v) {
-  // (the variant's sets are in sets_ in the order they were made: the next one this submit has not used is the next of them after the last one handed out)
-  const uint8_t user = static_cast<uint8_t>(device_.recording_slot() + 1);
+void VenusPipeline::reset_sets(uint32_t slot) {
+  kernel::ScopedMutex hold(device_.pipeline_lock());
+  for (Set& s : sets_)
+    if (s.user == slot + 1) s.user = 0;
+  for (Variant& v : variants_) v.set_cursor = 0;
+}
+
+VkDescriptorSet VenusPipeline::next_set(Variant& v, uint32_t slot) {
+  kernel::ScopedMutex hold(device_.pipeline_lock());
+  // (the variant's sets are in sets_ in the order they were made: the next free one is looked for after the last one handed out - none before it has been
+  // given back since, or the cursor would be at the start again: reset_sets)
+  const uint16_t user = static_cast<uint16_t>(slot + 1);
   for (uint64_t i = v.set_cursor; i < sets_.count(); ++i)
-    if (sets_[i].variant == &v && sets_[i].user == 0) {   // (one a submit still running wrote is that submit's)
+    if (sets_[i].variant == &v && sets_[i].user == 0) {   // (one another recording, or a submit still running, wrote is that one's)
       sets_[i].user = user;
       v.set_cursor = static_cast<uint32_t>(i + 1);
-      ++v.sets_used;
       return sets_[i].set;
     }
   // (another set of the layout: from the device's newest pool, or a new pool)
@@ -193,13 +201,12 @@ VkDescriptorSet VenusPipeline::next_set(Variant& v) {
   }
   if (!set) return nullptr;
   Set s;
-  s.variant = &v, s.set = set, s.pool = pool, s.user = static_cast<uint8_t>(device_.recording_slot() + 1);
+  s.variant = &v, s.set = set, s.pool = pool, s.user = user;
   if (!sets_.push_back(s)) {
     device_.vk().FreeDescriptorSets(device_.device(), pool, 1, &set);
     return nullptr;
   }
   v.set_cursor = static_cast<uint32_t>(sets_.count());
-  ++v.sets_used;
   return set;
 }
 
@@ -775,7 +782,7 @@ bool VenusPipeline::make_graphics(Variant& v, const VkPipelineShaderStageCreateI
   for (VkSampleLocationEXT& c : centres) c = {0.5f, 0.5f};
   VkPipelineSampleLocationsStateCreateInfoEXT locations = vk_struct<VkPipelineSampleLocationsStateCreateInfoEXT>(VK_STRUCTURE_TYPE_PIPELINE_SAMPLE_LOCATIONS_STATE_CREATE_INFO_EXT);
   if (v.key.flags & kVariantSampleLocations) {
-    // (kFeature2SamplePositions: the positions the command buffer sets - Replay::set_sample_locations, before each draw)
+    // (kFeature2SamplePositions: the positions the command buffer sets - VenusCommands::set_sample_locations, before each draw)
     if (!(ctx.caps().sample_location_counts & ms.rasterizationSamples)) return false;
     locations.sampleLocationsEnable = VK_TRUE;
     locations.sampleLocationsInfo = vk_struct<VkSampleLocationsInfoEXT>(VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT);

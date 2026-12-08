@@ -16,61 +16,18 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// VenusDevice::submit: a CommandRecorder's list replayed into a Vulkan command buffer, with VirglDevice's refusals and semantics (nothing survives a submit; a
+// The Venus device's command buffer and submit: each ICommandBuffer call is written at once into the Vulkan command buffer of the recording's slot (no
+// list of commands, no second pass, no thread of its own), with VirglDevice's refusals and semantics (nothing survives a submit; a
 // pass resets the pipeline; textures, buffers, constants and topology carry over between passes), then submitted and waited for. Every pass, dispatch and
 // storing draw is fenced off by a full memory barrier, which is what GL gives virgl implicitly.
 #include <new>
 #include "GpuScheduler/GpuThread.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
 #include "Graphics/Graphics3D/Venus/VenusObjects.hpp"
+#include "Kernel/Thread.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace graphics {
-
-ICommandBuffer* VenusDevice::create_command_buffer() {
-  VenusCommands* spare = nullptr;
-  spare_lock_.lock();
-  if (spare_commands_.count()) {
-    spare = spare_commands_[spare_commands_.count() - 1];
-    (void)spare_commands_.remove_at(spare_commands_.count() - 1);
-  }
-  spare_lock_.unlock();
-  if (spare) return spare;   // (begun and with nothing deferred: destroy_command_buffer left it as a new one is)
-  void* memory = allocator_.allocate_aligned(sizeof(VenusCommands), alignof(VenusCommands));
-  if (!memory) [[unlikely]] return nullptr;
-  return new (memory) VenusCommands(*this, allocator_);
-}
-
-void VenusDevice::destroy_command_buffer(ICommandBuffer* commands) {
-  if (!commands) return;
-  VenusCommands* c = static_cast<VenusCommands*>(commands);
-  // (still with the replay thread: let go of when it has been replayed - replay_one -, or, if it has counts to come then, when those are in -
-  // finish_readback_locked. The caller is not made to wait for either.)
-  spare_lock_.lock();
-  const bool with_thread = c->replay_number() != 0;
-  if (with_thread) c->set_orphaned(true);
-  spare_lock_.unlock();
-  if (with_thread) return;
-  if (c->results_pending()) settle();   // (its counts are still to come from a submit left running)
-  recycle_commands(c);
-}
-
-// A command buffer nobody has any more becomes a new one for the next create_command_buffer (its lists keep their room), or goes.
-void VenusDevice::recycle_commands(VenusCommands* c) {
-  c->reset_recording();   // (nothing recorded, no results)
-  c->defer_completion(false);
-  c->set_orphaned(false);
-  spare_lock_.lock();
-  const bool kept = spare_commands_.count() < kSpareCommands && spare_commands_.push_back(c);
-  spare_lock_.unlock();
-  if (kept) return;
-  free_commands(c);
-}
-
-void VenusDevice::free_commands(VenusCommands* c) {
-  c->~VenusCommands();
-  allocator_.deallocate(c);
-}
 
 VkDescriptorPool VenusDevice::descriptor_pool_current() { return pools_.count() ? pools_[pools_.count() - 1] : nullptr; }
 
@@ -232,6 +189,10 @@ struct BoundTexture {
   SamplerDesc sampler;
   bool has_view = false;
   TextureView view;
+  // (the host's view and sampler of the binding, looked up by the first draw that uses it and kept while it stays bound: both live as long as the image and
+  // the device do)
+  VkImageView vk_view = nullptr;
+  VkSampler vk_sampler = nullptr;
 };
 struct BoundStorage {
   VenusBuffer* buffer = nullptr;
@@ -250,7 +211,7 @@ struct BoundTexel {
 // A segment ends and the next begins whenever a query of its kind begins or ends, a rendering begins or ends, or the command buffer is split; a timestamp is
 // written where its query ends.
 enum QueryCategory : uint32_t { kQueryCatOcclusion, kQueryCatStatistics, kQueryCatStream0, kQueryCategories = kQueryCatStream0 + kMaxGeometryStreams };
-struct ReplayQuery {
+struct RecordedQuery {
   bool begun = false, ended = false;
   QueryKind kind = QueryKind::Occlusion;
   uint32_t stream = 0;
@@ -265,96 +226,36 @@ struct QuerySegment {
 
 }  // namespace
 
+class VenusCommands;
 // The queries of a submit left running, counted when the device has waited for it (VenusDevice::finish_readback_locked).
 struct VenusQueryReadback {
   explicit VenusQueryReadback(allocators::IAllocator& allocator) : segments(allocator) {}
   VenusCommands* commands = nullptr;   // (whose counts these are; nullptr: none waiting)
   uint32_t used[VenusDevice::kPoolKinds] = {};
   bool copied = false;                 // (the submit copied its results into its slot's memory: VenusDevice::query_results)
-  ReplayQuery queries[kMaxOcclusionQueries];
+  RecordedQuery queries[kMaxOcclusionQueries];
   List<QuerySegment> segments;
 };
 
+// Where a submit gave up (IGraphicsDevice::last_submit_failure): the line of this file of the first refusal of the last submit that failed, 0 none. One number
+// for the device: the caller that was refused asks at once.
+static uint32_t g_submit_failure_line = 0;
+#define VENUS_SUBMIT_FAILED fail(__LINE__)
+
 namespace {
 
-// Where a submit gave up (IGraphicsDevice::last_submit_failure): the line of this file of the first refusal of the submit being replayed, 0 none. One number for
-// the device: submits are replayed one at a time, under the queue's lock or the caller's.
-uint32_t g_submit_failure_line = 0;
-inline bool submit_failed(uint32_t line) {
-  if (__atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) == 0) __atomic_store_n(&g_submit_failure_line, line, __ATOMIC_RELAXED);
-  return false;
-}
-#define VENUS_SUBMIT_FAILED submit_failed(__LINE__)
-
-// One submit's replay.
-class Replay {
- public:
-  Replay(VenusDevice& device, VenusCommands& commands)
-      : d_(device), vk_(device.vk()), rec_(commands), views_(device.allocator()), pipelines_(device.allocator()), segments_(device.allocator()), so_draws_(device.allocator()) {
+// What a recording is in the middle of: the pass, the bindings, what its Vulkan command buffer was last told, its queries and stream output. Everything here is
+// as a recording begins when the structure is made anew (VenusCommands::reset).
+struct VenusEncoding {
+  VenusEncoding() {
     for (int32_t& c : current_) c = -1;
-    features2_ = device.info().features2;
   }
-  bool run();
-  uint64_t left_running_serial() const { return left_serial_; }   // (after run(): the number of the submit when it was left running, else 0)
-  void mark_buffers();
-  void release();   // (after the GPU is done: what the replay made for itself)
-  void retire();   // (for a submit left running: release() when the device has waited for it)
-
- private:
-  bool begin_pass(const RenderPassBegin& p);
-  void end_pass();
-  bool resume_rendering();
-  void barrier();
-  bool draw(const RecordedCommand& c, bool indexed);
-  bool dispatch(const RecordedCommand& c);
-  bool bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point);
-  bool key_for(VenusPipeline& p, VenusVariantKey* key);
-  uint32_t constants_offset(bool* ok, uint32_t rows);
-  VkBufferView buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format);
-  bool flush_midway();
-  void set_viewports();
-  void note_pipeline(VenusPipeline* p);
-  // queries
-  bool begin_query(const RecordedCommand& c);
-  bool end_query(const RecordedCommand& c);
-  void segments_close();
-  void segments_open();
-  void segment_close(uint32_t category);
-  void segment_open(uint32_t category, bool no_fragment);
-  void set_depth_bounds_state();
-  bool copy_samples(const RecordedCommand& c);
-  bool copy_image(const RecordedCommand& c);
-  // gap pass 5: sample positions, view instancing, coarse shading
-  bool set_sample_positions(const RecordedCommand& c, ConstByteView all_constants);
-  bool custom_locations() const;
-  void set_sample_locations();
-  bool set_shading_rate_image(VenusImage* image);
-  bool prepare_rate_attachment();
-  VkRenderingFragmentShadingRateAttachmentInfoKHR rate_info() {
-    VkRenderingFragmentShadingRateAttachmentInfoKHR r = vk_struct<VkRenderingFragmentShadingRateAttachmentInfoKHR>(VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
-    const VenusDevice::RateAttachment* a = rate_attached_ ? d_.rate_attachment(cb_) : nullptr;
-    r.imageView = a ? a->view : nullptr;
-    r.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-    r.shadingRateAttachmentTexelSize = {d_.context().caps().shading_rate_texel, d_.context().caps().shading_rate_texel};
-    return r;
-  }
-  void set_fragment_shading_rate();
-  bool read_queries();
-  [[nodiscard]] bool defer_counts();
-  void copy_query_results();
-  bool results_copied_ = false;   // (copy_query_results did: the counts are read from the slot's memory, not asked of the host)
-  uint64_t left_serial_ = 0;      // (the number of the submit when it was left running)
-  bool resolve(const RecordedCommand& c);
-  // stream output
-  bool bind_stream_output(const RecordedCommand& c);
-  bool begin_stream_output(VenusPipeline& p);
-  void end_stream_output();
-  void stream_output_results();
-
-  VenusDevice& d_;
-  const TcosKernelVulkan& vk_;
-  VenusCommands& rec_;
-  VkCommandBuffer cb_ = nullptr;
+  VenusSlot* slot_ = nullptr;      // (the recording's slot, from its first command: VenusCommands::open)
+  VkCommandBuffer cb_ = nullptr;   // (the slot's)
+  bool begun_ = false;             // (cb_ is being recorded into)
+  bool consumed_ = false;          // (submitted: nothing more is recorded or submitted until begin())
+  bool ok_ = true;                 // (what end() says: no command was refused for its arguments alone)
+  uint32_t failure_ = 0;           // (the line of the first command the device refused; the commands after it are dropped and the submit fails)
   // the pass
   bool in_pass_ = false, rendering_ = false;
   RenderPassBegin pass_;
@@ -367,9 +268,9 @@ class Replay {
   VenusPipeline* pipeline_ = nullptr;          // graphics
   VenusPipeline* compute_ = nullptr;
   VkPipeline bound_pipeline_ = nullptr;
-  // What the command buffer being recorded was last told, so that a draw sends only what differs from the draw before it (a scene's draws mostly repeat the
-  // viewport, the stencil reference, the vertex buffers and often every binding of the descriptor set). Forgotten - forget_sent() - when the command buffer
-  // is another one, or the replay drew something of its own into it.
+  // What the command buffer was last told, so that a draw sends only what differs from the draw before it (a scene's draws mostly repeat the viewport, the
+  // stencil reference, the vertex buffers and often every binding of the descriptor set). Forgotten - forget_sent() - when the command buffer is begun anew,
+  // or the recording drew something of its own into it.
   static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
   struct SentWrite {
     uint32_t binding = 0;
@@ -405,21 +306,6 @@ class Replay {
     VkPipelineLayout bound_layout = nullptr;
     uint32_t bound_offset = 0;
   } sent_;
-  void forget_sent() {
-    sent_.viewports = sent_.stencil = sent_.rate = false;
-    for (bool& v : sent_.vertex) v = false;
-    sent_.set_variant = nullptr, sent_.set = nullptr, sent_.bound_set = nullptr;
-  }
-  void set_stencil_reference(uint32_t front, uint32_t back) {
-    if (sent_.stencil && sent_.stencil_front == front && sent_.stencil_back == back) return;
-    if (front == back) {
-      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_AND_BACK, front);
-    } else {
-      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_BIT, front);
-      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_BACK_BIT, back);
-    }
-    sent_.stencil = true, sent_.stencil_front = front, sent_.stencil_back = back;
-  }
   // (the variant the last draw used: most draws use the pipeline and the binding shape of the draw before)
   VenusPipeline* last_variant_pipeline_ = nullptr;
   VenusVariantKey last_variant_key_;
@@ -435,10 +321,13 @@ class Replay {
   BoundStorage storage_[kMaxStorageBuffers];
   BoundImage images_[kMaxStorageImages];
   BoundTexel texels_[kMaxImageSlots];
-  ConstByteView constants_;
+  ConstByteView constants_;        // (the constants pushed last: in the command buffer's own store)
+  bool pushed_ = false;            // (constants were pushed since begin())
   bool constants_dirty_ = true;
   uint32_t constants_rows_ = 0;    // (the rows the current block has written: a pipeline that reads more needs a block of its own)
-  uint32_t constants_at_ = 0;      // where the current block is in the ring
+  uint32_t constants_at_ = 0;      // where the current block is in its chunk
+  VenusMemory* ring_ = nullptr;    // the chunk of the slot's constant blocks being filled (VenusDevice::ring_chunk), its number and what is used of it
+  uint32_t ring_index_ = 0;
   uint32_t ring_used_ = 0;
   uint32_t flushes_ = 0;
   PrimitiveTopology topology_ = PrimitiveTopology::TriangleList;
@@ -449,7 +338,6 @@ class Replay {
   // the depth bounds test (kFeature2DepthBounds; dynamic state, set before a draw when it changed or the command buffer is new)
   bool depth_bounds_ = false, depth_bounds_dirty_ = true;
   float depth_min_ = 0, depth_max_ = 1;
-  uint32_t features2_ = 0;   // (the device's DeviceInfo::features2: the commands of features it does not offer fail the submit)
   // the sample positions set (kFeature2SamplePositions; 0 pixels: the standard ones)
   uint32_t positions_samples_ = 0, positions_pixels_ = 0;
   SamplePosition positions_[kMaxSamplePositions];
@@ -460,25 +348,19 @@ class Replay {
   ShadingRateCombiner rate_primitive_ = ShadingRateCombiner::Passthrough, rate_image_combiner_ = ShadingRateCombiner::Passthrough;
   VenusImage* rate_image_ = nullptr;
   bool rate_attached_ = false;
-  // what the replay made
-  struct MadeView {
-    VkBufferView view;
-  };
-  List<MadeView> views_;
-  List<VenusPipeline*> pipelines_;   // (their descriptor sets are given back after the submit)
-  uint64_t note_stamp_ = d_.new_note_stamp();   // (what a pipeline in pipelines_ is marked with: note_pipeline)
   // (queries: see QueryCategory, UserQuery and QuerySegment)
   enum Category : uint32_t { kCatOcclusion = kQueryCatOcclusion, kCatStatistics = kQueryCatStatistics, kCatStream0 = kQueryCatStream0, kCategories = kQueryCategories };
-  using UserQuery = ReplayQuery;
+  using UserQuery = RecordedQuery;
   using Segment = QuerySegment;
   UserQuery queries_[kMaxOcclusionQueries];
   uint64_t open_[kMaxOcclusionQueries / 64] = {};
   int32_t order_[kMaxOcclusionQueries];   // (the open queries in the order they began: end_occlusion_query ends the newest)
   uint32_t order_count_ = 0;
-  List<Segment> segments_;
   int32_t current_[kCategories];
   uint32_t used_[VenusDevice::kPoolKinds] = {};
+  uint32_t reset_from_[VenusDevice::kPoolKinds] = {};   // (the pools' queries below these were reset by a submit the recording made midway: flush_midway)
   bool any_queries_ = false;
+  bool results_copied_ = false;   // (copy_query_results did: the counts are read from the slot's memory, not asked of the host)
   // Stream output. Each binding (a Fill) starts at its offset; each draw that writes it reads a counter slot and leaves where it got to in a new one, so that the start
   // of every draw is known afterwards. (A host that finds a primitive too big for the room left sets the counter to the binding's end - RADV does -, where Direct3D
   // keeps it after the last primitive written: the read-back works Direct3D's out from the draw's start and its primitives' size.)
@@ -500,17 +382,470 @@ class Replay {
   static constexpr uint32_t kMaxFills = 256;   // (bindings of stream output buffers a submit makes)
   Fill fills_[kMaxFills];
   uint32_t fill_count_ = 0;
-  List<SoDraw> so_draws_;
   uint32_t slots_used_ = 0;
-  bool new_slot(uint32_t* slot) {
-    if (slots_used_ >= VenusDevice::kStreamOutputCounters) return VENUS_SUBMIT_FAILED;
-    *slot = slots_used_++;
-    return true;
-  }
   bool so_active_ = false;
   uint32_t so_used_ = 0;
   VkBuffer so_counter_buffers_[kMaxStreamOutputBuffers] = {};
   VkDeviceSize so_counter_offsets_[kMaxStreamOutputBuffers] = {};
+};
+
+}  // namespace
+
+// The device's command buffer. Every command is turned into the host's at once: the bindings are kept as state (VenusEncoding), a draw writes its pipeline,
+// descriptor set, dynamic state and draw call into the Vulkan command buffer of the recording's slot, and submit() has only that command buffer to end and
+// hand to the queue (VenusDevice::finish_slot). Nothing is kept of the commands themselves, and nothing goes over them a second time.
+//
+// A command the device refuses (a draw without a pipeline, an image of the wrong use, a feature the host lacks) fails the submit, as it did when the commands
+// were looked at only then: the first refusal's line is kept, the commands after it are dropped, and submit() runs what was recorded before it and says no
+// (IGraphicsDevice::last_submit_failure has the line).
+//
+// One thread records into a command buffer at a time (ICommandBuffer's rule); other threads record into theirs meanwhile and call the device. What recordings
+// share is locked where it is kept: the pipelines' variants and descriptor sets (VenusDevice::pipeline_lock), the images' views and the samplers
+// (objects_lock), the device's memory window and the slots (the queue's lock, taken only for the moment a slot or memory is asked for).
+class VenusCommands final : public ICommandBuffer, private VenusEncoding {
+ public:
+  VenusCommands(VenusDevice& device, allocators::IAllocator& allocator)
+      : d_(device), vk_(device.vk()), views_(allocator), pipelines_(allocator), buffers_(allocator), segments_(allocator), so_draws_(allocator) {
+    features2_ = device.info().features2;
+    note_stamp_ = device.new_note_stamp();
+  }
+
+  // ---- ICommandBuffer ----
+  void begin() override { reset_recording(); }
+  void begin_render_pass(const RenderPassBegin& pass) override {
+    if (live()) check(begin_pass(pass));
+  }
+  void end_render_pass() override {
+    if (!live()) return;
+    if (!in_pass_) (void)VENUS_SUBMIT_FAILED;
+    else end_pass();
+  }
+  void bind_pipeline(const IPipeline* pipeline) override {
+    if (!live()) return;
+    VenusPipeline* p = const_cast<VenusPipeline*>(static_cast<const VenusPipeline*>(pipeline));   // (callers keep pipelines const; their variant caches are the device's)
+    if (!p || p->compute()) (void)VENUS_SUBMIT_FAILED;
+    else pipeline_ = p, bound_pipeline_ = nullptr, constants_dirty_ = true;
+  }
+  void bind_compute_pipeline(const IPipeline* pipeline) override {
+    if (!live()) return;
+    VenusPipeline* p = const_cast<VenusPipeline*>(static_cast<const VenusPipeline*>(pipeline));
+    if (!p || !p->compute() || in_pass_) (void)VENUS_SUBMIT_FAILED;
+    else compute_ = p, constants_dirty_ = true;
+  }
+  void bind_vertex_buffer(IBuffer* buffer, uint64_t offset) override { bind_vertex_buffer_slot(0, buffer, offset); }
+  void bind_vertex_buffer_slot(uint32_t slot, IBuffer* buffer, uint64_t offset) override {
+    if (!live()) return;
+    if (slot >= kMaxVertexBuffers) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    vertex_[slot] = {static_cast<VenusBuffer*>(buffer), offset};
+    note_buffer(vertex_[slot].buffer);
+  }
+  void bind_index_buffer(IBuffer* buffer, IndexType type, uint64_t offset) override {
+    if (!live()) return;
+    index_ = static_cast<VenusBuffer*>(buffer), index_type_ = type, index_offset_ = offset;
+    note_buffer(index_);
+  }
+  void push_constants(const void* data, uint32_t size) override {
+    if (!data || size > kMaxPushConstantBytes || size % 16 != 0) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    // (the command buffer's own copy: the caller's bytes are its own again when this returns, and a draw's block is written from here - constants_offset)
+    const ByteView store(constant_store_, size);
+    (void)store.copy_from(ConstByteView(static_cast<const uint8_t*>(data), size));
+    constants_ = store;
+    pushed_ = true;
+    constants_dirty_ = true;
+  }
+  ConstByteView pushed_constants() const override { return pushed_ ? constants_ : ConstByteView(); }
+  void bind_texture(uint32_t unit, IImage* image, const SamplerDesc& sampler) override {
+    if (unit >= kMaxTextureUnits || !image) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    VenusImage* v = static_cast<VenusImage*>(image);
+    if (!(v->desc().usage & kImageSampled)) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    BoundTexture& t = textures_[unit];
+    t.image = v, t.sampler = sampler, t.has_view = false, t.view = TextureView();
+    t.vk_view = nullptr, t.vk_sampler = nullptr;
+    constants_dirty_ = true;   // (the comparison rows follow the samplers)
+  }
+  void bind_texture_view(uint32_t unit, IImage* image, const SamplerDesc& sampler, const TextureView& view) override {
+    if (unit >= kMaxTextureUnits || !image) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    VenusImage* v = static_cast<VenusImage*>(image);
+    if (!(v->desc().usage & kImageSampled)) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    // (the counts made whole, as texture_view_fits wants them)
+    TextureView whole = view;
+    if (whole.level_count == 0) whole.level_count = v->mip_levels() > whole.base_level ? v->mip_levels() - whole.base_level : 0;
+    if (whole.layer_count == 0) whole.layer_count = v->layer_count() > whole.first_layer ? v->layer_count() - whole.first_layer : 0;
+    BoundTexture& t = textures_[unit];
+    t.image = v, t.sampler = sampler, t.has_view = true, t.view = whole;
+    t.vk_view = nullptr, t.vk_sampler = nullptr;
+    constants_dirty_ = true;
+    if (!texture_view_fits(v->desc().kind, v->desc().layers, v->mip_levels(), whole)) (void)VENUS_SUBMIT_FAILED;
+  }
+  void set_viewport(const Viewport& viewport) override {
+    if (!live()) return;
+    viewports_[0] = viewport, viewport_count_ = 1;
+  }
+  void set_scissor(const Rect2D& scissor) override {
+    if (!live()) return;
+    if (!in_pass_) (void)VENUS_SUBMIT_FAILED;
+    else scissors_[0] = scissor, scissor_count_ = 1;
+  }
+  void set_viewports(ArrayView<const Viewport> viewports) override {
+    const uint32_t count = static_cast<uint32_t>(viewports.size() < kMaxViewports ? viewports.size() : kMaxViewports);
+    if (count == 0 || !live()) return;
+    if (count > 1 && !d_.context().caps().multi_viewport) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    for (uint32_t i = 0; i < count; ++i) viewports_[i] = viewports[i];
+    viewport_count_ = count;
+  }
+  void set_scissors(ArrayView<const Rect2D> scissors) override {
+    const uint32_t count = static_cast<uint32_t>(scissors.size() < kMaxViewports ? scissors.size() : kMaxViewports);
+    if (count == 0 || !live()) return;
+    if (!in_pass_ || (count > 1 && !d_.context().caps().multi_viewport)) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    for (uint32_t i = 0; i < count; ++i) scissors_[i] = scissors[i];
+    scissor_count_ = count;
+  }
+  void draw(uint32_t vertex_count, uint32_t first_vertex, uint32_t instance_count, uint32_t first_instance) override {
+    if (live()) check(draw_now(false, vertex_count, first_vertex, 0, instance_count, first_instance));
+  }
+  void draw_indexed(uint32_t index_count, uint32_t first_index, int32_t vertex_offset, uint32_t instance_count, uint32_t first_instance) override {
+    if (live()) check(draw_now(true, index_count, first_index, vertex_offset, instance_count, first_instance));
+  }
+  void set_depth_bounds(bool enable, float min, float max) override {
+    if (!live()) return;
+    if (!d_.context().caps().depth_bounds) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    depth_bounds_ = enable, depth_min_ = min, depth_max_ = max;
+    depth_bounds_dirty_ = true;
+  }
+  void set_sample_positions(uint32_t samples, uint32_t pixels, ArrayView<const SamplePosition> positions) override {
+    if (pixels != 0 && (uint64_t{samples} * pixels > kMaxSamplePositions || positions.size() < uint64_t{samples} * pixels)) {
+      ok_ = false;
+      return;
+    }
+    if (live()) check(set_sample_positions_now(samples, pixels, positions));
+  }
+  // (each of the three below only where the device offers its feature: the kernel sends none otherwise, and a stray one fails the submit)
+  void set_view_instance(uint32_t view_id, uint32_t viewport_offset, uint32_t layer_offset) override {
+    if (!live()) return;
+    if (!(features2_ & kFeature2ViewInstancing)) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    view_id_ = view_id, view_viewport_ = viewport_offset, view_layer_ = layer_offset;
+    constants_dirty_ = true;
+  }
+  void set_shading_rate(uint32_t rate, ShadingRateCombiner primitive, ShadingRateCombiner image) override {
+    if (!live()) return;
+    if (!(features2_ & kFeature2ShadingRate) || static_cast<uint32_t>(primitive) > static_cast<uint32_t>(ShadingRateCombiner::Sum) ||
+        static_cast<uint32_t>(image) > static_cast<uint32_t>(ShadingRateCombiner::Sum)) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    rate_ = rate, rate_primitive_ = primitive, rate_image_combiner_ = image;
+  }
+  void set_shading_rate_image(IImage* image) override {
+    if (live()) check(set_shading_rate_image_now(static_cast<VenusImage*>(image)));
+  }
+  void set_patch_control_points(uint32_t count) override {
+    if (!live()) return;
+    if (count == 0 || count > kMaxPatchControlPoints) (void)VENUS_SUBMIT_FAILED;
+    else patch_points_ = count;
+  }
+  void set_primitive_topology(PrimitiveTopology topology) override {
+    if (live()) topology_ = topology;
+  }
+  void resolve_image(IImage* destination, IImage* source, ResolveMode mode) override { resolve_layer(destination, source, 0, mode); }
+  void resolve_layer(IImage* destination, IImage* source, uint32_t source_layer, ResolveMode mode) override {
+    if (live()) check(resolve_now(static_cast<VenusImage*>(destination), static_cast<VenusImage*>(source), mode, source_layer));
+  }
+  void copy_samples(IImage* destination, IImage* source, const Rect2D& region, uint32_t x, uint32_t y) override {
+    if (live()) check(copy_samples_now(static_cast<VenusImage*>(destination), static_cast<VenusImage*>(source), region, x, y));
+  }
+  void copy_image(IImage* destination, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, IImage* source, uint32_t source_level, uint32_t source_layer, const Rect2D& region) override {
+    if (!destination || !source || level > 0xFFFF || source_level > 0xFFFF) {
+      ok_ = false;
+      return;
+    }
+    if (live()) check(copy_image_now(static_cast<VenusImage*>(destination), level, layer, x, y, static_cast<VenusImage*>(source), source_level, source_layer, region));
+  }
+  void bind_stream_output(uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t end = kStreamOutputNoEnd) override {
+    if (slot >= kMaxStreamOutputBuffers) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    note_buffer(static_cast<VenusBuffer*>(buffer));
+    check(bind_stream_output_now(slot, static_cast<VenusBuffer*>(buffer), offset, end));
+  }
+  void bind_storage_buffer(uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) override {
+    if (slot >= kMaxStorageBuffers) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    if (!buffer) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    storage_[slot] = {static_cast<VenusBuffer*>(buffer), offset, size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size};
+    note_buffer(storage_[slot].buffer);
+  }
+  void bind_storage_image(uint32_t slot, IImage* image, const StorageImageView& view) override {
+    if (slot >= kMaxStorageImages) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    VenusImage* v = static_cast<VenusImage*>(image);
+    if (v && (!(v->desc().usage & kImageStorage) || view.level >= v->mip_levels() || view.layer_count == 0 || view.first_layer >= v->level_layers(view.level) ||
+              view.layer_count > v->level_layers(view.level) - view.first_layer || !storage_view_compatible(v->format(), view.format))) {
+      (void)VENUS_SUBMIT_FAILED;
+      return;
+    }
+    images_[slot] = {v, view};
+    texels_[slot] = BoundTexel();   // (the u# slot holds an image or a typed buffer view, not both)
+  }
+  void bind_storage_texel_buffer(uint32_t slot, IBuffer* buffer, const TexelBufferView& view) override {
+    if (slot >= kMaxImageSlots) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    VenusBuffer* b = static_cast<VenusBuffer*>(buffer);
+    if (b) {
+      const uint32_t bytes = texel_bytes(view.format);
+      if (!texel_format_valid(view.format) || texel_vk_format(view.format) == VK_FORMAT_UNDEFINED || view.elements == 0 || bytes == 0 || view.offset % bytes != 0 ||
+          view.offset > b->size() || uint64_t{view.elements} * bytes > b->size() - view.offset) {
+        (void)VENUS_SUBMIT_FAILED;
+        return;
+      }
+    }
+    texels_[slot] = {b, view};
+    if (slot < kMaxStorageImages) images_[slot] = BoundImage();
+    note_buffer(b);
+  }
+  void dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) override {
+    if (live()) check(dispatch_now(groups_x, groups_y, groups_z));
+  }
+  void begin_occlusion_query(uint32_t slot) override { begin_query(slot, QueryKind::Occlusion); }
+  void begin_query(uint32_t slot, QueryKind kind, uint32_t stream = 0) override {
+    if (slot >= kMaxOcclusionQueries) {
+      ok_ = false;
+      return;
+    }
+    if (live()) check(begin_query_now(slot, kind, stream & 3));
+  }
+  void end_occlusion_query() override {
+    if (live()) check(end_query_now(false, 0));   // (the most recent query still open)
+  }
+  void end_query(uint32_t slot) override {
+    if (slot >= kMaxOcclusionQueries) {
+      ok_ = false;
+      return;
+    }
+    if (live()) check(end_query_now(true, slot));
+  }
+  bool occlusion_result(uint32_t slot, uint64_t* samples) const override { return query_value(slot, 0, samples); }
+  // The counts of a submit the device left running come when it has been waited for: asking for one waits.
+  bool query_value(uint32_t slot, uint32_t index, uint64_t* value) const override {
+    await_results();
+    if (slot >= kMaxOcclusionQueries || index >= kMaxQueryValues || !result_done_[slot]) return false;
+    *value = results_[slot][index];
+    return true;
+  }
+  void defer_completion(bool defer) override { defer_completion_ = defer; }
+  bool query_results_ready() const override { return !results_pending(); }
+  bool end() override { return ok_; }
+
+  // ---- for the device ----
+  // Ends the recording's command buffer and gives it to the queue (VenusDevice::submit_start). False: a command was refused, or the host refused the submit.
+  [[nodiscard]] bool submit_recording();
+  // The number of its submit when that was left running for a caller that waits for it (VenusDevice::submit_finish), taken: 0 when there is nothing to wait for.
+  uint64_t take_awaited_serial() {
+    const uint64_t serial = awaited_serial_;
+    awaited_serial_ = 0;
+    return serial;
+  }
+  // Whose work the recording was when it was submitted (the GPU scheduler's client of the thread that submitted it).
+  uint64_t client() const { return client_; }
+  // As begin(): nothing recorded (a recording not submitted is given up) and no results, once the counts of a submit left running have come.
+  void reset_recording() {
+    await_results();
+    give_up();
+    reset();
+  }
+  bool results_pending() const { return __atomic_load_n(&results_pending_, __ATOMIC_ACQUIRE); }
+  void set_results_pending(bool pending) { __atomic_store_n(&results_pending_, pending, __ATOMIC_RELEASE); }   // (the device's, under the queue's lock, or the recording's own before its submit)
+  // For the device, when a submit has run: all the values of the query of `slot` (at most kMaxQueryValues; the rest 0).
+  void set_query_values(uint32_t slot, ArrayView<const uint64_t> values) {
+    if (slot >= kMaxOcclusionQueries) return;
+    for (uint32_t i = 0; i < kMaxQueryValues; ++i) results_[slot][i] = i < values.size() ? values[i] : 0;
+    result_done_[slot] = true;
+  }
+
+ private:
+  // The first refusal's line is the recording's (VENUS_SUBMIT_FAILED); always false.
+  bool fail(uint32_t line) {
+    if (!failure_) failure_ = line;
+    return false;
+  }
+  // (a step that said no without a line of its own)
+  void check(bool done) {
+    if (!done) [[unlikely]] (void)VENUS_SUBMIT_FAILED;
+  }
+  // Whether the command is recorded: not after a refusal, not after submit() without a begin(); the first command takes the recording's slot.
+  bool live() {
+    if (failure_ != 0 || consumed_) [[unlikely]] return consumed_ ? VENUS_SUBMIT_FAILED : false;
+    return cb_ != nullptr || open();
+  }
+  bool open() {
+    slot_ = d_.acquire_slot();
+    if (!slot_) [[unlikely]] return VENUS_SUBMIT_FAILED;
+    cb_ = slot_->cb;
+    begun_ = true;
+    return true;
+  }
+  void await_results() const {
+    if (results_pending()) d_.settle();
+  }
+  // What was recorded and not submitted is dropped, and the slot is free again.
+  void give_up() {
+    if (!slot_) return;
+    release();
+    d_.release_slot(*slot_);
+    slot_ = nullptr, cb_ = nullptr;
+  }
+  void reset() {
+    VenusEncoding* state = this;
+    new (state) VenusEncoding();   // (plain data: made anew in place)
+    pipelines_.clear(), buffers_.clear(), segments_.clear(), so_draws_.clear();
+    note_stamp_ = d_.new_note_stamp();
+    for (bool& done : result_done_) done = false;
+  }
+  // The buffers the recording uses, each once (but for one another recording noted in between, which is kept twice): mark_buffers.
+  void note_buffer(VenusBuffer* b) {
+    if (!b || b->noted_by() == note_stamp_) return;
+    if (buffers_.push_back(b)) b->set_noted_by(note_stamp_);
+    else (void)VENUS_SUBMIT_FAILED;   // (its memory would not wait for the submit)
+  }
+  void mark_buffers(uint64_t serial);
+  void release();
+  [[nodiscard]] bool retire();
+
+  bool begin_pass(const RenderPassBegin& p);
+  void end_pass();
+  bool resume_rendering();
+  void barrier();
+  bool draw_now(bool indexed, uint32_t count, uint32_t first, int32_t vertex_offset, uint32_t instance_count, uint32_t first_instance);
+  bool dispatch_now(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z);
+  bool bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point);
+  bool key_for(VenusPipeline& p, VenusVariantKey* key);
+  uint32_t constants_offset(bool* ok, uint32_t rows);
+  VkBufferView buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format);
+  bool flush_midway();
+  void set_viewports();
+  void note_pipeline(VenusPipeline* p);
+  // queries
+  bool begin_query_now(uint32_t slot, QueryKind kind, uint32_t stream);
+  bool end_query_now(bool named, uint32_t unit);
+  void segments_close();
+  void segments_open();
+  void segment_close(uint32_t category);
+  void segment_open(uint32_t category, bool no_fragment);
+  void set_depth_bounds_state();
+  bool copy_samples_now(VenusImage* dst, VenusImage* src, const Rect2D& r, uint32_t x, uint32_t y);
+  bool copy_image_now(VenusImage* dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, VenusImage* src, uint32_t source_level, uint32_t source_layer, const Rect2D& r);
+  // sample positions, view instancing, coarse shading
+  bool set_sample_positions_now(uint32_t samples, uint32_t pixels, ArrayView<const SamplePosition> positions);
+  bool custom_locations() const;
+  void set_sample_locations();
+  bool set_shading_rate_image_now(VenusImage* image);
+  bool prepare_rate_attachment();
+  VkRenderingFragmentShadingRateAttachmentInfoKHR rate_info() {
+    VkRenderingFragmentShadingRateAttachmentInfoKHR r = vk_struct<VkRenderingFragmentShadingRateAttachmentInfoKHR>(VK_STRUCTURE_TYPE_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_INFO_KHR);
+    const VenusDevice::RateAttachment* a = rate_attached_ ? d_.rate_attachment() : nullptr;
+    r.imageView = a ? a->view : nullptr;
+    r.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    r.shadingRateAttachmentTexelSize = {d_.context().caps().shading_rate_texel, d_.context().caps().shading_rate_texel};
+    return r;
+  }
+  void set_fragment_shading_rate();
+  bool read_queries();
+  [[nodiscard]] bool defer_counts();
+  void copy_query_results();
+  bool resolve_now(VenusImage* dst, VenusImage* src, ResolveMode mode, uint32_t layer);
+  // stream output
+  bool bind_stream_output_now(uint32_t unit, VenusBuffer* b, uint64_t offset, uint64_t end);
+  bool begin_stream_output(VenusPipeline& p);
+  void end_stream_output();
+  void stream_output_results();
+  bool new_slot(uint32_t* slot) {
+    if (slots_used_ >= VenusDevice::kStreamOutputCounters) [[unlikely]] return VENUS_SUBMIT_FAILED;
+    *slot = slots_used_++;
+    return true;
+  }
+  void forget_sent() {
+    sent_.viewports = sent_.stencil = sent_.rate = false;
+    for (bool& v : sent_.vertex) v = false;
+    sent_.set_variant = nullptr, sent_.set = nullptr, sent_.bound_set = nullptr;
+  }
+  void set_stencil_reference(uint32_t front, uint32_t back) {
+    if (sent_.stencil && sent_.stencil_front == front && sent_.stencil_back == back) return;
+    if (front == back) {
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_AND_BACK, front);
+    } else {
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_FRONT_BIT, front);
+      vk_.CmdSetStencilReference(cb_, VK_STENCIL_FACE_BACK_BIT, back);
+    }
+    sent_.stencil = true, sent_.stencil_front = front, sent_.stencil_back = back;
+  }
+
+  VenusDevice& d_;
+  const TcosKernelVulkan& vk_;
+  uint32_t features2_ = 0;   // (the device's DeviceInfo::features2: the commands of features it does not offer fail the submit)
+  bool defer_completion_ = false;
+  bool results_pending_ = false;   // (atomic: its submit was left running and its queries are still to be counted)
+  uint64_t awaited_serial_ = 0;
+  uint64_t client_ = 0;
+  // what the recording made, and what it uses
+  struct MadeView {
+    VkBufferView view;
+  };
+  List<MadeView> views_;
+  List<VenusPipeline*> pipelines_;   // (their descriptor sets are given back after the submit)
+  List<VenusBuffer*> buffers_;       // (marked with the submit's number: mark_buffers)
+  uint64_t note_stamp_ = 0;          // (what a pipeline in pipelines_ and a buffer in buffers_ is marked with)
+  List<Segment> segments_;
+  List<SoDraw> so_draws_;
+  // the queries' counts, from the recording's submit until the next begin()
+  uint64_t results_[kMaxOcclusionQueries][kMaxQueryValues] = {};
+  bool result_done_[kMaxOcclusionQueries] = {};
+  uint8_t constant_store_[kMaxPushConstantBytes];   // (the constants pushed last: VenusEncoding::constants_)
 };
 
 uint32_t category_of(QueryKind k, uint32_t stream) {
@@ -522,7 +857,7 @@ uint32_t category_of(QueryKind k, uint32_t stream) {
   }
 }
 
-void Replay::barrier() {
+void VenusCommands::barrier() {
   VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
   mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
   mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
@@ -533,14 +868,15 @@ void Replay::barrier() {
   vk_.CmdPipelineBarrier2(cb_, &di);
 }
 
-void Replay::note_pipeline(VenusPipeline* p) {
+void VenusCommands::note_pipeline(VenusPipeline* p) {
   if (p->noted_by() == note_stamp_) return;   // (every draw comes here: not a search of the list)
   for (VenusPipeline* q : pipelines_)
     if (q == p) return;   // (another recording noted it in between)
   if (pipelines_.push_back(p)) p->set_noted_by(note_stamp_);
+  else (void)VENUS_SUBMIT_FAILED;   // (its sets would never be given back)
 }
 
-VkBufferView Replay::buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format) {
+VkBufferView VenusCommands::buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range, VkFormat format) {
   VkBufferViewCreateInfo ci = vk_struct<VkBufferViewCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO);
   ci.buffer = b->buffer(), ci.format = format, ci.offset = offset, ci.range = range;
   VkBufferView v = nullptr;
@@ -552,34 +888,30 @@ VkBufferView Replay::buffer_view(VenusBuffer* b, uint64_t offset, uint64_t range
   return v;
 }
 
-void Replay::release() {
+// What the recording made for itself, once the GPU is done with it (or it was never submitted).
+void VenusCommands::release() {
   for (const MadeView& v : views_) vk_.DestroyBufferView(d_.device(), v.view, nullptr);
   views_.clear();
-  for (VenusPipeline* p : pipelines_) p->reset_sets(d_.recording_slot());
+  for (VenusPipeline* p : pipelines_) p->reset_sets(slot_->index);
 }
 
-// release() for a submit left running: the device lets go of the same once it has waited for it. (Out of memory for its lists: the submit is waited for at once,
-// what was handed over goes with that wait and the rest here.)
-void Replay::retire() {
-  uint64_t handed = 0;
-  for (const MadeView& v : views_) {
-    if (!d_.retire_view(v.view)) break;
-    ++handed;
-  }
-  bool all = handed == views_.count();
-  for (VenusPipeline* p : pipelines_) all = all && d_.retire_sets(p);
-  if (!all) {
-    d_.settle();
-    for (uint64_t i = handed; i < views_.count(); ++i) vk_.DestroyBufferView(d_.device(), views_[i].view, nullptr);
-    for (VenusPipeline* p : pipelines_) p->reset_sets(d_.recording_slot());
+// release() for a submit left running: handed to the slot, which lets go of the same once the device has waited for it. False without memory for the slot's
+// lists: nothing is handed over, and the submit is waited for.
+bool VenusCommands::retire() {
+  bool all = true;
+  for (const MadeView& v : views_) all = all && d_.retire_view(*slot_, v.view);
+  for (VenusPipeline* p : pipelines_) all = all && d_.retire_sets(*slot_, p);
+  if (!all) [[unlikely]] {
+    d_.drop_retired(*slot_);
+    return false;
   }
   views_.clear();
   pipelines_.clear();
-  note_stamp_ = d_.new_note_stamp();   // (the list is empty again: nothing is noted by this recording)
+  return true;
 }
 
 // The pass's attachments, cleared or kept (VirglDevice's refusals: a colour target is needed, depth is D32F, the extents agree, no gaps in the extra targets).
-bool Replay::begin_pass(const RenderPassBegin& p) {
+bool VenusCommands::begin_pass(const RenderPassBegin& p) {
   if (in_pass_ || !p.color) return VENUS_SUBMIT_FAILED;
   VenusImage* color = static_cast<VenusImage*>(p.color);
   if (!(color->desc().usage & kImageColorAttachment) || color->format() == Format::D32Float) return VENUS_SUBMIT_FAILED;
@@ -674,7 +1006,7 @@ bool Replay::begin_pass(const RenderPassBegin& p) {
 }
 
 // The pass's rendering again, keeping what the attachments hold (after a barrier inside the pass, or a flush).
-bool Replay::resume_rendering() {
+bool VenusCommands::resume_rendering() {
   VkRenderingAttachmentInfo colors[kMaxColorTargets];
   for (uint32_t t = 0; t < target_count_; ++t) {
     colors[t] = vk_struct<VkRenderingAttachmentInfo>(VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO);
@@ -705,7 +1037,7 @@ bool Replay::resume_rendering() {
   return true;
 }
 
-void Replay::end_pass() {
+void VenusCommands::end_pass() {
   end_stream_output();
   segments_close();
   if (rendering_) vk_.CmdEndRendering(cb_);
@@ -722,18 +1054,24 @@ void Replay::end_pass() {
 // A block of the ring for the next draw or dispatch: its constants and the device's rows. Only the rows the pipeline's stages declare (`rows`, ~0u all of them) are
 // written - the constants, then zeros up to there - and the device's rows: what no stage reads is left as it was (writing the whole block, most of it unread
 // zeros, was the most of the device's own work for a draw).
-uint32_t Replay::constants_offset(bool* ok, uint32_t rows) {
+uint32_t VenusCommands::constants_offset(bool* ok, uint32_t rows) {
   *ok = true;
   if (!constants_dirty_ && rows <= constants_rows_) return constants_at_;
   constexpr uint32_t kBlock = kVenusConstantRows * 16;
   const uint32_t align = d_.uniform_alignment();
-  const uint32_t at = (ring_used_ + align - 1) / align * align;
-  VenusMemory& ring = d_.constants_ring();
-  if (uint64_t{at} + kBlock > ring.size) {
-    *ok = false;   // (the caller flushes and asks again)
-    return 0;
+  uint32_t at = (ring_used_ + align - 1) / align * align;
+  if (!ring_) ring_ = d_.ring_chunk(*slot_, ring_index_);
+  if (!ring_ || uint64_t{at} + kBlock > ring_->size) {
+    // (the slot's next chunk; without one the caller runs what there is and asks again, from the first chunk)
+    VenusMemory* next = ring_ ? d_.ring_chunk(*slot_, ring_index_ + 1) : nullptr;
+    if (!next) {
+      *ok = false;
+      return 0;
+    }
+    ring_ = next, ++ring_index_;
+    at = 0;
   }
-  ByteView block(ring.map + at, kBlock);
+  ByteView block(ring_->map + at, kBlock);
   const uint64_t program_bytes = uint64_t{rows < kSamplerCompareRegister ? rows : kSamplerCompareRegister} * 16;
   const uint64_t copied = constants_.size() < program_bytes ? constants_.size() : program_bytes;
   if (copied) (void)block.first(copied).copy_from(constants_.first(copied));
@@ -757,7 +1095,7 @@ uint32_t Replay::constants_offset(bool* ok, uint32_t rows) {
 }
 
 // What the bound textures and storage make of the pipeline's variant.
-bool Replay::key_for(VenusPipeline& p, VenusVariantKey* key) {
+bool VenusCommands::key_for(VenusPipeline& p, VenusVariantKey* key) {
   *key = VenusVariantKey();
   for (uint32_t u = 0; u < kMaxTextureUnits; ++u)
     if (textures_[u].image) {
@@ -798,7 +1136,7 @@ bool Replay::key_for(VenusPipeline& p, VenusVariantKey* key) {
 }
 
 // The variant's descriptor set, written with what is bound, and bound at the pipeline's point.
-bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point) {
+bool VenusCommands::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipelineBindPoint point) {
   bool room = false;
   const uint32_t rows = p.constant_rows();
   uint32_t offset = constants_offset(&room, rows);
@@ -827,7 +1165,7 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
   const bool null_ok = d_.context().caps().null_descriptor;
   {
     write(tgsi::kBindingConstants, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
-    buffer_infos[n - 1] = {d_.constants_ring().buffer, 0, kVenusConstantRows * 16};
+    buffer_infos[n - 1] = {ring_->buffer, 0, kVenusConstantRows * 16};
   }
   // texture units: draws bind units 0 .. texture_count - 1 and every one must be bound; a dispatch the units up to the highest bound (the others null)
   for (uint32_t u = 0; u < tgsi::kMaxUnits; ++u) {
@@ -849,7 +1187,7 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
       const uint32_t first_level = t.has_view ? t.view.base_level : 0, levels = t.has_view ? t.view.level_count : id.mip_levels;
       const uint32_t first_layer = t.has_view ? t.view.first_layer : 0, layers = t.has_view ? t.view.layer_count : t.image->layer_count();
       auto drawn_into = [&](uint32_t level, uint32_t first, uint32_t count) {
-        if (level < first_level || level >= first_level + levels) return VENUS_SUBMIT_FAILED;
+        if (level < first_level || level >= first_level + levels) return false;
         if (id.kind == TextureKind::Texture3D) return true;   // (a volume's slices are one subresource of its level)
         return first < first_layer + layers && first_layer < first + count;
       };
@@ -858,18 +1196,17 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
       if (depth_ == t.image && drawn_into(pass_.level[kMaxColorTargets], pass_.first_layer[kMaxColorTargets], pass_.layer_count[kMaxColorTargets])) return VENUS_SUBMIT_FAILED;
     }
     const bool stencil = t.sampler.stencil && t.image->desc().stencil;
-    VkImageView view = t.has_view ? t.image->sampled_view(t.view, stencil) : t.image->whole_view(stencil);
-    if (!view) return VENUS_SUBMIT_FAILED;
+    if (!t.vk_view) t.vk_view = t.has_view ? t.image->sampled_view(t.view, stencil) : t.image->whole_view(stencil);
+    if (!t.vk_view) return VENUS_SUBMIT_FAILED;
     if (v.unit_mask >> u & 1) {
       write(tgsi::kBindingTexture + u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
-      image_infos[n - 1].imageView = view, image_infos[n - 1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+      image_infos[n - 1].imageView = t.vk_view, image_infos[n - 1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     }
     if (v.sampler_mask >> u & 1) {
-      const bool integer = stencil || is_integer_format(t.image->format());
-      VkSampler s = d_.sampler_for(t.sampler, integer);
-      if (!s) return VENUS_SUBMIT_FAILED;
+      if (!t.vk_sampler) t.vk_sampler = d_.sampler_for(t.sampler, stencil || is_integer_format(t.image->format()));
+      if (!t.vk_sampler) return VENUS_SUBMIT_FAILED;
       write(tgsi::kBindingSampler + u, VK_DESCRIPTOR_TYPE_SAMPLER);
-      image_infos[n - 1].sampler = s;
+      image_infos[n - 1].sampler = t.vk_sampler;
     }
   }
   // each stage's storage, through its module's numbering
@@ -934,7 +1271,7 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
   if (same) {
     set = sent_.set;
   } else {
-    set = p.next_set(v);
+    set = p.next_set(v, slot_->index);
     if (!set) {
       // (a set this submit has not used is free again after a flush - which starts another command buffer: the caller binds everything again)
       if (!flush_midway()) return VENUS_SUBMIT_FAILED;
@@ -954,7 +1291,7 @@ bool Replay::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, VkPipel
   return true;
 }
 
-void Replay::set_viewports() {
+void VenusCommands::set_viewports() {
   const uint32_t count = d_.context().caps().multi_viewport ? kMaxViewports : 1;
   VkViewport vps[kMaxViewports];
   VkRect2D scs[kMaxViewports];
@@ -980,7 +1317,7 @@ void Replay::set_viewports() {
   for (uint32_t i = 0; i < count; ++i) sent_.vps[i] = vps[i], sent_.scs[i] = scs[i];
 }
 
-bool Replay::draw(const RecordedCommand& c, bool indexed) {
+bool VenusCommands::draw_now(bool indexed, uint32_t count, uint32_t first, int32_t vertex_offset, uint32_t instance_count, uint32_t first_instance) {
   if (!in_pass_ || !pipeline_) return VENUS_SUBMIT_FAILED;
   VenusPipeline& p = *pipeline_;
   const GraphicsPipelineDesc& desc = p.desc();
@@ -1029,9 +1366,9 @@ bool Replay::draw(const RecordedCommand& c, bool indexed) {
   if (stand_in) segment_close(kCatStatistics), segment_open(kCatStatistics, true);
   if (indexed) {
     vk_.CmdBindIndexBuffer(cb_, index_->buffer(), index_offset_, index_type_ == IndexType::Uint32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-    vk_.CmdDrawIndexed(cb_, c.count, c.instance_count, c.first, c.vertex_offset, c.first_instance);
+    vk_.CmdDrawIndexed(cb_, count, instance_count, first, vertex_offset, first_instance);
   } else {
-    vk_.CmdDraw(cb_, c.count, c.instance_count, c.first, c.first_instance);
+    vk_.CmdDraw(cb_, count, instance_count, first, first_instance);
   }
   if (stand_in) segment_close(kCatStatistics), segment_open(kCatStatistics, false);
   end_stream_output();
@@ -1046,7 +1383,7 @@ bool Replay::draw(const RecordedCommand& c, bool indexed) {
   return true;
 }
 
-bool Replay::dispatch(const RecordedCommand& c) {
+bool VenusCommands::dispatch_now(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
   if (in_pass_ || !compute_) return VENUS_SUBMIT_FAILED;
   VenusVariantKey key;
   if (!key_for(*compute_, &key)) return VENUS_SUBMIT_FAILED;
@@ -1056,53 +1393,58 @@ bool Replay::dispatch(const RecordedCommand& c) {
   if (!bind_resources(*compute_, *v, VK_PIPELINE_BIND_POINT_COMPUTE)) return VENUS_SUBMIT_FAILED;
   if (flushes != flushes_ && !bind_resources(*compute_, *v, VK_PIPELINE_BIND_POINT_COMPUTE)) return VENUS_SUBMIT_FAILED;   // (a flush started a new command buffer: bound again)
   vk_.CmdBindPipeline(cb_, VK_PIPELINE_BIND_POINT_COMPUTE, v->pipeline);
-  vk_.CmdDispatch(cb_, c.count, c.first, c.instance_count);
+  vk_.CmdDispatch(cb_, groups_x, groups_y, groups_z);
   barrier();   // (what the dispatch wrote is there for everything after it)
   return true;
 }
 
-// The work so far submitted and waited for, and recording goes on in a fresh command buffer (the constant ring and descriptor sets are free again).
-bool Replay::flush_midway() {
+// The work so far submitted and waited for, and the recording goes on in its command buffer begun anew (the constant chunks and the descriptor sets are free
+// again). Only when a recording has used all the chunks of constants its slot may have, or the host has no more descriptor sets: what was recorded so far
+// then runs before the caller's submit().
+bool VenusCommands::flush_midway() {
   const bool resume = rendering_;
   end_stream_output();
   segments_close();
   if (rendering_) vk_.CmdEndRendering(cb_);
   rendering_ = false;
-  if (!d_.finish_main(cb_)) return VENUS_SUBMIT_FAILED;
+  mark_buffers(d_.lock_submit());
+  begun_ = false;
+  const bool done = d_.finish_slot(*slot_, reset_from_, used_, false);
+  for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) reset_from_[k] = used_[k];   // (the pools' queries so far keep their counts: read when the recording ends)
   release();
+  if (!done) return VENUS_SUBMIT_FAILED;
   ++flushes_;
-  ring_used_ = 0;
+  ring_ = nullptr, ring_index_ = 0, ring_used_ = 0;
   constants_dirty_ = true;
-  cb_ = d_.begin_main();
-  if (!cb_) return VENUS_SUBMIT_FAILED;
-  mark_buffers();
+  if (!d_.rebegin_slot(*slot_)) return VENUS_SUBMIT_FAILED;
+  begun_ = true;
   bound_pipeline_ = nullptr;
   forget_sent();
   depth_bounds_dirty_ = true;
-  if (resume) resume_rendering();
-  else segments_open();
+  if (resume) return resume_rendering();
+  segments_open();
   return true;
 }
 
 // ---- queries --------------------------------------------------------------------------------------------------------------------------------------
-void Replay::segments_close() {
+void VenusCommands::segments_close() {
   for (uint32_t cat = 0; cat < kCategories; ++cat) segment_close(cat);
 }
 
-void Replay::segment_close(uint32_t cat) {
+void VenusCommands::segment_close(uint32_t cat) {
   if (current_[cat] < 0) return;
   const Segment& seg = segments_[static_cast<uint64_t>(current_[cat])];
-  if (cat == kCatOcclusion) vk_.CmdEndQuery(cb_, d_.query_pool(VenusDevice::kPoolOcclusion), seg.index);
-  else if (cat == kCatStatistics) vk_.CmdEndQuery(cb_, d_.query_pool(VenusDevice::kPoolStatistics), seg.index);
-  else vk_.CmdEndQueryIndexedEXT(cb_, d_.query_pool(VenusDevice::kPoolStreams), seg.index, cat - kCatStream0);
+  if (cat == kCatOcclusion) vk_.CmdEndQuery(cb_, d_.query_pool_of(*slot_, VenusDevice::kPoolOcclusion), seg.index);
+  else if (cat == kCatStatistics) vk_.CmdEndQuery(cb_, d_.query_pool_of(*slot_, VenusDevice::kPoolStatistics), seg.index);
+  else vk_.CmdEndQueryIndexedEXT(cb_, d_.query_pool_of(*slot_, VenusDevice::kPoolStreams), seg.index, cat - kCatStream0);
   current_[cat] = -1;
 }
 
-void Replay::segments_open() {
+void VenusCommands::segments_open() {
   for (uint32_t cat = 0; cat < kCategories; ++cat) segment_open(cat, false);
 }
 
-void Replay::segment_open(uint32_t cat, bool no_fragment) {
+void VenusCommands::segment_open(uint32_t cat, bool no_fragment) {
   Segment seg;
   seg.category = cat;
   seg.no_fragment = no_fragment;
@@ -1111,7 +1453,7 @@ void Replay::segment_open(uint32_t cat, bool no_fragment) {
     if ((open_[q / 64] >> (q % 64) & 1) && category_of(queries_[q].kind, queries_[q].stream) == cat) seg.open[q / 64] |= uint64_t{1} << (q % 64), any = true;
   if (!any) return;
   const VenusDevice::QueryPoolKind kind = cat == kCatOcclusion ? VenusDevice::kPoolOcclusion : cat == kCatStatistics ? VenusDevice::kPoolStatistics : VenusDevice::kPoolStreams;
-  VkQueryPool pool = d_.query_pool(kind);
+  VkQueryPool pool = d_.query_pool_of(*slot_, kind);
   if (!pool || used_[kind] >= VenusDevice::kQuerySegments) return;   // (refused at the query's begin; or out of segments: the rest is not counted)
   seg.index = used_[kind]++;
   if (!segments_.push_back(seg)) return;
@@ -1120,24 +1462,21 @@ void Replay::segment_open(uint32_t cat, bool no_fragment) {
   else vk_.CmdBeginQuery(cb_, pool, seg.index, cat == kCatOcclusion && d_.context().caps().occlusion_query_precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
 }
 
-bool Replay::begin_query(const RecordedCommand& c) {
-  const uint32_t slot = c.unit;
-  const QueryKind kind = static_cast<QueryKind>(c.count & 0xFF);
-  const uint32_t stream = (c.count >> 8) & 3;
+bool VenusCommands::begin_query_now(uint32_t slot, QueryKind kind, uint32_t stream) {
   if (slot >= kMaxOcclusionQueries || static_cast<uint32_t>(kind) > static_cast<uint32_t>(QueryKind::PipelineStatistics) || queries_[slot].begun) return VENUS_SUBMIT_FAILED;
   UserQuery& q = queries_[slot];
   q.begun = true, q.kind = kind, q.stream = stream;
   any_queries_ = true;
   switch (kind) {
     case QueryKind::TimestampFrequency: q.synthetic = 1000000000ull; return true;
-    case QueryKind::TimestampDisjoint: q.synthetic = d_.clock_interrupted() ? 1 : 0; return true;
+    case QueryKind::TimestampDisjoint: return true;   // (read when the recording is submitted: submit_recording)
     case QueryKind::Timestamp: return true;
     case QueryKind::Occlusion: case QueryKind::OcclusionPredicate: break;
     case QueryKind::SoPrimitivesWritten: case QueryKind::SoPrimitivesNeeded:
-      if (!d_.query_pool(VenusDevice::kPoolStreams)) return VENUS_SUBMIT_FAILED;
+      if (!d_.query_pool_of(*slot_, VenusDevice::kPoolStreams)) return VENUS_SUBMIT_FAILED;
       break;
     default:
-      if (!d_.query_pool(VenusDevice::kPoolStatistics)) return VENUS_SUBMIT_FAILED;
+      if (!d_.query_pool_of(*slot_, VenusDevice::kPoolStatistics)) return VENUS_SUBMIT_FAILED;
       break;
   }
   segments_close();
@@ -1147,10 +1486,10 @@ bool Replay::begin_query(const RecordedCommand& c) {
   return true;
 }
 
-bool Replay::end_query(const RecordedCommand& c) {
+bool VenusCommands::end_query_now(bool named, uint32_t unit) {
   int32_t slot = -1;
-  if (c.count == 1) {
-    slot = c.unit < kMaxOcclusionQueries ? static_cast<int32_t>(c.unit) : -1;
+  if (named) {
+    slot = unit < kMaxOcclusionQueries ? static_cast<int32_t>(unit) : -1;
   } else {   // (the newest query still open)
     for (uint32_t i = order_count_; i > 0 && slot < 0; --i)
       if (!queries_[order_[i - 1]].ended) slot = order_[i - 1];
@@ -1159,7 +1498,7 @@ bool Replay::end_query(const RecordedCommand& c) {
   UserQuery& q = queries_[slot];
   q.ended = true;
   if (q.kind == QueryKind::Timestamp) {
-    VkQueryPool pool = d_.query_pool(VenusDevice::kPoolTimestamps);
+    VkQueryPool pool = d_.query_pool_of(*slot_, VenusDevice::kPoolTimestamps);
     if (!pool || used_[VenusDevice::kPoolTimestamps] >= VenusDevice::kTimestamps) return VENUS_SUBMIT_FAILED;
     q.timestamp = used_[VenusDevice::kPoolTimestamps]++;
     vk_.CmdWriteTimestamp(cb_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool, q.timestamp);
@@ -1174,8 +1513,8 @@ bool Replay::end_query(const RecordedCommand& c) {
 
 // After the fence: every segment's counts, added up into the queries that were open while it ran, for the command buffer's query_value. (Before the next submit
 // resets the pools.)
-bool count_queries(VenusDevice& d, uint32_t submit_slot, const uint32_t (&used)[VenusDevice::kPoolKinds], const ReplayQuery (&queries)[kMaxOcclusionQueries], const List<QuerySegment>& segments,
-                   CommandRecorder& rec, bool copied) {
+static bool count_queries(VenusDevice& d, VenusSlot& submit_slot, const uint32_t (&used)[VenusDevice::kPoolKinds], const RecordedQuery (&queries)[kMaxOcclusionQueries], const List<QuerySegment>& segments,
+                   VenusCommands& rec, bool copied) {
   const uint32_t (&strides)[VenusDevice::kPoolKinds] = VenusDevice::kQueryResultWords;
   const ConstByteView copies = copied ? d.query_results_of(submit_slot) : ConstByteView();
   List<uint64_t> results[VenusDevice::kPoolKinds] = {List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator()), List<uint64_t>(d.allocator())};
@@ -1183,23 +1522,23 @@ bool count_queries(VenusDevice& d, uint32_t submit_slot, const uint32_t (&used)[
     if (!used[k]) continue;
     const uint64_t words = uint64_t{used[k]} * strides[k];
     for (uint64_t i = 0; i < words; ++i)
-      if (!results[k].push_back(0)) return VENUS_SUBMIT_FAILED;
+      if (!results[k].push_back(0)) return false;
     if (copied) {
       // (what the submit's own last commands copied out of the pool: no question to the host)
       ConstByteView bytes;
-      if (!copies.try_subview({VenusDevice::query_results_offset(static_cast<VenusDevice::QueryPoolKind>(k)), words * 8}, &bytes)) [[unlikely]] return VENUS_SUBMIT_FAILED;
+      if (!copies.try_subview({VenusDevice::query_results_offset(static_cast<VenusDevice::QueryPoolKind>(k)), words * 8}, &bytes)) [[unlikely]] return false;
       ByteReader reader(bytes);
       for (uint64_t& value : results[k]) value = reader.le64();
       continue;
     }
     if (d.vk().GetQueryPoolResults(d.device(), d.query_pool_of(submit_slot, static_cast<VenusDevice::QueryPoolKind>(k)), 0, used[k], words * 8, results[k].view().data(), strides[k] * 8,
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
-      return VENUS_SUBMIT_FAILED;
+      return false;
   }
   const double period = d.context().caps().timestamp_period;
   const uint32_t bits = d.context().caps().timestamp_valid_bits;
   for (uint32_t slot = 0; slot < kMaxOcclusionQueries; ++slot) {
-    const ReplayQuery& q = queries[slot];
+    const RecordedQuery& q = queries[slot];
     if (!q.begun) continue;
     uint64_t values[kMaxQueryValues] = {};
     if (q.kind == QueryKind::TimestampFrequency || q.kind == QueryKind::TimestampDisjoint) {
@@ -1238,54 +1577,50 @@ bool count_queries(VenusDevice& d, uint32_t submit_slot, const uint32_t (&used)[
   return true;
 }
 
-bool Replay::read_queries() {
+bool VenusCommands::read_queries() {
   if (!any_queries_) return true;
-  return count_queries(d_, d_.recording_slot(), used_, queries_, segments_, rec_, results_copied_);
+  return count_queries(d_, *slot_, used_, queries_, segments_, *this, results_copied_) || VENUS_SUBMIT_FAILED;
 }
 
 // The submit's last commands: every pool's results into the slot's memory, where count_queries reads them once the submit has run. (Outside a rendering,
 // every segment closed. Without the memory the host is asked instead.)
-void Replay::copy_query_results() {
+void VenusCommands::copy_query_results() {
   results_copied_ = false;
   if (!any_queries_) return;
-  VenusMemory* memory = d_.query_results();
+  VenusMemory* memory = d_.query_results(*slot_);
   if (!memory) [[unlikely]] return;
   for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) {
     if (!used_[k]) continue;
     const VenusDevice::QueryPoolKind kind = static_cast<VenusDevice::QueryPoolKind>(k);
-    vk_.CmdCopyQueryPoolResults(cb_, d_.query_pool(kind), 0, used_[k], memory->buffer, VenusDevice::query_results_offset(kind), uint64_t{VenusDevice::kQueryResultWords[k]} * 8,
+    vk_.CmdCopyQueryPoolResults(cb_, d_.query_pool_of(*slot_, kind), 0, used_[k], memory->buffer, VenusDevice::query_results_offset(kind), uint64_t{VenusDevice::kQueryResultWords[k]} * 8,
                                 VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
   }
   results_copied_ = true;
 }
 
 // For a submit left running: what count_queries needs, handed to the device, which counts once it has waited for the submit (VenusDevice::settle_locked).
-bool Replay::defer_counts() {
+bool VenusCommands::defer_counts() {
   if (!any_queries_) return true;
-  VenusQueryReadback* r = d_.query_readback();
-  if (!r) return VENUS_SUBMIT_FAILED;
+  VenusQueryReadback* r = d_.query_readback(*slot_);
+  if (!r) [[unlikely]] return VENUS_SUBMIT_FAILED;
   r->segments.clear();
   for (const Segment& seg : segments_)
-    if (!r->segments.push_back(seg)) {
+    if (!r->segments.push_back(seg)) [[unlikely]] {
       r->segments.clear();
       return VENUS_SUBMIT_FAILED;
     }
   for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k) r->used[k] = used_[k];
   r->copied = results_copied_;
   for (uint32_t slot = 0; slot < kMaxOcclusionQueries; ++slot) r->queries[slot] = queries_[slot];
-  r->commands = &rec_;
-  rec_.set_results_pending(true);
+  r->commands = this;
+  set_results_pending(true);
   return true;
 }
 
 // ---- resolves ------------------------------------------------------------------------------------------------------------------------------------------
 // VirglDevice's rules: outside a pass, a multisampled source and a single-sampled destination of one extent; colour to the average (or, with the resolve modes, the
 // least or greatest sample), depth (and stencil) from sample 0 only. Queries do not count what a resolve does.
-bool Replay::resolve(const RecordedCommand& c) {
-  VenusImage* dst = static_cast<VenusImage*>(c.image);
-  VenusImage* src = static_cast<VenusImage*>(c.image2);
-  const ResolveMode mode = static_cast<ResolveMode>(c.count);
-  const uint32_t layer = c.first;   // (the source's layer: resolve_layer)
+bool VenusCommands::resolve_now(VenusImage* dst, VenusImage* src, ResolveMode mode, uint32_t layer) {
   if (in_pass_ || !dst || !src || dst->desc().samples != 1 || src->desc().samples < 2 || dst->extent().width != src->extent().width ||
       dst->extent().height != src->extent().height || layer >= src->layer_count())
     return VENUS_SUBMIT_FAILED;
@@ -1403,11 +1738,11 @@ bool Replay::resolve(const RecordedCommand& c) {
   }
   barrier();
   segments_open();
-  return ok;
+  return ok || VENUS_SUBMIT_FAILED;
 }
 
 // ---- the depth bounds test and copies of samples ---------------------------------------------------------------------------------------------------------
-void Replay::set_depth_bounds_state() {
+void VenusCommands::set_depth_bounds_state() {
   depth_bounds_dirty_ = false;
   if (!d_.context().caps().depth_bounds) return;
   // (Vulkan tests the bounds only where there is a depth buffer, as Direct3D does)
@@ -1417,23 +1752,20 @@ void Replay::set_depth_bounds_state() {
 
 // A region of a multisampled image, every sample of each pixel (a depth image's depth and stencil), to (x, y) of another of the same format and samples, outside a
 // pass (kFeature2SampleCopies: Direct3D 12's D3D12_RESOLVE_MODE_DECOMPRESS).
-bool Replay::copy_samples(const RecordedCommand& c) {
-  VenusImage* dst = static_cast<VenusImage*>(c.image);
-  VenusImage* src = static_cast<VenusImage*>(c.image2);
+bool VenusCommands::copy_samples_now(VenusImage* dst, VenusImage* src, const Rect2D& r, uint32_t x, uint32_t y) {
   if (in_pass_ || !dst || !src || dst == src || dst->format() != src->format() || dst->desc().samples != src->desc().samples || src->desc().samples < 2 ||
       dst->desc().stencil != src->desc().stencil)
     return VENUS_SUBMIT_FAILED;
-  const Rect2D& r = c.scissor;
   const Extent2D se = src->extent(), de = dst->extent();
   if (r.x < 0 || r.y < 0 || r.width == 0 || r.height == 0 || uint64_t{static_cast<uint32_t>(r.x)} + r.width > se.width ||
-      uint64_t{static_cast<uint32_t>(r.y)} + r.height > se.height || uint64_t{c.count} + r.width > de.width || uint64_t{c.first} + r.height > de.height)
+      uint64_t{static_cast<uint32_t>(r.y)} + r.height > se.height || uint64_t{x} + r.width > de.width || uint64_t{y} + r.height > de.height)
     return VENUS_SUBMIT_FAILED;
   barrier();
   VkImageCopy region{};
   region.srcSubresource = {src->aspect(), 0, 0, 1};
   region.srcOffset = {r.x, r.y, 0};
   region.dstSubresource = {dst->aspect(), 0, 0, 1};
-  region.dstOffset = {static_cast<int32_t>(c.count), static_cast<int32_t>(c.first), 0};
+  region.dstOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
   region.extent = {r.width, r.height, 1};
   vk_.CmdCopyImage(cb_, src->image(), VK_IMAGE_LAYOUT_GENERAL, dst->image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
   barrier();
@@ -1441,25 +1773,20 @@ bool Replay::copy_samples(const RecordedCommand& c) {
 }
 
 // A region of a level's layer of one image into another's, texel for texel (ICommandBuffer::copy_image): between images the device keeps the same way.
-bool Replay::copy_image(const RecordedCommand& c) {
-  VenusImage* dst = static_cast<VenusImage*>(c.image);
-  VenusImage* src = static_cast<VenusImage*>(c.image2);
+bool VenusCommands::copy_image_now(VenusImage* dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, VenusImage* src, uint32_t source_level, uint32_t source_layer, const Rect2D& r) {
   if (in_pass_ || !dst || !src || !dst->copies_from(*src)) return VENUS_SUBMIT_FAILED;
-  const uint32_t level = c.unit & 0xFFFF, source_level = c.unit >> 16;
-  const uint32_t layer = static_cast<uint32_t>(c.offset), source_layer = static_cast<uint32_t>(c.offset >> 32);
   if (level >= dst->mip_levels() || source_level >= src->mip_levels() || layer >= dst->desc().layers || source_layer >= src->desc().layers) return VENUS_SUBMIT_FAILED;
-  const Rect2D& r = c.scissor;
   const uint32_t sw = mip_extent(src->extent().width, source_level), sh = mip_extent(src->extent().height, source_level);
   const uint32_t dw = mip_extent(dst->extent().width, level), dh = mip_extent(dst->extent().height, level);
   if (r.x < 0 || r.y < 0 || r.width == 0 || r.height == 0 || uint64_t{static_cast<uint32_t>(r.x)} + r.width > sw || uint64_t{static_cast<uint32_t>(r.y)} + r.height > sh ||
-      uint64_t{c.count} + r.width > dw || uint64_t{c.first} + r.height > dh)
+      uint64_t{x} + r.width > dw || uint64_t{y} + r.height > dh)
     return VENUS_SUBMIT_FAILED;
   barrier();
   VkImageCopy region{};
   region.srcSubresource = {src->aspect(), source_level, source_layer, 1};
   region.srcOffset = {r.x, r.y, 0};
   region.dstSubresource = {dst->aspect(), level, layer, 1};
-  region.dstOffset = {static_cast<int32_t>(c.count), static_cast<int32_t>(c.first), 0};
+  region.dstOffset = {static_cast<int32_t>(x), static_cast<int32_t>(y), 0};
   region.extent = {r.width, r.height, 1};
   vk_.CmdCopyImage(cb_, src->image(), VK_IMAGE_LAYOUT_GENERAL, dst->image(), VK_IMAGE_LAYOUT_GENERAL, 1, &region);
   barrier();
@@ -1469,28 +1796,27 @@ bool Replay::copy_image(const RecordedCommand& c) {
 // ---- stream output -------------------------------------------------------------------------------------------------------------------------------
 // VirglDevice's rules: an append starts where the buffer's last stream output ended, which is not known for a buffer that is a target earlier in the same submit
 // (refused) or whose end is not known (refused); a slot bound again with the same buffer and an append goes on.
-bool Replay::bind_stream_output(const RecordedCommand& c) {
-  if (c.unit >= kMaxStreamOutputBuffers) return VENUS_SUBMIT_FAILED;
+bool VenusCommands::bind_stream_output_now(uint32_t unit, VenusBuffer* b, uint64_t offset, uint64_t end) {
+  if (unit >= kMaxStreamOutputBuffers) return VENUS_SUBMIT_FAILED;
   end_stream_output();
-  Target& t = so_[c.unit];
-  VenusBuffer* b = static_cast<VenusBuffer*>(c.buffer);
+  Target& t = so_[unit];
   if (!b) {
     t = Target();
     return true;
   }
   if (!d_.context().caps().transform_feedback) return VENUS_SUBMIT_FAILED;
-  if (c.offset == kStreamOutputAppend && t.buffer == b && t.end == c.end) return true;   // (it goes on)
-  uint64_t start = c.offset;
-  if (c.offset == kStreamOutputAppend) {
+  if (offset == kStreamOutputAppend && t.buffer == b && t.end == end) return true;   // (it goes on)
+  uint64_t start = offset;
+  if (offset == kStreamOutputAppend) {
     for (uint32_t i = 0; i < fill_count_; ++i)
       if (fills_[i].buffer == b) return VENUS_SUBMIT_FAILED;
     start = b->stream_output_filled();
     if (start == kStreamOutputAppend) return VENUS_SUBMIT_FAILED;
   }
-  const uint64_t limit = c.end < b->size() ? c.end : b->size();
+  const uint64_t limit = end < b->size() ? end : b->size();
   uint32_t slot = 0;
   if (start > b->size() || start > 0xFFFFFFFFu || fill_count_ >= kMaxFills || !new_slot(&slot)) return VENUS_SUBMIT_FAILED;
-  VenusMemory* counters = d_.stream_output_counters();
+  VenusMemory* counters = d_.stream_output_counters(*slot_);
   if (!counters) return VENUS_SUBMIT_FAILED;
   ArrayView<uint32_t> words;
   if (!ByteView(counters->map, counters->size).try_cast<uint32_t>(&words)) return VENUS_SUBMIT_FAILED;
@@ -1498,7 +1824,7 @@ bool Replay::bind_stream_output(const RecordedCommand& c) {
   t.buffer = b;
   t.counter = slot;
   t.fill = fill_count_;
-  t.end = c.end;
+  t.end = end;
   fills_[fill_count_++] = {b, slot, limit};
   return true;
 }
@@ -1513,9 +1839,9 @@ uint32_t output_vertices(const VenusPipeline& p) {
 }
 }  // namespace
 
-bool Replay::begin_stream_output(VenusPipeline& p) {
+bool VenusCommands::begin_stream_output(VenusPipeline& p) {
   if (!rendering_) return VENUS_SUBMIT_FAILED;
-  VenusMemory* counters = d_.stream_output_counters();
+  VenusMemory* counters = d_.stream_output_counters(*slot_);
   if (!counters) return VENUS_SUBMIT_FAILED;
   VkBuffer buffers[kMaxStreamOutputBuffers], counter_buffers[kMaxStreamOutputBuffers];
   VkDeviceSize offsets[kMaxStreamOutputBuffers], sizes[kMaxStreamOutputBuffers], counter_offsets[kMaxStreamOutputBuffers];
@@ -1551,7 +1877,7 @@ bool Replay::begin_stream_output(VenusPipeline& p) {
   return true;
 }
 
-void Replay::end_stream_output() {
+void VenusCommands::end_stream_output() {
   if (!so_active_) return;
   vk_.CmdEndTransformFeedbackEXT(cb_, 0, so_used_, so_counter_buffers_, so_counter_offsets_);   // (... into new ones)
   so_active_ = false;
@@ -1559,8 +1885,8 @@ void Replay::end_stream_output() {
 
 // After the fence: where each buffer's last binding got to, Direct3D's way - after the last whole primitive written, which on a host that moved the counter to the
 // binding's end when a primitive did not fit is the draw's start and the primitives that fitted there (the host writes them in order until one does not).
-void Replay::stream_output_results() {
-  VenusMemory* counters = fill_count_ ? d_.stream_output_counters() : nullptr;
+void VenusCommands::stream_output_results() {
+  VenusMemory* counters = fill_count_ ? d_.stream_output_counters(*slot_) : nullptr;
   if (!counters) return;
   ArrayView<uint32_t> words;
   if (!ByteView(counters->map, counters->size).try_cast<uint32_t>(&words)) return;
@@ -1586,20 +1912,16 @@ void Replay::stream_output_results() {
 }
 
 // ---- gap pass 5: sample positions, coarse shading ------------------------------------------------------------------------------------------------------
-// The positions (kFeature2SamplePositions): `count` samples of `first` pixels (1, or 4 for a 2 x 2 quad), as x, y bytes in the recorder's constants.
-bool Replay::set_sample_positions(const RecordedCommand& c, ConstByteView all_constants) {
+// The positions (kFeature2SamplePositions): `samples` samples of `pixels` pixels (1, or 4 for a 2 x 2 quad; 0: the standard ones again).
+bool VenusCommands::set_sample_positions_now(uint32_t samples, uint32_t pixels, ArrayView<const SamplePosition> positions) {
   if (!(features2_ & kFeature2SamplePositions)) return VENUS_SUBMIT_FAILED;
-  const uint32_t samples = c.count, pixels = c.first;
   if (pixels == 0) {
     positions_samples_ = positions_pixels_ = 0;
     return true;
   }
   if ((pixels != 1 && pixels != 4) || (samples != 1 && samples != 2 && samples != 4 && samples != 8 && samples != 16) || uint64_t{samples} * pixels > kMaxSamplePositions) return VENUS_SUBMIT_FAILED;
-  ConstByteView bytes;
-  if (c.constants_size != samples * pixels * 2 || !all_constants.try_subview(c.constants_offset, c.constants_size, &bytes)) return VENUS_SUBMIT_FAILED;
   for (uint32_t i = 0; i < samples * pixels; ++i) {
-    positions_[i].x = static_cast<int8_t>(bytes[uint64_t{i} * 2]);
-    positions_[i].y = static_cast<int8_t>(bytes[uint64_t{i} * 2 + 1]);
+    positions_[i] = positions[i];   // (the caller has that many: set_sample_positions)
     if (positions_[i].x < -8 || positions_[i].x > 7 || positions_[i].y < -8 || positions_[i].y > 7) return VENUS_SUBMIT_FAILED;
   }
   positions_samples_ = samples, positions_pixels_ = pixels;
@@ -1608,13 +1930,13 @@ bool Replay::set_sample_positions(const RecordedCommand& c, ConstByteView all_co
 
 // Whether the draws of the pass take the positions set: those of the pass's sample count, for a pipeline that multisamples (one that does not puts every sample at
 // the pixel's centre) or a pass of one sample.
-bool Replay::custom_locations() const {
-  if (!positions_pixels_ || !in_pass_ || !pipeline_ || target_count_ == 0) return VENUS_SUBMIT_FAILED;
+bool VenusCommands::custom_locations() const {
+  if (!positions_pixels_ || !in_pass_ || !pipeline_ || target_count_ == 0) return false;
   const uint32_t samples = targets_[0]->desc().samples;
   return positions_samples_ == samples && (samples == 1 || pipeline_->desc().multisample);
 }
 
-void Replay::set_sample_locations() {
+void VenusCommands::set_sample_locations() {
   // (Direct3D's sixteenths of a pixel from its centre, -8 .. 7, +y down, are Vulkan's 0 .. 15/16 from its top left corner; a quad's patterns are a 2 x 2 grid in
   // Direct3D's order - upper left, upper right, lower left, lower right -, which is Vulkan's: pixel (x, y) of the grid at (x + y * 2) * samples)
   VkSampleLocationEXT at[kMaxSamplePositions];
@@ -1631,7 +1953,7 @@ void Replay::set_sample_locations() {
 // Coarse shading (kFeature2ShadingRate): Direct3D's rate is Vulkan's fragment size in the same log2 axes ((x << 2) | y), and its combiners are Vulkan's in the
 // same places (PASSTHROUGH keeps, OVERRIDE replaces, MIN, MAX; SUM adds the axes' logarithms, which is MUL of the sizes). Set before every draw: the state is
 // dynamic in every pipeline of the device.
-void Replay::set_fragment_shading_rate() {
+void VenusCommands::set_fragment_shading_rate() {
   if (!(features2_ & kFeature2ShadingRate)) return;
   auto op = [](ShadingRateCombiner c) {
     switch (c) {
@@ -1653,7 +1975,7 @@ void Replay::set_fragment_shading_rate() {
 }
 
 // The shading-rate image of the draws that follow (an R8_UINT image of one level, one sample; nullptr: none). Inside a pass the rendering ends and resumes with it.
-bool Replay::set_shading_rate_image(VenusImage* image) {
+bool VenusCommands::set_shading_rate_image_now(VenusImage* image) {
   if (!(features2_ & kFeature2ShadingRate)) return VENUS_SUBMIT_FAILED;
   if (image && (image->format() != Format::R8Uint || image->mip_levels() != 1 || image->desc().samples != 1 || image->desc().kind != TextureKind::Texture2D)) return VENUS_SUBMIT_FAILED;
   if (image == rate_image_) return true;
@@ -1669,10 +1991,10 @@ bool Replay::set_shading_rate_image(VenusImage* image) {
 
 // Before a rendering: the shading-rate image's tiles (kShadingRateTileSize pixels) into the attachment's texels (the host's texel size, a divisor of the tile):
 // each tile is (16 / texel)^2 texels of its rate, and everything past the image is 1x1 (0). False when it cannot be made.
-bool Replay::prepare_rate_attachment() {
+bool VenusCommands::prepare_rate_attachment() {
   rate_attached_ = false;
   if (!rate_image_) return true;
-  const VenusDevice::RateAttachment* a = d_.rate_attachment(cb_);
+  const VenusDevice::RateAttachment* a = d_.rate_attachment();
   if (!a) return VENUS_SUBMIT_FAILED;
   const uint32_t texel = d_.context().caps().shading_rate_texel, scale = kShadingRateTileSize / texel;
   barrier();
@@ -1694,240 +2016,99 @@ bool Replay::prepare_rate_attachment() {
 }
 
 // The buffers the commands use are this submit's until it is through: their memory waits for it (VenusBuffer::map), and no longer for a submit that does not
-// use them. (All of them at each start of a command buffer: a submit split midway has a new number for the rest.)
-void Replay::mark_buffers() {
-  const uint64_t serial = d_.recording_serial();
-  for (const RecordedCommand& c : rec_.commands())
-    if (c.buffer) static_cast<VenusBuffer*>(c.buffer)->used_by(serial);
+// use them. (All of them at each submit of the recording: one that ran what it had midway has a new number for the rest.)
+void VenusCommands::mark_buffers(uint64_t serial) {
+  for (VenusBuffer* b : buffers_.view()) b->used_by(serial);
 }
 
-bool Replay::run() {
-  cb_ = d_.begin_main();
-  if (!cb_) return VENUS_SUBMIT_FAILED;
-  d_.copy_staged(cb_, d_.staged_before(), d_.recording_serial());   // (buffer writes that did not wait for the submits before this one: VenusDevice::stage_write)
-  mark_buffers();
-  // (the pools this submit may use, reset before anything is counted)
-  for (const RecordedCommand& c : rec_.commands())
-    if (c.type == RecordedCommand::Type::BeginQuery || c.type == RecordedCommand::Type::EndQuery) {
-      for (uint32_t k = 0; k < VenusDevice::kPoolKinds; ++k)
-        if (VkQueryPool pool = d_.query_pool(static_cast<VenusDevice::QueryPoolKind>(k)))
-          vk_.CmdResetQueryPool(cb_, pool, 0, k == VenusDevice::kPoolTimestamps ? VenusDevice::kTimestamps : VenusDevice::kQuerySegments);
-      break;
-    }
-  const ConstByteView all_constants = rec_.constants();
-  bool ok = true;
-  for (const RecordedCommand& c : rec_.commands()) {
-    switch (c.type) {
-      case RecordedCommand::Type::BeginRenderPass: ok = begin_pass(c.pass); break;
-      case RecordedCommand::Type::EndRenderPass:
-        if (!in_pass_) ok = VENUS_SUBMIT_FAILED;
-        else end_pass();
-        break;
-      case RecordedCommand::Type::BindPipeline: {
-        VenusPipeline* p = const_cast<VenusPipeline*>(static_cast<const VenusPipeline*>(c.pipeline));   // (the recorder keeps pipelines const; their variant caches are the device's)
-        if (!p || p->compute()) ok = VENUS_SUBMIT_FAILED;
-        else pipeline_ = p, bound_pipeline_ = nullptr, constants_dirty_ = true;
-        break;
-      }
-      case RecordedCommand::Type::BindComputePipeline: {
-        VenusPipeline* p = const_cast<VenusPipeline*>(static_cast<const VenusPipeline*>(c.pipeline));
-        if (!p || !p->compute() || in_pass_) ok = VENUS_SUBMIT_FAILED;
-        else compute_ = p, constants_dirty_ = true;
-        break;
-      }
-      case RecordedCommand::Type::BindVertexBuffer:
-        if (c.unit >= kMaxVertexBuffers) ok = VENUS_SUBMIT_FAILED;
-        else vertex_[c.unit] = {static_cast<VenusBuffer*>(c.buffer), c.offset};
-        break;
-      case RecordedCommand::Type::BindIndexBuffer:
-        index_ = static_cast<VenusBuffer*>(c.buffer), index_type_ = c.index_type, index_offset_ = c.offset;
-        break;
-      case RecordedCommand::Type::PushConstants:
-        if (!all_constants.try_subview(c.constants_offset, c.constants_size, &constants_)) ok = VENUS_SUBMIT_FAILED;
-        constants_dirty_ = true;
-        break;
-      case RecordedCommand::Type::BindTexture: {
-        VenusImage* image = static_cast<VenusImage*>(c.image);
-        if (c.unit >= kMaxTextureUnits || !image || !(image->desc().usage & kImageSampled)) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        BoundTexture& t = textures_[c.unit];
-        t.image = image, t.sampler = c.sampler, t.has_view = c.has_view, t.view = c.texture_view;
-        if (c.has_view) {
-          // (the counts made whole, as texture_view_fits wants them)
-          TextureView v = c.texture_view;
-          if (v.level_count == 0) v.level_count = image->mip_levels() > v.base_level ? image->mip_levels() - v.base_level : 0;
-          if (v.layer_count == 0) v.layer_count = image->layer_count() > v.first_layer ? image->layer_count() - v.first_layer : 0;
-          if (!texture_view_fits(image->desc().kind, image->desc().layers, image->mip_levels(), v)) ok = VENUS_SUBMIT_FAILED;
-          t.view = v;
-        }
-        constants_dirty_ = true;   // (the comparison rows follow the samplers)
-        break;
-      }
-      case RecordedCommand::Type::SetViewport:
-        viewports_[0] = c.viewport, viewport_count_ = 1;
-        break;
-      case RecordedCommand::Type::SetViewportAt:
-        if (c.count > 1 && !d_.context().caps().multi_viewport) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        viewports_[c.unit] = c.viewport, viewport_count_ = c.count;
-        break;
-      case RecordedCommand::Type::SetScissor:
-        if (!in_pass_) ok = VENUS_SUBMIT_FAILED;
-        else scissors_[0] = c.scissor, scissor_count_ = 1;
-        break;
-      case RecordedCommand::Type::SetScissorAt:
-        if (!in_pass_ || (c.count > 1 && !d_.context().caps().multi_viewport)) ok = VENUS_SUBMIT_FAILED;
-        else scissors_[c.unit] = c.scissor, scissor_count_ = c.count;
-        break;
-      case RecordedCommand::Type::Draw: ok = draw(c, false); break;
-      case RecordedCommand::Type::DrawIndexed: ok = draw(c, true); break;
-      case RecordedCommand::Type::SetTopology: topology_ = c.topology; break;
-      case RecordedCommand::Type::SetPatchPoints:
-        if (c.count == 0 || c.count > kMaxPatchControlPoints) ok = VENUS_SUBMIT_FAILED;
-        else patch_points_ = c.count;
-        break;
-      case RecordedCommand::Type::BindStorageBuffer:
-        if (c.unit >= kMaxStorageBuffers || !c.buffer) ok = VENUS_SUBMIT_FAILED;
-        else storage_[c.unit] = {static_cast<VenusBuffer*>(c.buffer), c.offset, c.count};
-        break;
-      case RecordedCommand::Type::BindStorageImage: {
-        if (c.unit >= kMaxStorageImages) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        VenusImage* image = static_cast<VenusImage*>(c.image);
-        if (image) {
-          const StorageImageView& v = c.storage_view;
-          if (!(image->desc().usage & kImageStorage) || v.level >= image->mip_levels() || v.layer_count == 0 || v.first_layer >= image->level_layers(v.level) ||
-              v.layer_count > image->level_layers(v.level) - v.first_layer || !storage_view_compatible(image->format(), v.format)) {
-            ok = VENUS_SUBMIT_FAILED;
-            break;
-          }
-        }
-        images_[c.unit] = {image, c.storage_view};
-        texels_[c.unit] = BoundTexel();   // (the u# slot holds an image or a typed buffer view, not both)
-        break;
-      }
-      case RecordedCommand::Type::BindStorageTexelBuffer: {
-        if (c.unit >= kMaxImageSlots) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        VenusBuffer* b = static_cast<VenusBuffer*>(c.buffer);
-        if (b) {
-          const TexelBufferView& v = c.texel_view;
-          const uint32_t bytes = texel_bytes(v.format);
-          if (!texel_format_valid(v.format) || texel_vk_format(v.format) == VK_FORMAT_UNDEFINED || v.elements == 0 || bytes == 0 || v.offset % bytes != 0 ||
-              v.offset > b->size() || uint64_t{v.elements} * bytes > b->size() - v.offset) {
-            ok = VENUS_SUBMIT_FAILED;
-            break;
-          }
-        }
-        texels_[c.unit] = {b, c.texel_view};
-        if (c.unit < kMaxStorageImages) images_[c.unit] = BoundImage();
-        break;
-      }
-      case RecordedCommand::Type::Dispatch: ok = dispatch(c); break;
-      case RecordedCommand::Type::BeginQuery: ok = begin_query(c); break;
-      case RecordedCommand::Type::EndQuery: ok = end_query(c); break;
-      case RecordedCommand::Type::BindStreamOutput: ok = bind_stream_output(c); break;
-      case RecordedCommand::Type::Resolve: ok = resolve(c); break;
-      case RecordedCommand::Type::SetDepthBounds:
-        if (!d_.context().caps().depth_bounds) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        depth_bounds_ = c.count != 0, depth_min_ = c.viewport.min_depth, depth_max_ = c.viewport.max_depth;
-        depth_bounds_dirty_ = true;
-        break;
-      case RecordedCommand::Type::CopySamples: ok = copy_samples(c); break;
-      case RecordedCommand::Type::CopyImage: ok = copy_image(c); break;
-      // (each only where the device offers its feature: the kernel sends none otherwise, and a stray one fails the submit)
-      case RecordedCommand::Type::SetSamplePositions: ok = set_sample_positions(c, all_constants); break;
-      case RecordedCommand::Type::SetViewInstance:
-        if (!(features2_ & kFeature2ViewInstancing)) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        view_id_ = c.count, view_viewport_ = c.first, view_layer_ = c.unit;
-        constants_dirty_ = true;
-        break;
-      case RecordedCommand::Type::SetShadingRate:
-        if (!(features2_ & kFeature2ShadingRate) || (c.first & 0xFF) > static_cast<uint32_t>(ShadingRateCombiner::Sum) ||
-            (c.first >> 8 & 0xFF) > static_cast<uint32_t>(ShadingRateCombiner::Sum)) {
-          ok = VENUS_SUBMIT_FAILED;
-          break;
-        }
-        rate_ = c.count;
-        rate_primitive_ = static_cast<ShadingRateCombiner>(c.first & 0xFF), rate_image_combiner_ = static_cast<ShadingRateCombiner>(c.first >> 8 & 0xFF);
-        break;
-      case RecordedCommand::Type::SetShadingRateImage: ok = set_shading_rate_image(static_cast<VenusImage*>(c.image)); break;
-    }
-    if (!ok) break;
+// The recording's end: its command buffer goes to the queue. Left running when nothing has to be read back from it at once (no stream output's end, no
+// disjoint clock) - its queries are counted when it has been waited for, and what it made for itself goes then; a caller that waits for it does so in
+// VenusDevice::submit_finish, with nobody kept out of the device. Otherwise waited for here.
+bool VenusCommands::submit_recording() {
+  awaited_serial_ = 0;
+  if (consumed_) [[unlikely]] {   // (submitted already: there is nothing recorded to run)
+    __atomic_store_n(&g_submit_failure_line, static_cast<uint32_t>(__LINE__), __ATOMIC_RELAXED);
+    return false;
   }
+  (void)live();   // (a recording without commands is a submit all the same: the staged writes go in, and it is waited for like any other)
+  consumed_ = true;
+  if (!slot_) [[unlikely]] {
+    __atomic_store_n(&g_submit_failure_line, failure_, __ATOMIC_RELAXED);
+    return false;
+  }
+  bool ok = failure_ == 0;
   if (ok && in_pass_) ok = VENUS_SUBMIT_FAILED;   // (a pass left open)
-  for (const UserQuery& q : queries_)
-    if (q.begun && !q.ended) ok = VENUS_SUBMIT_FAILED;   // (a query left open fails the submit, as on virgl)
-  end_stream_output();
-  segments_close();
-  if (rendering_) vk_.CmdEndRendering(cb_);
-  rendering_ = false;
-  // (left running when the caller allows it - ICommandBuffer::defer_completion - and nothing has to be read back from it at once: no stream output's end, no
-  // disjoint clock; its queries are counted when it has been waited for, and what it made for itself goes then)
   bool disjoint = false;
-  for (const UserQuery& q : queries_) disjoint = disjoint || (q.begun && q.kind == QueryKind::TimestampDisjoint);
-  if (ok) copy_query_results();
-  // (a recording whose caller waits for it is left running too when the replay thread has it: the caller waits for the submit - submit_finish - and the
-  // thread goes on with the recordings behind it, which waited for the desktop's every frame otherwise)
-  const bool leave_running = ok && (rec_.completion_deferred() || d_.on_replay_thread()) && fill_count_ == 0 && !disjoint && defer_counts();
-  const uint64_t serial = d_.recording_serial();
-  const bool done = d_.finish_main(cb_, leave_running);
-  if (leave_running && done) {
-    left_serial_ = serial;
-    retire();
-    return true;
+  const uint64_t interrupted = d_.clock_interrupted() ? 1 : 0;
+  for (UserQuery& q : queries_) {
+    if (q.begun && !q.ended) ok = VENUS_SUBMIT_FAILED;   // (a query left open fails the submit, as on virgl)
+    if (q.begun && q.kind == QueryKind::TimestampDisjoint) {
+      // (whether the clock was interrupted up to this submit, which then clears it: read here, not when the query was recorded, so that an interruption
+      // between the two is reported once and not lost)
+      q.synthetic = interrupted;
+      disjoint = true;
+    }
+  }
+  bool done = false;
+  if (begun_) {
+    end_stream_output();
+    segments_close();
+    if (rendering_) vk_.CmdEndRendering(cb_);
+    rendering_ = false;
+    if (ok) copy_query_results();
+    // (a caller that waits needs threads to wait without the queue: before there are any, the submit is waited for here)
+    const bool leave_running = ok && (defer_completion_ || kernel::running()) && fill_count_ == 0 && !disjoint && retire() && defer_counts();
+    client_ = gpusched::caller().client;
+    const uint64_t serial = d_.lock_submit();
+    mark_buffers(serial);
+    begun_ = false;
+    done = d_.finish_slot(*slot_, reset_from_, used_, leave_running);
+    if (leave_running && done) {
+      if (!defer_completion_) awaited_serial_ = serial;
+      slot_ = nullptr, cb_ = nullptr;   // (the device's now: settled when somebody waits for the submit)
+      return true;
+    }
   }
   release();
-  if (!(ok && done)) return VENUS_SUBMIT_FAILED;
-  stream_output_results();
-  for (const UserQuery& q : queries_)
-    if (q.begun && q.kind == QueryKind::TimestampDisjoint) d_.clear_clock_interrupted();
-  return read_queries();
+  bool result = ok && done;
+  if (result) {
+    stream_output_results();
+    if (disjoint) d_.clear_clock_interrupted();
+    result = read_queries();
+  }
+  d_.release_slot(*slot_);
+  slot_ = nullptr, cb_ = nullptr;
+  if (!result) __atomic_store_n(&g_submit_failure_line, failure_, __ATOMIC_RELAXED);   // (0: the host refused the submit itself)
+  return result;
 }
 
-}  // namespace
-
-// The submit's command buffer, begun (the queue's lock held until finish_main): the slot of the last submit when that is through, else a free slot, else
-// the slot of the oldest pending submit once that is through - which the kernel mostly knows without asking (VenusDevice::completed).
-VkCommandBuffer VenusDevice::begin_main() {
+// ---- the queue ------------------------------------------------------------------------------------------------------------------------------------------------
+uint64_t VenusDevice::lock_submit() {
   queue_lock_.lock();
-  if (slots_[slot_].pending) {
-    // (a free slot, else the oldest pending submit's, which the host has had the recording of the ones after it for)
-    uint32_t take = kSubmitSlots;
-    for (uint32_t i = 0; i < kSubmitSlots && take == kSubmitSlots; ++i)
-      if (!slots_[i].pending) take = i;
-    if (take == kSubmitSlots) {
-      take = 0;
-      for (uint32_t i = 1; i < kSubmitSlots; ++i)
-        if (slots_[i].serial < slots_[take].serial) take = i;
-      settle_slot_locked(take);
-    }
-    slot_ = take;
-  }
-  const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
-  if (vk().BeginCommandBuffer(slots_[slot_].cb, &bi) != VK_SUCCESS) {
-    unlock_queue();
-    return nullptr;
-  }
-  return slots_[slot_].cb;
+  return submit_serial_ + 1;
 }
 
-bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
-  Slot& slot = slots_[slot_];
+bool VenusDevice::finish_slot(VenusSlot& slot, const uint32_t (&reset_from)[kPoolKinds], const uint32_t (&reset_to)[kPoolKinds], bool leave_running) {
+  const uint64_t serial = submit_serial_ + 1;
+  VkCommandBuffer buffers[2] = {};
+  uint32_t count = 0;
+  bool ok = true;
+  // (what runs ahead of the recording's commands: the query pools it counts in reset - which cannot be done inside a rendering, where its first query may
+  // begin -, and the buffer and image writes that did not wait for the submits before this one copied in: stage_write)
+  bool resets = false;
+  for (uint32_t k = 0; k < kPoolKinds; ++k) resets = resets || (reset_to[k] > reset_from[k] && slot.pools[k]);
+  if (resets || staged_pending()) {
+    const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+    ok = vk().BeginCommandBuffer(slot.ahead, &bi) == VK_SUCCESS;
+    slot.ahead_used = true;
+    if (ok) {
+      for (uint32_t k = 0; k < kPoolKinds; ++k)
+        if (reset_to[k] > reset_from[k] && slot.pools[k]) vk().CmdResetQueryPool(slot.ahead, slot.pools[k], reset_from[k], reset_to[k] - reset_from[k]);
+      copy_staged(slot.ahead, serial);
+      ok = vk().EndCommandBuffer(slot.ahead) == VK_SUCCESS;
+    }
+    buffers[count++] = slot.ahead;
+  }
   VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
   mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
   mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
@@ -1935,140 +2116,97 @@ bool VenusDevice::finish_main(VkCommandBuffer cb, bool leave_running) {
   VkDependencyInfo di = vk_struct<VkDependencyInfo>(VK_STRUCTURE_TYPE_DEPENDENCY_INFO);
   di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
   // (the submit's last command writes its number where the kernel reads it without asking: VenusDevice::executed)
-  vk().CmdFillBuffer(cb, feedback_.buffer, 0, 4, static_cast<uint32_t>(submit_serial_ + 1));
-  vk().CmdPipelineBarrier2(cb, &di);
-  bool ok = vk().EndCommandBuffer(cb) == VK_SUCCESS;
-  ++submit_serial_;   // (its number, submitted or not: what the replay marked its buffers with)
+  vk().CmdFillBuffer(slot.cb, feedback_.buffer, 0, 4, static_cast<uint32_t>(serial));
+  vk().CmdPipelineBarrier2(slot.cb, &di);
+  ok = vk().EndCommandBuffer(slot.cb) == VK_SUCCESS && ok;
+  buffers[count++] = slot.cb;
+  ++submit_serial_;   // (its number, submitted or not: what the recording marked its buffers with)
   if (ok) {
     VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
-    si.commandBufferCount = 1, si.pCommandBuffers = &cb;
+    si.commandBufferCount = count, si.pCommandBuffers = buffers;
     ok = vk().QueueSubmit(ctx_.queue(), 1, &si, slot.fence) == VK_SUCCESS;
     if (ok) last_submitted_ = submit_serial_;
     if (ok && leave_running) {
-      // (the GPU goes on with it while the caller records the next, and the one after that waits for it - begin_main -, as do the memory of the buffers it
-      // uses, image transfers, the destroys and a count asked of its command buffer; it is reset then)
-      slot.pending = true;
+      // (the GPU goes on with it while its caller records the next; the recording after kSubmitSlots of them waits for it - acquire_slot -, as do the memory
+      // of the buffers it uses, image transfers, the destroys and a count asked of its command buffer; it is reset then)
+      slot.state = VenusSlot::State::Pending;
       slot.serial = submit_serial_;
       slot.client = gpusched::caller().client;
-      unlock_queue();
+      queue_lock_.unlock();
       return true;
     }
     ok = ok && wait_fence(slot.fence);
   }
   // (the ones before it are through too when its fence is signalled; else each is waited for)
-  for (;;) {
-    uint32_t oldest = kSubmitSlots;
-    for (uint32_t i = 0; i < kSubmitSlots; ++i)
-      if (slots_[i].pending && (oldest == kSubmitSlots || slots_[i].serial < slots_[oldest].serial)) oldest = i;
-    if (oldest == kSubmitSlots) break;
-    settle_slot_locked(oldest, ok);
-  }
-  if (leave_running) finish_readback_locked(slot_, false);   // (not submitted: no counts)
-  vk().ResetCommandBuffer(cb, 0);
+  while (VenusSlot* oldest = oldest_pending_locked()) settle_slot_locked(*oldest, ok);
+  if (leave_running) finish_readback_locked(slot, false);   // (not submitted: no counts)
+  slot_done_locked(slot);
   __atomic_store_n(&done_serial_, submit_serial_, __ATOMIC_RELEASE);
-  unlock_queue();
+  queue_lock_.unlock();
   return ok;
 }
 
 bool VenusDevice::submit(ICommandBuffer* commands) { return submit_start(commands) && submit_finish(commands); }
 
+bool VenusDevice::submit_start(ICommandBuffer* commands) {
+  if (!commands) [[unlikely]] return false;
+  return static_cast<VenusCommands*>(commands)->submit_recording();
+}
+
+// (the submit was left running for a caller that waits for it: waited for here, with nothing of the device held)
 bool VenusDevice::submit_finish(ICommandBuffer* commands) {
   VenusCommands* c = static_cast<VenusCommands*>(commands);
-  const uint64_t number = c->awaited_number();
-  if (!number) return true;   // (run by submit_start itself, or left running)
-  c->set_awaited_number(0);
-  wait_replay(number);
-  // (left running by the replay thread: waited for here, with nothing of the device held)
-  const uint64_t serial = c->awaited_serial();
-  if (serial) {
-    c->set_awaited_serial(0);
-    if (!wait_submit_ran(serial, c->client())) [[unlikely]] {
-      __atomic_store_n(&g_submit_failure_line, __LINE__, __ATOMIC_RELAXED);
-      return false;
-    }
-    if (c->results_pending()) settle_submit(serial);   // (its counts: in the command buffer when submit() returns)
-  }
-  const uint32_t failure = c->awaited_failure();
-  if (failure) [[unlikely]] {
-    c->set_awaited_failure(0);
-    __atomic_store_n(&g_submit_failure_line, failure - 1, __ATOMIC_RELAXED);
+  const uint64_t serial = c->take_awaited_serial();
+  if (!serial) return true;   // (waited for by submit_start itself, or not waited for at all)
+  if (!wait_submit_ran(serial, c->client())) [[unlikely]] {
+    __atomic_store_n(&g_submit_failure_line, static_cast<uint32_t>(__LINE__), __ATOMIC_RELAXED);
     return false;
   }
+  if (c->results_pending()) settle_submit(serial);   // (its counts: in the command buffer when submit() returns)
   return true;
 }
 
-bool VenusDevice::submit_start(ICommandBuffer* commands) {
-  if (!commands) [[unlikely]] return false;
-  VenusCommands* c = static_cast<VenusCommands*>(commands);
-  c->set_awaited_number(0);
-  c->set_awaited_serial(0);
-  c->set_awaited_failure(0);
-  // (a recording whose caller lets the submit go on without it is replayed by the replay thread: DeferredSubmits.hpp, and VenusDevice.hpp on what waits for
-  // it. The thread is started with the first of them, where the system has threads.)
-  // (not one that writes stream output: where its buffers' writes ended is kept in the buffers - IBuffer::stream_output_filled -, which the caller reads as soon
-  // as submit() has returned and the next recording's appending binds start from)
-  // (one whose caller waits for it goes to the thread as well: submit_finish waits for it)
-  const bool awaited = !c->completion_deferred();
-  bool hand_over = !replays_.on_thread();
-  if (hand_over)
-    for (const RecordedCommand& command : c->commands())
-      if (command.type == RecordedCommand::Type::BindStreamOutput) {
-        hand_over = false;
-        break;
-      }
-  if (hand_over &&
-      replays_.start([](void* device, void* piece) { static_cast<VenusDevice*>(device)->replay_one(static_cast<VenusCommands*>(piece)); }, this, "venus-replay")) {
-    c->set_client(gpusched::caller().client);
-    const uint64_t pushed = replays_.push(c, [](void* device, void* piece, uint64_t number) {
-      VenusDevice& d = *static_cast<VenusDevice*>(device);
-      VenusCommands* held = static_cast<VenusCommands*>(piece);
-      // (the buffers it uses: the CPU's view of one waits for this number - VenusBuffer::map - until the replay has given it the submit's)
-      for (const RecordedCommand& command : held->commands())
-        if (command.buffer) static_cast<VenusBuffer*>(command.buffer)->replayed_by(number);
-      d.spare_lock_.lock();
-      held->set_replay_number(number);
-      d.spare_lock_.unlock();
-    }, this);
-    if (awaited) c->set_awaited_number(pushed);
-    return true;
+// ---- command buffers ------------------------------------------------------------------------------------------------------------------------------------------
+ICommandBuffer* VenusDevice::create_command_buffer() {
+  VenusCommands* spare = nullptr;
+  spare_lock_.lock();
+  if (spare_commands_.count()) {
+    spare = spare_commands_[spare_commands_.count() - 1];
+    (void)spare_commands_.remove_at(spare_commands_.count() - 1);
   }
-  wait_replays();   // (in the order of the submit() calls)
-  __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
-  staged_before_ = ~uint64_t{0};   // (every buffer write made so far)
-  Replay replay(*this, *c);
-  return replay.run();
+  spare_lock_.unlock();
+  if (spare) return spare;   // (as a new one is: destroy_command_buffer left it so)
+  void* memory = allocator_.allocate_aligned(sizeof(VenusCommands), alignof(VenusCommands));
+  if (!memory) [[unlikely]] return nullptr;
+  return new (memory) VenusCommands(*this, allocator_);
 }
 
-// On the replay thread: one recording replayed and submitted, for the client whose it is.
-void VenusDevice::replay_one(VenusCommands* c) {
-  bool ok = false;
-  {
-    gpusched::ActingFor client(c->client());
-    __atomic_store_n(&g_submit_failure_line, 0, __ATOMIC_RELAXED);
-    staged_before_ = c->replay_number();   // (the writes made before it was handed over; its number is still set: cleared below)
-    Replay replay(*this, *c);
-    ok = replay.run();
-    if (ok && !c->completion_deferred()) c->set_awaited_serial(replay.left_running_serial());
-  }
-  if (!ok && !c->completion_deferred()) [[unlikely]] {
-    c->set_awaited_failure(__atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1);   // (its caller waits for it: submit_finish says so)
-  } else if (!ok) [[unlikely]] {
-    // (submit() said yes long ago: the caller hears of it when it next asks - take_deferred_submit_failure; the first failure's line is kept)
-    uint32_t none = 0;
-    (void)__atomic_compare_exchange_n(&replay_failure_line_, &none, __atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED) + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-  }
+void VenusDevice::destroy_command_buffer(ICommandBuffer* commands) {
+  if (!commands) return;
+  recycle_commands(static_cast<VenusCommands*>(commands));
+}
+
+// A command buffer nobody has any more becomes a new one for the next create_command_buffer, or goes.
+void VenusDevice::recycle_commands(VenusCommands* c) {
+  c->reset_recording();   // (nothing recorded, no results: waits for the counts of a submit left running, gives back the slot of a recording not submitted)
+  c->defer_completion(false);
   spare_lock_.lock();
-  c->set_replay_number(0);
-  const bool gone = c->orphaned() && !c->results_pending();   // (given back meanwhile, and no counts to come: nobody has it)
+  const bool kept = spare_commands_.count() < kSpareCommands && spare_commands_.push_back(c);
   spare_lock_.unlock();
-  if (gone) recycle_commands(c);
+  if (kept) return;
+  free_commands(c);
+}
+
+void VenusDevice::free_commands(VenusCommands* c) {
+  c->~VenusCommands();
+  allocator_.deallocate(c);
 }
 
 uint32_t VenusDevice::last_submit_failure() const { return __atomic_load_n(&g_submit_failure_line, __ATOMIC_RELAXED); }
 
 // ---- counts of a submit left running ----------------------------------------------------------------------------------------------------------------------
-VenusQueryReadback* VenusDevice::query_readback() {
-  VenusQueryReadback*& readback = slots_[slot_].readback;
+VenusQueryReadback* VenusDevice::query_readback(VenusSlot& slot) {
+  VenusQueryReadback*& readback = slot.readback;
   if (readback) return readback;
   void* memory = allocator_.allocate_aligned(sizeof(VenusQueryReadback), alignof(VenusQueryReadback));
   if (!memory) [[unlikely]] return nullptr;
@@ -2076,25 +2214,21 @@ VenusQueryReadback* VenusDevice::query_readback() {
   return readback;
 }
 
-void VenusDevice::finish_readback_locked(uint32_t slot, bool counted) {
-  VenusQueryReadback* readback = slots_[slot].readback;
+void VenusDevice::finish_readback_locked(VenusSlot& slot, bool counted) {
+  VenusQueryReadback* readback = slot.readback;
   if (!readback || !readback->commands) return;
   VenusCommands* c = readback->commands;
   readback->commands = nullptr;
   if (counted) (void)count_queries(*this, slot, readback->used, readback->queries, readback->segments, *c, readback->copied);
-  spare_lock_.lock();
-  c->set_results_pending(false);
-  const bool gone = c->orphaned() && !c->replay_number();   // (given back while its counts were still to come, and the replay thread is done with it)
-  spare_lock_.unlock();
-  if (gone) recycle_commands(c);
+  c->set_results_pending(false);   // (whoever asks for a count, or gives the command buffer back, waited for this: VenusCommands::await_results)
 }
 
 void VenusDevice::drop_query_readback() {
-  for (Slot& slot : slots_) {
-    if (!slot.readback) continue;
-    slot.readback->~VenusQueryReadback();
-    allocator_.deallocate(slot.readback);
-    slot.readback = nullptr;
+  for (UniquePointer<VenusSlot>& slot : slots_.view()) {
+    if (!slot->readback) continue;
+    slot->readback->~VenusQueryReadback();
+    allocator_.deallocate(slot->readback);
+    slot->readback = nullptr;
   }
 }
 
