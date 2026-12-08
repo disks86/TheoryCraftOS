@@ -172,7 +172,14 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
     AdditionalShadingRatesSupported FALSE: the host makes 2x4, 4x2 and 4x4 into 2x2, as Direct3D does then.
   Results after gap pass 5 (RADV RX 9070 XT): emulator `VENUS=1` and QEMU Venus d3d12test 6286/0 (with coarse shading), d3d11test 530/530, d3d9test 166/166; QEMU virgl unchanged
   (5821/0, 520, 166); VenusHostTest 122 Direct3D scenes the same (the coordinates-in-texels scene is no longer refused) and the shading-rate checks; TgsiSpirvTest 450/0.
-* **present()** copies the image into the virtio-gpu's 2D screen (`blit` + `present` of the display driver), one copy through guest memory per frame.
+* **present()** copies the image, on the GPU, into a buffer of host-visible memory. That memory is a blob resource of the virtio-gpu already (it is mapped), so
+  the scanouts are pointed at it (`SET_SCANOUT_BLOB`, B8G8R8X8, rows a width apart; each monitor of a layout at its rectangle) and a frame is one
+  `RESOURCE_FLUSH`: no pixel comes through the guest, which is what a swapchain gives DXVK and zink (`VirtioGpu::show_host_pixels`, the boot log says "the
+  screen shows the 3D device's memory"). The 2D screen takes the scanouts back when something draws on it (the console, a panic) or the buffer goes
+  (`forget_host_pixels`), and the next frame points them at the blob again. Where that cannot be - an image whose red and blue are turned around, an image
+  that is not the screen's size, a host that has no dma-buf of the memory (QEMU answers the command with an error: said once, and not tried again for that
+  buffer) - the frame is copied into the virtio-gpu's 2D screen as before (`blit` + `present` of the display driver), one copy through guest memory per frame.
+  It is one buffer, drawn into while it is shown: a host window that repaints in the middle of the copy shows part of the new frame early.
 * **Which device** (`RenderNode::build_venus`): with `TCOS_GPU_BACKEND=AUTO` (the default) the Venus device is used when it opens, draws the self-test picture and offers
   every feature and limit that a virgl device on the same host would (a virgl device is made for the comparison and given back) and the host has every extension the
   device needs to do those features as virgl does (`VenusDevice::parity_gaps`: robustness2 null descriptors, the last-vertex provoking mode, depth bias control's float

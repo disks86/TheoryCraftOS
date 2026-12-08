@@ -665,6 +665,7 @@ bool VirtioGpu::show_layout(uint32_t id) {
       command(as_bytes(off));
     }
   used_scanouts_ = shown;
+  shown_resource_ = id;   // (not a blob any more, if one was shown: show_host_pixels points the scanouts at it again)
   return true;
 }
 
@@ -679,6 +680,60 @@ bool VirtioGpu::show_resource(uint32_t id, uint32_t width, uint32_t height) {
   shown_resource_ = id;
   ResourceFlush flush{header(kCmdResourceFlush), {0, 0, width, height}, id, 0};
   return command(as_bytes(flush));
+}
+
+// A blob of the host's 3D memory holding the desktop as rows of B8G8R8X8 pixels is what the monitors show: no pixel goes through the guest. The first frame
+// of a blob points the scanouts at it (each monitor of the layout at its rectangle); the frames after only say that it changed. False when this screen cannot
+// (no blobs, another size than the screen's) or the host will not (a blob it has no dma-buf of): the caller copies the pixels instead, and is not asked again
+// for that blob.
+bool VirtioGpu::show_host_pixels(uint32_t resource, uint32_t w, uint32_t h, uint32_t stride_bytes) {
+  if (!ready_ || !has_blob() || !resource || resource == refused_blob_ || w != width() || h != height() || stride_bytes < w * 4) return false;
+  if (shown_resource_ != resource) {
+    auto show = [&](uint32_t scanout, const virtio_gpu::Rect& r) {
+      SetScanoutBlob blob{};
+      blob.header = header(kCmdSetScanoutBlob);
+      blob.rect = r;
+      blob.scanout_id = scanout, blob.resource_id = resource, blob.width = w, blob.height = h, blob.format = kFormatB8G8R8X8Unorm;
+      blob.strides[0] = stride_bytes;
+      return command(as_bytes(blob));
+    };
+    bool ok = true;
+    uint32_t shown = 0;
+    if (layout_count_ > 0) {
+      for (uint32_t i = 0; ok && i < layout_count_; ++i) {
+        const ScanoutPlacement& p = layout_[i];
+        ok = show(p.connector, {p.x, p.y, p.width, p.height});
+        if (ok) shown |= 1u << p.connector;
+      }
+    } else {
+      ok = show(0, {0, 0, w, h});
+      shown = ok ? 1u : 0u;
+    }
+    if (!ok) [[unlikely]] {
+      console::debug_puts("virtio-gpu: the host does not show 3D memory on the screen; frames are copied through the guest\n");
+      refused_blob_ = resource;
+      // (scanouts already moved show the 2D screen again)
+      if (shown && screen_resource_) show_resource(screen_resource_, width(), height());
+      return false;
+    }
+    for (uint32_t s = 0; s < IMonitorSource::kMaxConnectors; ++s)
+      if ((used_scanouts_ & ~shown) & (1u << s)) {
+        SetScanout off{header(kCmdSetScanout), {0, 0, 0, 0}, s, 0};
+        command(as_bytes(off));
+      }
+    used_scanouts_ = shown;
+    shown_resource_ = resource;
+    console::debug_puts("virtio-gpu: the screen shows the 3D device's memory (no copy through the guest)\n");
+  }
+  ResourceFlush flush{header(kCmdResourceFlush), {0, 0, w, h}, resource, 0};
+  return command(as_bytes(flush));
+}
+
+// The blob is about to go: the monitors show the 2D screen again (its last drawing) until the next frame.
+void VirtioGpu::forget_host_pixels(uint32_t resource) {
+  if (!resource) return;
+  if (refused_blob_ == resource) refused_blob_ = 0;
+  if (ready_ && shown_resource_ == resource && screen_resource_) show_resource(screen_resource_, width(), height());
 }
 
 uint32_t VirtioGpu::mode_count() const { return kModeCount + (host_mode_.width != 0); }

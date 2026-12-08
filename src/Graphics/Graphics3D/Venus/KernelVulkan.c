@@ -62,6 +62,8 @@ static const TcosKernelVulkan kKernelVulkan = {
 
 const TcosKernelVulkan *tcos_kernel_vulkan(void) { return &kKernelVulkan; }
 
+uint32_t tcos_kernel_vulkan_memory_resource(VkDeviceMemory memory) { return memory ? vn_memory(memory)->res : 0; }
+
 bool tcos_kernel_vulkan_available(void) {
   VnRenderer probe;
   if (!vn_renderer_open(&probe)) return false;

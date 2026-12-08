@@ -63,6 +63,14 @@ class IGraphicsProcessingUnit : public IHardware {
   // Makes everything drawn so far visible. Direct framebuffers show drawing at once; a GPU that
   // keeps its screen in separate memory (virtio-gpu) copies the changes over here.
   virtual void present() {}
+  // The whole screen shown straight from memory of the host's 3D device (a virtio-gpu blob resource of `width` x `height` rows of B8G8R8X8 pixels, `stride_bytes`
+  // apart), with no copy through the guest; called again for each frame drawn into it. False when the device cannot or the host will not: the caller blits.
+  virtual bool show_host_pixels(uint32_t resource, uint32_t width, uint32_t height, uint32_t stride_bytes) {
+    (void)resource; (void)width; (void)height; (void)stride_bytes;
+    return false;
+  }
+  // That resource is about to be freed: it must not be on the screen any more.
+  virtual void forget_host_pixels(uint32_t resource) { (void)resource; }
   // A panic: the caller is the only code still running, and the other cores may have stopped anywhere, also in the middle of this device's work with its locks held. From here on
   // the device must draw and present without waiting for them.
   virtual void take_over_for_panic() {}
