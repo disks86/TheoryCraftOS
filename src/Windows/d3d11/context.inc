@@ -973,7 +973,10 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
     for (UINT k = 0; k < 5; ++k) if (declared[k]) registers += declared[k]->registers;
     block_bytes += (registers * 16 > CONSTANT_BLOCK ? CONSTANT_BLOCK : registers * 16);
   }
-  if (d->ring_used + block_bytes > RING_BYTES) flush(d);
+  /* (and a list of LIST_DRAWS draws is sent: the kernel runs it while the program records the next ones. Left to grow until something has to be seen, a frame
+   * is one or two long lists, and the thread that runs them stands idle for most of the time the program takes to record them) */
+  if (d->ring_used + block_bytes > RING_BYTES || d->list_draws >= LIST_DRAWS) flush(d);
+  ++d->list_draws;
   if (tables_full(d)) { flush(d); tables_reset(d); }
   ID3D12PipelineState *pipeline = pipeline_get(d, c);
   if (!pipeline) return FALSE;

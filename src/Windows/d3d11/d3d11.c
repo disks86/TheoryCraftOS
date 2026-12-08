@@ -85,6 +85,8 @@
 #define SRV_SLOTS 128u                /* t0 .. t127 (D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT): the wide table, for shaders that declare one above t7 */
 #define CONSTANT_SLOTS 14u            /* b0 .. b13 a stage */
 #define CONSTANT_BLOCK (960u * 16u)   /* the bytes of constants a draw has in all (the kernel's limit: graphics::kMaxPushConstantBytes) */
+#define LIST_DRAWS 256u               /* the draws after which the command list is sent (draw_prepare): Heaven, 1200 draws a frame, 198 FPS with lists sent
+                                       * only when the constant ring was full (2.8 a frame), 211 with 256 draws a list, 208 with 512 */
 #define RING_BYTES (1u << 20)         /* the upload memory the constant blocks of one command list go into */
 #define VIEW_HEAP 4096u               /* descriptors of the heap the textures of the draws go into (the kernel's most: dxgk::kMaxHeapDescriptors) */
 #define SAMPLER_HEAP 4096u            /* ... and of the heap their samplers go into */
@@ -491,6 +493,7 @@ struct Dev {
   UINT64 spare_bytes;
   BYTE *ring_data;
   UINT ring_used, ring_last, ring_last_bytes;
+  UINT list_draws;                         /* the draws recorded in the list (LIST_DRAWS) */
   UINT view_used, sampler_used;            /* descriptors of the two heaps the tables have taken (since the last tables_reset) */
   /* The tables written into the two heaps stay there and are used again by every draw that binds the same things, in this list and the ones after it: a narrow
    * table of shader resources by what is in it (ViewTable), a table of samplers by its samplers, and the unordered access table of a draw that declares none.
@@ -800,6 +803,7 @@ static void flush(Dev *d) {
   d->recorded = 0;
   d->dirty = DIRTY_ALL;
   d->ring_used = d->ring_last_bytes = 0;
+  d->list_draws = 0;
   d->tables_valid = 0;
   if (d->tables_stale) tables_reset(d);
   ++d->epoch;
