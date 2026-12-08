@@ -23,10 +23,11 @@
  * DES, two- and three-key triple DES, DESX and RC2 (ECB, CBC, CFB 8 and 64 bit feedback), RC4, RNG, the KDFs of BCryptKeyDerivation (PBKDF2, HKDF, TLS1_1_KDF,
  * TLS1_2_KDF, SP800_108_CTR_HMAC, SP800_56A_CONCAT, CAPI_KDF), BCryptDeriveKeyCapi, AES key wrap (BCRYPT_AES_WRAP_KEY_BLOB),
  * ECDSA and ECDH on P-256, P-384 and P-521, by name or through the generic providers and BCRYPT_ECC_CURVE_NAME (key pairs, the ECC blobs, sign, verify, secret agreement),
+ * ECDH on Curve25519 through the generic provider, multi-hash objects, the CNG configuration in the registry (config.inc),
  * DSA (FIPS 186-2 keys of 512 to 1024 bits, FIPS 186-3 keys of 2048 and 3072; the V1, V2 and CryptoAPI blobs, BCRYPT_DSA_PARAMETERS), Diffie-Hellman (512 to 4096 bits;
  * the RFC 2409/3526 groups or a new domain, BCRYPT_DH_PARAMETERS, the DH and CryptoAPI blobs), BCryptDeriveKey with RAW_SECRET, HASH, HMAC, TLS_PRF,
- * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: AES-CCM in chained calls, the Brainpool curves and Curve25519 in the generic
- * providers, the context/provider registration functions (they stay stubs: src/Windows/stubs/bcrypt.inc). Built freestanding over kernel32.dll and ntdll.dll with the OS's
+ * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: AES-CCM in chained calls, the Brainpool curves, the
+ * provider-side Get*Interface tables and BCryptSetAuditingInterface (they stay stubs: src/Windows/stubs/bcrypt.inc). Built freestanding over kernel32.dll and ntdll.dll with the OS's
  * mingw compiler. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -53,6 +54,7 @@ __declspec(dllimport) NTSTATUS NTAPI NtTcosCrypto(ULONG64 *arguments);
 #define ST_INVALID_SIGNATURE ((NTSTATUS)0xC000A000)
 #define ST_ACCESS_DENIED_ ((NTSTATUS)0xC0000022)
 #define ST_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
+#define BCRYPT_MULTI_FLAG_ 0x00000040      /* BCRYPT_MULTI_FLAG */
 #ifndef BCRYPT_ECC_CURVE_NAME
 #define BCRYPT_ECC_CURVE_NAME L"ECCCurveName"
 #endif
@@ -96,6 +98,7 @@ typedef struct Alg {
   DWORD effective_bits; /* RC2: the effective key length set on the provider (BCRYPT_EFFECTIVE_KEY_LENGTH); 0 until set */
   BOOL hmac;
   BOOL pseudo;
+  BOOL multi;           /* opened with BCRYPT_MULTI_FLAG: BCryptCreateMultiHash may use it */
 } Alg;
 
 typedef struct Hash {
@@ -106,6 +109,8 @@ typedef struct Hash {
   BYTE iv[12];          /* AES-GMAC: the nonce, set by BCRYPT_INITIALIZATION_VECTOR */
   BOOL has_iv;
   BOOL spent;            /* finished by BCryptDeriveKeyCapi: no more use */
+  ULONG parts;           /* a multi-hash object (BCryptCreateMultiHash): its hashes, used through BCryptProcessMultiOperations only */
+  struct Hash **part;
   BYTE *data;
   ULONG64 size, capacity;
 } Hash;
@@ -125,6 +130,7 @@ typedef struct Key {
   DWORD salt_size;
   BOOL prk;
   BYTE rc4[258];        /* S[256], i, j */
+  BYTE vector[16];      /* block ciphers: the chaining value the last call left, which a call without an IV goes on from (zeros at first) */
   int curve;            /* ECC keys: the curve (as Alg's) */
   BYTE priv[66];
   BOOL has_priv, finalized;
@@ -234,10 +240,18 @@ static DWORD des_strength(int id) { return id == A_DES ? 56 : id == A_3DES ? 168
 #define RC2_MIN_BYTES 2
 #define RC2_MAX_BYTES 16
 
-/* The elliptic curves: 0 P-256, 1 P-384, 2 P-521, with their bits, the bytes of a coordinate and their names (BCRYPT_ECC_CURVE_NAME) */
-static DWORD curve_bits(int curve) { return curve == 0 ? 256 : curve == 1 ? 384 : 521; }
-static DWORD field_size(int curve) { return curve == 0 ? 32 : curve == 1 ? 48 : 66; }
-static const WCHAR *const curve_names[3][2] = {{L"nistP256", L"secP256r1"}, {L"nistP384", L"secP384r1"}, {L"nistP521", L"secP521r1"}};
+/* The elliptic curves: 0 P-256, 1 P-384, 2 P-521, 3 Curve25519 (ECDH only, through the generic provider), with their bits, the bytes of a coordinate
+ * and their names (BCRYPT_ECC_CURVE_NAME). A Curve25519 key is laid out as the others are: its point is u and 32 zero bytes. */
+#define CURVE_25519 3
+static DWORD curve_bits(int curve) { return curve == 0 ? 256 : curve == 1 ? 384 : curve == 2 ? 521 : 255; }
+static DWORD curve_strength(int curve) { return curve == CURVE_25519 ? 253 : curve_bits(curve); }      /* (2^252 + ...: the group's order) */
+static DWORD field_size(int curve) { return curve == 0 ? 32 : curve == 1 ? 48 : curve == 2 ? 66 : 32; }
+static const WCHAR *const curve_names[4][2] = {{L"nistP256", L"secP256r1"}, {L"nistP384", L"secP384r1"}, {L"nistP521", L"secP521r1"}, {L"curve25519", L"curve25519"}};
+/* BCRYPT_OPAQUE_KEY_BLOB of a symmetric key: its format is the provider's own, meant only for the same provider (Windows' changes between versions).
+ * Here it is laid out as a key data blob with a magic of its own ("TCOK"), so that one is not taken for the other. */
+#define MAGIC_OPAQUE_KEY 0x4B4F4354u
+#define MAGIC_ECDH_PUB_GENERIC 0x504B4345u      /* BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC */
+#define MAGIC_ECDH_PRIV_GENERIC 0x564B4345u
 
 /* The algorithms that have a handle of their own value (BCRYPT_SHA256_ALG_HANDLE ...): a few static objects. */
 static Alg g_pseudo[64];      /* (indexed by the handle's value >> 4: 0x01 .. 0x391) */
@@ -322,9 +336,10 @@ static Key *key_of(BCRYPT_KEY_HANDLE h) { Key *k = (Key *)h; return k && (ULONG_
 static Hash *hash_of(BCRYPT_HASH_HANDLE h) { Hash *k = (Hash *)h; return k && (ULONG_PTR)h >= 0x10000 && k->magic == MAGIC_HASH ? k : 0; }
 
 EXPORT NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *out, LPCWSTR id, LPCWSTR implementation, ULONG flags) {
-  (void)implementation;
   if (!out || !id) return ST_INVALID_PARAMETER;
-  if (flags & ~(ULONG)(BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_HASH_REUSABLE_FLAG | 0x2 /* CAPI_AES_FLAG */ | 0x4 /* MULTI_FLAG */)) return ST_INVALID_PARAMETER;
+  if (flags & ~(ULONG)(BCRYPT_PROV_DISPATCH | BCRYPT_ALG_HANDLE_HMAC_FLAG | BCRYPT_CAPI_AES_FLAG | BCRYPT_HASH_REUSABLE_FLAG | BCRYPT_MULTI_FLAG_)) return ST_INVALID_PARAMETER;
+  /* every algorithm here is the Microsoft Primitive Provider's: another provider is not found (no other provider's image is loaded) */
+  if (implementation && !wide_equal(implementation, MS_PRIMITIVE_PROVIDER)) return ST_NOT_FOUND;
   int found = 0, curve = 0;
   for (int i = A_MD4; i <= A_LAST; ++i) if (wide_equal(id, names[i])) { found = i; break; }
   if (found == A_ECDSA || found == A_ECDH) curve = -1;      /* (the generic providers: the curve comes from BCRYPT_ECC_CURVE_NAME) */
@@ -353,6 +368,7 @@ EXPORT NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *out, LPCWS
   a->mode = M_CBC;
   a->message_block = is_block_cipher(found) ? 1 : 16;
   a->hmac = (flags & BCRYPT_ALG_HANDLE_HMAC_FLAG) != 0;
+  a->multi = (flags & BCRYPT_MULTI_FLAG_) != 0;
   *out = a;
   return ST_SUCCESS;
 }
@@ -360,8 +376,9 @@ EXPORT NTSTATUS WINAPI BCryptOpenAlgorithmProvider(BCRYPT_ALG_HANDLE *out, LPCWS
 EXPORT NTSTATUS WINAPI BCryptCloseAlgorithmProvider(BCRYPT_ALG_HANDLE h, ULONG flags) {
   (void)flags;
   Alg *a = alg_of(h);
-  if (!a) return ST_INVALID_HANDLE;
-  if (!a->pseudo) { a->magic = 0; release(a); }
+  if (!a || a->pseudo) return ST_INVALID_HANDLE;      /* (a pseudo-handle is not opened, so it is not closed either) */
+  a->magic = 0;
+  release(a);
   return ST_SUCCESS;
 }
 
@@ -391,7 +408,8 @@ static int mode_by_name(const WCHAR *name) {
 
 EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags) {
   (void)flags;
-  if (!handle || !property || !result) return ST_INVALID_PARAMETER;
+  if (!handle) return ST_INVALID_HANDLE;
+  if (!property || !result) return ST_INVALID_PARAMETER;
   Alg *alg = alg_of(handle);
   Key *key = alg ? 0 : key_of(handle);
   Hash *hash = alg || key ? 0 : hash_of(handle);
@@ -408,14 +426,23 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     DWORD len = 0;
     for (; n[len]; ++len) text[len] = n[len];
     const int curve = key && key->kind == KEY_EC ? key->curve : a->curve;
-    if ((a->id == A_ECDSA || a->id == A_ECDH) && curve >= 0 && !(alg && a->curve < 0)) {
+    if ((a->id == A_ECDSA || a->id == A_ECDH) && curve >= 0 && curve != CURVE_25519 && !(alg && a->curve < 0)) {
       const WCHAR *s = curve == 0 ? L"_P256" : curve == 1 ? L"_P384" : L"_P521";
       for (int i = 0; s[i]; ++i) text[len++] = s[i];
     }
     text[len] = 0;
     return give(text, (len + 1) * 2, out, capacity, result);
   }
-  if (wide_equal(property, BCRYPT_OBJECT_LENGTH)) return give_dword(a->id == A_AES ? 0x200 : 0x100, out, capacity, result);
+  if (wide_equal(property, BCRYPT_OBJECT_LENGTH)) {
+    if (a->id == A_RNG) return ST_NOT_SUPPORTED;      /* (a random number generator has no objects) */
+    return give_dword(a->id == A_AES ? 0x200 : 0x100, out, capacity, result);
+  }
+  if (wide_equal(property, BCRYPT_MULTI_OBJECT_LENGTH)) {
+    /* a multi-hash object's size: the object, and each hash in it */
+    if (!hash_length(a->id)) return ST_NOT_SUPPORTED;
+    BCRYPT_MULTI_OBJECT_LENGTH_STRUCT m = {0x100, 0x100};
+    return give(&m, sizeof m, out, capacity, result);
+  }
   if (wide_equal(property, BCRYPT_HASH_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_length(a->id), out, capacity, result); }
   if (wide_equal(property, BCRYPT_HASH_BLOCK_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_block(a->id), out, capacity, result); }
   if (wide_equal(property, L"IsKeyedHash")) return give_dword(a->hmac || is_mac(a->id), out, capacity, result);
@@ -439,6 +466,7 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     /* a key's own; a provider answers what it was set to, or the length its largest key would have */
     return give_dword(key ? key->effective_bits : a->effective_bits ? a->effective_bits : RC2_MAX_BYTES * 8, out, capacity, result);
   }
+  if (wide_equal(property, BCRYPT_KEY_STRENGTH) && key && key->kind == KEY_EC && key->curve >= 0) return give_dword(curve_strength(key->curve), out, capacity, result);
   if (wide_equal(property, BCRYPT_KEY_LENGTH) || wide_equal(property, BCRYPT_KEY_STRENGTH)) {
     if (key && key->kind == KEY_SYMMETRIC) return give_dword(key->secret_size * 8, out, capacity, result);
     if (key && key->kind == KEY_RSA) return give_dword(key->rsa_bits, out, capacity, result);
@@ -530,7 +558,8 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     return ST_SUCCESS;
   }
   if (wide_equal(property, BCRYPT_ECC_CURVE_NAME)) {
-    /* the generic providers' curve: the NIST prime curves by either of their names (Brainpool, Curve25519 and the others are not here) */
+    /* the generic providers' curve: the NIST prime curves by either of their names, and Curve25519 for ECDH (it has no ECDSA: Windows answers
+     * STATUS_NOT_SUPPORTED); the Brainpool and other named curves are not here */
     if (key || (a->id != A_ECDSA && a->id != A_ECDH)) return ST_NOT_SUPPORTED;
     if (a->pseudo) return ST_ACCESS_DENIED_;
     if (!input || size < 2) return ST_INVALID_PARAMETER;
@@ -539,8 +568,12 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     const WCHAR *given = (const WCHAR *)input;
     while (n < 31 && n < size / 2 && given[n]) { text[n] = given[n]; ++n; }
     text[n] = 0;
-    for (int c = 0; c < 3; ++c)
-      if (wide_equal(text, curve_names[c][0]) || wide_equal(text, curve_names[c][1])) { a->curve = c; return ST_SUCCESS; }
+    for (int c = 0; c < 4; ++c) {
+      if (!wide_equal(text, curve_names[c][0]) && !wide_equal(text, curve_names[c][1])) continue;
+      if (c == CURVE_25519 && a->id != A_ECDH) return ST_NOT_SUPPORTED;
+      a->curve = c;
+      return ST_SUCCESS;
+    }
     return ST_NOT_SUPPORTED;
   }
   if (wide_equal(property, BCRYPT_EFFECTIVE_KEY_LENGTH)) {
@@ -653,6 +686,21 @@ static NTSTATUS hash_buffer(int id, const BYTE *key, DWORD key_size, BOOL hmac, 
 }
 static BOOL aes_key_size(ULONG size) { return size == 16 || size == 24 || size == 32; }
 
+/* A new hash object (with its own copy of the secret of HMAC, AES-CMAC and AES-GMAC) */
+static Hash *hash_new(Alg *a, const BYTE *secret, ULONG secret_size) {
+  Hash *x = alloc(sizeof(Hash));
+  if (!x) return 0;
+  x->magic = MAGIC_HASH;
+  x->alg = a;
+  if (a->hmac || is_mac(a->id)) {
+    x->key = alloc(secret_size ? secret_size : 1);
+    if (!x->key) { release(x); return 0; }
+    if (secret_size) xmemcpy(x->key, secret, secret_size);
+    x->key_size = secret_size;
+  }
+  return x;
+}
+
 EXPORT NTSTATUS WINAPI BCryptCreateHash(BCRYPT_ALG_HANDLE h, BCRYPT_HASH_HANDLE *out, PUCHAR object, ULONG object_size, PUCHAR secret, ULONG secret_size, ULONG flags) {
   (void)object;
   (void)object_size;
@@ -662,23 +710,62 @@ EXPORT NTSTATUS WINAPI BCryptCreateHash(BCRYPT_ALG_HANDLE h, BCRYPT_HASH_HANDLE 
   if (!hash_length(a->id)) return ST_NOT_SUPPORTED;
   if (secret_size && !a->hmac && !is_mac(a->id)) return ST_INVALID_PARAMETER;
   if (is_mac(a->id) && !aes_key_size(secret_size)) return ST_INVALID_PARAMETER;      /* (an AES key) */
-  Hash *x = alloc(sizeof(Hash));
+  Hash *x = hash_new(a, secret, secret_size);
   if (!x) return ST_NO_MEMORY;
-  x->magic = MAGIC_HASH;
-  x->alg = a;
-  if (a->hmac || is_mac(a->id)) {
-    x->key = alloc(secret_size ? secret_size : 1);
-    if (!x->key) { release(x); return ST_NO_MEMORY; }
-    if (secret_size) xmemcpy(x->key, secret, secret_size);
-    x->key_size = secret_size;
-  }
   *out = x;
+  return ST_SUCCESS;
+}
+
+/* BCryptCreateMultiHash: n hashes of one algorithm in one object (the provider must be opened with BCRYPT_MULTI_FLAG), each with the same secret,
+ * used through BCryptProcessMultiOperations */
+EXPORT NTSTATUS WINAPI BCryptCreateMultiHash(BCRYPT_ALG_HANDLE h, BCRYPT_HASH_HANDLE *out, ULONG count, PUCHAR object, ULONG object_size, PUCHAR secret,
+                                             ULONG secret_size, ULONG flags) {
+  (void)object;
+  (void)object_size;
+  Alg *a = alg_of(h);
+  if (!a) return ST_INVALID_HANDLE;
+  if (!out || !count || (flags & ~(ULONG)BCRYPT_HASH_REUSABLE_FLAG) || (!secret && secret_size)) return ST_INVALID_PARAMETER;
+  if (!hash_length(a->id)) return ST_NOT_SUPPORTED;
+  if (!a->multi) return ST_INVALID_PARAMETER;
+  if (secret_size && !a->hmac && !is_mac(a->id)) return ST_INVALID_PARAMETER;
+  if (is_mac(a->id) && !aes_key_size(secret_size)) return ST_INVALID_PARAMETER;
+  if (count > 0x100000) return ST_NO_MEMORY;
+  Hash *x = hash_new(a, 0, 0);
+  if (!x) return ST_NO_MEMORY;
+  x->part = alloc((ULONG64)count * sizeof *x->part);
+  if (!x->part) { BCryptDestroyHash(x); return ST_NO_MEMORY; }
+  for (ULONG i = 0; i < count; ++i) {
+    x->part[i] = hash_new(a, secret, secret_size);
+    if (!x->part[i]) { x->parts = i; BCryptDestroyHash(x); return ST_NO_MEMORY; }
+  }
+  x->parts = count;
+  *out = x;
+  return ST_SUCCESS;
+}
+
+/* BCryptProcessMultiOperations: the operations on a multi-hash object's hashes, in order (BCRYPT_MULTI_HASH_OPERATION: hash data, or finish into
+ * a buffer of the hash's length). The first that fails ends the call with its status. */
+EXPORT NTSTATUS WINAPI BCryptProcessMultiOperations(BCRYPT_HANDLE h, BCRYPT_MULTI_OPERATION_TYPE type, PVOID operations, ULONG size, ULONG flags) {
+  Hash *x = hash_of(h);
+  if (!x) return ST_INVALID_HANDLE;
+  if (!x->parts || type != BCRYPT_OPERATION_TYPE_HASH || flags || !operations || !size || size % sizeof(BCRYPT_MULTI_HASH_OPERATION)) return ST_INVALID_PARAMETER;
+  const BCRYPT_MULTI_HASH_OPERATION *op = operations;
+  const ULONG n = size / sizeof *op;
+  for (ULONG i = 0; i < n; ++i) if (op[i].iHash >= x->parts) return ST_INVALID_PARAMETER;
+  for (ULONG i = 0; i < n; ++i) {
+    NTSTATUS s;
+    if (op[i].hashOperation == BCRYPT_HASH_OPERATION_HASH_DATA) s = BCryptHashData(x->part[op[i].iHash], op[i].pbBuffer, op[i].cbBuffer, 0);
+    else if (op[i].hashOperation == BCRYPT_HASH_OPERATION_FINISH_HASH) s = BCryptFinishHash(x->part[op[i].iHash], op[i].pbBuffer, op[i].cbBuffer, 0);
+    else s = ST_INVALID_PARAMETER;
+    if (s < 0) return s;
+  }
   return ST_SUCCESS;
 }
 
 EXPORT NTSTATUS WINAPI BCryptHashData(BCRYPT_HASH_HANDLE h, PUCHAR input, ULONG size, ULONG flags) {
   Hash *x = hash_of(h);
   if (!x || x->spent) return ST_INVALID_HANDLE;
+  if (x->parts) return ST_INVALID_PARAMETER;      /* (a multi-hash object: BCryptProcessMultiOperations) */
   if (flags || (!input && size)) return ST_INVALID_PARAMETER;
   if (x->size > 0x7FFFFFFFull - size) return ST_INVALID_PARAMETER;
   if (x->size + size > x->capacity) {
@@ -699,6 +786,7 @@ EXPORT NTSTATUS WINAPI BCryptHashData(BCRYPT_HASH_HANDLE h, PUCHAR input, ULONG 
 EXPORT NTSTATUS WINAPI BCryptFinishHash(BCRYPT_HASH_HANDLE h, PUCHAR out, ULONG size, ULONG flags) {
   Hash *x = hash_of(h);
   if (!x || x->spent) return ST_INVALID_HANDLE;
+  if (x->parts) return ST_INVALID_PARAMETER;
   if (flags || !out || size != hash_length(x->alg->id)) return ST_INVALID_PARAMETER;
   NTSTATUS s = hash_buffer(x->alg->id, x->key, x->key_size, x->alg->hmac, x->data, x->size, out, x->has_iv ? x->iv : 0);
   x->size = 0;      /* (the object can be used again: the hash starts over) */
@@ -719,14 +807,27 @@ EXPORT NTSTATUS WINAPI BCryptDuplicateHash(BCRYPT_HASH_HANDLE h, BCRYPT_HASH_HAN
   if (!c->key || !c->data) { release(c->key); release(c->data); release(c); return ST_NO_MEMORY; }
   xmemcpy(c->key, x->key, x->key_size);
   xmemcpy(c->data, x->data, x->size);
+  c->parts = 0;
+  c->part = 0;
+  if (x->parts) {      /* (a multi-hash object: each of its hashes too) */
+    c->part = alloc((ULONG64)x->parts * sizeof *c->part);
+    if (!c->part) { BCryptDestroyHash(c); return ST_NO_MEMORY; }
+    for (ULONG i = 0; i < x->parts; ++i) {
+      NTSTATUS st = BCryptDuplicateHash(x->part[i], (BCRYPT_HASH_HANDLE *)&c->part[i], 0, 0, 0);
+      if (st < 0) { BCryptDestroyHash(c); return st; }
+      c->parts = i + 1;
+    }
+  }
   *out = c;
   return ST_SUCCESS;
 }
 
 EXPORT NTSTATUS WINAPI BCryptDestroyHash(BCRYPT_HASH_HANDLE h) {
   Hash *x = hash_of(h);
-  if (!x) return ST_INVALID_HANDLE;
+  if (!x) return ST_INVALID_PARAMETER;      /* (Windows' answer for a handle that is no hash, NULL included) */
   x->magic = 0;
+  for (ULONG i = 0; i < x->parts; ++i) BCryptDestroyHash(x->part[i]);
+  release(x->part);
   wipe_and_release(x->key, x->key_size);
   release(x->data);
   release(x);
@@ -759,7 +860,10 @@ static void rc4_setup(Key *k) {
 static NTSTATUS new_symmetric(Alg *a, const BYTE *secret, ULONG size, Key **out) {
   if (!secret || !size) return ST_INVALID_PARAMETER;
   switch (a->id) {
-    case A_AES: if (size != 16 && size != 24 && size != 32) return ST_INVALID_PARAMETER; break;
+    case A_AES:
+      if (size > 32) size = 32;      /* (a longer secret gives a key of the largest length, from its first 32 bytes, as on Windows) */
+      if (size != 16 && size != 24 && size != 32) return ST_INVALID_PARAMETER;
+      break;
     case A_RC4: if (size < 5 || size > 64) return ST_INVALID_PARAMETER; break;
     case A_DES: case A_3DES: case A_3DES_112: case A_DESX: if (size != des_key_bytes(a->id)) return ST_INVALID_PARAMETER; break;
     case A_RC2: if (size < RC2_MIN_BYTES || size > RC2_MAX_BYTES) return ST_INVALID_PARAMETER; break;
@@ -879,9 +983,11 @@ EXPORT NTSTATUS WINAPI BCryptImportKey(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HANDLE im
     return s;
   }
   if (import_key) return ST_NOT_SUPPORTED;      /* (no other blob is wrapped) */
-  if (!wide_equal(type, BCRYPT_KEY_DATA_BLOB)) return ST_NOT_SUPPORTED;
+  const BOOL opaque = wide_equal(type, BCRYPT_OPAQUE_KEY_BLOB);
+  if (!opaque && !wide_equal(type, BCRYPT_KEY_DATA_BLOB)) return ST_NOT_SUPPORTED;
   BCRYPT_KEY_DATA_BLOB_HEADER *hd = (BCRYPT_KEY_DATA_BLOB_HEADER *)input;
-  if (size < sizeof *hd || hd->dwMagic != BCRYPT_KEY_DATA_BLOB_MAGIC || hd->dwVersion != 1 || hd->cbKeyData > size - sizeof *hd) return ST_INVALID_PARAMETER;
+  if (size < sizeof *hd || hd->dwMagic != (opaque ? MAGIC_OPAQUE_KEY : BCRYPT_KEY_DATA_BLOB_MAGIC) || hd->dwVersion != 1 || hd->cbKeyData > size - sizeof *hd)
+    return ST_INVALID_PARAMETER;
   Key *k;
   NTSTATUS s = key_from_secret(a, input + sizeof *hd, hd->cbKeyData, &k);
   if (s >= 0) *out = k;
@@ -891,6 +997,10 @@ EXPORT NTSTATUS WINAPI BCryptImportKey(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HANDLE im
 /* The curve of an ECC blob's magic for the algorithm (-1 if it is not one of its blobs): a named curve's provider takes its own curve's, a generic
  * provider any curve's. */
 static int ec_blob_curve(Alg *a, DWORD magic, BOOL private_blob) {
+  /* a generic blob is of the provider's curve (Curve25519 has only these) */
+  if (a->id == A_ECDH && a->curve >= 0 && magic == (private_blob ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC)) return a->curve;
+  /* and Windows takes a Curve25519 private blob as a public one: its leading u is read (Wine's test_ECDH imports an exported private blob so) */
+  if (!private_blob && a->id == A_ECDH && a->curve == CURVE_25519 && magic == MAGIC_ECDH_PRIV_GENERIC) return a->curve;
   for (int c = 0; c < 3; ++c) {
     if (a->curve >= 0 && c != a->curve) continue;
     const DWORD want = a->id == A_ECDSA ? (private_blob ? MAGIC_ECDSA_PRIV(c) : MAGIC_ECDSA_PUB(c)) : (private_blob ? MAGIC_ECDH_PRIV(c) : MAGIC_ECDH_PUB(c));
@@ -918,11 +1028,17 @@ static NTSTATUS import_ec(Alg *a, const BYTE *input, ULONG size, BOOL private_bl
   xmemcpy(k->pub + 1, input + sizeof *hd, 2 * fs);
   if (private_blob) { xmemcpy(k->priv, input + sizeof *hd + 2 * fs, fs); k->has_priv = TRUE; }
   k->finalized = TRUE;
-  /* The point must be on the curve: an ECDH with the scalar 1 rejects points that are not. A private key's scalar must give its point. */
+  /* The point must be on the curve: an ECDH with the scalar 1 rejects points that are not (every u is a Curve25519 point; it has no y, and the
+   * blob's second half is not read but kept as zeros). A private key's scalar must give its point. */
   BYTE one[66], shared[66];
   xmemset(one, 0, sizeof one);
   one[fs - 1] = 1;
-  if (call(OP_EC, 3, curve, P(one), fs, P(k->pub), 1 + 2 * fs, 0, 0, P(shared), 0, 0) < 0) { key_free(k); return ST_INVALID_PARAMETER; }
+  if (curve == CURVE_25519) {
+    xmemset(k->pub + 1 + fs, 0, fs);
+  } else if (call(OP_EC, 3, curve, P(one), fs, P(k->pub), 1 + 2 * fs, 0, 0, P(shared), 0, 0) < 0) {
+    key_free(k);
+    return ST_INVALID_PARAMETER;
+  }
   if (private_blob) {
     BYTE derived[133];
     if (call(OP_EC, 2, curve, P(k->priv), fs, 0, 0, 0, 0, P(derived), 0, 0) < 0) { key_free(k); return ST_INVALID_PARAMETER; }
@@ -1688,13 +1804,14 @@ EXPORT NTSTATUS WINAPI BCryptExportKey(BCRYPT_KEY_HANDLE h, BCRYPT_KEY_HANDLE ex
   }
   if (export_key) return ST_NOT_SUPPORTED;      /* (no other blob is wrapped) */
   if (k->kind == KEY_SYMMETRIC) {
-    if (!wide_equal(type, BCRYPT_KEY_DATA_BLOB)) return ST_NOT_SUPPORTED;
+    const BOOL opaque = wide_equal(type, BCRYPT_OPAQUE_KEY_BLOB);
+    if (!opaque && !wide_equal(type, BCRYPT_KEY_DATA_BLOB)) return ST_NOT_SUPPORTED;
     if (is_kdf(k->alg->id)) return ST_NOT_SUPPORTED;
     ULONG need = sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + k->secret_size;
     *result = need;
     if (!out) return ST_SUCCESS;
     if (capacity < need) return ST_BUFFER_TOO_SMALL;
-    BCRYPT_KEY_DATA_BLOB_HEADER hd = {BCRYPT_KEY_DATA_BLOB_MAGIC, 1, k->secret_size};
+    BCRYPT_KEY_DATA_BLOB_HEADER hd = {opaque ? MAGIC_OPAQUE_KEY : BCRYPT_KEY_DATA_BLOB_MAGIC, 1, k->secret_size};
     xmemcpy(out, &hd, sizeof hd);
     xmemcpy(out + sizeof hd, k->secret, k->secret_size);
     return ST_SUCCESS;
@@ -1711,7 +1828,8 @@ EXPORT NTSTATUS WINAPI BCryptExportKey(BCRYPT_KEY_HANDLE h, BCRYPT_KEY_HANDLE ex
     if (capacity < need) return ST_BUFFER_TOO_SMALL;
     BCRYPT_ECCKEY_BLOB hd;
     int c = k->curve;
-    hd.dwMagic = k->alg->id == A_ECDSA ? (priv ? MAGIC_ECDSA_PRIV(c) : MAGIC_ECDSA_PUB(c)) : (priv ? MAGIC_ECDH_PRIV(c) : MAGIC_ECDH_PUB(c));
+    if (c == CURVE_25519) hd.dwMagic = priv ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC;      /* (the generic blob: the curve has no magic of its own) */
+    else hd.dwMagic = k->alg->id == A_ECDSA ? (priv ? MAGIC_ECDSA_PRIV(c) : MAGIC_ECDSA_PUB(c)) : (priv ? MAGIC_ECDH_PRIV(c) : MAGIC_ECDH_PUB(c));
     hd.cbKey = fs;
     xmemcpy(out, &hd, sizeof hd);
     xmemcpy(out + sizeof hd, k->pub + 1, 2 * fs);
@@ -2060,17 +2178,20 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   if (info) return ST_INVALID_PARAMETER;
   if (flags & ~(ULONG)BCRYPT_BLOCK_PADDING) return ST_INVALID_PARAMETER;
   BOOL pad = (flags & BCRYPT_BLOCK_PADDING) != 0;
-  if (mode != M_ECB) { if (!iv || iv_size < bs) return ST_INVALID_PARAMETER; }
-  else if (iv) return ST_INVALID_PARAMETER;
+  /* a chained mode takes its IV, or without one goes on from where the key's last call left off (Windows keeps the chaining value in the key) */
+  if (mode != M_ECB && iv && iv_size < bs) return ST_INVALID_PARAMETER;
+  /* ECB takes no IV: Windows still does the work with one given (and writes the output), then answers STATUS_INVALID_PARAMETER */
+  const BOOL ecb_iv = mode == M_ECB && iv != 0;
+  if (ecb_iv) iv = 0;
   if (mode == M_CFB && pad) return ST_INVALID_PARAMETER;
   BOOL whole = mode != M_CFB;
   ULONG padded = size;
   if (encrypt) {
     if (pad) padded = (size / bs + 1) * bs;
-    else if (whole && size % bs) return ST_INVALID_BUFFER_SIZE;
+    else if (whole && size % bs) { *result = size; return ST_INVALID_BUFFER_SIZE; }
     *result = padded;
   } else {
-    if (whole && (size % bs || (pad && size == 0))) return ST_INVALID_BUFFER_SIZE;
+    if (whole && (size % bs || (pad && size == 0))) { *result = size; return ST_INVALID_BUFFER_SIZE; }
     *result = size;      /* (shortened by the padding once the data is decrypted) */
   }
   if (!out) return ST_SUCCESS;
@@ -2078,15 +2199,16 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   if (!plain) return ST_NO_MEMORY;
   NTSTATUS s;
   BYTE chain[16];
-  if (iv) xmemcpy(chain, iv, bs);
+  xmemcpy(chain, iv ? iv : k->vector, bs);
   if (encrypt) {
     if (capacity < padded) { release(plain); return ST_BUFFER_TOO_SMALL; }
     if (size) xmemcpy(plain, in, size);
     for (ULONG i = size; i < padded; ++i) plain[i] = (BYTE)(padded - size);
     s = block_run(k, mode, TRUE, chain, plain, plain, padded);
-    if (s >= 0) { xmemcpy(out, plain, padded); if (iv) xmemcpy(iv, chain, bs); }
+    if (s >= 0) { xmemcpy(out, plain, padded); xmemcpy(k->vector, chain, bs); if (iv) xmemcpy(iv, chain, bs); }
   } else {
-    if (capacity < size && pad == FALSE) { release(plain); return ST_BUFFER_TOO_SMALL; }
+    /* too small for the whole input, or with padding for all of it but the last block: the input's length (Windows decrypts no further to say more) */
+    if (capacity < (pad ? size - bs : size)) { release(plain); return ST_BUFFER_TOO_SMALL; }
     s = block_run(k, mode, FALSE, chain, in, plain, size);
     if (s >= 0) {
       ULONG n = size;
@@ -2098,12 +2220,12 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
       if (s >= 0) {
         *result = n;
         if (capacity < n) s = ST_BUFFER_TOO_SMALL;
-        else { xmemcpy(out, plain, n); if (iv) xmemcpy(iv, chain, bs); }
+        else { xmemcpy(out, plain, n); xmemcpy(k->vector, chain, bs); if (iv) xmemcpy(iv, chain, bs); }
       }
     }
   }
   wipe_and_release(plain, (encrypt ? padded : size) + 16);
-  return s;
+  return s >= 0 && ecb_iv ? ST_INVALID_PARAMETER : s;
 }
 
 EXPORT NTSTATUS WINAPI BCryptEncrypt(BCRYPT_KEY_HANDLE h, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULONG iv_size, PUCHAR out, ULONG capacity, ULONG *result, ULONG flags) {
@@ -2251,6 +2373,21 @@ static const BYTE kNothing = 0;
 /* A parameter buffer's bytes and size: none when the buffer is absent or has no data */
 static const BYTE *buffer_bytes(const BCryptBuffer *b) { return b && b->pvBuffer && b->cbBuffer ? (const BYTE *)b->pvBuffer : &kNothing; }
 static ULONG buffer_size(const BCryptBuffer *b) { return b && b->pvBuffer ? b->cbBuffer : 0; }
+/* Every buffer of a type, one after another in the list's order (KDF_SECRET_PREPEND and KDF_SECRET_APPEND may come more than once: Windows hashes
+ * them all). The total, or ~0 when it is too large; copy_buffers writes them to `to`. */
+static ULONG buffers_total(BCryptBufferDesc *list, ULONG type) {
+  ULONG64 n = 0;
+  for (ULONG i = 0; list && i < list->cBuffers; ++i) if (list->pBuffers[i].BufferType == type) n += buffer_size(&list->pBuffers[i]);
+  return n > 0x10000000u ? ~0u : (ULONG)n;
+}
+static BYTE *copy_buffers(BCryptBufferDesc *list, ULONG type, BYTE *to) {
+  for (ULONG i = 0; list && i < list->cBuffers; ++i) {
+    if (list->pBuffers[i].BufferType != type) continue;
+    xmemcpy(to, buffer_bytes(&list->pBuffers[i]), buffer_size(&list->pBuffers[i]));
+    to += buffer_size(&list->pBuffers[i]);
+  }
+  return to;
+}
 static void put_be32(BYTE *p, ULONG v) { p[0] = (BYTE)(v >> 24); p[1] = (BYTE)(v >> 16); p[2] = (BYTE)(v >> 8); p[3] = (BYTE)v; }
 /* The hashes the HMAC- and hash-based KDFs may use (not MD2 or MD4, nor the AES MACs) */
 static BOOL kdf_hash(int id) { return id >= A_MD5 && id <= A_SHA512; }
@@ -2440,20 +2577,20 @@ EXPORT NTSTATUS WINAPI BCryptDeriveKey(BCRYPT_SECRET_HANDLE h, LPCWSTR kdf, BCry
     const BOOL is_hmac = wide_equal(kdf, BCRYPT_KDF_HMAC);
     int id = hash_from_buffer(find_buffer(params, KDF_HASH_ALGORITHM), A_SHA1);
     if (!id) return ST_NOT_SUPPORTED;      /* (a name that is not a hash, RNG included) */
-    BCryptBuffer *pre = find_buffer(params, KDF_SECRET_PREPEND), *app = find_buffer(params, KDF_SECRET_APPEND), *hk = find_buffer(params, KDF_HMAC_KEY);
+    BCryptBuffer *hk = find_buffer(params, KDF_HMAC_KEY);
     /* KDF_USE_SECRET_AS_HMAC_KEY_FLAG: the secret is HMAC's key as well as its message, in place of a KDF_HMAC_KEY */
     if ((flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) && (!is_hmac || hk)) return ST_INVALID_PARAMETER;
     DWORD hl = hash_length(id);
     *result = hl;
     if (!out) return ST_SUCCESS;
     if (capacity < hl) return ST_BUFFER_TOO_SMALL;
-    ULONG pre_n = buffer_size(pre), app_n = buffer_size(app);
-    if (pre_n > 0x10000000u || app_n > 0x10000000u) return ST_INVALID_PARAMETER;
+    ULONG pre_n = buffers_total(params, KDF_SECRET_PREPEND), app_n = buffers_total(params, KDF_SECRET_APPEND);
+    if (pre_n == ~0u || app_n == ~0u) return ST_INVALID_PARAMETER;
     BYTE *m = alloc(pre_n + sec->size + app_n + 1);
     if (!m) return ST_NO_MEMORY;
-    xmemcpy(m, buffer_bytes(pre), pre_n);
-    xmemcpy(m + pre_n, sec->bytes, sec->size);
-    xmemcpy(m + pre_n + sec->size, buffer_bytes(app), app_n);
+    BYTE *at = copy_buffers(params, KDF_SECRET_PREPEND, m);
+    xmemcpy(at, sec->bytes, sec->size);
+    copy_buffers(params, KDF_SECRET_APPEND, at + sec->size);
     NTSTATUS s;
     if (!is_hmac) s = hash_buffer(id, 0, 0, FALSE, m, pre_n + sec->size + app_n, out, 0);
     else if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) s = hash_buffer(id, sec->bytes, sec->size, TRUE, m, pre_n + sec->size + app_n, out, 0);
@@ -2677,5 +2814,7 @@ EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRY
   *list = id;
   return ST_SUCCESS;
 }
+
+#include "config.inc"
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) { (void)module; (void)reason; (void)reserved; return TRUE; }
