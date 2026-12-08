@@ -188,13 +188,14 @@ uint32_t op_hkdf(Process& p, const uint64_t* w) {
   if (!out.zeroed(w[9])) return kNoResources;
   uint8_t prk[crypto::kMaxHashSize];
   const uint32_t hlen = crypto::hash_size(kind);
-  if (w[2] & 1) {
-    if (ikm.size() != hlen) return kInvalidParameter;
-    for (uint32_t i = 0; i < hlen; ++i) prk[i] = ikm.view()[i];
-  } else {
+  // With w[2] bit 0 the input is the PRK itself (BCRYPT_HKDF_PRK_AND_FINALIZE). It is an HMAC key, so any length works: Windows takes one
+  // shorter than the hash too, though RFC 5869 asks for at least its length.
+  ConstByteView key = ikm.view();
+  if (!(w[2] & 1)) {
     crypto::hkdf_extract(kind, salt.view(), ikm.view(), prk);
+    key = ConstByteView(prk, hlen);
   }
-  if (!crypto::hkdf_expand(kind, ConstByteView(prk, hlen), info.view(), out.writable())) return kInvalidParameter;
+  if (!crypto::hkdf_expand(kind, key, info.view(), out.writable())) return kInvalidParameter;
   return put(p, w[10], out.view());
 }
 
@@ -500,12 +501,13 @@ uint32_t op_x25519(Process& p, const uint64_t* w) {
   }
 }
 
-// w: sub-operation, curve (0 P-256, 1 P-384, 2 P-521, 3 Curve25519: op_x25519), A, A len, B, B len, C, C len, out
+// w: sub-operation, curve (0 P-256, 1 P-384, 2 P-521, 3 Curve25519: op_x25519, 4 and on the other named curves of crypto::EcCurve), A, A len, B, B len, C, C len, out
 // 1 new private scalar -> out   2 public point of A (private)   3 ECDH of A (private) with B (peer point) -> X   4 sign digest B with A (private) -> r|s   5 verify: public A, digest B, signature C
 uint32_t op_ec(Process& p, const uint64_t* w) {
   if (w[2] == 3) return op_x25519(p, w);
-  if (w[2] > 2) return kInvalidParameter;
-  const crypto::EcCurve curve = w[2] == 0 ? crypto::EcCurve::P256 : w[2] == 1 ? crypto::EcCurve::P384 : crypto::EcCurve::P521;
+  // 0 to 2 are crypto::EcCurve's first three, 3 is X25519 above, and from 4 on the curves after P-521 in EcCurve's order
+  if (w[2] > crypto::kEcCurveCount) return kInvalidParameter;
+  const crypto::EcCurve curve = static_cast<crypto::EcCurve>(w[2] < 3 ? w[2] : w[2] - 1);
   const uint32_t fs = crypto::ec_field_size(curve), ps = crypto::ec_point_size(curve);
   UserBytes a(p), b(p), c(p);
   if (uint32_t s = a.fetch(w[3], w[4], 256)) return s;

@@ -23,12 +23,22 @@
 
 namespace crypto {
 
-// Elliptic curve Diffie-Hellman and ECDSA on NIST P-256, P-384 and P-521 (FIPS 186-4 / SEC 2). Points are the uncompressed SEC1
-// form 04 | X | Y. The private-key operations (ecdh, public_key) use a fixed-length Montgomery ladder on a blinded scalar and constant-time field
-// arithmetic; the exceptional-case branches of the group law are not hidden. Verification works on public values only.
-enum class EcCurve : uint8_t { P256, P384, P521 };
+// Elliptic curve Diffie-Hellman and ECDSA on short Weierstrass prime curves y^2 = x^3 + ax + b of cofactor 1: NIST P-256, P-384 and P-521
+// (FIPS 186-4 / SEC 2), and the others CNG names - the Brainpool curves (RFC 5639), P-192 and P-224, secp192k1 and secp256k1 (SEC 2) and the
+// X9.62 prime curves. Points are the uncompressed SEC1 form 04 | X | Y. The private-key operations (ecdh, public_key) use a fixed-length
+// Montgomery ladder on a blinded scalar and constant-time field arithmetic; the exceptional-case branches of the group law are not hidden.
+// Verification works on public values only. Every curve's order has as many bytes as its field, so a private scalar is ec_field_size bytes.
+enum class EcCurve : uint8_t { P256, P384, P521,
+                               BrainpoolP160r1, BrainpoolP160t1, BrainpoolP192r1, BrainpoolP192t1, BrainpoolP224r1, BrainpoolP224t1,
+                               BrainpoolP256r1, BrainpoolP256t1, BrainpoolP320r1, BrainpoolP320t1, BrainpoolP384r1, BrainpoolP384t1,
+                               BrainpoolP512r1, BrainpoolP512t1, P192, P224, Secp192k1, Secp256k1,
+                               X962P192v2, X962P192v3, X962P239v1, X962P239v2, X962P239v3 };
+constexpr uint32_t kEcCurveCount = 26;
 
-constexpr uint32_t ec_field_size(EcCurve c) { return c == EcCurve::P256 ? 32 : c == EcCurve::P384 ? 48 : 66; }
+constexpr uint32_t ec_field_size(EcCurve c) {
+  constexpr uint8_t kSizes[kEcCurveCount] = {32, 48, 66, 20, 20, 24, 24, 28, 28, 32, 32, 40, 40, 48, 48, 64, 64, 24, 28, 24, 32, 24, 24, 30, 30, 30};
+  return static_cast<uint32_t>(c) < kEcCurveCount ? kSizes[static_cast<uint32_t>(c)] : 0;
+}
 constexpr uint32_t ec_point_size(EcCurve c) { return 1 + 2 * ec_field_size(c); }
 constexpr uint32_t kMaxEcField = 66, kMaxEcPoint = 133;
 

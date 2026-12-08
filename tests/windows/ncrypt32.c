@@ -25,6 +25,7 @@
  * signatures. Ends with exit code 42 if every check passed.
  *   i686-w64-mingw32-gcc -O1 -o ncrypt32.exe tests/windows/ncrypt32.c -lncrypt -lbcrypt */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <windows.h>
 #include <bcrypt.h>
@@ -1438,6 +1439,112 @@ static void curve25519(void) {
   BCryptCloseAlgorithmProvider(ecdh, 0);
 }
 
+/* The other named curves of the generic providers, against OpenSSL: Brainpool and secp256k1 keys in the generic blobs, the ECDH secret,
+ * OpenSSL's ECDSA signature, pairs made here, and the list of curve names */
+static int curve_blob(BYTE *blob, DWORD magic, DWORD fs, const char *q, const char *d) {
+  BCRYPT_ECCKEY_BLOB header = {magic, fs};
+  memcpy(blob, &header, sizeof header);
+  DWORD size = sizeof header + from_hex(q, blob + sizeof header, 2 * fs);
+  if (d) size += from_hex(d, blob + size, fs);
+  return (int)size;
+}
+static void other_curves(void) {
+  static const struct { const WCHAR *name; DWORD fs; const char *d_a, *q_a, *q_b, *shared, *signature; } kCurves[] = {
+      {L"brainpoolP256r1", 32,
+       "7ffa3a35a38225f2b0abc21f4d62c4b39018354bd66add23cdeb0b4516b2f80e",
+       "4ffc30d1417c05c68f7d54f03def0551673661b723ca9454081d12469fa3099333e768c378bf54d634b228e1f4221987ae0e0d4c1d95c31d926b99564122b2cb",
+       "6baaa20e5f0b3c10831986f258a1be6f87a254908255379336c324fd9c497c336487b5f36aec3fda181bb5b8f07453dd7d8a823103d266a4b6d78fbd5fdab691",
+       "20283ec48bc9c93f2f7f497261c374ed43277b4969fe3fcd582ec59d887ebc2b",
+       "0703676a1f0d72e19f6a09a206a6fd9627e9914d0fcbe318f73b569d6c4024c988428330a7d6b93800b9ff3505aabe4c8a201ecba516d7b841e35c88be10dc6e"},
+      {L"brainpoolP512t1", 64,
+       "5eeadda9d6fd8dafd51a62df6d7d2b72e4cc4793f37d4dd146de9f14a38fa2a48e033ebb461dc85e9c8c1c11b23434262f13f4384252767e4bf8e8e50d29732c",
+       "9d4bd53bd18b47313bacb98d93ed778b5ea5fe70fd2f192b95e3973786ddfa2ac0282a02e8d044e7d617c466ea17c62c4699876d815a47c9bfd58a4856cdfda9485ff2c7635fc6379239845dc03b7630a43b6ffed2280d89152e7960aae5ed440182cb1fe2e6812155ae3e6fbbc176ad0d006d99285d1bb9616f732a03ecb68f",
+       "8a83898973b9886109e86fada4dbaffb73c81dacf46c6da7e2e150c0a33fb893528af7aedf26dac3e56278fb4d02485a393161216f33122f749cfae850757ac779888c05d9b0e3df9e5dcc6acb6e6d9880908f1e2816a42335738201f340e41038e3fa468f0066034ce42899fc6f99b8ce68d1358742421289a743855c1e262d",
+       "697134b0dfb5b58ab474015fbac994a884923b41bfc24389e7f8bdfb32468a7bd995ef7877b54bfd6a4967ddfaed101938387af9c7f7c36c40bc810762ce1678",
+       "715d9fc8413048b72842f2feef1913d6467701772ea6d221c65f8edde491432012622168b9d026401510cc483e6d68be024dc9f7027ecb17036b759aaaca6042a5ccc243cee4d9cdc0a23370bcdde6aad5fefe4977aa34c2cf08923bb0df15b6a17b0a32517bbc1059249fac7da1660bafbc9b30369574d10f5c03423c4a3608"},
+      {L"secP256k1", 32,
+       "69306742e82357d694427491e0bbcc97040fdd485c104283f29af80d886617cc",
+       "cde4b4e543235757ab718c4ba63de10f146509e703e72d5b495728c8d89925f164ced6ba8658d9c70726f30861b9e7d36d952093ca0be822f434b1f23176ad4f",
+       "18bdd0a86dcc60b9c0c89ab1c887111f76beec553c2328e04f4446a0c297dbcd1538a1bf6853e4e39b43c2933ddad92ef6d67877069be2227742c8bfbf7e58f3",
+       "4ba1d682cf0c4585b7a06e233b26fdebce6ad6a5f9a55a3f36b80b45ff29106e",
+       "cadbf5fbd49b05180f441d19aa7a3714af93196c75dadcfbe5b74bd73eb9b2cb1059b65fe0cd91e000a19c7a1981cb49664d13da4b809c68ef4046a793f14931"},
+  };
+  BYTE digest[32];
+  for (int i = 0; i < 32; ++i) digest[i] = (BYTE)(i * 7 + 3);
+  for (int c = 0; c < 3; ++c) {
+    char what[160];
+    const DWORD fs = kCurves[c].fs;
+    BCRYPT_ALG_HANDLE ecdh = NULL, ecdsa = NULL;
+    BCryptOpenAlgorithmProvider(&ecdh, L"ECDH", NULL, 0);
+    BCryptOpenAlgorithmProvider(&ecdsa, L"ECDSA", NULL, 0);
+    const DWORD name_size = (DWORD)(wcslen(kCurves[c].name) + 1) * 2;
+    snprintf(what, sizeof what, "%ls: BCRYPT_ECC_CURVE_NAME on the generic ECDH and ECDSA providers", kCurves[c].name);
+    check(BCryptSetProperty(ecdh, L"ECCCurveName", (BYTE *)kCurves[c].name, name_size, 0) == 0 &&
+          BCryptSetProperty(ecdsa, L"ECCCurveName", (BYTE *)kCurves[c].name, name_size, 0) == 0, what);
+    BYTE blob[sizeof(BCRYPT_ECCKEY_BLOB) + 3 * 66], out[300], secret_bytes[66];
+    BCRYPT_KEY_HANDLE a = NULL, b = NULL;
+    int size = curve_blob(blob, BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC, fs, kCurves[c].q_a, kCurves[c].d_a);
+    check(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &a, blob, size, 0) == 0, "  OpenSSL's private key imports (generic blob)");
+    size = curve_blob(blob, BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC, fs, kCurves[c].q_b, NULL);
+    check(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &b, blob, size, 0) == 0, "  and the other side's public key");
+    blob[sizeof(BCRYPT_ECCKEY_BLOB) + 3] ^= 1;
+    BCRYPT_KEY_HANDLE bad = NULL;
+    check(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &bad, blob, size, 0) == STATUS_INVALID_PARAMETER, "  a point off the curve does not");
+    if (bad) BCryptDestroyKey(bad);
+    BCRYPT_SECRET_HANDLE secret = NULL;
+    ULONG n = 0;
+    from_hex(kCurves[c].shared, secret_bytes, sizeof secret_bytes);
+    int same = BCryptSecretAgreement(a, b, &secret, 0) == 0 && BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, out, sizeof out, &n, 0) == 0 && n == fs;
+    for (DWORD i = 0; same && i < fs; ++i) same = out[i] == secret_bytes[fs - 1 - i];
+    check(same, "  the ECDH secret is OpenSSL's");
+    if (secret) BCryptDestroySecret(secret);
+    n = 0;
+    check(BCryptExportKey(a, NULL, BCRYPT_ECCPUBLIC_BLOB, out, sizeof out, &n, 0) == 0 && n == sizeof(BCRYPT_ECCKEY_BLOB) + 2 * fs &&
+          ((BCRYPT_ECCKEY_BLOB *)out)->dwMagic == BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC && hex_is(out + sizeof(BCRYPT_ECCKEY_BLOB), 2 * fs, kCurves[c].q_a),
+          "  BCryptExportKey: the generic public blob");
+    BCryptDestroyKey(a);
+    BCryptDestroyKey(b);
+    /* OpenSSL's signature with the ECDSA public key; and one made here */
+    BCRYPT_KEY_HANDLE pub = NULL, pair = NULL;
+    BYTE sig[132];
+    size = curve_blob(blob, BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC, fs, kCurves[c].q_a, NULL);
+    from_hex(kCurves[c].signature, sig, sizeof sig);
+    check(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPUBLIC_BLOB, &pub, blob, size, 0) == 0 &&
+          BCryptVerifySignature(pub, NULL, digest, 32, sig, 2 * fs, 0) == 0, "  OpenSSL's ECDSA signature verifies");
+    digest[0] ^= 1;
+    check(BCryptVerifySignature(pub, NULL, digest, 32, sig, 2 * fs, 0) == STATUS_INVALID_SIGNATURE, "  not for another digest");
+    digest[0] ^= 1;
+    n = 0;
+    check(BCryptGenerateKeyPair(ecdsa, &pair, 0, 0) == 0 && BCryptFinalizeKeyPair(pair, 0) == 0 &&
+          BCryptSignHash(pair, NULL, digest, 32, sig, sizeof sig, &n, 0) == 0 && n == 2 * fs && BCryptVerifySignature(pair, NULL, digest, 32, sig, n, 0) == 0,
+          "  a key pair made here signs, and its signature verifies");
+    DWORD bits = 0;
+    check(BCryptGetProperty(pair, BCRYPT_KEY_LENGTH, (BYTE *)&bits, sizeof bits, &n, 0) == 0 && bits == fs * 8, "  BCRYPT_KEY_LENGTH: the field's bits");
+    WCHAR name[32];
+    check(BCryptGetProperty(pair, L"ECCCurveName", (BYTE *)name, sizeof name, &n, 0) == 0 && wcscmp(name, kCurves[c].name) == 0, "  and its curve's name");
+    BCryptDestroyKey(pub);
+    BCryptDestroyKey(pair);
+    BCryptCloseAlgorithmProvider(ecdh, 0);
+    BCryptCloseAlgorithmProvider(ecdsa, 0);
+  }
+  BCRYPT_ALG_HANDLE ecdsa = NULL;
+  BCryptOpenAlgorithmProvider(&ecdsa, L"ECDSA", NULL, 0);
+  ULONG size = 0;
+  check(BCryptGetProperty(ecdsa, L"ECCCurveNameList", NULL, 0, &size, 0) == 0 && size > sizeof(BCRYPT_ECC_CURVE_NAMES), "BCRYPT_ECC_CURVE_NAME_LIST: its size");
+  BYTE *list = malloc(size);
+  int brainpool = 0, x25519 = 0;
+  if (list && BCryptGetProperty(ecdsa, L"ECCCurveNameList", list, size, &size, 0) == 0) {
+    BCRYPT_ECC_CURVE_NAMES *names = (BCRYPT_ECC_CURVE_NAMES *)list;
+    for (ULONG i = 0; i < names->dwEccCurveNames; ++i) {
+      brainpool |= wcscmp(names->pEccCurveNames[i], L"brainpoolP384t1") == 0;
+      x25519 |= wcscmp(names->pEccCurveNames[i], L"curve25519") == 0;
+    }
+  }
+  check(brainpool && !x25519, "  the names: brainpoolP384t1 among them, and for ECDSA not curve25519");
+  free(list);
+  BCryptCloseAlgorithmProvider(ecdsa, 0);
+}
+
 static void configuration(void) {
   ULONG size = 0;
   PCRYPT_CONTEXTS contexts = NULL;
@@ -1637,6 +1744,7 @@ int main(int argc, char **argv) {
   wrap_and_exponent();
   configuration();
   curve25519();
+  other_curves();
   enumerations(provider);
   check_status(NCryptFreeObject(provider), ERROR_SUCCESS, "NCryptFreeObject of the provider");
   printf(g_failed == 0 ? NAME ": all %d checks passed\n" : NAME ": %d checks passed, some FAILED\n", g_passed);

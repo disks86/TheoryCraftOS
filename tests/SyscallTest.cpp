@@ -26,6 +26,7 @@
 #include "Process/HostArch.hpp"
 #include "Process/Syscall.hpp"
 #include "Process/WindowsSyscalls.hpp"
+#include "Crypto/Ecc.hpp"
 
 using namespace process;
 
@@ -640,8 +641,9 @@ static void test_crypto() {
     CHECK(run({11, 1, K, 16, N, 13, A20, 20, 0xDEAD0000, 37, C, T, 16}) == kNtAccessViolation);
   }
   // Elliptic curves: two key pairs agree on the secret; a signature checks and a changed digest does not
-  for (uint32_t curve = 0; curve <= 2; ++curve) {
-    const uint32_t fs = curve == 0 ? 32 : curve == 1 ? 48 : 66, ps = 1 + 2 * fs;
+  // (the NIST curves, then brainpoolP160r1, brainpoolP256r1, brainpoolP512t1, secp256k1 and x962P239v3: the kernel numbers the curves after P-521 from 4)
+  for (uint32_t curve : {0u, 1u, 2u, 4u, 10u, 17u, 21u, 26u}) {
+    const uint32_t fs = crypto::ec_field_size(static_cast<crypto::EcCurve>(curve < 3 ? curve : curve - 1)), ps = 1 + 2 * fs;
     const uint64_t PA = kBase + 0x100, PB = kBase + 0x180, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500, S2 = kBase + 0x560, SIG = kBase + 0x600, DG = kBase + 0x700;
     CHECK(run({6, 1, curve, 0, 0, 0, 0, 0, 0, PA}) == 0 && run({6, 1, curve, 0, 0, 0, 0, 0, 0, PB}) == 0);
     CHECK(run({6, 2, curve, PA, fs, 0, 0, 0, 0, QA}) == 0 && run({6, 2, curve, PB, fs, 0, 0, 0, 0, QB}) == 0);
@@ -658,7 +660,7 @@ static void test_crypto() {
     CHECK(run({6, 3, curve, PA, fs, QB, ps, 0, 0, S1}) == kNtInvalidParameter);
     CHECK(run({6, 5, curve, QA, ps, DG, 32, SIG, 2 * fs - 1, 0}) == 0xC000A000u);      // truncated signature
   }
-  CHECK(run({6, 1, 5, 0, 0, 0, 0, 0, 0, O}) == kNtInvalidParameter);      // no such curve
+  CHECK(run({6, 1, crypto::kEcCurveCount + 1, 0, 0, 0, 0, 0, 0, O}) == kNtInvalidParameter);      // no such curve
   // Curve25519 (curve 3): RFC 7748's vector (6.1), its "point" 04 || u || zeros, the secret most significant byte first, and an all-zero result refused
   {
     const uint64_t PA = kBase + 0x100, QA = kBase + 0x300, QB = kBase + 0x3A0, S1 = kBase + 0x500;

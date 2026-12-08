@@ -23,10 +23,11 @@
  * DES, two- and three-key triple DES, DESX and RC2 (ECB, CBC, CFB 8 and 64 bit feedback), RC4, RNG, the KDFs of BCryptKeyDerivation (PBKDF2, HKDF, TLS1_1_KDF,
  * TLS1_2_KDF, SP800_108_CTR_HMAC, SP800_56A_CONCAT, CAPI_KDF), BCryptDeriveKeyCapi, AES key wrap (BCRYPT_AES_WRAP_KEY_BLOB),
  * ECDSA and ECDH on P-256, P-384 and P-521, by name or through the generic providers and BCRYPT_ECC_CURVE_NAME (key pairs, the ECC blobs, sign, verify, secret agreement),
- * ECDH on Curve25519 through the generic provider, multi-hash objects, the CNG configuration in the registry (config.inc),
+ * ECDH on Curve25519 and ECDH and ECDSA on the Brainpool, P-192, P-224, secp k1 and X9.62 curves through the generic providers, multi-hash objects, the CNG configuration in the registry (config.inc),
  * DSA (FIPS 186-2 keys of 512 to 1024 bits, FIPS 186-3 keys of 2048 and 3072; the V1, V2 and CryptoAPI blobs, BCRYPT_DSA_PARAMETERS), Diffie-Hellman (512 to 4096 bits;
  * the RFC 2409/3526 groups or a new domain, BCRYPT_DH_PARAMETERS, the DH and CryptoAPI blobs), BCryptDeriveKey with RAW_SECRET, HASH, HMAC, TLS_PRF,
- * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: AES-CCM in chained calls, the Brainpool curves, the
+ * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: AES-CCM in chained calls, the curves whose order is longer than their field,
+ * the WTLS/NUMS/WAPI curves and explicit ones (BCRYPT_ECC_PARAMETERS), the
  * provider-side Get*Interface tables and BCryptSetAuditingInterface (they stay stubs: src/Windows/stubs/bcrypt.inc). Built freestanding over kernel32.dll and ntdll.dll with the OS's
  * mingw compiler. */
 #define WIN32_LEAN_AND_MEAN
@@ -55,6 +56,9 @@ __declspec(dllimport) NTSTATUS NTAPI NtTcosCrypto(ULONG64 *arguments);
 #define ST_ACCESS_DENIED_ ((NTSTATUS)0xC0000022)
 #define ST_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
 #define BCRYPT_MULTI_FLAG_ 0x00000040      /* BCRYPT_MULTI_FLAG */
+#ifndef BCRYPT_ECC_CURVE_NAME_LIST
+#define BCRYPT_ECC_CURVE_NAME_LIST L"ECCCurveNameList"
+#endif
 #ifndef BCRYPT_ECC_CURVE_NAME
 #define BCRYPT_ECC_CURVE_NAME L"ECCCurveName"
 #endif
@@ -240,13 +244,31 @@ static DWORD des_strength(int id) { return id == A_DES ? 56 : id == A_3DES ? 168
 #define RC2_MIN_BYTES 2
 #define RC2_MAX_BYTES 16
 
-/* The elliptic curves: 0 P-256, 1 P-384, 2 P-521, 3 Curve25519 (ECDH only, through the generic provider), with their bits, the bytes of a coordinate
- * and their names (BCRYPT_ECC_CURVE_NAME). A Curve25519 key is laid out as the others are: its point is u and 32 zero bytes. */
+/* The elliptic curves, with their bits, the bytes of a coordinate and their names (BCRYPT_ECC_CURVE_NAME): 0 P-256, 1 P-384, 2 P-521, 3 Curve25519
+ * (ECDH only, through the generic provider; its key is laid out as the others are, its point u and 32 zero bytes), and from 4 the other named curves
+ * of the generic providers, for ECDH and ECDSA both: the Brainpool curves (RFC 5639), P-192 and P-224, secp192k1 and secp256k1, and the X9.62
+ * prime curves (the kernel numbers them so too: src/Crypto/Ecc.hpp, after P-521). From 3 on, their blobs are the generic ones. */
 #define CURVE_25519 3
-static DWORD curve_bits(int curve) { return curve == 0 ? 256 : curve == 1 ? 384 : curve == 2 ? 521 : 255; }
+#define CURVE_COUNT 27
+/* the bits of each curve's p */
+static const WORD kCurveBits[CURVE_COUNT] = {256, 384, 521, 255, 160, 160, 192, 192, 224, 224, 256, 256, 320, 320, 384, 384, 512, 512, 192, 224, 192, 256,
+                                             192, 192, 239, 239, 239};
+static DWORD curve_bits(int curve) { return curve >= 0 && curve < CURVE_COUNT ? kCurveBits[curve] : 0; }
 static DWORD curve_strength(int curve) { return curve == CURVE_25519 ? 253 : curve_bits(curve); }      /* (2^252 + ...: the group's order) */
-static DWORD field_size(int curve) { return curve == 0 ? 32 : curve == 1 ? 48 : curve == 2 ? 66 : 32; }
-static const WCHAR *const curve_names[4][2] = {{L"nistP256", L"secP256r1"}, {L"nistP384", L"secP384r1"}, {L"nistP521", L"secP521r1"}, {L"curve25519", L"curve25519"}};
+static DWORD field_size(int curve) { return curve == 2 ? 66 : (curve_bits(curve) + 7) / 8; }
+/* Each curve's names, the first the one it answers with. Windows names a curve once per standard that defines it. */
+static const struct { const WCHAR *name; BYTE curve; } kCurveNames[] = {
+    {L"nistP256", 0}, {L"secP256r1", 0}, {L"x962P256v1", 0}, {L"nistP384", 1}, {L"secP384r1", 1}, {L"nistP521", 2}, {L"secP521r1", 2}, {L"curve25519", 3},
+    {L"brainpoolP160r1", 4}, {L"brainpoolP160t1", 5}, {L"brainpoolP192r1", 6}, {L"brainpoolP192t1", 7}, {L"brainpoolP224r1", 8}, {L"brainpoolP224t1", 9},
+    {L"brainpoolP256r1", 10}, {L"brainpoolP256t1", 11}, {L"brainpoolP320r1", 12}, {L"brainpoolP320t1", 13}, {L"brainpoolP384r1", 14}, {L"brainpoolP384t1", 15},
+    {L"brainpoolP512r1", 16}, {L"brainpoolP512t1", 17}, {L"nistP192", 18}, {L"secP192r1", 18}, {L"x962P192v1", 18}, {L"nistP224", 19}, {L"secP224r1", 19},
+    {L"secP192k1", 20}, {L"secP256k1", 21}, {L"x962P192v2", 22}, {L"x962P192v3", 23}, {L"x962P239v1", 24}, {L"x962P239v2", 25}, {L"x962P239v3", 26}};
+static const WCHAR *curve_name(int curve) {
+  for (DWORD i = 0; i < sizeof kCurveNames / sizeof kCurveNames[0]; ++i) if (kCurveNames[i].curve == curve) return kCurveNames[i].name;
+  return L"";
+}
+#define MAGIC_ECDSA_PUB_GENERIC 0x50444345u      /* BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC */
+#define MAGIC_ECDSA_PRIV_GENERIC 0x56444345u
 /* BCRYPT_OPAQUE_KEY_BLOB of a symmetric key: its format is the provider's own, meant only for the same provider (Windows' changes between versions).
  * Here it is laid out as a key data blob with a magic of its own ("TCOK"), so that one is not taken for the other. */
 #define MAGIC_OPAQUE_KEY 0x4B4F4354u
@@ -446,8 +468,19 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (wide_equal(property, BCRYPT_HASH_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_length(a->id), out, capacity, result); }
   if (wide_equal(property, BCRYPT_HASH_BLOCK_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_block(a->id), out, capacity, result); }
   if (wide_equal(property, L"IsKeyedHash")) return give_dword(a->hmac || is_mac(a->id), out, capacity, result);
-  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) { if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED; return give_dword(cipher_block(a->id), out, capacity, result); }
+  /* RC4, a stream cipher, works a byte at a time: its block is 1 and its chaining mode BCRYPT_CHAIN_MODE_NA */
+  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) {
+    if (a->id == A_RC4) return give_dword(1, out, capacity, result);
+    if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
+    return give_dword(cipher_block(a->id), out, capacity, result);
+  }
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
+    if (a->id == A_RC4) {
+      WCHAR name[32];
+      xmemset(name, 0, sizeof name);
+      xmemcpy(name, BCRYPT_CHAIN_MODE_NA, sizeof BCRYPT_CHAIN_MODE_NA);
+      return give(name, sizeof name, out, capacity, result);
+    }
     if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
     /* (Windows answers the buffer BCRYPT_CHAINING_MODE takes, 64 bytes, whatever the name's length) */
     WCHAR name[32];
@@ -512,10 +545,41 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     if (key->kind != kind) return ST_NOT_SUPPORTED;
     return ffc_get_parameters(key, out, capacity, result);
   }
+  if (wide_equal(property, BCRYPT_ECC_CURVE_NAME_LIST)) {
+    /* every name the provider takes: a BCRYPT_ECC_CURVE_NAMES, then its array of pointers, then the names (one buffer: the pointers point into it) */
+    if (a->id != A_ECDSA && a->id != A_ECDH) return ST_NOT_SUPPORTED;
+    const DWORD total = sizeof kCurveNames / sizeof kCurveNames[0];
+    DWORD count = 0, chars = 0;
+    for (DWORD i = 0; i < total; ++i) {
+      if (kCurveNames[i].curve == CURVE_25519 && a->id != A_ECDH) continue;
+      ++count;
+      chars += wide_size(kCurveNames[i].name) / 2;
+    }
+    const ULONG need = sizeof(BCRYPT_ECC_CURVE_NAMES) + count * sizeof(LPWSTR) + chars * 2;
+    *result = need;
+    if (!out) return ST_SUCCESS;
+    if (capacity < need) return ST_BUFFER_TOO_SMALL;
+    BCRYPT_ECC_CURVE_NAMES head;
+    head.dwEccCurveNames = count;
+    head.pEccCurveNames = (LPWSTR *)(out + sizeof head);
+    xmemcpy(out, &head, sizeof head);
+    WCHAR *text = (WCHAR *)(out + sizeof head + count * sizeof(LPWSTR));
+    DWORD n = 0;
+    for (DWORD i = 0; i < total; ++i) {
+      if (kCurveNames[i].curve == CURVE_25519 && a->id != A_ECDH) continue;
+      LPWSTR at = text;
+      xmemcpy(out + sizeof head + n * sizeof(LPWSTR), &at, sizeof at);
+      const DWORD size = wide_size(kCurveNames[i].name);
+      xmemcpy(text, kCurveNames[i].name, size);
+      text += size / 2;
+      ++n;
+    }
+    return ST_SUCCESS;
+  }
   if (wide_equal(property, BCRYPT_ECC_CURVE_NAME)) {
     const int curve = key && key->kind == KEY_EC ? key->curve : a->curve;
     if ((a->id != A_ECDSA && a->id != A_ECDH) || curve < 0) return ST_NOT_SUPPORTED;
-    const WCHAR *n = curve_names[curve][0];
+    const WCHAR *n = curve_name(curve);
     return give(n, wide_size(n), out, capacity, result);
   }
   if (wide_equal(property, BCRYPT_PADDING_SCHEMES)) {
@@ -543,6 +607,10 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (!alg && !key) return ST_INVALID_HANDLE;
   Alg *a = alg ? alg : key->alg;
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
+    if (a->id == A_RC4 && input) {      /* (the one mode a stream cipher has) */
+      if (a->pseudo) return ST_ACCESS_DENIED_;
+      return wide_equal((const WCHAR *)input, BCRYPT_CHAIN_MODE_NA) ? ST_SUCCESS : ST_NOT_SUPPORTED;
+    }
     if (!is_block_cipher(a->id) || !input) return ST_INVALID_PARAMETER;
     if (a->pseudo) return ST_ACCESS_DENIED_;
     /* Windows reads the mode's name up to its terminator, whatever size is given (callers pass 0); a name longer than any mode is not one */
@@ -558,8 +626,9 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     return ST_SUCCESS;
   }
   if (wide_equal(property, BCRYPT_ECC_CURVE_NAME)) {
-    /* the generic providers' curve: the NIST prime curves by either of their names, and Curve25519 for ECDH (it has no ECDSA: Windows answers
-     * STATUS_NOT_SUPPORTED); the Brainpool and other named curves are not here */
+    /* the generic providers' curve, by any of its names; Curve25519 for ECDH only (it has no ECDSA: Windows answers STATUS_NOT_SUPPORTED).
+     * Not here: the curves whose order is longer than their field (secP160r1, secP160r2, secP224k1), the WTLS, NUMS and WAPI curves, and
+     * explicit curves (BCRYPT_ECC_PARAMETERS) - Windows' generic providers have those too, and here they answer STATUS_NOT_SUPPORTED. */
     if (key || (a->id != A_ECDSA && a->id != A_ECDH)) return ST_NOT_SUPPORTED;
     if (a->pseudo) return ST_ACCESS_DENIED_;
     if (!input || size < 2) return ST_INVALID_PARAMETER;
@@ -568,10 +637,10 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     const WCHAR *given = (const WCHAR *)input;
     while (n < 31 && n < size / 2 && given[n]) { text[n] = given[n]; ++n; }
     text[n] = 0;
-    for (int c = 0; c < 4; ++c) {
-      if (!wide_equal(text, curve_names[c][0]) && !wide_equal(text, curve_names[c][1])) continue;
-      if (c == CURVE_25519 && a->id != A_ECDH) return ST_NOT_SUPPORTED;
-      a->curve = c;
+    for (DWORD i = 0; i < sizeof kCurveNames / sizeof kCurveNames[0]; ++i) {
+      if (!wide_equal(text, kCurveNames[i].name)) continue;
+      if (kCurveNames[i].curve == CURVE_25519 && a->id != A_ECDH) return ST_NOT_SUPPORTED;
+      a->curve = kCurveNames[i].curve;
       return ST_SUCCESS;
     }
     return ST_NOT_SUPPORTED;
@@ -583,6 +652,14 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     const DWORD bits = *(const DWORD *)input;
     if (bits < 1 || bits > 1024) return ST_INVALID_PARAMETER;
     if (key) key->effective_bits = bits; else a->effective_bits = bits;
+    return ST_SUCCESS;
+  }
+  if (wide_equal(property, BCRYPT_INITIALIZATION_VECTOR)) {
+    /* a key's chaining value, which the next call without an IV starts from; setting it again restarts the chain (a block cipher's key only, of
+     * exactly one block) */
+    if (!key || key->kind != KEY_SYMMETRIC || !is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
+    if (!input || size != cipher_block(a->id)) return ST_INVALID_PARAMETER;
+    xmemcpy(key->vector, input, size);
     return ST_SUCCESS;
   }
   if (wide_equal(property, L"MessageBlockLength")) {
@@ -998,7 +1075,9 @@ EXPORT NTSTATUS WINAPI BCryptImportKey(BCRYPT_ALG_HANDLE h, BCRYPT_KEY_HANDLE im
  * provider any curve's. */
 static int ec_blob_curve(Alg *a, DWORD magic, BOOL private_blob) {
   /* a generic blob is of the provider's curve (Curve25519 has only these) */
-  if (a->id == A_ECDH && a->curve >= 0 && magic == (private_blob ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC)) return a->curve;
+  if (a->curve >= 0 && magic == (a->id == A_ECDH ? (private_blob ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC)
+                                                  : (private_blob ? MAGIC_ECDSA_PRIV_GENERIC : MAGIC_ECDSA_PUB_GENERIC)))
+    return a->curve;
   /* and Windows takes a Curve25519 private blob as a public one: its leading u is read (Wine's test_ECDH imports an exported private blob so) */
   if (!private_blob && a->id == A_ECDH && a->curve == CURVE_25519 && magic == MAGIC_ECDH_PRIV_GENERIC) return a->curve;
   for (int c = 0; c < 3; ++c) {
@@ -1828,8 +1907,9 @@ EXPORT NTSTATUS WINAPI BCryptExportKey(BCRYPT_KEY_HANDLE h, BCRYPT_KEY_HANDLE ex
     if (capacity < need) return ST_BUFFER_TOO_SMALL;
     BCRYPT_ECCKEY_BLOB hd;
     int c = k->curve;
-    if (c == CURVE_25519) hd.dwMagic = priv ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC;      /* (the generic blob: the curve has no magic of its own) */
-    else hd.dwMagic = k->alg->id == A_ECDSA ? (priv ? MAGIC_ECDSA_PRIV(c) : MAGIC_ECDSA_PUB(c)) : (priv ? MAGIC_ECDH_PRIV(c) : MAGIC_ECDH_PUB(c));
+    if (c >= CURVE_25519) {      /* (the generic blobs: these curves have no magic of their own) */
+      hd.dwMagic = k->alg->id == A_ECDSA ? (priv ? MAGIC_ECDSA_PRIV_GENERIC : MAGIC_ECDSA_PUB_GENERIC) : (priv ? MAGIC_ECDH_PRIV_GENERIC : MAGIC_ECDH_PUB_GENERIC);
+    } else hd.dwMagic = k->alg->id == A_ECDSA ? (priv ? MAGIC_ECDSA_PRIV(c) : MAGIC_ECDSA_PUB(c)) : (priv ? MAGIC_ECDH_PRIV(c) : MAGIC_ECDH_PUB(c));
     hd.cbKey = fs;
     xmemcpy(out, &hd, sizeof hd);
     xmemcpy(out + sizeof hd, k->pub + 1, 2 * fs);
@@ -2183,8 +2263,8 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   /* ECB takes no IV: Windows still does the work with one given (and writes the output), then answers STATUS_INVALID_PARAMETER */
   const BOOL ecb_iv = mode == M_ECB && iv != 0;
   if (ecb_iv) iv = 0;
-  if (mode == M_CFB && pad) return ST_INVALID_PARAMETER;
-  BOOL whole = mode != M_CFB;
+  /* CFB takes any length, but with BCRYPT_BLOCK_PADDING it is padded to whole blocks as the other modes are (Windows does so) */
+  BOOL whole = mode != M_CFB || pad;
   ULONG padded = size;
   if (encrypt) {
     if (pad) padded = (size / bs + 1) * bs;
@@ -2583,7 +2663,9 @@ EXPORT NTSTATUS WINAPI BCryptDeriveKey(BCRYPT_SECRET_HANDLE h, LPCWSTR kdf, BCry
     DWORD hl = hash_length(id);
     *result = hl;
     if (!out) return ST_SUCCESS;
-    if (capacity < hl) return ST_BUFFER_TOO_SMALL;
+    /* a smaller buffer takes the digest's first bytes (Windows truncates, and reports the length written) */
+    const DWORD give_n = capacity < hl ? capacity : hl;
+    BYTE digest[64];
     ULONG pre_n = buffers_total(params, KDF_SECRET_PREPEND), app_n = buffers_total(params, KDF_SECRET_APPEND);
     if (pre_n == ~0u || app_n == ~0u) return ST_INVALID_PARAMETER;
     BYTE *m = alloc(pre_n + sec->size + app_n + 1);
@@ -2592,10 +2674,15 @@ EXPORT NTSTATUS WINAPI BCryptDeriveKey(BCRYPT_SECRET_HANDLE h, LPCWSTR kdf, BCry
     xmemcpy(at, sec->bytes, sec->size);
     copy_buffers(params, KDF_SECRET_APPEND, at + sec->size);
     NTSTATUS s;
-    if (!is_hmac) s = hash_buffer(id, 0, 0, FALSE, m, pre_n + sec->size + app_n, out, 0);
-    else if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) s = hash_buffer(id, sec->bytes, sec->size, TRUE, m, pre_n + sec->size + app_n, out, 0);
-    else s = hash_buffer(id, buffer_bytes(hk), buffer_size(hk), TRUE, m, pre_n + sec->size + app_n, out, 0);
+    if (!is_hmac) s = hash_buffer(id, 0, 0, FALSE, m, pre_n + sec->size + app_n, digest, 0);
+    else if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) s = hash_buffer(id, sec->bytes, sec->size, TRUE, m, pre_n + sec->size + app_n, digest, 0);
+    else s = hash_buffer(id, buffer_bytes(hk), buffer_size(hk), TRUE, m, pre_n + sec->size + app_n, digest, 0);
     wipe_and_release(m, pre_n + sec->size + app_n + 1);
+    if (s >= 0) {
+      xmemcpy(out, digest, give_n);
+      *result = give_n;
+    }
+    xmemset(digest, 0, sizeof digest);
     return s;
   }
   if (flags) return ST_INVALID_PARAMETER;      /* (the flag belongs to BCRYPT_KDF_HMAC) */
@@ -2778,13 +2865,6 @@ EXPORT NTSTATUS WINAPI BCryptKeyDerivation(BCRYPT_KEY_HANDLE h, BCryptBufferDesc
 
 EXPORT VOID WINAPI BCryptFreeBuffer(PVOID buffer) { release(buffer); }
 
-EXPORT NTSTATUS WINAPI BCryptGetFipsAlgorithmMode(BOOLEAN *enabled) {
-  if (!enabled) return ST_INVALID_PARAMETER;
-  *enabled = FALSE;
-  return ST_SUCCESS;
-}
-
-
 /* BCryptEnumAlgorithms: the operations are the CRYPT_*_OPERATION flags (cipher 1, hash 2, asymmetric encryption 4, secret agreement 8, signature 16, rng 32, key derivation 64). */
 EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRYPT_ALGORITHM_IDENTIFIER **list, ULONG flags) {
   static const struct { const WCHAR *name; ULONG cls, ops; } table[] = {
@@ -2792,7 +2872,7 @@ EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRY
       {L"AES-CMAC", 2, 2}, {L"AES-GMAC", 2, 2}, {L"RSA", 3, 4 | 16}, {L"ECDH_P256", 4, 8}, {L"ECDH_P384", 4, 8}, {L"ECDH_P521", 4, 8}, {L"ECDH", 4, 8},
       {L"DH", 4, 8}, {L"DSA", 3, 16}, {L"ECDSA_P256", 3, 16}, {L"ECDSA_P384", 3, 16}, {L"ECDSA_P521", 3, 16}, {L"ECDSA", 3, 16}, {L"RNG", 6, 32}, {L"PBKDF2", 5, 64}, {L"HKDF", 5, 64},
       {L"CAPI_KDF", 5, 64}, {L"SP800_108_CTR_HMAC", 5, 64}, {L"SP800_56A_CONCAT", 5, 64}, {L"TLS1_1_KDF", 5, 64}, {L"TLS1_2_KDF", 5, 64}};
-  if (!count || !list || flags) return ST_INVALID_PARAMETER;
+  if (!count || !list || flags || (operations & ~(ULONG)0x7f)) return ST_INVALID_PARAMETER;      /* (the seven BCRYPT_*_OPERATION bits) */
   ULONG n = 0, chars = 0;
   for (ULONG i = 0; i < sizeof table / sizeof table[0]; ++i) if (!operations || (table[i].ops & operations)) { ++n; chars += wide_size(table[i].name); }
   BYTE *block = alloc(n * sizeof(BCRYPT_ALGORITHM_IDENTIFIER) + chars + 1);

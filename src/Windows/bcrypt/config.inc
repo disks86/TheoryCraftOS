@@ -1375,3 +1375,29 @@ EXPORT NTSTATUS WINAPI BCryptUnregisterConfigChangeNotify(HANDLE event) {
   CloseHandle(event);
   return ST_SUCCESS;
 }
+
+/* The FIPS policy, where Windows keeps it: HKLM\SYSTEM\CurrentControlSet\Control\Lsa\FIPSAlgorithmPolicy, Enabled (Vista and later), or the older
+ * Lsa value FIPSAlgorithmPolicy. Not set is not enabled. */
+EXPORT NTSTATUS WINAPI BCryptGetFipsAlgorithmMode(BOOLEAN *enabled) {
+  if (!enabled) return ST_INVALID_PARAMETER;
+  *enabled = FALSE;
+  static const WCHAR *const keys[2] = {L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\FIPSAlgorithmPolicy",
+                                       L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Control\\Lsa"};
+  static const WCHAR *const values[2] = {L"Enabled", L"FIPSAlgorithmPolicy"};
+  for (int i = 0; i < 2; ++i) {
+    UNICODE_STRING name;
+    unicode_of(&name, keys[i]);
+    OBJECT_ATTRIBUTES attributes;
+    xmemset(&attributes, 0, sizeof attributes);
+    attributes.Length = sizeof attributes;
+    attributes.ObjectName = &name;
+    attributes.Attributes = OBJ_CASE_INSENSITIVE;
+    HANDLE key;
+    if (NtOpenKey(&key, CFG_KEY_READ, &attributes) < 0) continue;
+    DWORD value = 0;
+    NTSTATUS s = reg_read_dword(key, values[i], &value);
+    NtClose(key);
+    if (s >= 0) { *enabled = value != 0; break; }
+  }
+  return ST_SUCCESS;
+}

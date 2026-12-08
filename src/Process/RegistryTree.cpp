@@ -159,6 +159,7 @@ void RegistryTree::make_defaults(uint64_t now) {
                                        // (the 32-bit view's own copies of the keys below that programs read: SOFTWARE\Microsoft is redirected)
                                        "MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders", "MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", "MACHINE\\SYSTEM\\CurrentControlSet\\Control", "MACHINE\\SYSTEM\\CurrentControlSet\\Services",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions",
+                                       "MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\FIPSAlgorithmPolicy",      // (Enabled: below)
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Hardware Profiles\\Current",
                                        "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters", "MACHINE\\SYSTEM\\CurrentControlSet\\Services\\Dnscache\\Parameters",      // (the network stack's settings: programs watch these keys for DNS changes, Chromium refuses to without the first)
                                        "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList", "MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", "USER\\.DEFAULT", "USER\\S-1-5-21-0-0-0-1000\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders",
@@ -309,6 +310,15 @@ void RegistryTree::make_defaults(uint64_t now) {
     policy.append(values.view());
     policy.put32(0x45);
     set_value(product, StringView("ProductPolicy"), 3 /* REG_BINARY */, policy.view(), now);
+  }
+  // The FIPS policy (Enabled, 0 by default) that BCryptGetFipsAlgorithmMode and CryptoAPI read: set only when it is not there, since it is the
+  // administrator's setting to change.
+  uint32_t fips = 0;
+  if (resolve(kRoot, StringView("MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Lsa\\FIPSAlgorithmPolicy"), false, now, &fips, &created) == kRegSuccess &&
+      !find_value(fips, StringView("Enabled"))) {
+    ByteBuffer zero(allocator_);
+    zero.put32(0);
+    set_value(fips, StringView("Enabled"), 4 /* REG_DWORD */, zero.view(), now);
   }
   // What Windows makes again at every boot is volatile there too: it is not saved (RegistryStore.hpp).
   static const char* const kVolatile[] = {"MACHINE\\HARDWARE", "USER\\S-1-5-21-0-0-0-1000\\Volatile Environment"};
