@@ -191,24 +191,75 @@ uint32_t op_aes(Process& p, const uint64_t* w) {
   return kSuccess;
 }
 
-// DES, two-key and three-key triple DES. w[1..]: mode (0 ECB, 1 CBC, 2 CFB-64, 3 CFB-8), encrypt, key, key len (8, 16 or 24), iv (8 bytes,
-// updated with the chaining value for the next call; 0 for ECB), in, out, length (whole blocks for ECB and CBC).
+// The modes of the 8-byte block ciphers over `d`, with `chain` the IV or chaining value (carried to the next call). Mode 0 ECB, 1 CBC,
+// 2 CFB-64 (a last partial block uses part of the key stream and ends the chain), 3 CFB-8.
+template <typename Cipher>
+void run_block8(const Cipher& cipher, uint64_t mode, bool encrypt, ByteView d, uint8_t chain[8]) {
+  uint8_t in[8], out[8];
+  if (mode == 3) {      // the register shifts by one byte of ciphertext
+    for (uint64_t i = 0; i < d.size(); ++i) {
+      cipher.encrypt_block(chain, out);
+      const uint8_t c = encrypt ? uint8_t(d[i] ^ out[0]) : d[i];
+      d[i] = uint8_t(d[i] ^ out[0]);
+      for (uint32_t j = 0; j < 7; ++j) chain[j] = chain[j + 1];
+      chain[7] = c;
+    }
+    return;
+  }
+  if (mode == 2) {
+    for (uint64_t off = 0; off < d.size(); off += 8) {
+      cipher.encrypt_block(chain, out);
+      const uint64_t n = d.size() - off < 8 ? d.size() - off : 8;
+      for (uint64_t i = 0; i < n; ++i) {
+        const uint8_t c = encrypt ? uint8_t(d[off + i] ^ out[i]) : d[off + i];
+        d[off + i] = uint8_t(d[off + i] ^ out[i]);
+        chain[i] = c;
+      }
+    }
+    return;
+  }
+  for (uint64_t off = 0; off < d.size(); off += 8) {
+    for (uint32_t i = 0; i < 8; ++i) in[i] = d[off + i];
+    if (mode == 0) {
+      if (encrypt) cipher.encrypt_block(in, out); else cipher.decrypt_block(in, out);
+    } else if (encrypt) {
+      for (uint32_t i = 0; i < 8; ++i) in[i] = uint8_t(in[i] ^ chain[i]);
+      cipher.encrypt_block(in, out);
+      for (uint32_t i = 0; i < 8; ++i) chain[i] = out[i];
+    } else {
+      cipher.decrypt_block(in, out);
+      for (uint32_t i = 0; i < 8; ++i) {
+        out[i] = uint8_t(out[i] ^ chain[i]);
+        chain[i] = in[i];
+      }
+    }
+    for (uint32_t i = 0; i < 8; ++i) d[off + i] = out[i];
+  }
+}
+
+// The 8-byte block ciphers: DES, two-key and three-key triple DES, DESX and RC2. w[1..]: mode (0 ECB, 1 CBC, 2 CFB-64, 3 CFB-8),
+// encrypt, key, key len, iv (8 bytes, updated with the chaining value for the next call; 0 for ECB), in, out, length (whole blocks for
+// ECB and CBC), cipher (0 the DES family by key length: 8, 16 or 24 bytes; 1 DESX, 24 bytes; 2 RC2, 1 to 128 bytes), and for RC2 the
+// effective key length in bits (1 to 1024).
 uint32_t op_des(Process& p, const uint64_t* w) {
   UserBytes key(p), data(p);
-  if (w[1] > 3 || w[8] > kMaxData) [[unlikely]] {
+  if (w[1] > 3 || w[8] > kMaxData || w[9] > 2) [[unlikely]] {
     return kInvalidParameter;
   }
-  if (uint32_t s = key.fetch(w[3], w[4], 24)) [[unlikely]] {
+  if (uint32_t s = key.fetch(w[3], w[4], 128)) [[unlikely]] {
     return s;
   }
   crypto::TripleDes des;
-  if (!des.set_key(key.view())) [[unlikely]] {
+  crypto::Desx desx;
+  crypto::Rc2 rc2;
+  const bool keyed = w[9] == 0 ? des.set_key(key.view()) : w[9] == 1 ? desx.set_key(key.view())
+                                                                     : w[10] <= 1024 && rc2.set_key(key.view(), uint32_t(w[10]));
+  if (!keyed) [[unlikely]] {
     return kInvalidParameter;
   }
   if (uint32_t s = data.fetch(w[6], w[8])) [[unlikely]] {
     return s;
   }
-  const bool encrypt = w[2] != 0;
   const uint64_t mode = w[1];
   uint8_t chain[8] = {};
   if (mode != 0) {
@@ -223,44 +274,9 @@ uint32_t op_des(Process& p, const uint64_t* w) {
   if (mode < 2 && d.size() % 8 != 0) [[unlikely]] {
     return kInvalidParameter;
   }
-  uint8_t in[8], out[8];
-  if (mode == 3) {      // CFB with 8-bit feedback: the register shifts by one byte of ciphertext
-    for (uint64_t i = 0; i < d.size(); ++i) {
-      des.encrypt_block(chain, out);
-      const uint8_t c = encrypt ? uint8_t(d[i] ^ out[0]) : d[i];
-      d[i] = uint8_t(d[i] ^ out[0]);
-      for (uint32_t j = 0; j < 7; ++j) chain[j] = chain[j + 1];
-      chain[7] = c;
-    }
-  } else if (mode == 2) {      // CFB-64; a last partial block uses part of the key stream and ends the chain
-    for (uint64_t off = 0; off < d.size(); off += 8) {
-      des.encrypt_block(chain, out);
-      const uint64_t n = d.size() - off < 8 ? d.size() - off : 8;
-      for (uint64_t i = 0; i < n; ++i) {
-        const uint8_t c = encrypt ? uint8_t(d[off + i] ^ out[i]) : d[off + i];
-        d[off + i] = uint8_t(d[off + i] ^ out[i]);
-        chain[i] = c;
-      }
-    }
-  } else {
-    for (uint64_t off = 0; off < d.size(); off += 8) {
-      for (uint32_t i = 0; i < 8; ++i) in[i] = d[off + i];
-      if (mode == 0) {
-        if (encrypt) des.encrypt_block(in, out); else des.decrypt_block(in, out);
-      } else if (encrypt) {
-        for (uint32_t i = 0; i < 8; ++i) in[i] = uint8_t(in[i] ^ chain[i]);
-        des.encrypt_block(in, out);
-        for (uint32_t i = 0; i < 8; ++i) chain[i] = out[i];
-      } else {
-        des.decrypt_block(in, out);
-        for (uint32_t i = 0; i < 8; ++i) {
-          out[i] = uint8_t(out[i] ^ chain[i]);
-          chain[i] = in[i];
-        }
-      }
-      for (uint32_t i = 0; i < 8; ++i) d[off + i] = out[i];
-    }
-  }
+  if (w[9] == 0) run_block8(des, mode, w[2] != 0, d, chain);
+  else if (w[9] == 1) run_block8(desx, mode, w[2] != 0, d, chain);
+  else run_block8(rc2, mode, w[2] != 0, d, chain);
   if (uint32_t s = put(p, w[7], data.view())) [[unlikely]] {
     return s;
   }

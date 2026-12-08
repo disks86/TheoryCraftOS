@@ -123,4 +123,33 @@ class TripleDes {
   uint32_t keys_ = 0;
 };
 
+// DESX (RSA Data Security; the cipher CryptoAPI and CNG call DESX): a 24-byte key is the DES key, the input whitening and the output
+// whitening, and a block is out_white ^ DES(in_white ^ x).
+class Desx {
+ public:
+  // False for a key that is not 24 bytes.
+  [[nodiscard]] bool set_key(ConstByteView key);
+  void encrypt_block(const uint8_t in[8], uint8_t out[8]) const { block(in, out, false); }
+  void decrypt_block(const uint8_t in[8], uint8_t out[8]) const { block(in, out, true); }
+
+ private:
+  void block(const uint8_t in[8], uint8_t out[8], bool decrypt) const;
+  Des des_;
+  uint8_t in_white_[8] = {};
+  uint8_t out_white_[8] = {};
+};
+
+// RC2 (RFC 2268): a key of 1 to 128 bytes, with an effective key length of 1 to 1024 bits that limits the search space of the expanded key
+// (CryptoAPI's "effective key length"). Blocks are 8 bytes, little-endian 16-bit words.
+class Rc2 {
+ public:
+  // False for a key outside 1..128 bytes or an effective length outside 1..1024 bits.
+  [[nodiscard]] bool set_key(ConstByteView key, uint32_t effective_bits);
+  void encrypt_block(const uint8_t in[8], uint8_t out[8]) const;
+  void decrypt_block(const uint8_t in[8], uint8_t out[8]) const;
+
+ private:
+  uint16_t k_[64] = {};
+};
+
 }  // namespace crypto
