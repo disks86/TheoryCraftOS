@@ -86,6 +86,6 @@ class Mont {
 using MontRsa = Mont<130>;   // up to 4160-bit moduli
 using MontRsaKey = Mont<514>;   // up to 16448-bit moduli: the largest RSA keys Windows' key storage makes (16384 bits)
 using MontRsaPrime = Mont<258>; // their primes
-using MontEc = Mont<12>;     // up to 384 bits
+using MontEc = Mont<17>;     // up to 544 bits: P-521
 
 }  // namespace crypto

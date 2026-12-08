@@ -24,8 +24,10 @@
 namespace process::windowsabi {
 
 // NtTcosCrypto(PVOID arguments): `arguments` points to 14 numbers of 8 bytes, the first is the operation, the others are its parameters (pointers into the program's memory, lengths,
-// small codes; see WindowsCrypto.cpp for each operation). Algorithms: 0 MD5, 1 SHA-1, 2 SHA-256, 3 SHA-384, 4 SHA-512, 5 SHA-224, 6 MD4.
-//   1 hash or HMAC   2 PBKDF2   3 HKDF   4 AES (ECB, CBC, CFB-128)   5 AES-GCM   6 elliptic curves (P-256, P-384: keys, ECDH, ECDSA)   7 RSA signature verification
+// small codes; see WindowsCrypto.cpp for each operation). Algorithms: 0 MD5, 1 SHA-1, 2 SHA-256, 3 SHA-384, 4 SHA-512, 5 SHA-224, 6 MD4, 7 MD2, 8 AES-CMAC.
+//   1 hash, HMAC or CMAC   2 PBKDF2   3 HKDF   4 AES (ECB, CBC, CFB-128)   5 AES-GCM   6 elliptic curves (keys, ECDH, ECDSA)   7 RSA signature verification
+//   8 RSA private keys   9 the 8-byte block ciphers (DES, triple DES, DESX, RC2)   10 one piece of AES-GCM (chained calls, short tags, GMAC)   11 AES-CCM
+//   12 DSA (domain parameters, keys, signatures)   13 modular exponentiation (Diffie-Hellman)
 uint32_t nt_tcos_crypto(Process& p, const SyscallRequest& r);
 
 }  // namespace process::windowsabi

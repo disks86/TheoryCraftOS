@@ -18,6 +18,7 @@
 #include "Process/WindowsCrypto.hpp"
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Dsa.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Random.hpp"
 #include "Crypto/Rsa.hpp"
@@ -76,21 +77,70 @@ class HostRandom final : public crypto::IRandom {
 
 uint32_t put(Process& p, uint64_t address, ConstByteView bytes) { return p.write_user(address, bytes) ? kSuccess : kAccessViolation; }
 
+// HMAC (RFC 2104) over a hash that crypto::hmac does not take: `digest` hashes a whole message into `size` bytes, `block` is its block size.
+template <typename Digest>
+bool hmac_of(Process& p, Digest digest, uint32_t size, uint32_t block, ConstByteView key, ConstByteView data, uint8_t* out) {
+  uint8_t k[64] = {}, inner_digest[crypto::kMaxHashSize];
+  if (key.size() > block) {
+    digest(key, k);
+  } else {
+    for (uint64_t i = 0; i < key.size(); ++i) k[i] = key[i];
+  }
+  ByteBuffer message(p.files().allocator());
+  if (!message.put_zeros(block + (data.size() > size ? data.size() : size))) [[unlikely]] {
+    return false;
+  }
+  ByteView m = message.writable_view();
+  for (uint32_t i = 0; i < block; ++i) m[i] = uint8_t(k[i] ^ 0x36);
+  for (uint64_t i = 0; i < data.size(); ++i) m[block + i] = data[i];
+  digest(ConstByteView(m.data(), block + data.size()), inner_digest);
+  for (uint32_t i = 0; i < block; ++i) m[i] = uint8_t(k[i] ^ 0x5c);
+  for (uint32_t i = 0; i < size; ++i) m[block + i] = inner_digest[i];
+  digest(ConstByteView(m.data(), block + size), out);
+  return true;
+}
+
+// w: algorithm (0..5 hash_kind's, 6 MD4, 7 MD2, 8 AES-CMAC), flags (1: HMAC), data, len, key (HMAC and CMAC), len, out (the hash's size; 16 for CMAC)
 uint32_t op_hash(Process& p, const uint64_t* w) {
   uint8_t digest[crypto::kMaxHashSize];
   UserBytes data(p), key(p);
-  if (uint32_t s = data.fetch(w[3], w[4])) return s;
-  uint32_t size = 0;
-  if (w[1] == 6) {      // MD4
-    if (w[2] & 1) return kNotSupported;
-    crypto::md4(data.view(), digest);
-    size = 16;
+  if (uint32_t s = data.fetch(w[3], w[4])) [[unlikely]] {
+    return s;
+  }
+  uint32_t size = 16;
+  if (w[1] == 6 || w[1] == 7) {      // MD4 and MD2: blocks of 64 and 16 bytes
+    auto md4 = [](ConstByteView d, uint8_t* o) { crypto::md4(d, o); };
+    auto md2 = [](ConstByteView d, uint8_t* o) { crypto::md2(d, o); };
+    if (w[2] & 1) {
+      if (uint32_t s = key.fetch(w[5], w[6])) [[unlikely]] {
+        return s;
+      }
+      const bool made = w[1] == 6 ? hmac_of(p, md4, 16, 64, key.view(), data.view(), digest) : hmac_of(p, md2, 16, 16, key.view(), data.view(), digest);
+      if (!made) [[unlikely]] {
+        return kNoResources;
+      }
+    } else if (w[1] == 6) {
+      crypto::md4(data.view(), digest);
+    } else {
+      crypto::md2(data.view(), digest);
+    }
+  } else if (w[1] == 8) {
+    if (uint32_t s = key.fetch(w[5], w[6], 32)) [[unlikely]] {
+      return s;
+    }
+    if (!crypto::aes_cmac(key.view(), data.view(), digest)) [[unlikely]] {
+      return kInvalidParameter;
+    }
   } else {
     crypto::HashKind kind;
-    if (!hash_kind(w[1], &kind)) return kInvalidParameter;
+    if (!hash_kind(w[1], &kind)) [[unlikely]] {
+      return kInvalidParameter;
+    }
     size = crypto::hash_size(kind);
     if (w[2] & 1) {
-      if (uint32_t s = key.fetch(w[5], w[6])) return s;
+      if (uint32_t s = key.fetch(w[5], w[6])) [[unlikely]] {
+        return s;
+      }
       crypto::hmac(kind, key.view(), data.view(), digest);
     } else {
       crypto::hash(kind, data.view(), digest);
@@ -305,11 +355,124 @@ uint32_t op_gcm(Process& p, const uint64_t* w) {
   return put(p, w[10], data.view());
 }
 
-// w: sub-operation, curve, A, A len, B, B len, C, C len, out
+// One piece of an AES-GCM message (NIST SP 800-38D), for CNG's one-shot and chained calls and for GMAC.
+// w: encrypt, key, key len (16, 24 or 32), nonce (12 bytes), aad, aad len, in, length, out, GHASH value (16 bytes, read and written back),
+//    tag, the bytes of AAD (low 32 bits) and of data (high 32 bits) taken by the earlier pieces, flags (1: the last piece, and the tag's
+//    length in bits 8..15, 1 to 16).
+// The AAD comes before any data, and every piece of AAD or data but the last must be whole blocks. On the last piece the tag is written
+// when encrypting and checked (its first `tag length` bytes, in constant time) when decrypting, before the data of a one-piece message is
+// given out; the pieces before it were given out already, as CNG does.
+uint32_t op_gcm_step(Process& p, const uint64_t* w) {
+  const uint64_t aad_before = w[12] & 0xFFFFFFFFu, data_before = w[12] >> 32;
+  const bool last = (w[13] & 1) != 0;
+  const uint64_t tag_length = (w[13] >> 8) & 0xFF;
+  if (w[13] & ~uint64_t(0xFF01) || (last && (tag_length == 0 || tag_length > 16)) || w[8] > kMaxData) [[unlikely]] {
+    return kInvalidParameter;
+  }
+  UserBytes key(p), nonce(p), aad(p), data(p);
+  if (uint32_t s = key.fetch(w[2], w[3], 32)) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = nonce.fetch(w[4], 12)) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = aad.fetch(w[5], w[6])) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = data.fetch(w[7], w[8])) [[unlikely]] {
+    return s;
+  }
+  // AAD only before the data, and only after whole blocks of it; data only after whole blocks; the 32-bit counter must not run out.
+  if ((aad.size() && (data_before || aad_before % 16)) || (data.size() && data_before % 16) || data_before / 16 + (data.size() + 15) / 16 > 0xFFFFFFFDull)
+      [[unlikely]] {
+    return kInvalidParameter;
+  }
+  crypto::AesGcm gcm;
+  if (!gcm.set_key(key.view())) [[unlikely]] {
+    return kInvalidParameter;
+  }
+  uint8_t y[16];
+  if (!p.read_user(w[10], ByteView(y, 16))) [[unlikely]] {
+    return kAccessViolation;
+  }
+  const bool encrypt = w[1] != 0;
+  ByteView d = data.writable();
+  gcm.ghash(y, aad.view());
+  if (!encrypt) gcm.ghash(y, ConstByteView(d));
+  gcm.ctr_at(nonce.view().data(), data_before / 16, d);
+  if (encrypt) gcm.ghash(y, ConstByteView(d));
+  if (last) {
+    uint8_t tag[16];
+    gcm.finish(nonce.view().data(), y, aad_before + aad.size(), data_before + d.size(), tag);
+    if (encrypt) {
+      if (uint32_t s = put(p, w[11], ConstByteView(tag, tag_length))) [[unlikely]] {
+        return s;
+      }
+    } else {
+      uint8_t given[16];
+      if (!p.read_user(w[11], ByteView(given, tag_length))) [[unlikely]] {
+        return kAccessViolation;
+      }
+      if (!crypto::equal_constant_time(tag, given, uint32_t(tag_length))) [[unlikely]] {
+        return kAuthTagMismatch;
+      }
+    }
+  }
+  if (uint32_t s = put(p, w[9], data.view())) [[unlikely]] {
+    return s;
+  }
+  return put(p, w[10], ConstByteView(y, 16));
+}
+
+// AES-CCM (NIST SP 800-38C). w: encrypt, key, key len (16, 24 or 32), nonce, len (7 to 13), aad, len, in, length, out, tag, tag length
+// (4 to 16, even; written when encrypting, checked before any data is given out when decrypting).
+uint32_t op_ccm(Process& p, const uint64_t* w) {
+  if (w[9] > kMaxData || !crypto::aes_ccm_sizes(w[5], w[12], w[9])) [[unlikely]] {
+    return kInvalidParameter;
+  }
+  UserBytes key(p), nonce(p), aad(p), data(p), tag(p);
+  if (uint32_t s = key.fetch(w[2], w[3], 32)) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = nonce.fetch(w[4], w[5])) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = aad.fetch(w[6], w[7])) [[unlikely]] {
+    return s;
+  }
+  if (uint32_t s = data.fetch(w[8], w[9])) [[unlikely]] {
+    return s;
+  }
+  crypto::Aes aes;
+  if (!aes.set_key(key.view())) [[unlikely]] {
+    return kInvalidParameter;
+  }
+  if (w[1]) {
+    if (!tag.zeroed(w[12])) [[unlikely]] {
+      return kNoResources;
+    }
+    if (!crypto::aes_ccm_seal(aes, nonce.view(), aad.view(), data.writable(), tag.writable())) [[unlikely]] {
+      return kInvalidParameter;
+    }
+    if (uint32_t s = put(p, w[10], data.view())) [[unlikely]] {
+      return s;
+    }
+    return put(p, w[11], tag.view());
+  }
+  if (uint32_t s = tag.fetch(w[11], w[12])) [[unlikely]] {
+    return s;
+  }
+  if (!crypto::aes_ccm_open(aes, nonce.view(), aad.view(), data.writable(), tag.view())) [[unlikely]] {
+    return kAuthTagMismatch;
+  }
+  return put(p, w[10], data.view());
+}
+
+// w: sub-operation, curve (0 P-256, 1 P-384, 2 P-521), A, A len, B, B len, C, C len, out
 // 1 new private scalar -> out   2 public point of A (private)   3 ECDH of A (private) with B (peer point) -> X   4 sign digest B with A (private) -> r|s   5 verify: public A, digest B, signature C
 uint32_t op_ec(Process& p, const uint64_t* w) {
-  if (w[2] > 1) return kInvalidParameter;
-  const crypto::EcCurve curve = w[2] == 0 ? crypto::EcCurve::P256 : crypto::EcCurve::P384;
+  if (w[2] > 2) return kInvalidParameter;
+  const crypto::EcCurve curve = w[2] == 0 ? crypto::EcCurve::P256 : w[2] == 1 ? crypto::EcCurve::P384 : crypto::EcCurve::P521;
   const uint32_t fs = crypto::ec_field_size(curve), ps = crypto::ec_point_size(curve);
   UserBytes a(p), b(p), c(p);
   if (uint32_t s = a.fetch(w[3], w[4], 256)) return s;
@@ -339,6 +502,80 @@ uint32_t op_ec(Process& p, const uint64_t* w) {
       return crypto::ecdsa_verify(curve, a.view(), b.view().data(), uint32_t(b.size()), c.view().first(fs), c.view().subview(fs, fs)) ? kSuccess : kInvalidSignature;
     default: return kInvalidParameter;
   }
+}
+
+// DSA. w1: 1 new domain parameters (w2 the standard: 2 FIPS 186-2, 4 FIPS 186-4; w3 p, w4 p's length, w5 q, w6 q's length, w7 g, w8 the seed,
+// w9 its length, w10 the counter as 4 little-endian bytes: all written), 2 a new key pair (w2 p, w3 p's length, w4 q, w5 q's length, w6 g;
+// w7 x and w8 y written), 3 y from x (as 2 with w7 x read), 4 sign (as 2 with w7 x, w8 the digest, w9 its length, w10 r || s written),
+// 5 verify (as 4 with w7 y and w10 r || s read; kInvalidSignature when it does not verify).
+uint32_t op_dsa(Process& p, const uint64_t* w) {
+  HostRandom random(p);
+  if (w[1] == 1) {
+    if (w[2] != 2 && w[2] != 4) return kInvalidParameter;
+    if (w[4] > crypto::kFfcMaxBytes || w[6] > crypto::kDsaMaxGroupBytes || w[9] < 20 || w[9] > 64) return kInvalidParameter;
+    UserBytes pb(p), qb(p), gb(p), seed(p);
+    if (!pb.zeroed(w[4]) || !qb.zeroed(w[6]) || !gb.zeroed(w[4]) || !seed.zeroed(w[9])) return kNoResources;
+    uint32_t counter = 0;
+    const crypto::DsaStandard standard = w[2] == 2 ? crypto::DsaStandard::Fips186_2 : crypto::DsaStandard::Fips186_4;
+    if (!crypto::dsa_generate_domain(standard, random, pb.writable(), qb.writable(), gb.writable(), seed.writable(), &counter)) return kInvalidParameter;
+    const uint8_t count[4] = {uint8_t(counter), uint8_t(counter >> 8), uint8_t(counter >> 16), uint8_t(counter >> 24)};
+    if (uint32_t s = put(p, w[3], pb.view())) return s;
+    if (uint32_t s = put(p, w[5], qb.view())) return s;
+    if (uint32_t s = put(p, w[7], gb.view())) return s;
+    if (uint32_t s = put(p, w[8], seed.view())) return s;
+    return put(p, w[10], ConstByteView(count, 4));
+  }
+  if (w[1] < 2 || w[1] > 5) return kInvalidParameter;
+  UserBytes pb(p), qb(p), gb(p);
+  if (uint32_t s = pb.fetch(w[2], w[3], crypto::kFfcMaxBytes)) return s;
+  if (uint32_t s = qb.fetch(w[4], w[5], crypto::kDsaMaxGroupBytes)) return s;
+  if (uint32_t s = gb.fetch(w[6], w[3], crypto::kFfcMaxBytes)) return s;
+  if (pb.size() < 64 || qb.size() == 0) return kInvalidParameter;
+  const crypto::DsaDomain domain{pb.view(), qb.view(), gb.view()};
+  switch (w[1]) {
+    case 2: {
+      UserBytes x(p), y(p);
+      if (!x.zeroed(qb.size()) || !y.zeroed(pb.size())) return kNoResources;
+      if (!crypto::dsa_generate_key(domain, random, x.writable(), y.writable())) return kInvalidParameter;
+      if (uint32_t s = put(p, w[7], x.view())) return s;
+      return put(p, w[8], y.view());
+    }
+    case 3: {
+      UserBytes x(p), y(p);
+      if (uint32_t s = x.fetch(w[7], qb.size(), crypto::kDsaMaxGroupBytes)) return s;
+      if (!y.zeroed(pb.size())) return kNoResources;
+      if (!crypto::ffc_pow(pb.view(), gb.view(), x.view(), true, y.writable())) return kInvalidParameter;
+      return put(p, w[8], y.view());
+    }
+    case 4: {
+      UserBytes x(p), digest(p), signature(p);
+      if (uint32_t s = x.fetch(w[7], qb.size(), crypto::kDsaMaxGroupBytes)) return s;
+      if (uint32_t s = digest.fetch(w[8], w[9], 1024)) return s;
+      if (digest.size() == 0) return kInvalidParameter;
+      if (!signature.zeroed(2 * qb.size())) return kNoResources;
+      if (!crypto::dsa_sign(domain, x.view(), digest.view(), random, signature.writable())) return kInvalidParameter;
+      return put(p, w[10], signature.view());
+    }
+    default: {
+      UserBytes y(p), digest(p), signature(p);
+      if (uint32_t s = y.fetch(w[7], pb.size(), crypto::kFfcMaxBytes)) return s;
+      if (uint32_t s = digest.fetch(w[8], w[9], 1024)) return s;
+      if (uint32_t s = signature.fetch(w[10], 2 * qb.size(), 2 * crypto::kDsaMaxGroupBytes)) return s;
+      return crypto::dsa_verify(domain, y.view(), digest.view(), signature.view()) ? kSuccess : kInvalidSignature;
+    }
+  }
+}
+
+// out = base^exponent mod modulus, for Diffie-Hellman. w: modulus (odd), its length, base, length, exponent, length, out (the modulus' length),
+// 1 if the exponent is secret (a constant-time ladder).
+uint32_t op_ffc_pow(Process& p, const uint64_t* w) {
+  UserBytes modulus(p), base(p), exponent(p), out(p);
+  if (uint32_t s = modulus.fetch(w[1], w[2], crypto::kFfcMaxBytes)) return s;
+  if (uint32_t s = base.fetch(w[3], w[4], crypto::kFfcMaxBytes)) return s;
+  if (uint32_t s = exponent.fetch(w[5], w[6], crypto::kFfcMaxBytes)) return s;
+  if (modulus.size() == 0 || !out.zeroed(modulus.size())) return modulus.size() == 0 ? kInvalidParameter : kNoResources;
+  if (!crypto::ffc_pow(modulus.view(), base.view(), exponent.view(), w[8] != 0, out.writable())) return kInvalidParameter;
+  return put(p, w[7], out.view());
 }
 
 // The DigestInfo of a PKCS #1 v1.5 signature from a hash code (6 MD4, 7 MD2, 255 none: the data is signed as it is).
@@ -467,6 +704,10 @@ uint32_t nt_tcos_crypto(Process& p, const SyscallRequest& r) {
     case 7: return op_rsa(p, w);
     case 8: return op_rsa_key(p, w);
     case 9: return op_des(p, w);
+    case 10: return op_gcm_step(p, w);
+    case 11: return op_ccm(p, w);
+    case 12: return op_dsa(p, w);
+    case 13: return op_ffc_pow(p, w);
     default: return kInvalidParameter;
   }
 }

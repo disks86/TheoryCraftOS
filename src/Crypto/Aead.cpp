@@ -91,8 +91,9 @@ void chacha_block(const uint8_t key[32], uint32_t counter, const uint8_t nonce[1
 // ---------------------------------------------------------------------------------------------------------------- AES-GCM
 
 bool AesGcm::set_key(ConstByteView key) {
-  if (key.size() != 16 && key.size() != 32) return false;
-  if (!aes_.set_key(key)) return false;
+  if (!aes_.set_key(key)) [[unlikely]] {
+    return false;
+  }
   const uint8_t zero[16] = {0};
   uint8_t h[16];
   aes_.encrypt_block(zero, h);
@@ -101,10 +102,12 @@ bool AesGcm::set_key(ConstByteView key) {
   return true;
 }
 
-void AesGcm::ctr(const uint8_t nonce[12], ByteView data) const {
+void AesGcm::ctr(const uint8_t nonce[12], ByteView data) const { ctr_at(nonce, 0, data); }
+
+void AesGcm::ctr_at(const uint8_t nonce[12], uint64_t first_block, ByteView data) const {
   uint8_t counter_block[16], keystream[16];
   for (int i = 0; i < 12; ++i) counter_block[i] = nonce[i];
-  uint32_t counter = 2;
+  uint32_t counter = static_cast<uint32_t>(2 + first_block);      // (the 32-bit counter wraps, as the standard's inc32 does)
   for (uint64_t pos = 0; pos < data.size(); pos += 16, ++counter) {
     for (int i = 0; i < 4; ++i) counter_block[12 + i] = static_cast<uint8_t>(counter >> (24 - 8 * i));
     aes_.encrypt_block(counter_block, keystream);
@@ -113,23 +116,34 @@ void AesGcm::ctr(const uint8_t nonce[12], ByteView data) const {
   }
 }
 
-void AesGcm::tag_for(const uint8_t nonce[12], ConstByteView aad, ConstByteView cipher, uint8_t tag[16]) const {
+void AesGcm::ghash(uint8_t y[16], ConstByteView data) const {
   Ghash g;
   g.h = {h_hi_, h_lo_};
-  g.absorb(aad);
-  g.absorb(cipher);
-  uint8_t lengths[16];
-  store_be64(lengths, aad.size() * 8);
-  store_be64(lengths + 8, cipher.size() * 8);
-  g.absorb(ConstByteView(lengths, 16));
-  uint8_t j0[16], mask[16], y[16];
+  g.y = {load_be64(y), load_be64(y + 8)};
+  g.absorb(data);
+  store_be64(y, g.y.hi);
+  store_be64(y + 8, g.y.lo);
+}
+
+void AesGcm::finish(const uint8_t nonce[12], const uint8_t y_in[16], uint64_t aad_bytes, uint64_t data_bytes, uint8_t tag[16]) const {
+  uint8_t y[16], lengths[16];
+  for (int i = 0; i < 16; ++i) y[i] = y_in[i];
+  store_be64(lengths, aad_bytes * 8);
+  store_be64(lengths + 8, data_bytes * 8);
+  ghash(y, ConstByteView(lengths, 16));
+  uint8_t j0[16], mask[16];
   for (int i = 0; i < 12; ++i) j0[i] = nonce[i];
   j0[12] = j0[13] = j0[14] = 0;
   j0[15] = 1;
   aes_.encrypt_block(j0, mask);
-  store_be64(y, g.y.hi);
-  store_be64(y + 8, g.y.lo);
   for (int i = 0; i < 16; ++i) tag[i] = static_cast<uint8_t>(y[i] ^ mask[i]);
+}
+
+void AesGcm::tag_for(const uint8_t nonce[12], ConstByteView aad, ConstByteView cipher, uint8_t tag[16]) const {
+  uint8_t y[16] = {};
+  ghash(y, aad);
+  ghash(y, cipher);
+  finish(nonce, y, aad.size(), cipher.size(), tag);
 }
 
 void AesGcm::seal(const uint8_t nonce[12], ConstByteView aad, ByteView data, uint8_t tag[16]) const {
@@ -142,6 +156,112 @@ bool AesGcm::open(const uint8_t nonce[12], ConstByteView aad, ByteView data, con
   tag_for(nonce, aad, ConstByteView(data), expected);
   if (!equal_constant_time(expected, tag, 16)) return false;
   ctr(nonce, data);
+  return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------- AES-CCM
+
+bool aes_ccm_sizes(uint64_t nonce_bytes, uint64_t tag_bytes, uint64_t data_bytes) {
+  if (nonce_bytes < 7 || nonce_bytes > 13 || tag_bytes < 4 || tag_bytes > 16 || (tag_bytes & 1)) [[unlikely]] {
+    return false;
+  }
+  const uint64_t length_bytes = 15 - nonce_bytes;      // 2 to 8
+  return length_bytes >= 8 || data_bytes >> (8 * length_bytes) == 0;
+}
+
+namespace {
+
+// The counter block A_i (and B_0 without its flag bits): flags | nonce | i in the length field's bytes.
+void ccm_block(uint8_t out[16], uint8_t flags, ConstByteView nonce, uint64_t value) {
+  const uint64_t length_bytes = 15 - nonce.size();
+  out[0] = flags;
+  for (uint64_t i = 0; i < nonce.size(); ++i) out[1 + i] = nonce[i];
+  for (uint64_t i = 0; i < length_bytes; ++i) out[15 - i] = i < 8 ? static_cast<uint8_t>(value >> (8 * i)) : 0;
+}
+
+// CBC-MAC over B_0, the encoded AAD and the message (both zero-padded to whole blocks): the unmasked tag T.
+void ccm_mac(const Aes& aes, ConstByteView nonce, ConstByteView aad, ConstByteView message, uint64_t tag_bytes, uint8_t t[16]) {
+  const uint64_t length_bytes = 15 - nonce.size();
+  uint8_t x[16];
+  ccm_block(x, static_cast<uint8_t>((aad.size() ? 0x40 : 0) | (((tag_bytes - 2) / 2) << 3) | (length_bytes - 1)), nonce, message.size());
+  aes.encrypt_block(x, x);
+  uint8_t block[16];
+  uint32_t used = 0;
+  auto feed = [&](uint8_t b) {
+    block[used++] = b;
+    if (used == 16) {
+      for (int i = 0; i < 16; ++i) x[i] ^= block[i];
+      aes.encrypt_block(x, x);
+      used = 0;
+    }
+  };
+  auto flush = [&] {
+    if (used == 0) return;
+    while (used < 16) block[used++] = 0;
+    for (int i = 0; i < 16; ++i) x[i] ^= block[i];
+    aes.encrypt_block(x, x);
+    used = 0;
+  };
+  if (aad.size()) {
+    const uint64_t a = aad.size();
+    if (a < 0xff00) {
+      feed(static_cast<uint8_t>(a >> 8)); feed(static_cast<uint8_t>(a));
+    } else if (a <= 0xffffffffull) {
+      feed(0xff); feed(0xfe);
+      for (int i = 3; i >= 0; --i) feed(static_cast<uint8_t>(a >> (8 * i)));
+    } else {
+      feed(0xff); feed(0xff);
+      for (int i = 7; i >= 0; --i) feed(static_cast<uint8_t>(a >> (8 * i)));
+    }
+    for (uint8_t b : aad) feed(b);
+    flush();
+  }
+  for (uint8_t b : message) feed(b);
+  flush();
+  for (int i = 0; i < 16; ++i) t[i] = x[i];
+}
+
+// Counter mode from A_1 over `data`, and S_0 (the tag's mask) into `s0`.
+void ccm_ctr(const Aes& aes, ConstByteView nonce, ByteView data, uint8_t s0[16]) {
+  const uint8_t flags = static_cast<uint8_t>(15 - nonce.size() - 1);
+  uint8_t a[16], ks[16];
+  ccm_block(a, flags, nonce, 0);
+  aes.encrypt_block(a, s0);
+  uint64_t counter = 1;
+  for (uint64_t pos = 0; pos < data.size(); pos += 16, ++counter) {
+    ccm_block(a, flags, nonce, counter);
+    aes.encrypt_block(a, ks);
+    const uint64_t n = data.size() - pos < 16 ? data.size() - pos : 16;
+    for (uint64_t i = 0; i < n; ++i) data[pos + i] = static_cast<uint8_t>(data[pos + i] ^ ks[i]);
+  }
+}
+
+}  // namespace
+
+bool aes_ccm_seal(const Aes& aes, ConstByteView nonce, ConstByteView aad, ByteView data, ByteView tag) {
+  if (!aes_ccm_sizes(nonce.size(), tag.size(), data.size())) [[unlikely]] {
+    return false;
+  }
+  uint8_t t[16], s0[16];
+  ccm_mac(aes, nonce, aad, ConstByteView(data), tag.size(), t);
+  ccm_ctr(aes, nonce, data, s0);
+  for (uint64_t i = 0; i < tag.size(); ++i) tag[i] = static_cast<uint8_t>(t[i] ^ s0[i]);
+  return true;
+}
+
+bool aes_ccm_open(const Aes& aes, ConstByteView nonce, ConstByteView aad, ByteView data, ConstByteView tag) {
+  if (!aes_ccm_sizes(nonce.size(), tag.size(), data.size())) [[unlikely]] {
+    return false;
+  }
+  // The MAC is over the plaintext, so decrypt into the buffer, check, and put the ciphertext back if the tag is wrong.
+  uint8_t t[16], s0[16], expected[16];
+  ccm_ctr(aes, nonce, data, s0);
+  ccm_mac(aes, nonce, aad, ConstByteView(data), tag.size(), t);
+  for (uint64_t i = 0; i < tag.size(); ++i) expected[i] = static_cast<uint8_t>(t[i] ^ s0[i]);
+  if (!equal_constant_time(expected, tag.data(), static_cast<uint32_t>(tag.size()))) [[unlikely]] {
+    ccm_ctr(aes, nonce, data, s0);
+    return false;
+  }
   return true;
 }
 
