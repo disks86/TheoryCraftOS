@@ -28,7 +28,7 @@ namespace process::windowsabi {
 namespace {
 
 constexpr uint32_t kSuccess = 0, kAccessViolation = 0xC0000005u, kInvalidParameter = 0xC000000Du, kNoResources = 0xC000009Au, kNotSupported = 0xC00000BBu,
-                   kInvalidSignature = 0xC000A000u, kAuthTagMismatch = 0xC000A002u;
+                   kInvalidSignature = 0xC000A000u, kAuthTagMismatch = 0xC000A002u, kBufferTooSmall = 0xC0000023u;
 constexpr uint32_t kWords = 14;
 constexpr uint64_t kMaxData = 64ull << 20, kMaxIterations = 50000000ull, kMaxDerived = 4096;
 
@@ -248,18 +248,114 @@ uint32_t op_ec(Process& p, const uint64_t* w) {
   }
 }
 
-// w: padding (0 PKCS #1 v1.5, 1 PSS), hash, modulus, len, exponent, len, digest, signature, signature len
+// The DigestInfo of a PKCS #1 v1.5 signature from a hash code (6 MD4, 7 MD2, 255 none: the data is signed as it is).
+bool rsa_digest_of(uint64_t code, crypto::RsaDigest* out) {
+  static constexpr crypto::RsaDigest kByCode[] = {crypto::RsaDigest::Md5, crypto::RsaDigest::Sha1, crypto::RsaDigest::Sha256, crypto::RsaDigest::Sha384,
+                                                  crypto::RsaDigest::Sha512, crypto::RsaDigest::Sha224, crypto::RsaDigest::Md4, crypto::RsaDigest::Md2};
+  if (code == 255) { *out = crypto::RsaDigest::None; return true; }
+  if (code >= sizeof kByCode / sizeof kByCode[0]) return false;
+  *out = kByCode[code];
+  return true;
+}
+
+// w: padding (0 PKCS #1 v1.5, 1 PSS), hash (rsa_digest_of's codes for PKCS #1), modulus, len, exponent, len, digest, signature, signature len,
+// digest len (0: the hash's), PSS salt length + 1 (0: the hash's length)
 uint32_t op_rsa(Process& p, const uint64_t* w) {
-  crypto::HashKind kind;
-  if (w[1] > 1 || !hash_kind(w[2], &kind)) return kInvalidParameter;
+  crypto::HashKind kind = crypto::HashKind::Sha256;
+  crypto::RsaDigest digest_kind = crypto::RsaDigest::None;
+  if (w[1] > 1) return kInvalidParameter;
+  if (w[1] == 1) {
+    if (!hash_kind(w[2], &kind)) return kInvalidParameter;
+  } else {
+    if (!rsa_digest_of(w[2], &digest_kind)) return kInvalidParameter;
+    if (w[2] < 6) hash_kind(w[2], &kind);
+  }
+  const uint64_t digest_length = w[10] ? w[10] : w[2] < 6 ? crypto::hash_size(kind) : 16;
   UserBytes modulus(p), exponent(p), digest(p), signature(p);
-  if (uint32_t s = modulus.fetch(w[3], w[4], 1024)) return s;
+  if (uint32_t s = modulus.fetch(w[3], w[4], crypto::kRsaMaxBytes)) return s;
   if (uint32_t s = exponent.fetch(w[5], w[6], 16)) return s;
-  if (uint32_t s = digest.fetch(w[7], crypto::hash_size(kind))) return s;
-  if (uint32_t s = signature.fetch(w[8], w[9], 1024)) return s;
-  if (modulus.size() == 0 || exponent.size() == 0 || digest.size() != crypto::hash_size(kind)) return kInvalidParameter;
-  return crypto::rsa_verify(w[1] == 0 ? crypto::RsaPadding::Pkcs1V15 : crypto::RsaPadding::Pss, kind, modulus.view(), exponent.view(), digest.view().data(), signature.view())
+  if (uint32_t s = digest.fetch(w[7], digest_length, crypto::kRsaMaxBytes)) return s;
+  if (uint32_t s = signature.fetch(w[8], w[9], crypto::kRsaMaxBytes)) return s;
+  if (modulus.size() == 0 || exponent.size() == 0 || digest.size() == 0) return kInvalidParameter;
+  const uint64_t salt = w[11] ? w[11] - 1 : crypto::hash_size(kind);
+  if (salt > crypto::kRsaMaxBytes) return kInvalidParameter;
+  return crypto::rsa_verify_ex(w[1] == 0 ? crypto::RsaPadding::Pkcs1V15 : crypto::RsaPadding::Pss, digest_kind, kind, uint32_t(salt), modulus.view(), exponent.view(),
+                               digest.view(), signature.view())
              ? kSuccess : kInvalidSignature;
+}
+
+// RSA private keys, held by the program as BCRYPT_RSAKEY_BLOBs.
+// w: sub-operation, key blob, len, in, len, out, capacity, padding (0 none, 1 PKCS #1 v1.5, 2 PSS, 3 OAEP), hash (PKCS #1: rsa_digest_of's codes),
+//    parameter (OAEP label), len, salt length / bits, exponent / address of the 32-bit result length
+// 1 generate a key of `bits` with exponent e -> full private blob (exactly crypto::rsa_generated_blob_size)
+// 2 complete a private blob -> full private blob                  3 sign `in` (a digest) with a full private blob -> signature
+// 4 decrypt `in` with a full private blob -> plaintext           5 encrypt `in` with any blob's public key -> ciphertext
+uint32_t op_rsa_key(Process& p, const uint64_t* w) {
+  UserBytes blob(p), input(p), parameter(p), out(p);
+  if (w[1] == 1) {
+    if (w[12] < crypto::kRsaMinBits || w[12] > crypto::kRsaMaxBits || w[13] < 3 || w[13] > 0xFFFFFFFFull || !(w[13] & 1)) return kInvalidParameter;
+    const uint64_t size = crypto::rsa_generated_blob_size(uint32_t(w[12]), uint32_t(w[13]));
+    if (w[7] < size) return kBufferTooSmall;
+    if (!out.zeroed(size)) return kNoResources;
+    HostRandom random(p);
+    if (!crypto::rsa_generate(uint32_t(w[12]), uint32_t(w[13]), random, out.writable())) return kNotSupported;
+    return put(p, w[6], out.view());
+  }
+  if (uint32_t s = blob.fetch(w[2], w[3], crypto::rsa_full_blob_size(4, crypto::kRsaMaxBytes, crypto::kRsaMaxBytes, crypto::kRsaMaxBytes))) return s;
+  if (uint32_t s = input.fetch(w[4], w[5], crypto::kRsaMaxBytes)) return s;
+  if (uint32_t s = parameter.fetch(w[10], w[11], 1 << 20)) return s;
+  crypto::RsaKeyParts key;
+  if (!crypto::rsa_parse_blob(blob.view(), &key)) return kInvalidParameter;
+  auto give_length = [&](uint64_t length) -> uint32_t {
+    const uint8_t value[4] = {uint8_t(length), uint8_t(length >> 8), uint8_t(length >> 16), uint8_t(length >> 24)};   // (little-endian, as the program reads it)
+    return put(p, w[13], ConstByteView(value, 4));
+  };
+  const uint32_t k = (crypto::rsa_modulus_bits(key.modulus) + 7) / 8;
+  crypto::HashKind kind = crypto::HashKind::Sha1;
+  switch (w[1]) {
+    case 2: {
+      if (key.magic == crypto::kRsaPublicMagic) return kInvalidParameter;
+      const uint64_t size = crypto::rsa_full_blob_size(uint32_t(key.exponent.size()), uint32_t(key.modulus.size()), uint32_t(key.prime1.size()), uint32_t(key.prime2.size()));
+      if (w[7] < size) return kBufferTooSmall;
+      if (!out.zeroed(size)) return kNoResources;
+      if (!crypto::rsa_complete(blob.view(), out.writable())) return kInvalidParameter;
+      if (uint32_t s = put(p, w[6], out.view())) return s;
+      return give_length(size);
+    }
+    case 3: {
+      if (key.magic != crypto::kRsaFullPrivateMagic || (w[8] != 1 && w[8] != 2)) return kInvalidParameter;
+      crypto::RsaDigest digest = crypto::RsaDigest::None;
+      if (w[8] == 1 ? !rsa_digest_of(w[9], &digest) : !hash_kind(w[9], &kind)) return kInvalidParameter;
+      if (w[12] > crypto::kRsaMaxBytes) return kInvalidParameter;
+      if (w[7] < k) return kBufferTooSmall;
+      if (!out.zeroed(k)) return kNoResources;
+      HostRandom random(p);
+      if (!crypto::rsa_sign(w[8] == 1 ? crypto::RsaPadding::Pkcs1V15 : crypto::RsaPadding::Pss, digest, kind, uint32_t(w[12]), key, input.view(), random, out.writable()))
+        return kInvalidParameter;
+      if (uint32_t s = put(p, w[6], out.view())) return s;
+      return give_length(k);
+    }
+    case 4:
+    case 5: {
+      if (w[8] == 2 || w[8] > 3 || (w[8] == 3 && !hash_kind(w[9], &kind))) return kInvalidParameter;
+      const crypto::RsaEncryption padding = w[8] == 0 ? crypto::RsaEncryption::None : w[8] == 1 ? crypto::RsaEncryption::Pkcs1V15 : crypto::RsaEncryption::Oaep;
+      if (!out.zeroed(k)) return kNoResources;
+      if (w[1] == 5) {
+        if (w[7] < k) return kBufferTooSmall;
+        HostRandom random(p);
+        if (!crypto::rsa_encrypt(padding, kind, parameter.view(), key.modulus, key.exponent, input.view(), random, out.writable())) return kInvalidParameter;
+        if (uint32_t s = put(p, w[6], out.view())) return s;
+        return give_length(k);
+      }
+      if (key.magic != crypto::kRsaFullPrivateMagic) return kInvalidParameter;
+      const int64_t length = crypto::rsa_decrypt(padding, kind, parameter.view(), key, input.view(), out.writable());
+      if (length < 0) return kInvalidParameter;
+      if (uint64_t(length) > w[7]) { give_length(uint64_t(length)); return kBufferTooSmall; }
+      if (uint32_t s = put(p, w[6], out.view().first(uint64_t(length)))) return s;
+      return give_length(uint64_t(length));
+    }
+    default: return kInvalidParameter;
+  }
 }
 
 }  // namespace
@@ -276,6 +372,7 @@ uint32_t nt_tcos_crypto(Process& p, const SyscallRequest& r) {
     case 5: return op_gcm(p, w);
     case 6: return op_ec(p, w);
     case 7: return op_rsa(p, w);
+    case 8: return op_rsa_key(p, w);
     default: return kInvalidParameter;
   }
 }

@@ -94,6 +94,7 @@ build_one() {
         imm32) imports="$imports win32u" ;;
         crypt32) imports="$imports advapi32 bcrypt" ;;
         wintrust) imports="$imports crypt32" ;;      # (certificates, as on Windows)
+        ncrypt) imports="$imports bcrypt crypt32" ;;      # (the software key storage provider: bcrypt's keys, DPAPI for the stored ones)
         secur32) imports="$imports advapi32" ;;
         mmdevapi|xaudio2_9|xaudio2_8) imports="$imports ole32" ;;
         comdlg32) imports="$imports user32" ;;
