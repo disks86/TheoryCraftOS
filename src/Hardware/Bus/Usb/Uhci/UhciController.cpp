@@ -107,6 +107,7 @@ bool UhciController::initialize() {
     bool low = false;
     if (reset_port(port, &low)) enumerate_device(port, low);
   }
+  hubs_.settle();   // the hubs among those devices, and what is plugged into them
   return true;
 }
 
@@ -116,6 +117,7 @@ void UhciController::shutdown() {
     for (int i = 0; i < 100 && !(read16(kSts) & kStsHalted); ++i) delay_us(100);
   }
   running_ = false;
+  hubs_.clear();
   for (Device& d : devices_) {
     free_pipe(d.control);
     for (Pipe& p : d.pipes) free_pipe(p);
@@ -138,7 +140,40 @@ void UhciController::shutdown() {
 
 // ---------------------------------------------------------------- ports
 
+// Root-port hot-plug: a device that went is released (the hub driver then lets go of whatever was behind it), a new one is debounced,
+// reset and enumerated. At most one change a call; called with the lock held.
+bool UhciController::poll_root_ports(UsbHotplugEvent* event) {
+  if (!running_) return false;
+  for (uint32_t port = 0; port < ports_; ++port) {
+    const auto status = port_status(port);
+    const bool changed = status & kPortConnectChange;
+    const bool connected = status & kPortConnected;
+    if (changed) set_port(port, static_cast<uint16_t>((status & kPortEnabled) | kPortConnectChange));   // acknowledge (write-one-to-clear)
+    Device& d = devices_[port];
+    if (d.present && (!connected || changed)) {   // unplugged (possibly replaced before this look: the new one comes next time)
+      release_device(port);
+      replugged_[port] = connected;
+      *event = UsbHotplugEvent{0, port, false};
+      return true;
+    }
+    if (!connected) {
+      replugged_[port] = false;
+      continue;
+    }
+    if (d.present || !(changed || replugged_[port])) continue;
+    replugged_[port] = false;
+    delay_us(100000);   // connect debounce (USB 2.0 7.1.7.3)
+    bool low = false;
+    if (reset_port(port, &low) && enumerate_device(port, low)) {
+      *event = UsbHotplugEvent{0, port, true};
+      return true;
+    }
+  }
+  return false;
+}
+
 bool UhciController::port_info(uint32_t port, UsbPortInfo* out) const {
+  if (hubs_.is_child_handle(port)) return child_port_info(port, out);
   if (port >= ports_ || !out) return false;
   const uint16_t status = port_status(port);
   out->connected = status & kPortConnected;
@@ -246,7 +281,7 @@ bool UhciController::run(Pipe& pipe, ArrayView<Td> descriptors, uint32_t timeout
 // ---------------------------------------------------------------- devices
 
 LegacyHostController::DeviceState* UhciController::state(uint32_t port) const {
-  return port < ports_ ? const_cast<Device*>(&devices_[port]) : nullptr;
+  return is_handle(port) ? const_cast<Device*>(&devices_[port]) : nullptr;
 }
 
 bool UhciController::open_control_pipe(uint32_t port) {
@@ -308,7 +343,7 @@ UhciController::Pipe* UhciController::find_pipe(Device& d, uint8_t address) {
 
 bool UhciController::start_bulk_endpoint(uint32_t port, uint8_t endpoint_address, uint16_t max_packet) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !max_packet || max_packet > 64) return false;
+  if (!is_handle(port) || !devices_[port].present || !max_packet || max_packet > 64) return false;
   Device& d = devices_[port];
   if (find_pipe(d, endpoint_address)) return true;
   for (Pipe& p : d.pipes) {
@@ -327,7 +362,7 @@ bool UhciController::start_bulk_endpoint(uint32_t port, uint8_t endpoint_address
 
 bool UhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, ByteView data, uint32_t* transferred) {
   if (transferred) *transferred = 0;
-  if (port >= ports_ || !devices_[port].present || data.size() > 0x10000) return false;
+  if (!is_handle(port) || !devices_[port].present || data.size() > 0x10000) return false;
   Device& d = devices_[port];
   Pipe* pipe = find_pipe(d, endpoint_address);
   if (!pipe || pipe->interrupt) return false;
@@ -369,7 +404,7 @@ bool UhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
 
 bool UhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!is_handle(port) || !devices_[port].present) return false;
   Pipe* pipe = find_pipe(devices_[port], endpoint_address);
   if (!pipe || pipe->interrupt) return false;
   pipe->qh->element = kTerminate;
@@ -380,7 +415,7 @@ bool UhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address
 bool UhciController::start_interrupt_in(uint32_t port, uint8_t endpoint_address, uint16_t max_packet,
                                         uint8_t /*interval: every frame is polled*/) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present || !(endpoint_address & 0x80) || !max_packet || max_packet > 64)
+  if (!is_handle(port) || !devices_[port].present || !(endpoint_address & 0x80) || !max_packet || max_packet > 64)
     return false;
   Device& d = devices_[port];
   if (find_pipe(d, endpoint_address)) return true;
@@ -409,7 +444,7 @@ bool UhciController::start_interrupt_in(uint32_t port, uint8_t endpoint_address,
 
 bool UhciController::poll_interrupt_in(uint32_t port, uint8_t endpoint_address, ByteView buffer, uint16_t* length) {
   kernel::ScopedMutex lock_guard(lock_);
-  if (port >= ports_ || !devices_[port].present) return false;
+  if (!is_handle(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   Pipe* pipe = find_pipe(d, endpoint_address);
   if (!pipe || !pipe->interrupt) return false;

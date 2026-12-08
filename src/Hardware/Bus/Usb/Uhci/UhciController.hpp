@@ -37,6 +37,7 @@ namespace hardware {
 class UhciController final : public LegacyHostController {
  public:
   static constexpr uint32_t kMaxPorts = 8;
+  static_assert(kMaxPorts <= kMaxRootPorts);
 
   UhciController(const IPciBus& pci, const PciDeviceInfo& device, allocators::IAllocator& allocator,
                  efi::SystemTable* st)
@@ -47,7 +48,8 @@ class UhciController final : public LegacyHostController {
   void shutdown() override;
 
   UsbControllerKind kind() const override { return UsbControllerKind::Uhci; }
-  uint32_t port_count() const override { return ports_; }
+  uint32_t port_count() const override { return handle_count(); }
+  uint32_t root_port_count() const override { return ports_; }
   bool port_info(uint32_t port, UsbPortInfo* out) const override;
   bool start_interrupt_in(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, uint8_t interval) override;
   bool poll_interrupt_in(uint32_t port, uint8_t endpoint_address, ByteView buffer, uint16_t* length) override;
@@ -62,6 +64,7 @@ class UhciController final : public LegacyHostController {
   bool open_control_pipe(uint32_t port) override;
   void update_control_pipe(uint32_t port, uint8_t address, uint16_t max_packet) override;
   void close_device(uint32_t port) override;
+  bool poll_root_ports(UsbHotplugEvent* event) override;
 
  private:
   struct Td {
@@ -116,7 +119,8 @@ class UhciController final : public LegacyHostController {
   ArrayView<Td> pool_;
   ByteView control_buffer_;  // setup packet at 0, data from 64
   ByteView bounce_;          // 64 KiB below 4 GiB
-  Device devices_[kMaxPorts];
+  Device devices_[kMaxHandles];   // root ports, then devices behind hubs
+  bool replugged_[kMaxPorts] = {};  // a root port whose device was replaced between two looks: enumerate it next time
 };
 
 }  // namespace hardware

@@ -20,6 +20,7 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/Bus/Usb/Ehci/EhciRegisters.hpp"
+#include "Hardware/Bus/Usb/Hub/UsbHubTree.hpp"
 #include "Hardware/Bus/Usb/IUsbHostController.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -31,17 +32,21 @@ namespace hardware {
 // Polling EHCI driver for USB 2.0 controllers. initialize() takes the controller
 // from the firmware, resets and starts it, routes every port to it and, for each
 // high-speed device on a root port, resets the port, assigns an address and reads
-// its descriptors. Low- and full-speed devices are handed to the companion
-// controller (which this OS has no driver for). Devices behind hubs are not
-// enumerated.
+// its descriptors. Low- and full-speed devices on root ports are handed to the
+// companion controller (UHCI or OHCI). Hubs are taken up by the hub driver
+// (UsbHubTree): devices behind them get the handles ("ports") after the root
+// ports, and low- and full-speed ones behind a high-speed hub are reached with
+// split transactions through its transaction translator. Root ports are watched
+// for devices plugged in and out (poll_hotplug).
 //
 // Control and bulk transfers use the asynchronous schedule (one queue head per
 // endpoint, linked in once and left there); interrupt endpoints use the
 // periodic schedule, polled once per frame. Everything is polled, interrupts
 // stay off. shutdown() resets the controller and hands it back to the firmware.
-class EhciController final : public IUsbHostController {
+class EhciController final : public IUsbHostController, private IUsbHubHost {
  public:
   static constexpr uint32_t kMaxPorts = 15;
+  static constexpr uint32_t kMaxHandles = kMaxPorts + UsbHubTree::kMaxDevices;   // root ports, then devices behind hubs
 
   EhciController(const IPciBus& pci, const PciDeviceInfo& device, allocators::IAllocator& allocator,
                  efi::SystemTable* st)
@@ -52,7 +57,10 @@ class EhciController final : public IUsbHostController {
   void shutdown() override;
 
   UsbControllerKind kind() const override { return UsbControllerKind::Ehci; }
-  uint32_t port_count() const override { return ports_; }
+  uint32_t port_count() const override { return ports_ ? hubs_.handle_count() : 0; }
+  bool supports_hotplug() const override { return true; }
+  bool poll_hotplug(UsbHotplugEvent* event) override;
+  uint32_t port_generation(uint32_t port) const override;
   bool port_info(uint32_t port, UsbPortInfo* out) const override;
   bool device_descriptor(uint32_t port, UsbDeviceDescriptor* out) const override;
   bool configuration_descriptor(uint32_t port, ByteView buffer, uint16_t* length) const override;
@@ -76,6 +84,7 @@ class EhciController final : public IUsbHostController {
   struct Endpoint {
     bool active = false;
     bool interrupt = false;
+    bool periodic = false;  // its queue head is in the periodic schedule (else the asynchronous one)
     uint8_t address = 0;  // USB endpoint address
     uint16_t max_packet = 0;
     ehci::Qh* qh = nullptr;
@@ -86,6 +95,9 @@ class EhciController final : public IUsbHostController {
   struct Device {
     bool present = false;
     uint8_t address = 0;
+    UsbSpeed speed = UsbSpeed::High;
+    uint8_t tt_address = 0, tt_port = 0;   // full and low speed: the high-speed hub (USB address) and port whose translator serves it
+    uint32_t root_port = 0;
     ehci::Qh* control_qh = nullptr;
     UsbDeviceDescriptor descriptor{};
     uint8_t config[256] = {};
@@ -104,12 +116,26 @@ class EhciController final : public IUsbHostController {
   uint64_t port_register(uint32_t port) const { return op_ + ehci::kOpPortSc + uint64_t{port} * 4; }
   bool reset_port(uint32_t port);
   bool enumerate_port(uint32_t port);
+  bool enumerate_device(uint32_t handle, Device& d);   // the device is reset and enabled at address 0; releases it on failure
   void release_device(Device& d);
+  bool poll_root_ports(UsbHotplugEvent* event);   // with the lock held
+  bool handle_valid(uint32_t handle) const { return handle < ports_ || hubs_.is_child_handle(handle); }
+
+  // IUsbHubHost: the hub driver's way in.
+  IUsbHostController& hub_controller() override { return *this; }
+  uint32_t root_port_count() const override { return ports_; }
+  bool configure_hub(uint32_t handle, const UsbHubSetup& setup) override;
+  bool enumerate_child(uint32_t handle, const UsbDeviceLocation& location) override;
+  void release_child(uint32_t handle) override;
+  void hub_sleep_ms(uint32_t ms) override { delay_us(uint64_t{ms} * 1000); }
 
   // Queue heads and transfer descriptors.
-  ehci::Qh* make_queue_head(uint8_t address, uint8_t endpoint, uint16_t max_packet, bool control);
+  ehci::Qh* make_queue_head(const Device& d, uint8_t address, uint8_t endpoint, uint16_t max_packet, bool control);
   void link_async(ehci::Qh* qh);
   void link_periodic(ehci::Qh* qh);
+  // Take a queue head out of its schedule and wait until the controller holds no pointer to it, so it can be freed.
+  void unlink_async(ehci::Qh* qh);
+  void unlink_periodic(ehci::Qh* qh);
   void free_queue_head(ehci::Qh* qh);
   void recover_queue_head(ehci::Qh* qh);
   bool start_in_queue(uint32_t port, uint8_t endpoint_address, uint16_t max_packet, bool periodic);
@@ -133,7 +159,7 @@ class EhciController final : public IUsbHostController {
   uint32_t ports_ = 0;
   bool address64_ = false;
   bool owns_controller_ = false;
-  kernel::Mutex lock_;  // one thread in the controller at a time
+  mutable kernel::Mutex lock_;  // one thread in the controller at a time
   bool running_ = false;
 
   ehci::Qh* async_head_ = nullptr;
@@ -141,7 +167,10 @@ class EhciController final : public IUsbHostController {
   ArrayView<uint32_t> frame_list_;
   ehci::Qh* periodic_first_ = nullptr;
   ByteView buffer_;  // control transfers: setup packet at 0, data page from 4096
-  Device devices_[kMaxPorts];
+  Device devices_[kMaxHandles];
+  uint32_t generation_[kMaxHandles] = {};   // bumped when a device on the port (handle) is enumerated or released
+  bool replugged_[kMaxPorts] = {};          // a root port whose device was replaced between two looks
+  UsbHubTree hubs_{*this};
 };
 
 }  // namespace hardware

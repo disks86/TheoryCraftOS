@@ -27,7 +27,7 @@ namespace hardware {
 // looks is therefore reported as new, and a driver's own record of the old one (its generation) tells it that one is gone.
 class UsbPortWatcher {
  public:
-  static constexpr uint32_t kMaxControllers = 8, kMaxPorts = 32;
+  static constexpr uint32_t kMaxControllers = 8, kMaxPorts = 128;   // root ports and the handles of devices behind hubs
 
   UsbPortWatcher() = default;
   explicit UsbPortWatcher(IUsbBus* bus) { attach(bus); }

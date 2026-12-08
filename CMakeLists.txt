@@ -540,6 +540,8 @@ add_executable(BOOTX64
   src/Hardware/Bus/Pcie/EcamPcieBus.cpp
   src/Hardware/Bus/Pci/FirmwareDriverDetach.cpp
   src/Hardware/Bus/Usb/UsbBus.cpp
+  src/Hardware/Bus/Usb/Hub/UsbHubDescriptors.cpp
+  src/Hardware/Bus/Usb/Hub/UsbHubTree.cpp
   src/Hardware/Bus/Usb/Xhci/XhciController.cpp
   src/Hardware/Bus/Usb/Ehci/EhciController.cpp
   src/Hardware/Bus/Usb/Legacy/LegacyHostController.cpp
