@@ -96,13 +96,18 @@ class BluetoothHidMouse final : public MouseBase {
 
 class GameControllerService;
 
-// A pad's output reports over GATT: queued from any thread, written on the adapter's thread by flush(). The latest report of each id wins.
+// A pad's output and feature reports over GATT: queued from any thread, written on the adapter's thread by flush(). For output reports the
+// latest of each id wins (a motor's newest strength is all that matters); feature reports are commands and all go out, in order (a long one
+// may be cut into segments that must arrive one after the other).
 class GattPadLink final : public IHidReportLink {
  public:
-  static constexpr uint32_t kMaxOutputs = 4, kMaxOutput = 64;
+  static constexpr uint32_t kMaxOutputs = 4, kMaxOutput = 64, kMaxFeatureIds = 4, kFeatureQueue = 16;
   // Output Report characteristic `characteristic` carries report `id`.
   bool add_output(uint8_t id, int characteristic, bool without_response);
+  // Feature Report characteristic `characteristic` carries report `id`.
+  bool add_feature(uint8_t id, int characteristic);
   bool send_output(ConstByteView report) override;
+  bool set_feature(ConstByteView report) override;
   bool get_feature(uint8_t id, ByteView out, uint32_t* length) override { (void)id; (void)out; *length = 0; return false; }   // (none of the LE pads needs one)
   // Writes what is queued (the adapter's thread).
   void flush(IBluetoothRemote& remote);
@@ -116,9 +121,22 @@ class GattPadLink final : public IHidReportLink {
     uint8_t data[kMaxOutput] = {};
     uint32_t length = 0;
   };
+  struct FeatureId {
+    uint8_t id = 0;
+    int characteristic = -1;
+  };
+  struct FeatureWrite {
+    int characteristic = -1;
+    uint8_t data[kMaxOutput] = {};
+    uint32_t length = 0;
+  };
   kernel::Mutex mutex_;
   Output outputs_[kMaxOutputs];
   uint32_t count_ = 0;
+  FeatureId feature_ids_[kMaxFeatureIds];
+  uint32_t feature_id_count_ = 0;
+  FeatureWrite features_[kFeatureQueue];      // a ring, oldest at feature_head_
+  uint32_t feature_head_ = 0, feature_count_ = 0;
 };
 
 class HidOverGatt final : public IBluetoothProfile, public IInputDeviceSource, private IBluetoothNotificationSink {

@@ -37,6 +37,9 @@ class IGameController : public IHardware {
   // False while a pad that can come and go without its device leaving (one paired with a wireless receiver) is not there: it then holds no
   // player slot, and gets one again when it pairs.
   virtual bool connected() const { return true; }
+  // Whether a program is reading the pad (the service says so when programs start and stop reading its slot). A pad whose firmware
+  // drives a keyboard and mouse of its own (Valve's "lizard mode") turns them off while it is in use.
+  virtual void set_in_use(bool in_use) { (void)in_use; }
 
  protected:
   IGameController() = default;

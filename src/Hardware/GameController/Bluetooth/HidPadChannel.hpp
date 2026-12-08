@@ -43,6 +43,9 @@ class IHidReportLink {
   // A feature report (classic: GET_REPORT on the control channel; LE: a read of the Feature Report characteristic with that id), id first in
   // `out` when the device numbers its reports. False if the device has none or did not answer.
   virtual bool get_feature(uint8_t id, ByteView out, uint32_t* length) = 0;
+  // A feature report sent to the device, id first (LE: a write of the Feature Report characteristic with that id, the id not sent). Reports
+  // go out in the order they were given. False if the device has no such feature report or the transport cannot send one.
+  virtual bool set_feature(ConstByteView report) { (void)report; return false; }
 
  protected:
   IHidReportLink() = default;
@@ -98,6 +101,10 @@ class HidPadChannel {
   bool send_output(ConstByteView report) {
     kernel::ScopedMutex lock(link_mutex_);
     return link_ && link_->send_output(report);
+  }
+  bool set_feature(ConstByteView report) {
+    kernel::ScopedMutex lock(link_mutex_);
+    return link_ && link_->set_feature(report);
   }
   bool get_feature(uint8_t id, ByteView out, uint32_t* length) {
     kernel::ScopedMutex lock(link_mutex_);

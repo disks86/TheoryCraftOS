@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// What a game controller reports and what can be sent back to it, in one model for every kind of pad (Xbox, PlayStation, Nintendo, generic HID).
+// What a game controller reports and what can be sent back to it, in one model for every kind of pad (Xbox, PlayStation, Nintendo, Valve, generic HID).
 //
 // The layout follows the W3C Gamepad "standard gamepad" and XInput, which agree: four face buttons named by POSITION (south, east, west,
 // north; A/B/X/Y on an Xbox pad, cross/circle/square/triangle on a PlayStation one, B/A/Y/X on a Nintendo one), two shoulder buttons, two
@@ -48,7 +48,7 @@ enum Button : uint32_t {
   // Beyond XInput:
   kTouchpad = 0x10000,    // the PlayStation touchpad pressed
   kMisc = 0x20000,        // capture (Nintendo), mute (DualSense), share (Xbox Series)
-  kPaddle1 = 0x40000,     // Elite paddles / back buttons
+  kPaddle1 = 0x40000,     // Elite paddles / back buttons (Valve: L5, R5, L4, R4 / the Steam Controller's grips are 1 and 2)
   kPaddle2 = 0x80000,
   kPaddle3 = 0x100000,
   kPaddle4 = 0x200000,
@@ -117,6 +117,8 @@ enum class Protocol : uint8_t {
   DualSense,        // Sony PS5, USB HID report 0x01
   SwitchPro,        // Nintendo Switch Pro (and wired third-party copies), USB HID report 0x30 after a handshake
   Hid,              // any other HID joystick or gamepad, decoded from its report descriptor
+  SteamController,  // Valve's Steam Controller (2015 and 2026), Valve/SteamProtocol.hpp
+  SteamDeck,        // the Steam Deck's built-in controller
 };
 const char* protocol_name(Protocol protocol);
 

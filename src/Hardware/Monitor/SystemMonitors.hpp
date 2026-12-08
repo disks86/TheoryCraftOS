@@ -194,6 +194,7 @@ class SystemMonitors {
   bool poll_source(uint32_t source);
   Monitor* find_mutable(uint32_t id);
   bool add_to_layout(uint32_t id);
+  static bool is_headset(const Monitor& monitor);
   uint32_t best_refresh(const Monitor& monitor, uint32_t width, uint32_t height) const;
   MonitorMode mode_for(const Monitor& monitor) const;
   bool show() { return show_source(0); }

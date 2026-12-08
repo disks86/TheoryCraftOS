@@ -146,6 +146,12 @@ void read_cta_extension(const uint8_t* b, EdidInfo* info) {
         }
       } else if (tag == 3 && length >= 3 && body[0] == 0x03 && body[1] == 0x0C && body[2] == 0x00) {   // vendor specific, the HDMI id
         info->hdmi = true;
+      } else if (tag == 3 && length >= 5 && body[0] == 0x5C && body[1] == 0x12 && body[2] == 0xCA) {
+        // Microsoft's block for head-mounted and specialized monitors (OUI CA-12-5C): versions 1 and 2 are for headsets only, version 3 says
+        // in bit 6 of its flags whether the desktop may use the display.
+        const uint8_t version = body[3];
+        const bool desktop_usage = (body[4] & 0x40) != 0;
+        if (version == 1 || version == 2 || (version == 3 && !desktop_usage)) info->non_desktop = true;
       }
       i += 1 + length;
     }
@@ -251,7 +257,10 @@ bool parse_edid(ConstByteView data, EdidInfo* out) {
   for (uint32_t n = 1; n <= declared && (n + 1) * kBlock <= data.size(); ++n) {
     const uint8_t* ext = b + n * kBlock;
     ++out->extension_blocks;
-    if (ext[0] == 0x02 && block_checksum_ok(ext)) read_cta_extension(ext, out);   // CTA-861; DisplayID (0x70) and the rest are left alone
+    if (ext[0] == 0x02 && block_checksum_ok(ext)) read_cta_extension(ext, out);   // CTA-861
+    // DisplayID 2.0 in an extension (VESA DisplayID 2.0 section 2.2): byte 1 is the structure version, byte 3 the product's primary use case,
+    // of which 7 is a head-mounted VR display and 8 a head-mounted AR one. The rest of DisplayID is left alone.
+    if (ext[0] == 0x70 && block_checksum_ok(ext) && ext[1] == 0x20 && (ext[3] == 7 || ext[3] == 8)) out->non_desktop = true;
   }
   if (out->preferred > 0) {   // the preferred mode comes first
     const EdidTiming p = out->timings[out->preferred];
@@ -259,8 +268,35 @@ bool parse_edid(ConstByteView data, EdidInfo* out) {
     out->timings[0] = p;
     out->preferred = 0;
   }
+  if (edid_is_known_headset(out->manufacturer, out->product_code)) out->non_desktop = true;
   out->valid = true;
   return true;
+}
+
+bool edid_is_known_headset(const char* pnp, uint16_t product_code) {
+  struct Headset { char pnp[4]; uint16_t first, last; };
+  static constexpr Headset kHeadsets[] = {
+      {"VLV", 0x91A8, 0x91A8},   // Valve Index
+      {"VLV", 0x91B0, 0x91BE},   // Valve Index (later panels)
+      {"HVR", 0xAA01, 0xAA02},   // HTC Vive, Vive Pro
+      {"OVR", 0x0001, 0x0001},   // Oculus Rift DK1
+      {"OVR", 0x0003, 0x0004},   // Oculus Rift DK2, CV1
+      {"OVR", 0x0012, 0x0012},   // Oculus Rift S
+      {"ACR", 0x7FCE, 0x7FCE},   // Windows Mixed Reality headsets
+      {"LEN", 0x0408, 0x0408},
+      {"FUJ", 0x1970, 0x1970},
+      {"DEL", 0x7FCE, 0x7FCE},
+      {"SEC", 0x144A, 0x144A},
+      {"AUS", 0xC102, 0xC102},
+      {"SNY", 0x0704, 0x0704},   // Sony PlayStation VR
+      {"SEN", 0x1019, 0x1019},   // Sensics
+      {"SVR", 0x1019, 0x1019},   // OSVR HDK
+      {"AUO", 0x1111, 0x1111},   // OSVR HDK2
+  };
+  if (!pnp) return false;
+  for (const Headset& h : kHeadsets)
+    if (pnp[0] == h.pnp[0] && pnp[1] == h.pnp[1] && pnp[2] == h.pnp[2] && product_code >= h.first && product_code <= h.last) return true;
+  return false;
 }
 
 bool EdidInfo::best_timing(EdidTiming* result) const {

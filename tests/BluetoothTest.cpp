@@ -25,6 +25,7 @@
 #include <vector>
 #include "Hardware/Bluetooth/BluetoothService.hpp"
 #include "Hardware/Bluetooth/HciController.hpp"
+#include "Hardware/Bluetooth/HidOverGatt.hpp"
 #include "Hardware/Bluetooth/IntelBluetooth.hpp"
 #include "Hardware/Bluetooth/UsbHciTransport.hpp"
 #include "FakeBluetooth.hpp"
@@ -633,8 +634,56 @@ static void test_intel_real_firmware() {
   }
 }
 
+// A pad's reports over GATT: outputs coalesce per id, feature reports all go out in order with a response, without their id.
+struct RecordingRemote final : IBluetoothRemote {
+  struct Write { int characteristic; std::vector<uint8_t> value; bool with_response; };
+  std::vector<Write> writes;
+  BluetoothDeviceInfo device;
+  GattDatabase db;
+  const BluetoothDeviceInfo& info() const override { return device; }
+  uint32_t id() const override { return 1; }
+  bool connected() const override { return true; }
+  bool encrypted() const override { return true; }
+  const GattDatabase& database() const override { return db; }
+  AttStatus read(int, ByteView, uint32_t*) override { return AttStatus::Error; }
+  AttStatus read_descriptor(uint16_t, ByteView, uint32_t*) override { return AttStatus::Error; }
+  AttStatus write(int characteristic, ConstByteView value, bool with_response) override {
+    writes.push_back(Write{characteristic, std::vector<uint8_t>(value.data(), value.data() + value.size()), with_response});
+    return AttStatus::Ok;
+  }
+  AttStatus subscribe(int, bool, IBluetoothNotificationSink*) override { return AttStatus::Ok; }
+};
+
+static void test_gatt_pad_link() {
+  GattPadLink link;
+  CHECK(link.add_output(0x80, 5, true) && link.add_feature(0x03, 7) && link.add_feature(0x01, 9));
+  const uint8_t out1[] = {0x80, 1, 2}, out2[] = {0x80, 3, 4};
+  CHECK(link.send_output(ConstByteView(out1)) && link.send_output(ConstByteView(out2)));
+  const uint8_t f1[] = {0x03, 0xC0, 0x81}, f2[] = {0x03, 0xC0, 0x87}, f3[] = {0x01, 0x8E};
+  CHECK(link.set_feature(ConstByteView(f1)) && link.set_feature(ConstByteView(f2)) && link.set_feature(ConstByteView(f3)));
+  const uint8_t unknown[] = {0x02, 0x00};
+  CHECK(!link.set_feature(ConstByteView(unknown)) && !link.set_feature(ConstByteView()));
+  uint8_t big[GattPadLink::kMaxOutput + 2] = {0x03};
+  CHECK(!link.set_feature(ConstByteView(big)) && link.set_feature(ConstByteView(big).first(GattPadLink::kMaxOutput + 1)));
+  RecordingRemote remote;
+  link.flush(remote);
+  CHECK(remote.writes.size() == 5);
+  CHECK(remote.writes[0].characteristic == 7 && remote.writes[0].with_response && remote.writes[0].value == std::vector<uint8_t>({0xC0, 0x81}));
+  CHECK(remote.writes[1].characteristic == 7 && remote.writes[1].value == std::vector<uint8_t>({0xC0, 0x87}));
+  CHECK(remote.writes[2].characteristic == 9 && remote.writes[2].value == std::vector<uint8_t>({0x8E}));
+  CHECK(remote.writes[3].characteristic == 7 && remote.writes[3].value.size() == GattPadLink::kMaxOutput);
+  CHECK(remote.writes[4].characteristic == 5 && !remote.writes[4].with_response && remote.writes[4].value == std::vector<uint8_t>({3, 4}));
+  // The queue holds kFeatureQueue commands; more are refused until flush() sends them.
+  for (uint32_t i = 0; i < GattPadLink::kFeatureQueue; ++i) CHECK(link.set_feature(ConstByteView(f1)));
+  CHECK(!link.set_feature(ConstByteView(f1)));
+  remote.writes.clear();
+  link.flush(remote);
+  CHECK(remote.writes.size() == GattPadLink::kFeatureQueue && link.set_feature(ConstByteView(f1)));
+}
+
 int main() {
   test_packets();
+  test_gatt_pad_link();
   test_usb_transport();
   test_initialize();
   test_discovery();

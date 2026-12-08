@@ -25,7 +25,9 @@
 //     report 0x11 with a CRC-32 over 0xA2 and the report.
 //   - DualSense / Edge (classic): report 0x31 (the USB layout one byte on); output report 0x31 with a sequence tag and the CRC.
 //   - Switch Pro (classic): simple report 0x3F until subcommand 0x03 asks for full reports 0x30 (the USB layout).
-//   - Anything else with a joystick or gamepad collection (8BitDo, Stadia, Steam Controller BLE, Logitech): HidGamepad's decoder.
+//   - Steam Controller (2015, BLE firmware): its state in segmented reports 0x03 (SteamProtocol.hpp), commands as segmented feature reports
+//     0x03 (lizard mode off while a program reads it, rumble as trackpad pulse trains). Steam Controller (2026): its USB reports.
+//   - Anything else with a joystick or gamepad collection (8BitDo, Stadia, Logitech): HidGamepad's decoder.
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/GameController/Bluetooth/HidPadChannel.hpp"

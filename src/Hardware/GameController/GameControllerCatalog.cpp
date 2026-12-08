@@ -44,6 +44,16 @@ constexpr CatalogEntry kCatalog[] = {
     {0x054C, 0x0DF2, Protocol::DualSense, "DualSense Edge Wireless Controller"},
     // Nintendo
     {0x057E, 0x2009, Protocol::SwitchPro, "Nintendo Switch Pro Controller"},
+    // Valve (Valve/SteamProtocol.hpp)
+    {0x28DE, 0x1102, Protocol::SteamController, "Steam Controller"},
+    {0x28DE, 0x1142, Protocol::SteamController, "Steam Controller"},                  // (its wireless receiver)
+    {0x28DE, 0x1105, Protocol::SteamController, "Steam Controller (Bluetooth)"},
+    {0x28DE, 0x1106, Protocol::SteamController, "Steam Controller (Bluetooth)"},
+    {0x28DE, 0x1205, Protocol::SteamDeck, "Steam Deck Controller"},
+    {0x28DE, 0x1302, Protocol::SteamController, "Steam Controller (2026)"},
+    {0x28DE, 0x1303, Protocol::SteamController, "Steam Controller (2026, Bluetooth)"},
+    {0x28DE, 0x1304, Protocol::SteamController, "Steam Controller (2026)"},           // (the Puck receiver)
+    {0x28DE, 0x1305, Protocol::SteamController, "Steam Controller (2026)"},           // (the Steam Machine's receiver)
     // Logitech
     {0x046D, 0xC21D, Protocol::Xbox360, "Logitech Gamepad F310"},
     {0x046D, 0xC21E, Protocol::Xbox360, "Logitech Gamepad F510"},
@@ -77,6 +87,8 @@ const char* protocol_name(Protocol protocol) {
     case Protocol::DualSense: return "DualSense";
     case Protocol::SwitchPro: return "Switch Pro";
     case Protocol::Hid: return "HID gamepad";
+    case Protocol::SteamController: return "Steam Controller";
+    case Protocol::SteamDeck: return "Steam Deck";
     case Protocol::None: break;
   }
   return "none";
@@ -102,6 +114,8 @@ uint32_t protocol_capabilities(Protocol protocol) {
     case Protocol::DualShock4: return kCapRumble | kCapLightBar | kCapBattery | kCapTriggers | kCapRightStick;
     case Protocol::DualSense: return kCapRumble | kCapLightBar | kCapPlayerLeds | kCapBattery | kCapTriggers | kCapRightStick;
     case Protocol::SwitchPro: return kCapPlayerLeds | kCapBattery | kCapTriggers | kCapRightStick;
+    case Protocol::SteamController:   // (the 2015 controller's "rumble" is its trackpads' haptics; its right stick is the right trackpad)
+    case Protocol::SteamDeck: return kCapRumble | kCapTriggers | kCapRightStick;
     case Protocol::Hid:
     case Protocol::None: break;
   }

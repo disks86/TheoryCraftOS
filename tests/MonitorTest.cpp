@@ -600,6 +600,79 @@ static void test_system_monitors() {
   CHECK(a.live == 0);
 }
 
+// Head-mounted displays: an Index's EDID (by its id), Microsoft's HMD block, DisplayID 2.0's primary use case; none of them joins the desktop.
+static Bytes with_manufacturer(Bytes e, const char* pnp, uint16_t product) {
+  const uint16_t id = static_cast<uint16_t>(((pnp[0] - 'A' + 1) << 10) | ((pnp[1] - 'A' + 1) << 5) | (pnp[2] - 'A' + 1));
+  e[8] = static_cast<uint8_t>(id >> 8);
+  e[9] = static_cast<uint8_t>(id);
+  e[10] = static_cast<uint8_t>(product);
+  e[11] = static_cast<uint8_t>(product >> 8);
+  fix_checksum(e.data());
+  return e;
+}
+
+static Bytes with_extension_block(Bytes e, std::initializer_list<uint8_t> head) {
+  // (replaces the CTA block of dell_edid() with `head` followed by zeros)
+  uint8_t* x = e.data() + 128;
+  memset(x, 0, 128);
+  size_t i = 0;
+  for (uint8_t v : head) x[i++] = v;
+  fix_checksum(x);
+  return e;
+}
+
+static void test_headsets() {
+  EdidInfo e;
+  CHECK(parse_edid(view(dell_edid()), &e) && !e.non_desktop);
+  const Bytes index = with_manufacturer(dell_edid(false), "VLV", 0x91A8);
+  CHECK(parse_edid(view(index), &e) && strcmp(e.manufacturer, "VLV") == 0 && e.product_code == 0x91A8 && e.non_desktop);
+  CHECK(parse_edid(view(with_manufacturer(dell_edid(false), "VLV", 0x91B5)), &e) && e.non_desktop);
+  CHECK(parse_edid(view(with_manufacturer(dell_edid(false), "VLV", 0x91BF)), &e) && !e.non_desktop);   // (past the list)
+  CHECK(parse_edid(view(with_manufacturer(dell_edid(false), "HVR", 0xAA02)), &e) && e.non_desktop);
+  CHECK(edid_is_known_headset("SNY", 0x0704) && !edid_is_known_headset("SNY", 0x0705) && !edid_is_known_headset(nullptr, 0));
+  // Microsoft's vendor block: version 3 without the desktop bit is a headset, with it a monitor; versions 1 and 2 always headsets.
+  auto ms = [](uint8_t version, uint8_t flags) {
+    return with_extension_block(dell_edid(), {0x02, 3, 4 + 1 + 21, 0x00, (3 << 5) | 21, 0x5C, 0x12, 0xCA, version, flags});
+  };
+  CHECK(parse_edid(view(ms(3, 0x00)), &e) && e.non_desktop);
+  CHECK(parse_edid(view(ms(3, 0x40)), &e) && !e.non_desktop);
+  CHECK(parse_edid(view(ms(2, 0x40)), &e) && e.non_desktop);
+  CHECK(parse_edid(view(ms(4, 0x00)), &e) && !e.non_desktop);
+  // A vendor block too short for the flags is ignored, not read past.
+  CHECK(parse_edid(view(with_extension_block(dell_edid(), {0x02, 3, 4 + 1 + 4, 0x00, (3 << 5) | 4, 0x5C, 0x12, 0xCA, 1})), &e) && !e.non_desktop);
+  // DisplayID 2.0: primary use case 7 (VR) and 8 (AR) are headsets; 1.3 (structure 0x13) and other uses are not.
+  CHECK(parse_edid(view(with_extension_block(dell_edid(), {0x70, 0x20, 0, 7})), &e) && e.non_desktop);
+  CHECK(parse_edid(view(with_extension_block(dell_edid(), {0x70, 0x20, 0, 8})), &e) && e.non_desktop);
+  CHECK(parse_edid(view(with_extension_block(dell_edid(), {0x70, 0x20, 0, 3})), &e) && !e.non_desktop);
+  CHECK(parse_edid(view(with_extension_block(dell_edid(), {0x70, 0x13, 0, 7})), &e) && !e.non_desktop);
+
+  // The desktop: a monitor and an Index on one GPU; only the monitor is in the row. A headset plugged in later is left out too, and its
+  // unplugging does not touch the count of monitors waiting for room.
+  TestAllocator a;
+  FakeSource src;
+  src.add("DP-1", dell_edid());
+  src.add("DP-2", index);
+  FakeGpu gpu;
+  gpu.source = &src;
+  SystemMonitors sm(&gpu, a);
+  sm.initialize();
+  CHECK(sm.count() == 2 && sm.connected_count() == 2 && sm.layout().count() == 1 && sm.layout().at(0).id == 0);
+  src.add("DP-3", with_manufacturer(dell_edid(false), "HVR", 0xAA01));
+  src.changed = true;
+  CHECK(sm.poll() && sm.count() == 3 && sm.layout().count() == 1 && sm.waiting_for_restart() == 0);
+  src.connectors[2].info.connected = false;
+  src.changed = true;
+  CHECK(sm.poll() && sm.layout().count() == 1 && sm.waiting_for_restart() == 0);
+  // A monitor's connector that gets a headset loses its place on the desktop.
+  src.connectors[0].info.connected = false;
+  src.changed = true;
+  CHECK(sm.poll() && sm.layout().count() == 1 && sm.layout().enabled_count() == 0);
+  src.connectors[0].edid = index;
+  src.connectors[0].info.connected = true;
+  src.changed = true;
+  CHECK(sm.poll() && sm.layout().count() == 0);
+}
+
 int main() {
   test_edid();
   test_layout();
@@ -608,6 +681,7 @@ int main() {
   test_monitor_display();
   test_monitor_renderers();
   test_system_monitors();
+  test_headsets();
   if (g_failed) { printf("%d check(s) failed\n", g_failed); return 1; }
   printf("monitor tests passed\n");
   return 0;

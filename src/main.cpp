@@ -62,6 +62,7 @@
 #include "Hardware/MidiDevice/X86MidiPortIo.hpp"
 #include "Hardware/MidiDevice/Usb/UsbMidiService.hpp"
 #include "Hardware/GameController/GameControllerService.hpp"
+#include "Hardware/VirtualReality/VrDeviceService.hpp"
 #include "Hardware/GameController/WindowsGamepadService.hpp"
 #include "Hardware/GameController/Usb/XboxWirelessAdapter.hpp"
 #include "Hardware/LinuxGamepads.hpp"
@@ -134,6 +135,7 @@
 #include "Hardware/SerialPort/Usb/UsbSerialPorts.hpp"
 #include "Hardware/Firmware/Smbios.hpp"
 #include "Hardware/Platform/Framework/FrameworkPlatform.hpp"
+#include "Hardware/Platform/Valve/ValvePlatform.hpp"
 #include "Hardware/SerialPort/X86SerialPortIo.hpp"
 #include "Hardware/Clock/TscClock.hpp"
 #include "Hardware/Platform/AMD/AmdRyzenPlatform.hpp"
@@ -163,6 +165,8 @@
 #include "Hardware/Sensor/AmdSfh/AmdSfhDriver.hpp"
 #include "Hardware/Pen/PenMouse.hpp"
 #include "Hardware/Sensor/AcpiAmbientLight.hpp"
+#include "Hardware/HardwareMonitor/SystemHardwareMonitor.hpp"
+#include "Hardware/Platform/Valve/SteamDeckAcpi.hpp"
 #include "Hardware/Sensor/SensorHub.hpp"
 #ifdef TCOS_BLUETOOTH
 #include "Hardware/Bluetooth/BluetoothService.hpp"
@@ -907,6 +911,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         .text("), BIOS ").text(smbios.bios_version).text(" ").text(smbios.bios_date).text(", SMBIOS ").dec(smbios.major).text(".").dec(smbios.minor);
     if (const hardware::framework::ModelInfo* framework_model = hardware::framework::identify(smbios))
       Entry(Level::Info, "System").text(framework_model->name).text(", ").dec(framework_model->expansion_card_bays).text(" expansion card bays");
+    if (const hardware::valve::ModelInfo* valve_model = hardware::valve::identify(smbios)) {
+      Entry e(Level::Info, "System");
+      e.text(valve_model->name);
+      if (valve_model->apu[0]) e.text(", ").text(valve_model->apu);
+      if (valve_model->orientation == hardware::valve::PanelOrientation::RightUp)
+        e.text(", ").dec(valve_model->panel_width).text("x").dec(valve_model->panel_height).text(" panel mounted right side up");
+    }
   } else {
     Entry(Level::Info, "System").text("no SMBIOS table: the machine's model is not known");
   }
@@ -1642,8 +1653,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     else Entry(Level::Info, "VMware").text("the host has no tools message channel; power commands and window size are not followed");
   }
 
-  // Game controllers: Xbox 360 and Xbox One/Series pads, DualShock 4, DualSense, Switch Pro and HID joysticks on USB, in player slots (those
-  // plugged in later too). Windows programs read them through XInput (xinput1_4.dll over NtTcosGamepad); the keyboard and mouse drivers below
+  // Game controllers: Xbox 360 and Xbox One/Series pads, DualShock 4, DualSense, Switch Pro, Valve's Steam Controllers and the Steam Deck's
+  // controller, and HID joysticks on USB, in player slots (those plugged in later too). Windows programs read them through XInput (xinput1_4.dll over NtTcosGamepad); the keyboard and mouse drivers below
   // leave them alone.
   hardware::GameControllerService game_controllers(&usb, shared_allocator);
   game_controllers.set_notifier([](void*, StringView text) {
@@ -1656,8 +1667,19 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 
   // Input devices: PS/2, USB HID and virtio-input, merged into one keyboard and mouse.
   hardware::SystemInput input(pci, usb, shared_allocator, st);
-  input.set_usb_filter([](void*, hardware::IUsbHostController& host, uint32_t port) { return hardware::GameControllerService::is_game_controller(host, port); },
-                       nullptr);
+  // SteamVR's Lighthouse devices (headset sensors, Watchman dongles: docs/ValveHardware.md), polled for their IMU, pulses and controller inputs.
+  hardware::VrDeviceService vr_devices(&usb, shared_allocator);
+  vr_devices.set_notifier([](void*, StringView text) {
+    console::debug_puts("VR: ");
+    console::debug_puts(text);
+    console::debug_puts("\n");
+  }, nullptr);
+  input.set_usb_filter([](void*, hardware::IUsbHostController& host, uint32_t port) {
+    return hardware::GameControllerService::is_game_controller(host, port) || hardware::VrDeviceService::is_vr_device(host, port);
+  }, nullptr);
+  input.set_usb_interface_filter([](void*, hardware::IUsbHostController& host, uint32_t port, uint8_t interface_number) {
+    return hardware::GameControllerService::claims_interface(host, port, interface_number);
+  }, nullptr);
 #ifdef TCOS_BLUETOOTH
   hardware::HidOverGatt bluetooth_hid(shared_allocator);      // Bluetooth keyboards and mice: a profile for the Bluetooth manager and a source of input devices for SystemInput (it outlives both)
   bluetooth_hid.set_game_controllers(&game_controllers);      // (LE game controllers go to the player slots instead)
@@ -1671,6 +1693,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     hardware::gamepad::Info info;
     if (game_controllers.info(player, &info))
       Entry(Level::Ok, "Gamepad").text(info.name).text(" (").text(hardware::gamepad::protocol_name(info.protocol)).text("): player ").dec(player + 1);
+  }
+  if (!vr_devices.start()) Entry(Level::Warning, "VR").text("could not start the VR device service; devices plugged in later are not seen");
+  for (uint32_t i = 0; i < vr_devices.count(); ++i) {
+    hardware::VrDeviceInfo info;
+    if (vr_devices.info(i, &info)) Entry(Level::Ok, "VR").text(info.name).text(info.connected ? "" : " (waiting for its device)");
   }
   // The touchpad and the touchscreen of a laptop are HID devices on an I2C bus behind the chipset (ACPI PNP0C50): found through the ACPI tables, and added to the mouse.
   hardware::AcpiTables i2c_acpi_tables(st);
@@ -3435,6 +3462,26 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         if (candidate && candidate->initialize()) acpi_light = static_cast<UniquePointer<hardware::AcpiAmbientLight>&&>(candidate);
       }
       if (acpi_light && sensors.add(acpi_light.get())) Entry(Level::Ok, "Sensor").text("ambient light sensor through ACPI");
+    }
+    // The Steam Deck's platform device (VLV0100, docs/ValveHardware.md): its fan, battery temperature and USB-C PD voltage join the hardware
+    // monitor as the embedded controller's sensors, and its USB-C notifications are counted.
+    UniquePointer<hardware::SteamDeckAcpi> steam_deck_acpi;
+    if (acpi_events) {
+      if (acpi::Node* vlv = hardware::SteamDeckAcpi::find_device(acpi_events->interpreter())) {
+        steam_deck_acpi = UniquePointer<hardware::SteamDeckAcpi>::make(shared_allocator, acpi_events->interpreter(), vlv);
+        if (steam_deck_acpi && steam_deck_acpi->initialize()) {
+          (void)acpi_events->add_listener(steam_deck_acpi.get());
+          hardware::SystemHardwareMonitor* board = hardware::system_hardware_monitor();
+          if (board && !board->embedded_controller()) board->set_embedded_controller(steam_deck_acpi.get());
+          Entry e(Level::Ok, "Platform");
+          e.text("Steam Deck (VLV0100)");
+          if (const Optional<uint32_t> rpm = steam_deck_acpi->fan_rpm(0)) e.text(", fan ").dec(*rpm).text(" rpm");
+          if (const Optional<int32_t> mc = steam_deck_acpi->temperature_millicelsius(0)) e.text(", battery ").dec(static_cast<uint32_t>(*mc / 1000)).text(" C");
+          if (const Optional<uint32_t> limit = steam_deck_acpi->charge_limit_percent()) e.text(", charge limit ").dec(*limit).text("%");
+        } else {
+          steam_deck_acpi = UniquePointer<hardware::SteamDeckAcpi>();
+        }
+      }
     }
 #endif
 #ifdef TCOS_POWER

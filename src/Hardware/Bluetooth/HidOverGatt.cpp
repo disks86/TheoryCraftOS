@@ -24,7 +24,7 @@ namespace hardware {
 
 namespace {
 constexpr uint16_t kDeviceInformation = 0x180A, kPnpId = 0x2A50;
-constexpr uint8_t kReportInput = 1, kReportOutput = 2;
+constexpr uint8_t kReportInput = 1, kReportOutput = 2, kReportFeature = 3;
 constexpr uint16_t kHidService = 0x1812, kReportMap = 0x2A4B, kReport = 0x2A4D, kBootKeyboardInput = 0x2A22, kBootMouseInput = 0x2A33, kProtocolMode = 0x2A4E, kReportReference = 0x2908;
 
 void copy_text(char* out, uint32_t capacity, const char* text) {
@@ -198,6 +198,29 @@ bool GattPadLink::add_output(uint8_t id, int characteristic, bool without_respon
   return true;
 }
 
+bool GattPadLink::add_feature(uint8_t id, int characteristic) {
+  kernel::ScopedMutex guard(mutex_);
+  if (feature_id_count_ == kMaxFeatureIds) [[unlikely]] return false;
+  feature_ids_[feature_id_count_++] = FeatureId{id, characteristic};
+  return true;
+}
+
+bool GattPadLink::set_feature(ConstByteView report) {
+  if (report.empty() || report.size() - 1 > kMaxOutput) [[unlikely]] return false;
+  kernel::ScopedMutex guard(mutex_);
+  int characteristic = -1;
+  for (uint32_t i = 0; i < feature_id_count_; ++i)
+    if (feature_ids_[i].id == report[0]) characteristic = feature_ids_[i].characteristic;
+  if (characteristic < 0 || feature_count_ == kFeatureQueue) [[unlikely]] return false;   // (no such report, or the queue is full)
+  FeatureWrite& w = features_[(feature_head_ + feature_count_) % kFeatureQueue];
+  const ConstByteView value = report.dropped(1);     // (the id is the characteristic's)
+  w.characteristic = characteristic;
+  ByteView(w.data).first(value.size()).copy_from(value);
+  w.length = static_cast<uint32_t>(value.size());
+  ++feature_count_;
+  return true;
+}
+
 bool GattPadLink::send_output(ConstByteView report) {
   if (report.empty() || report.size() - 1 > kMaxOutput) return false;
   kernel::ScopedMutex guard(mutex_);
@@ -214,6 +237,23 @@ bool GattPadLink::send_output(ConstByteView report) {
 }
 
 void GattPadLink::flush(IBluetoothRemote& remote) {
+  // The commands first, in order, each with a response (the next is written once the device took the last).
+  for (;;) {
+    uint8_t value[kMaxOutput];
+    uint32_t length = 0;
+    int characteristic = -1;
+    {
+      kernel::ScopedMutex guard(mutex_);
+      if (feature_count_ == 0) break;
+      const FeatureWrite& w = features_[feature_head_];
+      ByteView(value).first(w.length).copy_from(ConstByteView(w.data).first(w.length));
+      length = w.length;
+      characteristic = w.characteristic;
+      feature_head_ = (feature_head_ + 1) % kFeatureQueue;
+      --feature_count_;
+    }
+    (void)remote.write(characteristic, ConstByteView(value).first(length), true);
+  }
   for (uint32_t i = 0; i < kMaxOutputs; ++i) {
     uint8_t value[kMaxOutput];
     uint32_t length = 0;
@@ -273,6 +313,8 @@ bool HidOverGatt::attach_pad(IBluetoothRemote& remote, Record& record, ConstByte
       record.routes[routes++] = route;
     } else if (ref[1] == kReportOutput && (ch.properties & (gatt::kPropWrite | gatt::kPropWriteWithoutResponse))) {
       (void)link->add_output(ref[0], static_cast<int>(c), (ch.properties & gatt::kPropWriteWithoutResponse) != 0);
+    } else if (ref[1] == kReportFeature && (ch.properties & gatt::kPropWrite)) {
+      (void)link->add_feature(ref[0], static_cast<int>(c));
     }
   }
   if (routes == 0) return false;
