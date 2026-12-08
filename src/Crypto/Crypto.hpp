@@ -101,8 +101,26 @@ class Des {
   void cbc(const uint8_t iv[8], ByteView data, bool decrypt) const;
 
  private:
+  friend class TripleDes;
   void block(const uint8_t in[8], uint8_t out[8], bool decrypt) const;
+  // The 16 rounds on the halves after the initial permutation; they come back swapped, as the final permutation takes them.
+  void rounds(uint32_t& left, uint32_t& right, bool decrypt) const;
   uint64_t subkeys_[16];
+};
+
+// Triple DES (NIST SP 800-67), encrypt-decrypt-encrypt: a 24-byte key is K1 K2 K3, a 16-byte key K1 K2 (K3 = K1), and an 8-byte key is
+// single DES. One block either way; the modes are the caller's.
+class TripleDes {
+ public:
+  // False for a key that is not 8, 16 or 24 bytes.
+  [[nodiscard]] bool set_key(ConstByteView key);
+  void encrypt_block(const uint8_t in[8], uint8_t out[8]) const { block(in, out, false); }
+  void decrypt_block(const uint8_t in[8], uint8_t out[8]) const { block(in, out, true); }
+
+ private:
+  void block(const uint8_t in[8], uint8_t out[8], bool decrypt) const;
+  Des des_[3];
+  uint32_t keys_ = 0;
 };
 
 }  // namespace crypto

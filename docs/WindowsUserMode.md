@@ -857,17 +857,19 @@ Operations: 1 hash/HMAC (MD4, MD5, SHA-1/224/256/384/512), 2 PBKDF2, 3 HKDF, 4 A
 6 elliptic curves (P-256, P-384: new scalar, public point, ECDH, ECDSA sign and verify), 7 RSA verification (PKCS #1 v1.5 with any DigestInfo or none, PSS with any salt),
 8 RSA private keys (sub-operations 1 generate, 2 complete a private blob into a full one, 3 sign, 4 decrypt, 5 encrypt; keys of 512 to 16384 bits held as `BCRYPT_RSAKEY_BLOB`s;
 PKCS #1 v1.5, PSS and OAEP padding and none; the private operation is CRT with a Montgomery ladder and constant-time reductions, and its result is checked
-with the public key before it is given out; `src/Crypto/Rsa.cpp`). Every length is bounded, every pointer is checked, and a tag or signature that
+with the public key before it is given out; `src/Crypto/Rsa.cpp`), 9 DES and triple DES (`crypto::TripleDes`: an 8-, 16- or 24-byte key; ECB, CBC, CFB-64, CFB-8; the
+chaining value is written back). Every length is bounded, every pointer is checked, and a tag or signature that
 does not match is an NTSTATUS (`STATUS_AUTH_TAG_MISMATCH`, `STATUS_INVALID_SIGNATURE`), not output. Random bytes come from `NtQuerySystemInformation` class 0x1000.
 
 Done: `BCryptOpenAlgorithmProvider`/`Close`, `Get`/`SetProperty` (object, hash and block lengths, algorithm name, chaining mode, key length(s), tag lengths, signature length),
 `BCryptGenRandom`, hashes (`CreateHash`, `HashData`, `FinishHash`, `DuplicateHash`, `BCryptHash`; HMAC through `BCRYPT_ALG_HANDLE_HMAC_FLAG`; a hash object keeps its input until it is finished),
-`GenerateSymmetricKey`, `Import`/`ExportKey` (`KeyDataBlob`, ECC and RSA public blobs), `Encrypt`/`Decrypt` (AES with PKCS #7 padding, GCM with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, RC4 in the DLL),
+`GenerateSymmetricKey`, `Import`/`ExportKey` (`KeyDataBlob`, ECC and RSA public blobs), `Encrypt`/`Decrypt` (AES, DES, 3DES and 3DES_112 in ECB, CBC and CFB with PKCS #7 padding, AES-GCM with `BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO`, RC4 in the DLL;
+the DES family's pseudo-handles `BCRYPT_DES_*`/`BCRYPT_3DES_*`/`BCRYPT_3DES_112_*_ALG_HANDLE`; DES key lengths count the parity bits, strengths do not),
 `GenerateKeyPair`/`FinalizeKeyPair`/`ImportKeyPair` (ECDSA and ECDH; imported points are checked to be on the curve and a private blob to match its point; RSA of 512 to 16384 bits
 with e = 65537, the length settable until the key is finalized; RSA public, private and full private blobs and the CAPI `LEGACY_RSA*` blobs both ways, a private blob completed
 by the kernel), `SignHash`/`VerifySignature` (ECDSA; RSA PKCS #1 and PSS), RSA `Encrypt`/`Decrypt` (none, PKCS #1, OAEP with a label), `SecretAgreement`,
 `DeriveKey` (HASH, HMAC, TRUNCATE), `DeriveKeyPBKDF2`, `KeyDerivation` (PBKDF2 and HKDF), `EnumAlgorithms`, `FreeBuffer`, `GetFipsAlgorithmMode`.
-Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): MD2 hashing (an MD2 DigestInfo is signed and checked), DES/3DES/RC2, AES-CCM/CMAC/GMAC, P-521, DSA, DH,
+Not done (they answer `STATUS_NOT_SUPPORTED`, or stay stubs): MD2 hashing (an MD2 DigestInfo is signed and checked), DESX, RC2, AES-CCM/CMAC/GMAC, P-521, DSA, DH,
 RSA public exponents above 32 bits in a key that is generated or completed, wrapped keys (`BCRYPT_AES_WRAP_KEY_BLOB`), AES-GCM with a shortened tag
 on decryption or with chained calls, SP800-108/TLS PRF/CAPI KDFs, and the context and provider registration functions (`src/Windows/stubs/bcrypt.inc`). Tests: `SyscallTest` (known answers
 of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c` (the DLL itself, run on the emulator with `tests/emulated_windows.sh tests/windows/bcrypttest.c`).
@@ -877,7 +879,8 @@ of every operation, bit flips and bad pointers) and `tests/windows/bcrypttest.c`
 `src/Windows/ncrypt/ncrypt.c` is the Microsoft Software Key Storage Provider (`MS_KEY_STORAGE_PROVIDER`, the only provider; `NULL` names it too). Chrome's elevation service
 needs it for app-bound encryption: it opens a machine key by name, makes an AES key when there is none (`NTE_BAD_KEYSET`), and encrypts and decrypts with no padding
 information (AES-CBC with a zero IV). Handles are entries of a list under an SRW lock (providers counted by their keys, keys, secrets); the cryptography is bcrypt.dll's.
-Keys: RSA (512 to 16384 bits, default 1024), ECDSA and ECDH P-256 / P-384, AES (128, 192, 256, default 256). A key with a name is kept in a file of its own, named after
+Keys: RSA (512 to 16384 bits, default 1024), ECDSA and ECDH P-256 / P-384, AES (128, 192, 256, default 256), DES (64), 3DES (192) and 3DES_112 (128; generated DES
+keys have odd parity). A `CipherKeyBlob` holds the algorithm's name and then a `BCRYPT_KEY_DATA_BLOB` (the bare key is taken on import too). A key with a name is kept in a file of its own, named after
 the MD5 of the lower-case name, in `%APPDATA%\Microsoft\Crypto\Keys`, or `%ALLUSERSPROFILE%\Microsoft\Crypto\Keys` with `NCRYPT_MACHINE_KEY_FLAG`: "TCNK", a version, the
 algorithm, length, export policy, key usage and flags, the name, and the private key protected by DPAPI (`CryptProtectData`, `CRYPTPROTECT_LOCAL_MACHINE` for machine keys),
 written to a `.new` file and moved into place. Done: `OpenStorageProvider`, `Create`/`Open`/`Finalize`/`Delete`/`Import`/`ExportKey` (bcrypt's blob types, `CipherKeyBlob`, the
@@ -886,11 +889,12 @@ legacy RSA blobs, `NCRYPTBUFFER_PKCS_KEY_NAME`, `NCRYPT_DO_NOT_FINALIZE_FLAG`; t
 type, UI policy, curve name, certificate, use context, window handle, last modified, version, security descriptor and its support, provider handle, implementation type,
 maximum name length), `Encrypt`/`Decrypt` (RSA; AES with `NCRYPT_CIPHER_PADDING_INFO` or none), `SignHash`/`VerifySignature`,
 `SecretAgreement`/`DeriveKey`, `EnumAlgorithms`/`EnumKeys`/`EnumStorageProviders`, `IsAlgSupported`, `IsKeyHandle`, `NotifyChangeKey`, `FreeBuffer`/`FreeObject`.
-Not done (`NTE_NOT_SUPPORTED`): DSA, DH, 3DES/DES/RC2 and P-521 keys (bcrypt has none), PKCS #8 and wrapped blobs, per-key security descriptors (a key's file has
+Not done (`NTE_NOT_SUPPORTED`): DSA, DH, DESX, RC2 and P-521 keys (bcrypt has none), PKCS #8 and wrapped blobs, per-key security descriptors (a key's file has
 the folder's), the UI protection policy's dialogs (`NCRYPT_UI_PROTECT_KEY_FLAG`), `KeyDerivation`, `CreateClaim`/`VerifyClaim`, `TranslateHandle` (CAPI keys). Tests:
-`CryptoTest` (the kernel's RSA against OpenSSL), Wine's `ncrypt` (all but `NCryptIsAlgSupported(DSA)`) and `bcrypt` (the RSA tests pass), and
-`tests/wow64_qemu.sh ncrypt32 ncrypt64` (`tests/windows/ncrypt32.c`: Chrome's flow with the key reopened by a second process, AES against FIPS-197 and bcrypt, RSA,
-ECDSA, ECDH, the enumerations).
+`CryptoTest` (the kernel's RSA against OpenSSL, triple DES against SP 800-67), `SyscallTest` (operation 9 against OpenSSL in every mode and key size), Wine's `ncrypt`
+(all but `NCryptIsAlgSupported(DSA)`) and `bcrypt` (the RSA, DES and 3DES tests pass), and `tests/wow64_qemu.sh ncrypt32 ncrypt64` (`tests/windows/ncrypt32.c`: Chrome's
+flow with the key reopened by a second process, AES against FIPS-197 and bcrypt, 3DES against SP 800-67, the DES family's bcrypt handles against OpenSSL, RSA, ECDSA,
+ECDH, the enumerations).
 
 ## cabinet.dll
 
