@@ -40,6 +40,21 @@
 #ifndef STATUS_NOT_SUPPORTED
 #define STATUS_NOT_SUPPORTED ((NTSTATUS)0xC00000BB)
 #endif
+#ifndef STATUS_AUTH_TAG_MISMATCH
+#define STATUS_AUTH_TAG_MISMATCH ((NTSTATUS)0xC000A002)
+#endif
+#ifndef STATUS_INVALID_BUFFER_SIZE
+#define STATUS_INVALID_BUFFER_SIZE ((NTSTATUS)0xC0000206)
+#endif
+#ifndef STATUS_UNSUCCESSFUL
+#define STATUS_UNSUCCESSFUL ((NTSTATUS)0xC0000001)
+#endif
+#ifndef STATUS_BUFFER_TOO_SMALL
+#define STATUS_BUFFER_TOO_SMALL ((NTSTATUS)0xC0000023)
+#endif
+#ifndef STATUS_INVALID_SIGNATURE
+#define STATUS_INVALID_SIGNATURE ((NTSTATUS)0xC000A000)
+#endif
 
 static int g_passed, g_failed;
 static void check(int ok, const char *what) {
@@ -226,7 +241,8 @@ static const BYTE kTdesKey[24] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef
 static const BYTE kTdesPlain[24] = "The qufck brown fox jump";
 static const BYTE kTdesIv[8] = {0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87};
 static int hex_is(const BYTE *data, DWORD size, const char *hex) {
-  char text[200];
+  char text[600];
+  if (size * 2 >= sizeof text) return 0;
   to_hex(data, size, text);
   return strcmp(text, hex) == 0;
 }
@@ -417,6 +433,117 @@ static void desx_rc2(NCRYPT_PROV_HANDLE provider) {
   NCryptFreeObject(key);
 }
 
+/* bcrypt's MD2 (RFC 1319), HMAC-MD2 and HMAC-MD4, AES-CMAC, AES-GMAC, AES-GCM in chained calls and with AES-192 and short tags, and AES-CCM, against
+ * OpenSSL (HMAC-MD2: an independent MD2). The key is 00..1f, the nonce a0.., the AAD 40.. (20 bytes), the data 10.. (37 bytes). */
+static void macs_and_aead(void) {
+  BYTE key[32], m[64], nonce[13], aad[20], pt[37], out[64], back[64], tag[16], digest[16], context[16];
+  for (int i = 0; i < 32; ++i) key[i] = (BYTE)i;
+  for (int i = 0; i < 64; ++i) m[i] = (BYTE)(i * 7 + 1);
+  for (int i = 0; i < 13; ++i) nonce[i] = (BYTE)(0xa0 + i);
+  for (int i = 0; i < 20; ++i) aad[i] = (BYTE)(0x40 + i);
+  for (int i = 0; i < 37; ++i) pt[i] = (BYTE)(0x10 + i);
+  ULONG size = 0;
+  DWORD value = 0;
+
+  check(BCryptHash(BCRYPT_MD2_ALG_HANDLE, NULL, 0, (BYTE *)"abc", 3, digest, 16) == 0 && hex_is(digest, 16, "da853b0d3f88d99b30283a69e6ded6bb"), "MD2(abc)");
+  const char *fox = "The quick brown fox jumps over the lazy dog";
+  check(BCryptHash(BCRYPT_HMAC_MD2_ALG_HANDLE, (BYTE *)"key", 3, (BYTE *)fox, 43, digest, 16) == 0 && hex_is(digest, 16, "13758b9534bfb38d850457814613b0c1"),
+        "HMAC-MD2");
+  check(BCryptHash(BCRYPT_HMAC_MD4_ALG_HANDLE, (BYTE *)"key", 3, (BYTE *)fox, 43, digest, 16) == 0 && hex_is(digest, 16, "8d3366c440a9c65124ab0b5f4ca27338"),
+        "HMAC-MD4");
+  BCRYPT_ALG_HANDLE md2 = NULL;
+  BCRYPT_HASH_HANDLE hash = NULL;
+  check(BCryptOpenAlgorithmProvider(&md2, BCRYPT_MD2_ALGORITHM, NULL, 0) == 0 && BCryptGetProperty(md2, BCRYPT_HASH_LENGTH, (BYTE *)&value, 4, &size, 0) == 0 &&
+        value == 16 && BCryptGetProperty(md2, BCRYPT_HASH_BLOCK_LENGTH, (BYTE *)&value, 4, &size, 0) == 0 && value == 16, "MD2 by name: 16 bytes, blocks of 16");
+  check(BCryptCreateHash(md2, &hash, NULL, 0, NULL, 0, 0) == 0 && BCryptHashData(hash, (BYTE *)"message ", 8, 0) == 0 &&
+        BCryptHashData(hash, (BYTE *)"digest", 6, 0) == 0 && BCryptFinishHash(hash, digest, 16, 0) == 0 && hex_is(digest, 16, "ab4f496bfb2a530b219ff33031fe06b0"),
+        "MD2 in pieces");
+  BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(md2, 0);
+
+  static const BYTE cmac_key[16] = {0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c};
+  static const BYTE cmac_msg[16] = {0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96, 0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a};
+  check(BCryptHash(BCRYPT_AES_CMAC_ALG_HANDLE, (BYTE *)cmac_key, 16, (BYTE *)cmac_msg, 16, digest, 16) == 0 && hex_is(digest, 16, "070a16b46b4d4144f79bdd9dd04a287c"),
+        "AES-CMAC: RFC 4493's example 2");
+  BCRYPT_ALG_HANDLE cmac = NULL;
+  check(BCryptOpenAlgorithmProvider(&cmac, BCRYPT_AES_CMAC_ALGORITHM, NULL, 0) == 0 && BCryptCreateHash(cmac, &hash, NULL, 0, key, 32, 0) == 0 &&
+        BCryptHashData(hash, m, 40, 0) == 0 && BCryptFinishHash(hash, digest, 16, 0) == 0 && hex_is(digest, 16, "ec245fd6101e7c47ba8b1bedb2e1d53f"),
+        "AES-CMAC with a 256-bit key: OpenSSL's");
+  BCryptDestroyHash(hash);
+  check(BCryptCreateHash(cmac, &hash, NULL, 0, key, 20, 0) == STATUS_INVALID_PARAMETER, "and no key that is not AES's");
+  BCryptCloseAlgorithmProvider(cmac, 0);
+
+  BCRYPT_ALG_HANDLE gmac = NULL;
+  check(BCryptOpenAlgorithmProvider(&gmac, BCRYPT_AES_GMAC_ALGORITHM, NULL, 0) == 0 && BCryptCreateHash(gmac, &hash, NULL, 0, key, 32, 0) == 0, "AES-GMAC");
+  check(BCryptHashData(hash, m, 64, 0) == 0 && BCryptFinishHash(hash, digest, 16, 0) == STATUS_INVALID_PARAMETER, "a GMAC wants its nonce");
+  check(BCryptSetProperty(hash, BCRYPT_INITIALIZATION_VECTOR, nonce, 8, 0) == STATUS_INVALID_PARAMETER, "of 12 bytes");
+  check(BCryptSetProperty(hash, BCRYPT_INITIALIZATION_VECTOR, nonce, 12, 0) == 0 && BCryptHashData(hash, m, 64, 0) == 0 &&
+        BCryptFinishHash(hash, digest, 16, 0) == 0 && hex_is(digest, 16, "1eb169f0af188c18359360bb7c5838f3"), "AES-GMAC with a 256-bit key: OpenSSL's");
+  BCryptDestroyHash(hash);
+  BCryptCloseAlgorithmProvider(gmac, 0);
+
+  BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO info;
+  BCRYPT_KEY_HANDLE k = NULL;
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce; info.cbNonce = 12; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag; info.cbTag = 16;
+  check(BCryptGenerateSymmetricKey(BCRYPT_AES_GCM_ALG_HANDLE, &k, NULL, 0, key, 24, 0) == 0 &&
+        BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == 0 && size == 37 &&
+        hex_is(out, 37, "2b73ac71ed460e64e62ca5daf3c0ea66b4360931b91768febaa500c05a9f9614bb6ff69fec") && hex_is(tag, 16, "81a713278d8efb9d207d28788020f2f4"),
+        "AES-192 GCM: OpenSSL's");
+  BCryptDestroyKey(k);
+  const char *gcm_ct = "ba972aa86a9c251d9261af1b5a0fae7f73cf012ba7321b880d395bb06ea0a187aa9277023b";
+  check(BCryptGenerateSymmetricKey(BCRYPT_AES_GCM_ALG_HANDLE, &k, NULL, 0, key, 16, 0) == 0, "an AES-128 GCM key");
+  /* chained: 32 bytes, then the last 5 with a 12-byte tag */
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce; info.cbNonce = 12; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag; info.cbTag = 12;
+  info.pbMacContext = context; info.cbMacContext = sizeof context; info.dwFlags = BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+  NTSTATUS first = BCryptEncrypt(k, pt, 32, &info, NULL, 0, out, sizeof out, &size, 0);
+  check(first == 0 && (info.dwFlags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG) && info.cbAAD == 20 && info.cbData == 32, "GCM in chained calls: the first");
+  check(BCryptEncrypt(k, pt + 32, 3, &info, NULL, 0, out + 32, 16, &size, 0) == STATUS_INVALID_BUFFER_SIZE, "a call in the chain takes whole blocks");
+  info.dwFlags &= ~BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG;
+  check(BCryptEncrypt(k, pt + 32, 5, &info, NULL, 0, out + 32, 16, &size, 0) == 0 && size == 5 && hex_is(out, 37, gcm_ct) &&
+        hex_is(tag, 12, "835eec4fbfed930b59455e81") && !(info.dwFlags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG), "and the last: OpenSSL's data and tag");
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce; info.cbNonce = 12; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag; info.cbTag = 12;
+  check(BCryptDecrypt(k, out, 37, &info, NULL, 0, back, sizeof back, &size, 0) == 0 && size == 37 && memcmp(back, pt, 37) == 0, "decrypted in one call with the 12-byte tag");
+  info.cbTag = 8;
+  check(BCryptDecrypt(k, out, 37, &info, NULL, 0, back, sizeof back, &size, 0) == STATUS_INVALID_PARAMETER, "GCM tags are 12 to 16 bytes");
+  info.cbTag = 12;
+  tag[3] ^= 1;
+  memset(back, 0, sizeof back);
+  check(BCryptDecrypt(k, out, 37, &info, NULL, 0, back, sizeof back, &size, 0) == STATUS_AUTH_TAG_MISMATCH && back[0] == 0, "a changed tag: no data comes out");
+  BCryptDestroyKey(k);
+
+  BCRYPT_ALG_HANDLE aes = NULL;
+  BCRYPT_AUTH_TAG_LENGTHS_STRUCT tags = {0};
+  check(BCryptOpenAlgorithmProvider(&aes, BCRYPT_AES_ALGORITHM, NULL, 0) == 0 &&
+        BCryptGetProperty(aes, BCRYPT_AUTH_TAG_LENGTH, (BYTE *)&tags, sizeof tags, &size, 0) == STATUS_NOT_SUPPORTED, "no tag lengths in CBC mode");
+  check(BCryptSetProperty(aes, BCRYPT_CHAINING_MODE, (BYTE *)BCRYPT_CHAIN_MODE_CCM, sizeof BCRYPT_CHAIN_MODE_CCM, 0) == 0 &&
+        BCryptGetProperty(aes, BCRYPT_AUTH_TAG_LENGTH, (BYTE *)&tags, sizeof tags, &size, 0) == 0 && tags.dwMinLength == 4 && tags.dwMaxLength == 16 &&
+        tags.dwIncrement == 2, "CCM: tags of 4 to 16 bytes in steps of 2");
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce; info.cbNonce = 13; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag; info.cbTag = 16;
+  check(BCryptGenerateSymmetricKey(aes, &k, NULL, 0, key, 16, 0) == 0 && BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == 0 &&
+        size == 37 && hex_is(out, 37, "49bc52c763bb0af75c8c8f63a8a40cf314abaef7afcbfbb53da0857fa3bda5f2fba5e90c62") && hex_is(tag, 16, "5fd336005bffbc133c1f171620203ae9"),
+        "AES-CCM, a 13-byte nonce and a 16-byte tag: OpenSSL's");
+  check(BCryptDecrypt(k, out, 37, &info, NULL, 0, back, sizeof back, &size, 0) == 0 && memcmp(back, pt, 37) == 0, "and back");
+  out[36] ^= 0x40;
+  memset(back, 0, sizeof back);
+  check(BCryptDecrypt(k, out, 37, &info, NULL, 0, back, sizeof back, &size, 0) == STATUS_AUTH_TAG_MISMATCH && back[0] == 0, "changed data: no data comes out");
+  info.cbTag = 5;
+  check(BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == STATUS_INVALID_PARAMETER, "odd tags are refused");
+  info.cbTag = 16; info.cbNonce = 6;
+  check(BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == STATUS_INVALID_PARAMETER, "and nonces under 7 bytes");
+  BCryptDestroyKey(k);
+  BCryptCloseAlgorithmProvider(aes, 0);
+  BCRYPT_INIT_AUTH_MODE_INFO(info);
+  info.pbNonce = nonce; info.cbNonce = 12; info.pbAuthData = aad; info.cbAuthData = 20; info.pbTag = tag; info.cbTag = 8;
+  check(BCryptGenerateSymmetricKey(BCRYPT_AES_CCM_ALG_HANDLE, &k, NULL, 0, key, 24, 0) == 0 && BCryptEncrypt(k, pt, 37, &info, NULL, 0, out, sizeof out, &size, 0) == 0 &&
+        hex_is(out, 37, "0b4f7968de491cd91f1dd4423ec26ab848ed9691d1330d6cb6b5e99541b3f526a319328758") && hex_is(tag, 8, "769e252c64990a46"),
+        "BCRYPT_AES_CCM_ALG_HANDLE, AES-192, a 12-byte nonce and an 8-byte tag: OpenSSL's");
+  BCryptDestroyKey(k);
+}
+
 static void rsa(NCRYPT_PROV_HANDLE provider) {
   NCRYPT_KEY_HANDLE key = 0;
   check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_RSA_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: an ephemeral RSA key");
@@ -524,6 +651,703 @@ static void ecc(NCRYPT_PROV_HANDLE provider) {
   NCryptFreeObject(b);
 }
 
+/* P-521 against keys, a shared secret and signatures made by OpenSSL (the signatures with the key d1 over digest[i] = i*3+9, the
+ * whole 64 bytes and its first 32), and the generic ECDSA and ECDH providers that take their curve as a property */
+static const char kP521D1[] = "012a4f7499bee3082d52779cc1e60b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186abd0f51a3f6489aed3f81d42678cb1d6fb20456a";
+static const char kP521D2[] = "00d3dee9f4ff0a15202b36414c57626d78838e99a4afbac5d0dbe6f1fc07121d28333e49545f6a75808b96a1acb7c2cdd8e3eef9040f1a25303b46515c67727d8893";
+static const char kP521Q1[] = "00f349e5e5f6d1fcdd936c8b8f4c93059cfb9802b86c3634af92ada2d3905af859b544ddeeb85c0220e573a41e854201c448aceb253efb5c5bf3845acaf2510477"
+                              "07003eb04f23f985db5dcb986687cad90378bd588c00a01f9af534e74f6303e4a33469776717da6f7759d44ab11842cf56b6b4817fc17c9af99d0ae0df978e86d8bc3f";
+static const char kP521Q2[] = "0070de0a68375c5f4c21d7141be6c5112ab1f3365156314170276c978ed1a35cb013e0933ea6317ed56b0b2fb8cb8ec7c6c8b0935c42b387943e93be066f7f09d8bc"
+                              "00814ee6e8ff4f1b62f885f73f14b8976117b4de208549b713043d9d6bc425df0a07ba3300b9eae63f1fb2164d0755c2c06d8f200b832683c6e94a956e729f57cb79";
+static const char kP521Shared[] = "007f8de4dcf6310ead2b7204c6fce8a0160b02ef1e85638a7c4575f898d59d7684b5da12ad8e519f47ed3fe040a9d19f3144ad5f5843c8f379d47d9dcc7044a07c06";
+static const char kP521Sig64[] = "0139b1cb1b22077751f03ffb690849741e9992453b62dcb50a652fd94b2b04dedc9cc6fc267ab9c7ef0a2fed940ac7d15bdffb5eacae4d21bedc417e27345a1ad8c9"
+                                 "01b54453cb7098558236840c391afbf6ab61939eb40678b7c307e08bf0760d0294eeb763bf971c81bc74e5782908d3247f16d1e919f9d63e10632d84fd6e28b2db53";
+static const char kP521Sig32[] = "00d9238f06191dc6c4aeb307034d4b05c8233bcd24f8d26edd07620900f9f2d94279a786421ce56fbaee5983db5640323dae590888995cabd1aaba0919140d88eb5f"
+                                 "014c31fc755628ff6e06992db4e7010a4c87a6fa870c08cd34a5ef2b0f90f4288dddf9b5202f4adbcaf656191b8b27c5b341f762a7d658a37d05b6d3cde40cc59e74";
+
+/* a BCRYPT_ECCKEY_BLOB for P-521: the header, X and Y, and (with d) the private value */
+static DWORD p521_blob(BYTE *blob, ULONG magic, const char *q, const char *d) {
+  BCRYPT_ECCKEY_BLOB header = {magic, 66};
+  memcpy(blob, &header, sizeof header);
+  DWORD size = sizeof header + from_hex(q, blob + sizeof header, 132);
+  if (d) size += from_hex(d, blob + size, 66);
+  return size;
+}
+
+static void p521(NCRYPT_PROV_HANDLE provider) {
+  BCRYPT_ALG_HANDLE ecdh = NULL, ecdsa = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&ecdh, BCRYPT_ECDH_P521_ALGORITHM, NULL, 0), 0, "BCryptOpenAlgorithmProvider(ECDH_P521)");
+  check_status(BCryptOpenAlgorithmProvider(&ecdsa, BCRYPT_ECDSA_P521_ALGORITHM, NULL, 0), 0, "BCryptOpenAlgorithmProvider(ECDSA_P521)");
+  BYTE blob[sizeof(BCRYPT_ECCKEY_BLOB) + 3 * 66], out[200];
+  DWORD size = p521_blob(blob, BCRYPT_ECDH_PRIVATE_P521_MAGIC, kP521Q1, kP521D1);
+  BCRYPT_KEY_HANDLE k1 = NULL, p2 = NULL;
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPRIVATE_BLOB, &k1, blob, size, 0), 0, "BCryptImportKeyPair: a P-521 ECDH private key");
+  size = p521_blob(blob, BCRYPT_ECDH_PUBLIC_P521_MAGIC, kP521Q2, NULL);
+  check_status(BCryptImportKeyPair(ecdh, NULL, BCRYPT_ECCPUBLIC_BLOB, &p2, blob, size, 0), 0, "and the other side's public key");
+  BCRYPT_SECRET_HANDLE secret = NULL;
+  check_status(BCryptSecretAgreement(k1, p2, &secret, 0), 0, "BCryptSecretAgreement on P-521");
+  DWORD n = 0;
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, out, sizeof out, &n, 0), 0, "BCryptDeriveKey(RAW_SECRET)");
+  BYTE shared[66];
+  from_hex(kP521Shared, shared, sizeof shared);
+  int same = n == 66;
+  for (DWORD i = 0; same && i < 66; ++i) same = out[i] == shared[65 - i];
+  check(same, "the 66-byte secret is OpenSSL's, least significant byte first");
+  if (secret) BCryptDestroySecret(secret);
+  size = 0;
+  check(BCryptExportKey(k1, NULL, BCRYPT_ECCPUBLIC_BLOB, out, sizeof out, &size, 0) == 0 && size == sizeof(BCRYPT_ECCKEY_BLOB) + 132 &&
+        ((BCRYPT_ECCKEY_BLOB *)out)->dwMagic == BCRYPT_ECDH_PUBLIC_P521_MAGIC && ((BCRYPT_ECCKEY_BLOB *)out)->cbKey == 66 &&
+        hex_is(out + sizeof(BCRYPT_ECCKEY_BLOB), 132, kP521Q1),
+        "BCryptExportKey(ECCPUBLIC_BLOB) gives the public point back");
+  BCryptDestroyKey(k1);
+  BCryptDestroyKey(p2);
+
+  /* OpenSSL's signatures verify with the public key, and a signature of ours with the private one */
+  size = p521_blob(blob, BCRYPT_ECDSA_PUBLIC_P521_MAGIC, kP521Q1, NULL);
+  BCRYPT_KEY_HANDLE pub = NULL, priv = NULL;
+  check_status(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPUBLIC_BLOB, &pub, blob, size, 0), 0, "BCryptImportKeyPair: a P-521 ECDSA public key");
+  BYTE digest[64], sig[132];
+  for (int i = 0; i < 64; ++i) digest[i] = (BYTE)(i * 3 + 9);
+  from_hex(kP521Sig64, sig, sizeof sig);
+  check_status(BCryptVerifySignature(pub, NULL, digest, 64, sig, 132, 0), 0, "BCryptVerifySignature: OpenSSL's signature of a 64-byte digest");
+  from_hex(kP521Sig32, sig, sizeof sig);
+  check_status(BCryptVerifySignature(pub, NULL, digest, 32, sig, 132, 0), 0, "and of a 32-byte digest");
+  check_status(BCryptVerifySignature(pub, NULL, digest, 64, sig, 132, 0), STATUS_INVALID_SIGNATURE, "which does not verify for the other digest");
+  check_status(BCryptVerifySignature(pub, NULL, digest, 32, sig, 130, 0), STATUS_INVALID_SIGNATURE, "nor at a wrong length");
+  size = p521_blob(blob, BCRYPT_ECDSA_PRIVATE_P521_MAGIC, kP521Q1, kP521D1);
+  check_status(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPRIVATE_BLOB, &priv, blob, size, 0), 0, "BCryptImportKeyPair: the private key");
+  n = 0;
+  check(BCryptSignHash(priv, NULL, digest, 64, NULL, 0, &n, 0) == 0 && n == 132, "BCryptSignHash: a 132-byte signature");
+  check_status(BCryptSignHash(priv, NULL, digest, 64, sig, sizeof sig, &n, 0), 0, "BCryptSignHash on P-521");
+  check_status(BCryptVerifySignature(pub, NULL, digest, 64, sig, n, 0), 0, "which the public key verifies");
+  DWORD bits = 0;
+  check(BCryptGetProperty(priv, BCRYPT_KEY_LENGTH, (BYTE *)&bits, sizeof bits, &n, 0) == 0 && bits == 521, "BCRYPT_KEY_LENGTH: 521");
+  /* a private value that is the order or above is refused */
+  size = p521_blob(blob, BCRYPT_ECDSA_PRIVATE_P521_MAGIC, kP521Q1, kP521D1);
+  memset(blob + size - 66, 0xff, 66);
+  BCRYPT_KEY_HANDLE bad = NULL;
+  check(BCryptImportKeyPair(ecdsa, NULL, BCRYPT_ECCPRIVATE_BLOB, &bad, blob, size, 0) != 0, "a private value above the order is refused");
+  if (bad) BCryptDestroyKey(bad);
+  BCryptDestroyKey(pub);
+  BCryptDestroyKey(priv);
+  BCRYPT_KEY_HANDLE gen = NULL;
+  check(BCryptGenerateKeyPair(ecdsa, &gen, 521, 0) == 0 && BCryptFinalizeKeyPair(gen, 0) == 0, "BCryptGenerateKeyPair(521) and finalize");
+  check(BCryptSignHash(gen, NULL, digest, 48, sig, sizeof sig, &n, 0) == 0 && n == 132 && BCryptVerifySignature(gen, NULL, digest, 48, sig, n, 0) == 0,
+        "a generated P-521 key signs and verifies");
+  if (gen) BCryptDestroyKey(gen);
+  gen = NULL;
+  check_status(BCryptGenerateKeyPair(ecdsa, &gen, 384, 0), STATUS_INVALID_PARAMETER, "BCryptGenerateKeyPair(ECDSA_P521, 384): INVALID_PARAMETER");
+  BCryptCloseAlgorithmProvider(ecdh, 0);
+  BCryptCloseAlgorithmProvider(ecdsa, 0);
+
+  /* the generic providers: a curve is needed before a key is finalized, and the curve sets the key's size */
+  BCRYPT_ALG_HANDLE generic = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&generic, L"ECDSA", NULL, 0), 0, "BCryptOpenAlgorithmProvider(ECDSA)");
+  gen = NULL;
+  check_status(BCryptGenerateKeyPair(generic, &gen, 0, 0), 0, "BCryptGenerateKeyPair with no curve");
+  check_status(BCryptFinalizeKeyPair(gen, 0), STATUS_INVALID_PARAMETER, "BCryptFinalizeKeyPair with no curve: INVALID_PARAMETER");
+  if (gen) BCryptDestroyKey(gen);
+  check_status(BCryptSetProperty(generic, L"ECCCurveName", (BYTE *)L"nistP521", sizeof L"nistP521", 0), 0, "BCRYPT_ECC_CURVE_NAME nistP521");
+  check_status(BCryptSetProperty(generic, L"ECCCurveName", (BYTE *)L"nistP521", 4, 0), STATUS_NOT_SUPPORTED, "a cut-off curve name (\"ni\"): NOT_SUPPORTED");
+  WCHAR curve[32];
+  check(BCryptGetProperty(generic, L"ECCCurveName", (BYTE *)curve, sizeof curve, &n, 0) == 0 && wcscmp(curve, L"nistP521") == 0, "which reads back");
+  gen = NULL;
+  check(BCryptGenerateKeyPair(generic, &gen, 0, 0) == 0 && BCryptFinalizeKeyPair(gen, 0) == 0, "a generic ECDSA key on nistP521");
+  check(BCryptSignHash(gen, NULL, digest, 64, sig, sizeof sig, &n, 0) == 0 && n == 132 && BCryptVerifySignature(gen, NULL, digest, 64, sig, n, 0) == 0,
+        "signs a 132-byte signature");
+  size = 0;
+  check(BCryptExportKey(gen, NULL, BCRYPT_ECCPUBLIC_BLOB, out, sizeof out, &size, 0) == 0 && ((BCRYPT_ECCKEY_BLOB *)out)->dwMagic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC,
+        "and exports with the P-521 magic");
+  if (gen) BCryptDestroyKey(gen);
+  check_status(BCryptSetProperty(generic, L"ECCCurveName", (BYTE *)L"secP256r1", sizeof L"secP256r1", 0), 0, "secP256r1, the other name for P-256");
+  gen = NULL;
+  check(BCryptGenerateKeyPair(generic, &gen, 0, 0) == 0 && BCryptFinalizeKeyPair(gen, 0) == 0 &&
+        BCryptSignHash(gen, NULL, digest, 32, sig, sizeof sig, &n, 0) == 0 && n == 64, "gives 64-byte signatures");
+  if (gen) BCryptDestroyKey(gen);
+  BCryptCloseAlgorithmProvider(generic, 0);
+
+  /* ncrypt: a P-521 key in the software provider, and one imported from OpenSSL's values */
+  NCRYPT_KEY_HANDLE key = 0;
+  check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_ECDSA_P521_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: ECDSA P-521");
+  check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "NCryptFinalizeKey");
+  size = 0;
+  check(NCryptSignHash(key, NULL, digest, 64, sig, sizeof sig, &size, 0) == ERROR_SUCCESS && size == 132, "NCryptSignHash: a 132-byte signature");
+  check_status(NCryptVerifySignature(key, NULL, digest, 64, sig, size, 0), ERROR_SUCCESS, "NCryptVerifySignature accepts it");
+  NCryptFreeObject(key);
+  size = p521_blob(blob, BCRYPT_ECDH_PRIVATE_P521_MAGIC, kP521Q2, kP521D2);
+  NCRYPT_KEY_HANDLE a = 0, b = 0;
+  check_status(NCryptImportKey(provider, 0, BCRYPT_ECCPRIVATE_BLOB, NULL, &a, blob, size, 0), ERROR_SUCCESS, "NCryptImportKey: a P-521 ECDH private key");
+  size = p521_blob(blob, BCRYPT_ECDH_PUBLIC_P521_MAGIC, kP521Q1, NULL);
+  check_status(NCryptImportKey(provider, 0, BCRYPT_ECCPUBLIC_BLOB, NULL, &b, blob, size, 0), ERROR_SUCCESS, "and the other side's public key");
+  NCRYPT_SECRET_HANDLE s = 0;
+  check_status(NCryptSecretAgreement(a, b, &s, 0), ERROR_SUCCESS, "NCryptSecretAgreement on P-521");
+  n = 0;
+  check(NCryptDeriveKey(s, BCRYPT_KDF_RAW_SECRET, NULL, out, sizeof out, &n, 0) == ERROR_SUCCESS && n == 66, "NCryptDeriveKey: 66 bytes");
+  same = n == 66;
+  for (DWORD i = 0; same && i < 66; ++i) same = out[i] == shared[65 - i];
+  check(same, "the same secret as OpenSSL's from the other side");
+  WCHAR name[32];
+  check(NCryptGetProperty(a, NCRYPT_ALGORITHM_PROPERTY, (BYTE *)name, sizeof name, &n, 0) == ERROR_SUCCESS && wcscmp(name, L"ECDH_P521") == 0,
+        "NCRYPT_ALGORITHM_PROPERTY: ECDH_P521");
+  if (s) NCryptFreeObject(s);
+  NCryptFreeObject(a);
+  NCryptFreeObject(b);
+}
+
+/* DSA and DH: Wine's vectors (tests/windows/wine/bcrypt/bcrypt.c, which pass on Windows): a 512-bit DSA public key with a signature, a
+ * CryptoAPI DSS private key, and a 1024-bit DH private key with the secret it makes with itself (raw, then hashed with SHA-1 and SHA-256)
+ * and with a peer. */
+static const BYTE kDsaHash[20] = {
+    0x7e, 0xe3, 0x74, 0xe7, 0xc5, 0x0b, 0x6b, 0x70, 0xdb, 0xab, 0x32, 0x6d, 0x1d, 0x51, 0xd6, 0x74, 0x79, 0x8e, 0x5b, 0x4b,
+};
+static const BYTE kDsaSignature[40] = {
+    0x5f, 0x95, 0x1f, 0x08, 0x19, 0x44, 0xa5, 0xab, 0x28, 0x11, 0x51, 0x68, 0x82, 0x9b, 0xe4, 0xc3, 0x04, 0x1b, 0xc9, 0xdc, 0x41, 0x2a, 0x89, 0xd4,
+    0x4a, 0x8b, 0x86, 0xaf, 0x98, 0x2c, 0x59, 0x0b, 0xd2, 0x88, 0xf6, 0xe8, 0x29, 0x13, 0x84, 0x49,
+};
+static const BYTE kDsaPublicBlob[244] = {
+    0x44, 0x53, 0x50, 0x42, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x8f, 0xd2, 0x92, 0xbb, 0x92, 0xb9, 0x00, 0xc5, 0xed, 0x52, 0xcc, 0x48, 0x4a,
+    0x44, 0x1d, 0xd3, 0x74, 0xfb, 0x75, 0xd1, 0x7e, 0xb6, 0x24, 0x9b, 0x5d, 0x57, 0x0a, 0x8a, 0xc4, 0x5d, 0xab, 0x9c, 0x26, 0x86, 0xc6, 0x25, 0x16,
+    0x20, 0xf9, 0xa9, 0x71, 0xbc, 0x1d, 0x30, 0xc4, 0xef, 0x8c, 0xc4, 0xdf, 0x1a, 0xaf, 0x96, 0xdf, 0x90, 0xd8, 0x85, 0x9d, 0xf9, 0x2c, 0x86, 0x8c,
+    0x91, 0x39, 0x6c, 0x6d, 0x11, 0x4e, 0x53, 0x63, 0x2a, 0x2b, 0x26, 0xa7, 0xf9, 0x76, 0x74, 0x51, 0xbf, 0x08, 0x87, 0x6f, 0xe0, 0x71, 0x91, 0x24,
+    0x8a, 0xc2, 0x84, 0x2d, 0x84, 0x9c, 0x5f, 0x94, 0xaa, 0x38, 0x53, 0x77, 0x84, 0xba, 0xbc, 0xff, 0x49, 0x3a, 0x08, 0x0f, 0x38, 0xb5, 0x91, 0x5c,
+    0x06, 0x15, 0xa4, 0x27, 0xf4, 0xa5, 0x59, 0xaa, 0x1c, 0x41, 0xa3, 0xa0, 0xbb, 0xf7, 0x32, 0x86, 0xfb, 0x94, 0x41, 0xff, 0xcd, 0xed, 0x69, 0xeb,
+    0xc6, 0x5e, 0xb6, 0xa8, 0x15, 0x82, 0x3b, 0x60, 0x1e, 0x91, 0x55, 0xd5, 0x2c, 0xa5, 0x74, 0x5a, 0x65, 0x8f, 0xc6, 0x56, 0xc4, 0x3f, 0x4e, 0xe3,
+    0x3a, 0x71, 0xb2, 0x63, 0x66, 0xa4, 0x0d, 0x0d, 0xf9, 0xdd, 0x1e, 0x48, 0x81, 0xe9, 0xbf, 0x8f, 0xbb, 0x85, 0x47, 0x81, 0x68, 0x11, 0xb5, 0x91,
+    0x6b, 0xc4, 0x05, 0xef, 0xa3, 0xc7, 0xbf, 0x26, 0x53, 0x4f, 0xc4, 0x10, 0xfd, 0xfa, 0xed, 0x61, 0x64, 0xd6, 0x2e, 0xad, 0x04, 0x3e, 0x82, 0xed,
+    0xb2, 0x22, 0x76, 0xd0, 0x44, 0xad, 0xc1, 0x4c, 0xde, 0x33, 0xa3, 0x61, 0x55, 0xec, 0x24, 0xe5, 0x79, 0x45, 0xcf, 0x94, 0x39, 0x92, 0x9f, 0xd8,
+    0x24, 0xce, 0x85, 0xb9,
+};
+static const BYTE kDssKey[336] = {
+    0x07, 0x02, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x44, 0x53, 0x53, 0x32, 0x00, 0x04, 0x00, 0x00, 0x01, 0xd1, 0xfc, 0x7a, 0x70, 0x53, 0xb2, 0x48,
+    0x70, 0x23, 0x19, 0x1f, 0x3c, 0xe1, 0x26, 0x14, 0x7e, 0x9f, 0x0f, 0x7f, 0x33, 0x5e, 0x2b, 0xf7, 0xca, 0x01, 0x74, 0x8c, 0xb4, 0xfd, 0xf6, 0x44,
+    0x95, 0x35, 0x56, 0xaa, 0x4d, 0x62, 0x48, 0xe2, 0xd1, 0xa2, 0x7e, 0x6e, 0xeb, 0xd6, 0xcc, 0x7c, 0xe8, 0xfd, 0x21, 0x9a, 0xa2, 0xfd, 0x7a, 0x9d,
+    0x1a, 0x38, 0x69, 0x87, 0x39, 0x5a, 0x91, 0xc0, 0x52, 0x2b, 0x9f, 0x2a, 0x54, 0x78, 0x37, 0x82, 0x9a, 0x70, 0x57, 0xab, 0xec, 0x93, 0x8e, 0xac,
+    0x73, 0x04, 0xe8, 0x53, 0x72, 0x72, 0x32, 0xc6, 0xcb, 0xef, 0x47, 0x98, 0x3c, 0x56, 0x49, 0x62, 0xcb, 0xbb, 0xe7, 0x34, 0x84, 0xa6, 0x72, 0x3a,
+    0xbe, 0x26, 0x46, 0x86, 0xca, 0xcb, 0x35, 0x62, 0x4f, 0x19, 0x18, 0x0b, 0xb0, 0x78, 0xae, 0xd5, 0x42, 0xdf, 0x26, 0xdb, 0x85, 0x63, 0x77, 0x85,
+    0x01, 0x3b, 0x32, 0xbe, 0x5c, 0xf8, 0x05, 0xc8, 0xde, 0x17, 0x7f, 0xb9, 0x03, 0x82, 0xfa, 0xf1, 0x9e, 0x32, 0x73, 0xfa, 0x8d, 0xea, 0xa3, 0x30,
+    0x48, 0xe2, 0xdf, 0x5a, 0xcb, 0x83, 0x3d, 0xff, 0x56, 0xe9, 0xc0, 0x94, 0xf8, 0x6d, 0xb3, 0xaf, 0x4a, 0x97, 0xb9, 0x43, 0x0e, 0xd4, 0x28, 0x98,
+    0x57, 0x2e, 0x3a, 0xca, 0xde, 0x6f, 0x45, 0x0d, 0xfb, 0x58, 0xec, 0x78, 0x34, 0x2e, 0x46, 0x4d, 0xfe, 0x98, 0x02, 0xbb, 0xef, 0x07, 0x1a, 0x13,
+    0xb6, 0xc2, 0x2c, 0x06, 0xd9, 0x0c, 0xc4, 0xb0, 0x4c, 0x3a, 0xfc, 0x01, 0x63, 0xb5, 0x5a, 0x5d, 0x2d, 0x9c, 0x47, 0x04, 0x67, 0x51, 0xf2, 0x52,
+    0xf5, 0x82, 0x36, 0xeb, 0x6e, 0x66, 0x58, 0x4c, 0x10, 0x2c, 0x29, 0x72, 0x4a, 0x6f, 0x6b, 0x6c, 0xe0, 0x93, 0x31, 0x42, 0xf6, 0xda, 0xfa, 0x5b,
+    0x22, 0x43, 0x9b, 0x1a, 0x98, 0x71, 0xe7, 0x41, 0x74, 0xe9, 0x12, 0xa4, 0x1f, 0x27, 0x0a, 0x63, 0x94, 0x49, 0xd7, 0xad, 0xa5, 0xc4, 0x5c, 0xc3,
+    0xc9, 0x70, 0xb3, 0x7b, 0x16, 0xb6, 0x1d, 0xd4, 0x09, 0xc4, 0x9a, 0x46, 0x2d, 0x0e, 0x75, 0x07, 0x31, 0x7b, 0xed, 0x45, 0xcd, 0x99, 0x84, 0x14,
+    0xf1, 0x01, 0x00, 0x00, 0x93, 0xd5, 0xa3, 0xe4, 0x34, 0x05, 0xeb, 0x98, 0x3b, 0x5f, 0x2f, 0x11, 0xa4, 0xa5, 0xc4, 0xff, 0xfb, 0x22, 0x7c, 0x54,
+};
+static const BYTE kDhPrivate[512] = {
+    0x9c, 0xf6, 0xca, 0xc4, 0x27, 0xdb, 0xb4, 0x57, 0x5f, 0x13, 0xf7, 0x36, 0x86, 0xa6, 0xcb, 0x5c, 0x19, 0x88, 0x7b, 0xc3, 0xb2, 0xc9, 0x35, 0x1d,
+    0xcf, 0xa1, 0x07, 0xbb, 0x1b, 0x1c, 0x5d, 0x0c, 0x10, 0xcb, 0x9a, 0xc7, 0xbb, 0xda, 0xdf, 0x31, 0xb9, 0x02, 0x2e, 0x70, 0x45, 0xb3, 0xfa, 0x1e,
+    0x74, 0x80, 0x2a, 0x26, 0x98, 0x76, 0xdf, 0x5e, 0x30, 0xc6, 0x9d, 0x9b, 0x93, 0x4b, 0xc3, 0x13, 0x8b, 0x92, 0xbc, 0xac, 0x8c, 0xed, 0x9e, 0xb7,
+    0xe9, 0xdc, 0x13, 0x74, 0x80, 0x12, 0x52, 0xa5, 0x95, 0xe6, 0xd8, 0x88, 0x9f, 0x26, 0x10, 0xa3, 0x19, 0x57, 0x7c, 0xca, 0x5b, 0x77, 0x0c, 0xcd,
+    0xf2, 0x2c, 0x6e, 0x9a, 0x51, 0x5c, 0x23, 0x9e, 0x2d, 0xb6, 0x9d, 0xf4, 0x24, 0x24, 0xe7, 0x28, 0x5a, 0xda, 0x44, 0x4a, 0x8d, 0x26, 0x98, 0x3d,
+    0xe3, 0x2b, 0x4d, 0x8e, 0xe6, 0x44, 0x4e, 0x25, 0x55, 0x7e, 0xa6, 0x18, 0xa1, 0x13, 0x2e, 0x57, 0xa8, 0x1c, 0xf8, 0x46, 0xb9, 0xc9, 0x31, 0xc3,
+    0xd4, 0x3d, 0xfe, 0xf8, 0x5a, 0x9e, 0x88, 0x8a, 0xfd, 0x05, 0x05, 0x6c, 0x21, 0xa1, 0x97, 0xbd, 0x67, 0xbd, 0x2d, 0xed, 0x8e, 0xfa, 0x9e, 0xf3,
+    0x87, 0xc2, 0xf9, 0x36, 0x6c, 0xfa, 0xbb, 0xf6, 0xad, 0x42, 0x1e, 0x46, 0x0e, 0x17, 0xdc, 0x17, 0x2e, 0xdc, 0x02, 0xc0, 0xa4, 0xd9, 0x13, 0x48,
+    0xb8, 0xab, 0x6f, 0x0b, 0x60, 0x18, 0x9e, 0x6a, 0xd9, 0xcb, 0xa8, 0xa8, 0x5d, 0x6b, 0xed, 0xb7, 0x23, 0x4d, 0xb3, 0xab, 0xfd, 0xe1, 0xfb, 0xf2,
+    0x1e, 0xdf, 0x70, 0x86, 0xe6, 0xa4, 0x7f, 0xba, 0x12, 0x97, 0x03, 0xf7, 0x30, 0x8f, 0x44, 0x94, 0x2e, 0x81, 0x0c, 0xe1, 0x76, 0x19, 0x31, 0x3e,
+    0xc4, 0x72, 0xdd, 0xcf, 0x8f, 0xa9, 0xbe, 0xbd, 0xd6, 0x40, 0xa5, 0xc9, 0x57, 0x6d, 0x64, 0x89, 0x33, 0x3b, 0xb6, 0x7a, 0xb6, 0xe9, 0xa1, 0x03,
+    0x9b, 0x7a, 0x7f, 0x94, 0xeb, 0x9e, 0xe5, 0x5a, 0x05, 0xeb, 0x12, 0x1d, 0x92, 0x5d, 0x42, 0x3f, 0xba, 0xc6, 0x28, 0xe0, 0xc9, 0xdd, 0x90, 0xbf,
+    0x5a, 0xf5, 0x54, 0xb5, 0xb6, 0x88, 0xeb, 0x7a, 0x5f, 0x3a, 0x44, 0x4a, 0x11, 0x51, 0xb3, 0xba, 0x0c, 0x8a, 0xc7, 0x82, 0x82, 0xd4, 0x8d, 0x29,
+    0xb1, 0x7c, 0x93, 0x02, 0x2e, 0xdc, 0x4c, 0xc9, 0xeb, 0x10, 0xb0, 0x59, 0x2b, 0x0a, 0xbc, 0x3b, 0xe0, 0xfe, 0x45, 0xd8, 0xdb, 0xd0, 0xc1, 0x04,
+    0x24, 0x94, 0x8c, 0x0c, 0xb2, 0xd4, 0xaf, 0x1c, 0xd9, 0xae, 0xa7, 0x9a, 0x86, 0x84, 0x47, 0x6a, 0xd7, 0x1f, 0x84, 0xa8, 0x0a, 0xf4, 0xef, 0xbf,
+    0xc5, 0xbc, 0xd7, 0x8f, 0x77, 0x89, 0xb2, 0x3b, 0x55, 0x79, 0x9a, 0x2b, 0xe4, 0xd2, 0x5c, 0xa5, 0x57, 0xd6, 0x6a, 0x1b, 0x21, 0xdf, 0x7c, 0x06,
+    0x20, 0x69, 0xf3, 0x06, 0x1b, 0x0e, 0x28, 0x63, 0x0f, 0x93, 0x7d, 0xf1, 0xa8, 0x74, 0x6e, 0xa0, 0x6f, 0x3a, 0x3b, 0x46, 0x07, 0x45, 0x46, 0x2a,
+    0x82, 0xa9, 0xf8, 0x93, 0x7d, 0x0a, 0x62, 0x8f, 0x11, 0x2d, 0xa3, 0xed, 0xd4, 0xa6, 0x06, 0x97, 0x88, 0xe5, 0xdc, 0x33, 0x46, 0xc4, 0xa1, 0x75,
+    0x67, 0xb5, 0x8a, 0x04, 0xfa, 0xaa, 0x35, 0xd7, 0x1c, 0x7c, 0x6f, 0x80, 0x1a, 0x65, 0xb9, 0xdc, 0xb4, 0xf3, 0xac, 0x26, 0xc9, 0x1c, 0xf9, 0x45,
+    0xfc, 0xe6, 0x0d, 0x2a, 0x0c, 0x3d, 0xc0, 0xf3, 0xaa, 0xe0, 0xae, 0xf5, 0x36, 0xaf, 0xea, 0x3e, 0x61, 0xee, 0xcc, 0x18, 0x83, 0xa7, 0xfa, 0x83,
+    0x50, 0x52, 0x2b, 0x4b, 0x22, 0xea, 0xcc, 0xf4, 0x4b, 0x71, 0xc0, 0x5a, 0xc6, 0x2b, 0x0b, 0x3f, 0xce, 0x13, 0x1b, 0x48, 0xa7, 0x0e, 0x04, 0x12,
+    0xed, 0xbb, 0xe0, 0x66, 0x67, 0x1a, 0x8e, 0x15,
+};
+static const BYTE kDhSecretRaw[128] = {
+    0xb5, 0x89, 0x5d, 0x37, 0x70, 0xc2, 0xa9, 0x35, 0x82, 0xba, 0xc5, 0xfb, 0x69, 0x30, 0xeb, 0x09, 0xb0, 0x65, 0x09, 0xd5, 0xf7, 0x10, 0xe5, 0xac,
+    0x31, 0x87, 0x1e, 0x98, 0x15, 0x61, 0xa7, 0x80, 0x48, 0xd3, 0x86, 0xf3, 0xdf, 0xb8, 0x17, 0xca, 0xec, 0x84, 0x0e, 0x0b, 0x6e, 0x75, 0x1f, 0xf8,
+    0x20, 0xfa, 0x30, 0x50, 0x71, 0x3b, 0x11, 0x03, 0x79, 0xe8, 0xb7, 0x97, 0xae, 0x5f, 0x9b, 0x89, 0x99, 0x32, 0x91, 0xe6, 0x76, 0x00, 0x27, 0x09,
+    0x3a, 0x81, 0xbc, 0x39, 0x70, 0xf0, 0x3e, 0xde, 0x3a, 0x5b, 0xad, 0x65, 0xa4, 0x4b, 0x7c, 0x2b, 0xf9, 0x8e, 0xc9, 0x86, 0xaf, 0xfe, 0x36, 0x32,
+    0xf7, 0x53, 0x02, 0x3e, 0xdd, 0xd2, 0x89, 0x04, 0x3d, 0x9a, 0x66, 0x97, 0xca, 0x2f, 0x24, 0x50, 0xb1, 0xec, 0x4a, 0x5d, 0x5f, 0x80, 0x2d, 0xcf,
+    0xff, 0xaf, 0x58, 0x22, 0xcd, 0x92, 0x0e, 0x75,
+};
+static const BYTE kDhSecretSha1[20] = {
+    0x9c, 0xba, 0xab, 0x0b, 0xbd, 0xac, 0xde, 0x0b, 0x74, 0x65, 0xe3, 0x04, 0xcd, 0x4d, 0x50, 0xdd, 0xb0, 0x8d, 0xd8, 0x0c,
+};
+static const BYTE kDhSecretSha256[32] = {
+    0x5b, 0xdb, 0x13, 0x32, 0x0b, 0x25, 0xc8, 0x8c, 0xab, 0xea, 0x29, 0xc8, 0x09, 0x37, 0x93, 0x00, 0xa9, 0x0a, 0x16, 0x68, 0x20, 0x1e, 0x9f, 0xfb,
+    0xe6, 0x68, 0x23, 0xf9, 0xeb, 0x18, 0x8e, 0x2b,
+};
+static const BYTE kDhPrivate2[512] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x0f, 0xda, 0xa2, 0x21, 0x68, 0xc2, 0x34, 0xc4, 0xc6, 0x62, 0x8b, 0x80, 0xdc, 0x1c, 0xd1,
+    0x29, 0x02, 0x4e, 0x08, 0x8a, 0x67, 0xcc, 0x74, 0x02, 0x0b, 0xbe, 0xa6, 0x3b, 0x13, 0x9b, 0x22, 0x51, 0x4a, 0x08, 0x79, 0x8e, 0x34, 0x04, 0xdd,
+    0xef, 0x95, 0x19, 0xb3, 0xcd, 0x3a, 0x43, 0x1b, 0x30, 0x2b, 0x0a, 0x6d, 0xf2, 0x5f, 0x14, 0x37, 0x4f, 0xe1, 0x35, 0x6d, 0x6d, 0x51, 0xc2, 0x45,
+    0xe4, 0x85, 0xb5, 0x76, 0x62, 0x5e, 0x7e, 0xc6, 0xf4, 0x4c, 0x42, 0xe9, 0xa6, 0x37, 0xed, 0x6b, 0x0b, 0xff, 0x5c, 0xb6, 0xf4, 0x06, 0xb7, 0xed,
+    0xee, 0x38, 0x6b, 0xfb, 0x5a, 0x89, 0x9f, 0xa5, 0xae, 0x9f, 0x24, 0x11, 0x7c, 0x4b, 0x1f, 0xe6, 0x49, 0x28, 0x66, 0x51, 0xec, 0xe6, 0x53, 0x81,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x34, 0xc7, 0xc3, 0xa0, 0x2d, 0xc9, 0x30, 0xc1,
+    0xf8, 0xab, 0x65, 0x52, 0x17, 0x9f, 0x40, 0xff, 0x87, 0xe1, 0xdc, 0xbc, 0xe3, 0xda, 0x64, 0xff, 0xaa, 0x60, 0x05, 0x17, 0xd8, 0x3e, 0x42, 0xb2,
+    0xb9, 0xa8, 0xe5, 0x9e, 0x30, 0x80, 0x54, 0x92, 0xf9, 0xa1, 0xbb, 0x02, 0xa4, 0x39, 0x3e, 0x82, 0xf5, 0x38, 0xc4, 0x69, 0xac, 0x16, 0x10, 0xf9,
+    0x66, 0xd1, 0xbf, 0x89, 0x46, 0x64, 0x99, 0x7f, 0x03, 0x42, 0x22, 0x86, 0x9c, 0x68, 0xbf, 0x15, 0xa4, 0x54, 0x93, 0x61, 0x1f, 0x3a, 0x1d, 0x0c,
+    0xd2, 0xf3, 0xbc, 0x11, 0x29, 0xe0, 0xaa, 0x58, 0x24, 0x98, 0xc6, 0x41, 0x79, 0xc1, 0xaf, 0x3f, 0x7c, 0x74, 0x42, 0xa7, 0x7a, 0x8c, 0x65, 0x60,
+    0xe4, 0xbd, 0xb0, 0xd3, 0x8b, 0xf0, 0xd3, 0x78, 0x61, 0xa0, 0xef, 0x6c, 0x36, 0x25, 0x75, 0x33, 0x01, 0x49, 0x4d, 0xe8, 0xf4, 0x73, 0xcd, 0x48,
+    0x00, 0x97, 0x44, 0x8d, 0x0e, 0x12, 0x95, 0x1f, 0x45, 0x17, 0xb3, 0xce, 0x7b, 0x17, 0x63, 0x36, 0xd5, 0xb2, 0x9b, 0xbd, 0xd9, 0xc0, 0x23, 0x9c,
+    0xf8, 0x34, 0x4d, 0x81, 0xb0, 0xed, 0x54, 0xbc, 0x9a, 0x65, 0x74, 0xb8, 0x30, 0x8a, 0xac, 0x3b, 0x46, 0xdd, 0xf3, 0xa1, 0x00, 0xc9, 0x05, 0x17,
+    0xfe, 0xfe, 0x46, 0xbc, 0x5b, 0x87, 0x13, 0x7d, 0x1a, 0x35, 0x64, 0x30, 0x1c, 0x9a, 0xd8, 0x4b, 0x61, 0x87, 0x93, 0x9e, 0xdb, 0x49, 0x19, 0x93,
+    0x19, 0x07, 0x49, 0x34, 0xca, 0x08, 0xfb, 0x84, 0x5a, 0x35, 0xdd, 0xa9, 0x61, 0x50, 0x3f, 0x5b, 0x63, 0x66, 0xc9, 0x2a, 0x9e, 0x42, 0x94, 0xc5,
+    0x5d, 0x39, 0x58, 0xbe, 0x2a, 0x87, 0x7d, 0x2f, 0xb3, 0x37, 0x3d, 0x30, 0x06, 0xb6, 0xa9, 0xa3, 0x32, 0x67, 0x5a, 0x73, 0x95, 0xbd, 0x95, 0xa0,
+    0xc3, 0xa7, 0x55, 0x3d, 0x35, 0x46, 0xe5, 0x00,
+};
+static const BYTE kDhPeer[384] = {
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xc9, 0x0f, 0xda, 0xa2, 0x21, 0x68, 0xc2, 0x34, 0xc4, 0xc6, 0x62, 0x8b, 0x80, 0xdc, 0x1c, 0xd1,
+    0x29, 0x02, 0x4e, 0x08, 0x8a, 0x67, 0xcc, 0x74, 0x02, 0x0b, 0xbe, 0xa6, 0x3b, 0x13, 0x9b, 0x22, 0x51, 0x4a, 0x08, 0x79, 0x8e, 0x34, 0x04, 0xdd,
+    0xef, 0x95, 0x19, 0xb3, 0xcd, 0x3a, 0x43, 0x1b, 0x30, 0x2b, 0x0a, 0x6d, 0xf2, 0x5f, 0x14, 0x37, 0x4f, 0xe1, 0x35, 0x6d, 0x6d, 0x51, 0xc2, 0x45,
+    0xe4, 0x85, 0xb5, 0x76, 0x62, 0x5e, 0x7e, 0xc6, 0xf4, 0x4c, 0x42, 0xe9, 0xa6, 0x37, 0xed, 0x6b, 0x0b, 0xff, 0x5c, 0xb6, 0xf4, 0x06, 0xb7, 0xed,
+    0xee, 0x38, 0x6b, 0xfb, 0x5a, 0x89, 0x9f, 0xa5, 0xae, 0x9f, 0x24, 0x11, 0x7c, 0x4b, 0x1f, 0xe6, 0x49, 0x28, 0x66, 0x51, 0xec, 0xe6, 0x53, 0x81,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x4b, 0x40, 0xf7, 0x3b, 0xfe, 0xff, 0x84, 0x62,
+    0x65, 0xd5, 0xc0, 0x97, 0x58, 0xc6, 0x30, 0xd8, 0x39, 0xbf, 0x21, 0xcc, 0xb6, 0x5b, 0xe4, 0xca, 0xdf, 0xf7, 0x9d, 0x01, 0x93, 0xd2, 0x4c, 0xbf,
+    0x9d, 0x98, 0xf1, 0x6b, 0x52, 0x1f, 0xa8, 0x78, 0x1c, 0x86, 0xed, 0xa4, 0x93, 0xf4, 0xac, 0x6b, 0xd1, 0x00, 0xe7, 0xa3, 0x06, 0xc2, 0x6c, 0xd0,
+    0x27, 0x97, 0x1b, 0x41, 0xab, 0xc9, 0xe9, 0x01, 0xfa, 0x6e, 0x7e, 0x9b, 0x5d, 0xb2, 0x6b, 0xf4, 0x42, 0x72, 0x02, 0xd1, 0x7c, 0x78, 0x30, 0x61,
+    0x8b, 0x7d, 0xb8, 0xa7, 0x92, 0x14, 0xe4, 0xfe, 0x13, 0x62, 0xdb, 0x50, 0xb6, 0x99, 0x11, 0x32, 0x3a, 0xe5, 0xac, 0x7d, 0x51, 0xec, 0xb1, 0xe8,
+    0x13, 0xb1, 0x81, 0x21, 0xc0, 0xe3, 0x33, 0x3b, 0x67, 0x2d, 0x3a, 0x5b, 0xc1, 0xf0, 0x34, 0xbd, 0x42, 0xc5, 0x37, 0x70, 0x40, 0x55, 0x8d, 0x4a,
+};
+static const BYTE kDhSecretRaw2[128] = {
+    0x7d, 0xf3, 0x15, 0x08, 0xab, 0x74, 0xee, 0x19, 0x23, 0xf1, 0x63, 0x9f, 0x0c, 0xf1, 0xb3, 0xe1, 0x83, 0xbe, 0xc9, 0xbc, 0x9d, 0x5b, 0xdf, 0xad,
+    0x72, 0x4e, 0x17, 0x28, 0x25, 0x38, 0xa3, 0xf8, 0x7d, 0xe4, 0x74, 0xfc, 0x88, 0x08, 0x95, 0x2c, 0xd9, 0x76, 0xb7, 0xf5, 0xef, 0x2f, 0x71, 0xfc,
+    0x32, 0x3b, 0x21, 0x5b, 0x29, 0x98, 0x9a, 0x48, 0x1d, 0x4d, 0x0a, 0xfc, 0x3b, 0x1d, 0x64, 0x6e, 0x57, 0xff, 0xb2, 0x3b, 0x18, 0x03, 0x50, 0x63,
+    0x4f, 0xe5, 0x1e, 0x08, 0x05, 0x28, 0x3a, 0xf3, 0x98, 0x9e, 0x75, 0xb3, 0xfe, 0x4a, 0xa6, 0xa9, 0x97, 0x88, 0x4b, 0x96, 0xbc, 0x1b, 0x69, 0x04,
+    0xe1, 0xaa, 0xf4, 0x80, 0xee, 0x05, 0x74, 0x61, 0x4d, 0x72, 0x71, 0xab, 0x14, 0xc2, 0x10, 0x6c, 0x6f, 0xb9, 0x60, 0x6f, 0x0b, 0x7b, 0x77, 0xdc,
+    0x4f, 0x0d, 0xf4, 0x22, 0xb5, 0x4e, 0x1c, 0x8a,
+};
+
+static BCryptBuffer kSha256Buffer = {sizeof BCRYPT_SHA256_ALGORITHM, KDF_HASH_ALGORITHM, (void *)BCRYPT_SHA256_ALGORITHM};
+static BCryptBufferDesc kSha256Params = {BCRYPTBUFFER_VERSION, 1, &kSha256Buffer};
+
+static void dsa(void) {
+  BCRYPT_ALG_HANDLE alg = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&alg, BCRYPT_DSA_ALGORITHM, NULL, 0), 0, "BCryptOpenAlgorithmProvider(DSA)");
+  DWORD schemes = 0, n = 0;
+  check_status(BCryptGetProperty(alg, BCRYPT_PADDING_SCHEMES, (BYTE *)&schemes, sizeof schemes, &n, 0), STATUS_NOT_SUPPORTED, "DSA has no padding schemes");
+  BCRYPT_KEY_LENGTHS_STRUCT lengths;
+  check(BCryptGetProperty(alg, BCRYPT_KEY_LENGTHS, (BYTE *)&lengths, sizeof lengths, &n, 0) == 0 && lengths.dwMinLength == 512 &&
+        lengths.dwMaxLength == 3072 && lengths.dwIncrement == 64, "BCRYPT_KEY_LENGTHS: 512 to 3072 by 64");
+  /* Wine's public key and signature */
+  BCRYPT_KEY_HANDLE key = NULL;
+  BYTE blob[1200], blob2[1200], sig[64];
+  check_status(BCryptImportKeyPair(alg, NULL, BCRYPT_PUBLIC_KEY_BLOB, &key, (BYTE *)kDsaPublicBlob, sizeof kDsaPublicBlob, 0), 0, "BCryptImportKeyPair: a DSA public key");
+  check_status(BCryptVerifySignature(key, NULL, (BYTE *)kDsaHash, 20, (BYTE *)kDsaSignature, 40, 0), 0, "BCryptVerifySignature: Windows' DSA signature");
+  memcpy(sig, kDsaSignature, 40);
+  sig[39] ^= 1;
+  check_status(BCryptVerifySignature(key, NULL, (BYTE *)kDsaHash, 20, sig, 40, 0), STATUS_INVALID_SIGNATURE, "and not a changed one");
+  check_status(BCryptVerifySignature(key, NULL, (BYTE *)kDsaHash, 20, (BYTE *)kDsaSignature, 39, 0), STATUS_INVALID_SIGNATURE, "nor a short one");
+  check(BCryptExportKey(key, NULL, BCRYPT_DSA_PUBLIC_BLOB, blob, sizeof blob, &n, 0) == 0 && n == sizeof kDsaPublicBlob && memcmp(blob, kDsaPublicBlob, n) == 0,
+        "BCryptExportKey(DSA_PUBLIC_BLOB) gives the blob back");
+  check_status(BCryptExportKey(key, NULL, BCRYPT_DSA_PRIVATE_BLOB, blob, sizeof blob, &n, 0), STATUS_INVALID_PARAMETER, "and no private blob");
+  check_status(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 20, sig, 40, &n, 0), STATUS_INVALID_HANDLE, "a public key does not sign");
+  BCryptDestroyKey(key);
+  /* a new 512-bit key: FIPS 186-2 */
+  key = NULL;
+  check_status(BCryptGenerateKeyPair(alg, &key, 1088, 0), STATUS_INVALID_PARAMETER, "BCryptGenerateKeyPair(DSA, 1088): INVALID_PARAMETER");
+  check_status(BCryptGenerateKeyPair(alg, &key, 512, 0), 0, "BCryptGenerateKeyPair(DSA, 512)");
+  check_status(BCryptExportKey(key, NULL, BCRYPT_DSA_PUBLIC_BLOB, blob, sizeof blob, &n, 0), STATUS_INVALID_HANDLE, "no export before it is finalized");
+  check_status(BCryptFinalizeKeyPair(key, 0), 0, "BCryptFinalizeKeyPair");
+  check_status(BCryptFinalizeKeyPair(key, 0), STATUS_INVALID_HANDLE, "only once");
+  DWORD v = 0;
+  check(BCryptGetProperty(key, BCRYPT_SIGNATURE_LENGTH, (BYTE *)&v, 4, &n, 0) == 0 && v == 40, "BCRYPT_SIGNATURE_LENGTH: 40");
+  check(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 20, NULL, 0, &n, 0) == 0 && n == 40, "BCryptSignHash: 40 bytes");
+  check_status(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 20, sig, sizeof sig, &n, 0), 0, "BCryptSignHash");
+  check_status(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 32, sig, sizeof sig, &n, 0), STATUS_INVALID_PARAMETER, "a FIPS 186-2 key signs 20-byte digests only");
+  check_status(BCryptVerifySignature(key, NULL, (BYTE *)kDsaHash, 20, sig, 40, 0), 0, "BCryptVerifySignature");
+  DWORD size = 0;
+  check(BCryptExportKey(key, NULL, BCRYPT_DSA_PUBLIC_BLOB, blob, sizeof blob, &size, 0) == 0 && size == sizeof(BCRYPT_DSA_KEY_BLOB) + 3 * 64 &&
+        ((BCRYPT_DSA_KEY_BLOB *)blob)->dwMagic == BCRYPT_DSA_PUBLIC_MAGIC && ((BCRYPT_DSA_KEY_BLOB *)blob)->cbKey == 64, "a V1 public blob");
+  BCRYPT_KEY_HANDLE pub = NULL;
+  check(BCryptImportKeyPair(alg, NULL, BCRYPT_DSA_PUBLIC_BLOB, &pub, blob, size, 0) == 0 && BCryptVerifySignature(pub, NULL, (BYTE *)kDsaHash, 20, sig, 40, 0) == 0,
+        "which imports and verifies the signature");
+  if (pub) BCryptDestroyKey(pub);
+  DWORD psize = 0;
+  check(BCryptExportKey(key, NULL, BCRYPT_DSA_PRIVATE_BLOB, blob2, sizeof blob2, &psize, 0) == 0 && psize == size + 20, "a V1 private blob");
+  blob2[psize - 1] ^= 1;      /* x no longer gives y */
+  pub = NULL;
+  check_status(BCryptImportKeyPair(alg, NULL, BCRYPT_DSA_PRIVATE_BLOB, &pub, blob2, psize, 0), STATUS_INVALID_PARAMETER, "a private blob whose x does not give y is refused");
+  /* the domain, as BCRYPT_DSA_PARAMETERS, given to another key */
+  BYTE params[600];
+  DWORD pn = 0;
+  check(BCryptGetProperty(key, BCRYPT_DSA_PARAMETERS, params, sizeof params, &pn, 0) == 0 && pn == sizeof(BCRYPT_DSA_PARAMETER_HEADER) + 128 &&
+        ((BCRYPT_DSA_PARAMETER_HEADER *)params)->dwMagic == BCRYPT_DSA_PARAMETERS_MAGIC, "BCRYPT_DSA_PARAMETERS");
+  BCRYPT_KEY_HANDLE key2 = NULL;
+  BCryptGenerateKeyPair(alg, &key2, 512, 0);
+  check_status(BCryptSetProperty(key2, BCRYPT_DSA_PARAMETERS, params, pn, 0), 0, "set on a new key");
+  check_status(BCryptFinalizeKeyPair(key2, 0), 0, "which is finalized in that domain");
+  DWORD size2 = 0;
+  check(BCryptExportKey(key2, NULL, BCRYPT_DSA_PUBLIC_BLOB, blob2, sizeof blob2, &size2, 0) == 0 && size2 == size &&
+        memcmp(blob2, blob, sizeof(BCRYPT_DSA_KEY_BLOB) + 128) == 0 && memcmp(blob2 + size - 64, blob + size - 64, 64) != 0,
+        "same seed, counter, q, p and g, another y");
+  check_status(BCryptSetProperty(key2, BCRYPT_DSA_PARAMETERS, params, pn, 0), STATUS_INVALID_HANDLE, "not once it is finalized");
+  BCryptDestroyKey(key2);
+  BCryptDestroyKey(key);
+  /* CryptoAPI's DSS private key */
+  key = NULL;
+  check_status(BCryptImportKeyPair(alg, NULL, LEGACY_DSA_V2_PRIVATE_BLOB, &key, (BYTE *)kDssKey, sizeof kDssKey, 0), 0, "BCryptImportKeyPair: a CryptoAPI DSS private key");
+  check(BCryptExportKey(key, NULL, LEGACY_DSA_V2_PRIVATE_BLOB, blob, sizeof blob, &n, 0) == 0 && n == sizeof kDssKey && memcmp(blob, kDssKey, n) == 0,
+        "which exports as it came");
+  check(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 20, sig, sizeof sig, &n, 0) == 0 && n == 40 && BCryptVerifySignature(key, NULL, (BYTE *)kDsaHash, 20, sig, 40, 0) == 0,
+        "and signs with its 1024-bit domain");
+  check(BCryptExportKey(key, NULL, LEGACY_DSA_PUBLIC_BLOB, blob, sizeof blob, &n, 0) == 0 && n == 16 + 3 * 128 + 20 + 24 && blob[0] == 6, "a CryptoAPI DSS public key");
+  pub = NULL;
+  check(BCryptImportKeyPair(alg, NULL, LEGACY_DSA_PUBLIC_BLOB, &pub, blob, n, 0) == 0 && BCryptVerifySignature(pub, NULL, (BYTE *)kDsaHash, 20, sig, 40, 0) == 0,
+        "which imports and verifies");
+  if (pub) BCryptDestroyKey(pub);
+  BCryptDestroyKey(key);
+  /* a 2048-bit key: FIPS 186-3, SHA-256, a 256-bit q */
+  key = NULL;
+  check(BCryptGenerateKeyPair(BCRYPT_DSA_ALG_HANDLE, &key, 2048, 0) == 0 && BCryptFinalizeKeyPair(key, 0) == 0, "a 2048-bit DSA key");
+  BYTE digest[32];
+  for (int i = 0; i < 32; ++i) digest[i] = (BYTE)(i * 11);
+  check(BCryptSignHash(key, NULL, digest, 32, sig, sizeof sig, &n, 0) == 0 && n == 64 && BCryptVerifySignature(key, NULL, digest, 32, sig, 64, 0) == 0,
+        "signs 64-byte signatures of a SHA-256 digest");
+  digest[31] ^= 1;
+  check_status(BCryptVerifySignature(key, NULL, digest, 32, sig, 64, 0), STATUS_INVALID_SIGNATURE, "which do not verify for another digest");
+  const BCRYPT_DSA_KEY_BLOB_V2 *v2 = (const BCRYPT_DSA_KEY_BLOB_V2 *)blob;
+  check(BCryptExportKey(key, NULL, BCRYPT_DSA_PRIVATE_BLOB, blob, sizeof blob, &size, 0) == 0 && v2->dwMagic == BCRYPT_DSA_PRIVATE_MAGIC_V2 && v2->cbKey == 256 &&
+        v2->cbGroupSize == 32 && v2->cbSeedLength == 32 && v2->hashAlgorithm == DSA_HASH_ALGORITHM_SHA256 && v2->standardVersion == DSA_FIPS186_3 &&
+        size == sizeof *v2 + 32 + 32 + 3 * 256 + 32, "a V2 private blob");
+  BCryptDestroyKey(key);
+  key = NULL;
+  check(BCryptImportKeyPair(alg, NULL, BCRYPT_PRIVATE_KEY_BLOB, &key, blob, size, 0) == 0 && BCryptSignHash(key, NULL, digest, 32, sig, sizeof sig, &n, 0) == 0 &&
+        BCryptVerifySignature(key, NULL, digest, 32, sig, 64, 0) == 0, "which imports and signs");
+  check_status(BCryptExportKey(key, NULL, LEGACY_DSA_PRIVATE_BLOB, blob, sizeof blob, &n, 0), STATUS_NOT_SUPPORTED, "CryptoAPI has no such DSS key");
+  if (key) BCryptDestroyKey(key);
+  BCryptCloseAlgorithmProvider(alg, 0);
+}
+
+static void dh(void) {
+  BCRYPT_KEY_HANDLE key = NULL, key2 = NULL;
+  BYTE blob[1200], blob2[1200];
+  DWORD n = 0, size = 0;
+  check_status(BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &key, 256, 0), STATUS_INVALID_PARAMETER, "BCryptGenerateKeyPair(DH, 256): INVALID_PARAMETER");
+  check_status(BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &key, 512, 0), 0, "BCryptGenerateKeyPair(DH, 512)");
+  check_status(BCryptGetProperty(key, BCRYPT_DH_PARAMETERS, blob, sizeof blob, &n, 0), STATUS_INVALID_HANDLE, "no BCRYPT_DH_PARAMETERS before it is finalized");
+  check_status(BCryptExportKey(key, NULL, BCRYPT_DH_PUBLIC_BLOB, blob, sizeof blob, &n, 0), STATUS_INVALID_HANDLE, "and no export");
+  check_status(BCryptFinalizeKeyPair(key, 0), 0, "BCryptFinalizeKeyPair: a new 512-bit domain");
+  check(BCryptExportKey(key, NULL, BCRYPT_DH_PUBLIC_BLOB, NULL, 0, &n, 0) == 0 && n == sizeof(BCRYPT_DH_KEY_BLOB) + 3 * 64, "a 200-byte public blob");
+  check(BCryptExportKey(key, NULL, BCRYPT_DH_PRIVATE_BLOB, NULL, 0, &n, 0) == 0 && n == sizeof(BCRYPT_DH_KEY_BLOB) + 4 * 64, "a 264-byte private blob");
+  check(BCryptGetProperty(key, BCRYPT_DH_PARAMETERS, blob, 28, &n, 0) == STATUS_BUFFER_TOO_SMALL && n == sizeof(BCRYPT_DH_PARAMETER_HEADER) + 128,
+        "BCRYPT_DH_PARAMETERS: BUFFER_TOO_SMALL and the size");
+  BCryptDestroyKey(key);
+  /* Wine's 1024-bit key: the secret with itself, raw and hashed */
+  BYTE in[8 + 512];
+  BCRYPT_DH_KEY_BLOB *hd = (BCRYPT_DH_KEY_BLOB *)in;
+  hd->dwMagic = BCRYPT_DH_PRIVATE_MAGIC;
+  hd->cbKey = 128;
+  memcpy(in + 8, kDhPrivate, 512);
+  key = NULL;
+  check_status(BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, BCRYPT_DH_PRIVATE_BLOB, &key, in, sizeof in + 0, 0), 0, "BCryptImportKeyPair: a DH private key");
+  check(BCryptExportKey(key, NULL, BCRYPT_DH_PRIVATE_BLOB, blob, sizeof blob, &n, 0) == 0 && n == sizeof in && memcmp(blob, in, n) == 0, "which exports as it came");
+  BCRYPT_SECRET_HANDLE secret = NULL;
+  check_status(BCryptSecretAgreement(key, key, &secret, 0), 0, "BCryptSecretAgreement of the key with itself");
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, blob, sizeof blob, &n, 0) == 0 && n == 128 && memcmp(blob, kDhSecretRaw, 128) == 0,
+        "the raw secret is Windows' (least significant byte first)");
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_HASH, NULL, blob, sizeof blob, &n, 0) == 0 && n == 20 && memcmp(blob, kDhSecretSha1, 20) == 0,
+        "BCRYPT_KDF_HASH with no parameters: SHA-1 of it, Windows' value");
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_HASH, &kSha256Params, blob, sizeof blob, &n, 0) == 0 && n == 32 && memcmp(blob, kDhSecretSha256, 32) == 0,
+        "and SHA-256 of it");
+  WCHAR name[8];
+  check(BCryptGetProperty(secret, BCRYPT_ALGORITHM_NAME, (BYTE *)name, sizeof name, &n, 0) == 0 && wcscmp(name, L"DH") == 0, "the secret's algorithm: DH");
+  BCryptDestroySecret(secret);
+  key2 = NULL;
+  check_status(BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, BCRYPT_DH_PRIVATE_BLOB, &key2, in, sizeof in - 1, 0), STATUS_INVALID_PARAMETER, "a blob of the wrong size is refused");
+  check_status(BCryptSignHash(key, NULL, (BYTE *)kDsaHash, 20, NULL, 0, &n, 0), STATUS_NOT_SUPPORTED, "DH does not sign");
+  check_status(BCryptEncrypt(key, NULL, 0, NULL, NULL, 0, NULL, 0, &n, 0), STATUS_NOT_SUPPORTED, "nor encrypt");
+  /* its domain given to a new key */
+  BCRYPT_DH_PARAMETER_HEADER *ph = (BCRYPT_DH_PARAMETER_HEADER *)blob2;
+  ph->cbLength = sizeof *ph + 256;
+  ph->dwMagic = BCRYPT_DH_PARAMETERS_MAGIC;
+  ph->cbKeyLength = 128;
+  memcpy(ph + 1, kDhPrivate, 256);
+  check(BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &key2, 1024, 0) == 0 && BCryptSetProperty(key2, BCRYPT_DH_PARAMETERS, blob2, ph->cbLength, 0) == 0 &&
+        BCryptFinalizeKeyPair(key2, 0) == 0, "BCRYPT_DH_PARAMETERS set on a new key");
+  check(BCryptExportKey(key2, NULL, BCRYPT_DH_PUBLIC_BLOB, blob, sizeof blob, &n, 0) == 0 && memcmp(blob + 8, kDhPrivate, 256) == 0 && memcmp(blob + 8 + 256, kDhPrivate + 256, 128) != 0,
+        "its p and g, another y");
+  BCRYPT_SECRET_HANDLE s1 = NULL, s2 = NULL;
+  BYTE r1[128], r2[128];
+  check(BCryptSecretAgreement(key, key2, &s1, 0) == 0 && BCryptSecretAgreement(key2, key, &s2, 0) == 0 &&
+        BCryptDeriveKey(s1, BCRYPT_KDF_RAW_SECRET, NULL, r1, 128, &n, 0) == 0 && BCryptDeriveKey(s2, BCRYPT_KDF_RAW_SECRET, NULL, r2, 128, &size, 0) == 0 &&
+        n == 128 && size == 128 && memcmp(r1, r2, 128) == 0, "both sides agree");
+  if (s1) BCryptDestroySecret(s1);
+  if (s2) BCryptDestroySecret(s2);
+  /* CryptoAPI's blobs */
+  check(BCryptExportKey(key, NULL, LEGACY_DH_PRIVATE_BLOB, blob, sizeof blob, &n, 0) == 0 && n == 16 + 3 * 128 && blob[0] == 7, "a CryptoAPI DH private blob");
+  BCRYPT_KEY_HANDLE key3 = NULL;
+  check(BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, LEGACY_DH_PRIVATE_BLOB, &key3, blob, n, 0) == 0 &&
+        BCryptExportKey(key3, NULL, BCRYPT_DH_PRIVATE_BLOB, blob2, sizeof blob2, &n, 0) == 0 && memcmp(blob2, in, sizeof in) == 0, "which imports as the same key");
+  if (key3) BCryptDestroyKey(key3);
+  BCryptDestroyKey(key);
+  BCryptDestroyKey(key2);
+  /* Wine's second key and its peer */
+  memcpy(in + 8, kDhPrivate2, 512);
+  key = key2 = NULL;
+  BYTE peer[8 + 384];
+  hd = (BCRYPT_DH_KEY_BLOB *)peer;
+  hd->dwMagic = BCRYPT_DH_PUBLIC_MAGIC;
+  hd->cbKey = 128;
+  memcpy(peer + 8, kDhPeer, 384);
+  check(BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, BCRYPT_DH_PRIVATE_BLOB, &key, in, sizeof in, 0) == 0 &&
+        BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, BCRYPT_DH_PUBLIC_BLOB, &key2, peer, sizeof peer, 0) == 0, "another key and a peer's public key");
+  secret = NULL;
+  check(BCryptSecretAgreement(key, key2, &secret, 0) == 0 && BCryptDeriveKey(secret, BCRYPT_KDF_RAW_SECRET, NULL, blob, 128, &n, 0) == 0 &&
+        memcmp(blob, kDhSecretRaw2, 128) == 0, "agree on Windows' secret");
+  if (secret) BCryptDestroySecret(secret);
+  BCryptDestroyKey(key);
+  BCryptDestroyKey(key2);
+  /* 2048 bits: RFC 3526's group 14 */
+  key = key2 = NULL;
+  check(BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &key, 2048, 0) == 0 && BCryptFinalizeKeyPair(key, 0) == 0 &&
+        BCryptGenerateKeyPair(BCRYPT_DH_ALG_HANDLE, &key2, 2048, 0) == 0 && BCryptFinalizeKeyPair(key2, 0) == 0, "two 2048-bit DH keys");
+  check(BCryptExportKey(key, NULL, BCRYPT_DH_PUBLIC_BLOB, blob, sizeof blob, &n, 0) == 0 && n == 8 + 3 * 256 &&
+        hex_is(blob + 8, 12, "ffffffffffffffffc90fdaa2") && hex_is(blob + 8 + 244, 12, "8aacaa68ffffffffffffffff") && blob[8 + 511] == 2,
+        "in the MODP group of RFC 3526");
+  s1 = s2 = NULL;
+  BYTE big1[256], big2[256];
+  check(BCryptSecretAgreement(key, key2, &s1, 0) == 0 && BCryptSecretAgreement(key2, key, &s2, 0) == 0 &&
+        BCryptDeriveKey(s1, BCRYPT_KDF_RAW_SECRET, NULL, big1, 256, &n, 0) == 0 && BCryptDeriveKey(s2, BCRYPT_KDF_RAW_SECRET, NULL, big2, 256, &size, 0) == 0 &&
+        n == 256 && memcmp(big1, big2, 256) == 0, "which agree");
+  if (s1) BCryptDestroySecret(s1);
+  if (s2) BCryptDestroySecret(s2);
+  BCryptDestroyKey(key);
+  BCryptDestroyKey(key2);
+}
+
+/* KDF vectors (see kdf()) */
+static const char kTls10[] = "edf84ec740374e6bc5b86eb97ad586f19d3f1488ae5cf6630d4c8f699453689840538d51bcf20d5f807cccb3da2875c5";
+static const char kTls12Sha384[] = "80c6037e176eff470780455c0ba4987f1da514547e4eda28778db860518c680fb010af1395200fd4859d7bbf46214281";
+static const char kSsl3[] = "9a6e65b7b72c74b8fe9a8962121e1b70e761d17241cd3eff7723c6f2b6fac492a6f8b8a84c9e7d5b3668bf42172e6e5f";
+static const char kConcat[] = "3afb898f9ed855091335b4ae03d08e17abe948235557c139a4c89ce2e5614baff96de1da36f3276a";
+static const char kHkdf[] = "bc88e9717b765066fd7053eb208e667afc4f03e529a9c8024f6f5074f74c93a3215ef5f2537473fed041";
+static const char kHmacSelf[] = "dfeee46b9e9d1b8712aece3064280e6875d760e09d318ab3c9c4a4f86b8400b9";
+static const char kSp800108[] = "229dfdbc77ced22771f251b79f4c08886a482859e1cab9b77837f1eb267078d9393c34ea4e445aaf557f";
+static const char kSp800108Generic[] = "04645afe6b216ee5a69852e412986f17dbaa6047b329babc84a34b2b2d7ea685a7aeb373e984cae3eb7d";
+static const char kConcatKey[] = "102d92d489da61348cd56206c9bf2cbb1d63b764acefaa926979113b4563655e344fa30df5cf103a";
+static const char kCapiTest[] = "9b031741f47511acff22ee40bbe8f9741726b6f2f8c788029adc0dd78358ea652e8b85c6dbb7ed1c";
+/* The key derivation functions. The DH secret is Wine's key with itself (above); the expected values were computed apart from the OS, from the
+ * definitions (RFC 2246, RFC 5246, RFC 6101, RFC 5869, SP 800-108, SP 800-56A, CryptDeriveKey), and the TLS KDF and CryptoAPI ones are Wine's
+ * Windows values. */
+static BCryptBuffer buffer(ULONG type, const void *data, ULONG size) {
+  BCryptBuffer b = {size, type, (void *)data};
+  return b;
+}
+static void kdf(void) {
+  BYTE in[8 + 512], out[64];
+  DWORD n = 0;
+  BCRYPT_DH_KEY_BLOB *hd = (BCRYPT_DH_KEY_BLOB *)in;
+  hd->dwMagic = BCRYPT_DH_PRIVATE_MAGIC;
+  hd->cbKey = 128;
+  memcpy(in + 8, kDhPrivate, 512);
+  BCRYPT_KEY_HANDLE key = NULL;
+  BCRYPT_SECRET_HANDLE secret = NULL;
+  check(BCryptImportKeyPair(BCRYPT_DH_ALG_HANDLE, NULL, BCRYPT_DH_PRIVATE_BLOB, &key, in, sizeof in, 0) == 0 && BCryptSecretAgreement(key, key, &secret, 0) == 0,
+        "a DH secret for the KDFs");
+  BYTE seed[64];
+  for (int i = 0; i < 64; ++i) seed[i] = (BYTE)i;
+  DWORD ssl3 = 0x0300, tls12 = 0x0303, ssl2 = 0x0002;
+  BCryptBuffer b[6];
+  BCryptBufferDesc d = {BCRYPTBUFFER_VERSION, 2, b};
+  b[0] = buffer(KDF_TLS_PRF_LABEL, "master secret", 13);
+  b[1] = buffer(KDF_TLS_PRF_SEED, seed, 64);
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, NULL, 0, &n, 0) == 0 && n == 48, "BCRYPT_KDF_TLS_PRF: 48 bytes");
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, 47, &n, 0), STATUS_BUFFER_TOO_SMALL, "BCRYPT_KDF_TLS_PRF into 47 bytes: BUFFER_TOO_SMALL");
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, sizeof out, &n, 0) == 0 && n == 48 && hex_is(out, 48, kTls10),
+        "BCRYPT_KDF_TLS_PRF with no protocol: TLS 1.0's MD5 and SHA-1 PRF");
+  b[1].cbBuffer = 32;
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, sizeof out, &n, 0), STATUS_INVALID_PARAMETER, "BCRYPT_KDF_TLS_PRF with a 32-byte seed: INVALID_PARAMETER");
+  b[1].cbBuffer = 64;
+  b[2] = buffer(KDF_TLS_PRF_PROTOCOL, &tls12, 4);
+  b[3] = buffer(KDF_HASH_ALGORITHM, BCRYPT_SHA384_ALGORITHM, sizeof BCRYPT_SHA384_ALGORITHM);
+  d.cBuffers = 4;
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, sizeof out, &n, 0) == 0 && n == 48 && hex_is(out, 48, kTls12Sha384), "BCRYPT_KDF_TLS_PRF: TLS 1.2 with SHA-384");
+  b[2] = buffer(KDF_TLS_PRF_PROTOCOL, &ssl3, 4);
+  d.cBuffers = 3;
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, sizeof out, &n, 0) == 0 && n == 48 && hex_is(out, 48, kSsl3), "BCRYPT_KDF_TLS_PRF: SSL 3.0's master secret");
+  b[2] = buffer(KDF_TLS_PRF_PROTOCOL, &ssl2, 4);
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_TLS_PRF, &d, out, sizeof out, &n, 0), STATUS_NOT_SUPPORTED, "BCRYPT_KDF_TLS_PRF: SSL 2.0 has none");
+  b[0] = buffer(KDF_HASH_ALGORITHM, BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM);
+  b[1] = buffer(KDF_ALGORITHMID, "AES", 3);
+  b[2] = buffer(KDF_PARTYUINFO, "alice", 5);
+  b[3] = buffer(KDF_PARTYVINFO, "bob", 3);
+  d.cBuffers = 4;
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_SP80056A_CONCAT, &d, out, 40, &n, 0) == 0 && n == 40 && hex_is(out, 40, kConcat), "BCRYPT_KDF_SP80056A_CONCAT with SHA-256, 40 bytes");
+  d.cBuffers = 3;
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_SP80056A_CONCAT, &d, out, 40, &n, 0), STATUS_INVALID_PARAMETER, "BCRYPT_KDF_SP80056A_CONCAT without PartyVInfo: INVALID_PARAMETER");
+  b[1] = buffer(KDF_HKDF_SALT, "salt", 4);
+  b[2] = buffer(KDF_HKDF_INFO, "info", 4);
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_HKDF, &d, out, 42, &n, 0) == 0 && n == 42 && hex_is(out, 42, kHkdf), "BCRYPT_KDF_HKDF with SHA-256, a salt and info");
+  d.cBuffers = 1;
+  check(BCryptDeriveKey(secret, BCRYPT_KDF_HMAC, &d, out, sizeof out, &n, KDF_USE_SECRET_AS_HMAC_KEY_FLAG) == 0 && n == 32 && hex_is(out, 32, kHmacSelf),
+        "BCRYPT_KDF_HMAC with KDF_USE_SECRET_AS_HMAC_KEY_FLAG: the secret is the key");
+  check_status(BCryptDeriveKey(secret, BCRYPT_KDF_HASH, &d, out, sizeof out, &n, KDF_USE_SECRET_AS_HMAC_KEY_FLAG), STATUS_INVALID_PARAMETER,
+               "but not with BCRYPT_KDF_HASH");
+  BCryptDestroySecret(secret);
+  BCryptDestroyKey(key);
+
+  /* BCryptKeyDerivation: Wine's TLS 1.1 and 1.2 KDF values */
+  static const BYTE kTls11Kdf[32] = {0x28, 0xd2, 0xfd, 0xb7, 0x19, 0x56, 0x47, 0x9d, 0x88, 0xd1, 0x13, 0x50, 0x01, 0x08, 0x40, 0x8e,
+                                     0xfa, 0xb3, 0x92, 0x80, 0xe4, 0xe2, 0x6a, 0x2a, 0xd0, 0xe6, 0xac, 0x39, 0x80, 0x18, 0xeb, 0x30};
+  static const BYTE kTls12Kdf[32] = {0x33, 0x63, 0x83, 0x14, 0x8c, 0x50, 0x48, 0x99, 0x63, 0x7b, 0xc0, 0x33, 0x81, 0xb1, 0x0e, 0x4f,
+                                     0x5c, 0x27, 0xe3, 0xe8, 0x23, 0xa8, 0xb3, 0xe8, 0x52, 0x96, 0x47, 0xa5, 0xf8, 0xca, 0x17, 0x24};
+  BYTE label[32] = "label", tseed[32] = "seed";
+  b[0] = buffer(KDF_HASH_ALGORITHM, BCRYPT_SHA256_ALGORITHM, sizeof BCRYPT_SHA256_ALGORITHM);
+  b[1] = buffer(KDF_TLS_PRF_LABEL, label, 32);
+  b[2] = buffer(KDF_TLS_PRF_SEED, tseed, 32);
+  d.cBuffers = 3;
+  BCRYPT_ALG_HANDLE alg = NULL;
+  check_status(BCryptOpenAlgorithmProvider(&alg, L"TLS1_1_KDF", NULL, 0), 0, "BCryptOpenAlgorithmProvider(TLS1_1_KDF)");
+  BCRYPT_KEY_LENGTHS_STRUCT lengths;
+  check(BCryptGetProperty(alg, BCRYPT_KEY_LENGTHS, (BYTE *)&lengths, sizeof lengths, &n, 0) == 0 && lengths.dwMinLength == 0 && lengths.dwMaxLength == 16384 &&
+            lengths.dwIncrement == 8,
+        "the KDFs' key lengths: 0 to 16384 bits");
+  key = NULL;
+  check(BCryptGenerateSymmetricKey(alg, &key, NULL, 0, (BYTE *)"test", 4, 0) == 0, "a TLS 1.1 KDF key");
+  check_status(BCryptKeyDerivation(key, &d, NULL, 0, &n, 0), STATUS_INVALID_PARAMETER, "BCryptKeyDerivation into nothing: INVALID_PARAMETER");
+  memset(out, 'x', sizeof out);
+  check(BCryptKeyDerivation(key, &d, out, 32, &n, 0) == 0 && n == 32 && memcmp(out, kTls11Kdf, 32) == 0, "TLS1_1_KDF: Windows' value");
+  check(BCryptKeyDerivation(key, &d, out, 1, &n, 0) == 0 && n == 1 && out[0] == kTls11Kdf[0] && out[1] == kTls11Kdf[1], "and one byte of it");
+  BCryptDestroyKey(key);
+  BCryptCloseAlgorithmProvider(alg, 0);
+  key = NULL;
+  check(BCryptGenerateSymmetricKey(BCRYPT_TLS1_2_KDF_ALG_HANDLE, &key, NULL, 0, (BYTE *)"test", 4, 0) == 0 && BCryptKeyDerivation(key, &d, out, 32, &n, 0) == 0 &&
+            n == 32 && memcmp(out, kTls12Kdf, 32) == 0,
+        "TLS1_2_KDF from its pseudo-handle: Windows' value");
+  b[1] = buffer(KDF_TLS_PRF_LABEL, NULL, 0);
+  check_status(BCryptKeyDerivation(key, &d, out, 32, &n, 0), 0, "the label is optional");
+  d.cBuffers = 2;
+  check_status(BCryptKeyDerivation(key, &d, out, 32, &n, 0), STATUS_INVALID_PARAMETER, "the seed is not");
+  BCryptDestroyKey(key);
+
+  key = NULL;
+  check(BCryptGenerateSymmetricKey(BCRYPT_SP800108_CTR_HMAC_ALG_HANDLE, &key, NULL, 0, (BYTE *)"secretkey", 9, 0) == 0, "an SP800_108_CTR_HMAC key");
+  b[1] = buffer(KDF_LABEL, "label", 5);
+  b[2] = buffer(KDF_CONTEXT, "context", 7);
+  d.cBuffers = 3;
+  check(BCryptKeyDerivation(key, &d, out, 42, &n, 0) == 0 && n == 42 && hex_is(out, 42, kSp800108), "SP800_108_CTR_HMAC: label and context, 42 bytes");
+  b[1] = buffer(KDF_GENERIC_PARAMETER, "generic", 7);
+  d.cBuffers = 2;
+  check(BCryptKeyDerivation(key, &d, out, 42, &n, 0) == 0 && n == 42 && hex_is(out, 42, kSp800108Generic), "SP800_108_CTR_HMAC: KDF_GENERIC_PARAMETER as the fixed data");
+  d.pBuffers = b + 1;
+  d.cBuffers = 1;
+  check_status(BCryptKeyDerivation(key, &d, out, 42, &n, 0), STATUS_INVALID_PARAMETER, "SP800_108_CTR_HMAC without a hash: INVALID_PARAMETER");
+  d.pBuffers = b;
+  BCryptDestroyKey(key);
+
+  key = NULL;
+  check(BCryptGenerateSymmetricKey(BCRYPT_SP80056A_CONCAT_ALG_HANDLE, &key, NULL, 0, (BYTE *)"secretkey", 9, 0) == 0, "an SP800_56A_CONCAT key");
+  b[1] = buffer(KDF_ALGORITHMID, "AES", 3);
+  b[2] = buffer(KDF_PARTYUINFO, "alice", 5);
+  b[3] = buffer(KDF_PARTYVINFO, "bob", 3);
+  d.cBuffers = 4;
+  check(BCryptKeyDerivation(key, &d, out, 40, &n, 0) == 0 && n == 40 && hex_is(out, 40, kConcatKey), "SP800_56A_CONCAT: 40 bytes");
+  BCryptDestroyKey(key);
+
+  key = NULL;
+  b[0] = buffer(KDF_HASH_ALGORITHM, BCRYPT_SHA1_ALGORITHM, sizeof BCRYPT_SHA1_ALGORITHM);
+  d.cBuffers = 1;
+  check(BCryptGenerateSymmetricKey(BCRYPT_CAPI_KDF_ALG_HANDLE, &key, NULL, 0, (BYTE *)"test", 4, 0) == 0 && BCryptKeyDerivation(key, &d, out, 40, &n, 0) == 0 &&
+            n == 40 && hex_is(out, 40, kCapiTest),
+        "CAPI_KDF: 40 bytes from SHA-1, Windows' value");
+  check_status(BCryptKeyDerivation(key, &d, out, 41, &n, 0), STATUS_INVALID_PARAMETER, "CAPI_KDF: no more than twice the hash");
+  BCryptDestroyKey(key);
+
+  /* BCryptDeriveKeyCapi (Wine's cases) */
+  BCRYPT_HASH_HANDLE hash = NULL;
+  check(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hash, NULL, 0, NULL, 0, 0) == 0, "a SHA-1 hash");
+  check_status(BCryptDeriveKeyCapi(NULL, NULL, NULL, 0, 0), STATUS_INVALID_PARAMETER, "BCryptDeriveKeyCapi of no hash: INVALID_PARAMETER");
+  check_status(BCryptDeriveKeyCapi(hash, NULL, out, 41, 0), STATUS_INVALID_PARAMETER, "BCryptDeriveKeyCapi of 41 bytes from SHA-1: INVALID_PARAMETER");
+  check(BCryptDeriveKeyCapi(hash, NULL, out, 20, 0) == 0 && hex_is(out, 20, "da39a3ee5e6b4b0d3255bfef95601890afd80709"), "BCryptDeriveKeyCapi: the hash of nothing");
+  check_status(BCryptDeriveKeyCapi(hash, NULL, out, 20, 0), STATUS_INVALID_HANDLE, "and the hash is used up");
+  check_status(BCryptHashData(hash, NULL, 0, 0), STATUS_INVALID_HANDLE, "for BCryptHashData too");
+  BCryptDestroyHash(hash);
+  hash = NULL;
+  check(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hash, NULL, 0, NULL, 0, 0) == 0 && BCryptHashData(hash, (BYTE *)"test", 4, 0) == 0 &&
+            BCryptDeriveKeyCapi(hash, NULL, out, 40, 0) == 0 && hex_is(out, 40, kCapiTest),
+        "BCryptDeriveKeyCapi: 40 bytes, padded");
+  BCryptDestroyHash(hash);
+  hash = NULL;
+  char want[33];
+  memcpy(want, kCapiTest, 32);
+  want[32] = 0;
+  check(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hash, NULL, 0, NULL, 0, 0) == 0 && BCryptHashData(hash, (BYTE *)"test", 4, 0) == 0 &&
+            BCryptDeriveKeyCapi(hash, BCRYPT_AES_CBC_ALG_HANDLE, out, 16, 0) == 0 && hex_is(out, 16, want),
+        "BCryptDeriveKeyCapi for AES from SHA-1: always expanded");
+  BCryptDestroyHash(hash);
+}
+
+/* AES key wrap (RFC 3394 4.1's vector) and an RSA key with a 64-bit public exponent */
+static void wrap_and_exponent(void) {
+  BYTE kek_blob[sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + 16], key_blob[sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + 16], wrapped[24], back[64];
+  BCRYPT_KEY_DATA_BLOB_HEADER hd = {BCRYPT_KEY_DATA_BLOB_MAGIC, BCRYPT_KEY_DATA_BLOB_VERSION1, 16};
+  memcpy(kek_blob, &hd, sizeof hd);
+  memcpy(key_blob, &hd, sizeof hd);
+  for (int i = 0; i < 16; ++i) {
+    kek_blob[sizeof hd + i] = (BYTE)i;
+    key_blob[sizeof hd + i] = (BYTE)(i * 0x11);
+  }
+  BCRYPT_KEY_HANDLE kek = NULL, key = NULL, key2 = NULL;
+  DWORD n = 0;
+  check(BCryptImportKey(BCRYPT_AES_ECB_ALG_HANDLE, NULL, BCRYPT_KEY_DATA_BLOB, &kek, NULL, 0, kek_blob, sizeof kek_blob, 0) == 0 &&
+            BCryptImportKey(BCRYPT_AES_ECB_ALG_HANDLE, NULL, BCRYPT_KEY_DATA_BLOB, &key, NULL, 0, key_blob, sizeof key_blob, 0) == 0,
+        "two AES keys");
+  check(BCryptExportKey(key, kek, BCRYPT_AES_WRAP_KEY_BLOB, NULL, 0, &n, 0) == 0 && n == 24, "BCRYPT_AES_WRAP_KEY_BLOB: 24 bytes");
+  check(BCryptExportKey(key, kek, BCRYPT_AES_WRAP_KEY_BLOB, wrapped, sizeof wrapped, &n, 0) == 0 && n == 24 &&
+            hex_is(wrapped, 24, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5"),
+        "the key wrapped: RFC 3394's value");
+  check(BCryptImportKey(BCRYPT_AES_ECB_ALG_HANDLE, kek, BCRYPT_AES_WRAP_KEY_BLOB, &key2, NULL, 0, wrapped, 24, 0) == 0 &&
+            BCryptExportKey(key2, NULL, BCRYPT_KEY_DATA_BLOB, back, sizeof back, &n, 0) == 0 && n == sizeof key_blob && memcmp(back, key_blob, n) == 0,
+        "and unwrapped again");
+  BCryptDestroyKey(key2);
+  wrapped[3] ^= 1;
+  key2 = NULL;
+  check_status(BCryptImportKey(BCRYPT_AES_ECB_ALG_HANDLE, kek, BCRYPT_AES_WRAP_KEY_BLOB, &key2, NULL, 0, wrapped, 24, 0), STATUS_UNSUCCESSFUL,
+               "a damaged wrapped key fails its check");
+  check_status(BCryptImportKey(BCRYPT_AES_ECB_ALG_HANDLE, kek, BCRYPT_AES_WRAP_KEY_BLOB, &key2, NULL, 0, wrapped, 20, 0), STATUS_INVALID_PARAMETER,
+               "a wrapped key not a multiple of 8 bytes: INVALID_PARAMETER");
+  BCryptDestroyKey(key);
+  BCryptDestroyKey(kek);
+
+  /* e = 2^64 - 5 (an 8-byte exponent) with OpenSSL's primes: the key is completed, signs, and its signature checks out */
+  static const char n_hex[] = "b3cb414789caa03cdb2e4dff09a04cc41038f2085b24f09c40aeecfd9a1828280c8f9a0553674d9c78da7d7d076b24fbe702180262729cc161bdfda0fd0e56032cfdaa24a9018015c5d54d7a722f2f2554f98167800857a88384b54c9602d9457b6b6cdca785c0583eea5c4cf200d388805cfbd3fe89b8ff5f27e250207f140d";
+  static const char p_hex[] = "dcda0f7469aaa764b640ac140c36c92b83240898b6ff9309ca0892c272b8032096204707179a7060ba1515bd7c5cb591e9be025082ca0c8f2aecd04b95dd3a93";
+  static const char q_hex[] = "d0686acc747838fd3bc1503dd63651a25c973f392ca4b74cf3004753abe4d1041d948a0fa2aa309f5ff6ac8f0d95b404ae72d351bc308ff32ff51b2036057adf";
+  BYTE blob[sizeof(BCRYPT_RSAKEY_BLOB) + 8 + 128 + 64 + 64];
+  BCRYPT_RSAKEY_BLOB *rh = (BCRYPT_RSAKEY_BLOB *)blob;
+  rh->Magic = BCRYPT_RSAPRIVATE_MAGIC;
+  rh->BitLength = 1024;
+  rh->cbPublicExp = 8;
+  rh->cbModulus = 128;
+  rh->cbPrime1 = rh->cbPrime2 = 64;
+  BYTE *at = blob + sizeof *rh;
+  static const BYTE e[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfb};
+  memcpy(at, e, 8);
+  for (int i = 0; i < 128; ++i) sscanf(n_hex + 2 * i, "%2hhx", at + 8 + i);
+  for (int i = 0; i < 64; ++i) sscanf(p_hex + 2 * i, "%2hhx", at + 8 + 128 + i);
+  for (int i = 0; i < 64; ++i) sscanf(q_hex + 2 * i, "%2hhx", at + 8 + 128 + 64 + i);
+  key = NULL;
+  check_status(BCryptImportKeyPair(BCRYPT_RSA_ALG_HANDLE, NULL, BCRYPT_RSAPRIVATE_BLOB, &key, blob, sizeof blob, 0), 0, "an RSA private key with a 64-bit exponent");
+  BYTE digest[32], signature[128];
+  memset(digest, 0x5a, sizeof digest);
+  BCRYPT_PKCS1_PADDING_INFO pad = {BCRYPT_SHA256_ALGORITHM};
+  check(BCryptSignHash(key, &pad, digest, 32, signature, sizeof signature, &n, BCRYPT_PAD_PKCS1) == 0 && n == 128 &&
+            BCryptVerifySignature(key, &pad, digest, 32, signature, 128, BCRYPT_PAD_PKCS1) == 0,
+        "it signs, and the signature checks out");
+  BYTE full[1024];
+  check(BCryptExportKey(key, NULL, BCRYPT_RSAFULLPRIVATE_BLOB, full, sizeof full, &n, 0) == 0 && ((BCRYPT_RSAKEY_BLOB *)full)->cbPublicExp == 8 &&
+            memcmp(full + sizeof(BCRYPT_RSAKEY_BLOB), e, 8) == 0,
+        "its full private blob keeps the exponent");
+  check_status(BCryptExportKey(key, NULL, LEGACY_RSAPUBLIC_BLOB, full, sizeof full, &n, 0), STATUS_NOT_SUPPORTED, "but a CryptoAPI blob cannot hold it");
+  BCryptDestroyKey(key);
+}
+
 static void enumerations(NCRYPT_PROV_HANDLE provider) {
   DWORD count = 0;
   NCryptProviderName *providers = NULL;
@@ -564,8 +1388,14 @@ int main(int argc, char **argv) {
   aes_vector(provider);
   des_family(provider);
   desx_rc2(provider);
+  macs_and_aead();
   rsa(provider);
   ecc(provider);
+  p521(provider);
+  dsa();
+  dh();
+  kdf();
+  wrap_and_exponent();
   enumerations(provider);
   check_status(NCryptFreeObject(provider), ERROR_SUCCESS, "NCryptFreeObject of the provider");
   printf(g_failed == 0 ? NAME ": all %d checks passed\n" : NAME ": %d checks passed, some FAILED\n", g_passed);

@@ -24,6 +24,7 @@ namespace crypto {
 namespace {
 
 using Num = MontEc::Num;
+constexpr uint32_t kLimbs = sizeof(Num::w) / sizeof(Num::w[0]);
 
 struct CurveParams {
   const char* p;
@@ -44,6 +45,12 @@ const CurveParams kP384 = {
     "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
     "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
     "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"};
+const CurveParams kP521 = {
+    "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+    "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+    "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+    "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409"};
 
 uint32_t hex_bytes(const char* hex, uint8_t* out) {
   uint32_t n = 0;
@@ -65,7 +72,7 @@ struct Curve {
   bool ready = false;
 
   bool init(const CurveParams& params) {
-    uint8_t buf[48];
+    uint8_t buf[kMaxEcField];
     uint32_t n = hex_bytes(params.p, buf);
     if (!f.init(ConstByteView(buf, n))) [[unlikely]] return false;
     size = n;
@@ -224,7 +231,7 @@ struct Curve {
 
   static void cswap(Point* a, Point* b, uint32_t swap) {
     const uint32_t mask = 0 - swap;
-    for (uint32_t i = 0; i < 12; ++i) {
+    for (uint32_t i = 0; i < kLimbs; ++i) {
       uint32_t t = mask & (a->x.w[i] ^ b->x.w[i]);
       a->x.w[i] ^= t; b->x.w[i] ^= t;
       t = mask & (a->y.w[i] ^ b->y.w[i]);
@@ -237,23 +244,23 @@ struct Curve {
   // k * p for a secret scalar in [1, n-1]: the scalar is blinded to d + n or d + 2n (always bit_length(n) + 1 bits) and run through a ladder.
   void mul_secret(const Point& p, const Num& d, Point* out) const {
     const uint32_t len = order.limbs(), nbits = order.bits();
-    uint32_t t1[13] = {}, t2[13] = {};
+    uint32_t t1[kLimbs + 1] = {}, t2[kLimbs + 1] = {};
     uint64_t carry = 0;
-    for (uint32_t i = 0; i < 13; ++i) {
+    for (uint32_t i = 0; i < kLimbs + 1; ++i) {
       const uint64_t s = static_cast<uint64_t>(i < len ? d.w[i] : 0) + (i < len ? order.modulus().w[i] : 0) + carry;
       t1[i] = static_cast<uint32_t>(s);
       carry = s >> 32;
     }
     carry = 0;
-    for (uint32_t i = 0; i < 13; ++i) {
+    for (uint32_t i = 0; i < kLimbs + 1; ++i) {
       const uint64_t s = static_cast<uint64_t>(t1[i]) + (i < len ? order.modulus().w[i] : 0) + carry;
       t2[i] = static_cast<uint32_t>(s);
       carry = s >> 32;
     }
     const uint32_t top = (t1[nbits >> 5] >> (nbits & 31)) & 1;   // does d + n reach bit nbits?
     const uint32_t mask = 0 - top;
-    uint32_t k[13];
-    for (uint32_t i = 0; i < 13; ++i) k[i] = (t1[i] & mask) | (t2[i] & ~mask);
+    uint32_t k[kLimbs + 1];
+    for (uint32_t i = 0; i < kLimbs + 1; ++i) k[i] = (t1[i] & mask) | (t2[i] & ~mask);
     Point r0 = infinity(), r1 = p;
     uint32_t previous = 0;
     for (int32_t i = static_cast<int32_t>(nbits); i >= 0; --i) {
@@ -271,12 +278,21 @@ struct Curve {
   }
 };
 
-Curve g_p256, g_p384;
+Curve g_p256, g_p384, g_p521;
 
 const Curve* curve_for(EcCurve c) {
-  Curve& cv = c == EcCurve::P256 ? g_p256 : g_p384;
-  if (!cv.ready && !cv.init(c == EcCurve::P256 ? kP256 : kP384)) [[unlikely]] return nullptr;
+  Curve& cv = c == EcCurve::P256 ? g_p256 : c == EcCurve::P384 ? g_p384 : g_p521;
+  if (!cv.ready && !cv.init(c == EcCurve::P256 ? kP256 : c == EcCurve::P384 ? kP384 : kP521)) [[unlikely]] return nullptr;
   return &cv;
+}
+
+// A random scalar candidate: `size` random bytes with the bits above the order's length cleared (P-521's order is 521 bits in 66 bytes, so
+// without the mask almost every candidate would be too large).
+bool random_scalar_bytes(const Curve& c, IRandom& random, uint8_t* out) {
+  if (!random.fill(ByteView(out, c.size))) [[unlikely]] return false;
+  const uint32_t top_bits = c.order.bits() - 8 * (c.size - 1);      // 1 to 8
+  out[0] = static_cast<uint8_t>(out[0] & (0xFFu >> (8 - top_bits)));
+  return true;
 }
 
 }  // namespace
@@ -286,7 +302,7 @@ bool ec_generate_private(EcCurve curve, IRandom& random, uint8_t* private_key) {
   if (!c) return false;
   const uint32_t size = c->size;
   for (int attempt = 0; attempt < 64; ++attempt) {
-    if (!random.fill(ByteView(private_key, size))) return false;
+    if (!random_scalar_bytes(*c, random, private_key)) return false;
     Num d;
     if (!c->order.load(ConstByteView(private_key, size), &d)) return false;
     if (!d.is_zero() && c->order.below_modulus(d)) return true;
@@ -361,7 +377,7 @@ bool ecdsa_verify(EcCurve curve, ConstByteView public_point, const uint8_t* dige
   c->order.mul(rm, w, &u2);
   c->order.from_mont(u1, &u1);
   c->order.from_mont(u2, &u2);
-  uint8_t k1[48], k2[48];
+  uint8_t k1[kMaxEcField], k2[kMaxEcField];
   if (!c->order.store(u1, ByteView(k1, c->size)) || !c->order.store(u2, ByteView(k2, c->size))) [[unlikely]] return false;
   Point a, b, sum;
   c->mul_public(c->g, ConstByteView(k1, c->size), &a);
@@ -380,15 +396,15 @@ bool ecdsa_sign(EcCurve curve, const uint8_t* private_key, const uint8_t* digest
   if (!c || !scalar_from_bytes(*c, private_key, &d) || !digest_scalar(*c, digest, digest_length, &e)) return false;
   const uint32_t size = c->size;
   for (int attempt = 0; attempt < 64; ++attempt) {
-    uint8_t kb[48];
-    if (!random.fill(ByteView(kb, size))) return false;
+    uint8_t kb[kMaxEcField];
+    if (!random_scalar_bytes(*c, random, kb)) return false;
     Num k;
     if (!scalar_from_bytes(*c, kb, &k)) continue;
     Point rp;
     c->mul_secret(c->g, k, &rp);
     Num x, y, r;
     if (!c->to_affine(rp, &x, &y)) continue;
-    uint8_t xb[48];
+    uint8_t xb[kMaxEcField];
     if (!c->f.store(x, ByteView(xb, size)) || !c->order.load(ConstByteView(xb, size), &r)) continue;
     c->order.reduce_once(&r);
     if (r.is_zero()) continue;

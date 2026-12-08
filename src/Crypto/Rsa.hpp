@@ -23,7 +23,7 @@
 
 namespace crypto {
 
-// RSA, PKCS #1 v2.2 (RFC 8017): signature verification on public keys (moduli of up to 16384 bits, public exponents of up to 32 bits),
+// RSA, PKCS #1 v2.2 (RFC 8017): signature verification on public keys (moduli of up to 16384 bits, public exponents of up to 64 bits),
 // and private keys - generation, signing, decryption - held in the layout of Windows' BCRYPT_RSAKEY_BLOB (what bcrypt.dll keeps).
 // Verification and public-key encryption work on public values and are not constant time; the private-key operations are (Montgomery
 // ladder, bit-serial reduction, branch-free padding checks), and every private result is checked with the public key before it leaves.
@@ -45,6 +45,10 @@ bool rsa_verify_ex(RsaPadding padding, RsaDigest pkcs1_digest, HashKind pss_hash
 
 // Bits in a big-endian modulus, ignoring leading zeros.
 uint32_t rsa_modulus_bits(ConstByteView modulus);
+
+// Miller-Rabin with `rounds` random bases after trial division by the primes below 1000, for a big-endian number of up to kRsaMaxBits bits.
+// False for composites, and for numbers that are too large or when `random` fails.
+bool is_probable_prime(ConstByteView n_be, uint32_t rounds, IRandom& random);
 
 // The parts of a key blob, big-endian, as views into it. A public blob has only exponent and modulus, a private one also the primes,
 // a full private one everything.

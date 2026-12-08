@@ -23,14 +23,14 @@
 
 namespace crypto {
 
-// Elliptic curve Diffie-Hellman and ECDSA verification on NIST P-256 and P-384 (FIPS 186-4 / SEC 2). Points are the uncompressed SEC1
+// Elliptic curve Diffie-Hellman and ECDSA on NIST P-256, P-384 and P-521 (FIPS 186-4 / SEC 2). Points are the uncompressed SEC1
 // form 04 | X | Y. The private-key operations (ecdh, public_key) use a fixed-length Montgomery ladder on a blinded scalar and constant-time field
 // arithmetic; the exceptional-case branches of the group law are not hidden. Verification works on public values only.
-enum class EcCurve : uint8_t { P256, P384 };
+enum class EcCurve : uint8_t { P256, P384, P521 };
 
-constexpr uint32_t ec_field_size(EcCurve c) { return c == EcCurve::P256 ? 32 : 48; }
+constexpr uint32_t ec_field_size(EcCurve c) { return c == EcCurve::P256 ? 32 : c == EcCurve::P384 ? 48 : 66; }
 constexpr uint32_t ec_point_size(EcCurve c) { return 1 + 2 * ec_field_size(c); }
-constexpr uint32_t kMaxEcPoint = 97;
+constexpr uint32_t kMaxEcField = 66, kMaxEcPoint = 133;
 
 // A random private scalar in [1, n-1] (ec_field_size bytes, big-endian). False if the random source fails.
 bool ec_generate_private(EcCurve curve, IRandom& random, uint8_t* private_key);

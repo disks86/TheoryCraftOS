@@ -154,25 +154,6 @@ bool big_mul(const Big& a, const Big& b, Big* out) {
   *out = r;
   return true;
 }
-bool big_mul_word(const Big& a, uint32_t v, Big* out) {
-  uint64_t carry = 0;
-  for (uint32_t i = 0; i < kBigLimbs; ++i) {
-    const uint64_t s = static_cast<uint64_t>(a.w[i]) * v + carry;
-    out->w[i] = static_cast<uint32_t>(s);
-    carry = s >> 32;
-  }
-  return carry == 0;
-}
-// a /= d, the remainder returned
-uint32_t big_divide_word(Big* a, uint32_t d) {
-  uint64_t r = 0;
-  for (uint32_t i = big_limbs(*a); i > 0; --i) {
-    const uint64_t cur = (r << 32) | a->w[i - 1];
-    a->w[i - 1] = static_cast<uint32_t>(cur / d);
-    r = cur % d;
-  }
-  return static_cast<uint32_t>(r);
-}
 uint32_t big_mod_word(const Big& a, uint32_t d) {
   uint64_t r = 0;
   for (uint32_t i = big_limbs(a); i > 0; --i) r = ((r << 32) | a.w[i - 1]) % d;
@@ -191,25 +172,57 @@ uint64_t gcd64(uint64_t a, uint64_t b) {
   return a;
 }
 
-// e^-1 mod m for an e of 32 bits and any m (even ones too) with gcd(e, m) = 1: x = (1 + m t) / e where t = -m^-1 mod e.
-bool invert_small(const Big& m, uint32_t e, Big* out) {
-  const uint32_t r = big_mod_word(m, e);
-  // r^-1 mod e by the extended Euclidean algorithm
-  int64_t t0 = 0, t1 = 1, a = e, b = r;
+// The 64-bit word helpers of the public exponent (up to 64 bits, as Windows' key blobs allow): a mod d, a /= d (remainder returned), a * v.
+// Every intermediate is below d * 2^32 < 2^96, so it fits the 128-bit type of the 64-bit targets the kernel is built for.
+uint64_t big_mod_u64(const Big& a, uint64_t d) {
+  unsigned __int128 r = 0;
+  for (uint32_t i = big_limbs(a); i > 0; --i) r = ((r << 32) | a.w[i - 1]) % d;
+  return static_cast<uint64_t>(r);
+}
+uint64_t big_divide_u64(Big* a, uint64_t d) {
+  unsigned __int128 r = 0;
+  for (uint32_t i = big_limbs(*a); i > 0; --i) {
+    const unsigned __int128 cur = (r << 32) | a->w[i - 1];
+    a->w[i - 1] = static_cast<uint32_t>(cur / d);   // (below 2^32, since r < d)
+    r = cur % d;
+  }
+  return static_cast<uint64_t>(r);
+}
+bool big_mul_u64(const Big& a, uint64_t v, Big* out) {
+  unsigned __int128 carry = 0;
+  for (uint32_t i = 0; i < kBigLimbs; ++i) {
+    const unsigned __int128 s = static_cast<unsigned __int128>(a.w[i]) * v + carry;
+    out->w[i] = static_cast<uint32_t>(s);
+    carry = s >> 32;
+  }
+  return carry == 0;
+}
+
+// e^-1 mod m for an e of up to 64 bits and any m (even ones too) with gcd(e, m) = 1: x = (1 + m t) / e where t = -m^-1 mod e.
+bool invert_small(const Big& m, uint64_t e, Big* out) {
+  const uint64_t r = big_mod_u64(m, e);
+  // r^-1 mod e by the extended Euclidean algorithm (the coefficients stay within +-e, so 128 bits hold them)
+  __int128 t0 = 0, t1 = 1;
+  uint64_t a = e, b = r;
   while (b) {
-    const int64_t q = a / b;
-    int64_t t = a - q * b; a = b; b = t;
-    t = t0 - q * t1; t0 = t1; t1 = t;
+    const uint64_t q = a / b;
+    const uint64_t rem = a - q * b;
+    a = b;
+    b = rem;
+    const __int128 t = t0 - static_cast<__int128>(q) * t1;
+    t0 = t1;
+    t1 = t;
   }
   if (a != 1) [[unlikely]] return false;
-  const int64_t inverse = ((t0 % static_cast<int64_t>(e)) + e) % e;
-  const uint32_t t = static_cast<uint32_t>((e - inverse) % e);
+  const __int128 se = static_cast<__int128>(e);
+  const uint64_t inverse = static_cast<uint64_t>(((t0 % se) + se) % se);
+  const uint64_t t = inverse == 0 ? 0 : e - inverse;
   Big x;
-  if (!big_mul_word(m, t, &x)) [[unlikely]] return false;
+  if (!big_mul_u64(m, t, &x)) [[unlikely]] return false;
   Big one;
   one.w[0] = 1;
   if (!big_add(x, one, &x)) [[unlikely]] return false;
-  if (big_divide_word(&x, e) != 0) [[unlikely]] return false;
+  if (big_divide_u64(&x, e) != 0) [[unlikely]] return false;
   *out = x;
   return true;
 }
@@ -257,14 +270,15 @@ bool probably_prime(const Big& n, uint32_t rounds, IRandom& random) {
   return true;
 }
 
-// A random prime of exactly `bits` bits with its top two bits set and gcd(e, p - 1) = 1.
-bool random_prime(uint32_t bits, uint32_t e, IRandom& random, Big* out) {
-  static constexpr uint16_t kSmallPrimes[] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113,
+constexpr uint16_t kSmallPrimes[] = {3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97, 101, 103, 107, 109, 113,
       127, 131, 137, 139, 149, 151, 157, 163, 167, 173, 179, 181, 191, 193, 197, 199, 211, 223, 227, 229, 233, 239, 241, 251, 257, 263, 269, 271, 277, 281, 283, 293,
       307, 311, 313, 317, 331, 337, 347, 349, 353, 359, 367, 373, 379, 383, 389, 397, 401, 409, 419, 421, 431, 433, 439, 443, 449, 457, 461, 463, 467, 479, 487, 491,
       499, 503, 509, 521, 523, 541, 547, 557, 563, 569, 571, 577, 587, 593, 599, 601, 607, 613, 617, 619, 631, 641, 643, 647, 653, 659, 661, 673, 677, 683, 691, 701,
       709, 719, 727, 733, 739, 743, 751, 757, 761, 769, 773, 787, 797, 809, 811, 821, 823, 827, 829, 839, 853, 857, 859, 863, 877, 881, 883, 887, 907, 911, 919, 929,
       937, 941, 947, 953, 967, 971, 977, 983, 991, 997};
+
+// A random prime of exactly `bits` bits with its top two bits set and gcd(e, p - 1) = 1.
+bool random_prime(uint32_t bits, uint32_t e, IRandom& random, Big* out) {
   const uint32_t bytes = (bits + 7) / 8;
   const uint32_t top = bits - (bytes - 1) * 8;   // bits used in the first byte, 1..8
   uint8_t buffer[kRsaMaxBytes / 2 + 1];
@@ -291,6 +305,27 @@ bool random_prime(uint32_t bits, uint32_t e, IRandom& random, Big* out) {
   return false;
 }
 
+}  // namespace
+
+bool is_probable_prime(ConstByteView n_be, uint32_t rounds, IRandom& random) {
+  Big n;
+  if (!big_load(n_be, &n)) [[unlikely]] return false;
+  const uint32_t bits = big_bits(n);
+  if (bits <= 10) {   // small numbers by trial division
+    const uint32_t v = n.w[0];
+    if (v < 2) return false;
+    for (uint32_t d = 2; d * d <= v; ++d)
+      if (v % d == 0) return false;
+    return true;
+  }
+  if (!(n.w[0] & 1)) return false;
+  for (uint16_t p : kSmallPrimes)
+    if (big_mod_word(n, p) == 0) return false;
+  return probably_prime(n, rounds, random);
+}
+
+namespace {
+
 uint32_t read_le32(ConstByteView b, uint64_t at) {
   return static_cast<uint32_t>(b[at]) | static_cast<uint32_t>(b[at + 1]) << 8 | static_cast<uint32_t>(b[at + 2]) << 16 | static_cast<uint32_t>(b[at + 3]) << 24;
 }
@@ -302,13 +337,14 @@ void write_le32(ByteView b, uint64_t at, uint32_t v) {
 bool write_full_blob(ConstByteView exponent, uint32_t modulus_bytes, uint32_t prime1_bytes, uint32_t prime2_bytes, const Big& p, const Big& q, ByteView out) {
   if (out.size() != rsa_full_blob_size(static_cast<uint32_t>(exponent.size()), modulus_bytes, prime1_bytes, prime2_bytes)) [[unlikely]] return false;
   Big e;
-  if (!big_load(exponent, &e) || big_limbs(e) != 1 || e.w[0] < 3 || !(e.w[0] & 1)) [[unlikely]] return false;
+  if (!big_load(exponent, &e) || big_limbs(e) > 2 || (big_limbs(e) == 1 && e.w[0] < 3) || !(e.w[0] & 1)) [[unlikely]] return false;
+  const uint64_t e64 = static_cast<uint64_t>(e.w[1]) << 32 | e.w[0];
   Big n, p1 = p, q1 = q, phi, dp, dq, d;
   if (!big_mul(p, q, &n)) [[unlikely]] return false;
   big_sub_word(&p1, 1);
   big_sub_word(&q1, 1);
   if (!big_mul(p1, q1, &phi)) [[unlikely]] return false;
-  if (!invert_small(p1, e.w[0], &dp) || !invert_small(q1, e.w[0], &dq) || !invert_small(phi, e.w[0], &d)) [[unlikely]] return false;
+  if (!invert_small(p1, e64, &dp) || !invert_small(q1, e64, &dq) || !invert_small(phi, e64, &d)) [[unlikely]] return false;
   // qinv = q^(p - 2) mod p
   uint8_t p_be[kRsaMaxBytes], q_be[kRsaMaxBytes], pm2_be[kRsaMaxBytes];
   const uint32_t pb = big_bytes(p), qb = big_bytes(q);
@@ -419,7 +455,7 @@ bool rsa_verify_ex(RsaPadding padding, RsaDigest pkcs1_digest, HashKind pss_hash
   const uint32_t k = (mod_bits + 7) / 8;
   uint64_t skip = 0;
   while (skip < exponent.size() && exponent[skip] == 0) ++skip;
-  if (exponent.size() - skip == 0 || exponent.size() - skip > 4) return false;
+  if (exponent.size() - skip == 0 || exponent.size() - skip > 8) return false;   // (up to 64 bits)
   if (exponent.size() - skip == 1 && exponent[skip] < 3) return false;   // e of 0, 1 or 2
   if (signature.size() != k) return false;
   uint8_t em[kRsaMaxBytes];
@@ -541,7 +577,7 @@ bool rsa_complete(ConstByteView private_blob, ByteView out) {
   if (!big_mul(p, q, &product) || big_compare(product, n) != 0) return false;
   uint64_t skip = 0;
   while (skip < key.exponent.size() && key.exponent[skip] == 0) ++skip;
-  if (key.exponent.size() - skip > 4) return false;
+  if (key.exponent.size() - skip > 8) return false;   // (up to 64 bits)
   // the exponent goes into the new blob in its own size (leading zeros kept)
   return write_full_blob(key.exponent, static_cast<uint32_t>(key.modulus.size()), static_cast<uint32_t>(key.prime1.size()), static_cast<uint32_t>(key.prime2.size()), p, q,
                          out);
