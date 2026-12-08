@@ -26,9 +26,9 @@
  * ECDH on Curve25519 and ECDH and ECDSA on the Brainpool, P-192, P-224, secp k1 and X9.62 curves through the generic providers, multi-hash objects, the CNG configuration in the registry (config.inc),
  * DSA (FIPS 186-2 keys of 512 to 1024 bits, FIPS 186-3 keys of 2048 and 3072; the V1, V2 and CryptoAPI blobs, BCRYPT_DSA_PARAMETERS), Diffie-Hellman (512 to 4096 bits;
  * the RFC 2409/3526 groups or a new domain, BCRYPT_DH_PARAMETERS, the DH and CryptoAPI blobs), BCryptDeriveKey with RAW_SECRET, HASH, HMAC, TLS_PRF,
- * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: AES-CCM in chained calls, the curves whose order is longer than their field,
- * the WTLS/NUMS/WAPI curves and explicit ones (BCRYPT_ECC_PARAMETERS), the
- * provider-side Get*Interface tables and BCryptSetAuditingInterface (they stay stubs: src/Windows/stubs/bcrypt.inc). Built freestanding over kernel32.dll and ntdll.dll with the OS's
+ * SP800_56A_CONCAT and HKDF, RSA keys (PKCS #1 v1.5, PSS and OAEP; RSA1, RSA3 and the CAPI blobs; public exponents of up to 64 bits). Not here: the curves whose order is longer than their field,
+ * the WTLS/NUMS/WAPI curves and explicit ones (BCRYPT_ECC_PARAMETERS), and BCryptSetAuditingInterface (undocumented; STATUS_NOT_SUPPORTED). The
+ * provider-side tables (GetCipherInterface and the others) hand out this DLL's own functions. Built freestanding over kernel32.dll and ntdll.dll with the OS's
  * mingw compiler. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -153,6 +153,8 @@ typedef struct Key {
   DWORD dsa_seed_size, dsa_hash, dsa_standard;
   BYTE dsa_count[4];
   BOOL dsa_v2;          /* a FIPS 186-3 key (the V2 blobs) */
+  BYTE *ccm;            /* AES-CCM in chained calls: B0's place, the formatted AAD and the plaintext so far (heap; see ccm_chain) */
+  DWORD ccm_size, ccm_capacity;
 } Key;
 
 typedef struct Secret {
@@ -982,6 +984,7 @@ static void key_free(Key *k) {
   wipe_and_release(k->salt, k->salt_size);
   wipe_and_release(k->rsa, k->rsa_size);
   wipe_and_release(k->ffc, k->ffc_size);
+  wipe_and_release(k->ccm, k->ccm_capacity);
   xmemset(k, 0, sizeof *k);
   release(k);
 }
@@ -2172,6 +2175,117 @@ static NTSTATUS block_run(Key *k, int mode, BOOL encrypt, BYTE *iv, const BYTE *
               cipher, id == A_RC2 ? k->effective_bits : 0, 0);
 }
 
+/* AES-CCM in chained calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG). CCM's CBC-MAC begins with B0, which holds the whole message's length, so it can be
+ * computed only when the last call shows how long the message was: until then the key keeps a place for B0, the AAD as CCM formats it (its
+ * length, then the data, padded to blocks; given on the first call) and the plaintext of the chain. The CTR keystream does not depend on the
+ * length, so each call's data is encrypted or decrypted as it comes; every call but the last must be whole blocks (as for GCM), and the last
+ * (the flag cleared) writes or checks the tag. cbAAD and cbData count what the chain has taken. As in any chained AEAD, a decryption gives its
+ * plaintext out before the tag is checked. */
+static NTSTATUS ccm_keep(Key *k, const BYTE *data, ULONG size) {
+  if (size > 0x7FFFFFF0u - k->ccm_size) return ST_INVALID_PARAMETER;
+  const ULONG need = k->ccm_size + size;
+  if (need > k->ccm_capacity) {
+    ULONG capacity = k->ccm_capacity ? k->ccm_capacity : 256;
+    while (capacity < need) capacity = capacity > 0x3FFFFFFFu ? 0x7FFFFFF0u : capacity * 2;
+    BYTE *p = alloc(capacity);
+    if (!p) return ST_NO_MEMORY;
+    xmemcpy(p, k->ccm, k->ccm_size);
+    wipe_and_release(k->ccm, k->ccm_capacity);
+    k->ccm = p;
+    k->ccm_capacity = capacity;
+  }
+  if (data) xmemcpy(k->ccm + k->ccm_size, data, size);
+  else xmemset(k->ccm + k->ccm_size, 0, size);
+  k->ccm_size = need;
+  return ST_SUCCESS;
+}
+static void ccm_forget(Key *k) {
+  wipe_and_release(k->ccm, k->ccm_capacity);
+  k->ccm = NULL;
+  k->ccm_size = k->ccm_capacity = 0;
+}
+/* A CCM counter block: the flags (q - 1), the nonce, the counter in the last q bytes. */
+static void ccm_counter(BYTE *block, const BYTE *nonce, ULONG nonce_size, ULONG64 counter) {
+  const ULONG q = 15 - nonce_size;
+  block[0] = (BYTE)(q - 1);
+  xmemcpy(block + 1, nonce, nonce_size);
+  for (ULONG i = 0; i < q; ++i) block[15 - i] = i < 8 ? (BYTE)(counter >> (8 * i)) : 0;
+}
+
+static NTSTATUS ccm_chain(Key *k, BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO *ai, PUCHAR in, ULONG size, PUCHAR out, BOOL encrypt) {
+  const BOOL first = !(ai->dwFlags & BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG), last = !(ai->dwFlags & BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG);
+  const ULONG q = 15 - ai->cbNonce;
+  NTSTATUS s;
+  if (!last && size % 16) return ST_INVALID_BUFFER_SIZE;
+  if (first) {
+    ccm_forget(k);
+    ai->cbAAD = 0;
+    ai->cbData = 0;
+    if ((s = ccm_keep(k, NULL, 16)) < 0) return s;
+    if (ai->cbAuthData) {
+      BYTE length[6];
+      const ULONG a = ai->cbAuthData, n = a < 0xFF00u ? 2 : 6;
+      if (n == 2) { length[0] = (BYTE)(a >> 8); length[1] = (BYTE)a; }
+      else { length[0] = 0xFF; length[1] = 0xFE; length[2] = (BYTE)(a >> 24); length[3] = (BYTE)(a >> 16); length[4] = (BYTE)(a >> 8); length[5] = (BYTE)a; }
+      s = ccm_keep(k, length, n);
+      if (s >= 0) s = ccm_keep(k, ai->pbAuthData, a);
+      if (s >= 0 && k->ccm_size % 16) s = ccm_keep(k, NULL, 16 - k->ccm_size % 16);
+      if (s < 0) { ccm_forget(k); return s; }
+    }
+    ai->cbAAD = ai->cbAuthData;
+  } else if (!k->ccm) {
+    return ST_INVALID_PARAMETER;      /* (a chain this key did not start) */
+  }
+  /* the whole length must fit B0's q bytes */
+  const ULONG64 total = ai->cbData + size;
+  if (total > 0xFFFFFFFFu || (q < 4 && (total >> (8 * q)))) { ccm_forget(k); return ST_INVALID_PARAMETER; }
+  if (size) {
+    /* this call's keystream: E(A_i) from the block after what the chain has done (counter 1 for the first data block) */
+    const ULONG blocks = (size + 15) / 16;
+    BYTE *stream = alloc((ULONG64)blocks * 16);
+    if (!stream) return ST_NO_MEMORY;
+    for (ULONG b = 0; b < blocks; ++b) ccm_counter(stream + 16 * b, ai->pbNonce, ai->cbNonce, ai->cbData / 16 + 1 + b);
+    s = call(OP_AES, 0, 1, P(k->secret), k->secret_size, 0, P(stream), P(stream), (ULONG64)blocks * 16, 0, 0, 0);
+    /* the plaintext is kept before the output is written (in and out may be the same buffer) */
+    if (s >= 0 && encrypt) s = ccm_keep(k, in, size);
+    if (s >= 0) for (ULONG i = 0; i < size; ++i) out[i] = (BYTE)(in[i] ^ stream[i]);
+    if (s >= 0 && !encrypt) s = ccm_keep(k, out, size);
+    wipe_and_release(stream, (ULONG64)blocks * 16);
+    if (s < 0) { ccm_forget(k); return s; }
+  }
+  ai->cbData = total;
+  if (!last) {
+    ai->dwFlags |= BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG;
+    return ST_SUCCESS;
+  }
+  /* the end: B0 (flags, the nonce, the length), the plaintext padded to blocks, the CBC-MAC (the last block of AES-CBC from a zero IV, in
+   * pieces the kernel takes), and the tag: the MAC under S0 = E(A_0) */
+  ai->dwFlags &= ~(ULONG)BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG;
+  if (k->ccm_size % 16 && (s = ccm_keep(k, NULL, 16 - k->ccm_size % 16)) < 0) { ccm_forget(k); return s; }
+  BYTE *b0 = k->ccm;
+  b0[0] = (BYTE)((ai->cbAuthData ? 0x40 : 0) | ((ai->cbTag - 2) / 2) << 3 | (q - 1));
+  xmemcpy(b0 + 1, ai->pbNonce, ai->cbNonce);
+  for (ULONG i = 0; i < q; ++i) b0[15 - i] = i < 8 ? (BYTE)(total >> (8 * i)) : 0;
+  BYTE mac[16], s0[16];
+  xmemset(mac, 0, sizeof mac);
+  s = ST_SUCCESS;
+  for (ULONG at = 0; s >= 0 && at < k->ccm_size;) {
+    const ULONG piece = k->ccm_size - at < (16u << 20) ? k->ccm_size - at : (16u << 20);
+    s = call(OP_AES, 1, 1, P(k->secret), k->secret_size, P(mac), P(k->ccm + at), P(k->ccm + at), piece, 0, 0, 0);      /* (mac: the chaining value) */
+    at += piece;
+  }
+  ccm_counter(s0, ai->pbNonce, ai->cbNonce, 0);
+  if (s >= 0) s = call(OP_AES, 0, 1, P(k->secret), k->secret_size, 0, P(s0), P(s0), 16, 0, 0, 0);
+  ccm_forget(k);
+  if (s < 0) return s;
+  for (ULONG i = 0; i < 16; ++i) mac[i] ^= s0[i];
+  if (encrypt) xmemcpy(ai->pbTag, mac, ai->cbTag);
+  else if (!bytes_equal(mac, ai->pbTag, ai->cbTag)) s = ST_AUTH_TAG_MISMATCH;
+  xmemset(mac, 0, sizeof mac);
+  xmemset(s0, 0, sizeof s0);
+  return s;
+}
+
 /* AES-GCM and AES-CCM with BCRYPT_AUTHENTICATED_CIPHER_MODE_INFO. GCM takes a 12-byte nonce and tags of 12 to 16 bytes, CCM nonces of 7 to 13
  * bytes and even tags of 4 to 16 (BCRYPT_AUTH_TAG_LENGTH); the IV argument is not used. Output NULL with input is a size query; both NULL
  * is a message with no data, whose tag is made. GCM chains calls (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG): the GHASH value is kept in pbMacContext
@@ -2198,8 +2312,7 @@ static NTSTATUS aead_crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR out
   if (!out && size) return ST_INVALID_PARAMETER;
   const BOOL chained = (ai->dwFlags & (BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG | BCRYPT_AUTH_MODE_IN_PROGRESS_FLAG)) != 0;
   if (!gcm) {
-    /* CCM's MAC begins with the message's length, which a chain does not give until its end: not done (an open gap) */
-    if (chained) return ST_NOT_SUPPORTED;
+    if (chained) return ccm_chain(k, ai, in, size, out, encrypt);
     ULONG64 w[14] = {OP_CCM, encrypt, P(k->secret), k->secret_size, P(ai->pbNonce), ai->cbNonce, P(ai->pbAuthData ? ai->pbAuthData : nothing), ai->cbAuthData,
                      P(in ? in : nothing), size, P(out ? out : nothing), P(ai->pbTag), ai->cbTag, 0};
     return NtTcosCrypto(w);
@@ -2865,27 +2978,32 @@ EXPORT NTSTATUS WINAPI BCryptKeyDerivation(BCRYPT_KEY_HANDLE h, BCryptBufferDesc
 
 EXPORT VOID WINAPI BCryptFreeBuffer(PVOID buffer) { release(buffer); }
 
-/* BCryptEnumAlgorithms: the operations are the CRYPT_*_OPERATION flags (cipher 1, hash 2, asymmetric encryption 4, secret agreement 8, signature 16, rng 32, key derivation 64). */
+/* The algorithms: their names, their interface class (BCRYPT_*_INTERFACE: cipher 1, hash 2, asymmetric encryption 3, secret agreement 4,
+ * signature 5, rng 6, key derivation 7) and operations (BCRYPT_*_OPERATION: cipher 1, hash 2, asymmetric encryption 4, secret agreement 8,
+ * signature 16, rng 32, key derivation 64). */
+static const struct { const WCHAR *name; ULONG cls, ops; } kAlgorithms[] = {
+    {L"AES", 1, 1}, {L"RC4", 1, 1}, {L"DES", 1, 1}, {L"3DES", 1, 1}, {L"3DES_112", 1, 1}, {L"DESX", 1, 1}, {L"RC2", 1, 1}, {L"MD2", 2, 2}, {L"MD4", 2, 2}, {L"MD5", 2, 2},
+    {L"SHA1", 2, 2}, {L"SHA256", 2, 2}, {L"SHA384", 2, 2}, {L"SHA512", 2, 2}, {L"AES-CMAC", 2, 2}, {L"AES-GMAC", 2, 2}, {L"RSA", 3, 4 | 16}, {L"ECDH_P256", 4, 8},
+    {L"ECDH_P384", 4, 8}, {L"ECDH_P521", 4, 8}, {L"ECDH", 4, 8}, {L"DH", 4, 8}, {L"DSA", 5, 16}, {L"ECDSA_P256", 5, 16}, {L"ECDSA_P384", 5, 16}, {L"ECDSA_P521", 5, 16},
+    {L"ECDSA", 5, 16}, {L"RNG", 6, 32}, {L"PBKDF2", 7, 64}, {L"HKDF", 7, 64}, {L"CAPI_KDF", 7, 64}, {L"SP800_108_CTR_HMAC", 7, 64}, {L"SP800_56A_CONCAT", 7, 64},
+    {L"TLS1_1_KDF", 7, 64}, {L"TLS1_2_KDF", 7, 64}};
+
+/* BCryptEnumAlgorithms: the algorithms that have any of the operations asked for (all of them for 0). */
 EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRYPT_ALGORITHM_IDENTIFIER **list, ULONG flags) {
-  static const struct { const WCHAR *name; ULONG cls, ops; } table[] = {
-      {L"AES", 1, 1}, {L"RC4", 1, 1}, {L"DES", 1, 1}, {L"3DES", 1, 1}, {L"3DES_112", 1, 1}, {L"DESX", 1, 1}, {L"RC2", 1, 1}, {L"MD2", 2, 2}, {L"MD4", 2, 2}, {L"MD5", 2, 2}, {L"SHA1", 2, 2}, {L"SHA256", 2, 2}, {L"SHA384", 2, 2}, {L"SHA512", 2, 2},
-      {L"AES-CMAC", 2, 2}, {L"AES-GMAC", 2, 2}, {L"RSA", 3, 4 | 16}, {L"ECDH_P256", 4, 8}, {L"ECDH_P384", 4, 8}, {L"ECDH_P521", 4, 8}, {L"ECDH", 4, 8},
-      {L"DH", 4, 8}, {L"DSA", 3, 16}, {L"ECDSA_P256", 3, 16}, {L"ECDSA_P384", 3, 16}, {L"ECDSA_P521", 3, 16}, {L"ECDSA", 3, 16}, {L"RNG", 6, 32}, {L"PBKDF2", 5, 64}, {L"HKDF", 5, 64},
-      {L"CAPI_KDF", 5, 64}, {L"SP800_108_CTR_HMAC", 5, 64}, {L"SP800_56A_CONCAT", 5, 64}, {L"TLS1_1_KDF", 5, 64}, {L"TLS1_2_KDF", 5, 64}};
   if (!count || !list || flags || (operations & ~(ULONG)0x7f)) return ST_INVALID_PARAMETER;      /* (the seven BCRYPT_*_OPERATION bits) */
   ULONG n = 0, chars = 0;
-  for (ULONG i = 0; i < sizeof table / sizeof table[0]; ++i) if (!operations || (table[i].ops & operations)) { ++n; chars += wide_size(table[i].name); }
+  for (ULONG i = 0; i < sizeof kAlgorithms / sizeof kAlgorithms[0]; ++i) if (!operations || (kAlgorithms[i].ops & operations)) { ++n; chars += wide_size(kAlgorithms[i].name); }
   BYTE *block = alloc(n * sizeof(BCRYPT_ALGORITHM_IDENTIFIER) + chars + 1);
   if (!block) return ST_NO_MEMORY;
   BCRYPT_ALGORITHM_IDENTIFIER *id = (BCRYPT_ALGORITHM_IDENTIFIER *)block;
   WCHAR *text = (WCHAR *)(block + n * sizeof(BCRYPT_ALGORITHM_IDENTIFIER));
   ULONG at = 0;
-  for (ULONG i = 0; i < sizeof table / sizeof table[0]; ++i) {
-    if (operations && !(table[i].ops & operations)) continue;
-    DWORD sz = wide_size(table[i].name);
-    xmemcpy(text, table[i].name, sz);
+  for (ULONG i = 0; i < sizeof kAlgorithms / sizeof kAlgorithms[0]; ++i) {
+    if (operations && !(kAlgorithms[i].ops & operations)) continue;
+    DWORD sz = wide_size(kAlgorithms[i].name);
+    xmemcpy(text, kAlgorithms[i].name, sz);
     id[at].pszName = text;
-    id[at].dwClass = table[i].cls;
+    id[at].dwClass = kAlgorithms[i].cls;
     id[at].dwFlags = 0;
     text += sz / 2;
     ++at;
@@ -2893,6 +3011,96 @@ EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRY
   *count = n;
   *list = id;
   return ST_SUCCESS;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------------- provider interfaces */
+
+/* The function tables of the CNG provider interface (bcrypt_provider.h of the Cryptographic Provider Development Kit), which bcrypt.dll hands out
+ * for the Microsoft Primitive Provider: GetCipherInterface and the others give a provider's table for an algorithm of that interface class, and
+ * its functions are this DLL's own, called the way a provider's are (OpenAlgorithmProvider takes no implementation name). The layouts are the
+ * kit's: a BCRYPT_INTERFACE_VERSION, then the functions in its order. The hash table is version 2 (it has the multi-hash functions). */
+typedef NTSTATUS(WINAPI *OpenFn)(BCRYPT_ALG_HANDLE *, LPCWSTR, ULONG);
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *generate_key, *encrypt, *decrypt, *import_key, *export_key,
+                 *duplicate_key, *destroy_key; } CipherTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *create_hash, *hash_data, *finish_hash, *duplicate_hash,
+                 *destroy_hash, *create_multi_hash, *process_multi_operations; } HashTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *generate_key_pair, *finalize_key_pair, *encrypt, *decrypt,
+                 *import_key_pair, *export_key, *destroy_key, *sign_hash, *verify_signature; } AsymmetricTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *gen_random; } RngTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *secret_agreement, *derive_key, *destroy_secret,
+                 *generate_key_pair, *finalize_key_pair, *import_key_pair, *export_key, *destroy_key; } SecretAgreementTable;
+typedef struct { BCRYPT_INTERFACE_VERSION version; OpenFn open; void *get_property, *set_property, *close, *generate_key_pair, *finalize_key_pair, *sign_hash,
+                 *verify_signature, *import_key_pair, *export_key, *destroy_key; } SignatureTable;
+
+static NTSTATUS WINAPI provider_open(BCRYPT_ALG_HANDLE *out, LPCWSTR id, ULONG flags) { return BCryptOpenAlgorithmProvider(out, id, MS_PRIMITIVE_PROVIDER, flags); }
+
+static CipherTable g_cipher_table = {{1, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider,
+                                     (void *)BCryptGenerateSymmetricKey, (void *)BCryptEncrypt, (void *)BCryptDecrypt, (void *)BCryptImportKey, (void *)BCryptExportKey,
+                                     (void *)BCryptDuplicateKey, (void *)BCryptDestroyKey};
+static HashTable g_hash_table = {{2, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider, (void *)BCryptCreateHash,
+                                 (void *)BCryptHashData, (void *)BCryptFinishHash, (void *)BCryptDuplicateHash, (void *)BCryptDestroyHash, (void *)BCryptCreateMultiHash,
+                                 (void *)BCryptProcessMultiOperations};
+static AsymmetricTable g_asymmetric_table = {{1, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider,
+                                             (void *)BCryptGenerateKeyPair, (void *)BCryptFinalizeKeyPair, (void *)BCryptEncrypt, (void *)BCryptDecrypt,
+                                             (void *)BCryptImportKeyPair, (void *)BCryptExportKey, (void *)BCryptDestroyKey, (void *)BCryptSignHash, (void *)BCryptVerifySignature};
+static RngTable g_rng_table = {{1, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider, (void *)BCryptGenRandom};
+static SecretAgreementTable g_secret_table = {{1, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider,
+                                              (void *)BCryptSecretAgreement, (void *)BCryptDeriveKey, (void *)BCryptDestroySecret, (void *)BCryptGenerateKeyPair,
+                                              (void *)BCryptFinalizeKeyPair, (void *)BCryptImportKeyPair, (void *)BCryptExportKey, (void *)BCryptDestroyKey};
+static SignatureTable g_signature_table = {{1, 0}, provider_open, (void *)BCryptGetProperty, (void *)BCryptSetProperty, (void *)BCryptCloseAlgorithmProvider,
+                                           (void *)BCryptGenerateKeyPair, (void *)BCryptFinalizeKeyPair, (void *)BCryptSignHash, (void *)BCryptVerifySignature,
+                                           (void *)BCryptImportKeyPair, (void *)BCryptExportKey, (void *)BCryptDestroyKey};
+
+/* The checks every Get*Interface makes: the provider is the primitive one (or none named), the algorithm one of the class's (RSA_SIGN is the
+ * signature interface's RSA), no flags. */
+static NTSTATUS interface_for(LPCWSTR provider, LPCWSTR id, void *out, ULONG flags, ULONG cls) {
+  if (!out || flags) return ST_INVALID_PARAMETER;
+  if (provider && !wide_equal(provider, MS_PRIMITIVE_PROVIDER)) return ST_NOT_FOUND;
+  if (cls == BCRYPT_RNG_INTERFACE) return ST_SUCCESS;
+  if (!id) return ST_INVALID_PARAMETER;
+  if (cls == BCRYPT_SIGNATURE_INTERFACE && wide_equal(id, L"RSA_SIGN")) return ST_SUCCESS;
+  for (ULONG i = 0; i < sizeof kAlgorithms / sizeof kAlgorithms[0]; ++i)
+    if (wide_equal(id, kAlgorithms[i].name)) return kAlgorithms[i].cls == cls ? ST_SUCCESS : ST_NOT_SUPPORTED;
+  return ST_NOT_FOUND;
+}
+
+EXPORT NTSTATUS WINAPI GetCipherInterface(LPCWSTR provider, LPCWSTR id, CipherTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, id, out, flags, BCRYPT_CIPHER_INTERFACE);
+  if (s >= 0) *out = &g_cipher_table;
+  return s;
+}
+EXPORT NTSTATUS WINAPI GetHashInterface(LPCWSTR provider, LPCWSTR id, HashTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, id, out, flags, BCRYPT_HASH_INTERFACE);
+  if (s >= 0) *out = &g_hash_table;
+  return s;
+}
+EXPORT NTSTATUS WINAPI GetAsymmetricEncryptionInterface(LPCWSTR provider, LPCWSTR id, AsymmetricTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, id, out, flags, BCRYPT_ASYMMETRIC_ENCRYPTION_INTERFACE);
+  if (s >= 0) *out = &g_asymmetric_table;
+  return s;
+}
+EXPORT NTSTATUS WINAPI GetRngInterface(LPCWSTR provider, RngTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, NULL, out, flags, BCRYPT_RNG_INTERFACE);
+  if (s >= 0) *out = &g_rng_table;
+  return s;
+}
+EXPORT NTSTATUS WINAPI GetSecretAgreementInterface(LPCWSTR provider, LPCWSTR id, SecretAgreementTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, id, out, flags, BCRYPT_SECRET_AGREEMENT_INTERFACE);
+  if (s >= 0) *out = &g_secret_table;
+  return s;
+}
+EXPORT NTSTATUS WINAPI GetSignatureInterface(LPCWSTR provider, LPCWSTR id, SignatureTable **out, ULONG flags) {
+  NTSTATUS s = interface_for(provider, id, out, flags, BCRYPT_SIGNATURE_INTERFACE);
+  if (s >= 0) *out = &g_signature_table;
+  return s;
+}
+
+/* LSA's registration of its auditing callbacks (lsass calls it at start). The function and its table are not documented in any SDK or the
+ * provider kit, and nothing here audits cryptographic operations (there is no LSA audit log to send events to): it refuses with
+ * STATUS_NOT_SUPPORTED rather than take a table it could not call correctly. An open gap, listed in docs/WindowsUserMode.md. */
+EXPORT NTSTATUS WINAPI BCryptSetAuditingInterface(void *table) {
+  (void)table;
+  return ST_NOT_SUPPORTED;
 }
 
 #include "config.inc"
