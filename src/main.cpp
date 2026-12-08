@@ -917,6 +917,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       if (valve_model->apu[0]) e.text(", ").text(valve_model->apu);
       if (valve_model->orientation == hardware::valve::PanelOrientation::RightUp)
         e.text(", ").dec(valve_model->panel_width).text("x").dec(valve_model->panel_height).text(" panel mounted right side up");
+      // The built-in panel stands turned: upright whenever a driver runs it at its native (portrait) scan-out.
+      static constexpr hardware::MonitorRotation kPanelRotation[] = {hardware::MonitorRotation::Rotate0, hardware::MonitorRotation::Rotate90,
+                                                                     hardware::MonitorRotation::Rotate270, hardware::MonitorRotation::Rotate180};
+      const uint32_t orientation = static_cast<uint32_t>(valve_model->orientation);
+      if (orientation < 4 && valve_model->panel_width && valve_model->panel_height)
+        monitors.set_panel_orientation(kPanelRotation[orientation], valve_model->panel_width, valve_model->panel_height);
     }
   } else {
     Entry(Level::Info, "System").text("no SMBIOS table: the machine's model is not known");
@@ -1900,6 +1906,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   DisplayPipeline display_pipeline{&monitors, &system_graphics, monitor_display.get(), scaled_renderer.get(), monitor_views.get(),
                                    cell_text && cell_text->ready() ? cell_text.get() : nullptr};
   display_pipeline.pool = &graphics_pool;
+#ifdef TCOS_DISPLAY_ROTATION
+  // A build that turns the primary monitor (testing rotation in QEMU: -DTCOS_DISPLAY_ROTATION=90).
+  if (const hardware::MonitorSlot* primary = monitors.layout().primary()) {
+    hardware::MonitorRotation forced;
+    if (hardware::rotation_from_degrees(TCOS_DISPLAY_ROTATION, &forced) && monitors.set_rotation(primary->id, forced))
+      Entry(Level::Info, "Monitors").text("primary monitor turned ").dec(hardware::rotation_degrees(forced)).text(" degrees (TCOS_DISPLAY_ROTATION)");
+  }
+#endif
   if (gpu && monitor_display && (monitors.layout().count() > 1 || monitors.needs_compositing())) {
     if (DisplayPipeline::apply(&display_pipeline)) {
       Entry(Level::Ok, "Monitors").dec(monitors.layout().enabled_count()).text(" monitors, desktop ").dec(monitors.desktop_width()).text("x").dec(monitors.desktop_height())
@@ -1925,6 +1939,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop::Desktop desktop(shared_allocator, *renderer, &input.keyboard(), &input.mouse());
     desktop.set_touch(&input.touches());      // (touchscreens: virtio-multitouch and the I2C ones)
     desktop.set_pens(&pens, &pen_mouse);       // (the pen mouse stops: the desktop moves the pointer with pens nobody takes)
+    // Tablets, touchscreens and pens span the pixels as the display device shows them: through the monitors (turned, scaled) to the desktop.
+    desktop.set_absolute_map([](void* context, uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* out_x, int32_t* out_y) {
+      return static_cast<const hardware::SystemMonitors*>(context)->absolute_to_desktop(x, max_x, y, max_y, out_x, out_y);
+    }, &monitors);
     desktop.window().show_cursor(input.mice().count() > 0);
     InputHotplugContext input_hotplug{&input, &desktop};
     input.set_notifier(on_input_change, &input_hotplug);

@@ -145,6 +145,20 @@ class SystemMonitors {
   bool set_scale(uint32_t id, uint32_t scale_percent);
   // Drops the monitor with its top left near (x, y) of the desktop, next to the others (see MonitorLayout::place_adjacent()).
   bool move_monitor(uint32_t id, int32_t x, int32_t y);
+  // How the monitor stands (MonitorRotation): its pixels are shown turned, its rectangle has the turned size, and a scale that no longer leaves
+  // 640x480 the other way up drops to the largest that does. False if there is no such monitor. Call apply() to show it.
+  bool set_rotation(uint32_t id, MonitorRotation rotation);
+  MonitorRotation rotation_of(uint32_t id) const;
+  // The machine's built-in panel is mounted turned (SMBIOS quirks: the Steam Deck's 800x1280 panel stands "right side up", Rotate90): whenever it
+  // runs at its native scan-out size `native_width` x `native_height` it is turned by `rotation`, and at that size turned (a firmware framebuffer
+  // that already turns the picture) it is not. The built-in panel is the monitor on an Internal connector (or the only monitor of a display device
+  // without connectors). Applies now and whenever its resolution changes; the user can still turn it otherwise (set_rotation()).
+  void set_panel_orientation(MonitorRotation rotation, uint32_t native_width, uint32_t native_height);
+  MonitorRotation panel_orientation() const { return panel_rotation_; }
+  // Where an absolute position over the display device's surface (`x` of 0..max_x, `y` of 0..max_y: a tablet, which QEMU's window and a touchscreen
+  // span as the pixels are, not as the desktop is) is on the desktop: the monitor whose pixels it is on, turned back and divided by its scale
+  // (MonitorLayout::surface_to_desktop). False before apply() or when a range is 0.
+  [[nodiscard]] bool absolute_to_desktop(uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* desktop_x, int32_t* desktop_y) const;
 
   // --- Going back: everything above that apply() shows can be saved and put back (a bad resolution is taken back when the user does not keep it).
   struct State {
@@ -190,6 +204,8 @@ class SystemMonitors {
   static uint32_t connector_of(uint32_t id) { return id % kIdsPerGpu; }
   void add_connector(uint32_t source, uint32_t index, const ConnectorInfo& info);
   uint32_t fallback_number(uint32_t id) const;
+  bool is_builtin_panel(uint32_t id) const;
+  void apply_panel_orientation(uint32_t id);
   void enumerate(uint32_t source);
   bool poll_source(uint32_t source);
   Monitor* find_mutable(uint32_t id);
@@ -218,6 +234,8 @@ class SystemMonitors {
   uint32_t panel_id_ = kNoMonitor;
   uint32_t desktop_width_ = 0, desktop_height_ = 0, surface_width_ = 0, surface_height_ = 0;
   uint32_t waiting_ = 0, generation_ = 0;
+  MonitorRotation panel_rotation_ = MonitorRotation::Rotate0;
+  MonitorSize panel_native_;
 };
 
 }  // namespace hardware

@@ -1391,6 +1391,21 @@ static void test_desktop_monitors() {
     ds.tick();
     CHECK(!ds.asking() && ds.selected_monitor()->current_mode().width == kept_width);
 
+    // Orientation: the four choices, named by the shape the desktop gets; Portrait turns the monitor (its rectangle stands up), Revert turns it back.
+    ds.map().select(0);
+    CHECK(ds.orientation_list().item_count() == 4 && ds.orientation_list().selected_index() == 0 && !ds.pending());
+    CHECK(ds.orientation_list().item(0) == StringView("Landscape") && ds.orientation_list().item(1) == StringView("Portrait") &&
+          ds.orientation_list().item(2) == StringView("Landscape (flipped)") && ds.orientation_list().item(3) == StringView("Portrait (flipped)"));
+    const hardware::MonitorRect landscape = sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect;
+    ds.orientation_list().set_selected_index(1);
+    CHECK(ds.pending() && ds.apply_settings() && ds.asking() && sm.rotation_of(0) == hardware::MonitorRotation::Rotate90);
+    const hardware::MonitorRect portrait = sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect;
+    CHECK(portrait.width == landscape.height && portrait.height == landscape.width);
+    CHECK(ds.info_line(3).text().find(StringView("turned 90 degrees")) != StringView::npos);
+    ds.revert_changes();
+    CHECK(!ds.asking() && sm.rotation_of(0) == hardware::MonitorRotation::Rotate0 && ds.orientation_list().selected_index() == 0);
+    CHECK(sm.layout().at(static_cast<uint32_t>(sm.layout().find(0))).rect.width == landscape.width);
+
     // A monitor pulled out: its windows go to the one that is left, and the pointer can no longer go there.
     gui::Frame* paint_host = d.paint().host();
     paint_host->set_bounds({2300, 200, 500, 300});   // on the Dell now at x 1920.. (second slot)
@@ -1429,8 +1444,22 @@ static void test_desktop() {
     const Point o = start.window_origin();
     CHECK(o.x == 4 && o.y == 480 - desktop::Desktop::kTaskbarHeight + 4);
     CHECK(screen.px(300, 200) == gui::Theme().desktop);                 // desktop surface
-    // Click Start with the mouse: a menu opens upwards, above the taskbar.
+    // An absolute device goes through the monitors' map when there is one (a turned monitor): here one that mirrors the picture left to right.
     mouse.absolute = true;
+    d.set_absolute_map([](void*, uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* out_x, int32_t* out_y) {
+      *out_x = 639 - static_cast<int32_t>(uint64_t{x} * 640 / (uint64_t{max_x} + 1));
+      *out_y = static_cast<int32_t>(uint64_t{y} * 480 / (uint64_t{max_y} + 1));
+      return true;
+    }, nullptr);
+    mouse.at(0, 16384, 0);
+    d.step(100000);
+    CHECK(d.pointer().x == 639 && d.pointer().y == 240);
+    d.set_absolute_map([](void*, uint32_t, uint32_t, uint32_t, uint32_t, int32_t*, int32_t*) { return false; }, nullptr);   // (not known: scaled)
+    mouse.at(0, 16384, 0);
+    d.step(150000);
+    CHECK(d.pointer().x == 0 && d.pointer().y == 240);
+    d.set_absolute_map(nullptr, nullptr);
+    // Click Start with the mouse: a menu opens upwards, above the taskbar.
     mouse.at(1000, 31000, 0);   // (about) the Start button
     mouse.at(1000, 31000, hardware::mouse_button::kLeft);
     mouse.at(1000, 31000, 0);

@@ -73,6 +73,14 @@ class InputPump {
     pen_tap_ = tap;
     pen_context_ = context;
   }
+  // Where an absolute position (a tablet, a touchscreen, a pen: `x` of 0..max_x, `y` of 0..max_y) is in window coordinates, when the window is not
+  // simply the device's whole range: the monitors' pixels are not the desktop's (a monitor turned, scaled, or not laid out as its pixels are).
+  // False: not known, and the position is scaled to the window.
+  using AbsoluteMap = bool (*)(void* context, uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* out_x, int32_t* out_y);
+  void set_absolute_map(AbsoluteMap map, void* context) {
+    absolute_map_ = map;
+    absolute_context_ = context;
+  }
   // Delivers everything the devices have right now; returns how many events there were.
   uint32_t pump();
   Point cursor() const { return {x_, y_}; }
@@ -81,6 +89,8 @@ class InputPump {
 
  private:
   void deliver(const hardware::MouseEvent& m);
+  // An absolute position in window coordinates (through the map, else scaled to the window), kept inside the window; the pointer's position on an axis whose range is 0.
+  void absolute_position(uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* out_x, int32_t* out_y) const;
 
   Window& window_;
   hardware::IKeyboard* keyboard_;
@@ -91,6 +101,8 @@ class InputPump {
   KeyTap key_tap_ = nullptr;
   MouseTap mouse_tap_ = nullptr;
   void* tap_context_ = nullptr;
+  AbsoluteMap absolute_map_ = nullptr;
+  void* absolute_context_ = nullptr;
   uint8_t buttons_ = 0;
   uint8_t modifiers_ = 0;  // held after the last key event delivered
   hardware::ITouch* touch_ = nullptr;

@@ -22,9 +22,12 @@
 //
 // A monitor has a pixel size - the mode it runs at - and a scale (100 % by default; 200 % makes everything twice as big, the pixel density of the
 // desktop half of the monitor's): its rectangle on the desktop has the size of its pixels divided by the scale, the "logical" size the programs
-// see. Rectangles never overlap and always touch each other, so the pointer can walk from any monitor to any other. A monitor that is unplugged keeps its place but is disabled, so the picture does
+// see. A monitor can also stand turned (MonitorRotation: a portrait panel mounted on its side, or a monitor the user turned): its pixels are then
+// the mode turned, so a 800x1280 panel turned 90 degrees has a 1280x800 rectangle. Rectangles never overlap and always touch each other, so the pointer can walk from any monitor to any other. A monitor that is unplugged keeps its place but is disabled, so the picture does
 // not change size under the programs - its windows are moved to the monitors that are left.
 #pragma once
+#include "Hardware/Monitor/IMonitorSource.hpp"
+#include "Hardware/Monitor/MonitorRotation.hpp"
 #include "Hardware/Monitor/MonitorTypes.hpp"
 #include "ObjectContainer/List.hpp"
 
@@ -35,8 +38,13 @@ struct MonitorSlot {
   MonitorRect rect;         // where it is on the desktop
   bool primary = false;
   bool enabled = true;      // false: unplugged, its place is kept
-  uint32_t physical_width = 0, physical_height = 0;   // the monitor's mode in pixels; rect is this divided by scale_percent
+  uint32_t physical_width = 0, physical_height = 0;   // the monitor's mode in pixels (as it scans out); rect is this turned by `rotation`
+                                                      // and divided by scale_percent
   uint32_t scale_percent = 100;
+  MonitorRotation rotation = MonitorRotation::Rotate0;
+
+  // The mode turned the way the user sees it: the size of the monitor's pixels in desktop orientation.
+  MonitorSize oriented_size() const { return rotated_size(rotation, MonitorSize{physical_width, physical_height}); }
 };
 
 class MonitorLayout {
@@ -46,8 +54,9 @@ class MonitorLayout {
   explicit MonitorLayout(allocators::IAllocator& allocator) : slots_(allocator) {}
 
   void clear() { slots_.clear(); }
-  // Adds a monitor of this size to the right of the others (tops aligned). The first one becomes the primary. False if full or `id` is taken.
-  bool add(uint32_t id, uint32_t width, uint32_t height);
+  // Adds a monitor of this mode (pixels as it scans out) to the right of the others (tops aligned), turned by `rotation`. The first one becomes the
+  // primary. False if full or `id` is taken.
+  bool add(uint32_t id, uint32_t width, uint32_t height, MonitorRotation rotation = MonitorRotation::Rotate0);
   // Takes the monitor out (the primary passes to the first one left).
   bool remove(uint32_t id);
 
@@ -60,7 +69,7 @@ class MonitorLayout {
 
   bool set_primary(uint32_t id);
   bool set_enabled(uint32_t id, bool enabled);
-  // Changes a monitor's size; the row is packed again (monitors keep their order).
+  // Changes a monitor's mode to this size at 100 % (it keeps its rotation); the row is packed again (monitors keep their order).
   bool resize(uint32_t id, uint32_t width, uint32_t height);
   // Puts the monitor at `position` (0 = leftmost) in the row and packs the row again.
   bool move_to_position(uint32_t id, uint32_t position);
@@ -71,6 +80,9 @@ class MonitorLayout {
   // Sets the monitor's mode (in pixels) and scale; its rectangle gets the logical size, keeping its corner, and moves to the nearest free place next
   // to the others if that makes it overlap one. False if the monitor is not there, a size is 0 or the scale is outside 100..400.
   bool set_mode(uint32_t id, uint32_t width, uint32_t height, uint32_t scale_percent);
+  // Turns the monitor: its rectangle gets the turned size (keeping its corner, and moving next to the others if it now overlaps one, as set_mode()).
+  // False if the monitor is not there.
+  bool set_rotation(uint32_t id, MonitorRotation rotation);
   // Drops the monitor with its top left as near to (x, y) as it can go: next to another monitor on any side, not over one, keeping all of them
   // connected, and snapped to line up with the edges of the one it touches when within a few pixels. False (nothing moves) if there is no such place.
   bool place_adjacent(uint32_t id, int32_t x, int32_t y);
@@ -95,6 +107,10 @@ class MonitorLayout {
   int32_t best_for(const MonitorRect& rect) const;
   // Moves a point to the nearest place on an enabled monitor (unchanged if it is on one). False if no monitor is enabled.
   bool clamp(int32_t* x, int32_t* y) const;
+  // The point of the desktop that pixel (sx, sy) of a surface shows: the enabled monitor whose pixels `physical` (count entries, matched by id)
+  // hold it, its pixel turned back by the monitor's rotation and divided by its scale, plus the monitor's corner. A pixel between monitors (the
+  // surface is wider than some of them are tall) goes to the nearest one. False if no enabled monitor has pixels on `physical`.
+  [[nodiscard]] bool surface_to_desktop(ArrayView<const ScanoutPlacement> physical, uint32_t sx, uint32_t sy, int32_t* x, int32_t* y) const;
 
  private:
   List<MonitorSlot> slots_;

@@ -37,6 +37,8 @@ namespace hardware {
 
 // With a GPU device (update's `device`), every monitor is drawn by a DeviceRenderer2D of its own pixels instead, and presenting lays each monitor's
 // image at its place in one picture of the display's size on that device (draw_device_image: the pixels stay on the GPU), which is presented once.
+// A monitor that stands turned (MonitorSlot::rotation) has a picture of its turned size, which is turned onto its pixels when it is presented
+// (rotate_gather, a strip of rows at a time); while one is turned the pictures are drawn on the CPU.
 class MonitorRenderers final : private graphics::IViewPresenter {
  public:
   MonitorRenderers(IGraphicsProcessingUnit& gpu, allocators::IAllocator& allocator) : gpu_(gpu), allocator_(allocator), outputs_(allocator), multi_(allocator, &gpu) {}
@@ -59,10 +61,15 @@ class MonitorRenderers final : private graphics::IViewPresenter {
   uint32_t view_count() const { return multi_.view_count(); }
 
  private:
-  // Presents a monitor's picture at its place on the device (the device's present comes once, from the multi renderer).
+  // Presents a monitor's picture at its place on the device (the device's present comes once, from the multi renderer). Its size is the picture's:
+  // the monitor's pixels (x, y, pw, ph on the device) turned by `rotation`.
   class Placed final : public IGraphicsProcessingUnit {
    public:
-    Placed(IGraphicsProcessingUnit& gpu, uint32_t x, uint32_t y, uint32_t w, uint32_t h) : gpu_(gpu), x_(x), y_(y), w_(w), h_(h) {}
+    Placed(IGraphicsProcessingUnit& gpu, allocators::IAllocator& allocator, uint32_t x, uint32_t y, uint32_t pw, uint32_t ph, MonitorRotation rotation)
+        : gpu_(gpu), x_(x), y_(y), pw_(pw), ph_(ph), rotation_(rotation), w_(rotated_size(rotation, MonitorSize{pw, ph}).width),
+          h_(rotated_size(rotation, MonitorSize{pw, ph}).height), strip_(allocator), identity_(allocator) {}
+    // The buffers a turned picture is copied through (false: out of memory). Nothing to do when it is not turned.
+    [[nodiscard]] bool prepare();
     const char* name() const override { return "monitor"; }
     bool initialize() override { return true; }
     void shutdown() override {}
@@ -72,7 +79,7 @@ class MonitorRenderers final : private graphics::IViewPresenter {
     bool set_mode(uint32_t) override { return false; }
     uint32_t width() const override { return w_; }
     uint32_t height() const override { return h_; }
-    void put_pixel(uint32_t x, uint32_t y, uint32_t color) override { if (x < w_ && y < h_) gpu_.put_pixel(x_ + x, y_ + y, color); }
+    void put_pixel(uint32_t x, uint32_t y, uint32_t color) override;
     void fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) override;
     void copy_rect(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
     void clear(uint32_t color) override { fill_rect(0, 0, w_, h_, color); }
@@ -85,7 +92,11 @@ class MonitorRenderers final : private graphics::IViewPresenter {
 
    private:
     IGraphicsProcessingUnit& gpu_;
-    uint32_t x_, y_, w_, h_;
+    uint32_t x_, y_, pw_, ph_;
+    MonitorRotation rotation_;
+    uint32_t w_, h_;
+    List<uint32_t> strip_;      // kRotateBlock rows of the monitor's pixels
+    List<uint32_t> identity_;   // 0, 1, 2, ... up to the longer side (the columns and rows of the picture map to themselves)
   };
   struct Output {
     explicit Output(allocators::IAllocator& a) : pixels(a) {}

@@ -224,6 +224,7 @@ void SystemMonitors::initialize() {
       m->set_current_mode(mode);
     }
   }
+  for (uint32_t i = 0; i < layout_.count(); ++i) apply_panel_orientation(layout_.at(i).id);
   waiting_ = 0;
   ++generation_;
 }
@@ -263,6 +264,8 @@ uint32_t SystemMonitors::render_percent() const {
 
 bool SystemMonitors::needs_compositing() const {
   if (spans_gpus()) return true;   // (the other GPUs' monitors are copied to their screens)
+  for (uint32_t i = 0; i < layout_.count(); ++i)
+    if (layout_.at(i).enabled && layout_.at(i).rotation != MonitorRotation::Rotate0) return true;   // (turned onto its pixels)
   ScanoutPlacement places[MonitorLayout::kMaxMonitors];
   const uint32_t n = physical_placements(places, MonitorLayout::kMaxMonitors);
   for (uint32_t i = 0; i < n; ++i) {
@@ -364,9 +367,10 @@ bool SystemMonitors::apply() {
       sources_[0].multi = false;
       surface_width_ = gpu_->width();
       surface_height_ = gpu_->height();
-      if (source_count_ == 1) {
-        desktop_width_ = surface_width_;
-        desktop_height_ = surface_height_;
+      if (source_count_ == 1) {   // (the monitor that is left, the way up it stands)
+        layout_.normalize();
+        desktop_width_ = layout_.bounds().width;
+        desktop_height_ = layout_.bounds().height;
       }
     }
   }
@@ -746,9 +750,10 @@ uint32_t SystemMonitors::compatible_scales(uint32_t id, uint32_t* out, uint32_t 
     s.physical_height = height;
   }
   static const uint32_t kScales[] = {100, 125, 150, 175, 200, 250, 300, 400};
+  const MonitorSize turned = s.oriented_size();   // (the desktop the monitor shows, the way up the user sees it)
   uint32_t n = 0;
   for (uint32_t scale : kScales)
-    if (n < capacity && MonitorLayout::logical_size(s.physical_width, scale) >= 640 && MonitorLayout::logical_size(s.physical_height, scale) >= 480) out[n++] = scale;
+    if (n < capacity && MonitorLayout::logical_size(turned.width, scale) >= 640 && MonitorLayout::logical_size(turned.height, scale) >= 480) out[n++] = scale;
   if (n == 0 && capacity) out[n++] = 100;
   return n;
 }
@@ -778,6 +783,7 @@ bool SystemMonitors::set_resolution(uint32_t id, uint32_t width, uint32_t height
   // The scale in use must still leave a usable desktop: otherwise the largest scale that does.
   uint32_t scale = layout_.at(static_cast<uint32_t>(slot)).scale_percent;
   layout_.set_mode(id, width, height, 100);
+  apply_panel_orientation(id);      // (a built-in panel mounted turned: upright at its native mode, as the firmware showed it at the other)
   uint32_t scales[8];
   const uint32_t scale_count = compatible_scales(id, scales, 8);
   bool scale_ok = false;
@@ -819,6 +825,65 @@ bool SystemMonitors::set_scale(uint32_t id, uint32_t scale_percent) {
 }
 
 bool SystemMonitors::move_monitor(uint32_t id, int32_t x, int32_t y) { return layout_.place_adjacent(id, x, y); }
+
+MonitorRotation SystemMonitors::rotation_of(uint32_t id) const {
+  const int32_t slot = layout_.find(id);
+  return slot < 0 ? MonitorRotation::Rotate0 : layout_.at(static_cast<uint32_t>(slot)).rotation;
+}
+
+bool SystemMonitors::set_rotation(uint32_t id, MonitorRotation rotation) {
+  const int32_t slot = layout_.find(id);
+  if (slot < 0 || static_cast<uint32_t>(rotation) >= kMonitorRotationCount) [[unlikely]] return false;
+  const MonitorSlot before = layout_.at(static_cast<uint32_t>(slot));
+  if (!layout_.set_rotation(id, rotation)) [[unlikely]] return false;
+  // The scale must still leave a usable desktop the other way up (a 1920x1080 monitor at 175 % turned is 617 wide): else the largest that does.
+  uint32_t scales[8];
+  const uint32_t count = compatible_scales(id, scales, 8);
+  uint32_t fallback = 100;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (scales[i] == before.scale_percent) return true;
+    if (scales[i] <= before.scale_percent) fallback = scales[i];
+  }
+  return layout_.set_mode(id, before.physical_width, before.physical_height, fallback);
+}
+
+bool SystemMonitors::absolute_to_desktop(uint32_t x, uint32_t max_x, uint32_t y, uint32_t max_y, int32_t* desktop_x, int32_t* desktop_y) const {
+  if (!applied_ || surface_width_ == 0 || surface_height_ == 0 || max_x == 0 || max_y == 0) return false;
+  ScanoutPlacement all[MonitorLayout::kMaxMonitors], own[MonitorLayout::kMaxMonitors];
+  const uint32_t count = physical_placements(all, MonitorLayout::kMaxMonitors);
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < count; ++i)   // (only the display device's: the other GPUs' monitors are on surfaces of their own)
+    if (source_index(all[i].connector) == 0) own[n++] = all[i];
+  return layout_.surface_to_desktop(ArrayView<const ScanoutPlacement>(own, n), scale_absolute(x, max_x, surface_width_), scale_absolute(y, max_y, surface_height_),
+                                    desktop_x, desktop_y);
+}
+
+void SystemMonitors::set_panel_orientation(MonitorRotation rotation, uint32_t native_width, uint32_t native_height) {
+  panel_rotation_ = rotation;
+  panel_native_ = MonitorSize{native_width, native_height};
+  for (uint32_t i = 0; i < layout_.count(); ++i) apply_panel_orientation(layout_.at(i).id);
+}
+
+// The built-in panel: a monitor on an Internal connector; on a display device that tells nothing about connectors (the firmware's framebuffer),
+// its only monitor.
+bool SystemMonitors::is_builtin_panel(uint32_t id) const {
+  const Monitor* m = find(id);
+  if (!m) return false;
+  if (m->connector_type() == ConnectorType::Internal) return true;
+  return source_index(id) == 0 && !source_ && monitors_.count() == 1;
+}
+
+void SystemMonitors::apply_panel_orientation(uint32_t id) {
+  if (panel_rotation_ == MonitorRotation::Rotate0 || panel_native_.width == 0 || !is_builtin_panel(id)) return;
+  const int32_t slot = layout_.find(id);
+  if (slot < 0) return;
+  const MonitorSlot& s = layout_.at(static_cast<uint32_t>(slot));
+  const MonitorSize mode{s.physical_width, s.physical_height};
+  // At the panel's native scan-out it is turned; at that size turned (a firmware framebuffer that turns the picture itself, as the Deck's GOP
+  // does) it is shown as it is; at any other mode the rotation chosen stays.
+  if (mode == panel_native_) (void)set_rotation(id, panel_rotation_);
+  else if (mode == rotated_size(MonitorRotation::Rotate90, panel_native_)) (void)set_rotation(id, MonitorRotation::Rotate0);
+}
 
 void SystemMonitors::save(State* out) const {
   out->count = layout_.count();

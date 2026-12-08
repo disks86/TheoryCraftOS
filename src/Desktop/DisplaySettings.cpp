@@ -71,6 +71,7 @@ DisplaySettings::DisplaySettings(allocators::IAllocator& allocator)
       settings_(allocator),
       resolution_row_(allocator),
       refresh_row_(allocator),
+      orientation_row_(allocator),
       scale_row_(allocator),
       filler_(allocator),
       spacer_(allocator),
@@ -88,9 +89,11 @@ DisplaySettings::DisplaySettings(allocators::IAllocator& allocator)
       info_{Label(allocator), Label(allocator), Label(allocator), Label(allocator), Label(allocator)},
       resolution_label_(allocator),
       refresh_label_(allocator),
+      orientation_label_(allocator),
       scale_label_(allocator),
       resolution_(allocator),
       refresh_(allocator),
+      orientation_(allocator),
       scale_(allocator),
       primary_button_(allocator),
       restore_button_(allocator),
@@ -162,16 +165,19 @@ DisplaySettings::DisplaySettings(allocators::IAllocator& allocator)
   }
 
   settings_.set_style(PanelStyle::Transparent);
-  settings_.set_size(0, 3 * 28 + 4);
+  settings_.set_size(0, 4 * 28 + 4);
   settings_.set_padding({0, 4, 0, 0});
   make_row(resolution_row_, resolution_label_, resolution_, "Resolution:");
   make_row(refresh_row_, refresh_label_, refresh_, "Refresh rate:");
+  make_row(orientation_row_, orientation_label_, orientation_, "Orientation:");
   make_row(scale_row_, scale_label_, scale_, "Size of text and pictures:");
   resolution_.on_selection_changed({&DisplaySettings::on_resolution_chosen, this});
   refresh_.on_selection_changed({&DisplaySettings::on_list_chosen, this});
   scale_.on_selection_changed({&DisplaySettings::on_list_chosen, this});
+  orientation_.on_selection_changed({&DisplaySettings::on_orientation_chosen, this});
   settings_.add(&resolution_row_);
   settings_.add(&refresh_row_);
+  settings_.add(&orientation_row_);
   settings_.add(&scale_row_);
 
   // Graphics (only with a display switch): which GPU drives the built-in screen, the button for the other one, and a line on what it can do or did.
@@ -368,9 +374,19 @@ void DisplaySettings::fill_lists() {
   fill_dependent_lists();
 }
 
-void DisplaySettings::fill_dependent_lists() {
+hardware::MonitorRotation DisplaySettings::chosen_rotation() const {
+  const int32_t i = orientation_.selected_index();
+  const Monitor* m = selected_monitor();
+  if (i >= 0 && static_cast<uint32_t>(i) < hardware::kMonitorRotationCount) return static_cast<hardware::MonitorRotation>(i);
+  return m && monitors_ ? monitors_->rotation_of(m->id()) : hardware::MonitorRotation::Rotate0;
+}
+
+void DisplaySettings::fill_dependent_lists(bool keep_orientation) {
+  const hardware::MonitorRotation rotation = keep_orientation ? chosen_rotation()
+      : selected_monitor() && monitors_ ? monitors_->rotation_of(selected_monitor()->id()) : hardware::MonitorRotation::Rotate0;
   filling_ = true;
   refresh_.clear_items();
+  orientation_.clear_items();
   scale_.clear_items();
   rate_count_ = scale_count_ = 0;
   const Monitor* m = selected_monitor();
@@ -388,7 +404,19 @@ void DisplaySettings::fill_dependent_lists() {
     }
     refresh_.set_selected_index(rate_count_ ? current_rate : -1);
     refresh_.set_enabled(monitors_->can_set_refresh(m->id()) && rate_count_ > 1);   // (a device that cannot set the rate, or one rate: nothing to choose)
-    scale_count_ = monitors_->compatible_scales(m->id(), scales_, kMaxScales, mode.width, mode.height);
+    // The orientations, named by the shape the desktop gets on the monitor at this resolution (a portrait panel turned a quarter is Landscape).
+    for (uint32_t r = 0; r < hardware::kMonitorRotationCount; ++r) {
+      const hardware::MonitorSize turned = hardware::rotated_size(static_cast<hardware::MonitorRotation>(r), hardware::MonitorSize{mode.width, mode.height});
+      String text(allocator());
+      text.assign(turned.width >= turned.height ? "Landscape" : "Portrait");
+      if (r >= 2) text.append(" (flipped)");
+      orientation_.add_item(text.view());
+    }
+    orientation_.set_selected_index(static_cast<int32_t>(rotation));
+    // (the scales that leave 640x480 with the monitor standing as chosen: compatible_scales() turns the size by the rotation in use, so a choice
+    // that stands it the other way is asked with the size swapped)
+    const bool swap = hardware::rotation_swaps(rotation) != hardware::rotation_swaps(monitors_->rotation_of(m->id()));
+    scale_count_ = monitors_->compatible_scales(m->id(), scales_, kMaxScales, swap ? mode.height : mode.width, swap ? mode.width : mode.height);
     const uint32_t scale_now = monitors_->scale_of(m->id());
     int32_t current_scale = 0;
     for (uint32_t i = 0; i < scale_count_; ++i) {
@@ -476,6 +504,11 @@ void DisplaySettings::update_details() {
   append_rate(&text, now.refresh_millihz);
   text.append(", scale ");
   append_scale(&text, monitors_->scale_of(m->id()));
+  if (const uint32_t degrees = hardware::rotation_degrees(monitors_->rotation_of(m->id()))) {
+    text.append(", turned ");
+    text.append_uint(degrees);
+    text.append(" degrees");
+  }
   info_[3].set_text(text.view());
   if (asking_) info_[4].set_text("The new settings are waiting for your answer: Keep or Revert.");
   else if (!monitors_->can_set_refresh(m->id())) info_[4].set_text("This display device cannot change the refresh rate.");
@@ -507,7 +540,7 @@ bool DisplaySettings::pending() const {
       if (scales_[i] <= in_use) shown = scales_[i];
     if (scales_[scale] != shown) return true;
   }
-  return false;
+  return chosen_rotation() != monitors_->rotation_of(m->id());
 }
 
 // --- Events --------------------------------------------------------------------------------------------
@@ -527,7 +560,13 @@ void DisplaySettings::on_map_moved(void* self, Control&) {
 
 void DisplaySettings::on_resolution_chosen(void* self, Control&) {
   auto* d = static_cast<DisplaySettings*>(self);
-  if (!d->filling_) d->fill_dependent_lists();
+  if (!d->filling_) d->fill_dependent_lists(true);
+}
+
+// (another orientation may leave room for other scales)
+void DisplaySettings::on_orientation_chosen(void* self, Control&) {
+  auto* d = static_cast<DisplaySettings*>(self);
+  if (!d->filling_) d->fill_dependent_lists(true);
 }
 
 void DisplaySettings::on_list_chosen(void* self, Control&) {
@@ -660,11 +699,14 @@ bool DisplaySettings::apply_settings() {
   const bool new_size = wanted.width != now.width || wanted.height != now.height;
   const bool new_rate = rate >= 0 && static_cast<uint32_t>(rate) < rate_count_ && refresh_.enabled() && rates_[rate] != now.refresh_millihz && !new_size;
   const bool new_scale = scale >= 0 && static_cast<uint32_t>(scale) < scale_count_ && scales_[scale] != monitors_->scale_of(id);
-  if (!new_size && !new_rate && !new_scale) return true;   // (nothing to change)
+  const hardware::MonitorRotation rotation = chosen_rotation();
+  const bool new_rotation = rotation != monitors_->rotation_of(id);
+  if (!new_size && !new_rate && !new_scale && !new_rotation) return true;   // (nothing to change)
   monitors_->save(&before_);
   bool ok = true;
   if (new_size) ok = monitors_->set_resolution(id, wanted.width, wanted.height);
   if (ok && (new_rate || (new_size && rate >= 0 && static_cast<uint32_t>(rate) < rate_count_ && refresh_.enabled() && rates_[rate] != wanted.refresh_millihz))) ok = monitors_->set_refresh(id, rates_[rate]);
+  if (ok && new_rotation) ok = monitors_->set_rotation(id, rotation);      // (before the scale: which scales fit depends on it)
   if (ok && new_scale) ok = monitors_->set_scale(id, scales_[scale]);
   if (!ok || !make_real()) {   // it did not work: everything goes back
     monitors_->restore(before_);

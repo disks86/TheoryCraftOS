@@ -21,7 +21,8 @@
 // pixels of the monitors side by side in a row (the "surface"). MonitorDisplay stands in for the display device for whoever presents the desktop
 // (the software 2D renderer): width() and height() are those of the desktop, and blit() copies a rectangle of the desktop to the surface - to every
 // monitor it touches, to the place of that monitor's pixels, enlarged by the monitor's scale (nearest neighbour). Monitors at 100 % that lie in
-// the same arrangement as their pixels cost a single copy each.
+// the same arrangement as their pixels cost a single copy each. A monitor that stands turned (MonitorSlot::rotation) gets its part turned onto its
+// pixels, a strip of kRotateBlock pixel rows at a time gathered in blocks (MonitorRotation.hpp: rotate_gather) and blitted as one rectangle.
 //
 // Drawing calls other than blit() and present() are not used by the renderer and go straight to the device (in surface coordinates).
 //
@@ -105,6 +106,8 @@ class MonitorDisplay final : public IGraphicsProcessingUnit {
     uint32_t unit = 100;
     uint32_t* xmap = nullptr;                  // for each pixel column / row of the monitor, the column / row of the desktop (relative to lx / ly)
     uint32_t* ymap = nullptr;
+    uint32_t ow = 0, oh = 0;                   // its pixels the way up the user sees them (pw x ph turned); xmap has ow entries, ymap oh
+    MonitorRotation rotation = MonitorRotation::Rotate0;
     uint32_t device = 0;                       // 0: the display device; k: devices_[k - 1]
   };
   struct Device {
@@ -114,7 +117,8 @@ class MonitorDisplay final : public IGraphicsProcessingUnit {
   };
 
   void release();
-  void copy(const Entry& e, IGraphicsProcessingUnit& to, int64_t x0, int64_t y0, int64_t ix0, int64_t iy0, int64_t ix1, int64_t iy1, const uint32_t* pixels, uint32_t pitch);
+  void copy(const Entry& e, IGraphicsProcessingUnit& to, int64_t x0, int64_t y0, int64_t ix0, int64_t iy0, int64_t ix1, int64_t iy1, const uint32_t* pixels, uint32_t pitch,
+            ArrayView<const uint32_t> source);
 
   IGraphicsProcessingUnit& gpu_;
   allocators::IAllocator& allocator_;
@@ -123,7 +127,7 @@ class MonitorDisplay final : public IGraphicsProcessingUnit {
   Device devices_[MonitorLayout::kMaxMonitors];
   uint32_t device_count_ = 0;
   uint32_t* maps_ = nullptr;
-  uint32_t* row_ = nullptr;
+  uint32_t* row_ = nullptr;      // one row of a scaled monitor, or a strip of kRotateBlock rows of a turned one
   uint32_t row_capacity_ = 0;
   uint32_t width_ = 0, height_ = 0;
   bool scaling_ = false;
