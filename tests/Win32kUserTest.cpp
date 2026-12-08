@@ -18,10 +18,13 @@
 // Tests of the window manager (win32k USER core): classes, windows and the tree, geometry, z-order, painting state, message queues (posting, retrieval, filters, timers,
 // blocking waits, sends between threads and processes with the upcall protocol), hit testing, input injection, hooks, stations. A Th plays the user-mode half of win32u.dll
 // (src/Windows/win32u/win32u.c): it calls a service and, while the service answers "upcall due", runs the pending window-procedure calls and resumes.
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <thread>
 #include "Win32kTestSupport.hpp"
+#include "Graphics/DeviceScale.hpp"
+#include "Graphics/Graphics2D/ScaledRenderer2D.hpp"
 #include "Graphics/Graphics2D/Software/SoftwareRenderer2D.hpp"
 #include "Process/Win32k/Win32kDesktopBridge.hpp"
 #include "Process/Win32k/Win32kGdi.hpp"
@@ -1491,6 +1494,103 @@ void test_dpi_virtualization() {
   gdi::shutdown();
 }
 
+// At a fractional scale (125 %, 150 %) the desktop draws a window's surface as Win32WindowView::paint does: an unaware program's (in units) on the
+// desktop's scaled renderer, which enlarges it filtered; an aware program's 1:1 on the device, or shrunk to units and enlarged again when it cannot
+// go there. The surfaces' pixels are 0x00RRGGBB (GDI leaves the fourth byte 0): the picture must come out in its colours, not black.
+void test_fractional_scale_drawing() {
+  for (const uint32_t scale : {125u, 150u}) {
+    const uint32_t pid = 110 + scale / 25 * 2;      // (processes of their own: awareness is set once per process)
+    Program prog(pid), aware_prog(pid + 1);
+    Th t(prog, pid, kScratch);
+    Th a2(aware_prog, pid + 1, kScratch);
+    t.proc = def_proc;
+    a2.proc = def_proc;
+    auto pump = [&](Th& th) {
+      Th::M m;
+      for (int i = 0; i < 64 && th.peek(&m); ++i) th.svc(N::NtUserDispatchMessage, {th.tmp(0xA00)});
+    };
+    DesktopBridge bridge;
+    bridge.attach(6, 19);
+    desktop::IWindowsSession::Monitor one[1];
+    one[0].rect = {0, 0, 800, 600};
+    one[0].work = {0, 0, 800, 572};
+    one[0].scale_percent = scale;
+    bridge.set_display(800, 600, ArrayView<const desktop::IWindowsSession::Monitor>(one, 1));
+    const int32_t dev_w = graphics::units_to_device(800, scale), dev_h = graphics::units_to_device(600, scale);
+    CHECK(gdi::screen_width() == uint32_t(dev_w) && gdi::screen_height() == uint32_t(dev_h));
+    CHECK(a2.svc32(N::NtUserSetProcessDpiAwarenessContext, {0x22, 0}) == 1);      // (per-monitor v2)
+    CHECK(t.atom_class("FracClass") >= 0xC000 && a2.atom_class("FracClass") >= 0xC000);
+    // each program fills its client area with one colour
+    auto fill = [&](Th& th, uint32_t hwnd, uint32_t colorref) {
+      const Rc cr = th.client_rect(hwnd);
+      const uint32_t dc = th.svc32(N::NtUserGetDC, {hwnd});
+      const uint64_t brush = th.svc(N::NtGdiCreateSolidBrush, {colorref, 0});
+      th.svc(N::NtGdiSelectBrush, {dc, brush});
+      CHECK(th.svc32(N::NtGdiPatBlt, {dc, 0, 0, uint64_t(cr.r), uint64_t(cr.b), 0xF00021}) == 1);
+      th.svc(N::NtUserReleaseDC, {hwnd, dc});
+    };
+    const uint32_t u = t.create("FracClass", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 50, 40, 300, 200, 0, 0, "Unaware");
+    const uint32_t v = a2.create("FracClass", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 500, 400, 375, 250, 0, 0, "Aware");
+    CHECK(u != 0 && v != 0);
+    pump(t);
+    pump(a2);
+    fill(t, u, 0x00FF0000);      // (COLORREF blue: 0x0000FF on the surface)
+    fill(a2, v, 0x000000FF);     // (red: 0xFF0000)
+    user::TopLevelInfo ti;
+    CHECK(user::top_level_info(u, &ti, nullptr) && !ti.dpi_aware);
+    {
+      uint32_t pw = 0, ph = 0;
+      const ArrayView<uint32_t> px = gdi::window_surface_pixels(ti.surface_id, &pw, &ph);
+      CHECK(!px.empty() && px[0] == 0x000000FFu);      // (what GDI wrote: the fourth byte 0)
+    }
+
+    std::vector<uint32_t> target(uint64_t(dev_w) * uint64_t(dev_h), 0);
+    graphics::Surface ts;
+    ts.pixels = ArrayView<uint32_t>(target.data(), target.size());
+    ts.width = ts.pitch = uint32_t(dev_w);
+    ts.height = uint32_t(dev_h);
+    graphics::SoftwareRenderer2D device(ts);
+    TestAllocator alloc;
+    graphics::ScaledRenderer2D units(alloc, device, scale);
+    auto device_rgb = [&](int32_t ux, int32_t uy) { return target[uint64_t(graphics::units_to_device(uy, scale)) * uint64_t(dev_w) + uint64_t(graphics::units_to_device(ux, scale))] & 0xFFFFFFu; };
+    // every device pixel of a surface drawn at (x, y) in units, w x h units: the colour (the edges' pixels too)
+    auto all_of = [&](int32_t x, int32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+      const int32_t x0 = graphics::units_to_device(x, scale), y0 = graphics::units_to_device(y, scale);
+      const int32_t x1 = graphics::units_to_device(x + int32_t(w), scale), y1 = graphics::units_to_device(y + int32_t(h), scale);
+      uint32_t wrong = 0;
+      for (int32_t yy = y0; yy < y1 - 1; ++yy)
+        for (int32_t xx = x0; xx < x1 - 1; ++xx) wrong += (target[uint64_t(yy) * uint64_t(dev_w) + uint64_t(xx)] & 0xFFFFFFu) != rgb;
+      return wrong == 0;
+    };
+
+    // --- unaware: its surface is in units, enlarged by the desktop's renderer
+    desktop::WindowsWindowInfo info;
+    CHECK(bridge.window_info(u, &info, nullptr));
+    uint32_t dw = 0, dh = 0;
+    CHECK(!bridge.draw_window_scaled(u, device, graphics::units_to_device(info.surface.x, scale), graphics::units_to_device(info.surface.y, scale), scale, &dw, &dh));
+    CHECK(bridge.draw_window(u, units, info.surface.x, info.surface.y, &dw, &dh) && int32_t(dw) == info.surface.width && int32_t(dh) == info.surface.height);
+    CHECK(device_rgb(info.surface.x + int32_t(dw) / 2, info.surface.y + int32_t(dh) / 2) == 0x0000FFu);
+    CHECK(all_of(info.surface.x, info.surface.y, dw, dh, 0x0000FFu));
+
+    // --- aware: its surface is in device pixels, drawn 1:1 on the device
+    CHECK(bridge.window_info(v, &info, nullptr));
+    std::fill(target.begin(), target.end(), 0u);
+    CHECK(bridge.draw_window_scaled(v, device, graphics::units_to_device(info.surface.x, scale), graphics::units_to_device(info.surface.y, scale), scale, &dw, &dh));
+    CHECK(device_rgb(info.surface.x + int32_t(dw) / 2, info.surface.y + int32_t(dh) / 2) == 0xFF0000u);
+    CHECK(all_of(info.surface.x, info.surface.y, dw, dh, 0xFF0000u));
+    // and through units (shrunk, then enlarged again: filtered both ways) when it cannot go on the device itself
+    std::fill(target.begin(), target.end(), 0u);
+    CHECK(bridge.draw_window(v, units, info.surface.x, info.surface.y, &dw, &dh));
+    CHECK(device_rgb(info.surface.x + int32_t(dw) / 2, info.surface.y + int32_t(dh) / 2) == 0xFF0000u);
+    CHECK(all_of(info.surface.x, info.surface.y, dw, dh, 0xFF0000u));
+
+    bridge.detach();
+    user::set_device_scale_from_desktop(100);
+    user::reset_state();
+    gdi::shutdown();
+  }
+}
+
 // A system-aware program keeps the system DPI it started at (96 here). After the scale grows to 200 % its windows are virtualized by the ratio, as
 // Windows enlarges them: its coordinates stay what they were, and the desktop draws its pixels twice as large.
 void test_system_aware_scale_change() {
@@ -2294,6 +2394,7 @@ int main() {
   test_layered_windows();
   test_dpi_virtualization();
   test_system_aware_scale_change();
+  test_fractional_scale_drawing();
   test_device_edge();
   test_per_monitor_dpi();
   return finish("Win32kUserTest");

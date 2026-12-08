@@ -280,7 +280,9 @@ inline uint32_t sample_nearest(const Surface& s, const SampleBounds& b, float sx
   return texel(s, clamp_i(floor_i(sx), b.x0, b.x1 - 1), clamp_i(floor_i(sy), b.y0, b.y1 - 1));
 }
 
-// Bilinear sample at source position (sx, sy) (texel centers are at +0.5). Alpha-weighted.
+// Bilinear sample at source position (sx, sy) (texel centers are at +0.5). Alpha-weighted. Where all four texels are transparent their colours are
+// interpolated as they are, with alpha 0, as sample_nearest keeps a transparent texel's colour: a picture whose fourth byte is not alpha (a Windows
+// program's 0x00RRGGBB window surface, drawn with BlendMode::Replace) keeps its colours at a fractional scale as it does at a whole one.
 inline uint32_t sample_bilinear(const Surface& s, const SampleBounds& b, float sx, float sy) {
   const float fx = sx - 0.5f, fy = sy - 0.5f;
   const int32_t ix = floor_i(fx), iy = floor_i(fy);
@@ -292,9 +294,10 @@ inline uint32_t sample_bilinear(const Surface& s, const SampleBounds& b, float s
   if (wx == 0 && wy == 0) return t[0];
   const uint32_t w[4] = {(256 - wx) * (256 - wy), wx * (256 - wy), (256 - wx) * wy, wx * wy};
   const bool opaque = (t[0] & t[1] & t[2] & t[3]) >> 24 == 255;
+  const bool clear = ((t[0] | t[1] | t[2] | t[3]) >> 24) == 0;
   uint32_t out = 0;
-  if (opaque) {
-    out = 0xFF000000u;
+  if (opaque | clear) {      // (the alphas are all equal: the colours weigh by position alone)
+    out = opaque ? 0xFF000000u : 0u;
     for (int shift = 16; shift >= 0; shift -= 8) {
       uint32_t sum = 0;
       for (int i = 0; i < 4; ++i) sum += w[i] * ((t[i] >> shift) & 0xFF);
@@ -304,7 +307,7 @@ inline uint32_t sample_bilinear(const Surface& s, const SampleBounds& b, float s
   }
   uint32_t den = 0;
   for (int i = 0; i < 4; ++i) den += w[i] * (t[i] >> 24);
-  if (den == 0) return 0;
+  if (den == 0) return 0;      // (the texels that have alpha all weigh 0: the sample is on transparent ones)
   out = ((den + 32768) >> 16) << 24;
   for (int shift = 16; shift >= 0; shift -= 8) {
     uint64_t sum = 0;
