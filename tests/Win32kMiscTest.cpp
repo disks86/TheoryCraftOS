@@ -17,6 +17,8 @@
  */
 #include "Win32kTestSupport.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
+#include "Process/Win32k/Win32kUser.hpp"
+#include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Kernel/Clipboard.hpp"
 
 // Tests of the user-misc module of win32k (menus, cursors and icons, clipboard, accelerators, settings and metrics, monitors and display, keyboard layouts, input contexts, raw
@@ -113,7 +115,14 @@ __attribute__((weak)) uint64_t touch_window_state(uint32_t, uint32_t, uint32_t) 
 __attribute__((weak)) uint32_t caller_dpi_scale(Call&) { return 100; }
 __attribute__((weak)) int32_t window_dpi_hosting(uint32_t) { return -1; }
 __attribute__((weak)) gdi::Rect rect_for_caller(Call&, const gdi::Rect& r) { return r; }
+// (Win32k.cpp's calls into user mode: no message these tests send goes to a window procedure)
+__attribute__((weak)) bool begin_user_callbacks(Process&, const SyscallRequest&, uint64_t*) { return false; }
+__attribute__((weak)) uint64_t nt_callback_return(Process&, const SyscallRequest&) { return 0xC0000002u; }      // STATUS_NOT_IMPLEMENTED: no callback is in progress
 }  // namespace process::win32k::user
+
+namespace process::win32k::pictures {
+__attribute__((weak)) bool present_shown_locked(uint64_t, uint32_t, const SharedPointer<graphics::ShownPicture>&) { return false; }      // (no window is redirected)
+}  // namespace process::win32k::pictures
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 namespace {
@@ -943,6 +952,44 @@ void test_monitors() {
   CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, 0, 0, 0, 0) == 0 && gdi::screen_width() == 800 && gdi::screen_height() == 600);
   put_devmode(p.memory, kD, 0x80000 | 0x100000, 1024, 768, 0);
   CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 1, 0) == 0 && gdi::screen_width() == 1024);
+
+  // the desktop's monitor (1024x768, a taskbar's 40 rows off its work area): only the modes it can show are listed, a larger one is refused (a full-screen
+  // window at that size would reach past the monitor), and a mode set resizes the primary monitor, whose work area is the desktop's cut to it
+  {
+    const gdi::Rect desk[1] = {{0, 0, 1024, 768}}, desk_work[1] = {{0, 0, 1024, 728}};
+    CHECK(user_misc::set_monitors(ArrayView<const gdi::Rect>(desk, 1), ArrayView<const gdi::Rect>(desk_work, 1)));
+    uint32_t listed = 0, max_w = 0, max_h = 0;
+    bool native = false;
+    for (; p.call(N::NtUserEnumDisplaySettings, 0, listed, kD, 0) == 1 && listed < 200; ++listed) {
+      const uint32_t w = p.memory.get32(kD + 172), h = p.memory.get32(kD + 176);
+      if (w > max_w) max_w = w;
+      if (h > max_h) max_h = h;
+      native |= w == 1024 && h == 768;
+    }
+    CHECK(listed == 3 * 3 && native && max_w == 1024 && max_h == 768);      // 640x480, 800x600 and 1024x768 at 32, 16 and 8 bits
+    put_devmode(p.memory, kD, 0x80000 | 0x100000, 1920, 1080, 0);
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 4, 0) == 0xFFFFFFFEu && gdi::screen_width() == 1024);      // DISP_CHANGE_BADMODE
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 2, 0) == 0xFFFFFFFEu);      // (CDS_TEST says so too)
+    put_devmode(p.memory, kD, 0x80000 | 0x100000, 1000, 700, 0);
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 4, 0) == 0xFFFFFFFEu);      // a size the monitor does not list
+    put_devmode(p.memory, kD, 0x80000 | 0x100000, 800, 600, 0);
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 4 /* CDS_FULLSCREEN */, 0) == 0 && gdi::screen_width() == 800 && gdi::screen_height() == 600);
+    const gdi::Rect m = user_misc::monitor_rect(mon, false), w = user_misc::monitor_rect(mon, true);
+    CHECK(m.left == 0 && m.top == 0 && m.right == 800 && m.bottom == 600 && w.right == 800 && w.bottom == 600);
+    CHECK(p.call(N::NtUserEnumDisplaySettings, 0, 0xFFFFFFFFu, kD, 0) == 1 && p.memory.get32(kD + 172) == 800 && p.memory.get32(kD + 176) == 600);
+    CHECK(p.call(N::NtUserEnumDisplaySettings, 0, 0xFFFFFFFEu, kD, 0) == 1 && p.memory.get32(kD + 172) == 1024 && p.memory.get32(kD + 176) == 768);      // (the registry's: native)
+    for (int i = 0; i < 20; ++i) p.memory.put8(kE + i, 0);
+    p.memory.put32(kE, 3); p.memory.put32(kE + 4, 80); p.memory.put32(kE + 8, 1);      // the target's preferred mode stays the native one
+    CHECK(p.call32(N::NtUserDisplayConfigGetDeviceInfo, kE) == 0 && p.memory.get32(kE + 20) == 1024 && p.memory.get32(kE + 24) == 768);
+    CHECK(p.call(N::NtUserEnumDisplaySettings, 0, 0, kD, 0) == 1 && p.memory.get32(kD + 172) == 640);      // (the list is the monitor's whatever mode it is at)
+    CHECK(p.call(N::NtUserEnumDisplaySettings, 0, 2, kD, 0) == 1 && p.memory.get32(kD + 172) == 1024 && p.call(N::NtUserEnumDisplaySettings, 0, 9, kD, 0) == 0);
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, 0, 0, 0, 0) == 0 && gdi::screen_width() == 1024 && gdi::screen_height() == 768);      // back to the registry mode
+    const gdi::Rect m2 = user_misc::monitor_rect(mon, false), w2 = user_misc::monitor_rect(mon, true);
+    CHECK(m2.right == 1024 && m2.bottom == 768 && w2.right == 1024 && w2.bottom == 728);      // (and the desktop's work area)
+    CHECK(user_misc::set_monitors(ArrayView<const gdi::Rect>(), ArrayView<const gdi::Rect>()));      // no desktop again: every standard size
+    put_devmode(p.memory, kD, 0x80000 | 0x100000, 1920, 1080, 0);
+    CHECK(p.call32(N::NtUserChangeDisplaySettings, 0, kD, 0, 2, 0) == 0);
+  }
 
   // display devices
   const uint64_t dd = kG;

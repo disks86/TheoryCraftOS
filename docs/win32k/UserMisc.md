@@ -53,8 +53,11 @@ pointer is `ERROR_NOACCESS`, 998) and sizes with checked arithmetic.
   MINIMIZEDMETRICS / LOGFONT / work area / wallpaper / mouse thresholds. `system_metrics()` has the Windows 10 values at 96 dpi and scales the size metrics for other DPIs;
   `system_color()` the default scheme. Nothing is read from or written to a registry.
 * **Monitor and display**: the monitors the kernel's desktop sets (`set_monitors`: rectangles and work areas, primary first, handles `0x10001` up), or one monitor,
-  `0x10001`, sized from `gdi::screen_width()/height()`; MonitorFrom* by overlap or nearness, MonitorFrom*, GetMonitorInfo (MONITORINFO/EX), EnumDisplaySettings (a list of
-  standard modes up to 4K plus the current one), ChangeDisplaySettings (resizes the screen surface; CDS_TEST, registry mode), EnumDisplayDevices, GetDisplayConfigBufferSizes,
+  `0x10001`, sized from `gdi::screen_width()/height()`; MonitorFrom* by overlap or nearness, MonitorFrom*, GetMonitorInfo (MONITORINFO/EX), EnumDisplaySettings (the standard
+  modes up to 4K plus the current one; with the desktop's monitors, only the standard modes that fit the primary monitor plus its native size and the
+  current one, as Windows lists only the modes its monitor takes, so a full-screen program never gets a screen past the monitor's edges),
+  ChangeDisplaySettings (resizes the screen surface, or with the desktop's monitors the primary monitor, its work area cut to it; a size the monitor does
+  not list is DISP_CHANGE_BADMODE; CDS_TEST, registry mode), EnumDisplayDevices, GetDisplayConfigBufferSizes,
   QueryDisplayConfig, DisplayConfigGetDeviceInfo, GetDpiForMonitor, GetDpiForCurrentProcess, GetSystemDpiForProcess, Get/SetProcessDpiAwarenessContext (once), the thread
   context, the two point conversions (identity: one monitor).
 * **Keyboard**: GetKeyboardLayout/List/Name, GetKeyboardType, ActivateKeyboardLayout, LoadKeyboardLayoutEx, UnloadKeyboardLayout (only the US layout 00000409 has tables),

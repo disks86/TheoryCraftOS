@@ -48,6 +48,11 @@ struct MonitorState {
   Rect rects[kMaxMonitors], works[kMaxMonitors];
   uint32_t scales[kMaxMonitors] = {};      // each monitor's scale (percent; 0: the system's): monitors at different scales
   uint32_t count = 0;
+  // The primary monitor as the desktop shows it (set_monitors), before any program changed the display mode: its size in pixels is the display's
+  // native mode and the largest it can show, and its work area is put back, cut to the monitor, at every mode. 0 x 0: no desktop (the screen
+  // surface alone), where every standard size can be set.
+  uint32_t native_width = 0, native_height = 0;
+  Rect native_rect, native_work;
 };
 MonitorState g_monitor;
 
@@ -92,21 +97,72 @@ bool device_is_ours(Call& c, uint64_t address, bool* given) {
 }
 
 struct Mode { uint32_t width, height; };
+
+// The mode the display runs at now: the primary monitor's size (the screen's, when the desktop set no monitors).
+Mode current_mode() {
+  if (g_monitor.count) return Mode{uint32_t(g_monitor.rects[0].right - g_monitor.rects[0].left), uint32_t(g_monitor.rects[0].bottom - g_monitor.rects[0].top)};
+  return Mode{gdi::screen_width(), gdi::screen_height()};
+}
+
+// The modes the display lists, by width then height, each once: the standard sizes the display can show (with a desktop, those that fit its native
+// mode: Windows lists only the modes its monitor takes, and a program that sets the largest one listed must get a screen that is on the monitor),
+// the native mode and the current one.
 uint32_t mode_list(Mode* out) {
   static const Mode standard[] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 768}, {1280, 800}, {1280, 960}, {1280, 1024}, {1360, 768}, {1366, 768},
                                   {1440, 900}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200}, {2560, 1440}, {3840, 2160}};
+  static_assert(sizeof(standard) / sizeof(standard[0]) + 2 <= kMaxModes);
+  const bool limited = g_monitor.native_width != 0;
   uint32_t n = 0;
-  const Mode current{gdi::screen_width(), gdi::screen_height()};
-  bool added_current = false;
-  for (const Mode& m : standard) {
-    if (!added_current && (current.width < m.width || (current.width == m.width && current.height <= m.height))) {
-      if (current.width != m.width || current.height != m.height) out[n++] = current;
-      added_current = true;
-    }
-    out[n++] = m;
-  }
-  if (!added_current) out[n++] = current;
+  const auto insert = [&](Mode m) {      // (in order; a size already listed is not listed again)
+    uint32_t at = 0;
+    while (at < n && (out[at].width < m.width || (out[at].width == m.width && out[at].height < m.height))) ++at;
+    if (at < n && out[at].width == m.width && out[at].height == m.height) return;
+    for (uint32_t i = n; i > at; --i) out[i] = out[i - 1];
+    out[at] = m;
+    ++n;
+  };
+  for (const Mode& m : standard)
+    if (!limited || (m.width <= g_monitor.native_width && m.height <= g_monitor.native_height)) insert(m);
+  if (limited) insert(Mode{g_monitor.native_width, g_monitor.native_height});
+  insert(current_mode());
   return n;
+}
+
+// Whether the display lists the size (at any of its depths).
+bool mode_listed(uint32_t width, uint32_t height) {
+  Mode modes[kMaxModes];
+  const uint32_t n = mode_list(modes);
+  for (uint32_t i = 0; i < n; ++i)
+    if (modes[i].width == width && modes[i].height == height) return true;
+  return false;
+}
+
+// Puts the display at a size: with the desktop's monitors, the primary one takes it (keeping its top left, its work area the desktop's cut to it,
+// as Windows reports a monitor at its mode) and the screen grows or shrinks to hold the monitors; without, the screen surface takes it.
+bool set_display_size(uint32_t width, uint32_t height) {
+  if (!g_monitor.count) {
+    if (width == gdi::screen_width() && height == gdi::screen_height()) return true;
+    if (!gdi::set_screen_size(width, height)) [[unlikely]] return false;
+    g_monitor.work_set = false;
+    return true;
+  }
+  const Rect base = g_monitor.native_rect;
+  const Rect primary{base.left, base.top, int32_t(int64_t{base.left} + width), int32_t(int64_t{base.top} + height)};
+  int32_t right = primary.right, bottom = primary.bottom;
+  for (uint32_t i = 1; i < g_monitor.count; ++i) {
+    if (g_monitor.rects[i].right > right) right = g_monitor.rects[i].right;
+    if (g_monitor.rects[i].bottom > bottom) bottom = g_monitor.rects[i].bottom;
+  }
+  if (right <= 0 || bottom <= 0) [[unlikely]] return false;
+  if ((uint32_t(right) != gdi::screen_width() || uint32_t(bottom) != gdi::screen_height()) && !gdi::set_screen_size(uint32_t(right), uint32_t(bottom))) [[unlikely]]
+    return false;
+  const Rect& w = g_monitor.native_work;
+  Rect work{w.left > primary.left ? w.left : primary.left, w.top > primary.top ? w.top : primary.top, w.right < primary.right ? w.right : primary.right,
+            w.bottom < primary.bottom ? w.bottom : primary.bottom};
+  if (work.left >= work.right || work.top >= work.bottom) work = primary;      // (a work area off the smaller monitor: all of it)
+  g_monitor.rects[0] = primary;
+  g_monitor.works[0] = work;
+  return true;
 }
 
 // The depths every size is listed at (the order of EnumDisplaySettings' indices: all sizes at 32 bits, then at 16, then at 8).
@@ -131,10 +187,15 @@ uint64_t svc_enum_display_settings(Call& c) {
   if (!device_is_ours(c, c.arg(0), &given)) [[unlikely]] return c.fail(c.arg(0) ? kErrorNoAccess : kErrorInvalidParameter);
   const uint32_t mode = c.arg32(1);
   uint32_t width = 0, height = 0, bpp = 32;
-  if (mode == kEnumCurrent) { width = gdi::screen_width(); height = gdi::screen_height(); bpp = g_monitor.bpp; }
-  else if (mode == kEnumRegistry) {
-    width = g_monitor.registry_width ? g_monitor.registry_width : gdi::screen_width();
-    height = g_monitor.registry_height ? g_monitor.registry_height : gdi::screen_height();
+  if (mode == kEnumCurrent) {
+    const Mode now = current_mode();
+    width = now.width;
+    height = now.height;
+    bpp = g_monitor.bpp;
+  } else if (mode == kEnumRegistry) {
+    const Mode now = current_mode();
+    width = g_monitor.registry_width ? g_monitor.registry_width : now.width;
+    height = g_monitor.registry_height ? g_monitor.registry_height : now.height;
     bpp = g_monitor.registry_bpp;
   } else {
     Mode modes[kMaxModes];
@@ -154,7 +215,8 @@ uint64_t svc_change_display_settings(Call& c) {
   if ((flags & ~kCdsValid) != 0) return uint32_t(kDispChangeBadFlags);
   bool given = false;
   if (!device_is_ours(c, c.arg(0), &given)) return uint32_t(kDispChangeBadParam);
-  if (g_monitor.registry_width == 0) { g_monitor.registry_width = gdi::screen_width(); g_monitor.registry_height = gdi::screen_height(); }
+  const Mode now = current_mode();
+  if (g_monitor.registry_width == 0) { g_monitor.registry_width = now.width; g_monitor.registry_height = now.height; }
   uint32_t width = g_monitor.registry_width, height = g_monitor.registry_height, bpp = g_monitor.registry_bpp;
   if (c.arg(1) != 0) {
     uint8_t in[kDevModeSize] = {};
@@ -162,14 +224,17 @@ uint64_t svc_change_display_settings(Call& c) {
     if (!c.read_u16(c.arg(1) + 68, &size)) return uint32_t(kDispChangeBadParam);
     if (size < 72 + 4 || size > kDevModeSize || !c.read(c.arg(1), ByteView(in, size))) return uint32_t(kDispChangeBadMode);
     const uint32_t fields = get32(in, 72);
-    width = gdi::screen_width();
-    height = gdi::screen_height();
+    width = now.width;
+    height = now.height;
     bpp = g_monitor.bpp;
     if ((fields & kDmPelsWidth) && size >= 176) width = get32(in, 172);
     if ((fields & kDmPelsHeight) && size >= 180) height = get32(in, 176);
     if ((fields & kDmBitsPerPel) && size >= 172) bpp = get32(in, 168);
-    if (!depth_valid(bpp)) return uint32_t(kDispChangeBadMode);
-    if (width < 16 || height < 16 || width > 16384 || height > 16384) return uint32_t(kDispChangeBadMode);
+    if (!depth_valid(bpp)) [[unlikely]] return uint32_t(kDispChangeBadMode);
+    if (width < 16 || height < 16 || width > 16384 || height > 16384) [[unlikely]] return uint32_t(kDispChangeBadMode);
+    // with the desktop's monitor, a size it does not list is refused as Windows refuses a mode its monitor does not take (a larger one would put
+    // the program's full-screen window past the monitor's edges)
+    if (g_monitor.native_width != 0 && !mode_listed(width, height)) [[unlikely]] return uint32_t(kDispChangeBadMode);
   }
   if (flags & kCdsTest) return uint32_t(kDispChangeSuccessful);
   // CDS_UPDATEREGISTRY | CDS_NORESET: the mode is written to the registry and does not take effect now (a later ChangeDisplaySettings(NULL, 0) puts
@@ -178,10 +243,8 @@ uint64_t svc_change_display_settings(Call& c) {
     if (c.arg(1) != 0) { g_monitor.registry_width = width; g_monitor.registry_height = height; g_monitor.registry_bpp = bpp; }
     return uint32_t(kDispChangeSuccessful);
   }
-  if (width != gdi::screen_width() || height != gdi::screen_height()) {
-    if (!gdi::set_screen_size(width, height)) return uint32_t(kDispChangeFailed);
-    g_monitor.work_set = false;
-  }
+  if ((width != now.width || height != now.height) && !set_display_size(width, height)) [[unlikely]]
+    return uint32_t(kDispChangeFailed);
   g_monitor.bpp = bpp;
   if ((flags & kCdsUpdateRegistry) && c.arg(1) != 0) { g_monitor.registry_width = width; g_monitor.registry_height = height; g_monitor.registry_bpp = bpp; }
   return uint32_t(kDispChangeSuccessful);
@@ -231,7 +294,8 @@ uint64_t svc_query_display_config(Call& c) {
   if (((flags & kQdcDatabase) != 0) != (c.arg(5) != 0)) return kErrorInvalidParameter;      // the topology goes with QDC_DATABASE_CURRENT and only with it
   if (paths == 0 || modes == 0) return kErrorInvalidParameter;
   if (modes < 2) return kErrorInsufficientBuffer;      // (one path, two modes; the counts are left as they were: GetDisplayConfigBufferSizes tells them)
-  const uint32_t w = gdi::screen_width(), h = gdi::screen_height();
+  const Mode now = current_mode();
+  const uint32_t w = now.width, h = now.height;
   uint8_t path[72] = {};
   put32(path, 0, kAdapterLuidLow);        // source: adapterId.LowPart (HighPart 0), id 0, modeInfoIdx 0
   put32(path, 12, 0);
@@ -296,8 +360,9 @@ uint64_t svc_display_config_get_device_info(Call& c) {
       put_text(out, 36, 64, "Generic PnP Monitor");
       put_text(out, 164, 128, "\\\\?\\DISPLAY#Default_Monitor#0&0&0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}");
       break;
-    case 3: {      // the mode the screen runs at is the preferred one: width, height and the signal of the target mode QueryDisplayConfig gives
-      const uint32_t w = gdi::screen_width(), h = gdi::screen_height();
+    case 3: {      // the monitor's native mode (the desktop's; without one, the mode the screen runs at): width, height and its signal
+      const Mode now = current_mode();
+      const uint32_t w = g_monitor.native_width ? g_monitor.native_width : now.width, h = g_monitor.native_width ? g_monitor.native_height : now.height;
       const uint64_t pixel_rate = uint64_t{w} * h * 60;
       put32(out, 20, w); put32(out, 24, h);
       put32(out, 32, uint32_t(pixel_rate)); put32(out, 36, uint32_t(pixel_rate >> 32));
@@ -395,6 +460,16 @@ bool set_monitors(ArrayView<const Rect> rects, ArrayView<const Rect> works, Arra
     g_monitor.scales[i] = scales.size() != 0 ? scales[i] : 0;
   }
   g_monitor.work_set = false;
+  // the primary monitor as the desktop shows it is the display's native mode (a mode a program set is gone: the desktop placed the monitors anew)
+  const uint32_t native_w = rects.size() ? uint32_t(rects[0].right - rects[0].left) : 0, native_h = rects.size() ? uint32_t(rects[0].bottom - rects[0].top) : 0;
+  if (native_w != g_monitor.native_width || native_h != g_monitor.native_height) {
+    g_monitor.registry_width = native_w;      // (the registry's mode is the one the display starts at: 0, none set, the screen's)
+    g_monitor.registry_height = native_h;
+  }
+  g_monitor.native_width = native_w;
+  g_monitor.native_height = native_h;
+  g_monitor.native_rect = rects.size() ? rects[0] : Rect{};
+  g_monitor.native_work = works.size() ? works[0] : Rect{};
   return true;
 }
 
@@ -403,8 +478,11 @@ bool set_monitor_work_area(const Rect& rect) {
   Rect r{rect.left < screen.left ? screen.left : rect.left, rect.top < screen.top ? screen.top : rect.top, rect.right > screen.right ? screen.right : rect.right,
          rect.bottom > screen.bottom ? screen.bottom : rect.bottom};
   if (r.left >= r.right || r.top >= r.bottom) return false;
-  if (g_monitor.count) {      // (the primary monitor's)
+  if (g_monitor.count) {      // (the primary monitor's, and at its native mode the one other modes are cut from)
     g_monitor.works[0] = r;
+    if (g_monitor.rects[0].left == g_monitor.native_rect.left && g_monitor.rects[0].top == g_monitor.native_rect.top &&
+        g_monitor.rects[0].right == g_monitor.native_rect.right && g_monitor.rects[0].bottom == g_monitor.native_rect.bottom)
+      g_monitor.native_work = r;
     return true;
   }
   g_monitor.work = r;
