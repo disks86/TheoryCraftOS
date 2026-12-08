@@ -446,8 +446,19 @@ EXPORT NTSTATUS WINAPI BCryptGetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (wide_equal(property, BCRYPT_HASH_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_length(a->id), out, capacity, result); }
   if (wide_equal(property, BCRYPT_HASH_BLOCK_LENGTH)) { if (!hash_length(a->id)) return ST_NOT_SUPPORTED; return give_dword(hash_block(a->id), out, capacity, result); }
   if (wide_equal(property, L"IsKeyedHash")) return give_dword(a->hmac || is_mac(a->id), out, capacity, result);
-  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) { if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED; return give_dword(cipher_block(a->id), out, capacity, result); }
+  /* RC4, a stream cipher, works a byte at a time: its block is 1 and its chaining mode BCRYPT_CHAIN_MODE_NA */
+  if (wide_equal(property, BCRYPT_BLOCK_LENGTH)) {
+    if (a->id == A_RC4) return give_dword(1, out, capacity, result);
+    if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
+    return give_dword(cipher_block(a->id), out, capacity, result);
+  }
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
+    if (a->id == A_RC4) {
+      WCHAR name[32];
+      xmemset(name, 0, sizeof name);
+      xmemcpy(name, BCRYPT_CHAIN_MODE_NA, sizeof BCRYPT_CHAIN_MODE_NA);
+      return give(name, sizeof name, out, capacity, result);
+    }
     if (!is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
     /* (Windows answers the buffer BCRYPT_CHAINING_MODE takes, 64 bytes, whatever the name's length) */
     WCHAR name[32];
@@ -543,6 +554,10 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
   if (!alg && !key) return ST_INVALID_HANDLE;
   Alg *a = alg ? alg : key->alg;
   if (wide_equal(property, BCRYPT_CHAINING_MODE)) {
+    if (a->id == A_RC4 && input) {      /* (the one mode a stream cipher has) */
+      if (a->pseudo) return ST_ACCESS_DENIED_;
+      return wide_equal((const WCHAR *)input, BCRYPT_CHAIN_MODE_NA) ? ST_SUCCESS : ST_NOT_SUPPORTED;
+    }
     if (!is_block_cipher(a->id) || !input) return ST_INVALID_PARAMETER;
     if (a->pseudo) return ST_ACCESS_DENIED_;
     /* Windows reads the mode's name up to its terminator, whatever size is given (callers pass 0); a name longer than any mode is not one */
@@ -583,6 +598,14 @@ EXPORT NTSTATUS WINAPI BCryptSetProperty(BCRYPT_HANDLE handle, LPCWSTR property,
     const DWORD bits = *(const DWORD *)input;
     if (bits < 1 || bits > 1024) return ST_INVALID_PARAMETER;
     if (key) key->effective_bits = bits; else a->effective_bits = bits;
+    return ST_SUCCESS;
+  }
+  if (wide_equal(property, BCRYPT_INITIALIZATION_VECTOR)) {
+    /* a key's chaining value, which the next call without an IV starts from; setting it again restarts the chain (a block cipher's key only, of
+     * exactly one block) */
+    if (!key || key->kind != KEY_SYMMETRIC || !is_block_cipher(a->id)) return ST_NOT_SUPPORTED;
+    if (!input || size != cipher_block(a->id)) return ST_INVALID_PARAMETER;
+    xmemcpy(key->vector, input, size);
     return ST_SUCCESS;
   }
   if (wide_equal(property, L"MessageBlockLength")) {
@@ -2183,8 +2206,8 @@ static NTSTATUS crypt(Key *k, PUCHAR in, ULONG size, VOID *info, PUCHAR iv, ULON
   /* ECB takes no IV: Windows still does the work with one given (and writes the output), then answers STATUS_INVALID_PARAMETER */
   const BOOL ecb_iv = mode == M_ECB && iv != 0;
   if (ecb_iv) iv = 0;
-  if (mode == M_CFB && pad) return ST_INVALID_PARAMETER;
-  BOOL whole = mode != M_CFB;
+  /* CFB takes any length, but with BCRYPT_BLOCK_PADDING it is padded to whole blocks as the other modes are (Windows does so) */
+  BOOL whole = mode != M_CFB || pad;
   ULONG padded = size;
   if (encrypt) {
     if (pad) padded = (size / bs + 1) * bs;
@@ -2583,7 +2606,9 @@ EXPORT NTSTATUS WINAPI BCryptDeriveKey(BCRYPT_SECRET_HANDLE h, LPCWSTR kdf, BCry
     DWORD hl = hash_length(id);
     *result = hl;
     if (!out) return ST_SUCCESS;
-    if (capacity < hl) return ST_BUFFER_TOO_SMALL;
+    /* a smaller buffer takes the digest's first bytes (Windows truncates, and reports the length written) */
+    const DWORD give_n = capacity < hl ? capacity : hl;
+    BYTE digest[64];
     ULONG pre_n = buffers_total(params, KDF_SECRET_PREPEND), app_n = buffers_total(params, KDF_SECRET_APPEND);
     if (pre_n == ~0u || app_n == ~0u) return ST_INVALID_PARAMETER;
     BYTE *m = alloc(pre_n + sec->size + app_n + 1);
@@ -2592,10 +2617,15 @@ EXPORT NTSTATUS WINAPI BCryptDeriveKey(BCRYPT_SECRET_HANDLE h, LPCWSTR kdf, BCry
     xmemcpy(at, sec->bytes, sec->size);
     copy_buffers(params, KDF_SECRET_APPEND, at + sec->size);
     NTSTATUS s;
-    if (!is_hmac) s = hash_buffer(id, 0, 0, FALSE, m, pre_n + sec->size + app_n, out, 0);
-    else if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) s = hash_buffer(id, sec->bytes, sec->size, TRUE, m, pre_n + sec->size + app_n, out, 0);
-    else s = hash_buffer(id, buffer_bytes(hk), buffer_size(hk), TRUE, m, pre_n + sec->size + app_n, out, 0);
+    if (!is_hmac) s = hash_buffer(id, 0, 0, FALSE, m, pre_n + sec->size + app_n, digest, 0);
+    else if (flags & KDF_USE_SECRET_AS_HMAC_KEY_FLAG) s = hash_buffer(id, sec->bytes, sec->size, TRUE, m, pre_n + sec->size + app_n, digest, 0);
+    else s = hash_buffer(id, buffer_bytes(hk), buffer_size(hk), TRUE, m, pre_n + sec->size + app_n, digest, 0);
     wipe_and_release(m, pre_n + sec->size + app_n + 1);
+    if (s >= 0) {
+      xmemcpy(out, digest, give_n);
+      *result = give_n;
+    }
+    xmemset(digest, 0, sizeof digest);
     return s;
   }
   if (flags) return ST_INVALID_PARAMETER;      /* (the flag belongs to BCRYPT_KDF_HMAC) */
@@ -2778,13 +2808,6 @@ EXPORT NTSTATUS WINAPI BCryptKeyDerivation(BCRYPT_KEY_HANDLE h, BCryptBufferDesc
 
 EXPORT VOID WINAPI BCryptFreeBuffer(PVOID buffer) { release(buffer); }
 
-EXPORT NTSTATUS WINAPI BCryptGetFipsAlgorithmMode(BOOLEAN *enabled) {
-  if (!enabled) return ST_INVALID_PARAMETER;
-  *enabled = FALSE;
-  return ST_SUCCESS;
-}
-
-
 /* BCryptEnumAlgorithms: the operations are the CRYPT_*_OPERATION flags (cipher 1, hash 2, asymmetric encryption 4, secret agreement 8, signature 16, rng 32, key derivation 64). */
 EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRYPT_ALGORITHM_IDENTIFIER **list, ULONG flags) {
   static const struct { const WCHAR *name; ULONG cls, ops; } table[] = {
@@ -2792,7 +2815,7 @@ EXPORT NTSTATUS WINAPI BCryptEnumAlgorithms(ULONG operations, ULONG *count, BCRY
       {L"AES-CMAC", 2, 2}, {L"AES-GMAC", 2, 2}, {L"RSA", 3, 4 | 16}, {L"ECDH_P256", 4, 8}, {L"ECDH_P384", 4, 8}, {L"ECDH_P521", 4, 8}, {L"ECDH", 4, 8},
       {L"DH", 4, 8}, {L"DSA", 3, 16}, {L"ECDSA_P256", 3, 16}, {L"ECDSA_P384", 3, 16}, {L"ECDSA_P521", 3, 16}, {L"ECDSA", 3, 16}, {L"RNG", 6, 32}, {L"PBKDF2", 5, 64}, {L"HKDF", 5, 64},
       {L"CAPI_KDF", 5, 64}, {L"SP800_108_CTR_HMAC", 5, 64}, {L"SP800_56A_CONCAT", 5, 64}, {L"TLS1_1_KDF", 5, 64}, {L"TLS1_2_KDF", 5, 64}};
-  if (!count || !list || flags) return ST_INVALID_PARAMETER;
+  if (!count || !list || flags || (operations & ~(ULONG)0x7f)) return ST_INVALID_PARAMETER;      /* (the seven BCRYPT_*_OPERATION bits) */
   ULONG n = 0, chars = 0;
   for (ULONG i = 0; i < sizeof table / sizeof table[0]; ++i) if (!operations || (table[i].ops & operations)) { ++n; chars += wide_size(table[i].name); }
   BYTE *block = alloc(n * sizeof(BCRYPT_ALGORITHM_IDENTIFIER) + chars + 1);
