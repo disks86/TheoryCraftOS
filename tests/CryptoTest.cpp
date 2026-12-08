@@ -288,6 +288,44 @@ int main() {
     des.decrypt_block(out, back);
     CHECK(memcmp(back, pt.data(), 8) == 0);
   }
+  // Triple DES: NIST SP 800-67's example, the two-key form, and the identities that tie it to single DES (one key, and three equal keys,
+  // are DES); then many blocks round trip.
+  {
+    TripleDes tdes;
+    uint8_t out[8], back[8], single[8];
+    const std::vector<uint8_t> key = unhex("0123456789abcdef23456789abcdef01456789abcdef0123"), pt = unhex("54686520717566636b2062726f776e20666f78206a756d70");
+    CHECK(tdes.set_key(view(key)));
+    const char* want[3] = {"a826fd8ce53b855f", "cce21c8112256fe6", "68d5c05dd9b6b900"};
+    for (int b = 0; b < 3; ++b) {
+      tdes.encrypt_block(pt.data() + 8 * b, out);
+      CHECK(hex(out, 8) == want[b]);
+      tdes.decrypt_block(out, back);
+      CHECK(memcmp(back, pt.data() + 8 * b, 8) == 0);
+    }
+    CHECK(tdes.set_key(ConstByteView(key.data(), 16)));
+    tdes.encrypt_block(pt.data(), out);
+    CHECK(hex(out, 8) == "c44862f70cf2fbdc");      // (OpenSSL's des-ede)
+    CHECK(!tdes.set_key(ConstByteView(key.data(), 12)) && !tdes.set_key(ConstByteView(key.data(), 0)));
+    Des des;
+    des.set_key(key.data());
+    std::vector<uint8_t> same(24);
+    for (int i = 0; i < 24; ++i) same[i] = key[i % 8];
+    uint8_t block[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    for (int round = 0; round < 1000; ++round) {
+      des.encrypt_block(block, single);
+      CHECK(tdes.set_key(ConstByteView(key.data(), 8)));
+      tdes.encrypt_block(block, out);
+      CHECK(memcmp(out, single, 8) == 0);
+      CHECK(tdes.set_key(view(same)));
+      tdes.encrypt_block(block, out);
+      CHECK(memcmp(out, single, 8) == 0);
+      CHECK(tdes.set_key(view(key)));
+      tdes.encrypt_block(block, out);
+      tdes.decrypt_block(out, back);
+      CHECK(memcmp(back, block, 8) == 0);
+      for (int i = 0; i < 8; ++i) block[i] = out[i];
+    }
+  }
   // OpenSSL's answers, with the message fed whole and in odd pieces.
   for (const HashVector& v : kHashVectors) {
     const std::vector<uint8_t> m = unhex(v.message);

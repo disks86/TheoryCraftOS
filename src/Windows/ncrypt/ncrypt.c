@@ -22,11 +22,12 @@
  *   ECDSA_P256/P384, ECDH_P256/P384: signatures, secret agreement (NCryptSecretAgreement, NCryptDeriveKey)
  *   AES          128/192/256 bits (default 256): NCryptEncrypt / NCryptDecrypt in the key's chaining mode (CBC by default, ECB, CFB), with no padding
  *                and a zero IV unless an NCRYPT_CIPHER_PADDING_INFO (NCRYPT_PAD_CIPHER_FLAG) brings an IV and block padding
+ *   DES (64 bits), 3DES (192: three keys), 3DES_112 (128: two keys): the same as AES with 8-byte blocks; generated keys have odd parity
  * The cryptography is bcrypt.dll's (and, under it, the kernel's). A key with a name is persisted: a file per key in %APPDATA%\Microsoft\Crypto\Keys
  * (%ALLUSERSPROFILE%\Microsoft\Crypto\Keys for NCRYPT_MACHINE_KEY_FLAG) named after the MD5 of the lower-case name, holding the key's properties
  * and its private blob protected with DPAPI (the machine's key for machine keys), as Windows keeps them. Export follows the export policy
  * (NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG for private blobs) and every operation the key usage property.
- * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA, DH, 3DES / DES / RC2 keys and P-521 curves (bcrypt.dll
+ * Not here (they answer NTE_NOT_SUPPORTED, as Windows does for a provider without them): DSA, DH, DESX / RC2 keys and P-521 curves (bcrypt.dll
  * has no such keys), PKCS #8 and wrapped (export / import key) blobs, per-key security descriptors (there are no access checks), key attestation
  * claims (TPM keys only) and CAPI handle translation. Other providers (smart cards, the TPM's Platform Crypto Provider) are not installed:
  * NTE_PROV_DLL_NOT_FOUND. The protection descriptor, stream and Ssl* exports stay stubs (src/Windows/stubs/ncrypt.inc); the BCrypt* exports are
@@ -130,7 +131,7 @@ static SECURITY_STATUS from_nt(NTSTATUS s) {
 
 /* ------------------------------------------------------------------------------------------------------------------------- algorithms */
 
-enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_COUNT };
+enum { ALG_RSA = 1, ALG_ECDSA_P256, ALG_ECDSA_P384, ALG_ECDH_P256, ALG_ECDH_P384, ALG_AES, ALG_DES, ALG_3DES, ALG_3DES_112, ALG_COUNT };
 
 static const struct Algorithm {
   const WCHAR *name, *group;
@@ -144,6 +145,9 @@ static const struct Algorithm {
     {L"ECDH_P256", L"ECDH", NCRYPT_SECRET_AGREEMENT_INTERFACE, NCRYPT_SECRET_AGREEMENT_OPERATION, {256, 256, 0, 256}},
     {L"ECDH_P384", L"ECDH", NCRYPT_SECRET_AGREEMENT_INTERFACE, NCRYPT_SECRET_AGREEMENT_OPERATION, {384, 384, 0, 384}},
     {L"AES", L"AES", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {128, 256, 64, 256}},
+    {L"DES", L"DES", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {64, 64, 0, 64}},
+    {L"3DES", L"3DES", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {192, 192, 0, 192}},
+    {L"3DES_112", L"3DES_112", NCRYPT_CIPHER_INTERFACE, NCRYPT_CIPHER_OPERATION, {128, 128, 0, 128}},
 };
 
 static int algorithm_by_name(const WCHAR *name) {
@@ -151,6 +155,9 @@ static int algorithm_by_name(const WCHAR *name) {
   return 0;
 }
 static BOOL is_ec(int alg) { return alg >= ALG_ECDSA_P256 && alg <= ALG_ECDH_P384; }
+/* The block ciphers (AES and the DES family): key data blobs, chaining modes, an IV. */
+static BOOL is_cipher(int alg) { return alg >= ALG_AES && alg <= ALG_3DES_112; }
+static DWORD cipher_block(int alg) { return alg == ALG_AES ? 16 : 8; }
 
 /* bcrypt.dll's algorithm handles, opened once. */
 static BCRYPT_ALG_HANDLE alg_handles[ALG_COUNT];
@@ -277,7 +284,7 @@ static const WCHAR *private_blob_type(int alg) { return alg == ALG_RSA ? BCRYPT_
 
 static const WCHAR *const chaining_modes[3] = {BCRYPT_CHAIN_MODE_CBC, BCRYPT_CHAIN_MODE_ECB, BCRYPT_CHAIN_MODE_CFB};
 
-/* The key's length from what bcrypt holds: the modulus' bits for RSA (whatever the blob's BitLength says), the key data's for AES. */
+/* The key's length from what bcrypt holds: the modulus' bits for RSA (whatever the blob's BitLength says), the key data's for the ciphers. */
 static DWORD measured_length(Key *k) {
   if (k->alg == ALG_RSA) {
     DWORD size = 0;
@@ -298,7 +305,7 @@ static DWORD measured_length(Key *k) {
     release(blob);
     return bits;
   }
-  if (k->alg == ALG_AES) {
+  if (is_cipher(k->alg)) {
     DWORD bits = 0, size = 0;
     if (BCryptGetProperty(k->handle, BCRYPT_KEY_LENGTH, (PUCHAR)&bits, sizeof bits, &size, 0) >= 0) return bits;
   }
@@ -309,7 +316,7 @@ static DWORD measured_length(Key *k) {
 static SECURITY_STATUS key_take(Key *k, BCRYPT_KEY_HANDLE handle) {
   k->handle = handle;
   k->finalized = TRUE;
-  if (k->alg == ALG_AES) {
+  if (is_cipher(k->alg)) {
     const WCHAR *mode = chaining_modes[k->chaining];
     NTSTATUS s = BCryptSetProperty(handle, BCRYPT_CHAINING_MODE, (PUCHAR)mode, (ULONG)((wlen(mode) + 1) * sizeof(WCHAR)), 0);
     if (s < 0) return from_nt(s);
@@ -323,7 +330,7 @@ static SECURITY_STATUS import_private(Key *k, const BYTE *blob, DWORD size) {
   BCRYPT_ALG_HANDLE alg = bcrypt_alg(k->alg);
   if (!alg) return E_UNSUPPORTED;
   BCRYPT_KEY_HANDLE h;
-  NTSTATUS s = k->alg == ALG_AES ? BCryptImportKey(alg, NULL, BCRYPT_KEY_DATA_BLOB, &h, NULL, 0, (PUCHAR)blob, size, 0)
+  NTSTATUS s = is_cipher(k->alg) ? BCryptImportKey(alg, NULL, BCRYPT_KEY_DATA_BLOB, &h, NULL, 0, (PUCHAR)blob, size, 0)
                                  : BCryptImportKeyPair(alg, NULL, private_blob_type(k->alg), &h, (PUCHAR)blob, size, 0);
   if (s < 0) return from_nt(s);
   SECURITY_STATUS r = key_take(k, h);
@@ -793,6 +800,14 @@ EXPORT SECURITY_STATUS WINAPI NCryptFinalizeKey(NCRYPT_KEY_HANDLE key, DWORD fla
   } else {
     BYTE secret[32];
     s = BCryptGenRandom(NULL, secret, k->length / 8, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (s >= 0 && k->alg != ALG_AES) {
+      /* DES keys get odd parity in each byte's low bit, as CryptoAPI's providers make them (the cipher ignores those bits) */
+      for (DWORD i = 0; i < k->length / 8; ++i) {
+        BYTE b = (BYTE)(secret[i] & 0xFE), ones = 0;
+        for (BYTE v = b; v; v &= (BYTE)(v - 1)) ++ones;
+        secret[i] = (BYTE)(b | ((ones & 1) ^ 1));
+      }
+    }
     if (s >= 0) s = BCryptGenerateSymmetricKey(alg, &h, NULL, 0, secret, k->length / 8, 0);
     wipe(secret, sizeof secret);
   }
@@ -862,15 +877,20 @@ EXPORT SECURITY_STATUS WINAPI NCryptImportKey(NCRYPT_PROV_HANDLE provider, NCRYP
     const WCHAR *alg_name = (const WCHAR *)(data + sizeof *hd);
     if (alg_name[hd->cbAlgName / 2 - 1]) return (SECURITY_STATUS)NTE_BAD_DATA;
     alg = algorithm_by_name(alg_name);
-    if (alg != ALG_AES) return E_UNSUPPORTED;
+    if (!is_cipher(alg)) return E_UNSUPPORTED;
     symmetric = TRUE;
-    /* bcrypt takes it as a BCRYPT_KEY_DATA_BLOB */
-    material_size = sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + hd->cbKeyData;
+    /* The key data is a BCRYPT_KEY_DATA_BLOB (header and key), as Windows writes it; the bare key bytes are taken too. bcrypt takes the former. */
+    const BYTE *key_data = data + sizeof *hd + hd->cbAlgName;
+    const BCRYPT_KEY_DATA_BLOB_HEADER *inner = (const BCRYPT_KEY_DATA_BLOB_HEADER *)key_data;
+    const BOOL has_header = hd->cbKeyData >= sizeof *inner && inner->dwMagic == BCRYPT_KEY_DATA_BLOB_MAGIC &&
+                            inner->dwVersion == BCRYPT_KEY_DATA_BLOB_VERSION1 && inner->cbKeyData == hd->cbKeyData - sizeof *inner;
+    const DWORD key_bytes = has_header ? inner->cbKeyData : hd->cbKeyData;
+    material_size = sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + key_bytes;
     BYTE *blob = alloc(material_size);
     if (!blob) return E_MEMORY;
-    BCRYPT_KEY_DATA_BLOB_HEADER kd = {BCRYPT_KEY_DATA_BLOB_MAGIC, BCRYPT_KEY_DATA_BLOB_VERSION1, hd->cbKeyData};
+    BCRYPT_KEY_DATA_BLOB_HEADER kd = {BCRYPT_KEY_DATA_BLOB_MAGIC, BCRYPT_KEY_DATA_BLOB_VERSION1, key_bytes};
     copy(blob, &kd, sizeof kd);
-    copy(blob + sizeof kd, data + sizeof *hd + hd->cbAlgName, hd->cbKeyData);
+    copy(blob + sizeof kd, key_data + (has_header ? sizeof *inner : 0), key_bytes);
     material = blob;
   } else if (wequal(blob_type, LEGACY_RSAPRIVATE_BLOB) || wequal(blob_type, LEGACY_RSAPUBLIC_BLOB)) {
     alg = ALG_RSA;
@@ -924,7 +944,7 @@ EXPORT SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE key, NCRYPT_KEY_
   if (export_key) return key_of(export_key) ? E_UNSUPPORTED : E_HANDLE_;      /* (wrapped blobs) */
   if (!k->finalized) return E_KEY_STATE;
   const BOOL plaintext = (k->export_policy & NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG) != 0;
-  if (k->alg == ALG_AES) {
+  if (is_cipher(k->alg)) {
     const BOOL cipher_blob = wequal(blob_type, NCRYPT_CIPHER_KEY_BLOB);
     if (!cipher_blob && !wequal(blob_type, BCRYPT_KEY_DATA_BLOB)) return E_UNSUPPORTED;
     if (!plaintext) return E_UNSUPPORTED;      /* (the export policy) */
@@ -933,16 +953,18 @@ EXPORT SECURITY_STATUS WINAPI NCryptExportKey(NCRYPT_KEY_HANDLE key, NCRYPT_KEY_
     SECURITY_STATUS r = export_private(k, &blob, &blob_size);
     if (r != ST_OK) return r;
     if (!cipher_blob) { r = give(blob, blob_size, output, capacity, result); wipe_and_release(blob, blob_size); return r; }
-    const DWORD key_bytes = blob_size - sizeof(BCRYPT_KEY_DATA_BLOB_HEADER), name_size = sizeof L"AES";
-    const DWORD need = sizeof(NCRYPT_KEY_BLOB_HEADER) + name_size + key_bytes;
+    /* the header, the algorithm's name, then the key as a BCRYPT_KEY_DATA_BLOB */
+    const WCHAR *alg_name = algorithms[k->alg].name;
+    const DWORD name_size = (DWORD)((wlen(alg_name) + 1) * sizeof(WCHAR));
+    const DWORD need = sizeof(NCRYPT_KEY_BLOB_HEADER) + name_size + blob_size;
     *result = need;
     if (output) {
       if (capacity < need) r = E_SMALL;
       else {
-        NCRYPT_KEY_BLOB_HEADER hd = {sizeof hd, NCRYPT_CIPHER_KEY_BLOB_MAGIC, name_size, key_bytes};
+        NCRYPT_KEY_BLOB_HEADER hd = {sizeof hd, NCRYPT_CIPHER_KEY_BLOB_MAGIC, name_size, blob_size};
         copy(output, &hd, sizeof hd);
-        copy(output + sizeof hd, L"AES", name_size);
-        copy(output + sizeof hd + name_size, blob + sizeof(BCRYPT_KEY_DATA_BLOB_HEADER), key_bytes);
+        copy(output + sizeof hd, alg_name, name_size);
+        copy(output + sizeof hd + name_size, blob, blob_size);
       }
     }
     wipe_and_release(blob, blob_size);
@@ -988,13 +1010,13 @@ static SECURITY_STATUS key_property(Key *k, LPCWSTR property, PBYTE out, DWORD c
   if (wequal(property, NCRYPT_ALGORITHM_PROPERTY)) return give_text(a->name, out, capacity, result);
   if (wequal(property, NCRYPT_ALGORITHM_GROUP_PROPERTY)) return give_text(a->group, out, capacity, result);
   if (wequal(property, NCRYPT_LENGTH_PROPERTY) || wequal(property, BCRYPT_PUBLIC_KEY_LENGTH)) {
-    if (k->alg == ALG_AES && wequal(property, BCRYPT_PUBLIC_KEY_LENGTH)) return E_UNSUPPORTED;
+    if (is_cipher(k->alg) && wequal(property, BCRYPT_PUBLIC_KEY_LENGTH)) return E_UNSUPPORTED;
     return give_dword(k->length, out, capacity, result);
   }
   if (wequal(property, NCRYPT_LENGTHS_PROPERTY)) return give(&a->lengths, sizeof a->lengths, out, capacity, result);
   if (wequal(property, NCRYPT_BLOCK_LENGTH_PROPERTY)) {
     if (k->alg == ALG_RSA) return give_dword((k->length + 7) / 8, out, capacity, result);
-    if (k->alg == ALG_AES) return give_dword(16, out, capacity, result);
+    if (is_cipher(k->alg)) return give_dword(cipher_block(k->alg), out, capacity, result);
     return E_UNSUPPORTED;
   }
   if (wequal(property, BCRYPT_SIGNATURE_LENGTH)) {
@@ -1002,7 +1024,7 @@ static SECURITY_STATUS key_property(Key *k, LPCWSTR property, PBYTE out, DWORD c
     if (k->alg == ALG_ECDSA_P256 || k->alg == ALG_ECDSA_P384) return give_dword(k->length / 4, out, capacity, result);
     return E_UNSUPPORTED;
   }
-  if (wequal(property, NCRYPT_CHAINING_MODE_PROPERTY)) return k->alg == ALG_AES ? give_text(chaining_modes[k->chaining], out, capacity, result) : E_UNSUPPORTED;
+  if (wequal(property, NCRYPT_CHAINING_MODE_PROPERTY)) return is_cipher(k->alg) ? give_text(chaining_modes[k->chaining], out, capacity, result) : E_UNSUPPORTED;
   if (wequal(property, BCRYPT_AUTH_TAG_LENGTH)) {
     if (k->alg != ALG_AES) return E_UNSUPPORTED;
     BCRYPT_AUTH_TAG_LENGTHS_STRUCT tags = {12, 16, 1};
@@ -1122,7 +1144,7 @@ EXPORT SECURITY_STATUS WINAPI NCryptSetProperty(NCRYPT_HANDLE object, LPCWSTR pr
     k->key_usage = v;
     persisted_change = TRUE;
   } else if (wequal(property, NCRYPT_CHAINING_MODE_PROPERTY)) {
-    if (k->alg != ALG_AES) return E_UNSUPPORTED;
+    if (!is_cipher(k->alg)) return E_UNSUPPORTED;
     if (!input || size < 2 || size % 2 || ((const WCHAR *)input)[size / 2 - 1]) return E_PARAM;
     DWORD mode = 3;
     for (DWORD i = 0; i < 3; ++i) if (wequal((const WCHAR *)input, chaining_modes[i])) mode = i;
@@ -1200,11 +1222,12 @@ static SECURITY_STATUS crypt(NCRYPT_KEY_HANDLE key, PBYTE input, DWORD size, VOI
     if (flags & NCRYPT_PAD_CIPHER_FLAG) return E_PARAM;
     s = encrypt ? BCryptEncrypt(k->handle, input, size, padding, NULL, 0, output, capacity, &made, flags)
                 : BCryptDecrypt(k->handle, input, size, padding, NULL, 0, output, capacity, &made, flags);
-  } else if (k->alg == ALG_AES) {
+  } else if (is_cipher(k->alg)) {
     /* the IV and padding come from an NCRYPT_CIPHER_PADDING_INFO; without one, no padding and a zero IV */
     BYTE zero_iv[16] = {0};
+    const ULONG block = cipher_block(k->alg);
     PBYTE iv = k->chaining == 1 ? NULL : zero_iv;
-    ULONG iv_size = k->chaining == 1 ? 0 : 16, bcrypt_flags = 0;
+    ULONG iv_size = k->chaining == 1 ? 0 : block, bcrypt_flags = 0;
     if (flags & ~(DWORD)NCRYPT_PAD_CIPHER_FLAG) return E_PARAM;
     if (flags & NCRYPT_PAD_CIPHER_FLAG) {
       const NCRYPT_CIPHER_PADDING_INFO *info = padding;
@@ -1212,7 +1235,7 @@ static SECURITY_STATUS crypt(NCRYPT_KEY_HANDLE key, PBYTE input, DWORD size, VOI
       if (info->dwFlags & NCRYPT_CIPHER_BLOCK_PADDING_FLAG) bcrypt_flags = BCRYPT_BLOCK_PADDING;
       if (k->chaining != 1) {
         if (info->pbIV) {
-          if (info->cbIV != 16) return E_PARAM;
+          if (info->cbIV != block) return E_PARAM;
           iv = info->pbIV;      /* (updated with the chain, as bcrypt does) */
         }
       } else if (info->pbIV || info->cbIV) {

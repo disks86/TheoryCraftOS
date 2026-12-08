@@ -216,6 +216,99 @@ static void aes_vector(NCRYPT_PROV_HANDLE provider) {
   NCryptFreeObject(key);
 }
 
+/* The DES family: NIST SP 800-67's triple DES example through an imported key in ECB, a generated two-key key (odd parity, padding, the
+ * IV), and bcrypt.dll's own handles (BCRYPT_3DES_CBC_ALG_HANDLE, BCRYPT_DES_ECB_ALG_HANDLE) against OpenSSL's answers. */
+static const BYTE kTdesKey[24] = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01,
+                                  0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23};
+static const BYTE kTdesPlain[24] = "The qufck brown fox jump";
+static const BYTE kTdesIv[8] = {0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87};
+static int hex_is(const BYTE *data, DWORD size, const char *hex) {
+  char text[200];
+  to_hex(data, size, text);
+  return strcmp(text, hex) == 0;
+}
+static void des_family(NCRYPT_PROV_HANDLE provider) {
+  BYTE blob[sizeof(NCRYPT_KEY_BLOB_HEADER) + sizeof L"3DES" + sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + 24];
+  NCRYPT_KEY_BLOB_HEADER *header = (NCRYPT_KEY_BLOB_HEADER *)blob;
+  header->cbSize = sizeof *header;
+  header->dwMagic = NCRYPT_CIPHER_KEY_BLOB_MAGIC;
+  header->cbAlgName = sizeof L"3DES";
+  header->cbKeyData = sizeof(BCRYPT_KEY_DATA_BLOB_HEADER) + 24;
+  memcpy(blob + sizeof *header, L"3DES", sizeof L"3DES");
+  BCRYPT_KEY_DATA_BLOB_HEADER data = {BCRYPT_KEY_DATA_BLOB_MAGIC, BCRYPT_KEY_DATA_BLOB_VERSION1, 24};
+  memcpy(blob + sizeof *header + sizeof L"3DES", &data, sizeof data);
+  memcpy(blob + sizeof *header + sizeof L"3DES" + sizeof data, kTdesKey, 24);
+  NCRYPT_KEY_HANDLE key = 0;
+  check_status(NCryptImportKey(provider, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, &key, blob, sizeof blob, 0), ERROR_SUCCESS, "NCryptImportKey of a 3DES CipherKeyBlob");
+  DWORD value = 0, size = 0;
+  check(NCryptGetProperty(key, NCRYPT_BLOCK_LENGTH_PROPERTY, (BYTE *)&value, sizeof value, &size, 0) == ERROR_SUCCESS && value == 8, "3DES: 8-byte blocks");
+  check(NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&value, sizeof value, &size, 0) == ERROR_SUCCESS && value == 192, "and 192 bits");
+  check_status(NCryptSetProperty(key, NCRYPT_CHAINING_MODE_PROPERTY, (BYTE *)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0), ERROR_SUCCESS, "ECB");
+  BYTE out[48], back[48];
+  check_status(NCryptEncrypt(key, (BYTE *)kTdesPlain, 24, NULL, out, sizeof out, &size, 0), ERROR_SUCCESS, "NCryptEncrypt, 3DES ECB");
+  check(size == 24 && hex_is(out, 24, "a826fd8ce53b855fcce21c8112256fe668d5c05dd9b6b900"), "gives SP 800-67's ciphertext");
+  check(NCryptDecrypt(key, out, 24, NULL, back, sizeof back, &size, 0) == ERROR_SUCCESS && size == 24 && memcmp(back, kTdesPlain, 24) == 0, "and decrypts it");
+  BYTE exported[100];
+  NCryptFreeObject(key);
+
+  key = 0;
+  check_status(NCryptCreatePersistedKey(provider, &key, L"3DES_112", NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: 3DES_112");
+  DWORD policy = NCRYPT_ALLOW_EXPORT_FLAG | NCRYPT_ALLOW_PLAINTEXT_EXPORT_FLAG;
+  NCryptSetProperty(key, NCRYPT_EXPORT_POLICY_PROPERTY, (BYTE *)&policy, sizeof policy, 0);
+  check_status(NCryptFinalizeKey(key, 0), ERROR_SUCCESS, "NCryptFinalizeKey generates it");
+  check(NCryptGetProperty(key, NCRYPT_LENGTH_PROPERTY, (BYTE *)&value, sizeof value, &size, 0) == ERROR_SUCCESS && value == 128, "of 128 bits");
+  size = 0;
+  check(NCryptExportKey(key, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, exported, sizeof exported, &size, 0) == ERROR_SUCCESS, "NCryptExportKey of it");
+  const NCRYPT_KEY_BLOB_HEADER *eh = (const NCRYPT_KEY_BLOB_HEADER *)exported;
+  const DWORD at = sizeof *eh + sizeof L"3DES_112";
+  const BCRYPT_KEY_DATA_BLOB_HEADER *kd = (const BCRYPT_KEY_DATA_BLOB_HEADER *)(exported + at);
+  int parity = size == at + sizeof *kd + 16 && eh->cbAlgName == sizeof L"3DES_112" && eh->cbKeyData == sizeof *kd + 16 &&
+               memcmp(exported + sizeof *eh, L"3DES_112", sizeof L"3DES_112") == 0 && kd->dwMagic == BCRYPT_KEY_DATA_BLOB_MAGIC && kd->cbKeyData == 16;
+  for (DWORD i = 0; parity && i < 16; ++i) parity = __builtin_popcount(exported[at + sizeof *kd + i]) & 1;
+  check(parity, "a CipherKeyBlob named 3DES_112 holding a 16-byte key data blob, each byte of odd parity");
+  NCRYPT_KEY_HANDLE again = 0;
+  check(NCryptImportKey(provider, 0, NCRYPT_CIPHER_KEY_BLOB, NULL, &again, exported, size, 0) == ERROR_SUCCESS, "which imports again");
+  NCryptFreeObject(again);
+  BYTE iv[8];
+  memcpy(iv, kTdesIv, 8);
+  NCRYPT_CIPHER_PADDING_INFO info = {sizeof info, NCRYPT_CIPHER_BLOCK_PADDING_FLAG, iv, 8, NULL, 0};
+  check_status(NCryptEncrypt(key, (BYTE *)kTdesPlain, 21, &info, out, sizeof out, &size, NCRYPT_PAD_CIPHER_FLAG), ERROR_SUCCESS, "NCryptEncrypt of 21 bytes, padded");
+  const DWORD csize = size;
+  memcpy(iv, kTdesIv, 8);
+  check(csize == 24 && NCryptDecrypt(key, out, csize, &info, back, sizeof back, &size, NCRYPT_PAD_CIPHER_FLAG) == ERROR_SUCCESS && size == 21 &&
+        memcmp(back, kTdesPlain, 21) == 0, "24 bytes, which decrypt to the 21");
+  info.cbIV = 16;
+  check_status(NCryptEncrypt(key, (BYTE *)kTdesPlain, 21, &info, out, sizeof out, &size, NCRYPT_PAD_CIPHER_FLAG), NTE_INVALID_PARAMETER, "a 16-byte IV is not DES's");
+  NCryptFreeObject(key);
+
+  /* bcrypt.dll's handles */
+  BCRYPT_KEY_HANDLE bkey = NULL;
+  ULONG bsize = 0;
+  BYTE ivb[8];
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptGenerateSymmetricKey(BCRYPT_3DES_CBC_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 24, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, ivb, 8, out, sizeof out, &bsize, 0) == 0 && bsize == 24 &&
+        hex_is(out, 24, "ad7ff467a5ff0161ac76c53ab6e7df516eb0807b06690f67") && hex_is(ivb, 8, "6eb0807b06690f67"),
+        "BCRYPT_3DES_CBC_ALG_HANDLE: OpenSSL's des-ede3-cbc, the IV left at the last block");
+  BCryptDestroyKey(bkey);
+  check(BCryptGenerateSymmetricKey(BCRYPT_3DES_112_ECB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, NULL, 0, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "c44862f70cf2fbdc9077d0909fa91b884cabd61fc58e0cbb"), "BCRYPT_3DES_112_ECB_ALG_HANDLE: des-ede-ecb");
+  BCryptDestroyKey(bkey);
+  check(BCryptGenerateSymmetricKey(BCRYPT_DES_ECB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 8, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, NULL, 0, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "a28e91724c4bba31167e47ec24f71d632c1a917234425365"), "BCRYPT_DES_ECB_ALG_HANDLE: des-ecb");
+  BCryptDestroyKey(bkey);
+  memcpy(ivb, kTdesIv, 8);
+  check(BCryptGenerateSymmetricKey(BCRYPT_DES_CFB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 8, 0) == 0 &&
+        BCryptEncrypt(bkey, (BYTE *)kTdesPlain, 24, NULL, ivb, 8, out, sizeof out, &bsize, 0) == 0 &&
+        hex_is(out, 24, "08e0d51f1445c0f061ffbbaf1974705907bee89369c26df3"), "BCRYPT_DES_CFB_ALG_HANDLE: CFB-8 by default, des-cfb8");
+  check(BCryptGenerateSymmetricKey(BCRYPT_DES_ECB_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == STATUS_INVALID_PARAMETER &&
+        BCryptGenerateSymmetricKey(BCRYPT_3DES_CBC_ALG_HANDLE, &bkey, NULL, 0, (BYTE *)kTdesKey, 16, 0) == STATUS_INVALID_PARAMETER,
+        "a DES key is 8 bytes and a 3DES key 24");
+  BCryptDestroyKey(bkey);
+}
+
 static void rsa(NCRYPT_PROV_HANDLE provider) {
   NCRYPT_KEY_HANDLE key = 0;
   check_status(NCryptCreatePersistedKey(provider, &key, NCRYPT_RSA_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS, "NCryptCreatePersistedKey: an ephemeral RSA key");
@@ -335,8 +428,13 @@ static void enumerations(NCRYPT_PROV_HANDLE provider) {
   int aes = 0;
   for (DWORD i = 0; i < count; ++i) aes |= wcscmp(algorithms[i].pszName, L"AES") == 0;
   check(aes, "AES among them");
+  int des = 0;
+  for (DWORD i = 0; i < count; ++i) des += wcscmp(algorithms[i].pszName, L"DES") == 0 || wcscmp(algorithms[i].pszName, L"3DES") == 0 ||
+                                           wcscmp(algorithms[i].pszName, L"3DES_112") == 0;
+  check(des == 3, "and DES, 3DES and 3DES_112");
   if (algorithms) NCryptFreeBuffer(algorithms);
   check_status(NCryptIsAlgSupported(provider, BCRYPT_RSA_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(RSA)");
+  check_status(NCryptIsAlgSupported(provider, BCRYPT_3DES_ALGORITHM, 0), ERROR_SUCCESS, "NCryptIsAlgSupported(3DES)");
   check_status(NCryptIsAlgSupported(provider, L"NoSuchAlgorithm", 0), NTE_NOT_SUPPORTED, "NCryptIsAlgSupported of no algorithm: NTE_NOT_SUPPORTED");
   NCRYPT_PROV_HANDLE other = 0;
   check(NCryptOpenStorageProvider(&other, L"No Such Provider", 0) != ERROR_SUCCESS, "NCryptOpenStorageProvider of a provider that is not there fails");
@@ -355,6 +453,7 @@ int main(int argc, char **argv) {
   }
   chrome_flow(provider);
   aes_vector(provider);
+  des_family(provider);
   rsa(provider);
   ecc(provider);
   enumerations(provider);
