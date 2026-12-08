@@ -71,6 +71,11 @@ class Mont {
   void pow(const Num& base, ConstByteView exponent_be, Num* out) const;
   // a^(m-2): the inverse when the modulus is prime (and a is not 0).
   void invert_prime(const Num& a, Num* out) const;
+  // out = base^exp for a secret exponent: a Montgomery ladder over every bit of `exponent_be` (leading zeros included), with the same
+  // multiplications and conditional swaps whatever the bits are (Montgomery in, Montgomery out).
+  void pow_secret(const Num& base, ConstByteView exponent_be, Num* out) const;
+  // A big-endian number of any length (it may be larger than the modulus) reduced modulo m, bit by bit in constant time.
+  void reduce(ConstByteView value_be, Num* out) const;
 
  private:
   Num m_, r2_, one_;
@@ -79,6 +84,8 @@ class Mont {
 };
 
 using MontRsa = Mont<130>;   // up to 4160-bit moduli
+using MontRsaKey = Mont<514>;   // up to 16448-bit moduli: the largest RSA keys Windows' key storage makes (16384 bits)
+using MontRsaPrime = Mont<258>; // their primes
 using MontEc = Mont<12>;     // up to 384 bits
 
 }  // namespace crypto

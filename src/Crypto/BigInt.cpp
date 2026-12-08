@@ -238,7 +238,44 @@ void Mont<N>::invert_prime(const Num& a, Num* out) const {
   pow(a, ConstByteView(exponent, 4 * len_), out);
 }
 
+template <uint32_t N>
+void Mont<N>::pow_secret(const Num& base, ConstByteView exponent_be, Num* out) const {
+  Num r0 = one_, r1 = base;
+  // swaps r0 and r1 when `bit` is 1, touching every limb either way
+  auto swap = [this](Num& a, Num& b, uint32_t bit) {
+    const uint32_t mask = 0 - bit;
+    for (uint32_t i = 0; i < len_; ++i) {
+      const uint32_t t = (a.w[i] ^ b.w[i]) & mask;
+      a.w[i] ^= t;
+      b.w[i] ^= t;
+    }
+  };
+  for (uint64_t i = 0; i < exponent_be.size(); ++i)
+    for (int bit = 7; bit >= 0; --bit) {
+      const uint32_t b = (exponent_be[i] >> bit) & 1u;
+      swap(r0, r1, b);
+      mul(r0, r1, &r1);
+      sqr(r0, &r0);
+      swap(r0, r1, b);
+    }
+  *out = r0;
+}
+
+template <uint32_t N>
+void Mont<N>::reduce(ConstByteView value_be, Num* out) const {
+  Num r, bit;
+  for (uint64_t i = 0; i < value_be.size(); ++i)
+    for (int k = 7; k >= 0; --k) {
+      add(r, r, &r);
+      bit.w[0] = (value_be[i] >> k) & 1u;
+      add(r, bit, &r);
+    }
+  *out = r;
+}
+
 template class Mont<130>;
 template class Mont<12>;
+template class Mont<514>;
+template class Mont<258>;
 
 }  // namespace crypto
