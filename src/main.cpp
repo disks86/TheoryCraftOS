@@ -97,6 +97,8 @@
 #include "Graphics/Logo/Logo.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Desktop/AppMan/HttpNetwork.hpp"
+#include "Network/Vpn/VpnService.hpp"
+#include "Utility/ByteText.hpp"
 #include "Desktop/AppMan/KernelSetupHost.hpp"
 #include "Desktop/Desktop.hpp"
 #include "Graphics/Graphics3D/WebGlAccelerator.hpp"
@@ -3099,6 +3101,22 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_appman_network(&appman_network);
     desktop.set_file_system(&explorer_files.file_system());
     desktop.set_program_launcher(&program_launcher);
+    // The VPN (docs/Vpn.md): its connections and their vault in /AppStore/Vpn, its thread, and the padlock next to the clock. A random
+    // generator of its own (the others are not shared between threads); server certificates are checked against the web's roots.
+    crypto::DrbgRandom vpn_random(smb_entropy);
+    const bool vpn_seeded = vpn_random.initialize(text_as_bytes("TheoryCraftOS VPN"));
+    network::vpn::VpnService vpn(shared_allocator, &explorer_files.file_system(), stacks, vpn_random, &web_roots);
+    vpn.set_wall_clock(wall_clock_seconds, nullptr);
+    struct VpnDetach {   // (the desktop lets go of the VPN, and of any question its thread waits on, before the VPN stops)
+      desktop::Desktop& desktop;
+      ~VpnDetach() { desktop.set_vpn(nullptr); }
+    } vpn_detach{desktop};
+    if (vpn_seeded && vpn.start()) {
+      desktop.set_vpn(&vpn);
+      Entry(Level::Ok, "VPN").text("ready");
+    } else {
+      Entry(Level::Warning, "VPN").text(vpn_seeded ? "its thread could not be started" : "no random numbers");
+    }
 #ifdef TCOS_AUTORUN
     // The program the build names (TCOS_AUTORUN), started on a thread of its own a few seconds after the desktop came up; its output goes to the debug console.
     struct AutoRun {

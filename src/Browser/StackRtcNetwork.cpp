@@ -21,10 +21,12 @@
 
 namespace rtc {
 
+// The stack with an IPv4 address that traffic leaves by: the VPN's while a full tunnel is up (WebRTC's candidates are then the tunnel's address,
+// and nothing leaks the physical one), the first physical interface otherwise; none while the VPN's kill switch blocks everything.
 network::INetworkStack* StackRtcNetwork::stack() {
-  for (uint32_t i = 0; i < stacks_.count(); ++i)
-    if (!stacks_.at(i)->configuration().address.is_unspecified()) return stacks_.at(i);
-  return nullptr;
+  network::INetworkStack* s = stacks_.default_stack();
+  if (s && !s->configuration().address.is_unspecified()) return s;
+  return stacks_.route(network::IpAddress(), network::IpFamilies::V4);
 }
 
 SharedPointer<network::IUdpSocket> StackRtcNetwork::open_udp(uint16_t port) {

@@ -117,6 +117,25 @@ bool NetworkStackSet::wait_for_progress(uint64_t seen, uint64_t timeout_us) {
   return true;
 }
 
+bool NetworkStackSet::add_owned(UniquePointer<hardware::INetworkInterface>&& nic, StackKind kind) {
+  if (!nic) [[unlikely]] return false;
+  hardware::INetworkInterface* raw = nic.get();
+  {
+    kernel::ScopedMutex guard(add_mutex_);
+    if (!owned_interfaces_.push_back(util::move(nic))) [[unlikely]] return false;
+  }
+  if (add(*raw, kind)) return true;
+  // (not added: it goes back to the caller)
+  kernel::ScopedMutex guard(add_mutex_);
+  for (uint64_t i = owned_interfaces_.count(); i-- > 0;)
+    if (owned_interfaces_[i].get() == raw) {
+      nic = util::move(owned_interfaces_[i]);
+      static_cast<void>(owned_interfaces_.remove_at(i));
+      break;
+    }
+  return false;
+}
+
 void NetworkStackSet::clear() {
   stop_service();
   kernel::ScopedMutex guard(add_mutex_);
@@ -128,6 +147,7 @@ void NetworkStackSet::clear() {
   for (NetworkStack*& slot : slots_) __atomic_store_n(&slot, static_cast<NetworkStack*>(nullptr), __ATOMIC_RELEASE);
   owned_.clear();
   workers_.clear();
+  owned_interfaces_.clear();   // (after the stacks that used them)
 }
 
 bool NetworkStackSet::interrupt_driven() const {
@@ -270,27 +290,6 @@ bool NetworkStackSet::resolve(StringView name, uint32_t timeout_ms, Ipv4Address*
 
 namespace {
 
-// The interface reaches beyond itself for this family: an IPv4 address, or a global IPv6 one with a router.
-bool reaches(const INetworkStack& stack, bool v6) {
-  if (!v6) return !stack.configuration().address.is_unspecified();
-  const Ipv6Configuration c6 = stack.configuration6();
-  return c6.global_ready && !c6.router.is_unspecified();
-}
-
-// `destination` is on the interface's own network: its IPv4 subnet, its on-link IPv6 prefix, or link-local.
-bool on_network_of(const INetworkStack& stack, const IpAddress& destination) {
-  if (destination.v6) {
-    const Ipv6Configuration c6 = stack.configuration6();
-    const Ipv6Address& d = destination.ipv6;
-    if (d.is_link_local() || d.is_multicast()) return c6.link_local_ready;
-    return c6.global_ready && c6.prefix_length != 0 && d.in_prefix(c6.prefix, c6.prefix_length);
-  }
-  const IpConfiguration c = stack.configuration();
-  if (c.address.is_unspecified()) return false;
-  return destination.ipv4.in_subnet(c.address, c.netmask) || destination.ipv4.is_limited_broadcast() || destination.ipv4.is_multicast() ||
-         destination.ipv4 == Ipv4Address::subnet_broadcast(c.address, c.netmask);
-}
-
 bool name_under(StringView name, StringView domain) {
   while (name.ends_with('.')) name = name.without_suffix(1);
   while (domain.starts_with('.')) domain = domain.without_prefix(1);
@@ -301,52 +300,6 @@ bool name_under(StringView name, StringView domain) {
 }
 
 }  // namespace
-
-INetworkStack* physical_default(const IStackProvider& stacks, bool (*skip)(const IStackProvider&, uint32_t)) {
-  const uint32_t n = stacks.count();
-  for (uint32_t i = 0; i < n; ++i) {
-    if (skip && skip(stacks, i)) continue;
-    INetworkStack* stack = stacks.at(i);
-    if (stack && (reaches(*stack, false) || reaches(*stack, true))) return stack;
-  }
-  return nullptr;
-}
-
-INetworkStack* physical_route(const IStackProvider& stacks, const IpAddress& destination, IpFamilies families, bool (*skip)(const IStackProvider&, uint32_t)) {
-  const uint32_t n = stacks.count();
-  if (destination.is_unspecified()) {
-    // A socket that listens or sends without having said where yet: any interface with an address of a family it takes (link-local IPv6 will do).
-    for (uint32_t i = 0; i < n; ++i) {
-      if (skip && skip(stacks, i)) continue;
-      INetworkStack* stack = stacks.at(i);
-      if (!stack) continue;
-      if ((families_take(families, false) && !stack->configuration().address.is_unspecified()) ||
-          (families_take(families, true) && stack->configuration6().link_local_ready))
-        return stack;
-    }
-    return nullptr;
-  }
-  INetworkStack* first = nullptr;
-  for (uint32_t i = 0; i < n; ++i) {
-    if (skip && skip(stacks, i)) continue;
-    INetworkStack* stack = stacks.at(i);
-    if (!stack) continue;
-    const bool near = on_network_of(*stack, destination);
-    if (near) return stack;
-    if (!first && reaches(*stack, destination.v6)) first = stack;
-  }
-  return first;
-}
-
-INetworkStack* IStackProvider::route(const IpAddress& destination, IpFamilies families) const {
-  if (destination.is_loopback()) {   // (any stack carries the loopback)
-    INetworkStack* stack = physical_route(*this, IpAddress(), IpFamilies::Both);
-    return stack ? stack : (count() ? at(0) : nullptr);
-  }
-  return physical_route(*this, destination, families);
-}
-
-INetworkStack* IStackProvider::default_stack() const { return physical_default(*this); }
 
 bool TunnelRouting::add_included(const IpPrefix& prefix) {
   if (included_count >= kMaxRoutes) return false;
@@ -397,7 +350,7 @@ INetworkStack* NetworkStackSet::tunnel_stack(const TunnelRouting& routing) const
 bool NetworkStackSet::on_local_network(const IpAddress& destination) const {
   const uint32_t n = count();
   for (uint32_t i = 0; i < n; ++i)
-    if (kind(i) == StackKind::Physical && on_network_of(*at(i), destination)) return true;
+    if (kind(i) == StackKind::Physical && stack_on_network(*at(i), destination)) return true;
   return false;
 }
 
@@ -426,8 +379,8 @@ INetworkStack* NetworkStackSet::route(const IpAddress& destination, IpFamilies f
     }
   }
   INetworkStack* vpn = tunnel >= 0 ? at(static_cast<uint32_t>(tunnel)) : nullptr;
-  const bool vpn_carries = vpn && (destination.is_unspecified() ? (families_take(families, false) && reaches(*vpn, false)) || (families_take(families, true) && reaches(*vpn, true))
-                                                                : reaches(*vpn, destination.v6));
+  const bool vpn_carries = vpn && (destination.is_unspecified() ? (families_take(families, false) && stack_reaches(*vpn, false)) || (families_take(families, true) && stack_reaches(*vpn, true))
+                                                                : stack_reaches(*vpn, destination.v6));
   if (destination.is_unspecified()) {
     if (vpn_carries && all) return vpn;
     if (block) return vpn_carries ? vpn : nullptr;
@@ -460,7 +413,7 @@ INetworkStack* NetworkStackSet::default_stack() const {
     block = routing_.block_outside;
   }
   INetworkStack* vpn = tunnel >= 0 ? at(static_cast<uint32_t>(tunnel)) : nullptr;
-  const bool up = vpn && (reaches(*vpn, false) || reaches(*vpn, true));
+  const bool up = vpn && (stack_reaches(*vpn, false) || stack_reaches(*vpn, true));
   if (up && (all || block)) return vpn;
   if (block) return nullptr;
   return physical_default(*this, &NetworkStackSet::is_tunnel);

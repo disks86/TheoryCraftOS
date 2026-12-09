@@ -100,8 +100,6 @@ struct TunnelEnvironment {
 
 class IVpnTunnel {
  public:
-  virtual ~IVpnTunnel() = default;
-
   // Starts connecting. False (state() Failed, error() says why) if it cannot even begin: the profile lacks something, no memory.
   [[nodiscard]] virtual bool start() = 0;
   // Does whatever is due: reads what the server sent, advances the handshake, sends keepalives, renews keys, notices a dead server.
@@ -124,6 +122,12 @@ class IVpnTunnel {
   virtual uint32_t poll_interval_ms() const { return 20; }
   // A short description of what was negotiated, for the connection's details ("ChaCha20-Poly1305", "AES-256-GCM, TLS 1.3"); "" before.
   virtual StringView description() const { return StringView(); }
+
+ protected:
+  // (Not virtual, as in every interface of this OS: a UniquePointer made with make_as destroys the object as what it really is. A virtual
+  // destructor would make the compiler ask for a sized operator delete, which the kernel does not have.)
+  IVpnTunnel() = default;
+  ~IVpnTunnel() = default;
 };
 
 // The tunnel for env.profile->protocol. Null if memory ran out (a protocol always has a tunnel; one that cannot work with the profile

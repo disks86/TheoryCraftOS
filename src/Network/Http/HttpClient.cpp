@@ -17,6 +17,7 @@
  */
 
 #include "Network/Http/HttpClient.hpp"
+#include "Network/NetworkStackSet.hpp"
 #include "Kernel/Thread.hpp"
 #include "Media/Zlib.hpp"
 #include "Utility/Move.hpp"
@@ -351,9 +352,16 @@ bool HttpClient::begin_connection() {
     state_ = HttpState::Resolving;   // (poll() opens the connection at once)
     return true;
   }
-  const Ipv6Configuration c6 = stack_.configuration6();
-  if (c6.global_ready && !c6.router.is_unspecified()) dns6_ = stack_.dns().query_aaaa(url_.host.view());
-  dns_ = stack_.dns().query(url_.host.view());
+  // (with a router: the stack whose DNS servers answer for this name, which a VPN may decide; none when its kill switch forbids every way)
+  INetworkStack* resolver = router_ ? router_->dns_stack(url_.host.view()) : &stack_;
+  if (!resolver) {
+    error_ = HttpError::Resolve;
+    state_ = HttpState::Failed;
+    return false;
+  }
+  const Ipv6Configuration c6 = resolver->configuration6();
+  if (c6.global_ready && !c6.router.is_unspecified()) dns6_ = resolver->dns().query_aaaa(url_.host.view());
+  dns_ = resolver->dns().query(url_.host.view());
   if (!dns_ && !dns6_) {
     error_ = HttpError::Resolve;
     state_ = HttpState::Failed;
@@ -403,16 +411,18 @@ bool HttpClient::build_request() {
 // Opens a TCP connection (wrapped in TLS for https) to `address`. None, or why it could not even be started (OutOfMemory, Connect).
 HttpError HttpClient::open_attempt(const IpAddress& address, SharedPointer<ITcpSocket>* socket, TlsSocket** tls) {
   *tls = nullptr;
+  INetworkStack* via = router_ ? router_->route(address) : &stack_;
+  if (!via) return HttpError::Connect;   // (no network reaches the address, or the VPN's kill switch forbids it)
   if (url_.https) {
     TlsConfig config = tls_;
     config.server_name = literal_address_ ? nullptr : url_.host.c_str();
     config.alpn = "http/1.1";
     if (session_cache_) config.sessions = session_cache_;
-    SharedPointer<ITcpSocket> made = SharedPointer<ITcpSocket>::make_as<TlsSocket>(allocator_, stack_, allocator_, config);
+    SharedPointer<ITcpSocket> made = SharedPointer<ITcpSocket>::make_as<TlsSocket>(allocator_, *via, allocator_, config);
     *tls = static_cast<TlsSocket*>(made.get());
     *socket = util::move(made);
   } else {
-    *socket = stack_.tcp_open();
+    *socket = via->tcp_open();
   }
   if (!*socket) [[unlikely]] return HttpError::OutOfMemory;
   if (!(*socket)->connect_ip(address, url_.port)) {
@@ -562,7 +572,8 @@ bool HttpClient::try_http3() {
   if (session_cache_) config.tls.sessions = session_cache_;
   config.handshake_timeout_ms = connect_timeout_ms_ < 5000 ? connect_timeout_ms_ : 5000;
   UniquePointer<Http3Exchange> exchange;
-  if (ok) exchange = UniquePointer<Http3Exchange>::make(allocator_, stack_, allocator_, config);
+  INetworkStack* via = router_ ? router_->route(address_) : &stack_;
+  if (ok && via) exchange = UniquePointer<Http3Exchange>::make(allocator_, *via, allocator_, config);
   if (!ok || !exchange || !exchange->start(address_, port, url_.host.view(), request, with_body ? request_body_ : ConstByteView())) {
     h3_failed_ = true;
     return false;

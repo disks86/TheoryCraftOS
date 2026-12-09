@@ -45,10 +45,10 @@ class IStackProvider {
   // rules (see TunnelRouting). Every caller that opens a connection or sends to an address asks route() for the stack to do it on.
   // The stack traffic to `destination` leaves by; null when none can carry it (or the VPN's kill switch forbids it). An unspecified
   // destination (a socket that has not said where yet) gets default_stack() if it has an address of a family in `families`.
-  virtual INetworkStack* route(const IpAddress& destination, IpFamilies families = IpFamilies::Both) const;
+  virtual INetworkStack* route(const IpAddress& destination, IpFamilies families = IpFamilies::Both) const;   // (inline, below)
   // The stack for traffic that names no destination yet, and whose DNS resolver to use for names: the first interface that reaches beyond
   // itself (an IPv4 address, or a global IPv6 one with a router); null if none does.
-  virtual INetworkStack* default_stack() const;
+  virtual INetworkStack* default_stack() const;   // (inline, below)
   // The stack whose DNS servers should answer for `name` (null: none). By default, default_stack().
   virtual INetworkStack* dns_stack(StringView name) const {
     (void)name;
@@ -65,6 +65,17 @@ class IStackProvider {
 // null) leaves out the stacks it says yes to (the VPN's own, when the tunnel's transport is chosen). Null if no interface fits.
 INetworkStack* physical_route(const IStackProvider& stacks, const IpAddress& destination, IpFamilies families, bool (*skip)(const IStackProvider&, uint32_t) = nullptr);
 INetworkStack* physical_default(const IStackProvider& stacks, bool (*skip)(const IStackProvider&, uint32_t) = nullptr);
+// The interface reaches beyond itself for this family (an IPv4 address; a global IPv6 one with a router), and `destination` is on the
+// interface's own network (its IPv4 subnet, its on-link IPv6 prefix, or link-local).
+bool stack_reaches(const INetworkStack& stack, bool v6);
+bool stack_on_network(const INetworkStack& stack, const IpAddress& destination);
+// IStackProvider::route()'s rule: physical_route(), and the loopback by any stack.
+INetworkStack* provider_route(const IStackProvider& stacks, const IpAddress& destination, IpFamilies families);
+
+// (Inline, so that the interface has no key function: code that only calls through it - an HTTP client given a router - needs nothing of
+// NetworkStackSet.cpp to link.)
+inline INetworkStack* IStackProvider::route(const IpAddress& destination, IpFamilies families) const { return provider_route(*this, destination, families); }
+inline INetworkStack* IStackProvider::default_stack() const { return physical_default(*this); }
 
 // How a VPN steers traffic while it is up (NetworkStackSet::set_tunnel_routing). Fixed arrays: it is copied whole under a lock and read
 // by every connection that opens.
@@ -110,7 +121,7 @@ class NetworkStackSet final : public IStackProvider {
  public:
   static constexpr uint32_t kMaxStacks = 32;
   NetworkStackSet(hardware::IClock& clock, allocators::IAllocator& allocator)
-      : clock_(clock), allocator_(allocator), owned_(allocator), workers_(allocator) {}
+      : clock_(clock), allocator_(allocator), owned_interfaces_(allocator), owned_(allocator), workers_(allocator) {}
 
   // What kind of interface a stack runs on: a real one, or a VPN tunnel's (TunnelInterface), which only carries what the routing sends it.
   enum class StackKind : uint8_t { Physical, Tunnel };
@@ -118,6 +129,9 @@ class NetworkStackSet final : public IStackProvider {
   // connects): the new stack gets its threads at once. Stacks are never taken away before clear(), so a stack pointer stays good. False if
   // memory ran out or kMaxStacks are there.
   bool add(hardware::INetworkInterface& nic, StackKind kind = StackKind::Physical);
+  // The same for an interface the set then keeps (until clear() or its end), so that its maker may go first: a VPN's tunnel interface
+  // stays, Down, under its stack after the VPN service is gone. On success `nic` is taken; on failure it is left as it was.
+  bool add_owned(UniquePointer<hardware::INetworkInterface>&& nic, StackKind kind);
 
   uint32_t count() const override { return __atomic_load_n(&count_, __ATOMIC_ACQUIRE); }
   // The stack of interface `index` (in the order added), or null.
@@ -196,6 +210,7 @@ class NetworkStackSet final : public IStackProvider {
   StackKind kinds_[kMaxStacks] = {};
   uint32_t count_ = 0;
   kernel::Mutex add_mutex_;   // add(), start_service(), stop_service(), clear(): changes to the lists below
+  List<UniquePointer<hardware::INetworkInterface>> owned_interfaces_;   // (add_owned(); before owned_: they go after the stacks on them)
   List<UniquePointer<NetworkStack>> owned_;
   List<UniquePointer<Worker>> workers_;   // (one per receive queue of each stack)
   bool service_ = false;

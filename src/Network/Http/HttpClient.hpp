@@ -59,6 +59,8 @@
 
 namespace network {
 
+class IStackProvider;
+
 enum class HttpMethod : uint8_t { Get, Head, Post, Put, Delete, Patch, Options };
 const char* http_method_name(HttpMethod method);
 
@@ -142,6 +144,10 @@ class HttpClient {
   // Where TLS 1.3 session tickets are kept so that a later request to the same server resumes the session (over TCP and QUIC alike; see TlsSession.hpp). The cache
   // must outlive the client. (A cache in the TlsConfig given to set_tls() does the same; this one wins.)
   void set_session_cache(TlsSessionCache* cache) { session_cache_ = cache; }
+  // The machine's routing (a NetworkStackSet, which knows the VPN's routes): the server's name is then resolved by the stack routing says
+  // answers for it, and the connection is made on the stack that reaches the address, not on the client's own stack (which still times the
+  // request). Null (the default): everything on the client's stack. It must outlive the client.
+  void set_router(const IStackProvider* router) { router_ = router; }
 
   // --- A request
   // Starts a request for `url`. `body` (sent with Content-Length; it must stay valid until the request is over) and `content_type` are for
@@ -243,6 +249,7 @@ class HttpClient {
   bool has_extra_header(StringView name) const;
 
   INetworkStack& stack_;
+  const IStackProvider* router_ = nullptr;
   allocators::IAllocator& allocator_;
   // settings
   TlsConfig tls_;

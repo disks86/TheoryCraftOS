@@ -40,47 +40,10 @@
 #include "Network/NetworkStackSet.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/TunnelInterface.hpp"
+#include "Network/Vpn/VpnControl.hpp"
 #include "Network/Vpn/VpnProfiles.hpp"
 
 namespace network::vpn {
-
-// The windows' side of a connection: asked from the VPN's thread, which waits for the answer (a call may take as long as the user does).
-class IVpnPrompter {
- public:
-  // The vault is locked (or has no master password yet, when `create` is true) and a secret is needed: ask for the master password and
-  // open it (profiles.unlock(), or profiles.set_master("", ...) when creating). False if the user cancelled.
-  virtual bool unlock_vault(VpnProfiles& profiles, bool create) = 0;
-  // A secret the profile has not saved: `connection` is the profile's name, `name` the secret's (secrets::). *remember: the user wants it
-  // saved in the vault.
-  virtual bool ask_secret(StringView connection, StringView name, String* value, bool* remember) = 0;
-  // Something the server asks (a one-time code, a group); `hidden` for something not to show as it is typed.
-  virtual bool ask(StringView connection, StringView title, StringView prompt, bool hidden, String* answer) = 0;
-  // A server nobody vouches for: shown for the first time (`changed` false) or showing another identity than the one accepted before
-  // (`changed` true: a warning). True if the user trusts it.
-  virtual bool confirm_identity(StringView connection, StringView key, const uint8_t (&fingerprint)[32], StringView description, bool changed) = 0;
-
- protected:
-  IVpnPrompter() = default;
-  ~IVpnPrompter() = default;
-};
-
-// What the windows show about the connection.
-struct VpnStatus {
-  VpnState state = VpnState::Disconnected;
-  uint32_t profile_id = 0;               // the connection being made or up (0: none)
-  char profile_name[VpnProfile::kMaxNameBytes + 1] = {};
-  VpnProtocol protocol = VpnProtocol::WireGuard;
-  TunnelError error = TunnelError::None; // why the last attempt failed
-  char error_text[160] = {};
-  char description[96] = {};             // what was negotiated
-  TunnelAddresses addresses;             // while connected
-  TunnelStatistics statistics;
-  bool full_tunnel = false;
-  bool kill_switch_blocking = false;     // nothing but the server (and the LAN, if allowed) is reachable
-  uint64_t connected_ms = 0;             // when it came up (the transport's clock), while connected
-  uint32_t attempt = 0;                  // reconnect attempts since it was last up
-  uint32_t retry_in_ms = 0;              // Reconnecting: the wait before the next attempt
-};
 
 class VpnManager final : public ISecretSource {
  public:
@@ -123,7 +86,6 @@ class VpnManager final : public ISecretSource {
   void log_lines(List<String>* out) const;
 
   // The tunnel interface and its stack's index in the set (-1 before the first connection).
-  TunnelInterface& tunnel_interface() { return nic_; }
   int32_t tunnel_stack_index() const { return __atomic_load_n(&stack_index_, __ATOMIC_ACQUIRE); }
 
   // Run by the thread; tests may call step() instead of start() to drive the manager from their own loop.
@@ -163,7 +125,12 @@ class VpnManager final : public ISecretSource {
   TunnelFactory factory_ = nullptr;
   void* factory_context_ = nullptr;
 
-  TunnelInterface nic_;
+  // The tunnel's interface: made with the manager, kept by `nic_holder_` until its stack is added to the set, which then keeps it (the set
+  // may outlive the manager: the stack stays, Down, on it). Null only if memory ran out (prepare() fails then).
+  UniquePointer<hardware::INetworkInterface> nic_holder_;
+  TunnelInterface* nic_ = nullptr;
+  bool detached_ = false;   // stop() cut the interface off from this manager (prepare() joins them again)
+  void detach_interface();
   UniquePointer<Sink> sink_;
   int32_t stack_index_ = -1;
   kernel::Thread* thread_ = nullptr;
@@ -178,6 +145,7 @@ class VpnManager final : public ISecretSource {
   UniquePointer<VpnProfile> profile_;        // the profile being connected (a copy)
   UniquePointer<IVpnTunnel> tunnel_;
   INetworkStack* transport_ = nullptr;
+  INetworkStack* clock_ = nullptr;           // the last transport, for status() on other threads (stacks are never removed)
   IpAddress server_address_;
   bool was_up_ = false;                      // the tunnel was up since connect(): a drop reconnects
   bool tunnel_up_ = false;

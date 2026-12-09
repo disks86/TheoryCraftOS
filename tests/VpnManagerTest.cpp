@@ -27,6 +27,7 @@
 #include "FileSystem/SystemLayout.hpp"
 #include "Network/NetworkStackSet.hpp"
 #include "Network/Vpn/VpnManager.hpp"
+#include "Network/Vpn/VpnService.hpp"
 #include "NetworkHarness.hpp"
 #include "Utility/Move.hpp"
 
@@ -277,7 +278,9 @@ struct Prompter final : IVpnPrompter {
   bool remember = true, trust = true, cancel = false;
   int unlocks = 0, secrets_asked = 0, identities = 0;
   bool last_changed = false;
-  bool unlock_vault(VpnProfiles& profiles, bool create) override {
+  VpnProfiles* vault = nullptr;
+  bool unlock_vault(bool create) override {
+    VpnProfiles& profiles = *vault;
     ++unlocks;
     if (cancel) return false;
     return create ? profiles.set_master("", StringView(master.data(), master.size())) : profiles.unlock(StringView(master.data(), master.size()));
@@ -339,6 +342,7 @@ struct Bed {
     lan.gateway = Ipv4Address::make(192, 168, 1, 1);
     lan.dns = Ipv4Address::make(192, 168, 1, 1);
     stacks.at(0)->configure(lan);
+    prompter.vault = &profiles;
     manager.set_prompter(&prompter);
     manager.set_tunnel_factory(&Bed::make, this);
   }
@@ -578,6 +582,63 @@ static void test_identity() {
   bed.stacks.stop_service();
 }
 
+// The service the desktop sees (IVpnControl): the connection chosen at start-up, deleting the connection in use, and keys.
+static void test_service() {
+  Bed bed;   // (its stacks and scripted tunnels; its own manager is never used)
+  VpnService service(bed.a, nullptr, bed.stacks, bed.random, nullptr);
+  service.profiles().set_vault_rounds(10);
+  service.manager().set_tunnel_factory(&Bed::make, &bed);
+  IVpnControl& vpn = service;
+  auto add = [&](const char* name, bool automatic) {
+    VpnProfile p(bed.a);
+    make_profile(&p, name, "203.0.113.5");
+    CHECK(p.settings.set_bool(keys::kAutoConnect, automatic));
+    const char* why = nullptr;
+    const uint32_t id = vpn.add_profile(p, &why);
+    CHECK(id != 0 && why == nullptr);
+    return id;
+  };
+  CHECK(service.startup_profile() == 0);
+  const uint32_t plain = add("Plain", false);
+  CHECK(service.startup_profile() == 0);
+  const uint32_t first = add("First", true);
+  const uint32_t second = add("Second", true);
+  CHECK(service.startup_profile() == first);
+  CHECK(service.profiles().set_text(VpnProfiles::kSettingLastProfile, "3") && second == 3);
+  CHECK(service.startup_profile() == second);
+  CHECK(service.profiles().set_text(VpnProfiles::kSettingLastProfile, std::to_string(plain).c_str()));
+  CHECK(service.startup_profile() == first);   // (the last one used does not connect at start-up)
+  CHECK(service.profiles().set_text(VpnProfiles::kSettingLastProfile, "99999999999999999999"));
+  CHECK(service.startup_profile() == first);
+  // Names: a taken one gets a number.
+  String name(bed.a);
+  CHECK(vpn.unique_profile_name("First", &name) && str(name.view()) != "First");
+  // Deleting the connection in use ends it first.
+  static_cast<void>(service.manager().connect(second));
+  auto run = [&](VpnState want) {
+    for (int i = 0; i < 5000 && service.manager().status().state != want; ++i) {
+      service.manager().step();
+      bed.stacks.poll();
+      bed.clock.us += 1000;
+    }
+    return service.manager().status().state == want;
+  };
+  CHECK(run(VpnState::Connected));
+  CHECK(vpn.status().profile_id == second && vpn.status().now_ms != 0);
+  CHECK(vpn.remove_profile(second));
+  CHECK(run(VpnState::Disconnected));
+  List<uint32_t> ids(bed.a);
+  vpn.profile_ids(&ids);
+  CHECK(ids.count() == 2);
+  // WireGuard keys: a new pair, and the public key derived again from the private one.
+  String priv(bed.a), pub(bed.a), again(bed.a);
+  CHECK(vpn.generate_key_pair(VpnProtocol::WireGuard, &priv, &pub) && priv.size() == 44 && pub.size() == 44);
+  CHECK(vpn.public_key(VpnProtocol::WireGuard, priv.view(), &again) && again.view().equals(pub.view()));
+  CHECK(!vpn.public_key(VpnProtocol::WireGuard, "not a key", &again));
+  CHECK(vpn.public_key(VpnProtocol::WireGuard, "OD55f7cI4wOPGINy6cZny3eh2XiIb3P6xhskRXRfLFU=", &again) &&
+        str(again.view()) == "wr2ZQeTr9R3jg1WicHOVNYcEjbEox4DOIE6OnpTci1A=");
+}
+
 int main() {
 #ifdef VPN_THREAD_TEST
   test_thread();
@@ -589,6 +650,7 @@ int main() {
   test_reconnect_and_kill_switch();
   test_secrets();
   test_identity();
+  test_service();
 #endif
   if (g_failures) {
     std::fprintf(stderr, "VpnManagerTest: %d failure(s)\n", g_failures);

@@ -50,6 +50,8 @@
 #include "Desktop/TransferClient.hpp"
 #include "Desktop/Notepad.hpp"
 #include "Desktop/NotificationLog.hpp"
+#include "Desktop/VpnConnections.hpp"
+#include "Gui/Controls/Tooltip.hpp"
 #include "Database/DatabaseManager.hpp"
 #include "Desktop/DatabaseQuery.hpp"
 #include "Desktop/WebBrowser.hpp"
@@ -129,6 +131,7 @@ class Desktop {
   // The toasts: short notices in the bottom right corner that go away by themselves, for a program to tell the user something without stopping them.
   // Thread-safe, like every control; see gui::ToastCenter.
   gui::ToastCenter& toasts() { return toasts_; }
+  gui::Label& clock() { return clock_; }
   // Shows a toast (see ToastCenter::post). Returns its number, 0 if it could not be shown.
   uint32_t notify(StringView title, StringView message, gui::NoticeKind kind = gui::NoticeKind::Information,
                   uint32_t duration_ms = gui::ToastCenter::kDefaultDurationMs, gui::Handler on_click = gui::Handler()) {
@@ -139,6 +142,14 @@ class Desktop {
   void open_notifications();
   NotificationLog& notifications_window() { return notification_log_; }
   gui::Button& notifications_button() { return notify_button_; }
+  // The system's VPN (docs/Vpn.md; nullptr: none, and the padlock next to the clock is hidden). It must outlive the desktop, or be set back
+  // to null. The padlock is closed while a VPN connection is up and open otherwise; clicking it opens VPN Connections, and its menu
+  // connects to a connection, disconnects, or makes a new one.
+  void set_vpn(network::vpn::IVpnControl* vpn);
+  VpnConnections& vpn_connections() { return vpn_connections_; }
+  // Opens VPN Connections, or brings it forward.
+  void open_vpn_connections();
+  gui::Tooltip& tray_tooltip() { return tray_tip_; }
   // The window that shows files being moved between volumes and remote shares.
   CopyProgressDialog& copy_progress() { return copy_progress_; }
   gui::Frame& about_window() { return about_; }
@@ -464,6 +475,9 @@ class Desktop {
   static void on_shut_down(void* self, gui::Control&);
   static void on_shutdown_answer(void* self, gui::Control&);
   static void on_notifications(void* self, gui::Control&);
+  static void on_vpn_connections(void* self, gui::Control&);
+  static void on_vpn_hint(void* self, gui::Control&);
+  int32_t tray_width() const;
   static void on_about_ok(void* self, gui::Control&);
   // The next step of a shutdown the user confirmed: asks the next window with unsaved changes, or requests the shutdown when there is none (see ask_shut_down).
   void continue_shutdown();
@@ -599,6 +613,9 @@ class Desktop {
   gui::Panel about_buttons_;
   gui::Button about_ok_;
   NotificationLog notification_log_;
+  VpnConnections vpn_connections_;   // (its padlock is in tray_)
+  gui::Tooltip tray_tip_;            // what the padlock is, while the pointer or the keyboard is on it
+  int32_t notify_width_ = 0;         // the notifications button's width while it shows
   uint32_t seen_missed_ = 0;        // ToastCenter::missed_serial() when the Notifications window was last opened
   uint32_t indicated_missed_ = 0;   // how many the button says
   bool shutdown_pending_ = false;   // the user confirmed the shutdown; windows with unsaved changes are being asked

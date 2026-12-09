@@ -30,8 +30,6 @@ class IDatagramChannel {
  public:
   enum class State : uint8_t { Connecting, Ready, Closed, Failed };
 
-  virtual ~IDatagramChannel() = default;
-
   // Starts negotiating. False (state() Failed) if it cannot even begin.
   [[nodiscard]] virtual bool start() = 0;
   // Advances the negotiation, rekeys, reads what arrived.
@@ -53,6 +51,12 @@ class IDatagramChannel {
   virtual StringView description() const { return StringView(); }
   // How long poll() may wait before it is called again, at most.
   virtual uint32_t poll_interval_ms() const { return 20; }
+
+ protected:
+  // (Not virtual, as in every interface of this OS: a UniquePointer made with make_as destroys the object as what it really is. A virtual
+  // destructor would make the compiler ask for a sized operator delete, which the kernel does not have.)
+  IDatagramChannel() = default;
+  ~IDatagramChannel() = default;
 };
 
 }  // namespace network::vpn

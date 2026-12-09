@@ -127,32 +127,10 @@ void SocketManager::release(uint32_t id) {
 
 network::INetworkStack* SocketManager::stack_for(Socket& s, const IpAddress& destination) {
   if (s.stack) return s.stack;
-  // The first interface with an address of the socket's kind is the default; one that is on the destination's own link or subnet wins over it.
-  uint32_t index = 0;
-  bool found = false;
-  for (uint32_t i = 0; i < stacks_.count(); ++i) {
-    network::INetworkStack* stack = stacks_.at(i);
-    if (!stack) continue;
-    const network::IpConfiguration c = stack->configuration();
-    const network::Ipv6Configuration c6 = stack->configuration6();
-    bool usable, near = false;
-    if (destination.v6) {
-      const Ipv6Address& d = destination.ipv6;
-      if (d.is_link_local() || d.is_multicast()) usable = c6.link_local_ready;
-      else usable = c6.global_ready && !c6.router.is_unspecified();
-      near = usable && c6.global_ready && c6.prefix_length != 0 && d.in_prefix(c6.prefix, c6.prefix_length);
-    } else if (!destination.is_unspecified()) {
-      usable = !c.address.is_unspecified();
-      near = usable && destination.ipv4.in_subnet(c.address, c.netmask);
-    } else {
-      // A socket that listens or sends without having said where yet: any interface with an address it can use.
-      usable = (families_of(s) != IpFamilies::V6 && !c.address.is_unspecified()) || (s.ipv6 && c6.link_local_ready);
-    }
-    if (!usable) continue;
-    if (!found) { index = i; found = true; }
-    if (near) { index = i; break; }
-  }
-  if (found) s.stack = stacks_.at(index);
+  // The machine's routing decides (IStackProvider::route): an interface on the destination's own link or subnet, else the first one that
+  // reaches beyond itself; through the VPN for what it carries, and nowhere when its kill switch forbids it. A socket that has not said
+  // where yet gets an interface with an address of a family it takes.
+  s.stack = stacks_.route(destination, families_of(s));
   // The loopback (127.0.0.0/8, ::1) needs no address of an interface: with none configured yet any stack carries it, as does a listener waiting for it.
   if (!s.stack && (destination.is_loopback() || destination.is_unspecified()))
     for (uint32_t i = 0; i < stacks_.count() && !s.stack; ++i) s.stack = stacks_.at(i);

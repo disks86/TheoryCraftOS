@@ -236,6 +236,7 @@ add_executable(BOOTX64
   src/Network/Quic/Qpack.cpp
   src/Network/Quic/Http3.cpp
   src/Network/NetworkStackSet.cpp
+  src/Network/PhysicalRoute.cpp
   src/Network/Udp/UdpSocket.cpp
   src/Network/Ip/RawSocket.cpp
   src/Network/Link/FrameTap.cpp
@@ -755,6 +756,10 @@ add_executable(BOOTX64
   src/Desktop/TransferEngine.cpp
   src/Desktop/TransferSites.cpp
   src/Desktop/SiteManager.cpp
+  src/Desktop/VpnTrayIcon.cpp
+  src/Desktop/VpnFields.cpp
+  src/Desktop/VpnProfileDialog.cpp
+  src/Desktop/VpnConnections.cpp
   src/Desktop/AppManager.cpp
   src/Desktop/AppMan/AppManCatalog.cpp
   src/Desktop/AppMan/AppManInstaller.cpp

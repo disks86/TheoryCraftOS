@@ -22,6 +22,17 @@
 
 namespace gui {
 
+bool TabControl::set_page_title(uint32_t index, StringView title) {
+  UiGuard lock(this);
+  if (index >= titles_.count()) return false;
+  if (titles_[index].view().equals(title)) return true;
+  String name(allocator());
+  if (!name.assign(title)) [[unlikely]] return false;
+  titles_[index] = util::move(name);
+  invalidate();
+  return true;
+}
+
 int32_t TabControl::add_page(StringView title, Control* page) {
   UiGuard lock(this);
   if (!page) return -1;
