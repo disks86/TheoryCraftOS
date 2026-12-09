@@ -134,6 +134,34 @@ struct YuvWriter {
 };
 }  // namespace
 
+namespace {
+// A row of U and a row of V samples as a row of pairs (I420 to NV12), and the other way round. The views are sized by the caller (the pairs twice the count of either);
+// the raw pointers stay in these loops, which the compiler turns into vector code.
+void interleave_row(ConstByteView u, ConstByteView v, ByteView pairs) {
+  const uint8_t* a = u.data();
+  const uint8_t* b = v.data();
+  uint8_t* d = pairs.data();
+  const uint64_t count = u.size() < v.size() ? u.size() : v.size();
+  const uint64_t n = count < pairs.size() / 2 ? count : pairs.size() / 2;
+  for (uint64_t i = 0; i < n; ++i) {
+    d[2 * i] = a[i];
+    d[2 * i + 1] = b[i];
+  }
+}
+
+void split_row(ConstByteView pairs, ByteView u, ByteView v) {
+  const uint8_t* s = pairs.data();
+  uint8_t* a = u.data();
+  uint8_t* b = v.data();
+  const uint64_t count = u.size() < v.size() ? u.size() : v.size();
+  const uint64_t n = count < pairs.size() / 2 ? count : pairs.size() / 2;
+  for (uint64_t i = 0; i < n; ++i) {
+    a[i] = s[2 * i];
+    b[i] = s[2 * i + 1];
+  }
+}
+}  // namespace
+
 bool convert_frame(const VideoFrame& in, const VideoFrameBuffer& out) {
   const VideoFormat& src = in.format;
   const VideoFormat& dst = out.format();
@@ -181,6 +209,31 @@ bool convert_frame(const VideoFrame& in, const VideoFrameBuffer& out) {
   // YUV to YUV: the same samples laid out differently (the range is not changed, so a limited-range source stays so). A P010 source loses its two low bits, and a P010
   // destination gets 8-bit samples widened to ten.
   if (!in.plane[1] || (src.pixel_format == PixelFormat::I420 && !in.plane[2])) return false;
+  // Between I420 and NV12, which is every picture of an 8-bit software decoder shown through DXVA: the luma rows are copied whole and the chroma rows interleaved or split in
+  // one pass each, in place of a call or two for every sample (a 1080p picture has three million of them).
+  if (src.pixel_format != PixelFormat::P010 && dst.pixel_format != PixelFormat::P010) {
+    const uint32_t chroma_width = dst.chroma_width(), chroma_height = dst.chroma_height();
+    const uint64_t luma_stride = dst.plane_stride(0);
+    const ByteView luma_plane = out.plane(0);
+    for (uint32_t y = 0; y < dst.height; ++y)
+      luma_plane.subview(luma_stride * y, dst.width).copy_from(ConstByteView(in.plane[0] + uint64_t{y} * in.stride[0], dst.width));
+    if (dst.pixel_format == PixelFormat::Nv12) {
+      const uint64_t stride = dst.plane_stride(1);
+      const ByteView pairs = out.plane(1);
+      for (uint32_t cy = 0; cy < chroma_height; ++cy) {
+        const ByteView row = pairs.subview(stride * cy, 2 * uint64_t{chroma_width});
+        const ConstByteView u(in.plane[1] + uint64_t{cy} * in.stride[1], chroma_width), v(in.plane[2] + uint64_t{cy} * in.stride[2], chroma_width);
+        interleave_row(u, v, row);
+      }
+    } else {
+      const uint64_t u_stride = dst.plane_stride(1), v_stride = dst.plane_stride(2);
+      const ByteView u_plane = out.plane(1), v_plane = out.plane(2);
+      for (uint32_t cy = 0; cy < chroma_height; ++cy)
+        split_row(ConstByteView(in.plane[1] + uint64_t{cy} * in.stride[1], 2 * uint64_t{chroma_width}), u_plane.subview(u_stride * cy, chroma_width),
+                  v_plane.subview(v_stride * cy, chroma_width));
+    }
+    return true;
+  }
   const YuvReader reader{in};
   for (uint32_t y = 0; y < dst.height; ++y)
     for (uint32_t x = 0; x < dst.width; ++x) {

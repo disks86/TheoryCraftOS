@@ -376,64 +376,166 @@ void Core::predict_chroma(int mode) {
 namespace {
 
 // Luma sample interpolation (8.4.2.2.1) of a W x H block at quarter-sample position (xq, yq).
-void mc_luma(const uint8_t* src, int stride, int pw, int ph, int xq, int yq, int w, int h, uint8_t* out, int ostride) {
+//
+// This is the decoder's inner loop (a 1080p picture is 8160 macroblocks, each predicted from one or two references), so the work is laid out by what the position needs and
+// done a plane at a time, in loops with no branch in them:
+//   - a whole-sample position inside the picture is a copy of rows;
+//   - otherwise the samples the six-tap filter reaches (w + 5 by h + 5) are gathered once, by row copies when the block is inside the picture and sample by sample with the
+//     coordinates held inside it when it is not (8-239, 8-240);
+//   - the half-sample planes the position uses are filtered for the whole block: b (horizontal), h (vertical) and j (both: the vertical filter over the horizontal sums, which
+//     are kept unrounded for it), and the quarter samples are the rounded mean of two of those planes (Table 8-12).
+// The arithmetic is that of the standard, sample for sample: the decoded pictures are the same bit for bit.
+//
+// A partition is 4, 8 or 16 samples wide. The work is written once, for a width `W` the compiler knows (0: the width given), so that each row loop has a fixed count, its
+// copies are a few moves and the filters become vector code at the optimization level the codecs are built with; mc_luma() picks the instance.
+template <int W>
+[[gnu::always_inline]] inline void mc_luma_width(const uint8_t* src, int stride, int pw, int ph, int xq, int yq, int given_width, int h, uint8_t* out, int ostride) {
+  const int w = W ? W : given_width;
   const int xi = xq >> 2, yi = yq >> 2, xf = xq & 3, yf = yq & 3;
-  int win[21][21];
-  for (int y = 0; y < h + 5; ++y) {
-    const int sy = clip3(0, ph - 1, yi - 2 + y);
-    const uint8_t* row = src + static_cast<int64_t>(sy) * stride;
-    for (int x = 0; x < w + 5; ++x) win[y][x] = row[clip3(0, pw - 1, xi - 2 + x)];
+  const bool inside = (xi >= 2) & (yi >= 2) & (xi + w + 3 <= pw) & (yi + h + 3 <= ph);
+  if (inside && (xf | yf) == 0) {
+    const uint8_t* from = src + static_cast<int64_t>(yi) * stride + xi;
+    for (int y = 0; y < h; ++y) __builtin_memcpy(out + y * ostride, from + static_cast<int64_t>(y) * stride, static_cast<size_t>(w));
+    return;
   }
-  auto G = [&](int x, int y) { return win[y + 2][x + 2]; };
-  auto hraw = [&](int x, int y) {
-    return G(x - 2, y) - 5 * G(x - 1, y) + 20 * G(x, y) + 20 * G(x + 1, y) - 5 * G(x + 2, y) + G(x + 3, y);
-  };
-  auto vraw = [&](int x, int y) {
-    return G(x, y - 2) - 5 * G(x, y - 1) + 20 * G(x, y) + 20 * G(x, y + 1) - 5 * G(x, y + 2) + G(x, y + 3);
-  };
-  auto B = [&](int x, int y) { return clip3(0, 255, (hraw(x, y) + 16) >> 5); };
-  auto H = [&](int x, int y) { return clip3(0, 255, (vraw(x, y) + 16) >> 5); };
-  auto J = [&](int x, int y) {
-    const int j = hraw(x, y - 2) - 5 * hraw(x, y - 1) + 20 * hraw(x, y) + 20 * hraw(x, y + 1) - 5 * hraw(x, y + 2) + hraw(x, y + 3);
-    return clip3(0, 255, (j + 512) >> 10);
-  };
-  for (int y = 0; y < h; ++y) {
-    for (int x = 0; x < w; ++x) {
-      int v;
-      switch (yf * 4 + xf) {
-        case 0: v = G(x, y); break;
-        case 1: v = (G(x, y) + B(x, y) + 1) >> 1; break;
-        case 2: v = B(x, y); break;
-        case 3: v = (G(x + 1, y) + B(x, y) + 1) >> 1; break;
-        case 4: v = (G(x, y) + H(x, y) + 1) >> 1; break;
-        case 5: v = (B(x, y) + H(x, y) + 1) >> 1; break;
-        case 6: v = (B(x, y) + J(x, y) + 1) >> 1; break;
-        case 7: v = (B(x, y) + H(x + 1, y) + 1) >> 1; break;
-        case 8: v = H(x, y); break;
-        case 9: v = (H(x, y) + J(x, y) + 1) >> 1; break;
-        case 10: v = J(x, y); break;
-        case 11: v = (J(x, y) + H(x + 1, y) + 1) >> 1; break;
-        case 12: v = (G(x, y + 1) + H(x, y) + 1) >> 1; break;
-        case 13: v = (H(x, y) + B(x, y + 1) + 1) >> 1; break;
-        case 14: v = (J(x, y) + B(x, y + 1) + 1) >> 1; break;
-        default: v = (H(x + 1, y) + B(x, y + 1) + 1) >> 1; break;
-      }
-      out[y * ostride + x] = static_cast<uint8_t>(v);
+  // win[y + 2][x + 2] is the sample at (x, y) of the block (G in the standard's figure 8-4).
+  uint8_t win[21][21];
+  if (inside) {
+    const uint8_t* from = src + static_cast<int64_t>(yi - 2) * stride + (xi - 2);
+    for (int y = 0; y < h + 5; ++y) __builtin_memcpy(win[y], from + static_cast<int64_t>(y) * stride, static_cast<size_t>(w + 5));
+  } else {
+    for (int y = 0; y < h + 5; ++y) {
+      const int sy = clip3(0, ph - 1, yi - 2 + y);
+      const uint8_t* row = src + static_cast<int64_t>(sy) * stride;
+      for (int x = 0; x < w + 5; ++x) win[y][x] = row[clip3(0, pw - 1, xi - 2 + x)];
     }
+  }
+  const int pos = yf * 4 + xf;
+  // Which planes each of the sixteen positions reads (bit 0: b, 1: h, 2: j) and whether it reads b a row down or h a column to the right.
+  static constexpr uint8_t kPlanes[16] = {0, 1, 1, 1, 2, 3, 5, 3, 2, 6, 4, 6, 2, 3, 5, 3};
+  const int planes = kPlanes[pos];
+  // The horizontal sums (b before rounding) of rows -2 .. h + 2: hsum[y + 2][x]. j needs them all, b the rows 0 .. h only.
+  int16_t hsum[21][16];
+  uint8_t bq[17][16];   // b at (x, y), y up to h (positions 13 to 15 read the row below)
+  uint8_t hq[16][17];   // h at (x, y), x up to w (positions 7, 11 and 15 read the column to the right)
+  uint8_t jq[16][16];
+  if (planes & 5) {
+    const int first = (planes & 4) ? 0 : 2, last = (planes & 4) ? h + 5 : h + 3;
+    for (int y = first; y < last; ++y) {
+      const uint8_t* g = win[y];
+      for (int x = 0; x < w; ++x)
+        hsum[y][x] = static_cast<int16_t>(g[x] - 5 * g[x + 1] + 20 * g[x + 2] + 20 * g[x + 3] - 5 * g[x + 4] + g[x + 5]);
+    }
+  }
+  if (planes & 1) {
+    for (int y = 0; y <= h; ++y)
+      for (int x = 0; x < w; ++x) bq[y][x] = static_cast<uint8_t>(clip3(0, 255, (hsum[y + 2][x] + 16) >> 5));
+  }
+  if (planes & 2) {
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x <= w; ++x) {
+        const int v = win[y][x + 2] - 5 * win[y + 1][x + 2] + 20 * win[y + 2][x + 2] + 20 * win[y + 3][x + 2] - 5 * win[y + 4][x + 2] + win[y + 5][x + 2];
+        hq[y][x] = static_cast<uint8_t>(clip3(0, 255, (v + 16) >> 5));
+      }
+  }
+  if (planes & 4) {
+    for (int y = 0; y < h; ++y)
+      for (int x = 0; x < w; ++x) {
+        const int v = hsum[y][x] - 5 * hsum[y + 1][x] + 20 * hsum[y + 2][x] + 20 * hsum[y + 3][x] - 5 * hsum[y + 4][x] + hsum[y + 5][x];
+        jq[y][x] = static_cast<uint8_t>(clip3(0, 255, (v + 512) >> 10));
+      }
+  }
+  // The block from one plane, or the rounded mean of two (each given by its first row, its first sample in it and its row pitch).
+  const auto copy = [&](const uint8_t* a, int a_pitch) {
+    for (int y = 0; y < h; ++y) __builtin_memcpy(out + y * ostride, a + y * a_pitch, static_cast<size_t>(w));
+  };
+  const auto mean = [&](const uint8_t* a, int a_pitch, const uint8_t* b, int b_pitch) {
+    for (int y = 0; y < h; ++y) {
+      const uint8_t* ra = a + y * a_pitch;
+      const uint8_t* rb = b + y * b_pitch;
+      uint8_t* to = out + y * ostride;
+      for (int x = 0; x < w; ++x) to[x] = static_cast<uint8_t>((ra[x] + rb[x] + 1) >> 1);
+    }
+  };
+  const uint8_t* const G = &win[2][2];
+  const uint8_t* const B = &bq[0][0];
+  const uint8_t* const H = &hq[0][0];
+  const uint8_t* const J = &jq[0][0];
+  switch (pos) {
+    case 0: copy(G, 21); break;
+    case 1: mean(G, 21, B, 16); break;
+    case 2: copy(B, 16); break;
+    case 3: mean(G + 1, 21, B, 16); break;
+    case 4: mean(G, 21, H, 17); break;
+    case 5: mean(B, 16, H, 17); break;
+    case 6: mean(B, 16, J, 16); break;
+    case 7: mean(B, 16, H + 1, 17); break;
+    case 8: copy(H, 17); break;
+    case 9: mean(H, 17, J, 16); break;
+    case 10: copy(J, 16); break;
+    case 11: mean(J, 16, H + 1, 17); break;
+    case 12: mean(G + 21, 21, H, 17); break;
+    case 13: mean(H, 17, B + 16, 16); break;
+    case 14: mean(J, 16, B + 16, 16); break;
+    default: mean(H + 1, 17, B + 16, 16); break;
   }
 }
 
-// Chroma sample interpolation (8.4.2.2.2): eighth-sample position (xe, ye).
-void mc_chroma(const uint8_t* src, int stride, int pw, int ph, int xe, int ye, int w, int h, uint8_t* out, int ostride) {
+void mc_luma(const uint8_t* src, int stride, int pw, int ph, int xq, int yq, int w, int h, uint8_t* out, int ostride) {
+  switch (w) {
+    case 16: mc_luma_width<16>(src, stride, pw, ph, xq, yq, w, h, out, ostride); break;
+    case 8: mc_luma_width<8>(src, stride, pw, ph, xq, yq, w, h, out, ostride); break;
+    case 4: mc_luma_width<4>(src, stride, pw, ph, xq, yq, w, h, out, ostride); break;
+    default: mc_luma_width<0>(src, stride, pw, ph, xq, yq, w, h, out, ostride); break;
+  }
+}
+
+// Chroma sample interpolation (8.4.2.2.2): eighth-sample position (xe, ye). A block inside the picture reads its samples straight from the rows (the four weights are the
+// same for every sample); one that reaches over an edge holds each coordinate inside the picture.
+// (the width is known to the compiler as in mc_luma_width: 8, 4 or 2 samples)
+template <int W>
+[[gnu::always_inline]] inline void mc_chroma_width(const uint8_t* src, int stride, int pw, int ph, int xe, int ye, int given_width, int h, uint8_t* out, int ostride) {
+  const int w = W ? W : given_width;
   const int xi = xe >> 3, yi = ye >> 3, xf = xe & 7, yf = ye & 7;
+  const int wa = (8 - xf) * (8 - yf), wb = xf * (8 - yf), wc = (8 - xf) * yf, wd = xf * yf;
+  if ((xi >= 0) & (yi >= 0) & (xi + w < pw) & (yi + h < ph)) {
+    for (int y = 0; y < h; ++y) {
+      const uint8_t* r0 = src + static_cast<int64_t>(yi + y) * stride + xi;
+      const uint8_t* r1 = r0 + stride;
+      uint8_t* to = out + y * ostride;
+      for (int x = 0; x < w; ++x) to[x] = static_cast<uint8_t>((wa * r0[x] + wb * r0[x + 1] + wc * r1[x] + wd * r1[x + 1] + 32) >> 6);
+    }
+    return;
+  }
   for (int y = 0; y < h; ++y) {
     const uint8_t* r0 = src + static_cast<int64_t>(clip3(0, ph - 1, yi + y)) * stride;
     const uint8_t* r1 = src + static_cast<int64_t>(clip3(0, ph - 1, yi + y + 1)) * stride;
     for (int x = 0; x < w; ++x) {
       const int x0 = clip3(0, pw - 1, xi + x), x1 = clip3(0, pw - 1, xi + x + 1);
-      const int v = ((8 - xf) * (8 - yf) * r0[x0] + xf * (8 - yf) * r0[x1] + (8 - xf) * yf * r1[x0] + xf * yf * r1[x1] + 32) >> 6;
+      const int v = (wa * r0[x0] + wb * r0[x1] + wc * r1[x0] + wd * r1[x1] + 32) >> 6;
       out[y * ostride + x] = static_cast<uint8_t>(v);
     }
+  }
+}
+
+void mc_chroma(const uint8_t* src, int stride, int pw, int ph, int xe, int ye, int w, int h, uint8_t* out, int ostride) {
+  switch (w) {
+    case 8: mc_chroma_width<8>(src, stride, pw, ph, xe, ye, w, h, out, ostride); break;
+    case 4: mc_chroma_width<4>(src, stride, pw, ph, xe, ye, w, h, out, ostride); break;
+    default: mc_chroma_width<0>(src, stride, pw, ph, xe, ye, w, h, out, ostride); break;
+  }
+}
+
+// The prediction of one list as it is (`p1` null), or the rounded mean of two (8-273), into the picture: rows of `W` samples, the predictions 16 apart.
+template <int W>
+[[gnu::always_inline]] inline void put_prediction(const uint8_t* p0, const uint8_t* p1, uint8_t* dst, int dstride, int rows) {
+  for (int y = 0; y < rows; ++y) {
+    uint8_t* to = dst + static_cast<int64_t>(y) * dstride;
+    if (!p1) {
+      __builtin_memcpy(to, p0 + y * 16, W);
+      continue;
+    }
+    for (int x = 0; x < W; ++x) to[x] = static_cast<uint8_t>((p0[y * 16 + x] + p1[y * 16 + x] + 1) >> 1);
   }
 }
 
@@ -482,6 +584,18 @@ void Core::mc_partition(int bx, int by, int w, int h) {
     } else {
       dst = (plane == 1 ? mb_u_ : mb_v_) + static_cast<int64_t>(by * 2) * mb_cs_ + bx * 2;
       dstride = mb_cs_;
+    }
+    // Without weights, which is nearly every stream: the prediction of one list as it is, or the rounded mean of the two.
+    if (!explicit_w && !implicit_w) {
+      const uint8_t* p0 = pred[used[0] ? 0 : 1][plane];
+      const uint8_t* p1 = used[0] && used[1] ? pred[1][plane] : nullptr;
+      switch (pwid) {
+        case 16: put_prediction<16>(p0, p1, dst, dstride, phei); break;
+        case 8: put_prediction<8>(p0, p1, dst, dstride, phei); break;
+        case 4: put_prediction<4>(p0, p1, dst, dstride, phei); break;
+        default: put_prediction<2>(p0, p1, dst, dstride, phei); break;
+      }
+      continue;
     }
     for (int y = 0; y < phei; ++y) {
       for (int x = 0; x < pwid; ++x) {
