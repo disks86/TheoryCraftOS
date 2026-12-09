@@ -633,6 +633,57 @@ void test_geometry_and_zorder() {
   CHECK((t.style(f) & WS_MAXIMIZE) && !(t.style(f) & WS_MINIMIZE));
   t.show(f, 9);
   CHECK(!(t.style(f) & WS_MAXIMIZE) && t.window_rect(f).l == 40 && t.window_rect(f).t == 50 && t.window_rect(f).r == 340);
+  // DefWindowProc drops a system command whose item of the system menu is greyed (0x29e: DefWindowProc; WM_SYSCOMMAND 0x112)
+  {
+    auto sys = [&](uint32_t w, uint32_t cmd) { t.clear_log(); t.svc(N::NtUserMessageCall, {w, 0x112, cmd, 0, 0, 0x29e, 0}); };
+    constexpr uint32_t SC_SIZE = 0xF000, SC_MINIMIZE = 0xF020, SC_MAXIMIZE = 0xF030, SC_CLOSE = 0xF060, SC_RESTORE = 0xF120;
+    // a hidden window made maximized (Chrome's, when it was closed maximized): SC_MAXIMIZE leaves it hidden and inactive, with no message at all
+    const uint32_t h = t.create("G", WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, 40, 50, 300, 200);
+    CHECK(h && (t.style(h) & WS_MAXIMIZE) && !(t.style(h) & WS_VISIBLE));
+    sys(h, SC_MAXIMIZE);
+    CHECK(!(t.style(h) & WS_VISIBLE) && (t.style(h) & WS_MAXIMIZE) && t.log.empty());
+    sys(h, SC_SIZE);      // (nor is a maximized window sized)
+    CHECK(t.log.empty());
+    sys(h, SC_RESTORE);      // Restore is not greyed for it: shown at its normal place
+    CHECK((t.style(h) & WS_VISIBLE) && !(t.style(h) & WS_MAXIMIZE) && t.saw(WM_WINDOWPOSCHANGED));
+    sys(h, SC_RESTORE);      // ... and now it is
+    CHECK(t.log.empty());
+    sys(h, SC_MAXIMIZE | 2);      // (the low four bits are not part of the command)
+    CHECK((t.style(h) & WS_MAXIMIZE) && t.saw(WM_SIZE));
+    sys(h, SC_RESTORE);
+    // no box in the style: no minimizing or maximizing; without WS_SYSMENU there is no menu to ask and the command goes through
+    const uint32_t nb = t.create("G", WS_CAPTION | WS_SYSMENU | WS_VISIBLE, 0, 0, 200, 100);
+    sys(nb, SC_MAXIMIZE);
+    CHECK(!(t.style(nb) & WS_MAXIMIZE) && t.log.empty());
+    sys(nb, SC_MINIMIZE);
+    CHECK(!(t.style(nb) & WS_MINIMIZE) && t.log.empty());
+    const uint32_t nm = t.create("G", WS_POPUP | WS_VISIBLE, 0, 0, 200, 100);
+    sys(nm, SC_MAXIMIZE);
+    CHECK((t.style(nm) & WS_MAXIMIZE) != 0);
+    // an item the program greyed or deleted: Close, and Minimize although the window could be minimized; enabled again it works
+    const uint32_t menu = t.svc32(N::NtUserGetSystemMenu, {h, 0});
+    CHECK(menu != 0);
+    t.svc(N::NtUserEnableMenuItem, {menu, SC_CLOSE, 1});      // MF_GRAYED
+    sys(h, SC_CLOSE);
+    CHECK(!t.saw(WM_CLOSE) && t.is_window(h));
+    t.svc(N::NtUserEnableMenuItem, {menu, SC_CLOSE, 0});
+    t.svc(N::NtUserDeleteMenu, {menu, SC_MINIMIZE, 0});
+    sys(h, SC_MINIMIZE);
+    CHECK(!(t.style(h) & WS_MINIMIZE) && t.log.empty());
+    // the menu's items follow the window's state when a command is checked: Maximize greyed by the program is enabled again for a window that can be maximized
+    t.svc(N::NtUserEnableMenuItem, {menu, SC_MAXIMIZE, 1});
+    sys(h, SC_MAXIMIZE);
+    CHECK((t.style(h) & WS_MAXIMIZE) != 0);
+    sys(h, SC_CLOSE);
+    CHECK(t.saw(WM_CLOSE));
+    // a class with CS_NOCLOSE has no Close
+    t.atom_class("NoClose", 0x200);
+    const uint32_t nc = t.create("NoClose", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 100);
+    sys(nc, SC_CLOSE);
+    CHECK(!t.saw(WM_CLOSE) && t.is_window(nc));
+    for (const uint32_t w : {nb, nm, nc}) t.svc(N::NtUserDestroyWindow, {w});
+    if (t.is_window(h)) t.svc(N::NtUserDestroyWindow, {h});
+  }
   // hide and show: the answer is the previous visibility, WM_SHOWWINDOW goes out on changes
   t.clear_log();
   CHECK(t.show(f, 0) == true && !(t.style(f) & WS_VISIBLE) && t.saw(WM_SHOWWINDOW));

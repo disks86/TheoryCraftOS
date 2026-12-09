@@ -633,6 +633,46 @@ uint32_t window_system_menu(uint32_t hwnd) {
   return system_menu_of(*s, hwnd, user::window_process(hwnd));
 }
 
+// DefWindowProc's check of a system command against the window's system menu, as Windows makes it before acting (xxxSysCommand: the menu is brought up to date
+// with the window's state, and a command whose item is greyed - or gone - is dropped). A window without WS_SYSMENU has no such menu and is not checked.
+bool system_command_disabled(uint32_t hwnd, uint32_t style, bool class_no_close, uint32_t command) {
+  constexpr uint32_t kWsSysMenu = 0x00080000u, kWsMaximize = 0x01000000u, kWsMinimize = 0x20000000u, kWsThickFrame = 0x00040000u, kWsMinimizeBox = 0x00020000u,
+                     kWsMaximizeBox = 0x00010000u;
+  constexpr uint32_t kScSize = 0xF000, kScMove = 0xF010, kScMinimize = 0xF020, kScMaximize = 0xF030, kScClose = 0xF060, kScRestore = 0xF120;
+  if (!(style & kWsSysMenu)) return false;
+  const bool placed = (style & (kWsMaximize | kWsMinimize)) != 0;      // maximized or minimized
+  // (the same states the system menu shows when it opens: user32's sysmenu_update)
+  struct Rule { uint32_t id; bool enabled; };
+  const Rule rules[] = {{kScRestore, placed},
+                        {kScMove, !placed},
+                        {kScSize, (style & kWsThickFrame) && !placed},
+                        {kScMinimize, (style & kWsMinimizeBox) && !(style & kWsMinimize)},
+                        {kScMaximize, (style & kWsMaximizeBox) && !(style & kWsMaximize)},
+                        {kScClose, !class_no_close}};
+  const Rule* rule = nullptr;
+  for (const Rule& r : rules) rule = r.id == command ? &r : rule;
+  if (!rule) return false;      // (not a command of the menu's standard items: SC_KEYMENU, SC_SCREENSAVE, ...)
+  // The window's own copy of the menu (the program asked for it, and may have greyed or deleted items): its items follow the window's state, but for Close, whose
+  // state is the program's alone; then the item decides.
+  if (g_menus) {
+    MenuState& s = *g_menus;
+    for (const WindowMenu& w : s.system_menus.view()) {
+      if (w.hwnd != hwnd) continue;
+      for (const Rule& r : rules) {
+        if (r.id == kScClose) continue;
+        uint32_t holder = w.menu;
+        uint64_t index = 0;
+        if (MenuItem* item = find_item(s, &holder, r.id, 0, &index)) item->state = (item->state & ~kMfsGrayedBits) | (r.enabled ? 0 : kMfsGrayedBits);
+      }
+      uint32_t holder = w.menu;
+      uint64_t index = 0;
+      const MenuItem* item = find_item(s, &holder, command, 0, &index);
+      return !item || (item->state & kMfsGrayedBits) != 0 || !rule->enabled;      // (a deleted item counts as greyed: GetMenuState answers -1)
+    }
+  }
+  return !rule->enabled;
+}
+
 void menu_window_destroyed(uint32_t hwnd) {
   if (!g_menus) return;
   MenuState& s = *g_menus;

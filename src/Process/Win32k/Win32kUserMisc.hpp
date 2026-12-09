@@ -217,6 +217,10 @@ uint32_t taskman_window();
 uint32_t window_menu(uint32_t hwnd);
 // The window's system menu, made on first use (GetSystemMenu); 0 if the window does not exist.
 uint32_t window_system_menu(uint32_t hwnd);
+// Whether DefWindowProc drops WM_SYSCOMMAND `command` (SC_SIZE, SC_MOVE, SC_MINIMIZE, SC_MAXIMIZE, SC_RESTORE or SC_CLOSE, its low four bits cleared) for a window of
+// this style: its item of the window's system menu is greyed or deleted. The menu's items are first set to what the window's state allows (Maximize is greyed for
+// a maximized window, Restore for one neither maximized nor minimized, ...), as when the menu opens. `class_no_close`: the class has CS_NOCLOSE.
+[[nodiscard]] bool system_command_disabled(uint32_t hwnd, uint32_t style, bool class_no_close, uint32_t command);
 // The entries of an accelerator table, for TranslateAccelerator.
 struct AcceleratorEntry { uint8_t virt = 0; uint16_t key = 0, command = 0; };
 bool accelerator_entries(uint32_t table, List<AcceleratorEntry>* out);

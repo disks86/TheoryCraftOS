@@ -252,6 +252,14 @@ uint64_t def_window_proc_entry(Call& call, uint32_t hwnd, uint32_t msg, uint64_t
       break;
     case WM_SYSCOMMAND: {
       const uint32_t cmd = uint32_t(wparam) & 0xFFF0;
+      // A command whose item of the system menu is greyed does nothing, as on Windows: SC_MAXIMIZE for a window that is maximized already (Chrome sends it to
+      // the hidden window it created with WS_MAXIMIZE, and must not see that window shown and activated before it is set up), SC_RESTORE for one that is
+      // neither maximized nor minimized, a command the window's style has no box for, an item the program greyed or deleted.
+      constexpr uint32_t kCsNoClose = 0x0200;
+      // (a press on the caption - SC_MOVE with HTCAPTION in the low bits - is left to the desktop, which drags a maximized window out of its place as
+      // Windows does although Move is greyed for it)
+      const bool caption_drag = cmd == SC_MOVE && (uint32_t(wparam) & 0xF) == wn::HTCAPTION;
+      if (!caption_drag && user_misc::system_command_disabled(hwnd, w->style, w->cls && (w->cls->style & kCsNoClose), cmd)) break;
       if (cmd == (SC_CLOSE & 0xFFF0)) {
         // WM_CLOSE, sent to the window
         add_note(*op, hwnd, wn::WM_CLOSE, 0, 0);
