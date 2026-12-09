@@ -47,6 +47,7 @@
 #include "Desktop/AppManager.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
+#include "Desktop/TransferClient.hpp"
 #include "Desktop/Notepad.hpp"
 #include "Desktop/NotificationLog.hpp"
 #include "Database/DatabaseManager.hpp"
@@ -106,7 +107,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -273,6 +274,15 @@ class Desktop {
   AppManager* open_app_manager(gui::TabFrame* into = nullptr);
   AppManager& app_manager() { return app_manager_; }
   uint32_t todo_count() const;
+  // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
+  TransferClient* open_transfer_client(gui::TabFrame* into = nullptr);
+  TransferClient& transfer_client() { return transfer_; }
+  uint32_t transfer_client_count() const;
+  // The servers saved by name and the identities of the servers accepted, kept in /AppStore/FileTransfer once set_file_system() has been called.
+  TransferSites& transfer_sites() { return *transfer_sites_; }
+  // The way to the settings of the network file systems behind /SFTP and /FTPS (nullptr: File Transfer cannot connect). It must outlive the desktop.
+  // The identities kept in transfer_sites() are given to it.
+  void set_transfer_access(ITransferAccess* access);
   // The to-do items, kept in /AppStore/Todo once set_file_system() has been called (before that, in memory only).
   TodoStore& todo_store() { return *todo_store_; }
   ComputerManager& computer_manager() { return computer_manager_; }
@@ -422,6 +432,7 @@ class Desktop {
   static void on_calendar(void* self, gui::Control&);
   static void on_calendar_toast(void* self, gui::Control&);
   static void on_todo(void* self, gui::Control&);
+  static void on_transfer_client(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
@@ -502,6 +513,7 @@ class Desktop {
   void setup_calculator(Calculator& calculator);
   void setup_calendar(Calendar& calendar);
   void setup_todo(Todo& todo);
+  void setup_transfer_client(TransferClient& client);
   void reap_closed();
   // Opens a program window of kind `app` (a kApp... value) in `into` or a window of its own, showing `path` if that still exists.
   gui::Frame* open_app(uint8_t app, gui::TabFrame* into, StringView path);
@@ -565,6 +577,9 @@ class Desktop {
   Calendar calendar_;
   UniquePointer<TodoStore> todo_store_;   // (before the to-do windows, which show it)
   Todo todo_;
+  UniquePointer<TransferSites> transfer_sites_;   // (before the File Transfer windows, which show it)
+  ITransferAccess* transfer_access_ = nullptr;
+  TransferClient transfer_;
   appman::INetwork* appman_network_ = nullptr;
   appman::ISetupHost* appman_setup_ = nullptr;
   AppManager app_manager_;
@@ -616,6 +631,7 @@ class Desktop {
   List<UniquePointer<Calculator>> extra_calculators_;
   List<UniquePointer<Calendar>> extra_calendars_;
   List<UniquePointer<Todo>> extra_todos_;
+  List<UniquePointer<TransferClient>> extra_transfers_;
   List<UniquePointer<gui::TabFrame>> hosts_;   // the tabbed windows
   List<UniquePointer<InstalledEntry>> installed_apps_;
   List<InstalledEntry*> listed_apps_;        // the ones in the menu now, in menu order

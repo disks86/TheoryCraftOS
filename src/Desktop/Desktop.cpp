@@ -75,6 +75,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       calendar_(allocator),
       todo_store_(UniquePointer<TodoStore>::make(allocator, allocator, nullptr)),
       todo_(allocator),
+      transfer_sites_(UniquePointer<TransferSites>::make(allocator, allocator, nullptr)),
+      transfer_(allocator),
       app_manager_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
@@ -103,6 +105,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_calculators_(allocator),
       extra_calendars_(allocator),
       extra_todos_(allocator),
+      extra_transfers_(allocator),
       hosts_(allocator),
       installed_apps_(allocator),
       listed_apps_(allocator),
@@ -131,6 +134,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Calculator", {&Desktop::on_calculator, this});
   start_.menu().add_item("Calendar", {&Desktop::on_calendar, this});
   start_.menu().add_item("To-Do", {&Desktop::on_todo, this});
+  start_.menu().add_item("File Transfer", {&Desktop::on_transfer_client, this});
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
@@ -199,6 +203,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_calculator(calculator_);
   setup_calendar(calendar_);
   setup_todo(todo_);
+  setup_transfer_client(transfer_);
   app_manager_.set_app_kind(kAppAppManager);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
@@ -441,9 +446,19 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
       for (auto& t : extra_todos_) t->set_store(items.get());
       todo_store_ = util::move(items);
     }
+    // And the servers File Transfer knows by name, with the identities accepted for them (/AppStore/FileTransfer).
+    UniquePointer<TransferSites> sites = UniquePointer<TransferSites>::make(allocator_, allocator_, fs);
+    if (sites) {
+      transfer_.set_sites(sites.get());
+      for (auto& t : extra_transfers_) t->set_sites(sites.get());
+      transfer_sites_ = util::move(sites);
+      if (transfer_access_ && transfer_access_->trust()) transfer_sites_->load_known_hosts(*transfer_access_->trust());
+    }
   });
   media_player_.set_file_system(fs);
   file_dialog_.set_file_system(fs);
+  transfer_.set_file_system(fs);
+  for (auto& t : extra_transfers_) t->set_file_system(fs);
   app_manager_.set_services(fs, appman_network_, appman_setup_);      // (the programs it installs go in /Linux and /Windows of this file system)
   request_app_scan();   // the installed applications of this filesystem, for the Start menu
 }
@@ -711,6 +726,34 @@ void Desktop::setup_terminal(Terminal& terminal) {
 
 void Desktop::setup_calculator(Calculator& calculator) { calculator.set_app_kind(kAppCalculator); }
 
+void Desktop::setup_transfer_client(TransferClient& client) {
+  client.set_app_kind(kAppTransfer);
+  client.set_notices(&notice_dialog_);
+  client.set_clock(&now_us_);
+  client.set_sites(transfer_sites_.get());
+  client.set_access(transfer_access_);
+  client.set_file_system(fs_);
+}
+
+void Desktop::set_transfer_access(ITransferAccess* access) {
+  window_.locked([&] {
+    transfer_access_ = access;
+    transfer_.set_access(access);
+    for (auto& t : extra_transfers_) t->set_access(access);
+    if (access && access->trust() && transfer_sites_) transfer_sites_->load_known_hosts(*access->trust());
+  });
+}
+
+TransferClient* Desktop::open_transfer_client(TabFrame* into) { return open_instance(transfer_, extra_transfers_, &Desktop::setup_transfer_client, into); }
+
+uint32_t Desktop::transfer_client_count() const {
+  uint32_t n = transfer_.manager() ? 1 : 0;
+  for (const auto& e : extra_transfers_) n += e->manager() ? 1 : 0;
+  return n;
+}
+
+void Desktop::on_transfer_client(void* self, Control&) { static_cast<Desktop*>(self)->open_transfer_client(); }
+
 void Desktop::setup_todo(Todo& todo) {
   todo.set_app_kind(kAppTodo);
   todo.set_store(todo_store_.get());
@@ -808,6 +851,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppCalculator: d->open_calculator(host); break;
     case kAppCalendar: d->open_calendar(host); break;
     case kAppTodo: d->open_todo(host); break;
+    case kAppTransfer: d->open_transfer_client(host); break;
     case kAppAppManager: d->open_app_manager(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
@@ -854,6 +898,7 @@ void Desktop::reap_closed() {
     sweep(extra_calculators_);
     sweep(extra_calendars_);
     sweep(extra_todos_);
+    sweep(extra_transfers_);
     sweep(hosts_);
   });
 }

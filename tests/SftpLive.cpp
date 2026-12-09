@@ -17,10 +17,13 @@
  */
 
 // Command-line SFTP client for trying SftpFileSystem against real servers (and tests/sftp_test_server.py) on the machine's own sockets:
-//   SftpLive [--user U] [--password P] [--pin HEX] COMMAND ARGS...
+//   SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] COMMAND ARGS...
 //   ls PATH | stat PATH | cat PATH | put PATH LOCALFILE | write PATH TEXT | append PATH TEXT | rm PATH | mkdir PATH | mv FROM TO | truncate PATH SIZE
+//   touch PATH SECONDS | readonly PATH 0|1 | created PATH SECONDS
 // PATH is a path in the SFTP filesystem: /server[:port]/dir/file. `info` connects and says what was agreed. --pin: the host key fingerprint
-// (SHA-256, hex) to expect from the first server in the path. Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
+// (SHA-256, hex) to expect from the first server in the path. --ask: the server's host key is not trusted until confirmed (the command then
+// fails with "untrusted host"); --confirm: the same, and the key the server showed is printed and confirmed before the command runs. touch
+// sets the modification time (seconds since 1970). Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +52,8 @@ struct UrandomEntropy final : crypto::IEntropySource {
   }
 };
 
+static uint64_t host_clock(void*) { return static_cast<uint64_t>(time(nullptr)); }
+
 static int fail(const char* what, Status s) {
   printf("FAILED %s: %s\n", what, status_name(s));
   return 1;
@@ -63,17 +68,20 @@ int main(int argc, char** argv) {
   if (!rng.initialize()) { fprintf(stderr, "no entropy\n"); return 2; }
   HostTrust trust(alloc);
   SftpFileSystem fs(net, alloc, rng, trust);
+  set_unix_clock(host_clock, nullptr);   // (the year of a listing's "Jan  2 12:34" is told from it)
   std::string user, password, pin;
-  bool have_user = false;
+  bool have_user = false, ask = false, confirm = false;
   int i = 1;
   for (; i < argc; ++i) {
     const std::string a = argv[i];
     if (a == "--user" && i + 1 < argc) { user = argv[++i]; have_user = true; }
     else if (a == "--password" && i + 1 < argc) { password = argv[++i]; have_user = true; }
     else if (a == "--pin" && i + 1 < argc) { pin = argv[++i]; }
+    else if (a == "--ask") { ask = true; }
+    else if (a == "--confirm") { ask = confirm = true; }
     else break;
   }
-  if (i >= argc) { fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] COMMAND ARGS...\n"); return 2; }
+  if (i >= argc) { fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] COMMAND ARGS...\n"); return 2; }
   const std::string cmd = argv[i++];
   auto arg = [&](int k) { return k < argc ? std::string(argv[k]) : std::string(); };
   const std::string path = arg(i);
@@ -88,6 +96,23 @@ int main(int argc, char** argv) {
       SftpFileSystem::trust_key(host, &key);
       trust.check(key.view(), fp);
     }
+    if (ask) {
+      String key(alloc);
+      if (!SftpFileSystem::trust_key(host, &key) || !trust.ask_first(key.view())) { fprintf(stderr, "out of memory\n"); return 2; }
+      if (confirm) {   // what a program does that asks its user: connect, show what the server offered, take the answer, connect again
+        const std::string top = path.substr(0, slash == std::string::npos ? path.size() : slash);
+        DirectoryEntry e;
+        const Status first = fs.stat(StringView(top.data(), top.size()), &e);
+        uint8_t offered[32];
+        bool changed = false;
+        if (first == Status::UntrustedHost && trust.pending(key.view(), offered, &changed)) {
+          printf("pending ");
+          for (uint8_t b : offered) printf("%02x", b);
+          printf(" changed=%d\n", changed ? 1 : 0);
+          if (!trust.confirm(key.view())) return fail("confirm", first);
+        }
+      }
+    }
   }
   auto sv = [](const std::string& s) { return StringView(s.data(), s.size()); };
   if (cmd == "info") {
@@ -100,14 +125,16 @@ int main(int argc, char** argv) {
     Status s = fs.open_directory(sv(path), &dir);
     if (s != Status::Ok) return fail("open_directory", s);
     DirectoryEntry e;
-    while ((s = dir->next(&e)) == Status::Ok) printf("%s%s %llu\n", e.name.c_str(), e.type == NodeType::Directory ? "/" : "", (unsigned long long)e.size);
+    while ((s = dir->next(&e)) == Status::Ok)
+      printf("%s%s %llu mtime=%llu\n", e.name.c_str(), e.type == NodeType::Directory ? "/" : "", (unsigned long long)e.size, (unsigned long long)e.modified);
     return s == Status::EndOfDirectory ? 0 : fail("next", s);
   }
   if (cmd == "stat") {
     DirectoryEntry e;
     const Status s = fs.stat(sv(path), &e);
     if (s != Status::Ok) return fail("stat", s);
-    printf("%s %s %llu%s\n", e.name.c_str(), e.type == NodeType::Directory ? "directory" : "file", (unsigned long long)e.size, e.read_only ? " read-only" : "");
+    printf("%s %s %llu mtime=%llu%s\n", e.name.c_str(), e.type == NodeType::Directory ? "directory" : "file", (unsigned long long)e.size, (unsigned long long)e.modified,
+           e.read_only ? " read-only" : "");
     return 0;
   }
   if (cmd == "cat") {
@@ -155,6 +182,15 @@ int main(int argc, char** argv) {
     if (s != Status::Ok) return fail("open_file", s);
     s = f->resize(strtoull(arg(i + 1).c_str(), nullptr, 10));
     return s == Status::Ok ? 0 : fail("resize", s);
+  }
+  if (cmd == "touch" || cmd == "readonly" || cmd == "created") {
+    MetadataChange change;
+    const uint64_t value = strtoull(arg(i + 1).c_str(), nullptr, 10);
+    if (cmd == "touch") { change.set_modified = true; change.modified = value; }
+    else if (cmd == "readonly") { change.set_read_only = true; change.read_only = value != 0; }
+    else { change.set_created = true; change.created = value; }
+    const Status s = fs.set_metadata(sv(path), change);
+    return s == Status::Ok ? 0 : fail("set_metadata", s);
   }
   if (cmd == "rm") { const Status s = fs.remove(sv(path)); return s == Status::Ok ? 0 : fail("remove", s); }
   if (cmd == "mkdir") { const Status s = fs.create_directory(sv(path)); return s == Status::Ok ? 0 : fail("create_directory", s); }

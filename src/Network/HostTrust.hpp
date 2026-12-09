@@ -18,6 +18,10 @@
 
 // Trust on first use: the identity (a fingerprint of the host key or certificate) a server showed the first time is remembered for as long as the
 // program runs; a different one later is a server that is not who it was. Keys are made up by the caller ("sftp:name:port").
+// A program that wants to ask its user first marks the key (ask_first): the first identity is then only noted as pending, check() answers
+// Unconfirmed, and confirm() makes it the trusted one. An identity that differs from the trusted one is noted as pending too (Changed), so that
+// the user can be shown it and accept the change with confirm(). The trusted identities can be saved and loaded (for_each_trusted, restore);
+// version() says when there is something new to save.
 #pragma once
 #include "Kernel/Sync.hpp"
 #include "Utility/Move.hpp"
@@ -30,42 +34,166 @@ class HostTrust {
  public:
   explicit HostTrust(allocators::IAllocator& allocator) : allocator_(allocator), entries_(allocator) {}
 
-  enum class Result : uint8_t { New, Match, Changed, OutOfMemory };
+  enum class Result : uint8_t { New, Match, Changed, OutOfMemory, Unconfirmed };
   static constexpr uint32_t kFingerprintSize = 32;
 
-  // Remembers `fingerprint` (32 bytes) for `key` the first time (New); later answers Match if it is the same and Changed if it is not.
+  // Remembers `fingerprint` (32 bytes) for `key` the first time (New); later answers Match if it is the same and Changed if it is not. For a key
+  // marked with ask_first() that has no trusted fingerprint yet the answer is Unconfirmed instead of New. With Changed and Unconfirmed the
+  // fingerprint is kept as the pending one (see pending(), confirm()) and nothing else changes.
   Result check(StringView key, const uint8_t* fingerprint) {
     kernel::ScopedRecursiveMutex lock(mutex_);
-    for (Entry& e : entries_.view()) {
-      if (!e.key.view().equals(key)) continue;
-      uint8_t diff = 0;
-      for (uint32_t i = 0; i < kFingerprintSize; ++i) diff |= e.fingerprint[i] ^ fingerprint[i];
-      return diff == 0 ? Result::Match : Result::Changed;
+    Entry* e = find(key);
+    if (!e) {
+      Entry made(allocator_);
+      if (!made.key.assign(key)) [[unlikely]] return Result::OutOfMemory;
+      copy(made.trusted, fingerprint);
+      made.has_trusted = true;
+      if (!entries_.push_back(util::move(made))) [[unlikely]] return Result::OutOfMemory;
+      ++version_;
+      return Result::New;
     }
-    Entry e(allocator_);
-    if (!e.key.assign(key)) [[unlikely]] return Result::OutOfMemory;
-    for (uint32_t i = 0; i < kFingerprintSize; ++i) e.fingerprint[i] = fingerprint[i];
-    return entries_.push_back(util::move(e)) ? Result::New : Result::OutOfMemory;
+    if (e->has_trusted) {
+      if (same(e->trusted, fingerprint)) {
+        e->has_pending = false;   // (the server is who it was: an identity refused earlier is not waiting for an answer any more)
+        return Result::Match;
+      }
+      copy(e->pending, fingerprint);
+      e->has_pending = true;
+      return Result::Changed;
+    }
+    if (e->ask) {
+      copy(e->pending, fingerprint);
+      e->has_pending = true;
+      return Result::Unconfirmed;
+    }
+    copy(e->trusted, fingerprint);
+    e->has_trusted = true;
+    ++version_;
+    return Result::New;
   }
-  // Forgets what was remembered for `key`: the next visit is a first one (a user who knows the server's key really changed says so).
+  // From now on the first identity `key` shows is not trusted until confirm() says so. A key that has a trusted fingerprint keeps it. False only
+  // when memory ran out.
+  [[nodiscard]] bool ask_first(StringView key) {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    Entry* e = find(key);
+    if (e) {
+      e->ask = true;
+      return true;
+    }
+    Entry made(allocator_);
+    if (!made.key.assign(key)) [[unlikely]] return false;
+    made.ask = true;
+    return entries_.push_back(util::move(made));
+  }
+  // The last identity the server showed that was not accepted (32 bytes to `fingerprint`); *changed says whether a different one is trusted.
+  // False if there is none.
+  bool pending(StringView key, uint8_t* fingerprint, bool* changed) const {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    const Entry* e = find(key);
+    if (!e || !e->has_pending) return false;
+    copy(fingerprint, e->pending);
+    *changed = e->has_trusted;
+    return true;
+  }
+  // The pending identity becomes the trusted one (in place of the one before, if there was one). False if nothing is pending.
+  bool confirm(StringView key) {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    Entry* e = find(key);
+    if (!e || !e->has_pending) return false;
+    copy(e->trusted, e->pending);
+    e->has_trusted = true;
+    e->has_pending = false;
+    ++version_;
+    return true;
+  }
+  // Whether `key` has a trusted fingerprint; it is copied to `fingerprint` (32 bytes) unless that is null.
+  bool known(StringView key, uint8_t* fingerprint) const {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    const Entry* e = find(key);
+    if (!e || !e->has_trusted) return false;
+    if (fingerprint) copy(fingerprint, e->trusted);
+    return true;
+  }
+  // Makes `fingerprint` (32 bytes) the trusted one of `key`, as when the known hosts saved earlier are loaded; what was pending for the key is
+  // dropped. False only when memory ran out.
+  [[nodiscard]] bool restore(StringView key, const uint8_t* fingerprint) {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    Entry* e = find(key);
+    if (!e) {
+      Entry made(allocator_);
+      if (!made.key.assign(key)) [[unlikely]] return false;
+      copy(made.trusted, fingerprint);
+      made.has_trusted = true;
+      if (!entries_.push_back(util::move(made))) [[unlikely]] return false;
+      ++version_;
+      return true;
+    }
+    e->has_pending = false;
+    if (e->has_trusted && same(e->trusted, fingerprint)) return true;
+    copy(e->trusted, fingerprint);
+    e->has_trusted = true;
+    ++version_;
+    return true;
+  }
+  // Forgets everything about `key` (the trusted fingerprint, the pending one, ask_first): the next visit is a first one (a user who knows the
+  // server's key really changed says so).
   void forget(StringView key) {
     kernel::ScopedRecursiveMutex lock(mutex_);
     for (uint64_t i = 0; i < entries_.count(); ++i)
       if (entries_[i].key.view().equals(key)) {
+        version_ += entries_[i].has_trusted;
         entries_.remove_at(i);
         return;
       }
+  }
+  // Calls f(StringView key, const uint8_t* fingerprint) for every trusted fingerprint (32 bytes each), with the lock held: `f` must not call
+  // back into this object's changing functions.
+  template <class F>
+  void for_each_trusted(F&& f) const {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    for (const Entry& e : entries_.view())
+      if (e.has_trusted) f(e.key.view(), static_cast<const uint8_t*>(e.trusted));
+  }
+  // Goes up whenever the set of trusted fingerprints changes (a first visit, confirm, restore, forget): a program that saves them compares
+  // it with the value it saved at.
+  uint64_t version() const {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    return version_;
   }
 
  private:
   struct Entry {
     explicit Entry(allocators::IAllocator& a) : key(a) {}
     String key;
-    uint8_t fingerprint[kFingerprintSize] = {};
+    uint8_t trusted[kFingerprintSize] = {};
+    uint8_t pending[kFingerprintSize] = {};
+    bool has_trusted = false;
+    bool has_pending = false;
+    bool ask = false;           // the first identity waits for confirm()
   };
+  Entry* find(StringView key) {
+    for (Entry& e : entries_.view())
+      if (e.key.view().equals(key)) return &e;
+    return nullptr;
+  }
+  const Entry* find(StringView key) const {
+    for (const Entry& e : entries_.view())
+      if (e.key.view().equals(key)) return &e;
+    return nullptr;
+  }
+  static void copy(uint8_t* to, const uint8_t* from) {
+    for (uint32_t i = 0; i < kFingerprintSize; ++i) to[i] = from[i];
+  }
+  // (every byte is looked at, whatever the first difference)
+  static bool same(const uint8_t* a, const uint8_t* b) {
+    uint8_t diff = 0;
+    for (uint32_t i = 0; i < kFingerprintSize; ++i) diff |= a[i] ^ b[i];
+    return diff == 0;
+  }
   allocators::IAllocator& allocator_;
-  kernel::RecursiveMutex mutex_;
+  mutable kernel::RecursiveMutex mutex_;
   List<Entry> entries_;
+  uint64_t version_ = 0;
 };
 
 }  // namespace network

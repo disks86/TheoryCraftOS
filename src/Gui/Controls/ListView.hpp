@@ -65,6 +65,13 @@ class ListView : public Control {
   uint32_t item_count() const { return model_.row_count(); }
   ItemIcon item_icon(uint32_t item) const { return item < icons_.count() ? static_cast<ItemIcon>(icons_[item]) : ItemIcon::File; }
   bool item_text(uint32_t item, uint32_t column, String* out) const { return model_.cell_text(item, column, out); }
+  // Replaces one cell of an item (a status that changes); the selection and the scroll position stay. False if there is no such cell or memory ran out.
+  bool set_item_text(uint32_t item, uint32_t column, StringView text) {
+    UiGuard lock(this);
+    if (!model_.set_cell(item, column, text)) return false;
+    invalidate();
+    return true;
+  }
 
   // Whether Ctrl+C copies the selected item's cells (default); a program with a better idea of what to copy turns it off.
   void set_copy_enabled(bool enabled) { UiGuard lock(this); copy_enabled_ = enabled; }

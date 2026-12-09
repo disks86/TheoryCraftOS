@@ -181,6 +181,7 @@ struct Screen {
 #include "UiGuide/Toolkit.inc"
 #include "UiGuide/Editors.inc"
 #include "UiGuide/Files.inc"
+#include "UiGuide/Transfer.inc"
 #include "UiGuide/Tools.inc"
 #include "UiGuide/Settings.inc"
 #include "UiGuide/Browser.inc"
@@ -191,6 +192,7 @@ int main() {
   ui_guide_toolkit();
   ui_guide_editors();
   ui_guide_files();
+  ui_guide_transfer();
   ui_guide_tools();
   ui_guide_settings();
   ui_guide_browser();

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # A small SFTP server for testing, built on paramiko: password login (alice / secret) and a folder served as the root. The host key is made on
-# the first run in the given directory: --key rsa, ecdsa or ed25519. Usage: sftp_test_server.py PORT ROOT KEYDIR [--key TYPE] [--cipher NAME] [--mac NAME]
+# the first run in the given directory (with ssh-keygen, or without it where there is none): --key rsa, ecdsa or ed25519. Usage: sftp_test_server.py PORT ROOT KEYDIR [--key TYPE] [--cipher NAME] [--mac NAME]
 # (--cipher / --mac limit what the server offers, e.g. aes256-ctr, hmac-sha2-512)
 # Prints "fingerprint HEX" (SHA-256 of the host key blob) once it listens.
-import hashlib, os, socket, stat, subprocess, sys, threading
+import hashlib, os, shutil, socket, stat, subprocess, sys, threading
 import paramiko
 if os.environ.get("SFTP_LOG"): paramiko.util.log_to_file(os.environ["SFTP_LOG"], "DEBUG")
 
@@ -12,7 +12,15 @@ keytype = sys.argv[sys.argv.index("--key") + 1] if "--key" in sys.argv else "ed2
 os.makedirs(keydir, exist_ok=True)
 path = os.path.join(keydir, "host_" + keytype)
 if not os.path.exists(path):
-    subprocess.run(["ssh-keygen", "-q", "-t", keytype, "-N", ""] + (["-m", "PEM"] if keytype != "ed25519" else []) + ["-f", path], check=True)
+    if shutil.which("ssh-keygen"):
+        subprocess.run(["ssh-keygen", "-q", "-t", keytype, "-N", ""] + (["-m", "PEM"] if keytype != "ed25519" else []) + ["-f", path], check=True)
+    elif keytype == "rsa": paramiko.RSAKey.generate(2048).write_private_key_file(path)
+    elif keytype == "ecdsa": paramiko.ECDSAKey.generate().write_private_key_file(path)
+    else:   # (a machine without OpenSSH: paramiko cannot make this kind itself)
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        with open(path, "wb") as f:
+            f.write(ed25519.Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
 host_key = {"rsa": paramiko.RSAKey, "ecdsa": paramiko.ECDSAKey, "ed25519": paramiko.Ed25519Key}[keytype](filename=path)
 
 def real(p):
@@ -75,6 +83,12 @@ class Files(paramiko.SFTPServerInterface):
         except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         return paramiko.SFTP_OK
     def chattr(self, p, attr):
+        try:
+            full = real(p)
+            if attr.st_size is not None: os.truncate(full, attr.st_size)
+            if attr.st_mode is not None: os.chmod(full, attr.st_mode & 0o7777)
+            if attr.st_mtime is not None: os.utime(full, (attr.st_mtime if attr.st_atime is None else attr.st_atime, attr.st_mtime))
+        except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         return paramiko.SFTP_OK
     def canonicalize(self, p):
         return "/" + os.path.relpath(real(p), root).replace(".", "", 1) if p != "/" else "/"

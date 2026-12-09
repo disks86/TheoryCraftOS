@@ -616,6 +616,47 @@ static bool on_password_login(void* context, StringView server, StringView user,
   return true;
 }
 
+// File Transfer's way to the settings of the SFTP and FTP file systems (desktop::ITransferAccess): who signs in to a server, how an FTP
+// connection is secured, and the identities of the servers accepted so far.
+class TransferAccess final : public desktop::ITransferAccess {
+ public:
+  TransferAccess(allocators::IAllocator& allocator, network::SftpFileSystem& sftp, network::FtpFileSystem& ftp, network::HostTrust& trust)
+      : allocator_(allocator), sftp_(sftp), ftp_(ftp), trust_(trust) {}
+
+  void sign_in(const desktop::Site& site, StringView user, StringView password, bool has_login) override {
+    String server(allocator_);
+    if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return;
+    if (site.protocol == desktop::SiteProtocol::Sftp) {
+      sftp_.forget(server.view());
+      if (has_login) sftp_.set_credentials(server.view(), user, password);
+      return;
+    }
+    static constexpr network::FtpSecurity kSecurity[desktop::kSiteProtocolCount] = {network::FtpSecurity::Auto, network::FtpSecurity::ExplicitTls, network::FtpSecurity::ImplicitTls,
+                                                                                  network::FtpSecurity::Plain};
+    ftp_.forget(server.view());
+    ftp_.set_security(server.view(), kSecurity[static_cast<uint8_t>(site.protocol) % desktop::kSiteProtocolCount]);
+    if (has_login) ftp_.set_credentials(server.view(), user, password);
+  }
+  void sign_out(const desktop::Site& site) override {
+    String server(allocator_);
+    if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return;
+    if (site.protocol == desktop::SiteProtocol::Sftp) sftp_.forget(server.view());
+    else ftp_.forget(server.view());
+  }
+  bool trust_key(const desktop::Site& site, String* key) override {
+    String server(allocator_);
+    if (site.protocol == desktop::SiteProtocol::FtpPlain || !desktop::TransferSites::server_name(site, &server)) return false;   // (a plain connection shows no identity)
+    return site.protocol == desktop::SiteProtocol::Sftp ? network::SftpFileSystem::trust_key(server.view(), key) : network::FtpFileSystem::trust_key(server.view(), key);
+  }
+  network::HostTrust* trust() override { return &trust_; }
+
+ private:
+  allocators::IAllocator& allocator_;
+  network::SftpFileSystem& sftp_;
+  network::FtpFileSystem& ftp_;
+  network::HostTrust& trust_;
+};
+
 struct NfsLoginContext {
   network::NfsFileSystem* nfs;
 };
@@ -2016,6 +2057,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     ftp_environment.trust = &host_trust;
     network::FtpFileSystem ftps(smb_network, shared_allocator, ftp_environment);
     PasswordLoginContext<network::FtpFileSystem> ftps_login{&ftps};
+    TransferAccess transfer_access(shared_allocator, sftp, ftps, host_trust);
+    desktop.set_transfer_access(&transfer_access);
     sync_wall_clock(st);
     filesystem::set_unix_clock(wall_clock_seconds, nullptr);   // before the volumes are mounted: they stamp what they create
     SystemFileSystem explorer_files(shared_allocator, storage);
@@ -3057,6 +3100,135 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AppManSelfTest appman_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &desktop};
     kernel::detach(kernel::spawn(&AppManSelfTest::main, &appman_selftest, "appman-selftest"));
+#endif
+#ifdef TCOS_FILETRANSFER_SELFTEST
+    // The build asked for File Transfer's whole path to be tried (tests/filetransfer_qemu.sh): once the network is up, the window is opened and
+    // told to connect to the server TCOS_FILETRANSFER_SELFTEST names (an address with user and password, e.g. sftp://alice:secret@10.0.2.2:2222/),
+    // the server's identity is accepted as a user would (its fingerprint goes to the debug console, for the script to compare), a file made here is
+    // uploaded and the server's hello.txt is downloaded - through the window's own commands, its engine's worker thread and the kernel's network.
+    struct FileTransferSelfTest {
+      allocators::IAllocator* allocator;
+      filesystem::IFileSystem* files;
+      desktop::Desktop* shell;
+      enum : uint64_t { kUploadBytes = 3 * 1024 * 1024 + 123 };   // (a local class has no static members)
+      const char* const kUploadName = "transfer-selftest.bin";
+
+      static int32_t row_of(allocators::IAllocator& allocator, gui::ListView& list, StringView name) {
+        String cell(allocator);
+        for (uint32_t i = 0; i < list.item_count(); ++i)
+          if (list.item_text(i, 0, &cell) && cell.view().equals(name)) return static_cast<int32_t>(i);
+        return -1;
+      }
+      // Waits (at most `seconds`) for the queue to run empty; true if nothing failed.
+      bool queue_done(desktop::TransferClient& client, uint32_t seconds) {
+        for (uint32_t i = 0; i < seconds * 10; ++i) {
+          kernel::sleep_ms(100);
+          const desktop::TransferEngine::Totals totals = client.engine().totals();
+          if (totals.waiting() == 0) return totals.failed + totals.cancelled == 0 && totals.done > 0;
+        }
+        return false;
+      }
+      // Chooses `name` on a side once it is listed, and runs `command` on it.
+      bool transfer(desktop::TransferClient& client, desktop::TransferClient::PaneId side, StringView name) {
+        for (uint32_t i = 0; i < 100; ++i) {
+          uint32_t queued = 0;
+          bool listed = false;
+          shell->window().locked([&] {
+            const int32_t row = row_of(*allocator, client.list(side), name);
+            if (row < 0) return;
+            listed = true;
+            client.list(side).select_item(row);
+            queued = client.queue_selection(side, true);
+          });
+          if (listed) return queued == 1 && queue_done(client, 120);
+          if (i % 20 == 19) client.refresh(side);
+          kernel::sleep_ms(100);
+        }
+        return false;
+      }
+      bool run() {
+        desktop::Site site(*allocator);
+        String password(*allocator), path(*allocator);
+        if (!desktop::TransferSites::parse_address(TCOS_FILETRANSFER_SELFTEST, &site, &password)) {
+          console::puts("filetransfer-selftest: the address is not one\n");
+          return false;
+        }
+        // The file to upload: bytes the script can make again.
+        if (!path.assign(filesystem::layout::kDesktop) || !path.append("/") || !path.append(kUploadName)) return false;
+        {
+          UniquePointer<filesystem::IFile> file;
+          ByteBuffer block(*allocator);
+          if (files->open_file(path.view(), filesystem::OpenMode::CreateTruncate, &file) != filesystem::Status::Ok || !block.append_unwritten(64 * 1024)) {
+            console::puts("filetransfer-selftest: the file to upload could not be made\n");
+            return false;
+          }
+          for (uint64_t offset = 0; offset < kUploadBytes;) {
+            const uint64_t n = kUploadBytes - offset < block.size() ? kUploadBytes - offset : block.size();
+            ArrayView<uint8_t> bytes = block.writable_view().first(n);
+            for (uint64_t i = 0; i < n; ++i) bytes[i] = static_cast<uint8_t>((offset + i) * 31 + ((offset + i) >> 8) + 7);
+            uint64_t put = 0;
+            if (file->write(offset, ConstByteView(bytes.data(), n), &put) != filesystem::Status::Ok || put != n) return false;
+            offset += n;
+          }
+          static_cast<void>(file->flush());
+        }
+        desktop::TransferClient* client = nullptr;
+        bool connected = false;
+        for (uint32_t attempt = 0; attempt < 30 && !connected; ++attempt) {   // (DHCP may take a while)
+          kernel::sleep_ms(2000);
+          if (!client) client = shell->open_transfer_client();
+          if (!client) continue;
+          client->set_if_exists(desktop::TransferEngine::IfExists::Overwrite);   // (the disk may hold the files of an earlier run)
+          shell->window().locked([&] {
+            if (shell->notice_dialog().showing()) shell->notice_dialog().close();   // (the last attempt's failure)
+            if (client->session() == desktop::TransferClient::Session::Disconnected) static_cast<void>(client->connect(site, password.view()));
+          });
+          for (uint32_t i = 0; i < 300 && !connected; ++i) {
+            kernel::sleep_ms(100);
+            bool over = false;
+            shell->window().locked([&] {
+              if (client->identity_dialog().showing()) {
+                console::puts("filetransfer-selftest: identity ");
+                console::puts(client->identity_dialog().fingerprint_label().text());
+                console::puts("\n");
+                client->identity_dialog().trust_button().click();
+              }
+              connected = client->session() == desktop::TransferClient::Session::Connected;
+              over = client->session() == desktop::TransferClient::Session::Disconnected;
+            });
+            if (over) break;
+          }
+        }
+        console::puts(connected ? "filetransfer-selftest: connected\n" : "filetransfer-selftest: not connected\n");
+        if (!connected) return false;
+        const bool up = transfer(*client, desktop::TransferClient::kLocal, kUploadName);
+        console::puts(up ? "filetransfer-selftest: upload ok\n" : "filetransfer-selftest: upload FAILED\n");
+        const bool down = transfer(*client, desktop::TransferClient::kRemote, "hello.txt");
+        console::puts(down ? "filetransfer-selftest: download ok\n" : "filetransfer-selftest: download FAILED\n");
+        // What arrived here.
+        bool same = false;
+        UniquePointer<filesystem::IFile> file;
+        ByteBuffer text(*allocator);
+        uint64_t got = 0;
+        if (down && path.assign(filesystem::layout::kDesktop) && path.append("/hello.txt") && files->open_file(path.view(), filesystem::OpenMode::Read, &file) == filesystem::Status::Ok &&
+            file->size() > 0 && file->size() < 200 && text.append_unwritten(file->size()) && file->read(0, text.writable_view(), &got) == filesystem::Status::Ok && got == text.size()) {
+          console::puts("filetransfer-selftest: downloaded: ");
+          console::puts(StringView(reinterpret_cast<const char*>(text.view().data()), text.size()).trimmed());   // (bytes of a text file, shown as they are)
+          console::puts("\n");
+          same = true;
+        }
+        client->disconnect();
+        return up && down && same;
+      }
+      static void main(void* argument) {
+        FileTransferSelfTest& t = *static_cast<FileTransferSelfTest*>(argument);
+        const bool passed = t.run();
+        console::puts(passed ? "filetransfer-selftest: PASSED\n" : "filetransfer-selftest: FAILED\n");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static FileTransferSelfTest filetransfer_selftest{&shared_allocator, &explorer_files.file_system(), &desktop};
+    kernel::detach(kernel::spawn(&FileTransferSelfTest::main, &filetransfer_selftest, "filetransfer-selftest"));
 #endif
 #ifdef TCOS_WINGET_SELFTEST
     // The build asked for the App Manager's Windows side to be tried (tests/winget_qemu.sh): once the network is up, winget's index is fetched and read, the

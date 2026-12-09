@@ -27,15 +27,15 @@ using namespace filesystem;
 
 namespace {
 
-constexpr uint8_t kInit = 1, kVersion = 2, kOpen = 3, kClose = 4, kRead = 5, kWrite = 6, kLstat = 7, kFstat = 8, kFsetstat = 10, kOpendir = 11, kReaddir = 12,
+constexpr uint8_t kInit = 1, kVersion = 2, kOpen = 3, kClose = 4, kRead = 5, kWrite = 6, kLstat = 7, kFstat = 8, kSetstat = 9, kFsetstat = 10, kOpendir = 11, kReaddir = 12,
                   kRemove = 13, kMkdir = 14, kRmdir = 15, kStat = 17, kRename = 18, kStatus = 101, kHandle = 102, kData = 103, kName = 104, kAttrs = 105;
 constexpr uint32_t kFlagRead = 1, kFlagWrite = 2, kCreate = 8, kTruncate = 0x10;
 constexpr uint32_t kChunk = 32768, kDepth = 8, kMaxReply = 1u << 20;
-constexpr uint32_t kUnixTypeMask = 0170000, kUnixLink = 0120000;
+constexpr uint32_t kAttrPermissions = 4, kAttrTimes = 8;
 
 // Writes an ATTRS structure that sets only the permissions.
 void write_permissions(SshWriter& w, uint32_t permissions) {
-  w.u32(4);
+  w.u32(kAttrPermissions);
   w.u32(permissions);
 }
 
@@ -70,8 +70,8 @@ bool SftpFileSystem::read_attributes(SshReader& r, Attributes* out) {
   }
   if (out->flags & 4) out->permissions = r.u32();
   if (out->flags & 8) {
-    r.u32();
-    r.u32();
+    out->accessed = r.u32();
+    out->modified = r.u32();
   }
   if (out->flags & 0x80000000u) {
     const uint32_t count = r.u32();
@@ -81,6 +81,14 @@ bool SftpFileSystem::read_attributes(SshReader& r, Attributes* out) {
     }
   }
   return r.ok();
+}
+
+void SftpFileSystem::Attributes::fill(DirectoryEntry* entry) const {
+  const bool folder = directory();
+  entry->type = folder ? NodeType::Directory : NodeType::File;
+  entry->size = folder || !has_size() ? 0 : size;
+  entry->read_only = read_only();
+  entry->modified = has_times() ? modified : 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- handles
@@ -344,19 +352,15 @@ class SftpFileSystem::Directory final : public IDirectory {
       if (name.equals(".") || name.equals("..")) continue;
       DirectoryEntry e;
       if (!e.name.assign(name)) continue;   // (too long for a name here)
-      bool directory = a.directory();
       if (a.link()) {   // a link is what it points to
         String target(fs_.allocator_);
         Attributes t;
         if (target.assign(path_.view()) && (path_.view().ends_with('/') || target.push_back('/')) && target.append(name) &&
             fs_.stat_remote(*server_, target.view(), true, &t) == Status::Ok) {
-          directory = t.directory();
           a = t;
         }
       }
-      e.type = directory ? NodeType::Directory : NodeType::File;
-      e.size = directory || !a.has_size() ? 0 : a.size;
-      e.read_only = a.read_only();
+      a.fill(&e);
       if (!batch_.push_back(e)) [[unlikely]] return Status::OutOfMemory;
     }
     if (!r.ok()) return Status::Network;
@@ -648,10 +652,45 @@ Status SftpFileSystem::stat(StringView path, DirectoryEntry* entry) {
   const Status s = stat_remote(*server, where.remote.view(), true, &a);
   if (s != Status::Ok) return s;
   entry->name.assign(where.at_root() ? where.server.view() : where.last.view());
-  entry->type = a.directory() ? NodeType::Directory : NodeType::File;
-  entry->size = a.directory() || !a.has_size() ? 0 : a.size;
-  entry->read_only = a.read_only();
+  a.fill(entry);
   return Status::Ok;
+}
+
+Status SftpFileSystem::set_metadata(StringView path, const MetadataChange& change) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  Parsed where(allocator_);
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty()) [[unlikely]] return Status::Unsupported;   // (the list of servers)
+  if (!change.set_read_only && !change.set_modified && !change.set_created) return Status::Ok;
+  if (change.set_modified && change.modified > 0xFFFFFFFFull) [[unlikely]] return Status::InvalidArgument;   // (the protocol's times are 32 bits)
+  SharedPointer<Server> server = find_server(where.server.view(), true);
+  if (!server) [[unlikely]] return Status::OutOfMemory;
+  uint32_t flags = change.set_modified ? kAttrTimes : 0;
+  uint32_t permissions = 0;
+  if (change.set_read_only) {   // the permissions as they are, with the write bits changed (SETSTAT follows links, so this does too)
+    Attributes now;
+    const Status s = stat_remote(*server, where.remote.view(), true, &now);
+    if (s != Status::Ok) return s;
+    if (now.has_permissions()) {
+      flags |= kAttrPermissions;
+      permissions = (change.read_only ? now.permissions & ~0222u : now.permissions | 0200u) & 07777u;
+    }
+  }
+  if (flags == 0) return Status::Unsupported;
+  ByteBuffer body(allocator_), reply(allocator_);
+  SshWriter w(&body);
+  w.string(where.remote.view());
+  w.u32(flags);
+  if (flags & kAttrPermissions) w.u32(permissions);
+  if (flags & kAttrTimes) {
+    w.u32(static_cast<uint32_t>(change.modified));   // the time of the last access: the same
+    w.u32(static_cast<uint32_t>(change.modified));
+  }
+  if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
+  uint8_t type = 0;
+  const Status s = call(*server, kSetstat, body.view(), &type, &reply);
+  if (s != Status::Ok) return s;
+  return status_of(type, reply.view());
 }
 
 Status SftpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {

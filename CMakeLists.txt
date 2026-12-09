@@ -739,6 +739,11 @@ add_executable(BOOTX64
   src/Desktop/Calendar.cpp
   src/Desktop/CalendarStore.cpp
   src/Desktop/Todo.cpp
+  src/Desktop/TransferClient.cpp
+  src/Desktop/TransferDialogs.cpp
+  src/Desktop/TransferEngine.cpp
+  src/Desktop/TransferSites.cpp
+  src/Desktop/SiteManager.cpp
   src/Desktop/AppManager.cpp
   src/Desktop/AppMan/AppManCatalog.cpp
   src/Desktop/AppMan/AppManInstaller.cpp
@@ -1800,6 +1805,10 @@ endif()
 set(TCOS_APPMAN_SELFTEST "" CACHE STRING "An AppImage of AppMan's catalog for the kernel to install when it is up (tests/appman_qemu.sh)")
 if(TCOS_APPMAN_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_APPMAN_SELFTEST=\"${TCOS_APPMAN_SELFTEST}\"")
+endif()
+set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
+if(TCOS_FILETRANSFER_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_FILETRANSFER_SELFTEST=\"${TCOS_FILETRANSFER_SELFTEST}\"")
 endif()
 set(TCOS_WINGET_SELFTEST "" CACHE STRING "A package of winget's catalog for the kernel to install and remove when it is up (tests/winget_qemu.sh)")
 if(TCOS_WINGET_SELFTEST)

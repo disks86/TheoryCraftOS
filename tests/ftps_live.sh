@@ -3,7 +3,9 @@
 # the first time) with TLS, user alice (read and write) and anonymous (read only). Covers explicit FTPS (AUTH TLS) and implicit FTPS (port 990,
 # which needs a private network namespace: `unshare -rn`), certificates of both kinds and their being remembered, servers with and without MLSD,
 # the login (good, wrong, anonymous, refused anonymous), listing, reading (also from the middle of a file), writing, appending, creating, renaming
-# and deleting, a multi-megabyte file in both directions, and the failures. Not part of run_host_tests.sh.
+# and deleting, a multi-megabyte file in both directions, modification times (listed, and set with MFMT), a certificate that waits to be
+# confirmed, the security choice per server (explicit and implicit TLS forced, and plain FTP against a server without TLS: the whole list of
+# checks again), and the failures. Not part of run_host_tests.sh.
 # Usage: tests/ftps_live.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -43,9 +45,9 @@ reset_root() {
   head -c 3000000 /dev/urandom > "$work/big.bin"
 }
 
-# The whole list of checks for one server: $1 is the host:port.
+# The whole list of checks for one server: $1 is the host:port, $2 "list" for a server without MLSD and MFMT; $SEC is added to every command.
 suite() {
-  local S=/$1 U="--user alice --password secret"
+  local S=/$1 U="--user alice --password secret ${SEC:-}"
   check "list the root"          'hello.txt 11' $U ls $S
   check "list a folder"          'inner.txt 7' $U ls $S/sub
   check "no such folder"         'FAILED.*not found' $U ls $S/nothing
@@ -86,6 +88,30 @@ suite() {
   check "unicode listing"        'café €.txt 3' $U ls $S
   check "name with spaces"       'wrote 3 bytes' $U write "$S/a b c.txt" abc
   check "spaces listing"         'a b c.txt 3' $U ls $S
+  # Modification times.
+  local recent=$(( $(date +%s) - 7200 ))
+  if [ "${2:-}" = list ]; then
+    # LIST says "Sep  9  2001" for an old file (the day, no time) and "Mon DD HH:MM" for a recent one (no year, no seconds), in UTC.
+    check "set the time (no MFMT)"  'FAILED.*unsupported' $U touch $S/hello.txt 1000000000
+    touch -d @1000000000 "$root/hello.txt"; touch -d @$recent "$root/sub/inner.txt"; touch -d @1000000000 "$root/sub"
+    check "old date in a listing"   'hello.txt 11 mtime=999993600$' $U ls $S
+    check "old date of a folder"    'sub/ 0 mtime=999993600$' $U ls $S
+    check "old date in stat"        'hello.txt file 11 mtime=999993600' $U stat $S/hello.txt
+    check "recent date in a listing" "inner.txt 7 mtime=$((recent - recent % 60))\$" $U ls $S/sub
+    check "recent date in stat"     "inner.txt file 7 mtime=$((recent - recent % 60))" $U stat $S/sub/inner.txt
+  else
+    touch -d @$recent "$root/sub/inner.txt"
+    check "time in a listing"       "inner.txt 7 mtime=$recent\$" $U ls $S/sub
+    check "time in stat"            "inner.txt file 7 mtime=$recent" $U stat $S/sub/inner.txt
+    check "set the time"            '^$' $U touch $S/hello.txt 1000000000
+    check "set time in a listing"   'hello.txt 11 mtime=1000000000$' $U ls $S
+    check "set time in stat"        'hello.txt file 11 mtime=1000000000' $U stat $S/hello.txt
+    [ "$(stat -c %Y "$root/hello.txt")" = 1000000000 ] && { pass=$((pass + 1)); echo "ok   set time on the server's disk"; } || { fail=$((fail + 1)); echo "FAIL set time on the server's disk"; }
+    touch -d @1234567890 "$root/sub"   # (pyftpdlib's MFMT takes files only)
+    check "folder time in a listing" 'sub/ 0 mtime=1234567890$' $U ls $S
+    check "set time, missing file"  'FAILED.*not found' $U touch $S/missing 1000000000
+  fi
+  check "read-only flag: not FTP's" 'FAILED.*unsupported' $U readonly $S/hello.txt 1
 }
 
 if [ "${1:-}" = "--implicit-suite" ]; then   # (inside the network namespace)
@@ -103,7 +129,8 @@ fi
 
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/FtpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
   src/FileSystem/FileSystemTypes.cpp src/Network/Ftp/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/Dhcp/*.cpp \
-  src/Network/Dns/*.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Checksum.cpp src/Network/Tls/*.cpp src/Crypto/*.cpp -o "$tool" 2>&1 | grep -E "error" -A3
+  src/Network/Dns/*.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Checksum.cpp \
+  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp -o "$tool" 2>&1 | grep -E "error" -A3
 [ -x "$tool" ] || exit 1
 
 port=$((24000 + RANDOM % 12000))
@@ -119,7 +146,23 @@ check "anonymous list"         'hello.txt 11' ls $S
 check "anonymous read"         'hello ftps' cat $S/hello.txt
 check "anonymous cannot write" 'FAILED' write $S/anon.txt x
 check "anonymous cannot mkdir" 'FAILED.*(denied|not possible)' mkdir $S/anon
+# A certificate that has to be confirmed first: refused until it is, and what was offered is there to show.
+check "ask first: not trusted yet"  'FAILED.*untrusted' $U --ask ls $S
+check "ask first: what was offered" "^pending $fingerprint changed=0\$" $U --confirm ls $S
+check "ask first: confirmed, works" 'hello.txt 11' $U --confirm ls $S
+check "changed certificate: what was offered" "^pending $fingerprint changed=1\$" $U --pin 0000000000000000000000000000000000000000000000000000000000000000 --confirm ls $S
+check "changed certificate: confirmed, works" '^hello ftps$' $U --pin 0000000000000000000000000000000000000000000000000000000000000000 --confirm cat $S/hello.txt
+check "known certificate: nothing to confirm" '^hello ftps$' $U --pin "$fingerprint" --confirm cat $S/hello.txt
+check "explicit TLS, forced"   'hello.txt 11' $U --security explicit ls $S
+check "plain refused by a server that wants TLS" 'FAILED.*login' $U --security plain ls $S
 suite 127.0.0.1:$port
+stop_server
+
+port=$((port + 1)); reset_root
+start_server $port --implicit
+echo "-- implicit TLS on another port than 990 (chosen for the server)"
+check "implicit TLS, forced"   'hello.txt 11' $U --security implicit ls /127.0.0.1:$port
+SEC="--security implicit" suite 127.0.0.1:$port
 stop_server
 
 port=$((port + 1)); reset_root
@@ -135,7 +178,35 @@ stop_server
 port=$((port + 1)); reset_root
 start_server $port --no-mlsd
 echo "-- a server without MLSD (LIST output is parsed)"
-suite 127.0.0.1:$port
+suite 127.0.0.1:$port list
+stop_server
+
+# Plain FTP: a server that knows no TLS is refused unless the caller chose "plain" for it.
+port=$((port + 1)); reset_root
+start_server $port --plain
+echo "-- plain FTP (a server without TLS)"
+S=/127.0.0.1:$port
+check "plain server, automatic: refused"    'FAILED.*unsupported' $U ls $S
+check "plain server, explicit TLS: refused" 'FAILED.*unsupported' $U --security explicit ls $S
+check "plain server, anonymous automatic: refused" 'FAILED.*unsupported' ls $S
+check "plain: login and list"   'hello.txt 11' $U --security plain ls $S
+check "plain: wrong password"   'FAILED.*login failed' --user alice --password wrong --security plain ls $S
+check "plain: unknown user"     'FAILED.*login failed' --user bob --password secret --security plain ls $S
+check "plain: anonymous list"   'hello.txt 11' --security plain ls $S
+check "plain: anonymous read"   'hello ftps' --security plain cat $S/hello.txt
+check "plain: anonymous cannot write" 'FAILED' --security plain write $S/anon.txt x
+SEC="--security plain" suite 127.0.0.1:$port
+stop_server
+
+port=$((port + 1)); reset_root
+start_server $port --plain --no-mlsd
+echo "-- plain FTP, a server without MLSD"
+SEC="--security plain" suite 127.0.0.1:$port list
+stop_server
+
+port=$((port + 1)); reset_root
+start_server $port --plain --no-anonymous
+check "plain: anonymous refused" 'FAILED.*login required' --security plain ls /127.0.0.1:$port
 stop_server
 
 check "unreachable server"     'FAILED.*network error' $U ls /127.0.0.1:1

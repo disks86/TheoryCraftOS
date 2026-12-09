@@ -70,6 +70,78 @@ uint64_t to_number(StringView text) {
   return v;
 }
 
+// The number written in `text`, which must be `least` to `most` digits and nothing else.
+bool small_number(StringView text, uint64_t least, uint64_t most, uint32_t* value) {
+  if (text.size() < least || text.size() > most || most > 9 || !all_digits(text)) return false;
+  *value = static_cast<uint32_t>(to_number(text));
+  return true;
+}
+
+// Seconds since 1970 of a date and time (UTC); false for one that does not exist, or is before 1970 or after 9999.
+bool unix_from_civil(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, uint32_t minute, uint32_t second, uint64_t* seconds) {
+  static constexpr uint8_t kDays[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  if (year < 1970 || year > 9999 || month - 1 >= 12 || day - 1 >= kDays[month - 1] || hour > 23 || minute > 59 || second > 60) return false;
+  const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+  if (month == 2 && day == 29 && !leap) return false;
+  second -= second == 60;   // (a leap second is the second before it here)
+  *seconds = static_cast<uint64_t>(days_from_civil(year, month, day)) * 86400 + hour * 3600 + minute * 60 + second;
+  return true;
+}
+
+// "Jan" .. "Dec", in any case: 1 .. 12, or 0.
+uint32_t month_of(StringView name) {
+  static constexpr const char* kMonths[12] = {"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"};
+  if (name.size() != 3) return 0;
+  for (uint32_t i = 0; i < 12; ++i)
+    if (name.equals_ignore_case(kMonths[i])) return i + 1;
+  return 0;
+}
+
+// "HH:MM" (or "H:MM").
+bool parse_clock(StringView text, uint32_t* hour, uint32_t* minute) {
+  const uint64_t colon = text.find(':');
+  return colon != StringView::npos && small_number(text.first(colon), 1, 2, hour) && small_number(text.substr(colon + 1), 2, 2, minute);
+}
+
+// The date of a Unix "ls -l" line: "Jan  2  2020", or "Jan  2 12:34" for a file changed in the last months. 0 for one that makes no sense, and
+// for the second kind while the clock is not known (the year cannot be told).
+uint64_t unix_list_time(StringView month_name, StringView day_text, StringView year_or_clock) {
+  const uint32_t month = month_of(month_name);
+  uint32_t day = 0, year = 0, hour = 0, minute = 0;
+  uint64_t seconds = 0;
+  if (month == 0 || !small_number(day_text, 1, 2, &day)) return 0;
+  if (small_number(year_or_clock, 4, 4, &year)) return unix_from_civil(year, month, day, 0, 0, 0, &seconds) ? seconds : 0;
+  if (!parse_clock(year_or_clock, &hour, &minute)) return 0;
+  const uint64_t now = unix_time_now();
+  if (now == 0) return 0;
+  // The latest year in which the date is not in the future. (A day is allowed for: a server that lists its local time is up to 14 hours ahead
+  // of UTC. February 29 may need a few years back.)
+  const uint64_t limit = now + 86400;
+  year = static_cast<uint32_t>(civil_from_unix(limit).year);
+  for (uint32_t back = 0; back < 8; ++back)
+    if (unix_from_civil(year - back, month, day, hour, minute, 0, &seconds) && seconds <= limit) return seconds;
+  return 0;
+}
+
+// The date of a Windows (IIS) line: "10-02-24" or "10-02-2024" (month, day, year) and "09:15AM", "09:15PM" or "21:15". 0 for one that makes no sense.
+uint64_t windows_list_time(StringView date, StringView clock) {
+  uint32_t month = 0, day = 0, year = 0, hour = 0, minute = 0;
+  if (date.size() < 8 || date[2] != '-' || date[5] != '-') return 0;
+  if (!small_number(date.first(2), 2, 2, &month) || !small_number(date.substr(3, 2), 2, 2, &day)) return 0;
+  const StringView y = date.substr(6);
+  if (y.size() == 2 && small_number(y, 2, 2, &year)) year += year < 70 ? 2000 : 1900;
+  else if (!small_number(y, 4, 4, &year)) return 0;
+  if (clock.size() >= 2 && (clock[clock.size() - 1] | 0x20) == 'm') {
+    const char half = static_cast<char>(clock[clock.size() - 2] | 0x20);
+    if ((half != 'a' && half != 'p') || !parse_clock(clock.first(clock.size() - 2), &hour, &minute) || hour - 1 >= 12) return 0;
+    hour = hour % 12 + (half == 'p' ? 12 : 0);   // (12AM is midnight, 12PM noon)
+  } else if (!parse_clock(clock, &hour, &minute)) {
+    return 0;
+  }
+  uint64_t seconds = 0;
+  return unix_from_civil(year, month, day, hour, minute, 0, &seconds) ? seconds : 0;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- parsing
@@ -129,6 +201,33 @@ bool FtpFileSystem::parse_passive_reply(uint32_t code, StringView text, uint16_t
   return false;
 }
 
+bool FtpFileSystem::parse_time_value(StringView text, uint64_t* seconds) {
+  if (text.size() < 14 || !all_digits(text.first(14))) return false;
+  if (text.size() > 14 && (text[14] != '.' || !all_digits(text.substr(15)))) return false;   // (a fraction of a second: dropped)
+  uint32_t part[6];
+  static constexpr uint8_t kAt[6] = {0, 4, 6, 8, 10, 12}, kDigits[6] = {4, 2, 2, 2, 2, 2};
+  for (uint32_t i = 0; i < 6; ++i) part[i] = static_cast<uint32_t>(to_number(text.substr(kAt[i], kDigits[i])));
+  return unix_from_civil(part[0], part[1], part[2], part[3], part[4], part[5], seconds);
+}
+
+bool FtpFileSystem::append_time_value(String* out, uint64_t seconds) {
+  if (seconds > 253402300799ull) [[unlikely]] return false;   // (the last second of the year 9999)
+  const CivilTime t = civil_from_unix(seconds);
+  const uint32_t part[6] = {static_cast<uint32_t>(t.year), t.month, t.day, t.hour, t.minute, t.second};
+  char digits[14];
+  uint32_t at = 0;
+  for (uint32_t i = 0; i < 6; ++i) {
+    const uint32_t width = i == 0 ? 4 : 2;
+    uint32_t v = part[i];
+    for (uint32_t k = width; k-- > 0;) {
+      digits[at + k] = static_cast<char>('0' + v % 10);
+      v /= 10;
+    }
+    at += width;
+  }
+  return out->append(StringView(digits, 14));
+}
+
 // "type=file;size=123;modify=2024...;perm=adfrw; name"
 bool FtpFileSystem::parse_mlsx_line(StringView line, DirectoryEntry* entry) {
   const uint64_t space = line.find(' ');
@@ -136,7 +235,7 @@ bool FtpFileSystem::parse_mlsx_line(StringView line, DirectoryEntry* entry) {
   const StringView facts = line.first(space), name = line.substr(space + 1);
   if (name.empty() || name.equals(".") || name.equals("..")) return false;
   bool directory = false, have_type = false, read_only = false;
-  uint64_t size = 0;
+  uint64_t size = 0, modified = 0;
   uint64_t start = 0;
   while (start < facts.size()) {
     uint64_t end = start;
@@ -151,6 +250,8 @@ bool FtpFileSystem::parse_mlsx_line(StringView line, DirectoryEntry* entry) {
         else if (value.equals_ignore_case("cdir") || value.equals_ignore_case("pdir")) return false;
       } else if (key.equals_ignore_case("size") && all_digits(value)) {
         size = to_number(value);
+      } else if (key.equals_ignore_case("modify")) {
+        if (!parse_time_value(value, &modified)) modified = 0;
       } else if (key.equals_ignore_case("perm")) {
         bool writable = false;
         for (char c : value)
@@ -166,6 +267,7 @@ bool FtpFileSystem::parse_mlsx_line(StringView line, DirectoryEntry* entry) {
   entry->type = directory ? NodeType::Directory : NodeType::File;
   entry->size = directory ? 0 : size;
   entry->read_only = !directory && read_only;
+  entry->modified = modified;
   return true;
 }
 
@@ -183,6 +285,7 @@ bool FtpFileSystem::parse_list_line(StringView line, DirectoryEntry* entry) {
     const bool directory = t[2].equals("<DIR>");
     entry->type = directory ? NodeType::Directory : NodeType::File;
     entry->size = directory ? 0 : to_number(t[2]);
+    entry->modified = windows_list_time(t[0], t[1]);
     return true;
   }
   // Unix: "drwxr-xr-x 2 owner group 4096 Jan  1 12:00 name" (the group is missing on some servers).
@@ -211,6 +314,7 @@ bool FtpFileSystem::parse_list_line(StringView line, DirectoryEntry* entry) {
   entry->type = kind == 'd' ? NodeType::Directory : NodeType::File;
   entry->size = kind == 'd' ? 0 : to_number(t[size_index]);
   entry->read_only = kind != 'd' && tokens[0][2] != 'w';
+  entry->modified = unix_list_time(t[size_index + 1], t[size_index + 2], t[size_index + 3]);
   return true;
 }
 
@@ -475,6 +579,21 @@ void FtpFileSystem::set_credentials(StringView host, StringView user, StringView
   drop_connection(*server);
 }
 
+void FtpFileSystem::set_security(StringView host, FtpSecurity security) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  SharedPointer<Server> server = find_server(host, true);
+  if (!server) return;
+  stop_active(*server);
+  server->security = security;
+  drop_connection(*server);
+}
+
+FtpSecurity FtpFileSystem::security(StringView host) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  const SharedPointer<Server> server = find_server(host, false);
+  return server ? server->security : FtpSecurity::Auto;
+}
+
 void FtpFileSystem::forget(StringView host) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   for (uint64_t i = 0; i < servers_.count(); ++i)
@@ -522,7 +641,7 @@ Status FtpFileSystem::secure(Server& server, SharedPointer<ITcpSocket> inner, Sh
     String key(allocator_);
     if (!trust_key(server.host.view(), &key)) [[unlikely]] return Status::OutOfMemory;
     const HostTrust::Result trusted = environment_.trust->check(key.view(), fingerprint);
-    if (trusted == HostTrust::Result::Changed) {
+    if (trusted == HostTrust::Result::Changed || trusted == HostTrust::Result::Unconfirmed) {   // (not the one expected, or one nobody agreed to yet)
       socket->abort();
       return Status::UntrustedHost;
     }
@@ -641,7 +760,8 @@ Status FtpFileSystem::ensure_connected(Server& server) {
   Status s = network_.connect(server.name.view(), server.port, 10000, &socket, &stack);
   if (s != Status::Ok) [[unlikely]] return s;
   server.stack = stack;
-  const bool implicit = server.port == 990;
+  const bool plain = server.security == FtpSecurity::Plain;
+  const bool implicit = server.security == FtpSecurity::ImplicitTls || (server.security == FtpSecurity::Auto && server.port == 990);
   if (implicit) {
     s = secure(server, util::move(socket), &server.control, &server.control_tls);
     if (s != Status::Ok) [[unlikely]] return s;
@@ -657,7 +777,7 @@ Status FtpFileSystem::ensure_connected(Server& server) {
     drop_connection(server);
     return code == 421 ? Status::Network : Status::Unsupported;
   }
-  if (!implicit) {   // AUTH TLS, then everything else is encrypted. A server that cannot is not used: the password would go in the clear.
+  if (!implicit && !plain) {   // AUTH TLS, then everything else is encrypted. A server that cannot is not used: the password would go in the clear.
     s = raw_command(server, "AUTH TLS", &code, &text);
     if (s != Status::Ok) [[unlikely]] return s;
     if (code != 234) [[unlikely]] {
@@ -672,18 +792,19 @@ Status FtpFileSystem::ensure_connected(Server& server) {
     server.control = util::move(secured);
     server.control_tls = tls;
   }
-  // Protected data connections.
-  s = raw_command(server, "PBSZ 0", &code, &text);
-  if (s != Status::Ok) [[unlikely]] return s;
-  if (code != 200) [[unlikely]] {
-    drop_connection(server);
-    return Status::Unsupported;
-  }
-  s = raw_command(server, "PROT P", &code, &text);
-  if (s != Status::Ok) [[unlikely]] return s;
-  if (code != 200) [[unlikely]] {
-    drop_connection(server);
-    return Status::Unsupported;
+  if (!plain) {   // Protected data connections.
+    s = raw_command(server, "PBSZ 0", &code, &text);
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (code != 200) [[unlikely]] {
+      drop_connection(server);
+      return Status::Unsupported;
+    }
+    s = raw_command(server, "PROT P", &code, &text);
+    if (s != Status::Ok) [[unlikely]] return s;
+    if (code != 200) [[unlikely]] {
+      drop_connection(server);
+      return Status::Unsupported;
+    }
   }
   // The login: the given one, else anonymous.
   String user(allocator_), password(allocator_);
@@ -712,12 +833,14 @@ Status FtpFileSystem::ensure_connected(Server& server) {
   raw_command(server, "TYPE I", &code, &text);
   server.mlst = false;
   server.rest = true;
+  server.mfmt = false;
   if (raw_command(server, "FEAT", &code, &text) == Status::Ok && code == 211) {
     StringView rest = text.view();
     while (!rest.empty()) {
       const uint64_t nl = rest.find('\n');
       const StringView feature = (nl == StringView::npos ? rest : rest.first(nl)).trimmed();
       if (feature.size() >= 4 && feature.first(4).equals_ignore_case("MLST")) server.mlst = true;
+      if (feature.equals_ignore_case("MFMT")) server.mfmt = true;
       rest = nl == StringView::npos ? StringView() : rest.substr(nl + 1);
     }
   }
@@ -799,6 +922,7 @@ Status FtpFileSystem::start_transfer(Server& server, StringView verb, StringView
     *data = Data();
     return s;
   }
+  if (server.security == FtpSecurity::Plain) return Status::Ok;   // (the data goes as it is, like the commands)
   SharedPointer<ITcpSocket> secured;
   TlsSocket* tls = nullptr;
   s = secure(server, util::move(data->socket), &secured, &tls);
@@ -1023,6 +1147,29 @@ Status FtpFileSystem::stat(StringView path, DirectoryEntry* entry) {
   Status s = ensure_connected(*server);
   if (s != Status::Ok) return s;
   return stat_remote(*server, where, entry);
+}
+
+Status FtpFileSystem::set_metadata(StringView path, const MetadataChange& change) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  Parsed where(allocator_);
+  if (!parse(path, &where)) [[unlikely]] return Status::InvalidPath;
+  if (where.server.empty() || where.at_root()) [[unlikely]] return Status::Unsupported;
+  if (!change.set_read_only && !change.set_modified && !change.set_created) return Status::Ok;
+  if (!change.set_modified) return Status::Unsupported;   // (FTP has no command for the read-only flag or the time of creation)
+  SharedPointer<Server> server = find_server(where.server.view(), true);
+  if (!server) [[unlikely]] return Status::OutOfMemory;
+  stop_active(*server);
+  Status s = ensure_connected(*server);
+  if (s != Status::Ok) return s;
+  if (!server->mfmt) return Status::Unsupported;
+  String command(allocator_), text(allocator_);
+  if (!command.assign("MFMT ")) [[unlikely]] return Status::OutOfMemory;
+  if (!append_time_value(&command, change.modified)) [[unlikely]] return Status::InvalidArgument;
+  if (!command.push_back(' ') || !command.append(where.remote.view())) [[unlikely]] return Status::OutOfMemory;
+  uint32_t code = 0;
+  s = this->command(*server, command.view(), &code, &text);
+  if (s != Status::Ok) [[unlikely]] return s;
+  return code == 213 || code == 250 || code == 200 ? Status::Ok : map_reply(code);
 }
 
 Status FtpFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {

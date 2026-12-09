@@ -3,7 +3,8 @@
 # into a throwaway virtualenv, needs network access the first time) with password login, once for each host key type and with different ciphers
 # and MACs, and - for the SSH transport alone - the machine's OpenSSH sshd (which cannot check passwords without root, so the login is refused
 # after the key exchange and the host key check have worked). Covers listing, reading, writing, creating, renaming and deleting, a multi-megabyte
-# file in both directions, the failures, the login and the host key being remembered. Not part of run_host_tests.sh.
+# file in both directions, modification times (listed and set) and the read-only flag, the failures, the login, the host key being remembered
+# and a host key that waits to be confirmed. Not part of run_host_tests.sh.
 # Usage: tests/sftp_live.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -105,6 +106,35 @@ check "gone"                   'FAILED.*not found' $U stat $S/made
 check "remove missing"         'FAILED.*not found' $U rm $S/made
 check "unicode name"           'wrote 3 bytes' $U write "$S/café €.txt" abc
 check "unicode listing"        'café €.txt 3' $U ls $S
+# Modification times, and the read-only flag (the write bits of the permissions).
+recent=$(( $(date +%s) - 7200 ))
+touch -d @$recent "$root/sub/inner.txt"; touch -d @1000000000 "$root/sub"
+check "time in a listing"       "inner.txt 7 mtime=$recent\$" $U ls $S/sub
+check "time in stat"            "inner.txt file 7 mtime=$recent" $U stat $S/sub/inner.txt
+check "time of a folder"        'sub/ 0 mtime=1000000000$' $U ls $S
+check "set the time"            '^$' $U touch $S/hello.txt 1000000000
+check "set time in a listing"   'hello.txt 11 mtime=1000000000$' $U ls $S
+check "set time in stat"        'hello.txt file 11 mtime=1000000000$' $U stat $S/hello.txt
+[ "$(stat -c %Y "$root/hello.txt")" = 1000000000 ] && { pass=$((pass + 1)); echo "ok   set time on the server's disk"; } || { fail=$((fail + 1)); echo "FAIL set time on the server's disk"; }
+check "set the time of a folder" '^$' $U touch $S/sub 1234567890
+check "folder time in stat"     'sub directory 0 mtime=1234567890' $U stat $S/sub
+check "set time, missing file"  'FAILED.*not found' $U touch $S/missing 1000000000
+check "a time past 2106"        'FAILED.*invalid argument' $U touch $S/hello.txt 4294967296
+check "make read-only"          '^$' $U readonly $S/hello.txt 1
+check "read-only in stat"       'hello.txt file 11 mtime=1000000000 read-only' $U stat $S/hello.txt
+[ "$(stat -c %a "$root/hello.txt")" = 444 ] && { pass=$((pass + 1)); echo "ok   read-only on the server's disk"; } || { fail=$((fail + 1)); echo "FAIL read-only on the server's disk"; }
+check "make writable"           '^$' $U readonly $S/hello.txt 0
+check "writable in stat"        'hello.txt file 11 mtime=1000000000$' $U stat $S/hello.txt
+[ "$(stat -c %a "$root/hello.txt")" = 644 ] && { pass=$((pass + 1)); echo "ok   writable on the server's disk"; } || { fail=$((fail + 1)); echo "FAIL writable on the server's disk"; }
+check "read-only, missing file" 'FAILED.*not found' $U readonly $S/missing 1
+check "time of creation: none in SFTP" 'FAILED.*unsupported' $U created $S/hello.txt 1000000000
+# A host key that has to be confirmed first: refused until it is, and what was offered is there to show.
+check "ask first: not trusted yet"  'FAILED.*untrusted' $U --ask ls $S
+check "ask first: what was offered" "^pending $fingerprint changed=0\$" $U --confirm ls $S
+check "ask first: confirmed, works" 'hello.txt 11' $U --confirm ls $S
+check "changed key: what was offered" "^pending $fingerprint changed=1\$" $U --pin 0000000000000000000000000000000000000000000000000000000000000000 --confirm ls $S
+check "changed key: confirmed, works" '^hello sftp$' $U --pin 0000000000000000000000000000000000000000000000000000000000000000 --confirm cat $S/hello.txt
+check "known key: nothing to confirm" '^hello sftp$' $U --pin "$fingerprint" --confirm cat $S/hello.txt
 check "unreachable server"     'FAILED.*network error' $U ls /127.0.0.1:1
 check "host name (localhost)"  'hello.txt 11' $U ls /localhost:$port
 

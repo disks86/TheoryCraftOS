@@ -41,8 +41,8 @@ class SshSession {
   SshSession& operator=(const SshSession&) = delete;
 
   // Exchanges versions and keys, and checks the server's host key signature. The key's fingerprint is looked up in `trust` under `trust_key`:
-  // a key that is not the one seen before gives Status::UntrustedHost. Network for a connection that failed, Unsupported if no algorithms
-  // are shared (or the server is not SSH 2).
+  // a key that is not the one seen before, or one that waits for the user's word (HostTrust::ask_first), gives Status::UntrustedHost and is
+  // left pending there. Network for a connection that failed, Unsupported if no algorithms are shared (or the server is not SSH 2).
   filesystem::Status handshake(HostTrust& trust, StringView trust_key);
   // Password login. LoginFailed if refused.
   filesystem::Status login_password(StringView user, StringView password);

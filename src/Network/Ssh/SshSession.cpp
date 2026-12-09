@@ -518,7 +518,7 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
   uint8_t fingerprint[32];
   hash(HashKind::Sha256, host_key_blob, fingerprint);
   const HostTrust::Result trusted = trust.check(trust_key, fingerprint);
-  if (trusted == HostTrust::Result::Changed) {
+  if (trusted == HostTrust::Result::Changed || trusted == HostTrust::Result::Unconfirmed) {   // (not the key expected, or one nobody has agreed to yet)
     fail();
     return Status::UntrustedHost;
   }
