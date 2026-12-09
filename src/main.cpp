@@ -3293,6 +3293,156 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     static AppManSelfTest appman_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &desktop};
     kernel::detach(kernel::spawn(&AppManSelfTest::main, &appman_selftest, "appman-selftest"));
 #endif
+#ifdef TCOS_VPN_SELFTEST
+    // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's
+    // host (TCOS_VPN_SELFTEST is its endpoint, e.g. 10.0.2.2:51820; tests/WireGuardTestServer.cpp with its published test keys) is imported
+    // through VPN Connections as a user would (Import..., OK, a new master password for the private key), connected to, and used: a UDP echo
+    // through the tunnel to the server's side (10.66.0.1:7), the padlock closed meanwhile; then disconnected, and the padlock open again.
+    struct VpnSelfTest {
+      allocators::IAllocator* allocator;
+      filesystem::IFileSystem* files;
+      desktop::Desktop* shell;
+      network::vpn::IVpnControl* vpn;
+      network::NetworkStackSet* stacks;
+
+      void say(const char* line) {
+        console::puts("vpn-selftest: ");
+        console::puts(line);
+        console::puts("\n");
+      }
+      bool wait_state(network::vpn::VpnState want, uint32_t seconds) {
+        for (uint32_t i = 0; i < seconds * 10; ++i) {
+          if (vpn->status().state == want) return true;
+          kernel::sleep_ms(100);
+        }
+        return vpn->status().state == want;
+      }
+      bool padlock(desktop::VpnTrayIcon::Look look) {
+        for (uint32_t i = 0; i < 30; ++i) {   // (the desktop follows the VPN on its tick)
+          bool same = false;
+          shell->window().locked([&] { same = shell->vpn_connections().tray_icon().look() == look; });
+          if (same) return true;
+          kernel::sleep_ms(100);
+        }
+        return false;
+      }
+      bool echo() {
+        const network::IpAddress server(network::Ipv4Address::make(10, 66, 0, 1));
+        network::INetworkStack* stack = stacks->route(server);
+        if (!stack || stack == stacks->route_physical(server)) {
+          say("the route to 10.66.0.1 does not go through the tunnel");
+          return false;
+        }
+        SharedPointer<network::IUdpSocket> socket = stack->udp_open(0);
+        if (!socket) return false;
+        static constexpr char kHello[] = "TheoryCraftOS through WireGuard";
+        uint8_t reply[128];
+        for (uint32_t attempt = 0; attempt < 10; ++attempt) {
+          if (!socket->send_to(network::Ipv4Address::make(10, 66, 0, 1), 7, text_as_bytes(kHello))) continue;
+          for (uint32_t i = 0; i < 20; ++i) {
+            kernel::sleep_ms(100);
+            network::Ipv4Address from;
+            uint16_t port = 0;
+            uint32_t length = 0;
+            if (socket->receive_from(ByteView(reply, sizeof(reply)), &from, &port, &length)) {
+              socket->close();
+              return from == network::Ipv4Address::make(10, 66, 0, 1) && port == 7 && bytes_as_text(ConstByteView(reply, length)).equals(kHello);
+            }
+          }
+        }
+        socket->close();
+        return false;
+      }
+      bool run() {
+        // The configuration, as WireGuardTestServer --print-config writes it, put where a browser would have saved it.
+        String conf(*allocator), path(*allocator);
+        if (!conf.assign("[Interface]\nPrivateKey = OD55f7cI4wOPGINy6cZny3eh2XiIb3P6xhskRXRfLFU=\nAddress = 10.66.0.2/32\n\n[Peer]\n"
+                         "PublicKey = uvnl8CMKWpUklym1ObfBcOaXFUZ6D1ECQUA4o/UYu3w=\nAllowedIPs = 10.66.0.0/24\nPersistentKeepalive = 25\nEndpoint = ") ||
+            !conf.append(TCOS_VPN_SELFTEST) || !conf.append("\n") || !path.assign(filesystem::layout::kDownloads) || !path.append("/vpn-selftest.conf"))
+          return false;
+        {
+          UniquePointer<filesystem::IFile> file;
+          uint64_t put = 0;
+          if (files->open_file(path.view(), filesystem::OpenMode::CreateTruncate, &file) != filesystem::Status::Ok ||
+              file->write(0, text_as_bytes(conf.view()), &put) != filesystem::Status::Ok || put != conf.size()) {
+            say("the configuration file could not be written");
+            return false;
+          }
+          static_cast<void>(file->flush());
+        }
+        desktop::VpnConnections& window = shell->vpn_connections();
+        if (!padlock(desktop::VpnTrayIcon::Look::Unlocked)) say("the padlock is not open before connecting");
+        // Import..., then OK in the properties, then a new master password for the private key.
+        bool imported = false;
+        shell->window().locked([&] { imported = window.open() && window.import_file(path.view()) && window.profile_dialog().showing(); });
+        if (!imported) {
+          say("the configuration was not imported");
+          return false;
+        }
+        uint32_t id = 0;
+        for (uint32_t i = 0; i < 50 && !id; ++i) {
+          shell->window().locked([&] {
+            if (window.form().showing() && window.form().row_count() == 2) {
+              window.form().box(0).set_text("selftest");
+              window.form().box(1).set_text("selftest");
+              window.form().ok_button().click();
+            } else if (window.profile_dialog().showing()) {
+              window.profile_dialog().ok_button().click();
+            }
+            if (!window.profile_dialog().showing() && window.profile_dialog().accepted()) id = window.profile_dialog().saved_id();
+          });
+          kernel::sleep_ms(100);
+        }
+        if (!id || !vpn->has_secret(id, network::vpn::secrets::kPrivateKey)) {
+          say("the imported connection was not saved with its key");
+          return false;
+        }
+        say("imported");
+        // Connect (as the padlock's menu does); the network may still be coming up, so it is tried for a while.
+        bool connected = false;
+        for (uint32_t attempt = 0; attempt < 6 && !connected; ++attempt) {
+          shell->window().locked([&] { static_cast<void>(window.connect_profile(id)); });
+          connected = wait_state(network::vpn::VpnState::Connected, 20);
+          if (!connected) {
+            const network::vpn::VpnStatus status = vpn->status();
+            console::puts("vpn-selftest: not yet connected: ");
+            console::puts(StringView(status.error_text));
+            console::puts("\n");
+            vpn->disconnect();
+            static_cast<void>(wait_state(network::vpn::VpnState::Disconnected, 10));
+          }
+        }
+        if (!connected) {
+          say("not connected");
+          return false;
+        }
+        say("connected");
+        const bool locked = padlock(desktop::VpnTrayIcon::Look::Locked);
+        say(locked ? "padlock closed" : "padlock NOT closed");
+        const bool through = echo();
+        say(through ? "echo through the tunnel ok" : "echo through the tunnel FAILED");
+        const network::vpn::VpnStatus status = vpn->status();
+        const bool counted = status.statistics.bytes_sent > 0 && status.statistics.bytes_received > 0;
+        shell->window().locked([&] { static_cast<void>(window.disconnect()); });
+        const bool down = wait_state(network::vpn::VpnState::Disconnected, 20);
+        const bool open = padlock(desktop::VpnTrayIcon::Look::Unlocked);
+        say(down && open ? "disconnected, padlock open" : "disconnect FAILED");
+        const network::IpAddress server(network::Ipv4Address::make(10, 66, 0, 1));
+        const bool restored = stacks->route(server) == stacks->route_physical(server);
+        if (!restored) say("traffic still goes to the tunnel after it closed");
+        return locked && through && counted && down && open && restored;
+      }
+      static void main(void* argument) {
+        VpnSelfTest& t = *static_cast<VpnSelfTest*>(argument);
+        kernel::sleep_ms(3000);   // (the desktop comes up first)
+        const bool passed = t.vpn && t.run();
+        console::puts(passed ? "vpn-selftest: PASSED\n" : "vpn-selftest: FAILED\n");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static VpnSelfTest vpn_selftest{&shared_allocator, &explorer_files.file_system(), &desktop, desktop.vpn_connections().vpn(), &stacks};
+    kernel::detach(kernel::spawn(&VpnSelfTest::main, &vpn_selftest, "vpn-selftest"));
+#endif
 #ifdef TCOS_FILETRANSFER_SELFTEST
     // The build asked for File Transfer's whole path to be tried (tests/filetransfer_qemu.sh): once the network is up, the window is opened and
     // told to connect to the server TCOS_FILETRANSFER_SELFTEST names (an address with user and password, e.g. sftp://alice:secret@10.0.2.2:2222/),
