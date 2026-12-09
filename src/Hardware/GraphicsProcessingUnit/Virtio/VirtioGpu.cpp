@@ -679,6 +679,7 @@ bool VirtioGpu::show_resource(uint32_t id, uint32_t width, uint32_t height) {
     used_scanouts_ = 1;
   }
   shown_resource_ = id;
+  scanout_shown_us_ = uptime_us();
   ResourceFlush flush{header(kCmdResourceFlush), {0, 0, width, height}, id, 0};
   return command(as_bytes(flush));
 }
@@ -886,6 +887,12 @@ void VirtioGpu::present() {
     show_resource(screen_resource_, width(), height());
   } else if (!dirty) {
     return;
+  } else if (uptime_us() - scanout_shown_us_ >= kScanoutRefreshUs) {
+    // The scanout is pointed at the screen again, at most once a second and only while frames are drawn. QEMU's SDL window (10.0) now and then stays black
+    // after the switch from the firmware's mode to ours: it took SET_SCANOUT and takes every transfer and flush, and shows nothing until it is told the
+    // scanout again. The guest cannot see that, so it repeats the command, which changes nothing on a display that shows the picture. (The resource holds
+    // the earlier frames: nothing is transferred again, and show_resource flushes the whole of it.)
+    show_resource(screen_resource_, width(), height());
   }
   TransferToHost2d transfer{header(kCmdTransferToHost2d), {x, y, w, h}, uint64_t{y} * pitch_bytes() + uint64_t{x} * 4,
                             screen_resource_, 0};

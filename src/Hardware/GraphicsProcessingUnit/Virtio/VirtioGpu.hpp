@@ -290,6 +290,9 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   uint64_t resource_bytes_ = 0;   // live 3D resources, see add_resource_bytes()
   uint32_t screen_resource_ = 0;  // the 2D framebuffer resource
   uint32_t shown_resource_ = 0;   // what the scanout currently shows
+  // When show_resource last pointed the scanouts at the screen; present() does it again after kScanoutRefreshUs (see there: QEMU's SDL window can lose it).
+  static constexpr uint64_t kScanoutRefreshUs = 1'000'000;
+  uint64_t scanout_shown_us_ = 0;
   uint32_t refused_blob_ = 0;     // a blob the host would not show (show_host_pixels): not asked again
   ByteView backing_;
   uint32_t current_ = 0;
