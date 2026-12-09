@@ -69,6 +69,10 @@ inline constexpr const char* kFileTransferDatabase = "/AppStore/FileTransfer/sit
 inline constexpr const char* kFileTransferFolder = "/AppStore/FileTransfer";
 inline constexpr const char* kFileTransferEdits = "/AppStore/FileTransfer/Edit";
 
+// The VPN connections the user set up, their secrets (encrypted under the user's master password) and the VPN servers whose identity was
+// accepted (the "Vpn" application's folder in the AppStore; network::vpn::VpnProfiles).
+inline constexpr const char* kVpnDatabase = "/AppStore/Vpn/profiles.db";
+
 // The App Manager (the AppImage package manager, src/Desktop/AppMan): its copy of the AppMan catalog (the "AppMan" application's folder in the AppStore).
 // The programs it installs live in the Linux world, laid out as AppMan ("am") lays them out: /opt/<app>/ (the AppImage, its version and remove files,
 // icons/<app>), a desktop entry in /usr/local/share/applications/<app>-AM.desktop and a link in /usr/local/bin.

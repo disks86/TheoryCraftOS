@@ -155,6 +155,8 @@ class NetworkStackSet final : public IStackProvider {
 
   uint64_t progress() const override { return __atomic_load_n(&progress_, __ATOMIC_ACQUIRE); }
   bool wait_for_progress(uint64_t seen, uint64_t timeout_us) override;
+  // Counts progress and wakes wait_for_progress() from outside the stacks (the VPN: an inner packet is waiting for the tunnel).
+  void notify_progress();
 
   // --- Routing (see IStackProvider).
   INetworkStack* route(const IpAddress& destination, IpFamilies families = IpFamilies::Both) const override;

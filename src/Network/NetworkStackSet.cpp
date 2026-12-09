@@ -104,6 +104,12 @@ void NetworkStackSet::on_progress(void* worker) {
   set->progress_cv_.notify_all();
 }
 
+void NetworkStackSet::notify_progress() {
+  __atomic_add_fetch(&progress_, 1, __ATOMIC_ACQ_REL);
+  kernel::ScopedMutex guard(progress_mutex_);
+  progress_cv_.notify_all();
+}
+
 bool NetworkStackSet::wait_for_progress(uint64_t seen, uint64_t timeout_us) {
   if (timeout_us == 0) return true;   // (0 is "forever" to the condition variable: never that here)
   kernel::ScopedMutex guard(progress_mutex_);
