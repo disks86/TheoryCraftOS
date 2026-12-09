@@ -637,6 +637,22 @@ static void test_service() {
   CHECK(!vpn.public_key(VpnProtocol::WireGuard, "not a key", &again));
   CHECK(vpn.public_key(VpnProtocol::WireGuard, "OD55f7cI4wOPGINy6cZny3eh2XiIb3P6xhskRXRfLFU=", &again) &&
         str(again.view()) == "wr2ZQeTr9R3jg1WicHOVNYcEjbEox4DOIE6OnpTci1A=");
+  // Importing a wg-quick file: the profile, and its secrets apart from the settings.
+  const char* conf =
+      "[Interface]\nPrivateKey = OD55f7cI4wOPGINy6cZny3eh2XiIb3P6xhskRXRfLFU=\nAddress = 10.66.0.2/32\nDNS = 10.66.0.1\n\n"
+      "[Peer]\nPublicKey = uvnl8CMKWpUklym1ObfBcOaXFUZ6D1ECQUA4o/UYu3w=\nEndpoint = vpn.example.com:51820\nAllowedIPs = 0.0.0.0/0\n";
+  VpnProfile imported(bed.a);
+  List<VpnImportedSecret> found(bed.a);
+  String why(bed.a), notes(bed.a);
+  CHECK(vpn.import_profile("office.conf", conf, &imported, &found, &why, &notes));
+  CHECK(imported.protocol == VpnProtocol::WireGuard && str(imported.server.view()) == "vpn.example.com" && imported.port == 51820);
+  CHECK(found.count() == 1 && str(found[0].name.view()) == "private_key" && str(found[0].value.view()) == "OD55f7cI4wOPGINy6cZny3eh2XiIb3P6xhskRXRfLFU=");
+  bool secret_in_settings = false;
+  for (uint32_t i = 0; i < imported.settings.count(); ++i) secret_in_settings |= str(imported.settings.value(i)).find("OD55f7") != std::string::npos;
+  CHECK(!secret_in_settings);
+  // Not a configuration: refused with a reason; an OpenVPN one is recognised.
+  CHECK(!vpn.import_profile("notes.txt", "hello\n", &imported, &found, &why, &notes) && !why.empty() && found.count() == 0);
+  CHECK(!vpn.import_profile("x.conf", "[Interface]\nAddress = nonsense\n", &imported, &found, &why, &notes) && !why.empty() && found.count() == 0);
 }
 
 int main() {

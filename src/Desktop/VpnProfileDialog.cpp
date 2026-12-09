@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Desktop/VpnProfileDialog.hpp"
+#include "Network/Vpn/WireGuard/WireGuard.hpp"
 #include "Desktop/Format.hpp"
 #include "Desktop/FileStatus.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -744,6 +745,12 @@ bool VpnProfileDialog::save() {
   UiGuard lock(this);
   if (!vpn_ || !store_pages()) return false;
   needs_vault_ = false;
+  // WireGuard: a preshared key typed in uses it (the setting says whether the vault holds one).
+  if (working_.protocol == network::vpn::VpnProtocol::WireGuard)
+    for (const Typed& t : typed_.view())
+      if (t.name.view().equals(network::vpn::secrets::kPresharedKey) && !t.forget && !t.value.empty() &&
+          !working_.settings.set_bool(network::vpn::wireguard_keys::kPresharedKey, true)) [[unlikely]]
+        return false;
   const char* why = nullptr;
   if (!network::vpn::valid_profile(working_, &why)) {
     VpnFieldPage::Row* row = general_.find(working_.name.empty() ? "$name" : "$server");

@@ -17,6 +17,7 @@
  */
 // The fields of the VPN connection properties (VpnProfileDialog): which settings each page shows, and for which types of connection.
 #include "Desktop/VpnProfileDialog.hpp"
+#include "Network/Vpn/WireGuard/WireGuard.hpp"
 
 namespace desktop {
 
@@ -67,6 +68,17 @@ constexpr VpnField kNetwork[] = {
     {keys::kMtu, "Largest packet (MTU):", VpnFieldKind::Number, kAllVpnProtocols, "", "", 4},
 };
 
+namespace wg = network::vpn::wireguard_keys;
+constexpr VpnField kWireGuardFields[] = {
+    {secrets::kPrivateKey, "Your private key:", VpnFieldKind::KeyPair, kWireGuard},
+    {wg::kAddress, "Your addresses in the VPN:", VpnFieldKind::Lines, kWireGuard, "", "", 1024},
+    {wg::kPublicKey, "Server's public key:", VpnFieldKind::Text, kWireGuard, "", "", 64},
+    {wg::kPresharedKey, "Use a preshared key", VpnFieldKind::Check, kWireGuard, "0"},
+    {secrets::kPresharedKey, "Preshared key:", VpnFieldKind::Secret, kWireGuard, "", "", 64},
+    {wg::kPersistentKeepalive, "Keepalive every (seconds, 0 for none):", VpnFieldKind::Number, kWireGuard, "0", "", 5},
+    {wg::kListenPort, "Local port (0 for any):", VpnFieldKind::Number, kWireGuard, "0", "", 5},
+};
+
 // PROTOCOL_TABLES
 
 }  // namespace
@@ -77,6 +89,7 @@ VpnFieldTable vpn_network_fields() { return {kNetwork, sizeof(kNetwork) / sizeof
 
 VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
   switch (protocol) {
+    case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
 // PROTOCOL_CASES
     default: break;
   }

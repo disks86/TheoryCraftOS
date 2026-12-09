@@ -62,6 +62,25 @@ class ChaCha20Poly1305 {
   bool set_key(ConstByteView key);  // 32 bytes
   void seal(const uint8_t nonce[12], ConstByteView aad, ByteView data, uint8_t tag[16]) const;
   bool open(const uint8_t nonce[12], ConstByteView aad, ByteView data, const uint8_t tag[16]) const;
+  // Overwrites the key (for an object that held a session key and is done with it).
+  void wipe();
+
+ private:
+  uint8_t key_[32] = {};
+};
+
+// HChaCha20 (draft-irtf-cfrg-xchacha-03 2.2): a 32-byte subkey from a 32-byte key and a 16-byte nonce (XChaCha20's first step).
+void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t subkey[32]);
+
+// AEAD_XChaCha20_Poly1305 (draft-irtf-cfrg-xchacha-03 2.3): ChaCha20-Poly1305 under the HChaCha20 subkey of the first 16 nonce bytes, with
+// the 12-byte nonce 0000 || the last 8. A 24-byte nonce, so random nonces are safe; a 16-byte tag. Used for WireGuard's cookie replies.
+constexpr uint32_t kXChaChaNonceSize = 24;
+class XChaCha20Poly1305 {
+ public:
+  ~XChaCha20Poly1305();
+  bool set_key(ConstByteView key);  // 32 bytes
+  void seal(const uint8_t nonce[24], ConstByteView aad, ByteView data, uint8_t tag[16]) const;
+  bool open(const uint8_t nonce[24], ConstByteView aad, ByteView data, const uint8_t tag[16]) const;
 
  private:
   uint8_t key_[32] = {};
