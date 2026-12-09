@@ -492,6 +492,16 @@ add_executable(BOOTX64
   src/Dom/LegacyEncodings.cpp
   src/Dom/HtmlBuilder.cpp
   src/Regex/Regex.cpp
+  src/Proofing/ProofingTypes.cpp
+  src/Proofing/TextScanner.cpp
+  src/Proofing/WordGraph.cpp
+  src/Proofing/UserDictionary.cpp
+  src/Proofing/Proofreader.cpp
+  src/Proofing/ProofingService.cpp
+  src/Proofing/English/EnglishUsWords.cpp
+  src/Proofing/English/EnglishLexicon.cpp
+  src/Proofing/English/EnglishSpellChecker.cpp
+  src/Proofing/English/EnglishGrammarChecker.cpp
   src/Script/Number.cpp
   src/Script/Parser.cpp
   src/Script/Compiler.cpp

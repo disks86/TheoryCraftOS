@@ -17,6 +17,7 @@
  */
 
 #include "Process/WindowsSystem.hpp"
+#include "Proofing/ProofingService.hpp"
 #include "Process/WindowsRegistry.hpp"
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
@@ -1087,6 +1088,16 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // The system's fonts for DirectWrite (dwrite.dll reaches them with NtTcosFont); lives as long as the system does.
   static font::SystemFontService system_fonts(shared_allocator);
   process::windowsabi::set_font_service(&system_fonts);
+  // Spelling and grammar checking for every kernel-mode application (proofing::service(), docs/Proofing.md); the user's own words are read
+  // once the system volume is mounted.
+  static proofing::ProofingService system_proofing(shared_allocator);
+  if (system_proofing.start() == proofing::Status::Ok) {
+    proofing::set_service(&system_proofing);
+    String line(shared_allocator);
+    if (line.assign("Proofing: en-US, ") && line.append_uint(system_proofing.word_count("en-US")) && line.append(" words\n")) console::debug_puts(line.view());
+  } else {
+    console::debug_puts("Proofing: the word list is damaged, spelling and grammar checking are off\n");
+  }
   // The system's OpenGL, for every program (opengl32.dll reaches it with NtTcosOpenGl, Linux's libEGL through /dev/dxg); a process's contexts and surfaces go when
   // it ends.
   static opengl::GlService system_gl(shared_allocator);
@@ -2008,6 +2019,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     sync_wall_clock(st);
     filesystem::set_unix_clock(wall_clock_seconds, nullptr);   // before the volumes are mounted: they stamp what they create
     SystemFileSystem explorer_files(shared_allocator, storage);
+    if (proofing::ProofingService* proofing_service = proofing::service()) {
+      // (no file yet means no words taught yet; a file that cannot be read leaves the dictionary empty)
+      if (proofing_service->load_user_dictionary(explorer_files.file_system()) == proofing::Status::Ok) {
+        String line(shared_allocator);
+        if (line.assign("Proofing: ") && line.append_uint(proofing_service->user_dictionary().count()) && line.append(" user words\n")) console::debug_puts(line.view());
+      }
+    }
     // The Xbox Wireless Adapter's firmware (Microsoft's, which the user copies to /firmware: docs/GameControllers.md) can be read from now on;
     // an adapter the game controller service took up before this starts at its next poll.
     hardware::FileSystemFirmwareSource xbox_adapter_firmware(explorer_files.file_system(), shared_allocator);
