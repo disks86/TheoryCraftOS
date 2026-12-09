@@ -17,6 +17,7 @@
  */
 
 #include "Network/Tls/TlsKeys.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace network::tls {
 
@@ -318,6 +319,74 @@ bool hkdf_expand_label(HashKind hash, ConstByteView secret, const char* label, C
 
 bool derive_secret(HashKind hash, ConstByteView secret, const char* label, ConstByteView transcript_hash, uint8_t* out) {
   return hkdf_expand_label(hash, secret, label, transcript_hash, ByteView(out, hash_size(hash)));
+}
+
+namespace {
+
+constexpr uint32_t kMaxExporterLabel = 249, kMaxExporterContext = 1024;
+
+// HKDF-Expand-Label with a label of any length TLS allows (hkdf_expand_label above takes the short labels of the key schedule).
+bool expand_label_any(HashKind hash, ConstByteView secret, StringView label, ConstByteView context, ByteView out) {
+  uint8_t info[2 + 1 + 255 + 1 + kMaxHashSize];
+  if (out.size() > 0xFFFF || label.size() > kMaxExporterLabel || context.size() > kMaxHashSize) [[unlikely]] return false;
+  ByteWriter w{ByteView(info)};
+  w.be16(static_cast<uint16_t>(out.size()));
+  w.u8(static_cast<uint8_t>(6 + label.size()));
+  w.bytes(StringView("tls13 ").bytes());
+  w.bytes(label.bytes());
+  w.u8(static_cast<uint8_t>(context.size()));
+  w.bytes(context);
+  return w.ok() && hkdf_expand(hash, secret, w.written(), out);
+}
+
+}  // namespace
+
+bool tls12_export(HashKind prf_hash, ConstByteView master_secret, ConstByteView client_random, ConstByteView server_random, StringView label, ConstByteView context,
+                  bool use_context, ByteView out) {
+  if (label.empty() || label.size() > kMaxExporterLabel || context.size() > kMaxExporterContext || client_random.size() != 32 || server_random.size() != 32 ||
+      out.empty()) [[unlikely]] {
+    return false;
+  }
+  // P_hash(master_secret, seed) with seed = label | client_random | server_random [| context length | context] (RFC 5246 5)
+  uint8_t seed[kMaxExporterLabel + 64 + 2 + kMaxExporterContext];
+  ByteWriter w{ByteView(seed)};
+  w.bytes(label.bytes());
+  w.bytes(client_random);
+  w.bytes(server_random);
+  if (use_context) {
+    w.be16(static_cast<uint16_t>(context.size()));
+    w.bytes(context);
+  }
+  if (!w.ok()) [[unlikely]] return false;
+  const ConstByteView s = w.written();
+  const uint32_t size = hash_size(prf_hash);
+  uint8_t a[kMaxHashSize], piece[kMaxHashSize];
+  uint8_t input[kMaxHashSize + sizeof seed];
+  hmac(prf_hash, master_secret, s, a);   // A(1)
+  for (uint64_t pos = 0; pos < out.size();) {
+    ByteView(input).first(size).copy_from(ConstByteView(a, size));
+    ByteView(input).subview(size, s.size()).copy_from(s);
+    hmac(prf_hash, master_secret, ConstByteView(input, size + s.size()), piece);
+    const uint64_t take = out.size() - pos < size ? out.size() - pos : size;
+    out.subview(pos, take).copy_from(ConstByteView(piece, take));
+    pos += take;
+    hmac(prf_hash, master_secret, ConstByteView(a, size), a);   // A(i+1)
+  }
+  ByteView(piece).fill(0);
+  ByteView(a).fill(0);
+  return true;
+}
+
+bool tls13_export(HashKind hash_kind, ConstByteView exporter_master_secret, StringView label, ConstByteView context, ByteView out) {
+  const uint32_t hl = hash_size(hash_kind);
+  if (label.empty() || exporter_master_secret.size() != hl || out.empty()) [[unlikely]] return false;
+  uint8_t empty[kMaxHashSize], context_hash[kMaxHashSize], derived[kMaxHashSize];
+  hash(hash_kind, ConstByteView(), empty);
+  hash(hash_kind, context, context_hash);
+  if (!expand_label_any(hash_kind, exporter_master_secret, label, ConstByteView(empty, hl), ByteView(derived, hl))) [[unlikely]] return false;
+  const bool ok = expand_label_any(hash_kind, ConstByteView(derived, hl), "exporter", ConstByteView(context_hash, hl), out);
+  ByteView(derived).fill(0);
+  return ok;
 }
 
 }  // namespace network::tls

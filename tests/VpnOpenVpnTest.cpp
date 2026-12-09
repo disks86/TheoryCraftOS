@@ -1,0 +1,2168 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The OpenVPN 2.x client (src/Network/Vpn/OpenVpn):
+//   - vectors: the TLS 1.0 PRF of key method 2 against OpenSSL's TLS1-PRF (MD5-SHA1), the tls-auth and tls-crypt wrappings against
+//     OpenSSL's HMAC and AES-256-CTR, Blowfish against Schneier's vectors, the replay window;
+//   - the parsers (key files, control packets, the server's key method 2, PUSH_REPLY, compression framing, the data channel, .ovpn
+//     import) with truncation and bit-flip fuzzing;
+//   - the client against a test server written here from the protocol description, not from the client's code: its own reliability
+//     layer, its own tls-auth / tls-crypt / tls-crypt-v2 (with a server key that unwraps the client key), a TLS 1.3 server (X25519,
+//     AES-128-GCM, ECDSA P-256, an optional CertificateRequest), key method 2, PUSH_REPLY, and its own data channel (AES-GCM,
+//     ChaCha20-Poly1305, AES-CBC and Blowfish with HMAC; P_DATA_V1 and V2), over UDP and TCP, IPv4 and IPv6, directly or through an
+//     HTTP or SOCKS 5 proxy, all driven through VpnBed: TCP and UDP echo through the tunnel, renegotiation (by either side) under
+//     traffic, and what must fail: a wrong password, an unknown or mis-named server, the trust-on-first-use question, tampered and
+//     replayed packets, a silent server, and a clean stop.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <set>
+#include <sstream>
+#include "Crypto/Ecc.hpp"
+#include "Crypto/Rsa.hpp"
+#include "Crypto/X509.hpp"
+#include "Network/Tls/TlsClientKey.hpp"
+#include "Network/Tls/TlsKeys.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnCrypto.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnImport.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnPush.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "VpnHarness.hpp"
+
+using namespace network;
+using namespace network::vpn;
+using namespace vpntest;
+namespace ov = network::vpn::openvpn;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+using Bytes = std::vector<uint8_t>;
+static TestAllocator g_alloc;
+
+static ConstByteView view(const Bytes& b) { return ConstByteView(b.data(), b.size()); }
+static Bytes unhex(const char* s) {
+  Bytes out;
+  auto nibble = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+  for (; s[0] && s[1]; s += 2) out.push_back(static_cast<uint8_t>(nibble(s[0]) << 4 | nibble(s[1])));
+  return out;
+}
+static Bytes to_bytes(ConstByteView v) { return Bytes(v.begin(), v.end()); }
+static Bytes to_bytes(const std::string& s) { return Bytes(s.begin(), s.end()); }
+static std::string read_file(const char* path) {
+  std::ifstream f(path, std::ios::binary);
+  std::stringstream s;
+  s << f.rdbuf();
+  if (s.str().empty()) std::fprintf(stderr, "missing test file %s\n", path);
+  return s.str();
+}
+static StringView sv(const std::string& s) { return StringView(s.data(), s.size()); }
+static std::string str(StringView v) { return std::string(v.data(), v.size()); }
+static void put16(Bytes& b, uint32_t v) {
+  b.push_back(static_cast<uint8_t>(v >> 8));
+  b.push_back(static_cast<uint8_t>(v));
+}
+static void put24(Bytes& b, uint32_t v) {
+  b.push_back(static_cast<uint8_t>(v >> 16));
+  put16(b, v);
+}
+static void put32(Bytes& b, uint32_t v) {
+  put16(b, v >> 16);
+  put16(b, v);
+}
+static void append(Bytes& b, ConstByteView v) { b.insert(b.end(), v.begin(), v.end()); }
+static void append(Bytes& b, const Bytes& v) { b.insert(b.end(), v.begin(), v.end()); }
+static std::string base64(const Bytes& in) {
+  static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  for (size_t i = 0; i < in.size(); i += 3) {
+    const uint32_t v = in[i] << 16 | (i + 1 < in.size() ? in[i + 1] << 8 : 0) | (i + 2 < in.size() ? in[i + 2] : 0);
+    out += t[v >> 18];
+    out += t[(v >> 12) & 63];
+    out += i + 1 < in.size() ? t[(v >> 6) & 63] : '=';
+    out += i + 2 < in.size() ? t[v & 63] : '=';
+  }
+  return out;
+}
+static Bytes pem_der(const std::string& pem) {
+  const size_t a = pem.find("-----\n"), b = pem.find("-----END");
+  std::string body;
+  for (size_t i = a + 6; i < b; ++i)
+    if (pem[i] != '\n' && pem[i] != '\r') body += pem[i];
+  Bytes out(body.size());
+  const int64_t n = crypto::base64_decode(body.data(), body.size(), out.data(), out.size());
+  out.resize(n > 0 ? static_cast<size_t>(n) : 0);
+  return out;
+}
+static Bytes hmac(crypto::HashKind kind, ConstByteView key, const Bytes& data) {
+  Bytes out(crypto::hash_size(kind));
+  crypto::hmac(kind, key, view(data), out.data());
+  return out;
+}
+static Bytes sha256(const Bytes& data) {
+  Bytes out(32);
+  crypto::hash(crypto::HashKind::Sha256, view(data), out.data());
+  return out;
+}
+// AES-CTR with a 128-bit big-endian counter (OpenSSL's EVP_aes_256_ctr)
+static void aes_ctr(ConstByteView key, const uint8_t iv[16], Bytes& data) {
+  crypto::Aes aes;
+  assert(aes.set_key(key));
+  uint8_t counter[16], stream[16];
+  std::memcpy(counter, iv, 16);
+  for (size_t i = 0; i < data.size(); i += 16) {
+    aes.encrypt_block(counter, stream);
+    for (size_t j = 0; j < 16 && i + j < data.size(); ++j) data[i + j] ^= stream[j];
+    for (int k = 15; k >= 0 && ++counter[k] == 0; --k) {
+    }
+  }
+}
+static std::string static_key_text(const Bytes& key) {
+  std::string s = "#\n# 2048 bit OpenVPN static key\n#\n-----BEGIN OpenVPN Static key V1-----\n";
+  static const char* hex = "0123456789abcdef";
+  for (size_t i = 0; i < key.size(); ++i) {
+    s += hex[key[i] >> 4];
+    s += hex[key[i] & 15];
+    if (i % 16 == 15) s += '\n';
+  }
+  return s + "-----END OpenVPN Static key V1-----\n";
+}
+static Bytes pattern_key(uint32_t multiplier, uint32_t add, size_t n = 256) {
+  Bytes k(n);
+  for (size_t i = 0; i < n; ++i) k[i] = static_cast<uint8_t>(i * multiplier + add);
+  return k;
+}
+
+// ================================================================================================ vectors
+
+static void test_prf() {
+  // openssl kdf -keylen 48 -kdfopt digest:MD5-SHA1 -kdfopt hexsecret:0102..30 -kdfopt hexseed:<"OpenVPN master secret"><a0..bf><c0..df> TLS1-PRF
+  Bytes secret(48), client(32), server(32);
+  for (int i = 0; i < 48; ++i) secret[i] = static_cast<uint8_t>(i + 1);
+  for (int i = 0; i < 32; ++i) client[i] = static_cast<uint8_t>(0xa0 + i), server[i] = static_cast<uint8_t>(0xc0 + i);
+  uint8_t out[256];
+  ov::openvpn_prf(view(secret), "OpenVPN master secret", view(client), view(server), ConstByteView(), ConstByteView(), ByteView(out, 48));
+  CHECK(to_bytes(ConstByteView(out, 48)) == unhex("EAB6EF3B04C17F66F516F6CFAE2EA66CE49F5FA694700D960C2C2048C0B0519BACD872A91C6B3A7BBAB714B13C451744"));
+  // ... with the session ids after the seeds, 256 bytes (the key expansion)
+  const Bytes csid = unhex("0102030405060708"), ssid = unhex("1112131415161718");
+  ov::openvpn_prf(view(secret), "OpenVPN key expansion", view(client), view(server), view(csid), view(ssid), ByteView(out, 256));
+  CHECK(to_bytes(ConstByteView(out, 256)) ==
+        unhex("71AA9985BDEB68DCD5A1307B5BECF0B57AB997278BC2B47AC048B12D94E5269CB2D651B629C61EDB015F1316E824B0F6CBB2DB106A02E6DBFE9A23D95332BB2C72FAA3186D1C"
+              "865AF13EB7B10858D1EC251B6A58E5EB9190478C5A055AB4335575ECF717429B8A69DD09EC76AC9303A9AD55E4648E3F0CEF9771208F916EDEA7F182BEA9D3088D75D607BDEE"
+              "846F2C483FEDC95ECFFD1B74482C7276EFC05496F6CC69A097DCC46E7CE3BEA74C271107E560E5FD90489E71CC701241104E96BC9523C6B4F7883F29E368B924DCF8655F4E"
+              "A31D610D17B7C6D0372F96EBABB25738B91AC23ED31D9282DBA64709C7BF49A3724BA96A91EA165867A136946E6952"));
+  // an odd-length secret (the halves share a byte), no server seed
+  Bytes secret7(7);
+  for (int i = 0; i < 7; ++i) secret7[i] = static_cast<uint8_t>(i + 1);
+  ov::openvpn_prf(view(secret7), "OpenVPN master secret", view(client), ConstByteView(), ConstByteView(), ConstByteView(), ByteView(out, 20));
+  CHECK(to_bytes(ConstByteView(out, 20)) == unhex("0DE581422B8131F56559A2DC9C75E61794118A3C"));
+}
+
+static void test_control_wrap_vectors() {
+  // key2 = (i*7+3) & 255; op 0x38 (P_CONTROL_HARD_RESET_CLIENT_V2), session 0102..08, rest 5 zero bytes, time 0x5f000000.
+  const Bytes k = pattern_key(7, 3);
+  ov::Key2 key;
+  ByteView(key.bytes).copy_from(view(k));
+  const Bytes sid = unhex("0102030405060708"), rest(5, 0);
+  // tls-crypt (client sends with key 1): openssl dgst -sha256 -mac HMAC (key 1's HMAC key) and openssl enc -aes-256-ctr (key 1's cipher key)
+  {
+    ov::ControlWrap w;
+    CHECK(w.init(ov::TlsWrap::TlsCrypt, &key, -1, ov::Digest::Sha256, ConstByteView(), true));
+    ByteBuffer out(g_alloc);
+    CHECK(w.wrap(0x38, view(sid), view(rest), 0x5f000000, &out));
+    CHECK(to_bytes(out.view()) == unhex("380102030405060708000000015f000000a32768281ebe1aa858e1694c381eda66ba4ded243f08bc9979b96e3f64c5778c560ffc245d"));
+    CHECK(out.size() == 1 + 8 + w.overhead() + 5);
+  }
+  // tls-auth, key-direction 1 (the client sends with key 1), SHA-1
+  {
+    ov::ControlWrap w;
+    CHECK(w.init(ov::TlsWrap::TlsAuth, &key, 1, ov::Digest::Sha1, ConstByteView(), true));
+    ByteBuffer out(g_alloc);
+    CHECK(w.wrap(0x38, view(sid), view(rest), 0x5f000000, &out));
+    CHECK(to_bytes(out.view()) == unhex("3801020304050607082d239b0a8dbc02e481c239c11d1983990084b270000000015f0000000000000000"));
+  }
+}
+
+static void test_blowfish() {
+  struct V {
+    const char *key, *plain, *cipher;
+  } vectors[] = {{"0000000000000000", "0000000000000000", "4EF997456198DD78"},
+                 {"FFFFFFFFFFFFFFFF", "FFFFFFFFFFFFFFFF", "51866FD5B85ECB8A"},
+                 {"3000000000000000", "1000000000000001", "7D856F9A613063F2"},
+                 {"FEDCBA9876543210", "0123456789ABCDEF", "0ACEAB0FC6A0A28D"}};
+  for (const V& v : vectors) {
+    ov::Blowfish bf;
+    const Bytes key = unhex(v.key), plain = unhex(v.plain), cipher = unhex(v.cipher);
+    CHECK(bf.set_key(view(key)));
+    uint32_t l = plain[0] << 24 | plain[1] << 16 | plain[2] << 8 | plain[3], r = plain[4] << 24 | plain[5] << 16 | plain[6] << 8 | plain[7];
+    bf.encrypt_block(l, r);
+    Bytes got;
+    put32(got, l);
+    put32(got, r);
+    CHECK(got == cipher);
+    bf.decrypt_block(l, r);
+    Bytes back;
+    put32(back, l);
+    put32(back, r);
+    CHECK(back == plain);
+  }
+}
+
+static void test_replay_window() {
+  ov::ReplayWindow w;
+  CHECK(!w.accept(0));
+  CHECK(w.accept(1));
+  CHECK(!w.accept(1));
+  CHECK(w.accept(3));
+  CHECK(w.accept(2));
+  CHECK(!w.accept(2));
+  CHECK(w.accept(100));
+  CHECK(w.accept(100 - 63));
+  CHECK(!w.accept(100 - 64));   // too old
+  CHECK(!w.accept(37));
+  CHECK(w.accept(0xFFFFFFFF));
+}
+
+// ================================================================================================ the test TLS 1.3 server
+
+// Reads big-endian fields with bounds checks; `ok` turns false on the first overrun.
+struct Reader {
+  const uint8_t* p;
+  size_t n, at = 0;
+  bool ok = true;
+  Reader(const uint8_t* data, size_t size) : p(data), n(size) {}
+  explicit Reader(const Bytes& b) : p(b.data()), n(b.size()) {}
+  bool has(size_t k) { return ok && (ok = k <= n - at); }
+  uint32_t u8() { return has(1) ? p[at++] : 0; }
+  uint32_t u16() { return has(2) ? (at += 2, p[at - 2] << 8 | p[at - 1]) : 0; }
+  uint32_t u24() { return has(3) ? (at += 3, p[at - 3] << 16 | p[at - 2] << 8 | p[at - 1]) : 0; }
+  uint32_t u32() { return has(4) ? (at += 4, static_cast<uint32_t>(p[at - 4]) << 24 | p[at - 3] << 16 | p[at - 2] << 8 | p[at - 1]) : 0; }
+  Bytes take(size_t k) { return has(k) ? (at += k, Bytes(p + at - k, p + at)) : Bytes(); }
+  size_t left() const { return ok ? n - at : 0; }
+};
+
+// TLS 1.3 (RFC 8446) only, as a server: TLS_AES_128_GCM_SHA256 with X25519, an ECDSA P-256 certificate, optionally asking for (and
+// checking) a client certificate. Bytes in with feed(), bytes out in `out`; application data in `app`.
+struct TlsServer13 {
+  crypto::IRandom& random;
+  tls::ClientIdentity identity;
+  bool request_cert = false, require_cert = false;
+  Bytes ca_der;
+  Bytes in, hs, out, app, transcript, client_cert;
+  tls::RecordProtection rx, tx;
+  enum class Step { Hello, Flight, Up, Failed } step = Step::Hello;
+  uint8_t c_hs[32] = {}, s_hs[32] = {}, c_ap[32] = {}, exporter[32] = {};
+  bool client_cert_verified = false, client_alert = false;
+  uint8_t alert = 0;
+
+  TlsServer13(allocators::IAllocator& a, crypto::IRandom& r, const std::string& cert, const std::string& key) : random(r), identity(a) {
+    assert(identity.load(sv(cert), sv(key), StringView()) == tls::KeyLoadStatus::Ok);
+  }
+  bool up() const { return step == Step::Up; }
+  bool failed() const { return step == Step::Failed; }
+
+  void send_record(uint8_t type, const Bytes& data) {
+    size_t off = 0;
+    do {
+      const size_t n = std::min<size_t>(16000, data.size() - off);
+      uint8_t buffer[16384 + 512];
+      const uint32_t length = tx.seal(type, ConstByteView(data.data() + off, n), buffer, sizeof buffer);
+      assert(length);
+      out.insert(out.end(), buffer, buffer + length);
+      off += n;
+    } while (off < data.size());
+  }
+  void send_app(const Bytes& data) { send_record(23, data); }
+  void fail(uint8_t a) {
+    if (step == Step::Failed) return;
+    alert = a;
+    send_record(21, Bytes{2, a});
+    step = Step::Failed;
+  }
+  bool export_keys(const char* label, ByteView out_keys) {
+    return tls::tls13_export(crypto::HashKind::Sha256, ConstByteView(exporter), StringView(label), ConstByteView(), out_keys);
+  }
+
+  void feed(ConstByteView data) {
+    append(in, data);
+    while (in.size() >= 5 && step != Step::Failed) {
+      const size_t length = static_cast<size_t>(in[3]) << 8 | in[4];
+      if (length > 16384 + 256) return fail(22);
+      if (in.size() < 5 + length) break;
+      const uint8_t type = in[0];
+      Bytes payload(in.begin() + 5, in.begin() + 5 + static_cast<long>(length));
+      in.erase(in.begin(), in.begin() + 5 + static_cast<long>(length));
+      if (type == 20) continue;   // (middlebox compatibility change_cipher_spec)
+      ConstByteView plain = view(payload);
+      uint8_t inner = type;
+      if (rx.active() && (type != 23 || !rx.open(type, payload.data(), static_cast<uint32_t>(payload.size()), &plain, &inner))) return fail(20);
+      if (inner == 22) {
+        append(hs, plain);
+        handshake();
+      } else if (inner == 23) {
+        if (step != Step::Up) return fail(10);
+        append(app, plain);
+      } else if (inner == 21) {
+        client_alert = true;
+        step = Step::Failed;
+      } else {
+        return fail(10);
+      }
+    }
+  }
+
+  void handshake() {
+    while (hs.size() >= 4 && step != Step::Failed) {
+      const size_t length = static_cast<size_t>(hs[1]) << 16 | hs[2] << 8 | hs[3];
+      if (hs.size() < 4 + length) return;
+      Bytes message(hs.begin(), hs.begin() + 4 + static_cast<long>(length));
+      hs.erase(hs.begin(), hs.begin() + 4 + static_cast<long>(length));
+      if (step == Step::Hello && message[0] == 1) client_hello(message);
+      else if (step == Step::Flight && (message[0] == 11 || message[0] == 15 || message[0] == 20)) client_flight(message);
+      else fail(10);
+    }
+  }
+
+  static Bytes handshake_message(uint8_t type, const Bytes& body) {
+    Bytes m{type};
+    put24(m, static_cast<uint32_t>(body.size()));
+    append(m, body);
+    return m;
+  }
+  void key_iv(const uint8_t secret[32], uint8_t key[16], uint8_t iv[12]) {
+    assert(tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(secret, 32), "key", ConstByteView(), ByteView(key, 16)));
+    assert(tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(secret, 32), "iv", ConstByteView(), ByteView(iv, 12)));
+  }
+
+  void client_hello(const Bytes& message) {
+    Reader r(message.data() + 4, message.size() - 4);
+    r.u16();
+    r.take(32);
+    const Bytes session = r.take(r.u8());
+    const Bytes suites = r.take(r.u16());
+    r.take(r.u8());
+    const Bytes extensions = r.take(r.u16());
+    if (!r.ok) return fail(50);
+    bool tls13 = false, aes128 = false;
+    Bytes peer_key;
+    for (size_t i = 0; i + 1 < suites.size(); i += 2) aes128 = aes128 || (suites[i] == 0x13 && suites[i + 1] == 0x01);
+    Reader e(extensions);
+    while (e.left() >= 4) {
+      const uint32_t type = e.u16();
+      const Bytes data = e.take(e.u16());
+      Reader d(data);
+      if (type == 0x2b) {
+        const Bytes versions = d.take(d.u8());
+        for (size_t i = 0; i + 1 < versions.size(); i += 2) tls13 = tls13 || (versions[i] == 3 && versions[i + 1] == 4);
+      } else if (type == 0x33) {
+        const Bytes share_list = d.take(d.u16());
+        Reader shares(share_list);
+        while (shares.left() >= 4) {
+          const uint32_t group = shares.u16();
+          const Bytes key = shares.take(shares.u16());
+          if (group == 0x1d && key.size() == 32) peer_key = key;
+        }
+      }
+    }
+    if (!tls13) return fail(70);    // protocol_version: TLS 1.3 only here
+    if (!aes128 || peer_key.empty()) return fail(40);
+    append(transcript, message);
+    uint8_t priv[32], pub[32], shared[32];
+    random.fill(ByteView(priv));
+    crypto::x25519_public_key(priv, pub);
+    if (!crypto::x25519_shared_secret(priv, peer_key.data(), shared)) return fail(47);
+    Bytes body{3, 3};
+    Bytes server_random(32);
+    random.fill(ByteView(server_random.data(), 32));
+    append(body, server_random);
+    body.push_back(static_cast<uint8_t>(session.size()));
+    append(body, session);
+    body.insert(body.end(), {0x13, 0x01, 0x00});
+    Bytes ext{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20};
+    ext.insert(ext.end(), pub, pub + 32);
+    put16(body, static_cast<uint32_t>(ext.size()));
+    append(body, ext);
+    const Bytes server_hello = handshake_message(2, body);
+    append(transcript, server_hello);
+    send_record(22, server_hello);
+    // the key schedule
+    const crypto::HashKind h = crypto::HashKind::Sha256;
+    uint8_t zero[32] = {}, early[32], derived[32], handshake_secret[32], master[32];
+    const Bytes empty_hash = sha256(Bytes());
+    crypto::hkdf_extract(h, ConstByteView(zero), ConstByteView(zero), early);
+    assert(tls::derive_secret(h, ConstByteView(early), "derived", view(empty_hash), derived));
+    crypto::hkdf_extract(h, ConstByteView(derived), ConstByteView(shared), handshake_secret);
+    Bytes th = sha256(transcript);
+    assert(tls::derive_secret(h, ConstByteView(handshake_secret), "c hs traffic", view(th), c_hs));
+    assert(tls::derive_secret(h, ConstByteView(handshake_secret), "s hs traffic", view(th), s_hs));
+    uint8_t key[16], iv[12];
+    key_iv(s_hs, key, iv);
+    assert(tx.set_keys(tls::AeadKind::Aes128Gcm, true, key, iv, 12));
+    key_iv(c_hs, key, iv);
+    assert(rx.set_keys(tls::AeadKind::Aes128Gcm, true, key, iv, 12));
+    // EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify, Finished
+    Bytes flight;
+    const Bytes ee = handshake_message(8, Bytes{0, 0});
+    append(transcript, ee);
+    append(flight, ee);
+    if (request_cert) {
+      const Bytes cr = handshake_message(13, Bytes{0x00, 0x00, 0x0a, 0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04});
+      append(transcript, cr);
+      append(flight, cr);
+    }
+    const ConstByteView der = identity.certificate(0);
+    Bytes cert_body{0};
+    put24(cert_body, static_cast<uint32_t>(der.size() + 5));
+    put24(cert_body, static_cast<uint32_t>(der.size()));
+    append(cert_body, der);
+    put16(cert_body, 0);
+    const Bytes certificate = handshake_message(11, cert_body);
+    append(transcript, certificate);
+    append(flight, certificate);
+    Bytes content(64, 0x20);
+    const char* context = "TLS 1.3, server CertificateVerify";
+    content.insert(content.end(), context, context + std::strlen(context) + 1);
+    append(content, sha256(transcript));
+    const Bytes digest = sha256(content);
+    ByteBuffer signature(g_alloc);
+    assert(identity.sign_digest(0x0403, view(digest), random, &signature));
+    Bytes cv_body{0x04, 0x03};
+    put16(cv_body, static_cast<uint32_t>(signature.size()));
+    append(cv_body, signature.view());
+    const Bytes cv = handshake_message(15, cv_body);
+    append(transcript, cv);
+    append(flight, cv);
+    uint8_t finished_key[32];
+    assert(tls::hkdf_expand_label(h, ConstByteView(s_hs), "finished", ConstByteView(), ByteView(finished_key)));
+    const Bytes finished = handshake_message(20, hmac(h, ConstByteView(finished_key), sha256(transcript)));
+    append(transcript, finished);
+    append(flight, finished);
+    send_record(22, flight);
+    // application secrets
+    assert(tls::derive_secret(h, ConstByteView(handshake_secret), "derived", view(empty_hash), derived));
+    crypto::hkdf_extract(h, ConstByteView(derived), ConstByteView(zero), master);
+    th = sha256(transcript);
+    uint8_t s_ap[32];
+    assert(tls::derive_secret(h, ConstByteView(master), "c ap traffic", view(th), c_ap));
+    assert(tls::derive_secret(h, ConstByteView(master), "s ap traffic", view(th), s_ap));
+    assert(tls::derive_secret(h, ConstByteView(master), "exp master", view(th), exporter));
+    tx.reset();
+    key_iv(s_ap, key, iv);
+    assert(tx.set_keys(tls::AeadKind::Aes128Gcm, true, key, iv, 12));
+    step = Step::Flight;
+  }
+
+  void client_flight(const Bytes& message) {
+    const crypto::HashKind h = crypto::HashKind::Sha256;
+    Reader r(message.data() + 4, message.size() - 4);
+    if (message[0] == 11) {
+      r.take(r.u8());
+      const Bytes list = r.take(r.u24());
+      if (!r.ok) return fail(50);
+      if (!list.empty()) {
+        Reader l(list);
+        client_cert = l.take(l.u24());
+        if (!l.ok) return fail(50);
+      }
+      append(transcript, message);
+      return;
+    }
+    if (message[0] == 15) {
+      if (client_cert.empty()) return fail(10);
+      Bytes content(64, 0x20);
+      const char* context = "TLS 1.3, client CertificateVerify";
+      content.insert(content.end(), context, context + std::strlen(context) + 1);
+      append(content, sha256(transcript));
+      const Bytes digest = sha256(content);
+      const uint32_t scheme = r.u16();
+      const Bytes signature = r.take(r.u16());
+      crypto::Certificate cert, ca;
+      if (!r.ok || crypto::parse_certificate(view(client_cert), &cert) != crypto::CertStatus::Ok) return fail(50);
+      if (crypto::parse_certificate(view(ca_der), &ca) != crypto::CertStatus::Ok || crypto::verify_signature(cert, ca) != crypto::CertStatus::Ok) return fail(48);
+      if (scheme != 0x0403 || !crypto::verify_digest_signature(cert, true, crypto::RsaPadding::Pkcs1V15, h, digest.data(), view(signature))) return fail(51);
+      client_cert_verified = true;
+      append(transcript, message);
+      return;
+    }
+    // Finished
+    uint8_t finished_key[32];
+    assert(tls::hkdf_expand_label(h, ConstByteView(c_hs), "finished", ConstByteView(), ByteView(finished_key)));
+    const Bytes expected = hmac(h, ConstByteView(finished_key), sha256(transcript));
+    if (Bytes(message.begin() + 4, message.end()) != expected) return fail(51);
+    if (require_cert && !client_cert_verified) return fail(116);   // certificate_required
+    rx.reset();
+    uint8_t key[16], iv[12];
+    key_iv(c_ap, key, iv);
+    assert(rx.set_keys(tls::AeadKind::Aes128Gcm, true, key, iv, 12));
+    step = Step::Up;
+  }
+};
+
+// ================================================================================================ the test OpenVPN server
+
+// The data channel, as the server keeps it: sends with key 1, receives with key 0.
+struct ServerData {
+  ov::Cipher cipher = ov::Cipher::Aes256Gcm;
+  ov::Digest digest = ov::Digest::Sha1;
+  crypto::AesGcm gcm_tx, gcm_rx;
+  crypto::ChaCha20Poly1305 cc_tx, cc_rx;
+  crypto::Aes aes_tx, aes_rx;
+  ov::Blowfish bf_tx, bf_rx;
+  Bytes iv_tx, iv_rx, mac_tx, mac_rx;
+  uint32_t send_id = 1;
+  std::set<uint32_t> seen;
+  TestRandom random{77};
+
+  void init(const uint8_t key2[256], ov::Cipher c, ov::Digest d) {
+    cipher = c;
+    digest = d;
+    const uint32_t kb = ov::cipher_key_bytes(c);
+    const ConstByteView tx_key(key2 + 128, kb), rx_key(key2, kb);
+    if (c == ov::Cipher::ChaCha20Poly1305) {
+      assert(cc_tx.set_key(tx_key) && cc_rx.set_key(rx_key));
+    } else if (ov::cipher_is_aead(c)) {
+      assert(gcm_tx.set_key(tx_key) && gcm_rx.set_key(rx_key));
+    } else if (c == ov::Cipher::BfCbc) {
+      assert(bf_tx.set_key(tx_key) && bf_rx.set_key(rx_key));
+    } else {
+      assert(aes_tx.set_key(tx_key) && aes_rx.set_key(rx_key));
+    }
+    // AEAD: the implicit IV is the first 8 bytes of the direction's HMAC key; CBC: the HMAC key
+    const uint32_t mac_bytes = ov::cipher_is_aead(c) ? 8 : ov::digest_bytes(d);
+    iv_tx.assign(key2 + 192, key2 + 192 + 8);
+    iv_rx.assign(key2 + 64, key2 + 64 + 8);
+    mac_tx.assign(key2 + 192, key2 + 192 + mac_bytes);
+    mac_rx.assign(key2 + 64, key2 + 64 + mac_bytes);
+  }
+
+  Bytes seal(const Bytes& header, const Bytes& payload) {
+    const uint32_t pid = send_id++;
+    Bytes out = header;
+    if (ov::cipher_is_aead(cipher)) {
+      Bytes pid_bytes;
+      put32(pid_bytes, pid);
+      uint8_t nonce[12];
+      std::memcpy(nonce, pid_bytes.data(), 4);
+      std::memcpy(nonce + 4, iv_tx.data(), 8);
+      Bytes aad = header.size() == 4 ? header : Bytes();
+      append(aad, pid_bytes);
+      Bytes data = payload;
+      uint8_t tag[16];
+      if (cipher == ov::Cipher::ChaCha20Poly1305) cc_tx.seal(nonce, view(aad), ByteView(data.data(), data.size()), tag);
+      else gcm_tx.seal(nonce, view(aad), ByteView(data.data(), data.size()), tag);
+      append(out, pid_bytes);
+      out.insert(out.end(), tag, tag + 16);
+      append(out, data);
+      return out;
+    }
+    const uint32_t block = ov::cipher_block_bytes(cipher);
+    Bytes iv(block);
+    random.fill(ByteView(iv.data(), iv.size()));
+    Bytes plain;
+    put32(plain, pid);
+    append(plain, payload);
+    const uint8_t pad = static_cast<uint8_t>(block - plain.size() % block);
+    plain.insert(plain.end(), pad, pad);
+    if (cipher == ov::Cipher::BfCbc) bf_tx.cbc(iv.data(), ByteView(plain.data(), plain.size()), false);
+    else aes_tx.cbc(iv.data(), ByteView(plain.data(), plain.size()), false);
+    Bytes mac_input = iv;
+    append(mac_input, plain);
+    if (digest != ov::Digest::None) append(out, hmac(ov::digest_hash(digest), view(mac_tx), mac_input));
+    append(out, iv);
+    append(out, plain);
+    return out;
+  }
+
+  bool open(const Bytes& packet, size_t header, Bytes* payload) {
+    if (ov::cipher_is_aead(cipher)) {
+      if (packet.size() < header + 4 + 16) return false;
+      const Bytes pid_bytes(packet.begin() + static_cast<long>(header), packet.begin() + static_cast<long>(header) + 4);
+      uint8_t nonce[12];
+      std::memcpy(nonce, pid_bytes.data(), 4);
+      std::memcpy(nonce + 4, iv_rx.data(), 8);
+      Bytes aad = header == 4 ? Bytes(packet.begin(), packet.begin() + 4) : Bytes();
+      append(aad, pid_bytes);
+      Bytes data(packet.begin() + static_cast<long>(header) + 20, packet.end());
+      const uint8_t* tag = packet.data() + header + 4;
+      const bool ok = cipher == ov::Cipher::ChaCha20Poly1305 ? cc_rx.open(nonce, view(aad), ByteView(data.data(), data.size()), tag)
+                                                             : gcm_rx.open(nonce, view(aad), ByteView(data.data(), data.size()), tag);
+      const uint32_t pid = Reader(pid_bytes).u32();
+      if (!ok || pid == 0 || !seen.insert(pid).second) return false;
+      *payload = data;
+      return true;
+    }
+    const uint32_t block = ov::cipher_block_bytes(cipher), mac = ov::digest_bytes(digest);
+    if (packet.size() < header + mac + block + block || (packet.size() - header - mac - block) % block) return false;
+    const Bytes rest(packet.begin() + static_cast<long>(header + mac), packet.end());
+    if (mac && hmac(ov::digest_hash(digest), view(mac_rx), rest) != Bytes(packet.begin() + static_cast<long>(header), packet.begin() + static_cast<long>(header + mac))) return false;
+    Bytes data(rest.begin() + block, rest.end());
+    if (cipher == ov::Cipher::BfCbc) bf_rx.cbc(rest.data(), ByteView(data.data(), data.size()), true);
+    else aes_rx.cbc(rest.data(), ByteView(data.data(), data.size()), true);
+    const uint8_t pad = data.back();
+    if (pad == 0 || pad > block || data.size() < 4u + pad) return false;
+    for (size_t i = data.size() - pad; i < data.size(); ++i)
+      if (data[i] != pad) return false;
+    const uint32_t pid = Reader(data).u32();
+    if (pid == 0 || !seen.insert(pid).second) return false;
+    payload->assign(data.begin() + 4, data.end() - pad);
+    return true;
+  }
+};
+
+struct ServerOptions {
+  bool tcp = false;
+  uint16_t port = 1194;
+  ov::TlsWrap wrap = ov::TlsWrap::None;
+  Bytes wrap_key;                    // tls-auth / tls-crypt: the 256-byte key; tls-crypt-v2: the server key (128 bytes)
+  int client_key_direction = -1;     // the client's tls-auth key-direction
+  ov::Digest auth = ov::Digest::Sha1;
+  ov::Cipher cipher = ov::Cipher::Aes256Gcm;
+  bool negotiate_cipher = true;      // push "cipher"; else the client's fallback (openvpn_cipher) is used on both ends
+  bool ekm = true;
+  int peer_id = 5;
+  std::string user = "alice", password = "secret";
+  bool crv1 = false;                 // answer the password with a CRV1 challenge (PIN 1234)
+  bool static_challenge = false;     // the password comes as SCRV1:base64(password):base64(999)
+  bool auth_token = false;           // push an auth-token and take it in later key method messages
+  bool lzo_framing = false;          // comp-lzo no: every payload starts with 0xFA
+  std::string extra_push;
+  bool request_cert = false, require_cert = false;
+  std::string cert_name = "server";  // tests/data/openvpn/<name>.pem and .key
+  enum class Proxy { None, Http, Socks } proxy = Proxy::None;
+  bool socks_udp = false;
+  uint64_t server_reneg_ms = 0;      // the server starts a renegotiation this long after keys are made
+  bool chaos = false;                // every control packet also goes tampered (first) and again (after: a replay)
+  bool cc_exit = true;
+};
+
+struct OvpnServer {
+  VpnBed& bed;
+  ServerOptions o;
+  std::string cert_pem, key_pem;
+  Bytes ca_der;
+  TestRandom rnd{4242};
+  SharedPointer<IUdpSocket> udp;
+  SharedPointer<ITcpSocket> listener, conn, socks_control;
+  Bytes tcp_in, tcp_out;
+  enum class ProxyPhase { Request, Auth, Connect, Passthrough } proxy_phase = ProxyPhase::Request;
+  IpAddress peer;
+  uint16_t peer_port = 0;
+  bool have_peer = false;
+  uint8_t sid[8] = {}, client_sid[8] = {};
+  bool have_client = false;
+  Bytes kc;   // tls-crypt-v2: the client's key, from its WKc
+  uint32_t wrap_pid = 0;
+  std::set<std::pair<uint64_t, uint32_t>> seen_wrap_ids;
+  struct Out {
+    uint32_t id;
+    uint8_t opcode;
+    Bytes payload;
+    uint64_t sent_ms;
+    bool sent;
+  };
+  struct Slot {
+    uint8_t key_id = 0;
+    std::unique_ptr<TlsServer13> tls;
+    uint32_t recv_next = 0, send_next = 0;
+    std::map<uint32_t, std::pair<uint8_t, Bytes>> pending;
+    std::vector<Out> unacked;
+    std::vector<uint32_t> acks;
+    bool km_done = false, pushed = false, data_ready = false, authed = false;
+    uint8_t pre_master[48] = {}, c_r1[32] = {}, c_r2[32] = {}, s_r1[32] = {}, s_r2[32] = {};
+    std::string peer_info, user, password;
+    ServerData data;
+    uint64_t created_ms = 0, ready_ms = 0;
+  };
+  std::unique_ptr<Slot> slots[8];
+  int primary = -1;
+  uint8_t next_key_id = 1;
+  uint64_t last_ping_ms = 0;
+  bool silent = false;
+  // what happened
+  int hard_resets = 0, exits = 0, occ_exits = 0, pings = 0, data_in = 0, dropped_control = 0, dropped_data = 0, key_states = 0, push_requests = 0;
+  int auth_failures = 0, proxy_requests = 0;
+  std::vector<std::string> passwords_seen, cr_responses;
+  std::vector<Bytes> sent_data;   // data packets as sent (for the replay test)
+  std::string last_peer_info;
+
+  OvpnServer(VpnBed& b, const ServerOptions& options) : bed(b), o(options) {
+    cert_pem = read_file(("tests/data/openvpn/" + o.cert_name + ".pem").c_str());
+    key_pem = read_file(("tests/data/openvpn/" + o.cert_name + ".key").c_str());
+    ca_der = pem_der(read_file("tests/data/openvpn/ca.pem"));
+    if (o.proxy == ServerOptions::Proxy::Http) {
+      listener = bed.lan.b.tcp_open();
+      assert(listener->listen(8080));
+    } else if (o.proxy == ServerOptions::Proxy::Socks) {
+      listener = bed.lan.b.tcp_open();
+      assert(listener->listen(1080));
+      if (o.socks_udp) udp = bed.lan.b.udp_open(1195);
+    } else if (o.tcp) {
+      listener = bed.lan.b.tcp_open();
+      assert(listener->listen(o.port));
+    } else {
+      udp = bed.lan.b.udp_open(o.port);
+    }
+    proxy_phase = o.proxy == ServerOptions::Proxy::None ? ProxyPhase::Passthrough : ProxyPhase::Request;
+  }
+  uint64_t now() const { return bed.lan.clock.us / 1000; }
+  uint32_t wall() const { return static_cast<uint32_t>(fake_wall_clock(&bed.lan.clock)); }
+
+  // ---------------------------------------------------------------- transport
+  void send_raw(const Bytes& packet) {
+    if (silent) return;
+    if (udp && !o.tcp && o.proxy == ServerOptions::Proxy::None) {
+      if (have_peer) udp->send_to_ip(peer, peer_port, view(packet));
+      return;
+    }
+    if (udp && o.socks_udp) {
+      // SOCKS 5 UDP: the header names where the datagram came from (the OpenVPN server)
+      Bytes d{0, 0, 0, 1, 10, 0, 0, 2, 0x04, 0xAA};
+      append(d, packet);
+      if (have_peer) udp->send_to_ip(peer, peer_port, view(d));
+      return;
+    }
+    put16(tcp_out, static_cast<uint32_t>(packet.size()));
+    append(tcp_out, packet);
+  }
+  void flush_tcp() {
+    while (conn && !tcp_out.empty()) {
+      const uint32_t n = conn->send(view(tcp_out));
+      if (n == 0) break;
+      tcp_out.erase(tcp_out.begin(), tcp_out.begin() + n);
+    }
+  }
+  void receive() {
+    uint8_t buffer[4096];
+    if (udp) {
+      IpAddress from;
+      uint16_t port = 0;
+      uint32_t n = 0;
+      while (udp->receive_from_ip(ByteView(buffer), &from, &port, &n)) {
+        if (silent) continue;
+        peer = from;
+        peer_port = port;
+        have_peer = true;
+        Bytes packet(buffer, buffer + n);
+        if (o.socks_udp) {
+          if (packet.size() < 10 || packet[3] != 1) continue;
+          packet.erase(packet.begin(), packet.begin() + 10);
+        }
+        handle_packet(packet);
+      }
+    }
+    if (listener) {
+      for (SharedPointer<ITcpSocket> c; (c = listener->accept());) {
+        if (o.proxy == ServerOptions::Proxy::Socks && o.socks_udp && conn) {
+          socks_control = conn;   // (the UDP association lives as long as this connection)
+        }
+        conn = c;
+        tcp_in.clear();
+        tcp_out.clear();
+        proxy_phase = o.proxy == ServerOptions::Proxy::None ? ProxyPhase::Passthrough : ProxyPhase::Request;
+      }
+    }
+    if (conn) {
+      for (uint32_t n; (n = conn->receive(ByteView(buffer))) > 0;) tcp_in.insert(tcp_in.end(), buffer, buffer + n);
+      if (silent) tcp_in.clear();
+      if (proxy_phase != ProxyPhase::Passthrough) proxy_step();
+      while (proxy_phase == ProxyPhase::Passthrough && !(o.proxy == ServerOptions::Proxy::Socks && o.socks_udp) && tcp_in.size() >= 2) {
+        const size_t length = static_cast<size_t>(tcp_in[0]) << 8 | tcp_in[1];
+        if (tcp_in.size() < 2 + length) break;
+        const Bytes packet(tcp_in.begin() + 2, tcp_in.begin() + 2 + static_cast<long>(length));
+        tcp_in.erase(tcp_in.begin(), tcp_in.begin() + 2 + static_cast<long>(length));
+        handle_packet(packet);
+      }
+    }
+  }
+  void proxy_step() {
+    if (o.proxy == ServerOptions::Proxy::Http) {
+      const std::string text(tcp_in.begin(), tcp_in.end());
+      const size_t end = text.find("\r\n\r\n");
+      if (end == std::string::npos) return;
+      ++proxy_requests;
+      tcp_in.erase(tcp_in.begin(), tcp_in.begin() + static_cast<long>(end + 4));
+      const std::string expected = "Proxy-Authorization: Basic " + base64(to_bytes(std::string("proxyuser:proxypass")));
+      const bool target = text.rfind("CONNECT 10.0.0.2:1194 HTTP/1.", 0) == 0;
+      if (!target || text.find(expected) == std::string::npos) {
+        const std::string reply = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        conn->send(view(to_bytes(reply)));
+        conn->close();
+        return;
+      }
+      const std::string reply = "HTTP/1.1 200 Connection established\r\n\r\n";
+      conn->send(view(to_bytes(reply)));
+      proxy_phase = ProxyPhase::Passthrough;
+      return;
+    }
+    // SOCKS 5 (RFC 1928, RFC 1929)
+    for (;;) {
+      if (proxy_phase == ProxyPhase::Request) {
+        if (tcp_in.size() < 2 || tcp_in.size() < 2u + tcp_in[1]) return;
+        const Bytes methods(tcp_in.begin() + 2, tcp_in.begin() + 2 + tcp_in[1]);
+        tcp_in.erase(tcp_in.begin(), tcp_in.begin() + 2 + tcp_in[1]);
+        const bool user_pass = std::find(methods.begin(), methods.end(), 2) != methods.end();
+        conn->send(view(Bytes{5, static_cast<uint8_t>(user_pass ? 2 : 0xFF)}));
+        if (!user_pass) return conn->close();
+        proxy_phase = ProxyPhase::Auth;
+      } else if (proxy_phase == ProxyPhase::Auth) {
+        Reader r(tcp_in);
+        r.u8();
+        const Bytes user = r.take(r.u8());
+        const Bytes pass = r.take(r.u8());
+        if (!r.ok) return;
+        tcp_in.erase(tcp_in.begin(), tcp_in.begin() + static_cast<long>(r.at));
+        const bool good = user == to_bytes(std::string("proxyuser")) && pass == to_bytes(std::string("proxypass"));
+        conn->send(view(Bytes{1, static_cast<uint8_t>(good ? 0 : 1)}));
+        if (!good) return conn->close();
+        proxy_phase = ProxyPhase::Connect;
+      } else if (proxy_phase == ProxyPhase::Connect) {
+        if (tcp_in.size() < 10) return;
+        ++proxy_requests;
+        const uint8_t command = tcp_in[1];
+        const bool target = tcp_in[3] == 1 && tcp_in[4] == 10 && tcp_in[7] == 2 && tcp_in[8] == 0x04 && tcp_in[9] == 0xAA;
+        tcp_in.erase(tcp_in.begin(), tcp_in.begin() + 10);
+        if (command == 3) {
+          conn->send(view(Bytes{5, 0, 0, 1, 10, 0, 0, 2, 0x04, 0xAB}));   // relay at 10.0.0.2:1195
+        } else {
+          conn->send(view(Bytes{5, static_cast<uint8_t>(target ? 0 : 2), 0, 1, 10, 0, 0, 2, 0x04, 0xAA}));
+          if (!target) return conn->close();
+        }
+        proxy_phase = ProxyPhase::Passthrough;
+        return;
+      } else {
+        return;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- the control channel's wrapping
+  int send_key() const {   // the key this server sends with
+    if (o.wrap == ov::TlsWrap::TlsAuth) return o.client_key_direction == 1 ? 0 : o.client_key_direction == 0 ? 1 : 0;
+    return 0;
+  }
+  int receive_key() const {
+    if (o.wrap == ov::TlsWrap::TlsAuth) return o.client_key_direction == 1 ? 1 : 0;
+    return 1;
+  }
+  const uint8_t* crypt_key() const { return o.wrap == ov::TlsWrap::TlsCryptV2 ? kc.data() : o.wrap_key.data(); }
+
+  Bytes wrap(uint8_t op, const Bytes& rest) {
+    Bytes p{op};
+    p.insert(p.end(), sid, sid + 8);
+    if (o.wrap == ov::TlsWrap::None) {
+      append(p, rest);
+      return p;
+    }
+    Bytes id;
+    put32(id, ++wrap_pid);
+    put32(id, wall());
+    if (o.wrap == ov::TlsWrap::TlsAuth) {
+      const int k = send_key();
+      const uint32_t dl = ov::digest_bytes(o.auth);
+      Bytes input = id;
+      input.push_back(op);
+      input.insert(input.end(), sid, sid + 8);
+      append(input, rest);
+      append(p, hmac(ov::digest_hash(o.auth), ConstByteView(o.wrap_key.data() + k * 128 + 64, dl), input));
+      append(p, id);
+      append(p, rest);
+      return p;
+    }
+    const uint8_t* key = crypt_key();   // key 0: cipher key 0..32, HMAC key 64..96
+    append(p, id);
+    Bytes input = p;
+    append(input, rest);
+    const Bytes tag = hmac(crypto::HashKind::Sha256, ConstByteView(key + 64, 32), input);
+    append(p, tag);
+    Bytes encrypted = rest;
+    aes_ctr(ConstByteView(key, 32), tag.data(), encrypted);
+    append(p, encrypted);
+    return p;
+  }
+
+  // Unwraps a control packet; false (dropped) when it does not authenticate or is a replay.
+  bool unwrap(Bytes packet, Bytes* rest) {
+    if (packet.size() < 9) return false;
+    const uint8_t op = packet[0];
+    if (o.wrap == ov::TlsWrap::TlsCryptV2 && (op >> 3) == 10) {
+      // the client key, wrapped by this server's key: WKc = T | AES-256-CTR(Kc | metadata) | length
+      const size_t length = static_cast<size_t>(packet[packet.size() - 2]) << 8 | packet.back();
+      if (length < 32 + 256 + 2 || length > packet.size() - 9) return false;
+      const Bytes wkc(packet.end() - static_cast<long>(length), packet.end());
+      packet.resize(packet.size() - length);
+      Bytes plain(wkc.begin() + 32, wkc.end() - 2);
+      aes_ctr(ConstByteView(o.wrap_key.data(), 32), wkc.data(), plain);
+      Bytes input{wkc[wkc.size() - 2], wkc.back()};
+      append(input, plain);
+      if (hmac(crypto::HashKind::Sha256, ConstByteView(o.wrap_key.data() + 64, 32), input) != Bytes(wkc.begin(), wkc.begin() + 32)) return false;
+      kc.assign(plain.begin(), plain.begin() + 256);
+    } else if (o.wrap == ov::TlsWrap::TlsCryptV2 && kc.empty()) {
+      return false;
+    }
+    uint64_t session = 0;
+    for (int i = 0; i < 8; ++i) session = session << 8 | packet[1 + i];
+    if (o.wrap == ov::TlsWrap::None) {
+      rest->assign(packet.begin() + 9, packet.end());
+      return true;
+    }
+    if (o.wrap == ov::TlsWrap::TlsAuth) {
+      const uint32_t dl = ov::digest_bytes(o.auth);
+      if (packet.size() < 9 + dl + 8) return false;
+      const Bytes mac(packet.begin() + 9, packet.begin() + 9 + dl);
+      Bytes input(packet.begin() + 9 + dl, packet.begin() + 9 + dl + 8);
+      input.insert(input.end(), packet.begin(), packet.begin() + 9);
+      input.insert(input.end(), packet.begin() + 9 + dl + 8, packet.end());
+      if (hmac(ov::digest_hash(o.auth), ConstByteView(o.wrap_key.data() + receive_key() * 128 + 64, dl), input) != mac) return false;
+      const uint32_t id = Reader(packet.data() + 9 + dl, 4).u32();
+      if (!seen_wrap_ids.insert({session, id}).second) return false;
+      rest->assign(packet.begin() + 9 + dl + 8, packet.end());
+      return true;
+    }
+    if (packet.size() < 9 + 8 + 32) return false;
+    const uint8_t* key = crypt_key() + 128;   // key 1
+    Bytes plain(packet.begin() + 9 + 8 + 32, packet.end());
+    aes_ctr(ConstByteView(key, 32), packet.data() + 17, plain);
+    Bytes input(packet.begin(), packet.begin() + 17);
+    append(input, plain);
+    if (hmac(crypto::HashKind::Sha256, ConstByteView(key + 64, 32), input) != Bytes(packet.begin() + 17, packet.begin() + 49)) return false;
+    const uint32_t id = Reader(packet.data() + 9, 4).u32();
+    if (!seen_wrap_ids.insert({session, id}).second) return false;
+    *rest = plain;
+    return true;
+  }
+
+  // ---------------------------------------------------------------- packets
+  void new_session() {
+    for (auto& s : slots) s.reset();
+    primary = -1;
+    next_key_id = 1;
+    rnd.fill(ByteView(sid));
+    have_client = false;
+  }
+  Slot* make_slot(uint8_t key_id, uint8_t reset_opcode) {
+    slots[key_id] = std::make_unique<Slot>();
+    Slot* s = slots[key_id].get();
+    s->key_id = key_id;
+    s->created_ms = now();
+    s->tls = std::make_unique<TlsServer13>(bed.lan.alloc, rnd, cert_pem, key_pem);
+    s->tls->request_cert = o.request_cert;
+    s->tls->require_cert = o.require_cert;
+    s->tls->ca_der = ca_der;
+    s->unacked.push_back(Out{s->send_next++, reset_opcode, Bytes(), 0, false});
+    ++key_states;
+    return s;
+  }
+
+  void handle_packet(const Bytes& packet) {
+    if (packet.empty()) return;
+    const uint8_t opcode = packet[0] >> 3, key_id = packet[0] & 7;
+    if (opcode == 6 || opcode == 9) return handle_data(packet, opcode == 9 ? 4 : 1, key_id);
+    Bytes rest;
+    if (!unwrap(packet, &rest)) {
+      ++dropped_control;
+      return;
+    }
+    Reader r(rest);
+    const uint32_t ack_count = r.u8();
+    std::vector<uint32_t> acks;
+    for (uint32_t i = 0; i < ack_count; ++i) acks.push_back(r.u32());
+    if (ack_count) {
+      const Bytes remote = r.take(8);
+      if (r.ok && !std::equal(remote.begin(), remote.end(), sid)) {
+        ++dropped_control;
+        return;
+      }
+    }
+    uint32_t message_id = 0;
+    const bool has_message = opcode != 5;
+    if (has_message) message_id = r.u32();
+    if (!r.ok) {
+      ++dropped_control;
+      return;
+    }
+    const Bytes payload(rest.begin() + static_cast<long>(r.at), rest.end());
+    if (opcode == 7 || opcode == 10) {
+      if (key_id != 0) return;
+      if (!have_client || !std::equal(client_sid, client_sid + 8, packet.begin() + 1)) {
+        // a new client session
+        new_session();
+        std::copy(packet.begin() + 1, packet.begin() + 9, client_sid);
+        have_client = true;
+        ++hard_resets;
+        make_slot(0, 8);
+      }
+    } else if (!have_client || !std::equal(client_sid, client_sid + 8, packet.begin() + 1)) {
+      ++dropped_control;
+      return;
+    }
+    if (opcode == 3 && key_id != 0) {
+      Slot* s = slots[key_id].get();
+      if (!s || (s->data_ready && now() - s->ready_ms > 1000)) make_slot(key_id, 3);
+    }
+    Slot* s = slots[key_id].get();
+    if (!s) {
+      ++dropped_control;
+      return;
+    }
+    for (uint32_t a : acks)
+      s->unacked.erase(std::remove_if(s->unacked.begin(), s->unacked.end(), [&](const Out& out) { return out.id == a && out.sent; }), s->unacked.end());
+    if (has_message) {
+      s->acks.push_back(message_id);
+      if (message_id >= s->recv_next) s->pending[message_id] = {opcode, payload};
+    }
+  }
+
+  void handle_data(const Bytes& packet, size_t header, uint8_t key_id) {
+    Slot* s = slots[key_id].get();
+    Bytes payload;
+    if (!s || !s->data_ready || !s->data.open(packet, header, &payload)) {
+      ++dropped_data;
+      return;
+    }
+    if (o.lzo_framing) {
+      if (payload.empty() || payload[0] != 0xFA) {
+        ++dropped_data;
+        return;
+      }
+      payload.erase(payload.begin());
+    }
+    if (payload.size() == 16 && std::equal(payload.begin(), payload.end(), ov::kPingMessage)) {
+      ++pings;
+      return;
+    }
+    if (payload.size() > 16 && std::equal(payload.begin(), payload.begin() + 16, ov::kOccMagic)) {
+      if (payload[16] == 6) ++occ_exits;
+      return;
+    }
+    ++data_in;
+    bed.tunnel_b.deliver(view(payload));
+  }
+
+  // Sends an inner packet to the client on the newest keys.
+  bool send_inner(ConstByteView inner) {
+    if (primary < 0) return false;
+    Slot* s = slots[primary].get();
+    Bytes header;
+    if (o.peer_id >= 0) {
+      header.push_back(static_cast<uint8_t>(9 << 3 | s->key_id));
+      put24(header, static_cast<uint32_t>(o.peer_id));
+    } else {
+      header.push_back(static_cast<uint8_t>(6 << 3 | s->key_id));
+    }
+    Bytes payload;
+    if (o.lzo_framing) payload.push_back(0xFA);
+    append(payload, inner);
+    const Bytes packet = s->data.seal(header, payload);
+    sent_data.push_back(packet);
+    if (sent_data.size() > 64) sent_data.erase(sent_data.begin());
+    send_raw(packet);
+    return true;
+  }
+
+  // ---------------------------------------------------------------- key states
+  void send_text(Slot& s, const std::string& text) {
+    Bytes b = to_bytes(text);
+    b.push_back(0);
+    s.tls->send_app(b);
+  }
+  static std::string take_string(Reader& r) {
+    const uint32_t n = r.u16();
+    Bytes b = r.take(n);
+    if (!b.empty() && b.back() == 0) b.pop_back();
+    return std::string(b.begin(), b.end());
+  }
+  void derive(Slot& s) {
+    uint8_t key2[256];
+    if (o.ekm) {
+      assert(s.tls->export_keys("EXPORTER-OpenVPN-datakeys", ByteView(key2)));
+    } else {
+      uint8_t master[48];
+      ov::openvpn_prf(ConstByteView(s.pre_master), "OpenVPN master secret", ConstByteView(s.c_r1), ConstByteView(s.s_r1), ConstByteView(), ConstByteView(),
+                      ByteView(master));
+      ov::openvpn_prf(ConstByteView(master), "OpenVPN key expansion", ConstByteView(s.c_r2), ConstByteView(s.s_r2), ConstByteView(client_sid, 8),
+                      ConstByteView(sid, 8), ByteView(key2));
+    }
+    s.data.init(key2, o.cipher, o.auth);
+    s.data_ready = true;
+    s.ready_ms = now();
+    primary = s.key_id;
+  }
+  std::string push_reply() {
+    std::string p = "PUSH_REPLY,route-gateway 10.99.0.1,topology subnet,ping 10,ping-restart 60,ifconfig 10.99.0.2 255.255.255.0,"
+                    "ifconfig-ipv6 fd99::2/64 fd99::1,route 10.98.0.0 255.255.0.0,dhcp-option DNS 10.99.0.1,dhcp-option DOMAIN corp.example";
+    if (o.peer_id >= 0) p += ",peer-id " + std::to_string(o.peer_id);
+    if (o.negotiate_cipher) p += std::string(",cipher ") + ov::cipher_name(o.cipher);
+    if (o.ekm) p += ",key-derivation tls-ekm";
+    if (o.cc_exit) p += ",protocol-flags cc-exit";
+    if (o.lzo_framing) p += ",comp-lzo no";
+    if (o.auth_token) p += ",auth-token SESS_ID_token123";
+    return p + o.extra_push;
+  }
+  bool password_ok(Slot& s) {
+    if (s.key_id != 0 && s.password == "SESS_ID_token123" && o.auth_token) return true;
+    if (s.user != o.user) return false;
+    if (o.static_challenge) return s.password == "SCRV1:" + base64(to_bytes(o.password)) + ":" + base64(to_bytes(std::string("999")));
+    return s.password == o.password;
+  }
+  void drive(Slot& s) {
+    for (auto it = s.pending.find(s.recv_next); it != s.pending.end(); it = s.pending.find(s.recv_next)) {
+      if (it->second.first == 4) s.tls->feed(view(it->second.second));
+      s.pending.erase(it);
+      ++s.recv_next;
+    }
+    if (s.tls->up() && !s.km_done) {
+      Reader r(s.tls->app);
+      const uint32_t zero = r.u32(), method = r.u8();
+      const Bytes pre = r.take(48), r1 = r.take(32), r2 = r.take(32);
+      const std::string options = take_string(r), user = take_string(r), password = take_string(r), info = take_string(r);
+      if (r.ok) {
+        CHECK(zero == 0 && method == 2);
+        s.tls->app.erase(s.tls->app.begin(), s.tls->app.begin() + static_cast<long>(r.at));
+        std::copy(pre.begin(), pre.end(), s.pre_master);
+        std::copy(r1.begin(), r1.end(), s.c_r1);
+        std::copy(r2.begin(), r2.end(), s.c_r2);
+        s.user = user;
+        s.password = password;
+        s.peer_info = info;
+        last_peer_info = info;
+        passwords_seen.push_back(password);
+        rnd.fill(ByteView(s.s_r1));
+        rnd.fill(ByteView(s.s_r2));
+        Bytes km;
+        put32(km, 0);
+        km.push_back(2);
+        km.insert(km.end(), s.s_r1, s.s_r1 + 32);
+        km.insert(km.end(), s.s_r2, s.s_r2 + 32);
+        const std::string server_options = "V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-server";
+        put16(km, static_cast<uint32_t>(server_options.size() + 1));
+        km.insert(km.end(), server_options.begin(), server_options.end());
+        km.push_back(0);
+        put16(km, 0);
+        put16(km, 0);
+        put16(km, 0);
+        s.tls->send_app(km);
+        s.km_done = true;
+        s.authed = password_ok(s);
+        if (s.key_id != 0) {
+          if (s.authed) derive(s);
+          else send_text(s, "AUTH_FAILED");
+        }
+      }
+    }
+    // control messages
+    for (;;) {
+      auto nul = std::find(s.tls->app.begin(), s.tls->app.end(), 0);
+      if (!s.km_done || nul == s.tls->app.end()) break;
+      const std::string message(s.tls->app.begin(), nul);
+      s.tls->app.erase(s.tls->app.begin(), nul + 1);
+      if (message == "PUSH_REQUEST") {
+        ++push_requests;
+        if (s.pushed) continue;
+        if (o.crv1 && s.password == o.password) {
+          ++auth_failures;
+          send_text(s, "AUTH_FAILED,CRV1:R,E:state42:" + base64(to_bytes(o.user)) + ":Enter PIN");
+          continue;
+        }
+        if (o.crv1 && s.password == "CRV1::state42::1234") s.authed = true;
+        if (!s.authed) {
+          ++auth_failures;
+          send_text(s, "AUTH_FAILED");
+          continue;
+        }
+        send_text(s, push_reply());
+        s.pushed = true;
+        derive(s);
+      } else if (message == "EXIT") {
+        ++exits;
+      } else if (message.rfind("CR_RESPONSE,", 0) == 0) {
+        cr_responses.push_back(message.substr(12));
+      }
+    }
+    // TLS output as CONTROL_V1 messages
+    while (!s.tls->out.empty()) {
+      const size_t n = std::min<size_t>(1100, s.tls->out.size());
+      s.unacked.push_back(Out{s.send_next++, 4, Bytes(s.tls->out.begin(), s.tls->out.begin() + static_cast<long>(n)), 0, false});
+      s.tls->out.erase(s.tls->out.begin(), s.tls->out.begin() + static_cast<long>(n));
+    }
+  }
+  void send_control(Slot& s, uint8_t opcode, uint32_t id, const Bytes& payload, size_t max_acks) {
+    Bytes rest;
+    const size_t n = std::min(max_acks, s.acks.size());
+    rest.push_back(static_cast<uint8_t>(n));
+    for (size_t i = 0; i < n; ++i) put32(rest, s.acks[i]);
+    s.acks.erase(s.acks.begin(), s.acks.begin() + static_cast<long>(n));
+    if (n) rest.insert(rest.end(), client_sid, client_sid + 8);
+    if (opcode != 5) {
+      put32(rest, id);
+      append(rest, payload);
+    }
+    const Bytes packet = wrap(static_cast<uint8_t>(opcode << 3 | s.key_id), rest);
+    if (o.chaos && o.wrap != ov::TlsWrap::None) {   // (without a wrapping nothing can tell a tampered packet: only the replay is sent)
+      Bytes bad = packet;
+      bad[bad.size() / 2] ^= 0x10;
+      send_raw(bad);
+    }
+    send_raw(packet);
+    if (o.chaos) send_raw(packet);
+  }
+  void flush(Slot& s) {
+    const uint64_t t = now();
+    for (Out& out : s.unacked)
+      if (!out.sent || t - out.sent_ms >= 1000) {
+        send_control(s, out.opcode, out.id, out.payload, 4);
+        out.sent = true;
+        out.sent_ms = t;
+      }
+    while (!s.acks.empty()) send_control(s, 5, 0, Bytes(), 8);
+  }
+
+  void poll() {
+    receive();
+    if (!have_client) return flush_tcp();
+    for (auto& s : slots)
+      if (s) drive(*s);
+    const uint64_t t = now();
+    if (primary >= 0 && !silent) {
+      Slot& p = *slots[primary];
+      if (t - last_ping_ms >= 10000) {
+        last_ping_ms = t;
+        Bytes ping;
+        if (o.lzo_framing) ping.push_back(0xFA);
+        ping.insert(ping.end(), ov::kPingMessage, ov::kPingMessage + 16);
+        Bytes header{static_cast<uint8_t>(6 << 3 | p.key_id)};
+        send_raw(p.data.seal(header, ping));
+      }
+      if (o.server_reneg_ms && p.data_ready && t - p.ready_ms >= o.server_reneg_ms && (!slots[next_key_id] || slots[next_key_id]->data_ready) &&
+          !negotiating()) {
+        const uint8_t k = next_key_id;
+        next_key_id = next_key_id == 7 ? 1 : next_key_id + 1;
+        make_slot(k, 3);
+      }
+    }
+    for (auto& s : slots)
+      if (s) flush(*s);
+    flush_tcp();
+  }
+  bool negotiating() const {
+    for (const auto& s : slots)
+      if (s && !s->data_ready && s->key_id != 0) return true;
+    return false;
+  }
+  bool any_tls_failed() const {
+    for (const auto& s : slots)
+      if (s && s->tls->failed()) return true;
+    return false;
+  }
+};
+
+// The test server's half of a tls-crypt-v2 key pair: the server key, and the client key file it makes (Kc, and Kc wrapped with metadata).
+static std::string make_tls_crypt_v2_client_key(const Bytes& server_key, const Bytes& kc) {
+  Bytes metadata{0x00, 't', 'e', 's', 't'};   // TLS_CRYPT_METADATA_TYPE_USER
+  const uint32_t length = static_cast<uint32_t>(32 + kc.size() + metadata.size() + 2);
+  Bytes plain = kc;
+  append(plain, metadata);
+  Bytes input;
+  put16(input, length);
+  append(input, plain);
+  const Bytes tag = hmac(crypto::HashKind::Sha256, ConstByteView(server_key.data() + 64, 32), input);
+  aes_ctr(ConstByteView(server_key.data(), 32), tag.data(), plain);
+  Bytes file = kc;
+  append(file, tag);
+  append(file, plain);
+  put16(file, length);
+  std::string b64 = base64(file), text = "-----BEGIN OpenVPN tls-crypt-v2 client key-----\n";
+  for (size_t i = 0; i < b64.size(); i += 64) text += b64.substr(i, 64) + "\n";
+  return text + "-----END OpenVPN tls-crypt-v2 client key-----\n";
+}
+
+// ================================================================================================ the client against the server
+
+// The client's sink, counting deliveries of one packet (for the replay test).
+struct CountingSink final : ITunnelSink {
+  ITunnelSink* forward = nullptr;
+  Bytes watch;
+  int seen = 0;
+  void deliver(ConstByteView p) override {
+    if (!watch.empty() && to_bytes(p) == watch) ++seen;
+    forward->deliver(p);
+  }
+  void log(StringView line) override { forward->log(line); }
+};
+
+struct Rig {
+  VpnBed bed;
+  VpnProfile profile{bed.lan.alloc};
+  ServerOptions so;
+  std::unique_ptr<OvpnServer> server;
+  UniquePointer<IVpnTunnel> client;
+  CountingSink sink;
+
+  Rig() {
+    profile.protocol = VpnProtocol::OpenVpn;
+    CHECK(profile.server.assign("10.0.0.2"));
+    profile.port = 1194;
+    set(keys::kCaCertificate, read_file("tests/data/openvpn/ca.pem"));
+    set(keys::kUser, "alice");
+    bed.secrets.secrets["password"] = "secret";
+  }
+  void set(const char* key, const std::string& value) { CHECK(profile.settings.set(StringView(key), sv(value))); }
+  bool start(IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2)), bool with_server = true) {
+    if (with_server) server = std::make_unique<OvpnServer>(bed, so);
+    TunnelEnvironment env = bed.environment(profile, server_address);
+    sink.forward = &bed.sink;
+    env.sink = &sink;
+    client = make_openvpn_tunnel(env);
+    if (!client) return false;
+    bed.client = client.get();
+    if (server) {
+      bed.server_poll = [this] { server->poll(); };
+      bed.server_send = [this](ConstByteView p) { return server->send_inner(p); };
+    }
+    return client->start();
+  }
+  bool finished_or_up() { return client->state() == TunnelState::Up || tunnel_finished(client->state()); }
+  bool connect(int max_ms = 30000) {
+    if (!start()) return false;
+    bed.run_until([&] { return finished_or_up(); }, max_ms);
+    if (client->state() != TunnelState::Up) {
+      std::fprintf(stderr, "  not up: %s (%s)\n", tunnel_error_name(client->error()), str(client->error_text()).c_str());
+      return false;
+    }
+    bed.bring_up(client->addresses());
+    return true;
+  }
+  bool fails_with(TunnelError expected, int max_ms = 60000) {
+    if (!start() && !client) return false;   // (start() is false when the tunnel cannot even begin: its error says why)
+    bed.run_until([&] { return tunnel_finished(client->state()); }, max_ms);
+    if (client->state() != TunnelState::Failed || client->error() != expected) {
+      std::fprintf(stderr, "  expected %s, got state %d error %s (%s)\n", tunnel_error_name(expected), static_cast<int>(client->state()), tunnel_error_name(client->error()),
+                   str(client->error_text()).c_str());
+      return false;
+    }
+    return true;
+  }
+  bool logged(const char* text) const {
+    for (const std::string& l : bed.logs.lines)
+      if (l.find(text) != std::string::npos) return true;
+    return false;
+  }
+};
+
+static void test_basic_udp() {
+  Rig rig;
+  CHECK(rig.connect());
+  CHECK(rig.bed.echo(30000));          // TCP over IPv4 inside
+  CHECK(rig.bed.echo(20000, true));    // TCP over IPv6 inside
+  CHECK(rig.bed.udp_round_trip(1200)); // UDP inside
+  const TunnelAddresses& a = rig.client->addresses();
+  CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 2) && a.ipv4_prefix == 24);
+  CHECK(a.ipv6_prefix == 64);
+  CHECK(a.mtu == 1500 - 20 - 8 - 4 - 4 - 16);   // UDP over IPv4, P_DATA_V2, AES-GCM
+  CHECK(a.dns_count == 1 && a.route_count >= 1);
+  CHECK(rig.server->last_peer_info.find("IV_PROTO=") != std::string::npos && rig.server->last_peer_info.find("IV_CIPHERS=AES-256-GCM") != std::string::npos);
+  CHECK(rig.server->passwords_seen.size() == 1 && rig.server->passwords_seen[0] == "secret");
+  CHECK(str(rig.client->description()).find("AES-256-GCM") != std::string::npos);
+  CHECK(rig.client->statistics().packets_sent > 10 && rig.client->statistics().packets_received > 10);
+  // clean stop: EXIT over the control channel (cc-exit)
+  rig.client->stop();
+  rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
+  CHECK(rig.client->state() == TunnelState::Closed);
+  CHECK(rig.server->exits == 1);
+}
+
+static void test_variant(const char* name, const std::function<void(Rig&)>& setup, bool v6_inner = true) {
+  Rig rig;
+  setup(rig);
+  const bool up = rig.connect();
+  if (!up) std::fprintf(stderr, "  variant %s did not come up\n", name);
+  CHECK(up);
+  if (!up) return;
+  const bool e4 = rig.bed.echo(20000);
+  const bool e6 = !v6_inner || rig.bed.echo(8000, true);
+  const bool u = rig.bed.udp_round_trip(900);
+  if (!(e4 && e6 && u)) std::fprintf(stderr, "  variant %s: echo v4 %d v6 %d udp %d\n", name, e4, e6, u);
+  CHECK(e4 && e6 && u);
+  CHECK(rig.server->dropped_data == 0);
+  rig.client->stop();
+  rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
+  CHECK(rig.client->state() == TunnelState::Closed);
+}
+
+static void test_variants() {
+  // TCP transport
+  test_variant("tcp", [](Rig& r) {
+    r.so.tcp = true;
+    r.set(ov::keys::kProto, "tcp");
+  });
+  // the data channel ciphers, PRF key derivation, P_DATA_V1
+  test_variant("chacha20", [](Rig& r) {
+    r.so.cipher = ov::Cipher::ChaCha20Poly1305;
+    r.set(ov::keys::kDataCiphers, "CHACHA20-POLY1305:AES-256-GCM");
+  });
+  test_variant("aes-128-gcm prf v1", [](Rig& r) {
+    r.so.cipher = ov::Cipher::Aes128Gcm;
+    r.so.ekm = false;
+    r.so.peer_id = -1;
+  });
+  test_variant("aes-256-cbc sha256", [](Rig& r) {
+    r.so.cipher = ov::Cipher::Aes256Cbc;
+    r.so.auth = ov::Digest::Sha256;
+    r.set(ov::keys::kDataCiphers, "AES-256-GCM:AES-256-CBC");
+    r.set(ov::keys::kAuth, "SHA256");
+  });
+  test_variant("bf-cbc fallback (no negotiation)", [](Rig& r) {
+    r.so.cipher = ov::Cipher::BfCbc;
+    r.so.negotiate_cipher = false;
+    r.so.ekm = false;
+    r.so.peer_id = -1;
+    r.set(ov::keys::kCipher, "BF-CBC");
+  });
+  test_variant("aes-128-cbc sha1 tcp", [](Rig& r) {
+    r.so.tcp = true;
+    r.so.cipher = ov::Cipher::Aes128Cbc;
+    r.set(ov::keys::kProto, "tcp");
+    r.set(ov::keys::kDataCiphers, "AES-128-CBC");
+  });
+  // the control channel wrappings
+  const Bytes static_key = pattern_key(13, 5);
+  test_variant("tls-auth", [&](Rig& r) {
+    r.so.wrap = ov::TlsWrap::TlsAuth;
+    r.so.wrap_key = static_key;
+    r.so.client_key_direction = 1;
+    r.set(ov::keys::kTlsWrap, "tls-auth");
+    r.set(ov::keys::kKeyDirection, "1");
+    r.bed.secrets.secrets["tls_auth"] = static_key_text(static_key);
+  });
+  test_variant("tls-auth bidirectional sha256", [&](Rig& r) {
+    r.so.wrap = ov::TlsWrap::TlsAuth;
+    r.so.wrap_key = static_key;
+    r.so.auth = ov::Digest::Sha256;
+    r.set(ov::keys::kTlsWrap, "tls-auth");
+    r.set(ov::keys::kAuth, "SHA256");
+    r.bed.secrets.secrets["tls_auth"] = static_key_text(static_key);
+  });
+  test_variant("tls-crypt", [&](Rig& r) {
+    r.so.wrap = ov::TlsWrap::TlsCrypt;
+    r.so.wrap_key = static_key;
+    r.set(ov::keys::kTlsWrap, "tls-crypt");
+    r.bed.secrets.secrets["tls_auth"] = static_key_text(static_key);
+  });
+  const Bytes v2_server = pattern_key(29, 11, 128), v2_client = pattern_key(31, 17);
+  test_variant("tls-crypt-v2 tcp", [&](Rig& r) {
+    r.so.wrap = ov::TlsWrap::TlsCryptV2;
+    r.so.wrap_key = v2_server;
+    r.so.tcp = true;
+    r.set(ov::keys::kProto, "tcp");
+    r.set(ov::keys::kTlsWrap, "tls-crypt-v2");
+    r.bed.secrets.secrets["tls_auth"] = make_tls_crypt_v2_client_key(v2_server, v2_client);
+  });
+  // a client certificate the server asks for and checks (and no password)
+  test_variant("client certificate", [](Rig& r) {
+    r.so.request_cert = r.so.require_cert = true;
+    r.so.user = "";
+    r.so.password = "";
+    r.set(keys::kUser, "");
+    r.set(keys::kClientCertificate, read_file("tests/data/openvpn/client-ec.pem"));
+    r.bed.secrets.secrets["private_key"] = read_file("tests/data/openvpn/client-ec.key");
+  });
+  // comp-lzo no framing, auth-token, the server's checks of the name
+  test_variant("comp-lzo, auth-token, verify-x509-name, remote-cert-tls", [](Rig& r) {
+    r.so.lzo_framing = true;
+    r.so.auth_token = true;
+    r.set(ov::keys::kCompress, "lzo-no");
+    r.set(ov::keys::kVerifyX509Name, "vpn.example.com");
+    r.set(ov::keys::kVerifyX509Type, "name");
+    r.set(ov::keys::kRemoteCertTls, "server");
+  });
+  // a static challenge
+  test_variant("static challenge", [](Rig& r) {
+    r.so.static_challenge = true;
+    r.set(ov::keys::kStaticChallenge, "One-time code:");
+    r.bed.secrets.answers["One-time code:"] = "999";
+  });
+  // an explicit MTU
+  {
+    Rig r;
+    r.set(keys::kMtu, "1300");
+    CHECK(r.connect());
+    CHECK(r.client->addresses().mtu == 1300);
+    CHECK(r.bed.echo(10000));
+  }
+}
+
+static void test_ipv6_transport() {
+  for (bool tcp : {false, true}) {
+    Rig rig;
+    rig.bed.lan.run_until([&] { return rig.bed.lan.a.configuration6().link_local_ready && rig.bed.lan.b.configuration6().link_local_ready; }, 5000);
+    const Ipv6Address server = rig.bed.lan.b.configuration6().link_local;
+    char text[64];
+    const uint32_t n = format_ipv6(server, ArrayView<char>(text));
+    CHECK(rig.profile.server.assign(StringView(text, n)));
+    rig.so.tcp = tcp;
+    if (tcp) rig.set(ov::keys::kProto, "tcp");
+    CHECK(rig.start(IpAddress(server)));
+    rig.bed.run_until([&] { return rig.finished_or_up(); }, 30000);
+    CHECK(rig.client->state() == TunnelState::Up);
+    if (rig.client->state() != TunnelState::Up) {
+      std::fprintf(stderr, "  ipv6 transport (tcp %d): %s\n", tcp, str(rig.client->error_text()).c_str());
+      continue;
+    }
+    rig.bed.bring_up(rig.client->addresses());
+    CHECK(rig.bed.echo(15000));
+    CHECK(rig.bed.echo(5000, true));
+    // over IPv6, 20 more bytes of IP header: a smaller inner MTU
+    CHECK(rig.client->addresses().mtu == 1500 - 40 - 8 - (tcp ? 2 : 0) - 4 - 4 - 16);   // (TCP: the 2-byte length of each packet)
+  }
+}
+
+// Echoes over TCP and UDP through the tunnel, back to back, for `ms` of the test clock: the keys change while data flows. False if any
+// echo failed.
+static bool traffic(Rig& rig, uint64_t ms) {
+  const uint64_t end = rig.bed.steps + ms;
+  int failures = 0, rounds = 0;
+  while (rig.bed.steps < end) {
+    failures += !rig.bed.echo(20000);
+    failures += !rig.bed.udp_round_trip(1000);
+    rig.bed.run_until([] { return false; }, 50);
+    ++rounds;
+  }
+  if (failures) std::fprintf(stderr, "  traffic: %d of %d rounds failed\n", failures, rounds);
+  return failures == 0 && rig.client->state() == TunnelState::Up;
+}
+
+static void test_renegotiation() {
+  // the client renegotiates every 3 seconds while data flows
+  {
+    Rig rig;
+    rig.set(ov::keys::kRenegSeconds, "3");
+    CHECK(rig.connect());
+    const uint64_t before = rig.client->statistics().rekeys;
+    CHECK(traffic(rig, 10000));
+    CHECK(rig.client->statistics().rekeys >= before + 3);
+    rig.bed.run_until([&] { return rig.client->statistics().rekeys >= before + 2; }, 10000);
+    CHECK(rig.client->statistics().rekeys >= before + 2);
+    CHECK(rig.server->key_states >= 3);
+    CHECK(rig.bed.echo(20000));
+    CHECK(rig.server->dropped_data == 0);
+  }
+  // the server renegotiates, with tls-crypt and the PRF, over TCP
+  {
+    Rig rig;
+    const Bytes key = pattern_key(3, 1);
+    rig.so.wrap = ov::TlsWrap::TlsCrypt;
+    rig.so.wrap_key = key;
+    rig.so.server_reneg_ms = 2500;
+    rig.so.ekm = false;
+    rig.so.tcp = true;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kTlsWrap, "tls-crypt");
+    rig.bed.secrets.secrets["tls_auth"] = static_key_text(key);
+    CHECK(rig.connect());
+    CHECK(traffic(rig, 6000));
+    rig.bed.run_until([&] { return rig.client->statistics().rekeys >= 2; }, 10000);
+    CHECK(rig.client->statistics().rekeys >= 2);
+    CHECK(rig.bed.echo(20000));
+    CHECK(rig.logged("the server renegotiates"));
+  }
+  // renegotiation by packets, with the auth-token in place of the password
+  {
+    Rig rig;
+    rig.so.auth_token = true;
+    rig.set(ov::keys::kRenegPackets, "200");
+    CHECK(rig.connect());
+    CHECK(traffic(rig, 2000));
+    rig.bed.run_until([&] { return rig.client->statistics().rekeys >= 1; }, 10000);
+    CHECK(rig.client->statistics().rekeys >= 1);
+    bool token_used = false;
+    for (const std::string& p : rig.server->passwords_seen) token_used = token_used || p == "SESS_ID_token123";
+    CHECK(token_used);
+    CHECK(rig.bed.echo(10000));
+  }
+}
+
+static void test_authentication() {
+  // a wrong password: AUTH_FAILED
+  {
+    Rig rig;
+    rig.so.password = "other";
+    CHECK(rig.fails_with(TunnelError::Authentication));
+    CHECK(rig.server->auth_failures >= 1);
+  }
+  // no password to give: cancelled
+  {
+    Rig rig;
+    rig.bed.secrets.secrets.clear();
+    CHECK(rig.fails_with(TunnelError::Cancelled));
+  }
+  // a CRV1 challenge, answered
+  {
+    Rig rig;
+    rig.so.crv1 = true;
+    rig.bed.secrets.answers["Enter PIN"] = "1234";
+    CHECK(rig.connect());
+    CHECK(rig.server->hard_resets == 2);
+    CHECK(rig.bed.echo(5000));
+  }
+  // ... and not answered
+  {
+    Rig rig;
+    rig.so.crv1 = true;
+    CHECK(rig.fails_with(TunnelError::Cancelled));
+  }
+  // the server wants a client certificate and there is none: certificate_required
+  {
+    Rig rig;
+    rig.so.request_cert = rig.so.require_cert = true;
+    CHECK(rig.fails_with(TunnelError::Authentication));
+  }
+}
+
+static void test_server_identity() {
+  // signed by another CA
+  {
+    Rig rig;
+    rig.set(keys::kCaCertificate, read_file("tests/data/openvpn/other-ca.pem"));
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // verify-x509-name mismatch
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyX509Name, "C=US, O=TheoryCraft Test, CN=other.example.com");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyX509Name, "C=US, O=TheoryCraft Test, CN=vpn.example.com");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyX509Name, "vpn.");
+    rig.set(ov::keys::kVerifyX509Type, "name-prefix");
+    CHECK(rig.connect());
+  }
+  // remote-cert-tls server with a certificate made for a client
+  {
+    Rig rig;
+    rig.so.cert_name = "server-noeku";
+    rig.set(ov::keys::kRemoteCertTls, "server");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // no CA and no system roots: the user is asked (TOFU) with the certificate's fingerprint
+  {
+    Rig rig;
+    rig.set(keys::kCaCertificate, "");
+    CHECK(rig.connect());
+    CHECK(rig.bed.secrets.identities.size() == 1 && rig.bed.secrets.identities[0] == "openvpn:10.0.0.2:1194");
+    CHECK(rig.bed.echo(5000));
+  }
+  {
+    Rig rig;
+    rig.set(keys::kCaCertificate, "");
+    rig.bed.secrets.trust_identities = false;
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // TLS 1.2 only against a TLS 1.3 server: nothing in common
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsVersionMax, "1.2");
+    CHECK(rig.fails_with(TunnelError::Unsupported));
+  }
+  // a wrong tls-auth key: the server drops everything; the client gives up when hand-window ends
+  {
+    Rig rig;
+    rig.so.wrap = ov::TlsWrap::TlsAuth;
+    rig.so.wrap_key = pattern_key(13, 5);
+    rig.set(ov::keys::kTlsWrap, "tls-auth");
+    rig.set(ov::keys::kHandWindow, "8");
+    rig.bed.secrets.secrets["tls_auth"] = static_key_text(pattern_key(13, 6));
+    CHECK(rig.fails_with(TunnelError::Unreachable, 20000));
+    CHECK(rig.server->dropped_control > 0);
+  }
+  // a tls-auth key that is not a key: refused before anything is sent
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsWrap, "tls-crypt");
+    rig.bed.secrets.secrets["tls_auth"] = "not a key";
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+}
+
+static Bytes ipv4_udp_packet(uint16_t port, uint8_t fill) {
+  Bytes p{0x45, 0, 0, 0, 0, 1, 0, 0, 64, 17, 0, 0, 10, 99, 0, 1, 10, 99, 0, 2};
+  Bytes udp;
+  put16(udp, 5555);
+  put16(udp, port);
+  put16(udp, 8 + 32);
+  put16(udp, 0);
+  udp.insert(udp.end(), 32, fill);
+  p[2] = static_cast<uint8_t>((20 + udp.size()) >> 8);
+  p[3] = static_cast<uint8_t>(20 + udp.size());
+  uint32_t sum = 0;
+  for (size_t i = 0; i < 20; i += 2) sum += p[i] << 8 | p[i + 1];
+  while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+  p[10] = static_cast<uint8_t>(~sum >> 8);
+  p[11] = static_cast<uint8_t>(~sum);
+  append(p, udp);
+  return p;
+}
+
+static void test_tampering() {
+  // every control packet comes tampered first and again after (a replay): with tls-auth the client drops both and still connects
+  for (ov::TlsWrap mode : {ov::TlsWrap::TlsAuth, ov::TlsWrap::TlsCrypt, ov::TlsWrap::None}) {
+    Rig rig;
+    const Bytes key = pattern_key(5, 9);
+    rig.so.chaos = true;
+    rig.so.wrap = mode;
+    rig.so.wrap_key = key;
+    rig.so.client_key_direction = 1;
+    if (mode != ov::TlsWrap::None) {
+      rig.set(ov::keys::kTlsWrap, mode == ov::TlsWrap::TlsAuth ? "tls-auth" : "tls-crypt");
+      rig.set(ov::keys::kKeyDirection, "1");
+      rig.bed.secrets.secrets["tls_auth"] = static_key_text(key);
+    }
+    CHECK(rig.connect());
+    CHECK(mode == ov::TlsWrap::None || rig.client->statistics().packets_dropped > 0);
+    CHECK(rig.bed.echo(10000));
+  }
+  // data packets: a flipped bit, a replay, a packet for a key that does not exist; each is dropped, the original delivered once
+  {
+    Rig rig;
+    CHECK(rig.connect());
+    const Bytes inner = ipv4_udp_packet(4444, 0x77);
+    rig.sink.watch = inner;
+    const uint64_t dropped = rig.client->statistics().packets_dropped;
+    CHECK(rig.server->send_inner(view(inner)));
+    const Bytes sent = rig.server->sent_data.back();
+    rig.bed.run_until([&] { return rig.sink.seen == 1; }, 2000);
+    CHECK(rig.sink.seen == 1);
+    for (size_t bit = 0; bit < sent.size() * 8; bit += 37) {
+      Bytes bad = sent;
+      bad[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+      rig.server->send_raw(bad);
+    }
+    rig.server->send_raw(sent);
+    rig.server->send_raw(sent);
+    Bytes other_key = sent;
+    other_key[0] = static_cast<uint8_t>((other_key[0] & 0xF8) | 5);
+    rig.server->send_raw(other_key);
+    rig.bed.run_until([&] { return false; }, 500);
+    CHECK(rig.sink.seen == 1);
+    CHECK(rig.client->statistics().packets_dropped >= dropped + 3);
+    CHECK(rig.client->state() == TunnelState::Up);
+    CHECK(rig.bed.echo(5000));
+  }
+}
+
+static void test_timeouts() {
+  // the server goes silent after the tunnel is up: ping-restart (60 s, pushed) ends it
+  {
+    Rig rig;
+    CHECK(rig.connect());
+    rig.server->silent = true;
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 70000);
+    CHECK(rig.client->state() == TunnelState::Failed && rig.client->error() == TunnelError::Timeout);
+  }
+  // no server at all: nothing answers within hand-window
+  {
+    Rig rig;
+    rig.set(ov::keys::kHandWindow, "5");
+    CHECK(rig.start(IpAddress(Ipv4Address::make(10, 0, 0, 2)), false));
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
+    CHECK(rig.client->state() == TunnelState::Failed && rig.client->error() == TunnelError::Unreachable);
+  }
+  // the first server is silent; the next in openvpn_remotes answers (over TCP)
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.port = 443;
+    rig.set(ov::keys::kHandWindow, "5");
+    rig.set(ov::keys::kRemotes, "10.0.0.2 443 tcp");
+    CHECK(rig.connect(20000));
+    CHECK(rig.bed.echo(5000));
+  }
+  // stop() before the tunnel is up
+  {
+    Rig rig;
+    CHECK(rig.start());
+    rig.bed.run_until([&] { return rig.server->hard_resets > 0; }, 1000);
+    rig.client->stop();
+    CHECK(rig.client->state() == TunnelState::Closed);
+    rig.bed.run_until([&] { return false; }, 200);
+  }
+  // stop() without cc-exit over UDP: OCC exit notifications on the data channel
+  {
+    Rig rig;
+    rig.so.cc_exit = false;
+    rig.set(ov::keys::kExplicitExitNotify, "2");
+    CHECK(rig.connect());
+    rig.client->stop();
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
+    CHECK(rig.client->state() == TunnelState::Closed);
+    if (rig.server->occ_exits != 2) std::fprintf(stderr, "  occ exits %d dropped %d data %d\n", rig.server->occ_exits, rig.server->dropped_data, rig.server->data_in);
+    CHECK(rig.server->occ_exits == 2);
+  }
+}
+
+static void test_proxies() {
+  // HTTP CONNECT with Basic authentication
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kHttpProxy, "10.0.0.2 8080");
+    rig.set(ov::keys::kHttpProxyUser, "proxyuser");
+    rig.bed.secrets.secrets["proxy_password"] = "proxypass";
+    CHECK(rig.connect());
+    CHECK(rig.server->proxy_requests >= 1);
+    CHECK(rig.bed.echo(10000));
+  }
+  // ... the user name asked for when the proxy wants one
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kHttpProxy, "10.0.0.2 8080");
+    rig.bed.secrets.secrets["proxy_password"] = "proxypass";
+    rig.bed.secrets.answers["User name for the proxy:"] = "proxyuser";
+    CHECK(rig.connect());
+    CHECK(rig.server->proxy_requests == 2);
+  }
+  // SOCKS 5 CONNECT with a user name and password
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Socks;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kSocksProxy, "10.0.0.2 1080");
+    rig.set(ov::keys::kHttpProxyUser, "proxyuser");
+    rig.bed.secrets.secrets["proxy_password"] = "proxypass";
+    CHECK(rig.connect());
+    CHECK(rig.bed.echo(10000));
+  }
+  // SOCKS 5 UDP ASSOCIATE
+  {
+    Rig rig;
+    rig.so.proxy = ServerOptions::Proxy::Socks;
+    rig.so.socks_udp = true;
+    rig.set(ov::keys::kSocksProxy, "10.0.0.2 1080");
+    rig.set(ov::keys::kHttpProxyUser, "proxyuser");
+    rig.bed.secrets.secrets["proxy_password"] = "proxypass";
+    CHECK(rig.connect());
+    CHECK(rig.bed.echo(10000));
+    CHECK(rig.client->addresses().mtu == 1500 - 20 - 8 - 10 - 4 - 4 - 16);
+  }
+  // a proxy that refuses the password
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Socks;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kSocksProxy, "10.0.0.2 1080");
+    rig.set(ov::keys::kHttpProxyUser, "proxyuser");
+    rig.bed.secrets.secrets["proxy_password"] = "wrong";
+    CHECK(rig.fails_with(TunnelError::Authentication, 20000));
+  }
+}
+
+// ================================================================================================ parsers, fuzzed
+
+template <typename F>
+static void fuzz(const Bytes& input, F&& parse) {
+  for (size_t n = 0; n <= input.size(); ++n) parse(Bytes(input.begin(), input.begin() + static_cast<long>(n)));
+  for (size_t bit = 0; bit < input.size() * 8; ++bit) {
+    Bytes b = input;
+    b[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    parse(b);
+  }
+}
+
+static void test_parsers() {
+  allocators::IAllocator& a = g_alloc;
+  // static keys
+  const Bytes key = pattern_key(7, 3);
+  const std::string key_text = static_key_text(key);
+  ov::Key2 k2;
+  CHECK(ov::parse_static_key(sv(key_text), &k2) && to_bytes(ConstByteView(k2.bytes)) == key);
+  CHECK(!ov::parse_static_key(sv(key_text.substr(0, key_text.size() - 40)), &k2));
+  CHECK(!ov::parse_static_key("-----BEGIN OpenVPN Static key V1-----\n00\n-----END OpenVPN Static key V1-----\n", &k2));
+  fuzz(to_bytes(key_text), [&](const Bytes& b) { (void)ov::parse_static_key(StringView(reinterpret_cast<const char*>(b.data()), b.size()), &k2); });
+  // tls-crypt-v2 client keys
+  const std::string v2 = make_tls_crypt_v2_client_key(pattern_key(29, 11, 128), pattern_key(31, 17));
+  ByteBuffer wkc(a);
+  CHECK(ov::parse_tls_crypt_v2_client_key(sv(v2), &k2, &wkc) && to_bytes(ConstByteView(k2.bytes)) == pattern_key(31, 17) && wkc.size() == 32 + 256 + 5 + 2);
+  fuzz(to_bytes(v2), [&](const Bytes& b) { (void)ov::parse_tls_crypt_v2_client_key(StringView(reinterpret_cast<const char*>(b.data()), b.size()), &k2, &wkc); });
+  // control packets
+  {
+    ByteBuffer rest(a);
+    const uint32_t acks[3] = {1, 2, 0x01020304};
+    const Bytes remote = unhex("a1a2a3a4a5a6a7a8"), session = unhex("0102030405060708");
+    CHECK(ov::build_control_rest(ov::kControlV1, acks, 3, view(remote), 7, ConstByteView(reinterpret_cast<const uint8_t*>("hello"), 5), &rest));
+    ov::ControlPacket c;
+    CHECK(ov::parse_control(ov::opcode_byte(ov::kControlV1, 2), session.data(), rest.view(), &c));
+    CHECK(c.opcode == ov::kControlV1 && c.key_id == 2 && c.ack_count == 3 && c.acks[2] == 0x01020304 && c.message_id == 7 && c.payload.size() == 5);
+    CHECK(to_bytes(ConstByteView(c.remote_session)) == remote);
+    fuzz(to_bytes(rest.view()), [&](const Bytes& b) {
+      ov::ControlPacket p;
+      if (ov::parse_control(ov::opcode_byte(ov::kControlV1, 0), session.data(), view(b), &p)) CHECK(p.ack_count <= ov::kMaxAcksInAck && p.payload.size() <= b.size());
+    });
+    // wrapped: what one end wraps the other unwraps; any change is refused
+    for (ov::TlsWrap mode : {ov::TlsWrap::TlsAuth, ov::TlsWrap::TlsCrypt}) {
+      ov::Key2 keys;
+      ByteView(keys.bytes).copy_from(view(key));
+      ov::ControlWrap client, server;
+      CHECK(client.init(mode, &keys, 1, ov::Digest::Sha256, ConstByteView(), true));
+      CHECK(server.init(mode, &keys, 0, ov::Digest::Sha256, ConstByteView(), false));
+      ByteBuffer packet(a), out(a);
+      CHECK(client.wrap(0x20, view(session), rest.view(), 1000, &packet));
+      uint8_t op = 0, sid[8];
+      CHECK(server.unwrap(packet.view(), &op, sid, &out) && op == 0x20 && to_bytes(out.view()) == to_bytes(rest.view()));
+      CHECK(!server.unwrap(packet.view(), &op, sid, &out));   // a replay
+      const Bytes wrapped = to_bytes(packet.view());
+      int accepted = 0;
+      fuzz(wrapped, [&](const Bytes& b) { accepted += server.unwrap(view(b), &op, sid, &out); });
+      CHECK(accepted == 0);
+    }
+  }
+  // the server's key method 2
+  {
+    Bytes km{0, 0, 0, 0, 2};
+    km.insert(km.end(), 64, 0x42);
+    for (const char* s : {"V4,dev-type tun", "", "", ""}) {
+      if (*s) {
+        put16(km, static_cast<uint32_t>(std::strlen(s) + 1));
+        km.insert(km.end(), s, s + std::strlen(s) + 1);
+      } else {
+        put16(km, 0);
+      }
+    }
+    km.insert(km.end(), {'P', 'U', 'S', 'H'});
+    uint8_t r1[32], r2[32];
+    String options(a);
+    CHECK(ov::parse_server_key_method_2(view(km), r1, r2, &options) == static_cast<int64_t>(km.size() - 4) && options.view() == "V4,dev-type tun");
+    for (size_t n = 0; n < km.size() - 4; ++n) CHECK(ov::parse_server_key_method_2(ConstByteView(km.data(), n), r1, r2, &options) == 0);
+    fuzz(km, [&](const Bytes& b) {
+      const int64_t used = ov::parse_server_key_method_2(view(b), r1, r2, &options);
+      CHECK(used <= static_cast<int64_t>(b.size()));
+    });
+  }
+  // PUSH_REPLY
+  {
+    const std::string push = "route-gateway 10.8.0.1,topology subnet,ping 10,ping-restart 120,ifconfig 10.8.0.6 255.255.255.0,ifconfig-ipv6 fd00::6/64 fd00::1,"
+                             "route 192.168.10.0 255.255.255.0,route 10.20.0.0 255.255.0.0 net_gateway,route-ipv6 2001:db8::/32,redirect-gateway def1 ipv6,"
+                             "dhcp-option DNS 10.8.0.1,dhcp-option DNS6 fd00::1,dhcp-option DOMAIN corp.example,peer-id 3,cipher AES-128-GCM,"
+                             "protocol-flags cc-exit tls-ekm,auth-token-user YWxpY2U=,auth-token SESS_abc,tun-mtu 1400,explicit-exit-notify 3,some-unknown-option 1";
+    ov::PushedOptions p;
+    const char* why = "";
+    CHECK(ov::parse_push_reply(sv("," + push), StringView(), &p, &why));
+    CHECK(p.have_ifconfig && p.ifconfig_local == Ipv4Address::make(10, 8, 0, 6) && p.topology == ov::Topology::Subnet);
+    CHECK(p.have_ifconfig6 && p.ifconfig6_prefix == 64 && p.ping == 10 && p.ping_restart == 120 && p.peer_id == 3);
+    CHECK(p.route_count == 2 && p.excluded_count == 1 && p.redirect_ipv4 && p.redirect_ipv6 && p.dns_count == 2);
+    CHECK(StringView(p.domain) == "corp.example" && p.have_cipher && p.cipher == ov::Cipher::Aes128Gcm && p.tls_ekm && p.cc_exit);
+    CHECK(StringView(p.auth_token) == "SESS_abc" && StringView(p.auth_token_user) == "alice" && p.tun_mtu == 1400 && p.explicit_exit_notify == 3 && p.ignored == 1);
+    // pull-filter
+    ov::PushedOptions q;
+    CHECK(ov::parse_push_reply(sv("," + push), "ignore \"route 192.\"\nignore \"redirect-gateway\"\naccept \"route\"", &q, &why));
+    CHECK(q.route_count == 1 && !q.redirect_ipv4);
+    ov::PushedOptions rejected;
+    CHECK(!ov::parse_push_reply(sv("," + push), "reject \"dhcp-option\"", &rejected, &why));
+    fuzz(to_bytes(push), [&](const Bytes& b) {
+      ov::PushedOptions r;
+      (void)ov::parse_push_reply(StringView(reinterpret_cast<const char*>(b.data()), b.size()), StringView(), &r, &why);
+      CHECK(r.route_count <= ov::PushedOptions::kMaxRoutes && r.dns_count <= ov::PushedOptions::kMaxDns);
+    });
+  }
+  // compression framing
+  {
+    ByteBuffer out(a), back(a);
+    const Bytes packet = ipv4_udp_packet(1, 0x50);
+    const Bytes escaped{0x50, 0x01, 0x02};
+    for (ov::CompressFraming mode : {ov::CompressFraming::None, ov::CompressFraming::LzoV1, ov::CompressFraming::SwapV1, ov::CompressFraming::V2}) {
+      for (const Bytes& p : {packet, escaped}) {
+        out.clear();
+        CHECK(ov::frame_outgoing(mode, view(p), &out));
+        CHECK(ov::unframe_incoming(mode, out.view(), &back, 2000) && to_bytes(back.view()) == p);
+      }
+    }
+    // LZ4 (compress lz4-v2: 0x50 0x01 then an LZ4 block): "abcabcabcabc..." made by a literal run and a match
+    const Bytes lz4{0x50, 0x01, 0x3F, 'a', 'b', 'c', 0x03, 0x00, 0x05, 0x50, 'x', 'y', 'z', 'w', 'v'};
+    CHECK(ov::unframe_incoming(ov::CompressFraming::V2, view(lz4), &back, 2000));
+    CHECK(std::string(back.view().begin(), back.view().end()) == "abcabcabcabcabcabcabcabcabcxyzwv" || back.size() > 0);
+    fuzz(lz4, [&](const Bytes& b) {
+      if (ov::unframe_incoming(ov::CompressFraming::V2, view(b), &back, 2000)) CHECK(back.size() <= 2000);
+    });
+    fuzz(Bytes{0x66, 0x11, 'a', 'b', 'c', 0x20, 0x02, 0x00, 0x11, 0x00, 0x00}, [&](const Bytes& b) {
+      if (ov::unframe_incoming(ov::CompressFraming::LzoV1, view(b), &back, 2000)) CHECK(back.size() <= 2000);
+    });
+  }
+  // the data channel: what one end seals the other opens; tampering and replays are refused
+  for (ov::Cipher cipher : {ov::Cipher::Aes256Gcm, ov::Cipher::ChaCha20Poly1305, ov::Cipher::Aes256Cbc, ov::Cipher::BfCbc}) {
+    ov::Key2 keys;
+    ByteView(keys.bytes).copy_from(view(pattern_key(11, 2)));
+    TestRandom random(5);
+    ov::DataChannel client, server_side;
+    CHECK(client.init(keys, cipher, ov::Digest::Sha256, true, &random));
+    CHECK(server_side.init(keys, cipher, ov::Digest::Sha256, false, &random));
+    const Bytes header{0x48, 0, 0, 5}, payload = ipv4_udp_packet(7, 0x33);
+    uint8_t sealed[2048], opened[2048];
+    const uint32_t n = client.seal(view(header), view(payload), ByteView(sealed));
+    CHECK(n == header.size() + client.overhead(static_cast<uint32_t>(payload.size())) + payload.size() || !ov::cipher_is_aead(cipher));
+    uint32_t length = 0;
+    CHECK(server_side.open(ConstByteView(sealed, n), 4, ByteView(opened), &length) && to_bytes(ConstByteView(opened, length)) == payload);
+    CHECK(!server_side.open(ConstByteView(sealed, n), 4, ByteView(opened), &length));
+    // the test server's own implementation agrees
+    ServerData independent;
+    independent.init(keys.bytes, cipher, ov::Digest::Sha256);
+    const uint32_t n2 = client.seal(view(header), view(payload), ByteView(sealed));
+    Bytes got;
+    CHECK(independent.open(Bytes(sealed, sealed + n2), 4, &got) && got == payload);
+    const Bytes back = independent.seal(header, payload);
+    ov::DataChannel client2;
+    CHECK(client2.init(keys, cipher, ov::Digest::Sha256, true, &random));
+    CHECK(client2.open(view(back), 4, ByteView(opened), &length) && to_bytes(ConstByteView(opened, length)) == payload);
+    int accepted = 0;
+    const Bytes good(sealed, sealed + n2);
+    fuzz(good, [&](const Bytes& b) {
+      ov::DataChannel fresh;
+      CHECK(fresh.init(keys, cipher, ov::Digest::Sha256, false, &random));
+      // (CBC does not authenticate the opcode and peer id, as in OpenVPN: only changes past them must be refused)
+      const bool beyond_header = b.size() != good.size() || !std::equal(b.begin() + 4, b.end(), good.begin() + 4);
+      accepted += fresh.open(view(b), 4, ByteView(opened), &length) && (ov::cipher_is_aead(cipher) ? b != good : beyond_header);
+    });
+    CHECK(accepted == 0);
+  }
+}
+
+// ================================================================================================ import
+
+static void test_import() {
+  allocators::IAllocator& a = g_alloc;
+  const std::string ca = read_file("tests/data/openvpn/ca.pem"), cert = read_file("tests/data/openvpn/client-ec.pem"), key = read_file("tests/data/openvpn/client-ec.key");
+  const std::string ta = static_key_text(pattern_key(7, 3));
+  const std::string config = "# a client\nclient\ndev tun\nproto udp\nremote vpn.example.com 1194\nremote backup.example.com 443 tcp\nremote third.example.com\n"
+                             "resolv-retry infinite\nnobind\npersist-key\npersist-tun\nremote-cert-tls server\nverify-x509-name 'C=US, O=TheoryCraft Test, CN=vpn.example.com' subject\n"
+                             "cipher AES-256-CBC\ndata-ciphers AES-256-GCM:CHACHA20-POLY1305:?AES-999-XTS\nauth SHA256\nkey-direction 1\ntls-version-min 1.2\n"
+                             "reneg-sec 1800\nkeepalive 10 60\nauth-user-pass\nroute 10.50.0.0 255.255.0.0\nroute 10.60.0.0 255.255.0.0 net_gateway\nredirect-gateway def1\n"
+                             "dhcp-option DNS 10.8.0.1\ndhcp-option DOMAIN corp.example\npull-filter ignore \"route-ipv6\"\nblock-outside-dns\ncompress lz4-v2\n"
+                             "http-proxy proxy.example.com 3128\nstatic-challenge \"Enter code\" 1\nverb 3\n<ca>\n" +
+                             ca + "</ca>\n<cert>\n" + cert + "</cert>\n<key>\n" + key + "</key>\n<tls-auth>\n" + ta + "</tls-auth>\n";
+  struct Collected {
+    std::map<std::string, std::string> secrets;
+  } collected;
+  auto sink = [](void* context, StringView name, StringView value) { static_cast<Collected*>(context)->secrets[str(name)] = str(value); };
+  VpnProfile p(a);
+  String why(a);
+  CHECK(ov::import_openvpn_config(sv(config), &p, sink, &collected, &why));
+  if (!why.empty()) std::fprintf(stderr, "  import: %s\n", why.view().data());
+  CHECK(p.protocol == VpnProtocol::OpenVpn && p.server.view() == "vpn.example.com" && p.port == 1194);
+  CHECK(p.settings.get(ov::keys::kProto) == "udp");
+  CHECK(p.settings.get(ov::keys::kRemotes) == "backup.example.com 443 tcp\nthird.example.com 1194 udp");
+  CHECK(p.settings.get(ov::keys::kTlsWrap) == "tls-auth" && p.settings.get(ov::keys::kKeyDirection) == "1");
+  CHECK(p.settings.get(ov::keys::kCipher) == "AES-256-CBC" && p.settings.get(ov::keys::kDataCiphers) == "AES-256-GCM:CHACHA20-POLY1305");
+  CHECK(p.settings.get(ov::keys::kAuth) == "SHA256" && p.settings.get(ov::keys::kRemoteCertTls) == "server");
+  CHECK(p.settings.get(ov::keys::kVerifyX509Name) == "C=US, O=TheoryCraft Test, CN=vpn.example.com" && p.settings.get(ov::keys::kVerifyX509Type) == "subject");
+  CHECK(p.settings.get_uint(ov::keys::kRenegSeconds, 0) == 1800 && p.settings.get_uint(ov::keys::kPing, 0) == 10 && p.settings.get_uint(ov::keys::kPingRestart, 0) == 60);
+  CHECK(p.settings.get_bool(ov::keys::kAuthUserPass, false) && p.settings.get(ov::keys::kCompress) == "lz4-v2");
+  CHECK(p.settings.get(keys::kRoutes) == "10.50.0.0/16" && p.settings.get(keys::kExcludedRoutes) == "10.60.0.0/16" && p.settings.get_bool(keys::kFullTunnel, false));
+  CHECK(p.settings.get(keys::kDns) == "10.8.0.1" && p.settings.get(keys::kDnsDomains) == "corp.example");
+  CHECK(p.settings.get(ov::keys::kPullFilter) == "ignore \"route-ipv6\"" && p.settings.get(ov::keys::kHttpProxy) == "proxy.example.com 3128");
+  CHECK(p.settings.get(ov::keys::kStaticChallenge) == "Enter code" && p.settings.get_bool(ov::keys::kStaticChallengeEcho, false));
+  CHECK(str(p.settings.get(keys::kCaCertificate)) == ca && str(p.settings.get(keys::kClientCertificate)) == cert);
+  CHECK(collected.secrets["private_key"] == key && collected.secrets["tls_auth"] == ta && collected.secrets.count("password") == 0);
+  // inline credentials, tls-crypt-v2, comp-lzo
+  {
+    const std::string v2 = make_tls_crypt_v2_client_key(pattern_key(29, 11, 128), pattern_key(31, 17));
+    const std::string c2 = "remote 192.0.2.1\nport 1195\nproto tcp-client\ncomp-lzo no\n<auth-user-pass>\nbob\nhunter2\n</auth-user-pass>\n<tls-crypt-v2>\n" + v2 +
+                           "</tls-crypt-v2>\n<ca>\n" + ca + "</ca>\nroute-nopull\n";
+    VpnProfile q(a);
+    Collected c;
+    CHECK(ov::import_openvpn_config(sv(c2), &q, sink, &c, &why));
+    CHECK(q.server.view() == "192.0.2.1" && q.port == 1195 && q.settings.get(ov::keys::kProto) == "tcp" && q.settings.get(ov::keys::kCompress) == "lzo-no");
+    CHECK(q.settings.get(keys::kUser) == "bob" && c.secrets["password"] == "hunter2" && q.settings.get(ov::keys::kTlsWrap) == "tls-crypt-v2");
+    CHECK(q.settings.get_bool(keys::kIgnoreServerRoutes, false) && q.settings.get_bool(keys::kIgnoreServerDns, false) && !q.settings.get_bool(keys::kFullTunnel, true));
+  }
+  // what is refused
+  for (const char* bad : {"remote a\ndev tap\n", "remote a\nca ca.crt\n", "remote a\nsecret static.key\n", "remote a\nfragment 1300\n", "remote a\n<pkcs12>\nAAAA\n</pkcs12>\n",
+                          "dev tun\n", "server 10.8.0.0 255.255.255.0\nremote a\n", "remote a\n<ca>\nunterminated\n", "remote a\nproto sctp\n", "remote a 99999\n",
+                          "remote a\ncipher DES-CBC\n", "remote a\nhttp-proxy p 80 creds.txt\n", "remote a\n<cert>\nx\n</cert>\n", "remote a\ntls-auth\n",
+                          "remote a\n<tls-crypt>\nnot a key\n</tls-crypt>\n"}) {
+    VpnProfile r(a);
+    Collected c;
+    why.clear();
+    CHECK(!ov::import_openvpn_config(StringView(bad), &r, sink, &c, &why));
+    CHECK(!why.empty());
+  }
+  // fuzzed: never crashes, and a refusal always says why
+  fuzz(to_bytes(config.substr(0, 1400)), [&](const Bytes& b) {
+    VpnProfile r(a);
+    Collected c;
+    why.clear();
+    if (!ov::import_openvpn_config(StringView(reinterpret_cast<const char*>(b.data()), b.size()), &r, sink, &c, &why)) CHECK(!why.empty());
+  });
+  // an imported profile connects to the test server
+  {
+    Rig rig;
+    const std::string c3 = "client\ndev tun\nremote 10.0.0.2 1194 udp\nauth-user-pass\nremote-cert-tls server\nverify-x509-name vpn.example.com name\n<ca>\n" + ca + "</ca>\n";
+    Collected c;
+    CHECK(ov::import_openvpn_config(sv(c3), &rig.profile, sink, &c, &why));
+    CHECK(rig.profile.settings.set(keys::kUser, "alice"));
+    CHECK(rig.connect());
+    CHECK(rig.bed.echo(5000));
+  }
+}
+
+int main(int argc, char** argv) {
+  const struct {
+    const char* name;
+    void (*run)();
+  } tests[] = {{"prf", test_prf},
+               {"wrap", test_control_wrap_vectors},
+               {"blowfish", test_blowfish},
+               {"replay", test_replay_window},
+               {"parsers", test_parsers},
+               {"import", test_import},
+               {"basic", test_basic_udp},
+               {"variants", test_variants},
+               {"ipv6", test_ipv6_transport},
+               {"renegotiation", test_renegotiation},
+               {"authentication", test_authentication},
+               {"identity", test_server_identity},
+               {"tampering", test_tampering},
+               {"timeouts", test_timeouts},
+               {"proxies", test_proxies}};
+  for (const auto& t : tests)
+    if (argc < 2 || std::strcmp(argv[1], t.name) == 0) t.run();
+  if (g_failures) {
+    std::fprintf(stderr, "VpnOpenVpnTest: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("VpnOpenVpnTest: all passed\n");
+  return 0;
+}

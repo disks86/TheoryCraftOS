@@ -224,6 +224,7 @@ add_executable(BOOTX64
   src/Network/Tls/TlsKeys.cpp
   src/Network/Tls/TlsSocket.cpp
   src/Network/Tls/TlsCertificate.cpp
+  src/Network/Tls/TlsClientKey.cpp
   src/Network/Tls/TlsSession.cpp
   src/Network/Tls/Tls13Client.cpp
   src/Network/Quic/QuicCommon.cpp
