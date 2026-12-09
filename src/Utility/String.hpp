@@ -77,6 +77,12 @@ class String {
     size_ = 0;
     if (!storage_.empty()) storage_[0] = '\0';
   }
+  // Overwrites every byte of the storage (a password, a key) in a way the compiler may not drop, then empties the string.
+  void wipe() {
+    volatile char* p = storage_.data();
+    for (uint64_t i = 0; i < storage_.size(); ++i) p[i] = 0;
+    size_ = 0;
+  }
 
   // Makes room for `characters` characters. False if memory ran out.
   bool reserve(uint64_t characters) {

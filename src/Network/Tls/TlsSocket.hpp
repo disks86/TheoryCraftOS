@@ -28,6 +28,9 @@
 namespace network {
 
 class TlsSessionCache;
+namespace tls {
+class ClientIdentity;
+}
 
 enum class TlsError : uint8_t {
   None,
@@ -68,13 +71,17 @@ struct TlsConfig {
   const char* alpn = nullptr;                  // one application protocol to offer ("http/1.1", "ipp"); copied
   // TLS 1.3 session tickets are kept in it and offered when the same server is connected to again (see TlsSession.hpp); must outlive the socket. null: no resumption.
   TlsSessionCache* sessions = nullptr;
+  // This end's certificate and key (Network/Tls/TlsClientKey.hpp), sent when the server asks for one; must outlive the socket. null: an empty
+  // Certificate answers a request (the server decides whether that will do).
+  const tls::ClientIdentity* client_identity = nullptr;
 };
 
 // A TLS client connection that looks like a TCP socket: everything that takes an ITcpSocket (the print transports, HTTP, ...) can be given a
 // TlsSocket instead. Over an inner TCP connection, polled like it: the handshake and the record layer advance whenever one of the calls below
 // is made while the network stack is being polled. is_connected() (and state() == Established) only turn true once the handshake is done and
 // the server's certificate was accepted; send() before that returns 0. TLS 1.2 and 1.3 with ECDHE (X25519, P-256, P-384) and AEAD suites
-// (AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC for TLS 1.2 servers that have nothing better); client certificates, 0-RTT, renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
+// (AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC for TLS 1.2 servers that have nothing better); a client certificate (TlsConfig::client_identity) when the
+// server asks for one, and the keying material exporter (RFC 5705, RFC 8446 7.5). 0-RTT, renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
 class TlsSocket final : public ITcpSocket {
  public:
   // `inner` is an existing connection (connected or connecting); leave it empty and call connect() to have the socket opened for you.
@@ -119,6 +126,11 @@ class TlsSocket final : public ITcpSocket {
   bool encrypt_then_mac() const { return etm_; }   // TLS 1.2 CBC: the MAC covers the ciphertext
   // The server's certificate (DER) once the handshake is done: what a program that pins certificates compares.
   ConstByteView server_certificate() const { return server_certificate_.view(); }
+  // The server asked for a certificate and was sent ours (with a CertificateVerify).
+  bool client_certificate_sent() const { return client_certificate_sent_; }
+  // Keying material for `label` (RFC 5705 for TLS 1.2, RFC 8446 7.5 for 1.3) into `out`, once the handshake is done. `use_context` false: no
+  // context at all (TLS 1.2 tells that apart from an empty one). False before the handshake, or for a label or context out of range.
+  [[nodiscard]] bool export_keying_material(StringView label, ConstByteView context, bool use_context, ByteView out) const;
 
  private:
   enum class St : uint8_t {
@@ -187,6 +199,12 @@ class TlsSocket final : public ITcpSocket {
   uint8_t client_traffic_secret_[48] = {}, server_traffic_secret_[48] = {};
   uint8_t resumption_master_[48] = {};   // TLS 1.3: what the tickets the server sends later are made from
   bool have_resumption_ = false, resumed_ = false;
+  // the exporter: TLS 1.3 the exporter master secret; TLS 1.2 the master secret and the two randoms (client, server)
+  uint8_t export_secret_[48] = {}, export_randoms_[64] = {};
+  bool have_export_ = false, client_certificate_sent_ = false;
+  bool on_certificate_request(ConstByteView body, bool tls13);
+  bool send_client_certificate(bool tls13, uint16_t* scheme);
+  bool send_certificate_verify(uint16_t scheme, ConstByteView digest);
 
   // record input
   uint8_t rx_[tls::kRecordHeader + tls::kMaxRecordPayload + 64];

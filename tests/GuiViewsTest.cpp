@@ -2838,7 +2838,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 22);   // Explorer, Computer Manager, Text Editor, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 23);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, VPN Connections, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -7651,7 +7651,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 22);
+    CHECK(d.start_button().menu().item_count() == 23);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);

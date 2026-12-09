@@ -27,17 +27,10 @@ namespace {
 constexpr uint32_t kFetchTimeoutMs = 60000, kConnectTimeoutMs = 20000, kStallTimeoutMs = 60000;
 constexpr uint32_t kDownloadTimeoutMs = 0xFFFFFFFFu;      // (no limit on the whole download: the stall timeout ends a dead one)
 
-// The first interface that can reach beyond itself (an IPv4 address, or a global IPv6 one with a router).
+// The stack requests start on (see HttpPageLoader::connected_stack: the VPN's while a full tunnel is up); the requests follow the routing.
 network::INetworkStack* connected_stack() {
   network::NetworkStackSet* stacks = network::system_network_stacks();
-  if (!stacks) return nullptr;
-  for (uint32_t i = 0; i < stacks->count(); ++i) {
-    network::INetworkStack* stack = stacks->at(i);
-    if (!stack) continue;
-    const network::Ipv6Configuration c6 = stack->configuration6();
-    if (!stack->configuration().address.is_unspecified() || (c6.global_ready && !c6.router.is_unspecified())) return stack;
-  }
-  return nullptr;
+  return stacks ? stacks->default_stack() : nullptr;
 }
 
 bool prepare(network::HttpClient& http, const network::TlsConfig* tls) {
@@ -74,6 +67,7 @@ bool HttpNetwork::fetch(StringView url, uint64_t max_bytes, String* body) {
     return false;
   }
   network::HttpClient http(*stack, allocator_);
+  http.set_router(network::system_network_stacks());
   http.set_max_body(max_bytes);
   if (!prepare(http, tls_) || !http.start(network::HttpMethod::Get, url) || !http.run(kFetchTimeoutMs)) {
     set_error(network::http_error_name(http.error()));
@@ -95,6 +89,7 @@ bool HttpNetwork::download(StringView url, Sink sink, void* context, uint64_t* t
     return false;
   }
   network::HttpClient http(*stack, allocator_);
+  http.set_router(network::system_network_stacks());
   Download d{&http, sink, context, total};
   http.set_body_sink(&forward, &d);
   if (!prepare(http, tls_) || !http.start(network::HttpMethod::Get, url) || !http.run(kDownloadTimeoutMs)) {

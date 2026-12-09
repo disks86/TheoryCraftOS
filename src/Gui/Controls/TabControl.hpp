@@ -38,6 +38,8 @@ class TabControl : public Control {
   uint32_t page_count() const { return static_cast<uint32_t>(pages_.count()); }
   StringView page_title(uint32_t index) const { return index < titles_.count() ? titles_[index].view() : StringView(); }
   Control* page(uint32_t index) const { return index < pages_.count() ? pages_[index] : nullptr; }
+  // Renames a page's tab. False if there is no such page or memory ran out (the title is then unchanged).
+  bool set_page_title(uint32_t index, StringView title);
 
   int32_t selected_page() const { return selected_; }  // -1 while there are no pages
   // Shows another page (out of range does nothing). The handler fires when the selection changes.

@@ -92,6 +92,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       about_buttons_(allocator),
       about_ok_(allocator),
       notification_log_(allocator),
+      vpn_connections_(allocator),
+      tray_tip_(allocator),
       database_url_(allocator),
       extra_explorers_(allocator),
       extra_notepads_(allocator),
@@ -135,6 +137,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Calendar", {&Desktop::on_calendar, this});
   start_.menu().add_item("To-Do", {&Desktop::on_todo, this});
   start_.menu().add_item("File Transfer", {&Desktop::on_transfer_client, this});
+  start_.menu().add_item("VPN Connections", {&Desktop::on_vpn_connections, this});
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
@@ -164,6 +167,13 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   notify_button_.set_visible(false);
   notify_button_.on_click({&Desktop::on_notifications, this});
   tray_.add(&notify_button_);
+  // The VPN's padlock, left of the clock (hidden until there is a VPN: set_vpn()).
+  VpnTrayIcon& padlock = vpn_connections_.tray_icon();
+  padlock.set_dock(DockStyle::Left);
+  padlock.set_size(VpnTrayIcon::kWidth, 0);
+  padlock.set_visible(false);
+  padlock.on_hint_changed(Handler::immediate(&Desktop::on_vpn_hint, this));
+  tray_.add(&padlock);
   tray_.add(&clock_);   // Fill goes last
 
   switcher_.set_dock(DockStyle::Fill);
@@ -179,6 +189,10 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   surface_.set_dock(DockStyle::Fill);
   surface_.add(&windows_);
   surface_.add(&toasts_);   // over the windows
+  surface_.add(&tray_tip_);   // over everything
+  vpn_connections_.set_window_manager(&windows_);
+  vpn_connections_.set_notices(&notice_dialog_);
+  vpn_connections_.set_toasts(&toasts_);
 
   // The title names what the question is about. Shutting down cannot be taken back (every running program ends), so the button that leaves everything
   // as it was is the default one: Enter and Escape both cancel, and Shut Down takes a deliberate choice (its access key, or Tab and Enter).
@@ -415,6 +429,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     fs_ = fs;
     file_properties_.set_file_system(fs);
     explorer_.set_file_system(fs);
+    vpn_connections_.set_file_system(fs);
     notepad_.set_file_system(fs);
     paint_.set_file_system(fs);
     spreadsheet_.set_file_system(fs);
@@ -1537,6 +1552,34 @@ void Desktop::open_notifications() {
 }
 void Desktop::on_notifications(void* self, Control&) { static_cast<Desktop*>(self)->open_notifications(); }
 
+int32_t Desktop::tray_width() const { return 180 + notify_width_ + (vpn_connections_.vpn() ? VpnTrayIcon::kWidth : 0); }
+
+void Desktop::set_vpn(network::vpn::IVpnControl* vpn) {
+  window_.locked([&] {
+    vpn_connections_.set_vpn(vpn);
+    tray_.set_size(tray_width(), 0);
+    window_.layout();
+  });
+}
+
+void Desktop::open_vpn_connections() {
+  window_.locked([&] { static_cast<void>(vpn_connections_.open()); });
+}
+void Desktop::on_vpn_connections(void* self, Control&) { static_cast<Desktop*>(self)->open_vpn_connections(); }
+
+// The padlock's tooltip: shown above it while the pointer is on it or it has the keyboard, and following what it says.
+void Desktop::on_vpn_hint(void* self, Control&) {
+  auto* d = static_cast<Desktop*>(self);
+  VpnTrayIcon& padlock = d->vpn_connections_.tray_icon();
+  if (!padlock.wants_hint() || !padlock.visible() || padlock.hint().empty() || !d->tray_tip_.set_text(padlock.hint())) {
+    d->tray_tip_.hide();
+    return;
+  }
+  // (the surface is above the taskbar: a point at its bottom edge puts the tip above the padlock)
+  const int32_t x = d->taskbar_.bounds().x + d->tray_.bounds().x + padlock.bounds().x - d->surface_.bounds().x;
+  d->tray_tip_.show_at(x, static_cast<int32_t>(d->surface_.bounds().height));
+}
+
 void Desktop::update_notifications_button() {
   const uint32_t serial = toasts_.missed_serial();
   if (notification_log_.manager()) {   // open: it shows them as they come, and none is unseen
@@ -1557,7 +1600,8 @@ void Desktop::update_notifications_button() {
     notify_button_.set_size(width, 0);
   }
   notify_button_.set_visible(unseen != 0);
-  tray_.set_size(180 + width, 0);
+  notify_width_ = width;
+  tray_.set_size(tray_width(), 0);
   window_.layout();
 }
 
@@ -1731,6 +1775,10 @@ Desktop::~Desktop() {
   window_.wait_for_background(30000000);
   service_workers_.stop_all();   // (the workers borrow the main browser's network: they go before it)
   service_workers_.set_host(nullptr);
+  vpn_connections_.set_vpn(nullptr);   // (the VPN's questions go unanswered from here on)
+  // (they are members that go before the panels holding them)
+  static_cast<void>(tray_.remove(&vpn_connections_.tray_icon()));
+  static_cast<void>(surface_.remove(&tray_tip_));
 }
 
 void Desktop::on_copy_finished(void* self, Control&) {
@@ -1854,6 +1902,7 @@ void Desktop::pump(uint64_t uptime_us) {
   if (quarter != polled_quarter_) {
     polled_quarter_ = quarter;
     if (bluetooth_properties_.manager()) bluetooth_properties_.update();
+    vpn_connections_.tick();   // (the padlock, and a question the VPN waits on)
   }
   // the Video Viewer shows the newest picture while it is open, and watches nothing once closed
   if (video_viewer_.manager()) video_viewer_.update(uptime_us);

@@ -44,8 +44,9 @@ bool deflate(ConstByteView in, ByteBuffer* out, uint32_t level, allocators::IAll
 
 // Inflates what deflate_message() makes - or the data of a permessage-deflate message from anyone else, with the 00 00 FF FF of its sync flush put back:
 // raw deflate blocks that need not include a final one, ending where the input ends. Appends to `out`; false if the data is corrupt or would grow past
-// `max_output` bytes.
-bool inflate_message(ConstByteView in, ByteBuffer* out, uint64_t max_output);
+// `max_output` bytes. Matches may reach back into the last `history` bytes `out` already holds: a stream whose messages share one
+// compression context (the earlier messages' output kept in `out` as the dictionary, as AnyConnect's CSTP deflate does).
+bool inflate_message(ConstByteView in, ByteBuffer* out, uint64_t max_output, uint64_t history = 0);
 
 // A message for permessage-deflate (RFC 7692): raw deflate data in non-final blocks, ended by the empty stored block of a sync flush, with that block's
 // last four bytes (00 00 FF FF) left off. The receiver puts them back and inflates. `level` as for deflate(); matches reach back at most 2^window_bits bytes.

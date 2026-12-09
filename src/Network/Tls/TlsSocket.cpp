@@ -20,6 +20,7 @@
 #include "Network/Tls/TlsSession.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Network/Tls/TlsCertificate.hpp"
+#include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsWire.hpp"
 
 namespace network {
@@ -28,6 +29,11 @@ using namespace crypto;
 using namespace tls;
 
 using namespace tlswire;
+
+namespace {
+// Appends a big-endian 16-bit value (ByteBuffer::put16 is little-endian).
+bool put_be16(ByteBuffer& b, uint32_t v) { return b.put8(static_cast<uint8_t>(v >> 8)) && b.put8(static_cast<uint8_t>(v)); }
+}  // namespace
 
 struct TlsSocket::Handshake {
   struct Share {
@@ -56,6 +62,11 @@ struct TlsSocket::Handshake {
   bool retried = false;
   uint16_t selected_group = 0;
   bool cert_requested = false;
+  // what the CertificateRequest said: its context (TLS 1.3) and the signature schemes the server takes (big-endian u16 list)
+  uint8_t request_context[255] = {};
+  uint32_t request_context_length = 0;
+  uint8_t request_schemes[128] = {};
+  uint32_t request_schemes_length = 0;
   bool saw_certificate = false;
   bool sent_ccs = false;
   // resumption: the ticket taken from the cache, whether it was offered and whether the server took it
@@ -96,6 +107,14 @@ TlsSocket::~TlsSocket() {
   for (uint8_t& b : resumption_master_) b = 0;
   for (uint8_t& b : client_traffic_secret_) b = 0;
   for (uint8_t& b : server_traffic_secret_) b = 0;
+  for (uint8_t& b : export_secret_) b = 0;
+}
+
+bool TlsSocket::export_keying_material(StringView label, ConstByteView context, bool use_context, ByteView out) const {
+  kernel::ScopedRecursiveMutex lock(lock_);
+  if (!have_export_ || !suite_) [[unlikely]] return false;
+  if (tls13_) return tls::tls13_export(suite_->hash, ConstByteView(export_secret_, hash_size(suite_->hash)), label, use_context ? context : ConstByteView(), out);
+  return tls::tls12_export(suite_->hash, ConstByteView(export_secret_, 48), ConstByteView(export_randoms_, 32), ConstByteView(export_randoms_ + 32, 32), label, context, use_context, out);
 }
 
 // ------------------------------------------------------------------------------------------------ ITcpSocket
@@ -590,7 +609,7 @@ bool TlsSocket::handle_message(uint8_t type, ConstByteView body, ConstByteView w
       return true;
     case St::CertificateOrRequest13:
       if (type == kHsCertificateRequest) {
-        hs_->cert_requested = true;
+        if (!on_certificate_request(body, true)) return false;
         transcript_add(whole);
         state_ = St::Certificate13;
         return true;
@@ -629,7 +648,7 @@ bool TlsSocket::handle_message(uint8_t type, ConstByteView body, ConstByteView w
       return true;
     case St::RequestOrDone12:
       if (type == kHsCertificateRequest) {
-        hs_->cert_requested = true;
+        if (!on_certificate_request(body, false)) return false;
         transcript_add(whole);
         state_ = St::Done12;
         return true;
@@ -922,12 +941,28 @@ bool TlsSocket::on_finished_13(ConstByteView body, ConstByteView whole) {
   // application secrets cover everything up to the server's Finished
   transcript_hash(th);
   if (!derive_secret(h, ConstByteView(hs_->master_secret, hl), "c ap traffic", ConstByteView(th, hl), client_traffic_secret_) ||
-      !derive_secret(h, ConstByteView(hs_->master_secret, hl), "s ap traffic", ConstByteView(th, hl), server_traffic_secret_)) { fail(TlsError::Internal, kAlertInternal); return false; }
-  // our flight under the handshake keys: an empty Certificate if one was asked for, then Finished
+      !derive_secret(h, ConstByteView(hs_->master_secret, hl), "s ap traffic", ConstByteView(th, hl), server_traffic_secret_) ||
+      !derive_secret(h, ConstByteView(hs_->master_secret, hl), "exp master", ConstByteView(th, hl), export_secret_)) { fail(TlsError::Internal, kAlertInternal); return false; }
+  have_export_ = true;
+  // our flight under the handshake keys: our Certificate if one was asked for (empty if we have none, or no scheme in common) and its
+  // CertificateVerify, then Finished
   if (!set_traffic_keys(write_, hs_->client_hs_secret)) { fail(TlsError::Internal, kAlertInternal); return false; }
   if (hs_->cert_requested) {
-    const uint8_t empty_certificate[8] = {kHsCertificate, 0, 0, 4, 0, 0, 0, 0};
-    if (!send_handshake(empty_certificate, 8)) { fail(TlsError::Internal, kAlertInternal); return false; }
+    uint16_t scheme = 0;
+    if (!send_client_certificate(true, &scheme)) return false;
+    if (scheme) {
+      // the content signed: 64 spaces, the context string, a zero, the transcript hash (RFC 8446 4.4.3), hashed with the scheme's hash
+      uint8_t content[64 + 34 + kMaxHashSize];
+      uint32_t n = 0;
+      for (int i = 0; i < 64; ++i) content[n++] = 0x20;
+      for (const char* c = "TLS 1.3, client CertificateVerify"; *c; ++c) content[n++] = static_cast<uint8_t>(*c);
+      content[n++] = 0;
+      transcript_hash(content + n);
+      n += hl;
+      uint8_t digest[kMaxHashSize];
+      hash(scheme_hash(scheme), ConstByteView(content, n), digest);
+      if (!send_certificate_verify(scheme, ConstByteView(digest, hash_size(scheme_hash(scheme))))) return false;
+    }
   }
   transcript_hash(th);
   if (!hkdf_expand_label(h, ConstByteView(hs_->client_hs_secret, hl), "finished", ConstByteView(), ByteView(key, hl))) { fail(TlsError::Internal, kAlertInternal); return false; }
@@ -993,14 +1028,12 @@ bool TlsSocket::on_server_hello_done() {
     if (!ec_ecdh(curve, priv, ConstByteView(hs_->ske_pub, hs_->ske_pub_length), shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
   }
   for (uint8_t& b : priv) b = 0;
-  if (hs_->cert_requested) {   // we have no certificate to offer
-    const uint8_t empty_certificate[7] = {kHsCertificate, 0, 0, 3, 0, 0, 0};
-    if (!send_handshake(empty_certificate, 7)) { fail(TlsError::Internal, kAlertInternal); return false; }
-  }
+  uint16_t client_scheme = 0;
+  if (hs_->cert_requested && !send_client_certificate(false, &client_scheme)) return false;
   uint8_t cke[4 + 1 + 97] = {kHsClientKeyExchange, 0, 0, static_cast<uint8_t>(1 + pub_length), static_cast<uint8_t>(pub_length)};
   for (uint32_t i = 0; i < pub_length; ++i) cke[5 + i] = pub[i];
   if (!send_handshake(cke, 5 + pub_length)) { fail(TlsError::Internal, kAlertInternal); return false; }
-  // master secret
+  // master secret (the extended one's session hash ends with the ClientKeyExchange: RFC 7627 3)
   if (ems_) {
     uint8_t session_hash[kMaxHashSize];
     transcript_hash(session_hash);
@@ -1009,6 +1042,12 @@ bool TlsSocket::on_server_hello_done() {
     tls12_prf(s->hash, ConstByteView(shared, shared_length), "master secret", ConstByteView(hs_->client_random, 32), ConstByteView(hs_->server_random, 32), ByteView(hs_->master_secret, 48));
   }
   for (uint8_t& b : shared) b = 0;
+  if (client_scheme) {   // CertificateVerify: a signature over the handshake messages so far (RFC 5246 7.4.8), with the scheme's hash
+    uint8_t digest[kMaxHashSize];
+    Hasher copy = scheme_hash(client_scheme) == HashKind::Sha384 ? hs_->t384 : hs_->t256;
+    copy.finish(digest);
+    if (!send_certificate_verify(client_scheme, ConstByteView(digest, hash_size(scheme_hash(client_scheme))))) return false;
+  }
   // keys
   const uint8_t ccs = 1;
   if (!send_record(kChangeCipherSpec, ConstByteView(&ccs, 1)) || !set_keys_12(write_, true)) { fail(TlsError::Internal, kAlertInternal); return false; }
@@ -1053,10 +1092,93 @@ bool TlsSocket::on_finished_12(ConstByteView body) {
   return true;
 }
 
+bool TlsSocket::on_certificate_request(ConstByteView body, bool tls13) {
+  Reader r(body);
+  ConstByteView schemes;
+  if (tls13) {   // certificate_request_context<0..255>, extensions<2..2^16-1> (signature_algorithms among them, RFC 8446 4.3.2)
+    const uint8_t cl = r.u8();
+    const ConstByteView context = r.take(cl);
+    const uint16_t el = r.u16();
+    Reader e(r.take(el));
+    if (!r.done()) { fail(TlsError::Protocol, kAlertDecode); return false; }
+    for (uint32_t i = 0; i < context.size(); ++i) hs_->request_context[i] = context[i];
+    hs_->request_context_length = static_cast<uint32_t>(context.size());
+    while (e.n > 0) {
+      const uint16_t type = e.u16();
+      const uint16_t l = e.u16();
+      Reader d(e.take(l));
+      if (!e.ok) { fail(TlsError::Protocol, kAlertDecode); return false; }
+      if (type == kExtSigAlgs) {
+        const uint16_t sl = d.u16();
+        schemes = d.take(sl);
+        if (!d.done() || (sl & 1)) { fail(TlsError::Protocol, kAlertDecode); return false; }
+      }
+    }
+    if (schemes.empty()) { fail(TlsError::Protocol, kAlertMissingExtension); return false; }
+  } else {   // certificate_types<1..2^8-1>, supported_signature_algorithms<2..2^16-2>, certificate_authorities<0..2^16-1> (RFC 5246 7.4.4)
+    const uint8_t tl = r.u8();
+    r.take(tl);
+    const uint16_t sl = r.u16();
+    schemes = r.take(sl);
+    const uint16_t al = r.u16();
+    r.take(al);
+    if (!r.done() || tl == 0 || (sl & 1)) { fail(TlsError::Protocol, kAlertDecode); return false; }
+  }
+  // (more schemes than fit are not looked at: the list is in the server's order of preference and ours are among the common ones)
+  const uint32_t keep = schemes.size() < sizeof hs_->request_schemes ? static_cast<uint32_t>(schemes.size()) : static_cast<uint32_t>(sizeof hs_->request_schemes);
+  for (uint32_t i = 0; i < keep; ++i) hs_->request_schemes[i] = schemes[i];
+  hs_->request_schemes_length = keep;
+  hs_->cert_requested = true;
+  return true;
+}
+
+// Our Certificate message: the identity's chain when there is one and it can sign with a scheme the server takes (*scheme: that scheme), an
+// empty one otherwise (*scheme 0).
+bool TlsSocket::send_client_certificate(bool tls13, uint16_t* scheme) {
+  *scheme = 0;
+  const tls::ClientIdentity* id = config_.client_identity;
+  if (id && id->loaded()) *scheme = id->choose_scheme(ConstByteView(hs_->request_schemes, hs_->request_schemes_length), tls13);
+  ByteBuffer message(allocator_);
+  bool ok = message.put8(kHsCertificate) && message.put8(0) && put_be16(message, 0);   // (length patched below)
+  if (tls13) ok = ok && message.put8(static_cast<uint8_t>(hs_->request_context_length)) && message.append(ConstByteView(hs_->request_context, hs_->request_context_length));
+  const uint64_t list_at = message.size();
+  ok = ok && message.put8(0) && put_be16(message, 0);
+  if (*scheme) {
+    for (uint32_t i = 0; i < id->chain_length(); ++i) {
+      const ConstByteView der = id->certificate(i);
+      ok = ok && message.put8(static_cast<uint8_t>(der.size() >> 16)) && put_be16(message, static_cast<uint32_t>(der.size() & 0xFFFF)) && message.append(der);
+      if (tls13) ok = ok && put_be16(message, 0);   // no per-certificate extensions
+    }
+  }
+  if (!ok || message.size() - 4 > 0xFFFFFF) { fail(TlsError::Internal, kAlertInternal); return false; }
+  const uint64_t list_length = message.size() - list_at - 3, body_length = message.size() - 4;
+  ok = message.patch8(1, static_cast<uint8_t>(body_length >> 16)) && message.patch8(2, static_cast<uint8_t>(body_length >> 8)) &&
+       message.patch8(3, static_cast<uint8_t>(body_length)) && message.patch8(list_at, static_cast<uint8_t>(list_length >> 16)) &&
+       message.patch8(list_at + 1, static_cast<uint8_t>(list_length >> 8)) && message.patch8(list_at + 2, static_cast<uint8_t>(list_length));
+  if (!ok || !send_handshake(message.view().data(), static_cast<uint32_t>(message.size()))) { fail(TlsError::Internal, kAlertInternal); return false; }
+  return true;
+}
+
+bool TlsSocket::send_certificate_verify(uint16_t scheme, ConstByteView digest) {
+  ByteBuffer signature(allocator_), message(allocator_);
+  if (!config_.client_identity->sign_digest(scheme, digest, *config_.random, &signature) || signature.size() > 0xFFFF) { fail(TlsError::Internal, kAlertInternal); return false; }
+  const uint64_t body = 4 + signature.size();
+  const bool ok = message.put8(kHsCertificateVerify) && message.put8(0) && put_be16(message, static_cast<uint32_t>(body)) && put_be16(message, scheme) &&
+                  put_be16(message, static_cast<uint32_t>(signature.size())) && message.append(signature.view());
+  if (!ok || !send_handshake(message.view().data(), static_cast<uint32_t>(message.size()))) { fail(TlsError::Internal, kAlertInternal); return false; }
+  client_certificate_sent_ = true;
+  return true;
+}
+
 void TlsSocket::finish_handshake() {
   if (hs_) {
     server_certificate_.clear();
     server_certificate_.append(hs_->leaf.view());
+    if (!tls13_) {   // what the TLS 1.2 exporter needs
+      for (uint32_t i = 0; i < 48; ++i) export_secret_[i] = hs_->master_secret[i];
+      for (uint32_t i = 0; i < 32; ++i) export_randoms_[i] = hs_->client_random[i], export_randoms_[32 + i] = hs_->server_random[i];
+      have_export_ = true;
+    }
   }
   hs_.reset();
   state_ = St::Open;

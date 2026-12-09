@@ -1,0 +1,89 @@
+# VPN
+
+TheoryCraftOS connects to virtual private networks in the kernel: the protocols, the routing of the system's traffic through them and the
+saved connections are a kernel service (`network::vpn`), and the desktop shows and drives it.
+
+## Using it
+
+- **The padlock next to the clock** shows the state at a glance: closed while a VPN connection is up, open while none is, three dots
+  while one is connecting or reconnecting, and a bar while the kill switch holds traffic back. Its tooltip says which connection.
+  - A click (or Space and Enter when it has the keyboard focus) opens **VPN Connections**.
+  - A secondary click opens its menu: every saved connection (the one in use is checked; choosing one connects to it, ending the one
+    in use), **Disconnect**, **New VPN Connection...** and **VPN Connections**.
+  - The padlock is hidden on a system without the VPN service.
+- **VPN Connections** (also in the Start menu) lists the saved connections with their type and state, and shows how the one in use is
+  doing: its state, server, addresses, DNS servers, traffic, how long it has been up, and its log.
+  - **New...**, **Import...** (a WireGuard `.conf` or an OpenVPN `.ovpn` file), **Properties** and **Delete** (it asks first, with Cancel
+    the default) for the list; **Connect** and **Disconnect** for the connection. Enter or a double click on a connection connects.
+  - **Master Password...** sets or changes the password that encrypts saved passwords and keys. "Forgot It..." deletes every saved
+    secret so that one can start again.
+- **The properties dialog** has the tabs General (name, type, server, port, connect at start-up, reconnect), Sign In (user, password,
+  certificates and keys, pre-shared key), Network (full or split tunnel, routes, excluded routes, local network access, kill switch,
+  DNS servers and domains, ignoring the server's DNS or routes, MTU), the protocol's own tab, and Advanced (any other setting, as
+  `name = value` lines).
+- **Questions while connecting** — a password or key that is not saved, a one-time code, the master password, or a server certificate
+  nothing vouches for — are asked in a dialog. "Save and Connect" keeps a typed secret in the vault. Disconnecting answers an open
+  question with Cancel.
+- Connections coming up, failing and dropping are announced in a toast (kept in Notifications).
+
+## Protocols
+
+| Type | Transport | Sign in | Notes |
+| --- | --- | --- | --- |
+| WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
+| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, pre-shared key | NAT traversal, rekeying, fragmentation |
+| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
+| SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
+| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes | DTLS PSK-NEGOTIATE or the legacy DTLS |
+| PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
+
+Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+dialog shows the common ones on the protocol's tab; the rest go under Advanced.
+
+### What is not supported, and what happens instead
+
+- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, `<connection>` blocks, PKCS #11/#12 and other external keys, and
+  directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
+  compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
+  are not spoken.
+- **IKEv2:** no EAP-TLS (Unsupported), MOBIKE, redirects or IPComp; a network change rebuilds the tunnel instead of moving it.
+- **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
+- **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
+- **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.
+- **WireGuard:** only the first address of each family is used.
+
+## Options (every protocol)
+
+The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hpp`):
+
+- `full_tunnel`: all traffic through the VPN, or only `routes` and the routes the server pushes (split tunnel). Unset, the server decides.
+- `routes`, `excluded_routes`: address ranges, one per line.
+- `allow_lan`: the local network stays reachable during a full tunnel (default on).
+- `kill_switch`: after the connection was up, nothing leaves the computer while it is down except the reconnection itself.
+- `reconnect` (default on), `auto_connect` (connect at start-up; the last connection used is chosen first).
+- `dns`, `dns_domains`, `ignore_server_dns`, `ignore_server_routes`, `mtu`.
+
+## How it is built
+
+- `VpnManager` runs one connection on a thread of its own: it resolves the server, picks the physical network stack to reach it,
+  creates the protocol's tunnel (`IVpnTunnel`, made by `VpnTunnelFactory`), and installs a `TunnelInterface` as a network stack of the
+  `NetworkStackSet`. The routing rule (`PhysicalRoute.cpp`) sends traffic to the tunnel or around it as the options say, and holds it
+  back while the kill switch is on.
+- `VpnProfiles` keeps the connections in `/AppStore/Vpn/profiles.db` (`filesystem::layout::kVpnDatabase`), and their secrets in a vault
+  encrypted with a key derived from the master password. Secrets are never settings and never leave the vault except to the tunnel.
+- `VpnService` puts the store, the known server keys (`HostTrust`) and the manager together, and is what the desktop sees through the
+  light `IVpnControl` interface (`VpnControl.hpp`), which has no kernel dependencies.
+- `desktop::VpnConnections` is the window, the padlock's menu, and the `IVpnPrompter` that answers the VPN thread's questions: the thread
+  posts a question and waits; the desktop's tick shows the dialog and sends the answer back.
+
+## Tests
+
+- `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
+- One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`. Each also checks its
+  parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
+- `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
+  `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.
+- `UiGuideTest` (`tests/UiGuide/Vpn.inc`): the padlock, its menu, the window and the question bridge against the interface guidelines.

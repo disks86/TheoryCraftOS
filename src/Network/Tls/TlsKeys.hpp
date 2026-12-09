@@ -21,6 +21,7 @@
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Random.hpp"
+#include "Utility/StringView.hpp"
 
 namespace network::tls {
 
@@ -97,5 +98,13 @@ void tls12_prf(crypto::HashKind hash, ConstByteView secret, const char* label, C
 // TLS 1.3: HKDF-Expand-Label (RFC 8446 7.1) and Derive-Secret. `secret` is hash-length bytes; derive_secret's `transcript_hash` is hash-length too.
 bool hkdf_expand_label(crypto::HashKind hash, ConstByteView secret, const char* label, ConstByteView context, ByteView out);
 bool derive_secret(crypto::HashKind hash, ConstByteView secret, const char* label, ConstByteView transcript_hash, uint8_t* out);
+
+// Keying material exporters. TLS 1.2 (RFC 5705 4): PRF(master_secret, label, client_random | server_random [| u16 length | context]) with the
+// suite's PRF hash; `use_context` false leaves the context out entirely (which differs from an empty one). TLS 1.3 (RFC 8446 7.5):
+// HKDF-Expand-Label(Derive-Secret(exporter_master_secret, label, ""), "exporter", Hash(context), length); no context and an empty one are the
+// same. Labels of 1 to 249 bytes, contexts of up to 1024 bytes. False for anything out of range.
+[[nodiscard]] bool tls12_export(crypto::HashKind prf_hash, ConstByteView master_secret, ConstByteView client_random, ConstByteView server_random, StringView label,
+                                ConstByteView context, bool use_context, ByteView out);
+[[nodiscard]] bool tls13_export(crypto::HashKind hash, ConstByteView exporter_master_secret, StringView label, ConstByteView context, ByteView out);
 
 }  // namespace network::tls

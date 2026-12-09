@@ -76,54 +76,29 @@ Status SingleStackNetwork::connect(StringView host, uint16_t port, uint32_t time
   return Status::Network;
 }
 
+// Every address goes by the stack the machine's routing picks for it (NetworkStackSet::route: the interface whose network holds it, else the
+// first one that reaches beyond itself; through the VPN when it carries the address), and a name is resolved the way the routing says (the
+// VPN's DNS servers for its domains or a full tunnel).
 Status StackSetNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) {
   Ipv4Address address;
   Ipv6Address address6;
-  uint32_t index = 0;
+  IpAddress destination;
   if (parse_ipv4(host, &address)) {
-    // The interface whose network holds the address, else the first one that is configured.
-    bool found = false;
-    for (uint32_t i = 0; i < stacks_.count(); ++i) {
-      const IpConfiguration c = stacks_.at(i)->configuration();
-      if (c.address.is_unspecified()) continue;
-      if (!found) {
-        index = i;
-        found = true;
-      }
-      if ((c.address.value() & c.netmask.value()) == (address.value() & c.netmask.value())) {
-        index = i;
-        break;
-      }
-    }
-    if (!found) return Status::Network;
+    destination = IpAddress(address);
   } else if (parse_ipv6_host(host, &address6)) {
-    // The interfaces that have IPv6, the one on whose link the address is first, until one gets there.
-    Status result = Status::Network;
-    for (int pass = 0; pass < 2 && result != Status::Ok; ++pass) {
-      for (uint32_t i = 0; i < stacks_.count() && result != Status::Ok; ++i) {
-        INetworkStack& candidate = *stacks_.at(i);
-        if (!reaches_ipv6(candidate, address6)) continue;
-        const Ipv6Configuration c = candidate.configuration6();
-        const bool on_link = c.prefix_length != 0 && address6.in_prefix(c.prefix, c.prefix_length);
-        if (on_link != (pass == 0)) continue;
-        result = open_socket(candidate, IpAddress(address6), port, timeout_ms, socket);
-        if (result == Status::Ok) *stack = &candidate;
-      }
-    }
-    return result;
-  } else if (!stacks_.resolve(host, timeout_ms, &address, &index)) {
-    // No IPv4 address: the name's IPv6 address, on the first interface that knows one and has IPv6.
-    for (uint32_t i = 0; i < stacks_.count(); ++i) {
-      INetworkStack& candidate = *stacks_.at(i);
-      if (!candidate.configuration6().configured() || !resolve_ipv6_only(candidate, host, timeout_ms, &address6)) continue;
-      if (open_socket(candidate, IpAddress(address6), port, timeout_ms, socket) != Status::Ok) continue;
-      *stack = &candidate;
-      return Status::Ok;
-    }
-    return Status::Network;
+    destination = IpAddress(address6);
+  } else if (stacks_.resolve(host, timeout_ms, &address)) {
+    destination = IpAddress(address);
+  } else {
+    // No IPv4 address: the name's IPv6 address, asked of the stack that answers for the name.
+    INetworkStack* resolver = stacks_.dns_stack(host);
+    if (!resolver || !resolver->configuration6().configured() || !resolve_ipv6_only(*resolver, host, timeout_ms, &address6)) return Status::Network;
+    destination = IpAddress(address6);
   }
-  *stack = stacks_.at(index);
-  return open_socket(*stacks_.at(index), IpAddress(address), port, timeout_ms, socket);
+  INetworkStack* via = stacks_.route(destination);
+  if (!via || (destination.v6 && !reaches_ipv6(*via, destination.ipv6))) return Status::Network;
+  *stack = via;
+  return open_socket(*via, destination, port, timeout_ms, socket);
 }
 
 }  // namespace network

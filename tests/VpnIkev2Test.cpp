@@ -1,0 +1,1166 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The IPsec VPN: the crypto constructions against RFC vectors (AES-CBC RFC 3602, AES-GCM, ChaCha20-Poly1305 RFC 8439, HMAC RFC 4231 /
+// 2202, prf+ and the IKEv1 key derivation against an independent computation, MODP / ECP / Curve25519 against RFC 3526 / 5903 / 7748),
+// ESP's anti-replay window, truncation and bit-flip fuzz of every parser, and the IKEv2 client (make_ikev2_tunnel) and the L2TP/IPsec
+// channel (make_l2tp_ipsec_channel) against independent test servers (Ikev2TestServer.hpp, Ikev1TestServer.hpp) over the test network:
+// full and split tunnels, EAP-MSCHAPv2 / PSK / certificates, NAT-T, rekeying under traffic, dead peers, wrong passwords, rogue servers and
+// trust on first use, fragmented IKE_AUTH, tampered and replayed ESP, clean stops, IPv4 and IPv6 outside and inside.
+#include <cstdio>
+#include <memory>
+#include "Ikev1TestServer.hpp"
+#include "Ikev2TestServer.hpp"
+#include "Network/Vpn/Ipsec/Esp.hpp"
+#include "Network/Vpn/Ipsec/Ikev1Message.hpp"
+#include "Network/Vpn/Ipsec/Ikev2Message.hpp"
+#include "Network/Vpn/Ipsec/IpsecCrypto.hpp"
+#include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
+#include "Network/Vpn/Ipsec/IpsecSettings.hpp"
+#include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
+#include "Network/Vpn/VpnSettings.hpp"
+
+namespace {
+#include "VpnIkev2Certs.inc"
+}
+
+using namespace network;
+using namespace network::vpn;
+using namespace network::vpn::ipsec;
+using namespace vpntest;
+using namespace ipsectest;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                          \
+    }                                                                        \
+  } while (0)
+
+// Bytes from a fixed list, repeated.
+struct FixedRandom final : crypto::IRandom {
+  Bytes bytes;
+  size_t at = 0;
+  explicit FixedRandom(Bytes b) : bytes(std::move(b)) {}
+  bool fill(ByteView out) override {
+    for (uint8_t& b : out) b = bytes[at++ % bytes.size()];
+    return true;
+  }
+};
+
+static bool same(ConstByteView a, const Bytes& b) { return a.size() == b.size() && std::memcmp(a.data(), b.data(), b.size()) == 0; }
+static bool same_hex(ConstByteView a, const char* hex) { return same(a, from_hex(hex)); }
+
+// ---------------------------------------------------------------- crypto vectors
+
+static void test_ciphers() {
+  // AES-128-CBC with the key, IV and plaintext of RFC 3602 case 1 (the ciphertext computed with OpenSSL).
+  {
+    Cipher c;
+    CHECK(c.set_key(Encryption::AesCbc, 128, view(from_hex("06a9214036b8a15b512e03d534120006"))));
+    Bytes data(reinterpret_cast<const uint8_t*>("Single block msg"), reinterpret_cast<const uint8_t*>("Single block msg") + 16);
+    const Bytes iv = from_hex("3dafba429d9eb430b422da802cf0ac41");
+    c.cbc(iv.data(), ByteView(data.data(), data.size()), false);
+    CHECK(same_hex(view(data), "a5a3e48f28b971988d0907a111bdb580"));
+    c.cbc(iv.data(), ByteView(data.data(), data.size()), true);
+    CHECK(std::memcmp(data.data(), "Single block msg", 16) == 0);
+  }
+  // The GCM specification's test case 4 as RFC 4106 uses it: key | salt, nonce = salt | 8-byte IV.
+  {
+    Cipher c;
+    CHECK(c.set_key(Encryption::AesGcm16, 128, view(from_hex("feffe9928665731c6d6a8f9467308308cafebabe"))));
+    Bytes data = from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    const Bytes aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2"), iv = from_hex("facedbaddecaf888");
+    uint8_t tag[16];
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), tag);
+    CHECK(same_hex(view(data), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    CHECK(same_hex(ConstByteView(tag, 16), "5bc94fbc3221a5db94fae95ae7121a47"));
+    CHECK(c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), tag));
+    CHECK(data[0] == 0xd9 && data[59] == 0x39);
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), tag);
+    tag[3] ^= 1;
+    CHECK(!c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), tag));
+  }
+  // RFC 8439 2.8.2, with the RFC 7634 layout: key | salt (the nonce's first 4 bytes), the 8-byte IV after.
+  {
+    Bytes key;
+    for (int i = 0x80; i <= 0x9f; ++i) key.push_back(static_cast<uint8_t>(i));
+    append(key, from_hex("07000000"));
+    Cipher c;
+    CHECK(c.set_key(Encryption::ChaCha20Poly1305, 256, view(key)));
+    const char* text = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
+    Bytes data(text, text + std::strlen(text));
+    const Bytes aad = from_hex("50515253c0c1c2c3c4c5c6c7"), iv = from_hex("4041424344454647");
+    uint8_t tag[16];
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), tag);
+    CHECK(same_hex(ConstByteView(data.data(), 16), "d31a8d34648e60db7b86afbc53ef7ec2"));
+    CHECK(same_hex(ConstByteView(tag, 16), "1ae10b594f09e26a7e902ecbd0600691"));
+    CHECK(c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), tag));
+    CHECK(std::memcmp(data.data(), text, data.size()) == 0);
+  }
+}
+
+static void test_macs_and_prf() {
+  // RFC 4231 test case 2.
+  const Bytes key(reinterpret_cast<const uint8_t*>("Jefe"), reinterpret_cast<const uint8_t*>("Jefe") + 4);
+  const char* what = "what do ya want for nothing?";
+  const Bytes data(what, what + std::strlen(what));
+  uint8_t out[64];
+  prf(Prf::HmacSha256, view(key), view(data), out);
+  CHECK(same_hex(ConstByteView(out, 32), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+  prf(Prf::HmacSha384, view(key), view(data), out);
+  CHECK(same_hex(ConstByteView(out, 48), "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"));
+  prf(Prf::HmacSha512, view(key), view(data), out);
+  CHECK(same_hex(ConstByteView(out, 64),
+                 "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"));
+  // prf_parts is the PRF of the concatenation.
+  uint8_t parts[32];
+  prf_parts(Prf::HmacSha256, view(key), ConstByteView(data.data(), 4), ConstByteView(data.data() + 4, 10), ConstByteView(data.data() + 14, 14), ConstByteView(),
+            parts);
+  CHECK(same_hex(ConstByteView(parts, 32), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"));
+  // HMAC-SHA1-96 (RFC 2404, with RFC 2202 case 1) and HMAC-SHA-256-128 (RFC 4868, the first 16 bytes of RFC 4231 case 2).
+  {
+    Mac m;
+    CHECK(m.set_key(Integrity::HmacSha1_96, view(Bytes(20, 0x0b))));
+    const char* hi = "Hi There";
+    uint8_t icv[12];
+    m.compute(ConstByteView(reinterpret_cast<const uint8_t*>(hi), 4), ConstByteView(reinterpret_cast<const uint8_t*>(hi) + 4, 4), icv);
+    CHECK(same_hex(ConstByteView(icv, 12), "b617318655057264e28bc0b6"));
+    CHECK(m.verify(ConstByteView(reinterpret_cast<const uint8_t*>(hi), 8), ConstByteView(), ConstByteView(icv, 12)));
+    icv[11] ^= 1;
+    CHECK(!m.verify(ConstByteView(reinterpret_cast<const uint8_t*>(hi), 8), ConstByteView(), ConstByteView(icv, 12)));
+  }
+  {
+    Mac m;
+    CHECK(!m.set_key(Integrity::HmacSha256_128, view(key)));   // (RFC 4868 2.1.1: the key is exactly 32 bytes)
+    CHECK(m.set_key(Integrity::HmacSha256_128, view(Bytes(32, 0x0b))));
+    const char* hi = "Hi There";
+    uint8_t icv[16];
+    m.compute(ConstByteView(reinterpret_cast<const uint8_t*>(hi), 8), ConstByteView(), icv);
+    CHECK(same_hex(ConstByteView(icv, 16), "198a607eb44bfbc69903a0f1cf2bbdc5"));   // (RFC 4868 2.7.2.1)
+  }
+  // prf+ (RFC 7296 2.13), checked against an independent computation.
+  {
+    const char* seed = "seed bytes";
+    uint8_t km[100];
+    CHECK(prf_plus(Prf::HmacSha256, view(Bytes(32, 0x0b)), ConstByteView(reinterpret_cast<const uint8_t*>(seed), 10), ByteView(km)));
+    CHECK(same_hex(ConstByteView(km, 100), "3d3efb741764b49b286b7366879ab968abacd6daf05e27ad401795b34217eabb8a64cbf573aded119d961dfb3896703d859747e33e7b27a80e297f9e6349a1cb"
+                                           "0006280474c7793d3b93670fc8c051e2ed6bcbb0663ec21db5ae375c2a99f0a58337e3a4"));
+    CHECK(same(ConstByteView(km, 100), prf_plus(crypto::HashKind::Sha256, Bytes(32, 0x0b), Bytes(seed, seed + 10), 100)));
+    // More than 255 blocks cannot be made.
+    std::vector<uint8_t> big(32 * 256);
+    CHECK(!prf_plus(Prf::HmacSha256, view(Bytes(32, 1)), ConstByteView(), ByteView(big.data(), big.size())));
+  }
+}
+
+static void test_dh() {
+  // MODP-2048 (RFC 3526): the exponent comes from the random bytes with the top bit set.
+  {
+    Bytes x{0x00};
+    for (int i = 1; i < 32; ++i) x.push_back(static_cast<uint8_t>(i));
+    FixedRandom r(x);
+    DhKey k;
+    CHECK(k.generate(DhGroup::Modp2048, r));
+    CHECK(k.public_value().size() == 256);
+    CHECK(same_hex(view(digest(crypto::HashKind::Sha256, bytes(k.public_value()))), "d14007b52a5854fbcf2786230aa3c8f1b91bb6aff80337f899c3c2049e4e5d85"));
+    const Bytes peer = from_hex(
+        "874af1a20ba2e35c628cc4b4ae689113ed9547bdceafb37a8a71d2b1238e6c1dbe23c0e45630eecd8a2a624381450756ae968433702f758d99e753af9369796c4dbc461a7751e3973705dc1fa2a3"
+        "a2f23aaab5cdeef7dcd8c8f1eccca7772f526796686d3e75f4ef6d83e7b6ebba103bdfa8caf3872beb96ec41a537c383ee4eb346109d9de555988264d1bd9867808ee3c32e93e07ac5852cba00"
+        "5444079c2589ddeffdbf2e2e7e3f2c601fe363c72d4f25d4c33201c6a9b0cacdd325ef6dfe9b9d465f4934677a708e5bd6d64880d8de606d806dfe3a36c1ac576bbe66f991b89954dc15d8313ce"
+        "eb392cd4a141e5ab13348c3b78f5850191d38003ca3611f");
+    uint8_t shared[256];
+    CHECK(k.shared_secret(view(peer), ByteView(shared)));
+    CHECK(same_hex(view(digest(crypto::HashKind::Sha256, Bytes(shared, shared + 256))), "30cfdb961f9edea31c80890a9cc426bf895ae7ae385e216f38d92848b8f6d5c1"));
+    // RFC 6989: 0, 1, p - 1 and p itself are refused.
+    Bytes bad(256, 0);
+    CHECK(!k.shared_secret(view(bad), ByteView(shared)));
+    bad[255] = 1;
+    CHECK(!k.shared_secret(view(bad), ByteView(shared)));
+    bad = modp2048_prime();
+    CHECK(!k.shared_secret(view(bad), ByteView(shared)));
+    bad[255] = 0xFE;
+    CHECK(!k.shared_secret(view(bad), ByteView(shared)));
+    CHECK(!k.shared_secret(ConstByteView(peer.data(), 255), ByteView(shared)));
+  }
+  // Curve25519 (RFC 7748 6.1).
+  {
+    FixedRandom r(from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"));
+    DhKey k;
+    CHECK(k.generate(DhGroup::Curve25519, r));
+    CHECK(same_hex(k.public_value(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"));
+    uint8_t shared[32];
+    CHECK(k.shared_secret(view(from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")), ByteView(shared)));
+    CHECK(same_hex(ConstByteView(shared, 32), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
+  }
+  // ECP-256 (RFC 5903 8.1): the KE value is x | y, the shared secret x.
+  {
+    FixedRandom r(from_hex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433"));
+    DhKey k;
+    CHECK(k.generate(DhGroup::Ecp256, r));
+    CHECK(same_hex(k.public_value(), "DAD0B65394221CF9B051E1FECA5787D098DFE637FC90B9EF945D0C37725811805271A0461CDB8252D61F1C456FA3E59AB1F45B33ACCF5F58389E0577B8990BB3"));
+    uint8_t shared[32];
+    CHECK(k.shared_secret(view(from_hex("D12DFB5289C8D4F81208B70270398C342296970A0BCCB74C736FC7554494BF6356FBF3CA366CC23E8157854C13C58D6AAC23F046ADA30F8353E74F33039872AB")),
+                          ByteView(shared)));
+    CHECK(same_hex(ConstByteView(shared, 32), "D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE"));
+    // A point off the curve is refused.
+    CHECK(!k.shared_secret(view(Bytes(64, 0x11)), ByteView(shared)));
+  }
+}
+
+static void test_ikev1_keys() {
+  // RFC 2409 5 with SHA-1 and AES-256, against values computed independently (Python hmac / hashlib, written from the RFC).
+  Suite s;
+  s.encryption = Encryption::AesCbc;
+  s.key_bits = 256;
+  s.prf = Prf::HmacSha1;
+  s.group = DhGroup::Modp1024;
+  const Bytes psk{'s', 'e', 'c', 'r', 'e', 't'}, ni(16, 1), nr(16, 2), shared(128, 3), gxi(128, 4), gxr(128, 5);
+  ikev1::Phase1Keys keys;
+  uint8_t iv[16];
+  CHECK(ikev1::derive_phase1(s, view(psk), view(ni), view(nr), view(shared), view(gxi), view(gxr), 0x1111111111111111ull, 0x2222222222222222ull, &keys, iv));
+  CHECK(same_hex(ConstByteView(keys.skeyid, 20), "92b6caa0bdb1d0bd245d23dfa53311036dc3b9c0"));
+  CHECK(same_hex(ConstByteView(keys.skeyid_d, 20), "22de380827afcbac91496da028b1eec5f82ecd02"));
+  CHECK(same_hex(ConstByteView(keys.skeyid_a, 20), "3b60dd9c44dca62929f20e52102bb21932c2f81d"));
+  CHECK(same_hex(ConstByteView(keys.skeyid_e, 20), "2e68800088d4f92f88f10945f00e2ea987e0c6c0"));
+  CHECK(same_hex(ConstByteView(iv, 16), "c7d13555e7838730562d59385afe0b00"));
+  // The cipher key: K1 | K2 cut to 32 bytes; check it by encrypting a block both ways.
+  {
+    Cipher ref;
+    CHECK(ref.set_key(Encryption::AesCbc, 256, view(from_hex("9431e61e6cf9b2940af8b542d9e40bcff77ecad4304a0a9b0db7acd3d9dce731"))));
+    uint8_t a[16] = {1, 2, 3}, b[16] = {1, 2, 3}, zero[16] = {};
+    ref.cbc(zero, ByteView(a), false);
+    keys.cipher.cbc(zero, ByteView(b), false);
+    CHECK(std::memcmp(a, b, 16) == 0);
+  }
+  uint8_t keymat[36];
+  CHECK(ikev1::derive_keymat(keys, ConstByteView(), 3, 0x12345678, view(ni), view(nr), ByteView(keymat)));
+  CHECK(same_hex(ConstByteView(keymat, 36), "5d9c311b99849732cfa197da7c38f84e22864392a579b127788b89aecc00fbad2be375dd"));
+  const Bytes last = from_hex("00112233445566778899aabbccddeeff");
+  std::memcpy(keys.last_block, last.data(), 16);
+  uint8_t iv2[16];
+  ikev1::phase2_iv(keys, 0x0badc0de, iv2);
+  CHECK(same_hex(ConstByteView(iv2, 16), "9f909fbc8544af644cba4a9be39fd24f"));
+  // Signature authentication: SKEYID = prf(Ni | Nr, g^xy).
+  ikev1::Phase1Keys sig;
+  CHECK(ikev1::derive_phase1(s, ConstByteView(), view(ni), view(nr), view(shared), view(gxi), view(gxr), 0x1111111111111111ull, 0x2222222222222222ull, &sig, iv));
+  CHECK(same_hex(ConstByteView(sig.skeyid, 20), "17cee1ccf01eeda8cf22f316f75c875cd50822f5"));
+}
+
+// ESP against an independent implementation of RFC 4303 / 4106 (ServerEsp), and its anti-replay window (RFC 4303 3.4.3).
+static void test_esp() {
+  TestAllocator alloc;
+  struct Case {
+    Encryption e;
+    uint16_t bits, server_enc, server_integ;
+    Integrity integ;
+  } cases[] = {{Encryption::AesGcm16, 256, 20, 0, Integrity::None},
+               {Encryption::ChaCha20Poly1305, 256, 28, 0, Integrity::None},
+               {Encryption::AesCbc, 128, 12, 12, Integrity::HmacSha256_128},
+               {Encryption::AesCbc, 256, 12, 2, Integrity::HmacSha1_96},
+               {Encryption::TripleDesCbc, 192, 3, 2, Integrity::HmacSha1_96}};
+  for (const Case& c : cases) {
+    Suite s;
+    s.encryption = c.e;
+    s.key_bits = c.bits;
+    s.integrity = c.integ;
+    const uint32_t ek = encryption_key_bytes(c.e, c.bits), ak = integrity_key_bytes(c.integ);
+    Bytes ekey(ek), akey(ak);
+    for (uint32_t i = 0; i < ek; ++i) ekey[i] = static_cast<uint8_t>(i * 3 + 1);
+    for (uint32_t i = 0; i < ak; ++i) akey[i] = static_cast<uint8_t>(i * 5 + 2);
+    EspSa out, in;
+    CHECK(out.init(s, 0x11223344, view(ekey), view(akey), 64));
+    CHECK(in.init(s, 0x11223344, view(ekey), view(akey), 64));
+    ServerEsp ref;
+    ref.enc = c.server_enc;
+    ref.integ = c.server_integ;
+    ref.spi = 0x11223344;
+    ref.ekey = ekey;
+    ref.akey = akey;
+    // ours -> the reference
+    Bytes payload(100);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i);
+    uint8_t packet[512];
+    uint32_t length = 0;
+    CHECK(out.seal(4, view(payload), ByteView(packet), &length));
+    Bytes got;
+    uint8_t next = 0;
+    CHECK(ref.open(Bytes(packet, packet + length), &got, &next));
+    CHECK(next == 4 && got == payload);
+    // the reference -> ours, then replays and forgeries
+    TestRandom r(5);
+    std::vector<Bytes> sent;
+    for (int i = 0; i < 70; ++i) sent.push_back(ref.seal(41, payload, r));
+    auto open = [&](const Bytes& p) {
+      Bytes copy = p;
+      uint8_t nh = 0;
+      ConstByteView inner;
+      return in.open(ByteView(copy.data(), copy.size()), &nh, &inner);
+    };
+    CHECK(open(sent[5]) == EspSa::Opened::Ok);
+    CHECK(open(sent[5]) == EspSa::Opened::Replayed);
+    CHECK(open(sent[3]) == EspSa::Opened::Ok);   // (out of order, inside the window)
+    CHECK(open(sent[69]) == EspSa::Opened::Ok);
+    CHECK(open(sent[3]) == EspSa::Opened::Replayed);
+    CHECK(open(sent[1]) == EspSa::Opened::Replayed);   // (70 - 2 > 64: left of the window)
+    CHECK(open(sent[40]) == EspSa::Opened::Ok);
+    Bytes bad = sent[50];
+    bad[bad.size() - 1] ^= 1;
+    CHECK(open(bad) == EspSa::Opened::BadIcv);
+    CHECK(open(sent[50]) == EspSa::Opened::Ok);   // (a forgery does not move the window)
+    {
+      Bytes copy = sent[60];
+      uint8_t nh = 0;
+      ConstByteView inner;
+      CHECK(in.open(ByteView(copy.data(), copy.size()), &nh, &inner) == EspSa::Opened::Ok);
+      CHECK(nh == 41 && same(inner, payload));
+    }
+    // Truncations and bit flips never open, and never crash.
+    for (size_t n = 0; n < sent[61].size(); ++n) CHECK(open(Bytes(sent[61].begin(), sent[61].begin() + n)) != EspSa::Opened::Ok);
+    for (size_t bit = 0; bit < sent[62].size() * 8; ++bit) {
+      Bytes flipped = sent[62];
+      flipped[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+      CHECK(open(flipped) != EspSa::Opened::Ok);
+    }
+    CHECK(open(sent[62]) == EspSa::Opened::Ok);
+  }
+}
+
+// ---------------------------------------------------------------- parser fuzz
+
+template <typename F>
+static void mutate(const Bytes& seed, F&& f) {
+  for (size_t n = 0; n <= seed.size(); ++n) f(Bytes(seed.begin(), seed.begin() + n));
+  for (size_t bit = 0; bit < seed.size() * 8; ++bit) {
+    Bytes b = seed;
+    b[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    f(b);
+  }
+  TestRandom r(99);
+  for (int i = 0; i < 300; ++i) {
+    Bytes b = seed;
+    uint8_t pick[4];
+    r.fill(ByteView(pick));
+    if (b.empty()) break;
+    b[pick[0] % b.size()] = pick[1];
+    b[pick[2] % b.size()] ^= pick[3];
+    f(b);
+  }
+}
+
+static void test_ikev2_parsers() {
+  TestAllocator alloc;
+  ProposalList ike, esp;
+  default_ike_proposals(&ike);
+  default_esp_proposals(&esp);
+  ByteBuffer sa(alloc), ts(alloc), notify(alloc);
+  CHECK(ikev2::build_sa(&sa, 1, ike, ConstByteView(), true));
+  ikev2::ProposalsIn in;
+  CHECK(ikev2::parse_sa(sa.view(), &in) && in.count == ike.count && in.items[0].protocol == 1);
+  CHECK(ikev2::build_ts(&ts, ikev2::all_traffic(true, true)));
+  ikev2::TrafficSelectors sel;
+  CHECK(ikev2::parse_ts(ts.view(), &sel) && sel.count == 2 && sel.items[1].v6);
+  CHECK(ikev2::build_notify(&notify, 0, ConstByteView(), 16388, view(Bytes(20, 7))));
+  Chain c;
+  c.add(33, bytes(sa.view()));
+  c.add(41, bytes(notify.view()));
+  c.add(44, bytes(ts.view()));
+  const Bytes chain = c.bytes();
+  ikev2::Payloads p;
+  CHECK(ikev2::parse_chain(33, view(chain), &p) && p.count == 3);
+  Bytes message(28);
+  ikev2::Header h;
+  h.spi_i = 1;
+  h.exchange = 34;
+  h.length = static_cast<uint32_t>(28 + chain.size());
+  h.next_payload = 33;
+  ikev2::write_header(h, message.data());
+  append(message, chain);
+  ikev2::Header back;
+  CHECK(ikev2::parse_header(view(message), &back) && back.length == message.size() && back.next_payload == 33);
+
+  mutate(message, [&](const Bytes& m) {
+    ikev2::Header hh;
+    if (ikev2::parse_header(view(m), &hh)) {
+      ikev2::Payloads pp;
+      if (ikev2::parse_chain(hh.next_payload, ConstByteView(m.data() + 28, m.size() - 28), &pp))
+        for (uint32_t i = 0; i < pp.count; ++i) {
+          ikev2::ProposalsIn pin;
+          ikev2::TrafficSelectors t;
+          ikev2::Notify n;
+          if (pp.items[i].type == 33) (void)ikev2::parse_sa(pp.items[i].body, &pin);
+          if (pp.items[i].type == 44) (void)ikev2::parse_ts(pp.items[i].body, &t);
+          if (pp.items[i].type == 41) (void)ikev2::parse_notify(pp.items[i].body, &n);
+        }
+    }
+  });
+  mutate(bytes(sa.view()), [&](const Bytes& b) {
+    ikev2::ProposalsIn pin;
+    if (ikev2::parse_sa(view(b), &pin)) {
+      Suite s;
+      const ikev2::ProposalIn* chosen = nullptr;
+      (void)ikev2::select_proposal(pin, 1, ike, true, &s, &chosen);
+      uint8_t spi[8], spi_bytes = 0;
+      (void)ikev2::accept_chosen(pin, 1, ike, true, &s, spi, &spi_bytes);
+    }
+  });
+  mutate(bytes(ts.view()), [&](const Bytes& b) {
+    ikev2::TrafficSelectors t;
+    if (ikev2::parse_ts(view(b), &t))
+      for (uint32_t i = 0; i < t.count; ++i) {
+        IpPrefix prefixes[300];
+        (void)ikev2::range_to_prefixes(t.items[i], prefixes, 300);
+      }
+  });
+  // A range's prefixes.
+  {
+    ikev2::TrafficSelector t;
+    t.start[0] = 10, t.start[3] = 1;
+    t.end[0] = 10, t.end[3] = 6;
+    IpPrefix out[8];
+    CHECK(ikev2::range_to_prefixes(t, out, 8) == 4);   // 10.0.0.1/32, 10.0.0.2/31, 10.0.0.4/31, 10.0.0.6/32
+    CHECK(out[0].length == 32 && out[1].length == 31 && out[2].length == 31 && out[3].length == 32 && out[3].address.ipv4 == Ipv4Address::make(10, 0, 0, 6));
+    CHECK(ikev2::range_to_prefixes(t, out, 3) == -1);
+  }
+  // SK payloads: seal, then every truncation and flip fails to open.
+  {
+    ikev2::SkKeys keys;
+    CHECK(keys.cipher.set_key(Encryption::AesCbc, 128, view(Bytes(16, 9))));
+    CHECK(keys.mac.set_key(Integrity::HmacSha256_128, view(Bytes(32, 8))));
+    ikev2::Datagrams d(alloc);
+    TestRandom r(3);
+    ikev2::Header sh;
+    sh.spi_i = 5;
+    sh.spi_r = 6;
+    sh.exchange = 37;
+    CHECK(ikev2::seal(sh, 33, view(chain), keys, r, 0, &d) && d.count() == 1);
+    const Bytes sealed = bytes(d.at(0));
+    auto try_open = [&](const Bytes& m) {
+      ikev2::Header hh;
+      ikev2::Payloads pp;
+      if (!ikev2::parse_header(view(m), &hh) || !ikev2::parse_chain(hh.next_payload, ConstByteView(m.data() + 28, m.size() - 28), &pp) || pp.count == 0) return false;
+      ByteBuffer plain(alloc);
+      return ikev2::open(view(m), pp.items[pp.count - 1], keys, &plain) && same(plain.view(), chain);
+    };
+    CHECK(try_open(sealed));
+    int opened = 0;
+    mutate(sealed, [&](const Bytes& m) { opened += try_open(m) && m != sealed; });
+    CHECK(opened == 0);
+    // Fragments (RFC 7383): sealed at 200 bytes, put back together in any order; damaged ones are refused.
+    CHECK(ikev2::seal(sh, 33, view(chain), keys, r, 200, &d) && d.count() > 2);
+    ikev2::FragmentAssembly fa(alloc);
+    ByteBuffer joined(alloc);
+    uint8_t first = 0;
+    int done = 0;
+    for (uint32_t k = d.count(); k-- > 0;) {
+      const Bytes m = bytes(d.at(k));
+      ikev2::Header hh;
+      ikev2::Payloads pp;
+      CHECK(ikev2::parse_header(view(m), &hh) && ikev2::parse_chain(hh.next_payload, ConstByteView(m.data() + 28, m.size() - 28), &pp));
+      ByteBuffer piece(alloc);
+      CHECK(ikev2::open(view(m), pp.items[0], keys, &piece));
+      const uint16_t number = static_cast<uint16_t>(r16(pp.items[0].body.data())), total = static_cast<uint16_t>(r16(pp.items[0].body.data() + 2));
+      done = fa.add(hh.message_id, false, number, total, pp.items[0].next, piece.view(), &joined, &first);
+    }
+    CHECK(done == 1 && first == 33 && same(joined.view(), chain));
+    fa.reset();
+    CHECK(fa.add(1, false, 0, 3, 33, view(chain), &joined, &first) == -1);
+    CHECK(fa.add(1, false, 4, 3, 33, view(chain), &joined, &first) == -1);
+    CHECK(fa.add(1, false, 1, 0, 33, view(chain), &joined, &first) == -1);
+    TestRandom fr(11);
+    for (int i = 0; i < 2000; ++i) {
+      uint8_t v[6];
+      fr.fill(ByteView(v));
+      (void)fa.add(v[0] & 3, v[1] & 1, v[2] % 70, v[3] % 70, 33, ConstByteView(chain.data(), v[4] % chain.size()), &joined, &first);
+    }
+  }
+}
+
+static void test_ikev1_parsers() {
+  TestAllocator alloc;
+  ProposalList p1, p2;
+  default_ikev1_proposals(&p1);
+  default_ikev1_esp_proposals(&p2);
+  ByteBuffer sa1(alloc), sa2(alloc);
+  CHECK(ikev1::build_phase1_sa(p1, ikev1::kAuthPsk, 28800, &sa1));
+  CHECK(ikev1::build_phase2_sa(p2, 0xabcdef01, ikev1::kEncapTransport, DhGroup::Modp2048, 3600, &sa2));
+  ikev1::SaIn in;
+  CHECK(ikev1::parse_sa(sa1.view(), true, &in));
+  CHECK(ikev1::parse_sa(sa2.view(), false, &in));
+  for (const ByteBuffer* seed : {&sa1, &sa2}) {
+    const bool phase1 = seed == &sa1;
+    mutate(bytes(seed->view()), [&](const Bytes& b) {
+      ikev1::SaIn s;
+      if (ikev1::parse_sa(view(b), phase1, &s))
+        for (uint32_t i = 0; i < s.count; ++i)
+          for (uint32_t t = 0; t < s.items[i].count; ++t) {
+            if (phase1) (void)ikev1::phase1_acceptable(p1, ikev1::kAuthPsk, s.items[i].transforms[t]);
+            else (void)ikev1::phase2_acceptable(p2, s.items[i].transforms[t]);
+          }
+    });
+  }
+  // A whole message: header, chain (with padding allowed after it), encrypted with the phase 1 keys.
+  Chain c;
+  c.add(1, bytes(sa1.view()));
+  c.add(13, Bytes(16, 0xAA));
+  const Bytes chain = c.bytes();
+  ikev1::Header h;
+  h.cookie_i = 0x0102030405060708ull;
+  h.cookie_r = 0x1112131415161718ull;
+  h.exchange = ikev1::kExchangeMain;
+  ByteBuffer clear(alloc);
+  uint8_t iv[16] = {};
+  CHECK(ikev1::seal(h, 1, view(chain), nullptr, iv, &clear));
+  mutate(bytes(clear.view()), [&](const Bytes& m) {
+    ikev1::Header hh;
+    if (ikev1::parse_header(view(m), &hh)) {
+      ikev1::Payloads pp;
+      (void)ikev1::parse_chain(hh.next_payload, ConstByteView(m.data() + 28, m.size() - 28), &pp);
+    }
+  });
+  Suite s;
+  s.encryption = Encryption::AesCbc;
+  s.key_bits = 128;
+  s.prf = Prf::HmacSha256;
+  s.group = DhGroup::Modp2048;
+  ikev1::Phase1Keys keys;
+  uint8_t iv0[16];
+  CHECK(ikev1::derive_phase1(s, view(Bytes(8, 'k')), view(Bytes(16, 1)), view(Bytes(16, 2)), view(Bytes(256, 3)), view(Bytes(256, 4)), view(Bytes(256, 5)), 1, 2,
+                             &keys, iv0));
+  h.flags = ikev1::kFlagEncryption;
+  ByteBuffer sealed(alloc);
+  uint8_t iv_send[16], iv_recv[16];
+  std::memcpy(iv_send, iv0, 16);
+  std::memcpy(iv_recv, iv0, 16);
+  CHECK(ikev1::seal(h, 1, view(chain), &keys, iv_send, &sealed));
+  ByteBuffer plain(alloc);
+  CHECK(ikev1::open(sealed.view(), keys, iv_recv, &plain));
+  CHECK(plain.size() >= chain.size() && std::memcmp(plain.view().data(), chain.data(), chain.size()) == 0);
+  CHECK(std::memcmp(iv_send, iv_recv, 16) == 0);
+  mutate(bytes(sealed.view()), [&](const Bytes& m) {
+    uint8_t v[16];
+    std::memcpy(v, iv0, 16);
+    ByteBuffer out(alloc);
+    if (ikev1::open(view(m), keys, v, &out)) {
+      ikev1::Payloads pp;
+      (void)ikev1::parse_chain(1, out.view(), &pp);
+    }
+  });
+  // Fragmentation: cut at 120 bytes, joined in any order; damaged pieces never crash the assembly.
+  Bytes big = bytes(sealed.view());
+  big.insert(big.end(), 400, 0x5C);
+  ByteBuffer pieces(alloc);
+  uint32_t lengths[ikev1::kMaxFragments], count = 0;
+  CHECK(ikev1::fragment(view(big), 7, 120, &pieces, lengths, &count) && count > 3);
+  std::vector<Bytes> frags;
+  for (uint32_t i = 0, at = 0; i < count; at += lengths[i++]) frags.push_back(Bytes(pieces.view().data() + at, pieces.view().data() + at + lengths[i]));
+  for (const Bytes& f : frags) CHECK(f.size() <= 120);
+  ikev1::FragmentAssembly fa(alloc);
+  ByteBuffer joined(alloc);
+  int result = 0;
+  for (size_t i = frags.size(); i-- > 0;) result = fa.add(view(frags[i]), &joined);
+  CHECK(result == 1 && same(joined.view(), big));
+  for (const Bytes& f : frags)
+    mutate(f, [&](const Bytes& b) {
+      ByteBuffer j(alloc);
+      (void)fa.add(view(b), &j);
+    });
+}
+
+static void test_identities() {
+  Identity id;
+  CHECK(parse_identity("10.0.0.2", &id) && id.type == kIdIpv4 && id.length == 4);
+  CHECK(parse_identity("fd99::1", &id) && id.type == kIdIpv6 && id.length == 16);
+  CHECK(parse_identity("@vpn.example.test", &id) && id.type == kIdFqdn && same(id.view(), Bytes{'v', 'p', 'n', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', '.', 't', 'e', 's', 't'}));
+  CHECK(parse_identity("alice@example.test", &id) && id.type == kIdRfc822);
+  CHECK(parse_identity("@#0a1b2c", &id) && id.type == kIdKeyId && same_hex(id.view(), "0a1b2c"));
+  CHECK(parse_identity("C=US, O=Example, CN=vpn.example.test", &id) && id.type == kIdDerAsn1Dn && id.data[0] == 0x30);
+  Identity again;
+  CHECK(parse_identity("c=us,o=example,cn=VPN.example.test", &again) && identity_matches(id, again.type, again.view()));
+  CHECK(identity_matches(id, id.type, id.view()));
+  CHECK(!parse_identity("", &id));
+  // Any text: never a crash; formatting never overruns.
+  TestRandom r(17);
+  for (int i = 0; i < 3000; ++i) {
+    char text[40];
+    uint8_t raw[40];
+    r.fill(ByteView(raw));
+    const size_t n = raw[0] % 39;
+    static const char alphabet[] = "@#:.,=0123456789abcdefCNOU \\\"+;";
+    for (size_t k = 0; k < n; ++k) text[k] = alphabet[raw[k + 1] % (sizeof alphabet - 1)];
+    Identity any;
+    if (parse_identity(StringView(text, n), &any)) {
+      char out[64];
+      (void)format_identity(any.type, any.view(), ArrayView<char>(out, sizeof out));
+      (void)identity_matches(id, any.type, any.view());
+    }
+    char small[8];
+    (void)format_identity(raw[1] % 12, ConstByteView(raw, raw[2] % 40), ArrayView<char>(small, sizeof small));
+  }
+}
+
+// ---------------------------------------------------------------- IKEv2 against the test server
+
+struct V2 {
+  std::unique_ptr<VpnBed> bed = std::make_unique<VpnBed>();
+  std::unique_ptr<Ikev2Server> server;
+  std::unique_ptr<VpnProfile> profile;
+  UniquePointer<IVpnTunnel> tunnel;
+
+  V2(const Ikev2ServerConfig& config, bool outer_v6 = false) {
+    if (outer_v6) bed->run_until([&] { return bed->lan.a.configuration6().link_local_ready && bed->lan.b.configuration6().link_local_ready; }, 5000);
+    server = std::make_unique<Ikev2Server>(*bed, config, outer_v6);
+    bed->server_poll = [this] { server->poll(); };
+    bed->server_send = [this](ConstByteView p) { return server->send_packet(p); };
+    profile = std::make_unique<VpnProfile>(bed->lan.alloc);
+    profile->protocol = VpnProtocol::Ikev2;
+    (void)profile->server.assign(StringView("vpn.example.test"));
+    set(vpn::keys::kCaCertificate, k_ca_pem);
+    switch (config.auth) {
+      case Ikev2ServerConfig::Auth::Eap:
+        set(vpn::keys::kUser, "alice");
+        bed->secrets.secrets[secrets::kPassword] = "Pa55word!";
+        break;
+      case Ikev2ServerConfig::Auth::Psk:
+        set(vpn::keys::kAuth, "psk");
+        bed->secrets.secrets[secrets::kPresharedKey] = config.psk;
+        break;
+      case Ikev2ServerConfig::Auth::Cert:
+        set(vpn::keys::kClientCertificate, k_client_ec_pem);
+        bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
+        break;
+    }
+  }
+  void set(const char* key, const char* value) { CHECK(profile->settings.set(StringView(key), StringView(value))); }
+  void unset(const char* key) { (void)profile->settings.set(StringView(key), StringView("")); }
+  // Starts the client; true once Up (then the test network is brought up with what it was given).
+  bool connect(int max_ms = 30000, IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2))) {
+    tunnel = make_ikev2_tunnel(bed->environment(*profile, server_address));
+    if (!tunnel) return false;
+    bed->client = tunnel.get();
+    if (!tunnel->start()) return false;
+    bed->run_until([&] { return tunnel->state() == TunnelState::Up || tunnel->state() == TunnelState::Failed || tunnel->state() == TunnelState::Closed; }, max_ms);
+    if (tunnel->state() != TunnelState::Up) return false;
+    bed->bring_up(tunnel->addresses());
+    return true;
+  }
+  bool logged(const char* text) const {
+    for (const std::string& l : bed->logs.lines)
+      if (l.find(text) != std::string::npos) return true;
+    return false;
+  }
+  void dump() const {
+    for (const std::string& l : bed->logs.lines) std::fprintf(stderr, "    log: %s\n", l.c_str());
+    if (tunnel) std::fprintf(stderr, "    state %d error %s: %.*s\n", int(tunnel->state()), tunnel_error_name(tunnel->error()), int(tunnel->error_text().size()),
+                             tunnel->error_text().data());
+  }
+  ~V2() {
+    bed->client = nullptr;
+    bed->server_poll = nullptr;
+    bed->server_send = nullptr;
+    tunnel = UniquePointer<IVpnTunnel>();
+    server.reset();
+  }
+};
+#define CHECK_UP(v, ...)  \
+  do {                    \
+    const bool up_ = (v).connect(__VA_ARGS__); \
+    CHECK(up_);           \
+    if (!up_) {           \
+      (v).dump();         \
+      return;             \
+    }                     \
+  } while (0)
+
+static bool has_route(const TunnelAddresses& a, const char* text) {
+  IpPrefix want;
+  if (!parse_prefix(StringView(text), &want)) return false;
+  for (uint32_t i = 0; i < a.route_count; ++i)
+    if (a.routes[i] == want) return true;
+  return false;
+}
+
+static void test_ikev2_eap_full_tunnel() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Eap;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  V2 v(cfg);
+  CHECK_UP(v);
+  const TunnelAddresses& a = v.tunnel->addresses();
+  CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 2));
+  CHECK(a.ipv6 == Ipv6Address::make(0xFD99, 0, 0, 0, 0, 0, 0, 2) && a.ipv6_prefix == 64);
+  CHECK(a.default_route);
+  CHECK(a.dns_count == 2 && a.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 53)));
+  CHECK(std::string(a.domain_view().data(), a.domain_view().size()) == "corp.example.test");
+  CHECK(a.mtu == 1400);
+  CHECK(v.server->eap_rounds == 3 && v.server->client_identity.size() > 0);
+  CHECK(v.bed->secrets.identities.empty());   // (the CA vouched for the server: nobody was asked)
+  CHECK(!v.tunnel->description().empty());
+  // Nothing secret in the log.
+  for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
+  CHECK(v.bed->echo(30000));
+  CHECK(v.bed->echo(20000, true));
+  CHECK(v.bed->udp_round_trip(1300));
+  CHECK(v.tunnel->statistics().packets_received > 0 && v.tunnel->statistics().packets_sent > 0);
+  // Tampered and replayed ESP from the server are dropped, and traffic goes on.
+  const uint64_t received = v.tunnel->statistics().packets_received;
+  v.server->send_tampered_esp();
+  v.server->replay_last_esp();
+  v.bed->run_until([] { return false; }, 50);
+  CHECK(v.tunnel->statistics().packets_received == received);
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->echo(3000));
+  // A clean stop: DELETE for the IKE SA, answered, then Closed.
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed && v.tunnel->error() == TunnelError::None);
+  CHECK(v.server->ike_deleted);
+}
+
+static void test_ikev2_psk_split() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.split = true;
+  cfg.group = 31;
+  cfg.esp_enc = 28;
+  cfg.require_cookie = true;
+  V2 v(cfg);
+  v.set(ipsec::keys::kEsp, "chacha20poly1305,aes256gcm16");
+  CHECK_UP(v);
+  const TunnelAddresses& a = v.tunnel->addresses();
+  CHECK(!a.default_route);
+  CHECK(has_route(a, "10.99.0.0/24"));
+  CHECK(has_route(a, "fd99::/64"));
+  CHECK(v.server->cookies == 1);
+  CHECK(v.server->invalid_ke == 1);   // (the client's first KE was ECP-256)
+  CHECK(v.bed->echo(30000));
+  CHECK(v.bed->echo(5000, true));
+}
+
+static void test_ikev2_cbc_natt_fragmented_cert() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Cert;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  cfg.client_ca_pem = k_ca_pem;
+  cfg.ike_enc = 12;
+  cfg.ike_key_bits = 256;
+  cfg.esp_enc = 12;
+  cfg.esp_key_bits = 128;
+  cfg.group = 14;
+  cfg.fragment_auth_response = true;
+  cfg.give_ipv6 = false;
+  V2 v(cfg);
+  v.set(ipsec::keys::kForceEncap, "1");
+  v.set(ipsec::keys::kFragmentSize, "576");
+  v.set(ipsec::keys::kRequestIpv6, "0");
+  v.set(ipsec::keys::kNatKeepalive, "2");
+  CHECK_UP(v);
+  CHECK(v.server->client_nat);
+  CHECK(v.server->client_signed);
+  CHECK(v.server->fragments_in >= 2);    // the client's IKE_AUTH with its certificate did not fit in 576 bytes
+  CHECK(v.server->fragments_out >= 2);   // and the server's answer came in pieces too
+  CHECK(v.tunnel->addresses().ipv6.is_unspecified());
+  CHECK(v.bed->echo(30000));
+  CHECK(v.logged("NAT"));
+}
+
+static void test_ikev2_rekey_under_traffic() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  V2 v(cfg);
+  v.set(ipsec::keys::kEspRekeyTime, "4");
+  v.set(ipsec::keys::kIkeRekeyTime, "7");
+  v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256");   // PFS on rekey
+  CHECK_UP(v);
+  // Traffic flows while the client rekeys the CHILD SA and the IKE SA, and the server rekeys the CHILD SA from its end.
+  int rounds = 0;
+  bool server_started = false;
+  const uint64_t start = v.bed->steps;   // (a millisecond per step: at most 40 s of traffic)
+  while ((v.server->child_rekeys < 3 || v.server->ike_rekeys < 1) && v.bed->steps - start < 40000) {
+    CHECK(v.bed->echo(20000));
+    if (!server_started && v.server->child_rekeys >= 1) {
+      v.server->start_child_rekey();
+      server_started = true;
+    }
+    ++rounds;
+  }
+  CHECK(v.server->child_rekeys >= 3 && v.server->ike_rekeys >= 1 && v.server->server_rekeys == 1);
+  if (getenv("VPN_TEST_VERBOSE")) std::fprintf(stderr, "child %d ike %d server %d rounds %d\n", v.server->child_rekeys, v.server->ike_rekeys, v.server->server_rekeys, rounds);
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->echo(20000));
+  // Liveness checks under the new IKE SA still work.
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed);
+}
+
+static void test_ikev2_dpd_timeout() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  V2 v(cfg);
+  v.set(ipsec::keys::kDpdDelay, "3");
+  v.set(ipsec::keys::kDpdTimeout, "12");
+  CHECK_UP(v);
+  // An idle tunnel: the client checks the server is alive, and it answers.
+  v.bed->run_until([&] { return v.server->dpd_answered >= 1; }, 8000);
+  CHECK(v.server->dpd_answered >= 1 && v.tunnel->state() == TunnelState::Up);
+  v.server->dead = true;
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 40000);
+  CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Timeout);
+}
+
+static void test_ikev2_wrong_password() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Eap;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  {
+    V2 v(cfg);
+    v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Authentication);
+    CHECK(v.server->auth_failures == 1);
+  }
+  {
+    Ikev2ServerConfig p;
+    p.auth = Ikev2ServerConfig::Auth::Psk;
+    V2 v(p);
+    v.bed->secrets.secrets[secrets::kPresharedKey] = "not the key";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication);   // AUTHENTICATION_FAILED from the server
+  }
+  {
+    // The server's PSK AUTH is wrong (it has a different key from ours) but accepts ours: impossible with one key, so the server is
+    // given a client that expects another identity instead.
+    Ikev2ServerConfig p;
+    p.auth = Ikev2ServerConfig::Auth::Psk;
+    V2 v(p);
+    v.set(vpn::keys::kRemoteId, "@other.example.test");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+  }
+}
+
+static void test_ikev2_server_identity() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Eap;
+  cfg.cert_pem = k_rogue_pem;   // self-signed, right name, not from the CA
+  cfg.key_pem = k_rogue_key;
+  {
+    V2 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+    CHECK(v.server->eap_rounds == 0);   // the password never left
+  }
+  {
+    // No CA in the profile: the user is asked (trust on first use) and says no.
+    V2 v(cfg);
+    v.unset(vpn::keys::kCaCertificate);
+    v.bed->secrets.trust_identities = false;
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+    CHECK(v.bed->secrets.identities.size() == 1);
+    CHECK(v.server->eap_rounds == 0);
+  }
+  {
+    // ... and says yes.
+    V2 v(cfg);
+    v.unset(vpn::keys::kCaCertificate);
+    v.bed->secrets.trust_identities = true;
+    CHECK_UP(v);
+    CHECK(v.bed->secrets.identities.size() == 1 && v.bed->secrets.identities[0].find("vpn.example.test") != std::string::npos);
+    CHECK(v.bed->echo(2000));
+  }
+  {
+    // The right CA, but the name the profile expects is not in the certificate.
+    Ikev2ServerConfig good = cfg;
+    good.cert_pem = k_server_pem;
+    good.key_pem = k_server_key;
+    V2 v(good);
+    v.set(vpn::keys::kRemoteId, "@other.example.test");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+  }
+}
+
+static void test_ikev2_tampered_auth_and_retransmit() {
+  // A corrupted copy of the IKE_AUTH answer arrives first: it is ignored, and the good one completes the exchange.
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.tamper_auth_response = true;
+  V2 v(cfg);
+  CHECK_UP(v);
+  CHECK(v.bed->echo(2000));
+}
+
+static void test_ikev2_unreachable_and_no_proposal() {
+  {
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.server->dead = true;
+    v.set(ipsec::keys::kRetransmitTimeout, "500");
+    v.set(ipsec::keys::kRetransmitTries, "2");
+    CHECK(!v.connect(20000));
+    CHECK(v.tunnel->state() == TunnelState::Failed);
+    CHECK(v.tunnel->error() == TunnelError::Unreachable || v.tunnel->error() == TunnelError::Timeout);
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.ike_enc = 12;   // the server wants AES-CBC; the client offers only GCM
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+  }
+  {
+    // A profile that cannot work: an unknown algorithm.
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "rot13-md4");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
+
+static void test_ikev2_server_delete_and_outer_v6() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  V2 v(cfg, true);
+  CHECK_UP(v, 30000, IpAddress(v.bed->lan.b.configuration6().link_local));
+  CHECK(v.bed->echo(20000));
+  CHECK(v.bed->echo(5000, true));
+  // The server ends the connection.
+  v.server->send_delete_ike();
+  v.bed->run_until([&] { return v.tunnel->state() != TunnelState::Up; }, 5000);
+  CHECK(v.tunnel->state() == TunnelState::Closed || (v.tunnel->state() == TunnelState::Failed && v.tunnel->error() != TunnelError::None));
+}
+
+static void test_ikev2_auth_lifetime() {
+  // AUTH_LIFETIME (RFC 4478): the client authenticates again before it runs out, and traffic goes on.
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.auth_lifetime = 6;
+  V2 v(cfg);
+  CHECK_UP(v);
+  bool reauth = false;
+  const int before = v.server->auth_failures;
+  v.bed->run_until([&] { return v.bed->logs.lines.size() && v.logged("again"); }, 10000);
+  reauth = v.logged("again");
+  CHECK(reauth);
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Up && v.server->up; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Up && v.server->auth_failures == before);
+  CHECK(v.bed->echo(4000));
+}
+
+// ---------------------------------------------------------------- L2TP/IPsec channel against the IKEv1 test server
+
+struct V1 {
+  std::unique_ptr<VpnBed> bed = std::make_unique<VpnBed>();
+  std::unique_ptr<Ikev1Server> server;
+  std::unique_ptr<VpnProfile> profile;
+  UniquePointer<IDatagramChannel> channel;
+
+  explicit V1(const Ikev1ServerConfig& config) {
+    server = std::make_unique<Ikev1Server>(*bed, config);
+    bed->server_poll = [this] { server->poll(); };
+    bed->each_step = [this] {
+      if (channel) channel->poll();
+    };
+    profile = std::make_unique<VpnProfile>(bed->lan.alloc);
+    profile->protocol = VpnProtocol::L2tpIpsec;
+    (void)profile->server.assign(StringView("vpn.example.test"));
+    if (config.cert_pem) {
+      set(vpn::keys::kCaCertificate, k_ca_pem);
+      set(vpn::keys::kClientCertificate, k_client_rsa_pem);
+      bed->secrets.secrets[secrets::kPrivateKey] = k_client_rsa_key;
+    } else {
+      bed->secrets.secrets[secrets::kPresharedKey] = config.psk;
+    }
+  }
+  ~V1() {
+    bed->each_step = nullptr;
+    bed->server_poll = nullptr;
+    channel = UniquePointer<IDatagramChannel>();
+    server.reset();
+  }
+  void set(const char* key, const char* value) { CHECK(profile->settings.set(StringView(key), StringView(value))); }
+  bool connect(int max_ms = 30000) {
+    channel = make_l2tp_ipsec_channel(bed->environment(*profile));
+    if (!channel || !channel->start()) return false;
+    bed->run_until([&] { return channel->state() != IDatagramChannel::State::Connecting; }, max_ms);
+    return channel->state() == IDatagramChannel::State::Ready;
+  }
+  // A datagram to the server's L2TP port and the server's echo of it back.
+  bool round_trip(size_t size) {
+    Bytes d(size);
+    for (size_t i = 0; i < size; ++i) d[i] = static_cast<uint8_t>(i * 13 + size);
+    if (!channel->send(view(d))) return false;
+    Bytes got;
+    bed->run_until([&] {
+      uint8_t buffer[2048];
+      uint32_t n = 0;
+      if (channel->receive(ByteView(buffer), &n)) got.assign(buffer, buffer + n);
+      return !got.empty();
+    }, 5000);
+    return got == d;
+  }
+  void dump() const {
+    for (const std::string& l : bed->logs.lines) std::fprintf(stderr, "    log: %s\n", l.c_str());
+    if (channel) std::fprintf(stderr, "    state %d error %s: %.*s\n", int(channel->state()), tunnel_error_name(channel->error()), int(channel->error_text().size()),
+                              channel->error_text().data());
+  }
+};
+#define CHECK_READY(v)          \
+  do {                          \
+    const bool ready_ = (v).connect(); \
+    CHECK(ready_);              \
+    if (!ready_) {              \
+      (v).dump();               \
+      return;                   \
+    }                           \
+  } while (0)
+
+static void test_l2tp_psk() {
+  Ikev1ServerConfig cfg;
+  V1 v(cfg);
+  CHECK_READY(v);
+  CHECK(v.server->transport_mode);
+  CHECK(v.round_trip(100));
+  CHECK(v.round_trip(1200));
+  CHECK(v.server->datagrams_in == 2);
+  CHECK(!v.channel->description().empty());
+  // Tampered and replayed ESP is dropped.
+  v.server->send_tampered_esp();
+  v.server->replay_last_esp();
+  v.bed->run_until([] { return false; }, 50);
+  uint8_t buffer[64];
+  uint32_t n = 0;
+  CHECK(!v.channel->receive(ByteView(buffer), &n));
+  CHECK(v.round_trip(10));
+  v.channel->close();
+  CHECK(v.channel->state() == IDatagramChannel::State::Closed);
+  v.bed->run_until([&] { return v.server->deletes >= 2; }, 2000);
+  CHECK(v.server->deletes >= 2);
+}
+
+static void test_l2tp_cert_natt() {
+  Ikev1ServerConfig cfg;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  cfg.client_ca_pem = k_ca_pem;
+  V1 v(cfg);
+  v.set(ipsec::keys::kForceEncap, "1");
+  v.set(ipsec::keys::kNatKeepalive, "2");
+  CHECK_READY(v);
+  CHECK(v.server->client_nat && v.server->client_signed && v.server->nat_oa_seen);
+  CHECK(v.round_trip(500));
+  v.bed->run_until([&] { return v.server->keepalives > 0; }, 4000);
+  CHECK(v.server->keepalives > 0);
+}
+
+static void test_l2tp_wrong_psk_and_dpd() {
+  {
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    v.bed->secrets.secrets[secrets::kPresharedKey] = "wrong key";
+    CHECK(!v.connect());
+    CHECK(v.channel->state() == IDatagramChannel::State::Failed && v.channel->error() == TunnelError::Authentication);
+  }
+  {
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    v.set(ipsec::keys::kDpdDelay, "3");
+    v.set(ipsec::keys::kDpdTimeout, "10");
+    CHECK_READY(v);
+    v.bed->run_until([&] { return v.server->dpd_answered > 0; }, 8000);
+    CHECK(v.server->dpd_answered > 0);
+    v.server->dead = true;
+    v.bed->run_until([&] { return v.channel->state() == IDatagramChannel::State::Failed; }, 30000);
+    CHECK(v.channel->state() == IDatagramChannel::State::Failed && v.channel->error() == TunnelError::Timeout);
+  }
+  {
+    // A rogue server certificate.
+    Ikev1ServerConfig cfg;
+    cfg.cert_pem = k_rogue_pem;
+    cfg.key_pem = k_rogue_key;
+    V1 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.channel->error() == TunnelError::ServerIdentity);
+  }
+}
+
+static void test_l2tp_rekey() {
+  Ikev1ServerConfig cfg;
+  V1 v(cfg);
+  v.set(ipsec::keys::kEspRekeyTime, "5");
+  v.set(ipsec::keys::kIkeRekeyTime, "9");
+  CHECK_READY(v);
+  for (int i = 0; i < 30 && (v.server->quick_modes < 3 || v.server->main_modes < 2); ++i) {
+    CHECK(v.round_trip(300));
+    v.bed->run_until([] { return false; }, 400);
+  }
+  CHECK(v.server->quick_modes >= 3 && v.server->main_modes >= 2);
+  CHECK(v.channel->state() == IDatagramChannel::State::Ready);
+  CHECK(v.round_trip(300));
+}
+
+int main(int argc, char** argv) {
+  static const struct {
+    const char* name;
+    void (*run)();
+  } tests[] = {
+      {"test_ciphers", test_ciphers},
+      {"test_macs_and_prf", test_macs_and_prf},
+      {"test_dh", test_dh},
+      {"test_ikev1_keys", test_ikev1_keys},
+      {"test_esp", test_esp},
+      {"test_ikev2_parsers", test_ikev2_parsers},
+      {"test_ikev1_parsers", test_ikev1_parsers},
+      {"test_identities", test_identities},
+      {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
+      {"test_ikev2_psk_split", test_ikev2_psk_split},
+      {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
+      {"test_ikev2_rekey_under_traffic", test_ikev2_rekey_under_traffic},
+      {"test_ikev2_dpd_timeout", test_ikev2_dpd_timeout},
+      {"test_ikev2_wrong_password", test_ikev2_wrong_password},
+      {"test_ikev2_server_identity", test_ikev2_server_identity},
+      {"test_ikev2_tampered_auth_and_retransmit", test_ikev2_tampered_auth_and_retransmit},
+      {"test_ikev2_unreachable_and_no_proposal", test_ikev2_unreachable_and_no_proposal},
+      {"test_ikev2_server_delete_and_outer_v6", test_ikev2_server_delete_and_outer_v6},
+      {"test_ikev2_auth_lifetime", test_ikev2_auth_lifetime},
+      {"test_l2tp_psk", test_l2tp_psk},
+      {"test_l2tp_cert_natt", test_l2tp_cert_natt},
+      {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},
+      {"test_l2tp_rekey", test_l2tp_rekey},
+  };
+  for (const auto& t : tests) {
+    if (argc > 1 && !std::strstr(t.name, argv[1])) continue;
+    const int before = g_failures;
+    t.run();
+    if (getenv("VPN_TEST_VERBOSE") || g_failures != before) std::fprintf(stderr, "%s: %s\n", t.name, g_failures == before ? "ok" : "FAILED");
+  }
+  if (g_failures) {
+    std::fprintf(stderr, "VpnIkev2Test: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("VpnIkev2Test: all passed\n");
+  return 0;
+}

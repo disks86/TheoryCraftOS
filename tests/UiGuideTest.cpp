@@ -186,6 +186,7 @@ struct Screen {
 #include "UiGuide/Settings.inc"
 #include "UiGuide/Browser.inc"
 #include "UiGuide/Shell.inc"
+#include "UiGuide/Vpn.inc"
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the report of the checks that failed before it
@@ -197,6 +198,7 @@ int main() {
   ui_guide_settings();
   ui_guide_browser();
   ui_guide_shell();
+  ui_guide_vpn();
   if (g_failed) {
     printf("UiGuideTest: %d checks FAILED\n", g_failed);
     return 1;

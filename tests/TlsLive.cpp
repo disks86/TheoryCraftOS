@@ -29,6 +29,7 @@
 #include "TlsDeterministic.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Hardware/Printer/IppPrinter.hpp"
+#include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 
 using namespace network;
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
   const char* name = nullptr;
   size_t want_bytes = 0, echo_bytes = 0, hold_seconds = 0;
   const char* ipps_text = nullptr;
+  std::string cert_file, key_file, key_password, export_label;   // --cert/--key/--key-password: a client certificate; --export: print keying material
   for (int i = 3; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -91,6 +93,10 @@ int main(int argc, char** argv) {
     else if (a == "--no-cbc") config.allow_cbc_suites = false;
     else if (a == "--echo" && i + 1 < argc) echo_bytes = strtoul(argv[++i], nullptr, 10);
     else if (a == "--ipps-print" && i + 1 < argc) ipps_text = argv[++i];
+    else if (a == "--cert" && i + 1 < argc) cert_file = argv[++i];
+    else if (a == "--key" && i + 1 < argc) key_file = argv[++i];
+    else if (a == "--key-password" && i + 1 < argc) key_password = argv[++i];
+    else if (a == "--export" && i + 1 < argc) export_label = argv[++i];
     else if (a == "--hold" && i + 1 < argc) hold_seconds = strtoul(argv[++i], nullptr, 10);
     else if (a == "--bytes" && i + 1 < argc) want_bytes = strtoul(argv[++i], nullptr, 10);
     else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
@@ -108,6 +114,14 @@ int main(int argc, char** argv) {
     if (trust.add_pem(text.data(), text.size()) == 0) { fprintf(stderr, "no certificates in %s\n", ca_file.c_str()); return 2; }
   }
   config.trust = &trust;
+  network::tls::ClientIdentity identity(alloc);
+  if (!cert_file.empty()) {
+    const auto slurp = [](const std::string& path) { std::string t; FILE* f = fopen(path.c_str(), "rb"); char b[4096]; size_t n; while (f && (n = fread(b, 1, sizeof b, f)) > 0) t.append(b, n); if (f) fclose(f); return t; };
+    const std::string c = slurp(cert_file), k = slurp(key_file.empty() ? cert_file : key_file);
+    const network::tls::KeyLoadStatus s = identity.load(StringView(c.data(), c.size()), StringView(k.data(), k.size()), StringView(key_password.data(), key_password.size()));
+    if (s != network::tls::KeyLoadStatus::Ok) { fprintf(stderr, "client key: %s\n", network::tls::key_load_status_name(s)); return 2; }
+    config.client_identity = &identity;
+  }
   if (ipps_text) {   // print a job and ask for the status over IPPS with the printer driver code, instead of raw TLS
     in_addr ia;
     if (!inet_pton(AF_INET, argv[1], &ia)) return 2;
@@ -141,6 +155,14 @@ int main(int argc, char** argv) {
   }
   printf("handshake ok: version 0x%04x, %s, alpn \"%s\"%s%s%s\n", tls.protocol_version(), tls.cipher_suite_name(), tls.alpn_selected(), tls.extended_master_secret() ? ", ems" : "",
          tls.encrypt_then_mac() ? ", etm" : "", tls.resumed() ? ", resumed" : "");
+  if (tls.client_certificate_sent()) printf("client certificate sent\n");
+  if (!export_label.empty()) {
+    uint8_t km[64];
+    if (!tls.export_keying_material(StringView(export_label.data(), export_label.size()), ConstByteView(), false, ByteView(km))) { printf("FAILED export\n"); return 1; }
+    printf("exported:");
+    for (uint8_t b : km) printf("%02X", b);
+    printf("\n");
+  }
   if (echo_bytes) {   // send a pattern, expect the same back (interleaved, as an echo server needs)
     std::vector<uint8_t> data(echo_bytes), back;
     for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 131 + (i >> 8)) & 0xff);

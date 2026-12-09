@@ -212,6 +212,8 @@ add_executable(BOOTX64
   src/Network/Snmp/SnmpClient.cpp
   src/Crypto/Crypto.cpp
   src/Crypto/Aead.cpp
+  src/Crypto/XChaCha20Poly1305.cpp
+  src/Crypto/Blake2s.cpp
   src/Crypto/X25519.cpp
   src/Crypto/BcryptPbkdf.cpp
   src/Crypto/Kdf.cpp
@@ -221,9 +223,11 @@ add_executable(BOOTX64
   src/Crypto/Ecc.cpp
   src/Crypto/Dsa.cpp
   src/Crypto/X509.cpp
+  src/Crypto/Rc4.cpp
   src/Network/Tls/TlsKeys.cpp
   src/Network/Tls/TlsSocket.cpp
   src/Network/Tls/TlsCertificate.cpp
+  src/Network/Tls/TlsClientKey.cpp
   src/Network/Tls/TlsSession.cpp
   src/Network/Tls/Tls13Client.cpp
   src/Network/Quic/QuicCommon.cpp
@@ -236,6 +240,7 @@ add_executable(BOOTX64
   src/Network/Quic/Qpack.cpp
   src/Network/Quic/Http3.cpp
   src/Network/NetworkStackSet.cpp
+  src/Network/PhysicalRoute.cpp
   src/Network/Udp/UdpSocket.cpp
   src/Network/Ip/RawSocket.cpp
   src/Network/Link/FrameTap.cpp
@@ -755,6 +760,10 @@ add_executable(BOOTX64
   src/Desktop/TransferEngine.cpp
   src/Desktop/TransferSites.cpp
   src/Desktop/SiteManager.cpp
+  src/Desktop/VpnTrayIcon.cpp
+  src/Desktop/VpnFields.cpp
+  src/Desktop/VpnProfileDialog.cpp
+  src/Desktop/VpnConnections.cpp
   src/Desktop/AppManager.cpp
   src/Desktop/AppMan/AppManCatalog.cpp
   src/Desktop/AppMan/AppManInstaller.cpp
@@ -1444,6 +1453,9 @@ add_executable(BOOTX64
 )
 
 target_include_directories(BOOTX64 PRIVATE src)
+# The VPN client (src/Network/Vpn and one folder per protocol).
+file(GLOB_RECURSE TCOS_VPN_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/Network/Vpn/*.cpp)
+target_sources(BOOTX64 PRIVATE ${TCOS_VPN_SOURCES})
 # The root certificates built into the image (.incbin looks for the file from the source folder).
 set_source_files_properties(src/Network/Tls/CaBundle.S PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}" OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/certs/ca-bundle.pem)
 # The logo built into the image (assets/logo.png).
@@ -1821,6 +1833,10 @@ endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_FILETRANSFER_SELFTEST=\"${TCOS_FILETRANSFER_SELFTEST}\"")
+endif()
+set(TCOS_VPN_SELFTEST "" CACHE STRING "The endpoint (10.0.2.2:51820) of tests/WireGuardTestServer for VPN Connections to import, connect to and send through when the kernel is up (tests/vpn_qemu.sh)")
+if(TCOS_VPN_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_VPN_SELFTEST=\"${TCOS_VPN_SELFTEST}\"")
 endif()
 set(TCOS_WINGET_SELFTEST "" CACHE STRING "A package of winget's catalog for the kernel to install and remove when it is up (tests/winget_qemu.sh)")
 if(TCOS_WINGET_SELFTEST)

@@ -77,16 +77,10 @@ class HttpWebSocket final : public IWebSocket {
 
 }  // namespace
 
-// The first interface that can reach beyond itself: with an IPv4 address, or a global IPv6 one and a router (an IPv6-only network).
-network::INetworkStack* HttpPageLoader::connected_stack() const {
-  for (uint32_t i = 0; i < stacks_.count(); ++i) {
-    network::INetworkStack* stack = stacks_.at(i);
-    if (!stack) continue;
-    const network::Ipv6Configuration c6 = stack->configuration6();
-    if (!stack->configuration().address.is_unspecified() || (c6.global_ready && !c6.router.is_unspecified())) return stack;
-  }
-  return nullptr;
-}
+// The stack requests start on: the first interface that can reach beyond itself (an IPv4 address, or a global IPv6 one and a router), or the
+// VPN's while a full tunnel is up; none while the VPN's kill switch blocks everything. Each request's name and connection then follow the
+// routing (HttpClient::set_router), so that a split tunnel's hosts go through the VPN.
+network::INetworkStack* HttpPageLoader::connected_stack() const { return stacks_.default_stack(); }
 
 UniquePointer<IWebSocket> HttpPageLoader::open_websocket(StringView url, StringView protocols, StringView origin, String* error) {
   network::INetworkStack* stack = connected_stack();
@@ -100,6 +94,7 @@ UniquePointer<IWebSocket> HttpPageLoader::open_websocket(StringView url, StringV
     return UniquePointer<IWebSocket>();
   }
   network::HttpClient& http = socket->client();
+  http.set_router(&stacks_);
   if (has_tls_) http.set_tls(&tls_);
   http.set_session_cache(&sessions_);
   http.set_websocket_compression(true);
@@ -119,6 +114,7 @@ bool HttpPageLoader::send(network::HttpMethod method, StringView address, String
     return false;
   }
   network::HttpClient http(*stack, allocator_);
+  http.set_router(&stacks_);
   if (has_tls_) http.set_tls(&tls_);
   http.set_alt_svc_cache(&alt_svc_);
   http.set_session_cache(&sessions_);
@@ -156,6 +152,7 @@ bool HttpPageLoader::exchange(const NetRequest& request, NetResponse* response) 
     return false;
   }
   network::HttpClient http(*stack, allocator_);
+  http.set_router(&stacks_);
   if (has_tls_) http.set_tls(&tls_);
   http.set_alt_svc_cache(&alt_svc_);
   http.set_session_cache(&sessions_);

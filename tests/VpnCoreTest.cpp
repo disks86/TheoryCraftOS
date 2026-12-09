@@ -1,0 +1,510 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The parts of the VPN every protocol stands on: profile settings, address ranges, the inner-packet helpers (MSS clamping, ICMP "too
+// big", IPv4 fragments), MS-CHAPv2 against RFC 2759 and RFC 3079, the tunnel interface carrying TCP and UDP between two network stacks,
+// and NetworkStackSet's routing while a VPN is up (full and split tunnels, excluded ranges, the kill switch, DNS).
+#include <algorithm>
+#include <cstdio>
+#include "Network/Checksum.hpp"
+#include "Network/NetworkStackSet.hpp"
+#include "Network/Vpn/MsChapV2.hpp"
+#include "Network/Vpn/VpnSettings.hpp"
+#include "VpnHarness.hpp"
+
+using namespace network;
+using namespace network::vpn;
+using namespace vpntest;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                       \
+  do {                                                                    \
+    if (!(cond)) {                                                        \
+      std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                       \
+    }                                                                     \
+  } while (0)
+
+static std::string str(StringView v) { return std::string(v.data(), v.size()); }
+
+// ---------------------------------------------------------------- settings
+
+static void test_settings() {
+  TestAllocator a;
+  VpnSettings s(a);
+  CHECK(s.set("user", "alice"));
+  CHECK(s.set("ca", "-----BEGIN CERTIFICATE-----\nMIIB\\x\r\n-----END CERTIFICATE-----\n"));
+  CHECK(s.set_bool(keys::kFullTunnel, false));
+  CHECK(s.set_uint(keys::kMtu, 1380));
+  CHECK(!s.set("bad key", "x"));
+  CHECK(!s.set("", "x"));
+  CHECK(!s.set("k", StringView("a\0b", 3)));
+  CHECK(str(s.get("user")) == "alice");
+  CHECK(!s.get_bool(keys::kFullTunnel, true));
+  CHECK(s.get_uint(keys::kMtu, 0) == 1380);
+  CHECK(s.get_uint(keys::kMtu, 7, 1000) == 7);
+  CHECK(s.get_bool("absent", true));
+  String text(a);
+  CHECK(s.serialize(&text));
+  VpnSettings t(a);
+  CHECK(t.parse(text.view()));
+  CHECK(t.count() == s.count());
+  for (uint32_t i = 0; i < s.count(); ++i) CHECK(str(t.get(s.key(i))) == str(s.value(i)));
+  CHECK(s.set("user", ""));   // removes
+  CHECK(!s.has("user"));
+  // Lists
+  uint64_t cursor = 0;
+  StringView line;
+  std::vector<std::string> lines;
+  while (VpnSettings::next_line("  10.0.0.0/8\n\n 192.168.0.0/16  \r\n", &cursor, &line)) lines.push_back(str(line));
+  CHECK(lines.size() == 2 && lines[0] == "10.0.0.0/8" && lines[1] == "192.168.0.0/16");
+  // Broken text is refused, and leaves nothing half-read.
+  CHECK(!t.parse("user=a\nnoequals\n"));
+  CHECK(t.count() == 0);
+  CHECK(!t.parse("a=1\na=2\n"));
+  CHECK(!t.parse("a=bad\\q\n"));
+  CHECK(!t.parse("a=ends\\"));
+  // Truncations and bit flips of good text never crash and either parse or are refused whole.
+  std::string good(text.c_str());
+  for (size_t cut = 0; cut <= good.size(); ++cut) (void)t.parse(StringView(good.data(), cut));
+  uint32_t seed = 7;
+  for (int round = 0; round < 2000; ++round) {
+    std::string flipped = good;
+    seed = seed * 1103515245 + 12345;
+    flipped[(seed >> 8) % flipped.size()] ^= static_cast<char>(1u << ((seed >> 4) % 8));
+    if (t.parse(StringView(flipped.data(), flipped.size()))) {
+      String again(a);
+      CHECK(t.serialize(&again));
+    } else {
+      CHECK(t.count() == 0);
+    }
+  }
+}
+
+static void test_profiles() {
+  TestAllocator a;
+  VpnProfile p(a);
+  const char* why = nullptr;
+  CHECK(!valid_profile(p, &why) && why);
+  CHECK(p.name.assign("Office"));
+  CHECK(p.server.assign("vpn.example.com"));
+  CHECK(valid_profile(p, &why));
+  CHECK(str(p.host()) == "vpn.example.com");
+  CHECK(p.effective_port() == 51820);
+  p.protocol = VpnProtocol::OpenConnect;
+  CHECK(p.server.assign("vpn.example.com/engineering"));
+  CHECK(valid_profile(p, nullptr));
+  CHECK(str(p.host()) == "vpn.example.com");
+  p.protocol = VpnProtocol::Ikev2;
+  CHECK(!valid_profile(p, nullptr));   // (a path only for AnyConnect)
+  CHECK(p.server.assign("2001:db8::1"));
+  CHECK(valid_profile(p, nullptr));
+  CHECK(p.server.assign("[2001:db8::1]"));
+  CHECK(valid_profile(p, nullptr) && str(p.host()) == "2001:db8::1");
+  CHECK(p.server.assign("bad host!"));
+  CHECK(!valid_profile(p, nullptr));
+  CHECK(p.server.assign("10.1.2.3"));
+  CHECK(p.settings.set(keys::kRoutes, "10.0.0.0/8\n172.16.0.0/12"));
+  CHECK(valid_profile(p, nullptr));
+  CHECK(p.settings.set(keys::kRoutes, "10.0.0.0/33"));
+  CHECK(!valid_profile(p, nullptr));
+  CHECK(p.settings.set(keys::kRoutes, ""));
+  CHECK(p.settings.set(keys::kDns, "1.1.1.1\n2606:4700:4700::1111"));
+  CHECK(valid_profile(p, nullptr));
+  CHECK(p.settings.set(keys::kDns, "one.one"));
+  CHECK(!valid_profile(p, nullptr));
+  CHECK(p.settings.set(keys::kDns, ""));
+  CHECK(p.settings.set(keys::kMtu, "100"));
+  CHECK(!valid_profile(p, nullptr));
+  CHECK(p.settings.set(keys::kMtu, "1280"));
+  CHECK(valid_profile(p, nullptr));
+  VpnProfile q(a);
+  CHECK(q.assign(p) && str(q.name.view()) == "Office" && str(q.settings.get(keys::kMtu)) == "1280" && q.protocol == VpnProtocol::Ikev2);
+  for (uint32_t i = 0; i < kVpnProtocolCount; ++i) {
+    VpnProtocol back;
+    CHECK(parse_protocol(protocol_key(static_cast<VpnProtocol>(i)), &back) && back == static_cast<VpnProtocol>(i));
+    CHECK(protocol_name(static_cast<VpnProtocol>(i))[0] != 0);
+  }
+}
+
+static void test_prefixes() {
+  IpPrefix p;
+  CHECK(parse_prefix("10.1.2.3/8", &p) && !p.address.v6 && p.length == 8 && p.address.ipv4 == Ipv4Address::make(10, 0, 0, 0));
+  CHECK(p.contains(IpAddress(Ipv4Address::make(10, 200, 1, 1))) && !p.contains(IpAddress(Ipv4Address::make(11, 0, 0, 1))));
+  CHECK(parse_prefix("0.0.0.0/0", &p) && p.contains(IpAddress(Ipv4Address::make(8, 8, 8, 8))));
+  CHECK(parse_prefix("192.168.1.7", &p) && p.length == 32);
+  CHECK(parse_prefix("2001:db8::77/32", &p) && p.address.v6 && p.length == 32);
+  Ipv6Address inside;
+  CHECK(parse_ipv6("2001:db8:ffff::1", &inside) && p.contains(IpAddress(inside)));
+  CHECK(!p.contains(IpAddress(Ipv4Address::make(1, 2, 3, 4))));
+  CHECK(!parse_prefix("10.0.0.0/", &p) && !parse_prefix("10.0.0.0/40", &p) && !parse_prefix("::/129", &p) && !parse_prefix("host/8", &p));
+  char text[64];
+  CHECK(parse_prefix("172.16.0.0/12", &p) && format_prefix(p, ArrayView<char>(text, sizeof text)) && std::string(text) == "172.16.0.0/12");
+  CHECK(parse_prefix("fd00::/8", &p) && format_prefix(p, ArrayView<char>(text, sizeof text)) && std::string(text) == "fd00::/8");
+  uint8_t length = 0;
+  CHECK(netmask_length(Ipv4Address::make(255, 255, 255, 0), &length) && length == 24);
+  CHECK(!netmask_length(Ipv4Address::make(255, 0, 255, 0), &length));
+  CHECK(netmask_from_length(20) == Ipv4Address::make(255, 255, 240, 0));
+}
+
+// ---------------------------------------------------------------- inner packets
+
+// An IPv4 TCP SYN from 10.99.0.2:40000 to 10.99.0.1:7 with an MSS option of `mss` (and window scale before it when `odd`, to move it).
+static std::vector<uint8_t> tcp_syn(uint16_t mss, bool odd) {
+  std::vector<uint8_t> p(20 + 20 + (odd ? 8 : 4), 0);
+  p[0] = 0x45;
+  p[2] = static_cast<uint8_t>(p.size() >> 8);
+  p[3] = static_cast<uint8_t>(p.size());
+  p[6] = 0x40;
+  p[8] = 64;
+  p[9] = kProtocolTcp;
+  const uint8_t src[4] = {10, 99, 0, 2}, dst[4] = {10, 99, 0, 1};
+  memcpy(&p[12], src, 4);
+  memcpy(&p[16], dst, 4);
+  uint16_t c = checksum_finish(checksum_add(0, ConstByteView(p.data(), 20)));
+  p[10] = c >> 8;
+  p[11] = c & 0xFF;
+  uint8_t* t = &p[20];
+  t[0] = 40000 >> 8, t[1] = 40000 & 0xFF, t[3] = 7;
+  t[12] = static_cast<uint8_t>(((20 + (odd ? 8 : 4)) / 4) << 4);
+  t[13] = 0x02;
+  t[14] = 0xFF;
+  uint8_t* o = t + 20;
+  if (odd) {
+    o[0] = 1;            // NOP
+    o[1] = 2, o[2] = 4, o[3] = static_cast<uint8_t>(mss >> 8), o[4] = static_cast<uint8_t>(mss);
+    o[5] = 1, o[6] = 1, o[7] = 0;
+  } else {
+    o[0] = 2, o[1] = 4, o[2] = static_cast<uint8_t>(mss >> 8), o[3] = static_cast<uint8_t>(mss);
+  }
+  const uint32_t length = static_cast<uint32_t>(p.size() - 20);
+  uint32_t sum = pseudo_header_sum(Ipv4Address::make(10, 99, 0, 2), Ipv4Address::make(10, 99, 0, 1), kProtocolTcp, static_cast<uint16_t>(length));
+  c = checksum_finish(checksum_add(sum, ConstByteView(t, length)));
+  t[16] = c >> 8;
+  t[17] = c & 0xFF;
+  return p;
+}
+
+static bool tcp_checksum_good(const std::vector<uint8_t>& p) {
+  const uint32_t length = static_cast<uint32_t>(p.size() - 20);
+  const uint32_t sum = pseudo_header_sum(Ipv4Address::make(10, 99, 0, 2), Ipv4Address::make(10, 99, 0, 1), kProtocolTcp, static_cast<uint16_t>(length));
+  return checksum_finish(checksum_add(sum, ConstByteView(p.data() + 20, length))) == 0;
+}
+
+static void test_packets() {
+  for (bool odd : {false, true}) {
+    std::vector<uint8_t> syn = tcp_syn(1460, odd);
+    PacketInfo info;
+    CHECK(parse_packet(ConstByteView(syn.data(), syn.size()), &info) && info.protocol == kProtocolTcp && info.dont_fragment && !info.fragment);
+    CHECK(clamp_mss(ByteView(syn.data(), syn.size()), 1360));
+    const uint32_t at = odd ? 20 + 20 + 3 : 20 + 20 + 2;
+    CHECK(((syn[at] << 8) | syn[at + 1]) == 1360);
+    CHECK(tcp_checksum_good(syn));
+    CHECK(!clamp_mss(ByteView(syn.data(), syn.size()), 1400));   // (already smaller: left alone)
+  }
+  // Too big: IPv4 with DF gets "fragmentation needed" with the MTU, quoting the header and 8 bytes.
+  std::vector<uint8_t> syn = tcp_syn(1460, false);
+  uint8_t answer[1500];
+  uint32_t n = make_too_big(ConstByteView(syn.data(), syn.size()), IpAddress(Ipv4Address::make(10, 99, 0, 254)), 1400, ByteView(answer));
+  CHECK(n == 20 + 8 + 28);
+  PacketInfo info;
+  CHECK(parse_packet(ConstByteView(answer, n), &info) && info.protocol == kProtocolIcmp && info.destination == IpAddress(Ipv4Address::make(10, 99, 0, 2)));
+  CHECK(answer[20] == 3 && answer[21] == 4 && ((answer[26] << 8) | answer[27]) == 1400);
+  CHECK(checksum_finish(checksum_add(0, ConstByteView(answer + 20, n - 20))) == 0);
+  // Never an error about an error.
+  CHECK(make_too_big(ConstByteView(answer, n), IpAddress(Ipv4Address::make(10, 99, 0, 254)), 1400, ByteView(answer)) == 0);
+
+  // Fragments: a 1400-byte datagram without DF cut at 576, put back together in any order.
+  std::vector<uint8_t> big(1400, 0);
+  big[0] = 0x45;
+  big[2] = 1400 >> 8;
+  big[3] = 1400 & 0xFF;
+  big[4] = 0x12, big[5] = 0x34;
+  big[8] = 64;
+  big[9] = kProtocolUdp;
+  big[12] = 10, big[13] = 99, big[15] = 2;
+  big[16] = 10, big[17] = 99, big[19] = 1;
+  for (size_t i = 20; i < big.size(); ++i) big[i] = static_cast<uint8_t>(i * 13);
+  uint16_t c = checksum_finish(checksum_add(0, ConstByteView(big.data(), 20)));
+  big[10] = c >> 8, big[11] = c & 0xFF;
+  std::vector<std::vector<uint8_t>> pieces;
+  CHECK(fragment_ipv4(ConstByteView(big.data(), big.size()), 576, [&](ConstByteView f) {
+    pieces.emplace_back(f.data(), f.data() + f.size());
+    return true;
+  }));
+  CHECK(pieces.size() == 3);
+  for (auto& f : pieces) CHECK(f.size() <= 576);
+  for (int order = 0; order < 6; ++order) {
+    int idx[3] = {0, 1, 2};
+    for (int k = 0; k < order; ++k) std::next_permutation(idx, idx + 3);
+    Ipv4Reassembly r;
+    uint8_t out[1500];
+    uint32_t whole = 0;
+    for (int k = 0; k < 3; ++k) whole = r.add(ConstByteView(pieces[idx[k]].data(), pieces[idx[k]].size()), 0, ByteView(out));
+    CHECK(whole == 1400);
+    CHECK(whole == 1400 && memcmp(out + 20, big.data() + 20, 1380) == 0);
+    CHECK(whole == 1400 && checksum_finish(checksum_add(0, ConstByteView(out, 20))) == 0 && out[6] == 0 && out[7] == 0);
+    CHECK(r.pending() == 0);
+  }
+  // DF set: not cut.
+  big[6] = 0x40;
+  c = 0;
+  big[10] = big[11] = 0;
+  c = checksum_finish(checksum_add(0, ConstByteView(big.data(), 20)));
+  big[10] = c >> 8, big[11] = c & 0xFF;
+  CHECK(!fragment_ipv4(ConstByteView(big.data(), big.size()), 576, [](ConstByteView) { return true; }));
+  // Damaged fragments: truncations and bit flips never crash nor produce a datagram larger than allowed.
+  Ipv4Reassembly r;
+  uint8_t out[1500];
+  uint32_t seed = 99;
+  for (int round = 0; round < 5000; ++round) {
+    seed = seed * 1103515245 + 12345;
+    std::vector<uint8_t> f = pieces[(seed >> 16) % 3];
+    if (seed & 1) f.resize((seed >> 3) % f.size());
+    else f[(seed >> 5) % f.size()] ^= static_cast<uint8_t>(1u << ((seed >> 9) % 8));
+    const uint32_t got = r.add(ConstByteView(f.data(), f.size()), static_cast<uint64_t>(round), ByteView(out));
+    CHECK(got <= Ipv4Reassembly::kMaxDatagram);
+    PacketInfo pi;
+    (void)parse_packet(ConstByteView(f.data(), f.size()), &pi);
+    (void)clamp_mss(ByteView(f.data(), f.size()), 1200);
+  }
+}
+
+// ---------------------------------------------------------------- MS-CHAPv2 (RFC 2759 section 9.2, RFC 3079 section 3.5.3)
+
+static std::vector<uint8_t> hex(const char* h) {
+  std::vector<uint8_t> v;
+  for (; h[0] && h[1]; h += 2) {
+    while (*h == ' ') ++h;
+    if (!h[0] || !h[1]) break;
+    v.push_back(static_cast<uint8_t>(std::stoi(std::string(h, 2), nullptr, 16)));
+  }
+  return v;
+}
+
+static void test_mschapv2() {
+  using namespace network::vpn::mschapv2;
+  const auto auth_c = hex("5B5D7C7D7B3F2F3E3C2C602132262628"), peer_c = hex("21402324255E262A28295F2B3A337C7E");
+  uint8_t authenticator[16], peer[16];
+  memcpy(authenticator, auth_c.data(), 16);
+  memcpy(peer, peer_c.data(), 16);
+  uint8_t challenge[8];
+  challenge_hash(peer, authenticator, "User", challenge);
+  CHECK(std::vector<uint8_t>(challenge, challenge + 8) == hex("D02E4386BCE91226"));
+  uint8_t hash[16], hash_hash[16];
+  CHECK(nt_password_hash("clientPass", hash));
+  CHECK(std::vector<uint8_t>(hash, hash + 16) == hex("44EBBA8D5312B8D611474411F56989AE"));
+  hash_nt_password_hash(hash, hash_hash);
+  CHECK(std::vector<uint8_t>(hash_hash, hash_hash + 16) == hex("41C00C584BD2D91C4017A2A12FA59F3F"));
+  uint8_t response[24];
+  CHECK(generate_nt_response(authenticator, peer, "User", "clientPass", response));
+  CHECK(std::vector<uint8_t>(response, response + 24) == hex("82309ECD8D708B5EA08FAA3981CD83544233114A3D85D6DF"));
+  // A Windows domain in front of the name does not change the response.
+  uint8_t with_domain[24];
+  CHECK(generate_nt_response(authenticator, peer, "OFFICE\\User", "clientPass", with_domain) && memcmp(with_domain, response, 24) == 0);
+  char text[kAuthenticatorResponseChars];
+  CHECK(generate_authenticator_response("clientPass", response, peer, authenticator, "User", text));
+  CHECK(std::string(text, sizeof text) == "S=407A5589115FD0D6209F510FE9C04566932CDA56");
+  CHECK(check_authenticator_response("clientPass", response, peer, authenticator, "User", "S=407a5589115fd0d6209f510fe9c04566932cda56"));
+  CHECK(!check_authenticator_response("clientPass", response, peer, authenticator, "User", "S=407A5589115FD0D6209F510FE9C04566932CDA57"));
+  CHECK(!check_authenticator_response("wrongPass", response, peer, authenticator, "User", "S=407A5589115FD0D6209F510FE9C04566932CDA56"));
+  CHECK(!check_authenticator_response("clientPass", response, peer, authenticator, "User", "S=407A"));
+  // RFC 3079 3.5.3: the master key and the 128-bit send key, which the RFC works out for the server (magic 3).
+  uint8_t master[16];
+  master_key(hash_hash, response, master);
+  CHECK(std::vector<uint8_t>(master, master + 16) == hex("FDECE3717A8C838CB388E527AE3CDD31"));
+  uint8_t server_send[16], client_receive[16], client_send[16], server_receive[16];
+  CHECK(asymmetric_start_key(master, ByteView(server_send, 16), true, true));
+  CHECK(std::vector<uint8_t>(server_send, server_send + 16) == hex("8B7CDC149B993A1BA118CB153F56DCCB"));
+  CHECK(asymmetric_start_key(master, ByteView(client_receive, 16), false, false) && memcmp(server_send, client_receive, 16) == 0);
+  CHECK(asymmetric_start_key(master, ByteView(client_send, 16), true, false));
+  CHECK(std::vector<uint8_t>(client_send, client_send + 16) == hex("D5F0E9521E3EA9589645E86051C82226"));
+  CHECK(asymmetric_start_key(master, ByteView(server_receive, 16), false, true) && memcmp(client_send, server_receive, 16) == 0);
+  // EAP-MSCHAPv2's MSK (as hostapd and Windows derive it): the peer's send key, its receive key, then 32 zero bytes.
+  uint8_t msk[64];
+  CHECK(eap_msk("clientPass", response, msk));
+  CHECK(memcmp(msk, client_send, 16) == 0 && memcmp(msk + 16, client_receive, 16) == 0);
+  for (int i = 32; i < 64; ++i) CHECK(msk[i] == 0);
+  // Not UTF-8: refused.
+  CHECK(!nt_password_hash(StringView("\xC3\x28", 2), hash));
+  CHECK(nt_password_hash("p\xC3\xA4ss\xF0\x9F\x94\x91", hash));   // (two-byte and four-byte characters)
+}
+
+// ---------------------------------------------------------------- the tunnel interface between two stacks
+
+// A tunnel that is a wire: what the client sends comes out at the far end at once, and back.
+struct WireTunnel final : IVpnTunnel {
+  VpnBed* bed;
+  TunnelAddresses given;
+  TunnelState state_ = TunnelState::Idle;
+  uint64_t sent = 0;
+  explicit WireTunnel(VpnBed* b) : bed(b) {
+    given.ipv4 = Ipv4Address::make(10, 99, 0, 2);
+    given.ipv4_prefix = 24;
+    given.ipv6 = Ipv6Address::make(0xFD99, 0, 0, 0, 0, 0, 0, 2);
+    given.ipv6_prefix = 64;
+    given.mtu = 1400;
+  }
+  bool start() override {
+    state_ = TunnelState::Up;
+    return true;
+  }
+  void poll() override {}
+  bool send_packet(ConstByteView p) override {
+    ++sent;
+    bed->tunnel_b.deliver(p);
+    return true;
+  }
+  void stop() override { state_ = TunnelState::Closed; }
+  TunnelState state() const override { return state_; }
+  TunnelError error() const override { return TunnelError::None; }
+  StringView error_text() const override { return StringView(); }
+  const TunnelAddresses& addresses() const override { return given; }
+  TunnelStatistics statistics() const override { return TunnelStatistics{}; }
+};
+
+static void test_tunnel_interface() {
+  VpnBed bed;
+  WireTunnel wire(&bed);
+  bed.client = &wire;
+  bed.server_send = [&](ConstByteView p) {
+    bed.tunnel_a.deliver(p);
+    return true;
+  };
+  CHECK(wire.start());
+  bed.bring_up(wire.addresses());
+  CHECK(bed.echo(60000));                 // IPv4 TCP both ways
+  CHECK(bed.echo(30000, true));           // IPv6
+  const TunnelInterface::Counters ca = bed.tunnel_a.counters(), cb = bed.tunnel_b.counters();
+  CHECK(ca.arp_replies >= 1 && cb.arp_replies >= 1);
+  CHECK(ca.neighbor_advertisements >= 1);
+  CHECK(ca.mss_clamped >= 2);             // the SYNs of both connections (and the SYN-ACKs coming back)
+  CHECK(bed.udp_round_trip(1300));
+  // A UDP datagram larger than the tunnel takes (the stack sets DF): answered with "fragmentation needed", not carried.
+  const uint64_t before = bed.tunnel_a.counters().too_big_sent;
+  CHECK(!bed.udp_round_trip(1450, 2000));
+  CHECK(bed.tunnel_a.counters().too_big_sent == before + 1);
+  // Down: nothing more is taken.
+  bed.tunnel_a.set_down();
+  CHECK(!bed.tunnel_a.transmit(ConstByteView(reinterpret_cast<const uint8_t*>("0123456789abcdef"), 16)));
+}
+
+// ---------------------------------------------------------------- routing
+
+static void test_routing() {
+  TestAllocator a;
+  FakeClock clock;
+  Wire wire;
+  wire.clock = &clock;
+  FakeNic eth{&wire, 0, 1}, other{&wire, 1, 2};
+  eth.peer = &other;
+  other.peer = &eth;
+  TunnelInterface tunnel(a);
+  CHECK(tunnel.initialize());
+  NetworkStackSet set(clock, a);
+  CHECK(set.add(eth));
+  CHECK(set.add(tunnel, NetworkStackSet::StackKind::Tunnel));
+  CHECK(set.count() == 2 && set.kind(1) == NetworkStackSet::StackKind::Tunnel && set.index_of(set.at(1)) == 1);
+  IpConfiguration lan;
+  lan.address = Ipv4Address::make(192, 168, 1, 10);
+  lan.netmask = Ipv4Address::make(255, 255, 255, 0);
+  lan.gateway = Ipv4Address::make(192, 168, 1, 1);
+  lan.dns = Ipv4Address::make(192, 168, 1, 1);
+  set.at(0)->configure(lan);
+  NetworkStack* phys = set.at(0);
+  NetworkStack* vpn = set.at(1);
+  const IpAddress internet(Ipv4Address::make(93, 184, 216, 34)), printer(Ipv4Address::make(192, 168, 1, 50)), server(Ipv4Address::make(203, 0, 113, 5)),
+      corp(Ipv4Address::make(10, 20, 30, 40));
+  // No VPN: everything by the physical interface; the tunnel's stack (no address) is never chosen.
+  CHECK(set.route(internet) == phys && set.route(printer) == phys && set.default_stack() == phys && set.dns_stack("example.com") == phys);
+  // The tunnel comes up with 10.99.0.2.
+  TunnelAddresses t;
+  t.ipv4 = Ipv4Address::make(10, 99, 0, 2);
+  t.ipv4_prefix = 24;
+  t.add_dns(IpAddress(Ipv4Address::make(10, 99, 0, 1)));
+  tunnel.set_up(t);
+  VpnBed::configure(*vpn, t);
+  // Full tunnel, LAN allowed, the server excluded.
+  TunnelRouting full;
+  full.stack = 1;
+  full.all_traffic = true;
+  full.allow_lan = true;
+  IpPrefix server_host{server, 32};
+  full.add_excluded(server_host);
+  set.set_tunnel_routing(full);
+  CHECK(set.route(internet) == vpn);
+  CHECK(set.route(printer) == phys);
+  CHECK(set.route(server) == phys);
+  CHECK(set.route_physical(internet) == phys);
+  CHECK(set.default_stack() == vpn && set.dns_stack("anything.example") == vpn);
+  CHECK(set.route(IpAddress(Ipv4Address::make(127, 0, 0, 1))) != nullptr);
+  // IPv6 the tunnel does not carry: not leaked around a full tunnel.
+  Ipv6Address v6;
+  CHECK(parse_ipv6("2606:4700::1111", &v6));
+  CHECK(set.route(IpAddress(v6)) == nullptr);
+  // LAN not allowed: the printer goes through the tunnel too.
+  full.allow_lan = false;
+  set.set_tunnel_routing(full);
+  CHECK(set.route(printer) == vpn && set.route(server) == phys);
+  // Split tunnel: only 10.0.0.0/8, names under corp.example by the tunnel's DNS.
+  TunnelRouting split;
+  split.stack = 1;
+  IpPrefix ten;
+  CHECK(parse_prefix("10.0.0.0/8", &ten));
+  split.add_included(ten);
+  split.add_excluded(server_host);
+  CHECK(split.add_domain("corp.example"));
+  set.set_tunnel_routing(split);
+  CHECK(set.route(corp) == vpn && set.route(internet) == phys && set.route(printer) == phys);
+  CHECK(set.default_stack() == phys);
+  CHECK(set.dns_stack("intranet.corp.example") == vpn && set.dns_stack("corp.example.") == vpn && set.dns_stack("notcorp.example") == phys &&
+        set.dns_stack("example.com") == phys);
+  CHECK(split.covers_name("A.Corp.Example") && !split.covers_name("xcorp.example"));
+  // The kill switch with the tunnel down: nothing goes out but the server (to reconnect) and, with allow_lan, the LAN.
+  TunnelRouting blocked;
+  blocked.stack = -1;
+  blocked.block_outside = true;
+  blocked.allow_lan = true;
+  blocked.add_excluded(server_host);
+  set.set_tunnel_routing(blocked);
+  CHECK(set.route(internet) == nullptr && set.route(corp) == nullptr);
+  CHECK(set.route(server) == phys && set.route(printer) == phys);
+  CHECK(set.default_stack() == nullptr && set.dns_stack("example.com") == nullptr);
+  Ipv4Address resolved;
+  CHECK(!set.resolve("example.com", 10, &resolved));
+  // Cleared: as before.
+  set.set_tunnel_routing(TunnelRouting{});
+  CHECK(set.route(internet) == phys && set.default_stack() == phys);
+  set.clear();
+}
+
+int main() {
+  test_settings();
+  test_profiles();
+  test_prefixes();
+  test_packets();
+  test_mschapv2();
+  test_tunnel_interface();
+  test_routing();
+  if (g_failures) {
+    std::fprintf(stderr, "VpnCoreTest: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("VpnCoreTest: all passed\n");
+  return 0;
+}

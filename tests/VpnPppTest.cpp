@@ -1,0 +1,678 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// PPP and the VPNs that carry it: RC4 against RFC 6229 and the classic vectors, MPPE against RFC 3079 and a server-side implementation of
+// the tests' own (loss, late and repeated frames, stateful resynchronisation), the PPP engine against the test PPP server (every sign-in
+// method, IPCP/IPV6CP with a router advertisement, CCP/MPPE, and what goes wrong: wrong passwords, expired passwords, a server that cannot
+// prove itself, MPPE refused, a server that stops answering), parser fuzzing, then PPTP, SSTP and L2TP end to end through VpnBed with
+// test servers of their own (VpnPptpServer.hpp, VpnTlsServer.hpp with VpnSstpServer.hpp, VpnL2tpServer.hpp), with real TCP and UDP through the tunnel both ways.
+#include <algorithm>
+#include <cstdio>
+#include <deque>
+#include "Crypto/Rc4.hpp"
+#include "Network/Vpn/L2tp/L2tp.hpp"
+#include "Network/Vpn/MsChapV2.hpp"
+#include "Network/Vpn/Ppp/Mppe.hpp"
+#include "Network/Vpn/Ppp/PppEngine.hpp"
+#include "VpnHarness.hpp"
+#include "VpnPppPeer.hpp"
+
+using namespace network;
+using namespace network::vpn;
+using namespace vpntest;
+
+static int g_failures = 0;
+#define CHECK(cond)                                                       \
+  do {                                                                    \
+    if (!(cond)) {                                                        \
+      std::fprintf(stderr, "FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      ++g_failures;                                                       \
+    }                                                                     \
+  } while (0)
+
+static std::string str(StringView v) { return std::string(v.data(), v.size()); }
+
+static std::vector<uint8_t> hex(const char* h) {
+  std::vector<uint8_t> out;
+  auto v = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+  for (; h[0] && h[1]; h += 2) {
+    while (*h == ' ') ++h;
+    out.push_back(static_cast<uint8_t>(v(h[0]) * 16 + v(h[1])));
+  }
+  return out;
+}
+
+static bool has_line(const LogSink& logs, const char* needle) {
+  for (auto& l : logs.lines)
+    if (l.find(needle) != std::string::npos) return true;
+  return false;
+}
+
+// ---------------------------------------------------------------- RC4
+
+static void test_rc4() {
+  auto run = [](const std::string& key, const std::string& text) {
+    crypto::Rc4 r;
+    CHECK(r.set_key(ConstByteView(reinterpret_cast<const uint8_t*>(key.data()), key.size())));
+    std::vector<uint8_t> b(text.begin(), text.end());
+    r.apply(ByteView(b.data(), b.size()));
+    return b;
+  };
+  CHECK(run("Key", "Plaintext") == hex("BBF316E8D940AF0AD3"));
+  CHECK(run("Wiki", "pedia") == hex("1021BF0420"));
+  CHECK(run("Secret", "Attack at dawn") == hex("45A01F645FC35B383552544B9BF5"));
+  // RFC 6229: key 0x0102030405, key stream at offsets 0, 16, 240 and 4096.
+  crypto::Rc4 r;
+  const auto key = hex("0102030405");
+  CHECK(r.set_key(ConstByteView(key.data(), key.size())));
+  uint8_t s[32] = {};
+  r.apply(ByteView(s));
+  CHECK(std::vector<uint8_t>(s, s + 16) == hex("b2396305f03dc027ccc3524a0a1118a8"));
+  CHECK(std::vector<uint8_t>(s + 16, s + 32) == hex("6982944f18fc82d589c403a47a0d0919"));
+  r.skip(240 - 32);
+  uint8_t t[16] = {};
+  r.apply(ByteView(t));
+  CHECK(std::vector<uint8_t>(t, t + 16) == hex("28cb1132c96ce286421dcaadb8b69eae"));
+  // RFC 6229: a 128-bit key.
+  const auto key128 = hex("0102030405060708090a0b0c0d0e0f10");
+  CHECK(r.set_key(ConstByteView(key128.data(), key128.size())));
+  uint8_t u[16] = {};
+  r.apply(ByteView(u));
+  CHECK(std::vector<uint8_t>(u, u + 16) == hex("9ac7cc9a609d1ef7b2932899cde41b97"));
+  // Keys of no length or too long are refused; in and out of different lengths too.
+  CHECK(!r.set_key(ConstByteView()));
+  uint8_t big[257] = {};
+  CHECK(!r.set_key(ConstByteView(big)));
+  CHECK(!r.keyed());
+  uint8_t a[4] = {}, b[5] = {};
+  CHECK(!r.apply(ConstByteView(a), ByteView(b)));
+}
+
+// ---------------------------------------------------------------- MPPE
+
+static void test_mppe() {
+  using namespace network::vpn::ppp;
+  // RFC 3079 3.5.3: the 128-bit start key 8B7C... gives the session key 405CB224...: a stateful direction's first frame (no key change)
+  // is encrypted with RC4 under that key.
+  const auto start = hex("8B7CDC149B993A1BA118CB153F56DCCB");
+  MppeDirection d;
+  CHECK(d.start(ConstByteView(start.data(), 16), kMppe128, true));
+  uint8_t payload[20] = {};
+  uint8_t out[64];
+  const uint32_t n = d.encrypt(0x0021, ConstByteView(payload), ByteView(out));
+  CHECK(n == 24);
+  CHECK(out[0] == 0x10 && out[1] == 0x00);   // encrypted, not flushed, count 0
+  crypto::Rc4 reference;
+  const auto session = hex("405CB2247A7956E6E211007AE27B22D4");
+  CHECK(reference.set_key(ConstByteView(session.data(), 16)));
+  uint8_t expect[22] = {0x00, 0x21};
+  reference.apply(ByteView(expect));
+  CHECK(std::vector<uint8_t>(out + 2, out + 24) == std::vector<uint8_t>(expect, expect + 22));
+  CHECK(!d.start(ConstByteView(start.data(), 8), kMppe128, false));   // the wrong length for the key size
+
+  // Client sender to the test's receiver and back, stateless, with lost and late frames.
+  for (int bits : {40, 56, 128}) {
+    const uint32_t bit = bits == 128 ? kMppe128 : bits == 56 ? kMppe56 : kMppe40;
+    const size_t len = bits == 128 ? 16 : 8;
+    MppeDirection client_tx, client_rx;
+    TestMppe server_rx, server_tx;
+    CHECK(client_tx.start(ConstByteView(start.data(), len), bit, false));
+    server_rx.start(start.data(), bits, false);
+    CHECK(client_rx.start(ConstByteView(start.data(), len), bit, false));
+    server_tx.start(start.data(), bits, false);
+    for (int i = 0; i < 300; ++i) {
+      uint8_t p[40];
+      for (int k = 0; k < 40; ++k) p[k] = static_cast<uint8_t>(i + k);
+      const uint32_t m = client_tx.encrypt(0x0021, ConstByteView(p), ByteView(out));
+      if (i % 7 == 3) continue;   // lost
+      uint16_t proto = 0;
+      std::vector<uint8_t> plain;
+      bool lost = false;
+      CHECK(server_rx.decrypt(out, m, &proto, &plain, &lost));
+      CHECK(proto == 0x21 && plain == std::vector<uint8_t>(p, p + 40));
+      auto back = server_tx.encrypt(0x0057, p, 40);
+      if (i % 11 == 5) continue;
+      uint8_t got[64];
+      uint32_t gl = 0;
+      CHECK(client_rx.decrypt(ConstByteView(back.data(), back.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Ok);
+      CHECK(proto == 0x57 && gl == 40 && memcmp(got, p, 40) == 0);
+      if (i == 100) {   // a repeat of the last frame and an older one are dropped (their keys are gone)
+        CHECK(client_rx.decrypt(ConstByteView(back.data(), back.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Dropped);
+      }
+    }
+    CHECK(client_tx.rekeys() == 300);
+  }
+
+  // Stateful: a lost frame puts the receiver in discard until a flushed frame (the sender's answer to Reset-Request).
+  {
+    MppeDirection rx;
+    TestMppe tx;
+    CHECK(rx.start(ConstByteView(start.data(), 16), kMppe128, true));
+    tx.start(start.data(), 128, true);
+    int ok = 0, lost = 0, resets = 0;
+    for (int i = 0; i < 700; ++i) {
+      uint8_t p[30];
+      for (int k = 0; k < 30; ++k) p[k] = static_cast<uint8_t>(i * 3 + k);
+      auto c = tx.encrypt(0x0021, p, 30);
+      if (i == 40 || i == 300 || i == 301 || i == 555) continue;   // lost (300: across a "flag" frame at 255+256)
+      uint16_t proto = 0;
+      uint8_t got[64];
+      uint32_t gl = 0;
+      const auto r = rx.decrypt(ConstByteView(c.data(), c.size()), &proto, ByteView(got), &gl);
+      if (r == MppeDirection::Result::Ok) {
+        ++ok;
+        CHECK(gl == 30 && memcmp(got, p, 30) == 0);
+      } else if (r == MppeDirection::Result::Lost) {
+        ++lost;
+        if (!tx.flush) ++resets;
+        tx.flush = true;   // the receiver's CCP Reset-Request reached the sender
+      }
+    }
+    CHECK(resets == 3);
+    CHECK(ok > 680);
+    CHECK(!rx.discarding());
+  }
+
+  // Malformed and tampered frames.
+  {
+    MppeDirection rx;
+    TestMppe tx;
+    CHECK(rx.start(ConstByteView(start.data(), 16), kMppe128, false));
+    tx.start(start.data(), 128, false);
+    uint8_t got[64];
+    uint32_t gl = 0;
+    uint16_t proto = 0;
+    auto c = tx.encrypt(0x0021, reinterpret_cast<const uint8_t*>("hello world"), 11);
+    auto bad = c;
+    bad[0] &= ~0x10;   // not encrypted
+    CHECK(rx.decrypt(ConstByteView(bad.data(), bad.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Dropped);
+    bad = c;
+    bad[0] &= ~0x80;   // stateless without the flushed bit
+    CHECK(rx.decrypt(ConstByteView(bad.data(), bad.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Dropped);
+    for (size_t cut = 0; cut < 3; ++cut) CHECK(rx.decrypt(ConstByteView(c.data(), cut), &proto, ByteView(got), &gl) == MppeDirection::Result::Dropped);
+    CHECK(rx.decrypt(ConstByteView(c.data(), c.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Ok);
+    CHECK(gl == 11 && memcmp(got, "hello world", 11) == 0);
+    // Too small an output buffer.
+    auto c2 = tx.encrypt(0x0021, reinterpret_cast<const uint8_t*>("0123456789"), 10);
+    CHECK(rx.decrypt(ConstByteView(c2.data(), c2.size()), &proto, ByteView(got, 4), &gl) == MppeDirection::Result::Dropped);
+    // A flood of junk takes the link down in the end (rather than decrypting garbage for ever).
+    MppeDirection::Result last = MppeDirection::Result::Ok;
+    for (int i = 0; i < 40; ++i) {
+      uint8_t junk[8] = {0x00, 0x05, 1, 2, 3, 4, 5, 6};
+      last = rx.decrypt(ConstByteView(junk), &proto, ByteView(got), &gl);
+    }
+    CHECK(last == MppeDirection::Result::Fatal);
+  }
+}
+
+// ---------------------------------------------------------------- the PPP engine over a memory link
+
+struct MemoryLink final : ppp::IPppLink {
+  std::deque<std::vector<uint8_t>> to_server, to_client;
+  bool down = false;
+  bool send_frame(ConstByteView f) override {
+    if (!down) to_server.emplace_back(f.data(), f.data() + f.size());
+    return true;
+  }
+};
+
+struct CollectSink final : ITunnelSink {
+  std::vector<std::vector<uint8_t>> packets;
+  LogSink* logs = nullptr;
+  void deliver(ConstByteView p) override { packets.emplace_back(p.data(), p.data() + p.size()); }
+  void log(StringView line) override { logs->log(line); }
+};
+
+struct PppRig {
+  TestAllocator alloc;
+  TestRandom random{7};
+  TestSecrets secrets;
+  LogSink logs;
+  CollectSink sink;
+  MemoryLink link;
+  PppPeer peer;
+  ppp::PppConfig config;
+  UniquePointer<ppp::PppEngine> engine;
+  uint64_t now = 1000;
+  std::vector<std::vector<uint8_t>> server_got;
+  bool server_silent = false;   // the server's frames are lost
+
+  PppRig() {
+    sink.logs = &logs;
+    secrets.secrets["password"] = "correct horse";
+    peer.send = [this](const std::vector<uint8_t>& f) {
+      if (!server_silent) link.to_client.push_back(f);
+    };
+    peer.deliver = [this](const uint8_t* p, size_t n) { server_got.emplace_back(p, p + n); };
+  }
+  void begin(const char* user = "alice") {
+    engine = UniquePointer<ppp::PppEngine>::make(alloc, alloc, config, link, sink, secrets, random);
+    CHECK(engine->start(user, now));
+    peer.start(now);
+  }
+  void step() {
+    now += 1;
+    while (!link.to_server.empty()) {
+      auto f = link.to_server.front();
+      link.to_server.pop_front();
+      peer.input(f.data(), f.size());
+    }
+    while (!link.to_client.empty()) {
+      auto f = link.to_client.front();
+      link.to_client.pop_front();
+      engine->input(ConstByteView(f.data(), f.size()), now);
+    }
+    engine->poll(now);
+    peer.poll(now);
+  }
+  bool run_until(const std::function<bool()>& done, int max_ms = 60000) {
+    for (int i = 0; i < max_ms; ++i) {
+      if (done()) return true;
+      step();
+    }
+    return done();
+  }
+  bool up() { return run_until([&] { return engine->running() || engine->finished(); }) && engine->running(); }
+  // An IPv4 UDP packet from 10.99.0.2 to 10.99.0.1.
+  static std::vector<uint8_t> ipv4_packet(size_t payload, uint8_t fill) {
+    std::vector<uint8_t> p(28 + payload, fill);
+    p[0] = 0x45;
+    p[1] = 0;
+    p[2] = static_cast<uint8_t>(p.size() >> 8);
+    p[3] = static_cast<uint8_t>(p.size());
+    p[8] = 64;
+    p[9] = 17;
+    p[10] = p[11] = 0;
+    const uint8_t s[4] = {10, 99, 0, 2}, d[4] = {10, 99, 0, 1};
+    memcpy(&p[12], s, 4);
+    memcpy(&p[16], d, 4);
+    return p;
+  }
+  // Packets both ways.
+  bool exchange(int count) {
+    for (int i = 0; i < count; ++i) {
+      auto p = ipv4_packet(100 + i, static_cast<uint8_t>(i));
+      if (!engine->send_ip(ConstByteView(p.data(), p.size()), now)) return false;
+      peer.send_ip(p.data(), p.size());
+      step();
+      step();
+    }
+    return server_got.size() >= static_cast<size_t>(count) && sink.packets.size() >= static_cast<size_t>(count);
+  }
+};
+
+static void test_ppp_engine() {
+  using ppp::PppEngine;
+  // MS-CHAPv2 with stateless MPPE-128, IPv4 and IPv6 (with the router advertisement), packets both ways.
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.begin();
+    CHECK(r.up());
+    const TunnelAddresses& a = r.engine->addresses();
+    CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 2) && a.ipv4_peer == Ipv4Address::make(10, 99, 0, 1));
+    CHECK(a.dns_count >= 2 && a.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 53)) && a.dns[1] == IpAddress(Ipv4Address::make(10, 99, 0, 54)));
+    CHECK(a.ipv6.bytes[0] == 0xFD && a.ipv6.bytes[1] == 0x99 && a.ipv6_prefix == 64);
+    CHECK(memcmp(a.ipv6.bytes + 8, r.peer.client_iid, 8) == 0);
+    bool v6dns = false;
+    for (uint32_t i = 0; i < a.dns_count; ++i) v6dns |= a.dns[i].v6 && a.dns[i].ipv6.bytes[15] == 0x53;
+    CHECK(v6dns);
+    CHECK(str(a.domain_view()) == "corp.example");
+    CHECK(a.mtu == 1500 - 4 - 4 || a.mtu == 1492);
+    CHECK(str(r.engine->description()) == "MS-CHAPv2, MPPE-128 stateless");
+    CHECK(r.exchange(30));
+    CHECK(r.server_got[5] == PppRig::ipv4_packet(105, 5));
+    // The HLAK: the client's MasterSendKey | MasterReceiveKey.
+    uint8_t hlak[32];
+    r.engine->higher_layer_key(hlak);
+    uint8_t send[16], recv[16];
+    MsChapServerMath::start_key(r.peer.ms_master, true, false, send, 16);
+    MsChapServerMath::start_key(r.peer.ms_master, false, false, recv, 16);
+    CHECK(memcmp(hlak, send, 16) == 0 && memcmp(hlak + 16, recv, 16) == 0);
+    // Too large, or not IP: refused.
+    auto big = PppRig::ipv4_packet(a.mtu, 1);
+    CHECK(!r.engine->send_ip(ConstByteView(big.data(), big.size()), r.now));
+    // A clean close: Terminate-Request, the server acknowledges.
+    r.engine->close(r.now);
+    CHECK(r.run_until([&] { return r.engine->finished(); }));
+    CHECK(r.engine->phase() == PppEngine::Phase::Closed);
+    CHECK(r.peer.terminated);
+    TunnelStatistics s;
+    r.engine->statistics(&s);
+    CHECK(s.packets_sent == 30 && s.packets_received >= 30 && s.rekeys > 60);
+  }
+  // Stateful MPPE with frames lost on the way to the client: Reset-Request, flushed frames, and it carries on.
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.config.mppe_stateful = true;
+    r.peer.mppe = PppPeer::Mppe::Stateful;
+    r.peer.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(str(r.engine->description()) == "MS-CHAPv2, MPPE-128 stateless" ? false : true);
+    int delivered_before = 0;
+    for (int i = 0; i < 400; ++i) {
+      auto p = PppRig::ipv4_packet(60, static_cast<uint8_t>(i));
+      r.peer.send_ip(p.data(), p.size());
+      if (i % 97 == 50) r.link.to_client.pop_back();   // lost
+      r.step();
+      r.step();
+      if (i == 399) delivered_before = static_cast<int>(r.sink.packets.size());
+    }
+    CHECK(r.peer.reset_requests >= 3);
+    CHECK(delivered_before > 380);
+  }
+  // Stateful refused by the profile: the server offers nothing else.
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateful;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Unsupported);
+  }
+  // Every sign-in method.
+  struct Case {
+    PppPeer::Auth auth;
+    uint32_t allowed;
+    const char* name;
+  } cases[] = {
+      {PppPeer::Auth::Pap, ppp::kAuthPap, "PAP"},
+      {PppPeer::Auth::Chap, ppp::kAuthChap, "CHAP-MD5"},
+      {PppPeer::Auth::MsChapV2, ppp::kAuthMsChapV2, "MS-CHAPv2"},
+      {PppPeer::Auth::EapMsChapV2, ppp::kAuthEap | ppp::kAuthMsChapV2, "EAP-MSCHAPv2"},
+      {PppPeer::Auth::EapMd5, ppp::kAuthEap | ppp::kAuthChap, "EAP-MD5"},
+      {PppPeer::Auth::None, ppp::kAuthPap, "no sign-in"},
+  };
+  for (const Case& c : cases) {
+    for (bool wrong : {false, true}) {
+      PppRig r;
+      r.config.auth = c.allowed;
+      r.peer.auth = c.auth;
+      r.peer.ipv6 = false;
+      if (wrong) r.secrets.secrets["password"] = "battery staple";
+      r.begin();
+      const bool up = r.up();
+      if (!wrong || c.auth == PppPeer::Auth::None) {
+        CHECK(up);
+        CHECK(str(r.engine->description()) == c.name);
+        CHECK(r.exchange(3));
+      } else {
+        CHECK(!up);
+        CHECK(r.engine->error() == TunnelError::Authentication);
+        if (r.engine->error() != TunnelError::Authentication) std::fprintf(stderr, "  (%s: %s)\n", c.name, str(r.engine->error_text()).c_str());
+      }
+    }
+  }
+  // EAP-MSCHAPv2 with MPPE: the keys come from the inner MS-CHAPv2.
+  {
+    PppRig r;
+    r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.auth = PppPeer::Auth::EapMsChapV2;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.exchange(5));
+  }
+  // The server wants a method the profile does not allow.
+  {
+    PppRig r;
+    r.config.auth = ppp::kAuthMsChapV2;
+    r.peer.auth = PppPeer::Auth::Pap;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Unsupported);
+    CHECK(str(r.engine->error_text()).find("PAP") != std::string::npos);
+  }
+  // MS-CHAPv2: an expired password, the server failing to prove itself, a retry with a password asked again.
+  {
+    PppRig r;
+    r.peer.ms_error = 648;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Authentication);
+    CHECK(str(r.engine->error_text()).find("expired") != std::string::npos);
+  }
+  {
+    PppRig r;
+    r.peer.bad_authenticator_response = true;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::ServerIdentity);
+  }
+  {
+    PppRig r;
+    r.peer.auth = PppPeer::Auth::EapMsChapV2;
+    r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    r.peer.bad_authenticator_response = true;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::ServerIdentity);
+  }
+  {
+    PppRig r;
+    r.peer.allow_retry = true;
+    r.secrets.secrets["password"] = "wrong";
+    r.secrets.answers["VPN password"] = "correct horse";
+    r.begin();
+    CHECK(r.up());
+    CHECK(std::find(r.peer.events.begin(), r.peer.events.end(), "retry-offered") != r.peer.events.end());
+  }
+  {   // the retry is offered, the user cancels: still an authentication failure
+    PppRig r;
+    r.peer.allow_retry = true;
+    r.secrets.secrets["password"] = "wrong";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Authentication);
+  }
+  {   // no password at all
+    PppRig r;
+    r.secrets.secrets.clear();
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Cancelled);
+  }
+  // MPPE required, the server rejects CCP; MPPE required, the server signs in with PAP (no keys).
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.protocol_reject_ccp = true;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Unsupported);
+  }
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.config.auth = ppp::kAuthMsChapV2 | ppp::kAuthPap;
+    r.peer.auth = PppPeer::Auth::Pap;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Unsupported);
+  }
+  // MPPE allowed: used when the server asks; refused: CCP gets a Protocol-Reject and the link comes up unencrypted only if the server lets it.
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Allow;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.run_until([&] { return r.peer.ccp.open; }, 5000));
+    CHECK(r.exchange(5));
+  }
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Refuse;
+    r.peer.mppe = PppPeer::Mppe::Off;
+    r.peer.compress = false;
+    r.config.header_compression = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.exchange(5));
+  }
+  // IPv6 off in the profile: IPV6CP is protocol-rejected; IPv6 refused by the server: up on IPv4 alone.
+  {
+    PppRig r;
+    r.config.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.engine->addresses().ipv6.is_unspecified());
+  }
+  {
+    PppRig r;
+    r.peer.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.engine->addresses().ipv6.is_unspecified());
+  }
+  // IPV6CP up but no router advertisement: up after the wait, link-local only (no IPv6 address reported).
+  {
+    PppRig r;
+    r.peer.send_ra = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.engine->addresses().ipv6.is_unspecified());
+    CHECK(r.engine->addresses().ipv4 == Ipv4Address::make(10, 99, 0, 2));
+  }
+  // The server stops answering: LCP echo requests time out.
+  {
+    PppRig r;
+    r.config.echo_interval_ms = 1000;
+    r.config.echo_failures = 3;
+    r.begin();
+    CHECK(r.up());
+    r.peer.answer_echo = false;
+    CHECK(r.run_until([&] { return r.engine->finished(); }, 10000));
+    CHECK(r.engine->error() == TunnelError::Timeout);
+    CHECK(r.peer.echo_requests >= 3);
+  }
+  // The server says nothing at all: LCP gives up (Max-Configure).
+  {
+    PppRig r;
+    r.server_silent = true;
+    r.begin();
+    CHECK(r.run_until([&] { return r.engine->finished(); }, 60000));
+    CHECK(r.engine->error() == TunnelError::Timeout);
+  }
+  // The server ends the link: closed in good order.
+  {
+    PppRig r;
+    r.begin();
+    CHECK(r.up());
+    r.peer.terminate();
+    CHECK(r.run_until([&] { return r.engine->finished(); }, 10000));
+    CHECK(r.engine->phase() == PppEngine::Phase::Closed);
+  }
+  // Bad settings.
+  {
+    TestAllocator a;
+    VpnSettings s(a);
+    ppp::PppConfig c;
+    const char* why = nullptr;
+    CHECK(s.set(ppp::keys::kAuth, "pap,chap,eap"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why) && c.auth == (ppp::kAuthPap | ppp::kAuthChap | ppp::kAuthEap));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, true, &c, &why));   // PPTP: MS-CHAPv2 only
+    CHECK(s.set(ppp::keys::kAuth, "kerberos"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kAuth, "mschapv2"));
+    CHECK(s.set(ppp::keys::kMppe, "sometimes"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kMppe, "require"));
+    CHECK(s.set(ppp::keys::kMppeBits, "40,128"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why) && c.mppe_bits == (ppp::kMppe40 | ppp::kMppe128));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, true, &c, &why));   // PPTP: 128 only
+    CHECK(s.set(ppp::keys::kMppeBits, "64"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kMppeBits, "128"));
+    CHECK(s.set(ppp::keys::kMru, "100"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kMru, "1400"));
+    CHECK(s.set(ppp::keys::kEchoInterval, "10"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, true, &c, &why) && c.mru == 1400 && c.echo_interval_ms == 10000);
+  }
+}
+
+// Frames cut short and with bits flipped never upset the engine (the sanitizers watch), at every point of the negotiation.
+static void test_ppp_fuzz() {
+  std::vector<std::vector<uint8_t>> captured;
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.auth = PppPeer::Auth::EapMsChapV2;
+    r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    auto inner = r.peer.send;
+    r.peer.send = [&](const std::vector<uint8_t>& f) {
+      captured.push_back(f);
+      inner(f);
+    };
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.exchange(3));
+  }
+  CHECK(captured.size() > 10);
+  uint32_t seed = 99;
+  auto rnd = [&] { return seed = seed * 1103515245 + 12345, seed >> 8; };
+  for (size_t round = 0; round < 6; ++round) {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.auth = PppPeer::Auth::EapMsChapV2;
+    r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    r.begin();
+    r.run_until([&] { return r.engine->running() || r.engine->finished(); });
+    for (auto& f : captured) {
+      for (size_t cut = 0; cut <= f.size(); cut += 1 + f.size() / 13) r.engine->input(ConstByteView(f.data(), cut), r.now);
+      for (int k = 0; k < 8; ++k) {
+        auto g = f;
+        g[rnd() % g.size()] ^= static_cast<uint8_t>(1u << (rnd() % 8));
+        r.engine->input(ConstByteView(g.data(), g.size()), r.now);
+      }
+      std::vector<uint8_t> noise(rnd() % 80);
+      for (auto& b : noise) b = static_cast<uint8_t>(rnd());
+      r.engine->input(ConstByteView(noise.data(), noise.size()), r.now);
+      r.step();
+    }
+  }
+}
+
+#include "VpnPptpServer.hpp"
+#include "VpnTlsServer.hpp"
+#include "VpnSstpServer.hpp"
+#include "VpnL2tpServer.hpp"
+
+int main() {
+  test_rc4();
+  test_mppe();
+  test_ppp_engine();
+  test_ppp_fuzz();
+  test_pptp();
+  test_sstp();
+  test_l2tp();
+  if (g_failures) {
+    std::fprintf(stderr, "VpnPppTest: %d failure(s)\n", g_failures);
+    return 1;
+  }
+  std::printf("VpnPppTest: all passed\n");
+  return 0;
+}

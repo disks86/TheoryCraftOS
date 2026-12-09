@@ -1,0 +1,622 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Network/Vpn/VpnManager.hpp"
+#include "Network/Dns/IDnsResolver.hpp"
+#include "Utility/Move.hpp"
+
+namespace network::vpn {
+
+namespace {
+
+// Copies `text` into a fixed array, cut to fit and NUL-terminated.
+template <uint64_t N>
+void copy_text(char (&to)[N], StringView text) {
+  const uint64_t n = text.size() < N - 1 ? text.size() : N - 1;
+  for (uint64_t i = 0; i < n; ++i) to[i] = text[i];
+  to[n] = 0;
+}
+
+// Errors after which trying again cannot help: the user must change something first.
+bool permanent(TunnelError error) {
+  return error == TunnelError::Authentication || error == TunnelError::ServerIdentity || error == TunnelError::Configuration || error == TunnelError::Unsupported ||
+         error == TunnelError::Cancelled;
+}
+
+constexpr uint32_t kFirstRetryMs = 1000;
+constexpr uint32_t kTriesBeforeUp = 3;   // attempts of a connection that never came up, before giving up
+
+}  // namespace
+
+// The tunnel's packets go to the tunnel interface, its lines to the log.
+class VpnManager::Sink final : public ITunnelSink {
+ public:
+  explicit Sink(VpnManager& manager) : manager_(manager) {}
+  void deliver(ConstByteView packet) override { manager_.nic_->deliver(packet); }
+  void log(StringView line) override { manager_.add_log(line); }
+
+ private:
+  VpnManager& manager_;
+};
+
+VpnManager::VpnManager(allocators::IAllocator& allocator, NetworkStackSet& stacks, VpnProfiles& profiles, crypto::IRandom& random, const crypto::TrustStore* trust,
+                       HostTrust& known_servers)
+    : allocator_(allocator), stacks_(stacks), profiles_(profiles), random_(random), trust_(trust), known_servers_(known_servers), log_(allocator) {
+  UniquePointer<TunnelInterface> nic = UniquePointer<TunnelInterface>::make(allocator, allocator);
+  nic_ = nic.get();
+  nic_holder_ = util::move(nic);
+}
+
+VpnManager::~VpnManager() { stop(); }
+
+// Stopped: the set may keep the tunnel's interface and its stack after this manager is gone, so nothing may reach the manager through it
+// any more, and nothing is routed to it. (Done in stop(), which comes before the set is cleared: ~VpnManager calls it again, and by then
+// the set may have let the interface go.)
+void VpnManager::detach_interface() {
+  if (!nic_ || detached_ || !sink_) return;
+  detached_ = true;
+  if (tunnel_stack_index() >= 0) stacks_.set_tunnel_routing(TunnelRouting{});
+  nic_->set_down();
+  nic_->set_outbound_wake(nullptr, nullptr);
+  nic_->set_log(nullptr, nullptr);
+}
+
+void VpnManager::set_prompter(IVpnPrompter* prompter) { prompter_ = prompter; }
+
+void VpnManager::set_wall_clock(uint64_t (*clock)(void*), void* context) {
+  wall_clock_ = clock;
+  wall_clock_context_ = context;
+}
+
+void VpnManager::set_tunnel_factory(TunnelFactory factory, void* context) {
+  factory_ = factory;
+  factory_context_ = context;
+}
+
+bool VpnManager::prepare() {
+  if (sink_) {
+    if (detached_) {   // (started again after a stop)
+      nic_->set_outbound_wake(&VpnManager::wake, this);
+      nic_->set_log([](void* self, StringView line) { static_cast<VpnManager*>(self)->add_log(line); }, this);
+      detached_ = false;
+    }
+    return true;
+  }
+  if (!nic_) [[unlikely]] return false;
+  UniquePointer<Sink> sink = UniquePointer<Sink>::make(allocator_, *this);
+  if (!sink || !nic_->initialize()) [[unlikely]] return false;
+  nic_->set_outbound_wake(&VpnManager::wake, this);
+  nic_->set_log([](void* self, StringView line) { static_cast<VpnManager*>(self)->add_log(line); }, this);
+  sink_ = util::move(sink);
+  return true;
+}
+
+bool VpnManager::start() {
+  if (thread_) return true;
+  if (!prepare()) [[unlikely]] return false;
+  __atomic_store_n(&stopping_, false, __ATOMIC_RELEASE);
+  thread_ = kernel::spawn(&VpnManager::thread_main, this, "vpn");
+  return thread_ != nullptr;
+}
+
+void VpnManager::stop() {
+  if (!thread_) {
+    if (tunnel_) end_tunnel(true);
+    detach_interface();
+    return;
+  }
+  disconnect();
+  __atomic_store_n(&stopping_, true, __ATOMIC_RELEASE);
+  wake(this);
+  kernel::join(thread_);
+  thread_ = nullptr;
+  if (tunnel_) end_tunnel(true);   // (the thread may have stopped before it saw the disconnect)
+  detach_interface();
+}
+
+void VpnManager::wake(void* self) { static_cast<VpnManager*>(self)->stacks_.notify_progress(); }
+
+void VpnManager::thread_main(void* self) {
+  VpnManager& manager = *static_cast<VpnManager*>(self);
+  while (!__atomic_load_n(&manager.stopping_, __ATOMIC_ACQUIRE)) {
+    const uint64_t seen = manager.stacks_.progress();
+    manager.step();
+    if (manager.nic_->outbound_waiting() != 0) continue;
+    uint64_t wait_ms = 250;
+    if (manager.tunnel_) {
+      wait_ms = manager.tunnel_->poll_interval_ms();
+    } else if (manager.profile_ && manager.retry_at_ms_) {
+      const uint64_t now = manager.now_ms();
+      wait_ms = manager.retry_at_ms_ > now ? manager.retry_at_ms_ - now : 1;
+    }
+    wait_ms = wait_ms < 1 ? 1 : (wait_ms > 250 ? 250 : wait_ms);
+    manager.stacks_.wait_for_progress(seen, wait_ms * 1000);
+  }
+  if (manager.tunnel_) manager.end_tunnel(true);
+  manager.apply_down(false);
+}
+
+uint64_t VpnManager::now_ms() const {
+  if (transport_) return transport_->now_ms();
+  return stacks_.count() ? stacks_.at(0)->now_ms() : 0;
+}
+
+bool VpnManager::connect(uint32_t profile_id) {
+  if (!profiles_.summary(profile_id, nullptr, nullptr)) return false;
+  {
+    kernel::ScopedMutex lock(request_lock_);
+    request_ = Request::Connect;
+    requested_profile_ = profile_id;
+  }
+  wake(this);
+  return thread_ != nullptr;
+}
+
+void VpnManager::disconnect() {
+  {
+    kernel::ScopedMutex lock(request_lock_);
+    request_ = Request::Disconnect;
+  }
+  wake(this);
+}
+
+bool VpnManager::auto_connect() {
+  List<uint32_t> ids(allocator_);
+  profiles_.auto_connect_ids(&ids);
+  return ids.count() > 0 && connect(ids[0]);
+}
+
+void VpnManager::step() {
+  Request request;
+  uint32_t requested;
+  {
+    kernel::ScopedMutex lock(request_lock_);
+    request = request_;
+    requested = requested_profile_;
+    request_ = Request::None;
+  }
+  nic_->set_time(now_ms());
+
+  if (request == Request::Disconnect || request == Request::Connect) {
+    if (tunnel_) {
+      set_state(VpnState::Disconnecting);
+      end_tunnel(true);
+    }
+    profile_.reset();
+    retry_at_ms_ = 0;
+    apply_down(false);
+    {
+      kernel::ScopedMutex lock(status_lock_);
+      status_.profile_id = 0;
+      status_.attempt = 0;
+      status_.retry_in_ms = 0;
+    }
+    set_state(VpnState::Disconnected);
+  }
+  if (request == Request::Connect) {
+    UniquePointer<VpnProfile> profile = UniquePointer<VpnProfile>::make(allocator_, allocator_);
+    if (!profile || !profiles_.get(requested, profile.get())) [[unlikely]] {
+      fail(TunnelError::Configuration, "The connection no longer exists.");
+      return;
+    }
+    profile_ = util::move(profile);
+    was_up_ = false;
+    cancelled_ = false;
+    retry_delay_ms_ = 0;
+    {
+      kernel::ScopedMutex lock(status_lock_);
+      status_.profile_id = profile_->id;
+      copy_text(status_.profile_name, profile_->name.view());
+      status_.protocol = profile_->protocol;
+      status_.error = TunnelError::None;
+      status_.error_text[0] = 0;
+      status_.description[0] = 0;
+      status_.attempt = 1;
+    }
+    (void)profiles_.set_text(VpnProfiles::kSettingLastProfile, StringView());
+    String id(allocator_);
+    if (id.append_uint(profile_->id)) (void)profiles_.set_text(VpnProfiles::kSettingLastProfile, id.view());
+    add_log_parts("Connecting to ", profile_->name.view());
+    begin_attempt();
+    return;
+  }
+
+  if (!tunnel_) {
+    if (profile_ && retry_at_ms_ && now_ms() >= retry_at_ms_) {
+      retry_at_ms_ = 0;
+      {
+        kernel::ScopedMutex lock(status_lock_);
+        ++status_.attempt;
+        status_.retry_in_ms = 0;
+      }
+      add_log("Trying again.");
+      begin_attempt();
+    } else if (profile_ && retry_at_ms_) {
+      const uint64_t now = now_ms();
+      kernel::ScopedMutex lock(status_lock_);
+      status_.retry_in_ms = static_cast<uint32_t>(retry_at_ms_ > now ? retry_at_ms_ - now : 0);
+    }
+    return;
+  }
+
+  tunnel_->poll();
+  const TunnelState state = tunnel_->state();
+  if (state == TunnelState::Up) {
+    if (!tunnel_up_) {
+      tunnel_up_ = true;
+      was_up_ = true;
+      retry_delay_ms_ = 0;
+      apply_up();
+    }
+    uint8_t packet[hardware::kEthernetMaxFrame];
+    uint32_t length = 0;
+    for (uint32_t n = 0; n < 256 && nic_->take_outbound(ByteView(packet), &length); ++n) (void)tunnel_->send_packet(ConstByteView(packet, length));
+    kernel::ScopedMutex lock(status_lock_);
+    status_.statistics = tunnel_->statistics();
+    return;
+  }
+  if (!tunnel_finished(state)) return;
+
+  // The connection ended by itself (the server went away, said goodbye, or refused us).
+  const TunnelError error = state == TunnelState::Failed ? tunnel_->error() : TunnelError::Unreachable;
+  String text(allocator_);
+  if (!text.assign(state == TunnelState::Failed ? tunnel_->error_text() : StringView("The server ended the connection."))) [[unlikely]] text.clear();
+  const bool up_before = tunnel_up_;
+  end_tunnel(false);
+  const bool kill_switch = profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
+  const bool reconnect = profile_ && profile_->settings.get_bool(keys::kReconnect, true) && !cancelled_ && !permanent(error);
+  uint32_t attempts = 0;
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    attempts = status_.attempt;
+  }
+  if (reconnect && (was_up_ || attempts < kTriesBeforeUp)) {
+    retry_delay_ms_ = retry_delay_ms_ ? (retry_delay_ms_ * 2 > kMaxRetryMs ? kMaxRetryMs : retry_delay_ms_ * 2) : kFirstRetryMs;
+    retry_at_ms_ = now_ms() + retry_delay_ms_;
+    apply_down(kill_switch && was_up_);
+    {
+      kernel::ScopedMutex lock(status_lock_);
+      status_.error = error;
+      copy_text(status_.error_text, text.view());
+      status_.retry_in_ms = retry_delay_ms_;
+    }
+    add_log_parts(up_before ? "The connection dropped: " : "Could not connect: ", text.view());
+    set_state(VpnState::Reconnecting);
+    return;
+  }
+  fail(error, text.view());
+}
+
+void VpnManager::begin_attempt() {
+  set_state(was_up_ ? VpnState::Reconnecting : VpnState::Connecting);
+  if (!prepare()) [[unlikely]] {
+    fail(TunnelError::Internal, "Out of memory.");
+    return;
+  }
+  if (!resolve_server(&server_address_)) {
+    fail(TunnelError::Unreachable, "The server's name could not be found.");
+    return;
+  }
+  // The kill switch keeps everything but the server blocked while reconnecting; the server must be reachable before the tunnel starts.
+  transport_ = stacks_.route_physical(server_address_);
+  if (transport_) __atomic_store_n(&clock_, transport_, __ATOMIC_RELEASE);
+  if (!transport_) {
+    fail(TunnelError::Unreachable, "No network connection reaches the server.");
+    return;
+  }
+  if (was_up_ && profile_->settings.get_bool(keys::kKillSwitch, false)) apply_down(true);
+  TunnelEnvironment env;
+  env.allocator = &allocator_;
+  env.transport = transport_;
+  env.server_address = server_address_;
+  env.server_name = profile_->host();
+  env.port = profile_->effective_port();
+  env.profile = profile_.get();
+  env.sink = sink_.get();
+  env.secrets = this;
+  env.random = &random_;
+  env.trust = trust_;
+  env.wall_clock = wall_clock_;
+  env.wall_clock_context = wall_clock_context_;
+  tunnel_ = factory_ ? factory_(env, factory_context_) : make_tunnel(env);
+  if (!tunnel_) [[unlikely]] {
+    fail(TunnelError::Internal, "Out of memory.");
+    return;
+  }
+  if (!tunnel_->start()) {
+    String text(allocator_);
+    const TunnelError error = tunnel_->error() == TunnelError::None ? TunnelError::Internal : tunnel_->error();
+    if (!text.assign(tunnel_->error_text().empty() ? StringView("The connection could not be started.") : tunnel_->error_text())) [[unlikely]] text.clear();
+    tunnel_.reset();
+    fail(error, text.view());
+  }
+}
+
+bool VpnManager::resolve_server(IpAddress* out) {
+  const StringView host = profile_->host();
+  Ipv4Address v4;
+  Ipv6Address v6;
+  if (parse_ipv4(host, &v4)) {
+    *out = IpAddress(v4);
+    return true;
+  }
+  if (parse_ipv6(host, &v6)) {
+    *out = IpAddress(v6);
+    return true;
+  }
+  if (!stacks_.resolve(host, kResolveTimeoutMs, &v4, nullptr, true)) return false;
+  *out = IpAddress(v4);
+  return true;
+}
+
+void VpnManager::end_tunnel(bool tell_server) {
+  if (tunnel_ && tell_server && !tunnel_finished(tunnel_->state())) {
+    tunnel_->stop();
+    // A goodbye takes a round trip at most: give it a moment, then go regardless.
+    const uint64_t until = now_ms() + 1000;
+    while (!tunnel_finished(tunnel_->state()) && now_ms() < until) {
+      const uint64_t seen = stacks_.progress();
+      tunnel_->poll();
+      stacks_.wait_for_progress(seen, 5000);
+    }
+  }
+  if (tunnel_) {
+    kernel::ScopedMutex lock(status_lock_);
+    status_.statistics = tunnel_->statistics();
+  }
+  tunnel_.reset();
+  transport_ = nullptr;
+  if (tunnel_up_) {
+    tunnel_up_ = false;
+    nic_->set_down();
+    add_log("Disconnected.");
+  }
+}
+
+void VpnManager::apply_up() {
+  TunnelAddresses a = tunnel_->addresses();
+  const VpnSettings& s = profile_->settings;
+  // The profile's DNS servers replace the server's; ignore_server_dns drops the server's.
+  const StringView own_dns = s.get(keys::kDns);
+  if (!own_dns.empty() || s.get_bool(keys::kIgnoreServerDns, false)) a.dns_count = 0;
+  uint64_t cursor = 0;
+  StringView line;
+  while (VpnSettings::next_line(own_dns, &cursor, &line)) {
+    Ipv4Address v4;
+    Ipv6Address v6;
+    if (parse_ipv4(line, &v4)) (void)a.add_dns(IpAddress(v4));
+    else if (parse_ipv6(line, &v6)) (void)a.add_dns(IpAddress(v6));
+  }
+  nic_->set_up(a);
+
+  // The tunnel's own stack: added to the set the first time, kept from then on (stacks are never taken out of the set).
+  int32_t index = tunnel_stack_index();
+  if (index < 0) {
+    if (stacks_.add_owned(util::move(nic_holder_), NetworkStackSet::StackKind::Tunnel)) {
+      for (uint32_t i = 0; i < stacks_.count(); ++i)
+        if (&stacks_.at(i)->interface() == static_cast<hardware::INetworkInterface*>(nic_)) index = static_cast<int32_t>(i);
+    }
+    __atomic_store_n(&stack_index_, index, __ATOMIC_RELEASE);
+  }
+  if (index < 0) [[unlikely]] {
+    add_log("The tunnel's network adapter could not be added.");
+    tunnel_->stop();
+    return;
+  }
+  NetworkStack* stack = stacks_.at(static_cast<uint32_t>(index));
+  IpConfiguration c;
+  c.address = a.ipv4;
+  c.netmask = netmask_from_length(a.ipv4_prefix);
+  // (a gateway outside a /32 or point-to-point subnet is made up: the tunnel interface answers ARP for every address)
+  c.gateway = a.ipv4_peer.is_unspecified() ? Ipv4Address::make(10, 255, 255, 254) : a.ipv4_peer;
+  Ipv6Address dns6 = kIpv6Any;
+  for (uint32_t i = 0; i < a.dns_count; ++i) {
+    if (!a.dns[i].v6 && c.dns.is_unspecified()) c.dns = a.dns[i].ipv4;
+    if (a.dns[i].v6 && dns6.is_unspecified()) dns6 = a.dns[i].ipv6;
+  }
+  stack->configure(c);
+  stack->configure6(a.ipv6, a.ipv6_prefix, TunnelInterface::kPeerLinkLocal, dns6);
+
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    status_.addresses = a;
+    status_.connected_ms = now_ms();
+    status_.attempt = 0;
+    status_.retry_in_ms = 0;
+    status_.error = TunnelError::None;
+    status_.error_text[0] = 0;
+    copy_text(status_.description, tunnel_->description());
+  }
+  TunnelRouting* routing = &routing_scratch_;
+  if (build_routing(routing, true)) stacks_.set_tunnel_routing(*routing);
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    status_.full_tunnel = routing->all_traffic;
+    status_.kill_switch_blocking = false;
+  }
+  add_log_parts("Connected. ", tunnel_->description());
+  set_state(VpnState::Connected);
+}
+
+void VpnManager::apply_down(bool keep_kill_switch) {
+  TunnelRouting* routing = &routing_scratch_;
+  const bool blocking = keep_kill_switch && profile_ && build_routing(routing, false);
+  if (blocking) stacks_.set_tunnel_routing(*routing);
+  else stacks_.set_tunnel_routing(TunnelRouting{});
+  const int32_t index = tunnel_stack_index();
+  if (index >= 0) {
+    NetworkStack* stack = stacks_.at(static_cast<uint32_t>(index));
+    stack->configure(IpConfiguration{});
+    stack->configure6(kIpv6Any, 0, kIpv6Any, kIpv6Any);
+  }
+  kernel::ScopedMutex lock(status_lock_);
+  status_.kill_switch_blocking = blocking;
+  status_.full_tunnel = false;
+  status_.addresses = TunnelAddresses{};
+  status_.connected_ms = 0;
+}
+
+bool VpnManager::build_routing(TunnelRouting* routing, bool up) const {
+  *routing = TunnelRouting{};
+  const VpnSettings& s = profile_->settings;
+  const TunnelAddresses* a = up && tunnel_ ? &tunnel_->addresses() : nullptr;
+  const bool server_routes = a && !s.get_bool(keys::kIgnoreServerRoutes, false);
+  // A full tunnel unless the profile says otherwise, or (when the profile does not say) the server pushed routes of its own and no default.
+  bool full = s.get_bool(keys::kFullTunnel, true);
+  if (!s.has(keys::kFullTunnel) && server_routes && a->route_count > 0 && !a->default_route) full = false;
+  routing->stack = up ? tunnel_stack_index() : -1;
+  routing->all_traffic = full;
+  routing->allow_lan = s.get_bool(keys::kAllowLan, true);
+  routing->block_outside = s.get_bool(keys::kKillSwitch, false);
+  // The server itself never goes into the tunnel.
+  const IpPrefix server{server_address_, static_cast<uint8_t>(server_address_.v6 ? 128 : 32)};
+  bool good = routing->add_excluded(server);
+  uint64_t cursor = 0;
+  StringView line;
+  IpPrefix prefix;
+  const StringView excluded = s.get(keys::kExcludedRoutes);
+  while (VpnSettings::next_line(excluded, &cursor, &line))
+    if (parse_prefix(line, &prefix)) good = routing->add_excluded(prefix) && good;
+  if (server_routes)
+    for (uint32_t i = 0; i < a->excluded_count; ++i) good = routing->add_excluded(a->excluded[i]) && good;
+  if (!full) {
+    cursor = 0;
+    const StringView routes = s.get(keys::kRoutes);
+    while (VpnSettings::next_line(routes, &cursor, &line))
+      if (parse_prefix(line, &prefix)) good = routing->add_included(prefix) && good;
+    if (server_routes)
+      for (uint32_t i = 0; i < a->route_count; ++i) good = routing->add_included(a->routes[i]) && good;
+  }
+  cursor = 0;
+  const StringView domains = s.get(keys::kDnsDomains);
+  while (VpnSettings::next_line(domains, &cursor, &line)) good = routing->add_domain(line) && good;
+  if (a && !s.get_bool(keys::kIgnoreServerDns, false) && !a->domain_view().empty()) good = routing->add_domain(a->domain_view()) && good;
+  // (a list too long for the table loses its tail, which is logged; the server stays excluded, being first)
+  return good || routing->excluded_count > 0;
+}
+
+void VpnManager::fail(TunnelError error, StringView text) {
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    status_.error = error;
+    copy_text(status_.error_text, text);
+    status_.retry_in_ms = 0;
+  }
+  add_log_parts("Failed: ", text);
+  retry_at_ms_ = 0;
+  const bool keep = was_up_ && profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
+  apply_down(keep);
+  if (!keep) profile_.reset();
+  set_state(VpnState::Failed);
+}
+
+void VpnManager::set_state(VpnState state) {
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    status_.state = state;
+  }
+  __atomic_add_fetch(&version_, 1, __ATOMIC_ACQ_REL);
+  kernel::ScopedMutex guard(change_lock_);
+  change_cv_.notify_all();
+}
+
+void VpnManager::wait_for_change(uint64_t seen, uint64_t timeout_us) {
+  if (timeout_us == 0) return;
+  kernel::ScopedMutex guard(change_lock_);
+  if (version() == seen) change_cv_.wait(change_lock_, timeout_us);
+}
+
+VpnStatus VpnManager::status() const {
+  // (the clock of the transport the connection last used: the one connected_ms was read from; transport_ itself is the VPN thread's)
+  INetworkStack* clock = __atomic_load_n(&clock_, __ATOMIC_ACQUIRE);
+  const uint64_t now = clock ? clock->now_ms() : stacks_.count() ? stacks_.at(0)->now_ms() : 0;
+  kernel::ScopedMutex lock(status_lock_);
+  VpnStatus out = status_;
+  out.now_ms = now;
+  return out;
+}
+
+void VpnManager::add_log(StringView line) {
+  String copy(allocator_);
+  if (!copy.assign(line)) [[unlikely]] return;
+  kernel::ScopedMutex lock(status_lock_);
+  if (log_.count() >= kLogLines) log_.remove_at(0);
+  (void)log_.push_back(util::move(copy));
+}
+
+void VpnManager::add_log_parts(StringView a, StringView b) {
+  String line(allocator_);
+  if (line.assign(a) && line.append(b)) add_log(line.view());
+}
+
+void VpnManager::log_lines(List<String>* out) const {
+  kernel::ScopedMutex lock(status_lock_);
+  for (const String& line : log_) {
+    String copy(allocator_);
+    if (!copy.assign(line.view()) || !out->push_back(util::move(copy))) [[unlikely]] return;
+  }
+}
+
+// --- the tunnel's questions
+
+bool VpnManager::secret(StringView name, String* out) {
+  if (!profile_) return false;
+  const uint32_t id = profile_->id;
+  if (profiles_.has_secret(id, name)) {
+    if (!profiles_.unlocked() && prompter_ && !prompter_->unlock_vault(false)) {
+      cancelled_ = true;
+      return false;
+    }
+    if (profiles_.secret(id, name, out)) return true;
+    add_log("A saved secret could not be opened; asking for it instead.");
+  }
+  if (!prompter_) return false;
+  bool remember = false;
+  if (!prompter_->ask_secret(profile_->name.view(), name, out, &remember)) {
+    cancelled_ = true;
+    return false;
+  }
+  if (remember) {
+    if (!profiles_.unlocked()) (void)prompter_->unlock_vault(!profiles_.has_master());
+    if (!profiles_.unlocked() || !profiles_.store_secret(id, name, out->view())) add_log("The secret was not saved (the vault is locked).");
+  }
+  return true;
+}
+
+bool VpnManager::ask(StringView title, StringView prompt, bool hidden, String* answer) {
+  if (!prompter_ || !profile_) return false;
+  if (prompter_->ask(profile_->name.view(), title, prompt, hidden, answer)) return true;
+  cancelled_ = true;
+  return false;
+}
+
+bool VpnManager::confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) {
+  if (!known_servers_.ask_first(key)) [[unlikely]] return false;
+  const HostTrust::Result result = known_servers_.check(key, fingerprint);
+  if (result == HostTrust::Result::Match) return true;
+  if (result != HostTrust::Result::Unconfirmed && result != HostTrust::Result::Changed) return false;
+  if (!prompter_ || !profile_ || !prompter_->confirm_identity(profile_->name.view(), key, fingerprint, description, result == HostTrust::Result::Changed)) {
+    cancelled_ = true;
+    return false;
+  }
+  if (!known_servers_.confirm(key)) [[unlikely]] return false;
+  if (!profiles_.save_known_servers(known_servers_)) add_log("The server's identity could not be saved; it will be asked about again.");
+  return true;
+}
+
+}  // namespace network::vpn
