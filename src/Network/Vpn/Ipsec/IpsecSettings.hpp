@@ -1,0 +1,73 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The profile settings of the IPsec protocols: IKEv2 (VpnProtocol::Ikev2) and the IPsec half of L2TP/IPsec (VpnProtocol::L2tpIpsec).
+// Besides these, both read the common keys (VpnSettings.hpp): user (IKEv2 EAP), auth, ca, cert, remote_id, mtu; and the secrets password
+// (EAP-MSCHAPv2), psk (pre-shared key: text, or "0x" + hex, or "0s" + base64), private_key (PEM, with cert) and key_password (for an
+// encrypted private_key).
+//
+//   auth                IKEv2: "eap-mschapv2" (also "eap"), "psk", "certificate" (also "pubkey", "cert"), "eap-tls" (refused:
+//                       Unsupported). Default: certificate when `cert` is set, else eap-mschapv2 when `user` is set, else psk.
+//                       L2TP/IPsec: "psk" or "certificate"; default: certificate when `cert` is set, else psk.
+//   local_id            this end's identity (IDi), strongSwan syntax: an address, "@fqdn", "user@host", "C=.., O=.., CN=.." or "@#hex".
+//                       Default: the certificate's subject with certificate authentication, else this end's IP address.
+//   remote_id           (common) the identity the server must show; also the name its certificate must carry. Default: the server's
+//                       host name (or address), which the certificate is checked against; the IDr itself is then not checked.
+//   eap_identity        the EAP identity (default: `user`).
+//   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
+//                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
+//                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
+//   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
+//                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
+//                       AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS.
+//   force_encap         "1": UDP-encapsulate ESP (port 4500) even without a NAT (default "0").
+//   nat_t_port          the server's NAT-T port (default 4500).
+//   nat_keepalive       seconds between NAT keepalives while behind a NAT (default 20; 0: none).
+//   dpd_delay           seconds of silence from the server before a liveness check (default 30; 0: no checks).
+//   dpd_timeout         seconds an unanswered request (liveness, rekey) may wait before the server counts as gone (default 150).
+//   retransmit_timeout  milliseconds before the first retransmission of a handshake message (default 2000, doubled each time).
+//   retransmit_tries    retransmissions of a handshake message before giving up (default 5).
+//   ike_rekey_time      seconds before the IKE SA is rekeyed (IKEv2, default 14400; 0: never). L2TP/IPsec: phase 1 lifetime
+//                       proposed (default 28800), renewed at 90 % of it.
+//   esp_rekey_time      seconds before the ESP SA is rekeyed (default 3600; 0: never; also renewed before its sequence numbers run out).
+//                       L2TP/IPsec: the phase 2 lifetime proposed, renewed at 90 %.
+//   replay_window       anti-replay window in packets (default 128; 0: off; at most 1024).
+//   fragmentation       "1" (default): IKE fragmentation (RFC 7383) when the server supports it.
+//   fragment_size       the largest IKE datagram as an IP packet, in bytes (default 1280).
+//   request_ipv6        "1" (default): IKEv2 asks the server for an IPv6 address and DNS server too.
+//   rsa_pss             "1": sign with RSASSA-PSS rather than PKCS #1 v1.5 when the server takes RFC 7427 signatures (default "0").
+namespace network::vpn::ipsec::keys {
+constexpr const char* kLocalId = "local_id";
+constexpr const char* kEapIdentity = "eap_identity";
+constexpr const char* kIke = "ike";
+constexpr const char* kEsp = "esp";
+constexpr const char* kForceEncap = "force_encap";
+constexpr const char* kNatTPort = "nat_t_port";
+constexpr const char* kNatKeepalive = "nat_keepalive";
+constexpr const char* kDpdDelay = "dpd_delay";
+constexpr const char* kDpdTimeout = "dpd_timeout";
+constexpr const char* kRetransmitTimeout = "retransmit_timeout";
+constexpr const char* kRetransmitTries = "retransmit_tries";
+constexpr const char* kIkeRekeyTime = "ike_rekey_time";
+constexpr const char* kEspRekeyTime = "esp_rekey_time";
+constexpr const char* kReplayWindow = "replay_window";
+constexpr const char* kFragmentation = "fragmentation";
+constexpr const char* kFragmentSize = "fragment_size";
+constexpr const char* kRequestIpv6 = "request_ipv6";
+constexpr const char* kRsaPss = "rsa_pss";
+}  // namespace network::vpn::ipsec::keys
