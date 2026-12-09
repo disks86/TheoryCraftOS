@@ -322,4 +322,78 @@ bool ed25519_verify(const uint8_t public_key[32], ConstByteView message, const u
   return equal_constant_time(packed, signature, 32);
 }
 
+namespace {
+
+// s * B for the base point B, by the ladder of point_mult (the same operations whatever the bits of s are).
+void scalar_base(Gf p[4], const uint8_t s[32]) {
+  Gf base[4];
+  set_gf(base[0], kBaseX);
+  set_gf(base[1], kBaseY);
+  set_gf(base[2], gf1);
+  M(base[3], kBaseX, kBaseY);
+  point_mult(p, base, s);
+}
+
+// The secret scalar and the prefix of a seed (RFC 8032 5.1.5): SHA-512 of the seed, its first half clamped.
+void expand_seed(const uint8_t seed[32], uint8_t expanded[64]) {
+  hash(HashKind::Sha512, ConstByteView(seed, 32), expanded);
+  expanded[0] &= 248;
+  expanded[31] &= 127;
+  expanded[31] |= 64;
+}
+
+// Overwrites secrets in a way the compiler does not drop.
+void wipe(volatile uint8_t* p, uint64_t count) {
+  for (uint64_t i = 0; i < count; ++i) p[i] = 0;
+}
+
+}  // namespace
+
+void ed25519_public_key(const uint8_t seed[32], uint8_t public_key[32]) {
+  uint8_t d[64];
+  expand_seed(seed, d);
+  Gf p[4];
+  scalar_base(p, d);
+  point_pack(public_key, p);
+  wipe(d, sizeof d);
+  wipe(reinterpret_cast<volatile uint8_t*>(p), sizeof p);   // (bytes of plain integers: the multiples of the secret scalar)
+}
+
+void ed25519_sign(const uint8_t seed[32], const uint8_t public_key[32], ConstByteView message, uint8_t signature[64]) {
+  uint8_t d[64], r[64], h[64];
+  expand_seed(seed, d);
+  // r = SHA-512(prefix || message) mod L, R = r * B.
+  {
+    Hasher hasher(HashKind::Sha512);
+    hasher.update(ConstByteView(d + 32, 32));
+    hasher.update(message);
+    hasher.finish(r);
+  }
+  int64_t x[64];
+  for (int i = 0; i < 64; ++i) x[i] = r[i];
+  reduce_mod_l(r, x);
+  Gf p[4];
+  scalar_base(p, r);
+  point_pack(signature, p);
+  // S = (r + SHA-512(R || A || message) * s) mod L.
+  {
+    Hasher hasher(HashKind::Sha512);
+    hasher.update(ConstByteView(signature, 32));
+    hasher.update(ConstByteView(public_key, 32));
+    hasher.update(message);
+    hasher.finish(h);
+  }
+  for (int i = 0; i < 64; ++i) x[i] = h[i];
+  reduce_mod_l(h, x);
+  for (int i = 0; i < 64; ++i) x[i] = 0;
+  for (int i = 0; i < 32; ++i) x[i] = r[i];
+  for (int i = 0; i < 32; ++i)
+    for (int j = 0; j < 32; ++j) x[i + j] += int64_t{h[i]} * int64_t{d[j]};
+  reduce_mod_l(signature + 32, x);
+  wipe(d, sizeof d);
+  wipe(r, sizeof r);
+  wipe(reinterpret_cast<volatile uint8_t*>(x), sizeof x);
+  wipe(reinterpret_cast<volatile uint8_t*>(p), sizeof p);
+}
+
 }  // namespace crypto

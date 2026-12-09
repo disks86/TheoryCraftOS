@@ -18,7 +18,8 @@
 
 // The files of FTP servers, reached over TLS (FTPS, RFC 4217) unless told otherwise, as one filesystem, laid out like the other network filesystems:
 //   /                      the servers that have been visited
-//   /server                the server's root folder; "server:port" names another port than 21
+//   /server                the server's root folder; "server:port" names another port than 21, "[2001:db8::1]" or "[2001:db8::1]:port" a
+//                          server by its IPv6 address
 //   /server/dir/file       the files and folders on the server, with the server's own absolute paths
 // The control connection is encrypted: "explicit" FTPS (AUTH TLS on the usual port 21) or, on port 990, "implicit" FTPS (TLS from the first
 // byte), and the data connections are encrypted too (PROT P). A server that does not offer TLS is refused (Status::Unsupported), and never
@@ -29,10 +30,24 @@
 // anonymous until set_credentials() has been called for the server; a server that refuses it answers Status::LoginRequired, and a refused user
 // name or password gives LoginFailed. Files are read as streams (a sequential reader keeps one data connection open; a read elsewhere starts a
 // new one with REST) and written as streams (writes must follow each other; a write at the end of an existing file appends). Listings and
-// stat() report modification times (exactly from MLSD and MLST; from LIST as far as its lines say, taken as UTC), and set_metadata() sets one
-// on servers with MFMT. The connection of a server that drops is made again by the next call. Names are case sensitive. Safe from any thread
-// (one request goes at a time).
-// Not supported: servers that insist on TLS session reuse for data connections (vsftpd's require_ssl_reuse), IPv6, active mode, proxies.
+// stat() report modification times (exactly from MLSD and MLST, and from MDTM where the server has it; else from LIST as far as its lines say,
+// taken as UTC) and Unix permissions (the UNIX.mode fact, or the mode column of a Unix listing); set_metadata() sets the time on servers with
+// MFMT (or MFF) and the permissions on servers with MFF or SITE CHMOD.
+//
+// Data connections are passive (EPSV, then PASV; RFC 2428) unless set_data_mode() chose active (PORT, or EPRT over IPv6): then the server
+// connects back to a port this machine listens on. A server that refuses the chosen way with a 5xx reply is tried the other way once, and that
+// is kept for the connection. Servers are reached over IPv4, or over IPv6 when the path names an IPv6 address or the name has no IPv4 address,
+// and directly or through a proxy (set_proxy(): SOCKS5, SOCKS4a or HTTP CONNECT, for the control
+// and the passive data connections alike).
+//
+// One connection is kept per server unless set_connection_limit() allows more. With more, calls from different threads use different
+// connections and do not wait for each other; a file in the middle of a transfer keeps its connection (and its data connection) for itself
+// as long as there are others. When every connection is in the middle of a call, the next call waits; when the only ones left are held by
+// files between two calls, one of those transfers is ended (an upload is completed, a download dropped) and the file starts again where it
+// was, with REST or APPE, at its next read or write: that is all that ever happens with one connection. Every connection of a server logs
+// in the same way, and must show the certificate the first one showed. A connection that drops is made again by the next call. Names are
+// case sensitive. Safe from any thread.
+// Not supported: servers that insist on TLS session reuse for data connections (vsftpd's require_ssl_reuse), active mode through a proxy.
 #pragma once
 #include "Crypto/Random.hpp"
 #include "Crypto/X509.hpp"
@@ -41,9 +56,11 @@
 #include "FileSystem/IFileSystem.hpp"
 #include "Kernel/Sync.hpp"
 #include "Network/HostTrust.hpp"
+#include "Network/Proxy/ProxyConnector.hpp"
 #include "Network/ServerNetwork.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "ObjectContainer/List.hpp"
+#include "Utility/Move.hpp"
 #include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
 
@@ -55,6 +72,28 @@ enum class FtpSecurity : uint8_t {
   ExplicitTls,   // AUTH TLS, whatever the port
   ImplicitTls,   // TLS from the first byte, whatever the port
   Plain,         // no encryption at all: the password and the files cross the network in the clear
+};
+
+// How the data connections of a server are made (FtpFileSystem::set_data_mode).
+enum class FtpDataMode : uint8_t {
+  Passive,       // this machine connects to a port the server names (EPSV, PASV)
+  Active,        // the server connects to a port this machine names (PORT, EPRT)
+};
+
+// What a server's FEAT reply (RFC 2389) says it can do, as far as it matters here.
+struct FtpFeatures {
+  bool mlst = false;          // MLSD and MLST (RFC 3659)
+  bool mlst_unix_mode = false;      // ... which can tell the UNIX.mode fact
+  bool mlst_unix_mode_on = false;   // ... and do so without being asked ("UNIX.mode*")
+  bool mdtm = false;          // MDTM: the exact modification time of a file
+  bool mfmt = false;          // MFMT: sets the modification time
+  bool mff_modify = false;    // MFF with the "modify" fact
+  bool mff_unix_mode = false; // MFF with the "UNIX.mode" fact
+  bool rest_stream = false;   // REST in stream mode
+  bool utf8 = false;
+  bool epsv = false;
+  bool eprt = false;
+  bool auth_tls = false;
 };
 
 struct FtpEnvironment {
@@ -79,7 +118,21 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   void set_security(StringView host, FtpSecurity security);
   // What set_security() chose for `host`; Auto for a server it was not called for.
   FtpSecurity security(StringView host);
-  // Forgets the server: its login, its security choice and its connection.
+  // Passive or active data connections for `host` from now on (passive until this is called); its connections are dropped. Active is not
+  // possible through a proxy: transfers then fail with Status::Unsupported.
+  void set_data_mode(StringView host, FtpDataMode mode);
+  FtpDataMode data_mode(StringView host);
+  // How many connections `host` may have at once, 1 to 10 (values outside are brought into that range; 1 until this is called). With more than
+  // one, transfers and other calls made from different threads run side by side. Connections above a lowered limit close as they fall idle.
+  void set_connection_limit(StringView host, uint32_t limit);
+  uint32_t connection_limit(StringView host);
+  // The proxy `host` is reached through from now on (kind None: directly, as before this is called); its connections are dropped.
+  void set_proxy(StringView host, const ProxySettings& proxy);
+  // The folder the server puts the user in at login (the reply to PWD right after it), as an absolute path on the server. Connects and
+  // logs in if there is no connection, with what a listing would answer when that fails (Network, UntrustedHost, LoginRequired,
+  // LoginFailed, Unsupported). Unsupported also for a server that does not answer PWD with a path.
+  [[nodiscard]] filesystem::Status home_folder(StringView host, String* path);
+  // Forgets the server: its login, its security choice, its other settings and its connections.
   void forget(StringView host);
   // The key HostTrust files a server's certificate under.
   static bool trust_key(StringView host, String* key);
@@ -92,8 +145,9 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   filesystem::Status create_directory(StringView path) override;
   filesystem::Status remove(StringView path) override;
   filesystem::Status rename(StringView from, StringView to) override;
-  // The modification time, on a server that has MFMT. Unsupported on one that does not, and for a change that asks only for what FTP cannot
-  // change (the read-only flag, the time of creation).
+  // The modification time, on a server that has MFMT (or MFF with the modify fact), and the Unix permissions, on one that has MFF with the
+  // UNIX.mode fact or SITE CHMOD. Unsupported on a server that cannot do what is asked (nothing is changed then, when FEAT told so before),
+  // and for a change that asks only for what FTP cannot change (the read-only flag, the time of creation).
   filesystem::Status set_metadata(StringView path, const filesystem::MetadataChange& change) override;
   filesystem::Status flush() override { return filesystem::Status::Ok; }
 
@@ -106,17 +160,38 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   // and unknown while there is no clock.
   static bool parse_list_line(StringView line, filesystem::DirectoryEntry* entry);
   static bool parse_mlsx_line(StringView line, filesystem::DirectoryEntry* entry);
-  // The port in a "229 ... (|||port|)" or "227 ... (h1,h2,h3,h4,p1,p2)" reply.
+  // The port in a "229 ... (|||port|)" or "227 ... (h1,h2,h3,h4,p1,p2)" reply (a 227 reply without brackets is taken too).
   static bool parse_passive_reply(uint32_t code, StringView text, uint16_t* port);
+  // A server as paths name it: "name", "name:port", "[ipv6]", "[ipv6]:port" or a bare IPv6 address. *name is the name or the address without
+  // brackets, *ipv6 says (and gives) the address when it is an IPv6 one. A port that is not a number from 1 to 65535 belongs to the name, as
+  // split_host_port() has it. False for an empty name, and for brackets that do not hold an IPv6 address or are followed by anything but ":port".
+  [[nodiscard]] static bool parse_host(StringView host, uint16_t default_port, StringView* name, uint16_t* port, bool* ipv6, Ipv6Address* address);
+  // The argument of a PORT command, "h1,h2,h3,h4,p1,p2" (appended to `out`). False for port 0, or when memory ran out.
+  [[nodiscard]] static bool append_port_argument(String* out, Ipv4Address address, uint16_t port);
+  // The argument of an EPRT command (RFC 2428), "|1|192.0.2.1|port|" or "|2|2001:db8:0:0:0:0:0:1|port|" (appended to `out`). False for port 0, or
+  // when memory ran out.
+  [[nodiscard]] static bool append_eprt_argument(String* out, const IpAddress& address, uint16_t port);
+  // The folder in a "257" reply to PWD (or MKD): `"/a ""quoted"" name" is the current directory` gives `/a "quoted" name` (RFC 959, appendix II);
+  // a reply without quotes gives its first word. False for an empty path, an unfinished quote, or one that is not absolute.
+  [[nodiscard]] static bool parse_pwd_reply(StringView text, String* path);
+  // The permission bits of the mode column of a Unix listing ("drwxr-sr-t": the type, then rwx three times, with s, S, t and T for the
+  // setuid, setgid and sticky bits; one more character, an ACL mark, may follow). False for anything else.
+  [[nodiscard]] static bool parse_unix_mode_string(StringView text, uint16_t* mode);
+  // The text of a 211 reply to FEAT, one feature a line.
+  static FtpFeatures parse_features(StringView text);
   // The time in an MLSD "modify" fact or an MFMT command, "YYYYMMDDHHMMSS[.sss]" (UTC), as seconds since 1970; false for anything else.
   static bool parse_time_value(StringView text, uint64_t* seconds);
   // The same the other way, appended to `out`; false for a time past the year 9999 (or when memory ran out).
   static bool append_time_value(String* out, uint64_t seconds);
 
  private:
-  class Transfer {   // the user of a server's data connection, told to let go of it when another command needs the server
+  struct Connection;
+  class Transfer {   // the user of a connection's data connection, told to let go of it when another call needs the connection
    public:
-    virtual void stop() = 0;
+    // Ends the transfer in good order (an upload is completed). Called by whoever has taken the connection.
+    virtual void stop(Connection& connection) = 0;
+    // The connection is gone: forget the transfer.
+    virtual void lost() = 0;
 
    protected:
     ~Transfer() = default;
@@ -124,25 +199,62 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   struct Data {
     SharedPointer<ITcpSocket> socket;
     TlsSocket* tls = nullptr;     // the same object when the connection is encrypted
+    SharedPointer<ITcpSocket> listener;   // active mode: where the server connects to, until it has
     bool open() const { return socket.get() != nullptr; }
   };
-  struct Server {
-    explicit Server(allocators::IAllocator& a) : host(a), name(a), user(a), password(a) {}
-    String host;                  // as typed, "name" or "name:port"
-    String name;
+  // What is set for a server. Never changed once a Server points to it: a setter puts a changed copy in its place, so that a call that is
+  // under way goes on with what it started with.
+  struct Settings {
+    explicit Settings(allocators::IAllocator& a) : name(a), user(a), password(a), proxy(a) {}
+    [[nodiscard]] bool copy_from(const Settings& other);
+    String name;                  // the host name or address, without port and brackets
     uint16_t port = 21;
+    bool ipv6 = false;            // `name` is an IPv6 address: address6
+    Ipv6Address address6 = kIpv6Any;
     String user, password;
     bool has_login = false;
     FtpSecurity security = FtpSecurity::Auto;
+    FtpDataMode data_mode = FtpDataMode::Passive;
+    ProxySettings proxy;
+  };
+  struct Server;
+  // One control connection. The thread that has it `busy` (FtpFileSystem::acquire) is the only one that touches anything else in it.
+  struct Connection {
+    Connection(allocators::IAllocator& a, Server& s, SharedPointer<Settings> with) : server(s), settings(util::move(with)), home(a) {}
+    Server& server;               // (outlives the connection: whoever holds a connection holds its server)
+    const SharedPointer<Settings> settings;
+    // Under FtpFileSystem::mutex_:
+    bool busy = false;            // a call is using it
+    bool parked = false;          // not busy, but a file has a transfer under way on it (`owner`)
+    bool retired = false;         // no longer one of the server's connections
+    // Set (under mutex_) by a setter while the connection is busy, read by the thread that has it: give up.
+    bool doomed = false;
+    bool cancelled() const { return __atomic_load_n(&doomed, __ATOMIC_ACQUIRE); }
+    // The busy thread's:
     SharedPointer<ITcpSocket> control;
     TlsSocket* control_tls = nullptr;
     INetworkStack* stack = nullptr;
+    IpAddress peer;               // the server's address (has_peer: not through a proxy)
+    bool has_peer = false;
     uint64_t last_progress_ms = 0;
-    uint32_t generation = 0;      // changes with every connection
-    bool mlst = false;            // the server lists with MLSD / MLST
-    bool rest = true;
-    bool mfmt = false;            // the server sets modification times (MFMT)
-    Transfer* active = nullptr;
+    FtpFeatures features;
+    bool epsv = true;             // EPSV has not been refused
+    bool site_chmod = true;       // SITE CHMOD has not been refused
+    FtpDataMode mode = FtpDataMode::Passive;
+    bool fell_back = false;       // `mode` is the other one than the settings', because the server refused that
+    String home;                  // the PWD reply after login
+    filesystem::Status home_status = filesystem::Status::Network;
+    Transfer* owner = nullptr;    // the file whose transfer runs on the data connection
+  };
+  struct Server {
+    explicit Server(allocators::IAllocator& a) : host(a), connections(a) {}
+    String host;                  // as typed, the key
+    // Under FtpFileSystem::mutex_:
+    SharedPointer<Settings> settings;   // null once forgotten
+    uint32_t limit = 1;
+    List<SharedPointer<Connection>> connections;
+    bool has_certificate = false; // the certificate the first of the connections showed (SHA-256), which the others must show too
+    uint8_t certificate[32] = {};
   };
   struct Parsed {
     explicit Parsed(allocators::IAllocator& a) : server(a), remote(a), last(a) {}
@@ -151,36 +263,61 @@ class FtpFileSystem final : public filesystem::IFileSystem {
     String last;
     bool at_root() const { return remote.view().equals("/"); }
   };
+  class Lease;
   class File;
   class ListDirectory;
   friend class File;
+  friend class Lease;
 
   bool parse(StringView path, Parsed* out) const;
-  SharedPointer<Server> find_server(StringView host, bool create);
-  filesystem::Status ensure_connected(Server& server);
-  void drop_connection(Server& server);
-  void stop_active(Server& server);
+  SharedPointer<Server> find_server(StringView host, bool create);            // (mutex_ held)
+  SharedPointer<Server> server_for(StringView host);                          // takes mutex_
+  // Puts a copy of the server's settings, changed by `change`, in their place and closes the server's connections.
+  template <typename Change> void change_settings(StringView host, Change change);
+  void retire_connections(Server& server, List<SharedPointer<Connection>>* idle);   // (mutex_ held)
+  void close_retired(List<SharedPointer<Connection>>& idle);
+  // A connection of the server for the caller alone, until the lease ends: an idle one, a new one (not connected yet) while the limit
+  // allows, else one a file holds between calls; waits while there is none. `expected`, when given, must still be the server's settings.
+  // Network for a server that was forgotten (or whose settings are no longer `expected`).
+  [[nodiscard]] filesystem::Status acquire(const SharedPointer<Server>& server, const Settings* expected, Lease* lease);
+  // This very connection, once nobody uses it. False if it is no longer one of the server's.
+  [[nodiscard]] bool acquire_exact(const SharedPointer<Server>& server, const SharedPointer<Connection>& connection, Lease* lease);
+  void release(const SharedPointer<Server>& server, const SharedPointer<Connection>& connection);
+
+  filesystem::Status ensure_connected(Connection& c);
+  filesystem::Status connect_control(Connection& c, SharedPointer<ITcpSocket>* socket);
+  filesystem::Status connect_address(Connection& c, INetworkStack& stack, const IpAddress& address, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket);
+  filesystem::Status log_in(Connection& c);
+  void drop_connection(Connection& c);
   // TLS over `inner`: waits for the handshake and checks (or remembers) the certificate.
-  filesystem::Status secure(Server& server, SharedPointer<ITcpSocket> inner, SharedPointer<ITcpSocket>* out, TlsSocket** tls);
-  filesystem::Status read_reply(Server& server, uint32_t* code, String* text);
-  filesystem::Status send_line(Server& server, StringView line);
-  // A command and its reply (other transfers are stopped first).
-  filesystem::Status command(Server& server, StringView text, uint32_t* code, String* reply);
-  filesystem::Status raw_command(Server& server, StringView text, uint32_t* code, String* reply);
-  filesystem::Status open_data(Server& server, Data* data);
+  filesystem::Status secure(Connection& c, SharedPointer<ITcpSocket> inner, SharedPointer<ITcpSocket>* out, TlsSocket** tls);
+  filesystem::Status read_reply(Connection& c, uint32_t* code, String* text);
+  filesystem::Status send_line(Connection& c, StringView line);
+  // A command and its reply, on a connection that is made (again) if need be.
+  filesystem::Status command(Connection& c, StringView text, uint32_t* code, String* reply);
+  filesystem::Status raw_command(Connection& c, StringView text, uint32_t* code, String* reply);
+  // `verb` and `argument` as one command.
+  filesystem::Status raw_command(Connection& c, StringView verb, StringView argument, uint32_t* code, String* reply);
+  filesystem::Status open_data(Connection& c, Data* data);
+  filesystem::Status open_passive(Connection& c, Data* data, bool* refused);
+  filesystem::Status open_active(Connection& c, Data* data, bool* refused);
+  filesystem::Status accept_data(Connection& c, Data* data);
   // Opens a data connection and starts `verb path` on it (after REST `rest` if that is above 0); the transfer is then under way.
-  filesystem::Status start_transfer(Server& server, StringView verb, StringView path, uint64_t rest, Data* data);
-  filesystem::Status data_read(Server& server, Data& data, ByteView out, uint32_t* got);
-  filesystem::Status data_write(Server& server, Data& data, ConstByteView bytes);
+  // *verb_unknown: the server does not know the verb (500 or 502 to it).
+  filesystem::Status start_transfer(Connection& c, StringView verb, StringView path, uint64_t rest, Data* data, bool* verb_unknown = nullptr);
+  filesystem::Status data_read(Connection& c, Data& data, ByteView out, uint32_t* got);
+  filesystem::Status data_write(Connection& c, Data& data, ConstByteView bytes);
   // Ends a transfer: closes the data connection (after sending what is queued, unless `abort`) and reads the server's last reply.
-  filesystem::Status finish_transfer(Server& server, Data& data, bool abort);
-  filesystem::Status list_remote(Server& server, StringView path, List<filesystem::DirectoryEntry>* entries);
-  filesystem::Status stat_remote(Server& server, const Parsed& where, filesystem::DirectoryEntry* entry);
+  filesystem::Status finish_transfer(Connection& c, Data& data, bool abort);
+  filesystem::Status list_remote(Connection& c, StringView path, List<filesystem::DirectoryEntry>* entries);
+  filesystem::Status stat_remote(Connection& c, const Parsed& where, filesystem::DirectoryEntry* entry);
+  filesystem::Status set_unix_mode(Connection& c, const Parsed& where, uint16_t mode);
 
   IServerNetwork& network_;
   allocators::IAllocator& allocator_;
   FtpEnvironment environment_;
-  mutable kernel::RecursiveMutex mutex_;
+  mutable kernel::Mutex mutex_;             // the servers, their settings, and which connection is whose; never held while the network is waited for
+  kernel::ConditionVariable idle_;          // a connection was released
   List<SharedPointer<Server>> servers_;
 };
 

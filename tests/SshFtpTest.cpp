@@ -22,11 +22,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "FakeSshServer.hpp"
 #include "Network/Ftp/FtpFileSystem.hpp"
 #include "Network/HostPort.hpp"
 #include "Network/HostTrust.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Ssh/SshKey.hpp"
 #include "Network/Ssh/SshWire.hpp"
+#include "SshKeyVectors.inc"
 
 using namespace network;
 using filesystem::DirectoryEntry;
@@ -203,6 +206,14 @@ static void test_host_trust() {
   CHECK(name.equals("example.org:0") && port == 22);
   split_host_port("example.org:70000", 22, &name, &port);
   CHECK(port == 22);
+  split_host_port("[2001:db8::1]:2222", 22, &name, &port);
+  CHECK(name.equals("[2001:db8::1]") && port == 2222);
+  split_host_port("[2001:db8::1]", 22, &name, &port);
+  CHECK(name.equals("[2001:db8::1]") && port == 22);
+  split_host_port("2001:db8::1", 22, &name, &port);   // (not port 1 of "2001:db8:")
+  CHECK(name.equals("2001:db8::1") && port == 22);
+  split_host_port("::1", 22, &name, &port);
+  CHECK(name.equals("::1") && port == 22);
   split_host_port("10.0.0.1:21", 22, &name, &port);
   CHECK(name.equals("10.0.0.1") && port == 21);
 }
@@ -568,6 +579,743 @@ static void test_filesystems_without_servers() {
   CHECK(FtpFileSystem::trust_key("Example.ORG", &key) && key.view().equals("ftps:example.org:21"));
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------- key files
+
+struct CountingRandom final : crypto::IRandom {
+  uint64_t state = 0x9E3779B97F4A7C15ull;
+  bool fill(ByteView out) override {
+    for (uint8_t& b : out) {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      b = static_cast<uint8_t>(state >> 24);
+    }
+    return true;
+  }
+};
+
+static fakessh::Bytes bytes_from(ConstByteView v) { return fakessh::Bytes(v.data(), v.data() + v.size()); }
+
+// Every signature the key can make is one a server accepts.
+static bool signs_well(const SshPrivateKey& key, TestAllocator& a) {
+  CountingRandom random;
+  static const char* const kAlgorithms[] = {"ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"};
+  const fakessh::Bytes data = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+  ByteBuffer blob(a);
+  if (!key.public_blob(&blob)) return false;
+  int made = 0;
+  for (const char* algorithm : kAlgorithms) {
+    ByteBuffer signature(a);
+    if (!key.can_sign(algorithm)) {
+      if (key.sign(algorithm, fakessh::view(data), random, &signature)) return false;
+      continue;
+    }
+    if (!key.sign(algorithm, fakessh::view(data), random, &signature)) return false;
+    if (!fakessh::verify_user_signature(algorithm, bytes_from(blob.view()), bytes_from(signature.view()), data)) return false;
+    fakessh::Bytes other = data;
+    other[0] ^= 1;
+    if (fakessh::verify_user_signature(algorithm, bytes_from(blob.view()), bytes_from(signature.view()), other)) return false;
+    ++made;
+  }
+  return made == (key.kind() == SshPrivateKey::Kind::Rsa ? 3 : 1);
+}
+
+static void test_ssh_key_files() {
+  TestAllocator a;
+  {
+    int ok = 0;
+    for (const SshKeyVector& v : kSshKeyVectors) {
+      const ConstByteView file(reinterpret_cast<const uint8_t*>(v.file), v.file_size);
+      SharedPointer<SshPrivateKey> key;
+      const Status s = SshPrivateKey::parse(file, v.passphrase, a, &key);
+      if (s != v.status) printf("key vector \"%s\": %s\n", v.name, filesystem::status_name(s));
+      CHECK(s == v.status);
+      CHECK((s == Status::Ok) == static_cast<bool>(key));
+      const bool wants_passphrase = v.passphrase[0] != 0 || v.status == Status::LoginRequired;
+      if (v.status == Status::Ok || v.status == Status::LoginRequired || v.status == Status::LoginFailed) CHECK(SshPrivateKey::is_encrypted(file) == wants_passphrase);
+      if (s != Status::Ok || !key) continue;
+      ++ok;
+      ByteBuffer blob(a);
+      CHECK(key->public_blob(&blob));
+      CHECK(blob.size() == v.public_size && memcmp(blob.view().data(), v.public_blob, v.public_size) == 0);
+      CHECK(key->algorithm().equals(v.algorithm) && key->bits() == v.bits);
+      uint8_t print[32], expect[32];
+      crypto::hash(crypto::HashKind::Sha256, blob.view(), expect);
+      CHECK(key->fingerprint(print) && memcmp(print, expect, 32) == 0);
+      CHECK(signs_well(*key, a));
+      // A protected file without its passphrase, and with another.
+      if (v.passphrase[0] != 0) {
+        SharedPointer<SshPrivateKey> none;
+        CHECK(SshPrivateKey::parse(file, "", a, &none) == Status::LoginRequired && !none);
+        CHECK(SshPrivateKey::parse(file, "not it", a, &none) == Status::LoginFailed && !none);
+      }
+    }
+    CHECK(ok >= 25);
+    // Cut short anywhere before its last line, a key file is not a key. With one bit wrong it is refused, or (the bit was in the comment, the
+    // padding or the text around the key) still the same key that signs correctly: never another one.
+    static const char* const kDamaged[] = {"ed25519 openssh", "ed25519 openssh aes256-ctr", "ed25519 chacha20-poly1305@openssh.com", "ed25519 aes256-gcm@openssh.com",
+                                           "ed25519 aes128-cbc", "rsa1024 openssh", "rsa2048 pkcs1", "rsa2048 pkcs8", "p256 sec1", "p384 pkcs8", "p521 openssh", "ed25519 pkcs8"};
+    for (const char* name : kDamaged) {
+      const SshKeyVector* v = nullptr;
+      for (const SshKeyVector& candidate : kSshKeyVectors)
+        if (strcmp(candidate.name, name) == 0) v = &candidate;
+      CHECK(v != nullptr);
+      if (!v) continue;
+      const std::string whole(v->file, v->file_size);
+      const size_t last_line = whole.find("-----END");
+      CHECK(last_line != std::string::npos);
+      int bad = 0;
+      const size_t step = whole.size() > 1200 ? 7 : v->passphrase[0] ? 3 : 1;   // (large keys and passphrases take their time)
+      // PKCS #8 keeps nothing but the seed of an Ed25519 key: a bit wrong in it is another key, and nothing in the file can tell.
+      const bool unchecked = strcmp(name, "ed25519 pkcs8") == 0;
+      for (size_t n = 0; n < last_line; n += step) {
+        SharedPointer<SshPrivateKey> key;
+        const Status s = SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(whole.data()), n), v->passphrase, a, &key);
+        bad += s == Status::Ok || key;
+      }
+      CHECK(bad == 0);
+      int wrong = 0, refused = 0;
+      for (size_t at = 0; at < whole.size(); at += step) {
+        std::string flipped = whole;
+        flipped[at] = static_cast<char>(flipped[at] ^ (1 << (at % 7)));
+        SharedPointer<SshPrivateKey> key;
+        const Status s = SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(flipped.data()), flipped.size()), v->passphrase, a, &key);
+        if (s != Status::Ok) {
+          ++refused;
+          wrong += static_cast<bool>(key);
+          continue;
+        }
+        ByteBuffer blob(a);
+        const bool same = key && key->public_blob(&blob) && blob.size() == v->public_size && memcmp(blob.view().data(), v->public_blob, v->public_size) == 0;
+        if ((!same && !unchecked) || (at % 5 == 0 && !signs_well(*key, a))) {
+          printf("key \"%s\": bit flipped in byte %zu gives another key\n", name, at);
+          ++wrong;
+        }
+      }
+      CHECK(wrong == 0);
+      CHECK(refused > 0);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------- SFTP against the fake server
+
+static SharedPointer<SshPrivateKey> vector_key(const char* name, TestAllocator& a, fakessh::Bytes* blob) {
+  for (const SshKeyVector& v : kSshKeyVectors) {
+    if (strcmp(v.name, name) != 0) continue;
+    SharedPointer<SshPrivateKey> key;
+    if (SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(v.file), v.file_size), v.passphrase, a, &key) != Status::Ok) break;
+    if (blob) blob->assign(v.public_blob, v.public_blob + v.public_size);
+    return key;
+  }
+  printf("FAILED: no key vector \"%s\"\n", name);
+  ++g_failed;
+  return SharedPointer<SshPrivateKey>();
+}
+
+struct ScriptedPrompter final : ISshPrompter {
+  explicit ScriptedPrompter(allocators::IAllocator& a) : allocator(a) {}
+  allocators::IAllocator& allocator;
+  std::vector<std::vector<std::string>> replies;   // one list of answers per call
+  size_t calls = 0;
+  bool give_up = false;
+  std::vector<std::string> seen;                   // "name|instruction|prompt:echo|..."
+  std::vector<std::string> banners;
+  bool answer(StringView host, StringView name, StringView instruction, const List<SshPrompt>& prompts, List<String>* answers) override {
+    std::string line = std::string(host.data(), host.size()) + "|" + std::string(name.data(), name.size()) + "|" + std::string(instruction.data(), instruction.size());
+    for (const SshPrompt& p : prompts.view()) line += "|" + std::string(p.text.view().data(), p.text.size()) + (p.echo ? ":1" : ":0");
+    seen.push_back(line);
+    if (give_up) return false;
+    const std::vector<std::string> mine = calls < replies.size() ? replies[calls] : std::vector<std::string>();
+    ++calls;
+    for (uint64_t i = 0; i < prompts.count(); ++i) {
+      String text(allocator);
+      if (i < mine.size() && !text.assign(StringView(mine[i].data(), mine[i].size()))) return false;
+      if (!answers->push_back(util::move(text))) return false;
+    }
+    return true;
+  }
+  void banner(StringView host, StringView text) override { banners.push_back(std::string(host.data(), host.size()) + ": " + std::string(text.data(), text.size())); }
+};
+
+// A fake server at sftp.test:22 and a filesystem to reach it with.
+struct SftpRig {
+  explicit SftpRig(TestAllocator& a) : net(a), trust(a), fs(net, a, random, trust), store(std::make_shared<fakessh::Store>()) {
+    auto shared = store;
+    net.serve("sftp.test:22", [shared]() { return std::make_unique<fakessh::Server>(shared); });
+  }
+  fakenet::FakeNetwork net;
+  CountingRandom random;
+  HostTrust trust;
+  SftpFileSystem fs;
+  std::shared_ptr<fakessh::Store> store;
+  Status touch() {   // any operation that needs the login
+    DirectoryEntry e;
+    return fs.stat("/sftp.test/home", &e);
+  }
+};
+
+static std::string read_whole(filesystem::IFile& f) {
+  std::string out(f.size() + 16, '\0');
+  uint64_t got = 0;
+  if (f.read(0, ByteView(reinterpret_cast<uint8_t*>(out.data()), out.size()), &got) != Status::Ok) return "<read failed>";
+  out.resize(got);
+  return out;
+}
+
+static void test_sftp_files() {
+  TestAllocator a;
+  {
+    SftpRig rig(a);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.fs.login_detail("sftp.test") == SshLoginDetail::None);
+    CHECK(rig.fs.create_directory("/sftp.test/home/alice/docs") == Status::Ok);
+    CHECK(rig.fs.login_detail("sftp.test") == SshLoginDetail::Success);
+    CHECK(rig.store->happened("none") && rig.store->happened("login password") && rig.store->happened("ext-info sent"));
+    CHECK(rig.fs.create_directory("/sftp.test/home/alice/docs") == Status::AlreadyExists);
+    // A file larger than one request and than the pipeline's depth.
+    std::string big(700000, 'x');
+    for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>('a' + (i * 7 + i / 1000) % 26);
+    {
+      UniquePointer<filesystem::IFile> f;
+      CHECK(rig.fs.open_file("/sftp.test/home/alice/docs/big.txt", filesystem::OpenMode::CreateTruncate, &f) == Status::Ok);
+      uint64_t wrote = 0;
+      CHECK(f && f->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(big.data()), big.size()), &wrote) == Status::Ok && wrote == big.size());
+      CHECK(f && f->size() == big.size());
+    }
+    {
+      UniquePointer<filesystem::IFile> f;
+      CHECK(rig.fs.open_file("/sftp.test/home/alice/docs/big.txt", filesystem::OpenMode::Read, &f) == Status::Ok);
+      CHECK(f && f->size() == big.size() && read_whole(*f) == big);
+      uint8_t tail[100];
+      uint64_t got = 0;
+      CHECK(f && f->read(big.size() - 10, ByteView(tail, sizeof tail), &got) == Status::Ok && got == 10 && memcmp(tail, big.data() + big.size() - 10, 10) == 0);
+      CHECK(f && f->write(0, ConstByteView(tail, 1), &got) == Status::ReadOnly);
+    }
+    DirectoryEntry e;
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs/big.txt", &e) == Status::Ok && e.size == big.size() && e.type == NodeType::File);
+    CHECK(e.unix_mode_known && e.unix_mode == 0644 && !e.read_only);
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs", &e) == Status::Ok && e.type == NodeType::Directory && e.unix_mode_known && e.unix_mode == 0755);
+    CHECK(rig.fs.stat("/sftp.test/home/alice/none", &e) == Status::NotFound);
+    // Permissions: one SETSTAT with the mode, with the mode and the time, and with the write bits taken off the mode that is given.
+    filesystem::MetadataChange change;
+    change.set_unix_mode = true;
+    change.unix_mode = 0640;
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/docs/big.txt", change) == Status::Ok);
+    CHECK(rig.store->count("setstat /home/alice/docs/big.txt") == 1 && rig.store->happened("setstat /home/alice/docs/big.txt flags 4"));
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs/big.txt", &e) == Status::Ok && e.unix_mode_known && e.unix_mode == 0640);
+    change.unix_mode = 04751;
+    change.set_modified = true;
+    change.modified = 1234567890;
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/docs/big.txt", change) == Status::Ok);
+    CHECK(rig.store->count("setstat /home/alice/docs/big.txt") == 2 && rig.store->happened("setstat /home/alice/docs/big.txt flags 12"));
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs/big.txt", &e) == Status::Ok && e.unix_mode == 04751 && e.modified == 1234567890);
+    change = filesystem::MetadataChange();
+    change.set_unix_mode = true;
+    change.unix_mode = 0666;
+    change.set_read_only = true;
+    change.read_only = true;
+    change.set_created = true;   // (left out next to the others)
+    change.created = 5;
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/docs/big.txt", change) == Status::Ok);
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs/big.txt", &e) == Status::Ok && e.unix_mode == 0444 && e.read_only);
+    change = filesystem::MetadataChange();
+    change.set_read_only = true;
+    change.read_only = false;
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/docs/big.txt", change) == Status::Ok);
+    CHECK(rig.fs.stat("/sftp.test/home/alice/docs/big.txt", &e) == Status::Ok && e.unix_mode == 0644 && !e.read_only);
+    change = filesystem::MetadataChange();
+    change.set_created = true;
+    const int before = rig.store->count("setstat");
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/docs/big.txt", change) == Status::Unsupported && rig.store->count("setstat") == before);
+    change = filesystem::MetadataChange();
+    change.set_unix_mode = true;
+    change.unix_mode = 0600;
+    CHECK(rig.fs.set_metadata("/sftp.test/home/alice/none", change) == Status::NotFound);
+    // The folder the login lands in.
+    String home(a);
+    CHECK(rig.fs.home_folder("sftp.test", &home) == Status::Ok && home.view().equals("/home/alice"));
+    CHECK(rig.store->happened("realpath /home/alice"));
+    CHECK(rig.fs.home_folder("", &home) == Status::InvalidPath);
+    // Listing: modes, and a link is what it points to.
+    {
+      std::lock_guard<std::mutex> hold(rig.store->m);
+      fakessh::Node link;
+      link.link = "big.txt";
+      link.mode = 0777;
+      rig.store->nodes["/home/alice/docs/link"] = link;
+      rig.store->nodes["/home/alice/docs/big.txt"].with_owner = true;
+    }
+    {
+      UniquePointer<filesystem::IDirectory> dir;
+      CHECK(rig.fs.open_directory("/sftp.test/home/alice/docs", &dir) == Status::Ok);
+      int files = 0;
+      for (int pass = 0; pass < 2 && dir; ++pass) {
+        while (dir->next(&e) == Status::Ok) {
+          ++files;
+          CHECK(e.type == NodeType::File && e.size == big.size() && e.unix_mode_known && e.unix_mode == 0644);
+          CHECK(e.name.view().equals("big.txt") || e.name.view().equals("link"));
+        }
+        dir->rewind();
+      }
+      CHECK(files == 4);
+    }
+    // Renaming and removing.
+    CHECK(rig.fs.rename("/sftp.test/home/alice/docs/big.txt", "/sftp.test/home/alice/docs/link") == Status::AlreadyExists);
+    CHECK(rig.fs.remove("/sftp.test/home/alice/docs") == Status::NotEmpty);
+    CHECK(rig.fs.remove("/sftp.test/home/alice/docs/link") == Status::Ok);
+    CHECK(rig.fs.rename("/sftp.test/home/alice/docs/big.txt", "/sftp.test/home/alice/docs/b") == Status::Ok);
+    CHECK(rig.fs.remove("/sftp.test/home/alice/docs/b") == Status::Ok && rig.fs.remove("/sftp.test/home/alice/docs") == Status::Ok);
+    CHECK(rig.fs.remove("/sftp.test/home/alice/docs") == Status::NotFound);
+    UniquePointer<filesystem::IFile> f;
+    CHECK(rig.fs.open_file("/sftp.test/home/alice", filesystem::OpenMode::Read, &f) == Status::IsADirectory);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/none", filesystem::OpenMode::Read, &f) == Status::NotFound);
+    CHECK(rig.store->connections == 1 && rig.fs.connection_count("sftp.test") == 1);
+    // A server whose attributes carry no permissions: the mode is not known.
+    rig.store->put_file("/home/alice/plain", fakenet::octets_of("abc"));
+    rig.store->no_permissions = true;
+    CHECK(rig.fs.stat("/sftp.test/home/alice/plain", &e) == Status::Ok && !e.unix_mode_known && e.unix_mode == 0 && e.size == 3);
+    rig.store->no_permissions = false;
+    // In pieces and with waits in between.
+    rig.fs.forget("sftp.test");
+    CHECK(rig.fs.connection_count("sftp.test") == 0 && rig.touch() == Status::LoginRequired);
+    rig.net.piece = 5;
+    rig.net.stutter = true;
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/plain", filesystem::OpenMode::Read, &f) == Status::Ok && f && read_whole(*f) == "abc");
+    f = UniquePointer<filesystem::IFile>();
+    CHECK(rig.store->connections == 2);
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_sftp_logins() {
+  TestAllocator a;
+  // A key of every kind: asked about first, then signed with.
+  static const struct { const char* key; const char* algorithm; } kKinds[] = {
+      {"ed25519 openssh", "ssh-ed25519"},          {"ed25519 openssh aes256-ctr", "ssh-ed25519"}, {"rsa2048 openssh", "rsa-sha2-512"},
+      {"rsa1024 openssh", "rsa-sha2-512"},         {"rsa3072 e=3 openssh", "rsa-sha2-512"},       {"rsa2048 pkcs8", "rsa-sha2-512"},
+      {"p256 openssh", "ecdsa-sha2-nistp256"},     {"p384 pkcs8", "ecdsa-sha2-nistp384"},         {"p521 sec1", "ecdsa-sha2-nistp521"}};
+  for (const auto& kind : kKinds) {
+    SftpRig rig(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key(kind.key, a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->password.clear();
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    rig.fs.set_identity("sftp.test", key);
+    const Status s = rig.touch();
+    if (s != Status::Ok) printf("publickey with \"%s\": %s\n", kind.key, filesystem::status_name(s));
+    CHECK(s == Status::Ok && rig.fs.login_detail("sftp.test") == SshLoginDetail::Success);
+    CHECK(rig.store->happened(std::string("publickey-query ") + kind.algorithm) && rig.store->happened(std::string("publickey-signed ") + kind.algorithm + " ok"));
+    CHECK(rig.store->happened("login publickey") && rig.store->count("publickey-signed") == 1 && rig.store->count("password") == 0);
+  }
+  // Which RSA signature: the best the server lists; SHA-256 when it lists nothing; SHA-1 only when it says that is all it has.
+  static const struct { bool ext; const char* algs; const char* expect; } kRsa[] = {
+      {true, "rsa-sha2-256,ssh-rsa", "rsa-sha2-256"}, {true, "ssh-rsa,rsa-sha2-256,rsa-sha2-512", "rsa-sha2-512"}, {true, "ssh-rsa", "ssh-rsa"},
+      {false, "rsa-sha2-512,rsa-sha2-256,ssh-rsa", "rsa-sha2-256"}};
+  for (const auto& c : kRsa) {
+    SftpRig rig(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key("rsa2048 pkcs1", a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->ext_info = c.ext;
+    rig.store->sig_algs = c.algs;
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened(std::string("publickey-signed ") + c.expect + " ok"));
+    CHECK(rig.store->count("publickey-signed") == 1);
+  }
+  {   // a server without the extension list that only takes SHA-1: tried after SHA-256 was turned down
+    SftpRig rig(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key("rsa2048 pkcs1", a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->ext_info = false;
+    rig.store->sig_algs = "ssh-rsa";
+    rig.store->password.clear();
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("publickey-query rsa-sha2-256") && rig.store->happened("publickey-signed ssh-rsa ok"));
+  }
+  {   // a key the server does not know: the password is next
+    SftpRig rig(a);
+    fakessh::Bytes blob, other;
+    SharedPointer<SshPrivateKey> key = vector_key("ed25519 openssh", a, &blob);
+    vector_key("p256 openssh", a, &other);
+    rig.store->keys.push_back(other);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("publickey-query ssh-ed25519") && rig.store->count("publickey-signed") == 0);
+    CHECK(rig.store->happened("login password"));
+    // ... and without a password that is right, the login fails.
+    rig.fs.set_credentials("sftp.test", "alice", "wrong");
+    CHECK(rig.touch() == Status::LoginFailed && rig.fs.login_detail("sftp.test") == SshLoginDetail::Refused);
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::LoginFailed);   // (the key was offered and refused)
+    rig.fs.set_identity("sftp.test", SharedPointer<SshPrivateKey>());
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::NothingToOffer);
+  }
+  {   // a signature the server finds bad
+    SftpRig rig(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key("ed25519 openssh", a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->password.clear();
+    rig.store->flip_session_id = true;
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::LoginFailed && rig.store->happened("publickey-signed ssh-ed25519 bad") && rig.store->logins == 0);
+    CHECK(rig.fs.login_detail("sftp.test") == SshLoginDetail::Refused);
+    // The server answers the question about one key with another: nothing is signed.
+    rig.store->flip_session_id = false;
+    rig.store->pk_ok_wrong_key = true;
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() != Status::Ok && rig.store->count("publickey-signed") == 1 && rig.store->logins == 0);
+  }
+  {   // keyboard-interactive: two rounds, asked of the user
+    SftpRig rig(a);
+    ScriptedPrompter prompter(a);
+    rig.store->password.clear();
+    rig.store->interactive.push_back({"Login", "Who are you", {{"Password: ", false}, {"Favourite colour: ", true}}, {"pw1", "green"}});
+    rig.store->interactive.push_back({"Second factor", "", {{"Code: ", true}}, {"123456"}});
+    rig.store->banner = "Authorized use only.\n";
+    prompter.replies = {{"pw1", "green"}, {"123456"}};
+    rig.fs.set_prompter(&prompter);
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login keyboard-interactive"));
+    CHECK(prompter.seen.size() == 2 && prompter.seen[0] == "sftp.test|Login|Who are you|Password: :0|Favourite colour: :1" && prompter.seen[1] == "sftp.test|Second factor||Code: :1");
+    CHECK(prompter.banners.size() == 1 && prompter.banners[0] == "sftp.test: Authorized use only.\n");
+    String banner(a);
+    CHECK(rig.fs.banner("sftp.test", &banner) && banner.view().equals("Authorized use only.\n"));
+    CHECK(!rig.fs.banner("other.test", &banner));
+    // A wrong answer: asked again (a new exchange), then right.
+    rig.fs.forget("sftp.test");
+    prompter.replies = {{"pw1", "red"}, {"123456"}, {"pw1", "green"}, {"123456"}};
+    prompter.calls = 0;
+    prompter.seen.clear();
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::Ok && prompter.seen.size() == 4 && rig.store->count("keyboard-interactive") == 3);
+    // The user gives up.
+    rig.fs.forget("sftp.test");
+    prompter.give_up = true;
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::Cancelled);
+    rig.fs.set_prompter(nullptr);
+  }
+  {   // keyboard-interactive without anybody to ask: one hidden prompt is answered with the password; anything else cannot be
+    SftpRig rig(a);
+    rig.store->password.clear();
+    rig.store->interactive.push_back({"", "", {{"Password: ", false}}, {"pam-secret"}});
+    rig.fs.set_credentials("sftp.test", "alice", "pam-secret");
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("answer pam-secret") && rig.store->happened("login keyboard-interactive"));
+    rig.fs.set_credentials("sftp.test", "alice", "wrong");
+    CHECK(rig.touch() == Status::LoginFailed && rig.store->count("answer wrong") == 1);   // (not tried again and again)
+    rig.store->interactive[0].prompts = {{"Code: ", true}};
+    rig.fs.set_credentials("sftp.test", "alice", "pam-secret");
+    CHECK(rig.touch() == Status::LoginRequired && rig.store->count("answer pam-secret") == 1);
+    rig.store->interactive[0].prompts = {{"Password: ", false}, {"Again: ", false}};
+    rig.fs.set_credentials("sftp.test", "alice", "pam-secret");
+    CHECK(rig.touch() == Status::LoginRequired && rig.store->count("answer pam-secret") == 1);
+  }
+  {   // several methods in a row: the key, then the questions
+    SftpRig rig(a);
+    ScriptedPrompter prompter(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key("p256 openssh", a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->interactive.push_back({"", "", {{"Code: ", true}}, {"42"}});
+    rig.store->sequence = {"publickey", "keyboard-interactive"};
+    prompter.replies = {{"42"}};
+    rig.fs.set_prompter(&prompter);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("partial publickey") && rig.store->happened("login keyboard-interactive"));
+    CHECK(rig.store->count("password") == 0 && rig.store->count("publickey-signed") == 1);
+    // ... the key, then the password
+    rig.store->sequence = {"publickey", "password"};
+    rig.fs.forget("sftp.test");
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_identity("sftp.test", key);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login password") && rig.store->count("publickey-signed") == 2);
+    // ... and with the second one missing: the key was taken, but there is no password
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::LoginRequired && rig.store->count("partial publickey") == 3);
+    // ... or wrong
+    rig.fs.set_credentials("sftp.test", "alice", "nope");
+    CHECK(rig.touch() == Status::LoginFailed);
+    rig.fs.set_prompter(nullptr);
+  }
+  {   // "none" is enough (a server without logins), and a server with only methods that are not there
+    SftpRig rig(a);
+    rig.store->none_ok = true;
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login none"));
+    rig.store->none_ok = false;
+    rig.store->methods_override = "hostbased,gssapi-with-mic";
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.touch() == Status::Unsupported && rig.fs.login_detail("sftp.test") == SshLoginDetail::NoCommonMethod && rig.store->count("password") == 0);
+  }
+  {   // the password has run out
+    SftpRig rig(a);
+    rig.store->password_expired = true;
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.touch() == Status::LoginFailed && rig.fs.login_detail("sftp.test") == SshLoginDetail::PasswordExpired);   // nobody to ask
+    CHECK(rig.store->count("password-change") == 0);
+    ScriptedPrompter prompter(a);
+    rig.fs.set_prompter(&prompter);
+    prompter.replies = {{"short", "short"}, {"long enough", "long enuogh"}, {"long enough", "long enough"}};
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    const Status s = rig.touch();
+    CHECK(s == Status::Ok && rig.store->happened("password-change too short") && rig.store->happened("password-change ok"));
+    CHECK(rig.store->count("password-change") == 2);   // (two new passwords that differ are not sent)
+    CHECK(prompter.seen.size() == 3 && rig.store->password == "long enough");
+    for (const std::string& line : prompter.seen) CHECK(line.find(":1") == std::string::npos);   // (none of it is shown as typed)
+    // The new password is the login from now on: the next connection is made with it.
+    rig.store->drop_countdown = 0;
+    CHECK(rig.touch() == Status::Ok && rig.store->connections == 3 && rig.store->count("password ok") == 1);
+    // The user gives up on the change.
+    rig.store->password_expired = true;
+    prompter.give_up = true;
+    rig.fs.set_credentials("sftp.test", "alice", "long enough");
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::Cancelled);
+    // A server that asks for a change and then refuses it.
+    prompter.give_up = false;
+    prompter.calls = 0;
+    prompter.replies = {{"another one", "another one"}};
+    rig.store->change_unsupported = true;
+    rig.fs.set_credentials("sftp.test", "alice", "long enough");
+    CHECK(rig.touch() == Status::LoginFailed && rig.store->password == "long enough");
+    rig.fs.set_prompter(nullptr);
+  }
+  // Messages of the login that are cut short or absurd end it; none is read past its end.
+  static const char* const kFaults[] = {"failure-truncated", "info-truncated", "info-huge", "pkok-truncated", "banner-truncated", "changereq-truncated", "success-to-query"};
+  for (const char* fault : kFaults) {
+    SftpRig rig(a);
+    ScriptedPrompter prompter(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key("ed25519 openssh", a, &blob);
+    rig.store->keys.push_back(blob);
+    rig.store->banner = "Hello";
+    rig.store->fault = fault;
+    const std::string which = fault;
+    if (which.rfind("info", 0) == 0) {
+      rig.store->keys.clear();
+      rig.store->password.clear();
+      rig.store->interactive.push_back({"", "", {{"Code: ", true}}, {"1"}});
+    }
+    if (which == "changereq-truncated") {
+      rig.store->keys.clear();
+      rig.store->password_expired = true;
+    }
+    prompter.replies = {{"1"}, {"1"}, {"1"}};
+    rig.fs.set_prompter(&prompter);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_identity("sftp.test", key);
+    const Status s = rig.touch();
+    if (s == Status::Ok) printf("fault %s: the login went through\n", fault);
+    CHECK(s != Status::Ok && rig.store->logins == 0);
+    rig.fs.set_prompter(nullptr);
+  }
+  {   // a server that never stops asking
+    SftpRig rig(a);
+    rig.store->password.clear();
+    rig.store->interactive.push_back({"", "", {{"Password: ", false}}, {"x"}});
+    rig.store->endless_interactive = true;
+    rig.fs.set_credentials("sftp.test", "alice", "x");
+    CHECK(rig.touch() != Status::Ok && rig.store->logins == 0);
+  }
+  // One bit wrong in any message of a login (banner, key question, key answer, questions, the channel and the SFTP greeting): the
+  // operation ends one way or the other, and nothing is read out of bounds (the sanitizers watch).
+  {
+    int ok = 0, failed = 0;
+    for (int packet = 0; packet < 12; ++packet) {
+      for (size_t byte = 0; byte < 40; byte += (byte < 12 ? 1 : 5)) {
+        SftpRig rig(a);
+        ScriptedPrompter prompter(a);
+        fakessh::Bytes blob;
+        SharedPointer<SshPrivateKey> key = vector_key("ed25519 openssh", a, &blob);
+        rig.store->keys.push_back(blob);
+        rig.store->banner = "Hello";
+        rig.store->interactive.push_back({"Title", "Text", {{"Code: ", true}, {"Pin: ", false}}, {"1", "2"}});
+        rig.store->sequence = {"publickey", "keyboard-interactive"};
+        rig.store->flip_packet = packet;
+        rig.store->flip_byte = byte;
+        rig.store->flip_bit = static_cast<uint8_t>((packet + byte) % 8);
+        prompter.replies = {{"1", "2"}, {"1", "2"}, {"1", "2"}, {"1", "2"}};
+        rig.fs.set_prompter(&prompter);
+        rig.fs.set_credentials("sftp.test", "alice", "secret");
+        rig.fs.set_identity("sftp.test", key);
+        String home(a);
+        const Status s = rig.fs.home_folder("sftp.test", &home);
+        if (s == Status::Ok) {
+          ++ok;
+          CHECK(!home.empty() && home.view()[0] == '/');
+        } else {
+          ++failed;
+        }
+        rig.fs.set_prompter(nullptr);
+      }
+    }
+    CHECK(failed > 50 && ok + failed > 100);
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_sftp_connections() {
+  TestAllocator a;
+  {   // One connection (as it is unless asked otherwise): a file is open for writing, its folder is listed meanwhile, then it is written
+    SftpRig rig(a);   // and closed - nothing waits, everything shares the one connection.
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    UniquePointer<filesystem::IFile> f, g;
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/up.bin", filesystem::OpenMode::CreateTruncate, &f) == Status::Ok && f);
+    UniquePointer<filesystem::IDirectory> dir;
+    CHECK(rig.fs.open_directory("/sftp.test/home/alice", &dir) == Status::Ok);
+    DirectoryEntry e;
+    int seen = 0;
+    while (dir && dir->next(&e) == Status::Ok) seen += e.name.view().equals("up.bin");
+    CHECK(seen == 1);
+    uint64_t wrote = 0;
+    CHECK(f && f->write(0, StringView("first ").bytes(), &wrote) == Status::Ok && wrote == 6);
+    CHECK(rig.fs.stat("/sftp.test/home/alice/up.bin", &e) == Status::Ok && e.size == 6);
+    String home(a);
+    CHECK(rig.fs.home_folder("sftp.test", &home) == Status::Ok);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/second.bin", filesystem::OpenMode::CreateTruncate, &g) == Status::Ok && g);   // a second file: the same connection
+    CHECK(g && g->write(0, StringView("other").bytes(), &wrote) == Status::Ok);
+    CHECK(f && f->write(6, StringView("second").bytes(), &wrote) == Status::Ok && wrote == 6);
+    dir->rewind();
+    seen = 0;
+    while (dir && dir->next(&e) == Status::Ok) ++seen;
+    CHECK(seen == 2);
+    f = UniquePointer<filesystem::IFile>();
+    g = UniquePointer<filesystem::IFile>();
+    dir = UniquePointer<filesystem::IDirectory>();
+    CHECK(rig.store->connections == 1 && rig.store->logins == 1 && rig.fs.connection_count("sftp.test") == 1);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/up.bin", filesystem::OpenMode::Read, &f) == Status::Ok && f && read_whole(*f) == "first second");
+  }
+  {   // Three connections: each open file gets its own while there are any; the fourth file and everything else share
+    SftpRig rig(a);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_connection_limit("sftp.test", 3);
+    for (int i = 0; i < 4; ++i) rig.store->put_file("/home/alice/f" + std::to_string(i), fakenet::octets_of("file " + std::to_string(i)));
+    UniquePointer<filesystem::IFile> files[4];
+    for (int i = 0; i < 4; ++i) {
+      const std::string path = "/sftp.test/home/alice/f" + std::to_string(i);
+      CHECK(rig.fs.open_file(StringView(path.data(), path.size()), filesystem::OpenMode::Read, &files[i]) == Status::Ok);
+      CHECK(rig.store->connections == (i < 3 ? i + 1 : 3));
+    }
+    {
+      std::lock_guard<std::mutex> hold(rig.store->m);
+      CHECK(rig.store->opens_by_connection[1] + rig.store->opens_by_connection[2] + rig.store->opens_by_connection[3] == 4);
+      CHECK(rig.store->opens_by_connection[1] >= 1 && rig.store->opens_by_connection[2] >= 1 && rig.store->opens_by_connection[3] >= 1);
+    }
+    DirectoryEntry e;
+    CHECK(rig.fs.stat("/sftp.test/home/alice/f0", &e) == Status::Ok && rig.store->connections == 3 && rig.fs.connection_count("sftp.test") == 3);
+    for (int i = 3; i >= 0; --i) CHECK(files[i] && read_whole(*files[i]) == "file " + std::to_string(i));
+    // The limit is lowered: connections go as their files are closed.
+    rig.fs.set_connection_limit("sftp.test", 1);
+    for (auto& f : files) f = UniquePointer<filesystem::IFile>();
+    CHECK(rig.fs.stat("/sftp.test/home/alice/f0", &e) == Status::Ok);
+    CHECK(rig.fs.connection_count("sftp.test") == 1 && rig.store->connections == 3);
+    // A connection over the limit stays while a file is open on it.
+    rig.fs.set_connection_limit("sftp.test", 2);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/f0", filesystem::OpenMode::Read, &files[0]) == Status::Ok);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/f1", filesystem::OpenMode::Read, &files[1]) == Status::Ok && rig.fs.connection_count("sftp.test") == 2);
+    rig.fs.set_connection_limit("sftp.test", 1);
+    CHECK(rig.fs.connection_count("sftp.test") == 2 && files[1] && read_whole(*files[1]) == "file 1" && files[0] && read_whole(*files[0]) == "file 0");
+    files[1] = UniquePointer<filesystem::IFile>();
+    CHECK(rig.fs.connection_count("sftp.test") == 1 && files[0] && read_whole(*files[0]) == "file 0");
+    files[0] = UniquePointer<filesystem::IFile>();
+    // Out of range: 1 to 10.
+    rig.fs.set_connection_limit("sftp.test", 0);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/f0", filesystem::OpenMode::Read, &files[0]) == Status::Ok);
+    CHECK(rig.fs.open_file("/sftp.test/home/alice/f1", filesystem::OpenMode::Read, &files[1]) == Status::Ok && rig.fs.connection_count("sftp.test") == 1);
+    rig.fs.set_connection_limit("sftp.test", 1000);
+    UniquePointer<filesystem::IFile> many[12];
+    for (auto& f : many) CHECK(rig.fs.open_file("/sftp.test/home/alice/f2", filesystem::OpenMode::Read, &f) == Status::Ok);
+    CHECK(rig.fs.connection_count("sftp.test") == 10);
+    // Forgetting the server closes all of them; files that were open answer that the connection is gone.
+    rig.fs.forget("sftp.test");
+    CHECK(rig.fs.connection_count("sftp.test") == 0);
+    uint8_t buffer[8];
+    uint64_t got = 0;
+    CHECK(many[0] && many[0]->read(0, ByteView(buffer, 8), &got) == Status::Network);
+    CHECK(rig.touch() == Status::LoginRequired);
+  }
+  {   // A connection that dropped while it was idle: what is asked next is done on a new one. One that drops again says so.
+    SftpRig rig(a);
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.touch() == Status::Ok && rig.store->connections == 1);
+    rig.store->drop_countdown = 0;
+    CHECK(rig.touch() == Status::Ok && rig.store->connections == 2 && rig.fs.connection_count("sftp.test") == 1);
+    // A changed login is used for the next operation, on a new connection.
+    rig.fs.set_credentials("sftp.test", "alice", "wrong");
+    CHECK(rig.touch() == Status::LoginFailed && rig.store->connections == 3);
+  }
+  {   // Through a proxy: the only address connected to is the proxy's.
+    SftpRig rig(a);
+    auto shared = rig.store;
+    bool mismatch = false;
+    rig.net.serve("proxy.test:1080", [shared, &mismatch]() {
+      auto peer = std::make_unique<fakenet::ScriptedPeer>();
+      peer->mismatch = &mismatch;
+      std::vector<uint8_t> request = {5, 1, 0, 3, 9};
+      for (char c : std::string("sftp.test")) request.push_back(static_cast<uint8_t>(c));
+      request.push_back(0);
+      request.push_back(22);
+      peer->steps.push_back({{5, 1, 0}, {5, 0}});
+      peer->steps.push_back({request, {5, 0, 0, 1, 10, 0, 0, 9, 0, 22}});
+      peer->then = std::make_unique<fakessh::Server>(shared);
+      return peer;
+    });
+    ProxySettings proxy(a);
+    proxy.kind = ProxyKind::Socks5;
+    CHECK(proxy.host.assign("proxy.test"));
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    rig.fs.set_proxy("sftp.test", proxy);
+    String home(a);
+    CHECK(rig.fs.home_folder("sftp.test", &home) == Status::Ok && home.view().equals("/home/alice") && !mismatch);
+    CHECK(rig.net.connects.size() == 1 && rig.net.connects[0] == "proxy.test:1080");
+    // A proxy that is not there: no connection around it.
+    CHECK(proxy.host.assign("gone.test"));
+    rig.fs.set_proxy("sftp.test", proxy);
+    CHECK(rig.touch() == Status::Network && rig.net.connects.size() == 2 && rig.net.connects[1] == "gone.test:1080");
+    // Without a proxy again.
+    proxy.kind = ProxyKind::None;
+    rig.fs.set_proxy("sftp.test", proxy);
+    CHECK(rig.touch() == Status::Ok && rig.net.connects.back() == "sftp.test:22");
+  }
+  {   // A server named by its IPv6 address: in square brackets with a port, or bare. Through a proxy it is sent as an address.
+    SftpRig rig(a);
+    auto shared = rig.store;
+    bool mismatch = false;
+    rig.net.serve("[fd00::5]:2222", [shared]() { return std::make_unique<fakessh::Server>(shared); });
+    rig.net.serve("fd00::5:22", [shared]() { return std::make_unique<fakessh::Server>(shared); });   // (the fake network's name for "fd00::5", port 22)
+    rig.net.serve("proxy.test:1080", [shared, &mismatch]() {
+      auto peer = std::make_unique<fakenet::ScriptedPeer>();
+      peer->mismatch = &mismatch;
+      peer->steps.push_back({{5, 1, 0}, {5, 0}});
+      peer->steps.push_back({{5, 1, 0, 4, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0x08, 0xAE}, {5, 0, 0, 1, 10, 0, 0, 9, 0, 22}});
+      peer->then = std::make_unique<fakessh::Server>(shared);
+      return peer;
+    });
+    rig.fs.set_credentials("[fd00::5]:2222", "alice", "secret");
+    rig.fs.set_credentials("fd00::5", "alice", "secret");
+    DirectoryEntry e;
+    CHECK(rig.fs.stat("/[fd00::5]:2222/home/alice", &e) == Status::Ok && rig.net.connects.back() == "[fd00::5]:2222");
+    CHECK(rig.fs.stat("/fd00::5/home/alice", &e) == Status::Ok && rig.net.connects.back() == "fd00::5:22");
+    String key(a);
+    CHECK(SftpFileSystem::trust_key("[FD00::5]:2222", &key) && key.view().equals("sftp:[fd00::5]:2222"));
+    ProxySettings proxy(a);
+    proxy.kind = ProxyKind::Socks5;
+    CHECK(proxy.host.assign("proxy.test"));
+    rig.fs.set_proxy("[fd00::5]:2222", proxy);
+    CHECK(rig.fs.stat("/[fd00::5]:2222/home/alice", &e) == Status::Ok && rig.net.connects.back() == "proxy.test:1080" && !mismatch);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_ssh_wire();
   test_host_trust();
@@ -575,6 +1323,10 @@ int main() {
   test_sftp_attributes();
   test_sftp_status();
   test_filesystems_without_servers();
+  test_ssh_key_files();
+  test_sftp_files();
+  test_sftp_logins();
+  test_sftp_connections();
   if (g_failed) {
     printf("%d checks failed\n", g_failed);
     return 1;

@@ -22,8 +22,10 @@
 // Cancel (and Escape, and the close button) leaves the saved sites exactly as they were - so a site deleted by mistake is back after Cancel.
 // A password is never part of a site: the server asks for it when the connection is made.
 #pragma once
+#include "Desktop/FileDialog.hpp"
 #include "Desktop/TransferSites.hpp"
 #include "Gui/Controls/Button.hpp"
+#include "Gui/Controls/CheckBox.hpp"
 #include "Gui/Controls/DropDown.hpp"
 #include "Gui/Controls/Label.hpp"
 #include "Gui/Controls/ListView.hpp"
@@ -35,7 +37,7 @@ namespace desktop {
 
 class SiteManager : public gui::Frame {
  public:
-  static constexpr int32_t kWidth = 680, kHeight = 380;
+  static constexpr int32_t kWidth = 720, kHeight = 640;
 
   explicit SiteManager(allocators::IAllocator& allocator);
 
@@ -46,6 +48,16 @@ class SiteManager : public gui::Frame {
   bool accepted() const { return __atomic_load_n(&accepted_, __ATOMIC_ACQUIRE); }
   bool connect_requested() const { return __atomic_load_n(&connect_, __ATOMIC_ACQUIRE); }
   uint32_t site_id() const { return site_id_; }
+  // Where "Browse..." looks for a key file (nullptr: the button is disabled), and where its problems are shown. Both must outlive this window.
+  void set_file_system(filesystem::IFileSystem* fs);
+  void set_notices(gui::NoticeDialog* notices) { key_dialog_.set_notices(notices); }
+  void set_clock(const uint64_t* now_us) { key_dialog_.set_clock(now_us); list_.set_clock(now_us); }
+  // Passwords are kept in the vault of the sites, which must be open for that. When save() finds it closed it keeps the window open, sets
+  // needs_vault(), and runs this handler: whoever listens opens the vault (asks for the master password) and then calls save_again().
+  void on_vault_needed(gui::Handler handler) { vault_needed_ = handler; }
+  bool needs_vault() const { return needs_vault_; }
+  // Goes on with the OK or Connect that waited for the vault.
+  void save_again();
 
   // The buttons. new_site() adds a site with a name of its own and chooses it; delete_site() takes the chosen one away; save() checks the
   // sites and writes them (false, with the reason in message(), if one is not right or could not be written).
@@ -70,6 +82,18 @@ class SiteManager : public gui::Frame {
   gui::Button& connect_button() { return connect_button_; }
   gui::Button& ok_button() { return ok_; }
   gui::Button& cancel_button() { return cancel_; }
+  gui::TextBox& password_box() { return password_; }
+  gui::TextBox& key_box() { return key_; }
+  gui::Button& browse_button() { return browse_; }
+  gui::DropDown& proxy_box() { return proxy_; }
+  gui::TextBox& proxy_host_box() { return proxy_host_; }
+  gui::TextBox& proxy_port_box() { return proxy_port_; }
+  gui::TextBox& proxy_user_box() { return proxy_user_; }
+  gui::TextBox& proxy_password_box() { return proxy_password_; }
+  gui::CheckBox& active_box() { return active_; }
+  gui::TextBox& connections_box() { return connections_; }
+  gui::Label& note_label() { return note_; }
+  FileDialog& key_dialog() { return key_dialog_; }
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -90,12 +114,30 @@ class SiteManager : public gui::Frame {
   void fill_list(int32_t choose);
   bool check(uint64_t index);    // one working site; false with message()
   void complain(uint64_t index, StringView text);
+  void browse_now();
+  void key_picked();
+  // What was typed into the password boxes of a site, until the sites are saved.
+  struct Typed {
+    explicit Typed(allocators::IAllocator& allocator) : password(allocator), proxy_password(allocator) {}
+    String password, proxy_password;
+    bool has_password = false, has_proxy_password = false;
+  };
+  bool save_secrets();
 
   gui::ListView list_;
   gui::Label name_label_, protocol_label_, host_label_, port_label_, logon_label_, user_label_, remote_label_, local_label_, note_, message_;
   gui::TextBox name_, host_, port_, user_, remote_, local_;
   gui::DropDown protocol_, logon_;
   gui::Button new_, delete_, connect_button_, ok_, cancel_;
+  gui::Label password_label_, key_label_, section_, proxy_label_, proxy_host_label_, proxy_port_label_, proxy_user_label_, proxy_password_label_, connections_label_;
+  gui::TextBox password_, key_, proxy_host_, proxy_port_, proxy_user_, proxy_password_, connections_;
+  gui::Button browse_;
+  gui::DropDown proxy_;
+  gui::CheckBox active_;
+  FileDialog key_dialog_;
+  List<Typed> typed_;            // beside working_
+  gui::Handler vault_needed_;
+  bool needs_vault_ = false, connect_wanted_ = false, has_files_ = false;
   TransferSites* sites_ = nullptr;
   List<Site> working_;           // in the order of the list
   int32_t current_ = -1;         // the site in the form

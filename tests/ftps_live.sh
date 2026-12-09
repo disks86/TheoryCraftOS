@@ -5,7 +5,10 @@
 # the login (good, wrong, anonymous, refused anonymous), listing, reading (also from the middle of a file), writing, appending, creating, renaming
 # and deleting, a multi-megabyte file in both directions, modification times (listed, and set with MFMT), a certificate that waits to be
 # confirmed, the security choice per server (explicit and implicit TLS forced, and plain FTP against a server without TLS: the whole list of
-# checks again), and the failures. Not part of run_host_tests.sh.
+# checks again), active mode (the server connects back: the whole list again with and without TLS, and each mode as the fallback of the
+# other), IPv6 on ::1 (passive and active, with and without TLS), Unix permissions (listed, set with SITE CHMOD and with MFF), the home
+# folder, two transfers at once on two connections, a SOCKS5, SOCKS4a and HTTP CONNECT proxy (tests/proxy_test_server.py), and the failures.
+# Not part of run_host_tests.sh.
 # Usage: tests/ftps_live.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -94,21 +97,21 @@ suite() {
     # LIST says "Sep  9  2001" for an old file (the day, no time) and "Mon DD HH:MM" for a recent one (no year, no seconds), in UTC.
     check "set the time (no MFMT)"  'FAILED.*unsupported' $U touch $S/hello.txt 1000000000
     touch -d @1000000000 "$root/hello.txt"; touch -d @$recent "$root/sub/inner.txt"; touch -d @1000000000 "$root/sub"
-    check "old date in a listing"   'hello.txt 11 mtime=999993600$' $U ls $S
-    check "old date of a folder"    'sub/ 0 mtime=999993600$' $U ls $S
+    check "old date in a listing"   'hello.txt 11 mtime=999993600 mode=[0-7]+$' $U ls $S
+    check "old date of a folder"    'sub/ 0 mtime=999993600 mode=[0-7]+$' $U ls $S
     check "old date in stat"        'hello.txt file 11 mtime=999993600' $U stat $S/hello.txt
-    check "recent date in a listing" "inner.txt 7 mtime=$((recent - recent % 60))\$" $U ls $S/sub
+    check "recent date in a listing" "inner.txt 7 mtime=$((recent - recent % 60)) mode=[0-7]+\$" $U ls $S/sub
     check "recent date in stat"     "inner.txt file 7 mtime=$((recent - recent % 60))" $U stat $S/sub/inner.txt
   else
     touch -d @$recent "$root/sub/inner.txt"
-    check "time in a listing"       "inner.txt 7 mtime=$recent\$" $U ls $S/sub
+    check "time in a listing"       "inner.txt 7 mtime=$recent mode=[0-7]+\$" $U ls $S/sub
     check "time in stat"            "inner.txt file 7 mtime=$recent" $U stat $S/sub/inner.txt
     check "set the time"            '^$' $U touch $S/hello.txt 1000000000
-    check "set time in a listing"   'hello.txt 11 mtime=1000000000$' $U ls $S
+    check "set time in a listing"   'hello.txt 11 mtime=1000000000 mode=[0-7]+$' $U ls $S
     check "set time in stat"        'hello.txt file 11 mtime=1000000000' $U stat $S/hello.txt
     [ "$(stat -c %Y "$root/hello.txt")" = 1000000000 ] && { pass=$((pass + 1)); echo "ok   set time on the server's disk"; } || { fail=$((fail + 1)); echo "FAIL set time on the server's disk"; }
     touch -d @1234567890 "$root/sub"   # (pyftpdlib's MFMT takes files only)
-    check "folder time in a listing" 'sub/ 0 mtime=1234567890$' $U ls $S
+    check "folder time in a listing" 'sub/ 0 mtime=1234567890 mode=[0-7]+$' $U ls $S
     check "set time, missing file"  'FAILED.*not found' $U touch $S/missing 1000000000
   fi
   check "read-only flag: not FTP's" 'FAILED.*unsupported' $U readonly $S/hello.txt 1
@@ -128,7 +131,7 @@ if [ "${1:-}" = "--implicit-suite" ]; then   # (inside the network namespace)
 fi
 
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/FtpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
-  src/FileSystem/FileSystemTypes.cpp src/Network/Ftp/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/Dhcp/*.cpp \
+  src/FileSystem/FileSystemTypes.cpp src/Network/Ftp/*.cpp src/Network/Proxy/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/Dhcp/*.cpp \
   src/Network/Dns/*.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Checksum.cpp \
   src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp -o "$tool" 2>&1 | grep -E "error" -A3
 [ -x "$tool" ] || exit 1
@@ -210,6 +213,178 @@ check "plain: anonymous refused" 'FAILED.*login required' --security plain ls /1
 stop_server
 
 check "unreachable server"     'FAILED.*network error' $U ls /127.0.0.1:1
+
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; }
+logins() { grep -c "logged in" "$work/server-$1.log"; }
+
+# Permissions, the home folder, two files at once: $1 host:port, $2 the server's port (for its log), $3 "list" without MLSD; $SEC as above.
+extras() {
+  local S=/$1 U="--user alice --password secret ${SEC:-}"
+  check "home folder"                '^home /$' $U home $S
+  chmod 644 "$root/hello.txt"; chmod 755 "$root/sub"
+  check "permissions in a listing"   'hello.txt 11 mtime=[0-9]+ mode=0644$' $U ls $S
+  check "permissions of a folder"    'sub/ 0 mtime=[0-9]+ mode=0755$' $U ls $S
+  check "permissions in stat"        'hello.txt file 11 mtime=[0-9]+ mode=0644' $U stat $S/hello.txt
+  check "chmod"                      '^$' $U chmod $S/hello.txt 640
+  [ "$(stat -c %a "$root/hello.txt")" = 640 ] && ok "chmod on the server's disk" || bad "chmod on the server's disk"
+  check "permissions after chmod"    'hello.txt file 11 mtime=[0-9]+ mode=0640' $U stat $S/hello.txt
+  check "chmod of a folder"          '^$' $U chmod $S/sub 750
+  [ "$(stat -c %a "$root/sub")" = 750 ] && ok "folder chmod on the server's disk" || bad "folder chmod on the server's disk"
+  check "chmod, missing file"        'FAILED.*not found' $U chmod $S/missing 600
+  check "chmod, anonymous"           'FAILED' ${SEC:-} chmod $S/hello.txt 600
+  chmod 644 "$root/hello.txt"; chmod 755 "$root/sub"
+  # Two files open at once, read in turns.
+  head -c 2000000 /dev/urandom > "$root/one.bin"; head -c 2500000 /dev/urandom > "$root/two.bin"
+  local before; before=$(logins $2)
+  check "two downloads at once, two connections" '^pair 2000000 2500000$' $U --limit 2 pair $S/one.bin $S/two.bin "$work/one.back" "$work/two.back"
+  cmp -s "$root/one.bin" "$work/one.back" && cmp -s "$root/two.bin" "$work/two.back" && ok "both identical" || bad "both identical"
+  [ $(( $(logins $2) - before )) = 2 ] && ok "two logins for them" || bad "two logins for them ($(( $(logins $2) - before )))"
+  before=$(logins $2)
+  check "two downloads in turns, one connection" '^pair 2000000 2500000$' $U pair $S/one.bin $S/two.bin "$work/one.back" "$work/two.back"
+  cmp -s "$root/one.bin" "$work/one.back" && cmp -s "$root/two.bin" "$work/two.back" && ok "both identical on one connection" || bad "both identical on one connection"
+  [ $(( $(logins $2) - before )) = 1 ] && ok "one login for them" || bad "one login for them ($(( $(logins $2) - before )))"
+  check "a folder listed while a file is written" '^interleaved 23 bytes$' $U interleave $S/sub/between.txt "first half, " "second half"
+  [ "$(cat "$root/sub/between.txt")" = "first half, second half" ] && ok "every byte of it arrived" || bad "every byte of it arrived"
+  rm -f "$root/one.bin" "$root/two.bin" "$root/sub/between.txt"
+}
+
+echo "-- permissions, the home folder, two transfers at once"
+port=$((port + 1)); reset_root
+start_server $port
+extras 127.0.0.1:$port $port
+echo "-- active mode with TLS (the server connects back)"
+SEC="--active" suite 127.0.0.1:$port
+SEC="--active" extras 127.0.0.1:$port $port
+stop_server
+
+port=$((port + 1)); reset_root
+start_server $port --plain
+echo "-- plain FTP: permissions, the home folder, two transfers at once; active mode"
+SEC="--security plain" extras 127.0.0.1:$port $port
+SEC="--security plain --active" suite 127.0.0.1:$port
+SEC="--security plain --active" extras 127.0.0.1:$port $port
+stop_server
+
+port=$((port + 1)); reset_root
+start_server $port --plain --no-mlsd
+echo "-- permissions from LIST; active mode without MLSD"
+SEC="--security plain" extras 127.0.0.1:$port $port
+SEC="--security plain --active" suite 127.0.0.1:$port list
+stop_server
+
+# Each mode as the other's fallback.
+port=$((port + 1)); reset_root
+start_server $port --no-passive
+check "a server without passive mode: active instead" 'hello.txt 11' $U ls /127.0.0.1:$port
+check "... also for a transfer"                        '^hello ftps$' $U cat /127.0.0.1:$port/hello.txt
+stop_server
+port=$((port + 1)); reset_root
+start_server $port --no-active
+check "a server without active mode: passive instead" 'hello.txt 11' $U --active ls /127.0.0.1:$port
+check "... also for a transfer"                        '^hello ftps$' $U --active cat /127.0.0.1:$port/hello.txt
+stop_server
+port=$((port + 1)); reset_root
+start_server $port --no-active --no-passive
+check "a server with neither mode" 'FAILED.*unsupported' $U ls /127.0.0.1:$port
+stop_server
+
+# Permissions with MFF, and on a server that has no command for them.
+port=$((port + 1)); reset_root
+start_server $port --mff
+echo "-- permissions and times set with MFF"
+check "chmod with MFF"          '^$' $U chmod /127.0.0.1:$port/hello.txt 600
+[ "$(stat -c %a "$root/hello.txt")" = 600 ] && ok "MFF chmod on the server's disk" || bad "MFF chmod on the server's disk"
+check "chmod with MFF, missing" 'FAILED.*not found' $U chmod /127.0.0.1:$port/missing 600
+grep -q "MFF UNIX.mode=0600; /hello.txt" "$work/server-$port.log" && ok "it was MFF" || bad "it was MFF"
+stop_server
+port=$((port + 1)); reset_root
+start_server $port --no-chmod
+check "chmod on a server without it" 'FAILED.*unsupported' $U chmod /127.0.0.1:$port/hello.txt 600
+[ "$(stat -c %a "$root/hello.txt")" != 600 ] && ok "nothing changed" || bad "nothing changed"
+stop_server
+
+# IPv6: the same server on ::1.
+if python3 -c "import socket; s = socket.socket(socket.AF_INET6); s.bind(('::1', 0))" 2>/dev/null; then
+  port=$((port + 1)); reset_root
+  start_server $port --ipv6
+  echo "-- IPv6 (::1), with TLS: passive (EPSV), then active (EPRT)"
+  check "IPv6: certificate remembered for [::1]" 'hello.txt 11' $U --pin "$fingerprint" ls "/[::1]:$port"
+  check "IPv6: wrong certificate" 'FAILED.*untrusted' $U --pin 0000000000000000000000000000000000000000000000000000000000000000 ls "/[::1]:$port"
+  suite "[::1]:$port"
+  extras "[::1]:$port" $port
+  SEC="--active" suite "[::1]:$port"
+  grep -q "EPSV" "$work/server-$port.log" && grep -q "EPRT |2|0:0:0:0:0:0:0:1|" "$work/server-$port.log" && ! grep -Eq "PASV|PORT [0-9]" "$work/server-$port.log" && ok "EPSV and EPRT only" || bad "EPSV and EPRT only"
+  check "IPv6: no brackets, no server" 'FAILED' $U ls "/::1:$port"
+  stop_server
+  port=$((port + 1)); reset_root
+  start_server $port --ipv6 --plain
+  echo "-- IPv6 (::1), plain FTP"
+  SEC="--security plain" suite "[::1]:$port"
+  SEC="--security plain --active" extras "[::1]:$port" $port
+  stop_server
+else
+  echo "SKIP IPv6: this host has no ::1 to listen on (the server side cannot be started; the client side is covered by FtpTest)"
+fi
+
+# Through a proxy: SOCKS5, SOCKS4a and HTTP CONNECT (tests/proxy_test_server.py), with and without a login at the proxy.
+start_proxy() {   # start_proxy PORT ARGS...
+  local pport=$1; shift
+  python3 tests/proxy_test_server.py "$pport" "$@" >"$work/proxy-$pport.log" 2>&1 &
+  pids+=($!)
+  for _ in $(seq 40); do grep -q listening "$work/proxy-$pport.log" 2>/dev/null && break; sleep 0.25; done
+}
+through() {   # through NAME KIND PROXYPORT SERVER EXTRA...: reading, writing and listing through the proxy, and that it all went that way
+  local name=$1 kind=$2 pport=$3 S=/$4; shift 4
+  local P="--proxy $kind 127.0.0.1:$pport $*" before; before=$(grep -c CONNECT "$work/proxy-$pport.log")
+  check "$name: list"       'hello.txt 11' $U $P ls $S
+  check "$name: read"       '^hello ftps$' $U $P cat $S/hello.txt
+  check "$name: put 3 MB"   'wrote 3000000 bytes' $U $P put $S/sub/big.bin "$work/big.bin"
+  cmp -s "$work/big.bin" "$root/sub/big.bin" && ok "$name: 3 MB on the server's disk" || bad "$name: 3 MB on the server's disk"
+  "$tool" $U $P cat $S/sub/big.bin > "$work/big.back" 2>/dev/null
+  cmp -s "$work/big.bin" "$work/big.back" && ok "$name: get 3 MB, identical" || bad "$name: get 3 MB, identical"
+  check "$name: two at once" '^pair 3000000 11$' $U $P --limit 2 pair $S/sub/big.bin $S/hello.txt
+  check "$name: remove"     '^$' $U $P rm $S/sub/big.bin
+  check "$name: active mode is not possible" 'FAILED.*unsupported' $U $P --active ls $S
+  # Control and data: 6 commands with one control connection each (the pair has two), and a data connection for 6 of the transfers.
+  local made=$(( $(grep -c CONNECT "$work/proxy-$pport.log") - before ))
+  [ "$made" -ge 13 ] && ok "$name: every connection went through the proxy ($made)" || bad "$name: every connection went through the proxy ($made)"
+}
+port=$((port + 1)); reset_root
+start_server $port
+tls_server=127.0.0.1:$port
+port=$((port + 1))
+start_server $port --plain
+plain_server=127.0.0.1:$port
+pport=$((port + 1)); start_proxy $pport
+aport=$((port + 2)); start_proxy $aport --user proxyuser --password proxysecret
+port=$aport
+echo "-- through a proxy"
+through "SOCKS5, TLS"        socks5  $pport $tls_server
+through "SOCKS5, plain"      socks5  $pport $plain_server --security plain
+through "HTTP CONNECT, TLS"  http    $pport $tls_server
+through "HTTP CONNECT, plain" http   $pport $plain_server --security plain
+through "SOCKS4a, TLS"       socks4a $pport $tls_server
+through "SOCKS5 with login"  socks5  $aport $tls_server --proxy-user proxyuser --proxy-password proxysecret
+through "HTTP CONNECT with login" http $aport $tls_server --proxy-user proxyuser --proxy-password proxysecret
+check "SOCKS5: a name through the proxy"   'hello.txt 11' $U --proxy socks5 127.0.0.1:$pport ls /localhost:${tls_server#*:}
+grep -q "CONNECT localhost ${tls_server#*:}" "$work/proxy-$pport.log" && ok "the proxy resolved the name" || bad "the proxy resolved the name"
+check "SOCKS5: login wanted, none given"   'FAILED.*(login required|unsupported)' $U --proxy socks5 127.0.0.1:$aport ls /$tls_server
+check "SOCKS5: wrong proxy password"       'FAILED.*login failed' $U --proxy socks5 127.0.0.1:$aport --proxy-user proxyuser --proxy-password wrong ls /$tls_server
+check "HTTP: login wanted, none given"     'FAILED.*login required' $U --proxy http 127.0.0.1:$aport ls /$tls_server
+check "HTTP: wrong proxy password"         'FAILED.*login failed' $U --proxy http 127.0.0.1:$aport --proxy-user proxyuser --proxy-password wrong ls /$tls_server
+check "no proxy there"                     'FAILED.*network error' $U --proxy socks5 127.0.0.1:1 ls /$tls_server
+check "proxy cannot reach the server"      'FAILED.*(network error|not found)' $U --proxy socks5 127.0.0.1:$pport ls /127.0.0.1:1
+if python3 -c "import socket; s = socket.socket(socket.AF_INET6); s.bind(('::1', 0))" 2>/dev/null; then
+  port=$((port + 1))
+  start_server $port --ipv6
+  check "SOCKS5 to an IPv6 server"         '^hello ftps$' $U --proxy socks5 127.0.0.1:$pport cat "/[::1]:$port/hello.txt"
+  check "HTTP CONNECT to an IPv6 server"   '^hello ftps$' $U --proxy http 127.0.0.1:$pport cat "/[::1]:$port/hello.txt"
+  stop_server
+else
+  echo "SKIP a proxy to an IPv6 server: this host has no ::1 to listen on"
+fi
+cleanup; pids=()
 
 # Implicit FTPS (port 990) needs a private network namespace to bind that port.
 if unshare -rn true 2>/dev/null; then

@@ -17,9 +17,17 @@
  */
 
 // Command-line SFTP client for trying SftpFileSystem against real servers (and tests/sftp_test_server.py) on the machine's own sockets:
-//   SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] COMMAND ARGS...
+//   SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--identity KEYFILE] [--passphrase P] [--answer TEXT]... [--give-up]
+//            [--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N] COMMAND ARGS...
 //   ls PATH | stat PATH | cat PATH | put PATH LOCALFILE | write PATH TEXT | append PATH TEXT | rm PATH | mkdir PATH | mv FROM TO | truncate PATH SIZE
-//   touch PATH SECONDS | readonly PATH 0|1 | created PATH SECONDS
+//   touch PATH SECONDS | readonly PATH 0|1 | created PATH SECONDS | mode PATH | chmod PATH OCTAL | chmodtouch PATH OCTAL SECONDS | home PATH
+//   together PATH PATH...
+// --identity: a private key file to log in with (--passphrase: what it is protected with). --answer: what to answer the server's questions
+// with, one per question in the order they are asked (keyboard-interactive, a new password); each question is printed as
+// "prompt NAME|INSTRUCTION|TEXT:ECHO", a banner as "banner TEXT". --give-up: the questions are not answered. --proxy: through that proxy.
+// --limit: how many connections the server may have. mode prints the Unix permissions ("mode 644", or "mode unknown"), chmod sets them,
+// chmodtouch sets them and the modification time at once. home prints the folder the login starts in (of the server in PATH). together
+// opens all the files, reads them in turns and prints "together SIZE SIZE... connections N".
 // PATH is a path in the SFTP filesystem: /server[:port]/dir/file. `info` connects and says what was agreed. --pin: the host key fingerprint
 // (SHA-256, hex) to expect from the first server in the path. --ask: the server's host key is not trusted until confirmed (the command then
 // fails with "untrusted host"); --confirm: the same, and the key the server showed is printed and confirmed before the command runs. touch
@@ -29,9 +37,11 @@
 #include <string.h>
 #include <string>
 #include <time.h>
+#include <vector>
 #include "PosixNetwork.hpp"
 #include "Crypto/Random.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Ssh/SshKey.hpp"
 
 using namespace network;
 using namespace filesystem;
@@ -52,10 +62,51 @@ struct UrandomEntropy final : crypto::IEntropySource {
   }
 };
 
+// Answers the server's questions from the command line, and prints what was asked.
+struct LinePrompter final : ISshPrompter {
+  explicit LinePrompter(allocators::IAllocator& a) : allocator(a) {}
+  allocators::IAllocator& allocator;
+  std::vector<std::string> answers;
+  size_t next = 0;
+  bool give_up = false;
+  bool answer(StringView, StringView name, StringView instruction, const List<SshPrompt>& prompts, List<String>* out) override {
+    for (const SshPrompt& p : prompts.view())
+      printf("prompt %.*s|%.*s|%.*s:%d\n", (int)name.size(), name.data(), (int)instruction.size(), instruction.data(), (int)p.text.size(), p.text.view().data(), p.echo ? 1 : 0);
+    if (prompts.count() == 0) printf("prompt %.*s|%.*s|\n", (int)name.size(), name.data(), (int)instruction.size(), instruction.data());
+    if (give_up) return false;
+    for (uint64_t i = 0; i < prompts.count(); ++i) {
+      String text(allocator);
+      if (next < answers.size() && !text.assign(StringView(answers[next].data(), answers[next].size()))) return false;
+      ++next;
+      if (!out->push_back(util::move(text))) return false;
+    }
+    return true;
+  }
+  void banner(StringView, StringView text) override { printf("banner %.*s\n", (int)text.size(), text.data()); }
+};
+
+static const char* detail_name(SshLoginDetail d) {
+  switch (d) {
+    case SshLoginDetail::None: return "none";
+    case SshLoginDetail::Success: return "success";
+    case SshLoginDetail::Refused: return "refused";
+    case SshLoginDetail::NothingToOffer: return "nothing to offer";
+    case SshLoginDetail::Cancelled: return "cancelled";
+    case SshLoginDetail::PasswordExpired: return "password expired";
+    case SshLoginDetail::NoCommonMethod: return "no common method";
+  }
+  return "?";
+}
+
 static uint64_t host_clock(void*) { return static_cast<uint64_t>(time(nullptr)); }
 
+static SftpFileSystem* g_fs = nullptr;
+static std::string g_host;
 static int fail(const char* what, Status s) {
-  printf("FAILED %s: %s\n", what, status_name(s));
+  printf("FAILED %s: %s", what, status_name(s));
+  if (g_fs && (s == Status::LoginFailed || s == Status::LoginRequired || s == Status::Unsupported))   // (how the login ended)
+    printf(" (login: %s)", detail_name(g_fs->login_detail(StringView(g_host.data(), g_host.size()))));
+  printf("\n");
   return 1;
 }
 
@@ -69,8 +120,12 @@ int main(int argc, char** argv) {
   HostTrust trust(alloc);
   SftpFileSystem fs(net, alloc, rng, trust);
   set_unix_clock(host_clock, nullptr);   // (the year of a listing's "Jan  2 12:34" is told from it)
-  std::string user, password, pin;
+  std::string user, password, pin, identity, passphrase, proxy_kind, proxy_host, proxy_user, proxy_password;
   bool have_user = false, ask = false, confirm = false;
+  uint32_t limit = 0;
+  LinePrompter prompter(alloc);
+  bool use_prompter = false;
+  g_fs = &fs;
   int i = 1;
   for (; i < argc; ++i) {
     const std::string a = argv[i];
@@ -79,16 +134,58 @@ int main(int argc, char** argv) {
     else if (a == "--pin" && i + 1 < argc) { pin = argv[++i]; }
     else if (a == "--ask") { ask = true; }
     else if (a == "--confirm") { ask = confirm = true; }
+    else if (a == "--identity" && i + 1 < argc) { identity = argv[++i]; }
+    else if (a == "--passphrase" && i + 1 < argc) { passphrase = argv[++i]; }
+    else if (a == "--answer" && i + 1 < argc) { prompter.answers.push_back(argv[++i]); use_prompter = true; }
+    else if (a == "--give-up") { prompter.give_up = use_prompter = true; }
+    else if (a == "--proxy" && i + 2 < argc) { proxy_kind = argv[++i]; proxy_host = argv[++i]; }
+    else if (a == "--proxy-user" && i + 1 < argc) { proxy_user = argv[++i]; }
+    else if (a == "--proxy-password" && i + 1 < argc) { proxy_password = argv[++i]; }
+    else if (a == "--limit" && i + 1 < argc) { limit = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10)); }
     else break;
   }
-  if (i >= argc) { fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] COMMAND ARGS...\n"); return 2; }
+  if (i >= argc) {
+    fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--identity KEYFILE] [--passphrase P] [--answer TEXT]... [--give-up] "
+                    "[--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N] COMMAND ARGS...\n");
+    return 2;
+  }
+  if (use_prompter) fs.set_prompter(&prompter);
   const std::string cmd = argv[i++];
   auto arg = [&](int k) { return k < argc ? std::string(argv[k]) : std::string(); };
   const std::string path = arg(i);
   if (path.size() > 1) {   // the login is for the server named first in the path
     const size_t slash = path.find('/', 1);
     const StringView host(path.data() + 1, (slash == std::string::npos ? path.size() : slash) - 1);
+    g_host.assign(host.data(), host.size());
     if (have_user) fs.set_credentials(host, StringView(user.data(), user.size()), StringView(password.data(), password.size()));
+    if (!identity.empty()) {
+      std::string file;
+      FILE* in = fopen(identity.c_str(), "rb");
+      if (!in) { fprintf(stderr, "cannot read %s\n", identity.c_str()); return 2; }
+      char buf[4096];
+      size_t n;
+      while ((n = fread(buf, 1, sizeof buf, in)) > 0) file.append(buf, n);
+      fclose(in);
+      const ConstByteView bytes(reinterpret_cast<const uint8_t*>(file.data()), file.size());
+      SharedPointer<SshPrivateKey> key;
+      const Status parsed = SshPrivateKey::parse(bytes, StringView(passphrase.data(), passphrase.size()), alloc, &key);
+      if (parsed != Status::Ok) {
+        printf("FAILED key file: %s%s\n", status_name(parsed), SshPrivateKey::is_encrypted(bytes) ? " (protected with a passphrase)" : "");
+        return 1;
+      }
+      fs.set_identity(host, key);
+    }
+    if (!proxy_kind.empty()) {
+      ProxySettings proxy(alloc);
+      proxy.kind = proxy_kind == "socks5" ? ProxyKind::Socks5 : proxy_kind == "socks4a" ? ProxyKind::Socks4a : proxy_kind == "http" ? ProxyKind::HttpConnect : ProxyKind::None;
+      const size_t colon = proxy_host.rfind(':');
+      if (proxy.kind == ProxyKind::None || colon == std::string::npos) { fprintf(stderr, "bad proxy\n"); return 2; }
+      proxy.port = static_cast<uint16_t>(strtoul(proxy_host.c_str() + colon + 1, nullptr, 10));
+      if (!proxy.host.assign(StringView(proxy_host.data(), colon)) || !proxy.user.assign(StringView(proxy_user.data(), proxy_user.size())) ||
+          !proxy.password.assign(StringView(proxy_password.data(), proxy_password.size()))) { fprintf(stderr, "out of memory\n"); return 2; }
+      fs.set_proxy(host, proxy);
+    }
+    if (limit) fs.set_connection_limit(host, limit);
     if (!pin.empty() && pin.size() == 64) {
       uint8_t fp[32];
       for (int k = 0; k < 32; ++k) fp[k] = static_cast<uint8_t>(strtoul(pin.substr(k * 2, 2).c_str(), nullptr, 16));
@@ -191,6 +288,58 @@ int main(int argc, char** argv) {
     else { change.set_created = true; change.created = value; }
     const Status s = fs.set_metadata(sv(path), change);
     return s == Status::Ok ? 0 : fail("set_metadata", s);
+  }
+  if (cmd == "mode") {
+    DirectoryEntry e;
+    const Status s = fs.stat(sv(path), &e);
+    if (s != Status::Ok) return fail("stat", s);
+    if (e.unix_mode_known) printf("mode %o\n", e.unix_mode);
+    else printf("mode unknown\n");
+    return 0;
+  }
+  if (cmd == "chmod" || cmd == "chmodtouch") {
+    MetadataChange change;
+    change.set_unix_mode = true;
+    change.unix_mode = static_cast<uint16_t>(strtoul(arg(i + 1).c_str(), nullptr, 8));
+    if (cmd == "chmodtouch") { change.set_modified = true; change.modified = strtoull(arg(i + 2).c_str(), nullptr, 10); }
+    const Status s = fs.set_metadata(sv(path), change);
+    return s == Status::Ok ? 0 : fail("set_metadata", s);
+  }
+  if (cmd == "home") {
+    String home(alloc);
+    const Status s = fs.home_folder(StringView(g_host.data(), g_host.size()), &home);
+    if (s != Status::Ok) return fail("home_folder", s);
+    printf("home %s\n", home.c_str());
+    return 0;
+  }
+  if (cmd == "together") {   // every file open at once, read in turns
+    std::vector<UniquePointer<IFile>> files;
+    std::vector<uint64_t> sizes;
+    for (int k = i; k < argc; ++k) {
+      UniquePointer<IFile> f;
+      const Status s = fs.open_file(sv(arg(k)), OpenMode::Read, &f);
+      if (s != Status::Ok) return fail("open_file", s);
+      files.push_back(util::move(f));
+      sizes.push_back(0);
+    }
+    static uint8_t buf[50000];
+    for (bool more = true; more;) {
+      more = false;
+      for (size_t k = 0; k < files.size(); ++k) {
+        uint64_t got = 0;
+        const Status s = files[k]->read(sizes[k], ByteView(buf, sizeof buf), &got);
+        if (s != Status::Ok) return fail("read", s);
+        sizes[k] += got;
+        more = more || got > 0;
+      }
+    }
+    DirectoryEntry e;   // (something else while they are all open)
+    const Status s = fs.stat(sv(path), &e);
+    if (s != Status::Ok) return fail("stat", s);
+    printf("together");
+    for (uint64_t size : sizes) printf(" %llu", (unsigned long long)size);
+    printf(" connections %u\n", fs.connection_count(StringView(g_host.data(), g_host.size())));
+    return 0;
   }
   if (cmd == "rm") { const Status s = fs.remove(sv(path)); return s == Status::Ok ? 0 : fail("remove", s); }
   if (cmd == "mkdir") { const Status s = fs.create_directory(sv(path)); return s == Status::Ok ? 0 : fail("create_directory", s); }

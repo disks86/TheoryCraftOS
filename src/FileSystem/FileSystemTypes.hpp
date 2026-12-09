@@ -127,6 +127,10 @@ struct DirectoryEntry {
   SpecialNode special = SpecialNode::None;  // not plain data (see SpecialNode); None for every node of a file system without such types
   // The tag of the node's reparse point (NodeAttribute::ReparsePoint, its first four bytes), 0 when it has none or the file system keeps none.
   uint32_t reparse_tag = 0;
+  // The Unix permission bits of the node (the low twelve bits of st_mode: rwx for owner, group and others, setuid, setgid, sticky), when the
+  // file system reports them (a server reached over SFTP or FTP); unix_mode_known says whether it does.
+  uint16_t unix_mode = 0;
+  bool unix_mode_known = false;
 };
 
 // What NTFS keeps of a file besides its data and names, and a file system here may keep for the Windows layer (IFileSystem::get_node_attribute): the reparse
@@ -142,6 +146,8 @@ struct MetadataChange {
   uint64_t modified = 0;                 // seconds since 1970-01-01 UTC
   bool set_created = false;
   uint64_t created = 0;
+  bool set_unix_mode = false;            // the Unix permission bits (DirectoryEntry::unix_mode); Unsupported where the file system keeps none
+  uint16_t unix_mode = 0;
 };
 
 struct FileSystemInfo {

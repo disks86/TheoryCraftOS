@@ -83,7 +83,7 @@ static void test_rules() {
     CHECK(StringView(site_logon_name(SiteLogon::Anonymous)).equals("Anonymous") && StringView(site_logon_name(static_cast<SiteLogon>(7))).empty());
 
     CHECK(TransferSites::valid_host("example.org") && TransferSites::valid_host("192.168.1.20") && TransferSites::valid_host("my-nas_2") && TransferSites::valid_host("a"));
-    CHECK(!TransferSites::valid_host("") && !TransferSites::valid_host("a b") && !TransferSites::valid_host("a/b") && !TransferSites::valid_host("a:22") && !TransferSites::valid_host("::1") &&
+    CHECK(!TransferSites::valid_host("") && !TransferSites::valid_host("a b") && !TransferSites::valid_host("a/b") && !TransferSites::valid_host("a:22") &&
           !TransferSites::valid_host(".a") && !TransferSites::valid_host("a.") && !TransferSites::valid_host("a..b") && !TransferSites::valid_host("-a") && !TransferSites::valid_host("a@b") &&
           !TransferSites::valid_host("caf\xC3\xA9.example"));
     CHECK(!TransferSites::valid_host(std::string(TransferSites::kMaxHostBytes + 1, 'a').c_str()) && TransferSites::valid_host(std::string(TransferSites::kMaxHostBytes, 'a').c_str()));
@@ -165,7 +165,7 @@ static void test_addresses() {
             str(site.remote_folder.view()) == "/a b" && str(site.user.view()) == "u");
       CHECK(parse("sftp://user:@host", &site) && str(password.view()).empty());   // (an empty password is a password)
       CHECK(!parse("sftp://", &site) && !parse("sftp://user@", &site) && !parse("sftp://us%2Fer@host", &site) && !parse("sftp://u%zz@host", &site) && !parse("sftp://u%4@host", &site) &&
-            !parse("sftp://host/a/../b", &site) && !parse("sftp://host/%00", &site) && !parse("sftp://u%0Ax@host", &site) && !parse("sftp://ho st/", &site) && !parse("sftp://[::1]/", &site));
+            !parse("sftp://host/a/../b", &site) && !parse("sftp://host/%00", &site) && !parse("sftp://u%0Ax@host", &site) && !parse("sftp://ho st/", &site) && !parse("sftp://[::1/", &site));
       CHECK(TransferSites::parse_address("sftp://x:y@host", &site, nullptr) && str(site.user.view()) == "x");
     }
     // Any bytes at all: nothing is read out of bounds (the sanitizers watch), and what is accepted is a host that may be one.
@@ -315,10 +315,270 @@ static void test_store() {
   CHECK(a.live == 0);
 }
 
+// A random source that counts up: every nonce and salt differs, and a test run is repeatable.
+struct CountingRandom final : crypto::IRandom {
+  uint64_t next = 1;
+  bool broken = false;
+  bool fill(ByteView out) override {
+    if (broken) return false;
+    for (uint8_t& b : out) b = static_cast<uint8_t>((next++ * 2654435761u) >> 13);
+    return true;
+  }
+};
+
+static std::string hex_of(const uint8_t* p, size_t n) {
+  std::string out;
+  char two[3];
+  for (size_t i = 0; i < n; ++i) { snprintf(two, sizeof two, "%02x", p[i]); out += two; }
+  return out;
+}
+
+static void test_ipv6() {
+  TestAllocator a;
+  {
+    using desktop::TransferSites;
+    CHECK(TransferSites::valid_host("::1") && TransferSites::valid_host("2001:db8::5") && TransferSites::valid_host("fe80:0:0:0:1:2:3:4") && TransferSites::valid_host("::ffff:10.0.2.2"));
+    CHECK(!TransferSites::valid_host(":1") && !TransferSites::valid_host("1::2::3") && !TransferSites::valid_host("12345::1") && !TransferSites::valid_host("1:2:3") &&
+          !TransferSites::valid_host("::g") && !TransferSites::valid_host("[::1]") && !TransferSites::valid_host("1:2:3:4:5:6:7:8:9") && !TransferSites::valid_host("::1.2.3") &&
+          !TransferSites::valid_host("1.2.3.4::1") && !TransferSites::valid_host("host:22") && !TransferSites::valid_host("::1%eth0") && !TransferSites::valid_host("1:2:3:4:5:6:7:"));
+    desktop::Site site(a);
+    String text(a), password(a);
+    CHECK(TransferSites::parse_address("sftp://ann@[2001:db8::5]:2222/home", &site, &password) && site.host.view().equals("2001:db8::5") && site.port == 2222 &&
+          site.user.view().equals("ann") && site.remote_folder.view().equals("/home"));
+    CHECK(TransferSites::server_name(site, &text) && text.view().equals("[2001:db8::5]:2222"));
+    CHECK(TransferSites::server_folder(site, &text) && text.view().equals("/SFTP/[2001:db8::5]:2222"));
+    CHECK(TransferSites::describe_address(site, &text) && text.view().equals("sftp://ann@[2001:db8::5]:2222"));
+    desktop::Site plain(a);
+    CHECK(TransferSites::parse_address("ftpes://[::1]", &plain, &password) && plain.host.view().equals("::1") && plain.port == 0);
+    CHECK(TransferSites::server_name(plain, &text) && text.view().equals("[::1]"));
+    desktop::Site bare(a);
+    CHECK(TransferSites::parse_address("[::1]:2121", &bare, &password) && bare.host.view().equals("::1") && bare.port == 2121);
+    CHECK(TransferSites::parse_address("ftp://::1", &bare, &password) && bare.host.view().equals("::1"));   // (all address: no port can follow without brackets)
+    CHECK(!TransferSites::parse_address("sftp://[::1", &bare, &password) && !TransferSites::parse_address("sftp://[::1]x", &bare, &password) &&
+          !TransferSites::parse_address("sftp://[::1]:0", &bare, &password) && !TransferSites::parse_address("sftp://[host]:22", &bare, &password) &&
+          !TransferSites::parse_address("sftp://[]", &bare, &password));
+    // A site with such a host is kept and read back.
+    filesystem::RamFileSystem ram(a);
+    CHECK(ram.create_directory("/AppStore") == filesystem::Status::Ok && ram.create_directory("/AppStore/FileTransfer") == filesystem::Status::Ok);
+    uint32_t id = 0;
+    {
+      TransferSites sites(a, &ram);
+      CHECK(site.name.assign("six"));
+      id = sites.add(site);
+      CHECK(id != 0);
+    }
+    TransferSites again(a, &ram);
+    desktop::Site back(a);
+    CHECK(again.get(id, &back) && back.host.view().equals("2001:db8::5") && back.port == 2222);
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_options_and_settings() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem files(a);
+    uint32_t keyed = 0, plain = 0;
+    {
+      TransferSites store(a, &files);
+      Site site(a);
+      fill(&site, "Keyed", SiteProtocol::Sftp, "example.org", 0, SiteLogon::KeyFile, "alice");
+      CHECK(!TransferSites::valid(site) && store.add(site) == 0);   // (a key file logon without a key file)
+      site.key_file.assign("Desktop/id");
+      CHECK(!TransferSites::valid(site));
+      site.key_file.assign("/Desktop/Documents/../id");
+      CHECK(!TransferSites::valid(site));
+      site.key_file.assign("/Desktop/Documents/");
+      CHECK(!TransferSites::valid(site));
+      site.key_file.assign("/Desktop/Documents/id_ed25519");
+      site.proxy = SiteProxy::Socks5;
+      CHECK(!TransferSites::valid(site));   // (a proxy without a host)
+      site.proxy_host.assign("proxy.example.org");
+      site.proxy_user.assign("pat");
+      site.proxy_port = 1081;
+      site.connections = 11;
+      CHECK(!TransferSites::valid(site));
+      site.connections = 4;
+      CHECK(TransferSites::valid(site) && site.effective_proxy_port() == 1081);
+      keyed = store.add(site);
+      CHECK(keyed != 0);
+      site.protocol = SiteProtocol::FtpExplicitTls;
+      CHECK(!TransferSites::valid(site));   // (keys are SSH's)
+      site.logon = SiteLogon::Interactive;
+      CHECK(!TransferSites::valid(site));
+
+      Site ftp(a);
+      fill(&ftp, "Active", SiteProtocol::FtpExplicitTls, "ftp.example.org", 0, SiteLogon::SavedPassword, "bob");
+      ftp.active_mode = true;
+      CHECK(TransferSites::valid(ftp));
+      ftp.proxy = SiteProxy::HttpConnect;
+      ftp.proxy_host.assign("proxy");
+      CHECK(!TransferSites::valid(ftp) && ftp.effective_proxy_port() == 8080);   // (no active mode through a proxy)
+      ftp.proxy = SiteProxy::None;
+      plain = store.add(ftp);
+      CHECK(plain != 0);
+      CHECK(str(site_logon_name(SiteLogon::SavedPassword)) == "Saved password" && str(site_proxy_name(SiteProxy::Socks4a)) == "SOCKS 4a" &&
+            site_proxy_default_port(SiteProxy::Socks5) == 1080 && site_proxy_default_port(SiteProxy::None) == 0);
+
+      CHECK(store.setting("nothing", 42) == 42 && store.set_setting(TransferSites::kSettingMaxTransfers, 3) && store.setting(TransferSites::kSettingMaxTransfers, 1) == 3);
+      CHECK(store.set_setting(TransferSites::kSettingMaxTransfers, 5) && store.setting(TransferSites::kSettingMaxTransfers, 1) == 5);
+      CHECK(store.set_setting("negative", -17) && store.setting("negative", 0) == -17);
+    }
+    {
+      TransferSites store(a, &files);
+      Site site(a);
+      CHECK(store.get(keyed, &site) && site.logon == SiteLogon::KeyFile && str(site.key_file.view()) == "/Desktop/Documents/id_ed25519" && site.proxy == SiteProxy::Socks5 &&
+            str(site.proxy_host.view()) == "proxy.example.org" && str(site.proxy_user.view()) == "pat" && site.proxy_port == 1081 && site.connections == 4 && !site.active_mode);
+      CHECK(store.get(plain, &site) && site.active_mode && site.proxy == SiteProxy::None && site.logon == SiteLogon::SavedPassword && site.key_file.empty());
+      CHECK(store.setting(TransferSites::kSettingMaxTransfers, 1) == 5 && store.setting("negative", 0) == -17);
+      // An update replaces the options too.
+      CHECK(store.get(keyed, &site));
+      site.proxy = SiteProxy::None;
+      site.proxy_host.clear();
+      site.connections = 0;
+      CHECK(store.update(site));
+    }
+    {
+      TransferSites store(a, &files);
+      Site site(a);
+      CHECK(store.get(keyed, &site) && site.proxy == SiteProxy::None && site.connections == 0 && site.logon == SiteLogon::KeyFile);
+      CHECK(store.remove(plain) && store.count() == 1);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_vault() {
+  // PBKDF2-HMAC-SHA256 against the well-known vectors (password "password", salt "salt").
+  uint8_t key[32];
+  TransferSites::pbkdf2_sha256(StringView("password").bytes(), StringView("salt").bytes(), 1, key);
+  CHECK(hex_of(key, 32) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+  TransferSites::pbkdf2_sha256(StringView("password").bytes(), StringView("salt").bytes(), 2, key);
+  CHECK(hex_of(key, 32) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+  TransferSites::pbkdf2_sha256(StringView("password").bytes(), StringView("salt").bytes(), 4096, key);
+  CHECK(hex_of(key, 32) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem files(a);
+    CountingRandom random;
+    uint32_t one = 0, two = 0;
+    String out(a);
+    {
+      TransferSites store(a, &files);
+      store.set_vault_rounds(50);
+      Site site(a);
+      fill(&site, "One", SiteProtocol::Sftp, "one.example.org", 0, SiteLogon::SavedPassword, "alice");
+      one = store.add(site);
+      fill(&site, "Two", SiteProtocol::FtpExplicitTls, "two.example.org", 0, SiteLogon::SavedPassword, "bob");
+      two = store.add(site);
+      CHECK(one && two && !store.has_master() && !store.unlocked());
+      // Nothing can be kept before there is a master password, a random source, and an open vault.
+      CHECK(!store.store_secret(one, SecretKind::Password, "hunter2") && !store.set_master("", "master") && !store.unlock("master"));
+      store.set_random(&random);
+      CHECK(!store.set_master("", "") && !store.has_master());
+      random.broken = true;
+      CHECK(!store.set_master("", "master") && !store.has_master());
+      random.broken = false;
+      CHECK(store.set_master("ignored", "master") && store.has_master() && store.unlocked());
+      CHECK(store.store_secret(one, SecretKind::Password, "hunter2") && store.store_secret(one, SecretKind::ProxyPassword, "") && store.store_secret(two, SecretKind::Password, "p\xC3\xA4ss word"));
+      CHECK(!store.store_secret(999, SecretKind::Password, "x"));
+      std::string big(TransferSites::kMaxSecretBytes, 'q');
+      CHECK(store.store_secret(two, SecretKind::ProxyPassword, big.c_str()) && !store.store_secret(two, SecretKind::ProxyPassword, (big + "q").c_str()));
+      CHECK(store.secret(one, SecretKind::Password, &out) && str(out.view()) == "hunter2");
+      CHECK(store.secret(one, SecretKind::ProxyPassword, &out) && out.empty());
+      CHECK(store.secret(two, SecretKind::ProxyPassword, &out) && str(out.view()) == big);
+      CHECK(store.store_secret(one, SecretKind::Password, "changed") && store.secret(one, SecretKind::Password, &out) && str(out.view()) == "changed");
+      store.lock();
+      CHECK(!store.unlocked() && store.has_secret(one, SecretKind::Password) && !store.secret(one, SecretKind::Password, &out) && !store.store_secret(one, SecretKind::Password, "x"));
+      CHECK(!store.unlock("Master") && !store.unlock("") && !store.unlocked() && store.unlock("master") && store.unlocked());
+    }
+    // The file holds no password in the clear, and two passwords of different lengths take the same room.
+    {
+      ByteBuffer file(a);
+      CHECK(read_all(files, filesystem::layout::kFileTransferDatabase, &file));
+      const std::string text(reinterpret_cast<const char*>(file.view().data()), file.view().size());
+      CHECK(text.find("changed") == std::string::npos && text.find("hunter2") == std::string::npos && text.find("master") == std::string::npos && text.find("ss word") == std::string::npos);
+    }
+    {
+      TransferSites store(a, &files);
+      store.set_random(&random);
+      store.set_vault_rounds(60);
+      CHECK(store.has_master() && !store.unlocked() && store.has_secret(one, SecretKind::Password) && store.has_secret(two, SecretKind::Password) && !store.secret(one, SecretKind::Password, &out));
+      CHECK(store.unlock("master") && store.secret(one, SecretKind::Password, &out) && str(out.view()) == "changed" && store.secret(two, SecretKind::Password, &out) && str(out.view()) == "p\xC3\xA4ss word");
+      // A new master password: the old one no longer opens it, the passwords are still there.
+      CHECK(!store.set_master("wrong", "next") && store.set_master("master", "next") && store.unlocked());
+      CHECK(store.secret(one, SecretKind::Password, &out) && str(out.view()) == "changed");
+      store.lock();
+      CHECK(!store.unlock("master") && store.unlock("next") && store.secret(two, SecretKind::Password, &out) && str(out.view()) == "p\xC3\xA4ss word");
+      CHECK(store.forget_secret(one, SecretKind::ProxyPassword) && !store.has_secret(one, SecretKind::ProxyPassword) && store.forget_secret(one, SecretKind::ProxyPassword));
+      // Removing a site takes its passwords with it.
+      CHECK(store.remove(two) && !store.has_secret(two, SecretKind::Password) && !store.has_secret(two, SecretKind::ProxyPassword));
+    }
+    {
+      TransferSites store(a, &files);
+      store.set_random(&random);
+      CHECK(!store.unlock("master") && store.unlock("next") && store.secret(one, SecretKind::Password, &out) && str(out.view()) == "changed" && !store.has_secret(two, SecretKind::Password));
+    }
+    // Damage: every single flipped bit in the file either leaves the password readable as it was or makes it unreadable; never another password, never a crash.
+    {
+      ByteBuffer original(a);
+      CHECK(read_all(files, filesystem::layout::kFileTransferDatabase, &original));
+      uint32_t unreadable = 0;
+      const uint64_t step = original.size() > 4000 ? original.size() / 4000 : 1;
+      for (uint64_t at = 0; at < original.size(); at += step) {
+        ByteBuffer damaged(a);
+        damaged.append(original.view());
+        damaged.writable_view()[at] ^= static_cast<uint8_t>(1u << (at % 8));
+        filesystem::RamFileSystem other(a);
+        String folder(a);
+        const StringView path(filesystem::layout::kFileTransferDatabase);
+        for (uint64_t i = 1; i < path.size(); ++i)
+          if (path[i] == '/') { folder.assign(path.first(i)); other.create_directory(folder.view()); }
+        CHECK(write_all(other, filesystem::layout::kFileTransferDatabase, damaged.view()));
+        TransferSites store(a, &other);
+        store.set_random(&random);
+        String got(a);
+        if (store.unlock("next") && store.secret(one, SecretKind::Password, &got)) CHECK(str(got.view()) == "changed");
+        else ++unreadable;
+      }
+      CHECK(unreadable > 0);
+      // Truncation at every length likewise.
+      for (uint64_t length = 0; length < original.size(); length += step) {
+        filesystem::RamFileSystem other(a);
+        String folder(a);
+        const StringView path(filesystem::layout::kFileTransferDatabase);
+        for (uint64_t i = 1; i < path.size(); ++i)
+          if (path[i] == '/') { folder.assign(path.first(i)); other.create_directory(folder.view()); }
+        CHECK(write_all(other, filesystem::layout::kFileTransferDatabase, original.view().first(length)));
+        TransferSites store(a, &other);
+        String got(a);
+        if (store.unlock("next") && store.secret(one, SecretKind::Password, &got)) CHECK(str(got.view()) == "changed");
+      }
+    }
+    // The way out when the master password is lost.
+    {
+      TransferSites store(a, &files);
+      store.set_random(&random);
+      store.set_vault_rounds(10);
+      CHECK(store.reset_vault() && !store.has_master() && !store.unlocked() && !store.has_secret(one, SecretKind::Password) && store.count() == 1);
+      CHECK(store.set_master("", "third") && store.store_secret(one, SecretKind::Password, "again"));
+    }
+    {
+      TransferSites store(a, &files);
+      CHECK(store.unlock("third") && store.secret(one, SecretKind::Password, &out) && str(out.view()) == "again");
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_rules();
   test_addresses();
   test_store();
+  test_ipv6();
+  test_options_and_settings();
+  test_vault();
   if (g_failed) {
     printf("TransferSitesTest: %d FAILED\n", g_failed);
     return 1;

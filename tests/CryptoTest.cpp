@@ -24,6 +24,7 @@
 #include <string>
 #include <vector>
 #include "Crypto/Aead.hpp"
+#include "Crypto/BcryptPbkdf.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Dsa.hpp"
 #include "Crypto/Ecc.hpp"
@@ -989,6 +990,88 @@ int main() {
     uint8_t junk_key[32];
     memset(junk_key, 0xFF, 32);
     CHECK(!ed25519_verify(junk_key, ConstByteView(&other, 1), sig2.data()));
+  }
+  {   // Ed25519 signing (RFC 8032 section 7.1: tests 1, 2, 3 and SHA(abc)): the public key from the seed, and the signature, byte for byte
+    static const struct { const char* seed; const char* pk; const char* msg; const char* sig; } kSign[] = {
+        {"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "",
+         "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"},
+        {"4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72",
+         "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"},
+        {"c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82",
+         "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"},
+        {"833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42", "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf",
+         "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+         "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"},
+    };
+    for (const auto& v : kSign) {
+      const std::vector<uint8_t> seed = unhex(v.seed), msg = unhex(v.msg);
+      uint8_t pk[32], sig[64];
+      ed25519_public_key(seed.data(), pk);
+      CHECK(hex(pk, 32) == v.pk);
+      ed25519_sign(seed.data(), pk, ConstByteView(msg.data(), msg.size()), sig);
+      CHECK(hex(sig, 64) == v.sig);
+      CHECK(ed25519_verify(pk, ConstByteView(msg.data(), msg.size()), sig));
+    }
+    // Signatures of messages of every short length verify, and not for another message or key.
+    uint8_t seed[32], pk[32], other_pk[32], sig[64], message[200];
+    for (int i = 0; i < 32; ++i) seed[i] = static_cast<uint8_t>(i * 7 + 1);
+    for (int i = 0; i < 200; ++i) message[i] = static_cast<uint8_t>(i * 13);
+    ed25519_public_key(seed, pk);
+    seed[0] ^= 1;
+    ed25519_public_key(seed, other_pk);
+    seed[0] ^= 1;
+    for (uint32_t n = 0; n <= 200; n += 17) {
+      ed25519_sign(seed, pk, ConstByteView(message, n), sig);
+      CHECK(ed25519_verify(pk, ConstByteView(message, n), sig));
+      CHECK(!ed25519_verify(other_pk, ConstByteView(message, n), sig));
+      if (n) CHECK(!ed25519_verify(pk, ConstByteView(message, n - 1), sig));
+    }
+  }
+  {   // bcrypt_pbkdf: OpenBSD's test vectors (regress/lib/libutil/bcrypt_pbkdf) and more made with the bcrypt of PyPI (key sizes that are
+      // not a multiple of the hash's 32 bytes, where the output is interleaved)
+    static const struct { const char* password; const char* salt; uint32_t rounds; uint32_t size; const char* key; } kPbkdf[] = {
+        {"70617373776f7264", "73616c74", 4, 32, "5bbf0cc293587f1c3635555c27796598d47e579071bf427e9d8fbe842aba34d9"},
+        {"70617373776f7264", "00", 4, 16, "c12b566235eee04c212598970a579a67"},
+        {"00", "73616c74", 4, 16, "6051be18c2f4f82cbf0efee5471b4bb9"},
+        {"70617373776f726400", "73616c7400", 4, 32, "7410e44cf4fa07bfaac8a928b1727fac001375e7bf7384370f48efd121743050"},
+        {"7061737300776f72", "7361006c", 4, 16, "c2bffd9db38f6569efef4372f4de83c0"},
+        {"7061737300776f7264", "7361006c74", 4, 16, "4ba4ac3925c0e8d7f0cdb6bb1684a56f"},
+        {"70617373776f7264", "73616c74", 8, 64,
+         "e1367ec5151a33faac4cc1c144cd23fa15d5548493ecc99b9b5d9c0d3b27bec76227ea66088b849b20ab7aa478010246e74bba51723fefa9f9474d6508845e8d"},
+        {"70617373776f7264", "73616c74", 42, 16, "833cf0dcf56db65608e8f0dc0ce882bd"},
+        {
+         "4c6f72656d20697073756d20646f6c6f722073697420616d65742c20636f6e7365637465747572206164697069736963696e6720656c69742c2073656420646f20656975736d6f642074656d706f7220696e6369646964756e74207574206c61626f726520657420646f6c6f7265206d61676e6120616c697175612e20557420656e696d206164206d696e696d2076656e69616d2c2071756973206e6f737472756420657865726369746174696f6e20756c6c616d636f206c61626f726973206e69736920757420616c697175697020657820656120636f6d6d6f646f20636f6e7365717561742e2044756973206175746520697275726520646f6c6f7220696e20726570726568656e646572697420696e20766f6c7570746174652076656c697420657373652063696c6c756d20646f6c6f726520657520667567696174206e756c6c612070617269617475722e204578636570746575722073696e74206f6363616563617420637570696461746174206e6f6e2070726f6964656e742c2073756e7420696e2063756c706120717569206f666669636961206465736572756e74206d6f6c6c697420616e696d20696420657374206c61626f72756d2e", "73616c697300", 8, 16, "10978b07253df57f71a162eb0e8ad30a"},
+        {"e19aa0e19b87", "73616c74", 3, 49, "97690ebe53be73102c659a174820ca93f3c9f53c4af3bbff2853c2c8ce238290791ca99a41d93d845b8734e94e95fb7458"},
+        {"7077", "4e61436c", 1, 33, "3fd93d30bfbaba23af2b021b08fbed0c6c7fd3ce851ef7ffc7fa7ee33f9b602aa5"},
+        {"7077", "4e61436c", 2, 100,
+         "9cf04ea33aee4d09b3f7c68442e513ccf5b5b2e2149c09b2681633ec9c19d06b6eb01a0adcbf025ac07137d0eee4d198b8bb5f66cf321844780d4ac6a240d361efe4e44438080bb095f98c52207ca53b2e08bf7b0c309719c9097b470f73a1d8e578d0b3"},
+    };
+    for (const auto& v : kPbkdf) {
+      const std::vector<uint8_t> password = unhex(v.password), salt = unhex(v.salt);
+      std::vector<uint8_t> key(v.size);
+      CHECK(bcrypt_pbkdf(view(password), view(salt), v.rounds, ByteView(key.data(), key.size())));
+      CHECK(hex(key.data(), key.size()) == v.key);
+    }
+    {
+      const std::vector<uint8_t> password = unhex("7077"), salt = unhex("4e61436c");
+      std::vector<uint8_t> key(512);
+      uint8_t digest[32];
+      CHECK(bcrypt_pbkdf(view(password), view(salt), 1, ByteView(key.data(), key.size())));
+      hash(HashKind::Sha256, view(key), digest);
+      CHECK(hex(digest, 32) == "82096152a41c1d083ef628fa1fb100539690ec152e214288b18fab48cdb00ba2");
+      // What it refuses: no rounds, no password, no salt, no key, a key over 1024 bytes. The key is left alone.
+      uint8_t small[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+      std::vector<uint8_t> big(1025);
+      CHECK(!bcrypt_pbkdf(view(password), view(salt), 0, ByteView(small, 8)));
+      CHECK(!bcrypt_pbkdf(ConstByteView(), view(salt), 1, ByteView(small, 8)));
+      CHECK(!bcrypt_pbkdf(view(password), ConstByteView(), 1, ByteView(small, 8)));
+      CHECK(!bcrypt_pbkdf(view(password), view(salt), 1, ByteView()));
+      CHECK(!bcrypt_pbkdf(view(password), view(salt), 1, ByteView(big.data(), big.size())));
+      CHECK(hex(small, 8) == "0102030405060708");
+      big.resize(1024);
+      CHECK(bcrypt_pbkdf(view(password), view(salt), 1, ByteView(big.data(), big.size())));
+      CHECK(hex(big.data(), 4) != "00000000");
+    }
   }
   for (const X25519Vector& v : kX25519Vectors) {
     const std::vector<uint8_t> a = unhex(v.priv_a), b = unhex(v.priv_b), pa = unhex(v.pub_a), pb = unhex(v.pub_b), shared = unhex(v.shared);

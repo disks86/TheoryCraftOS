@@ -23,6 +23,8 @@
 #include "FileSystem/SystemLayout.hpp"
 #include "Gui/Window.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
+#include "Kernel/Delay.hpp"
+#include "Kernel/Thread.hpp"
 
 namespace desktop {
 
@@ -54,6 +56,18 @@ bool number_text(uint64_t value, String* out) {
 
 // A name a file or folder can have on either side.
 bool valid_name(StringView name) { return !name.empty() && !name.contains('/') && !name.equals(".") && !name.equals("..") && name.size() <= filesystem::kMaxNameLength; }
+
+constexpr uint64_t kMaxKeyFileBytes = 64 * 1024;
+constexpr uint32_t kMaxEdits = 32, kMinMasterBytes = 8;
+constexpr int32_t kCompareWidth = 110;
+constexpr uint64_t kMaxLimitKib = 4 * 1024 * 1024;
+
+uint64_t engine_now(void*) { return hardware::uptime_us(); }
+
+void wipe(ByteBuffer& buffer) {
+  buffer.writable_view().fill(0);
+  buffer.clear();
+}
 
 StringView last_component(StringView path) {
   const uint64_t slash = path.rfind('/');
@@ -88,8 +102,10 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
       user_label_(allocator), password_label_(allocator), port_label_(allocator), protocol_label_(allocator), status_(allocator), host_(allocator), user_(allocator),
       password_box_(allocator), port_(allocator), protocol_(allocator), connect_(allocator), disconnect_(allocator), log_(allocator), panes_{Pane(allocator), Pane(allocator)},
       tabs_(allocator), queues_{QueueList(allocator), QueueList(allocator), QueueList(allocator)}, queue_menu_(allocator), progress_(allocator), ask_(allocator),
-      credentials_(allocator), identity_(allocator), exists_(allocator), site_manager_(allocator), site_(allocator), waiting_site_(allocator), password_(allocator),
-      waiting_password_(allocator), user_name_(allocator), remote_root_(allocator), trust_key_(allocator) {
+      credentials_(allocator), identity_(allocator), exists_(allocator), site_manager_(allocator), form_(allocator), permissions_(allocator), site_(allocator), waiting_site_(allocator), password_(allocator),
+      waiting_password_(allocator), user_name_(allocator), remote_root_(allocator), trust_key_(allocator), passphrase_(allocator), proxy_password_(allocator),
+      key_bytes_(allocator), properties_path_(allocator), edits_(allocator), home_site_(allocator), prompts_(allocator), prompt_name_(allocator), prompt_instruction_(allocator), prompt_answers_(allocator),
+      stash_(allocator), banners_(allocator) {
   set_title("File Transfer");
   set_bounds({50, 30, 1100, 700});
   set_padding(Insets::all(4));
@@ -201,13 +217,19 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
   static_cast<void>(panes_[kLocal].folder.assign("/"));
   static_cast<void>(panes_[kRemote].folder.assign("/"));
   engine_.set_changed(&TransferClient::on_engine_changed, this);
+  TransferEngine::TimeSource time;
+  time.now_us = &engine_now;
+  engine_.set_time_source(time);
+  site_manager_.on_vault_needed({&call<&TransferClient::sites_need_vault>, this});
+  apply_settings();
   say("Type a server's name in the Host box and choose Connect, or pick a saved server in the Site Manager.");
   update_commands();
   update_status();
 }
 
 TransferClient::~TransferClient() {
-  // The worker must be gone before anything it reports to is.
+  // The worker must be gone before anything it reports to is (and one that waits for an answer is told there is none).
+  cancel_prompt();
   engine_.set_processing(false);
   engine_.drop_commands();
   engine_.set_file_system(nullptr);
@@ -220,22 +242,33 @@ void TransferClient::build_menus() {
   menu_.on_opening(Handler::immediate(&call<&TransferClient::update_commands>, this));
   if (Menu* file = menu_.add_menu("File")) {
     file->add_item("Site Manager...", {&call<&TransferClient::show_site_manager>, this});
+    file->add_item("Master Password...", {&call<&TransferClient::show_master_password>, this});
     disconnect_item_ = file->add_item("Disconnect", {&call<&TransferClient::disconnect>, this});
     reconnect_item_ = file->add_item("Reconnect", {&call<&TransferClient::reconnect_now>, this});
     file->add_separator();
     new_folder_item_ = file->add_item("New Folder", {&call<&TransferClient::new_folder_now>, this});
     rename_item_ = file->add_item("Rename", {&call<&TransferClient::rename_now>, this}, "F2");
     delete_item_ = file->add_item("Delete", {&call<&TransferClient::delete_ask_now>, this}, "Del");
+    edit_item_ = file->add_item("View or Edit", {&call<&TransferClient::edit_now>, this});
+    permissions_item_ = file->add_item("File Permissions...", {&call<&TransferClient::permissions_now>, this});
+    properties_item_ = file->add_item("Properties", {&call<&TransferClient::properties_now>, this}, "Alt+Enter");
     file->add_separator();
     file->add_item("Close", {&call<&TransferClient::close_now>, this});
   }
-  if (Menu* edit = menu_.add_menu("Edit")) select_all_item_ = edit->add_item("Select All", {&call<&TransferClient::select_all_now>, this}, "Ctrl+A");
+  if (Menu* edit = menu_.add_menu("Edit")) {
+    select_all_item_ = edit->add_item("Select All", {&call<&TransferClient::select_all_now>, this}, "Ctrl+A");
+    edit->add_separator();
+    edit->add_item("Settings...", {&call<&TransferClient::show_settings>, this});
+  }
   if (Menu* view = menu_.add_menu("View")) {
     view->add_item("Refresh", {&call<&TransferClient::refresh_now>, this}, "F5");
     up_item_ = view->add_item("Up One Level", {&call<&TransferClient::up_now>, this}, "Backspace");
     view->add_separator();
     log_item_ = view->add_item("Message Log", {&call<&TransferClient::toggle_log>, this});
     queue_item_ = view->add_item("Transfer Queue", {&call<&TransferClient::toggle_queue>, this});
+    view->add_separator();
+    sync_item_ = view->add_item("Synchronized Browsing", {&call<&TransferClient::toggle_sync>, this});
+    compare_item_ = view->add_item("Compare Folders", {&call<&TransferClient::toggle_compare>, this});
   }
   if (Menu* transfer = menu_.add_menu("Transfer")) {
     upload_item_ = transfer->add_item("Upload", {&call<&TransferClient::upload_now>, this});
@@ -285,6 +318,9 @@ void TransferClient::build_pane(PaneId id, StringView title) {
   pane.list.add_column("Size", 80, Align::Right);
   pane.list.add_column("Type", 90);
   pane.list.add_column("Modified", 120);
+  if (id == kRemote) pane.list.add_column("Permissions", 90);
+  // What the other side has differently (View > Compare Folders): narrow until that is turned on.
+  pane.list.add_column("Compared", 0);
   pane.list.set_extended_selection(true);
   // What can be done to what is chosen, where it is; every command is in the menu bar too.
   pane.menu_transfer = pane.menu.add_item(id == kLocal ? "Upload" : "Download", {id == kLocal ? &call<&TransferClient::upload_now> : &call<&TransferClient::download_now>, this});
@@ -293,8 +329,14 @@ void TransferClient::build_pane(PaneId id, StringView title) {
   pane.menu_new_folder = pane.menu.add_item("New Folder", {&call<&TransferClient::new_folder_now>, this});
   pane.menu_rename = pane.menu.add_item("Rename", {&call<&TransferClient::rename_now>, this});
   pane.menu_delete = pane.menu.add_item("Delete", {&call<&TransferClient::delete_ask_now>, this});
+  if (id == kRemote) {
+    pane.menu_edit = pane.menu.add_item("View or Edit", {&call<&TransferClient::edit_now>, this});
+    pane.menu_permissions = pane.menu.add_item("File Permissions...", {&call<&TransferClient::permissions_now>, this});
+  }
   pane.menu.add_separator();
   pane.menu_refresh = pane.menu.add_item("Refresh", {&call<&TransferClient::refresh_now>, this});
+  pane.menu.add_separator();
+  pane.menu_properties = pane.menu.add_item("Properties", {&call<&TransferClient::properties_now>, this});
   pane.list.set_context_menu(&pane.menu);
   pane.panel.add(&pane.header);
   pane.panel.add(&pane.list);
@@ -308,6 +350,7 @@ void TransferClient::set_file_system(filesystem::IFileSystem* fs) {
   engine_.drop_commands();
   engine_.set_file_system(fs);
   fs_ = fs;
+  site_manager_.set_file_system(fs);
   clear_pane(kLocal);
   if (fs_) static_cast<void>(navigate(kLocal, filesystem::layout::kDesktop));
   update_commands();
@@ -317,6 +360,20 @@ void TransferClient::set_clock(const uint64_t* now_us) {
   for (Pane& pane : panes_) pane.list.set_clock(now_us);
   for (QueueList& queue : queues_) queue.list.set_clock(now_us);
   log_.set_clock(now_us);
+  site_manager_.set_clock(now_us);
+}
+
+void TransferClient::set_sites(TransferSites* sites) {
+  UiGuard lock(this);
+  sites_ = sites;
+  if (sites_) {
+    const int64_t transfers = sites_->setting(TransferSites::kSettingMaxTransfers, 2);
+    const int64_t down = sites_->setting(TransferSites::kSettingDownloadLimit, 0), up = sites_->setting(TransferSites::kSettingUploadLimit, 0);
+    transfers_ = transfers < 1 ? 1 : transfers > TransferEngine::kMaxTransfers ? TransferEngine::kMaxTransfers : static_cast<uint32_t>(transfers);
+    limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] = down < 0 ? 0 : static_cast<uint64_t>(down);
+    limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] = up < 0 ? 0 : static_cast<uint64_t>(up);
+  }
+  apply_settings();
 }
 
 // --- Saying things
@@ -408,32 +465,49 @@ void TransferClient::clear_pane(PaneId pane) {
   p.shown = UniquePointer<TransferEngine::Result>();
   p.list_id = 0;
   p.has_parent = false;
+  p.mirrored = false;
   p.rename_after = false;
   p.reselect.clear();
   static_cast<void>(p.folder.assign("/"));
   p.path.set_text(pane == kLocal && fs_ ? StringView("/") : StringView());
 }
 
+// "rwxr-xr-x", with s and t where the special bits are set, as ls shows it.
+bool TransferClient::format_mode(uint16_t mode, String* out) {
+  char text[9];
+  static constexpr char kLetters[3] = {'r', 'w', 'x'};
+  for (uint32_t i = 0; i < 9; ++i) text[i] = (mode >> (8 - i)) & 1 ? kLetters[i % 3] : '-';
+  // setuid, setgid and sticky take the place of the x of the owner, the group and the others.
+  static constexpr char kSet[3] = {'s', 's', 't'}, kUnset[3] = {'S', 'S', 'T'};
+  for (uint32_t i = 0; i < 3; ++i)
+    if ((mode >> (11 - i)) & 1) text[i * 3 + 2] = text[i * 3 + 2] == 'x' ? kSet[i] : kUnset[i];
+  return out->assign(StringView(text, 9));
+}
+
 void TransferClient::fill(PaneId pane) {
   Pane& p = panes_[pane];
   p.list.clear_items();
   p.has_parent = !p.folder.view().equals("/");
+  const uint32_t columns = p.list.column_count();
   if (p.has_parent) {
-    const StringView cells[] = {"..", "", "Parent Folder", ""};
-    p.list.add_item(cells, 4, ItemIcon::Folder);
+    const StringView cells[] = {"..", "", "Parent Folder", "", "", ""};
+    p.list.add_item(cells, columns, ItemIcon::Folder);
   }
   int32_t choose = -1;
   if (p.shown) {
-    String size(allocator()), type(allocator()), time(allocator());
+    String size(allocator()), type(allocator()), time(allocator()), mode(allocator());
     for (const filesystem::DirectoryEntry& entry : p.shown->entries.view()) {
       const bool folder = entry.type == filesystem::NodeType::Directory;
       size.clear();
       time.clear();
+      mode.clear();
       if (!folder) static_cast<void>(format_size(entry.size, &size));
       if (entry.modified) static_cast<void>(format_unix_time(entry.modified, &time));
+      if (pane == kRemote && entry.unix_mode_known) static_cast<void>(format_mode(entry.unix_mode, &mode));
       static_cast<void>(describe_entry_type(entry, &type));
-      const StringView cells[] = {entry.name.view(), size.view(), type.view(), time.view()};
-      const int32_t row = p.list.add_item(cells, 4, folder ? ItemIcon::Folder : ItemIcon::File);
+      // (this computer's side has no Permissions column: its fifth cell is the comparison, which apply_compare() fills)
+      const StringView cells[] = {entry.name.view(), size.view(), type.view(), time.view(), pane == kRemote ? mode.view() : StringView(), StringView()};
+      const int32_t row = p.list.add_item(cells, columns, folder ? ItemIcon::Folder : ItemIcon::File);
       if (row >= 0 && !p.reselect.empty() && entry.name.view().equals(p.reselect.view())) choose = row;
     }
   }
@@ -447,6 +521,7 @@ void TransferClient::fill(PaneId pane) {
   }
   p.reselect.clear();
   p.rename_after = false;
+  if (compare_) apply_compare();
   update_commands();
 }
 
@@ -455,6 +530,7 @@ bool TransferClient::navigate(PaneId pane, StringView folder) {
   UiGuard lock(this);
   Pane& p = panes_[pane];
   if (!fs_ || (pane == kRemote && session_ == Session::Disconnected)) return false;
+  p.mirrored = false;
   String full(allocator());
   if (!normalize_folder(folder, &p.wanted) || !full_path(pane, p.wanted.view(), &full)) [[unlikely]] return false;
   p.list_id = engine_.list(pane, full.view());
@@ -483,7 +559,9 @@ bool TransferClient::go_up(PaneId pane) {
   String parent(allocator());
   // (the folder that is left is the one chosen in its parent)
   if (!parent.assign(slash == 0 || slash == StringView::npos ? StringView("/") : folder.first(slash)) || !p.reselect.assign(last_component(folder))) [[unlikely]] return false;
-  return navigate(pane, parent.view());
+  if (!navigate(pane, parent.view())) return false;
+  if (sync_ && !mirroring_) mirror_step(pane, StringView());
+  return true;
 }
 
 void TransferClient::path_entered(PaneId pane) {
@@ -507,7 +585,8 @@ void TransferClient::activated(PaneId pane) {
   if (!entry) return;
   if (entry->type == filesystem::NodeType::Directory) {
     String folder(allocator());
-    if (TransferEngine::join_path(p.folder.view(), entry->name.view(), &folder)) static_cast<void>(navigate(pane, folder.view()));
+    String name(allocator());   // (the entry goes away with the list that navigate() replaces)
+    if (name.assign(entry->name.view()) && TransferEngine::join_path(p.folder.view(), name.view(), &folder) && navigate(pane, folder.view()) && sync_) mirror_step(pane, name.view());
     return;
   }
   // A file goes to the other side, as the Upload and Download commands send it.
@@ -640,6 +719,25 @@ void TransferClient::answered() {
       close_confirmed_ = true;
       close();
       break;
+    case Pending::ResetVault:
+      if (sites_ && sites_->reset_vault()) {
+        say("All saved passwords were forgotten, and the master password with them.");
+        if (form_.showing()) form_.close();
+      } else {
+        notify(NoticeKind::Error, "The saved passwords could not be removed.");
+      }
+      break;
+    case Pending::UploadEdit:
+      for (const Edit& edit : edits_.view())
+        if (edit.serial == edit_asking_) {
+          if (engine_.add(TransferEngine::Direction::Upload, edit.local.view(), edit.remote.view(), false, edit.size, static_cast<int32_t>(IfExists::Overwrite))) {
+            say("\"%1\" was added to the queue to be uploaded.", last_component(edit.remote.view()));
+            engine_.set_processing(true);
+          } else {
+            say("The queue is full: \"%1\" was not uploaded.", last_component(edit.remote.view()));
+          }
+        }
+      break;
     case Pending::None: break;
   }
 }
@@ -663,7 +761,7 @@ bool TransferClient::connect_quick() {
   const int32_t protocol = protocol_.selected_index();
   site.protocol = static_cast<SiteProtocol>(protocol >= 0 && static_cast<uint32_t>(protocol) < kSiteProtocolCount ? protocol : 0);
   // A whole address (sftp://user@host:port/folder) says everything itself; the other boxes then only add what it leaves out.
-  if (text.contains("://") || text.contains('@')) {
+  if (text.contains("://") || text.contains('@') || text.starts_with('[')) {
     if (!TransferSites::parse_address(text, &site, &password)) return refuse("The Host box does not hold a server's name or an address such as sftp://user@files.example.org.", host_);
     protocol_.set_selected_index(static_cast<int32_t>(site.protocol));
   } else if (!site.host.assign(text)) [[unlikely]] {
@@ -712,6 +810,7 @@ bool TransferClient::connect(const Site& site, StringView password) {
 
 void TransferClient::start_waiting() {
   if (session_ != Session::Disconnected) drop_session(true);
+  forget_login();
   if (!site_.assign(waiting_site_) || !user_name_.assign(site_.user.view()) || !password_.assign(waiting_password_.view())) [[unlikely]] return;
   waiting_password_.clear();
   has_login_ = !user_name_.empty() && !password_.empty();
@@ -732,10 +831,57 @@ bool TransferClient::reconnect() {
   return true;
 }
 
+// What a connection was made with goes when the connection does: passwords, the key, the answers to the server's questions.
+void TransferClient::forget_login() {
+  passphrase_.clear();
+  proxy_password_.clear();
+  wipe(key_bytes_);
+  skip_vault_ = false;
+  kernel::ScopedMutex lock(prompt_mutex_);
+  stash_.clear();
+  banners_.clear();
+}
+
+uint32_t TransferClient::connection_limit() const {
+  if (site_.connections) return site_.connections;
+  // One more than the files that move at once, so that looking into a folder does not wait for a transfer.
+  return transfers_ + 1 > TransferSites::kMaxConnections ? TransferSites::kMaxConnections : transfers_ + 1;
+}
+
+void TransferClient::apply_settings() {
+  const uint32_t limit = connection_limit(), spare = limit > 1 ? limit - 1 : 1;
+  engine_.set_max_transfers(transfers_ < spare ? transfers_ : spare);
+  engine_.set_speed_limit(TransferEngine::Direction::Download, limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)]);
+  engine_.set_speed_limit(TransferEngine::Direction::Upload, limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)]);
+}
+
+// Reads the site's key file into key_bytes_. False (said why) if it cannot be read.
+bool TransferClient::load_key() {
+  wipe(key_bytes_);
+  UniquePointer<filesystem::IFile> file;
+  Status status = fs_->open_file(site_.key_file.view(), filesystem::OpenMode::Read, &file);
+  if (status == Status::Ok && file->size() > kMaxKeyFileBytes) status = Status::Corrupt;   // (no key is that large)
+  if (status == Status::Ok && file->size() == 0) status = Status::Corrupt;
+  if (status == Status::Ok) {
+    const uint64_t size = file->size();
+    uint64_t got = 0;
+    if (!key_bytes_.put_zeros(size)) [[unlikely]] status = Status::OutOfMemory;
+    else status = file->read(0, key_bytes_.writable_view(), &got);
+    if (status == Status::Ok && got != size) status = Status::Corrupt;
+  }
+  if (status != Status::Ok) {
+    wipe(key_bytes_);
+    fail("The key file \"%1\" could not be read because %2.", site_.key_file.view(), status);
+    return false;
+  }
+  return true;
+}
+
 void TransferClient::begin_connect() {
   Busy busy(this);
   clear_pane(kRemote);
   session_ = Session::Connecting;
+  home_id_ = 0;
   String address(allocator());
   static_cast<void>(TransferSites::describe_address(site_, &address));
   if (!TransferSites::server_folder(site_, &remote_root_)) [[unlikely]] {
@@ -750,22 +896,111 @@ void TransferClient::begin_connect() {
     drop_session(false);
     return;
   }
-  if (site_.logon == SiteLogon::Anonymous) access_->sign_in(site_, "anonymous", "anonymous@", true);
-  else access_->sign_in(site_, user_name_.view(), password_.view(), has_login_);
+  // Passwords that are kept come out of the vault, which the master password opens.
+  if (sites_ && site_.id && !skip_vault_) {
+    const bool wants_password = site_.logon == SiteLogon::SavedPassword && !has_login_ && sites_->has_secret(site_.id, SecretKind::Password);
+    const bool wants_proxy = site_.proxy != SiteProxy::None && !site_.proxy_user.empty() && proxy_password_.empty() && sites_->has_secret(site_.id, SecretKind::ProxyPassword);
+    if (wants_password || wants_proxy) {
+      if (!sites_->unlocked()) {
+        ask_unlock(kUnlockForConnect);
+        update_commands();
+        update_status();
+        return;
+      }
+      if (wants_password && sites_->secret(site_.id, SecretKind::Password, &password_)) has_login_ = !user_name_.empty();
+      if (wants_proxy) static_cast<void>(sites_->secret(site_.id, SecretKind::ProxyPassword, &proxy_password_));
+    }
+  }
+  if (site_.logon == SiteLogon::KeyFile && key_bytes_.size() == 0 && !key_refused_ && !load_key()) {
+    drop_session(false);
+    return;
+  }
+  TransferLogin login;
+  if (site_.logon == SiteLogon::Anonymous) {
+    login.user = "anonymous";
+    login.password = "anonymous@";
+    login.has_login = true;
+  } else {
+    login.user = user_name_.view();
+    login.password = password_.view();
+    // (a key or the server's own questions sign somebody in without a password)
+    login.has_login = has_login_ || (site_logon_needs_sftp(site_.logon) && !user_name_.empty());
+  }
+  login.key_file = key_bytes_.view();
+  login.passphrase = passphrase_.view();
+  login.proxy_password = proxy_password_.view();
+  login.connections = connection_limit();
+  login.prompter = this;
+  {
+    kernel::ScopedMutex lock(prompt_mutex_);
+    replay_round_ = 0;
+    if (!home_site_.assign(site_)) [[unlikely]] {
+      drop_session(false);
+      return;
+    }
+  }
+  apply_settings();
+  __atomic_store_n(&expecting_prompt_, true, __ATOMIC_RELEASE);
+  const Status status = access_->sign_in(site_, login);
+  if (status == Status::LoginRequired || status == Status::LoginFailed) {
+    if (status == Status::LoginFailed) passphrase_.clear();
+    ask_passphrase(status == Status::LoginFailed);
+    update_commands();
+    update_status();
+    return;
+  }
+  if (status != Status::Ok) {
+    fail("The key file \"%1\" cannot be used because %2.", site_.key_file.view(), status);
+    drop_session(false);
+    return;
+  }
   say("Connecting to %1...", address.view());
-  if (!navigate(kRemote, site_.remote_folder.empty() ? StringView("/") : site_.remote_folder.view())) drop_session(false);
+  // A site that names no folder starts where the server puts the user.
+  if (site_.remote_folder.empty()) {
+    home_id_ = engine_.call(kRemote, remote_root_.view(), &TransferClient::home_call, this);
+    if (!home_id_) drop_session(false);
+  } else if (!navigate(kRemote, site_.remote_folder.view())) {
+    drop_session(false);
+  }
   update_commands();
   update_status();
+}
+
+// On a worker of the engine: asks the server where the user starts.
+Status TransferClient::home_call(void* self, StringView, String* other) {
+  auto* client = static_cast<TransferClient*>(self);
+  Site site(client->allocator());
+  {
+    kernel::ScopedMutex lock(client->prompt_mutex_);
+    if (!site.assign(client->home_site_)) [[unlikely]] return Status::OutOfMemory;
+  }
+  ITransferAccess* access = client->access_;
+  return access ? access->home_folder(site, other) : Status::Unsupported;
 }
 
 void TransferClient::drop_session(bool say_so) {
   if (session_ == Session::Disconnected) return;
   engine_.set_processing(false);
-  if (access_) access_->sign_out(site_);
+  __atomic_store_n(&expecting_prompt_, false, __ATOMIC_RELEASE);
+  cancel_prompt();
+  if (access_) {
+    access_->sign_out(site_);
+    // A server nobody answered about is not left waiting for an answer: other programs reach it as they did before.
+    if (network::HostTrust* trust = access_->trust(); trust && !trust_key_.empty()) trust->stop_asking(trust_key_.view());
+  }
   session_ = Session::Disconnected;
+  home_id_ = 0;
+  remove_edits();
   clear_pane(kRemote);
   password_.clear();
   has_login_ = false;
+  key_refused_ = false;
+  forget_login();
+  if (sync_) {
+    sync_ = false;
+    say("Synchronized browsing was turned off.");
+  }
+  if (compare_) apply_compare();
   set_title("File Transfer");
   if (say_so) say("Disconnected from %1.", site_.host.view());
   update_commands();
@@ -784,11 +1019,40 @@ void TransferClient::save_known_hosts() {
 }
 
 void TransferClient::connect_answered(const TransferEngine::Result& result) {
+  {
+    // The server asked something where nobody could wait for the answer: it is asked now, and the connection is made again with it.
+    bool asked = false;
+    {
+      kernel::ScopedMutex lock(prompt_mutex_);
+      asked = prompt_state_ == PromptState::Waiting && !prompt_blocking_;
+    }
+    if (asked) {
+      show_prompts();
+      return;
+    }
+  }
+  const bool own_way = site_logon_needs_sftp(site_.logon);
   switch (result.status) {
     case Status::UntrustedHost: ask_identity(); return;
-    case Status::LoginRequired: ask_login(false); return;
-    case Status::LoginFailed: ask_login(true); return;
+    case Status::LoginRequired:
+      if (own_way) break;
+      ask_login(false);
+      return;
+    case Status::LoginFailed:
+      if (site_.logon == SiteLogon::Interactive) break;
+      ask_login(true);
+      return;
     default: break;
+  }
+  if (own_way && (result.status == Status::LoginRequired || result.status == Status::LoginFailed)) {
+    const StringView why = site_.logon == SiteLogon::KeyFile ? StringView("The server did not let \"%1\" sign in with the key.") : StringView("The server did not accept the answers of \"%1\".");
+    String text(allocator());
+    if (format_message(&text, why, user_name_.view())) {
+      say(text.view());
+      notify(NoticeKind::Error, text.view());
+    }
+    drop_session(false);
+    return;
   }
   fail("The connection to \"%1\" failed because %2.", site_.host.view(), result.status);
   drop_session(false);
@@ -823,7 +1087,8 @@ void TransferClient::identity_answered() {
 void TransferClient::ask_login(bool refused) {
   String server(allocator());
   static_cast<void>(TransferSites::server_name(site_, &server));
-  const StringView note = refused ? StringView("The user name or password was not accepted.")
+  const StringView note = refused && site_.logon == SiteLogon::KeyFile ? StringView("The server did not accept the key. A password can sign in instead.")
+                          : refused ? StringView("The user name or password was not accepted.")
                                   : site_is_encrypted(site_.protocol) ? StringView() : StringView("The password is sent without encryption.");
   if (!manager() || !credentials_.show(*manager(), server.view(), note, user_name_.view(), {&call<&TransferClient::login_answered>, this})) {
     fail("The connection to \"%1\" failed because %2.", site_.host.view(), refused ? Status::LoginFailed : Status::LoginRequired);
@@ -843,6 +1108,10 @@ void TransferClient::login_answered() {
   }
   credentials_.clear();
   has_login_ = true;
+  if (site_.logon == SiteLogon::KeyFile) {   // (the key was refused: it is not offered again)
+    key_refused_ = true;
+    wipe(key_bytes_);
+  }
   site_.logon = SiteLogon::AskPassword;
   begin_connect();
 }
@@ -860,6 +1129,663 @@ void TransferClient::sites_closed() {
   if (!site_manager_.connect_requested() || !sites_) return;
   Site site(allocator());
   if (sites_->get(site_manager_.site_id(), &site)) static_cast<void>(connect(site, StringView()));
+}
+
+// --- Passwords that are kept, and other questions of a sign-in
+
+void TransferClient::ask_unlock(Purpose purpose) {
+  if (!manager() || form_.showing()) return;
+  const FormDialog::Row rows[] = {{"Master password:", StringView(), true, TransferSites::kMaxSecretBytes}};
+  form_.set_extra(StringView(), {});
+  form_.set_purpose(purpose);
+  static_cast<void>(form_.show(*manager(), "Master Password", "Your saved passwords are locked.", "Type your master password to use them.", StringView(), rows, 1, "Unlock",
+                               Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this}));
+}
+
+void TransferClient::show_master_password() {
+  UiGuard lock(this);
+  if (!sites_ || !manager()) {
+    notify(NoticeKind::Error, "There is nowhere to keep passwords.");
+    return;
+  }
+  if (form_.showing()) return;
+  const uint32_t most = TransferSites::kMaxSecretBytes;
+  if (!sites_->has_master()) {
+    const FormDialog::Row rows[] = {{"New master password:", StringView(), true, most}, {"Type it again:", StringView(), true, most}};
+    form_.set_extra(StringView(), {});
+    form_.set_purpose(kMasterCreate);
+    static_cast<void>(form_.show(*manager(), "Master Password", "Choose a master password.", "Saved passwords are encrypted with it. It is asked for once each time",
+                                 "File Transfer is started. It cannot be recovered if you forget it.", rows, 2, "OK", Handler::immediate(&call<&TransferClient::form_check>, this),
+                                 {&call<&TransferClient::form_answered>, this}));
+    return;
+  }
+  const FormDialog::Row rows[] = {{"Current master password:", StringView(), true, most}, {"New master password:", StringView(), true, most}, {"Type it again:", StringView(), true, most}};
+  form_.set_extra("Forget All Saved Passwords...", {&call<&TransferClient::ask_reset_vault>, this});
+  form_.set_purpose(kMasterChange);
+  static_cast<void>(form_.show(*manager(), "Master Password", "Change the master password.", "Saved passwords stay; they are encrypted with the new one.", StringView(), rows, 3, "Change",
+                               Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this}));
+}
+
+// For somebody who forgot the master password: the only way on is to forget what it protects.
+void TransferClient::ask_reset_vault() {
+  UiGuard lock(this);
+  if (!manager() || ask_.showing()) return;
+  ask_.set_texts("File Transfer", "Forget all saved passwords?", "The passwords saved for your sites and the master password are removed. This cannot be undone.", "Forget", "Cancel");
+  ask_.set_default_choice(MessageDialog::Choice::Decline);
+  ask_.on_result({&call<&TransferClient::answered>, this});
+  pending_ = Pending::ResetVault;
+  static_cast<void>(ask_.show(*manager()));
+}
+
+// The Site Manager has passwords to save and the vault is closed.
+void TransferClient::sites_need_vault() {
+  UiGuard lock(this);
+  if (!sites_ || !manager() || form_.showing()) return;
+  if (sites_->has_master()) {
+    ask_unlock(kUnlockForSites);
+    return;
+  }
+  const uint32_t most = TransferSites::kMaxSecretBytes;
+  const FormDialog::Row rows[] = {{"New master password:", StringView(), true, most}, {"Type it again:", StringView(), true, most}};
+  form_.set_extra(StringView(), {});
+  form_.set_purpose(kMasterCreateForSites);
+  static_cast<void>(form_.show(*manager(), "Master Password", "Choose a master password to save passwords under.", "Saved passwords are encrypted with it. It is asked for once each time",
+                               "File Transfer is started. It cannot be recovered if you forget it.", rows, 2, "OK", Handler::immediate(&call<&TransferClient::form_check>, this),
+                               {&call<&TransferClient::form_answered>, this}));
+}
+
+void TransferClient::ask_passphrase(bool wrong) {
+  String heading(allocator());
+  const FormDialog::Row rows[] = {{"Passphrase:", StringView(), true, TransferSites::kMaxSecretBytes}};
+  form_.set_extra(StringView(), {});
+  form_.set_purpose(kPassphrase);
+  if (!manager() || form_.showing() || !format_message(&heading, "The key \"%1\" is protected by a passphrase.", last_component(site_.key_file.view())) ||
+      !form_.show(*manager(), "Key Passphrase", heading.view(), wrong ? StringView("That passphrase did not open the key. Try again.") : StringView(), StringView(), rows, 1, "OK",
+                  Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this})) {
+    fail("The key file \"%1\" cannot be used because %2.", site_.key_file.view(), Status::LoginRequired);
+    drop_session(false);
+  }
+}
+
+void TransferClient::show_settings() {
+  UiGuard lock(this);
+  if (!manager() || form_.showing()) return;
+  String transfers(allocator()), down(allocator()), up(allocator());
+  if (!number_text(transfers_, &transfers) || !number_text(limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] / 1024, &down) ||
+      !number_text(limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] / 1024, &up)) [[unlikely]] return;
+  const FormDialog::Row rows[] = {{"Files transferred at once (1 to 10):", transfers.view(), false, 2},
+                                  {"Download limit, in KiB a second:", down.view(), false, 7},
+                                  {"Upload limit, in KiB a second:", up.view(), false, 7}};
+  form_.set_extra(StringView(), {});
+  form_.set_purpose(kSettings);
+  static_cast<void>(form_.show(*manager(), "Settings", "How files are transferred:", "A limit of 0 means as fast as the connection allows.", StringView(), rows, 3, "OK",
+                               Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this}));
+}
+
+// OK was chosen in form_: what was typed is looked at, and refused where it cannot be used.
+void TransferClient::form_check() {
+  UiGuard lock(this);
+  auto fresh_master = [&](uint32_t first) {
+    if (form_.value(first).size() < kMinMasterBytes) {
+      form_.reject("A master password has at least 8 characters.", first);
+      return false;
+    }
+    if (!form_.value(first).equals(form_.value(first + 1))) {
+      form_.reject("The two are not the same. Type the new master password again.", first + 1);
+      return false;
+    }
+    return true;
+  };
+  switch (static_cast<Purpose>(form_.purpose())) {
+    case kUnlockForConnect:
+    case kUnlockForSites:
+      if (!sites_ || !sites_->unlock(form_.value(0))) form_.reject("That is not the master password.", 0);
+      break;
+    case kMasterCreate:
+    case kMasterCreateForSites:
+      if (fresh_master(0) && (!sites_ || !sites_->set_master(StringView(), form_.value(0)))) form_.reject("The master password could not be saved.", 0);
+      break;
+    case kMasterChange:
+      if (!sites_ || !sites_->unlock(form_.value(0))) form_.reject("That is not the master password.", 0);
+      else if (fresh_master(1) && !sites_->set_master(form_.value(0), form_.value(1))) form_.reject("The master password could not be changed.", 1);
+      break;
+    case kPassphrase:
+      if (form_.value(0).empty()) form_.reject("Type the passphrase of the key.", 0);
+      break;
+    case kPrompts: break;
+    case kSettings: {
+      uint64_t numbers[3] = {};
+      static constexpr StringView kWhy[3] = {"Files transferred at once is a number from 1 to 10.", "The download limit is a number of KiB a second, or 0 for none.",
+                                             "The upload limit is a number of KiB a second, or 0 for none."};
+      for (uint32_t i = 0; i < 3; ++i) {
+        const StringView text = form_.value(i).trimmed();
+        const bool good = !text.empty() && text.parse_uint(&numbers[i]) && (i == 0 ? numbers[i] >= 1 && numbers[i] <= TransferEngine::kMaxTransfers : numbers[i] <= kMaxLimitKib);
+        if (!good) {
+          form_.reject(kWhy[i], i);
+          return;
+        }
+      }
+      transfers_ = static_cast<uint32_t>(numbers[0]);
+      limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] = numbers[1] * 1024;
+      limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] = numbers[2] * 1024;
+      apply_settings();
+      bool saved = true;
+      if (sites_)
+        saved = sites_->set_setting(TransferSites::kSettingMaxTransfers, static_cast<int64_t>(numbers[0])) &&
+                sites_->set_setting(TransferSites::kSettingDownloadLimit, static_cast<int64_t>(numbers[1] * 1024)) &&
+                sites_->set_setting(TransferSites::kSettingUploadLimit, static_cast<int64_t>(numbers[2] * 1024));
+      if (!saved) say("The settings are in use, but could not be saved for the next time.");
+      break;
+    }
+  }
+}
+
+// form_ closed.
+void TransferClient::form_answered() {
+  Busy busy(this);
+  UiGuard lock(this);
+  const bool accepted = form_.accepted();
+  switch (static_cast<Purpose>(form_.purpose())) {
+    case kUnlockForConnect:
+      form_.clear();
+      if (session_ != Session::Connecting) break;
+      if (!accepted) {
+        skip_vault_ = true;
+        say("The saved password is not used: the master password was not given.");
+      }
+      begin_connect();
+      break;
+    case kUnlockForSites:
+    case kMasterCreateForSites:
+      form_.clear();
+      if (accepted) site_manager_.save_again();
+      break;
+    case kMasterCreate:
+      form_.clear();
+      if (accepted) say("The master password was set.");
+      break;
+    case kMasterChange:
+      form_.clear();
+      if (accepted) say("The master password was changed.");
+      break;
+    case kPassphrase: {
+      const bool good = accepted && session_ == Session::Connecting && passphrase_.assign(form_.value(0));
+      form_.clear();
+      if (session_ != Session::Connecting) break;
+      if (!good) {
+        say("Not connected: the key was not opened.");
+        drop_session(false);
+        break;
+      }
+      begin_connect();
+      break;
+    }
+    case kPrompts: {
+      prompt_shown_ = false;
+      bool again = false, good = accepted && session_ == Session::Connecting;
+      {
+        kernel::ScopedMutex guard(prompt_mutex_);
+        if (prompt_state_ != PromptState::Waiting) good = false;
+        if (good) {
+          if (prompt_blocking_) {
+            prompt_answers_.clear();
+            for (uint32_t i = 0; good && i < form_.row_count(); ++i) {
+              String text(allocator());
+              good = text.assign(form_.value(i)) && prompt_answers_.push_back(util::move(text));
+            }
+            if (good) prompt_state_ = PromptState::Answered;
+          } else {
+            for (uint32_t i = 0; good && i < form_.row_count(); ++i) {
+              Stashed kept(allocator());
+              kept.round = prompt_round_;
+              good = kept.text.assign(form_.value(i)) && stash_.push_back(util::move(kept));
+            }
+            prompt_state_ = PromptState::None;
+            again = good;
+          }
+        }
+      }
+      form_.clear();
+      if (session_ != Session::Connecting) break;
+      if (!good) {
+        say("Not connected: the server's questions were not answered.");
+        drop_session(false);
+      } else if (again) {
+        begin_connect();
+      }
+      break;
+    }
+    case kSettings: break;
+  }
+  update_commands();
+}
+
+// --- The server's own questions (ITransferPrompter; on a worker of the engine)
+
+bool TransferClient::answer(StringView name, StringView instruction, const List<TransferPrompt>& prompts, List<String>* answers) {
+  answers->clear();
+  if (prompts.count() == 0) return true;   // (a round without questions: the server only had something to say)
+  if (prompts.count() > FormDialog::kMaxRows) [[unlikely]] return false;
+  // Only the connection this window is making is answered for: another program that reaches the same server meanwhile gets no answer here.
+  if (!__atomic_load_n(&expecting_prompt_, __ATOMIC_ACQUIRE)) return false;
+  // A worker thread waits for the answer. Where the interface's own thread does the engine's work there is nobody to wait: the questions are
+  // kept, the sign-in fails, and it is made again with the answers.
+  const bool wait = kernel::running() && __atomic_load_n(&in_command_, __ATOMIC_SEQ_CST) == 0;
+  {
+    kernel::ScopedMutex lock(prompt_mutex_);
+    const uint32_t round = replay_round_++;
+    uint64_t kept = 0;
+    for (const Stashed& stashed : stash_.view()) kept += stashed.round == round;
+    if (kept == prompts.count()) {
+      for (const Stashed& stashed : stash_.view()) {
+        if (stashed.round != round) continue;
+        String text(allocator());
+        if (!text.assign(stashed.text.view()) || !answers->push_back(util::move(text))) [[unlikely]] return false;
+      }
+      return true;
+    }
+    if (prompt_state_ != PromptState::None) return false;   // (one question at a time)
+    prompts_.clear();
+    for (const TransferPrompt& prompt : prompts.view()) {
+      TransferPrompt copy(allocator());
+      copy.echo = prompt.echo;
+      if (!copy.text.assign(prompt.text.view()) || !prompts_.push_back(util::move(copy))) [[unlikely]] return false;
+    }
+    if (!prompt_name_.assign(name) || !prompt_instruction_.assign(instruction)) [[unlikely]] return false;
+    prompt_round_ = round;
+    prompt_blocking_ = wait;
+    prompt_state_ = PromptState::Waiting;
+  }
+  __atomic_store_n(&events_, true, __ATOMIC_SEQ_CST);
+  wake();
+  if (!wait) return false;
+  for (;;) {
+    kernel::sleep_us(50000);
+    kernel::ScopedMutex lock(prompt_mutex_);
+    if (prompt_state_ == PromptState::Waiting) continue;
+    const bool answered = prompt_state_ == PromptState::Answered;
+    prompt_state_ = PromptState::None;
+    if (!answered) return false;
+    for (String& text : prompt_answers_.view()) {
+      String copy(allocator());
+      if (!copy.assign(text.view()) || !answers->push_back(util::move(copy))) [[unlikely]] return false;
+    }
+    prompt_answers_.clear();
+    return true;
+  }
+}
+
+void TransferClient::banner(StringView text) {
+  {
+    kernel::ScopedMutex lock(prompt_mutex_);
+    String copy(allocator());
+    if (banners_.count() >= 8 || !copy.assign(text.size() > 2000 ? text.first(2000) : text) || !banners_.push_back(util::move(copy))) return;
+  }
+  __atomic_store_n(&events_, true, __ATOMIC_SEQ_CST);
+  wake();
+}
+
+// Nobody answers any more: a worker that waits goes on without an answer.
+void TransferClient::cancel_prompt() {
+  kernel::ScopedMutex lock(prompt_mutex_);
+  prompt_state_ = prompt_state_ == PromptState::Waiting && prompt_blocking_ ? PromptState::Cancelled : prompt_state_ == PromptState::Answered ? PromptState::Answered : PromptState::None;
+  prompt_shown_ = false;
+}
+
+void TransferClient::show_prompts() {
+  if (prompt_shown_ || form_.showing() || !manager() || session_ != Session::Connecting) return;
+  FormDialog::Row rows[FormDialog::kMaxRows];
+  String heading(allocator()), note(allocator());
+  List<String> labels(allocator());
+  uint32_t count = 0;
+  {
+    kernel::ScopedMutex lock(prompt_mutex_);
+    if (prompt_state_ != PromptState::Waiting) return;
+    for (const TransferPrompt& prompt : prompts_.view()) {
+      String label(allocator());
+      if (!label.assign(prompt.text.view().trimmed()) || !labels.push_back(util::move(label))) [[unlikely]] return;
+    }
+    for (const TransferPrompt& prompt : prompts_.view()) {
+      rows[count].label = labels[count].view();
+      rows[count].secret = !prompt.echo;
+      rows[count].max_length = TransferSites::kMaxSecretBytes;
+      ++count;
+    }
+    static_cast<void>(note.assign(prompt_instruction_.view().trimmed()));
+    static_cast<void>(heading.assign(prompt_name_.view().trimmed()));
+  }
+  // (a server's text may have line breaks; the form shows one line each)
+  String* const texts[] = {&heading, &note};
+  for (String* text : texts)
+    if (const uint64_t end = text->view().find('\n'); end != StringView::npos) text->truncate(end);
+  if (heading.empty() && !format_message(&heading, "%1 asks:", site_.host.view())) [[unlikely]] return;
+  form_.set_extra(StringView(), {});
+  form_.set_purpose(kPrompts);
+  prompt_shown_ = form_.show(*manager(), "Sign In", heading.view(), note.view(), StringView(), rows, count, "OK", Handler::immediate(&call<&TransferClient::form_check>, this),
+                             {&call<&TransferClient::form_answered>, this});
+}
+
+void TransferClient::show_banners() {
+  for (;;) {
+    String text(allocator());
+    {
+      kernel::ScopedMutex lock(prompt_mutex_);
+      if (banners_.count() == 0 || !text.assign(banners_[0].view())) return;
+      banners_.remove_at(0);
+    }
+    // One line of the log for each line of the server's text.
+    StringView rest = text.view();
+    uint32_t lines = 0;
+    while (!rest.empty() && lines < 12) {
+      const uint64_t end = rest.find('\n');
+      const StringView line = (end == StringView::npos ? rest : rest.first(end)).trimmed();
+      rest = end == StringView::npos ? StringView() : rest.substr(end + 1);
+      if (line.empty()) continue;
+      say("The server says: %1", line);
+      ++lines;
+    }
+  }
+}
+
+// --- Permissions, editing, and looking at both sides together
+
+bool TransferClient::show_properties() {
+  UiGuard lock(this);
+  const PaneId pane = active_pane();
+  const Pane& p = panes_[pane];
+  if (!usable(pane) || selected_count(pane) != 1 || p.list.selection_count() != 1) return false;
+  const filesystem::DirectoryEntry* entry = entry_at(pane, p.list.selected_item());
+  if (!entry || !item_path(pane, entry->name.view(), &properties_path_)) return false;
+  if (pane == kLocal && properties_.function) {
+    properties_(*this);
+    return true;
+  }
+  // What the list says, as one notice: the type, the size, when it was changed, who may do what, and where it is.
+  String type(allocator()), size(allocator()), time(allocator()), mode(allocator()), where(allocator()), text(allocator()), title(allocator());
+  const bool folder = entry->type == filesystem::NodeType::Directory;
+  if (!describe_entry_type(*entry, &type) || !display_path(properties_path_.view(), &where) || !format_message(&title, "%1 Properties", entry->name.view())) [[unlikely]] return false;
+  bool good = format_message(&text, pane == kRemote ? "Type: %1. On the server at %2." : "Type: %1. On this computer at %2.", type.view(), where.view());
+  String part(allocator());
+  if (good && !folder && format_size(entry->size, &size) && format_message(&part, " Size: %1.", size.view())) good = text.append(part.view());
+  if (good && entry->modified && format_unix_time(entry->modified, &time) && format_message(&part, " Changed: %1.", time.view())) good = text.append(part.view());
+  if (good && entry->unix_mode_known && format_mode(entry->unix_mode, &mode) && format_message(&part, " Permissions: %1.", mode.view())) good = text.append(part.view());
+  if (!good) [[unlikely]] return false;
+  notify(NoticeKind::Information, text.view(), title.view());
+  return true;
+}
+
+bool TransferClient::ask_permissions() {
+  UiGuard lock(this);
+  const Pane& p = panes_[kRemote];
+  if (session_ != Session::Connected || active_pane() != kRemote || !usable(kRemote) || !manager() || permissions_.showing()) return false;
+  const filesystem::DirectoryEntry* first = nullptr;
+  uint32_t count = 0;
+  bool folders = false;
+  for (uint32_t row = 0; row < p.list.item_count(); ++row) {
+    const filesystem::DirectoryEntry* entry = p.list.is_selected(row) ? entry_at(kRemote, static_cast<int32_t>(row)) : nullptr;
+    if (!entry) continue;
+    if (!first) first = entry;
+    folders |= entry->type == filesystem::NodeType::Directory;
+    ++count;
+  }
+  if (!first) return false;
+  return permissions_.show(*manager(), first->name.view(), count, first->unix_mode, first->unix_mode_known, folders, {&call<&TransferClient::permissions_answered>, this});
+}
+
+void TransferClient::permissions_answered() {
+  Busy busy(this);
+  UiGuard lock(this);
+  const Pane& p = panes_[kRemote];
+  if (Window* win = window()) win->set_focus(&panes_[kRemote].list);
+  if (!permissions_.accepted() || session_ != Session::Connected || !usable(kRemote)) return;
+  String full(allocator());
+  for (uint32_t row = 0; row < p.list.item_count(); ++row) {
+    const filesystem::DirectoryEntry* entry = p.list.is_selected(row) ? entry_at(kRemote, static_cast<int32_t>(row)) : nullptr;
+    if (!entry || !item_path(kRemote, entry->name.view(), &full)) continue;
+    const bool folder = entry->type == filesystem::NodeType::Directory;
+    if (!engine_.set_mode(kRemote, full.view(), permissions_.mode(), folder ? permissions_.scope() : TransferEngine::ModeScope::OnlyThis)) [[unlikely]] {
+      say("Too much is waiting to be done already: not every item's permissions were changed.");
+      break;
+    }
+  }
+}
+
+void TransferClient::toggle_sync() {
+  UiGuard lock(this);
+  if (!sync_ && (session_ != Session::Connected || !usable(kLocal) || !usable(kRemote))) {
+    say("Connect to a server to browse both sides together.");
+    return;
+  }
+  sync_ = !sync_;
+  say(sync_ ? "Synchronized browsing is on: a step into a folder, or up, is taken on both sides." : "Synchronized browsing is off.");
+  update_commands();
+}
+
+// The step one side took (into `name`, or up when it is empty) is taken on the other.
+void TransferClient::mirror_step(PaneId from, StringView name) {
+  const PaneId other = from == kLocal ? kRemote : kLocal;
+  Pane& p = panes_[other];
+  bool went = false;
+  mirroring_ = true;
+  if (name.empty()) {
+    went = go_up(other);
+  } else {
+    String folder(allocator());
+    went = usable(other) && TransferEngine::join_path(p.folder.view(), name, &folder) && navigate(other, folder.view());
+  }
+  mirroring_ = false;
+  if (went) p.mirrored = true;
+  else sync_failed(other);
+}
+
+void TransferClient::sync_failed(PaneId pane) {
+  if (!sync_) return;
+  sync_ = false;
+  const StringView text = pane == kRemote ? StringView("Synchronized browsing was turned off: the server has no such folder next to the one shown.")
+                                          : StringView("Synchronized browsing was turned off: this computer has no such folder next to the one shown.");
+  say(text);
+  notify(NoticeKind::Information, text);
+  update_commands();
+}
+
+void TransferClient::set_compare_columns() {
+  panes_[kLocal].list.set_column_width(kCompareColumnLocal, compare_ ? kCompareWidth : 0);
+  panes_[kRemote].list.set_column_width(kCompareColumnRemote, compare_ ? kCompareWidth : 0);
+}
+
+void TransferClient::toggle_compare() {
+  UiGuard lock(this);
+  compare_ = !compare_;
+  set_compare_columns();
+  apply_compare();
+  say(compare_ ? "Each side now says in its Compared column what differs from the other side." : "The folders are no longer compared.");
+  update_commands();
+}
+
+// Writes into each side's Compared column what the other side has differently (nothing where they agree, or when comparing is off).
+void TransferClient::apply_compare() {
+  static constexpr StringView kTexts[] = {"", "Only here", "Newer", "Older", "Different size", "Different kind"};
+  const bool both = compare_ && panes_[kLocal].shown && panes_[kRemote].shown && session_ == Session::Connected;
+  String shown(allocator());
+  for (uint8_t id = 0; id < kPaneCount; ++id) {
+    Pane& mine = panes_[id];
+    if (!mine.shown) continue;
+    const Pane& theirs = panes_[id == kLocal ? kRemote : kLocal];
+    const uint32_t column = id == kLocal ? kCompareColumnLocal : kCompareColumnRemote;
+    uint32_t row = mine.has_parent ? 1 : 0;
+    for (const filesystem::DirectoryEntry& entry : mine.shown->entries.view()) {
+      uint32_t mark = kSame;
+      if (both) {
+        const filesystem::DirectoryEntry* match = nullptr;
+        for (const filesystem::DirectoryEntry& candidate : theirs.shown->entries.view())
+          if (candidate.name.view().equals(entry.name.view())) {
+            match = &candidate;
+            break;
+          }
+        const bool folder = entry.type == filesystem::NodeType::Directory;
+        if (!match) {
+          mark = kOnlyHere;
+        } else if (folder != (match->type == filesystem::NodeType::Directory)) {
+          mark = 5;
+        } else if (!folder) {
+          const bool timed = entry.modified && match->modified;
+          const bool newer = timed && entry.modified > match->modified + kCompareSlackSeconds, older = timed && match->modified > entry.modified + kCompareSlackSeconds;
+          mark = newer ? kNewer : older ? kOlder : entry.size != match->size ? kOtherSize : kSame;
+        }
+      }
+      if (mine.list.item_text(row, column, &shown) && !shown.view().equals(kTexts[mark])) mine.list.set_item_text(row, column, kTexts[mark]);
+      ++row;
+    }
+  }
+}
+
+// --- A server's file, opened on this computer
+
+void TransferClient::remove_edit(uint64_t index) {
+  const Edit& edit = edits_[index];
+  if (fs_) {
+    static_cast<void>(fs_->remove(edit.local.view()));
+    const uint64_t slash = edit.local.view().rfind('/');
+    if (slash != StringView::npos && slash > 0) static_cast<void>(fs_->remove(edit.local.view().first(slash)));
+  }
+  edits_.remove_at(index);
+}
+
+void TransferClient::remove_edits() {
+  if (edits_.count() == 0) return;
+  while (edits_.count()) remove_edit(edits_.count() - 1);
+  say("The copies of the server's files that were open for editing were removed from this computer.");
+}
+
+bool TransferClient::edit_selected() {
+  Busy busy(this);
+  UiGuard lock(this);
+  const Pane& p = panes_[kRemote];
+  if (session_ != Session::Connected || !usable(kRemote) || !fs_ || active_pane() != kRemote || p.list.selection_count() != 1) return false;
+  const filesystem::DirectoryEntry* entry = entry_at(kRemote, p.list.selected_item());
+  if (!entry || entry->type == filesystem::NodeType::Directory) return false;
+  if (!opener_) {
+    say("Nothing on this computer can open \"%1\". Download it instead.", entry->name.view());
+    return false;
+  }
+  Edit edit(allocator());
+  if (!item_path(kRemote, entry->name.view(), &edit.remote)) [[unlikely]] return false;
+  for (const Edit& open : edits_.view())
+    if (open.remote.view().equals(edit.remote.view())) {
+      // (it is here already: the copy is shown again)
+      if (open.item == 0) static_cast<void>(opener_(opener_context_, open.local.view()));
+      return true;
+    }
+  if (edits_.count() >= kMaxEdits) {
+    say("Too many of the server's files are open for editing already.");
+    return false;
+  }
+  // Each file gets a folder of its own, so that two files of the same name do not meet.
+  String folder(allocator()), number(allocator());
+  edit.serial = ++edit_serial_;
+  auto made = [&](StringView path) {
+    const Status status = fs_->create_directory(path);
+    return status == Status::Ok || status == Status::AlreadyExists;
+  };
+  if (!number_text(edit.serial, &number) || !TransferEngine::join_path(filesystem::layout::kFileTransferEdits, number.view(), &folder) ||
+      !TransferEngine::join_path(folder.view(), entry->name.view(), &edit.local)) [[unlikely]] return false;
+  if (!made(filesystem::layout::kAppStore) || !made(filesystem::layout::kFileTransferFolder) || !made(filesystem::layout::kFileTransferEdits) || !made(folder.view())) {
+    say("\"%1\" cannot be opened: there is nowhere on this computer to put its copy.", entry->name.view());
+    return false;
+  }
+  edit.size = entry->size;
+  edit.item = engine_.add(TransferEngine::Direction::Download, edit.remote.view(), edit.local.view(), false, entry->size, static_cast<int32_t>(IfExists::Overwrite));
+  if (!edit.item) {
+    static_cast<void>(fs_->remove(folder.view()));
+    say("The queue is full: \"%1\" was not opened.", entry->name.view());
+    return false;
+  }
+  say("\"%1\" is being fetched to be opened.", entry->name.view());
+  if (!edits_.push_back(util::move(edit))) [[unlikely]] return false;
+  engine_.set_processing(true);
+  return true;
+}
+
+// The downloads of files to edit that have ended: the copy is opened, or given up.
+void TransferClient::edits_arrived() {
+  TransferEngine::Item item(allocator());
+  for (uint64_t i = edits_.count(); i-- > 0;) {
+    Edit& edit = edits_[i];
+    if (edit.item == 0) continue;
+    const bool found = engine_.item(edit.item, &item);
+    if (found && (item.state == ItemState::Queued || item.state == ItemState::Active || item.state == ItemState::Asking)) continue;
+    const StringView name = last_component(edit.remote.view());
+    if (!found || item.state != ItemState::Done) {
+      say("\"%1\" could not be fetched, so it was not opened.", name);
+      remove_edit(i);
+      continue;
+    }
+    edit.item = 0;
+    filesystem::DirectoryEntry now;
+    if (fs_ && fs_->stat(edit.local.view(), &now) == Status::Ok) {
+      edit.modified = now.modified;
+      edit.size = now.size;
+    }
+    edit.opened = opener_ && opener_(opener_context_, edit.local.view());
+    if (edit.opened) say("\"%1\" was opened. When you save it, File Transfer offers to upload it.", name);
+    else say("\"%1\" was fetched, but nothing on this computer could open it.", name);
+    if (!edit.opened) remove_edit(i);
+  }
+}
+
+void TransferClient::ask_upload_edit() {
+  if (!manager() || ask_.showing() || pending_ != Pending::None) return;
+  bool waiting = false;
+  for (const Edit& edit : edits_.view()) waiting |= edit.asked;
+  if (!waiting) return;
+  for (Edit& edit : edits_.view()) {
+    if (!edit.asked) continue;
+    String line(allocator());
+    if (!format_message(&line, "\"%1\" was changed on this computer.", last_component(edit.remote.view()))) [[unlikely]] return;
+    edit.asked = false;
+    edit_asking_ = edit.serial;
+    ask_.set_texts("File Transfer", line.view(), "Upload it to the server, in place of the file that is there?", "Upload", "Not Now");
+    ask_.set_default_choice(MessageDialog::Choice::Decline);   // (it replaces the server's file: not what Enter does unasked)
+    ask_.on_result({&call<&TransferClient::answered>, this});
+    pending_ = Pending::UploadEdit;
+    static_cast<void>(ask_.show(*manager()));
+    return;
+  }
+}
+
+// Now and then: how fast bytes move, and whether a file that is open for editing was saved.
+void TransferClient::tick(uint64_t now_us) {
+  if (!manager()) return;
+  UiGuard lock(this);
+  if (now_us - rate_us_ >= 1000000) {
+    const uint64_t elapsed = now_us - rate_us_;
+    bool changed = false;
+    for (uint8_t way = 0; way < 2; ++way) {
+      const uint64_t moved = engine_.bytes_moved(static_cast<TransferEngine::Direction>(way));
+      const uint64_t rate = rate_us_ && moved >= rate_moved_[way] ? (moved - rate_moved_[way]) * 1000000 / elapsed : 0;
+      changed |= rate != rate_[way];
+      rate_[way] = rate;
+      rate_moved_[way] = moved;
+    }
+    rate_us_ = now_us;
+    if (changed) update_status();
+  }
+  if (edits_.count() == 0 || !fs_ || now_us - last_edit_check_us_ < 2000000) return;
+  last_edit_check_us_ = now_us;
+  bool ask = false;
+  for (Edit& edit : edits_.view()) {
+    filesystem::DirectoryEntry now;
+    if (!edit.opened || fs_->stat(edit.local.view(), &now) != Status::Ok) continue;
+    if (now.modified != edit.modified || now.size != edit.size) {
+      edit.modified = now.modified;
+      edit.size = now.size;
+      edit.asked = true;
+      if (!active()) say("\"%1\" was saved. Come back to File Transfer to upload it.", last_component(edit.remote.view()));
+    }
+    ask |= edit.asked;
+  }
+  // The question waits until this window is the one being worked in: saving in the editor does not take the keyboard away from it.
+  if (ask && active()) ask_upload_edit();
 }
 
 // --- Transfers
@@ -999,6 +1925,8 @@ void TransferClient::command_done(const TransferEngine::Result& result) {
       case TransferEngine::CommandKind::MakeFolder: fail("The folder \"%1\" could not be made because %2.", name, result.status); break;
       case TransferEngine::CommandKind::Remove: fail("\"%1\" could not be deleted because %2.", name, result.status); break;
       case TransferEngine::CommandKind::Rename: fail("\"%1\" could not be renamed because %2.", name, result.status); break;
+      case TransferEngine::CommandKind::SetMode: fail("The permissions of \"%1\" could not be changed because %2.", name, result.status); break;
+      case TransferEngine::CommandKind::Call:
       case TransferEngine::CommandKind::List: break;
     }
     panes_[pane].rename_after = false;
@@ -1007,6 +1935,8 @@ void TransferClient::command_done(const TransferEngine::Result& result) {
       case TransferEngine::CommandKind::MakeFolder: say("The folder \"%1\" was made.", name); break;
       case TransferEngine::CommandKind::Remove: say("\"%1\" was deleted.", name); break;
       case TransferEngine::CommandKind::Rename: say("\"%1\" was renamed to \"%2\".", name, last_component(result.other.view())); break;
+      case TransferEngine::CommandKind::SetMode: say("The permissions of \"%1\" were changed.", name); break;
+      case TransferEngine::CommandKind::Call:
       case TransferEngine::CommandKind::List: break;
     }
   }
@@ -1019,7 +1949,20 @@ void TransferClient::process_events() {
   processing_events_ = true;
   __atomic_add_fetch(&in_command_, 1, __ATOMIC_SEQ_CST);
   for (uint32_t round = 0; round < 16 && __atomic_exchange_n(&events_, false, __ATOMIC_SEQ_CST); ++round) {
+    show_banners();
     while (UniquePointer<TransferEngine::Result> result = engine_.take_result()) {
+      if (result->kind == TransferEngine::CommandKind::Call) {
+        // Where the server puts the user: the folder a connection without one starts in.
+        if (result->id != home_id_ || session_ != Session::Connecting) continue;
+        home_id_ = 0;
+        const bool known = result->status == Status::Ok && result->other.view().starts_with("/") && TransferSites::valid_folder(result->other.view());
+        if (known || result->status == Status::Ok || result->status == Status::Unsupported || result->status == Status::NotFound) {
+          if (!navigate(kRemote, known ? result->other.view() : StringView("/"))) drop_session(false);
+        } else {
+          connect_answered(*result);
+        }
+        continue;
+      }
       if (result->kind != TransferEngine::CommandKind::List) {
         command_done(*result);
         continue;
@@ -1029,11 +1972,14 @@ void TransferClient::process_events() {
       if (result->id != pane.list_id) continue;   // (another folder was asked for since)
       pane.list_id = 0;
       const bool connecting = id == kRemote && session_ == Session::Connecting;
+      const bool mirrored = pane.mirrored;
+      pane.mirrored = false;
       if (result->status == Status::Ok) {
         if (!pane.folder.assign(pane.wanted.view())) [[unlikely]] continue;
         pane.shown = util::move(result);
         if (connecting) {
           session_ = Session::Connected;
+          __atomic_store_n(&expecting_prompt_, false, __ATOMIC_RELEASE);
           String server(allocator()), title(allocator());
           static_cast<void>(TransferSites::server_name(site_, &server));
           say("Connected to %1.", server.view());
@@ -1044,7 +1990,8 @@ void TransferClient::process_events() {
       } else if (connecting) {
         connect_answered(*result);
       } else {
-        fail("The folder \"%1\" could not be shown because %2.", pane.wanted.view(), result->status);
+        if (mirrored && sync_) sync_failed(id);
+        else fail("The folder \"%1\" could not be shown because %2.", pane.wanted.view(), result->status);
         pane.path.set_text(pane.folder.view());
         pane.reselect.clear();
         pane.rename_after = false;
@@ -1056,6 +2003,8 @@ void TransferClient::process_events() {
         refresh(static_cast<PaneId>(id));
       }
     refresh_queue();
+    edits_arrived();
+    show_prompts();
     // A file that is there already: one question at a time.
     TransferEngine::Item asking(allocator());
     if (!exists_.showing() && manager() && engine_.first_asking(&asking)) static_cast<void>(exists_.show(*manager(), asking, {&call<&TransferClient::exists_answered>, this}));
@@ -1163,6 +2112,13 @@ void TransferClient::update_commands() {
   set(new_folder_item_, can);
   set(rename_item_, can && chosen == 1 && panes_[pane].list.selection_count() == 1);
   set(delete_item_, chosen > 0);
+  const filesystem::DirectoryEntry* one = pane == kRemote && chosen == 1 && panes_[pane].list.selection_count() == 1 ? entry_at(pane, panes_[pane].list.selected_item()) : nullptr;
+  set(edit_item_, connected && one && one->type != filesystem::NodeType::Directory);
+  set(permissions_item_, connected && pane == kRemote && chosen > 0);
+  set(properties_item_, chosen == 1 && panes_[pane].list.selection_count() == 1);
+  check(sync_item_, sync_);
+  set(sync_item_, connected || sync_);
+  check(compare_item_, compare_);
   set(select_all_item_, panes_[pane].list.item_count() > 0);
   set(up_item_, can && panes_[pane].folder.size() > 1);
   check(log_item_, log_shown_);
@@ -1194,6 +2150,12 @@ void TransferClient::update_pane_menu(PaneId id) {
   pane.menu_rename->set_enabled(chosen == 1 && pane.list.selection_count() == 1);
   pane.menu_delete->set_enabled(chosen > 0);
   pane.menu_refresh->set_enabled(can);
+  if (pane.menu_permissions) pane.menu_permissions->set_enabled(connected && chosen > 0);
+  pane.menu_properties->set_enabled(chosen == 1 && pane.list.selection_count() == 1);
+  if (pane.menu_edit) {
+    const filesystem::DirectoryEntry* one = chosen == 1 && pane.list.selection_count() == 1 ? entry_at(id, pane.list.selected_item()) : nullptr;
+    pane.menu_edit->set_enabled(connected && one && one->type != filesystem::NodeType::Directory);
+  }
 }
 
 void TransferClient::update_queue_menu() {
@@ -1219,8 +2181,16 @@ void TransferClient::update_status() {
     if (format_message(&queue, engine_.processing() ? "  Transferring: %1 waiting, %2 failed." : "  Queue: %1 waiting, %2 failed.", waiting.view(), failed.view()))
       static_cast<void>(text.append(queue.view()));
   }
-  if (!status_.text().equals(text.view())) status_.set_text(text.view());
   const bool running = engine_.processing() && totals.waiting() > 0;
+  if (running) {
+    // How fast, each way that is moving.
+    static constexpr StringView kWays[2] = {"  Downloading at %1 a second.", "  Uploading at %1 a second."};
+    for (uint8_t way = 0; way < 2; ++way) {
+      String rate(allocator()), part(allocator());
+      if (rate_[way] && format_size(rate_[way], &rate) && format_message(&part, kWays[way], rate.view())) static_cast<void>(text.append(part.view()));
+    }
+  }
+  if (!status_.text().equals(text.view())) status_.set_text(text.view());
   if (running) {
     progress_.set_maximum(totals.bytes_total ? totals.bytes_total : 1);
     progress_.set_value(totals.bytes_done);
@@ -1271,6 +2241,7 @@ bool TransferClient::on_key(const KeyArgs& args) {
   if (in_list && !renaming) {
     if (args.usage == kKeyF2) return rename_selected() || true;
     if (args.usage == key::kDelete) return ask_delete() || true;
+    if (args.usage == key::kEnter && (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt))) return show_properties() || true;
     if (args.usage == key::kBackspace) return go_up(active_pane()) || true;
     if ((args.modifiers & hardware::modifier::kControl) && args.usage == key::kA) return select_all() || true;
   }

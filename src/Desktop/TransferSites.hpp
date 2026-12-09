@@ -21,15 +21,26 @@
 //
 //   sites (site_id INTEGER PRIMARY KEY, name TEXT, protocol INTEGER, host TEXT, port INTEGER, logon INTEGER, user_name TEXT,
 //          remote_folder TEXT, local_folder TEXT)
+//   site_options (site_id INTEGER PRIMARY KEY, key_file TEXT, active_mode INTEGER, connections INTEGER, proxy_kind INTEGER, proxy_host TEXT,
+//                 proxy_port INTEGER, proxy_user TEXT)
+//   secrets (site_id INTEGER, kind INTEGER, secret TEXT) passwords, encrypted (see below), as hex
+//   settings (name TEXT, value TEXT)                     numbers the window keeps (how many transfers at once, speed limits), and the vault's salt
 //   known_hosts (host_key TEXT, fingerprint TEXT)        the servers whose identity was accepted (network::HostTrust), as hex
 //
-// A site is a server the user gave a name to: where it is, how to talk to it and who to sign in as. Passwords are not kept: there is no
-// place on the disk that would keep them secret, so a site either signs in without one (Anonymous) or asks every time (AskPassword).
+// A site is a server the user gave a name to: where it is, how to talk to it and who to sign in as.
+//
+// Passwords are kept only encrypted, under a master password the user chooses (the vault): the key is PBKDF2-HMAC-SHA256 of the master
+// password and a random salt, each password is sealed with AES-256-GCM under a nonce of its own (the site's number and what the password is
+// for are authenticated with it, so a sealed password cannot be moved to another site), and padded so that its length does not show. The
+// master password itself is not stored; a sealed constant says whether one that is typed is right. Without the master password the saved
+// passwords cannot be read, by this program or by anyone who has the file; reset_vault() throws them away to start over.
 // Every change is on disk when the call returns. Safe to use from any thread.
 #pragma once
+#include "Crypto/Random.hpp"
 #include "Database/Local/LocalDatabase.hpp"
 #include "Network/HostTrust.hpp"
 #include "ObjectContainer/List.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
 
 namespace desktop {
@@ -43,12 +54,26 @@ const char* site_protocol_name(SiteProtocol protocol);
 uint16_t site_default_port(SiteProtocol protocol);
 inline bool site_is_encrypted(SiteProtocol protocol) { return protocol != SiteProtocol::FtpPlain; }
 
-enum class SiteLogon : uint8_t { Anonymous, AskPassword };
-constexpr uint32_t kSiteLogonCount = 2;
+// Who signs in and how: nobody in particular; a user whose password is asked for every time; a user whose password is kept in the vault;
+// a user with a private key in a file on this computer (SFTP); a user who answers whatever the server asks (SFTP: one-time codes and the like).
+enum class SiteLogon : uint8_t { Anonymous, AskPassword, SavedPassword, KeyFile, Interactive };
+constexpr uint32_t kSiteLogonCount = 5;
 const char* site_logon_name(SiteLogon logon);
+inline bool site_logon_needs_sftp(SiteLogon logon) { return logon == SiteLogon::KeyFile || logon == SiteLogon::Interactive; }
+
+// A server in between that makes the connection for this computer.
+enum class SiteProxy : uint8_t { None, Socks5, Socks4a, HttpConnect };
+constexpr uint32_t kSiteProxyCount = 4;
+const char* site_proxy_name(SiteProxy proxy);
+uint16_t site_proxy_default_port(SiteProxy proxy);
+
+// What a kept password is for.
+enum class SecretKind : uint8_t { Password, ProxyPassword };
+constexpr uint32_t kSecretKindCount = 2;
 
 struct Site {
-  explicit Site(allocators::IAllocator& allocator) : name(allocator), host(allocator), user(allocator), remote_folder(allocator), local_folder(allocator) {}
+  explicit Site(allocators::IAllocator& allocator)
+      : name(allocator), host(allocator), user(allocator), remote_folder(allocator), local_folder(allocator), key_file(allocator), proxy_host(allocator), proxy_user(allocator) {}
   uint32_t id = 0;
   SiteProtocol protocol = SiteProtocol::Sftp;
   SiteLogon logon = SiteLogon::AskPassword;
@@ -58,6 +83,13 @@ struct Site {
   String user;
   String remote_folder;     // where to start on the server ("" or "/dir/sub": the server's own absolute path)
   String local_folder;      // and on this computer ("": where the window is)
+  String key_file;          // SiteLogon::KeyFile: the private key, a file on this computer
+  SiteProxy proxy = SiteProxy::None;
+  uint16_t proxy_port = 0;  // 0: the usual one of that kind of proxy
+  bool active_mode = false; // FTP: the server connects back for the data (else this computer connects: passive mode)
+  uint8_t connections = 0;  // how many connections to this server at once, at the most (0: as many as transfers may run)
+  String proxy_host, proxy_user;
+  uint16_t effective_proxy_port() const { return proxy_port ? proxy_port : site_proxy_default_port(proxy); }
   uint16_t effective_port() const { return port ? port : site_default_port(protocol); }
   bool assign(const Site& other);
 };
@@ -65,6 +97,14 @@ struct Site {
 class TransferSites {
  public:
   static constexpr uint32_t kMaxSites = 500, kMaxNameBytes = 80, kMaxHostBytes = 200, kMaxUserBytes = 120, kMaxFolderBytes = 1024, kMaxKnownHosts = 2000;
+  static constexpr uint32_t kMaxSecretBytes = 1024;        // a password
+  static constexpr uint32_t kMaxConnections = 10;
+  static constexpr uint32_t kVaultRounds = 600000;         // PBKDF2 rounds for a new master password
+  static constexpr uint32_t kVaultKeyBytes = 32, kVaultSaltBytes = 16;
+  // The names of the settings the window keeps.
+  static constexpr const char* kSettingMaxTransfers = "max_transfers";
+  static constexpr const char* kSettingDownloadLimit = "download_limit";   // bytes a second, 0: none
+  static constexpr const char* kSettingUploadLimit = "upload_limit";
   // The folders of the mount table the servers are under (the file explorer shows the same ones).
   static constexpr const char* kSftpFolder = "/SFTP";
   static constexpr const char* kFtpFolder = "/FTPS";
@@ -96,9 +136,41 @@ class TransferSites {
   bool save_known_hosts(const network::HostTrust& trust);
   uint32_t known_host_count() const;
 
+  // --- Settings: whole numbers by name. setting() gives `fallback` for one that was never set.
+  int64_t setting(StringView name, int64_t fallback) const;
+  bool set_setting(StringView name, int64_t value);
+
+  // --- The vault (see the top of the file).
+  // Where nonces and salts come from. Without one nothing can be sealed (set_master() and store_secret() are false). It must outlive the store.
+  void set_random(crypto::IRandom* random);
+  // The rounds a master password set from now on is stretched with (tests use few; at least 1).
+  void set_vault_rounds(uint32_t rounds);
+  bool has_master() const;
+  bool unlocked() const;
+  // Chooses the master password, or changes it: `current` must be the one there is (it is not looked at when there is none), `fresh` must
+  // not be empty. Every kept password is sealed again under the new one, and the vault is left unlocked. False if `current` is wrong, on
+  // failure (nothing changes then) or without a random source.
+  bool set_master(StringView current, StringView fresh);
+  // Opens the vault for this session. False if the password is wrong or there is no master password.
+  bool unlock(StringView master);
+  void lock();
+  // Forgets the master password and every kept password (the way out when the master password is lost).
+  bool reset_vault();
+  // Whether a password is kept for the site (also while the vault is locked).
+  bool has_secret(uint32_t site_id, SecretKind kind) const;
+  // Keeps `secret` (at most kMaxSecretBytes) for a site that exists. False while the vault is locked, and on failure.
+  bool store_secret(uint32_t site_id, SecretKind kind, StringView secret);
+  // The kept password. False while the vault is locked, if there is none, or if it does not open (the file was damaged or tampered with).
+  bool secret(uint32_t site_id, SecretKind kind, String* out) const;
+  bool forget_secret(uint32_t site_id, SecretKind kind);
+  // PBKDF2 (RFC 8018) with HMAC-SHA-256: 32 bytes into `out` from a salt of at most 64 bytes (what stretches the master password).
+  static void pbkdf2_sha256(ConstByteView password, ConstByteView salt, uint32_t rounds, uint8_t* out);
+
   // --- What a site may be.
-  // A host is a DNS name or an IPv4 address: letters, digits, '.', '-' and '_' (IPv6 addresses are not supported by the network file systems).
+  // A host is a DNS name or an IPv4 address: letters, digits, '.', '-' and '_'.
   static bool valid_host(StringView host);
+  // "" or the absolute path of a file on this computer, without control characters and ".." steps.
+  static bool valid_key_file(StringView path);
   // No control characters, and none of the characters a path or an address is cut at ('/', '@', ':').
   static bool valid_user(StringView user);
   // "" or an absolute path without control characters and without ".." steps.
@@ -123,6 +195,23 @@ class TransferSites {
   Site* find_site(uint32_t id);
   const Site* find_site(uint32_t id) const;
   bool name_taken(StringView name, uint32_t except) const;
+  struct Secret {
+    explicit Secret(allocators::IAllocator& allocator) : sealed(allocator) {}
+    uint32_t site_id = 0;
+    SecretKind kind = SecretKind::Password;
+    String sealed;       // nonce | ciphertext | tag, as hex
+  };
+  bool write_options(const Site& site);                    // (with mutex_ held)
+  void load_options();
+  void load_secrets();
+  bool text_setting(StringView name, String* out) const;   // (with mutex_ held)
+  bool set_text_setting(StringView name, StringView value);
+  int64_t find_secret(uint32_t site_id, SecretKind kind) const;
+  bool derive_key(StringView master, ConstByteView salt, uint32_t rounds, uint8_t* key) const;
+  bool seal(const uint8_t* key, uint32_t site_id, SecretKind kind, StringView plain, String* hex) const;
+  bool open(const uint8_t* key, uint32_t site_id, SecretKind kind, StringView hex, String* out) const;
+  bool write_secret(uint32_t site_id, SecretKind kind, StringView hex);   // (with mutex_ held; replaces the row)
+  bool check_master(StringView master, uint8_t* key) const;                     // (with mutex_ held)
 
   allocators::IAllocator& allocator_;
   database::local::LocalDatabase database_;
@@ -131,6 +220,11 @@ class TransferSites {
   List<Site> sites_;   // in order of number
   uint32_t next_id_ = 1;
   uint64_t version_ = 0;
+  List<Secret> secrets_;
+  crypto::IRandom* random_ = nullptr;
+  uint32_t vault_rounds_ = kVaultRounds;
+  bool unlocked_ = false;
+  uint8_t key_[kVaultKeyBytes] = {};   // (while unlocked_)
 };
 
 }  // namespace desktop

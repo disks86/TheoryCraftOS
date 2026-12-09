@@ -91,5 +91,10 @@ bool x25519_shared_secret(const uint8_t private_key[32], const uint8_t peer_publ
 
 // Ed25519 (RFC 8032) signature check: true if `signature` (64 bytes) is valid for `message` under `public_key`.
 bool ed25519_verify(const uint8_t public_key[32], ConstByteView message, const uint8_t signature[64]);
+// Ed25519 signing (RFC 8032 5.1.5, 5.1.6). A private key is its 32 byte seed; the public key is derived from it. Both run in time that does
+// not depend on the seed (a fixed ladder for the scalar multiplications) and wipe what they derived from it.
+void ed25519_public_key(const uint8_t seed[32], uint8_t public_key[32]);
+// Signs `message`: 64 bytes to `signature`. `public_key` must be the one ed25519_public_key() gives for `seed`.
+void ed25519_sign(const uint8_t seed[32], const uint8_t public_key[32], ConstByteView message, uint8_t signature[64]);
 
 }  // namespace crypto

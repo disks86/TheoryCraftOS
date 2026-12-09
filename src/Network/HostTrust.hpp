@@ -87,6 +87,17 @@ class HostTrust {
   }
   // The last identity the server showed that was not accepted (32 bytes to `fingerprint`); *changed says whether a different one is trusted.
   // False if there is none.
+  // Takes ask_first() back: a server nobody has an answer about is trusted at its next visit again, as before ask_first(). The identity
+  // that was waiting is dropped; one that is trusted stays.
+  void stop_asking(StringView key) {
+    kernel::ScopedRecursiveMutex lock(mutex_);
+    for (uint64_t i = 0; i < entries_.count(); ++i)
+      if (entries_[i].key.view().equals(key)) {
+        entries_[i].ask = false;
+        if (!entries_[i].has_trusted) entries_.remove_at(i);   // (nothing is known of it: as if it had never been asked about)
+        return;
+      }
+  }
   bool pending(StringView key, uint8_t* fingerprint, bool* changed) const {
     kernel::ScopedRecursiveMutex lock(mutex_);
     const Entry* e = find(key);

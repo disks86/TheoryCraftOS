@@ -22,12 +22,15 @@
 
 namespace network {
 
-// Splits `host` into the name and the port (`default_port` when there is none, or it is not a number from 1 to 65535).
+// Splits `host` into the name and the port (`default_port` when there is none, or it is not a number from 1 to 65535). An IPv6 address
+// takes a port only in square brackets ("[2001:db8::1]:2222", the name is then "[2001:db8::1]"); without them all of it is the address,
+// since its last group cannot be told from a port.
 inline void split_host_port(StringView host, uint16_t default_port, StringView* name, uint16_t* port) {
   *name = host;
   *port = default_port;
   const uint64_t colon = host.rfind(':');
   if (colon == StringView::npos || colon == 0 || colon + 1 >= host.size() || host.size() - colon > 6) return;
+  if (host[0] == '[' ? host[colon - 1] != ']' : host.find(':') != colon) return;   // inside an IPv6 address
   uint32_t value = 0;
   for (char c : host.substr(colon + 1)) {
     if (c < '0' || c > '9') return;

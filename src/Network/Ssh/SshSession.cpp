@@ -38,9 +38,9 @@ constexpr uint32_t kWindow = 2u << 20;
 constexpr uint32_t kChannelPacket = 32768;
 constexpr const char* kVersion = "SSH-2.0-TheoryCraftOS";
 
-constexpr uint8_t kDisconnect = 1, kIgnore = 2, kUnimplemented = 3, kDebug = 4, kServiceRequest = 5, kServiceAccept = 6, kKexInit = 20, kNewKeys = 21,
+constexpr uint8_t kDisconnect = 1, kIgnore = 2, kUnimplemented = 3, kDebug = 4, kServiceRequest = 5, kServiceAccept = 6, kExtInfo = 7, kKexInit = 20, kNewKeys = 21,
                   kEcdhInit = 30, kEcdhReply = 31, kUserauthRequest = 50, kUserauthFailure = 51, kUserauthSuccess = 52, kUserauthBanner = 53,
-                  kUserauthChangeRequest = 60, kGlobalRequest = 80, kRequestFailure = 82, kChannelOpen = 90, kChannelConfirm = 91, kChannelOpenFailure = 92,
+                  kUserauthMethodSpecific = 60, kUserauthInfoResponse = 61, kGlobalRequest = 80, kRequestFailure = 82, kChannelOpen = 90, kChannelConfirm = 91, kChannelOpenFailure = 92,
                   kChannelWindowAdjust = 93, kChannelData = 94, kChannelExtendedData = 95, kChannelEof = 96, kChannelClose = 97, kChannelRequest = 98,
                   kChannelSuccess = 99, kChannelFailure = 100;
 
@@ -100,7 +100,8 @@ void SshSession::Direction::crypt(ByteView data) {
 }
 
 SshSession::SshSession(INetworkStack& stack, SharedPointer<ITcpSocket> socket, allocators::IAllocator& allocator, IRandom& random)
-    : stack_(stack), socket_(util::move(socket)), allocator_(allocator), random_(random), rx_(allocator) {
+    : stack_(stack), socket_(util::move(socket)), allocator_(allocator), random_(random), rx_(allocator), methods_(allocator), banner_(allocator),
+      server_sig_algs_(allocator) {
   last_progress_ms_ = stack.now_ms();
 }
 
@@ -288,6 +289,20 @@ Status SshSession::next_message(ByteBuffer* message) {
       case kDebug:
       case kUnimplemented:
         continue;
+      case kExtInfo: {   // RFC 8308: the server's extensions, after its NEWKEYS (or just before the login succeeds)
+        SshReader r(message->view());
+        r.u8();
+        const uint32_t count = r.u32();
+        for (uint32_t i = 0; i < count && r.ok(); ++i) {
+          const StringView name = r.text(256);
+          const ConstByteView value = r.string(1u << 16);
+          if (r.ok() && name.equals("server-sig-algs")) {
+            if (!server_sig_algs_.assign(StringView(value))) [[unlikely]] return Status::OutOfMemory;
+            have_ext_info_ = true;
+          }
+        }
+        continue;   // (one that does not parse is ignored, as an unknown extension is)
+      }
       case kGlobalRequest: {
         SshReader r(message->view());
         r.u8();
@@ -404,7 +419,8 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
     uint8_t cookie[16];
     if (!random_.fill(ByteView(cookie, 16))) [[unlikely]] return Status::IoError;
     w.raw(ConstByteView(cookie, 16));
-    bool ok = write_list(w, allocator_, kKexAlgorithms, 2, "kex-strict-c-v00@openssh.com");
+    // (two names that are not key exchanges: "ext-info-c" asks for the server's extension list, RFC 8308; the other one offers strict key exchange)
+    bool ok = write_list(w, allocator_, kKexAlgorithms, 2, have_session_id_ ? nullptr : "ext-info-c,kex-strict-c-v00@openssh.com");
     ok = ok && write_list(w, allocator_, kHostKeyAlgorithms, 4);
     ok = ok && write_list(w, allocator_, kCiphers, 2) && write_list(w, allocator_, kCiphers, 2);
     ok = ok && write_list(w, allocator_, kMacs, 4) && write_list(w, allocator_, kMacs, 4);
@@ -579,8 +595,426 @@ Status SshSession::handshake(HostTrust& trust, StringView trust_key) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------- login and channel
 
-Status SshSession::login_password(StringView user, StringView password) {
+namespace {
+
+constexpr uint32_t kMaxInteractiveRounds = 64, kMaxInteractiveAttempts = 3, kMaxPasswordChanges = 8, kMaxPrompts = 64;
+constexpr uint32_t kMaxBanner = 16384;
+
+void wipe(ByteView bytes) {
+  volatile uint8_t* p = bytes.data();
+  for (uint64_t i = 0; i < bytes.size(); ++i) p[i] = 0;
+}
+void wipe(String* text) {
+  for (uint64_t i = 0; i < text->size(); ++i) text->set(i, 0);
+  text->clear();
+}
+
+// Text a server sent for the user to read: control characters are taken out (RFC 4252 5.4: they could rewrite what a terminal shows),
+// except for line feeds and tabs.
+[[nodiscard]] bool append_clean(String* out, StringView text) {
+  for (char c : text) {
+    const uint8_t b = static_cast<uint8_t>(c);
+    if ((b < 0x20 && c != '\n' && c != '\t') || b == 0x7F) continue;
+    if (!out->push_back(c)) [[unlikely]] return false;
+  }
+  return true;
+}
+
+// The start of every SSH_MSG_USERAUTH_REQUEST.
+void auth_head(SshWriter& w, StringView user, const char* method) {
+  w.u8(kUserauthRequest);
+  w.string(user);
+  w.string("ssh-connection");
+  w.string(method);
+}
+
+}  // namespace
+
+Status SshSession::next_auth_message(const SshLogin& login, ByteBuffer* message) {
+  for (;;) {
+    const Status s = next_message(message);
+    if (s != Status::Ok) [[unlikely]] return s;
+    const uint8_t type = message->view()[0];
+    if (type == kUserauthBanner) {
+      SshReader r(message->view());
+      r.u8();
+      const StringView text = r.text(1u << 16);
+      r.text(256);   // the language tag
+      if (!r.ok()) [[unlikely]] {
+        fail();
+        return Status::Network;
+      }
+      String clean(allocator_);
+      if (!append_clean(&clean, text)) [[unlikely]] return Status::OutOfMemory;
+      if (banner_.size() + clean.size() <= kMaxBanner && !banner_.append(clean.view())) [[unlikely]] return Status::OutOfMemory;
+      if (login.prompter && !clean.empty()) login.prompter->banner(login.host, clean.view());
+      continue;
+    }
+    if (type == kUserauthSuccess || type == kUserauthFailure || type == kUserauthMethodSpecific) return Status::Ok;
+    fail();   // nothing else belongs here
+    return Status::Network;
+  }
+}
+
+SshSession::AuthStep SshSession::auth_result(ConstByteView message, Status* stop) {
+  if (message[0] == kUserauthSuccess) return AuthStep::Success;
+  if (message[0] != kUserauthFailure) [[unlikely]] {
+    fail();
+    *stop = Status::Network;
+    return AuthStep::Stop;
+  }
+  SshReader r(message);
+  r.u8();
+  const StringView methods = r.text(4096);
+  const bool partial = r.boolean();
+  if (!r.ok()) [[unlikely]] {
+    fail();
+    *stop = Status::Network;
+    return AuthStep::Stop;
+  }
+  if (!methods_.assign(methods)) [[unlikely]] {
+    *stop = Status::OutOfMemory;
+    return AuthStep::Stop;
+  }
+  return partial ? AuthStep::Partial : AuthStep::Refused;
+}
+
+SshSession::AuthStep SshSession::try_public_key(const SshLogin& login, Status* stop) {
+  const SshPrivateKey& key = *login.identity;
+  ByteBuffer blob(allocator_);
+  if (!key.public_blob(&blob)) [[unlikely]] {
+    *stop = Status::OutOfMemory;
+    return AuthStep::Stop;
+  }
+  // The signature algorithms to offer, best first. An RSA key signs with SHA-2 (RFC 8332): with what the server says it takes when it
+  // says so (RFC 8308), and with the old "ssh-rsa" (SHA-1) only when it lists that and no SHA-2 one. A server that says nothing is asked
+  // for rsa-sha2-256 (every server with SHA-2 has it), then for "ssh-rsa" (servers from before 2016 know nothing else). Each question
+  // counts as a try at the server, so there are no more than these.
+  const char* candidates[3] = {nullptr, nullptr, nullptr};
+  uint32_t candidate_count = 0;
+  char own[40];
+  copy_name(own, sizeof own, "");
+  if (key.kind() == SshPrivateKey::Kind::Rsa) {
+    if (have_ext_info_) {
+      const StringView listed = server_sig_algs_.view();
+      if (ssh_list_has(listed, "rsa-sha2-512")) candidates[candidate_count++] = "rsa-sha2-512";
+      if (ssh_list_has(listed, "rsa-sha2-256")) candidates[candidate_count++] = "rsa-sha2-256";
+      if (candidate_count == 0 && ssh_list_has(listed, "ssh-rsa")) candidates[candidate_count++] = "ssh-rsa";
+    } else {
+      candidates[candidate_count++] = "rsa-sha2-256";
+      candidates[candidate_count++] = "ssh-rsa";
+    }
+  } else {
+    const StringView name = key.algorithm();
+    uint32_t i = 0;
+    for (; i < name.size() && i + 1 < sizeof own; ++i) own[i] = name[i];
+    own[i] = 0;
+    candidates[candidate_count++] = own;
+  }
+  if (candidate_count == 0) return AuthStep::Unavailable;   // (the server names its algorithms and none is one this key can sign with)
+
+  ByteBuffer request(allocator_), reply(allocator_);
+  for (uint32_t c = 0; c < candidate_count; ++c) {
+    const StringView algorithm(candidates[c]);
+    // Would this key do? (No signature yet: signing is the expensive part, and a server may limit how many signatures it looks at.)
+    request.clear();
+    {
+      SshWriter w(&request);
+      auth_head(w, login.user, "publickey");
+      w.boolean(false);
+      w.string(algorithm);
+      w.string(blob.view());
+      if (!w.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    Status s = send_packet(request.view());
+    if (s == Status::Ok) s = next_auth_message(login, &reply);
+    if (s != Status::Ok) [[unlikely]] {
+      *stop = s;
+      return AuthStep::Stop;
+    }
+    if (reply.view()[0] == kUserauthFailure) {
+      const AuthStep step = auth_result(reply.view(), stop);
+      if (step != AuthStep::Refused) return step;
+      if (!method_listed("publickey")) return AuthStep::Refused;
+      continue;   // (not with this algorithm: the next one)
+    }
+    if (reply.view()[0] != kUserauthMethodSpecific) [[unlikely]] {   // success without a signature is not something a server may say
+      fail();
+      *stop = Status::Network;
+      return AuthStep::Stop;
+    }
+    {   // SSH_MSG_USERAUTH_PK_OK repeats the algorithm and the key
+      SshReader r(reply.view());
+      r.u8();
+      const StringView ok_algorithm = r.text(64);
+      const ConstByteView ok_blob = r.string(1u << 16);
+      if (!r.ok() || !ok_algorithm.equals(algorithm) || ok_blob.size() != blob.size() || !equal_constant_time(ok_blob.data(), blob.view().data(), static_cast<uint32_t>(blob.size()))) [[unlikely]] {
+        fail();
+        *stop = Status::Network;
+        return AuthStep::Stop;
+      }
+    }
+    // The signed request (RFC 4252 section 7): the signature is over the session identifier and the request up to the signature.
+    request.clear();
+    ByteBuffer signed_data(allocator_), signature(allocator_);
+    {
+      SshWriter w(&request);
+      auth_head(w, login.user, "publickey");
+      w.boolean(true);
+      w.string(algorithm);
+      w.string(blob.view());
+      SshWriter d(&signed_data);
+      d.string(ConstByteView(session_id_, 32));
+      d.raw(request.view());
+      if (!w.ok() || !d.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+      if (!key.sign(algorithm, signed_data.view(), random_, &signature)) [[unlikely]] {
+        *stop = Status::IoError;   // (the random source failed, or memory ran out)
+        return AuthStep::Stop;
+      }
+      w.string(signature.view());
+      if (!w.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    s = send_packet(request.view());
+    if (s == Status::Ok) s = next_auth_message(login, &reply);
+    if (s != Status::Ok) [[unlikely]] {
+      *stop = s;
+      return AuthStep::Stop;
+    }
+    return auth_result(reply.view(), stop);   // (a signature the server took a look at and refused is final for this key)
+  }
+  return AuthStep::Refused;
+}
+
+SshSession::AuthStep SshSession::try_keyboard_interactive(const SshLogin& login, bool* password_used, bool* lacking, Status* stop) {
+  ByteBuffer request(allocator_), reply(allocator_);
+  {
+    SshWriter w(&request);
+    auth_head(w, login.user, "keyboard-interactive");
+    w.string("");   // language tag (deprecated)
+    w.string("");   // submethods: whatever the server has
+    if (!w.ok()) [[unlikely]] {
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+  }
+  Status s = send_packet(request.view());
+  bool answered = false;   // something was typed (or sent from the password): a refusal then is a refusal of that
+  for (uint32_t round = 0; s == Status::Ok && round < kMaxInteractiveRounds; ++round) {
+    s = next_auth_message(login, &reply);
+    if (s != Status::Ok) break;
+    if (reply.view()[0] != kUserauthMethodSpecific) {
+      const AuthStep step = auth_result(reply.view(), stop);
+      return step == AuthStep::Refused && !answered ? AuthStep::Unavailable : step;   // (refused before any question: the server has no such method for this user)
+    }
+    // SSH_MSG_USERAUTH_INFO_REQUEST
+    SshReader r(reply.view());
+    r.u8();
+    const StringView raw_name = r.text(4096), raw_instruction = r.text(1u << 16);
+    r.text(256);   // language tag
+    const uint32_t count = r.u32();
+    if (!r.ok() || count > kMaxPrompts) [[unlikely]] {
+      fail();
+      *stop = Status::Network;
+      return AuthStep::Stop;
+    }
+    String name(allocator_), instruction(allocator_);
+    List<SshPrompt> prompts(allocator_);
+    List<String> answers(allocator_);
+    bool memory = append_clean(&name, raw_name) && append_clean(&instruction, raw_instruction);
+    for (uint32_t i = 0; i < count && memory; ++i) {
+      const StringView text = r.text(4096);
+      const bool echo = r.boolean();
+      SshPrompt prompt{String(allocator_), echo};
+      memory = append_clean(&prompt.text, text) && prompts.push_back(util::move(prompt));
+    }
+    if (!r.ok()) [[unlikely]] {
+      fail();
+      *stop = Status::Network;
+      return AuthStep::Stop;
+    }
+    if (!memory) [[unlikely]] {
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+    if (count == 1 && !prompts[0].echo && !login.password.empty() && !*password_used) {
+      // One hidden question, and a password that has not been given yet: that is what is being asked for.
+      *password_used = true;
+      String answer(allocator_);
+      if (!answer.assign(login.password) || !answers.push_back(util::move(answer))) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    } else if (count > 0 || !name.empty() || !instruction.empty()) {
+      if (!login.prompter) {
+        if (count == 0) {
+          // (only something to read and nobody to show it to: the empty answer is all the server waits for)
+        } else {
+          *lacking = true;
+          return AuthStep::Unavailable;   // nobody to ask: the method is left (the next request makes the server drop it)
+        }
+      } else if (!login.prompter->answer(login.host, name.view(), instruction.view(), prompts, &answers)) {
+        for (String& a : answers) wipe(&a);
+        login_detail_ = SshLoginDetail::Cancelled;
+        *stop = Status::LoginRequired;
+        return AuthStep::Stop;
+      }
+    }
+    // SSH_MSG_USERAUTH_INFO_RESPONSE: exactly as many answers as there were prompts (missing ones are empty, extra ones are dropped).
+    request.clear();
+    {
+      SshWriter w(&request);
+      w.u8(kUserauthInfoResponse);
+      w.u32(count);
+      for (uint32_t i = 0; i < count; ++i) w.string(i < answers.count() ? answers[i].view() : StringView());
+      const bool ok = w.ok();
+      for (String& a : answers) wipe(&a);
+      if (!ok) [[unlikely]] {
+        wipe(request.writable_view());
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    answered = answered || count > 0;
+    s = send_packet(request.view());
+    wipe(request.writable_view());
+  }
+  if (s != Status::Ok) [[unlikely]] {
+    *stop = s;
+    return AuthStep::Stop;
+  }
+  // A server that keeps asking without end: the method is given up (the next request, or the end of the login, tells it so).
+  return AuthStep::Refused;
+}
+
+SshSession::AuthStep SshSession::try_password(const SshLogin& login, Status* stop) {
+  ByteBuffer request(allocator_), reply(allocator_);
+  {
+    SshWriter w(&request);
+    auth_head(w, login.user, "password");
+    w.boolean(false);
+    w.string(login.password);
+    if (!w.ok()) [[unlikely]] {
+      wipe(request.writable_view());
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+  }
+  Status s = send_packet(request.view());
+  wipe(request.writable_view());
+  if (s == Status::Ok) s = next_auth_message(login, &reply);
+  if (s != Status::Ok) [[unlikely]] {
+    *stop = s;
+    return AuthStep::Stop;
+  }
+  if (reply.view()[0] != kUserauthMethodSpecific) return auth_result(reply.view(), stop);
+
+  // SSH_MSG_USERAUTH_PASSWD_CHANGEREQ (RFC 4252 section 8): the password is right but has expired; the server wants a new one, sent
+  // together with the old one. Only the user can choose it.
+  String server_text(allocator_);   // what the server says about it
+  String note(allocator_);          // what went wrong with the last try, shown before the server's text
+  for (uint32_t change = 0;; ++change) {
+    {
+      SshReader r(reply.view());
+      r.u8();
+      const StringView raw_prompt = r.text(1u << 16);
+      r.text(256);   // language tag
+      if (!r.ok()) [[unlikely]] {
+        fail();
+        *stop = Status::Network;
+        return AuthStep::Stop;
+      }
+      server_text.clear();
+      if (!append_clean(&server_text, raw_prompt)) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    if (!login.prompter || change >= kMaxPasswordChanges) {
+      login_detail_ = SshLoginDetail::PasswordExpired;
+      *stop = Status::LoginFailed;
+      return AuthStep::Stop;
+    }
+    List<String> answers(allocator_);
+    for (;;) {   // until two entries that are the same
+      String instruction(allocator_);
+      List<SshPrompt> prompts(allocator_);
+      SshPrompt first{String(allocator_), false}, second{String(allocator_), false};
+      if ((!note.empty() && (!instruction.append(note.view()) || (!server_text.empty() && !instruction.push_back('\n')))) ||
+          !instruction.append(server_text.view()) || !first.text.assign("New password:") || !second.text.assign("Retype new password:") ||
+          !prompts.push_back(util::move(first)) || !prompts.push_back(util::move(second))) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+      for (String& a : answers) wipe(&a);
+      answers.clear();
+      if (!login.prompter->answer(login.host, "The password has expired", instruction.view(), prompts, &answers)) {
+        for (String& a : answers) wipe(&a);
+        login_detail_ = SshLoginDetail::Cancelled;
+        *stop = Status::LoginRequired;
+        return AuthStep::Stop;
+      }
+      if (answers.count() == 2 && !answers[0].empty() && answers[0].view().equals(answers[1].view())) break;
+      // (nothing is sent for entries that differ: the server's request stands)
+      if (!note.assign("The two entries were not the same, or empty.")) [[unlikely]] {
+        for (String& a : answers) wipe(&a);
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    request.clear();
+    {
+      SshWriter w(&request);
+      auth_head(w, login.user, "password");
+      w.boolean(true);
+      w.string(login.password);
+      w.string(answers[0].view());
+      s = w.ok() ? Status::Ok : Status::OutOfMemory;
+    }
+    if (s == Status::Ok) s = send_packet(request.view());
+    wipe(request.writable_view());
+    if (s == Status::Ok) s = next_auth_message(login, &reply);
+    if (s != Status::Ok) [[unlikely]] {
+      for (String& a : answers) wipe(&a);
+      *stop = s;
+      return AuthStep::Stop;
+    }
+    if (reply.view()[0] == kUserauthMethodSpecific) {
+      // Asked again: the new password was not acceptable (too short, used before, ...) and the old one still stands. The request's
+      // text says why; the user is asked once more.
+      for (String& a : answers) wipe(&a);
+      if (!note.assign("The server did not accept the new password.")) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+      continue;
+    }
+    // SUCCESS: changed, and logged in. FAILURE with partial success: changed, and more is wanted. FAILURE without: not changed (the
+    // server does not change passwords this way, or the old password was not right after all).
+    const AuthStep step = auth_result(reply.view(), stop);
+    const bool changed = step == AuthStep::Success || step == AuthStep::Partial;
+    const bool kept = !changed || !login.changed_password || login.changed_password->assign(answers[0].view());
+    for (String& a : answers) wipe(&a);
+    if (!kept) [[unlikely]] {
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+    return step;
+  }
+}
+
+Status SshSession::login(const SshLogin& login) {
   last_progress_ms_ = stack_.now_ms();
+  login_detail_ = SshLoginDetail::None;
+  methods_.clear();
   ByteBuffer request(allocator_), reply(allocator_);
   {
     SshWriter w(&request);
@@ -596,35 +1030,82 @@ Status SshSession::login_password(StringView user, StringView password) {
     fail();
     return Status::Network;
   }
+  // The "none" request: a server that wants nothing lets the user in; every other one answers with the methods it takes.
   request.clear();
   {
     SshWriter w(&request);
-    w.u8(kUserauthRequest);
-    w.string(user);
-    w.string("ssh-connection");
-    w.string("password");
-    w.boolean(false);
-    w.string(password);
+    auth_head(w, login.user, "none");
     if (!w.ok()) [[unlikely]] return Status::OutOfMemory;
   }
   s = send_packet(request.view());
+  if (s == Status::Ok) s = next_auth_message(login, &reply);
   if (s != Status::Ok) [[unlikely]] return s;
+  Status stop = Status::Network;
+  AuthStep step = auth_result(reply.view(), &stop);
+
+  constexpr uint32_t kPublicKey = 1, kKeyboard = 2, kPassword = 4;
+  uint32_t done = 0;                  // methods not to be tried (again)
+  uint32_t interactive_attempts = 0;
+  bool refused = false;               // something that was offered was turned down
+  bool lacking = false;               // a method the server lists could not be tried: no key, no password, nobody to ask
+  bool password_used = false;         // the password has been given as a keyboard-interactive answer
   for (;;) {
-    s = next_message(&reply);
-    if (s != Status::Ok) [[unlikely]] return s;
-    switch (reply.view()[0]) {
-      case kUserauthSuccess: return Status::Ok;
-      case kUserauthBanner: continue;
-      case kUserauthFailure: {
-        SshReader r(reply.view());
-        r.u8();
-        const StringView methods = r.text();
-        return r.ok() && !ssh_list_has(methods, "password") ? Status::Unsupported : Status::LoginFailed;
-      }
-      case kUserauthChangeRequest: return Status::LoginFailed;   // (the password has expired: not handled)
-      default: continue;
+    if (step == AuthStep::Success) {
+      login_detail_ = SshLoginDetail::Success;
+      return Status::Ok;
     }
+    if (step == AuthStep::Stop) return stop;
+    // The next method, in order of preference, that the server still lists.
+    uint32_t method = 0;
+    if (!(done & kPublicKey) && method_listed("publickey")) {
+      if (login.identity) {
+        method = kPublicKey;
+      } else {
+        lacking = true;
+        done |= kPublicKey;
+      }
+    }
+    if (!method && !(done & kKeyboard) && method_listed("keyboard-interactive")) method = kKeyboard;
+    if (!method && !(done & kPassword) && method_listed("password")) {
+      if (!login.password.empty()) {
+        method = kPassword;
+      } else {
+        lacking = true;
+        done |= kPassword;
+      }
+    }
+    if (!method) break;
+    if (method == kPublicKey) {
+      step = try_public_key(login, &stop);
+      done |= kPublicKey;
+    } else if (method == kKeyboard) {
+      step = try_keyboard_interactive(login, &password_used, &lacking, &stop);
+      // After a refusal the user may try again (a mistyped code), as long as there is a user to ask.
+      if (++interactive_attempts >= kMaxInteractiveAttempts || !login.prompter || step != AuthStep::Refused) done |= kKeyboard;
+    } else {
+      step = try_password(login, &stop);
+      done |= kPassword;
+    }
+    if (step == AuthStep::Refused) refused = true;
+    // (Partial: the method was accepted and the server wants another one as well - it is not offered again. Unavailable: skipped.)
   }
+  if (refused) {
+    login_detail_ = SshLoginDetail::Refused;
+    return Status::LoginFailed;
+  }
+  if (lacking) {
+    login_detail_ = SshLoginDetail::NothingToOffer;
+    return Status::LoginRequired;
+  }
+  login_detail_ = SshLoginDetail::NoCommonMethod;   // host based, GSSAPI, ...
+  return Status::Unsupported;
+}
+
+Status SshSession::login_password(StringView user, StringView password) {
+  SshLogin only;
+  only.user = user;
+  only.password = password;
+  return login(only);
 }
 
 Status SshSession::take_channel_message(ConstByteView message, bool* handled) {

@@ -69,6 +69,58 @@ void TransferEngine::notify() {
   if (function) function(context);
 }
 
+void TransferEngine::set_max_transfers(uint32_t count) {
+  count = count < 1 ? 1 : (count > kMaxTransfers ? kMaxTransfers : count);
+  __atomic_store_n(&max_transfers_, count, __ATOMIC_RELEASE);
+  kick();   // (more may start now)
+}
+
+void TransferEngine::set_speed_limit(Direction direction, uint64_t bytes_per_second) {
+  __atomic_store_n(&speed_limit_[static_cast<uint8_t>(direction)], bytes_per_second, __ATOMIC_RELEASE);
+  kernel::ScopedMutex lock(mutex_);
+  next_free_us_[static_cast<uint8_t>(direction)] = 0;   // (what was owed under the old limit is forgotten)
+}
+
+void TransferEngine::set_time_source(const TimeSource& source) {
+  kernel::ScopedMutex lock(mutex_);
+  time_ = source;
+}
+
+// The size of the next read: a quarter of a second's worth under a speed limit, so that the limit is kept evenly and a stop is noticed soon.
+uint64_t TransferEngine::chunk_bytes(Direction direction) const {
+  const uint64_t limit = speed_limit(direction);
+  if (limit == 0) return kChunkBytes;
+  const uint64_t quarter = limit / 4;
+  return quarter < kMinChunkBytes ? kMinChunkBytes : (quarter > kChunkBytes ? kChunkBytes : quarter);
+}
+
+// Holds the caller back for as long as `bytes` more take under the direction's speed limit. All transfers of a direction share the limit:
+// each chunk books its time after the ones before it. Returns early when the item is to stop.
+void TransferEngine::throttle(uint32_t id, Direction direction, uint64_t bytes) {
+  const uint8_t way = static_cast<uint8_t>(direction);
+  const uint64_t limit = speed_limit(direction);
+  TimeSource time;
+  uint64_t until = 0;
+  {
+    kernel::ScopedMutex lock(mutex_);
+    time = time_;
+    if (limit == 0 || !time.now_us) return;
+    const uint64_t now = time.now_us(time.context);
+    // (bytes is at most kChunkBytes, so the product cannot wrap)
+    const uint64_t cost = bytes * 1000000ull / limit;
+    const uint64_t start = next_free_us_[way] > now ? next_free_us_[way] : now;
+    until = start + cost;
+    next_free_us_[way] = until;
+  }
+  for (;;) {
+    const uint64_t now = time.now_us(time.context);
+    if (now >= until || should_stop(id)) return;
+    const uint64_t left = until - now, slice = left < 50000 ? left : 50000;
+    if (time.sleep_us) time.sleep_us(time.context, slice);
+    else kernel::sleep_us(slice);
+  }
+}
+
 // --- paths
 
 bool TransferEngine::join_path(StringView folder, StringView name, String* out) {
@@ -125,7 +177,7 @@ int64_t TransferEngine::index_of(uint32_t id) const {
   return -1;
 }
 
-uint32_t TransferEngine::add(Direction direction, StringView source, StringView target, bool folder, uint64_t size) {
+uint32_t TransferEngine::add(Direction direction, StringView source, StringView target, bool folder, uint64_t size, int32_t if_exists) {
   if (source.empty() || target.empty()) return 0;
   uint32_t id = 0;
   {
@@ -134,7 +186,7 @@ uint32_t TransferEngine::add(Direction direction, StringView source, StringView 
     Item item(allocator_);
     item.id = next_id_;
     item.direction = direction;
-    item.if_exists = if_exists();
+    item.if_exists = if_exists >= 0 && static_cast<uint32_t>(if_exists) < kIfExistsCount ? static_cast<IfExists>(if_exists) : this->if_exists();
     item.folder = folder;
     item.size = folder ? 0 : size;
     if (!item.source.assign(source) || !item.target.assign(target) || !items_.push_back(util::move(item))) [[unlikely]] return 0;
@@ -292,16 +344,13 @@ TransferEngine::Totals TransferEngine::totals() const {
 
 // --- commands
 
-uint32_t TransferEngine::add_command(CommandKind kind, uint8_t tag, StringView path, StringView other) {
+uint32_t TransferEngine::add_command(Command&& command, StringView path, StringView other) {
   if (path.empty()) return 0;
   uint32_t id = 0;
   {
     kernel::ScopedMutex lock(mutex_);
     if (commands_.count() >= kMaxCommands) return 0;
-    Command command(allocator_);
     command.id = next_command_id_;
-    command.kind = kind;
-    command.tag = tag;
     if (!command.path.assign(path) || !command.other.assign(other) || !commands_.push_back(util::move(command))) [[unlikely]] return 0;
     id = next_command_id_++;
     if (next_command_id_ == 0) next_command_id_ = 1;
@@ -310,10 +359,83 @@ uint32_t TransferEngine::add_command(CommandKind kind, uint8_t tag, StringView p
   return id;
 }
 
-uint32_t TransferEngine::list(uint8_t tag, StringView path) { return add_command(CommandKind::List, tag, path, StringView()); }
-uint32_t TransferEngine::make_folder(uint8_t tag, StringView path) { return add_command(CommandKind::MakeFolder, tag, path, StringView()); }
-uint32_t TransferEngine::remove_path(uint8_t tag, StringView path) { return add_command(CommandKind::Remove, tag, path, StringView()); }
-uint32_t TransferEngine::rename(uint8_t tag, StringView from, StringView to) { return to.empty() ? 0 : add_command(CommandKind::Rename, tag, from, to); }
+uint32_t TransferEngine::list(uint8_t tag, StringView path) {
+  Command command(allocator_);
+  command.kind = CommandKind::List;
+  command.tag = tag;
+  return add_command(util::move(command), path, StringView());
+}
+uint32_t TransferEngine::make_folder(uint8_t tag, StringView path) {
+  Command command(allocator_);
+  command.kind = CommandKind::MakeFolder;
+  command.tag = tag;
+  return add_command(util::move(command), path, StringView());
+}
+uint32_t TransferEngine::remove_path(uint8_t tag, StringView path) {
+  Command command(allocator_);
+  command.kind = CommandKind::Remove;
+  command.tag = tag;
+  return add_command(util::move(command), path, StringView());
+}
+uint32_t TransferEngine::rename(uint8_t tag, StringView from, StringView to) {
+  if (to.empty()) return 0;
+  Command command(allocator_);
+  command.kind = CommandKind::Rename;
+  command.tag = tag;
+  return add_command(util::move(command), from, to);
+}
+uint32_t TransferEngine::set_mode(uint8_t tag, StringView path, uint16_t mode, ModeScope scope) {
+  Command command(allocator_);
+  command.kind = CommandKind::SetMode;
+  command.tag = tag;
+  command.mode = static_cast<uint16_t>(mode & 07777);
+  command.scope = scope;
+  return add_command(util::move(command), path, StringView());
+}
+uint32_t TransferEngine::call(uint8_t tag, StringView path, CallFunction function, void* context) {
+  if (!function) return 0;
+  Command command(allocator_);
+  command.kind = CommandKind::Call;
+  command.tag = tag;
+  command.function = function;
+  command.context = context;
+  return add_command(util::move(command), path, StringView());
+}
+
+// Gives `path` the mode, and what is inside it as the scope says. Folders that are symbolic links are not gone into.
+Status TransferEngine::set_mode_tree(StringView path, uint16_t mode, ModeScope scope, uint32_t depth) {
+  MetadataChange change;
+  change.set_unix_mode = true;
+  change.unix_mode = mode;
+  if (scope == ModeScope::OnlyThis) return fs_->set_metadata(path, change);
+  DirectoryEntry entry;
+  Status status = fs_->stat(path, &entry);
+  if (status != Status::Ok) return status;
+  const bool folder = entry.type == NodeType::Directory;
+  // (the one that was named always gets it; below it the scope picks)
+  const bool wanted = depth == 0 || scope == ModeScope::Everything || (scope == ModeScope::FoldersOnly ? folder : !folder);
+  if (wanted) {
+    status = fs_->set_metadata(path, change);
+    if (status != Status::Ok) return status;
+  }
+  if (!folder || entry.is_symlink) return Status::Ok;
+  if (depth >= kMaxDepth) [[unlikely]] return Status::TooManyLinks;
+  List<DirectoryEntry> children(allocator_);
+  status = read_sorted_directory(*fs_, path, &children);
+  if (status != Status::Ok) return status;
+  String full(allocator_);
+  for (const DirectoryEntry& child : children) {
+    if (child.special != SpecialNode::None) continue;
+    if (!join_path(path, child.name.view(), &full)) [[unlikely]] return Status::OutOfMemory;
+    status = set_mode_tree(full.view(), mode, scope, depth + 1);
+    if (status != Status::Ok) return status;
+    {
+      kernel::ScopedMutex lock(mutex_);
+      if (closing_) return Status::Busy;   // (the engine is going away: the rest is left as it was)
+    }
+  }
+  return Status::Ok;
+}
 
 UniquePointer<TransferEngine::Result> TransferEngine::take_result() {
   kernel::ScopedMutex lock(mutex_);
@@ -350,6 +472,8 @@ void TransferEngine::run_command(Command& command) {
       case CommandKind::MakeFolder: result->status = fs_->create_directory(command.path.view()); break;
       case CommandKind::Remove: result->status = FileTransfer::remove_tree(allocator_, *fs_, command.path.view()); break;
       case CommandKind::Rename: result->status = fs_->rename(command.path.view(), command.other.view()); break;
+      case CommandKind::SetMode: result->status = set_mode_tree(command.path.view(), command.mode, command.scope, 0); break;
+      case CommandKind::Call: result->status = command.function(command.context, command.path.view(), &command.other); break;
     }
   }
   result->path = util::move(command.path);
@@ -366,13 +490,16 @@ void TransferEngine::run_waiting_commands() {
     Command command(allocator_);
     {
       kernel::ScopedMutex lock(mutex_);
-      if (closing_ || !next_command(&command)) return;
+      if (closing_ || command_running_ || !next_command(&command)) return;
+      command_running_ = true;
     }
     run_command(command);
+    kernel::ScopedMutex lock(mutex_);
+    command_running_ = false;
   }
 }
 
-// --- the worker
+// --- the workers
 
 bool TransferEngine::has_work() const {
   if (commands_.count() > 0) return true;
@@ -382,9 +509,17 @@ bool TransferEngine::has_work() const {
   return false;
 }
 
+bool TransferEngine::work_available() const {
+  if (commands_.count() > 0 && !command_running_) return true;
+  if (!processing() || transfers_running_ >= max_transfers()) return false;
+  for (const Item& item : items_)
+    if (item.state == State::Queued) return true;
+  return false;
+}
+
 bool TransferEngine::busy() const {
   kernel::ScopedMutex lock(mutex_);
-  return active_ || commands_.count() > 0;
+  return active_workers_ > 0 || commands_.count() > 0;
 }
 
 bool TransferEngine::wait_until_idle(uint64_t timeout_us) {
@@ -397,17 +532,31 @@ bool TransferEngine::wait_until_idle(uint64_t timeout_us) {
 
 void TransferEngine::thread_main(void* self) { static_cast<TransferEngine*>(self)->work(); }
 
+// Starts one more worker if there is something for it (each worker that takes an item calls this again while more wait, so as many start
+// as may run). With threads there may be one worker more than transfers, so that a command does not wait for a chunk to end.
 void TransferEngine::kick() {
   if (__atomic_load_n(&manual_, __ATOMIC_ACQUIRE)) return;
+  const bool threads = kernel::running();
+  bool alone = false;
   {
     kernel::ScopedMutex lock(mutex_);
-    if (active_ || closing_ || !has_work()) return;
-    active_ = true;
+    if (closing_ || !work_available()) return;
+    if (active_workers_ >= (threads ? max_transfers() + 1 : 1)) return;
+    alone = active_workers_ == 0;
+    ++active_workers_;
     __atomic_fetch_add(&workers_, 1u, __ATOMIC_ACQ_REL);
   }
-  if (kernel::running()) {
+  if (threads) {
     if (kernel::Thread* thread = kernel::spawn(&TransferEngine::thread_main, this, "file-transfer")) {
       kernel::detach(thread);
+      return;
+    }
+    if (!alone) {   // (no thread to be had, and the work is in somebody's hands already)
+      {
+        kernel::ScopedMutex lock(mutex_);
+        --active_workers_;
+      }
+      __atomic_fetch_sub(&workers_, 1u, __ATOMIC_ACQ_REL);
       return;
     }
   }
@@ -417,8 +566,8 @@ void TransferEngine::kick() {
 void TransferEngine::run_pending() {
   {
     kernel::ScopedMutex lock(mutex_);
-    if (active_ || closing_) return;
-    active_ = true;
+    if (closing_ || active_workers_ >= max_transfers()) return;
+    ++active_workers_;
     __atomic_fetch_add(&workers_, 1u, __ATOMIC_ACQ_REL);
   }
   work();
@@ -429,36 +578,51 @@ void TransferEngine::work() {
   for (;;) {
     Command command(allocator_);
     uint32_t id = 0;
-    bool have_command = false, leave = false;
+    bool have_command = false, leave = false, more = false;
     {
       kernel::ScopedMutex lock(mutex_);
-      if (!closing_) have_command = next_command(&command);
-      if (!closing_ && !have_command && processing()) {
+      if (!closing_ && !command_running_ && next_command(&command)) {
+        have_command = true;
+        command_running_ = true;
+      }
+      if (!closing_ && !have_command && processing() && transfers_running_ < max_transfers()) {
         bool asking = false;
         for (Item& item : items_) {
           asking |= item.state == State::Asking;
           if (item.state != State::Queued) continue;
+          if (id) {   // (another one waits behind the one taken: for another worker)
+            more = true;
+            break;
+          }
           item.state = State::Active;
           item.cancel = false;
           id = item.id;
-          break;
         }
-        // The queue is done with: processing ends by itself. (An item that waits for an answer keeps it on: the answer goes on with it.)
-        if (!id && !asking) {
-          if (processing()) told = false;
+        if (id) {
+          ++transfers_running_;
+        } else if (!asking && transfers_running_ == 0) {
+          // The queue is done with: processing ends by itself. (An item that waits for an answer keeps it on: the answer goes on with it.)
+          told = false;
           __atomic_store_n(&processing_, false, __ATOMIC_RELEASE);
         }
       }
       if (!have_command && !id && (told || closing_)) {
-        active_ = false;
+        --active_workers_;
         leave = true;
       }
     }
     if (leave) break;
     if (have_command) {
       run_command(command);
+      kernel::ScopedMutex lock(mutex_);
+      command_running_ = false;
     } else if (id) {
+      if (more) kick();
       run_item(id);
+      {
+        kernel::ScopedMutex lock(mutex_);
+        --transfers_running_;
+      }
       told = false;
     } else {
       notify();   // (before leaving, so that the last change is seen; what the listener queues in answer is picked up by the next round)
@@ -672,18 +836,21 @@ Status TransferEngine::copy_range(const Item& item, StringView target, uint64_t*
   }
   ByteBuffer buffer(allocator_);
   if (!buffer.append_unwritten(kChunkBytes)) [[unlikely]] return Status::OutOfMemory;   // (read() fills it before anything looks at it)
+  const uint8_t way = static_cast<uint8_t>(item.direction);
   for (;;) {
     if (should_stop(item.id)) {
       *stopped = true;
       break;
     }
     uint64_t got = 0;
-    status = in->read(*offset, buffer.writable_view(), &got);
+    status = in->read(*offset, buffer.writable_view().first(chunk_bytes(item.direction)), &got);
     if (status != Status::Ok || got == 0) break;
     if (got > buffer.size()) [[unlikely]] return Status::Corrupt;
     uint64_t put = 0;
     status = out->write(*offset, buffer.view().first(got), &put);
-    *offset += status == Status::Ok ? got : (put < got ? put : got);
+    const uint64_t arrived = status == Status::Ok ? got : (put < got ? put : got);
+    *offset += arrived;
+    __atomic_fetch_add(&bytes_moved_[way], arrived, __ATOMIC_RELAXED);
     {
       kernel::ScopedMutex lock(mutex_);
       const int64_t index = index_of(item.id);
@@ -692,6 +859,7 @@ Status TransferEngine::copy_range(const Item& item, StringView target, uint64_t*
     if (status != Status::Ok) break;
     notify();
     run_waiting_commands();
+    throttle(item.id, item.direction, got);
   }
   const Status flushed = out->flush();   // (also when stopping: what was written is then really there to go on from)
   return status != Status::Ok ? status : (*stopped ? Status::Ok : flushed);

@@ -4,7 +4,10 @@
 # and MACs, and - for the SSH transport alone - the machine's OpenSSH sshd (which cannot check passwords without root, so the login is refused
 # after the key exchange and the host key check have worked). Covers listing, reading, writing, creating, renaming and deleting, a multi-megabyte
 # file in both directions, modification times (listed and set) and the read-only flag, the failures, the login, the host key being remembered
-# and a host key that waits to be confirmed. Not part of run_host_tests.sh.
+# and a host key that waits to be confirmed; logins with Ed25519, RSA (protected with a passphrase) and ECDSA keys made here (with ssh-keygen,
+# or with Python's cryptography package where there is none), keyboard-interactive in two rounds, a key and then a password, the banner;
+# Unix permissions read and set, the home folder, several files on several connections, and SOCKS5, SOCKS4a and HTTP CONNECT proxies
+# (tests/proxy_test_server.py). Not part of run_host_tests.sh.
 # Usage: tests/sftp_live.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -17,7 +20,7 @@ if [ ! -x "$venv/bin/python" ] || ! "$venv/bin/python" -c "import paramiko" 2>/d
 fi
 tool=$work/SftpLive
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/SftpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
-  src/FileSystem/FileSystemTypes.cpp src/Network/Sftp/*.cpp src/Network/Ssh/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp \
+  src/FileSystem/FileSystemTypes.cpp src/Network/Sftp/*.cpp src/Network/Ssh/*.cpp src/Network/Proxy/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp \
   src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Checksum.cpp src/Crypto/*.cpp -o "$tool" 2>&1 | grep -E "error" -A3
 [ -x "$tool" ] || exit 1
 
@@ -137,6 +140,126 @@ check "changed key: confirmed, works" '^hello sftp$' $U --pin 000000000000000000
 check "known key: nothing to confirm" '^hello sftp$' $U --pin "$fingerprint" --confirm cat $S/hello.txt
 check "unreachable server"     'FAILED.*network error' $U ls /127.0.0.1:1
 check "host name (localhost)"  'hello.txt 11' $U ls /localhost:$port
+kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
+port=$((port + 1))
+ok() { pass=$((pass + 1)); echo "ok   $1"; }
+bad() { fail=$((fail + 1)); echo "FAIL $1"; }
+
+# Keys to log in with: Ed25519 and ECDSA (the latter in the PEM form) without a passphrase, RSA with one, and one the server does not know.
+keys=$work/userkeys
+rm -rf "$keys"; mkdir -p "$keys"
+if command -v ssh-keygen >/dev/null; then
+  echo "-- user keys made with ssh-keygen"
+  ssh-keygen -q -t ed25519 -N "" -C "alice@test" -f "$keys/id_ed25519" && ssh-keygen -q -t rsa -b 3072 -N "key passphrase" -f "$keys/id_rsa" &&
+    ssh-keygen -q -t ecdsa -b 384 -m PEM -N "" -f "$keys/id_ecdsa" && ssh-keygen -q -t ed25519 -N "" -f "$keys/id_unknown" || { echo "cannot make keys"; exit 1; }
+else
+  echo "-- user keys made with Python's cryptography package (no ssh-keygen on this machine)"
+  "$venv/bin/python" - "$keys" <<'PY' || { echo "cannot make keys"; exit 1; }
+import sys
+from cryptography.hazmat.primitives import serialization as ser
+from cryptography.hazmat.primitives.asymmetric import ed25519, rsa, ec
+def write(name, key, fmt, enc):
+    open(sys.argv[1] + "/" + name, "wb").write(key.private_bytes(ser.Encoding.PEM, fmt, enc))
+    open(sys.argv[1] + "/" + name + ".pub", "wb").write(key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH) + b" alice@test\n")
+write("id_ed25519", ed25519.Ed25519PrivateKey.generate(), ser.PrivateFormat.OpenSSH, ser.NoEncryption())
+write("id_rsa", rsa.generate_private_key(65537, 3072), ser.PrivateFormat.OpenSSH, ser.BestAvailableEncryption(b"key passphrase"))
+write("id_ecdsa", ec.generate_private_key(ec.SECP384R1()), ser.PrivateFormat.TraditionalOpenSSL, ser.NoEncryption())
+write("id_unknown", ed25519.Ed25519PrivateKey.generate(), ser.PrivateFormat.OpenSSH, ser.NoEncryption())
+PY
+fi
+
+echo "-- logins with keys and with questions"
+start_server $port --key ed25519 --authorized "$keys/id_ed25519.pub" --authorized "$keys/id_rsa.pub" --authorized "$keys/id_ecdsa.pub" --interactive --banner "Authorized use only" --home sub
+S=/127.0.0.1:$port
+log=$work/server-$port.log
+check "Ed25519 key"                    'hello.txt 11' --user alice --identity "$keys/id_ed25519" ls $S
+grep -q "^publickey ssh-ed25519" "$log" && ok "the server took the Ed25519 key" || bad "the server took the Ed25519 key"
+check "RSA key with its passphrase"    'hello.txt 11' --user alice --identity "$keys/id_rsa" --passphrase "key passphrase" ls $S
+grep -q "^publickey ssh-rsa" "$log" && ok "the server took the RSA key" || bad "the server took the RSA key"
+check "RSA key without the passphrase" 'FAILED key file: login required \(protected' --user alice --identity "$keys/id_rsa" ls $S
+check "RSA key, wrong passphrase"      'FAILED key file: login failed' --user alice --identity "$keys/id_rsa" --passphrase "not it" ls $S
+check "ECDSA key (PEM file)"           'hello.txt 11' --user alice --identity "$keys/id_ecdsa" ls $S
+grep -q "^publickey ecdsa-sha2-nistp384" "$log" && ok "the server took the ECDSA key" || bad "the server took the ECDSA key"
+check "a public key file is no key"    'FAILED key file: corrupt' --user alice --identity "$keys/id_ed25519.pub" ls $S
+check "a key the server does not know" 'FAILED.*login failed \(login: refused\)' --user alice --identity "$keys/id_unknown" ls $S
+check "unknown key, then the password" 'hello.txt 11' --user alice --password secret --identity "$keys/id_unknown" ls $S
+check "a key for another user"         'FAILED.*login failed' --user bob --identity "$keys/id_ed25519" ls $S
+before=$(grep -c "^interactive" "$log")
+check "questions: both rounds answered" 'hello.txt 11' --user alice --answer secret --answer 424242 ls $S
+check "questions: the first is hidden"  '^prompt Login\|Answer to get in\|Password: :0$' --user alice --answer secret --answer 424242 ls $S
+check "questions: the second is shown"  '^prompt Second step\|\|Code: :1$' --user alice --answer secret --answer 424242 ls $S
+[ $(( $(grep -c "^interactive" "$log") - before )) -eq 3 ] && ok "the server went through its questions" || bad "the server went through its questions"
+check "the banner"                      '^banner Authorized use only$' --user alice --answer secret --answer 424242 ls $S
+check "questions: a wrong code"         'FAILED.*login failed' --user alice --answer secret --answer 1 ls $S
+check "questions: given up"             'FAILED.*login required \(login: cancelled\)' --user alice --give-up ls $S
+check "the password answers one hidden question, the next needs somebody" 'FAILED.*login failed' --user alice --password wrong ls $S
+check "the folder the login starts in"  '^home /sub$' --user alice --password secret home $S
+kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
+port=$((port + 1))
+
+start_server $port --key ed25519 --authorized "$keys/id_ed25519.pub" --then-password
+S=/127.0.0.1:$port
+check "a key and then the password"     'hello.txt 11' --user alice --password secret --identity "$keys/id_ed25519" ls $S
+check "the key alone is not enough"     'FAILED.*login required \(login: nothing to offer\)' --user alice --identity "$keys/id_ed25519" ls $S
+check "the password alone is not enough" 'FAILED.*login required \(login: nothing to offer\)' --user alice --password secret ls $S
+check "the key, then a wrong password"  'FAILED.*login failed \(login: refused\)' --user alice --password wrong --identity "$keys/id_ed25519" ls $S
+kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
+port=$((port + 1))
+
+echo "-- permissions, the home folder, several connections"
+start_server $port --key ed25519
+S=/127.0.0.1:$port
+chmod 644 "$root/hello.txt"; chmod 755 "$root/sub"
+check "mode of a file"           '^mode 644$' $U mode $S/hello.txt
+check "mode of a folder"         '^mode 755$' $U mode $S/sub
+check "chmod"                    '^$' $U chmod $S/hello.txt 640
+[ "$(stat -c %a "$root/hello.txt")" = 640 ] && ok "chmod on the server's disk" || bad "chmod on the server's disk"
+check "mode after chmod"         '^mode 640$' $U mode $S/hello.txt
+check "chmod of a folder"        '^$' $U chmod $S/sub 2750
+[ "$(stat -c %a "$root/sub")" = 2750 ] && ok "folder mode on the server's disk" || bad "folder mode on the server's disk"
+check "mode and time at once"    '^$' $U chmodtouch $S/hello.txt 604 1111111111
+[ "$(stat -c '%a %Y' "$root/hello.txt")" = "604 1111111111" ] && ok "mode and time on the server's disk" || bad "mode and time on the server's disk"
+check "chmod, missing file"      'FAILED.*not found' $U chmod $S/missing 600
+chmod 644 "$root/hello.txt"; chmod 755 "$root/sub"
+check "home folder"              '^home /$' $U home $S
+cp "$work/big.bin" "$root/big.bin"
+check "three files at once, one connection"    '^together 11 7 3000000 connections 1$' $U together $S/hello.txt $S/sub/inner.txt $S/big.bin
+check "three files at once, three connections" '^together 11 7 3000000 connections 3$' $U --limit 3 together $S/hello.txt $S/sub/inner.txt $S/big.bin
+check "three files at once, two connections"   '^together 11 7 3000000 connections 2$' $U --limit 2 together $S/hello.txt $S/sub/inner.txt $S/big.bin
+
+echo "-- through a proxy"
+start_proxy() {   # start_proxy PORT ARGS...
+  local pport=$1; shift
+  python3 tests/proxy_test_server.py "$pport" "$@" >"$work/proxy-$pport.log" 2>&1 &
+  pids+=($!)
+  for _ in $(seq 40); do grep -q listening "$work/proxy-$pport.log" 2>/dev/null && break; sleep 0.25; done
+}
+pport=$((port + 1)); start_proxy $pport
+aport=$((port + 2)); start_proxy $aport --user proxyuser --password proxysecret
+for kind in socks5 socks4a http; do
+  before=$(grep -c CONNECT "$work/proxy-$pport.log")
+  check "$kind: list"        'hello.txt 11' $U --proxy $kind 127.0.0.1:$pport ls $S
+  check "$kind: put 3 MB"    'wrote 3000000 bytes' $U --proxy $kind 127.0.0.1:$pport put $S/sub/big.bin "$work/big.bin"
+  cmp -s "$work/big.bin" "$root/sub/big.bin" && ok "$kind: 3 MB on the server's disk" || bad "$kind: 3 MB on the server's disk"
+  "$tool" $U --proxy $kind 127.0.0.1:$pport cat $S/sub/big.bin > "$work/big.back" 2>/dev/null
+  cmp -s "$work/big.bin" "$work/big.back" && ok "$kind: get 3 MB, identical" || bad "$kind: get 3 MB, identical"
+  check "$kind: two connections" '^together 11 3000000 connections 2$' $U --proxy $kind 127.0.0.1:$pport --limit 2 together $S/hello.txt $S/sub/big.bin
+  check "$kind: remove"      '^$' $U --proxy $kind 127.0.0.1:$pport rm $S/sub/big.bin
+  made=$(( $(grep -c "CONNECT 127.0.0.1 $port" "$work/proxy-$pport.log") - before ))
+  [ "$made" -eq 6 ] && ok "$kind: every connection went through the proxy ($made)" || bad "$kind: every connection went through the proxy ($made)"
+  check "$kind: a key where only a password is taken" 'FAILED.*login required \(login: nothing to offer\)' --user alice --identity "$keys/id_unknown" --proxy $kind 127.0.0.1:$pport ls $S
+done
+check "SOCKS5 with a login at the proxy" 'hello.txt 11' $U --proxy socks5 127.0.0.1:$aport --proxy-user proxyuser --proxy-password proxysecret ls $S
+check "HTTP CONNECT with a login at the proxy" 'hello.txt 11' $U --proxy http 127.0.0.1:$aport --proxy-user proxyuser --proxy-password proxysecret ls $S
+check "SOCKS5: a name through the proxy" 'hello.txt 11' $U --proxy socks5 127.0.0.1:$pport ls /localhost:$port
+grep -q "CONNECT localhost $port" "$work/proxy-$pport.log" && ok "the proxy resolved the name" || bad "the proxy resolved the name"
+check "SOCKS5: login wanted, none given" 'FAILED.*(login required|unsupported)' $U --proxy socks5 127.0.0.1:$aport ls $S
+check "SOCKS5: wrong proxy password"     'FAILED.*login failed' $U --proxy socks5 127.0.0.1:$aport --proxy-user proxyuser --proxy-password wrong ls $S
+check "HTTP: login wanted, none given"   'FAILED.*login required' $U --proxy http 127.0.0.1:$aport ls $S
+check "HTTP: wrong proxy password"       'FAILED.*login failed' $U --proxy http 127.0.0.1:$aport --proxy-user proxyuser --proxy-password wrong ls $S
+check "a proxy that is not there"        'FAILED.*network error' $U --proxy socks5 127.0.0.1:1 ls $S
+check "a server the proxy cannot reach"  'FAILED.*(network error|not found)' $U --proxy socks5 127.0.0.1:$pport ls /127.0.0.1:1
+port=$((port + 3))
 
 # The SSH transport against OpenSSH itself: the key exchange, the host key check and the encryption must work for it to get as far as refusing
 # the password.
@@ -161,6 +284,8 @@ CONF
     kill $spid 2>/dev/null; wait $spid 2>/dev/null
     port=$((port + 1))
   done
+else
+  echo "SKIP OpenSSH: no sshd or ssh-keygen on this machine (the transport is only checked against paramiko)"
 fi
 echo; echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

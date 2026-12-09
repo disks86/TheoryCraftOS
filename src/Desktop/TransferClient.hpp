@@ -29,6 +29,8 @@
 // The servers themselves are the network file systems mounted at /SFTP and /FTPS (network::SftpFileSystem, network::FtpFileSystem); the
 // window reaches their settings through ITransferAccess, which main.cpp implements over them.
 #pragma once
+#include "Kernel/Sync.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Desktop/CredentialsDialog.hpp"
 #include "Desktop/SiteManager.hpp"
 #include "Desktop/TransferDialogs.hpp"
@@ -51,22 +53,58 @@
 namespace desktop {
 
 // What the window needs of the network file systems behind /SFTP and /FTPS.
+// One thing a server wants to know when somebody signs in (SSH "keyboard-interactive": a password, a one-time code, ...).
+struct TransferPrompt {
+  explicit TransferPrompt(allocators::IAllocator& allocator) : text(allocator) {}
+  String text;
+  bool echo = false;   // what is typed may be shown
+};
+
+// Who answers the server's questions. Called on the thread that makes the connection (a worker of the transfer engine), not the interface's.
+class ITransferPrompter {
+ public:
+  // The answers to `prompts`, one each, in order. False: nobody answered (the sign-in then fails with LoginRequired).
+  virtual bool answer(StringView name, StringView instruction, const List<TransferPrompt>& prompts, List<String>* answers) = 0;
+  // Text the server wants shown before anybody signs in.
+  virtual void banner(StringView text) = 0;
+
+ protected:
+  ~ITransferPrompter() = default;
+};
+
+// What a connection is made with.
+struct TransferLogin {
+  StringView user, password;
+  bool has_login = false;        // `user` signs in (with `password`, the key, or by answering the server's questions)
+  ConstByteView key_file;        // SiteLogon::KeyFile: what the private key's file holds
+  StringView passphrase;         // and what opens it, if it is encrypted
+  StringView proxy_password;
+  uint32_t connections = 1;      // how many connections to the server there may be at once
+  ITransferPrompter* prompter = nullptr;
+};
+
+// The way to the network file systems' settings: what the window cannot say through paths. main.cpp implements it over SftpFileSystem and
+// FtpFileSystem; tests give their own.
 class ITransferAccess {
  public:
-  // Before a connection: drops the connection there is to the site's server, says how to secure it (FTP) and, with `has_login`, who signs in.
-  virtual void sign_in(const Site& site, StringView user, StringView password, bool has_login) = 0;
-  // Drops the connection and forgets the login.
+  // Before a connection: drops the connections there are to the site's server and says how the next ones are made and who signs in.
+  // Ok, or why the key file cannot be used: LoginRequired (it is encrypted and the passphrase is missing), LoginFailed (the passphrase is
+  // wrong), Corrupt, Unsupported.
+  virtual filesystem::Status sign_in(const Site& site, const TransferLogin& login) = 0;
+  // Drops the connections and forgets the login.
   virtual void sign_out(const Site& site) = 0;
   // The name the server's identity is kept under in trust(). False if the site has none (plain FTP) or memory ran out.
   virtual bool trust_key(const Site& site, String* key) = 0;
   // The identities accepted so far (nullptr: none are kept, and every server is taken as it comes).
   virtual network::HostTrust* trust() = 0;
+  // The folder the server puts the user in ("/home/ann"). Connects if need be, so it waits for the network: not for the interface's thread.
+  virtual filesystem::Status home_folder(const Site& site, String* out) = 0;
 
  protected:
   ~ITransferAccess() = default;
 };
 
-class TransferClient : public gui::Frame {
+class TransferClient : public gui::Frame, private ITransferPrompter {
  public:
   enum class Session : uint8_t { Disconnected, Connecting, Connected };
   enum PaneId : uint8_t { kLocal, kRemote, kPaneCount };
@@ -78,9 +116,14 @@ class TransferClient : public gui::Frame {
 
   // The file system both sides are in (nullptr: none), the saved sites, and the way to the servers' settings. All must outlive the window.
   void set_file_system(filesystem::IFileSystem* fs);
-  void set_sites(TransferSites* sites) { sites_ = sites; }
+  void set_sites(TransferSites* sites);
+  // Opens a file with the program that shows its kind (for Edit on a server's file). Without one, Edit only downloads.
+  using OpenFunction = bool (*)(void* context, StringView path);
+  void set_opener(OpenFunction function, void* context) { opener_ = function; opener_context_ = context; }
+  // Called now and then with the time (microseconds): looks whether a file that is being edited was saved.
+  void tick(uint64_t now_us);
   void set_access(ITransferAccess* access) { access_ = access; }
-  void set_notices(gui::NoticeDialog* notices) { notices_ = notices; }
+  void set_notices(gui::NoticeDialog* notices) { notices_ = notices; site_manager_.set_notices(notices); }
   void set_clock(const uint64_t* now_us);
 
   // --- The connection
@@ -128,6 +171,32 @@ class TransferClient : public gui::Frame {
   void process_events();
 
   void show_site_manager();
+  // --- Settings and passwords
+  // How many files move at once and how fast, from the saved settings and the site connected to.
+  void apply_settings();
+  void show_settings();
+  // Chooses or changes the master password that saved passwords are kept under.
+  void show_master_password();
+  // --- More to do with what is chosen on the server
+  bool ask_permissions();
+  // What is known about the one item that is chosen. This computer's: the handler of on_properties() shows it (properties_path() is its
+  // path); without one, and for the server's, a notice says what the list knows (asking the server again would wait for the network).
+  bool show_properties();
+  void on_properties(gui::Handler handler) { properties_ = handler; }
+  StringView properties_path() const { return properties_path_.view(); }
+  // Downloads the chosen file of the server, opens it, and offers to upload it again whenever it has been saved.
+  bool edit_selected();
+  uint32_t edit_count() const { return static_cast<uint32_t>(edits_.count()); }
+  // --- Two ways of looking at both sides together
+  // A step into a folder, or up, on one side is taken on the other side too.
+  void toggle_sync();
+  bool synchronized() const { return sync_; }
+  // Each side says what the other has differently: only here, newer, older, of another size.
+  void toggle_compare();
+  bool comparing() const { return compare_; }
+  static constexpr uint32_t kCompareSlackSeconds = 60;   // times this close count as the same (servers and disks round them differently)
+  // "rwxr-xr-x": permission bits as ls shows them. False if memory ran out.
+  static bool format_mode(uint16_t mode, String* out);
   void toggle_log();
   void toggle_queue();
   void about();
@@ -155,6 +224,9 @@ class TransferClient : public gui::Frame {
   ServerIdentityDialog& identity_dialog() { return identity_; }
   FileExistsDialog& exists_dialog() { return exists_; }
   SiteManager& site_manager() { return site_manager_; }
+  FormDialog& form() { return form_; }
+  PermissionsDialog& permissions_dialog() { return permissions_; }
+  static constexpr uint32_t kCompareColumnLocal = 4, kCompareColumnRemote = 5, kPermissionsColumn = 4;
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -180,6 +252,9 @@ class TransferClient : public gui::Frame {
     gui::MenuItem* menu_delete = nullptr;
     gui::MenuItem* menu_new_folder = nullptr;
     gui::MenuItem* menu_refresh = nullptr;
+    gui::MenuItem* menu_permissions = nullptr;
+    gui::MenuItem* menu_edit = nullptr;
+    gui::MenuItem* menu_properties = nullptr;
     String folder;                               // the folder shown, as the side names it
     String wanted;                               // the folder asked for (list_id)
     String reselect;                             // the name to choose once the folder has been read again
@@ -188,13 +263,32 @@ class TransferClient : public gui::Frame {
     bool rename_after = false;                   // start renaming `reselect` when it is there (a new folder)
     bool refresh_wanted = false;
     bool has_parent = false;                     // the first row is ".."
+    bool mirrored = false;                       // the folder being read was asked for by synchronized browsing
   };
   struct QueueList {
     explicit QueueList(allocators::IAllocator& allocator) : list(allocator), ids(allocator) {}
     gui::ListView list;
     List<uint32_t> ids;                          // the items in the rows
   };
-  enum class Pending : uint8_t { None, Delete, PlainFtp, Close };
+  enum class Pending : uint8_t { None, Delete, PlainFtp, Close, ResetVault, UploadEdit };
+  // What form_ was opened for.
+  enum Purpose : uint32_t { kUnlockForConnect, kUnlockForSites, kMasterCreate, kMasterCreateForSites, kMasterChange, kPassphrase, kPrompts, kSettings };
+  // What a side says about an item when the two are compared.
+  enum Mark : uint8_t { kSame, kOnlyHere, kNewer, kOlder, kOtherSize };
+  struct Edit {
+    explicit Edit(allocators::IAllocator& allocator) : local(allocator), remote(allocator) {}
+    String local, remote;          // the copy on this computer, and the server's file (full paths)
+    uint32_t serial = 0;
+    uint32_t item = 0;             // the download that fetches it (0 once it has arrived)
+    uint64_t modified = 0, size = 0;   // of the copy when it was last looked at
+    bool opened = false, asked = false;
+  };
+  struct Stashed {
+    explicit Stashed(allocators::IAllocator& allocator) : text(allocator) {}
+    uint32_t round = 0;
+    String text;
+  };
+  enum class PromptState : uint8_t { None, Waiting, Answered, Cancelled };
 
   template <auto Method>
   static void call(void* self, gui::Control&) { (static_cast<TransferClient*>(self)->*Method)(); }
@@ -256,6 +350,34 @@ class TransferClient : public gui::Frame {
   bool display_path(StringView path, String* out) const;
   QueueList& shown_queue() { return queues_[tabs_.selected_page() >= 0 && tabs_.selected_page() < kQueueTabCount ? tabs_.selected_page() : 0]; }
   void save_known_hosts();
+  // ITransferPrompter (on a worker of the engine)
+  bool answer(StringView name, StringView instruction, const List<TransferPrompt>& prompts, List<String>* answers) override;
+  void banner(StringView text) override;
+  static filesystem::Status home_call(void* self, StringView path, String* other);
+  bool load_key();
+  void ask_unlock(Purpose purpose);
+  void ask_passphrase(bool wrong);
+  void show_prompts();
+  void form_check();
+  void form_answered();
+  void sites_need_vault();
+  void ask_reset_vault();
+  void permissions_answered();
+  uint32_t connection_limit() const;
+  void show_banners();
+  void cancel_prompt();
+  void mirror_step(PaneId from, StringView name);   // (empty name: up)
+  void sync_failed(PaneId pane);
+  void apply_compare();
+  void set_compare_columns();
+  void edits_arrived();
+  void ask_upload_edit();
+  void remove_edits();
+  void permissions_now() { static_cast<void>(ask_permissions()); }
+  void edit_now() { static_cast<void>(edit_selected()); }
+  void properties_now() { static_cast<void>(show_properties()); }
+  void forget_login();
+  void remove_edit(uint64_t index);
   void refresh_now() { refresh(active_pane()); }
   void up_now() { static_cast<void>(go_up(active_pane())); }
   void close_now() { close(); }
@@ -291,6 +413,8 @@ class TransferClient : public gui::Frame {
   ServerIdentityDialog identity_;
   FileExistsDialog exists_;
   SiteManager site_manager_;
+  FormDialog form_;
+  PermissionsDialog permissions_;
 
   gui::MenuItem* disconnect_item_ = nullptr;
   gui::MenuItem* reconnect_item_ = nullptr;
@@ -316,6 +440,11 @@ class TransferClient : public gui::Frame {
   gui::MenuItem* queue_menu_remove_ = nullptr;
   gui::MenuItem* queue_menu_retry_ = nullptr;
   gui::MenuItem* queue_menu_clear_ = nullptr;
+  gui::MenuItem* permissions_item_ = nullptr;
+  gui::MenuItem* edit_item_ = nullptr;
+  gui::MenuItem* properties_item_ = nullptr;
+  gui::MenuItem* sync_item_ = nullptr;
+  gui::MenuItem* compare_item_ = nullptr;
 
   filesystem::IFileSystem* fs_ = nullptr;
   TransferSites* sites_ = nullptr;
@@ -341,6 +470,37 @@ class TransferClient : public gui::Frame {
   bool events_ = false;       // (atomic) there is something to look at
   bool dispatched_ = false;   // (atomic) process_events() is on its way
   struct Busy;                // marks in_command_ for a scope
+
+  OpenFunction opener_ = nullptr;
+  gui::Handler properties_;
+  String properties_path_;
+  void* opener_context_ = nullptr;
+  String passphrase_, proxy_password_;  // of the key file and for the proxy, while connected; never stored by the window
+  ByteBuffer key_bytes_;                // what the key file holds, while connecting
+  bool skip_vault_ = false;             // the master password was not given: the saved password is not used for this connection
+  bool key_refused_ = false;
+  uint32_t home_id_ = 0;                // the engine's number of the home folder lookup (0: none)
+  bool sync_ = false, compare_ = false, mirroring_ = false;
+  List<Edit> edits_;
+  uint32_t edit_serial_ = 0, edit_asking_ = 0;
+  uint64_t last_edit_check_us_ = 0;
+  // What the workers and the interface share about a server's questions and its banner.
+  mutable kernel::Mutex prompt_mutex_;
+  Site home_site_;                      // (prompt_mutex_) the site whose home folder is being looked up
+  List<TransferPrompt> prompts_;        // (prompt_mutex_) what the server asks
+  String prompt_name_, prompt_instruction_;
+  List<String> prompt_answers_;         // (prompt_mutex_)
+  List<Stashed> stash_;                 // (prompt_mutex_) answers kept for the next try, where no thread can wait for them
+  List<String> banners_;                // (prompt_mutex_)
+  PromptState prompt_state_ = PromptState::None;   // (prompt_mutex_)
+  uint32_t replay_round_ = 0;           // (prompt_mutex_)
+  uint32_t prompt_round_ = 0;           // (prompt_mutex_)
+  bool prompt_blocking_ = false;        // (prompt_mutex_) a worker waits for the answer
+  uint32_t transfers_ = 2;              // the settings: files at once, and bytes a second by Direction (0: no limit)
+  uint64_t limit_[2] = {0, 0};
+  uint64_t rate_us_ = 0, rate_moved_[2] = {0, 0}, rate_[2] = {0, 0};   // how fast bytes move, measured once a second
+  bool prompt_shown_ = false;
+  bool expecting_prompt_ = false;       // (atomic) this window is making a connection, so a server's questions are its to answer
 };
 
 }  // namespace desktop

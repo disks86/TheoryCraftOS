@@ -449,6 +449,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     // And the servers File Transfer knows by name, with the identities accepted for them (/AppStore/FileTransfer).
     UniquePointer<TransferSites> sites = UniquePointer<TransferSites>::make(allocator_, allocator_, fs);
     if (sites) {
+      sites->set_random(transfer_random_);
       transfer_.set_sites(sites.get());
       for (auto& t : extra_transfers_) t->set_sites(sites.get());
       transfer_sites_ = util::move(sites);
@@ -731,6 +732,13 @@ void Desktop::setup_transfer_client(TransferClient& client) {
   client.set_notices(&notice_dialog_);
   client.set_clock(&now_us_);
   client.set_sites(transfer_sites_.get());
+  client.set_opener([](void* self, StringView path) { return static_cast<Desktop*>(self)->open_path(path); }, this);
+  client.on_properties({[](void* self, Control& sender) {
+                          auto* d = static_cast<Desktop*>(self);
+                          String path(d->allocator_);
+                          if (path.assign(static_cast<TransferClient&>(sender).properties_path())) d->open_file_properties(path.view());
+                        },
+                        this});
   client.set_access(transfer_access_);
   client.set_file_system(fs_);
 }
@@ -741,6 +749,13 @@ void Desktop::set_transfer_access(ITransferAccess* access) {
     transfer_.set_access(access);
     for (auto& t : extra_transfers_) t->set_access(access);
     if (access && access->trust() && transfer_sites_) transfer_sites_->load_known_hosts(*access->trust());
+  });
+}
+
+void Desktop::set_transfer_random(crypto::IRandom* random) {
+  window_.locked([&] {
+    transfer_random_ = random;
+    if (transfer_sites_) transfer_sites_->set_random(random);
   });
 }
 
@@ -1808,6 +1823,9 @@ void Desktop::pump(uint64_t uptime_us) {
       save_browser_data();
   }
   for (uint64_t i = 0; i < extra_browsers_.count(); ++i) extra_browsers_[i]->tick(uptime_us);
+  if (transfer_.manager()) transfer_.tick(uptime_us);
+  for (uint64_t i = 0; i < extra_transfers_.count(); ++i)
+    if (extra_transfers_[i]->manager()) extra_transfers_[i]->tick(uptime_us);
   if (__atomic_exchange_n(&reap_needed_, false, __ATOMIC_ACQ_REL)) reap_closed();
   // Watchdog: a changed window that the render thread has not redrawn for seconds means that thread (or
   // whatever it is waiting for - the GPU, the UI lock) is stuck. Say so where it can be read afterwards.

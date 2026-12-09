@@ -283,6 +283,8 @@ class Desktop {
   // The way to the settings of the network file systems behind /SFTP and /FTPS (nullptr: File Transfer cannot connect). It must outlive the desktop.
   // The identities kept in transfer_sites() are given to it.
   void set_transfer_access(ITransferAccess* access);
+  // Where File Transfer's password vault gets its random bytes (salts and nonces). Without one, passwords cannot be saved.
+  void set_transfer_random(crypto::IRandom* random);
   // The to-do items, kept in /AppStore/Todo once set_file_system() has been called (before that, in memory only).
   TodoStore& todo_store() { return *todo_store_; }
   ComputerManager& computer_manager() { return computer_manager_; }
@@ -579,6 +581,7 @@ class Desktop {
   Todo todo_;
   UniquePointer<TransferSites> transfer_sites_;   // (before the File Transfer windows, which show it)
   ITransferAccess* transfer_access_ = nullptr;
+  crypto::IRandom* transfer_random_ = nullptr;
   TransferClient transfer_;
   appman::INetwork* appman_network_ = nullptr;
   appman::ISetupHost* appman_setup_ = nullptr;

@@ -32,6 +32,8 @@
 #include "Desktop/TransferEngine.hpp"
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/CheckBox.hpp"
+#include "Gui/Controls/DropDown.hpp"
+#include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/Label.hpp"
 #include "Gui/Controls/RadioButton.hpp"
 #include "Gui/Windows/Frame.hpp"
@@ -116,6 +118,111 @@ class FileExistsDialog : public gui::Frame {
   gui::Button ok_, cancel_;
   uint32_t item_id_ = 0;
   bool accepted_ = false;
+};
+
+// A short form: a heading, up to two lines of explanation, up to kMaxRows boxes with their labels, and OK and Cancel. File Transfer asks
+// with it for the master password, for a key's passphrase, for what a server wants to know when somebody signs in, and for its settings.
+// OK runs `check` first, which may refuse what was typed with reject(): the form then stays open and says why.
+class FormDialog : public gui::Frame {
+ public:
+  static constexpr uint32_t kMaxRows = 8;
+  static constexpr int32_t kWidth = 520, kLabelWidth = 150, kMaxLabelWidth = 320;   // (the labels' column is as wide as the widest label, within these)
+  struct Row {
+    StringView label;
+    StringView value = StringView();
+    bool secret = false;          // shown as dots
+    uint32_t max_length = 128;
+  };
+
+  explicit FormDialog(allocators::IAllocator& allocator);
+  ~FormDialog() { clear(); }
+
+  // A third button at the left of the buttons row for the next show() (an empty text: none).
+  void set_extra(StringView text, gui::Handler handler);
+  // Opens it. False if it is showing already or there are too many rows.
+  bool show(gui::WindowManager& manager, StringView title, StringView heading, StringView note, StringView note2, const Row* rows, uint32_t count, StringView ok_text,
+            gui::Handler check, gui::Handler result);
+  bool showing() const { return manager() != nullptr; }
+  bool accepted() const { return __atomic_load_n(&accepted_, __ATOMIC_ACQUIRE); }
+  // From `check`: what was typed is not taken. The form stays, shows `message`, and the keyboard goes to the box of `row`.
+  void reject(StringView message, uint32_t row);
+  uint32_t row_count() const { return count_; }
+  StringView value(uint32_t row) const { return row < count_ ? boxes_[row].text() : StringView(); }
+  // Empties the boxes (what was typed may be a password).
+  void clear();
+  // What the form was opened for: whatever the caller wants to remember between show() and the answer.
+  void set_purpose(uint32_t purpose) { purpose_ = purpose; }
+  uint32_t purpose() const { return purpose_; }
+
+  gui::Label& heading_label() { return heading_; }
+  gui::Label& note_label() { return note_; }
+  gui::Label& message_label() { return message_; }
+  gui::Label& label(uint32_t row) { return labels_[row < kMaxRows ? row : 0]; }
+  gui::TextBox& box(uint32_t row) { return boxes_[row < kMaxRows ? row : 0]; }
+  gui::Button& ok_button() { return ok_; }
+  gui::Button& cancel_button() { return cancel_; }
+  gui::Button& extra_button() { return extra_; }
+
+  bool on_key(const gui::KeyArgs& args) override;
+  void layout() override;
+
+ private:
+  static void on_ok(void* self, gui::Control&);
+  static void on_cancel(void* self, gui::Control&);
+  static void on_extra(void* self, gui::Control&);
+
+  gui::Label heading_, note_, note2_, message_;
+  gui::Label labels_[kMaxRows];
+  gui::TextBox boxes_[kMaxRows];
+  gui::Button extra_, ok_, cancel_;
+  gui::Handler check_, extra_handler_;
+  uint32_t count_ = 0, purpose_ = 0;
+  bool accepted_ = false, rejected_ = false, has_extra_ = false, has_note_ = false, has_note2_ = false;
+};
+
+// The Unix permissions of a file or folder on a server: who may read, write and run it, as nine boxes and as the number chmod takes (the
+// two say the same thing and follow each other). For a folder, what is inside it can get them too.
+class PermissionsDialog : public gui::Frame {
+ public:
+  static constexpr int32_t kWidth = 440, kHeight = 318;
+  static constexpr uint32_t kBits = 9;   // in the order of the boxes: owner read, write, run; group; others
+
+  explicit PermissionsDialog(allocators::IAllocator& allocator);
+
+  // Opens it for `count` chosen items (`name` is the one, when it is one). `mode` is what they have now (`known`: whether the server said).
+  // `folders`: at least one of them is a folder, so the scope can be chosen.
+  bool show(gui::WindowManager& manager, StringView name, uint32_t count, uint16_t mode, bool known, bool folders, gui::Handler result);
+  bool showing() const { return manager() != nullptr; }
+  bool accepted() const { return __atomic_load_n(&accepted_, __ATOMIC_ACQUIRE); }
+  uint16_t mode() const { return mode_; }
+  TransferEngine::ModeScope scope() const;
+  void set_mode(uint16_t mode);
+
+  gui::Label& heading_label() { return heading_; }
+  gui::Label& message_label() { return message_; }
+  gui::CheckBox& bit_box(uint32_t index) { return bits_[index < kBits ? index : 0]; }
+  gui::TextBox& number_box() { return number_; }
+  gui::DropDown& scope_box() { return scope_; }
+  gui::Button& ok_button() { return ok_; }
+  gui::Button& cancel_button() { return cancel_; }
+
+  bool on_key(const gui::KeyArgs& args) override;
+  void layout() override;
+
+ private:
+  static void on_ok(void* self, gui::Control&);
+  static void on_cancel(void* self, gui::Control&);
+  static void on_bit(void* self, gui::Control&);
+  static void on_number(void* self, gui::Control&);
+  bool read_number(uint16_t* mode) const;
+
+  gui::Label heading_, who_[3], read_, write_, run_, number_label_, scope_label_, message_;
+  gui::CheckBox bits_[kBits];
+  gui::TextBox number_;
+  gui::DropDown scope_;
+  gui::Button ok_, cancel_;
+  uint16_t mode_ = 0;
+  bool accepted_ = false, syncing_ = false;
 };
 
 }  // namespace desktop

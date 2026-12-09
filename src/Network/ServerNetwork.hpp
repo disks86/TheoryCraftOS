@@ -27,14 +27,19 @@ namespace network {
 
 class IServerNetwork {
  public:
-  // Opens a TCP connection to `host` (a name or a dotted-quad address) on `port`. *stack is the network stack the socket belongs to: the
-  // one to poll while using it. Status::Network if the host cannot be found or reached within `timeout_ms`.
+  // Opens a TCP connection to `host` on `port`: a dotted-quad IPv4 address, an IPv6 address (RFC 4291 text, with or without square
+  // brackets around it), or a name. A name is reached at its IPv4 address; one that has none, at its IPv6 address if an interface has
+  // IPv6. *stack is the network stack the socket belongs to: the one to poll while using it. Status::Network if the host cannot be found
+  // or reached within `timeout_ms`.
   virtual filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) = 0;
 
  protected:
   IServerNetwork() = default;
   ~IServerNetwork() = default;
 };
+
+// An IPv6 address as a host is written: "2001:db8::1" or "[2001:db8::1]" (no port, no zone). False for anything else.
+bool parse_ipv6_host(StringView host, Ipv6Address* address);
 
 // The machine's interfaces: a name is looked up on all of them at once, an address goes out of the interface whose network holds it (else
 // the first one that has an address, for the gateway to forward).

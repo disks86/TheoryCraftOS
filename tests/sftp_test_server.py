@@ -2,8 +2,13 @@
 # A small SFTP server for testing, built on paramiko: password login (alice / secret) and a folder served as the root. The host key is made on
 # the first run in the given directory (with ssh-keygen, or without it where there is none): --key rsa, ecdsa or ed25519. Usage: sftp_test_server.py PORT ROOT KEYDIR [--key TYPE] [--cipher NAME] [--mac NAME]
 # (--cipher / --mac limit what the server offers, e.g. aes256-ctr, hmac-sha2-512)
+# Logins: --authorized FILE (may be given several times): a public key ("ssh-ed25519 AAAA...") alice may log in with. --interactive:
+# keyboard-interactive in two rounds ("Password: " hidden, wants "secret"; then "Code: " shown, wants "424242"). --auths LIST: what the server
+# says it takes (default: password, plus publickey / keyboard-interactive when those options are there). --then-password: a key is not
+# enough, the password is wanted after it (partial success). --banner TEXT: shown before the login. --home DIR: the folder (below the root)
+# a relative path starts in, i.e. what REALPATH "." gives.
 # Prints "fingerprint HEX" (SHA-256 of the host key blob) once it listens.
-import hashlib, os, shutil, socket, stat, subprocess, sys, threading
+import base64, hashlib, os, shutil, socket, stat, subprocess, sys, threading
 import paramiko
 if os.environ.get("SFTP_LOG"): paramiko.util.log_to_file(os.environ["SFTP_LOG"], "DEBUG")
 
@@ -23,7 +28,14 @@ if not os.path.exists(path):
             f.write(ed25519.Ed25519PrivateKey.generate().private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.OpenSSH, serialization.NoEncryption()))
 host_key = {"rsa": paramiko.RSAKey, "ecdsa": paramiko.ECDSAKey, "ed25519": paramiko.Ed25519Key}[keytype](filename=path)
 
+def option(name, default=None): return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+home = "/" + option("--home", "").strip("/")
+authorized = [base64.b64decode(open(sys.argv[i + 1]).read().split()[1]) for i, a in enumerate(sys.argv) if a == "--authorized"]
+interactive = "--interactive" in sys.argv
+auths = option("--auths", ",".join((["publickey"] if authorized else []) + (["keyboard-interactive"] if interactive else []) + ["password"]))
+
 def real(p):
+    if not p.startswith("/"): p = os.path.join(home, p)   # (a relative path starts in the home folder)
     full = os.path.normpath(os.path.join(root, p.lstrip("/")))
     if full != root and not full.startswith(root + os.sep): raise OSError(13, "outside")
     return full
@@ -91,12 +103,45 @@ class Files(paramiko.SFTPServerInterface):
         except OSError as e: return paramiko.SFTPServer.convert_errno(e.errno)
         return paramiko.SFTP_OK
     def canonicalize(self, p):
-        return "/" + os.path.relpath(real(p), root).replace(".", "", 1) if p != "/" else "/"
+        relative = os.path.relpath(real(p), root)
+        return "/" if relative == "." else "/" + relative
 
 class Auth(paramiko.ServerInterface):
+    def __init__(self):
+        self.key_done = False     # (--then-password: the key was taken, the password is still wanted)
+        self.round = 0
     def check_auth_password(self, user, password):
+        if "--then-password" in sys.argv and not self.key_done: return paramiko.AUTH_FAILED
         return paramiko.AUTH_SUCCESSFUL if (user, password) == ("alice", "secret") else paramiko.AUTH_FAILED
-    def get_allowed_auths(self, user): return "password"
+    def check_auth_publickey(self, user, key):
+        # (paramiko has checked the signature against this key when the request carried one; a request without one only asks)
+        if user != "alice" or key.asbytes() not in authorized: return paramiko.AUTH_FAILED
+        print("publickey", key.get_name(), flush=True)
+        if "--then-password" in sys.argv:
+            self.key_done = True
+            return paramiko.AUTH_PARTIALLY_SUCCESSFUL
+        return paramiko.AUTH_SUCCESSFUL
+    def check_auth_interactive(self, user, submethods):
+        if not interactive or user != "alice": return paramiko.AUTH_FAILED
+        self.round = 1
+        q = paramiko.InteractiveQuery("Login", "Answer to get in")
+        q.add_prompt("Password: ", False)
+        return q
+    def check_auth_interactive_response(self, responses):
+        if self.round == 1:
+            if list(responses) != ["secret"]: return paramiko.AUTH_FAILED
+            self.round = 2
+            q = paramiko.InteractiveQuery("Second step", "")
+            q.add_prompt("Code: ", True)
+            return q
+        self.round = 0
+        print("interactive", flush=True)
+        return paramiko.AUTH_SUCCESSFUL if list(responses) == ["424242"] else paramiko.AUTH_FAILED
+    def get_allowed_auths(self, user):
+        if "--then-password" in sys.argv: return "password" if self.key_done else "publickey"
+        return auths
+    def get_banner(self):
+        return (option("--banner") + "\n", "en-US") if "--banner" in sys.argv else (None, None)
     def check_channel_request(self, kind, chanid):
         return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
 

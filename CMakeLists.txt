@@ -195,7 +195,9 @@ add_executable(BOOTX64
   src/Network/Smb/SmbFileSystem.cpp
   src/Network/Nfs/RpcClient.cpp
   src/Network/Nfs/NfsFileSystem.cpp
+  src/Network/Proxy/ProxyConnector.cpp
   src/Network/Ssh/SshSession.cpp
+  src/Network/Ssh/SshKey.cpp
   src/Network/Sftp/SftpFileSystem.cpp
   src/Network/Ftp/FtpFileSystem.cpp
   src/Desktop/CredentialsDialog.cpp
@@ -204,6 +206,7 @@ add_executable(BOOTX64
   src/Crypto/Crypto.cpp
   src/Crypto/Aead.cpp
   src/Crypto/X25519.cpp
+  src/Crypto/BcryptPbkdf.cpp
   src/Crypto/Random.cpp
   src/Crypto/BigInt.cpp
   src/Crypto/Rsa.cpp

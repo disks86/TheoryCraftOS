@@ -24,6 +24,7 @@
 #include <string.h>
 #include <atomic>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 #include "Desktop/TransferEngine.hpp"
@@ -716,6 +717,258 @@ static void test_threads() {
   }
 }
 
+// The RAM file system's lock is the kernel's, which does nothing in a host test: this one puts a real lock around every call, so that several
+// workers can be in the file system at once as they can in the kernel.
+class LockedFs final : public filesystem::IFileSystem {
+ public:
+  LockedFs(allocators::IAllocator& a, filesystem::IFileSystem& inner) : allocator_(a), inner_(inner) {}
+  filesystem::FileSystemInfo info() const override { std::lock_guard<std::mutex> l(lock_); return inner_.info(); }
+  Status open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) override {
+    std::lock_guard<std::mutex> l(lock_);
+    UniquePointer<IFile> real;
+    const Status s = inner_.open_file(path, mode, &real);
+    if (s != Status::Ok) return s;
+    UniquePointer<File> mine = UniquePointer<File>::make(allocator_, *this, util::move(real));
+    if (!mine) return Status::OutOfMemory;
+    *file = UniquePointer<IFile>(util::move(mine));
+    return Status::Ok;
+  }
+  Status open_directory(StringView path, UniquePointer<filesystem::IDirectory>* directory) override {
+    std::lock_guard<std::mutex> l(lock_);
+    UniquePointer<filesystem::IDirectory> real;
+    const Status s = inner_.open_directory(path, &real);
+    if (s != Status::Ok) return s;
+    UniquePointer<Directory> mine = UniquePointer<Directory>::make(allocator_, *this, util::move(real));
+    if (!mine) return Status::OutOfMemory;
+    *directory = UniquePointer<filesystem::IDirectory>(util::move(mine));
+    return Status::Ok;
+  }
+  Status stat(StringView path, DirectoryEntry* entry) override { std::lock_guard<std::mutex> l(lock_); return inner_.stat(path, entry); }
+  Status create_directory(StringView path) override { std::lock_guard<std::mutex> l(lock_); return inner_.create_directory(path); }
+  Status remove(StringView path) override { std::lock_guard<std::mutex> l(lock_); return inner_.remove(path); }
+  Status rename(StringView from, StringView to) override { std::lock_guard<std::mutex> l(lock_); return inner_.rename(from, to); }
+  Status flush() override { std::lock_guard<std::mutex> l(lock_); return inner_.flush(); }
+  Status set_metadata(StringView path, const filesystem::MetadataChange& change) override { std::lock_guard<std::mutex> l(lock_); return inner_.set_metadata(path, change); }
+
+ private:
+  class File final : public IFile {
+   public:
+    File(LockedFs& fs, UniquePointer<IFile> inner) : fs_(fs), inner_(util::move(inner)) {}
+    ~File() { std::lock_guard<std::mutex> l(fs_.lock_); inner_.reset(); }
+    uint64_t size() const override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->size(); }
+    Status read(uint64_t offset, ByteView buffer, uint64_t* transferred) override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->read(offset, buffer, transferred); }
+    Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->write(offset, data, transferred); }
+    Status resize(uint64_t size) override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->resize(size); }
+    Status flush() override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->flush(); }
+   private:
+    LockedFs& fs_;
+    UniquePointer<IFile> inner_;
+  };
+  class Directory final : public filesystem::IDirectory {
+   public:
+    Directory(LockedFs& fs, UniquePointer<filesystem::IDirectory> inner) : fs_(fs), inner_(util::move(inner)) {}
+    ~Directory() { std::lock_guard<std::mutex> l(fs_.lock_); inner_.reset(); }
+    Status next(DirectoryEntry* entry) override { std::lock_guard<std::mutex> l(fs_.lock_); return inner_->next(entry); }
+    void rewind() override { std::lock_guard<std::mutex> l(fs_.lock_); inner_->rewind(); }
+   private:
+    LockedFs& fs_;
+    UniquePointer<filesystem::IDirectory> inner_;
+  };
+  allocators::IAllocator& allocator_;
+  filesystem::IFileSystem& inner_;
+  mutable std::mutex lock_;
+};
+
+// Several files at once: no more than the limit, everything arrives, and the commands stay in order.
+static void test_parallel() {
+  Fixture f;
+  const int kFiles = 60;
+  std::vector<std::string> contents;
+  for (int i = 0; i < kFiles; ++i) {
+    contents.push_back(pattern(300000 + static_cast<uint64_t>(i) * 4099, 7 + static_cast<uint32_t>(i)));
+    CHECK(write_file(f.ram, ("/Desktop/p" + std::to_string(i)).c_str(), contents.back()));
+  }
+  CHECK(f.ram.create_directory("/SFTP/host/up") == Status::Ok);
+  LockedFs locked(f.a, f.ram);
+  {
+    Engine engine(f.a);
+    engine.set_manual(true);
+    engine.set_file_system(&locked);
+    engine.set_max_transfers(99);
+    CHECK(engine.max_transfers() == Engine::kMaxTransfers);
+    engine.set_max_transfers(0);
+    CHECK(engine.max_transfers() == 1);
+    engine.set_max_transfers(4);
+    std::atomic<bool> stop{false};
+    std::atomic<uint32_t> most{0};
+    std::vector<std::thread> workers;
+    for (int w = 0; w < 6; ++w)   // (more threads than may work: the extra ones return at once)
+      workers.emplace_back([&] {
+        while (!stop) {
+          engine.run_pending();
+          std::this_thread::yield();
+        }
+        engine.run_pending();
+      });
+    std::thread watcher([&] {
+      while (!stop) {
+        const Engine::Totals totals = engine.totals();
+        CHECK(totals.active <= 4);
+        uint32_t seen = most.load();
+        while (totals.active > seen && !most.compare_exchange_weak(seen, totals.active)) {}
+        std::this_thread::yield();
+      }
+    });
+    std::vector<uint32_t> listed;
+    for (int i = 0; i < kFiles; ++i) {
+      const std::string name = "p" + std::to_string(i);
+      CHECK(engine.add(Engine::Direction::Upload, ("/Desktop/" + name).c_str(), ("/SFTP/host/up/" + name).c_str(), false, contents[static_cast<size_t>(i)].size()) != 0);
+      if (i % 5 == 0) listed.push_back(engine.list(static_cast<uint8_t>(i), "/SFTP/host/up"));
+      if (i == 10) engine.set_processing(true);
+    }
+    engine.set_processing(true);
+    for (int spin = 0; spin < 4000000; ++spin) {
+      if (engine.totals().waiting() == 0 && !engine.busy()) break;
+      engine.set_processing(true);
+      std::this_thread::yield();
+    }
+    stop = true;
+    for (std::thread& t : workers) t.join();
+    watcher.join();
+    const Engine::Totals totals = engine.totals();
+    CHECK(totals.done == static_cast<uint32_t>(kFiles) && totals.failed == 0 && totals.waiting() == 0);
+    CHECK(most.load() >= 1);
+    CHECK(engine.bytes_moved(Engine::Direction::Upload) >= 300000ull * kFiles && engine.bytes_moved(Engine::Direction::Download) == 0);
+    for (int i = 0; i < kFiles; ++i) CHECK(read_file(f.ram, ("/SFTP/host/up/p" + std::to_string(i)).c_str()) == contents[static_cast<size_t>(i)]);
+    // The commands came out in the order they went in.
+    size_t at = 0;
+    while (UniquePointer<Engine::Result> r = engine.take_result()) {
+      CHECK(at < listed.size() && r->id == listed[at] && r->status == Status::Ok);
+      ++at;
+    }
+    CHECK(at == listed.size());
+  }
+}
+
+// A speed limit: the clock of the test only moves when the engine waits, so the time a transfer takes is exactly what the limit asks for.
+struct FakeTime {
+  std::atomic<uint64_t> now{1000}, slept{0};
+  static uint64_t now_us(void* c) { return static_cast<FakeTime*>(c)->now.load(); }
+  static void sleep_us(void* c, uint64_t us) { static_cast<FakeTime*>(c)->now += us; static_cast<FakeTime*>(c)->slept += us; }
+};
+
+static void test_speed_limit() {
+  Fixture f;
+  const std::string big = pattern(400000, 3), small = pattern(50000, 4);
+  CHECK(write_file(f.ram, "/SFTP/host/big", big) && write_file(f.ram, "/Desktop/small", small));
+  Engine engine(f.a);
+  engine.set_file_system(&f.fs);
+  FakeTime time;
+  Engine::TimeSource source;
+  source.now_us = &FakeTime::now_us;
+  source.sleep_us = &FakeTime::sleep_us;
+  source.context = &time;
+  engine.set_time_source(source);
+  engine.set_speed_limit(Engine::Direction::Download, 100000);   // 400000 bytes: four seconds
+  CHECK(engine.speed_limit(Engine::Direction::Download) == 100000 && engine.speed_limit(Engine::Direction::Upload) == 0);
+  CHECK(engine.add(Engine::Direction::Download, "/SFTP/host/big", "/Desktop/big", false, big.size()) != 0);
+  engine.set_processing(true);
+  CHECK(read_file(f.ram, "/Desktop/big") == big);
+  CHECK(time.slept.load() >= 3900000 && time.slept.load() <= 4100000);
+  // The other direction has no limit and does not wait.
+  uint64_t before = time.slept.load();
+  CHECK(engine.add(Engine::Direction::Upload, "/Desktop/small", "/SFTP/host/small", false, small.size()) != 0);
+  engine.set_processing(true);
+  CHECK(read_file(f.ram, "/SFTP/host/small") == small && time.slept.load() == before);
+  // A very slow limit: the chunks get small, and a cancelled transfer does not sit out its wait.
+  engine.set_speed_limit(Engine::Direction::Upload, 1000);
+  CHECK(write_file(f.ram, "/Desktop/slow", big));
+  const uint32_t id = engine.add(Engine::Direction::Upload, "/Desktop/slow", "/SFTP/host/slow", false, big.size());
+  struct Canceller { Engine* engine; uint32_t id; int calls; };
+  Canceller canceller{&engine, id, 0};
+  engine.set_changed([](void* c) { Canceller* k = static_cast<Canceller*>(c); if (++k->calls == 3) k->engine->cancel(k->id); }, &canceller);
+  before = time.slept.load();
+  engine.set_processing(true);
+  Engine::Item item(f.a);
+  CHECK(engine.item(id, &item) && item.state == Engine::State::Cancelled && item.done > 0 && item.done <= 3 * Engine::kMinChunkBytes);
+  CHECK(time.slept.load() - before <= 3 * 4096ull * 1000);   // (4096 bytes at 1000 a second: about four seconds a chunk)
+  engine.set_changed(nullptr, nullptr);
+  // No limit again.
+  engine.set_speed_limit(Engine::Direction::Upload, 0);
+  before = time.slept.load();
+  CHECK(engine.retry(id) == 1);
+  CHECK(read_file(f.ram, "/SFTP/host/slow") == big && time.slept.load() == before);
+}
+
+// Permissions, and a piece of the caller's work.
+struct ModeFs final : filesystem::IFileSystem {
+  explicit ModeFs(filesystem::IFileSystem& inner) : inner_(inner) {}
+  std::vector<std::pair<std::string, uint16_t>> set;
+  std::string refuse;
+  filesystem::FileSystemInfo info() const override { return inner_.info(); }
+  Status open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) override { return inner_.open_file(path, mode, file); }
+  Status open_directory(StringView path, UniquePointer<filesystem::IDirectory>* directory) override { return inner_.open_directory(path, directory); }
+  Status stat(StringView path, DirectoryEntry* entry) override { return inner_.stat(path, entry); }
+  Status create_directory(StringView path) override { return inner_.create_directory(path); }
+  Status remove(StringView path) override { return inner_.remove(path); }
+  Status rename(StringView from, StringView to) override { return inner_.rename(from, to); }
+  Status flush() override { return inner_.flush(); }
+  Status set_metadata(StringView path, const filesystem::MetadataChange& change) override {
+    if (!change.set_unix_mode) return Status::Unsupported;
+    const std::string name(path.data(), path.size());
+    if (name == refuse) return Status::AccessDenied;
+    set.emplace_back(name, change.unix_mode);
+    return Status::Ok;
+  }
+  filesystem::IFileSystem& inner_;
+};
+
+static void test_modes_and_calls() {
+  Fixture f;
+  CHECK(f.ram.create_directory("/SFTP/host/site") == Status::Ok && f.ram.create_directory("/SFTP/host/site/css") == Status::Ok);
+  CHECK(write_file(f.ram, "/SFTP/host/site/index.html", "x") && write_file(f.ram, "/SFTP/host/site/css/a.css", "y"));
+  ModeFs fs(f.ram);
+  Engine engine(f.a);
+  engine.set_file_system(&fs);
+  auto take = [&](Status expected) {
+    UniquePointer<Engine::Result> r = engine.take_result();
+    CHECK(r && r->kind == Engine::CommandKind::SetMode && r->status == expected);
+  };
+  CHECK(engine.set_mode(1, "/SFTP/host/site/index.html", 0170644, Engine::ModeScope::OnlyThis) != 0);   // (only the low twelve bits count)
+  take(Status::Ok);
+  CHECK(fs.set.size() == 1 && fs.set[0].first == "/SFTP/host/site/index.html" && fs.set[0].second == 0644);
+  fs.set.clear();
+  CHECK(engine.set_mode(1, "/SFTP/host/site", 0755, Engine::ModeScope::Everything) != 0);
+  take(Status::Ok);
+  CHECK(fs.set.size() == 4);
+  fs.set.clear();
+  CHECK(engine.set_mode(1, "/SFTP/host/site", 0750, Engine::ModeScope::FoldersOnly) != 0);
+  take(Status::Ok);
+  CHECK(fs.set.size() == 2 && fs.set[0].first == "/SFTP/host/site" && fs.set[1].first == "/SFTP/host/site/css");
+  fs.set.clear();
+  CHECK(engine.set_mode(1, "/SFTP/host/site", 0640, Engine::ModeScope::FilesOnly) != 0);
+  take(Status::Ok);
+  CHECK(fs.set.size() == 3 && fs.set[0].first == "/SFTP/host/site");   // (the one that was named, and the two files)
+  for (const auto& entry : fs.set) CHECK(entry.second == 0640);
+  fs.set.clear();
+  fs.refuse = "/SFTP/host/site/css/a.css";
+  CHECK(engine.set_mode(1, "/SFTP/host/site", 0600, Engine::ModeScope::Everything) != 0);
+  take(Status::AccessDenied);
+  CHECK(engine.set_mode(1, "/SFTP/host/gone", 0600, Engine::ModeScope::Everything) != 0);
+  take(Status::NotFound);
+  CHECK(engine.set_mode(1, "", 0600, Engine::ModeScope::OnlyThis) == 0);
+
+  struct Home { int calls = 0; };
+  Home home;
+  CHECK(engine.call(7, "/SFTP/host", nullptr, &home) == 0);
+  CHECK(engine.call(7, "/SFTP/host", [](void* c, StringView path, String* other) {
+    ++static_cast<Home*>(c)->calls;
+    return path.equals("/SFTP/host") && other->assign("/home/ann") ? Status::Ok : Status::OutOfMemory;
+  }, &home) != 0);
+  UniquePointer<Engine::Result> r = engine.take_result();
+  CHECK(r && r->kind == Engine::CommandKind::Call && r->tag == 7 && r->status == Status::Ok && r->path.view().equals("/SFTP/host") && r->other.view().equals("/home/ann") && home.calls == 1);
+}
+
 int main() {
   test_names();
   test_copies();
@@ -724,6 +977,9 @@ int main() {
   test_commands();
   test_out_of_memory();
   test_threads();
+  test_parallel();
+  test_speed_limit();
+  test_modes_and_calls();
   if (g_failed) {
     printf("TransferEngineTest: %d FAILED\n", g_failed);
     return 1;

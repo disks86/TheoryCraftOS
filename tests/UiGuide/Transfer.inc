@@ -26,28 +26,75 @@ namespace {
 // The settings a server would be reached with, as the window gave them.
 class TransferTestAccess final : public desktop::ITransferAccess {
  public:
-  explicit TransferTestAccess(allocators::IAllocator& a) : trust_(a), user(a), password(a) {}
-  void sign_in(const desktop::Site& site, StringView u, StringView p, bool login) override {
+  explicit TransferTestAccess(allocators::IAllocator& a) : trust_(a), user(a), password(a), home(a), proxy_password(a) {}
+  // A key file that starts with "ENC" is encrypted, and "open" opens it.
+  filesystem::Status sign_in(const desktop::Site& site, const desktop::TransferLogin& login) override {
+    has_key = false;
+    if (login.key_file.size() != 0) {
+      const bool encrypted = login.key_file.size() >= 3 && login.key_file[0] == 'E' && login.key_file[1] == 'N' && login.key_file[2] == 'C';
+      if (encrypted && login.passphrase.empty()) return filesystem::Status::LoginRequired;
+      if (encrypted && !login.passphrase.equals("open")) return filesystem::Status::LoginFailed;
+      has_key = true;
+    }
     ++sign_ins;
     protocol = site.protocol;
-    has_login = login;
-    user.assign(login ? u : StringView());
-    password.assign(login ? p : StringView());
+    logon = site.logon;
+    active = site.active_mode;
+    proxy = site.proxy;
+    has_login = login.has_login;
+    connections = login.connections;
+    prompter = login.prompter;
+    answered = false;
+    user.assign(login.has_login ? login.user : StringView());
+    password.assign(login.has_login ? login.password : StringView());
+    proxy_password.assign(login.proxy_password);
+    return filesystem::Status::Ok;
   }
   void sign_out(const desktop::Site&) override {
     ++sign_outs;
     has_login = false;
+    has_key = false;
+    prompter = nullptr;
   }
   bool trust_key(const desktop::Site& site, String* key) override {
     return site.protocol != desktop::SiteProtocol::FtpPlain && key->assign("test:") && key->append(site.host.view());
   }
   network::HostTrust* trust() override { return &trust_; }
+  filesystem::Status home_folder(const desktop::Site&, String* out) override {
+    ++home_calls;
+    if (home.empty()) return filesystem::Status::Unsupported;
+    return out->assign(home.view()) ? filesystem::Status::Ok : filesystem::Status::OutOfMemory;
+  }
 
   network::HostTrust trust_;
-  String user, password;
+  String user, password, home, proxy_password;
   desktop::SiteProtocol protocol = desktop::SiteProtocol::Sftp;
-  bool has_login = false;
-  int sign_ins = 0, sign_outs = 0;
+  desktop::SiteLogon logon = desktop::SiteLogon::AskPassword;
+  desktop::SiteProxy proxy = desktop::SiteProxy::None;
+  desktop::ITransferPrompter* prompter = nullptr;
+  bool has_login = false, has_key = false, active = false, answered = false;
+  uint32_t connections = 0;
+  int sign_ins = 0, sign_outs = 0, home_calls = 0;
+};
+
+struct TransferTestRandom final : crypto::IRandom {
+  uint64_t next = 1;
+  bool fill(ByteView out) override {
+    for (uint8_t& b : out) b = static_cast<uint8_t>((next++ * 2654435761u) >> 13);
+    return true;
+  }
+};
+
+struct TransferTestOpener {
+  std::string path;
+  int calls = 0;
+  bool works = true;
+  static bool open(void* self, StringView p) {
+    auto* o = static_cast<TransferTestOpener*>(self);
+    o->path.assign(p.data(), p.size());
+    ++o->calls;
+    return o->works;
+  }
 };
 
 // A file system whose /SFTP and /FTPS folders are only let through for a server whose identity is trusted and whose login is "ann" / "secret"
@@ -86,7 +133,18 @@ class TransferGateFs final : public filesystem::IFileSystem {
     return s == filesystem::Status::Ok ? inner_.rename(from, to) : s;
   }
   filesystem::Status flush() override { return inner_.flush(); }
-  filesystem::Status set_metadata(StringView path, const filesystem::MetadataChange& change) override { return inner_.set_metadata(path, change); }
+  filesystem::Status set_metadata(StringView path, const filesystem::MetadataChange& change) override {
+    if (change.set_unix_mode) {   // (the server's chmod)
+      mode_path.assign(path.data(), path.size());
+      mode = change.unix_mode;
+      ++mode_calls;
+      return filesystem::Status::Ok;
+    }
+    return inner_.set_metadata(path, change);
+  }
+  std::string mode_path;
+  uint16_t mode = 0;
+  int mode_calls = 0;
 
  private:
   filesystem::Status gate(StringView path) {
@@ -101,11 +159,32 @@ class TransferGateFs final : public filesystem::IFileSystem {
       if (r != network::HostTrust::Result::Match && r != network::HostTrust::Result::New) return filesystem::Status::UntrustedHost;
     }
     if (!access_.has_login) return filesystem::Status::LoginRequired;
+    if (access_.logon == desktop::SiteLogon::KeyFile) return access_.has_key && access_.user.view().equals("ann") ? filesystem::Status::Ok : filesystem::Status::LoginFailed;
+    if (access_.logon == desktop::SiteLogon::Interactive) {
+      // The server asks for a code, once for each connection.
+      if (access_.answered) return filesystem::Status::Ok;
+      if (!access_.prompter) return filesystem::Status::LoginRequired;
+      TestAllocator& a = prompt_allocator_;
+      List<desktop::TransferPrompt> prompts(a);
+      List<String> answers(a);
+      desktop::TransferPrompt prompt(a);
+      prompt.text.assign("Code: ");
+      prompts.push_back(util::move(prompt));
+      ++asked;
+      if (!access_.prompter->answer("One-time code", "Type the code from your device.", prompts, &answers)) return filesystem::Status::LoginRequired;
+      if (answers.count() != 1 || !answers[0].view().equals("123456")) return filesystem::Status::LoginFailed;
+      access_.answered = true;
+      return filesystem::Status::Ok;
+    }
     if (ftp && access_.user.view().equals("anonymous")) return filesystem::Status::Ok;
     return access_.user.view().equals("ann") && access_.password.view().equals("secret") ? filesystem::Status::Ok : filesystem::Status::LoginFailed;
   }
   filesystem::IFileSystem& inner_;
   TransferTestAccess& access_;
+  TestAllocator prompt_allocator_;
+
+ public:
+  int asked = 0;
 };
 
 void transfer_make_file(filesystem::RamFileSystem& fs, const char* path, const char* text) {
@@ -258,6 +337,14 @@ static void ui_guide_transfer() {
       press(w, key::kEnter);
       CHECK(!identity.showing() && c.session() == TransferClient::Session::Disconnected && remote.item_count() == 0 && sites.known_host_count() == 0);
       CHECK(transfer_log_has(a, c, "was not accepted"));
+      {
+        // Nobody answered: the server is not left marked as one to ask about (other programs reach it as before).
+        uint8_t waiting[network::HostTrust::kFingerprintSize];
+        bool changed = false;
+        CHECK(!access.trust_.pending("test:files.example.org", waiting, &changed));
+        CHECK(access.trust_.check("test:files.example.org", fs.identity) == network::HostTrust::Result::New);
+        access.trust_.forget("test:files.example.org");
+      }
       // Again, and trusted this time: the identity is kept (also for the next start), and the server asks who it is.
       CHECK(c.reconnect() && identity.showing());
       press(w, key::kEscape);
@@ -509,6 +596,359 @@ static void ui_guide_transfer() {
       manager.connect_button().click();
       CHECK(!manager.showing() && manager.connect_requested() && sites.count() == 1 && sites.find("Public") == 0);
       CHECK(login.showing() && login.user_box().text().equals("ann"));
+      login.password_box().set_text("secret");
+      login.ok_button().click();
+      CHECK(c.session() == TransferClient::Session::Connected && c.folder(TransferClient::kRemote).equals("/home/docs"));
+
+      // --- The commands that came later are in the menus, with an ellipsis where a dialog follows.
+      CHECK(bar.find_item("File", "Master Password...") && bar.find_item("Edit", "Settings...") && bar.find_item("File", "File Permissions...") && bar.find_item("File", "View or Edit") &&
+            bar.find_item("View", "Synchronized Browsing") && bar.find_item("View", "Compare Folders"));
+      CHECK(TransferClient::format_mode(0755, &cell) && cell.view().equals("rwxr-xr-x") && TransferClient::format_mode(0640, &cell) && cell.view().equals("rw-r-----"));
+      CHECK(TransferClient::format_mode(04755, &cell) && cell.view().equals("rwsr-xr-x") && TransferClient::format_mode(01777, &cell) && cell.view().equals("rwxrwxrwt"));
+      CHECK(TransferClient::format_mode(02644, &cell) && cell.view().equals("rw-r-Sr--"));
+
+      // Settings: how many files at once and how fast. What cannot be used is refused where it was typed; what is taken is kept for the next start.
+      desktop::FormDialog& form = c.form();
+      CHECK(choose(w, bar, "Edit", "Settings...") && form.showing() && form.row_count() == 3 && form.box(0).text().equals("2") && form.box(1).text().equals("0"));
+      CHECK(w.focus() == &form.box(0) && form.ok_button().is_default() && !form.extra_button().visible());
+      form.box(0).set_text("0");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("1 to 10") && w.focus() == &form.box(0));
+      form.box(0).set_text("3");
+      form.box(1).set_text("lots");
+      press(w, key::kEnter);
+      CHECK(form.showing() && form.message_label().text().contains("download limit") && w.focus() == &form.box(1) && c.engine().max_transfers() != 3);
+      form.box(1).set_text("100");
+      press(w, key::kEnter);
+      CHECK(!form.showing() && c.engine().max_transfers() == 3 && c.engine().speed_limit(desktop::TransferEngine::Direction::Download) == 102400 &&
+            c.engine().speed_limit(desktop::TransferEngine::Direction::Upload) == 0);
+      CHECK(sites.setting(desktop::TransferSites::kSettingMaxTransfers, 0) == 3 && sites.setting(desktop::TransferSites::kSettingDownloadLimit, 0) == 102400);
+      CHECK(choose(w, bar, "Edit", "Settings...") && form.box(0).text().equals("3") && form.box(1).text().equals("100"));
+      form.box(1).set_text("0");
+      form.box(0).set_text("9");
+      press(w, key::kEscape);   // (Cancel changes nothing)
+      CHECK(!form.showing() && c.engine().max_transfers() == 3 && c.engine().speed_limit(desktop::TransferEngine::Direction::Download) == 102400);
+      CHECK(choose(w, bar, "Edit", "Settings..."));
+      form.box(1).set_text("0");
+      form.ok_button().click();
+      CHECK(!form.showing() && c.engine().speed_limit(desktop::TransferEngine::Direction::Download) == 0);
+
+      // File permissions: the boxes and the number say the same thing; a number that is none is refused; the server is told on OK.
+      CHECK(c.navigate(TransferClient::kRemote, "/home"));
+      w.set_focus(&remote);
+      remote.select_item(-1);
+      bar.open_menu(0);
+      w.close_popup();
+      CHECK(!bar.find_item("File", "File Permissions...")->enabled() && !bar.find_item("File", "View or Edit")->enabled() && !c.ask_permissions());
+      remote.select_item(transfer_row(a, remote, "readme.txt"));
+      bar.open_menu(0);
+      w.close_popup();
+      CHECK(bar.find_item("File", "File Permissions...")->enabled() && bar.find_item("File", "View or Edit")->enabled());
+      desktop::PermissionsDialog& perms = c.permissions_dialog();
+      CHECK(choose(w, bar, "File", "File Permissions...") && perms.showing() && perms.heading_label().text().contains("readme.txt"));
+      CHECK(perms.number_box().text().equals("644") && perms.bit_box(0).checked() && perms.bit_box(1).checked() && !perms.bit_box(2).checked() && perms.bit_box(3).checked() &&
+            !perms.bit_box(4).checked() && perms.message_label().text().contains("did not say") && !perms.scope_box().enabled() && perms.ok_button().is_default());
+      perms.bit_box(2).set_checked(true);
+      CHECK(perms.number_box().text().equals("744") && perms.mode() == 0744);
+      perms.number_box().set_text("600");
+      CHECK(!perms.bit_box(2).checked() && !perms.bit_box(3).checked() && perms.bit_box(1).checked());
+      perms.number_box().set_text("9");
+      perms.ok_button().click();
+      CHECK(perms.showing() && perms.message_label().text().contains("0 to 7") && w.focus() == &perms.number_box() && fs.mode_calls == 0);
+      perms.number_box().set_text("640");
+      press(w, key::kEnter);
+      CHECK(!perms.showing() && fs.mode_calls == 1 && fs.mode == 0640 && fs.mode_path == "/SFTP/files.example.org/home/readme.txt");
+      CHECK(transfer_log_has(a, c, "The permissions of \"readme.txt\" were changed.") && w.focus() == &remote);
+      // A folder: what is inside can get them too. Cancel leaves the server alone.
+      remote.select_item(transfer_row(a, remote, "photos"));
+      CHECK(c.ask_permissions() && perms.scope_box().enabled() && perms.scope() == desktop::TransferEngine::ModeScope::OnlyThis);
+      perms.scope_box().set_selected_index(1);
+      CHECK(perms.scope() == desktop::TransferEngine::ModeScope::Everything);
+      press(w, key::kEscape);
+      CHECK(!perms.showing() && fs.mode_calls == 1);
+      CHECK(c.ask_permissions());
+      perms.scope_box().set_selected_index(2);   // the folder and the files inside
+      perms.number_box().set_text("600");
+      perms.ok_button().click();
+      CHECK(fs.mode_calls == 3 && fs.mode == 0600);   // (photos, and one.png in it)
+
+      // Compare Folders: each side says what the other has differently, in words (not by colour alone).
+      CHECK(c.navigate(TransferClient::kLocal, "/Desktop"));
+      transfer_make_file(ram, "/Desktop/only-here.txt", "x");
+      transfer_make_file(ram, "/Desktop/b.txt", "bbbbbb");
+      c.refresh(TransferClient::kLocal);
+      CHECK(!c.comparing() && choose(w, bar, "View", "Compare Folders") && c.comparing() && bar.find_item("View", "Compare Folders")->checked());
+      CHECK(local.item_text(static_cast<uint32_t>(transfer_row(a, local, "only-here.txt")), TransferClient::kCompareColumnLocal, &cell) && cell.view().equals("Only here"));
+      CHECK(remote.item_text(static_cast<uint32_t>(transfer_row(a, remote, "docs")), TransferClient::kCompareColumnRemote, &cell) && cell.view().equals("Only here"));
+      CHECK(local.item_text(static_cast<uint32_t>(transfer_row(a, local, "photos")), TransferClient::kCompareColumnLocal, &cell) && cell.view().empty());
+      CHECK(local.item_text(static_cast<uint32_t>(transfer_row(a, local, "b.txt")), TransferClient::kCompareColumnLocal, &cell) && !cell.view().empty() && !cell.view().equals("Only here"));
+      CHECK(remote.item_text(static_cast<uint32_t>(transfer_row(a, remote, "b.txt")), TransferClient::kCompareColumnRemote, &cell) && !cell.view().empty());
+      CHECK(local.item_text(0, TransferClient::kCompareColumnLocal, &cell) && cell.view().empty());   // ("..")
+      // It follows what happens: once the file is on the server too, neither side has anything to say about it.
+      local.select_item(transfer_row(a, local, "only-here.txt"));
+      CHECK(c.upload() == 1);
+      CHECK(local.item_text(static_cast<uint32_t>(transfer_row(a, local, "only-here.txt")), TransferClient::kCompareColumnLocal, &cell) && cell.view().empty());
+      CHECK(remote.item_text(static_cast<uint32_t>(transfer_row(a, remote, "only-here.txt")), TransferClient::kCompareColumnRemote, &cell) && cell.view().empty());
+      c.toggle_compare();
+      CHECK(!c.comparing() && remote.item_text(static_cast<uint32_t>(transfer_row(a, remote, "docs")), TransferClient::kCompareColumnRemote, &cell) && cell.view().empty());
+
+      // Synchronized Browsing: a step on one side is taken on the other; where the other side cannot follow, it is turned off and said.
+      CHECK(choose(w, bar, "View", "Synchronized Browsing") && c.synchronized() && bar.find_item("View", "Synchronized Browsing")->checked());
+      w.set_focus(&local);
+      local.select_item(transfer_row(a, local, "photos"));
+      press(w, key::kEnter);
+      CHECK(c.folder(TransferClient::kLocal).equals("/Desktop/photos") && c.folder(TransferClient::kRemote).equals("/home/photos"));
+      w.set_focus(&remote);
+      press(w, key::kBackspace);
+      CHECK(c.folder(TransferClient::kLocal).equals("/Desktop") && c.folder(TransferClient::kRemote).equals("/home") && c.synchronized());
+      CHECK(ram.create_directory("/Desktop/solo") == filesystem::Status::Ok);
+      c.refresh(TransferClient::kLocal);
+      w.set_focus(&local);
+      local.select_item(transfer_row(a, local, "solo"));
+      press(w, key::kEnter);
+      CHECK(c.folder(TransferClient::kLocal).equals("/Desktop/solo") && c.folder(TransferClient::kRemote).equals("/home") && !c.synchronized() && notices.showing());
+      press(w, key::kEnter);
+      CHECK(!notices.showing() && !bar.find_item("View", "Synchronized Browsing")->checked() && transfer_log_has(a, c, "Synchronized browsing was turned off"));
+      CHECK(c.navigate(TransferClient::kLocal, "/Desktop"));
+
+      // Properties is the last command of each side's menu, and Alt+Enter: this computer's files get the property sheet, the server's a notice of
+      // what the list knows.
+      {
+        Menu& menu = c.pane_menu(TransferClient::kRemote).menu();
+        CHECK(menu.item(menu.item_count() - 1)->text.view().equals("Properties") && bar.find_item("File", "Properties"));
+        w.set_focus(&remote);
+        remote.select_item(transfer_row(a, remote, "readme.txt"));
+        press(w, key::kEnter, modifier::kLeftAlt);
+        CHECK(notices.showing() && c.properties_path().equals("/SFTP/files.example.org/home/readme.txt"));
+        press(w, key::kEnter);
+        CHECK(!notices.showing());
+        static int shown = 0;
+        shown = 0;
+        c.on_properties({[](void*, Control&) { ++shown; }, nullptr});
+        w.set_focus(&local);
+        local.select_item(transfer_row(a, local, "a.txt"));
+        CHECK(c.show_properties() && shown == 1 && !notices.showing() && c.properties_path().equals("/Desktop/a.txt"));
+        local.select_item(0);
+        CHECK(!c.show_properties() && shown == 1);   // ("..")
+        c.on_properties({});
+      }
+
+      // View or Edit: the server's file is fetched and opened; when it is saved, File Transfer offers to put it back.
+      TransferTestOpener opener;
+      c.set_opener(&TransferTestOpener::open, &opener);
+      w.set_focus(&remote);
+      remote.select_item(transfer_row(a, remote, "readme.txt"));
+      CHECK(c.edit_selected() && c.edit_count() == 1 && opener.calls == 1 && opener.path == "/AppStore/FileTransfer/Edit/1/readme.txt");
+      CHECK(transfer_size(ram, "/AppStore/FileTransfer/Edit/1/readme.txt") == 7 && !c.question().showing());
+      c.tick(10000000);
+      CHECK(!c.question().showing());   // (not changed)
+      CHECK(c.edit_selected() && c.edit_count() == 1 && opener.calls == 2);   // (again: the copy that is here is shown)
+      transfer_make_file(ram, "/AppStore/FileTransfer/Edit/1/readme.txt", "read me, edited");
+      c.tick(20000000);
+      CHECK(c.question().showing() && c.question().accept_button().text().equals("Upload") && transfer_size(ram, "/SFTP/files.example.org/home/readme.txt") == 7);
+      CHECK(c.question().default_choice() == MessageDialog::Choice::Decline);   // (it replaces the server's file)
+      press(w, key::kEnter);
+      CHECK(!c.question().showing() && transfer_size(ram, "/SFTP/files.example.org/home/readme.txt") == 7);
+      c.tick(30000000);
+      CHECK(!c.question().showing());   // (asked once for each save)
+      transfer_make_file(ram, "/AppStore/FileTransfer/Edit/1/readme.txt", "read me, edited twice");
+      c.tick(40000000);
+      CHECK(c.question().showing());
+      c.question().accept_button().click();
+      CHECK(transfer_size(ram, "/SFTP/files.example.org/home/readme.txt") == 21 && !exists.showing());
+      // A folder is not a thing to edit. Disconnecting removes the copies.
+      remote.select_item(transfer_row(a, remote, "docs"));
+      CHECK(!c.edit_selected());
+      c.disconnect();
+      CHECK(c.edit_count() == 0 && !transfer_exists(ram, "/AppStore/FileTransfer/Edit/1/readme.txt") && !transfer_exists(ram, "/AppStore/FileTransfer/Edit/1"));
+      c.set_opener(nullptr, nullptr);
+
+      // A site without a folder starts where the server puts the user.
+      {
+        desktop::Site site(a);
+        site.host.assign("files.example.org");
+        site.user.assign("ann");
+        access.home.assign("/home/docs");
+        const int calls = access.home_calls;
+        CHECK(c.connect(site, "secret") && c.session() == TransferClient::Session::Connected && access.home_calls == calls + 1);
+        CHECK(c.folder(TransferClient::kRemote).equals("/home/docs") && access.connections == 4);   // (three files at once, and one connection to look around with)
+        access.home.clear();
+        c.disconnect();
+      }
+
+      // --- Saved passwords live under a master password, which is chosen when the first one is saved.
+      TransferTestRandom random;
+      sites.set_random(&random);
+      sites.set_vault_rounds(8);
+      c.show_site_manager();
+      manager.select_site(0);
+      CHECK(manager.name_box().text().equals("Work files") && !manager.password_box().enabled() && !manager.key_box().enabled() && !manager.browse_button().enabled());
+      CHECK(manager.note_label().text().contains("not saved") && !manager.proxy_host_box().enabled() && !manager.active_box().enabled());
+      manager.logon_box().set_selected_index(static_cast<int32_t>(desktop::SiteLogon::SavedPassword));
+      CHECK(manager.password_box().enabled() && manager.note_label().text().contains("master password"));
+      manager.ok_button().click();
+      CHECK(manager.showing() && manager.message().contains("password") && !form.showing());   // (none typed, none kept)
+      manager.password_box().set_text("secret");
+      manager.ok_button().click();
+      CHECK(manager.showing() && form.showing() && form.row_count() == 2 && form.heading_label().text().contains("Choose a master password") && !sites.has_master());
+      form.box(0).set_text("short");
+      form.box(1).set_text("short");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("at least 8"));
+      form.box(0).set_text("correct horse");
+      form.box(1).set_text("correct house");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("not the same") && w.focus() == &form.box(1) && !sites.has_master());
+      form.box(1).set_text("correct horse");
+      form.ok_button().click();
+      const uint32_t work = sites.find("Work files");
+      CHECK(!form.showing() && !manager.showing() && sites.has_master() && sites.unlocked() && sites.has_secret(work, desktop::SecretKind::Password));
+      CHECK(form.box(0).text().empty() && manager.password_box().text().empty());   // (nothing typed stays behind)
+      // The next start: the vault is closed, and connecting asks for the master password - not for the site's.
+      sites.lock();
+      {
+        desktop::Site site(a);
+        CHECK(sites.get(work, &site) && site.logon == desktop::SiteLogon::SavedPassword && c.connect(site, StringView()));
+        CHECK(form.showing() && form.row_count() == 1 && form.heading_label().text().contains("locked") && c.session() == TransferClient::Session::Connecting);
+        form.box(0).set_text("wrong horse");
+        form.ok_button().click();
+        CHECK(form.showing() && form.message_label().text().contains("not the master password") && !sites.unlocked());
+        form.box(0).set_text("correct horse");
+        form.ok_button().click();
+        CHECK(!form.showing() && !login.showing() && c.session() == TransferClient::Session::Connected && access.password.view().equals("secret"));
+        c.disconnect();
+        // Without the master password the site still connects: its own password is asked for, as if none were kept.
+        sites.lock();
+        CHECK(c.connect(site, StringView()) && form.showing());
+        press(w, key::kEscape);
+        CHECK(!form.showing() && login.showing() && transfer_log_has(a, c, "master password was not given"));
+        press(w, key::kEscape);
+        CHECK(c.session() == TransferClient::Session::Disconnected);
+      }
+      // The site manager says that a password is kept, without showing it; choosing to be asked again forgets it.
+      CHECK(sites.unlock("correct horse"));
+      c.show_site_manager();
+      manager.select_site(0);
+      CHECK(manager.password_box().text().empty() && manager.note_label().text().contains("is saved"));
+      // A proxy, with its own password; active mode is FTP's and not for a proxy.
+      manager.proxy_box().set_selected_index(static_cast<int32_t>(desktop::SiteProxy::Socks5));
+      CHECK(manager.proxy_host_box().enabled() && manager.proxy_password_box().enabled());
+      manager.ok_button().click();
+      CHECK(manager.showing() && manager.message().contains("proxy"));
+      manager.proxy_host_box().set_text("proxy.example.org");
+      manager.proxy_user_box().set_text("pat");
+      manager.proxy_password_box().set_text("through");
+      manager.connections_box().set_text("11");
+      manager.ok_button().click();
+      CHECK(manager.showing() && manager.message().contains("1 to 10"));
+      manager.connections_box().set_text("2");
+      manager.ok_button().click();
+      CHECK(!manager.showing() && sites.has_secret(work, desktop::SecretKind::ProxyPassword));
+      {
+        desktop::Site site(a);
+        CHECK(sites.get(work, &site) && site.proxy == desktop::SiteProxy::Socks5 && site.proxy_host.view().equals("proxy.example.org") && site.connections == 2);
+        CHECK(c.connect(site, StringView()) && c.session() == TransferClient::Session::Connected && access.proxy == desktop::SiteProxy::Socks5);
+        CHECK(access.proxy_password.view().equals("through") && access.connections == 2 && c.engine().max_transfers() == 1);
+        c.disconnect();
+        CHECK(c.engine().max_transfers() == 1);
+      }
+      c.show_site_manager();
+      manager.select_site(0);
+      manager.proxy_box().set_selected_index(0);
+      manager.connections_box().set_text("");
+      manager.logon_box().set_selected_index(static_cast<int32_t>(desktop::SiteLogon::AskPassword));
+      manager.ok_button().click();
+      CHECK(!manager.showing() && !sites.has_secret(work, desktop::SecretKind::Password) && !sites.has_secret(work, desktop::SecretKind::ProxyPassword));
+      // Changing the master password; and the way out for somebody who forgot it, which is not the default of its question.
+      CHECK(sites.store_secret(work, desktop::SecretKind::Password, "kept"));
+      CHECK(choose(w, bar, "File", "Master Password...") && form.showing() && form.row_count() == 3 && form.extra_button().visible());
+      form.box(0).set_text("not it");
+      form.box(1).set_text("another horse");
+      form.box(2).set_text("another horse");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("not the master password"));
+      form.box(0).set_text("correct horse");
+      form.ok_button().click();
+      CHECK(!form.showing() && sites.unlock("another horse") && !sites.unlock("correct horse") && sites.secret(work, desktop::SecretKind::Password, &cell) && cell.view().equals("kept"));
+      CHECK(choose(w, bar, "File", "Master Password..."));
+      form.extra_button().click();
+      CHECK(c.question().showing() && c.question().default_choice() == MessageDialog::Choice::Decline && c.question().accept_button().text().equals("Forget"));
+      press(w, key::kEnter);
+      CHECK(!c.question().showing() && form.showing() && sites.has_master());
+      form.extra_button().click();
+      c.question().accept_button().click();
+      CHECK(!form.showing() && !sites.has_master() && !sites.has_secret(work, desktop::SecretKind::Password));
+      CHECK(choose(w, bar, "File", "Master Password...") && form.row_count() == 2 && !form.extra_button().visible());
+      press(w, key::kEscape);
+
+      // --- A key file signs in without a password. One that is encrypted asks for its passphrase, and says when that was wrong.
+      transfer_make_file(ram, "/Desktop/id_plain", "KEY plain");
+      transfer_make_file(ram, "/Desktop/id_locked", "ENC locked");
+      c.show_site_manager();
+      manager.select_site(0);
+      manager.logon_box().set_selected_index(static_cast<int32_t>(desktop::SiteLogon::KeyFile));
+      CHECK(manager.key_box().enabled() && manager.browse_button().enabled() && !manager.password_box().enabled());
+      manager.ok_button().click();
+      CHECK(manager.showing() && manager.message().contains("private key"));
+      manager.browse_button().click();
+      CHECK(manager.key_dialog().showing());
+      press(w, key::kEscape);
+      CHECK(!manager.key_dialog().showing() && manager.showing() && manager.key_box().text().empty());
+      manager.key_box().set_text("/Desktop/id_plain");
+      manager.protocol_box().set_selected_index(static_cast<int32_t>(desktop::SiteProtocol::FtpExplicitTls));
+      manager.ok_button().click();
+      CHECK(manager.showing() && manager.message().contains("SFTP only"));
+      manager.protocol_box().set_selected_index(static_cast<int32_t>(desktop::SiteProtocol::Sftp));
+      manager.connect_button().click();
+      CHECK(!manager.showing() && !form.showing() && !login.showing() && c.session() == TransferClient::Session::Connected && access.has_key && access.password.view().empty());
+      c.disconnect();
+      {
+        desktop::Site site(a);
+        CHECK(sites.get(work, &site) && site.logon == desktop::SiteLogon::KeyFile && site.key_file.view().equals("/Desktop/id_plain"));
+        site.key_file.assign("/Desktop/id_locked");
+        CHECK(c.connect(site, StringView()) && form.showing() && form.heading_label().text().contains("id_locked") && c.session() == TransferClient::Session::Connecting);
+        form.ok_button().click();
+        CHECK(form.showing() && form.message_label().text().contains("passphrase"));   // (nothing typed)
+        form.box(0).set_text("shut");
+        form.ok_button().click();
+        CHECK(form.showing() && form.note_label().text().contains("did not open") && form.box(0).text().empty() && c.session() == TransferClient::Session::Connecting);
+        form.box(0).set_text("open");
+        press(w, key::kEnter);
+        CHECK(!form.showing() && c.session() == TransferClient::Session::Connected && access.has_key);
+        c.disconnect();
+        CHECK(c.connect(site, StringView()) && form.showing());
+        press(w, key::kEscape);
+        CHECK(!form.showing() && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "the key was not opened"));
+        // A key file that is not there is said, with its name.
+        site.key_file.assign("/Desktop/id_missing");
+        CHECK(c.connect(site, StringView()) && notices.showing() && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "id_missing"));
+        press(w, key::kEnter);
+
+        // --- A server that asks its own questions: they are shown as it worded them, and the answers go back to it.
+        site.logon = desktop::SiteLogon::Interactive;
+        site.key_file.clear();
+        const int asked = fs.asked;
+        CHECK(c.connect(site, StringView()) && form.showing() && form.row_count() == 1 && form.heading_label().text().equals("One-time code"));
+        CHECK(form.label(0).text().equals("Code:") && form.note_label().text().contains("from your device") && !login.showing() && fs.asked == asked + 1);
+        form.box(0).set_text("123456");
+        form.ok_button().click();
+        CHECK(!form.showing() && c.session() == TransferClient::Session::Connected && fs.asked == asked + 2 && form.box(0).text().empty());
+        c.disconnect();
+        CHECK(c.connect(site, StringView()) && form.showing());
+        form.box(0).set_text("000000");
+        form.ok_button().click();
+        CHECK(!form.showing() && notices.showing() && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "did not accept the answers"));
+        press(w, key::kEnter);
+        CHECK(c.connect(site, StringView()) && form.showing());
+        press(w, key::kEscape);
+        CHECK(!form.showing() && !notices.showing() && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "questions were not answered"));
+      }
+      // Back to a password that is asked for, as the checks below expect.
+      c.show_site_manager();
+      manager.select_site(0);
+      manager.logon_box().set_selected_index(static_cast<int32_t>(desktop::SiteLogon::AskPassword));
+      manager.connect_button().click();
+      CHECK(login.showing());
       login.password_box().set_text("secret");
       login.ok_button().click();
       CHECK(c.session() == TransferClient::Session::Connected && c.folder(TransferClient::kRemote).equals("/home/docs"));

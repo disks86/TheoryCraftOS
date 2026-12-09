@@ -121,7 +121,9 @@
 #include "Network/Ftp/FtpFileSystem.hpp"
 #include "Network/NetworkVolume.hpp"
 #include "Network/Nfs/NfsVolume.hpp"
+#include "Network/Proxy/ProxyConnector.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Ssh/SshKey.hpp"
 #include "Network/Smb/SmbVolume.hpp"
 #include "Crypto/Random.hpp"
 #include "Kernel/Thread.hpp"
@@ -616,32 +618,64 @@ static bool on_password_login(void* context, StringView server, StringView user,
   return true;
 }
 
-// File Transfer's way to the settings of the SFTP and FTP file systems (desktop::ITransferAccess): who signs in to a server, how an FTP
-// connection is secured, and the identities of the servers accepted so far.
-class TransferAccess final : public desktop::ITransferAccess {
+// File Transfer's way to the settings of the SFTP and FTP file systems (desktop::ITransferAccess): who signs in to a server and with what
+// (a password, a private key, answers to the server's questions), through which proxy, with how many connections, how an FTP connection is
+// secured and its data connections are made, and the identities of the servers accepted so far. It is also the SFTP file system's prompter:
+// a server's questions go to the File Transfer window that is connecting to that server.
+class TransferAccess final : public desktop::ITransferAccess, public network::ISshPrompter {
  public:
   TransferAccess(allocators::IAllocator& allocator, network::SftpFileSystem& sftp, network::FtpFileSystem& ftp, network::HostTrust& trust)
-      : allocator_(allocator), sftp_(sftp), ftp_(ftp), trust_(trust) {}
+      : allocator_(allocator), sftp_(sftp), ftp_(ftp), trust_(trust), prompters_(allocator) {
+    sftp_.set_prompter(this);
+  }
+  ~TransferAccess() { sftp_.set_prompter(nullptr); }
 
-  void sign_in(const desktop::Site& site, StringView user, StringView password, bool has_login) override {
+  filesystem::Status sign_in(const desktop::Site& site, const desktop::TransferLogin& login) override {
     String server(allocator_);
-    if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return;
+    network::ProxySettings proxy(allocator_);
+    if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return filesystem::Status::OutOfMemory;
+    if (site.proxy != desktop::SiteProxy::None) {
+      // (SiteProxy and ProxyKind name the same kinds in the same order)
+      static constexpr network::ProxyKind kKinds[desktop::kSiteProxyCount] = {network::ProxyKind::None, network::ProxyKind::Socks5, network::ProxyKind::Socks4a,
+                                                                             network::ProxyKind::HttpConnect};
+      proxy.kind = kKinds[static_cast<uint8_t>(site.proxy) % desktop::kSiteProxyCount];
+      proxy.port = site.proxy_port;
+      if (!proxy.host.assign(site.proxy_host.view()) || !proxy.user.assign(site.proxy_user.view()) || !proxy.password.assign(login.proxy_password)) [[unlikely]]
+        return filesystem::Status::OutOfMemory;
+    }
     if (site.protocol == desktop::SiteProtocol::Sftp) {
+      SharedPointer<network::SshPrivateKey> key;
+      if (login.key_file.size() != 0) {
+        const filesystem::Status status = network::SshPrivateKey::parse(login.key_file, login.passphrase, allocator_, &key);
+        if (status != filesystem::Status::Ok) return status;
+      }
       sftp_.forget(server.view());
-      if (has_login) sftp_.set_credentials(server.view(), user, password);
-      return;
+      if (!set_prompter(server.view(), login.prompter)) [[unlikely]] return filesystem::Status::OutOfMemory;
+      sftp_.set_proxy(server.view(), proxy);
+      sftp_.set_connection_limit(server.view(), login.connections);
+      if (key) sftp_.set_identity(server.view(), key);
+      if (login.has_login) sftp_.set_credentials(server.view(), login.user, login.password);
+      return filesystem::Status::Ok;
     }
     static constexpr network::FtpSecurity kSecurity[desktop::kSiteProtocolCount] = {network::FtpSecurity::Auto, network::FtpSecurity::ExplicitTls, network::FtpSecurity::ImplicitTls,
                                                                                   network::FtpSecurity::Plain};
     ftp_.forget(server.view());
     ftp_.set_security(server.view(), kSecurity[static_cast<uint8_t>(site.protocol) % desktop::kSiteProtocolCount]);
-    if (has_login) ftp_.set_credentials(server.view(), user, password);
+    ftp_.set_data_mode(server.view(), site.active_mode ? network::FtpDataMode::Active : network::FtpDataMode::Passive);
+    ftp_.set_proxy(server.view(), proxy);
+    ftp_.set_connection_limit(server.view(), login.connections);
+    if (login.has_login) ftp_.set_credentials(server.view(), login.user, login.password);
+    return filesystem::Status::Ok;
   }
   void sign_out(const desktop::Site& site) override {
     String server(allocator_);
     if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return;
-    if (site.protocol == desktop::SiteProtocol::Sftp) sftp_.forget(server.view());
-    else ftp_.forget(server.view());
+    if (site.protocol == desktop::SiteProtocol::Sftp) {
+      static_cast<void>(set_prompter(server.view(), nullptr));
+      sftp_.forget(server.view());
+    } else {
+      ftp_.forget(server.view());
+    }
   }
   bool trust_key(const desktop::Site& site, String* key) override {
     String server(allocator_);
@@ -649,12 +683,61 @@ class TransferAccess final : public desktop::ITransferAccess {
     return site.protocol == desktop::SiteProtocol::Sftp ? network::SftpFileSystem::trust_key(server.view(), key) : network::FtpFileSystem::trust_key(server.view(), key);
   }
   network::HostTrust* trust() override { return &trust_; }
+  filesystem::Status home_folder(const desktop::Site& site, String* out) override {
+    String server(allocator_);
+    if (!desktop::TransferSites::server_name(site, &server)) [[unlikely]] return filesystem::Status::OutOfMemory;
+    return site.protocol == desktop::SiteProtocol::Sftp ? sftp_.home_folder(server.view(), out) : ftp_.home_folder(server.view(), out);
+  }
+
+  // network::ISshPrompter (on the thread that connects)
+  bool answer(StringView host, StringView name, StringView instruction, const List<network::SshPrompt>& prompts, List<String>* answers) override {
+    desktop::ITransferPrompter* prompter = prompter_of(host);
+    if (!prompter) return false;
+    List<desktop::TransferPrompt> asked(allocator_);
+    for (const network::SshPrompt& prompt : prompts.view()) {
+      desktop::TransferPrompt copy(allocator_);
+      copy.echo = prompt.echo;
+      if (!copy.text.assign(prompt.text.view()) || !asked.push_back(util::move(copy))) [[unlikely]] return false;
+    }
+    return prompter->answer(name, instruction, asked, answers);
+  }
+  void banner(StringView host, StringView text) override {
+    if (desktop::ITransferPrompter* prompter = prompter_of(host)) prompter->banner(text);
+  }
 
  private:
+  struct Asker {
+    explicit Asker(allocators::IAllocator& allocator) : server(allocator) {}
+    String server;
+    desktop::ITransferPrompter* prompter = nullptr;
+  };
+  // Who answers for `server` from now on (nullptr: nobody).
+  bool set_prompter(StringView server, desktop::ITransferPrompter* prompter) {
+    kernel::ScopedMutex lock(mutex_);
+    for (uint64_t i = 0; i < prompters_.count(); ++i)
+      if (prompters_[i].server.view().equals_ignore_case(server)) {
+        if (prompter) prompters_[i].prompter = prompter;
+        else prompters_.remove_at(i);
+        return true;
+      }
+    if (!prompter) return true;
+    Asker asker(allocator_);
+    asker.prompter = prompter;
+    return asker.server.assign(server) && prompters_.push_back(util::move(asker));
+  }
+  desktop::ITransferPrompter* prompter_of(StringView server) {
+    kernel::ScopedMutex lock(mutex_);
+    for (const Asker& asker : prompters_.view())
+      if (asker.server.view().equals_ignore_case(server)) return asker.prompter;
+    return nullptr;
+  }
+
   allocators::IAllocator& allocator_;
   network::SftpFileSystem& sftp_;
   network::FtpFileSystem& ftp_;
   network::HostTrust& trust_;
+  kernel::Mutex mutex_;
+  List<Asker> prompters_;
 };
 
 struct NfsLoginContext {
@@ -2059,6 +2142,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     PasswordLoginContext<network::FtpFileSystem> ftps_login{&ftps};
     TransferAccess transfer_access(shared_allocator, sftp, ftps, host_trust);
     desktop.set_transfer_access(&transfer_access);
+    desktop.set_transfer_random(&smb_random);
     sync_wall_clock(st);
     filesystem::set_unix_clock(wall_clock_seconds, nullptr);   // before the volumes are mounted: they stamp what they create
     SystemFileSystem explorer_files(shared_allocator, storage);
