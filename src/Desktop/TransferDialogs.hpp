@@ -35,6 +35,7 @@
 #include "Gui/Controls/DropDown.hpp"
 #include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/Label.hpp"
+#include "Gui/Controls/ListView.hpp"
 #include "Gui/Controls/RadioButton.hpp"
 #include "Gui/Windows/Frame.hpp"
 #include "Gui/Windows/WindowManager.hpp"
@@ -223,6 +224,61 @@ class PermissionsDialog : public gui::Frame {
   gui::Button ok_, cancel_;
   uint16_t mode_ = 0;
   bool accepted_ = false, syncing_ = false;
+};
+
+// A key the key agent holds, as its window lists it.
+struct TransferAgentKey {
+  explicit TransferAgentKey(allocators::IAllocator& allocator) : name(allocator), type(allocator), fingerprint(allocator) {}
+  String name;          // what it was added as (the file's name, or the key's own comment)
+  String type;          // "ssh-ed25519", "ssh-rsa", ...
+  String fingerprint;   // "SHA256:..." as OpenSSH prints it: what tells one key from another
+};
+
+// The keys the system's key agent holds: private keys that were opened once and sign in to SSH servers from then on (sites whose logon
+// type is "Key agent", and Linux programs through SSH_AUTH_SOCK), until they are removed or the computer is shut down. The window only
+// shows and asks; whoever opened it adds and removes (the handlers).
+class KeyAgentDialog : public gui::Frame {
+ public:
+  static constexpr int32_t kWidth = 680, kHeight = 360;
+
+  explicit KeyAgentDialog(allocators::IAllocator& allocator);
+
+  bool show(gui::WindowManager& manager, gui::Handler closed);
+  bool showing() const { return manager() != nullptr; }
+  // Shows these keys (the one chosen stays chosen if it is still there).
+  void set_keys(const List<TransferAgentKey>& keys);
+  uint32_t key_count() const { return list_.item_count(); }
+  // The fingerprint of the key that is chosen (empty: none).
+  StringView selected_fingerprint() const { return selected_.view(); }
+  void set_message(StringView text) { message_.set_text(text); }
+  void set_clock(const uint64_t* now_us) { list_.set_clock(now_us); }
+  void on_add(gui::Handler handler) { add_.on_click(handler); }
+  void on_remove(gui::Handler handler) { remove_handler_ = handler; }
+  void on_remove_all(gui::Handler handler) { remove_all_.on_click(handler); }
+
+  gui::ListView& list() { return list_; }
+  gui::Label& heading_label() { return heading_; }
+  gui::Label& message_label() { return message_; }
+  gui::Button& add_button() { return add_; }
+  gui::Button& remove_button() { return remove_; }
+  gui::Button& remove_all_button() { return remove_all_; }
+  gui::Button& close_button() { return close_; }
+
+  bool on_key(const gui::KeyArgs& args) override;
+  void layout() override;
+
+ private:
+  static void on_close(void* self, gui::Control&);
+  static void on_picked(void* self, gui::Control&);
+  static void on_remove_click(void* self, gui::Control&);
+  void update();
+
+  gui::Label heading_, message_;
+  gui::ListView list_;
+  gui::Button add_, remove_, remove_all_, close_;
+  gui::Handler remove_handler_;
+  List<String> fingerprints_;   // beside the list's rows
+  String selected_;
 };
 
 }  // namespace desktop

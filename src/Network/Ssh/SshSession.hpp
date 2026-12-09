@@ -23,8 +23,9 @@
 //   MACs: hmac-sha2-256 / -512 (also the encrypt-then-MAC forms). No compression. The "strict key exchange" countermeasure is used when the
 //   server offers it, and the server's extension list (RFC 8308, "server-sig-algs") is asked for and used to pick an RSA key's signature.
 //   User keys: see SshKey.hpp (Ed25519, RSA with SHA-2 or - only for a server that knows nothing else - SHA-1, ECDSA on the NIST curves).
-// Not supported: an authentication agent (there is none in this system: no agent logins, no agent forwarding), host based and GSSAPI
-// logins, several channels, rekeying started by this side (a server's is answered), port forwarding.
+//   The keys of the system's authentication agent (SshAgent.hpp) are offered too when a login names it (SshLogin::agent).
+// Not supported: agent forwarding (there are no shell sessions to forward it into), host based and GSSAPI logins, several channels,
+// rekeying started by this side (a server's is answered), port forwarding.
 #pragma once
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Random.hpp"
@@ -37,6 +38,9 @@
 #include "Utility/ByteBuffer.hpp"
 
 namespace network {
+
+class SshAgent;
+struct SshAgentIdentity;
 
 // One question of a keyboard-interactive login: its text, and whether what is typed may be shown.
 struct SshPrompt {
@@ -77,6 +81,7 @@ struct SshLogin {
   StringView user;
   StringView password;                      // empty: none
   SharedPointer<SshPrivateKey> identity;    // null: none
+  SshAgent* agent = nullptr;                // null: none. Its keys are offered after `identity`; it must outlive the login.
   ISshPrompter* prompter = nullptr;         // null: nobody to ask
   String* changed_password = nullptr;       // set to the new password when the server had it changed during the login (and took it)
 };
@@ -92,8 +97,12 @@ class SshSession {
   // a key that is not the one seen before, or one that waits for the user's word (HostTrust::ask_first), gives Status::UntrustedHost and is
   // left pending there. Network for a connection that failed, Unsupported if no algorithms are shared (or the server is not SSH 2).
   filesystem::Status handshake(HostTrust& trust, StringView trust_key);
-  // Logs in. The server is first asked which methods it takes (the "none" request); then, as far as it lists them: the identity's public
-  // key (asked about first without a signature, then signed over the session identifier), keyboard-interactive (any number of rounds and
+  // Logs in. The server is first asked which methods it takes (the "none" request); then, as far as it lists them: public keys - the
+  // identity's, then each key the agent holds, in its order (every key is asked about first without a signature, and only a key the
+  // server says it takes is signed with, over the session identifier; the agent signs its own, and a key it will not sign with - one
+  // whose confirmation was refused, one that expired meanwhile - is passed over; a locked agent has no keys). Servers count the keys they
+  // turn down and close the connection after a few (OpenSSH's sshd at the sixth failure): after kMaxKeyRefusals keys were turned down no
+  // more are offered, so that the methods after it still get their turn. Then keyboard-interactive (any number of rounds and
   // prompts; one single hidden prompt is answered with the password if there is one - once -, everything else goes to the prompter) and the
   // password. A server that wants several of them in a row ("partial success") is given the next one. Its banners go to the prompter (and
   // are kept: banner()). A server that wants an expired password changed has the prompter asked for a new one.
@@ -105,6 +114,8 @@ class SshSession {
   filesystem::Status login(const SshLogin& login);
   // Password login alone (as login() with only a user and a password).
   filesystem::Status login_password(StringView user, StringView password);
+  // How many public key offers a server may turn down before no more keys are offered in this login (see login()).
+  static constexpr uint32_t kMaxKeyRefusals = 5;
   SshLoginDetail login_detail() const { return login_detail_; }
   // The methods the server said can continue, at its last refusal ("publickey,password").
   StringView methods_offered() const { return methods_.view(); }
@@ -160,6 +171,10 @@ class SshSession {
   filesystem::Status next_auth_message(const SshLogin& login, ByteBuffer* message);
   AuthStep auth_result(ConstByteView message, filesystem::Status* stop);
   AuthStep try_public_key(const SshLogin& login, filesystem::Status* stop);
+  // The same with a key the agent holds (it signs). Unavailable: the agent would not sign, or the key has no algorithm the server takes.
+  AuthStep try_agent_key(const SshLogin& login, const SshAgentIdentity& identity, filesystem::Status* stop);
+  // The identity, then the agent's keys. *lacking is set when there was no key to give: no identity, and nothing the agent would sign with.
+  AuthStep try_public_keys(const SshLogin& login, bool* lacking, filesystem::Status* stop);
   AuthStep try_keyboard_interactive(const SshLogin& login, bool* password_used, bool* lacking, filesystem::Status* stop);
   AuthStep try_password(const SshLogin& login, filesystem::Status* stop);
   bool method_listed(StringView method) const { return ssh_list_has(methods_.view(), method); }
@@ -187,6 +202,7 @@ class SshSession {
   SshLoginDetail login_detail_ = SshLoginDetail::None;
   String methods_, banner_, server_sig_algs_;
   bool have_ext_info_ = false;
+  uint32_t key_refusals_ = 0;   // public key offers the server turned down in this login
 };
 
 }  // namespace network

@@ -56,10 +56,10 @@ inline bool site_is_encrypted(SiteProtocol protocol) { return protocol != SitePr
 
 // Who signs in and how: nobody in particular; a user whose password is asked for every time; a user whose password is kept in the vault;
 // a user with a private key in a file on this computer (SFTP); a user who answers whatever the server asks (SFTP: one-time codes and the like).
-enum class SiteLogon : uint8_t { Anonymous, AskPassword, SavedPassword, KeyFile, Interactive };
-constexpr uint32_t kSiteLogonCount = 5;
+enum class SiteLogon : uint8_t { Anonymous, AskPassword, SavedPassword, KeyFile, Interactive, Agent };
+constexpr uint32_t kSiteLogonCount = 6;
 const char* site_logon_name(SiteLogon logon);
-inline bool site_logon_needs_sftp(SiteLogon logon) { return logon == SiteLogon::KeyFile || logon == SiteLogon::Interactive; }
+inline bool site_logon_needs_sftp(SiteLogon logon) { return logon == SiteLogon::KeyFile || logon == SiteLogon::Interactive || logon == SiteLogon::Agent; }
 
 // A server in between that makes the connection for this computer.
 enum class SiteProxy : uint8_t { None, Socks5, Socks4a, HttpConnect };
@@ -105,6 +105,10 @@ class TransferSites {
   static constexpr const char* kSettingMaxTransfers = "max_transfers";
   static constexpr const char* kSettingDownloadLimit = "download_limit";   // bytes a second, 0: none
   static constexpr const char* kSettingUploadLimit = "upload_limit";
+  // FTP active mode: the address the server is told to connect to (text; empty: found automatically) and the ports listened on (0: any).
+  static constexpr const char* kSettingActiveAddress = "active_address";
+  static constexpr const char* kSettingActiveFirstPort = "active_first_port";
+  static constexpr const char* kSettingActiveLastPort = "active_last_port";
   // The folders of the mount table the servers are under (the file explorer shows the same ones).
   static constexpr const char* kSftpFolder = "/SFTP";
   static constexpr const char* kFtpFolder = "/FTPS";
@@ -139,6 +143,9 @@ class TransferSites {
   // --- Settings: whole numbers by name. setting() gives `fallback` for one that was never set.
   int64_t setting(StringView name, int64_t fallback) const;
   bool set_setting(StringView name, int64_t value);
+  // A setting that is text. False if there is none (or memory ran out).
+  bool text(StringView name, String* out) const;
+  bool set_text(StringView name, StringView value);
 
   // --- The vault (see the top of the file).
   // Where nonces and salts come from. Without one nothing can be sealed (set_master() and store_secret() are false). It must outlive the store.

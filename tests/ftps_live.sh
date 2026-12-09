@@ -7,7 +7,9 @@
 # confirmed, the security choice per server (explicit and implicit TLS forced, and plain FTP against a server without TLS: the whole list of
 # checks again), active mode (the server connects back: the whole list again with and without TLS, and each mode as the fallback of the
 # other), IPv6 on ::1 (passive and active, with and without TLS), Unix permissions (listed, set with SITE CHMOD and with MFF), the home
-# folder, two transfers at once on two connections, a SOCKS5, SOCKS4a and HTTP CONNECT proxy (tests/proxy_test_server.py), and the failures.
+# folder, two transfers at once on two connections, a SOCKS5, SOCKS4a and HTTP CONNECT proxy (tests/proxy_test_server.py), active mode
+# through a NAT router's mapped port (tests/portmap_test_gateway.py: PCP, NAT-PMP, UPnP IGD 1 and 2, a router that refuses and one that
+# is silent), the address and the ports of active mode set by hand, and the failures.
 # Not part of run_host_tests.sh.
 # Usage: tests/ftps_live.sh
 set -uo pipefail
@@ -133,7 +135,8 @@ fi
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/FtpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
   src/FileSystem/FileSystemTypes.cpp src/Network/Ftp/*.cpp src/Network/Proxy/*.cpp src/Network/ServerNetwork.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/Dhcp/*.cpp \
   src/Network/Dns/*.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Checksum.cpp \
-  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp -o "$tool" 2>&1 | grep -E "error" -A3
+  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp \
+  src/Network/PortMapping/*.cpp src/Network/Http/*.cpp src/Network/Quic/*.cpp src/Network/Tls/Tls13Client.cpp src/Presentation/Xml.cpp src/Media/Zlib.cpp -o "$tool" 2>&1 | grep -E "error" -A3
 [ -x "$tool" ] || exit 1
 
 port=$((24000 + RANDOM % 12000))
@@ -287,6 +290,67 @@ stop_server
 port=$((port + 1)); reset_root
 start_server $port --no-active --no-passive
 check "a server with neither mode" 'FAILED.*unsupported' $U ls /127.0.0.1:$port
+stop_server
+
+# Active mode from behind a NAT router. The router (tests/portmap_test_gateway.py) is on this machine: its "external address" is 127.0.0.1
+# and the port it maps one it listens on itself and passes on, so the server's connection to what PORT named really goes through it.
+gateway_log=$work/gateway.log
+start_gateway() {   # start_gateway ARGS... ; sets $NAT
+  local pmp=$((port + 2000)) ssdp=$((port + 2001)) http=$((port + 2002))
+  rm -f "$gateway_log"
+  python3 tests/portmap_test_gateway.py $pmp $ssdp $http "$gateway_log" "$@" >"$work/gateway.out" 2>&1 &
+  pids+=($!)
+  for _ in $(seq 40); do grep -q READY "$gateway_log" 2>/dev/null && break; sleep 0.25; done
+  NAT="--nat $pmp $ssdp --active"
+}
+logged() { grep -c "^$1" "$gateway_log" 2>/dev/null || true; }
+mapped_run() {   # mapped_run NAME PROTOCOL GATEWAY-ARGS... : a listing, a read and a 3 MB file both ways, every data connection through the router
+  local name=$1 protocol=$2; shift 2
+  port=$((port + 1)); reset_root
+  start_server $port
+  start_gateway "$@"
+  local S=/127.0.0.1:$port
+  check "$name: list"            'hello.txt 11' $U $NAT ls $S
+  check "$name: read"            '^hello ftps$' $U $NAT cat $S/hello.txt
+  check "$name: put 3 MB"        'wrote 3000000 bytes' $U $NAT put $S/big.bin "$work/big.bin"
+  "$tool" $U $NAT cat $S/big.bin > "$work/big.back" 2>/dev/null
+  cmp -s "$work/big.bin" "$work/big.back" && cmp -s "$work/big.bin" "$root/big.bin" && ok "$name: 3 MB there and back, identical" || bad "$name: 3 MB there and back, identical"
+  local maps unmaps forwards
+  maps=$(logged "MAP $protocol"); unmaps=$(logged "UNMAP $protocol"); forwards=$(logged FORWARD)
+  [ "$maps" -ge 4 ] && [ "$maps" = "$unmaps" ] && ok "$name: $maps mappings made and all removed" || bad "$name: mappings made and removed ($maps made, $unmaps removed)"
+  [ "$forwards" -ge 4 ] && ok "$name: the server's connections came through the router ($forwards)" || bad "$name: the server's connections came through the router ($forwards)"
+  [ "$(grep -c '^MAP' "$gateway_log")" = "$maps" ] && ok "$name: no other protocol was used" || bad "$name: no other protocol was used"
+  stop_server   # (the gateway, started last)
+  stop_server
+}
+echo "-- active mode through a NAT router's mapped port"
+mapped_run "PCP" pcp
+mapped_run "NAT-PMP (the router answers PCP with 'unsupported version')" natpmp --no-pcp
+mapped_run "UPnP IGD 1" upnp --no-pcp --no-natpmp
+mapped_run "UPnP IGD 2 (AddAnyPortMapping)" upnp --no-pcp --no-natpmp --igd2
+mapped_run "PCP on a router that speaks all three" pcp --igd2
+port=$((port + 1)); reset_root
+start_server $port --plain
+start_gateway
+check "mapped port, plain FTP"   '^hello ftps$' $U --security plain $NAT cat /127.0.0.1:$port/hello.txt
+[ "$(logged FORWARD)" = 1 ] && [ "$(logged UNMAP)" = 1 ] && ok "... through the router, mapping removed" || bad "... through the router, mapping removed"
+stop_server
+start_gateway --refuse
+check "a router that refuses: passive instead" '^hello ftps$' $U --security plain $NAT cat /127.0.0.1:$port/hello.txt
+[ "$(logged MAP)" = 0 ] && [ "$(logged FORWARD)" = 0 ] && ok "... and nothing was mapped" || bad "... and nothing was mapped"
+stop_server
+start_gateway --no-pcp --no-natpmp --no-upnp
+began=$(date +%s%N)
+check "a router that speaks no protocol: passive instead" '^hello ftps$' $U --security plain $NAT cat /127.0.0.1:$port/hello.txt
+took=$(( ($(date +%s%N) - began) / 1000000 ))
+[ "$took" -lt 4000 ] && ok "... found out in $took ms" || bad "... found out quickly ($took ms)"
+stop_server
+# The address and the ports set by hand (no router is asked: there is none).
+check "fixed address, one port"  '^hello ftps$' $U --security plain --active --active-address 127.0.0.1 --active-ports $((port + 3000)) $((port + 3000)) cat /127.0.0.1:$port/hello.txt
+grep -q "PORT 127,0,0,1,$(( (port + 3000) / 256 )),$(( (port + 3000) % 256 ))" "$work/server-$port.log" && ok "... the server was told that port" || bad "... the server was told that port"
+check "a port range"             'hello.txt 11' $U --security plain --active --active-ports $((port + 3100)) $((port + 3109)) ls /127.0.0.1:$port
+check "a fixed address that is not this machine's: refused by the server, passive instead" '^hello ftps$' $U --security plain --active --active-address 192.0.2.77 cat /127.0.0.1:$port/hello.txt
+check "bad port range"           'bad --active-ports' $U --security plain --active --active-ports 5 4 ls /127.0.0.1:$port
 stop_server
 
 # Permissions with MFF, and on a server that has no command for them.

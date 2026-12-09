@@ -18,11 +18,12 @@
 
 // Command-line SFTP client for trying SftpFileSystem against real servers (and tests/sftp_test_server.py) on the machine's own sockets:
 //   SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--identity KEYFILE] [--passphrase P] [--answer TEXT]... [--give-up]
-//            [--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N] COMMAND ARGS...
+//            [--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N]
+//            [--agent-key KEYFILE]... [--agent-confirm yes|no] [--agent-locked] COMMAND ARGS...
 //   ls PATH | stat PATH | cat PATH | put PATH LOCALFILE | write PATH TEXT | append PATH TEXT | rm PATH | mkdir PATH | mv FROM TO | truncate PATH SIZE
 //   touch PATH SECONDS | readonly PATH 0|1 | created PATH SECONDS | mode PATH | chmod PATH OCTAL | chmodtouch PATH OCTAL SECONDS | home PATH
 //   together PATH PATH...
-// --identity: a private key file to log in with (--passphrase: what it is protected with). --answer: what to answer the server's questions
+// --identity: a private key file to log in with (--passphrase: what it is protected with; --certificate: its OpenSSH certificate file). --answer: what to answer the server's questions
 // with, one per question in the order they are asked (keyboard-interactive, a new password); each question is printed as
 // "prompt NAME|INSTRUCTION|TEXT:ECHO", a banner as "banner TEXT". --give-up: the questions are not answered. --proxy: through that proxy.
 // --limit: how many connections the server may have. mode prints the Unix permissions ("mode 644", or "mode unknown"), chmod sets them,
@@ -31,7 +32,12 @@
 // PATH is a path in the SFTP filesystem: /server[:port]/dir/file. `info` connects and says what was agreed. --pin: the host key fingerprint
 // (SHA-256, hex) to expect from the first server in the path. --ask: the server's host key is not trusted until confirmed (the command then
 // fails with "untrusted host"); --confirm: the same, and the key the server showed is printed and confirmed before the command runs. touch
-// sets the modification time (seconds since 1970). Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
+// sets the modification time (seconds since 1970).
+// --agent-key: the key file (not protected, or protected with --passphrase) goes into an SSH agent (SshAgent) the login then uses; with
+// --agent-confirm its keys ask before each signature and are told yes or no ("confirm FINGERPRINT COMMENT" is printed); --agent-locked locks
+// the agent once the keys are in. `agent-serve SOCKET` (in place of a command and a path) serves that agent on the Unix socket SOCKET, for
+// any program that speaks the agent protocol (ssh-add, paramiko), until it is killed; it prints "agent listening" when it is ready.
+// Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,7 +47,13 @@
 #include "PosixNetwork.hpp"
 #include "Crypto/Random.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Ssh/SshAgent.hpp"
 #include "Network/Ssh/SshKey.hpp"
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <memory>
 
 using namespace network;
 using namespace filesystem;
@@ -100,6 +112,80 @@ static const char* detail_name(SshLoginDetail d) {
 
 static uint64_t host_clock(void*) { return static_cast<uint64_t>(time(nullptr)); }
 
+static uint64_t agent_clock(void*) {
+  timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
+}
+
+// Says yes or no to the agent's keys that ask, and prints what was asked.
+struct LineConfirmer final : ISshAgentConfirmer {
+  bool say = false;
+  bool confirm(StringView fingerprint, StringView comment) override {
+    printf("confirm %.*s %.*s\n", (int)fingerprint.size(), fingerprint.data(), (int)comment.size(), comment.data());
+    return say;
+  }
+};
+
+static bool read_file(const std::string& path, std::string* out) {
+  FILE* in = fopen(path.c_str(), "rb");
+  if (!in) return false;
+  char buf[4096];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, in)) > 0) out->append(buf, n);
+  fclose(in);
+  return true;
+}
+
+// The agent on a Unix socket of this machine: every connection's bytes go through an SshAgentStream, as the kernel's socket server
+// (src/Network/Ssh/Agent) does it on the system's own sockets.
+static int serve_agent(SshAgent& agent, allocators::IAllocator& alloc, const std::string& path) {
+  sockaddr_un address = {};
+  address.sun_family = AF_UNIX;
+  if (path.size() >= sizeof address.sun_path) { fprintf(stderr, "socket path too long\n"); return 2; }
+  memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  unlink(path.c_str());
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (listener < 0 || bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof address) != 0 || listen(listener, 16) != 0) { perror("agent socket"); return 2; }
+  printf("agent listening\n");
+  fflush(stdout);
+  struct Peer {
+    int fd;
+    std::unique_ptr<SshAgentStream> stream;
+  };
+  std::vector<Peer> peers;
+  for (;;) {
+    std::vector<pollfd> fds;
+    fds.push_back({listener, POLLIN, 0});
+    for (const Peer& p : peers) fds.push_back({p.fd, POLLIN, 0});
+    if (poll(fds.data(), fds.size(), -1) < 0) return 0;
+    if (fds[0].revents & POLLIN) {
+      const int fd = accept(listener, nullptr, nullptr);
+      if (fd >= 0) peers.push_back({fd, std::make_unique<SshAgentStream>(agent, alloc)});
+    }
+    for (size_t k = 1; k < fds.size(); ++k) {
+      if (!fds[k].revents) continue;
+      Peer& p = peers[k - 1];
+      uint8_t buffer[8192];
+      const ssize_t got = read(p.fd, buffer, sizeof buffer);
+      bool on = got > 0;
+      ByteBuffer out(alloc);
+      if (on) on = p.stream->feed(ConstByteView(buffer, static_cast<uint64_t>(got)), &out);
+      for (uint64_t sent = 0; sent < out.size();) {   // (what was answered before a broken message still goes out)
+        const ssize_t n = write(p.fd, out.view().data() + sent, out.size() - sent);
+        if (n <= 0) { on = false; break; }
+        sent += static_cast<uint64_t>(n);
+      }
+      if (!on) {
+        close(p.fd);
+        p.fd = -1;
+      }
+    }
+    for (size_t k = peers.size(); k-- > 0;)
+      if (peers[k].fd < 0) peers.erase(peers.begin() + static_cast<long>(k));
+  }
+}
+
 static SftpFileSystem* g_fs = nullptr;
 static std::string g_host;
 static int fail(const char* what, Status s) {
@@ -120,11 +206,15 @@ int main(int argc, char** argv) {
   HostTrust trust(alloc);
   SftpFileSystem fs(net, alloc, rng, trust);
   set_unix_clock(host_clock, nullptr);   // (the year of a listing's "Jan  2 12:34" is told from it)
-  std::string user, password, pin, identity, passphrase, proxy_kind, proxy_host, proxy_user, proxy_password;
+  std::string user, password, pin, identity, passphrase, certificate, proxy_kind, proxy_host, proxy_user, proxy_password;
   bool have_user = false, ask = false, confirm = false;
   uint32_t limit = 0;
   LinePrompter prompter(alloc);
   bool use_prompter = false;
+  SshAgent agent(alloc, rng, agent_clock, nullptr);
+  LineConfirmer confirmer;
+  std::vector<std::string> agent_keys;
+  bool agent_confirm = false, agent_locked = false;
   g_fs = &fs;
   int i = 1;
   for (; i < argc; ++i) {
@@ -136,18 +226,44 @@ int main(int argc, char** argv) {
     else if (a == "--confirm") { ask = confirm = true; }
     else if (a == "--identity" && i + 1 < argc) { identity = argv[++i]; }
     else if (a == "--passphrase" && i + 1 < argc) { passphrase = argv[++i]; }
+    else if (a == "--certificate" && i + 1 < argc) { certificate = argv[++i]; }
     else if (a == "--answer" && i + 1 < argc) { prompter.answers.push_back(argv[++i]); use_prompter = true; }
     else if (a == "--give-up") { prompter.give_up = use_prompter = true; }
     else if (a == "--proxy" && i + 2 < argc) { proxy_kind = argv[++i]; proxy_host = argv[++i]; }
     else if (a == "--proxy-user" && i + 1 < argc) { proxy_user = argv[++i]; }
     else if (a == "--proxy-password" && i + 1 < argc) { proxy_password = argv[++i]; }
     else if (a == "--limit" && i + 1 < argc) { limit = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10)); }
+    else if (a == "--agent-key" && i + 1 < argc) { agent_keys.push_back(argv[++i]); }
+    else if (a == "--agent-confirm" && i + 1 < argc) { agent_confirm = true; confirmer.say = strcmp(argv[++i], "yes") == 0; }
+    else if (a == "--agent-locked") { agent_locked = true; }
     else break;
   }
   if (i >= argc) {
-    fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--identity KEYFILE] [--passphrase P] [--answer TEXT]... [--give-up] "
-                    "[--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N] COMMAND ARGS...\n");
+    fprintf(stderr, "usage: SftpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--identity KEYFILE] [--passphrase P] [--certificate FILE] [--answer TEXT]... [--give-up] "
+                    "[--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] [--limit N] "
+                    "[--agent-key KEYFILE]... [--agent-confirm yes|no] [--agent-locked] COMMAND ARGS...\n");
     return 2;
+  }
+  const bool serving = strcmp(argv[i], "agent-serve") == 0;
+  if (!agent_keys.empty() || agent_locked || serving) {
+    for (const std::string& file_name : agent_keys) {
+      std::string file;
+      if (!read_file(file_name, &file)) { fprintf(stderr, "cannot read %s\n", file_name.c_str()); return 2; }
+      SharedPointer<SshPrivateKey> key;
+      const Status parsed = SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(file.data()), file.size()), StringView(passphrase.data(), passphrase.size()), alloc, &key);
+      if (parsed != Status::Ok) { printf("FAILED agent key file: %s\n", status_name(parsed)); return 1; }
+      SshAgentConstraints constraints;
+      constraints.confirm = agent_confirm;
+      const StringView comment = key->comment().empty() ? StringView(file_name.data(), file_name.size()) : key->comment();
+      if (agent.add(key, comment, constraints) != SshAgentResult::Ok) { printf("FAILED agent add\n"); return 1; }
+    }
+    if (agent_confirm) agent.set_confirmer(&confirmer);
+    if (agent_locked && agent.lock("locked for the test") != SshAgentResult::Ok) { printf("FAILED agent lock\n"); return 1; }
+    fs.set_agent(&agent);
+  }
+  if (serving) {
+    if (i + 1 >= argc) { fprintf(stderr, "agent-serve SOCKET\n"); return 2; }
+    return serve_agent(agent, alloc, argv[i + 1]);
   }
   if (use_prompter) fs.set_prompter(&prompter);
   const std::string cmd = argv[i++];
@@ -172,6 +288,18 @@ int main(int argc, char** argv) {
       if (parsed != Status::Ok) {
         printf("FAILED key file: %s%s\n", status_name(parsed), SshPrivateKey::is_encrypted(bytes) ? " (protected with a passphrase)" : "");
         return 1;
+      }
+      if (!certificate.empty()) {   // the key's certificate (the "-cert.pub" file an authority made for it)
+        std::string cert_file;
+        FILE* cert_in = fopen(certificate.c_str(), "rb");
+        if (!cert_in) { fprintf(stderr, "cannot read %s\n", certificate.c_str()); return 2; }
+        while ((n = fread(buf, 1, sizeof buf, cert_in)) > 0) cert_file.append(buf, n);
+        fclose(cert_in);
+        const Status attached = key->set_certificate(ConstByteView(reinterpret_cast<const uint8_t*>(cert_file.data()), cert_file.size()));
+        if (attached != Status::Ok) {
+          printf("FAILED certificate: %s\n", status_name(attached));
+          return 1;
+        }
       }
       fs.set_identity(host, key);
     }

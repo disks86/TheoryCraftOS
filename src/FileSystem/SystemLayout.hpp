@@ -171,6 +171,9 @@ inline constexpr const char* kPulseSocket = "pulse/native";
 // The kernel's D-Bus (src/DBus/SocketServer.hpp): the session bus is $XDG_RUNTIME_DIR/bus (DBUS_SESSION_BUS_ADDRESS), the system bus the standard
 // /run/dbus/system_bus_socket (DBUS_SYSTEM_BUS_ADDRESS's default), as Linux programs see them; kSystemBusFolder is where that is on the system's disk.
 inline constexpr const char* kSessionBusSocket = "bus";
+// The SSH authentication agent's socket (src/Network/Ssh/Agent/SshAgentSocketServer.hpp) in the runtime folder: $SSH_AUTH_SOCK is
+// /run/user/0/ssh-agent.socket in the Linux programs' environment (Process/ProgramEnvironment.cpp), the name OpenSSH's own user service uses.
+inline constexpr const char* kSshAgentSocket = "ssh-agent.socket";
 inline constexpr const char* kLinuxSystemBusSocket = "/run/dbus/system_bus_socket";
 inline constexpr const char* kSystemBusFolder = "/Linux/run/dbus";
 inline constexpr const char* kSystemBusSocket = "/Linux/run/dbus/system_bus_socket";

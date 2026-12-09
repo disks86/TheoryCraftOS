@@ -2,13 +2,15 @@
 # A small SFTP server for testing, built on paramiko: password login (alice / secret) and a folder served as the root. The host key is made on
 # the first run in the given directory (with ssh-keygen, or without it where there is none): --key rsa, ecdsa or ed25519. Usage: sftp_test_server.py PORT ROOT KEYDIR [--key TYPE] [--cipher NAME] [--mac NAME]
 # (--cipher / --mac limit what the server offers, e.g. aes256-ctr, hmac-sha2-512)
-# Logins: --authorized FILE (may be given several times): a public key ("ssh-ed25519 AAAA...") alice may log in with. --interactive:
+# Logins: --authorized FILE (may be given several times): a public key ("ssh-ed25519 AAAA...") alice may log in with. --cert-authority FILE
+# (several too): the public key of an authority whose user certificates are taken, for the principals they name. --interactive:
 # keyboard-interactive in two rounds ("Password: " hidden, wants "secret"; then "Code: " shown, wants "424242"). --auths LIST: what the server
 # says it takes (default: password, plus publickey / keyboard-interactive when those options are there). --then-password: a key is not
 # enough, the password is wanted after it (partial success). --banner TEXT: shown before the login. --home DIR: the folder (below the root)
 # a relative path starts in, i.e. what REALPATH "." gives.
 # Prints "fingerprint HEX" (SHA-256 of the host key blob) once it listens.
 import base64, hashlib, os, shutil, socket, stat, subprocess, sys, threading
+import time
 import paramiko
 if os.environ.get("SFTP_LOG"): paramiko.util.log_to_file(os.environ["SFTP_LOG"], "DEBUG")
 
@@ -30,9 +32,26 @@ host_key = {"rsa": paramiko.RSAKey, "ecdsa": paramiko.ECDSAKey, "ed25519": param
 
 def option(name, default=None): return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
 home = "/" + option("--home", "").strip("/")
+authorities = [base64.b64decode(open(sys.argv[i + 1]).read().split()[1]) for i, a in enumerate(sys.argv) if a == "--cert-authority"]
+def certificate_refused(user, key_type, blob):
+    """Why the server does not take this OpenSSH certificate for `user` (None: it does): what sshd checks for TrustedUserCAKeys. The
+    certificate is read and its signature verified by the cryptography package."""
+    from cryptography.hazmat.primitives import serialization
+    try:
+        cert = serialization.load_ssh_public_identity(key_type.encode() + b" " + base64.b64encode(blob))
+        cert.verify_cert_signature()
+    except Exception as e:
+        return "not a certificate with a good signature (%s)" % type(e).__name__
+    signer = cert.signature_key().public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+    if base64.b64decode(signer.split()[1]) not in authorities: return "its authority is not trusted"
+    if cert.type != serialization.SSHCertificateType.USER: return "not a user certificate"
+    if not cert.valid_after <= time.time() < cert.valid_before: return "not valid now"
+    if user.encode() not in cert.valid_principals: return "not for this user"
+    if cert.critical_options: return "critical options this server does not know"
+    return None
 authorized = [base64.b64decode(open(sys.argv[i + 1]).read().split()[1]) for i, a in enumerate(sys.argv) if a == "--authorized"]
 interactive = "--interactive" in sys.argv
-auths = option("--auths", ",".join((["publickey"] if authorized else []) + (["keyboard-interactive"] if interactive else []) + ["password"]))
+auths = option("--auths", ",".join((["publickey"] if authorized or authorities else []) + (["keyboard-interactive"] if interactive else []) + ["password"]))
 
 def real(p):
     if not p.startswith("/"): p = os.path.join(home, p)   # (a relative path starts in the home folder)
@@ -115,6 +134,15 @@ class Auth(paramiko.ServerInterface):
         return paramiko.AUTH_SUCCESSFUL if (user, password) == ("alice", "secret") else paramiko.AUTH_FAILED
     def check_auth_publickey(self, user, key):
         # (paramiko has checked the signature against this key when the request carried one; a request without one only asks)
+        certificate = getattr(key, "public_blob", None)
+        if certificate is not None and certificate.key_type.endswith("-cert-v01@openssh.com"):
+            # paramiko takes the key out of a certificate and looks no further: the certificate itself is checked here.
+            why = certificate_refused(user, certificate.key_type, certificate.key_blob)
+            if why:
+                print("certificate refused:", why, flush=True)
+                return paramiko.AUTH_FAILED
+            print("certificate", certificate.key_type, flush=True)
+            return paramiko.AUTH_SUCCESSFUL
         if user != "alice" or key.asbytes() not in authorized: return paramiko.AUTH_FAILED
         print("publickey", key.get_name(), flush=True)
         if "--then-password" in sys.argv:

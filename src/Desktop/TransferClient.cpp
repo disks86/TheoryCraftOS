@@ -61,6 +61,19 @@ constexpr uint64_t kMaxKeyFileBytes = 64 * 1024;
 constexpr uint32_t kMaxEdits = 32, kMinMasterBytes = 8;
 constexpr int32_t kCompareWidth = 110;
 constexpr uint64_t kMaxLimitKib = 4 * 1024 * 1024;
+constexpr int64_t kMinActivePort = 1024;
+
+// "203.0.113.7": four numbers up to 255 with dots between them.
+bool valid_ipv4(StringView text) {
+  uint32_t parts = 0;
+  StringView rest = text, part;
+  while (rest.next_token('.', &part)) {
+    uint64_t value = 0;
+    if (part.empty() || part.size() > 3 || !part.parse_uint(&value) || value > 255) return false;
+    ++parts;
+  }
+  return parts == 4 && !text.ends_with('.');
+}
 
 uint64_t engine_now(void*) { return hardware::uptime_us(); }
 
@@ -102,9 +115,9 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
       user_label_(allocator), password_label_(allocator), port_label_(allocator), protocol_label_(allocator), status_(allocator), host_(allocator), user_(allocator),
       password_box_(allocator), port_(allocator), protocol_(allocator), connect_(allocator), disconnect_(allocator), log_(allocator), panes_{Pane(allocator), Pane(allocator)},
       tabs_(allocator), queues_{QueueList(allocator), QueueList(allocator), QueueList(allocator)}, queue_menu_(allocator), progress_(allocator), ask_(allocator),
-      credentials_(allocator), identity_(allocator), exists_(allocator), site_manager_(allocator), form_(allocator), permissions_(allocator), site_(allocator), waiting_site_(allocator), password_(allocator),
-      waiting_password_(allocator), user_name_(allocator), remote_root_(allocator), trust_key_(allocator), passphrase_(allocator), proxy_password_(allocator),
-      key_bytes_(allocator), properties_path_(allocator), edits_(allocator), home_site_(allocator), prompts_(allocator), prompt_name_(allocator), prompt_instruction_(allocator), prompt_answers_(allocator),
+      credentials_(allocator), identity_(allocator), exists_(allocator), site_manager_(allocator), form_(allocator), permissions_(allocator), agent_dialog_(allocator), agent_files_(allocator), site_(allocator), waiting_site_(allocator), password_(allocator),
+      waiting_password_(allocator), user_name_(allocator), remote_root_(allocator), trust_key_(allocator),
+      properties_path_(allocator), passphrase_(allocator), proxy_password_(allocator), key_bytes_(allocator), cert_bytes_(allocator), agent_key_(allocator), agent_cert_(allocator), agent_path_(allocator), active_address_(allocator), edits_(allocator), home_site_(allocator), prompts_(allocator), prompt_name_(allocator), prompt_instruction_(allocator), prompt_answers_(allocator),
       stash_(allocator), banners_(allocator) {
   set_title("File Transfer");
   set_bounds({50, 30, 1100, 700});
@@ -221,6 +234,9 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
   time.now_us = &engine_now;
   engine_.set_time_source(time);
   site_manager_.on_vault_needed({&call<&TransferClient::sites_need_vault>, this});
+  agent_dialog_.on_add({&call<&TransferClient::agent_add_now>, this});
+  agent_dialog_.on_remove({&call<&TransferClient::agent_remove_now>, this});
+  agent_dialog_.on_remove_all({&call<&TransferClient::agent_remove_all_now>, this});
   apply_settings();
   say("Type a server's name in the Host box and choose Connect, or pick a saved server in the Site Manager.");
   update_commands();
@@ -243,6 +259,7 @@ void TransferClient::build_menus() {
   if (Menu* file = menu_.add_menu("File")) {
     file->add_item("Site Manager...", {&call<&TransferClient::show_site_manager>, this});
     file->add_item("Master Password...", {&call<&TransferClient::show_master_password>, this});
+    file->add_item("Key Agent...", {&call<&TransferClient::show_key_agent>, this});
     disconnect_item_ = file->add_item("Disconnect", {&call<&TransferClient::disconnect>, this});
     reconnect_item_ = file->add_item("Reconnect", {&call<&TransferClient::reconnect_now>, this});
     file->add_separator();
@@ -351,6 +368,7 @@ void TransferClient::set_file_system(filesystem::IFileSystem* fs) {
   engine_.set_file_system(fs);
   fs_ = fs;
   site_manager_.set_file_system(fs);
+  agent_files_.set_file_system(fs);
   clear_pane(kLocal);
   if (fs_) static_cast<void>(navigate(kLocal, filesystem::layout::kDesktop));
   update_commands();
@@ -361,6 +379,8 @@ void TransferClient::set_clock(const uint64_t* now_us) {
   for (QueueList& queue : queues_) queue.list.set_clock(now_us);
   log_.set_clock(now_us);
   site_manager_.set_clock(now_us);
+  agent_dialog_.set_clock(now_us);
+  agent_files_.set_clock(now_us);
 }
 
 void TransferClient::set_sites(TransferSites* sites) {
@@ -372,6 +392,11 @@ void TransferClient::set_sites(TransferSites* sites) {
     transfers_ = transfers < 1 ? 1 : transfers > TransferEngine::kMaxTransfers ? TransferEngine::kMaxTransfers : static_cast<uint32_t>(transfers);
     limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] = down < 0 ? 0 : static_cast<uint64_t>(down);
     limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] = up < 0 ? 0 : static_cast<uint64_t>(up);
+    const int64_t first = sites_->setting(TransferSites::kSettingActiveFirstPort, 0), last = sites_->setting(TransferSites::kSettingActiveLastPort, 0);
+    const bool range = first >= kMinActivePort && last <= 65535 && first <= last;
+    active_first_ = range ? static_cast<uint16_t>(first) : 0;
+    active_last_ = range ? static_cast<uint16_t>(last) : 0;
+    if (!sites_->text(TransferSites::kSettingActiveAddress, &active_address_) || !valid_ipv4(active_address_.view())) active_address_.clear();
   }
   apply_settings();
 }
@@ -727,6 +752,12 @@ void TransferClient::answered() {
         notify(NoticeKind::Error, "The saved passwords could not be removed.");
       }
       break;
+    case Pending::AgentRemoveAll:
+      if (access_) access_->agent_remove_all();
+      agent_dialog_.set_message("All keys were removed from the key agent.");
+      say("All keys were removed from the key agent.");
+      refresh_agent_keys();
+      break;
     case Pending::UploadEdit:
       for (const Edit& edit : edits_.view())
         if (edit.serial == edit_asking_) {
@@ -836,6 +867,7 @@ void TransferClient::forget_login() {
   passphrase_.clear();
   proxy_password_.clear();
   wipe(key_bytes_);
+  wipe(cert_bytes_);
   skip_vault_ = false;
   kernel::ScopedMutex lock(prompt_mutex_);
   stash_.clear();
@@ -856,23 +888,42 @@ void TransferClient::apply_settings() {
 }
 
 // Reads the site's key file into key_bytes_. False (said why) if it cannot be read.
-bool TransferClient::load_key() {
-  wipe(key_bytes_);
+Status TransferClient::read_small_file(StringView path, ByteBuffer* out) {
+  wipe(*out);
+  if (!fs_) return Status::NotFound;
   UniquePointer<filesystem::IFile> file;
-  Status status = fs_->open_file(site_.key_file.view(), filesystem::OpenMode::Read, &file);
-  if (status == Status::Ok && file->size() > kMaxKeyFileBytes) status = Status::Corrupt;   // (no key is that large)
-  if (status == Status::Ok && file->size() == 0) status = Status::Corrupt;
+  Status status = fs_->open_file(path, filesystem::OpenMode::Read, &file);
+  if (status == Status::Ok && (file->size() > kMaxKeyFileBytes || file->size() == 0)) status = Status::Corrupt;   // (no key is that large, or empty)
   if (status == Status::Ok) {
     const uint64_t size = file->size();
     uint64_t got = 0;
-    if (!key_bytes_.put_zeros(size)) [[unlikely]] status = Status::OutOfMemory;
-    else status = file->read(0, key_bytes_.writable_view(), &got);
+    if (!out->put_zeros(size)) [[unlikely]] status = Status::OutOfMemory;
+    else status = file->read(0, out->writable_view(), &got);
     if (status == Status::Ok && got != size) status = Status::Corrupt;
   }
+  if (status != Status::Ok) wipe(*out);
+  return status;
+}
+
+// The certificate that goes with a key lies beside it as "<key file>-cert.pub", as OpenSSH keeps it. None there: `out` is left empty.
+static bool certificate_path(StringView key, String* out) { return out->assign(key) && out->append("-cert.pub"); }
+
+bool TransferClient::load_key() {
+  const Status status = read_small_file(site_.key_file.view(), &key_bytes_);
   if (status != Status::Ok) {
-    wipe(key_bytes_);
     fail("The key file \"%1\" could not be read because %2.", site_.key_file.view(), status);
     return false;
+  }
+  String beside(allocator());
+  filesystem::DirectoryEntry entry;
+  wipe(cert_bytes_);
+  if (certificate_path(site_.key_file.view(), &beside) && fs_->stat(beside.view(), &entry) == Status::Ok && entry.type != filesystem::NodeType::Directory) {
+    const Status read = read_small_file(beside.view(), &cert_bytes_);
+    if (read != Status::Ok) {
+      fail("The certificate \"%1\" could not be read because %2.", beside.view(), read);
+      wipe(key_bytes_);
+      return false;
+    }
   }
   return true;
 }
@@ -927,6 +978,22 @@ void TransferClient::begin_connect() {
     login.has_login = has_login_ || (site_logon_needs_sftp(site_.logon) && !user_name_.empty());
   }
   login.key_file = key_bytes_.view();
+  login.certificate = cert_bytes_.view();
+  login.use_agent = site_.logon == SiteLogon::Agent;
+  login.active_address = active_address_.view();
+  login.active_first_port = active_first_;
+  login.active_last_port = active_last_;
+  if (login.use_agent) {
+    // With no key in the agent there is nothing to sign in with: said before anything is sent.
+    List<TransferAgentKey> keys(allocator());
+    if (!access_->agent_available() || !access_->agent_keys(&keys) || keys.count() == 0) {
+      const StringView why = "The key agent holds no keys. Add one with File > Key Agent, then connect again.";
+      say(why);
+      notify(NoticeKind::Error, why);
+      drop_session(false);
+      return;
+    }
+  }
   login.passphrase = passphrase_.view();
   login.proxy_password = proxy_password_.view();
   login.connections = connection_limit();
@@ -950,7 +1017,8 @@ void TransferClient::begin_connect() {
     return;
   }
   if (status != Status::Ok) {
-    fail("The key file \"%1\" cannot be used because %2.", site_.key_file.view(), status);
+    if (key_bytes_.size() != 0) fail("The key file \"%1\" cannot be used because %2.", site_.key_file.view(), status);
+    else fail("The connection to %1 could not be set up because %2. Look at Edit > Settings.", address.view(), status);
     drop_session(false);
     return;
   }
@@ -1039,13 +1107,15 @@ void TransferClient::connect_answered(const TransferEngine::Result& result) {
       ask_login(false);
       return;
     case Status::LoginFailed:
-      if (site_.logon == SiteLogon::Interactive) break;
+      if (site_.logon == SiteLogon::Interactive || site_.logon == SiteLogon::Agent) break;
       ask_login(true);
       return;
     default: break;
   }
   if (own_way && (result.status == Status::LoginRequired || result.status == Status::LoginFailed)) {
-    const StringView why = site_.logon == SiteLogon::KeyFile ? StringView("The server did not let \"%1\" sign in with the key.") : StringView("The server did not accept the answers of \"%1\".");
+    const StringView why = site_.logon == SiteLogon::KeyFile ? StringView("The server did not let \"%1\" sign in with the key.")
+                           : site_.logon == SiteLogon::Agent ? StringView("The server did not let \"%1\" sign in with a key of the key agent.")
+                                                             : StringView("The server did not accept the answers of \"%1\".");
     String text(allocator());
     if (format_message(&text, why, user_name_.view())) {
       say(text.view());
@@ -1210,15 +1280,20 @@ void TransferClient::ask_passphrase(bool wrong) {
 void TransferClient::show_settings() {
   UiGuard lock(this);
   if (!manager() || form_.showing()) return;
-  String transfers(allocator()), down(allocator()), up(allocator());
+  String transfers(allocator()), down(allocator()), up(allocator()), first(allocator()), last(allocator());
   if (!number_text(transfers_, &transfers) || !number_text(limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] / 1024, &down) ||
-      !number_text(limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] / 1024, &up)) [[unlikely]] return;
+      !number_text(limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] / 1024, &up) || (active_first_ && (!number_text(active_first_, &first) || !number_text(active_last_, &last))))
+    [[unlikely]] return;
   const FormDialog::Row rows[] = {{"Files transferred at once (1 to 10):", transfers.view(), false, 2},
                                   {"Download limit, in KiB a second:", down.view(), false, 7},
-                                  {"Upload limit, in KiB a second:", up.view(), false, 7}};
+                                  {"Upload limit, in KiB a second:", up.view(), false, 7},
+                                  {"FTP active mode, this computer's address:", active_address_.view(), false, 15},
+                                  {"FTP active mode, first port:", first.view(), false, 5},
+                                  {"FTP active mode, last port:", last.view(), false, 5}};
   form_.set_extra(StringView(), {});
   form_.set_purpose(kSettings);
-  static_cast<void>(form_.show(*manager(), "Settings", "How files are transferred:", "A limit of 0 means as fast as the connection allows.", StringView(), rows, 3, "OK",
+  static_cast<void>(form_.show(*manager(), "Settings", "How files are transferred:", "A limit of 0 means as fast as the connection allows.",
+                               "Leave the active mode boxes empty to have the address and the ports found automatically.", rows, 6, "OK",
                                Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this}));
 }
 
@@ -1252,6 +1327,9 @@ void TransferClient::form_check() {
     case kPassphrase:
       if (form_.value(0).empty()) form_.reject("Type the passphrase of the key.", 0);
       break;
+    case kAgentPassphrase:
+      if (form_.value(0).empty()) form_.reject("Type the passphrase of the key.", 0);
+      break;
     case kPrompts: break;
     case kSettings: {
       uint64_t numbers[3] = {};
@@ -1265,6 +1343,33 @@ void TransferClient::form_check() {
           return;
         }
       }
+      // Active mode: an address for the server to connect to (behind a router: the router's own, with the ports forwarded), and the ports.
+      const StringView address = form_.value(3).trimmed(), first = form_.value(4).trimmed(), last = form_.value(5).trimmed();
+      uint64_t first_port = 0, last_port = 0;
+      if (!address.empty() && !valid_ipv4(address)) {
+        form_.reject("The address is four numbers with dots, such as 203.0.113.7, or empty.", 3);
+        return;
+      }
+      if (first.empty() != last.empty()) {
+        form_.reject("Give both the first and the last port, or leave both empty.", first.empty() ? 4 : 5);
+        return;
+      }
+      if (!first.empty()) {
+        if (!first.parse_uint(&first_port) || first_port < static_cast<uint64_t>(kMinActivePort) || first_port > 65535) {
+          form_.reject("The first port is a number from 1024 to 65535.", 4);
+          return;
+        }
+        if (!last.parse_uint(&last_port) || last_port < first_port || last_port > 65535) {
+          form_.reject("The last port is a number from the first port to 65535.", 5);
+          return;
+        }
+      }
+      if (!active_address_.assign(address)) [[unlikely]] {
+        form_.reject("There is not enough memory to keep the settings.", 3);
+        return;
+      }
+      active_first_ = static_cast<uint16_t>(first_port);
+      active_last_ = static_cast<uint16_t>(last_port);
       transfers_ = static_cast<uint32_t>(numbers[0]);
       limit_[static_cast<uint8_t>(TransferEngine::Direction::Download)] = numbers[1] * 1024;
       limit_[static_cast<uint8_t>(TransferEngine::Direction::Upload)] = numbers[2] * 1024;
@@ -1273,7 +1378,9 @@ void TransferClient::form_check() {
       if (sites_)
         saved = sites_->set_setting(TransferSites::kSettingMaxTransfers, static_cast<int64_t>(numbers[0])) &&
                 sites_->set_setting(TransferSites::kSettingDownloadLimit, static_cast<int64_t>(numbers[1] * 1024)) &&
-                sites_->set_setting(TransferSites::kSettingUploadLimit, static_cast<int64_t>(numbers[2] * 1024));
+                sites_->set_setting(TransferSites::kSettingUploadLimit, static_cast<int64_t>(numbers[2] * 1024)) &&
+                sites_->set_text(TransferSites::kSettingActiveAddress, active_address_.view()) &&
+                sites_->set_setting(TransferSites::kSettingActiveFirstPort, active_first_) && sites_->set_setting(TransferSites::kSettingActiveLastPort, active_last_);
       if (!saved) say("The settings are in use, but could not be saved for the next time.");
       break;
     }
@@ -1355,9 +1462,136 @@ void TransferClient::form_answered() {
       }
       break;
     }
+    case kAgentPassphrase:
+      if (accepted) {
+        try_agent_key(true);
+      } else {
+        form_.clear();
+        wipe(agent_key_);
+        wipe(agent_cert_);
+      }
+      break;
     case kSettings: break;
   }
   update_commands();
+}
+
+// --- The key agent
+
+void TransferClient::refresh_agent_keys() {
+  List<TransferAgentKey> keys(allocator());
+  if (access_ && access_->agent_keys(&keys)) agent_dialog_.set_keys(keys);
+}
+
+void TransferClient::show_key_agent() {
+  UiGuard lock(this);
+  if (!access_ || !access_->agent_available() || !manager()) {
+    notify(NoticeKind::Error, "There is no key agent on this computer.");
+    return;
+  }
+  if (agent_dialog_.showing()) return;
+  refresh_agent_keys();
+  static_cast<void>(agent_dialog_.show(*manager(), {&call<&TransferClient::agent_closed>, this}));
+}
+
+void TransferClient::agent_closed() {
+  wipe(agent_key_);
+  wipe(agent_cert_);
+}
+
+void TransferClient::agent_add_now() {
+  UiGuard lock(this);
+  if (!manager() || !fs_ || agent_files_.showing()) return;
+  static constexpr FileDialog::Filter kFilters[] = {{"All files", "*"}};
+  agent_files_.set_notices(notices_);
+  static_cast<void>(agent_files_.show(*manager(), FileDialog::Mode::Open, "Add a Private Key", kFilters, 1, filesystem::layout::kDocuments, {&call<&TransferClient::agent_file_picked>, this}));
+}
+
+void TransferClient::agent_file_picked() {
+  UiGuard lock(this);
+  if (!agent_files_.accepted()) return;
+  String path(allocator());
+  if (path.assign(agent_files_.selected_path())) static_cast<void>(add_agent_key(path.view()));
+}
+
+bool TransferClient::add_agent_key(StringView path) {
+  UiGuard lock(this);
+  if (!access_ || !access_->agent_available() || !agent_path_.assign(path)) return false;
+  String text(allocator()), beside(allocator());
+  Status status = read_small_file(path, &agent_key_);
+  filesystem::DirectoryEntry entry;
+  wipe(agent_cert_);
+  if (status == Status::Ok && certificate_path(path, &beside) && fs_->stat(beside.view(), &entry) == Status::Ok && entry.type != filesystem::NodeType::Directory)
+    status = read_small_file(beside.view(), &agent_cert_);
+  if (status != Status::Ok) {
+    if (describe_failure(&text, "The key file \"%1\" could not be read because %2.", last_component(path), status)) {
+      agent_dialog_.set_message(text.view());
+      say(text.view());
+    }
+    return false;
+  }
+  try_agent_key(false);
+  return true;
+}
+
+// Gives the key that was read to the agent, with the passphrase the form holds when it was `asked` for.
+void TransferClient::try_agent_key(bool asked) {
+  const StringView name = last_component(agent_path_.view());
+  String passphrase(allocator()), text(allocator());
+  const bool held = !asked || passphrase.assign(form_.value(0));
+  if (asked) form_.clear();
+  const Status status = held ? access_->agent_add(agent_key_.view(), passphrase.view(), agent_cert_.view(), name) : Status::OutOfMemory;
+  passphrase.clear();
+  if (status == Status::LoginRequired || status == Status::LoginFailed) {
+    // An encrypted key: its passphrase is asked for (again, when that was not it).
+    String heading(allocator());
+    const FormDialog::Row rows[] = {{"Passphrase:", StringView(), true, TransferSites::kMaxSecretBytes}};
+    form_.set_extra(StringView(), {});
+    form_.set_purpose(kAgentPassphrase);
+    if (manager() && !form_.showing() && format_message(&heading, "The key \"%1\" is protected by a passphrase.", name) &&
+        form_.show(*manager(), "Key Passphrase", heading.view(), status == Status::LoginFailed ? StringView("That passphrase did not open the key. Try again.") : StringView(), StringView(),
+                   rows, 1, "OK", Handler::immediate(&call<&TransferClient::form_check>, this), {&call<&TransferClient::form_answered>, this}))
+      return;
+  }
+  wipe(agent_key_);
+  wipe(agent_cert_);
+  bool said = false;
+  switch (status) {
+    case Status::Ok: said = format_message(&text, "The key \"%1\" was added to the key agent.", name); break;
+    case Status::AlreadyExists: said = format_message(&text, "The key agent holds the key \"%1\" already.", name); break;
+    case Status::Corrupt: said = format_message(&text, "\"%1\" does not hold a private key, or the key is damaged.", name); break;
+    case Status::Unsupported: said = format_message(&text, "\"%1\" holds a kind of key that cannot be used here.", name); break;
+    default: said = describe_failure(&text, "The key \"%1\" could not be added because %2.", name, status); break;
+  }
+  if (said) {
+    agent_dialog_.set_message(text.view());
+    say(text.view());
+  }
+  refresh_agent_keys();
+}
+
+void TransferClient::agent_remove_now() {
+  UiGuard lock(this);
+  String print(allocator());
+  if (!access_ || !print.assign(agent_dialog_.selected_fingerprint()) || print.empty()) return;
+  if (access_->agent_remove(print.view())) {
+    agent_dialog_.set_message("The key was removed from the key agent. Its file is as it was.");
+    say("A key was removed from the key agent.");
+  } else {
+    agent_dialog_.set_message("The key could not be removed.");
+  }
+  refresh_agent_keys();
+}
+
+void TransferClient::agent_remove_all_now() {
+  UiGuard lock(this);
+  if (!manager() || ask_.showing() || !access_) return;
+  ask_.set_texts("File Transfer", "Remove all keys from the key agent?", "Programs that sign in with them are asked for a key again. The key files stay as they are.", "Remove All",
+                 "Cancel");
+  ask_.set_default_choice(MessageDialog::Choice::Decline);
+  ask_.on_result({&call<&TransferClient::answered>, this});
+  pending_ = Pending::AgentRemoveAll;
+  static_cast<void>(ask_.show(*manager()));
 }
 
 // --- The server's own questions (ITransferPrompter; on a worker of the engine)

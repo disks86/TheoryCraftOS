@@ -19,8 +19,9 @@
 // FtpFileSystem against a scripted FTP server on a network of its own (no sockets of the machine): whole conversations of plain FTP (log-in,
 // FEAT, passive and active data connections over IPv4 and IPv6, REST, MFMT / MFF / SITE CHMOD, MLSD and LIST, PWD, a SOCKS5 proxy), what it
 // makes of replies that are cut short or have a bit flipped, the parsers and formatters by themselves, and several connections to one server
-// used from several threads at once (run under the address and the thread sanitizer). The TLS side is tried against a real server by
-// tests/ftps_live.sh.
+// used from several threads at once (run under the address and the thread sanitizer), and active mode from behind a NAT router that is an
+// object of the test too (tests/FakeGateway.hpp: PCP, NAT-PMP, UPnP), through the kernel's PortMapper. The TLS side is tried against a real
+// server by tests/ftps_live.sh.
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -33,8 +34,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "FakeGateway.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
 #include "Network/Ftp/FtpFileSystem.hpp"
+#include "Network/PortMapping/PortMapper.hpp"
 
 using namespace network;
 using filesystem::DirectoryEntry;
@@ -87,6 +90,10 @@ struct FakeNet {
   std::map<std::string, Ipv6Address> names6;
   std::atomic<uint64_t> clock{1000};
   std::vector<std::string> connects;                              // what IServerNetwork::connect was asked for
+  // Where the machines are (the tests of active mode behind NAT move them): the client, the server over IPv4, and the address a PORT
+  // command of the client must name.
+  Ipv4Address client4 = Ipv4Address::make(10, 0, 0, 2), server4 = Ipv4Address::make(10, 0, 0, 5), advertised4 = Ipv4Address::make(10, 0, 0, 2);
+  fakegw::FakeGateway* gateway = nullptr;                         // the NAT router the client is behind, if any
   explicit FakeNet(TestAllocator& a) : allocator(a) {}
 };
 
@@ -125,9 +132,11 @@ struct FakeSocket final : ITcpSocket {
     std::lock_guard<std::recursive_mutex> lock(net.m);
     remote = address;
     remote_port_number = port;
-    const bool known = address.v6 ? address.ipv6 == kServer6 : (address.ipv4 == kServer4 || address.ipv4 == kProxy4);
+    const bool to_gateway = !address.v6 && net.gateway && address.ipv4 == net.gateway->address;
+    const bool known = address.v6 ? address.ipv6 == kServer6 : (address.ipv4 == net.server4 || address.ipv4 == kProxy4 || to_gateway);
     auto found = net.listeners.find({address.v6, port});
-    if (!known || found == net.listeners.end()) {
+    // (the gateway's HTTP server is the only thing at the gateway's address, and it is nowhere else)
+    if (!known || found == net.listeners.end() || to_gateway != (port == 5000) || (to_gateway && (!net.gateway->upnp || net.gateway->http_dead))) {
       failed_flag = true;   // (refused; the caller sees it when it waits)
       return true;
     }
@@ -245,8 +254,9 @@ struct FakeStack final : INetworkStack, IStackProvider {
   uint64_t now_ms() const override { return net.clock.fetch_add(50); }
   IpConfiguration configuration() const override {
     IpConfiguration c;
-    c.address = kClient4;
+    c.address = net.client4;
     c.netmask = Ipv4Address::make(255, 255, 255, 0);
+    if (net.gateway) c.gateway = net.gateway->address;
     return c;
   }
   void configure(const IpConfiguration&) override {}
@@ -282,7 +292,10 @@ struct FakeStack final : INetworkStack, IStackProvider {
   }
   IDnsResolver& dns() override { return resolver; }
   bool ping(Ipv4Address, uint32_t, uint32_t*) override { return false; }
-  SharedPointer<IUdpSocket> udp_open(uint16_t) override { return SharedPointer<IUdpSocket>(); }
+  SharedPointer<IUdpSocket> udp_open(uint16_t) override {
+    if (!net.gateway) return SharedPointer<IUdpSocket>();
+    return SharedPointer<IUdpSocket>::make_as<fakegw::GatewayUdpSocket>(net.allocator, *net.gateway, net.client4);
+  }
   SharedPointer<ITcpSocket> tcp_open() override { return SharedPointer<ITcpSocket>::make_as<FakeSocket>(net.allocator, net); }
   Ipv6Configuration configuration6() const override {
     Ipv6Configuration c;
@@ -335,6 +348,7 @@ struct Session final : Endpoint, std::enable_shared_from_this<Session> {
   uint16_t passive_port = 0;
   bool active = false;
   uint16_t active_port = 0;
+  Ipv4Address active_address = kAnyAddress;   // what PORT named
   std::string upload;
   Session(FakeFtpServer& s, FakeSocket& c, bool is_v6) : server(s), control(&c), v6(is_v6) {}
   void on_bytes(FakeSocket& socket, const std::string& bytes) override;
@@ -383,6 +397,7 @@ struct FakeFtpServer final : Listener {
   // What happened.
   std::vector<std::string> log;
   int sessions = 0, open_sessions = 0, transfers = 0, most_transfers = 0, most_sessions = 0;
+  int through_gateway = 0;             // active data connections made to the NAT router's address
   uint64_t replies = 0;
   std::vector<std::shared_ptr<PassiveListener>> passive;
   uint16_t next_passive = 30000;
@@ -533,12 +548,19 @@ static std::string facts(const Node& n, const std::string& name) {
 bool Session::open_data_connection() {
   if (data) return true;
   if (!active) return false;
-  // Active mode: connect to the port the client listens on.
-  auto found = server.net.client_listeners.find(active_port);
+  // Active mode: connect to the port the client listens on. A connection to the NAT router's outer address arrives where the router
+  // has that port mapped to at this moment (nowhere, if it has not); the router leaves the source address as it is.
+  uint16_t target = active_port;
+  if (!v6 && server.net.gateway && active_address == server.net.gateway->external) {
+    target = server.net.gateway->forward(active_port);
+    ++server.through_gateway;
+    if (target == 0) return false;
+  }
+  auto found = server.net.client_listeners.find(target);
   if (found == server.net.client_listeners.end()) return false;
   SharedPointer<ITcpSocket> made = SharedPointer<ITcpSocket>::make_as<FakeSocket>(server.net.allocator, server.net);
   FakeSocket* socket = static_cast<FakeSocket*>(made.get());
-  socket->remote = v6 ? IpAddress(kServer6) : IpAddress(kServer4);
+  socket->remote = v6 ? IpAddress(kServer6) : IpAddress(server.net.server4);
   socket->remote_port_number = 20;
   socket->connected = true;
   socket->peer = std::make_shared<DataEnd>(shared_from_this());
@@ -625,7 +647,8 @@ void Session::handle(const std::string& command) {
     unsigned h[6] = {};
     if (!sv.has_port) return reply("500 Not understood\r\n");
     if (v6 || sscanf(argument.c_str(), "%u,%u,%u,%u,%u,%u", &h[0], &h[1], &h[2], &h[3], &h[4], &h[5]) != 6) return reply("501 Bad PORT\r\n");
-    if (Ipv4Address::make(static_cast<uint8_t>(h[0]), static_cast<uint8_t>(h[1]), static_cast<uint8_t>(h[2]), static_cast<uint8_t>(h[3])) != kClient4) return reply("501 Not your address\r\n");
+    active_address = Ipv4Address::make(static_cast<uint8_t>(h[0]), static_cast<uint8_t>(h[1]), static_cast<uint8_t>(h[2]), static_cast<uint8_t>(h[3]));
+    if (active_address != sv.net.advertised4) return reply("501 Not your address\r\n");
     close_passive();
     data = nullptr;
     active = true;
@@ -640,11 +663,12 @@ void Session::handle(const std::string& command) {
     const std::string family = argument.substr(1, a - 1), address = argument.substr(a + 1, b - a - 1), port_text = argument.substr(b + 1, argument.size() - b - 2);
     Ipv4Address a4;
     Ipv6Address a6;
-    const bool ok = family == "1" ? (!v6 && parse_ipv4(view_of(address), &a4) && a4 == kClient4) : family == "2" ? (v6 && parse_ipv6(view_of(address), &a6) && a6 == kClient6) : false;
+    const bool ok = family == "1" ? (!v6 && parse_ipv4(view_of(address), &a4) && a4 == sv.net.advertised4) : family == "2" ? (v6 && parse_ipv6(view_of(address), &a6) && a6 == kClient6) : false;
     if (!ok) return reply("522 Network protocol not supported, use (1,2)\r\n");
     close_passive();
     data = nullptr;
     active = true;
+    active_address = family == "1" ? a4 : kAnyAddress;
     active_port = static_cast<uint16_t>(atoi(port_text.c_str()));
     return reply("200 EPRT command successful\r\n");
   }
@@ -843,9 +867,30 @@ struct World {
   HostTrust trust{allocator};
   std::unique_ptr<FakeFtpServer> server;
   std::unique_ptr<FtpFileSystem> fs;
-  explicit World(const char* host = "10.0.0.5", bool login = true) {
+  // Behind NAT (`nat` given: what the router speaks, as in "pcp natpmp upnp upnp2", or "" for nothing): the client is 192.168.1.50 behind
+  // the router 192.168.1.1, whose outer address is 203.0.113.7, and the server is at 203.0.113.5 on the internet.
+  std::unique_ptr<fakegw::FakeGateway> gateway;
+  std::unique_ptr<fakegw::GatewayHttpListener<Listener, Endpoint, FakeSocket>> gateway_http;
+  std::unique_ptr<PortMapper> mapper;
+  explicit World(const char* host = "10.0.0.5", bool login = true, const char* nat = nullptr) {
     net.names4["ftp.test"] = kServer4;
     net.names6["six.test"] = kServer6;
+    if (nat) {
+      const std::string speaks = nat;
+      gateway = std::make_unique<fakegw::FakeGateway>();
+      gateway->pcp = speaks.find("pcp") != std::string::npos;
+      gateway->natpmp = speaks.find("natpmp") != std::string::npos;
+      gateway->upnp = speaks.find("upnp") != std::string::npos;
+      gateway->igd_version = speaks.find("upnp2") != std::string::npos ? 2 : 1;
+      gateway->clock_ms = [this] { return net.clock.load(); };
+      gateway_http = std::make_unique<fakegw::GatewayHttpListener<Listener, Endpoint, FakeSocket>>(*gateway);
+      net.gateway = gateway.get();
+      net.listeners[{false, 5000}] = gateway_http.get();
+      net.client4 = Ipv4Address::make(192, 168, 1, 50);
+      net.server4 = Ipv4Address::make(203, 0, 113, 5);
+      net.advertised4 = gateway->external;
+      mapper = std::make_unique<PortMapper>(allocator, random);
+    }
     server = std::make_unique<FakeFtpServer>(net, 21);
     FtpEnvironment environment;
     environment.random = &random;
@@ -853,9 +898,11 @@ struct World {
     fs = std::make_unique<FtpFileSystem>(network, allocator, environment);
     fs->set_security(host, FtpSecurity::Plain);
     if (login) fs->set_credentials(host, "alice", "secret");
+    if (mapper) fs->set_port_mapper(mapper.get());
   }
   ~World() {
     fs.reset();
+    mapper.reset();
     server.reset();
   }
 };
@@ -1596,7 +1643,8 @@ static void test_metadata() {
 }
 
 // One round of everything, whatever comes of it.
-static void exercise(World& w) {
+static void exercise(World& w, const std::string& host = "10.0.0.5") {
+  const std::string root = "/" + host;
   std::vector<DirectoryEntry> entries;
   std::string data;
   DirectoryEntry e;
@@ -1607,16 +1655,16 @@ static void exercise(World& w) {
   change.modified = 1000000000;
   change.set_unix_mode = true;
   change.unix_mode = 0600;
-  (void)w.fs->home_folder("10.0.0.5", &home);
-  (void)list(*w.fs, "/10.0.0.5", &entries);
-  (void)w.fs->stat("/10.0.0.5/hello.txt", &e);
-  (void)read_all(*w.fs, "/10.0.0.5/hello.txt", &data);
-  (void)write_all(*w.fs, "/10.0.0.5/w.txt", "written");
-  (void)w.fs->set_metadata("/10.0.0.5/hello.txt", change);
-  (void)w.fs->create_directory("/10.0.0.5/d");
-  (void)w.fs->rename("/10.0.0.5/w.txt", "/10.0.0.5/d/w.txt");
-  (void)w.fs->remove("/10.0.0.5/d/w.txt");
-  (void)w.fs->remove("/10.0.0.5/d");
+  (void)w.fs->home_folder(view_of(host), &home);
+  (void)list(*w.fs, root, &entries);
+  (void)w.fs->stat(view_of(root + "/hello.txt"), &e);
+  (void)read_all(*w.fs, root + "/hello.txt", &data);
+  (void)write_all(*w.fs, root + "/w.txt", "written");
+  (void)w.fs->set_metadata(view_of(root + "/hello.txt"), change);
+  (void)w.fs->create_directory(view_of(root + "/d"));
+  (void)w.fs->rename(view_of(root + "/w.txt"), view_of(root + "/d/w.txt"));
+  (void)w.fs->remove(view_of(root + "/d/w.txt"));
+  (void)w.fs->remove(view_of(root + "/d"));
 }
 
 static void test_broken_replies() {
@@ -2005,6 +2053,353 @@ static void test_threads() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------------- active mode behind NAT
+
+// The ports the PORT commands in the server's log named.
+static std::vector<uint16_t> port_arguments(FakeFtpServer& server) {
+  std::lock_guard<std::recursive_mutex> lock(server.net.m);
+  std::vector<uint16_t> ports;
+  for (const std::string& l : server.log) {
+    unsigned h[6] = {};
+    if (sscanf(l.c_str(), "PORT %u,%u,%u,%u,%u,%u", &h[0], &h[1], &h[2], &h[3], &h[4], &h[5]) == 6) ports.push_back(static_cast<uint16_t>(h[4] * 256 + h[5]));
+  }
+  return ports;
+}
+
+static void test_nat() {
+  static const char* const kHost = "203.0.113.5";
+  const std::string root = std::string("/") + kHost;
+  {   // who is behind NAT
+    const auto v4 = [](uint8_t a, uint8_t b, uint8_t c, uint8_t d) { return IpAddress(Ipv4Address::make(a, b, c, d)); };
+    const IpAddress internet = v4(203, 0, 113, 5);
+    CHECK(FtpFileSystem::behind_nat(v4(192, 168, 1, 50), internet) && FtpFileSystem::behind_nat(v4(10, 1, 2, 3), internet) && FtpFileSystem::behind_nat(v4(172, 16, 0, 1), internet));
+    CHECK(FtpFileSystem::behind_nat(v4(172, 31, 255, 254), internet) && FtpFileSystem::behind_nat(v4(100, 64, 0, 1), internet) && FtpFileSystem::behind_nat(v4(100, 127, 255, 254), internet));
+    CHECK(FtpFileSystem::behind_nat(v4(169, 254, 7, 7), internet));
+    // A public address of one's own; the neighbours of the private ranges.
+    CHECK(!FtpFileSystem::behind_nat(v4(198, 51, 100, 2), internet) && !FtpFileSystem::behind_nat(v4(172, 15, 0, 1), internet) && !FtpFileSystem::behind_nat(v4(172, 32, 0, 1), internet));
+    CHECK(!FtpFileSystem::behind_nat(v4(100, 63, 0, 1), internet) && !FtpFileSystem::behind_nat(v4(100, 128, 0, 1), internet) && !FtpFileSystem::behind_nat(v4(11, 0, 0, 1), internet));
+    CHECK(!FtpFileSystem::behind_nat(v4(192, 169, 0, 1), internet) && !FtpFileSystem::behind_nat(v4(169, 253, 0, 1), internet));
+    // A server that is not on the internet: the same network, this machine, a link-local one, none at all.
+    const IpAddress home = v4(192, 168, 1, 50);
+    CHECK(!FtpFileSystem::behind_nat(home, v4(192, 168, 1, 9)) && !FtpFileSystem::behind_nat(home, v4(10, 0, 0, 5)) && !FtpFileSystem::behind_nat(home, v4(127, 0, 0, 1)));
+    CHECK(!FtpFileSystem::behind_nat(home, v4(169, 254, 1, 1)) && !FtpFileSystem::behind_nat(home, v4(100, 64, 1, 1)) && !FtpFileSystem::behind_nat(home, v4(0, 0, 0, 0)));
+    CHECK(!FtpFileSystem::behind_nat(home, v4(224, 0, 0, 1)) && !FtpFileSystem::behind_nat(home, v4(255, 255, 255, 255)));
+    CHECK(!FtpFileSystem::behind_nat(IpAddress(kClient6), IpAddress(kServer6)) && !FtpFileSystem::behind_nat(home, IpAddress(kServer6)) && !FtpFileSystem::behind_nat(IpAddress(kClient6), internet));
+  }
+  {   // the settings
+    World w;
+    IpAddress fixed;
+    uint16_t first = 0, last = 0;
+    CHECK(w.fs->active_address("10.0.0.5", &fixed) == FtpActiveAddress::Automatic && fixed.is_unspecified());
+    w.fs->active_ports("10.0.0.5", &first, &last);
+    CHECK(first == 49152 && last == 65535);
+    w.fs->active_ports("never.seen", &first, &last);
+    CHECK(first == 49152 && last == 65535 && w.fs->active_address("never.seen") == FtpActiveAddress::Automatic);
+    CHECK(!w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Fixed) && !w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Fixed, IpAddress(Ipv4Address::make(224, 0, 0, 1))));
+    CHECK(w.fs->active_address("10.0.0.5") == FtpActiveAddress::Automatic);
+    CHECK(w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Fixed, IpAddress(Ipv4Address::make(198, 51, 100, 77))));
+    CHECK(w.fs->active_address("10.0.0.5", &fixed) == FtpActiveAddress::Fixed && fixed == IpAddress(Ipv4Address::make(198, 51, 100, 77)));
+    CHECK(w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Interface) && w.fs->active_address("10.0.0.5", &fixed) == FtpActiveAddress::Interface && fixed.is_unspecified());
+    CHECK(w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Mapped) && w.fs->active_address("10.0.0.5") == FtpActiveAddress::Mapped);
+    CHECK(!w.fs->set_active_ports("10.0.0.5", 0, 100) && !w.fs->set_active_ports("10.0.0.5", 5001, 5000));
+    w.fs->active_ports("10.0.0.5", &first, &last);
+    CHECK(first == 49152 && last == 65535);
+    CHECK(w.fs->set_active_ports("10.0.0.5", 50000, 50009));
+    w.fs->active_ports("10.0.0.5", &first, &last);
+    CHECK(first == 50000 && last == 50009 && w.fs->security("10.0.0.5") == FtpSecurity::Plain);   // (the other settings stay)
+    w.fs->forget("10.0.0.5");
+    w.fs->active_ports("10.0.0.5", &first, &last);
+    CHECK(first == 49152 && w.fs->active_address("10.0.0.5") == FtpActiveAddress::Automatic);
+  }
+  // Behind a router of each kind: the server is told the router's outer address and the port mapped there, connects to it, and the
+  // mapping is gone when the data connection is.
+  for (const char* speaks : {"pcp", "natpmp", "upnp", "upnp2", "pcp natpmp upnp"}) {
+    World w(kHost, true, speaks);
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    std::vector<DirectoryEntry> entries;
+    std::string data;
+    CHECK(list(*w.fs, root, &entries) == Status::Ok && entries.size() == 4);
+    CHECK(w.gateway->maps == 1 && w.gateway->unmaps == 1 && w.gateway->mapping_count() == 0);
+    CHECK(read_all(*w.fs, root + "/sub/inner.txt", &data) == Status::Ok && data == "nested");
+    CHECK(write_all(*w.fs, root + "/sub/new.bin", pattern(50000, 3)) == Status::Ok && w.server->file("/sub/new.bin") == pattern(50000, 3));
+    CHECK(w.server->count("PORT 203,0,113,7,") >= 3 && w.server->count("PORT") == w.server->count("PORT 203,0,113,7,") && w.server->count("EPRT") == 0);
+    CHECK(w.server->count("EPSV") == 0 && w.server->count("PASV") == 0 && w.server->through_gateway >= 3);
+    CHECK(w.gateway->maps >= 3 && w.gateway->maps == w.gateway->unmaps && w.gateway->mapping_count() == 0 && w.net.client_listeners.empty());
+    // The mapping is there for as long as the data connection: a file in the middle of being read holds it.
+    {
+      w.server->files["/big.bin"].data = pattern(300000, 9);
+      UniquePointer<IFile> file;
+      CHECK(w.fs->open_file(view_of(root + "/big.bin"), OpenMode::Read, &file) == Status::Ok);
+      std::vector<uint8_t> buffer(1000);
+      uint64_t got = 0;
+      CHECK(file && file->read(0, ByteView(buffer.data(), buffer.size()), &got) == Status::Ok && got > 0);
+      CHECK(w.gateway->mapping_count() == 1 && w.gateway->renewals == 0);
+      // Half of the mapping's hour later it is asked for again (a router that gives permanent leases has nothing to renew).
+      w.net.clock += 1900 * 1000;
+      CHECK(file->read(got, ByteView(buffer.data(), buffer.size()), &got) == Status::Ok && got > 0);
+      CHECK(w.gateway->mapping_count() == 1 && w.gateway->renewals == 1);
+      CHECK(file->read(2000, ByteView(buffer.data(), buffer.size()), &got) == Status::Ok && w.gateway->renewals == 1);
+      file = UniquePointer<IFile>();
+      CHECK(w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+    }
+    // ... and a server that is forgotten in the middle of it gives it back too.
+    {
+      UniquePointer<IFile> file;
+      CHECK(w.fs->open_file(view_of(root + "/big.bin"), OpenMode::Read, &file) == Status::Ok);
+      std::vector<uint8_t> buffer(1000);
+      uint64_t got = 0;
+      CHECK(file && file->read(0, ByteView(buffer.data(), buffer.size()), &got) == Status::Ok && w.gateway->mapping_count() == 1);
+      w.fs->forget(kHost);
+      CHECK(w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+    }
+  }
+  {   // every way a data connection can fail to come about gives the mapping back
+    World w(kHost, true, "pcp");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    // The server never connects (425), or says it is sending and does not connect.
+    w.server->script["MLSD"] = {"425 Can't open data connection\r\n"};
+    CHECK(list(*w.fs, root) == Status::Network && w.gateway->maps == 1 && w.gateway->mapping_count() == 0 && w.net.client_listeners.empty());
+    w.server->script["MLSD"] = {"150 Here it comes\r\n", "150 Here it comes\r\n"};
+    CHECK(list(*w.fs, root) == Status::Network && w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+    // The transfer command is refused.
+    std::string data;
+    CHECK(read_all(*w.fs, root + "/missing.txt", &data) == Status::NotFound && w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps);
+    // The control connection goes while the port is being told, and while the transfer is asked for.
+    w.server->script["PORT"] = {"@close", "@close"};
+    CHECK(list(*w.fs, root) == Status::Network && w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+    w.server->script["MLSD"] = {"@close", "@close"};
+    CHECK(list(*w.fs, root) == Status::Network && w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+    // PORT is not taken (a 4xx reply: no other way is tried).
+    w.server->script["PORT"] = {"421 Busy\r\n", "421 Busy\r\n"};
+    CHECK(list(*w.fs, root) != Status::Ok && w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps);
+    // The router's port stops leading anywhere before the server connects (the router started again).
+    w.server->script.clear();
+    CHECK(list(*w.fs, root) == Status::Ok);
+    const int through = w.server->through_gateway;
+    w.gateway->lifetime_cap = 1;
+    w.gateway->mangle_udp = [&](std::vector<uint8_t>&) { w.gateway->mappings.clear(); };
+    CHECK(list(*w.fs, root) == Status::Network && w.server->through_gateway > through && w.net.client_listeners.empty());
+    w.gateway->mangle_udp = nullptr;
+    w.gateway->lifetime_cap = 0;
+    CHECK(list(*w.fs, root) == Status::Ok && w.gateway->mapping_count() == 0 && w.net.client_listeners.empty());
+  }
+  {   // the server refuses PORT and EPRT with the router's address: the mapping is given back, and passive mode it is
+    World w(kHost, true, "natpmp");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    w.server->has_port = false;
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT 203,0,113,7,") == 1 && w.server->count("EPRT |1|203.0.113.7|") == 1 && w.server->count("EPSV") == 0);
+    CHECK(w.gateway->maps == 1 && w.gateway->unmaps == 1);
+    w.server->has_eprt = false;
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("EPSV") == 1 && w.gateway->maps == 2 && w.gateway->unmaps == 2 && w.gateway->mapping_count() == 0);
+    CHECK(list(*w.fs, root) == Status::Ok && w.gateway->maps == 2 && w.net.client_listeners.empty());   // (passive for the rest of the connection)
+  }
+  {   // a router that speaks none of the protocols: found out once, then passive mode, for this connection and (remembered by the mapper) the next
+    World w(kHost, true, "");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT") == 0 && w.server->count("EPRT") == 0 && w.server->count("EPSV") == 1);
+    const int asked = w.gateway->pmp_datagrams;
+    CHECK(asked == 6 && w.net.client_listeners.empty());
+    std::string data;
+    CHECK(read_all(*w.fs, root + "/hello.txt", &data) == Status::Ok && data == "hello ftp\n" && w.gateway->pmp_datagrams == asked && w.server->count("PORT") == 0);
+    w.server->drop_next_command = true;   // (a new connection starts with active mode again: the mapper says no at once)
+    (void)list(*w.fs, root);
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->sessions >= 2 && w.gateway->pmp_datagrams == asked && w.server->count("PORT") == 0);
+    // ... and when the server has no passive mode either, that is the end of it.
+    World none(kHost, true, "");
+    none.fs->set_data_mode(kHost, FtpDataMode::Active);
+    none.server->has_epsv = none.server->has_pasv = false;
+    CHECK(list(*none.fs, root) != Status::Ok && none.server->count("PORT") == 0 && none.net.client_listeners.empty());
+  }
+  {   // a router that refuses, or has no room: passive mode too, and nothing is left mapped
+    for (uint8_t code : {pcp::kNotAuthorized, pcp::kNoResources, pcp::kNetworkFailure}) {
+      World w(kHost, true, "pcp");
+      w.fs->set_data_mode(kHost, FtpDataMode::Active);
+      w.gateway->pcp_results = {code};
+      CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT") == 0 && w.server->count("EPSV") == 1 && w.gateway->mapping_count() == 0 && w.net.client_listeners.empty());
+    }
+    World upnp(kHost, true, "upnp");
+    upnp.fs->set_data_mode(kHost, FtpDataMode::Active);
+    upnp.gateway->upnp_errors = {606};
+    CHECK(list(*upnp.fs, root) == Status::Ok && upnp.server->count("PORT") == 0 && upnp.server->count("EPSV") == 1 && upnp.gateway->mapping_count() == 0);
+    // The router gives another port than the one listened on (718 to the first): that one is told.
+    World other(kHost, true, "upnp");
+    other.fs->set_data_mode(kHost, FtpDataMode::Active);
+    other.fs->set_active_ports(kHost, 50000, 50000) ? (void)0 : (void)++g_failed;
+    other.gateway->taken = {50000};
+    CHECK(list(*other.fs, root) == Status::Ok && other.server->count("PORT 203,0,113,7,") == 1 && other.server->count("PORT 203,0,113,7,195,80") == 0);
+    CHECK(other.gateway->maps == 1 && other.gateway->unmaps == 1 && other.server->through_gateway == 1);
+  }
+  {   // passive mode asks the router for nothing
+    World w(kHost, true, "pcp upnp");
+    CHECK(list(*w.fs, root) == Status::Ok && w.gateway->pmp_datagrams == 0 && w.gateway->searches == 0 && w.server->count("EPSV") == 1);
+  }
+  {   // no mapper: Automatic is the interface's address (which this server takes, though a real one behind the router could not reach it)
+    World w(kHost, true, "pcp");
+    w.fs->set_port_mapper(nullptr);
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    w.net.advertised4 = w.net.client4;
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT 192,168,1,50,") == 1 && w.gateway->pmp_datagrams == 0);
+    // ... while Mapped without one cannot be done: passive.
+    CHECK(w.fs->set_active_address(kHost, FtpActiveAddress::Mapped));
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT") == 1 && w.server->count("EPSV") == 1 && w.net.client_listeners.empty());
+  }
+  {   // Interface: the interface's address even behind NAT, and the router is left alone
+    World w(kHost, true, "pcp");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(w.fs->set_active_address(kHost, FtpActiveAddress::Interface));
+    w.net.advertised4 = w.net.client4;
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT 192,168,1,50,") == 1 && w.gateway->pmp_datagrams == 0 && w.gateway->maps == 0);
+  }
+  {   // Fixed: the address the user named, a port of the range the user forwards, and the router is not asked
+    World w(kHost, true, "pcp upnp");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(w.fs->set_active_address(kHost, FtpActiveAddress::Fixed, IpAddress(Ipv4Address::make(198, 51, 100, 77))) && w.fs->set_active_ports(kHost, 50000, 50003));
+    w.net.advertised4 = Ipv4Address::make(198, 51, 100, 77);
+    std::string data;
+    for (int i = 0; i < 12; ++i) CHECK(read_all(*w.fs, root + "/hello.txt", &data) == Status::Ok && data == "hello ftp\n");
+    const std::vector<uint16_t> ports = port_arguments(*w.server);
+    bool in_range = ports.size() == 12, varied = false;
+    for (uint16_t port : ports) {
+      in_range = in_range && port >= 50000 && port <= 50003;
+      varied = varied || port != ports[0];
+    }
+    CHECK(in_range && varied && w.server->count("PORT 198,51,100,77,") == 12 && w.gateway->pmp_datagrams == 0 && w.gateway->searches == 0 && w.gateway->maps == 0);
+    // A range of one port: that port; taken by somebody else: no data connection.
+    CHECK(w.fs->set_active_ports(kHost, 50010, 50010));
+    w.server->clear_log();
+    CHECK(read_all(*w.fs, root + "/hello.txt", &data) == Status::Ok && w.server->count("PORT 198,51,100,77,195,90") == 1);
+    FakeSocket other(w.net);
+    CHECK(other.listen(50010));
+    CHECK(read_all(*w.fs, root + "/hello.txt", &data) == Status::Network && w.server->count("PORT") == 1);
+    other.abort();
+    CHECK(read_all(*w.fs, root + "/hello.txt", &data) == Status::Ok && w.net.client_listeners.empty());
+    // An IPv6 address for a server reached over IPv4 does not fit: the interface's.
+    CHECK(w.fs->set_active_address(kHost, FtpActiveAddress::Fixed, IpAddress(kClient6)));
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    w.net.advertised4 = w.net.client4;
+    w.server->clear_log();
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT 192,168,1,50,") == 1);
+  }
+  {   // the port range without NAT, and with a mapping: the router is asked for the same number
+    World w(kHost, true, "pcp");
+    w.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(w.fs->set_active_ports(kHost, 50020, 50020));
+    CHECK(list(*w.fs, root) == Status::Ok && w.server->count("PORT 203,0,113,7,195,100") == 1);
+  }
+  {   // Mapped: the router is asked although the addresses do not look like NAT (a private server behind another router, say)
+    World w("10.0.0.5", true, "natpmp");
+    w.net.client4 = kClient4;
+    w.net.server4 = kServer4;
+    w.fs->set_data_mode("10.0.0.5", FtpDataMode::Active);
+    CHECK(w.fs->set_active_address("10.0.0.5", FtpActiveAddress::Mapped));
+    w.fs->set_data_mode("10.0.0.5", FtpDataMode::Active);
+    CHECK(list(*w.fs, "/10.0.0.5") == Status::Ok && w.server->count("PORT 203,0,113,7,") == 1 && w.gateway->maps == 1 && w.gateway->unmaps == 1);
+  }
+  {   // not behind NAT (a private server on the same network, a public address of one's own): as ever, and the router is not asked
+    World w("10.0.0.5", true, "pcp upnp");
+    w.net.client4 = kClient4;
+    w.net.server4 = kServer4;
+    w.net.advertised4 = kClient4;
+    w.fs->set_data_mode("10.0.0.5", FtpDataMode::Active);
+    std::string data;
+    CHECK(list(*w.fs, "/10.0.0.5") == Status::Ok && read_all(*w.fs, "/10.0.0.5/hello.txt", &data) == Status::Ok);
+    CHECK(w.server->count("PORT 10,0,0,2,") == 2 && w.gateway->pmp_datagrams == 0 && w.gateway->searches == 0 && w.gateway->maps == 0);
+    World open(kHost, true, "pcp upnp");
+    open.net.client4 = open.net.advertised4 = Ipv4Address::make(198, 51, 100, 2);
+    open.fs->set_data_mode(kHost, FtpDataMode::Active);
+    CHECK(list(*open.fs, root) == Status::Ok && open.server->count("PORT 198,51,100,2,") == 1 && open.gateway->pmp_datagrams == 0);
+  }
+  {   // IPv6 has no NAT: EPRT with the interface's address, whatever is set for IPv4
+    World w("[2001:db8::5]", true, "pcp upnp");
+    w.fs->set_data_mode("[2001:db8::5]", FtpDataMode::Active);
+    CHECK(list(*w.fs, "/[2001:db8::5]") == Status::Ok && w.server->count("EPRT |2|2001:db8:0:0:0:0:0:2|") == 1 && w.gateway->pmp_datagrams == 0 && w.gateway->searches == 0);
+    CHECK(w.fs->set_active_address("[2001:db8::5]", FtpActiveAddress::Mapped));
+    w.fs->set_data_mode("[2001:db8::5]", FtpDataMode::Active);
+    CHECK(list(*w.fs, "/[2001:db8::5]") == Status::Ok && w.server->count("EPRT |2|2001:db8:0:0:0:0:0:2|") == 2 && w.gateway->pmp_datagrams == 0);
+    CHECK(w.fs->set_active_address("[2001:db8::5]", FtpActiveAddress::Fixed, IpAddress(Ipv4Address::make(198, 51, 100, 77))));
+    w.fs->set_data_mode("[2001:db8::5]", FtpDataMode::Active);
+    CHECK(list(*w.fs, "/[2001:db8::5]") == Status::Ok && w.server->count("EPRT |2|2001:db8:0:0:0:0:0:2|") == 3);
+  }
+  {   // through a proxy active mode stays impossible, mapper or not
+    World w("ftp.test", true, "pcp");
+    FakeProxy proxy(w.net);
+    ProxySettings settings(w.allocator);
+    settings.kind = ProxyKind::Socks5;
+    settings.port = 1080;
+    CHECK(settings.host.assign("10.0.0.9"));
+    w.fs->set_proxy("ftp.test", settings);
+    w.fs->set_data_mode("ftp.test", FtpDataMode::Active);
+    CHECK(w.fs->set_active_address("ftp.test", FtpActiveAddress::Mapped));
+    w.fs->set_data_mode("ftp.test", FtpDataMode::Active);
+    CHECK(list(*w.fs, "/ftp.test") == Status::Unsupported && w.server->count("PORT") == 0 && w.gateway->pmp_datagrams == 0);
+  }
+  // Replies cut short and with bits flipped, with every data connection going through the router: whatever the calls answer, no mapping
+  // and no listening port is left behind.
+  {
+    uint64_t replies = 0;
+    {
+      World w(kHost, true, "pcp");
+      w.fs->set_data_mode(kHost, FtpDataMode::Active);
+      exercise(w, kHost);
+      replies = w.server->replies;
+      CHECK(replies > 25 && w.gateway->maps >= 3 && w.gateway->maps == w.gateway->unmaps);
+    }
+    int runs = 0;
+    for (uint64_t at = 0; at < replies; ++at) {
+      for (int kind = 0; kind < 6; ++kind) {
+        World w(kHost, true, kind % 2 ? "upnp" : "pcp");
+        w.fs->set_data_mode(kHost, FtpDataMode::Active);
+        w.server->fault_at = static_cast<int64_t>(at);
+        static constexpr int kCuts[3] = {0, 3, 1000000};
+        static constexpr int kFlips[3] = {5, 8 + 2, 32 + 1};
+        if (kind < 3) w.server->fault_cut = kCuts[kind];
+        else w.server->fault_flip = kFlips[kind - 3];
+        exercise(w, kHost);
+        w.server->fault_at = -1;
+        w.server->script.clear();
+        if (w.gateway->mapping_count() != 0 || w.gateway->maps != w.gateway->unmaps) printf("  reply %llu, kind %d: a mapping is left\n", static_cast<unsigned long long>(at), kind);
+        CHECK(w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.net.client_listeners.empty());
+        std::vector<DirectoryEntry> entries;
+        Status s = list(*w.fs, root, &entries);
+        if (s != Status::Ok) s = list(*w.fs, root, &entries);
+        CHECK(s == Status::Ok && find(entries, "hello.txt") && w.gateway->mapping_count() == 0);
+        ++runs;
+      }
+    }
+    CHECK(runs > 150);
+  }
+  {   // several connections, each with data connections of its own through the router, from several threads
+    constexpr int kThreads = 4;
+    for (const char* speaks : {"pcp", "upnp2"}) {
+      World w(kHost, true, speaks);
+      w.fs->set_data_mode(kHost, FtpDataMode::Active);
+      w.fs->set_connection_limit(kHost, kThreads);
+      std::vector<std::string> contents;
+      for (int i = 0; i < kThreads; ++i) {
+        contents.push_back(pattern(100000 + i * 1000, 200 + i));
+        std::lock_guard<std::recursive_mutex> lock(w.net.m);
+        w.server->files["/file" + std::to_string(i)].data = contents.back();
+      }
+      std::atomic<int> wrong{0};
+      std::vector<std::thread> threads;
+      for (int i = 0; i < kThreads; ++i) {
+        threads.emplace_back([&, i] {
+          for (int round = 0; round < 6; ++round) {
+            std::string data;
+            if (read_all(*w.fs, root + "/file" + std::to_string(i), &data, 10000) != Status::Ok || data != contents[i]) ++wrong;
+            if (write_all(*w.fs, root + "/up" + std::to_string(i), contents[i]) != Status::Ok) ++wrong;
+            if (list(*w.fs, root) != Status::Ok) ++wrong;
+          }
+        });
+      }
+      for (std::thread& t : threads) t.join();
+      CHECK(wrong.load() == 0 && w.server->count("PORT 203,0,113,7,") == w.server->count("PORT") && w.server->count("EPSV") == 0);
+      CHECK(w.gateway->mapping_count() == 0 && w.gateway->maps == w.gateway->unmaps && w.gateway->maps >= kThreads * 18 && w.net.client_listeners.empty());
+    }
+  }
+}
+
 int main() {
   test_parsers();
   test_login();
@@ -2018,6 +2413,7 @@ int main() {
   test_proxy();
   test_connections();
   test_threads();
+  test_nat();
   if (g_failed) {
     printf("FtpTest: %d FAILED\n", g_failed.load());
     return 1;

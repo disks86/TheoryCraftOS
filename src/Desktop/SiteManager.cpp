@@ -322,6 +322,7 @@ void SiteManager::update_controls() {
         break;
       case SiteLogon::KeyFile: note = "If the key has a passphrase, it is asked for when you connect."; break;
       case SiteLogon::Interactive: note = "The server's questions are asked when you connect."; break;
+      case SiteLogon::Agent: note = "The keys in the key agent sign in. Add them with File > Key Agent."; break;
     }
   }
   if (!note_.text().equals(note)) note_.set_text(note);
@@ -440,7 +441,7 @@ bool SiteManager::check(uint64_t index) {
     return false;
   }
   if (site_logon_needs_sftp(site.logon) && site.protocol != SiteProtocol::Sftp) {
-    complain(index, "A key file and the server's own questions work with SFTP only. Choose another way to sign in.");
+    complain(index, "A key file, the key agent and the server's own questions work with SFTP only. Choose another way to sign in.");
     return false;
   }
   if (site.logon == SiteLogon::KeyFile && (site.key_file.empty() || !TransferSites::valid_key_file(site.key_file.view()))) {

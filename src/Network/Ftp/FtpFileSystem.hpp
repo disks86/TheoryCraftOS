@@ -40,6 +40,14 @@
 // and directly or through a proxy (set_proxy(): SOCKS5, SOCKS4a or HTTP CONNECT, for the control
 // and the passive data connections alike).
 //
+// Active mode from behind a NAT router: the server must be told an address it can reach, which the interface's own is not then. With a
+// port mapper (set_port_mapper()) and FtpActiveAddress::Automatic, a machine whose own IPv4 address is a private one (RFC 1918, 100.64/10,
+// 169.254/16) while the server's is a public one asks its router for a port that leads to the listening port (PCP, NAT-PMP or UPnP: see
+// PortMapper.hpp) and tells the server the router's outer address and that port; the mapping is given back when the data connection is
+// over, however it ends. A router that gives no mapping makes the connection use passive mode instead, as a server that refuses PORT
+// does. FtpActiveAddress::Fixed tells the server an address the user names (with the router forwarding the ports of set_active_ports()
+// by hand), Mapped asks the router whatever the addresses look like, Interface never does. Over IPv6 there is no NAT to get through.
+//
 // One connection is kept per server unless set_connection_limit() allows more. With more, calls from different threads use different
 // connections and do not wait for each other; a file in the middle of a transfer keeps its connection (and its data connection) for itself
 // as long as there are others. When every connection is in the middle of a call, the next call waits; when the only ones left are held by
@@ -56,6 +64,7 @@
 #include "FileSystem/IFileSystem.hpp"
 #include "Kernel/Sync.hpp"
 #include "Network/HostTrust.hpp"
+#include "Network/PortMapping/IPortMapper.hpp"
 #include "Network/Proxy/ProxyConnector.hpp"
 #include "Network/ServerNetwork.hpp"
 #include "Network/Tls/TlsSocket.hpp"
@@ -78,6 +87,14 @@ enum class FtpSecurity : uint8_t {
 enum class FtpDataMode : uint8_t {
   Passive,       // this machine connects to a port the server names (EPSV, PASV)
   Active,        // the server connects to a port this machine names (PORT, EPRT)
+};
+
+// Which address a server is told to connect to in active mode (FtpFileSystem::set_active_address).
+enum class FtpActiveAddress : uint8_t {
+  Automatic,     // the interface's own, or (behind a NAT router, with a port mapper) the router's outer address and a port mapped there
+  Interface,     // the interface's own, always
+  Mapped,        // the router's outer address and a mapped port, always (for a NAT that the addresses do not give away); IPv4 only
+  Fixed,         // the address given, with the listening port as it is: the user has the router forward the ports of set_active_ports()
 };
 
 // What a server's FEAT reply (RFC 2389) says it can do, as far as it matters here.
@@ -122,6 +139,19 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   // possible through a proxy: transfers then fail with Status::Unsupported.
   void set_data_mode(StringView host, FtpDataMode mode);
   FtpDataMode data_mode(StringView host);
+  // Where the mappings of active mode behind a NAT router come from (see above), for every server; null (as before this is called): there
+  // are none, and Automatic is Interface. The mapper must outlive the filesystem and the files opened through it.
+  void set_port_mapper(IPortMapper* mapper);
+  // The address `host` is told to connect to in active mode, from now on (Automatic until this is called); its connections are dropped.
+  // `fixed` is for Fixed: an IPv4 address for a server reached over IPv4, an IPv6 one for a server reached over IPv6 (a server reached
+  // the other way is told the interface's address). False, and nothing changed, for Fixed without an address.
+  [[nodiscard]] bool set_active_address(StringView host, FtpActiveAddress mode, const IpAddress& fixed = IpAddress());
+  // What set_active_address() chose for `host` (*fixed, if given: the address of Fixed, else unspecified).
+  FtpActiveAddress active_address(StringView host, IpAddress* fixed = nullptr);
+  // The ports `host`'s active mode listens on, `first` to `last` (49152 to 65535 until this is called): one of them, picked at random, for
+  // each data connection. Its connections are dropped. False, and nothing changed, for first 0 or first above last.
+  [[nodiscard]] bool set_active_ports(StringView host, uint16_t first, uint16_t last);
+  void active_ports(StringView host, uint16_t* first, uint16_t* last);
   // How many connections `host` may have at once, 1 to 10 (values outside are brought into that range; 1 until this is called). With more than
   // one, transfers and other calls made from different threads run side by side. Connections above a lowered limit close as they fall idle.
   void set_connection_limit(StringView host, uint32_t limit);
@@ -152,6 +182,9 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   filesystem::Status flush() override { return filesystem::Status::Ok; }
 
   // For the tests.
+  // A machine with the address `local` that talks to `peer` is behind a NAT router: `local` is a private IPv4 address (10/8, 172.16/12,
+  // 192.168/16, 100.64/10, 169.254/16) and `peer` a public one (none of those, nor loopback, multicast, broadcast or unspecified).
+  [[nodiscard]] static bool behind_nat(const IpAddress& local, const IpAddress& peer);
   // What a failed command's reply code means for a file operation.
   static filesystem::Status map_reply(uint32_t code);
   // One line of a "LIST" answer (Unix "ls -l" style or Windows style) or of an "MLSD" answer; false for a line that is not an entry (or is "." / "..").
@@ -196,10 +229,21 @@ class FtpFileSystem final : public filesystem::IFileSystem {
    protected:
     ~Transfer() = default;
   };
+  // A port of the NAT router that leads to a listening port of this machine: given back to the router when the last holder lets go of it.
+  struct Mapped {
+    Mapped(IPortMapper& m, const PortMapping& p, uint64_t now_ms) : mapper(m), mapping(p), checked_ms(now_ms) {}
+    ~Mapped() { (void)mapper.unmap(mapping); }
+    Mapped(const Mapped&) = delete;
+    Mapped& operator=(const Mapped&) = delete;
+    IPortMapper& mapper;
+    PortMapping mapping;
+    uint64_t checked_ms;          // when it was made or last renewed (or that was last tried)
+  };
   struct Data {
     SharedPointer<ITcpSocket> socket;
     TlsSocket* tls = nullptr;     // the same object when the connection is encrypted
     SharedPointer<ITcpSocket> listener;   // active mode: where the server connects to, until it has
+    SharedPointer<Mapped> mapped;         // active mode behind NAT: the router's port for it, for as long as the data connection lives
     bool open() const { return socket.get() != nullptr; }
   };
   // What is set for a server. Never changed once a Server points to it: a setter puts a changed copy in its place, so that a call that is
@@ -215,6 +259,9 @@ class FtpFileSystem final : public filesystem::IFileSystem {
     bool has_login = false;
     FtpSecurity security = FtpSecurity::Auto;
     FtpDataMode data_mode = FtpDataMode::Passive;
+    FtpActiveAddress active_address = FtpActiveAddress::Automatic;
+    IpAddress fixed_address;      // for FtpActiveAddress::Fixed
+    uint16_t active_first = 49152, active_last = 65535;   // the ports active mode listens on
     ProxySettings proxy;
   };
   struct Server;
@@ -302,6 +349,8 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   filesystem::Status open_passive(Connection& c, Data* data, bool* refused);
   filesystem::Status open_active(Connection& c, Data* data, bool* refused);
   filesystem::Status accept_data(Connection& c, Data* data);
+  // Asks for more time for the data connection's mapping when half of it is over (transfers that take longer than a mapping lasts).
+  void keep_mapping(Connection& c, Data& data);
   // Opens a data connection and starts `verb path` on it (after REST `rest` if that is above 0); the transfer is then under way.
   // *verb_unknown: the server does not know the verb (500 or 502 to it).
   filesystem::Status start_transfer(Connection& c, StringView verb, StringView path, uint64_t rest, Data* data, bool* verb_unknown = nullptr);
@@ -316,6 +365,7 @@ class FtpFileSystem final : public filesystem::IFileSystem {
   IServerNetwork& network_;
   allocators::IAllocator& allocator_;
   FtpEnvironment environment_;
+  IPortMapper* mapper_ = nullptr;           // (read and written atomically)
   mutable kernel::Mutex mutex_;             // the servers, their settings, and which connection is whose; never held while the network is waited for
   kernel::ConditionVariable idle_;          // a connection was released
   List<SharedPointer<Server>> servers_;

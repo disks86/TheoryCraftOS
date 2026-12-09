@@ -18,7 +18,8 @@
 
 // An SSH server with an SFTP subsystem for host tests, as a fakenet::IPeer: it answers inside the client's send(), so it needs no thread.
 // Transport: curve25519-sha256, an ssh-ed25519 host key, aes128-ctr with hmac-sha2-256-etm@openssh.com, the RFC 8308 extension list.
-// Logins: "none", "publickey" (signatures are really checked: Ed25519, RSA with SHA-1/256/512, ECDSA on P-256/384/521), "password" (with
+// Logins: "none", "publickey" (signatures are really checked: Ed25519, RSA with SHA-1/256/512, ECDSA on P-256/384/521, DSA, the security key
+// kinds, and OpenSSH certificates of all of them: the authority's signature, its being trusted, the validity and the principals), "password" (with
 // expiry and change), "keyboard-interactive" (scripted rounds), several methods in a row (partial success), banners. Files: a tree in
 // memory shared by every connection of a Store (guarded by its mutex), with Unix modes and times. What the clients did is written to the
 // Store's journal for the tests to look at.
@@ -30,6 +31,7 @@
 #include <vector>
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Dsa.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Rsa.hpp"
 #include "FakeNet.hpp"
@@ -111,7 +113,92 @@ inline bool verify_user_signature(const std::string& algorithm, const Bytes& blo
     hash(c.hash, view(data), digest);
     return ecdsa_verify(c.curve, view(point), digest, hash_size(c.hash), view(rp), view(sp));
   }
+  if (key_type == "ssh-dss") {   // RFC 4253 6.6: SHA-1, r and s as 160 bit numbers one after the other
+    const Bytes p = key.mpint(), q = key.mpint(), g = key.mpint(), y = key.mpint(), s = sig.str();
+    if (algorithm != "ssh-dss" || !key.ok || !sig.ok || sig.at != signature.size() || s.size() != 40 || q.size() != 20 || g.size() > p.size() || p.size() < 64) return false;
+    Bytes g_padded(p.size() - g.size(), 0);
+    g_padded.insert(g_padded.end(), g.begin(), g.end());
+    uint8_t digest[kMaxHashSize];
+    hash(HashKind::Sha1, view(data), digest);
+    return dsa_verify(DsaDomain{view(p), view(q), view(g_padded)}, view(y), ConstByteView(digest, 20), view(s));
+  }
+  if (key_type == "sk-ssh-ed25519@openssh.com" || key_type == "sk-ecdsa-sha2-nistp256@openssh.com") {
+    // PROTOCOL.u2f: the authenticator signed SHA-256(application) || flags || counter || SHA-256(data); a touch is wanted (flags & 1).
+    const bool ed = key_type[3] == 's';
+    if (!ed) key.text();
+    const Bytes pk = key.str();
+    const std::string application = key.text();
+    const Bytes inner = sig.str();
+    const uint8_t flags = sig.u8();
+    const uint32_t counter = sig.u32();
+    if (algorithm != key_type || !key.ok || !sig.ok || sig.at != signature.size() || !(flags & 1)) return false;
+    Bytes message = sha256(Bytes(application.begin(), application.end()));
+    message.push_back(flags);
+    for (int shift = 24; shift >= 0; shift -= 8) message.push_back(static_cast<uint8_t>(counter >> shift));
+    const Bytes data_hash = sha256(data);
+    message.insert(message.end(), data_hash.begin(), data_hash.end());
+    if (ed) return pk.size() == 32 && inner.size() == 64 && ed25519_verify(pk.data(), view(message), inner.data());
+    Reader rs(inner);
+    const Bytes r = rs.mpint(), s = rs.mpint();
+    if (!rs.ok || rs.at != inner.size() || r.size() > 32 || s.size() > 32) return false;
+    Bytes rp(32 - r.size(), 0), sp(32 - s.size(), 0);
+    rp.insert(rp.end(), r.begin(), r.end());
+    sp.insert(sp.end(), s.begin(), s.end());
+    const Bytes digest = sha256(message);
+    return ecdsa_verify(EcCurve::P256, view(pk), digest.data(), 32, view(rp), view(sp));
+  }
   return false;
+}
+
+// An OpenSSH certificate as a server checks it (PROTOCOL.certkeys), written apart from the client's own reader: the blob taken to pieces,
+// the authority's signature over everything before it verified, and the certified key rebuilt as a plain public key blob.
+struct Certificate {
+  std::string type;                 // "ssh-ed25519-cert-v01@openssh.com"
+  Bytes key;                        // the certified key as a plain public key blob
+  uint64_t serial = 0, valid_after = 0, valid_before = 0;
+  uint32_t kind = 0;                // 1 user, 2 host
+  std::string key_id;
+  std::vector<std::string> principals;
+  Bytes authority;
+  bool signature_good = false;
+};
+inline bool parse_certificate(const Bytes& blob, Certificate* out) {
+  static const std::string kSuffix = "-cert-v01@openssh.com";
+  Reader r(blob);
+  out->type = r.text();
+  if (!r.ok || out->type.size() <= kSuffix.size() || out->type.compare(out->type.size() - kSuffix.size(), kSuffix.size(), kSuffix) != 0) return false;
+  std::string plain = out->type.substr(0, out->type.size() - kSuffix.size());
+  if (plain.compare(0, 3, "sk-") == 0) plain += "@openssh.com";
+  r.str();   // nonce
+  Writer key;
+  key.str(plain);
+  // The key's own fields are copied as they are: so many strings (numbers are strings too).
+  const int fields = plain == "ssh-ed25519" ? 1 : plain == "ssh-rsa" ? 2 : plain == "ssh-dss" ? 4 : plain == "sk-ssh-ed25519@openssh.com" ? 2 :
+                     plain == "sk-ecdsa-sha2-nistp256@openssh.com" ? 3 : plain.compare(0, 11, "ecdsa-sha2-") == 0 ? 2 : -1;
+  if (fields < 0) return false;
+  for (int i = 0; i < fields; ++i) key.str(r.str());
+  out->key = key.b;
+  out->serial = r.u64();
+  out->kind = r.u32();
+  out->key_id = r.text();
+  const Bytes principals = r.str();
+  out->valid_after = r.u64();
+  out->valid_before = r.u64();
+  r.str();   // critical options
+  r.str();   // extensions
+  r.str();   // reserved
+  out->authority = r.str();
+  if (!r.ok) return false;
+  const Bytes signed_part(blob.begin(), blob.begin() + r.at);
+  const Bytes signature = r.str();
+  if (!r.ok || r.at != blob.size()) return false;
+  Reader names(principals);
+  while (names.ok && names.at < principals.size()) out->principals.push_back(names.text());
+  if (!names.ok) return false;
+  Reader sig(signature);
+  const std::string format = sig.text();
+  out->signature_good = sig.ok && verify_user_signature(format, out->authority, signature, signed_part);
+  return true;
 }
 
 struct InteractiveRound {
@@ -136,6 +223,8 @@ struct Store {
   std::string user = "alice";
   std::string password = "secret";                // empty: no password method
   std::vector<Bytes> keys;                        // the public keys that may log in
+  std::vector<Bytes> cert_authorities;            // the authorities whose user certificates may log in (public key blobs)
+  uint64_t now = 1750000000;                      // the server's clock, for the certificates' validity (seconds since 1970)
   std::vector<InteractiveRound> interactive;      // empty: no keyboard-interactive method
   std::vector<std::string> sequence;              // methods wanted one after the other (partial success); empty: any one will do
   std::string methods_override;                   // what a refusal lists, if not what follows from the above
@@ -420,7 +509,7 @@ class Server final : public fakenet::IPeer {
     if (stage_ < store_->sequence.size()) return store_->sequence[stage_];
     std::string list;
     auto add = [&](const char* name) { if (!list.empty()) list += ","; list += name; };
-    if (!store_->keys.empty()) add("publickey");
+    if (!store_->keys.empty() || !store_->cert_authorities.empty()) add("publickey");
     if (!store_->interactive.empty()) add("keyboard-interactive");
     if (!store_->password.empty()) add("password");
     return list;
@@ -471,7 +560,31 @@ class Server final : public fakenet::IPeer {
       const size_t signed_end = r.at;
       bool listed = false;
       for (const Bytes& k : store_->keys) listed = listed || k == blob;
-      const bool algorithm_ok = network::ssh_list_has(StringView(store_->sig_algs.data(), store_->sig_algs.size()), StringView(algorithm.data(), algorithm.size()));
+      bool algorithm_ok = network::ssh_list_has(StringView(store_->sig_algs.data(), store_->sig_algs.size()), StringView(algorithm.data(), algorithm.size()));
+      // A certificate (TrustedUserCAKeys): the key is not listed; the authority that signed for it is. Everything a server looks at is
+      // checked: the authority's signature, that it is a user certificate, valid now, and good for this user. The signature of the
+      // request is then the plain kind, made with the certified key.
+      static const std::string kCertSuffix = "-cert-v01@openssh.com";
+      const bool certificate = algorithm.size() > kCertSuffix.size() && algorithm.compare(algorithm.size() - kCertSuffix.size(), kCertSuffix.size(), kCertSuffix) == 0;
+      std::string signature_format = algorithm;
+      Bytes signing_key = blob;
+      if (certificate) {
+        signature_format = algorithm.substr(0, algorithm.size() - kCertSuffix.size());
+        if (signature_format.compare(0, 3, "sk-") == 0) signature_format += "@openssh.com";
+        Certificate cert;
+        bool good = parse_certificate(blob, &cert) && cert.signature_good && cert.kind == 1;
+        bool trusted = false;
+        for (const Bytes& authority : store_->cert_authorities) trusted = trusted || authority == cert.authority;
+        bool principal = cert.principals.empty();
+        for (const std::string& name : cert.principals) principal = principal || name == user;
+        // (The algorithm names the certificate's type, but for RSA, whose three signature algorithms share one type.)
+        const std::string expected_type = signature_format.compare(0, 9, "rsa-sha2-") == 0 ? "ssh-rsa" + kCertSuffix : algorithm;
+        good = good && trusted && principal && cert.type == expected_type && store_->now >= cert.valid_after && store_->now < cert.valid_before;
+        if (cert.signature_good && !good) store_->note("certificate refused");
+        listed = good;
+        signing_key = cert.key;
+        algorithm_ok = network::ssh_list_has(StringView(store_->sig_algs.data(), store_->sig_algs.size()), StringView(signature_format.data(), signature_format.size()));
+      }
       if (!has_signature) {
         store_->note("publickey-query " + algorithm);
         if (!known_user || !listed || !algorithm_ok) { refuse(); return true; }
@@ -488,7 +601,7 @@ class Server final : public fakenet::IPeer {
       if (store_->flip_session_id) session[0] ^= 1;
       Bytes data = Writer().str(session).b;
       data.insert(data.end(), p.begin(), p.begin() + signed_end);
-      const bool good = known_user && listed && algorithm_ok && verify_user_signature(algorithm, blob, signature, data);
+      const bool good = known_user && listed && algorithm_ok && verify_user_signature(signature_format, signing_key, signature, data);
       store_->note(std::string("publickey-signed ") + algorithm + (good ? " ok" : " bad"));
       if (good) passed("publickey");
       else refuse();

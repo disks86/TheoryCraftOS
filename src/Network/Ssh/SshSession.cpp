@@ -21,6 +21,7 @@
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Rsa.hpp"
 #include "Kernel/Thread.hpp"
+#include "Network/Ssh/SshAgent.hpp"
 #include "Network/Ssh/SshWire.hpp"
 #include "Utility/Move.hpp"
 
@@ -686,36 +687,15 @@ SshSession::AuthStep SshSession::try_public_key(const SshLogin& login, Status* s
     *stop = Status::OutOfMemory;
     return AuthStep::Stop;
   }
-  // The signature algorithms to offer, best first. An RSA key signs with SHA-2 (RFC 8332): with what the server says it takes when it
-  // says so (RFC 8308), and with the old "ssh-rsa" (SHA-1) only when it lists that and no SHA-2 one. A server that says nothing is asked
-  // for rsa-sha2-256 (every server with SHA-2 has it), then for "ssh-rsa" (servers from before 2016 know nothing else). Each question
-  // counts as a try at the server, so there are no more than these.
-  const char* candidates[3] = {nullptr, nullptr, nullptr};
-  uint32_t candidate_count = 0;
-  char own[40];
-  copy_name(own, sizeof own, "");
-  if (key.kind() == SshPrivateKey::Kind::Rsa) {
-    if (have_ext_info_) {
-      const StringView listed = server_sig_algs_.view();
-      if (ssh_list_has(listed, "rsa-sha2-512")) candidates[candidate_count++] = "rsa-sha2-512";
-      if (ssh_list_has(listed, "rsa-sha2-256")) candidates[candidate_count++] = "rsa-sha2-256";
-      if (candidate_count == 0 && ssh_list_has(listed, "ssh-rsa")) candidates[candidate_count++] = "ssh-rsa";
-    } else {
-      candidates[candidate_count++] = "rsa-sha2-256";
-      candidates[candidate_count++] = "ssh-rsa";
-    }
-  } else {
-    const StringView name = key.algorithm();
-    uint32_t i = 0;
-    for (; i < name.size() && i + 1 < sizeof own; ++i) own[i] = name[i];
-    own[i] = 0;
-    candidates[candidate_count++] = own;
-  }
+  // The public key algorithms to offer, best first (SshPrivateKey::signature_algorithms: an RSA key's SHA-2 signatures as the server takes
+  // them, the certificate forms for a key with a certificate). Each question counts as a try at the server, so there are no more than these.
+  StringView candidates[3];
+  const uint32_t candidate_count = key.signature_algorithms(have_ext_info_, server_sig_algs_.view(), candidates);
   if (candidate_count == 0) return AuthStep::Unavailable;   // (the server names its algorithms and none is one this key can sign with)
 
   ByteBuffer request(allocator_), reply(allocator_);
   for (uint32_t c = 0; c < candidate_count; ++c) {
-    const StringView algorithm(candidates[c]);
+    const StringView algorithm = candidates[c];
     // Would this key do? (No signature yet: signing is the expensive part, and a server may limit how many signatures it looks at.)
     request.clear();
     {
@@ -738,6 +718,7 @@ SshSession::AuthStep SshSession::try_public_key(const SshLogin& login, Status* s
     if (reply.view()[0] == kUserauthFailure) {
       const AuthStep step = auth_result(reply.view(), stop);
       if (step != AuthStep::Refused) return step;
+      ++key_refusals_;
       if (!method_listed("publickey")) return AuthStep::Refused;
       continue;   // (not with this algorithm: the next one)
     }
@@ -773,8 +754,11 @@ SshSession::AuthStep SshSession::try_public_key(const SshLogin& login, Status* s
         *stop = Status::OutOfMemory;
         return AuthStep::Stop;
       }
-      if (!key.sign(algorithm, signed_data.view(), random_, &signature)) [[unlikely]] {
-        *stop = Status::IoError;   // (the random source failed, or memory ran out)
+      const Status signing = key.try_sign(algorithm, signed_data.view(), random_, &signature);
+      // A security key whose authenticator is not there, was not touched or does not know the key: this key cannot log in now.
+      if (signing == Status::Unsupported || signing == Status::AccessDenied) return AuthStep::Unavailable;
+      if (signing != Status::Ok) [[unlikely]] {
+        *stop = signing == Status::OutOfMemory ? Status::OutOfMemory : Status::IoError;   // (the random source or the authenticator failed)
         return AuthStep::Stop;
       }
       w.string(signature.view());
@@ -789,9 +773,156 @@ SshSession::AuthStep SshSession::try_public_key(const SshLogin& login, Status* s
       *stop = s;
       return AuthStep::Stop;
     }
-    return auth_result(reply.view(), stop);   // (a signature the server took a look at and refused is final for this key)
+    const AuthStep signed_step = auth_result(reply.view(), stop);   // (a signature the server took a look at and refused is final for this key)
+    key_refusals_ += signed_step == AuthStep::Refused;
+    return signed_step;
   }
   return AuthStep::Refused;
+}
+
+// A key the agent holds: the same exchange as try_public_key(), with the agent making the signature. All that is known of the key is its
+// public key blob, whose first string is its type.
+SshSession::AuthStep SshSession::try_agent_key(const SshLogin& login, const SshAgentIdentity& identity, Status* stop) {
+  const ConstByteView blob = identity.public_blob.view();
+  const StringView type = identity.algorithm.view();
+  // The names to offer the key under, chosen as for a key of our own: an RSA key (or an RSA certificate) with the best SHA-2 signature
+  // the server lists, with "ssh-rsa" only when it lists nothing better, and with rsa-sha2-256 and then ssh-rsa when it lists nothing.
+  static constexpr const char* kRsaNames[2][3] = {
+      {"rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"},
+      {"rsa-sha2-512-cert-v01@openssh.com", "rsa-sha2-256-cert-v01@openssh.com", "ssh-rsa-cert-v01@openssh.com"}};
+  const bool rsa_certificate = type.equals("ssh-rsa-cert-v01@openssh.com");
+  StringView candidates[3];
+  uint32_t candidate_count = 0;
+  if (rsa_certificate || type.equals("ssh-rsa")) {
+    const char* const* names = kRsaNames[rsa_certificate];
+    if (have_ext_info_) {
+      const StringView listed = server_sig_algs_.view();
+      if (ssh_list_has(listed, names[0])) candidates[candidate_count++] = names[0];
+      if (ssh_list_has(listed, names[1])) candidates[candidate_count++] = names[1];
+      if (candidate_count == 0 && ssh_list_has(listed, names[2])) candidates[candidate_count++] = names[2];
+    } else {
+      candidates[candidate_count++] = names[1];
+      candidates[candidate_count++] = names[2];
+    }
+  } else {
+    candidates[candidate_count++] = type;
+  }
+
+  ByteBuffer request(allocator_), reply(allocator_);
+  for (const StringView algorithm : ArrayView<const StringView>(candidates, candidate_count)) {
+    if (key_refusals_ >= kMaxKeyRefusals) break;
+    request.clear();
+    {
+      SshWriter w(&request);
+      auth_head(w, login.user, "publickey");
+      w.boolean(false);
+      w.string(algorithm);
+      w.string(blob);
+      if (!w.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    Status s = send_packet(request.view());
+    if (s == Status::Ok) s = next_auth_message(login, &reply);
+    if (s != Status::Ok) [[unlikely]] {
+      *stop = s;
+      return AuthStep::Stop;
+    }
+    if (reply.view()[0] == kUserauthFailure) {
+      const AuthStep step = auth_result(reply.view(), stop);
+      if (step != AuthStep::Refused) return step;
+      ++key_refusals_;
+      if (!method_listed("publickey")) return AuthStep::Refused;
+      continue;
+    }
+    if (reply.view()[0] != kUserauthMethodSpecific) [[unlikely]] {
+      fail();
+      *stop = Status::Network;
+      return AuthStep::Stop;
+    }
+    {   // SSH_MSG_USERAUTH_PK_OK repeats the algorithm and the key
+      SshReader r(reply.view());
+      r.u8();
+      const StringView ok_algorithm = r.text(64);
+      const ConstByteView ok_blob = r.string(1u << 16);
+      if (!r.ok() || !ok_algorithm.equals(algorithm) || ok_blob.size() != blob.size() || !equal_constant_time(ok_blob.data(), blob.data(), static_cast<uint32_t>(blob.size()))) [[unlikely]] {
+        fail();
+        *stop = Status::Network;
+        return AuthStep::Stop;
+      }
+    }
+    request.clear();
+    ByteBuffer signed_data(allocator_), signature(allocator_);
+    {
+      SshWriter w(&request);
+      auth_head(w, login.user, "publickey");
+      w.boolean(true);
+      w.string(algorithm);
+      w.string(blob);
+      SshWriter d(&signed_data);
+      d.string(ConstByteView(session_id_, 32));
+      d.raw(request.view());
+      if (!w.ok() || !d.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+      // The agent would not: the user said no to a key that asks, the key went (expired, removed) or the agent was locked since it was
+      // listed. Nothing is owed to the server for a question it answered: the next key.
+      if (login.agent->sign(blob, signed_data.view(), SshAgent::flags_for(algorithm), &signature) != SshAgentResult::Ok) return AuthStep::Unavailable;
+      w.string(signature.view());
+      if (!w.ok()) [[unlikely]] {
+        *stop = Status::OutOfMemory;
+        return AuthStep::Stop;
+      }
+    }
+    s = send_packet(request.view());
+    if (s == Status::Ok) s = next_auth_message(login, &reply);
+    if (s != Status::Ok) [[unlikely]] {
+      *stop = s;
+      return AuthStep::Stop;
+    }
+    const AuthStep step = auth_result(reply.view(), stop);
+    key_refusals_ += step == AuthStep::Refused;
+    return step;
+  }
+  return candidate_count == 0 ? AuthStep::Unavailable : AuthStep::Refused;
+}
+
+SshSession::AuthStep SshSession::try_public_keys(const SshLogin& login, bool* lacking, Status* stop) {
+  bool refused = false;
+  ByteBuffer own(allocator_);   // the identity's public key: the agent may hold the same key, which is not offered twice
+  if (login.identity) {
+    if (!login.identity->public_blob(&own)) [[unlikely]] {
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+    const AuthStep step = try_public_key(login, stop);
+    if (step != AuthStep::Refused && step != AuthStep::Unavailable) return step;   // in, in so far (partial success), or over
+    refused = step == AuthStep::Refused;
+  }
+  bool agent_key_offered = false;
+  if (login.agent) {
+    List<SharedPointer<SshAgentIdentity>> keys(allocator_);
+    if (login.agent->identities(&keys) == SshAgentResult::Failed) [[unlikely]] {
+      *stop = Status::OutOfMemory;
+      return AuthStep::Stop;
+    }
+    for (const SharedPointer<SshAgentIdentity>& key : keys.view()) {   // (a locked agent: none)
+      // The server has stopped taking keys, or has turned down as many as it is safe to offer (see login()).
+      if (!method_listed("publickey") || key_refusals_ >= kMaxKeyRefusals) break;
+      const ConstByteView blob = key->public_blob.view();
+      if (blob.size() == own.size() && equal_constant_time(blob.data(), own.view().data(), static_cast<uint32_t>(blob.size()))) continue;
+      const AuthStep step = try_agent_key(login, *key, stop);
+      if (step != AuthStep::Refused && step != AuthStep::Unavailable) return step;
+      agent_key_offered |= step == AuthStep::Refused;
+      refused |= step == AuthStep::Refused;
+    }
+  }
+  // Nothing of the agent's got as far as the server's verdict (it has no keys, is locked, or would not sign) and there was no identity:
+  // the server wants a key and there was none to give.
+  if (!refused && !login.identity && !agent_key_offered) *lacking = true;
+  return refused ? AuthStep::Refused : AuthStep::Unavailable;
 }
 
 SshSession::AuthStep SshSession::try_keyboard_interactive(const SshLogin& login, bool* password_used, bool* lacking, Status* stop) {
@@ -1015,6 +1146,7 @@ Status SshSession::login(const SshLogin& login) {
   last_progress_ms_ = stack_.now_ms();
   login_detail_ = SshLoginDetail::None;
   methods_.clear();
+  key_refusals_ = 0;
   ByteBuffer request(allocator_), reply(allocator_);
   {
     SshWriter w(&request);
@@ -1058,7 +1190,7 @@ Status SshSession::login(const SshLogin& login) {
     // The next method, in order of preference, that the server still lists.
     uint32_t method = 0;
     if (!(done & kPublicKey) && method_listed("publickey")) {
-      if (login.identity) {
+      if (login.identity || login.agent) {
         method = kPublicKey;
       } else {
         lacking = true;
@@ -1076,7 +1208,7 @@ Status SshSession::login(const SshLogin& login) {
     }
     if (!method) break;
     if (method == kPublicKey) {
-      step = try_public_key(login, &stop);
+      step = try_public_keys(login, &lacking, &stop);
       done |= kPublicKey;
     } else if (method == kKeyboard) {
       step = try_keyboard_interactive(login, &password_used, &lacking, &stop);

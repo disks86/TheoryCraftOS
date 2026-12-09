@@ -623,4 +623,120 @@ void PermissionsDialog::layout() {
   place_buttons(area, ok_, cancel_, &Control::place);
 }
 
+// --- KeyAgentDialog
+
+KeyAgentDialog::KeyAgentDialog(allocators::IAllocator& allocator)
+    : Frame(allocator), heading_(allocator), message_(allocator), list_(allocator), add_(allocator), remove_(allocator), remove_all_(allocator), close_(allocator),
+      fingerprints_(allocator), selected_(allocator) {
+  make_dialog(*this, "Key Agent");
+  set_padding(Insets::all(kPad));
+  heading_.set_text("Keys that sign in to SSH servers until they are removed or the computer is shut down:");
+  list_.set_view_mode(ViewMode::Details);
+  list_.add_column("Name", 190);
+  list_.add_column("Type", 130);
+  list_.add_column("Fingerprint", 320);
+  list_.on_selection_changed(Handler::immediate(&KeyAgentDialog::on_picked, this));
+  add_.set_text("Add Key...");
+  remove_.set_text("Remove");
+  remove_all_.set_text("Remove All...");
+  close_.set_text("Close");
+  close_.set_default(true);
+  close_.on_click(Handler::immediate(&KeyAgentDialog::on_close, this));
+  remove_.on_click(Handler::immediate(&KeyAgentDialog::on_remove_click, this));
+  add(&heading_);
+  add(&list_);
+  add(&add_);
+  add(&remove_);
+  add(&remove_all_);
+  add(&message_);
+  add(&close_);
+  update();
+}
+
+bool KeyAgentDialog::show(WindowManager& manager, Handler closed) {
+  UiGuard lock(&manager);
+  if (showing()) return false;
+  on_closed(closed);
+  message_.set_text(StringView());
+  set_bounds(centered(manager, kWidth, kHeight));
+  if (!manager.add_window(this, /*modal=*/true)) return false;
+  if (Window* win = window()) {
+    win->layout();
+    // (the list when it has something to choose, else the one thing there is to do)
+    if (list_.item_count()) win->set_focus(&list_);
+    else win->set_focus(&add_);
+  }
+  return true;
+}
+
+void KeyAgentDialog::set_keys(const List<TransferAgentKey>& keys) {
+  UiGuard lock(this);
+  String chosen(allocator());
+  static_cast<void>(chosen.assign(selected_.view()));
+  list_.clear_items();
+  fingerprints_.clear();
+  int32_t choose = -1;
+  for (const TransferAgentKey& key : keys.view()) {
+    String print(allocator());
+    const StringView cells[] = {key.name.view(), key.type.view(), key.fingerprint.view()};
+    const int32_t row = list_.add_item(cells, 3, ItemIcon::File);
+    if (row < 0 || !print.assign(key.fingerprint.view()) || !fingerprints_.push_back(util::move(print))) [[unlikely]] break;
+    if (!chosen.empty() && key.fingerprint.view().equals(chosen.view())) choose = row;
+  }
+  if (choose < 0 && list_.item_count()) choose = 0;
+  if (choose >= 0) list_.select_item(choose);
+  update();
+}
+
+void KeyAgentDialog::update() {
+  const int32_t row = list_.selected_item();
+  const bool chosen = row >= 0 && static_cast<uint64_t>(row) < fingerprints_.count();
+  static_cast<void>(selected_.assign(chosen ? fingerprints_[static_cast<uint64_t>(row)].view() : StringView()));
+  if (remove_.enabled() != chosen) remove_.set_enabled(chosen);
+  const bool any = list_.item_count() > 0;
+  if (remove_all_.enabled() != any) remove_all_.set_enabled(any);
+}
+
+void KeyAgentDialog::on_picked(void* self, Control&) { static_cast<KeyAgentDialog*>(self)->update(); }
+void KeyAgentDialog::on_close(void* self, Control&) { static_cast<KeyAgentDialog*>(self)->close(); }
+void KeyAgentDialog::on_remove_click(void* self, Control&) {
+  auto* d = static_cast<KeyAgentDialog*>(self);
+  if (!d->selected_.empty()) d->remove_handler_(*d);
+}
+
+bool KeyAgentDialog::on_key(const KeyArgs& args) {
+  if (args.usage == hardware::key::kDelete && list_.focused() && !selected_.empty()) {
+    remove_handler_(*this);
+    return true;
+  }
+  if (args.usage == hardware::key::kEnter || args.usage == hardware::key::kKeypadEnter) {
+    Button* const buttons[] = {&add_, &remove_, &remove_all_};
+    for (Button* button : buttons)
+      if (button->focused()) {
+        button->click();
+        return true;
+      }
+    close_.click();
+    return true;
+  }
+  return Frame::on_key(args);
+}
+
+void KeyAgentDialog::layout() {
+  Frame::layout();
+  const Rect2D area = client_rect();
+  const int32_t width = static_cast<int32_t>(area.width), height = static_cast<int32_t>(area.height), side = 130;
+  place(heading_, rect(area.x, area.y, width, kLine));
+  const int32_t top = area.y + kLine + kGap, bottom = area.y + height - kButtonHeight - kGap - kLine - kGap;
+  place(list_, rect(area.x, top, width - side - kGap, bottom - top));
+  Button* const buttons[] = {&add_, &remove_, &remove_all_};
+  int32_t y = top;
+  for (Button* button : buttons) {
+    place(*button, rect(area.x + width - side, y, side, kButtonHeight));
+    y += kButtonHeight + kGap;
+  }
+  place(message_, rect(area.x, bottom + kGap, width, kLine));
+  place(close_, rect(area.x + width - 96, area.y + height - kButtonHeight, 96, kButtonHeight));
+}
+
 }  // namespace desktop

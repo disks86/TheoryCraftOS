@@ -23,9 +23,10 @@
 // A server is connected to - directly or through a proxy (set_proxy), SSH key exchange, host key check, login - when it is first used. The
 // first host key a server shows is remembered (HostTrust); a different one later, or a first one the HostTrust was told to ask about,
 // gives Status::UntrustedHost. There is no log-in until set_credentials() has named the user: calls answer Status::LoginRequired (a
-// program asks the user and tries again). The login uses, as far as the server takes them: the private key of set_identity(), then
-// keyboard-interactive questions (answered by the password, or put to the prompter of set_prompter()), then the password; what was
-// refused gives LoginFailed, what is missing LoginRequired (login_detail() says more). There is no authentication agent in this system.
+// program asks the user and tries again). The login uses, as far as the server takes them: the private key of set_identity(), then the
+// keys of the authentication agent (set_agent(); a host can be told not to use it: set_agent_use()), then keyboard-interactive
+// questions (answered by the password, or put to the prompter of set_prompter()), then the password; what was refused gives
+// LoginFailed, what is missing LoginRequired (login_detail() says more).
 // Names are case sensitive. Listings and stat() report the modification time and the Unix permission bits, and set_metadata() changes them
 // (and the read-only flag, through the permissions).
 //
@@ -63,6 +64,12 @@ class SftpFileSystem final : public filesystem::IFileSystem {
   // The private key to log in with at `host` (null: none any more). Its connections are dropped. The user's name still comes from
   // set_credentials().
   void set_identity(StringView host, SharedPointer<SshPrivateKey> key);
+  // The authentication agent whose keys every host's login may use (null: none any more). Connections that are there stay; logins from
+  // now on use it. It is called on the thread whose call makes the connection, without any lock of this filesystem held, and must
+  // outlive this filesystem or be taken back with set_agent(nullptr), which waits for no login in progress.
+  void set_agent(SshAgent* agent);
+  // Whether logins at `host` use the agent (they do unless told otherwise). Its connections are dropped.
+  void set_agent_use(StringView host, bool use);
   // Connections to `host` go through this proxy from now on (kind None: directly again). Its connections are dropped.
   void set_proxy(StringView host, const ProxySettings& proxy);
   // Who is asked the questions of keyboard-interactive logins and for a new password when one has expired, and shown the servers'
@@ -182,6 +189,7 @@ class SftpFileSystem final : public filesystem::IFileSystem {
   kernel::ConditionVariable idle_;
   List<SharedPointer<Server>> servers_;
   ISshPrompter* prompter_ = nullptr;
+  SshAgent* agent_ = nullptr;
 };
 
 }  // namespace network

@@ -123,7 +123,7 @@ uint16_t site_default_port(SiteProtocol protocol) {
 }
 
 const char* site_logon_name(SiteLogon logon) {
-  static const char* const kNames[kSiteLogonCount] = {"Anonymous", "Ask for the password", "Saved password", "Key file", "Interactive"};
+  static const char* const kNames[kSiteLogonCount] = {"Anonymous", "Ask for the password", "Saved password", "Key file", "Interactive", "Key agent"};
   const uint8_t index = static_cast<uint8_t>(logon);
   return index < kSiteLogonCount ? kNames[index] : "";
 }
@@ -605,6 +605,16 @@ bool TransferSites::set_setting(StringView name, int64_t value) {
   if (value < 0 && !text.push_back('-')) [[unlikely]] return false;
   if (!text.append_uint(value < 0 ? 0 - static_cast<uint64_t>(value) : static_cast<uint64_t>(value))) [[unlikely]] return false;
   return set_text_setting(name, text.view());
+}
+
+bool TransferSites::text(StringView name, String* out) const {
+  kernel::ScopedMutex lock(mutex_);
+  return text_setting(name, out);
+}
+
+bool TransferSites::set_text(StringView name, StringView value) {
+  kernel::ScopedMutex lock(mutex_);
+  return set_text_setting(name, value);
 }
 
 // --- the vault

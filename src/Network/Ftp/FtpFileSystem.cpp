@@ -33,6 +33,7 @@ namespace {
 constexpr uint32_t kStallMs = 30000;
 constexpr uint32_t kConnectMs = 10000;
 constexpr uint32_t kAcceptMs = 15000;       // how long the server may take to connect back (active mode)
+constexpr uint32_t kMappingSeconds = 3600;  // how long the NAT router is asked to keep a data connection's port (renewed at half time)
 constexpr uint32_t kMaxConnections = 10;
 constexpr uint64_t kMaxListing = 32u << 20;
 
@@ -553,6 +554,10 @@ bool FtpFileSystem::Settings::copy_from(const Settings& other) {
   has_login = other.has_login;
   security = other.security;
   data_mode = other.data_mode;
+  active_address = other.active_address;
+  fixed_address = other.fixed_address;
+  active_first = other.active_first;
+  active_last = other.active_last;
   return true;
 }
 
@@ -1112,6 +1117,54 @@ FtpDataMode FtpFileSystem::data_mode(StringView host) {
   return server ? server->settings->data_mode : FtpDataMode::Passive;
 }
 
+void FtpFileSystem::set_port_mapper(IPortMapper* mapper) { __atomic_store_n(&mapper_, mapper, __ATOMIC_RELEASE); }
+
+bool FtpFileSystem::set_active_address(StringView host, FtpActiveAddress mode, const IpAddress& fixed) {
+  if (mode == FtpActiveAddress::Fixed && (fixed.is_unspecified() || fixed.is_multicast())) return false;
+  change_settings(host, [&](Settings& s) {
+    s.active_address = mode;
+    s.fixed_address = mode == FtpActiveAddress::Fixed ? fixed : IpAddress();
+    return true;
+  });
+  return true;
+}
+
+FtpActiveAddress FtpFileSystem::active_address(StringView host, IpAddress* fixed) {
+  kernel::ScopedMutex lock(mutex_);
+  const SharedPointer<Server> server = find_server(host, false);
+  if (fixed) *fixed = server ? server->settings->fixed_address : IpAddress();
+  return server ? server->settings->active_address : FtpActiveAddress::Automatic;
+}
+
+bool FtpFileSystem::set_active_ports(StringView host, uint16_t first, uint16_t last) {
+  if (first == 0 || first > last) return false;
+  change_settings(host, [&](Settings& s) {
+    s.active_first = first;
+    s.active_last = last;
+    return true;
+  });
+  return true;
+}
+
+void FtpFileSystem::active_ports(StringView host, uint16_t* first, uint16_t* last) {
+  kernel::ScopedMutex lock(mutex_);
+  const SharedPointer<Server> server = find_server(host, false);
+  *first = server ? server->settings->active_first : 49152;
+  *last = server ? server->settings->active_last : 65535;
+}
+
+bool FtpFileSystem::behind_nat(const IpAddress& local, const IpAddress& peer) {
+  if (local.v6 || peer.v6) return false;   // (IPv6 has no NAT to speak of)
+  // 10/8, 172.16/12, 192.168/16 (RFC 1918), 100.64/10 (RFC 6598, the provider's NAT), 169.254/16 (link-local)
+  const auto is_private = [](Ipv4Address a) {
+    const uint32_t v = a.value();
+    return ((v >> 24) == 10) | ((v >> 20) == (172u << 4 | 1)) | ((v >> 16) == (192u << 8 | 168)) | ((v >> 22) == (100u << 2 | 1)) | ((v >> 16) == (169u << 8 | 254));
+  };
+  const Ipv4Address p = peer.ipv4;
+  const bool peer_public = !is_private(p) && !p.is_loopback() && !p.is_unspecified() && !p.is_multicast() && !p.is_limited_broadcast();
+  return is_private(local.ipv4) && peer_public;
+}
+
 void FtpFileSystem::set_proxy(StringView host, const ProxySettings& proxy) {
   change_settings(host, [&](Settings& s) { return s.proxy.assign(proxy); });
 }
@@ -1571,29 +1624,71 @@ Status FtpFileSystem::open_active(Connection& c, Data* data, bool* refused) {
     if (!(link ? configuration.link_local_ready : configuration.global_ready)) [[unlikely]] return Status::Network;
     local = IpAddress(link ? configuration.link_local : configuration.global);
   }
-  // A port nobody listens on yet, from the range for such ports (49152 to 65535).
+  // What the server is told: that address, unless this machine is behind a NAT router (then the router's outer address, and a port the
+  // router sends on to the one listened on) or the user named another.
+  const Settings& settings = *c.settings;
+  IPortMapper* const mapper = __atomic_load_n(&mapper_, __ATOMIC_ACQUIRE);
+  IpAddress advertised = local;
+  bool map = false;
+  switch (settings.active_address) {
+    case FtpActiveAddress::Automatic: map = mapper != nullptr && behind_nat(local, c.peer); break;
+    case FtpActiveAddress::Interface: break;
+    case FtpActiveAddress::Mapped: map = !local.v6; break;
+    case FtpActiveAddress::Fixed:
+      if (settings.fixed_address.v6 == local.v6) advertised = settings.fixed_address;
+      break;
+  }
+  if (map && !mapper) {   // (asked for, and there is nobody to ask: the other way of making data connections, as for a mapping that fails)
+    *refused = true;
+    return Status::Network;
+  }
+  // A port nobody listens on yet, from the server's range for such ports (49152 to 65535 unless set otherwise): from a random one on.
   SharedPointer<ITcpSocket> listener;
   uint16_t port = 0;
   const IpFamilies family = local.v6 ? IpFamilies::V6 : IpFamilies::V4;
-  for (int attempt = 0; attempt < 32 && !listener; ++attempt) {
-    uint8_t random[2] = {};
-    if (!environment_.random || !environment_.random->fill(ByteView(random))) [[unlikely]] return Status::IoError;
-    port = static_cast<uint16_t>(49152 + ((static_cast<uint32_t>(random[0]) << 8 | random[1]) & 16383));
+  uint8_t random[2] = {};
+  if (!environment_.random || !environment_.random->fill(ByteView(random))) [[unlikely]] return Status::IoError;
+  const uint32_t span = static_cast<uint32_t>(settings.active_last) - settings.active_first + 1;
+  const uint32_t start = (static_cast<uint32_t>(random[0]) << 8 | random[1]) % span;
+  const uint32_t tries = span < 32 ? span : 32;
+  for (uint32_t attempt = 0; attempt < tries && !listener; ++attempt) {
+    port = static_cast<uint16_t>(settings.active_first + (start + attempt) % span);
     SharedPointer<ITcpSocket> socket = c.stack->tcp_open();
     if (!socket) [[unlikely]] return Status::OutOfMemory;
     if (socket->listen_families(port, family) || socket->listen(port)) listener = util::move(socket);
   }
   if (!listener) [[unlikely]] return Status::Network;
+  SharedPointer<Mapped> mapped;
+  uint16_t advertised_port = port;
+  if (map) {
+    PortMapping mapping;
+    const PortMapStatus mapping_status = mapper->map_tcp(*c.stack, port, port, kMappingSeconds, &mapping);
+    if (mapping_status != PortMapStatus::Ok) {
+      // The router gives no port (it speaks none of the protocols, or refuses): the server could not get through to this machine.
+      // Passive mode instead, as when the server refuses PORT (open_data()).
+      listener->abort();
+      *refused = true;
+      return mapping_status == PortMapStatus::OutOfMemory ? Status::OutOfMemory : Status::Network;
+    }
+    mapped = SharedPointer<Mapped>::make(allocator_, *mapper, mapping, c.stack->now_ms());
+    if (!mapped) [[unlikely]] {
+      (void)mapper->unmap(mapping);
+      listener->abort();
+      return Status::OutOfMemory;
+    }
+    advertised = IpAddress(mapping.external_address);
+    advertised_port = mapping.external_port;
+  }
   String argument(allocator_), text(allocator_);
   uint32_t code = 0;
   Status s = Status::Ok;
-  if (!local.v6) {   // PORT, and EPRT for a server that has dropped it
-    if (!append_port_argument(&argument, local.ipv4, port)) [[unlikely]] s = Status::OutOfMemory;
+  if (!advertised.v6) {   // PORT, and EPRT for a server that has dropped it
+    if (!append_port_argument(&argument, advertised.ipv4, advertised_port)) [[unlikely]] s = Status::OutOfMemory;
     if (s == Status::Ok) s = raw_command(c, "PORT", argument.view(), &code, &text);
   }
-  if (s == Status::Ok && (local.v6 || code >= 500)) {
+  if (s == Status::Ok && (advertised.v6 || code >= 500)) {
     argument.clear();
-    if (!append_eprt_argument(&argument, local, port)) [[unlikely]] s = Status::OutOfMemory;
+    if (!append_eprt_argument(&argument, advertised, advertised_port)) [[unlikely]] s = Status::OutOfMemory;
     if (s == Status::Ok) s = raw_command(c, "EPRT", argument.view(), &code, &text);
   }
   if (s == Status::Ok && code != 200) {
@@ -1602,9 +1697,10 @@ Status FtpFileSystem::open_active(Connection& c, Data* data, bool* refused) {
   }
   if (s != Status::Ok) {
     listener->abort();
-    return s;
+    return s;   // (the mapping, if there is one, goes with `mapped`)
   }
   data->listener = util::move(listener);
+  data->mapped = util::move(mapped);
   return Status::Ok;
 }
 
@@ -1627,6 +1723,7 @@ Status FtpFileSystem::accept_data(Connection& c, Data* data) {
   for (;;) {
     SharedPointer<ITcpSocket> socket = data->listener->accept();
     if (socket) {
+      // (Through a NAT router's mapped port too the connection comes from the server's own address: the router sends it on as it is.)
       if (socket->remote_ip() == c.peer) {
         data->socket = util::move(socket);
         break;
@@ -1680,6 +1777,7 @@ Status FtpFileSystem::start_transfer(Connection& c, StringView verb, StringView 
   if (c.settings->security == FtpSecurity::Plain) return Status::Ok;   // (the data goes as it is, like the commands)
   // TLS on the data connection, as a client whichever side opened it (RFC 4217, 7).
   SharedPointer<ITcpSocket> secured;
+  SharedPointer<Mapped> mapped = util::move(data->mapped);   // (stays with the connection that came through it)
   TlsSocket* tls = nullptr;
   s = secure(c, util::move(data->socket), &secured, &tls);
   *data = Data();
@@ -1689,11 +1787,26 @@ Status FtpFileSystem::start_transfer(Connection& c, StringView verb, StringView 
   }
   data->socket = util::move(secured);
   data->tls = tls;
+  data->mapped = util::move(mapped);
   return Status::Ok;
+}
+
+void FtpFileSystem::keep_mapping(Connection& c, Data& data) {
+  if (!data.mapped) return;
+  Mapped& mapped = *data.mapped;
+  const uint64_t lifetime_ms = static_cast<uint64_t>(mapped.mapping.lifetime_seconds) * 1000;
+  if (lifetime_ms == 0) return;   // (a lease without end)
+  const uint64_t now = c.stack->now_ms();
+  if (now - mapped.checked_ms < lifetime_ms / 2) return;
+  // Half of its time is over. A renewal that fails is tried again after an eighth of the time (the connection that is open usually
+  // outlives its mapping anyway: routers track it by itself).
+  const bool renewed = mapped.mapper.renew(&mapped.mapping, kMappingSeconds) == PortMapStatus::Ok;
+  mapped.checked_ms = renewed ? now : now - lifetime_ms / 2 + lifetime_ms / 8;
 }
 
 Status FtpFileSystem::data_read(Connection& c, Data& data, ByteView out, uint32_t* got) {
   *got = 0;
+  keep_mapping(c, data);
   uint64_t last = c.stack->now_ms();
   for (;;) {
     const uint32_t n = data.socket->receive(out);
@@ -1713,6 +1826,7 @@ Status FtpFileSystem::data_read(Connection& c, Data& data, ByteView out, uint32_
 }
 
 Status FtpFileSystem::data_write(Connection& c, Data& data, ConstByteView bytes) {
+  keep_mapping(c, data);
   uint64_t last = c.stack->now_ms();
   while (!bytes.empty()) {
     if (data.socket->failed()) return Status::Network;

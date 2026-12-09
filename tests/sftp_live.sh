@@ -206,6 +206,82 @@ check "the key, then a wrong password"  'FAILED.*login failed \(login: refused\)
 kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
 port=$((port + 1))
 
+# Key files in the other forms: the old encrypted PEM, encrypted PKCS #8 (PBKDF2, scrypt, the PKCS #12 scheme), OpenSSH's with 3des-cbc and
+# PuTTY's .ppk (written by tests/gen_ssh_key_vectors.py's writer, after PuTTY's manual: there is no puttygen on most machines); and
+# certificates, made by the cryptography package and checked by it again in the server.
+echo "-- key files of other kinds, and certificates"
+formats=$work/keyformats
+rm -rf "$formats"; mkdir -p "$formats"
+"$venv/bin/python" - "$formats" tests/gen_ssh_key_vectors.py <<'PY' || { echo "cannot make the key files"; exit 1; }
+import sys, time
+out = sys.argv[1]
+exec(open(sys.argv[2]).read().split("# ==== the vectors")[0])     # the writers: ppk(), reencrypt(), openssl(), pem()
+from cryptography.hazmat.primitives.serialization import SSHCertificateBuilder, SSHCertificateType
+def public_line(key): return key.public_key().public_bytes(ser.Encoding.OpenSSH, ser.PublicFormat.OpenSSH) + b" alice@test\n"
+def write(name, data, key):
+    open(out + "/" + name, "wb").write(data)
+    open(out + "/" + name + ".pub", "wb").write(public_line(key))
+P8, T = ser.PrivateFormat.PKCS8, ser.PrivateFormat.TraditionalOpenSSL
+ed, ed2, r, p256, p384 = (ed25519.Ed25519PrivateKey.generate(), ed25519.Ed25519PrivateKey.generate(), rsa.generate_private_key(65537, 2048),
+                          ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP384R1()))
+write("legacy_rsa_des3", openssl(["rsa", "-traditional", "-des3", "-passout", "pass:key passphrase"], pem(r, T)), r)
+write("legacy_ec_aes256", openssl(["ec", "-aes256", "-passout", "pass:key passphrase"], pem(p256, T)), p256)
+write("pkcs8_ed25519_pbkdf2", pem(ed, P8, b"key passphrase"), ed)
+write("pkcs8_ec_scrypt", openssl(["pkcs8", "-topk8", "-scrypt", "-passout", "pass:key passphrase"], pem(p384, P8)), p384)
+write("pkcs8_rsa_pbe_3des", openssl(["pkcs8", "-topk8", "-v1", "PBE-SHA1-3DES", "-passout", "pass:key passphrase"], pem(r, P8)), r)
+write("openssh_ed25519_3des", reencrypt(openssh(ed2), "3des-cbc", b"key passphrase", rounds=16), ed2)
+write("putty3_ed25519.ppk", ppk(ed, 3, b"key passphrase", memory=8192, passes=8, lanes=1), ed)
+write("putty3_rsa.ppk", ppk(r, 3, b"key passphrase", flavour="Argon2i", memory=1024, passes=3, lanes=2), r)
+write("putty3_ec_plain.ppk", ppk(p256, 3), p256)
+write("putty2_ec.ppk", ppk(p384, 2, b"key passphrase"), p384)
+# Certificates: an authority the server trusts and one it does not.
+ca, stranger = ec.generate_private_key(ec.SECP256R1()), ed25519.Ed25519PrivateKey.generate()
+open(out + "/ca.pub", "wb").write(public_line(ca))
+user_ed, user_rsa, user_ec = ed25519.Ed25519PrivateKey.generate(), rsa.generate_private_key(65537, 2048), ec.generate_private_key(ec.SECP521R1())
+now = int(time.time())
+def certify(name, key, by=ca, principals=(b"alice",), after=now - 3600, before=now + 3600):
+    cert = (SSHCertificateBuilder().public_key(key.public_key()).serial(1).type(SSHCertificateType.USER).key_id(name.encode()).valid_principals(list(principals))
+            .valid_after(after).valid_before(before).add_extension(b"permit-pty", b"").sign(by))
+    open(out + "/" + name + "-cert.pub", "wb").write(cert.public_bytes() + b"\n")
+for name, key in (("user_ed25519", user_ed), ("user_rsa", user_rsa), ("user_ecdsa", user_ec)):
+    open(out + "/" + name, "wb").write(openssh(key))
+    certify(name, key)
+certify("expired", user_ed, after=now - 7200, before=now - 3600)
+certify("for_bob", user_ed, principals=(b"bob",))
+certify("untrusted", user_ed, by=stranger)
+PY
+authorized=()
+for f in "$formats"/*.pub; do case "$f" in *-cert.pub|*/ca.pub) ;; *) authorized+=(--authorized "$f") ;; esac; done
+start_server $port --key ed25519 "${authorized[@]}" --cert-authority "$formats/ca.pub"
+S=/127.0.0.1:$port
+log=$work/server-$port.log
+P="--passphrase"
+for f in legacy_rsa_des3 legacy_ec_aes256 pkcs8_ed25519_pbkdf2 pkcs8_ec_scrypt pkcs8_rsa_pbe_3des openssh_ed25519_3des putty3_ed25519.ppk putty3_rsa.ppk putty2_ec.ppk; do
+  before=$(grep -c "^publickey" "$log")
+  check "key file $f"                   'hello.txt 11' --user alice --identity "$formats/$f" $P "key passphrase" ls $S
+  [ $(( $(grep -c "^publickey" "$log") - before )) -ge 1 ] && ok "the server took the key of $f" || bad "the server took the key of $f"
+  check "key file $f, no passphrase"    'FAILED key file: login required \(protected' --user alice --identity "$formats/$f" ls $S
+  check "key file $f, wrong passphrase" 'FAILED key file: login failed' --user alice --identity "$formats/$f" $P "not it" ls $S
+done
+check "key file putty3_ec_plain.ppk"    'hello.txt 11' --user alice --identity "$formats/putty3_ec_plain.ppk" ls $S
+for k in user_ed25519 user_rsa user_ecdsa; do
+  before=$(grep -c "^certificate " "$log")
+  check "certificate of $k"             'hello.txt 11' --user alice --identity "$formats/$k" --certificate "$formats/$k-cert.pub" ls $S
+  [ $(( $(grep -c "^certificate " "$log") - before )) -ge 1 ] && ok "the server checked the certificate of $k" || bad "the server checked the certificate of $k"
+  check "$k without its certificate"    'FAILED.*login failed \(login: refused\)' --user alice --identity "$formats/$k" ls $S
+done
+check "a certificate that has run out"  'FAILED.*login failed \(login: refused\)' --user alice --identity "$formats/user_ed25519" --certificate "$formats/expired-cert.pub" ls $S
+grep -q "^certificate refused: not valid now" "$log" && ok "the server said why (run out)" || bad "the server said why (run out)"
+check "a certificate for another user"  'FAILED.*login failed \(login: refused\)' --user alice --identity "$formats/user_ed25519" --certificate "$formats/for_bob-cert.pub" ls $S
+grep -q "^certificate refused: not for this user" "$log" && ok "the server said why (another user)" || bad "the server said why (another user)"
+check "an authority the server does not trust" 'FAILED.*login failed \(login: refused\)' --user alice --identity "$formats/user_ed25519" --certificate "$formats/untrusted-cert.pub" ls $S
+grep -q "^certificate refused: its authority is not trusted" "$log" && ok "the server said why (authority)" || bad "the server said why (authority)"
+check "refused certificate, then the password" 'hello.txt 11' --user alice --password secret --identity "$formats/user_ed25519" --certificate "$formats/expired-cert.pub" ls $S
+check "another key's certificate"       'FAILED certificate: invalid argument' --user alice --identity "$formats/user_rsa" --certificate "$formats/user_ed25519-cert.pub" ls $S
+check "a public key is no certificate"  'FAILED certificate: corrupt' --user alice --identity "$formats/user_ed25519" --certificate "$formats/ca.pub" ls $S
+kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
+port=$((port + 1))
+
 echo "-- permissions, the home folder, several connections"
 start_server $port --key ed25519
 S=/127.0.0.1:$port
@@ -260,6 +336,54 @@ check "HTTP: wrong proxy password"       'FAILED.*login failed' $U --proxy http 
 check "a proxy that is not there"        'FAILED.*network error' $U --proxy socks5 127.0.0.1:1 ls $S
 check "a server the proxy cannot reach"  'FAILED.*(network error|not found)' $U --proxy socks5 127.0.0.1:$pport ls /127.0.0.1:1
 port=$((port + 3))
+
+# The SSH agent (src/Network/Ssh/SshAgent.hpp): logins with the keys it holds, and its protocol against other implementations of it.
+echo "-- the SSH agent"
+start_server $port --key ed25519 --authorized "$keys/id_ecdsa.pub" --authorized "$keys/id_rsa.pub"
+S=/127.0.0.1:$port
+check "agent: one key"                         'hello.txt 11' --user alice --agent-key "$keys/id_ecdsa" ls $S
+check "agent: an RSA key"                      'hello.txt 11' --user alice --passphrase "key passphrase" --agent-key "$keys/id_rsa" ls $S
+check "agent: the third key is the one"        'hello.txt 11' --user alice --agent-key "$keys/id_unknown" --agent-key "$keys/id_ed25519" --agent-key "$keys/id_ecdsa" ls $S
+check "agent: no key the server knows"         'FAILED.*login failed \(login: refused\)' --user alice --agent-key "$keys/id_unknown" --agent-key "$keys/id_ed25519" ls $S
+check "agent: ... then the password"           'hello.txt 11' --user alice --password secret --agent-key "$keys/id_unknown" --agent-key "$keys/id_ed25519" ls $S
+check "agent: locked"                          'FAILED.*login required \(login: nothing to offer\)' --user alice --agent-key "$keys/id_ecdsa" --agent-locked ls $S
+check "agent: locked, then the password"       'hello.txt 11' --user alice --password secret --agent-key "$keys/id_ecdsa" --agent-locked ls $S
+check "agent: a key that asks is asked"        '^confirm SHA256:[A-Za-z0-9+/]{43} ' --user alice --agent-key "$keys/id_ecdsa" --agent-confirm yes ls $S
+check "agent: a key that asks, allowed"        'hello.txt 11' --user alice --agent-key "$keys/id_ecdsa" --agent-confirm yes ls $S
+check "agent: a key that asks, refused"        'FAILED.*login required \(login: nothing to offer\)' --user alice --agent-key "$keys/id_ecdsa" --agent-confirm no ls $S
+check "agent: an identity first, then the agent" 'hello.txt 11' --user alice --identity "$keys/id_unknown" --agent-key "$keys/id_ecdsa" ls $S
+check "agent: the identity is enough"          'hello.txt 11' --user alice --identity "$keys/id_ecdsa" --agent-key "$keys/id_unknown" ls $S
+kill "${pids[-1]}"; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
+port=$((port + 1))
+# The agent on a Unix socket (SftpLive agent-serve: the bridge), used by programs that are not ours.
+agent_sock=$work/agent.sock
+"$tool" --passphrase "key passphrase" --agent-key "$keys/id_ed25519" --agent-key "$keys/id_ecdsa" --agent-key "$keys/id_rsa" agent-serve "$agent_sock" >"$work/agent.log" 2>&1 &
+pids+=($!)
+for _ in $(seq 80); do grep -q "agent listening" "$work/agent.log" 2>/dev/null && break; sleep 0.25; done
+if grep -q "agent listening" "$work/agent.log" 2>/dev/null; then
+  interop=$(SSH_AUTH_SOCK=$agent_sock timeout 120 "$venv/bin/python" tests/ssh_agent_interop.py 3 2>&1)
+  echo "$interop" | grep -E '^(ok|FAIL|SKIP) ' || echo "$interop" | sed 's/^/     /' | tail -8
+  pass=$((pass + $(echo "$interop" | grep -c '^ok ')))
+  fail=$((fail + $(echo "$interop" | grep -c '^FAIL ')))
+  echo "$interop" | grep -q '^agent interop: [0-9]* passed, 0 failed$' || bad "agent interop: paramiko and hand-made messages against our agent (the script did not finish)"
+  if command -v ssh-add >/dev/null; then   # OpenSSH's own client of the agent
+    export SSH_AUTH_SOCK=$agent_sock
+    [ "$(ssh-add -l 2>/dev/null | wc -l)" = 3 ] && ok "ssh-add -l lists the three keys" || bad "ssh-add -l lists the three keys"
+    ssh-add -q "$keys/id_unknown" 2>/dev/null && [ "$(ssh-add -l 2>/dev/null | wc -l)" = 4 ] && ok "ssh-add adds a key" || bad "ssh-add adds a key"
+    ssh-add -q -t 3600 "$keys/id_unknown" 2>/dev/null && ok "ssh-add -t adds it with a lifetime" || bad "ssh-add -t adds it with a lifetime"
+    ssh-add -q -d "$keys/id_unknown" 2>/dev/null && [ "$(ssh-add -l 2>/dev/null | wc -l)" = 3 ] && ok "ssh-add -d removes it" || bad "ssh-add -d removes it"
+    ssh-add -L 2>/dev/null | grep -qF "$(cut -d' ' -f2 "$keys/id_ed25519.pub")" && ok "ssh-add -L shows the public keys" || bad "ssh-add -L shows the public keys"
+    ssh-add -q -D 2>/dev/null && ! ssh-add -l >/dev/null 2>&1 && ok "ssh-add -D removes all" || bad "ssh-add -D removes all"
+    unset SSH_AUTH_SOCK
+  else
+    echo "SKIP agent: no ssh-add on this machine (OpenSSH's client is not tried against our agent; paramiko's and hand-made messages are)"
+  fi
+else
+  bad "the agent's socket bridge started"
+fi
+# (Our logins against a real ssh-agent are not tried: the kernel's logins call its own SshAgent directly and there is no client of the
+# agent protocol in the system to point at another agent.)
+kill "${pids[-1]}" 2>/dev/null; wait "${pids[-1]}" 2>/dev/null; pids=("${pids[@]:0:${#pids[@]}-1}")
 
 # The SSH transport against OpenSSH itself: the key exchange, the host key check and the encryption must work for it to get as far as refusing
 # the password.

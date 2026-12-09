@@ -26,7 +26,7 @@ namespace {
 // The settings a server would be reached with, as the window gave them.
 class TransferTestAccess final : public desktop::ITransferAccess {
  public:
-  explicit TransferTestAccess(allocators::IAllocator& a) : trust_(a), user(a), password(a), home(a), proxy_password(a) {}
+  explicit TransferTestAccess(allocators::IAllocator& a) : trust_(a), user(a), password(a), home(a), proxy_password(a), active_address(a), agent(a), allocator_(a) {}
   // A key file that starts with "ENC" is encrypted, and "open" opens it.
   filesystem::Status sign_in(const desktop::Site& site, const desktop::TransferLogin& login) override {
     has_key = false;
@@ -48,6 +48,11 @@ class TransferTestAccess final : public desktop::ITransferAccess {
     user.assign(login.has_login ? login.user : StringView());
     password.assign(login.has_login ? login.password : StringView());
     proxy_password.assign(login.proxy_password);
+    used_agent = login.use_agent;
+    has_certificate = login.certificate.size() != 0;
+    active_address.assign(login.active_address);
+    active_first = login.active_first_port;
+    active_last = login.active_last_port;
     return filesystem::Status::Ok;
   }
   void sign_out(const desktop::Site&) override {
@@ -66,8 +71,43 @@ class TransferTestAccess final : public desktop::ITransferAccess {
     return out->assign(home.view()) ? filesystem::Status::Ok : filesystem::Status::OutOfMemory;
   }
 
+  // The agent of the test: a key is the file's text, and its fingerprint "SHA256:" and that text.
+  bool agent_available() override { return has_agent; }
+  bool agent_keys(List<desktop::TransferAgentKey>* out) override {
+    for (const desktop::TransferAgentKey& key : agent.view()) {
+      desktop::TransferAgentKey copy(allocator_);
+      if (!copy.name.assign(key.name.view()) || !copy.type.assign(key.type.view()) || !copy.fingerprint.assign(key.fingerprint.view()) || !out->push_back(util::move(copy))) return false;
+    }
+    return true;
+  }
+  filesystem::Status agent_add(ConstByteView file, StringView passphrase, ConstByteView certificate, StringView name) override {
+    const StringView text(reinterpret_cast<const char*>(file.data()), file.size());   // (test data: bytes read as the text they are)
+    if (text.starts_with("ENC") && passphrase.empty()) return filesystem::Status::LoginRequired;
+    if (text.starts_with("ENC") && !passphrase.equals("open")) return filesystem::Status::LoginFailed;
+    if (!text.starts_with("ENC") && !text.starts_with("KEY")) return filesystem::Status::Corrupt;
+    desktop::TransferAgentKey key(allocator_);
+    if (!key.name.assign(name) || !key.type.assign(certificate.size() ? "ssh-ed25519-cert" : "ssh-ed25519") || !key.fingerprint.assign("SHA256:") || !key.fingerprint.append(text))
+      return filesystem::Status::OutOfMemory;
+    for (const desktop::TransferAgentKey& held : agent.view())
+      if (held.fingerprint.view().equals(key.fingerprint.view())) return filesystem::Status::AlreadyExists;
+    return agent.push_back(util::move(key)) ? filesystem::Status::Ok : filesystem::Status::OutOfMemory;
+  }
+  bool agent_remove(StringView fingerprint) override {
+    for (uint64_t i = 0; i < agent.count(); ++i)
+      if (agent[i].fingerprint.view().equals(fingerprint)) {
+        agent.remove_at(i);
+        return true;
+      }
+    return false;
+  }
+  void agent_remove_all() override { agent.clear(); }
+
   network::HostTrust trust_;
-  String user, password, home, proxy_password;
+  String user, password, home, proxy_password, active_address;
+  List<desktop::TransferAgentKey> agent;
+  allocators::IAllocator& allocator_;
+  bool has_agent = true, used_agent = false, has_certificate = false, agent_refused = false;
+  uint16_t active_first = 0, active_last = 0;
   desktop::SiteProtocol protocol = desktop::SiteProtocol::Sftp;
   desktop::SiteLogon logon = desktop::SiteLogon::AskPassword;
   desktop::SiteProxy proxy = desktop::SiteProxy::None;
@@ -159,6 +199,8 @@ class TransferGateFs final : public filesystem::IFileSystem {
       if (r != network::HostTrust::Result::Match && r != network::HostTrust::Result::New) return filesystem::Status::UntrustedHost;
     }
     if (!access_.has_login) return filesystem::Status::LoginRequired;
+    if (access_.logon == desktop::SiteLogon::Agent)
+      return access_.used_agent && access_.agent.count() != 0 && !access_.agent_refused && access_.user.view().equals("ann") ? filesystem::Status::Ok : filesystem::Status::LoginFailed;
     if (access_.logon == desktop::SiteLogon::KeyFile) return access_.has_key && access_.user.view().equals("ann") ? filesystem::Status::Ok : filesystem::Status::LoginFailed;
     if (access_.logon == desktop::SiteLogon::Interactive) {
       // The server asks for a code, once for each connection.
@@ -609,7 +651,7 @@ static void ui_guide_transfer() {
 
       // Settings: how many files at once and how fast. What cannot be used is refused where it was typed; what is taken is kept for the next start.
       desktop::FormDialog& form = c.form();
-      CHECK(choose(w, bar, "Edit", "Settings...") && form.showing() && form.row_count() == 3 && form.box(0).text().equals("2") && form.box(1).text().equals("0"));
+      CHECK(choose(w, bar, "Edit", "Settings...") && form.showing() && form.row_count() == 6 && form.box(0).text().equals("2") && form.box(1).text().equals("0"));
       CHECK(w.focus() == &form.box(0) && form.ok_button().is_default() && !form.extra_button().visible());
       form.box(0).set_text("0");
       form.ok_button().click();
@@ -632,6 +674,34 @@ static void ui_guide_transfer() {
       form.box(1).set_text("0");
       form.ok_button().click();
       CHECK(!form.showing() && c.engine().speed_limit(desktop::TransferEngine::Direction::Download) == 0);
+      // FTP active mode: the address the server is told, and the ports. Empty means found automatically; half a range or a bad address is refused.
+      CHECK(choose(w, bar, "Edit", "Settings...") && form.box(3).text().empty() && form.box(4).text().empty() && form.box(5).text().empty());
+      form.box(3).set_text("203.0.113");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("203.0.113.7") && w.focus() == &form.box(3));
+      form.box(3).set_text("203.0.113.700");
+      form.ok_button().click();
+      CHECK(form.showing() && w.focus() == &form.box(3));
+      form.box(3).set_text(" 203.0.113.7 ");
+      form.box(4).set_text("50000");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("both") && w.focus() == &form.box(5));
+      form.box(5).set_text("49999");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("last port") && w.focus() == &form.box(5));
+      form.box(4).set_text("80");
+      form.ok_button().click();
+      CHECK(form.showing() && form.message_label().text().contains("1024") && w.focus() == &form.box(4));
+      form.box(4).set_text("50000");
+      form.box(5).set_text("50010");
+      form.ok_button().click();
+      {
+        String kept(a);
+        CHECK(!form.showing() && sites.text(desktop::TransferSites::kSettingActiveAddress, &kept) && kept.view().equals("203.0.113.7") &&
+              sites.setting(desktop::TransferSites::kSettingActiveFirstPort, 0) == 50000 && sites.setting(desktop::TransferSites::kSettingActiveLastPort, 0) == 50010);
+      }
+      CHECK(choose(w, bar, "Edit", "Settings...") && form.box(3).text().equals("203.0.113.7") && form.box(4).text().equals("50000") && form.box(5).text().equals("50010"));
+      press(w, key::kEscape);
 
       // File permissions: the boxes and the number say the same thing; a number that is none is refused; the server is told on OK.
       CHECK(c.navigate(TransferClient::kRemote, "/home"));
@@ -942,6 +1012,96 @@ static void ui_guide_transfer() {
         CHECK(c.connect(site, StringView()) && form.showing());
         press(w, key::kEscape);
         CHECK(!form.showing() && !notices.showing() && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "questions were not answered"));
+      }
+      // --- The key agent. Its window lists the keys; a key comes in from a file (with its passphrase when it has one) and goes out again.
+      {
+        desktop::KeyAgentDialog& agent = c.key_agent_dialog();
+        CHECK(choose(w, bar, "File", "Key Agent...") && agent.showing() && agent.key_count() == 0);
+        CHECK(w.focus() == &agent.add_button() && !agent.remove_button().enabled() && !agent.remove_all_button().enabled() && agent.close_button().is_default());
+        // Add Key... opens the file dialog; Escape there changes nothing.
+        agent.add_button().click();
+        CHECK(c.agent_file_dialog().showing());
+        press(w, key::kEscape);
+        CHECK(!c.agent_file_dialog().showing() && agent.showing() && agent.key_count() == 0);
+        // A plain key goes straight in, and its certificate with it when one lies beside it.
+        transfer_make_file(ram, "/Desktop/id_plain-cert.pub", "CERT");
+        CHECK(c.add_agent_key("/Desktop/id_plain") && agent.key_count() == 1 && access.agent.count() == 1 && access.agent[0].type.view().equals("ssh-ed25519-cert"));
+        CHECK(agent.message_label().text().contains("was added") && agent.selected_fingerprint().equals("SHA256:KEY plain") && agent.remove_button().enabled());
+        {
+          String name(a), print(a);
+          CHECK(agent.list().item_text(0, 0, &name) && name.view().equals("id_plain") && agent.list().item_text(0, 2, &print) && print.view().equals("SHA256:KEY plain"));
+        }
+        // The same key again is said to be there already.
+        CHECK(c.add_agent_key("/Desktop/id_plain") && agent.key_count() == 1 && agent.message_label().text().contains("already"));
+        // What is not a key, and what is not there.
+        transfer_make_file(ram, "/Desktop/notes.txt", "just notes");
+        CHECK(c.add_agent_key("/Desktop/notes.txt") && agent.key_count() == 1 && agent.message_label().text().contains("does not hold a private key"));
+        CHECK(!c.add_agent_key("/Desktop/id_nowhere") && agent.message_label().text().contains("could not be read"));
+        // An encrypted key asks for its passphrase: empty and wrong ones are refused, Cancel adds nothing, the right one adds it.
+        CHECK(c.add_agent_key("/Desktop/id_locked") && form.showing() && form.row_count() == 1 && agent.key_count() == 1);
+        form.ok_button().click();
+        CHECK(form.showing() && form.message_label().text().contains("passphrase"));
+        form.box(0).set_text("wrong");
+        press(w, key::kEnter);
+        CHECK(form.showing() && form.note_label().text().contains("did not open") && form.box(0).text().empty() && agent.key_count() == 1);
+        press(w, key::kEscape);
+        CHECK(!form.showing() && agent.showing() && agent.key_count() == 1);
+        CHECK(c.add_agent_key("/Desktop/id_locked") && form.showing());
+        form.box(0).set_text("open");
+        press(w, key::kEnter);
+        CHECK(!form.showing() && agent.key_count() == 2 && access.agent.count() == 2 && agent.selected_fingerprint().equals("SHA256:KEY plain"));
+        // Delete removes the chosen key (its file stays); the choice moves to what is left.
+        w.set_focus(&agent.list());
+        press(w, key::kDelete);
+        CHECK(agent.key_count() == 1 && access.agent.count() == 1 && agent.selected_fingerprint().equals("SHA256:ENC locked") && agent.message_label().text().contains("removed"));
+        {
+          filesystem::DirectoryEntry entry;
+          CHECK(ram.stat("/Desktop/id_plain", &entry) == filesystem::Status::Ok);
+        }
+        // Remove All asks first, and Cancel is what Enter chooses.
+        agent.remove_all_button().click();
+        CHECK(c.question().showing() && c.question().default_choice() == MessageDialog::Choice::Decline);
+        press(w, key::kEnter);
+        CHECK(!c.question().showing() && agent.key_count() == 1);
+        agent.remove_all_button().click();
+        c.question().accept_button().click();
+        CHECK(!c.question().showing() && agent.key_count() == 0 && access.agent.count() == 0 && !agent.remove_all_button().enabled() && !agent.remove_button().enabled());
+        press(w, key::kEscape);
+        CHECK(!agent.showing());
+
+        // A site that signs in with the agent: with no key in it nothing is sent and the notice says where keys are added.
+        c.show_site_manager();
+        manager.select_site(0);
+        manager.logon_box().set_selected_index(static_cast<int32_t>(desktop::SiteLogon::Agent));
+        CHECK(!manager.password_box().enabled() && !manager.key_box().enabled() && manager.note_label().text().contains("Key Agent"));
+        manager.protocol_box().set_selected_index(static_cast<int32_t>(desktop::SiteProtocol::FtpExplicitTls));
+        manager.ok_button().click();
+        CHECK(manager.showing() && manager.message().contains("SFTP only"));
+        manager.protocol_box().set_selected_index(static_cast<int32_t>(desktop::SiteProtocol::Sftp));
+        const int before = access.sign_ins;
+        manager.connect_button().click();
+        CHECK(!manager.showing() && notices.showing() && access.sign_ins == before && c.session() == TransferClient::Session::Disconnected && transfer_log_has(a, c, "holds no keys"));
+        press(w, key::kEnter);
+        // With a key it signs in, without a password and without a question.
+        CHECK(c.add_agent_key("/Desktop/id_plain") && access.agent.count() == 1);
+        desktop::Site site(a);
+        CHECK(sites.get(work, &site) && site.logon == desktop::SiteLogon::Agent && c.connect(site, StringView()));
+        CHECK(c.session() == TransferClient::Session::Connected && access.used_agent && access.password.view().empty() && !login.showing() && !form.showing());
+        // (the settings of active mode went along)
+        CHECK(access.active_address.view().equals("203.0.113.7") && access.active_first == 50000 && access.active_last == 50010);
+        c.disconnect();
+        // A server that takes none of the keys: said so, and no password dialog in its place.
+        access.agent_refused = true;
+        CHECK(c.connect(site, StringView()) && !login.showing() && notices.showing() && transfer_log_has(a, c, "key of the key agent"));
+        press(w, key::kEnter);
+        access.agent_refused = false;
+        access.agent.clear();
+        // Without an agent on the computer the command says so.
+        access.has_agent = false;
+        c.show_key_agent();
+        CHECK(!c.key_agent_dialog().showing() && notices.showing());
+        press(w, key::kEnter);
+        access.has_agent = true;
       }
       // Back to a password that is asked for, as the checks below expect.
       c.show_site_manager();

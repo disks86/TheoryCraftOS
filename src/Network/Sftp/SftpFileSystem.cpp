@@ -135,6 +135,7 @@ struct SftpFileSystem::Server {
   String user, password;
   bool has_login = false;
   SharedPointer<SshPrivateKey> identity;
+  bool use_agent = true;        // logins may use the filesystem's agent
   ProxySettings proxy;
   uint32_t limit = 1;
   uint32_t opening = 0;         // connections being made right now (they count towards the limit)
@@ -152,6 +153,7 @@ struct SftpFileSystem::LoginSnapshot {
   String host, name, user, password;
   uint16_t port = 22;
   SharedPointer<SshPrivateKey> identity;
+  SshAgent* agent = nullptr;
   ProxySettings proxy;
   ISshPrompter* prompter = nullptr;
   uint32_t generation = 0;
@@ -607,6 +609,23 @@ void SftpFileSystem::set_identity(StringView host, SharedPointer<SshPrivateKey> 
   }
 }
 
+void SftpFileSystem::set_agent(SshAgent* agent) {
+  kernel::ScopedMutex lock(mutex_);
+  agent_ = agent;
+}
+
+void SftpFileSystem::set_agent_use(StringView host, bool use) {
+  List<SharedPointer<Connection>> closed(allocator_);
+  {
+    kernel::ScopedMutex lock(mutex_);
+    SharedPointer<Server> server = find_server(host, true);
+    if (!server) return;
+    server->use_agent = use;
+    doom_connections(*server, &closed);
+    idle_.notify_all();
+  }
+}
+
 void SftpFileSystem::set_proxy(StringView host, const ProxySettings& proxy) {
   List<SharedPointer<Connection>> closed(allocator_);
   {
@@ -696,6 +715,7 @@ Status SftpFileSystem::connect(const LoginSnapshot& login, SharedPointer<Connect
   how.user = login.user.view();
   how.password = login.password.view();
   how.identity = login.identity;
+  how.agent = login.agent;
   how.prompter = login.prompter;
   how.changed_password = changed_password;
   s = ssh.login(how);
@@ -777,6 +797,7 @@ Status SftpFileSystem::acquire(const SharedPointer<Server>& server, Want want, L
     }
     login.port = server->port;
     login.identity = server->identity;
+    login.agent = server->use_agent ? agent_ : nullptr;
     login.prompter = prompter_;
     login.generation = server->generation;
     ++server->opening;

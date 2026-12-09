@@ -72,6 +72,7 @@
 #include "console.hpp"
 #include "Hardware/Bus/SystemPciBus.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
+#include "Hardware/SecurityKey/UsbSecurityKey.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuPool.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuFunctionPower.hpp"
@@ -123,6 +124,10 @@
 #include "Network/Nfs/NfsVolume.hpp"
 #include "Network/Proxy/ProxyConnector.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Dns/IDnsResolver.hpp"
+#include "Network/PortMapping/PortMapper.hpp"
+#include "Network/Ssh/Agent/SshAgentSocketServer.hpp"
+#include "Network/Ssh/SshAgent.hpp"
 #include "Network/Ssh/SshKey.hpp"
 #include "Network/Smb/SmbVolume.hpp"
 #include "Crypto/Random.hpp"
@@ -582,6 +587,8 @@ struct TimingEntropy final : crypto::IEntropySource {
 };
 
 // The local clock as a Windows FILETIME (100 ns steps since 1601), the way SMB logins state the time.
+static uint64_t ssh_agent_clock_ms(void*) { return hardware::uptime_us() / 1000; }
+
 static uint64_t smb_filetime(void* context) {
   desktop::DateTime t;
   if (!read_local_time(context, &t)) return 0;
@@ -624,8 +631,8 @@ static bool on_password_login(void* context, StringView server, StringView user,
 // a server's questions go to the File Transfer window that is connecting to that server.
 class TransferAccess final : public desktop::ITransferAccess, public network::ISshPrompter {
  public:
-  TransferAccess(allocators::IAllocator& allocator, network::SftpFileSystem& sftp, network::FtpFileSystem& ftp, network::HostTrust& trust)
-      : allocator_(allocator), sftp_(sftp), ftp_(ftp), trust_(trust), prompters_(allocator) {
+  TransferAccess(allocators::IAllocator& allocator, network::SftpFileSystem& sftp, network::FtpFileSystem& ftp, network::HostTrust& trust, network::SshAgent& agent)
+      : allocator_(allocator), sftp_(sftp), ftp_(ftp), trust_(trust), agent_(agent), prompters_(allocator) {
     sftp_.set_prompter(this);
   }
   ~TransferAccess() { sftp_.set_prompter(nullptr); }
@@ -646,7 +653,8 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
     if (site.protocol == desktop::SiteProtocol::Sftp) {
       SharedPointer<network::SshPrivateKey> key;
       if (login.key_file.size() != 0) {
-        const filesystem::Status status = network::SshPrivateKey::parse(login.key_file, login.passphrase, allocator_, &key);
+        filesystem::Status status = network::SshPrivateKey::parse(login.key_file, login.passphrase, allocator_, &key);
+        if (status == filesystem::Status::Ok && login.certificate.size() != 0) status = key->set_certificate(login.certificate);
         if (status != filesystem::Status::Ok) return status;
       }
       sftp_.forget(server.view());
@@ -654,6 +662,8 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
       sftp_.set_proxy(server.view(), proxy);
       sftp_.set_connection_limit(server.view(), login.connections);
       if (key) sftp_.set_identity(server.view(), key);
+      // A site says whether the agent's keys sign in to it: they are not offered to servers that were given another way.
+      sftp_.set_agent_use(server.view(), login.use_agent);
       if (login.has_login) sftp_.set_credentials(server.view(), login.user, login.password);
       return filesystem::Status::Ok;
     }
@@ -664,6 +674,16 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
     ftp_.set_data_mode(server.view(), site.active_mode ? network::FtpDataMode::Active : network::FtpDataMode::Passive);
     ftp_.set_proxy(server.view(), proxy);
     ftp_.set_connection_limit(server.view(), login.connections);
+    if (site.active_mode) {
+      // Where the server connects to: the address from the settings (the user forwards the ports), or found automatically, through the
+      // router when this computer is behind one. A setting that cannot be used is said, not passed over.
+      network::Ipv4Address address = network::kAnyAddress;
+      const bool given = !login.active_address.empty();
+      if (given && !network::parse_ipv4(login.active_address, &address)) return filesystem::Status::InvalidArgument;
+      const network::IpAddress fixed(address);
+      if (!ftp_.set_active_address(server.view(), given ? network::FtpActiveAddress::Fixed : network::FtpActiveAddress::Automatic, fixed)) return filesystem::Status::InvalidArgument;
+      if (login.active_first_port != 0 && !ftp_.set_active_ports(server.view(), login.active_first_port, login.active_last_port)) return filesystem::Status::InvalidArgument;
+    }
     if (login.has_login) ftp_.set_credentials(server.view(), login.user, login.password);
     return filesystem::Status::Ok;
   }
@@ -689,6 +709,45 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
     return site.protocol == desktop::SiteProtocol::Sftp ? sftp_.home_folder(server.view(), out) : ftp_.home_folder(server.view(), out);
   }
 
+  // --- The key agent
+  bool agent_available() override { return true; }
+  bool agent_keys(List<desktop::TransferAgentKey>* out) override {
+    List<SharedPointer<network::SshAgentIdentity>> held(allocator_);
+    const network::SshAgentResult result = agent_.identities(&held);
+    if (result == network::SshAgentResult::Locked) return true;   // (a Linux program locked it: it shows nothing until that program unlocks it)
+    if (result != network::SshAgentResult::Ok) [[unlikely]] return false;
+    for (const SharedPointer<network::SshAgentIdentity>& identity : held.view()) {
+      desktop::TransferAgentKey key(allocator_);
+      if (!key.name.assign(identity->comment.view()) || !key.type.assign(identity->algorithm.view()) || !key.fingerprint.assign(identity->fingerprint_text.view()) ||
+          !out->push_back(util::move(key))) [[unlikely]]
+        return false;
+    }
+    return true;
+  }
+  filesystem::Status agent_add(ConstByteView key_file, StringView passphrase, ConstByteView certificate, StringView name) override {
+    SharedPointer<network::SshPrivateKey> key;
+    filesystem::Status status = network::SshPrivateKey::parse(key_file, passphrase, allocator_, &key);
+    if (status == filesystem::Status::Ok && certificate.size() != 0) status = key->set_certificate(certificate);
+    if (status != filesystem::Status::Ok) return status;
+    uint8_t print[32];
+    String text(allocator_);
+    SharedPointer<network::SshAgentIdentity> same;
+    if (!key->fingerprint(print) || !network::SshAgent::fingerprint_text(print, &text)) [[unlikely]] return filesystem::Status::OutOfMemory;
+    if (find_identity(text.view(), &same)) return filesystem::Status::AlreadyExists;
+    switch (agent_.add(key, name)) {
+      case network::SshAgentResult::Ok: return filesystem::Status::Ok;
+      case network::SshAgentResult::Locked: return filesystem::Status::AccessDenied;
+      case network::SshAgentResult::Full: return filesystem::Status::NoSpace;
+      case network::SshAgentResult::Unsupported: return filesystem::Status::Unsupported;
+      default: return filesystem::Status::OutOfMemory;
+    }
+  }
+  bool agent_remove(StringView fingerprint) override {
+    SharedPointer<network::SshAgentIdentity> identity;
+    return find_identity(fingerprint, &identity) && agent_.remove(identity->public_blob.view()) == network::SshAgentResult::Ok;
+  }
+  void agent_remove_all() override { static_cast<void>(agent_.remove_all()); }
+
   // network::ISshPrompter (on the thread that connects)
   bool answer(StringView host, StringView name, StringView instruction, const List<network::SshPrompt>& prompts, List<String>* answers) override {
     desktop::ITransferPrompter* prompter = prompter_of(host);
@@ -711,6 +770,16 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
     String server;
     desktop::ITransferPrompter* prompter = nullptr;
   };
+  bool find_identity(StringView fingerprint, SharedPointer<network::SshAgentIdentity>* out) {
+    List<SharedPointer<network::SshAgentIdentity>> held(allocator_);
+    if (agent_.identities(&held) != network::SshAgentResult::Ok) return false;
+    for (const SharedPointer<network::SshAgentIdentity>& identity : held.view())
+      if (identity->fingerprint_text.view().equals(fingerprint)) {
+        *out = identity;
+        return true;
+      }
+    return false;
+  }
   // Who answers for `server` from now on (nullptr: nobody).
   bool set_prompter(StringView server, desktop::ITransferPrompter* prompter) {
     kernel::ScopedMutex lock(mutex_);
@@ -736,6 +805,7 @@ class TransferAccess final : public desktop::ITransferAccess, public network::IS
   network::SftpFileSystem& sftp_;
   network::FtpFileSystem& ftp_;
   network::HostTrust& trust_;
+  network::SshAgent& agent_;
   kernel::Mutex mutex_;
   List<Asker> prompters_;
 };
@@ -1820,8 +1890,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     return hardware::GameControllerService::is_game_controller(host, port) || hardware::VrDeviceService::is_vr_device(host, port);
   }, nullptr);
   input.set_usb_interface_filter([](void*, hardware::IUsbHostController& host, uint32_t port, uint8_t interface_number) {
-    return hardware::GameControllerService::claims_interface(host, port, interface_number);
+    // (a FIDO authenticator's interface belongs to the security key service; its keyboard interface, if it has one, stays an input device)
+    hardware::UsbSecurityKeyChannel fido;
+    return hardware::GameControllerService::claims_interface(host, port, interface_number) ||
+           (hardware::find_usb_security_key(host, port, &fido) && fido.interface_number == interface_number);
   }, nullptr);
+  // USB security keys (FIDO2 / U2F): what signs for the "sk-" SSH keys. Touched when a login asks.
+  static hardware::UsbSecurityKeys security_keys(shared_allocator, usb, [](uint32_t milliseconds) { kernel::sleep_ms(milliseconds); });
+  network::set_security_key_device(&security_keys);
 #ifdef TCOS_BLUETOOTH
   hardware::HidOverGatt bluetooth_hid(shared_allocator);      // Bluetooth keyboards and mice: a profile for the Bluetooth manager and a source of input devices for SystemInput (it outlives both)
   bluetooth_hid.set_game_controllers(&game_controllers);      // (LE game controllers go to the player slots instead)
@@ -2133,14 +2209,20 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     network::NfsFileSystem nfs(smb_network, shared_allocator);
     NfsLoginContext nfs_login{&nfs};
     network::HostTrust host_trust(shared_allocator);   // the host keys and certificates seen first
+    // The keys that SSH logins and Linux programs (through $SSH_AUTH_SOCK) sign with, until they are removed. Before the file system that uses it.
+    network::SshAgent ssh_agent(shared_allocator, smb_random, &ssh_agent_clock_ms, nullptr);
     network::SftpFileSystem sftp(smb_network, shared_allocator, smb_random, host_trust);
+    sftp.set_agent(&ssh_agent);
     PasswordLoginContext<network::SftpFileSystem> sftp_login{&sftp};
     network::FtpEnvironment ftp_environment;
     ftp_environment.random = &smb_random;
     ftp_environment.trust = &host_trust;
+    // Asks the router (PCP, NAT-PMP, UPnP) to let an FTP server's data connection in, for active mode from behind NAT. Before the file system.
+    network::PortMapper port_mapper(shared_allocator, smb_random);
     network::FtpFileSystem ftps(smb_network, shared_allocator, ftp_environment);
+    ftps.set_port_mapper(&port_mapper);
     PasswordLoginContext<network::FtpFileSystem> ftps_login{&ftps};
-    TransferAccess transfer_access(shared_allocator, sftp, ftps, host_trust);
+    TransferAccess transfer_access(shared_allocator, sftp, ftps, host_trust, ssh_agent);
     desktop.set_transfer_access(&transfer_access);
     desktop.set_transfer_random(&smb_random);
     sync_wall_clock(st);
@@ -3003,6 +3085,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     } else {
       Entry(Level::Warning, "D-Bus").text("the buses could not start (no machine id)");
     }
+    // The key agent's socket, where Linux programs (ssh, git, ssh-add) find it.
+    UniquePointer<network::SshAgentSocketServer> ssh_agent_sockets;
+    if (process::UnixSocketManager* sockets = process::system_unix_sockets())
+      ssh_agent_sockets = UniquePointer<network::SshAgentSocketServer>::make(shared_allocator, ssh_agent, *sockets, shared_allocator);
+    if (ssh_agent_sockets && ssh_agent_sockets->listen_standard_socket(&explorer_files.file_system()) && ssh_agent_sockets->start())
+      Entry(Level::Ok, "SSH agent").text("listening at $SSH_AUTH_SOCK");
+    else
+      Entry(Level::Warning, "SSH agent").text("no socket for Linux programs");
     desktop::appman::HttpNetwork appman_network(shared_allocator, &web_tls);      // the App Manager's downloads (AppImages from AppMan's catalog)
     desktop::appman::KernelSetupHost appman_setup(shared_allocator, explorer_files.file_system());      // runs the setup programs of Windows packages
     desktop.set_appman_setup_host(&appman_setup);

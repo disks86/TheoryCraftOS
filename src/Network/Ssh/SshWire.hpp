@@ -67,6 +67,8 @@ class SshReader {
   explicit SshReader(ConstByteView data) : data_(data) {}
   bool ok() const { return ok_; }
   uint64_t remaining() const { return ok_ ? data_.size() - at_ : 0; }
+  // How many bytes have been read (where the next read starts).
+  uint64_t position() const { return at_; }
 
   uint8_t u8() {
     if (!ok_ || at_ + 1 > data_.size()) {

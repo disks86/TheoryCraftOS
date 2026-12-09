@@ -198,8 +198,15 @@ add_executable(BOOTX64
   src/Network/Proxy/ProxyConnector.cpp
   src/Network/Ssh/SshSession.cpp
   src/Network/Ssh/SshKey.cpp
+  src/Network/Ssh/SshSecurityKey.cpp
+  src/Network/Ssh/SshAgent.cpp
+  src/Network/Ssh/Agent/SshAgentSocketServer.cpp
   src/Network/Sftp/SftpFileSystem.cpp
   src/Network/Ftp/FtpFileSystem.cpp
+  src/Network/PortMapping/Pcp.cpp
+  src/Network/PortMapping/NatPmp.cpp
+  src/Network/PortMapping/Upnp.cpp
+  src/Network/PortMapping/PortMapper.cpp
   src/Desktop/CredentialsDialog.cpp
   src/Network/Mdns/MdnsMessage.cpp
   src/Network/Snmp/SnmpClient.cpp
@@ -207,6 +214,7 @@ add_executable(BOOTX64
   src/Crypto/Aead.cpp
   src/Crypto/X25519.cpp
   src/Crypto/BcryptPbkdf.cpp
+  src/Crypto/Kdf.cpp
   src/Crypto/Random.cpp
   src/Crypto/BigInt.cpp
   src/Crypto/Rsa.cpp
@@ -927,6 +935,7 @@ add_executable(BOOTX64
   src/Hardware/GameController/Usb/XboxWirelessFrames.cpp
   src/Hardware/GameController/Valve/SteamProtocol.cpp
   src/Hardware/GameController/Valve/UsbSteamController.cpp
+  src/Hardware/SecurityKey/UsbSecurityKey.cpp
   src/Hardware/VirtualReality/VrDeviceService.cpp
   src/Hardware/VirtualReality/Valve/LighthouseProtocol.cpp
   src/Hardware/VirtualReality/Valve/UsbLighthouse.cpp

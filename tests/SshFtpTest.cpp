@@ -20,14 +20,18 @@
 // mappings, and how the filesystems treat paths and unreachable servers. Against servers: tests/sftp_live.sh and tests/ftps_live.sh.
 #include <initializer_list>
 #include <stdio.h>
+#include <chrono>
 #include <stdlib.h>
 #include <string.h>
 #include "FakeSshServer.hpp"
+#include "SoftSecurityKey.hpp"
 #include "Network/Ftp/FtpFileSystem.hpp"
 #include "Network/HostPort.hpp"
 #include "Network/HostTrust.hpp"
 #include "Network/Sftp/SftpFileSystem.hpp"
+#include "Network/Ssh/SshAgent.hpp"
 #include "Network/Ssh/SshKey.hpp"
+#include "Network/Ssh/SshSecurityKey.hpp"
 #include "Network/Ssh/SshWire.hpp"
 #include "SshKeyVectors.inc"
 
@@ -596,13 +600,25 @@ struct CountingRandom final : crypto::IRandom {
 
 static fakessh::Bytes bytes_from(ConstByteView v) { return fakessh::Bytes(v.data(), v.data() + v.size()); }
 
-// Every signature the key can make is one a server accepts.
+// The software authenticator that signs for the security keys among the vectors (their key handles are in kSshSkVectors).
+static softkey::Authenticator g_authenticator;
+static softkey::DirectDevice g_direct_device(g_authenticator);
+static void enroll_security_keys() {
+  for (const SshSkVector& v : kSshSkVectors) g_authenticator.enroll(softkey::Bytes(v.handle, v.handle + v.handle_size), strstr(v.key, "ed25519") != nullptr);
+}
+
+// Every signature the key can make is one a server accepts. (The server's check is the fake server's own; ssh_signature_valid() must agree.)
 static bool signs_well(const SshPrivateKey& key, TestAllocator& a) {
   CountingRandom random;
-  static const char* const kAlgorithms[] = {"ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"};
+  static const char* const kAlgorithms[] = {"ssh-ed25519", "ssh-rsa", "rsa-sha2-256", "rsa-sha2-512", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+                                            "ssh-dss", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com"};
   const fakessh::Bytes data = {1, 2, 3, 4, 5, 6, 7, 8, 9};
   ByteBuffer blob(a);
-  if (!key.public_blob(&blob)) return false;
+  if (!key.plain_public_blob(&blob)) return false;
+  if (key.is_security_key() && (key.sk_flags() & SshPrivateKey::kSkUserVerification)) {   // a key that wants a PIN: said so, not faked
+    ByteBuffer signature(a);
+    return key.try_sign(key.plain_algorithm(), fakessh::view(data), random, &signature) == Status::Unsupported && signature.size() == 0;
+  }
   int made = 0;
   for (const char* algorithm : kAlgorithms) {
     ByteBuffer signature(a);
@@ -612,16 +628,49 @@ static bool signs_well(const SshPrivateKey& key, TestAllocator& a) {
     }
     if (!key.sign(algorithm, fakessh::view(data), random, &signature)) return false;
     if (!fakessh::verify_user_signature(algorithm, bytes_from(blob.view()), bytes_from(signature.view()), data)) return false;
+    if (!ssh_signature_valid(blob.view(), signature.view(), fakessh::view(data))) return false;
     fakessh::Bytes other = data;
     other[0] ^= 1;
     if (fakessh::verify_user_signature(algorithm, bytes_from(blob.view()), bytes_from(signature.view()), other)) return false;
+    if (ssh_signature_valid(blob.view(), signature.view(), fakessh::view(other))) return false;
     ++made;
   }
   return made == (key.kind() == SshPrivateKey::Kind::Rsa ? 3 : 1);
 }
 
+// The bcrypt rounds an OpenSSH key file asks for (0: it is not such a file, or not a protected one). A bit wrong in that number can ask
+// for a million rounds, which the reader does (the limit is there for memory and patience, not for tests): the tests leave such files out.
+static uint32_t openssh_rounds(const std::string& file) {
+  static const char kBegin[] = "-----BEGIN OPENSSH PRIVATE KEY-----";
+  const size_t begin = file.find(kBegin), end = file.find("-----END");
+  if (begin == std::string::npos || end == std::string::npos || end < begin) return 0;
+  fakessh::Bytes raw;
+  uint32_t bits = 0, have = 0;
+  for (size_t i = begin + sizeof kBegin - 1; i < end; ++i) {
+    const char c = file[i];
+    const int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' ? 62 : c == '/' ? 63 : -1;
+    if (v < 0) continue;
+    bits = (bits << 6) | static_cast<uint32_t>(v);
+    have += 6;
+    if (have >= 8) {
+      have -= 8;
+      raw.push_back(static_cast<uint8_t>(bits >> have));
+    }
+  }
+  if (raw.size() < 15) return 0;
+  fakessh::Reader r(raw, 15);
+  r.text();   // the cipher
+  if (r.text() != "bcrypt") return 0;
+  const fakessh::Bytes kdf_options = r.str();
+  fakessh::Reader options(kdf_options);
+  options.str();   // the salt
+  return options.u32();
+}
+
 static void test_ssh_key_files() {
   TestAllocator a;
+  enroll_security_keys();
+  set_security_key_device(&g_direct_device);
   {
     int ok = 0;
     for (const SshKeyVector& v : kSshKeyVectors) {
@@ -650,11 +699,16 @@ static void test_ssh_key_files() {
         CHECK(SshPrivateKey::parse(file, "not it", a, &none) == Status::LoginFailed && !none);
       }
     }
-    CHECK(ok >= 25);
+    CHECK(ok >= 90);
     // Cut short anywhere before its last line, a key file is not a key. With one bit wrong it is refused, or (the bit was in the comment, the
     // padding or the text around the key) still the same key that signs correctly: never another one.
     static const char* const kDamaged[] = {"ed25519 openssh", "ed25519 openssh aes256-ctr", "ed25519 chacha20-poly1305@openssh.com", "ed25519 aes256-gcm@openssh.com",
-                                           "ed25519 aes128-cbc", "rsa1024 openssh", "rsa2048 pkcs1", "rsa2048 pkcs8", "p256 sec1", "p384 pkcs8", "p521 openssh", "ed25519 pkcs8"};
+                                           "ed25519 aes128-cbc", "rsa1024 openssh", "rsa2048 pkcs1", "rsa2048 pkcs8", "p256 sec1", "p384 pkcs8", "p521 openssh", "ed25519 pkcs8",
+                                           "ed25519 3des-cbc", "dsa openssh", "dsa openssh aes256-ctr", "dsa pem", "dsa pkcs8", "rsa legacy pem -aes128", "rsa legacy pem -des",
+                                           "p521 legacy pem -des3", "dsa legacy pem -aes256", "pkcs8 pbes2 aes-128-cbc hmacWithSHA1", "pkcs8 pbes2 aes-192-cbc hmacWithSHA256",
+                                           "pkcs8 pbes2 des3 hmacWithSHA224", "pkcs8 scrypt aes-256-cbc", "pkcs8 PBE-SHA1-2DES", "pkcs8 PBE-MD5-DES", "pkcs8 PBE-SHA1-3DES",
+                                           "ppk3 ed25519", "ppk3 ed25519 encrypted", "ppk3 p256", "ppk3 p521 encrypted", "ppk2 dsa", "ppk2 rsa2048 encrypted", "ppk2 ed25519 encrypted",
+                                           "ppk1 rsa2048", "ppk3 ed25519 argon2i", "sk-ed25519 openssh", "sk-ecdsa openssh", "sk-ecdsa openssh chacha20"};
     for (const char* name : kDamaged) {
       const SshKeyVector* v = nullptr;
       for (const SshKeyVector& candidate : kSshKeyVectors)
@@ -662,22 +716,37 @@ static void test_ssh_key_files() {
       CHECK(v != nullptr);
       if (!v) continue;
       const std::string whole(v->file, v->file_size);
-      const size_t last_line = whole.find("-----END");
+      // (A PuTTY file ends with its MAC line: only the line end may go.)
+      const size_t last_line = strncmp(name, "ppk", 3) == 0 ? whole.size() - 1 : whole.find("-----END");
       CHECK(last_line != std::string::npos);
       int bad = 0;
-      const size_t step = whole.size() > 1200 ? 7 : v->passphrase[0] ? 3 : 1;   // (large keys and passphrases take their time)
-      // PKCS #8 keeps nothing but the seed of an Ed25519 key: a bit wrong in it is another key, and nothing in the file can tell.
-      const bool unchecked = strcmp(name, "ed25519 pkcs8") == 0;
+      // Every byte of a file that is read quickly; of one that takes its time (a large RSA key, a slow key derivation) as many bytes as
+      // about two seconds allow, evenly spread.
+      const auto started = std::chrono::steady_clock::now();
+      {
+        SharedPointer<SshPrivateKey> key;
+        CHECK(SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(whole.data()), whole.size()), v->passphrase, a, &key) == Status::Ok);
+      }
+      const double once = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+      const size_t step = 1 + static_cast<size_t>(once * static_cast<double>(whole.size()) / 2.0);
+      // PKCS #8 keeps nothing but the seed of an Ed25519 key, and nothing but x of a DSA key: a bit wrong in it is another key, and
+      // nothing in the file can tell. (Encrypted in CBC mode too: a bit wrong in one block changes all of it and one bit of the next.)
+      const bool unchecked = strcmp(name, "ed25519 pkcs8") == 0 || strcmp(name, "dsa pkcs8") == 0 || strcmp(name, "pkcs8 pbes2 aes-128-cbc hmacWithSHA1") == 0 ||
+                             strcmp(name, "pkcs8 scrypt aes-256-cbc") == 0 || strcmp(name, "pkcs8 PBE-MD5-DES") == 0;
+      // A security key file holds a handle and nothing to check it against: with a bit wrong it is the same public key, and one the
+      // authenticator does not know.
+      const bool handle_only = strncmp(name, "sk-", 3) == 0;
       for (size_t n = 0; n < last_line; n += step) {
         SharedPointer<SshPrivateKey> key;
         const Status s = SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(whole.data()), n), v->passphrase, a, &key);
         bad += s == Status::Ok || key;
       }
       CHECK(bad == 0);
-      int wrong = 0, refused = 0;
+      int wrong = 0, refused = 0, signed_with = 0;
       for (size_t at = 0; at < whole.size(); at += step) {
         std::string flipped = whole;
         flipped[at] = static_cast<char>(flipped[at] ^ (1 << (at % 7)));
+        if (openssh_rounds(flipped) > 256) continue;
         SharedPointer<SshPrivateKey> key;
         const Status s = SshPrivateKey::parse(ConstByteView(reinterpret_cast<const uint8_t*>(flipped.data()), flipped.size()), v->passphrase, a, &key);
         if (s != Status::Ok) {
@@ -687,7 +756,7 @@ static void test_ssh_key_files() {
         }
         ByteBuffer blob(a);
         const bool same = key && key->public_blob(&blob) && blob.size() == v->public_size && memcmp(blob.view().data(), v->public_blob, v->public_size) == 0;
-        if ((!same && !unchecked) || (at % 5 == 0 && !signs_well(*key, a))) {
+        if ((!same && !unchecked) || (++signed_with % 8 == 0 && !handle_only && !signs_well(*key, a))) {
           printf("key \"%s\": bit flipped in byte %zu gives another key\n", name, at);
           ++wrong;
         }
@@ -696,6 +765,7 @@ static void test_ssh_key_files() {
       CHECK(refused > 0);
     }
   }
+  set_security_key_device(nullptr);
   CHECK(a.live == 0);
 }
 
@@ -1163,6 +1233,238 @@ static void test_sftp_logins() {
   CHECK(a.live == 0);
 }
 
+// Logins with the keys of the authentication agent (SftpFileSystem::set_agent).
+struct AgentClock {
+  uint64_t ms = 5000;
+  static uint64_t read(void* self) { return static_cast<AgentClock*>(self)->ms; }
+};
+struct AgentConfirmer final : ISshAgentConfirmer {
+  bool say = false;
+  int asked = 0;
+  bool confirm(StringView, StringView) override {
+    ++asked;
+    return say;
+  }
+};
+// A fake server, a filesystem, and an agent the filesystem logs in with. The server takes keys only (no password) unless a test says otherwise.
+struct AgentRig : SftpRig {
+  explicit AgentRig(TestAllocator& a) : SftpRig(a), agent(a, agent_random, &AgentClock::read, &clock) {
+    store->password.clear();
+    fs.set_credentials("sftp.test", "alice", "");
+    fs.set_agent(&agent);
+  }
+  CountingRandom agent_random;
+  AgentClock clock;
+  SshAgent agent;
+};
+
+static void test_sftp_agent_logins() {
+  TestAllocator a;
+  // One key of every kind, held by the agent alone: the filesystem has no identity.
+  static const struct { const char* key; const char* algorithm; } kKinds[] = {
+      {"ed25519 openssh", "ssh-ed25519"}, {"rsa2048 openssh", "rsa-sha2-512"}, {"p256 openssh", "ecdsa-sha2-nistp256"}, {"p384 pkcs8", "ecdsa-sha2-nistp384"}, {"p521 sec1", "ecdsa-sha2-nistp521"}};
+  for (const auto& kind : kKinds) {
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    SharedPointer<SshPrivateKey> key = vector_key(kind.key, a, &blob);
+    rig.store->keys.push_back(blob);
+    CHECK(rig.agent.add(key, "in the agent") == SshAgentResult::Ok);
+    key = SharedPointer<SshPrivateKey>();   // (the agent's now)
+    const Status s = rig.touch();
+    if (s != Status::Ok) printf("agent login with \"%s\": %s\n", kind.key, filesystem::status_name(s));
+    CHECK(s == Status::Ok && rig.fs.login_detail("sftp.test") == SshLoginDetail::Success);
+    CHECK(rig.store->count("publickey-query") == 1 && rig.store->happened(std::string("publickey-query ") + kind.algorithm));
+    CHECK(rig.store->count("publickey-signed") == 1 && rig.store->happened(std::string("publickey-signed ") + kind.algorithm + " ok") && rig.store->happened("login publickey"));
+  }
+  // An RSA key's signature is chosen as for a key of our own, and asked of the agent with the matching flag.
+  static const struct { bool ext; const char* algs; const char* expect; int queries; } kRsa[] = {
+      {true, "rsa-sha2-256,ssh-rsa", "rsa-sha2-256", 1}, {true, "ssh-rsa,rsa-sha2-256,rsa-sha2-512", "rsa-sha2-512", 1}, {true, "ssh-rsa", "ssh-rsa", 1},
+      {false, "rsa-sha2-512,rsa-sha2-256,ssh-rsa", "rsa-sha2-256", 1}, {false, "ssh-rsa", "ssh-rsa", 2}};
+  for (const auto& c : kRsa) {
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    CHECK(rig.agent.add(vector_key("rsa2048 pkcs1", a, &blob), "rsa") == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    rig.store->ext_info = c.ext;
+    rig.store->sig_algs = c.algs;
+    CHECK(rig.touch() == Status::Ok && rig.store->happened(std::string("publickey-signed ") + c.expect + " ok"));
+    CHECK(rig.store->count("publickey-signed") == 1 && rig.store->count("publickey-query") == c.queries);
+  }
+  {   // several keys, of which the server takes only the third: each is asked about in the agent's order, only that one signs
+    AgentRig rig(a);
+    fakessh::Bytes first, second, third, fourth;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &first), "first") == SshAgentResult::Ok);
+    CHECK(rig.agent.add(vector_key("p256 openssh", a, &second), "second") == SshAgentResult::Ok);
+    CHECK(rig.agent.add(vector_key("p384 openssh", a, &third), "third") == SshAgentResult::Ok);
+    CHECK(rig.agent.add(vector_key("p521 openssh", a, &fourth), "fourth") == SshAgentResult::Ok);
+    rig.store->keys.push_back(third);
+    CHECK(rig.touch() == Status::Ok && rig.fs.login_detail("sftp.test") == SshLoginDetail::Success);
+    {
+      std::lock_guard<std::mutex> hold(rig.store->m);
+      std::vector<std::string> keys_seen;
+      for (const std::string& e : rig.store->journal)
+        if (e.compare(0, 9, "publickey") == 0) keys_seen.push_back(e);
+      CHECK(keys_seen == (std::vector<std::string>{"publickey-query ssh-ed25519", "publickey-query ecdsa-sha2-nistp256", "publickey-query ecdsa-sha2-nistp384",
+                                                   "publickey-signed ecdsa-sha2-nistp384 ok"}));
+    }
+    // None of them: the login fails as with a key of our own that is refused - and the password is next when there is one.
+    rig.store->keys.clear();
+    rig.store->keys.push_back(fakessh::Bytes{0, 0, 0, 1, 'x'});
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() == Status::LoginFailed && rig.fs.login_detail("sftp.test") == SshLoginDetail::Refused);
+    rig.store->password = "secret";
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login password"));
+  }
+  {   // a locked agent has no keys: the server wants one and there is none; unlocked, the same call logs in
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &blob), "k") == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    CHECK(rig.agent.lock("closed") == SshAgentResult::Ok);
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::NothingToOffer);
+    CHECK(rig.store->count("publickey") == 0 && rig.store->logins == 0);
+    CHECK(rig.agent.unlock("closed") == SshAgentResult::Ok);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login publickey"));
+  }
+  {   // ... and with a password next to the locked agent, the password logs in
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &blob), "k") == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    rig.store->password = "secret";
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.agent.lock("closed") == SshAgentResult::Ok);
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login password") && rig.store->count("publickey") == 0);
+  }
+  {   // a key whose lifetime is over is not there any more
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    SshAgentConstraints brief;
+    brief.lifetime_seconds = 30;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &blob), "brief", brief) == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    rig.clock.ms += 30000;
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::NothingToOffer && rig.store->count("publickey") == 0);
+    // In time, it logs in.
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, nullptr), "brief", brief) == SshAgentResult::Ok);
+    rig.clock.ms += 29999;
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login publickey"));
+  }
+  {   // a key that asks first: refused by the user (or with nobody to ask), nothing is signed; the next key gets its turn
+    AgentRig rig(a);
+    fakessh::Bytes asking, plain;
+    SshAgentConstraints confirm;
+    confirm.confirm = true;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &asking), "asks", confirm) == SshAgentResult::Ok);
+    rig.store->keys.push_back(asking);
+    CHECK(rig.touch() == Status::LoginRequired && rig.fs.login_detail("sftp.test") == SshLoginDetail::NothingToOffer);   // nobody to ask
+    CHECK(rig.store->count("publickey-query") == 1 && rig.store->count("publickey-signed") == 0 && rig.store->logins == 0);
+    AgentConfirmer user;
+    rig.agent.set_confirmer(&user);
+    CHECK(rig.touch() == Status::LoginRequired && user.asked == 1 && rig.store->count("publickey-signed") == 0 && rig.store->logins == 0);
+    // (the server was asked about the key before the user was: a key the server does not take costs the user no question)
+    rig.store->keys.clear();
+    rig.store->keys.push_back(fakessh::Bytes{0, 0, 0, 1, 'x'});
+    CHECK(rig.touch() == Status::LoginFailed && user.asked == 1);
+    rig.store->keys.clear();
+    rig.store->keys.push_back(asking);
+    // A second key the server takes too: the refusal of the first does not end the login.
+    CHECK(rig.agent.add(vector_key("p256 openssh", a, &plain), "plain") == SshAgentResult::Ok);
+    rig.store->keys.push_back(plain);
+    CHECK(rig.touch() == Status::Ok && user.asked == 2 && rig.store->happened("publickey-signed ecdsa-sha2-nistp256 ok"));
+    CHECK(rig.store->count("publickey-signed ssh-ed25519") == 0);
+    // Allowed, the first key signs.
+    rig.fs.forget("sftp.test");
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    user.say = true;
+    CHECK(rig.touch() == Status::Ok && user.asked == 3 && rig.store->happened("publickey-signed ssh-ed25519 ok"));
+    rig.agent.set_confirmer(nullptr);
+  }
+  {   // the agent next to an identity: the identity first, then the agent's keys - but not the identity's own key a second time
+    AgentRig rig(a);
+    fakessh::Bytes own, held;
+    SharedPointer<SshPrivateKey> identity = vector_key("ed25519 openssh", a, &own);
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, nullptr), "the same key") == SshAgentResult::Ok);
+    CHECK(rig.agent.add(vector_key("p256 openssh", a, &held), "another") == SshAgentResult::Ok);
+    rig.fs.set_identity("sftp.test", identity);
+    rig.store->keys.push_back(held);
+    CHECK(rig.touch() == Status::Ok);
+    {
+      std::lock_guard<std::mutex> hold(rig.store->m);
+      std::vector<std::string> keys_seen;
+      for (const std::string& e : rig.store->journal)
+        if (e.compare(0, 9, "publickey") == 0) keys_seen.push_back(e);
+      CHECK(keys_seen == (std::vector<std::string>{"publickey-query ssh-ed25519", "publickey-query ecdsa-sha2-nistp256", "publickey-signed ecdsa-sha2-nistp256 ok"}));
+    }
+    // The identity is what the server takes: the agent is not needed.
+    AgentRig second(a);
+    second.fs.set_identity("sftp.test", identity);
+    CHECK(second.agent.add(vector_key("p256 openssh", a, nullptr), "another") == SshAgentResult::Ok);
+    second.store->keys.push_back(own);
+    CHECK(second.touch() == Status::Ok && second.store->count("publickey-query") == 1 && second.store->happened("publickey-signed ssh-ed25519 ok"));
+    // The identity alone, the agent empty: as without an agent.
+    AgentRig third(a);
+    third.fs.set_identity("sftp.test", identity);
+    third.store->keys.push_back(held);
+    CHECK(third.touch() == Status::LoginFailed && third.store->count("publickey-query") == 1);
+  }
+  {   // a host that is told not to use the agent does not
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &blob), "k") == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    rig.fs.set_agent_use("sftp.test", false);
+    CHECK(rig.touch() == Status::LoginRequired && rig.store->count("publickey") == 0);
+    rig.fs.set_agent_use("sftp.test", true);
+    CHECK(rig.touch() == Status::Ok);
+    // ... and without an agent at all, neither.
+    AgentRig none(a);
+    none.store->keys.push_back(blob);
+    CHECK(none.agent.add(vector_key("ed25519 openssh", a, nullptr), "k") == SshAgentResult::Ok);
+    none.fs.set_agent(nullptr);
+    CHECK(none.touch() == Status::LoginRequired && none.store->count("publickey") == 0);
+  }
+  {   // more keys than a server puts up with: after SshSession::kMaxKeyRefusals refusals no more are offered, and the password still gets its turn
+    AgentRig rig(a);
+    static const char* const kMany[] = {"ed25519 openssh", "p256 openssh", "p384 openssh", "p521 openssh", "rsa1024 openssh", "rsa2048 openssh", "rsa3072 e=3 openssh"};
+    fakessh::Bytes last;
+    for (const char* name : kMany) CHECK(rig.agent.add(vector_key(name, a, &last), name) == SshAgentResult::Ok);
+    rig.store->keys.push_back(last);   // the server would take the seventh
+    rig.store->password = "secret";
+    rig.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(rig.touch() == Status::Ok && rig.store->happened("login password"));
+    CHECK(rig.store->count("publickey-query") == static_cast<int>(SshSession::kMaxKeyRefusals) && rig.store->count("publickey-signed") == 0);
+    // A key the server takes among the first few is found.
+    AgentRig near(a);
+    for (const char* name : kMany) CHECK(near.agent.add(vector_key(name, a, &last), name) == SshAgentResult::Ok);
+    fakessh::Bytes fifth;
+    vector_key(kMany[4], a, &fifth);
+    near.store->keys.push_back(fifth);
+    CHECK(near.touch() == Status::Ok && near.store->happened("login publickey") && near.store->count("publickey-query") == 5);
+  }
+  {   // a signature the server finds bad is a refusal; a server that wants a key and then the password gets both
+    AgentRig rig(a);
+    fakessh::Bytes blob;
+    CHECK(rig.agent.add(vector_key("ed25519 openssh", a, &blob), "k") == SshAgentResult::Ok);
+    rig.store->keys.push_back(blob);
+    rig.store->flip_session_id = true;
+    CHECK(rig.touch() == Status::LoginFailed && rig.store->happened("publickey-signed ssh-ed25519 bad") && rig.fs.login_detail("sftp.test") == SshLoginDetail::Refused);
+    rig.store->flip_session_id = false;
+    rig.store->pk_ok_wrong_key = true;   // the server answers the question about one key with another: nothing is signed
+    rig.fs.set_credentials("sftp.test", "alice", "");
+    CHECK(rig.touch() != Status::Ok && rig.store->count("publickey-signed") == 1 && rig.store->logins == 0);
+    AgentRig both(a);
+    CHECK(both.agent.add(vector_key("ed25519 openssh", a, nullptr), "k") == SshAgentResult::Ok);
+    both.store->keys.push_back(blob);
+    both.store->password = "secret";
+    both.store->sequence = {"publickey", "password"};
+    both.fs.set_credentials("sftp.test", "alice", "secret");
+    CHECK(both.touch() == Status::Ok && both.store->happened("partial publickey") && both.store->happened("login password"));
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_sftp_connections() {
   TestAllocator a;
   {   // One connection (as it is unless asked otherwise): a file is open for writing, its folder is listed meanwhile, then it is written
@@ -1316,6 +1618,8 @@ static void test_sftp_connections() {
   CHECK(a.live == 0);
 }
 
+#include "SshKeyMoreTests.inc"
+
 int main() {
   test_ssh_wire();
   test_host_trust();
@@ -1324,8 +1628,13 @@ int main() {
   test_sftp_status();
   test_filesystems_without_servers();
   test_ssh_key_files();
+  test_ssh_agent_form();
+  test_ssh_certificates();
+  test_security_keys();
+  test_sftp_key_kind_logins();
   test_sftp_files();
   test_sftp_logins();
+  test_sftp_agent_logins();
   test_sftp_connections();
   if (g_failed) {
     printf("%d checks failed\n", g_failed);

@@ -79,6 +79,12 @@ struct TransferLogin {
   ConstByteView key_file;        // SiteLogon::KeyFile: what the private key's file holds
   StringView passphrase;         // and what opens it, if it is encrypted
   StringView proxy_password;
+  ConstByteView certificate;     // the key's certificate (what "<key file>-cert.pub" holds), if it has one
+  bool use_agent = false;        // SiteLogon::Agent: the keys of the key agent sign in
+  // FTP active mode: the address the server is told to connect to (empty: found automatically, through the router where there is one),
+  // and the ports listened on (0: any).
+  StringView active_address;
+  uint16_t active_first_port = 0, active_last_port = 0;
   uint32_t connections = 1;      // how many connections to the server there may be at once
   ITransferPrompter* prompter = nullptr;
 };
@@ -99,6 +105,15 @@ class ITransferAccess {
   virtual network::HostTrust* trust() = 0;
   // The folder the server puts the user in ("/home/ann"). Connects if need be, so it waits for the network: not for the interface's thread.
   virtual filesystem::Status home_folder(const Site& site, String* out) = 0;
+  // --- The system's key agent
+  virtual bool agent_available() = 0;
+  // The keys it holds. False if memory ran out.
+  virtual bool agent_keys(List<TransferAgentKey>* out) = 0;
+  // Opens the private key a file holds and gives it to the agent under `name`. Ok; AlreadyExists (it holds that key); or why the file
+  // cannot be used, as sign_in() says it.
+  virtual filesystem::Status agent_add(ConstByteView key_file, StringView passphrase, ConstByteView certificate, StringView name) = 0;
+  virtual bool agent_remove(StringView fingerprint) = 0;
+  virtual void agent_remove_all() = 0;
 
  protected:
   ~ITransferAccess() = default;
@@ -177,6 +192,10 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
   void show_settings();
   // Chooses or changes the master password that saved passwords are kept under.
   void show_master_password();
+  // The keys of the key agent: shown, added from files, removed.
+  void show_key_agent();
+  // Adds the private key in `path` (a file of this computer) to the key agent; asks for its passphrase when it has one.
+  bool add_agent_key(StringView path);
   // --- More to do with what is chosen on the server
   bool ask_permissions();
   // What is known about the one item that is chosen. This computer's: the handler of on_properties() shows it (properties_path() is its
@@ -225,6 +244,8 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
   FileExistsDialog& exists_dialog() { return exists_; }
   SiteManager& site_manager() { return site_manager_; }
   FormDialog& form() { return form_; }
+  KeyAgentDialog& key_agent_dialog() { return agent_dialog_; }
+  FileDialog& agent_file_dialog() { return agent_files_; }
   PermissionsDialog& permissions_dialog() { return permissions_; }
   static constexpr uint32_t kCompareColumnLocal = 4, kCompareColumnRemote = 5, kPermissionsColumn = 4;
 
@@ -270,9 +291,9 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
     gui::ListView list;
     List<uint32_t> ids;                          // the items in the rows
   };
-  enum class Pending : uint8_t { None, Delete, PlainFtp, Close, ResetVault, UploadEdit };
+  enum class Pending : uint8_t { None, Delete, PlainFtp, Close, ResetVault, UploadEdit, AgentRemoveAll };
   // What form_ was opened for.
-  enum Purpose : uint32_t { kUnlockForConnect, kUnlockForSites, kMasterCreate, kMasterCreateForSites, kMasterChange, kPassphrase, kPrompts, kSettings };
+  enum Purpose : uint32_t { kUnlockForConnect, kUnlockForSites, kMasterCreate, kMasterCreateForSites, kMasterChange, kPassphrase, kPrompts, kSettings, kAgentPassphrase };
   // What a side says about an item when the two are compared.
   enum Mark : uint8_t { kSame, kOnlyHere, kNewer, kOlder, kOtherSize };
   struct Edit {
@@ -355,6 +376,14 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
   void banner(StringView text) override;
   static filesystem::Status home_call(void* self, StringView path, String* other);
   bool load_key();
+  filesystem::Status read_small_file(StringView path, ByteBuffer* out);
+  void refresh_agent_keys();
+  void agent_add_now();
+  void agent_file_picked();
+  void agent_remove_now();
+  void agent_remove_all_now();
+  void agent_closed();
+  void try_agent_key(bool asked);
   void ask_unlock(Purpose purpose);
   void ask_passphrase(bool wrong);
   void show_prompts();
@@ -415,6 +444,8 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
   SiteManager site_manager_;
   FormDialog form_;
   PermissionsDialog permissions_;
+  KeyAgentDialog agent_dialog_;
+  FileDialog agent_files_;
 
   gui::MenuItem* disconnect_item_ = nullptr;
   gui::MenuItem* reconnect_item_ = nullptr;
@@ -477,6 +508,11 @@ class TransferClient : public gui::Frame, private ITransferPrompter {
   void* opener_context_ = nullptr;
   String passphrase_, proxy_password_;  // of the key file and for the proxy, while connected; never stored by the window
   ByteBuffer key_bytes_;                // what the key file holds, while connecting
+  ByteBuffer cert_bytes_;               // and its certificate, if a "-cert.pub" file lies beside it
+  ByteBuffer agent_key_, agent_cert_;   // a key on its way into the key agent (while its passphrase is asked for)
+  String agent_path_;
+  String active_address_;               // the settings of FTP active mode
+  uint16_t active_first_ = 0, active_last_ = 0;
   bool skip_vault_ = false;             // the master password was not given: the saved password is not used for this connection
   bool key_refused_ = false;
   uint32_t home_id_ = 0;                // the engine's number of the home folder lookup (0: none)

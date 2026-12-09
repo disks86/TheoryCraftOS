@@ -18,6 +18,7 @@
 
 // Command-line FTPS client for trying FtpFileSystem against real servers (and tests/ftps_test_server.py) on the machine's own sockets:
 //   FtpLive [--user U] [--password P] [--pin HEX] [--ask | --confirm] [--security auto|explicit|implicit|plain] [--active] [--limit N]
+//           [--nat PMPPORT SSDPPORT] [--active-address interface|mapped|IP] [--active-ports FIRST LAST]
 //           [--proxy socks5|socks4a|http HOST:PORT] [--proxy-user U] [--proxy-password P] COMMAND ARGS...
 //   ls PATH | stat PATH | cat PATH | put PATH LOCALFILE | write PATH TEXT | append PATH TEXT | rm PATH | mkdir PATH | mv FROM TO | truncate PATH SIZE | range PATH OFFSET LENGTH
 //   touch PATH SECONDS | readonly PATH 0|1 | chmod PATH OCTAL | home PATH | pair PATH OTHERPATH | interleave PATH TEXT MORETEXT
@@ -29,7 +30,10 @@
 // fingerprint (SHA-256 of the DER, hex) to expect from the first server in the path. --ask: the server's certificate is not trusted until
 // confirmed (the command then fails with "untrusted host"); --confirm: the same, and the certificate the server showed is printed and
 // confirmed before the command runs. --security: how the server is talked to (plain: no TLS at all). touch sets the modification time
-// (seconds since 1970). Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
+// (seconds since 1970). --nat: this machine is behind a NAT router at 127.0.0.1 that takes PCP and NAT-PMP on the first port and SSDP
+// searches on the second (tests/portmap_test_gateway.py), and active mode asks it for a port (FtpActiveAddress::Mapped, as loopback
+// addresses do not look like NAT). --active-address: the address active mode tells the server (the interface's, the router's, or the one
+// given); --active-ports: the ports active mode listens on. Exit 0 on success; 1 with the status on failure; 2 for bad arguments.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +42,9 @@
 #include "PosixNetwork.hpp"
 #include <vector>
 #include "Crypto/Random.hpp"
+#include "Network/Dns/IDnsResolver.hpp"
 #include "Network/Ftp/FtpFileSystem.hpp"
+#include "Network/PortMapping/PortMapper.hpp"
 
 using namespace network;
 using namespace filesystem;
@@ -197,16 +203,71 @@ struct LiveSocket final : ITcpSocket {
   IpAddress remote_ip() const override { return remote; }
 };
 
+// A UDP socket for talking to the test's NAT router on this machine. Datagrams for anywhere else (the SSDP multicast group) are not
+// sent: the test stays on the loopback interface and asks nothing of the routers of the network this machine happens to be on.
+struct LoopbackUdpSocket final : IUdpSocket {
+  int fd = -1;
+  uint16_t port = 0;
+  LoopbackUdpSocket() {
+    fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof sa;
+    if (fd >= 0 && (::bind(fd, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || getsockname(fd, reinterpret_cast<sockaddr*>(&sa), &length) != 0)) close();
+    if (fd >= 0) port = ntohs(sa.sin_port);
+  }
+  ~LoopbackUdpSocket() { close(); }
+  uint16_t local_port() const override { return port; }
+  bool send_to(Ipv4Address address, uint16_t to_port, ConstByteView data) override {
+    if (fd < 0) return false;
+    if (!address.is_loopback()) return true;
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(to_port);
+    sa.sin_addr.s_addr = htonl(address.value());
+    return ::sendto(fd, data.data(), data.size(), 0, reinterpret_cast<sockaddr*>(&sa), sizeof sa) == static_cast<ssize_t>(data.size());
+  }
+  bool receive_from(ByteView buffer, Ipv4Address* from_address, uint16_t* from_port, uint32_t* length) override {
+    if (fd < 0) return false;
+    sockaddr_in sa{};
+    socklen_t size = sizeof sa;
+    const ssize_t n = ::recvfrom(fd, buffer.data(), buffer.size(), MSG_TRUNC, reinterpret_cast<sockaddr*>(&sa), &size);
+    if (n < 0) return false;
+    if (from_address) *from_address = Ipv4Address::from_value(ntohl(sa.sin_addr.s_addr));
+    if (from_port) *from_port = ntohs(sa.sin_port);
+    if (length) *length = static_cast<uint32_t>(n);
+    return true;
+  }
+  uint32_t pending() const override {
+    if (fd < 0) return 0;
+    pollfd p{fd, POLLIN, 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & POLLIN) ? 1 : 0;
+  }
+  void close() override {
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+  }
+};
+
 // The machine's own sockets as a network stack: names from the operating system's resolver, IPv4 and IPv6.
 struct LiveStack final : INetworkStack {
   kernel::RecursiveMutex m;
   allocators::IAllocator& allocator;
   PosixResolver resolver;
+  bool nat = false;   // behind the test's NAT router (--nat): the interface is the loopback one, and the router is on it too
   explicit LiveStack(allocators::IAllocator& a) : allocator(a), resolver(a) {}
   kernel::RecursiveMutex& mutex() override { return m; }
   void poll() override {}
   uint64_t now_ms() const override { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ull + t.tv_nsec / 1000000; }
-  IpConfiguration configuration() const override { return {}; }
+  IpConfiguration configuration() const override {
+    IpConfiguration c;
+    if (nat) {
+      c.address = c.gateway = Ipv4Address::make(127, 0, 0, 1);
+      c.netmask = Ipv4Address::make(255, 0, 0, 0);
+    }
+    return c;
+  }
   void configure(const IpConfiguration&) override {}
   void start_dhcp() override {}
   const IDhcpClient& dhcp() const override { abort(); }
@@ -240,7 +301,10 @@ struct LiveStack final : INetworkStack {
   }
   IDnsResolver& dns() override { return resolver; }
   bool ping(Ipv4Address, uint32_t, uint32_t*) override { return false; }
-  SharedPointer<IUdpSocket> udp_open(uint16_t) override { return SharedPointer<IUdpSocket>(); }
+  SharedPointer<IUdpSocket> udp_open(uint16_t) override {
+    if (!nat) return SharedPointer<IUdpSocket>();
+    return SharedPointer<IUdpSocket>::make_as<LoopbackUdpSocket>(allocator);
+  }
   SharedPointer<ITcpSocket> tcp_open() override { return SharedPointer<ITcpSocket>::make_as<LiveSocket>(allocator, allocator); }
   // (the operating system picks the source address; for active mode only the loopback addresses are known here)
   Ipv6Configuration configuration6() const override {
@@ -268,11 +332,14 @@ int main(int argc, char** argv) {
   FtpEnvironment env;
   env.random = &rng;
   env.trust = &trust;
+  PortMapper mapper(alloc, rng);
   FtpFileSystem fs(net, alloc, env);
   set_unix_clock(host_clock, nullptr);   // (the year of a listing's "Jan  2 12:34" is told from it)
   std::string user, password, pin, security, proxy_kind, proxy_host, proxy_user, proxy_password;
   bool have_user = false, ask = false, confirm = false, active = false;
   uint32_t limit = 0;
+  std::string active_address;
+  unsigned long first_port = 0, last_port = 0;
   int i = 1;
   for (; i < argc; ++i) {
     const std::string a = argv[i];
@@ -283,6 +350,16 @@ int main(int argc, char** argv) {
     else if (a == "--confirm") { ask = confirm = true; }
     else if (a == "--security" && i + 1 < argc) { security = argv[++i]; }
     else if (a == "--active") { active = true; }
+    else if (a == "--nat" && i + 2 < argc) {
+      const unsigned long pmp = strtoul(argv[++i], nullptr, 10), ssdp = strtoul(argv[++i], nullptr, 10);
+      if (pmp == 0 || pmp > 65535 || ssdp == 0 || ssdp > 65535) { fprintf(stderr, "bad --nat ports\n"); return 2; }
+      stack.nat = true;
+      mapper.set_ports(static_cast<uint16_t>(pmp), static_cast<uint16_t>(ssdp));
+      fs.set_port_mapper(&mapper);
+      if (active_address.empty()) active_address = "mapped";
+    }
+    else if (a == "--active-address" && i + 1 < argc) { active_address = argv[++i]; }
+    else if (a == "--active-ports" && i + 2 < argc) { first_port = strtoul(argv[++i], nullptr, 10); last_port = strtoul(argv[++i], nullptr, 10); }
     else if (a == "--limit" && i + 1 < argc) { limit = static_cast<uint32_t>(strtoul(argv[++i], nullptr, 10)); }
     else if (a == "--proxy" && i + 2 < argc) { proxy_kind = argv[++i]; proxy_host = argv[++i]; }
     else if (a == "--proxy-user" && i + 1 < argc) { proxy_user = argv[++i]; }
@@ -314,6 +391,22 @@ int main(int argc, char** argv) {
       else if (security == "implicit") fs.set_security(host, FtpSecurity::ImplicitTls);
       else if (security == "plain") fs.set_security(host, FtpSecurity::Plain);
       else { fprintf(stderr, "unknown security %s\n", security.c_str()); return 2; }
+    }
+    if (!active_address.empty()) {
+      IpAddress fixed;
+      const FtpActiveAddress mode = active_address == "interface" ? FtpActiveAddress::Interface : active_address == "mapped" ? FtpActiveAddress::Mapped : FtpActiveAddress::Fixed;
+      if (mode == FtpActiveAddress::Fixed) {
+        const StringView text(active_address.data(), active_address.size());
+        Ipv4Address v4;
+        Ipv6Address v6;
+        if (parse_ipv4(text, &v4)) fixed = IpAddress(v4);
+        else if (parse_ipv6(text, &v6)) fixed = IpAddress(v6);
+        else { fprintf(stderr, "bad --active-address\n"); return 2; }
+      }
+      if (!fs.set_active_address(host, mode, fixed)) { fprintf(stderr, "bad --active-address\n"); return 2; }
+    }
+    if (first_port || last_port) {
+      if (first_port > 65535 || last_port > 65535 || !fs.set_active_ports(host, static_cast<uint16_t>(first_port), static_cast<uint16_t>(last_port))) { fprintf(stderr, "bad --active-ports\n"); return 2; }
     }
     if (active) fs.set_data_mode(host, FtpDataMode::Active);
     if (limit) fs.set_connection_limit(host, limit);

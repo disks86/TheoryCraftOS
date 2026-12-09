@@ -19,6 +19,7 @@
 // Host-side tests for src/Crypto: hashes, HMAC, AES-CFB and DES-CBC against OpenSSL's output (tests/CryptoVectors.inc), the
 // standards' published vectors, and the streaming and tamper checks.
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <algorithm>
 #include <string>
@@ -28,6 +29,7 @@
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Dsa.hpp"
 #include "Crypto/Ecc.hpp"
+#include "Crypto/Kdf.hpp"
 #include "Crypto/Random.hpp"
 #include "Crypto/Rsa.hpp"
 
@@ -702,7 +704,182 @@ static void test_other_curves() {
   }
 }
 
+// The key derivations of private key files (Crypto/Kdf.hpp). Expected values: RFC 9106 section 5 (Argon2), RFC 7914 section 12 (scrypt),
+// RFC 6070 (PBKDF2 with SHA-1), RFC 7693 appendix A (BLAKE2b of "abc"); the others were made with Python's hashlib, the cryptography
+// package (Argon2 with other sizes) and OpenSSL 3.5 ("openssl kdf ... PKCS12KDF").
+struct KdfAllocator final : allocators::IAllocator {
+  int live = 0;
+  uint64_t refuse_above = ~uint64_t{0};
+  void* allocate(uint64_t size) override {
+    if (size > refuse_above) return nullptr;
+    ++live;
+    return malloc(size);
+  }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    if (size > refuse_above) return nullptr;
+    void* p = nullptr;
+    if (posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*) : alignment, size) != 0) return nullptr;
+    ++live;
+    return p;
+  }
+  void deallocate(void* p) override {
+    if (p) --live;
+    free(p);
+  }
+};
+
+static void test_key_derivation() {
+  KdfAllocator a;
+  uint8_t out[128];
+  {   // BLAKE2b
+    blake2b(64, ConstByteView(), text("abc"), out);
+    CHECK(hex(out, 64) == "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923");
+    blake2b(64, ConstByteView(), ConstByteView(), out);
+    CHECK(hex(out, 64) == "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce");
+    const char* fox = "The quick brown fox jumps over the lazy dog, The quick brown fox jumps over the lazy dog, The quick brown fox jumps over the lazy dog, twice";
+    blake2b(20, text("key"), text(fox), out);
+    CHECK(hex(out, 20) == "75f8acee12706d598d27d91c060da7642202afa6");
+    uint8_t counting[129];
+    for (int i = 0; i < 129; ++i) counting[i] = static_cast<uint8_t>(i);
+    blake2b(33, ConstByteView(), ConstByteView(counting, 128), out);   // exactly one block: it is the last one
+    CHECK(hex(out, 33) == "87fb2f807b2fa36f7bebb7349e07ff7c2e2837f029edb93216e3b61470922e7b03");
+    blake2b(64, ConstByteView(counting, 64), ConstByteView(counting, 129), out);
+    const std::string keyed = "64475dfe7600d7171bea0b394e27c9b00d8e74dd1e416a79473682ad3dfdbb706631558055cfc8a40e07bd015a4540dcdea15883cbbf31412df1de1cd4152b91";
+    CHECK(hex(out, 64) == keyed);
+    for (uint32_t piece : {1u, 7u, 64u, 127u, 128u}) {   // in pieces of any size: the same
+      Blake2b b(64, ConstByteView(counting, 64));
+      for (uint32_t at = 0; at < 129; at += piece) b.update(ConstByteView(counting + at, 129 - at < piece ? 129 - at : piece));
+      b.finish(out);
+      CHECK(hex(out, 64) == keyed);
+    }
+  }
+  {   // PBKDF2
+    static const struct { HashKind kind; uint32_t iterations; uint32_t size; const char* key; } kCases[] = {
+        {HashKind::Sha1, 4096, 20, "4b007901b765489abead49d926f721d065a429c1"},
+        {HashKind::Sha256, 4096, 40, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134af7ad98c1b458ce3f"},
+        {HashKind::Sha224, 3, 30, "947cf079cfc7f2016dcd7ec418840443edaabb90c496f98cabeec4bfb1a5"},
+        {HashKind::Sha384, 7, 50, "39547211340a919101873ea45a3c6200c495b211b58ea2e06b5e37b1020b66a8dcddba1c3ea537ff78508f7bca87de6d566f"},
+        {HashKind::Sha512, 1000, 70, "afe6c5530785b6cc6b1c6453384731bd5ee432ee549fd42fb6695779ad8a1c5bf59de69c48f774efc4007d5298f9033c0241d5ab69305e7b64eceeb8d834cfec6afdec3c1c23"}};
+    for (const auto& c : kCases) {
+      memset(out, 0, sizeof out);
+      CHECK(pbkdf2(c.kind, text("password"), text("salt"), c.iterations, ByteView(out, c.size)));
+      CHECK(hex(out, c.size) == c.key && out[c.size] == 0);
+    }
+    CHECK(!pbkdf2(HashKind::Sha256, text("password"), text("salt"), 0, ByteView(out, 32)));
+    CHECK(!pbkdf2(HashKind::Sha256, text("password"), text("salt"), 1, ByteView()));
+  }
+  {   // PBKDF1 (PKCS #5 version 1.5) and OpenSSL's EVP_BytesToKey
+    CHECK(pbkdf1(HashKind::Md5, text("pw"), text("saltsalt"), 2048, ByteView(out, 16)) && hex(out, 16) == "f61c461d0761c4544d8bcec6ce57d83f");
+    CHECK(pbkdf1(HashKind::Sha1, text("pw"), text("saltsalt"), 1000, ByteView(out, 20)) && hex(out, 20) == "3327a0c67bc3fcfd7c2c0a544b3e375e406dd51b");
+    CHECK(!pbkdf1(HashKind::Md5, text("pw"), text("saltsalt"), 2048, ByteView(out, 17)));   // more than the hash gives
+    CHECK(!pbkdf1(HashKind::Md5, text("pw"), text("saltsalt"), 0, ByteView(out, 16)));
+    CHECK(evp_bytes_to_key(HashKind::Md5, text("pw"), text("12345678"), 1, ByteView(out, 48)));
+    CHECK(hex(out, 48) == "b55a2901d68927617f9c2f962ad9302bd0dc8b99fc2c9678cb2af0c6246cbdb1faf51d5b5ba9d900acf04de4a73d767a");
+    CHECK(evp_bytes_to_key(HashKind::Sha256, text("pw"), text("12345678"), 3, ByteView(out, 50)));
+    CHECK(hex(out, 50) == "b6817b7c8da335c1e595754e7b4e53d95791c8f24481c392edb6fc8a3244374fbf1ebe7a5c3a727014e2107ea3654bbebb51");
+    CHECK(!evp_bytes_to_key(HashKind::Md5, text("pw"), text("12345678"), 0, ByteView(out, 16)));
+  }
+  {   // the PKCS #12 derivation (RFC 7292 appendix B): the password is a BMPString with its terminator
+    const uint8_t password[6] = {0, 'p', 0, 'w', 0, 0};
+    static const struct { HashKind kind; uint8_t id; uint32_t iterations; uint32_t size; const char* key; } kCases[] = {
+        {HashKind::Sha1, 1, 2048, 24, "99740ffe86010419efc2b803b3af5cab47ecd989edacf733"},
+        {HashKind::Sha1, 2, 2048, 8, "b65ce9a53dd376fa"},
+        {HashKind::Sha256, 3, 1000, 40, "8ad10eddb9227892a284040cdca9c132103d4a72df2dc00884e164e219b58d096feeb8c703ac1b98"},
+        {HashKind::Sha512, 1, 5, 100, "b628e1997e89b377c13ac5eac620895920eb0e8a5f6e0ac3a65477d15a9306c249ef868c5f05314768ebd6d4bc23ad667f7cb510c80c39c70578ea57c2750d8130e6b34150246d7909df14f5199c53b9545e5f53e981119d308ef15c53b8ab81b6e577c4"}};
+    for (const auto& c : kCases) {
+      CHECK(pkcs12_kdf(c.kind, c.id, ConstByteView(password, 6), text("saltsalt"), c.iterations, a, ByteView(out, c.size)));
+      CHECK(hex(out, c.size) == c.key);
+    }
+    CHECK(!pkcs12_kdf(HashKind::Sha1, 1, ConstByteView(password, 6), text("saltsalt"), 0, a, ByteView(out, 24)));
+    a.refuse_above = 0;
+    CHECK(!pkcs12_kdf(HashKind::Sha1, 1, ConstByteView(password, 6), text("saltsalt"), 1, a, ByteView(out, 24)));
+    a.refuse_above = ~uint64_t{0};
+  }
+  {   // scrypt (RFC 7914 section 12)
+    CHECK(scrypt(ConstByteView(), ConstByteView(), 16, 1, 1, a, ByteView(out, 64)));
+    CHECK(hex(out, 64) == "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906");
+    CHECK(scrypt(text("password"), text("NaCl"), 1024, 8, 16, a, ByteView(out, 64)));
+    CHECK(hex(out, 64) == "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640");
+    CHECK(scrypt(text("pleaseletmein"), text("SodiumChloride"), 16384, 8, 1, a, ByteView(out, 64)));
+    CHECK(hex(out, 64) == "7023bdcb3afd7348461c06cd81fd38ebfda8fbba904f8e3ea9b543f6545da1f2d5432955613f0fcf62d49705242a9af9e61e85dc0d651e40dfcf017b45575887");
+    // What is no scrypt: N not a power of two or below 2, r or p zero, more memory than the limit, no memory.
+    CHECK(!scrypt(text("p"), text("s"), 1000, 8, 1, a, ByteView(out, 32)) && !scrypt(text("p"), text("s"), 1, 8, 1, a, ByteView(out, 32)));
+    CHECK(!scrypt(text("p"), text("s"), 16, 0, 1, a, ByteView(out, 32)) && !scrypt(text("p"), text("s"), 16, 8, 0, a, ByteView(out, 32)));
+    CHECK(!scrypt(text("p"), text("s"), uint64_t{1} << 40, 8, 1, a, ByteView(out, 32)) && !scrypt(text("p"), text("s"), 16, 0xFFFFFFFFu, 0xFFFFFFFFu, a, ByteView(out, 32)));
+    a.refuse_above = 4096;
+    CHECK(!scrypt(text("p"), text("s"), 1024, 8, 1, a, ByteView(out, 32)));
+    a.refuse_above = ~uint64_t{0};
+  }
+  {   // Argon2 (RFC 9106 section 5.1 to 5.3: the same input for the three kinds)
+    uint8_t password[32], salt[16], secret[8], data[12];
+    memset(password, 1, 32);
+    memset(salt, 2, 16);
+    memset(secret, 3, 8);
+    memset(data, 4, 12);
+    static const char* const kTags[3] = {"512b391b6f1162975371d30919734294f868e3be3984f3c1a13a4db9fabe4acb", "c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8",
+                                         "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"};
+    for (int kind = 0; kind < 3; ++kind) {
+      Argon2Parameters p;
+      p.kind = static_cast<Argon2Kind>(kind);
+      p.memory_kib = 32;
+      p.passes = 3;
+      p.lanes = 4;
+      p.password = ConstByteView(password, 32);
+      p.salt = ConstByteView(salt, 16);
+      p.secret = ConstByteView(secret, 8);
+      p.associated_data = ConstByteView(data, 12);
+      CHECK(argon2(p, a, ByteView(out, 32)) && hex(out, 32) == kTags[kind]);
+    }
+    {   // what PuTTY asks for: 80 bytes, a few megabytes
+      Argon2Parameters p;
+      p.memory_kib = 8192;
+      p.passes = 5;
+      p.lanes = 3;
+      p.password = text("pass word");
+      p.salt = text("saltsaltsaltsalt");
+      CHECK(argon2(p, a, ByteView(out, 80)));
+      CHECK(hex(out, 80) == "09690d65fa4e46188c882643c1960b413743ba26119a9bda8d11ac55b10de34785b543ded266fcf0ffa6912e22ff96f0dfd31dd9e3fdd32b67f2272a7ed75ba2781680560ce2b767229369003969bea2");
+    }
+    {   // one lane, a tag shorter than a hash; two lanes, a tag longer than one, an empty password
+      Argon2Parameters p;
+      p.kind = Argon2Kind::I;
+      p.memory_kib = 64;
+      p.passes = 2;
+      p.lanes = 1;
+      p.password = text("password");
+      p.salt = text("somesalt");
+      CHECK(argon2(p, a, ByteView(out, 17)) && hex(out, 17) == "e5ee953b704c854e8ef2c8538ac8eb2f54");
+      p.kind = Argon2Kind::D;
+      p.memory_kib = 16;
+      p.passes = 1;
+      p.lanes = 2;
+      p.password = ConstByteView();
+      CHECK(argon2(p, a, ByteView(out, 100)));
+      CHECK(hex(out, 100) == "b03e900e066d3d02ede27b0daf33d71a08babb87728299b01f9fc089d3be057de1aec0bc103e5ce949753db0d8085e1fa7b0e08cd0041f748eb87d05bde619968647a2cdba2d7d4796344285d63f677dcd7aabc3474391d20b534ed03959928ebc2eb11e");
+      // What is no Argon2: no passes, no lanes, less memory than 8 blocks a lane, a tag below 4 bytes, an unknown kind, no memory.
+      Argon2Parameters bad = p;
+      bad.passes = 0;
+      CHECK(!argon2(bad, a, ByteView(out, 32)));
+      bad = p;
+      bad.lanes = 0;
+      CHECK(!argon2(bad, a, ByteView(out, 32)));
+      bad = p;
+      bad.memory_kib = 15;
+      CHECK(!argon2(bad, a, ByteView(out, 32)));
+      bad = p;
+      bad.kind = static_cast<Argon2Kind>(3);
+      CHECK(!argon2(bad, a, ByteView(out, 32)));
+      CHECK(!argon2(p, a, ByteView(out, 3)));
+      a.refuse_above = 1024;
+      CHECK(!argon2(p, a, ByteView(out, 32)));
+      a.refuse_above = ~uint64_t{0};
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
+  test_key_derivation();
   test_smb_primitives();
   test_cng_symmetric();
   test_p521();
