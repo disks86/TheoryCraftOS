@@ -19,6 +19,7 @@
 // The AnyConnect tunnel (see OpenConnect.hpp): HTTPS links to the server, the XML sign-in, CONNECT and CSTP, DTLS beside it.
 #include "Crypto/X509.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
+#include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Udp/IUdpSocket.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectProtocol.hpp"
@@ -145,7 +146,7 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
  public:
   OpenConnectTunnel(const TunnelEnvironment& env, const OpenConnectTlsHooks& hooks)
       : env_(env), hooks_(hooks), alloc_(*env.allocator), host_(alloc_), path_(alloc_), url_(alloc_), user_agent_(alloc_),
-        platform_(alloc_), group_select_(alloc_), cookie_(alloc_), webvpn_(alloc_), location_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_),
+        platform_(alloc_), group_select_(alloc_), cookie_(alloc_), webvpn_(alloc_), location_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), identity_(alloc_),
         key_password_(alloc_), body_(alloc_), request_(alloc_), cookies_(alloc_), ca_(alloc_), deflate_(alloc_), packet_(alloc_),
         dtls_datagram_(alloc_) {}
 
@@ -234,6 +235,7 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   String host_, path_, url_, user_agent_, platform_, group_select_, cookie_, webvpn_, location_;
   uint32_t requested_mtu_ = 1406;
   String certificate_pem_, private_key_pem_, key_password_;
+  tls::ClientIdentity identity_;   // the client certificate and its key, loaded at start() (every TLS link presents it when asked)
   bool compression_ = true, dtls_enabled_ = true, have_trust_ = false, has_pins_ = false;
   char server_name_[256] = {};
   uint8_t trusted_fingerprint_[32] = {};
@@ -420,13 +422,22 @@ bool OpenConnectTunnel::start() {
   // A client certificate
   const StringView certificate = s.get(keys::kClientCertificate);
   if (!certificate.trimmed().empty()) {
-    if (!hooks_.attach_client_certificate) [[unlikely]]
-      return fail(TunnelError::Unsupported, "client certificate sign-in needs TLS client certificates, which this system's TLS lacks");
     if (!certificate_pem_.assign(certificate)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
     if (!env_.secrets->secret(secrets::kPrivateKey, &private_key_pem_)) [[unlikely]]
       return fail(TunnelError::Cancelled, "no private key for the client certificate");
-    if (private_key_pem_.view().contains("ENCRYPTED") && !env_.secrets->secret(secrets::kKeyPassword, &key_password_)) [[unlikely]]
+    if (tls::ClientIdentity::key_is_encrypted(private_key_pem_.view()) && !env_.secrets->secret(secrets::kKeyPassword, &key_password_)) [[unlikely]]
       return fail(TunnelError::Cancelled, "no password for the encrypted private key");
+    const tls::KeyLoadStatus loaded = identity_.load(certificate_pem_.view(), private_key_pem_.view(), key_password_.view());
+    wipe_secrets();   // (the identity holds the key now)
+    switch (loaded) {
+      case tls::KeyLoadStatus::Ok: break;
+      case tls::KeyLoadStatus::NeedPassword:
+      case tls::KeyLoadStatus::WrongPassword: return fail(TunnelError::Authentication, "the password of the client certificate's key is not right");
+      case tls::KeyLoadStatus::Unsupported: return fail(TunnelError::Unsupported, "the client certificate's key is of a kind that cannot be used");
+      case tls::KeyLoadStatus::OutOfMemory: return fail(TunnelError::Internal, "out of memory");
+      case tls::KeyLoadStatus::Malformed:
+        return fail(TunnelError::Configuration, "the client certificate or its key cannot be read, or they do not belong together");
+    }
   }
 
   // The legacy DTLS session's master secret, sent to the server in X-DTLS-Master-Secret
@@ -458,12 +469,8 @@ bool OpenConnectTunnel::open_link(UniquePointer<Link>& link, bool insecure) {
   } else {
     config.trust = trust_;
   }
-  if (!certificate_pem_.empty()) {
-    const char* why = "the client certificate cannot be used";
-    if (!hooks_.attach_client_certificate(hooks_.context, &config, certificate_pem_.view(), private_key_pem_.view(), key_password_.view(),
-                                          &why)) [[unlikely]] {
-      return fail(TunnelError::Configuration, why);
-    }
+  if (identity_.loaded()) {
+    config.client_identity = &identity_;
     link->presented_certificate = true;
   }
   SharedPointer<ITcpSocket> made = SharedPointer<ITcpSocket>::make_as<TlsSocket>(alloc_, *env_.transport, alloc_, config);

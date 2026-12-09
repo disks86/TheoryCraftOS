@@ -208,6 +208,8 @@ constexpr uint8_t kAlertCloseNotify = 0, kAlertUnexpectedMessage = 10, kAlertBad
 class TlsServer {
  public:
   bool corrupt_finished = false;   // send a Finished whose verify_data is wrong (negative tests)
+  bool request_certificate = false;   // send a CertificateRequest (ecdsa_sign, ecdsa_secp256r1_sha256); an empty answer is accepted
+  Bytes client_certificate;           // the leaf the client sent, once its CertificateVerify has checked out with the certificate's key
 
   TlsServer(crypto::IRandom& random, Bytes certificate_der, const uint8_t private_key[32]) : random_(random), certificate_(std::move(certificate_der)) {
     memcpy(key_, private_key, 32);
@@ -263,7 +265,7 @@ class TlsServer {
   const uint8_t* server_random() const { return server_random_; }
 
  private:
-  enum class St : uint8_t { ClientHello, ClientKeyExchange, ChangeCipherSpec, Finished, Open, Failed };
+  enum class St : uint8_t { ClientHello, ClientCertificate, ClientKeyExchange, CertificateVerify, ChangeCipherSpec, Finished, Open, Failed };
 
   bool fail(uint8_t alert, const char* why) {
     if (state_ != St::Failed) {
@@ -369,7 +371,9 @@ class TlsServer {
       handshake_.erase(handshake_.begin(), handshake_.begin() + 4 + length);
       bool ok;
       if (message[0] == 1 && state_ == St::ClientHello) ok = on_client_hello(message);
+      else if (message[0] == 11 && state_ == St::ClientCertificate) ok = on_client_certificate(message);
       else if (message[0] == 16 && state_ == St::ClientKeyExchange) ok = on_client_key_exchange(message);
+      else if (message[0] == 15 && state_ == St::CertificateVerify) ok = on_certificate_verify(message);
       else if (message[0] == 20 && state_ == St::Finished) ok = on_finished(message);
       else ok = fail(kAlertUnexpectedMessage, "unexpected handshake message");
       if (!ok) return false;
@@ -460,8 +464,47 @@ class TlsServer {
     put16(key_exchange, signature.size());
     append(key_exchange, signature);
     send_handshake(12, key_exchange);
+    if (request_certificate) send_handshake(13, Bytes{1, 64, 0x00, 0x02, 0x04, 0x03, 0x00, 0x00});   // ecdsa_sign; ecdsa_secp256r1_sha256; any CA
     send_handshake(14, Bytes{});
+    state_ = request_certificate ? St::ClientCertificate : St::ClientKeyExchange;
+    return true;
+  }
+
+  // RFC 5246 7.4.6: the chain, leaf first; it may be empty
+  bool on_client_certificate(const Bytes& message) {
+    Reader r(message.data() + 4, message.size() - 4);
+    Reader list = r.sub(r.u24());
+    Bytes leaf;
+    if (list.left()) leaf = list.bytes(list.u24());
+    while (list.ok && list.left()) (void)list.bytes(list.u24());
+    if (!r.done() || !list.ok) return fail(kAlertDecodeError, "malformed Certificate");
+    if (!leaf.empty()) {
+      crypto::Certificate parsed;
+      if (crypto::parse_certificate(cv(leaf), &parsed) != crypto::CertStatus::Ok || parsed.ec_point.size() != 65)
+        return fail(kAlertHandshakeFailure, "the client certificate is not a P-256 certificate");
+      pending_certificate_ = leaf;
+    }
+    append(transcript_, message);
     state_ = St::ClientKeyExchange;
+    return true;
+  }
+
+  // RFC 5246 7.4.8: a signature over every handshake message so far
+  bool on_certificate_verify(const Bytes& message) {
+    Reader r(message.data() + 4, message.size() - 4);
+    const uint32_t scheme = r.u16();
+    const Bytes signature = r.bytes(r.u16());
+    if (!r.done()) return fail(kAlertDecodeError, "malformed CertificateVerify");
+    if (scheme != 0x0403) return fail(kAlertIllegalParameter, "CertificateVerify with a scheme that was not asked for");
+    crypto::Certificate parsed;
+    ConstByteView sr, ss;
+    const Bytes hash = digest(HashKind::Sha256, transcript_);
+    if (crypto::parse_certificate(cv(pending_certificate_), &parsed) != crypto::CertStatus::Ok || !crypto::parse_ecdsa_signature(cv(signature), &sr, &ss) ||
+        !crypto::ecdsa_verify(crypto::EcCurve::P256, parsed.ec_point, hash.data(), 32, sr, ss))
+      return fail(kAlertDecryptError, "CertificateVerify does not verify");
+    client_certificate = pending_certificate_;
+    append(transcript_, message);
+    state_ = St::ChangeCipherSpec;
     return true;
   }
 
@@ -482,7 +525,7 @@ class TlsServer {
     if (!read_gcm_.set_key(ConstByteView(block.data(), 16)) || !write_gcm_.set_key(ConstByteView(block.data() + 16, 16))) return fail(80, "key setup failed");
     memcpy(client_salt_, block.data() + 32, 4);
     memcpy(server_salt_, block.data() + 36, 4);
-    state_ = St::ChangeCipherSpec;
+    state_ = pending_certificate_.empty() ? St::ChangeCipherSpec : St::CertificateVerify;
     return true;
   }
 
@@ -503,7 +546,7 @@ class TlsServer {
   }
 
   crypto::IRandom& random_;
-  Bytes certificate_;
+  Bytes certificate_, pending_certificate_;
   uint8_t key_[32];
   St state_ = St::ClientHello;
   const char* failure_ = nullptr;

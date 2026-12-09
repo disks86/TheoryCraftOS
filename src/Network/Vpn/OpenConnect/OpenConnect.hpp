@@ -63,19 +63,13 @@ constexpr const char* kCompression = "compression";
 constexpr const char* kServerCert = "servercert";
 }  // namespace openconnect_keys
 
-// What this protocol needs from the TLS layer that src/Network/Tls does not offer itself (yet): the merge connects them in
-// OpenConnectTls.cpp (default_openconnect_tls_hooks()). Either may be null.
+// What this protocol takes from the TLS layer through a hook, so that a test can stand in for it: default_openconnect_tls_hooks()
+// (OpenConnectTls.cpp) connects it to TlsSocket. (Client certificates are TlsConfig::client_identity: the tunnel loads its own.)
 struct OpenConnectTlsHooks {
   // RFC 5705 keying material of an established connection: `out.size()` bytes for `label`, no context. ocserv's DTLS PSK-NEGOTIATE
   // derives its pre-shared key with label "EXPORTER-openconnect-psk". False if the connection cannot export. Null: PSK-NEGOTIATE is not
   // offered (the legacy DTLS still is).
   bool (*export_keying_material)(void* context, TlsSocket& socket, StringView label, ByteView out) = nullptr;
-  // Sets `config` up to present a client certificate when the server asks for one: the PEM certificate chain (leaf first) and its PEM
-  // private key, opened with `key_password` if it is encrypted. The texts stay valid as long as the tunnel (and every socket made from
-  // the config) lives. False with `why` set if the key or certificate cannot be used. Null: profiles with a `cert` fail with
-  // TunnelError::Unsupported.
-  bool (*attach_client_certificate)(void* context, TlsConfig* config, StringView certificate_pem, StringView private_key_pem,
-                                    StringView key_password, const char** why) = nullptr;
   void* context = nullptr;
 };
 

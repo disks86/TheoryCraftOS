@@ -16,14 +16,24 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The connection points to the TLS layer (see OpenConnectTlsHooks). src/Network/Tls has neither an RFC 5705 exporter nor client
-// certificates on this branch, so both are null here: PSK-NEGOTIATE DTLS is then not offered (the legacy DTLS and CSTP work without it),
-// and a profile with a client certificate fails with TunnelError::Unsupported, saying why. When TlsSocket gains them, this function is
-// where they are connected.
+// The connection point to the TLS layer (see OpenConnectTlsHooks): the RFC 5705 / RFC 8446 7.5 exporter of TlsSocket, which ocserv's DTLS
+// PSK-NEGOTIATE derives its key with.
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 
 namespace network::vpn {
 
-OpenConnectTlsHooks default_openconnect_tls_hooks() { return OpenConnectTlsHooks{}; }
+namespace {
+
+bool export_from_socket(void*, TlsSocket& socket, StringView label, ByteView out) {
+  return socket.export_keying_material(label, ConstByteView(), false, out);   // (no context, as openconnect asks)
+}
+
+}  // namespace
+
+OpenConnectTlsHooks default_openconnect_tls_hooks() {
+  OpenConnectTlsHooks hooks;
+  hooks.export_keying_material = &export_from_socket;
+  return hooks;
+}
 
 }  // namespace network::vpn

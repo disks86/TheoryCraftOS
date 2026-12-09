@@ -18,6 +18,7 @@
 // The fields of the VPN connection properties (VpnProfileDialog): which settings each page shows, and for which types of connection.
 #include "Desktop/VpnProfileDialog.hpp"
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
 #include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Network/Vpn/Ppp/PppSettings.hpp"
@@ -130,7 +131,32 @@ constexpr VpnField kIkev2Fields[] = {
     {ik::kEspRekeyTime, "Renew the traffic keys every (seconds):", VpnFieldKind::Number, kIkev2, "3600", "", 6},
 };
 
-// PROTOCOL_TABLES
+namespace ov = network::vpn::openvpn::keys;
+// (at most VpnFieldPage::kMaxRows: renegotiation, timers, TLS versions, the static challenge and pull filters are under Advanced)
+constexpr VpnField kOpenVpnFields[] = {
+    {ov::kProto, "Transport:", VpnFieldKind::Choice, kOpenVpn, "udp", "udp=UDP|tcp=TCP"},
+    {ov::kRemotes, "Other servers (host port protocol):", VpnFieldKind::Lines, kOpenVpn, "", "", 4 * 1024},
+    {ov::kDataCiphers, "Data ciphers (best first):", VpnFieldKind::Text, kOpenVpn, "", "", 256},
+    {ov::kAuth, "Packet authentication:", VpnFieldKind::Choice, kOpenVpn, "SHA1", "SHA1=SHA-1|SHA256=SHA-256|SHA384=SHA-384|SHA512=SHA-512|SHA224=SHA-224|MD5=MD5 (weak)|none=None"},
+    {ov::kTlsWrap, "Control channel protection:", VpnFieldKind::Choice, kOpenVpn, "none", "none=None|tls-auth=tls-auth|tls-crypt=tls-crypt|tls-crypt-v2=tls-crypt-v2"},
+    {secrets::kTlsAuthKey, "Control channel key:", VpnFieldKind::SecretFile, kOpenVpn},
+    {ov::kKeyDirection, "Key direction:", VpnFieldKind::Choice, kOpenVpn, "", "=Both ways|0=0|1=1"},
+    {ov::kRemoteCertTls, "Server's certificate:", VpnFieldKind::Choice, kOpenVpn, "", "=Any use|server=Must be issued for a server"},
+    {ov::kVerifyX509Name, "Server's certificate name:", VpnFieldKind::Text, kOpenVpn, "", "", 255},
+    {ov::kCompress, "Compression framing:", VpnFieldKind::Choice, kOpenVpn, "", "=None|stub=stub|stub-v2=stub-v2|lz4=LZ4|lz4-v2=LZ4 v2|lzo=LZO|migrate=migrate"},
+    {ov::kHttpProxy, "HTTP proxy (host port):", VpnFieldKind::Text, kOpenVpn, "", "", 255},
+    {ov::kSocksProxy, "SOCKS proxy (host port):", VpnFieldKind::Text, kOpenVpn, "", "", 255},
+    {ov::kHttpProxyUser, "Proxy user name:", VpnFieldKind::Text, kOpenVpn, "", "", 255},
+    {secrets::kProxyPassword, "Proxy password:", VpnFieldKind::Secret, kOpenVpn, "", "", 1024},
+};
+static_assert(sizeof(kOpenVpnFields) / sizeof(kOpenVpnFields[0]) <= VpnFieldPage::kMaxRows, "the OpenVPN page has too many rows");
+
+#define TCOS_FITS(table) static_assert(sizeof(table) / sizeof(table[0]) <= VpnFieldPage::kMaxRows, #table " has more rows than a page holds")
+TCOS_FITS(kWireGuardFields);
+TCOS_FITS(kOpenConnectFields);
+TCOS_FITS(kPppFields);
+TCOS_FITS(kIkev2Fields);
+#undef TCOS_FITS
 
 }  // namespace
 
@@ -146,7 +172,7 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
     case VpnProtocol::Sstp:
     case VpnProtocol::L2tpIpsec: return {kPppFields, sizeof(kPppFields) / sizeof(kPppFields[0])};
     case VpnProtocol::Ikev2: return {kIkev2Fields, sizeof(kIkev2Fields) / sizeof(kIkev2Fields[0])};
-// PROTOCOL_CASES
+    case VpnProtocol::OpenVpn: return {kOpenVpnFields, sizeof(kOpenVpnFields) / sizeof(kOpenVpnFields[0])};
     default: break;
   }
   return {nullptr, 0};

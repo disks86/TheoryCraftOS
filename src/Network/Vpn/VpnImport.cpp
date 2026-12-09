@@ -18,6 +18,7 @@
 // Configuration files of other VPN programs, and key pairs: the part of VpnService the windows use to make profiles. Each protocol's folder
 // has the reader of its own file format; this file tells the formats apart and hands the text to the right one.
 #include "Network/Vpn/VpnService.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnImport.hpp"
 #include "Network/Vpn/WireGuard/WireGuard.hpp"
 
 namespace network::vpn {
@@ -64,7 +65,9 @@ bool import_vpn_config(allocators::IAllocator& allocator, StringView file_name, 
     case ConfigFormat::WireGuard:
       good = import_wireguard_config(text, out, &SecretCollector::take, &collector, why, notes);
       break;
-    case ConfigFormat::OpenVpn: return why->assign("OpenVPN configuration files cannot be read yet.") && false;
+    case ConfigFormat::OpenVpn:
+      good = openvpn::import_openvpn_config(text, out, &SecretCollector::take, &collector, why);
+      break;
     case ConfigFormat::Unknown:
       static_cast<void>(why->assign("The file is not a VPN configuration that can be read: a WireGuard .conf or an OpenVPN .ovpn file."));
       return false;

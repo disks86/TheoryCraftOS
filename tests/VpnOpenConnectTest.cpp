@@ -23,6 +23,8 @@
 // failures: wrong password, refused certificate, a pin, a cookie the server no longer takes, DTLS that never comes up, a dead server, and
 // truncated or bit-flipped input to every parser.
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include "Media/Zlib.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
@@ -194,7 +196,9 @@ struct OcServer {
   bool otp_for_sales = true;
   bool fail_with_401 = false;
   bool sso = false;
-  bool ask_cert = false;
+  bool ask_cert = false;          // the sign-in form asks for a certificate (<client-cert-request/>) until one was shown at the TLS layer
+  bool tls_request_cert = false;  // every TLS connection sends a CertificateRequest
+  std::vector<uint8_t> client_cert_seen;   // the client certificate a connection proved it holds the key of
   bool reject_cookie = false;
   bool compress = false;           // compress what it sends when the client offers deflate
   bool dead = false;               // stops answering anything
@@ -270,7 +274,9 @@ struct OcServer {
   std::string form(const std::string& group, const std::string& error) {
     std::string x = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config-auth client=\"vpn\" type=\"auth-request\" aggregate-auth-version=\"2\">\n"
                     "<opaque is-for=\"sg\"><tunnel-group>" + group + "</tunnel-group><config-hash>1595829378234</config-hash></opaque>\n";
-    if (ask_cert) x += "<client-cert-request/>\n";
+    for (auto& c : conns)
+      if (c->tls && !c->tls->client_certificate.empty()) client_cert_seen = c->tls->client_certificate;
+    if (ask_cert && client_cert_seen.empty()) x += "<client-cert-request/>\n";
     x += "<auth id=\"main\"><title>Login</title><message>Please enter your username and password.</message>\n";
     if (!error.empty()) x += "<error id=\"88\" param1=\"\" param2=\"\">" + error + "</error>\n";
     x += "<form method=\"post\" action=\"/+webvpn+/index.html\">\n";
@@ -514,6 +520,7 @@ struct OcServer {
       auto c = std::make_unique<Conn>(alloc);
       c->socket = s;
       c->tls = std::make_unique<octest::TlsServer>(random, cert, key);
+      c->tls->request_certificate = tls_request_cert;
       conns.push_back(std::move(c));
     }
     for (auto& c : conns)
@@ -588,6 +595,13 @@ struct OcServer {
   }
 };
 
+static std::string read_file(const char* path) {
+  std::ifstream f(path, std::ios::binary);
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
 // ---------------------------------------------------------------- a connection through the bed
 
 struct Fixture {
@@ -598,14 +612,7 @@ struct Fixture {
   UniquePointer<IVpnTunnel> client;
   OpenConnectTlsHooks hooks;
 
-  static bool export_psk(void* context, TlsSocket&, StringView label, ByteView out) {
-    auto* s = static_cast<OcServer*>(context);
-    // (the client's TLS has no exporter on this branch: the test hands it the value the server exported from the same session)
-    if (!label.equals("EXPORTER-openconnect-psk") || s->last_psk.size() != out.size()) return false;
-    for (size_t i = 0; i < out.size(); ++i) out[i] = s->last_psk[i];
-    return true;
-  }
-
+  // psk_hook: the hooks a real tunnel gets (the TLS exporter, so PSK-NEGOTIATE is offered); otherwise none
   explicit Fixture(bool psk_hook = false) {
     profile.protocol = VpnProtocol::OpenConnect;
     (void)profile.name.assign("Office");
@@ -614,10 +621,7 @@ struct Fixture {
     (void)profile.settings.set(openconnect_keys::kGroup, "Sales");
     bed.secrets.secrets["password"] = "secret";
     bed.secrets.answers["OTP:"] = "123456";
-    if (psk_hook) {
-      hooks.export_keying_material = &export_psk;
-      hooks.context = &server;
-    }
+    if (psk_hook) hooks = default_openconnect_tls_hooks();   // the real exporter (TlsSocket), checked against the server's own
   }
   bool connect(int max_ms = 20000) {
     client = make_openconnect_tunnel(bed.environment(profile), hooks);
@@ -872,11 +876,20 @@ static void test_auth_failures() {
     CHECK(f.server.cert_fail_seen >= 1);
     f.finish();
   }
-  {  // a client certificate in the profile, but no TLS client certificates on this system
+  {  // a client certificate the profile names, with a key that does not belong to it
     Fixture f;
-    (void)f.profile.settings.set(keys::kClientCertificate, StringView(octest::pem_of(f.server.cert).c_str()));
+    (void)f.profile.settings.set(keys::kClientCertificate, StringView(read_file("tests/data/openvpn/client-ec.pem").c_str()));
+    f.bed.secrets.secrets["private_key"] = read_file("tests/data/openvpn/client-p384.key");
     CHECK(!f.connect());
-    CHECK(f.client->error() == TunnelError::Unsupported);
+    CHECK(f.client->error() == TunnelError::Configuration);
+  }
+  {  // an encrypted key and the wrong password for it
+    Fixture f;
+    (void)f.profile.settings.set(keys::kClientCertificate, StringView(read_file("tests/data/openvpn/client-ec.pem").c_str()));
+    f.bed.secrets.secrets["private_key"] = read_file("tests/data/openvpn/client-ec-pkcs8-3des.key");
+    f.bed.secrets.secrets["key_password"] = "wrong";
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication);
   }
   {  // the server no longer takes the cookie
     Fixture f;
@@ -1280,6 +1293,35 @@ static void test_dtls_direct() {
   CHECK(find_dtls_suite("aes256-gcm-sha384") && find_dtls_suite("AES256-GCM-SHA384")->id == 0x009D && !find_dtls_suite("RC4-MD5"));
 }
 
+// ---------------------------------------------------------------- client certificates
+
+static void test_client_certificate() {
+  const std::string cert = read_file("tests/data/openvpn/client-ec.pem");
+  CHECK(!cert.empty());
+  // The server asks at the TLS layer and in the sign-in form: the certificate (with a CertificateVerify the server checks) satisfies it
+  for (const char* key_file : {"tests/data/openvpn/client-ec.key", "tests/data/openvpn/client-ec-pkcs8-3des.key"}) {
+    Fixture f;
+    f.server.tls_request_cert = true;
+    f.server.ask_cert = true;
+    (void)f.profile.settings.set(keys::kClientCertificate, StringView(cert.c_str()));
+    f.bed.secrets.secrets["private_key"] = read_file(key_file);
+    f.bed.secrets.secrets["key_password"] = "hunter2";
+    CHECK(f.connect());
+    if (f.client->state() != TunnelState::Up) continue;
+    CHECK(!f.server.client_cert_seen.empty());
+    CHECK(f.server.cert_fail_seen == 0);
+    CHECK(f.bed.echo(10000));
+    f.finish();
+  }
+  {  // the TLS layer asks, the profile has no certificate: an empty Certificate, and the password sign-in
+    Fixture f;
+    f.server.tls_request_cert = true;
+    CHECK(f.connect());
+    CHECK(f.server.client_cert_seen.empty());
+    if (f.client->state() == TunnelState::Up) f.finish();
+  }
+}
+
 int main(int argc, char** argv) {
   // (a test name as the argument runs that one alone)
   const struct {
@@ -1287,7 +1329,8 @@ int main(int argc, char** argv) {
     void (*run)();
   } tests[] = {{"parsers", test_parsers},         {"dtls", test_dtls_direct},          {"legacy09", test_full_legacy09},
                {"dtls12", test_dtls12_resume},    {"psk", test_psk_and_deflate},       {"identity", test_identity},
-               {"auth", test_auth_failures},      {"failures", test_failures_and_recovery}};
+               {"auth", test_auth_failures},      {"failures", test_failures_and_recovery},
+               {"certificate", test_client_certificate}};
   for (const auto& t : tests)
     if (argc < 2 || strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {
