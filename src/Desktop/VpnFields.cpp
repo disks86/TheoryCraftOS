@@ -17,7 +17,9 @@
  */
 // The fields of the VPN connection properties (VpnProfileDialog): which settings each page shows, and for which types of connection.
 #include "Desktop/VpnProfileDialog.hpp"
+#include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
+#include "Network/Vpn/Ppp/PppSettings.hpp"
 #include "Network/Vpn/WireGuard/WireGuard.hpp"
 
 namespace desktop {
@@ -91,6 +93,27 @@ constexpr VpnField kOpenConnectFields[] = {
     {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
 };
 
+// PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.)
+namespace pk = network::vpn::ppp::keys;
+namespace lk = network::vpn::l2tp::keys;
+constexpr uint8_t kPpp = kPptp | kSstp | kL2tp;
+constexpr VpnField kPppFields[] = {
+    {pk::kAuth, "Sign-in methods (pap, chap, mschapv2, eap):", VpnFieldKind::Text, kPpp, "", "", 64},
+    {pk::kMppe, "Encryption (MPPE):", VpnFieldKind::Choice, kSstp | kL2tp, "allow", "allow=Use it if the server offers it|require=Required|refuse=Never"},
+    {pk::kMppeBits, "MPPE key lengths (40, 56, 128):", VpnFieldKind::Text, kSstp | kL2tp, "", "", 16},
+    {pk::kMppeStateful, "Stateful MPPE", VpnFieldKind::Check, kPpp, "0"},
+    {pk::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kPpp, "1"},
+    {pk::kHeaderCompression, "Compress PPP headers", VpnFieldKind::Check, kPpp, "1"},
+    {pk::kMru, "Largest packet received (MRU):", VpnFieldKind::Number, kPpp, "1500", "", 4},
+    {pk::kEchoInterval, "Check the link every (seconds, 0 for never):", VpnFieldKind::Number, kPpp, "30", "", 4},
+    {pk::kEchoFailure, "Unanswered checks before it is down:", VpnFieldKind::Number, kPpp, "4", "", 3},
+    {lk::kHostName, "L2TP host name:", VpnFieldKind::Text, kL2tp, "", "", 64},
+    {lk::kTunnelAuth, "Authenticate the L2TP tunnel (needs its secret)", VpnFieldKind::Check, kL2tp, "0"},
+    {network::vpn::l2tp::secrets::kTunnelSecret, "L2TP tunnel secret:", VpnFieldKind::Secret, kL2tp, "", "", 256},
+    {lk::kHide, "Hide L2TP attributes (needs the secret)", VpnFieldKind::Check, kL2tp, "0"},
+    {lk::kHello, "L2TP keepalive (seconds):", VpnFieldKind::Number, kL2tp, "60", "", 4},
+};
+
 // PROTOCOL_TABLES
 
 }  // namespace
@@ -103,6 +126,9 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
   switch (protocol) {
     case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
     case VpnProtocol::OpenConnect: return {kOpenConnectFields, sizeof(kOpenConnectFields) / sizeof(kOpenConnectFields[0])};
+    case VpnProtocol::Pptp:
+    case VpnProtocol::Sstp:
+    case VpnProtocol::L2tpIpsec: return {kPppFields, sizeof(kPppFields) / sizeof(kPppFields[0])};
 // PROTOCOL_CASES
     default: break;
   }
@@ -113,6 +139,7 @@ StringView vpn_secret_title(StringView name) {
   static constexpr struct { const char* name; const char* title; } kTitles[] = {
       {secrets::kPassword, "Password"}, {secrets::kPrivateKey, "Private key"}, {secrets::kPresharedKey, "Pre-shared key"},
       {secrets::kKeyPassword, "Key password"}, {secrets::kTlsAuthKey, "TLS key"}, {secrets::kProxyPassword, "Proxy password"},
+      {network::vpn::l2tp::secrets::kTunnelSecret, "L2TP tunnel secret"},
   };
   for (const auto& entry : kTitles)
     if (name.equals(entry.name)) return entry.title;
