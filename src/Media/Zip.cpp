@@ -180,4 +180,84 @@ bool ZipReader::extract(const ZipEntry& entry, uint64_t max_size, ByteBuffer* ou
   return ok;
 }
 
+// --- ZipWriter ---------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+constexpr uint16_t kVersionNeeded = 20;         // 2.0: deflate
+constexpr uint16_t kFlagUtf8 = 1 << 11;         // the name is UTF-8 (set only for a name that is not plain ASCII)
+constexpr uint16_t kDosTime = 0, kDosDate = (0 << 9) | (1 << 5) | 1;   // 1980-01-01 00:00: no clock is read
+}  // namespace
+
+ZipWriter::ZipWriter(allocators::IAllocator& allocator, ByteBuffer* out, uint32_t level)
+    : allocator_(allocator), out_(*out), members_(allocator), names_(allocator), level_(level) {
+  out_.clear();
+}
+
+bool ZipWriter::put_header(const Member& member, StringView name, bool central) {
+  bool ok = out_.put32(central ? kCentralSignature : kLocalSignature);
+  if (central) ok = ok && out_.put16(kVersionNeeded);      // made by: 2.0, MS-DOS attributes
+  ok = ok && out_.put16(kVersionNeeded) && out_.put16(member.flags) && out_.put16(member.method) && out_.put16(kDosTime) && out_.put16(kDosDate) &&
+       out_.put32(member.crc) && out_.put32(member.compressed_size) && out_.put32(member.size) && out_.put16(member.name_size) && out_.put16(0);
+  if (central) ok = ok && out_.put16(0) && out_.put16(0) && out_.put16(0) && out_.put32(0) && out_.put32(member.header_offset);   // comment, disk, attributes
+  return ok && out_.append(name.bytes());
+}
+
+bool ZipWriter::add(StringView name, ConstByteView data) {
+  if (finished_ || name.empty() || name.size() > kMaxNameBytes || name[0] == '/') [[unlikely]] return false;
+  bool ascii = true;
+  for (const char c : name) {
+    if (c == '\0' || c == '\\') [[unlikely]] return false;
+    ascii &= static_cast<uint8_t>(c) < 0x80;
+  }
+  const uint64_t start = out_.size();
+  // (the directory repeats every header and name: its room is counted when it is written)
+  if (members_.count() >= kMaxEntries || data.size() > kMaxBytes || start > kMaxBytes - data.size() ||
+      kLocalSize + name.size() > kMaxBytes - data.size() - start) [[unlikely]]
+    return false;
+
+  Member member;
+  member.name_offset = names_.size();
+  member.name_size = static_cast<uint32_t>(name.size());
+  member.crc = crc32(data);
+  member.size = static_cast<uint32_t>(data.size());
+  member.header_offset = static_cast<uint32_t>(start);
+  member.flags = ascii ? 0 : kFlagUtf8;
+  ByteBuffer packed(allocator_);
+  if (level_ != 0 && !data.empty()) {
+    if (!deflate(data, &packed, level_, allocator_, true)) [[unlikely]] return false;
+    if (packed.size() < data.size()) member.method = 8;
+  }
+  const ConstByteView body = member.method == 8 ? packed.view() : data;
+  member.compressed_size = static_cast<uint32_t>(body.size());
+  if (!members_.reserve(members_.count() + 1) || !names_.reserve(names_.size() + name.size()) || !put_header(member, name, false) ||
+      !out_.append(body)) [[unlikely]] {
+    out_.truncate(start);
+    return false;
+  }
+  (void)names_.append(name);          // (reserved)
+  (void)members_.push_back(member);   // (reserved)
+  return true;
+}
+
+bool ZipWriter::finish() {
+  const uint64_t start = out_.size();
+  if (finished_ || start > kMaxBytes) [[unlikely]] return false;
+  bool ok = true;
+  for (const Member& member : members_.view()) {
+    ok = ok && put_header(member, names_.view().substr(member.name_offset, member.name_size), true);
+    if (!ok) [[unlikely]] break;
+  }
+  const uint64_t directory_size = out_.size() - start;
+  ok = ok && directory_size <= kMaxBytes - start;
+  const uint16_t count = static_cast<uint16_t>(members_.count());
+  ok = ok && out_.put32(kEndSignature) && out_.put16(0) && out_.put16(0) && out_.put16(count) && out_.put16(count) &&
+       out_.put32(static_cast<uint32_t>(directory_size)) && out_.put32(static_cast<uint32_t>(start)) && out_.put16(0);
+  if (!ok) [[unlikely]] {
+    out_.truncate(start);
+    return false;
+  }
+  finished_ = true;
+  return true;
+}
+
 }  // namespace media

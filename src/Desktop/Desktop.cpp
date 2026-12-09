@@ -58,6 +58,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       paint_(allocator),
       spreadsheet_(allocator),
       word_processor_(allocator),
+      presenter_(allocator),
       database_query_(allocator),
       cookie_jar_(allocator),
       local_storage_(allocator),
@@ -95,6 +96,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_paints_(allocator),
       extra_sheets_(allocator),
       extra_writers_(allocator),
+      extra_presenters_(allocator),
       extra_queries_(allocator),
       extra_browsers_(allocator),
       extra_terminals_(allocator),
@@ -121,6 +123,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Computer Manager", {&Desktop::on_computer_manager, this});
   start_.menu().add_item("Text Editor", {&Desktop::on_text_editor, this});
   start_.menu().add_item("Word Processor", {&Desktop::on_word_processor, this});
+  start_.menu().add_item("Presenter", {&Desktop::on_presenter, this});
   start_.menu().add_item("Spreadsheet", {&Desktop::on_spreadsheet, this});
   start_.menu().add_item("Database", {&Desktop::on_database_query, this});
   start_.menu().add_item("Web Browser", {&Desktop::on_web_browser, this});
@@ -188,6 +191,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_paint(paint_);
   setup_spreadsheet(spreadsheet_);
   setup_word_processor(word_processor_);
+  setup_presenter(presenter_);
   setup_database_query(database_query_);
   setup_web_browser(web_browser_);
   service_workers_.set_host(&web_browser_.environment());
@@ -410,6 +414,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     paint_.set_file_system(fs);
     spreadsheet_.set_file_system(fs);
     word_processor_.set_file_system(fs);
+    presenter_.set_file_system(fs);
     database_query_.set_file_system(fs);
     web_browser_.set_file_system(fs);
     terminal_.set_file_system(fs);
@@ -418,6 +423,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     for (auto& p : extra_paints_) p->set_file_system(fs);
     for (auto& s : extra_sheets_) s->set_file_system(fs);
     for (auto& w : extra_writers_) w->set_file_system(fs);
+    for (auto& p : extra_presenters_) p->set_file_system(fs);
     for (auto& q : extra_queries_) q->set_file_system(fs);
     for (auto& b : extra_browsers_) b->set_file_system(fs);
     for (auto& t : extra_terminals_) t->set_file_system(fs);
@@ -592,6 +598,16 @@ void Desktop::setup_word_processor(WordProcessor& writer) {
   writer.set_color_dialog(&color_dialog_);
   writer.set_clock(&now_us_);
   writer.set_file_system(fs_);
+}
+
+void Desktop::setup_presenter(Presenter& presenter) {
+  presenter.set_app_kind(kAppPresenter);
+  presenter.set_notices(&notice_dialog_);
+  presenter.set_file_dialog(&file_dialog_);
+  presenter.set_print_dialog(&print_dialog_);
+  presenter.set_color_dialog(&color_dialog_);
+  presenter.set_clock(&now_us_);
+  presenter.set_file_system(fs_);
 }
 
 void Desktop::setup_database_query(DatabaseQuery& query) {
@@ -785,6 +801,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppPaint: d->open_paint(host); break;
     case kAppSheet: d->open_spreadsheet(host); break;
     case kAppWriter: d->open_word_processor(host); break;
+    case kAppPresenter: d->open_presenter(host); break;
     case kAppDatabase: d->open_database_query(host); break;
     case kAppBrowser: d->open_web_browser(host); break;
     case kAppTerminal: d->open_terminal(host); break;
@@ -830,6 +847,7 @@ void Desktop::reap_closed() {
     sweep(extra_paints_);
     sweep(extra_sheets_);
     sweep(extra_writers_);
+    sweep(extra_presenters_);
     sweep(extra_queries_);
     sweep(extra_browsers_);
     sweep(extra_terminals_);
@@ -1046,6 +1064,8 @@ Spreadsheet* Desktop::open_spreadsheet(TabFrame* into) { return open_instance(sp
 
 WordProcessor* Desktop::open_word_processor(TabFrame* into) { return open_instance(word_processor_, extra_writers_, &Desktop::setup_word_processor, into); }
 
+Presenter* Desktop::open_presenter(TabFrame* into) { return open_instance(presenter_, extra_presenters_, &Desktop::setup_presenter, into); }
+
 DatabaseQuery* Desktop::open_database_query(TabFrame* into) { return open_instance(database_query_, extra_queries_, &Desktop::setup_database_query, into); }
 
 WebBrowser* Desktop::open_web_browser(TabFrame* into) { return open_instance(web_browser_, extra_browsers_, &Desktop::setup_web_browser, into); }
@@ -1105,6 +1125,30 @@ WordProcessor* Desktop::word_processor_for(StringView path) {
     look(word_processor_);
     for (auto& e : extra_writers_) look(*e);
     if (!found) found = blank ? blank : open_word_processor();
+    if (found) found->activate();
+  });
+  return found;
+}
+
+uint32_t Desktop::presenter_count() const {
+  uint32_t n = presenter_.manager() ? 1 : 0;
+  for (const auto& e : extra_presenters_) n += e->manager() ? 1 : 0;
+  return n;
+}
+
+// The Presenter window to open a file in: the one that already shows it, an open one with a new presentation nobody touched, or a new one.
+Presenter* Desktop::presenter_for(StringView path) {
+  Presenter* found = nullptr;
+  window_.locked([&] {
+    Presenter* blank = nullptr;
+    auto look = [&](Presenter& p) {
+      if (!p.manager() || p.showing_slides()) return;
+      if (p.path().equals(path)) found = &p;
+      else if (!blank && p.path().empty() && !p.modified() && !p.deck().can_undo() && !p.deck().can_redo()) blank = &p;
+    };
+    look(presenter_);
+    for (auto& e : extra_presenters_) look(*e);
+    if (!found) found = blank ? blank : open_presenter();
     if (found) found->activate();
   });
   return found;
@@ -1496,6 +1540,8 @@ Frame* Desktop::unsaved_frame() {
   for (auto& s : extra_sheets_) look(*s, s->sheet().modified());
   look(word_processor_, word_processor_.view().modified());
   for (auto& w : extra_writers_) look(*w, w->view().modified());
+  look(presenter_, presenter_.modified());
+  for (auto& p : extra_presenters_) look(*p, p->modified());
   look(database_query_, database_query_.editor().modified());
   for (auto& q : extra_queries_) look(*q, q->editor().modified());
   return found;
@@ -1547,6 +1593,7 @@ void Desktop::on_graphics_test(void* self, Control&) { static_cast<Desktop*>(sel
 void Desktop::on_text_editor(void* self, Control&) { static_cast<Desktop*>(self)->open_text_editor(); }
 void Desktop::on_spreadsheet(void* self, Control&) { static_cast<Desktop*>(self)->open_spreadsheet(); }
 void Desktop::on_word_processor(void* self, Control&) { static_cast<Desktop*>(self)->open_word_processor(); }
+void Desktop::on_presenter(void* self, Control&) { static_cast<Desktop*>(self)->open_presenter(); }
 void Desktop::on_database_query(void* self, Control&) { static_cast<Desktop*>(self)->open_database_query(); }
 void Desktop::on_web_browser(void* self, Control&) { static_cast<Desktop*>(self)->open_web_browser(); }
 void Desktop::on_explorer_file(void* self, Control& sender) {
@@ -1581,6 +1628,10 @@ void Desktop::open_file(StringView file) {
   }
   if (WordProcessor::is_document_name(file)) {   // Rich Text documents open in the word processor
     if (WordProcessor* writer = word_processor_for(file)) writer->open_file(file);
+    return;
+  }
+  if (Presenter::is_presentation_name(file)) {   // PowerPoint presentations open in Presenter
+    if (Presenter* presenter = presenter_for(file)) presenter->open_file(file);
     return;
   }
   if (MediaPlayer::is_media_name(file)) {   // sound and video open in the media player

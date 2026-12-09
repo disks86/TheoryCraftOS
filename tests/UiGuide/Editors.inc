@@ -24,6 +24,7 @@
 #include "Desktop/Paint.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/Presenter.hpp"
 
 // "<Type> <number> - <Application>": the title of a document that has no file yet (7.1).
 static bool editors_new_title(StringView title, const char* type, const char* application) {
@@ -147,8 +148,121 @@ static void ui_guide_word_processor() {
   CHECK(a.live == 0);
 }
 
+// --- Presenter ----------------------------------------------------------------------------------------------------------------------------
+static void ui_guide_presenter() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1100, 760);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1100, 760});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    {
+      desktop::Presenter app(a);
+      app.set_notices(&notices);
+      CHECK(mgr.add_window(&app));
+      w.layout();
+      MenuBar& bar = app.menu_bar();
+      const presentation::Deck& deck = app.deck();
+      // The title names the presentation first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
+      CHECK(editors_new_title(app.title(), "Presentation", "Presenter"));
+      CHECK(standard_menu_order(bar) && menus_have_access_keys(app, bar) && help_menu_ends_in_about(bar, "Presenter"));
+      CHECK(bar.find_item("File", "Exit") && !bar.find_item("File", "Close"));
+      Menu* edit = bar.menu(1);
+      CHECK(edit->item(0)->text.view().equals("Undo") && edit->item(1)->text.view().equals("Redo") && bar.find_item("Edit", "Delete")->shortcut.view().equals("Del"));
+      // Commands that need more input end in "...", the others do not.
+      CHECK(bar.find_item("File", "Open...") && bar.find_item("File", "Save As...") && bar.find_item("File", "Print...") && bar.find_item("Insert", "Picture...") &&
+            bar.find_item("Format", "Text Color...") && bar.find_item("Shape", "Fill Color...") && bar.find_item("Shape", "Line Color...") && bar.find_item("Slide", "Background Color...") &&
+            bar.find_item("File", "Save") && bar.find_item("Insert", "New Slide") && bar.find_item("Slide", "Delete Slide") && bar.find_item("Slide Show", "Start from Beginning"));
+      // What cannot work is disabled, not answered with a message.
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Undo") && !editors_item_enabled(bar, "Edit", "Redo") && !editors_item_enabled(bar, "Edit", "Cut") && !editors_item_enabled(bar, "Edit", "Copy") &&
+            !editors_item_enabled(bar, "Edit", "Delete") && !editors_item_enabled(bar, "Edit", "Duplicate") && !editors_item_enabled(bar, "Slide", "Delete Slide") &&
+            !editors_item_enabled(bar, "Format", "Bold") && !editors_item_enabled(bar, "Paragraph", "Center") && !editors_item_enabled(bar, "Shape", "No Fill") &&
+            !editors_item_enabled(bar, "Shape", "Bring to Front"));
+      CHECK(!choose(w, bar, "File", "Open...") && !choose(w, bar, "File", "Save As...") && !choose(w, bar, "File", "Print...") && !choose(w, bar, "Format", "Text Color...") &&
+            !choose(w, bar, "Shape", "Fill Color...") && !choose(w, bar, "Slide", "Background Color...") && !choose(w, bar, "Insert", "Picture...") && !notices.showing());
+      ctrl(w, 'o');
+      CHECK(!notices.showing() && !dlg.showing());
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      // Everything on the tool bar is in a menu too, under the name the bar's button has.
+      for (uint32_t i = 0; i < desktop::Presenter::kToolCount; ++i) {
+        ToolButton& tool = app.tool(i);
+        const std::string name(tool.name().data(), tool.name().size());
+        CHECK(!name.empty() && (bar.find_item("Insert", name.c_str()) || bar.find_item("Format", name.c_str()) || bar.find_item("Paragraph", name.c_str()) || bar.find_item("Slide Show", name.c_str())));
+      }
+      // The keyboard alone: the slide has the keyboard to start with; Tab picks a shape, typing goes into it, the menus undo and redo it.
+      CHECK(app.view().focused());
+      press(w, key::kTab);
+      type_text(w, "hello");
+      CHECK(deck.slide(0).shape(0).text.byte_count() == 5 && choose(w, bar, "Edit", "Undo") && deck.slide(0).shape(0).text.byte_count() == 0 && choose(w, bar, "Edit", "Redo") &&
+            deck.slide(0).shape(0).text.byte_count() == 5);
+      // The tool bar's buttons take the keyboard and Space, say what they are in the status bar, and give the keyboard back to the slide.
+      w.set_focus(&app.tool(ToolGlyph::Bold));
+      CHECK(app.status_label().text().equals("Bold (Ctrl+B)"));
+      press(w, key::kSpace);
+      CHECK(app.view().text_style().bold() && app.view().focused());
+      w.set_focus(&app.tool(ToolGlyph::NewSlide));
+      CHECK(app.status_label().text().equals("New Slide (Ctrl+M)"));
+      press(w, key::kSpace);
+      CHECK(deck.slide_count() == 2 && app.view().slide_index() == 1);
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::kEscape);
+      CHECK(bar.open_menu_index() == -1);
+      // Deleting a slide does not ask: the status bar says that Undo brings it back, and it does.
+      CHECK(choose(w, bar, "Slide", "Delete Slide") && deck.slide_count() == 1 && !notices.showing() && app.status_label().text().equals("Deleted the slide. Undo brings it back."));
+      CHECK(choose(w, bar, "Edit", "Undo") && deck.slide_count() == 2);
+      // The slide show needs no mouse either: F5 starts it, Esc ends it and the window is as it was.
+      press(w, key::kF1 + 4);
+      CHECK(app.showing_slides() && app.show().focused());
+      press(w, key::kEscape);
+      CHECK(!app.showing_slides() && app.view().focused() && bar.visible());
+      // New with unsaved changes asks Save / Don't Save / Cancel; Esc leaves everything as it was.
+      gui::MessageDialog& ask = app.save_question();
+      CHECK(choose(w, bar, "File", "New") && ask.showing() && deck.slide_count() == 2);
+      CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
+      press(w, key::kEscape);
+      CHECK(!ask.showing() && app.modified());
+      // Save needs a name first: Save As offers the presentation's name as a PowerPoint file.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") && dlg.name_box().text().substr(dlg.name_box().text().size() - 5).equals(".pptx"));
+      dlg.name_box().set_text("talk.pptx");
+      dlg.ok_button().click();
+      CHECK(app.title().equals("talk.pptx - Presenter") && app.status_label().text().equals("Saved \"talk.pptx\".") && !app.modified());
+      // Messages are whole sentences that name the file and say what to do.
+      CHECK(!app.open_file("/gone.pptx") && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"gone.pptx\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
+      notices.ok_button().click();
+      CHECK(choose(w, bar, "Help", "About Presenter") && notices.showing() && notices.kind() == NoticeKind::Information && notices.title().equals("About Presenter"));
+      notices.ok_button().click();
+      // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
+      w.set_focus(&app.view());
+      CHECK(choose(w, bar, "Insert", "Rectangle") && app.modified());
+      app.close();
+      CHECK(app.manager() == &mgr && ask.showing());
+      press(w, key::kEscape);
+      CHECK(app.manager() == &mgr && !ask.showing());
+      CHECK(choose(w, bar, "File", "Exit") && ask.showing());
+      ask.alternate_button().click();
+      CHECK(app.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void ui_guide_editors() {
   ui_guide_word_processor();
+  ui_guide_presenter();
   // --- Text editor ---------------------------------------------------------------------------------------------------------------------------
   TestAllocator a;
   {

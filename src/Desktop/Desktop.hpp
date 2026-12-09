@@ -61,6 +61,7 @@
 #include "Hardware/Monitor/MonitorLayoutStore.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/Presenter.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/InstalledApps.hpp"
 #include "Desktop/ProgramLauncher.hpp"
@@ -105,7 +106,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -238,6 +239,10 @@ class Desktop {
   WordProcessor* open_word_processor(gui::TabFrame* into = nullptr);
   WordProcessor& word_processor() { return word_processor_; }
   uint32_t word_processor_count() const;
+  // Opens a Presenter window: the first one is presenter() (when that is closed), further ones are made as needed and go away when closed.
+  Presenter* open_presenter(gui::TabFrame* into = nullptr);
+  Presenter& presenter() { return presenter_; }
+  uint32_t presenter_count() const;
   // Opens a terminal window: the first one is terminal() (when that is closed), further ones are made as needed and go away when closed.
   Terminal* open_terminal(gui::TabFrame* into = nullptr);
   Terminal& terminal() { return terminal_; }
@@ -406,6 +411,7 @@ class Desktop {
   static void on_text_editor(void* self, gui::Control&);
   static void on_spreadsheet(void* self, gui::Control&);
   static void on_word_processor(void* self, gui::Control&);
+  static void on_presenter(void* self, gui::Control&);
   static void on_database_query(void* self, gui::Control&);
   static void on_web_browser(void* self, gui::Control&);
   static bool on_shortcut(void* self, const gui::KeyArgs& args);
@@ -486,6 +492,7 @@ class Desktop {
   void setup_notepad(Notepad& notepad);
   void setup_spreadsheet(Spreadsheet& sheet);
   void setup_word_processor(WordProcessor& writer);
+  void setup_presenter(Presenter& presenter);
   void setup_database_query(DatabaseQuery& query);
   void setup_web_browser(WebBrowser& web);
   static bool open_script_window(void* self, WebBrowser& from, StringView address, StringView target, StringView content_type, StringView body);
@@ -503,6 +510,7 @@ class Desktop {
   Paint* paint_for(StringView path);
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
+  Presenter* presenter_for(StringView path);
   DatabaseQuery* database_query_for(StringView path);
 
   allocators::IAllocator& allocator_;
@@ -540,6 +548,7 @@ class Desktop {
   Paint paint_;
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
+  Presenter presenter_;
   DatabaseQuery database_query_;
   browser::CookieJar cookie_jar_;   // the web browser's cookies, shared by all its windows
   browser::StorageHub local_storage_;   // and its localStorage (of every origin),
@@ -600,6 +609,7 @@ class Desktop {
   List<UniquePointer<Paint>> extra_paints_;
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
+  List<UniquePointer<Presenter>> extra_presenters_;
   List<UniquePointer<DatabaseQuery>> extra_queries_;
   List<UniquePointer<WebBrowser>> extra_browsers_;
   List<UniquePointer<Terminal>> extra_terminals_;

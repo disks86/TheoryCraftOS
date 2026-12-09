@@ -23,7 +23,8 @@
 namespace gui {
 
 StringView ToolButton::name() const {
-  static constexpr StringView kNames[] = {"Bold", "Italic", "Underline", "Strikethrough", "Align Left", "Center", "Align Right", "Justify", "Bulleted List", "Numbered List", "Decrease Indent", "Increase Indent"};
+  static constexpr StringView kNames[] = {"Bold", "Italic", "Underline", "Strikethrough", "Align Left", "Center", "Align Right", "Justify", "Bulleted List", "Numbered List", "Decrease Indent", "Increase Indent",
+                                          "New Slide", "Text Box", "Rectangle", "Ellipse", "Line", "Start from Beginning"};
   const uint32_t index = static_cast<uint32_t>(icon_);
   return index < sizeof(kNames) / sizeof(kNames[0]) ? kNames[index] : StringView();
 }
@@ -92,6 +93,37 @@ void ToolButton::paint(Painter& painter) {
       for (int32_t i = 0; i < 3; ++i) bar(in ? 2 + i : 5 - i, 6 + i, 1, 5 - 2 * i);
       break;
     }
+    case ToolGlyph::NewSlide:   // a slide with a plus at its corner
+      painter.outline({x + 1, y + 4, 11, 9}, color);
+      bar(10, 3, 5);
+      bar(12, 1, 1, 5);
+      break;
+    case ToolGlyph::TextBox:   // a box with a letter in it
+      painter.outline({x + 1, y + 2, 14, 12}, color);
+      bar(5, 5, 6);
+      bar(7, 5, 2, 7);
+      break;
+    case ToolGlyph::Rectangle:
+      painter.outline({x + 1, y + 3, 14, 10}, color);
+      painter.outline({x + 2, y + 4, 12, 8}, color);
+      break;
+    case ToolGlyph::Ellipse: {
+      // The outline of an ellipse, a row at a time: where it starts on each of its eleven rows.
+      constexpr int8_t kInset[11] = {5, 3, 2, 1, 1, 1, 1, 1, 2, 3, 5};
+      for (int32_t row = 0; row < 11; ++row) {
+        const int32_t left = kInset[row], span = (row == 0 || row == 10) ? 14 - 2 * left : row == 1 || row == 9 ? 2 : 1;
+        bar(1 + left, 3 + row, span);
+        bar(15 - left - span, 3 + row, span);
+      }
+      break;
+    }
+    case ToolGlyph::Line:
+      painter.line(x + 2, y + 13, x + 13, y + 2, color);
+      painter.line(x + 3, y + 13, x + 14, y + 2, color);
+      break;
+    case ToolGlyph::Play:   // a triangle that points right
+      for (int32_t i = 0; i < 6; ++i) bar(4 + i, 2 + i, 1, 12 - 2 * i);
+      break;
   }
   if (focused() && bounds_.width > 6 && bounds_.height > 6) painter.focus_frame({3, 3, bounds_.width - 6, bounds_.height - 6});
   if (focused()) painter.focus_frame({2, 2, bounds_.width - 4, bounds_.height - 4});

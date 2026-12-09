@@ -458,6 +458,7 @@ void WordProcessor::tool_clicked(ToolGlyph icon) {
     case ToolGlyph::Numbers: numbers(); break;
     case ToolGlyph::Outdent: outdent(); break;
     case ToolGlyph::Indent: indent(); break;
+    default: break;   // (the glyphs of other applications' tool bars)
   }
 }
 
