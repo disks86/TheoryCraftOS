@@ -31,14 +31,28 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN | UDP or TCP 1194 | certificates, user and password, tls-auth/tls-crypt | `.ovpn` import |
-| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, pre-shared key | MOBIKE, NAT traversal |
-| L2TP/IPsec | UDP 1701 in IPsec | user and password over PPP, pre-shared key or certificate | |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
+| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, pre-shared key | NAT traversal, rekeying, fragmentation |
+| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
-| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, certificate, one-time codes | |
+| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes | DTLS PSK-NEGOTIATE or the legacy DTLS |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
 
-Each protocol's header in `src/Network/Vpn/<Protocol>/` lists the settings it reads.
+Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+dialog shows the common ones on the protocol's tab; the rest go under Advanced.
+
+### What is not supported, and what happens instead
+
+- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, `<connection>` blocks, PKCS #11/#12 and other external keys, and
+  directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
+  compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
+  are not spoken.
+- **IKEv2:** no EAP-TLS (Unsupported), MOBIKE, redirects or IPComp; a network change rebuilds the tunnel instead of moving it.
+- **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
+- **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
+- **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.
+- **WireGuard:** only the first address of each family is used.
 
 ## Options (every protocol)
 
@@ -67,6 +81,9 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 ## Tests
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
-- One test per protocol (`VpnWireGuardTest`, ...) against a test server in `tests/`, and test servers that a QEMU guest can reach at
-  10.0.2.2 (`WireGuardTestServer`, ...).
+- One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`. Each also checks its
+  parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
+- `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
+  `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.
 - `UiGuideTest` (`tests/UiGuide/Vpn.inc`): the padlock, its menu, the window and the question bridge against the interface guidelines.

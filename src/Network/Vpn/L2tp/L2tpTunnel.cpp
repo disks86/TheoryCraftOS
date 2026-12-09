@@ -103,7 +103,6 @@ const char* call_result_text(uint16_t code) {
 }
 
 uint16_t be16(ConstByteView v) { return static_cast<uint16_t>((v[0] << 8) | v[1]); }
-uint32_t be32(ConstByteView v) { return (uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3]; }
 // Sequence numbers are 16-bit and wrap (5.8): a is before b.
 bool before(uint16_t a, uint16_t b) { return static_cast<int16_t>(static_cast<uint16_t>(a - b)) < 0; }
 

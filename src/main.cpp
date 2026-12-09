@@ -3382,9 +3382,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         uint32_t id = 0;
         for (uint32_t i = 0; i < 50 && !id; ++i) {
           shell->window().locked([&] {
-            if (window.form().showing() && window.form().row_count() == 2) {
-              window.form().box(0).set_text("selftest");
-              window.form().box(1).set_text("selftest");
+            if (window.form().showing() && (window.form().row_count() == 1 || window.form().row_count() == 2)) {
+              // a new vault (the password twice), or the one an earlier run left on the disk (unlock it)
+              for (uint32_t row = 0; row < window.form().row_count(); ++row) window.form().box(row).set_text("selftest");
               window.form().ok_button().click();
             } else if (window.profile_dialog().showing()) {
               window.profile_dialog().ok_button().click();
