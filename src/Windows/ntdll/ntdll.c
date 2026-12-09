@@ -617,7 +617,10 @@ static BOOL notify_module(LDR_DATA_TABLE_ENTRY *m, DWORD reason, PVOID reserved)
 
 static LDR_DATA_TABLE_ENTRY *entry_of(LIST_ENTRY *link) { return (LDR_DATA_TABLE_ENTRY *)link; }      /* (InLoadOrderLinks is the first member) */
 
-/* `forward`: libraries in load order, the program first (a start); otherwise the libraries in the opposite order, the program last (an end). */
+/* `forward`: libraries in load order, the program first (a start); otherwise (an end) the libraries in the opposite of the order their entry points ran in, the
+ * program last. An end follows the initialization order, as LdrShutdownProcess and LdrShutdownThread of Windows do, not the load order: a library is told before
+ * the libraries it imports, so its static destructors still find theirs alive (the load order lists a program's imports as its import table names them: QtCore
+ * before the QtGui that needs it would be told first, and QtGui's destructors then call into a QtCore whose globals are gone). */
 static void notify_all_modules(DWORD reason, PVOID reserved, int forward) {
   PEB_LDR_DATA *ldr = NtCurrentPeb()->Ldr;
   if (!ldr) return;
@@ -626,7 +629,11 @@ static void notify_all_modules(DWORD reason, PVOID reserved, int forward) {
   if (forward) {
     for (LIST_ENTRY *e = head->Flink; e && e != head; e = e->Flink) notify_module(entry_of(e), reason, reserved);
   } else {
-    for (LIST_ENTRY *e = head->Blink; e && e != head; e = e->Blink) if (!is_program(entry_of(e))) notify_module(entry_of(e), reason, reserved);
+    LIST_ENTRY *init = &ldr->InInitializationOrderModuleList;
+    for (LIST_ENTRY *e = init->Blink; e && e != init; e = e->Blink) {
+      LDR_DATA_TABLE_ENTRY *module = (LDR_DATA_TABLE_ENTRY *)((BYTE *)e - __builtin_offsetof(LDR_DATA_TABLE_ENTRY, InInitializationOrderLinks));
+      if (!is_program(module)) notify_module(module, reason, reserved);
+    }
     for (LIST_ENTRY *e = head->Flink; e && e != head; e = e->Flink) if (is_program(entry_of(e))) notify_module(entry_of(e), reason, reserved);
   }
   loader_unlock();
