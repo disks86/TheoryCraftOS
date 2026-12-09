@@ -1,0 +1,126 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Gui/Controls/ToolButton.hpp"
+
+#include "Hardware/Keyboard/KeyCodes.hpp"
+
+namespace gui {
+
+StringView ToolButton::name() const {
+  static constexpr StringView kNames[] = {"Bold", "Italic", "Underline", "Strikethrough", "Align Left", "Center", "Align Right", "Justify", "Bulleted List", "Numbered List", "Decrease Indent", "Increase Indent"};
+  const uint32_t index = static_cast<uint32_t>(icon_);
+  return index < sizeof(kNames) / sizeof(kNames[0]) ? kNames[index] : StringView();
+}
+
+void ToolButton::paint(Painter& painter) {
+  const Theme& t = painter.theme();
+  const Rect2D all{0, 0, bounds_.width, bounds_.height};
+  const bool down = pressed_ || checked_;
+  painter.fill(all, checked_ ? t.light : t.face);
+  painter.bevel(all, down);
+  const uint32_t color = enabled() ? t.text : t.disabled_text;
+  // The picture is drawn in a 16 x 16 box in the middle (a pixel down and right while the button is down).
+  const int32_t x = (static_cast<int32_t>(bounds_.width) - 16) / 2 + (down ? 1 : 0), y = (static_cast<int32_t>(bounds_.height) - 16) / 2 + (down ? 1 : 0);
+  auto bar = [&](int32_t left, int32_t top, int32_t width, int32_t height = 1) {
+    painter.fill({x + left, y + top, static_cast<uint32_t>(width), static_cast<uint32_t>(height)}, color);
+  };
+  switch (icon_) {
+    case ToolGlyph::Bold:   // the letter, drawn twice a pixel apart
+      painter.text(x + 3, y, "B", color);
+      painter.text(x + 4, y, "B", color);
+      break;
+    case ToolGlyph::Italic:   // a slanted stem with its two serifs
+      painter.line(x + 9, y + 3, x + 6, y + 12, color);
+      bar(7, 3, 5);
+      bar(4, 12, 5);
+      break;
+    case ToolGlyph::Underline:
+      painter.text(x + 4, y - 1, "U", color);
+      bar(3, 14, 10);
+      break;
+    case ToolGlyph::Strike:
+      painter.text(x + 4, y, "S", color);
+      bar(2, 8, 12);
+      break;
+    case ToolGlyph::AlignLeft:
+    case ToolGlyph::AlignCenter:
+    case ToolGlyph::AlignRight:
+    case ToolGlyph::Justify: {
+      // Five lines of text, the short ones standing where the alignment puts them.
+      constexpr int32_t widths[5] = {12, 8, 12, 6, 10};
+      for (int32_t row = 0; row < 5; ++row) {
+        const int32_t width = icon_ == ToolGlyph::Justify ? 12 : widths[row];
+        const int32_t left = icon_ == ToolGlyph::AlignLeft || icon_ == ToolGlyph::Justify ? 2 : icon_ == ToolGlyph::AlignRight ? 14 - width : 2 + (12 - width) / 2;
+        bar(left, 3 + row * 2 + row / 2, width);
+      }
+      break;
+    }
+    case ToolGlyph::Bullets:
+    case ToolGlyph::Numbers:
+      for (int32_t row = 0; row < 3; ++row) {
+        const int32_t top = 3 + row * 4;
+        if (icon_ == ToolGlyph::Bullets) bar(2, top, 2, 2);
+        else bar(2, top - 1, 1, 3 + row % 2);   // (ticks of different lengths stand for the numbers)
+        bar(6, top, 8);
+      }
+      break;
+    case ToolGlyph::Outdent:
+    case ToolGlyph::Indent: {
+      bar(2, 2, 12);
+      bar(8, 5, 6);
+      bar(8, 8, 6);
+      bar(8, 11, 6);
+      bar(2, 14, 12);
+      // An arrow head: towards the text for more indent, away from it for less.
+      const bool in = icon_ == ToolGlyph::Indent;
+      for (int32_t i = 0; i < 3; ++i) bar(in ? 2 + i : 5 - i, 6 + i, 1, 5 - 2 * i);
+      break;
+    }
+  }
+  if (focused() && bounds_.width > 6 && bounds_.height > 6) painter.focus_frame({3, 3, bounds_.width - 6, bounds_.height - 6});
+  if (focused()) painter.focus_frame({2, 2, bounds_.width - 4, bounds_.height - 4});
+}
+
+void ToolButton::on_mouse_down(const MouseArgs& args) {
+  if (args.button != MouseButton::Left) return;
+  held_ = pressed_ = true;
+  invalidate();
+}
+
+void ToolButton::on_mouse_move(const MouseArgs& args) {
+  const bool now = held_ && inside(args);
+  if (now == pressed_) return;
+  pressed_ = now;
+  invalidate();
+}
+
+void ToolButton::on_mouse_up(const MouseArgs& args) {
+  const bool fire_it = held_ && args.button == MouseButton::Left && inside(args);
+  held_ = pressed_ = false;
+  invalidate();
+  if (fire_it) click();
+}
+
+bool ToolButton::on_key(const KeyArgs& args) {
+  if (args.usage != hardware::key::kSpace && args.usage != hardware::key::kEnter) return false;
+  click();
+  return true;
+}
+
+}  // namespace gui

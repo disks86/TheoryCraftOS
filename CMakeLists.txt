@@ -498,6 +498,11 @@ add_executable(BOOTX64
   src/Proofing/UserDictionary.cpp
   src/Proofing/Proofreader.cpp
   src/Proofing/ProofingService.cpp
+  src/WordProcessor/Document.cpp
+  src/WordProcessor/Rtf.cpp
+  src/WordProcessor/DocumentLayout.cpp
+  src/WordProcessor/FontMeasurer.cpp
+  src/WordProcessor/PagePainter.cpp
   src/Proofing/English/EnglishUsWords.cpp
   src/Proofing/English/EnglishLexicon.cpp
   src/Proofing/English/EnglishSpellChecker.cpp
@@ -759,6 +764,7 @@ add_executable(BOOTX64
   src/Desktop/HardwareInventory.cpp
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
+  src/Desktop/WordProcessor.cpp
   src/Desktop/DatabaseQuery.cpp
   src/Desktop/WebBrowser.cpp
   src/Desktop/WebNotifications.cpp
@@ -815,6 +821,8 @@ add_executable(BOOTX64
   src/Gui/Controls/CheckBox.cpp
   src/Gui/Controls/RadioButton.cpp
   src/Gui/Controls/Toggle.cpp
+  src/Gui/Controls/ToolButton.cpp
+  src/Gui/Controls/DocumentView.cpp
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp

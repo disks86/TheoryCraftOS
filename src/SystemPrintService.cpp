@@ -110,3 +110,27 @@ bool SystemPrintService::print_picture(uint32_t index, const graphics::Surface& 
   if (!job.add_page(page)) [[unlikely]] return fail(error, "The page could not be turned into a job.");
   return deliver(printer, job, name, error);
 }
+
+bool SystemPrintService::print_pages(uint32_t index, desktop::IPrintPages& pages, StringView job_name, const PrintOptions& options, String* error) {
+  SharedPointer<IPrinter> printer = printers_.share(index);
+  if (!printer) [[unlikely]] return fail(error, "There is no such printer.");
+  char name[64];
+  copy_name(job_name, name);
+  JobSettings settings;
+  if (!settings_for(printer->info(), options, name, &settings, error)) return false;
+  PrintJob job(allocator_, printer->info(), settings);
+  if (!job.begin()) [[unlikely]] return fail(error, "This printer cannot print with those settings.");
+  const uint32_t count = pages.page_count();
+  const uint32_t first = options.first_page ? options.first_page : 1;
+  const uint32_t last = options.last_page && options.last_page < count ? options.last_page : count;
+  if (first > last) [[unlikely]] return fail(error, "There are no pages in that range.");
+  PageBitmap page(allocator_);
+  if (!page.create(job.page_width(), job.page_height())) [[unlikely]] return fail(error, "There is not enough memory for the page.");
+  for (uint32_t number = first; number <= last; ++number) {
+    const graphics::Surface picture = pages.page(number - 1);
+    if (!picture.valid()) [[unlikely]] return fail(error, "There is not enough memory to draw the page.");
+    if (!render_surface(picture, &page, options.fit, options.halftone, allocator_)) [[unlikely]] return fail(error, "The page could not be turned into dots.");
+    if (!job.add_page(page)) [[unlikely]] return fail(error, "The page could not be turned into a job.");
+  }
+  return deliver(printer, job, name, error);
+}

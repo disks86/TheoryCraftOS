@@ -60,6 +60,7 @@ struct PrintService final : desktop::IPrintService {
   uint32_t default_printer() override { return 0; }
   bool print_text(uint32_t, StringView, StringView, const desktop::PrintOptions&, String*) override { return true; }
   bool print_picture(uint32_t, const graphics::Surface&, StringView, const desktop::PrintOptions&, String*) override { return true; }
+  bool print_pages(uint32_t, desktop::IPrintPages&, StringView, const desktop::PrintOptions&, String*) override { return true; }
 };
 
 struct DeviceDetails final : desktop::IDeviceDetails {
