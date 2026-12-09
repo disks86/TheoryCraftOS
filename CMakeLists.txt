@@ -212,6 +212,8 @@ add_executable(BOOTX64
   src/Network/Snmp/SnmpClient.cpp
   src/Crypto/Crypto.cpp
   src/Crypto/Aead.cpp
+  src/Crypto/XChaCha20Poly1305.cpp
+  src/Crypto/Blake2s.cpp
   src/Crypto/X25519.cpp
   src/Crypto/BcryptPbkdf.cpp
   src/Crypto/Kdf.cpp
