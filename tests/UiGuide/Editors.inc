@@ -23,6 +23,7 @@
 #include "Desktop/Notepad.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/Spreadsheet.hpp"
+#include "Desktop/WordProcessor.hpp"
 
 // "<Type> <number> - <Application>": the title of a document that has no file yet (7.1).
 static bool editors_new_title(StringView title, const char* type, const char* application) {
@@ -43,7 +44,111 @@ static bool editors_item_enabled(MenuBar& bar, const char* menu, const char* ite
   return i && i->enabled();
 }
 
+// --- Word processor ------------------------------------------------------------------------------------------------------------------------
+static void ui_guide_word_processor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    {
+      desktop::WordProcessor wp(a);
+      wp.set_notices(&notices);
+      CHECK(mgr.add_window(&wp));
+      w.layout();
+      MenuBar& bar = wp.menu_bar();
+      // The title names the document first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
+      CHECK(editors_new_title(wp.title(), "Document", "Word Processor"));
+      CHECK(standard_menu_order(bar) && menus_have_access_keys(wp, bar) && help_menu_ends_in_about(bar, "Word Processor"));
+      CHECK(bar.find_item("File", "Exit") && !bar.find_item("File", "Close"));
+      Menu* edit = bar.menu(1);
+      CHECK(edit->item(0)->text.view().equals("Undo") && edit->item(1)->text.view().equals("Redo") && bar.find_item("Edit", "Delete")->shortcut.view().equals("Del"));
+      // Commands that need more input end in "...", the others do not.
+      CHECK(bar.find_item("File", "Open...") && bar.find_item("File", "Save As...") && bar.find_item("File", "Print...") && bar.find_item("Edit", "Find...") &&
+            bar.find_item("Edit", "Replace...") && bar.find_item("Format", "Text Color...") && bar.find_item("File", "Save") && bar.find_item("Tools", "Word Count"));
+      // What cannot work is disabled, not answered with a message.
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Undo") && !editors_item_enabled(bar, "Edit", "Redo") && !editors_item_enabled(bar, "Edit", "Cut") && !editors_item_enabled(bar, "Edit", "Copy") &&
+            !editors_item_enabled(bar, "Edit", "Delete") && !editors_item_enabled(bar, "Edit", "Paste") && !editors_item_enabled(bar, "Edit", "Find Next"));
+      CHECK(!choose(w, bar, "File", "Open...") && !choose(w, bar, "File", "Save As...") && !choose(w, bar, "File", "Print...") && !choose(w, bar, "Format", "Text Color...") && !notices.showing());
+      // (no proofing service in this test: there is nothing to check with, and the items say so by being grey)
+      CHECK(!editors_item_enabled(bar, "Tools", "Check Spelling") && !editors_item_enabled(bar, "Tools", "Check Grammar"));
+      ctrl(w, 'o');
+      CHECK(!notices.showing() && !dlg.showing());
+      wp.set_file_system(&fs);
+      wp.set_file_dialog(&dlg);
+      // Everything on the format bar is in a menu too, under the name the bar's button has.
+      for (uint32_t i = 0; i < desktop::WordProcessor::kToolCount; ++i) {
+        ToolButton& tool = wp.tool(static_cast<ToolGlyph>(i));
+        const std::string name(tool.name().data(), tool.name().size());
+        CHECK(!name.empty() && (bar.find_item("Format", name.c_str()) || bar.find_item("Paragraph", name.c_str())));
+      }
+      // The keyboard alone: type, undo and redo from the menu, and the format bar's buttons take the keyboard and Space.
+      w.set_focus(&wp.view());
+      type_text(w, "hello");
+      CHECK(choose(w, bar, "Edit", "Undo") && wp.view().document().byte_count() == 0 && choose(w, bar, "Edit", "Redo") && wp.view().document().byte_count() == 5);
+      w.set_focus(&wp.tool(ToolGlyph::Bold));
+      CHECK(wp.status_label().text().equals("Bold (Ctrl+B)"));
+      press(w, key::kSpace);
+      CHECK(wp.view().text_style().bold() && wp.view().focused());
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::kEscape);
+      CHECK(bar.open_menu_index() == -1);
+      // The find bar: its buttons are disabled while there is nothing to look for, Esc puts it away.
+      ctrl(w, 'h');
+      CHECK(wp.find_bar().visible() && wp.find_box().focused() && !wp.find_next_button().enabled() && !wp.replace_button().enabled() && !wp.replace_all_button().enabled());
+      type_text(w, "zzz");
+      CHECK(wp.find_next_button().enabled());
+      press(w, key::kEnter);
+      CHECK(wp.status_label().text().equals("\"zzz\" was not found.") && !notices.showing());
+      press(w, key::kEscape);
+      CHECK(!wp.find_bar().visible() && wp.view().focused());
+      // New with unsaved changes asks Save / Don't Save / Cancel; Esc leaves everything as it was.
+      gui::MessageDialog& ask = wp.save_question();
+      CHECK(choose(w, bar, "File", "New") && ask.showing() && wp.view().document().byte_count() == 5);
+      CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
+      press(w, key::kEscape);
+      CHECK(!ask.showing() && wp.view().modified());
+      // Save needs a name first: Save As offers the document's name as a Rich Text file.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") && dlg.name_box().text().substr(dlg.name_box().text().size() - 4).equals(".rtf"));
+      dlg.name_box().set_text("memo.rtf");
+      dlg.ok_button().click();
+      CHECK(wp.title().equals("memo.rtf - Word Processor") && wp.status_label().text().equals("Saved \"memo.rtf\".") && !wp.view().modified());
+      // Messages are whole sentences that name the document and say what to do.
+      CHECK(!wp.open_file("/gone.rtf") && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"gone.rtf\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
+      notices.ok_button().click();
+      CHECK(choose(w, bar, "Help", "About Word Processor") && notices.showing() && notices.kind() == NoticeKind::Information && notices.title().equals("About Word Processor"));
+      notices.ok_button().click();
+      // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
+      w.set_focus(&wp.view());
+      type_text(w, "z");
+      wp.close();
+      CHECK(wp.manager() == &mgr && ask.showing());
+      press(w, key::kEscape);
+      CHECK(wp.manager() == &mgr && !ask.showing());
+      CHECK(choose(w, bar, "File", "Exit") && ask.showing());
+      ask.alternate_button().click();
+      CHECK(wp.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void ui_guide_editors() {
+  ui_guide_word_processor();
   // --- Text editor ---------------------------------------------------------------------------------------------------------------------------
   TestAllocator a;
   {

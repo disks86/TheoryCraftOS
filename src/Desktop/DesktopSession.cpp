@@ -39,6 +39,7 @@ const KindName kKinds[] = {
     {Desktop::kAppCalendar, "calendar"},
     {Desktop::kAppTodo, "todo"},
     {Desktop::kAppAppManager, "appman"},
+    {Desktop::kAppWriter, "writer"},
 };
 
 const char* kind_name(uint8_t kind) {
@@ -92,6 +93,7 @@ StringView tab_path(Frame* tab) {
     case Desktop::kAppEditor: path = static_cast<Notepad*>(tab)->path(); break;
     case Desktop::kAppPaint: path = static_cast<Paint*>(tab)->path(); break;
     case Desktop::kAppSheet: path = static_cast<Spreadsheet*>(tab)->path(); break;
+    case Desktop::kAppWriter: path = static_cast<WordProcessor*>(tab)->path(); break;
     case Desktop::kAppDatabase: path = static_cast<DatabaseQuery*>(tab)->path(); break;
     case Desktop::kAppBrowser: path = static_cast<WebBrowser*>(tab)->address(); break;
     default: break;   // the media player would start playing; a terminal has no file
@@ -281,6 +283,11 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
       Spreadsheet* s = open_spreadsheet(into);
       if (s && is_file) s->open_file(path);
       return s;
+    }
+    case kAppWriter: {
+      WordProcessor* w = open_word_processor(into);
+      if (w && is_file) w->open_file(path);
+      return w;
     }
     case kAppDatabase: {
       DatabaseQuery* q = open_database_query(into);

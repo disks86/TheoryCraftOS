@@ -53,6 +53,19 @@ struct PrintOptions {
   hardware::Fit fit = hardware::Fit::Contain;                        // pictures
 };
 
+// The pages of a document that draws itself (the word processor), one picture a page.
+class IPrintPages {
+ public:
+  virtual uint32_t page_count() = 0;
+  // The picture of page `index` (counted from 0). It stays valid until the next call; one that is not valid() means the page could not
+  // be drawn (the job is then given up).
+  virtual graphics::Surface page(uint32_t index) = 0;
+
+ protected:
+  constexpr IPrintPages() = default;
+  ~IPrintPages() = default;
+};
+
 class IPrintService {
  public:
   // The printers, in a stable order for as long as none comes or goes.
@@ -64,6 +77,9 @@ class IPrintService {
   virtual bool print_text(uint32_t printer, StringView text, StringView job_name, const PrintOptions& options, String* error) = 0;
   // `picture` is 0xAARRGGBB pixels; it is scaled to the page and halftoned.
   virtual bool print_picture(uint32_t printer, const graphics::Surface& picture, StringView job_name, const PrintOptions& options, String* error) = 0;
+  // Prints the pages options.first_page .. options.last_page of `pages` (counted from 1; 0 for the last means to the end), each fitted
+  // on a sheet as a picture is.
+  virtual bool print_pages(uint32_t printer, IPrintPages& pages, StringView job_name, const PrintOptions& options, String* error) = 0;
 
  protected:
   constexpr IPrintService() = default;

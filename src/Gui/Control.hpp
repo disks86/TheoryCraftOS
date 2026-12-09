@@ -115,6 +115,9 @@ class Control {
   bool hovered() const { return hovered_; }
   bool focused() const { return focused_; }
   virtual bool focusable() const { return false; }
+  // The control inside this one that gets the keyboard when this one becomes the place the keyboard is in (a frame that is opened or
+  // activated): its content, where that is not the first control in the Tab order. nullptr: the first one.
+  virtual Control* initial_focus() { return nullptr; }
   // True while the control draws a text caret (it has the focus and is a place to type): the window then repaints every time the caret
   // changes between shown and hidden (see Window::tick()).
   virtual bool shows_caret() const { return false; }

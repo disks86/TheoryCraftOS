@@ -49,6 +49,8 @@
 #include "Desktop/Calendar.hpp"
 #include "Desktop/FileProperties.hpp"
 #include "Desktop/Notepad.hpp"
+#include "Desktop/WordProcessor.hpp"
+#include "Proofing/ProofingService.hpp"
 #include "Media/AudioData.hpp"
 #include "Media/ImageCodecs.hpp"
 #include "Database/DatabaseManager.hpp"
@@ -2835,7 +2837,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 19);   // Explorer, Computer Manager, Text Editor, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 20);   // Explorer, Computer Manager, Text Editor, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -4905,6 +4907,26 @@ struct FakePrintService final : desktop::IPrintService {
     picture_h = pic.height;
     return true;
   }
+  // (the pages are asked for as a printer would: every one in the range, in order)
+  uint32_t pages_printed = 0;
+  bool print_pages(uint32_t p, desktop::IPrintPages& pages, StringView name, const desktop::PrintOptions& o, String* error) override {
+    if (fail_with) { error->assign(fail_with); return false; }
+    ++jobs;
+    last_printer = p;
+    last_name.assign(name.data(), name.size());
+    last_options = o;
+    last_text.clear();
+    pages_printed = 0;
+    const uint32_t count = pages.page_count();
+    for (uint32_t i = o.first_page ? o.first_page - 1 : 0; i < count && (o.last_page == 0 || i < o.last_page); ++i) {
+      const graphics::Surface picture = pages.page(i);
+      if (!picture.valid()) { error->assign("page"); return false; }
+      picture_w = picture.width;
+      picture_h = picture.height;
+      ++pages_printed;
+    }
+    return true;
+  }
 };
 
 static void test_print_dialog() {
@@ -5080,6 +5102,225 @@ static void test_print_dialog() {
     CHECK(dlg.show(mgr, Kind::Text, "Print", closed.handler()) && dlg.printer_box().item_count() == 0 && !dlg.print_button().enabled());
     dlg.cancel_button().click();
     CHECK(!mgr.has_modal());
+  }
+  CHECK(a.live == 0);
+}
+
+// The word processor: typing and formatting from the keyboard, the menus and the format bar; finding and replacing; spelling and grammar with the
+// system's proofing service; Rich Text files; printing every page.
+static void test_word_processor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    desktop::PrintDialog print(a);
+    desktop::ColorDialog colors(a);
+    FakePrintService service;
+    print.set_print_service(&service);
+    proofing::ProofingService proofing_service(a);
+    CHECK(proofing_service.start() == proofing::Status::Ok);
+    proofing::set_service(&proofing_service);
+    namespace wp = wordprocessor;
+    using gui::ToolGlyph;
+    {
+      desktop::WordProcessor writer(a);
+      writer.set_notices(&notices);
+      CHECK(mgr.add_window(&writer));
+      w.layout();
+      w.render();
+      MenuBar& bar = writer.menu_bar();
+      DocumentView& view = writer.view();
+      auto text_of = [&](uint32_t paragraph) { return std::string(view.document().paragraph(paragraph).text().data(), view.document().paragraph(paragraph).text().size()); };
+      auto label = [](Label& l) { return std::string(l.text().data(), l.text().size()); };
+      auto enabled = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->enabled(); };
+      auto checked = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->checked(); };
+      auto refresh_menus = [&] { bar.open_menu(0); w.close_popup(); };
+
+      // Nothing to open, save or print with yet: those items are disabled, as are the ones that need a selection or something to undo.
+      refresh_menus();
+      CHECK(!enabled("File", "Open...") && !enabled("File", "Save As...") && !enabled("File", "Print...") && !enabled("Edit", "Undo") && !enabled("Edit", "Cut") &&
+            !enabled("Edit", "Find Next") && !enabled("Format", "Text Color...") && enabled("Tools", "Check Spelling") && checked("Tools", "Check Spelling") && checked("Tools", "Check Grammar"));
+      writer.set_file_system(&fs);
+      writer.set_file_dialog(&dlg);
+      writer.set_print_dialog(&print);
+      writer.set_color_dialog(&colors);
+      CHECK(view.document().paragraph_count() == 1 && label(writer.page_label()) == "Page 1 of 1" && label(writer.zoom_label()) == "100%");
+
+      // Typing, and the keys every editor has.
+      w.set_focus(&view);
+      for (const char* c = "Hello world"; *c; ++c) type_char(w, *c);
+      CHECK(text_of(0) == "Hello world" && view.modified() && label(writer.words_label()) == "2 words");
+      press(w, key::kA, modifier::kLeftControl);   // Ctrl+A
+      CHECK(view.has_selection());
+      press(w, key::kA + 1, modifier::kLeftControl);   // Ctrl+B
+      uint32_t same = 0;
+      CHECK(view.text_style(&same).bold() && (same & wp::text_mask::kBold) && writer.tool(ToolGlyph::Bold).checked());
+      refresh_menus();
+      CHECK(checked("Format", "Bold") && enabled("Edit", "Undo") && enabled("Edit", "Cut"));
+      press(w, key::kA + 25, modifier::kLeftControl);   // Ctrl+Z
+      CHECK(!view.text_style().bold() && !writer.tool(ToolGlyph::Bold).checked() && text_of(0) == "Hello world");
+      press(w, key::kA + 24, modifier::kLeftControl);   // Ctrl+Y
+      CHECK(view.text_style().bold());
+      // A button of the format bar does what the menu item does, and gives the keyboard back to the document.
+      click_center(w, writer.tool(ToolGlyph::Italic));
+      CHECK(view.text_style().italic() && writer.tool(ToolGlyph::Italic).checked() && view.focused());
+      // The picture of a button does not say what it does: the status bar does, while the pointer is over it. The keyboard reaches the bar too.
+      {
+        const Point p = center(writer.tool(ToolGlyph::Justify));
+        w.mouse_move(p.x, p.y);
+        CHECK(label(writer.status_label()) == "Justify (Ctrl+J)");
+        const Point away = center(view);
+        w.mouse_move(away.x, away.y);
+        CHECK(label(writer.status_label()).empty());
+        CHECK(bar.find_item("Format", "Serif Font") && bar.find_item("Paragraph", "Justify") && bar.find_item("Paragraph", "Bulleted List") && bar.find_item("Format", "Larger Text"));
+        press(w, 0x30, modifier::kLeftControl);   // Ctrl+]
+        CHECK(view.text_style().size == 24);
+        press(w, 0x2F, modifier::kLeftControl);   // Ctrl+[
+        CHECK(view.text_style().size == 22);
+      }
+      // Paragraphs: Enter starts one, Ctrl+E centres it, the list button makes it a list item.
+      press(w, 0x4D);
+      press(w, key::kEnter);
+      CHECK(view.document().paragraph_count() == 2 && view.caret().paragraph == 1 && !view.has_selection());
+      press(w, key::kA + 4, modifier::kLeftControl);   // Ctrl+E
+      CHECK(view.paragraph_style().alignment == wp::Alignment::Center && writer.tool(ToolGlyph::AlignCenter).checked() && !writer.tool(ToolGlyph::AlignLeft).checked());
+      CHECK(view.document().paragraph(0).style().alignment == wp::Alignment::Left);
+      click_center(w, writer.tool(ToolGlyph::Bullets));
+      CHECK(view.paragraph_style().list == wp::ListKind::Bullet && writer.tool(ToolGlyph::Bullets).checked());
+      click_center(w, writer.tool(ToolGlyph::Bullets));
+      CHECK(view.paragraph_style().list == wp::ListKind::None);
+      // The size box sets the size of what is typed next, and shows the size at the caret.
+      writer.size_box().set_selected_index(8);   // 20 points
+      type_char(w, 'x');
+      CHECK(view.document().paragraph(1).style_at(0).size == 40 && writer.size_box().selected_index() == 8);
+      press(w, key::kUp);
+      CHECK(writer.size_box().selected_index() == 3);   // 11 points, the size of the first paragraph
+      writer.font_box().set_selected_index(1);
+      CHECK(view.text_style().family == wp::FontFamily::Serif);
+      w.render();
+
+      // Find and Replace: Ctrl+F shows the bar with the keyboard in it, Enter finds, Esc puts the bar away.
+      CHECK(!writer.find_bar().visible());
+      press(w, key::kA + 5, modifier::kLeftControl);
+      CHECK(writer.find_bar().visible() && writer.find_box().focused() && !writer.find_next_button().enabled() && !writer.replace_all_button().enabled());
+      for (const char* c = "world"; *c; ++c) type_char(w, *c);
+      CHECK(writer.find_next_button().enabled());
+      press(w, key::kEnter);
+      String found(a);
+      CHECK(view.has_selection() && view.document().text_of(view.selection(), &found) && found.view().equals("world"));
+      writer.replace_box().set_text("there");
+      writer.replace_all_button().click();
+      CHECK(text_of(0) == "Hello there" && label(writer.status_label()) == "Replaced 1 occurrence. Undo puts it back.");
+      writer.find_next_button().click();
+      CHECK(label(writer.status_label()) == "\"world\" was not found.");
+      press(w, key::kEscape);
+      CHECK(!writer.find_bar().visible() && view.focused());
+      press(w, key::kA + 25, modifier::kLeftControl);
+      CHECK(text_of(0) == "Hello world");
+
+      // A page break starts the next page; the status bar follows the caret.
+      press(w, 0x4D, modifier::kLeftControl);   // Ctrl+End
+      press(w, key::kEnter, modifier::kLeftControl);
+      CHECK(view.page_count() == 2 && label(writer.page_label()) == "Page 2 of 2");
+      press(w, 0x2E, modifier::kLeftControl);   // Ctrl+=
+      CHECK(view.zoom() == 125 && label(writer.zoom_label()) == "125%");
+      press(w, 0x27, modifier::kLeftControl);   // Ctrl+0
+      CHECK(view.zoom() == 100);
+      w.render();
+
+      // Print: every page goes to the printer, at twice the screen's resolution.
+      CHECK(choose(w, bar, "File", "Print...") && print.showing());
+      print.print_button().click();
+      CHECK(!print.showing() && service.jobs == 1 && service.pages_printed == 2 && service.picture_w == view.page_size(desktop::WordProcessor::kPrintZoom).width);
+      CHECK(label(writer.status_label()) == "Sent to the printer.");
+
+      // Save asks for a name the first time, and writes Rich Text.
+      press(w, key::kA + 18, modifier::kLeftControl);   // Ctrl+S
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.name_box().text().substr(dlg.name_box().text().size() - 4).equals(".rtf"));
+      dlg.name_box().set_text("letter.rtf");
+      dlg.ok_button().click();
+      CHECK(!dlg.showing() && writer.title().equals("letter.rtf - Word Processor") && !view.modified() && label(writer.status_label()) == "Saved \"letter.rtf\".");
+      String path(a);
+      path.assign(writer.path());
+      {
+        UniquePointer<filesystem::IFile> file;
+        uint8_t head[6] = {};
+        uint64_t got = 0;
+        CHECK(fs.open_file(path.view(), filesystem::OpenMode::Read, &file) == filesystem::Status::Ok && file->read(0, ArrayView<uint8_t>(head, 6), &got) == filesystem::Status::Ok && got == 6 && memcmp(head, "{\\rtf1", 6) == 0);
+      }
+      // A new document, then the file again: the text and its formatting are back.
+      CHECK(writer.new_document() && view.document().byte_count() == 0 && view.document().paragraph_count() == 1 && !view.can_undo());
+      CHECK(writer.open_file(path.view()) && text_of(0) == "Hello world" && view.document().paragraph(0).style_at(0).bold() && view.document().paragraph(0).style_at(0).italic());
+      CHECK(view.document().paragraph_count() == 3 && view.document().paragraph(1).style().alignment == wp::Alignment::Center && view.document().paragraph(1).style_at(0).size == 40 &&
+            view.document().paragraph(2).style().page_break_before && view.page_count() == 2 && !view.modified());
+      // A name that ends in .txt gets the text alone, and the status bar says so.
+      CHECK(writer.save_file("/plain.txt") && label(writer.status_label()) == "Saved \"plain.txt\" as plain text: its formatting is not in the file.");
+      // A file that is not Rich Text opens as text; a damaged Rich Text file opens with what could be read.
+      make_file(fs, "/notes.txt", "one\ntwo\n");
+      CHECK(writer.open_file("/notes.txt") && view.document().paragraph_count() >= 2 && text_of(0) == "one" && text_of(1) == "two");
+      make_file(fs, "/broken.rtf", "{\\rtf1\\ansi{\\b bold");
+      CHECK(writer.open_file("/broken.rtf") && text_of(0) == "bold" && view.document().paragraph(0).style_at(0).bold());
+      CHECK(!writer.open_file("/missing.rtf") && notices.showing());
+      press(w, key::kEnter);
+      CHECK(!notices.showing());
+
+      // Spelling and grammar: what is wrong is underlined once the word is finished, and the context menu corrects it.
+      CHECK(writer.new_document());
+      w.set_focus(&view);
+      for (const char* c = "Teh"; *c; ++c) type_char(w, *c);
+      for (const char* c = " cat sat."; *c; ++c) type_char(w, *c);
+      w.render();
+      CHECK(view.issue_count(0) == 1);
+      view.select({{0, 1}, {0, 1}});
+      const Point origin = view.window_origin();
+      const Rect2D caret = view.caret_rect();
+      right_click(w, origin.x + caret.x + 1, origin.y + caret.y + static_cast<int32_t>(caret.height) / 2);
+      Menu& context = view.context_menu_for_test().menu();
+      CHECK(w.popup() && context.item_count() > 4 && context.item(0)->text.view().equals("The"));
+      CHECK(menu_index(context, "Add to Dictionary") > 0 && menu_index(context, "Ignore All") > 0 && menu_index(context, "Cut") > 0);
+      CHECK(click_popup_item(w, &context, "The") && text_of(0) == "The cat sat." && view.issue_count(0) == 0);
+      press(w, key::kA + 25, modifier::kLeftControl);
+      CHECK(text_of(0) == "Teh cat sat." && view.issue_count(0) == 1);
+      // The Menu key opens the same menu at the caret, so no mouse is needed.
+      view.select({{0, 2}, {0, 2}});
+      press(w, 0x65);
+      CHECK(w.popup() && view.context_menu_for_test().menu().item(0)->text.view().equals("The"));
+      CHECK(click_popup_item(w, &view.context_menu_for_test().menu(), "Ignore All") && view.issue_count(0) == 0 && text_of(0) == "Teh cat sat.");
+      // Grammar: a doubled word.
+      press(w, 0x4D, modifier::kLeftControl);
+      for (const char* c = " I saw the the dog. "; *c; ++c) type_char(w, *c);
+      CHECK(view.issue_count(0) >= 1);
+      CHECK(choose(w, bar, "Tools", "Check Grammar") && !view.checks_grammar() && view.issue_count(0) == 0);
+      CHECK(choose(w, bar, "Tools", "Check Grammar") && view.checks_grammar() && view.issue_count(0) >= 1);
+      CHECK(choose(w, bar, "Tools", "Check Spelling") && !view.checks_spelling());
+      refresh_menus();
+      CHECK(!checked("Tools", "Check Spelling") && checked("Tools", "Check Grammar"));
+      // Word Count tells; closing with changes asks first.
+      CHECK(choose(w, bar, "Tools", "Word Count") && notices.showing());
+      press(w, key::kEnter);
+      CHECK(!notices.showing());
+      w.set_focus(&view);
+      // Cut and paste keep the formatting inside the application.
+      press(w, key::kA, modifier::kLeftControl);
+      press(w, key::kA + 20, modifier::kLeftControl);   // Ctrl+U
+      press(w, key::kA + 23, modifier::kLeftControl);   // Ctrl+X
+      CHECK(view.document().byte_count() == 0 && view.can_paste());
+      press(w, key::kA + 21, modifier::kLeftControl);   // Ctrl+V
+      CHECK(text_of(0) == "Teh cat sat. I saw the the dog. " && view.document().paragraph(0).style_at(0).underline());
+      w.render();
+      mgr.remove_window(&writer);
+    }
+    proofing::set_service(nullptr);
   }
   CHECK(a.live == 0);
 }
@@ -6993,7 +7234,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 19);
+    CHECK(d.start_button().menu().item_count() == 20);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -9218,6 +9459,7 @@ int main() {
   test_print_preview();
   test_print_dialog();
   test_print_and_color_flows();
+  test_word_processor();
   test_app_menus();
   test_context_menu_control();
   test_text_context_menus();

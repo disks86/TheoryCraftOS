@@ -567,7 +567,26 @@ void Window::set_focus_scope(Control* scope) {
   if (!scope || (focus_ && is_inside(scope, focus_))) return;
   Control* order[64];
   const uint32_t n = collect_focusable(scope, order, 0, 64);
-  set_focus(n ? order[0] : nullptr);
+  // A control in there may name the one that is to have the keyboard first (Control::initial_focus); else the first in the Tab order.
+  Control* first = n ? order[0] : nullptr;
+  for (Control* at = scope; at;) {
+    Control* wanted = at->initial_focus();
+    if (wanted) {
+      for (uint32_t i = 0; i < n; ++i)
+        if (order[i] == wanted) first = wanted;   // (only one that could be tabbed to: visible, enabled, inside the scope)
+      break;
+    }
+    // (down through the single visible children: a tab strip's selected tab, a frame's content)
+    Control* next = nullptr;
+    uint32_t shown = 0;
+    for (uint32_t i = 0; i < at->child_count(); ++i)
+      if (at->child(i)->visible() && at->child(i)->enabled() && at->child(i)->child_count() != 0) {
+        next = at->child(i);
+        ++shown;
+      }
+    at = shown == 1 ? next : nullptr;
+  }
+  set_focus(first);
 }
 
 void Window::focus_next(bool forward) {
