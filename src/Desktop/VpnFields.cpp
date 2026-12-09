@@ -17,6 +17,7 @@
  */
 // The fields of the VPN connection properties (VpnProfileDialog): which settings each page shows, and for which types of connection.
 #include "Desktop/VpnProfileDialog.hpp"
+#include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Network/Vpn/WireGuard/WireGuard.hpp"
 
 namespace desktop {
@@ -79,6 +80,17 @@ constexpr VpnField kWireGuardFields[] = {
     {wg::kListenPort, "Local port (0 for any):", VpnFieldKind::Number, kWireGuard, "0", "", 5},
 };
 
+namespace oc = network::vpn::openconnect_keys;
+constexpr VpnField kOpenConnectFields[] = {
+    {oc::kGroup, "Group:", VpnFieldKind::Text, kOpenConnect, "", "", 128},
+    {oc::kUserGroup, "Group's address path:", VpnFieldKind::Text, kOpenConnect, "", "", 255},
+    {oc::kOs, "Report the computer as:", VpnFieldKind::Choice, kOpenConnect, "linux", "linux=Linux|win=Windows|mac=macOS|android=Android|ios=iOS"},
+    {oc::kUserAgent, "Client name the server sees:", VpnFieldKind::Text, kOpenConnect, "", "", 128},
+    {oc::kDisableDtls, "Use only TLS (no DTLS over UDP)", VpnFieldKind::Check, kOpenConnect, "0"},
+    {oc::kCompression, "Compress traffic", VpnFieldKind::Check, kOpenConnect, "1"},
+    {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
+};
+
 // PROTOCOL_TABLES
 
 }  // namespace
@@ -90,6 +102,7 @@ VpnFieldTable vpn_network_fields() { return {kNetwork, sizeof(kNetwork) / sizeof
 VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
   switch (protocol) {
     case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
+    case VpnProtocol::OpenConnect: return {kOpenConnectFields, sizeof(kOpenConnectFields) / sizeof(kOpenConnectFields[0])};
 // PROTOCOL_CASES
     default: break;
   }

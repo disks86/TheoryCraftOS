@@ -313,8 +313,9 @@ bool inflate_with_history(ConstByteView in, ByteBuffer* out, uint64_t max_output
   return true;
 }
 
-bool inflate_message(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
+bool inflate_message(ConstByteView in, ByteBuffer* out, uint64_t max_output, uint64_t history) {
   Inflater z{in, 0, 0, 0, out, out->size(), max_output};
+  z.history = history < out->size() ? history : out->size();
   while (z.position < in.size()) {   // (the data ends at a block boundary: only padding bits can be left)
     const bool last = z.bits(1) != 0;
     const uint32_t type = z.bits(2);
