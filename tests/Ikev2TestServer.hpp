@@ -1,0 +1,1099 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// A test-only IKEv2 responder (RFC 7296) with ESP in tunnel mode, written from the RFCs for VpnIkev2Test: IKE_SA_INIT with cookies and
+// INVALID_KE_PAYLOAD, NAT detection and UDP encapsulation (RFC 3948), IKE_AUTH with a pre-shared key, EAP-MSCHAPv2 (RFC 2759 inside EAP,
+// the MSK authenticating both ends) or certificates (RFC 7427 and the older methods), IKE fragmentation (RFC 7383) both ways, the
+// configuration payload, narrowed traffic selectors, CREATE_CHILD_SA rekeys of both kinds (answered, and an ESP rekey started here),
+// INFORMATIONAL liveness checks and DELETE. The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
+// HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP.
+#pragma once
+#include "IpsecTestServer.hpp"
+#include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
+#include "Network/Vpn/MsChapV2.hpp"
+
+namespace ipsectest {
+
+struct Ikev2ServerConfig {
+  enum class Auth { Psk, Eap, Cert };
+  Auth auth = Auth::Psk;
+  std::string psk = "correct horse battery staple";
+  std::string user = "alice", password = "Pa55word!";
+  uint16_t ike_enc = 20, ike_key_bits = 256;   // 20 AES-GCM-16 or 12 AES-CBC (then HMAC-SHA-256-128)
+  uint16_t group = 19;
+  uint16_t esp_enc = 20, esp_key_bits = 256;   // 20, 28 (ChaCha20-Poly1305) or 12 (then HMAC-SHA-256-128)
+  bool require_cookie = false;
+  bool split = false;
+  bool fragmentation = true;           // announce and use IKE fragmentation
+  bool fragment_auth_response = false; // send the last IKE_AUTH answer in fragments
+  bool rfc7427 = true;                 // announce SIGNATURE_HASH_ALGORITHMS and sign with method 14 (else method 1)
+  bool give_ipv6 = true;
+  bool tamper_auth_response = false;   // send a corrupted copy of the last IKE_AUTH answer first
+  const char* cert_pem = nullptr;      // the server's certificate (Eap / Cert) and key
+  const char* key_pem = nullptr;
+  const char* client_ca_pem = nullptr; // what client certificates must be signed by (Cert)
+  uint32_t auth_lifetime = 0;          // AUTH_LIFETIME to announce (0: none)
+};
+
+class Ikev2Server {
+ public:
+  // Statistics and switches the tests use.
+  bool dead = false;            // answers nothing, sends nothing
+  bool up = false;              // a CHILD SA exists
+  int auth_failures = 0, eap_rounds = 0, child_rekeys = 0, ike_rekeys = 0, fragments_in = 0, fragments_out = 0, esp_in = 0, esp_out = 0, cookies = 0,
+      invalid_ke = 0, dpd_answered = 0, deletes = 0, retransmits_answered = 0, server_rekeys = 0;
+  bool ike_deleted = false, client_nat = false, client_signed = false;
+  std::string client_identity;
+  Bytes last_esp_out;
+
+  Ikev2Server(vpntest::VpnBed& bed, Ikev2ServerConfig config, bool v6 = false) : bed_(bed), cfg_(config), random_(77), v6_(v6) {
+    sockets_.open(bed.lan.b, v6);
+    if (cfg_.cert_pem) {
+      certs_ = std::make_unique<network::vpn::ipsec::CertificateSet>(bed.lan.alloc);
+      assert(certs_->add_pem(StringView(cfg_.cert_pem)) > 0);
+      key_ = std::make_unique<network::vpn::ipsec::LocalKey>(bed.lan.alloc);
+      assert(key_->load(StringView(cfg_.key_pem), StringView()) == network::vpn::ipsec::LocalKey::Status::Ok);
+    }
+  }
+  ~Ikev2Server() { sockets_.close(); }
+
+  void poll() {
+    Bytes data;
+    IpAddress from;
+    uint16_t port = 0;
+    bool on_natt = false;
+    for (ServerSockets::Kind k; (k = sockets_.receive(&data, &from, &port, &on_natt)) != ServerSockets::Kind::None;) {
+      if (dead) continue;
+      client_ = from;
+      if (on_natt) client_natt_port_ = port;
+      else if (k == ServerSockets::Kind::Ike) client_ike_port_ = port;
+      if (k == ServerSockets::Kind::Ike) handle_ike(data, on_natt);
+      else handle_esp(data);
+    }
+  }
+  // An inner packet from the far network to the client.
+  bool send_packet(ConstByteView packet) {
+    if (dead || !current_) return false;
+    const uint8_t next = (packet[0] >> 4) == 6 ? 41 : 4;
+    last_esp_out = current_->out.seal(next, bytes(packet), random_);
+    sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+    ++esp_out;
+    return true;
+  }
+  void replay_last_esp() { sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_); }
+  void send_tampered_esp() {
+    Bytes p = last_esp_out;
+    p[p.size() / 2] ^= 0x40;
+    sockets_.send_esp(p, client_, client_natt_port_, encapsulate_);
+  }
+  // Rekeys the ESP SA from this end (RFC 7296 1.3.3).
+  void start_child_rekey() {
+    if (!current_ || !sa_) return;
+    rekey_ = std::make_unique<Rekey>();
+    rekey_->spi = random32();
+    rekey_->ni.resize(32);
+    random_.fill(ByteView(rekey_->ni.data(), 32));
+    rekey_->old = current_;
+    Chain c;
+    Bytes n{3, 4};
+    w16(n, 16393);   // REKEY_SA
+    w32(n, current_->in.spi);
+    c.add(41, n);
+    Bytes spi;
+    w32(spi, rekey_->spi);
+    c.add(33, sa_chosen(1, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 2, 0));
+    c.add(40, rekey_->ni);
+    c.add(44, ts_server_side());
+    c.add(45, ts_client_side());
+    send_request(37 - 1, c);   // CREATE_CHILD_SA
+    ++server_rekeys;
+  }
+  // Ends the connection from this end: DELETE of the IKE SA.
+  void send_delete_ike() {
+    Chain c;
+    c.add(42, Bytes{1, 0, 0, 0});
+    send_request(37, c);
+  }
+
+ private:
+  struct Child {
+    ServerEsp in, out;
+  };
+  struct Sa {
+    uint64_t spi_i = 0, spi_r = 0;
+    Bytes sk_d, sk_ai, sk_ar, sk_ei, sk_er, sk_pi, sk_pr;
+    uint32_t expect = 0;         // the next request ID from the client
+    uint32_t next_request = 0;   // this end's
+    uint32_t last_answered = UINT32_MAX;
+    std::vector<Bytes> last_response;
+    bool deleted = false;
+  };
+  struct Rekey {
+    uint32_t spi = 0;
+    Bytes ni;
+    Child* old = nullptr;
+  };
+
+  vpntest::VpnBed& bed_;
+  Ikev2ServerConfig cfg_;
+  vpntest::TestRandom random_;
+  bool v6_;
+  ServerSockets sockets_;
+  IpAddress client_;
+  uint16_t client_ike_port_ = 500, client_natt_port_ = 4500;
+  bool encapsulate_ = false;
+  std::unique_ptr<network::vpn::ipsec::CertificateSet> certs_;
+  std::unique_ptr<network::vpn::ipsec::LocalKey> key_;
+  Bytes cookie_secret_ = from_hex("00112233445566778899aabbccddeeff");
+  std::unique_ptr<Sa> sa_, old_sa_;
+  std::vector<std::unique_ptr<Child>> children_;
+  Child* current_ = nullptr;
+  std::unique_ptr<Rekey> rekey_;
+  Bytes msg1_, msg2_, ni_, nr_;
+  bool client_fragmentation_ = false, client_hashes_ = false;
+  // IKE_AUTH state
+  Bytes idi_, idr_, sa_req_, tsi_req_, tsr_req_;
+  bool cp_requested_ = false, eap_done_ = false;
+  Bytes msk_;
+  uint8_t eap_id_ = 1;
+  uint8_t auth_challenge_[16] = {}, peer_challenge_[16] = {}, nt_response_[24] = {};
+  // fragments being collected (RFC 7383)
+  std::vector<Bytes> frag_pieces_;
+  uint32_t frag_mid_ = UINT32_MAX;
+  uint8_t frag_first_ = 0;
+
+  uint32_t random32() {
+    uint8_t b[4];
+    random_.fill(ByteView(b));
+    return r32(b) | 0x1000;
+  }
+  bool gcm() const { return cfg_.ike_enc == 20; }
+  size_t ike_enc_bytes() const { return cfg_.ike_key_bits / 8 + (gcm() ? 4 : 0); }
+  size_t ike_integ_bytes() const { return gcm() ? 0 : 32; }
+  size_t esp_enc_bytes() const { return cfg_.esp_enc == 12 ? cfg_.esp_key_bits / 8u : cfg_.esp_enc == 28 ? 36 : cfg_.esp_key_bits / 8u + 4; }
+  size_t esp_integ_bytes() const { return cfg_.esp_enc == 12 ? 32 : 0; }
+
+  // ---- messages
+  static Bytes header(uint64_t spi_i, uint64_t spi_r, uint8_t next, uint8_t exchange, uint8_t flags, uint32_t mid, uint32_t length) {
+    Bytes h;
+    w64(h, spi_i);
+    w64(h, spi_r);
+    h.push_back(next);
+    h.push_back(0x20);
+    h.push_back(exchange);
+    h.push_back(flags);
+    w32(h, mid);
+    w32(h, length);
+    return h;
+  }
+  // An SK (or, with total > 0, SKF) message with `inner`.
+  Bytes seal(const Sa& sa, uint8_t exchange, uint8_t flags, uint32_t mid, uint8_t first, const Bytes& inner, uint16_t number = 0, uint16_t total = 0) {
+    const bool frag = total > 0;
+    const size_t iv = gcm() ? 8 : 16, icv = gcm() ? 16 : 16, block = gcm() ? 1 : 16;
+    Bytes plain = inner;
+    const size_t pad = (block - (plain.size() + 1) % block) % block;
+    plain.insert(plain.end(), pad, 0);
+    plain.push_back(static_cast<uint8_t>(pad));
+    const size_t sk_len = (frag ? 8 : 4) + iv + plain.size() + icv;
+    Bytes m = header(sa.spi_i, sa.spi_r, frag ? 53 : 46, exchange, flags, mid, static_cast<uint32_t>(28 + sk_len));
+    m.push_back(frag && number != 1 ? 0 : first);
+    m.push_back(0);
+    w16(m, static_cast<uint32_t>(sk_len));
+    if (frag) {
+      w16(m, number);
+      w16(m, total);
+    }
+    Bytes ivb(iv);
+    random_.fill(ByteView(ivb.data(), iv));
+    const Bytes aad = m;
+    append(m, ivb);
+    const Bytes& ek = sa.sk_er;
+    if (gcm()) {
+      crypto::AesGcm g;
+      g.set_key(ConstByteView(ek.data(), ek.size() - 4));
+      uint8_t nonce[12], tag[16];
+      std::memcpy(nonce, ek.data() + ek.size() - 4, 4);
+      std::memcpy(nonce + 4, ivb.data(), 8);
+      g.seal(nonce, view(aad), ByteView(plain.data(), plain.size()), tag);
+      append(m, plain);
+      m.insert(m.end(), tag, tag + 16);
+    } else {
+      crypto::Aes a;
+      a.set_key(view(ek));
+      a.cbc(ivb.data(), ByteView(plain.data(), plain.size()), false);
+      append(m, plain);
+      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.sk_ar, m);
+      m.insert(m.end(), mac.begin(), mac.begin() + 16);
+    }
+    return m;
+  }
+  // Opens the client's SK / SKF payload: the plaintext chain. For SKF, *number and *total.
+  bool open(const Sa& sa, const Bytes& m, Bytes* plain, uint16_t* number, uint16_t* total) {
+    const bool frag = m[16] == 53;
+    const size_t body_at = 28 + 4 + (frag ? 4 : 0);
+    const size_t iv = gcm() ? 8 : 16, icv = 16;
+    if (m.size() < body_at + iv + icv + 1) return false;
+    if (frag) {
+      *number = static_cast<uint16_t>(r16(m.data() + 32));
+      *total = static_cast<uint16_t>(r16(m.data() + 34));
+    }
+    Bytes body(m.begin() + body_at + iv, m.end() - icv);
+    const Bytes& ek = sa.sk_ei;
+    if (gcm()) {
+      crypto::AesGcm g;
+      g.set_key(ConstByteView(ek.data(), ek.size() - 4));
+      uint8_t nonce[12];
+      std::memcpy(nonce, ek.data() + ek.size() - 4, 4);
+      std::memcpy(nonce + 4, m.data() + body_at, 8);
+      if (!g.open(nonce, ConstByteView(m.data(), body_at), ByteView(body.data(), body.size()), m.data() + m.size() - 16)) return false;
+    } else {
+      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.sk_ai, Bytes(m.begin(), m.end() - icv));
+      if (std::memcmp(mac.data(), m.data() + m.size() - icv, icv) != 0 || body.size() % 16) return false;
+      crypto::Aes a;
+      a.set_key(view(ek));
+      a.cbc(m.data() + body_at, ByteView(body.data(), body.size()), true);
+    }
+    const uint8_t pad = body.back();
+    if (pad + 1u > body.size()) return false;
+    body.resize(body.size() - 1 - pad);
+    *plain = body;
+    return true;
+  }
+  void send_datagrams(const std::vector<Bytes>& d, bool on_natt) {
+    for (const Bytes& m : d) sockets_.send_ike(m, client_, on_natt ? client_natt_port_ : client_ike_port_, on_natt);
+  }
+  bool on_natt_ = false;
+  void respond(Sa& sa, uint8_t exchange, uint32_t mid, const Chain& c, bool fragment = false) {
+    const Bytes inner = c.bytes();
+    std::vector<Bytes> out;
+    if (fragment && client_fragmentation_ && inner.size() > 300) {
+      const size_t piece = 300;
+      const uint16_t total = static_cast<uint16_t>((inner.size() + piece - 1) / piece);
+      for (uint16_t i = 0; i < total; ++i) {
+        const size_t at = i * piece, n = std::min(piece, inner.size() - at);
+        out.push_back(seal(sa, exchange, 0x20, mid, c.first(), Bytes(inner.begin() + at, inner.begin() + at + n), i + 1, total));
+        ++fragments_out;
+      }
+    } else {
+      out.push_back(seal(sa, exchange, 0x20, mid, c.first(), inner));
+    }
+    if (cfg_.tamper_auth_response && exchange == 35 && fragment) {
+      Bytes bad = out[0];
+      bad[bad.size() - 3] ^= 1;
+      send_datagrams({bad}, on_natt_);
+      cfg_.tamper_auth_response = false;
+    }
+    sa.last_answered = mid;
+    sa.last_response = out;
+    send_datagrams(out, on_natt_);
+  }
+  struct Pending {
+    uint32_t mid = 0;
+    uint8_t exchange = 0;
+    bool active = false;
+  } pending_;
+  void send_request(uint8_t exchange, const Chain& c) {
+    pending_.mid = sa_->next_request++;
+    pending_.exchange = exchange;
+    pending_.active = true;
+    send_datagrams({seal(*sa_, exchange, 0, pending_.mid, c.first(), c.bytes())}, on_natt_);
+  }
+  void notify_only(const Bytes& request_header, uint16_t type, const Bytes& data, uint64_t spi_r) {
+    Chain c;
+    Bytes n{0, 0};
+    w16(n, type);
+    append(n, data);
+    c.add(41, n);
+    const Bytes body = c.bytes();
+    Bytes m = header(r64(request_header.data()), spi_r, 41, request_header[18], 0x20, r32(request_header.data() + 20), static_cast<uint32_t>(28 + body.size()));
+    append(m, body);
+    sockets_.send_ike(m, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
+  }
+
+  // ---- SA payloads
+  struct Offer {
+    uint8_t number = 0, protocol = 0;
+    Bytes spi;
+    std::vector<std::pair<uint8_t, std::pair<uint16_t, uint16_t>>> transforms;   // type, (id, key bits)
+    bool has(uint8_t type, uint16_t id, uint16_t bits = 0) const {
+      for (const auto& t : transforms)
+        if (t.first == type && t.second.first == id && t.second.second == bits) return true;
+      return false;
+    }
+    bool has_type(uint8_t type) const {
+      for (const auto& t : transforms)
+        if (t.first == type) return true;
+      return false;
+    }
+  };
+  static std::vector<Offer> parse_sa(const Bytes& body) {
+    std::vector<Offer> out;
+    size_t at = 0;
+    while (at + 8 <= body.size()) {
+      const uint8_t more = body[at];
+      const size_t len = r16(&body[at + 2]);
+      if (len < 8 || at + len > body.size()) break;
+      Offer o;
+      o.number = body[at + 4];
+      o.protocol = body[at + 5];
+      const uint8_t spi_size = body[at + 6], count = body[at + 7];
+      o.spi.assign(body.begin() + at + 8, body.begin() + at + 8 + spi_size);
+      size_t t = at + 8 + spi_size;
+      for (uint8_t i = 0; i < count && t + 8 <= at + len; ++i) {
+        const size_t tlen = r16(&body[t + 2]);
+        if (tlen < 8) break;
+        uint16_t bits = 0;
+        for (size_t a = t + 8; a + 4 <= t + tlen; a += 4)
+          if (r16(&body[a]) == (0x8000 | 14)) bits = static_cast<uint16_t>(r16(&body[a + 2]));
+        o.transforms.push_back({body[t + 4], {static_cast<uint16_t>(r16(&body[t + 6])), bits}});
+        t += tlen;
+      }
+      out.push_back(o);
+      at += len;
+      if (more == 0) break;
+    }
+    return out;
+  }
+  static Bytes transform(uint8_t type, uint16_t id, uint16_t bits, bool last) {
+    Bytes t{static_cast<uint8_t>(last ? 0 : 3), 0, 0, 0, type, 0};
+    w16(t, id);
+    if (bits) {
+      w16(t, 0x8000 | 14);
+      w16(t, bits);
+    }
+    t[3] = static_cast<uint8_t>(t.size());
+    return t;
+  }
+  // One proposal with exactly the transforms given.
+  static Bytes sa_chosen(uint8_t number, uint8_t protocol, const Bytes& spi, uint16_t enc, uint16_t bits, uint16_t integ, uint16_t prf, uint16_t group,
+                         bool esn_none = true) {
+    std::vector<Bytes> ts;
+    ts.push_back(transform(1, enc, enc == 28 ? 0 : bits, false));
+    if (prf && protocol == 1) ts.push_back(transform(2, prf, 0, false));
+    if (integ) ts.push_back(transform(3, integ, 0, false));
+    if (group) ts.push_back(transform(4, group, 0, false));
+    if (protocol == 3 && esn_none) ts.push_back(transform(5, 0, 0, false));
+    ts.back()[0] = 0;
+    Bytes p{0, 0, 0, 0, number, protocol, static_cast<uint8_t>(spi.size()), static_cast<uint8_t>(ts.size())};
+    append(p, spi);
+    for (const Bytes& t : ts) append(p, t);
+    p[2] = static_cast<uint8_t>(p.size() >> 8);
+    p[3] = static_cast<uint8_t>(p.size());
+    return p;
+  }
+  const Offer* choose_ike(const std::vector<Offer>& offers, bool* group_offered) const {
+    *group_offered = false;
+    for (const Offer& o : offers) {
+      if (o.protocol != 1) continue;
+      const bool enc = o.has(1, cfg_.ike_enc, cfg_.ike_key_bits), prf = o.has(2, 5), integ = gcm() ? true : o.has(3, 12);
+      if (enc && prf && integ) {
+        if (o.has(4, cfg_.group)) {
+          *group_offered = true;
+          return &o;
+        }
+      }
+    }
+    return nullptr;
+  }
+  const Offer* choose_esp(const std::vector<Offer>& offers) const {
+    for (const Offer& o : offers)
+      if (o.protocol == 3 && o.spi.size() == 4 && o.has(1, cfg_.esp_enc, cfg_.esp_enc == 28 ? 0 : cfg_.esp_key_bits) && (cfg_.esp_enc != 12 || o.has(3, 12)))
+        return &o;
+    return nullptr;
+  }
+
+  // ---- keys
+  void derive_ike(Sa& sa, const Bytes& skeyseed, const Bytes& ni, const Bytes& nr) {
+    Bytes seed = cat({ni, nr});
+    w64(seed, sa.spi_i);
+    w64(seed, sa.spi_r);
+    const size_t e = ike_enc_bytes(), a = ike_integ_bytes();
+    const Bytes km = prf_plus(crypto::HashKind::Sha256, skeyseed, seed, 32 * 3 + 2 * a + 2 * e);
+    size_t at = 0;
+    auto take = [&](size_t n) {
+      Bytes v(km.begin() + at, km.begin() + at + n);
+      at += n;
+      return v;
+    };
+    sa.sk_d = take(32);
+    sa.sk_ai = take(a);
+    sa.sk_ar = take(a);
+    sa.sk_ei = take(e);
+    sa.sk_er = take(e);
+    sa.sk_pi = take(32);
+    sa.sk_pr = take(32);
+  }
+  Child* make_child(const Bytes& shared, const Bytes& ni, const Bytes& nr, uint32_t initiator_spi_target, uint32_t responder_spi_target, bool server_initiated) {
+    // KEYMAT = prf+(SK_d, [g^ir] | Ni | Nr): initiator-to-responder encryption, integrity, then the other way.
+    const size_t e = esp_enc_bytes(), a = esp_integ_bytes();
+    const Bytes km = prf_plus(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, ni, nr}), 2 * (e + a));
+    auto child = std::make_unique<Child>();
+    ServerEsp i_to_r, r_to_i;
+    for (ServerEsp* s : {&i_to_r, &r_to_i}) {
+      s->enc = cfg_.esp_enc;
+      s->integ = cfg_.esp_enc == 12 ? 12 : 0;
+    }
+    i_to_r.ekey.assign(km.begin(), km.begin() + e);
+    i_to_r.akey.assign(km.begin() + e, km.begin() + e + a);
+    r_to_i.ekey.assign(km.begin() + e + a, km.begin() + 2 * e + a);
+    r_to_i.akey.assign(km.begin() + 2 * e + a, km.end());
+    // i_to_r goes to the exchange's responder, which owns `responder_spi_target`.
+    i_to_r.spi = responder_spi_target;
+    r_to_i.spi = initiator_spi_target;
+    if (server_initiated) {
+      child->out = i_to_r;
+      child->in = r_to_i;
+    } else {
+      child->in = i_to_r;
+      child->out = r_to_i;
+    }
+    children_.push_back(std::move(child));
+    return children_.back().get();
+  }
+  void remove_child(Child* c) {
+    for (size_t i = 0; i < children_.size(); ++i)
+      if (children_[i].get() == c) {
+        if (current_ == c) current_ = nullptr;
+        children_.erase(children_.begin() + i);
+        return;
+      }
+  }
+
+  // ---- traffic selectors and configuration
+  static Bytes ts(const std::vector<std::pair<Bytes, Bytes>>& ranges) {
+    Bytes b{static_cast<uint8_t>(ranges.size()), 0, 0, 0};
+    for (const auto& r : ranges) {
+      const bool v6 = r.first.size() == 16;
+      b.push_back(v6 ? 8 : 7);
+      b.push_back(0);
+      w16(b, v6 ? 40 : 16);
+      w16(b, 0);
+      w16(b, 65535);
+      append(b, r.first);
+      append(b, r.second);
+    }
+    return b;
+  }
+  Bytes ts_server_side() const {
+    std::vector<std::pair<Bytes, Bytes>> r;
+    if (cfg_.split) {
+      r.push_back({Bytes{10, 99, 0, 0}, Bytes{10, 99, 0, 255}});
+      if (cfg_.give_ipv6) r.push_back({from_hex("fd990000000000000000000000000000"), from_hex("fd99000000000000ffffffffffffffff")});
+    } else {
+      r.push_back({Bytes{0, 0, 0, 0}, Bytes{255, 255, 255, 255}});
+      if (cfg_.give_ipv6) r.push_back({Bytes(16, 0), Bytes(16, 0xFF)});
+    }
+    return ts(r);
+  }
+  Bytes ts_client_side() const {
+    std::vector<std::pair<Bytes, Bytes>> r;
+    r.push_back({Bytes{10, 99, 0, 2}, Bytes{10, 99, 0, 2}});
+    if (cfg_.give_ipv6) r.push_back({from_hex("fd990000000000000000000000000002"), from_hex("fd990000000000000000000000000002")});
+    return ts(r);
+  }
+  Bytes cp_reply() const {
+    Bytes b{2, 0, 0, 0};
+    auto attr = [&](uint16_t type, const Bytes& v) {
+      w16(b, type);
+      w16(b, static_cast<uint32_t>(v.size()));
+      append(b, v);
+    };
+    attr(1, Bytes{10, 99, 0, 2});
+    attr(2, Bytes{255, 255, 255, 0});
+    attr(3, Bytes{10, 99, 0, 53});
+    if (cfg_.give_ipv6) {
+      Bytes a6 = from_hex("fd990000000000000000000000000002");
+      a6.push_back(64);
+      attr(8, a6);
+      attr(10, from_hex("fd990000000000000000000000000053"));
+    }
+    const char* domain = "corp.example.test";
+    attr(25, Bytes(domain, domain + std::strlen(domain)));
+    if (cfg_.split) attr(13, Bytes{10, 99, 0, 0, 255, 255, 255, 0});
+    return b;
+  }
+
+  // ---- AUTH
+  Bytes octets(bool client, const Bytes& id_body) const {
+    const Bytes mac = hmac(crypto::HashKind::Sha256, client ? sa_->sk_pi : sa_->sk_pr, id_body);
+    return cat({client ? msg1_ : msg2_, client ? nr_ : ni_, mac});
+  }
+  static Bytes shared_key_auth(const Bytes& key, const Bytes& octets) {
+    const char* pad = "Key Pad for IKEv2";
+    return hmac(crypto::HashKind::Sha256, hmac(crypto::HashKind::Sha256, key, Bytes(pad, pad + 17)), octets);
+  }
+  Bytes server_signature_auth() {
+    const Bytes o = octets(false, idr_body());
+    ByteBuffer sig(bed_.lan.alloc);
+    Bytes auth;
+    if (cfg_.rfc7427) {
+      assert(key_->sign(network::vpn::ipsec::SignatureScheme::RsaPkcs1Sha256, view(o), false, random_, &sig));
+      auth = {14, 0, 0, 0, 15};
+      append(auth, from_hex("300d06092a864886f70d01010b0500"));
+    } else {
+      assert(key_->sign(network::vpn::ipsec::SignatureScheme::RsaPkcs1Sha1, view(o), false, random_, &sig));
+      auth = {1, 0, 0, 0};
+    }
+    append(auth, sig.view());
+    return auth;
+  }
+  Bytes idr_body() const {
+    const char* name = "vpn.example.test";
+    Bytes b{2, 0, 0, 0};
+    b.insert(b.end(), name, name + std::strlen(name));
+    return b;
+  }
+  // The client's signature over its octets, from the certificate it sent.
+  bool verify_client_signature(const Bytes& cert_der, const Bytes& auth) {
+    crypto::Certificate leaf;
+    if (crypto::parse_certificate(view(cert_der), &leaf) != crypto::CertStatus::Ok) return false;
+    if (cfg_.client_ca_pem) {
+      network::vpn::ipsec::CertificateSet ca(bed_.lan.alloc);
+      if (!ca.add_pem(StringView(cfg_.client_ca_pem))) return false;
+      crypto::Certificate issuer;
+      if (crypto::parse_certificate(ca.at(0), &issuer) != crypto::CertStatus::Ok || !leaf.issuer.equals(issuer.subject)) return false;
+    }
+    if (auth.size() < 5) return false;
+    const Bytes o = octets(true, idi_);
+    const uint8_t method = auth[0];
+    Bytes data(auth.begin() + 4, auth.end());
+    crypto::HashKind hash = crypto::HashKind::Sha256;
+    bool ecdsa = false, der = false;
+    if (method == 14) {
+      const size_t n = data[0];
+      if (data.size() < 1 + n) return false;
+      const Bytes alg(data.begin() + 1, data.begin() + 1 + n);
+      data.erase(data.begin(), data.begin() + 1 + n);
+      if (alg == from_hex("300a06082a8648ce3d040302")) ecdsa = der = true;
+      else if (alg == from_hex("300a06082a8648ce3d040303")) ecdsa = der = true, hash = crypto::HashKind::Sha384;
+      else if (alg == from_hex("300d06092a864886f70d01010b0500")) hash = crypto::HashKind::Sha256;
+      else if (alg == from_hex("300d06092a864886f70d01010c0500")) hash = crypto::HashKind::Sha384;
+      else if (alg == from_hex("300d06092a864886f70d01010d0500")) hash = crypto::HashKind::Sha512;
+      else return false;
+    } else if (method == 9) {
+      ecdsa = true;
+    } else if (method == 1) {
+      hash = crypto::HashKind::Sha1;
+    } else {
+      return false;
+    }
+    const Bytes d = digest(hash, o);
+    if (!ecdsa)
+      return crypto::rsa_verify(crypto::RsaPadding::Pkcs1V15, hash, leaf.rsa_modulus, leaf.rsa_exponent, d.data(), view(data));
+    Bytes r, s;
+    if (der) {
+      // SEQUENCE { INTEGER r, INTEGER s }
+      if (data.size() < 8 || data[0] != 0x30) return false;
+      size_t at = 2;
+      auto integer = [&](Bytes* out) {
+        if (at + 2 > data.size() || data[at] != 2) return false;
+        const size_t n = data[at + 1];
+        if (at + 2 + n > data.size()) return false;
+        out->assign(data.begin() + at + 2, data.begin() + at + 2 + n);
+        while (out->size() > 1 && (*out)[0] == 0) out->erase(out->begin());
+        at += 2 + n;
+        return true;
+      };
+      if (!integer(&r) || !integer(&s)) return false;
+    } else {
+      r.assign(data.begin(), data.begin() + data.size() / 2);
+      s.assign(data.begin() + data.size() / 2, data.end());
+    }
+    return crypto::ecdsa_verify(crypto::EcCurve::P256, leaf.ec_point, d.data(), static_cast<uint32_t>(d.size()), view(r), view(s));
+  }
+
+  // ---- IKE_SA_INIT
+  void sa_init(const Bytes& m) {
+    std::vector<std::pair<uint8_t, Bytes>> p;
+    if (!parse_payloads(m[16], m.data() + 28, m.size() - 28, &p)) return;
+    const uint64_t spi_i = r64(m.data());
+    if (sa_ && sa_->spi_i == spi_i && !msg1_.empty() && m == msg1_) {   // (a retransmission)
+      sockets_.send_ike(msg2_, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
+      return;
+    }
+    Bytes cookie_value = hmac(crypto::HashKind::Sha256, cookie_secret_, Bytes(m.begin(), m.begin() + 8));
+    cookie_value.resize(16);
+    bool cookie_ok = false;
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16390) cookie_ok = Bytes(i.second.begin() + 4, i.second.end()) == cookie_value;
+    if (cfg_.require_cookie && !cookie_ok) {
+      ++cookies;
+      notify_only(m, 16390, cookie_value, 0);
+      return;
+    }
+    const Bytes* sa = find(p, 33);
+    const Bytes* ke = find(p, 34);
+    const Bytes* ni = find(p, 40);
+    if (!sa || !ke || !ni || ke->size() < 4) return;
+    bool group_offered = false;
+    const std::vector<Offer> offers = parse_sa(*sa);
+    const Offer* chosen = choose_ike(offers, &group_offered);
+    if (!chosen) {
+      notify_only(m, 14, Bytes(), 0);
+      return;
+    }
+    if (r16(ke->data()) != cfg_.group) {
+      ++invalid_ke;
+      Bytes g;
+      w16(g, cfg_.group);
+      notify_only(m, 17, g, 0);
+      return;
+    }
+    ServerDh dh;
+    assert(dh.generate(cfg_.group, random_));
+    const Bytes shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
+    if (shared.empty()) return;
+    sa_ = std::make_unique<Sa>();
+    old_sa_.reset();
+    children_.clear();
+    current_ = nullptr;
+    up = false;
+    eap_done_ = false;
+    sa_->spi_i = spi_i;
+    sa_->spi_r = (uint64_t{random32()} << 32) | random32();
+    sa_->expect = 1;
+    ni_ = *ni;
+    nr_.assign(32, 0);
+    random_.fill(ByteView(nr_.data(), nr_.size()));
+    derive_ike(*sa_, hmac(crypto::HashKind::Sha256, cat({ni_, nr_}), shared), ni_, nr_);
+    // NAT detection.
+    auto nat_hash = [&](uint64_t spi_r, const IpAddress& a, uint16_t port) {
+      Bytes in;
+      w64(in, spi_i);
+      w64(in, spi_r);
+      if (a.v6) in.insert(in.end(), a.ipv6.bytes, a.ipv6.bytes + 16);
+      else in.insert(in.end(), a.ipv4.octets, a.ipv4.octets + 4);
+      w16(in, port);
+      return digest(crypto::HashKind::Sha1, in);
+    };
+    const uint16_t from_port = on_natt_ ? client_natt_port_ : client_ike_port_;
+    client_nat = false;
+    client_fragmentation_ = client_hashes_ = false;
+    for (const auto& i : p) {
+      if (i.first != 41 || i.second.size() < 4) continue;
+      const uint16_t type = static_cast<uint16_t>(r16(&i.second[2]));
+      const Bytes data(i.second.begin() + 4, i.second.end());
+      if (type == 16388) client_nat = data != nat_hash(0, client_, from_port);
+      if (type == 16430) client_fragmentation_ = cfg_.fragmentation;
+      if (type == 16431) client_hashes_ = true;
+    }
+    encapsulate_ = client_nat;
+    const IpAddress self = v6_ ? IpAddress(bed_.lan.b.configuration6().link_local) : IpAddress(bed_.lan.b.configuration().address);
+    Chain c;
+    Bytes spi_none;
+    c.add(33, sa_chosen(chosen->number, 1, spi_none, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group));
+    Bytes kep;
+    w16(kep, cfg_.group);
+    w16(kep, 0);
+    append(kep, dh.pub);
+    c.add(34, kep);
+    c.add(40, nr_);
+    Bytes n;
+    n = {0, 0, 0x40, 0x04};
+    append(n, nat_hash(sa_->spi_r, self, on_natt_ ? 4500 : 500));
+    c.add(41, n);
+    n = {0, 0, 0x40, 0x05};
+    append(n, nat_hash(sa_->spi_r, client_, from_port));
+    c.add(41, n);
+    if (cfg_.fragmentation) c.add(41, Bytes{0, 0, 0x40, 0x2e});
+    if (cfg_.rfc7427) c.add(41, Bytes{0, 0, 0x40, 0x2f, 0, 2, 0, 3, 0, 4});
+    const Bytes body = c.bytes();
+    msg1_ = m;
+    msg2_ = header(spi_i, sa_->spi_r, c.first(), 34, 0x20, 0, static_cast<uint32_t>(28 + body.size()));
+    append(msg2_, body);
+    sockets_.send_ike(msg2_, client_, from_port, on_natt_);
+  }
+
+  // ---- IKE_AUTH
+  void ike_auth(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    const uint32_t mid = r32(m.data() + 20);
+    if (const Bytes* eap = find(p, 48)) {
+      handle_eap(mid, *eap);
+      return;
+    }
+    const Bytes* auth = find(p, 39);
+    if (cfg_.auth == Ikev2ServerConfig::Auth::Eap && eap_done_) {
+      // The final AUTH, made with the MSK.
+      if (!auth || *auth != cat({Bytes{2, 0, 0, 0}, shared_key_auth(msk_, octets(true, idi_))})) {
+        ++auth_failures;
+        Chain c;
+        c.add(41, Bytes{0, 0, 0, 24});
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+      Chain c;
+      c.add(39, cat({Bytes{2, 0, 0, 0}, shared_key_auth(msk_, octets(false, idr_body()))}));
+      finish_child(c);
+      respond(*sa_, 35, mid, c, true);
+      return;
+    }
+    const Bytes* idi = find(p, 35);
+    if (!idi) return;
+    idi_ = *idi;
+    client_identity.assign(idi_.begin() + 4, idi_.end());
+    cp_requested_ = find(p, 47) != nullptr;
+    if (const Bytes* sa = find(p, 33)) sa_req_ = *sa;
+    if (const Bytes* t = find(p, 44)) tsi_req_ = *t;
+    if (const Bytes* t = find(p, 45)) tsr_req_ = *t;
+    if (cfg_.auth == Ikev2ServerConfig::Auth::Eap) {
+      if (auth) {
+        ++auth_failures;
+        Chain c;
+        c.add(41, Bytes{0, 0, 0, 24});
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+      Chain c;
+      c.add(36, idr_body());
+      c.add(37, cat({Bytes{4}, bytes(certs_->at(0))}));
+      c.add(39, server_signature_auth());
+      eap_id_ = 1;
+      c.add(48, Bytes{1, eap_id_, 0, 5, 1});
+      respond(*sa_, 35, mid, c, true);
+      return;
+    }
+    bool ok = false;
+    if (cfg_.auth == Ikev2ServerConfig::Auth::Psk) {
+      ok = auth && *auth == cat({Bytes{2, 0, 0, 0}, shared_key_auth(Bytes(cfg_.psk.begin(), cfg_.psk.end()), octets(true, idi_))});
+    } else {
+      const Bytes* cert = find(p, 37);
+      ok = auth && cert && cert->size() > 1 && verify_client_signature(Bytes(cert->begin() + 1, cert->end()), *auth);
+      client_signed = ok;
+    }
+    if (!ok) {
+      ++auth_failures;
+      Chain c;
+      c.add(41, Bytes{0, 0, 0, 24});
+      respond(*sa_, 35, mid, c);
+      return;
+    }
+    Chain c;
+    c.add(36, idr_body());
+    if (cfg_.auth == Ikev2ServerConfig::Auth::Psk) {
+      c.add(39, cat({Bytes{2, 0, 0, 0}, shared_key_auth(Bytes(cfg_.psk.begin(), cfg_.psk.end()), octets(false, idr_body()))}));
+    } else {
+      c.add(37, cat({Bytes{4}, bytes(certs_->at(0))}));
+      c.add(39, server_signature_auth());
+    }
+    finish_child(c);
+    respond(*sa_, 35, mid, c, true);
+  }
+  void finish_child(Chain& c) {
+    if (cfg_.auth_lifetime) {
+      Bytes n{0, 0, 0x40, 0x13};   // AUTH_LIFETIME (16403)
+      w32(n, cfg_.auth_lifetime);
+      c.add(41, n);
+    }
+    if (cp_requested_) c.add(47, cp_reply());
+    const std::vector<Offer> offers = parse_sa(sa_req_);
+    const Offer* chosen = choose_esp(offers);
+    if (!chosen) {
+      c.add(41, Bytes{0, 0, 0, 14});
+      return;
+    }
+    const uint32_t ours = random32();
+    Bytes spi;
+    w32(spi, ours);
+    c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, 0));
+    c.add(44, ts_client_side());
+    c.add(45, ts_server_side());
+    current_ = make_child(Bytes(), ni_, nr_, r32(chosen->spi.data()), ours, false);
+    up = true;
+  }
+  void handle_eap(uint32_t mid, const Bytes& eap) {
+    ++eap_rounds;
+    Chain c;
+    if (eap.size() < 5 || eap[0] != 2) return;
+    const uint8_t type = eap[4];
+    if (type == 1) {
+      const std::string id(eap.begin() + 5, eap.end());
+      if (id != cfg_.user) {
+        c.add(48, Bytes{4, eap[1], 0, 4});
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+      random_.fill(ByteView(auth_challenge_));
+      const char* name = "srv";
+      Bytes e{1, ++eap_id_, 0, 0, 26, 1, 2, 0, 0, 16};
+      e.insert(e.end(), auth_challenge_, auth_challenge_ + 16);
+      e.insert(e.end(), name, name + 3);
+      e[3] = static_cast<uint8_t>(e.size());
+      e[8] = static_cast<uint8_t>(e.size() - 5);
+      c.add(48, e);
+    } else if (type == 26 && eap.size() >= 6 && eap[5] == 2) {
+      // Response: opcode, id, length, value size (49), peer challenge, reserved, NT response, flags, name.
+      if (eap.size() < 5 + 4 + 1 + 49) return;
+      std::memcpy(peer_challenge_, eap.data() + 10, 16);
+      std::memcpy(nt_response_, eap.data() + 10 + 24, 24);
+      const std::string name(eap.begin() + 10 + 49, eap.end());
+      uint8_t expected[24];
+      const bool ok = name == cfg_.user && network::vpn::mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, StringView(cfg_.user.c_str()),
+                                                                                        StringView(cfg_.password.c_str()), expected) &&
+                      std::memcmp(expected, nt_response_, 24) == 0;
+      if (!ok) {
+        ++auth_failures;
+        const char* text = "E=691 R=0 C=00000000000000000000000000000000 V=3 M=Authentication failure";
+        Bytes e{1, ++eap_id_, 0, 0, 26, 4, 2, 0, 0};
+        e.insert(e.end(), text, text + std::strlen(text));
+        e[3] = static_cast<uint8_t>(e.size());
+        e[8] = static_cast<uint8_t>(e.size() - 5);
+        c.add(48, e);
+      } else {
+        char response[network::vpn::mschapv2::kAuthenticatorResponseChars];
+        assert(network::vpn::mschapv2::generate_authenticator_response(StringView(cfg_.password.c_str()), nt_response_, peer_challenge_, auth_challenge_,
+                                                                        StringView(cfg_.user.c_str()), response));
+        Bytes e{1, ++eap_id_, 0, 0, 26, 3, 2, 0, 0};
+        e.insert(e.end(), response, response + sizeof response);
+        const char* message = " M=Welcome";
+        e.insert(e.end(), message, message + std::strlen(message));
+        e[3] = static_cast<uint8_t>(e.size());
+        e[8] = static_cast<uint8_t>(e.size() - 5);
+        c.add(48, e);
+      }
+    } else if (type == 26 && eap.size() >= 6 && eap[5] == 3) {
+      uint8_t msk[64];
+      assert(network::vpn::mschapv2::eap_msk(StringView(cfg_.password.c_str()), nt_response_, msk));
+      msk_.assign(msk, msk + 64);
+      eap_done_ = true;
+      c.add(48, Bytes{3, eap_id_, 0, 4});
+    } else if (type == 26 && eap.size() >= 6 && eap[5] == 4) {
+      c.add(48, Bytes{4, eap_id_, 0, 4});
+    } else {
+      return;
+    }
+    respond(*sa_, 35, mid, c);
+  }
+
+  // ---- CREATE_CHILD_SA and INFORMATIONAL from the client
+  void create_child(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    const uint32_t mid = r32(m.data() + 20);
+    const Bytes* sa = find(p, 33);
+    const Bytes* ni = find(p, 40);
+    const Bytes* ke = find(p, 34);
+    if (!sa || !ni) return;
+    const std::vector<Offer> offers = parse_sa(*sa);
+    Bytes nr(32);
+    random_.fill(ByteView(nr.data(), nr.size()));
+    if (!offers.empty() && offers[0].protocol == 1) {
+      bool g = false;
+      const Offer* chosen = choose_ike(offers, &g);
+      if (!chosen || !ke || r16(ke->data()) != cfg_.group) {
+        Chain c;
+        Bytes n{0, 0, 0, 17};
+        w16(n, cfg_.group);
+        c.add(41, chosen ? n : Bytes{0, 0, 0, 14});
+        respond(*sa_, 36, mid, c);
+        return;
+      }
+      ServerDh dh;
+      assert(dh.generate(cfg_.group, random_));
+      const Bytes shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
+      auto fresh = std::make_unique<Sa>();
+      fresh->spi_i = r64(chosen->spi.data());
+      fresh->spi_r = (uint64_t{random32()} << 32) | random32();
+      Bytes spi;
+      w64(spi, fresh->spi_r);
+      derive_ike(*fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, *ni, nr})), *ni, nr);
+      Chain c;
+      c.add(33, sa_chosen(chosen->number, 1, spi, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group));
+      c.add(40, nr);
+      Bytes kep;
+      w16(kep, cfg_.group);
+      w16(kep, 0);
+      append(kep, dh.pub);
+      c.add(34, kep);
+      respond(*sa_, 36, mid, c);
+      old_sa_ = std::move(sa_);
+      sa_ = std::move(fresh);
+      ++ike_rekeys;
+      return;
+    }
+    const Offer* chosen = choose_esp(offers);
+    const Bytes* tsi = find(p, 44);
+    const Bytes* tsr = find(p, 45);
+    if (!chosen || !tsi || !tsr) {
+      Chain c;
+      c.add(41, Bytes{0, 0, 0, 14});
+      respond(*sa_, 36, mid, c);
+      return;
+    }
+    Bytes shared;
+    ServerDh dh;
+    uint16_t group = 0;
+    if (ke) {
+      group = static_cast<uint16_t>(r16(ke->data()));
+      assert(dh.generate(group, random_));
+      shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
+    }
+    const uint32_t ours = random32();
+    Bytes spi;
+    w32(spi, ours);
+    Chain c;
+    c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, group));
+    c.add(40, nr);
+    if (ke) {
+      Bytes kep;
+      w16(kep, group);
+      w16(kep, 0);
+      append(kep, dh.pub);
+      c.add(34, kep);
+    }
+    c.add(44, *tsi);
+    c.add(45, *tsr);
+    respond(*sa_, 36, mid, c);
+    current_ = make_child(shared, *ni, nr, r32(chosen->spi.data()), ours, false);
+    ++child_rekeys;
+  }
+  void informational(Sa& sa, const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    const uint32_t mid = r32(m.data() + 20);
+    Chain c;
+    bool delete_ike = false;
+    Bytes ours;
+    for (const auto& i : p) {
+      if (i.first != 42 || i.second.size() < 4) continue;
+      ++deletes;
+      if (i.second[0] == 1) delete_ike = true;
+      if (i.second[0] == 3) {
+        for (size_t at = 4; at + 4 <= i.second.size(); at += 4) {
+          const uint32_t spi = r32(&i.second[at]);
+          for (auto& ch : children_)
+            if (ch->out.spi == spi) {
+              w32(ours, ch->in.spi);
+              remove_child(ch.get());
+              break;
+            }
+        }
+      }
+    }
+    if (!ours.empty()) {
+      Bytes d{3, 4};
+      w16(d, static_cast<uint32_t>(ours.size() / 4));
+      append(d, ours);
+      c.add(42, d);
+    }
+    if (p.empty()) ++dpd_answered;
+    respond(sa, 37, mid, c);
+    if (delete_ike) {
+      if (&sa == old_sa_.get()) old_sa_.reset();
+      else {
+        sa.deleted = true;
+        ike_deleted = true;
+        up = false;
+      }
+    }
+    if (!current_ && !children_.empty()) current_ = children_.back().get();
+  }
+  // Answers to this end's own requests.
+  void response(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    if (!pending_.active || r32(m.data() + 20) != pending_.mid) return;
+    pending_.active = false;
+    if (pending_.exchange == 36 && rekey_) {
+      const Bytes* sa = find(p, 33);
+      const Bytes* nr = find(p, 40);
+      if (!sa || !nr) return;
+      const std::vector<Offer> offers = parse_sa(*sa);
+      if (offers.size() != 1 || offers[0].spi.size() != 4) return;
+      // This end initiated: Ni is its nonce, and the first keys are this end's outbound ones (to the client's new SPI).
+      Child* fresh = make_child(Bytes(), rekey_->ni, *nr, rekey_->spi, r32(offers[0].spi.data()), true);
+      Child* old = rekey_->old;
+      current_ = fresh;
+      rekey_.reset();
+      ++child_rekeys;
+      Chain c;
+      Bytes d{3, 4, 0, 1};
+      w32(d, old->in.spi);
+      c.add(42, d);
+      remove_child(old);
+      send_request(37, c);
+    }
+  }
+
+  void handle_ike(const Bytes& m, bool on_natt) {
+    on_natt_ = on_natt;
+    if (m.size() < 28 || r32(m.data() + 24) != m.size()) return;
+    const uint8_t exchange = m[18], flags = m[19];
+    const uint32_t mid = r32(m.data() + 20);
+    if (getenv("VPN_TEST_VERBOSE")) std::fprintf(stderr, "  [ikev2 server] exchange %u flags %02x mid %u, %zu bytes\n", exchange, flags, mid, m.size());
+    if (exchange == 34) {
+      if (!(flags & 0x20)) sa_init(m);
+      return;
+    }
+    Sa* sa = nullptr;
+    if (sa_ && r64(m.data()) == sa_->spi_i && r64(m.data() + 8) == sa_->spi_r) sa = sa_.get();
+    else if (old_sa_ && r64(m.data()) == old_sa_->spi_i && r64(m.data() + 8) == old_sa_->spi_r) sa = old_sa_.get();
+    if (!sa || sa->deleted) return;
+    const bool is_response = flags & 0x20;
+    if (!is_response) {
+      if (mid == sa->last_answered && !sa->last_response.empty()) {
+        Bytes plain;
+        uint16_t number = 0, total = 0;
+        if (open(*sa, m, &plain, &number, &total) && (total == 0 || number == total)) {
+          ++retransmits_answered;
+          send_datagrams(sa->last_response, on_natt_);
+        }
+        return;
+      }
+      if (mid != sa->expect) return;
+    }
+    Bytes plain;
+    uint16_t number = 0, total = 0;
+    if (!open(*sa, m, &plain, &number, &total)) return;
+    uint8_t first = m[28];
+    if (m[16] == 53) {
+      ++fragments_in;
+      if (frag_mid_ != mid) {
+        frag_pieces_.assign(total, Bytes());
+        frag_mid_ = mid;
+      }
+      if (number == 0 || number > frag_pieces_.size()) return;
+      frag_pieces_[number - 1] = plain;
+      if (number == 1) frag_first_ = first;
+      for (const Bytes& piece : frag_pieces_)
+        if (piece.empty()) return;
+      plain.clear();
+      for (const Bytes& piece : frag_pieces_) append(plain, piece);
+      first = frag_first_;
+      frag_mid_ = UINT32_MAX;
+    }
+    std::vector<std::pair<uint8_t, Bytes>> p;
+    if (!parse_payloads(first, plain.data(), plain.size(), &p)) return;
+    if (is_response) {
+      response(m, p);
+      return;
+    }
+    sa->expect = mid + 1;
+    if (exchange == 35 && sa == sa_.get()) ike_auth(m, p);
+    else if (exchange == 36 && sa == sa_.get()) create_child(m, p);
+    else if (exchange == 37) informational(*sa, m, p);
+  }
+  void handle_esp(const Bytes& packet) {
+    if (packet.size() < 8) return;
+    const uint32_t spi = r32(packet.data());
+    for (auto& c : children_) {
+      if (c->in.spi != spi) continue;
+      Bytes payload;
+      uint8_t next = 0;
+      if (!c->in.open(packet, &payload, &next)) return;
+      ++esp_in;
+      if (next == 4 || next == 41) bed_.tunnel_b.deliver(view(payload));
+      return;
+    }
+  }
+};
+
+}  // namespace ipsectest

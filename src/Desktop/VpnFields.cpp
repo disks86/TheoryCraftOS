@@ -17,6 +17,7 @@
  */
 // The fields of the VPN connection properties (VpnProfileDialog): which settings each page shows, and for which types of connection.
 #include "Desktop/VpnProfileDialog.hpp"
+#include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Network/Vpn/Ppp/PppSettings.hpp"
@@ -101,7 +102,6 @@ constexpr VpnField kPppFields[] = {
     {pk::kAuth, "Sign-in methods (pap, chap, mschapv2, eap):", VpnFieldKind::Text, kPpp, "", "", 64},
     {pk::kMppe, "Encryption (MPPE):", VpnFieldKind::Choice, kSstp | kL2tp, "allow", "allow=Use it if the server offers it|require=Required|refuse=Never"},
     {pk::kMppeBits, "MPPE key lengths (40, 56, 128):", VpnFieldKind::Text, kSstp | kL2tp, "", "", 16},
-    {pk::kMppeStateful, "Stateful MPPE", VpnFieldKind::Check, kPpp, "0"},
     {pk::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kPpp, "1"},
     {pk::kHeaderCompression, "Compress PPP headers", VpnFieldKind::Check, kPpp, "1"},
     {pk::kMru, "Largest packet received (MRU):", VpnFieldKind::Number, kPpp, "1500", "", 4},
@@ -111,7 +111,23 @@ constexpr VpnField kPppFields[] = {
     {lk::kTunnelAuth, "Authenticate the L2TP tunnel (needs its secret)", VpnFieldKind::Check, kL2tp, "0"},
     {network::vpn::l2tp::secrets::kTunnelSecret, "L2TP tunnel secret:", VpnFieldKind::Secret, kL2tp, "", "", 256},
     {lk::kHide, "Hide L2TP attributes (needs the secret)", VpnFieldKind::Check, kL2tp, "0"},
-    {lk::kHello, "L2TP keepalive (seconds):", VpnFieldKind::Number, kL2tp, "60", "", 4},
+    {keys::kAuth, "IPsec sign-in:", VpnFieldKind::Choice, kL2tp, "", "=Automatic|psk=Pre-shared key|certificate=Certificate"},
+};
+
+namespace ik = network::vpn::ipsec::keys;
+constexpr VpnField kIkev2Fields[] = {
+    {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "", "=Automatic|eap-mschapv2=User name and password (EAP)|psk=Pre-shared key|certificate=Certificate"},
+    {ik::kLocalId, "Your identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
+    {ik::kEapIdentity, "EAP identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
+    {ik::kIke, "IKE proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
+    {ik::kEsp, "ESP proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
+    {ik::kForceEncap, "Always send over UDP (NAT traversal)", VpnFieldKind::Check, kIkev2, "0"},
+    {ik::kRequestIpv6, "Ask for an IPv6 address", VpnFieldKind::Check, kIkev2, "1"},
+    {ik::kFragmentation, "Split large IKE messages", VpnFieldKind::Check, kIkev2, "1"},
+    {ik::kRsaPss, "Sign with RSA-PSS", VpnFieldKind::Check, kIkev2, "0"},
+    {ik::kDpdDelay, "Check the server every (seconds, 0 for never):", VpnFieldKind::Number, kIkev2, "30", "", 5},
+    {ik::kIkeRekeyTime, "Renew the IKE keys every (seconds):", VpnFieldKind::Number, kIkev2, "14400", "", 6},
+    {ik::kEspRekeyTime, "Renew the traffic keys every (seconds):", VpnFieldKind::Number, kIkev2, "3600", "", 6},
 };
 
 // PROTOCOL_TABLES
@@ -129,6 +145,7 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
     case VpnProtocol::Pptp:
     case VpnProtocol::Sstp:
     case VpnProtocol::L2tpIpsec: return {kPppFields, sizeof(kPppFields) / sizeof(kPppFields[0])};
+    case VpnProtocol::Ikev2: return {kIkev2Fields, sizeof(kIkev2Fields) / sizeof(kIkev2Fields[0])};
 // PROTOCOL_CASES
     default: break;
   }
