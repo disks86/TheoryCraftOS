@@ -41,9 +41,53 @@ class IStackProvider {
     return false;
   }
 
+  // --- Routing. These defaults choose among the interfaces as a host without a VPN does (physical_route()); NetworkStackSet adds the VPN's
+  // rules (see TunnelRouting). Every caller that opens a connection or sends to an address asks route() for the stack to do it on.
+  // The stack traffic to `destination` leaves by; null when none can carry it (or the VPN's kill switch forbids it). An unspecified
+  // destination (a socket that has not said where yet) gets default_stack() if it has an address of a family in `families`.
+  virtual INetworkStack* route(const IpAddress& destination, IpFamilies families = IpFamilies::Both) const;
+  // The stack for traffic that names no destination yet, and whose DNS resolver to use for names: the first interface that reaches beyond
+  // itself (an IPv4 address, or a global IPv6 one with a router); null if none does.
+  virtual INetworkStack* default_stack() const;
+  // The stack whose DNS servers should answer for `name` (null: none). By default, default_stack().
+  virtual INetworkStack* dns_stack(StringView name) const {
+    (void)name;
+    return default_stack();
+  }
+
  protected:
   IStackProvider() = default;
   ~IStackProvider() = default;
+};
+
+// The rule every host follows without a VPN: an interface on whose network (IPv4 subnet, IPv6 on-link prefix or link-local scope) the
+// destination is wins; else the first interface with an address of the destination's family (whose gateway forwards it). `skip` (may be
+// null) leaves out the stacks it says yes to (the VPN's own, when the tunnel's transport is chosen). Null if no interface fits.
+INetworkStack* physical_route(const IStackProvider& stacks, const IpAddress& destination, IpFamilies families, bool (*skip)(const IStackProvider&, uint32_t) = nullptr);
+INetworkStack* physical_default(const IStackProvider& stacks, bool (*skip)(const IStackProvider&, uint32_t) = nullptr);
+
+// How a VPN steers traffic while it is up (NetworkStackSet::set_tunnel_routing). Fixed arrays: it is copied whole under a lock and read
+// by every connection that opens.
+struct TunnelRouting {
+  static constexpr uint32_t kMaxRoutes = 128, kMaxDomains = 16, kMaxDomainBytes = 128;
+  int32_t stack = -1;            // the VPN's stack (its index in the set); -1: no tunnel is up
+  bool all_traffic = false;      // a full tunnel: everything but `excluded` (and the local network, with allow_lan) goes through it
+  bool allow_lan = true;         // with all_traffic: destinations on a physical interface's own network stay there
+  bool block_outside = false;    // the kill switch: nothing leaves by a physical interface but the excluded ranges (and the LAN, with
+                                 // allow_lan). Kept while the tunnel is down (stack -1) so that nothing leaks before it is back.
+  IpPrefix included[kMaxRoutes];   // without all_traffic: what goes through the tunnel
+  uint32_t included_count = 0;
+  IpPrefix excluded[kMaxRoutes];   // never through the tunnel (the VPN server itself is always here)
+  uint32_t excluded_count = 0;
+  // Names under these domains are resolved by the tunnel's DNS servers (with all_traffic, every name is).
+  char domains[kMaxDomains][kMaxDomainBytes] = {};
+  uint32_t domain_count = 0;
+  bool active() const { return stack >= 0 || block_outside; }
+  bool add_included(const IpPrefix& prefix);
+  bool add_excluded(const IpPrefix& prefix);
+  bool add_domain(StringView domain);
+  // Whether `name` is one of the domains or under one ("corp.example" covers "a.corp.example").
+  bool covers_name(StringView name) const;
 };
 
 // One network stack per network interface, run together. Each interface gets its
@@ -64,15 +108,23 @@ class IStackProvider {
 // serviced concurrently, on different cores, and a busy one does not delay another.
 class NetworkStackSet final : public IStackProvider {
  public:
+  static constexpr uint32_t kMaxStacks = 32;
   NetworkStackSet(hardware::IClock& clock, allocators::IAllocator& allocator)
-      : clock_(clock), allocator_(allocator), stacks_(allocator), workers_(allocator) {}
+      : clock_(clock), allocator_(allocator), owned_(allocator), workers_(allocator) {}
 
-  // Builds a stack for `nic` (which must outlive the set). False if memory ran out.
-  bool add(hardware::INetworkInterface& nic);
+  // What kind of interface a stack runs on: a real one, or a VPN tunnel's (TunnelInterface), which only carries what the routing sends it.
+  enum class StackKind : uint8_t { Physical, Tunnel };
+  // Builds a stack for `nic` (which must outlive the set). May be called while the service runs (a VPN adds its tunnel's stack when it first
+  // connects): the new stack gets its threads at once. Stacks are never taken away before clear(), so a stack pointer stays good. False if
+  // memory ran out or kMaxStacks are there.
+  bool add(hardware::INetworkInterface& nic, StackKind kind = StackKind::Physical);
 
-  uint32_t count() const override { return static_cast<uint32_t>(stacks_.count()); }
+  uint32_t count() const override { return __atomic_load_n(&count_, __ATOMIC_ACQUIRE); }
   // The stack of interface `index` (in the order added), or null.
-  NetworkStack* at(uint32_t index) const override { return index < stacks_.count() ? stacks_[index].get() : nullptr; }
+  NetworkStack* at(uint32_t index) const override { return index < count() ? __atomic_load_n(&slots_[index], __ATOMIC_ACQUIRE) : nullptr; }
+  StackKind kind(uint32_t index) const { return index < count() ? kinds_[index] : StackKind::Physical; }
+  // The index of `stack` in the set, -1 if it is not one of them.
+  int32_t index_of(const INetworkStack* stack) const;
 
   ~NetworkStackSet() { clear(); }
   NetworkStackSet(const NetworkStackSet&) = delete;
@@ -82,7 +134,6 @@ class NetworkStackSet final : public IStackProvider {
   // where it has them (and every 5 ms for timers), else about every 500 microseconds;
   // at once by the stack itself when it has work (a packet over the loopback, frames
   // waiting for room in the interface); immediately again while frames keep coming.
-  // Call after the last add().
   bool start_service();
   void stop_service();
   bool service_running() const { return service_; }
@@ -90,19 +141,30 @@ class NetworkStackSet final : public IStackProvider {
   // True when every interface wakes the service thread by interrupt.
   bool interrupt_driven() const;
   void poll();
-  // Starts DHCP on every interface.
+  // Starts DHCP on every physical interface.
   void start_dhcp();
   // Polls every stack until all have an address or `timeout_ms` passes; returns
   // how many interfaces have one. A silent network does not hold up the others.
   uint32_t wait_for_addresses(uint32_t timeout_ms);
 
-  // Looks `name` up on every interface that has an address and a DNS server, all
-  // at the same time, and returns the first answer found. *interface_index tells
-  // which interface's network gave it. False if none resolved it in time.
-  bool resolve(StringView name, uint32_t timeout_ms, Ipv4Address* address, uint32_t* interface_index = nullptr);
+  // Looks `name` up on every interface that has an address and a DNS server, all at the same time, and returns the first answer found.
+  // *interface_index tells which interface's network gave it. False if none resolved it in time. While a VPN is up, the routing decides
+  // which interfaces are asked (see TunnelRouting: a full tunnel's DNS servers answer every name, a split tunnel's those under its domains),
+  // so that names do not leak to the local network's servers; `physical_only` asks only the real interfaces (the VPN finding its server).
+  bool resolve(StringView name, uint32_t timeout_ms, Ipv4Address* address, uint32_t* interface_index = nullptr, bool physical_only = false);
 
   uint64_t progress() const override { return __atomic_load_n(&progress_, __ATOMIC_ACQUIRE); }
   bool wait_for_progress(uint64_t seen, uint64_t timeout_us) override;
+
+  // --- Routing (see IStackProvider).
+  INetworkStack* route(const IpAddress& destination, IpFamilies families = IpFamilies::Both) const override;
+  INetworkStack* default_stack() const override;
+  INetworkStack* dns_stack(StringView name) const override;
+  // The physical interface that reaches `destination` (or, for an unspecified one, the default), whatever the VPN says: how a tunnel reaches its server.
+  INetworkStack* route_physical(const IpAddress& destination) const;
+  // The VPN's rules: set when a tunnel comes up, cleared (TunnelRouting{}) when it goes down. A kill switch keeps block_outside with stack -1.
+  void set_tunnel_routing(const TunnelRouting& routing);
+  TunnelRouting tunnel_routing() const;
 
  private:
   // One receive queue's service thread (queue 0's also runs the stack's control poll), and what wakes it. An interface's interrupt wakes all of
@@ -122,11 +184,23 @@ class NetworkStackSet final : public IStackProvider {
   static void on_activity(void* worker);  // from the interface's interrupt handler, and the stack's wake hook
   static void on_progress(void* worker);
   static constexpr uint64_t kPolledIdleUs = 500, kInterruptIdleUs = 5000;
+  static bool is_tunnel(const IStackProvider& stacks, uint32_t index);
+  INetworkStack* tunnel_stack(const TunnelRouting& routing) const;
+  // Whether `destination` is on the network of a physical interface (its subnet, its on-link prefix, link-local).
+  bool on_local_network(const IpAddress& destination) const;
 
-  List<UniquePointer<NetworkStack>> stacks_;
+  // The stacks: published in slots_ (read without a lock by everyone) and owned by owned_; both only grow, under add_mutex_.
+  NetworkStack* slots_[kMaxStacks] = {};
+  StackKind kinds_[kMaxStacks] = {};
+  uint32_t count_ = 0;
+  kernel::Mutex add_mutex_;   // add(), start_service(), stop_service(), clear(): changes to the lists below
+  List<UniquePointer<NetworkStack>> owned_;
   List<UniquePointer<Worker>> workers_;   // (one per receive queue of each stack)
   bool service_ = false;
   volatile bool stop_ = false;           // (read by every worker on every pass)
+  mutable kernel::Mutex routing_mutex_;
+  TunnelRouting routing_;
+  bool routing_active_ = false;          // (routing_.active(), read without the lock on the paths that have no VPN)
   // Bumped by every worker on every poll that did something: on a line apart from stop_ and the lists above, which they only read.
   alignas(kCacheLineSeparation) uint64_t progress_ = 0;
   kernel::Mutex progress_mutex_;          // (with progress_cv_: wait_for_progress)

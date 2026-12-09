@@ -125,6 +125,35 @@ void NetworkStack::stop_ipv6() {
   pending6_.clear();
 }
 
+void NetworkStack::configure6(const Ipv6Address& address, uint8_t prefix_length, const Ipv6Address& router, const Ipv6Address& dns) {
+  kernel::ScopedRecursiveMutex ip(ip_lock_);
+  stop_ipv6();
+  if (address.is_unspecified() || prefix_length > 128) return;
+  ipv6_started_ = true;
+  nic_.accept_all_multicast(true);
+  uint8_t mac[6];
+  for (int i = 0; i < 6; ++i) mac[i] = nic_.mac_address().bytes[i];
+  tentative_link_local_ = Ipv6Address::from_prefix_and_mac(kIpv6LinkLocalPrefix, mac);
+  config6_.link_local = tentative_link_local_;
+  config6_.link_local_ready = true;
+  link_local_state_6_ = AddressState::Preferred;
+  tentative_global_ = address;
+  config6_.global = address;
+  config6_.global_ready = true;
+  global_state_ = AddressState::Preferred;
+  IpPrefix network{IpAddress(address), prefix_length};
+  network.normalize();
+  config6_.prefix = network.address.ipv6;
+  config6_.prefix_length = prefix_length;
+  prefix_on_link_ = prefix_length < 128;
+  prefix_expires_ms_ = 0;
+  config6_.router = router;
+  router_expires_ms_ = 0;
+  router_solicitations_ = kRouterSolicitations;   // (nobody to ask)
+  config6_.dns = dns;
+  dns6_expires_ms_ = 0;
+}
+
 void NetworkStack::begin_duplicate_detection(bool global) {
   (global ? global_state_ : link_local_state_6_) = AddressState::Tentative;
   (global ? global_dad_ms_ : link_local_dad_ms_) = now_ms() + kDuplicateDetectionMs;
@@ -133,7 +162,7 @@ void NetworkStack::begin_duplicate_detection(bool global) {
 
 void NetworkStack::service_ipv6() {
   if (!ipv6_started_) {
-    if (!follow_link_ || nic_.link_up()) start_ipv6();
+    if (!manual_ipv6_ && (!follow_link_ || nic_.link_up())) start_ipv6();
     return;
   }
   const uint64_t now = now_ms();

@@ -60,6 +60,17 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   void set_link_local_fallback(bool on) { link_local_enabled_ = on; }
   bool using_link_local() const { return link_local_state_ == LinkLocalState::Announcing || link_local_state_ == LinkLocalState::Bound; }
 
+  // IPv6 by hand only (a VPN tunnel's interface): no autoconfiguration starts by itself; configure6() gives the address.
+  void set_manual_ipv6(bool manual) {
+    kernel::ScopedRecursiveMutex ip(ip_lock_);
+    manual_ipv6_ = manual;
+  }
+  // Sets the interface's IPv6 address by hand (a VPN tunnel's, from its server): `address` with `prefix_length`, `router` the default router
+  // (a link-local address on this link) and `dns` a DNS server (may be unspecified). Both the address and the link-local one (from the MAC
+  // address) are used at once, without duplicate address detection, and no router is asked for. An unspecified address turns IPv6 off on
+  // the interface. Only for a stack with set_manual_ipv6(true).
+  void configure6(const Ipv6Address& address, uint8_t prefix_length, const Ipv6Address& router, const Ipv6Address& dns);
+
   // The address the stack tries on its `attempt`-th try (0 first): from the MAC address and the attempt, in 169.254.1.0 - 169.254.254.255 as the RFC reserves the first and last 256.
   static Ipv4Address link_local_candidate(const hardware::MacAddress& mac, uint32_t attempt);
 
@@ -320,6 +331,7 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
 
   // --- IPv6 state
   bool ipv6_started_ = false;
+  bool manual_ipv6_ = false;   // (configure6() only: see set_manual_ipv6)
   Ipv6Configuration config6_;
   AddressState link_local_state_6_ = AddressState::None, global_state_ = AddressState::None;
   Ipv6Address tentative_link_local_ = kIpv6Any, tentative_global_ = kIpv6Any;

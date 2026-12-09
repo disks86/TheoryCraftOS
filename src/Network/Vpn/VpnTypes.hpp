@@ -1,0 +1,124 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The words the VPN code shares: which protocol a connection speaks, the address ranges it carries, what the server gave this end of the
+// tunnel, and how a connection is doing. See docs/Vpn.md for the whole design.
+#pragma once
+#include <stdint.h>
+#include "Network/NetworkTypes.hpp"
+#include "Utility/ArrayView.hpp"
+#include "Utility/StringView.hpp"
+
+namespace network::vpn {
+
+// The protocols a VPN connection can speak.
+//   WireGuard    - Noise IK over UDP (port 51820), keys from the configuration.
+//   OpenVpn      - OpenVPN 2.x: TLS control channel, AEAD/CBC data channel, over UDP (1194) or TCP.
+//   Ikev2        - IKEv2 (RFC 7296) with ESP (RFC 4303), NAT traversal over UDP 500/4500: certificates, EAP-MSCHAPv2 or a pre-shared key.
+//   L2tpIpsec    - L2TP (RFC 2661) inside IPsec transport mode keyed by IKEv1 with a pre-shared key or certificates, PPP inside.
+//   Sstp         - Microsoft SSTP: PPP over HTTPS (TCP 443).
+//   Pptp         - PPTP (RFC 2637): PPP over GRE, MS-CHAPv2 and MPPE. Broken cryptography: offered for old servers only, and says so.
+//   OpenConnect  - Cisco AnyConnect / ocserv: CSTP over HTTPS, with DTLS for the data when the server offers it.
+enum class VpnProtocol : uint8_t { WireGuard, OpenVpn, Ikev2, L2tpIpsec, Sstp, Pptp, OpenConnect };
+constexpr uint32_t kVpnProtocolCount = 7;
+// The name the windows show ("WireGuard", "IKEv2", ...); "" for a value out of range.
+const char* protocol_name(VpnProtocol protocol);
+// The port its servers usually listen on (the first one, for IKE: 500).
+uint16_t protocol_default_port(VpnProtocol protocol);
+// A protocol whose cryptography is known to be broken (PPTP): the windows warn about it.
+inline bool protocol_is_weak(VpnProtocol protocol) { return protocol == VpnProtocol::Pptp; }
+// Parses a protocol's short name as the settings store it ("wireguard", "openvpn", "ikev2", "l2tp", "sstp", "pptp", "openconnect").
+bool parse_protocol(StringView text, VpnProtocol* out);
+const char* protocol_key(VpnProtocol protocol);
+
+using network::IpPrefix;   // (NetworkTypes.hpp)
+// "10.0.0.0/8", "2001:db8::/32", or an address alone (a host). False for anything else (a length past 32 or 128 among it).
+bool parse_prefix(StringView text, IpPrefix* out);
+// Writes the prefix as text into `out`; returns the length (0 if it does not fit).
+uint32_t format_prefix(const IpPrefix& prefix, ArrayView<char> out);
+// An IPv4 netmask (255.255.255.0) as a prefix length; false if the mask is not contiguous.
+bool netmask_length(Ipv4Address mask, uint8_t* length);
+Ipv4Address netmask_from_length(uint8_t length);
+
+// What a connected tunnel gives this end: its addresses, DNS servers, the routes the server wants carried and the largest inner packet.
+// Fixed arrays: a tunnel fills it on the VPN thread and the manager copies it whole.
+struct TunnelAddresses {
+  static constexpr uint32_t kMaxDns = 4, kMaxRoutes = 64, kMaxDomainBytes = 256;
+  Ipv4Address ipv4 = kAnyAddress;   // unspecified: the tunnel carries no IPv4
+  uint8_t ipv4_prefix = 32;
+  Ipv4Address ipv4_peer = kAnyAddress;   // the far end's address, when the protocol has one (PPP, OpenVPN net30); else made up
+  Ipv6Address ipv6 = kIpv6Any;      // unspecified: no IPv6
+  uint8_t ipv6_prefix = 128;
+  IpAddress dns[kMaxDns];
+  uint32_t dns_count = 0;
+  // Routes the server pushed (OpenVPN "route", IKEv2 traffic selectors, AnyConnect split-include). Empty with `default_route`: everything.
+  IpPrefix routes[kMaxRoutes];
+  uint32_t route_count = 0;
+  // Ranges the server says must not go through the tunnel (AnyConnect split-exclude, OpenVPN "route ... net_gateway").
+  IpPrefix excluded[kMaxRoutes];
+  uint32_t excluded_count = 0;
+  bool default_route = false;       // the server asks for all traffic (OpenVPN redirect-gateway, a 0.0.0.0/0 selector)
+  char domain[kMaxDomainBytes] = {};   // the DNS search domain the server gave ("" if none); names under it are resolved inside the tunnel
+  uint16_t mtu = 1400;              // the largest inner IP packet the tunnel takes
+
+  bool add_dns(const IpAddress& server);
+  bool add_route(const IpPrefix& prefix);
+  bool add_excluded(const IpPrefix& prefix);
+  bool set_domain(StringView text);
+  StringView domain_view() const;
+};
+
+// What a tunnel says about itself.
+enum class TunnelState : uint8_t {
+  Idle,          // start() not called
+  Connecting,    // reaching the server, the handshake, signing in
+  Up,            // packets flow; addresses() is filled in
+  Closing,       // stop() was called and the goodbye is on its way
+  Closed,        // ended in good order (stop(), or the server said goodbye)
+  Failed,        // ended by an error: error() says which
+};
+inline bool tunnel_finished(TunnelState s) { return s == TunnelState::Closed || s == TunnelState::Failed; }
+
+// Why a tunnel failed, for the windows (the text in error() says it in words).
+enum class TunnelError : uint8_t {
+  None,
+  Unreachable,       // the server's name did not resolve, or nothing answered
+  Timeout,           // the server stopped answering
+  Authentication,    // the server refused who we are (password, certificate, key)
+  ServerIdentity,    // the server's certificate or key is not the expected one
+  Protocol,          // the server said something that is not the protocol, or in the wrong order
+  Unsupported,       // no cipher, version or option in common
+  Configuration,     // the profile lacks something the protocol needs, or has something it cannot use
+  Cancelled,         // the user did not answer a question (password, certificate, one-time code)
+  Internal,          // out of memory, no random numbers
+};
+const char* tunnel_error_name(TunnelError error);
+
+struct TunnelStatistics {
+  uint64_t packets_sent = 0, packets_received = 0;
+  uint64_t bytes_sent = 0, bytes_received = 0;   // inner IP bytes
+  uint64_t packets_dropped = 0;                  // inner packets that could not be sent or failed authentication
+  uint64_t rekeys = 0;                           // new data keys made while up
+  uint64_t handshake_ms = 0;                     // (the tunnel's clock) when the current keys were agreed; 0: not yet
+};
+
+// How the whole VPN connection is doing, for the windows and the taskbar.
+enum class VpnState : uint8_t { Disconnected, Connecting, Connected, Reconnecting, Disconnecting, Failed };
+const char* vpn_state_name(VpnState state);
+
+}  // namespace network::vpn

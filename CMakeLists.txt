@@ -1444,6 +1444,9 @@ add_executable(BOOTX64
 )
 
 target_include_directories(BOOTX64 PRIVATE src)
+# The VPN client (src/Network/Vpn and one folder per protocol).
+file(GLOB_RECURSE TCOS_VPN_SOURCES CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/Network/Vpn/*.cpp)
+target_sources(BOOTX64 PRIVATE ${TCOS_VPN_SOURCES})
 # The root certificates built into the image (.incbin looks for the file from the source folder).
 set_source_files_properties(src/Network/Tls/CaBundle.S PROPERTIES COMPILE_OPTIONS "-I${CMAKE_SOURCE_DIR}" OBJECT_DEPENDS ${CMAKE_SOURCE_DIR}/certs/ca-bundle.pem)
 # The logo built into the image (assets/logo.png).

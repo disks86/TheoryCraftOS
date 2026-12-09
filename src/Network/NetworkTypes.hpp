@@ -164,6 +164,34 @@ struct IpAddress {
   bool is_multicast() const { return v6 ? ipv6.is_multicast() : ipv4.is_multicast(); }
 };
 
+// An address range: 10.0.0.0/8, 2001:db8::/32 (a host is a /32 or /128). For routing (the VPN's routes: NetworkStackSet).
+struct IpPrefix {
+  IpAddress address;    // the network (the bits past `length` are zero once normalize() ran)
+  uint8_t length = 0;
+  bool contains(const IpAddress& a) const {
+    if (a.v6 != address.v6) return false;
+    if (a.v6) return a.ipv6.in_prefix(address.ipv6, length);
+    if (length == 0) return true;
+    const uint32_t mask = length >= 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> length);
+    return (a.ipv4.value() & mask) == (address.ipv4.value() & mask);
+  }
+  // Clears the host bits.
+  void normalize() {
+    if (address.v6) {
+      uint32_t bits = length > 128 ? 128 : length;
+      for (uint8_t& b : address.ipv6.bytes) {
+        const uint32_t keep = bits >= 8 ? 8 : bits;
+        b &= static_cast<uint8_t>(0xFF00 >> keep);
+        bits -= keep;
+      }
+      return;
+    }
+    const uint32_t mask = length == 0 ? 0 : length >= 32 ? 0xFFFFFFFFu : ~(0xFFFFFFFFu >> length);
+    address.ipv4 = Ipv4Address::from_value(address.ipv4.value() & mask);
+  }
+  bool operator==(const IpPrefix& o) const { return length == o.length && address == o.address; }
+};
+
 // Which IP versions a listening TCP socket or a UDP port takes traffic from. An IPv4-only and an IPv6-only socket can share a port number; either one and a
 // Both socket cannot (a Winsock AF_INET6 socket is V6 unless IPV6_V6ONLY is turned off, which makes it Both).
 enum class IpFamilies : uint8_t { V4 = 1, V6 = 2, Both = 3 };
