@@ -503,6 +503,10 @@ add_executable(BOOTX64
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
+  src/Presentation/Deck.cpp
+  src/Presentation/SlidePainter.cpp
+  src/Presentation/Xml.cpp
+  src/Presentation/Pptx.cpp
   src/Proofing/English/EnglishUsWords.cpp
   src/Proofing/English/EnglishLexicon.cpp
   src/Proofing/English/EnglishSpellChecker.cpp
@@ -765,6 +769,7 @@ add_executable(BOOTX64
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
+  src/Desktop/Presenter.cpp
   src/Desktop/DatabaseQuery.cpp
   src/Desktop/WebBrowser.cpp
   src/Desktop/WebNotifications.cpp
@@ -823,6 +828,9 @@ add_executable(BOOTX64
   src/Gui/Controls/Toggle.cpp
   src/Gui/Controls/ToolButton.cpp
   src/Gui/Controls/DocumentView.cpp
+  src/Gui/Controls/SlideView.cpp
+  src/Gui/Controls/SlideList.cpp
+  src/Gui/Controls/SlideShowView.cpp
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp

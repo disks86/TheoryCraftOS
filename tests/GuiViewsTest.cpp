@@ -50,6 +50,7 @@
 #include "Desktop/FileProperties.hpp"
 #include "Desktop/Notepad.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/Presenter.hpp"
 #include "Proofing/ProofingService.hpp"
 #include "Media/AudioData.hpp"
 #include "Media/ImageCodecs.hpp"
@@ -2837,7 +2838,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 20);   // Explorer, Computer Manager, Text Editor, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 21);   // Explorer, Computer Manager, Text Editor, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -5325,6 +5326,422 @@ static void test_word_processor() {
   CHECK(a.live == 0);
 }
 
+// Presenter (docs/Presenter.md): the slide view, the list of slides and the slide show (gui::SlideView, gui::SlideList, gui::SlideShowView),
+// and the application around them - menus, tool bar, notes, colours, printing, .pptx files.
+static void test_presenter() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1100, 760);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1100, 760});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    desktop::PrintDialog print(a);
+    desktop::ColorDialog colors(a);
+    FakePrintService service;
+    print.set_print_service(&service);
+    uint64_t now = 1000000;
+    namespace pr = presentation;
+    namespace wp = wordprocessor;
+    using gui::ToolGlyph;
+    {
+      desktop::Presenter app(a);
+      app.set_notices(&notices);
+      app.set_clock(&now);
+      CHECK(mgr.add_window(&app));
+      w.layout();
+      w.render();
+      MenuBar& bar = app.menu_bar();
+      SlideView& view = app.view();
+      SlideList& list = app.list();
+      const pr::Deck& deck = app.deck();
+      auto label = [](Label& l) { return std::string(l.text().data(), l.text().size()); };
+      auto enabled = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->enabled(); };
+      auto checked = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->checked(); };
+      auto refresh_menus = [&] { bar.open_menu(0); w.close_popup(); };
+      auto text_of = [&](const pr::Shape& shape) { String out(a); CHECK(shape.text.text(&out)); return std::string(out.view().data(), out.view().size()); };
+      auto shape_point = [&](uint32_t id) { const Point o = view.window_origin(); const Rect2D r = view.shape_rect(id); return Point{o.x + r.x + static_cast<int32_t>(r.width) / 2, o.y + r.y + static_cast<int32_t>(r.height) / 2}; };
+      const std::string title(app.title().data(), app.title().size());
+      CHECK(title.rfind("Presentation ", 0) == 0 && title.size() > 12 && title.substr(title.size() - 12) == " - Presenter");
+
+      // A new presentation: one title slide, shown as large as fits; nothing to open, save, print or pick colours with yet.
+      CHECK(deck.slide_count() == 1 && deck.slide(0).shape_count() == 2 && view.slide_index() == 0 && list.selected_index() == 0 && view.fitted() && !app.modified());
+      CHECK(label(app.slide_label()) == "Slide 1 of 1" && view.focused() && !label(app.status_label()).empty());
+      refresh_menus();
+      CHECK(!enabled("File", "Open...") && !enabled("File", "Save As...") && !enabled("File", "Print...") && !enabled("Edit", "Undo") && !enabled("Edit", "Cut") && !enabled("Edit", "Delete") &&
+            !enabled("Format", "Bold") && !enabled("Shape", "Fill Color...") && !enabled("Shape", "Bring to Front") && !enabled("Slide", "Delete Slide") && !enabled("Slide", "Move Slide Up") &&
+            !enabled("Insert", "Picture...") && !enabled("View", "Next Slide") && enabled("Insert", "New Slide") && enabled("Slide Show", "Start from Beginning") && checked("View", "Notes") &&
+            checked("Slide", "No Transition") && checked("View", "Fit Slide to Window"));
+      CHECK(!app.tool(ToolGlyph::Bold).enabled() && !app.font_box().enabled() && app.tool(ToolGlyph::NewSlide).enabled());
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      app.set_print_dialog(&print);
+      app.set_color_dialog(&colors);
+
+      // The keyboard alone: Tab picks the title, typing goes into it, Esc ends the typing and keeps the shape selected.
+      const uint32_t title_id = deck.slide(0).shape(0).id, subtitle_id = deck.slide(0).shape(1).id;
+      press(w, key::kTab);
+      CHECK(view.selected_id() == title_id && !view.editing() && view.has_text_target());
+      refresh_menus();
+      CHECK(enabled("Format", "Bold") && app.tool(ToolGlyph::Bold).enabled() && app.font_box().enabled() && app.tool(ToolGlyph::AlignCenter).checked());
+      for (const char* c = "Hello"; *c; ++c) type_char(w, *c);
+      CHECK(view.editing() && text_of(deck.slide(0).shape(0)) == "Hello" && app.modified() && label(app.status_label()).empty());
+      press(w, key::kEscape);
+      CHECK(!view.editing() && view.selected_id() == title_id);
+      // With the shape selected, formatting is for all of its text.
+      press(w, key::kA + 1, modifier::kLeftControl);   // Ctrl+B
+      uint32_t same = 0;
+      CHECK(view.text_style(&same).bold() && (same & wp::text_mask::kBold) && app.tool(ToolGlyph::Bold).checked() && deck.slide(0).shape(0).text.paragraph(0).style_at(0).bold());
+      refresh_menus();
+      CHECK(checked("Format", "Bold") && enabled("Edit", "Undo") && enabled("Edit", "Copy"));
+      press(w, key::kA + 25, modifier::kLeftControl);   // Ctrl+Z
+      CHECK(!deck.slide(0).shape(0).text.paragraph(0).style_at(0).bold() && text_of(deck.slide(0).shape(0)) == "Hello" && !app.tool(ToolGlyph::Bold).checked());
+      press(w, key::kA + 24, modifier::kLeftControl);   // Ctrl+Y
+      CHECK(deck.slide(0).shape(0).text.paragraph(0).style_at(0).bold());
+      // A tool bar button does what the menu item does and gives the keyboard back to the slide; the status bar says what a button is.
+      click_center(w, app.tool(ToolGlyph::Italic));
+      CHECK(view.text_style().italic() && app.tool(ToolGlyph::Italic).checked() && view.focused());
+      {
+        const Point p = center(app.tool(ToolGlyph::NewSlide));
+        w.mouse_move(p.x, p.y);
+        CHECK(label(app.status_label()) == "New Slide (Ctrl+M)");
+        const Point away = center(view);
+        w.mouse_move(away.x, away.y);
+        CHECK(label(app.status_label()).empty());
+      }
+      app.size_box().set_selected_index(0);   // 10 points
+      CHECK(deck.slide(0).shape(0).text.paragraph(0).style_at(0).size == 20 && view.focused());
+      press(w, 0x30, modifier::kLeftControl);   // Ctrl+]
+      CHECK(view.text_style().size == 24 && app.size_box().selected_index() == 1);
+      app.font_box().set_selected_index(1);
+      CHECK(view.text_style().family == wp::FontFamily::Serif);
+      CHECK(choose(w, bar, "Paragraph", "Align Right") && view.paragraph_style().alignment == wp::Alignment::Right && app.tool(ToolGlyph::AlignRight).checked());
+      CHECK(choose(w, bar, "Paragraph", "Text at Top") && deck.slide(0).shape(0).anchor == pr::Anchor::Top);
+      refresh_menus();
+      CHECK(checked("Paragraph", "Text at Top") && !checked("Paragraph", "Text at Bottom"));
+      // The mouse: a click on another shape selects it, a second one edits its text; a click on the empty slide lets go.
+      {
+        const Point p = shape_point(subtitle_id);
+        click(w, p.x, p.y);
+        CHECK(view.selected_id() == subtitle_id && !view.editing());
+        now += 2000000;
+        click(w, p.x, p.y);
+        CHECK(view.editing());
+        for (const char* c = "by me"; *c; ++c) type_char(w, *c);
+        CHECK(text_of(deck.slide(0).shape(1)) == "by me");
+        const Point o = view.window_origin();
+        const Rect2D s = view.slide_rect();
+        click(w, o.x + s.x + 6, o.y + s.y + 6);
+        CHECK(view.selected_id() == 0 && !view.editing() && !view.has_text_target());
+      }
+      w.render();
+
+      // Ctrl+M: a new slide after this one, shown and selected in the list.
+      press(w, key::kA + 12, modifier::kLeftControl);
+      CHECK(deck.slide_count() == 2 && view.slide_index() == 1 && list.selected_index() == 1 && label(app.slide_label()) == "Slide 2 of 2" && deck.slide(1).shape_count() == 2 &&
+            deck.slide(1).shape(1).placeholder == pr::Placeholder::Body);
+      refresh_menus();
+      CHECK(enabled("Slide", "Delete Slide") && enabled("Slide", "Move Slide Up") && !enabled("Slide", "Move Slide Down") && enabled("View", "Previous Slide") && !enabled("View", "Next Slide"));
+      // Shapes from the Insert menu stand in the middle of the slide, selected; the Shape menu changes them.
+      CHECK(choose(w, bar, "Insert", "Rectangle") && deck.slide(1).shape_count() == 3 && view.selected() && view.selected()->kind == pr::ShapeKind::Rectangle && view.focused());
+      const uint32_t rect_id = view.selected_id();
+      refresh_menus();
+      CHECK(enabled("Shape", "Fill Color...") && enabled("Shape", "No Fill") && enabled("Shape", "Send to Back") && !enabled("Shape", "Bring to Front") && enabled("Edit", "Duplicate"));
+      CHECK(choose(w, bar, "Shape", "Fill Color...") && colors.showing() && colors.title().equals("Fill Color"));
+      colors.set_color(0xFF336699);
+      colors.ok_button().click();
+      CHECK(!colors.showing() && view.selected()->fill == 0xFF336699);
+      CHECK(choose(w, bar, "Shape", "Line Color...") && colors.showing() && colors.title().equals("Line Color"));
+      colors.cancel_button().click();
+      const uint32_t line_before = view.selected()->line;
+      CHECK(view.selected()->line == line_before);
+      CHECK(choose(w, bar, "Shape", "Thicker Line") && view.selected()->line_width > pr::Shape::kDefaultLineWidth);
+      CHECK(choose(w, bar, "Shape", "No Line") && (view.selected()->line >> 24) == 0);
+      refresh_menus();
+      CHECK(checked("Shape", "No Line") && !enabled("Shape", "Thicker Line"));
+      CHECK(choose(w, bar, "Shape", "Send to Back") && deck.slide(1).index_of(rect_id) == 0 && choose(w, bar, "Shape", "Bring to Front") && deck.slide(1).index_of(rect_id) == 2);
+      // The arrows move the selected shape; dragging it does too, and each is one step to undo.
+      const pr::Box before = view.selected()->box;
+      press(w, key::kRight);
+      press(w, key::kDown);
+      CHECK(view.selected()->box.x == before.x + SlideView::kNudge && view.selected()->box.y == before.y + SlideView::kNudge && view.selected()->box.width == before.width);
+      {
+        const pr::Box from = view.selected()->box;
+        const Point p = shape_point(rect_id);
+        drag(w, p, {p.x + 40, p.y + 24});
+        const int32_t dx = pr::SlidePainter::to_twips(40, view.zoom()), dy = pr::SlidePainter::to_twips(24, view.zoom());
+        CHECK(view.selected_id() == rect_id && view.selected()->box.x == from.x + dx && view.selected()->box.y == from.y + dy && view.selected()->box.width == from.width);
+        press(w, key::kA + 25, modifier::kLeftControl);
+        CHECK(view.selected() && view.selected()->box == from);
+      }
+      // Copy and paste: the copy stands a little to the side; Delete removes it, undo brings it back.
+      press(w, key::kA + 2, modifier::kLeftControl);    // Ctrl+C
+      press(w, key::kA + 21, modifier::kLeftControl);   // Ctrl+V
+      CHECK(deck.slide(1).shape_count() == 4 && view.selected_id() != rect_id && view.selected()->fill == 0xFF336699 &&
+            view.selected()->box.x == deck.slide(1).find(rect_id)->box.x + SlideView::kPasteOffset);
+      press(w, key::kDelete);
+      CHECK(deck.slide(1).shape_count() == 3 && view.selected_id() == 0);
+      CHECK(choose(w, bar, "Edit", "Undo") && deck.slide(1).shape_count() == 4 && choose(w, bar, "Edit", "Redo") && deck.slide(1).shape_count() == 3);
+      // The tool bar's shape buttons, and a line (which has no text and no inside).
+      click_center(w, app.tool(ToolGlyph::Ellipse));
+      CHECK(deck.slide(1).shape_count() == 4 && view.selected()->kind == pr::ShapeKind::Ellipse && view.focused());
+      CHECK(choose(w, bar, "Insert", "Line") && view.selected()->kind == pr::ShapeKind::Line && !view.has_text_target());
+      refresh_menus();
+      CHECK(!enabled("Shape", "Fill Color...") && !enabled("Shape", "No Fill") && !enabled("Shape", "No Line") && enabled("Shape", "Line Color...") && !enabled("Format", "Bold") && !app.tool(ToolGlyph::Bold).enabled());
+      CHECK(choose(w, bar, "Insert", "Text Box") && view.selected()->kind == pr::ShapeKind::TextBox && view.selected()->placeholder == pr::Placeholder::None);
+      w.render();
+
+      // Notes: typed under the slide, kept with it, and undone like everything else.
+      w.set_focus(&app.notes());
+      for (const char* c = "Say hi"; *c; ++c) type_char(w, *c);
+      CHECK(std::string(deck.slide(1).notes.view().data(), deck.slide(1).notes.view().size()) == "Say hi" && deck.slide(0).notes.empty());
+      // The list: Up goes to the slide before; the view and the notes follow.
+      w.set_focus(&list);
+      press(w, key::kUp);
+      CHECK(list.selected_index() == 0 && view.slide_index() == 0 && app.notes().text().empty() && label(app.slide_label()) == "Slide 1 of 2");
+      press(w, key::kDown);
+      CHECK(view.slide_index() == 1 && app.notes().text().equals("Say hi"));
+      refresh_menus();
+      CHECK(!enabled("Edit", "Cut") && !enabled("Edit", "Select All") && enabled("Edit", "Delete") && enabled("Edit", "Duplicate"));
+      // Ctrl+Up moves the slide up; Delete in the list deletes it (the status bar says how to get it back); undo does.
+      press(w, key::kUp, modifier::kLeftControl);
+      CHECK(list.selected_index() == 0 && view.slide_index() == 0 && deck.slide(0).notes.view().equals("Say hi") && text_of(deck.slide(1).shape(0)) == "Hello");
+      press(w, key::kDelete);
+      CHECK(deck.slide_count() == 1 && text_of(deck.slide(0).shape(0)) == "Hello" && label(app.status_label()) == "Deleted the slide. Undo brings it back." && !notices.showing());
+      refresh_menus();
+      CHECK(!enabled("Edit", "Delete") && !enabled("Slide", "Delete Slide"));
+      CHECK(choose(w, bar, "Edit", "Undo") && deck.slide_count() == 2 && deck.slide(0).notes.view().equals("Say hi") && view.slide_index() == 0 && app.notes().text().equals("Say hi"));
+      CHECK(choose(w, bar, "Edit", "Undo") && text_of(deck.slide(0).shape(0)) == "Hello" && view.slide_index() == 1);   // the move: the view follows the slide back
+      {
+        // (the text box that was inserted and left empty went when the keyboard left it: that is a step too)
+        const uint32_t shapes = deck.slide(1).shape_count();
+        CHECK(choose(w, bar, "Edit", "Undo") && deck.slide(1).shape_count() == shapes + 1 && deck.slide(1).notes.view().equals("Say hi"));
+        CHECK(choose(w, bar, "Edit", "Undo") && deck.slide(1).notes.empty() && app.notes().text().empty());              // the notes, as one step
+        CHECK(choose(w, bar, "Edit", "Redo") && choose(w, bar, "Edit", "Redo") && deck.slide(1).shape_count() == shapes);
+      }
+      CHECK(choose(w, bar, "Edit", "Undo") && choose(w, bar, "Edit", "Undo") && deck.slide(1).notes.empty());
+      CHECK(choose(w, bar, "Edit", "Redo") && deck.slide(1).notes.view().equals("Say hi") && app.notes().text().equals("Say hi") && view.slide_index() == 1);
+      // A click on a slide in the list shows it; dragging it below the other moves it.
+      {
+        const Point o = list.window_origin();
+        const Rect2D first = list.item_rect(0), second = list.item_rect(1);
+        click(w, o.x + first.x + 40, o.y + first.y + 20);
+        CHECK(list.selected_index() == 0 && view.slide_index() == 0);
+        now += 2000000;   // (not a double click)
+        drag(w, {o.x + first.x + 40, o.y + first.y + 20}, {o.x + second.x + 40, o.y + second.y + static_cast<int32_t>(second.height) + 4});
+        CHECK(text_of(deck.slide(1).shape(0)) == "Hello" && list.selected_index() == 1 && view.slide_index() == 1);
+        CHECK(choose(w, bar, "Slide", "Move Slide Up") && text_of(deck.slide(0).shape(0)) == "Hello" && view.slide_index() == 0);
+      }
+      // A slide's context menu (right click, or the Menu key in the list): what can be done to the slide.
+      {
+        const Point o = list.window_origin();
+        const Rect2D second = list.item_rect(1);
+        right_click(w, o.x + second.x + 40, o.y + second.y + 20);
+        Menu& context = app.list_menu_for_test().menu();
+        CHECK(w.popup() && list.selected_index() == 1 && view.slide_index() == 1 && menu_index(context, "Delete Slide") > 0 && context.item(menu_index(context, "Move Slide Up"))->enabled() &&
+              !context.item(menu_index(context, "Move Slide Down"))->enabled());
+        CHECK(click_popup_item(w, &context, "Move Slide Up") && view.slide_index() == 0 && choose(w, bar, "Edit", "Undo") && view.slide_index() == 1);
+        w.set_focus(&list);
+        press(w, key::kUp);
+        press(w, 0x65);
+        CHECK(w.popup() && !context.item(menu_index(context, "Move Slide Up"))->enabled());
+        press(w, key::kEscape);
+        CHECK(!w.popup() && view.slide_index() == 0);
+      }
+      // Duplicate Slide, Page Down and Page Up in the slide.
+      CHECK(choose(w, bar, "Insert", "Duplicate Slide") && deck.slide_count() == 3 && view.slide_index() == 1 && text_of(deck.slide(1).shape(0)) == "Hello");
+      CHECK(choose(w, bar, "Slide", "Delete Slide") && deck.slide_count() == 2 && view.slide_index() == 1);
+      w.set_focus(&view);
+      press(w, 0x4B);   // Page Up
+      CHECK(view.slide_index() == 0 && list.selected_index() == 0 && label(app.slide_label()) == "Slide 1 of 2");
+      press(w, 0x4E);   // Page Down
+      CHECK(view.slide_index() == 1 && list.selected_index() == 1 && app.notes().text().equals("Say hi"));
+      // The background and the transition, for this slide and for all of them (one step to undo).
+      CHECK(choose(w, bar, "Slide", "Background Color...") && colors.showing() && colors.title().equals("Background Color"));
+      colors.set_color(0xFF102040);
+      colors.ok_button().click();
+      CHECK(deck.slide(1).background == 0xFF102040 && deck.slide(0).background == 0xFFFFFFFF);
+      CHECK(choose(w, bar, "Slide", "Apply Background to All Slides") && deck.slide(0).background == 0xFF102040);
+      CHECK(choose(w, bar, "Edit", "Undo") && deck.slide(0).background == 0xFFFFFFFF && deck.slide(1).background == 0xFF102040);
+      CHECK(view.slide_index() == 0);   // (undo shows the slide it changed)
+      app.go_to_slide(1);
+      CHECK(choose(w, bar, "Slide", "Fade In") && deck.slide(1).transition == pr::Transition::Fade && deck.slide(0).transition == pr::Transition::None);
+      refresh_menus();
+      CHECK(checked("Slide", "Fade In") && !checked("Slide", "No Transition"));
+      CHECK(choose(w, bar, "Slide", "Apply Transition to All Slides") && deck.slide(0).transition == pr::Transition::Fade);
+      // Zoom: in steps from the size that fits, and back to fitting.
+      const uint32_t fitted = view.zoom();
+      press(w, 0x2E, modifier::kLeftControl);   // Ctrl+=
+      CHECK(view.zoom() > fitted && !view.fitted() && label(app.zoom_label()) == std::to_string(view.zoom()) + "%");
+      press(w, 0x27, modifier::kLeftControl);   // Ctrl+0
+      CHECK(view.fitted() && view.zoom() == fitted);
+      // View > Notes puts the notes away and brings them back.
+      CHECK(choose(w, bar, "View", "Notes") && !app.notes_panel().visible() && choose(w, bar, "View", "Notes") && app.notes_panel().visible());
+      // F6 goes around the parts of the window.
+      w.set_focus(&view);
+      press(w, key::kF1 + 5);
+      CHECK(app.notes().focused());
+      press(w, key::kF1 + 5);
+      CHECK(app.tool(ToolGlyph::NewSlide).focused() || app.font_box().focused());
+      press(w, key::kF1 + 5);
+      CHECK(list.focused());
+      press(w, key::kF1 + 5);
+      CHECK(view.focused());
+      press(w, key::kF1 + 5, modifier::kLeftShift);
+      CHECK(list.focused());
+      w.set_focus(&view);
+      w.render();
+
+      // The slide show: F5 starts at the first slide, full window; Space goes on, with the slide's transition; after the last slide comes
+      // the end screen, and the next key gives the window back at the slide the show ended on.
+      SlideShowView& show = app.show();
+      press(w, key::kF1 + 4);
+      CHECK(app.showing_slides() && show.visible() && show.focused() && show.running() && show.slide_index() == 0 && !bar.visible() && !view.visible() && !list.visible() && app.fullscreen());
+      w.render();
+      press(w, key::kA + 12, modifier::kLeftControl);   // (the window's commands do not apply to the show)
+      CHECK(deck.slide_count() == 2);
+      press(w, key::kSpace);
+      CHECK(show.slide_index() == 1 && show.in_transition());
+      now += SlideShowView::kTransitionUs / 2;
+      w.render();
+      CHECK(show.in_transition());
+      now += SlideShowView::kTransitionUs;
+      w.render();
+      CHECK(!show.in_transition());
+      press(w, key::kLeft);
+      CHECK(show.slide_index() == 0);
+      now += 2 * SlideShowView::kTransitionUs;
+      w.render();
+      press(w, key::kRight);
+      now += 2 * SlideShowView::kTransitionUs;
+      w.render();
+      press(w, key::kRight);
+      CHECK(show.at_end() && app.showing_slides());
+      w.render();
+      press(w, key::kSpace);
+      CHECK(!app.showing_slides() && !show.visible() && !show.running() && bar.visible() && view.visible() && list.visible() && app.notes_panel().visible() && !app.fullscreen() && view.focused() &&
+            view.slide_index() == 1);
+      // Shift+F5 starts at the slide shown; Esc ends the show at once.
+      w.set_focus(&list);
+      press(w, key::kUp);
+      press(w, key::kDown);
+      press(w, key::kF1 + 4, modifier::kLeftShift);
+      CHECK(app.showing_slides() && show.slide_index() == 1);
+      press(w, key::kEscape);
+      CHECK(!app.showing_slides() && view.slide_index() == 1 && view.focused());
+      click_center(w, app.tool(ToolGlyph::Play));
+      CHECK(app.showing_slides() && show.slide_index() == 0);
+      {
+        const Point p = center(show);
+        click(w, p.x, p.y);   // a click goes on
+        CHECK(show.slide_index() == 1);
+      }
+      press(w, key::kEscape);
+      CHECK(!app.showing_slides());
+      w.render();
+
+      // Print: every slide is a page.
+      CHECK(choose(w, bar, "File", "Print...") && print.showing());
+      print.print_button().click();
+      CHECK(!print.showing() && service.jobs == 1 && service.pages_printed == 2 && service.picture_w == 2560 && service.picture_h == 1440);
+      CHECK(label(app.status_label()) == "Sent to the printer: one slide to a page.");
+
+      // A picture from a file goes on the slide; what is not a picture is refused with a message.
+      {
+        const uint8_t bmp[] = {'B', 'M', 70, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0, 40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 16, 0, 0, 0, 19, 11, 0, 0, 19, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                               0, 0, 255, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 255, 0, 0};
+        UniquePointer<filesystem::IFile> file;
+        uint64_t written = 0;
+        CHECK(fs.open_file("/dot.bmp", filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok && file->write(0, ConstByteView(bmp, sizeof(bmp)), &written) == filesystem::Status::Ok);
+      }
+      const uint32_t shapes_before = deck.slide(1).shape_count();
+      CHECK(app.insert_picture_file("/dot.bmp") && deck.slide(1).shape_count() == shapes_before + 1 && view.selected() && view.selected()->kind == pr::ShapeKind::Picture && view.selected()->picture &&
+            label(app.status_label()) == "Inserted \"dot.bmp\".");
+      make_file(fs, "/words.txt", "not a picture");
+      CHECK(!app.insert_picture_file("/words.txt") && notices.showing() && notices.kind() == NoticeKind::Error);
+      press(w, key::kEnter);
+      CHECK(!notices.showing() && deck.slide(1).shape_count() == shapes_before + 1);
+      CHECK(choose(w, bar, "Insert", "Picture...") && dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Open && dlg.title().equals("Insert Picture"));
+      dlg.cancel_button().click();
+      w.render();
+
+      // Save asks for a name the first time and writes a PowerPoint file.
+      press(w, key::kA + 18, modifier::kLeftControl);   // Ctrl+S
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.name_box().text().size() > 5 && dlg.name_box().text().substr(dlg.name_box().text().size() - 5).equals(".pptx"));
+      dlg.name_box().set_text("talk.pptx");
+      dlg.ok_button().click();
+      CHECK(!dlg.showing() && app.title().equals("talk.pptx - Presenter") && !app.modified() && label(app.status_label()) == "Saved \"talk.pptx\".");
+      String path(a);
+      path.assign(app.path());
+      {
+        UniquePointer<filesystem::IFile> file;
+        uint8_t head[4] = {};
+        uint64_t got = 0;
+        CHECK(fs.open_file(path.view(), filesystem::OpenMode::Read, &file) == filesystem::Status::Ok && file->read(0, ArrayView<uint8_t>(head, 4), &got) == filesystem::Status::Ok && got == 4 &&
+              memcmp(head, "PK\x03\x04", 4) == 0);
+      }
+      CHECK(desktop::Presenter::is_presentation_name("/a/Talk.PPTX") && !desktop::Presenter::is_presentation_name("/a/talk.ppt") && !desktop::Presenter::is_presentation_name(".pptx"));
+      // A new presentation, then the file again: the slides, their text and formatting, shapes, picture, notes, background and transition are back.
+      CHECK(app.new_presentation() && deck.slide_count() == 1 && deck.slide(0).shape(0).text_empty() && !app.deck().can_undo() && view.slide_index() == 0 && app.notes().text().empty());
+      CHECK(app.open_file(path.view()) && deck.slide_count() == 2 && !app.modified() && view.slide_index() == 0 && list.selected_index() == 0 && label(app.slide_label()) == "Slide 1 of 2");
+      {
+        const pr::Slide& first = deck.slide(0);
+        const pr::Slide& second = deck.slide(1);
+        CHECK(first.shape_count() == 2 && text_of(first.shape(0)) == "Hello" && text_of(first.shape(1)) == "by me" && first.shape(0).placeholder == pr::Placeholder::Title);
+        const wp::TextStyle style = first.shape(0).text.paragraph(0).style_at(0);
+        CHECK(style.bold() && style.italic() && style.size == 24 && style.family == wp::FontFamily::Serif && first.shape(0).text.paragraph(0).style().alignment == wp::Alignment::Right &&
+              first.shape(0).anchor == pr::Anchor::Top);
+        CHECK(second.shape_count() == shapes_before + 1 && second.background == 0xFF102040 && second.transition == pr::Transition::Fade && first.transition == pr::Transition::Fade &&
+              second.notes.view().equals("Say hi") && first.notes.empty());
+        uint32_t rectangles = 0, ellipses = 0, lines = 0, pictures = 0;
+        for (uint32_t i = 0; i < second.shape_count(); ++i) {
+          const pr::Shape& shape = second.shape(i);
+          rectangles += shape.kind == pr::ShapeKind::Rectangle && shape.fill == 0xFF336699 && (shape.line >> 24) == 0;
+          ellipses += shape.kind == pr::ShapeKind::Ellipse;
+          lines += shape.kind == pr::ShapeKind::Line;
+          pictures += shape.kind == pr::ShapeKind::Picture && shape.picture && shape.picture->image.width() == 2;
+        }
+        CHECK(rectangles == 1 && ellipses == 1 && lines == 1 && pictures == 1);
+      }
+      w.render();
+      // What is not a presentation is refused, and the one that is open stays; a missing file says so.
+      CHECK(!app.open_file("/words.txt") && notices.showing() && notices.message().equals("\"words.txt\" is not a PowerPoint presentation (.pptx), or it is damaged. Presenter cannot open it."));
+      press(w, key::kEnter);
+      CHECK(deck.slide_count() == 2 && app.title().equals("talk.pptx - Presenter"));
+      CHECK(!app.open_file("/missing.pptx") && notices.showing());
+      press(w, key::kEnter);
+      CHECK(!notices.showing() && deck.slide_count() == 2);
+      // A file dropped on the window: a presentation is opened, a picture goes on the slide.
+      CHECK(app.accepts_drop("/dot.bmp", 0, 0, nullptr) && !app.accepts_drop("words", 0, 0, nullptr));
+      app.on_drop("/dot.bmp", 0, 0, nullptr);
+      CHECK(deck.slide(0).shape_count() == 3 && app.modified());
+      // The context menu of a shape (the Menu key opens it too).
+      press(w, 0x65);
+      {
+        Menu& context = view.context_menu_for_test().menu();
+        CHECK(w.popup() && menu_index(context, "Cut") >= 0 && menu_index(context, "Bring to Front") > 0);
+        CHECK(click_popup_item(w, &context, "Cut") && deck.slide(0).shape_count() == 2 && view.can_paste());
+      }
+      press(w, key::kA + 21, modifier::kLeftControl);
+      CHECK(deck.slide(0).shape_count() == 3 && view.selected() && view.selected()->kind == pr::ShapeKind::Picture);
+      // Closing with unsaved changes asks; Don't Save closes.
+      app.close();
+      gui::MessageDialog& ask = app.save_question();
+      CHECK(app.manager() == &mgr && ask.showing());
+      ask.alternate_button().click();
+      CHECK(app.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_print_and_color_flows() {
   TestAllocator a;
   {
@@ -7234,7 +7651,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 20);
+    CHECK(d.start_button().menu().item_count() == 21);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -9460,6 +9877,7 @@ int main() {
   test_print_dialog();
   test_print_and_color_flows();
   test_word_processor();
+  test_presenter();
   test_app_menus();
   test_context_menu_control();
   test_text_context_menus();

@@ -94,4 +94,48 @@ class ZipReader {
   List<ZipEntry> entries_;
 };
 
+// A writer of .zip archives into memory (what an Office Open XML document, an .epub and an .odt are): members that are deflated when that makes them
+// smaller and stored otherwise, with their CRC-32, then the central directory and the end record. No ZIP64: a member or an archive of 4 GiB or more, or
+// more than kMaxEntries members, is refused. What it writes depends on the names and the data only (no clock is read), so the same input gives the
+// same bytes.
+//
+//   ZipWriter zip(allocator, &file);
+//   if (!zip.add("mimetype", bytes) || !zip.finish()) ...
+class ZipWriter {
+ public:
+  static constexpr uint64_t kMaxNameBytes = 0xFFFF;       // a name is shorter than 64 KiB
+  static constexpr uint64_t kMaxEntries = 0xFFFE;
+  static constexpr uint64_t kMaxBytes = 0xFFFFFFFEull;    // of a member, and of the archive before its end record
+
+  // The archive is all of `out`: it is emptied first. `level` is the effort of media::deflate (0 stores every member).
+  ZipWriter(allocators::IAllocator& allocator, ByteBuffer* out, uint32_t level = 6);
+  ZipWriter(const ZipWriter&) = delete;
+  ZipWriter& operator=(const ZipWriter&) = delete;
+
+  // Adds a member. False (the archive is as it was before the call) if the name is not one a member may have (empty, starting with '/', holding a
+  // NUL or a backslash, too long), the member or the archive would need ZIP64, finish() was called already, or memory ran out. Names are not compared:
+  // adding one twice makes two members.
+  [[nodiscard]] bool add(StringView name, ConstByteView data);
+  // Writes the central directory and the end record: the archive is complete. False if memory ran out (the archive is then cut off after its
+  // members, and finish() may be called again).
+  [[nodiscard]] bool finish();
+  uint64_t entry_count() const { return members_.count(); }
+
+ private:
+  struct Member {
+    uint64_t name_offset = 0;      // in names_
+    uint32_t name_size = 0;
+    uint32_t crc = 0, compressed_size = 0, size = 0, header_offset = 0;
+    uint16_t method = 0, flags = 0;
+  };
+  [[nodiscard]] bool put_header(const Member& member, StringView name, bool central);
+
+  allocators::IAllocator& allocator_;
+  ByteBuffer& out_;
+  List<Member> members_;
+  String names_;
+  uint32_t level_;
+  bool finished_ = false;
+};
+
 }  // namespace media

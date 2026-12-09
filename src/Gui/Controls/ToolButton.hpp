@@ -24,7 +24,10 @@
 
 namespace gui {
 
-enum class ToolGlyph : uint8_t { Bold, Italic, Underline, Strike, AlignLeft, AlignCenter, AlignRight, Justify, Bullets, Numbers, Outdent, Indent };
+enum class ToolGlyph : uint8_t {
+  Bold, Italic, Underline, Strike, AlignLeft, AlignCenter, AlignRight, Justify, Bullets, Numbers, Outdent, Indent,   // text (the word processor's format bar)
+  NewSlide, TextBox, Rectangle, Ellipse, Line, Play,                                                                   // slides (the presentation program's tool bar)
+};
 
 class ToolButton : public Control {
  public:
