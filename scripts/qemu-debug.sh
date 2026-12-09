@@ -57,6 +57,9 @@ if [ "$AUDIO_CHOICE" = auto ]; then
 fi
 AUDIO_OPTS=
 [ "$AUDIO_CHOICE" != wav ] || AUDIO_OPTS=,path="$BUILD/audio.wav"
+# ALSA without poll mode: through the ALSA plugin of PipeWire or PulseAudio the poll descriptor is always ready, and QEMU's HD Audio codec then races
+# through the guest's ring and drops nearly all of it (silence on the host). QEMU's own timer feeds the backend instead, as in CMakeLists.txt.
+[ "$AUDIO_CHOICE" != alsa ] || AUDIO_OPTS=,out.try-poll=off,in.try-poll=off
 echo "QEMU audio backend: $AUDIO_CHOICE" >&2
 AUDIO_ARGS="-audiodev $AUDIO_CHOICE,id=snd0$AUDIO_OPTS -device ich9-intel-hda -device hda-duplex,audiodev=snd0"
 
