@@ -98,6 +98,10 @@ inline constexpr const char* kFstrimState = "/AppStore/FileSystem/fstrim.state";
 inline constexpr const char* kPipeWireFolder = "/AppStore/PipeWire";
 inline constexpr const char* kStreamRestore = "/AppStore/PipeWire/stream-restore.bin";
 
+// The words the user added to the spelling checker's dictionary, one a line (Proofing/ProofingService; the "Proofing" application's folder).
+inline constexpr const char* kProofingFolder = "/AppStore/Proofing";
+inline constexpr const char* kUserDictionary = "/AppStore/Proofing/user-words.txt";
+
 // The name the EFI system partition is mounted under (the folder "/EFI").
 inline constexpr const char* kEfiMountName = "EFI";
 
