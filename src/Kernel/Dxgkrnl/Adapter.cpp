@@ -2052,6 +2052,10 @@ class Adapter::StreamRunner {
       ByteView row;
       if (!image.writable_backing().try_subview(pitch * y, uint64_t{w} * pixel, &row)) [[unlikely]] return false;
       const ConstByteView from = source.subview(uint64_t{stride} * y, uint64_t{w} * channels * sample);
+      if (channels <= 2) {
+        expand_video_row(from, row, w, channels == 2, sixteen);
+        continue;
+      }
       for (uint32_t x = 0; x < w; ++x) {
         ByteView to = row.subview(uint64_t{x} * pixel, pixel);
         to.fill(0);
@@ -2061,6 +2065,36 @@ class Adapter::StreamRunner {
     }
     mm.note_cpu_write(image);
     return true;
+  }
+
+  // write_video_plane's row for one or two channels (`pair`), which is every picture a decoder makes: `w` pixels, each the sample or the two samples in its low channels, 0 in
+  // the others and the maximum in the last. A whole pixel is put together and stored at once, so the loop is straight-line code the compiler makes vector code of (a 1080p
+  // picture is 2.6 million pixels, thirty times a second). The caller has checked both views: `from` holds w samples or pairs, `to` w pixels; the raw pointers do not leave
+  // this function, and the unaligned loads and stores go through memcpy. The target is little-endian, like every one the kernel is built for.
+  static void expand_video_row(ConstByteView from, ByteView to, uint32_t w, bool pair, bool sixteen) {
+    const uint8_t* s = from.data();
+    uint8_t* d = to.data();
+    if (!sixteen) {
+      if (!pair) {
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t p = 0xFF000000u | s[x];
+          __builtin_memcpy(d + 4 * uint64_t{x}, &p, 4);
+        }
+      } else {
+        for (uint32_t x = 0; x < w; ++x) {
+          const uint32_t p = 0xFF000000u | s[2 * uint64_t{x}] | (uint32_t{s[2 * uint64_t{x} + 1]} << 8);
+          __builtin_memcpy(d + 4 * uint64_t{x}, &p, 4);
+        }
+      }
+      return;
+    }
+    for (uint32_t x = 0; x < w; ++x) {
+      uint16_t a = 0, b = 0;
+      __builtin_memcpy(&a, s + (pair ? 4 : 2) * uint64_t{x}, 2);
+      if (pair) __builtin_memcpy(&b, s + 4 * uint64_t{x} + 2, 2);
+      const uint64_t p = 0xFFFF000000000000ull | a | (uint64_t{b} << 16);
+      __builtin_memcpy(d + 8 * uint64_t{x}, &p, 8);
+    }
   }
 
   // A packed surface's rows (DxvaDecodedPicture::frame.plane[0]: dxva_packed_row_bytes each) copied into the image it is kept in, whose pixels are the same bytes (DxgTypes.hpp

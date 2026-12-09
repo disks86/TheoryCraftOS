@@ -994,11 +994,24 @@ bool VidMm::upload_contents(Allocation& a) {
         if (!as_words(a.cpu_.subview(offset, bytes), &source)) return false;
         ArrayView<const uint32_t> words(source.data(), source.size());
         if (convert) {
+          // (every word of the scratch is written below, so it is not cleared first; and what the format asks for is found out once, not for each pixel: a decoded
+          // 1080p video picture comes through here thirty times a second, 2.6 million pixels of it)
           scratch_.clear();
-          if (!scratch_.put_zeros(bytes)) [[unlikely]] return false;
+          if (!scratch_.append_unwritten(bytes)) [[unlikely]] return false;
           ArrayView<uint32_t> converted;
-          if (!as_words(scratch_.writable_view(), &converted)) return false;
-          for (uint64_t i = 0; i < converted.size(); ++i) converted[i] = to_logical(f, source[i]);
+          if (!as_words(scratch_.writable_view(), &converted) || converted.size() != source.size()) [[unlikely]] return false;
+          const uint32_t opaque = has_alpha(f) ? 0 : 0xFF000000u;
+          const uint32_t* from = source.data();
+          uint32_t* to = converted.data();
+          const uint64_t count = converted.size();
+          if (is_rgba_order(f)) {
+            for (uint64_t i = 0; i < count; ++i) {
+              const uint32_t word = from[i];
+              to[i] = (word & 0xFF00FF00u) | ((word & 0xFF) << 16) | ((word >> 16) & 0xFF) | opaque;
+            }
+          } else {
+            for (uint64_t i = 0; i < count; ++i) to[i] = from[i] | opaque;
+          }
           words = ArrayView<const uint32_t>(converted.data(), converted.size());
         }
         ok = a.image_->write_subresource(level, layer, words);
