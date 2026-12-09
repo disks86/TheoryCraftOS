@@ -654,7 +654,9 @@ void destroy_window_tree(Window* w);
 void destroy_window_now(Window* w);
 
 // SetWindowPos core, shared with ShowWindow/CreateWindow/Move.
-struct SwpArgs { Window* w = nullptr; uint32_t after = 0; int32_t x = 0, y = 0, cx = 0, cy = 0; uint32_t flags = 0; };
+// (`place`, with a show command, for a window that is neither minimized nor maximized: x, y, cx, cy is SetWindowPlacement's normal position. The window is
+// put there if the command leaves it normal, and restores to it if the command minimizes or maximizes it)
+struct SwpArgs { Window* w = nullptr; uint32_t after = 0; int32_t x = 0, y = 0, cx = 0, cy = 0; uint32_t flags = 0; bool place = false; };
 constexpr uint32_t kSwpNoShow = 0xFFFF;      // swp_op_begin's show command: none (a plain SetWindowPos)
 uint64_t swp_op_begin(Call& call, const SwpArgs& args, uint32_t show_cmd, bool want_visible_result, bool defer_hdwp);
 // WM_SYSCOMMAND of the kernel's desktop: the user moved or sized the window in the desktop's frame. lParam: x, y (signed) and width, height (unsigned), 16 bits each,

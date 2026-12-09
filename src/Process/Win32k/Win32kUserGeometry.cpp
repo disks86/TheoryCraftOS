@@ -234,7 +234,7 @@ void invalidate_screen_rect(const Rect& screen, const Window* except_tree) {
 // SetWindowPos and the operations that share it
 //
 // a[0] = hwnd, a[1] = hwndInsertAfter, a[2] = x | y << 32, a[3] = cx | cy << 32, a[4] = flags, a[5] = show command (0xFFFF: none),
-// a[8] = options (1: defer list, 2: answer the visibility ShowWindow reports), a[9] = item index, a[10] = HDWP, a[11] = previous visibility
+// a[8] = options (1: defer list, 2: answer the visibility ShowWindow reports, 4: a show command places a normal window at a[2], a[3]), a[9] = item index, a[10] = HDWP, a[11] = previous visibility
 // phases: 0 WM_WINDOWPOSCHANGING, 1 apply + WM_NCCALCSIZE, 2 WM_SHOWWINDOW + WM_WINDOWPOSCHANGED + paint, 3 next item or answer
 
 namespace {
@@ -311,9 +311,9 @@ bool apply_show_cmd(Window* w, uint32_t cmd, uint32_t* flags, Rect* rect, bool* 
         if (!(w->style & wn::WS_MINIMIZE)) save_normal();
         w->style = (w->style & ~wn::WS_MINIMIZE) | wn::WS_MAXIMIZE;
         w->placement.restore_maximized = false;
-        target = maximized_rect(w);
         frame_change = true;
       }
+      target = maximized_rect(w);      // (also for a window that is maximized already: it is put where a maximized window belongs, as Windows does)
       *flags |= wn::SWP_SHOWWINDOW;
       *flags &= ~wn::SWP_NOACTIVATE;
       *activate = true;
@@ -401,7 +401,20 @@ uint64_t swp_step(Call& call, Op& op) {
         bool activate = false;
         uint32_t show_flags = 0;
         op.a[11] = (w->style & wn::WS_VISIBLE) != 0;
-        if (!apply_show_cmd(w, uint32_t(op.a[5]), &show_flags, &target, &activate)) return op.a[11];
+        const bool shown = apply_show_cmd(w, uint32_t(op.a[5]), &show_flags, &target, &activate);
+        const Rect given{x, y, int32_t(uint32_t(x) + uint32_t(cx)), int32_t(uint32_t(y) + uint32_t(cy))};
+        if ((op.a[8] & 4) && (w->style & (wn::WS_MINIMIZE | wn::WS_MAXIMIZE))) {
+          // SetWindowPlacement minimized or maximized a normal window: the normal position it gave is the one to restore to, not where the window was
+          w->placement.normal = given;
+          if (!shown) return 1;
+        } else if (op.a[8] & 4) {      // ... or left it normal: it goes to that position
+          target = given;
+          if (!shown) show_flags = wn::SWP_NOZORDER | wn::SWP_NOACTIVATE | wn::SWP_NOMOVE | wn::SWP_NOSIZE;      // (the command changes nothing: only the move is left)
+          if (!rect_equal(w->bounds, target)) show_flags &= ~(wn::SWP_NOMOVE | wn::SWP_NOSIZE);
+          else if (!shown) return 1;
+        } else if (!shown) {
+          return (op.a[8] & 2) ? op.a[11] : 1;
+        }
         flags = show_flags;
         after = 0;
         x = target.left; y = target.top; cx = target.right - target.left; cy = target.bottom - target.top;
@@ -569,7 +582,7 @@ uint64_t swp_op_begin(Call& call, const SwpArgs& args, uint32_t show_cmd, bool w
   op->a[3] = uint32_t(args.cx) | uint64_t{uint32_t(args.cy)} << 32;
   op->a[4] = args.flags;
   op->a[5] = show_cmd;
-  op->a[8] = (defer_hdwp ? 1 : 0) | (want_visible_result ? 2 : 0);
+  op->a[8] = (defer_hdwp ? 1 : 0) | (want_visible_result ? 2 : 0) | (args.place ? 4 : 0);
   return op_continue(call, *op);
 }
 
@@ -688,8 +701,7 @@ uint64_t nt_end_defer(Call& call) {
 uint64_t nt_get_window_placement(Call& call) {
   Window* w = window_arg(call, 0);
   if (!w) return 0;
-  uint32_t length = 0;
-  if (!call.read_u32(call.arg(1), &length) || length != 44) [[unlikely]] return call.fail(kErrorInvalidParameter);
+  // (the length the caller put in the structure is not looked at, unlike SetWindowPlacement's: Windows fills it in - Wine's test_window_placement asks with 0)
   const uint32_t k = caller_scale_for(call, w);
   uint8_t raw[44] = {};
   put32(raw, 0, 44);
@@ -722,14 +734,15 @@ uint64_t nt_set_window_placement(Call& call) {
   w->placement.restore_maximized = (flags & 2) != 0;
   SwpArgs args;
   args.w = w;
-  if (cmd == wn::SW_SHOWNORMAL || cmd == wn::SW_SHOW || cmd == wn::SW_SHOWNA || cmd == wn::SW_SHOWNOACTIVATE || cmd == wn::SW_RESTORE || cmd == wn::SW_SHOWDEFAULT) {
-    if (!(w->style & (wn::WS_MINIMIZE | wn::WS_MAXIMIZE))) {
-      args.x = normal.left; args.y = normal.top; args.cx = normal.right - normal.left; args.cy = normal.bottom - normal.top;
-      args.flags = wn::SWP_NOZORDER | wn::SWP_NOACTIVATE;
-      return swp_op_begin(call, args, cmd, false, false) ? 1 : 0;
-    }
+  if (!(w->style & (wn::WS_MINIMIZE | wn::WS_MAXIMIZE))) {
+    // (a window that is neither minimized nor maximized goes to the normal position, whatever the command; one that the command restores goes to
+    // placement.normal, set above)
+    args.x = normal.left; args.y = normal.top; args.cx = normal.right - normal.left; args.cy = normal.bottom - normal.top;
+    args.place = true;
   }
-  return swp_op_begin(call, args, cmd, false, false) ? 1 : 0;
+  // (the operation's own answer, which is kUpcallDue while the window's procedure is being told: turned into TRUE here, the operation was dropped after its
+  // WM_WINDOWPOSCHANGING and the window was neither shown nor placed - Chrome's maximized window stayed hidden)
+  return swp_op_begin(call, args, cmd, false, false);
 }
 
 // UINT NtUserGetInternalWindowPos(HWND, RECT*, POINT*)

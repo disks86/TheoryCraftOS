@@ -684,6 +684,41 @@ void test_geometry_and_zorder() {
     for (const uint32_t w : {nb, nm, nc}) t.svc(N::NtUserDestroyWindow, {w});
     if (t.is_window(h)) t.svc(N::NtUserDestroyWindow, {h});
   }
+  // SetWindowPlacement runs to its end although the window's procedure is told on the way (it stopped after WM_WINDOWPOSCHANGING once)
+  {
+    auto place = [&](uint32_t w, uint32_t cmd, int l, int tp, int r, int b) {
+      const uint64_t wp = t.tmp(0xD40);
+      for (uint32_t i = 0; i < 44; i += 4) prog.memory.put32(wp + i, 0);
+      prog.memory.put32(wp, 44); prog.memory.put32(wp + 8, cmd);
+      prog.memory.put32(wp + 28, uint32_t(l)); prog.memory.put32(wp + 32, uint32_t(tp)); prog.memory.put32(wp + 36, uint32_t(r)); prog.memory.put32(wp + 40, uint32_t(b));
+      t.clear_log();
+      return t.svc32(N::NtUserSetWindowPlacement, {w, wp});
+    };
+    // a hidden window made maximized is shown, maximized, and remembers the normal position given
+    const uint32_t h = t.create("G", WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, 40, 50, 300, 200);
+    CHECK(place(h, 3, 10, 20, 210, 120) == 1);      // SW_SHOWMAXIMIZED
+    CHECK((t.style(h) & WS_VISIBLE) && (t.style(h) & WS_MAXIMIZE) && t.saw(WM_WINDOWPOSCHANGING) && t.saw(WM_WINDOWPOSCHANGED));
+    CHECK(t.window_rect(h).l == -4 && t.window_rect(h).r == 1024 + 4);
+    t.show(h, 9);      // SW_RESTORE: to that normal position
+    CHECK(!(t.style(h) & WS_MAXIMIZE) && t.window_rect(h).l == 10 && t.window_rect(h).t == 20 && t.window_rect(h).r == 210 && t.window_rect(h).b == 120);
+    // a normal window is moved to the normal position: shown by SW_SHOWNORMAL, and by SW_SHOW although it is visible already; hidden by SW_HIDE
+    CHECK(place(h, 1, 30, 40, 330, 240) == 1 && t.window_rect(h).l == 30 && t.window_rect(h).b == 240 && t.saw(WM_MOVE) && t.saw(WM_SIZE));
+    CHECK(place(h, 5, 50, 60, 350, 260) == 1 && t.window_rect(h).l == 50 && t.window_rect(h).b == 260 && (t.style(h) & WS_VISIBLE));
+    CHECK(place(h, 5, 50, 60, 350, 260) == 1 && t.log.empty());      // (nothing to do: still TRUE)
+    CHECK(place(h, 0, 70, 80, 370, 280) == 1 && !(t.style(h) & WS_VISIBLE) && t.window_rect(h).l == 70);
+    CHECK(place(h, 0, 70, 80, 370, 280) == 1);      // (hidden already and in place: TRUE, not the old visibility)
+    // minimized: the normal position is kept for the restore
+    CHECK(place(h, 2, 5, 6, 105, 106) == 1 && (t.style(h) & WS_MINIMIZE));      // SW_SHOWMINIMIZED
+    t.show(h, 9);
+    CHECK(!(t.style(h) & WS_MINIMIZE) && t.window_rect(h).l == 5 && t.window_rect(h).r == 105);
+    CHECK(place(h, 12, 0, 0, 10, 10) == 0);      // not a show command
+    {      // GetWindowPlacement fills the length in whatever was there
+      const uint64_t gp = t.tmp(0xD80);
+      prog.memory.put32(gp, 0);
+      CHECK(t.svc32(N::NtUserGetWindowPlacement, {h, gp}) == 1 && prog.memory.get32(gp) == 44 && prog.memory.get32(gp + 8) == 1);
+    }
+    t.svc(N::NtUserDestroyWindow, {h});
+  }
   // hide and show: the answer is the previous visibility, WM_SHOWWINDOW goes out on changes
   t.clear_log();
   CHECK(t.show(f, 0) == true && !(t.style(f) & WS_VISIBLE) && t.saw(WM_SHOWWINDOW));
