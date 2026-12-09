@@ -221,6 +221,7 @@ add_executable(BOOTX64
   src/Crypto/Ecc.cpp
   src/Crypto/Dsa.cpp
   src/Crypto/X509.cpp
+  src/Crypto/Rc4.cpp
   src/Network/Tls/TlsKeys.cpp
   src/Network/Tls/TlsSocket.cpp
   src/Network/Tls/TlsCertificate.cpp
