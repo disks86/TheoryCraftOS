@@ -89,6 +89,9 @@ def audio_arguments(build):
         drivers = subprocess.run(["qemu-system-x86_64", "-audiodev", "help"], capture_output=True, text=True).stdout.split()
         choice = next((d for d in ("pipewire", "pa", "alsa", "sdl") if d in drivers), "none")
     backend = f"{choice},id=snd0" + (f",path={os.path.join(build, 'audio.wav')}" if choice == "wav" else "")
+    # ALSA without poll mode: through the ALSA plugin of PipeWire or PulseAudio the poll descriptor is always ready, and QEMU's HD Audio
+    # codec then races through the guest's ring and drops nearly all of it (silence on the host). As in CMakeLists.txt.
+    backend += ",out.try-poll=off,in.try-poll=off" if choice == "alsa" else ""
     sys.stderr.write(f"[gdb-proxy] QEMU audio backend: {choice}\n")
     return ["-audiodev", backend, "-device", "ich9-intel-hda", "-device", "hda-duplex,audiodev=snd0"]
 

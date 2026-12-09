@@ -143,7 +143,9 @@ def load_machine(args, build, log):
             i += 2
             continue
         if a == "-audiodev" and value and not args.audio:
-            out += ["-audiodev", re.sub(r"^[^,]+", "none", value)]
+            # (only the id is kept: the options of another driver, a wav file's path or ALSA's poll mode, are not ones `none` takes)
+            ident = re.search(r"(?:^|,)id=([^,]+)", value)
+            out += ["-audiodev", "none" + (f",id={ident.group(1)}" if ident else "")]
             i += 2
             continue
         if a == "-device" and value and args.gpu_device and value.startswith("virtio-gpu-gl-pci"):

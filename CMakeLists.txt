@@ -2083,6 +2083,14 @@ if(QEMU AND OVMF_CODE AND OVMF_VARS)
     set(QEMU_AUDIO_DRIVER ${QEMU_AUDIO_DRIVER} CACHE STRING "QEMU -audiodev driver for the guest's sound card")
   endif()
   message(STATUS "QEMU audio backend: ${QEMU_AUDIO_DRIVER}")
+  # The ALSA backend without options: its poll mode is turned off. Through the ALSA plugin of PipeWire or PulseAudio the poll descriptor is
+  # ready all the time, QEMU then asks the HD Audio codec for data some 160000 times a second, the codec takes each call for a starved
+  # host and reads the guest's ring ever faster, and nearly all of it is thrown away as an overrun: the guest plays, the host hears silence.
+  # Without poll mode QEMU's own 10 ms timer feeds the backend. (Give the options yourself to choose otherwise, e.g. alsa,out.try-poll=on.)
+  set(QEMU_AUDIODEV ${QEMU_AUDIO_DRIVER})
+  if(QEMU_AUDIODEV STREQUAL "alsa")
+    set(QEMU_AUDIODEV alsa,out.try-poll=off,in.try-poll=off)
+  endif()
   # A UNIX socket path is limited to 107 bytes: a long build directory (a deep worktree) gets its socket under /tmp.
   string(LENGTH "${CMAKE_BINARY_DIR}/qmp.sock" _qmp_length)
   if(_qmp_length GREATER 100)
@@ -2112,7 +2120,7 @@ if(QEMU AND OVMF_CODE AND OVMF_VARS)
     # Guest services: the host's entropy pool, a memory balloon (`balloon` in the monitor) and the crash notification.
     -device virtio-rng-pci -device virtio-balloon-pci -device pvpanic
     # An HD Audio controller with a duplex codec, played through the host's sound server (QEMU_AUDIO_DRIVER).
-    -audiodev ${QEMU_AUDIO_DRIVER},id=snd0 -device ich9-intel-hda -device hda-duplex,audiodev=snd0
+    -audiodev ${QEMU_AUDIODEV},id=snd0 -device ich9-intel-hda -device hda-duplex,audiodev=snd0
     -drive if=pflash,format=raw,readonly=on,file=${OVMF_CODE}
     -drive if=pflash,format=raw,file=${CMAKE_BINARY_DIR}/OVMF_VARS.fd
     -drive format=raw,file=fat:rw:${ESP_DIR}
