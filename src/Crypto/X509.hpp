@@ -29,18 +29,21 @@ namespace crypto {
 // X.509 certificates (RFC 5280): parsing of the fields TLS needs, signature checks, and chain validation against a set of trust anchors.
 // Parsed certificates only point into the DER bytes they were parsed from, which must stay valid.
 //
-// What is checked: the signatures along the chain (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256 / P-384; SHA-256/384/512, SHA-1 only if the
-// options allow it), validity dates, that issuers are CAs with the keyCertSign usage and a path length that is not exceeded, the leaf's
-// extended key usage, and the host name or IP address against the subject alternative names. Critical extensions that are not understood
+// What is checked: the signatures along the chain (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256 / P-384 / P-521 with SHA-256/384/512, SHA-1
+// only if the options allow it; Ed25519, RFC 8410, over the TBSCertificate itself), validity dates, that issuers are CAs with the
+// keyCertSign usage and a path length that is not exceeded, the leaf's extended key usage, and the host name or IP address against the subject alternative names. Critical extensions that are not understood
 // make a certificate invalid. Not checked: revocation (CRL, OCSP), name constraints (a certificate with that extension marked critical is
-// refused), certificate policies, Ed25519 / RSA-PSS keys.
+// refused), certificate policies, RSA-PSS keys (id-RSASSA-PSS in the subjectPublicKeyInfo), and Ed448 (1.3.101.113): this system has no
+// Ed448 implementation, so Ed448 keys parse as KeyType::Unsupported, Ed448 signatures as SignatureAlgorithm::Unknown, and a chain that
+// needs one is refused with UnsupportedAlgorithm.
 
-enum class KeyType : uint8_t { Unsupported, Rsa, EcP256, EcP384 };
+enum class KeyType : uint8_t { Unsupported, Rsa, EcP256, EcP384, EcP521, Ed25519 };
 enum class SignatureAlgorithm : uint8_t {
   Unknown,
   RsaSha1, RsaSha256, RsaSha384, RsaSha512,
   RsaPssSha256, RsaPssSha384, RsaPssSha512,
   EcdsaSha1, EcdsaSha256, EcdsaSha384, EcdsaSha512,
+  Ed25519,                             // RFC 8410: PureEdDSA over the TBSCertificate, no prehash
 };
 
 struct Certificate {
@@ -51,7 +54,8 @@ struct Certificate {
   uint64_t not_before = 0, not_after = 0;   // seconds since 1970
   KeyType key_type = KeyType::Unsupported;
   ConstByteView rsa_modulus, rsa_exponent;
-  ConstByteView ec_point;
+  ConstByteView ec_point;              // EC keys: the SEC1 point (also kept for curves this code does not know)
+  ConstByteView ed25519_key;           // Ed25519 keys: the 32 byte public key
   bool has_basic_constraints = false, is_ca = false;
   int32_t path_length = -1;            // -1: no limit
   bool has_key_usage = false;
@@ -93,8 +97,15 @@ uint64_t unix_time(uint32_t year, uint32_t month, uint32_t day, uint32_t hour, u
 // Checks that `cert` was signed by the key in `issuer`.
 CertStatus verify_signature(const Certificate& cert, const Certificate& issuer);
 // Checks a signature made with a certificate's key over a digest already computed (what TLS does with the handshake signature).
-// `ecdsa_der` is a DER ECDSA-Sig-Value. For RSA, `padding` selects PKCS#1 v1.5 or PSS.
+// `ecdsa_der` is a DER ECDSA-Sig-Value (P-256, P-384, P-521 keys). For RSA, `padding` selects PKCS#1 v1.5 or PSS. Always false for
+// Ed25519 keys, which sign messages, not digests (verify_ed25519_signature).
 bool verify_digest_signature(const Certificate& signer, bool ecdsa, RsaPadding padding, HashKind hash, const uint8_t* digest, ConstByteView signature);
+// Checks an Ed25519 signature (64 bytes) made with the certificate's key over `message` itself (RFC 8032 PureEdDSA: TLS's ed25519 scheme,
+// IKEv2's RFC 8420 AUTH). False if the key is not Ed25519.
+bool verify_ed25519_signature(const Certificate& signer, ConstByteView message, ConstByteView signature);
+// The curve of an EC key type (P256 for the others; check key_is_ec first).
+bool key_is_ec(KeyType type);
+EcCurve key_curve(KeyType type);
 // Splits a DER ECDSA-Sig-Value into the integers' bytes (without the leading zero a positive INTEGER may carry).
 bool parse_ecdsa_signature(ConstByteView der, ConstByteView* r, ConstByteView* s);
 

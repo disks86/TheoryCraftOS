@@ -63,6 +63,46 @@ static CertStatus verify(const Der& chain, const Der& anchors, VerifyOptions opt
   return verify_chain(v.data(), static_cast<uint32_t>(v.size()), store, options);
 }
 
+namespace ipsec_vectors {
+#include "IpsecAuthVectors.inc"   // P-521, Ed25519 and Ed448 certificates made with OpenSSL (tests/data/make_ipsec_auth_vectors.py)
+}
+
+// P-521 and Ed25519 (RFC 8410) keys and signatures; Ed448 is not implemented and is refused.
+static void test_p521_ed25519(HeapAllocator& alloc) {
+  using namespace ipsec_vectors;
+  TrustStore pems(alloc);
+  const char* texts[] = {k_ca521_cert, k_caed_cert, k_ca448_cert, k_p521_leaf_cert, k_ed_leaf_cert, k_rsa_leaf_cert, k_ed_by_p521_cert, k_p256_by_ed448_cert};
+  for (const char* t : texts) CHECK(pems.add_pem(t, strlen(t)) == 1);
+  Certificate c[8];
+  for (uint32_t i = 0; i < 8; ++i) CHECK(parse_certificate(pems.at(i), &c[i]) == CertStatus::Ok);
+  CHECK(c[0].key_type == KeyType::EcP521 && c[0].sig_alg == SignatureAlgorithm::EcdsaSha512 && c[0].ec_point.size() == 133);
+  CHECK(c[1].key_type == KeyType::Ed25519 && c[1].sig_alg == SignatureAlgorithm::Ed25519 && c[1].ed25519_key.size() == 32);
+  CHECK(c[2].key_type == KeyType::Unsupported && c[2].sig_alg == SignatureAlgorithm::Unknown);
+  CHECK(verify_signature(c[0], c[0]) == CertStatus::Ok && verify_signature(c[1], c[1]) == CertStatus::Ok);
+  CHECK(verify_signature(c[3], c[0]) == CertStatus::Ok && verify_signature(c[4], c[1]) == CertStatus::Ok && verify_signature(c[5], c[1]) == CertStatus::Ok);
+  CHECK(verify_signature(c[6], c[0]) == CertStatus::Ok && verify_signature(c[6], c[1]) == CertStatus::BadSignature);
+  CHECK(verify_signature(c[3], c[1]) == CertStatus::BadSignature && verify_signature(c[2], c[2]) == CertStatus::UnsupportedAlgorithm);
+  VerifyOptions o;
+  o.now = unix_time(2026, 12, 9, 0, 0, 0);
+  o.hostname = "vpn.example.test";
+  auto chain = [&](uint32_t leaf, uint32_t anchor) {
+    TrustStore trust(alloc);
+    CHECK(trust.add(pems.at(anchor)));
+    const ConstByteView v = pems.at(leaf);
+    return verify_chain(&v, 1, trust, o);
+  };
+  CHECK(chain(3, 0) == CertStatus::Ok);
+  CHECK(chain(4, 1) == CertStatus::Ok);
+  CHECK(chain(5, 1) == CertStatus::Ok);
+  CHECK(chain(6, 0) == CertStatus::Ok);
+  CHECK(chain(4, 0) == CertStatus::UntrustedRoot);
+  CHECK(chain(7, 2) == CertStatus::UnsupportedAlgorithm);
+  for (uint64_t n = 0; n < pems.at(4).size(); ++n) {
+    Certificate t;
+    CHECK(parse_certificate(pems.at(4).first(n), &t) == CertStatus::Malformed);
+  }
+}
+
 int main() {
   HeapAllocator alloc;
   VerifyOptions opt;
@@ -242,6 +282,7 @@ int main() {
       CHECK(verified + unsupported >= self_issued * 9 / 10);
     }
   }
+  test_p521_ed25519(alloc);
   CHECK(alloc.live == 0);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
