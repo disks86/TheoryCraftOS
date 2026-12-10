@@ -80,8 +80,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
   redirects in 5 minutes end the attempt. IPComp (RFC 3173) is off unless `ipcomp` is 1; packets of 90 bytes or more go
-  compressed when that makes them smaller. DEFLATE (RFC 2394) and LZS (RFC 2395) are offered, in the order `ipcomp_transforms` gives
-  (default `deflate,lzs`); LZJH (RFC 3051) is not, since it is defined only by ITU-T V.44, which is not available here. With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
+  compressed when that makes them smaller. DEFLATE (RFC 2394), LZS (RFC 2395) and LZJH (RFC 3051: the packet method of
+  ITU-T V.44, Annex B.1) are offered, in the order `ipcomp_transforms` gives (default `deflate,lzs,lzjh`: the server picks one it
+  has, DEFLATE, which strongSwan and Windows use, stays first, and offering the others costs only a notify each). With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
   new address or another network moves the SAs with UPDATE_SA_ADDRESSES; without it the tunnel ends as soon as the address changes and
   the manager connects again at once. The server's ADDITIONAL addresses (RFC 4555 3.4) are tried in turn when the current one stops
   answering. EAP-TLS, PEAP and EAP-TTLS run in the TLS peer shared with PPP (`Eap/EapTlsPeer`), and resume TLS sessions (TLS 1.3 tickets,
@@ -126,10 +127,17 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   page meant only for web browsers fails the same way.
 - **OpenConnect host scan (Cisco Secure Desktop):** a server that wants the CSD host scan before the sign-in (`<host-scan>`, or the
   legacy `<csd>` elements, of which this end takes the one for the platform it reports) is answered without Cisco's scanner, as
-  openconnect's `csd-post.sh` does, but with this computer's real state (`OpenConnect/HostScan.hpp`, `EndpointInfo.hpp`): the token
-  (or the ticket traded for one at `/+CSCOE+/sdesktop/token.xml?ticket=...&stub=0`), the server's list of checks from
-  `/CACHE/sdesktop/data.xml`, the report posted to `/+CSCOE+/sdesktop/scan.xml?reusebrowser=1` with the `sdesktop` cookie, the wait page
-  looked at once a second until the server has decided, and the sign-in started again with the cookie. **What is sent:**
+  openconnect's `csd-post.sh` does, but with this computer's real state (`OpenConnect/HostScan.hpp`, `EndpointInfo.hpp`): every cookie
+  dropped (as openconnect), the ticket traded for the report's token at `/+CSCOE+/sdesktop/token.xml?ticket=...&stub=0`, the server's
+  list of checks from `/CACHE/sdesktop/data.xml`, the report posted to `/+CSCOE+/sdesktop/scan.xml?reusebrowser=1` as `text/xml` with
+  that token in the `sdesktop` cookie (answered `TOKEN_SUCCESS`), the wait page looked at once a second with the sign-in's token as
+  the cookie while it is a page with `http-equiv="refresh"` (a redirect, an XML document or an empty page ends the wait, anything else
+  is an error, as openconnect), and the sign-in started again with the cookie; each auth-reply after it carries `<host-scan-token>`,
+  and the `<host-scan>` elements the server keeps sending are ignored. The wire format follows openconnect's `csd-post.sh`, `auth.c`
+  and `http.c`, Cisco's DAP endpoint-attribute table and two published server exchanges; `HostScan.cpp`'s header cites the source of
+  each part. Still without a public source: how Cisco's own scanner writes a registry entry beyond the `exists`, `type` ("dword" or
+  "string") and `value` attributes the DAP table names (the `{}` line, the order, a dword in decimal), the eight lower-case hex digits
+  of `crc32`, and any scan.xml status other than `TOKEN_SUCCESS` (taken as a refusal). **What is sent:**
   `endpoint.os.version` "TheoryCraftOS" and `endpoint.os.architecture` (the kernel has no release number, so no service pack),
   `endpoint.policy.location` "Default", `endpoint.device.protection` "none", `endpoint.device.hostname` (the node name, `tcos`), each
   physical adapter's `endpoint.device.MAC` (unless `csd_mac` is 0), and for each check of data.xml whether it is there: a file
@@ -138,9 +146,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   `..` names nothing here), a registry key or value of the Windows programs' registry (`endpoint.registry[..]`: exists, and a value's
   type and value), a running program (`endpoint.process[..]`). No antivirus, firewall or antispyware product is claimed (there is
   none), nor open ports or a scanner version; a check of another kind, or one that cannot be made, is left out of the report rather
-  than guessed. `csd` 0 refuses such servers (Unsupported). If the server refuses the report (`TOKEN_INVALID`), its policy turns the
-  computer away (its message), or it asks for the scan again after taking the report, the connection fails with Authentication and
-  the server's words. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
+  than guessed. `csd` 0 refuses such servers (Unsupported). If the server refuses the report (a status other than `TOKEN_SUCCESS`),
+  its policy turns the computer away (its message), or after the scan it offers nothing but the scan again, the connection fails with
+  Authentication and the server's words. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
   deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
   address and Always-On are logged but not acted on.
 - **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in, or from `/remote/index`) fails with Unsupported,
