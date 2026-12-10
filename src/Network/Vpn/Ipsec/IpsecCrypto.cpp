@@ -49,16 +49,16 @@ uint32_t encryption_key_bytes(Encryption e, uint16_t key_bits) {
 }
 
 uint32_t integrity_key_bytes(Integrity i) {
-  constexpr uint8_t kBytes[] = {0, 20, 32, 48, 64};
-  return static_cast<uint32_t>(i) < 5 ? kBytes[static_cast<uint32_t>(i)] : 0;
+  constexpr uint8_t kBytes[] = {0, 20, 32, 48, 64, 16};   // (HMAC-MD5-96: a 128-bit key, RFC 2403 3)
+  return static_cast<uint32_t>(i) < sizeof kBytes ? kBytes[static_cast<uint32_t>(i)] : 0;
 }
 uint32_t integrity_icv_bytes(Integrity i) {
-  constexpr uint8_t kBytes[] = {0, 12, 16, 24, 32};
-  return static_cast<uint32_t>(i) < 5 ? kBytes[static_cast<uint32_t>(i)] : 0;
+  constexpr uint8_t kBytes[] = {0, 12, 16, 24, 32, 12};
+  return static_cast<uint32_t>(i) < sizeof kBytes ? kBytes[static_cast<uint32_t>(i)] : 0;
 }
 static crypto::HashKind integrity_hash(Integrity i) {
   return i == Integrity::HmacSha1_96 ? crypto::HashKind::Sha1 : i == Integrity::HmacSha384_192 ? crypto::HashKind::Sha384
-       : i == Integrity::HmacSha512_256 ? crypto::HashKind::Sha512 : crypto::HashKind::Sha256;
+       : i == Integrity::HmacSha512_256 ? crypto::HashKind::Sha512 : i == Integrity::HmacMd5_96 ? crypto::HashKind::Md5 : crypto::HashKind::Sha256;
 }
 crypto::HashKind prf_hash(Prf p) {
   return p == Prf::HmacSha1 ? crypto::HashKind::Sha1 : p == Prf::HmacSha384 ? crypto::HashKind::Sha384 : p == Prf::HmacSha512 ? crypto::HashKind::Sha512
@@ -121,8 +121,8 @@ const char* encryption_name(Encryption e, uint16_t key_bits) {
   return "none";
 }
 const char* integrity_name(Integrity i) {
-  constexpr const char* kNames[] = {"none", "HMAC-SHA1-96", "HMAC-SHA256-128", "HMAC-SHA384-192", "HMAC-SHA512-256"};
-  return static_cast<uint32_t>(i) < 5 ? kNames[static_cast<uint32_t>(i)] : "none";
+  constexpr const char* kNames[] = {"none", "HMAC-SHA1-96", "HMAC-SHA256-128", "HMAC-SHA384-192", "HMAC-SHA512-256", "HMAC-MD5-96"};
+  return static_cast<uint32_t>(i) < sizeof kNames / sizeof kNames[0] ? kNames[static_cast<uint32_t>(i)] : "none";
 }
 const char* prf_name(Prf p) {
   constexpr const char* kNames[] = {"none", "PRF-HMAC-SHA1", "PRF-HMAC-SHA256", "PRF-HMAC-SHA384", "PRF-HMAC-SHA512"};

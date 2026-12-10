@@ -121,6 +121,8 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
                                             StringView error_cookie, String* value) override;
   network::vpn::WebSignInResult web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
                                                  String* page) override;
+  network::vpn::WebSignInResult web_sign_in_response(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                                     StringView header_marker, String* page, String* headers) override;
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -221,9 +223,13 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   // The single sign-on: where it starts and ends, the cookies that carry its token and its error, and how it went.
   String q_login_, q_final_, q_token_cookie_, q_error_cookie_;
   bool q_page_ = false;   // web_sign_in_page(): the answer is the final page's source, which must hold q_token_cookie_ (the marker)
+  // web_sign_in_response(): a response header of this name also marks the final page (else ""), and that response's header lines are
+  // given back too (answer_headers_)
+  String q_header_marker_, answer_headers_;
   network::vpn::WebSignInResult web_result_ = network::vpn::WebSignInResult::Cancelled;
   network::vpn::WebSignInResult start_web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url,
-                                                  StringView token, StringView error_cookie, bool page, String* value);
+                                                  StringView token, StringView error_cookie, bool page, String* value,
+                                                  StringView header_marker = StringView(), String* headers = nullptr);
   SignInBrowserSetup sign_in_setup_ = nullptr;
   UnixClock sign_in_clock_ = nullptr;
   void* sign_in_context_ = nullptr;

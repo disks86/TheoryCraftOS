@@ -124,6 +124,67 @@ bool js_string(StringView body, StringView name, String* out) {
   return false;   // (no closing quote)
 }
 
+// The value of a JavaScript assignment "name = 1;" (a number, or a number in quotes): the first place `name` stands alone (not as part of a
+// longer name) followed by a single '='. False if there is none or the value is not a number.
+bool js_number(StringView body, StringView name, uint32_t* out) {
+  auto identifier = [](char c) { return uint32_t((c | 0x20) - 'a') < 26 || uint32_t(c - '0') < 10 || c == '_' || c == '$'; };
+  for (uint64_t from = 0; from < body.size();) {
+    const uint64_t at = body.substr(from).find(name);
+    if (at == StringView::npos) return false;
+    const uint64_t start = from + at;
+    from = start + 1;
+    uint64_t i = start + name.size();
+    if ((start > 0 && (identifier(body[start - 1]) || body[start - 1] == '.')) || (i < body.size() && identifier(body[i]))) continue;
+    while (i < body.size() && (body[i] == ' ' || body[i] == '\t')) ++i;
+    if (i >= body.size() || body[i] != '=' || (i + 1 < body.size() && body[i + 1] == '=')) continue;
+    ++i;
+    while (i < body.size() && (body[i] == ' ' || body[i] == '\t' || body[i] == '"' || body[i] == '\'')) ++i;
+    uint64_t end = i;
+    while (end < body.size() && end - i < 10 && uint32_t(body[end] - '0') < 10) ++end;
+    if (end == i) return false;
+    uint64_t v = 0;
+    if (!body.substr(i, end - i).parse_uint(&v) || v > 0xFFFFFFFFull) return false;
+    *out = static_cast<uint32_t>(v);
+    return true;
+  }
+  return false;
+}
+
+// The text between "<name>" and the next "</" anywhere in `text` (the SAML result's page carries it inside an HTML comment, where an XML
+// reader does not look), trimmed; false if it is not there.
+bool raw_tag(StringView text, StringView name, StringView* value) {
+  for (uint64_t from = 0; from < text.size();) {
+    const uint64_t at = text.substr(from).find(name);
+    if (at == StringView::npos) return false;
+    const uint64_t start = from + at;
+    from = start + 1;
+    if (start == 0 || text[start - 1] != '<' || start + name.size() >= text.size() || text[start + name.size()] != '>') continue;
+    const uint64_t open = start + name.size() + 1;
+    const uint64_t close = text.substr(open).find("</");
+    if (close == StringView::npos) return false;
+    *value = text.substr(open, close).trimmed();
+    return true;
+  }
+  return false;
+}
+
+// The value of the first header called `name` (any case) in "Name: value\r\n" lines, trimmed; false if there is none.
+bool header_line(StringView headers, StringView name, StringView* value) {
+  StringView rest = headers;
+  while (!rest.empty()) {
+    const uint64_t end = rest.find('\n');
+    StringView line = end == StringView::npos ? rest : rest.first(end);
+    rest = end == StringView::npos ? StringView() : rest.substr(end + 1);
+    StringView n, v;
+    if (!line.split_once(':', &n, &v)) continue;
+    if (n.trimmed().equals_ignore_case(name)) {
+      *value = v.trimmed();
+      return true;
+    }
+  }
+  return false;
+}
+
 bool hex_key(StringView text, uint32_t bits, uint8_t* out, uint32_t capacity, uint32_t* length) {
   text = text.trimmed();
   if (text.starts_with("0x") || text.starts_with("0X")) text = text.substr(2);
@@ -345,7 +406,15 @@ bool classify_answer(StringView body, Answer* out) {
     html = r.is("html");
     if (!html) return true;
   }
-  // The old pages: JavaScript, bare or in an HTML body
+  // The old pages: JavaScript, bare or in an HTML body. The login page shows its change-password form (passwd, new-passwd,
+  // confirm-new-passwd) when the server sets isChangePasswdForm to 1: the password has expired, whatever respStatus says.
+  uint32_t change = 0;
+  if (js_number(body, "isChangePasswdForm", &change) && change == 1) {
+    out->kind = AnswerKind::PasswordChange;
+    if (!js_string(body, "changePasswordMsg", &out->message) || out->message.view().trimmed().empty()) (void)js_string(body, "respMsg", &out->message);
+    (void)js_string(body, "inputStr.value", &out->input);
+    return true;
+  }
   String status(out->message.allocator());
   if (!js_string(body, "respStatus", &status)) return true;
   (void)js_string(body, "respMsg", &out->message);
@@ -447,6 +516,110 @@ bool parse_login(StringView document, Options* session, Options* info, const cha
   return true;
 }
 
+namespace {
+
+// One <entry name="host[:port]"> of a gateway list, with its description and its priority for `region` (a priority-rule for the region
+// wins over one for "Any", which wins over the entry's own <priority>). The reader stands at the entry. Null with *ok true: an entry
+// without a name (left out); *ok false: out of memory.
+UniquePointer<PortalGateway> read_gateway_entry(xml::Reader& r, StringView region, allocators::IAllocator& a, bool* ok) {
+  *ok = true;
+  StringView raw;
+  if (!r.attribute_local("name", &raw)) return UniquePointer<PortalGateway>();
+  UniquePointer<PortalGateway> g = UniquePointer<PortalGateway>::make(a, a);
+  String name(a), t(a);
+  if (!g || !xml::append_decoded(&name, raw) || !g->name.assign(name.view().trimmed())) [[unlikely]] {
+    *ok = false;
+    return UniquePointer<PortalGateway>();
+  }
+  bool region_matched = false;
+  const uint32_t d4 = r.depth();
+  while (r.next_child(d4)) {
+    if (r.is("description")) {
+      if (!take_text(r, &g->description)) [[unlikely]] {
+        *ok = false;
+        return UniquePointer<PortalGateway>();
+      }
+    } else if (r.is("priority")) {
+      if (!take_text(r, &t)) [[unlikely]] {
+        *ok = false;
+        return UniquePointer<PortalGateway>();
+      }
+      uint32_t v = 0;
+      if (!region_matched && !g->has_priority && parse_number(t.view(), &v)) {
+        g->priority = v;
+        g->has_priority = true;
+      }
+    } else if (r.is("priority-rule")) {
+      const uint32_t d5 = r.depth();
+      while (r.next_child(d5)) {
+        if (!r.is("entry")) continue;
+        StringView rule_raw;
+        String rule(a);
+        if (!r.attribute_local("name", &rule_raw) || !xml::append_decoded(&rule, rule_raw)) continue;
+        const bool exact = !region.empty() && rule.view().trimmed().equals_ignore_case(region.trimmed());
+        const bool any = rule.view().trimmed().equals_ignore_case("Any");
+        if (!exact && !any) continue;
+        const uint32_t d6 = r.depth();
+        while (r.next_child(d6)) {
+          if (!r.is("priority")) continue;
+          if (!take_text(r, &t)) [[unlikely]] {
+            *ok = false;
+            return UniquePointer<PortalGateway>();
+          }
+          uint32_t v = 0;
+          if (!parse_number(t.view(), &v)) continue;
+          // a rule for this region wins over "Any"; the first of each counts
+          if (exact && !region_matched) {
+            g->priority = v;
+            g->has_priority = true;
+            region_matched = true;
+          } else if (any && !region_matched && !g->has_priority) {
+            g->priority = v;
+            g->has_priority = true;
+          }
+        }
+      }
+    }
+  }
+  if (g->name.empty()) return UniquePointer<PortalGateway>();
+  return g;
+}
+
+// A host name as the detection may name one: letters, digits, '-', '_' and '.', at most 253 characters.
+bool detection_host_ok(StringView host) {
+  if (host.empty() || host.size() > 253) return false;
+  for (char c : host)
+    if (!(uint32_t((c | 0x20) - 'a') < 26 || uint32_t(c - '0') < 10 || c == '-' || c == '_' || c == '.')) return false;
+  return true;
+}
+
+// An address the detection may name: not unspecified, loopback or multicast.
+bool detection_address_ok(const IpAddress& a) {
+  if (a.v6) {
+    bool loopback = a.ipv6.bytes[15] == 1;
+    for (uint32_t i = 0; i < 15; ++i) loopback &= a.ipv6.bytes[i] == 0;
+    return !a.ipv6.is_unspecified() && !loopback && a.ipv6.bytes[0] != 0xFF;
+  }
+  const uint8_t first = a.ipv4.octets[0];
+  return !a.ipv4.is_unspecified() && first != 127 && (first & 0xF0) != 0xE0;
+}
+
+// Adds one detection target when both halves are there and valid (and none of that family is there yet). False if memory ran out.
+bool add_detection(StringView address, StringView host, PortalConfig* out, allocators::IAllocator& a) {
+  IpAddress ip;
+  address = address.trimmed();
+  host = host.trimmed();
+  if (address.empty() || host.empty() || !parse_address(address, &ip) || !detection_address_ok(ip) || !detection_host_ok(host)) return true;
+  for (const UniquePointer<InternalHostCheck>& c : out->internal_checks)
+    if (c->address.v6 == ip.v6) return true;
+  UniquePointer<InternalHostCheck> check = UniquePointer<InternalHostCheck>::make(a, a);
+  if (!check || !check->host.assign(host)) [[unlikely]] return false;
+  check->address = ip;
+  return out->internal_checks.push_back(util::move(check));
+}
+
+}  // namespace
+
 bool parse_portal_config(StringView document, StringView region, PortalConfig* out) {
   constexpr uint32_t kMaxGateways = 64;
   allocators::IAllocator& a = out->portal_name.allocator();
@@ -469,65 +642,32 @@ bool parse_portal_config(StringView document, StringView region, PortalConfig* o
           uint32_t v = 0;
           if (parse_number(t.view(), &v)) out->hip_interval = v;
         }
+    } else if (r.is("internal-host-detection") || r.is("internal-host-detection-v6")) {
+      // <ip-address> and <host> (and in the first, <ipv6-address> and <ipv6-host>)
+      String ip4(a), host4(a), ip6(a), host6(a);
+      const uint32_t d = r.depth();
+      while (r.next_child(d)) {
+        String* target = r.is("ip-address") ? &ip4 : r.is("host") ? &host4 : r.is("ipv6-address") ? &ip6 : r.is("ipv6-host") ? &host6 : nullptr;
+        if (target && !take_text(r, target)) [[unlikely]] return false;
+      }
+      if (!add_detection(ip4.view(), host4.view(), out, a) || !add_detection(ip6.view(), host6.view(), out, a)) [[unlikely]] return false;
     } else if (r.is("gateways")) {
       const uint32_t d = r.depth();
       while (r.next_child(d)) {
-        if (!r.is("external")) continue;
+        const bool external = r.is("external");
+        if (!external && !r.is("internal")) continue;
+        List<UniquePointer<PortalGateway>>& list = external ? out->gateways : out->internal_gateways;
         const uint32_t d2 = r.depth();
         while (r.next_child(d2)) {
           if (!r.is("list")) continue;
           const uint32_t d3 = r.depth();
           while (r.next_child(d3)) {
             if (!r.is("entry")) continue;
-            StringView raw;
-            if (!r.attribute_local("name", &raw)) continue;
-            UniquePointer<PortalGateway> g = UniquePointer<PortalGateway>::make(a, a);
-            String name(a);
-            if (!g || !xml::append_decoded(&name, raw) || !g->name.assign(name.view().trimmed())) [[unlikely]] return false;
-            bool region_matched = false;
-            const uint32_t d4 = r.depth();
-            while (r.next_child(d4)) {
-              if (r.is("description")) {
-                if (!take_text(r, &g->description)) [[unlikely]] return false;
-              } else if (r.is("priority")) {
-                if (!take_text(r, &t)) [[unlikely]] return false;
-                uint32_t v = 0;
-                if (!region_matched && !g->has_priority && parse_number(t.view(), &v)) {
-                  g->priority = v;
-                  g->has_priority = true;
-                }
-              } else if (r.is("priority-rule")) {
-                const uint32_t d5 = r.depth();
-                while (r.next_child(d5)) {
-                  if (!r.is("entry")) continue;
-                  StringView rule_raw;
-                  String rule(a);
-                  if (!r.attribute_local("name", &rule_raw) || !xml::append_decoded(&rule, rule_raw)) continue;
-                  const bool exact = !region.empty() && rule.view().trimmed().equals_ignore_case(region.trimmed());
-                  const bool any = rule.view().trimmed().equals_ignore_case("Any");
-                  if (!exact && !any) continue;
-                  const uint32_t d6 = r.depth();
-                  while (r.next_child(d6)) {
-                    if (!r.is("priority")) continue;
-                    if (!take_text(r, &t)) [[unlikely]] return false;
-                    uint32_t v = 0;
-                    if (!parse_number(t.view(), &v)) continue;
-                    // a rule for this region wins over "Any"; the first of each counts
-                    if (exact && !region_matched) {
-                      g->priority = v;
-                      g->has_priority = true;
-                      region_matched = true;
-                    } else if (any && !region_matched && !g->has_priority) {
-                      g->priority = v;
-                      g->has_priority = true;
-                    }
-                  }
-                }
-              }
-            }
-            if (g->name.empty()) continue;
-            if (out->gateways.count() >= kMaxGateways) continue;
-            if (!out->gateways.push_back(util::move(g))) [[unlikely]] return false;
+            bool ok = true;
+            UniquePointer<PortalGateway> g = read_gateway_entry(r, region, a, &ok);
+            if (!ok) [[unlikely]] return false;
+            if (!g || list.count() >= kMaxGateways) continue;
+            if (!list.push_back(util::move(g))) [[unlikely]] return false;
           }
         }
       }
@@ -558,7 +698,7 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
   uint32_t include_count = 0;
   bool include_all = false;
   EspParameters& esp = out->esp;
-  bool esp_seen = false, esp_mode_ok = true, enc_known = true, hmac_known = true, md5 = false;
+  bool esp_seen = false, esp_mode_ok = true, enc_known = true, hmac_known = true;
   bool c2s_spi = false, s2c_spi = false, ekey_c2s = false, ekey_s2c = false, akey_c2s = false, akey_s2c = false;
   while (r.next_child(root)) {
     if (r.is("error")) return false;
@@ -681,7 +821,7 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
           const StringView h = t.view();
           if (h.equals("sha1")) esp.integrity = ipsec::Integrity::HmacSha1_96;
           else if (h.equals("sha256")) esp.integrity = ipsec::Integrity::HmacSha256_128;
-          else if (h.equals("md5")) md5 = true;
+          else if (h.equals("md5")) esp.integrity = ipsec::Integrity::HmacMd5_96;   // (RFC 2403)
           else if (!h.empty() && !h.equals("none")) hmac_known = false;
         } else if (r.is("c2s-spi") || r.is("s2c-spi")) {
           const bool c2s = r.is("c2s-spi");
@@ -726,8 +866,6 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
       esp.why = "the gateway wants an ESP mode other than esp-tunnel over UDP";
     } else if (!enc_known || esp.encryption == ipsec::Encryption::None) {
       esp.why = "the gateway chose an ESP cipher this end does not have";
-    } else if (!aead && md5) {
-      esp.why = "the gateway chose HMAC-MD5, which this end does not offer";
     } else if (!aead && (!hmac_known || esp.integrity == ipsec::Integrity::None || !akey_c2s || !akey_s2c)) {
       esp.why = "the gateway's ESP integrity algorithm or keys are missing or unknown";
     } else if (esp.c2s_encryption_bytes != ipsec::encryption_key_bytes(esp.encryption, esp.key_bits) ||
@@ -849,6 +987,52 @@ bool build_hip_report(const HipHost& host, String* out) {
 }
 
 // ---------------------------------------------------------------- SAML
+
+void SamlResult::wipe() {
+  status.wipe();
+  message.wipe();
+  user.wipe();
+  cookie_name.wipe();
+  cookie.wipe();
+}
+
+bool read_saml_result(StringView page, StringView headers, StringView cookie_name, SamlResult* out) {
+  out->wipe();
+  // (a value with control characters or blanks inside is not one: cookies and user names have none)
+  auto clean = [](StringView v) {
+    v = v.trimmed();
+    for (char c : v)
+      if (static_cast<uint8_t>(c) < 0x20 || c == 0x7F) return StringView();
+    return v;
+  };
+  auto take = [&](StringView name, StringView* value) {
+    StringView v;
+    if (header_line(headers, name, &v) && !clean(v).empty()) {
+      *value = clean(v);
+      return true;
+    }
+    if (raw_tag(page, name, &v) && !clean(v).empty()) {
+      *value = clean(v);
+      return true;
+    }
+    return false;
+  };
+  StringView v;
+  if (take("saml-auth-status", &v) && !out->status.assign(v)) [[unlikely]] return false;
+  if (take("saml-username", &v) && !out->user.assign(v)) [[unlikely]] return false;
+  if (raw_tag(page, "saml-message", &v) || header_line(headers, "saml-message", &v)) {
+    if (!out->message.assign(v.trimmed())) [[unlikely]] return false;
+  }
+  const StringView other = cookie_name.equals("prelogin-cookie") ? StringView("portal-userauthcookie") : StringView("prelogin-cookie");
+  const StringView names[] = {cookie_name, other};
+  for (StringView name : names) {
+    if (name.empty() || !take(name, &v)) continue;
+    if (v.equals_ignore_case("empty")) continue;   // (a portal says "empty" for no cookie)
+    if (!out->cookie_name.assign(name) || !out->cookie.assign(v)) [[unlikely]] return false;
+    break;
+  }
+  return true;
+}
 
 bool saml_url(StringView method, StringView request, String* out) {
   out->clear();

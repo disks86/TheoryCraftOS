@@ -183,6 +183,48 @@ static void test_macs_and_prf() {
     icv[11] ^= 1;
     CHECK(!m.verify(ConstByteView(reinterpret_cast<const uint8_t*>(hi), 8), ConstByteView(), ConstByteView(icv, 12)));
   }
+  // HMAC-MD5-96 (RFC 2403, for ESP only): the full HMAC-MD5 of RFC 2202's seven cases, truncated to 96 bits; a key of any other size
+  // than 128 bits is refused (RFC 2403 3).
+  {
+    struct Md5Case {
+      Bytes key, data;
+      const char* digest;
+    };
+    const std::string c3(50, '\xdd'), c4(50, '\xcd');
+    const char* big_key = "Test Using Larger Than Block-Size Key - Hash Key First";
+    const char* big_both = "Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data";
+    const Md5Case md5_cases[] = {
+        {Bytes(16, 0x0b), Bytes({'H', 'i', ' ', 'T', 'h', 'e', 'r', 'e'}), "9294727a3638bb1c13f48ef8158bfc9d"},
+        {Bytes({'J', 'e', 'f', 'e'}), Bytes(reinterpret_cast<const uint8_t*>("what do ya want for nothing?"), reinterpret_cast<const uint8_t*>("what do ya want for nothing?") + 28),
+         "750c783e6ab0b503eaa86e310a5db738"},
+        {Bytes(16, 0xaa), Bytes(c3.begin(), c3.end()), "56be34521d144c88dbb8c733f0e8b3f6"},
+        {from_hex("0102030405060708090a0b0c0d0e0f10111213141516171819"), Bytes(c4.begin(), c4.end()), "697eaf0aca3a3aea3a75164746ffaa79"},
+        {Bytes(16, 0x0c), Bytes(reinterpret_cast<const uint8_t*>("Test With Truncation"), reinterpret_cast<const uint8_t*>("Test With Truncation") + 20),
+         "56461ef2342edc00f9bab995690efd4c"},
+        {Bytes(80, 0xaa), Bytes(reinterpret_cast<const uint8_t*>(big_key), reinterpret_cast<const uint8_t*>(big_key) + 54), "6b1ab7fe4bd7bf8f0b62e6ce61b9d0cd"},
+        {Bytes(80, 0xaa), Bytes(reinterpret_cast<const uint8_t*>(big_both), reinterpret_cast<const uint8_t*>(big_both) + 73), "6f630fad67cda0ee1fb1f562db3aa53e"},
+    };
+    for (const Md5Case& mc : md5_cases) {
+      const Bytes full = from_hex(mc.digest);
+      // the HMAC itself (any key size, as RFC 2202 uses it)
+      CHECK(same(ConstByteView(full.data(), 16), hmac(crypto::HashKind::Md5, mc.key, mc.data)));
+      Mac m;
+      if (mc.key.size() != 16) {
+        CHECK(!m.set_key(Integrity::HmacMd5_96, view(mc.key)));
+        continue;
+      }
+      CHECK(m.set_key(Integrity::HmacMd5_96, view(mc.key)) && m.icv_bytes() == 12);
+      uint8_t icv[12];
+      const size_t half = mc.data.size() / 2;
+      m.compute(ConstByteView(mc.data.data(), half), ConstByteView(mc.data.data() + half, mc.data.size() - half), icv);
+      CHECK(same(ConstByteView(icv, 12), Bytes(full.begin(), full.begin() + 12)));
+      CHECK(m.verify(view(mc.data), ConstByteView(), ConstByteView(icv, 12)));
+      icv[0] ^= 0x80;
+      CHECK(!m.verify(view(mc.data), ConstByteView(), ConstByteView(icv, 12)));
+    }
+    CHECK(integrity_key_bytes(Integrity::HmacMd5_96) == 16 && integrity_icv_bytes(Integrity::HmacMd5_96) == 12);
+    CHECK(std::string(integrity_name(Integrity::HmacMd5_96)) == "HMAC-MD5-96" && ikev2_integrity_id(Integrity::HmacMd5_96) == 0);
+  }
   {
     Mac m;
     CHECK(!m.set_key(Integrity::HmacSha256_128, view(key)));   // (RFC 4868 2.1.1: the key is exactly 32 bytes)
@@ -362,7 +404,8 @@ static void test_esp() {
                {Encryption::ChaCha20Poly1305, 256, 28, 0, Integrity::None},
                {Encryption::AesCbc, 128, 12, 12, Integrity::HmacSha256_128},
                {Encryption::AesCbc, 256, 12, 2, Integrity::HmacSha1_96},
-               {Encryption::TripleDesCbc, 192, 3, 2, Integrity::HmacSha1_96}};
+               {Encryption::TripleDesCbc, 192, 3, 2, Integrity::HmacSha1_96},
+               {Encryption::AesCbc, 128, 12, 1, Integrity::HmacMd5_96}};   // (HMAC-MD5-96, RFC 2403: GlobalProtect's ESP)
   for (const Case& c : cases) {
     Suite s;
     s.encryption = c.e;

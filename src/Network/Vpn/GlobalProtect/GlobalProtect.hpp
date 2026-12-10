@@ -24,24 +24,31 @@
 //      in to them without the password again. A server that says it is no portal is used as a gateway itself.
 //   2. A gateway (the profile's `gateway`, the portal's best by priority, the only one, or the one the user picks): POST
 //      /ssl-vpn/prelogin.esp, then /ssl-vpn/login.esp with the credentials, one challenge after another (a one-time code, answered with
-//      the "inputStr" the gateway sent with it), until it answers with the session: the authcookie and the other arguments of its JNLP
+//      the "inputStr" the gateway sent with it; an expired password is changed when the server shows its change-password form: the old
+//      one in passwd, the new one in new-passwd and confirm-new-passwd), until it answers with the session: the authcookie and the other arguments of its JNLP
 //      answer. POST /ssl-vpn/getconfig.esp with them gives the addresses, netmask, DNS servers and suffixes, the routes to include and
 //      exclude, the MTU, the key lifetime and the ESP keys and SPIs of both directions.
 //   3. The HIP check: POST /ssl-vpn/hipreportcheck.esp; when the gateway wants a host information report, POST /ssl-vpn/hipreport.esp
 //      with one that describes this computer as it is (the system's name, the host name, its address in the VPN; no security products,
 //      because there are none to claim). Checked again every hip-report-interval (default an hour).
-//   4. The data: ESP (RFC 4303) in UDP to the gateway's port (4501) with the keys of getconfig (AES-128/256-CBC with HMAC-SHA1-96 or
-//      HMAC-SHA256-128, AES-128/256-GCM), proven to work by an ICMP echo inside ESP to the gateway's <gw-address> carrying the magic
+//   4. The data: ESP (RFC 4303) in UDP to the gateway's port (4501) with the keys of getconfig (AES-128/256-CBC with HMAC-SHA1-96,
+//      HMAC-SHA256-128 or HMAC-MD5-96, AES-128/256-GCM), proven to work by an ICMP echo (ICMPv6 to <gw-address-v6> when there is one and
+//      the tunnel has IPv6) inside ESP to the gateway's <gw-address> carrying the magic
 //      "monitor\0\0pan ha " payload, whose answer comes back the same way. When none comes within 5 seconds, or ESP falls silent later,
 //      the packets go through the HTTPS tunnel instead: GET /ssl-tunnel-connect.sslvpn?user=...&authcookie=..., "START_TUNNEL", then
 //      packets framed with a 16-byte header (magic 1a2b3c4d, EtherType, length) and keepalives every 10 seconds. (Opening the HTTPS tunnel
 //      makes the gateway drop the ESP keys, so ESP is tried again only with new keys.)
 //   5. New keys before the key lifetime ends (getconfig again), getconfig again after the connection dropped, and logout.esp when stopped.
 //
-// SAML: this client has no web view to run the identity provider's page in, so, as openconnect's external-browser flow does, the user is
-// shown the address of the sign-in page (for SAML POST, the page itself as a data: URL) to open in a web browser, and pastes what the
-// gateway shows at the end: the prelogin-cookie or portal-userauthcookie (the value alone, "name=value" pairs, or the page's
-// "<prelogin-cookie>...</prelogin-cookie>" text), with the saml-username when the profile has no user.
+// Internal gateways: before choosing a gateway, the portal's <internal-host-detection> host name is looked up over the physical networks;
+// when it is the address given with it, this computer is inside and one of the portal's internal gateways is used (internal=yes).
+//
+// SAML: the desktop's sign-in browser window runs the identity provider's pages (ISecretSource::web_sign_in_response) and hands back the
+// final response the provider posts to on the VPN server, whose headers or page carry saml-auth-status, saml-username and the
+// prelogin-cookie or portal-userauthcookie. Without a desktop, as openconnect's external-browser flow does, the user is shown the address
+// of the sign-in page (for SAML POST, the page itself as a data: URL) to open in a web browser, and pastes what the gateway shows at the
+// end: the cookie (the value alone, "name=value" pairs, or the page's "<prelogin-cookie>...</prelogin-cookie>" text), with the
+// saml-username when the profile has no user.
 //
 // As for AnyConnect there is no configuration file to import: a profile is the portal (or gateway) host, the user and the settings below.
 #pragma once
@@ -69,6 +76,10 @@ constexpr const char* kComputer = "computer";
 constexpr const char* kAppVersion = "app_version";
 // "0": do not send a HIP report when the gateway asks for one (it may then limit what the connection reaches). Default "1".
 constexpr const char* kHipReport = "hip_report";
+// "0": do not look for the internal network. Default "1": when the portal names an internal host (<internal-host-detection>: an address
+// and a host name), the host name is looked up over the physical networks; if it is that address, this computer is inside the company
+// network and one of the portal's internal gateways is used (internal=yes), else the external ones.
+constexpr const char* kInternalHostDetection = "internal_host_detection";
 // Accept the server's certificate only if it matches a pin (as OpenConnect's servercert): "pin-sha256:...", "sha256:...", "sha1:..." or
 // bare hex, one per line. "" (default): no pin.
 constexpr const char* kServerCert = "servercert";

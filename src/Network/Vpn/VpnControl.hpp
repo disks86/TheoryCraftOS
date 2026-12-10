@@ -53,6 +53,13 @@ class IVpnPrompter {
     (void)connection, (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
     return WebSignInResult::NoBrowser;
   }
+  // The same, with the final response's headers as well (see ISecretSource::web_sign_in_response). The default asks web_sign_in_page().
+  virtual WebSignInResult web_sign_in_response(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                               StringView header_marker, String* page, String* headers) {
+    (void)header_marker;
+    headers->clear();
+    return web_sign_in_page(connection, title, login_url, final_url, marker, page);
+  }
 
  protected:
   IVpnPrompter() = default;

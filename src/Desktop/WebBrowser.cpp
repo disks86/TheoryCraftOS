@@ -47,8 +47,9 @@ using filesystem::Status;
 
 // A page as it came: where from, what the server said it is, and its bytes.
 struct WebBrowser::Fetched {
-  explicit Fetched(allocators::IAllocator& allocator) : address(allocator), type(allocator), error(allocator), body(allocator) {}
+  explicit Fetched(allocators::IAllocator& allocator) : address(allocator), type(allocator), error(allocator), headers(allocator), body(allocator) {}
   String address, type, error;
+  String headers;   // the response's header lines as the server sent them ("Name: value\r\n" each; empty for files and built-in pages)
   ByteBuffer body;
   uint32_t status = 0;
 };
@@ -281,6 +282,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
       menu_link_(allocator),
       shown_title_(allocator),
       saved_(allocator),
+      saved_headers_(allocator),
       leave_dialog_(allocator),
       clear_dialog_(allocator),
       leave_target_(allocator),
@@ -490,6 +492,7 @@ void WebBrowser::on_window_gone(void* self, Control&) {
     b->current_.clear();
     b->referrer_.clear();
     b->saved_.clear();
+    b->saved_headers_.clear();
   }
   b->show_welcome();   // (unloads the page: pagehide and unload run, its media players and sounds are closed)
 }
@@ -723,6 +726,12 @@ bool WebBrowser::copy_page_source(ByteBuffer* out, uint64_t limit) {
   UiGuard lock(this);
   if (saved_.size() > limit) [[unlikely]] return false;
   return out->append(saved_.view());
+}
+
+bool WebBrowser::copy_response_headers(String* out, uint64_t limit) {
+  UiGuard lock(this);
+  if (saved_headers_.size() > limit) [[unlikely]] return false;
+  return out->append(saved_headers_.view());
 }
 
 void WebBrowser::ask_save() {
@@ -1070,7 +1079,7 @@ bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool s
   browser::header_value(result.headers.view(), "Content-Type", &type);
   page->type.assign(type);
   page->status = result.status;
-  if (!page->body.append(result.body.view())) [[unlikely]] {
+  if (!page->headers.assign(result.headers.view()) || !page->body.append(result.body.view())) [[unlikely]] {
     page->error.assign(kNoMemory);
     return false;
   }
@@ -1114,7 +1123,7 @@ bool WebBrowser::fetch_post(StringView address, Fetched* page) {
   browser::header_value(result.headers.view(), "Content-Type", &result_type);
   page->type.assign(result_type);
   page->status = result.status;
-  if (!page->body.append(result.body.view())) [[unlikely]] {
+  if (!page->headers.assign(result.headers.view()) || !page->body.append(result.body.view())) [[unlikely]] {
     page->error.assign(kNoMemory);
     return false;
   }
@@ -1288,8 +1297,10 @@ void WebBrowser::show(Fetched& page) {
   {   // what Save Page As writes: the page as it came (nothing for the page a new tab starts on)
     UiGuard lock(this);
     saved_.clear();
+    saved_headers_.clear();
     saved_html_ = is_html(page.type.view(), page.address.view(), body);
     if (!page.address.empty() && !saved_.append(page.body.view())) saved_.clear();
+    if (!page.address.empty() && !saved_headers_.assign(page.headers.view())) saved_headers_.clear();
   }
   load_timing_.clear();
   bool ok = true;

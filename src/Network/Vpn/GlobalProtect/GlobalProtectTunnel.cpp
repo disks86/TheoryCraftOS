@@ -163,7 +163,7 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   explicit GlobalProtectTunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), portal_host_(alloc_), host_(alloc_), clientos_(alloc_), computer_(alloc_), app_version_(alloc_), ca_(alloc_),
         user_(alloc_), password_(alloc_), alt_name_(alloc_), alt_secret_(alloc_), input_str_(alloc_), region_(alloc_),
-        portal_cookie_(alloc_), prelogon_cookie_(alloc_), reply_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
+        portal_cookie_(alloc_), prelogon_cookie_(alloc_), reply_(alloc_), new_password_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
         identity_(alloc_), body_(alloc_), request_text_(alloc_), session_(alloc_), info_(alloc_), packet_(alloc_) {}
 
   // (destroyed through UniquePointer::make_as's destroyer for this class: IVpnTunnel's destructor is protected and not virtual)
@@ -220,10 +220,15 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   bool ensure_user(const Prelogin& prelogin);
   bool ensure_password();
   bool saml_sign_in(const Prelogin& prelogin, StringView cookie_name);
+  bool ask_new_password(StringView reason);
+  bool password_change(const Answer& answer, bool portal);
+  bool password_changed();
+  bool inside_network(const PortalConfig& config);
   bool append_login_body(String* body);
   bool send_login(bool portal);
   bool handle_portal_config();
   bool choose_gateway(PortalConfig& config);
+  bool choose_from(List<UniquePointer<PortalGateway>>& gateways, bool internal);
   bool start_gateway(StringView entry);
   bool handle_gateway_login();
   bool http_error(StringView what, TunnelError fallback);
@@ -278,6 +283,13 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   String user_, password_, alt_name_, alt_secret_, input_str_, region_, portal_cookie_, prelogon_cookie_, reply_;
   bool password_loaded_ = false, saml_ = false, portal_saml_ = false, challenged_ = false;
   uint32_t challenges_ = 0;
+  // An expired password being changed: the new one (sent as new-passwd and confirm-new-passwd with the old one in passwd), kept until the
+  // server takes it, then saved as the password.
+  String new_password_;
+  bool changing_password_ = false;
+  uint32_t password_changes_ = 0;
+  // The portal's gateway in use is one of its internal ones (internal host detection found this computer inside): internal=yes.
+  bool internal_ = false;
   String certificate_pem_, private_key_pem_, key_password_;
   tls::ClientIdentity identity_;
 
@@ -343,6 +355,8 @@ void GlobalProtectTunnel::wipe_secrets() {
   prelogon_cookie_.wipe();
   input_str_.wipe();
   reply_.wipe();
+  new_password_.wipe();
+  changing_password_ = false;
   key_password_.wipe();
   private_key_pem_.wipe();
   request_text_.wipe();
@@ -837,32 +851,43 @@ bool GlobalProtectTunnel::saml_sign_in(const Prelogin& prelogin, StringView cook
   ok = ok && final_url.append("/");
   if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   bool from_browser = false;
-  switch (env_.secrets->web_sign_in_page("Single sign-on", url.view(), final_url.view(), "<saml-auth-status>", &answer)) {
+  String headers(alloc_);
+  // (the result is in the final page, in an HTML comment, or in that response's headers: the window watches for either)
+  switch (env_.secrets->web_sign_in_response("Single sign-on", url.view(), final_url.view(), "<saml-auth-status>", "saml-auth-status", &answer, &headers)) {
     case WebSignInResult::Done: from_browser = true; break;
     case WebSignInResult::Cancelled: return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
     case WebSignInResult::Refused: return fail(TunnelError::Authentication, "the single sign-on was refused");
     case WebSignInResult::NoBrowser: break;
   }
   if (from_browser) {
-    // <saml-auth-status>1</saml-auth-status> is success; anything else (-1) a refusal, with <saml-message> saying why
-    const StringView page = answer.view();
-    const uint64_t at = page.find("<saml-auth-status>");
-    StringView rest = at == StringView::npos ? StringView() : page.substr(at + 18);
-    const uint64_t end = rest.find('<');
-    if (end == StringView::npos || !rest.first(end).trimmed().equals("1")) [[unlikely]] {
-      const uint64_t m = page.find("<saml-message>");
+    // saml-auth-status 1 is success; anything else (-1) a refusal, with saml-message saying why
+    SamlResult result(alloc_);
+    const bool read = read_saml_result(answer.view(), headers.view(), cookie_name, &result);
+    answer.wipe();
+    headers.wipe();
+    if (!read) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+    if (!result.succeeded()) [[unlikely]] {
       Line line;
       line << "the single sign-on did not succeed";
-      if (m != StringView::npos) {
-        const StringView text = page.substr(m + 14);
-        const uint64_t close = text.find('<');
-        if (close != StringView::npos) line << ": " << text.first(close).trimmed();
-      }
-      answer.wipe();
+      if (!result.message.empty()) line << ": " << result.message.view();
+      result.wipe();
       return fail(TunnelError::Authentication, line.view());
     }
+    if (result.cookie.empty()) [[unlikely]] {
+      result.wipe();
+      return fail(TunnelError::Authentication, "the single sign-on's final page holds no prelogin-cookie or portal-userauthcookie");
+    }
     log("the single sign-on finished in the browser");
-  } else {
+    if (!alt_name_.assign(result.cookie_name.view()) || !alt_secret_.assign(result.cookie.view()) ||
+        (!result.user.empty() && !user_.assign(result.user.view()))) [[unlikely]] {
+      result.wipe();
+      return fail(TunnelError::Internal, "out of memory");
+    }
+    result.wipe();
+    saml_ = true;
+    return ensure_user(prelogin);
+  }
+  {   // no browser here: the user signs in elsewhere and pastes the result
     log("there is no browser here for the single sign-on; asking for its result");
     String prompt(alloc_);
     ok = prompt.append("This server signs in through a web page. Open this address in a web browser and sign in:\n\n") &&
@@ -888,8 +913,7 @@ bool GlobalProtectTunnel::saml_sign_in(const Prelogin& prelogin, StringView cook
   if (!parse_saml_paste(pasted, cookie_name, &alt_name_, &alt_secret_, &saml_user)) [[unlikely]] {
     answer.wipe();
     decoded.wipe();
-    return fail(TunnelError::Authentication, from_browser ? "the single sign-on's final page holds no prelogin-cookie or portal-userauthcookie"
-                                                    : "what was pasted holds no prelogin-cookie or portal-userauthcookie");
+    return fail(TunnelError::Authentication, "what was pasted holds no prelogin-cookie or portal-userauthcookie");
   }
   answer.wipe();
   decoded.wipe();
@@ -954,7 +978,7 @@ bool GlobalProtectTunnel::handle_prelogin(bool portal) {
 
 bool GlobalProtectTunnel::append_login_body(String* body) {
   char preferred[48];
-  bool ok = body->append("jnlpReady=jnlpReady&ok=Login&direct=yes&clientVer=4100&prot=https:&internal=no") &&
+  bool ok = body->append("jnlpReady=jnlpReady&ok=Login&direct=yes&clientVer=4100&prot=https:") && append_form(body, "internal", internal_ ? "yes" : "no") &&
             append_form(body, "ipv6-support", "yes") && append_form(body, "clientos", clientos_.view()) &&
             append_form(body, "os-version", kGlobalProtectSystemVersion) && append_form(body, "server", host_.view()) &&
             append_form(body, "computer", computer_.view());
@@ -966,9 +990,17 @@ bool GlobalProtectTunnel::append_login_body(String* body) {
   }
   if (!input_str_.empty()) ok = ok && append_form(body, "inputStr", input_str_.view());
   ok = ok && append_form(body, "user", user_.view());
-  if (challenged_) ok = ok && append_form(body, "passwd", reply_.view());   // (the answer to a challenge)
-  else if (saml_ && !alt_name_.empty()) ok = ok && append_form(body, alt_name_.view(), alt_secret_.view());
-  else ok = ok && append_form(body, "passwd", password_.view());
+  if (changing_password_) {
+    // (the login page's change-password form: the old password, the new one and its confirmation)
+    ok = ok && append_form(body, "passwd", password_.view()) && append_form(body, "new-passwd", new_password_.view()) &&
+         append_form(body, "confirm-new-passwd", new_password_.view());
+  } else if (challenged_) {
+    ok = ok && append_form(body, "passwd", reply_.view());   // (the answer to a challenge)
+  } else if (saml_ && !alt_name_.empty()) {
+    ok = ok && append_form(body, alt_name_.view(), alt_secret_.view());
+  } else {
+    ok = ok && append_form(body, "passwd", password_.view());
+  }
   return ok;
 }
 
@@ -994,7 +1026,7 @@ bool GlobalProtectTunnel::handle_portal_config() {
   const StringView document(body_.view());
   Answer answer(alloc_);
   if (!classify_answer(document, &answer)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
-  if (status_ != 200 && answer.kind != AnswerKind::Challenge) {
+  if (status_ != 200 && answer.kind != AnswerKind::Challenge && answer.kind != AnswerKind::PasswordChange) {
     if (answer.kind == AnswerKind::Error && gateway_fallback_ && error_means_no_such_server(answer.message.view())) {
       log("the portal says it is none; signing in to the server as a gateway");
       at_portal_ = false;
@@ -1024,11 +1056,13 @@ bool GlobalProtectTunnel::handle_portal_config() {
     challenged_ = true;
     return send_login(true);
   }
+  if (answer.kind == AnswerKind::PasswordChange) return password_change(answer, true);
   PortalConfig config(alloc_);
   if (!parse_portal_config(document, region_.view(), &config)) [[unlikely]] return fail(TunnelError::Protocol, "the portal's configuration is not GlobalProtect's");
   input_str_.wipe();
   reply_.wipe();
   challenged_ = false;
+  if (!password_changed()) return false;
   portal_saml_ = saml_;
   if (!portal_cookie_.assign(config.userauthcookie.view()) || !prelogon_cookie_.assign(config.prelogon_cookie.view())) [[unlikely]]
     return fail(TunnelError::Internal, "out of memory");
@@ -1040,35 +1074,84 @@ bool GlobalProtectTunnel::handle_portal_config() {
   return choose_gateway(config);
 }
 
+// Internal host detection, as the real client does it before choosing a gateway: the computer is inside the company network when a
+// detection target's host name, looked up over the physical networks (never through a tunnel), is the address the portal gives with it.
+bool GlobalProtectTunnel::inside_network(const PortalConfig& config) {
+  if (config.internal_checks.count() == 0) return false;
+  if (!settings().get_bool(globalprotect_keys::kInternalHostDetection, true)) {
+    log("internal host detection is turned off (internal_host_detection = 0): using the external gateways");
+    return false;
+  }
+  if (!env_.locator) {
+    log("internal host detection: no way to look up names here; taking this computer to be outside");
+    return false;
+  }
+  for (const UniquePointer<InternalHostCheck>& check : config.internal_checks) {
+    IpAddress found;
+    const bool resolved = env_.locator->resolve(check->host.view(), &found);
+    Line line;
+    line << "internal host detection: " << check->host.view();
+    if (!resolved) {
+      line << " was not found";
+    } else {
+      line << " is " << found << (found == check->address ? ", as the portal says: this computer is inside the company network" : "");
+      if (found != check->address) line << ", not " << check->address;
+    }
+    log(line.view());
+    if (resolved && found == check->address) return true;
+  }
+  return false;
+}
+
 bool GlobalProtectTunnel::choose_gateway(PortalConfig& config) {
-  if (config.gateways.count() == 0) [[unlikely]] return fail(TunnelError::Configuration, "the portal's configuration lists no gateways");
+  if (inside_network(config)) {
+    if (config.internal_gateways.count() == 0) [[unlikely]] {
+      // (the real client then shows the connection as internal and makes none)
+      return fail(TunnelError::Configuration,
+                  "this computer is inside the company network and the portal lists no internal gateways: no VPN connection is needed here");
+    }
+    internal_ = true;
+    Line line;
+    line << "connecting to an internal gateway (" << static_cast<uint64_t>(config.internal_gateways.count()) << " listed)";
+    log(line.view());
+    return choose_from(config.internal_gateways, true);
+  }
+  internal_ = false;
+  return choose_from(config.gateways, false);
+}
+
+bool GlobalProtectTunnel::choose_from(List<UniquePointer<PortalGateway>>& gateways, bool internal) {
+  if (gateways.count() == 0) [[unlikely]] return fail(TunnelError::Configuration, "the portal's configuration lists no gateways");
   auto label = [](const PortalGateway& g) { return g.description.empty() ? g.name.view() : g.description.view(); };
   auto find = [&](StringView wanted) -> const PortalGateway* {
     wanted = wanted.trimmed();
-    for (const UniquePointer<PortalGateway>& g : config.gateways)
+    for (const UniquePointer<PortalGateway>& g : gateways)
       if (g->name.view().equals_ignore_case(wanted) || g->description.view().equals_ignore_case(wanted)) return g.get();
     uint64_t index = 0;
-    if (!wanted.empty() && wanted.size() < 4 && wanted.parse_uint(&index) && index >= 1 && index <= config.gateways.count())
-      return config.gateways[index - 1].get();
+    if (!wanted.empty() && wanted.size() < 4 && wanted.parse_uint(&index) && index >= 1 && index <= gateways.count())
+      return gateways[index - 1].get();
     return nullptr;
   };
   const PortalGateway* chosen = nullptr;
   const StringView wanted = settings().get(globalprotect_keys::kGateway).trimmed();
   if (!wanted.empty()) {
     chosen = find(wanted);
-    if (!chosen) [[unlikely]] {
+    if (!chosen && !internal) [[unlikely]] {
       Line line;
       line << "the portal has no gateway \"" << wanted << "\"; it lists:";
-      for (const UniquePointer<PortalGateway>& g : config.gateways) line << " " << g->name.view();
+      for (const UniquePointer<PortalGateway>& g : gateways) line << " " << g->name.view();
       return fail(TunnelError::Configuration, line.view());
     }
-  } else if (config.gateways.count() == 1) {
-    chosen = config.gateways[0].get();
+    // (inside, the gateway setting names an external gateway: the internal ones are chosen as the portal ranks them)
+  }
+  if (chosen) {
+  } else if (gateways.count() == 1) {
+    chosen = gateways[0].get();
   } else {
     // The portal's ranking (the lowest priority first) when it picks one alone
     const PortalGateway* best = nullptr;
     bool tie = false;
-    for (const UniquePointer<PortalGateway>& g : config.gateways) {
+    for (const UniquePointer<PortalGateway>& g : gateways) {
       if (!g->has_priority) continue;
       if (!best || g->priority < best->priority) {
         best = g.get();
@@ -1081,9 +1164,9 @@ bool GlobalProtectTunnel::choose_gateway(PortalConfig& config) {
       chosen = best;
     } else {
       Line prompt;
-      prompt << "Gateway:";
+      prompt << (internal ? "Internal gateway:" : "Gateway:");
       uint64_t i = 0;
-      for (const UniquePointer<PortalGateway>& g : config.gateways) prompt << " " << ++i << " " << label(*g) << ";";
+      for (const UniquePointer<PortalGateway>& g : gateways) prompt << " " << ++i << " " << label(*g) << ";";
       String answer(alloc_);
       if (!env_.secrets->ask("Gateway", prompt.view(), false, &answer)) [[unlikely]] return fail(TunnelError::Cancelled, "no gateway was chosen");
       chosen = find(answer.view());
@@ -1091,13 +1174,79 @@ bool GlobalProtectTunnel::choose_gateway(PortalConfig& config) {
     }
   }
   Line line;
-  line << "gateway " << chosen->name.view();
+  line << (internal ? "internal gateway " : "gateway ") << chosen->name.view();
   if (!chosen->description.empty()) line << " (" << chosen->description.view() << ")";
   if (chosen->has_priority) line << ", priority " << uint64_t{chosen->priority};
   log(line.view());
   String entry(alloc_);
   if (!entry.assign(chosen->name.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   return start_gateway(entry.view());
+}
+
+// The server says the password has expired (its login page's change-password form): the user types a new one twice (asked again if the
+// two differ, three times at most). False if the user gave none.
+bool GlobalProtectTunnel::ask_new_password(StringView reason) {
+  for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+    String first(alloc_), second(alloc_);
+    Line prompt;
+    if (attempt) prompt << "The two passwords typed differed. ";
+    prompt << (reason.empty() ? StringView("The password has expired.") : reason) << " New password for " << user_.view() << ":";
+    const bool given = env_.secrets->ask("New VPN password", prompt.view(), true, &first) && !first.view().empty() &&
+                       env_.secrets->ask("Confirm the new VPN password", "Type the new password again:", true, &second);
+    const bool same = given && first.view().equals(second.view());
+    const bool kept = same && new_password_.assign(first.view());
+    first.wipe();
+    second.wipe();
+    if (same) return kept || fail(TunnelError::Internal, "out of memory");
+    if (!given) return false;
+    log("the two new passwords differ; asking again");
+  }
+  return false;
+}
+
+// The answer to a sign-in is the change-password form: the login is sent again with the old password, the new one and its confirmation
+// (passwd, new-passwd, confirm-new-passwd), and the inputStr if the server gave one. A server that shows the form again (the new password
+// was not good enough) is answered the same way, a few times at most.
+bool GlobalProtectTunnel::password_change(const Answer& answer, bool portal) {
+  Line note;
+  note << "the " << (portal ? "portal" : "gateway") << " says the password must be changed";
+  if (!answer.message.empty()) note << ": " << answer.message.view();
+  log(note.view());
+  if (saml_ || (password_.empty() && !changing_password_)) [[unlikely]] {
+    Line line;
+    line << "the " << (portal ? "portal" : "gateway") << " wants a new password, but this sign-in has none to change"
+         << (answer.message.empty() ? StringView() : StringView(": ")) << answer.message.view();
+    return fail(TunnelError::Authentication, line.view());
+  }
+  if (++password_changes_ > 3) [[unlikely]] {
+    Line line;
+    line << "the " << (portal ? "portal" : "gateway") << " did not take the new password"
+         << (answer.message.empty() ? StringView() : StringView(": ")) << answer.message.view();
+    return fail(TunnelError::Authentication, line.view());
+  }
+  new_password_.wipe();
+  if (!ask_new_password(answer.message.view().trimmed())) return tunnel_finished(state_) ? false : fail(TunnelError::Cancelled, "no new password was given");
+  if (!input_str_.assign(answer.input.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  changing_password_ = true;
+  challenged_ = false;
+  reply_.wipe();
+  return send_login(portal);
+}
+
+// The server took the sign-in: a password that was being changed is the password from now on (the gateway after the portal signs in with
+// it), and the vault's copy is replaced if the profile saved it.
+bool GlobalProtectTunnel::password_changed() {
+  password_changes_ = 0;
+  if (!changing_password_) return true;
+  changing_password_ = false;
+  if (!password_.assign(new_password_.view())) [[unlikely]] {
+    new_password_.wipe();
+    return fail(TunnelError::Internal, "out of memory");
+  }
+  new_password_.wipe();
+  const bool saved = env_.secrets->update_secret(secrets::kPassword, password_.view());
+  log(saved ? "the password was changed; the saved password was replaced" : "the password was changed");
+  return true;
 }
 
 bool GlobalProtectTunnel::start_gateway(StringView entry) {
@@ -1152,7 +1301,8 @@ bool GlobalProtectTunnel::handle_gateway_login() {
   const StringView document(body_.view());
   Answer answer(alloc_);
   if (!classify_answer(document, &answer)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
-  if (status_ != 200 && answer.kind != AnswerKind::Challenge) return http_error("gateway sign-in", TunnelError::Protocol);
+  if (status_ != 200 && answer.kind != AnswerKind::Challenge && answer.kind != AnswerKind::PasswordChange)
+    return http_error("gateway sign-in", TunnelError::Protocol);
   if (answer.kind == AnswerKind::Error) [[unlikely]] {
     Line line;
     line << "the gateway refused the sign-in: " << answer.message.view();
@@ -1170,11 +1320,13 @@ bool GlobalProtectTunnel::handle_gateway_login() {
     challenged_ = true;
     return send_login(false);
   }
+  if (answer.kind == AnswerKind::PasswordChange) return password_change(answer, false);
   session_.wipe();
   info_.wipe();
   const char* why = nullptr;
   if (!parse_login(document, &session_, &info_, &why)) [[unlikely]] return fail(TunnelError::Protocol, why ? why : "the gateway's answer is not a session");
   if (!session_.set("computer", computer_.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  if (!password_changed()) return false;
   // The credentials are not needed again: the session is the authcookie
   password_.wipe();
   alt_secret_.wipe();
@@ -1185,6 +1337,14 @@ bool GlobalProtectTunnel::handle_gateway_login() {
   line << "signed in to the gateway as " << session_.get("user");
   if (info_.has("authentication-source")) line << " (" << info_.get("authentication-source") << ")";
   log(line.view());
+  if (internal_ && !info_.get("connection-type").equals("tunnel")) {
+    // An internal gateway that gives no tunnel ("non-tunnel" or "internal"): this computer is inside and reaches the network directly. The
+    // real client keeps such a session only for the gateway's user identification and HIP checks; a VPN connection has nothing to carry.
+    Line line;
+    line << "this computer is inside the company network, and the internal gateway gives a session without a tunnel (connection type "
+         << info_.get("connection-type") << "): no VPN connection is needed here";
+    return fail(TunnelError::Configuration, line.view());
+  }
   if (!info_.get("connection-type").equals("tunnel")) {
     Line warn;
     warn << "the gateway gives a connection of type " << info_.get("connection-type") << ", not tunnel";
@@ -1205,9 +1365,10 @@ bool GlobalProtectTunnel::handle_gateway_login() {
 bool GlobalProtectTunnel::send_getconfig() {
   String body(alloc_);
   char preferred[48];
-  bool ok = body.append("client-type=1&protocol-version=p1&internal=no") && append_form(&body, "app-version", app_version_.view()) &&
+  bool ok = body.append("client-type=1&protocol-version=p1") && append_form(&body, "internal", internal_ ? "yes" : "no") &&
+            append_form(&body, "app-version", app_version_.view()) &&
             append_form(&body, "ipv6-support", "yes") && append_form(&body, "clientos", clientos_.view()) &&
-            append_form(&body, "os-version", kGlobalProtectSystemVersion) && append_form(&body, "hmac-algo", "sha1,sha256") &&
+            append_form(&body, "os-version", kGlobalProtectSystemVersion) && append_form(&body, "hmac-algo", "sha1,md5,sha256") &&
             append_form(&body, "enc-algo", "aes-128-cbc,aes-256-cbc,aes-128-gcm,aes-256-gcm");
   // After the first configuration: ask for the same addresses again
   const bool again = ever_up_ && !addresses_.ipv4.is_unspecified();
@@ -1392,12 +1553,13 @@ bool GlobalProtectTunnel::begin_data() {
 bool GlobalProtectTunnel::start_esp() {
   const EspParameters& p = config_.esp;
   // The probe goes to <gw-address> from this end's address of that family
-  if (config_.has_gw_v4 && config_.has_ipv4) {
-    probe_target_ = IpAddress(config_.gw_v4);
-    probe_source_ = IpAddress(addresses_.ipv4);
-  } else if (config_.has_gw_v6 && config_.has_ipv6) {
+  // (IPv6 first when both are there, as openconnect chooses)
+  if (config_.has_gw_v6 && config_.has_ipv6) {
     probe_target_ = IpAddress(config_.gw_v6);
     probe_source_ = IpAddress(addresses_.ipv6);
+  } else if (config_.has_gw_v4 && config_.has_ipv4) {
+    probe_target_ = IpAddress(config_.gw_v4);
+    probe_source_ = IpAddress(addresses_.ipv4);
   } else {
     log("ESP: the gateway gave no address to probe (gw-address); packets go through the HTTPS tunnel");
     return false;
