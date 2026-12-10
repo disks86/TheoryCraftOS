@@ -158,6 +158,9 @@ struct Ikev2ServerConfig {
   bool split = false;
   bool fragmentation = true;           // announce and use IKE fragmentation
   bool fragment_auth_response = false; // send the last IKE_AUTH answer in fragments
+  // IKEv2 over TCP (RFC 9329): listen on TCP 4500; ignore everything over UDP (a network that blocks it).
+  bool tcp = false;
+  bool block_udp = false;
   bool rfc7427 = true;                 // announce SIGNATURE_HASH_ALGORITHMS and sign with method 14 (else method 1)
   bool give_ipv6 = true;
   std::vector<std::string> more_domains;   // INTERNAL_DNS_DOMAIN attributes after "corp.example.test" (split DNS, RFC 8598)
@@ -235,6 +238,21 @@ class Ikev2Server {
   Bytes redirected_from;                 // the REDIRECTED_FROM data of the last IKE_SA_INIT (empty: none)
   std::function<void()> on_redirect;     // called right after a redirect is sent
   IpAddress client_address() const { return client_; }
+  // IKE over TCP: connections accepted, messages and packets over them, a connection that did not start with "IKETCP", UDP messages
+  // that came while UDP was blocked, keepalives seen over TCP.
+  int tcp_connections = 0, tcp_ike_in = 0, tcp_esp_in = 0, udp_blocked = 0;
+  bool tcp_bad_prefix = false;
+  bool over_tcp() const { return on_tcp_; }
+  // Drops the TCP connection at once (a reset), as a NAT or middlebox that forgets it would.
+  void break_tcp() {
+    if (tcp_conn_) tcp_conn_->abort();
+    tcp_conn_ = SharedPointer<ITcpSocket>();
+  }
+  // Sends a frame with a length of 0 (RFC 9329 3: the client must drop the connection).
+  void send_bad_tcp_length() {
+    const uint8_t zero[2] = {0, 0};
+    if (tcp_conn_) tcp_conn_->send(ConstByteView(zero));
+  }
   Ikev2ServerConfig& config() { return cfg_; }
   Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
   std::string client_identity, eap_identity, changed_password;
@@ -266,15 +284,100 @@ class Ikev2Server {
       assert(key_->load(StringView(cfg_.key_pem), StringView()) == network::vpn::ipsec::LocalKey::Status::Ok);
     }
   }
-  ~Ikev2Server() { sockets_.close(); }
+  ~Ikev2Server() {
+    sockets_.close();
+    if (tcp_conn_) tcp_conn_->abort();
+    if (tcp_listen_) tcp_listen_->close();
+  }
+
+  // ---- IKE over TCP (RFC 9329), written from the RFC: "IKETCP", then 2-byte lengths (counting themselves); IKE behind four zero bytes.
+  SharedPointer<ITcpSocket> tcp_listen_, tcp_conn_;
+  Bytes tcp_in_;
+  bool tcp_prefix_ok_ = false, on_tcp_ = false;
+  void tcp_frame(const Bytes& marker, const Bytes& m) {
+    if (!tcp_conn_ || !tcp_conn_->is_connected()) return;
+    Bytes f;
+    w16(f, static_cast<uint32_t>(2 + marker.size() + m.size()));
+    append(f, marker);
+    append(f, m);
+    size_t at = 0;
+    for (int spins = 0; at < f.size() && spins < 1000; ++spins) {
+      at += tcp_conn_->send(ConstByteView(f.data() + at, f.size() - at));
+      if (at < f.size()) bed_.lan.b.poll();
+    }
+  }
+  void out_ike(const Bytes& m, const IpAddress& to, uint16_t port, bool natt) {
+    if (on_tcp_) return tcp_frame(Bytes{0, 0, 0, 0}, m);
+    if (!cfg_.block_udp) sockets_.send_ike(m, to, port, natt);
+  }
+  void out_esp(const Bytes& p, const IpAddress& to, uint16_t port, bool encapsulated) {
+    if (on_tcp_) return tcp_frame(Bytes{}, p);
+    if (!cfg_.block_udp) sockets_.send_esp(p, to, port, encapsulated);
+  }
+  void poll_tcp() {
+    if (!cfg_.tcp) return;
+    if (!tcp_listen_) {
+      tcp_listen_ = bed_.lan.b.tcp_open();
+      assert(tcp_listen_ && tcp_listen_->listen(4500));
+    }
+    for (SharedPointer<ITcpSocket> c; (c = tcp_listen_->accept());) {
+      // (6.1: a new connection for the same IKE SA replaces the old one.)
+      if (tcp_conn_) tcp_conn_->abort();
+      tcp_conn_ = c;
+      tcp_in_.clear();
+      tcp_prefix_ok_ = false;
+      ++tcp_connections;
+    }
+    if (!tcp_conn_) return;
+    uint8_t chunk[4096];
+    for (uint32_t n; (n = tcp_conn_->receive(ByteView(chunk))) > 0;) tcp_in_.insert(tcp_in_.end(), chunk, chunk + n);
+    if (!tcp_prefix_ok_) {
+      if (tcp_in_.size() < 6) return;
+      if (std::memcmp(tcp_in_.data(), "IKETCP", 6) != 0) {
+        tcp_bad_prefix = true;
+        break_tcp();
+        return;
+      }
+      tcp_prefix_ok_ = true;
+      tcp_in_.erase(tcp_in_.begin(), tcp_in_.begin() + 6);
+    }
+    while (tcp_in_.size() >= 2) {
+      const size_t length = r16(tcp_in_.data());
+      if (length < 2) {
+        break_tcp();
+        return;
+      }
+      if (tcp_in_.size() < length) return;
+      const Bytes m(tcp_in_.begin() + 2, tcp_in_.begin() + length);
+      tcp_in_.erase(tcp_in_.begin(), tcp_in_.begin() + length);
+      if (dead || m.empty()) continue;
+      on_tcp_ = true;
+      last_from_ = client_ = tcp_conn_->remote_ip();
+      last_port_ = client_natt_port_ = tcp_conn_->remote_port();
+      if (m.size() >= 4 && r32(m.data()) == 0) {
+        ++tcp_ike_in;
+        handle_ike(Bytes(m.begin() + 4, m.end()), true);
+      } else {
+        ++tcp_esp_in;
+        handle_esp(m);
+      }
+      if (!tcp_conn_) return;
+    }
+  }
 
   void poll() {
     Bytes data;
     IpAddress from;
     uint16_t port = 0;
     bool on_natt = false;
+    poll_tcp();
     for (ServerSockets::Kind k; (k = sockets_.receive(&data, &from, &port, &on_natt)) != ServerSockets::Kind::None;) {
       if (dead) continue;
+      if (cfg_.block_udp) {
+        ++udp_blocked;
+        continue;
+      }
+      on_tcp_ = false;
       last_from_ = from;
       last_port_ = port;
       // (With MOBIKE agreed, the client's address changes only through UPDATE_SA_ADDRESSES: RFC 4555 3.5.)
@@ -305,22 +408,22 @@ class Ikev2Server {
         w16(payload, current_->cpi_out);
         append(payload, compressed);
         last_esp_out = current_->out.seal(108, payload, random_);
-        sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+        out_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
         ++esp_out;
         ++ipcomp_out;
         return true;
       }
     }
     last_esp_out = current_->out.seal(next, bytes(packet), random_);
-    sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+    out_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
     ++esp_out;
     return true;
   }
-  void replay_last_esp() { sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_); }
+  void replay_last_esp() { out_esp(last_esp_out, client_, client_natt_port_, encapsulate_); }
   void send_tampered_esp() {
     Bytes p = last_esp_out;
     p[p.size() / 2] ^= 0x40;
-    sockets_.send_esp(p, client_, client_natt_port_, encapsulate_);
+    out_esp(p, client_, client_natt_port_, encapsulate_);
   }
   // Rekeys the ESP SA from this end (RFC 7296 1.3.3).
   void start_child_rekey() {
@@ -378,7 +481,7 @@ class Ikev2Server {
   void send_raw_esp(uint8_t next, const Bytes& payload) {
     if (!current_) return;
     last_esp_out = current_->out.seal(next, payload, random_);
-    sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+    out_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
   }
   uint16_t client_cpi() const { return current_ ? current_->cpi_out : 0; }
   uint8_t ipcomp_transform() const { return current_ ? current_->transform : 0; }
@@ -715,7 +818,7 @@ class Ikev2Server {
     return true;
   }
   void send_datagrams(const std::vector<Bytes>& d, bool on_natt) {
-    for (const Bytes& m : d) sockets_.send_ike(m, client_, on_natt ? client_natt_port_ : client_ike_port_, on_natt);
+    for (const Bytes& m : d) out_ike(m, client_, on_natt ? client_natt_port_ : client_ike_port_, on_natt);
   }
   bool on_natt_ = false;
   void respond(Sa& sa, uint8_t exchange, uint32_t mid, const Chain& c, bool fragment = false) {
@@ -762,7 +865,7 @@ class Ikev2Server {
     const Bytes body = c.bytes();
     Bytes m = header(r64(request_header.data()), spi_r, 41, request_header[18], 0x20, r32(request_header.data() + 20), static_cast<uint32_t>(28 + body.size()));
     append(m, body);
-    sockets_.send_ike(m, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
+    out_ike(m, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
   }
 
   // ---- SA payloads
@@ -1086,7 +1189,7 @@ class Ikev2Server {
     if (!parse_payloads(m[16], m.data() + 28, m.size() - 28, &p)) return;
     const uint64_t spi_i = r64(m.data());
     if (sa_ && sa_->spi_i == spi_i && !msg1_.empty() && m == msg1_) {   // (a retransmission)
-      sockets_.send_ike(msg2_, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
+      out_ike(msg2_, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
       return;
     }
     ++sa_inits;
@@ -1222,7 +1325,7 @@ class Ikev2Server {
     msg1_ = m;
     msg2_ = header(spi_i, sa_->spi_r, c.first(), 34, 0x20, 0, static_cast<uint32_t>(28 + body.size()));
     append(msg2_, body);
-    sockets_.send_ike(msg2_, client_, from_port, on_natt_);
+    out_ike(msg2_, client_, from_port, on_natt_);
   }
 
   // ---- IKE_INTERMEDIATE (RFC 9242) with additional key exchanges (RFC 9370)

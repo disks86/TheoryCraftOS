@@ -261,6 +261,8 @@ constexpr uint32_t kMaxChildren = 4;
 // MOBIKE: the server's other addresses kept, and the retransmissions to the current address before the others are tried.
 constexpr uint32_t kMaxPeerAddresses = 8, kProbeAfterTries = 2;
 constexpr uint32_t kNonceBytes = 32;
+// RFC 9329 5.1, 7.1: retransmissions over UDP before the same goes over TCP.
+constexpr uint32_t kTcpFallbackTries = 2;
 
 // The TLS-based EAP methods run in eap::TlsPeer (Eap/EapTlsPeer.hpp, shared with PPP); the tunnel judges the EAP server's certificate,
 // answers PEAP's inner method (EAP-MSCHAPv2 or EAP-GTC) and makes EAP-TTLS's AVPs.
@@ -409,7 +411,14 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool force_encap_ = false, fragmentation_ = true, request_ipv6_ = true, rsa_pss_ = false, mobike_wanted_ = true, ipcomp_wanted_ = false,
        redirect_wanted_ = true, local_id_from_address_ = false;
   StringView eap_server_name_;
-  uint16_t nat_port_ = 4500;
+  uint16_t nat_port_ = 4500, tcp_port_ = 4500;
+  // IKEv2 over TCP (RFC 9329): the profile's choice, whether this connection fell back to it, and the reconnections made since the server
+  // last answered (6.1: this end, the originator, re-establishes a connection that breaks).
+  enum class TcpMode : uint8_t { Off, Fallback, Always };
+  TcpMode tcp_mode_ = TcpMode::Off;
+  bool tcp_chosen_ = false, tcp_nat_recheck_ = false;
+  uint32_t tcp_failures_ = 0;
+  uint64_t tcp_retry_at_ms_ = 0;
   uint32_t keepalive_ms_ = 20000, dpd_delay_ms_ = 30000, dpd_timeout_ms_ = 150000, retransmit_ms_ = 2000, retransmit_tries_ = 5;
   uint64_t ike_rekey_s_ = 14400, esp_rekey_s_ = 3600;
   uint32_t replay_window_ = 128, fragment_size_ = 1280, configured_mtu_ = 0;
@@ -503,7 +512,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   // identity and a hash of the settings that decide whom the server must be (so a changed CA or certificate never resumes an old session).
   TlsSessionCache own_sessions_;
   char session_name_[160] = {};
-  uint8_t receive_buffer_[2048] = {};
+  uint8_t receive_buffer_[65536] = {};   // (a whole IKE message over TCP, RFC 9329 3)
   uint8_t esp_buffer_[2048] = {};
   DhGroup child_group_ = DhGroup::None;   // the group for PFS on ESP rekeys, once the server named one
   uint64_t last_received_ms_ = 0, last_keepalive_ms_ = 0, ike_rekey_at_ms_ = 0, reauth_at_ms_ = 0, close_deadline_ms_ = 0;
@@ -593,6 +602,18 @@ bool Ikev2Tunnel::configure() {
   if (eap_server_name_.empty()) eap_server_name_ = server_name_;
   nat_port_ = static_cast<uint16_t>(s.get_uint(ipsec::keys::kNatTPort, 4500, 65535));
   if (nat_port_ == 0) nat_port_ = 4500;
+  {
+    const StringView tcp = s.get(ipsec::keys::kTcp).trimmed();
+    if (tcp.empty() || tcp.equals_ignore_case("no") || tcp.equals("0")) tcp_mode_ = TcpMode::Off;
+    else if (tcp.equals_ignore_case("fallback")) tcp_mode_ = TcpMode::Fallback;
+    else if (tcp.equals_ignore_case("always") || tcp.equals("1")) tcp_mode_ = TcpMode::Always;
+    else [[unlikely]] {
+      fail(TunnelError::Configuration, "tcp must be no, fallback or always");
+      return false;
+    }
+    tcp_port_ = static_cast<uint16_t>(s.get_uint(ipsec::keys::kTcpPort, 4500, 65535));
+    if (tcp_port_ == 0) tcp_port_ = 4500;
+  }
   keepalive_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kNatKeepalive, 20, 3600) * 1000);
   dpd_delay_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kDpdDelay, 30, 86400) * 1000);
   dpd_timeout_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kDpdTimeout, 150, 86400) * 1000);
@@ -776,11 +797,21 @@ bool Ikev2Tunnel::start() {
 
 void Ikev2Tunnel::begin_handshake() {
   const uint16_t port = env_.port ? env_.port : 500;
-  if (!transport_.open(*env_.transport, env_.server_address, port, nat_port_, port == nat_port_)) {
-    fail(TunnelError::Internal, "no UDP sockets for IKE");
-    return;
+  tcp_failures_ = 0;
+  tcp_nat_recheck_ = false;
+  if (tcp_mode_ == TcpMode::Always || tcp_chosen_) {
+    // (RFC 9329 6.1: the stream prefix, then IKE_SA_INIT; a new SPI and NAT detection with the TCP ports, 5.1.)
+    if (!transport_.open_tcp(*env_.transport, alloc_, env_.server_address, tcp_port_)) {
+      fail(TunnelError::Internal, "no TCP connection for IKE");
+      return;
+    }
+  } else {
+    if (!transport_.open(*env_.transport, env_.server_address, port, nat_port_, port == nat_port_)) {
+      fail(TunnelError::Internal, "no UDP sockets for IKE");
+      return;
+    }
+    if (!transport_.raw_esp()) force_encap_ = true;   // (no raw socket for ESP: everything goes in UDP)
   }
-  if (!transport_.raw_esp()) force_encap_ = true;   // (no raw socket for ESP: everything goes in UDP)
   // (an identity taken from this end's address follows it to another network or gateway)
   if (local_id_.empty() || local_id_from_address_) {
     local_id_ = identity_from_address(transport_.local_address());
@@ -803,7 +834,7 @@ void Ikev2Tunnel::begin_handshake() {
   server_certs_.clear();
   last_received_ms_ = env_.transport->now_ms();
   Line l;
-  l << "IKEv2: connecting to " << env_.server_name << " (" << auth_name(auth_, inner_) << ")";
+  l << "IKEv2: connecting to " << env_.server_name << " (" << auth_name(auth_, inner_) << (transport_.tcp() ? ", over TCP" : "") << ")";
   log(l.view());
   (void)send_sa_init();
 }
@@ -1008,7 +1039,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   const bool nat_t = saw_source && saw_destination;
   local_nat_ = nat_t && !destination_ok;
   const bool remote_nat = nat_t && !source_ok;
-  if ((force_encap_ || !transport_.raw_esp()) && !nat_t) {
+  if (!transport_.tcp() && (force_encap_ || !transport_.raw_esp()) && !nat_t) {
     fail(TunnelError::Unsupported, "ESP must be UDP-encapsulated here, but the server does not do NAT traversal");
     return;
   }
@@ -1050,7 +1081,10 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   l << ", " << prf_name(suite.prf) << ", " << dh_name(suite.group);
   for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
     if (suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(suite.addke[x]);
-  if (transport_.encapsulated()) {
+  if (transport_.tcp()) {
+    l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "") << "; over TCP port ";
+    l.num(tcp_port_);
+  } else if (transport_.encapsulated()) {
     l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "; UDP encapsulation forced") << ", NAT-T port ";
     l.num(nat_port_);
   }
@@ -2159,6 +2193,7 @@ void Ikev2Tunnel::follow_redirect(const Gateway& gateway) {
   env_.server_address = target;
   env_.transport = stack;
   state_ = TunnelState::Connecting;
+  tcp_chosen_ = false;   // (RFC 9329 7.2: the new gateway is tried over UDP first)
   begin_handshake();
 }
 
@@ -2480,7 +2515,8 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   d << "IKEv2 " << encryption_name(ike_->suite.encryption, ike_->suite.key_bits) << "; ESP " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) d << "/" << integrity_name(suite.integrity);
   if (child->cpi_out) d << ", IPComp " << ipcomp_name(child->ipcomp);
-  if (transport_.encapsulated()) d << ", NAT-T";
+  if (transport_.tcp()) d << ", over TCP";
+  else if (transport_.encapsulated()) d << ", NAT-T";
   const StringView dv = d.view();
   const uint64_t n = dv.size() < sizeof description_ - 1 ? dv.size() : sizeof description_ - 1;
   ArrayView<char>(description_, sizeof description_).first(n).copy_from(dv.chars().first(n));
@@ -2525,7 +2561,8 @@ void Ikev2Tunnel::wipe_handshake() {
 // ---------------------------------------------------------------- requests and responses
 
 uint32_t Ikev2Tunnel::fragment_limit() const {
-  if (!server_fragmentation_) return 0;
+  // (RFC 9329 7.5: no IKE fragments are sent over TCP; received ones are still put together.)
+  if (!server_fragmentation_ || transport_.tcp()) return 0;
   const uint32_t overhead = (env_.server_address.v6 ? 40 : 20) + 8 + (transport_.ike_on_nat_port() ? 4 : 0);
   const uint32_t limit = fragment_size_ > overhead ? fragment_size_ - overhead : 0;
   const uint32_t max = transport_.max_ike_message();
@@ -2629,6 +2666,7 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
   received_first_ = first;
   received_plain_ = chain;
   Payloads p;
+  tcp_failures_ = 0;   // (the server answers over this connection)
   last_received_ms_ = env_.transport->now_ms();
   if (!parse_chain(first, chain, &p)) {
     if (!response) (void)respond_notify(*sa, h, kNotifyInvalidSyntax, {});
@@ -3148,8 +3186,22 @@ void Ikev2Tunnel::timers() {
     const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Intermediate || pending_.purpose == Purpose::Auth ||
                            pending_.purpose == Purpose::AuthFinal;
     if (handshake) {
+      if (pending_.purpose == Purpose::SaInit && tcp_mode_ == TcpMode::Fallback && !transport_.tcp() &&
+          pending_.tries >= (retransmit_tries_ < kTcpFallbackTries ? retransmit_tries_ : kTcpFallbackTries)) {
+        // RFC 9329 5.1: UDP got no answer after retransmissions: the same from the start over TCP, with a new SPI.
+        Line l;
+        l << "IKEv2: no answer over UDP; trying TCP port ";
+        l.num(tcp_port_) << " (RFC 9329)";
+        log(l.view());
+        tcp_chosen_ = true;
+        pending_.purpose = Purpose::None;
+        transport_.close();
+        begin_handshake();
+        return;
+      }
       if (pending_.tries >= retransmit_tries_) {
-        if (pending_.purpose == Purpose::SaInit) fail(TunnelError::Unreachable, "the server does not answer IKE");
+        if (pending_.purpose == Purpose::SaInit)
+          fail(TunnelError::Unreachable, transport_.tcp() ? StringView("the server does not answer IKE over TCP") : StringView("the server does not answer IKE"));
         else fail(TunnelError::Timeout, "the server stopped answering during authentication");
         return;
       }
@@ -3174,8 +3226,36 @@ void Ikev2Tunnel::timers() {
         probe_next_address();
         if (tunnel_finished(state_)) return;
       }
+      if (pending_.purpose == Purpose::UpdateAddresses && tcp_mode_ != TcpMode::Off && !transport_.tcp() && pending_.tries >= kTcpFallbackTries) {
+        // RFC 9329 7.1: the address update got no answer over UDP: the same request over TCP (no new exchange); then another update
+        // with NAT detection over the TCP ports.
+        log("IKEv2: the address update got no answer over UDP; sending it over TCP (RFC 9329)");
+        if (!transport_.open_tcp(*env_.transport, alloc_, transport_.server(), tcp_port_)) [[unlikely]] {
+          fail(TunnelError::Internal, "no TCP connection for IKE");
+          return;
+        }
+        tcp_chosen_ = tcp_nat_recheck_ = true;
+      }
       send_datagrams(pending_.datagrams);
     }
+  }
+  if (transport_.tcp() && transport_.tcp_broken() && now >= tcp_retry_at_ms_) {
+    // RFC 9329 6.1: the SAs stay; this end connects again, then sends the request that was waiting again (6.2), or an address update
+    // (MOBIKE) or an empty INFORMATIONAL so that the server learns the new connection.
+    if (tcp_failures_ >= retransmit_tries_) {
+      fail(TunnelError::Unreachable, ike_ ? StringView("the TCP connection to the server keeps breaking") : StringView("the server does not take IKE over TCP"));
+      return;
+    }
+    ++tcp_failures_;
+    tcp_retry_at_ms_ = now + retransmit_ms_;
+    if (!stopping_) log("IKEv2: the TCP connection broke; connecting again");
+    if (!transport_.reconnect(*env_.transport)) [[unlikely]] {
+      fail(TunnelError::Internal, "no TCP connection for IKE");
+      return;
+    }
+    if (pending_.purpose != Purpose::None) send_datagrams(pending_.datagrams);
+    else if (state_ == TunnelState::Up && mobike_) want_update_ = true;
+    else if (state_ == TunnelState::Up) want_dpd_ = true;
   }
   if (stopping_) {
     if (now >= close_deadline_ms_) closed("IKEv2: disconnected");
@@ -3195,6 +3275,7 @@ void Ikev2Tunnel::timers() {
     reauthenticating_ = true;
     state_ = TunnelState::Connecting;
     transport_.close();
+    tcp_chosen_ = false;   // (RFC 9329 7.3: the transport is chosen as for a new IKE SA)
     begin_handshake();
     return;
   }
@@ -3219,6 +3300,10 @@ void Ikev2Tunnel::timers() {
   if (current_ && !current_->suite.esn && current_->out.sent() >= 0xF0000000ull) want_rekey_child_ = true;
   if (ike_rekey_at_ms_ && now >= ike_rekey_at_ms_) want_rekey_ike_ = true;
   if (dpd_delay_ms_ && now - last_received_ms_ >= dpd_delay_ms_) want_dpd_ = true;
+  if (pending_.purpose == Purpose::None && tcp_nat_recheck_) {
+    tcp_nat_recheck_ = false;
+    want_update_ = true;
+  }
   if (pending_.purpose == Purpose::None) {
     if (want_update_ && !here.is_unspecified()) {
       want_update_ = false;
@@ -3441,7 +3526,15 @@ void Ikev2Tunnel::handle_update_response(const Payloads& p) {
 
 bool Ikev2Tunnel::network_changed(INetworkStack& transport) {
   if (state_ != TunnelState::Up || !mobike_ || stopping_) return false;
-  if (!transport_.move_to(transport)) {
+  if (transport_.tcp() && tcp_mode_ == TcpMode::Fallback) {
+    // (RFC 9329 7.1: on a new network UDP is tried first; the update goes over TCP again if UDP gets no answer.)
+    if (!transport_.open(transport, transport_.server(), env_.port ? env_.port : 500, nat_port_, true)) {
+      fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
+      return false;
+    }
+    transport_.set_esp_encapsulation(true);
+    tcp_chosen_ = false;
+  } else if (!transport_.move_to(transport)) {
     fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
     return false;
   }

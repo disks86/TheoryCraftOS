@@ -1716,6 +1716,125 @@ static void test_ikev2_mobike_address_change() {
 }
 
 
+// ---- IKEv2 over TCP (RFC 9329)
+
+static void test_ikev2_tcp() {
+  {
+    // tcp=always on a network that blocks UDP: the stream prefix, framed IKE and ESP, no IKE fragments, no NAT keepalives.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Cert;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.tcp = cfg.block_udp = true;
+    cfg.mobike = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kNatKeepalive, "1");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 1 && v.server->over_tcp() && !v.server->tcp_bad_prefix && v.server->udp_blocked == 0);
+    CHECK(v.server->fragments_in == 0);
+    CHECK(v.logged("over TCP"));
+    CHECK(std::string(v.tunnel->description().data(), v.tunnel->description().size()).find("over TCP") != std::string::npos);
+    const int esp_before = v.server->tcp_esp_in;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->tcp_esp_in > esp_before && v.server->esp_out > 0);
+    // The connection is reset: the client connects again, says so with an address update (MOBIKE), and traffic flows again.
+    const int updates = v.server->address_updates;
+    v.server->break_tcp();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 2 && v.server->address_updates > updates; }, 15000));
+    CHECK(v.logged("the TCP connection broke"));
+    CHECK(v.bed->echo(5000));
+    // A length of 0 breaks the stream (3): dropped and opened again.
+    v.server->send_bad_tcp_length();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 3; }, 15000));
+    CHECK(v.bed->echo(5000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    // Rekeys go over the stream too.
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1; }, 10000));
+    CHECK(v.bed->echo(5000));
+    v.tunnel->stop();
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000));
+    CHECK(v.server->ike_deleted);
+  }
+  {
+    // Without MOBIKE, a new connection is announced with an empty INFORMATIONAL (6.1).
+    Ikev2ServerConfig cfg;
+    cfg.tcp = cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kMobike, "0");
+    CHECK_UP(v);
+    const int dpd = v.server->dpd_answered;
+    v.server->break_tcp();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 2 && v.server->dpd_answered > dpd; }, 15000));
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // tcp=fallback: UDP first; with no answer after two retransmissions, IKE_SA_INIT again over TCP.
+    Ikev2ServerConfig cfg;
+    cfg.tcp = cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.server->udp_blocked >= 3 && v.server->tcp_connections == 1 && v.logged("no answer over UDP"));
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // tcp=fallback when UDP works: TCP is never used (5.1: direct ESP or UDP is favoured).
+    Ikev2ServerConfig cfg;
+    cfg.tcp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 0 && !v.server->over_tcp());
+  }
+  {
+    // A server that takes no TCP: the attempt ends.
+    Ikev2ServerConfig cfg;
+    cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kRetransmitTimeout, "200");
+    v.set(ipsec::keys::kRetransmitTries, "3");
+    CHECK(!v.connect(60000));
+    CHECK(v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // A bad setting.
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "sometimes");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+  {
+    // MOBIKE with tcp=fallback: the network starts blocking UDP; the address update goes unanswered over UDP and is sent again over
+    // TCP (7.1), then repeated with NAT detection for the TCP ports.
+    Ikev2ServerConfig cfg;
+    cfg.tcp = true;
+    cfg.mobike = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 0);
+    v.server->config().block_udp = true;
+    CHECK(v.tunnel->network_changed(v.bed->lan.a));
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 1 && v.server->address_updates >= 2; }, 20000));
+    CHECK(v.logged("sending it over TCP"));
+    CHECK(v.bed->echo(5000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    // The next network: UDP first again, and it works now.
+    v.server->config().block_udp = false;
+    const int updates = v.server->address_updates;
+    CHECK(v.tunnel->network_changed(v.bed->lan.a));
+    CHECK(v.bed->run_until([&] { return v.server->address_updates > updates && !v.server->over_tcp(); }, 20000));
+    CHECK(v.bed->echo(5000));
+  }
+}
+
 // ---- redirects (RFC 5685)
 
 // What the manager does for a redirected tunnel: names looked up from a table, the moves counted.
@@ -2960,6 +3079,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
       {"test_ikev2_eap_tls_resumption", test_ikev2_eap_tls_resumption},
       {"test_ikev2_peap_resumption", test_ikev2_peap_resumption},
+      {"test_ikev2_tcp", test_ikev2_tcp},
       {"test_ikev2_eap_peap", test_ikev2_eap_peap},
       {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
       {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},
