@@ -258,11 +258,6 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
       }
     for (const NamedGroup& g : kGroups)
       if (token.equals_ignore_case(g.name)) {
-        // (IKEv2 keeps its Diffie-Hellman values in 256-byte buffers, so MODP-3072 and MODP-4096 are IKEv1's for now.)
-        if (!ikev1 && dh_shared_bytes(g.group) > 256) [[unlikely]] {
-          *why = "MODP-3072 and MODP-4096 are only available for L2TP/IPsec (IKEv1), not for IKEv2";
-          return false;
-        }
         add_unique(out->groups, &out->group_count, g.group);
         known = true;
       }

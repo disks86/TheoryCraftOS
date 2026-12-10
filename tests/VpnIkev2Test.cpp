@@ -303,9 +303,9 @@ static void test_dh() {
     const char* why = nullptr;
     CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why, true) && list.count == 1 &&
           list.items[0].group_count == 4 && list.items[0].groups[3] == DhGroup::Ecp521);
-    // (IKEv2 takes ECP-521 and MODP-1536, not the two largest MODP groups.)
+    // (IKEv2 takes every group too: its key exchange buffers hold MODP-4096.)
     CHECK(parse_proposals("aes256-sha256-modp1536-ecp521", ProposalKind::Ike, &list, &why) && list.items[0].group_count == 2);
-    CHECK(!parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && !parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
+    CHECK(parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
   }
 }
 
@@ -1764,6 +1764,75 @@ static void test_ikev2_ipcomp_not_agreed() {
   }
 }
 
+// The server's other addresses (RFC 4555 3.4-3.6): when the address in use stops answering, the request in flight goes to the others in
+// turn; the first that answers takes the connection (the manager is told, UPDATE_SA_ADDRESSES with COOKIE2 moves the SAs there).
+static void test_ikev2_mobike_server_addresses() {
+  {
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    cfg.additional_ipv6 = true;
+    V2 v(cfg);
+    TestLocator locator;
+    locator.stack = &v.bed->lan.a;
+    v.locator = &locator;
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.logged("2 other address(es): 10.0.0.9, fd00::9"));
+    CHECK(v.bed->echo(5000));
+    // The server is now only at 10.0.0.9.
+    move_server(v, 9);
+    const int updates = v.server->address_updates;
+    CHECK(v.bed->run_until([&] { return v.server->address_updates == updates + 1 && v.logged("the connection moved"); }, 30000));
+    CHECK(v.logged("does not answer at 10.0.0.2; trying its other addresses"));
+    CHECK(v.logged("the server answers at 10.0.0.9; moving the connection there"));
+    CHECK(locator.moves.size() == 1 && locator.moves[0] == IpAddress(Ipv4Address::make(10, 0, 0, 9)));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    CHECK(v.bed->echo(10000));
+    // A new list from the server replaces the old one; the address left (10.0.0.2) is not on it any more.
+    v.server->send_addresses({Bytes{10, 0, 0, 2}});
+    CHECK(v.bed->run_until([&] { return v.logged("1 other address(es): 10.0.0.2"); }, 5000));
+    // ... and back when 10.0.0.9 goes away.
+    move_server(v, 2);
+    CHECK(v.bed->run_until([&] { return v.logged("the server answers at 10.0.0.2"); }, 30000));
+    CHECK(v.bed->run_until([&] { return v.server->address_updates == updates + 2; }, 10000));
+    CHECK(locator.moves.size() == 2 && locator.moves[1] == IpAddress(Ipv4Address::make(10, 0, 0, 2)));
+    CHECK(v.bed->echo(10000));
+    if (v.tunnel->state() != TunnelState::Up) v.dump();
+  }
+  {
+    // NO_ADDITIONAL_ADDRESSES empties the list: a server that stops answering is then gone (dead peer detection), with nothing tried.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kDpdTimeout, "6");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.logged("1 other address(es): 10.0.0.9"));
+    v.server->send_addresses({});
+    CHECK(v.bed->run_until([&] { return v.logged("0 other address(es)"); }, 5000));
+    v.server->dead = true;
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 30000));
+    CHECK(v.tunnel->error() == TunnelError::Timeout);
+    CHECK(!v.logged("trying its other addresses"));
+  }
+  {
+    // Without MOBIKE the list is not used.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kMobike, "0");
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kDpdTimeout, "6");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    move_server(v, 9);
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 30000));
+    CHECK(!v.logged("trying its other addresses"));
+  }
+}
+
 static void test_ikev2_mobike_refused() {
   {
     // The server does not support MOBIKE: a changed address ends the tunnel at once (Unreachable), not at the liveness check.
@@ -2121,6 +2190,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
       {"test_ikev2_mobike_address_change", test_ikev2_mobike_address_change},
       {"test_ikev2_mobike_refused", test_ikev2_mobike_refused},
+      {"test_ikev2_mobike_server_addresses", test_ikev2_mobike_server_addresses},
       {"test_ikev2_redirect_sa_init", test_ikev2_redirect_sa_init},
       {"test_ikev2_redirect_auth", test_ikev2_redirect_auth},
       {"test_ikev2_redirect_while_connected", test_ikev2_redirect_while_connected},

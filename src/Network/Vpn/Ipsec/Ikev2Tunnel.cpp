@@ -29,7 +29,11 @@
 //                 fragmentation (RFC 7383) both ways; reauthentication when the server asks for it (AUTH_LIFETIME, RFC 4478);
 //                 MOBIKE (RFC 4555): when this end's address changes, or the manager moves the tunnel to another network
 //                 (network_changed), UPDATE_SA_ADDRESSES with NAT detection and COOKIE2 moves both SAs, turning UDP encapsulation on or
-//                 off as a NAT appears or goes; the server's COOKIE2 checks are answered.
+//                 off as a NAT appears or goes; the server's COOKIE2 checks are answered. The server's other addresses
+//                 (ADDITIONAL_IP4/IP6_ADDRESS, replaced by each new list, emptied by NO_ADDITIONAL_ADDRESSES, RFC 4555 3.4, 3.6) are
+//                 tried in turn when the one in use stops answering (an unanswered request goes to the next one at each
+//                 retransmission, 3.5); the first that answers takes the connection: the manager keeps it out of the tunnel
+//                 (IServerLocator::move_server), and an UPDATE_SA_ADDRESSES with COOKIE2 from there proves the path and moves the SAs.
 //   redirects     (RFC 5685) REDIRECT_SUPPORTED in IKE_SA_INIT; a REDIRECT in the IKE_SA_INIT answer (its nonce must be this end's Ni),
 //                 in the first or last IKE_AUTH answer (once the server's AUTH is verified) or in an INFORMATIONAL request while
 //                 connected sends the connection to the gateway it names (an address, or a name looked up through env.locator), with
@@ -37,8 +41,6 @@
 //   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
 //                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
 //                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered.
-// Not done: the server's ADDITIONAL_*_ADDRESS lists are read but not used: the manager keeps only the server this end talks to out of
-// the tunnel, so this end never moves to another one by itself (a redirect is how a server sends it elsewhere).
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
@@ -233,6 +235,8 @@ struct EapTlsState {
 };
 
 constexpr uint32_t kMaxChildren = 4;
+// MOBIKE: the server's other addresses kept, and the retransmissions to the current address before the others are tried.
+constexpr uint32_t kMaxPeerAddresses = 8, kProbeAfterTries = 2;
 constexpr uint32_t kNonceBytes = 32;
 
 class Ikev2Tunnel final : public IVpnTunnel {
@@ -282,6 +286,8 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool start_update_addresses();
   void handle_update_response(const Payloads& p);
   void note_mobike(const Payloads& p);
+  void probe_next_address();
+  bool commit_path();
   void nat_detection_hash(const IpAddress& address, uint16_t port, uint8_t (&out)[20]) const;
   bool send_auth_final();
   void handle_auth_final(const Payloads& p);
@@ -392,7 +398,9 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool mobike_ = false, want_update_ = false;
   IpAddress local_address_, update_from_;
   uint8_t cookie2_[16] = {};
-  uint32_t server_additional_addresses_ = 0;
+  IpAddress peer_addresses_[kMaxPeerAddresses];   // the server's other addresses (RFC 4555 3.4), not the one in use
+  uint32_t peer_address_count_ = 0, probe_index_ = 0;
+  bool probing_ = false;   // the request in flight goes to the server's addresses in turn
   uint8_t server_idr_[4 + Identity::kMaxBytes] = {};
   uint32_t server_idr_bytes_ = 0;
   // redirects (RFC 5685)
@@ -699,7 +707,8 @@ void Ikev2Tunnel::begin_handshake() {
   server_authenticated_ = mschap_answered_ = have_msk_ = eap_started_ = false;
   eap_tls_ = UniquePointer<EapTlsState>();
   mobike_ = want_update_ = false;
-  server_additional_addresses_ = 0;
+  peer_address_count_ = probe_index_ = 0;
+  probing_ = false;
   server_certs_.clear();
   last_received_ms_ = env_.transport->now_ms();
   Line l;
@@ -853,7 +862,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
     fail(TunnelError::Protocol, "the server's key exchange or nonce is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   const uint32_t shared_bytes = dh_shared_bytes(group_);
   if (!dh_.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
     fail(TunnelError::Protocol, "the server's Diffie-Hellman value is invalid");
@@ -1885,7 +1894,7 @@ ChildSa* Ikev2Tunnel::install_child(const Suite& suite, uint32_t our_spi, uint32
                                     ConstByteView nr) {
   // KEYMAT = prf+(SK_d, [g^ir (new)] | Ni | Nr) (RFC 7296 2.17): the initiator-to-responder keys first, encryption then integrity.
   const uint32_t encr = encryption_key_bytes(suite.encryption, suite.key_bits), integ = is_aead(suite.encryption) ? 0 : integrity_key_bytes(suite.integrity);
-  uint8_t seed[256 + 256 + 256];
+  uint8_t seed[kMaxDhSharedBytes + 256 + 256];
   uint8_t keymat[2 * (36 + 64)];
   if (shared.size() > sizeof seed - ni.size() - nr.size() || ni.size() + nr.size() > sizeof seed) [[unlikely]] return nullptr;
   ByteView sv(seed);
@@ -2228,6 +2237,7 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
     }
     return;
   }
+  if (response && sa == ike_.get() && transport_.server() != env_.server_address && !commit_path()) return;
   if (response) handle_response(*sa, h, p);
   else handle_request(*sa, h, p);
 }
@@ -2352,7 +2362,7 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
   uint8_t nr[kNonceBytes];
   if (!env_.random->fill(ByteView(nr))) [[unlikely]] return;
   DhKey dh;
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   auto key_exchange = [&](DhGroup group) -> bool {   // false: answered with an error
     if (!ke || ke->body.size() < 4) {
@@ -2579,7 +2589,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server's answer to an ESP rekey is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   if (pfs_) {
     shared_bytes = dh_shared_bytes(suite.group);
@@ -2671,7 +2681,7 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server's answer to an IKE rekey is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   const uint32_t shared_bytes = dh_shared_bytes(suite.group);
   if (!pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
     fail(TunnelError::Protocol, "the server's key exchange for an IKE rekey is invalid");
@@ -2750,6 +2760,11 @@ void Ikev2Tunnel::timers() {
       ++pending_.tries;
       const uint32_t shift = pending_.tries < 6 ? pending_.tries : 6;
       pending_.next_ms = now + (uint64_t{retransmit_ms_} << shift);
+      // (MOBIKE, RFC 4555 3.5: an unanswered request also tries the server's other addresses, one per retransmission.)
+      if (!handshake && mobike_ && !stopping_ && peer_address_count_ && pending_.sa == ike_.get() && pending_.tries >= kProbeAfterTries) {
+        probe_next_address();
+        if (tunnel_finished(state_)) return;
+      }
       send_datagrams(pending_.datagrams);
     }
   }
@@ -2843,25 +2858,100 @@ void Ikev2Tunnel::nat_detection_hash(const IpAddress& address, uint16_t port, ui
   crypto::hash(crypto::HashKind::Sha1, ConstByteView(input, 18 + alen), out);
 }
 
-// What an IKE_AUTH answer or a server's INFORMATIONAL request says about MOBIKE: whether the server supports it, and its other addresses.
+// What an IKE_AUTH answer or a server's INFORMATIONAL request says about MOBIKE: whether the server supports it, and its other addresses
+// (RFC 4555 3.4, 3.6). A list replaces the one before it whole; NO_ADDITIONAL_ADDRESSES empties it. The address this end talks to is the
+// one in the IP header and is not part of the list (if the server names it anyway, it is left out).
 void Ikev2Tunnel::note_mobike(const Payloads& p) {
+  IpAddress listed_addresses[kMaxPeerAddresses];
   uint32_t additional = 0;
   bool listed = false;
   for (uint32_t i = 0; i < p.count; ++i) {
     Notify n;
     if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n)) continue;
     if (n.type == kNotifyMobikeSupported && mobike_wanted_) mobike_ = true;
-    if ((n.type == kNotifyAdditionalIp4Address && n.data.size() == 4) || (n.type == kNotifyAdditionalIp6Address && n.data.size() == 16)) ++additional, listed = true;
     if (n.type == kNotifyNoAdditionalAddresses) listed = true;
+    IpAddress a;
+    if (n.type == kNotifyAdditionalIp4Address && n.data.size() == 4) {
+      a = IpAddress(Ipv4Address::make(n.data[0], n.data[1], n.data[2], n.data[3]));
+    } else if (n.type == kNotifyAdditionalIp6Address && n.data.size() == 16) {
+      Ipv6Address v6;
+      ByteView(v6.bytes).copy_from(n.data);
+      a = IpAddress(v6);
+    } else {
+      continue;
+    }
+    listed = true;
+    // (Unusable addresses - unspecified, the current one, repeats - are not kept; past kMaxPeerAddresses the rest are dropped.)
+    bool skip = a.is_unspecified() || a == env_.server_address || additional == kMaxPeerAddresses;
+    for (uint32_t k = 0; k < additional && !skip; ++k) skip = listed_addresses[k] == a;
+    if (!skip) listed_addresses[additional++] = a;
   }
-  if (listed && additional != server_additional_addresses_) {
-    // (Kept as information only: this end stays on the configured address, the one the manager keeps out of the tunnel.)
-    server_additional_addresses_ = additional;
+  if (!listed) return;
+  bool same = additional == peer_address_count_;
+  for (uint32_t k = 0; k < additional && same; ++k) same = listed_addresses[k] == peer_addresses_[k];
+  for (uint32_t k = 0; k < kMaxPeerAddresses; ++k) peer_addresses_[k] = k < additional ? listed_addresses[k] : IpAddress();
+  peer_address_count_ = additional;
+  if (probe_index_ > additional) probe_index_ = 0;
+  if (same) return;
+  Line l;
+  l << "IKEv2: the server has ";
+  l.num(additional) << " other address(es)";
+  for (uint32_t k = 0; k < additional; ++k) {
+    char text[64];
+    l << (k ? ", " : ": ") << StringView(text, address_text(listed_addresses[k], ArrayView<char>(text, sizeof text)));
+  }
+  log(l.view());
+}
+
+// The current path is not answering (RFC 4555 3.5): the request in flight is retransmitted to the server's next address in turn, the
+// one in use included. A valid answer from one of them moves the connection there (commit_path).
+void Ikev2Tunnel::probe_next_address() {
+  const uint32_t candidates = peer_address_count_ + 1;
+  probe_index_ = (probe_index_ + 1) % candidates;
+  const IpAddress target = probe_index_ == 0 ? env_.server_address : peer_addresses_[probe_index_ - 1];
+  if (!probing_) {
+    probing_ = true;
+    char text[64];
     Line l;
-    l << "IKEv2: the server has ";
-    l.num(additional) << " other address(es)";
+    l << "IKEv2: the server does not answer at " << StringView(text, address_text(env_.server_address, ArrayView<char>(text, sizeof text)))
+      << "; trying its other addresses (MOBIKE)";
     log(l.view());
   }
+  if (transport_.server() == target) return;
+  if (!transport_.retarget(*env_.transport, target)) [[unlikely]] fail(TunnelError::Internal, "no UDP sockets for IKE to the server's other address");
+}
+
+// A valid answer came from the address the request was last sent to, which is not the one the connection uses: the connection moves
+// there. The manager keeps the new address out of the tunnel (move_server); an UPDATE_SA_ADDRESSES from there, with a COOKIE2, then
+// checks the path once more (RFC 4555 3.7: an answer to a request sent to several addresses proves none of them) and moves the SAs.
+bool Ikev2Tunnel::commit_path() {
+  const IpAddress target = transport_.server();
+  char text[64];
+  const StringView name(text, address_text(target, ArrayView<char>(text, sizeof text)));
+  INetworkStack* stack = env_.locator ? env_.locator->move_server(target) : env_.transport;
+  if (!stack) [[unlikely]] {
+    Line l;
+    l << "no network reaches the server's other address " << name;
+    fail(TunnelError::Unreachable, l.view());
+    return false;
+  }
+  if (stack != transport_.stack() && !transport_.retarget(*stack, target)) [[unlikely]] {
+    fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
+    return false;
+  }
+  // The address left becomes one of the server's others (it may come back), and the new one leaves that list.
+  for (uint32_t k = 0; k < peer_address_count_; ++k)
+    if (peer_addresses_[k] == target) peer_addresses_[k] = env_.server_address;
+  env_.transport = stack;
+  env_.server_address = target;
+  probing_ = false;
+  probe_index_ = 0;
+  local_address_ = transport_.local_address();
+  want_update_ = true;
+  Line l;
+  l << "IKEv2: the server answers at " << name << "; moving the connection there (MOBIKE)";
+  log(l.view());
+  return true;
 }
 
 // INFORMATIONAL { N(UPDATE_SA_ADDRESSES), N(NAT_DETECTION_SOURCE_IP), N(NAT_DETECTION_DESTINATION_IP), N(COOKIE2) } from the address

@@ -51,6 +51,20 @@ bool IpsecTransport::move_to(INetworkStack& stack) {
   return true;
 }
 
+bool IpsecTransport::retarget(INetworkStack& stack, const IpAddress& server) {
+  if (&stack == stack_ && server.v6 == server_.v6 && ike_ && natt_) {
+    server_ = server;
+    return true;
+  }
+  const IpAddress previous = server_;
+  server_ = server;
+  if (!move_to(stack)) [[unlikely]] {
+    server_ = previous;
+    return false;
+  }
+  return true;
+}
+
 void IpsecTransport::close() {
   if (ike_) ike_->close();
   if (natt_) natt_->close();

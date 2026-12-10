@@ -126,7 +126,7 @@ enum class ProposalKind : uint8_t { Ike, Esp };
 //   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
 //   esn       esn noesn (ESP)
 // A trailing '!' (strongSwan's "strict") is accepted and ignored. False (with *why) for an unknown name or a proposal that lacks a
-// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. modp3072 and modp4096 only with `ikev1` (L2TP/IPsec).
+// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. `ikev1`: the proposals are for IKEv1 (L2TP/IPsec).
 bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why, bool ikev1 = false);
 // The proposals used when the profile names none (see IpsecSettings.hpp for the lists).
 void default_ike_proposals(ProposalList* out);

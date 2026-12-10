@@ -70,6 +70,7 @@ struct Ikev2ServerConfig {
   bool mobike_bad_cookie2 = false;     // answer it with a COOKIE2 that is not the client's
   bool mobike_refuse = false;          // answer it with UNACCEPTABLE_ADDRESSES
   bool additional_address = false;     // ADDITIONAL_IP4_ADDRESS 10.0.0.9 in IKE_AUTH
+  bool additional_ipv6 = false;        // and ADDITIONAL_IP6_ADDRESS fd00::9 (an address that answers nothing)
   // Redirects (RFC 5685), sent only to a client that supports them
   enum class Redirect { None, SaInit, Auth };
   Redirect redirect = Redirect::None;  // where (an INFORMATIONAL one: send_redirect())
@@ -205,6 +206,13 @@ class Ikev2Server {
     random_.fill(ByteView(cookie2_.data(), 16));
     append(n, cookie2_);
     c.add(41, n);
+    send_request(37, c);
+  }
+  // A new list of this end's other addresses (RFC 4555 3.6): ADDITIONAL_IP4/IP6_ADDRESS for each, or NO_ADDITIONAL_ADDRESSES for none.
+  void send_addresses(const std::vector<Bytes>& addresses) {
+    Chain c;
+    for (const Bytes& a : addresses) c.add(41, notify(a.size() == 16 ? 16398 : 16397, a));
+    if (addresses.empty()) c.add(41, notify(16399));
     send_request(37, c);
   }
   // Sends the client to another gateway while connected (RFC 5685 5): INFORMATIONAL with REDIRECT and no nonce.
@@ -1106,6 +1114,7 @@ class Ikev2Server {
       mobike_agreed_ = true;
     }
     if (cfg_.additional_address) c.add(41, notify(16397, Bytes{10, 0, 0, 9}));
+    if (cfg_.additional_ipv6) c.add(41, notify(16398, Bytes{0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9}));
     if (cfg_.auth_lifetime) {
       Bytes n{0, 0, 0x40, 0x13};   // AUTH_LIFETIME (16403)
       w32(n, cfg_.auth_lifetime);

@@ -37,6 +37,9 @@ class IpsecTransport {
   void close();
   // Opens new sockets on `stack` for the same server, keeping the ports and the encapsulation as they are (MOBIKE: another network).
   [[nodiscard]] bool move_to(INetworkStack& stack);
+  // From now on talks to `server` (another address of the same server, MOBIKE) through `stack`, keeping the ports and the encapsulation;
+  // the sockets are opened again only when the stack or the address family changes.
+  [[nodiscard]] bool retarget(INetworkStack& stack, const IpAddress& server);
 
   // ESP is UDP-encapsulated (and IKE is on the NAT-T port).
   bool encapsulated() const { return encapsulated_; }
