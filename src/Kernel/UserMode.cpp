@@ -2110,6 +2110,18 @@ void report() {
     console::put_dec(int64_t(cache->bytes() >> 20));
     console::puts(" MiB\n");
   }
+  if (process::ObjectManager* objects = process::system_objects()) {      // (a full table refuses new tokens and changes to them)
+    const process::ObjectManager::SecurityUse use = objects->security_use();
+    console::puts("report: security descriptors and tokens ");
+    console::put_dec(int64_t(use.entries));
+    console::puts(" of ");
+    console::put_dec(int64_t(use.capacity));
+    console::puts(", ");
+    console::put_dec(int64_t(use.bytes >> 10));
+    console::puts(" KiB, refused ");
+    console::put_dec(int64_t(use.refused));
+    console::puts("\n");
+  }
   if (process::ImageFileCache* files = process::image_file_cache()) {
     console::puts("report: library files kept ");
     console::put_dec(int64_t(files->count()));
