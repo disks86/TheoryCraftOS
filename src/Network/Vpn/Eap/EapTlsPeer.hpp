@@ -30,8 +30,18 @@
 //             the EAP TLV Extensions method (2.2.8.1) with the Result TLV and the Cryptobinding TLV, processed as 3.2.5.4.7 lists it.
 //             Crypto binding (3.1.5.5): TK from phase 1, ISK from the inner method, IPMK and CMK by PRF+, the Compound MAC over the TLV,
 //             the EAP type and the PEAP start packet's Outer TLVs; the keys (3.1.5.7) are the CSK when the binding was done, else the
-//             TLS key material. Fast reconnect and SoH are not done: a server that tries fast reconnect is answered with a failure
-//             Result TLV (3.2.5.4.7 step 4), as a peer that does not allow it must.
+//             TLS key material. Fast reconnect (3.1.5.5.2.2, 3.2.5.4.7 step 4): when the TLS session was resumed, a Result TLV before
+//             any inner method is accepted, the IPMK and CMK being the TK's first 40 and next 20 bytes; without a resumed session (or
+//             with allow_fast_reconnect off) it is answered with a failure Result TLV. SoH is not sent (an Expanded Nak).
+//   EAP-TTLS  version 0, RFC 5281 (TLS 1.3: RFC 9427): once the handshake is done this end speaks first, with the AVPs ITtlsInner makes
+//             from the implicit challenge ("ttls challenge", 17 bytes: RFC 5281 11.1); the server's AVPs go to it in turn. MSK: TLS-PRF
+//             (master secret, "ttls keying material", client.random | server.random) (RFC 5281 8), with TLS 1.3 the exporter of RFC 9427
+//             2.1 with type 21.
+//
+// Session resumption (RFC 5216 2.1.2, RFC 9190 2.1.2 and 5.7, RFC 9427 2.3): with TlsPeerConfig::sessions and session_name, TLS 1.3
+// tickets and TLS 1.2 sessions (IDs and tickets) are kept under the name and offered on the next conversation; a resumed handshake shows
+// no certificate, so IServerCheck is not asked (the session was checked when it was made). A session whose conversation fails (a TLS
+// alert, a refused certificate, EAP-Failure, or a TlsPeer destroyed before success) is forgotten.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -45,13 +55,16 @@
 namespace network::tls {
 class ClientIdentity;
 }
+namespace network {
+class TlsSessionCache;
+}
 
 namespace network::vpn::eap {
 
 // EAP codes and method types (RFC 3748, IANA).
 constexpr uint8_t kCodeRequest = 1, kCodeResponse = 2, kCodeSuccess = 3, kCodeFailure = 4;
-constexpr uint8_t kTypeIdentity = 1, kTypeNotification = 2, kTypeNak = 3, kTypeMd5 = 4, kTypeTls = 13, kTypePeap = 25, kTypeMsChapV2 = 26,
-                  kTypeExtensions = 33, kTypeExpanded = 254;
+constexpr uint8_t kTypeIdentity = 1, kTypeNotification = 2, kTypeNak = 3, kTypeMd5 = 4, kTypeGtc = 6, kTypeTls = 13, kTypeTtls = 21, kTypePeap = 25,
+                  kTypeMsChapV2 = 26, kTypeExtensions = 33, kTypeExpanded = 254;
 
 // Who decides whether the EAP server's certificate is acceptable (the profile's CA, the system's roots, or the user).
 class IServerCheck {
@@ -80,6 +93,22 @@ class IInnerMethod {
   ~IInnerMethod() = default;
 };
 
+// EAP-TTLS's inner sign-in (RFC 5281 11.2: PAP, MS-CHAPv2, ...), carried as AVPs.
+class ITtlsInner {
+ public:
+  // The handshake is done: the AVPs this end sends first, made with the implicit challenge (17 bytes of the TLS keys, RFC 5281 11.1).
+  // False: the sign-in cannot go on (*why says why).
+  virtual bool ttls_begin(ConstByteView challenge, ByteBuffer* avps, TunnelError* error, const char** why) = 0;
+  // AVPs from the server: true to go on, with *reply the AVPs to send back (empty: an empty response); false: the sign-in failed.
+  virtual bool ttls_answer(ConstByteView avps, ByteBuffer* reply, TunnelError* error, const char** why) = 0;
+  // The inner sign-in is done as far as this end can tell (PAP sent; MS-CHAPv2's Success checked): EAP-Success may be believed.
+  virtual bool ttls_done() = 0;
+
+ protected:
+  ITtlsInner() = default;
+  ~ITtlsInner() = default;
+};
+
 struct TlsPeerConfig {
   INetworkStack* transport = nullptr;               // the TLS client's clock (now_ms); required
   uint64_t (*wall_clock)(void* context) = nullptr;  // seconds since 1970 for certificate dates (null: not checked)
@@ -89,6 +118,10 @@ struct TlsPeerConfig {
   const tls::ClientIdentity* identity = nullptr;
   IServerCheck* server_check = nullptr;             // required
   IInnerMethod* inner = nullptr;                    // PEAP: required
+  ITtlsInner* ttls = nullptr;                       // EAP-TTLS: required
+  TlsSessionCache* sessions = nullptr;              // sessions to resume and keep (null: none)
+  const char* session_name = nullptr;               // what they are kept under (never sent); with `sessions`
+  bool allow_fast_reconnect = true;                 // PEAP: accept a Result TLV without an inner method after a resumed session
   uint8_t inner_type = kTypeMsChapV2;               // the inner method's EAP type (InnerEapType, 3.2.3)
   uint32_t fragment_bytes = 1000;                   // the most TLS data in one response (200 to 16384)
   bool require_crypto_binding = false;              // PEAP: refuse a server that does not do crypto binding (isCryptoRequired)
@@ -124,6 +157,8 @@ class TlsPeer {
   bool succeeded() const { return have_msk_; }
   ConstByteView msk() const { return have_msk_ ? ConstByteView(msk_) : ConstByteView(); }   // 64 bytes once succeeded()
   bool crypto_bound() const { return crypto_bound_; }        // PEAP: the Cryptobinding TLVs were exchanged
+  bool resumed() const { return resumed_; }                  // the TLS session was resumed
+  bool fast_reconnect() const { return fast_reconnect_; }    // PEAP: the server skipped the inner method on the resumed session
   bool inner_failed() const { return inner_failed_; }        // PEAP: the server's Result TLV said failure
   uint16_t tls_version() const { return tls_version_; }      // 0x0303 or 0x0304 once the handshake is done
   TunnelError error() const { return error_; }
@@ -149,6 +184,9 @@ class TlsPeer {
   bool seal_full(uint8_t identifier, uint8_t type, ConstByteView body);
   bool key_material(uint8_t (&out)[128]);
   void set_description();
+  void forget_session();
+  StringView method_name() const;
+  Status ttls_data(ConstByteView avps);
 
   allocators::IAllocator& allocator_;
   TlsPeerConfig config_;
@@ -163,7 +201,7 @@ class TlsPeer {
   ByteBuffer outer_tlvs_;      // PEAP: the start packet's Outer TLVs (2.2.6.2), part of the Compound MAC's data
   ByteBuffer scratch_;
   bool server_checked_ = false, success_indication_ = false, crypto_bound_ = false, inner_failed_ = false;
-  bool have_msk_ = false;
+  bool have_msk_ = false, resumed_ = false, fast_reconnect_ = false, ttls_started_ = false;
   uint16_t tls_version_ = 0;
   uint8_t isk_[32] = {}, msk_[64] = {}, ipmk_[40] = {};
   TunnelError error_ = TunnelError::None;

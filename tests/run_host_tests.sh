@@ -778,14 +778,14 @@ for t in "${WANTED[@]}"; do
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
                    src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp src/Network/Vpn/MsChapV2.cpp \
-                   src/Network/Vpn/Ipsec/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
+                   src/Network/Vpn/Ipsec/*.cpp src/Network/Vpn/Eap/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
                    src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp \
                    src/Network/Tls/Tls13Client.cpp src/Media/Zlib.cpp src/Media/Lzs.cpp src/Crypto/*.cpp ;;
     IpsecAuthTest) build_and_run IpsecAuthTest tests/IpsecAuthTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
                    src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp src/Network/Vpn/MsChapV2.cpp \
-                   src/Network/Vpn/Ipsec/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
+                   src/Network/Vpn/Ipsec/*.cpp src/Network/Vpn/Eap/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
                    src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp \
                    src/Network/Tls/Tls13Client.cpp src/Media/Zlib.cpp src/Media/Lzs.cpp src/Crypto/*.cpp ;;
     VpnOpenVpnTest) build_and_run VpnOpenVpnTest tests/VpnOpenVpnTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \

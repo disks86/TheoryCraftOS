@@ -182,7 +182,10 @@ struct Ikev2ServerConfig {
   bool peap_gtc = false;               // PEAP's inner method is EAP-GTC (else EAP-MSCHAPv2)
   bool peap_cryptobinding = true;      // send a cryptobinding request with the Result TLV, and require the answer
   bool peap_bad_binding = false;       // ... with a wrong Compound MAC
-  bool peap_soh = false;               // ask for a Statement of Health (a mandatory TLV the client does not know)
+  bool peap_soh = false;
+  // PEAP fast reconnect ([MS-PEAP] 3.1.5.5.2.2, 3.3.5.2): 1, on a resumed session the Result TLV (with the binding made from TK alone)
+  // comes before any inner method; 2, even on a new session (which the client must refuse).
+  int peap_fast_reconnect = 0;               // ask for a Statement of Health (a mandatory TLV the client does not know)
   bool ttls_pap = false;               // EAP-TTLS expects PAP (else MS-CHAPv2)
   std::string gtc_second_prompt;       // EAP-GTC: after the password, ask this too (expecting gtc_second_answer)
   std::string gtc_second_answer;
@@ -238,6 +241,8 @@ class Ikev2Server {
   std::string inner_identity, ttls_user, ttls_password;   // PEAP's inner identity; EAP-TTLS's User-Name and PAP password
   bool binding_checked = false;   // PEAP: the client's cryptobinding response checked out
   int eap_resumptions = 0;        // EAP-TLS sessions resumed (over every connection)
+  int peap_resumptions = 0;       // PEAP sessions resumed (over every connection)
+  int peap_fast_reconnects = 0;   // ... of which went straight to the Result TLV
   int gtc_rounds = 0, md5_rounds = 0;
   Bytes last_esp_out;
   int intermediates = 0;                  // IKE_INTERMEDIATE exchanges answered with a KE
@@ -451,6 +456,7 @@ class Ikev2Server {
   octest::TlsServerSessions sessions12_{random_};
   int tunnel_state_ = 0;   // PEAP / EAP-TTLS: 0 handshake, 1 identity asked, 2 inner method, 3 Result sent, 4 done
   uint8_t binding_nonce_[32] = {};
+  bool fast_ = false;   // PEAP: this conversation is a fast reconnect
   uint8_t md5_challenge_[16] = {};
   uint8_t md5_id_ = 0;
   // MOBIKE
@@ -1509,6 +1515,7 @@ class Ikev2Server {
   void eap_tls_start(uint32_t mid) {
     assert(cfg_.eap_pki);
     eap_tls_started_ = true;
+    fast_ = false;
     indication_sent_ = false;
     eap_tls_in_.clear();
     eap_tls_out_.clear();
@@ -1737,6 +1744,12 @@ class Ikev2Server {
   }
   void peap_cmk(Bytes* ipmk, Bytes* cmk) {
     const Bytes tk = tls_export("EXPORTER_EAP_TLS_Key_Material", "client EAP encryption", 25, 128, true);
+    if (fast_) {
+      // (3.1.5.5.2.2: with fast reconnect, IPMK and CMK are TK's first 40 and next 20 bytes.)
+      *ipmk = Bytes(tk.begin(), tk.begin() + 40);
+      *cmk = Bytes(tk.begin() + 40, tk.begin() + 60);
+      return;
+    }
     Bytes isk(32, 0);
     if (!cfg_.peap_gtc) {
       uint8_t msk[64];
@@ -1779,6 +1792,13 @@ class Ikev2Server {
   void peap_step(uint32_t mid, const Bytes& app) {
     if (tunnel_state_ == 0) {
       if (!app.empty()) return eap_tls_fail(mid);
+      const bool resumed = tls12_ ? tls12_->resumed() : tls13_->resumed;
+      if (resumed) ++peap_resumptions;
+      if (cfg_.peap_fast_reconnect == 2 || (cfg_.peap_fast_reconnect == 1 && resumed)) {
+        fast_ = true;
+        ++peap_fast_reconnects;
+        return peap_result(mid, true);
+      }
       tunnel_state_ = 1;
       return tunnel_send(mid, Bytes{1});   // the inner Identity request, its header left out
     }

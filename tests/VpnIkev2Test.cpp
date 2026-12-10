@@ -1281,7 +1281,7 @@ static void test_ikev2_eap_peap() {
       CHECK(v.server->eap_identity == "anonymous@example.test" && v.server->inner_identity == "alice");
       CHECK(v.server->binding_checked);
       CHECK(v.logged(gtc ? "PEAP with EAP-GTC succeeded" : "PEAP with EAP-MSCHAPv2 succeeded"));
-      CHECK(v.logged("the cryptobinding is right"));
+      CHECK(v.logged("crypto binding checked"));
       CHECK(v.bed->echo(3000));
       for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
     }
@@ -1296,7 +1296,9 @@ static void test_ikev2_eap_peap() {
       if (require) v.set(ipsec::keys::kPeapCryptobinding, "1");
       const bool up = v.connect();
       CHECK(up == !require);
-      if (require) CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+      // ([MS-PEAP] 3.2.5.4.7 step 7: a failure Result TLV, then the server's EAP-Failure.)
+      if (require) CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("does not do crypto binding"));
+      if (!require) CHECK(v.logged("without crypto binding"));
     }
   }
   {
@@ -1306,16 +1308,17 @@ static void test_ikev2_eap_peap() {
     V2 v(cfg);
     v.set(vpn::keys::kCaCertificate, e.both.c_str());
     CHECK(!v.connect());
-    CHECK(v.tunnel->error() == TunnelError::ServerIdentity && v.logged("cryptobinding is wrong"));
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("crypto binding does not match"));
   }
   {
-    // A Statement of Health request: a mandatory TLV this end does not know.
+    // A Statement of Health request: a mandatory TLV this end does not know; the packet is discarded ([MS-PEAP] 2.2.4), and the sign-in
+    // never finishes.
     Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
     cfg.peap_soh = true;
     V2 v(cfg);
     v.set(vpn::keys::kCaCertificate, e.both.c_str());
     CHECK(!v.connect());
-    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+    CHECK(v.tunnel->state() != TunnelState::Up);
   }
   {
     // A wrong password inside the tunnel.
@@ -1450,57 +1453,13 @@ static void test_ikev2_eap_gtc_md5() {
   }
 }
 
-// The PEAP TLV and EAP-TTLS AVP readers: every truncation and every single bit flip of good messages is read or refused, never more.
+// PEAP's PRF+ (the shared TlsPeer's) and the EAP-TTLS AVP reader: every truncation and every single bit flip of good messages is read or refused, never more.
 static void test_ikev2_eap_parsers() {
-  using namespace network::vpn::ipsec::eap;
-  // Result (mandatory) and a cryptobinding request.
-  std::vector<uint8_t> tlvs = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01};
-  uint8_t nonce[32], cmk[kCmkBytes], binding[kCryptobindingBytes];
-  for (int i = 0; i < 32; ++i) nonce[i] = static_cast<uint8_t>(i * 7);
-  for (int i = 0; i < 20; ++i) cmk[i] = static_cast<uint8_t>(0xA0 + i);
-  peap_make_binding(kBindingRequest, nonce, cmk, binding);
-  tlvs.insert(tlvs.end(), binding, binding + sizeof binding);
-  PeapTlvs t;
-  CHECK(parse_peap_tlvs(ConstByteView(tlvs.data(), tlvs.size()), &t));
-  CHECK(t.result == kResultSuccess && t.have_binding && t.unknown_mandatory == 0);
-  CHECK(std::memcmp(t.binding, binding, sizeof binding) == 0);
-  CHECK(peap_check_binding(t.binding, kBindingRequest, cmk));
-  CHECK(!peap_check_binding(t.binding, kBindingResponse, cmk));
-  for (size_t n = 0; n < tlvs.size(); ++n) {
-    PeapTlvs u;
-    const bool ok = parse_peap_tlvs(ConstByteView(tlvs.data(), n), &u);
-    CHECK(!ok || n == 0 || n == 6);   // (only whole TLVs)
-  }
-  int flips_refused = 0, macs_refused = 0;
-  for (size_t bit = 0; bit < tlvs.size() * 8; ++bit) {
-    std::vector<uint8_t> m = tlvs;
-    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
-    PeapTlvs u;
-    if (!parse_peap_tlvs(ConstByteView(m.data(), m.size()), &u)) {
-      ++flips_refused;
-      continue;
-    }
-    if (u.have_binding && !peap_check_binding(u.binding, kBindingRequest, cmk)) ++macs_refused;
-  }
-  CHECK(flips_refused > 0 && macs_refused > 0);
-  // Any flip of the binding's own bytes past the type and length is caught by the MAC (or the version/subtype check).
-  for (size_t bit = (6 + 4) * 8; bit < tlvs.size() * 8; ++bit) {
-    std::vector<uint8_t> m = tlvs;
-    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
-    PeapTlvs u;
-    CHECK(parse_peap_tlvs(ConstByteView(m.data(), m.size()), &u) && u.have_binding);
-    CHECK(!peap_check_binding(u.binding, kBindingRequest, cmk));
-  }
-  // An unknown mandatory TLV is reported; an unknown optional one is skipped; a duplicate Result is refused.
-  std::vector<uint8_t> soh = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01, 0x80, 0x07, 0x00, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00};
-  CHECK(parse_peap_tlvs(ConstByteView(soh.data(), soh.size()), &t) && t.unknown_mandatory == 7);
-  std::vector<uint8_t> twice = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01, 0x80, 0x03, 0x00, 0x02, 0x00, 0x01};
-  CHECK(!parse_peap_tlvs(ConstByteView(twice.data(), twice.size()), &t));
-
+  using namespace network::vpn::eap;
   // PRF+ is HMAC-SHA1 in counter mode with two zero bytes after the counter.
   uint8_t out[45];
   const uint8_t key[3] = {1, 2, 3}, seed[4] = {9, 8, 7, 6};
-  CHECK(peap_prf_plus(ConstByteView(key), ConstByteView(seed), ByteView(out)));
+  CHECK(peap::prf_plus(ConstByteView(key), ConstByteView(seed), ByteView(out)));
   uint8_t t1[20];
   const uint8_t in1[7] = {9, 8, 7, 6, 1, 0, 0};
   crypto::hmac(crypto::HashKind::Sha1, ConstByteView(key), ConstByteView(in1), t1);
@@ -1563,6 +1522,59 @@ static void test_ikev2_eap_parsers() {
 // EAP-TLS resumption (RFC 9190 2.1.2, RFC 5216 2.1.2): a later sign-in of the profile resumes the session (TLS 1.3 ticket; TLS 1.2
 // session ID or ticket) and skips the certificates; a refused resumption falls back to a full handshake; a resumed session the server
 // ends with EAP-Failure is forgotten, so the next sign-in is a full one; changed trust settings never resume.
+// PEAP over a resumed TLS session (the shared TlsPeer's cache): the inner method again, or fast reconnect ([MS-PEAP] 3.2.5.4.7 step 4:
+// the Result and the binding from TK alone) only on a resumed session.
+static void test_ikev2_peap_resumption() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const int fast : {0, 1}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, tls13);
+      cfg.eap_resumption = true;
+      cfg.peap_fast_reconnect = fast;
+      V2 v(cfg);
+      TlsSessionCache cache(v.bed->lan.alloc);
+      v.sessions = &cache;
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      CHECK_UP(v);
+      CHECK(v.server->peap_resumptions == 0 && v.server->peap_fast_reconnects == 0 && v.server->binding_checked);
+      v.tunnel->stop();
+      v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+      v.bed->logs.lines.clear();
+      v.server->inner_identity.clear();
+      CHECK(v.connect());
+      CHECK(v.server->peap_resumptions == 1 && v.logged("session resumed") && v.server->binding_checked);
+      CHECK(v.server->peap_fast_reconnects == fast);
+      CHECK(fast ? v.server->inner_identity.empty() && v.logged("(fast reconnect)") : v.server->inner_identity == "alice");
+      CHECK(v.bed->echo(3000));
+    }
+  }
+  {
+    // Fast reconnect on a session that was not resumed: refused (a failure Result), and the sign-in fails.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.peap_fast_reconnect = 2;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.server->peap_fast_reconnects == 1);
+  }
+  for (const bool tls13 : {true, false}) {
+    // EAP-TTLS resumes too (RFC 9427 2.3), and signs in with its AVPs again.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+    cfg.eap_resumption = true;
+    V2 v(cfg);
+    TlsSessionCache cache(v.bed->lan.alloc);
+    v.sessions = &cache;
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK_UP(v);
+    v.tunnel->stop();
+    v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+    v.bed->logs.lines.clear();
+    v.server->ttls_user.clear();
+    CHECK(v.connect());
+    CHECK(v.logged("session resumed") && v.server->ttls_user == "alice");
+  }
+}
+
 static void test_ikev2_eap_tls_resumption() {
   EapPki e;
   struct Case {
@@ -2947,6 +2959,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
       {"test_ikev2_eap_tls_resumption", test_ikev2_eap_tls_resumption},
+      {"test_ikev2_peap_resumption", test_ikev2_peap_resumption},
       {"test_ikev2_eap_peap", test_ikev2_eap_peap},
       {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
       {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},

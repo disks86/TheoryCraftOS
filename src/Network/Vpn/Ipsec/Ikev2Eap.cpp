@@ -21,113 +21,14 @@
 #include "Crypto/Crypto.hpp"
 #include "Utility/StringView.hpp"
 
-namespace network::vpn::ipsec::eap {
+namespace network::vpn::eap {
 
 namespace {
 void wipe(ByteView bytes) {
   volatile uint8_t* p = bytes.data();
   for (uint64_t i = 0; i < bytes.size(); ++i) p[i] = 0;
 }
-constexpr char kIpmkLabel[] = "Inner Methods Compound Keys";
-constexpr char kCskLabel[] = "Session Key Generating Function";
 }  // namespace
-
-bool parse_peap_tlvs(ConstByteView tlvs, PeapTlvs* out) {
-  *out = PeapTlvs();
-  ByteReader in(tlvs);
-  while (!in.at_end()) {
-    const uint16_t head = in.be16(), length = in.be16();
-    const ConstByteView value = in.take(length);
-    if (!in.ok()) [[unlikely]] return false;
-    const uint16_t type = head & kTlvTypeMask;
-    if (type == kTlvResult) {
-      if (length != 2 || out->result) [[unlikely]] return false;
-      out->result = static_cast<uint16_t>(value[0] << 8 | value[1]);
-      if (out->result == 0) [[unlikely]] return false;
-    } else if (type == kTlvCryptobinding) {
-      if (length != kCryptobindingBytes - 4 || out->have_binding) [[unlikely]] return false;
-      out->have_binding = true;
-      ByteView(out->binding).first(4).copy_from(tlvs.subview(in.position() - length - 4, 4));
-      ByteView(out->binding).subview(4).copy_from(value);
-    } else if ((head & kTlvMandatory) && !out->unknown_mandatory) {
-      out->unknown_mandatory = type ? type : kTlvTypeMask;
-    }
-  }
-  return true;
-}
-
-bool peap_prf_plus(ConstByteView key, ConstByteView seed, ByteView out) {
-  if (seed.size() > 128 || out.size() > 255 * 20) [[unlikely]] return false;
-  uint8_t buffer[20 + 128 + 3];
-  uint8_t t[20];
-  uint64_t done = 0;
-  for (uint32_t n = 1; done < out.size(); ++n) {
-    ByteWriter w{ByteView(buffer)};
-    if (n > 1) w.bytes(ConstByteView(t));
-    w.bytes(seed);
-    w.u8(static_cast<uint8_t>(n));
-    w.u8(0);
-    w.u8(0);
-    crypto::hmac(crypto::HashKind::Sha1, key, w.written(), t);
-    const uint64_t take = out.size() - done < 20 ? out.size() - done : 20;
-    out.subview(done, take).copy_from(ConstByteView(t).first(take));
-    done += take;
-  }
-  wipe(ByteView(t));
-  wipe(ByteView(buffer));
-  return true;
-}
-
-bool peap_compound_keys(ConstByteView tunnel_key, ConstByteView inner_key, uint8_t (&ipmk)[kIpmkBytes], uint8_t (&cmk)[kCmkBytes]) {
-  if (tunnel_key.size() < 40) [[unlikely]] return false;
-  uint8_t seed[sizeof kIpmkLabel - 1 + kInnerKeyBytes] = {};
-  ByteView(seed).first(sizeof kIpmkLabel - 1).copy_from(StringView(kIpmkLabel).bytes());
-  // ([MS-PEAP] 3.1.5.5.2.2: more than 32 bytes are cut; fewer are padded with zeros.)
-  const uint64_t isk = inner_key.size() < kInnerKeyBytes ? inner_key.size() : kInnerKeyBytes;
-  ByteView(seed).subview(sizeof kIpmkLabel - 1, isk).copy_from(inner_key.first(isk));
-  uint8_t keys[60];
-  const bool ok = peap_prf_plus(tunnel_key.first(40), ConstByteView(seed), ByteView(keys));
-  ByteView(ipmk).copy_from(ConstByteView(keys).first(kIpmkBytes));
-  ByteView(cmk).copy_from(ConstByteView(keys).subview(kIpmkBytes, kCmkBytes));
-  wipe(ByteView(keys));
-  wipe(ByteView(seed));
-  return ok;
-}
-
-void peap_compound_mac(const uint8_t (&cmk)[kCmkBytes], const uint8_t (&binding)[kCryptobindingBytes], uint8_t (&mac)[20]) {
-  uint8_t data[kCryptobindingBytes + 1];
-  ByteView(data).first(kCryptobindingBytes).copy_from(ConstByteView(binding));
-  ByteView(data).subview(kCryptobindingBytes - 20, 20).fill(0);
-  data[kCryptobindingBytes] = kTypePeap;
-  crypto::hmac(crypto::HashKind::Sha1, ConstByteView(cmk), ConstByteView(data), mac);
-}
-
-bool peap_compound_session_key(const uint8_t (&ipmk)[kIpmkBytes], uint8_t (&csk)[kCskBytes]) {
-  // (The label with its terminating zero byte is the seed.)
-  return peap_prf_plus(ConstByteView(ipmk), StringView(kCskLabel, sizeof kCskLabel).bytes(), ByteView(csk));
-}
-
-void peap_make_binding(uint8_t subtype, const uint8_t (&nonce)[32], const uint8_t (&cmk)[kCmkBytes], uint8_t (&out)[kCryptobindingBytes]) {
-  ByteWriter w{ByteView(out)};
-  w.be16(kTlvCryptobinding);
-  w.be16(kCryptobindingBytes - 4);
-  w.u8(0);   // reserved
-  w.u8(0);   // version
-  w.u8(0);   // received version
-  w.u8(subtype);
-  w.bytes(ConstByteView(nonce));
-  w.zeros(20);
-  uint8_t mac[20];
-  peap_compound_mac(cmk, out, mac);
-  ByteView(out).subview(kCryptobindingBytes - 20).copy_from(ConstByteView(mac));
-}
-
-bool peap_check_binding(const uint8_t (&binding)[kCryptobindingBytes], uint8_t subtype, const uint8_t (&cmk)[kCmkBytes]) {
-  if (binding[5] != 0 || binding[7] != subtype) [[unlikely]] return false;   // ([MS-PEAP] 2.2.8.1.1: version 0; the received version is not checked)
-  uint8_t mac[20];
-  peap_compound_mac(cmk, binding, mac);
-  return crypto::equal_constant_time(mac, binding + kCryptobindingBytes - 20, 20);
-}
 
 AvpStatus next_avp(ByteReader& in, Avp* out) {
   if (in.at_end()) return AvpStatus::End;
@@ -174,4 +75,4 @@ bool md5_response(uint8_t identifier, ConstByteView password, ConstByteView chal
   return true;
 }
 
-}  // namespace network::vpn::ipsec::eap
+}  // namespace network::vpn::eap

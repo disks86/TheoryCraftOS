@@ -32,7 +32,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
+| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), IKE_INTERMEDIATE with ML-KEM additional key exchanges (RFC 9242, RFC 9370), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
@@ -60,14 +60,22 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   compressed when that makes them smaller. DEFLATE (RFC 2394) and LZS (RFC 2395) are offered, in the order `ipcomp_transforms` gives
   (default `deflate,lzs`); LZJH (RFC 3051) is not, since it is defined only by ITU-T V.44, which is not available here. With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
   new address or another network moves the SAs with UPDATE_SA_ADDRESSES; without it the tunnel ends as soon as the address changes and
-  the manager connects again at once. The server's ADDITIONAL addresses are logged but not used: the tunnel stays on the server
-  address it was given (or redirected to), the one the manager keeps out of the tunnel. EAP-TLS does not resume TLS sessions; its server certificate is checked
-  against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
+  the manager connects again at once. The server's ADDITIONAL addresses (RFC 4555 3.4) are tried in turn when the current one stops
+  answering. EAP-TLS, PEAP and EAP-TTLS run in the TLS peer shared with PPP (`Eap/EapTlsPeer`), and resume TLS sessions (TLS 1.3 tickets,
+  TLS 1.2 IDs and tickets) from the manager's in-memory cache, per profile, server, user and trust settings; a failed one is forgotten.
+  The server certificate is checked against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the
+  server's name. Additional key exchanges are listed in `ike` (`ke1_mlkem768-ke2_mlkem1024`, `keN_none` for an optional one); rekeys do
+  not use them (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not spoken), so an IKE SA that used them is renewed by reauthentication, with a short
+  gap in traffic. Not supported: IKEv2 over TCP (RFC 9329) and childless IKE SAs (RFC 6023); EAP-TTLS cannot change an expired
+  password (MS-CHAP-Error 648 ends the sign-in); PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
+  mandatory SoH TLV leaves the request unanswered), and only PEAP version 0 is spoken; ML-KEM is not used as the main IKE_SA_INIT key
+  exchange. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the subnet's mask there),
+  not as a route.
 - **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
   transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
   offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
   SA. A RESPONDER-LIFETIME notify shortens the SA it names. Aggressive Mode, XAUTH and Mode Config are not spoken (L2TP/IPsec servers
-  use Main Mode with PPP authentication). MODP-3072 and MODP-4096 are taken here but not yet for IKEv2. The HMAC-SHA-256 ICV is the
+  use Main Mode with PPP authentication). MODP-3072 and MODP-4096 are taken (as for IKEv2). The HMAC-SHA-256 ICV is the
   RFC 4868 128 bits; the 96-bit truncation of old Linux kernels ("sha2-truncbug") is not offered.
 - **OpenConnect:** the sign-in follows openconnect: the XML (aggregate-auth) forms with every field type, groups (including ASA groups
   that sign in twice and `noaaa` groups), `<authentication-complete/>` and errors; the legacy sign-in (a GET, bare `<auth>` forms

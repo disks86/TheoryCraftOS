@@ -844,6 +844,7 @@ static void test_ppp_fuzz() {
 #include "VpnEapServer.hpp"
 #include "VpnIkev2Certs.inc"
 #include "Network/Tls/TlsClientKey.hpp"
+#include "Network/Tls/TlsSession.hpp"
 
 // [MS-PEAP] 4.4: the compound keys, the Compound MACs of a server's request and a client's response, and the CSK.
 static void test_peap_vectors() {
@@ -910,6 +911,7 @@ struct EapRig {
   LeafCheck check;
   tls::ClientIdentity identity{r.alloc};
   bool with_identity = true;
+  TlsSessionCache* sessions = nullptr;
   EapRig(EapServer::Kind kind, bool tls13) {
     lan.configure_static();
     TestRandom keys(91);
@@ -938,6 +940,8 @@ struct EapRig {
     c.random = &r.random;
     c.identity = with_identity ? &identity : nullptr;
     c.server_check = &check;
+    c.sessions = sessions;
+    c.session_name = sessions ? "ppp-test" : nullptr;
     r.engine->set_eap_tls(c);
     CHECK(r.engine->start("alice", r.now));
     r.peer.start(r.now);
@@ -954,6 +958,47 @@ struct EapRig {
     return server.msk.size() == 64 && memcmp(hlak, server.msk.data(), 32) == 0;
   }
 };
+
+// TLS session resumption in the shared TlsPeer (RFC 9190 2.1.2, RFC 9427 2.3): the second sign-in resumes the first one's TLS 1.3 ticket,
+// skips the certificate check (the session was checked when it was made) and still runs PEAP's inner method; a failed one is forgotten.
+static void test_ppp_eap_resumption() {
+  Tls13Tickets tickets;
+  TestAllocator alloc;
+  TlsSessionCache cache(alloc);
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.send_ticket = true;
+    e.server.tickets = &tickets;
+    e.sessions = &cache;
+    e.begin();
+    CHECK(e.up());
+    CHECK(e.check.calls == 1 && tickets.issued >= 1 && cache.count() >= 1);
+    CHECK(!has_line(e.r.logs, "session resumed"));
+  }
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.send_ticket = true;
+    e.server.tickets = &tickets;
+    e.sessions = &cache;
+    e.begin();
+    CHECK(e.up());
+    CHECK(tickets.resumptions == 1 && e.check.calls == 0 && e.server.binding_checked);
+    CHECK(has_line(e.r.logs, "session resumed"));
+    CHECK(e.hlak_is_msk());
+  }
+  {
+    // The wrong password on the resumed session: EAP-Failure, and the session is not offered again.
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.send_ticket = true;
+    e.server.tickets = &tickets;
+    e.server.password = "something else";
+    e.sessions = &cache;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    e.r.engine = UniquePointer<ppp::PppEngine>();   // (the conversation is over: its TlsPeer goes, and the session with it)
+    CHECK(tickets.resumptions == 2 && cache.count() == 0);
+  }
+}
 
 static void test_ppp_eap_tls() {
   // EAP-TLS over TLS 1.3 (RFC 9190: the exporter's keys, the protected success indication) and TLS 1.2 (RFC 5216), the server's flight
@@ -1324,6 +1369,7 @@ int main() {
   test_l2tp();
   test_peap_vectors();
   test_ppp_eap_tls();
+  test_ppp_eap_resumption();
   test_ppp_peap();
   test_ppp_eap_fuzz();
   test_eap_tunnels();
