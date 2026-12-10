@@ -20,6 +20,7 @@
 #include "Crypto/Crypto.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
+#include "Media/Mppc.hpp"
 #include "Network/Vpn/Ppp/Mppe.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/String.hpp"
@@ -343,6 +344,12 @@ struct PppEngine::Impl {
   // MPPE.
   MppeDirection mppe_tx, mppe_rx;
   bool mppe_on = false;
+  // MPPC (RFC 2118), under MPPE's header: each direction on its own, as CCP agreed it.
+  media::mppc::Compressor mppc_tx;
+  media::mppc::Decompressor mppc_rx;
+  bool mppc_tx_on = false, mppc_rx_on = false;
+  uint8_t mppc_buffer[kFrameBytes] = {};   // the frame before compression (sending), or decrypted but still compressed (receiving)
+  uint64_t mppc_in = 0, mppc_out = 0;      // bytes before and after compression, sent
 
   // IPv6 router discovery.
   bool ra_received = false;
@@ -355,6 +362,9 @@ struct PppEngine::Impl {
   uint8_t frame[kFrameBytes] = {};
   uint8_t scratch[kFrameBytes] = {};
   uint8_t plain[kFrameBytes] = {};
+
+  // The frame `protocol` + `payload` made ready for 0x00FD into `plain`: compressed if MPPC is on, then encrypted. The length, or 0.
+  uint32_t seal_frame(uint16_t protocol, ConstByteView payload);
 
   // --- sending
   bool send_frame(uint16_t protocol, ConstByteView info) {
@@ -404,6 +414,7 @@ struct PppEngine::Impl {
     mppe_tx.wipe();
     mppe_rx.wipe();
     mppe_on = false;
+    mppc_tx_on = mppc_rx_on = false;
     if (error != TunnelError::None) {
       phase = Phase::Failed;
     } else if (closing || (peer_ended && up_ms != 0)) {
@@ -1179,7 +1190,7 @@ void Ipv6cpFsm::layer_down() {
 
 void CcpFsm::reset_options() {
   want_mppe_ = true;
-  our_bits = (engine_.config.mppe_bits & kMppeKeyBits) | kMppeStateless;
+  our_bits = (engine_.config.mppe_bits & kMppeKeyBits) | kMppeStateless | (engine_.config.mppc ? kMppc : 0);
   peer_bits = 0;
 }
 
@@ -1209,7 +1220,7 @@ bool CcpFsm::nak_options(ConstByteView options) {
       close();
       return true;
     }
-    our_bits = key | (stateless ? kMppeStateless : 0);
+    our_bits = key | (stateless ? kMppeStateless : 0) | (engine_.config.mppc ? (v & kMppc) : 0);   // (MPPC only if both want it)
   }
   return !walk.malformed();
 }
@@ -1244,7 +1255,8 @@ uint8_t CcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
     const uint32_t keys = v & kMppeKeyBits;
     const bool one_key = keys != 0 && (keys & (keys - 1)) == 0;
     const bool stateless = (v & kMppeStateless) != 0;
-    const bool good = one_key && (keys & allowed) && !(v & (kMppc | kMppeObsolete)) && (stateless || engine_.config.mppe_stateful) &&
+    const bool mppc_ok = !(v & kMppc) || engine_.config.mppc;
+    const bool good = one_key && (keys & allowed) && mppc_ok && !(v & kMppeObsolete) && (stateless || engine_.config.mppe_stateful) &&
                       (v & ~(kMppeKeyBits | kMppeStateless | kMppc | kMppeObsolete)) == 0;
     if (good) {
       accepted = v;
@@ -1254,7 +1266,7 @@ uint8_t CcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
     const bool want_stateless = stateless || !engine_.config.mppe_stateful;
     nak.u8(kOptMppe);
     nak.u8(6);
-    nak.be32(key | (want_stateless ? kMppeStateless : 0));
+    nak.be32(key | (want_stateless ? kMppeStateless : 0) | (engine_.config.mppc ? (v & kMppc) : 0));
   }
   if (walk.malformed()) [[unlikely]] return 0;
   if (reject_naks && nak.position()) rej.bytes(ConstByteView(naks, nak.position()));
@@ -1297,9 +1309,15 @@ void CcpFsm::layer_up() {
     return;
   }
   engine_.mppe_on = true;
+  engine_.mppc_tx_on = (peer_bits & kMppc) != 0;
+  engine_.mppc_rx_on = (our_bits & kMppc) != 0;
+  engine_.mppc_tx.restart();
+  engine_.mppc_rx.restart();
   reset_pending = false;
   LogLine line("PPP: MPPE-");
   line.s(key_name(send_key)).s(send_stateless ? " stateless" : " stateful");
+  if (engine_.mppc_tx_on || engine_.mppc_rx_on)
+    line.s(engine_.mppc_tx_on && engine_.mppc_rx_on ? ", MPPC compression" : engine_.mppc_tx_on ? ", MPPC compression (sending)" : ", MPPC compression (receiving)");
   engine_.log(line);
   // A router solicitation sent before encryption was agreed could not go out when MPPE is required: send it now, and wait from now.
   if (engine_.config.mppe == MppePolicy::Require && engine_.ipv6cp.opened() && !engine_.ra_received) {
@@ -1312,6 +1330,7 @@ void CcpFsm::layer_up() {
 
 void CcpFsm::layer_down() {
   engine_.mppe_on = false;
+  engine_.mppc_tx_on = engine_.mppc_rx_on = false;
   engine_.mppe_tx.wipe();
   engine_.mppe_rx.wipe();
 }
@@ -1326,7 +1345,7 @@ void CcpFsm::layer_finished() {
 bool CcpFsm::extended(uint8_t code, uint8_t id, ConstByteView data) {
   if (code == kResetReq) {
     if (state() == Opened) {
-      engine_.mppe_tx.reset_requested();
+      engine_.mppe_tx.reset_requested();   // (the next frame is flushed: a new key and, with MPPC, an empty history)
       send(kResetAck, id, data);
     }
     return true;
@@ -1480,6 +1499,7 @@ void PppEngine::Impl::check_running() {
     if (mppe_on) {
       LogLine line(description.view());
       line.s(", MPPE-").s(key_name(ccp.peer_bits & kMppeKeyBits)).s((ccp.peer_bits & kMppeStateless) ? " stateless" : " stateful");
+      if (mppc_tx_on || mppc_rx_on) line.s(", MPPC");
       (void)description.assign(line.view());
     }
     log(LogLine("PPP: up, MTU ").u(addresses.mtu));
@@ -1576,7 +1596,28 @@ void PppEngine::Impl::dispatch(uint16_t protocol, ConstByteView info, bool was_e
       }
       uint16_t inner = 0;
       uint32_t length = 0;
-      const MppeDirection::Result r = mppe_rx.decrypt(info, &inner, ByteView(plain), &length);
+      MppeDirection::Result r;
+      if (mppc_rx_on) {
+        uint32_t sealed = 0;
+        r = mppe_rx.open(info, ByteView(mppc_buffer), &sealed);
+        if (r == MppeDirection::Result::Ok) {
+          if (!mppc_rx.decompress(info[0], ConstByteView(mppc_buffer, sealed), ByteView(plain), &length) || length == 0) {
+            r = MppeDirection::Result::Lost;   // the history is out of step: as for a lost frame, the sender must flush
+          } else {
+            // The protocol field, compressed with the rest: one byte (PFC) or two.
+            const uint32_t taken = (plain[0] & 0x01) ? 1 : 2;
+            if (length < taken) [[unlikely]] {
+              ++dropped;
+              return;
+            }
+            inner = taken == 1 ? plain[0] : static_cast<uint16_t>((plain[0] << 8) | plain[1]);
+            length -= taken;
+            ByteView(plain).first(length).copy_from(ConstByteView(plain).subview(taken, length));
+          }
+        }
+      } else {
+        r = mppe_rx.decrypt(info, &inner, ByteView(plain), &length);
+      }
       if (r == MppeDirection::Result::Ok) {
         if (inner < 0x0021 || inner > 0x00FA) {   // RFC 3078 1: only network-layer data travels encrypted
           ++dropped;
@@ -1654,6 +1695,27 @@ void PppEngine::Impl::deliver_ip(uint16_t protocol, ConstByteView packet) {
   sink.deliver(packet);
 }
 
+uint32_t PppEngine::Impl::seal_frame(uint16_t protocol, ConstByteView payload) {
+  if (!mppc_tx_on) return mppe_tx.encrypt(protocol, payload, ByteView(plain));
+  // RFC 3078 3 / RFC 2118: the protocol field and data compressed, then encrypted, under one header. A frame MPPE flushes (a new key)
+  // empties the history too, and a history the compressor emptied (data that did not compress, a Reset-Request) flushes the key.
+  if (payload.size() + 2 > sizeof mppc_buffer || payload.size() + 4 > sizeof plain) [[unlikely]] return 0;
+  mppc_buffer[0] = static_cast<uint8_t>(protocol >> 8);
+  mppc_buffer[1] = static_cast<uint8_t>(protocol);
+  ByteView(mppc_buffer).subview(2, payload.size()).copy_from(payload);
+  const ConstByteView frame_in(mppc_buffer, payload.size() + 2);
+  uint8_t header[2];
+  const bool flushed = mppe_tx.begin_frame(mppc_tx.flush_pending(), header);
+  media::mppc::Compressor::Packet packet;
+  if (!mppc_tx.compress(frame_in, ByteView(plain).subview(2, frame_in.size()), flushed, &packet)) [[unlikely]] return 0;
+  plain[0] = static_cast<uint8_t>(header[0] | (packet.flags & (media::mppc::kAtFront | media::mppc::kCompressed)));
+  plain[1] = header[1];
+  mppe_tx.seal(ByteView(plain).subview(2, packet.length));
+  mppc_in += frame_in.size();
+  mppc_out += packet.length;
+  return packet.length + 2;
+}
+
 bool PppEngine::Impl::send_ip(ConstByteView packet) {
   if (packet.empty() || packet.size() > addresses.mtu) [[unlikely]] return false;
   const uint8_t version = packet[0] >> 4;
@@ -1663,7 +1725,7 @@ bool PppEngine::Impl::send_ip(ConstByteView packet) {
   else return false;
   bool ok;
   if (mppe_on) {
-    const uint32_t n = mppe_tx.encrypt(protocol, packet, ByteView(plain));
+    const uint32_t n = seal_frame(protocol, packet);
     ok = n != 0 && send_frame(kProtocolCompressed, ConstByteView(plain, n));
   } else if (config.mppe == MppePolicy::Require) {
     ok = false;
@@ -2157,7 +2219,7 @@ void PppEngine::Impl::send_router_solicitation() {
   ++rs_sent;
   rs_next = rs_sent < 3 ? now + 4000 : 0;   // RFC 4861 10: up to 3 solicitations, 4 seconds apart
   if (mppe_on) {
-    const uint32_t n = mppe_tx.encrypt(kProtocolIpv6, ConstByteView(packet), ByteView(plain));
+    const uint32_t n = seal_frame(kProtocolIpv6, ConstByteView(packet));
     if (n) (void)send_frame(kProtocolCompressed, ConstByteView(plain, n));
   } else if (config.mppe != MppePolicy::Require) {
     (void)send_frame(kProtocolIpv6, ConstByteView(packet));
@@ -2301,7 +2363,7 @@ void PppEngine::poll(uint64_t now_ms) {
     d.echo_next = now_ms + d.config.echo_interval_ms;
   }
   if (d.ccp.reset_pending && now_ms >= d.ccp.reset_next && d.ccp.opened()) {
-    if (d.mppe_rx.discarding()) {
+    if (d.mppe_rx.discarding() || (d.mppc_rx_on && d.mppc_rx.needs_flush())) {
       d.ccp.reset_next = now_ms + d.config.restart_ms;
       (void)d.send_control(kProtocolCcp, kResetReq, d.ccp.reset_id, ConstByteView());
     } else {

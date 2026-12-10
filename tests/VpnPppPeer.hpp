@@ -24,10 +24,12 @@
 #pragma once
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
+#include "Media/Mppc.hpp"
 
 namespace vpntest {
 
@@ -168,8 +170,17 @@ struct TestMppe {
     rc4.apply(ByteView(out.data() + 2, out.size() - 2));
     return out;
   }
-  // False if dropped; `lost` set when a stateful receiver needs a Reset-Request.
-  bool decrypt(const uint8_t* p, size_t n, uint16_t* protocol, std::vector<uint8_t>* out, bool* lost) {
+  // With MPPC: the next count, flushed (a new key) when MPPE wants it or `want_flush`; returns whether it is.
+  bool begin(bool want_flush, uint8_t* header) {
+    count = (count + 1) & 0xFFF;
+    const bool flushed = !stateful || (count & 0xFF) == 0xFF || flush || want_flush;
+    if (flushed) new_key(false), flush = false;
+    header[0] = static_cast<uint8_t>(0x10 | (flushed ? 0x80 : 0) | (count >> 8));
+    header[1] = static_cast<uint8_t>(count);
+    return flushed;
+  }
+  // False if dropped; `lost` set when a stateful receiver needs a Reset-Request. `raw`: everything after the header into `out`.
+  bool decrypt(const uint8_t* p, size_t n, uint16_t* protocol, std::vector<uint8_t>* out, bool* lost, bool raw = false) {
     *lost = false;
     if (n < 4) return false;
     const bool flushed = p[0] & 0x80;
@@ -185,12 +196,14 @@ struct TestMppe {
     } else {
       if (!discard) {
         count = (count + 1) & 0xFFF;
-        if (c != count) {
+        if (c != count && !flushed) {
           discard = true;
           *lost = true;
           return false;
         }
-      } else {
+        if (c != count) discard = true;   // (a flushed frame right after a loss: in step at once, as the engine does it)
+      }
+      if (discard) {
         if (!flushed) return false;
         while ((c & ~0xFF) != (count & ~0xFF)) {
           new_key(false);
@@ -203,6 +216,10 @@ struct TestMppe {
     }
     std::vector<uint8_t> plain(p + 2, p + n);
     rc4.apply(ByteView(plain.data(), plain.size()));
+    if (raw) {
+      *out = plain;
+      return true;
+    }
     if (plain[0] & 1) {
       *protocol = plain[0];
       out->assign(plain.begin() + 1, plain.end());
@@ -236,6 +253,12 @@ struct PppPeer {
   uint8_t ms_failure_id = 0;
   std::string changed_to;             // the new password the client sent
   bool compress = true;               // ask for and use PFC and ACFC
+  bool mppc = false;                  // offer MPPC with MPPE (dropped if the client NAKs it away)
+  bool mppc_send = false, mppc_receive = false;   // as agreed: the client asked for it / acked ours
+  std::unique_ptr<media::mppc::Compressor> mppc_tx = std::make_unique<media::mppc::Compressor>();
+  std::unique_ptr<media::mppc::Decompressor> mppc_rx = std::make_unique<media::mppc::Decompressor>();
+  uint64_t mppc_bytes_in = 0, mppc_bytes_out = 0;   // what the client sent: before and after its compression
+  uint32_t client_ccp = 0;            // the client's acked CCP request
   uint16_t mru = 1500;
   std::function<void(const std::vector<uint8_t>&)> send;          // a frame to the client (FF 03 included unless compressed)
   std::function<void(const uint8_t*, size_t)> deliver;            // an inner packet from the client
@@ -272,7 +295,7 @@ struct PppPeer {
 
   uint32_t ccp_bits() const {
     const uint32_t key = mppe_bits == 128 ? 0x40 : mppe_bits == 56 ? 0x80 : 0x20;
-    return key | (mppe == Mppe::Stateless ? 0x01000000u : 0);
+    return key | (mppe == Mppe::Stateless ? 0x01000000u : 0) | (mppc ? 1u : 0u);
   }
 
   void frame_out(uint16_t protocol, const std::vector<uint8_t>& info) {
@@ -327,7 +350,22 @@ struct PppPeer {
     const uint16_t protocol = (p[0] >> 4) == 6 ? 0x57 : 0x21;
     if (mppe != Mppe::Off) {
       if (!ccp.open) return false;
-      frame_out(0xFD, tx.encrypt(protocol, p, n));
+      if (mppc_send) {
+        std::vector<uint8_t> in = {static_cast<uint8_t>(protocol >> 8), static_cast<uint8_t>(protocol)};
+        in.insert(in.end(), p, p + n);
+        uint8_t header[2];
+        const bool flushed = tx.begin(mppc_tx->flush_pending(), header);
+        std::vector<uint8_t> packed(in.size());
+        media::mppc::Compressor::Packet pk;
+        if (!mppc_tx->compress(ConstByteView(in.data(), in.size()), ByteView(packed.data(), packed.size()), flushed, &pk)) return false;
+        packed.resize(pk.length);
+        tx.rc4.apply(ByteView(packed.data(), packed.size()));
+        std::vector<uint8_t> f = {static_cast<uint8_t>(header[0] | (pk.flags & 0x60)), header[1]};
+        f.insert(f.end(), packed.begin(), packed.end());
+        frame_out(0xFD, f);
+      } else {
+        frame_out(0xFD, tx.encrypt(protocol, p, n));
+      }
     } else {
       frame_out(protocol, std::vector<uint8_t>(p, p + n));
     }
@@ -355,10 +393,23 @@ struct PppPeer {
       uint16_t inner = 0;
       std::vector<uint8_t> plain;
       bool lost = false;
-      if (!rx.decrypt(info.data(), info.size(), &inner, &plain, &lost)) {
+      if (!rx.decrypt(info.data(), info.size(), &inner, &plain, &lost, mppc_receive)) {
         ++dropped;
         if (lost) control(0x80FD, 14, ++ccp.id, {});
         return;
+      }
+      if (mppc_receive) {
+        std::vector<uint8_t> out(4096);
+        uint32_t length = 0;
+        if (!mppc_rx->decompress(info[0], ConstByteView(plain.data(), plain.size()), ByteView(out.data(), out.size()), &length) || length < 2) {
+          ++dropped;
+          control(0x80FD, 14, ++ccp.id, {});
+          return;
+        }
+        mppc_bytes_in += length;
+        mppc_bytes_out += plain.size();
+        inner = (out[0] & 1) ? out[0] : static_cast<uint16_t>((out[0] << 8) | out[1]);
+        plain.assign(out.begin() + ((out[0] & 1) ? 1 : 2), out.begin() + length);
       }
       if (inner == 0x21 || inner == 0x57) deliver_ip(plain);
       return;
@@ -772,10 +823,12 @@ struct PppPeer {
             if (t != 1 || l != 10) rej.insert(rej.end(), data.begin() + i, data.begin() + i + l);
             else memcpy(client_iid, v, 8);
           } else {
-            const uint32_t want = ccp_bits();
+            const uint32_t want = ccp_bits() & ~1u;   // (MPPC towards the client: if it asks)
+            const uint32_t asked = (uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3];
             if (t != 18 || l != 6) rej.insert(rej.end(), data.begin() + i, data.begin() + i + l);
-            else if (((uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3]) != want)
-              nak.insert(nak.end(), {18, 6, static_cast<uint8_t>(want >> 24), static_cast<uint8_t>(want >> 16), static_cast<uint8_t>(want >> 8), static_cast<uint8_t>(want)});
+            else if ((asked & ~1u) != want)
+              nak.insert(nak.end(), {18, 6, static_cast<uint8_t>(want >> 24), static_cast<uint8_t>(want >> 16), static_cast<uint8_t>(want >> 8), static_cast<uint8_t>(want | (asked & 1u))});   // (keeping MPPC if it asked)
+            else client_ccp = asked;
           }
           i += l;
         }
@@ -789,7 +842,12 @@ struct PppPeer {
         break;
       }
       case 2: if (id == n.id) n.ours = true, check_ncp(n); break;
-      case 3: case 4: ++n.id; ncp_request(n); break;
+      case 3: case 4:
+        // A CCP Nak that leaves out MPPC's bit: offered without it next time.
+        if (&n == &ccp && code == 3 && data.size() >= 6 && data[0] == 18 && !(data[5] & 1)) mppc = false;
+        ++n.id;
+        ncp_request(n);
+        break;
       case 5: control(protocol, 6, id, {}); n.open = false; break;
       case 14: if (&n == &ccp) ++reset_requests, tx.flush = true, control(protocol, 15, id, {}); break;
       default: break;
@@ -808,6 +866,10 @@ struct PppPeer {
       MsChapServerMath::start_key(ms_master, false, true, receive_key, len);
       tx.start(send_key, mppe_bits, mppe == Mppe::Stateful);
       rx.start(receive_key, mppe_bits, mppe == Mppe::Stateful);
+      mppc_send = (client_ccp & 1) != 0;
+      mppc_receive = mppc;
+      mppc_tx->restart();
+      mppc_rx->restart();
       events.push_back("ccp-up");
     }
   }

@@ -59,7 +59,11 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
 - **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
 - **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
-- **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.
+- **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
+  EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
+  server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
+  MPPE: an MPPC-only offer is answered with a Nak that asks for encryption. In stateful MPPE a lost flushed frame cannot be recovered
+  (the receiver cannot count the key changes it missed, as with Windows and Linux); a flushed frame right after a loss is taken at once.
 - **WireGuard:** only the first address of each family is used.
 
 ## Options (every protocol)
