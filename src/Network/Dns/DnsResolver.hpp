@@ -18,6 +18,7 @@
 
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Network/Dns/DnsServerRules.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
 #include "Network/INetworkStack.hpp"
 #include "ObjectContainer/List.hpp"
@@ -25,7 +26,8 @@
 namespace network {
 
 // The default IDnsResolver. Uses the stack's UDP and TCP sockets to reach the
-// DNS server in the stack's current configuration.
+// DNS server in the stack's current configuration, or, for a name under a domain that has servers of its own (split DNS, set by a VPN with
+// set_domain_servers()), those servers: tried in turn, one per UDP attempt, and an answer from any of them is taken.
 class DnsResolver final : public IDnsResolver {
  public:
   static constexpr uint32_t kMaxCacheEntries = 32;
@@ -35,12 +37,18 @@ class DnsResolver final : public IDnsResolver {
   static constexpr uint32_t kMaxTtlSeconds = 3600;
 
   DnsResolver(INetworkStack& stack, allocators::IAllocator& allocator)
-      : stack_(stack), allocator_(allocator), queries_(allocator), cache_(allocator) {}
+      : stack_(stack), allocator_(allocator), queries_(allocator), cache_(allocator), domain_servers_(allocator) {}
 
   SharedPointer<IDnsQuery> query(StringView name) override;
   SharedPointer<IDnsQuery> query_aaaa(StringView name) override;
   void clear_cache() override;
   uint32_t cache_size() const override;
+  bool has_domain_server(StringView name) const override { return domain_servers_.covers(name); }
+
+  // Puts per-domain servers in force (empty rules: none), replacing those before; cached answers are dropped. Any thread. False if memory
+  // ran out (the rules before stay).
+  [[nodiscard]] bool set_domain_servers(const DnsServerRules& rules) { return domain_servers_.publish(rules); }
+  uint32_t domain_server_rules() const { return domain_servers_.count(); }
 
   // Sends, retries and receives for the queries in flight. Called by the stack's poll().
   void poll();
@@ -58,7 +66,7 @@ class DnsResolver final : public IDnsResolver {
   void step(Query& query);
   void finish(Query& query, DnsStatus status);
   SharedPointer<IDnsQuery> start(StringView name, uint16_t type);
-  void remember(StringView name, uint16_t type, bool found, const IpAddress& address, uint32_t ttl_seconds);
+  void remember(const Query& query, bool found, const IpAddress& address, uint32_t ttl_seconds);
   const CacheEntry* lookup(StringView name, uint16_t type);
   bool server(IpAddress* address) const;
   uint32_t random();
@@ -68,6 +76,8 @@ class DnsResolver final : public IDnsResolver {
   allocators::IAllocator& allocator_;
   List<SharedPointer<Query>> queries_;
   List<CacheEntry> cache_;
+  DnsServerRuleSet domain_servers_;
+  uint64_t cache_generation_ = 0;   // the rules' generation the cache was filled under (the stack's lock)
   uint32_t random_state_ = 0x2545F491;
   uint32_t counter_ = 0;
 };
