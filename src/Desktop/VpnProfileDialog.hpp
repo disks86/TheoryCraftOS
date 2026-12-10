@@ -62,14 +62,14 @@ struct VpnField {
   const char* key;
   const char* label;              // "User name:", or a check box's text
   VpnFieldKind kind;
-  uint8_t protocols;              // the types it applies to, a bit per network::vpn::VpnProtocol
+  uint16_t protocols;             // the types it applies to, a bit per network::vpn::VpnProtocol
   const char* fallback = "";      // the value when the profile has none (Check: "1" or "0"; Choice: one of its values)
   const char* choices = "";       // Choice: "value=Text|value=Text|..." (an empty value: the setting is left out)
   uint32_t max_length = 255;
 };
 
-constexpr uint8_t kAllVpnProtocols = 0x7F;
-constexpr uint8_t vpn_protocol_bit(network::vpn::VpnProtocol protocol) { return static_cast<uint8_t>(1u << static_cast<uint32_t>(protocol)); }
+constexpr uint16_t kAllVpnProtocols = static_cast<uint16_t>((1u << network::vpn::kVpnProtocolCount) - 1);
+constexpr uint16_t vpn_protocol_bit(network::vpn::VpnProtocol protocol) { return static_cast<uint16_t>(1u << static_cast<uint32_t>(protocol)); }
 
 // The tables (VpnFields.cpp).
 struct VpnFieldTable {

@@ -36,10 +36,11 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
+| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
-`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Fortinet/Fortinet.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
 dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
@@ -78,6 +79,13 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   same way. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
   deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
   address and Always-On are logged but not acted on.
+- **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in) fails with Unsupported. Single sign-on (`auth` saml)
+  opens a browser window from VPN Connections at the server's `/remote/saml/start` and takes SVPNCOOKIE at `/sslvpn/portal.html`, as
+  openconnect does; without a desktop the prompter shows that address, and the user pastes the SVPNCOOKIE value or the address the
+  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Of several split-DNS rules
+  only the first domain is used as the DNS domain (its servers stand in only when no others are given); a second factor's form that
+  posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
+  every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
@@ -113,7 +121,7 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
-  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`. Each also checks its
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`). Each also checks its
   parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
 - `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
   `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.

@@ -182,5 +182,6 @@ UniquePointer<IVpnTunnel> make_l2tp_ipsec_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_sstp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_pptp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_openconnect_tunnel(const TunnelEnvironment& env);
+UniquePointer<IVpnTunnel> make_fortinet_tunnel(const TunnelEnvironment& env);
 
 }  // namespace network::vpn
