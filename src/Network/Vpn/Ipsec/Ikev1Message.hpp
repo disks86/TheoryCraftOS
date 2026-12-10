@@ -37,7 +37,9 @@ constexpr uint8_t kPayloadNone = 0, kPayloadSa = 1, kPayloadProposal = 2, kPaylo
                   kPayloadNatD = 20, kPayloadNatOa = 21, kPayloadNatDDraft = 130, kPayloadNatOaDraft = 131, kPayloadFragment = 132;
 constexpr uint32_t kDoiIpsec = 1, kSituationIdentityOnly = 1;
 constexpr uint8_t kProtocolIsakmp = 1, kProtocolEsp = 3;
-constexpr uint8_t kTransformKeyIke = 1, kTransformEsp3Des = 3, kTransformEspAes = 12;
+// (ESP transform IDs: RFC 2407 4.4.4, RFC 3602 for AES-CBC, RFC 4106 8.1 for AES-GCM with an 8, 12 or 16-byte ICV.)
+constexpr uint8_t kTransformKeyIke = 1, kTransformEsp3Des = 3, kTransformEspAes = 12, kTransformEspAesGcm8 = 18, kTransformEspAesGcm12 = 19,
+                  kTransformEspAesGcm16 = 20;
 // Phase 1 attributes (RFC 2409 appendix A).
 constexpr uint16_t kAttrEncryption = 1, kAttrHash = 2, kAttrAuthMethod = 3, kAttrGroup = 4, kAttrLifeType = 11, kAttrLifeDuration = 12, kAttrKeyLength = 14;
 constexpr uint16_t kEncr3Des = 5, kEncrAes = 7;
@@ -143,13 +145,16 @@ struct SaIn {
 bool parse_sa(ConstByteView body, bool phase1, SaIn* out);
 
 // The phase 1 SA payload's body offering every combination of the proposals' ciphers, hashes and groups with `auth_method` and a
-// lifetime of `life_seconds` (0: none stated). False if out of memory or more than 64 transforms.
-[[nodiscard]] bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out);
+// lifetime of `life_seconds` (0: none stated). False if out of memory or more than 64 transforms. With `chosen` only that transform, with
+// its number and lifetimes, in proposal `proposal_number` (a responder's answer; `proposals` and `life_seconds` are then not used).
+[[nodiscard]] bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out,
+                                   const Transform* chosen = nullptr, uint8_t proposal_number = 1);
 // The phase 2 SA payload's body: one ESP proposal (with `spi`) whose transforms are every cipher / integrity combination, each with
 // `encapsulation`, `group` (PFS; None: no attribute) and `life_seconds`. With `chosen` only that transform (a responder's answer).
 [[nodiscard]] bool build_phase2_sa(const ProposalList& proposals, uint32_t spi, uint16_t encapsulation, DhGroup group, uint32_t life_seconds, ByteBuffer* out,
                                    const Transform* chosen = nullptr, uint8_t proposal_number = 1);
-// Is the transform one this end offered? Phase 1: cipher, key size, hash, group, auth method; phase 2: cipher, key size, integrity.
+// Is the transform one this end offered? Phase 1: cipher, key size, hash, group, auth method; phase 2: cipher, key size, integrity
+// (none for AES-GCM, whose transforms carry no Authentication Algorithm attribute).
 bool phase1_acceptable(const ProposalList& offered, uint16_t auth_method, const Transform& t);
 bool phase2_acceptable(const ProposalList& offered, const Transform& t);
 

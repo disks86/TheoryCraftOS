@@ -22,6 +22,7 @@
 // outer layer; PPTP is not.
 #pragma once
 #include <stdint.h>
+#include "Crypto/Random.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
 
@@ -60,5 +61,41 @@ void master_key(const uint8_t (&password_hash_hash)[16], const uint8_t (&nt_resp
 
 // Takes the part of a user name after a "DOMAIN\" prefix.
 StringView strip_domain(StringView user_name);
+
+// --- Failure packets (RFC 2759 6): "E=eeeeeeeeee R=r C=cccccccccccccccccccccccccccccccc V=vvvvvvvvvv M=<msg>".
+constexpr uint32_t kErrorRestrictedLogonHours = 646, kErrorAccountDisabled = 647, kErrorPasswordExpired = 648, kErrorNoDialinPermission = 649,
+                   kErrorAuthenticationFailure = 691, kErrorChangingPassword = 709;
+struct Failure {
+  uint32_t error = kErrorAuthenticationFailure;   // E (691 when absent or not a number)
+  bool retry = false;                             // R=1: the server takes another Response (691) or a Change-Password (648)
+  bool have_challenge = false;                    // C: 32 hex digits, the challenge for the retry or the Change-Password
+  uint8_t challenge[kChallengeBytes] = {};
+  uint32_t version = 0;                           // V (3: this protocol; 0 when absent)
+  StringView text;                                // M: runs to the end of the message
+};
+// Reads a failure message. Fields it does not know are skipped; a malformed field is taken as absent (as Windows and pppd do).
+Failure parse_failure(StringView message);
+// The value of the field `key` ("X=" at the start or after a space): to the next space, or for 'M' to the end. Empty if absent.
+StringView message_field(StringView message, char key);
+
+// --- Change-Password (RFC 2759 7 and 8.9 - 8.13; the packet layout of RFC 2433's version 2): what a client sends when the server answers
+// a Response with E=648 R=1. The fields follow the code, identifier and length, and are the same in PPP (CHAP code 7) and EAP-MSCHAPv2
+// (op code 7, draft-kamath-pppext-eap-mschapv2):
+//   Encrypted-Password 516 | Encrypted-Hash 16 | Peer-Challenge 16 | Reserved 8 (zero) | NT-Response 24 | Flags 2 (zero)
+constexpr uint32_t kPasswordBlockBytes = 516, kChangePasswordBytes = 516 + 16 + 16 + 8 + 24 + 2;
+// NewPasswordEncryptedWithOldNtPasswordHash (8.9 - 8.11): the new password as UTF-16LE at the end of a 512-byte block of random bytes,
+// its byte length (32 bits, little-endian), all RC4-encrypted with the old password's NT hash. False if the new password is not usable
+// (see nt_password_hash) or the random source failed.
+[[nodiscard]] bool encrypt_password_block(StringView new_password, const uint8_t (&old_password_hash)[16], crypto::IRandom& random, uint8_t (&block)[kPasswordBlockBytes]);
+// The reverse, as the server does it: the password (UTF-16LE bytes) out of the block into `password` (at most 512 bytes), *length set.
+// False for a length that is odd or larger than 512.
+[[nodiscard]] bool decrypt_password_block(const uint8_t (&block)[kPasswordBlockBytes], const uint8_t (&old_password_hash)[16], uint8_t (&password)[512], uint32_t* length);
+// OldNtPasswordHashEncryptedWithNewNtPasswordHash (8.12, 8.13): each half of the old hash DES-encrypted under 7 bytes of the new one.
+void hash_encrypted_with_hash(const uint8_t (&hash)[16], const uint8_t (&key_hash)[16], uint8_t (&out)[16]);
+// All the fields of a Change-Password packet into `out`, for `authenticator_challenge` (the failure's C): a fresh peer challenge and the
+// NT response made with the new password (kept in `peer_challenge` and `nt_response`: the server's Success proves the new password with
+// them, and the MPPE keys come from them). False if either password is not usable or the random source failed.
+[[nodiscard]] bool change_password(StringView old_password, StringView new_password, StringView user_name, const uint8_t (&authenticator_challenge)[16],
+                                   crypto::IRandom& random, uint8_t (&peer_challenge)[16], uint8_t (&nt_response)[24], uint8_t (&out)[kChangePasswordBytes]);
 
 }  // namespace network::vpn::mschapv2

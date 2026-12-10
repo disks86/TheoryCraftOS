@@ -107,6 +107,7 @@ constexpr VpnField kPppFields[] = {
     {pk::kMppeBits, "MPPE key lengths (40, 56, 128):", VpnFieldKind::Text, kSstp | kL2tp, "", "", 16},
     {pk::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kPpp, "1"},
     {pk::kHeaderCompression, "Compress PPP headers", VpnFieldKind::Check, kPpp, "1"},
+    {pk::kMppc, "Compress traffic (MPPC, with MPPE)", VpnFieldKind::Check, kPpp, "0"},
     {pk::kMru, "Largest packet received (MRU):", VpnFieldKind::Number, kPpp, "1500", "", 4},
     {pk::kEchoInterval, "Check the link every (seconds, 0 for never):", VpnFieldKind::Number, kPpp, "30", "", 4},
     {pk::kEchoFailure, "Unanswered checks before it is down:", VpnFieldKind::Number, kPpp, "4", "", 3},
