@@ -32,6 +32,8 @@ struct Ikev1ServerConfig {
   const char* cert_pem = nullptr;   // RSA signatures when set
   const char* key_pem = nullptr;
   const char* client_ca_pem = nullptr;
+  // The ESP transform Quick Mode takes: 12 (AES-CBC with HMAC-SHA1-96) or AES-GCM (RFC 4106) with a 8, 12 or 16-byte ICV (18, 19, 20).
+  uint8_t esp_transform = 12;
 };
 
 class Ikev1Server {
@@ -39,6 +41,8 @@ class Ikev1Server {
   bool dead = false, transport_mode = false, client_nat = false, client_signed = false, nat_oa_seen = false;
   int datagrams_in = 0, deletes = 0, dpd_answered = 0, quick_modes = 0, main_modes = 0, auth_failures = 0;
   int keepalives = 0;
+  uint16_t esp_key_bits = 0;   // of the newest ESP SA
+  bool esp_auth_attribute = false;
   Bytes last_esp_out;
 
   Ikev1Server(vpntest::VpnBed& bed, Ikev1ServerConfig config) : bed_(bed), cfg_(config), random_(91) {
@@ -482,9 +486,12 @@ class Ikev1Server {
     Bytes spi, transform;
     Attrs attrs;
     uint8_t id = 0;
+    const bool gcm = cfg_.esp_transform != 12;
     auto ok = [&](uint8_t transform_id, const Attrs& a) {
       const uint32_t mode = a.get(4);
-      return transform_id == 12 && (a.get(6) == 128 || a.get(6) == 256) && a.get(5) == 2 && (mode == 2 || mode == 4 || mode == 61444) &&
+      // (RFC 4106 8.1: AES-GCM has a key length and no Authentication Algorithm.)
+      const bool integrity = gcm ? a.values.count(5) == 0 : a.get(5) == 2;
+      return transform_id == cfg_.esp_transform && (a.get(6) == 128 || a.get(6) == 256) && integrity && (mode == 2 || mode == 4 || mode == 61444) &&
              (!ke || a.get(3) == 2 || a.get(3) == 14);   // (PFS: the group must be one the server does)
     };
     if (!pick(*sa, ok, &spi, &transform, &attrs, &id) || spi.size() != 4) return;
@@ -493,6 +500,8 @@ class Ikev1Server {
     q.client_spi = r32(spi.data());
     q.server_spi = random32();
     q.key_bits = static_cast<uint16_t>(attrs.get(6));
+    esp_key_bits = q.key_bits;
+    esp_auth_attribute = attrs.values.count(5) != 0;
     q.ni = *ni;
     q.nr.assign(32, 0);
     random_.fill(ByteView(q.nr.data(), q.nr.size()));
@@ -540,11 +549,13 @@ class Ikev1Server {
     return out;
   }
   void install(const Qm& q) {
-    const size_t ek = q.key_bits / 8, ak = 20;
+    const bool gcm = cfg_.esp_transform != 12;
+    // (KEYMAT: the AES key and HMAC-SHA1 key; for AES-GCM the key and its 4-byte salt, RFC 4106 8.1.)
+    const size_t ek = q.key_bits / 8 + (gcm ? 4 : 0), ak = gcm ? 0 : 20;
     auto child = std::make_unique<Child>();
     for (ServerEsp* e : {&child->in, &child->out}) {
-      e->enc = 12;
-      e->integ = 2;
+      e->enc = cfg_.esp_transform;
+      e->integ = gcm ? 0 : 2;
     }
     const Bytes in = keymat(q, q.server_spi, ek + ak), out = keymat(q, q.client_spi, ek + ak);
     child->in.spi = q.server_spi;

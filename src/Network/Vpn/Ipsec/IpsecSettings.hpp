@@ -45,7 +45,8 @@
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
-//                       AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS.
+//                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with
+//                       a 12 or 8-byte ICV ("aes256gcm12", "aes128gcm8"); ChaCha20-Poly1305 has no IKEv1 transform.
 //   force_encap         "1": UDP-encapsulate ESP (port 4500) even without a NAT (default "0").
 //   nat_t_port          the server's NAT-T port (default 4500).
 //   nat_keepalive       seconds between NAT keepalives while behind a NAT (default 20; 0: none).

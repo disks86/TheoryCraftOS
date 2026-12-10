@@ -29,12 +29,18 @@ void wipe_bytes(ByteView bytes) {
 
 // ---- algorithm facts
 
-bool is_aead(Encryption e) { return e == Encryption::AesGcm16 || e == Encryption::ChaCha20Poly1305; }
+bool is_aes_gcm(Encryption e) { return e == Encryption::AesGcm16 || e == Encryption::AesGcm12 || e == Encryption::AesGcm8; }
+bool is_aead(Encryption e) { return is_aes_gcm(e) || e == Encryption::ChaCha20Poly1305; }
+uint32_t aead_icv_bytes(Encryption e) {
+  return e == Encryption::AesGcm16 || e == Encryption::ChaCha20Poly1305 ? 16 : e == Encryption::AesGcm12 ? 12 : e == Encryption::AesGcm8 ? 8 : 0;
+}
 
 uint32_t encryption_key_bytes(Encryption e, uint16_t key_bits) {
   switch (e) {
     case Encryption::AesCbc: return key_bits / 8u;
-    case Encryption::AesGcm16: return key_bits / 8u + 4u;
+    case Encryption::AesGcm16:
+    case Encryption::AesGcm12:
+    case Encryption::AesGcm8: return key_bits / 8u + 4u;
     case Encryption::ChaCha20Poly1305: return 36;
     case Encryption::TripleDesCbc: return 24;
     case Encryption::None: return 0;
@@ -99,6 +105,8 @@ const char* encryption_name(Encryption e, uint16_t key_bits) {
   switch (e) {
     case Encryption::AesCbc: return key_bits == 128 ? "AES-128-CBC" : key_bits == 192 ? "AES-192-CBC" : "AES-256-CBC";
     case Encryption::AesGcm16: return key_bits == 128 ? "AES-128-GCM" : key_bits == 192 ? "AES-192-GCM" : "AES-256-GCM";
+    case Encryption::AesGcm12: return key_bits == 128 ? "AES-128-GCM-12" : key_bits == 192 ? "AES-192-GCM-12" : "AES-256-GCM-12";
+    case Encryption::AesGcm8: return key_bits == 128 ? "AES-128-GCM-8" : key_bits == 192 ? "AES-192-GCM-8" : "AES-256-GCM-8";
     case Encryption::ChaCha20Poly1305: return "ChaCha20-Poly1305";
     case Encryption::TripleDesCbc: return "3DES-CBC";
     case Encryption::None: return "none";
@@ -133,6 +141,8 @@ uint16_t ikev2_encryption_id(Encryption e) {
   switch (e) {
     case Encryption::AesCbc: return ikev2_id::kEncrAesCbc;
     case Encryption::AesGcm16: return ikev2_id::kEncrAesGcm16;
+    case Encryption::AesGcm12: return ikev2_id::kEncrAesGcm12;
+    case Encryption::AesGcm8: return ikev2_id::kEncrAesGcm8;
     case Encryption::ChaCha20Poly1305: return ikev2_id::kEncrChaCha20Poly1305;
     case Encryption::TripleDesCbc: return ikev2_id::kEncr3Des;
     case Encryption::None: return 0;
@@ -149,6 +159,7 @@ uint16_t ikev2_integrity_id(Integrity i) {
 }
 Encryption encryption_from_ikev2(uint16_t id) {
   return id == ikev2_id::kEncrAesCbc ? Encryption::AesCbc : id == ikev2_id::kEncrAesGcm16 ? Encryption::AesGcm16
+       : id == ikev2_id::kEncrAesGcm12 ? Encryption::AesGcm12 : id == ikev2_id::kEncrAesGcm8 ? Encryption::AesGcm8
        : id == ikev2_id::kEncrChaCha20Poly1305 ? Encryption::ChaCha20Poly1305 : id == ikev2_id::kEncr3Des ? Encryption::TripleDesCbc : Encryption::None;
 }
 Prf prf_from_ikev2(uint16_t id) {
@@ -186,6 +197,8 @@ constexpr NamedCipher kCiphers[] = {
     {"aes", Encryption::AesCbc, 128}, {"aes128gcm16", Encryption::AesGcm16, 128}, {"aes192gcm16", Encryption::AesGcm16, 192},
     {"aes256gcm16", Encryption::AesGcm16, 256}, {"aes128gcm", Encryption::AesGcm16, 128}, {"aes192gcm", Encryption::AesGcm16, 192},
     {"aes256gcm", Encryption::AesGcm16, 256}, {"chacha20poly1305", Encryption::ChaCha20Poly1305, 256}, {"3des", Encryption::TripleDesCbc, 192},
+    {"aes128gcm12", Encryption::AesGcm12, 128}, {"aes192gcm12", Encryption::AesGcm12, 192}, {"aes256gcm12", Encryption::AesGcm12, 256},
+    {"aes128gcm8", Encryption::AesGcm8, 128}, {"aes192gcm8", Encryption::AesGcm8, 192}, {"aes256gcm8", Encryption::AesGcm8, 256},
 };
 struct NamedIntegrity {
   const char* name;
@@ -345,7 +358,7 @@ void default_ikev1_proposals(ProposalList* out) {
 }
 void default_ikev1_esp_proposals(ProposalList* out) {
   const char* ignored = nullptr;
-  (void)parse_proposals("aes256-aes128-3des-sha1-sha256", ProposalKind::Esp, out, &ignored);
+  (void)parse_proposals("aes256gcm16-aes128gcm16,aes256-aes128-3des-sha1-sha256", ProposalKind::Esp, out, &ignored);
 }
 
 // ---- PRF
@@ -598,6 +611,8 @@ bool Cipher::set_key(Encryption e, uint16_t key_bits, ConstByteView key) {
     case Encryption::AesCbc: ok = (key_bits == 128 || key_bits == 192 || key_bits == 256) && aes_.set_key(key); break;
     case Encryption::TripleDesCbc: ok = des3_.set_key(key); break;
     case Encryption::AesGcm16:
+    case Encryption::AesGcm12:
+    case Encryption::AesGcm8:
       ok = (key_bits == 128 || key_bits == 192 || key_bits == 256) && gcm_.set_key(key.first(key.size() - 4));
       ByteView(salt_).copy_from(key.last(4));
       break;
@@ -649,19 +664,31 @@ void Cipher::nonce(const uint8_t iv[8], uint8_t out[12]) const {
   ByteView(out, 12).subview(4, 8).copy_from(ConstByteView(iv, 8));
 }
 
-void Cipher::seal(const uint8_t iv[8], ConstByteView aad, ByteView data, uint8_t tag[16]) const {
-  uint8_t n[12];
+void Cipher::seal(const uint8_t iv[8], ConstByteView aad, ByteView data, ByteView tag) const {
+  const uint32_t icv = icv_bytes();
+  if (icv == 0 || tag.size() != icv) [[unlikely]] return;
+  uint8_t n[12], full[16];
   nonce(iv, n);
-  if (encryption_ == Encryption::AesGcm16) gcm_.seal(n, aad, data, tag);
-  else chacha_.seal(n, aad, data, tag);
+  if (is_aes_gcm(encryption_)) gcm_.seal(n, aad, data, full);
+  else chacha_.seal(n, aad, data, full);
+  tag.copy_from(ConstByteView(full, icv));
 }
 
-bool Cipher::open(const uint8_t iv[8], ConstByteView aad, ByteView data, const uint8_t tag[16]) const {
+bool Cipher::open(const uint8_t iv[8], ConstByteView aad, ByteView data, ConstByteView tag) const {
+  const uint32_t icv = icv_bytes();
+  if (icv == 0 || tag.size() != icv) [[unlikely]] return false;
   uint8_t n[12];
   nonce(iv, n);
-  if (encryption_ == Encryption::AesGcm16) return gcm_.open(n, aad, data, tag);
-  if (encryption_ == Encryption::ChaCha20Poly1305) return chacha_.open(n, aad, data, tag);
-  return false;
+  if (encryption_ == Encryption::ChaCha20Poly1305) return chacha_.open(n, aad, data, tag.data());
+  if (icv == 16) return gcm_.open(n, aad, data, tag.data());
+  // A truncated tag (RFC 4106 6): the full tag of the AAD and ciphertext, compared in its first `icv` bytes, then the decryption.
+  uint8_t y[16] = {}, expected[16];
+  gcm_.ghash(y, aad);
+  gcm_.ghash(y, ConstByteView(data));
+  gcm_.finish(n, y, aad.size(), data.size(), expected);
+  if (!crypto::equal_constant_time(expected, tag.data(), icv)) [[unlikely]] return false;
+  gcm_.ctr_at(n, 0, data);
+  return true;
 }
 
 // ---- integrity

@@ -99,6 +99,36 @@ static void test_ciphers() {
     c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), tag);
     tag[3] ^= 1;
     CHECK(!c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), tag));
+    CHECK(!c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), ConstByteView(tag, 12)));   // (a tag of the wrong size)
+  }
+  // The same with the truncated ICVs (RFC 4106 6: the tag's first 12 or 8 bytes), and a damaged ciphertext, tag or AAD refused.
+  for (const Encryption e : {Encryption::AesGcm12, Encryption::AesGcm8}) {
+    Cipher c;
+    CHECK(c.set_key(e, 128, view(from_hex("feffe9928665731c6d6a8f9467308308cafebabe"))));
+    const uint32_t icv = e == Encryption::AesGcm12 ? 12 : 8;
+    CHECK(c.icv_bytes() == icv && c.aead() && c.iv_bytes() == 8 && encryption_key_bytes(e, 256) == 36);
+    const Bytes plain = from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    const Bytes aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2"), iv = from_hex("facedbaddecaf888");
+    Bytes data = plain;
+    uint8_t tag[16] = {};
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), ByteView(tag, icv));
+    CHECK(same_hex(ConstByteView(tag, icv), std::string("5bc94fbc3221a5db94fae95a").substr(0, icv * 2).c_str()));
+    CHECK(same_hex(view(data), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), ByteView(tag, 16));   // (wrong size: nothing written)
+    CHECK(data[0] == 0x42);
+    for (int damage = 0; damage < 4; ++damage) {
+      Bytes d = data, a = aad;
+      uint8_t t[16];
+      std::memcpy(t, tag, sizeof t);
+      if (damage == 1) d[7] ^= 0x20;
+      if (damage == 2) t[icv - 1] ^= 1;
+      if (damage == 3) a[0] ^= 1;
+      const Bytes sent = d;
+      const bool ok = c.open(iv.data(), view(a), ByteView(d.data(), d.size()), ConstByteView(t, icv));
+      CHECK(ok == (damage == 0));
+      if (damage == 0) CHECK(d == plain);
+      else CHECK(d == sent);   // (nothing decrypted when the tag is wrong)
+    }
   }
   // RFC 8439 2.8.2, with the RFC 7634 layout: key | salt (the nonce's first 4 bytes), the 8-byte IV after.
   {
@@ -554,6 +584,66 @@ static void test_ikev1_parsers() {
   ikev1::SaIn in;
   CHECK(ikev1::parse_sa(sa1.view(), true, &in));
   CHECK(ikev1::parse_sa(sa2.view(), false, &in));
+  // The ESP default: AES-GCM-16 256 and 128 first (ID 20, a key length, no Authentication Algorithm), then AES-CBC and 3DES with each HMAC.
+  CHECK(in.count == 1 && in.items[0].count == 2 + 3 * 2);
+  if (in.count == 1 && in.items[0].count == 8) {
+    const ikev1::Transform* t = in.items[0].transforms;
+    CHECK(t[0].id == 20 && t[0].encryption == Encryption::AesGcm16 && t[0].key_bits == 256 && t[0].integrity == Integrity::None && !t[0].unknown);
+    CHECK(t[1].id == 20 && t[1].key_bits == 128 && t[1].group == DhGroup::Modp2048 && t[1].life_seconds == 3600);
+    CHECK(t[2].id == 12 && t[2].key_bits == 256 && t[2].integrity == Integrity::HmacSha1_96);
+    CHECK(t[7].id == 3 && t[7].integrity == Integrity::HmacSha256_128);
+    for (uint32_t i = 0; i < 8; ++i) CHECK(ikev1::phase2_acceptable(p2, t[i]));
+  }
+  // Phase 2 transforms by hand: SA life, encapsulation, then the optional attributes.
+  auto esp_sa = [](uint8_t id, int key_bits, int auth) {
+    Bytes t{0, 0, 0, 0, 1, id, 0, 0, 0x80, 1, 0, 1, 0x80, 2, 0x0e, 0x10, 0x80, 4, 0, 2};
+    if (key_bits >= 0) t.insert(t.end(), {0x80, 6, static_cast<uint8_t>(key_bits >> 8), static_cast<uint8_t>(key_bits)});
+    if (auth >= 0) t.insert(t.end(), {0x80, 5, 0, static_cast<uint8_t>(auth)});
+    t[3] = static_cast<uint8_t>(t.size());
+    Bytes sa{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 4, 1, 1, 2, 3, 4};
+    sa[11] = static_cast<uint8_t>(12 + t.size());
+    append(sa, t);
+    return sa;
+  };
+  ProposalList gcm;
+  const char* why = nullptr;
+  CHECK(parse_proposals("aes128gcm8-aes256gcm12-aes192gcm16", ProposalKind::Esp, &gcm, &why));
+  const struct {
+    uint8_t id;
+    int key_bits, auth;
+    Encryption encryption;
+    bool usable;
+  } cases[] = {
+      {18, 128, -1, Encryption::AesGcm8, true},   {19, 256, -1, Encryption::AesGcm12, true}, {20, 192, -1, Encryption::AesGcm16, true},
+      {20, 256, -1, Encryption::AesGcm16, false},  // (not offered)
+      {20, -1, -1, Encryption::AesGcm16, false},   // (no key length: RFC 4106 8.1 requires one)
+      {20, 64, -1, Encryption::AesGcm16, false},   {18, 128, 2, Encryption::AesGcm8, false},  // (an Authentication Algorithm with an AEAD)
+      {12, 128, -1, Encryption::AesCbc, false},    // (CBC without integrity)
+  };
+  for (const auto& k : cases) {
+    ikev1::SaIn s;
+    const Bytes b = esp_sa(k.id, k.key_bits, k.auth);
+    CHECK(ikev1::parse_sa(view(b), false, &s) && s.count == 1 && s.items[0].count == 1);
+    if (s.count != 1 || s.items[0].count != 1) continue;
+    CHECK(s.items[0].transforms[0].encryption == k.encryption);
+    CHECK(ikev1::phase2_acceptable(gcm, s.items[0].transforms[0]) == k.usable);
+  }
+  {
+    // A responder's answer echoes the chosen GCM transform without an Authentication Algorithm.
+    ikev1::Transform chosen;
+    chosen.number = 3;
+    chosen.encryption = Encryption::AesGcm12;
+    chosen.key_bits = 256;
+    ByteBuffer reply(alloc);
+    CHECK(ikev1::build_phase2_sa(gcm, 0x01020304, ikev1::kEncapTransport, DhGroup::None, 0, &reply, &chosen));
+    ikev1::SaIn s;
+    CHECK(ikev1::parse_sa(reply.view(), false, &s) && s.count == 1 && s.items[0].count == 1 && s.items[0].transforms[0].id == 19 &&
+          s.items[0].transforms[0].number == 3 && ikev1::phase2_acceptable(gcm, s.items[0].transforms[0]));
+    // ChaCha20-Poly1305 has no IKEv1 ESP transform: nothing to offer.
+    ProposalList chacha;
+    CHECK(parse_proposals("chacha20poly1305", ProposalKind::Esp, &chacha, &why));
+    CHECK(!ikev1::build_phase2_sa(chacha, 0x01020304, ikev1::kEncapTransport, DhGroup::None, 0, &reply));
+  }
   for (const ByteBuffer* seed : {&sa1, &sa2}) {
     const bool phase1 = seed == &sa1;
     mutate(bytes(seed->view()), [&](const Bytes& b) {
@@ -1703,6 +1793,50 @@ static void test_l2tp_wrong_psk_and_dpd() {
   }
 }
 
+// ESP with AES-GCM (RFC 4106) in Quick Mode: the default proposal's AES-256-GCM-16, and the 12 and 8-byte ICVs when configured.
+static void test_l2tp_gcm() {
+  const struct {
+    uint8_t transform;
+    const char* esp;
+    uint16_t key_bits;
+    const char* name;
+  } cases[] = {{20, nullptr, 256, "AES-256-GCM"}, {19, "aes256gcm12", 256, "AES-256-GCM-12"}, {18, "aes128gcm8,aes128-sha1", 128, "AES-128-GCM-8"}};
+  for (const auto& k : cases) {
+    Ikev1ServerConfig cfg;
+    cfg.esp_transform = k.transform;
+    V1 v(cfg);
+    if (k.esp) v.set(ipsec::keys::kEsp, k.esp);
+    CHECK_READY(v);
+    CHECK(v.server->esp_key_bits == k.key_bits && !v.server->esp_auth_attribute);
+    CHECK(v.round_trip(100));
+    CHECK(v.round_trip(1201));
+    const std::string d(v.channel->description().data(), v.channel->description().size());
+    CHECK(d.find(k.name) != std::string::npos && d.find("none") == std::string::npos);
+    v.server->send_tampered_esp();
+    v.bed->run_until([] { return false; }, 50);
+    uint8_t buffer[64];
+    uint32_t n = 0;
+    CHECK(!v.channel->receive(ByteView(buffer), &n));
+    CHECK(v.round_trip(3));
+  }
+  {
+    // A server that takes only AES-CBC still gets it when GCM is offered first (the default).
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    CHECK_READY(v);
+    CHECK(v.server->esp_key_bits == 256 && v.server->esp_auth_attribute);
+    CHECK(v.round_trip(64));
+  }
+  {
+    // ChaCha20-Poly1305 alone: nothing IKEv1 can offer.
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    v.set(ipsec::keys::kEsp, "chacha20poly1305");
+    CHECK(!v.connect(5000));
+    CHECK(v.channel->state() == IDatagramChannel::State::Failed && v.channel->error() == TunnelError::Configuration);
+  }
+}
+
 static void test_l2tp_rekey() {
   Ikev1ServerConfig cfg;
   V1 v(cfg);
@@ -1758,6 +1892,7 @@ int main(int argc, char** argv) {
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},
+      {"test_l2tp_gcm", test_l2tp_gcm},
       {"test_l2tp_rekey", test_l2tp_rekey},
   };
   for (const auto& t : tests) {

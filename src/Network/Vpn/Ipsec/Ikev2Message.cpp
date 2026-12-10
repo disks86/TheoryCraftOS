@@ -244,7 +244,7 @@ bool emit_proposal(ByteBuffer* body, bool last, uint8_t number, uint8_t protocol
   return true;
 }
 
-uint16_t key_attribute(Encryption e, uint16_t bits) { return e == Encryption::AesCbc || e == Encryption::AesGcm16 ? bits : 0; }
+uint16_t key_attribute(Encryption e, uint16_t bits) { return e == Encryption::AesCbc || is_aes_gcm(e) ? bits : 0; }
 
 uint16_t natural_bits(Encryption e, uint16_t attribute) {
   if (e == Encryption::ChaCha20Poly1305) return attribute == 0 ? 256 : 0;
@@ -569,7 +569,7 @@ bool seal_one(const Header& header, uint8_t first, ConstByteView piece, uint16_t
   body.subview(piece.size(), pad).fill(0);
   body[ct - 1] = static_cast<uint8_t>(pad);
   if (keys.cipher.aead()) {
-    keys.cipher.seal(m.subview(iv_at, 8).data(), ConstByteView(m.first(iv_at)), body, m.subview(iv_at + iv + ct, 16).data());
+    keys.cipher.seal(m.subview(iv_at, 8).data(), ConstByteView(m.first(iv_at)), body, m.subview(iv_at + iv + ct, icv));
   } else {
     keys.cipher.cbc(m.subview(iv_at, iv).data(), body, false);
     keys.mac.compute(ConstByteView(m.first(iv_at + iv + ct)), ConstByteView(), m.subview(iv_at + iv + ct, icv).data());
@@ -612,7 +612,7 @@ bool open(ConstByteView message, const Payload& sk, const SkKeys& keys, ByteBuff
   if (!plain->append(message.subview(iv_at + iv, ct))) [[unlikely]] return false;
   ByteView body = plain->writable_view().subview(start, ct);
   if (keys.cipher.aead()) {
-    if (!keys.cipher.open(message.subview(iv_at, 8).data(), message.first(iv_at), body, message.subview(iv_at + iv + ct, 16).data())) [[unlikely]] {
+    if (!keys.cipher.open(message.subview(iv_at, 8).data(), message.first(iv_at), body, message.subview(iv_at + iv + ct, icv))) [[unlikely]] {
       plain->truncate(start);
       return false;
     }

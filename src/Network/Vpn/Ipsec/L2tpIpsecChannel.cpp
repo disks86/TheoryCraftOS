@@ -956,7 +956,7 @@ bool L2tpIpsecChannel::begin_quick(bool rekey) {
   ok = ok && build_quick_ids(&body2_, chain, transport_.encapsulated() && natt_);
   uint8_t first = 0;
   if (!ok || !hashed(sa, qm_.message_id, {}, chain.first(), body2_.view(), &build_, &first)) {
-    fail(TunnelError::Configuration, "the ESP proposals have nothing IKEv1 can offer (AES-CBC or 3DES with SHA-1/2)");
+    fail(TunnelError::Configuration, "the ESP proposals have nothing IKEv1 can offer (AES-GCM, or AES-CBC or 3DES with SHA-1/2)");
     return false;
   }
   phase2_iv(sa.keys, qm_.message_id, qm_.iv);
@@ -1091,15 +1091,16 @@ void L2tpIpsecChannel::quick_response(Isakmp& sa, const Header& h, const Payload
   Line l;
   l << "L2TP/IPsec: ESP SA " << (previous ? "rekeyed" : "established") << " in transport mode; in 0x";
   l.hex(child->in.spi(), 8) << " out 0x";
-  l.hex(child->out.spi(), 8) << ", " << encryption_name(child->suite.encryption, child->suite.key_bits) << "/" << integrity_name(child->suite.integrity);
+  l.hex(child->out.spi(), 8) << ", " << encryption_name(child->suite.encryption, child->suite.key_bits);
+  if (!is_aead(child->suite.encryption)) l << "/" << integrity_name(child->suite.integrity);
   if (transport_.encapsulated()) l << ", UDP-encapsulated";
   if (pfs_group_ != DhGroup::None) l << ", PFS " << dh_name(pfs_group_);
   l << ", lifetime ";
   l.num(life) << " s";
   log(l.view());
   Line d;
-  d << "IKEv1 " << encryption_name(sa.suite.encryption, sa.suite.key_bits) << "; ESP " << encryption_name(child->suite.encryption, child->suite.key_bits) << "/"
-    << integrity_name(child->suite.integrity);
+  d << "IKEv1 " << encryption_name(sa.suite.encryption, sa.suite.key_bits) << "; ESP " << encryption_name(child->suite.encryption, child->suite.key_bits);
+  if (!is_aead(child->suite.encryption)) d << "/" << integrity_name(child->suite.integrity);
   if (transport_.encapsulated()) d << ", NAT-T";
   const StringView dv = d.view();
   const uint64_t n = dv.size() < sizeof description_ - 1 ? dv.size() : sizeof description_ - 1;

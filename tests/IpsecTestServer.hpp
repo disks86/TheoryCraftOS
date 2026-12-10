@@ -188,8 +188,11 @@ struct ServerEsp {
   uint32_t spi = 0;
   Bytes ekey, akey;
   uint32_t seq = 0, highest = 0;
-  uint32_t iv_bytes() const { return enc == 20 || enc == 28 ? 8 : enc == 3 ? 8 : 16; }
-  uint32_t icv_bytes() const { return enc == 20 || enc == 28 ? 16 : integ == 12 ? 16 : 12; }
+  // (AES-GCM with an 8, 12 or 16-byte ICV: IDs 18, 19, 20; ChaCha20-Poly1305: 28.)
+  bool gcm() const { return enc == 18 || enc == 19 || enc == 20; }
+  bool aead() const { return gcm() || enc == 28; }
+  uint32_t iv_bytes() const { return aead() ? 8 : enc == 3 ? 8 : 16; }
+  uint32_t icv_bytes() const { return enc == 18 ? 8 : enc == 19 ? 12 : aead() ? 16 : integ == 12 ? 16 : 12; }
   crypto::HashKind hash() const { return integ == 12 ? crypto::HashKind::Sha256 : crypto::HashKind::Sha1; }
   void cbc(const uint8_t* iv, uint8_t* data, size_t n, bool decrypt) const {
     if (enc == 3) {
@@ -220,7 +223,7 @@ struct ServerEsp {
     Bytes out;
     w32(out, spi);
     w32(out, ++seq);
-    const uint32_t align = enc == 20 || enc == 28 ? 4 : enc == 3 ? 8 : 16;
+    const uint32_t align = aead() ? 4 : enc == 3 ? 8 : 16;
     Bytes body = payload;
     const uint32_t pad = static_cast<uint32_t>((align - (payload.size() + 2) % align) % align);
     for (uint32_t i = 1; i <= pad; ++i) body.push_back(static_cast<uint8_t>(i));
@@ -229,13 +232,13 @@ struct ServerEsp {
     Bytes iv(iv_bytes());
     random.fill(ByteView(iv.data(), iv.size()));
     append(out, iv);
-    if (enc == 20 || enc == 28) {
+    if (aead()) {
       uint8_t nonce[12];
       std::memcpy(nonce, ekey.data() + ekey.size() - 4, 4);
       std::memcpy(nonce + 4, iv.data(), 8);
       uint8_t tag[16];
       const Bytes aad(out.begin(), out.begin() + 8);
-      if (enc == 20) {
+      if (gcm()) {
         crypto::AesGcm g;
         g.set_key(ConstByteView(ekey.data(), ekey.size() - 4));
         g.seal(nonce, view(aad), ByteView(body.data(), body.size()), tag);
@@ -245,7 +248,7 @@ struct ServerEsp {
         c.seal(nonce, view(aad), ByteView(body.data(), body.size()), tag);
       }
       append(out, body);
-      out.insert(out.end(), tag, tag + 16);
+      out.insert(out.end(), tag, tag + icv_bytes());   // (a shorter ICV is the tag's first bytes, RFC 4106 6)
     } else {
       cbc(iv.data(), body.data(), body.size(), false);
       append(out, body);
@@ -260,13 +263,24 @@ struct ServerEsp {
     if (packet.size() < 8 + iv + icv + 2 || r32(packet.data()) != spi) return false;
     const uint32_t sequence = r32(packet.data() + 4);
     Bytes body(packet.begin() + 8 + iv, packet.end() - icv);
-    if (enc == 20 || enc == 28) {
+    if (aead()) {
       uint8_t nonce[12];
       std::memcpy(nonce, ekey.data() + ekey.size() - 4, 4);
       std::memcpy(nonce + 4, packet.data() + 8, 8);
       const Bytes aad(packet.begin(), packet.begin() + 8);
       bool ok;
-      if (enc == 20) {
+      if (gcm() && icv != 16) {
+        // A truncated ICV: decrypt with the key stream, seal the result again and compare the new tag's first bytes.
+        crypto::AesGcm g;
+        g.set_key(ConstByteView(ekey.data(), ekey.size() - 4));
+        Bytes again = body;
+        g.ctr_at(nonce, 0, ByteView(again.data(), again.size()));
+        const Bytes plain = again;
+        uint8_t tag[16];
+        g.seal(nonce, view(aad), ByteView(again.data(), again.size()), tag);
+        ok = again == body && std::memcmp(tag, packet.data() + packet.size() - icv, icv) == 0;
+        if (ok) body = plain;
+      } else if (gcm()) {
         crypto::AesGcm g;
         g.set_key(ConstByteView(ekey.data(), ekey.size() - 4));
         ok = g.open(nonce, view(aad), ByteView(body.data(), body.size()), packet.data() + packet.size() - 16);
