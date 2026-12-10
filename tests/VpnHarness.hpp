@@ -145,6 +145,7 @@ struct VpnBed {
   LogSink logs;
   ClientSink sink;
   IVpnTunnel* client = nullptr;
+  IEndpointInfo* endpoint = nullptr;                 // what a host scan is told about the client computer (null: nothing)
   std::function<void()> server_poll;                 // the server's work for a step
   std::function<bool(ConstByteView)> server_send;    // the server sends an inner packet to the client
   std::function<void()> each_step;                   // anything else a test wants done every step
@@ -178,6 +179,7 @@ struct VpnBed {
     env.trust = nullptr;
     env.wall_clock = &fake_wall_clock;
     env.wall_clock_context = &lan.clock;
+    env.endpoint = endpoint;
     return env;
   }
 

@@ -21,16 +21,21 @@
 // separate fixed-Huffman encoder that reaches back into earlier packets), DTLS (legacy 0.9 and 1.2 resumption, PSK-NEGOTIATE), rekeying,
 // reconnecting with the cookie, and the clean goodbye. Real TCP and UDP go through the tunnel both ways, IPv4 and IPv6 (VpnBed). Then the
 // failures: wrong password, refused certificate, a pin, a cookie the server no longer takes, DTLS that never comes up, a dead server, and
-// truncated or bit-flipped input to every parser.
+// truncated or bit-flipped input to every parser. The Cisco Secure Desktop host scan: token.xml, data.xml, the report to scan.xml, the wait
+// page, the legacy <csd> elements, a refused report and a policy that keeps the computer out, and SystemEndpointInfo over a file system.
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <map>
 #include <memory>
+#include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Media/Lz4.hpp"
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
+#include "Network/Vpn/EndpointInfo.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectProtocol.hpp"
+#include "Network/Vpn/OpenConnect/HostScan.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "OpenConnectTestTls.hpp"
 #include "VpnHarness.hpp"
@@ -210,6 +215,19 @@ struct OcServer {
   bool html_only = false;          // every sign-in request gets an HTML page
   bool basic_auth = false;         // a 401 with WWW-Authenticate: Basic until the right Authorization comes
   bool host_scan = false;          // the sign-in wants the CSD host scan
+  // The host scan's side (when host_scan): how the sign-in asks for it, and what the server makes of the report
+  bool scan_legacy = false;        // in the legacy <csd> elements (token and ticket in <csd>, the addresses in <csdLinux>)
+  bool scan_ticket_only = false;   // no token in the sign-in: the client trades the ticket for one at token.xml
+  bool scan_no_data = false;       // data.xml is not there (404)
+  bool scan_reject_report = false; // scan.xml answers TOKEN_INVALID
+  bool scan_again = false;         // the sign-in asks for the scan again however the report went
+  bool scan_require_notepad = false;   // the policy (DAP) lets in only a computer whose report says notepad.exe exists
+  int scan_wait_pages = 2;         // how many times the wait page refreshes before the decision
+  std::string scan_token = "TOK";
+  std::string scan_report, scan_cookie_seen, scan_content_type;
+  std::vector<std::string> scan_requests;
+  bool scan_accepted = false;      // a report came with the token
+  bool scan_clear = false;         // (the sign-in being answered came after an accepted report)
   bool multiple_cert = false;
   bool double_auth = false;        // a group "dual" that signs in twice (second-auth fields, a fixed secondary user)
   bool noaaa_group = false;        // a group "guest" with no user and password
@@ -301,11 +319,14 @@ struct OcServer {
       if (c->tls && !c->tls->client_certificate.empty()) client_cert_seen = c->tls->client_certificate;
     if (ask_cert && client_cert_seen.empty()) x += "<client-cert-request/>\n";
     if (multiple_cert) x += "<multiple-client-cert-request><hash-algorithm>sha256</hash-algorithm></multiple-client-cert-request>\n";
-    if (host_scan)
-      x += "<host-scan><host-scan-ticket>T1</host-scan-ticket><host-scan-token>TOK</host-scan-token><host-scan-base-uri>https://" + name +
-           "/CACHE/sdesktop/install</host-scan-base-uri><host-scan-wait-uri>/+CSCOE+/sdesktop/wait.html</host-scan-wait-uri></host-scan>\n";
+    if (host_scan && !scan_legacy && (!scan_clear || scan_again))
+      x += "<host-scan><host-scan-ticket>T1</host-scan-ticket>" + std::string(scan_ticket_only ? "" : "<host-scan-token>" + scan_token + "</host-scan-token>") +
+           "<host-scan-base-uri>https://" + name + "/CACHE/sdesktop/install</host-scan-base-uri><host-scan-wait-uri>/+CSCOE+/sdesktop/wait.html</host-scan-wait-uri></host-scan>\n";
     if (root_error && !error.empty()) x += "<error>" + error + "</error>\n";
     x += "<auth id=\"main\"><title>Login</title><message>Please enter your username and password.</message>\n";
+    if (host_scan && scan_legacy && (!scan_clear || scan_again))
+      x += "<csd token=\"" + scan_token + "\" ticket=\"T1\"/>\n<csdMac stuburl=\"/CACHE/stc/mac\" starturl=\"/CACHE/mac\" waiturl=\"/+CSCOE+/mac-wait.html\"/>\n"
+           "<csdLinux stuburl=\"/CACHE/stc/linux\" starturl=\"/CACHE/sdesktop/install/binaries\" waiturl=\"https://" + name + "/+CSCOE+/sdesktop/wait.html\"/>\n";
     if (!error.empty() && !root_error) x += "<error id=\"88\" param1=\"\" param2=\"\">" + error + "</error>\n";
     if (!sso_token.empty())
       x += "<sso-v2-login>https://idp.example.test/saml?req=1</sso-v2-login>\n<sso-v2-login-final>https://" + name +
@@ -413,6 +434,7 @@ struct OcServer {
       return;
     }
     if (legacy_only && body.find("type=\"logout\"") == std::string::npos) return handle_legacy(c, line, head, body);
+    if (line.find(" /+CSCOE+/sdesktop/") != std::string::npos || line.find(" /CACHE/sdesktop/") != std::string::npos) return handle_scan(c, line, head, body);
     if (header(head, "X-Aggregate-Auth") != "1" || header(head, "X-Transcend-Version") != "1") {
       respond(c, "400 Bad Request", "", "");
       return;
@@ -436,6 +458,12 @@ struct OcServer {
       }
       selected_group = between(body, "<group-select>", "</group-select>");
       if (!selected_group.empty()) ++init_with_group;
+      scan_clear = scan_accepted && header(head, "Cookie").find("sdesktop=" + scan_token) != std::string::npos;
+      if (host_scan && scan_clear && !scan_again && scan_require_notepad &&
+          scan_report.find("endpoint.file[\"10001\"].exists=\"true\";") == std::string::npos) {
+        respond(c, "200 OK", "", form(selected_group.empty() ? "eng" : selected_group, "Login denied, unauthorized connection mechanism, contact your administrator."));
+        return;
+      }
       respond(c, "200 OK", "Set-Cookie: webvpncontext=00@" + (selected_group.empty() ? std::string("eng") : selected_group) + "; path=/\r\n",
               form(selected_group.empty() ? "eng" : selected_group, ""));
       return;
@@ -507,6 +535,53 @@ struct OcServer {
       return;
     }
     respond(c, "400 Bad Request", "", "");
+  }
+
+  // The ASA's host scan pages (see HostScan.hpp).
+  void handle_scan(Conn& c, const std::string& line, const std::string& head, const std::string& body) {
+    scan_requests.push_back(line.substr(0, line.rfind(' ')));
+    auto page = [&](const std::string& type, const std::string& text) {
+      send_tls(c, "HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(text.size()) + "\r\n\r\n" + text);
+    };
+    if (line.rfind("GET /+CSCOE+/sdesktop/token.xml?ticket=T1&stub=0 ", 0) == 0) {
+      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan><token>" + scan_token + "</token></hostscan>\n");
+      return;
+    }
+    if (line.rfind("GET /CACHE/sdesktop/data.xml ", 0) == 0) {
+      if (scan_no_data) {
+        send_tls(c, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<data>\n<hostscan>\n"
+                       "<field name=\"File: 10001\" value=\"'File','10001','C:\\Windows\\System32\\notepad.exe'\"/>\n"
+                       "<field name=\"File: 10002\" value=\"'File','10002','/etc/hosts'\"/>\n"
+                       "<field name=\"Registry: 10003\" value=\"'Registry','10003','HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp\\Agent\\Version'\"/>\n"
+                       "<field name=\"Process: 10004\" value=\"'Process','10004','vpnagent.exe'\"/>\n"
+                       "<field name=\"Other: 10005\" value=\"'Antivirus','10005','Any'\"/>\n"
+                       "<field name=\"Bad\" value=\"File,10006\"/>\n"
+                       "</hostscan>\n</data>\n");
+      return;
+    }
+    if (line.rfind("POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1 ", 0) == 0) {
+      scan_cookie_seen = header(head, "Cookie");
+      scan_content_type = header(head, "Content-Type");
+      scan_report = body;
+      const bool token_ok = scan_cookie_seen.find("sdesktop=" + scan_token) != std::string::npos;
+      scan_accepted = token_ok && !scan_reject_report;
+      page("text/xml", std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?><hostscan><status>") +
+                           (scan_accepted ? "TOKEN_SUCCESS" : "TOKEN_INVALID") + "</status></hostscan>");
+      return;
+    }
+    if (line.rfind("GET /+CSCOE+/sdesktop/wait.html ", 0) == 0) {
+      if (scan_wait_pages > 0) {
+        --scan_wait_pages;
+        page("text/html", "<html><head><meta http-equiv=\"refresh\" content=\"1\"></head><body>Please wait...</body></html>");
+        return;
+      }
+      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan><status>DONE</status></hostscan>\n");
+      return;
+    }
+    respond(c, "404 Not Found", "", "");
   }
 
   void handle_connect(Conn& c, const std::string& head) {
@@ -1918,6 +1993,386 @@ static void test_client_certificate() {
   }
 }
 
+// ---------------------------------------------------------------- the Cisco Secure Desktop host scan
+
+// What the client computer has, for the host scan: a few files, registry entries and programs, and its adapters.
+struct FakeEndpoint final : IEndpointInfo {
+  std::map<std::string, EndpointFile> files;
+  std::map<std::string, std::pair<EndpointRegistry::Kind, std::string>> registry_entries;
+  std::vector<std::string> processes;
+  std::vector<hardware::MacAddress> macs{hardware::MacAddress{{0x02, 0x52, 0x54, 0x00, 0x12, 0xAB}}};
+  std::vector<std::string> asked;
+  bool broken = false;   // nothing can be checked
+  StringView system_name() const override { return kEndpointSystemName; }
+  StringView architecture() const override { return kEndpointArchitecture; }
+  StringView host_name() const override { return kEndpointHostName; }
+  uint32_t mac_addresses(ArrayView<hardware::MacAddress> out) const override {
+    uint32_t n = 0;
+    for (const auto& m : macs)
+      if (n < out.size()) out[n++] = m;
+    return n;
+  }
+  bool file(StringView path, EndpointFile* out) override {
+    asked.push_back("file:" + str(path));
+    *out = EndpointFile();
+    if (broken) return false;
+    auto it = files.find(str(path));
+    if (it != files.end()) *out = it->second;
+    return true;
+  }
+  bool registry(StringView path, EndpointRegistry* out) override {
+    asked.push_back("registry:" + str(path));
+    out->kind = EndpointRegistry::Kind::Missing;
+    out->text.clear();
+    if (broken) return false;
+    auto it = registry_entries.find(str(path));
+    if (it == registry_entries.end()) return true;
+    out->kind = it->second.first;
+    if (out->kind == EndpointRegistry::Kind::Number) out->number = std::stoull(it->second.second);
+    else (void)out->text.assign(StringView(it->second.second.c_str()));
+    return true;
+  }
+  bool process(StringView name, bool* running) override {
+    asked.push_back("process:" + str(name));
+    *running = false;
+    if (broken) return false;
+    for (const auto& p : processes) *running |= strcasecmp(p.c_str(), str(name).c_str()) == 0;
+    return true;
+  }
+};
+
+static bool has(const std::string& text, const char* needle) { return text.find(needle) != std::string::npos; }
+
+static void test_host_scan() {
+  {  // the newer sign-in (<host-scan> with a token): data.xml, the report, the wait page twice, then the sign-in again with the cookie
+    Fixture f;
+    FakeEndpoint e;
+    EndpointFile notepad;
+    notepad.exists = true;
+    notepad.size = 1234;
+    notepad.modified = 1700000000;
+    notepad.has_crc32 = true;
+    notepad.crc32 = 0x1234ABCD;
+    e.files["C:\\Windows\\System32\\notepad.exe"] = notepad;
+    f.bed.endpoint = &e;
+    f.server.host_scan = true;
+    f.server.otp_for_sales = false;
+    CHECK(f.connect());
+    const std::vector<std::string> want = {"GET /CACHE/sdesktop/data.xml", "POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1", "GET /+CSCOE+/sdesktop/wait.html",
+                                           "GET /+CSCOE+/sdesktop/wait.html", "GET /+CSCOE+/sdesktop/wait.html"};
+    CHECK(f.server.scan_requests == want);
+    const std::string& r = f.server.scan_report;
+    CHECK(f.server.scan_content_type == "text/xml" && has(f.server.scan_cookie_seen, "sdesktop=TOK"));
+    CHECK(has(r, "endpoint.os.version=\"TheoryCraftOS\";\n") && has(r, "endpoint.os.architecture=\"") && has(r, "endpoint.device.hostname=\"tcos\";\n"));
+    CHECK(has(r, "endpoint.device.protection=\"none\";\n") && has(r, "endpoint.device.MAC[\"0252.5400.12AB\"]=\"true\";\n"));
+    CHECK(has(r, "endpoint.file[\"10001\"]={};\nendpoint.file[\"10001\"].path=\"C:\\Windows\\System32\\notepad.exe\";\n"
+                 "endpoint.file[\"10001\"].name=\"notepad.exe\";\nendpoint.file[\"10001\"].exists=\"true\";\n"));
+    CHECK(has(r, "endpoint.file[\"10001\"].timestamp=\"1700000000\";\n") && has(r, "endpoint.file[\"10001\"].crc32=\"0x1234abcd\";\n"));
+    CHECK(has(r, "endpoint.file[\"10002\"].exists=\"false\";\n") && !has(r, "endpoint.file[\"10002\"].timestamp"));
+    CHECK(has(r, "endpoint.registry[\"10003\"].path=\"HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp\\Agent\\Version\";\nendpoint.registry[\"10003\"].exists=\"false\";\n"));
+    CHECK(has(r, "endpoint.process[\"10004\"].name=\"vpnagent.exe\";\nendpoint.process[\"10004\"].exists=\"false\";\n"));
+    // nothing claimed that is not there: no security products, ports or scanner versions; the unknown and malformed checks unanswered
+    CHECK(!has(r, "endpoint.fw") && !has(r, "endpoint.av") && !has(r, "endpoint.as") && !has(r, "port") && !has(r, "protection_version"));
+    CHECK(!has(r, "10005") && !has(r, "10006"));
+    CHECK(has_log(f.bed.logs, "host scan report: TheoryCraftOS") && has_log(f.bed.logs, "(1 present)") && has_log(f.bed.logs, "2 checks not answered"));
+    CHECK(has_log(f.bed.logs, "host scan done"));
+    CHECK(e.asked.size() == 4);
+    CHECK(f.bed.echo(5000));
+    f.finish();
+  }
+  {  // only a ticket: traded for the token at token.xml first; the registry and the program are there
+    Fixture f;
+    FakeEndpoint e;
+    e.registry_entries["HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp\\Agent\\Version"] = {EndpointRegistry::Kind::Number, "7"};
+    e.processes = {"VPNAGENT.EXE"};
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_ticket_only = true;
+    f.server.otp_for_sales = false;
+    f.server.scan_wait_pages = 0;
+    CHECK(f.connect());
+    CHECK(!f.server.scan_requests.empty() && f.server.scan_requests[0] == "GET /+CSCOE+/sdesktop/token.xml?ticket=T1&stub=0");
+    const std::string& r = f.server.scan_report;
+    CHECK(has(r, "endpoint.registry[\"10003\"].exists=\"true\";\nendpoint.registry[\"10003\"].type=\"dword\";\nendpoint.registry[\"10003\"].value=\"7\";\n"));
+    CHECK(has(r, "endpoint.process[\"10004\"].exists=\"true\";\n"));
+    f.finish();
+  }
+  {  // the legacy <csd> elements: this end's <csdLinux> (an https:// wait address on the server), not <csdMac>; MAC addresses left out
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_legacy = true;
+    f.server.otp_for_sales = false;
+    (void)f.profile.settings.set(openconnect_keys::kHostScanMac, "0");
+    CHECK(f.connect());
+    CHECK(f.server.scan_requests.size() >= 3 && f.server.scan_requests[2] == "GET /+CSCOE+/sdesktop/wait.html");
+    CHECK(!has(f.server.scan_report, "device.MAC") && has(f.server.scan_report, "endpoint.os.version"));
+    f.finish();
+  }
+  {  // no data.xml: the system alone is reported
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_no_data = true;
+    f.server.otp_for_sales = false;
+    CHECK(f.connect());
+    CHECK(has(f.server.scan_report, "endpoint.os.version") && !has(f.server.scan_report, "endpoint.file") && e.asked.empty());
+    CHECK(has_log(f.bed.logs, "no host scan list"));
+    f.finish();
+  }
+  {  // the profile turns the scan off, or nothing can say what the computer has: Unsupported, saying which
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = true;
+    (void)f.profile.settings.set(openconnect_keys::kHostScan, "0");
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Unsupported && has(str(f.client->error_text()), "csd = 0") && f.server.scan_requests.empty());
+    Fixture n;
+    n.server.host_scan = true;
+    CHECK(!n.connect());
+    CHECK(n.client->error() == TunnelError::Unsupported && has(str(n.client->error_text()), "host scan"));
+  }
+  {  // the server refuses the report (TOKEN_INVALID)
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_reject_report = true;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication && has(str(f.client->error_text()), "TOKEN_INVALID"));
+  }
+  {  // the policy keeps out a computer without notepad.exe: the server's own message
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_require_notepad = true;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication && has(str(f.client->error_text()), "Login denied, unauthorized connection mechanism"));
+    CHECK(has(f.server.scan_report, "endpoint.file[\"10001\"].exists=\"false\";"));
+  }
+  {  // it asks for the scan again after the report: refused, not a loop
+    Fixture f;
+    FakeEndpoint e;
+    f.bed.endpoint = &e;
+    f.server.host_scan = f.server.scan_again = true;
+    f.server.scan_wait_pages = 0;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication && has(str(f.client->error_text()), "asks for the Cisco Secure Desktop host scan again"));
+    int reports = 0;
+    for (const auto& q : f.server.scan_requests) reports += q.rfind("POST", 0) == 0;
+    CHECK(reports == 1);
+  }
+  {  // checks that cannot be made are left out of the report, never answered with a guess
+    Fixture f;
+    FakeEndpoint e;
+    e.broken = true;
+    f.bed.endpoint = &e;
+    f.server.host_scan = true;
+    f.server.otp_for_sales = false;
+    CHECK(f.connect());
+    CHECK(!has(f.server.scan_report, "endpoint.file") && !has(f.server.scan_report, "endpoint.registry") && !has(f.server.scan_report, "endpoint.process"));
+    CHECK(has_log(f.bed.logs, "6 checks not answered"));
+    f.finish();
+  }
+}
+
+// The host scan's documents and report: what they say, and truncated or bit-flipped input.
+static void test_host_scan_parsers() {
+  using namespace anyconnect;
+  TestAllocator a;
+  const std::string data =
+      "<?xml version=\"1.0\"?>\n<data><ignored/><hostscan>\n<field name=\"a\" value=\"'File','1','C:\\a.txt'\"/>\n"
+      "<field name=\"b\" value=\" 'Registry' , '2' , 'HKLM\\SOFTWARE\\It''s' \"/>\n<field name=\"c\" value=\"'Process','3','x.exe','extra'\"/>\n"
+      "<field name=\"d\" value=\"'Antivirus','4','Any'\"/>\n<field name=\"e\" value=\"'File','5'\"/>\n<field name=\"f\" value=\"File,6,x\"/>\n"
+      "<field name=\"g\"/>\n<field name=\"h\" value=\"'File','','x'\"/>\n<field name=\"i\" value=\"'File','7','x',\"/>\n"
+      "<field name=\"j\" value=\"'File','8','x\"/>\n<field name=\"k\" value=\"'Process','9','a&amp;b'\"/>\n</hostscan></data>\n";
+  {
+    HostScanData d(a);
+    CHECK(parse_host_scan_data(StringView(data.c_str()), &d));
+    CHECK(d.checks.count() == 5 && d.malformed == 6 && d.dropped == 0);
+    if (d.checks.count() == 5) {
+      CHECK(d.checks[0]->kind == HostScanCheck::Kind::File && str(d.checks[0]->id.view()) == "1" && str(d.checks[0]->value.view()) == "C:\\a.txt");
+      CHECK(d.checks[1]->kind == HostScanCheck::Kind::Registry && str(d.checks[1]->value.view()) == "HKLM\\SOFTWARE\\It's");
+      CHECK(d.checks[2]->kind == HostScanCheck::Kind::Process && str(d.checks[2]->value.view()) == "x.exe");
+      CHECK(d.checks[3]->kind == HostScanCheck::Kind::Other);
+      CHECK(str(d.checks[4]->value.view()) == "a&b");
+    }
+    HostScanData none(a);
+    CHECK(!parse_host_scan_data("<html><body>no</body></html>", &none) && !parse_host_scan_data("", &none));
+    CHECK(parse_host_scan_data("<data/>", &none) && none.checks.count() == 0);
+  }
+  {  // a value that cannot be written between the report's quotes is not answered
+    HostScanData d(a);
+    CHECK(parse_host_scan_data("<data><hostscan><field value=\"'File','1','C:\\&quot;x'\"/><field value=\"'File','2&#10;','C:\\y'\"/>"
+                               "<field value=\"'Process','3','ok.exe'\"/></hostscan></data>",
+                               &d));
+    FakeEndpoint e;
+    e.macs.clear();
+    String report(a);
+    HostScanReportStats stats;
+    CHECK(build_host_scan_report(e, d, HostScanReportOptions(), &report, &stats));
+    CHECK(stats.unanswered == 2 && stats.processes == 1 && e.asked.size() == 1);
+    CHECK(!has(str(report.view()), "endpoint.file") && has(str(report.view()), "endpoint.process[\"3\"]"));
+  }
+  {  // lastmodified needs a clock; a file without a time has neither
+    HostScanData d(a);
+    CHECK(parse_host_scan_data("<data><hostscan><field value=\"'File','1','/a'\"/><field value=\"'File','2','/b'\"/></hostscan></data>", &d));
+    FakeEndpoint e;
+    EndpointFile timed;
+    timed.exists = true;
+    timed.modified = 1000;
+    e.files["/a"] = timed;
+    EndpointFile untimed;
+    untimed.exists = true;
+    e.files["/b"] = untimed;
+    HostScanReportOptions o;
+    o.now = 1600;
+    String report(a);
+    HostScanReportStats stats;
+    CHECK(build_host_scan_report(e, d, o, &report, &stats));
+    const std::string r = str(report.view());
+    CHECK(has(r, "endpoint.file[\"1\"].lastmodified=\"600\";\nendpoint.file[\"1\"].timestamp=\"1000\";\n"));
+    CHECK(!has(r, "endpoint.file[\"2\"].lastmodified") && !has(r, "endpoint.file[\"2\"].timestamp") && stats.present == 2);
+  }
+  {  // token.xml and scan.xml's answers, the wait page
+    String t(a);
+    CHECK(parse_host_scan_token("<?xml version=\"1.0\"?><hostscan><token> ABC123 </token></hostscan>", &t) && str(t.view()) == "ABC123");
+    CHECK(!parse_host_scan_token("<hostscan><token>a b</token></hostscan>", &t) && !parse_host_scan_token("<hostscan/>", &t) &&
+          !parse_host_scan_token("<html/>", &t) && !parse_host_scan_token("<hostscan><token>x;y</token></hostscan>", &t));
+    String st(a);
+    CHECK(parse_host_scan_status("<hostscan><status>TOKEN_SUCCESS</status></hostscan>", &st) == 1);
+    CHECK(parse_host_scan_status("<hostscan><status>TOKEN_INVALID</status></hostscan>", &st) == 0 && str(st.view()) == "TOKEN_INVALID");
+    CHECK(parse_host_scan_status("<hostscan/>", &st) == -1 && parse_host_scan_status("not xml", &st) == -1);
+    CHECK(host_scan_wait_page("<html><META HTTP-EQUIV=\"Refresh\" content=\"1\"></html>") && !host_scan_wait_page("<?xml version=\"1.0\"?><hostscan/>") &&
+          !host_scan_wait_page("<html>done</html>"));
+  }
+  {  // the legacy <csd> elements, for each platform
+    VpnBed bed;
+    OcServer server(bed);
+    server.host_scan = server.scan_legacy = true;
+    const std::string legacy = server.form("eng", "");
+    AuthMessage linux_m(a), win_m(a), mac_m(a);
+    CHECK(parse_auth_message(StringView(legacy.c_str()), &linux_m) && linux_m.host_scan && linux_m.host_scan_legacy);
+    CHECK(str(linux_m.host_scan_token.view()) == "TOK" && str(linux_m.host_scan_ticket.view()) == "T1");
+    CHECK(str(linux_m.host_scan_wait_uri.view()) == "https://vpn.example.test/+CSCOE+/sdesktop/wait.html");
+    CHECK(parse_auth_message(StringView(legacy.c_str()), &mac_m, "mac-intel") && mac_m.host_scan && str(mac_m.host_scan_wait_uri.view()) == "/+CSCOE+/mac-wait.html");
+    CHECK(parse_auth_message(StringView(legacy.c_str()), &win_m, "win") && !win_m.host_scan && str(win_m.host_scan_token.view()) == "TOK");
+    fuzz(legacy, 1500, [&](const std::string& s) {
+      AuthMessage m(a);
+      (void)parse_auth_message(StringView(s.data(), s.size()), &m);
+    });
+  }
+  // truncated and bit-flipped documents: never read outside them; whatever parses makes a report
+  FakeEndpoint e;
+  fuzz(data, 3000, [&](const std::string& s) {
+    HostScanData d(a);
+    if (parse_host_scan_data(StringView(s.data(), s.size()), &d)) {
+      CHECK(d.checks.count() <= HostScanData::kMaxChecks);
+      String report(a);
+      HostScanReportStats stats;
+      CHECK(build_host_scan_report(e, d, HostScanReportOptions(), &report, &stats));
+      for (char c : report.view()) CHECK(c == '\n' || static_cast<uint8_t>(c) >= 0x20);
+    }
+  });
+  e.asked.clear();
+  const std::string token = "<?xml version=\"1.0\"?>\n<hostscan><token>ABCDEF0123</token><status>TOKEN_SUCCESS</status></hostscan>\n";
+  fuzz(token, 2000, [&](const std::string& s) {
+    String t(a), st(a);
+    if (parse_host_scan_token(StringView(s.data(), s.size()), &t)) for (char c : t.view()) CHECK(static_cast<uint8_t>(c) > 0x20 && c != ';');
+    (void)parse_host_scan_status(StringView(s.data(), s.size()), &st);
+    (void)host_scan_wait_page(StringView(s.data(), s.size()));
+  });
+  // more checks than a report takes
+  std::string many = "<data><hostscan>";
+  for (uint32_t i = 0; i < HostScanData::kMaxChecks + 5; ++i) many += "<field value=\"'Process','" + std::to_string(i) + "','p'\"/>";
+  many += "</hostscan></data>";
+  HostScanData d(a);
+  CHECK(parse_host_scan_data(StringView(many.c_str()), &d) && d.checks.count() == HostScanData::kMaxChecks && d.dropped == 5);
+}
+
+// SystemEndpointInfo over a file system: Windows paths (any case, %variables%), POSIX paths, the registry and the programs through hooks.
+static bool fake_key_exists(void*, EndpointRegistryRoot root, StringView key) {
+  return root == EndpointRegistryRoot::LocalMachine && key.equals_ignore_case("SOFTWARE\\Corp");
+}
+static bool fake_value(void*, EndpointRegistryRoot root, StringView key, StringView name, uint32_t* type, ByteBuffer* data) {
+  if (root != EndpointRegistryRoot::LocalMachine || !key.equals_ignore_case("SOFTWARE\\Corp")) return false;
+  if (name.equals("Level")) {
+    *type = 4;
+    const uint8_t v[4] = {42, 0, 0, 0};
+    return data->append(ConstByteView(v, 4));
+  }
+  if (name.equals("Name")) {
+    *type = 1;
+    const uint8_t v[] = {'A', 0, 'b', 0, 0, 0};
+    return data->append(ConstByteView(v, sizeof v));
+  }
+  if (name.equals("Blob")) {
+    *type = 3;
+    return true;
+  }
+  return false;
+}
+static bool fake_running(void*, StringView name) { return name.equals_ignore_case("explorer.exe"); }
+
+static void test_system_endpoint() {
+  TestAllocator a;
+  filesystem::RamFileSystem fs(a);
+  for (const char* d : {"/Windows", "/Windows/Windows", "/Windows/Windows/System32", "/Windows/Program Files", "/Linux", "/Linux/etc", "/Linux/root"})
+    CHECK(fs.create_directory(d) == filesystem::Status::Ok);
+  auto write = [&](const char* path, const std::string& text) {
+    UniquePointer<filesystem::IFile> file;
+    CHECK(fs.open_file(path, filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok && file);
+    uint64_t n = 0;
+    if (file) CHECK(file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()), &n) == filesystem::Status::Ok && n == text.size());
+  };
+  write("/Windows/Windows/System32/NOTEPAD.EXE", "123456789");
+  write("/Linux/etc/hosts", "127.0.0.1 localhost\n");
+  const StringView environment[] = {"SystemRoot=C:\\Windows", "ProgramFiles=C:\\Program Files"};
+  EndpointHooks hooks;
+  hooks.registry_key_exists = fake_key_exists;
+  hooks.registry_value = fake_value;
+  hooks.process_running = fake_running;
+  SystemEndpointInfo info(a, &fs, nullptr, ArrayView<const StringView>(environment, 2), hooks);
+  EndpointFile f;
+  CHECK(info.file("C:\\Windows\\System32\\notepad.exe", &f) && f.exists && f.size == 9 && f.has_crc32 && f.crc32 == 0xCBF43926u);
+  CHECK(info.file("%SystemRoot%\\system32\\Notepad.exe", &f) && f.exists);
+  CHECK(info.file("c:/windows/system32/notepad.exe", &f) && f.exists);
+  CHECK(info.file("/etc/hosts", &f) && f.exists && f.size == 20);
+  CHECK(info.file("/ETC/HOSTS", &f) && !f.exists);                       // (Linux names keep their case)
+  CHECK(info.file("D:\\Windows\\System32\\notepad.exe", &f) && !f.exists); // (no D: drive)
+  CHECK(info.file("%NoSuchVariable%\\notepad.exe", &f) && !f.exists);
+  CHECK(info.file("C:\\Windows\\..\\..\\Linux\\etc\\hosts", &f) && !f.exists);
+  CHECK(info.file("\\\\server\\share\\x", &f) && !f.exists && info.file("relative.txt", &f) && !f.exists);
+  CHECK(info.file("C:\\Windows\\System32", &f) && !f.exists);              // (a folder is not the file asked about)
+  CHECK(info.file("%ProgramFiles%\\Corp\\agent.exe", &f) && !f.exists);
+  CHECK(info.mac_addresses(ArrayView<hardware::MacAddress>()) == 0);
+  EndpointRegistry r(a);
+  CHECK(info.registry("HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp", &r) && r.kind == EndpointRegistry::Kind::Key);
+  CHECK(info.registry("HKLM\\SOFTWARE\\Corp\\Level", &r) && r.kind == EndpointRegistry::Kind::Number && r.number == 42);
+  CHECK(info.registry("HKLM\\SOFTWARE\\Corp\\Name", &r) && r.kind == EndpointRegistry::Kind::Text && str(r.text.view()) == "Ab");
+  CHECK(info.registry("HKLM\\SOFTWARE\\Corp\\Blob", &r) && r.kind == EndpointRegistry::Kind::Other);
+  CHECK(info.registry("HKLM\\SOFTWARE\\Corp\\Missing", &r) && r.kind == EndpointRegistry::Kind::Missing);
+  CHECK(info.registry("HKCU\\SOFTWARE\\Corp", &r) && r.kind == EndpointRegistry::Kind::Missing);
+  CHECK(info.registry("HKEY_NOWHERE\\x", &r) && r.kind == EndpointRegistry::Kind::Missing);
+  bool running = false;
+  CHECK(info.process("EXPLORER.EXE", &running) && running && info.process("vpnagent.exe", &running) && !running);
+  // without the kernel's hooks or a file system nothing can be said
+  SystemEndpointInfo bare(a, nullptr, nullptr, ArrayView<const StringView>(), EndpointHooks());
+  CHECK(!bare.file("C:\\x", &f) && !bare.registry("HKLM\\x", &r) && !bare.process("x", &running));
+  // the path mapping alone, fuzzed
+  String out(a);
+  bool found = false;
+  CHECK(endpoint_system_path("C:\\Program Files\\A", ArrayView<const StringView>(), &out, &found) && found && str(out.view()) == "/Windows/Program Files/A");
+  CHECK(endpoint_system_path("~/.ssh/config", ArrayView<const StringView>(), &out, &found) && found && str(out.view()) == "/Linux/root/.ssh/config");
+  CHECK(endpoint_system_path("C:", ArrayView<const StringView>(), &out, &found) && found && str(out.view()) == "/Windows");
+  CHECK(endpoint_system_path("C:foo", ArrayView<const StringView>(), &out, &found) && !found);
+  fuzz("%SystemRoot%\\System32\\..\\x/./y", 2000, [&](const std::string& s) {
+    if (endpoint_system_path(StringView(s.data(), s.size()), ArrayView<const StringView>(environment, 2), &out, &found) && found) {
+      CHECK(out.view().starts_with("/Windows") || out.view().starts_with("/Linux"));
+      CHECK(!out.view().contains("/../") && !out.view().ends_with("/.."));
+    }
+  });
+}
+
 int main(int argc, char** argv) {
   // (a test name as the argument runs that one alone)
   const struct {
@@ -1927,7 +2382,8 @@ int main(int argc, char** argv) {
                {"dtls12", test_dtls12_resume},    {"psk", test_psk_and_deflate},       {"identity", test_identity},
                {"auth", test_auth_failures},      {"failures", test_failures_and_recovery},
                {"certificate", test_client_certificate}, {"stateless", test_stateless_compression}, {"forms", test_sign_in_forms},
-               {"sso", test_single_sign_on},      {"options", test_connect_options}};
+               {"sso", test_single_sign_on},      {"options", test_connect_options},   {"hostscan", test_host_scan},
+               {"hostscanparsers", test_host_scan_parsers}, {"endpoint", test_system_endpoint}};
   for (const auto& t : tests)
     if (argc < 2 || strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

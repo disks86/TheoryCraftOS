@@ -97,7 +97,9 @@
 #include "Graphics/Logo/Logo.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Desktop/AppMan/HttpNetwork.hpp"
+#include "Network/Vpn/EndpointInfo.hpp"
 #include "Network/Vpn/VpnService.hpp"
+#include "Process/ProgramEnvironment.hpp"
 #include "Utility/ByteText.hpp"
 #include "Desktop/AppMan/KernelSetupHost.hpp"
 #include "Desktop/Desktop.hpp"
@@ -3107,8 +3109,48 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     // generator of its own (the others are not shared between threads); server certificates are checked against the web's roots.
     crypto::DrbgRandom vpn_random(smb_entropy);
     const bool vpn_seeded = vpn_random.initialize(text_as_bytes("TheoryCraftOS VPN"));
+    // What an AnyConnect server's host scan is told (docs/Vpn.md; made before the VPN, which uses it until it stops): the files from the file system, the registry of Windows programs and
+    // the running programs from the kernel, the adapters from the network stacks - what is there, nothing more.
+    struct VpnEndpointHooks {
+      static process::windowsabi::RegistryHive hive(network::vpn::EndpointRegistryRoot root) {
+        switch (root) {
+          case network::vpn::EndpointRegistryRoot::ClassesRoot: return process::windowsabi::RegistryHive::ClassesRoot;
+          case network::vpn::EndpointRegistryRoot::CurrentUser: return process::windowsabi::RegistryHive::CurrentUser;
+          case network::vpn::EndpointRegistryRoot::LocalMachine: return process::windowsabi::RegistryHive::LocalMachine;
+          case network::vpn::EndpointRegistryRoot::Users: return process::windowsabi::RegistryHive::Users;
+        }
+        return process::windowsabi::RegistryHive::LocalMachine;
+      }
+      static bool key_exists(void* context, network::vpn::EndpointRegistryRoot root, StringView key) {
+        return process::windowsabi::registry_key_exists(*static_cast<allocators::IAllocator*>(context), hive(root), key);
+      }
+      static bool value(void*, network::vpn::EndpointRegistryRoot root, StringView key, StringView name, uint32_t* type, ByteBuffer* data) {
+        return process::windowsabi::registry_get_value(hive(root), key, name, type, data);
+      }
+      static bool running(void*, StringView name) {
+        static kernel::usermode::ProcessInfo programs[256];   // (only the VPN's thread asks)
+        const uint32_t n = kernel::usermode::process_snapshot(programs, 256);
+        for (uint32_t i = 0; i < n; ++i) {
+          const kernel::usermode::ProcessInfo& p = programs[i];
+          uint64_t length = 0;
+          while (length < sizeof p.name && p.name[length]) ++length;
+          const StringView have(p.name, length);
+          // (the snapshot keeps the first sizeof name - 1 characters of a longer name)
+          if (have.equals_ignore_case(name) || (length == sizeof p.name - 1 && name.size() > length && name.first(length).equals_ignore_case(have))) return true;
+        }
+        return false;
+      }
+    };
+    network::vpn::EndpointHooks vpn_endpoint_hooks;
+    vpn_endpoint_hooks.registry_key_exists = VpnEndpointHooks::key_exists;
+    vpn_endpoint_hooks.registry_value = VpnEndpointHooks::value;
+    vpn_endpoint_hooks.process_running = VpnEndpointHooks::running;
+    vpn_endpoint_hooks.context = &shared_allocator;
+    network::vpn::SystemEndpointInfo vpn_endpoint(shared_allocator, &explorer_files.file_system(), &stacks,
+                                                  process::default_environment(process::SyscallAbi::Windows), vpn_endpoint_hooks);
     network::vpn::VpnService vpn(shared_allocator, &explorer_files.file_system(), stacks, vpn_random, &web_roots);
     vpn.set_wall_clock(wall_clock_seconds, nullptr);
+    vpn.set_endpoint_info(&vpn_endpoint);
     struct VpnDetach {   // (the desktop lets go of the VPN, and of any question its thread waits on, before the VPN stops)
       desktop::Desktop& desktop;
       ~VpnDetach() { desktop.set_vpn(nullptr); }

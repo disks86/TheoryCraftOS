@@ -103,7 +103,8 @@ struct AuthMessage {
   // SAML single sign-on (aggregate auth "single-sign-on-v2"): the page to open, the address the sign-in ends on, the cookie that then
   // holds the token (and the one that holds an error), and "embedded" or "external".
   String sso_login, sso_login_final, sso_token_cookie, sso_error_cookie, sso_browser_mode;
-  // <host-scan>: the server wants Cisco's Secure Desktop host scan run before it signs anyone in.
+  // <host-scan> (or the legacy <csd> elements: token and ticket from <csd>, the start and wait addresses from the platform's element):
+  // the server wants Cisco's Secure Desktop host scan run before it signs anyone in (HostScan.hpp).
   String host_scan_ticket, host_scan_token, host_scan_base_uri, host_scan_wait_uri;
   String profile_uri;     // <config><vpn-profile-manifest>: the XML profile the server would have the client download
   List<UniquePointer<FormField>> fields;
@@ -113,11 +114,13 @@ struct AuthMessage {
   bool multiple_cert = false;   // the server wants the ASA "multiple certificate" signature exchange
   bool authentication_complete = false;   // <authentication-complete/>: the reply is posted with nothing to fill in
   bool host_scan = false;
+  bool host_scan_legacy = false;   // (it came in the <csd> elements)
   bool success() const;         // type "complete" or <auth id="success">
 };
 
 // Reads a <config-auth> document, or a legacy bare <auth> one. False if it is neither (an HTML login page, garbage) or memory ran out.
-[[nodiscard]] bool parse_auth_message(StringView xml, AuthMessage* out);
+// `platform` (X-AnyConnect-Platform: "linux-64", "win", "mac-intel", ...) picks the legacy <csd> element meant for this end.
+[[nodiscard]] bool parse_auth_message(StringView xml, AuthMessage* out, StringView platform = "linux-64");
 
 struct ClientIdentity {
   StringView version;     // "v9.12"

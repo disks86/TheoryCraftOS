@@ -63,6 +63,9 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   void set_prompter(IVpnPrompter* prompter);
   // Seconds since 1970 (null: none).
   void set_wall_clock(uint64_t (*clock)(void* context), void* context);
+  // What a host scan the server asks for is told about this computer (EndpointInfo.hpp; null: nothing, and such servers are refused).
+  // Set before start(); it must outlive the manager.
+  void set_endpoint_info(IEndpointInfo* endpoint) { endpoint_ = endpoint; }
   // Tests: tunnels come from `factory` instead of make_tunnel.
   void set_tunnel_factory(TunnelFactory factory, void* context);
 
@@ -133,6 +136,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   IVpnPrompter* prompter_ = nullptr;
   uint64_t (*wall_clock_)(void*) = nullptr;
   void* wall_clock_context_ = nullptr;
+  IEndpointInfo* endpoint_ = nullptr;
   TunnelFactory factory_ = nullptr;
   void* factory_context_ = nullptr;
 

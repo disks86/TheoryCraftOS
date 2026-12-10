@@ -381,6 +381,7 @@ void VpnManager::begin_attempt() {
   env.wall_clock = wall_clock_;
   env.wall_clock_context = wall_clock_context_;
   env.tls_sessions = &tls_sessions_;
+  env.endpoint = endpoint_;
   tunnel_ = factory_ ? factory_(env, factory_context_) : make_tunnel(env);
   if (!tunnel_) [[unlikely]] {
     fail(TunnelError::Internal, "Out of memory.");

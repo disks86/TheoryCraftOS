@@ -35,7 +35,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
-| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
+| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate; a truthful CSD host scan report |
 | Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
 | GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
@@ -97,13 +97,36 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   that sign in twice and `noaaa` groups), `<authentication-complete/>` and errors; the legacy sign-in (a GET, bare `<auth>` forms
   posted as HTML forms) when the server does not answer the XML one; and HTTP Basic. A SAML single sign-on (sso-v2) opens a browser
   window of its own from VPN Connections at the server's login page, with cookies and storage of its own, and takes the token cookie at
-  the final page; without a desktop (or with `sso` 0 to refuse it) the token is asked for, to paste from another browser. The Cisco
-  Secure Desktop host scan (CSD) and the ASA multiple-certificate sign-in (a machine and a user certificate) fail with Unsupported,
-  saying which, since they need Cisco's scanning program and a second key store; a sign-in page meant only for web browsers fails the
-  same way. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
+  the final page; without a desktop (or with `sso` 0 to refuse it) the token is asked for, to paste from another browser. The ASA
+  multiple-certificate sign-in (a machine and a user certificate) fails with Unsupported, since it needs a second key store; a sign-in
+  page meant only for web browsers fails the same way.
+- **OpenConnect host scan (Cisco Secure Desktop):** a server that wants the CSD host scan before the sign-in (`<host-scan>`, or the
+  legacy `<csd>` elements, of which this end takes the one for the platform it reports) is answered without Cisco's scanner, as
+  openconnect's `csd-post.sh` does, but with this computer's real state (`OpenConnect/HostScan.hpp`, `EndpointInfo.hpp`): the token
+  (or the ticket traded for one at `/+CSCOE+/sdesktop/token.xml?ticket=...&stub=0`), the server's list of checks from
+  `/CACHE/sdesktop/data.xml`, the report posted to `/+CSCOE+/sdesktop/scan.xml?reusebrowser=1` with the `sdesktop` cookie, the wait page
+  looked at once a second until the server has decided, and the sign-in started again with the cookie. **What is sent:**
+  `endpoint.os.version` "TheoryCraftOS" and `endpoint.os.architecture` (the kernel has no release number, so no service pack),
+  `endpoint.policy.location` "Default", `endpoint.device.protection` "none", `endpoint.device.hostname` (the node name, `tcos`), each
+  physical adapter's `endpoint.device.MAC` (unless `csd_mac` is 0), and for each check of data.xml whether it is there: a file
+  (`endpoint.file[..]`: path, name, exists, and if it exists its time and CRC-32; a Windows path names what Windows programs see, C: being
+  `/Windows`, and is matched in any case; a POSIX path what Linux programs see under `/Linux`; another drive, an unknown `%variable%` or
+  `..` names nothing here), a registry key or value of the Windows programs' registry (`endpoint.registry[..]`: exists, and a value's
+  type and value), a running program (`endpoint.process[..]`). No antivirus, firewall or antispyware product is claimed (there is
+  none), nor open ports or a scanner version; a check of another kind, or one that cannot be made, is left out of the report rather
+  than guessed. `csd` 0 refuses such servers (Unsupported). If the server refuses the report (`TOKEN_INVALID`), its policy turns the
+  computer away (its message), or it asks for the scan again after taking the report, the connection fails with Authentication and
+  the server's words. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
   deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
   address and Always-On are logged but not acted on.
-- **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in) fails with Unsupported. Single sign-on (`auth` saml)
+- **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in, or from `/remote/index`) fails with Unsupported,
+  saying why: the checks (antivirus and firewall through Windows' Security Center, the portal's custom registry, file and process
+  checks) are FortiClient's, and the result it posts to `/remote/hostcheck_validate` (`hostcheck=1000,<Windows version>` and
+  `check_virtual_desktop=<MAC addresses>`) is not documented. openfortivpn only replays values copied from a Windows FortiClient
+  ([pull request #713](https://github.com/adrienverge/openfortivpn/pull/713), whose author did not know what the first field means),
+  openconnect has no host check for Fortinet, and Fortinet's troubleshooting note
+  ([community article 194898](https://community.fortinet.com/fortigate-3/troubleshooting-tip-ssl-vpn-host-check-failure-in-fortigate-194898))
+  only shows the gateway logging the string as it came. Any value sent would state a result this computer never produced. Single sign-on (`auth` saml)
   opens a browser window from VPN Connections at the server's `/remote/saml/start` and takes SVPNCOOKIE at `/sslvpn/portal.html`, as
   openconnect does; without a desktop the prompter shows that address, and the user pastes the SVPNCOOKIE value or the address the
   browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Of several split-DNS rules

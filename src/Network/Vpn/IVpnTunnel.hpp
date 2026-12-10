@@ -122,6 +122,7 @@ class IServerLocator {
 };
 
 struct VpnProfile;
+class IEndpointInfo;
 
 // Everything a tunnel is given. Pointers, all set (they outlive the tunnel), except where said.
 struct TunnelEnvironment {
@@ -143,6 +144,9 @@ struct TunnelEnvironment {
   // TLS sessions kept across the connections of this manager (IKEv2's EAP-TLS resumes them; the tunnel names them by profile, server and
   // settings). Null: a tunnel keeps its own, for the reconnections it makes itself.
   TlsSessionCache* tls_sessions = nullptr;
+  // What an endpoint check (AnyConnect's Cisco Secure Desktop host scan) is told about this computer (EndpointInfo.hpp). Null: nothing
+  // is known, and a server that asks for one is refused (Unsupported).
+  IEndpointInfo* endpoint = nullptr;
   uint64_t wall_seconds() const { return wall_clock ? wall_clock(wall_clock_context) : 0; }
 };
 

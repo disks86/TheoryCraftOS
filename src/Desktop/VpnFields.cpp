@@ -98,6 +98,10 @@ constexpr VpnField kOpenConnectFields[] = {
     {oc::kCompression, "Compression:", VpnFieldKind::Choice, kOpenConnect, "stateless",
      "stateless=Fast (LZ4 or LZS)|all=Smallest (deflate too)|none=None"},
     {oc::kSingleSignOn, "Allow sign-in through a web page (single sign-on)", VpnFieldKind::Check, kOpenConnect, "1"},
+    // (the host scan report says what this computer really has: its system, its name, and whether the files, registry entries and
+    // programs the server asks about are there; no security products are claimed)
+    {oc::kHostScan, "Answer the server's host scan with this computer's real state", VpnFieldKind::Check, kOpenConnect, "1"},
+    {oc::kHostScanMac, "Include the network adapters' addresses in the host scan", VpnFieldKind::Check, kOpenConnect, "1"},
     {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
 };
 

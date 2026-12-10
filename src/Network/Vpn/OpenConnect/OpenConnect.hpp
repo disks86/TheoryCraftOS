@@ -29,6 +29,8 @@
 //   3. DTLS for the packets when the server offers it: the legacy Cisco DTLS (an abbreviated handshake resuming the session whose master
 //      secret this end sent in X-DTLS-Master-Secret, DTLS 0.9 or 1.2) or ocserv's PSK-NEGOTIATE (DTLS 1.2 with a key exported from the
 //      HTTPS session). CSTP carries the packets until DTLS is up and whenever it fails.
+//      A server that wants Cisco Secure Desktop's host scan first (<host-scan>, or the legacy <csd> elements) is answered with a
+//      truthful report of this computer (HostScan.hpp, kHostScan below), then the sign-in starts again with the sdesktop cookie.
 //   4. Rekeying by a new tunnel (CONNECT again with the cookie), reconnecting with the cookie after the connection drops, and DISCONNECT
 //      plus a logout when stopped.
 //
@@ -70,6 +72,14 @@ constexpr const char* kSingleSignOn = "sso";
 // "pin-sha256:<base64 SHA-256 of the SubjectPublicKeyInfo>", "sha256:<hex SHA-256 of the certificate>", "sha1:<hex SHA-1 of the
 // certificate>" or bare hex (40 or 64 digits; colons allowed). Several pins may be given, one per line. "" (default): no pin.
 constexpr const char* kServerCert = "servercert";
+// "0": refuse a server that wants Cisco Secure Desktop's host scan (the connection fails with Unsupported). Default "1": when the server
+// asks, answer it as openconnect's csd-post.sh does, without Cisco's scanner, with this computer's real state (HostScan.hpp): the system's
+// name and processor, the computer's name, whether each file, registry entry and program the server's data.xml asks about is there (with a
+// file's time and CRC-32, a registry value's type and value), and no antivirus, firewall or other security product, since there is none.
+constexpr const char* kHostScan = "csd";
+// "0": leave the network adapters' MAC addresses out of the host scan report. Default "1": they are in it (endpoint.device.MAC), as the
+// Cisco scanner sends them.
+constexpr const char* kHostScanMac = "csd_mac";
 }  // namespace openconnect_keys
 
 // What this protocol takes from the TLS layer through a hook, so that a test can stand in for it: default_openconnect_tls_hooks()

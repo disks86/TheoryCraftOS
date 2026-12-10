@@ -124,7 +124,7 @@ struct FortiGate {
   bool tls_request_cert = false;
   bool offer_dtls = true, dtls_refuse = false, drop_udp = false, dtls_wrong_cert = false;
   bool reconnect_without_reauth = true;
-  bool xml_404 = false, bad_xml = false, bad_logincheck = false, hostcheck = false, refuse_tunnel = false, bad_frames = false, dead = false;
+  bool xml_404 = false, bad_xml = false, bad_logincheck = false, hostcheck = false, hostcheck_index = false, refuse_tunnel = false, bad_frames = false, dead = false;
   uint32_t client_hello_timeout = 10;
   // what happened
   std::vector<std::string> requests;
@@ -281,6 +281,7 @@ struct FortiGate {
       }
       return respond(c, "302 Found", "Location: /remote/login?lang=en\r\n", "");
     }
+    if (path == "/remote/index" && hostcheck_index) return respond(c, "302 Found", "Location: /remote/hostcheck_install?auth_type=1&user=alice\r\n", "");
     if (path == "/remote/index") return respond(c, "200 OK", "", "<html>portal</html>");
     if (path == "/remote/fortisslvpn") return respond(c, "200 OK", "", "<html>allocated</html>");
     if (path.rfind("/remote/fortisslvpn_xml", 0) == 0) {
@@ -864,10 +865,17 @@ static void test_failures() {
       f.finish();
     }
   }
-  {  // the host check FortiClient runs
+  {  // the host check FortiClient runs (after the sign-in, or when the portal is opened): its result format is undocumented, so it is
+     // not answered (no hostcheck_validate is posted), and the error says why
     Fixture f;
     f.server.hostcheck = true;
     CHECK(f.fails(TunnelError::Unsupported));
+    CHECK(str(f.client->error_text()).find("host check") != std::string::npos && str(f.client->error_text()).find("not documented") != std::string::npos);
+    CHECK(!f.server.requested("POST /remote/hostcheck_validate"));
+    Fixture i;
+    i.server.hostcheck_index = true;
+    CHECK(i.fails(TunnelError::Unsupported));
+    CHECK(str(i.client->error_text()).find("host check") != std::string::npos && !i.server.requested("POST /remote/hostcheck_validate"));
   }
   {  // the tunnel refused (HTTP 403)
     Fixture f;

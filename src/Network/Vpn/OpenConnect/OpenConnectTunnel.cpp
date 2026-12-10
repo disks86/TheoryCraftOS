@@ -23,6 +23,7 @@
 #include "Network/Udp/IUdpSocket.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectProtocol.hpp"
+#include "Network/Vpn/OpenConnect/HostScan.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Utility/ByteStream.hpp"
 
@@ -42,6 +43,8 @@ constexpr uint64_t kLogoutTimeoutMs = 5000;
 constexpr uint32_t kMaxAuthRounds = 16, kMaxRedirects = 5;
 constexpr uint32_t kMaxCookies = 16;
 constexpr uint32_t kMaxInnerPacket = 16384;
+constexpr uint64_t kHostScanPollMs = 1000;   // (openconnect waits a second between looks at the wait page)
+constexpr uint32_t kMaxHostScanPolls = 60, kMaxHostScanRedirects = 5;
 
 void wipe_bytes(ByteView bytes) {
   for (uint8_t& b : bytes) {
@@ -138,7 +141,7 @@ struct Link {
   uint64_t opened_ms = 0;
 };
 
-enum class Request : uint8_t { None, Init, Reply, Connect, Logout };
+enum class Request : uint8_t { None, Init, Reply, Connect, Logout, ScanToken, ScanData, ScanReport, ScanWait };
 
 }  // namespace
 
@@ -148,7 +151,8 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
       : env_(env), hooks_(hooks), alloc_(*env.allocator), host_(alloc_), path_(alloc_), url_(alloc_), user_agent_(alloc_),
         platform_(alloc_), group_select_(alloc_), cookie_(alloc_), webvpn_(alloc_), location_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
         identity_(alloc_), body_(alloc_), request_(alloc_), authorization_(alloc_), cookies_(alloc_), ca_(alloc_), deflate_(alloc_),
-        compressor_(alloc_), packet_(alloc_), send_buffer_(alloc_), inflated_(alloc_), dtls_datagram_(alloc_) {}
+        compressor_(alloc_), packet_(alloc_), send_buffer_(alloc_), inflated_(alloc_), dtls_datagram_(alloc_), scan_token_(alloc_), scan_ticket_(alloc_),
+        scan_wait_(alloc_), scan_form_path_(alloc_) {}
 
   // (destroyed through UniquePointer::make_as's destroyer for this class: IVpnTunnel's destructor is protected and not virtual)
   ~OpenConnectTunnel() {
@@ -190,7 +194,8 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   // Moves bytes, completes TLS and checks the server. False when the link failed (the tunnel failed too if `fatal`, else *why is set).
   bool pump(UniquePointer<Link>& link, bool fatal, TunnelError* error, const char** why);
   bool check_identity(Link& link);
-  bool queue_request(Link& link, StringView method, StringView path, StringView body);
+  // (`content_type`: the body's type; "" for the sign-in's own, XML or an HTML form post)
+  bool queue_request(Link& link, StringView method, StringView path, StringView body, StringView content_type = StringView());
   // A whole response at the front of link.in: 1 (head parsed into head_, the body into body_), 0 not yet, -1 malformed.
   int take_response(Link& link, bool connect);
 
@@ -203,7 +208,14 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   bool cstp_ready(uint64_t payload) const;
   bool choose_group(AuthMessage& form, bool* restarted);
   void remember_cookies();
+  bool put_cookie(StringView name, StringView value);
   bool follow_redirect();
+  // ---- the Cisco Secure Desktop host scan (HostScan.hpp)
+  bool start_host_scan(const AuthMessage& message);
+  bool request_scan(Request kind, StringView method, StringView path, StringView body, StringView content_type);
+  bool handle_scan_response();
+  bool send_host_scan_report();
+  bool server_path(StringView address, String* out) const;
 
   // ---- the tunnel
   bool send_connect(Link& link);
@@ -285,6 +297,12 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   bool dtls_up_ = false, dtls_server_bye_ = false;
   uint64_t dtls_started_ms_ = 0, dtls_retry_ms_ = 0, dtls_last_rx_ms_ = 0, dtls_last_tx_ms_ = 0, dtls_dpd_sent_ms_ = 0, dtls_rekey_at_ms_ = 0;
   uint8_t dtls_psk_[32] = {};
+
+  // The host scan
+  bool host_scan_enabled_ = true, host_scan_mac_ = true, scan_done_ = false;
+  String scan_token_, scan_ticket_, scan_wait_, scan_form_path_;   // the sdesktop token, the ticket, the wait page, the sign-in's path
+  uint64_t scan_wait_at_ms_ = 0;   // when to look at the wait page again (0: not waiting)
+  uint32_t scan_polls_ = 0, scan_redirects_ = 0;
 };
 
 // ---------------------------------------------------------------- basics
@@ -315,6 +333,8 @@ void OpenConnectTunnel::wipe_secrets() {
   private_key_pem_.clear();
   for (uint64_t i = 0; i < request_.size(); ++i) request_.set(i, 0);   // (it held the password)
   request_.clear();
+  for (uint64_t i = 0; i < scan_token_.size(); ++i) scan_token_.set(i, 0);
+  scan_token_.clear();
 }
 
 void OpenConnectTunnel::close_link(UniquePointer<Link>& link) {
@@ -424,6 +444,8 @@ bool OpenConnectTunnel::start() {
   }
   dtls_enabled_ = !s.get_bool(openconnect_keys::kDisableDtls, false);
   sso_enabled_ = s.get_bool(openconnect_keys::kSingleSignOn, true);
+  host_scan_enabled_ = s.get_bool(openconnect_keys::kHostScan, true);
+  host_scan_mac_ = s.get_bool(openconnect_keys::kHostScanMac, true);
 
   // Server identity: pins, the profile's CA, the system's roots
   const StringView pins = s.get(openconnect_keys::kServerCert);
@@ -592,7 +614,7 @@ bool OpenConnectTunnel::pump(UniquePointer<Link>& holder, bool fatal, TunnelErro
   return fatal ? fail(*error, *why) : false;
 }
 
-bool OpenConnectTunnel::queue_request(Link& link, StringView method, StringView path, StringView body) {
+bool OpenConnectTunnel::queue_request(Link& link, StringView method, StringView path, StringView body, StringView content_type) {
   String& r = request_;
   r.clear();
   bool ok = r.append(method) && r.append(" ") && r.append(path) && r.append(" HTTP/1.1\r\nHost: ");
@@ -625,7 +647,9 @@ bool OpenConnectTunnel::queue_request(Link& link, StringView method, StringView 
     ok = ok && r.append("\r\n");
   } else {
     // (openconnect's types: XML for the aggregate sign-in, an HTML form post for the legacy one)
-    ok = ok && r.append(legacy_ ? StringView("Content-Type: application/x-www-form-urlencoded\r\n") : StringView("Content-Type: application/xml; charset=utf-8\r\n")) &&
+    if (!content_type.empty()) ok = ok && r.append("Content-Type: ") && r.append(content_type) && r.append("\r\n");
+    else ok = ok && r.append(legacy_ ? StringView("Content-Type: application/x-www-form-urlencoded\r\n") : StringView("Content-Type: application/xml; charset=utf-8\r\n"));
+    ok = ok &&
          r.append("Content-Length: ") && r.append_uint(body.size()) && r.append("\r\n\r\n") && r.append(body);
   }
   ok = ok && link.out.append(r.view().bytes());
@@ -1025,7 +1049,7 @@ bool OpenConnectTunnel::handle_auth_response() {
   }
   const StringView document(body_.view());
   AuthMessage message(alloc_);
-  if (!parse_auth_message(document, &message)) [[unlikely]] {
+  if (!parse_auth_message(document, &message, platform_.view())) [[unlikely]] {
     if (!legacy_tried_ && answered == Request::Init) {
       // As openconnect: a server that does not answer the XML sign-in gets the legacy one (a GET of the page, its forms posted)
       legacy_tried_ = legacy_ = true;
@@ -1088,8 +1112,16 @@ bool OpenConnectTunnel::handle_auth_response() {
   }
   if (message.multiple_cert) [[unlikely]]
     return fail(TunnelError::Unsupported, "the server wants the ASA multiple-certificate sign-in (a machine and a user certificate), which this client does not do");
-  if (message.host_scan) [[unlikely]]
-    return fail(TunnelError::Unsupported, "the server wants Cisco Secure Desktop's host scan run before the sign-in, which this client cannot run");
+  if (message.host_scan) {
+    if (scan_done_) [[unlikely]] {
+      // (it took the report, then asks again: its policy keeps this computer out)
+      Line line;
+      line << "the server's policy does not accept this computer: it asks for the Cisco Secure Desktop host scan again after taking the report";
+      if (!message.message.empty()) line << " (" << message.message.view() << ")";
+      return fail(TunnelError::Authentication, line.view());
+    }
+    return start_host_scan(message);
+  }
   if (!message.has_auth || (message.fields.count() == 0 && !message.authentication_complete)) [[unlikely]]
     return fail(TunnelError::Protocol, "the server's sign-in form has nothing to fill in");
   if (auth_rounds_ >= kMaxAuthRounds) [[unlikely]] return fail(TunnelError::Authentication, "the server keeps asking: giving up");
@@ -1099,6 +1131,161 @@ bool OpenConnectTunnel::handle_auth_response() {
     log(line.view());
   }
   return answer_form(message);
+}
+
+// ---------------------------------------------------------------- the Cisco Secure Desktop host scan
+
+bool OpenConnectTunnel::put_cookie(StringView name, StringView value) {
+  for (UniquePointer<Cookie>& c : cookies_)
+    if (c->name.view().equals(name)) return c->value.assign(value);
+  UniquePointer<Cookie> c = UniquePointer<Cookie>::make(alloc_, alloc_);
+  if (!c || !c->name.assign(name) || !c->value.assign(value)) [[unlikely]] return false;
+  return cookies_.push_back(util::move(c));
+}
+
+bool OpenConnectTunnel::server_path(StringView address, String* out) const {
+  StringView path = address.trimmed();
+  if (path.starts_with("https://")) {
+    StringView rest = path.substr(8), authority = rest;
+    path = "/";
+    const uint64_t slash = rest.find('/');
+    if (slash != StringView::npos) {
+      authority = rest.first(slash);
+      path = rest.substr(slash);
+    }
+    StringView host = authority, port;
+    if (authority.starts_with('[')) {
+      const uint64_t close = authority.find(']');
+      host = close == StringView::npos ? authority : authority.substr(1, close - 1);
+    } else {
+      (void)authority.split_once(':', &host, &port);
+    }
+    if (!host.equals_ignore_case(host_.view())) [[unlikely]] return false;
+  }
+  if (!path.starts_with('/')) [[unlikely]] return false;
+  for (char c : path)
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return false;
+  return out->assign(path);
+}
+
+bool OpenConnectTunnel::request_scan(Request kind, StringView method, StringView path, StringView body, StringView content_type) {
+  if (!link_ || !link_->socket || link_->socket->failed() || link_->socket->peer_closed()) {
+    if (!open_link(link_, false)) return tunnel_finished(state_) ? false : fail(TunnelError::Unreachable, "could not open a connection to the server");
+  }
+  if (!queue_request(*link_, method, path, body, content_type)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  request_kind_ = kind;
+  request_sent_ms_ = now();
+  return true;
+}
+
+bool OpenConnectTunnel::start_host_scan(const AuthMessage& message) {
+  if (!host_scan_enabled_) [[unlikely]]
+    return fail(TunnelError::Unsupported, "the server wants Cisco Secure Desktop's host scan before the sign-in, which the profile turns off (csd = 0)");
+  if (!env_.endpoint) [[unlikely]]
+    return fail(TunnelError::Unsupported, "the server wants Cisco Secure Desktop's host scan before the sign-in, and nothing here can say what this computer has");
+  if (!server_path(message.host_scan_wait_uri.view(), &scan_wait_)) [[unlikely]]
+    return fail(TunnelError::Protocol, "the server's host scan names no wait address on this server");
+  if (!scan_form_path_.assign(path_.view()) || !scan_ticket_.assign(message.host_scan_ticket.view().trimmed()) ||
+      !scan_token_.assign(message.host_scan_token.view().trimmed())) [[unlikely]]
+    return fail(TunnelError::Internal, "out of memory");
+  for (char c : scan_token_.view())
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F || c == ';' || c == ',') [[unlikely]]
+      return fail(TunnelError::Protocol, "the server's host scan token cannot be sent as a cookie");
+  scan_polls_ = scan_redirects_ = 0;
+  log("the server wants Cisco Secure Desktop's host scan: answering it with this computer's real state (no Cisco scanner is run)");
+  if (!scan_token_.empty()) return request_scan(Request::ScanData, "GET", "/CACHE/sdesktop/data.xml", StringView(), StringView());
+  if (scan_ticket_.empty()) [[unlikely]] return fail(TunnelError::Protocol, "the server's host scan gives neither a token nor a ticket");
+  // (no token in the sign-in: the ticket is traded for one, as csd-post.sh does; stub=0, as openconnect passes the scanner)
+  String target(alloc_);
+  if (!target.assign("/+CSCOE+/sdesktop/token.xml?ticket=") || !append_form_encoded(&target, scan_ticket_.view()) || !target.append("&stub=0")) [[unlikely]]
+    return fail(TunnelError::Internal, "out of memory");
+  return request_scan(Request::ScanToken, "GET", target.view(), StringView(), StringView());
+}
+
+bool OpenConnectTunnel::send_host_scan_report() {
+  HostScanData data(alloc_);
+  if (status_ == 404) {
+    log("the server has no host scan list (data.xml): reporting the system alone");
+  } else if (status_ != 200) [[unlikely]] {
+    Line line;
+    line << "the server answered the request for its host scan list with " << static_cast<uint64_t>(status_) << " " << StringView(reason_);
+    return fail(TunnelError::Protocol, line.view());
+  } else if (!parse_host_scan_data(StringView(body_.view()), &data)) [[unlikely]] {
+    return fail(TunnelError::Protocol, "the server's host scan list (data.xml) is not one");
+  }
+  HostScanReportOptions options;
+  options.mac_addresses = host_scan_mac_;
+  options.now = env_.wall_seconds();
+  HostScanReportStats stats;
+  String report(alloc_);
+  if (!build_host_scan_report(*env_.endpoint, data, options, &report, &stats)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  Line line;
+  line << "host scan report: " << env_.endpoint->system_name() << " " << env_.endpoint->architecture() << ", " << static_cast<uint64_t>(stats.files)
+       << " files, " << static_cast<uint64_t>(stats.registry) << " registry entries and " << static_cast<uint64_t>(stats.processes)
+       << " programs checked (" << static_cast<uint64_t>(stats.present) << " present), no security products";
+  if (stats.unanswered) line << "; " << static_cast<uint64_t>(stats.unanswered) << " checks not answered";
+  line << (host_scan_mac_ ? "; MAC addresses included" : "; MAC addresses left out");
+  log(line.view());
+  if (!put_cookie("sdesktop", scan_token_.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  return request_scan(Request::ScanReport, "POST", "/+CSCOE+/sdesktop/scan.xml?reusebrowser=1", report.view(), "text/xml");
+}
+
+bool OpenConnectTunnel::handle_scan_response() {
+  const Request answered = request_kind_;
+  request_kind_ = Request::None;
+  if (close_after_) close_link(link_);
+  const StringView body(body_.view());
+  switch (answered) {
+    case Request::ScanToken:
+      if (status_ != 200 || !parse_host_scan_token(body, &scan_token_)) [[unlikely]]
+        return fail(TunnelError::Protocol, "the server gave no host scan token (token.xml)");
+      return request_scan(Request::ScanData, "GET", "/CACHE/sdesktop/data.xml", StringView(), StringView());
+    case Request::ScanData:
+      return send_host_scan_report();
+    case Request::ScanReport: {
+      if (status_ != 200) [[unlikely]] {
+        Line line;
+        line << "the server answered the host scan report with " << static_cast<uint64_t>(status_) << " " << StringView(reason_);
+        return fail(status_ == 401 || status_ == 403 ? TunnelError::Authentication : TunnelError::Protocol, line.view());
+      }
+      String status(alloc_);
+      const int result = parse_host_scan_status(body, &status);
+      if (result == 0) [[unlikely]] {
+        Line line;
+        line << "the server refused the host scan report: " << status.view();
+        return fail(TunnelError::Authentication, line.view());
+      }
+      log(result > 0 ? "the server took the host scan report" : "the server's answer to the host scan report has no status; waiting for its decision");
+      if (!put_cookie("sdesktop", scan_token_.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+      return request_scan(Request::ScanWait, "GET", scan_wait_.view(), StringView(), StringView());
+    }
+    case Request::ScanWait: {
+      if (status_ >= 300 && status_ < 400 && !location_.empty()) {
+        if (++scan_redirects_ > kMaxHostScanRedirects) [[unlikely]] return fail(TunnelError::Protocol, "too many redirects from the host scan's wait page");
+        String next(alloc_);
+        if (!server_path(location_.view(), &next)) [[unlikely]]
+          return fail(TunnelError::Unsupported, "the host scan's wait page sends this client to another server");
+        if (!scan_wait_.assign(next.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+        return request_scan(Request::ScanWait, "GET", scan_wait_.view(), StringView(), StringView());
+      }
+      if (status_ != 200) [[unlikely]] {
+        Line line;
+        line << "the server answered the host scan's wait page with " << static_cast<uint64_t>(status_) << " " << StringView(reason_);
+        return fail(status_ == 401 || status_ == 403 ? TunnelError::Authentication : TunnelError::Protocol, line.view());
+      }
+      if (host_scan_wait_page(body)) {   // (still weighing the report)
+        if (++scan_polls_ > kMaxHostScanPolls) [[unlikely]] return fail(TunnelError::Timeout, "the server did not finish weighing the host scan report");
+        scan_wait_at_ms_ = now() + kHostScanPollMs;
+        return true;
+      }
+      scan_done_ = true;
+      if (!path_.assign(scan_form_path_.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+      log("host scan done: signing in again");
+      return send_init();
+    }
+    default:
+      return fail(TunnelError::Internal, "an answer to no request");
+  }
 }
 
 // ---------------------------------------------------------------- CONNECT
@@ -1678,6 +1865,12 @@ void OpenConnectTunnel::poll() {
   const uint64_t t = now();
   switch (phase_) {
     case Phase::Auth: {
+      if (scan_wait_at_ms_) {   // (the host scan's wait page: looked at again once a second)
+        if (t < scan_wait_at_ms_) return;
+        scan_wait_at_ms_ = 0;
+        (void)request_scan(Request::ScanWait, "GET", scan_wait_.view(), StringView(), StringView());
+        return;
+      }
       if (!link_) return;
       if (!pump(link_, true, &e, &why)) return;
       if (!link_) return;
@@ -1687,7 +1880,9 @@ void OpenConnectTunnel::poll() {
         return;
       }
       if (r > 0) {
-        (void)handle_auth_response();
+        const bool scan = request_kind_ == Request::ScanToken || request_kind_ == Request::ScanData || request_kind_ == Request::ScanReport ||
+                          request_kind_ == Request::ScanWait;
+        (void)(scan ? handle_scan_response() : handle_auth_response());
         return;
       }
       if (link_->socket->peer_closed() && link_->in.size() == 0) {
