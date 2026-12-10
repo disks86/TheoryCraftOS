@@ -94,6 +94,7 @@ __attribute__((weak)) bool post_message(uint32_t hwnd, uint32_t message, uint64_
 __attribute__((weak)) void inject_mouse_move(int32_t x, int32_t y) { g_cursor_x = x; g_cursor_y = y; }
 __attribute__((weak)) void set_cursor_position(int32_t x, int32_t y) { g_cursor_x = x; g_cursor_y = y; }
 __attribute__((weak)) void cursor_position(int32_t* x, int32_t* y) { *x = g_cursor_x; *y = g_cursor_y; }
+__attribute__((weak)) uint64_t thread_of(Call& call) { return call.tid(); }
 __attribute__((weak)) bool adjust_window_rect(gdi::Rect* rect, uint32_t style, uint32_t, bool has_menu, uint32_t) {
   rect->left -= 8;
   rect->top -= (style ? 31 : 0) + (has_menu ? 20 : 0);

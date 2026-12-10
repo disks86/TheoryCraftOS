@@ -18,6 +18,7 @@
 #pragma once
 // Shared pieces of the win32k host tests (Win32kGdiTest, Win32kUserTest, ...): a system with an object manager and the win32k services installed, and programs with a
 // memory of their own that make win32k system calls the way win32u.dll's stubs do (four register arguments, the rest on the stack at rsp + 0x28).
+#include <pthread.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -122,6 +123,28 @@ struct System {
 };
 
 // A Windows program with a memory of its own.
+// Runs `tests` on a thread with a stack of 512 MiB and returns what it returned (-1: no thread). A process::Process is about 1 MiB, the tests keep several
+// Programs as locals, and the sanitizers widen every frame: together more than the 8 MiB the first thread gets.
+inline int run_on_big_stack(int (*tests)()) {
+  struct Run {
+    int (*tests)();
+    int result;
+  } run{tests, -1};
+  pthread_attr_t attr;
+  pthread_t thread;
+  if (pthread_attr_init(&attr) != 0) return -1;
+  const bool started = pthread_attr_setstacksize(&attr, size_t{512} << 20) == 0 &&
+                       pthread_create(&thread, &attr, [](void* r) -> void* {
+                         Run* run = static_cast<Run*>(r);
+                         run->result = run->tests();
+                         return nullptr;
+                       }, &run) == 0;
+  pthread_attr_destroy(&attr);
+  if (!started) return -1;
+  pthread_join(thread, nullptr);
+  return run.result;
+}
+
 struct Program {
   FakeMemory memory;
   Host host;
