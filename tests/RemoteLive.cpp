@@ -260,10 +260,12 @@ int main(int argc, char** argv) {
     }
     const VncSession::Statistics st = vnc.statistics();
     printf("updates %llu rectangles %llu encodings", (unsigned long long)st.updates, (unsigned long long)st.rectangles);
-    static const char* names[] = {"raw", "copyrect", "rre", "hextile", "zlib", "tight", "zrle", "cursor", "desktopsize", "extdesktopsize", "lastrect", "qemukeys", "qemuleds"};
-    for (uint32_t i = 0; i < 13; ++i)
+    static const char* names[] = {"raw", "copyrect", "rre", "hextile", "zlib", "tight", "zrle", "cursor", "desktopsize", "extdesktopsize", "lastrect", "qemukeys", "qemuleds",
+                                  "extmouse"};
+    for (uint32_t i = 0; i < sizeof names / sizeof names[0]; ++i)
       if (st.encodings_seen & (1u << i)) printf(" %s", names[i]);
     printf("\n");
+    printf("extensions:%s%s\n", vnc.extended_clipboard() ? " extclipboard" : "", vnc.extended_mouse_buttons() ? " extmouse" : "");
     if (!ppm.empty()) printf("picture %s\n", write_ppm(*session, ppm.c_str()) ? "written" : "NOT written");
     session->disconnect();
   });

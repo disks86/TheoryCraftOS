@@ -17,19 +17,24 @@
  */
 
 // Cisco Secure Desktop's host scan, answered without Cisco's scanner as openconnect's csd-post.sh does, but with this computer's real
-// state (EndpointInfo.hpp). The ASA's side of it:
+// state (EndpointInfo.hpp). The exchange, and the source each part follows (HostScan.cpp's header lists them element by element):
 //
-//   GET  /+CSCOE+/sdesktop/token.xml?ticket=T&stub=0   <hostscan><token>K</token></hostscan> (when the sign-in gave no token)
-//   GET  /CACHE/sdesktop/data.xml                       <data><hostscan><field name=".." value="'File','10001','C:\x.exe'"/>...
-//                                                       the files, registry entries and programs the policies look at
-//   POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1      the report (text/xml, Cookie: sdesktop=K): one endpoint.* line per fact,
-//                                                       answered <hostscan><status>TOKEN_SUCCESS</status></hostscan>
-//   GET  the wait address (host-scan-wait-uri)          an HTML page that refreshes itself while the server weighs the report, then
-//                                                       the sign-in starts again with the sdesktop cookie.
+//   GET  /+CSCOE+/sdesktop/token.xml?ticket=T&stub=0   <hostscan><token>K</token></hostscan>              (csd-post.sh; openconnect
+//                                                       passes the scanner -stub 0)
+//   GET  /CACHE/sdesktop/data.xml                       <data><hostscan><field value="'File','10001','C:\x.exe'"/>... (csd-post.sh)
+//   POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1      the report (Content-Type: text/xml, Cookie: sdesktop=K; csd-post.sh): one
+//                                                       endpoint.* line per fact, answered <hostscan><status>TOKEN_SUCCESS</status>
+//                                                       </hostscan> (openconnect-devel 2015, sing-openconnect PR 2)
+//   GET  the wait address (host-scan-wait-uri)          with Cookie: sdesktop=<the sign-in's token> (openconnect run_csd_script):
+//                                                       an HTML page with http-equiv="refresh" while the server weighs the report,
+//                                                       looked at again a second later; a redirect, an XML document or an empty
+//                                                       page ends the wait (openconnect cstp_obtain_cookie, sing-openconnect PR 2)
+//   the sign-in again                                   the first request to the sign-in's address, with the sdesktop cookie; each
+//                                                       auth-reply then carries <host-scan-token> (openconnect
+//                                                       xmlpost_append_form_opts), and later <host-scan> elements are ignored.
 //
-// The report lines are those csd-post.sh writes (endpoint.os.*, endpoint.device.*, endpoint.file[..], endpoint.registry[..] as the
-// DAP attributes name them, endpoint.process[..]), each value what this computer has. It claims no antivirus, firewall or antispyware
-// product (endpoint.av / .fw / .as are left out: there are none), no open ports and no Cisco scanner version.
+// It claims no antivirus, firewall or antispyware product (endpoint.av / .fw / .as are left out: there are none), no open ports and no
+// Cisco scanner version.
 #pragma once
 #include "Network/Vpn/EndpointInfo.hpp"
 #include "ObjectContainer/List.hpp"
@@ -63,8 +68,11 @@ struct HostScanData {
 [[nodiscard]] bool parse_host_scan_token(StringView xml, String* token);
 // scan.xml's answer: 1 for <status>TOKEN_SUCCESS</status>, 0 for another status (in *status), -1 if the answer has no <hostscan><status>.
 int parse_host_scan_status(StringView xml, String* status);
-// The wait address's answer is still the page that refreshes itself (not XML, with a meta http-equiv="refresh").
-bool host_scan_wait_page(StringView body);
+// What the wait address's answer (a 200) says, as openconnect's check_response_type reads it: a body that starts with "<?xml" ends the
+// wait; one that does not but has http-equiv="refresh" (any case) is the page that refreshes itself; an empty one ends the wait too (an
+// ASA's answer once the report is weighed, sing-openconnect PR 2); anything else is not an answer openconnect knows.
+enum class HostScanWait : uint8_t { Refresh, Done, Unknown };
+HostScanWait host_scan_wait_answer(StringView body);
 
 struct HostScanReportOptions {
   bool mac_addresses = true;   // endpoint.device.MAC[...] for each physical adapter

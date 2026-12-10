@@ -47,10 +47,27 @@ a case to `make_session()`.
 ## VNC
 
 - **Versions** 3.3, 3.7 and 3.8 (and the variants servers announce).
-- **Security**: none, VNC authentication, and VeNCrypt with X.509 TLS (X509None, X509Vnc, X509Plain) and Plain.
+- **Security**: none, VNC authentication, VeNCrypt with X.509 TLS (X509None, X509Vnc, X509Plain), with anonymous TLS (TLSNone, TLSVnc,
+  TLSPlain) and Plain, and the old anonymous "TLS" type 18 of Vino and gtk-vnc (TLS first, then None or VNC authentication inside it). The
+  order of preference is X.509, then anonymous TLS, then the unencrypted types; VeNCrypt Plain only when the server has nothing else.
+- **Anonymous TLS** is TLS 1.2 with anonymous Diffie-Hellman (`TlsConfig::anonymous`, offered only when a protocol asks for it): the suites
+  GnuTLS's `ANON-DH` and `ANON-ECDH` negotiate (`TLS_DH_anon_WITH_AES_128/256_GCM_SHA256/384`, `..._AES_128/256_CBC_SHA256`,
+  `..._AES_128/256_CBC_SHA`, `TLS_ECDH_anon_WITH_AES_128/256_CBC_SHA` over X25519, P-256 and P-384), with the extended master secret and
+  encrypt-then-MAC. The server's group is checked: an odd prime of 1024 to 8192 bits (libvncserver and Vino use 1024), a generator and a public
+  value strictly between 1 and p - 1, and the shared secret too. Nothing proves who the server is, so the status bar says so:
+  "Anonymous TLS 1.2 (identity not verified), VeNCrypt TLSVnc"; no certificate question is asked.
 - **Encodings**: Raw, CopyRect, RRE, Hextile, Zlib, ZRLE and Tight (with JPEG), the cursor, desktop size and extended desktop size
   pseudo-encodings (resizing the remote desktop where the server allows it), LastRect, QEMU's extended key events and LED state.
-- **Clipboard**: Latin-1 text both ways (what the core protocol carries).
+- **Mouse**: the back and forward buttons with the ExtendedMouseButtons pseudo-encoding (-316): once the server has answered with its empty
+  rectangle, a PointerEvent with bit 7 of the mask set and a second mask byte (bit 0 back, bit 1 forward); before that, or with a server
+  that does not have it, they are not sent (bit 7 stays 0, as rfbproto asks).
+- **Clipboard**: UTF-8 text both ways with the Extended Clipboard pseudo-encoding (0xC0A1E5CE, TigerVNC, RealVNC, x11vnc, QEMU): this end
+  answers the server's caps with text only (up to 16 MiB unasked), asks for the text when the server notifies it, takes Provide messages in
+  either zlib style (TigerVNC's sync-flushed stream, libvncserver's whole one), answers Request (with a Provide of no format for formats it
+  does not have) and Peek, and sends its own text as a Provide when the server takes it at that size, else as a Notify. CR LF and the NUL
+  are converted. Servers without the extension (or whose caps have no text) get Latin-1 text, which is all the core protocol carries.
+- **Lock keys**: with QEMU's LED state the viewer's Caps, Num and Scroll Lock are brought in line when the screen gets the focus (the keys
+  are pressed where they differ); other servers do not say what their locks are, so nothing is pressed there.
 
 ## Keyboard
 
@@ -67,8 +84,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - RDP: Standard RDP Security; drawing orders, RemoteFX/GFX surface commands and bulk compression are not offered (the server then sends
   bitmaps, which every server supports); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
   or printer redirection); server redirection (load-balanced farms); auto-reconnect cookies; smart-card and Kerberos sign-in.
-- VNC: the anonymous-Diffie-Hellman VeNCrypt types (TLSNone, TLSVnc, TLSPlain), which need cipher suites the TLS stack does not have; the
-  back and forward mouse buttons (the core protocol has no bits for them); the lock keys are brought in line only with QEMU's LED extension.
+- VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
+  buttons only reach servers with the ExtendedMouseButtons extension; TigerVNC's Fence and ContinuousUpdates extensions are not offered (the
+  viewer asks for each update, which every server supports); the Extended Clipboard carries text only (RTF, HTML and pictures are declined).
 - The window shows the remote screen at its actual size with scroll bars; there is no scaling to the window yet. The lock-key state of
   this keyboard is not known to the toolkit, so it is not sent when the screen gets the focus.
 - The RDP client was checked against a server written from the specifications in the host tests (`tests/RdpTest.cpp`), not against a
@@ -81,10 +99,16 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
-- `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages.
+- `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages. Anonymous TLS
+  against `tests/VncAnonTlsServer.hpp`, a TLS 1.2 DH_anon/ECDH_anon server written from RFC 5246 and RFC 4492: every anonymous suite, groups
+  of 1024 and 2048 bits, the type 18 handshake, and the groups, public values and messages that must be refused (small, huge or even primes,
+  0, 1, p - 1 and p as the public value, a generator of 1, a certificate request, a wrong Finished, every truncation and many bit flips of the
+  key exchange), and that a certificate connection never offers or takes an anonymous suite. The extended mouse buttons, the Extended
+  Clipboard both ways (caps, notify, request, peek, provide in both zlib styles) with truncated and damaged messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
   connection row, the password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
   disconnecting, and the messages when something goes wrong.
-- `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server.
+- `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
+  QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
 Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest VncTest RemoteDesktopTest`.

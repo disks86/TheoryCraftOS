@@ -46,10 +46,10 @@
 //                 in the first or last IKE_AUTH answer (once the server's AUTH is verified) or in an INFORMATIONAL request while
 //                 connected sends the connection to the gateway it names (an address, or a name looked up through env.locator), with
 //                 REDIRECTED_FROM; at most 5 redirects in 5 minutes. The new gateway must prove the configured identity.
-//   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
-//                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
-//                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered:
-//                 it is defined by ITU-T V.44, whose text is not available here.
+//   IPComp        (RFC 3173 with DEFLATE, RFC 2394, LZS, RFC 2395, or LZJH, RFC 3051 (ITU-T V.44 packet method); negotiated with
+//                 IPCOMP_SUPPORTED, RFC 7296 2.22) when the profile asks for it: inner packets of 90 bytes or more that the agreed
+//                 method makes smaller travel compressed (ESP next header 108); the rest, and what the server does not compress, as
+//                 they are.
 //   childless     (RFC 6023) when the server announces CHILDLESS_IKEV2_SUPPORTED and the profile's `childless` allows it (by default
 //                 when the ESP proposals ask for PFS): IKE_AUTH carries no SA, TSi, TSr or IPCOMP_SUPPORTED, and the first ESP SA
 //                 follows in a CREATE_CHILD_SA with its own key exchange, still part of connecting
@@ -72,7 +72,8 @@
 //                 (as the responder this end encapsulates, and a bad key is answered with INVALID_SYNTAX). ML-KEM-768 and -1024 are
 //                 left out of IKE_SA_INIT over UDP (the draft's 2.1: no IP fragmentation here); with nothing else left, TCP or a
 //                 configuration error. A malformed ciphertext in a rekey or IKE_FOLLOWUP_KE deletes the IKE SA, as the draft requires.
-//   not done      DHCPINFORM over the tunnel (Windows RRAS's split-tunnel routes, option 249); LZJH (above).
+//   not done      DHCPINFORM over the tunnel (Windows RRAS's split-tunnel routes, option 249).
+#include "Media/Lzjh.hpp"
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
@@ -175,8 +176,8 @@ constexpr uint64_t kRedirectPeriodMs = 300000;
 // IPComp: packets smaller than this are not worth compressing (Linux's DEFLATE threshold); CPIs this end picks (RFC 3173 3.3: 256-61439).
 constexpr uint32_t kIpcompThreshold = 90;
 constexpr uint32_t kCpiFirst = 256, kCpiLast = 61439;
-constexpr uint32_t kMaxIpcompTransforms = 2;
-const char* ipcomp_name(uint8_t transform) { return transform == kIpcompLzs ? "LZS" : "DEFLATE"; }
+constexpr uint32_t kMaxIpcompTransforms = 3;
+const char* ipcomp_name(uint8_t transform) { return transform == kIpcompLzs ? "LZS" : transform == kIpcompLzjh ? "LZJH" : "DEFLATE"; }
 
 // The gateway of a REDIRECT or REDIRECTED_FROM notify (RFC 5685 9.2): its identity, and the nonce after it (REDIRECT in IKE_SA_INIT).
 struct Gateway {
@@ -274,7 +275,7 @@ struct ChildSa {
   EspSa in, out;   // in.spi(): this end's SPI; out.spi(): the server's
   Suite suite;
   uint16_t cpi_in = 0, cpi_out = 0;   // IPComp: this end's CPI and the server's; 0: none
-  uint8_t ipcomp = 0;                 // the agreed IPComp transform (kIpcompDeflate, kIpcompLzs)
+  uint8_t ipcomp = 0;                 // the agreed IPComp transform (kIpcompDeflate, kIpcompLzs, kIpcompLzjh)
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
@@ -552,6 +553,8 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   uint32_t ipcomp_transform_count_ = 0;
   UniquePointer<media::PacketDeflater> deflater_;
   UniquePointer<media::LzsCompressor> lzs_;
+  UniquePointer<media::LzjhCompressor> lzjh_;
+  UniquePointer<media::LzjhDecompressor> unlzjh_;
 
   // SAs
   UniquePointer<IkeSa> ike_, old_ike_;
@@ -720,18 +723,21 @@ bool Ikev2Tunnel::configure() {
   ipcomp_wanted_ = s.get_bool(ipsec::keys::kIpcomp, false);
   {
     const StringView list = s.get(ipsec::keys::kIpcompTransforms).trimmed();
-    StringView rest = list.empty() ? StringView("deflate,lzs") : list;
+    StringView rest = list.empty() ? StringView("deflate,lzs,lzjh") : list;
     ipcomp_transform_count_ = 0;
     while (!rest.empty()) {
       const uint64_t comma = rest.find(',');
       const StringView name = (comma == StringView::npos ? rest : rest.first(comma)).trimmed();
       rest = comma == StringView::npos ? StringView() : rest.substr(comma + 1);
       if (name.empty()) continue;
-      const uint8_t t = name.equals_ignore_case("deflate") ? kIpcompDeflate : name.equals_ignore_case("lzs") ? kIpcompLzs : 0;
+      const uint8_t t = name.equals_ignore_case("deflate") ? kIpcompDeflate
+                        : name.equals_ignore_case("lzs")   ? kIpcompLzs
+                        : name.equals_ignore_case("lzjh")  ? kIpcompLzjh
+                                                           : 0;
       bool listed = false;
       for (uint32_t i = 0; i < ipcomp_transform_count_; ++i) listed |= ipcomp_transforms_[i] == t;
       if (t == 0 || listed || ipcomp_transform_count_ == kMaxIpcompTransforms) [[unlikely]] {
-        fail(TunnelError::Configuration, "ipcomp_transforms must list deflate and/or lzs, each once");
+        fail(TunnelError::Configuration, "ipcomp_transforms must list deflate, lzs and/or lzjh, each once");
         return false;
       }
       ipcomp_transforms_[ipcomp_transform_count_++] = t;
@@ -2509,7 +2515,10 @@ int Ikev2Tunnel::ipcomp_chosen(const Payloads& p, uint16_t* cpi, uint8_t* transf
 bool Ikev2Tunnel::use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi, uint8_t transform) {
   if (transform == kIpcompDeflate && !deflater_) deflater_ = UniquePointer<media::PacketDeflater>::make(alloc_);
   if (transform == kIpcompLzs && !lzs_) lzs_ = UniquePointer<media::LzsCompressor>::make(alloc_);
-  if (transform == kIpcompDeflate ? !deflater_ : !lzs_) [[unlikely]] return false;
+  if (transform == kIpcompLzjh && !lzjh_) lzjh_ = UniquePointer<media::LzjhCompressor>::make(alloc_);
+  if (transform == kIpcompLzjh && !unlzjh_) unlzjh_ = UniquePointer<media::LzjhDecompressor>::make(alloc_);
+  const bool ready = transform == kIpcompDeflate ? bool(deflater_) : transform == kIpcompLzs ? bool(lzs_) : lzjh_ && unlzjh_;
+  if (!ready) [[unlikely]] return false;
   child->cpi_in = our_cpi;
   child->cpi_out = their_cpi;
   child->ipcomp = transform;
@@ -2519,6 +2528,7 @@ bool Ikev2Tunnel::use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cp
 // `packet` compressed with the SA's transform into compressed_. False if it could not be (the packet then goes as it is).
 bool Ikev2Tunnel::ipcomp_compress(const ChildSa& child, ConstByteView packet) {
   if (child.ipcomp == kIpcompLzs) return lzs_ && lzs_->compress(packet, &compressed_);
+  if (child.ipcomp == kIpcompLzjh) return lzjh_ && lzjh_->compress(packet, &compressed_);
   return deflater_ && deflater_->compress(packet, &compressed_);
 }
 
@@ -2526,6 +2536,7 @@ bool Ikev2Tunnel::ipcomp_compress(const ChildSa& child, ConstByteView packet) {
 bool Ikev2Tunnel::ipcomp_decompress(const ChildSa& child, ConstByteView data) {
   inflated_.clear();
   if (child.ipcomp == kIpcompLzs) return media::lzs_decompress(data, &inflated_, 65535);
+  if (child.ipcomp == kIpcompLzjh) return unlzjh_ && unlzjh_->decompress(data, &inflated_, 65535);
   return media::inflate(data, &inflated_, 65535, true);
 }
 

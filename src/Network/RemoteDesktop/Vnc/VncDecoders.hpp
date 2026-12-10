@@ -96,4 +96,32 @@ constexpr uint32_t kTightCopy = 0, kTightPalette = 1, kTightGradient = 2;
 [[nodiscard]] bool utf8_to_latin1(ConstByteView text, ByteBuffer* out);
 bool is_valid_utf8(ConstByteView text);
 
+// The Extended Clipboard pseudo-encoding (rfbproto, 0xC0A1E5CE): ClientCutText and ServerCutText with a negative length carry a 32-bit flags word
+// (formats in bits 0..15, actions in 24..28) and then, for each action, its data.
+namespace clip {
+constexpr uint32_t kText = 1u << 0, kRtf = 1u << 1, kHtml = 1u << 2, kDib = 1u << 3, kFiles = 1u << 4, kFormats = 0xFFFFu;
+constexpr uint32_t kCaps = 1u << 24, kRequest = 1u << 25, kPeek = 1u << 26, kNotify = 1u << 27, kProvide = 1u << 28, kActions = 0x1Fu << 24;
+}  // namespace clip
+
+// What a Caps message says: the formats and actions the sender takes, and for each format the largest data it wants sent unasked.
+struct ClipboardCaps {
+  uint32_t flags = 0;
+  uint32_t sizes[16] = {};   // by format bit
+  uint32_t max_size(uint32_t format_bit) const { return sizes[format_bit & 15]; }
+};
+// A Caps message's data after its flags: one 32-bit size for each format bit set in `flags`, in bit order. False if it is shorter than that
+// (more is allowed: later versions may add to it).
+[[nodiscard]] bool parse_clipboard_caps(ConstByteView data, uint32_t flags, ClipboardCaps* out);
+
+// A Provide message's data after its flags: one zlib stream holding, for each format bit set in `flags` in bit order, a 32-bit size and that
+// many bytes. The text format's data is UTF-8 with CR LF line ends and a terminating NUL: `text` gets it as UTF-8 with LF line ends and no NUL
+// (text that is not valid UTF-8 is taken as Latin-1), and `has_text` whether the text format was there. Formats other than text are skipped.
+// False if the stream is damaged, a size runs past the data, or it inflates to more than `max_size` bytes.
+[[nodiscard]] bool decode_clipboard_provide(ConstByteView data, uint32_t flags, uint64_t max_size, allocators::IAllocator& allocator, ByteBuffer* text, bool* has_text);
+// A whole ClientCutText message of the extended form: `flags` (an action and the formats), then `payload` as it is (a Caps message's sizes).
+[[nodiscard]] bool encode_clipboard_message(uint32_t flags, ConstByteView payload, ByteBuffer* out);
+// A whole ClientCutText Provide message with `text` (UTF-8, LF line ends; empty with `has_text` false: a Provide with no format, the answer to a
+// Request for formats this end does not have): the text as CR LF with a NUL, zlib-compressed. False if memory ran out or it is too long.
+[[nodiscard]] bool encode_clipboard_provide(ConstByteView text, bool has_text, allocators::IAllocator& allocator, ByteBuffer* out);
+
 }  // namespace network::remote::vnc
