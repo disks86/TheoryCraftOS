@@ -19,6 +19,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
 #include "Network/RemoteDesktop/RemoteKeys.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
 #include "Network/Tls/TlsSocket.hpp"
@@ -79,7 +80,7 @@ constexpr uint16_t kSlowInputSync = 0, kSlowInputScancode = 4, kSlowInputUnicode
 constexpr uint16_t kKbdExtended = 0x0100, kKbdExtended1 = 0x0200, kKbdRelease = 0x8000;
 
 // Virtual channels.
-constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10, kChannelCompressed = 0x00200000;
+constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10;
 constexpr uint32_t kChannelChunk = 1600;
 constexpr uint32_t kClipChannelOptions = 0x80000000u | 0x40000000u | 0x00800000u | 0x00200000u;   // INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP | SHOW_PROTOCOL
 
@@ -270,7 +271,9 @@ void RdpSession::protocol_main() {
   caps_ = UniquePointer<Capabilities>::make(allocator());
   pointers_ = UniquePointer<PointerCache>::make(allocator(), allocator());
   clipboard_ = UniquePointer<Clipboard>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_) [[unlikely]] {
+  bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  channel_bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -674,7 +677,7 @@ bool RdpSession::send_client_info() {
   if (domain_length > 510 || user_length > 510 || password_length > 510) [[unlikely]] return fail(SessionError::Unsupported, "the user name, domain or password is too long");
   const uint32_t flags = 0x00000001 /* INFO_MOUSE */ | 0x00000002 /* DISABLECTRLALTDEL */ | (autologon ? 0x00000008u : 0u) /* AUTOLOGON */ | 0x00000010 /* UNICODE */ |
                          0x00000020 /* MAXIMIZESHELL */ | 0x00000040 /* LOGONNOTIFY */ | 0x00000100 /* ENABLEWINDOWSKEY */ | 0x00020000 /* MOUSE_HAS_WHEEL */ |
-                         0x00080000 /* NOAUDIOPLAYBACK */;
+                         0x00080000 /* NOAUDIOPLAYBACK */ | 0x00000080 /* COMPRESSION */ | (bulk::kTypeRdp61 << 9) /* PACKET_COMPR_TYPE_RDP61 */;
   ByteBuffer pdu(allocator());
   bool ok = pdu.put16(kSecInfoPacket) && pdu.put16(0) && pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
             pdu.put16(static_cast<uint32_t>(user_length)) && pdu.put16(static_cast<uint32_t>(password_length)) && pdu.put16(0) && pdu.put16(0) && pdu.append(d.view()) &&
@@ -823,10 +826,14 @@ bool RdpSession::handle_share_control(ConstByteView data) {
         p.le16();   // uncompressedLength
         const uint8_t type2 = p.u8();
         const uint8_t compressed = p.u8();
-        p.le16();
+        const uint16_t compressed_length = p.le16();   // (with the 18 bytes of the share data header)
         if (!p.ok()) [[unlikely]] return fail(SessionError::Protocol, "a share data PDU that is too short");
-        if (compressed & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-        if (!handle_data_pdu(type2, p.rest())) return false;
+        ConstByteView body = p.rest();
+        if (compressed & bulk::kCompressed) {
+          if (compressed_length < 18 || compressed_length - 18u > body.size()) [[unlikely]] return fail(SessionError::Protocol, "a compressed share data PDU of the wrong length");
+          body = body.first(compressed_length - 18u);
+        }
+        if (!decompress(*bulk_, compressed, &body) || !handle_data_pdu(type2, body)) return false;
         break;
       }
       case kPduServerRedirect:
@@ -962,7 +969,7 @@ bool RdpSession::send_confirm_active() {
       capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return b->put32(0); }) &&
       capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return b->put_zeros(40) && b->put32(0) && b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put16(0) && b->put16(0); }) &&
-      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put32(kChannelChunk); }) &&
+      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapFont, &count, [&](ByteBuffer* b) { return b->put16(0x0001) && b->put16(0); }) &&
@@ -1052,13 +1059,11 @@ bool RdpSession::handle_fast_path(const Pdu& pdu) {
   while (!r.at_end()) {
     const uint8_t header = r.u8();
     const uint8_t code = header & 0x0F, fragmentation = (header >> 4) & 0x03, compression = header >> 6;
-    if (compression & 0x02) {
-      const uint8_t flags = r.u8();
-      if (flags & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-    }
+    const uint8_t flags = (compression & 0x02) ? r.u8() : 0;   // FASTPATH_OUTPUT_COMPRESSION_USED: compressionFlags
     const uint16_t size = r.le16();
-    const ConstByteView data = r.take(size);
+    ConstByteView data = r.take(size);
     if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update that is too short");
+    if (!decompress(*bulk_, flags, &data)) return false;   // (each fragment is compressed on its own)
     switch (fragmentation) {
       case kFragmentSingle:
         if (in_fragments_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update inside another's fragments");
@@ -1229,19 +1234,30 @@ bool RdpSession::handle_virtual_channel(uint16_t, ConstByteView data) {
   const uint32_t total = r.le32();
   const uint32_t flags = r.le32();
   if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a virtual channel PDU that is too short");
-  if (flags & kChannelCompressed) return true;   // (compression was not offered)
+  ConstByteView chunk = r.rest();
+  if (!decompress(*channel_bulk_, static_cast<uint8_t>(flags >> 16), &chunk)) return false;   // (CHANNEL_PACKET_* and the type: bits 16 to 23)
   Clipboard& c = *clipboard_;
   if (flags & kChannelFirst) c.incoming.clear();
-  if (total > (16u << 20) || r.remaining() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
+  if (total > (16u << 20) || chunk.size() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
     c.incoming.clear();
     return true;
   }
-  if (!c.incoming.append(r.rest())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!c.incoming.append(chunk)) [[unlikely]] return fail(SessionError::OutOfMemory);
   if (!(flags & kChannelLast)) return true;
   ByteBuffer message(allocator());
   if (!message.append(c.incoming.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
   c.incoming.clear();
   return handle_clipboard_pdu(message.view());
+}
+
+bool RdpSession::decompress(BulkDecompressor& context, uint8_t flags, ConstByteView* data) {
+  if (!(flags & (bulk::kCompressed | bulk::kAtFront | bulk::kFlushed))) return true;
+  switch (context.decompress(flags, *data, data)) {
+    case BulkDecompressor::Status::Ok: return true;
+    case BulkDecompressor::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+    case BulkDecompressor::Status::Corrupt:
+    default: return fail(SessionError::Protocol, "compressed data that does not decompress");
+  }
 }
 
 bool RdpSession::send_virtual_channel(uint16_t channel, ConstByteView data) {

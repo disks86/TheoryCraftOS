@@ -39,6 +39,7 @@
 namespace network::remote::rdp {
 
 class RdpLicensing;
+class BulkDecompressor;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -106,6 +107,8 @@ class RdpSession final : public RemoteSession {
   bool handle_pointer(uint16_t type, ConstByteView data);   // a TS_PTRMSGTYPE_* message
   bool decode_pointer_shape(uint32_t xor_bpp, ConstByteView data, bool large, bool with_bpp);
   bool handle_virtual_channel(uint16_t channel, ConstByteView data);
+  // Undoes the bulk compression of one PDU (`flags`: PACKET_* and the type) with `context`; `*data` becomes what it holds.
+  bool decompress(BulkDecompressor& context, uint8_t flags, ConstByteView* data);
   bool handle_clipboard_pdu(ConstByteView data);
   bool send_virtual_channel(uint16_t channel, ConstByteView data);
   bool send_clipboard_pdu(uint16_t type, uint16_t flags, ConstByteView body);
@@ -128,6 +131,8 @@ class RdpSession final : public RemoteSession {
   UniquePointer<PointerCache> pointers_;
   UniquePointer<Clipboard> clipboard_;
   UniquePointer<RdpLicensing> license_;
+  UniquePointer<BulkDecompressor> bulk_;           // the updates' compression context (slow and fast path share it)
+  UniquePointer<BulkDecompressor> channel_bulk_;   // the static virtual channels'
   ByteBuffer pdu_buffer_;          // the PDU being read
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded
   ByteBuffer fragments_;           // a fast-path update in fragments
