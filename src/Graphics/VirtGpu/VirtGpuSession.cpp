@@ -63,9 +63,14 @@ void Buffer::release() {
   // The host may still read or write the guest backing for work it has not finished: that memory is freed only after its fence (or, if the host stopped
   // answering, after Session::kWaitTimeoutUs: by then the device is lost anyway).
   const uint64_t f = fence();
-  if (f) host_.wait_fence(f, Session::kWaitTimeoutUs);
-  if (host_physical_) host_.unmap_blob(context_, resource_, host_physical_);
-  if (resource_) host_.unref_resource(resource_);
+  if (host_physical_ && resource_ && guest_.empty()) {
+    // (host memory mapped into the device's window: the host may take its time over the unmap, on a thread of its own - nothing here is needed for it)
+    host_.retire_mapped_blob(context_, resource_, host_physical_, size_, f, Session::kWaitTimeoutUs);
+  } else {
+    if (f) host_.wait_fence(f, Session::kWaitTimeoutUs);
+    if (host_physical_) host_.unmap_blob(context_, resource_, host_physical_);
+    if (resource_) host_.unref_resource(resource_);
+  }
   if (!guest_.empty()) release_view(allocator_, guest_);
   allocators::IAllocator& allocator = allocator_;
   this->~Buffer();
