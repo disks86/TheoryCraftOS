@@ -754,10 +754,12 @@ bool FortinetTunnel::follow(StringView target, String* path) {
   if (parse_https_url(target, &host, &port, &rest)) {
     if (!move_to(host, port)) return false;
     ok = path->assign(rest);
-  } else if (target.size() >= 5 && (target.first(5).equals_ignore_case("http:") || target.first(6).equals_ignore_case("https:"))) {
-    return fail(TunnelError::Protocol, target.first(5).equals_ignore_case("http:") ? "the server sends the client to plain HTTP"
-                                                                                  : "the server sends the client to an address that is not valid");
-  } else if (target.starts_with("//")) {
+  } else if (target.size() >= 5 && target.first(5).equals_ignore_case("http:")) {
+    return fail(TunnelError::Protocol, "the server sends the client to plain HTTP");
+  } else if (target.size() >= 6 && target.first(6).equals_ignore_case("https:")) {
+    return fail(TunnelError::Protocol, "the server sends the client to an address that is not valid");
+  } else if (target.starts_with("//") || target.find(':') < (target.find('/') < target.find('?') ? target.find('/') : target.find('?'))) {
+    // (a network-path reference, or another scheme - "javascript:", "ftp:" - before any slash or query)
     return fail(TunnelError::Protocol, "the server sends the client to an address this client does not follow");
   } else if (target.starts_with('/')) {
     ok = path->assign(target);

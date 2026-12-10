@@ -875,6 +875,11 @@ static void test_other_server() {
     g.server.html_action = "http://otp.example.test/remote/logincheck";
     g.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
     CHECK(g.fails(TunnelError::Protocol));
+    Fixture h;
+    h.server.two_factor = TwoFactor::Html;
+    h.server.html_action = "javascript:submit()";
+    h.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(h.fails(TunnelError::Protocol));
   }
   {  // the same server written out in full: no move
     Fixture f;
