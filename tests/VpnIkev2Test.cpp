@@ -27,6 +27,7 @@
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
+#include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
 #include "Network/Vpn/Ipsec/Ikev1Message.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Message.hpp"
@@ -796,6 +797,15 @@ struct V2 {
         set(vpn::keys::kClientCertificate, k_client_ec_pem);
         bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
         break;
+      case Ikev2ServerConfig::Auth::EapPeap:
+      case Ikev2ServerConfig::Auth::EapTtls:
+      case Ikev2ServerConfig::Auth::EapGtc:
+      case Ikev2ServerConfig::Auth::EapMd5:
+        set(vpn::keys::kAuth, config.auth == Ikev2ServerConfig::Auth::EapPeap ? "eap-peap" : config.auth == Ikev2ServerConfig::Auth::EapTtls ? "eap-ttls"
+                              : config.auth == Ikev2ServerConfig::Auth::EapGtc ? "eap-gtc" : "eap-md5");
+        set(vpn::keys::kUser, "alice");
+        bed->secrets.secrets[secrets::kPassword] = "Pa55word!";
+        break;
     }
   }
   void set(const char* key, const char* value) { CHECK(profile->settings.set(StringView(key), StringView(value))); }
@@ -1210,6 +1220,310 @@ static void test_ikev2_eap_tls12_small_fragments() {
   CHECK(!v.server->eap_client_certificate.empty());
   CHECK(v.server->eap_tls_fragments_out > 5);
   CHECK(v.bed->echo(20000));
+}
+
+
+static Ikev2ServerConfig tunnel_eap_config(const EapPki& e, Ikev2ServerConfig::Auth auth, bool tls13) {
+  Ikev2ServerConfig cfg = eap_tls_config(e);
+  cfg.auth = auth;
+  cfg.eap_tls13 = tls13;
+  return cfg;
+}
+
+// PEAPv0 with EAP-MSCHAPv2 and with EAP-GTC inside, over TLS 1.3 and 1.2: the outer identity outside, the real one inside, the Result TLV
+// and the cryptobinding (the test server computes it from [MS-PEAP] on its own), the MSK from the Compound Session Key.
+static void test_ikev2_eap_peap() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const bool gtc : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, tls13);
+      cfg.peap_gtc = gtc;
+      cfg.eap_offer_mschap_first = !gtc;   // (the client Naks MS-CHAPv2 outside the tunnel)
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.set(ipsec::keys::kEapAnonymousIdentity, "anonymous@example.test");
+      if (gtc) v.set(ipsec::keys::kEapInner, "gtc");
+      v.set(ipsec::keys::kPeapCryptobinding, "1");
+      CHECK_UP(v);
+      CHECK(v.server->eap_identity == "anonymous@example.test" && v.server->inner_identity == "alice");
+      CHECK(v.server->binding_checked);
+      CHECK(v.logged(gtc ? "PEAP with EAP-GTC succeeded" : "PEAP with EAP-MSCHAPv2 succeeded"));
+      CHECK(v.logged("the cryptobinding is right"));
+      CHECK(v.bed->echo(3000));
+      for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
+    }
+  }
+  {
+    // No cryptobinding: the TLS keys are the MSK; a profile that requires the binding refuses the server.
+    for (const bool require : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+      cfg.peap_cryptobinding = false;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      if (require) v.set(ipsec::keys::kPeapCryptobinding, "1");
+      const bool up = v.connect();
+      CHECK(up == !require);
+      if (require) CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+    }
+  }
+  {
+    // A wrong Compound MAC: someone between relayed the inner method.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, false);
+    cfg.peap_bad_binding = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity && v.logged("cryptobinding is wrong"));
+  }
+  {
+    // A Statement of Health request: a mandatory TLV this end does not know.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.peap_soh = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+  }
+  {
+    // A wrong password inside the tunnel.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.server->auth_failures >= 1);
+  }
+  {
+    // An expired password inside the tunnel: changed there as outside.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.password_expired = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.answers["The password for alice has expired. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["Type the new password again:"] = "N3w-Secret";
+    CHECK_UP(v);
+    CHECK(v.server->changed_password == "N3w-Secret" && v.bed->secrets.secrets[secrets::kPassword] == "N3w-Secret");
+    CHECK(v.server->binding_checked);
+  }
+  {
+    // The EAP server's certificate from a CA the profile does not trust.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.eap_pki = &e.rogue;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.trust_identities = false;
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+  }
+}
+
+// EAP-TTLS with PAP and with MS-CHAPv2 (the challenge from the TLS keys, the server's MS-CHAP2-Success checked), TLS 1.3 and 1.2.
+static void test_ikev2_eap_ttls() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const bool pap : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      cfg.ttls_pap = pap;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.set(ipsec::keys::kEapAnonymousIdentity, "anonymous@example.test");
+      if (pap) v.set(ipsec::keys::kEapInner, "pap");
+      CHECK_UP(v);
+      CHECK(v.server->eap_identity == "anonymous@example.test" && v.server->ttls_user == "alice");
+      if (pap) CHECK(v.server->ttls_password == "Pa55word!");
+      CHECK(v.logged(pap ? "EAP-TTLS with PAP succeeded" : "EAP-TTLS with MS-CHAPv2 succeeded"));
+      CHECK(v.bed->echo(3000));
+      for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
+    }
+    {
+      // A wrong password: MS-CHAP-Error inside the tunnel.
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+      CHECK(!v.connect());
+      CHECK(v.tunnel->error() == TunnelError::Authentication);
+    }
+  }
+  {
+    // An inner method the profile does not know.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, true);
+    V2 v(cfg);
+    v.set(ipsec::keys::kEapInner, "chap");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
+
+// EAP-GTC and EAP-MD5 make no keys: the last AUTH payloads use SK_pi / SK_pr (the test server checks them so). GTC's later prompts
+// are asked from the user; MD5 runs only when the profile names it.
+static void test_ikev2_eap_gtc_md5() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapGtc;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.gtc_second_prompt = "Token code:";
+    cfg.gtc_second_answer = "123456";
+    V2 v(cfg);
+    v.bed->secrets.answers["Token code:"] = "123456";
+    CHECK_UP(v);
+    CHECK(v.server->gtc_rounds == 2);
+    CHECK(v.logged("EAP-GTC succeeded (no EAP keys"));
+    CHECK(v.bed->echo(3000));
+  }
+  {
+    // The second prompt goes unanswered.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapGtc;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.gtc_second_prompt = "Token code:";
+    V2 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Cancelled);
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.server->md5_rounds == 1);
+    CHECK(v.bed->echo(3000));
+  }
+  {
+    // A wrong password.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication);
+  }
+  {
+    // A profile for EAP-MSCHAPv2 never answers EAP-MD5: it asks for its own method.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    v.set(vpn::keys::kAuth, "eap-mschapv2");
+    CHECK(!v.connect());
+    CHECK(v.server->md5_rounds == 0 && v.logged("asking for EAP-MSCHAPv2"));
+  }
+}
+
+// The PEAP TLV and EAP-TTLS AVP readers: every truncation and every single bit flip of good messages is read or refused, never more.
+static void test_ikev2_eap_parsers() {
+  using namespace network::vpn::ipsec::eap;
+  // Result (mandatory) and a cryptobinding request.
+  std::vector<uint8_t> tlvs = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01};
+  uint8_t nonce[32], cmk[kCmkBytes], binding[kCryptobindingBytes];
+  for (int i = 0; i < 32; ++i) nonce[i] = static_cast<uint8_t>(i * 7);
+  for (int i = 0; i < 20; ++i) cmk[i] = static_cast<uint8_t>(0xA0 + i);
+  peap_make_binding(kBindingRequest, nonce, cmk, binding);
+  tlvs.insert(tlvs.end(), binding, binding + sizeof binding);
+  PeapTlvs t;
+  CHECK(parse_peap_tlvs(ConstByteView(tlvs.data(), tlvs.size()), &t));
+  CHECK(t.result == kResultSuccess && t.have_binding && t.unknown_mandatory == 0);
+  CHECK(std::memcmp(t.binding, binding, sizeof binding) == 0);
+  CHECK(peap_check_binding(t.binding, kBindingRequest, cmk));
+  CHECK(!peap_check_binding(t.binding, kBindingResponse, cmk));
+  for (size_t n = 0; n < tlvs.size(); ++n) {
+    PeapTlvs u;
+    const bool ok = parse_peap_tlvs(ConstByteView(tlvs.data(), n), &u);
+    CHECK(!ok || n == 0 || n == 6);   // (only whole TLVs)
+  }
+  int flips_refused = 0, macs_refused = 0;
+  for (size_t bit = 0; bit < tlvs.size() * 8; ++bit) {
+    std::vector<uint8_t> m = tlvs;
+    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    PeapTlvs u;
+    if (!parse_peap_tlvs(ConstByteView(m.data(), m.size()), &u)) {
+      ++flips_refused;
+      continue;
+    }
+    if (u.have_binding && !peap_check_binding(u.binding, kBindingRequest, cmk)) ++macs_refused;
+  }
+  CHECK(flips_refused > 0 && macs_refused > 0);
+  // Any flip of the binding's own bytes past the type and length is caught by the MAC (or the version/subtype check).
+  for (size_t bit = (6 + 4) * 8; bit < tlvs.size() * 8; ++bit) {
+    std::vector<uint8_t> m = tlvs;
+    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    PeapTlvs u;
+    CHECK(parse_peap_tlvs(ConstByteView(m.data(), m.size()), &u) && u.have_binding);
+    CHECK(!peap_check_binding(u.binding, kBindingRequest, cmk));
+  }
+  // An unknown mandatory TLV is reported; an unknown optional one is skipped; a duplicate Result is refused.
+  std::vector<uint8_t> soh = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01, 0x80, 0x07, 0x00, 0x01, 0x00, 0x00, 0x09, 0x00, 0x00};
+  CHECK(parse_peap_tlvs(ConstByteView(soh.data(), soh.size()), &t) && t.unknown_mandatory == 7);
+  std::vector<uint8_t> twice = {0x80, 0x03, 0x00, 0x02, 0x00, 0x01, 0x80, 0x03, 0x00, 0x02, 0x00, 0x01};
+  CHECK(!parse_peap_tlvs(ConstByteView(twice.data(), twice.size()), &t));
+
+  // PRF+ is HMAC-SHA1 in counter mode with two zero bytes after the counter.
+  uint8_t out[45];
+  const uint8_t key[3] = {1, 2, 3}, seed[4] = {9, 8, 7, 6};
+  CHECK(peap_prf_plus(ConstByteView(key), ConstByteView(seed), ByteView(out)));
+  uint8_t t1[20];
+  const uint8_t in1[7] = {9, 8, 7, 6, 1, 0, 0};
+  crypto::hmac(crypto::HashKind::Sha1, ConstByteView(key), ConstByteView(in1), t1);
+  CHECK(std::memcmp(out, t1, 20) == 0);
+  uint8_t in2[27];
+  std::memcpy(in2, t1, 20);
+  std::memcpy(in2 + 20, seed, 4);
+  in2[24] = 2, in2[25] = 0, in2[26] = 0;
+  uint8_t t2[20];
+  crypto::hmac(crypto::HashKind::Sha1, ConstByteView(key), ConstByteView(in2), t2);
+  CHECK(std::memcmp(out + 20, t2, 20) == 0);
+
+  // AVPs: one plain (padded), one with a vendor, one unpadded at the end.
+  VpnBed bed;
+  ByteBuffer avps(bed.lan.alloc);
+  const uint8_t name[5] = {'a', 'l', 'i', 'c', 'e'}, mac[16] = {1};
+  CHECK(put_avp(avps, kAvpUserName, 0, true, ConstByteView(name)));
+  CHECK(put_avp(avps, kAvpMsChapChallenge, kVendorMicrosoft, true, ConstByteView(mac)));
+  CHECK(avps.size() == 16 + 28);
+  std::vector<uint8_t> a(avps.view().data(), avps.view().data() + avps.size());
+  a.insert(a.end(), {0, 0, 0, 18, 0, 0, 0, 10, 'h', 'i'});   // Reply-Message, its padding left out
+  {
+    ByteReader r(ConstByteView(a.data(), a.size()));
+    Avp avp;
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpUserName && avp.vendor == 0 && avp.data.size() == 5 && (avp.flags & kAvpMandatory));
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpMsChapChallenge && avp.vendor == kVendorMicrosoft && avp.data.size() == 16);
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpReplyMessage && avp.data.size() == 2);
+    CHECK(next_avp(r, &avp) == AvpStatus::End);
+  }
+  auto walk = [](const std::vector<uint8_t>& m, size_t n) {
+    ByteReader r(ConstByteView(m.data(), n));
+    Avp avp;
+    uint64_t seen = 0;
+    for (int i = 0; i < 16; ++i) {
+      const AvpStatus st = next_avp(r, &avp);
+      if (st != AvpStatus::Ok) return st;
+      seen += avp.data.size();
+      if (avp.data.size() > n) return AvpStatus::Malformed;   // (never more than was given)
+    }
+    return seen <= n ? AvpStatus::End : AvpStatus::Malformed;
+  };
+  int truncations_refused = 0;
+  for (size_t n = 0; n < a.size(); ++n) truncations_refused += walk(a, n) == AvpStatus::Malformed;
+  CHECK(truncations_refused > 0);
+  for (size_t bit = 0; bit < a.size() * 8; ++bit) {
+    std::vector<uint8_t> m = a;
+    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    (void)walk(m, m.size());   // (sanitizers watch the reads)
+  }
+  // EAP-MD5: MD5(identifier | password | challenge).
+  uint8_t digest[16], expected[16];
+  const uint8_t challenge[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+  CHECK(md5_response(7, StringView("pw").bytes(), ConstByteView(challenge), digest));
+  const uint8_t joined[7] = {7, 'p', 'w', 0xDE, 0xAD, 0xBE, 0xEF};
+  crypto::hash(crypto::HashKind::Md5, ConstByteView(joined), expected);
+  CHECK(std::memcmp(digest, expected, 16) == 0);
 }
 
 static void test_ikev2_eap_tls_failures() {
@@ -2223,6 +2537,10 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls13", test_ikev2_eap_tls13},
       {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
+      {"test_ikev2_eap_peap", test_ikev2_eap_peap},
+      {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
+      {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},
+      {"test_ikev2_eap_parsers", test_ikev2_eap_parsers},
       {"test_ikev2_mobike_address_change", test_ikev2_mobike_address_change},
       {"test_ikev2_mobike_refused", test_ikev2_mobike_refused},
       {"test_ikev2_mobike_server_addresses", test_ikev2_mobike_server_addresses},

@@ -119,18 +119,22 @@ constexpr VpnField kPppFields[] = {
 };
 
 namespace ik = network::vpn::ipsec::keys;
-// (at most VpnFieldPage::kMaxRows: the key renewal times, ike_rekey_time and esp_rekey_time, are under Advanced)
+// (at most VpnFieldPage::kMaxRows: the key renewal times, ike_rekey_time and esp_rekey_time, PEAP's peap_cryptobinding, rsa_pss and
+// force_encap are under Advanced)
 constexpr VpnField kIkev2Fields[] = {
-    {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "", "=Automatic|eap-mschapv2=User name and password (EAP)|eap-tls=Certificate through EAP (EAP-TLS)|psk=Pre-shared key|certificate=Certificate"},
+    {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "",
+     "=Automatic|eap-mschapv2=User name and password (EAP-MSCHAPv2)|eap-peap=User name and password in TLS (PEAP)|eap-ttls=User name and password in TLS (EAP-TTLS)|"
+     "eap-gtc=Password or token code (EAP-GTC)|eap-md5=User name and password (EAP-MD5, weak)|eap-tls=Certificate through EAP (EAP-TLS)|psk=Pre-shared key|"
+     "certificate=Certificate"},
+    {ik::kEapInner, "Method inside PEAP or EAP-TTLS:", VpnFieldKind::Choice, kIkev2, "", "=MS-CHAPv2|gtc=EAP-GTC (PEAP)|pap=PAP (EAP-TTLS)"},
     {ik::kLocalId, "Your identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kEapIdentity, "EAP identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
-    {ik::kEapServerName, "EAP-TLS server's name:", VpnFieldKind::Text, kIkev2, "", "", 255},
+    {ik::kEapAnonymousIdentity, "Identity outside the tunnel (PEAP, EAP-TTLS):", VpnFieldKind::Text, kIkev2, "", "", 255},
+    {ik::kEapServerName, "EAP server's certificate name:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kIke, "IKE proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
     {ik::kEsp, "ESP proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
-    {ik::kForceEncap, "Always send over UDP (NAT traversal)", VpnFieldKind::Check, kIkev2, "0"},
     {ik::kRequestIpv6, "Ask for an IPv6 address", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kFragmentation, "Split large IKE messages", VpnFieldKind::Check, kIkev2, "1"},
-    {ik::kRsaPss, "Sign with RSA-PSS", VpnFieldKind::Check, kIkev2, "0"},
     {ik::kMobike, "Keep the connection when the network changes (MOBIKE)", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kRedirect, "Follow the server when it sends the connection to another server", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kIpcomp, "Compress traffic (IPComp)", VpnFieldKind::Check, kIkev2, "0"},

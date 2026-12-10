@@ -143,7 +143,7 @@ struct MsChapServer {
 
 
 struct Ikev2ServerConfig {
-  enum class Auth { Psk, Eap, Cert, EapTls };
+  enum class Auth { Psk, Eap, Cert, EapTls, EapPeap, EapTtls, EapGtc, EapMd5 };
   Auth auth = Auth::Psk;
   std::string psk = "correct horse battery staple";
   std::string user = "alice", password = "Pa55word!";
@@ -169,6 +169,14 @@ struct Ikev2ServerConfig {
   bool eap_skip_indication = false;    // TLS 1.3: EAP-Success without the protected success indication
   bool eap_send_ticket = true;         // TLS 1.3: a NewSessionTicket before the indication
   size_t eap_tls_fragment = 400;       // the TLS data per EAP-Request
+  // PEAP, EAP-TTLS, EAP-GTC, EAP-MD5 (the TLS ones use eap_pki and eap_tls13; no client certificate is asked for)
+  bool peap_gtc = false;               // PEAP's inner method is EAP-GTC (else EAP-MSCHAPv2)
+  bool peap_cryptobinding = true;      // send a cryptobinding request with the Result TLV, and require the answer
+  bool peap_bad_binding = false;       // ... with a wrong Compound MAC
+  bool peap_soh = false;               // ask for a Statement of Health (a mandatory TLV the client does not know)
+  bool ttls_pap = false;               // EAP-TTLS expects PAP (else MS-CHAPv2)
+  std::string gtc_second_prompt;       // EAP-GTC: after the password, ask this too (expecting gtc_second_answer)
+  std::string gtc_second_answer;
   // MOBIKE
   bool mobike = false;                 // answer MOBIKE_SUPPORTED, and move to the client's address only on UPDATE_SA_ADDRESSES
   bool mobike_claim_nat = false;       // answer an UPDATE_SA_ADDRESSES as if a NAT stood between (and encapsulate ESP from then on)
@@ -209,6 +217,9 @@ class Ikev2Server {
   Ikev2ServerConfig& config() { return cfg_; }
   Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
   std::string client_identity, eap_identity, changed_password;
+  std::string inner_identity, ttls_user, ttls_password;   // PEAP's inner identity; EAP-TTLS's User-Name and PAP password
+  bool binding_checked = false;   // PEAP: the client's cryptobinding response checked out
+  int gtc_rounds = 0, md5_rounds = 0;
   Bytes last_esp_out;
 
   Ikev2Server(vpntest::VpnBed& bed, Ikev2ServerConfig config, bool v6 = false) : bed_(bed), cfg_(config), random_(77), v6_(v6) {
@@ -402,6 +413,10 @@ class Ikev2Server {
   size_t eap_tls_out_at_ = 0;
   bool eap_tls_started_ = false, indication_sent_ = false;
   std::unique_ptr<MsChapServer> mschap_;
+  int tunnel_state_ = 0;   // PEAP / EAP-TTLS: 0 handshake, 1 identity asked, 2 inner method, 3 Result sent, 4 done
+  uint8_t binding_nonce_[32] = {};
+  uint8_t md5_challenge_[16] = {};
+  uint8_t md5_id_ = 0;
   // MOBIKE
   bool mobike_agreed_ = false;
   IpAddress last_from_;
@@ -543,7 +558,13 @@ class Ikev2Server {
   }
 
  private:
-  bool eap() const { return cfg_.auth == Ikev2ServerConfig::Auth::Eap || cfg_.auth == Ikev2ServerConfig::Auth::EapTls; }
+  bool eap() const { return cfg_.auth != Ikev2ServerConfig::Auth::Psk && cfg_.auth != Ikev2ServerConfig::Auth::Cert; }
+  bool tls_eap() const {
+    return cfg_.auth == Ikev2ServerConfig::Auth::EapTls || cfg_.auth == Ikev2ServerConfig::Auth::EapPeap || cfg_.auth == Ikev2ServerConfig::Auth::EapTtls;
+  }
+  uint8_t tls_type() const { return cfg_.auth == Ikev2ServerConfig::Auth::EapPeap ? 25 : cfg_.auth == Ikev2ServerConfig::Auth::EapTtls ? 21 : 13; }
+  // The key of the last IKE_AUTH payloads (RFC 7296 2.16): the MSK, or SK_pi / SK_pr after a method without keys.
+  const Bytes& eap_key(bool client) const { return !msk_.empty() ? msk_ : client ? sa_->sk_pi : sa_->sk_pr; }
   // RFC 7296 2.23: SHA-1(SPIi | SPIr | address | port).
   static Bytes nat_hash(uint64_t spi_i, uint64_t spi_r, const IpAddress& a, uint16_t port) {
     Bytes in;
@@ -1128,7 +1149,7 @@ class Ikev2Server {
     const Bytes* auth = find(p, 39);
     if (eap() && eap_done_) {
       // The final AUTH, made with the MSK.
-      if (!auth || *auth != cat({Bytes{2, 0, 0, 0}, shared_key_auth(msk_, octets(true, idi_))})) {
+      if (!auth || *auth != cat({Bytes{2, 0, 0, 0}, shared_key_auth(eap_key(true), octets(true, idi_))})) {
         ++auth_failures;
         Chain c;
         c.add(41, Bytes{0, 0, 0, 24});
@@ -1136,7 +1157,7 @@ class Ikev2Server {
         return;
       }
       Chain c;
-      c.add(39, cat({Bytes{2, 0, 0, 0}, shared_key_auth(msk_, octets(false, idr_body()))}));
+      c.add(39, cat({Bytes{2, 0, 0, 0}, shared_key_auth(eap_key(false), octets(false, idr_body()))}));
       finish_child(c);
       respond(*sa_, 35, mid, c, true);
       return;
@@ -1262,13 +1283,14 @@ class Ikev2Server {
     if (eap.size() < 5 || eap[0] != 2) return;
     const uint8_t type = eap[4];
     if (type == 1) eap_identity.assign(eap.begin() + 5, eap.end());
-    if (cfg_.auth == Ikev2ServerConfig::Auth::EapTls) {
+    if (cfg_.auth == Ikev2ServerConfig::Auth::EapGtc || cfg_.auth == Ikev2ServerConfig::Auth::EapMd5) return eap_password_method(mid, eap);
+    if (tls_eap()) {
       if (type == 1 && !cfg_.eap_offer_mschap_first) return eap_tls_start(mid);
-      if (type == 3 && eap.size() == 6 && eap[5] == 13) {
+      if (type == 3 && eap.size() == 6 && eap[5] == tls_type()) {
         ++naks;
         return eap_tls_start(mid);
       }
-      if (type == 13 && eap_tls_started_) return eap_tls_response(mid, eap);
+      if (type == tls_type() && eap_tls_started_) return eap_tls_response(mid, eap);
       if (type != 1) {
         c.add(48, Bytes{4, eap_id_, 0, 4});
         respond(*sa_, 35, mid, c);
@@ -1322,14 +1344,15 @@ class Ikev2Server {
       tls13_->tcp = pipe_;
       tls13_->pki = cfg_.eap_pki;
       tls13_->random = &random_;
-      tls13_->request_client_certificate = true;
+      tls13_->request_client_certificate = cfg_.auth == Ikev2ServerConfig::Auth::EapTls;
       tls13_->send_ticket = cfg_.eap_send_ticket;
     } else {
       tls12_ = std::make_unique<octest::TlsServer>(random_, cfg_.eap_pki->server_der, cfg_.eap_pki->server_key.priv);
-      tls12_->request_certificate = true;
+      tls12_->request_certificate = cfg_.auth == Ikev2ServerConfig::Auth::EapTls;
     }
+    tunnel_state_ = 0;
     Chain c;
-    c.add(48, Bytes{1, ++eap_id_, 0, 6, 13, 0x20});
+    c.add(48, Bytes{1, ++eap_id_, 0, 6, tls_type(), 0x20});
     respond(*sa_, 35, mid, c);
   }
   void eap_tls_fragment(uint32_t mid) {
@@ -1337,7 +1360,7 @@ class Ikev2Server {
     uint8_t flags = 0;
     if (eap_tls_out_at_ == 0 && n < remaining) flags = 0x80;
     if (n < remaining) flags |= 0x40;
-    Bytes e{1, ++eap_id_, 0, 0, 13, flags};
+    Bytes e{1, ++eap_id_, 0, 0, tls_type(), flags};
     if (flags & 0x80) w32(e, static_cast<uint32_t>(eap_tls_out_.size()));
     e.insert(e.end(), eap_tls_out_.begin() + eap_tls_out_at_, eap_tls_out_.begin() + eap_tls_out_at_ + n);
     e[2] = static_cast<uint8_t>(e.size() >> 8);
@@ -1352,7 +1375,8 @@ class Ikev2Server {
     c.add(48, e);
     respond(*sa_, 35, mid, c);
   }
-  void eap_tls_fail(uint32_t mid) {
+  void eap_tls_fail(uint32_t mid, int line = __builtin_LINE()) {
+    if (getenv("VPN_TEST_VERBOSE")) std::fprintf(stderr, "  [ikev2 server] EAP fails (line %d)\n", line);
     ++auth_failures;
     Chain c;
     c.add(48, Bytes{4, eap_id_, 0, 4});
@@ -1376,7 +1400,7 @@ class Ikev2Server {
       append(eap_tls_in_, data);
       if (flags & 0x40) {
         Chain c;
-        c.add(48, Bytes{1, ++eap_id_, 0, 6, 13, 0});
+        c.add(48, Bytes{1, ++eap_id_, 0, 6, tls_type(), 0});
         respond(*sa_, 35, mid, c);
         return;
       }
@@ -1399,6 +1423,7 @@ class Ikev2Server {
     } else if (!eap_tls_out_.empty()) {
       return eap_tls_fragment(mid);   // (the client acknowledged a fragment)
     }
+    if (cfg_.auth != Ikev2ServerConfig::Auth::EapTls) return tunnel_step(mid);
     const bool established = tls12_ ? tls12_->established() : tls13_->state == vpntest::TlsServer::State::Open;
     const Bytes& cert = tls12_ ? tls12_->client_certificate : tls13_->client_certificate;
     if (!established || cert.empty()) return eap_tls_fail(mid);
@@ -1421,6 +1446,295 @@ class Ikev2Server {
     Chain c;
     c.add(48, Bytes{3, eap_id_, 0, 4});
     respond(*sa_, 35, mid, c);
+  }
+
+
+  // ---- EAP-GTC and EAP-MD5 (no keys)
+  void eap_password_method(uint32_t mid, const Bytes& eap) {
+    Chain c;
+    const uint8_t type = eap[4];
+    const bool gtc = cfg_.auth == Ikev2ServerConfig::Auth::EapGtc;
+    auto finish = [&](bool ok) {
+      if (ok) {
+        msk_.clear();
+        eap_done_ = true;
+        c.add(48, Bytes{3, eap_id_, 0, 4});
+      } else {
+        ++auth_failures;
+        c.add(48, Bytes{4, eap_id_, 0, 4});
+      }
+      respond(*sa_, 35, mid, c);
+    };
+    if (type == 1) {
+      if (gtc) {
+        const char* prompt = "Password: ";
+        Bytes td{6};
+        td.insert(td.end(), prompt, prompt + std::strlen(prompt));
+        c.add(48, eap_request(td));
+      } else {
+        random_.fill(ByteView(md5_challenge_));
+        Bytes td{4, 16};
+        td.insert(td.end(), md5_challenge_, md5_challenge_ + 16);
+        td.push_back('s');
+        c.add(48, eap_request(td));
+        md5_id_ = eap_id_;
+      }
+      respond(*sa_, 35, mid, c);
+      return;
+    }
+    if (gtc && type == 6) {
+      const std::string answer(eap.begin() + 5, eap.end());
+      ++gtc_rounds;
+      if (gtc_rounds == 1 && answer == cfg_.password && !cfg_.gtc_second_prompt.empty()) {
+        Bytes td{6};
+        td.insert(td.end(), cfg_.gtc_second_prompt.begin(), cfg_.gtc_second_prompt.end());
+        c.add(48, eap_request(td));
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+      return finish(gtc_rounds == 1 ? answer == cfg_.password : answer == cfg_.gtc_second_answer);
+    }
+    if (!gtc && type == 4 && eap.size() >= 6 + 16 && eap[5] == 16) {
+      ++md5_rounds;
+      Bytes data{md5_id_};
+      data.insert(data.end(), cfg_.password.begin(), cfg_.password.end());
+      data.insert(data.end(), md5_challenge_, md5_challenge_ + 16);
+      uint8_t digest[16];
+      crypto::hash(crypto::HashKind::Md5, view(data), digest);
+      return finish(std::memcmp(digest, eap.data() + 6, 16) == 0);
+    }
+    finish(false);
+  }
+
+  // ---- PEAP and EAP-TTLS: inside the tunnel
+  void tunnel_send(uint32_t mid, const Bytes& inner) {
+    if (tls12_) assert(tls12_->send_application(view(inner)));
+    else tls13_->send(inner.data(), inner.size());
+    append(eap_tls_out_, eap_tls_take());
+    eap_tls_fragment(mid);
+  }
+  Bytes tls_export(const char* label13, const std::string& label12, uint8_t type, size_t n, bool context13) {
+    Bytes key(n);
+    if (tls12_) assert(tls12_->export_keying_material(label12, nullptr, 0, false, key.data(), n));
+    else key = tls13_->export_keying_material(label13, context13 ? Bytes{type} : Bytes{}, n);
+    return key;
+  }
+  void tunnel_success(uint32_t mid, const Bytes& msk) {
+    msk_ = msk;
+    eap_done_ = true;
+    tunnel_state_ = 4;
+    Chain c;
+    c.add(48, Bytes{3, eap_id_, 0, 4});
+    respond(*sa_, 35, mid, c);
+  }
+  void tunnel_step(uint32_t mid) {
+    const bool established = tls12_ ? tls12_->established() : tls13_->state == vpntest::TlsServer::State::Open;
+    if (!established) return eap_tls_fail(mid);
+    Bytes app;
+    if (tls12_) app = tls12_->take_application();
+    else app.swap(tls13_->app_in);
+    if (cfg_.auth == Ikev2ServerConfig::Auth::EapPeap) return peap_step(mid, app);
+    return ttls_step(mid, app);
+  }
+
+  // [MS-PEAP] PRF+ and keys, written out here from the specification on their own (not with the client's helpers).
+  static Bytes peap_prf(const Bytes& key, const Bytes& seed, size_t n) {
+    Bytes out, t;
+    for (uint8_t i = 1; out.size() < n; ++i) {
+      t = hmac(crypto::HashKind::Sha1, key, cat({t, seed, Bytes{i, 0, 0}}));
+      out.insert(out.end(), t.begin(), t.end());
+    }
+    out.resize(n);
+    return out;
+  }
+  void peap_cmk(Bytes* ipmk, Bytes* cmk) {
+    const Bytes tk = tls_export("EXPORTER_EAP_TLS_Key_Material", "client EAP encryption", 25, 128, true);
+    Bytes isk(32, 0);
+    if (!cfg_.peap_gtc) {
+      uint8_t msk[64];
+      mschap_->msk(msk);
+      std::memcpy(isk.data(), msk, 32);   // MS-MPPE-Send-Key | MS-MPPE-Recv-Key as the client sees them
+    }
+    const char* label = "Inner Methods Compound Keys";
+    const Bytes keys = peap_prf(Bytes(tk.begin(), tk.begin() + 40), cat({Bytes(label, label + std::strlen(label)), isk}), 60);
+    *ipmk = Bytes(keys.begin(), keys.begin() + 40);
+    *cmk = Bytes(keys.begin() + 40, keys.end());
+  }
+  static Bytes binding_tlv(uint8_t subtype, const uint8_t* nonce, const Bytes& cmk) {
+    Bytes b{0x00, 0x0C, 0x00, 0x38, 0, 0, 0, subtype};
+    b.insert(b.end(), nonce, nonce + 32);
+    Bytes mac_input = b;
+    mac_input.resize(60, 0);
+    mac_input.push_back(25);
+    const Bytes mac = hmac(crypto::HashKind::Sha1, cmk, mac_input);
+    b.insert(b.end(), mac.begin(), mac.end());
+    return b;
+  }
+  void peap_result(uint32_t mid, bool success) {
+    Bytes tlvs{0x80, 0x03, 0x00, 0x02, 0x00, static_cast<uint8_t>(success ? 1 : 2)};
+    if (success && cfg_.peap_cryptobinding) {
+      random_.fill(ByteView(binding_nonce_));
+      Bytes ipmk, cmk;
+      peap_cmk(&ipmk, &cmk);
+      Bytes b = binding_tlv(0, binding_nonce_, cmk);
+      if (cfg_.peap_bad_binding) b.back() ^= 1;
+      tlvs.insert(tlvs.end(), b.begin(), b.end());
+    }
+    if (success && cfg_.peap_soh) tlvs.insert(tlvs.end(), {0x80, 0x07, 0x00, 0x04, 0x00, 0x00, 0x01, 0x37});
+    Bytes e{1, ++eap_id_, 0, 0, 33};
+    e.insert(e.end(), tlvs.begin(), tlvs.end());
+    e[2] = static_cast<uint8_t>(e.size() >> 8);
+    e[3] = static_cast<uint8_t>(e.size());
+    tunnel_state_ = success ? 3 : 5;
+    tunnel_send(mid, e);
+  }
+  void peap_step(uint32_t mid, const Bytes& app) {
+    if (tunnel_state_ == 0) {
+      if (!app.empty()) return eap_tls_fail(mid);
+      tunnel_state_ = 1;
+      return tunnel_send(mid, Bytes{1});   // the inner Identity request, its header left out
+    }
+    if (app.empty()) {
+      // (The client acknowledged a fragment or a ticket: nothing new.)
+      return eap_tls_fail(mid);
+    }
+    if (tunnel_state_ == 1) {
+      if (app[0] != 1) return eap_tls_fail(mid);
+      inner_identity.assign(app.begin() + 1, app.end());
+      tunnel_state_ = 2;
+      if (cfg_.peap_gtc) {
+        const char* prompt = "Password: ";
+        Bytes td{6};
+        td.insert(td.end(), prompt, prompt + std::strlen(prompt));
+        return tunnel_send(mid, td);
+      }
+      mschap_ = std::make_unique<MsChapServer>(random_, cfg_.user, cfg_.password);
+      mschap_->expired = cfg_.password_expired;
+      return tunnel_send(mid, mschap_->challenge());
+    }
+    if (tunnel_state_ == 2) {
+      if (cfg_.peap_gtc) {
+        if (app[0] != 6) return eap_tls_fail(mid);
+        ++gtc_rounds;
+        const std::string answer(app.begin() + 1, app.end());
+        if (answer != cfg_.password) ++auth_failures;
+        return peap_result(mid, answer == cfg_.password);
+      }
+      const int before = mschap_->failures;
+      const Bytes next = mschap_->answer(app);
+      auth_failures += mschap_->failures - before;
+      changed_password = mschap_->changed_to;
+      if (!next.empty()) return tunnel_send(mid, next);
+      return peap_result(mid, mschap_->ok);
+    }
+    if (tunnel_state_ == 3) {
+      // The client's EAP-TLV response, with its header: Result, and the cryptobinding response.
+      if (app.size() < 5 + 6 || app[0] != 2 || app[4] != 33 || ((app[2] << 8) | app[3]) != app.size()) return eap_tls_fail(mid);
+      bool result = false, binding = false;
+      for (size_t at = 5; at + 4 <= app.size();) {
+        const uint16_t type = ((app[at] << 8) | app[at + 1]) & 0x3FFF;
+        const size_t length = (app[at + 2] << 8) | app[at + 3];
+        if (at + 4 + length > app.size()) return eap_tls_fail(mid);
+        if (type == 3 && length == 2) result = app[at + 5] == 1;
+        if (type == 12 && length == 56 && cfg_.peap_cryptobinding) {
+          Bytes ipmk, cmk;
+          peap_cmk(&ipmk, &cmk);
+          const Bytes want = binding_tlv(1, binding_nonce_, cmk);
+          binding = std::equal(want.begin(), want.end(), app.begin() + at);
+        }
+        at += 4 + length;
+      }
+      binding_checked = binding;
+      if (!result || (cfg_.peap_cryptobinding && !binding)) return eap_tls_fail(mid);
+      if (cfg_.peap_cryptobinding) {
+        Bytes ipmk, cmk;
+        peap_cmk(&ipmk, &cmk);
+        const char* label = "Session Key Generating Function";
+        const Bytes csk = peap_prf(ipmk, Bytes(label, label + std::strlen(label) + 1), 128);
+        return tunnel_success(mid, Bytes(csk.begin(), csk.begin() + 64));
+      }
+      const Bytes key = tls_export("EXPORTER_EAP_TLS_Key_Material", "client EAP encryption", 25, 128, true);
+      return tunnel_success(mid, Bytes(key.begin(), key.begin() + 64));
+    }
+    eap_tls_fail(mid);
+  }
+
+  static void put_avp(Bytes& out, uint32_t code, uint32_t vendor, const Bytes& data) {
+    w32(out, code);
+    const uint32_t length = static_cast<uint32_t>((vendor ? 12 : 8) + data.size());
+    out.push_back(vendor ? 0xC0 : 0x40);
+    out.push_back(static_cast<uint8_t>(length >> 16));
+    w16(out, length);
+    if (vendor) w32(out, vendor);
+    out.insert(out.end(), data.begin(), data.end());
+    while (out.size() % 4) out.push_back(0);
+  }
+  void ttls_step(uint32_t mid, const Bytes& app) {
+    if (tunnel_state_ == 3) {
+      // The client's empty answer to MS-CHAP2-Success.
+      if (!app.empty()) return eap_tls_fail(mid);
+      const Bytes key = tls_export("EXPORTER_EAP_TLS_Key_Material", "ttls keying material", 21, tls12_ ? 64 : 128, true);
+      return tunnel_success(mid, Bytes(key.begin(), key.begin() + 64));
+    }
+    if (app.empty()) {
+      // (TLS 1.2: the handshake is done and the client has not spoken yet; ask it to.)
+      Chain c;
+      c.add(48, Bytes{1, ++eap_id_, 0, 6, 21, 0});
+      respond(*sa_, 35, mid, c);
+      return;
+    }
+    // The AVPs (code, flags, length, [vendor], data, padding).
+    Bytes challenge_avp, response_avp;
+    for (size_t at = 0; at + 8 <= app.size();) {
+      const uint32_t code = r32(app.data() + at);
+      const uint8_t flags = app[at + 4];
+      const size_t length = (app[at + 5] << 16) | (app[at + 6] << 8) | app[at + 7];
+      const size_t header = (flags & 0x80) ? 12 : 8;
+      if (length < header || at + length > app.size()) return eap_tls_fail(mid);
+      const uint32_t vendor = (flags & 0x80) ? r32(app.data() + at + 8) : 0;
+      const Bytes data(app.begin() + at + header, app.begin() + at + length);
+      if (vendor == 0 && code == 1) ttls_user.assign(data.begin(), data.end());
+      if (vendor == 0 && code == 2) {
+        ttls_password.assign(data.begin(), data.end());
+        if (data.size() % 16) return eap_tls_fail(mid);
+        while (!ttls_password.empty() && ttls_password.back() == 0) ttls_password.pop_back();
+      }
+      if (vendor == 311 && code == 11) challenge_avp = data;
+      if (vendor == 311 && code == 25) response_avp = data;
+      at += (length + 3) & ~size_t(3);
+    }
+    if (cfg_.ttls_pap) {
+      const bool ok = ttls_user == cfg_.user && ttls_password == cfg_.password;
+      if (!ok) return eap_tls_fail(mid);
+      const Bytes key = tls_export("EXPORTER_EAP_TLS_Key_Material", "ttls keying material", 21, tls12_ ? 64 : 128, true);
+      return tunnel_success(mid, Bytes(key.begin(), key.begin() + 64));
+    }
+    const Bytes challenge = tls_export("ttls challenge", "ttls challenge", 0, 17, false);
+    if (challenge_avp.size() != 16 || response_avp.size() != 50 || !std::equal(challenge_avp.begin(), challenge_avp.end(), challenge.begin()) ||
+        response_avp[0] != challenge[16])
+      return eap_tls_fail(mid);
+    mschap_ = std::make_unique<MsChapServer>(random_, cfg_.user, cfg_.password);
+    std::memcpy(mschap_->ac, challenge.data(), 16);
+    std::memcpy(mschap_->pc, response_avp.data() + 2, 16);
+    std::memcpy(mschap_->nt, response_avp.data() + 26, 24);
+    Bytes reply;
+    if (ttls_user != cfg_.user || !mschap_->check(cfg_.password)) {
+      ++auth_failures;
+      const char* text = "E=691 R=0 C=00000000000000000000000000000000 V=3 M=Authentication failure";
+      Bytes d{challenge[16]};
+      d.insert(d.end(), text, text + std::strlen(text));
+      put_avp(reply, 2, 311, d);
+      tunnel_state_ = 5;
+    } else {
+      char response[network::vpn::mschapv2::kAuthenticatorResponseChars];
+      assert(network::vpn::mschapv2::generate_authenticator_response(StringView(cfg_.password.c_str()), mschap_->nt, mschap_->pc, mschap_->ac,
+                                                                      StringView(cfg_.user.c_str()), response));
+      Bytes d{challenge[16]};
+      d.insert(d.end(), response, response + sizeof response);
+      put_avp(reply, 26, 311, d);
+      tunnel_state_ = 3;
+    }
+    tunnel_send(mid, reply);
   }
 
   // ---- CREATE_CHILD_SA and INFORMATIONAL from the client
