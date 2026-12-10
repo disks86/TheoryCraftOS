@@ -70,8 +70,17 @@ void read_refused(uint32_t top, const Lent& lent);
 // desktop has to resample it).
 void materialize_locked(uint32_t top);
 // The top-level windows whose picture has a new frame since the last call (at most tops.size(); the others are reported by the next call). Pictures of
-// windows that are gone, hidden or no longer plain are dropped here.
-uint32_t take_changed_locked(ArrayView<uint32_t> tops);
+// windows that are gone, hidden or no longer plain leave: at most gone.size() of them are named in `gone` (`*gone_count` of them; the others by the next
+// call), and the caller reads each with read_gone once it has let go of the system lock.
+struct Gone {
+  uint32_t top = 0;      // the top-level window it lay over
+  Lent lent;             // its image (no place: it is not drawn)
+};
+uint32_t take_changed_locked(ArrayView<uint32_t> tops, ArrayView<Gone> gone, uint32_t* gone_count);
+// What a picture that left showed last goes into its window's surface, if the window still has one, and the picture is dropped. Called WITHOUT the system
+// lock, like read_refused: the pixels are read from the device first. Nothing happens when the window was presented into again meanwhile. The caller tells
+// the desktop that the surface of `gone.top` changed.
+void read_gone(const Gone& gone);
 // The frame an OpenGL program swapped into `window` is `picture`, on the graphics device: the window's picture from now on (until its next frame, or until
 // GDI needs the surface). False when the window cannot show one - it is not a plain window of the desktop, or the table is full -: the program's frame then
 // comes as pixels.

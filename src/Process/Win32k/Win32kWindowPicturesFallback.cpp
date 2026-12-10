@@ -39,10 +39,12 @@ TCOS_WEAK Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int
 }
 TCOS_WEAK void read_refused(uint32_t top, const Lent& lent) { (void)top, (void)lent; }
 TCOS_WEAK void materialize_locked(uint32_t top) { (void)top; }
-TCOS_WEAK uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
-  (void)tops;
+TCOS_WEAK uint32_t take_changed_locked(ArrayView<uint32_t> tops, ArrayView<Gone> gone, uint32_t* gone_count) {
+  (void)tops, (void)gone;
+  *gone_count = 0;
   return 0;
 }
+TCOS_WEAK void read_gone(const Gone& gone) { (void)gone; }
 TCOS_WEAK void process_exited_locked(uint64_t pid) { (void)pid; }
 TCOS_WEAK Counts counts() { return Counts(); }
 

@@ -296,16 +296,26 @@ void DesktopBridge::take_changes(List<uint32_t>* changed, List<Repaint>* repaint
   changed->clear();
   repainted->clear();
   bool overflow = false;
+  // (all of a window whose picture has a new frame, or left, is to be drawn again)
+  const auto whole_changed_locked = [this](uint32_t top) {
+    uint32_t w = 0, h = 0;
+    const uint32_t id = user::top_level_surface_locked(top);
+    if (id && gdi::window_surface_size(id, &w, &h)) surface_changed(top, gdi::Rect{0, 0, int32_t(w), int32_t(h)});
+  };
+  pictures::Gone gone[4];
+  uint32_t gone_count = 0;
   {
     user_misc::SystemLock lock;
-    // (the windows whose picture has a new frame: all of each is to be drawn again)
     uint32_t pictured[16];
-    const uint32_t pictured_count = pictures::take_changed_locked(ArrayView<uint32_t>(pictured, 16));
-    for (uint32_t i = 0; i < pictured_count; ++i) {
-      uint32_t w = 0, h = 0;
-      const uint32_t id = user::top_level_surface_locked(pictured[i]);
-      if (id && gdi::window_surface_size(id, &w, &h)) surface_changed(pictured[i], gdi::Rect{0, 0, int32_t(w), int32_t(h)});
-    }
+    const uint32_t pictured_count = pictures::take_changed_locked(ArrayView<uint32_t>(pictured, 16), ArrayView<pictures::Gone>(gone, 4), &gone_count);
+    for (uint32_t top : ArrayView<uint32_t>(pictured, pictured_count)) whole_changed_locked(top);
+  }
+  // (pictures of windows that went, hid or are drawn another way now: read from the graphics device into the surfaces, which waits for the device - so
+  // without the lock, that every Windows program's waits go through)
+  for (const pictures::Gone& g : ArrayView<pictures::Gone>(gone, gone_count)) pictures::read_gone(g);
+  {
+    user_misc::SystemLock lock;
+    for (const pictures::Gone& g : ArrayView<pictures::Gone>(gone, gone_count)) whole_changed_locked(g.top);
     for (uint32_t i = 0; i < pending_count_; ++i) {
       const Pending& p = pending_[i];
       if (p.changed) changed->push_back(p.window);
