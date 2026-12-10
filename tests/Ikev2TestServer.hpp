@@ -38,11 +38,116 @@
 
 namespace ipsectest {
 
+// The server side of MS-CHAPv2 in EAP (type 26), outside or inside PEAP: challenge() gives the Challenge's type data; answer() takes the
+// client's type data and gives the next request's, or nothing once the method is over (ok: the client acknowledged the Success).
+struct MsChapServer {
+  vpntest::TestRandom& random;
+  std::string user, password;
+  bool expired = false;        // answer the first Response with E=648 R=1 (the client must send Change-Password)
+  bool retry_refused = false;  // E=691 with R=1 for a wrong password (else R=0)
+  std::string changed_to;      // the new password a Change-Password carried
+  uint8_t ac[16]{}, pc[16]{}, nt[24]{};
+  uint8_t id = 1;
+  bool ok = false, over = false, success_sent = false;
+  int failures = 0, changes = 0;
+
+  explicit MsChapServer(vpntest::TestRandom& r, std::string u, std::string pw) : random(r), user(std::move(u)), password(std::move(pw)) {}
+
+  static Bytes packet(uint8_t opcode, uint8_t ms_id, const Bytes& data) {
+    Bytes e{26, opcode, ms_id, 0, 0};
+    e.insert(e.end(), data.begin(), data.end());
+    e[3] = static_cast<uint8_t>((e.size() - 1) >> 8);
+    e[4] = static_cast<uint8_t>(e.size() - 1);
+    return e;
+  }
+  Bytes challenge() {
+    random.fill(ByteView(ac));
+    Bytes d{16};
+    d.insert(d.end(), ac, ac + 16);
+    const char* name = "srv";
+    d.insert(d.end(), name, name + 3);
+    return packet(1, id, d);
+  }
+  Bytes failure(uint32_t error, bool retry, const char* text) {
+    static const char kHex[] = "0123456789ABCDEF";
+    random.fill(ByteView(ac));
+    std::string m = "E=" + std::to_string(error) + (retry ? " R=1 C=" : " R=0 C=");
+    for (uint8_t b : ac) m += kHex[b >> 4], m += kHex[b & 15];
+    m += " V=3 M=";
+    m += text;
+    return packet(4, ++id, Bytes(m.begin(), m.end()));
+  }
+  Bytes success() {
+    char response[network::vpn::mschapv2::kAuthenticatorResponseChars];
+    assert(network::vpn::mschapv2::generate_authenticator_response(StringView(password.c_str()), nt, pc, ac, StringView(user.c_str()), response));
+    Bytes d(response, response + sizeof response);
+    const char* message = " M=Welcome";
+    d.insert(d.end(), message, message + std::strlen(message));
+    success_sent = true;
+    return packet(3, ++id, d);
+  }
+  bool check(const std::string& pw) {
+    uint8_t expected[24];
+    return network::vpn::mschapv2::generate_nt_response(ac, pc, StringView(user.c_str()), StringView(pw.c_str()), expected) && std::memcmp(expected, nt, 24) == 0;
+  }
+  Bytes answer(const Bytes& td) {
+    if (td.size() < 2 || td[0] != 26) return refuse();
+    const uint8_t op = td[1];
+    if (op == 2) {   // Response: id, length, value size (49), peer challenge, reserved, NT response, flags, name
+      if (td.size() < 5 + 49 + 1) return refuse();
+      std::memcpy(pc, td.data() + 6, 16);
+      std::memcpy(nt, td.data() + 6 + 24, 24);
+      const std::string name(td.begin() + 5 + 50, td.end());
+      if (name != user || !check(password)) {
+        ++failures;
+        return failure(691, retry_refused, "Authentication failure");
+      }
+      if (expired && changed_to.empty()) return failure(648, true, "Password expired");
+      return success();
+    }
+    if (op == 7) {   // Change-Password: block 516 | encrypted hash 16 | peer challenge 16 | reserved 8 | NT response 24 | flags 2
+      if (td.size() != 5 + network::vpn::mschapv2::kChangePasswordBytes || td[2] != id + 1) return refuse();
+      uint8_t old_hash[16], block[516], plain[512], new_hash[16], enc[16], check_hash[16];
+      assert(network::vpn::mschapv2::nt_password_hash(StringView(password.c_str()), old_hash));
+      std::memcpy(block, td.data() + 5, 516);
+      uint32_t length = 0;
+      if (!network::vpn::mschapv2::decrypt_password_block(block, old_hash, plain, &length)) return refuse();
+      std::string fresh;
+      for (uint32_t i = 0; i < length; i += 2) fresh += static_cast<char>(plain[i]);
+      assert(network::vpn::mschapv2::nt_password_hash(StringView(fresh.c_str()), new_hash));
+      std::memcpy(enc, td.data() + 5 + 516, 16);
+      network::vpn::mschapv2::hash_encrypted_with_hash(old_hash, new_hash, check_hash);
+      std::memcpy(pc, td.data() + 5 + 532, 16);
+      std::memcpy(nt, td.data() + 5 + 532 + 24, 24);
+      if (std::memcmp(enc, check_hash, 16) != 0 || !check(fresh)) {
+        ++failures;
+        return failure(709, false, "Change failed");
+      }
+      ++changes;
+      changed_to = fresh;
+      password = fresh;
+      return success();
+    }
+    if (op == 3 && success_sent) {
+      ok = over = true;
+      return {};
+    }
+    return refuse();
+  }
+  Bytes refuse() {
+    over = true;
+    return {};
+  }
+  void msk(uint8_t (&out)[64]) const { assert(network::vpn::mschapv2::eap_msk(StringView(password.c_str()), nt, out)); }
+};
+
+
 struct Ikev2ServerConfig {
   enum class Auth { Psk, Eap, Cert, EapTls };
   Auth auth = Auth::Psk;
   std::string psk = "correct horse battery staple";
   std::string user = "alice", password = "Pa55word!";
+  bool password_expired = false;       // EAP-MSCHAPv2: the first Response gets E=648 R=1 (the client changes the password)
   uint16_t ike_enc = 20, ike_key_bits = 256;   // 20 AES-GCM-16 or 12 AES-CBC (then HMAC-SHA-256-128)
   uint16_t group = 19;
   uint16_t esp_enc = 20, esp_key_bits = 256;   // 20, 28 (ChaCha20-Poly1305) or 12 (then HMAC-SHA-256-128)
@@ -103,7 +208,7 @@ class Ikev2Server {
   IpAddress client_address() const { return client_; }
   Ikev2ServerConfig& config() { return cfg_; }
   Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
-  std::string client_identity, eap_identity;
+  std::string client_identity, eap_identity, changed_password;
   Bytes last_esp_out;
 
   Ikev2Server(vpntest::VpnBed& bed, Ikev2ServerConfig config, bool v6 = false) : bed_(bed), cfg_(config), random_(77), v6_(v6) {
@@ -296,6 +401,7 @@ class Ikev2Server {
   Bytes eap_tls_in_, eap_tls_out_;
   size_t eap_tls_out_at_ = 0;
   bool eap_tls_started_ = false, indication_sent_ = false;
+  std::unique_ptr<MsChapServer> mschap_;
   // MOBIKE
   bool mobike_agreed_ = false;
   IpAddress last_from_;
@@ -1143,6 +1249,13 @@ class Ikev2Server {
     }
     up = true;
   }
+  Bytes eap_request(const Bytes& type_data) {
+    Bytes e{1, ++eap_id_, 0, 0};
+    e.insert(e.end(), type_data.begin(), type_data.end());
+    e[2] = static_cast<uint8_t>(e.size() >> 8);
+    e[3] = static_cast<uint8_t>(e.size());
+    return e;
+  }
   void handle_eap(uint32_t mid, const Bytes& eap) {
     ++eap_rounds;
     Chain c;
@@ -1169,52 +1282,25 @@ class Ikev2Server {
         respond(*sa_, 35, mid, c);
         return;
       }
-      random_.fill(ByteView(auth_challenge_));
-      const char* name = "srv";
-      Bytes e{1, ++eap_id_, 0, 0, 26, 1, 2, 0, 0, 16};
-      e.insert(e.end(), auth_challenge_, auth_challenge_ + 16);
-      e.insert(e.end(), name, name + 3);
-      e[3] = static_cast<uint8_t>(e.size());
-      e[8] = static_cast<uint8_t>(e.size() - 5);
-      c.add(48, e);
-    } else if (type == 26 && eap.size() >= 6 && eap[5] == 2) {
-      // Response: opcode, id, length, value size (49), peer challenge, reserved, NT response, flags, name.
-      if (eap.size() < 5 + 4 + 1 + 49) return;
-      std::memcpy(peer_challenge_, eap.data() + 10, 16);
-      std::memcpy(nt_response_, eap.data() + 10 + 24, 24);
-      const std::string name(eap.begin() + 10 + 49, eap.end());
-      uint8_t expected[24];
-      const bool ok = name == cfg_.user && network::vpn::mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, StringView(cfg_.user.c_str()),
-                                                                                        StringView(cfg_.password.c_str()), expected) &&
-                      std::memcmp(expected, nt_response_, 24) == 0;
-      if (!ok) {
-        ++auth_failures;
-        const char* text = "E=691 R=0 C=00000000000000000000000000000000 V=3 M=Authentication failure";
-        Bytes e{1, ++eap_id_, 0, 0, 26, 4, 2, 0, 0};
-        e.insert(e.end(), text, text + std::strlen(text));
-        e[3] = static_cast<uint8_t>(e.size());
-        e[8] = static_cast<uint8_t>(e.size() - 5);
-        c.add(48, e);
+      mschap_ = std::make_unique<MsChapServer>(random_, cfg_.user, cfg_.password);
+      mschap_->expired = cfg_.password_expired;
+      c.add(48, eap_request(mschap_->challenge()));
+    } else if (type == 26 && mschap_) {
+      const int before = mschap_->failures;
+      const Bytes next = mschap_->answer(Bytes(eap.begin() + 4, eap.end()));
+      auth_failures += mschap_->failures - before;
+      changed_password = mschap_->changed_to;
+      if (!next.empty()) {
+        c.add(48, eap_request(next));
+      } else if (mschap_->ok) {
+        uint8_t msk[64];
+        mschap_->msk(msk);
+        msk_.assign(msk, msk + 64);
+        eap_done_ = true;
+        c.add(48, Bytes{3, eap_id_, 0, 4});
       } else {
-        char response[network::vpn::mschapv2::kAuthenticatorResponseChars];
-        assert(network::vpn::mschapv2::generate_authenticator_response(StringView(cfg_.password.c_str()), nt_response_, peer_challenge_, auth_challenge_,
-                                                                        StringView(cfg_.user.c_str()), response));
-        Bytes e{1, ++eap_id_, 0, 0, 26, 3, 2, 0, 0};
-        e.insert(e.end(), response, response + sizeof response);
-        const char* message = " M=Welcome";
-        e.insert(e.end(), message, message + std::strlen(message));
-        e[3] = static_cast<uint8_t>(e.size());
-        e[8] = static_cast<uint8_t>(e.size() - 5);
-        c.add(48, e);
+        c.add(48, Bytes{4, eap_id_, 0, 4});
       }
-    } else if (type == 26 && eap.size() >= 6 && eap[5] == 3) {
-      uint8_t msk[64];
-      assert(network::vpn::mschapv2::eap_msk(StringView(cfg_.password.c_str()), nt_response_, msk));
-      msk_.assign(msk, msk + 64);
-      eap_done_ = true;
-      c.add(48, Bytes{3, eap_id_, 0, 4});
-    } else if (type == 26 && eap.size() >= 6 && eap[5] == 4) {
-      c.add(48, Bytes{4, eap_id_, 0, 4});
     } else {
       return;
     }

@@ -276,7 +276,9 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool send_auth();
   void handle_auth_response(const Payloads& p);
   bool handle_eap(ConstByteView eap);
-  bool handle_eap_mschapv2(ByteReader& in, ConstByteView eap, uint8_t identifier);
+  bool handle_eap_mschapv2(ConstByteView ms, uint8_t identifier);
+  bool mschap_step(ConstByteView ms, ByteBuffer* out);
+  bool ask_new_password(String* out);
   bool handle_eap_tls(ConstByteView data, uint8_t identifier);
   bool eap_tls_pump(uint8_t identifier);
   bool eap_tls_send_fragment(uint8_t identifier);
@@ -389,7 +391,7 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool server_authenticated_ = false;
   // EAP-MSCHAPv2
   uint8_t auth_challenge_[16] = {}, peer_challenge_[16] = {}, nt_response_[24] = {}, msk_[64] = {};
-  bool mschap_answered_ = false, have_msk_ = false, eap_started_ = false;
+  bool mschap_answered_ = false, mschap_done_ = false, have_msk_ = false, eap_started_ = false, password_changed_ = false, password_saved_ = false;
   ByteBuffer cookie_, message1_, message2_;
   bool reauthenticating_ = false;
   // EAP-TLS (the client certificate is identity_, below)
@@ -704,7 +706,7 @@ void Ikev2Tunnel::begin_handshake() {
   }
   ke_retries_ = cookie_retries_ = 0;
   cookie_.clear();
-  server_authenticated_ = mschap_answered_ = have_msk_ = eap_started_ = false;
+  server_authenticated_ = mschap_answered_ = mschap_done_ = have_msk_ = eap_started_ = false;
   eap_tls_ = UniquePointer<EapTlsState>();
   mobike_ = want_update_ = false;
   peer_address_count_ = probe_index_ = 0;
@@ -1305,7 +1307,7 @@ bool Ikev2Tunnel::handle_eap(ConstByteView eap) {
   }
   if (type == wanted) {
     eap_started_ = true;
-    return wanted == kEapTypeTls ? handle_eap_tls(in.rest(), identifier) : handle_eap_mschapv2(in, eap, identifier);
+    return wanted == kEapTypeTls ? handle_eap_tls(in.rest(), identifier) : handle_eap_mschapv2(in.rest(), identifier);
   }
   // Another method: ask for ours (Legacy Nak, RFC 3748 5.3.1).
   Line l;
@@ -1315,78 +1317,144 @@ bool Ikev2Tunnel::handle_eap(ConstByteView eap) {
   return send_eap_response(identifier, kEapTypeNak, ConstByteView(&wanted, 1));
 }
 
-bool Ikev2Tunnel::handle_eap_mschapv2(ByteReader& in, ConstByteView eap, uint8_t identifier) {
-  body_.clear();
-  auto header = [&](uint16_t total) {
-    uint8_t h[4] = {kEapResponse, identifier, 0, 0};
-    put16(h + 2, total);
-    return body_.append(ConstByteView(h));
-  };
-  bool ok = true;
+bool Ikev2Tunnel::handle_eap_mschapv2(ConstByteView ms, uint8_t identifier) {
+  ByteBuffer answer(alloc_);
+  if (!mschap_step(ms, &answer)) return false;
+  const bool sent = send_eap_response(identifier, answer.view()[0], answer.view().subview(1));
+  wipe_bytes(answer.writable_view());
+  return sent;
+}
+
+namespace {
+void wipe_string(String& s) {
+  for (uint64_t i = 0; i < s.size(); ++i) s.set(i, 0);
+}
+}  // namespace
+
+// The server says the password has expired: the user types a new one twice (asked again if the two differ, three times at most).
+bool Ikev2Tunnel::ask_new_password(String* out) {
+  if (!env_.secrets) [[unlikely]] return false;
+  for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+    String first(alloc_), second(alloc_);
+    Line prompt;
+    prompt << "The password for " << user_.view() << (attempt ? " has expired, and the two passwords typed differed. New password:" : " has expired. New password:");
+    const bool given = env_.secrets->ask("New VPN password", prompt.view(), true, &first) && !first.empty() &&
+                       env_.secrets->ask("Confirm the new VPN password", "Type the new password again:", true, &second);
+    const bool same = given && first.view().equals(second.view());
+    const bool kept = same && out->assign(first.view());
+    wipe_string(first);
+    wipe_string(second);
+    if (same) return kept;
+    if (!given) return false;
+    log("IKEv2: the two new passwords differ; asking again");
+  }
+  return false;
+}
+
+// One MS-CHAPv2 message (draft-kamath-pppext-eap-mschapv2 2, RFC 2759): `ms` is what follows the EAP type (op code, MS-CHAPv2 id,
+// length, data); *out gets the answer's type data, the type (26) first. EAP-MSCHAPv2 and the MS-CHAPv2 inside PEAP both come here. An
+// expired password (Failure with E=648 R=1) is answered with Change-Password (op code 7) and a new password the user types twice, which
+// the server's Success then proves and the vault keeps. False if the sign-in failed (fail() called).
+bool Ikev2Tunnel::mschap_step(ConstByteView ms, ByteBuffer* out) {
+  ByteReader in(ms);
   const uint8_t opcode = in.u8(), ms_id = in.u8();
   const uint16_t ms_length = in.be16();
-  if (!in.ok() || ms_length != eap.size() - 5) {
+  if (!in.ok() || ms_length != ms.size()) [[unlikely]] {
     fail(TunnelError::Protocol, "a malformed MS-CHAPv2 message");
     return false;
   }
+  out->clear();
+  bool ok = true;
   if (opcode == 1) {   // Challenge
     const uint8_t value_size = in.u8();
-    if (value_size != 16 || !in.read_into(ByteView(auth_challenge_))) {
+    if (value_size != 16 || !in.read_into(ByteView(auth_challenge_))) [[unlikely]] {
       fail(TunnelError::Protocol, "a malformed MS-CHAPv2 challenge");
       return false;
     }
     if (!env_.random->fill(ByteView(peer_challenge_)) ||
-        !mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, user_.view(), StringView(password_.view()), nt_response_)) {
+        !mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, user_.view(), StringView(password_.view()), nt_response_)) [[unlikely]] {
       fail(TunnelError::Internal, "the MS-CHAPv2 response could not be made");
       return false;
     }
     const ConstByteView name = user_.view().bytes();
-    if (name.size() > 900) {
+    if (name.size() > 900) [[unlikely]] {
       fail(TunnelError::Configuration, "the user name is too long");
       return false;
     }
-    const uint16_t ms = static_cast<uint16_t>(4 + 1 + 49 + name.size());
+    const uint16_t length = static_cast<uint16_t>(4 + 1 + 49 + name.size());
     uint8_t head[5] = {kEapTypeMsChapV2, 2, ms_id, 0, 0};
-    put16(head + 3, ms);
+    put16(head + 3, length);
     const uint8_t value_size_out = 49, reserved[8] = {}, flags = 0;
-    ok = header(static_cast<uint16_t>(4 + 1 + ms)) && body_.append(ConstByteView(head)) && body_.put8(value_size_out) && body_.append(ConstByteView(peer_challenge_)) &&
-         body_.append(ConstByteView(reserved)) && body_.append(ConstByteView(nt_response_)) && body_.put8(flags) && body_.append(name);
+    ok = out->append(ConstByteView(head)) && out->put8(value_size_out) && out->append(ConstByteView(peer_challenge_)) && out->append(ConstByteView(reserved)) &&
+         out->append(ConstByteView(nt_response_)) && out->put8(flags) && out->append(name);
     mschap_answered_ = true;
   } else if (opcode == 3) {   // Success: the server proves it knows the password
     const ConstByteView message = in.rest();
     if (!mschap_answered_ || message.size() < mschapv2::kAuthenticatorResponseChars ||
         !mschapv2::check_authenticator_response(StringView(password_.view()), nt_response_, peer_challenge_, auth_challenge_, user_.view(),
-                                                StringView(message.first(mschapv2::kAuthenticatorResponseChars)))) {
+                                                StringView(message.first(mschapv2::kAuthenticatorResponseChars)))) [[unlikely]] {
       fail(TunnelError::ServerIdentity, "the server's MS-CHAPv2 answer does not prove it knows the password");
       return false;
     }
-    ok = header(6) && body_.put8(kEapTypeMsChapV2) && body_.put8(3);
+    if (password_changed_ && !password_saved_) {
+      // The server took the new password: the vault's copy (if the profile keeps one) becomes it.
+      password_saved_ = true;
+      const bool saved = env_.secrets && env_.secrets->update_secret(secrets::kPassword, StringView(password_.view()));
+      log(saved ? "IKEv2: the new password was saved" : "IKEv2: the password was changed on the server");
+    }
+    mschap_done_ = true;
+    ok = out->put8(kEapTypeMsChapV2) && out->put8(3);
   } else if (opcode == 4) {   // Failure: "E=691 R=0 C=... V=3 M=..."
-    const StringView text(in.rest());
-    Line l;
-    l << "the server refused the user name or password";
-    if (text.starts_with("E=648")) l << " (the password has expired)";
-    else if (text.starts_with("E=647")) l << " (the account is disabled)";
-    else if (text.starts_with("E=649")) l << " (no dial-in permission)";
-    const uint64_t m = text.find("M=");
-    if (m != StringView::npos) l << ": " << text.substr(m + 2).first(text.size() - m - 2 < 120 ? text.size() - m - 2 : 120);
-    fail(TunnelError::Authentication, l.view());
-    return false;
+    const mschapv2::Failure f = mschapv2::parse_failure(StringView(in.rest()));
+    if (f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && mschap_answered_ && !password_changed_) {
+      // Change-Password (RFC 2759 7; draft-kamath 2: op code 7, its identifier the failure's plus one), for the failure's challenge.
+      String fresh(alloc_);
+      if (!ask_new_password(&fresh)) {
+        wipe_string(fresh);
+        fail(TunnelError::Cancelled, "the password has expired, and no new password was given (MS-CHAPv2 error 648)");
+        return false;
+      }
+      uint8_t fields[mschapv2::kChangePasswordBytes];
+      ByteView(auth_challenge_).copy_from(ConstByteView(f.challenge));
+      if (!mschapv2::change_password(StringView(password_.view()), fresh.view(), user_.view(), auth_challenge_, *env_.random, peer_challenge_, nt_response_,
+                                     fields)) {
+        wipe_string(fresh);
+        fail(TunnelError::Configuration, "the new password cannot be used with MS-CHAPv2 (it must be valid text of at most 256 characters)");
+        return false;
+      }
+      wipe_bytes(password_.writable_view());
+      password_.clear();
+      const bool kept = password_.append(fresh.view().bytes());
+      wipe_string(fresh);
+      uint8_t head[5] = {kEapTypeMsChapV2, 7, static_cast<uint8_t>(ms_id + 1), 0, 0};
+      put16(head + 3, 4 + mschapv2::kChangePasswordBytes);
+      ok = kept && out->append(ConstByteView(head)) && out->append(ConstByteView(fields));
+      wipe_bytes(ByteView(fields));
+      password_changed_ = true;
+      log("IKEv2: the password has expired; sending the new one (MS-CHAPv2 Change-Password)");
+    } else {
+      Line l;
+      switch (f.error) {
+        case mschapv2::kErrorPasswordExpired: l << "the password has expired (MS-CHAPv2 error 648)"; break;
+        case mschapv2::kErrorAccountDisabled: l << "the account is disabled (MS-CHAPv2 error 647)"; break;
+        case mschapv2::kErrorRestrictedLogonHours: l << "the account may not sign in at this time (MS-CHAPv2 error 646)"; break;
+        case mschapv2::kErrorNoDialinPermission: l << "the account has no permission to connect remotely (MS-CHAPv2 error 649)"; break;
+        case mschapv2::kErrorChangingPassword: l << "the server did not take the new password (MS-CHAPv2 error 709)"; break;
+        default: l << "the server refused the user name or password"; break;
+      }
+      if (!f.text.empty()) l << ": " << f.text.first(f.text.size() < 120 ? f.text.size() : 120);
+      fail(TunnelError::Authentication, l.view());
+      return false;
+    }
   } else {
     fail(TunnelError::Protocol, "an unknown MS-CHAPv2 message");
     return false;
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
   }
-  build_.clear();
-  ChainBuilder chain(build_);
-  if (!chain.add(kPayloadEap, body_.view())) {
-    fail(TunnelError::Internal, "out of memory");
-    return false;
-  }
-  return send_request(*ike_, Purpose::Auth, kExchangeAuth, chain.first(), build_.view());
+  return true;
 }
 
 // ---------------------------------------------------------------- EAP-TLS (RFC 5216, RFC 9190)

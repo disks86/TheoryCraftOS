@@ -887,6 +887,40 @@ static void test_ikev2_eap_full_tunnel() {
   CHECK(v.server->ike_deleted);
 }
 
+// EAP-MSCHAPv2 with an expired password (E=648 R=1): the user types a new one twice, it goes to the server in a Change-Password, the
+// server's Success proves it, the vault keeps it, and the keys come from it. Two passwords that differ are asked again; none given fails.
+static void test_ikev2_eap_password_change() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.password_expired = true;
+    V2 v(cfg);
+    v.bed->secrets.answers["The password for alice has expired. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["The password for alice has expired, and the two passwords typed differed. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["Type the new password again:"] = "N3w-Secret";
+    CHECK_UP(v);
+    CHECK(v.server->changed_password == "N3w-Secret");
+    CHECK(v.bed->secrets.secrets[secrets::kPassword] == "N3w-Secret");
+    CHECK(v.bed->secrets.updated.size() == 1 && v.bed->secrets.updated[0] == secrets::kPassword);
+    CHECK(v.bed->echo(3000));
+    for (const std::string& l : v.bed->logs.lines) CHECK(l.find("N3w-Secret") == std::string::npos);
+  }
+  {
+    // No new password: the sign-in is cancelled.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.password_expired = true;
+    V2 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Cancelled);
+    CHECK(v.server->changed_password.empty() && v.bed->secrets.updated.empty());
+  }
+}
+
 static void test_ikev2_psk_split() {
   Ikev2ServerConfig cfg;
   cfg.auth = Ikev2ServerConfig::Auth::Psk;
@@ -2175,6 +2209,7 @@ int main(int argc, char** argv) {
       {"test_ikev1_parsers", test_ikev1_parsers},
       {"test_identities", test_identities},
       {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
+      {"test_ikev2_eap_password_change", test_ikev2_eap_password_change},
       {"test_ikev2_psk_split", test_ikev2_psk_split},
       {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
       {"test_ikev2_rekey_under_traffic", test_ikev2_rekey_under_traffic},
