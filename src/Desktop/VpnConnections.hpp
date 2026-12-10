@@ -22,6 +22,11 @@
 // It is also where the VPN's questions are answered (IVpnPrompter): the master password of the vault, a password or key that is not
 // saved, a one-time code the server asks for, and whether to trust a server nobody vouches for. The VPN's thread asks and waits; tick(),
 // on the desktop's thread, shows the dialog, and the answer goes back. Disconnecting while a question is open answers it with Cancel.
+//
+// A single sign-on (SAML, the AnyConnect sso-v2 login) is done in a web browser window of its own: it opens at the server's login page with
+// cookies and storage of its own (nothing of the user's browsing goes along, and the sign-in's cookies are thrown away afterwards), and once
+// it reaches the server's final page the token cookie is read from it, the window closes, and the token goes back. Closing the window
+// cancels the sign-in. Without a browser (set_sign_in_browser() not called) the VPN asks for the token instead.
 #pragma once
 #include "Desktop/TransferDialogs.hpp"
 #include "Desktop/VpnProfileDialog.hpp"
@@ -33,6 +38,8 @@
 #include "Kernel/Sync.hpp"
 
 namespace desktop {
+
+class WebBrowser;
 
 class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
  public:
@@ -52,6 +59,17 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   void set_file_system(filesystem::IFileSystem* fs);
   void set_notices(gui::NoticeDialog* notices);
   void set_toasts(gui::ToastCenter* toasts) { toasts_ = toasts; }
+  // How a single sign-on's browser window is made ready (the page loader and the rest, without the user's cookies or storage) and the time
+  // of day (milliseconds since 1970) its cookies are read at. Without it a single sign-on has no browser.
+  using SignInBrowserSetup = void (*)(void* context, WebBrowser& browser);
+  using UnixClock = uint64_t (*)(void* context);
+  void set_sign_in_browser(SignInBrowserSetup setup, UnixClock clock, void* context) {
+    sign_in_setup_ = setup;
+    sign_in_clock_ = clock;
+    sign_in_context_ = context;
+  }
+  // The single sign-on's browser window (nullptr before the first one; tests).
+  WebBrowser* sign_in_browser() { return sign_in_.get(); }
 
   // Opens the window, or brings it forward.
   bool open();
@@ -99,13 +117,17 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   bool ask_secret(StringView connection, StringView name, String* value, bool* remember) override;
   bool ask(StringView connection, StringView title, StringView prompt, bool hidden, String* answer) override;
   bool confirm_identity(StringView connection, StringView key, const uint8_t (&fingerprint)[32], StringView description, bool changed) override;
+  network::vpn::WebSignInResult web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
+                                            StringView error_cookie, String* value) override;
+  network::vpn::WebSignInResult web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                                 String* page) override;
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
   bool close_requested() override;
 
  private:
-  enum class Question : uint8_t { None, Unlock, Secret, Ask, Identity };
+  enum class Question : uint8_t { None, Unlock, Secret, Ask, Identity, WebSignIn };
   // What the form dialog is open for.
   enum class FormPurpose : uint8_t { None, Question, VaultForDialog, MasterPassword };
   struct MenuSlot {
@@ -128,6 +150,9 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   void master_now();                // the form's check for a new master password
   void reset_vault_now();           // the form's extra button: forget every secret
   void reset_answered();
+  bool show_sign_in();              // the single sign-on's browser window, at the login page
+  void watch_sign_in();             // (each tick) whether it reached the final page, or was closed
+  void end_sign_in();               // closes it and forgets its cookies
 
   void refresh_list();
   void refresh_status(const network::vpn::VpnStatus& status);
@@ -193,6 +218,17 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   bool q_create_ = false, q_hidden_ = false, q_changed_ = false;
   String q_connection_, q_name_, q_title_, q_prompt_, q_key_, q_description_, answer_;
   uint8_t q_fingerprint_[32] = {};
+  // The single sign-on: where it starts and ends, the cookies that carry its token and its error, and how it went.
+  String q_login_, q_final_, q_token_cookie_, q_error_cookie_;
+  bool q_page_ = false;   // web_sign_in_page(): the answer is the final page's source, which must hold q_token_cookie_ (the marker)
+  network::vpn::WebSignInResult web_result_ = network::vpn::WebSignInResult::Cancelled;
+  network::vpn::WebSignInResult start_web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url,
+                                                  StringView token, StringView error_cookie, bool page, String* value);
+  SignInBrowserSetup sign_in_setup_ = nullptr;
+  UnixClock sign_in_clock_ = nullptr;
+  void* sign_in_context_ = nullptr;
+  UniquePointer<WebBrowser> sign_in_;   // made on the desktop's thread the first time, kept for the next sign-in
+  bool sign_in_open_ = false;           // its window is showing the waiting question's sign-in
 };
 
 }  // namespace desktop

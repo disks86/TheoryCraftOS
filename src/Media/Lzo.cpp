@@ -16,8 +16,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// LZO1X decoding. The format is a run of instructions, each a token byte (sometimes with length bytes and a two byte
-// distance) that copies literals or a match; the low two bits of the instruction's last distance byte say how many
+// LZO1X decoding and LZO1X-1 compression. The format is a run of instructions, each a token byte (sometimes with length
+// bytes and a two byte distance) that copies literals or a match; the low two bits of the instruction's last distance byte say how many
 // literals (0 to 3) follow it before the next token. Token ranges:
 //   0..15    after a match with no trailing literals: a run of 3+ literals (0 = longer run in bytes)
 //            after 1..3 trailing literals: a 2 byte match within 1 KiB (M1)
@@ -148,6 +148,10 @@ class LzoDecoder {
   uint64_t limit_;
 };
 
+uint32_t le32_at(ConstByteView data, uint64_t i) {
+  return uint32_t{data[i]} | (uint32_t{data[i + 1]} << 8) | (uint32_t{data[i + 2]} << 16) | (uint32_t{data[i + 3]} << 24);
+}
+
 }  // namespace
 
 bool lzo1x_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
@@ -157,6 +161,103 @@ bool lzo1x_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output) {
   if (decoder.run()) return true;
   out->truncate(start);
   return false;
+}
+
+// LZO1X-1 compression, as lzo1x_1_compress() does it: hash the 4 bytes at each probed position, and on a hit with the same 4 bytes
+// send the literals since the last match and then the match, extended forwards as far as it goes. A miss moves on by 1 + (literals so
+// far) / 32 bytes, so incompressible data is skipped quickly. The last 20 bytes are always literals (liblzo's decoders copy in words
+// and rely on that slack; ours does not need it, but the output stays what liblzo makes). Unlike liblzo, which restarts its dictionary
+// every 48 KiB, the whole message is one pass and a candidate further back than M4 reaches is ignored.
+bool Lzo1xCompressor::compress(ConstByteView in, ByteBuffer* out) {
+  out->clear();
+  if (in.size() > kMaxInput) [[unlikely]] return false;
+  const uint32_t n = static_cast<uint32_t>(in.size());
+  if (!out->reserve_more(uint64_t{n} + n / 16 + 64 + 3)) [[unlikely]] return false;
+  bool ok = true;
+  auto put = [&](uint32_t b) { ok = ok && out->put8(static_cast<uint8_t>(b)); };
+  // The part of a length past what its token holds: a zero byte for every 255, then the rest (1..255).
+  auto put_extended = [&](uint32_t rest) {
+    for (; rest > 255; rest -= 255) put(0);
+    put(rest);
+  };
+  // The literals in[from, from + count): 1..3 go into the low bits of the last instruction's first distance byte (two bytes back), a
+  // longer run gets its own token (count - 3, or 0 and an extended count past 18); the first run of a stream, up to 238 bytes, is the
+  // first byte 17 + count instead.
+  auto literals = [&](uint32_t from, uint32_t count) {
+    if (count == 0) return;
+    const uint64_t size = out->size();
+    if (size == 0 && count <= 238) {
+      put(17 + count);
+    } else if (count <= 3) {
+      ok = ok && size >= 2 && out->patch8(size - 2, static_cast<uint8_t>(out->view()[size - 2] | count));
+    } else if (count <= 18) {
+      put(count - 3);
+    } else {
+      put(0);
+      put_extended(count - 18);
+    }
+    ok = ok && out->append(in.subview(from, count));
+  };
+  // A match of `length` (4+) bytes `distance` (1..0xBFFF) back: M2 for 3..8 bytes within 2 KiB, M3 within 16 KiB, M4 beyond.
+  auto match = [&](uint32_t distance, uint32_t length) {
+    constexpr uint32_t kM2MaxLength = 8, kM2MaxDistance = 0x800, kM3MaxLength = 33, kM3MaxDistance = 0x4000, kM4MaxLength = 9;
+    if (length <= kM2MaxLength && distance <= kM2MaxDistance) {
+      const uint32_t d = distance - 1;
+      put(((length - 1) << 5) | ((d & 7) << 2));
+      put(d >> 3);
+      return;
+    }
+    uint32_t d;
+    if (distance <= kM3MaxDistance) {
+      d = distance - 1;
+      if (length <= kM3MaxLength) {
+        put(0x20 | (length - 2));
+      } else {
+        put(0x20);
+        put_extended(length - kM3MaxLength);
+      }
+    } else {  // (distance 0x4000 is M3's, so M4's distance field is never 0, which would be the end marker)
+      d = distance - 0x4000;
+      if (length <= kM4MaxLength) {
+        put(0x10 | ((d >> 11) & 8) | (length - 2));
+      } else {
+        put(0x10 | ((d >> 11) & 8));
+        put_extended(length - kM4MaxLength);
+      }
+    }
+    put((d << 2) & 0xFF);
+    put((d >> 6) & 0xFF);
+  };
+
+  constexpr uint32_t kTail = 20, kMaxDistance = 0xBFFF;
+  uint32_t anchor = 0;  // the first byte not yet sent
+  if (n > kTail) {
+    for (uint16_t& t : table_) t = 0;
+    const uint32_t end = n - kTail;
+    // (the first probe is at 5, as in liblzo; after a match the next probe is right where it ended)
+    uint32_t i = 5;
+    while (i < end) {
+      const uint32_t dv = le32_at(in, i);
+      const uint32_t h = ((dv * 0x1824429Du) >> (32 - kHashBits)) & ((1u << kHashBits) - 1);
+      const uint32_t candidate = table_[h];   // (always before i: every entry is an earlier position)
+      table_[h] = static_cast<uint16_t>(i);
+      if (dv != le32_at(in, candidate) || i - candidate > kMaxDistance) {
+        i += 1 + ((i - anchor) >> 5);
+        continue;
+      }
+      literals(anchor, i - anchor);
+      uint32_t length = 4;
+      while (i + length < end && in[i + length] == in[candidate + length]) ++length;
+      match(i - candidate, length);
+      i += length;
+      anchor = i;
+    }
+  }
+  literals(anchor, n - anchor);
+  put(0x11);
+  put(0);
+  put(0);
+  return ok;
 }
 
 }  // namespace media

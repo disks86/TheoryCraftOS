@@ -39,6 +39,19 @@ class IVpnPrompter {
   // A server nobody vouches for: shown for the first time (`changed` false) or showing another identity than the one accepted before
   // (`changed` true: a warning). True if the user trusts it.
   virtual bool confirm_identity(StringView connection, StringView key, const uint8_t (&fingerprint)[32], StringView description, bool changed) = 0;
+  // A single sign-on in a web browser (see ISecretSource::web_sign_in, which this answers for the connection called `connection`). The
+  // default: there is no browser to do it in.
+  virtual WebSignInResult web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
+                                      StringView error_cookie, String* value) {
+    (void)connection, (void)title, (void)login_url, (void)final_url, (void)token_cookie, (void)error_cookie, (void)value;
+    return WebSignInResult::NoBrowser;
+  }
+  // The same, giving back the final page's source (see ISecretSource::web_sign_in_page).
+  virtual WebSignInResult web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                           String* page) {
+    (void)connection, (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
+    return WebSignInResult::NoBrowser;
+  }
 
  protected:
   IVpnPrompter() = default;

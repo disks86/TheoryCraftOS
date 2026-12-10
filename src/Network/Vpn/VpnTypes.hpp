@@ -76,6 +76,9 @@ struct TunnelAddresses {
   bool default_route = false;       // the server asks for all traffic (OpenVPN redirect-gateway, a 0.0.0.0/0 selector)
   char domain[kMaxDomainBytes] = {};   // the DNS search domain the server gave ("" if none); names under it are resolved inside the tunnel
   uint16_t mtu = 1400;              // the largest inner IP packet the tunnel takes
+  // The packet size TCP's MSS is clamped for (OpenVPN's mssfix): 0 for the MTU itself; at most the MTU counts.
+  uint16_t mss_mtu = 0;
+  uint16_t mss_limit() const { return mss_mtu && mss_mtu < mtu ? mss_mtu : mtu; }
 
   bool add_dns(const IpAddress& server);
   bool add_route(const IpPrefix& prefix);
@@ -109,6 +112,16 @@ enum class TunnelError : uint8_t {
   Internal,          // out of memory, no random numbers
 };
 const char* tunnel_error_name(TunnelError error);
+
+// How a sign-in in a web browser ended (single sign-on: ISecretSource::web_sign_in, IVpnPrompter::web_sign_in).
+enum class WebSignInResult : uint8_t {
+  Done,        // the browser reached the final address and the token cookie was there
+  Cancelled,   // the user closed the browser or cancelled
+  Refused,     // the sign-in ended with the error cookie set (the value says why)
+  NoBrowser,   // nothing here can show the page: the tunnel asks for the token in words instead
+};
+// The largest final page web_sign_in_page() gives back.
+constexpr uint64_t kMaxSignInPage = 256 * 1024;
 
 struct TunnelStatistics {
   uint64_t packets_sent = 0, packets_received = 0;

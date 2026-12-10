@@ -31,12 +31,12 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
-| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes | DTLS PSK-NEGOTIATE or the legacy DTLS |
-| GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML by pasting the cookie | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
+| AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
+| GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
@@ -45,26 +45,43 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
 
-- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, `<connection>` blocks, PKCS #11/#12 and other external keys, and
-  directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
-  compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
-  are not spoken.
+- **OpenVPN:** `<connection>` blocks, PKCS #11/#12 and other external keys, and directives that name other files are refused at import,
+  saying which. NTLM proxy authentication fails with Unsupported. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
+  are not spoken. What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive)
+  under 2.6's `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes
+  compression the profile does not allow is refused); `fragment` with mssfix following it; static-key mode (`secret`, CBC ciphers or
+  `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside the tunnel: a stable locally administered MAC address,
+  ARP and neighbor discovery, and the address from the push or, for `server-bridge`, from DHCP over the tunnel. Bridging the tap to a
+  local network interface is not offered: the stack only sees IP packets.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
-  redirects in 5 minutes end the attempt. IPComp (RFC 3173 with DEFLATE) is off unless `ipcomp` is 1; packets of 90 bytes or more go
-  compressed when that makes them smaller, and only DEFLATE is offered (no LZS or LZJH). With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
+  redirects in 5 minutes end the attempt. IPComp (RFC 3173) is off unless `ipcomp` is 1; packets of 90 bytes or more go
+  compressed when that makes them smaller. DEFLATE (RFC 2394) and LZS (RFC 2395) are offered, in the order `ipcomp_transforms` gives
+  (default `deflate,lzs`); LZJH (RFC 3051) is not, since it is defined only by ITU-T V.44, which is not available here. With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
   new address or another network moves the SAs with UPDATE_SA_ADDRESSES; without it the tunnel ends as soon as the address changes and
   the manager connects again at once. The server's ADDITIONAL addresses are logged but not used: the tunnel stays on the server
   address it was given (or redirected to), the one the manager keeps out of the tunnel. EAP-TLS does not resume TLS sessions; its server certificate is checked
   against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
 - **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
-- **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
-- **GlobalProtect:** there is no browser the tunnel can drive, so a SAML sign-in shows the address to open in a web browser and asks
-  for the `prelogin-cookie` (or `portal-userauthcookie`) the server shows at the end, or the whole `globalprotectcallback:` address.
-  HMAC-MD5 ESP is not offered or accepted (the HTTPS tunnel is used); AES-GCM ESP is used only when the gateway's key carries the 4-byte
-  salt. Only the portal's external gateways are listed. The HIP report describes this computer as it is, with no security products;
-  with `hip_report` 0 none is sent and the gateway may limit the connection. A password that has expired cannot be changed in place.
+- **OpenConnect:** the sign-in follows openconnect: the XML (aggregate-auth) forms with every field type, groups (including ASA groups
+  that sign in twice and `noaaa` groups), `<authentication-complete/>` and errors; the legacy sign-in (a GET, bare `<auth>` forms
+  posted as HTML forms) when the server does not answer the XML one; and HTTP Basic. A SAML single sign-on (sso-v2) opens a browser
+  window of its own from VPN Connections at the server's login page, with cookies and storage of its own, and takes the token cookie at
+  the final page; without a desktop (or with `sso` 0 to refuse it) the token is asked for, to paste from another browser. The Cisco
+  Secure Desktop host scan (CSD) and the ASA multiple-certificate sign-in (a machine and a user certificate) fail with Unsupported,
+  saying which, since they need Cisco's scanning program and a second key store; a sign-in page meant only for web browsers fails the
+  same way. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
+  deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
+  address and Always-On are logged but not acted on.
+- **GlobalProtect:** a SAML sign-in (REDIRECT or POST) opens the same browser window of VPN Connections at the identity provider and
+  reads the result from the page the provider posts back to on the VPN server (`<saml-auth-status>`, `<saml-username>` and
+  `<prelogin-cookie>` or `<portal-userauthcookie>` in its comment), through `web_sign_in_page`; without a desktop it shows the address
+  and asks for that value, or for the whole `globalprotectcallback:` address, to paste. A result the server gives only in response
+  headers, not in the page, is not seen by the browser window and must be pasted. HMAC-MD5 ESP is not offered or accepted (the HTTPS
+  tunnel is used); AES-GCM ESP is used only when the gateway's key carries the 4-byte salt. Only the portal's external gateways are
+  listed. The HIP report describes this computer as it is, with no security products; with `hip_report` 0 none is sent and the gateway
+  may limit the connection. A password that has expired cannot be changed in place.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.
 - **WireGuard:** only the first address of each family is used.
 

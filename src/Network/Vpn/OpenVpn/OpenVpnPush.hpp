@@ -29,8 +29,8 @@
 
 namespace network::vpn::openvpn {
 
-// How data packets are framed for compression (the compression itself is never used on the way out; incoming compressed packets are
-// decompressed).
+// How data packets are framed for compression (OpenVpnCompression.hpp decides it, and whether packets going out are compressed; incoming
+// compressed packets are always decompressed).
 enum class CompressFraming : uint8_t {
   None,     // no framing byte
   LzoV1,    // comp-lzo (yes / no / adaptive) and "compress lzo": a leading 0xFA (not compressed) or 0x66 (LZO)
@@ -53,6 +53,7 @@ struct PushedOptions {
   uint8_t ifconfig6_prefix = 128;
   bool have_route_gateway = false;
   Ipv4Address route_gateway = kAnyAddress;
+  bool route_gateway_dhcp = false;   // route-gateway dhcp: (dev tap) the gateway is the one DHCP over the tunnel gives
   IpPrefix routes[kMaxRoutes];
   uint32_t route_count = 0;
   IpPrefix excluded[kMaxRoutes];
@@ -72,8 +73,17 @@ struct PushedOptions {
   char auth_token[kMaxText] = {};          // "" : none
   char auth_token_user[kMaxText] = {};     // (decoded from base64) "" : the user's own name
   bool tls_ekm = false, cc_exit = false;
+  // The compression options pushed, in order (each applied to the profile's as OpenVPN's add_option() would; OpenVpnCompression.hpp):
+  // kind 0 "compress", 1 "comp-lzo", 2 "comp-noadapt", and the argument.
+  static constexpr uint32_t kMaxCompressOptions = 4;
+  struct CompressOption {
+    uint8_t kind = 0;
+    char value[12] = {};
+  };
+  CompressOption compress_options[kMaxCompressOptions];
+  uint32_t compress_count = 0;
   bool have_compress = false;
-  CompressFraming compress = CompressFraming::None;
+  CompressFraming compress = CompressFraming::None;   // the framing the last of them names by itself
   uint32_t explicit_exit_notify = 0;
   bool more_follows = false;               // push-continuation 2: another PUSH_REPLY comes
   uint32_t ignored = 0;                    // options taken but not used

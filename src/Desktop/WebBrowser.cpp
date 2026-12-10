@@ -719,6 +719,12 @@ const FileDialog::Filter kSavePageFilters[] = {{"Web pages", "html;htm"}, {"All 
 const FileDialog::Filter kSaveFileFilters[] = {{"All files", "*"}};
 }  // namespace
 
+bool WebBrowser::copy_page_source(ByteBuffer* out, uint64_t limit) {
+  UiGuard lock(this);
+  if (saved_.size() > limit) [[unlikely]] return false;
+  return out->append(saved_.view());
+}
+
 void WebBrowser::ask_save() {
   if (!can_save() || !manager()) return;
   // The name the page has in its address ("report.html", or the site's name), in the Downloads folder.

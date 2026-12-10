@@ -16,8 +16,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Host test of the .xz / .lzma, LZ4 and LZO1X decoders (src/Media/Xz, Lz4, Lzo). Fixtures are made at test time with
-// the host's reference implementations: /usr/bin/xz and /usr/bin/lz4, and a small helper linked against liblzo2 and liblz4
+// Host test of the .xz / .lzma, LZ4 and LZO1X decoders and the LZ4 and LZO1X-1 compressors (src/Media/Xz, Lz4, Lzo).
+// Fixtures are made at test time with the host's reference implementations: /usr/bin/xz and /usr/bin/lz4, and a small helper linked against liblzo2 and liblz4
 // for LZO1X and raw LZ4 blocks (built here with the host C compiler; without it only hand-made vectors are checked).
 // Each fixture must decode to its input; then every truncation (strided for big inputs) must fail, random bit flips must
 // fail or decode correctly where a checksum covers the data (and must not crash or trip a sanitizer anywhere), and
@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include "Media/Lz4.hpp"
@@ -294,6 +295,28 @@ static void test_lzma(const std::vector<Input>& inputs) {
   CHECK(!decode_to(Kind::Lzma, bad_props, &result));
 }
 
+// LZ4's end-of-block rules, which LZ4_decompress_fast and other decoders rely on: no match starts within the last 12 bytes of the
+// output, and the last 5 bytes are literals (a block of 12 bytes or less is all literals).
+static bool lz4_block_follows_end_rules(const Bytes& block, size_t original) {
+  size_t at = 0, produced = 0;
+  for (;;) {
+    if (at >= block.size()) return false;
+    const uint8_t token = block[at++];
+    size_t literals = token >> 4;
+    if (literals == 15) for (uint8_t b = 255; b == 255 && at < block.size();) literals += b = block[at++];
+    at += literals;
+    produced += literals;
+    if (at == block.size()) return produced == original && (original == 0 || literals >= (original < 5 ? original : 5));
+    if (at + 2 > block.size()) return false;
+    at += 2;
+    size_t match = (token & 15) + 4;
+    if ((token & 15) == 15) for (uint8_t b = 255; b == 255 && at < block.size();) match += b = block[at++];
+    if (produced + 12 > original) return false;   // a match starting in the last 12 bytes
+    produced += match;
+    if (produced + 5 > original) return false;    // a match covering the last 5 bytes
+  }
+}
+
 static void test_lz4(const std::vector<Input>& inputs, bool helper) {
   printf("lz4\n");
   struct Variant {
@@ -331,6 +354,34 @@ static void test_lz4(const std::vector<Input>& inputs, bool helper) {
       }
     }
   }
+  // Lz4Compressor: each input in messages of up to 64 KiB, back through this decoder and (with the helper) LZ4_decompress_safe.
+  {
+    TestAllocator alloc;
+    media::Lz4Compressor c;
+    for (const Input& input : inputs) {
+      for (size_t at = 0; at < input.data.size() || (at == 0 && input.data.empty()); at += media::Lz4Compressor::kMaxInput) {
+        const size_t take = std::min<size_t>(input.data.size() - at, media::Lz4Compressor::kMaxInput);
+        const Bytes part(input.data.begin() + at, input.data.begin() + at + take);
+        ByteBuffer out(alloc);
+        CHECK(c.compress(ConstByteView(part.data(), part.size()), &out));
+        const Bytes block(out.view().data(), out.view().data() + out.size());
+        CHECK(block.size() <= part.size() + part.size() / 255 + 16);
+        CHECK(lz4_block_follows_end_rules(block, part.size()));
+        Bytes back;
+        CHECK(decode_to(Kind::Lz4Block, block, &back) && back == part);
+        if (helper && !part.empty()) {
+          Bytes reference;
+          CHECK(compress_with(kDir + "/helper unlz4 " + std::to_string(part.size()), block, &reference) && reference == part);
+        }
+        if (input.data.empty()) break;
+      }
+    }
+    Bytes run(60000, 'z');
+    ByteBuffer out(alloc);
+    CHECK(c.compress(ConstByteView(run.data(), run.size()), &out) && out.size() < 300);
+    Bytes too_big(media::Lz4Compressor::kMaxInput + 1);
+    CHECK(!c.compress(ConstByteView(too_big.data(), too_big.size()), &out));
+  }
   // Concatenated frames and a skippable frame between them.
   Bytes ca, cb;
   const Bytes& a = inputs[2].data;
@@ -366,6 +417,212 @@ static void test_lz4(const std::vector<Input>& inputs, bool helper) {
     noise[0] = 0x04; if (noise.size() > 3) { noise[1] = 0x22; noise[2] = 0x4D; noise[3] = 0x18; }
     (void)decode_to(Kind::Lz4Frame, noise, &result, 1 << 20);
   }
+}
+
+// A second, independent LZO1X decoder for checking the compressor, written after liblzo's lzo1x_decompress_safe() (lzo1x_d.ch) and
+// its goto structure rather than after media::lzo1x_decompress: every read and copy is checked, a match may not reach before the
+// start, the output may not pass `max`, and the stream must end with exactly the end marker and nothing after it.
+static bool reference_unlzo(const Bytes& in, size_t max, Bytes* out) {
+  out->clear();
+  size_t ip = 0;
+  bool bad = false;
+  auto next = [&]() -> uint32_t {
+    if (ip >= in.size()) { bad = true; return 0; }
+    return in[ip++];
+  };
+  auto extend = [&](uint32_t t, uint32_t base) -> size_t {   // a zero length field: 255 per zero byte, then base + the last byte
+    size_t total = t;
+    while (!bad && ip < in.size() && in[ip] == 0) { total += 255; ++ip; }
+    return total + base + next();
+  };
+  auto copy_literals = [&](size_t count) {
+    if (bad || count > in.size() - ip || count > max - out->size()) { bad = true; return; }
+    out->insert(out->end(), in.begin() + ip, in.begin() + ip + count);
+    ip += count;
+  };
+  auto copy_match = [&](size_t back, size_t length) {   // `back`: how far before the end of the output the match starts
+    if (bad || back == 0 || back > out->size() || length > max - out->size()) { bad = true; return; }
+    const size_t from = out->size() - back;
+    for (size_t k = 0; k < length; ++k) out->push_back((*out)[from + k]);
+  };
+  uint32_t t;
+  enum { Token, FirstLiteralRun, Match, MatchNext } state = Token;
+  if (in.empty()) return false;
+  if (in[0] > 17) {
+    ip = 1;
+    t = in[0] - 17u;
+    if (t < 4) {
+      state = MatchNext;
+    } else {
+      copy_literals(t);
+      state = FirstLiteralRun;
+    }
+  }
+  for (;;) {
+    if (bad) return false;
+    if (state == Token) {
+      t = next();
+      if (t >= 16) { state = Match; continue; }
+      const size_t run = t == 0 ? extend(0, 15) : t;
+      copy_literals(run + 3);
+      state = FirstLiteralRun;
+      continue;
+    }
+    if (state == FirstLiteralRun) {
+      t = next();
+      if (t >= 16) { state = Match; continue; }
+      const uint32_t high = next();
+      copy_match(1 + 0x800 + (t >> 2) + (size_t{high} << 2), 3);
+    } else if (state == MatchNext) {
+      copy_literals(t);
+      t = next();
+      state = Match;
+      continue;
+    } else if (t >= 64) {
+      const uint32_t high = next();
+      copy_match(1 + ((t >> 2) & 7) + (size_t{high} << 3), (t >> 5) + 1);
+    } else if (t >= 32) {
+      const size_t length = (t & 31) == 0 ? extend(0, 31) : (t & 31);
+      const uint32_t lo = next(), hi = next();
+      copy_match(1 + (lo >> 2) + (size_t{hi} << 6), length + 2);
+    } else if (t >= 16) {
+      const size_t far = size_t{t & 8} << 11;
+      const size_t length = (t & 7) == 0 ? extend(0, 7) : (t & 7);
+      const uint32_t lo = next(), hi = next();
+      if (bad) return false;
+      const size_t back = far + (lo >> 2) + (size_t{hi} << 6);
+      if (back == 0) return length == 1 && ip == in.size();
+      copy_match(back + 0x4000, length + 2);
+    } else {
+      const uint32_t high = next();
+      copy_match(1 + (t >> 2) + (size_t{high} << 2), 2);
+    }
+    if (bad) return false;
+    t = in[ip - 2] & 3u;
+    state = t == 0 ? Token : MatchNext;
+  }
+}
+
+// Compresses with Lzo1xCompressor and checks the result every way available: the bound, the end marker, media::lzo1x_decompress with
+// an exact max_output, the reference decoder above, and (with the helper) liblzo's lzo1x_decompress_safe.
+static bool lzo_round_trip(media::Lzo1xCompressor& c, const Bytes& part, bool helper, Bytes* stream = nullptr) {
+  TestAllocator alloc;
+  ByteBuffer out(alloc);
+  bool good = c.compress(ConstByteView(part.data(), part.size()), &out);
+  const Bytes block(out.view().data(), out.view().data() + out.size());
+  good = good && block.size() <= part.size() + part.size() / 16 + 64 + 3;
+  good = good && block.size() >= 3 && block[block.size() - 3] == 0x11 && block[block.size() - 2] == 0 && block[block.size() - 1] == 0;
+  Bytes back;
+  good = good && decode_to(Kind::Lzo, block, &back, part.size()) && back == part;
+  good = good && reference_unlzo(block, part.size(), &back) && back == part;
+  if (!part.empty()) good = good && !reference_unlzo(block, part.size() - 1, &back);
+  Bytes trailing = block;
+  trailing.push_back(0);
+  good = good && !reference_unlzo(trailing, part.size(), &back);
+  if (helper) {
+    Bytes reference;
+    good = good && compress_with(kDir + "/helper unlzo " + std::to_string(part.size()), block, &reference) && reference == part;
+  }
+  if (stream) *stream = block;
+  return good;
+}
+
+static void test_lzo_compressor(const std::vector<Input>& inputs, bool helper) {
+  printf("lzo1x compressor\n");
+  using media::Lzo1xCompressor;
+  Lzo1xCompressor c;
+  // Every input in messages of up to kMaxInput bytes.
+  for (const Input& input : inputs) {
+    for (size_t at = 0; at < input.data.size() || (at == 0 && input.data.empty()); at += Lzo1xCompressor::kMaxInput) {
+      const size_t take = std::min<size_t>(input.data.size() - at, Lzo1xCompressor::kMaxInput);
+      const Bytes part(input.data.begin() + at, input.data.begin() + at + take);
+      const bool good = lzo_round_trip(c, part, helper);
+      CHECK(good);
+      if (!good) printf("  %s: message at %zu (%zu bytes) failed\n", input.name.c_str(), at, take);
+      if (input.data.empty()) break;
+    }
+  }
+  Bytes stream;
+  // Empty: just the end marker.
+  CHECK(lzo_round_trip(c, Bytes{}, helper, &stream) && stream == (Bytes{0x11, 0, 0}));
+  // Short inputs: the first byte 17 + count, then the literals and the end marker.
+  for (size_t len : {size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{20}, size_t{238}}) {
+    const Bytes data = make_random(len, 500 + len);
+    CHECK(lzo_round_trip(c, data, helper, &stream));
+    CHECK(stream.size() == len + 4 && stream[0] == 17 + len);
+  }
+  // 239 incompressible bytes no longer fit the first byte: a 0 token with an extended count.
+  {
+    const Bytes data = make_random(239, 9);
+    CHECK(lzo_round_trip(c, data, helper, &stream) && stream[0] == 0 && stream[1] == 239 - 18);
+  }
+  // A long run of one byte and the maximum message of one byte.
+  for (size_t len : {size_t{60000}, size_t{Lzo1xCompressor::kMaxInput}}) {
+    const Bytes run(len, 'z');
+    CHECK(lzo_round_trip(c, run, helper, &stream) && stream.size() < 400);
+  }
+  // Random data stays within the bound (checked in lzo_round_trip); text compresses well.
+  {
+    const Bytes noise = make_random(Lzo1xCompressor::kMaxInput, 11);
+    CHECK(lzo_round_trip(c, noise, helper, &stream) && stream.size() > noise.size());
+    const Bytes text = make_text(Lzo1xCompressor::kMaxInput, 12);
+    CHECK(lzo_round_trip(c, text, helper, &stream) && stream.size() < text.size() / 2);
+  }
+  // Matches of every class: far matches (M4, over 16 KiB back), mid (M3), near (M2), long extended lengths.
+  {
+    Bytes data = make_random(20000, 13);
+    const Bytes again(data.begin(), data.begin() + 3000);   // 20000 back: M4 with an extended length
+    data.insert(data.end(), again.begin(), again.end());
+    const Bytes mid(data.begin() + 15000, data.begin() + 15040);  // ~8 KiB back: M3
+    data.insert(data.end(), mid.begin(), mid.end());
+    const Bytes near(data.end() - 100, data.end() - 94);  // 100 back, 6 bytes: M2
+    data.insert(data.end(), near.begin(), near.end());
+    const Bytes tail = make_random(30000, 14);
+    data.insert(data.end(), tail.begin(), tail.end());
+    const Bytes far(data.begin() + 100, data.begin() + 600);  // ~53 KiB back: past M4's reach, must be sent as literals
+    data.insert(data.end(), far.begin(), far.end());
+    data.resize(std::min<size_t>(data.size(), Lzo1xCompressor::kMaxInput));
+    CHECK(lzo_round_trip(c, data, helper, &stream) && stream.size() < data.size() - 2500);
+  }
+  // Sizes 0..300 of mixed patterns, around the 20-byte tail and the 238-byte first-run limit.
+  Rng rng{15};
+  for (size_t len = 0; len <= 300; ++len) {
+    for (int pattern = 0; pattern < 4; ++pattern) {
+      Bytes data(len);
+      for (size_t k = 0; k < len; ++k) {
+        switch (pattern) {
+          case 0: data[k] = static_cast<uint8_t>(rng.next() >> 40); break;
+          case 1: data[k] = static_cast<uint8_t>("abcabcabd"[k % 9]); break;
+          case 2: data[k] = static_cast<uint8_t>(k < len / 2 ? rng.next() >> 40 : data[k - len / 2]); break;
+          default: data[k] = static_cast<uint8_t>((rng.next() & 3) == 0 ? rng.next() >> 40 : 'q'); break;
+        }
+      }
+      const bool good = lzo_round_trip(c, data, helper && (len % 25 == 0));
+      CHECK(good);
+      if (!good) printf("  size %zu pattern %d failed\n", len, pattern);
+    }
+  }
+  // The same object, many messages in a row: no state leaks from one to the next.
+  for (int k = 0; k < 50; ++k) {
+    Bytes data = make_text(1 + rng.next() % 5000, rng.next());
+    if (k & 1) data = make_random(data.size(), rng.next());
+    CHECK(lzo_round_trip(c, data, false));
+  }
+  // Too large: refused, output cleared.
+  {
+    TestAllocator alloc;
+    ByteBuffer out(alloc);
+    CHECK(out.put8(1));
+    const Bytes too_big(Lzo1xCompressor::kMaxInput + 1);
+    CHECK(!c.compress(ConstByteView(too_big.data(), too_big.size()), &out) && out.size() == 0);
+  }
+  // The reference decoder itself: a match before the start, a length overflow and trailing bytes are refused.
+  Bytes result;
+  CHECK(reference_unlzo(Bytes{18, 'x', 37, 0x00, 0x00, 0x11, 0x00, 0x00}, 8, &result) && result == Bytes(8, 'x'));
+  CHECK(!reference_unlzo(Bytes{18, 'x', 37, 0x04, 0x00, 0x11, 0x00, 0x00}, 8, &result));
+  CHECK(!reference_unlzo(Bytes{18, 'x', 37, 0x00, 0x00, 0x11, 0x00, 0x00}, 7, &result));
+  CHECK(!reference_unlzo(Bytes{18, 'x', 37, 0x00, 0x00, 0x11, 0x00, 0x00, 0x00}, 8, &result));
+  CHECK(!reference_unlzo(Bytes{18, 'x', 37, 0x00, 0x00}, 8, &result));
 }
 
 static void test_lzo(const std::vector<Input>& inputs, bool helper) {
@@ -423,7 +680,7 @@ int main(int argc, char** argv) {
   size_t cap = 1 << 20, n = 0, got;
   unsigned char* in = malloc(cap);
   while ((got = fread(in + n, 1, cap - n, stdin)) > 0) { n += got; if (n == cap) in = realloc(in, cap *= 2); }
-  size_t out_cap = n + n / 16 + 64 + 3 + LZ4_compressBound((int)n);
+  size_t out_cap = n + n / 16 + 64 + 3 + LZ4_compressBound((int)n) + (argc == 3 ? (size_t)atoi(argv[2]) : 0);
   unsigned char* out = malloc(out_cap);
   lzo_uint out_len = 0;
   if (!strcmp(argv[1], "lzo1")) {
@@ -439,6 +696,13 @@ int main(int argc, char** argv) {
   } else if (!strcmp(argv[1], "lz4hc")) {
     int r = LZ4_compress_HC((const char*)in, (char*)out, (int)n, (int)out_cap, 12);
     if (r <= 0 && n) return 1;
+    out_len = r;
+  } else if (!strcmp(argv[1], "unlzo") && argc == 3) {
+    out_len = (lzo_uint)atoi(argv[2]);
+    if (lzo1x_decompress_safe(in, n, out, &out_len, NULL) != LZO_E_OK) return 1;
+  } else if (!strcmp(argv[1], "unlz4") && argc == 3) {
+    int r = LZ4_decompress_safe((const char*)in, (char*)out, (int)n, (int)atoi(argv[2]));
+    if (r < 0) return 1;
     out_len = r;
   } else return 2;
   fwrite(out, 1, out_len, stdout);
@@ -478,6 +742,7 @@ int main() {
   test_lzma(inputs);
   test_lz4(inputs, helper);
   test_lzo(inputs, helper);
+  test_lzo_compressor(inputs, helper);
 
   // crc64 against the check value of CRC-64/XZ.
   const char* nine = "123456789";

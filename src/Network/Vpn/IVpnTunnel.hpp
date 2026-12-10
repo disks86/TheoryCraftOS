@@ -71,6 +71,23 @@ class ISecretSource {
   // says what it is ("certificate for CN=vpn.example.com, issued by ..."). True if the user trusts it; the answer is remembered for the key,
   // and a changed fingerprint later is asked about again (as a warning).
   virtual bool confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) = 0;
+  // A sign-in the server leaves to a web page (SAML single sign-on): open `login_url` in a browser with cookies of its own, let the user
+  // sign in there, and when the browser reaches an address that starts with `final_url`, give back the value of the cookie `token_cookie`
+  // it holds for that address (Done), or of `error_cookie` if that one is set instead (Refused). `title` says what for. The default: no
+  // browser (NoBrowser), and the tunnel asks for the token with ask().
+  virtual WebSignInResult web_sign_in(StringView title, StringView login_url, StringView final_url, StringView token_cookie, StringView error_cookie,
+                                      String* value) {
+    (void)title, (void)login_url, (void)final_url, (void)token_cookie, (void)error_cookie, (void)value;
+    return WebSignInResult::NoBrowser;
+  }
+  // The same for a server that puts the result in the final page itself rather than in a cookie (GlobalProtect's SAML: the page the
+  // identity provider posts back to on the VPN server holds <prelogin-cookie> and <saml-username> in an HTML comment): when the browser
+  // has loaded a page whose address starts with `final_url` and whose source contains `marker`, give back that page's source as it came
+  // (Done; at most kMaxSignInPage bytes, VpnTypes.hpp). The default: no browser (NoBrowser).
+  virtual WebSignInResult web_sign_in_page(StringView title, StringView login_url, StringView final_url, StringView marker, String* page) {
+    (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
+    return WebSignInResult::NoBrowser;
+  }
 
  protected:
   ISecretSource() = default;

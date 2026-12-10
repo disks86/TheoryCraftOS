@@ -34,9 +34,11 @@
 //                       showed (default: the IKE server's name, as for remote_id).
 //   mobike              "1" (default): MOBIKE (RFC 4555) when the server supports it: the connection survives a change of this end's
 //                       address or network (UPDATE_SA_ADDRESSES); IKE moves to the NAT-T port after IKE_SA_INIT.
-//   ipcomp              "1": IP payload compression (IPComp, RFC 3173, with DEFLATE, RFC 2394) when the server agrees: packets of 90 bytes
-//                       or more that DEFLATE makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted
-//                       traffic, which is mostly compressed already, and costs time on every packet).
+//   ipcomp              "1": IP payload compression (IPComp, RFC 3173) when the server agrees: packets of 90 bytes or more that the agreed
+//                       method makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted traffic, which is
+//                       mostly compressed already, and costs time on every packet).
+//   ipcomp_transforms   the methods offered, best first: "deflate" (RFC 2394), "lzs" (RFC 2395, what Cisco devices speak). Default
+//                       "deflate,lzs".
 //   redirect            "1" (default): follow the server's redirects to another gateway (RFC 5685), in IKE_SA_INIT (checked against
 //                       this end's nonce), in IKE_AUTH (after the server's AUTH is verified) and while connected. The new gateway must
 //                       prove the same identity as the configured one; at most 5 redirects in 5 minutes.
@@ -68,6 +70,7 @@ constexpr const char* kEapIdentity = "eap_identity";
 constexpr const char* kEapServerName = "eap_server_name";
 constexpr const char* kMobike = "mobike";
 constexpr const char* kIpcomp = "ipcomp";
+constexpr const char* kIpcompTransforms = "ipcomp_transforms";
 constexpr const char* kRedirect = "redirect";
 constexpr const char* kIke = "ike";
 constexpr const char* kEsp = "esp";

@@ -1074,6 +1074,37 @@ static void test_saml_and_certificate() {
     CHECK(f.server.prelogin_cookie_seen == "PLC-77");
     f.finish();
   }
+  {  // a browser: it opens the identity provider and comes back with the server's final page, whose comment holds the cookie
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.saml = true;
+    (void)f.profile.settings.set(keys::kUser, "");
+    f.bed.secrets.secrets.erase("password");
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "<html><!-- <saml-auth-status>1</saml-auth-status><prelogin-cookie>PLC-77</prelogin-cookie>"
+                              "<saml-username>alice</saml-username><saml-slo>no</saml-slo> --></html>";
+    CHECK(f.connect());
+    CHECK(f.bed.secrets.web_asked.size() == 1 &&
+          f.bed.secrets.web_asked[0] == "page:https://idp.example.test/sso?SAMLRequest=abc|https://vpn.example.test/|<saml-auth-status>");
+    CHECK(f.server.prelogin_cookie_seen == "PLC-77" && f.server.gateway_user_seen == "alice");
+    for (auto& q : f.bed.secrets.asked) CHECK(q.rfind("ask:", 0) != 0);   // (nothing asked in words)
+    f.finish();
+  }
+  {  // the final page says the sign-in failed; the browser is closed
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.saml = true;
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "<html><!-- <saml-auth-status>-1</saml-auth-status><saml-message>User not assigned</saml-message> --></html>";
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication && str(f.client->error_text()).find("User not assigned") != std::string::npos);
+    Fixture g;
+    g.server.is_portal = false;
+    g.server.saml = true;
+    g.bed.secrets.web_result = WebSignInResult::Cancelled;
+    CHECK(!g.connect());
+    CHECK(g.client->error() == TunnelError::Cancelled);
+  }
   {  // nothing usable pasted
     Fixture f;
     f.server.is_portal = false;

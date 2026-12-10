@@ -824,33 +824,72 @@ bool GlobalProtectTunnel::saml_sign_in(const Prelogin& prelogin, StringView cook
   if (!saml_url(prelogin.saml_method.view(), prelogin.saml_request.view(), &url)) [[unlikely]]
     return fail(TunnelError::Protocol, "the server's SAML sign-in request is not a web address or page this client can show");
   Line note;
-  note << "the server signs in by SAML (" << prelogin.saml_method.view() << "); asking for the result of the sign-in in a web browser";
+  note << "the server signs in by SAML (" << prelogin.saml_method.view() << ")";
   log(note.view());
-  String prompt(alloc_);
-  const bool ok = prompt.append("This server signs in through a web page. Open this address in a web browser and sign in:\n\n") &&
-                  prompt.append(url.view()) &&
-                  prompt.append("\n\nAt the end the server shows a ") && prompt.append(cookie_name) &&
-                  prompt.append(" (in the page's source, or in the globalprotectcallback: address it opens). Paste it here.");
-  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   String answer(alloc_);
-  if (!env_.secrets->ask("Single sign-on", prompt.view(), false, &answer)) [[unlikely]] return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+  // A browser window of the desktop's first: the identity provider posts back to this server, whose page carries the result in an HTML
+  // comment (<saml-auth-status>, <saml-username>, <prelogin-cookie> or <portal-userauthcookie>)
+  String final_url(alloc_);
+  Ipv6Address v6;
+  const bool bracket = parse_ipv6(host_.view(), &v6);
+  bool ok = final_url.append("https://") && (!bracket || final_url.append("[")) && final_url.append(host_.view()) && (!bracket || final_url.append("]"));
+  if (port_ != 443) ok = ok && final_url.append(":") && final_url.append_uint(port_);
+  ok = ok && final_url.append("/");
+  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  bool from_browser = false;
+  switch (env_.secrets->web_sign_in_page("Single sign-on", url.view(), final_url.view(), "<saml-auth-status>", &answer)) {
+    case WebSignInResult::Done: from_browser = true; break;
+    case WebSignInResult::Cancelled: return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+    case WebSignInResult::Refused: return fail(TunnelError::Authentication, "the single sign-on was refused");
+    case WebSignInResult::NoBrowser: break;
+  }
+  if (from_browser) {
+    // <saml-auth-status>1</saml-auth-status> is success; anything else (-1) a refusal, with <saml-message> saying why
+    const StringView page = answer.view();
+    const uint64_t at = page.find("<saml-auth-status>");
+    StringView rest = at == StringView::npos ? StringView() : page.substr(at + 18);
+    const uint64_t end = rest.find('<');
+    if (end == StringView::npos || !rest.first(end).trimmed().equals("1")) [[unlikely]] {
+      const uint64_t m = page.find("<saml-message>");
+      Line line;
+      line << "the single sign-on did not succeed";
+      if (m != StringView::npos) {
+        const StringView text = page.substr(m + 14);
+        const uint64_t close = text.find('<');
+        if (close != StringView::npos) line << ": " << text.first(close).trimmed();
+      }
+      answer.wipe();
+      return fail(TunnelError::Authentication, line.view());
+    }
+    log("the single sign-on finished in the browser");
+  } else {
+    log("there is no browser here for the single sign-on; asking for its result");
+    String prompt(alloc_);
+    ok = prompt.append("This server signs in through a web page. Open this address in a web browser and sign in:\n\n") &&
+         prompt.append(url.view()) &&
+         prompt.append("\n\nAt the end the server shows a ") && prompt.append(cookie_name) &&
+         prompt.append(" (in the page's source, or in the globalprotectcallback: address it opens). Paste it here.");
+    if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+    if (!env_.secrets->ask("Single sign-on", prompt.view(), false, &answer)) [[unlikely]] return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+  }
   // The callback address: globalprotectcallback:<base64 of the page's XML>
   StringView pasted = answer.view().trimmed();
   String decoded(alloc_);
   if (pasted.starts_with("globalprotectcallback:")) {
     const StringView b64 = pasted.substr(22);
-    if (b64.size() < 64 * 1024) {
-      uint8_t buffer[48 * 1024];
-      const int64_t n = crypto::base64_decode(b64.data(), b64.size(), buffer, sizeof buffer);
-      if (n > 0 && decoded.assign(StringView(ConstByteView(buffer, static_cast<uint64_t>(n))))) pasted = decoded.view();
-      ipsec::wipe_bytes(ByteView(buffer));
+    ByteBuffer buffer(alloc_);
+    if (b64.size() < 64 * 1024 && buffer.put_zeros(b64.size())) {
+      const int64_t n = crypto::base64_decode(b64.data(), b64.size(), buffer.writable_view().data(), buffer.size());
+      if (n > 0 && decoded.assign(StringView(buffer.view().first(static_cast<uint64_t>(n))))) pasted = decoded.view();
+      ipsec::wipe_bytes(buffer.writable_view());
     }
   }
   String saml_user(alloc_);
   if (!parse_saml_paste(pasted, cookie_name, &alt_name_, &alt_secret_, &saml_user)) [[unlikely]] {
     answer.wipe();
     decoded.wipe();
-    return fail(TunnelError::Authentication, "what was pasted holds no prelogin-cookie or portal-userauthcookie");
+    return fail(TunnelError::Authentication, from_browser ? "the single sign-on's final page holds no prelogin-cookie or portal-userauthcookie"
+                                                    : "what was pasted holds no prelogin-cookie or portal-userauthcookie");
   }
   answer.wipe();
   decoded.wipe();
