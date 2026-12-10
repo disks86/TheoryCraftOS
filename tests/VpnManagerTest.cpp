@@ -216,6 +216,8 @@ struct ScriptTunnel final : IVpnTunnel {
   bool* drop;   // set by the test: the server goes away
   bool movable = false;   // network_changed() carries on over the new network (as IKEv2 with MOBIKE does)
   std::vector<INetworkStack*>* moves = nullptr;
+  bool* redirect = nullptr;   // set by the test: the server sends the tunnel to 198.51.100.7 (by name), which gives another address
+  INetworkStack* redirected_over = nullptr;
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
   bool network_changed(INetworkStack& transport) override {
     if (moves) moves->push_back(&transport);
@@ -261,6 +263,20 @@ struct ScriptTunnel final : IVpnTunnel {
       }
       env.sink->log("handshake done");
       state_ = TunnelState::Up;
+    } else if (state_ == TunnelState::Up && redirect && *redirect) {
+      *redirect = false;
+      IpAddress target;
+      if (!env.locator || !env.locator->resolve("198.51.100.7", &target)) {
+        failed(TunnelError::Unreachable, "The new server's name was not found.");
+        return;
+      }
+      redirected_over = env.locator->move_server(target);
+      if (!redirected_over) {
+        failed(TunnelError::Unreachable, "No network reaches the new server.");
+        return;
+      }
+      env.transport = redirected_over;
+      given.ipv4 = Ipv4Address::make(10, 99, 0, 3);
     } else if (state_ == TunnelState::Up && drop && *drop) {
       state_ = TunnelState::Failed;
       error_ = TunnelError::Timeout;
@@ -332,7 +348,7 @@ struct Bed {
   VpnManager manager{a, stacks, profiles, random, nullptr, known};
   Prompter prompter;
   std::vector<std::vector<uint8_t>> sent;
-  bool drop = false;
+  bool drop = false, redirect = false;
   bool need_password = false, check_identity = false;
   bool full_tunnel_from_server = true;
   bool movable = false;
@@ -366,6 +382,7 @@ struct Bed {
     UniquePointer<ScriptTunnel> t = UniquePointer<ScriptTunnel>::make(*env.allocator, env);
     t->sent = &bed.sent;
     t->drop = &bed.drop;
+    t->redirect = &bed.redirect;
     t->movable = bed.movable;
     t->moves = &bed.moves;
     bed.transports.push_back(env.transport);
@@ -560,6 +577,41 @@ static void test_network_change() {
   }
 }
 
+static void test_redirected_server() {
+  // A tunnel the server sends to another server (IKEv2 redirects): the name is looked up over the physical network, the new server is kept
+  // out of the tunnel (also by the kill switch), the old one no longer, and the new addresses the tunnel was given are applied.
+  Bed bed;
+  const uint32_t id = bed.add("Redirected", {{keys::kKillSwitch, "1"}});
+  bed.manager.connect(id);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+  NetworkStack* phys = bed.stacks.at(0);
+  const int32_t index = bed.manager.tunnel_stack_index();
+  CHECK(index >= 0);
+  NetworkStack* vpn = bed.stacks.at(static_cast<uint32_t>(index));
+  const IpAddress moved_to(Ipv4Address::make(198, 51, 100, 7));
+  CHECK(bed.stacks.route(kServer) == phys && bed.stacks.route(moved_to) == vpn);
+  bed.redirect = true;
+  CHECK(bed.run_until([&] { return bed.manager.status().addresses.ipv4 == Ipv4Address::make(10, 99, 0, 3); }, 3000));
+  CHECK(bed.stacks.route(moved_to) == phys && bed.stacks.route(kServer) == vpn);
+  CHECK(bed.state() == VpnState::Connected && bed.tunnels_made == 1);
+  List<String> log(bed.a);
+  bed.manager.log_lines(&log);
+  bool sent = false, changed = false;
+  for (const String& line : log) {
+    sent |= str(line.view()) == "The server sent the connection to another server.";
+    changed |= str(line.view()) == "The connection's addresses changed.";
+  }
+  CHECK(sent && changed);
+  // The connection drops: connecting again starts from the configured server.
+  bed.drop = true;
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Reconnecting; }, 3000));
+  bed.drop = false;
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected && bed.tunnels_made == 2; }, 10000));
+  CHECK(bed.stacks.route(kServer) == phys);
+  bed.manager.disconnect();
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+}
+
 static void test_secrets() {
   Bed bed;
   bed.need_password = true;
@@ -724,6 +776,7 @@ int main() {
   test_split_tunnel();
   test_reconnect_and_kill_switch();
   test_network_change();
+  test_redirected_server();
   test_secrets();
   test_identity();
   test_service();

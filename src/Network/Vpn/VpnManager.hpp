@@ -47,7 +47,7 @@
 
 namespace network::vpn {
 
-class VpnManager final : public ISecretSource {
+class VpnManager final : public ISecretSource, public IServerLocator {
  public:
   using TunnelFactory = UniquePointer<IVpnTunnel> (*)(const TunnelEnvironment& env, void* context);
   static constexpr uint32_t kMaxRetryMs = 60000;
@@ -96,6 +96,9 @@ class VpnManager final : public ISecretSource {
   bool secret(StringView name, String* out) override;
   bool ask(StringView title, StringView prompt, bool hidden, String* answer) override;
   bool confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) override;
+  // IServerLocator (a tunnel the server redirects; on the VPN thread).
+  bool resolve(StringView name, IpAddress* out) override;
+  INetworkStack* move_server(const IpAddress& server) override;
 
  private:
   enum class Request : uint8_t { None, Connect, Disconnect };
@@ -113,6 +116,7 @@ class VpnManager final : public ISecretSource {
   void add_log_parts(StringView a, StringView b);
   bool build_routing(TunnelRouting* routing, bool up) const;
   bool resolve_server(IpAddress* out);
+  bool resolve_host(StringView host, IpAddress* out);
   uint64_t now_ms() const;
 
   allocators::IAllocator& allocator_;
@@ -156,6 +160,7 @@ class VpnManager final : public ISecretSource {
   uint64_t route_check_ms_ = 0;               // when to see again which physical network reaches the server
   bool cancelled_ = false;                   // the user cancelled a question: no reconnecting
   TunnelRouting routing_scratch_;            // (large: kept off the thread's stack)
+  TunnelAddresses applied_;                  // what the tunnel gave when apply_up() last ran (a change while up is applied again)
 
   // What status() reports (under status_lock_).
   mutable kernel::Mutex status_lock_;

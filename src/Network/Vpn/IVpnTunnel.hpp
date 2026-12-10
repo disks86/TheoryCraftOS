@@ -77,6 +77,20 @@ class ISecretSource {
   ~ISecretSource() = default;
 };
 
+// Where the server is, for a tunnel the server sends elsewhere (IKEv2 redirects, RFC 5685). Answered by VpnManager on its own thread.
+class IServerLocator {
+ public:
+  // Resolves a host name over the physical networks (never through the tunnel). False if it was not found. May block for a DNS lookup.
+  virtual bool resolve(StringView name, IpAddress* out) = 0;
+  // From now on the tunnel talks to `server` instead of the server it was given: it is kept out of the tunnel's routes as the first one
+  // was. Returns the physical stack that reaches it (it outlives the tunnel), or null if none does.
+  virtual INetworkStack* move_server(const IpAddress& server) = 0;
+
+ protected:
+  IServerLocator() = default;
+  ~IServerLocator() = default;
+};
+
 struct VpnProfile;
 
 // Everything a tunnel is given. Pointers, all set (they outlive the tunnel), except where said.
@@ -90,6 +104,7 @@ struct TunnelEnvironment {
   ITunnelSink* sink = nullptr;
   ISecretSource* secrets = nullptr;
   crypto::IRandom* random = nullptr;        // for keys and nonces
+  IServerLocator* locator = nullptr;        // (null: a tunnel that is redirected stays on env.transport and cannot look up names)
   const crypto::TrustStore* trust = nullptr;   // the system's root certificates (null: none)
   // Seconds since 1970 (certificate dates, WireGuard's TAI64N timestamps). Null: no wall clock (date checks are skipped, and
   // WireGuard counts from the transport's clock plus `boot_seconds`).

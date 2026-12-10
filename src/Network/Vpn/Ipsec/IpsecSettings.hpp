@@ -34,6 +34,12 @@
 //                       showed (default: the IKE server's name, as for remote_id).
 //   mobike              "1" (default): MOBIKE (RFC 4555) when the server supports it: the connection survives a change of this end's
 //                       address or network (UPDATE_SA_ADDRESSES); IKE moves to the NAT-T port after IKE_SA_INIT.
+//   ipcomp              "1": IP payload compression (IPComp, RFC 3173, with DEFLATE, RFC 2394) when the server agrees: packets of 90 bytes
+//                       or more that DEFLATE makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted
+//                       traffic, which is mostly compressed already, and costs time on every packet).
+//   redirect            "1" (default): follow the server's redirects to another gateway (RFC 5685), in IKE_SA_INIT (checked against
+//                       this end's nonce), in IKE_AUTH (after the server's AUTH is verified) and while connected. The new gateway must
+//                       prove the same identity as the configured one; at most 5 redirects in 5 minutes.
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
@@ -61,6 +67,8 @@ constexpr const char* kLocalId = "local_id";
 constexpr const char* kEapIdentity = "eap_identity";
 constexpr const char* kEapServerName = "eap_server_name";
 constexpr const char* kMobike = "mobike";
+constexpr const char* kIpcomp = "ipcomp";
+constexpr const char* kRedirect = "redirect";
 constexpr const char* kIke = "ike";
 constexpr const char* kEsp = "esp";
 constexpr const char* kForceEncap = "force_encap";

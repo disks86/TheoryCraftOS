@@ -22,7 +22,8 @@
 // configuration payload, narrowed traffic selectors, CREATE_CHILD_SA rekeys of both kinds (answered, and an ESP rekey started here),
 // INFORMATIONAL liveness checks and DELETE, EAP-TLS (RFC 5216 over the TLS 1.2 test server of OpenConnectTestTls.hpp, RFC 9190 over the
 // TLS 1.3 one of VpnTlsServer.hpp, fragmented both ways), and MOBIKE (RFC 4555: the client's address is believed only from
-// UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
+// UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own), redirects (RFC 5685: in
+// IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE (RFC 3173, RFC 2394). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
 // HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP.
 #pragma once
 #include "IpsecTestServer.hpp"
@@ -31,6 +32,8 @@
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
+#include "Media/Zlib.hpp"
+#include <functional>
 
 namespace ipsectest {
 
@@ -66,6 +69,16 @@ struct Ikev2ServerConfig {
   bool mobike_bad_cookie2 = false;     // answer it with a COOKIE2 that is not the client's
   bool mobike_refuse = false;          // answer it with UNACCEPTABLE_ADDRESSES
   bool additional_address = false;     // ADDITIONAL_IP4_ADDRESS 10.0.0.9 in IKE_AUTH
+  // Redirects (RFC 5685), sent only to a client that supports them
+  enum class Redirect { None, SaInit, Auth };
+  Redirect redirect = Redirect::None;  // where (an INFORMATIONAL one: send_redirect())
+  int redirect_times = 1;              // how many of them (each IKE_SA_INIT or IKE_AUTH redirected until they are used up)
+  std::string redirect_fqdn;           // the new gateway by name (else by address)
+  bool redirect_alternate = true;      // by address: 10.0.0.3 while this end is 10.0.0.2, else 10.0.0.2
+  bool redirect_bad_nonce = false;     // IKE_SA_INIT: a nonce that is not the client's
+  // IPComp
+  bool ipcomp = false;                 // accept IPCOMP_SUPPORTED with DEFLATE
+  bool ipcomp_compress = true;         // compress what goes to the client (else only decompress)
 };
 
 class Ikev2Server {
@@ -78,6 +91,11 @@ class Ikev2Server {
   bool ike_deleted = false, client_nat = false, client_signed = false;
   int address_updates = 0, cookie2_answered = 0, eap_tls_fragments_in = 0, eap_tls_fragments_out = 0, naks = 0;
   bool client_mobike = false;
+  // redirects and IPComp
+  int redirects_sent = 0, sa_inits = 0, ipcomp_in = 0, ipcomp_out = 0, ipcomp_bad = 0;
+  bool client_redirect_supported = false;
+  Bytes redirected_from;                 // the REDIRECTED_FROM data of the last IKE_SA_INIT (empty: none)
+  std::function<void()> on_redirect;     // called right after a redirect is sent
   IpAddress client_address() const { return client_; }
   Ikev2ServerConfig& config() { return cfg_; }
   Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
@@ -119,6 +137,19 @@ class Ikev2Server {
   bool send_packet(ConstByteView packet) {
     if (dead || !current_) return false;
     const uint8_t next = (packet[0] >> 4) == 6 ? 41 : 4;
+    if (current_->cpi_out && cfg_.ipcomp_compress && packet.size() >= 90) {
+      ByteBuffer z(bed_.lan.alloc);
+      if (media::deflate(packet, &z, 6, bed_.lan.alloc, true) && z.size() + 4 < packet.size()) {
+        Bytes payload{next, 0};
+        w16(payload, current_->cpi_out);
+        payload.insert(payload.end(), z.view().data(), z.view().data() + z.size());
+        last_esp_out = current_->out.seal(108, payload, random_);
+        sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+        ++esp_out;
+        ++ipcomp_out;
+        return true;
+      }
+    }
     last_esp_out = current_->out.seal(next, bytes(packet), random_);
     sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
     ++esp_out;
@@ -143,6 +174,10 @@ class Ikev2Server {
     w16(n, 16393);   // REKEY_SA
     w32(n, current_->in.spi);
     c.add(41, n);
+    if (cfg_.ipcomp && current_->cpi_out) {
+      rekey_->cpi = new_cpi();
+      c.add(41, ipcomp_notify(rekey_->cpi));
+    }
     Bytes spi;
     w32(spi, rekey_->spi);
     c.add(33, sa_chosen(1, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 2, 0));
@@ -163,6 +198,22 @@ class Ikev2Server {
     c.add(41, n);
     send_request(37, c);
   }
+  // Sends the client to another gateway while connected (RFC 5685 5): INFORMATIONAL with REDIRECT and no nonce.
+  void send_redirect() {
+    Chain c;
+    c.add(41, notify(16407, redirect_data(Bytes())));
+    send_request(37, c);
+    ++redirects_sent;
+    if (on_redirect) on_redirect();
+  }
+  // An ESP packet to the client carrying `payload` with next header `next` exactly as given (IPComp tests: wrong CPIs, damaged data).
+  void send_raw_esp(uint8_t next, const Bytes& payload) {
+    if (!current_) return;
+    last_esp_out = current_->out.seal(next, payload, random_);
+    sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
+  }
+  uint16_t client_cpi() const { return current_ ? current_->cpi_out : 0; }
+  uint16_t server_cpi() const { return current_ ? current_->cpi_in : 0; }
   // Ends the connection from this end: DELETE of the IKE SA.
   void send_delete_ike() {
     Chain c;
@@ -173,6 +224,7 @@ class Ikev2Server {
  private:
   struct Child {
     ServerEsp in, out;
+    uint16_t cpi_in = 0, cpi_out = 0;   // IPComp: this end's CPI and the client's
   };
   struct Sa {
     uint64_t spi_i = 0, spi_r = 0;
@@ -185,6 +237,7 @@ class Ikev2Server {
   };
   struct Rekey {
     uint32_t spi = 0;
+    uint16_t cpi = 0;
     Bytes ni;
     Child* old = nullptr;
   };
@@ -228,6 +281,7 @@ class Ikev2Server {
   IpAddress last_from_;
   uint16_t last_port_ = 0;
   Bytes cookie2_;
+  uint16_t auth_client_cpi_ = 0;   // the CPI of the client's IPCOMP_SUPPORTED in IKE_AUTH (0: none)
 
   uint32_t random32() {
     uint8_t b[4];
@@ -235,6 +289,34 @@ class Ikev2Server {
     return r32(b) | 0x1000;
   }
   bool gcm() const { return cfg_.ike_enc == 20; }
+  IpAddress self() const { return v6_ ? IpAddress(bed_.lan.b.configuration6().link_local) : IpAddress(bed_.lan.b.configuration().address); }
+  // REDIRECT's data (RFC 5685 9.2): the new gateway, then `nonce` (only in IKE_SA_INIT).
+  Bytes redirect_data(const Bytes& nonce) const {
+    Bytes d;
+    if (!cfg_.redirect_fqdn.empty()) {
+      d = {3, static_cast<uint8_t>(cfg_.redirect_fqdn.size())};
+      d.insert(d.end(), cfg_.redirect_fqdn.begin(), cfg_.redirect_fqdn.end());
+    } else {
+      const IpAddress me = self();
+      const uint8_t last = !me.v6 && me.ipv4.octets[3] == 3 ? 2 : 3;
+      d = {1, 4, 10, 0, 0, last};
+    }
+    append(d, nonce);
+    return d;
+  }
+  // The client's DEFLATE offer among `p` (its CPI; 0: none).
+  static uint16_t ipcomp_offer(const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() == 7 && r16(&i.second[2]) == 16387 && i.second[6] == 2) return static_cast<uint16_t>(r16(&i.second[4]));
+    return 0;
+  }
+  uint16_t new_cpi() { return static_cast<uint16_t>(300 + random32() % 60000); }
+  static Bytes ipcomp_notify(uint16_t cpi) {
+    Bytes n{0, 0, 0x40, 0x03};
+    w16(n, cpi);
+    n.push_back(2);
+    return n;
+  }
   bool eap() const { return cfg_.auth == Ikev2ServerConfig::Auth::Eap || cfg_.auth == Ikev2ServerConfig::Auth::EapTls; }
   // RFC 7296 2.23: SHA-1(SPIi | SPIr | address | port).
   static Bytes nat_hash(uint64_t spi_i, uint64_t spi_r, const IpAddress& a, uint16_t port) {
@@ -695,6 +777,26 @@ class Ikev2Server {
       sockets_.send_ike(msg2_, client_, on_natt_ ? client_natt_port_ : client_ike_port_, on_natt_);
       return;
     }
+    ++sa_inits;
+    client_redirect_supported = false;
+    redirected_from.clear();
+    for (const auto& i : p) {
+      if (i.first != 41 || i.second.size() < 4) continue;
+      if (r16(&i.second[2]) == 16406) client_redirect_supported = true;
+      if (r16(&i.second[2]) == 16408) redirected_from.assign(i.second.begin() + 4, i.second.end());
+    }
+    const bool may_redirect = client_redirect_supported || !redirected_from.empty();
+    if (cfg_.redirect == Ikev2ServerConfig::Redirect::SaInit && may_redirect && cfg_.redirect_times > 0) {
+      if (const Bytes* ni = find(p, 40)) {
+        Bytes nonce = *ni;
+        if (cfg_.redirect_bad_nonce) nonce[0] ^= 1;
+        --cfg_.redirect_times;
+        ++redirects_sent;
+        notify_only(m, 16407, redirect_data(nonce), 0);
+        if (on_redirect) on_redirect();
+        return;
+      }
+    }
     Bytes cookie_value = hmac(crypto::HashKind::Sha256, cookie_secret_, Bytes(m.begin(), m.begin() + 8));
     cookie_value.resize(16);
     bool cookie_ok = false;
@@ -824,6 +926,8 @@ class Ikev2Server {
     client_mobike = false;
     for (const auto& i : p)
       if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16396) client_mobike = true;
+    auth_client_cpi_ = ipcomp_offer(p);
+    const bool redirect_now = cfg_.redirect == Ikev2ServerConfig::Redirect::Auth && client_redirect_supported && cfg_.redirect_times > 0;
     if (eap()) {
       if (auth) {
         ++auth_failures;
@@ -836,6 +940,15 @@ class Ikev2Server {
       c.add(36, idr_body());
       c.add(37, cat({Bytes{4}, bytes(certs_->at(0))}));
       c.add(39, server_signature_auth());
+      if (redirect_now) {
+        // RFC 5685 6: in the first IKE_AUTH answer, with the server's AUTH and no EAP.
+        --cfg_.redirect_times;
+        ++redirects_sent;
+        c.add(41, notify(16407, redirect_data(Bytes())));
+        respond(*sa_, 35, mid, c, true);
+        if (on_redirect) on_redirect();
+        return;
+      }
       eap_id_ = 1;
       c.add(48, Bytes{1, eap_id_, 0, 5, 1});
       respond(*sa_, 35, mid, c, true);
@@ -864,6 +977,14 @@ class Ikev2Server {
       c.add(37, cat({Bytes{4}, bytes(certs_->at(0))}));
       c.add(39, server_signature_auth());
     }
+    if (redirect_now) {
+      --cfg_.redirect_times;
+      ++redirects_sent;
+      c.add(41, notify(16407, redirect_data(Bytes())));
+      respond(*sa_, 35, mid, c, true);
+      if (on_redirect) on_redirect();
+      return;
+    }
     finish_child(c);
     respond(*sa_, 35, mid, c, true);
   }
@@ -888,10 +1009,16 @@ class Ikev2Server {
     const uint32_t ours = random32();
     Bytes spi;
     w32(spi, ours);
+    const uint16_t cpi = cfg_.ipcomp && auth_client_cpi_ ? new_cpi() : 0;
+    if (cpi) c.add(41, ipcomp_notify(cpi));
     c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, 0));
     c.add(44, ts_client_side());
     c.add(45, ts_server_side());
     current_ = make_child(Bytes(), ni_, nr_, r32(chosen->spi.data()), ours, false);
+    if (cpi) {
+      current_->cpi_in = cpi;
+      current_->cpi_out = auth_client_cpi_;
+    }
     up = true;
   }
   void handle_eap(uint32_t mid, const Bytes& eap) {
@@ -1153,6 +1280,9 @@ class Ikev2Server {
     Bytes spi;
     w32(spi, ours);
     Chain c;
+    const uint16_t their_cpi = cfg_.ipcomp ? ipcomp_offer(p) : 0;
+    const uint16_t cpi = their_cpi ? new_cpi() : 0;
+    if (cpi) c.add(41, ipcomp_notify(cpi));
     c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, group));
     c.add(40, nr);
     if (ke) {
@@ -1166,6 +1296,8 @@ class Ikev2Server {
     c.add(45, *tsr);
     respond(*sa_, 36, mid, c);
     current_ = make_child(shared, *ni, nr, r32(chosen->spi.data()), ours, false);
+    current_->cpi_in = cpi;
+    current_->cpi_out = their_cpi;
     ++child_rekeys;
   }
   void informational(Sa& sa, const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
@@ -1268,6 +1400,14 @@ class Ikev2Server {
       if (offers.size() != 1 || offers[0].spi.size() != 4) return;
       // This end initiated: Ni is its nonce, and the first keys are this end's outbound ones (to the client's new SPI).
       Child* fresh = make_child(Bytes(), rekey_->ni, *nr, rekey_->spi, r32(offers[0].spi.data()), true);
+      if (rekey_->cpi) {
+        // (the client answers with its own CPI when it takes the compression)
+        const uint16_t theirs = ipcomp_offer(p);
+        if (theirs) {
+          fresh->cpi_in = rekey_->cpi;
+          fresh->cpi_out = theirs;
+        }
+      }
       Child* old = rekey_->old;
       current_ = fresh;
       rekey_.reset();
@@ -1348,6 +1488,17 @@ class Ikev2Server {
       uint8_t next = 0;
       if (!c->in.open(packet, &payload, &next)) return;
       ++esp_in;
+      if (next == 108) {
+        ByteBuffer out(bed_.lan.alloc);
+        if (!c->cpi_in || payload.size() < 4 || r16(&payload[2]) != c->cpi_in ||
+            !media::inflate(ConstByteView(payload.data() + 4, payload.size() - 4), &out, 65535, true)) {
+          ++ipcomp_bad;
+          return;
+        }
+        ++ipcomp_in;
+        next = payload[0];
+        payload.assign(out.view().data(), out.view().data() + out.size());
+      }
       if (next == 4 || next == 41) bed_.tunnel_b.deliver(view(payload));
       return;
     }

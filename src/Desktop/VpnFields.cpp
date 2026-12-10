@@ -116,6 +116,7 @@ constexpr VpnField kPppFields[] = {
 };
 
 namespace ik = network::vpn::ipsec::keys;
+// (at most VpnFieldPage::kMaxRows: the key renewal times, ike_rekey_time and esp_rekey_time, are under Advanced)
 constexpr VpnField kIkev2Fields[] = {
     {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "", "=Automatic|eap-mschapv2=User name and password (EAP)|eap-tls=Certificate through EAP (EAP-TLS)|psk=Pre-shared key|certificate=Certificate"},
     {ik::kLocalId, "Your identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
@@ -128,9 +129,9 @@ constexpr VpnField kIkev2Fields[] = {
     {ik::kFragmentation, "Split large IKE messages", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kRsaPss, "Sign with RSA-PSS", VpnFieldKind::Check, kIkev2, "0"},
     {ik::kMobike, "Keep the connection when the network changes (MOBIKE)", VpnFieldKind::Check, kIkev2, "1"},
+    {ik::kRedirect, "Follow the server when it sends the connection to another server", VpnFieldKind::Check, kIkev2, "1"},
+    {ik::kIpcomp, "Compress traffic (IPComp)", VpnFieldKind::Check, kIkev2, "0"},
     {ik::kDpdDelay, "Check the server every (seconds, 0 for never):", VpnFieldKind::Number, kIkev2, "30", "", 5},
-    {ik::kIkeRekeyTime, "Renew the IKE keys every (seconds):", VpnFieldKind::Number, kIkev2, "14400", "", 6},
-    {ik::kEspRekeyTime, "Renew the traffic keys every (seconds):", VpnFieldKind::Number, kIkev2, "3600", "", 6},
 };
 
 namespace ov = network::vpn::openvpn::keys;

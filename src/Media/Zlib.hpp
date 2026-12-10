@@ -52,4 +52,21 @@ bool inflate_message(ConstByteView in, ByteBuffer* out, uint64_t max_output, uin
 // last four bytes (00 00 FF FF) left off. The receiver puts them back and inflates. `level` as for deflate(); matches reach back at most 2^window_bits bytes.
 bool deflate_message(ConstByteView in, ByteBuffer* out, uint32_t level, allocators::IAllocator& allocator, uint32_t window_bits = 15);
 
+// Raw deflate (RFC 1951) of small, independent messages such as network packets (IPComp, RFC 2394), with no allocation per call: the hash
+// chains are this object's own and are reset each time, so one object serves any number of messages, one at a time. Each message becomes
+// one final fixed-Huffman block (or a stored block, when that is smaller), with matches at most `window` bytes back (2048 for IPComp: what
+// Linux and the RFC 2394 receivers decode with).
+class PacketDeflater {
+ public:
+  static constexpr uint32_t kMaxInput = 16384;
+  // Deflates `in` (at most kMaxInput bytes) into `out` (cleared first). `level` 1 to 9 searches harder. False if `in` is too large or memory
+  // ran out.
+  [[nodiscard]] bool compress(ConstByteView in, ByteBuffer* out, uint32_t level = 6, uint32_t window = 2048);
+
+ private:
+  static constexpr uint32_t kHashBits = 12, kNone = 0xFFFF;
+  uint16_t head_[1u << kHashBits];
+  uint16_t chain_[kMaxInput];
+};
+
 }  // namespace media

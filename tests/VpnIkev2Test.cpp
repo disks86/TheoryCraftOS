@@ -23,6 +23,7 @@
 // full and split tunnels, EAP-MSCHAPv2 / PSK / certificates, NAT-T, rekeying under traffic, dead peers, wrong passwords, rogue servers and
 // trust on first use, fragmented IKE_AUTH, tampered and replayed ESP, clean stops, IPv4 and IPv6 outside and inside.
 #include <cstdio>
+#include <map>
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
@@ -34,6 +35,7 @@
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
+#include "Media/Zlib.hpp"
 
 namespace {
 #include "VpnIkev2Certs.inc"
@@ -622,6 +624,7 @@ struct V2 {
   std::unique_ptr<Ikev2Server> server;
   std::unique_ptr<VpnProfile> profile;
   UniquePointer<IVpnTunnel> tunnel;
+  IServerLocator* locator = nullptr;
 
   V2(const Ikev2ServerConfig& config, bool outer_v6 = false) {
     if (outer_v6) bed->run_until([&] { return bed->lan.a.configuration6().link_local_ready && bed->lan.b.configuration6().link_local_ready; }, 5000);
@@ -656,7 +659,9 @@ struct V2 {
   void unset(const char* key) { (void)profile->settings.set(StringView(key), StringView("")); }
   // Starts the client; true once Up (then the test network is brought up with what it was given).
   bool connect(int max_ms = 30000, IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2))) {
-    tunnel = make_ikev2_tunnel(bed->environment(*profile, server_address));
+    TunnelEnvironment env = bed->environment(*profile, server_address);
+    env.locator = locator;
+    tunnel = make_ikev2_tunnel(env);
     if (!tunnel) return false;
     bed->client = tunnel.get();
     if (!tunnel->start()) return false;
@@ -1120,6 +1125,356 @@ static void test_ikev2_mobike_address_change() {
   if (v.tunnel->state() != TunnelState::Up) v.dump();
 }
 
+
+// ---- redirects (RFC 5685)
+
+// What the manager does for a redirected tunnel: names looked up from a table, the moves counted.
+struct TestLocator final : IServerLocator {
+  INetworkStack* stack = nullptr;
+  std::map<std::string, IpAddress> names;
+  std::vector<IpAddress> moves;
+  bool resolve(StringView name, IpAddress* out) override {
+    auto it = names.find(std::string(name.data(), name.size()));
+    if (it == names.end()) return false;
+    *out = it->second;
+    return true;
+  }
+  INetworkStack* move_server(const IpAddress& server) override {
+    moves.push_back(server);
+    return stack;
+  }
+};
+
+// The server's stack takes another address: the gateway the client was sent to.
+static void move_server(V2& v, uint8_t last) {
+  IpConfiguration c = v.bed->lan.b.configuration();
+  c.address = Ipv4Address::make(10, 0, 0, last);
+  v.bed->lan.b.configure(c);
+}
+
+static Ikev2ServerConfig redirect_config(Ikev2ServerConfig::Redirect where) {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.redirect = where;
+  return cfg;
+}
+
+static void test_ikev2_redirect_sa_init() {
+  {
+    // IKE_SA_INIT answered with REDIRECT: the client goes to 10.0.0.3 with REDIRECTED_FROM 10.0.0.2 and connects there.
+    V2 v(redirect_config(Ikev2ServerConfig::Redirect::SaInit));
+    TestLocator locator;
+    locator.stack = &v.bed->lan.a;
+    v.locator = &locator;
+    v.server->on_redirect = [&] { move_server(v, 3); };
+    CHECK_UP(v);
+    CHECK(v.server->redirects_sent == 1 && v.server->sa_inits == 2);
+    CHECK(v.server->redirected_from == (Bytes{1, 4, 10, 0, 0, 2}));
+    CHECK(!v.server->client_redirect_supported);   // (REDIRECTED_FROM says it instead)
+    CHECK(locator.moves.size() == 1 && locator.moves[0] == IpAddress(Ipv4Address::make(10, 0, 0, 3)));
+    CHECK(v.logged("redirected the connection to 10.0.0.3"));
+    CHECK(v.bed->echo(10000));
+  }
+  {
+    // A REDIRECT whose nonce is not the client's Ni is dropped unseen: the retransmission connects to the same server.
+    Ikev2ServerConfig cfg = redirect_config(Ikev2ServerConfig::Redirect::SaInit);
+    cfg.redirect_bad_nonce = true;
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.server->redirects_sent == 1 && v.server->sa_inits == 2);
+    CHECK(v.server->client_redirect_supported && v.server->redirected_from.empty());
+    CHECK(!v.logged("redirected"));
+  }
+  {
+    // The profile turns redirects off: REDIRECT_SUPPORTED is not sent, so the server does not redirect.
+    V2 v(redirect_config(Ikev2ServerConfig::Redirect::SaInit));
+    v.set(ipsec::keys::kRedirect, "0");
+    CHECK_UP(v);
+    CHECK(v.server->redirects_sent == 0 && !v.server->client_redirect_supported);
+  }
+}
+
+static void test_ikev2_redirect_auth() {
+  {
+    // A REDIRECT in the IKE_AUTH answer, after the server's AUTH: the IKE SA is deleted and the client starts over at the new gateway.
+    V2 v(redirect_config(Ikev2ServerConfig::Redirect::Auth));
+    bool moved = false;
+    v.bed->each_step = [&] {
+      if (!moved && v.server->ike_deleted) {
+        moved = true;
+        move_server(v, 3);
+      }
+    };
+    CHECK_UP(v);
+    v.bed->each_step = nullptr;
+    CHECK(moved && v.server->redirects_sent == 1 && v.server->sa_inits == 2);
+    CHECK(v.server->redirected_from == (Bytes{1, 4, 10, 0, 0, 2}));
+    CHECK(v.logged("redirected the connection to 10.0.0.3"));
+    CHECK(v.bed->echo(10000));
+  }
+  {
+    // EAP: the REDIRECT comes in the first IKE_AUTH answer (with the server's AUTH and no EAP); no IKE SA exists yet to delete.
+    Ikev2ServerConfig cfg = redirect_config(Ikev2ServerConfig::Redirect::Auth);
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    v.server->on_redirect = [&] { move_server(v, 3); };
+    CHECK_UP(v);
+    CHECK(v.server->redirects_sent == 1 && v.server->sa_inits == 2 && v.server->deletes == 0);
+    CHECK(v.logged("redirected the connection to 10.0.0.3"));
+  }
+}
+
+static void test_ikev2_redirect_while_connected() {
+  // RFC 5685 5: an INFORMATIONAL REDIRECT is acknowledged, the old SAs are deleted, and the connection is made again at the new gateway.
+  V2 v(redirect_config(Ikev2ServerConfig::Redirect::None));
+  CHECK_UP(v);
+  CHECK(v.bed->echo(5000));
+  v.server->send_redirect();
+  CHECK(v.bed->run_until([&] { return v.server->ike_deleted; }, 5000));
+  move_server(v, 3);
+  CHECK(v.bed->run_until([&] { return v.server->sa_inits == 2 && v.server->up && v.tunnel->state() == TunnelState::Up; }, 20000));
+  CHECK(v.server->redirected_from == (Bytes{1, 4, 10, 0, 0, 2}));
+  CHECK(v.bed->echo(10000));
+  if (v.tunnel->state() != TunnelState::Up) v.dump();
+}
+
+static void test_ikev2_redirect_names_and_loops() {
+  {
+    // A gateway named by FQDN, looked up through the locator.
+    Ikev2ServerConfig cfg = redirect_config(Ikev2ServerConfig::Redirect::SaInit);
+    cfg.redirect_fqdn = "gw2.example.test";
+    V2 v(cfg);
+    TestLocator locator;
+    locator.stack = &v.bed->lan.a;
+    locator.names["gw2.example.test"] = IpAddress(Ipv4Address::make(10, 0, 0, 3));
+    v.locator = &locator;
+    v.server->on_redirect = [&] { move_server(v, 3); };
+    CHECK_UP(v);
+    CHECK(v.logged("redirected the connection to gw2.example.test (10.0.0.3)"));
+    CHECK(locator.moves.size() == 1);
+  }
+  {
+    // A name that cannot be looked up (no locator): Unreachable.
+    Ikev2ServerConfig cfg = redirect_config(Ikev2ServerConfig::Redirect::SaInit);
+    cfg.redirect_fqdn = "gw2.example.test";
+    V2 v(cfg);
+    CHECK(!v.connect(10000));
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // No network reaches the new gateway: Unreachable.
+    V2 v(redirect_config(Ikev2ServerConfig::Redirect::SaInit));
+    TestLocator locator;   // (stack null)
+    v.locator = &locator;
+    CHECK(!v.connect(10000));
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // Gateways that keep sending the client back and forth: given up after 5 redirects (RFC 5685 7).
+    Ikev2ServerConfig cfg = redirect_config(Ikev2ServerConfig::Redirect::SaInit);
+    cfg.redirect_times = 100;
+    V2 v(cfg);
+    bool at_three = false;
+    v.server->on_redirect = [&] {
+      at_three = !at_three;
+      move_server(v, at_three ? 3 : 2);
+    };
+    CHECK(!v.connect(30000));
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Protocol);
+    CHECK(v.server->redirects_sent == 6);
+    CHECK(v.logged("more than 5 times"));
+  }
+}
+
+// ---- IPComp (RFC 3173, DEFLATE)
+
+static void test_packet_deflate() {
+  VpnBed bed;
+  allocators::IAllocator& alloc = bed.lan.alloc;
+  auto round_trip = [&](const Bytes& in) {
+    media::PacketDeflater d;
+    ByteBuffer z(alloc), back(alloc);
+    if (!d.compress(view(in), &z)) return false;
+    if (!media::inflate(z.view(), &back, 65535, true)) return false;
+    return back.size() == in.size() && (in.empty() || std::memcmp(back.view().data(), in.data(), in.size()) == 0);
+  };
+  CHECK(round_trip(Bytes()));
+  CHECK(round_trip(Bytes{42}));
+  Bytes text;
+  for (int i = 0; i < 1400; ++i) text.push_back(static_cast<uint8_t>("the quick brown fox "[i % 20]));
+  CHECK(round_trip(text));
+  Bytes noise(1400);
+  TestRandom r(9);
+  r.fill(ByteView(noise.data(), noise.size()));
+  CHECK(round_trip(noise));
+  Bytes big(media::PacketDeflater::kMaxInput, 7);
+  CHECK(round_trip(big));
+  {
+    // Compressible data shrinks; matches never reach further back than the window (here 2048 bytes: a repeat 3000 bytes back is not used).
+    media::PacketDeflater d;
+    ByteBuffer z(alloc);
+    CHECK(d.compress(view(text), &z) && z.size() < text.size() / 4);
+    Bytes far(6000);
+    r.fill(ByteView(far.data(), 3000));
+    std::memcpy(far.data() + 3000, far.data(), 3000);
+    CHECK(d.compress(view(far), &z, 9, 2048) && z.size() > 5000);
+    Bytes too_big(media::PacketDeflater::kMaxInput + 1);
+    CHECK(!d.compress(view(too_big), &z));
+  }
+  {
+    // Truncated and bit-flipped DEFLATE data is refused or decodes to something; it never reads or writes out of bounds.
+    media::PacketDeflater d;
+    ByteBuffer z(alloc), back(alloc);
+    CHECK(d.compress(view(text), &z));
+    const Bytes good(z.view().data(), z.view().data() + z.size());
+    for (size_t n = 0; n < good.size(); ++n) {
+      back.clear();
+      CHECK(!media::inflate(ConstByteView(good.data(), n), &back, 65535, true));
+    }
+    for (size_t bit = 0; bit < good.size() * 8; ++bit) {
+      Bytes bad = good;
+      bad[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+      back.clear();
+      (void)media::inflate(view(bad), &back, 65535, true);
+      CHECK(back.size() <= 65535);
+    }
+  }
+}
+
+static Ikev2ServerConfig ipcomp_config() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.ipcomp = true;
+  return cfg;
+}
+
+static void test_ikev2_ipcomp() {
+  V2 v(ipcomp_config());
+  v.set(ipsec::keys::kIpcomp, "1");
+  v.set(ipsec::keys::kEspRekeyTime, "4");
+  CHECK_UP(v);
+  CHECK(v.logged("IPComp DEFLATE"));
+  CHECK(v.server->client_cpi() >= 256 && v.server->client_cpi() <= 61439 && v.server->server_cpi() != 0);
+  CHECK(v.tunnel->description().contains(StringView("IPComp")));
+  // Compressible traffic both ways: large TCP segments go compressed, small ones (ACKs) as they are.
+  CHECK(v.bed->echo(30000));
+  CHECK(v.bed->udp_round_trip(1200));
+  CHECK(v.server->ipcomp_in > 0 && v.server->ipcomp_out > 0 && v.server->ipcomp_bad == 0);
+  // Compression survives the client's rekey (a new CPI with the new SA) and the server's.
+  const uint16_t first_cpi = v.server->client_cpi();
+  CHECK(v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 10000));
+  CHECK(v.server->client_cpi() != 0 && v.server->client_cpi() != first_cpi);
+  int in = v.server->ipcomp_in, out = v.server->ipcomp_out;
+  CHECK(v.bed->echo(20000));
+  CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out);
+  v.set(ipsec::keys::kEspRekeyTime, "0");
+  v.server->start_child_rekey();
+  CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1 && v.server->child_rekeys >= 2; }, 10000));
+  in = v.server->ipcomp_in;
+  out = v.server->ipcomp_out;
+  CHECK(v.bed->echo(20000));
+  CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out && v.server->ipcomp_bad == 0);
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  if (v.tunnel->state() != TunnelState::Up) v.dump();
+}
+
+static void test_ikev2_ipcomp_damaged() {
+  V2 v(ipcomp_config());
+  v.set(ipsec::keys::kIpcomp, "1");
+  CHECK_UP(v);
+  CHECK(v.bed->echo(5000));
+  // A packet the client will deliver, compressed by hand.
+  const TunnelAddresses& a = v.tunnel->addresses();
+  Bytes inner(400, 0x11);
+  inner[0] = 0x45;
+  inner[2] = 400 >> 8;
+  inner[3] = 400 & 0xFF;
+  inner[8] = 64;
+  inner[9] = 17;
+  inner[12] = 10, inner[13] = 99, inner[14] = 0, inner[15] = 1;
+  std::memcpy(&inner[16], a.ipv4.octets, 4);
+  uint32_t sum = 0;
+  for (int i = 0; i < 20; i += 2) sum += (uint32_t{inner[i]} << 8) | inner[i + 1];
+  sum -= (uint32_t{inner[10]} << 8) | inner[11];
+  while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+  inner[10] = static_cast<uint8_t>(~sum >> 8);
+  inner[11] = static_cast<uint8_t>(~sum);
+  inner[24] = 380 >> 8, inner[25] = 380 & 0xFF;   // UDP length 380 (no checksum)
+  inner[26] = inner[27] = 0;
+  ByteBuffer z(v.bed->lan.alloc);
+  CHECK(media::deflate(view(inner), &z, 6, v.bed->lan.alloc, true));
+  const Bytes deflated(z.view().data(), z.view().data() + z.size());
+  auto ipcomp = [&](uint16_t cpi, const Bytes& data) {
+    Bytes p{4, 0};
+    w16(p, cpi);
+    append(p, data);
+    return p;
+  };
+  auto received = [&] { return v.tunnel->statistics().packets_received; };
+  auto dropped = [&] { return v.tunnel->statistics().packets_dropped; };
+  // Good: delivered.
+  uint64_t before = received();
+  v.server->send_raw_esp(108, ipcomp(v.server->client_cpi(), deflated));
+  CHECK(v.bed->run_until([&] { return received() > before; }, 2000));
+  // Another CPI, a header cut short, truncated or damaged DEFLATE data: dropped, and the tunnel goes on.
+  uint64_t lost = dropped();
+  v.server->send_raw_esp(108, ipcomp(static_cast<uint16_t>(v.server->client_cpi() ^ 1), deflated));
+  CHECK(v.bed->run_until([&] { return dropped() > lost; }, 2000));
+  lost = dropped();
+  v.server->send_raw_esp(108, Bytes{4, 0, 1});
+  CHECK(v.bed->run_until([&] { return dropped() > lost; }, 2000));
+  lost = dropped();
+  v.server->send_raw_esp(108, ipcomp(v.server->client_cpi(), Bytes(deflated.begin(), deflated.begin() + deflated.size() / 2)));
+  CHECK(v.bed->run_until([&] { return dropped() > lost; }, 2000));
+  for (size_t bit = 0; bit < deflated.size() * 8; bit += 7) {
+    Bytes bad = deflated;
+    bad[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    v.server->send_raw_esp(108, ipcomp(v.server->client_cpi(), bad));
+    v.bed->run_until([] { return false; }, 2);
+  }
+  // A compressed packet that inflates to something other than IPv4 or IPv6: dropped.
+  lost = dropped();
+  Bytes wrong = ipcomp(v.server->client_cpi(), deflated);
+  wrong[0] = 17;
+  v.server->send_raw_esp(108, wrong);
+  CHECK(v.bed->run_until([&] { return dropped() > lost; }, 2000));
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->echo(5000));
+}
+
+static void test_ikev2_ipcomp_not_agreed() {
+  {
+    // The profile does not ask for compression: the server's support is not used.
+    V2 v(ipcomp_config());
+    CHECK_UP(v);
+    CHECK(v.server->client_cpi() == 0 && !v.logged("IPComp"));
+    CHECK(v.bed->echo(10000));
+    CHECK(v.server->ipcomp_in == 0 && v.server->ipcomp_out == 0);
+  }
+  {
+    // The server does not take it: plain ESP.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp = false;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK_UP(v);
+    CHECK(v.server->client_cpi() == 0 && !v.logged("IPComp"));
+    CHECK(v.bed->echo(10000));
+  }
+  {
+    // Compression agreed, but the server sends everything uncompressed (allowed, RFC 3173 2.2): it still arrives.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_compress = false;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK_UP(v);
+    CHECK(v.bed->echo(10000));
+    CHECK(v.server->ipcomp_in > 0 && v.server->ipcomp_out == 0);
+  }
+}
+
 static void test_ikev2_mobike_refused() {
   {
     // The server does not support MOBIKE: a changed address ends the tunnel at once (Unreachable), not at the liveness check.
@@ -1343,6 +1698,14 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
       {"test_ikev2_mobike_address_change", test_ikev2_mobike_address_change},
       {"test_ikev2_mobike_refused", test_ikev2_mobike_refused},
+      {"test_ikev2_redirect_sa_init", test_ikev2_redirect_sa_init},
+      {"test_ikev2_redirect_auth", test_ikev2_redirect_auth},
+      {"test_ikev2_redirect_while_connected", test_ikev2_redirect_while_connected},
+      {"test_ikev2_redirect_names_and_loops", test_ikev2_redirect_names_and_loops},
+      {"test_packet_deflate", test_packet_deflate},
+      {"test_ikev2_ipcomp", test_ikev2_ipcomp},
+      {"test_ikev2_ipcomp_damaged", test_ikev2_ipcomp_damaged},
+      {"test_ikev2_ipcomp_not_agreed", test_ikev2_ipcomp_not_agreed},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},

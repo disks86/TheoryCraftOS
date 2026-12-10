@@ -49,7 +49,13 @@ constexpr uint16_t kNotifyInitialContact = 16384, kNotifySetWindowSize = 16385, 
                    kNotifyNatDetectionDestinationIp = 16389, kNotifyCookie = 16390, kNotifyUseTransportMode = 16391, kNotifyRekeySa = 16393,
                    kNotifyEspTfcPaddingNotSupported = 16394, kNotifyNonFirstFragmentsAlso = 16395, kNotifyMobikeSupported = 16396,
                    kNotifyAdditionalIp4Address = 16397, kNotifyAdditionalIp6Address = 16398, kNotifyNoAdditionalAddresses = 16399,
-                   kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431;
+                   kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431,
+                   kNotifyIpcompSupported = 16387, kNotifyRedirectSupported = 16406, kNotifyRedirect = 16407, kNotifyRedirectedFrom = 16408;
+// IPCOMP_SUPPORTED's transform (RFC 7296 3.10.1, RFC 2394): DEFLATE. Its data: CPI (2) | transform (1).
+constexpr uint8_t kIpcompDeflate = 2;
+// The gateway identity types of REDIRECT and REDIRECTED_FROM (RFC 5685 9.2): type (1) | length (1) | identity [| nonce (REDIRECT in
+// IKE_SA_INIT only)].
+constexpr uint8_t kGatewayIpv4 = 1, kGatewayIpv6 = 2, kGatewayFqdn = 3;
 // Error notifications are below 16384.
 constexpr bool notify_is_error(uint16_t type) { return type != 0 && type < 16384; }
 const char* notify_name(uint16_t type);

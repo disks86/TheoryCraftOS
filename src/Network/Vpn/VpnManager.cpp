@@ -44,6 +44,20 @@ constexpr uint32_t kTriesBeforeUp = 3;   // attempts of a connection that never 
 }  // namespace
 
 // The tunnel's packets go to the tunnel interface, its lines to the log.
+namespace {
+bool same_addresses(const TunnelAddresses& a, const TunnelAddresses& b) {
+  bool same = a.ipv4 == b.ipv4 && a.ipv4_prefix == b.ipv4_prefix && a.ipv4_peer == b.ipv4_peer && a.ipv6 == b.ipv6 && a.ipv6_prefix == b.ipv6_prefix &&
+              a.dns_count == b.dns_count && a.route_count == b.route_count && a.excluded_count == b.excluded_count &&
+              a.default_route == b.default_route && a.mtu == b.mtu && a.domain_view() == b.domain_view();
+  for (uint32_t i = 0; same && i < a.dns_count && i < TunnelAddresses::kMaxDns; ++i) same = a.dns[i] == b.dns[i];
+  for (uint32_t i = 0; same && i < a.route_count && i < TunnelAddresses::kMaxRoutes; ++i)
+    same = a.routes[i].address == b.routes[i].address && a.routes[i].length == b.routes[i].length;
+  for (uint32_t i = 0; same && i < a.excluded_count && i < TunnelAddresses::kMaxRoutes; ++i)
+    same = a.excluded[i].address == b.excluded[i].address && a.excluded[i].length == b.excluded[i].length;
+  return same;
+}
+}  // namespace
+
 class VpnManager::Sink final : public ITunnelSink {
  public:
   explicit Sink(VpnManager& manager) : manager_(manager) {}
@@ -288,6 +302,11 @@ void VpnManager::step() {
       was_up_ = true;
       retry_delay_ms_ = 0;
       apply_up();
+    } else if (!same_addresses(tunnel_->addresses(), applied_)) {
+      // (The tunnel connected again by itself, to the server it was redirected to or after reauthentication, and was given other
+      // addresses, or its MTU changed: the interface and the routes follow.)
+      add_log("The connection's addresses changed.");
+      apply_up();
     }
     uint8_t packet[hardware::kEthernetMaxFrame];
     uint32_t length = 0;
@@ -356,6 +375,7 @@ void VpnManager::begin_attempt() {
   env.sink = sink_.get();
   env.secrets = this;
   env.random = &random_;
+  env.locator = this;
   env.trust = trust_;
   env.wall_clock = wall_clock_;
   env.wall_clock_context = wall_clock_context_;
@@ -373,8 +393,9 @@ void VpnManager::begin_attempt() {
   }
 }
 
-bool VpnManager::resolve_server(IpAddress* out) {
-  const StringView host = profile_->host();
+bool VpnManager::resolve_server(IpAddress* out) { return resolve_host(profile_->host(), out); }
+
+bool VpnManager::resolve_host(StringView host, IpAddress* out) {
   Ipv4Address v4;
   Ipv6Address v6;
   if (parse_ipv4(host, &v4)) {
@@ -388,6 +409,30 @@ bool VpnManager::resolve_server(IpAddress* out) {
   if (!stacks_.resolve(host, kResolveTimeoutMs, &v4, nullptr, true)) return false;
   *out = IpAddress(v4);
   return true;
+}
+
+bool VpnManager::resolve(StringView name, IpAddress* out) { return resolve_host(name, out); }
+
+INetworkStack* VpnManager::move_server(const IpAddress& server) {
+  INetworkStack* route = stacks_.route_physical(server);
+  if (!route) return nullptr;
+  server_address_ = server;
+  transport_ = route;
+  __atomic_store_n(&clock_, transport_, __ATOMIC_RELEASE);
+  // The new server stays outside the tunnel, as the first one was: in the routes while up, past the kill switch while blocked.
+  bool blocking = false;
+  {
+    kernel::ScopedMutex lock(status_lock_);
+    blocking = status_.kill_switch_blocking;
+  }
+  TunnelRouting* routing = &routing_scratch_;
+  if (tunnel_up_) {
+    if (build_routing(routing, true)) stacks_.set_tunnel_routing(*routing);
+  } else if (blocking) {
+    if (build_routing(routing, false)) stacks_.set_tunnel_routing(*routing);
+  }
+  add_log("The server sent the connection to another server.");
+  return route;
 }
 
 void VpnManager::end_tunnel(bool tell_server) {
@@ -415,7 +460,8 @@ void VpnManager::end_tunnel(bool tell_server) {
 }
 
 void VpnManager::apply_up() {
-  TunnelAddresses a = tunnel_->addresses();
+  applied_ = tunnel_->addresses();
+  TunnelAddresses a = applied_;
   const VpnSettings& s = profile_->settings;
   // The profile's DNS servers replace the server's; ignore_server_dns drops the server's.
   const StringView own_dns = s.get(keys::kDns);

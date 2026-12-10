@@ -64,6 +64,7 @@ const char* notify_name(uint16_t type) {
     case kNotifyChildSaNotFound: return "CHILD_SA_NOT_FOUND";
     case kNotifyUnacceptableAddresses: return "UNACCEPTABLE_ADDRESSES";
     case kNotifyUnexpectedNatDetected: return "UNEXPECTED_NAT_DETECTED";
+    case kNotifyRedirect: return "REDIRECT";
     default: return notify_is_error(type) ? "an error" : "a status";
   }
 }

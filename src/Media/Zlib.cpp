@@ -487,4 +487,66 @@ static bool deflate_once(ConstByteView in, ByteBuffer* out, uint32_t level, allo
   return w.ok;
 }
 
+bool PacketDeflater::compress(ConstByteView in, ByteBuffer* out, uint32_t level, uint32_t window) {
+  out->clear();
+  if (in.size() > kMaxInput) [[unlikely]] return false;
+  for (uint16_t& h : head_) h = kNone;
+  BitWriter w{out};
+  const uint32_t max_chain = level <= 1 ? 4 : level < 4 ? 16 : level < 7 ? 48 : level == 8 ? 128 : 256;
+  w.bits(1, 1);  // final block
+  w.bits(1, 2);  // fixed Huffman
+  const uint8_t* data = in.data();
+  const uint32_t n = static_cast<uint32_t>(in.size());
+  auto hash = [&](uint32_t pos) { return ((uint32_t{data[pos]} << 10) ^ (uint32_t{data[pos + 1]} << 5) ^ data[pos + 2]) * 2654435761u >> (32 - kHashBits); };
+  auto insert = [&](uint32_t pos) {
+    if (pos + 2 < n) {
+      const uint32_t h = hash(pos);
+      chain_[pos] = head_[h];
+      head_[h] = static_cast<uint16_t>(pos);
+    }
+  };
+  for (uint32_t i = 0; i < n;) {
+    uint32_t best_length = 0, best_distance = 0;
+    if (i + 2 < n) {
+      uint32_t candidate = head_[hash(i)];
+      uint32_t tries = max_chain;
+      const uint32_t limit = n - i < 258 ? n - i : 258;
+      // (positions are inserted in increasing order, so a chain only goes back: candidate < i)
+      while (candidate != kNone && tries-- > 0 && i - candidate <= window) {
+        uint32_t length = 0;
+        while (length < limit && data[candidate + length] == data[i + length]) ++length;
+        if (length > best_length) {
+          best_length = length;
+          best_distance = i - candidate;
+          if (length == limit) break;
+        }
+        candidate = chain_[candidate];
+      }
+    }
+    if (best_length >= 3) {
+      put_match(w, best_length, best_distance);
+      for (uint32_t k = 0; k < best_length; ++k) insert(i + k);
+      i += best_length;
+    } else {
+      put_literal(w, data[i]);
+      insert(i);
+      ++i;
+    }
+  }
+  w.code(0, 7);  // end of block
+  w.flush();
+  if (!w.ok) [[unlikely]] return false;
+  if (out->size() > in.size() + 5) {
+    // (data that does not compress: one stored block is smaller)
+    out->clear();
+    BitWriter s{out};
+    s.bits(1, 1);
+    s.bits(0, 2);
+    s.flush();
+    s.ok = s.ok && out->put16(n) && out->put16(~n & 0xFFFF) && out->append(in);
+    return s.ok;
+  }
+  return true;
+}
+
 }  // namespace media

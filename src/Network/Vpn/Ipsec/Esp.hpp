@@ -28,7 +28,7 @@
 
 namespace network::vpn::ipsec {
 
-constexpr uint8_t kNextHeaderIpv4 = 4, kNextHeaderIpv6 = 41, kNextHeaderUdp = 17, kNextHeaderNone = 59;
+constexpr uint8_t kNextHeaderIpv4 = 4, kNextHeaderIpv6 = 41, kNextHeaderUdp = 17, kNextHeaderNone = 59, kNextHeaderIpcomp = 108;
 constexpr uint32_t kMaxReplayWindow = 1024;
 
 class EspSa {

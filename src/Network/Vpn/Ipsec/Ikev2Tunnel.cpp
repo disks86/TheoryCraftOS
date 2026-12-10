@@ -30,8 +30,16 @@
 //                 MOBIKE (RFC 4555): when this end's address changes, or the manager moves the tunnel to another network
 //                 (network_changed), UPDATE_SA_ADDRESSES with NAT detection and COOKIE2 moves both SAs, turning UDP encapsulation on or
 //                 off as a NAT appears or goes; the server's COOKIE2 checks are answered.
-// Not done: redirects (RFC 5685: not announced, so servers do not send them) and IPComp. The server's ADDITIONAL_*_ADDRESS lists are
-// read but not used: the manager keeps only the configured server address out of the tunnel, so this end never moves to another one.
+//   redirects     (RFC 5685) REDIRECT_SUPPORTED in IKE_SA_INIT; a REDIRECT in the IKE_SA_INIT answer (its nonce must be this end's Ni),
+//                 in the first or last IKE_AUTH answer (once the server's AUTH is verified) or in an INFORMATIONAL request while
+//                 connected sends the connection to the gateway it names (an address, or a name looked up through env.locator), with
+//                 REDIRECTED_FROM; at most 5 redirects in 5 minutes. The new gateway must prove the configured identity.
+//   IPComp        (RFC 3173, DEFLATE as RFC 2394 says, negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the profile asks for it:
+//                 inner packets of 90 bytes or more that DEFLATE makes smaller travel compressed (ESP next header 108); the rest, and
+//                 what the server does not compress, as they are.
+// Not done: the server's ADDITIONAL_*_ADDRESS lists are read but not used: the manager keeps only the server this end talks to out of
+// the tunnel, so this end never moves to another one by itself (a redirect is how a server sends it elsewhere).
+#include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Vpn/IpPacket.hpp"
@@ -103,6 +111,36 @@ constexpr bool is_eap(AuthMethod m) { return m == AuthMethod::EapMsChapV2 || m =
 constexpr uint32_t kEapTlsFragment = 1000, kEapTlsMaxMessage = 128 * 1024;
 constexpr uint8_t kZeroFlags = 0;   // an EAP-TLS message with no flags and no data: an acknowledgement
 
+// RFC 5685 7: at most this many redirects within the period (its MAX_REDIRECTS and REDIRECT_LOOP_DETECT_PERIOD defaults).
+constexpr uint32_t kMaxRedirects = 5;
+constexpr uint64_t kRedirectPeriodMs = 300000;
+// IPComp: packets smaller than this are not worth compressing (Linux's DEFLATE threshold); CPIs this end picks (RFC 3173 3.3: 256-61439).
+constexpr uint32_t kIpcompThreshold = 90;
+constexpr uint32_t kCpiFirst = 256, kCpiLast = 61439;
+
+// The gateway of a REDIRECT or REDIRECTED_FROM notify (RFC 5685 9.2): its identity, and the nonce after it (REDIRECT in IKE_SA_INIT).
+struct Gateway {
+  uint8_t type = 0;
+  ConstByteView identity, nonce;
+};
+bool parse_gateway(ConstByteView data, Gateway* out) {
+  if (data.size() < 2) [[unlikely]] return false;
+  out->type = data[0];
+  const uint32_t length = data[1];
+  if (length > data.size() - 2) [[unlikely]] return false;
+  out->identity = data.subview(2, length);
+  out->nonce = data.subview(2 + length);
+  if (out->type == kGatewayIpv4) return length == 4;
+  if (out->type == kGatewayIpv6) return length == 16;
+  if (out->type != kGatewayFqdn || length == 0) [[unlikely]] return false;
+  // (a host name: letters, digits, '-', '.', '_')
+  for (uint8_t c : out->identity) {
+    const bool ok = uint32_t((c | 0x20) - 'a') < 26 || uint32_t(c - '0') < 10 || c == '-' || c == '.' || c == '_';
+    if (!ok) [[unlikely]] return false;
+  }
+  return true;
+}
+
 // An address as text, for the log.
 uint32_t address_text(const IpAddress& address, ArrayView<char> out) {
   const Identity id = identity_from_address(address);
@@ -172,6 +210,7 @@ struct IkeSa {
 struct ChildSa {
   EspSa in, out;   // in.spi(): this end's SPI; out.spi(): the server's
   Suite suite;
+  uint16_t cpi_in = 0, cpi_out = 0;   // IPComp (DEFLATE): this end's CPI and the server's; 0: none
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
@@ -197,7 +236,7 @@ class Ikev2Tunnel final : public IVpnTunnel {
   explicit Ikev2Tunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), password_(alloc_), psk_(alloc_), user_(alloc_), eap_identity_(alloc_), local_certs_(alloc_), key_(alloc_),
         server_certs_(alloc_), cookie_(alloc_), message1_(alloc_), message2_(alloc_), pending_(alloc_), scratch_(alloc_), joined_(alloc_), build_(alloc_),
-        body_(alloc_), body2_(alloc_), assembly_(alloc_), identity_(alloc_) {}
+        body_(alloc_), body2_(alloc_), compressed_(alloc_), inflated_(alloc_), assembly_(alloc_), identity_(alloc_) {}
   // (destroyed through UniquePointer::make_as's destroyer for this class: the interface's destructor is protected and not virtual)
   ~Ikev2Tunnel() {
     wipe_bytes(password_.writable_view());
@@ -242,6 +281,12 @@ class Ikev2Tunnel final : public IVpnTunnel {
   void nat_detection_hash(const IpAddress& address, uint16_t port, uint8_t (&out)[20]) const;
   bool send_auth_final();
   void handle_auth_final(const Payloads& p);
+  bool redirect_in(const Payloads& p, bool delete_sa);
+  void follow_redirect(const Gateway& gateway);
+  uint16_t new_cpi();
+  bool offer_ipcomp(ChainBuilder& chain, uint16_t cpi);
+  int ipcomp_chosen(const Payloads& p, uint16_t* cpi) const;
+  bool use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi);
   bool complete_child(const Payloads& p);
   bool check_server(const Payloads& p, bool msk_auth);
   bool auth_octets(const IkeSa& sa, bool ours, ConstByteView id_body, ByteBuffer* out);
@@ -307,7 +352,8 @@ class Ikev2Tunnel final : public IVpnTunnel {
   CertificateSet local_certs_;
   LocalKey key_;
   StringView ca_pem_, server_name_;
-  bool force_encap_ = false, fragmentation_ = true, request_ipv6_ = true, rsa_pss_ = false, mobike_wanted_ = true;
+  bool force_encap_ = false, fragmentation_ = true, request_ipv6_ = true, rsa_pss_ = false, mobike_wanted_ = true, ipcomp_wanted_ = false,
+       redirect_wanted_ = true, local_id_from_address_ = false;
   StringView eap_server_name_;
   uint16_t nat_port_ = 4500;
   uint32_t keepalive_ms_ = 20000, dpd_delay_ms_ = 30000, dpd_timeout_ms_ = 150000, retransmit_ms_ = 2000, retransmit_tries_ = 5;
@@ -343,6 +389,13 @@ class Ikev2Tunnel final : public IVpnTunnel {
   uint32_t server_additional_addresses_ = 0;
   uint8_t server_idr_[4 + Identity::kMaxBytes] = {};
   uint32_t server_idr_bytes_ = 0;
+  // redirects (RFC 5685)
+  IpAddress redirected_from_;   // the gateway that sent this end here (unspecified: not redirected)
+  uint64_t redirect_ms_[kMaxRedirects] = {};
+  uint32_t redirects_ = 0;
+  // IPComp
+  uint16_t initial_child_cpi_ = 0;
+  UniquePointer<media::PacketDeflater> deflater_;
 
   // SAs
   UniquePointer<IkeSa> ike_, old_ike_;
@@ -362,13 +415,14 @@ class Ikev2Tunnel final : public IVpnTunnel {
     DhKey dh;
     uint8_t nonce[kNonceBytes] = {};
     uint32_t new_spi = 0, old_spi = 0;
+    uint16_t new_cpi = 0;
     uint64_t new_ike_spi = 0;
   } pending_;
   bool want_dpd_ = false, want_rekey_child_ = false, want_create_child_ = false, want_rekey_ike_ = false;
   uint32_t want_delete_child_ = 0;   // this end's inbound SPI of a replaced child, to delete
   bool want_delete_old_ike_ = false, stopping_ = false;
 
-  ByteBuffer scratch_, joined_, build_, body_, body2_;
+  ByteBuffer scratch_, joined_, build_, body_, body2_, compressed_, inflated_;
   FragmentAssembly assembly_;
   tls::ClientIdentity identity_;   // EAP-TLS: the client certificate and key
   uint8_t receive_buffer_[2048] = {};
@@ -427,6 +481,8 @@ bool Ikev2Tunnel::configure() {
   request_ipv6_ = s.get_bool(ipsec::keys::kRequestIpv6, true);
   rsa_pss_ = s.get_bool(ipsec::keys::kRsaPss, false);
   mobike_wanted_ = s.get_bool(ipsec::keys::kMobike, true);
+  ipcomp_wanted_ = s.get_bool(ipsec::keys::kIpcomp, false);
+  redirect_wanted_ = s.get_bool(ipsec::keys::kRedirect, true);
   eap_server_name_ = s.get(ipsec::keys::kEapServerName).trimmed();
   if (eap_server_name_.empty()) eap_server_name_ = server_name_;
   nat_port_ = static_cast<uint16_t>(s.get_uint(ipsec::keys::kNatTPort, 4500, 65535));
@@ -598,7 +654,11 @@ void Ikev2Tunnel::begin_handshake() {
     return;
   }
   if (!transport_.raw_esp()) force_encap_ = true;   // (no raw socket for ESP: everything goes in UDP)
-  if (local_id_.empty()) local_id_ = identity_from_address(transport_.local_address());
+  // (an identity taken from this end's address follows it to another network or gateway)
+  if (local_id_.empty() || local_id_from_address_) {
+    local_id_ = identity_from_address(transport_.local_address());
+    local_id_from_address_ = true;
+  }
   spi_i_ = new_spi64();
   group_ = ike_proposals_.items[0].groups[0];
   if (!env_.random->fill(ByteView(ni_))) {
@@ -658,6 +718,14 @@ bool Ikev2Tunnel::send_sa_init() {
   if (fragmentation_) ok &= build_notify(&body_, 0, {}, kNotifyFragmentationSupported, {}) && chain.add(kPayloadNotify, body_.view());
   const uint8_t hashes[6] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512};
   ok &= build_notify(&body_, 0, {}, kNotifySignatureHashAlgorithms, ConstByteView(hashes)) && chain.add(kPayloadNotify, body_.view());
+  if (!redirected_from_.is_unspecified()) {
+    // REDIRECTED_FROM: the gateway that sent this end here (it also says that this end supports redirects, RFC 5685 3).
+    uint8_t from[2 + 16] = {redirected_from_.v6 ? kGatewayIpv6 : kGatewayIpv4, static_cast<uint8_t>(redirected_from_.v6 ? 16 : 4)};
+    ByteView(from).subview(2, from[1]).copy_from(redirected_from_.v6 ? ConstByteView(redirected_from_.ipv6.bytes) : ConstByteView(redirected_from_.ipv4.octets));
+    ok &= build_notify(&body_, 0, {}, kNotifyRedirectedFrom, ConstByteView(from, 2u + from[1])) && chain.add(kPayloadNotify, body_.view());
+  } else if (redirect_wanted_) {
+    ok &= build_notify(&body_, 0, {}, kNotifyRedirectSupported, {}) && chain.add(kPayloadNotify, body_.view());
+  }
   if (!ok) {
     fail(TunnelError::Internal, "out of memory");
     return false;
@@ -695,6 +763,13 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
     if (p.items[i].type != kPayloadNotify) continue;
     Notify n;
     if (!parse_notify(p.items[i].body, &n)) return;
+    if (n.type == kNotifyRedirect && redirect_wanted_) {
+      // RFC 5685 3: only an answer that carries this end's nonce back counts; anything else is silently dropped.
+      Gateway g;
+      if (!parse_gateway(n.data, &g) || g.nonce.size() != kNonceBytes || !crypto::equal_constant_time(g.nonce.data(), ni_, kNonceBytes)) return;
+      follow_redirect(g);
+      return;
+    }
     if (n.type == kNotifyCookie) {
       if (++cookie_retries_ > 3 || n.data.empty() || n.data.size() > 64) {
         fail(TunnelError::Protocol, "the server keeps asking for a cookie");
@@ -979,6 +1054,10 @@ bool Ikev2Tunnel::send_auth() {
   initial_child_spi_ = new_spi32();
   uint8_t spi[4];
   put32(spi, initial_child_spi_);
+  if (ipcomp_wanted_) {
+    initial_child_cpi_ = new_cpi();
+    ok &= initial_child_cpi_ && offer_ipcomp(chain, initial_child_cpi_);
+  }
   ok &= build_sa(&body_, kProtocolEsp, esp_proposals_, ConstByteView(spi), false) && chain.add(kPayloadSa, body_.view());
   const bool v6 = request_ipv6_ || env_.server_address.v6;
   const TrafficSelectors all = all_traffic(true, v6);
@@ -1104,6 +1183,8 @@ void Ikev2Tunnel::handle_auth_response(const Payloads& p) {
     if (!server_authenticated_) {
       if (!check_server(p, false)) return;
       server_authenticated_ = true;
+      // (RFC 5685 6: with EAP a redirect comes in the first IKE_AUTH answer, which creates no IKE SA yet, or in the last one; not between)
+      if (redirect_in(p, false)) return;
     }
     if (!eap) {
       fail(TunnelError::Protocol, "the server did not start EAP");
@@ -1117,6 +1198,7 @@ void Ikev2Tunnel::handle_auth_response(const Payloads& p) {
     return;
   }
   if (!check_server(p, false)) return;
+  if (redirect_in(p, true)) return;
   (void)complete_child(p);
 }
 
@@ -1561,9 +1643,142 @@ void Ikev2Tunnel::handle_auth_final(const Payloads& p) {
     fail(TunnelError::ServerIdentity, "the server's AUTH after EAP is wrong");
     return;
   }
+  if (redirect_in(p, true)) return;
   (void)complete_child(p);
 }
 
+
+// ---------------------------------------------------------------- redirects (RFC 5685)
+
+// A REDIRECT in an IKE_AUTH answer whose AUTH was just verified: the connection goes to the gateway it names. `delete_sa`: the IKE SA
+// exists (non-EAP, or the last EAP answer) and is deleted first. True if there was one (the caller stops there).
+bool Ikev2Tunnel::redirect_in(const Payloads& p, bool delete_sa) {
+  if (!redirect_wanted_) return false;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || n.type != kNotifyRedirect) continue;
+    Gateway g;
+    if (!parse_gateway(n.data, &g)) [[unlikely]] {
+      fail(TunnelError::Protocol, "the server's redirect is malformed");
+      return true;
+    }
+    if (delete_sa && ike_) (void)send_delete_ike(*ike_);
+    follow_redirect(g);
+    return true;
+  }
+  return false;
+}
+
+// Starts again with IKE_SA_INIT at `gateway` (RFC 5685 3), with REDIRECTED_FROM naming the gateway left. The configured identity and
+// credentials stay: the new gateway must prove the same identity the old one had to.
+void Ikev2Tunnel::follow_redirect(const Gateway& gateway) {
+  const uint64_t now = env_.transport->now_ms();
+  uint32_t recent = 0;
+  for (uint64_t at : redirect_ms_) recent += at != 0 && now - at < kRedirectPeriodMs;
+  if (recent >= kMaxRedirects) [[unlikely]] {
+    fail(TunnelError::Protocol, "the servers redirected the connection more than 5 times in 5 minutes");
+    return;
+  }
+  redirect_ms_[redirects_++ % kMaxRedirects] = now ? now : 1;
+  char name[256];
+  uint32_t name_bytes = 0;
+  IpAddress target;
+  if (gateway.type == kGatewayIpv4) {
+    target = IpAddress(Ipv4Address::make(gateway.identity[0], gateway.identity[1], gateway.identity[2], gateway.identity[3]));
+  } else if (gateway.type == kGatewayIpv6) {
+    Ipv6Address a;
+    ByteView(a.bytes).copy_from(gateway.identity);
+    target = IpAddress(a);
+  } else {
+    name_bytes = static_cast<uint32_t>(gateway.identity.size());
+    ArrayView<char>(name, sizeof name).first(name_bytes).copy_from(StringView(gateway.identity).chars());
+    if (!env_.locator || !env_.locator->resolve(StringView(name, name_bytes), &target)) {
+      Line l;
+      l << "the server redirected the connection to " << StringView(name, name_bytes) << ", whose address could not be found";
+      fail(TunnelError::Unreachable, l.view());
+      return;
+    }
+  }
+  if (!name_bytes) name_bytes = address_text(target, ArrayView<char>(name, sizeof name));
+  if (target.is_unspecified() || target == env_.server_address) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server redirected the connection to an unusable address");
+    return;
+  }
+  INetworkStack* stack = env_.transport;
+  if (env_.locator) stack = env_.locator->move_server(target);
+  if (!stack) {
+    Line l;
+    l << "no network reaches " << StringView(name, name_bytes) << ", where the server redirected the connection";
+    fail(TunnelError::Unreachable, l.view());
+    return;
+  }
+  Line l;
+  l << "IKEv2: the server redirected the connection to " << StringView(name, name_bytes);
+  if (gateway.type == kGatewayFqdn) {
+    char text[64];
+    l << " (" << StringView(text, address_text(target, ArrayView<char>(text, sizeof text))) << ")";
+  }
+  log(l.view());
+  // Everything of the old gateway goes; the handshake starts from the beginning.
+  pending_.purpose = Purpose::None;
+  for (UniquePointer<ChildSa>& c : children_)
+    if (c) remove_child(c.get());
+  ike_ = UniquePointer<IkeSa>();
+  old_ike_ = UniquePointer<IkeSa>();
+  want_dpd_ = want_rekey_child_ = want_create_child_ = want_rekey_ike_ = want_delete_old_ike_ = want_update_ = false;
+  want_delete_child_ = 0;
+  reauth_at_ms_ = 0;
+  wipe_handshake();
+  transport_.close();
+  redirected_from_ = env_.server_address;
+  env_.server_address = target;
+  env_.transport = stack;
+  state_ = TunnelState::Connecting;
+  begin_handshake();
+}
+
+// ---------------------------------------------------------------- IPComp (RFC 3173, RFC 7296 2.22)
+
+// A CPI for an inbound IPComp SA that no other SA of this end uses (0 if random numbers ran out).
+uint16_t Ikev2Tunnel::new_cpi() {
+  for (uint32_t tries = 0; tries < 64; ++tries) {
+    uint8_t r[2];
+    if (!env_.random->fill(ByteView(r))) [[unlikely]] return 0;
+    const uint16_t cpi = static_cast<uint16_t>(kCpiFirst + get16(r) % (kCpiLast - kCpiFirst + 1));
+    bool used = cpi == initial_child_cpi_ || cpi == pending_.new_cpi;
+    for (const UniquePointer<ChildSa>& c : children_) used |= c && c->cpi_in == cpi;
+    if (!used) return cpi;
+  }
+  return 0;
+}
+
+// N(IPCOMP_SUPPORTED) offering DEFLATE with this end's CPI.
+bool Ikev2Tunnel::offer_ipcomp(ChainBuilder& chain, uint16_t cpi) {
+  uint8_t data[3] = {0, 0, kIpcompDeflate};
+  put16(data, cpi);
+  return build_notify(&body_, 0, {}, kNotifyIpcompSupported, ConstByteView(data)) && chain.add(kPayloadNotify, body_.view());
+}
+
+// What a responder answered about IPComp: 0 none, 1 DEFLATE (*cpi the server's CPI), -1 something that was not offered or is malformed.
+int Ikev2Tunnel::ipcomp_chosen(const Payloads& p, uint16_t* cpi) const {
+  int result = 0;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || n.type != kNotifyIpcompSupported) continue;
+    if (result != 0 || n.data.size() != 3 || n.data[2] != kIpcompDeflate || get16(n.data.data()) == 0) [[unlikely]] return -1;
+    *cpi = static_cast<uint16_t>(get16(n.data.data()));
+    result = 1;
+  }
+  return result;
+}
+
+bool Ikev2Tunnel::use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi) {
+  if (!deflater_) deflater_ = UniquePointer<media::PacketDeflater>::make(alloc_);
+  if (!deflater_) [[unlikely]] return false;
+  child->cpi_in = our_cpi;
+  child->cpi_out = their_cpi;
+  return true;
+}
 
 // ---------------------------------------------------------------- the CHILD SA
 
@@ -1776,9 +1991,19 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
       else (void)a.add_route(prefixes[k]);
     }
   }
+  uint16_t their_cpi = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi);
+  if (compression < 0 || (compression > 0 && !ipcomp_wanted_)) {
+    fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
+    return false;
+  }
   ChildSa* child = install_child(suite, initial_child_spi_, get32(spi), true, {}, ConstByteView(ni_), ConstByteView(nr_, nr_bytes_));
   if (!child) {
     fail(TunnelError::Internal, "the ESP keys could not be made");
+    return false;
+  }
+  if (compression > 0 && !use_ipcomp(child, initial_child_cpi_, their_cpi)) {
+    fail(TunnelError::Internal, "out of memory");
     return false;
   }
   current_ = child;
@@ -1791,6 +2016,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   Line d;
   d << "IKEv2 " << encryption_name(ike_->suite.encryption, ike_->suite.key_bits) << "; ESP " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) d << "/" << integrity_name(suite.integrity);
+  if (child->cpi_out) d << ", IPComp";
   if (transport_.encapsulated()) d << ", NAT-T";
   const StringView dv = d.view();
   const uint64_t n = dv.size() < sizeof description_ - 1 ? dv.size() : sizeof description_ - 1;
@@ -1805,8 +2031,14 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   l.num(addresses_.mtu);
   l << (a.default_route ? ", all traffic" : ", split tunnel");
   if (mobike_) l << "; MOBIKE";
+  if (child->cpi_out) {
+    l << "; IPComp DEFLATE, CPI in 0x";
+    l.hex(child->cpi_in, 4) << " out 0x";
+    l.hex(child->cpi_out, 4);
+  }
   log(l.view());
   local_address_ = transport_.local_address();
+  redirected_from_ = IpAddress();   // (a later IKE SA, after reauthentication, announces redirect support again)
   wipe_handshake();
   reauthenticating_ = false;
   state_ = TunnelState::Up;
@@ -1980,12 +2212,16 @@ void Ikev2Tunnel::answer_informational(IkeSa& sa, const Header& h, const Payload
   uint8_t ours[4 * 16];
   uint32_t our_count = 0;
   ConstByteView cookie2;
+  Gateway redirect;
+  bool redirected = false;
   for (uint32_t i = 0; i < p.count; ++i) {
     // MOBIKE (RFC 4555 3.6, 3.7): a COOKIE2 is copied into the answer as it is (a return routability check); a new list of the
     // server's other addresses replaces the old one.
     Notify n;
     if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n)) continue;
     if (n.type == kNotifyCookie2 && n.data.size() >= 8 && n.data.size() <= 64) cookie2 = n.data;
+    // RFC 5685 5: a gateway-initiated redirect names the new gateway and carries no nonce.
+    if (n.type == kNotifyRedirect && !redirected) redirected = parse_gateway(n.data, &redirect) && redirect.nonce.empty();
   }
   if (mobike_) note_mobike(p);
   for (uint32_t i = 0; i < p.count; ++i) {
@@ -2025,6 +2261,12 @@ void Ikev2Tunnel::answer_informational(IkeSa& sa, const Header& h, const Payload
     } else if (&sa == ike_.get()) {
       closed("IKEv2: the server closed the connection");
     }
+    return;
+  }
+  if (redirected && redirect_wanted_ && &sa == ike_.get() && state_ == TunnelState::Up && !stopping_) {
+    // Acknowledged above; the SAs with this gateway go (RFC 5685 5), and the connection is made again with the new one.
+    (void)send_delete_ike(*ike_);
+    follow_redirect(redirect);
     return;
   }
   if (!current_) {
@@ -2151,12 +2393,21 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
     return;
   }
   if (ke && !key_exchange(suite.group)) return;
+  // IPComp: the server's offers (one notify per transform, RFC 7296 2.22); this end takes DEFLATE when the profile wants compression.
+  uint16_t their_cpi = 0;
+  for (uint32_t i = 0; i < p.count && ipcomp_wanted_ && !their_cpi; ++i) {
+    Notify n;
+    if (p.items[i].type == kPayloadNotify && parse_notify(p.items[i].body, &n) && n.type == kNotifyIpcompSupported && n.data.size() == 3 &&
+        n.data[2] == kIpcompDeflate)
+      their_cpi = static_cast<uint16_t>(get16(n.data.data()));
+  }
+  const uint16_t our_cpi = their_cpi ? new_cpi() : 0;
   const uint32_t our_spi = new_spi32();
   build_.clear();
   ChainBuilder chain(build_);
   uint8_t spi[4];
   put32(spi, our_spi);
-  bool ok = build_sa_chosen(&body_, kProtocolEsp, chosen->number, suite, ConstByteView(spi), ke != nullptr) && chain.add(kPayloadSa, body_.view()) &&
+  bool ok = (!our_cpi || offer_ipcomp(chain, our_cpi)) && build_sa_chosen(&body_, kProtocolEsp, chosen->number, suite, ConstByteView(spi), ke != nullptr) && chain.add(kPayloadSa, body_.view()) &&
             chain.add(kPayloadNonce, ConstByteView(nr));
   if (ke) {
     uint8_t ke_head[4] = {0, 0, 0, 0};
@@ -2172,6 +2423,10 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
   ChildSa* child = install_child(suite, our_spi, their_spi, false, ConstByteView(shared, shared_bytes), nonce->body, ConstByteView(nr));
   wipe_bytes(ByteView(shared));
   if (!child) [[unlikely]] return;
+  if (our_cpi && !use_ipcomp(child, our_cpi, their_cpi)) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return;
+  }
   current_ = child;
   tsi_ = our_side;
   tsr_ = server_side;
@@ -2205,6 +2460,11 @@ bool Ikev2Tunnel::start_rekey_child(bool create) {
     uint8_t old[4];
     put32(old, pending_.old_spi);
     ok &= build_notify(&body_, kProtocolEsp, ConstByteView(old), kNotifyRekeySa, {}) && chain.add(kPayloadNotify, body_.view());
+  }
+  pending_.new_cpi = 0;
+  if (ipcomp_wanted_) {
+    pending_.new_cpi = new_cpi();
+    ok &= pending_.new_cpi && offer_ipcomp(chain, pending_.new_cpi);
   }
   uint8_t spi[4];
   put32(spi, pending_.new_spi);
@@ -2268,12 +2528,23 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     }
     pending_.dh.wipe();
   }
+  uint16_t their_cpi = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi);
+  if (compression < 0 || (compression > 0 && !pending_.new_cpi)) {
+    wipe_bytes(ByteView(shared));
+    fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
+    return;
+  }
   if (const Payload* tsi = p.find(kPayloadTsi)) (void)parse_ts(tsi->body, &tsi_);
   if (const Payload* tsr = p.find(kPayloadTsr)) (void)parse_ts(tsr->body, &tsr_);
   ChildSa* child = install_child(suite, pending_.new_spi, get32(spi), true, ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
   wipe_bytes(ByteView(shared));
   if (!child) [[unlikely]] {
     fail(TunnelError::Internal, "the ESP keys could not be made");
+    return;
+  }
+  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi)) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
     return;
   }
   current_ = child;
@@ -2287,6 +2558,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
   l.hex(child->in.spi(), 8) << " out 0x";
   l.hex(child->out.spi(), 8);
   if (pfs_) l << ", PFS " << dh_name(suite.group);
+  if (child->cpi_out) l << ", IPComp";
   log(l.view());
 }
 
@@ -2654,14 +2926,26 @@ void Ikev2Tunnel::handle_esp(ConstByteView packet) {
   }
   last_received_ms_ = env_.transport->now_ms();
   if (next == kNextHeaderNone) return;   // (a dummy packet, RFC 4303 2.6)
+  // (The payload lies inside esp_buffer_, which this tunnel owns: take the same bytes writable for the MSS clamp.)
+  ByteView inner = p.subview(static_cast<uint64_t>(opened.data() - p.data()), opened.size());
+  if (next == kNextHeaderIpcomp) {
+    // IPComp (RFC 3173 2.2): next header (1) | flags (1) | CPI (2) | DEFLATE data, inflated into a whole inner packet of at most 64 KiB.
+    inflated_.clear();
+    if (!c->cpi_in || inner.size() < 4 || get16(inner.data() + 2) != c->cpi_in || !media::inflate(ConstByteView(inner).subview(4), &inflated_, 65535, true))
+        [[unlikely]] {
+      ++stats_.packets_dropped;
+      return;
+    }
+    next = inner[0];
+    inner = inflated_.writable_view();
+  }
   PacketInfo info;
-  if ((next != kNextHeaderIpv4 && next != kNextHeaderIpv6) || !parse_packet(opened, &info) || info.v6 != (next == kNextHeaderIpv6) ||
+  if ((next != kNextHeaderIpv4 && next != kNextHeaderIpv6) || !parse_packet(ConstByteView(inner), &info) || info.v6 != (next == kNextHeaderIpv6) ||
       !selected(tsr_, info.source, info.protocol) || !selected(tsi_, info.destination, info.protocol)) {
     ++stats_.packets_dropped;
     return;
   }
-  // (The payload lies inside esp_buffer_, which this tunnel owns: take the same bytes writable for the MSS clamp.)
-  ByteView packet_view = p.subview(static_cast<uint64_t>(opened.data() - p.data()), info.total_bytes);
+  ByteView packet_view = inner.first(info.total_bytes);
   (void)clamp_mss(packet_view, static_cast<uint16_t>(addresses_.mtu - (info.v6 ? 60 : 40)));
   ++stats_.packets_received;
   stats_.bytes_received += info.total_bytes;
@@ -2693,9 +2977,22 @@ bool Ikev2Tunnel::send_packet(ConstByteView ip_packet) {
   ByteView inner = ByteView(copy).first(packet.size());
   inner.copy_from(packet);
   (void)clamp_mss(inner, static_cast<uint16_t>(addresses_.mtu - (info.v6 ? 60 : 40)));
+  uint8_t next = info.v6 ? kNextHeaderIpv6 : kNextHeaderIpv4;
+  ConstByteView payload(inner);
+  uint8_t compressed[4 + sizeof copy];
+  if (current_->cpi_out && inner.size() >= kIpcompThreshold && deflater_ && deflater_->compress(ConstByteView(inner), &compressed_) &&
+      compressed_.size() + 4 < inner.size()) {
+    // IPComp (RFC 3173 2.2): only when it makes the packet smaller; otherwise it goes as it is.
+    compressed[0] = next;
+    compressed[1] = 0;
+    put16(compressed + 2, current_->cpi_out);
+    ByteView(compressed).subview(4, compressed_.size()).copy_from(compressed_.view());
+    payload = ConstByteView(compressed, 4 + compressed_.size());
+    next = kNextHeaderIpcomp;
+  }
   uint8_t esp[2048 + 128];
   uint32_t length = 0;
-  if (!current_->out.seal(info.v6 ? kNextHeaderIpv6 : kNextHeaderIpv4, ConstByteView(inner), ByteView(esp), &length) ||
+  if (!current_->out.seal(next, payload, ByteView(esp), &length) ||
       !transport_.send_esp(ConstByteView(esp, length))) {
     ++stats_.packets_dropped;
     return false;
