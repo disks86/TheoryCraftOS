@@ -216,6 +216,7 @@ add_executable(BOOTX64
   src/Crypto/Blake2s.cpp
   src/Crypto/X25519.cpp
   src/Crypto/Sha3.cpp
+  src/Crypto/MlKem.cpp
   src/Crypto/BcryptPbkdf.cpp
   src/Crypto/Kdf.cpp
   src/Crypto/Random.cpp
