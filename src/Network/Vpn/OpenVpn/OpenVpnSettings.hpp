@@ -20,8 +20,10 @@
 //
 // Common keys an OpenVPN profile uses: user (auth-user-pass), ca (PEM), cert (PEM, the client certificate; its key is the private_key secret),
 // mtu (tun-mtu), full_tunnel (redirect-gateway in the profile), routes, dns, ignore_server_routes (route-nopull), ignore_server_dns.
-// Secrets: password, private_key (PEM), key_password (an encrypted private_key), tls_auth (the tls-auth / tls-crypt static key file, the
-// tls-crypt-v2 client key, or in static key mode the --secret key), proxy_password.
+// Secrets: password, private_key (PEM), key_password (an encrypted private_key's or the PKCS #12 bundle's password: askpass), pkcs12 (a
+// PKCS #12 bundle, base64: the client certificate, its key and CA certificates, used when there is no cert / private_key), tls_auth (the
+// tls-auth / tls-crypt static key file, the tls-crypt-v2 client key, or in static key mode the --secret key), proxy_password, and the
+// tls-auth keys of other servers named in openvpn_remotes.
 //
 // Values are the profile's text; a key that is absent takes the default given.
 #pragma once
@@ -30,9 +32,18 @@ namespace network::vpn::openvpn::keys {
 
 // "udp" (default) or "tcp" ("udp4", "udp6", "tcp4", "tcp6", "tcp-client" are taken too: the family is the resolved server's).
 constexpr const char* kProto = "openvpn_proto";
-// Further servers to try, in order, when the profile's server cannot be reached (and after a server's RESTART with [N]): one per line,
-// "host [port [udp|tcp]]" (the profile's port and proto when left out).
+// Further servers to try, in order, after the profile's server (and after a server's RESTART with [N]): one per line,
+// "host [port [udp|tcp]] [options]" (the profile's port and proto when left out). The options are what an OpenVPN <connection> block can
+// give a server of its own; left out, the profile's own setting applies:
+//   http-proxy HOST PORT | socks-proxy HOST PORT | direct     the proxy (or none) for this server (its credentials are the profile's)
+//   server-poll-timeout N    explicit-exit-notify N    tun-mtu N    connect-retry N MAX
+//   fragment MAX [mtu] | fragment 0 (off)    mssfix MAX [mtu|fixed] | mssfix - (OpenVPN's default)
+//   tls-wrap none|tls-auth|tls-crypt|tls-crypt-v2 0|1|- SECRET   the control channel's protection, the tls-auth key-direction ("-":
+//                            bidirectional) and the secret that holds its key
 constexpr const char* kRemotes = "openvpn_remotes";
+// The options of the profile's own server, as an openvpn_remotes line gives them after "host port proto" (the server of the first
+// <connection> block). "" (default): the profile's settings.
+constexpr const char* kServerOptions = "openvpn_server_options";
 // The data channel ciphers offered (OpenVPN's data-ciphers, NCP), colon-separated, best first. Default
 // "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305". Known: AES-128-GCM, AES-192-GCM, AES-256-GCM, CHACHA20-POLY1305, AES-128-CBC, AES-192-CBC,
 // AES-256-CBC, BF-CBC.
@@ -53,6 +64,30 @@ constexpr const char* kRemoteCertTls = "openvpn_remote_cert_tls";
 // "C=US, O=Example, CN=server"), "name" (the common name) or "name-prefix" (the common name starts with it).
 constexpr const char* kVerifyX509Name = "openvpn_verify_x509_name";
 constexpr const char* kVerifyX509Type = "openvpn_verify_x509_type";
+// ns-cert-type server: the server's certificate must be one for an SSL server (Netscape's certificate type extension with the SSL server
+// bit, or the TLS Web Server Authentication extended key usage), as OpenVPN 2.5+ checks it. "" (default): not checked.
+constexpr const char* kNsCertType = "openvpn_ns_cert_type";
+// remote-cert-ku: the key usage the server's certificate must have: "*" (any, but present), or hex values separated by spaces, as
+// OpenVPN writes them (digitalSignature 80, nonRepudiation 40, keyEncipherment 20, dataEncipherment 10, keyAgreement 08, ...), of which
+// the certificate must have all the bits of at least one. "" (default): not checked.
+constexpr const char* kRemoteCertKu = "openvpn_remote_cert_ku";
+// remote-cert-eku: an extended key usage the server's certificate must have, as a dotted OID or an OpenSSL name ("serverAuth",
+// "TLS Web Server Authentication", ...). "" (default): not checked.
+constexpr const char* kRemoteCertEku = "openvpn_remote_cert_eku";
+// peer-fingerprint: the SHA-256 fingerprints ("AB:CD:..." , one per line) one of which the server's certificate must have. With no CA,
+// the certificate is then trusted by its fingerprint alone (no chain, no dates), as OpenVPN does.
+constexpr const char* kPeerFingerprint = "openvpn_peer_fingerprint";
+// verify-hash: the fingerprint (one per line) one of which the certificate that issued the server's (depth 1) must have, and its hash:
+// "SHA1" (default) or "SHA256".
+constexpr const char* kVerifyHash = "openvpn_verify_hash";
+constexpr const char* kVerifyHashAlgorithm = "openvpn_verify_hash_algorithm";
+// crl-verify: the CRLs (PEM "X509 CRL" blocks) the server's certificate is checked against; its issuer's CRL must be there and current.
+constexpr const char* kCrl = "openvpn_crl";
+// tls-cipher / tls-ciphersuites: the TLS 1.2 and TLS 1.3 cipher suites to offer, colon-separated, in OpenSSL's or IANA's spelling (with
+// dashes or underscores). Names this TLS does not have are left out; a list with OpenSSL's keywords ("DEFAULT", "HIGH", "!aNULL", ...)
+// restricts nothing. "" (default): all of them.
+constexpr const char* kTlsCipher = "openvpn_tls_cipher";
+constexpr const char* kTlsCiphersuites = "openvpn_tls_ciphersuites";
 // tls-version-min / tls-version-max: "1.2" or "1.3" ("" : 1.2 to 1.3; 1.0 and 1.1 are not spoken).
 constexpr const char* kTlsVersionMin = "openvpn_tls_version_min";
 constexpr const char* kTlsVersionMax = "openvpn_tls_version_max";
@@ -91,9 +126,31 @@ constexpr const char* kPullFilter = "openvpn_pull_filter";
 // proxy_password secret; asked for when the proxy wants one).
 constexpr const char* kHttpProxy = "openvpn_http_proxy";
 constexpr const char* kHttpProxyUser = "openvpn_http_proxy_user";
+// How to sign in to the HTTP proxy: "" (default: what the proxy asks for: Digest, NTLMv2 or Basic), "auto-nct" (the same, but never
+// Basic), "none", "basic", "ntlm" (NTLMv1) or "ntlm2" (NTLMv2). A user name "DOMAIN\\user" names the NTLM domain.
+constexpr const char* kHttpProxyAuth = "openvpn_http_proxy_auth";
 // socks-proxy: "host port" (SOCKS 5: CONNECT for TCP, UDP ASSOCIATE for UDP; no authentication, or the http_proxy_user / proxy_password
 // pair when set, RFC 1929).
 constexpr const char* kSocksProxy = "openvpn_socks_proxy";
+// remote-random: "1": the servers (the profile's and openvpn_remotes) are tried in a random order, shuffled once when the tunnel starts.
+constexpr const char* kRemoteRandom = "openvpn_remote_random";
+// remote-random-hostname: "1": a random label of 12 hexadecimal digits goes in front of each server's name (not of an address).
+constexpr const char* kRemoteRandomHostname = "openvpn_remote_random_hostname";
+// connect-retry: "n [max]": seconds to wait before trying a server again after a failure (default 1), doubling after five rounds through
+// the servers, up to max (default 300).
+constexpr const char* kConnectRetry = "openvpn_connect_retry";
+// connect-retry-max: how many times each server is tried before the tunnel fails (default: 1, after which the VPN manager's own reconnect
+// policy takes over; OpenVPN's default is to go on for ever).
+constexpr const char* kConnectRetryMax = "openvpn_connect_retry_max";
+// server-poll-timeout (connect-timeout): seconds to wait for a server (and for its TCP connection or proxy) before the next is tried
+// (default 120; hand-window ends the wait first when shorter).
+constexpr const char* kServerPollTimeout = "openvpn_server_poll_timeout";
+// auth-nocache: "1": the password is forgotten once sent, and asked for (or read from the vault) again when it is needed again.
+constexpr const char* kAuthNoCache = "openvpn_auth_nocache";
+// push-peer-info: "1": the setenv UV_ variables (openvpn_setenv) go to the server with the peer information.
+constexpr const char* kPushPeerInfo = "openvpn_push_peer_info";
+// setenv: "NAME=value" lines; those starting with UV_ are sent to the server with push-peer-info, IV_GUI_VER always.
+constexpr const char* kSetenv = "openvpn_setenv";
 
 // "static" (--secret): static key mode, a pre-shared key and no TLS (deprecated in OpenVPN 2.6, still spoken). The key is the tls_auth
 // secret (an OpenVPN static key file of 2048 bits); openvpn_key_direction says which half sends; openvpn_cipher (default BF-CBC; the CBC

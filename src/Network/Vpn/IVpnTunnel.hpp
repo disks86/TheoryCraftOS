@@ -84,6 +84,14 @@ class ISecretSource {
     (void)title, (void)login_url, (void)final_url, (void)token_cookie, (void)error_cookie, (void)value;
     return WebSignInResult::NoBrowser;
   }
+  // The same for a server that puts the result in the final page itself rather than in a cookie (GlobalProtect's SAML: the page the
+  // identity provider posts back to on the VPN server holds <prelogin-cookie> and <saml-username> in an HTML comment): when the browser
+  // has loaded a page whose address starts with `final_url` and whose source contains `marker`, give back that page's source as it came
+  // (Done; at most kMaxSignInPage bytes, VpnTypes.hpp). The default: no browser (NoBrowser).
+  virtual WebSignInResult web_sign_in_page(StringView title, StringView login_url, StringView final_url, StringView marker, String* page) {
+    (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
+    return WebSignInResult::NoBrowser;
+  }
 
   // The user changed the secret called `name` on the server (an expired password replaced during the sign-in) to `value`: if the profile
   // has it saved, the vault's copy is replaced. True if the vault now holds `value`; false if the profile had not saved it, or the vault
@@ -190,5 +198,6 @@ UniquePointer<IVpnTunnel> make_sstp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_pptp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_openconnect_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_fortinet_tunnel(const TunnelEnvironment& env);
+UniquePointer<IVpnTunnel> make_globalprotect_tunnel(const TunnelEnvironment& env);
 
 }  // namespace network::vpn

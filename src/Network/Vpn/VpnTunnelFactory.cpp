@@ -31,6 +31,7 @@ UniquePointer<IVpnTunnel> make_tunnel(const TunnelEnvironment& env) {
     case VpnProtocol::Pptp: return make_pptp_tunnel(env);
     case VpnProtocol::OpenConnect: return make_openconnect_tunnel(env);
     case VpnProtocol::Fortinet: return make_fortinet_tunnel(env);
+    case VpnProtocol::GlobalProtect: return make_globalprotect_tunnel(env);
   }
   return UniquePointer<IVpnTunnel>();
 }

@@ -717,4 +717,11 @@ WebSignInResult VpnManager::web_sign_in(StringView title, StringView login_url, 
   return result;
 }
 
+WebSignInResult VpnManager::web_sign_in_page(StringView title, StringView login_url, StringView final_url, StringView marker, String* page) {
+  if (!prompter_ || !profile_) return WebSignInResult::NoBrowser;
+  const WebSignInResult result = prompter_->web_sign_in_page(profile_->name.view(), title, login_url, final_url, marker, page);
+  if (result == WebSignInResult::Cancelled) cancelled_ = true;
+  return result;
+}
+
 }  // namespace network::vpn

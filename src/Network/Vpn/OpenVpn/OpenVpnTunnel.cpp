@@ -30,6 +30,8 @@
 //
 // Data packets go: (dev tap: an Ethernet frame, EthernetAdapter.hpp) -> compression (OpenVpnCompression.hpp) -> fragment (when on,
 // OpenVpnFragment.hpp) -> each fragment sealed and sent. Incoming ones the other way round.
+#include "Crypto/Pkcs12.hpp"
+#include "Crypto/X509.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsSocket.hpp"
@@ -154,6 +156,180 @@ bool read_subject(ConstByteView subject_der, String* text, String* common_name) 
   return true;
 }
 
+// ---- certificate checks: hashes, OIDs, cipher suite names
+
+// A fingerprint as OpenVPN writes it ("AB:CD:...", the colons optional, either case) into out[size]. False if it is not one of that size.
+bool parse_fingerprint(StringView text, uint8_t* out, uint32_t size) {
+  uint32_t n = 0;
+  int high = -1;
+  for (char c : text.trimmed()) {
+    if (c == ':' && high < 0) continue;
+    const uint32_t digit = uint32_t(c - '0') < 10 ? uint32_t(c - '0') : uint32_t((c | 0x20) - 'a') < 6 ? uint32_t((c | 0x20) - 'a' + 10) : 16u;
+    if (digit == 16 || n >= size) [[unlikely]] return false;
+    if (high < 0) {
+      high = static_cast<int>(digit);
+    } else {
+      out[n++] = static_cast<uint8_t>(high << 4 | static_cast<int>(digit));
+      high = -1;
+    }
+  }
+  return n == size && high < 0;
+}
+
+// A hexadecimal number (remote-cert-ku's values), at most 16 digits.
+bool parse_hex(StringView text, uint64_t* out) {
+  if (text.empty() || text.size() > 16) return false;
+  uint64_t v = 0;
+  for (char c : text) {
+    const uint32_t digit = uint32_t(c - '0') < 10 ? uint32_t(c - '0') : uint32_t((c | 0x20) - 'a') < 6 ? uint32_t((c | 0x20) - 'a' + 10) : 16u;
+    if (digit == 16) return false;
+    v = v << 4 | digit;
+  }
+  *out = v;
+  return true;
+}
+
+// Whether one of the fingerprints (one per line) in `list` is `hash` (size bytes). Lines that are not fingerprints of that size do not match.
+bool fingerprint_listed(StringView list, const uint8_t* hash, uint32_t size) {
+  uint64_t cursor = 0;
+  StringView line;
+  bool found = false;
+  while (VpnSettings::next_line(list, &cursor, &line)) {
+    uint8_t want[32];
+    if (parse_fingerprint(line, want, size)) found |= crypto::equal_constant_time(want, hash, size);
+  }
+  return found;
+}
+
+// A dotted OID ("1.3.6.1.5.5.7.3.1") as its DER content. False if it is not one.
+bool encode_oid(StringView dotted, ByteBuffer* out) {
+  uint64_t arcs[32];
+  uint32_t count = 0;
+  StringView rest = dotted.trimmed(), item;
+  while (rest.next_token('.', &item)) {
+    if (count == 32 || item.empty() || !item.parse_uint(&arcs[count]) || arcs[count] > (uint64_t{1} << 56)) [[unlikely]] return false;
+    ++count;
+  }
+  if (count < 2 || arcs[0] > 2 || (arcs[0] < 2 && arcs[1] > 39)) [[unlikely]] return false;
+  for (uint32_t i = 1; i < count; ++i) {
+    const uint64_t v = i == 1 ? arcs[0] * 40 + arcs[1] : arcs[i];
+    uint8_t bytes[10];
+    uint32_t n = 0;
+    uint64_t x = v;
+    do {
+      bytes[n++] = static_cast<uint8_t>(x & 0x7F);
+      x >>= 7;
+    } while (x);
+    while (n) {
+      --n;
+      if (!out->put8(static_cast<uint8_t>(bytes[n] | (n ? 0x80 : 0)))) [[unlikely]] return false;
+    }
+  }
+  return true;
+}
+
+// remote-cert-eku: the OID an OpenSSL short or long name of an extended key usage stands for, or the text itself (a dotted OID).
+StringView eku_oid(StringView name) {
+  static constexpr struct {
+    const char* short_name;
+    const char* long_name;
+    const char* oid;
+  } kNames[] = {
+      {"serverAuth", "TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"},
+      {"clientAuth", "TLS Web Client Authentication", "1.3.6.1.5.5.7.3.2"},
+      {"codeSigning", "Code Signing", "1.3.6.1.5.5.7.3.3"},
+      {"emailProtection", "E-mail Protection", "1.3.6.1.5.5.7.3.4"},
+      {"timeStamping", "Time Stamping", "1.3.6.1.5.5.7.3.8"},
+      {"OCSPSigning", "OCSP Signing", "1.3.6.1.5.5.7.3.9"},
+      {"ipsecIKE", "ipsec Internet Key Exchange", "1.3.6.1.5.5.7.3.17"},
+      {"msSGC", "Microsoft Server Gated Crypto", "1.3.6.1.4.1.311.10.3.3"},
+      {"nsSGC", "Netscape Server Gated Crypto", "2.16.840.1.113730.4.1"},
+      {"anyExtendedKeyUsage", "Any Extended Key Usage", "2.5.29.37.0"},
+  };
+  const StringView n = name.trimmed();
+  for (const auto& e : kNames)
+    if (n == e.short_name || n == e.long_name) return e.oid;
+  return n;
+}
+
+// The TLS cipher suites this TLS has, by their OpenSSL names (tls-cipher) and IANA names (tls-cipher with "TLS-", tls-ciphersuites).
+struct SuiteName {
+  uint16_t id;
+  const char* openssl;
+  const char* iana;
+};
+constexpr SuiteName kSuiteNames[] = {
+    {0x1301, "TLS_AES_128_GCM_SHA256", "TLS_AES_128_GCM_SHA256"},
+    {0x1302, "TLS_AES_256_GCM_SHA384", "TLS_AES_256_GCM_SHA384"},
+    {0x1303, "TLS_CHACHA20_POLY1305_SHA256", "TLS_CHACHA20_POLY1305_SHA256"},
+    {0xc02b, "ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"},
+    {0xc02c, "ECDHE-ECDSA-AES256-GCM-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"},
+    {0xc02f, "ECDHE-RSA-AES128-GCM-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+    {0xc030, "ECDHE-RSA-AES256-GCM-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"},
+    {0xcca8, "ECDHE-RSA-CHACHA20-POLY1305", "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256"},
+    {0xcca9, "ECDHE-ECDSA-CHACHA20-POLY1305", "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256"},
+    {0xc027, "ECDHE-RSA-AES128-SHA256", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256"},
+    {0xc028, "ECDHE-RSA-AES256-SHA384", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384"},
+    {0xc023, "ECDHE-ECDSA-AES128-SHA256", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA256"},
+    {0xc024, "ECDHE-ECDSA-AES256-SHA384", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA384"},
+    {0xc013, "ECDHE-RSA-AES128-SHA", "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA"},
+    {0xc014, "ECDHE-RSA-AES256-SHA", "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"},
+    {0xc009, "ECDHE-ECDSA-AES128-SHA", "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA"},
+    {0xc00a, "ECDHE-ECDSA-AES256-SHA", "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA"},
+};
+
+// Names equal, ignoring case and taking '-' and '_' as the same.
+bool suite_name_is(StringView a, const char* b) {
+  const StringView other(b);
+  if (a.size() != other.size()) return false;
+  for (uint64_t i = 0; i < a.size(); ++i) {
+    char x = a[i], y = other[i];
+    x = x == '-' ? '_' : (x >= 'a' && x <= 'z') ? static_cast<char>(x - 32) : x;
+    y = y == '-' ? '_' : (y >= 'a' && y <= 'z') ? static_cast<char>(y - 32) : y;
+    if (x != y) return false;
+  }
+  return true;
+}
+
+enum class SuiteListResult : uint8_t { All, Some, None };
+// The suites a tls-cipher (tls13 false) or tls-ciphersuites (true) list names, appended to ids[*count] (capacity 32). All: the list is
+// empty or uses OpenSSL's keywords and exclusions ("DEFAULT", "!aNULL", "HIGH", ...), which select from every suite: nothing is restricted.
+SuiteListResult suites_from_list(StringView list, bool tls13, uint16_t* ids, uint32_t* count) {
+  if (list.trimmed().empty()) return SuiteListResult::All;
+  const uint32_t before = *count;
+  StringView rest = list.trimmed(), item;
+  while (rest.next_token(':', &item)) {
+    item = item.trimmed();
+    if (item.empty()) continue;
+    const SuiteName* found = nullptr;
+    for (const SuiteName& n : kSuiteNames)
+      if (((n.id >> 8) == 0x13) == tls13 && (suite_name_is(item, n.openssl) || suite_name_is(item, n.iana))) found = &n;
+    if (found) {
+      bool dup = false;
+      for (uint32_t i = before; i < *count; ++i) dup |= ids[i] == found->id;
+      if (!dup && *count < 32) ids[(*count)++] = found->id;
+      continue;
+    }
+    // not a suite this TLS has: a keyword or exclusion means "from all of them", an unknown suite is left out
+    const bool keyword = item[0] == '!' || item[0] == '-' || item[0] == '+' || item[0] == '@' || item.find('-') == StringView::npos;
+    if (keyword && !tls13) return SuiteListResult::All;
+  }
+  return *count > before ? SuiteListResult::Some : SuiteListResult::None;
+}
+
+// DER as a PEM block ("-----BEGIN <label>-----", base64 in lines of 64, "-----END <label>-----").
+bool append_pem(StringView label, ConstByteView der, String* out, allocators::IAllocator& allocator) {
+  String b64(allocator);
+  bool ok = append_base64(der, &b64) && out->append("-----BEGIN ") && out->append(label) && out->append("-----\n");
+  for (uint64_t at = 0; ok && at < b64.size(); at += 64) {
+    const uint64_t n = b64.size() - at < 64 ? b64.size() - at : 64;
+    ok = out->append(b64.view().substr(at, n)) && out->push_back('\n');
+  }
+  ok = ok && out->append("-----END ") && out->append(label) && out->append("-----\n");
+  for (uint64_t i = 0; i < b64.size(); ++i) b64.set(i, 0);
+  return ok;
+}
+
 }  // namespace
 
 class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public IDhcpListener {
@@ -183,13 +359,35 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   void on_lease_lost() override;
 
  private:
+  // A server to try, and what an OpenVPN <connection> block gave it of its own (otherwise the profile's settings apply).
   struct Remote {
-    explicit Remote(allocators::IAllocator& a) : host(a) {}
+    explicit Remote(allocators::IAllocator& a) : host(a), wrap_secret(a) {}
     String host;
     uint16_t port = 0;
     bool tcp = false;
     bool resolved = false;
+    bool profile_server = false;   // the profile's own server (the one the VPN manager routed outside the tunnel)
     IpAddress address;
+    enum class ProxyChoice : uint8_t { Profile, Direct, Http, Socks } proxy = ProxyChoice::Profile;
+    IpAddress proxy_address;
+    uint16_t proxy_port = 0;
+    uint32_t poll_timeout_s = 0;   // 0: the profile's
+    int32_t exit_notify = -1;      // -1: the profile's
+    uint16_t mtu = 0;              // 0: the profile's
+    bool has_fragment = false;     // fragment of its own (0: off)
+    uint32_t fragment = 0;
+    bool fragment_mtu = false;
+    bool has_mssfix = false;       // mssfix of its own (-1: OpenVPN's default)
+    int32_t mssfix = -1;
+    bool mssfix_mtu = true, mssfix_fixed = false;
+    bool has_retry = false;
+    uint32_t retry_s = 1, retry_max_s = 300;
+    bool has_wrap = false;         // the control channel's protection is its own:
+    TlsWrap wrap = TlsWrap::None;
+    int key_direction = -1;
+    String wrap_secret;            // the secret with its key
+    Key2 key;
+    UniquePointer<ByteBuffer> wkc;   // (tls-crypt-v2: the wrapped client key)
   };
 
   struct KeyState {
@@ -214,6 +412,12 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
 
   // setup
   bool read_profile();
+  bool read_remote_options(StringView* words, int count, Remote* r);
+  bool load_pkcs12();
+  bool load_wrap_key(TlsWrap mode, StringView secret_name, Key2* key, ByteBuffer* wkc);
+  bool ensure_password();
+  bool check_certificate_extras(KeyState& ks, const crypto::Certificate& cert, ConstByteView der);
+  ProxySpec proxy_for(const Remote& r) const;
   bool load_credentials();
   bool load_private_key();
   bool ask_static_challenge();
@@ -252,7 +456,7 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   bool seal_and_send(ConstByteView piece);
   bool send_occ(uint8_t opcode);
   // static key mode
-  bool begin_static_session();
+  bool begin_static_session(const ProxySpec& proxy);
   // the data channel's sizes (OpenVPN's frame calculations: mtu.c, mss.c)
   bool data_cbc() const;
   uint32_t packet_id_size() const;
@@ -286,8 +490,8 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   uint32_t remote_index_ = 0;
   SharedPointer<IDnsQuery> remote_query_;
   bool default_tcp_ = false;
-  TlsWrap wrap_mode_ = TlsWrap::None;
-  int key_direction_ = -1;
+  TlsWrap wrap_mode_ = TlsWrap::None, profile_wrap_mode_ = TlsWrap::None;   // (the first: the server being talked to's)
+  int key_direction_ = -1, profile_key_direction_ = -1;
   Digest auth_digest_ = Digest::Sha1;
   Cipher fallback_cipher_ = Cipher::BfCbc;
   Cipher data_ciphers_[8] = {};
@@ -301,6 +505,11 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   int32_t mssfix_ = -1;                                   // -1: OpenVPN's default
   bool mssfix_mtu_ = true, mssfix_fixed_ = false;
   uint32_t max_fragment_ = 0, mss_mtu_ = 0;
+  // the profile's fragment and mssfix (a server in openvpn_remotes may have its own: begin_session() takes the server's)
+  uint32_t profile_fragment_ = 0;
+  bool profile_fragment_mtu_ = false;
+  int32_t profile_mssfix_ = -1;
+  bool profile_mssfix_mtu_ = true, profile_mssfix_fixed_ = false;
   bool static_mode_ = false;
   StaticKeyConfig static_config_;
   Key2 static_key_;
@@ -315,7 +524,20 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   uint64_t reneg_seconds_ = 3600, reneg_bytes_ = 0, reneg_packets_ = 0;
   uint64_t hand_window_ms_ = 60000, transition_window_ms_ = 60000;
   uint32_t profile_ping_ = 0, profile_ping_restart_ = 0, explicit_exit_notify_ = 1;
-  bool remote_cert_tls_server_ = false;
+  bool remote_cert_tls_server_ = false, ns_cert_type_server_ = false;
+  String remote_cert_ku_, remote_cert_eku_, peer_fingerprints_, verify_hashes_;
+  bool verify_hash_sha256_ = false;
+  List<UniquePointer<ByteBuffer>> crls_;
+  uint16_t suites_[32] = {};
+  uint32_t suite_count_ = 0;
+  // server selection: connect-retry, connect-retry-max, server-poll-timeout, remote-random-hostname
+  uint32_t retry_s_ = 1, retry_max_s_ = 300, retry_rounds_ = 1, poll_timeout_s_ = 120;
+  bool random_hostname_ = false;
+  uint32_t unsuccessful_attempts_ = 0;
+  uint64_t first_answer_deadline_ms_ = 0;
+  bool routed_set_ = false;
+  IpAddress routed_;
+  bool auth_nocache_ = false, password_loaded_ = false;
   String verify_name_;
   enum class VerifyType : uint8_t { Subject, Name, NamePrefix } verify_type_ = VerifyType::Subject;
   bool allow_tls12_ = true, allow_tls13_ = true;
@@ -323,8 +545,10 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   String static_challenge_;
   bool static_challenge_echo_ = false;
   String pull_filter_;
-  ProxySpec proxy_;
+  ProxySpec proxy_;   // the profile's proxy (a server's own replaces its kind and address)
   String proxy_user_, proxy_password_;
+  String setenv_;
+  bool push_peer_info_ = false;
   bool proxy_credentials_tried_ = false;
   uint16_t profile_mtu_ = 0;
 
@@ -384,7 +608,9 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
 
 OpenVpnTunnel::OpenVpnTunnel(const TunnelEnvironment& env)
     : env_(env), allocator_(*env.allocator), error_text_(*env.allocator), description_(*env.allocator), remotes_(*env.allocator), data_ciphers_text_(*env.allocator),
+      remote_cert_ku_(*env.allocator), remote_cert_eku_(*env.allocator), peer_fingerprints_(*env.allocator), verify_hashes_(*env.allocator), crls_(*env.allocator),
       verify_name_(*env.allocator), static_challenge_(*env.allocator), pull_filter_(*env.allocator), proxy_user_(*env.allocator), proxy_password_(*env.allocator),
+      setenv_(*env.allocator),
       user_(*env.allocator), password_(*env.allocator), challenge_password_(*env.allocator), crv1_user_(*env.allocator), crv1_password_(*env.allocator),
       auth_token_(*env.allocator), auth_token_user_(*env.allocator), ca_store_(*env.allocator), identity_(*env.allocator), wkc_(*env.allocator),
       peer_info_(*env.allocator), options_string_(*env.allocator), link_(*env.transport, *env.allocator), fragment_out_(*env.allocator),
@@ -467,29 +693,40 @@ bool OpenVpnTunnel::read_profile() {
     first.port = env_.port ? env_.port : 1194;
     first.tcp = default_tcp_;
     first.resolved = true;
+    first.profile_server = true;
     first.address = env_.server_address;
+    StringView words[16];
+    char scratch[1024];
+    const int n = split_words(s.get(openvpn::keys::kServerOptions), words, 16, ArrayView<char>(scratch));
+    if (n < 0) return bad("openvpn_server_options is malformed");
+    if (!read_remote_options(words, n, &first)) return false;
     if (!remotes_.push_back(static_cast<Remote&&>(first))) [[unlikely]] return bad("out of memory");
   }
   uint64_t cursor = 0;
   StringView line;
   const StringView remote_list = s.get(openvpn::keys::kRemotes);
   while (VpnSettings::next_line(remote_list, &cursor, &line)) {
-    StringView words[4];
-    char scratch[512];
-    const int n = split_words(line, words, 4, ArrayView<char>(scratch));
+    StringView words[16];
+    char scratch[1024];
+    const int n = split_words(line, words, 16, ArrayView<char>(scratch));
     if (n < 1) return bad("an entry of openvpn_remotes is malformed");
     Remote r(allocator_);
     if (!r.host.assign(words[0])) [[unlikely]] return bad("out of memory");
     r.port = env_.port ? env_.port : 1194;
     r.tcp = default_tcp_;
+    // "host [port [proto]] [options]": the port and proto are the words before the first option name
+    int at = 1;
     uint64_t port = 0;
-    if (n >= 2 && (!words[1].parse_uint(&port) || port == 0 || port > 65535)) return bad("a port in openvpn_remotes is not a port number");
-    if (n >= 2) r.port = static_cast<uint16_t>(port);
-    if (n >= 3) {
-      if (words[2].starts_with("udp")) r.tcp = false;
-      else if (words[2].starts_with("tcp")) r.tcp = true;
-      else return bad("a protocol in openvpn_remotes is not udp or tcp");
+    if (at < n && words[at].parse_uint(&port)) {
+      if (port == 0 || port > 65535) return bad("a port in openvpn_remotes is not a port number");
+      r.port = static_cast<uint16_t>(port);
+      ++at;
     }
+    if (at < n && (words[at].starts_with("udp") || words[at].starts_with("tcp"))) {
+      r.tcp = words[at].starts_with("tcp");
+      ++at;
+    }
+    if (!read_remote_options(words + at, n - at, &r)) return false;
     Ipv4Address v4;
     Ipv6Address v6;
     if (parse_ipv4(r.host.view(), &v4)) {
@@ -501,25 +738,62 @@ bool OpenVpnTunnel::read_profile() {
     }
     if (!remotes_.push_back(static_cast<Remote&&>(r))) [[unlikely]] return bad("out of memory");
   }
+  // remote-random: one shuffle (Fisher-Yates) when the tunnel starts
+  if (s.get_bool(openvpn::keys::kRemoteRandom, false) && remotes_.count() > 1) {
+    for (uint32_t i = remotes_.count() - 1; i > 0; --i) {
+      uint8_t bytes[4] = {};
+      if (!env_.random->fill(ByteView(bytes))) [[unlikely]] return bad("no random numbers");
+      const uint32_t j = (static_cast<uint32_t>(bytes[0]) | static_cast<uint32_t>(bytes[1]) << 8 | static_cast<uint32_t>(bytes[2]) << 16 |
+                          static_cast<uint32_t>(bytes[3]) << 24) % (i + 1);
+      if (j != i) {
+        Remote t(static_cast<Remote&&>(remotes_[i]));
+        remotes_[i] = static_cast<Remote&&>(remotes_[j]);
+        remotes_[j] = static_cast<Remote&&>(t);
+      }
+    }
+  }
+  random_hostname_ = s.get_bool(openvpn::keys::kRemoteRandomHostname, false);
+  {
+    StringView words[2];
+    char scratch[64];
+    const int n = split_words(s.get(openvpn::keys::kConnectRetry), words, 2, ArrayView<char>(scratch));
+    uint64_t v = 0;
+    if (n >= 1 && (!words[0].parse_uint(&v) || v > 86400)) return bad("openvpn_connect_retry is not a number of seconds");
+    if (n >= 1) retry_s_ = static_cast<uint32_t>(v);
+    if (n >= 2 && (!words[1].parse_uint(&v) || v > 86400)) return bad("openvpn_connect_retry's maximum is not a number of seconds");
+    if (n >= 2) retry_max_s_ = static_cast<uint32_t>(v);
+  }
+  retry_rounds_ = static_cast<uint32_t>(s.get_uint(openvpn::keys::kConnectRetryMax, 1, 1000000));
+  if (retry_rounds_ == 0) retry_rounds_ = 1;
+  poll_timeout_s_ = static_cast<uint32_t>(s.get_uint(openvpn::keys::kServerPollTimeout, 120, 86400));
+  if (poll_timeout_s_ == 0) poll_timeout_s_ = 120;
   // the control channel's protection
   const StringView wrap = s.get(openvpn::keys::kTlsWrap).trimmed();
-  if (wrap.empty() || wrap == "none") wrap_mode_ = TlsWrap::None;
-  else if (wrap == "tls-auth") wrap_mode_ = TlsWrap::TlsAuth;
-  else if (wrap == "tls-crypt") wrap_mode_ = TlsWrap::TlsCrypt;
-  else if (wrap == "tls-crypt-v2") wrap_mode_ = TlsWrap::TlsCryptV2;
+  if (wrap.empty() || wrap == "none") profile_wrap_mode_ = TlsWrap::None;
+  else if (wrap == "tls-auth") profile_wrap_mode_ = TlsWrap::TlsAuth;
+  else if (wrap == "tls-crypt") profile_wrap_mode_ = TlsWrap::TlsCrypt;
+  else if (wrap == "tls-crypt-v2") profile_wrap_mode_ = TlsWrap::TlsCryptV2;
   else return bad("openvpn_tls_wrap must be none, tls-auth, tls-crypt or tls-crypt-v2");
   const StringView direction = s.get(openvpn::keys::kKeyDirection).trimmed();
-  if (direction.empty()) key_direction_ = -1;
-  else if (direction == "0") key_direction_ = 0;
-  else if (direction == "1") key_direction_ = 1;
+  if (direction.empty()) profile_key_direction_ = -1;
+  else if (direction == "0") profile_key_direction_ = 0;
+  else if (direction == "1") profile_key_direction_ = 1;
   else return bad("openvpn_key_direction must be 0, 1 or empty");
+  wrap_mode_ = profile_wrap_mode_;
+  key_direction_ = profile_key_direction_;
   const StringView auth = s.get(openvpn::keys::kAuth);
   if (!auth.trimmed().empty() && !parse_digest(auth, &auth_digest_)) return bad("openvpn_auth names a digest that is not supported");
-  if (wrap_mode_ == TlsWrap::TlsAuth && auth_digest_ == Digest::None) return bad("tls-auth needs an auth digest other than none");
+  bool any_tls_auth = profile_wrap_mode_ == TlsWrap::TlsAuth, any_wrap = profile_wrap_mode_ != TlsWrap::None;
+  for (const Remote& r : remotes_) {
+    any_tls_auth |= r.has_wrap && r.wrap == TlsWrap::TlsAuth;
+    any_wrap |= r.has_wrap && r.wrap != TlsWrap::None;
+  }
+  if (any_tls_auth && auth_digest_ == Digest::None) return bad("tls-auth needs an auth digest other than none");
   // the mode: TLS, or static key (--secret)
   const StringView mode = s.get(openvpn::keys::kMode).trimmed();
   if (mode == "static") static_mode_ = true;
   else if (!mode.empty() && mode != "tls") return bad("openvpn_mode must be static or empty");
+  if (static_mode_ && any_wrap) return bad("static key mode (secret) cannot be used with tls-auth / tls-crypt, on any server");
   // data channel
   const StringView fallback = s.get(openvpn::keys::kCipher);
   if (static_mode_ && fallback.trimmed().equals_ignore_case("none")) {
@@ -584,9 +858,9 @@ bool OpenVpnTunnel::read_profile() {
       if (n < 1 || !words[0].parse_uint(&v) || v < 68 || v > 65535 || (n == 2 && words[1] != "mtu")) return bad("openvpn_fragment must be \"max [mtu]\" with max at least 68");
       fragment_ = static_cast<uint32_t>(v);
       fragment_mtu_ = n == 2;
-      for (const Remote& r : remotes_)
-        if (r.tcp) return bad("fragment can only be used with UDP (--fragment can only be used with --proto udp)");
     }
+    for (const Remote& r : remotes_)
+      if ((r.has_fragment ? r.fragment : fragment_) && r.tcp) return bad("fragment can only be used with UDP (--fragment can only be used with --proto udp)");
     const StringView mssfix = s.get(openvpn::keys::kMssfix).trimmed();
     if (!mssfix.empty()) {
       const int n = split_words(mssfix, words, 2, ArrayView<char>(scratch));
@@ -598,6 +872,11 @@ bool OpenVpnTunnel::read_profile() {
       mssfix_mtu_ = n == 2 && words[1] == "mtu";
       mssfix_fixed_ = n == 2 && words[1] == "fixed";
     }
+    profile_fragment_ = fragment_;
+    profile_fragment_mtu_ = fragment_mtu_;
+    profile_mssfix_ = mssfix_;
+    profile_mssfix_mtu_ = mssfix_mtu_;
+    profile_mssfix_fixed_ = mssfix_fixed_;
   }
   // dev tun / tap, and the MAC address of the tap end
   const StringView dev = s.get(openvpn::keys::kDev).trimmed();
@@ -661,6 +940,66 @@ bool OpenVpnTunnel::read_profile() {
   const StringView cert_tls = s.get(openvpn::keys::kRemoteCertTls).trimmed();
   if (cert_tls == "server") remote_cert_tls_server_ = true;
   else if (!cert_tls.empty()) return bad("openvpn_remote_cert_tls must be server or empty (a client cannot require a client certificate of its server)");
+  const StringView ns = s.get(openvpn::keys::kNsCertType).trimmed();
+  if (ns == "server") ns_cert_type_server_ = true;
+  else if (!ns.empty()) return bad("openvpn_ns_cert_type must be server or empty (a client cannot require a client certificate of its server)");
+  if (!remote_cert_ku_.assign(s.get(openvpn::keys::kRemoteCertKu).trimmed()) || !remote_cert_eku_.assign(s.get(openvpn::keys::kRemoteCertEku).trimmed()) ||
+      !peer_fingerprints_.assign(s.get(openvpn::keys::kPeerFingerprint)) || !verify_hashes_.assign(s.get(openvpn::keys::kVerifyHash))) [[unlikely]]
+    return bad("out of memory");
+  {
+    StringView rest = remote_cert_ku_.view(), item;
+    while (rest.next_token(' ', &item)) {
+      uint64_t v = 0;
+      if (item.trimmed().empty() || item.trimmed() == "*") continue;
+      if (!parse_hex(item.trimmed(), &v) || v > 0xFFFF) return bad("openvpn_remote_cert_ku holds a value that is not a hexadecimal key usage");
+    }
+    ByteBuffer oid(allocator_);
+    if (!remote_cert_eku_.empty() && !encode_oid(eku_oid(remote_cert_eku_.view()), &oid)) return bad("openvpn_remote_cert_eku is neither an OID nor a known name");
+  }
+  {
+    uint64_t c = 0;
+    StringView l;
+    while (VpnSettings::next_line(peer_fingerprints_.view(), &c, &l)) {
+      uint8_t f[32];
+      if (!parse_fingerprint(l, f, 32)) return bad("openvpn_peer_fingerprint holds a line that is not a SHA-256 fingerprint");
+    }
+    const StringView algorithm = s.get(openvpn::keys::kVerifyHashAlgorithm).trimmed();
+    if (algorithm.empty() || algorithm.equals_ignore_case("SHA1")) verify_hash_sha256_ = false;
+    else if (algorithm.equals_ignore_case("SHA256")) verify_hash_sha256_ = true;
+    else return bad("openvpn_verify_hash_algorithm must be SHA1 or SHA256");
+    c = 0;
+    while (VpnSettings::next_line(verify_hashes_.view(), &c, &l)) {
+      uint8_t f[32];
+      if (!parse_fingerprint(l, f, verify_hash_sha256_ ? 32 : 20)) return bad("openvpn_verify_hash holds a line that is not a fingerprint of its hash");
+    }
+  }
+  const StringView crl = s.get(openvpn::keys::kCrl);
+  if (!crl.trimmed().empty()) {
+    if (!crypto::pem_crls(crl, allocator_, &crls_)) return bad("openvpn_crl is not valid PEM");
+    if (crls_.count() == 0) return bad("openvpn_crl holds no CRL (X509 CRL block)");
+    for (const UniquePointer<ByteBuffer>& one : crls_) {
+      crypto::Crl parsed;
+      if (crypto::parse_crl(one->view(), &parsed) == crypto::CertStatus::Malformed) return bad("a CRL in openvpn_crl is malformed");
+    }
+  }
+  {
+    // tls-cipher (TLS 1.2) and tls-ciphersuites (TLS 1.3)
+    uint16_t ids[32];
+    uint32_t n12 = 0, n13 = 0;
+    const SuiteListResult r12 = suites_from_list(s.get(openvpn::keys::kTlsCipher), false, ids, &n12);
+    if (r12 == SuiteListResult::None) return bad("openvpn_tls_cipher names no TLS 1.2 cipher suite that is supported");
+    uint16_t ids13[32];
+    const SuiteListResult r13 = suites_from_list(s.get(openvpn::keys::kTlsCiphersuites), true, ids13, &n13);
+    if (r13 == SuiteListResult::None) return bad("openvpn_tls_ciphersuites names no TLS 1.3 cipher suite that is supported");
+    if (r12 == SuiteListResult::Some || r13 == SuiteListResult::Some) {
+      for (const SuiteName& name : kSuiteNames) {
+        const bool tls13 = (name.id >> 8) == 0x13;
+        bool take = tls13 ? r13 == SuiteListResult::All : r12 == SuiteListResult::All;
+        for (uint32_t i = 0; i < (tls13 ? n13 : n12); ++i) take |= (tls13 ? ids13[i] : ids[i]) == name.id;
+        if (take && suite_count_ < 32) suites_[suite_count_++] = name.id;
+      }
+    }
+  }
   if (!verify_name_.assign(s.get(openvpn::keys::kVerifyX509Name).trimmed())) [[unlikely]] return bad("out of memory");
   const StringView verify_type = s.get(openvpn::keys::kVerifyX509Type).trimmed();
   if (verify_type.empty() || verify_type == "subject") verify_type_ = VerifyType::Subject;
@@ -681,13 +1020,15 @@ bool OpenVpnTunnel::read_profile() {
   if (!static_challenge_.assign(s.get(openvpn::keys::kStaticChallenge))) [[unlikely]] return bad("out of memory");
   static_challenge_echo_ = s.get_bool(openvpn::keys::kStaticChallengeEcho, false);
   if (!pull_filter_.assign(s.get(openvpn::keys::kPullFilter))) [[unlikely]] return bad("out of memory");
+  auth_nocache_ = s.get_bool(openvpn::keys::kAuthNoCache, false);
+  push_peer_info_ = s.get_bool(openvpn::keys::kPushPeerInfo, false);
+  if (!setenv_.assign(s.get(openvpn::keys::kSetenv))) [[unlikely]] return bad("out of memory");
   // CA
   const StringView ca = s.get(network::vpn::keys::kCaCertificate);
   if (!ca.trimmed().empty()) {
     if (ca_store_.add_pem(ca.data(), ca.size()) == 0) return bad("the profile's CA certificate (ca) holds no certificate");
     have_ca_ = true;
   }
-  tofu_ = !have_ca_ && !env_.trust;
   const uint64_t mtu = s.get_uint(network::vpn::keys::kMtu, 0, 9000);
   profile_mtu_ = static_cast<uint16_t>(mtu >= 576 ? mtu : 0);
   // proxies: "host port"
@@ -711,15 +1052,238 @@ bool OpenVpnTunnel::read_profile() {
       if (!env_.transport->resolve(words[0], 10000, &v4)) return bad("the proxy's name could not be resolved");
       proxy_.address = IpAddress(v4);
     }
-    if (proxy_.kind == ProxyKind::Http && !default_tcp_) return bad("an HTTP proxy carries only TCP: set openvpn_proto to tcp");
-    if (!proxy_user_.assign(s.get(openvpn::keys::kHttpProxyUser))) [[unlikely]] return bad("out of memory");
   }
+  if (!proxy_user_.assign(s.get(openvpn::keys::kHttpProxyUser))) [[unlikely]] return bad("out of memory");
+  const StringView method = s.get(openvpn::keys::kHttpProxyAuth).trimmed();
+  if (method.empty() || method == "auto") proxy_.http_auth = HttpProxyAuth::Auto;
+  else if (method == "auto-nct") proxy_.http_auth = HttpProxyAuth::AutoNoCleartext;
+  else if (method == "none") proxy_.http_auth = HttpProxyAuth::None;
+  else if (method == "basic") proxy_.http_auth = HttpProxyAuth::Basic;
+  else if (method == "ntlm") proxy_.http_auth = HttpProxyAuth::Ntlm;
+  else if (method == "ntlm2") proxy_.http_auth = HttpProxyAuth::Ntlm2;
+  else return bad("openvpn_http_proxy_auth must be auto, auto-nct, none, basic, ntlm or ntlm2");
+  proxy_.random = env_.random;
+  proxy_.wall_clock = env_.wall_clock;
+  proxy_.wall_clock_context = env_.wall_clock_context;
+  for (const Remote& r : remotes_) {
+    const ProxySpec p = proxy_for(r);
+    if (p.kind == ProxyKind::Http && !r.tcp) return bad("an HTTP proxy carries only TCP: set openvpn_proto (or the server's protocol) to tcp");
+  }
+  return true;
+}
+
+bool OpenVpnTunnel::read_remote_options(StringView* words, int count, Remote* r) {
+  const auto bad = [&](StringView why) {
+    error_ = TunnelError::Configuration;
+    (void)error_text_.assign(why);
+    return false;
+  };
+  const auto number = [&](int at, uint64_t limit, uint64_t* out) { return at < count && words[at].parse_uint(out) && *out <= limit; };
+  const auto address = [&](StringView host, IpAddress* out) {
+    Ipv4Address v4;
+    Ipv6Address v6;
+    if (parse_ipv4(host, &v4)) *out = IpAddress(v4);
+    else if (parse_ipv6(host, &v6)) *out = IpAddress(v6);
+    else if (env_.transport->resolve(host, 10000, &v4)) *out = IpAddress(v4);   // (once, here, as the profile's proxy is)
+    else return false;
+    return true;
+  };
+  for (int i = 0; i < count;) {
+    const StringView name = words[i];
+    uint64_t a = 0, b = 0;
+    if (name == "direct") {
+      r->proxy = Remote::ProxyChoice::Direct;
+      i += 1;
+    } else if (name == "http-proxy" || name == "socks-proxy") {
+      if (i + 1 >= count) return bad("a server's proxy in openvpn_remotes has no host");
+      const bool http = name == "http-proxy";
+      uint64_t port = http ? 8080 : 1080;
+      int used = 2;
+      if (i + 2 < count && words[i + 2].parse_uint(&port)) used = 3;
+      if (port == 0 || port > 65535) return bad("a server's proxy port in openvpn_remotes is not a port number");
+      if (!address(words[i + 1], &r->proxy_address)) return bad("a server's proxy name in openvpn_remotes could not be resolved");
+      r->proxy = http ? Remote::ProxyChoice::Http : Remote::ProxyChoice::Socks;
+      r->proxy_port = static_cast<uint16_t>(port);
+      i += used;
+    } else if (name == "server-poll-timeout" || name == "connect-timeout") {
+      if (!number(i + 1, 86400, &a) || a == 0) return bad("a server's server-poll-timeout in openvpn_remotes is not a number of seconds");
+      r->poll_timeout_s = static_cast<uint32_t>(a);
+      i += 2;
+    } else if (name == "explicit-exit-notify") {
+      if (!number(i + 1, 100, &a)) return bad("a server's explicit-exit-notify in openvpn_remotes is not a count");
+      r->exit_notify = static_cast<int32_t>(a);
+      i += 2;
+    } else if (name == "tun-mtu") {
+      if (!number(i + 1, 9000, &a)) return bad("a server's tun-mtu in openvpn_remotes is not a size");
+      r->mtu = static_cast<uint16_t>(a >= 576 ? a : 0);
+      i += 2;
+    } else if (name == "connect-retry") {
+      if (!number(i + 1, 86400, &a)) return bad("a server's connect-retry in openvpn_remotes is not a number of seconds");
+      r->has_retry = true;
+      r->retry_s = static_cast<uint32_t>(a);
+      r->retry_max_s = 300;
+      i += 2;
+      if (number(i, 86400, &b)) {
+        r->retry_max_s = static_cast<uint32_t>(b);
+        ++i;
+      }
+    } else if (name == "fragment") {
+      // fragment max [mtu]; 0: off on this server
+      if (!number(i + 1, 65535, &a) || (a && a < 68)) return bad("a server's fragment in openvpn_remotes must be 0 or at least 68");
+      r->has_fragment = true;
+      r->fragment = static_cast<uint32_t>(a);
+      r->fragment_mtu = i + 2 < count && words[i + 2] == "mtu";
+      i += r->fragment_mtu ? 3 : 2;
+    } else if (name == "mssfix") {
+      // mssfix max|- [mtu|fixed] (-: OpenVPN's default)
+      if (i + 1 >= count) return bad("a server's mssfix in openvpn_remotes needs a size or -");
+      r->has_mssfix = true;
+      r->mssfix = -1;
+      if (words[i + 1] != "-") {
+        if (!number(i + 1, 65535, &a)) return bad("a server's mssfix in openvpn_remotes is not a size");
+        r->mssfix = static_cast<int32_t>(a);
+      }
+      i += 2;
+      r->mssfix_mtu = r->mssfix < 0;
+      r->mssfix_fixed = false;
+      if (i < count && (words[i] == "mtu" || words[i] == "fixed")) {
+        r->mssfix_mtu = words[i] == "mtu";
+        r->mssfix_fixed = words[i] == "fixed";
+        ++i;
+      }
+    } else if (name == "tls-wrap") {
+      if (i + 3 >= count) return bad("a server's tls-wrap in openvpn_remotes needs a mode, a direction and a secret");
+      const StringView mode = words[i + 1], direction = words[i + 2];
+      if (mode == "none") r->wrap = TlsWrap::None;
+      else if (mode == "tls-auth") r->wrap = TlsWrap::TlsAuth;
+      else if (mode == "tls-crypt") r->wrap = TlsWrap::TlsCrypt;
+      else if (mode == "tls-crypt-v2") r->wrap = TlsWrap::TlsCryptV2;
+      else return bad("a server's tls-wrap in openvpn_remotes is not none, tls-auth, tls-crypt or tls-crypt-v2");
+      if (direction == "-") r->key_direction = -1;
+      else if (direction == "0" || direction == "1") r->key_direction = direction == "1";
+      else return bad("a server's tls-wrap direction in openvpn_remotes is not 0, 1 or -");
+      if (!r->wrap_secret.assign(words[i + 3])) [[unlikely]] return bad("out of memory");
+      r->has_wrap = true;
+      i += 4;
+    } else {
+      return bad("an entry of openvpn_remotes has an option that is not known (see OpenVpnSettings.hpp)");
+    }
+  }
+  return true;
+}
+
+ProxySpec OpenVpnTunnel::proxy_for(const Remote& r) const {
+  ProxySpec p = proxy_;
+  switch (r.proxy) {
+    case Remote::ProxyChoice::Profile: break;
+    case Remote::ProxyChoice::Direct: p.kind = ProxyKind::None; break;
+    case Remote::ProxyChoice::Http:
+    case Remote::ProxyChoice::Socks:
+      p.kind = r.proxy == Remote::ProxyChoice::Http ? ProxyKind::Http : ProxyKind::Socks5;
+      p.address = r.proxy_address;
+      p.port = r.proxy_port;
+      break;
+  }
+  return p;
+}
+
+bool OpenVpnTunnel::load_pkcs12() {
+  // the bundle (base64 in the vault): its certificate and key become the client identity, its other certificates the CAs (with no ca) or
+  // the chain sent with the certificate (with one), as OpenSSL takes them in OpenVPN
+  String text(allocator_), password(allocator_);
+  if (!env_.secrets->secret(secrets::kPkcs12, &text) || text.view().trimmed().empty()) {
+    wipe(text);
+    return true;
+  }
+  const auto bad = [&](TunnelError e, StringView why) {
+    wipe(text);
+    wipe(password);
+    error_ = e;
+    (void)error_text_.assign(why);
+    return false;
+  };
+  if (!env_.profile->settings.get(network::vpn::keys::kClientCertificate).trimmed().empty())
+    return bad(TunnelError::Configuration, "the profile has both a client certificate (cert) and a PKCS #12 bundle (pkcs12)");
+  ByteBuffer der(allocator_);
+  if (!der.append_unwritten(text.size())) [[unlikely]] return bad(TunnelError::Internal, "out of memory");
+  const int64_t n = crypto::base64_decode(text.view().data(), text.size(), der.writable_view().data(), der.size());
+  if (n <= 0) return bad(TunnelError::Configuration, "the PKCS #12 bundle (pkcs12) is not valid base64");
+  der.truncate(static_cast<uint64_t>(n));
+  crypto::Pkcs12Contents contents(allocator_);
+  crypto::Pkcs12Status status = crypto::pkcs12_parse(der.view(), StringView(), allocator_, &contents);
+  // (a bundle without a password opens with the empty one; otherwise the saved password (askpass), then the user, three more times)
+  for (int attempt = 0; status == crypto::Pkcs12Status::WrongPassword && attempt < 4; ++attempt) {
+    const bool have = attempt == 0 && env_.secrets->secret(secrets::kKeyPassword, &password) && !password.empty();
+    if (!have && !env_.secrets->ask("Certificate password", attempt ? "The password was wrong. Password for the certificate bundle (PKCS #12):"
+                                                                    : "Password for the certificate bundle (PKCS #12):",
+                                    true, &password)) {
+      der.writable_view().fill(0);
+      return bad(TunnelError::Cancelled, "no password was given for the PKCS #12 bundle");
+    }
+    status = crypto::pkcs12_parse(der.view(), password.view(), allocator_, &contents);
+    wipe(password);
+  }
+  der.writable_view().fill(0);
+  if (status != crypto::Pkcs12Status::Ok) {
+    return bad(status == crypto::Pkcs12Status::WrongPassword ? TunnelError::Authentication : status == crypto::Pkcs12Status::Unsupported ? TunnelError::Unsupported
+               : status == crypto::Pkcs12Status::OutOfMemory                                ? TunnelError::Internal
+                                                                                            : TunnelError::Configuration,
+               status == crypto::Pkcs12Status::WrongPassword ? "the PKCS #12 bundle's password is wrong"
+               : status == crypto::Pkcs12Status::Unsupported ? "the PKCS #12 bundle uses an encryption or integrity scheme that is not supported"
+               : status == crypto::Pkcs12Status::OutOfMemory ? "out of memory"
+                                                             : "the PKCS #12 bundle is malformed");
+  }
+  if (contents.private_key.size() == 0 || contents.key_certificate < 0) return bad(TunnelError::Configuration, "the PKCS #12 bundle has no certificate with its private key");
+  String cert_pem(allocator_), key_pem(allocator_);
+  bool ok = append_pem("CERTIFICATE", contents.certificates[static_cast<uint32_t>(contents.key_certificate)]->view(), &cert_pem, allocator_) &&
+            append_pem("PRIVATE KEY", contents.private_key.view(), &key_pem, allocator_);
+  for (uint32_t i = 0; ok && i < contents.certificates.count(); ++i) {
+    if (static_cast<int32_t>(i) == contents.key_certificate) continue;
+    if (have_ca_) ok = append_pem("CERTIFICATE", contents.certificates[i]->view(), &cert_pem, allocator_);   // (sent with it)
+    else ok = ca_store_.add(contents.certificates[i]->view());
+  }
+  if (!ok) [[unlikely]] {
+    wipe(key_pem);
+    return bad(TunnelError::Internal, "out of memory");
+  }
+  if (!have_ca_ && ca_store_.count() > 0) have_ca_ = true;
+  const tls::KeyLoadStatus key_status = identity_.load(cert_pem.view(), key_pem.view(), StringView());
+  wipe(key_pem);
+  wipe(text);
+  if (key_status == tls::KeyLoadStatus::Ok) return true;
+  return bad(key_status == tls::KeyLoadStatus::Unsupported ? TunnelError::Unsupported : TunnelError::Configuration,
+             key_status == tls::KeyLoadStatus::Unsupported ? "the PKCS #12 bundle's key is of a kind that is not supported (RSA, ECDSA P-256 and P-384 are)"
+                                                           : "the PKCS #12 bundle's certificate and key cannot be used");
+}
+
+bool OpenVpnTunnel::load_wrap_key(TlsWrap mode, StringView secret_name, Key2* key, ByteBuffer* wkc) {
+  String text(allocator_);
+  const bool have = env_.secrets->secret(secret_name, &text) && !text.empty();
+  bool ok = have;
+  if (ok) ok = mode == TlsWrap::TlsCryptV2 ? parse_tls_crypt_v2_client_key(text.view(), key, wkc) : parse_static_key(text.view(), key);
+  wipe(text);
+  if (ok) return true;
+  error_ = TunnelError::Configuration;
+  return error_text_.assign(!have ? "the profile uses tls-auth / tls-crypt but has no key for it (tls_auth)"
+                            : mode == TlsWrap::TlsCryptV2 ? "the tls-crypt-v2 client key is malformed"
+                                                          : "the tls-auth / tls-crypt key is not an OpenVPN static key"),
+         false;
+}
+
+bool OpenVpnTunnel::ensure_password() {
+  // auth-nocache forgets the password once sent: it is read (or asked for) again when it is needed again
+  if (!auth_user_pass_ || password_loaded_) return true;
+  if (!env_.secrets->secret(secrets::kPassword, &password_)) {
+    error_ = TunnelError::Cancelled;
+    return error_text_.assign("no password was given"), false;
+  }
+  password_loaded_ = true;
   return true;
 }
 
 bool OpenVpnTunnel::load_private_key() {
   const StringView cert = env_.profile->settings.get(network::vpn::keys::kClientCertificate);
-  if (cert.trimmed().empty()) return true;
+  if (cert.trimmed().empty()) return load_pkcs12();
   String key(allocator_), key_password(allocator_);
   if (!env_.secrets->secret(secrets::kPrivateKey, &key) || key.empty()) {
     error_ = TunnelError::Configuration;
@@ -762,31 +1326,26 @@ bool OpenVpnTunnel::load_credentials() {
     return true;
   }
   if (!load_private_key()) return false;
-  if (wrap_mode_ != TlsWrap::None) {
-    String text(allocator_);
-    const bool have = env_.secrets->secret(secrets::kTlsAuthKey, &text) && !text.empty();
-    bool ok = have;
-    if (ok) ok = wrap_mode_ == TlsWrap::TlsCryptV2 ? parse_tls_crypt_v2_client_key(text.view(), &wrap_key_, &wkc_) : parse_static_key(text.view(), &wrap_key_);
-    wipe(text);
-    if (!ok) {
-      error_ = TunnelError::Configuration;
-      return error_text_.assign(!have ? "the profile uses tls-auth / tls-crypt but has no key for it (tls_auth)"
-                                : wrap_mode_ == TlsWrap::TlsCryptV2 ? "the tls-crypt-v2 client key is malformed"
-                                                                    : "the tls-auth / tls-crypt key is not an OpenVPN static key"),
-             false;
-    }
+  // the control channel's keys: the profile's, and those of servers with their own
+  bool profile_key_used = false;
+  for (const Remote& r : remotes_) profile_key_used |= !r.has_wrap;
+  if (profile_wrap_mode_ != TlsWrap::None && profile_key_used && !load_wrap_key(profile_wrap_mode_, secrets::kTlsAuthKey, &wrap_key_, &wkc_)) return false;
+  for (Remote& r : remotes_) {
+    if (!r.has_wrap || r.wrap == TlsWrap::None) continue;
+    r.wkc = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+    if (!r.wkc) [[unlikely]] return error_ = TunnelError::Internal, error_text_.assign("out of memory"), false;
+    if (!load_wrap_key(r.wrap, r.wrap_secret.view(), &r.key, r.wkc.get())) return false;
   }
   if (auth_user_pass_) {
     if (user_.empty() && !env_.secrets->ask("OpenVPN sign-in", "User name:", false, &user_)) {
       error_ = TunnelError::Cancelled;
       return error_text_.assign("no user name was given"), false;
     }
-    if (!env_.secrets->secret(secrets::kPassword, &password_)) {
-      error_ = TunnelError::Cancelled;
-      return error_text_.assign("no password was given"), false;
-    }
+    if (!ensure_password()) return false;
   }
-  if (proxy_.kind != ProxyKind::None && !proxy_user_.empty()) {
+  bool proxied = false;
+  for (const Remote& r : remotes_) proxied |= proxy_for(r).kind != ProxyKind::None;
+  if (proxied && !proxy_user_.empty()) {
     if (!env_.secrets->secret(secrets::kProxyPassword, &proxy_password_)) {
       error_ = TunnelError::Cancelled;
       return error_text_.assign("no password was given for the proxy"), false;
@@ -800,6 +1359,10 @@ bool OpenVpnTunnel::load_credentials() {
 bool OpenVpnTunnel::ask_static_challenge() {
   wipe(challenge_password_);
   if (!auth_user_pass_ || static_challenge_.empty() || !auth_token_.empty() || use_crv1_) return true;
+  if (!ensure_password()) {
+    fail(error_, error_text_.view());
+    return false;
+  }
   String response(allocator_);
   if (!env_.secrets->ask("OpenVPN challenge", static_challenge_.view(), !static_challenge_echo_, &response)) {
     fail(TunnelError::Cancelled, "the challenge was not answered");
@@ -821,6 +1384,18 @@ bool OpenVpnTunnel::build_peer_info() {
             peer_info_.append(data_ciphers_text_.view()) && peer_info_.append("\nIV_MTU=1600\nIV_TCPNL=1\n");
   ok = ok && append_compress_peer_info(profile_compress_, &peer_info_);
   ok = ok && peer_info_.append("IV_SSO=crtext\n");
+  // setenv IV_GUI_VER always; UV_ variables with push-peer-info (as OpenVPN sends them)
+  uint64_t cursor = 0;
+  StringView line;
+  while (ok && VpnSettings::next_line(setenv_.view(), &cursor, &line)) {
+    StringView name, value;
+    if (!line.split_once('=', &name, &value)) continue;
+    name = name.trimmed();
+    const bool send = name == "IV_GUI_VER" || (push_peer_info_ && name.starts_with("UV_") && name.size() > 3);
+    bool clean = true;
+    for (char c : line) clean &= c != '\n' && c != '\r';
+    if (send && clean) ok = peer_info_.append(name) && peer_info_.push_back('=') && peer_info_.append(value) && peer_info_.push_back('\n');
+  }
   return ok;
 }
 
@@ -872,6 +1447,8 @@ bool OpenVpnTunnel::start() {
     state_ = TunnelState::Failed;
     return false;
   }
+  // without a CA: the fingerprints of peer-fingerprint, else the user (trust on first use), else the system's roots
+  tofu_ = !have_ca_ && !env_.trust && peer_fingerprints_.empty();
   if (!build_peer_info()) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
@@ -886,6 +1463,39 @@ bool OpenVpnTunnel::begin_session() {
   end_session();
   Remote& r = remotes_[remote_index_];
   if (!r.resolved) return true;   // (poll() resolves it, then comes back here)
+  // what this server has of its own: the control channel's protection, the proxy
+  wrap_mode_ = r.has_wrap ? r.wrap : profile_wrap_mode_;
+  key_direction_ = r.has_wrap ? r.key_direction : profile_key_direction_;
+  const Key2& wrap_key = r.has_wrap ? r.key : wrap_key_;
+  const ConstByteView wkc = r.has_wrap ? (r.wkc ? r.wkc->view() : ConstByteView()) : wkc_.view();
+  const ProxySpec proxy = proxy_for(r);
+  // and its fragment and mssfix (the frame is worked out again when the tunnel comes up)
+  fragment_ = r.has_fragment ? r.fragment : profile_fragment_;
+  fragment_mtu_ = r.has_fragment ? r.fragment_mtu : profile_fragment_mtu_;
+  mssfix_ = r.has_mssfix ? r.mssfix : profile_mssfix_;
+  mssfix_mtu_ = r.has_mssfix ? r.mssfix_mtu : profile_mssfix_mtu_;
+  mssfix_fixed_ = r.has_mssfix ? r.mssfix_fixed : profile_mssfix_fixed_;
+  // a server other than the one the VPN manager routed outside the tunnel: moved there (and the stack that reaches it taken)
+  const IpAddress target = proxy.kind == ProxyKind::None ? r.address : proxy.address;
+  if (!routed_set_ && r.profile_server && r.proxy == Remote::ProxyChoice::Profile) {
+    routed_ = target;
+    routed_set_ = true;
+  } else if (!routed_set_ || !(routed_ == target)) {
+    if (env_.locator) {
+      INetworkStack* stack = env_.locator->move_server(target);
+      if (!stack) {
+        fail_or_failover(TunnelError::Unreachable, "no network reaches the server");
+        return state_ != TunnelState::Failed;
+      }
+      if (stack != env_.transport) {
+        link_.close();
+        env_.transport = stack;
+        link_.set_stack(*stack);
+      }
+    }
+    routed_ = target;
+    routed_set_ = true;
+  }
   if (!build_options_string()) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
@@ -902,24 +1512,27 @@ bool OpenVpnTunnel::begin_session() {
       return false;
     }
   }
-  if (static_mode_) return begin_static_session();
+  if (static_mode_) return begin_static_session(proxy);
   if (!ask_static_challenge()) return false;
   if (!env_.random->fill(ByteView(session_id_))) [[unlikely]] {
     fail(TunnelError::Internal, "no random numbers");
     return false;
   }
   have_server_session_ = false;
-  if (!wrap_.init(wrap_mode_, wrap_mode_ == TlsWrap::None ? nullptr : &wrap_key_, key_direction_, auth_digest_, wkc_.view(), true)) [[unlikely]] {
+  if (!wrap_.init(wrap_mode_, wrap_mode_ == TlsWrap::None ? nullptr : &wrap_key, key_direction_, auth_digest_, wkc, true)) [[unlikely]] {
     fail(TunnelError::Configuration, "the tls-auth / tls-crypt key cannot be used");
     return false;
   }
   const uint64_t t = now();
-  if (!link_.open(r.address, r.port, r.tcp, proxy_, r.host.view(), t)) {
+  const uint64_t poll_ms = static_cast<uint64_t>(r.poll_timeout_s ? r.poll_timeout_s : poll_timeout_s_) * 1000;
+  link_.set_connect_timeout(static_cast<uint32_t>(poll_ms));
+  if (!link_.open(r.address, r.port, r.tcp, proxy, r.host.view(), t)) {
     fail_or_failover(link_.failure_error() == TunnelError::None ? TunnelError::Unreachable : link_.failure_error(), link_.failure());
     return state_ != TunnelState::Failed;
   }
   session_started_ms_ = t;
   handshake_deadline_ms_ = t + hand_window_ms_;
+  first_answer_deadline_ms_ = t + poll_ms;
   last_received_ms_ = last_sent_ms_ = t;
   push_done_ = push_requested_ = false;
   pushed_ = PushedOptions();
@@ -935,12 +1548,12 @@ bool OpenVpnTunnel::begin_session() {
   }
   String text(allocator_);
   if (text.append(r.host.view()) && text.push_back(':') && text.append_uint(r.port) && text.append(r.tcp ? " over TCP" : " over UDP") &&
-      text.append(proxy_.kind == ProxyKind::Http ? " through an HTTP proxy" : proxy_.kind == ProxyKind::Socks5 ? " through a SOCKS proxy" : ""))
+      text.append(proxy.kind == ProxyKind::Http ? " through an HTTP proxy" : proxy.kind == ProxyKind::Socks5 ? " through a SOCKS proxy" : ""))
     log("connecting to ", text.view());
   return true;
 }
 
-bool OpenVpnTunnel::begin_static_session() {
+bool OpenVpnTunnel::begin_static_session(const ProxySpec& proxy) {
   Remote& r = remotes_[remote_index_];
   static_ = UniquePointer<StaticKeyChannel>::make(allocator_, allocator_);
   if (!static_) [[unlikely]] {
@@ -952,7 +1565,8 @@ bool OpenVpnTunnel::begin_static_session() {
     return false;
   }
   const uint64_t t = now();
-  if (!link_.open(r.address, r.port, r.tcp, proxy_, r.host.view(), t)) {
+  link_.set_connect_timeout(static_cast<uint32_t>(r.poll_timeout_s ? r.poll_timeout_s : poll_timeout_s_) * 1000);
+  if (!link_.open(r.address, r.port, r.tcp, proxy, r.host.view(), t)) {
     fail_or_failover(link_.failure_error() == TunnelError::None ? TunnelError::Unreachable : link_.failure_error(), link_.failure());
     return state_ != TunnelState::Failed;
   }
@@ -971,6 +1585,7 @@ bool OpenVpnTunnel::begin_static_session() {
   next_occ_ms_ = t + kOccIntervalMs;
   String text(allocator_);
   if (text.append(r.host.view()) && text.push_back(':') && text.append_uint(r.port) && text.append(r.tcp ? " over TCP" : " over UDP") &&
+      text.append(proxy.kind == ProxyKind::Http ? " through an HTTP proxy" : proxy.kind == ProxyKind::Socks5 ? " through a SOCKS proxy" : "") &&
       text.append(" with a static key"))
     log("connecting to ", text.view());
   // nothing to negotiate: the data channel is ready now (as OpenVPN, which completes its initialization at once)
@@ -1000,14 +1615,22 @@ bool OpenVpnTunnel::next_usable_remote() {
 }
 
 void OpenVpnTunnel::fail_or_failover(TunnelError error, StringView why) {
-  // before the tunnel was ever up, a server that cannot be reached gives way to the next one
-  if (!ever_up_ && (error == TunnelError::Unreachable || error == TunnelError::Timeout) && remote_index_ + 1 < remotes_.count()) {
-    log("trying the next server: ", why);
-    restart_ = true;
-    restart_next_ = true;
-    return;
-  }
-  fail(error, why);
+  // before the tunnel was ever up, a server that cannot be reached gives way to the next one (round after round, connect-retry-max
+  // times each), after the connect-retry pause: doubled for every round past the fifth, up to its maximum (OpenVPN's socket_restart_pause)
+  if (ever_up_ || !(error == TunnelError::Unreachable || error == TunnelError::Timeout)) return fail(error, why);
+  ++unsuccessful_attempts_;
+  const uint32_t count = remotes_.count();
+  if (unsuccessful_attempts_ >= static_cast<uint64_t>(retry_rounds_) * count) return fail(error, why);
+  const Remote& next = remotes_[(remote_index_ + 1) % count];
+  uint64_t seconds = next.has_retry ? next.retry_s : retry_s_;
+  const uint64_t cap = next.has_retry ? next.retry_max_s : retry_max_s_;
+  const int64_t backoff = static_cast<int64_t>(unsuccessful_attempts_ / count) - 4;
+  if (backoff > 0) seconds = (seconds ? seconds : 1) << (backoff < 15 ? backoff : 15);
+  if (seconds > cap) seconds = cap;
+  reconnect_at_ms_ = now() + seconds * 1000;
+  log("trying the next server: ", why);
+  restart_ = true;
+  restart_next_ = true;
 }
 
 void OpenVpnTunnel::reconnect(const char* why, bool next_remote) {
@@ -1037,7 +1660,8 @@ UniquePointer<OpenVpnTunnel::KeyState> OpenVpnTunnel::make_key_state(uint8_t key
   config.server_name = nullptr;            // OpenVPN sends no SNI and checks no host name (verify-x509-name does that job)
   config.skip_hostname_check = true;
   config.trust = have_ca_ ? &ca_store_ : env_.trust;
-  config.verify_certificates = !tofu_;
+  config.verify_certificates = !tofu_ && (have_ca_ || peer_fingerprints_.empty());   // (peer-fingerprint without a CA: the fingerprint alone)
+  config.suites = ArrayView<const uint16_t>(suites_, suite_count_);
   config.clock = env_.wall_clock;
   config.clock_context = env_.wall_clock_context;
   config.random = env_.random;
@@ -1169,8 +1793,112 @@ bool OpenVpnTunnel::check_server_identity(KeyState& ks) {
       return false;
     }
   }
+  if (!check_certificate_extras(ks, cert, der)) return false;
   if (!ks.identity_checked) log("server certificate: ", subject.view(), tofu_ ? " (trusted by the user)" : "");
   ks.identity_checked = true;
+  return true;
+}
+
+bool OpenVpnTunnel::check_certificate_extras(KeyState& ks, const crypto::Certificate& cert, ConstByteView der) {
+  // peer-fingerprint: the server's certificate's SHA-256 must be listed (with a CA as well as the chain; without one, instead of it)
+  if (!peer_fingerprints_.empty()) {
+    uint8_t fingerprint[32];
+    crypto::hash(crypto::HashKind::Sha256, der, fingerprint);
+    if (!fingerprint_listed(peer_fingerprints_.view(), fingerprint, 32)) {
+      fail(TunnelError::ServerIdentity, "the server's certificate is not one of those peer-fingerprint names");
+      return false;
+    }
+    if (!have_ca_) {   // (no chain was checked: its dates are, as OpenSSL does for the depth 0 certificate)
+      const uint64_t wall = env_.wall_seconds();
+      if (wall && (wall < cert.not_before || wall > cert.not_after)) {
+        fail(TunnelError::ServerIdentity, "the server's certificate has expired or is not yet valid");
+        return false;
+      }
+    }
+  }
+  // ns-cert-type server: Netscape's SSL server bit, or the serverAuth extended key usage
+  if (ns_cert_type_server_ && !((cert.has_ns_cert_type && (cert.ns_cert_type & 0x40)) || (cert.has_ext_key_usage && cert.server_auth))) {
+    fail(TunnelError::ServerIdentity, "the server's certificate is not for an SSL server (ns-cert-type server)");
+    return false;
+  }
+  // remote-cert-ku: the key usage, as OpenSSL's bit order gives it (digitalSignature 0x80), must have all the bits of one of the values
+  if (!remote_cert_ku_.empty()) {
+    if (!cert.has_key_usage) {
+      fail(TunnelError::ServerIdentity, "the server's certificate has no key usage (remote-cert-ku)");
+      return false;
+    }
+    uint64_t ku = 0;
+    for (uint32_t i = 0; i < 8; ++i) ku |= static_cast<uint64_t>((cert.key_usage >> i) & 1) << (7 - i);
+    bool match = false;
+    StringView rest = remote_cert_ku_.view(), item;
+    while (rest.next_token(' ', &item)) {
+      uint64_t want = 0;
+      item = item.trimmed();
+      if (item == "*") match = true;
+      else if (parse_hex(item, &want) && want != 0 && (ku & want) == want) match = true;
+    }
+    if (!match) {
+      fail(TunnelError::ServerIdentity, "the server's certificate does not have the key usage remote-cert-ku asks for");
+      return false;
+    }
+  }
+  if (!remote_cert_eku_.empty()) {
+    ByteBuffer want(allocator_);
+    bool match = false;
+    if (encode_oid(eku_oid(remote_cert_eku_.view()), &want)) {
+      uint64_t at = 0;
+      DerItem oid;
+      while (at < cert.ext_key_usage.size() && der_next(cert.ext_key_usage, &at, &oid))
+        if (oid.tag == 0x06 && oid.content.equals(want.view())) match = true;
+    }
+    if (!match) {
+      fail(TunnelError::ServerIdentity, "the server's certificate does not have the extended key usage remote-cert-eku asks for");
+      return false;
+    }
+  }
+  // the certificate that issued the server's: verify-hash (its fingerprint) and crl-verify (its CRL lists the server's or not)
+  if (verify_hashes_.view().trimmed().empty() && crls_.count() == 0) return true;
+  crypto::Certificate issuer;
+  ConstByteView issuer_der;
+  const auto try_issuer = [&](ConstByteView candidate) {
+    if (!issuer_der.empty()) return;
+    crypto::Certificate c;
+    if (crypto::parse_certificate(candidate, &c) != crypto::CertStatus::Ok || !c.subject.equals(cert.issuer)) return;
+    if (crypto::verify_signature(cert, c) != crypto::CertStatus::Ok) return;
+    issuer = c;
+    issuer_der = candidate;
+  };
+  for (uint32_t i = 1; i < ks.tls->server_chain_length(); ++i) try_issuer(ks.tls->server_chain_certificate(i));
+  for (uint32_t i = 0; i < ca_store_.count(); ++i) try_issuer(ca_store_.at(i));
+  if (!verify_hashes_.view().trimmed().empty()) {
+    uint8_t fingerprint[32];
+    const uint32_t size = verify_hash_sha256_ ? 32 : 20;
+    if (!issuer_der.empty()) crypto::hash(verify_hash_sha256_ ? crypto::HashKind::Sha256 : crypto::HashKind::Sha1, issuer_der, fingerprint);
+    if (issuer_der.empty() || !fingerprint_listed(verify_hashes_.view(), fingerprint, size)) {
+      fail(TunnelError::ServerIdentity, "the certificate that issued the server's is not one verify-hash names");
+      return false;
+    }
+  }
+  if (crls_.count() > 0) {
+    if (issuer_der.empty()) {
+      fail(TunnelError::ServerIdentity, "the server's certificate cannot be checked against the CRL: its issuer is not known (crl-verify)");
+      return false;
+    }
+    ConstByteView views[16];
+    uint32_t n = 0;
+    for (const UniquePointer<ByteBuffer>& one : crls_)
+      if (n < 16) views[n++] = one->view();
+    const crypto::CertStatus status = crypto::check_revocation(cert, issuer, views, n, env_.wall_seconds());
+    if (status == crypto::CertStatus::Revoked) {
+      fail(TunnelError::ServerIdentity, "the server's certificate has been revoked (crl-verify)");
+      return false;
+    }
+    if (status != crypto::CertStatus::Ok) {
+      log("the CRL check failed: ", crypto::cert_status_name(status));
+      fail(TunnelError::ServerIdentity, "the server's certificate could not be checked against a current CRL from its issuer (crl-verify)");
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1231,12 +1959,17 @@ void OpenVpnTunnel::drive_key_state(KeyState& ks) {
     if (ks.identity_checked && !ks.key_method_sent) {
       ByteBuffer km(allocator_);
       const bool token = !auth_token_.empty() && !use_crv1_;
+      if (!token && !use_crv1_ && !ensure_password()) return fail(error_, error_text_.view());
       const StringView user = use_crv1_ ? crv1_user_.view() : token && !auth_token_user_.empty() ? auth_token_user_.view() : user_.view();
       const StringView password = use_crv1_ ? crv1_password_.view() : token ? auth_token_.view() : !challenge_password_.empty() ? challenge_password_.view() : password_.view();
       const bool ok = build_key_method_2(ks.source, options_string_.view(), auth_user_pass_ || use_crv1_, user, password, peer_info_.view(), &km) && ks.app_out.append(km.view());
       km.writable_view().fill(0);
       if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
       ks.key_method_sent = true;
+      if (auth_nocache_ && password_loaded_) {   // auth-nocache: forgotten once sent
+        wipe(password_);
+        password_loaded_ = false;
+      }
       if (use_crv1_) {   // (the challenge's answer goes once)
         use_crv1_ = false;
         wipe(crv1_password_);
@@ -1584,6 +2317,7 @@ void OpenVpnTunnel::compute_frame() {
 }
 
 bool OpenVpnTunnel::become_up() {
+  unsuccessful_attempts_ = 0;
   compute_frame();
   TunnelAddresses a;
   const PushedOptions& p = pushed_;
@@ -1660,7 +2394,8 @@ bool OpenVpnTunnel::become_up() {
     mtu = inner;
     if (p.tun_mtu && p.tun_mtu < mtu) mtu = p.tun_mtu;
   }
-  if (profile_mtu_) mtu = profile_mtu_;
+  if (remotes_[remote_index_].mtu) mtu = remotes_[remote_index_].mtu;   // (this server's tun-mtu, then the profile's)
+  else if (profile_mtu_) mtu = profile_mtu_;
   a.mtu = static_cast<uint16_t>(mtu);
   a.mss_mtu = static_cast<uint16_t>(mss_mtu_);
   if (dhcp) {
@@ -1982,6 +2717,9 @@ bool OpenVpnTunnel::send_packet(ConstByteView ip_packet) {
 
 void OpenVpnTunnel::timers() {
   const uint64_t t = now();
+  // (static key mode has no answer to wait for: the tunnel is up at once, and ping-restart notices a server that is not there)
+  if (state_ == TunnelState::Connecting && !static_ && !dhcp_waiting_ && !have_server_session_ && t > first_answer_deadline_ms_)
+    return fail_or_failover(TunnelError::Unreachable, "the server did not answer (server-poll-timeout)");
   if (state_ == TunnelState::Connecting && !dhcp_waiting_ && !static_ && t > handshake_deadline_ms_) {
     if (!have_server_session_) return fail_or_failover(TunnelError::Unreachable, "the server did not answer");
     return fail_or_failover(TunnelError::Timeout, push_requested_ ? "the server did not send its configuration in time" : "the key negotiation did not finish within hand-window");
@@ -1999,6 +2737,9 @@ void OpenVpnTunnel::timers() {
   if (state_ != TunnelState::Up && !(dhcp_waiting_ && state_ == TunnelState::Connecting)) return;
   // keepalive
   if (ping_restart_ && t - last_received_ms_ >= static_cast<uint64_t>(ping_restart_) * 1000) {
+    // static key mode is up without hearing from the server: ping-restart is what tells a server that is not there, and OpenVPN then
+    // goes on to the next one (SIGUSR1)
+    if (static_ && remotes_.count() > 1 && !pushed_.ping_exit) return reconnect("the server stopped answering (ping-restart): trying the next server", true);
     return fail(TunnelError::Timeout, pushed_.ping_exit ? "the server stopped answering (ping-exit)" : "the server stopped answering (ping-restart)");
   }
   if (ping_ && t - last_sent_ms_ >= static_cast<uint64_t>(ping_) * 1000) (void)send_data(ConstByteView(kPingMessage), false);
@@ -2061,7 +2802,7 @@ void OpenVpnTunnel::stop() {
       return;
     }
   } else if (!link_.tcp()) {
-    exit_notifications_left_ = explicit_exit_notify_;
+    exit_notifications_left_ = remotes_[remote_index_].exit_notify >= 0 ? static_cast<uint32_t>(remotes_[remote_index_].exit_notify) : explicit_exit_notify_;
     next_exit_notification_ms_ = now();
   }
   log("closing");
@@ -2082,7 +2823,16 @@ void OpenVpnTunnel::work() {
     Remote& r = remotes_[remote_index_];
     if (!r.resolved) {
       if (!remote_query_) {
-        remote_query_ = env_.transport->dns().query(r.host.view());
+        String name(allocator_);
+        if (random_hostname_) {   // remote-random-hostname: 12 random hexadecimal digits and a dot in front
+          uint8_t bytes[6];
+          if (!env_.random->fill(ByteView(bytes))) [[unlikely]] return fail(TunnelError::Internal, "no random numbers");
+          static constexpr char kHex[] = "0123456789abcdef";
+          for (uint8_t b : bytes) (void)(name.push_back(kHex[b >> 4]) && name.push_back(kHex[b & 15]));
+          (void)name.push_back('.');
+        }
+        if (!name.append(r.host.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+        remote_query_ = env_.transport->dns().query(name.view());
         if (!remote_query_) return fail_or_failover(TunnelError::Unreachable, "a server's name is not a valid host name");
       }
       const DnsStatus status = remote_query_->status();
@@ -2094,7 +2844,7 @@ void OpenVpnTunnel::work() {
     }
     if (!begin_session() || (!negotiating_ && !static_)) return;
   }
-  link_.poll(t);
+  link_.poll(now());
   if (link_.status() == Link::Status::Failed) {
     if (link_.proxy_wants_credentials() && !proxy_credentials_tried_) {
       proxy_credentials_tried_ = true;

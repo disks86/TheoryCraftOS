@@ -19,6 +19,7 @@
 #include "Crypto/X509.hpp"
 #include "Crypto/Aead.hpp"
 #include "Utility/AllocatedView.hpp"
+#include "Utility/Move.hpp"
 
 namespace crypto {
 
@@ -98,6 +99,7 @@ const uint8_t kExtCrlDp[] = {0x55, 0x1d, 0x1f};
 const uint8_t kExtPolicies[] = {0x55, 0x1d, 0x20};
 const uint8_t kExtAuthorityKeyId[] = {0x55, 0x1d, 0x23};
 const uint8_t kExtPolicyConstraints[] = {0x55, 0x1d, 0x24};
+const uint8_t kExtNetscapeCertType[] = {0x60, 0x86, 0x48, 0x01, 0x86, 0xF8, 0x42, 0x01, 0x01};   // 2.16.840.1.113730.1.1
 const uint8_t kExtExtKeyUsage[] = {0x55, 0x1d, 0x25};
 const uint8_t kExtFreshestCrl[] = {0x55, 0x1d, 0x2e};
 const uint8_t kExtInhibitAny[] = {0x55, 0x1d, 0x36};
@@ -275,6 +277,7 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
       Tlv s;
       if (!expect(&body, kSequence, &s) || !body.empty()) return false;
       c->has_ext_key_usage = true;
+      c->ext_key_usage = s.content;
       ConstByteView in = s.content;
       while (!in.empty()) {
         Tlv o;
@@ -298,7 +301,17 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
         if (!read_tlv(&in, &f)) [[unlikely]] return false;
         if (f.tag == 0x80) c->authority_key_id = f.content;   // keyIdentifier [0]
       }
-    } else if (oid_is(oid.content, kExtIssuerAlt) || oid_is(oid.content, kExtCrlDp) || oid_is(oid.content, kExtPolicies) || oid_is(oid.content, kExtFreshestCrl) ||
+    } else if (oid_is(oid.content, kExtCrlDp)) {
+      Tlv s;
+      if (!expect(&body, kSequence, &s) || !body.empty()) return false;
+      c->crl_distribution_points = s.content;
+    } else if (oid_is(oid.content, kExtNetscapeCertType)) {
+      // Netscape's certificate type (a BIT STRING: SSL client 0x80, SSL server 0x40, ...), what OpenVPN's ns-cert-type reads
+      Tlv bits;
+      if (!expect(&body, kBitString, &bits) || !body.empty() || bits.content.empty()) return false;
+      c->has_ns_cert_type = true;
+      c->ns_cert_type = bits.content.size() > 1 ? bits.content[1] : 0;
+    } else if (oid_is(oid.content, kExtIssuerAlt) || oid_is(oid.content, kExtPolicies) || oid_is(oid.content, kExtFreshestCrl) ||
                oid_is(oid.content, kExtAia) || oid_is(oid.content, kExtSia) || oid_is(oid.content, kExtInhibitAny) || oid_is(oid.content, kExtPolicyConstraints)) {
       // understood well enough to ignore
     } else if (critical) {
@@ -329,6 +342,12 @@ const char* cert_status_name(CertStatus s) {
     case CertStatus::HostnameMismatch: return "host name does not match";
     case CertStatus::WeakKey: return "key too weak";
     case CertStatus::ChainTooLong: return "chain too long";
+    case CertStatus::Revoked: return "certificate revoked";
+    case CertStatus::NoCrl: return "no CRL from the issuer covers the certificate";
+    case CertStatus::CrlExpired: return "CRL has expired";
+    case CertStatus::CrlNotYetValid: return "CRL is not yet valid";
+    case CertStatus::CrlBadSignature: return "CRL signature does not verify";
+    case CertStatus::CrlSignNotAllowed: return "CRL issuer may not sign CRLs";
   }
   return "?";
 }
@@ -464,19 +483,25 @@ bool verify_ed25519_signature(const Certificate& signer, ConstByteView message, 
   return ed25519_verify(signer.ed25519_key.data(), message, signature.data());
 }
 
-CertStatus verify_signature(const Certificate& cert, const Certificate& issuer) {
-  if (cert.sig_alg == SignatureAlgorithm::Unknown || issuer.key_type == KeyType::Unsupported) [[unlikely]] return CertStatus::UnsupportedAlgorithm;
-  if (cert.sig_alg == SignatureAlgorithm::Ed25519 || issuer.key_type == KeyType::Ed25519) {
-    if (cert.sig_alg != SignatureAlgorithm::Ed25519 || issuer.key_type != KeyType::Ed25519) [[unlikely]] return CertStatus::BadSignature;
-    return verify_ed25519_signature(issuer, cert.tbs, cert.signature) ? CertStatus::Ok : CertStatus::BadSignature;
+namespace {
+// Checks the signature `signature` with algorithm `alg` over the signed bytes `tbs` (a certificate's or a CRL's) against the key in `issuer`.
+// Ed25519 (RFC 8410) signs `tbs` itself; the others sign its digest.
+CertStatus verify_signed(ConstByteView tbs, SignatureAlgorithm alg, ConstByteView signature, const Certificate& issuer) {
+  if (alg == SignatureAlgorithm::Unknown || issuer.key_type == KeyType::Unsupported) [[unlikely]] return CertStatus::UnsupportedAlgorithm;
+  if (alg == SignatureAlgorithm::Ed25519 || issuer.key_type == KeyType::Ed25519) {
+    if (alg != SignatureAlgorithm::Ed25519 || issuer.key_type != KeyType::Ed25519) [[unlikely]] return CertStatus::BadSignature;
+    return verify_ed25519_signature(issuer, tbs, signature) ? CertStatus::Ok : CertStatus::BadSignature;
   }
-  const HashKind hash = hash_of(cert.sig_alg);
+  const HashKind hash = hash_of(alg);
   uint8_t digest[kMaxHashSize];
-  crypto::hash(hash, cert.tbs, digest);
-  const bool ecdsa = is_ecdsa(cert.sig_alg);
+  crypto::hash(hash, tbs, digest);
+  const bool ecdsa = is_ecdsa(alg);
   if (ecdsa ? !key_is_ec(issuer.key_type) : issuer.key_type != KeyType::Rsa) [[unlikely]] return CertStatus::BadSignature;
-  return verify_digest_signature(issuer, ecdsa, is_pss(cert.sig_alg) ? RsaPadding::Pss : RsaPadding::Pkcs1V15, hash, digest, cert.signature) ? CertStatus::Ok : CertStatus::BadSignature;
+  return verify_digest_signature(issuer, ecdsa, is_pss(alg) ? RsaPadding::Pss : RsaPadding::Pkcs1V15, hash, digest, signature) ? CertStatus::Ok : CertStatus::BadSignature;
 }
+}  // namespace
+
+CertStatus verify_signature(const Certificate& cert, const Certificate& issuer) { return verify_signed(cert.tbs, cert.sig_alg, cert.signature, issuer); }
 
 // ---- host names
 
@@ -749,5 +774,408 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
   }
   return CertStatus::ChainTooLong;
 }
+
+// ---- certificate revocation lists
+
+namespace {
+
+const uint8_t kExtCrlNumber[] = {0x55, 0x1d, 0x14};
+const uint8_t kExtReasonCode[] = {0x55, 0x1d, 0x15};
+const uint8_t kExtDeltaCrl[] = {0x55, 0x1d, 0x1b};
+const uint8_t kExtIdp[] = {0x55, 0x1d, 0x1c};
+const uint8_t kExtCertificateIssuer[] = {0x55, 0x1d, 0x1d};
+constexpr uint8_t kEnumerated = 0x0a;
+constexpr uint32_t kReasonRemoveFromCrl = 8;
+
+// One Extension ::= SEQUENCE { extnID, critical BOOLEAN DEFAULT FALSE, extnValue OCTET STRING }.
+[[nodiscard]] bool read_extension(ConstByteView* in, ConstByteView* oid, bool* critical, ConstByteView* value) {
+  Tlv ext, o, next;
+  if (!expect(in, kSequence, &ext)) [[unlikely]] return false;
+  ConstByteView fields = ext.content;
+  if (!expect(&fields, kOid, &o) || !read_tlv(&fields, &next)) [[unlikely]] return false;
+  *critical = false;
+  if (next.tag == kBoolean) {
+    if (next.content.size() != 1) [[unlikely]] return false;
+    *critical = next.content[0] != 0;
+    if (!read_tlv(&fields, &next)) [[unlikely]] return false;
+  }
+  if (next.tag != kOctetString || !fields.empty()) [[unlikely]] return false;
+  *oid = o.content;
+  *value = next.content;
+  return true;
+}
+
+// ReasonFlags (a BIT STRING's content) as bits 0 to 8.
+[[nodiscard]] bool parse_reasons(ConstByteView bits, uint16_t* out) {
+  if (bits.empty() || bits[0] > 7) [[unlikely]] return false;
+  uint16_t reasons = 0;
+  for (uint32_t i = 0; i < 9 && 1 + i / 8 < bits.size(); ++i)
+    if (bits[1 + i / 8] & (0x80 >> (i % 8))) reasons = static_cast<uint16_t>(reasons | 1u << i);
+  *out = reasons;
+  return true;
+}
+
+// A DistributionPoint's or an IssuingDistributionPoint's distributionPoint [0]: the DistributionPointName inside it, fullName [0] or
+// nameRelativeToCRLIssuer [1].
+[[nodiscard]] bool distribution_point_name(const Tlv& field, ConstByteView* out) {
+  ConstByteView in = field.content;
+  Tlv name;
+  if (!read_tlv(&in, &name) || !in.empty() || (name.tag != 0xa0 && name.tag != 0xa1)) [[unlikely]] return false;
+  *out = name.whole;
+  return true;
+}
+
+// The issuingDistributionPoint extension's value (RFC 5280 5.2.5).
+[[nodiscard]] bool parse_idp(ConstByteView value, Crl* c) {
+  ConstByteView in = value;
+  Tlv seq;
+  if (!expect(&in, kSequence, &seq) || !in.empty()) [[unlikely]] return false;
+  c->has_idp = true;
+  ConstByteView fields = seq.content;
+  while (!fields.empty()) {
+    Tlv f;
+    if (!read_tlv(&fields, &f)) [[unlikely]] return false;
+    bool* flag = nullptr;
+    switch (f.tag) {
+      case 0xa0:
+        if (!distribution_point_name(f, &c->idp_name)) [[unlikely]] return false;
+        break;
+      case 0x81: flag = &c->only_user; break;
+      case 0x82: flag = &c->only_ca; break;
+      case 0x83:
+        if (!parse_reasons(f.content, &c->only_reasons)) [[unlikely]] return false;
+        c->has_only_reasons = true;
+        break;
+      case 0x84: flag = &c->indirect; break;
+      case 0x85: flag = &c->only_attribute; break;
+      default: [[unlikely]] return false;
+    }
+    if (flag) {
+      if (f.content.size() != 1) [[unlikely]] return false;
+      *flag = f.content[0] != 0;
+    }
+  }
+  return true;
+}
+
+// One revokedCertificates entry: SEQUENCE { userCertificate INTEGER, revocationDate Time, crlEntryExtensions OPTIONAL }.
+struct CrlEntry {
+  ConstByteView serial;
+  uint32_t reason = 0;               // CRLReason; 0 (unspecified) when there is none
+  bool has_issuer = false;           // certificateIssuer: from here on, the entries are another issuer's (indirect CRLs)
+  ConstByteView issuer_names;        // its GeneralNames' content
+  bool unknown_critical = false;
+};
+
+[[nodiscard]] bool read_entry(ConstByteView* in, CrlEntry* e) {
+  *e = CrlEntry();
+  Tlv seq, serial, date;
+  if (!expect(in, kSequence, &seq)) [[unlikely]] return false;
+  ConstByteView body = seq.content;
+  uint64_t when = 0;
+  if (!expect(&body, kInteger, &serial) || serial.content.empty() || !read_tlv(&body, &date) || !parse_time(date, &when)) [[unlikely]] return false;
+  e->serial = serial.content;
+  if (body.empty()) return true;
+  Tlv extensions;
+  if (!expect(&body, kSequence, &extensions) || !body.empty()) [[unlikely]] return false;
+  ConstByteView list = extensions.content;
+  while (!list.empty()) {
+    ConstByteView oid, value;
+    bool critical = false;
+    if (!read_extension(&list, &oid, &critical, &value)) [[unlikely]] return false;
+    if (oid_is(oid, kExtReasonCode)) {
+      Tlv code;
+      if (!expect(&value, kEnumerated, &code) || !value.empty() || code.content.size() != 1) [[unlikely]] return false;
+      e->reason = code.content[0];
+      if (critical) e->unknown_critical = true;   // (OpenSSL handles no critical entry extension but certificateIssuer)
+    } else if (oid_is(oid, kExtCertificateIssuer)) {
+      Tlv names;
+      if (!expect(&value, kSequence, &names) || !value.empty()) [[unlikely]] return false;
+      e->has_issuer = true;
+      e->issuer_names = names.content;
+    } else if (critical) {
+      e->unknown_critical = true;   // invalidityDate, holdInstructionCode or anything else marked critical
+    }
+  }
+  return true;
+}
+
+// An INTEGER's content without the redundant leading octets BER might have left on it (00 before a byte below 80, FF before one above).
+ConstByteView normalized_integer(ConstByteView v) {
+  while (v.size() > 1 && ((v[0] == 0x00 && !(v[1] & 0x80)) || (v[0] == 0xff && (v[1] & 0x80)))) v = v.subview(1);
+  return v;
+}
+
+// Does the GeneralNames content `names` hold the directoryName `name` (a Name as encoded)?
+bool names_include_directory(ConstByteView names, ConstByteView name) {
+  ConstByteView in = names;
+  while (!in.empty()) {
+    Tlv g;
+    if (!read_tlv(&in, &g)) [[unlikely]] return false;
+    if (g.tag == 0xa4 && bytes_equal(g.content, name)) return true;   // directoryName [4] EXPLICIT Name
+  }
+  return false;
+}
+
+// Is the Name `name` (as encoded) the Name `issuer` with the RelativeDistinguishedName `rdn` (a SET's content) added at the end?
+bool name_is_issuer_plus(ConstByteView name, ConstByteView issuer, ConstByteView rdn) {
+  ConstByteView a = name, b = issuer;
+  Tlv n, i, set;
+  if (!expect(&a, kSequence, &n) || !expect(&b, kSequence, &i) || n.content.size() < i.content.size() || !bytes_equal(n.content.first(i.content.size()), i.content)) return false;
+  ConstByteView rest = n.content.subview(i.content.size());
+  return expect(&rest, kSet, &set) && rest.empty() && bytes_equal(set.content, rdn);
+}
+
+// Do two DistributionPointNames (fullName [0] or nameRelativeToCRLIssuer [1] elements) name the same point (OpenSSL's idp_check_dp)? A
+// relative name is the CRL issuer's name with the RDN added; names are compared as DER.
+bool distribution_points_match(ConstByteView a, ConstByteView b, ConstByteView issuer) {
+  ConstByteView ia = a, ib = b;
+  Tlv ta, tb;
+  if (!read_tlv(&ia, &ta) || !read_tlv(&ib, &tb)) [[unlikely]] return false;
+  if (ta.tag == 0xa1 && tb.tag == 0xa1) return bytes_equal(ta.content, tb.content);
+  if (ta.tag == 0xa1 || tb.tag == 0xa1) {
+    const ConstByteView rdn = ta.tag == 0xa1 ? ta.content : tb.content;
+    ConstByteView full = ta.tag == 0xa1 ? tb.content : ta.content;
+    while (!full.empty()) {
+      Tlv g;
+      if (!read_tlv(&full, &g)) [[unlikely]] return false;
+      if (g.tag == 0xa4 && name_is_issuer_plus(g.content, issuer, rdn)) return true;
+    }
+    return false;
+  }
+  ConstByteView x = ta.content;
+  while (!x.empty()) {
+    Tlv gx;
+    if (!read_tlv(&x, &gx)) [[unlikely]] return false;
+    ConstByteView y = tb.content;
+    while (!y.empty()) {
+      Tlv gy;
+      if (!read_tlv(&y, &gy)) [[unlikely]] return false;
+      if (bytes_equal(gx.whole, gy.whole)) return true;
+    }
+  }
+  return false;
+}
+
+// The revocation reasons the CRL covers for `leaf` (OpenSSL's crl_crldp_check); 0 when it does not cover it at all.
+uint16_t crl_scope(const Crl& c, const Certificate& leaf) {
+  if (c.indirect || c.only_attribute) return 0;   // (indirect CRLs are not supported)
+  const bool ca = leaf.has_basic_constraints && leaf.is_ca;
+  if ((ca && c.only_user) || (!ca && c.only_ca)) return 0;
+  const uint16_t reasons = c.has_only_reasons ? (c.only_reasons & Crl::kAllReasons) : Crl::kAllReasons;
+  ConstByteView points = leaf.crl_distribution_points;
+  while (!points.empty()) {
+    Tlv point;
+    if (!expect(&points, kSequence, &point)) [[unlikely]] return 0;
+    ConstByteView fields = point.content;
+    ConstByteView name;
+    uint16_t point_reasons = Crl::kAllReasons;
+    bool other_issuer = false;
+    while (!fields.empty()) {
+      Tlv f;
+      if (!read_tlv(&fields, &f)) [[unlikely]] return 0;
+      if (f.tag == 0xa0) {
+        if (!distribution_point_name(f, &name)) [[unlikely]] return 0;
+      } else if (f.tag == 0x81) {
+        if (!parse_reasons(f.content, &point_reasons)) [[unlikely]] return 0;
+        point_reasons &= Crl::kAllReasons;
+      } else if (f.tag == 0xa2) {
+        other_issuer = true;   // cRLIssuer: the CRL comes from someone else (an indirect CRL)
+      }
+    }
+    if (other_issuer) continue;
+    if (c.idp_name.empty() || name.empty() || distribution_points_match(name, c.idp_name, c.issuer)) return reasons & point_reasons;
+  }
+  return c.idp_name.empty() ? reasons : 0;
+}
+
+// Does the CRL list `serial` (and not with the reason removeFromCRL)?
+bool crl_lists(const Crl& c, ConstByteView serial) {
+  const ConstByteView wanted = normalized_integer(serial);
+  ConstByteView in = c.revoked;
+  bool ours = true;   // the entries are the CRL issuer's until a certificateIssuer says otherwise
+  while (!in.empty()) {
+    CrlEntry e;
+    if (!read_entry(&in, &e)) [[unlikely]] return false;   // (parse_crl checked them)
+    if (e.has_issuer) ours = names_include_directory(e.issuer_names, c.issuer);
+    if (ours && bytes_equal(normalized_integer(e.serial), wanted)) return e.reason != kReasonRemoveFromCrl;
+  }
+  return false;
+}
+
+// The precedence of a reason for not using a CRL, when several fail.
+uint32_t failure_rank(CertStatus s) {
+  switch (s) {
+    case CertStatus::CrlBadSignature: return 8;
+    case CertStatus::CrlSignNotAllowed: return 7;
+    case CertStatus::UnknownCriticalExtension: return 6;
+    case CertStatus::UnsupportedAlgorithm: return 5;
+    case CertStatus::Malformed: return 4;
+    case CertStatus::CrlExpired: return 3;
+    case CertStatus::CrlNotYetValid: return 2;
+    default: return 0;
+  }
+}
+
+}  // namespace
+
+CertStatus parse_crl(ConstByteView der, Crl* out) {
+  *out = Crl();
+  ConstByteView in = der;
+  Tlv list, tbs, sig_alg, sig;
+  if (!expect(&in, kSequence, &list) || !in.empty()) [[unlikely]] return CertStatus::Malformed;
+  ConstByteView body = list.content;
+  if (!expect(&body, kSequence, &tbs) || !expect(&body, kSequence, &sig_alg)) [[unlikely]] return CertStatus::Malformed;
+  if (!expect(&body, kBitString, &sig) || !body.empty() || sig.content.empty() || sig.content[0] != 0) [[unlikely]] return CertStatus::Malformed;
+  out->der = list.whole;
+  out->tbs = tbs.whole;
+  out->signature_algorithm = sig_alg.whole;
+  out->signature = sig.content.subview(1);
+  out->sig_alg = parse_signature_algorithm(sig_alg.content);
+
+  ConstByteView t = tbs.content;
+  Tlv f;
+  if (!read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
+  if (f.tag == kInteger) {   // version: v2 (1); v1 (0) is the same as leaving it out
+    if (f.content.size() != 1 || f.content[0] > 1) [[unlikely]] return CertStatus::Malformed;
+    out->version = f.content[0] + 1u;
+    if (!read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
+  }
+  if (f.tag != kSequence || !bytes_equal(f.whole, sig_alg.whole)) [[unlikely]] return CertStatus::Malformed;   // signature: as the outer one
+  Tlv issuer, this_update;
+  if (!expect(&t, kSequence, &issuer) || !read_tlv(&t, &this_update) || !parse_time(this_update, &out->this_update)) [[unlikely]] return CertStatus::Malformed;
+  out->issuer = issuer.whole;
+  bool unknown_critical = false;
+  bool have = !t.empty();
+  if (have && !read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
+  if (have && (f.tag == kUtcTime || f.tag == kGeneralizedTime)) {
+    if (!parse_time(f, &out->next_update)) [[unlikely]] return CertStatus::Malformed;
+    have = !t.empty();
+    if (have && !read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
+  }
+  if (have && f.tag == kSequence) {
+    out->revoked = f.content;
+    ConstByteView entries = f.content;
+    while (!entries.empty()) {
+      CrlEntry e;
+      if (!read_entry(&entries, &e)) [[unlikely]] return CertStatus::Malformed;
+      unknown_critical = unknown_critical || e.unknown_critical;
+    }
+    have = !t.empty();
+    if (have && !read_tlv(&t, &f)) [[unlikely]] return CertStatus::Malformed;
+  }
+  if (have) {
+    if (f.tag != 0xa0 || !t.empty()) [[unlikely]] return CertStatus::Malformed;
+    ConstByteView wrapper = f.content;
+    Tlv extensions;
+    if (!expect(&wrapper, kSequence, &extensions) || !wrapper.empty()) [[unlikely]] return CertStatus::Malformed;
+    ConstByteView exts = extensions.content;
+    while (!exts.empty()) {
+      ConstByteView oid, value;
+      bool critical = false;
+      if (!read_extension(&exts, &oid, &critical, &value)) [[unlikely]] return CertStatus::Malformed;
+      if (oid_is(oid, kExtAuthorityKeyId)) {
+        Tlv s;
+        if (!expect(&value, kSequence, &s)) [[unlikely]] return CertStatus::Malformed;
+        ConstByteView aki = s.content;
+        while (!aki.empty()) {
+          Tlv k;
+          if (!read_tlv(&aki, &k)) [[unlikely]] return CertStatus::Malformed;
+          if (k.tag == 0x80) out->authority_key_id = k.content;
+        }
+      } else if (oid_is(oid, kExtDeltaCrl)) {
+        Tlv base;
+        if (!expect(&value, kInteger, &base) || !value.empty()) [[unlikely]] return CertStatus::Malformed;
+        out->delta = true;
+      } else if (oid_is(oid, kExtIdp)) {
+        if (!parse_idp(value, out)) [[unlikely]] return CertStatus::Malformed;
+      } else if (critical) {
+        unknown_critical = true;   // cRLNumber, freshestCRL, issuerAltName, authorityInfoAccess or an unknown one, marked critical
+      } else if (oid_is(oid, kExtCrlNumber)) {
+        Tlv n;
+        if (!expect(&value, kInteger, &n) || !value.empty()) [[unlikely]] return CertStatus::Malformed;
+      }
+    }
+  }
+  return unknown_critical ? CertStatus::UnknownCriticalExtension : CertStatus::Ok;
+}
+
+CertStatus verify_crl_signature(const Crl& crl, const Certificate& issuer) { return verify_signed(crl.tbs, crl.sig_alg, crl.signature, issuer); }
+
+CertStatus check_revocation(const Certificate& leaf, const Certificate& issuer, const ConstByteView* crls, uint32_t count, uint64_t now) {
+  uint16_t covered = 0;
+  CertStatus failure = CertStatus::NoCrl;
+  auto fail = [&](CertStatus s) {
+    if (failure_rank(s) > failure_rank(failure)) failure = s;
+  };
+  for (uint32_t i = 0; i < count; ++i) {
+    Crl c;
+    const CertStatus parsed = parse_crl(crls[i], &c);
+    if (parsed == CertStatus::Malformed) {
+      fail(CertStatus::Malformed);
+      continue;
+    }
+    if (!bytes_equal(c.issuer, leaf.issuer) || c.delta) continue;   // another issuer's, or not a complete CRL
+    if (!c.authority_key_id.empty() && !issuer.subject_key_id.empty() && !bytes_equal(c.authority_key_id, issuer.subject_key_id)) continue;   // another key's
+    const uint16_t reasons = crl_scope(c, leaf);
+    if (reasons == 0) continue;
+    if (parsed != CertStatus::Ok) {
+      fail(parsed);
+      continue;
+    }
+    if (issuer.has_key_usage && !(issuer.key_usage & Certificate::kCrlSign)) {
+      fail(CertStatus::CrlSignNotAllowed);
+      continue;
+    }
+    const CertStatus signature = verify_crl_signature(c, issuer);
+    if (signature != CertStatus::Ok) {
+      fail(signature == CertStatus::BadSignature ? CertStatus::CrlBadSignature : signature);
+      continue;
+    }
+    if (now != 0 && now < c.this_update) {
+      fail(CertStatus::CrlNotYetValid);
+      continue;
+    }
+    if (now != 0 && c.next_update != 0 && now > c.next_update) {
+      fail(CertStatus::CrlExpired);
+      continue;
+    }
+    if (crl_lists(c, leaf.serial)) return CertStatus::Revoked;
+    covered |= reasons;
+  }
+  return covered == Crl::kAllReasons ? CertStatus::Ok : failure;
+}
+
+bool pem_blocks(StringView text, StringView label, allocators::IAllocator& allocator, List<UniquePointer<ByteBuffer>>* out) {
+  static constexpr StringView kBegin("-----BEGIN "), kEnd("-----END "), kDashes("-----");
+  uint64_t pos = 0;
+  while (true) {
+    const uint64_t begin = text.find(kBegin, pos);
+    if (begin == StringView::npos) return true;
+    const StringView after = text.substr(begin + kBegin.size());
+    pos = begin + kBegin.size();
+    if (!after.starts_with(label) || !after.substr(label.size()).starts_with(kDashes)) continue;   // another kind of block
+    const uint64_t body = pos + label.size() + kDashes.size();
+    uint64_t end = body;
+    while (true) {
+      end = text.find(kEnd, end);
+      if (end == StringView::npos) [[unlikely]] return false;   // no end line
+      const StringView tail = text.substr(end + kEnd.size());
+      if (tail.starts_with(label) && tail.substr(label.size()).starts_with(kDashes)) break;
+      end += kEnd.size();
+    }
+    const StringView base64 = text.substr(body, end - body);
+    UniquePointer<ByteBuffer> block = UniquePointer<ByteBuffer>::make(allocator, allocator);
+    if (!block || !block->put_zeros(base64.size())) [[unlikely]] return false;   // (base64 is longer than what it encodes)
+    const ByteView room = block->writable_view();
+    const int64_t n = base64_decode(base64.data(), base64.size(), room.data(), room.size());
+    if (n < 0) [[unlikely]] return false;
+    block->truncate(static_cast<uint64_t>(n));
+    if (!out->push_back(util::move(block))) [[unlikely]] return false;
+    pos = end + kEnd.size() + label.size() + kDashes.size();
+  }
+}
+
+bool pem_crls(StringView text, allocators::IAllocator& allocator, List<UniquePointer<ByteBuffer>>* out) { return pem_blocks(text, "X509 CRL", allocator, out); }
 
 }  // namespace crypto

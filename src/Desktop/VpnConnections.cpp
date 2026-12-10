@@ -101,6 +101,41 @@ StringView key_host(StringView key) {
   return last == StringView::npos ? rest : rest.substr(0, last);
 }
 
+// The whole file at `path` (at most `limit` bytes, Corrupt for an empty or larger one) into *out.
+filesystem::Status read_whole_file(filesystem::IFileSystem& fs, StringView path, uint64_t limit, ByteBuffer* out) {
+  out->clear();
+  UniquePointer<filesystem::IFile> file;
+  filesystem::Status status = fs.open_file(path, filesystem::OpenMode::Read, &file);
+  if (status != filesystem::Status::Ok) return status;
+  if (file->size() == 0 || file->size() > limit) return filesystem::Status::Corrupt;
+  uint64_t got = 0;
+  if (!out->put_zeros(file->size())) [[unlikely]] return filesystem::Status::OutOfMemory;
+  status = file->read(0, out->writable_view(), &got);
+  if (status == filesystem::Status::Ok && got != out->size()) status = filesystem::Status::Corrupt;
+  return status;
+}
+
+// The files an imported configuration names (OpenVPN's ca, key, pkcs12, ...), read for the importer from the same file system.
+class ImportFiles final : public vpn::IVpnImportFiles {
+ public:
+  explicit ImportFiles(filesystem::IFileSystem& fs) : fs_(fs) {}
+  Status read(StringView path, ByteBuffer* out) const override {
+    out->clear();
+    UniquePointer<filesystem::IFile> file;
+    const filesystem::Status opened = fs_.open_file(path, filesystem::OpenMode::Read, &file);
+    if (opened == filesystem::Status::NotFound) return Status::NotFound;
+    if (opened != filesystem::Status::Ok) return Status::Unreadable;
+    if (file->size() > kMaxFileBytes) return Status::TooLarge;
+    uint64_t got = 0;
+    if (!out->put_zeros(file->size())) [[unlikely]] return Status::Unreadable;
+    if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != out->size()) return Status::Unreadable;
+    return Status::Ok;
+  }
+
+ private:
+  filesystem::IFileSystem& fs_;
+};
+
 }  // namespace
 
 VpnConnections::VpnConnections(allocators::IAllocator& allocator)
@@ -591,16 +626,8 @@ bool VpnConnections::import_file(StringView path) {
   UiGuard lock(this);
   WindowManager* wm = dialogs();
   if (!vpn_ || !wm || !fs_ || profile_dialog_.showing()) return false;
-  UniquePointer<filesystem::IFile> file;
-  filesystem::Status status = fs_->open_file(path, filesystem::OpenMode::Read, &file);
   ByteBuffer bytes(allocator());
-  if (status == filesystem::Status::Ok && (file->size() == 0 || file->size() > kMaxImportBytes)) status = filesystem::Status::Corrupt;
-  if (status == filesystem::Status::Ok) {
-    uint64_t got = 0;
-    if (!bytes.put_zeros(file->size())) [[unlikely]] status = filesystem::Status::OutOfMemory;
-    else status = file->read(0, bytes.writable_view(), &got);
-    if (status == filesystem::Status::Ok && got != bytes.size()) status = filesystem::Status::Corrupt;
-  }
+  const filesystem::Status status = read_whole_file(*fs_, path, kMaxImportBytes, &bytes);
   String line(allocator());
   if (status != filesystem::Status::Ok) {
     static_cast<void>(describe_failure(&line, "\"%1\" could not be imported because %2.", path, status));
@@ -614,7 +641,9 @@ bool VpnConnections::import_file(StringView path) {
   vpn::VpnProfile profile(allocator());
   List<vpn::VpnImportedSecret> secrets(allocator());
   String why(allocator()), notes(allocator());
-  const bool good = vpn_->import_profile(stem, bytes_as_text(bytes.view()), &profile, &secrets, &why, &notes);
+  // (the full path: the files the configuration names are found next to it)
+  const ImportFiles files(*fs_);
+  const bool good = vpn_->import_profile(path, bytes_as_text(bytes.view()), &files, &profile, &secrets, &why, &notes);
   bytes.writable_view().fill(0);   // (it held keys)
   if (!good) {
     static_cast<void>(format_message(&line, "\"%1\" could not be imported. %2", stem, why.view()));
@@ -801,12 +830,25 @@ bool VpnConnections::confirm_identity(StringView connection, StringView key, con
 
 vpn::WebSignInResult VpnConnections::web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
                                                  StringView error_cookie, String* value) {
+  return start_web_sign_in(connection, title, login_url, final_url, token_cookie, error_cookie, false, value);
+}
+
+vpn::WebSignInResult VpnConnections::web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                                      String* page) {
+  if (marker.empty()) [[unlikely]] return vpn::WebSignInResult::Cancelled;
+  return start_web_sign_in(connection, title, login_url, final_url, marker, StringView(), true, page);
+}
+
+// (on the VPN thread: posts the sign-in and waits for watch_sign_in() to answer it)
+vpn::WebSignInResult VpnConnections::start_web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token,
+                                                       StringView error_cookie, bool page, String* value) {
   kernel::ScopedMutex lock(prompt_lock_);
   if (!sign_in_setup_ || !prompt_manager_) return vpn::WebSignInResult::NoBrowser;
   if (closing_ || question_ != Question::None) [[unlikely]] return vpn::WebSignInResult::Cancelled;
   if (!q_connection_.assign(connection) || !q_title_.assign(title) || !q_login_.assign(login_url) || !q_final_.assign(final_url) ||
-      !q_token_cookie_.assign(token_cookie) || !q_error_cookie_.assign(error_cookie)) [[unlikely]]
+      !q_token_cookie_.assign(token) || !q_error_cookie_.assign(error_cookie)) [[unlikely]]
     return vpn::WebSignInResult::Cancelled;
+  q_page_ = page;
   web_result_ = vpn::WebSignInResult::Cancelled;
   const bool accepted = post_question(Question::WebSignIn);
   vpn::WebSignInResult result = accepted ? web_result_ : web_result_ == vpn::WebSignInResult::NoBrowser ? vpn::WebSignInResult::NoBrowser : vpn::WebSignInResult::Cancelled;
@@ -846,10 +888,11 @@ bool VpnConnections::show_sign_in() {
 void VpnConnections::watch_sign_in() {
   if (!sign_in_) return;
   WebBrowser& web = *sign_in_;
-  bool ours;
+  bool ours, page = false;
   {
     kernel::ScopedMutex lock(prompt_lock_);
     ours = question_ == Question::WebSignIn && question_shown_ && !answered_;
+    page = q_page_;
   }
   if (!ours) {   // (answered elsewhere: a disconnect, the VPN going away)
     end_sign_in();
@@ -865,6 +908,26 @@ void VpnConnections::watch_sign_in() {
     return;
   }
   if (web.loading() || !web.address().starts_with(q_final_.view())) return;
+  if (page) {   // (web_sign_in_page: the result is in the page itself, once a page there holds the marker)
+    ByteBuffer source(allocator());
+    if (!web.copy_page_source(&source, vpn::kMaxSignInPage)) return;
+    const StringView text(source.view());
+    if (!text.contains(q_token_cookie_.view())) return;   // (not yet: an intermediate page on the same server)
+    bool accepted;
+    {
+      kernel::ScopedMutex lock(prompt_lock_);
+      answer_.wipe();
+      web_result_ = vpn::WebSignInResult::Done;
+      accepted = answer_.assign(text);
+      if (!accepted) [[unlikely]] web_result_ = vpn::WebSignInResult::Cancelled;
+      answer_accepted_ = accepted;
+      answered_ = true;
+    }
+    source.writable_view().fill(0);
+    end_sign_in();
+    prompt_cv_.notify_all();
+    return;
+  }
   // The cookies the final page's server set, as a request to it would carry them
   browser::WebUrl url(allocator());
   String header(allocator());
