@@ -154,7 +154,20 @@ FieldType field_type(StringView t) {
   return FieldType::Other;
 }
 
+bool attribute_is(const xml::Reader& r, StringView name, StringView value) {
+  StringView raw;
+  return r.attribute_local(name, &raw) && raw.trimmed().equals_ignore_case(value);
+}
+
+// The element's text, trimmed, into *out (replacing what it held).
+[[nodiscard]] bool read_trimmed(xml::Reader& r, String* out, allocators::IAllocator& a) {
+  String text(a);
+  if (!r.read_text(&text)) [[unlikely]] return false;
+  return out->assign(text.view().trimmed());
+}
+
 [[nodiscard]] bool parse_form(xml::Reader& r, AuthMessage* out, allocators::IAllocator& a) {
+  if (!attribute_text(r, "method", &out->form_method) || !attribute_text(r, "action", &out->form_action)) [[unlikely]] return false;
   const uint32_t depth = r.depth();
   while (r.next_child(depth)) {
     const bool input = r.is("input"), select = r.is("select");
@@ -167,6 +180,7 @@ FieldType field_type(StringView t) {
     String type(a);
     if (!attribute_text(r, "name", &f->name) || !attribute_text(r, "label", &f->label) || !attribute_text(r, "type", &type)) [[unlikely]]
       return false;
+    f->second_auth = attribute_is(r, "second-auth", "1");
     if (input) {
       f->type = field_type(type.view());
       if (!attribute_text(r, "value", &f->value)) [[unlikely]] return false;
@@ -184,11 +198,13 @@ FieldType field_type(StringView t) {
       if (!o) [[unlikely]] return false;
       StringView raw;
       o->selected = r.attribute_local("selected", &raw) && (raw.equals_ignore_case("true") || raw.equals_ignore_case("selected"));
+      o->second_auth = attribute_is(r, "second-auth", "1");
+      o->noaaa = attribute_is(r, "noaaa", "1");
+      o->secondary_username_editable = attribute_is(r, "secondary_username_editable", "true");
+      if (!attribute_text(r, "secondary_username", &o->secondary_username)) [[unlikely]] return false;
       const bool has_value = r.attribute_local("value", &raw);
       if (has_value && !xml::append_decoded(&o->value, raw)) [[unlikely]] return false;
-      if (!r.read_text(&o->label)) [[unlikely]] return false;
-      String trimmed(a);
-      if (!trimmed.assign(o->label.view().trimmed()) || !o->label.assign(trimmed.view())) [[unlikely]] return false;
+      if (!read_trimmed(r, &o->label, a)) [[unlikely]] return false;
       if (!has_value && !o->value.assign(o->label.view())) [[unlikely]] return false;
     }
   }
@@ -203,21 +219,54 @@ FieldType field_type(StringView t) {
   while (r.next_child(depth)) {
     String* target = r.is("title") ? &out->title : r.is("message") ? &out->message : r.is("error") ? &out->error
                    : r.is("banner") ? &out->banner : nullptr;
+    String* sso = r.is("sso-v2-login") ? &out->sso_login : r.is("sso-v2-login-final") ? &out->sso_login_final
+                : r.is("sso-v2-token-cookie-name") ? &out->sso_token_cookie : r.is("sso-v2-error-cookie-name") ? &out->sso_error_cookie
+                : r.is("sso-v2-browser-mode") ? &out->sso_browser_mode : nullptr;
     if (target) {
       text.clear();
       if (!r.read_text(&text)) [[unlikely]] return false;
       String trimmed(a);
       if (!trimmed.assign(text.view().trimmed()) || !append_line(target, trimmed)) [[unlikely]] return false;
+    } else if (sso) {
+      if (!read_trimmed(r, sso, a)) [[unlikely]] return false;
     } else if (r.is("form")) {
       if (!parse_form(r, out, a)) [[unlikely]] return false;
     } else if (r.is("client-cert-request")) {
       out->client_cert_request = true;
       r.skip_element();
-    } else if (r.is("sso-v2-login") || r.is("sso-login")) {
-      FormField* f = add(out->fields, a);
-      if (!f) [[unlikely]] return false;
-      f->type = FieldType::Sso;
+    } else if (r.is("authentication-complete")) {
+      out->authentication_complete = true;
       r.skip_element();
+    } else {
+      r.skip_element();
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool parse_host_scan(xml::Reader& r, AuthMessage* out, allocators::IAllocator& a) {
+  out->host_scan = true;
+  const uint32_t depth = r.depth();
+  while (r.next_child(depth)) {
+    String* target = r.is("host-scan-ticket") ? &out->host_scan_ticket : r.is("host-scan-token") ? &out->host_scan_token
+                   : r.is("host-scan-base-uri") ? &out->host_scan_base_uri : r.is("host-scan-wait-uri") ? &out->host_scan_wait_uri : nullptr;
+    if (!target) {
+      r.skip_element();
+      continue;
+    }
+    if (!read_trimmed(r, target, a)) [[unlikely]] return false;
+  }
+  return true;
+}
+
+// <config><vpn-profile-manifest><vpn rev="1.0"><file type="profile" service-type="user"><uri>...</uri>: the profile's address.
+[[nodiscard]] bool parse_config(xml::Reader& r, AuthMessage* out, allocators::IAllocator& a) {
+  const uint32_t depth = r.depth();
+  while (r.next_child(depth)) {
+    if (r.is("uri")) {
+      if (!read_trimmed(r, &out->profile_uri, a)) [[unlikely]] return false;
+    } else if (r.is("vpn-profile-manifest") || r.is("vpn") || r.is("file")) {
+      if (!parse_config(r, out, a)) [[unlikely]] return false;
     } else {
       r.skip_element();
     }
@@ -268,7 +317,12 @@ void identity(XmlOut& x, const ClientIdentity& client) {
   x.text(client.version);
   x.raw("</version>\n");
   x.element("device-id", client.platform);
+  // (what openconnect offers: SAML sign-in through a web browser)
+  if (client.sso) x.raw("<capabilities>\n<auth-method>single-sign-on-v2</auth-method>\n</capabilities>\n");
 }
+
+// The fields a reply answers: not buttons, not types unknown here, not those of another group.
+bool replied(const FormField& f) { return !f.skipped && f.type != FieldType::Submit && f.type != FieldType::Other; }
 
 }  // namespace
 
@@ -410,6 +464,11 @@ bool parse_auth_message(StringView document, AuthMessage* out) {
   while (r.next() != xml::Event::Start) {
     if (r.event() == xml::Event::Eof) return false;
   }
+  if (r.is("auth")) {   // (the legacy sign-in: a bare <auth> form)
+    out->legacy = true;
+    if (!parse_auth(r, out, a)) [[unlikely]] return false;
+    return true;
+  }
   if (!r.is("config-auth")) return false;
   if (!attribute_text(r, "type", &out->type)) [[unlikely]] return false;
   const uint32_t depth = r.depth();
@@ -417,6 +476,14 @@ bool parse_auth_message(StringView document, AuthMessage* out) {
   while (r.next_child(depth)) {
     if (r.is("auth")) {
       if (!parse_auth(r, out, a)) [[unlikely]] return false;
+    } else if (r.is("error")) {
+      text.clear();
+      String trimmed(a);
+      if (!r.read_text(&text) || !trimmed.assign(text.view().trimmed()) || !append_line(&out->error, trimmed)) [[unlikely]] return false;
+    } else if (r.is("host-scan")) {
+      if (!parse_host_scan(r, out, a)) [[unlikely]] return false;
+    } else if (r.is("config")) {
+      if (!parse_config(r, out, a)) [[unlikely]] return false;
     } else if (r.is("session-token") || r.is("session-id")) {
       String* target = r.is("session-token") ? &out->session_token : &out->session_id;
       text.clear();
@@ -460,7 +527,7 @@ bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, Str
   StringView group = group_select;
   for (const UniquePointer<FormField>& field : form.fields) {
     const FormField& f = *field;
-    if (f.type == FieldType::Submit || f.type == FieldType::Sso || f.type == FieldType::Other) continue;
+    if (!replied(f)) continue;
     if (f.type == FieldType::Select && f.name.view().equals("group_list")) {
       group = f.value.view();
       continue;
@@ -474,6 +541,42 @@ bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, Str
   return x.ok;
 }
 
+bool append_form_encoded(String* out, StringView text) {
+  static constexpr char kDigits[] = "0123456789ABCDEF";
+  for (char c : text) {
+    const uint8_t b = static_cast<uint8_t>(c);
+    const bool plain = uint32_t((b | 0x20) - 'a') < 26 || uint32_t(b - '0') < 10 || c == '-' || c == '.' || c == '_' || c == '~';
+    bool ok;
+    if (plain) {
+      ok = out->push_back(c);
+    } else if (c == ' ') {
+      ok = out->push_back('+');
+    } else {
+      const char escaped[3] = {'%', kDigits[b >> 4], kDigits[b & 15]};
+      ok = out->append(StringView(escaped, 3));
+    }
+    if (!ok) [[unlikely]] return false;
+  }
+  return true;
+}
+
+bool build_form_post(const AuthMessage& form, StringView group_select, String* out) {
+  out->clear();
+  bool ok = true, first = true, group_sent = false;
+  for (const UniquePointer<FormField>& field : form.fields) {
+    const FormField& f = *field;
+    if (!replied(f) || f.name.empty()) continue;
+    const bool group = f.type == FieldType::Select && f.name.view().equals("group_list");
+    group_sent |= group;
+    const StringView value = group && !group_select.empty() ? group_select : f.value.view();
+    ok = ok && (first || out->push_back('&')) && append_form_encoded(out, f.name.view()) && out->push_back('=') && append_form_encoded(out, value);
+    first = false;
+  }
+  if (!group_sent && !group_select.empty())
+    ok = ok && (first || out->push_back('&')) && out->append("group_list=") && append_form_encoded(out, group_select);
+  return ok;
+}
+
 bool build_logout(StringView session_token, String* out) {
   out->clear();
   XmlOut x{out};
@@ -485,8 +588,41 @@ bool build_logout(StringView session_token, String* out) {
 
 // ---------------------------------------------------------------- the CONNECT answer
 
+const char* compression_name(Compression compression) {
+  switch (compression) {
+    case Compression::Deflate: return "deflate";
+    case Compression::Lzs: return "lzs";
+    case Compression::Lz4: return "oc-lz4";
+    case Compression::None: break;
+  }
+  return "identity";
+}
+
+bool append_accept_encoding(String* out, uint8_t offer) {
+  bool ok = true, first = true;
+  auto one = [&](uint8_t bit, const char* name) {
+    if (!(offer & bit)) return;
+    ok = ok && (first || out->push_back(',')) && out->append(name);
+    first = false;
+  };
+  one(kOfferLz4, "oc-lz4");
+  one(kOfferLzs, "lzs");
+  one(kOfferDeflate, "deflate");
+  return ok;
+}
+
 void apply_connect_header(StringView name, StringView value, CstpParameters* p, void (*log)(void*, StringView), void* context) {
   value = value.trimmed();
+  // X-DTLS12-* says for DTLS 1.2 what X-DTLS-* says (openconnect reads both the same); only the cipher suite tells the versions apart.
+  char dtls_name[64];
+  if (name.size() > 9 && name.size() < sizeof dtls_name && name.first(9).equals_ignore_case("X-DTLS12-") &&
+      !name.substr(9).equals_ignore_case("CipherSuite")) {
+    const StringView prefix = "X-DTLS-";
+    uint64_t n = 0;
+    for (char c : prefix) dtls_name[n++] = c;
+    for (char c : name.substr(9)) dtls_name[n++] = c;
+    name = StringView(dtls_name, n);
+  }
   TunnelAddresses& t = p->addresses;
   auto say = [&](StringView prefix, StringView what) {
     if (!log) return;
@@ -565,6 +701,9 @@ void apply_connect_header(StringView name, StringView value, CstpParameters* p, 
     if (include) {
       prefix.address.v6 ? ++p->ipv6_includes : ++p->ipv4_includes;
       if (!t.add_route(prefix)) say("more routes than are kept; ignoring ", value);
+    } else if (prefix.address.is_unspecified() && prefix.length == (prefix.address.v6 ? 128 : 32)) {
+      // (the ASA's way of saying "local LAN access" is allowed: exclude the computer's own network)
+      p->local_lan = true;
     } else if (!t.add_excluded(prefix)) {
       say("more excluded ranges than are kept; ignoring ", value);
     }
@@ -575,7 +714,9 @@ void apply_connect_header(StringView name, StringView value, CstpParameters* p, 
       bad();
       return;
     }
-    if (include) {
+    if (!include && prefix.address.is_unspecified() && prefix.length == 128) {
+      p->local_lan = true;
+    } else if (include) {
       ++p->ipv6_includes;
       if (!t.add_route(prefix)) say("more routes than are kept; ignoring ", value);
     } else if (!t.add_excluded(prefix)) {
@@ -601,15 +742,30 @@ void apply_connect_header(StringView name, StringView value, CstpParameters* p, 
     seconds(&p->idle_timeout);
   } else if (name.equals_ignore_case("X-CSTP-Session-Timeout")) {
     seconds(&p->session_timeout);
+  } else if (name.equals_ignore_case("X-CSTP-Session-Timeout-Remaining")) {
+    p->has_session_remaining = !value.equals_ignore_case("none");
+    seconds(&p->session_timeout_remaining);
   } else if (name.equals_ignore_case("X-CSTP-Disconnected-Timeout")) {
     seconds(&p->disconnected_timeout);
   } else if (name.equals_ignore_case("X-CSTP-Lease-Duration")) {
     seconds(&p->lease);
   } else if (name.equals_ignore_case("X-CSTP-Content-Encoding")) {
-    if (value.equals_ignore_case("deflate")) p->deflate = true;
+    if (value.equals_ignore_case("deflate")) p->compression = Compression::Deflate;
+    else if (value.equals_ignore_case("lzs")) p->compression = Compression::Lzs;
+    else if (value.equals_ignore_case("oc-lz4")) p->compression = Compression::Lz4;
     else if (!value.equals_ignore_case("identity") && !value.empty()) p->unknown_encoding = true;
   } else if (name.equals_ignore_case("X-CSTP-Tunnel-All-DNS")) {
     p->tunnel_all_dns = value.equals_ignore_case("true");
+  } else if (name.equals_ignore_case("X-CSTP-Client-Bypass-Protocol")) {
+    p->client_bypass = value.equals_ignore_case("true");
+  } else if (name.equals_ignore_case("X-CSTP-NBNS")) {
+    say("WINS server (not used): ", value);
+  } else if (name.equals_ignore_case("X-CSTP-MSIE-Proxy-PAC-URL")) {
+    say("the server names a proxy configuration (not used): ", value);
+  } else if (name.equals_ignore_case("X-CSTP-Post-Auth-XML")) {
+    p->post_auth_xml = true;   // (it holds the session cookie: not logged)
+  } else if (name.equals_ignore_case("X-CSTP-Disable-Always-On-VPN")) {
+    if (value.equals_ignore_case("false")) say("the server's policy is Always-On VPN: ", "the profile's reconnect and kill switch settings apply");
   } else if (name.equals_ignore_case("X-CSTP-Banner")) {
     say("banner: ", value);
   } else if (name.equals_ignore_case("X-DTLS-Session-ID")) {
@@ -641,8 +797,10 @@ void apply_connect_header(StringView name, StringView value, CstpParameters* p, 
       p->dtls12 = name.equals_ignore_case("X-DTLS12-CipherSuite");
     }
   } else if (name.equals_ignore_case("X-DTLS-Content-Encoding")) {
-    // (nothing was offered for DTLS: a server that compresses anyway cannot be understood there)
-    if (!value.equals_ignore_case("identity") && !value.empty()) p->dtls_port = 0;
+    // (deflate is never used on DTLS: its stream would not survive a lost datagram)
+    if (value.equals_ignore_case("lzs")) p->dtls_compression = Compression::Lzs;
+    else if (value.equals_ignore_case("oc-lz4")) p->dtls_compression = Compression::Lz4;
+    else if (!value.equals_ignore_case("identity") && !value.empty()) p->unknown_dtls_encoding = true;
   }
 }
 
@@ -663,7 +821,13 @@ void finish_connect_parameters(CstpParameters* p) {
       (void)t.add_route(all);
     }
   }
-  p->dtls = p->dtls_port != 0 && p->dtls_cipher[0] != 0 && (p->has_session_id || p->app_id_length != 0);
+  // X-CSTP-Client-Bypass-Protocol: the family the server gave no address for goes around the tunnel instead of nowhere.
+  if (p->client_bypass && (p->has_ipv4 != p->has_ipv6)) {
+    IpPrefix all;
+    all.address = p->has_ipv4 ? IpAddress(kIpv6Any) : IpAddress(kAnyAddress);
+    (void)t.add_excluded(all);
+  }
+  p->dtls = p->dtls_port != 0 && p->dtls_cipher[0] != 0 && (p->has_session_id || p->app_id_length != 0) && !p->unknown_dtls_encoding;
 }
 
 // ---------------------------------------------------------------- CSTP framing
@@ -691,20 +855,20 @@ int read_cstp_packet(ConstByteView stream, uint8_t* type, ConstByteView* payload
 }
 
 void CstpDeflate::reset() {
+  deflater_.reset();
   window_.clear();
   scratch_.clear();
   send_adler_ = receive_adler_ = 1;
 }
 
 bool CstpDeflate::compress(ConstByteView packet, ByteBuffer* out) {
-  out->clear();
-  if (!media::deflate_message(packet, out, 6, allocator_, 12)) [[unlikely]] return false;
-  static constexpr uint8_t kSyncTail[4] = {0x00, 0x00, 0xFF, 0xFF};
-  const uint8_t room[4] = {};
-  return out->append(ConstByteView(kSyncTail)) && out->append(ConstByteView(room));
+  if (!deflater_.compress(packet, out, 6)) [[unlikely]] return false;
+  const uint8_t room[4] = {};   // (the checksum, written by commit())
+  return out->append(ConstByteView(room));
 }
 
 void CstpDeflate::commit(ConstByteView packet, ByteBuffer* out) {
+  deflater_.commit();
   send_adler_ = media::adler32(packet, send_adler_);
   ByteView tail = out->writable_view();
   if (tail.size() < 4) [[unlikely]] return;
@@ -734,6 +898,27 @@ bool CstpDeflate::decompress(ConstByteView payload, ByteBuffer* out, uint32_t ma
   if (!window_.append(out->view().subview(out->size() - keep)) || !scratch_.append(packet)) [[unlikely]] return false;
   out->clear();
   return out->append(scratch_.view());
+}
+
+bool PacketCompressor::compress(Compression kind, ConstByteView packet, ByteBuffer* out) {
+  if (packet.size() < kMinPacket) return false;
+  bool ok = false;
+  if (kind == Compression::Lzs) {
+    if (!lzs_) lzs_ = UniquePointer<media::LzsCompressor>::make(allocator_);
+    ok = lzs_ && packet.size() <= media::LzsCompressor::kMaxInput && lzs_->compress(packet, out);
+  } else if (kind == Compression::Lz4) {
+    if (!lz4_) lz4_ = UniquePointer<media::Lz4Compressor>::make(allocator_);
+    ok = lz4_ && packet.size() <= media::Lz4Compressor::kMaxInput && lz4_->compress(packet, out);
+  }
+  return ok && out->size() < packet.size();
+}
+
+bool PacketCompressor::decompress(Compression kind, ConstByteView payload, ByteBuffer* out, uint32_t max_packet) {
+  out->clear();
+  if (payload.empty()) [[unlikely]] return false;
+  if (kind == Compression::Lzs) return media::lzs_decompress(payload, out, max_packet) && out->size() > 0;
+  if (kind == Compression::Lz4) return media::lz4_block_decompress(payload, out, max_packet) && out->size() > 0;
+  return false;
 }
 
 // ---------------------------------------------------------------- server certificate pins
@@ -851,6 +1036,17 @@ bool append_hex(String* out, ConstByteView bytes) {
   for (uint8_t b : bytes) {
     const char pair[2] = {kDigits[b >> 4], kDigits[b & 15]};
     if (!out->append(StringView(pair, 2))) [[unlikely]] return false;
+  }
+  return true;
+}
+
+bool append_base64(String* out, ConstByteView bytes) {
+  static constexpr char kAlphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (uint64_t i = 0; i < bytes.size(); i += 3) {
+    const uint64_t left = bytes.size() - i;
+    const uint32_t v = uint32_t{bytes[i]} << 16 | (left > 1 ? uint32_t{bytes[i + 1]} << 8 : 0) | (left > 2 ? uint32_t{bytes[i + 2]} : 0);
+    const char quad[4] = {kAlphabet[v >> 18], kAlphabet[(v >> 12) & 63], left > 1 ? kAlphabet[(v >> 6) & 63] : '=', left > 2 ? kAlphabet[v & 63] : '='};
+    if (!out->append(StringView(quad, 4))) [[unlikely]] return false;
   }
   return true;
 }
