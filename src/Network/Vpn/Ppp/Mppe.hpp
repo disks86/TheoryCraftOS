@@ -33,7 +33,7 @@ constexpr uint32_t kMppe56 = 0x00000080u;          // M: 56-bit keys
 constexpr uint32_t kMppe128 = 0x00000040u;         // S: 128-bit keys
 constexpr uint32_t kMppe40 = 0x00000020u;          // L: 40-bit keys
 constexpr uint32_t kMppeObsolete = 0x00000010u;    // D: obsolete
-constexpr uint32_t kMppc = 0x00000001u;            // C: MPPC compression (not supported)
+constexpr uint32_t kMppc = 0x00000001u;            // C: MPPC compression (RFC 2118, Media/Mppc.hpp), with MPPE in one header
 constexpr uint32_t kMppeKeyBits = kMppe40 | kMppe56 | kMppe128;
 
 // The MPPE header's flag bits (first byte) and the coherency count's range.
@@ -71,11 +71,23 @@ class MppeDirection {
   [[nodiscard]] Result decrypt(ConstByteView body, uint16_t* protocol, ByteView out, uint32_t* length);
   bool discarding() const { return discard_; }
 
+  // With MPPC, which shares the header (RFC 3078 3: A flushes both the key and the history): the sender's frame in two steps.
+  // begin_frame() moves to the next count and, if the frame is flushed - always when stateless, every 256th when stateful, after a
+  // Reset-Request, or when `flush` says the compressor needs it - changes the key; it writes the header with A and D (the caller adds
+  // MPPC's B and C) and says whether the frame is flushed, so the compressor empties its history too. seal() then encrypts the frame's
+  // data in place.
+  bool begin_frame(bool flush, uint8_t (&header)[2]);
+  void seal(ByteView data) { rc4_.apply(data); }
+  // The receiver's side: the header and count checked as decrypt() does, then everything after the header decrypted into `out`
+  // (`*length` bytes) for the decompressor; the header's flags are body[0].
+  [[nodiscard]] Result open(ConstByteView body, ByteView out, uint32_t* length);
+
   uint64_t rekeys() const { return rekeys_; }
   void wipe();
 
  private:
   void rekey(bool initial);
+  Result accept(ConstByteView body);
 
   crypto::Rc4 rc4_;
   uint8_t master_[16] = {}, session_[16] = {};

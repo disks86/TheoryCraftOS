@@ -76,6 +76,7 @@ bool config_from_settings(const VpnSettings& settings, const PppConfig& defaults
     return false;
   }
   c.mppe_stateful = settings.get_bool(keys::kMppeStateful, defaults.mppe_stateful);
+  c.mppc = settings.get_bool(keys::kMppc, defaults.mppc);
   const uint64_t mru = settings.get_uint(keys::kMru, defaults.mru, 65535);
   if (mru < 128 || mru > 1500) [[unlikely]] {
     *why = "ppp_mru must be 128 to 1500";

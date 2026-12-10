@@ -1087,14 +1087,17 @@ void test_hooks_and_stations() {
     prog.memory.put32(attr, 48); prog.memory.put64(attr + 8, root); prog.memory.put64(attr + 16, us);
     return attr;
   };
-  const uint32_t st = t.svc32(N::NtUserCreateWindowStation, {make_attr("WinStaX", 0), 0, 0, 0, 0, 0, 0});
+  // (WINSTA_ALL_ACCESS and DESKTOP_ALL_ACCESS: a station or desktop is made or opened with the rights asked for, and asking for none is refused, as on Windows)
+  constexpr uint32_t kWinstaAll = 0x37F, kDesktopAll = 0x1FF;
+  CHECK(t.svc32(N::NtUserCreateWindowStation, {make_attr("WinStaNoRights", 0), 0, 0, 0, 0, 0, 0}) == 0 && prog.memory.get32(kScratch + 0x7000 + 0x68) == 5);
+  const uint32_t st = t.svc32(N::NtUserCreateWindowStation, {make_attr("WinStaX", 0), kWinstaAll, 0, 0, 0, 0, 0});
   CHECK(st != 0);
-  CHECK(t.svc32(N::NtUserOpenWindowStation, {make_attr("WinStaX", 0), 0}) != 0);
+  CHECK(t.svc32(N::NtUserOpenWindowStation, {make_attr("WinStaX", 0), kWinstaAll}) != 0);
   CHECK(t.svc32(N::NtUserOpenWindowStation, {make_attr("Nope", 0), 0}) == 0 && prog.memory.get32(kScratch + 0x7000 + 0x68) == 2);
   const uint64_t list = t.tmp(0x2200), size = t.tmp(0x21F0);
   CHECK(t.svc32(N::NtUserBuildNameList, {0, 0x10, list, size}) == 0xC0000023u && prog.memory.get32(size) > 0x10);
   CHECK(t.svc32(N::NtUserBuildNameList, {0, 0x200, list, size}) == 0 && prog.memory.get32(list + 4) == 2 && prog.memory.get_wide_z(list + 8) != "");
-  const uint32_t desk = t.svc32(N::NtUserCreateDesktopEx, {make_attr("Desk2", st), 0, 0, 0, 0, 0});
+  const uint32_t desk = t.svc32(N::NtUserCreateDesktopEx, {make_attr("Desk2", st), 0, 0, 0, kDesktopAll, 0});
   CHECK(desk != 0 && t.svc32(N::NtUserOpenDesktop, {make_attr("Desk2", st), 0, 0}) != 0 && t.svc32(N::NtUserOpenDesktop, {make_attr("Desk9", st), 0, 0}) == 0);
   CHECK(t.svc32(N::NtUserBuildNameList, {st, 0x200, list, size}) == 0 && prog.memory.get32(list + 4) == 1 && prog.memory.get_wide_z(list + 8) == "Desk2");
   const uint64_t info = t.tmp(0x2300), need = t.tmp(0x2380);
@@ -1118,15 +1121,15 @@ void test_hooks_and_stations() {
   CHECK(t.svc32(N::NtUserCloseDesktop, {desk}) == 1 && t.svc32(N::NtUserCloseDesktop, {desk}) == 0);
   CHECK(t.svc32(N::NtUserGetProcessWindowStation) != 0);
   // a station without a name gets one of its own each time (Chromium's sandbox: CreateWindowStationW(NULL, ...)), and a desktop can be made in it
-  const uint32_t anon1 = t.svc32(N::NtUserCreateWindowStation, {make_attr("", 0), 0, 0, 0, 0, 0, 0});
+  const uint32_t anon1 = t.svc32(N::NtUserCreateWindowStation, {make_attr("", 0), kWinstaAll, 0, 0, 0, 0, 0});
   CHECK(anon1 != 0 && t.svc32(N::NtUserGetObjectInformation, {anon1, 2, info, 64, need}) == 1);
   const std::string anon_name = prog.memory.get_wide_z(info);
   CHECK(anon_name.rfind("Service-0x0-", 0) == 0 && anon_name.back() == '$');
-  const uint32_t anon2 = t.svc32(N::NtUserCreateWindowStation, {make_attr("", 0), 0, 0, 0, 0, 0, 0});
+  const uint32_t anon2 = t.svc32(N::NtUserCreateWindowStation, {make_attr("", 0), kWinstaAll, 0, 0, 0, 0, 0});
   CHECK(anon2 != 0 && t.svc32(N::NtUserGetObjectInformation, {anon2, 2, info, 64, need}) == 1 && prog.memory.get_wide_z(info) != anon_name);
   const uint32_t original = t.svc32(N::NtUserGetProcessWindowStation);
   CHECK(t.svc32(N::NtUserSetProcessWindowStation, {anon1}) == 1);
-  const uint32_t sbox = t.svc32(N::NtUserCreateDesktopEx, {make_attr("sbox_alternate_desktop_0x51", anon1), 0, 0, 0, 0, 0});
+  const uint32_t sbox = t.svc32(N::NtUserCreateDesktopEx, {make_attr("sbox_alternate_desktop_0x51", anon1), 0, 0, 0, kDesktopAll, 0});
   CHECK(sbox != 0 && t.svc32(N::NtUserSetProcessWindowStation, {original}) == 1);
   CHECK(t.svc32(N::NtUserGetObjectInformation, {sbox, 2, info, 64, need}) == 1 && prog.memory.get_wide_z(info) == "sbox_alternate_desktop_0x51");
   user::reset_state();
@@ -2463,8 +2466,7 @@ void test_layered_windows() {
   gdi::shutdown();
 }
 
-int main() {
-  System sys;
+static int all_tests() {
   test_classes();
   test_create_and_destroy();
   test_queue_basics();
@@ -2484,4 +2486,9 @@ int main() {
   test_device_edge();
   test_per_monitor_dpi();
   return finish("Win32kUserTest");
+}
+
+int main() {
+  System sys;      // (on the first thread: what it owns is still used by the destructors that run at exit)
+  return run_on_big_stack(all_tests);
 }

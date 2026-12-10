@@ -59,7 +59,7 @@ uint32_t EspSa::align() const {
 }
 
 uint32_t EspSa::max_overhead() const {
-  const uint32_t icv = cipher_.aead() ? 16 : mac_.icv_bytes();
+  const uint32_t icv = cipher_.aead() ? cipher_.icv_bytes() : mac_.icv_bytes();
   return 8 + cipher_.iv_bytes() + 2 + (align() - 1) + icv;
 }
 
@@ -67,7 +67,7 @@ uint32_t EspSa::spi_of(ConstByteView packet) { return packet.size() < 8 ? 0 : ge
 
 bool EspSa::seal(uint8_t next_header, ConstByteView payload, ByteView out, uint32_t* length) {
   if (!ready_ || exhausted()) [[unlikely]] return false;
-  const uint32_t a = align(), iv = cipher_.iv_bytes(), icv = cipher_.aead() ? 16 : mac_.icv_bytes();
+  const uint32_t a = align(), iv = cipher_.iv_bytes(), icv = cipher_.aead() ? cipher_.icv_bytes() : mac_.icv_bytes();
   if (payload.size() > 65535) [[unlikely]] return false;
   const uint32_t plain = static_cast<uint32_t>(payload.size()) + 2;
   const uint32_t padding = (a - plain % a) % a;
@@ -101,7 +101,7 @@ bool EspSa::seal(uint8_t next_header, ConstByteView payload, ByteView out, uint3
     } else {
       put32(aad + 4, static_cast<uint32_t>(sequence));
     }
-    cipher_.seal(ivb, ConstByteView(aad, aad_bytes), body, out.subview(8 + iv + encrypted, 16).data());
+    cipher_.seal(ivb, ConstByteView(aad, aad_bytes), body, out.subview(8 + iv + encrypted, icv));
   } else {
     // CBC: an IV nobody can predict that needs no random source per packet - the cipher applied to a block made of the SPI and the
     // sequence number (NIST SP 800-38A appendix C, the first method), never repeated under this key.
@@ -173,7 +173,7 @@ void EspSa::replay_update(uint64_t sequence) {
 
 EspSa::Opened EspSa::open(ByteView packet, uint8_t* next_header, ConstByteView* payload) {
   if (!ready_) [[unlikely]] return Opened::Malformed;
-  const uint32_t iv = cipher_.iv_bytes(), icv = cipher_.aead() ? 16 : mac_.icv_bytes();
+  const uint32_t iv = cipher_.iv_bytes(), icv = cipher_.aead() ? cipher_.icv_bytes() : mac_.icv_bytes();
   if (packet.size() < uint64_t{8} + iv + 4 + icv) [[unlikely]] return Opened::Malformed;
   const uint64_t encrypted = packet.size() - 8 - iv - icv;
   if (encrypted % align() != 0 && !cipher_.aead()) [[unlikely]] return Opened::Malformed;
@@ -194,7 +194,7 @@ EspSa::Opened EspSa::open(ByteView packet, uint8_t* next_header, ConstByteView* 
     } else {
       put32(aad + 4, static_cast<uint32_t>(sequence));
     }
-    if (!cipher_.open(packet.subview(8, 8).data(), ConstByteView(aad, aad_bytes), body, packet.subview(8 + iv + encrypted, 16).data())) [[unlikely]]
+    if (!cipher_.open(packet.subview(8, 8).data(), ConstByteView(aad, aad_bytes), body, packet.subview(8 + iv + encrypted, icv))) [[unlikely]]
       return Opened::BadIcv;
   } else {
     if (!mac_.verify(packet.first(8 + iv + encrypted), suite_.esn ? ConstByteView(high) : ConstByteView(), packet.subview(8 + iv + encrypted, icv))) [[unlikely]]

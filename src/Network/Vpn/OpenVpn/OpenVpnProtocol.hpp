@@ -167,7 +167,8 @@ void derive_key2_prf(const KeyMethodClient& client, const uint8_t server_random1
                      const uint8_t server_sid[8], Key2* out);
 
 // Compression framing of a data channel payload (the payload already decrypted or still to be encrypted).
-// Adds the framing for `mode` around `packet` (never compressing) into `out`.
+// Adds the framing for `mode` around `packet` (never compressing: the stub framings; Compressor in OpenVpnCompression.hpp compresses) into
+// `out`.
 [[nodiscard]] bool frame_outgoing(CompressFraming mode, ConstByteView packet, ByteBuffer* out);
 // Takes the framing off (and decompresses LZ4 or LZO if the peer compressed) into `out`. False if the framing is not valid for `mode` or
 // the compressed data is corrupt.

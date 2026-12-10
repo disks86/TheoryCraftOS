@@ -18,6 +18,7 @@
 
 #include "Network/Vpn/MsChapV2.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Rc4.hpp"
 
 namespace network::vpn::mschapv2 {
 
@@ -243,6 +244,110 @@ bool eap_msk(StringView password, const uint8_t (&nt_response)[24], uint8_t (&ms
   wipe(ByteView(hash_hash, sizeof hash_hash));
   wipe(ByteView(master, sizeof master));
   return good;
+}
+
+StringView message_field(StringView message, char key) {
+  for (uint64_t i = 0; i + 1 < message.size(); ++i) {
+    if (message[i] != key || message[i + 1] != '=' || (i > 0 && message[i - 1] != ' ')) continue;
+    const StringView rest = message.substr(i + 2);
+    if (key == 'M') return rest;
+    const uint64_t space = rest.find(' ');
+    return space == StringView::npos ? rest : rest.first(space);
+  }
+  return StringView();
+}
+
+Failure parse_failure(StringView message) {
+  Failure f;
+  uint64_t value = 0;
+  if (message_field(message, 'E').parse_uint(&value) && value <= 0xFFFFFFFFu) f.error = static_cast<uint32_t>(value);
+  f.retry = message_field(message, 'R').equals("1");
+  if (message_field(message, 'V').parse_uint(&value) && value <= 0xFFFFFFFFu) f.version = static_cast<uint32_t>(value);
+  const StringView c = message_field(message, 'C');
+  if (c.size() == 2 * kChallengeBytes) {
+    bool good = true;
+    for (uint32_t i = 0; i < kChallengeBytes; ++i) {
+      const int high = hex_value(c[2 * i]), low = hex_value(c[2 * i + 1]);
+      good &= (high >= 0) & (low >= 0);
+      f.challenge[i] = static_cast<uint8_t>(((high < 0 ? 0 : high) << 4) | (low < 0 ? 0 : low));
+    }
+    f.have_challenge = good;
+    if (!good) ByteView(f.challenge).fill(0);
+  }
+  f.text = message_field(message, 'M');
+  return f;
+}
+
+bool encrypt_password_block(StringView new_password, const uint8_t (&old_password_hash)[16], crypto::IRandom& random, uint8_t (&block)[kPasswordBlockBytes]) {
+  uint8_t unicode[512];
+  bool ok = false;
+  const uint32_t n = utf16le(new_password, unicode, &ok);
+  // Random bytes before the password (8.10: "Fill ClearPwBlock with random octet values"), the password right-aligned in 512 bytes.
+  if (!ok || !random.fill(ByteView(block).first(512))) [[unlikely]] {
+    wipe(ByteView(unicode, sizeof unicode));
+    return false;
+  }
+  ByteView(block).subview(512 - n, n).copy_from(ConstByteView(unicode, n));
+  block[512] = static_cast<uint8_t>(n);
+  block[513] = static_cast<uint8_t>(n >> 8);
+  block[514] = 0;
+  block[515] = 0;
+  crypto::Rc4 rc4;
+  (void)rc4.set_key(ConstByteView(old_password_hash, 16));   // (16 bytes: always a valid RC4 key)
+  rc4.apply(ByteView(block));
+  wipe(ByteView(unicode, sizeof unicode));
+  return true;
+}
+
+bool decrypt_password_block(const uint8_t (&block)[kPasswordBlockBytes], const uint8_t (&old_password_hash)[16], uint8_t (&password)[512], uint32_t* length) {
+  uint8_t clear[kPasswordBlockBytes];
+  crypto::Rc4 rc4;
+  (void)rc4.set_key(ConstByteView(old_password_hash, 16));
+  if (!rc4.apply(ConstByteView(block), ByteView(clear))) [[unlikely]] return false;
+  const uint32_t n = uint32_t{clear[512]} | (uint32_t{clear[513]} << 8) | (uint32_t{clear[514]} << 16) | (uint32_t{clear[515]} << 24);
+  const bool good = n <= 512 && (n & 1) == 0;
+  if (good) {
+    ByteView(password).first(n).copy_from(ConstByteView(clear).subview(512 - n, n));
+    *length = n;
+  }
+  wipe(ByteView(clear));
+  return good;
+}
+
+void hash_encrypted_with_hash(const uint8_t (&hash)[16], const uint8_t (&key_hash)[16], uint8_t (&out)[16]) {
+  for (uint32_t half = 0; half < 2; ++half) {
+    uint8_t key[8];
+    des_key_from_7(key_hash + 7 * half, key);
+    crypto::Des des;
+    des.set_key(key);
+    des.encrypt_block(hash + 8 * half, out + 8 * half);
+    wipe(ByteView(key, sizeof key));
+  }
+}
+
+bool change_password(StringView old_password, StringView new_password, StringView user_name, const uint8_t (&authenticator_challenge)[16], crypto::IRandom& random,
+                     uint8_t (&peer_challenge)[16], uint8_t (&nt_response)[24], uint8_t (&out)[kChangePasswordBytes]) {
+  uint8_t old_hash[16], new_hash[16];
+  ByteView all(out);
+  all.fill(0);
+  bool ok = nt_password_hash(old_password, old_hash) && nt_password_hash(new_password, new_hash);
+  uint8_t block[kPasswordBlockBytes];
+  ok = ok && encrypt_password_block(new_password, old_hash, random, block);
+  uint8_t encrypted_hash[16];
+  if (ok) hash_encrypted_with_hash(old_hash, new_hash, encrypted_hash);
+  ok = ok && random.fill(ByteView(peer_challenge)) && generate_nt_response(authenticator_challenge, peer_challenge, user_name, new_password, nt_response);
+  if (ok) {
+    all.first(kPasswordBlockBytes).copy_from(ConstByteView(block));
+    all.subview(516, 16).copy_from(ConstByteView(encrypted_hash));
+    all.subview(532, 16).copy_from(ConstByteView(peer_challenge));
+    // (8 reserved bytes of zero at 548)
+    all.subview(556, 24).copy_from(ConstByteView(nt_response));
+    // (2 bytes of flags, zero, at 580)
+  }
+  wipe(ByteView(old_hash));
+  wipe(ByteView(new_hash));
+  wipe(ByteView(block));
+  return ok;
 }
 
 }  // namespace network::vpn::mschapv2

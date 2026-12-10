@@ -187,6 +187,29 @@ static void test_mppe() {
     CHECK(ok > 680);
     CHECK(!rx.discarding());
   }
+  // Stateful: the frame right after a lost one is flushed (with MPPC, the one after a packet that did not compress): taken at once,
+  // under the right key, with no Reset-Request.
+  {
+    MppeDirection rx;
+    TestMppe tx;
+    CHECK(rx.start(ConstByteView(start.data(), 16), kMppe128, true));
+    tx.start(start.data(), 128, true);
+    const uint8_t p[4] = {1, 2, 3, 4};
+    uint8_t got[16];
+    uint32_t gl = 0;
+    uint16_t proto = 0;
+    for (int i = 0; i < 5; ++i) {
+      auto c = tx.encrypt(0x0021, p, 4);
+      CHECK(rx.decrypt(ConstByteView(c.data(), c.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Ok);
+    }
+    (void)tx.encrypt(0x0021, p, 4);   // lost
+    tx.flush = true;
+    auto c = tx.encrypt(0x0021, p, 4);
+    CHECK(rx.decrypt(ConstByteView(c.data(), c.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Ok && gl == 4 && memcmp(got, p, 4) == 0);
+    c = tx.encrypt(0x0021, p, 4);
+    CHECK(rx.decrypt(ConstByteView(c.data(), c.size()), &proto, ByteView(got), &gl) == MppeDirection::Result::Ok && memcmp(got, p, 4) == 0);
+    CHECK(!rx.discarding());
+  }
 
   // Malformed and tampered frames.
   {
@@ -316,6 +339,14 @@ struct PppRig {
   }
 };
 
+static uint32_t random_byte() {   // (xorshift: data that does not compress)
+  static uint32_t x = 0x2545F491u;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  return x & 0xFF;
+}
+
 static void test_ppp_engine() {
   using ppp::PppEngine;
   // MS-CHAPv2 with stateless MPPE-128, IPv4 and IPv6 (with the router advertisement), packets both ways.
@@ -378,6 +409,84 @@ static void test_ppp_engine() {
     }
     CHECK(r.peer.reset_requests >= 3);
     CHECK(delivered_before > 380);
+  }
+  // MPPC with MPPE (RFC 2118, RFC 3078 3), stateless and stateful: packets both ways come through compressed and whole, and in
+  // stateful mode lost frames each way are recovered by a Reset-Request and a flushed frame (a new key and an empty history).
+  for (int mode = 0; mode < 3; ++mode) {   // stateless with MPPC, stateful with MPPC, stateful without (losses each way)
+    const bool stateful = mode > 0, mppc = mode < 2;
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.config.mppe_stateful = stateful;
+    r.config.mppc = mppc;
+    r.peer.mppe = stateful ? PppPeer::Mppe::Stateful : PppPeer::Mppe::Stateless;
+    r.peer.mppc = mppc;
+    r.peer.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK((str(r.engine->description()).find("MPPC") != std::string::npos) == mppc);
+    CHECK(r.peer.mppc_send == mppc && r.peer.mppc_receive == mppc);
+    CHECK(has_line(r.logs, "MPPC compression") == mppc);
+    size_t client_ok = 0, server_ok = 0;
+    int lost_to_client = 0, lost_to_server = 0;
+    for (int i = 0; i < 600; ++i) {
+      auto p = PppRig::ipv4_packet(40 + (i * 37) % 1200, static_cast<uint8_t>(i % 5));
+      for (size_t k = 28; k < p.size(); k += 7) p[k] = static_cast<uint8_t>(k * i);   // (some variety)
+      if (i % 53 == 7) {   // and now and then a packet that does not compress
+        for (size_t k = 28; k < p.size(); ++k) p[k] = static_cast<uint8_t>(random_byte());
+      }
+      const size_t before_c = r.sink.packets.size(), before_s = r.server_got.size();
+      CHECK(r.engine->send_ip(ConstByteView(p.data(), p.size()), r.now));
+      r.peer.send_ip(p.data(), p.size());
+      // A frame lost, unless it is a flushed one: stateful MPPE changes its key on every flushed frame and the receiver cannot count
+      // those it missed (RFC 3078 as Windows and Linux do it), so losing one leaves the key out of step for good.
+      auto flushed = [](const std::vector<uint8_t>& f) {
+        size_t at = (f.size() >= 2 && f[0] == 0xFF && f[1] == 0x03) ? 2 : 0;
+        at += (f[at] & 1) ? 1 : 2;
+        return at < f.size() && (f[at] & 0x80);
+      };
+      if (stateful && i % 89 == 40 && !flushed(r.link.to_client.back())) r.link.to_client.pop_back(), ++lost_to_client;
+      if (stateful && i % 97 == 60 && !flushed(r.link.to_server.back())) r.link.to_server.pop_back(), ++lost_to_server;
+      r.step();
+      r.step();
+      if (r.sink.packets.size() > before_c && r.sink.packets.back() == p) ++client_ok;
+      if (r.server_got.size() > before_s && r.server_got.back() == p) ++server_ok;
+    }
+    if (stateful) {
+      CHECK(r.peer.reset_requests >= lost_to_client);
+      CHECK(client_ok > 600 - 3 * static_cast<size_t>(lost_to_client) - 5 && server_ok > 600 - 3 * static_cast<size_t>(lost_to_server) - 5);
+    } else {
+      CHECK(client_ok == 600 && server_ok == 600);
+    }
+    if (mppc) CHECK(r.peer.mppc_bytes_out * 10 < r.peer.mppc_bytes_in * 9);   // the client's frames got smaller
+    CHECK(r.peer.dropped <= lost_to_server * 3 + 2);
+    // Every packet that arrived came through unchanged (nothing garbled by a history out of step).
+    for (const auto& got : r.sink.packets) CHECK(got.size() >= 28 && got[0] == 0x45);
+  }
+  // MPPC each way on its own: the client offers it and the server does not (the server still sends compressed, as the client asked),
+  // and the server offers it to a client that does not want it (Nak'd away: no compression).
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.config.mppc = true;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.peer.mppc_send && !r.peer.mppc_receive);
+    CHECK(has_line(r.logs, "MPPC compression (receiving)"));
+    CHECK(r.exchange(20));
+  }
+  {
+    PppRig r;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.mppc = true;
+    r.peer.ipv6 = false;
+    r.begin();
+    CHECK(r.up());
+    CHECK(!r.peer.mppc_send && !r.peer.mppc_receive);
+    CHECK(str(r.engine->description()).find("MPPC") == std::string::npos);
+    CHECK(r.exchange(20));
   }
   // Stateful refused by the profile: the server offers nothing else.
   {
@@ -442,7 +551,7 @@ static void test_ppp_engine() {
     CHECK(r.engine->error() == TunnelError::Unsupported);
     CHECK(str(r.engine->error_text()).find("PAP") != std::string::npos);
   }
-  // MS-CHAPv2: an expired password, the server failing to prove itself, a retry with a password asked again.
+  // MS-CHAPv2: an expired password the server does not let be changed, the server failing to prove itself, a retry with a password asked again.
   {
     PppRig r;
     r.peer.ms_error = 648;
@@ -450,6 +559,75 @@ static void test_ppp_engine() {
     CHECK(!r.up());
     CHECK(r.engine->error() == TunnelError::Authentication);
     CHECK(str(r.engine->error_text()).find("expired") != std::string::npos);
+  }
+  // An expired password changed in place (RFC 2759 7): CHAP and EAP-MSCHAPv2, with MPPE keyed from the new password, and the saved
+  // password replaced; then what goes wrong.
+  for (bool eap : {false, true}) {
+    PppRig r;
+    r.peer.expired = true;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    if (eap) {
+      r.peer.auth = PppPeer::Auth::EapMsChapV2;
+      r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    }
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh battery";
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.peer.changed_to == "fresh battery");
+    CHECK(r.secrets.secrets["password"] == "fresh battery");
+    CHECK(std::find(r.peer.events.begin(), r.peer.events.end(), "change-offered") != r.peer.events.end());
+    CHECK(has_line(r.logs, "the saved password was replaced"));
+    CHECK(r.exchange(5));
+    uint8_t hlak[32], send[16];
+    r.engine->higher_layer_key(hlak);
+    MsChapServerMath::start_key(r.peer.ms_master, true, false, send, 16);
+    CHECK(memcmp(hlak, send, 16) == 0);
+  }
+  {   // the two typed passwords differ three times: cancelled
+    PppRig r;
+    r.peer.expired = true;
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh batterz";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Cancelled);
+    CHECK(std::count(r.secrets.asked.begin(), r.secrets.asked.end(), "ask:Type the new password again:") == 3);
+    CHECK(r.secrets.secrets["password"] == "correct horse");
+  }
+  {   // the user cancels
+    PppRig r;
+    r.peer.expired = true;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Cancelled);
+    CHECK(r.peer.changed_to.empty());
+  }
+  for (bool eap : {false, true}) {   // the server refuses the new password (E=709, or an EAP failure)
+    PppRig r;
+    r.peer.expired = true;
+    r.peer.refuse_new_password = true;
+    if (eap) {
+      r.peer.auth = PppPeer::Auth::EapMsChapV2;
+      r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    }
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh battery";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Authentication);
+    if (!eap) CHECK(str(r.engine->error_text()).find("709") != std::string::npos);
+    CHECK(r.secrets.secrets["password"] == "correct horse");
+  }
+  {   // a new password MS-CHAPv2 cannot carry (not UTF-8)
+    PppRig r;
+    r.peer.expired = true;
+    r.secrets.answers["New VPN password"] = "\xC3\x28";
+    r.secrets.answers["Confirm the new VPN password"] = "\xC3\x28";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Configuration);
   }
   {
     PppRig r;

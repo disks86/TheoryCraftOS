@@ -16,8 +16,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Desktop/VpnConnections.hpp"
+#include "Browser/CookieJar.hpp"
+#include "Browser/WebUrl.hpp"
 #include "Desktop/FileStatus.hpp"
 #include "Desktop/Format.hpp"
+#include "Desktop/WebBrowser.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Gui/Window.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
@@ -142,7 +145,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
       new_(allocator), import_(allocator), edit_(allocator), delete_(allocator), connect_(allocator), disconnect_(allocator), master_(allocator), close_(allocator),
       list_menu_(allocator), icon_(allocator), tray_menu_(allocator), profile_dialog_(allocator), form_(allocator), identity_(allocator), ask_(allocator),
       file_dialog_(allocator), ids_(allocator), q_connection_(allocator), q_name_(allocator), q_title_(allocator), q_prompt_(allocator), q_key_(allocator),
-      q_description_(allocator), answer_(allocator) {
+      q_description_(allocator), answer_(allocator), q_login_(allocator), q_final_(allocator), q_token_cookie_(allocator), q_error_cookie_(allocator) {
   set_title("VPN Connections");
   set_maximize_enabled(false);
   set_resizable(false);
@@ -218,6 +221,7 @@ VpnConnections::~VpnConnections() {
   }
   prompt_cv_.notify_all();
   if (vpn_) vpn_->set_prompter(nullptr);
+  end_sign_in();
 }
 
 void VpnConnections::set_vpn(vpn::IVpnControl* control) {
@@ -310,6 +314,7 @@ void VpnConnections::tick() {
     waiting = question_ != Question::None && !question_shown_ && !answered_;
   }
   if (waiting) show_question();
+  if (sign_in_open_) watch_sign_in();
 }
 
 // --- The list and the status
@@ -823,6 +828,118 @@ bool VpnConnections::confirm_identity(StringView connection, StringView key, con
   return post_question(Question::Identity);
 }
 
+vpn::WebSignInResult VpnConnections::web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
+                                                 StringView error_cookie, String* value) {
+  kernel::ScopedMutex lock(prompt_lock_);
+  if (!sign_in_setup_ || !prompt_manager_) return vpn::WebSignInResult::NoBrowser;
+  if (closing_ || question_ != Question::None) [[unlikely]] return vpn::WebSignInResult::Cancelled;
+  if (!q_connection_.assign(connection) || !q_title_.assign(title) || !q_login_.assign(login_url) || !q_final_.assign(final_url) ||
+      !q_token_cookie_.assign(token_cookie) || !q_error_cookie_.assign(error_cookie)) [[unlikely]]
+    return vpn::WebSignInResult::Cancelled;
+  web_result_ = vpn::WebSignInResult::Cancelled;
+  const bool accepted = post_question(Question::WebSignIn);
+  vpn::WebSignInResult result = accepted ? web_result_ : web_result_ == vpn::WebSignInResult::NoBrowser ? vpn::WebSignInResult::NoBrowser : vpn::WebSignInResult::Cancelled;
+  if (accepted && !value->assign(answer_.view())) [[unlikely]] result = vpn::WebSignInResult::Cancelled;
+  answer_.wipe();
+  return result;
+}
+
+// On the desktop's thread: the sign-in's own browser window, made ready and opened at the login page.
+bool VpnConnections::show_sign_in() {
+  WindowManager* wm = dialogs();
+  if (!wm || !sign_in_setup_) return false;
+  if (!sign_in_) {
+    sign_in_ = UniquePointer<WebBrowser>::make(allocator(), allocator());
+    if (!sign_in_) [[unlikely]] return false;
+    sign_in_setup_(sign_in_context_, *sign_in_);
+    sign_in_->set_cookie_jar(nullptr);   // (its own cookies, whatever the setup did)
+  }
+  WebBrowser& web = *sign_in_;
+  if (web.manager()) web.close();
+  web.clear_site_data();   // (a sign-in starts with no cookies: the last one's token must not answer for this one)
+  if (web.bounds().width == 0) {
+    const Rect2D area = wm->dialog_area();
+    const int32_t width = area.width > 900 ? 860 : static_cast<int32_t>(area.width) - 40, height = area.height > 720 ? 660 : static_cast<int32_t>(area.height) - 60;
+    web.set_bounds(rect(area.x + (static_cast<int32_t>(area.width) - width) / 2, area.y + (static_cast<int32_t>(area.height) - height) / 3, width, height));
+  }
+  if (!wm->add_window(&web)) [[unlikely]] return false;
+  sign_in_open_ = true;
+  if (!web.navigate(q_login_.view())) [[unlikely]] {
+    end_sign_in();
+    return false;
+  }
+  return true;
+}
+
+// Has the sign-in reached the server's final page (then its token, or its error, is in a cookie there), or was its window closed?
+void VpnConnections::watch_sign_in() {
+  if (!sign_in_) return;
+  WebBrowser& web = *sign_in_;
+  bool ours;
+  {
+    kernel::ScopedMutex lock(prompt_lock_);
+    ours = question_ == Question::WebSignIn && question_shown_ && !answered_;
+  }
+  if (!ours) {   // (answered elsewhere: a disconnect, the VPN going away)
+    end_sign_in();
+    return;
+  }
+  if (!web.manager()) {   // the user closed the window: the sign-in is cancelled
+    sign_in_open_ = false;
+    {
+      kernel::ScopedMutex lock(prompt_lock_);
+      web_result_ = vpn::WebSignInResult::Cancelled;
+    }
+    answer_question(false);
+    return;
+  }
+  if (web.loading() || !web.address().starts_with(q_final_.view())) return;
+  // The cookies the final page's server set, as a request to it would carry them
+  browser::WebUrl url(allocator());
+  String header(allocator());
+  if (!browser::WebUrl::parse(allocator(), web.address(), nullptr, &url)) [[unlikely]] return;
+  const uint64_t now_ms = sign_in_clock_ ? sign_in_clock_(sign_in_context_) : 0;
+  web.jar().header_for(url, now_ms, browser::CookieJar::Site::SameSite, false, &header);
+  StringView token, error;
+  bool have_token = false, have_error = false;
+  StringView rest = header.view();
+  while (!rest.empty()) {
+    StringView pair = rest, after;
+    if (rest.split_once(';', &pair, &after)) rest = after;
+    else rest = StringView();
+    StringView name, value;
+    if (!pair.trimmed().split_once('=', &name, &value)) continue;
+    name = name.trimmed();
+    if (!have_token && name.equals(q_token_cookie_.view())) {
+      token = value.trimmed();
+      have_token = !token.empty();
+    } else if (!have_error && !q_error_cookie_.empty() && name.equals(q_error_cookie_.view())) {
+      error = value.trimmed();
+      have_error = true;
+    }
+  }
+  if (!have_token && !have_error) return;   // (not yet: the page may set it from a script, or go on)
+  bool accepted;
+  {
+    kernel::ScopedMutex lock(prompt_lock_);
+    answer_.wipe();
+    web_result_ = have_token ? vpn::WebSignInResult::Done : vpn::WebSignInResult::Refused;
+    accepted = answer_.assign(have_token ? token : error);
+    if (!accepted) [[unlikely]] web_result_ = vpn::WebSignInResult::Cancelled;
+    answer_accepted_ = accepted;
+    answered_ = true;
+  }
+  end_sign_in();
+  prompt_cv_.notify_all();
+}
+
+void VpnConnections::end_sign_in() {
+  sign_in_open_ = false;
+  if (!sign_in_) return;
+  if (sign_in_->manager()) sign_in_->close();
+  sign_in_->clear_site_data();
+}
+
 // On the desktop's thread: the dialog for the waiting question.
 void VpnConnections::show_question() {
   WindowManager* wm = dialogs();
@@ -841,6 +958,16 @@ void VpnConnections::show_question() {
       return;
     }
     question_shown_ = true;
+  }
+  if (kind == Question::WebSignIn) {
+    if (!show_sign_in()) {
+      {
+        kernel::ScopedMutex lock(prompt_lock_);
+        web_result_ = vpn::WebSignInResult::NoBrowser;   // (the VPN asks for the token instead)
+      }
+      answer_question(false);
+    }
+    return;
   }
   String heading(allocator()), note(allocator()), label(allocator());
   bool shown = false;
@@ -885,6 +1012,7 @@ void VpnConnections::show_question() {
       form_purpose_ = FormPurpose::None;
       shown = identity_.show(*wm, key_host(q_key_.view()), q_fingerprint_, false, q_changed_, Handler::immediate(&call<&VpnConnections::identity_closed>, this));
       break;
+    case Question::WebSignIn:
     case Question::None: break;
   }
   if (!shown) {
@@ -937,8 +1065,18 @@ void VpnConnections::cancel_question() {
     prompt_cv_.notify_all();
     return;
   }
-  if (form_.showing() && form_purpose_ == FormPurpose::Question) form_.cancel_button().click();
-  else if (identity_.showing()) identity_.cancel_button().click();
+  if (sign_in_open_) {
+    {
+      kernel::ScopedMutex lock(prompt_lock_);
+      web_result_ = vpn::WebSignInResult::Cancelled;
+    }
+    end_sign_in();
+    answer_question(false);
+  } else if (form_.showing() && form_purpose_ == FormPurpose::Question) {
+    form_.cancel_button().click();
+  } else if (identity_.showing()) {
+    identity_.cancel_button().click();
+  }
 }
 
 // --- Keys and layout

@@ -20,10 +20,13 @@
 #include "Crypto/Pkcs12.hpp"
 #include "Crypto/X509.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
+#include "Network/Vpn/EthernetAdapter.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnCompression.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnCrypto.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnPush.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnStaticKey.hpp"
 
 namespace network::vpn::openvpn {
 
@@ -42,13 +45,15 @@ void wipe(String& s) {
 // of the configuration's options given before it). Its control channel protection is its own only if the block gives one: otherwise the
 // configuration's (wherever in the file that is) applies, as OpenVPN does.
 struct Connection {
-  explicit Connection(allocators::IAllocator& a) : host(a), proxy(a), wrap_key(a) {}
+  explicit Connection(allocators::IAllocator& a) : host(a), proxy(a), fragment(a), mssfix(a), wrap_key(a) {}
   String host;
   uint64_t port = 0;           // 0: not given
   const char* proto = nullptr;
   const char* proxy_kind = nullptr;   // "http", "socks" or null
   String proxy;                       // "host port"
   uint64_t poll_timeout = kUnset, exit_notify = kUnset, mtu = kUnset, retry = kUnset, retry_max = kUnset;
+  String fragment;   // "max [mtu]", empty: off
+  String mssfix;     // "max [mtu|fixed]", empty: OpenVPN's default
   bool has_remote = false;
   // a block's own tls-auth / tls-crypt
   const char* wrap = nullptr;
@@ -64,7 +69,7 @@ struct Connection {
     mtu = o.mtu;
     retry = o.retry;
     retry_max = o.retry_max;
-    return proxy.assign(o.proxy.view());
+    return proxy.assign(o.proxy.view()) && fragment.assign(o.fragment.view()) && mssfix.assign(o.mssfix.view());
   }
   ~Connection() { wipe(wrap_key); }
 };
@@ -72,11 +77,12 @@ struct Connection {
 struct Importer {
   explicit Importer(allocators::IAllocator& a)
       : allocator(a), global(a), blocks(a), remotes(a), routes(a), excluded(a), dns(a), domains(a), pull_filter(a), ca(a), cert(a), key(a), pkcs12(a),
-        key_password(a), user(a), password(a), proxy_user(a), proxy_password(a), data_ciphers(a), compress(a), verify_name(a), verify_type(a),
+        key_password(a), user(a), password(a), proxy_user(a), proxy_password(a), data_ciphers(a), verify_name(a), verify_type(a),
         static_challenge(a), cipher(a), auth(a), fingerprints(a), verify_hash(a), crl(a), remote_cert_ku(a), remote_cert_eku(a), tls_cipher(a),
-        tls_ciphersuites(a), setenv(a), ignore_unknown(a), notes_text(a), dir(a) {}
+        tls_ciphersuites(a), setenv(a), ignore_unknown(a), notes_text(a), dir(a), static_key(a), lladdr(a), ifconfig(a), ifconfig6(a), topology(a),
+        route_gateway(a), replay_window(a) {}
   ~Importer() {
-    String* secret_texts[] = {&key, &pkcs12, &key_password, &password, &proxy_password};
+    String* secret_texts[] = {&key, &pkcs12, &key_password, &password, &proxy_password, &static_key};
     for (String* s : secret_texts) wipe(*s);
   }
   allocators::IAllocator& allocator;
@@ -86,9 +92,13 @@ struct Importer {
   String remotes;                          // remote lines outside the blocks: "host port|- proto|-"
   String routes, excluded, dns, domains, pull_filter;
   String ca, cert, key, pkcs12, key_password, user, password, proxy_user, proxy_password;
-  String data_ciphers, compress, verify_name, verify_type, static_challenge, cipher, auth;
+  String data_ciphers, verify_name, verify_type, static_challenge, cipher, auth;
   String fingerprints, verify_hash, crl, remote_cert_ku, remote_cert_eku, tls_cipher, tls_ciphersuites, setenv, ignore_unknown;
   String notes_text, dir;
+  String static_key, lladdr, ifconfig, ifconfig6, topology, route_gateway, replay_window;
+  CompressOptions comp;            // compress, comp-lzo, comp-noadapt and allow-compression, applied in order as OpenVPN does
+  bool secret = false, tap = false, no_replay = false;
+  const char* secret_direction = nullptr;
   const char* wrap = nullptr;              // the configuration's tls-auth / tls-crypt (and its key in global.wrap_key)
   const char* key_direction = nullptr;
   const char* remote_cert_tls = nullptr;
@@ -236,7 +246,8 @@ bool take_inline(Importer& in, Connection* ce, bool in_block, StringView tag, St
       ok = add_line(&in.fingerprints, l);
     }
   } else if (tag == "secret") {
-    return fail(why, "static key mode (secret) is not supported: the server must use TLS");
+    ok = in.static_key.assign(body);   // static key mode: the shared key
+    in.secret = true;
   } else if (tag == "connection") {
     if (in_block) [[unlikely]] return fail(why, "a <connection> block cannot hold another one");
     if (in.blocks.count() >= kMaxConnections) [[unlikely]] return fail(why, "the configuration has too many <connection> blocks");
@@ -287,9 +298,10 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
   const auto file_text = [&](int index, String* out) { return n <= index || w[index] == "[inline]" || read_named_text(in, name, w[index], out, why); };
   if (name == "dev" || name == "dev-type") {
     if (n < 2) [[unlikely]] return fail(why, "dev needs a device");
-    if (w[1].starts_with("tap") || (name == "dev-type" && w[1] == "tap"))
-      return fail(why, "dev tap (an Ethernet bridge) is not supported: the VPN carries IP packets only (dev tun)");
-    if (!w[1].starts_with("tun") && name == "dev-type") [[unlikely]] return fail(why, "dev-type must be tun");
+    if (name == "dev-type" && w[1] != "tun" && w[1] != "tap") [[unlikely]] return fail(why, "dev-type must be tun or tap");
+    if (name == "dev-type") in.tap = w[1] == "tap";
+    else if (w[1].starts_with("tap")) in.tap = true;   // (dev tapN: an Ethernet bridge; dev tunN, or a name of its own with dev-type)
+    else if (w[1].starts_with("tun")) in.tap = false;
   } else if (name == "remote") {
     if (n < 2) [[unlikely]] return fail(why, "remote needs a server");
     const char* p = nullptr;
@@ -347,6 +359,8 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     if (n < 2 || (w[1] != "0" && w[1] != "1")) [[unlikely]] return fail(why, "key-direction must be 0 or 1");
     if (in_block) ce->key_direction = w[1] == "0" ? "0" : "1";
     else in.key_direction = w[1] == "0" ? "0" : "1";
+  } else if (name == "cipher" && n >= 2 && w[1].equals_ignore_case("none")) {
+    ok = in.cipher.assign("none");   // (static key mode only: the tunnel refuses it with TLS)
   } else if (name == "cipher" || name == "data-ciphers-fallback") {
     Cipher c;
     if (n < 2 || !parse_cipher(w[1], &c)) [[unlikely]] return fail(why, "the cipher is not supported (AES-GCM, ChaCha20-Poly1305, AES-CBC and BF-CBC are)");
@@ -535,18 +549,58 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     if (n < 2) [[unlikely]] return fail(why, "static-challenge needs a text");
     ok = in.static_challenge.assign(w[1]);
     in.static_echo = n >= 3 && w[2] == "1";
-  } else if (name == "compress" || name == "comp-lzo") {
-    CompressFraming f;
-    const StringView value = n >= 2 ? w[1] : StringView();
-    if (!parse_compress(value, name == "comp-lzo", &f)) [[unlikely]] return fail(why, "the compression is not supported");
-    if (name == "comp-lzo") ok = in.compress.assign(value == "no" ? "lzo-no" : "lzo");
-    else ok = in.compress.assign(value.empty() ? "stub" : value);
+  } else if (name == "compress" || name == "comp-lzo" || name == "comp-noadapt" || name == "allow-compression") {
+    const char* reason = "";
+    if (n > 2 || (name == "allow-compression" && n != 2)) [[unlikely]] return fail(why, "a compression option has too many or too few words");
+    if (!apply_compress_option(name, n >= 2 ? w[1] : StringView(), &in.comp, &reason)) [[unlikely]] return fail(why, reason);
   } else if (name == "secret") {
-    return fail(why, "static key mode (secret) is not supported: the server must use TLS");
+    // static key mode: secret file|[inline] [direction]
+    if (n < 2) [[unlikely]] return fail(why, "secret needs its key file (or [inline] and a <secret> block)");
+    if (n >= 3 && w[2] != "0" && w[2] != "1") [[unlikely]] return fail(why, "secret's key direction must be 0 or 1");
+    if (w[1] != "[inline]") {
+      wipe(in.static_key);
+      if (!file_text(1, &in.static_key)) return false;
+    }
+    if (n >= 3) in.secret_direction = w[2] == "0" ? "0" : "1";
+    in.secret = true;
   } else if (name == "server" || name == "mode" || name == "tls-server" || name == "server-bridge" || name == "client-to-client") {
     if (!(name == "mode" && n >= 2 && w[1] == "p2p")) [[unlikely]] return fail(why, "this is a server configuration, not a client's");
   } else if (name == "fragment") {
-    return fail(why, "fragment (OpenVPN's own fragmentation) is not supported: the server must not use it");
+    if (n < 2 || n > 3 || !number(w[1], &v) || v < 68 || v > 65535 || (n == 3 && w[2] != "mtu")) [[unlikely]]
+      return fail(why, "fragment must be \"max [mtu]\" with max at least 68");
+    ok = ce->fragment.assign(w[1]) && (n < 3 || ce->fragment.append(" mtu"));
+  } else if (name == "mssfix") {
+    if (n > 3 || (n >= 2 && !number(w[1], &v)) || (n == 3 && w[2] != "mtu" && w[2] != "fixed")) [[unlikely]] return fail(why, "mssfix must be \"[max] [mtu|fixed]\"");
+    ce->mssfix.clear();   // (no size: OpenVPN's default)
+    if (n >= 2) ok = ce->mssfix.assign(w[1]) && (n < 3 || (ce->mssfix.push_back(' ') && ce->mssfix.append(w[2])));
+  } else if (name == "lladdr") {
+    hardware::MacAddress mac;
+    if (n < 2 || !parse_mac(w[1], &mac)) [[unlikely]] return fail(why, "lladdr must be a unicast MAC address");
+    ok = in.lladdr.assign(w[1]);
+  } else if (name == "ifconfig") {
+    Ipv4Address x, y;
+    if (n != 3 || !parse_ipv4(w[1], &x) || !parse_ipv4(w[2], &y)) [[unlikely]] return fail(why, "ifconfig must be two IPv4 addresses");
+    ok = in.ifconfig.assign(w[1]) && in.ifconfig.push_back(' ') && in.ifconfig.append(w[2]);
+  } else if (name == "ifconfig-ipv6") {
+    IpPrefix p;
+    Ipv6Address remote;
+    if (n < 2 || n > 3 || !parse_prefix(w[1], &p) || !p.address.v6 || (n == 3 && !parse_ipv6(w[2], &remote))) [[unlikely]]
+      return fail(why, "ifconfig-ipv6 must be \"address/bits [remote]\"");
+    ok = in.ifconfig6.assign(w[1]) && (n < 3 || (in.ifconfig6.push_back(' ') && in.ifconfig6.append(w[2])));
+  } else if (name == "topology") {
+    if (n != 2 || (w[1] != "net30" && w[1] != "p2p" && w[1] != "subnet")) [[unlikely]] return fail(why, "topology must be net30, p2p or subnet");
+    ok = in.topology.assign(w[1]);
+  } else if (name == "route-gateway") {
+    Ipv4Address g;
+    if (n != 2 || (w[1] != "dhcp" && !parse_ipv4(w[1], &g))) [[unlikely]] return fail(why, "route-gateway must be an IPv4 address or dhcp");
+    ok = in.route_gateway.assign(w[1]);
+  } else if (name == "replay-window") {
+    uint64_t t = 0;
+    if (n < 2 || n > 3 || !number(w[1], &v) || v > kMaxReplayWindow || (n == 3 && (!number(w[2], &t) || t > kMaxReplayTime))) [[unlikely]]
+      return fail(why, "replay-window must be \"n [t]\" with n at most 65536 and t at most 600");
+    ok = in.replay_window.assign(w[1]) && (n < 3 || (in.replay_window.push_back(' ') && in.replay_window.append(w[2])));
+  } else if (name == "no-replay") {
+    in.no_replay = true;
   } else if (name == "cryptoapicert" || name == "pkcs11-providers" || name == "pkcs11-id" || name == "management-external-key" ||
              name == "management-external-cert") {
     return fail(why, "the private key must be given as <key> or <pkcs12> (the Windows certificate store, PKCS #11 and external keys are not supported)");
@@ -579,18 +633,16 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     ok = note(in, name, " was left out: the HTTP proxy is sent the standard CONNECT request");
   } else if (name == "local" || name == "lport" || name == "bind") {
     ok = note(in, name, " was left out: the connection is made from the port the system picks");
-  } else if (name == "ifconfig" || name == "ifconfig-ipv6" || name == "route-gateway" || name == "topology") {
-    ok = note(in, name, " was left out: the addresses come from the server");
   } else {
     // what a client has nothing to keep of (or does in any case)
     static constexpr const char* kQuiet[] = {
         "client", "pull", "tls-client", "nobind", "persist-key", "persist-tun", "persist-remote-ip", "persist-local-ip", "resolv-retry", "verb", "mute",
-        "mute-replay-warnings", "float", "user", "group", "script-security", "sndbuf", "rcvbuf", "mssfix", "mtu-disc", "link-mtu", "tun-mtu-extra",
+        "mute-replay-warnings", "float", "user", "group", "script-security", "sndbuf", "rcvbuf", "mtu-disc", "link-mtu", "tun-mtu-extra",
         "auth-retry", "route-delay", "route-method", "ip-win32", "dhcp-renew", "dhcp-release", "register-dns", "block-outside-dns", "windows-driver",
         "allow-recursive-routing", "machine-readable-output", "suppress-timestamps", "status", "status-version", "log", "log-append", "writepid",
         "daemon", "management", "management-hold", "management-query-passwords", "management-query-proxy", "management-query-remote", "tun-ipv6",
         "key-method", "ncp-disable", "tls-exit", "ping-timer-rem", "single-session", "allow-pull-fqdn", "route-metric", "http-proxy-retry",
-        "http-proxy-timeout", "socks-proxy-retry", "fast-io", "txqueuelen", "dev-node", "replay-window", "mtu-test", "inactive", "tls-timeout",
+        "http-proxy-timeout", "socks-proxy-retry", "fast-io", "txqueuelen", "dev-node", "mtu-test", "inactive", "tls-timeout",
         "setenv-safe", "pull-filter-ignore", "disable-dco", "dns-updown", "connect-freq", "show-net-up", "echo", "iproute", "nice", "chroot",
         "cd", "config", "auth-token-user", "x509-track", "x509-username-field", "providers", "engine", "tls-cert-profile", "push-continuation"};
     bool quiet = false;
@@ -665,6 +717,8 @@ bool spell_differences(Importer& in, const Connection& c, const Connection& firs
     const uint64_t value = numbers[i].mine != kUnset ? numbers[i].mine : kDefaults[i];
     ok = ok && line->push_back(' ') && line->append(numbers[i].name) && line->push_back(' ') && line->append_uint(value);
   }
+  if (c.fragment.view() != first.fragment.view()) ok = ok && line->append(" fragment ") && line->append(c.fragment.empty() ? StringView("0") : c.fragment.view());
+  if (c.mssfix.view() != first.mssfix.view()) ok = ok && line->append(" mssfix ") && line->append(c.mssfix.empty() ? StringView("-") : c.mssfix.view());
   if (c.retry != first.retry || c.retry_max != first.retry_max) {
     ok = ok && line->append(" connect-retry ") && line->append_uint(c.retry != kUnset ? c.retry : 1) && line->push_back(' ') &&
          line->append_uint(c.retry_max != kUnset ? c.retry_max : 300);
@@ -763,6 +817,28 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
     wipe(compact);
   }
   if (in.cert.empty() != in.key.empty()) [[unlikely]] return fail(why, in.cert.empty() ? "the configuration has a private key but no certificate" : "the configuration has a certificate but no <key>");
+  if (in.secret) {
+    // static key mode
+    if (in.static_key.empty()) [[unlikely]] return fail(why, "the configuration uses secret (static key mode) but has no key for it (a file, or <secret>)");
+    bool any_wrap = in.wrap != nullptr;
+    for (const UniquePointer<Connection>& c : servers) any_wrap |= c->wrap != nullptr;
+    if (any_wrap) [[unlikely]] return fail(why, "secret (static key mode) cannot be used with tls-auth / tls-crypt");
+    Key2 check;
+    if (!parse_static_key(in.static_key.view(), &check)) [[unlikely]] return fail(why, "the shared key (secret) is not an OpenVPN static key");
+    if (in.cipher.view() != "none" && !in.cipher.empty()) {
+      Cipher c;
+      if (parse_cipher(in.cipher.view(), &c) && cipher_is_aead(c)) [[unlikely]] return fail(why, "static key mode cannot use an AEAD cipher: OpenVPN refuses it too");
+    }
+  } else if (in.cipher.view() == "none") [[unlikely]] {
+    return fail(why, "cipher none is only spoken in static key mode (secret)");
+  }
+  for (const UniquePointer<Connection>& c : servers)
+    if (!c->fragment.empty() && c->proto && StringView(c->proto) != "udp") [[unlikely]]
+      return fail(why, "fragment can only be used with UDP (--fragment can only be used with --proto udp)");
+  {
+    const char* reason = "";
+    if (!compress_options_valid(in.comp, &reason)) [[unlikely]] return fail(why, reason);
+  }
   if (!check_wrap_key(in.wrap, in.global.wrap_key.view(), a, why)) return false;
   for (const UniquePointer<Connection>& s : servers)
     if (!check_wrap_key(s->wrap, s->wrap_key.view(), a, why)) return false;
@@ -808,7 +884,16 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
   }
   const StringView wrap_key = first.wrap ? first.wrap_key.view() : in.global.wrap_key.view();
   ok = ok && s.set(network::vpn::keys::kCaCertificate, in.ca.view()) && s.set(network::vpn::keys::kClientCertificate, in.cert.view());
-  ok = ok && s.set(keys::kTlsWrap, in.wrap ? in.wrap : "") && s.set(keys::kKeyDirection, in.key_direction ? in.key_direction : "");
+  ok = ok && s.set(keys::kTlsWrap, in.wrap ? in.wrap : "");
+  // (secret's direction argument and key-direction set the same thing: the one on the secret line is used when it is given)
+  const char* direction = in.secret && in.secret_direction ? in.secret_direction : in.key_direction;
+  ok = ok && s.set(keys::kKeyDirection, direction ? direction : "");
+  ok = ok && s.set(keys::kMode, in.secret ? "static" : "") && s.set(keys::kDev, in.tap ? "tap" : "") && s.set(keys::kLladdr, in.lladdr.view());
+  ok = ok && s.set(keys::kFragment, first.fragment.view()) && s.set(keys::kMssfix, first.mssfix.view());
+  ok = ok && s.set(keys::kIfconfig, in.ifconfig.view()) && s.set(keys::kIfconfigIpv6, in.ifconfig6.view()) && s.set(keys::kTopology, in.topology.view()) &&
+       s.set(keys::kRouteGateway, in.route_gateway.view());
+  ok = ok && s.set(keys::kReplayWindow, in.replay_window.view()) && (!in.no_replay || s.set_bool(keys::kNoReplay, true));
+  ok = ok && s.set(keys::kAllowCompression, allow_compression_setting(in.comp));
   ok = ok && s.set(keys::kCipher, in.cipher.view()) && s.set(keys::kDataCiphers, in.data_ciphers.view()) && s.set(keys::kAuth, in.auth.view());
   ok = ok && s.set(keys::kRemoteCertTls, in.remote_cert_tls ? in.remote_cert_tls : "") && s.set(keys::kVerifyX509Name, in.verify_name.view()) &&
        s.set(keys::kVerifyX509Type, in.verify_type.view());
@@ -819,7 +904,7 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
   ok = ok && s.set(keys::kTlsVersionMin, in.tls_min ? in.tls_min : "") && s.set(keys::kTlsVersionMax, in.tls_max ? in.tls_max : "");
   ok = ok && s.set_bool(keys::kAuthUserPass, in.auth_user_pass) && s.set(network::vpn::keys::kUser, in.user.view());
   ok = ok && s.set(keys::kStaticChallenge, in.static_challenge.view()) && (in.static_challenge.empty() || s.set_bool(keys::kStaticChallengeEcho, in.static_echo));
-  ok = ok && s.set(keys::kPullFilter, in.pull_filter.view()) && s.set(keys::kCompress, in.compress.view());
+  ok = ok && s.set(keys::kPullFilter, in.pull_filter.view()) && s.set(keys::kCompress, compress_setting(in.comp));
   ok = ok && s.set(network::vpn::keys::kRoutes, in.routes.view()) && s.set(network::vpn::keys::kDns, in.dns.view()) &&
        s.set(network::vpn::keys::kDnsDomains, in.domains.view());
   ok = ok && s.set(network::vpn::keys::kExcludedRoutes, in.excluded.view()) && s.set_bool(network::vpn::keys::kFullTunnel, in.redirect);
@@ -855,6 +940,7 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
     if (!in.pkcs12.empty()) secret(context, secrets::kPkcs12, in.pkcs12.view());
     if (!in.key_password.empty()) secret(context, secrets::kKeyPassword, in.key_password.view());
     if (!wrap_key.empty() && in.wrap) secret(context, secrets::kTlsAuthKey, wrap_key);
+    if (in.secret) secret(context, secrets::kTlsAuthKey, in.static_key.view());   // (static key mode keeps its key where the tls-auth key would be)
     if (!in.password.empty()) secret(context, secrets::kPassword, in.password.view());
     if (!in.proxy_password.empty()) secret(context, secrets::kProxyPassword, in.proxy_password.view());
   }

@@ -193,6 +193,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   vpn_connections_.set_window_manager(&windows_);
   vpn_connections_.set_notices(&notice_dialog_);
   vpn_connections_.set_toasts(&toasts_);
+  vpn_connections_.set_sign_in_browser(&Desktop::setup_sign_in_browser, &Desktop::unix_ms, this);
 
   // The title names what the question is about. Shutting down cannot be taken back (every running program ends), so the button that leaves everything
   // as it was is the default one: Enter and Escape both cancel, and Shut Down takes a deliberate choice (its access key, or Tab and Enter).
@@ -667,6 +668,18 @@ void Desktop::setup_web_browser(WebBrowser& web) {
   web.set_rtc_audio(&rtc_audio_);
 }
 
+// The window a VPN's single sign-on is done in: a web browser like the others, but with cookies and storage of its own (none of the user's
+// browsing goes along to the sign-in page, and the sign-in leaves nothing behind), no service workers and no windows of its own.
+void Desktop::setup_sign_in_browser(void* self, WebBrowser& web) {
+  auto* d = static_cast<Desktop*>(self);
+  web.set_app_kind(kAppBrowser);
+  web.set_notices(&d->notice_dialog_);
+  web.set_page_loader(d->page_loader_);
+  web.set_cookie_jar(nullptr);
+  web.set_clock(&Desktop::unix_ms, d);
+  web.set_block_third_party_cookies(false);
+}
+
 // window.open() of a page: another browser tab next to the page's (or a window of its own), showing the address. It may close itself with window.close().
 bool Desktop::open_script_window(void* self, WebBrowser& from, StringView address, StringView target, StringView content_type, StringView body) {
   auto* d = static_cast<Desktop*>(self);
@@ -707,6 +720,7 @@ void Desktop::set_page_loader(browser::IPageLoader* loader) {
     page_loader_ = loader;
     web_browser_.set_page_loader(loader);
     for (auto& b : extra_browsers_) b->set_page_loader(loader);
+    if (WebBrowser* sign_in = vpn_connections_.sign_in_browser()) sign_in->set_page_loader(loader);
   });
 }
 

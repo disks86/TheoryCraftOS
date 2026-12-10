@@ -35,6 +35,7 @@
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
+#include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 
 namespace {
@@ -99,6 +100,36 @@ static void test_ciphers() {
     c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), tag);
     tag[3] ^= 1;
     CHECK(!c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), tag));
+    CHECK(!c.open(iv.data(), view(aad), ByteView(data.data(), data.size()), ConstByteView(tag, 12)));   // (a tag of the wrong size)
+  }
+  // The same with the truncated ICVs (RFC 4106 6: the tag's first 12 or 8 bytes), and a damaged ciphertext, tag or AAD refused.
+  for (const Encryption e : {Encryption::AesGcm12, Encryption::AesGcm8}) {
+    Cipher c;
+    CHECK(c.set_key(e, 128, view(from_hex("feffe9928665731c6d6a8f9467308308cafebabe"))));
+    const uint32_t icv = e == Encryption::AesGcm12 ? 12 : 8;
+    CHECK(c.icv_bytes() == icv && c.aead() && c.iv_bytes() == 8 && encryption_key_bytes(e, 256) == 36);
+    const Bytes plain = from_hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+    const Bytes aad = from_hex("feedfacedeadbeeffeedfacedeadbeefabaddad2"), iv = from_hex("facedbaddecaf888");
+    Bytes data = plain;
+    uint8_t tag[16] = {};
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), ByteView(tag, icv));
+    CHECK(same_hex(ConstByteView(tag, icv), std::string("5bc94fbc3221a5db94fae95a").substr(0, icv * 2).c_str()));
+    CHECK(same_hex(view(data), "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091"));
+    c.seal(iv.data(), view(aad), ByteView(data.data(), data.size()), ByteView(tag, 16));   // (wrong size: nothing written)
+    CHECK(data[0] == 0x42);
+    for (int damage = 0; damage < 4; ++damage) {
+      Bytes d = data, a = aad;
+      uint8_t t[16];
+      std::memcpy(t, tag, sizeof t);
+      if (damage == 1) d[7] ^= 0x20;
+      if (damage == 2) t[icv - 1] ^= 1;
+      if (damage == 3) a[0] ^= 1;
+      const Bytes sent = d;
+      const bool ok = c.open(iv.data(), view(a), ByteView(d.data(), d.size()), ConstByteView(t, icv));
+      CHECK(ok == (damage == 0));
+      if (damage == 0) CHECK(d == plain);
+      else CHECK(d == sent);   // (nothing decrypted when the tag is wrong)
+    }
   }
   // RFC 8439 2.8.2, with the RFC 7634 layout: key | salt (the nonce's first 4 bytes), the 8-byte IV after.
   {
@@ -223,6 +254,58 @@ static void test_dh() {
     CHECK(same_hex(ConstByteView(shared, 32), "D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE"));
     // A point off the curve is refused.
     CHECK(!k.shared_secret(view(Bytes(64, 0x11)), ByteView(shared)));
+  }
+  // MODP-1536, -3072 and -4096 (RFC 3526): g^x and 5^x against Python's pow() with the RFC's primes, the exponent the random bytes
+  // 1, 2, 3 ... with the top bit set (32 bytes for 1536, 48 for the larger two).
+  {
+    struct Case {
+      DhGroup group;
+      size_t bytes;
+      const char* pub_sha256;
+      const char* shared_sha256;
+    } cases[] = {
+        {DhGroup::Modp1536, 192, "454b8432cbd942213571751b20b50e2a506be75f9d9463d55d58722a9650cc61", "e5a5cee2fd442c86760dc49f7696d467994338fef87a3ad483c0712f9f975864"},
+        {DhGroup::Modp3072, 384, "f97360cfa770053e79f5bd9d7a2dd59d99613a4374a3a90ea0bd223f37408b61", "1aced9bbc6cac577543d0b7b4aa3e8267b8552b467adf2cc7733511c19480cde"},
+        {DhGroup::Modp4096, 512, "89cf24bd5be568cea97d833beef090fb38b12095d950172f7a8a420689b21617", "87b5830150986324eaa8bc9dd6100d9abd2bccc753a4a8614f7dd4e4ddaee498"},
+    };
+    for (const Case& c : cases) {
+      Bytes x;
+      for (int i = 0; i < 48; ++i) x.push_back(static_cast<uint8_t>(i + 1));
+      FixedRandom r(x);
+      DhKey k;
+      CHECK(k.generate(c.group, r));
+      CHECK(k.public_value().size() == c.bytes && dh_public_bytes(c.group) == c.bytes && dh_shared_bytes(c.group) == c.bytes);
+      CHECK(same_hex(view(digest(crypto::HashKind::Sha256, bytes(k.public_value()))), c.pub_sha256));
+      Bytes five(c.bytes, 0);
+      five.back() = 5;
+      Bytes shared(c.bytes);
+      CHECK(k.shared_secret(view(five), ByteView(shared.data(), shared.size())));
+      CHECK(same_hex(view(digest(crypto::HashKind::Sha256, shared)), c.shared_sha256));
+      Bytes one(c.bytes, 0);
+      one.back() = 1;
+      CHECK(!k.shared_secret(view(one), ByteView(shared.data(), shared.size())));
+    }
+  }
+  // ECP-521 (RFC 5903): two keys agree, the values have the sizes of RFC 5903 7 (x | y of 66 bytes each; the secret is x), and a point
+  // off the curve is refused.
+  {
+    TestRandom sys(21);
+    DhKey a, b;
+    CHECK(a.generate(DhGroup::Ecp521, sys) && b.generate(DhGroup::Ecp521, sys));
+    CHECK(a.public_value().size() == 132 && dh_shared_bytes(DhGroup::Ecp521) == 66);
+    uint8_t s1[66], s2[66];
+    CHECK(a.shared_secret(b.public_value(), ByteView(s1)) && b.shared_secret(a.public_value(), ByteView(s2)) && std::memcmp(s1, s2, 66) == 0);
+    CHECK(!a.shared_secret(view(Bytes(132, 0x11)), ByteView(s1)));
+  }
+  // The proposal names.
+  {
+    ProposalList list;
+    const char* why = nullptr;
+    CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why, true) && list.count == 1 &&
+          list.items[0].group_count == 4 && list.items[0].groups[3] == DhGroup::Ecp521);
+    // (IKEv2 takes ECP-521 and MODP-1536, not the two largest MODP groups.)
+    CHECK(parse_proposals("aes256-sha256-modp1536-ecp521", ProposalKind::Ike, &list, &why) && list.items[0].group_count == 2);
+    CHECK(!parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && !parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
   }
 }
 
@@ -505,6 +588,66 @@ static void test_ikev1_parsers() {
   ikev1::SaIn in;
   CHECK(ikev1::parse_sa(sa1.view(), true, &in));
   CHECK(ikev1::parse_sa(sa2.view(), false, &in));
+  // The ESP default: AES-GCM-16 256 and 128 first (ID 20, a key length, no Authentication Algorithm), then AES-CBC and 3DES with each HMAC.
+  CHECK(in.count == 1 && in.items[0].count == 2 + 3 * 2);
+  if (in.count == 1 && in.items[0].count == 8) {
+    const ikev1::Transform* t = in.items[0].transforms;
+    CHECK(t[0].id == 20 && t[0].encryption == Encryption::AesGcm16 && t[0].key_bits == 256 && t[0].integrity == Integrity::None && !t[0].unknown);
+    CHECK(t[1].id == 20 && t[1].key_bits == 128 && t[1].group == DhGroup::Modp2048 && t[1].life_seconds == 3600);
+    CHECK(t[2].id == 12 && t[2].key_bits == 256 && t[2].integrity == Integrity::HmacSha1_96);
+    CHECK(t[7].id == 3 && t[7].integrity == Integrity::HmacSha256_128);
+    for (uint32_t i = 0; i < 8; ++i) CHECK(ikev1::phase2_acceptable(p2, t[i]));
+  }
+  // Phase 2 transforms by hand: SA life, encapsulation, then the optional attributes.
+  auto esp_sa = [](uint8_t id, int key_bits, int auth) {
+    Bytes t{0, 0, 0, 0, 1, id, 0, 0, 0x80, 1, 0, 1, 0x80, 2, 0x0e, 0x10, 0x80, 4, 0, 2};
+    if (key_bits >= 0) t.insert(t.end(), {0x80, 6, static_cast<uint8_t>(key_bits >> 8), static_cast<uint8_t>(key_bits)});
+    if (auth >= 0) t.insert(t.end(), {0x80, 5, 0, static_cast<uint8_t>(auth)});
+    t[3] = static_cast<uint8_t>(t.size());
+    Bytes sa{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 1, 3, 4, 1, 1, 2, 3, 4};
+    sa[11] = static_cast<uint8_t>(12 + t.size());
+    append(sa, t);
+    return sa;
+  };
+  ProposalList gcm;
+  const char* why = nullptr;
+  CHECK(parse_proposals("aes128gcm8-aes256gcm12-aes192gcm16", ProposalKind::Esp, &gcm, &why));
+  const struct {
+    uint8_t id;
+    int key_bits, auth;
+    Encryption encryption;
+    bool usable;
+  } cases[] = {
+      {18, 128, -1, Encryption::AesGcm8, true},   {19, 256, -1, Encryption::AesGcm12, true}, {20, 192, -1, Encryption::AesGcm16, true},
+      {20, 256, -1, Encryption::AesGcm16, false},  // (not offered)
+      {20, -1, -1, Encryption::AesGcm16, false},   // (no key length: RFC 4106 8.1 requires one)
+      {20, 64, -1, Encryption::AesGcm16, false},   {18, 128, 2, Encryption::AesGcm8, false},  // (an Authentication Algorithm with an AEAD)
+      {12, 128, -1, Encryption::AesCbc, false},    // (CBC without integrity)
+  };
+  for (const auto& k : cases) {
+    ikev1::SaIn s;
+    const Bytes b = esp_sa(k.id, k.key_bits, k.auth);
+    CHECK(ikev1::parse_sa(view(b), false, &s) && s.count == 1 && s.items[0].count == 1);
+    if (s.count != 1 || s.items[0].count != 1) continue;
+    CHECK(s.items[0].transforms[0].encryption == k.encryption);
+    CHECK(ikev1::phase2_acceptable(gcm, s.items[0].transforms[0]) == k.usable);
+  }
+  {
+    // A responder's answer echoes the chosen GCM transform without an Authentication Algorithm.
+    ikev1::Transform chosen;
+    chosen.number = 3;
+    chosen.encryption = Encryption::AesGcm12;
+    chosen.key_bits = 256;
+    ByteBuffer reply(alloc);
+    CHECK(ikev1::build_phase2_sa(gcm, 0x01020304, ikev1::kEncapTransport, DhGroup::None, 0, &reply, &chosen));
+    ikev1::SaIn s;
+    CHECK(ikev1::parse_sa(reply.view(), false, &s) && s.count == 1 && s.items[0].count == 1 && s.items[0].transforms[0].id == 19 &&
+          s.items[0].transforms[0].number == 3 && ikev1::phase2_acceptable(gcm, s.items[0].transforms[0]));
+    // ChaCha20-Poly1305 has no IKEv1 ESP transform: nothing to offer.
+    ProposalList chacha;
+    CHECK(parse_proposals("chacha20poly1305", ProposalKind::Esp, &chacha, &why));
+    CHECK(!ikev1::build_phase2_sa(chacha, 0x01020304, ikev1::kEncapTransport, DhGroup::None, 0, &reply));
+  }
   for (const ByteBuffer* seed : {&sa1, &sa2}) {
     const bool phase1 = seed == &sa1;
     mutate(bytes(seed->view()), [&](const Bytes& b) {
@@ -1444,6 +1587,152 @@ static void test_ikev2_ipcomp_damaged() {
   CHECK(v.bed->echo(5000));
 }
 
+
+static void test_lzs() {
+  VpnBed bed;
+  allocators::IAllocator& alloc = bed.lan.alloc;
+  auto decode = [&](const Bytes& in, Bytes* out) {
+    ByteBuffer b(alloc);
+    if (!media::lzs_decompress(view(in), &b, 65535)) return false;
+    out->assign(b.view().data(), b.view().data() + b.size());
+    return true;
+  };
+  auto encode = [&](const Bytes& in) {
+    media::LzsCompressor c;
+    ByteBuffer b(alloc);
+    CHECK(c.compress(view(in), &b));
+    return Bytes(b.view().data(), b.view().data() + b.size());
+  };
+  // Vectors worked out by hand from the grammar of RFC 2395 2.2.
+  //   10 x 'A': literal 'A' (0 01000001), match offset 1 length 9 (1 1 0000001 1111 0001), end marker (110000000), padding.
+  const Bytes ten(10, 'A');
+  const Bytes ten_lzs{0x20, 0xE0, 0x7C, 0x70, 0x00};
+  CHECK(encode(ten) == ten_lzs);
+  Bytes out;
+  CHECK(decode(ten_lzs, &out) && out == ten);
+  //   30 x 'A': the match is 29 long: 1111 1111 0110 (8 + 15 + 6).
+  const Bytes thirty(30, 'A');
+  const Bytes thirty_lzs{0x20, 0xE0, 0x7F, 0xDB, 0x00};   // 0 01000001 1 10000001 1111 1111 0110 110000000, then 0 (padding)
+  CHECK(encode(thirty) == thirty_lzs && Ikev2Server::lzs_encode(thirty) == thirty_lzs);
+  CHECK(decode(thirty_lzs, &out) && out == thirty);
+  //   An 11-bit offset: "ab", 200 other bytes, "ab" again: 1 0 00011001010 (202) 00 (length 2).
+  Bytes far{'a', 'b'};
+  for (int i = 0; i < 200; ++i) far.push_back(static_cast<uint8_t>(i < 100 ? 'x' + i % 3 : 'q' + i % 5));   // (no 'a' or 'b')
+  far.push_back('a');
+  far.push_back('b');
+  CHECK(decode(encode(far), &out) && out == far);
+  CHECK(Ikev2Server::lzs_decode(encode(far), &out) && out == far);
+  // Both ways against the separate coder of the test server, on text, noise, long runs and the empty message.
+  Bytes text;
+  for (int i = 0; i < 1400; ++i) text.push_back(static_cast<uint8_t>("an IPComp test packet, LZS "[i % 27]));
+  Bytes noise(1400);
+  TestRandom r(4);
+  r.fill(ByteView(noise.data(), noise.size()));
+  Bytes runs;
+  for (int i = 0; i < 3000; ++i) runs.push_back(static_cast<uint8_t>(i / 300));
+  Bytes mixed = text;
+  append(mixed, noise);
+  append(mixed, text);
+  for (const Bytes* in : std::initializer_list<const Bytes*>{&text, &noise, &runs, &mixed, &ten}) {
+    const Bytes ours = encode(*in);
+    CHECK(Ikev2Server::lzs_decode(ours, &out) && out == *in);
+    CHECK(decode(Ikev2Server::lzs_encode(*in), &out) && out == *in);
+    CHECK(decode(ours, &out) && out == *in);
+  }
+  CHECK(encode(Bytes()) == (Bytes{0xC0, 0x00}));
+  CHECK(decode(Bytes{0xC0, 0x00}, &out) && out.empty());
+  CHECK(encode(text).size() < text.size() / 4);
+  // Malformed input: cut short (no end marker), an 11-bit offset of 0, a match before the start, output past the limit.
+  const Bytes good = encode(text);
+  for (size_t n = 0; n + 1 < good.size(); ++n) CHECK(!decode(Bytes(good.begin(), good.begin() + n), &out));
+  CHECK(!decode(Bytes{0x80, 0x00, 0x00}, &out));   // 1 0 00000000000: offset 0 in the 11-bit form
+  CHECK(!decode(Bytes{0xC1, 0x60, 0x00}, &out));   // a match of offset 1 with nothing before it
+  {
+    ByteBuffer b(alloc);
+    CHECK(!media::lzs_decompress(view(encode(thirty)), &b, 20) && b.size() == 0);
+  }
+  for (size_t bit = 0; bit < good.size() * 8; ++bit) {
+    Bytes bad = good;
+    bad[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    ByteBuffer b(alloc);
+    (void)media::lzs_decompress(view(bad), &b, 65535);
+    CHECK(b.size() <= 65535);
+  }
+  {
+    media::LzsCompressor c;
+    ByteBuffer b(alloc);
+    Bytes too_big(media::LzsCompressor::kMaxInput + 1);
+    CHECK(!c.compress(view(too_big), &b));
+  }
+}
+
+static void test_ikev2_ipcomp_lzs() {
+  {
+    // A server that takes only LZS (as Cisco devices offer it): agreed, both ways, against the server's own coder.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {3};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{2, 3}));
+    CHECK(v.server->ipcomp_transform() == 3 && v.logged("IPComp LZS"));
+    CHECK(v.bed->echo(30000));
+    CHECK(v.bed->udp_round_trip(1200));
+    CHECK(v.server->ipcomp_in > 0 && v.server->ipcomp_out > 0 && v.server->ipcomp_bad == 0);
+    // Damaged LZS from the server is dropped.
+    const uint64_t lost = v.tunnel->statistics().packets_dropped;
+    Bytes p{4, 0};
+    w16(p, v.server->client_cpi());
+    append(p, Bytes{0x20, 0xE0});   // (no end marker)
+    v.server->send_raw_esp(108, p);
+    CHECK(v.bed->run_until([&] { return v.tunnel->statistics().packets_dropped > lost; }, 2000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+  }
+  {
+    // The profile's order: the server picks from what is offered in IKE_AUTH (DEFLATE, its first); when the server rekeys and offers
+    // both, the client takes its own first, LZS.
+    V2 v(ipcomp_config());
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "lzs, deflate");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{3, 2}));
+    CHECK(v.server->ipcomp_transform() == 2);
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1 && v.server->child_rekeys >= 1; }, 10000));
+    CHECK(v.server->ipcomp_transform() == 3);
+    const int in = v.server->ipcomp_in, out = v.server->ipcomp_out;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out && v.server->ipcomp_bad == 0);
+  }
+  {
+    // Only DEFLATE offered: a server that takes only LZS does not compress.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {3};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "deflate");
+    CHECK_UP(v);
+    CHECK(v.server->client_cpi() == 0);
+  }
+  {
+    // A server that answers with a transform that was not offered (LZJH): Protocol.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_answer_unoffered = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK(!v.connect(10000));
+    CHECK(v.tunnel->error() == TunnelError::Protocol);
+  }
+  {
+    // A method this client does not have: refused before anything is sent.
+    V2 v(ipcomp_config());
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "deflate,lzjh");
+    CHECK(!v.connect(1000));
+    CHECK(v.tunnel->error() == TunnelError::Configuration && v.server->sa_inits == 0);
+  }
+}
+
 static void test_ikev2_ipcomp_not_agreed() {
   {
     // The profile does not ask for compression: the server's support is not used.
@@ -1654,6 +1943,50 @@ static void test_l2tp_wrong_psk_and_dpd() {
   }
 }
 
+// ESP with AES-GCM (RFC 4106) in Quick Mode: the default proposal's AES-256-GCM-16, and the 12 and 8-byte ICVs when configured.
+static void test_l2tp_gcm() {
+  const struct {
+    uint8_t transform;
+    const char* esp;
+    uint16_t key_bits;
+    const char* name;
+  } cases[] = {{20, nullptr, 256, "AES-256-GCM"}, {19, "aes256gcm12", 256, "AES-256-GCM-12"}, {18, "aes128gcm8,aes128-sha1", 128, "AES-128-GCM-8"}};
+  for (const auto& k : cases) {
+    Ikev1ServerConfig cfg;
+    cfg.esp_transform = k.transform;
+    V1 v(cfg);
+    if (k.esp) v.set(ipsec::keys::kEsp, k.esp);
+    CHECK_READY(v);
+    CHECK(v.server->esp_key_bits == k.key_bits && !v.server->esp_auth_attribute);
+    CHECK(v.round_trip(100));
+    CHECK(v.round_trip(1201));
+    const std::string d(v.channel->description().data(), v.channel->description().size());
+    CHECK(d.find(k.name) != std::string::npos && d.find("none") == std::string::npos);
+    v.server->send_tampered_esp();
+    v.bed->run_until([] { return false; }, 50);
+    uint8_t buffer[64];
+    uint32_t n = 0;
+    CHECK(!v.channel->receive(ByteView(buffer), &n));
+    CHECK(v.round_trip(3));
+  }
+  {
+    // A server that takes only AES-CBC still gets it when GCM is offered first (the default).
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    CHECK_READY(v);
+    CHECK(v.server->esp_key_bits == 256 && v.server->esp_auth_attribute);
+    CHECK(v.round_trip(64));
+  }
+  {
+    // ChaCha20-Poly1305 alone: nothing IKEv1 can offer.
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    v.set(ipsec::keys::kEsp, "chacha20poly1305");
+    CHECK(!v.connect(5000));
+    CHECK(v.channel->state() == IDatagramChannel::State::Failed && v.channel->error() == TunnelError::Configuration);
+  }
+}
+
 static void test_l2tp_rekey() {
   Ikev1ServerConfig cfg;
   V1 v(cfg);
@@ -1667,6 +2000,96 @@ static void test_l2tp_rekey() {
   CHECK(v.server->quick_modes >= 3 && v.server->main_modes >= 2);
   CHECK(v.channel->state() == IDatagramChannel::State::Ready);
   CHECK(v.round_trip(300));
+}
+
+static int logged_count(const V1& v, const char* text) {
+  int n = 0;
+  for (const std::string& l : v.bed->logs.lines) n += l.find(text) != std::string::npos;
+  return n;
+}
+static bool logged(const V1& v, const char* text) {
+  for (const std::string& l : v.bed->logs.lines)
+    if (l.find(text) != std::string::npos) return true;
+  return false;
+}
+
+// The server renews the SAs itself: a Main Mode and Quick Modes it starts are answered, the new SAs take over and the old ones go.
+static void test_l2tp_server_rekey() {
+  for (int variant = 0; variant < 4; ++variant) {
+    // 0: PSK, the old IKE SA deleted under itself; 1: PSK, deleted under the new one; 2: certificates over NAT-T; 3: AES-GCM ESP.
+    Ikev1ServerConfig cfg;
+    if (variant == 2) {
+      cfg.cert_pem = k_server_pem;
+      cfg.key_pem = k_server_key;
+      cfg.client_ca_pem = k_ca_pem;
+    }
+    if (variant == 3) cfg.esp_transform = 20;
+    V1 v(cfg);
+    v.server->delete_old_on_new = variant == 1;
+    if (variant == 2) v.set(ipsec::keys::kForceEncap, "1");
+    CHECK_READY(v);
+    CHECK(v.round_trip(200));
+    const int client_main_modes = v.server->main_modes;
+    for (int round = 0; round < 2; ++round) {
+      v.server->start_main_mode();
+      v.bed->run_until([&] { return v.server->server_main_modes == round + 1; }, 5000);
+      CHECK(v.server->server_main_modes == round + 1);
+      CHECK(v.server->client_natt_vid && v.server->responder_nat_d_seen);
+      CHECK(v.channel->state() == IDatagramChannel::State::Ready);
+      CHECK(v.round_trip(300));
+      // A Quick Mode on the new IKE SA: the new ESP SA carries the traffic and the old one is deleted.
+      v.server->start_quick_mode();
+      // (until the client has the QM3 too: the server takes only the new SA once it sent it)
+      v.bed->run_until([&] { return v.server->server_quick_modes == round + 1 && logged_count(v, "the server rekeyed the ESP SA") == round + 1; }, 5000);
+      CHECK(v.server->server_quick_modes == round + 1);
+      CHECK(v.round_trip(700));
+      CHECK(v.round_trip(20));
+    }
+    if (variant == 3) CHECK(v.server->esp_key_bits == 256 && !v.server->esp_auth_attribute);
+    // The client did not start Main Modes of its own, and its liveness checks go over the new SA.
+    CHECK(v.server->main_modes == client_main_modes);
+    CHECK(logged(v, "the server renewed the IKE SA") && logged(v, "the server deleted the IKE SA it renewed"));
+    CHECK(!logged(v, "starting a new one"));
+    CHECK(v.server->auth_failures == 0);
+    if (variant == 0) {
+      v.channel->close();
+      v.bed->run_until([&] { return v.server->deletes >= 2; }, 2000);
+      CHECK(v.server->deletes >= 2);
+    }
+  }
+  {
+    // A server-started Main Mode with another pre-shared key is given up; the connection goes on under the current SAs.
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    CHECK_READY(v);
+    v.server->start_main_mode("not the key");
+    v.bed->run_until([&] { return logged(v, "new Main Mode was refused"); }, 5000);
+    CHECK(logged(v, "new Main Mode was refused"));
+    CHECK(v.server->server_main_modes == 0 && v.channel->state() == IDatagramChannel::State::Ready);
+    CHECK(v.round_trip(100));
+    // And the next one, with the right key, is answered.
+    v.server->start_main_mode();
+    v.bed->run_until([&] { return v.server->server_main_modes == 1; }, 5000);
+    CHECK(v.server->server_main_modes == 1);
+    CHECK(v.round_trip(100));
+  }
+}
+
+// RESPONDER-LIFETIME in an informational exchange after the SAs are up: the client renews them before the shorter lifetimes end.
+static void test_l2tp_responder_lifetime() {
+  Ikev1ServerConfig cfg;
+  V1 v(cfg);
+  CHECK_READY(v);
+  CHECK(v.round_trip(50));
+  const int main_before = v.server->main_modes, quick_before = v.server->quick_modes;
+  v.server->send_responder_lifetime(6, true);
+  v.server->send_responder_lifetime(4, false);
+  v.bed->run_until([&] { return v.server->main_modes > main_before && v.server->quick_modes > quick_before; }, 9000);
+  CHECK(logged(v, "shortened the IKE SA's lifetime to 6 s"));
+  CHECK(v.server->main_modes > main_before && v.server->quick_modes > quick_before);
+  if (v.server->main_modes == main_before || v.server->quick_modes == quick_before) v.dump();
+  CHECK(v.channel->state() == IDatagramChannel::State::Ready);
+  CHECK(v.round_trip(100));
 }
 
 int main(int argc, char** argv) {
@@ -1706,10 +2129,15 @@ int main(int argc, char** argv) {
       {"test_ikev2_ipcomp", test_ikev2_ipcomp},
       {"test_ikev2_ipcomp_damaged", test_ikev2_ipcomp_damaged},
       {"test_ikev2_ipcomp_not_agreed", test_ikev2_ipcomp_not_agreed},
+      {"test_lzs", test_lzs},
+      {"test_ikev2_ipcomp_lzs", test_ikev2_ipcomp_lzs},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},
+      {"test_l2tp_gcm", test_l2tp_gcm},
       {"test_l2tp_rekey", test_l2tp_rekey},
+      {"test_l2tp_server_rekey", test_l2tp_server_rekey},
+      {"test_l2tp_responder_lifetime", test_l2tp_responder_lifetime},
   };
   for (const auto& t : tests) {
     if (argc > 1 && !std::strstr(t.name, argv[1])) continue;

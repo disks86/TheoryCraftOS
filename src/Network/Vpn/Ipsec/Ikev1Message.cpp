@@ -200,7 +200,21 @@ uint16_t auth_of(Integrity i) {
     default: return 0;
   }
 }
-bool group_v1(DhGroup g) { return g == DhGroup::Modp1024 || g == DhGroup::Modp2048 || g == DhGroup::Ecp256 || g == DhGroup::Ecp384; }
+// The ESP transform ID of a cipher IKEv1 can offer (0: none; ChaCha20-Poly1305 has no IKEv1 transform).
+uint8_t esp_transform_id(Encryption e) {
+  switch (e) {
+    case Encryption::AesCbc: return kTransformEspAes;
+    case Encryption::TripleDesCbc: return kTransformEsp3Des;
+    case Encryption::AesGcm16: return kTransformEspAesGcm16;
+    case Encryption::AesGcm12: return kTransformEspAesGcm12;
+    case Encryption::AesGcm8: return kTransformEspAesGcm8;
+    case Encryption::ChaCha20Poly1305:
+    case Encryption::None: return 0;
+  }
+  return 0;
+}
+// (RFC 2409 6 and the IANA "IPSEC Attributes" group descriptions: every known group but Curve25519, which is not defined for IKEv1.)
+bool group_v1(DhGroup g) { return dh_group_known(g) && g != DhGroup::Curve25519; }
 
 bool parse_transform(ConstByteView body, bool phase1, Transform* t) {
   ByteReader in(body);
@@ -215,6 +229,12 @@ bool parse_transform(ConstByteView body, bool phase1, Transform* t) {
       t->key_bits = 192;
     } else if (t->id == kTransformEspAes) {
       t->encryption = Encryption::AesCbc;
+    } else if (t->id == kTransformEspAesGcm16) {
+      t->encryption = Encryption::AesGcm16;
+    } else if (t->id == kTransformEspAesGcm12) {
+      t->encryption = Encryption::AesGcm12;
+    } else if (t->id == kTransformEspAesGcm8) {
+      t->encryption = Encryption::AesGcm8;
     } else {
       t->unknown = true;
     }
@@ -290,10 +310,14 @@ bool parse_transform(ConstByteView body, bool phase1, Transform* t) {
       t->unknown = true;
     }
     t->unknown |= t->prf == Prf::None || t->group == DhGroup::None || t->auth_method == 0;
+  } else if (is_aead(t->encryption)) {
+    // (RFC 4106 8.1 / RFC 4303 3.2.3: AES-GCM is its own integrity, so its transform has no Authentication Algorithm attribute.)
+    t->unknown |= t->integrity != Integrity::None;
   } else {
     t->unknown |= t->integrity == Integrity::None;
   }
-  if (t->encryption == Encryption::AesCbc) t->unknown |= t->key_bits != 128 && t->key_bits != 192 && t->key_bits != 256;
+  // (RFC 3602 5.4 and RFC 4106 8.1: the Key Length attribute is required for AES and is 128, 192 or 256.)
+  if (t->encryption == Encryption::AesCbc || is_aes_gcm(t->encryption)) t->unknown |= t->key_bits != 128 && t->key_bits != 192 && t->key_bits != 256;
   return true;
 }
 
@@ -343,15 +367,37 @@ bool parse_sa(ConstByteView body, bool phase1, SaIn* out) {
   return out->count > 0 && in.at_end();
 }
 
-bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out) {
+bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out, const Transform* chosen,
+                     uint8_t proposal_number) {
   out->clear();
   if (!append32(out, kDoiIpsec) || !append32(out, kSituationIdentityOnly)) [[unlikely]] return false;
   const uint64_t proposal_at = out->size();
-  const uint8_t proposal_head[8] = {kPayloadNone, 0, 0, 0, 1, kProtocolIsakmp, 0, 0};
+  const uint8_t proposal_head[8] = {kPayloadNone, 0, 0, 0, proposal_number, kProtocolIsakmp, 0, 0};
   if (!out->append(ConstByteView(proposal_head))) [[unlikely]] return false;
   uint32_t number = 0;
   int64_t last = -1;
-  for (uint32_t pi = 0; pi < proposals.count; ++pi) {
+  if (chosen) {
+    const Transform& t = *chosen;
+    if ((t.encryption != Encryption::AesCbc && t.encryption != Encryption::TripleDesCbc) || !group_v1(t.group)) [[unlikely]] return false;
+    uint16_t hash = 0;
+    constexpr uint16_t kHashes[] = {kHashSha1, kHashSha256, kHashSha384, kHashSha512};
+    for (const uint16_t h : kHashes)
+      if (prf_from_hash(h) == t.prf) hash = h;
+    if (!hash) [[unlikely]] return false;
+    const uint8_t head[8] = {kPayloadNone, 0, 0, 0, t.number, kTransformKeyIke, 0, 0};
+    bool ok = out->append(ConstByteView(head)) && attribute(out, kAttrEncryption, t.encryption == Encryption::AesCbc ? kEncrAes : kEncr3Des);
+    if (t.encryption == Encryption::AesCbc) ok = ok && attribute(out, kAttrKeyLength, t.key_bits);
+    ok = ok && attribute(out, kAttrHash, hash) && attribute(out, kAttrAuthMethod, t.auth_method) && attribute(out, kAttrGroup, static_cast<uint16_t>(t.group));
+    if (t.life_seconds) ok = ok && attribute(out, kAttrLifeType, kLifeSeconds) && duration(out, kAttrLifeDuration, t.life_seconds);
+    if (t.life_kilobytes) ok = ok && attribute(out, kAttrLifeType, kLifeKilobytes) && duration(out, kAttrLifeDuration, t.life_kilobytes);
+    if (!ok || out->size() - proposal_at > 0xFFFF) [[unlikely]] return false;
+    uint8_t length[2];
+    put16(length, static_cast<uint32_t>(out->size() - proposal_at - 8));
+    (void)out->patch8(proposal_at + 8 + 2, length[0]);
+    (void)out->patch8(proposal_at + 8 + 3, length[1]);
+    number = 1;
+  }
+  for (uint32_t pi = 0; pi < proposals.count && !chosen; ++pi) {
     const Proposal& p = proposals.items[pi];
     for (uint32_t c = 0; c < p.cipher_count; ++c) {
       const Proposal::Cipher& cipher = p.ciphers[c];
@@ -399,12 +445,15 @@ bool build_phase2_sa(const ProposalList& proposals, uint32_t spi, uint16_t encap
   int64_t last = -1;
   auto add = [&](Encryption e, uint16_t key_bits, Integrity integ, uint8_t transform_number) {
     const uint64_t at = out->size();
-    const uint8_t head[8] = {kPayloadNone, 0, 0, 0, transform_number, e == Encryption::AesCbc ? kTransformEspAes : kTransformEsp3Des, 0, 0};
+    const uint8_t id = esp_transform_id(e);
+    if (id == 0) [[unlikely]] return false;
+    const uint8_t head[8] = {kPayloadNone, 0, 0, 0, transform_number, id, 0, 0};
     bool ok = out->append(ConstByteView(head));
     if (life_seconds) ok = ok && attribute(out, kAttrSaLifeType, kLifeSeconds) && duration(out, kAttrSaLifeDuration, life_seconds);
     if (group != DhGroup::None) ok = ok && attribute(out, kAttrGroupDescription, static_cast<uint16_t>(group));
-    ok = ok && attribute(out, kAttrEncapsulation, encapsulation) && attribute(out, kAttrAuthAlgorithm, auth_of(integ));
-    if (e == Encryption::AesCbc) ok = ok && attribute(out, kAttrEspKeyLength, key_bits);
+    ok = ok && attribute(out, kAttrEncapsulation, encapsulation);
+    if (!is_aead(e)) ok = ok && attribute(out, kAttrAuthAlgorithm, auth_of(integ));
+    if (e == Encryption::AesCbc || is_aes_gcm(e)) ok = ok && attribute(out, kAttrEspKeyLength, key_bits);
     if (!ok || out->size() - at > 0xFFFF) [[unlikely]] return false;
     uint8_t length[2];
     put16(length, static_cast<uint32_t>(out->size() - at));
@@ -422,7 +471,12 @@ bool build_phase2_sa(const ProposalList& proposals, uint32_t spi, uint16_t encap
       const Proposal& p = proposals.items[pi];
       for (uint32_t c = 0; c < p.cipher_count; ++c) {
         const Proposal::Cipher& cipher = p.ciphers[c];
-        if (cipher.encryption != Encryption::AesCbc && cipher.encryption != Encryption::TripleDesCbc) continue;
+        if (esp_transform_id(cipher.encryption) == 0) continue;
+        if (is_aead(cipher.encryption)) {
+          if (number >= 64) [[unlikely]] return false;
+          if (!add(cipher.encryption, cipher.key_bits, Integrity::None, static_cast<uint8_t>(number + 1))) [[unlikely]] return false;
+          continue;
+        }
         for (uint32_t i = 0; i < p.integrity_count; ++i) {
           if (!auth_of(p.integrities[i])) continue;
           if (number >= 64) [[unlikely]] return false;
@@ -457,6 +511,7 @@ bool phase2_acceptable(const ProposalList& offered, const Transform& t) {
     bool cipher = false, integrity = false;
     for (uint32_t c = 0; c < p.cipher_count; ++c) cipher |= p.ciphers[c].encryption == t.encryption && p.ciphers[c].key_bits == t.key_bits;
     for (uint32_t i = 0; i < p.integrity_count; ++i) integrity |= p.integrities[i] == t.integrity;
+    integrity |= is_aead(t.encryption) && t.integrity == Integrity::None;
     if (cipher && integrity) return true;
   }
   return false;

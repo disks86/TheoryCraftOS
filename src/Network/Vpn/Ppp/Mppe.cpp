@@ -100,9 +100,8 @@ uint32_t MppeDirection::encrypt(uint16_t protocol, ConstByteView payload, ByteVi
   return static_cast<uint32_t>(payload.size() + 4);
 }
 
-MppeDirection::Result MppeDirection::decrypt(ConstByteView body, uint16_t* protocol, ByteView out, uint32_t* length) {
-  *length = 0;
-  if (!started_ || body.size() < 3) [[unlikely]] return Result::Dropped;
+// The header's checks and the count: the key stepped to the frame's, or why the frame is not taken.
+MppeDirection::Result MppeDirection::accept(ConstByteView body) {
   const uint8_t flags = body[0];
   const bool flushed = (flags & kMppeFlushed) != 0;
   const uint16_t count = static_cast<uint16_t>(((body[0] & 0x0F) << 8) | body[1]);
@@ -127,11 +126,16 @@ MppeDirection::Result MppeDirection::decrypt(ConstByteView body, uint16_t* proto
   } else {
     if (!discard_) {
       count_ = static_cast<uint16_t>((count_ + 1) % kMppeCountSpace);
-      if (count != count_) {   // a frame was lost: the key stream is out of step until the sender flushes
+      // A frame was lost: the key stream is out of step until the sender flushes. If this frame is itself flushed (with MPPC, the one
+      // after a packet that did not compress is), it brings the key back at once; Linux would drop it and wait for the next flushed
+      // one, by which time the sender has changed its key once more than the receiver can count.
+      if (count != count_ && !flushed) {
         discard_ = true;
         return Result::Lost;
       }
-    } else {
+      if (count != count_) discard_ = true;
+    }
+    if (discard_) {
       if (!flushed) return Result::Lost;
       while ((count & ~0xFF) != (count_ & ~0xFF)) {   // a new key for every "flag" frame missed
         rekey(false);
@@ -142,6 +146,43 @@ MppeDirection::Result MppeDirection::decrypt(ConstByteView body, uint16_t* proto
     }
     if (flushed) rekey(false);
   }
+  return Result::Ok;
+}
+
+bool MppeDirection::begin_frame(bool flush, uint8_t (&header)[2]) {
+  count_ = static_cast<uint16_t>((count_ + 1) % kMppeCountSpace);
+  uint8_t flags = kMppeEncrypted;
+  const bool flushed = !stateful_ || (count_ & 0xFF) == 0xFF || flush_pending_ || flush;
+  if (flushed) {
+    rekey(false);
+    flags |= kMppeFlushed;
+    flush_pending_ = false;
+  }
+  header[0] = static_cast<uint8_t>(flags | (count_ >> 8));
+  header[1] = static_cast<uint8_t>(count_);
+  return flushed;
+}
+
+MppeDirection::Result MppeDirection::open(ConstByteView body, ByteView out, uint32_t* length) {
+  *length = 0;
+  if (!started_ || body.size() < 3) [[unlikely]] return Result::Dropped;
+  const Result r = accept(body);
+  if (r != Result::Ok) return r;
+  const ConstByteView data = body.dropped(2);
+  if (data.size() > out.size()) [[unlikely]] return Result::Dropped;
+  const ByteView plain = out.first(data.size());
+  plain.copy_from(data);
+  rc4_.apply(plain);
+  *length = static_cast<uint32_t>(data.size());
+  sanity_errors_ >>= 1;
+  return Result::Ok;
+}
+
+MppeDirection::Result MppeDirection::decrypt(ConstByteView body, uint16_t* protocol, ByteView out, uint32_t* length) {
+  *length = 0;
+  if (!started_ || body.size() < 3) [[unlikely]] return Result::Dropped;
+  const Result r = accept(body);
+  if (r != Result::Ok) return r;
   // The protocol field: two bytes, or one if the sender compressed it (PFC).
   const ConstByteView data = body.dropped(2);
   uint8_t first = data[0];

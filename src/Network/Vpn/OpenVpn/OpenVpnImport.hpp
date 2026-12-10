@@ -19,22 +19,26 @@
 // Reading an OpenVPN client configuration (.ovpn / .conf) into a VPN profile, as OpenVPN 2.6 reads it.
 //
 // What a client configuration says becomes the profile's settings (OpenVpnSettings.hpp and the common keys), and the secrets in it (the
-// private key, the PKCS #12 bundle and its password (askpass), the tls-auth / tls-crypt keys, the auth-user-pass and proxy passwords) go to
-// `secret` with their secrets:: names, for the caller to put in the vault.
+// private key, the PKCS #12 bundle and its password (askpass), the tls-auth / tls-crypt key or the static key of secret, the
+// auth-user-pass and proxy passwords) go to `secret` with their secrets:: names, for the caller to put in the vault.
 //
-// The files the directives name (ca, cert, key, extra-certs, tls-auth, tls-crypt, tls-crypt-v2, pkcs12, auth-user-pass, askpass,
+// The files the directives name (ca, cert, key, extra-certs, tls-auth, tls-crypt, tls-crypt-v2, secret, pkcs12, auth-user-pass, askpass,
 // http-proxy and socks-proxy auth files, http-proxy-user-pass, crl-verify) are read through `files`: relative to the folder of
 // `file_path` (the configuration's absolute path), or as the absolute path says. Their contents are kept as inline blocks (<ca>...</ca>)
 // would be. A file that is not there, or a configuration with no `files` or no folder that names one, cannot be imported: *why names it.
 //
 // <connection> blocks are the servers to try in order, each with the options it gives (OpenVPN's connection options, starting from the
-// ones the configuration set before the block); the first becomes the profile's server, the others openvpn_remotes lines with their own
-// options spelled out. Remote lines outside the blocks are then ignored, as OpenVPN does.
+// ones the configuration set before the block: proto, port, proxies, tls-auth / tls-crypt, server-poll-timeout, connect-retry,
+// explicit-exit-notify, tun-mtu, fragment, mssfix); the first becomes the profile's server, the others openvpn_remotes lines
+// with their own options spelled out. Remote lines outside the blocks are then ignored, as OpenVPN does.
+//
+// Taken as well: dev tap / dev-type tap and lladdr (layer 2), static key mode (secret [file|inline] [direction], <secret>, ifconfig,
+// ifconfig-ipv6, topology, route-gateway, replay-window, no-replay, cipher none), fragment, mssfix, and the compression options in their
+// order (compress, comp-lzo, comp-noadapt, allow-compression).
 //
 // Options this client has no use for are left out with a line in *notes saying so (and why) instead of failing, unless the configuration
-// cannot work without them. Refused with a reason: dev tap (layer 2: the tunnel carries IP packets only), static key mode (secret),
-// server configurations, fragment (OpenVPN's own fragmentation), crl-verify with a folder, keys in the Windows certificate store or
-// PKCS #11 tokens.
+// cannot work without them. Refused with a reason: server configurations, crl-verify with a folder, keys in the Windows certificate
+// store or PKCS #11 tokens.
 #pragma once
 #include "Network/Vpn/VpnControl.hpp"
 #include "Network/Vpn/VpnSettings.hpp"

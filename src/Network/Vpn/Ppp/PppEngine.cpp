@@ -20,6 +20,7 @@
 #include "Crypto/Crypto.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
+#include "Media/Mppc.hpp"
 #include "Network/Vpn/Ppp/Mppe.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/String.hpp"
@@ -315,19 +316,22 @@ struct PppEngine::Impl {
   bool chap_answered = false;
   // The last Response, sent again if neither Success nor Failure comes: those are not retransmitted, so a lost one would leave the
   // sign-in hanging; an authenticator answers a repeated Response with the same Success or Failure (RFC 1994 4.2).
-  uint8_t chap_last[4 + 1 + 49 + 255] = {};
+  uint8_t chap_last[mschapv2::kChangePasswordBytes + 1 + 49 + 255] = {};
   uint32_t chap_last_length = 0;
+  uint8_t chap_last_code = 2;       // Response (2), or Change-Password (7)
   uint64_t chap_resend = 0;
   uint8_t chap_id = 0;
   uint8_t chap_challenge[64] = {};
   uint32_t chap_challenge_length = 0;
   uint8_t authenticator_challenge[16] = {}, peer_challenge[16] = {}, nt_response[24] = {};
   uint32_t mschap_retries = 0;
-  uint8_t eap_inner = 0;            // the EAP method in use (kEapMsChapV2, kEapMd5) once a request for it was answered
+  bool password_changed = false;    // a Change-Password was sent: once the server accepts it, the vault's copy is replaced
+  bool rearm_auth = false;          // a question held the engine up: the sign-in's timers restart from the next poll
+  uint8_t eap_inner = 0;           // the EAP method in use (kEapMsChapV2, kEapMd5) once a request for it was answered
   bool eap_server_proved = false;   // EAP-MSCHAPv2: the server's "S=" was checked
   uint8_t eap_last_id = 0;
   bool eap_have_last = false;
-  uint8_t eap_last[320] = {};
+  uint8_t eap_last[4 + 5 + mschapv2::kChangePasswordBytes + 64] = {};
   uint32_t eap_last_length = 0;
   bool have_keys = false;
   uint8_t master_key[16] = {}, hlak[32] = {};
@@ -340,6 +344,12 @@ struct PppEngine::Impl {
   // MPPE.
   MppeDirection mppe_tx, mppe_rx;
   bool mppe_on = false;
+  // MPPC (RFC 2118), under MPPE's header: each direction on its own, as CCP agreed it.
+  media::mppc::Compressor mppc_tx;
+  media::mppc::Decompressor mppc_rx;
+  bool mppc_tx_on = false, mppc_rx_on = false;
+  uint8_t mppc_buffer[kFrameBytes] = {};   // the frame before compression (sending), or decrypted but still compressed (receiving)
+  uint64_t mppc_in = 0, mppc_out = 0;      // bytes before and after compression, sent
 
   // IPv6 router discovery.
   bool ra_received = false;
@@ -352,6 +362,9 @@ struct PppEngine::Impl {
   uint8_t frame[kFrameBytes] = {};
   uint8_t scratch[kFrameBytes] = {};
   uint8_t plain[kFrameBytes] = {};
+
+  // The frame `protocol` + `payload` made ready for 0x00FD into `plain`: compressed if MPPC is on, then encrypted. The length, or 0.
+  uint32_t seal_frame(uint16_t protocol, ConstByteView payload);
 
   // --- sending
   bool send_frame(uint16_t protocol, ConstByteView info) {
@@ -401,6 +414,7 @@ struct PppEngine::Impl {
     mppe_tx.wipe();
     mppe_rx.wipe();
     mppe_on = false;
+    mppc_tx_on = mppc_rx_on = false;
     if (error != TunnelError::None) {
       phase = Phase::Failed;
     } else if (closing || (peer_ended && up_ms != 0)) {
@@ -447,6 +461,9 @@ struct PppEngine::Impl {
   bool mschap_response(const uint8_t (&challenge)[16], uint8_t (&value)[49]);
   void mschap_keys();
   bool mschap_failure(StringView message, uint8_t id, bool in_eap);
+  bool ask_new_password(String* out);
+  bool change_password_fields(const mschapv2::Failure& failure, uint8_t (&fields)[mschapv2::kChangePasswordBytes]);
+  void send_chap(uint8_t code, uint8_t id, ConstByteView data);
   void eap_input(ConstByteView info);
   void eap_respond(uint8_t id, ConstByteView data);
 
@@ -1173,7 +1190,7 @@ void Ipv6cpFsm::layer_down() {
 
 void CcpFsm::reset_options() {
   want_mppe_ = true;
-  our_bits = (engine_.config.mppe_bits & kMppeKeyBits) | kMppeStateless;
+  our_bits = (engine_.config.mppe_bits & kMppeKeyBits) | kMppeStateless | (engine_.config.mppc ? kMppc : 0);
   peer_bits = 0;
 }
 
@@ -1203,7 +1220,7 @@ bool CcpFsm::nak_options(ConstByteView options) {
       close();
       return true;
     }
-    our_bits = key | (stateless ? kMppeStateless : 0);
+    our_bits = key | (stateless ? kMppeStateless : 0) | (engine_.config.mppc ? (v & kMppc) : 0);   // (MPPC only if both want it)
   }
   return !walk.malformed();
 }
@@ -1238,7 +1255,8 @@ uint8_t CcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
     const uint32_t keys = v & kMppeKeyBits;
     const bool one_key = keys != 0 && (keys & (keys - 1)) == 0;
     const bool stateless = (v & kMppeStateless) != 0;
-    const bool good = one_key && (keys & allowed) && !(v & (kMppc | kMppeObsolete)) && (stateless || engine_.config.mppe_stateful) &&
+    const bool mppc_ok = !(v & kMppc) || engine_.config.mppc;
+    const bool good = one_key && (keys & allowed) && mppc_ok && !(v & kMppeObsolete) && (stateless || engine_.config.mppe_stateful) &&
                       (v & ~(kMppeKeyBits | kMppeStateless | kMppc | kMppeObsolete)) == 0;
     if (good) {
       accepted = v;
@@ -1248,7 +1266,7 @@ uint8_t CcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
     const bool want_stateless = stateless || !engine_.config.mppe_stateful;
     nak.u8(kOptMppe);
     nak.u8(6);
-    nak.be32(key | (want_stateless ? kMppeStateless : 0));
+    nak.be32(key | (want_stateless ? kMppeStateless : 0) | (engine_.config.mppc ? (v & kMppc) : 0));
   }
   if (walk.malformed()) [[unlikely]] return 0;
   if (reject_naks && nak.position()) rej.bytes(ConstByteView(naks, nak.position()));
@@ -1291,9 +1309,15 @@ void CcpFsm::layer_up() {
     return;
   }
   engine_.mppe_on = true;
+  engine_.mppc_tx_on = (peer_bits & kMppc) != 0;
+  engine_.mppc_rx_on = (our_bits & kMppc) != 0;
+  engine_.mppc_tx.restart();
+  engine_.mppc_rx.restart();
   reset_pending = false;
   LogLine line("PPP: MPPE-");
   line.s(key_name(send_key)).s(send_stateless ? " stateless" : " stateful");
+  if (engine_.mppc_tx_on || engine_.mppc_rx_on)
+    line.s(engine_.mppc_tx_on && engine_.mppc_rx_on ? ", MPPC compression" : engine_.mppc_tx_on ? ", MPPC compression (sending)" : ", MPPC compression (receiving)");
   engine_.log(line);
   // A router solicitation sent before encryption was agreed could not go out when MPPE is required: send it now, and wait from now.
   if (engine_.config.mppe == MppePolicy::Require && engine_.ipv6cp.opened() && !engine_.ra_received) {
@@ -1306,6 +1330,7 @@ void CcpFsm::layer_up() {
 
 void CcpFsm::layer_down() {
   engine_.mppe_on = false;
+  engine_.mppc_tx_on = engine_.mppc_rx_on = false;
   engine_.mppe_tx.wipe();
   engine_.mppe_rx.wipe();
 }
@@ -1320,7 +1345,7 @@ void CcpFsm::layer_finished() {
 bool CcpFsm::extended(uint8_t code, uint8_t id, ConstByteView data) {
   if (code == kResetReq) {
     if (state() == Opened) {
-      engine_.mppe_tx.reset_requested();
+      engine_.mppe_tx.reset_requested();   // (the next frame is flushed: a new key and, with MPPC, an empty history)
       send(kResetAck, id, data);
     }
     return true;
@@ -1404,6 +1429,11 @@ void PppEngine::Impl::auth_succeeded(Auth method) {
                      : method == Auth::Eap ? (eap_inner == kEapMsChapV2 ? "EAP-MSCHAPv2" : "EAP-MD5") : "no sign-in";
   (void)description.assign(StringView(name));
   if (method != Auth::None) log(LogLine("PPP: signed in with ").s(name));
+  if (password_changed) {
+    password_changed = false;
+    const bool saved = secrets.update_secret(network::vpn::secrets::kPassword, password.view());
+    log(LogLine(saved ? "PPP: the server took the new password; the saved password was replaced" : "PPP: the server took the new password"));
+  }
   start_network();
 }
 
@@ -1469,6 +1499,7 @@ void PppEngine::Impl::check_running() {
     if (mppe_on) {
       LogLine line(description.view());
       line.s(", MPPE-").s(key_name(ccp.peer_bits & kMppeKeyBits)).s((ccp.peer_bits & kMppeStateless) ? " stateless" : " stateful");
+      if (mppc_tx_on || mppc_rx_on) line.s(", MPPC");
       (void)description.assign(line.view());
     }
     log(LogLine("PPP: up, MTU ").u(addresses.mtu));
@@ -1565,7 +1596,28 @@ void PppEngine::Impl::dispatch(uint16_t protocol, ConstByteView info, bool was_e
       }
       uint16_t inner = 0;
       uint32_t length = 0;
-      const MppeDirection::Result r = mppe_rx.decrypt(info, &inner, ByteView(plain), &length);
+      MppeDirection::Result r;
+      if (mppc_rx_on) {
+        uint32_t sealed = 0;
+        r = mppe_rx.open(info, ByteView(mppc_buffer), &sealed);
+        if (r == MppeDirection::Result::Ok) {
+          if (!mppc_rx.decompress(info[0], ConstByteView(mppc_buffer, sealed), ByteView(plain), &length) || length == 0) {
+            r = MppeDirection::Result::Lost;   // the history is out of step: as for a lost frame, the sender must flush
+          } else {
+            // The protocol field, compressed with the rest: one byte (PFC) or two.
+            const uint32_t taken = (plain[0] & 0x01) ? 1 : 2;
+            if (length < taken) [[unlikely]] {
+              ++dropped;
+              return;
+            }
+            inner = taken == 1 ? plain[0] : static_cast<uint16_t>((plain[0] << 8) | plain[1]);
+            length -= taken;
+            ByteView(plain).first(length).copy_from(ConstByteView(plain).subview(taken, length));
+          }
+        }
+      } else {
+        r = mppe_rx.decrypt(info, &inner, ByteView(plain), &length);
+      }
       if (r == MppeDirection::Result::Ok) {
         if (inner < 0x0021 || inner > 0x00FA) {   // RFC 3078 1: only network-layer data travels encrypted
           ++dropped;
@@ -1643,6 +1695,27 @@ void PppEngine::Impl::deliver_ip(uint16_t protocol, ConstByteView packet) {
   sink.deliver(packet);
 }
 
+uint32_t PppEngine::Impl::seal_frame(uint16_t protocol, ConstByteView payload) {
+  if (!mppc_tx_on) return mppe_tx.encrypt(protocol, payload, ByteView(plain));
+  // RFC 3078 3 / RFC 2118: the protocol field and data compressed, then encrypted, under one header. A frame MPPE flushes (a new key)
+  // empties the history too, and a history the compressor emptied (data that did not compress, a Reset-Request) flushes the key.
+  if (payload.size() + 2 > sizeof mppc_buffer || payload.size() + 4 > sizeof plain) [[unlikely]] return 0;
+  mppc_buffer[0] = static_cast<uint8_t>(protocol >> 8);
+  mppc_buffer[1] = static_cast<uint8_t>(protocol);
+  ByteView(mppc_buffer).subview(2, payload.size()).copy_from(payload);
+  const ConstByteView frame_in(mppc_buffer, payload.size() + 2);
+  uint8_t header[2];
+  const bool flushed = mppe_tx.begin_frame(mppc_tx.flush_pending(), header);
+  media::mppc::Compressor::Packet packet;
+  if (!mppc_tx.compress(frame_in, ByteView(plain).subview(2, frame_in.size()), flushed, &packet)) [[unlikely]] return 0;
+  plain[0] = static_cast<uint8_t>(header[0] | (packet.flags & (media::mppc::kAtFront | media::mppc::kCompressed)));
+  plain[1] = header[1];
+  mppe_tx.seal(ByteView(plain).subview(2, packet.length));
+  mppc_in += frame_in.size();
+  mppc_out += packet.length;
+  return packet.length + 2;
+}
+
 bool PppEngine::Impl::send_ip(ConstByteView packet) {
   if (packet.empty() || packet.size() > addresses.mtu) [[unlikely]] return false;
   const uint8_t version = packet[0] >> 4;
@@ -1652,7 +1725,7 @@ bool PppEngine::Impl::send_ip(ConstByteView packet) {
   else return false;
   bool ok;
   if (mppe_on) {
-    const uint32_t n = mppe_tx.encrypt(protocol, packet, ByteView(plain));
+    const uint32_t n = seal_frame(protocol, packet);
     ok = n != 0 && send_frame(kProtocolCompressed, ConstByteView(plain, n));
   } else if (config.mppe == MppePolicy::Require) {
     ok = false;
@@ -1744,78 +1817,126 @@ void PppEngine::Impl::mschap_keys() {
 
 namespace {
 
-// The value of "X=" in an MS-CHAPv2 failure or success message ("E=691 R=0 C=... V=3 M=text"); M runs to the end.
-StringView ms_field(StringView message, char key) {
-  for (uint64_t i = 0; i + 1 < message.size(); ++i) {
-    if (message[i] != key || message[i + 1] != '=' || (i > 0 && message[i - 1] != ' ')) continue;
-    const StringView rest = message.substr(i + 2);
-    if (key == 'M') return rest;
-    const uint64_t space = rest.find(' ');
-    return space == StringView::npos ? rest : rest.first(space);
-  }
-  return StringView();
-}
-
-bool parse_hex16(StringView text, uint8_t (&out)[16]) {
-  if (text.size() != 32) return false;
-  for (uint32_t i = 0; i < 16; ++i) {
-    uint32_t v = 0;
-    for (uint32_t k = 0; k < 2; ++k) {
-      const char c = text[2 * i + k];
-      const uint32_t d = static_cast<uint32_t>(c - '0') < 10 ? static_cast<uint32_t>(c - '0')
-                         : static_cast<uint32_t>((c | 0x20) - 'a') < 6 ? static_cast<uint32_t>((c | 0x20) - 'a' + 10) : 99;
-      if (d > 15) return false;
-      v = v * 16 + d;
-    }
-    out[i] = static_cast<uint8_t>(v);
-  }
-  return true;
-}
-
 const char* mschap_error_text(uint64_t code) {
   switch (code) {
-    case 646: return "the account may not sign in at this time of day (MS-CHAPv2 error 646)";
-    case 647: return "the account is disabled (MS-CHAPv2 error 647)";
-    case 648: return "the password has expired: change it on the server, then connect again (MS-CHAPv2 error 648)";
-    case 649: return "the account has no permission to connect remotely (MS-CHAPv2 error 649)";
-    case 709: return "the password could not be changed (MS-CHAPv2 error 709)";
+    case mschapv2::kErrorRestrictedLogonHours: return "the account may not sign in at this time of day (MS-CHAPv2 error 646)";
+    case mschapv2::kErrorAccountDisabled: return "the account is disabled (MS-CHAPv2 error 647)";
+    case mschapv2::kErrorPasswordExpired: return "the password has expired and the server does not let it be changed here (MS-CHAPv2 error 648)";
+    case mschapv2::kErrorNoDialinPermission: return "the account has no permission to connect remotely (MS-CHAPv2 error 649)";
+    case mschapv2::kErrorChangingPassword: return "the server did not take the new password (MS-CHAPv2 error 709)";
     default: return "the server refused the user name or password (MS-CHAPv2 error 691)";
   }
 }
 
+void wipe_string(String& s) {
+  for (uint64_t i = 0; i < s.size(); ++i) s.set(i, 0);
+}
+
 }  // namespace
 
-// An MS-CHAPv2 failure message. True if a retry was sent (E=691 with R=1, and the user gave a new password).
+// Sends a CHAP packet of ours (a Response or a Change-Password) and keeps it to send again until Success or Failure comes.
+void PppEngine::Impl::send_chap(uint8_t code, uint8_t id, ConstByteView data) {
+  chap_id = id;
+  chap_answered = true;
+  chap_last_code = code;
+  chap_last_length = static_cast<uint32_t>(data.size() < sizeof chap_last ? data.size() : sizeof chap_last);
+  ByteView(chap_last).first(chap_last_length).copy_from(data.first(chap_last_length));
+  (void)send_control(kProtocolChap, code, id, ConstByteView(chap_last, chap_last_length));
+  chap_resend = now + config.restart_ms;
+}
+
+// The server says the password has expired: the user types a new one twice (asked again if the two differ, up to three times).
+bool PppEngine::Impl::ask_new_password(String* out) {
+  for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+    String first(allocator), second(allocator);
+    LogLine prompt("The password for ");
+    prompt.s(user.view()).s(attempt ? " has expired, and the two passwords typed differed. New password:" : " has expired. New password:");
+    const bool given = secrets.ask("New VPN password", prompt.view(), true, &first) && !first.empty() &&
+                       secrets.ask("Confirm the new VPN password", "Type the new password again:", true, &second);
+    rearm_auth = true;
+    const bool same = given && first.view().equals(second.view());
+    if (same && !out->assign(first.view())) [[unlikely]] {
+      wipe_string(first);
+      wipe_string(second);
+      return false;
+    }
+    wipe_string(first);
+    wipe_string(second);
+    if (same) return true;
+    if (!given) return false;
+    log(LogLine("PPP: the two new passwords differ; asking again"));
+  }
+  return false;
+}
+
+// The fields of a Change-Password for the failure's challenge, with a new password the user gives: on success `password` is the new
+// one, and peer_challenge, nt_response and authenticator_challenge are those the server's Success will prove it with. False (the link
+// failing) if the user gives none or it cannot be used.
+bool PppEngine::Impl::change_password_fields(const mschapv2::Failure& failure, uint8_t (&fields)[mschapv2::kChangePasswordBytes]) {
+  String fresh(allocator);
+  if (!ask_new_password(&fresh)) {
+    wipe_string(fresh);
+    fail_now(TunnelError::Cancelled, "the password has expired, and no new password was given (MS-CHAPv2 error 648)");
+    return false;
+  }
+  ByteView(authenticator_challenge).copy_from(ConstByteView(failure.challenge));
+  if (!mschapv2::change_password(password.view(), fresh.view(), user.view(), authenticator_challenge, random, peer_challenge, nt_response, fields)) {
+    wipe_string(fresh);
+    fail_now(TunnelError::Configuration, "the new password cannot be used with MS-CHAPv2 (it must be valid text of at most 256 characters)");
+    return false;
+  }
+  wipe_string(password);
+  const bool kept = password.assign(fresh.view());
+  wipe_string(fresh);
+  if (!kept) [[unlikely]] {
+    fail_now(TunnelError::Internal, "out of memory");
+    return false;
+  }
+  password_changed = true;
+  log(LogLine("PPP: the password has expired; sending the new one (MS-CHAPv2 Change-Password)"));
+  return true;
+}
+
+// An MS-CHAPv2 failure message (CHAP Failure, or EAP-MSCHAPv2's Failure Request when `in_eap`). True if this end answered with a retry
+// (E=691 with R=1, the user giving the password again) or a Change-Password (E=648 with R=1, the user giving a new password; CHAP only:
+// EAP-MSCHAPv2's Change-Password is sent by eap_input); false if the sign-in failed.
 bool PppEngine::Impl::mschap_failure(StringView message, uint8_t id, bool in_eap) {
-  uint64_t code = 691;
-  (void)ms_field(message, 'E').parse_uint(&code);
-  const StringView text = ms_field(message, 'M');
-  LogLine why(mschap_error_text(code));
-  if (!text.empty()) why.s(": ").s(text);
-  const bool retry = ms_field(message, 'R').equals("1");
-  uint8_t challenge[16];
-  if (!in_eap && code == 691 && retry && mschap_retries < 2 && parse_hex16(ms_field(message, 'C'), challenge)) {
+  const mschapv2::Failure f = mschapv2::parse_failure(message);
+  LogLine why(mschap_error_text(f.error));
+  if (!f.text.empty()) why.s(": ").s(f.text);
+  if (!in_eap && f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && !password_changed) {
+    // RFC 2759 7: Change-Password, its identifier the failure's plus one.
+    uint8_t fields[mschapv2::kChangePasswordBytes];
+    if (!change_password_fields(f, fields)) return false;
+    send_chap(7, static_cast<uint8_t>(id + 1), ConstByteView(fields));
+    wipe(ByteView(fields));
+    auth_deadline = now + config.auth_timeout_ms;
+    return true;
+  }
+  if (!in_eap && f.error == mschapv2::kErrorAuthenticationFailure && f.retry && f.have_challenge && mschap_retries < 2) {
     String answer(allocator);
     LogLine prompt("The server refused the password for ");
     prompt.s(user.view()).s(". Password:");
-    if (secrets.ask("VPN password", prompt.view(), true, &answer) && !answer.empty()) {
+    const bool given = secrets.ask("VPN password", prompt.view(), true, &answer) && !answer.empty();
+    rearm_auth = true;
+    if (given) {
       ++mschap_retries;
-      for (uint64_t i = 0; i < password.size(); ++i) password.set(i, 0);
+      wipe_string(password);
       (void)password.assign(answer.view());
-      for (uint64_t i = 0; i < answer.size(); ++i) answer.set(i, 0);
+      wipe_string(answer);
       uint8_t value[49];
-      if (!mschap_response(challenge, value)) return true;
+      if (!mschap_response(f.challenge, value)) return true;
       uint8_t data[1 + 49 + 256];
       ByteWriter w{ByteView(data)};
       w.u8(49);
       w.bytes(ConstByteView(value));
       w.bytes(user.view().bytes().at_most(255));
-      chap_id = static_cast<uint8_t>(id + 1);   // RFC 2759 6: the retry's identifier is the failure's plus one
-      (void)send_control(kProtocolChap, 2, chap_id, w.written());
+      send_chap(2, static_cast<uint8_t>(id + 1), w.written());   // RFC 2759 6: the retry's identifier is the failure's plus one
       auth_deadline = now + config.auth_timeout_ms;
       log(LogLine("PPP: trying again with a new password"));
       return true;
     }
+    wipe_string(answer);
   }
   auth_failed(TunnelError::Authentication, why.view());
   return false;
@@ -1863,14 +1984,9 @@ void PppEngine::Impl::chap_input(ConstByteView info) {
       wipe(ByteView(digest));
     }
     w.bytes(user.view().bytes().at_most(255));
-    chap_id = id;
     chap_challenge_length = static_cast<uint32_t>(challenge.size());
     ByteView(chap_challenge).first(challenge.size()).copy_from(challenge);
-    chap_answered = true;
-    (void)send_control(kProtocolChap, 2, id, w.written());
-    chap_last_length = static_cast<uint32_t>(w.written().size());
-    ByteView(chap_last).first(chap_last_length).copy_from(w.written());
-    chap_resend = now + config.restart_ms;
+    send_chap(2, id, w.written());
     return;
   }
   if (!chap_answered || id != chap_id) return;
@@ -1884,7 +2000,7 @@ void PppEngine::Impl::chap_input(ConstByteView info) {
         auth_failed(TunnelError::ServerIdentity, "the server did not prove that it knows the password (MS-CHAPv2 authenticator response)");
         return;
       }
-      const StringView text = ms_field(message, 'M');
+      const StringView text = mschapv2::message_field(message, 'M');
       if (!text.empty()) log(LogLine("PPP: the server says: ").s(text));
       if (auth_done) return;   // a periodic re-challenge (RFC 1994 4): nothing changes
       mschap_keys();
@@ -1954,7 +2070,7 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
   }
   const uint8_t type = body[0];
   const ConstByteView data = body.dropped(1);
-  uint8_t out[1 + 4 + 1 + 49 + 256];
+  uint8_t out[1 + 1 + 1 + 2 + mschapv2::kChangePasswordBytes + 64];
   ByteWriter w{ByteView(out)};
   switch (type) {
     case kEapIdentity:
@@ -2041,7 +2157,7 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
       return;
     }
     eap_server_proved = true;
-    const StringView text = ms_field(message, 'M');
+    const StringView text = mschapv2::message_field(message, 'M');
     if (!text.empty()) log(LogLine("PPP: the server says: ").s(text));
     w.u8(kEapMsChapV2);
     w.u8(kMsSuccess);
@@ -2049,12 +2165,29 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
     return;
   }
   if (op == kMsFailure) {
-    (void)ms.u8();
+    const uint8_t ms_id = ms.u8();
     (void)ms.be16();
+    const StringView message(ms.rest());
+    const mschapv2::Failure f = mschapv2::parse_failure(message);
+    if (ms.ok() && f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && !password_changed) {
+      // draft-kamath-pppext-eap-mschapv2 2: Change-Password (op code 7) answers the Failure Request, MS-CHAPv2-ID one more than its.
+      uint8_t fields[mschapv2::kChangePasswordBytes];
+      if (!change_password_fields(f, fields)) return;
+      w.u8(kEapMsChapV2);
+      w.u8(7);
+      w.u8(static_cast<uint8_t>(ms_id + 1));
+      w.be16(static_cast<uint16_t>(4 + mschapv2::kChangePasswordBytes));   // (from the op code on)
+      w.bytes(ConstByteView(fields));
+      wipe(ByteView(fields));
+      eap_respond(id, w.written());
+      wipe(ByteView(out));
+      auth_deadline = now + config.auth_timeout_ms;
+      return;
+    }
     w.u8(kEapMsChapV2);
     w.u8(kMsFailure);
     eap_respond(id, w.written());
-    (void)mschap_failure(StringView(ms.rest()), id, true);
+    (void)mschap_failure(message, id, true);
   }
 }
 
@@ -2086,7 +2219,7 @@ void PppEngine::Impl::send_router_solicitation() {
   ++rs_sent;
   rs_next = rs_sent < 3 ? now + 4000 : 0;   // RFC 4861 10: up to 3 solicitations, 4 seconds apart
   if (mppe_on) {
-    const uint32_t n = mppe_tx.encrypt(kProtocolIpv6, ConstByteView(packet), ByteView(plain));
+    const uint32_t n = seal_frame(kProtocolIpv6, ConstByteView(packet));
     if (n) (void)send_frame(kProtocolCompressed, ConstByteView(plain, n));
   } else if (config.mppe != MppePolicy::Require) {
     (void)send_frame(kProtocolIpv6, ConstByteView(packet));
@@ -2201,13 +2334,19 @@ void PppEngine::poll(uint64_t now_ms) {
   d.ccp.timer(now_ms);
   if (d.phase == Phase::Closed || d.phase == Phase::Failed) return;
   if (d.phase == Phase::Authenticate) {
+    if (d.rearm_auth) {
+      // The user took a while to answer a question: the timers count from now, not from before it was asked.
+      d.rearm_auth = false;
+      if (d.auth_deadline) d.auth_deadline = now_ms + d.config.auth_timeout_ms;
+      if (d.chap_resend) d.chap_resend = now_ms + d.config.restart_ms;
+    }
     if (d.auth == Impl::Auth::Pap && d.pap_next && now_ms >= d.pap_next) {
       if (d.pap_tries >= d.config.max_configure) d.fail_now(TunnelError::Timeout, "the server did not answer the sign-in (PAP)");
       else d.pap_send();
     }
     if ((d.auth == Impl::Auth::ChapMd5 || d.auth == Impl::Auth::MsChapV2) && d.chap_resend && now_ms >= d.chap_resend) {
       d.chap_resend = now_ms + d.config.restart_ms;
-      (void)d.send_control(kProtocolChap, 2, d.chap_id, ConstByteView(d.chap_last, d.chap_last_length));
+      (void)d.send_control(kProtocolChap, d.chap_last_code, d.chap_id, ConstByteView(d.chap_last, d.chap_last_length));
     }
     if (d.phase == Phase::Authenticate && d.auth_deadline && now_ms >= d.auth_deadline)
       d.fail_now(TunnelError::Timeout, "the sign-in did not finish in time");
@@ -2224,7 +2363,7 @@ void PppEngine::poll(uint64_t now_ms) {
     d.echo_next = now_ms + d.config.echo_interval_ms;
   }
   if (d.ccp.reset_pending && now_ms >= d.ccp.reset_next && d.ccp.opened()) {
-    if (d.mppe_rx.discarding()) {
+    if (d.mppe_rx.discarding() || (d.mppc_rx_on && d.mppc_rx.needs_flush())) {
       d.ccp.reset_next = now_ms + d.config.restart_ms;
       (void)d.send_control(kProtocolCcp, kResetReq, d.ccp.reset_id, ConstByteView());
     } else {

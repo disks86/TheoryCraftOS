@@ -68,6 +68,11 @@ bool VirtioGpu::lock_for_command() {
   return true;
 }
 
+uint64_t VirtioGpu::quiet_us() const {
+  const uint64_t now = uptime_us(), last = __atomic_load_n(&last_command_us_, __ATOMIC_RELAXED);
+  return now > last ? now - last : 0;
+}
+
 void VirtioGpu::reap_locked(bool* sync_done) {
   uint16_t index;
   uint32_t length;
@@ -89,6 +94,7 @@ void VirtioGpu::reap_locked(bool* sync_done) {
 uint32_t VirtioGpu::execute(ConstByteView request, ByteView response, bool fence, uint32_t context) {
   if (!ready_ || request.size() < sizeof(ControlHeader) || request.size() > request_.size()) return 0;
   if (!lock_for_command()) return 0;
+  __atomic_store_n(&last_command_us_, uptime_us(), __ATOMIC_RELAXED);
   struct Release {
     kernel::Mutex& mutex;
     bool locked;
@@ -153,6 +159,7 @@ uint64_t VirtioGpu::submit_async(uint32_t context, ConstByteView commands, uint3
   if (ring != kNoRing && (ring > 63 || !has_context_init())) return 0;
   if (control_.size() < 2 + 2 * kAsyncSlots) return 0;   // (a queue too small for the slots: everything is synchronous)
   if (!lock_for_command()) return 0;
+  __atomic_store_n(&last_command_us_, uptime_us(), __ATOMIC_RELAXED);
   struct Release {
     kernel::Mutex& mutex;
     ~Release() { mutex.unlock(); }
@@ -203,6 +210,7 @@ bool VirtioGpu::submit_virgl_unanswered(ConstByteView commands) {
   if (!ready_ || alone_ || (commands.size() & 3) || commands.size() > max_submit_bytes()) return false;
   if (control_.size() < 2 + 2 * kAsyncSlots) [[unlikely]] return false;
   if (!lock_for_command()) return false;
+  __atomic_store_n(&last_command_us_, uptime_us(), __ATOMIC_RELAXED);
   struct Release {
     kernel::Mutex& mutex;
     ~Release() { mutex.unlock(); }
