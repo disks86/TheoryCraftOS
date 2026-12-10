@@ -512,6 +512,87 @@ const int16_t (*filter_kernel(int interp_filter))[8] {
 
 // One motion-compensated block of one plane (libvpx's dec_build_inter_predictors). (x, y) is the offset inside the current block in pixels of
 // the plane, (w, h) the size to predict, (bw, bh) the size of the whole block of the plane.
+namespace {
+
+// Motion compensation of a block that is not scaled (nearly every block of nearly every video): the filter of each direction is the same for the whole
+// block, so each pass is a loop with a fixed kernel over rows of a fixed width W (4 to 64, the widths blocks have). With the counts known the compiler
+// makes vector code of them. A direction whose motion vector has no fraction has the kernel {0, 0, 0, 128, 0, 0, 0, 0}, which gives the sample back: that
+// pass is left out. The arithmetic is the general path's, sample for sample (VideoCodecTest's pictures are bit for bit the same).
+//
+// `src` is the block's source patch: its first sample is 3 rows above and 3 columns left of the block's own (W + 7 columns, h + 7 rows are readable).
+// Samples are at most 12 bits, so they multiply as int16_t (one widening multiply per tap).
+// The sums of a row are kept in an array of their own and each tap is one pass over the row: loops of W steps with nothing that could overlap, which is
+// what the compiler turns into vector code at -O2 (with the taps as the inner loop, or with stores into the picture between the loads, it does not). The
+// source and the destination never overlap (another picture, or the decoder's own scratch), hence __restrict.
+template <int W>
+inline void filter_row(const uint16_t* __restrict src, int tap_step, const int16_t* __restrict k, int maxv, uint16_t* __restrict out) {
+  int sum[W];
+  for (int c = 0; c < W; ++c) sum[c] = 64;
+  for (int t = 0; t < 8; ++t) {
+    const uint16_t* __restrict from = src + t * tap_step;
+    const int tap = k[t];
+    for (int c = 0; c < W; ++c) sum[c] += static_cast<int16_t>(from[c]) * tap;
+  }
+  for (int c = 0; c < W; ++c) {
+    int v = sum[c] >> 7;
+    v = v < 0 ? 0 : v;
+    out[c] = static_cast<uint16_t>(v > maxv ? maxv : v);
+  }
+}
+// (`second`: the prediction from the second reference is averaged with what the first one left in the picture)
+template <int W>
+inline void store_row(const uint16_t* __restrict row, uint16_t* __restrict dst, bool second) {
+  if (second) {
+    for (int c = 0; c < W; ++c) dst[c] = static_cast<uint16_t>((dst[c] + row[c] + 1) >> 1);
+  } else {
+    for (int c = 0; c < W; ++c) dst[c] = row[c];
+  }
+}
+template <int W>
+inline void filter_rows_across(const uint16_t* __restrict src, int src_stride, uint16_t* __restrict dst, int dst_stride, int rows, const int16_t* k, int maxv) {
+  for (int r = 0; r < rows; ++r) {
+    filter_row<W>(src, 1, k, maxv, dst);
+    src += src_stride;
+    dst += dst_stride;
+  }
+}
+template <int W>
+inline void filter_rows_down(const uint16_t* __restrict src, int src_stride, uint16_t* __restrict dst, int dst_stride, int rows, const int16_t* k, int maxv,
+                             bool second) {
+  for (int r = 0; r < rows; ++r) {
+    uint16_t row[W];
+    filter_row<W>(src, src_stride, k, maxv, row);
+    store_row<W>(row, dst, second);
+    src += src_stride;
+    dst += dst_stride;
+  }
+}
+template <int W>
+inline void put_rows(const uint16_t* __restrict src, int src_stride, uint16_t* __restrict dst, int dst_stride, int rows, bool second) {
+  for (int r = 0; r < rows; ++r) {
+    store_row<W>(src, dst, second);
+    src += src_stride;
+    dst += dst_stride;
+  }
+}
+// `mid`: room for h + 7 rows of 64 samples (the rows the first pass makes for the second).
+template <int W>
+void predict_unscaled(const uint16_t* src, int src_stride, uint16_t* dst, int dst_stride, int h, const int16_t* kx, const int16_t* ky, int maxv, bool second,
+                      uint16_t* mid) {
+  const int first_row = ky ? 0 : 3, rows = ky ? h + 7 : h;      // (without a pass down only the block's own rows are needed)
+  const uint16_t* from = src + first_row * src_stride + 3;
+  int from_stride = src_stride;
+  if (kx) {
+    filter_rows_across<W>(src + first_row * src_stride, src_stride, mid, 64, rows, kx, maxv);
+    from = mid;
+    from_stride = 64;
+  }
+  if (ky) filter_rows_down<W>(from, from_stride, dst, dst_stride, h, ky, maxv, second);
+  else put_rows<W>(from, from_stride, dst, dst_stride, h, second);
+}
+
+}  // namespace
+
 void Core::predict_inter_block(int plane, int bw, int bh, int x, int y, int w, int h, const Mv& mv, const RefBuffer& ref_buf, int ref) {
   Frame& cur = frames_[new_fb_idx_];
   const Frame& rf = frames_[ref_buf.idx];
@@ -556,13 +637,44 @@ void Core::predict_inter_block(int plane, int bw, int bh, int x, int y, int w, i
     return;
   }
   ArrayView<const uint16_t> rpix(rf.plane[plane].data(), rf.plane[plane].size());
+  const int16_t(*kernel)[8] = filter_kernel(cur_->interp_filter);
+  const int maxv = (1 << bit_depth_) - 1;
+  const uint64_t dst_span = static_cast<uint64_t>(h - 1) * static_cast<uint64_t>(cur_stride) + static_cast<uint64_t>(w);
+  uint16_t* dst = cur.plane[plane].subview(dst_origin, dst_span).data();
+  // The patch lies inside the reference picture (all but the blocks at its edges): it is read where it is. Else it is put together with the picture's
+  // edge repeated.
+  const bool inside = (x0 >= 3) & (y0 >= 3) & (x0 - 3 + src_w <= frame_width) & (y0 - 3 + src_h <= frame_height);
+  const bool fixed_width = (w == 4) | (w == 8) | (w == 16) | (w == 32) | (w == 64);
+  if (!is_scaled && fixed_width && h <= 64) {
+    const uint16_t* src = patch_;
+    int src_stride = kPatchSize;
+    if (inside) {
+      src_stride = ref_stride;
+      src = rpix.subview(static_cast<uint64_t>(y0 - 3) * static_cast<uint64_t>(ref_stride) + static_cast<uint64_t>(x0 - 3),
+                         static_cast<uint64_t>(src_h - 1) * static_cast<uint64_t>(ref_stride) + static_cast<uint64_t>(src_w)).data();
+    } else {
+      for (int r = 0; r < src_h; ++r) {
+        const int sy = clampi(y0 - 3 + r, 0, frame_height - 1);
+        const uint64_t row = static_cast<uint64_t>(sy) * static_cast<uint64_t>(ref_stride);
+        for (int c = 0; c < src_w; ++c) patch_[static_cast<uint64_t>(r) * kPatchSize + static_cast<uint64_t>(c)] = rpix[row + static_cast<uint64_t>(clampi(x0 - 3 + c, 0, frame_width - 1))];
+      }
+    }
+    const int16_t* kx = subpel_x ? kernel[subpel_x] : nullptr;
+    const int16_t* ky = subpel_y ? kernel[subpel_y] : nullptr;
+    switch (w) {
+      case 4: predict_unscaled<4>(src, src_stride, dst, cur_stride, h, kx, ky, maxv, ref != 0, temp_); break;
+      case 8: predict_unscaled<8>(src, src_stride, dst, cur_stride, h, kx, ky, maxv, ref != 0, temp_); break;
+      case 16: predict_unscaled<16>(src, src_stride, dst, cur_stride, h, kx, ky, maxv, ref != 0, temp_); break;
+      case 32: predict_unscaled<32>(src, src_stride, dst, cur_stride, h, kx, ky, maxv, ref != 0, temp_); break;
+      default: predict_unscaled<64>(src, src_stride, dst, cur_stride, h, kx, ky, maxv, ref != 0, temp_); break;
+    }
+    return;
+  }
   for (int r = 0; r < src_h; ++r) {
     const int sy = clampi(y0 - 3 + r, 0, frame_height - 1);
     const uint64_t row = static_cast<uint64_t>(sy) * static_cast<uint64_t>(ref_stride);
     for (int c = 0; c < src_w; ++c) patch_[static_cast<uint64_t>(r) * kPatchSize + static_cast<uint64_t>(c)] = rpix[row + static_cast<uint64_t>(clampi(x0 - 3 + c, 0, frame_width - 1))];
   }
-  const int16_t(*kernel)[8] = filter_kernel(cur_->interp_filter);
-  const int maxv = (1 << bit_depth_) - 1;
   // Horizontal pass into temp_ (src_h rows), then vertical pass into the picture.
   for (int r = 0; r < src_h; ++r) {
     int x_q4 = subpel_x;
@@ -575,8 +687,6 @@ void Core::predict_inter_block(int plane, int bw, int bh, int x, int y, int w, i
       x_q4 += xs;
     }
   }
-  const uint64_t dst_span = static_cast<uint64_t>(h - 1) * static_cast<uint64_t>(cur_stride) + static_cast<uint64_t>(w);
-  uint16_t* dst = cur.plane[plane].subview(dst_origin, dst_span).data();
   for (int c = 0; c < w; ++c) {
     int y_q4 = subpel_y;
     for (int r = 0; r < h; ++r) {
