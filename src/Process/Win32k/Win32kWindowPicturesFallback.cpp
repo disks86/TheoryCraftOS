@@ -37,7 +37,7 @@ TCOS_WEAK Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int
   (void)lent, (void)renderer, (void)x, (void)y;
   return Drawn::Refused;
 }
-TCOS_WEAK void refused_locked(uint32_t top, const Lent& lent) { (void)top, (void)lent; }
+TCOS_WEAK void read_refused(uint32_t top, const Lent& lent) { (void)top, (void)lent; }
 TCOS_WEAK void materialize_locked(uint32_t top) { (void)top; }
 TCOS_WEAK uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
   (void)tops;
