@@ -46,6 +46,14 @@ class IUdpSocket {
     if (from_address) *from_address = IpAddress(from);
     return true;
   }
+  // receive_from_ip() that also says which of this host's addresses the datagram was sent to (*to_address; a broadcast or multicast
+  // address for one sent to a group). Sockets that cannot tell leave it unspecified.
+  virtual bool receive_from_to(ByteView buffer, IpAddress* from_address, uint16_t* from_port, IpAddress* to_address, uint32_t* length) {
+    if (to_address) *to_address = IpAddress();
+    return receive_from_ip(buffer, from_address, from_port, length);
+  }
+  // The address of this host the socket is bound to (INetworkStack::udp_open_at); unspecified: any of them.
+  virtual IpAddress local_ip() const { return IpAddress(); }
   // Datagrams waiting to be received.
   virtual uint32_t pending() const = 0;
 

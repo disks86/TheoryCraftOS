@@ -241,6 +241,13 @@ struct VpnBed {
       }
     stack.configure(c);
     stack.configure6(t.ipv6, t.ipv6_prefix, TunnelInterface::kPeerLinkLocal, kIpv6Any);
+    // (the tunnel's other addresses beside the primary ones, as VpnManager puts them on the adapter)
+    stack.clear_secondary_addresses();
+    for (uint32_t i = 0; i < t.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i) {
+      const bool added = stack.add_address(t.extra_addresses[i]);
+      assert(added);
+      (void)added;
+    }
   }
 
   // The echo service on inner_b port 7 (started by echo()).

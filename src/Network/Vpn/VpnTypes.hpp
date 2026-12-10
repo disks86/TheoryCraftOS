@@ -85,6 +85,23 @@ struct TunnelAddresses {
   uint16_t mss_mtu = 0;
   uint16_t mss_limit() const { return mss_mtu && mss_mtu < mtu ? mss_mtu : mtu; }
 
+  // --- Several addresses per IP version (WireGuard's Address lines, IKEv2's repeated INTERNAL_IP4_ADDRESS / INTERNAL_IP6_ADDRESS, a
+  // GlobalProtect getconfig with more than one ip-address). `ipv4` and `ipv6` (with their prefixes) stay the primary ones, so a protocol
+  // that gives one of each needs nothing of this; the others are kept here with their prefix lengths and go on the tunnel's interface as
+  // secondary addresses (NetworkStack::add_address), at most kMaxExtraPerVersion of each version.
+  static constexpr uint32_t kMaxExtraPerVersion = 8, kMaxExtraAddresses = 2 * kMaxExtraPerVersion;
+  InterfaceAddress extra_addresses[kMaxExtraAddresses];
+  uint32_t extra_address_count = 0;
+  // Adds an address of this end: the primary one of its version when that is still unspecified, else another one. True if it is there
+  // afterwards (also when it was already); false for an unspecified, multicast or loopback address, a prefix longer than the version
+  // allows, or no room left for its version.
+  [[nodiscard]] bool add_address(const IpAddress& address, uint8_t prefix_length);
+  // `address` is one of this end's (primary or not).
+  bool has_address(const IpAddress& address) const;
+  // Every address of this end, the primary IPv4 one first, then the other IPv4 ones, the primary IPv6 one and the other IPv6 ones.
+  uint32_t address_count() const;
+  InterfaceAddress address_at(uint32_t index) const;
+
   bool add_dns(const IpAddress& server);
   bool add_route(const IpPrefix& prefix);
   bool add_excluded(const IpPrefix& prefix);

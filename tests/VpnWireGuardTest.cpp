@@ -749,6 +749,65 @@ static void test_tunnel_server_initiates() {
   CHECK(w.bed.echo(1000));
 }
 
+// Several Address lines: every one is the tunnel's (the first of each version the primary one), and traffic to and from each goes through.
+static void test_tunnel_several_addresses() {
+  WgBed w(91);
+  (void)w.profile.settings.set(wireguard_keys::kAddress, "10.99.0.2/24\nfd99::2/64\n10.99.0.3/24\nfd99::3/64\n10.98.0.7/32");
+  CHECK(w.connect());
+  const TunnelAddresses& t = w.client->addresses();
+  CHECK(t.ipv4 == Ipv4Address::make(10, 99, 0, 2) && t.ipv4_prefix == 24 && t.ipv6 == WgBed::parse6("fd99::2") && t.ipv6_prefix == 64);
+  CHECK(t.address_count() == 5 && t.extra_address_count == 3);
+  CHECK(t.has_address(IpAddress(Ipv4Address::make(10, 99, 0, 3))) && t.has_address(IpAddress(WgBed::parse6("fd99::3"))) &&
+        t.has_address(IpAddress(Ipv4Address::make(10, 98, 0, 7))));
+  CHECK(t.address_at(1) == (InterfaceAddress{IpAddress(Ipv4Address::make(10, 99, 0, 3)), 24}));
+  CHECK(t.address_at(2) == (InterfaceAddress{IpAddress(Ipv4Address::make(10, 98, 0, 7)), 32}));
+  CHECK(t.address_at(4) == (InterfaceAddress{IpAddress(WgBed::parse6("fd99::3")), 64}));
+  CHECK(w.bed.echo(5000));   // (the primary addresses still work)
+  CHECK(w.bed.echo(5000, true));
+  // From the far network to each secondary address: TCP, answered from the address it reached.
+  for (const IpAddress target : {IpAddress(Ipv4Address::make(10, 99, 0, 3)), IpAddress(WgBed::parse6("fd99::3")), IpAddress(Ipv4Address::make(10, 98, 0, 7))}) {
+    SharedPointer<ITcpSocket> listener = w.bed.inner_a.tcp_open();
+    CHECK(listener->bind_address(target) && listener->listen(6000));
+    SharedPointer<ITcpSocket> far = w.bed.inner_b.tcp_open();
+    CHECK(far->connect_ip(target, 6000));
+    SharedPointer<ITcpSocket> accepted;
+    w.bed.run_until([&] {
+      if (!accepted) accepted = listener->accept();
+      return accepted && far->is_connected();
+    }, 5000);
+    CHECK(accepted && accepted->local_ip() == target && far->remote_ip() == target);
+    if (!accepted) continue;
+    const uint8_t hello[5] = {'h', 'e', 'l', 'l', 'o'};
+    CHECK(accepted->send(ConstByteView(hello)) == 5);
+    uint8_t got[8] = {};
+    uint32_t n = 0;
+    w.bed.run_until([&] { n += far->receive(ByteView(got + n, sizeof got - n)); return n >= 5; }, 5000);
+    CHECK(n == 5 && got[0] == 'h' && got[4] == 'o');
+    accepted->close();
+    far->close();
+    listener->close();
+  }
+  // A UDP socket bound to a secondary address sends from it through the tunnel.
+  SharedPointer<IUdpSocket> bound = w.bed.inner_a.udp_open_at(IpAddress(Ipv4Address::make(10, 99, 0, 3)), 5555, IpFamilies::Both);
+  SharedPointer<IUdpSocket> sink = w.bed.inner_b.udp_open(5556);
+  CHECK(bound && sink);
+  const uint8_t data[3] = {7, 8, 9};
+  CHECK(bound->send_to(Ipv4Address::make(10, 99, 0, 1), 5556, ConstByteView(data)));
+  IpAddress from;
+  uint16_t port = 0;
+  uint32_t length = 0;
+  uint8_t buffer[16];
+  CHECK(w.bed.run_until([&] { return sink->receive_from_ip(ByteView(buffer), &from, &port, &length); }, 2000));
+  CHECK(from == IpAddress(Ipv4Address::make(10, 99, 0, 3)) && port == 5555 && length == 3);
+  CHECK(w.peer.rejected == 0);
+  // More addresses of one version than an adapter holds: the profile is refused, nothing is left out silently.
+  WgBed many(92);
+  std::string lines = "10.99.0.2/24";
+  for (int i = 0; i < 9; ++i) lines += "\n10.99.1." + std::to_string(10 + i) + "/24";
+  (void)many.profile.settings.set(wireguard_keys::kAddress, StringView(lines.c_str()));
+  CHECK(!many.connect());
+}
+
 static void test_tunnel_keepalives() {
   // Persistent keepalive every 5 s.
   {
@@ -893,6 +952,7 @@ int main() {
   RUN(test_tunnel_dead_server_and_replays());
   RUN(test_tunnel_rekey_under_traffic());
   RUN(test_tunnel_server_initiates());
+  RUN(test_tunnel_several_addresses());
   RUN(test_tunnel_keepalives());
   RUN(test_tunnel_allowed_ips_and_timestamps());
   RUN(test_tunnel_fuzz());

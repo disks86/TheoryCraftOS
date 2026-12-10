@@ -36,7 +36,7 @@ namespace process::linuxabi {
 namespace {
 
 constexpr int64_t kEintr = 4, kEbadf = 9, kEagain = 11, kEnomem = 12, kEfault = 14, kEinval = 22, kEnfile = 23, kEmfile = 24, kEpipe = 32, kEnotsock = 88,
-                  kEdestaddrreq = 89, kEmsgsize = 90, kEprotonosupport = 93, kEsocktnosupport = 94, kEopnotsupp = 95, kEafnosupport = 97, kEaddrinuse = 98,
+                  kEdestaddrreq = 89, kEmsgsize = 90, kEprotonosupport = 93, kEsocktnosupport = 94, kEopnotsupp = 95, kEafnosupport = 97, kEaddrinuse = 98, kEaddrnotavail = 99,
                   kEnetunreach = 101, kEconnreset = 104, kEnobufs = 105, kEisconn = 106, kEnotconn = 107, kEtimedout = 110, kEconnrefused = 111, kEalready = 114,
                   kEinprogress = 115, kEnoprotoopt = 92;
 uint64_t error(int64_t e) { return uint64_t(-e); }
@@ -56,6 +56,7 @@ int64_t errno_of(uint32_t status) {
     case 0xC000000Du: return kEinval;
     case 0xC0000236u: return kEconnrefused;
     case 0xC000020Au: return kEaddrinuse;
+    case 0xC0000207u: return kEaddrnotavail;   // STATUS_INVALID_ADDRESS_COMPONENT: no interface has the address bind() named
     case 0xC0000050u: return kEconnreset;
     case 0xC000000Eu: return kEnetunreach;      // no interface can reach it
     case 0xC0000140u: return kEnotconn;
@@ -385,7 +386,7 @@ uint64_t inet_bind(Process& p, uint64_t fd, uint64_t address, uint64_t length) {
   const uint32_t status = s.sockets->bind(s.id, local, port);
   if (status != 0) [[unlikely]] return error(errno_of(status));
   SocketManager::Options* options = s.sockets->options(s.id);
-  options->has_bound_address = true;      // (every interface's own address is used whatever was named; the name is what the program reads back)
+  options->has_bound_address = true;      // (what getsockname shows until the socket is connected: the address named, or the "any" address)
   options->bound_address = local;
   return 0;
 }

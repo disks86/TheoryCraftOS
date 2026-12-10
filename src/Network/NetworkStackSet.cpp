@@ -386,6 +386,9 @@ INetworkStack* NetworkStackSet::route(const IpAddress& destination, IpFamilies f
     if (block) return vpn_carries ? vpn : nullptr;
     return physical_route(*this, destination, families, &NetworkStackSet::is_tunnel);
   }
+  // The tunnel's own network (the subnet of one of its addresses, the server's other addresses among them) is the tunnel's, whatever else
+  // the rules say (but for the excluded ranges): as Linux routes a tun device's connected subnets through it.
+  if (!excluded && vpn_carries && stack_has_subnet(*vpn, destination)) return vpn;
   const bool local = !excluded && on_local_network(destination);
   if (excluded || (local && (allow_lan || !all))) {
     // Not the tunnel's: the physical network, unless the kill switch forbids it (the excluded ranges, the VPN server among them, never are; the LAN is with allow_lan).

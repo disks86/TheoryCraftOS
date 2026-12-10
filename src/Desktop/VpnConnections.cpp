@@ -361,11 +361,11 @@ void VpnConnections::refresh_status(const vpn::VpnStatus& status) {
   const bool up = status.state == VpnState::Connected;
   text.clear();
   if (up) {
+    // Every address the server gave this end: the IPv4 ones, then the IPv6 ones (the primary one of each first).
     const vpn::TunnelAddresses& a = status.addresses;
-    if (!a.ipv4.is_unspecified()) address_text(network::IpAddress(a.ipv4), &text);
-    if (!a.ipv6.is_unspecified()) {
-      if (!text.empty()) static_cast<void>(text.append(", "));
-      address_text(network::IpAddress(a.ipv6), &text);
+    for (uint32_t i = 0, n = a.address_count(); i < n; ++i) {
+      if (i) static_cast<void>(text.append(", "));
+      address_text(a.address_at(i).address, &text);
     }
     static_cast<void>(text.append(status.full_tunnel ? "  (all traffic)" : "  (some networks)"));
   }

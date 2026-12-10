@@ -33,6 +33,9 @@ class UdpManager {
   // Opens a socket on `port` (0 = pick an unused one). Null if the port is in use
   // or memory ran out.
   SharedPointer<UdpSocket> open(uint16_t port, IpFamilies families = IpFamilies::Both);
+  // open() for a socket bound to this host's address `local` (unspecified: any; the caller checked it is one of the host's): it takes only
+  // datagrams sent to that address (of its version) and sends from it. Sockets bound to different addresses may share a port.
+  SharedPointer<UdpSocket> open_at(const IpAddress& local, uint16_t port, IpFamilies families);
 
   // A UDP datagram arrived in an IP packet: `segment` is the UDP header and data.
   // True if a socket took it.
@@ -43,7 +46,7 @@ class UdpManager {
   void reap();
 
  private:
-  bool port_in_use(uint16_t port, IpFamilies families) const;
+  bool port_in_use(uint16_t port, IpFamilies families, const IpAddress& local) const;
 
   IIpLayer& ip_;
   allocators::IAllocator& allocator_;

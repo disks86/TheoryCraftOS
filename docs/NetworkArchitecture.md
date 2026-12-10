@@ -29,7 +29,7 @@ The protocol details (IPv4/IPv6, TCP, UDP, DNS, offloads) are in the headers; th
      (its send buffer, its receive buffer, its peer address, its backlog), **and a UDP socket's queue lock**. These are only ever taken for
      a short change or copy, never while calling into a socket. Lookups take no lock at all (below).
   6. **The IP lock** (`ip_lock_`, fair, recursive). It covers everything of the IP layer:
-     - addresses (IPv4 and IPv6, with their autoconfiguration)
+     - addresses (IPv4 and IPv6, with their autoconfiguration, and the secondary addresses of `add_address`)
      - the ARP and neighbor caches, and the packets waiting for them or for the loopback
      - the transmit queue and the interface's transmit path
      - the ping and the multicast groups
@@ -39,6 +39,18 @@ The protocol details (IPv4/IPv6, TCP, UDP, DNS, offloads) are in the headers; th
   peer, whether they listen; `TcpManager::claim_connection`, `claim_listener`, `release`), so a lookup never reads a socket's own fields.
   It is then handled by its socket (below). ARP, ICMP and neighbor discovery take the IP lock; the loopback is delivered by the control
   poll. Timers run over a snapshot of the table.
+- **Several addresses on one interface** (`INetworkStack::add_address`, as Linux's `ip address add`): besides its primary IPv4 and
+  IPv6 addresses an interface holds up to 8 more of each version (`kMaxSecondaryAddresses`), each with its prefix length. ARP, neighbor
+  discovery (with the solicited-node group of each) and ICMP echo answer for each, from the address asked about, and packets to any of
+  them (and to a secondary subnet's broadcast address; a /31 or /32 has none) are received. The source of a packet is chosen as Linux
+  does: IPv4 takes the address whose subnet holds the next hop (the destination on the link, else the gateway), else the primary one;
+  IPv6 follows RFC 6724 (rules 1, 2, 6 with the default policy table, and 8), the primary one winning a tie. A TCP connection keeps the
+  address it was reached on (or bound to, `ITcpSocket::bind_address`) as its local address and sends from it; a UDP socket opened on
+  an address (`udp_open_at`) takes only datagrams to it and sends from it; an unbound UDP socket answers a peer from the address that
+  peer's last datagram came to (`IUdpSocket::receive_from_to` says which). The socket tables keep the local address beside the port and
+  compare it in the lookup, so a socket on one address and another on a second address share a port, and neither overlaps one on "any
+  address". The secondary addresses are plain arrays under the IP lock, checked with a branch-free scan, so the receive path costs one
+  short loop more only on interfaces that have some.
 - **The socket tables are hash tables read with RCU** (`RcuSocketTable.hpp`, after the CLAUDE.md rule for read-mostly lookup tables):
   connections hashed by both ports and the peer's address, listeners and UDP ports by port. A lookup walks one bucket in an RCU read-side
   section and copies out the socket's `SharedPointer`, with no lock and no write to shared memory, so receive queues do not contend on

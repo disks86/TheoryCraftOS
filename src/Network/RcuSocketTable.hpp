@@ -28,10 +28,17 @@
 namespace network {
 
 // A socket's address in a lookup table: its ports, its peer (for a connection) and the IP versions it takes (for a listener or a UDP port).
+// `local`: the address of this host it is bound to (a listener or UDP port bound to one address, a connection reached on one); unspecified:
+// any of them. Not hashed: a lookup finds the port's or the connection's bucket and compares it there.
 struct SocketKey {
   uint16_t local_port = 0, remote_port = 0;
   IpAddress remote;
+  IpAddress local;
   IpFamilies families = IpFamilies::Both;
+  // A packet to `destination` may be for this key's socket (by its local address alone).
+  bool takes_local(const IpAddress& destination) const { return local.is_unspecified() || local == destination; }
+  // Two keys on the same port clash in their local addresses (either takes any, or both the same one).
+  bool local_overlaps(const SocketKey& o) const { return local.is_unspecified() || o.local.is_unspecified() || local == o.local; }
 };
 
 inline uint32_t hash_port(uint16_t port) { return port * 2654435761u; }

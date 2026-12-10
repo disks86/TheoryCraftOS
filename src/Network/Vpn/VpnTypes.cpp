@@ -177,6 +177,58 @@ bool TunnelAddresses::add_excluded(const IpPrefix& prefix) {
   return true;
 }
 
+bool TunnelAddresses::add_address(const IpAddress& address, uint8_t prefix_length) {
+  if (address.is_unspecified() || address.is_multicast() || address.is_loopback() || prefix_length > (address.v6 ? 128 : 32)) [[unlikely]] return false;
+  if (address.v6 ? ipv6.is_unspecified() : ipv4.is_unspecified()) {
+    if (address.v6) {
+      ipv6 = address.ipv6;
+      ipv6_prefix = prefix_length;
+    } else {
+      ipv4 = address.ipv4;
+      ipv4_prefix = prefix_length;
+    }
+    return true;
+  }
+  if (has_address(address)) return true;
+  uint32_t same_version = 0;
+  for (uint32_t i = 0; i < extra_address_count && i < kMaxExtraAddresses; ++i) same_version += extra_addresses[i].address.v6 == address.v6;
+  if (same_version >= kMaxExtraPerVersion || extra_address_count >= kMaxExtraAddresses) [[unlikely]] return false;
+  extra_addresses[extra_address_count++] = InterfaceAddress{address, prefix_length};
+  return true;
+}
+
+bool TunnelAddresses::has_address(const IpAddress& address) const {
+  if (address.is_unspecified()) return false;
+  if (address.v6 ? address.ipv6 == ipv6 : address.ipv4 == ipv4) return true;
+  for (uint32_t i = 0; i < extra_address_count && i < kMaxExtraAddresses; ++i)
+    if (extra_addresses[i].address == address) return true;
+  return false;
+}
+
+uint32_t TunnelAddresses::address_count() const {
+  const uint32_t extras = extra_address_count < kMaxExtraAddresses ? extra_address_count : kMaxExtraAddresses;
+  return uint32_t{!ipv4.is_unspecified()} + uint32_t{!ipv6.is_unspecified()} + extras;
+}
+
+InterfaceAddress TunnelAddresses::address_at(uint32_t index) const {
+  const uint32_t extras = extra_address_count < kMaxExtraAddresses ? extra_address_count : kMaxExtraAddresses;
+  // (in the order the comment gives: IPv4 primary, IPv4 others, IPv6 primary, IPv6 others)
+  for (int version = 0; version < 2; ++version) {
+    const bool v6 = version == 1;
+    const bool has_primary = v6 ? !ipv6.is_unspecified() : !ipv4.is_unspecified();
+    if (has_primary) {
+      if (index == 0) return v6 ? InterfaceAddress{IpAddress(ipv6), ipv6_prefix} : InterfaceAddress{IpAddress(ipv4), ipv4_prefix};
+      --index;
+    }
+    for (uint32_t i = 0; i < extras; ++i) {
+      if (extra_addresses[i].address.v6 != v6) continue;
+      if (index == 0) return extra_addresses[i];
+      --index;
+    }
+  }
+  return InterfaceAddress{};
+}
+
 bool TunnelAddresses::set_domain(StringView text) {
   text = text.trimmed();
   if (text.size() >= kMaxDomainBytes) return false;

@@ -138,7 +138,14 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   Result before any inner method is answered with a failure Result, [MS-PEAP] 3.2.5.4.7), and SoH; PEAPv1 and inner methods other than
   EAP-MSCHAPv2 are Nak-ed. The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
   method's data, the server-certificate check (`IServerCheck`) and the inner method (`IInnerMethod`) from its user.
-- **WireGuard:** only the first address of each family is used.
+- **Several tunnel addresses:** every address the server assigns (or a WireGuard configuration lists) is the tunnel's: the first of each
+  IP version is the tunnel adapter's primary address, up to 8 more of each version go beside it (`TunnelAddresses::add_address`,
+  applied by `VpnManager` with `INetworkStack::add_address`, shown in VPN Connections and in the log). The adapter answers ARP and neighbor
+  solicitations for each and takes packets to each; destinations on any of their subnets go through the tunnel. WireGuard takes every
+  `Address` line (a profile with more than 9 of one version is refused, not cut short), IKEv2 every INTERNAL_IP4_ADDRESS and
+  INTERNAL_IP6_ADDRESS (the one INTERNAL_IP4_NETMASK applies to each IPv4 one), GlobalProtect every `ip-address`/`ip-address-v6` of the
+  getconfig answer. OpenVPN (`ifconfig`, `ifconfig-ipv6`), AnyConnect (`X-CSTP-Address`, `X-CSTP-Address-IP6`), Fortinet and the PPP
+  protocols assign one address of each version by their protocols' design.
 
 ## Options (every protocol)
 

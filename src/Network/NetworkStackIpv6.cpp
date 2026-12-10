@@ -61,6 +61,51 @@ bool for_each_option(ConstByteView options, F fn) {
   return true;
 }
 
+// RFC 6724 3.1: an address's scope (a multicast one says it; link-local and the loopback are link scope; anything else is global).
+uint8_t scope_of(const Ipv6Address& a) {
+  if (a.is_multicast()) return a.bytes[1] & 0x0F;
+  return a.is_link_local() || a.is_loopback() ? 2 : 14;
+}
+
+// RFC 6724 2.1: an address's label in the default policy table (the longest matching prefix decides).
+uint8_t label_of(const Ipv6Address& a) {
+  if (a.is_loopback()) return 0;                                                            // ::1/128
+  if (a.in_prefix(Ipv6Address::make(0, 0, 0, 0, 0, 0xFFFF, 0, 0), 96)) return 4;          // ::ffff:0:0/96
+  if (a.in_prefix(kIpv6Any, 96)) return 3;                                                // ::/96
+  if (a.in_prefix(Ipv6Address::make(0x2001, 0, 0, 0, 0, 0, 0, 0), 32)) return 5;         // 2001::/32 (Teredo)
+  if (a.in_prefix(Ipv6Address::make(0x2002, 0, 0, 0, 0, 0, 0, 0), 16)) return 2;         // 2002::/16 (6to4)
+  if (a.in_prefix(Ipv6Address::make(0x3FFE, 0, 0, 0, 0, 0, 0, 0), 16)) return 12;        // 3ffe::/16 (6bone)
+  if (a.in_prefix(Ipv6Address::make(0xFEC0, 0, 0, 0, 0, 0, 0, 0), 10)) return 11;        // fec0::/10 (site-local)
+  if (a.in_prefix(Ipv6Address::make(0xFC00, 0, 0, 0, 0, 0, 0, 0), 7)) return 13;         // fc00::/7 (unique local)
+  return 1;                                                                                // ::/0
+}
+
+// RFC 6724 2.2: the leading bits `a` and `b` share, counted no further than `limit` (the candidate's prefix length, rule 8).
+uint32_t common_prefix_length(const Ipv6Address& a, const Ipv6Address& b, uint32_t limit) {
+  uint32_t bits = 0;
+  for (uint32_t i = 0; i < 16; ++i) {
+    const uint32_t different = uint32_t{a.bytes[i]} ^ b.bytes[i];
+    if (different) {
+      bits += static_cast<uint32_t>(__builtin_clz(different)) - 24;   // (a byte in a 32-bit word: 24 leading zeros come with it; never 0 here)
+      break;
+    }
+    bits += 8;
+  }
+  return bits < limit ? bits : limit;
+}
+
+// RFC 6724 5: is candidate `a` (prefix length `a_length`) a better source for `destination` than `b`? Rules 1 (the destination itself), 2
+// (scope), 6 (label) and 8 (the longest common prefix); rules 3, 4, 5, 5.5 and 7 cannot tell this interface's addresses apart (none is
+// deprecated, a home or care-of address, on another interface or temporary). False on a tie: the earlier candidate stays.
+bool better_source(const Ipv6Address& a, uint8_t a_length, const Ipv6Address& b, uint8_t b_length, const Ipv6Address& destination) {
+  if (a == destination || b == destination) return a == destination && b != destination;
+  const uint8_t sa = scope_of(a), sb = scope_of(b), sd = scope_of(destination);
+  if (sa != sb) return sa < sb ? sa >= sd : sb < sd;
+  const uint8_t la = label_of(a), lb = label_of(b), ld = label_of(destination);
+  if ((la == ld) != (lb == ld)) return la == ld;
+  return common_prefix_length(a, destination, a_length) > common_prefix_length(b, destination, b_length);
+}
+
 bool link_address_option(ConstByteView body, hardware::MacAddress* mac) {
   if (body.size() < 6) [[unlikely]] return false;
   ByteReader in(body);
@@ -78,7 +123,16 @@ Ipv6Configuration NetworkStack::configuration6() const {
 
 bool NetworkStack::is_my_ipv6(const Ipv6Address& address) const {
   if (address.is_loopback()) return true;
-  return (config6_.link_local_ready && address == config6_.link_local) || (config6_.global_ready && address == config6_.global);
+  bool mine = (config6_.link_local_ready && address == config6_.link_local) || (config6_.global_ready && address == config6_.global);
+  for (uint32_t i = 0; i < secondary6_count_; ++i) mine |= secondary6_[i] == address;   // (no early exit: a few compares, no branch)
+  return mine;
+}
+
+bool NetworkStack::on_link6(const Ipv6Address& destination) const {
+  bool on = prefix_on_link_ && config6_.prefix_length != 0 && destination.in_prefix(config6_.prefix, config6_.prefix_length);
+  for (uint32_t i = 0; i < secondary6_count_ && !on; ++i)
+    on = secondary6_length_[i] != 0 && secondary6_length_[i] < 128 && destination.in_prefix(secondary6_[i], secondary6_length_[i]);
+  return on;
 }
 
 // Unicast to an address of ours that may be used, the all-nodes group, and the solicited-node groups of our addresses (tentative ones too:
@@ -89,17 +143,31 @@ bool NetworkStack::accepts_destination6(const Ipv6Address& destination) const {
   const auto group_of = [&](AddressState state, const Ipv6Address& tentative, bool ready, const Ipv6Address& address) {
     return (state == AddressState::Tentative && destination == tentative.solicited_node()) || (ready && destination == address.solicited_node());
   };
-  return group_of(link_local_state_6_, tentative_link_local_, config6_.link_local_ready, config6_.link_local) ||
-         group_of(global_state_, tentative_global_, config6_.global_ready, config6_.global);
+  bool member = group_of(link_local_state_6_, tentative_link_local_, config6_.link_local_ready, config6_.link_local) ||
+                group_of(global_state_, tentative_global_, config6_.global_ready, config6_.global);
+  for (uint32_t i = 0; i < secondary6_count_; ++i) member |= destination == secondary6_[i].solicited_node();
+  return member;
 }
 
 Ipv6Address NetworkStack::source_for6(const Ipv6Address& destination) const {
   if (destination.is_loopback()) return kIpv6Loopback;
-  if (is_my_ipv6(destination)) return destination;
-  const bool link_scope = destination.is_link_local() || (destination.is_multicast() && (destination.bytes[1] & 0x0F) <= 2);
-  if (link_scope) return config6_.link_local_ready ? config6_.link_local : kIpv6Any;
-  if (config6_.global_ready) return config6_.global;
-  return kIpv6Any;
+  if (is_my_ipv6(destination)) return destination;   // (rule 1)
+  // The candidates, the primary ones first (they win ties): link-local, global, the secondary addresses. One of a smaller scope than the
+  // destination's cannot reach it (a link-local source to a global destination), so it is no candidate: no source at all is the answer then.
+  const uint8_t scope = scope_of(destination);
+  Ipv6Address best = kIpv6Any;
+  uint8_t best_length = 0;
+  const auto consider = [&](const Ipv6Address& candidate, uint8_t length) {
+    if (scope_of(candidate) < scope) return;
+    if (best.is_unspecified() || better_source(candidate, length, best, best_length, destination)) {
+      best = candidate;
+      best_length = length;
+    }
+  };
+  if (config6_.link_local_ready) consider(config6_.link_local, 64);
+  if (config6_.global_ready) consider(config6_.global, config6_.prefix_length);
+  for (uint32_t i = 0; i < secondary6_count_; ++i) consider(secondary6_[i], secondary6_length_[i]);
+  return best;
 }
 
 void NetworkStack::start_ipv6() {
@@ -125,10 +193,7 @@ void NetworkStack::stop_ipv6() {
   pending6_.clear();
 }
 
-void NetworkStack::configure6(const Ipv6Address& address, uint8_t prefix_length, const Ipv6Address& router, const Ipv6Address& dns) {
-  kernel::ScopedRecursiveMutex ip(ip_lock_);
-  stop_ipv6();
-  if (address.is_unspecified() || prefix_length > 128) return;
+void NetworkStack::start_manual_ipv6() {
   ipv6_started_ = true;
   nic_.accept_all_multicast(true);
   uint8_t mac[6];
@@ -137,6 +202,17 @@ void NetworkStack::configure6(const Ipv6Address& address, uint8_t prefix_length,
   config6_.link_local = tentative_link_local_;
   config6_.link_local_ready = true;
   link_local_state_6_ = AddressState::Preferred;
+  router_solicitations_ = kRouterSolicitations;   // (nobody to ask)
+}
+
+void NetworkStack::configure6(const Ipv6Address& address, uint8_t prefix_length, const Ipv6Address& router, const Ipv6Address& dns) {
+  kernel::ScopedRecursiveMutex ip(ip_lock_);
+  stop_ipv6();
+  if (address.is_unspecified() || prefix_length > 128) {
+    if (secondary6_count_ != 0 && manual_ipv6_) start_manual_ipv6();   // (the secondary addresses stay usable)
+    return;
+  }
+  start_manual_ipv6();
   tentative_global_ = address;
   config6_.global = address;
   config6_.global_ready = true;
@@ -414,7 +490,7 @@ const NetworkStack::NeighborEntry* NetworkStack::neighbor(const Ipv6Address& add
 
 // On the link (a link-local address, or the advertised prefix with the on-link flag): straight there; anything else: the default router.
 bool NetworkStack::next_hop6_for(const Ipv6Address& destination, Ipv6Address* next_hop) const {
-  if (destination.is_link_local() || (prefix_on_link_ && config6_.prefix_length == 64 && destination.in_prefix(config6_.prefix, 64))) {
+  if (destination.is_link_local() || on_link6(destination)) {
     *next_hop = destination;
     return true;
   }
@@ -603,17 +679,19 @@ void NetworkStack::send_router_solicitation() {
 
 // MLDv2 (RFC 3810 5.2): "change to exclude nothing" for the solicited-node groups of our addresses, which is joining them.
 void NetworkStack::send_mld_report() {
-  Ipv6Address groups[2];
+  constexpr uint32_t kMostGroups = 2 + kMaxSecondaryAddresses;
+  Ipv6Address groups[kMostGroups];
   uint32_t count = 0;
   const auto add = [&](const Ipv6Address& address) {
     const Ipv6Address group = address.solicited_node();
     for (uint32_t i = 0; i < count; ++i)
       if (groups[i] == group) return;
-    if (count < 2) groups[count++] = group;
+    if (count < kMostGroups) groups[count++] = group;
   };
   add(config6_.link_local_ready ? config6_.link_local : tentative_link_local_);
   if (global_state_ == AddressState::Tentative || config6_.global_ready) add(config6_.global_ready ? config6_.global : tentative_global_);
-  uint8_t message[8 + 2 * 20];
+  for (uint32_t i = 0; i < secondary6_count_; ++i) add(secondary6_[i]);
+  uint8_t message[8 + kMostGroups * 20];
   ByteWriter out{ByteView(message)};
   out.u8(kIcmpv6Mldv2Report);
   out.u8(0);

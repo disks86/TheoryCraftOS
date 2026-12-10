@@ -26,6 +26,9 @@
 // packet that is too large with the ICMP message a router would send (IPv4 without DF is cut into fragments instead), and puts IPv4
 // fragments that come out of the tunnel back together (the stack drops fragments).
 //
+// Every address of the tunnel is the stack's own, the extra ones (TunnelAddresses::extra_addresses) as much as the primary ones: the
+// interface never answers ARP or a neighbor solicitation for any of them (the stack does), and drops the subnet broadcast of each.
+//
 // Threads: the stack's threads call transmit() and receive(); the VPN thread calls deliver() and take_outbound(). Each direction has its
 // own bounded queue under its own lock; a full queue drops the packet, as a congested link does.
 #pragma once

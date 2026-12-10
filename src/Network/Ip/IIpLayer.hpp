@@ -31,7 +31,8 @@ class IIpLayer {
   virtual Ipv4Address local_address() const = 0;
   // The address a packet to `destination` is sent from: the loopback address it
   // is sent to (so that the answer comes back from where it was sent), else the
-  // local address. Transport checksums are computed over this address.
+  // local address (a stack with several addresses picks among them: see
+  // NetworkStack). Transport checksums are computed over this address.
   virtual Ipv4Address source_for(Ipv4Address destination) const { return destination.is_loopback() ? destination : local_address(); }
   virtual uint32_t max_payload() const = 0;  // largest IP payload that fits one frame
   virtual uint64_t now_ms() const = 0;       // monotonic milliseconds
@@ -64,6 +65,16 @@ class IIpLayer {
     return !destination.v6 && send_ip(destination.ipv4, protocol, payload);
   }
 
+  // send_ip_to() from the source address `source`, one of this host's (a socket bound to a secondary address, a connection that was reached on
+  // one); unspecified: the one source_for_ip() picks. The transport checksum is filled in over `source`. False if it cannot be sent from there.
+  virtual bool send_ip_from_to(const IpAddress& source, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t ecn = kEcnNotEct) {
+    if (source.is_unspecified() || source == source_for_ip(destination)) return send_ip_to(destination, protocol, payload, ecn);
+    if (source.v6 || destination.v6) [[unlikely]] return false;
+    return send_ip_from(source.ipv4, destination.ipv4, protocol, payload, false);
+  }
+  // `address` is one of this host's own (packets to it are delivered here; a socket may be bound to it).
+  virtual bool is_local_address(const IpAddress& address) const { return !address.is_unspecified() && source_for_ip(address) == address; }
+
   // For raw sockets: send_ip_to() with a say in how far the packet may go (`hop_limit`: the time to live or hop limit; 0: the usual one). An ICMPv6
   // message gets its checksum here (it covers the addresses); anything else is sent as it is handed in, TCP and UDP as for send_ip().
   virtual bool send_raw(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
@@ -78,13 +89,15 @@ class IIpLayer {
     (void)destination;
     return 0;
   }
-  // Sends a TCP segment (checksum field zero, as for send_ip()) that the interface cuts into frames of at most `mss` bytes of data. False if
-  // it cannot now (the segment is then as good as lost: TCP retransmits).
-  virtual bool send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn = kEcnNotEct) {
+  // Sends a TCP segment (checksum field zero, as for send_ip()) that the interface cuts into frames of at most `mss` bytes of data, from
+  // `source` (unspecified: the one source_for_ip() picks). False if it cannot now (the segment is then as good as lost: TCP retransmits).
+  virtual bool send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn = kEcnNotEct,
+                                  const IpAddress& source = IpAddress()) {
     (void)destination;
     (void)segment;
     (void)mss;
     (void)ecn;
+    (void)source;
     return false;
   }
 

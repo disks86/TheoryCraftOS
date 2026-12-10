@@ -155,6 +155,11 @@ class TcpSocket final : public ITcpSocket {
     kernel::ScopedMutex guard(remote_lock_);
     return remote_;
   }
+  bool bind_address(const IpAddress& local) override;
+  IpAddress local_ip() const override {
+    kernel::ScopedMutex guard(remote_lock_);
+    return local_;
+  }
   uint16_t remote_port() const override { return __atomic_load_n(&remote_port_, __ATOMIC_ACQUIRE); }
 
   // Congestion control state, for tests and statistics.
@@ -187,7 +192,8 @@ class TcpSocket final : public ITcpSocket {
   // The timers' turn (never waits either: a busy connection runs them when its holder lets go).
   void on_timer(uint64_t now);
   // Becomes a connection in SynReceived for a SYN that arrived at `listener` (whose lock the caller holds). False if out of memory.
-  bool accept_syn(TcpSocket* listener, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
+  // `local_address`: where the SYN was sent (the connection answers from there).
+  bool accept_syn(TcpSocket* listener, const IpAddress& local_address, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
                   const TcpSegment& syn, uint32_t initial_sequence);
   // `listener` is closing: a connection it spawned and has not handed over yet is reset.
   void leave_listener(TcpSocket* listener);
@@ -250,7 +256,7 @@ class TcpSocket final : public ITcpSocket {
   void grow_window(uint32_t acked);
   void fail();
   void prepare_to_connect(uint16_t local_port, uint32_t initial_sequence);
-  void set_remote(const IpAddress& address, uint16_t port);
+  void set_remote(const IpAddress& local, const IpAddress& address, uint16_t port);
   // The listener's side of its connections (under accept_lock_).
   void add_embryo();
   void child_finished_handshake();
@@ -265,6 +271,9 @@ class TcpSocket final : public ITcpSocket {
   uint16_t local_port_ = 0;            // (likewise, with remote_port_ and failed_)
   IpFamilies listen_families_ = IpFamilies::Both;
   IpAddress remote_;   // (see remote_lock_)
+  // This end's address: the one the connection leaves from (and was reached on), or a listener's bound one (see remote_lock_). bound_ is
+  // what bind_address() asked for (lock_).
+  IpAddress local_, bound_;
   // The largest segment our side takes and sends: what fits a 1500-byte packet after the IP header of the connection's version.
   uint16_t our_mss() const { return static_cast<uint16_t>((remote_.v6 ? kMaxIpv6Payload : kMaxIpPayload) - 20); }
   uint16_t remote_port_ = 0;
@@ -336,7 +345,7 @@ class TcpSocket final : public ITcpSocket {
   mutable kernel::RecursiveMutex lock_;
   // Leaf locks (nothing is taken while one is held), each guarding one buffer for the application and the protocol to share.
   mutable kernel::Mutex send_lock_, receive_lock_;
-  mutable kernel::Mutex remote_lock_;   // remote_, for readers that do not hold lock_ (it is written with both held)
+  mutable kernel::Mutex remote_lock_;   // remote_ and local_, for readers that do not hold lock_ (they are written with both held)
 
   // Deferred work for lock_'s holder: bits of pending_ (set by anyone, atomically; taken by the holder).
   static constexpr uint32_t kWorkBacklog = 1, kWorkOutput = 2, kWorkWindow = 4, kWorkTimers = 8;

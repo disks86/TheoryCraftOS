@@ -564,8 +564,9 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
     if (r.is("error")) return false;
     if (r.is("ip-address")) {
       if (!take_text(r, &t)) [[unlikely]] return false;
+      // (a gateway that assigns several addresses repeats the element: the first is the primary one, the others go beside it)
       if (parse_ipv4(t.view(), &address.ipv4) && !address.ipv4.is_unspecified()) {
-        out->addresses.ipv4 = address.ipv4;
+        if (!out->addresses.add_address(IpAddress(address.ipv4), 32)) out->bad_value = true;   // (more than an adapter holds)
         out->has_ipv4 = true;
       } else if (!t.empty()) {
         out->bad_value = true;
@@ -579,8 +580,7 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
         (void)t.view().split_once('/', &host, &length);
         Ipv6Address v6;
         if (parse_ipv6(host.trimmed(), &v6)) {
-          out->addresses.ipv6 = v6;
-          out->addresses.ipv6_prefix = p.length;
+          if (!out->addresses.add_address(IpAddress(v6), p.length)) out->bad_value = true;
           out->has_ipv6 = true;
         }
       } else if (!t.empty()) {
@@ -710,7 +710,9 @@ bool parse_gateway_config(StringView document, allocators::IAllocator& a, Gatewa
       out->bad_value = true;
       length = 32;
     }
-    out->addresses.ipv4_prefix = length;
+    out->addresses.ipv4_prefix = length;   // (the one netmask: every IPv4 address's)
+    for (uint32_t i = 0; i < out->addresses.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i)
+      if (!out->addresses.extra_addresses[i].address.v6) out->addresses.extra_addresses[i].prefix_length = length;
   }
   if (include_all || include_count == 0) out->addresses.default_route = true;
   if (out->mtu) out->addresses.mtu = static_cast<uint16_t>(out->mtu > 0xFFFF ? 0xFFFF : out->mtu);

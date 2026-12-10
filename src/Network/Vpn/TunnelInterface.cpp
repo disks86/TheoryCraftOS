@@ -185,17 +185,17 @@ bool TunnelInterface::transmit(ConstByteView frame) {
 void TunnelInterface::answer_arp(ConstByteView arp) {
   // Ethernet/IPv4 ARP: htype 1, ptype 0x0800, hlen 6, plen 4.
   if (arp.size() < 28 || be16(arp, 0) != 1 || be16(arp, 2) != kEtherTypeIpv4 || arp[4] != 6 || arp[5] != 4 || be16(arp, 6) != kArpRequest) return;
-  Ipv4Address own;
-  {
-    kernel::ScopedMutex guard(config_lock_);
-    own = addresses_.ipv4;
-  }
   ByteReader target_reader(arp.subview(24, 4));
   const Ipv4Address target = Ipv4Address::read(target_reader);
   ByteReader sender_reader(arp.subview(14, 4));
   const Ipv4Address sender = Ipv4Address::read(sender_reader);
-  // Not for our own address (the stack checking that nobody else has it) or a probe from 0.0.0.0.
-  if (target == own || sender.is_unspecified() || target.is_unspecified()) return;
+  bool own;
+  {
+    kernel::ScopedMutex guard(config_lock_);
+    own = addresses_.has_address(IpAddress(target));   // (any of this end's addresses, the primary one or another)
+  }
+  // Not for one of our own addresses (the stack checking that nobody else has it, a gratuitous ARP) or a probe from 0.0.0.0.
+  if (own || sender.is_unspecified() || target.is_unspecified()) return;
   uint8_t reply[28];
   ByteWriter w{ByteView(reply)};
   w.be16(1);
@@ -219,12 +219,12 @@ void TunnelInterface::answer_neighbor_solicitation(ConstByteView packet) {
   if (!parse_packet(packet, &info) || !info.v6 || info.source.is_unspecified() || info.total_bytes < 40 + 24) return;
   ByteReader target_reader(packet.subview(48, 16));
   const Ipv6Address target = Ipv6Address::read(target_reader);
-  Ipv6Address own;
+  bool own;
   {
     kernel::ScopedMutex guard(config_lock_);
-    own = addresses_.ipv6;
+    own = addresses_.has_address(IpAddress(target));   // (any of this end's addresses)
   }
-  if (target == own) return;
+  if (own) return;
   uint8_t reply[40 + 32];
   ByteView p(reply);
   p.fill(0);
@@ -279,7 +279,14 @@ void TunnelInterface::outbound_packet(ByteView packet) {
     const Ipv4Address d = info.destination.ipv4;
     if (d.is_multicast() || d.is_limited_broadcast() || info.source.ipv4.is_unspecified()) return local_only();
     if (a.ipv4.is_unspecified()) return local_only();
-    if (a.ipv4_prefix < 31 && d == Ipv4Address::subnet_broadcast(a.ipv4, netmask_from_length(a.ipv4_prefix))) return local_only();
+    // (the broadcast address of a subnet of ours: the primary address's or another's; a /31 or /32 has none)
+    const auto broadcast_of = [&](Ipv4Address own, uint8_t prefix) { return prefix < 31 && d == Ipv4Address::subnet_broadcast(own, netmask_from_length(prefix)); };
+    bool broadcast = broadcast_of(a.ipv4, a.ipv4_prefix);
+    for (uint32_t i = 0; i < a.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i) {
+      const InterfaceAddress& own = a.extra_addresses[i];
+      broadcast |= !own.address.v6 && broadcast_of(own.address.ipv4, own.prefix_length);
+    }
+    if (broadcast) return local_only();
   }
   if (info.protocol == kProtocolTcp && clamp_mss(packet, mss_for(a.mss_limit(), info.v6))) {
     kernel::ScopedMutex guard(counter_lock_);

@@ -90,27 +90,31 @@ void TcpManager::unpublish(TcpSocket* socket) {
   socket->table_ = TcpSocket::Table::None;
 }
 
-uint16_t TcpManager::claim_connection(TcpSocket* socket, const IpAddress& remote, uint16_t remote_port) {
+uint16_t TcpManager::claim_connection(TcpSocket* socket, const IpAddress& local, const IpAddress& remote, uint16_t remote_port) {
   kernel::ScopedMutex guard(table_mutex_);
   const SharedPointer<TcpSocket> self = shared(socket);
   const uint16_t port = self ? allocate_port() : 0;
   if (port == 0) return 0;
   SocketKey key;
   key.local_port = port;
+  key.local = local;
   key.remote = remote;
   key.remote_port = remote_port;
   return publish(self, TcpSocket::Table::Connections, key) ? port : 0;
 }
 
-bool TcpManager::claim_listener(TcpSocket* socket, uint16_t port, IpFamilies families) {
+bool TcpManager::claim_listener(TcpSocket* socket, uint16_t port, IpFamilies families, const IpAddress& local) {
   kernel::ScopedMutex guard(table_mutex_);
   const SharedPointer<TcpSocket> self = shared(socket);
   if (!self) return false;
-  const bool taken = listeners_.any(hash_port(port), [&](const SocketKey& k, const TcpSocket&) { return k.local_port == port && families_overlap(k.families, families); });
-  if (taken) return false;
   SocketKey key;
   key.local_port = port;
   key.families = families;
+  key.local = local;
+  const bool taken = listeners_.any(hash_port(port), [&](const SocketKey& k, const TcpSocket&) {
+    return k.local_port == port && families_overlap(k.families, families) && k.local_overlaps(key);
+  });
+  if (taken) return false;
   return publish(self, TcpSocket::Table::Listeners, key);
 }
 
@@ -155,11 +159,13 @@ void TcpManager::detach_children(TcpSocket* listener) {
 
 // A connection for a SYN that arrived at `listener` (whose lock the caller holds): put in the connections table, where its next segment finds
 // it, then set up under its own lock.
-void TcpManager::spawn(TcpSocket& listener, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port, const TcpSegment& syn) {
+void TcpManager::spawn(TcpSocket& listener, const IpAddress& local_address, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
+                       const TcpSegment& syn) {
   SharedPointer<TcpSocket> child = SharedPointer<TcpSocket>::make(allocator_, ip_, *this, allocator_);
   if (!child) return;
   SocketKey key;
   key.local_port = local_port;
+  key.local = local_address;
   key.remote = remote_address;
   key.remote_port = remote_port;
   {
@@ -167,10 +173,10 @@ void TcpManager::spawn(TcpSocket& listener, const IpAddress& remote_address, uin
     if (!sockets_.put(id_of(child.get()), child)) return;
     if (!publish(child, TcpSocket::Table::Connections, key)) return;
   }
-  if (!child->accept_syn(&listener, remote_address, remote_port, local_port, syn, next_initial_sequence())) release(child.get());  // (out of memory)
+  if (!child->accept_syn(&listener, local_address, remote_address, remote_port, local_port, syn, next_initial_sequence())) release(child.get());  // (out of memory)
 }
 
-void TcpManager::send_reset(const IpAddress& to, uint16_t to_port, uint16_t from_port, const TcpSegment& cause) {
+void TcpManager::send_reset(const IpAddress& from, const IpAddress& to, uint16_t to_port, uint16_t from_port, const TcpSegment& cause) {
   uint8_t storage[20];
   ByteWriter out{ByteView(storage)};
   uint32_t sequence = 0, acknowledgement = 0;
@@ -192,7 +198,7 @@ void TcpManager::send_reset(const IpAddress& to, uint16_t to_port, uint16_t from
   out.be16(0);  // checksum: the IP layer fills it in
   out.be16(0);  // urgent pointer
   if (!out.ok()) return;
-  ip_.send_ip_to(to, kProtocolTcp, out.written());
+  ip_.send_ip_from_to(from, to, kProtocolTcp, out.written());   // (from the address the segment was sent to)
 }
 
 void TcpManager::handle(const IpAddress& source, const IpAddress& destination, ConstByteView segment, bool checksum_verified, uint8_t ecn) {
@@ -243,11 +249,13 @@ void TcpManager::handle(const IpAddress& source, const IpAddress& destination, C
 
   // An existing connection first, then a listener: found in the RCU tables (no lock), handled with nothing of the manager held.
   SharedPointer<TcpSocket> connection = connections_.find(hash_connection(destination_port, source_port, source), [&](const SocketKey& k, const TcpSocket&) {
-    return k.local_port == destination_port && k.remote_port == source_port && k.remote == source;
+    return k.local_port == destination_port && k.remote_port == source_port && k.remote == source && k.takes_local(destination);
   });
   SharedPointer<TcpSocket> listener;
   if (!connection)
-    listener = listeners_.find(hash_port(destination_port), [&](const SocketKey& k, const TcpSocket&) { return k.local_port == destination_port && families_take(k.families, source.v6); });
+    listener = listeners_.find(hash_port(destination_port), [&](const SocketKey& k, const TcpSocket&) {
+      return k.local_port == destination_port && families_take(k.families, source.v6) && k.takes_local(destination);
+    });
   if (connection) {
     connection->on_segment(s, connection);
     return;
@@ -259,13 +267,13 @@ void TcpManager::handle(const IpAddress& source, const IpAddress& destination, C
       // the SYN; the client's retransmission tries again later.
       TcpSocket::Owner hold(*listener);
       if (listener->state() == TcpState::Listen && listener->embryo_count() + listener->accepted_waiting() < TcpSocket::kBacklog)
-        spawn(*listener, source, source_port, destination_port, s);
+        spawn(*listener, destination, source, source_port, destination_port, s);   // (the connection answers from the address it was reached on)
       return;
     }
-    send_reset(source, source_port, destination_port, s);
+    send_reset(destination, source, source_port, destination_port, s);
     return;
   }
-  if (!(s.flags & tcp_flags::kRst)) send_reset(source, source_port, destination_port, s);  // nobody home
+  if (!(s.flags & tcp_flags::kRst)) send_reset(destination, source, source_port, destination_port, s);  // nobody home
 }
 
 void TcpManager::poll() {

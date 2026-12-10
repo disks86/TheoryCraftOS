@@ -224,6 +224,18 @@ struct IpConfiguration {
   bool configured() const { return !address.is_unspecified(); }
 };
 
+// One address of an interface with the length of its subnet's prefix, as `ip addr` lists them: "10.66.0.2/24" (the host bits are kept). An
+// interface has its primary addresses (IpConfiguration::address, Ipv6Configuration's) and may hold secondary ones besides
+// (INetworkStack::add_address).
+struct InterfaceAddress {
+  IpAddress address;
+  uint8_t prefix_length = 0;
+  bool operator==(const InterfaceAddress& o) const { return prefix_length == o.prefix_length && address == o.address; }
+  bool operator!=(const InterfaceAddress& o) const { return !(*this == o); }
+  // `a` is on this address's subnet (same version, the first prefix_length bits equal).
+  bool on_subnet(const IpAddress& a) const { return IpPrefix{address, prefix_length}.contains(a); }
+};
+
 // The ECN field of an IP header (RFC 3168 5): the low two bits of IPv4's type of service and IPv6's traffic class.
 constexpr uint8_t kEcnNotEct = 0, kEcnEct1 = 1, kEcnEct0 = 2, kEcnCe = 3;
 

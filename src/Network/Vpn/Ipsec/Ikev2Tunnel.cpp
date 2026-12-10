@@ -2652,25 +2652,32 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
 bool Ikev2Tunnel::take_config(const Payloads& p, TunnelAddresses* out) {
   TunnelAddresses& a = *out;
   bool have_mask = false;
+  uint8_t mask_prefix = 32;
+  // (RFC 7296 3.15.1: a server may assign several addresses, each in its own INTERNAL_IP4_ADDRESS / INTERNAL_IP6_ADDRESS attribute; the first
+  // of each version is the primary one, the others go on the tunnel's adapter beside it. The one netmask applies to every IPv4 address.)
+  const auto take_address = [&](const IpAddress& address, uint8_t prefix) {
+    if (!address.is_unspecified() && !a.add_address(address, prefix)) [[unlikely]] log("IKEv2: an address the server assigned was not used (more than an adapter holds, or not an address)");
+  };
   if (const Payload* cp = p.find(kPayloadCp); cp && cp->body.size() >= 4 && cp->body[0] == kCfgReply) {
     ByteReader r(cp->body.subview(4));
     while (r.ok() && !r.at_end()) {
       const uint16_t type = r.be16() & 0x7FFF, length = r.be16();
       const ConstByteView v = r.take(length);
       if (!r.ok()) break;
-      if (type == kCfgInternalIp4Address && length == 4 && a.ipv4.is_unspecified()) {
-        a.ipv4 = Ipv4Address::make(v[0], v[1], v[2], v[3]);
+      if (type == kCfgInternalIp4Address && length == 4) {
+        take_address(IpAddress(Ipv4Address::make(v[0], v[1], v[2], v[3])), 32);
       } else if (type == kCfgInternalIp4Netmask && length == 4) {
         uint8_t prefix = 32;
         if (netmask_length(Ipv4Address::make(v[0], v[1], v[2], v[3]), &prefix)) {
-          a.ipv4_prefix = prefix;
+          mask_prefix = prefix;
           have_mask = true;
         }
       } else if (type == kCfgInternalIp4Dns && length == 4) {
         (void)a.add_dns(IpAddress(Ipv4Address::make(v[0], v[1], v[2], v[3])));
-      } else if (type == kCfgInternalIp6Address && length == 17 && a.ipv6.is_unspecified()) {
-        ByteView(a.ipv6.bytes).copy_from(v.first(16));
-        a.ipv6_prefix = v[16] > 128 ? 128 : v[16];
+      } else if (type == kCfgInternalIp6Address && length == 17) {
+        Ipv6Address address;
+        ByteView(address.bytes).copy_from(v.first(16));
+        take_address(IpAddress(address), v[16] > 128 ? 128 : v[16]);
       } else if (type == kCfgInternalIp6Dns && length == 16) {
         Ipv6Address d;
         ByteView(d.bytes).copy_from(v);
@@ -2708,7 +2715,9 @@ bool Ikev2Tunnel::take_config(const Payloads& p, TunnelAddresses* out) {
     a.domain[0] = 0;
     a.more_domain_bytes = 0;
   }
-  if (!have_mask) a.ipv4_prefix = 32;
+  a.ipv4_prefix = have_mask ? mask_prefix : 32;
+  for (uint32_t i = 0; i < a.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i)
+    if (!a.extra_addresses[i].address.v6) a.extra_addresses[i].prefix_length = a.ipv4_prefix;
   if (a.ipv4.is_unspecified() && a.ipv6.is_unspecified()) {
     fail(TunnelError::Protocol, "the server assigned no address to this end (no virtual IP)");
     return false;

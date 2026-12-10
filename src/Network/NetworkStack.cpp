@@ -356,18 +356,154 @@ void NetworkStack::handle_arp(ConstByteView arp) {
   check_link_local_claim(operation, sender_mac, sender_ip, target_ip);
   if (using_link_local() && target_ip == link_local_address_ && (sender_ip.is_unspecified() || sender_ip == link_local_address_) && !(sender_mac == nic_.mac_address()))
     return;  // a probe or a claim on our address: check_link_local_claim has defended it, and answering would only confirm the clash
-  const bool for_us = config_.configured() && target_ip == config_.address;
+  const bool for_us = is_my_ipv4(target_ip);   // (the primary address or a secondary one)
   // Learn the sender if we were addressed or already know it (RFC 826): this
   // refreshes entries without letting every broadcast fill the cache.
   if (for_us || arp_.contains(sender_ip.value())) learn(sender_ip, sender_mac);
-  if (operation == kArpRequest && for_us) send_arp(kArpReply, sender_mac, sender_ip);
+  if (operation == kArpRequest && for_us) send_arp_from(kArpReply, target_ip, sender_mac, sender_ip);   // (from the address asked about)
   if (for_us || operation == kArpReply) flush_pending(sender_ip);
 }
 
 bool NetworkStack::accepts_destination(Ipv4Address destination) const {
-  if (!config_.configured()) return true;  // before DHCP finishes we take what the server sends us
-  return destination == config_.address || destination.is_limited_broadcast() ||
-         destination == Ipv4Address::subnet_broadcast(config_.address, config_.netmask) || is_member(destination);
+  if (!has_ipv4()) return true;  // before DHCP finishes we take what the server sends us
+  return is_my_ipv4(destination) || destination.is_limited_broadcast() || is_subnet_broadcast4(destination) || is_member(destination);
+}
+
+// (a /31 or /32 has no broadcast address, RFC 3021: the other end of a /31 is a host)
+bool NetworkStack::is_subnet_broadcast4(Ipv4Address address) const {
+  const auto broadcast_of = [&](Ipv4Address own, Ipv4Address mask) { return (mask.value() & 2u) == 0 && address == Ipv4Address::subnet_broadcast(own, mask); };
+  bool hit = config_.configured() && broadcast_of(config_.address, config_.netmask);
+  for (uint32_t i = 0; i < secondary4_count_; ++i) hit |= broadcast_of(secondary4_[i], secondary4_mask_[i]);
+  return hit;
+}
+
+bool NetworkStack::on_link4(Ipv4Address destination) const {
+  bool hit = config_.configured() && destination.in_subnet(config_.address, config_.netmask);
+  for (uint32_t i = 0; i < secondary4_count_; ++i) hit |= destination.in_subnet(secondary4_[i], secondary4_mask_[i]);
+  return hit;
+}
+
+bool NetworkStack::next_hop4(Ipv4Address destination, Ipv4Address* next_hop) const {
+  if (on_link4(destination)) {
+    *next_hop = destination;
+    return true;
+  }
+  if (config_.gateway.is_unspecified()) return false;
+  *next_hop = config_.gateway;
+  return true;
+}
+
+Ipv4Address NetworkStack::source_for(Ipv4Address destination) const {
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  if (destination.is_loopback() || is_my_ipv4(destination)) return destination;
+  const Ipv4Address primary = config_.configured() ? config_.address : secondary4_count_ ? secondary4_[0] : kAnyAddress;
+  if (destination.is_limited_broadcast() || destination.is_multicast()) return primary;
+  // The address on the next hop's subnet (Linux: the primary address of the subnet the route's gateway or destination is in).
+  Ipv4Address hop = destination;
+  if (!on_link4(destination) && !config_.gateway.is_unspecified()) hop = config_.gateway;
+  if (config_.configured() && hop.in_subnet(config_.address, config_.netmask)) return config_.address;
+  for (uint32_t i = 0; i < secondary4_count_; ++i)
+    if (hop.in_subnet(secondary4_[i], secondary4_mask_[i])) return secondary4_[i];
+  return primary;
+}
+
+bool NetworkStack::is_local_address(const IpAddress& address) const {
+  if (address.is_loopback()) return true;
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  return address.v6 ? ipv6_started_ && is_my_ipv6(address.ipv6) : is_my_ipv4(address.ipv4);
+}
+
+bool NetworkStack::has_address(const IpAddress& address) const { return !address.is_loopback() && is_local_address(address); }
+
+// ------------------------------------------------------------------ secondary addresses
+
+bool NetworkStack::add_address(const InterfaceAddress& entry) {
+  const IpAddress& a = entry.address;
+  if (a.is_unspecified() || a.is_multicast() || a.is_loopback() || entry.prefix_length > (a.v6 ? 128 : 32)) [[unlikely]] return false;
+  if (!a.v6 && a.ipv4.is_limited_broadcast()) [[unlikely]] return false;
+  if (a.v6 && a.ipv6.is_link_local()) [[unlikely]] return false;   // (the interface's link-local address is its own, from the MAC address)
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  if (a.v6) {
+    for (uint32_t i = 0; i < secondary6_count_; ++i) {
+      if (secondary6_[i] != a.ipv6) continue;
+      secondary6_length_[i] = entry.prefix_length;   // (there already: as `ip addr change`, the prefix follows)
+      return true;
+    }
+    if (config6_.global_ready && a.ipv6 == config6_.global) return true;   // (the primary one)
+    if (secondary6_count_ >= kMaxSecondaryAddresses) [[unlikely]] return false;
+    secondary6_[secondary6_count_] = a.ipv6;
+    secondary6_length_[secondary6_count_] = entry.prefix_length;
+    ++secondary6_count_;
+    if (!ipv6_started_ && manual_ipv6_) start_manual_ipv6();
+    if (ipv6_started_) send_mld_report();   // (its solicited-node group: neighbors ask there)
+    return true;
+  }
+  const Ipv4Address mask = Ipv4Address::from_value(entry.prefix_length == 0 ? 0 : 0xFFFFFFFFu << (32 - entry.prefix_length));
+  for (uint32_t i = 0; i < secondary4_count_; ++i) {
+    if (!(secondary4_[i] == a.ipv4)) continue;
+    secondary4_mask_[i] = mask;
+    return true;
+  }
+  if (config_.configured() && a.ipv4 == config_.address) return true;
+  if (secondary4_count_ >= kMaxSecondaryAddresses) [[unlikely]] return false;
+  secondary4_[secondary4_count_] = a.ipv4;
+  secondary4_mask_[secondary4_count_] = mask;
+  ++secondary4_count_;
+  send_arp_from(kArpRequest, a.ipv4, hardware::MacAddress{}, a.ipv4);   // a gratuitous ARP: neighbors that knew the address elsewhere learn it is here
+  return true;
+}
+
+bool NetworkStack::remove_address(const IpAddress& address) {
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  if (address.v6) {
+    for (uint32_t i = 0; i < secondary6_count_; ++i) {
+      if (secondary6_[i] != address.ipv6) continue;
+      for (uint32_t j = i + 1; j < secondary6_count_; ++j) {   // (the order is kept: source selection breaks ties by it)
+        secondary6_[j - 1] = secondary6_[j];
+        secondary6_length_[j - 1] = secondary6_length_[j];
+      }
+      --secondary6_count_;
+      return true;
+    }
+    return false;
+  }
+  for (uint32_t i = 0; i < secondary4_count_; ++i) {
+    if (!(secondary4_[i] == address.ipv4)) continue;
+    for (uint32_t j = i + 1; j < secondary4_count_; ++j) {
+      secondary4_[j - 1] = secondary4_[j];
+      secondary4_mask_[j - 1] = secondary4_mask_[j];
+    }
+    --secondary4_count_;
+    return true;
+  }
+  return false;
+}
+
+void NetworkStack::clear_secondary_addresses() {
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  secondary4_count_ = 0;
+  secondary6_count_ = 0;
+}
+
+uint32_t NetworkStack::addresses(ArrayView<InterfaceAddress> out) const {
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  uint32_t n = 0;
+  const auto put = [&](const IpAddress& address, uint8_t length) {
+    if (n < out.size()) out[n] = InterfaceAddress{address, length};
+    ++n;
+  };
+  const auto length_of = [](Ipv4Address mask) { return static_cast<uint8_t>(__builtin_popcount(mask.value())); };
+  if (config_.configured()) put(IpAddress(config_.address), length_of(config_.netmask));
+  for (uint32_t i = 0; i < secondary4_count_; ++i) put(IpAddress(secondary4_[i]), length_of(secondary4_mask_[i]));
+  if (ipv6_started_ && config6_.global_ready) put(IpAddress(config6_.global), config6_.prefix_length);
+  for (uint32_t i = 0; i < secondary6_count_; ++i) put(IpAddress(secondary6_[i]), secondary6_length_[i]);
+  return n;
+}
+
+SharedPointer<IUdpSocket> NetworkStack::udp_open_at(const IpAddress& local, uint16_t port, IpFamilies families) {
+  if (local.is_unspecified()) return udp_open_families(port, families);
+  if (!is_local_address(local)) [[unlikely]] return SharedPointer<IUdpSocket>();
+  return SharedPointer<IUdpSocket>(udp_.open_at(local, port, families));
 }
 
 bool NetworkStack::is_member(Ipv4Address group) const {
@@ -443,7 +579,7 @@ void NetworkStack::handle_ipv4(ConstByteView packet, bool looped, const hardware
   {
     kernel::ScopedRecursiveMutex ip(ip_lock_);   // (the addresses looked at; let go before the packet goes to a socket)
     accepted = accepts_destination(destination);
-    to_me = config_.configured() && destination == config_.address;
+    to_me = is_my_ipv4(destination);
   }
   if (!looped && (!accepted || destination.is_loopback())) return;  // (127/8 never arrives from a wire)
 
@@ -454,13 +590,13 @@ void NetworkStack::handle_ipv4(ConstByteView packet, bool looped, const hardware
   } else if (protocol == kProtocolTcp) {
     if (looped || to_me) tcp_.handle(source, destination, payload, checks.transport_checksum_good, ecn);
   } else if (protocol == kProtocolIcmp) {
-    if (looped || to_me) handle_icmp(source, payload);
+    if (looped || to_me) handle_icmp(source, destination, payload);
   } else if (protocol == kProtocolIgmp) {
     handle_igmp(payload);
   }
 }
 
-void NetworkStack::handle_icmp(Ipv4Address source, ConstByteView icmp) {
+void NetworkStack::handle_icmp(Ipv4Address source, Ipv4Address destination, ConstByteView icmp) {
   kernel::ScopedRecursiveMutex ip(ip_lock_);
   if (icmp.size() < 8 || checksum_finish(checksum_add(0, icmp)) != 0) return;
   ByteReader in(icmp);
@@ -478,7 +614,9 @@ void NetworkStack::handle_icmp(Ipv4Address source, ConstByteView icmp) {
     out.bytes(icmp.dropped(4));  // identifier, sequence and the echoed data
     if (!out.ok()) return;
     out.patch_be16(2, checksum_finish(checksum_add(0, out.written())));
-    send_ip(source, kProtocolIcmp, out.written());
+    // (from the address the request was sent to: a secondary one answers as itself)
+    if (destination.is_loopback() || is_my_ipv4(destination)) send_ip_from(destination, source, kProtocolIcmp, out.written(), false);
+    else send_ip(source, kProtocolIcmp, out.written());
   } else if (type == kIcmpEchoReply && ping_active_ && source == ping_target_ && identifier == ping_id_ &&
              sequence == ping_sequence_) {
     ping_answered_ = true;
@@ -547,14 +685,11 @@ uint32_t NetworkStack::queued_for(const IpAddress& remote, uint16_t local_port, 
 
 // The MAC address a packet to `destination` goes to, when it is known now (an ARP entry that has not expired): for unicast to the wire only.
 bool NetworkStack::next_hop_for(Ipv4Address destination, hardware::MacAddress* mac) const {
-  if (!config_.configured() || destination.is_loopback() || destination == config_.address || destination.is_multicast() ||
-      destination.is_limited_broadcast() || destination == Ipv4Address::subnet_broadcast(config_.address, config_.netmask))
+  if (!has_ipv4() || destination.is_loopback() || is_my_ipv4(destination) || destination.is_multicast() ||
+      destination.is_limited_broadcast() || is_subnet_broadcast4(destination))
     return false;
-  Ipv4Address next_hop = destination;
-  if (!destination.in_subnet(config_.address, config_.netmask)) {
-    if (config_.gateway.is_unspecified()) return false;
-    next_hop = config_.gateway;
-  }
+  Ipv4Address next_hop;
+  if (!next_hop4(destination, &next_hop)) return false;
   const ArpEntry* entry = const_cast<Dictionary<uint32_t, ArpEntry>&>(arp_).find(next_hop.value());
   if (!entry || entry->expires_ms <= now_ms()) return false;
   *mac = entry->mac;
@@ -580,7 +715,7 @@ uint32_t NetworkStack::max_segmented_payload(const IpAddress& destination) const
 
 // The frame of a large TCP segment, built like any other (IP header, the pseudo-header seed in the checksum field) and given to the interface
 // to cut up: TCP to a next hop whose address is known.
-bool NetworkStack::send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn) {
+bool NetworkStack::send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn, const IpAddress& chosen) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
   hardware::MacAddress mac;
   const uint32_t bytes = segmentation_bytes(nic_);
@@ -593,8 +728,9 @@ bool NetworkStack::send_tcp_segmented(const IpAddress& destination, ConstByteVie
     segment_frame_ = allocate_view<uint8_t>(allocator_, bytes);
     if (segment_frame_.empty()) return false;
   }
-  const IpAddress source = source_for_ip(destination);
+  const IpAddress source = chosen.is_unspecified() ? source_for_ip(destination) : chosen;
   if (source.is_unspecified() || source.v6 != destination.v6) return false;
+  if (!chosen.is_unspecified() && !is_local_address(source)) [[unlikely]] return false;   // (the connection's address was taken away)
   ByteWriter out{segment_frame_};
   mac.write(out);
   nic_.mac_address().write(out);
@@ -651,6 +787,18 @@ bool NetworkStack::send_ip_to(const IpAddress& destination, uint8_t protocol, Co
   return sent;
 }
 
+bool NetworkStack::send_ip_from_to(const IpAddress& source, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t ecn) {
+  if (source.is_unspecified()) return send_ip_to(destination, protocol, payload, ecn);
+  if (source.v6 != destination.v6) [[unlikely]] return false;
+  kernel::ScopedRecursiveMutex guard(ip_lock_);
+  if (!is_local_address(source)) [[unlikely]] return false;   // (not ours, or no longer: a packet from it would be a spoofed one)
+  outgoing_ecn_ = ecn & 3;
+  const bool sent = destination.v6 ? send_ip6(source.ipv6, destination.ipv6, protocol, payload, 64)
+                                   : send_ip_from(source.ipv4, destination.ipv4, protocol, payload, false);
+  outgoing_ecn_ = kEcnNotEct;
+  return sent;
+}
+
 bool NetworkStack::send_raw(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
   if (!destination.v6) {
@@ -667,7 +815,8 @@ bool NetworkStack::send_raw(const IpAddress& destination, uint8_t protocol, Cons
 }
 
 void NetworkStack::send_arp(uint16_t operation, const hardware::MacAddress& target_mac, Ipv4Address target_ip) {
-  send_arp_from(operation, config_.address, target_mac, target_ip);
+  // (a request asks from the address on the target's subnet: a secondary one for a neighbor on its subnet)
+  send_arp_from(operation, operation == kArpRequest ? source_for(target_ip) : config_.address, target_mac, target_ip);
 }
 
 void NetworkStack::send_arp_from(uint16_t operation, Ipv4Address sender_ip, const hardware::MacAddress& target_mac, Ipv4Address target_ip) {
@@ -691,7 +840,7 @@ void NetworkStack::send_arp_from(uint16_t operation, Ipv4Address sender_ip, cons
 
 bool NetworkStack::send_ip(Ipv4Address destination, uint8_t protocol, ConstByteView payload) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
-  if (!config_.configured() && !destination.is_loopback()) return false;  // (the loopback works before an address is configured)
+  if (!has_ipv4() && !destination.is_loopback()) return false;  // (the loopback works before an address is configured)
   return send_ip_from(source_for(destination), destination, protocol, payload, false);
 }
 
@@ -736,7 +885,7 @@ bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uin
     return true;
   };
 
-  if (destination.is_loopback() || (config_.configured() && destination == config_.address)) {  // to this machine: not to the wire
+  if (destination.is_loopback() || is_my_ipv4(destination)) {  // to this machine: not to the wire
     if (looped_.count() >= kMaxLooped || !finish_here()) return false;
     LoopedPacket p;
     p.length = static_cast<uint16_t>(packet.size());
@@ -745,19 +894,15 @@ bool NetworkStack::send_ip_from(Ipv4Address source, Ipv4Address destination, uin
     return true;
   }
 
-  const bool broadcast = link_broadcast || destination.is_limited_broadcast() ||
-                         (config_.configured() && destination == Ipv4Address::subnet_broadcast(config_.address, config_.netmask));
+  const bool broadcast = link_broadcast || destination.is_limited_broadcast() || is_subnet_broadcast4(destination);
   if (broadcast) return send_frame(hardware::MacAddress{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}}, kEtherTypeIpv4, packet, checksum);
   if (destination.is_multicast()) {  // the group's Ethernet address: 01:00:5e and the low 23 bits of the group
     return send_frame(hardware::MacAddress{{0x01, 0x00, 0x5E, static_cast<uint8_t>(destination.octets[1] & 0x7F), destination.octets[2], destination.octets[3]}}, kEtherTypeIpv4, packet, checksum);
   }
 
-  // On our subnet we talk to the destination directly, otherwise to the gateway.
-  Ipv4Address next_hop = destination;
-  if (!config_.configured() || !destination.in_subnet(config_.address, config_.netmask)) {
-    if (config_.gateway.is_unspecified()) return false;
-    next_hop = config_.gateway;
-  }
+  // On one of our subnets we talk to the destination directly, otherwise to the gateway.
+  Ipv4Address next_hop;
+  if (!next_hop4(destination, &next_hop)) return false;
 
   ArpEntry* entry = arp_.find(next_hop.value());
   if (entry && entry->expires_ms > now_ms()) return send_frame(entry->mac, kEtherTypeIpv4, packet, checksum);

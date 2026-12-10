@@ -98,6 +98,13 @@ class ITcpSocket {
   virtual IpAddress remote_ip() const { return IpAddress(remote_address()); }
   // listen() for connections of the given IP versions only (listen() itself takes both).
   virtual bool listen_families(uint16_t port, IpFamilies families) { return families == IpFamilies::Both && listen(port); }
+  // Binds the socket to the local address `local` (one of the stack's own; unspecified: any) before listen() or connect(): a listener then
+  // takes only connections to that address (of its version), and a connection leaves from it. False if it is not an address of this host,
+  // or the socket is not new.
+  virtual bool bind_address(const IpAddress& local) { return local.is_unspecified(); }
+  // The address of this host the connection uses (the one it was reached on, or left from), or a listener's bound address; unspecified
+  // when nothing fixed one.
+  virtual IpAddress local_ip() const { return IpAddress(); }
 
  protected:
   ITcpSocket() = default;

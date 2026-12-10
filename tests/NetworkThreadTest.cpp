@@ -744,6 +744,86 @@ static void test_udp_threads() {
   CHECK(corrupt == 0 && echoed >= sent * 9 / 10);
 }
 
+// Several addresses, several threads: B holds four secondary addresses beside its primary one and echoes UDP on one unbound socket; on A a
+// thread per address of B sends to it from a socket of its own and checks that every answer comes from the address it asked, while a
+// thread on each machine adds and takes away other addresses (and lists them, and asks for sources) all the while.
+static void test_multi_address_threads() {
+  Machines m(2);
+  NetworkStack& a = *m.a.at(0);
+  NetworkStack& b = *m.b.at(0);
+  const Ipv4Address targets[5] = {Ipv4Address::make(10, 0, 0, 2), Ipv4Address::make(10, 0, 0, 20), Ipv4Address::make(10, 0, 0, 21),
+                                  Ipv4Address::make(10, 0, 0, 22), Ipv4Address::make(10, 0, 0, 23)};
+  for (int i = 1; i < 5; ++i) CHECK(b.add_address(InterfaceAddress{IpAddress(targets[i]), 24}));
+  SharedPointer<IUdpSocket> echo = b.udp_open(9600);
+  CHECK(echo);
+  if (!echo) return;
+  std::atomic<bool> stop{false};
+  std::atomic<uint32_t> answered{0}, wrong{0};
+  std::thread echoer([&] {
+    uint8_t buffer[256];
+    while (!stop) {
+      IpAddress from, to;
+      uint16_t port;
+      uint32_t length;
+      const uint64_t seen = m.b.progress();
+      bool any = false;
+      while (echo->receive_from_to(ByteView(buffer), &from, &port, &to, &length)) {
+        // (the datagram says which address it was sent to: it must be the one it came to)
+        if (length != 1 || !(to == IpAddress(targets[buffer[0] % 5]))) ++wrong;
+        echo->send_to_ip(from, port, ConstByteView(buffer, length));
+        any = true;
+      }
+      if (!any) m.b.wait_for_progress(seen, 5);
+    }
+  });
+  const auto churn = [&](NetworkStack& stack, uint8_t base) {
+    uint32_t round = 0;
+    while (!stop) {
+      const Ipv4Address extra = Ipv4Address::make(10, 0, 0, uint8_t(base + round % 3));
+      if (stack.add_address(InterfaceAddress{IpAddress(extra), 24})) {
+        InterfaceAddress list[2 * INetworkStack::kMaxSecondaryAddresses + 2];
+        const uint32_t n = stack.addresses(ArrayView<InterfaceAddress>(list));
+        if (n == 0 || n > 2 * INetworkStack::kMaxSecondaryAddresses + 2) ++wrong;
+        if (!(stack.source_address(IpAddress(Ipv4Address::make(10, 0, 0, 99))) == IpAddress(stack.configuration().address))) ++wrong;
+        (void)stack.remove_address(IpAddress(extra));
+      }
+      ++round;
+      std::this_thread::yield();
+    }
+  };
+  std::thread churn_a(churn, std::ref(a), uint8_t(40)), churn_b(churn, std::ref(b), uint8_t(50));
+  constexpr uint32_t kRounds = 150;
+  std::vector<std::thread> senders;
+  for (int t = 0; t < 5; ++t)
+    senders.emplace_back([&, t] {
+      SharedPointer<IUdpSocket> socket = a.udp_open(0);
+      if (!socket) {
+        ++wrong;
+        return;
+      }
+      for (uint32_t n = 0; n < kRounds; ++n) {
+        const uint8_t d[1] = {uint8_t(t + 5 * (n % 40))};
+        if (!socket->send_to(targets[t], 9600, ConstByteView(d))) continue;
+        uint8_t buffer[16];
+        IpAddress from;
+        uint16_t port;
+        uint32_t length;
+        const bool got = wait_until(m.a, [&] { return socket->receive_from_ip(ByteView(buffer), &from, &port, &length); }, 2);
+        if (!got) continue;   // (a lost datagram: counted by the total below)
+        if (!(from == IpAddress(targets[t])) || length != 1 || buffer[0] != d[0]) ++wrong;
+        else ++answered;
+      }
+    });
+  for (std::thread& t : senders) t.join();
+  stop = true;
+  echoer.join();
+  churn_a.join();
+  churn_b.join();
+  printf("multi-address threads: %u answers from the address asked, %u wrong\n", answered.load(), wrong.load());
+  CHECK(wrong == 0 && answered >= 5 * kRounds * 9 / 10);
+  for (int i = 1; i < 5; ++i) CHECK(b.has_address(IpAddress(targets[i])));
+}
+
 // Raw sockets, several threads: on machine A three threads send echo requests from one echo socket to B (whose stack answers them) while a fourth reads
 // the replies, a fifth opens, filters and closes raw ICMP sockets all the while (the list every arriving packet is shown to changes under the
 // deliveries), and a raw socket that stays open counts what it hears. Every reply that comes back is intact.
@@ -918,6 +998,7 @@ int main() {
   test_one_connection_threads();
   test_backlog();
   test_udp_threads();
+  test_multi_address_threads();
   test_raw_threads();
   test_tap_threads();
   if (g_failed) { printf("NetworkThreadTest: %d failed\n", g_failed.load()); return 1; }
