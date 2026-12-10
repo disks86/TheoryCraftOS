@@ -51,8 +51,9 @@
 //   ipcomp              "1": IP payload compression (IPComp, RFC 3173) when the server agrees: packets of 90 bytes or more that the agreed
 //                       method makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted traffic, which is
 //                       mostly compressed already, and costs time on every packet).
-//   ipcomp_transforms   the methods offered, best first: "deflate" (RFC 2394), "lzs" (RFC 2395, what Cisco devices speak). Default
-//                       "deflate,lzs".
+//   ipcomp_transforms   the methods offered, best first: "deflate" (RFC 2394), "lzs" (RFC 2395, what Cisco devices speak), "lzjh"
+//                       (RFC 3051, ITU-T V.44's packet method). Default "deflate,lzs,lzjh": the server picks one it has, so offering
+//                       one more costs only a notify (strongSwan and Windows take only DEFLATE, which stays first).
 //   redirect            "1" (default): follow the server's redirects to another gateway (RFC 5685), in IKE_SA_INIT (checked against
 //                       this end's nonce), in IKE_AUTH (after the server's AUTH is verified) and while connected. The new gateway must
 //                       prove the same identity as the configured one; at most 5 redirects in 5 minutes.
