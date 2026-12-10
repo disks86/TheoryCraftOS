@@ -294,8 +294,8 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
     // RFC 9370: "ke<n>_<method>" for ADDKE n.
     if (!known && token.size() > 4 && (token[0] == 'k' || token[0] == 'K') && (token[1] == 'e' || token[1] == 'E') && token[3] == '_' &&
         static_cast<uint8_t>(token[2] - '1') < kMaxAdditionalKe) {
-      if (kind != ProposalKind::Ike || ikev1) [[unlikely]] {
-        *why = kind != ProposalKind::Ike ? "additional key exchanges (ke1_ ...) are only for IKE proposals" : "IKEv1 has no additional key exchanges";
+      if (ikev1) [[unlikely]] {
+        *why = "IKEv1 has no additional key exchanges";
         return false;
       }
       const uint16_t method = additional_ke_method(token.substr(4), &known);
@@ -333,6 +333,11 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
       *why = "a CBC proposal names no integrity algorithm";
       return false;
     }
+  }
+  // (ESP: the additional key exchanges of a rekey follow its main one, RFC 9370 2.2.4, so they need a group, PFS)
+  if (kind == ProposalKind::Esp && out->addke.any() && out->group_count == 0) [[unlikely]] {
+    *why = "an ESP proposal with additional key exchanges names no Diffie-Hellman group";
+    return false;
   }
   if (kind == ProposalKind::Ike) {
     if (out->prf_count == 0) {
@@ -685,6 +690,35 @@ void KeyExchange::wipe() {
   dh_.wipe();
   wipe_bytes(ByteView(decapsulation_key_));
   method_ = 0;
+  responder_ = false;
+}
+
+bool KeyExchange::respond(uint16_t method, crypto::IRandom& random, ConstByteView peer, ByteView out) {
+  wipe();
+  crypto::MlKemParameterSet set;
+  if (mlkem_set(method, &set)) {
+    // (mlkem_encaps checks the encapsulation key first: its length and FIPS 203 7.2's modulus check)
+    if (out.size() < crypto::kMlKemSharedSecretSize ||
+        !crypto::mlkem_encaps(set, random, peer, out.first(crypto::kMlKemSharedSecretSize),
+                              ByteView(encapsulation_key_).first(crypto::mlkem_ciphertext_size(set)))) [[unlikely]] {
+      wipe_bytes(out);
+      wipe();
+      return false;
+    }
+    method_ = method;
+    responder_ = true;
+    return true;
+  }
+  const DhGroup g = static_cast<DhGroup>(method);
+  const uint32_t n = dh_shared_bytes(g);
+  if (!dh_group_known(g) || out.size() < n || !dh_.generate(g, random) || !dh_.shared_secret(peer, out.first(n))) [[unlikely]] {
+    wipe_bytes(out);
+    wipe();
+    return false;
+  }
+  method_ = method;
+  responder_ = true;
+  return true;
 }
 
 bool KeyExchange::generate(uint16_t method, crypto::IRandom& random) {
@@ -709,13 +743,14 @@ bool KeyExchange::generate(uint16_t method, crypto::IRandom& random) {
 
 ConstByteView KeyExchange::public_value() const {
   crypto::MlKemParameterSet set;
-  if (mlkem_set(method_, &set)) return ConstByteView(encapsulation_key_).first(crypto::mlkem_encapsulation_key_size(set));
+  if (mlkem_set(method_, &set))
+    return ConstByteView(encapsulation_key_).first(responder_ ? crypto::mlkem_ciphertext_size(set) : crypto::mlkem_encapsulation_key_size(set));
   return method_ ? dh_.public_value() : ConstByteView();
 }
 
 uint32_t KeyExchange::peer_bytes() const {
   crypto::MlKemParameterSet set;
-  if (mlkem_set(method_, &set)) return crypto::mlkem_ciphertext_size(set);
+  if (mlkem_set(method_, &set)) return responder_ ? crypto::mlkem_encapsulation_key_size(set) : crypto::mlkem_ciphertext_size(set);
   return method_ ? dh_public_bytes(static_cast<DhGroup>(method_)) : 0;
 }
 
@@ -726,7 +761,7 @@ uint32_t KeyExchange::shared_bytes() const {
 
 bool KeyExchange::complete(ConstByteView peer, ByteView out) const {
   const uint32_t n = shared_bytes();
-  if (n == 0 || out.size() < n || peer.size() != peer_bytes()) [[unlikely]] return false;
+  if (n == 0 || responder_ || out.size() < n || peer.size() != peer_bytes()) [[unlikely]] return false;
   crypto::MlKemParameterSet set;
   if (mlkem_set(method_, &set))
     return crypto::mlkem_decaps(set, ConstByteView(decapsulation_key_).first(crypto::mlkem_decapsulation_key_size(set)), peer, out.first(n));

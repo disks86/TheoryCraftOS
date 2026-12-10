@@ -202,8 +202,8 @@ class DhKey {
   uint32_t public_bytes_ = 0;
 };
 
-// One additional key exchange (RFC 9370) as its initiator: a Diffie-Hellman group (DhKey) or ML-KEM, whose public value is the
-// encapsulation key and whose answer is the ciphertext (draft-ietf-ipsecme-ikev2-mlkem). Secrets are wiped when it goes away.
+// One additional key exchange (RFC 9370), either end's: a Diffie-Hellman group (DhKey) or ML-KEM, whose initiator sends the encapsulation
+// key and whose responder answers with the ciphertext (draft-ietf-ipsecme-ikev2-mlkem). Secrets are wiped when it goes away.
 class KeyExchange {
  public:
   static constexpr uint32_t kMaxPublicBytes = crypto::kMlKemMaxEncapsulationKeySize, kMaxSharedBytes = kMaxDhSharedBytes;
@@ -214,20 +214,26 @@ class KeyExchange {
   // A fresh key pair for `method` (a transform type 4 ID). False for a method this end does not know or if the random source failed.
   [[nodiscard]] bool generate(uint16_t method, crypto::IRandom& random);
   uint16_t method() const { return method_; }
+  // As the responder: the answer to the initiator's `peer` value for `method`. public_value() becomes this end's KE data (a DH public
+  // value, the ML-KEM ciphertext) and the shared secret goes into the first shared_bytes() bytes of `out`. False for an unknown method,
+  // a peer value of the wrong length or one that fails its checks (a group's, or FIPS 203 7.2's for an encapsulation key).
+  [[nodiscard]] bool respond(uint16_t method, crypto::IRandom& random, ConstByteView peer, ByteView out);
   // What the KE payload carries after its 4-byte head.
   ConstByteView public_value() const;
-  // The bytes the responder's value must have (a DH public value, an ML-KEM ciphertext), and of the shared secret.
+  // The bytes the other end's value must have (initiator: a DH public value or an ML-KEM ciphertext; responder: what respond() took),
+  // and of the shared secret.
   uint32_t peer_bytes() const;
   uint32_t shared_bytes() const;
   // The shared secret from the responder's value into the first shared_bytes() bytes of `out`. False for a value of the wrong length or
-  // one the group refuses (an ML-KEM ciphertext of the right length always decapsulates: implicit rejection gives a wrong key).
+  // one the group refuses (an ML-KEM ciphertext of the right length always decapsulates: implicit rejection gives a wrong key). Initiator only.
   [[nodiscard]] bool complete(ConstByteView peer, ByteView out) const;
   void wipe();
 
  private:
   uint16_t method_ = 0;
+  bool responder_ = false;
   DhKey dh_;
-  uint8_t encapsulation_key_[kMaxPublicBytes] = {};
+  uint8_t encapsulation_key_[kMaxPublicBytes] = {};   // (a responder's ciphertext)
   uint8_t decapsulation_key_[crypto::kMlKemMaxDecapsulationKeySize] = {};
 };
 

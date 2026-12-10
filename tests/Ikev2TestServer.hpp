@@ -223,6 +223,19 @@ struct Ikev2ServerConfig {
   // 2: the same, and the client's AUTH is let through (so that the client must find it); 3: a KE of the wrong length;
   // 4: a KE of another method; 5: INVALID_SYNTAX instead of a KE
   int tamper_intermediate = 0;
+  // IKE_FOLLOWUP_KE (RFC 9370 2.2.4): the ADDKE choices for ESP (IKE SAs use `addke`), as this end answers a rekey and offers one.
+  std::vector<uint16_t> esp_addke;
+  int followup_lose_state = 0;         // answers this many of the client's IKE_FOLLOWUP_KE with STATE_NOT_FOUND (and drops the series)
+  int tamper_followup = 0;             // the next answer to one: 1 a KE of the wrong length, 2 a KE of another method
+  uint16_t server_rekey_group = 0;     // start_child_rekey() with this group (PFS), and with esp_addke offered
+  bool server_bad_link = false;        // this end's IKE_FOLLOWUP_KE names a link the client did not give
+  bool server_bad_ke = false;          // ... carries an ML-KEM encapsulation key that fails FIPS 203 7.2
+  bool server_followup_hold = false;   // ... waits for release_followup()
+  bool server_followup_twice = false;  // ... goes out twice (a retransmission: the client answers the copy from its cache)
+  int server_followup_shape = 0;       // ... 1: carries no KE; 2: two KE payloads
+  int followup_drop = 0;               // drops this many of the client's IKE_FOLLOWUP_KE requests unanswered (lost on the way)
+  bool followup_omit_link = false;     // answers a rekey with additional key exchanges without ADDITIONAL_KEY_EXCHANGE
+  // tamper_followup also: 3 an answer with no KE; 4 one with two KE payloads
 };
 
 class Ikev2Server {
@@ -279,6 +292,38 @@ class Ikev2Server {
   std::vector<uint16_t> client_addke;     // what the first client proposal with additional key exchanges offered: ADDKE n method m as n * 100 + m
   std::vector<uint16_t> addke_chosen;     // what this end chose, ADDKE1 first (0: NONE); empty: no additional key exchanges
   uint32_t auth_mid = 0;                  // the message ID of the first IKE_AUTH request
+  // IKE_FOLLOWUP_KE: the client's answered with a KE, the series of a rekey this end chose (its non-NONE methods, in order), STATE_NOT_FOUND
+  // sent; this end's answered by the client with a KE, refused by it (and the last error), its IKE SA rekeys done.
+  int followups_dropped = 0, followup_answers_again = 0;
+  int followups = 0, state_not_found_sent = 0, followups_answered = 0, followup_refusals = 0, server_ike_rekeys = 0;
+  std::vector<uint16_t> rekey_addke, client_rekey_addke;   // (what this end chose; what the client chose for this end's rekey)
+  uint16_t last_followup_error = 0;
+  // Rekeys the IKE SA from this end (with `addke` offered); the new SA's initiator is this end.
+  void start_ike_rekey() {
+    if (!sa_) return;
+    rekey_ = std::make_unique<Rekey>();
+    rekey_->ike = true;
+    rekey_->spi64 = (uint64_t{random32()} << 32) | random32();
+    rekey_->ni.resize(32);
+    random_.fill(ByteView(rekey_->ni.data(), 32));
+    assert(rekey_->dh.generate(cfg_.group, random_));
+    Chain c;
+    Bytes spi;
+    w64(spi, rekey_->spi64);
+    c.add(33, sa_chosen(1, 1, spi, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group, true, addke_offer(cfg_.addke)));
+    c.add(40, rekey_->ni);
+    Bytes kep;
+    w16(kep, cfg_.group);
+    w16(kep, 0);
+    append(kep, rekey_->dh.pub);
+    c.add(34, kep);
+    send_request(36, c);
+    ++server_rekeys;
+  }
+  // Sends the IKE_FOLLOWUP_KE that server_followup_hold kept back.
+  void release_followup() {
+    if (rekey_ && !rekey_->methods.empty()) send_followup_request(true);
+  }
 
   // A chosen SA payload as this server writes them (for the parser tests).
   static Bytes make_sa_chosen(uint8_t number, uint8_t protocol, const Bytes& spi, uint16_t enc, uint16_t bits, uint16_t integ, uint16_t prf,
@@ -461,8 +506,18 @@ class Ikev2Server {
     }
     Bytes spi;
     w32(spi, rekey_->spi);
-    c.add(33, sa_chosen(1, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 2, 0));
+    const uint16_t group = cfg_.server_rekey_group;
+    c.add(33, sa_chosen(1, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 2, group, true, group ? addke_offer(cfg_.esp_addke)
+                                                                                                                      : std::vector<std::pair<uint8_t, uint16_t>>()));
     c.add(40, rekey_->ni);
+    if (group) {
+      assert(rekey_->dh.generate(group, random_));
+      Bytes kep;
+      w16(kep, group);
+      w16(kep, 0);
+      append(kep, rekey_->dh.pub);
+      c.add(34, kep);
+    }
     c.add(44, ts_server_side());
     c.add(45, ts_client_side());
     send_request(37 - 1, c);   // CREATE_CHILD_SA
@@ -525,13 +580,118 @@ class Ikev2Server {
     uint32_t last_answered = UINT32_MAX;
     std::vector<Bytes> last_response;
     bool deleted = false;
+    bool initiator = false;      // this end made the SA (a rekey of its own): its keys are SK_ei / SK_ai, and it sends the I flag
+  };
+  // One key exchange of this end's as the initiator: a group, or ML-KEM (this end sends the encapsulation key).
+  struct ServerKe {
+    uint16_t method = 0;
+    ServerDh dh;
+    Bytes ek, dk;
   };
   struct Rekey {
     uint32_t spi = 0;
     uint16_t cpi = 0;
     Bytes ni;
     Child* old = nullptr;
+    // PFS and additional key exchanges (RFC 9370 2.2.4); an IKE SA rekey (`ike`) with this end's new SPI
+    bool ike = false;
+    uint64_t spi64 = 0;
+    ServerDh dh;
+    std::vector<uint16_t> methods;   // the client's choices that are not NONE, in order
+    size_t at = 0;
+    Bytes link, material, nr;
+    ServerKe ke;
+    uint32_t their_spi = 0;
+    uint64_t their_spi64 = 0;
+    uint16_t their_cpi = 0;
+    uint8_t transform = 0;
   };
+  // A rekey of the client's whose additional key exchanges follow: what the new SA becomes, and the material so far.
+  struct Followup {
+    bool ike = false, first = false;   // first: the first ESP SA after a childless IKE_AUTH
+    uint16_t group = 0;
+    std::vector<uint16_t> methods;
+    size_t at = 0;
+    Bytes link, material, ni, nr;
+    std::unique_ptr<Sa> fresh;
+    uint32_t theirs = 0, ours = 0;
+    uint16_t cpi = 0, their_cpi = 0;
+    uint8_t transform = 0;
+  };
+  std::unique_ptr<Followup> fu_;
+  static crypto::MlKemParameterSet mlkem_set(uint16_t method) {
+    return method == 35 ? crypto::MlKemParameterSet::MlKem512 : method == 36 ? crypto::MlKemParameterSet::MlKem768 : crypto::MlKemParameterSet::MlKem1024;
+  }
+  bool ke_respond(uint16_t method, const Bytes& peer, Bytes* answer, Bytes* shared) {
+    if (method >= 35 && method <= 37) {
+      const crypto::MlKemParameterSet set = mlkem_set(method);
+      answer->assign(crypto::mlkem_ciphertext_size(set), 0);
+      shared->assign(32, 0);
+      return crypto::mlkem_encaps(set, random_, view(peer), ByteView(shared->data(), 32), ByteView(answer->data(), answer->size()));
+    }
+    ServerDh dh;
+    if (!dh.generate(method, random_)) return false;
+    *shared = dh.shared(peer);
+    *answer = dh.pub;
+    return !shared->empty();
+  }
+  bool ke_start(ServerKe& k, uint16_t method) {
+    k.method = method;
+    if (method >= 35 && method <= 37) {
+      const crypto::MlKemParameterSet set = mlkem_set(method);
+      k.ek.assign(crypto::mlkem_encapsulation_key_size(set), 0);
+      k.dk.assign(crypto::mlkem_decapsulation_key_size(set), 0);
+      return crypto::mlkem_keygen(set, random_, ByteView(k.ek.data(), k.ek.size()), ByteView(k.dk.data(), k.dk.size()));
+    }
+    if (!k.dh.generate(method, random_)) return false;
+    k.ek = k.dh.pub;
+    return true;
+  }
+  bool ke_finish(ServerKe& k, const Bytes& peer, Bytes* shared) {
+    if (k.method >= 35 && k.method <= 37) {
+      shared->assign(32, 0);
+      return crypto::mlkem_decaps(mlkem_set(k.method), view(k.dk), view(peer), ByteView(shared->data(), 32));
+    }
+    *shared = k.dh.shared(peer);
+    return !shared->empty();
+  }
+  static std::vector<std::pair<uint8_t, uint16_t>> addke_offer(const std::vector<uint16_t>& list) {
+    std::vector<std::pair<uint8_t, uint16_t>> out;
+    for (size_t i = 0; i < list.size() && i < 7; ++i)
+      if (list[i]) out.push_back({static_cast<uint8_t>(6 + i), list[i]});
+    return out;
+  }
+  static Bytes link_notify(const Bytes& link) {
+    Bytes n{0, 0};
+    w16(n, 16441);
+    append(n, link);
+    return n;
+  }
+  // The data of the first notify of `type` (false: none).
+  static bool notify_data(const std::vector<std::pair<uint8_t, Bytes>>& p, uint16_t type, Bytes* data) {
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == type) {
+        const size_t at = 4u + i.second[1];
+        if (at > i.second.size()) return false;
+        data->assign(i.second.begin() + at, i.second.end());
+        return true;
+      }
+    return false;
+  }
+  static uint16_t error_notify(const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) < 16384) return static_cast<uint16_t>(r16(&i.second[2]));
+    return 0;
+  }
+  // The non-NONE additional key exchanges of a chosen proposal, in type order.
+  template <class O>
+  static std::vector<uint16_t> chosen_methods(const O& o) {
+    std::vector<uint16_t> out;
+    for (uint8_t type = 6; type <= 12; ++type)
+      for (const auto& t : o.transforms)
+        if (t.first == type && t.second.first != 0) out.push_back(t.second.first);
+    return out;
+  }
 
   vpntest::VpnBed& bed_;
   Ikev2ServerConfig cfg_;
@@ -770,7 +930,7 @@ class Ikev2Server {
     plain.insert(plain.end(), pad, 0);
     plain.push_back(static_cast<uint8_t>(pad));
     const size_t sk_len = (frag ? 8 : 4) + iv + plain.size() + icv;
-    Bytes m = header(sa.spi_i, sa.spi_r, frag ? 53 : 46, exchange, flags, mid, static_cast<uint32_t>(28 + sk_len));
+    Bytes m = header(sa.spi_i, sa.spi_r, frag ? 53 : 46, exchange, static_cast<uint8_t>(flags | (sa.initiator ? 0x08 : 0)), mid, static_cast<uint32_t>(28 + sk_len));
     m.push_back(frag && number != 1 ? 0 : first);
     m.push_back(0);
     w16(m, static_cast<uint32_t>(sk_len));
@@ -782,7 +942,7 @@ class Ikev2Server {
     random_.fill(ByteView(ivb.data(), iv));
     const Bytes aad = m;
     append(m, ivb);
-    const Bytes& ek = sa.sk_er;
+    const Bytes& ek = sa.initiator ? sa.sk_ei : sa.sk_er;
     if (gcm()) {
       crypto::AesGcm g;
       g.set_key(ConstByteView(ek.data(), ek.size() - 4));
@@ -797,7 +957,7 @@ class Ikev2Server {
       a.set_key(view(ek));
       a.cbc(ivb.data(), ByteView(plain.data(), plain.size()), false);
       append(m, plain);
-      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.sk_ar, m);
+      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.initiator ? sa.sk_ai : sa.sk_ar, m);
       m.insert(m.end(), mac.begin(), mac.begin() + 16);
     }
     return m;
@@ -813,7 +973,7 @@ class Ikev2Server {
       *total = static_cast<uint16_t>(r16(m.data() + 34));
     }
     Bytes body(m.begin() + body_at + iv, m.end() - icv);
-    const Bytes& ek = sa.sk_ei;
+    const Bytes& ek = sa.initiator ? sa.sk_er : sa.sk_ei;
     if (gcm()) {
       crypto::AesGcm g;
       g.set_key(ConstByteView(ek.data(), ek.size() - 4));
@@ -822,7 +982,7 @@ class Ikev2Server {
       std::memcpy(nonce + 4, m.data() + body_at, 8);
       if (!g.open(nonce, ConstByteView(m.data(), body_at), ByteView(body.data(), body.size()), m.data() + m.size() - 16)) return false;
     } else {
-      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.sk_ai, Bytes(m.begin(), m.end() - icv));
+      const Bytes mac = hmac(crypto::HashKind::Sha256, sa.initiator ? sa.sk_ar : sa.sk_ai, Bytes(m.begin(), m.end() - icv));
       if (std::memcmp(mac.data(), m.data() + m.size() - icv, icv) != 0 || body.size() % 16) return false;
       crypto::Aes a;
       a.set_key(view(ek));
@@ -959,12 +1119,13 @@ class Ikev2Server {
   }
   // The additional key exchanges this end takes from `o` (RFC 9370 2.2.1): for each type offered, the method it wants if offered, or
   // NONE if offered; false if a type cannot be answered (then the proposal is skipped). Types not offered stay out of *chosen.
-  bool choose_addke(const Offer& o, std::vector<std::pair<uint8_t, uint16_t>>* chosen) const {
+  bool choose_addke(const Offer& o, std::vector<std::pair<uint8_t, uint16_t>>* chosen) const { return choose_addke(o, chosen, cfg_.addke); }
+  bool choose_addke(const Offer& o, std::vector<std::pair<uint8_t, uint16_t>>* chosen, const std::vector<uint16_t>& list) const {
     chosen->clear();
     for (uint8_t type = 6; type <= 12; ++type) {
       if (!o.has_type(type)) continue;
       const size_t at = type - 6u;
-      const uint16_t want = at < cfg_.addke.size() ? cfg_.addke[at] : 0;
+      const uint16_t want = at < list.size() ? list[at] : 0;
       if (!o.has(type, want)) return false;
       chosen->push_back({type, want});
     }
@@ -988,10 +1149,14 @@ class Ikev2Server {
     }
     return nullptr;
   }
-  const Offer* choose_esp(const std::vector<Offer>& offers) const {
+  const Offer* choose_esp(const std::vector<Offer>& offers, std::vector<std::pair<uint8_t, uint16_t>>* addke = nullptr) const {
+    std::vector<std::pair<uint8_t, uint16_t>> chosen;
     for (const Offer& o : offers)
-      if (o.protocol == 3 && o.spi.size() == 4 && o.has(1, cfg_.esp_enc, cfg_.esp_enc == 28 ? 0 : cfg_.esp_key_bits) && (cfg_.esp_enc != 12 || o.has(3, 12)))
+      if (o.protocol == 3 && o.spi.size() == 4 && o.has(1, cfg_.esp_enc, cfg_.esp_enc == 28 ? 0 : cfg_.esp_key_bits) && (cfg_.esp_enc != 12 || o.has(3, 12)) &&
+          choose_addke(o, &chosen, cfg_.esp_addke)) {
+        if (addke) *addke = chosen;
         return &o;
+      }
     return nullptr;
   }
 
@@ -1017,9 +1182,12 @@ class Ikev2Server {
     sa.sk_pr = take(32);
   }
   Child* make_child(const Bytes& shared, const Bytes& ni, const Bytes& nr, uint32_t initiator_spi_target, uint32_t responder_spi_target, bool server_initiated) {
-    // KEYMAT = prf+(SK_d, [g^ir] | Ni | Nr): initiator-to-responder encryption, integrity, then the other way.
+    return make_child_keys(cat({shared, ni, nr}), initiator_spi_target, responder_spi_target, server_initiated);
+  }
+  Child* make_child_keys(const Bytes& material, uint32_t initiator_spi_target, uint32_t responder_spi_target, bool server_initiated) {
+    // KEYMAT = prf+(SK_d, [g^ir] | Ni | Nr [| SK(1) | ...]): initiator-to-responder encryption, integrity, then the other way.
     const size_t e = esp_enc_bytes(), a = esp_integ_bytes();
-    const Bytes km = prf_plus(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, ni, nr}), 2 * (e + a));
+    const Bytes km = prf_plus(crypto::HashKind::Sha256, sa_->sk_d, material, 2 * (e + a));
     auto child = std::make_unique<Child>();
     ServerEsp i_to_r, r_to_i;
     for (ServerEsp* s : {&i_to_r, &r_to_i}) {
@@ -2156,22 +2324,43 @@ class Ikev2Server {
       fresh->spi_r = (uint64_t{random32()} << 32) | random32();
       Bytes spi;
       w64(spi, fresh->spi_r);
-      derive_ike(*fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, *ni, nr})), *ni, nr);
+      std::vector<std::pair<uint8_t, uint16_t>> addke;
+      if (!choose_addke(*chosen, &addke)) addke.clear();
       Chain c;
-      c.add(33, sa_chosen(chosen->number, 1, spi, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group));
+      c.add(33, sa_chosen(chosen->number, 1, spi, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group, true, addke));
       c.add(40, nr);
       Bytes kep;
       w16(kep, cfg_.group);
       w16(kep, 0);
       append(kep, dh.pub);
       c.add(34, kep);
+      rekey_addke.clear();
+      for (const auto& x : addke)
+        if (x.second) rekey_addke.push_back(x.second);
+      if (!rekey_addke.empty()) {
+        // RFC 9370 2.2.4: the new SA waits for the IKE_FOLLOWUP_KE exchanges.
+        fu_ = std::make_unique<Followup>();
+        fu_->ike = true;
+        fu_->methods = rekey_addke;
+        fu_->material = cat({shared, *ni, nr});
+        fu_->ni = *ni;
+        fu_->nr = nr;
+        fu_->fresh = std::move(fresh);
+        fu_->link = Bytes(8);
+        random_.fill(ByteView(fu_->link.data(), 8));
+        c.add(41, link_notify(fu_->link));
+        respond(*sa_, 36, mid, c);
+        return;
+      }
+      derive_ike(*fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, *ni, nr})), *ni, nr);
       respond(*sa_, 36, mid, c);
       old_sa_ = std::move(sa_);
       sa_ = std::move(fresh);
       ++ike_rekeys;
       return;
     }
-    const Offer* chosen = choose_esp(offers);
+    std::vector<std::pair<uint8_t, uint16_t>> addke;
+    const Offer* chosen = choose_esp(offers, &addke);
     const Bytes* tsi = find(p, 44);
     const Bytes* tsr = find(p, 45);
     const bool first = !up && childless_auths > 0;
@@ -2198,7 +2387,8 @@ class Ikev2Server {
     const uint16_t their_cpi = cfg_.ipcomp ? ipcomp_offer(p, &transform) : 0;
     const uint16_t cpi = their_cpi ? new_cpi() : 0;
     if (cpi) c.add(41, ipcomp_notify(cpi, transform));
-    c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, group));
+    if (!ke) addke.clear();
+    c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, group, true, addke));
     c.add(40, nr);
     if (ke) {
       Bytes kep;
@@ -2210,6 +2400,28 @@ class Ikev2Server {
     // (the first ESP SA after a childless IKE_AUTH: narrowed as IKE_AUTH would have done)
     c.add(44, first ? ts_client_side() : *tsi);
     c.add(45, first ? ts_server_side() : *tsr);
+    rekey_addke.clear();
+    for (const auto& x : addke)
+      if (x.second) rekey_addke.push_back(x.second);
+    if (!rekey_addke.empty()) {
+      fu_ = std::make_unique<Followup>();
+      fu_->first = first;
+      fu_->group = group;
+      fu_->methods = rekey_addke;
+      fu_->material = cat({shared, *ni, nr});
+      fu_->ni = *ni;
+      fu_->nr = nr;
+      fu_->theirs = r32(chosen->spi.data());
+      fu_->ours = ours;
+      fu_->cpi = cpi;
+      fu_->their_cpi = their_cpi;
+      fu_->transform = transform;
+      fu_->link = Bytes(8);
+      random_.fill(ByteView(fu_->link.data(), 8));
+      if (!cfg_.followup_omit_link) c.add(41, link_notify(fu_->link));
+      respond(*sa_, 36, mid, c);
+      return;
+    }
     respond(*sa_, 36, mid, c);
     if (first) {
       ++first_children;
@@ -2226,6 +2438,133 @@ class Ikev2Server {
     current_->cpi_out = their_cpi;
     current_->transform = transform;
     ++child_rekeys;
+  }
+  // The client's IKE_FOLLOWUP_KE (RFC 9370 2.2.4).
+  void followup(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
+    const uint32_t mid = r32(m.data() + 20);
+    if (cfg_.followup_drop > 0) {
+      // (as if it never came: the same message ID is still the one expected)
+      --cfg_.followup_drop;
+      ++followups_dropped;
+      sa_->expect = mid;
+      return;
+    }
+    auto refuse = [&](uint16_t type) {
+      Chain c;
+      Bytes n{0, 0};
+      w16(n, type);
+      c.add(41, n);
+      respond(*sa_, 44, mid, c);
+    };
+    Bytes link;
+    const bool linked = notify_data(p, 16441, &link);
+    if (cfg_.followup_lose_state > 0 || !fu_ || !linked || link != fu_->link) {
+      if (cfg_.followup_lose_state > 0) --cfg_.followup_lose_state;
+      fu_.reset();
+      ++state_not_found_sent;
+      refuse(47);
+      return;
+    }
+    const Bytes* ke = find(p, 34);
+    const uint16_t method = fu_->methods[fu_->at];
+    Bytes answer, shared;
+    if (!ke || ke->size() < 4 || r16(ke->data()) != method || !ke_respond(method, Bytes(ke->begin() + 4, ke->end()), &answer, &shared)) {
+      fu_.reset();
+      refuse(7);
+      return;
+    }
+    append(fu_->material, shared);
+    ++fu_->at;
+    Bytes kep;
+    w16(kep, cfg_.tamper_followup == 2 ? static_cast<uint16_t>(method == 36 ? 37 : 36) : method);
+    w16(kep, 0);
+    append(kep, answer);
+    if (cfg_.tamper_followup == 1) kep.pop_back();
+    Chain c;
+    if (cfg_.tamper_followup != 3) c.add(34, kep);
+    if (cfg_.tamper_followup == 4) c.add(34, kep);
+    const bool more = fu_->at < fu_->methods.size();
+    if (more) {
+      random_.fill(ByteView(fu_->link.data(), fu_->link.size()));
+      c.add(41, link_notify(fu_->link));
+    }
+    respond(*sa_, 44, mid, c, true);
+    ++followups;
+    if (cfg_.tamper_followup) {
+      cfg_.tamper_followup = 0;
+      fu_.reset();
+      return;
+    }
+    if (more) return;
+    std::unique_ptr<Followup> f = std::move(fu_);
+    if (f->ike) {
+      derive_ike(*f->fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, f->material), f->ni, f->nr);
+      old_sa_ = std::move(sa_);
+      sa_ = std::move(f->fresh);
+      ++ike_rekeys;
+      return;
+    }
+    current_ = make_child_keys(f->material, f->theirs, f->ours, false);
+    current_->cpi_in = f->cpi;
+    current_->cpi_out = f->their_cpi;
+    current_->transform = f->transform;
+    if (f->first) {
+      ++first_children;
+      first_child_group = f->group;
+      up = true;
+      return;
+    }
+    ++child_rekeys;
+  }
+  // This end's next IKE_FOLLOWUP_KE of its own rekey.
+  void send_followup_request(bool released = false) {
+    if (cfg_.server_followup_hold && !released) return;
+    assert(ke_start(rekey_->ke, rekey_->methods[rekey_->at]));
+    Bytes kep;
+    w16(kep, rekey_->ke.method);
+    w16(kep, 0);
+    Bytes value = rekey_->ke.ek;
+    if (cfg_.server_bad_ke && value.size() > 2) value[0] = value[1] = 0xFF;   // (a coefficient of 0xFFF, not below q)
+    append(kep, value);
+    Chain c;
+    if (cfg_.server_followup_shape != 1) c.add(34, kep);
+    if (cfg_.server_followup_shape == 2) c.add(34, Bytes(kep.begin(), kep.begin() + 4));   // (a second, empty one: the message stays one datagram)
+    Bytes link = rekey_->link;
+    if (cfg_.server_bad_link) link[0] ^= 0x55;
+    c.add(41, link_notify(link));
+    send_request(44, c);
+    if (cfg_.server_followup_twice) send_datagrams({seal(*sa_, 44, 0, pending_.mid, c.first(), c.bytes())}, on_natt_);
+  }
+  void finish_server_rekey() {
+    std::unique_ptr<Rekey> r = std::move(rekey_);
+    if (r->ike) {
+      auto fresh = std::make_unique<Sa>();
+      fresh->spi_i = r->spi64;
+      fresh->spi_r = r->their_spi64;
+      fresh->initiator = true;
+      derive_ike(*fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, r->material), r->ni, r->nr);
+      old_sa_ = std::move(sa_);
+      sa_ = std::move(fresh);
+      ++ike_rekeys;
+      ++server_ike_rekeys;
+      return;
+    }
+    // This end initiated: Ni is its nonce, and the first keys are this end's outbound ones (to the client's new SPI).
+    Child* fresh = make_child_keys(r->material, r->spi, r->their_spi, true);
+    if (r->cpi && r->their_cpi) {
+      fresh->cpi_in = r->cpi;
+      fresh->cpi_out = r->their_cpi;
+      fresh->transform = r->transform;
+    }
+    Child* old = r->old;
+    current_ = fresh;
+    ++child_rekeys;
+    Chain c;
+    Bytes d{3, 4, 0, 1};
+    w32(d, old->in.spi);
+    c.add(42, d);
+    remove_child(old);
+    send_request(37, c);
   }
   void informational(Sa& sa, const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
     const uint32_t mid = r32(m.data() + 20);
@@ -2312,7 +2651,10 @@ class Ikev2Server {
   }
   // Answers to this end's own requests.
   void response(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
-    if (!pending_.active || r32(m.data() + 20) != pending_.mid) return;
+    if (!pending_.active || r32(m.data() + 20) != pending_.mid) {
+      followup_answers_again += m[18] == 44;   // (an answer to a retransmitted request)
+      return;
+    }
     pending_.active = false;
     if (pending_.exchange == 37 && !cookie2_.empty()) {
       for (const auto& i : p)
@@ -2320,34 +2662,57 @@ class Ikev2Server {
       cookie2_.clear();
     }
     if (pending_.exchange == 36 && rekey_) {
+      if (const uint16_t error = error_notify(p)) {
+        last_followup_error = error;
+        ++followup_refusals;
+        rekey_.reset();
+        return;
+      }
       const Bytes* sa = find(p, 33);
       const Bytes* nr = find(p, 40);
       if (!sa || !nr) return;
       const std::vector<Offer> offers = parse_sa(*sa);
-      if (offers.size() != 1 || offers[0].spi.size() != 4) return;
-      // This end initiated: Ni is its nonce, and the first keys are this end's outbound ones (to the client's new SPI).
-      Child* fresh = make_child(Bytes(), rekey_->ni, *nr, rekey_->spi, r32(offers[0].spi.data()), true);
-      if (rekey_->cpi) {
-        // (the client answers with its own CPI when it takes the compression)
-        // (the client answers with one transform of those offered, and its own CPI)
-        uint8_t transform = 0;
-        const uint16_t theirs = ipcomp_offer(p, &transform);
-        if (theirs) {
-          fresh->cpi_in = rekey_->cpi;
-          fresh->cpi_out = theirs;
-          fresh->transform = transform;
-        }
+      if (offers.size() != 1 || offers[0].spi.size() != (rekey_->ike ? 8u : 4u)) return;
+      Bytes shared;
+      if (rekey_->dh.group) {
+        const Bytes* ke = find(p, 34);
+        if (!ke || ke->size() < 4) return;
+        shared = rekey_->dh.shared(Bytes(ke->begin() + 4, ke->end()));
       }
-      Child* old = rekey_->old;
-      current_ = fresh;
-      rekey_.reset();
-      ++child_rekeys;
-      Chain c;
-      Bytes d{3, 4, 0, 1};
-      w32(d, old->in.spi);
-      c.add(42, d);
-      remove_child(old);
-      send_request(37, c);
+      if (rekey_->ike) rekey_->their_spi64 = r64(offers[0].spi.data());
+      else rekey_->their_spi = r32(offers[0].spi.data());
+      // (the client answers with one IPComp transform of those offered, and its own CPI, when it takes the compression)
+      if (rekey_->cpi) rekey_->their_cpi = ipcomp_offer(p, &rekey_->transform);
+      rekey_->nr = *nr;
+      rekey_->material = cat({shared, rekey_->ni, *nr});
+      rekey_->methods = chosen_methods(offers[0]);
+      client_rekey_addke = rekey_->methods;
+      if (!rekey_->methods.empty()) {
+        if (!notify_data(p, 16441, &rekey_->link)) return;
+        send_followup_request();
+        return;
+      }
+      finish_server_rekey();
+      return;
+    }
+    if (pending_.exchange == 44 && rekey_) {
+      if (const uint16_t error = error_notify(p)) {
+        last_followup_error = error;
+        ++followup_refusals;
+        rekey_.reset();
+        return;
+      }
+      const Bytes* ke = find(p, 34);
+      Bytes shared;
+      if (!ke || ke->size() < 4 || r16(ke->data()) != rekey_->ke.method || !ke_finish(rekey_->ke, Bytes(ke->begin() + 4, ke->end()), &shared)) return;
+      append(rekey_->material, shared);
+      ++followups_answered;
+      if (++rekey_->at < rekey_->methods.size()) {
+        if (!notify_data(p, 16441, &rekey_->link)) return;
+        send_followup_request(true);
+        return;
+      }
+      finish_server_rekey();
     }
   }
 
@@ -2408,6 +2773,7 @@ class Ikev2Server {
     if (exchange == 43 && sa == sa_.get()) intermediate(m, p, plain, first, m[16] == 53 ? frag_flags_ : m[29]);
     else if (exchange == 35 && sa == sa_.get()) ike_auth(m, p);
     else if (exchange == 36 && sa == sa_.get()) create_child(m, p);
+    else if (exchange == 44 && sa == sa_.get()) followup(m, p);
     else if (exchange == 37) informational(*sa, m, p);
   }
   void handle_esp(const Bytes& packet) {

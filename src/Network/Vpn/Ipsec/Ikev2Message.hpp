@@ -161,9 +161,10 @@ bool parse_sa(ConstByteView body, ProposalsIn* out);
 
 // Builds an SA payload body offering `proposals` for `protocol` with this end's SPI (8 bytes for an IKE rekey, 4 for ESP, none for the
 // first IKE_SA_INIT). `with_groups` puts the DH groups in (ESP: only when rekeying with PFS).
-// `with_addke` (IKE_SA_INIT): a proposal's additional key exchanges go in as transform types 6..12 (RFC 9370), and when all of them are
-// optional the same proposal follows again without them, for a responder that does not know RFC 9370 (it skips proposals with unknown
-// transform types, 2.2.1). Without it (rekeys) a proposal that needs an additional key exchange is left out, and the rest go in without them.
+// `with_addke` (IKE_SA_INIT, rekeys): a proposal's additional key exchanges go in as transform types 6..12 (RFC 9370), and when all of
+// them are optional the same proposal follows again without them, for a responder that does not know RFC 9370 (it skips proposals with
+// unknown transform types, 2.2.1). Without it a proposal that needs an additional key exchange is left out, and the rest go in without
+// them. ESP without groups (the child SA of IKE_AUTH) goes in without them whatever they are, as it goes without its groups (2.2.3).
 [[nodiscard]] bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals, ConstByteView spi, bool with_groups,
                             bool with_addke = false);
 // An SA payload body with exactly one proposal carrying `suite` (what a responder answers with); each additional key exchange of
@@ -171,15 +172,17 @@ bool parse_sa(ConstByteView body, ProposalsIn* out);
 [[nodiscard]] bool build_sa_chosen(ByteBuffer* body, uint8_t protocol, uint8_t number, const Suite& suite, ConstByteView spi, bool with_group);
 // The suite a responder chose: `in` must be one proposal of `protocol` with exactly one transform of each needed type, all of which this
 // end offered in one of `ours`. `need_group`: the DH group must be there (IKE, PFS). On success *spi (*spi_bytes) is the peer's SPI.
-// `allow_addke` (IKE_SA_INIT): the answer may carry one transform of each additional key exchange type offered (RFC 9370 2.2.1); a
-// type left out counts as NONE, which the matching proposal must allow; the methods chosen must not repeat each other or the main
-// group. Without it any additional key exchange in the answer refuses it, and a proposal of `ours` that needs one does not match.
+// `allow_addke` (IKE_SA_INIT, rekeys): the answer may carry one transform of each additional key exchange type offered (RFC 9370
+// 2.2.1); a type left out counts as NONE, which the matching proposal must allow; the methods chosen must not repeat each other or the
+// main group. Without it any additional key exchange in the answer refuses it, and a proposal of `ours` that needs one does not match.
+// ESP without a group (the child SA of IKE_AUTH) takes no additional key exchanges, and its proposals' are not asked for.
 bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool need_group, Suite* suite, uint8_t* spi, uint8_t* spi_bytes,
                    bool allow_addke = false);
 // As a responder: the first of the peer's proposals of `protocol` that one of `ours` can take, with the peer's first acceptable
 // transform of each type. `group_needed`: the proposal must carry a DH group (IKE rekey; ESP with a KE). False if none fits.
-// This end runs no additional key exchanges as a responder (IKE_FOLLOWUP_KE): a peer's proposal with one that is not optional is
-// skipped, an optional one is answered with NONE, and a proposal of `ours` that needs one does not match.
+// Additional key exchanges (RFC 9370, run in IKE_FOLLOWUP_KE): with a key exchange (`group_needed`), the peer's first method of each
+// ADDKE type that the proposal of `ours` allows and that repeats no other choice; without one, only NONE. suite->addke_types names the
+// types the peer offered (each answered, NONE included).
 bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool group_needed, Suite* suite, const ProposalIn** chosen);
 
 // ---- IKE_INTERMEDIATE (RFC 9242 3.3)

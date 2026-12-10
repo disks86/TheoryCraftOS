@@ -57,8 +57,15 @@
 //                 waiting or announces itself (UPDATE_SA_ADDRESSES, or an empty INFORMATIONAL)
 //   EAP-TTLS      an expired MS-CHAPv2 password (MS-CHAP-Error E=648) is changed with RADIUS's attributes (RFC 2548: MS-CHAP2-CPW,
 //                 MS-CHAP-NT-Enc-PW, MS-CHAP-Challenge), since RFC 5281 defines no change of its own
-//   not done      IKE_FOLLOWUP_KE (RFC 9370 2.2.4: rekeys never offer
-//                 additional key exchanges; an IKE SA that used them is reauthenticated instead), ML-KEM as the main key exchange.
+//   followup KE   (RFC 9370 2.2.4) rekeys of the IKE SA and of ESP SAs (ESP: `keN_` in `esp`, with PFS), both ways, offer the additional
+//                 key exchanges again; the ones chosen run one IKE_FOLLOWUP_KE each after the CREATE_CHILD_SA, linked by
+//                 ADDITIONAL_KEY_EXCHANGE, and SKEYSEED / KEYMAT take SK(0) | Ni | Nr | SK(1) | ... | SK(n). As the initiator a failed
+//                 series (STATE_NOT_FOUND, a bad KE) is made again with a new CREATE_CHILD_SA, three in a row delete the IKE SA; as the
+//                 responder an unknown link or a series kept over 20 seconds is answered with STATE_NOT_FOUND, a bad KE with
+//                 INVALID_SYNTAX. Simultaneous rekeys (RFC 9370 2.2.4's nonce rule) do not arise: a server CREATE_CHILD_SA that
+//                 collides with one of this end's, or with its IKE_FOLLOWUP_KE exchanges, is answered with TEMPORARY_FAILURE, and
+//                 this end starts no rekey while a series of the server's is waiting.
+//   not done      ML-KEM as the main key exchange.
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
@@ -265,13 +272,25 @@ struct ChildSa {
 };
 
 // FirstChild: the CREATE_CHILD_SA that sets up the first ESP SA after a childless IKE_AUTH (RFC 6023), still part of connecting.
+// FollowupKe: an IKE_FOLLOWUP_KE exchange of a rekey that uses additional key exchanges (RFC 9370 2.2.4).
 enum class Purpose : uint8_t { None, SaInit, Intermediate, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses,
-                               FirstChild };
+                               FirstChild, FollowupKe };
 
 constexpr uint32_t kMaxChildren = 4;
 // MOBIKE: the server's other addresses kept, and the retransmissions to the current address before the others are tried.
 constexpr uint32_t kMaxPeerAddresses = 8, kProbeAfterTries = 2;
 constexpr uint32_t kNonceBytes = 32;
+// IKE_FOLLOWUP_KE (RFC 9370 2.2.4): the longest ADDITIONAL_KEY_EXCHANGE data taken from the server, the length of this end's own, the
+// series of one rekey that may fail in a row before the IKE SA goes, and how long this end keeps a series of the server's waiting for
+// its next exchange (2.2.4 suggests 5 to 20 seconds).
+constexpr uint32_t kMaxFollowupLink = 64, kFollowupLinkBytes = 16, kFollowupTries = 3;
+constexpr uint64_t kFollowupStateMs = 20000;
+
+// The index of the first additional key exchange from `from` on that is not NONE (kMaxAdditionalKe: none is left).
+uint32_t next_additional_ke(const Suite& s, uint32_t from) {
+  while (from < kMaxAdditionalKe && s.addke[from] == ikev2_id::kKeNone) ++from;
+  return from;
+}
 // RFC 9329 5.1, 7.1: retransmissions over UDP before the same goes over TCP.
 constexpr uint32_t kTcpFallbackTries = 2;
 
@@ -370,6 +389,18 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool start_rekey_ike();
   void handle_rekey_ike_response(const Payloads& p);
   void answer_create_child(IkeSa& sa, const Header& h, const Payloads& p);
+  // IKE_FOLLOWUP_KE (RFC 9370 2.2.4)
+  struct Followup;
+  void start_followup(UniquePointer<Followup> f, const Payloads& p);
+  bool send_followup();
+  void handle_followup_response(const Payloads& p);
+  void followup_failed(StringView why);
+  void finish_rekey_ike(Followup& f);
+  void finish_rekey_child(Followup& f);
+  void finish_first_child(Followup& f);
+  void answer_followup(IkeSa& sa, const Header& h, const Payloads& p);
+  void finish_answer_ike(Followup& f);
+  void finish_answer_child(Followup& f);
   void answer_informational(IkeSa& sa, const Header& h, const Payloads& p);
   bool send_delete_child(uint32_t inbound_spi);
   bool send_delete_ike(IkeSa& sa);
@@ -384,6 +415,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
                   ConstByteView nr);
   ChildSa* install_child(const Suite& suite, uint32_t our_spi, uint32_t their_spi, bool we_initiated, ConstByteView shared, ConstByteView ni,
                          ConstByteView nr);
+  ChildSa* install_child_keys(const Suite& suite, uint32_t our_spi, uint32_t their_spi, bool we_initiated, ConstByteView material);
   ChildSa* find_child_in(uint32_t spi);
   ChildSa* find_child_out(uint32_t spi);
   void remove_child(ChildSa* c);
@@ -521,6 +553,62 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
     uint16_t new_cpi = 0;
     uint64_t new_ike_spi = 0;
   } pending_;
+  // A CREATE_CHILD_SA whose additional key exchanges follow in IKE_FOLLOWUP_KE exchanges (RFC 9370 2.2.4): this end's (followup_) or
+  // the server's (answering_). What the new SA becomes once the last is done, the exchange in flight (the ADDKE index and its key), the
+  // link the responder named for the next one, and the key material so far, SK(0) | Ni | Nr | SK(1) | ... (wiped when it goes).
+  struct Followup {
+    Followup() = default;
+    ~Followup() { wipe_bytes(ByteView(seed)); }
+    Followup(const Followup&) = delete;
+    Followup& operator=(const Followup&) = delete;
+    bool ike = false;      // an IKE SA rekey; else a CHILD SA, new (create) or rekeyed
+    bool create = false;
+    bool first = false;    // the first ESP SA after a childless IKE_AUTH (RFC 6023): it completes the connection
+    Suite suite;
+    uint32_t next = 0;
+    KeyExchange ke;
+    uint8_t link[kMaxFollowupLink] = {};
+    uint32_t link_bytes = 0;
+    uint8_t seed[kMaxDhSharedBytes * (1 + kMaxAdditionalKe) + 2 * 256] = {};
+    uint32_t seed_bytes = 0, ni_at = 0, ni_bytes = 0, nr_bytes = 0;
+    uint64_t spi_i = 0, spi_r = 0;                      // IKE: the new SA's
+    uint32_t our_spi = 0, their_spi = 0, old_spi = 0;   // CHILD: the new SA's, and this end's inbound SPI of the one it replaces
+    uint16_t our_cpi = 0, their_cpi = 0;
+    uint8_t transform = 0;
+    TrafficSelectors ours, theirs;   // CHILD: the selectors, this end's side and the server's
+    uint64_t deadline_ms = 0;        // answering_: when the server's next exchange is no longer waited for
+    [[nodiscard]] bool add(ConstByteView part) {
+      if (part.size() > sizeof seed - seed_bytes) [[unlikely]] return false;
+      ByteView(seed).subview(seed_bytes, part.size()).copy_from(part);
+      seed_bytes += static_cast<uint32_t>(part.size());
+      return true;
+    }
+    [[nodiscard]] bool begin(ConstByteView sk0, ConstByteView ni, ConstByteView nr) {
+      seed_bytes = 0;
+      ni_at = static_cast<uint32_t>(sk0.size());
+      ni_bytes = static_cast<uint32_t>(ni.size());
+      nr_bytes = static_cast<uint32_t>(nr.size());
+      return add(sk0) && add(ni) && add(nr);
+    }
+    ConstByteView material() const { return ConstByteView(seed).first(seed_bytes); }
+    ConstByteView ni() const { return ConstByteView(seed).subview(ni_at, ni_bytes); }
+    ConstByteView nr() const { return ConstByteView(seed).subview(ni_at + ni_bytes, nr_bytes); }
+    // The ADDITIONAL_KEY_EXCHANGE data of a response (false: none, or one that is empty or too long).
+    [[nodiscard]] bool take_link(const Payloads& p) {
+      for (uint32_t i = 0; i < p.count; ++i) {
+        Notify n;
+        if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || n.type != kNotifyAdditionalKeyExchange) continue;
+        if (n.data.empty() || n.data.size() > sizeof link) [[unlikely]] return false;
+        link_bytes = static_cast<uint32_t>(n.data.size());
+        ByteView(link).first(link_bytes).copy_from(n.data);
+        return true;
+      }
+      return false;
+    }
+  };
+  UniquePointer<Followup> followup_, answering_;
+  uint32_t followup_failures_ = 0;   // this end's series that failed in a row
+  uint64_t give_up_at_ms_ = 0;       // when the tunnel fails after they failed too often (the IKE SA's delete sent)
   bool want_dpd_ = false, want_rekey_child_ = false, want_create_child_ = false, want_rekey_ike_ = false;
   uint32_t want_delete_child_ = 0;   // this end's inbound SPI of a replaced child, to delete
   bool want_delete_old_ike_ = false, stopping_ = false;
@@ -2408,20 +2496,29 @@ void Ikev2Tunnel::remove_child(ChildSa* child) {
 
 ChildSa* Ikev2Tunnel::install_child(const Suite& suite, uint32_t our_spi, uint32_t their_spi, bool we_initiated, ConstByteView shared, ConstByteView ni,
                                     ConstByteView nr) {
-  // KEYMAT = prf+(SK_d, [g^ir (new)] | Ni | Nr) (RFC 7296 2.17): the initiator-to-responder keys first, encryption then integrity.
-  const uint32_t encr = encryption_key_bytes(suite.encryption, suite.key_bits), integ = is_aead(suite.encryption) ? 0 : integrity_key_bytes(suite.integrity);
+  // KEYMAT = prf+(SK_d, [g^ir (new)] | Ni | Nr) (RFC 7296 2.17).
   uint8_t seed[kMaxDhSharedBytes + 256 + 256];
-  uint8_t keymat[2 * (36 + 64)];
-  if (shared.size() > sizeof seed - ni.size() - nr.size() || ni.size() + nr.size() > sizeof seed) [[unlikely]] return nullptr;
+  if (ni.size() + nr.size() > sizeof seed || shared.size() > sizeof seed - ni.size() - nr.size()) [[unlikely]] return nullptr;
   ByteView sv(seed);
   sv.first(shared.size()).copy_from(shared);
   sv.subview(shared.size(), ni.size()).copy_from(ni);
   sv.subview(shared.size() + ni.size(), nr.size()).copy_from(nr);
-  const uint64_t total = 2ull * (encr + integ);
-  const bool expanded = total <= sizeof keymat && prf_plus(ike_->suite.prf, ConstByteView(ike_->sk_d, ike_->prf_bytes),
-                                                            ConstByteView(seed, shared.size() + ni.size() + nr.size()), ByteView(keymat).first(total));
+  ChildSa* child = install_child_keys(suite, our_spi, their_spi, we_initiated, ConstByteView(seed, shared.size() + ni.size() + nr.size()));
   wipe_bytes(ByteView(seed));
-  if (!expanded) [[unlikely]] return nullptr;
+  return child;
+}
+
+ChildSa* Ikev2Tunnel::install_child_keys(const Suite& suite, uint32_t our_spi, uint32_t their_spi, bool we_initiated, ConstByteView material) {
+  // KEYMAT = prf+(SK_d, material): the initiator-to-responder keys first, encryption then integrity (RFC 7296 2.17; with additional key
+  // exchanges the material is SK(0) | Ni | Nr | SK(1) | ... | SK(n), RFC 9370 2.2.4).
+  const uint32_t encr = encryption_key_bytes(suite.encryption, suite.key_bits), integ = is_aead(suite.encryption) ? 0 : integrity_key_bytes(suite.integrity);
+  uint8_t keymat[2 * (36 + 64)];
+  const uint64_t total = 2ull * (encr + integ);
+  const bool expanded = total <= sizeof keymat && prf_plus(ike_->suite.prf, ConstByteView(ike_->sk_d, ike_->prf_bytes), material, ByteView(keymat).first(total));
+  if (!expanded) [[unlikely]] {
+    wipe_bytes(ByteView(keymat));
+    return nullptr;
+  }
   const ConstByteView ei(keymat, encr), ai(keymat + encr, integ), er(keymat + encr + integ, encr), ar(keymat + 2 * encr + integ, integ);
   UniquePointer<ChildSa>* slot = nullptr;
   for (UniquePointer<ChildSa>& c : children_)
@@ -2826,6 +2923,7 @@ void Ikev2Tunnel::handle_response(IkeSa& sa, const Header&, const Payloads& p) {
     case Purpose::CreateChild: handle_rekey_child_response(p); break;
     case Purpose::FirstChild: handle_first_child_response(p); break;
     case Purpose::RekeyIke: handle_rekey_ike_response(p); break;
+    case Purpose::FollowupKe: handle_followup_response(p); break;
     case Purpose::DeleteChild:
       if (ChildSa* c = find_child_in(pending_.old_spi)) remove_child(c);
       break;
@@ -2842,6 +2940,7 @@ void Ikev2Tunnel::handle_response(IkeSa& sa, const Header&, const Payloads& p) {
 void Ikev2Tunnel::handle_request(IkeSa& sa, const Header& h, const Payloads& p) {
   if (h.exchange == kExchangeInformational) answer_informational(sa, h, p);
   else if (h.exchange == kExchangeCreateChild) answer_create_child(sa, h, p);
+  else if (h.exchange == kExchangeFollowupKe) answer_followup(sa, h, p);
   else (void)respond_notify(sa, h, kNotifyInvalidSyntax, {});
 }
 
@@ -2928,13 +3027,20 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
     (void)respond_notify(sa, h, kNotifyInvalidSyntax, {});
     return;
   }
-  // A collision with a rekey of this end's (RFC 7296 2.25): the server is asked to try again later.
-  if (pending_.purpose == Purpose::RekeyIke || pending_.purpose == Purpose::RekeyChild || pending_.purpose == Purpose::CreateChild) {
+  // A collision with a rekey of this end's (RFC 7296 2.25), also one in its IKE_FOLLOWUP_KE exchanges (RFC 9370 2.2.4): the server is
+  // asked to try again later.
+  if (pending_.purpose == Purpose::RekeyIke || pending_.purpose == Purpose::RekeyChild || pending_.purpose == Purpose::CreateChild ||
+      pending_.purpose == Purpose::FollowupKe || followup_) {
     (void)respond_notify(sa, h, kNotifyTemporaryFailure, {});
     return;
   }
   uint8_t nr[kNonceBytes];
   if (!env_.random->fill(ByteView(nr))) [[unlikely]] return;
+  // (A new CREATE_CHILD_SA of the server's ends any series of its own that was still waiting.)
+  answering_ = UniquePointer<Followup>();
+  // The material for the new SA's keys, and the link of the first IKE_FOLLOWUP_KE when additional key exchanges were chosen.
+  UniquePointer<Followup> f = UniquePointer<Followup>::make(alloc_);
+  if (!f) [[unlikely]] return;
   DhKey dh;
   uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
@@ -2964,39 +3070,39 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
       return;
     }
     if (!key_exchange(suite.group)) return;
-    UniquePointer<IkeSa> fresh = UniquePointer<IkeSa>::make(alloc_, alloc_);
-    if (!fresh) [[unlikely]] return;
+    const bool begun = f->begin(ConstByteView(shared, shared_bytes), nonce->body, ConstByteView(nr));
+    wipe_bytes(ByteView(shared));
+    if (!begun) [[unlikely]] return;
     uint64_t their = 0;
     for (uint32_t i = 0; i < 8; ++i) their = (their << 8) | chosen->spi[i];
-    fresh->spi_i = their;
-    fresh->spi_r = new_spi64();
-    fresh->initiator = false;
-    fresh->suite = suite;
-    // SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr), with the old SA's PRF (RFC 7296 2.18).
-    const bool derived = derive_ike(*fresh, sa.suite.prf, ConstByteView(sa.sk_d, sa.prf_bytes), ConstByteView(shared, shared_bytes), nonce->body,
-                                    ConstByteView(nr), nonce->body, ConstByteView(nr));
-    wipe_bytes(ByteView(shared));
-    if (!derived) [[unlikely]] return;
+    f->ike = true;
+    f->suite = suite;
+    f->spi_i = their;
+    f->spi_r = new_spi64();
+    f->next = next_additional_ke(suite, 0);
+    const bool more = f->next < kMaxAdditionalKe;
+    if (more) {
+      f->link_bytes = kFollowupLinkBytes;
+      if (!env_.random->fill(ByteView(f->link).first(kFollowupLinkBytes))) [[unlikely]] return;
+    }
     build_.clear();
     ChainBuilder chain(build_);
     uint8_t spi[8];
-    put64(spi, fresh->spi_r);
+    put64(spi, f->spi_r);
     uint8_t ke_head[4] = {0, 0, 0, 0};
     put16(ke_head, static_cast<uint32_t>(suite.group));
     if (!build_sa_chosen(&body_, kProtocolIke, chosen->number, suite, ConstByteView(spi), true) || !chain.add(kPayloadSa, body_.view()) ||
         !chain.add(kPayloadNonce, ConstByteView(nr)) || !chain.add2(kPayloadKe, ConstByteView(ke_head), dh.public_value()))
       return;
+    if (more && (!build_notify(&body_, 0, {}, kNotifyAdditionalKeyExchange, ConstByteView(f->link, f->link_bytes)) || !chain.add(kPayloadNotify, body_.view())))
+      [[unlikely]] return;
     if (!respond(sa, h, chain.first(), build_.view())) return;
-    // The old SA stays until the server deletes it; this end's requests move to the new one.
-    if (pending_.purpose != Purpose::None && pending_.sa == &sa) pending_.purpose = Purpose::None;
-    old_ike_ = util::move(ike_);
-    ike_ = util::move(fresh);
-    ike_->next_request_id = 0;
-    ike_rekey_at_ms_ = ike_rekey_s_ ? env_.transport->now_ms() + jittered(ike_rekey_s_) : 0;
-    ++stats_.rekeys;
-    Line l;
-    l << "IKEv2: the server rekeyed the IKE SA (" << encryption_name(suite.encryption, suite.key_bits) << ", " << dh_name(suite.group) << ")";
-    log(l.view());
+    if (more) {
+      f->deadline_ms = env_.transport->now_ms() + kFollowupStateMs;
+      answering_ = util::move(f);
+      return;
+    }
+    finish_answer_ike(*f);
     return;
   }
   // A CHILD SA: only the rekeying of one (an additional SA is not taken).
@@ -3046,6 +3152,23 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
     }
   const uint16_t our_cpi = their_cpi ? new_cpi() : 0;
   const uint32_t our_spi = new_spi32();
+  const bool begun = f->begin(ConstByteView(shared, shared_bytes), nonce->body, ConstByteView(nr));
+  wipe_bytes(ByteView(shared));
+  if (!begun) [[unlikely]] return;
+  f->suite = suite;
+  f->our_spi = our_spi;
+  f->their_spi = get32(chosen->spi);
+  f->our_cpi = our_cpi;
+  f->their_cpi = their_cpi;
+  f->transform = transform;
+  f->ours = our_side;
+  f->theirs = server_side;
+  f->next = next_additional_ke(suite, 0);
+  const bool more = ke && f->next < kMaxAdditionalKe;
+  if (more) {
+    f->link_bytes = kFollowupLinkBytes;
+    if (!env_.random->fill(ByteView(f->link).first(kFollowupLinkBytes))) [[unlikely]] return;
+  }
   build_.clear();
   ChainBuilder chain(build_);
   uint8_t spi[4];
@@ -3061,28 +3184,121 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
     ok = ok && chain.add2(kPayloadKe, ConstByteView(ke_head), dh.public_value());
   }
   ok = ok && chain.add(kPayloadTsi, tsi->body) && chain.add(kPayloadTsr, tsr->body);
-  if (!ok || !respond(sa, h, chain.first(), build_.view())) {
-    wipe_bytes(ByteView(shared));
+  if (more) ok = ok && build_notify(&body_, 0, {}, kNotifyAdditionalKeyExchange, ConstByteView(f->link, f->link_bytes)) && chain.add(kPayloadNotify, body_.view());
+  if (!ok || !respond(sa, h, chain.first(), build_.view())) return;
+  if (more) {
+    f->deadline_ms = env_.transport->now_ms() + kFollowupStateMs;
+    answering_ = util::move(f);
     return;
   }
-  const uint32_t their_spi = get32(chosen->spi);
-  ChildSa* child = install_child(suite, our_spi, their_spi, false, ConstByteView(shared, shared_bytes), nonce->body, ConstByteView(nr));
-  wipe_bytes(ByteView(shared));
+  finish_answer_child(*f);
+}
+
+void Ikev2Tunnel::finish_answer_ike(Followup& f) {
+  UniquePointer<IkeSa> fresh = UniquePointer<IkeSa>::make(alloc_, alloc_);
+  if (!fresh) [[unlikely]] return;
+  fresh->spi_i = f.spi_i;
+  fresh->spi_r = f.spi_r;
+  fresh->initiator = false;
+  fresh->suite = f.suite;
+  // SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr [| SK(1) | ... | SK(n)]), with the old SA's PRF (RFC 7296 2.18, RFC 9370 2.2.4).
+  if (!derive_ike(*fresh, ike_->suite.prf, ConstByteView(ike_->sk_d, ike_->prf_bytes), f.material(), {}, {}, f.ni(), f.nr())) [[unlikely]] return;
+  // The old SA stays until the server deletes it; this end's requests move to the new one.
+  if (pending_.purpose != Purpose::None && pending_.sa == ike_.get()) pending_.purpose = Purpose::None;
+  old_ike_ = util::move(ike_);
+  ike_ = util::move(fresh);
+  ike_->next_request_id = 0;
+  ike_rekey_at_ms_ = ike_rekey_s_ ? env_.transport->now_ms() + jittered(ike_rekey_s_) : 0;
+  ++stats_.rekeys;
+  Line l;
+  l << "IKEv2: the server rekeyed the IKE SA (" << encryption_name(f.suite.encryption, f.suite.key_bits) << ", " << dh_name(f.suite.group);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (f.suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(f.suite.addke[x]);
+  l << ")";
+  log(l.view());
+}
+
+void Ikev2Tunnel::finish_answer_child(Followup& f) {
+  ChildSa* child = install_child_keys(f.suite, f.our_spi, f.their_spi, false, f.material());
   if (!child) [[unlikely]] return;
-  if (our_cpi && !use_ipcomp(child, our_cpi, their_cpi, transform)) [[unlikely]] {
+  if (f.our_cpi && !use_ipcomp(child, f.our_cpi, f.their_cpi, f.transform)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
   current_ = child;
-  tsi_ = our_side;
-  tsr_ = server_side;
+  tsi_ = f.ours;
+  tsr_ = f.theirs;
   update_mtu();
   ++stats_.rekeys;
   Line l;
   l << "IKEv2: the server rekeyed the ESP SA; in 0x";
-  l.hex(our_spi, 8) << " out 0x";
-  l.hex(their_spi, 8);
+  l.hex(f.our_spi, 8) << " out 0x";
+  l.hex(f.their_spi, 8);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (f.suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(f.suite.addke[x]);
   log(l.view());
+}
+
+// The server's IKE_FOLLOWUP_KE (RFC 9370 2.2.4): the next additional key exchange of a CREATE_CHILD_SA this end answered, named by the
+// link this end gave. An unknown link, or a series that waited too long, is answered with STATE_NOT_FOUND; a KE that is not the method
+// negotiated for this exchange, or a value that fails its checks, with INVALID_SYNTAX, and the series is dropped.
+void Ikev2Tunnel::answer_followup(IkeSa& sa, const Header& h, const Payloads& p) {
+  const uint64_t now = env_.transport->now_ms();
+  if (answering_ && now >= answering_->deadline_ms) answering_ = UniquePointer<Followup>();
+  ConstByteView link;
+  bool have_link = false;
+  for (uint32_t i = 0; i < p.count && !have_link; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || n.type != kNotifyAdditionalKeyExchange) continue;
+    link = n.data;
+    have_link = true;
+  }
+  if (!answering_ || &sa != ike_.get() || !have_link || link.size() != answering_->link_bytes ||
+      !crypto::equal_constant_time(link.data(), answering_->link, answering_->link_bytes)) {
+    (void)respond_notify(sa, h, kNotifyStateNotFound, {});
+    return;
+  }
+  Followup& f = *answering_;
+  const uint16_t method = f.suite.addke[f.next];
+  const Payload* ke = p.find(kPayloadKe);
+  uint8_t shared[KeyExchange::kMaxSharedBytes];
+  const bool agreed = ke && p.count_of(kPayloadKe) == 1 && ke->body.size() >= 4 && get16(ke->body.data()) == method &&
+                      f.ke.respond(method, *env_.random, ke->body.subview(4), ByteView(shared)) && f.add(ConstByteView(shared, f.ke.shared_bytes()));
+  wipe_bytes(ByteView(shared));
+  if (!agreed) [[unlikely]] {
+    Line l;
+    l << "IKEv2: the server's additional key exchange ";
+    l.num(f.next + 1) << " (" << ke_method_name(method) << ") is invalid; its " << (f.ike ? "IKE" : "ESP") << " rekey is dropped";
+    log(l.view());
+    answering_ = UniquePointer<Followup>();
+    (void)respond_notify(sa, h, kNotifyInvalidSyntax, {});
+    return;
+  }
+  f.next = next_additional_ke(f.suite, f.next + 1);
+  const bool more = f.next < kMaxAdditionalKe;
+  if (more && !env_.random->fill(ByteView(f.link).first(f.link_bytes))) [[unlikely]] {
+    answering_ = UniquePointer<Followup>();
+    return;
+  }
+  build_.clear();
+  ChainBuilder chain(build_);
+  uint8_t ke_head[4] = {0, 0, 0, 0};
+  put16(ke_head, method);
+  bool ok = chain.add2(kPayloadKe, ConstByteView(ke_head), f.ke.public_value());
+  if (more) ok = ok && build_notify(&body_, 0, {}, kNotifyAdditionalKeyExchange, ConstByteView(f.link, f.link_bytes)) && chain.add(kPayloadNotify, body_.view());
+  ok = ok && respond(sa, h, chain.first(), build_.view());
+  f.ke.wipe();
+  if (!ok) [[unlikely]] {
+    answering_ = UniquePointer<Followup>();
+    return;
+  }
+  if (more) {
+    f.deadline_ms = now + kFollowupStateMs;
+    return;
+  }
+  UniquePointer<Followup> done = util::move(answering_);
+  if (done->ike) finish_answer_ike(*done);
+  else finish_answer_child(*done);
 }
 
 // ---------------------------------------------------------------- rekeying, liveness, deletion
@@ -3114,7 +3330,7 @@ bool Ikev2Tunnel::start_rekey_child(bool create) {
   }
   uint8_t spi[4];
   put32(spi, pending_.new_spi);
-  ok &= build_sa(&body_, kProtocolEsp, esp_proposals_, ConstByteView(spi), pfs_) && chain.add(kPayloadSa, body_.view());
+  ok &= build_sa(&body_, kProtocolEsp, esp_proposals_, ConstByteView(spi), pfs_, pfs_) && chain.add(kPayloadSa, body_.view());
   ok &= chain.add(kPayloadNonce, ConstByteView(pending_.nonce));
   if (pfs_) {
     uint8_t ke_head[4] = {0, 0, 0, 0};
@@ -3160,7 +3376,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
   if (!sa || !nonce || nonce->body.size() < 16 || nonce->body.size() > 256 || !parse_sa(sa->body, &in) ||
-      !accept_chosen(in, kProtocolEsp, esp_proposals_, pfs_, &suite, spi, &spi_bytes) || spi_bytes != 4) {
+      !accept_chosen(in, kProtocolEsp, esp_proposals_, pfs_, &suite, spi, &spi_bytes, pfs_) || spi_bytes != 4) {
     fail(TunnelError::Protocol, "the server's answer to an ESP rekey is malformed");
     return;
   }
@@ -3183,29 +3399,58 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
     return;
   }
-  if (const Payload* tsi = p.find(kPayloadTsi)) (void)parse_ts(tsi->body, &tsi_);
-  if (const Payload* tsr = p.find(kPayloadTsr)) (void)parse_ts(tsr->body, &tsr_);
-  ChildSa* child = install_child(suite, pending_.new_spi, get32(spi), true, ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
+  UniquePointer<Followup> f = UniquePointer<Followup>::make(alloc_);
+  const bool begun = f && f->begin(ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
   wipe_bytes(ByteView(shared));
+  if (!begun) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return;
+  }
+  f->create = create;
+  f->suite = suite;
+  f->our_spi = pending_.new_spi;
+  f->their_spi = get32(spi);
+  f->old_spi = pending_.old_spi;
+  f->our_cpi = compression > 0 ? pending_.new_cpi : 0;
+  f->their_cpi = compression > 0 ? their_cpi : 0;
+  f->transform = transform;
+  f->ours = tsi_;
+  f->theirs = tsr_;
+  if (const Payload* tsi = p.find(kPayloadTsi)) (void)parse_ts(tsi->body, &f->ours);
+  if (const Payload* tsr = p.find(kPayloadTsr)) (void)parse_ts(tsr->body, &f->theirs);
+  start_followup(util::move(f), p);
+}
+
+void Ikev2Tunnel::finish_rekey_child(Followup& f) {
+  if (f.first) {
+    finish_first_child(f);
+    return;
+  }
+  ChildSa* child = install_child_keys(f.suite, f.our_spi, f.their_spi, true, f.material());
   if (!child) [[unlikely]] {
     fail(TunnelError::Internal, "the ESP keys could not be made");
     return;
   }
-  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi, transform)) [[unlikely]] {
+  if (f.our_cpi && !use_ipcomp(child, f.our_cpi, f.their_cpi, f.transform)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
+  tsi_ = f.ours;
+  tsr_ = f.theirs;
   current_ = child;
   update_mtu();
-  if (!create) {
-    want_delete_child_ = pending_.old_spi;
+  followup_failures_ = 0;
+  if (!f.create) {
+    want_delete_child_ = f.old_spi;
     ++stats_.rekeys;
   }
   Line l;
-  l << "IKEv2: ESP SA " << (create ? "created" : "rekeyed") << "; in 0x";
+  l << "IKEv2: ESP SA " << (f.create ? "created" : "rekeyed") << "; in 0x";
   l.hex(child->in.spi(), 8) << " out 0x";
   l.hex(child->out.spi(), 8);
-  if (pfs_) l << ", PFS " << dh_name(suite.group);
+  if (pfs_) l << ", PFS " << dh_name(f.suite.group);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (f.suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(f.suite.addke[x]);
   if (child->cpi_out) l << ", IPComp " << ipcomp_name(child->ipcomp);
   log(l.view());
 }
@@ -3242,7 +3487,7 @@ void Ikev2Tunnel::handle_first_child_response(const Payloads& p) {
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
   if (!sa || !nonce || nonce->body.size() < 16 || nonce->body.size() > 256 || !parse_sa(sa->body, &in) ||
-      !accept_chosen(in, kProtocolEsp, esp_proposals_, pfs_, &suite, spi, &spi_bytes) || spi_bytes != 4) [[unlikely]] {
+      !accept_chosen(in, kProtocolEsp, esp_proposals_, pfs_, &suite, spi, &spi_bytes, pfs_) || spi_bytes != 4) [[unlikely]] {
     fail(TunnelError::Protocol, "the server's answer creating the first ESP SA is malformed");
     return;
   }
@@ -3277,16 +3522,38 @@ void Ikev2Tunnel::handle_first_child_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
     return;
   }
-  ChildSa* child = install_child(suite, pending_.new_spi, get32(spi), true, ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
+  // (With additional key exchanges chosen, RFC 9370 2.2.4, the ESP SA follows their IKE_FOLLOWUP_KE exchanges: finish_rekey_child.)
+  UniquePointer<Followup> f = UniquePointer<Followup>::make(alloc_);
+  const bool begun = f && f->begin(ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
   wipe_bytes(ByteView(shared));
+  if (!begun) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return;
+  }
+  f->first = f->create = true;
+  f->suite = suite;
+  f->our_spi = pending_.new_spi;
+  f->their_spi = get32(spi);
+  f->our_cpi = compression > 0 ? pending_.new_cpi : 0;
+  f->their_cpi = compression > 0 ? their_cpi : 0;
+  f->transform = transform;
+  f->ours = tsi_;
+  f->theirs = tsr_;
+  start_followup(util::move(f), p);
+}
+
+// The first ESP SA after a childless IKE_AUTH, once its keys are known (handle_first_child_response, or the last IKE_FOLLOWUP_KE).
+void Ikev2Tunnel::finish_first_child(Followup& f) {
+  ChildSa* child = install_child_keys(f.suite, f.our_spi, f.their_spi, true, f.material());
   if (!child) [[unlikely]] {
     fail(TunnelError::Internal, "the ESP keys could not be made");
     return;
   }
-  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi, transform)) [[unlikely]] {
+  if (f.our_cpi && !use_ipcomp(child, f.our_cpi, f.their_cpi, f.transform)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
+  const Suite suite = f.suite;
   (void)connected(child, suite, first_addresses_);
 }
 
@@ -3301,7 +3568,7 @@ bool Ikev2Tunnel::start_rekey_ike() {
   put64(spi, pending_.new_ike_spi);
   uint8_t ke_head[4] = {0, 0, 0, 0};
   put16(ke_head, static_cast<uint32_t>(group));
-  if (!build_sa(&body_, kProtocolIke, ike_proposals_, ConstByteView(spi), true) || !chain.add(kPayloadSa, body_.view()) ||
+  if (!build_sa(&body_, kProtocolIke, ike_proposals_, ConstByteView(spi), true, true) || !chain.add(kPayloadSa, body_.view()) ||
       !chain.add(kPayloadNonce, ConstByteView(pending_.nonce)) || !chain.add2(kPayloadKe, ConstByteView(ke_head), pending_.dh.public_value()))
     [[unlikely]] return false;
   return send_request(*ike_, Purpose::RekeyIke, kExchangeCreateChild, chain.first(), build_.view());
@@ -3331,7 +3598,7 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
   if (!sa || !nonce || !ke || nonce->body.size() < 16 || nonce->body.size() > 256 || ke->body.size() < 4 || !parse_sa(sa->body, &in) ||
-      !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes) || spi_bytes != 8 || suite.group != pending_.dh.group() ||
+      !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || spi_bytes != 8 || suite.group != pending_.dh.group() ||
       get16(ke->body.data()) != static_cast<uint32_t>(suite.group)) {
     fail(TunnelError::Protocol, "the server's answer to an IKE rekey is malformed");
     return;
@@ -3343,20 +3610,32 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
     return;
   }
   pending_.dh.wipe();
-  UniquePointer<IkeSa> fresh = UniquePointer<IkeSa>::make(alloc_, alloc_);
-  if (!fresh) [[unlikely]] {
-    wipe_bytes(ByteView(shared));
+  UniquePointer<Followup> f = UniquePointer<Followup>::make(alloc_);
+  const bool begun = f && f->begin(ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
+  wipe_bytes(ByteView(shared));
+  if (!begun) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
-  fresh->spi_i = pending_.new_ike_spi;
-  fresh->spi_r = (uint64_t{get32(spi)} << 32) | get32(spi + 4);
+  f->ike = true;
+  f->suite = suite;
+  f->spi_i = pending_.new_ike_spi;
+  f->spi_r = (uint64_t{get32(spi)} << 32) | get32(spi + 4);
+  start_followup(util::move(f), p);
+}
+
+void Ikev2Tunnel::finish_rekey_ike(Followup& f) {
+  UniquePointer<IkeSa> fresh = UniquePointer<IkeSa>::make(alloc_, alloc_);
+  if (!fresh) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return;
+  }
+  fresh->spi_i = f.spi_i;
+  fresh->spi_r = f.spi_r;
   fresh->initiator = true;
-  fresh->suite = suite;
-  const bool ok = derive_ike(*fresh, ike_->suite.prf, ConstByteView(ike_->sk_d, ike_->prf_bytes), ConstByteView(shared, shared_bytes),
-                             ConstByteView(pending_.nonce), nonce->body, ConstByteView(pending_.nonce), nonce->body);
-  wipe_bytes(ByteView(shared));
-  if (!ok) [[unlikely]] {
+  fresh->suite = f.suite;
+  // SKEYSEED = prf(SK_d (old), g^ir (new) | Ni | Nr [| SK(1) | ... | SK(n)]) (RFC 7296 2.18, RFC 9370 2.2.4).
+  if (!derive_ike(*fresh, ike_->suite.prf, ConstByteView(ike_->sk_d, ike_->prf_bytes), f.material(), {}, {}, f.ni(), f.nr())) [[unlikely]] {
     fail(TunnelError::Internal, "the IKE keys could not be made");
     return;
   }
@@ -3365,10 +3644,127 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
   ike_->next_request_id = 0;
   want_delete_old_ike_ = true;
   ike_rekey_at_ms_ = ike_rekey_s_ ? env_.transport->now_ms() + jittered(ike_rekey_s_) : 0;
+  followup_failures_ = 0;
   ++stats_.rekeys;
   Line l;
-  l << "IKEv2: IKE SA rekeyed (" << encryption_name(suite.encryption, suite.key_bits) << ", " << dh_name(suite.group) << ")";
+  l << "IKEv2: IKE SA rekeyed (" << encryption_name(f.suite.encryption, f.suite.key_bits) << ", " << dh_name(f.suite.group);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (f.suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(f.suite.addke[x]);
+  l << ")";
   log(l.view());
+}
+
+// After the answer to this end's CREATE_CHILD_SA: the new SA at once, or first the additional key exchanges the server chose, one
+// IKE_FOLLOWUP_KE each in the order of their types, the first carrying the link of the server's ADDITIONAL_KEY_EXCHANGE (RFC 9370 2.2.4).
+void Ikev2Tunnel::start_followup(UniquePointer<Followup> f, const Payloads& p) {
+  f->next = next_additional_ke(f->suite, 0);
+  if (f->next >= kMaxAdditionalKe) {
+    if (f->ike) finish_rekey_ike(*f);
+    else finish_rekey_child(*f);
+    return;
+  }
+  followup_ = util::move(f);
+  if (!followup_->take_link(p)) [[unlikely]] {
+    followup_failed("the server chose additional key exchanges but named no IKE_FOLLOWUP_KE (ADDITIONAL_KEY_EXCHANGE)");
+    return;
+  }
+  (void)send_followup();
+}
+
+bool Ikev2Tunnel::send_followup() {
+  Followup& f = *followup_;
+  if (!f.ke.generate(f.suite.addke[f.next], *env_.random)) [[unlikely]] {
+    fail(TunnelError::Internal, "no key for the additional key exchange");
+    return false;
+  }
+  build_.clear();
+  ChainBuilder chain(build_);
+  uint8_t ke_head[4] = {0, 0, 0, 0};
+  put16(ke_head, f.ke.method());
+  if (!chain.add2(kPayloadKe, ConstByteView(ke_head), f.ke.public_value()) ||
+      !build_notify(&body_, 0, {}, kNotifyAdditionalKeyExchange, ConstByteView(f.link, f.link_bytes)) || !chain.add(kPayloadNotify, body_.view()))
+    [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return false;
+  }
+  return send_request(*ike_, Purpose::FollowupKe, kExchangeFollowupKe, chain.first(), build_.view());
+}
+
+void Ikev2Tunnel::handle_followup_response(const Payloads& p) {
+  if (!followup_) [[unlikely]] return;
+  Followup& f = *followup_;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || !notify_is_error(n.type)) continue;
+    // (STATE_NOT_FOUND: the server dropped the series, RFC 9370 2.2.4; any other error ends it the same way)
+    Line why;
+    why << "the server answered " << notify_name(n.type);
+    followup_failed(why.view());
+    return;
+  }
+  // RFC 9370 2.2.4: exactly one KE, of the method negotiated for this exchange.
+  const Payload* ke = p.find(kPayloadKe);
+  if (!ke || p.count_of(kPayloadKe) != 1 || ke->body.size() < 4 || get16(ke->body.data()) != f.ke.method() || ke->body.size() - 4 != f.ke.peer_bytes())
+    [[unlikely]] {
+    followup_failed("the server's key exchange is malformed");
+    return;
+  }
+  uint8_t shared[KeyExchange::kMaxSharedBytes];
+  const uint16_t method = f.ke.method();
+  const bool kept = f.ke.complete(ke->body.subview(4), ByteView(shared)) && f.add(ConstByteView(shared, f.ke.shared_bytes()));
+  wipe_bytes(ByteView(shared));
+  f.ke.wipe();
+  if (!kept) [[unlikely]] {
+    followup_failed("the server's key exchange value is invalid");
+    return;
+  }
+  Line l;
+  l << "IKEv2: additional key exchange ";
+  l.num(f.next + 1) << " (" << ke_method_name(method) << ") of the " << (f.ike ? "IKE" : "ESP") << " rekey done";
+  log(l.view());
+  f.next = next_additional_ke(f.suite, f.next + 1);
+  if (f.next < kMaxAdditionalKe) {
+    if (!f.take_link(p)) [[unlikely]] {
+      followup_failed("the server named no next IKE_FOLLOWUP_KE (ADDITIONAL_KEY_EXCHANGE)");
+      return;
+    }
+    (void)send_followup();
+    return;
+  }
+  UniquePointer<Followup> done = util::move(followup_);
+  if (done->ike) finish_rekey_ike(*done);
+  else finish_rekey_child(*done);
+}
+
+// This end's series failed (RFC 9370 2.2.4): it is dropped, and the rekey is tried again with a new CREATE_CHILD_SA; after
+// kFollowupTries in a row the IKE SA is deleted.
+void Ikev2Tunnel::followup_failed(StringView why) {
+  if (!followup_) return;
+  const bool ike = followup_->ike, create = followup_->create, first = followup_->first;
+  followup_ = UniquePointer<Followup>();
+  if (first) [[unlikely]] {
+    // (still connecting: the connection fails)
+    Line l;
+    l << "the additional key exchanges of the first ESP SA failed (" << why << ")";
+    fail(TunnelError::Protocol, l.view());
+    return;
+  }
+  Line l;
+  l << "IKEv2: the additional key exchanges of the " << (ike ? "IKE" : "ESP") << (create ? " SA creation" : " rekey") << " failed (" << why << ")";
+  if (++followup_failures_ >= kFollowupTries) {
+    l << "; giving up";
+    log(l.view());
+    // (the delete goes out first; the tunnel fails a moment later, once it has left)
+    if (ike_ && send_delete_ike(*ike_)) give_up_at_ms_ = env_.transport->now_ms() + 200;
+    else fail(TunnelError::Protocol, "the additional key exchanges of the rekeys keep failing (RFC 9370)");
+    return;
+  }
+  l << "; trying again";
+  log(l.view());
+  const uint64_t now = env_.transport->now_ms();
+  if (ike) ike_rekey_at_ms_ = now + 2000;
+  else if (create) want_create_child_ = true;
+  else if (current_) current_->rekey_at_ms = now + 2000;
 }
 
 bool Ikev2Tunnel::send_delete_child(uint32_t inbound_spi) {
@@ -3475,6 +3871,8 @@ void Ikev2Tunnel::timers() {
     // Reauthentication (RFC 4478): a new IKE SA from the start; the old one is deleted first (break-before-make).
     log("IKEv2: the server asked for reauthentication; signing in again");
     reauth_at_ms_ = 0;
+    followup_ = UniquePointer<Followup>();
+    answering_ = UniquePointer<Followup>();
     (void)send_delete_ike(*ike_);
     pending_.purpose = Purpose::None;
     for (UniquePointer<ChildSa>& c : children_)
@@ -3505,6 +3903,12 @@ void Ikev2Tunnel::timers() {
     local_address_ = here;
     want_update_ = true;
   }
+  if (answering_ && now >= answering_->deadline_ms) answering_ = UniquePointer<Followup>();   // (the server's series waited too long)
+  if (give_up_at_ms_ && now >= give_up_at_ms_) {
+    give_up_at_ms_ = 0;
+    fail(TunnelError::Protocol, "the additional key exchanges of the rekeys keep failing (RFC 9370)");
+    return;
+  }
   if (current_ && current_->rekey_at_ms && now >= current_->rekey_at_ms) want_rekey_child_ = true;
   if (current_ && !current_->suite.esn && current_->out.sent() >= 0xF0000000ull) want_rekey_child_ = true;
   if (ike_rekey_at_ms_ && now >= ike_rekey_at_ms_) want_rekey_ike_ = true;
@@ -3527,14 +3931,12 @@ void Ikev2Tunnel::timers() {
     } else if (want_create_child_) {
       want_create_child_ = false;
       if (!start_rekey_child(true)) fail(TunnelError::Internal, "the ESP SA could not be requested");
-    } else if (want_rekey_ike_) {
+    } else if (want_rekey_ike_ && !answering_) {
+      // (not while a rekey of the server's waits for its IKE_FOLLOWUP_KE exchanges, RFC 9370 2.2.4)
       want_rekey_ike_ = false;
       ike_rekey_at_ms_ = 0;
-      // An IKE SA made with additional key exchanges is not rekeyed with CREATE_CHILD_SA, which would need them again in
-      // IKE_FOLLOWUP_KE (RFC 9370 2.2.4, not done here): it is replaced by reauthentication, whose IKE_INTERMEDIATE exchanges run them.
-      if (ike_->suite.has_addke()) reauth_at_ms_ = now;
-      else if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
-    } else if (want_rekey_child_ && current_) {
+      if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
+    } else if (want_rekey_child_ && current_ && !answering_) {
       want_rekey_child_ = false;
       current_->rekey_at_ms = 0;
       if (!start_rekey_child(false)) fail(TunnelError::Internal, "the ESP rekey could not be requested");
