@@ -25,14 +25,28 @@
 //             before this end's last flight; with TLS 1.3 only the protected success indication (one 0x00 byte of application data)
 //             makes EAP-Success believable. MSK = the first 64 bytes of the key material (RFC 5216 2.3, RFC 9190 2.3).
 //   PEAPv0    [MS-PEAP] (v20240423): phase 1 is EAP-TLS with type 25 (3.1.5.4; with TLS 1.3 the key material comes from the exporter
-//             with context 0x19, RFC 9427 2.1); phase 2 carries the inner method (IInnerMethod: EAP-MSCHAPv2) compressed as 3.1.5.6 says,
-//             the Capabilities method (2.2.8.3, phase 2 fragmentation offered), an Expanded Nak for SoH (2.2.8.2; SoH is not sent), and
+//             with context 0x19, RFC 9427 2.1); phase 2 carries the inner method compressed as 3.1.5.6 says (IInnerMethod: EAP-MSCHAPv2
+//             or EAP-GTC; or EAP-TLS, which this class runs itself as a second TlsPeer with TlsPeerConfig::inner_identity: Windows'
+//             "Smart card or other certificate" inside PEAP, its ISK the inner MSK's first 32 bytes, 3.1.5.5.2.2), the Capabilities
+//             method (2.2.8.3, phase 2 fragmentation offered), an Expanded Nak for SoH (2.2.8.2; see below), and
 //             the EAP TLV Extensions method (2.2.8.1) with the Result TLV and the Cryptobinding TLV, processed as 3.2.5.4.7 lists it.
 //             Crypto binding (3.1.5.5): TK from phase 1, ISK from the inner method, IPMK and CMK by PRF+, the Compound MAC over the TLV,
 //             the EAP type and the PEAP start packet's Outer TLVs; the keys (3.1.5.7) are the CSK when the binding was done, else the
 //             TLS key material. Fast reconnect (3.1.5.5.2.2, 3.2.5.4.7 step 4): when the TLS session was resumed, a Result TLV before
 //             any inner method is accepted, the IPMK and CMK being the TK's first 40 and next 20 bytes; without a resumed session (or
 //             with allow_fast_reconnect off) it is answered with a failure Result TLV. SoH is not sent (an Expanded Nak).
+//   PEAPv1    draft-josefsson-pppext-eap-tls-eap-05 (with TlsPeerConfig::peap_max_version 1): the server's start packet names its highest
+//             version and this end answers with the lower of it and its own (every response then carries it); phase 2 carries whole EAP
+//             packets (no compression); the server ends phase 2 with a tunneled EAP-Success or EAP-Failure (believed only after the inner
+//             method finished; answered with an empty PEAP response, as wpa_supplicant does) or with a Result TLV as in version 0 (no
+//             crypto binding: [MS-PEAP]'s binding is version 0's). Keys: TLS-PRF(master secret, "client PEAP encryption",
+//             client.random | server.random) as the draft says, or with peap_v1_eap_label the "client EAP encryption" that hostapd's
+//             servers use; with TLS 1.3, RFC 9427's exporter as for version 0.
+// Statement of Health ([MS-PEAP] 2.2.8.2, [MS-SOH]) is not sent: an SoH request is answered with the Expanded Nak of 3.2.5.4.5 (what a
+// peer with isSoHEnabled false sends, and what Windows 10 and 11, which have no NAP agent, send). NAP was deprecated in Windows Server
+// 2012 R2 and removed from Windows Server 2016 and Windows 10; an SoH from this system could only carry its own name and version and no
+// System Health Agent data, which a NAP server treats as a client that is not NAP-capable, the same outcome as the Nak, while a
+// fabricated antivirus or firewall state would be a lie. A mandatory SoH TLV (2.2.4) discards the request, as the specification says.
 //   EAP-TTLS  version 0, RFC 5281 (TLS 1.3: RFC 9427): once the handshake is done this end speaks first, with the AVPs ITtlsInner makes
 //             from the implicit challenge ("ttls challenge", 17 bytes: RFC 5281 11.1); the server's AVPs go to it in turn. MSK: TLS-PRF
 //             (master secret, "ttls keying material", client.random | server.random) (RFC 5281 8), with TLS 1.3 the exporter of RFC 9427
@@ -78,7 +92,8 @@ class IServerCheck {
   ~IServerCheck() = default;
 };
 
-// PEAP's inner method ([MS-PEAP] 3.2.5.4.2): EAP-MSCHAPv2 in practice.
+// PEAP's inner method ([MS-PEAP] 3.2.5.4.2): the Identity, and EAP-MSCHAPv2 or EAP-GTC. (Inner EAP-TLS is run by TlsPeer itself; the
+// Identity still comes from here.)
 class IInnerMethod {
  public:
   // One inner request, decompressed ([MS-PEAP] 3.1.5.6): its identifier, type and data. The response's type octet and data (no header:
@@ -122,7 +137,10 @@ struct TlsPeerConfig {
   TlsSessionCache* sessions = nullptr;              // sessions to resume and keep (null: none)
   const char* session_name = nullptr;               // what they are kept under (never sent); with `sessions`
   bool allow_fast_reconnect = true;                 // PEAP: accept a Result TLV without an inner method after a resumed session
-  uint8_t inner_type = kTypeMsChapV2;               // the inner method's EAP type (InnerEapType, 3.2.3)
+  uint8_t inner_type = kTypeMsChapV2;               // the inner method's EAP type (InnerEapType, 3.2.3): MS-CHAPv2, GTC or TLS
+  const tls::ClientIdentity* inner_identity = nullptr;   // PEAP with inner EAP-TLS: the certificate and key it signs in with (required)
+  uint8_t peap_max_version = 0;                     // PEAP: the highest version spoken (0, Windows' and FreeRADIUS'; or 1)
+  bool peap_v1_eap_label = false;                   // PEAPv1 keys with "client EAP encryption" (hostapd) instead of the draft's label
   uint32_t fragment_bytes = 1000;                   // the most TLS data in one response (200 to 16384)
   bool require_crypto_binding = false;              // PEAP: refuse a server that does not do crypto binding (isCryptoRequired)
   uint32_t handshake_timeout_ms = 10 * 60 * 1000;   // (the carrier's own sign-in timer is what normally ends a dead conversation)
@@ -160,6 +178,9 @@ class TlsPeer {
   bool resumed() const { return resumed_; }                  // the TLS session was resumed
   bool fast_reconnect() const { return fast_reconnect_; }    // PEAP: the server skipped the inner method on the resumed session
   bool inner_failed() const { return inner_failed_; }        // PEAP: the server's Result TLV said failure
+  uint8_t peap_version() const { return peap_version_; }     // PEAP: the version agreed (0 or 1)
+  // PEAP with inner EAP-TLS: what that one used ("EAP-TLS (TLS 1.3, ...)"), once its handshake is done (else empty).
+  StringView inner_description() const;
   uint16_t tls_version() const { return tls_version_; }      // 0x0303 or 0x0304 once the handshake is done
   TunnelError error() const { return error_; }
   StringView error_text() const { return error_text_.view(); }
@@ -187,11 +208,17 @@ class TlsPeer {
   void forget_session();
   StringView method_name() const;
   Status ttls_data(ConstByteView avps);
+  bool seal_response(uint8_t identifier, ConstByteView typed);
+  Status inner_tls_step(uint8_t identifier, ConstByteView body);
+  bool inner_done(uint8_t (&isk)[32]);
+  Status v1_result(bool success);
 
   allocators::IAllocator& allocator_;
   TlsPeerConfig config_;
   UniquePointer<Tls> tls_;
+  UniquePointer<TlsPeer> inner_tls_;   // PEAP's inner EAP-TLS
   uint8_t method_ = 0;
+  uint8_t peap_version_ = 0;
   uint8_t identifier_ = 0;
   Peap peap_ = Peap::Phase1;
   ByteBuffer in_;              // a TLS message set being put together from the server's fragments

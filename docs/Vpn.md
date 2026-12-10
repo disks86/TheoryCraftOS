@@ -32,7 +32,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
+| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 and PEAPv1 (MSCHAPv2, GTC or EAP-TLS inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem) and as additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
@@ -83,10 +83,21 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   announces it, IKE_AUTH sets up only the IKE SA and the first ESP SA follows in a CREATE_CHILD_SA, with PFS when the `esp` proposals
   carry a group (`auto` uses it only then). EAP-TTLS changes an expired MS-CHAPv2 password (MS-CHAP-Error 648) with RADIUS's
   MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW attributes (RFC 2548); RFC 5281 defines no mechanism of its own, so this works with servers that
-  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
-  mandatory SoH TLV leaves the request unanswered), and only PEAP version 0 is spoken; ML-KEM is not used as the main IKE_SA_INIT key
-  exchange. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the subnet's mask there),
-  not as a route.
+  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health: an SoH request is answered with an Expanded Nak, and a
+  mandatory SoH TLV leaves the request unanswered, as Windows 10 and 11 do (the NAP agent that produced SoH was removed with Windows
+  Server 2016 and Windows 10; an honest SoH without System Health Agents carries nothing a policy could use, so NPS treats it as the
+  Nak). PEAP version 1 (`peap_version` 1, draft-josefsson-pppext-eap-tls-eap-05) is used when the server offers it: whole EAP packets
+  inside, the tunneled EAP-Success, keys with "client PEAP encryption" (`peap_v1_label` `eap` for hostapd's "client EAP encryption");
+  it has no crypto binding, so `peap_cryptobinding` 1 refuses it. Version 0 is the default (Windows speaks nothing else). `eap_inner`
+  `tls` runs EAP-TLS inside PEAP with `cert` (PEAP-TLS); its ISK is the inner MSK's first 32 bytes. ML-KEM as the main key exchange
+  (mlkem512/768/1024 in `ike` and `esp`): ML-KEM-768 and ML-KEM-1024 make IKE_SA_INIT too large for a UDP datagram without IP
+  fragmentation (the draft's 2.1), which this network stack neither sends nor reassembles, so over UDP they are offered only in rekeys;
+  a list with nothing else goes over TCP (`tcp` fallback or always) or is refused. A malformed ML-KEM ciphertext in a rekey deletes the
+  IKE SA, as the draft requires. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the
+  subnet's mask there), not as a route. Windows RRAS gives split-tunnel routes and the DNS suffix through DHCPINFORM over the tunnel
+  (option 249 classless routes, option 15), which Windows clients send after connecting; this client does not send DHCPINFORM, so
+  with RRAS only the traffic selectors and INTERNAL_IP4_SUBNET give routes (not done: it needs a DHCP exchange inside the tunnel and
+  a way to change a connected tunnel's routes).
 - **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
   transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
   offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
@@ -125,7 +136,8 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   (the receiver cannot count the key changes it missed, as with Windows and Linux); a flushed frame right after a loss is taken at once.
 - **PPP's EAP-TLS and PEAP** (`ppp_auth` `eap-tls`, `peap`; Windows RRAS/NPS "Smart card or other certificate" and "Protected EAP"):
   EAP-TLS follows RFC 5216 with TLS 1.2 and RFC 9190 with TLS 1.3 (the exporter's keys, the protected success indication, without which
-  an EAP-Success is refused); PEAP is PEAPv0 with EAP-MSCHAPv2 inside as [MS-PEAP] gives it: the Result and Cryptobinding TLVs (the
+  an EAP-Success is refused); PEAP is PEAPv0 as [MS-PEAP] gives it, with EAP-MSCHAPv2 (default), EAP-GTC or EAP-TLS inside (`eap_inner`
+  mschapv2, gtc or tls; GTC only inside PEAP, never in the clear): the Result and Cryptobinding TLVs (the
   Compound MAC over the start packet's Outer TLVs, the IPMK/CMK chain from the inner method's keys, the session key from the CSK), the
   Capabilities request answered, Statement of Health declined with a Nak, an expired password changed in place as outside PEAP. PEAP
   with TLS 1.3 takes its keys as RFC 9427 says. `peap_crypto_binding` `require` refuses a server without crypto binding (Windows'
@@ -134,9 +146,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   else the user is asked about its fingerprint; it must name `eap_server_name` (default: the server's host name; set it when the server
   is given by address, `*` for any name). The certificate for EAP-TLS is the profile's `cert` with the `private_key` secret; L2TP
   uses the same one for IPsec and for EAP-TLS, as there is one per profile. MPPE's master keys and SSTP's HLAK come from the MSK
-  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). Not done: TLS session resumption inside EAP, and with it PEAP fast reconnect (a
-  Result before any inner method is answered with a failure Result, [MS-PEAP] 3.2.5.4.7), and SoH; PEAPv1 and inner methods other than
-  EAP-MSCHAPv2 are Nak-ed. The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
+  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). PEAPv1 (`peap_version` 1, `peap_v1_label`) as for IKEv2. PEAP fast reconnect
+  (a Result before any inner method) is answered with a failure Result ([MS-PEAP] 3.2.5.4.7); Statement of Health is declined as for
+  IKEv2 (see there). The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
   method's data, the server-certificate check (`IServerCheck`) and the inner method (`IInnerMethod`) from its user.
 - **WireGuard:** only the first address of each family is used.
 

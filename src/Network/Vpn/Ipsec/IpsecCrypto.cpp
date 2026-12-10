@@ -70,6 +70,7 @@ bool dh_group_known(DhGroup g) {
   return g == DhGroup::Modp1024 || g == DhGroup::Modp1536 || g == DhGroup::Modp2048 || g == DhGroup::Modp3072 || g == DhGroup::Modp4096 ||
          g == DhGroup::Ecp256 || g == DhGroup::Ecp384 || g == DhGroup::Ecp521 || g == DhGroup::Curve25519;
 }
+bool ike_group_known(DhGroup g) { return dh_group_known(g) || g == DhGroup::MlKem512 || g == DhGroup::MlKem768 || g == DhGroup::MlKem1024; }
 uint32_t dh_public_bytes(DhGroup g) {
   switch (g) {
     case DhGroup::Modp1024: return 128;
@@ -81,6 +82,9 @@ uint32_t dh_public_bytes(DhGroup g) {
     case DhGroup::Ecp384: return 96;
     case DhGroup::Ecp521: return 132;
     case DhGroup::Curve25519: return 32;
+    case DhGroup::MlKem512:
+    case DhGroup::MlKem768:
+    case DhGroup::MlKem1024:
     case DhGroup::None: return 0;
   }
   return 0;
@@ -96,6 +100,9 @@ uint32_t dh_shared_bytes(DhGroup g) {
     case DhGroup::Ecp384: return 48;
     case DhGroup::Ecp521: return 66;
     case DhGroup::Curve25519: return 32;
+    case DhGroup::MlKem512:
+    case DhGroup::MlKem768:
+    case DhGroup::MlKem1024:
     case DhGroup::None: return 0;
   }
   return 0;
@@ -132,6 +139,9 @@ const char* dh_name(DhGroup g) {
     case DhGroup::Ecp384: return "ECP-384";
     case DhGroup::Ecp521: return "ECP-521";
     case DhGroup::Curve25519: return "Curve25519";
+    case DhGroup::MlKem512: return "ML-KEM-512";
+    case DhGroup::MlKem768: return "ML-KEM-768";
+    case DhGroup::MlKem1024: return "ML-KEM-1024";
     case DhGroup::None: return "none";
   }
   return "none";
@@ -282,6 +292,16 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
     for (const NamedGroup& g : kGroups)
       if (token.equals_ignore_case(g.name)) {
         add_unique(out->groups, &out->group_count, g.group);
+        known = true;
+      }
+    // ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem 2.1), IKEv2 only.
+    for (const NamedKem& k : kKems)
+      if (k.method != ikev2_id::kKeNone && token.equals_ignore_case(k.name)) {
+        if (ikev1) [[unlikely]] {
+          *why = "IKEv1 has no ML-KEM key exchange";
+          return false;
+        }
+        add_unique(out->groups, &out->group_count, static_cast<DhGroup>(k.method));
         known = true;
       }
     if (token.equals_ignore_case("esn")) {
@@ -679,12 +699,7 @@ bool ke_is_mlkem(uint16_t method) {
   return mlkem_set(method, &set);
 }
 bool ke_method_known(uint16_t method) { return ke_is_mlkem(method) || dh_group_known(static_cast<DhGroup>(method)); }
-const char* ke_method_name(uint16_t method) {
-  if (method == ikev2_id::kKeMlKem512) return "ML-KEM-512";
-  if (method == ikev2_id::kKeMlKem768) return "ML-KEM-768";
-  if (method == ikev2_id::kKeMlKem1024) return "ML-KEM-1024";
-  return dh_name(static_cast<DhGroup>(method));
-}
+const char* ke_method_name(uint16_t method) { return dh_name(static_cast<DhGroup>(method)); }
 
 void KeyExchange::wipe() {
   dh_.wipe();

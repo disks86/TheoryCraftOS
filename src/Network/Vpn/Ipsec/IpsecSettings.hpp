@@ -34,7 +34,13 @@
 //   remote_id           (common) the identity the server must show; also the name its certificate must carry. Default: the server's
 //                       host name (or address), which the certificate is checked against; the IDr itself is then not checked.
 //   eap_identity        the EAP identity (default: `user`; for EAP-TLS without a user, the certificate's common name).
-//   eap_inner           the method inside the tunnel: PEAP "mschapv2" (default) or "gtc"; EAP-TTLS "mschapv2" (default) or "pap".
+//   eap_inner           the method inside the tunnel: PEAP "mschapv2" (default), "gtc" or "tls" (EAP-TLS with `cert` and private_key:
+//                       Windows' "Smart card or other certificate" inside PEAP); EAP-TTLS "mschapv2" (default) or "pap".
+//   peap_version        the highest PEAP version spoken: "0" (default: [MS-PEAP], what Windows and FreeRADIUS speak) or "1"
+//                       (draft-josefsson-pppext-eap-tls-eap-05: whole EAP packets inside, a tunneled EAP-Success, no crypto binding),
+//                       used when the server offers it.
+//   peap_v1_label       PEAPv1's key label: "peap" (default: "client PEAP encryption", as the draft says) or "eap" ("client EAP
+//                       encryption", which hostapd's servers use).
 //   eap_anonymous_identity  PEAP / EAP-TTLS: the identity sent outside the tunnel ("anonymous@example.com"); the real one
 //                       (eap_identity) goes inside. Default: eap_identity.
 //   peap_cryptobinding  "1": refuse a PEAP server that sends no cryptobinding TLV (default "0": it is used when the server sends one).
@@ -53,7 +59,12 @@
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
-//                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only).
+//                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only), and for
+//                       IKEv2 mlkem512 mlkem768 mlkem1024: ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem), in
+//                       IKE_SA_INIT and the rekeys (CREATE_CHILD_SA). Over UDP, ML-KEM-768 and ML-KEM-1024 are left out of IKE_SA_INIT
+//                       (the draft's 2.1: too large without IP fragmentation, which this end does not do; IKE fragmentation does not
+//                       cover IKE_SA_INIT) and offered in the rekeys only; a list with nothing else goes over TCP (tcp fallback or
+//                       always) or is refused. In `esp`, an ML-KEM name is the PFS key exchange of ESP rekeys.
 //                       IKEv2 additional key exchanges (RFC 9370), for a key that a quantum computer breaking the group cannot
 //                       recover: "ke1_<method>" .. "ke7_<method>" in a proposal, the method mlkem512, mlkem768, mlkem1024 (ML-KEM,
 //                       FIPS 203, as draft-ietf-ipsecme-ikev2-mlkem uses it) or a group above, several per number to let the server
@@ -98,6 +109,8 @@ constexpr const char* kEapServerName = "eap_server_name";
 constexpr const char* kEapInner = "eap_inner";
 constexpr const char* kEapAnonymousIdentity = "eap_anonymous_identity";
 constexpr const char* kPeapCryptobinding = "peap_cryptobinding";
+constexpr const char* kPeapVersion = "peap_version";
+constexpr const char* kPeapV1Label = "peap_v1_label";
 constexpr const char* kMobike = "mobike";
 constexpr const char* kIpcomp = "ipcomp";
 constexpr const char* kIpcompTransforms = "ipcomp_transforms";

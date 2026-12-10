@@ -392,7 +392,7 @@ bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& 
   if (protocol != kProtocolIke && prf_n != 0) [[unlikely]] return false;
   if (is_aead(s.encryption) ? integ != 0 : (integ != 1 || s.integrity == Integrity::None)) [[unlikely]] return false;
   if (need_group && dh != 1) [[unlikely]] return false;
-  if (dh == 1 && !dh_group_known(s.group)) [[unlikely]] return false;
+  if (dh == 1 && !ike_group_known(s.group)) [[unlikely]] return false;
   for (uint32_t n = 0; n < ours.count; ++n) {
     const Proposal& o = ours.items[n];
     if (!cipher_in(o, s.encryption, s.key_bits)) continue;
@@ -448,7 +448,7 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
           offered_group = true;
           if (t.id == 0) none_group = true;
           const DhGroup g = static_cast<DhGroup>(t.id);
-          if (!have_group && t.id != 0 && dh_group_known(g) && in_list(o.groups, o.group_count, g)) s.group = g, have_group = true;
+          if (!have_group && t.id != 0 && ike_group_known(g) && in_list(o.groups, o.group_count, g)) s.group = g, have_group = true;
         } else if (t.type == ikev2_id::kTransformEsn) {
           offered_esn = true;
           if (!have_esn && ((t.id == 1 && o.esn_on) || (t.id == 0 && (o.esn_off || !o.esn_on)))) s.esn = t.id == 1, have_esn = true;

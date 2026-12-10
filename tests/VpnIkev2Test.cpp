@@ -1286,6 +1286,39 @@ static void test_ikev2_eap_peap() {
       for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
     }
   }
+  // PEAP-TLS: EAP-TLS inside PEAP with the client certificate (no password asked), over TLS 1.3 and 1.2; the binding's ISK is the
+  // inner MSK's first 32 bytes.
+  for (const bool tls13 : {true, false}) {
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, tls13);
+    cfg.peap_tls = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.set(ipsec::keys::kEapInner, "tls");
+    v.set(vpn::keys::kClientCertificate, k_client_ec_pem);
+    v.bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
+    v.bed->secrets.secrets.erase(secrets::kPassword);
+    CHECK_UP(v);
+    CHECK(!v.server->inner_certificate.empty() && v.server->binding_checked);
+    CHECK(v.logged("PEAP with EAP-TLS succeeded") && v.logged("crypto binding checked") && v.logged("; inside: "));
+    CHECK(v.bed->echo(3000));
+  }
+  {
+    // ... without a certificate in the profile: a configuration error before anything is sent.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.peap_tls = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kEapInner, "tls");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration && v.logged("PEAP with EAP-TLS needs a client certificate"));
+    // Bad settings: an unknown inner method, PEAP version or PEAPv1 label.
+    for (const auto& [key, value] : {std::pair<const char*, const char*>{ipsec::keys::kEapInner, "pap"}, {ipsec::keys::kPeapVersion, "2"},
+                                     {ipsec::keys::kPeapV1Label, "ttls"}}) {
+      V2 w(tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true));
+      w.set(key, value);
+      CHECK(!w.connect());
+      CHECK(w.tunnel->error() == TunnelError::Configuration);
+    }
+  }
   {
     // No cryptobinding: the TLS keys are the MSK; a profile that requires the binding refuses the server.
     for (const bool require : {false, true}) {
@@ -2881,7 +2914,12 @@ static void test_ikev2_addke_parsers() {
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke8_mlkem768"), ProposalKind::Ike, &ike, &why));
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke1_mlkem999"), ProposalKind::Ike, &ike, &why));
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke0_mlkem768"), ProposalKind::Ike, &ike, &why));
-  CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-mlkem768"), ProposalKind::Ike, &ike, &why));   // (not as the main key exchange)
+  // ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem 2.1): IKEv2's IKE and ESP proposals take it, IKEv1's do not.
+  CHECK(parse_proposals(StringView("aes128gcm16-ecp256-mlkem768"), ProposalKind::Ike, &ike, &why) && ike.items[0].group_count == 2 &&
+        ike.items[0].groups[1] == DhGroup::MlKem768);
+  CHECK(parse_proposals(StringView("aes128gcm16-MLKEM512"), ProposalKind::Esp, &ike, &why) && ike.items[0].groups[0] == DhGroup::MlKem512);
+  CHECK(!parse_proposals(StringView("aes128-sha1-mlkem768"), ProposalKind::Ike, &ike, &why, true));
+  CHECK(ike_group_known(DhGroup::MlKem1024) && !dh_group_known(DhGroup::MlKem1024) && StringView(dh_name(DhGroup::MlKem1024)).equals("ML-KEM-1024"));
   // ESP: additional key exchanges for rekeys with PFS (RFC 9370 2.2.4), which need a group.
   CHECK(!parse_proposals(StringView("aes128gcm16-ke1_mlkem768"), ProposalKind::Esp, &ike, &why));
   CHECK(parse_proposals(StringView("aes128gcm16-ecp256-ke1_mlkem768"), ProposalKind::Esp, &ike, &why) && ike.items[0].addke.methods[0][0] == 36);
@@ -3101,6 +3139,87 @@ static void test_ikev2_mlkem768_1024() {
     CHECK(v.server->intermediates == 2 && v.server->auth_mid == 3 && v.server->client_signed);
     CHECK(v.logged("additional key exchange 3 (Curve25519) done"));
     CHECK(v.bed->echo(20000));
+  }
+}
+
+// ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem): ML-KEM-512 in IKE_SA_INIT, the IKE SA rekeyed with it both ways,
+// ESP rekeys with ML-KEM-768 as their PFS group, the server's too (this end encapsulates).
+static void test_ikev2_mlkem_main() {
+  {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.group = 35;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-mlkem512");
+    v.set(ipsec::keys::kEsp, "aes256gcm16-mlkem768");
+    v.set(ipsec::keys::kEspRekeyTime, "4");
+    CHECK_UP(v);
+    CHECK(v.server->invalid_ke == 0 && v.server->sa_init_groups == std::vector<uint16_t>({35}) && v.logged("ML-KEM-512"));
+    CHECK(v.server->sa_init_bytes > 808);
+    v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 20000);
+    CHECK(v.server->child_rekeys >= 1 && v.server->last_rekey_group == 36 && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+  }
+  Ikev2ServerConfig cfg = addke_server({});
+  cfg.group = 35;
+  cfg.server_rekey_group = 36;
+  V2 v(cfg);
+  v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-mlkem512");
+  v.set(ipsec::keys::kEsp, "aes256gcm16-mlkem768");
+  CHECK_UP(v);
+  CHECK(v.bed->echo(20000));
+  v.server->start_child_rekey();   // (the server's, ML-KEM-768: this end encapsulates to its key)
+  v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 10000);
+  CHECK(v.server->child_rekeys == 1 && v.logged("the server rekeyed the ESP SA") && v.bed->echo(20000));
+  v.server->start_ike_rekey();     // (the server's IKE SA rekey, ML-KEM-512)
+  v.bed->run_until([&] { return v.server->server_ike_rekeys >= 1; }, 10000);
+  CHECK(v.server->server_ike_rekeys == 1 && v.logged("the server rekeyed the IKE SA (AES-256-GCM, ML-KEM-512"));
+  v.server->start_child_rekey();   // (under the new IKE SA)
+  v.bed->run_until([&] { return v.server->child_rekeys >= 2; }, 10000);
+  CHECK(v.server->child_rekeys == 2 && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+  if (g_failures) v.dump();
+}
+
+// The client guesses ECP-256; the server wants ML-KEM-512 (INVALID_KE_PAYLOAD) and gets it. Over UDP ML-KEM-1024 stays out of
+// IKE_SA_INIT (too large without IP fragmentation, draft 2.1); with only it, tcp = no fails and tcp = fallback goes to TCP at once.
+static void test_ikev2_mlkem_sa_init_size() {
+  {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.group = 35;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-mlkem512-mlkem1024");
+    CHECK_UP(v);
+    CHECK(v.server->invalid_ke == 1 && v.logged("the server prefers ML-KEM-512; trying again"));
+    CHECK(v.server->sa_init_groups == std::vector<uint16_t>({19, 35}) && v.logged("not offered in IKE_SA_INIT over UDP"));
+    CHECK(v.bed->echo(20000));
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.group = 37;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-mlkem1024");
+    CHECK(!v.connect(10000));
+    CHECK(v.tunnel && v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Configuration && v.server->sa_inits == 0);
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.group = 37;
+    cfg.tcp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-mlkem1024");
+    v.set(ipsec::keys::kTcp, "fallback");
+    CHECK_UP(v);
+    CHECK(v.server->over_tcp() && v.server->udp_blocked == 0 && v.server->sa_init_groups == std::vector<uint16_t>({37}) && v.server->sa_init_bytes > 1568);
+    CHECK(v.logged("too large for IKE_SA_INIT over UDP; using TCP") && v.bed->echo(20000));
+  }
+  {
+    // A rekey answer whose ML-KEM ciphertext is one byte short: the IKE SA is deleted (draft 2.2).
+    Ikev2ServerConfig cfg = addke_server({});
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-mlkem768");
+    v.set(ipsec::keys::kEspRekeyTime, "4");
+    CHECK_UP(v);
+    v.server->config().tamper_rekey_ke = true;
+    v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 20000);
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.server->ike_deleted && v.logged("key exchange for an ESP rekey is invalid"));
   }
 }
 
@@ -3364,7 +3483,19 @@ static void test_ikev2_addke_state_not_found() {
 // A tampered KE in IKE_FOLLOWUP_KE: one of the wrong length or of another method from the server ends the series (the rekey is made
 // again and works); an ML-KEM encapsulation key that fails FIPS 203 7.2 in the server's own is answered with INVALID_SYNTAX.
 static void test_ikev2_addke_followup_tampered() {
-  for (int tamper : {1, 2, 3, 4}) {   // (wrong length, another method, no KE, two KEs)
+  {
+    // An ML-KEM ciphertext of the wrong length (FIPS 203 7.3's check): draft-ietf-ipsecme-ikev2-mlkem 2.2 says the IKE SA is deleted.
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.esp_addke = {36};
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768");
+    v.set(ipsec::keys::kEspRekeyTime, "4");
+    CHECK_UP(v);
+    v.server->config().tamper_followup = 1;
+    v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 20000);
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.server->ike_deleted && v.logged("ML-KEM ciphertext in IKE_FOLLOWUP_KE has the wrong length"));
+  }
+  for (int tamper : {2, 3, 4}) {   // (another method, no KE, two KEs)
     Ikev2ServerConfig cfg = addke_server({});
     cfg.esp_addke = {36};
     V2 v(cfg);
@@ -3544,6 +3675,8 @@ int main(int argc, char** argv) {
       {"test_ikev2_addke_parsers", test_ikev2_addke_parsers},
       {"test_ikev2_mlkem768", test_ikev2_mlkem768},
       {"test_ikev2_mlkem768_1024", test_ikev2_mlkem768_1024},
+      {"test_ikev2_mlkem_main", test_ikev2_mlkem_main},
+      {"test_ikev2_mlkem_sa_init_size", test_ikev2_mlkem_sa_init_size},
       {"test_ikev2_addke_none", test_ikev2_addke_none},
       {"test_ikev2_addke_no_intermediate", test_ikev2_addke_no_intermediate},
       {"test_ikev2_addke_tampered", test_ikev2_addke_tampered},

@@ -67,6 +67,34 @@ bool config_from_settings(const VpnSettings& settings, const PppConfig& defaults
       return false;
     }
   }
+  const StringView inner = settings.get(keys::kEapInner).trimmed();
+  if (!inner.empty()) {
+    if (inner.equals_ignore_case("mschapv2") || inner.equals_ignore_case("eap-mschapv2")) c.peap_inner = 26;
+    else if (inner.equals_ignore_case("gtc") || inner.equals_ignore_case("eap-gtc")) c.peap_inner = 6;
+    else if (inner.equals_ignore_case("tls") || inner.equals_ignore_case("eap-tls")) c.peap_inner = 13;
+    else [[unlikely]] {
+      *why = "eap_inner must be mschapv2, gtc or tls";
+      return false;
+    }
+  }
+  const StringView version = settings.get(keys::kPeapVersion).trimmed();
+  if (!version.empty()) {
+    if (version.equals("0")) c.peap_max_version = 0;
+    else if (version.equals("1")) c.peap_max_version = 1;
+    else [[unlikely]] {
+      *why = "peap_version must be 0 or 1";
+      return false;
+    }
+  }
+  const StringView label = settings.get(keys::kPeapV1Label).trimmed();
+  if (!label.empty()) {
+    if (label.equals_ignore_case("peap")) c.peap_v1_eap_label = false;
+    else if (label.equals_ignore_case("eap")) c.peap_v1_eap_label = true;
+    else [[unlikely]] {
+      *why = "peap_v1_label must be peap or eap";
+      return false;
+    }
+  }
   const StringView mppe = settings.get(keys::kMppe).trimmed();
   if (!mppe.empty()) {
     if (mppe.equals_ignore_case("require")) c.mppe = MppePolicy::Require;
