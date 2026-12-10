@@ -58,6 +58,8 @@ class VpnService final : public IVpnControl {
   void stop() { manager_.stop(); }
   // Seconds since 1970, for certificate dates (null: none).
   void set_wall_clock(uint64_t (*clock)(void* context), void* context) { manager_.set_wall_clock(clock, context); }
+  // What a host scan is told about this computer (see VpnManager::set_endpoint_info). Before start().
+  void set_endpoint_info(IEndpointInfo* endpoint) { manager_.set_endpoint_info(endpoint); }
   // The connection start() connects to: of those that connect at start-up, the one used last, else the first (0: none).
   uint32_t startup_profile() const;
   VpnManager& manager() { return manager_; }

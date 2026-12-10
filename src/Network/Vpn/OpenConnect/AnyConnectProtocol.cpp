@@ -211,7 +211,34 @@ bool attribute_is(const xml::Reader& r, StringView name, StringView value) {
   return true;
 }
 
-[[nodiscard]] bool parse_auth(xml::Reader& r, AuthMessage* out, allocators::IAllocator& a) {
+// The legacy Cisco Secure Desktop elements (openconnect's parse_auth_node): <csd token=".." ticket=".."/>, and the platform's own
+// element - <csd> for "win", <csdMac> for "mac-intel", <csdLinux> otherwise - with stuburl, starturl and waiturl. The scan is wanted when
+// the platform's element names a start and a wait address.
+bool is_csd_element(const xml::Reader& r) { return r.is("csd") || r.is("csdLinux") || r.is("csdMac"); }
+
+[[nodiscard]] bool parse_csd(xml::Reader& r, AuthMessage* out, StringView platform, allocators::IAllocator& a) {
+  String value(a);
+  if (r.is("csd")) {
+    if (!attribute_text(r, "token", &value)) [[unlikely]] return false;
+    if (!value.empty() && out->host_scan_token.empty() && !out->host_scan_token.assign(value.view().trimmed())) [[unlikely]] return false;
+    if (!attribute_text(r, "ticket", &value)) [[unlikely]] return false;
+    if (!value.empty() && out->host_scan_ticket.empty() && !out->host_scan_ticket.assign(value.view().trimmed())) [[unlikely]] return false;
+  }
+  const StringView own = platform.equals("win") ? StringView("csd") : platform.equals("mac-intel") ? StringView("csdMac") : StringView("csdLinux");
+  if (r.is(own)) {
+    String start(a), wait(a);
+    if (!attribute_text(r, "starturl", &start) || !attribute_text(r, "waiturl", &wait)) [[unlikely]] return false;
+    if (!start.empty() && !wait.empty()) {
+      if (!out->host_scan_base_uri.assign(start.view().trimmed()) || !out->host_scan_wait_uri.assign(wait.view().trimmed())) [[unlikely]] return false;
+      out->host_scan = true;
+      out->host_scan_legacy = true;
+    }
+  }
+  r.skip_element();
+  return true;
+}
+
+[[nodiscard]] bool parse_auth(xml::Reader& r, AuthMessage* out, StringView platform, allocators::IAllocator& a) {
   out->has_auth = true;
   if (!attribute_text(r, "id", &out->auth_id)) [[unlikely]] return false;
   const uint32_t depth = r.depth();
@@ -237,6 +264,8 @@ bool attribute_is(const xml::Reader& r, StringView name, StringView value) {
     } else if (r.is("authentication-complete")) {
       out->authentication_complete = true;
       r.skip_element();
+    } else if (is_csd_element(r)) {
+      if (!parse_csd(r, out, platform, a)) [[unlikely]] return false;
     } else {
       r.skip_element();
     }
@@ -458,7 +487,7 @@ bool AuthMessage::success() const {
   return type.view().equals("complete") || auth_id.view().equals("success");
 }
 
-bool parse_auth_message(StringView document, AuthMessage* out) {
+bool parse_auth_message(StringView document, AuthMessage* out, StringView platform) {
   allocators::IAllocator& a = out->type.allocator();
   xml::Reader r(document);
   while (r.next() != xml::Event::Start) {
@@ -466,7 +495,7 @@ bool parse_auth_message(StringView document, AuthMessage* out) {
   }
   if (r.is("auth")) {   // (the legacy sign-in: a bare <auth> form)
     out->legacy = true;
-    if (!parse_auth(r, out, a)) [[unlikely]] return false;
+    if (!parse_auth(r, out, platform, a)) [[unlikely]] return false;
     return true;
   }
   if (!r.is("config-auth")) return false;
@@ -475,7 +504,9 @@ bool parse_auth_message(StringView document, AuthMessage* out) {
   String text(a);
   while (r.next_child(depth)) {
     if (r.is("auth")) {
-      if (!parse_auth(r, out, a)) [[unlikely]] return false;
+      if (!parse_auth(r, out, platform, a)) [[unlikely]] return false;
+    } else if (is_csd_element(r)) {
+      if (!parse_csd(r, out, platform, a)) [[unlikely]] return false;
     } else if (r.is("error")) {
       text.clear();
       String trimmed(a);

@@ -51,6 +51,15 @@ constexpr uint64_t kLogoutTimeoutMs = 5000;
 constexpr uint64_t kReopenWindowMs = 60000;
 constexpr uint32_t kMaxReopens = 3;                     // tunnel connections opened again within kReopenWindowMs
 constexpr uint32_t kMaxAuthRounds = 8, kMaxRedirects = 5, kMaxCookies = 16;
+// FortiClient's host check (a redirect to /remote/hostcheck_install after the sign-in, answered by a POST to the page's action,
+// /remote/hostcheck_validate, of hostcheck=...&check_virtual_desktop=...) is not answered. The checks - antivirus and firewall through
+// Windows' Security Center, the portal's custom registry, file and process checks - are run by FortiClient, and the result it posts
+// ("1000,10.0.15063" with the MAC addresses: a status code whose meaning Fortinet does not document, the Windows version) is undocumented:
+// openfortivpn only replays values copied from a Windows FortiClient (its pull request #713 says the first field's meaning is unknown), and
+// Fortinet's troubleshooting note (community article 194898) shows the gateway logging it as it came. Sending any value would state a result
+// this computer never produced, so the connection fails with Unsupported, saying why.
+constexpr const char* kHostCheckUnsupported =
+    "the server wants FortiClient's host check, whose result only Fortinet's FortiClient produces (its format is not documented)";
 constexpr uint32_t kTlsOverhead = 29;                   // a TLS AEAD record: header, explicit nonce or type byte, tag
 constexpr uint32_t kMaxFrame = 0xFFFF - kFrameHeader;
 
@@ -1030,7 +1039,7 @@ bool FortinetTunnel::answer_html_form() {
 bool FortinetTunnel::handle_logincheck(Request kind) {
   // (FortiClient's host check comes as a redirect after the sign-in, the cookie already set: this computer cannot answer it)
   if (status_ == 200 && parse_login_reply(StringView(body_.view()), &last_reply_) && last_reply_.redir.contains("hostcheck"))
-    return fail(TunnelError::Unsupported, "the server wants FortiClient's host check, which this computer does not run");
+    return fail(TunnelError::Unsupported, kHostCheckUnsupported);
   if (have_cookie()) {
     log(kind == Request::LoginCheck ? "signed in" : "signed in with the second factor");
     return after_sign_in();
@@ -1051,7 +1060,7 @@ bool FortinetTunnel::handle_logincheck(Request kind) {
       return fail(TunnelError::Authentication, "the server did not accept the sign-in");
     return fail(TunnelError::Protocol, "the server's answer to the sign-in cannot be read");
   }
-  if (last_reply_.redir.contains("hostcheck")) return fail(TunnelError::Unsupported, "the server wants FortiClient's host check, which this computer does not run");
+  if (last_reply_.redir.contains("hostcheck")) return fail(TunnelError::Unsupported, kHostCheckUnsupported);
   if (last_reply_.has_tokeninfo) return answer_token(last_reply_);
   if (last_reply_.ret == 0)
     return fail(TunnelError::Authentication, kind == Request::LoginCheck ? "the server did not accept the user name or the password"
@@ -1173,7 +1182,7 @@ void FortinetTunnel::handle_response() {
       if (redirected_to_login() || status_ == 401 || status_ == 403)
         return (void)fail(TunnelError::Authentication, "the server did not take the session cookie");
       if (location_.view().contains("hostcheck") || StringView(body_.view()).contains("hostcheck_install"))
-        return (void)fail(TunnelError::Unsupported, "the server wants FortiClient's host check, which this computer does not run");
+        return (void)fail(TunnelError::Unsupported, kHostCheckUnsupported);
       (void)send_request(Request::Allocate, "GET", "/remote/fortisslvpn", StringView());
       return;
     case Request::Allocate: {
