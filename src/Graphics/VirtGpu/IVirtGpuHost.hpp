@@ -60,6 +60,14 @@ class IVirtGpuHost {
   virtual uint32_t create_blob(uint32_t context, uint32_t blob_mem, uint32_t flags, uint64_t blob_id, uint64_t size, ArrayView<const GuestRun> pages) = 0;
   virtual bool map_blob(uint32_t context, uint32_t resource, uint64_t size, uint64_t* physical, uint32_t* map_info) = 0;
   virtual bool unmap_blob(uint32_t context, uint32_t resource, uint64_t physical) = 0;
+  // A mapped blob nobody uses any more goes: its fence (0: none) is waited for, for at most `timeout_us`, it is unmapped and the resource dropped. A host
+  // whose unmap is slow may do this later, on a thread of its own (VirtioVirtGpuHost, BlobRetirer.hpp); nothing of the blob may be used after the call.
+  virtual void retire_mapped_blob(uint32_t context, uint32_t resource, uint64_t physical, uint64_t bytes, uint64_t fence, uint64_t timeout_us) {
+    (void)bytes;
+    if (fence) (void)wait_fence(fence, timeout_us);
+    (void)unmap_blob(context, resource, physical);
+    (void)unref_resource(resource);
+  }
   // A 3D resource with guest backing `pages`, attached to `context`; 0 on failure.
   virtual uint32_t create_resource_3d(uint32_t context, const Resource3d& description, ArrayView<const GuestRun> pages) = 0;
   virtual bool unref_resource(uint32_t resource) = 0;
