@@ -48,6 +48,7 @@
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
 #include "Desktop/TransferClient.hpp"
+#include "Desktop/RemoteDesktop.hpp"
 #include "Desktop/Notepad.hpp"
 #include "Desktop/NotificationLog.hpp"
 #include "Desktop/VpnConnections.hpp"
@@ -109,7 +110,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -294,6 +295,12 @@ class Desktop {
   // The way to the settings of the network file systems behind /SFTP and /FTPS (nullptr: File Transfer cannot connect). It must outlive the desktop.
   // The identities kept in transfer_sites() are given to it.
   void set_transfer_access(ITransferAccess* access);
+  // Opens a Remote Desktop window (docs/RemoteDesktop.md): the first one is remote_desktop() (when that is closed), further ones are made as needed.
+  RemoteDesktop* open_remote_desktop(gui::TabFrame* into = nullptr);
+  RemoteDesktop& remote_desktop() { return remote_; }
+  // What Remote Desktop sessions are made with (the network, random numbers, root certificates, accepted identities, the time). Must outlive
+  // the desktop.
+  void set_remote_environment(const network::remote::SessionEnvironment* environment);
   // Where File Transfer's password vault gets its random bytes (salts and nonces). Without one, passwords cannot be saved.
   void set_transfer_random(crypto::IRandom* random);
   // The to-do items, kept in /AppStore/Todo once set_file_system() has been called (before that, in memory only).
@@ -446,6 +453,7 @@ class Desktop {
   static void on_calendar_toast(void* self, gui::Control&);
   static void on_todo(void* self, gui::Control&);
   static void on_transfer_client(void* self, gui::Control&);
+  static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
@@ -531,6 +539,7 @@ class Desktop {
   void setup_calendar(Calendar& calendar);
   void setup_todo(Todo& todo);
   void setup_transfer_client(TransferClient& client);
+  void setup_remote_desktop(RemoteDesktop& remote);
   void reap_closed();
   // Opens a program window of kind `app` (a kApp... value) in `into` or a window of its own, showing `path` if that still exists.
   gui::Frame* open_app(uint8_t app, gui::TabFrame* into, StringView path);
@@ -598,6 +607,8 @@ class Desktop {
   ITransferAccess* transfer_access_ = nullptr;
   crypto::IRandom* transfer_random_ = nullptr;
   TransferClient transfer_;
+  const network::remote::SessionEnvironment* remote_environment_ = nullptr;
+  RemoteDesktop remote_;
   appman::INetwork* appman_network_ = nullptr;
   appman::ISetupHost* appman_setup_ = nullptr;
   AppManager app_manager_;
@@ -653,6 +664,7 @@ class Desktop {
   List<UniquePointer<Calendar>> extra_calendars_;
   List<UniquePointer<Todo>> extra_todos_;
   List<UniquePointer<TransferClient>> extra_transfers_;
+  List<UniquePointer<RemoteDesktop>> extra_remotes_;
   List<UniquePointer<gui::TabFrame>> hosts_;   // the tabbed windows
   List<UniquePointer<InstalledEntry>> installed_apps_;
   List<InstalledEntry*> listed_apps_;        // the ones in the menu now, in menu order

@@ -1,0 +1,965 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Network/RemoteDesktop/Vnc/VncSession.hpp"
+#include "Crypto/Crypto.hpp"
+#include "Hardware/VideoCodec/Software/Jpeg.hpp"
+#include "Network/RemoteDesktop/RemoteKeys.hpp"
+#include "Network/Tls/TlsSocket.hpp"
+#include "Utility/ByteStream.hpp"
+
+namespace network::remote {
+
+using namespace vnc;
+
+namespace {
+
+constexpr uint32_t kMaxReason = 65536;                 // a failure reason or desktop name longer than this is cut
+constexpr uint32_t kMaxName = 1u << 20;
+constexpr uint32_t kMaxCutText = 16u << 20;
+constexpr uint32_t kMaxCursorSide = 1024;
+constexpr uint32_t kMaxAuthTries = 3;
+constexpr uint32_t kWheelClicksLimit = 64;
+
+// Client message types (RFC 6143 7.5) and QEMU's.
+constexpr uint8_t kSetPixelFormat = 0, kSetEncodings = 2, kUpdateRequest = 3, kKeyEvent = 4, kPointerEvent = 5, kClientCutText = 6, kSetDesktopSize = 251,
+                  kQemuClientMessage = 255;
+// Server message types.
+constexpr uint8_t kFramebufferUpdate = 0, kSetColourMapEntries = 1, kBell = 2, kServerCutText = 3;
+
+// The pointer buttons as RFB's button mask has them (bits 0..6: left, middle, right, wheel up, down, left, right).
+uint8_t vnc_buttons(uint8_t buttons) {
+  return static_cast<uint8_t>(((buttons & button::kLeft) ? 1 : 0) | ((buttons & button::kMiddle) ? 2 : 0) | ((buttons & button::kRight) ? 4 : 0));
+}
+
+const char* vencrypt_name(uint32_t subtype) {
+  switch (subtype) {
+    case kVencryptPlain: return "VeNCrypt Plain";
+    case kVencryptX509None: return "VeNCrypt X509None";
+    case kVencryptX509Vnc: return "VeNCrypt X509Vnc";
+    case kVencryptX509Plain: return "VeNCrypt X509Plain";
+    default: return "VeNCrypt";
+  }
+}
+
+// The default encodings, best first, then the pseudo-encodings.
+constexpr int32_t kDefaultEncodings[] = {kTight, kZrle, kHextile, kZlib, kRre, kCopyRect, kRaw, kCursor, kDesktopSize, kExtendedDesktopSize, kLastRect,
+                                         kQemuExtendedKey, kQemuLedState, kCompressLevel0 + 6, kQualityLevel0 + 8};
+
+}  // namespace
+
+void vnc::vnc_auth_response(StringView password, const uint8_t challenge[16], uint8_t response[16]) {
+  uint8_t key[8] = {};
+  for (uint64_t i = 0; i < 8 && i < password.size(); ++i) {
+    // The DES key is the password with each byte's bits in reverse order (the historical quirk of VNC's d3des).
+    uint8_t c = static_cast<uint8_t>(password[i]), r = 0;
+    for (int b = 0; b < 8; ++b) r = static_cast<uint8_t>(r | (((c >> b) & 1) << (7 - b)));
+    key[i] = r;
+  }
+  crypto::Des des;
+  des.set_key(key);
+  des.encrypt_block(challenge, response);
+  des.encrypt_block(challenge + 8, response + 8);
+  for (uint8_t& k : key) k = 0;
+}
+
+VncSession::VncSession(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host)
+    : RemoteSession(allocator, Protocol::Vnc, environment, host),
+      zlib_stream_(allocator),
+      zrle_stream_(allocator),
+      tight_streams_{vnc::ZlibStream(allocator), vnc::ZlibStream(allocator), vnc::ZlibStream(allocator), vnc::ZlibStream(allocator)},
+      scratch_(allocator),
+      pixels_(allocator),
+      screens_(allocator) {}
+
+VncSession::~VncSession() {
+  disconnect();
+  wait();   // (the thread uses this object's members: it must be gone before they are)
+}
+
+void VncSession::set_encodings(ArrayView<const int32_t> encodings) {
+  encoding_count_ = 0;
+  for (const int32_t e : encodings)
+    if (encoding_count_ < kMaxEncodings) encodings_[encoding_count_++] = e;
+}
+
+VncSession::Statistics VncSession::statistics() const {
+  kernel::ScopedMutex lock(stats_mutex_);
+  return stats_;
+}
+
+void VncSession::seen(int32_t encoding) {
+  kernel::ScopedMutex lock(stats_mutex_);
+  ++stats_.rectangles;
+  for (uint32_t i = 0; i < sizeof kEncodingBits / sizeof kEncodingBits[0]; ++i)
+    if (kEncodingBits[i] == encoding) stats_.encodings_seen |= 1u << i;
+}
+
+// --- the connection and signing in ----------------------------------------------------------------------------------------------------
+
+void VncSession::protocol_main() {
+  for (;;) {
+    if (!open_connection()) return;
+    const Outcome outcome = handshake();
+    if (outcome == Outcome::Ok) break;
+    if (outcome == Outcome::Fail) return;
+    // A new connection: RFB servers close it after a refused password, and VeNCrypt cannot go back to the list of types.
+    if (auth_failed_) {
+      if (++auth_tries_ >= kMaxAuthTries) return;   // (the AuthenticationFailed stays)
+      if (!clear_failure()) return;
+      if (!ask_credentials(fields_, true)) return;
+    } else if (!clear_failure()) {
+      return;
+    }
+  }
+  if (!initialise()) return;
+  (void)run_messages();
+}
+
+VncSession::Outcome VncSession::handshake() {
+  auth_failed_ = false;
+  // ProtocolVersion: "RFB xxx.yyy\n".
+  uint8_t version[12];
+  if (!read(ByteView(version, 12))) return Outcome::Fail;
+  uint32_t major = 0, minor = 0;
+  bool ok = version[0] == 'R' && version[1] == 'F' && version[2] == 'B' && version[3] == ' ' && version[7] == '.' && version[11] == '\n';
+  for (int i = 4; i < 7 && ok; ++i) ok = version[i] >= '0' && version[i] <= '9', major = major * 10 + (version[i] - '0');
+  for (int i = 8; i < 11 && ok; ++i) ok = version[i] >= '0' && version[i] <= '9', minor = minor * 10 + (version[i] - '0');
+  if (!ok) [[unlikely]] {
+    fail(SessionError::Protocol, "the computer is not a VNC server");
+    return Outcome::Fail;
+  }
+  if (major < 3) [[unlikely]] {
+    fail(SessionError::Unsupported, "the VNC server's protocol version is too old");
+    return Outcome::Fail;
+  }
+  // 3.3 (and 3.5, which some old servers say), 3.7, and 3.8 for anything newer (3.889 from Apple, 4.x, 5.x).
+  const uint32_t agreed = major > 3 ? 8 : minor >= 8 ? 8 : minor == 7 ? 7 : 3;
+  __atomic_store_n(&minor_, agreed, __ATOMIC_RELEASE);
+  const uint8_t reply[12] = {'R', 'F', 'B', ' ', '0', '0', '3', '.', '0', '0', static_cast<uint8_t>('0' + agreed), '\n'};
+  if (!write(ConstByteView(reply, 12))) return Outcome::Fail;
+  set_state(SessionState::Authenticating);
+  const Outcome outcome = agreed == 3 ? security_3_3() : security_list();
+  if (outcome != Outcome::Ok) return outcome;
+
+  // What the status bar says about the connection.
+  String text(allocator());
+  const uint32_t type = security_type();
+  bool built = true;
+  if (tls()) {
+    built = text.assign(tls()->protocol_version() == 0x0304 ? "TLS 1.3, " : "TLS 1.2, ") && text.append(vencrypt_name(type));
+  } else {
+    built = text.assign(type == kSecurityNone ? "No authentication" : type == kSecurityVnc ? "VNC authentication" : vencrypt_name(type)) &&
+            text.append(", not encrypted");
+  }
+  if (built) set_security(text.view());
+  return Outcome::Ok;
+}
+
+bool VncSession::read_reason(String* out) {
+  uint32_t length = 0;
+  if (!read_be32(&length)) return false;
+  const uint32_t kept = length < kMaxReason ? length : kMaxReason;
+  scratch_.clear();
+  if (!read_append(&scratch_, kept) || !skip(length - kept)) return false;
+  if (is_valid_utf8(scratch_.view())) return out->assign(StringView(reinterpret_cast<const char*>(scratch_.view().data()), scratch_.size())) || fail(SessionError::OutOfMemory);
+  ByteBuffer utf8(allocator());
+  if (!latin1_to_utf8(scratch_.view(), &utf8) || !out->assign(StringView(reinterpret_cast<const char*>(utf8.view().data()), utf8.size()))) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  return true;
+}
+
+VncSession::Outcome VncSession::security_3_3() {
+  uint32_t type = 0;
+  if (!read_be32(&type)) return Outcome::Fail;
+  __atomic_store_n(&security_, type, __ATOMIC_RELEASE);
+  if (type == 0) {   // the connection failed, and why
+    String reason(allocator());
+    if (!read_reason(&reason)) return Outcome::Fail;
+    fail(SessionError::ServerDenied, reason.view());
+    return Outcome::Fail;
+  }
+  if (type == kSecurityNone) return Outcome::Ok;   // (3.3: no SecurityResult after None)
+  if (type == kSecurityVnc) {
+    const Outcome o = vnc_authentication();
+    return o == Outcome::Ok ? security_result(false) : o;
+  }
+  fail(SessionError::Unsupported, "the VNC server asks for a kind of security this viewer does not have");
+  return Outcome::Fail;
+}
+
+VncSession::Outcome VncSession::security_list() {
+  uint8_t count = 0;
+  if (!read_u8(&count)) return Outcome::Fail;
+  if (count == 0) {
+    String reason(allocator());
+    if (!read_reason(&reason)) return Outcome::Fail;
+    fail(SessionError::ServerDenied, reason.view());
+    return Outcome::Fail;
+  }
+  uint8_t types[255];
+  if (!read(ByteView(types, count))) return Outcome::Fail;
+  bool none = false, vnc = false, vencrypt_offered = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    none |= types[i] == kSecurityNone;
+    vnc |= types[i] == kSecurityVnc;
+    vencrypt_offered |= types[i] == kSecurityVencrypt;
+  }
+  offered_ = static_cast<uint8_t>((none ? 1 : 0) | (vnc ? 2 : 0));
+  // VeNCrypt first (its TLS protects the session), then no authentication, then VNC authentication.
+  uint8_t choice = vencrypt_offered && !avoid_vencrypt_ ? kSecurityVencrypt : none ? kSecurityNone : vnc ? kSecurityVnc : 0;
+  if (choice == 0) {
+    fail(SessionError::Unsupported, avoid_vencrypt_ ? "the VNC server's VeNCrypt offers only anonymous TLS, which this viewer does not have"
+                                                    : "the VNC server asks for a kind of security this viewer does not have");
+    return Outcome::Fail;
+  }
+  if (!write(ConstByteView(&choice, 1))) return Outcome::Fail;
+  __atomic_store_n(&security_, uint32_t{choice}, __ATOMIC_RELEASE);
+  if (choice == kSecurityNone) return security_result(true);
+  if (choice == kSecurityVnc) {
+    const Outcome o = vnc_authentication();
+    return o == Outcome::Ok ? security_result(false) : o;
+  }
+  return vencrypt();
+}
+
+VncSession::Outcome VncSession::vnc_authentication() {
+  uint8_t challenge[16];
+  if (!read(ByteView(challenge, 16))) return Outcome::Fail;
+  fields_ = CredentialFields::Password;
+  if (credentials().password.empty() && !ask_credentials(CredentialFields::Password, false)) return Outcome::Fail;
+  uint8_t response[16];
+  vnc_auth_response(credentials().password.view(), challenge, response);
+  const bool sent = write(ConstByteView(response, 16));
+  for (uint8_t& b : response) b = 0;
+  return sent ? Outcome::Ok : Outcome::Fail;
+}
+
+VncSession::Outcome VncSession::plain_authentication() {
+  fields_ = CredentialFields::UserAndPassword;
+  if ((credentials().user.empty() || credentials().password.empty()) && !ask_credentials(CredentialFields::UserAndPassword, false)) return Outcome::Fail;
+  const StringView user = credentials().user.view(), password = credentials().password.view();
+  if (user.size() > 0xFFFFFFFFu || password.size() > 0xFFFFFFFFu) [[unlikely]] {
+    fail(SessionError::AuthenticationFailed);
+    return Outcome::Fail;
+  }
+  uint8_t lengths[8];
+  ByteWriter w{ByteView(lengths, 8)};
+  w.be32(static_cast<uint32_t>(user.size()));
+  w.be32(static_cast<uint32_t>(password.size()));
+  if (!write(w.written()) || !write(ConstByteView(reinterpret_cast<const uint8_t*>(user.data()), user.size())) ||
+      !write(ConstByteView(reinterpret_cast<const uint8_t*>(password.data()), password.size())))
+    return Outcome::Fail;
+  return Outcome::Ok;
+}
+
+VncSession::Outcome VncSession::vencrypt() {
+  uint8_t version[2];
+  if (!read(ByteView(version, 2))) return Outcome::Fail;
+  if (version[0] != 0 || version[1] < 2) [[unlikely]] {
+    fail(SessionError::Unsupported, "the VNC server's VeNCrypt version is not 0.2");
+    return Outcome::Fail;
+  }
+  const uint8_t ours[2] = {0, 2};
+  if (!write(ConstByteView(ours, 2))) return Outcome::Fail;
+  uint8_t status = 0, count = 0;
+  if (!read_u8(&status)) return Outcome::Fail;
+  if (status != 0) [[unlikely]] {
+    fail(SessionError::Unsupported, "the VNC server refused VeNCrypt 0.2");
+    return Outcome::Fail;
+  }
+  if (!read_u8(&count)) return Outcome::Fail;
+  bool have[7] = {};   // Plain, TLSNone, TLSVnc, TLSPlain, X509None, X509Vnc, X509Plain
+  for (uint32_t i = 0; i < count; ++i) {
+    uint32_t subtype = 0;
+    if (!read_be32(&subtype)) return Outcome::Fail;
+    if (subtype >= kVencryptPlain && subtype <= kVencryptX509Plain) have[subtype - kVencryptPlain] = true;
+  }
+  // X.509 first (the identity can be checked), then Plain, which sends the password in the clear: taken only when the server's own list
+  // has nothing else (VNC authentication at least does not show the password to an eavesdropper).
+  uint32_t choice = have[4] ? kVencryptX509None : have[5] ? kVencryptX509Vnc : have[6] ? kVencryptX509Plain : 0;
+  if (choice == 0 && have[0] && offered_ == 0) choice = kVencryptPlain;
+  if (choice == 0) {
+    if (offered_ != 0) {   // the server's list had None or VNC authentication too: a new connection takes one of those
+      avoid_vencrypt_ = true;
+      fail(SessionError::Unsupported, "the VNC server's VeNCrypt offers only anonymous TLS");
+      return Outcome::Retry;
+    }
+    fail(SessionError::Unsupported, "the VNC server offers only anonymous TLS (VeNCrypt TLSNone, TLSVnc or TLSPlain), which this viewer does not have");
+    return Outcome::Fail;
+  }
+  uint8_t chosen[4] = {static_cast<uint8_t>(choice >> 24), static_cast<uint8_t>(choice >> 16), static_cast<uint8_t>(choice >> 8), static_cast<uint8_t>(choice)};
+  if (!write(ConstByteView(chosen, 4))) return Outcome::Fail;
+  __atomic_store_n(&security_, choice, __ATOMIC_RELEASE);
+  if (choice != kVencryptPlain) {
+    uint8_t accepted = 0;
+    if (!read_u8(&accepted)) return Outcome::Fail;
+    if (accepted == 0) [[unlikely]] {
+      fail(SessionError::Tls, "the VNC server could not start TLS");
+      return Outcome::Fail;
+    }
+    if (!start_tls("vnc")) return Outcome::Fail;
+    set_state(SessionState::Authenticating);
+  }
+  Outcome o = Outcome::Ok;
+  if (choice == kVencryptX509Vnc) o = vnc_authentication();
+  else if (choice == kVencryptX509Plain || choice == kVencryptPlain) o = plain_authentication();
+  return o == Outcome::Ok ? security_result(false) : o;
+}
+
+VncSession::Outcome VncSession::security_result(bool after_none) {
+  if (after_none && minor_version() < 8) return Outcome::Ok;   // (3.7 sends no SecurityResult for None)
+  uint32_t result = 0;
+  if (!read_be32(&result)) return Outcome::Fail;
+  if (result == 0) return Outcome::Ok;
+  String reason(allocator());
+  if (minor_version() >= 8 && !read_reason(&reason)) return Outcome::Fail;
+  const uint32_t type = security_type();
+  const bool password = type == kSecurityVnc || type == kVencryptX509Vnc || type == kVencryptX509Plain || type == kVencryptPlain;
+  if (result == 1 && password) {
+    auth_failed_ = true;
+    fail(SessionError::AuthenticationFailed, reason.view());
+    return Outcome::Retry;
+  }
+  // 2: "too many attempts" (TightVNC), or a refusal of a session that had no password.
+  fail(SessionError::ServerDenied, reason.empty() ? (result == 2 ? StringView("too many attempts") : StringView()) : reason.view());
+  return Outcome::Fail;
+}
+
+bool VncSession::initialise() {
+  set_state(SessionState::Starting);
+  const uint8_t shared = settings().shared ? 1 : 0;
+  if (!write(ConstByteView(&shared, 1))) return false;
+  uint8_t init[24];
+  if (!read(ByteView(init, 24))) return false;
+  ByteReader r{ConstByteView(init, 24)};
+  const uint16_t width = r.be16(), height = r.be16();
+  (void)r.skip(16);   // (the server's own pixel format: ours is set below)
+  const uint32_t name_length = r.be32();
+  if (name_length > kMaxName) [[unlikely]] return fail(SessionError::Protocol, "the desktop's name is too long");
+  scratch_.clear();
+  if (!read_append(&scratch_, name_length)) return false;
+  ByteBuffer name(allocator());
+  if (is_valid_utf8(scratch_.view()) ? !name.append(scratch_.view()) : !latin1_to_utf8(scratch_.view(), &name)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  set_title(StringView(reinterpret_cast<const char*>(name.view().data()), name.size()));
+  {
+    kernel::ScopedMutex lock(framebuffer().mutex());
+    if (!framebuffer().resize(width, height)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  }
+  format_ = settings().color_depth == 8 ? PixelFormat::bgr233() : settings().color_depth == 16 ? PixelFormat::rgb565() : PixelFormat::rgb888();
+  if (!send_setup()) return false;
+  set_state(SessionState::Connected);
+  return true;
+}
+
+bool VncSession::send_setup() {
+  uint8_t pf[20] = {kSetPixelFormat, 0, 0, 0};
+  format_.write(pf + 4);
+  if (!write(ConstByteView(pf, 20))) return false;
+  const int32_t* list = encoding_count_ ? encodings_ : kDefaultEncodings;
+  uint32_t count = encoding_count_ ? encoding_count_ : static_cast<uint32_t>(sizeof kDefaultEncodings / sizeof kDefaultEncodings[0]);
+  uint8_t message[4 + 4 * kMaxEncodings];
+  ByteWriter w{ByteView(message, sizeof message)};
+  w.u8(kSetEncodings);
+  w.u8(0);
+  w.be16(0);   // (the count, below)
+  uint32_t sent = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    // JPEG (the quality level) only where the pixels are 24-bit true colour.
+    if (list[i] >= kQualityLevel0 && list[i] <= kQualityLevel0 + 9 && !format_.tight_rgb()) continue;
+    w.be32(static_cast<uint32_t>(list[i]));
+    ++sent;
+  }
+  w.patch_be16(2, static_cast<uint16_t>(sent));
+  if (!write(w.written())) return false;
+  return request_update(false);
+}
+
+bool VncSession::request_update(bool incremental) {
+  uint32_t width, height;
+  {
+    kernel::ScopedMutex lock(framebuffer().mutex());
+    width = framebuffer().width();
+    height = framebuffer().height();
+  }
+  uint8_t m[10];
+  ByteWriter w{ByteView(m, 10)};
+  w.u8(kUpdateRequest);
+  w.u8(incremental ? 1 : 0);
+  w.be16(0);
+  w.be16(0);
+  w.be16(static_cast<uint16_t>(width));
+  w.be16(static_cast<uint16_t>(height));
+  return write(w.written());
+}
+
+// --- the server's messages -----------------------------------------------------------------------------------------------------------
+
+bool VncSession::run_messages() {
+  for (;;) {
+    uint8_t type = 0;
+    if (!read_u8(&type, true)) return false;
+    bool ok;
+    switch (type) {
+      case kFramebufferUpdate: ok = framebuffer_update(); break;
+      case kSetColourMapEntries: ok = colour_map(); break;
+      case kBell: ring_bell(); ok = true; break;
+      case kServerCutText: ok = cut_text(); break;
+      default: return fail(SessionError::Protocol, "the VNC server sent a message of an unknown type");
+    }
+    if (!ok) return false;
+  }
+}
+
+bool VncSession::framebuffer_update() {
+  uint8_t head[3];
+  if (!read(ByteView(head, 3))) return false;
+  const uint32_t count = (uint32_t{head[1]} << 8) | head[2];
+  bool last_rect_known = false;
+  const int32_t* list = encoding_count_ ? encodings_ : kDefaultEncodings;
+  const uint32_t listed = encoding_count_ ? encoding_count_ : static_cast<uint32_t>(sizeof kDefaultEncodings / sizeof kDefaultEncodings[0]);
+  for (uint32_t i = 0; i < listed; ++i) last_rect_known |= list[i] == kLastRect;
+  const bool open_ended = count == 0xFFFF && last_rect_known;   // (with LastRect the count may be "until LastRect")
+  for (uint32_t i = 0; open_ended || i < count; ++i) {
+    uint8_t rect[12];
+    if (!read(ByteView(rect, 12))) return false;
+    ByteReader r{ConstByteView(rect, 12)};
+    const uint32_t x = r.be16(), y = r.be16(), w = r.be16(), h = r.be16();
+    const int32_t encoding = static_cast<int32_t>(r.be32());
+    bool last = false;
+    if (!rectangle(encoding, x, y, w, h, &last)) return false;
+    notify();
+    if (last) break;
+  }
+  {
+    kernel::ScopedMutex lock(stats_mutex_);
+    ++stats_.updates;
+  }
+  notify();
+  // The size the settings ask for, once the server has said it can change its desktop's (0 x 0: keep the server's).
+  if (!size_asked_ && protocol_can_resize() && settings().width && settings().height && !settings().view_only) {
+    size_asked_ = true;
+    const uint32_t w = settings().width > 0xFFFF ? 0xFFFF : settings().width, h = settings().height > 0xFFFF ? 0xFFFF : settings().height;
+    uint32_t fw, fh;
+    {
+      kernel::ScopedMutex lock(framebuffer().mutex());
+      fw = framebuffer().width();
+      fh = framebuffer().height();
+    }
+    if ((w != fw || h != fh) && !send_desktop_size(w, h)) return false;
+  }
+  const bool full = full_update_;
+  full_update_ = false;
+  if (!visible_) {
+    update_wanted_ = true;
+    return true;
+  }
+  return request_update(!full);
+}
+
+bool VncSession::rectangle(int32_t encoding, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool* last) {
+  seen(encoding);
+  switch (encoding) {
+    case kRaw: case kCopyRect: case kRre: case kHextile: case kZlib: case kZrle: case kTight: {
+      uint32_t fw, fh;
+      {
+        kernel::ScopedMutex lock(framebuffer().mutex());
+        fw = framebuffer().width();
+        fh = framebuffer().height();
+      }
+      if (x > fw || w > fw - x || y > fh || h > fh - y) [[unlikely]] return fail(SessionError::Protocol, "the VNC server drew outside its screen");
+      if (w == 0 || h == 0) return true;
+      break;
+    }
+    default: break;
+  }
+  switch (encoding) {
+    case kRaw: return raw(x, y, w, h);
+    case kCopyRect: return copy_rect(x, y, w, h);
+    case kRre: return rre(x, y, w, h);
+    case kHextile: return hextile(x, y, w, h);
+    case kZlib: return zlib(x, y, w, h);
+    case kZrle: return zrle(x, y, w, h);
+    case kTight: return tight(x, y, w, h);
+    case kCursor: return cursor(x, y, w, h);
+    case kDesktopSize:
+      full_update_ = true;
+      return resize_framebuffer(w, h);
+    case kExtendedDesktopSize: return extended_desktop_size(x, y, w, h);
+    case kLastRect: *last = true; return true;
+    case kQemuExtendedKey: qemu_keys_ = true; return true;
+    case kQemuLedState: {
+      uint8_t state = 0;
+      if (!read_u8(&state)) return false;
+      leds_ = state & 7;
+      led_known_ = true;
+      return true;
+    }
+    default: return fail(SessionError::Protocol, "the VNC server used an encoding this viewer did not ask for");
+  }
+}
+
+bool VncSession::read_pixel(uint32_t* argb) {
+  uint8_t p[4];
+  const uint32_t n = format_.bytes();
+  if (!read(ByteView(p, n))) return false;
+  *argb = format_.to_argb(ConstByteView(p, n));
+  return true;
+}
+
+bool VncSession::put_pixels(uint32_t x, uint32_t y, uint32_t w, uint32_t h, ArrayView<const uint32_t> pixels) {
+  kernel::ScopedMutex lock(framebuffer().mutex());
+  if (!framebuffer().put(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, pixels, w)) [[unlikely]] return fail(SessionError::Protocol);
+  return true;
+}
+
+bool VncSession::fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
+  kernel::ScopedMutex lock(framebuffer().mutex());
+  framebuffer().fill(static_cast<int32_t>(x), static_cast<int32_t>(y), w, h, argb);
+  return true;
+}
+
+bool VncSession::raw(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  const uint32_t bpp = format_.bytes();
+  pixels_.clear();
+  if (!pixels_.resize(w)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  for (uint32_t row = 0; row < h; ++row) {
+    scratch_.clear();
+    if (!read_append(&scratch_, uint64_t{w} * bpp)) return false;
+    const ConstByteView data = scratch_.view();
+    for (uint32_t i = 0; i < w; ++i) pixels_[i] = format_.to_argb(data.subview(uint64_t{i} * bpp, bpp));
+    if (!put_pixels(x, y + row, w, 1, pixels_.view())) return false;
+  }
+  return true;
+}
+
+bool VncSession::copy_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  uint16_t sx = 0, sy = 0;
+  if (!read_be16(&sx) || !read_be16(&sy)) return false;
+  kernel::ScopedMutex lock(framebuffer().mutex());
+  if (sx > framebuffer().width() || w > framebuffer().width() - sx || sy > framebuffer().height() || h > framebuffer().height() - sy) [[unlikely]]
+    return fail(SessionError::Protocol, "the VNC server copied from outside its screen");
+  framebuffer().copy(sx, sy, w, h, static_cast<int32_t>(x), static_cast<int32_t>(y));
+  return true;
+}
+
+bool VncSession::rre(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  uint32_t count = 0, background = 0;
+  if (!read_be32(&count) || !read_pixel(&background)) return false;
+  if (!fill(x, y, w, h, background)) return false;
+  const uint32_t bpp = format_.bytes();
+  uint8_t sub[12];
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!read(ByteView(sub, bpp + 8))) return false;
+    const uint32_t colour = format_.to_argb(ConstByteView(sub, bpp));
+    ByteReader r{ConstByteView(sub + bpp, 8)};
+    const uint32_t sx = r.be16(), sy = r.be16(), sw = r.be16(), sh = r.be16();
+    if (sx > w || sw > w - sx || sy > h || sh > h - sy) [[unlikely]] return fail(SessionError::Protocol, "an RRE rectangle lies outside its area");
+    if (!fill(x + sx, y + sy, sw, sh, colour)) return false;
+  }
+  return true;
+}
+
+bool VncSession::hextile(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  constexpr uint8_t kRawTile = 1, kBackground = 2, kForeground = 4, kAnySubrects = 8, kColoured = 16;
+  const uint32_t bpp = format_.bytes();
+  uint32_t background = 0xFF000000u, foreground = 0xFFFFFFFFu;
+  uint32_t tile[256];
+  for (uint32_t ty = 0; ty < h; ty += 16) {
+    const uint32_t th = h - ty < 16 ? h - ty : 16;
+    for (uint32_t tx = 0; tx < w; tx += 16) {
+      const uint32_t tw = w - tx < 16 ? w - tx : 16;
+      uint8_t sub = 0;
+      if (!read_u8(&sub)) return false;
+      if (sub & kRawTile) {
+        scratch_.clear();
+        if (!read_append(&scratch_, uint64_t{tw} * th * bpp)) return false;
+        for (uint32_t i = 0; i < tw * th; ++i) tile[i] = format_.to_argb(scratch_.view().subview(uint64_t{i} * bpp, bpp));
+        if (!put_pixels(x + tx, y + ty, tw, th, ArrayView<const uint32_t>(tile, tw * th))) return false;
+        continue;
+      }
+      if ((sub & kBackground) && !read_pixel(&background)) return false;
+      if ((sub & kForeground) && !read_pixel(&foreground)) return false;
+      for (uint32_t i = 0; i < tw * th; ++i) tile[i] = background;
+      if (sub & kAnySubrects) {
+        uint8_t count = 0;
+        if (!read_u8(&count)) return false;
+        const uint32_t size = ((sub & kColoured) ? bpp : 0) + 2;
+        scratch_.clear();
+        if (!read_append(&scratch_, uint64_t{count} * size)) return false;
+        ByteReader r(scratch_.view());
+        for (uint32_t i = 0; i < count; ++i) {
+          uint32_t colour = foreground;
+          if (sub & kColoured) colour = format_.to_argb(r.take(bpp));
+          const uint8_t xy = r.u8(), wh = r.u8();
+          const uint32_t sx = xy >> 4, sy = xy & 15u, sw = (wh >> 4) + 1u, sh = (wh & 15u) + 1u;
+          if (!r.ok() || sx + sw > tw || sy + sh > th) [[unlikely]] return fail(SessionError::Protocol, "a Hextile subrectangle lies outside its tile");
+          for (uint32_t yy = sy; yy < sy + sh; ++yy)
+            for (uint32_t xx = sx; xx < sx + sw; ++xx) tile[yy * tw + xx] = colour;
+        }
+      }
+      if (!put_pixels(x + tx, y + ty, tw, th, ArrayView<const uint32_t>(tile, tw * th))) return false;
+    }
+  }
+  return true;
+}
+
+bool VncSession::zlib(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  uint32_t length = 0;
+  if (!read_be32(&length)) return false;
+  const uint32_t bpp = format_.bytes();
+  const uint64_t expected = uint64_t{w} * h * bpp;
+  if (length > expected + expected / 8 + 1024 * 1024) [[unlikely]] return fail(SessionError::Protocol, "a Zlib rectangle is longer than its picture could be");
+  scratch_.clear();
+  if (!read_append(&scratch_, length)) return false;
+  if (!zlib_stream_.inflate(scratch_.view(), expected) || zlib_stream_.output().size() != expected) [[unlikely]]
+    return fail(SessionError::Protocol, "a Zlib rectangle's data is damaged");
+  pixels_.clear();
+  if (!pixels_.resize(uint64_t{w} * h)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  const ConstByteView data = zlib_stream_.output();
+  for (uint64_t i = 0; i < uint64_t{w} * h; ++i) pixels_[i] = format_.to_argb(data.subview(i * bpp, bpp));
+  return put_pixels(x, y, w, h, pixels_.view());
+}
+
+bool VncSession::zrle(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  uint32_t length = 0;
+  if (!read_be32(&length)) return false;
+  // The most a rectangle can decompress to: per pixel a CPIXEL and a run byte, per tile a subencoding and a palette.
+  const uint64_t tiles = uint64_t{(w + 63) / 64} * ((h + 63) / 64);
+  const uint64_t bound = uint64_t{w} * h * (format_.cpixel_bytes() + 1) + tiles * (1 + 127 * 4) + 1024;
+  if (length > bound + 1024 * 1024) [[unlikely]] return fail(SessionError::Protocol, "a ZRLE rectangle is longer than its picture could be");
+  scratch_.clear();
+  if (!read_append(&scratch_, length)) return false;
+  if (!zrle_stream_.inflate(scratch_.view(), bound)) [[unlikely]] return fail(SessionError::Protocol, "a ZRLE rectangle's data is damaged");
+  pixels_.clear();
+  if (!pixels_.resize(uint64_t{w} * h)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  uint64_t consumed = 0;
+  if (!decode_zrle(zrle_stream_.output(), w, h, format_, pixels_.view(), &consumed) || consumed != zrle_stream_.output().size()) [[unlikely]]
+    return fail(SessionError::Protocol, "a ZRLE rectangle's data is damaged");
+  return put_pixels(x, y, w, h, pixels_.view());
+}
+
+bool VncSession::tight_length(uint32_t* out) {
+  uint8_t b = 0;
+  if (!read_u8(&b)) return false;
+  uint32_t length = b & 0x7Fu;
+  if (b & 0x80) {
+    if (!read_u8(&b)) return false;
+    length |= uint32_t{b & 0x7Fu} << 7;
+    if (b & 0x80) {
+      if (!read_u8(&b)) return false;
+      length |= uint32_t{b} << 14;
+    }
+  }
+  *out = length;
+  return true;
+}
+
+bool VncSession::tight_data(uint32_t stream, uint64_t size, ByteBuffer* out) {
+  out->clear();
+  if (size < 12) return read_append(out, size);   // (small data is sent as it is)
+  uint32_t length = 0;
+  if (!tight_length(&length)) return false;
+  scratch_.clear();
+  if (!read_append(&scratch_, length)) return false;
+  if (!tight_streams_[stream].inflate(scratch_.view(), size) || tight_streams_[stream].output().size() != size) [[unlikely]]
+    return fail(SessionError::Protocol, "a Tight rectangle's data is damaged");
+  if (!out->append(tight_streams_[stream].output())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return true;
+}
+
+bool VncSession::tight(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  uint8_t control = 0;
+  if (!read_u8(&control)) return false;
+  for (uint32_t i = 0; i < 4; ++i)
+    if (control & (1u << i)) tight_streams_[i].reset();
+  const uint32_t kind = control >> 4;
+  const uint32_t tp = format_.tpixel_bytes();
+  pixels_.clear();
+  if (kind == 8) {   // fill
+    uint8_t p[4];
+    if (!read(ByteView(p, tp))) return false;
+    return fill(x, y, w, h, format_.tpixel_to_argb(ConstByteView(p, tp)));
+  }
+  if (kind == 9) {   // JPEG
+    uint32_t length = 0;
+    if (!tight_length(&length)) return false;
+    ByteBuffer jpeg(allocator());
+    if (!read_append(&jpeg, length)) return false;
+    hardware::JpegDecoder decoder(allocator());
+    if (!decoder.decode(jpeg.view()) || decoder.width() != w || decoder.height() != h) [[unlikely]]
+      return fail(SessionError::Protocol, "a Tight rectangle's JPEG picture is damaged");
+    if (!pixels_.resize(uint64_t{w} * h) || !decoder.output_bgra(pixels_.view().data(), w)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    return put_pixels(x, y, w, h, pixels_.view());
+  }
+  if (kind > 9) [[unlikely]] return fail(SessionError::Protocol, "a Tight rectangle uses a compression this viewer did not ask for");
+  // Basic compression: a zlib stream, perhaps a filter.
+  const uint32_t stream = kind & 3;
+  uint8_t filter = kTightCopy;
+  if ((kind & 4) && !read_u8(&filter)) return false;
+  if (filter > kTightGradient) [[unlikely]] return fail(SessionError::Protocol, "a Tight rectangle uses an unknown filter");
+  uint32_t palette[256];
+  uint32_t palette_size = 0;
+  if (filter == kTightPalette) {
+    uint8_t n = 0;
+    if (!read_u8(&n)) return false;
+    palette_size = uint32_t{n} + 1;
+    if (palette_size < 2) [[unlikely]] return fail(SessionError::Protocol, "a Tight palette has one colour");
+    scratch_.clear();
+    if (!read_append(&scratch_, uint64_t{palette_size} * tp)) return false;
+    for (uint32_t i = 0; i < palette_size; ++i) palette[i] = format_.tpixel_to_argb(scratch_.view().subview(uint64_t{i} * tp, tp));
+  }
+  const uint64_t size = tight_data_size(w, h, format_, filter, palette_size);
+  ByteBuffer data(allocator());
+  if (!tight_data(stream, size, &data)) return false;
+  if (!pixels_.resize(uint64_t{w} * h)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!tight_unfilter(data.view(), w, h, format_, filter, ArrayView<const uint32_t>(palette, palette_size), pixels_.view(), allocator())) [[unlikely]]
+    return fail(SessionError::Protocol, "a Tight rectangle's data is damaged");
+  return put_pixels(x, y, w, h, pixels_.view());
+}
+
+bool VncSession::cursor(uint32_t hot_x, uint32_t hot_y, uint32_t w, uint32_t h) {
+  if (w == 0 || h == 0) {
+    hide_cursor();
+    return true;
+  }
+  if (w > kMaxCursorSide || h > kMaxCursorSide) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's pointer is too large");
+  const uint32_t bpp = format_.bytes();
+  const uint64_t pixel_bytes = uint64_t{w} * h * bpp, mask_row = (w + 7) / 8;
+  scratch_.clear();
+  if (!read_append(&scratch_, pixel_bytes + mask_row * h)) return false;
+  pixels_.clear();
+  if (!pixels_.resize(uint64_t{w} * h)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  const ConstByteView data = scratch_.view();
+  for (uint32_t yy = 0; yy < h; ++yy)
+    for (uint32_t xx = 0; xx < w; ++xx) {
+      const uint64_t i = uint64_t{yy} * w + xx;
+      const bool shown = (data[pixel_bytes + yy * mask_row + xx / 8] >> (7 - xx % 8)) & 1;
+      pixels_[i] = shown ? format_.to_argb(data.subview(i * bpp, bpp)) : 0;
+    }
+  set_cursor(pixels_.view().data(), w, h, hot_x, hot_y);
+  return true;
+}
+
+bool VncSession::resize_framebuffer(uint32_t w, uint32_t h) {
+  kernel::ScopedMutex lock(framebuffer().mutex());
+  if (framebuffer().width() == w && framebuffer().height() == h) return true;
+  if (!framebuffer().resize(w, h)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return true;
+}
+
+bool VncSession::extended_desktop_size(uint32_t reason, uint32_t status, uint32_t w, uint32_t h) {
+  uint8_t head[4];
+  if (!read(ByteView(head, 4))) return false;
+  const uint32_t count = head[0];
+  screens_.clear();
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t s[16];
+    if (!read(ByteView(s, 16))) return false;
+    ByteReader r{ConstByteView(s, 16)};
+    Screen screen;
+    screen.id = r.be32();
+    screen.x = r.be16();
+    screen.y = r.be16();
+    screen.width = r.be16();
+    screen.height = r.be16();
+    screen.flags = r.be32();
+    if (!screens_.push_back(screen)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  }
+  __atomic_store_n(&can_resize_, true, __ATOMIC_RELEASE);
+  if (reason == 1 && status != 0) return true;   // (our SetDesktopSize was refused: the size stays)
+  uint32_t fw, fh;
+  {
+    kernel::ScopedMutex lock(framebuffer().mutex());
+    fw = framebuffer().width();
+    fh = framebuffer().height();
+  }
+  if (fw == w && fh == h) return true;
+  full_update_ = true;
+  return resize_framebuffer(w, h);
+}
+
+bool VncSession::colour_map() {
+  uint8_t head[5];
+  if (!read(ByteView(head, 5))) return false;
+  const uint32_t first = (uint32_t{head[1]} << 8) | head[2], count = (uint32_t{head[3]} << 8) | head[4];
+  for (uint32_t i = 0; i < count; ++i) {
+    uint8_t c[6];
+    if (!read(ByteView(c, 6))) return false;
+    if (first + i < 256) colour_map_[first + i] = 0xFF000000u | (uint32_t{c[0]} << 16) | (uint32_t{c[2]} << 8) | c[4];   // (the top bytes of the 16-bit channels)
+  }
+  return true;
+}
+
+bool VncSession::cut_text() {
+  uint8_t head[7];
+  if (!read(ByteView(head, 7))) return false;
+  const uint32_t length = (uint32_t{head[3]} << 24) | (uint32_t{head[4]} << 16) | (uint32_t{head[5]} << 8) | head[6];
+  if (length > kMaxCutText) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's clipboard text is too long");   // (also the extended clipboard's negative lengths, which were not asked for)
+  scratch_.clear();
+  if (!read_append(&scratch_, length)) return false;
+  if (!settings().clipboard) return true;
+  ByteBuffer utf8(allocator());
+  if (!latin1_to_utf8(scratch_.view(), &utf8)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  clipboard_from_server(StringView(reinterpret_cast<const char*>(utf8.view().data()), utf8.size()));
+  return true;
+}
+
+// --- input ---------------------------------------------------------------------------------------------------------------------------------
+
+bool VncSession::send_key(uint32_t keysym, uint32_t qemu_keycode, bool down) {
+  if (qemu_keys_ && qemu_keycode) {
+    uint8_t m[12];
+    ByteWriter w{ByteView(m, 12)};
+    w.u8(kQemuClientMessage);
+    w.u8(0);   // (the extended key event)
+    w.be16(down ? 1 : 0);
+    w.be32(keysym);
+    w.be32(qemu_keycode);
+    return write(w.written());
+  }
+  if (keysym == 0) return true;
+  uint8_t m[8];
+  ByteWriter w{ByteView(m, 8)};
+  w.u8(kKeyEvent);
+  w.u8(down ? 1 : 0);
+  w.be16(0);
+  w.be32(keysym);
+  return write(w.written());
+}
+
+bool VncSession::send_pointer(int32_t x, int32_t y, uint8_t mask) {
+  uint32_t fw, fh;
+  {
+    kernel::ScopedMutex lock(framebuffer().mutex());
+    fw = framebuffer().width();
+    fh = framebuffer().height();
+  }
+  const int32_t max_x = fw ? static_cast<int32_t>(fw) - 1 : 0, max_y = fh ? static_cast<int32_t>(fh) - 1 : 0;
+  x = x < 0 ? 0 : x > max_x ? max_x : x;
+  y = y < 0 ? 0 : y > max_y ? max_y : y;
+  uint8_t m[6];
+  ByteWriter w{ByteView(m, 6)};
+  w.u8(kPointerEvent);
+  w.u8(mask);
+  w.be16(static_cast<uint16_t>(x));
+  w.be16(static_cast<uint16_t>(y));
+  return write(w.written());
+}
+
+// SetDesktopSize (the ExtendedDesktopSize extension): one screen covering the desktop, keeping the id and flags of the server's first screen.
+bool VncSession::send_desktop_size(uint32_t width, uint32_t height) {
+  Screen screen;
+  if (screens_.count()) screen = screens_[0];
+  uint8_t m[24];
+  ByteWriter w{ByteView(m, 24)};
+  w.u8(kSetDesktopSize);
+  w.u8(0);
+  w.be16(static_cast<uint16_t>(width));
+  w.be16(static_cast<uint16_t>(height));
+  w.u8(1);
+  w.u8(0);
+  w.be32(screen.id);
+  w.be16(0);
+  w.be16(0);
+  w.be16(static_cast<uint16_t>(width));
+  w.be16(static_cast<uint16_t>(height));
+  w.be32(screen.flags);
+  return write(w.written());
+}
+
+bool VncSession::send_input(const InputEvent& event) {
+  switch (event.kind) {
+    case InputEvent::Kind::Key: {
+      if (event.usage == 0) return true;
+      uint32_t keysym;
+      if (event.pressed) {
+        keysym = hid_to_keysym(event.usage, event.modifiers);
+        pressed_keysym_[event.usage] = keysym;
+      } else {   // the release sends what the press sent, whatever the modifiers say now
+        keysym = pressed_keysym_[event.usage] ? pressed_keysym_[event.usage] : hid_to_keysym(event.usage, event.modifiers);
+        pressed_keysym_[event.usage] = 0;
+      }
+      return send_key(keysym, hid_to_qemu_keycode(event.usage), event.pressed);
+    }
+    case InputEvent::Kind::Pointer:
+      buttons_ = vnc_buttons(event.buttons);
+      return send_pointer(event.x, event.y, buttons_);
+    case InputEvent::Kind::Wheel: {
+      const uint8_t held = vnc_buttons(event.buttons);
+      auto clicks = [&](int32_t n, uint8_t bit) {
+        uint32_t count = static_cast<uint32_t>(n < 0 ? -static_cast<int64_t>(n) : n);
+        count = count > kWheelClicksLimit ? kWheelClicksLimit : count;
+        for (uint32_t i = 0; i < count; ++i)
+          if (!send_pointer(event.x, event.y, static_cast<uint8_t>(held | bit)) || !send_pointer(event.x, event.y, held)) return false;
+        return true;
+      };
+      return clicks(event.vertical, event.vertical > 0 ? 8 : 16) && clicks(event.horizontal, event.horizontal > 0 ? 64 : 32);
+    }
+    case InputEvent::Kind::Character: {
+      const uint32_t keysym = codepoint_to_keysym(event.value);
+      if (keysym == 0) return true;
+      const bool qemu = qemu_keys_;
+      qemu_keys_ = false;   // (a character has no key of its own: the plain key event, which servers translate by keysym)
+      const bool ok = send_key(keysym, 0, true) && send_key(keysym, 0, false);
+      qemu_keys_ = qemu;
+      return ok;
+    }
+    case InputEvent::Kind::CtrlAltDel:
+      return send_key(0xFFE3, 0x1D, true) && send_key(0xFFE9, 0x38, true) && send_key(0xFFFF, 0xD3, true) && send_key(0xFFFF, 0xD3, false) &&
+             send_key(0xFFE9, 0x38, false) && send_key(0xFFE3, 0x1D, false);
+    case InputEvent::Kind::Locks: {
+      if (!led_known_) return true;   // (without QEMU's LED state there is no knowing what the server's locks are)
+      const bool want_caps = event.value & 1, want_num = event.value & 2, want_scroll = event.value & 4;
+      if (want_caps != ((leds_ & 4) != 0) && !(send_key(0xFFE5, 0x3A, true) && send_key(0xFFE5, 0x3A, false))) return false;
+      if (want_num != ((leds_ & 2) != 0) && !(send_key(0xFF7F, 0x45, true) && send_key(0xFF7F, 0x45, false))) return false;
+      if (want_scroll != ((leds_ & 1) != 0) && !(send_key(0xFF14, 0x46, true) && send_key(0xFF14, 0x46, false))) return false;
+      return true;
+    }
+    case InputEvent::Kind::Resize: return protocol_can_resize() ? send_desktop_size(event.value, event.value2) : true;
+    case InputEvent::Kind::Refresh: return request_update(false);
+    case InputEvent::Kind::Visible:
+      visible_ = event.value != 0;
+      if (visible_ && update_wanted_) {
+        update_wanted_ = false;
+        return request_update(true);
+      }
+      return true;
+  }
+  return true;
+}
+
+bool VncSession::send_clipboard(StringView text) {
+  ByteBuffer latin1(allocator());
+  if (!utf8_to_latin1(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()), &latin1)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (latin1.size() > kMaxCutText) return true;   // (too long to send: the server keeps what it had)
+  uint8_t head[8];
+  ByteWriter w{ByteView(head, 8)};
+  w.u8(kClientCutText);
+  w.u8(0);
+  w.be16(0);
+  w.be32(static_cast<uint32_t>(latin1.size()));
+  return write(w.written()) && write(latin1.view());
+}
+
+UniquePointer<RemoteSession> make_vnc_session(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host) {
+  UniquePointer<VncSession> made = UniquePointer<VncSession>::make(allocator, allocator, environment, host);
+  return UniquePointer<RemoteSession>(util::move(made));
+}
+
+}  // namespace network::remote

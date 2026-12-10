@@ -2775,6 +2775,16 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     web_tls.clock_context = st;
     page_loader.set_tls(&web_tls);
     Entry(Level::Info, "Web").dec(roots).text(" trusted root certificates");
+    // Remote Desktop (RDP and VNC): the same interfaces, random numbers, root certificates and accepted identities as the other clients.
+    if (!smb_random.ready()) smb_random.initialize();
+    network::remote::SessionEnvironment remote_environment;
+    remote_environment.network = &smb_network;
+    remote_environment.random = &smb_random;
+    remote_environment.roots = &web_roots;
+    remote_environment.trust = &host_trust;
+    remote_environment.unix_seconds = unix_seconds;
+    remote_environment.clock_context = st;
+    desktop.set_remote_environment(&remote_environment);
 
     database::local::LocalDriver system_driver(shared_allocator);
     system_driver.add_database("system", &system_database);

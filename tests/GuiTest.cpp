@@ -1521,6 +1521,73 @@ static void test_desktop() {
 }
 
 // Ctrl+A in a text box selects all of its text, through the whole input path (keyboard events with Ctrl held).
+// A control that takes raw keys (a remote desktop's screen) gets every press and release while it has the focus - Tab and the modifier keys
+// too - after the window's key filter has had the presses; without the focus, keys go the usual way.
+static void test_raw_keys() {
+  constexpr uint8_t kKeyB = key::kA + 1, kKeyC = key::kA + 2;
+  TestAllocator a;
+  {
+    struct RawView final : Control {
+      explicit RawView(allocators::IAllocator& alloc) : Control(alloc) {}
+      bool focusable() const override { return true; }
+      bool wants_raw_keys() const override { return wanted; }
+      void on_raw_key(const KeyArgs& args, bool pressed) override { events[count++ % 32] = static_cast<uint16_t>(args.usage | (pressed ? 0x100 : 0)); }
+      bool on_key(const KeyArgs& args) override { ++ordinary; last_ordinary = args.usage; return true; }
+      bool wanted = true;
+      uint16_t events[32] = {};
+      int count = 0, ordinary = 0;
+      uint8_t last_ordinary = 0;
+    };
+    Theme theme;
+    Screen screen(a, 200, 100);
+    Window w(a, screen.renderer, theme, {200, 100});
+    RawView view(a);
+    TextBox box(a);
+    view.set_dock(DockStyle::Top);
+    box.set_dock(DockStyle::Top);
+    w.add(&view);
+    w.add(&box);
+    w.layout();
+    FakeKeyboard kb;
+    InputPump pump(w, &kb, nullptr);
+    int filtered = 0;
+    w.set_key_filter([](void* context, const KeyArgs& args) {
+      if (args.usage != key::kF1 + 11) return false;   // F12: a desktop shortcut
+      ++*static_cast<int*>(context);
+      return true;
+    }, &filtered);
+    w.set_focus(&view);
+    kb.push(key::kLeftShift, true);
+    kb.push(key::kA, true);
+    kb.push(key::kA, false);
+    kb.push(key::kLeftShift, false);
+    kb.push(key::kTab, true);
+    kb.push(key::kTab, false);
+    kb.push(key::kF1 + 11, true);    // the filter takes the press; the release still comes to the view
+    kb.push(key::kF1 + 11, false);
+    pump.pump();
+    const uint16_t want[] = {0x100 | key::kLeftShift, 0x100 | key::kA, key::kA, key::kLeftShift, 0x100 | key::kTab, key::kTab, static_cast<uint16_t>(key::kF1 + 11)};
+    CHECK(view.count == 7);
+    for (int i = 0; i < 7 && i < view.count; ++i) CHECK(view.events[i] == want[i]);
+    CHECK(filtered == 1 && view.ordinary == 0);
+    CHECK(w.focus() == &view);       // (Tab went to the view, not to the next control)
+    // Not wanting raw keys: presses go to on_key(), releases nowhere, and Tab moves on.
+    view.wanted = false;
+    kb.push(kKeyB, true);
+    kb.push(kKeyB, false);
+    pump.pump();
+    CHECK(view.count == 7 && view.ordinary == 1 && view.last_ordinary == kKeyB);
+    // Without the focus, nothing raw.
+    view.wanted = true;
+    w.set_focus(&box);
+    kb.push(kKeyC, true);
+    kb.push(kKeyC, false);
+    pump.pump();
+    CHECK(view.count == 7 && box.text().equals("c"));
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_select_all_from_keyboard() {
   TestAllocator a;
   {
@@ -2839,6 +2906,7 @@ int main() {
   test_input_pump_touch();
   test_input_pump_pen();
   test_select_all_from_keyboard();
+  test_raw_keys();
   test_desktop();
   test_desktop_monitors();
   test_clock();

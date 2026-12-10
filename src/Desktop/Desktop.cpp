@@ -77,6 +77,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       todo_(allocator),
       transfer_sites_(UniquePointer<TransferSites>::make(allocator, allocator, nullptr)),
       transfer_(allocator),
+      remote_(allocator),
       app_manager_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
@@ -108,6 +109,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_calendars_(allocator),
       extra_todos_(allocator),
       extra_transfers_(allocator),
+      extra_remotes_(allocator),
       hosts_(allocator),
       installed_apps_(allocator),
       listed_apps_(allocator),
@@ -137,6 +139,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Calendar", {&Desktop::on_calendar, this});
   start_.menu().add_item("To-Do", {&Desktop::on_todo, this});
   start_.menu().add_item("File Transfer", {&Desktop::on_transfer_client, this});
+  start_.menu().add_item("Remote Desktop", {&Desktop::on_remote_desktop, this});
   start_.menu().add_item("VPN Connections", {&Desktop::on_vpn_connections, this});
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
@@ -219,6 +222,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_calendar(calendar_);
   setup_todo(todo_);
   setup_transfer_client(transfer_);
+  setup_remote_desktop(remote_);
   app_manager_.set_app_kind(kAppAppManager);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
@@ -798,6 +802,24 @@ uint32_t Desktop::transfer_client_count() const {
 
 void Desktop::on_transfer_client(void* self, Control&) { static_cast<Desktop*>(self)->open_transfer_client(); }
 
+void Desktop::setup_remote_desktop(RemoteDesktop& remote) {
+  remote.set_app_kind(kAppRemote);
+  remote.set_environment(remote_environment_);
+  remote.set_notices(&notice_dialog_);
+}
+
+void Desktop::set_remote_environment(const network::remote::SessionEnvironment* environment) {
+  window_.locked([&] {
+    remote_environment_ = environment;
+    remote_.set_environment(environment);
+    for (auto& r : extra_remotes_) r->set_environment(environment);
+  });
+}
+
+RemoteDesktop* Desktop::open_remote_desktop(TabFrame* into) { return open_instance(remote_, extra_remotes_, &Desktop::setup_remote_desktop, into); }
+
+void Desktop::on_remote_desktop(void* self, Control&) { static_cast<Desktop*>(self)->open_remote_desktop(); }
+
 void Desktop::setup_todo(Todo& todo) {
   todo.set_app_kind(kAppTodo);
   todo.set_store(todo_store_.get());
@@ -896,6 +918,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppCalendar: d->open_calendar(host); break;
     case kAppTodo: d->open_todo(host); break;
     case kAppTransfer: d->open_transfer_client(host); break;
+    case kAppRemote: d->open_remote_desktop(host); break;
     case kAppAppManager: d->open_app_manager(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
@@ -943,6 +966,7 @@ void Desktop::reap_closed() {
     sweep(extra_calendars_);
     sweep(extra_todos_);
     sweep(extra_transfers_);
+    sweep(extra_remotes_);
     sweep(hosts_);
   });
 }
@@ -1888,6 +1912,9 @@ void Desktop::pump(uint64_t uptime_us) {
   if (transfer_.manager()) transfer_.tick(uptime_us);
   for (uint64_t i = 0; i < extra_transfers_.count(); ++i)
     if (extra_transfers_[i]->manager()) extra_transfers_[i]->tick(uptime_us);
+  if (remote_.manager()) remote_.tick();
+  for (uint64_t i = 0; i < extra_remotes_.count(); ++i)
+    if (extra_remotes_[i]->manager()) extra_remotes_[i]->tick();
   if (__atomic_exchange_n(&reap_needed_, false, __ATOMIC_ACQ_REL)) reap_closed();
   // Watchdog: a changed window that the render thread has not redrawn for seconds means that thread (or
   // whatever it is waiting for - the GPU, the UI lock) is stuck. Say so where it can be read afterwards.

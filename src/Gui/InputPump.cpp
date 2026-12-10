@@ -91,11 +91,11 @@ uint32_t InputPump::pump() {
     }
     window_.set_held_modifiers(modifiers_);   // (a click that follows is modified by what is held now)
     if (key_tap_) key_tap_(tap_context_, key, modifiers_);
-    if (!key.pressed) continue;
     KeyArgs args;
     args.usage = key.usage;
     args.modifiers = modifiers_;
     args.character = hardware::key_to_ascii(key.usage, args.modifiers);
+    if (window_.raw_key(args, key.pressed) || !key.pressed) continue;
     window_.key(args);
   }
   if (keyboard_) {

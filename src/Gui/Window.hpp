@@ -165,6 +165,10 @@ class Window final : public Control {
   void mouse_button(int32_t x, int32_t y, MouseButton button, bool pressed);
   void mouse_wheel(int32_t x, int32_t y, int32_t delta);
   void key(const KeyArgs& args);  // a key press (or repeat)
+  // A key pressed or released, offered first to a focused control that takes raw keys (Control::wants_raw_keys()). True if it was used up -
+  // delivered to that control, or a press taken by the key filter - and key() must not be called for it; false: go on as usual (key() for a
+  // press, nothing for a release).
+  bool raw_key(const KeyArgs& args, bool pressed);
   // A function that sees every key press before anything else does (a popup, the focused control); true means it was used up. For shortcuts
   // of the whole desktop. It runs on the thread that delivers input, with the UI lock held.
   using KeyFilter = bool (*)(void* context, const KeyArgs& args);

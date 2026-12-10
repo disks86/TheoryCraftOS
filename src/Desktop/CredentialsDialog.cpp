@@ -110,7 +110,10 @@ bool CredentialsDialog::show(WindowManager& manager, StringView server, StringVi
   user_label_.set_text(ids ? "User ID:" : "User name:");
   password_label_.set_text(ids ? "Group ID:" : "Password:");
   password_.set_password(!ids);
-  user_.set_text(ids && user.empty() ? StringView("65534") : user);
+  const bool password_only = style == Style::PasswordOnly;
+  user_.set_text(ids && user.empty() ? StringView("65534") : password_only ? StringView() : user);
+  user_.set_enabled(!password_only);
+  user_label_.set_enabled(!password_only);
   password_.set_text(ids ? (password.empty() ? StringView("65534") : password) : StringView());
   const int32_t area_w = static_cast<int32_t>(manager.dialog_area().width), area_h = static_cast<int32_t>(manager.dialog_area().height);
   set_bounds({manager.dialog_area().x + ((area_w - kWidth) / 2 > 0 ? (area_w - kWidth) / 2 : 0), manager.dialog_area().y + ((area_h - kHeight) / 3 > 0 ? (area_h - kHeight) / 3 : 0), static_cast<uint32_t>(kWidth),
@@ -118,7 +121,7 @@ bool CredentialsDialog::show(WindowManager& manager, StringView server, StringVi
   if (!manager.add_window(this, /*modal=*/true)) return false;
   if (Window* win = window()) {
     win->layout();
-    win->set_focus(user.empty() ? static_cast<Control*>(&user_) : static_cast<Control*>(&password_));
+    win->set_focus(user.empty() && !password_only ? static_cast<Control*>(&user_) : static_cast<Control*>(&password_));
   }
   return true;
 }
@@ -144,7 +147,7 @@ void CredentialsDialog::on_ok(void* self, Control&) {
   } else if (ids && !is_number(d->password_.text())) {
     fault = &d->password_;
     what = "Type the group ID, a number such as 100.";
-  } else if (!ids && d->user_.text().empty()) {
+  } else if (d->style_ == Style::Login && d->user_.text().empty()) {
     fault = &d->user_;
     what = "Type your user name for this server.";
   }

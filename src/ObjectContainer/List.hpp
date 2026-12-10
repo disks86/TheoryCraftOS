@@ -102,6 +102,26 @@ class List final : public IObjectContainer<T> {
     return true;
   }
 
+  // Makes the list `count` elements long: new elements are value-initialized (zero for plain data), elements past `count` are destroyed.
+  // False (the list unchanged) if memory ran out.
+  [[nodiscard]] bool resize(uint64_t count) {
+    if (count > size_) {
+      if (count > storage_.size() && !reserve(count)) [[unlikely]] return false;
+      if constexpr (__is_trivially_copyable(T)) {
+        storage_.subview(size_, count - size_).fill(T());
+        size_ = count;
+      } else {
+        for (; size_ < count; ++size_) new (&storage_[size_]) T();
+      }
+      return true;
+    }
+    if constexpr (!__is_trivially_copyable(T)) {
+      for (uint64_t i = count; i < size_; ++i) storage_[i].~T();
+    }
+    size_ = count;
+    return true;
+  }
+
   // Appends a default-constructed element, built where it stays, and returns it (valid until the list grows or shrinks). nullptr if memory ran out.
   T* emplace_back() {
     const uint64_t grown = storage_.size() <= UINT64_MAX / 2 ? storage_.size() * 2 : UINT64_MAX;

@@ -142,6 +142,11 @@ class Control {
   virtual bool wheel_to_parent() const { return false; }
   // Return true if the key was used; otherwise it goes to the parent.
   virtual bool on_key(const KeyArgs&) { return false; }
+  // A control that takes the keyboard as it is (a remote desktop, a machine's screen): while it has the focus, every key press and release
+  // goes to on_raw_key() instead of on_key() - including Tab, Escape and the modifier keys themselves - once the window's key filter has
+  // seen the presses (Window::raw_key()). Popups and dragging still take keys first.
+  virtual bool wants_raw_keys() const { return false; }
+  virtual void on_raw_key(const KeyArgs&, bool /*pressed*/) {}
   virtual void on_focus_changed(bool) {}
   // Called on every ancestor when the mouse goes down on this control or one of its descendants
   // (before the control itself gets the press): a window manager raises the window that was clicked.

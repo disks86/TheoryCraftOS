@@ -41,8 +41,9 @@ class CredentialsDialog : public gui::Frame {
   // Opens it modally in the middle of the manager's area. `server` is named in the heading; `note` (may be empty) is a line under it, e.g. why
   // the dialog is back. The user name box starts with `user` (what was typed last time). `result` runs once the dialog is gone.
   // Style::UnixIds (NFS): the two boxes are a user id and a group id (user() and password() are the numbers as typed; `password` starts the second box,
-  // else 65534), shown in plain text.
-  enum class Style { Login, UnixIds };
+  // else 65534), shown in plain text. Style::PasswordOnly (a VNC server): only a password is asked for; the user name box is disabled and may
+  // stay empty.
+  enum class Style { Login, UnixIds, PasswordOnly };
   bool show(gui::WindowManager& manager, StringView server, StringView note, StringView user, gui::Handler result, Style style = Style::Login,
             StringView password = StringView());
   bool showing() const { return manager() != nullptr; }

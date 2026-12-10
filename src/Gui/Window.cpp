@@ -536,6 +536,19 @@ void Window::key(const KeyArgs& args) {
   if (args.usage == hardware::key::kTab) focus_next(!(args.modifiers & hardware::modifier::kShift));
 }
 
+bool Window::raw_key(const KeyArgs& args, bool pressed) {
+  UiGuard lock(this);
+  Control* target = focus_;
+  if (!target || popup_ || drag_source_ || !target->wants_raw_keys() || !target->effectively_enabled()) return false;
+  if (pressed) {
+    restart_caret();
+    mark_dirty();
+    if (key_filter_ && key_filter_(key_filter_context_, args)) return true;   // (the desktop's own shortcuts come first)
+  }
+  target->on_raw_key(args, pressed);
+  return true;
+}
+
 // --- Focus -------------------------------------------------------------------
 
 void Window::set_focus(Control* control) {

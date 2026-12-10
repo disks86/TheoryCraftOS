@@ -190,6 +190,15 @@ add_executable(BOOTX64
   src/Network/Http/WebSocket.cpp
   src/Network/Http/AltSvc.cpp
   src/Network/Smb/Ntlm.cpp
+  src/Network/RemoteDesktop/RemoteSession.cpp
+  src/Network/RemoteDesktop/RemoteKeys.cpp
+  src/Network/RemoteDesktop/MakeSession.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSession.cpp
+  src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp
+  src/Network/RemoteDesktop/Rdp/RdpLicensing.cpp
+  src/Network/RemoteDesktop/Rdp/CredSsp.cpp
+  src/Network/RemoteDesktop/Vnc/VncSession.cpp
+  src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
   src/Network/Smb/SmbConnection.cpp
   src/Network/ServerNetwork.cpp
   src/Network/Smb/SmbFileSystem.cpp
@@ -760,6 +769,7 @@ add_executable(BOOTX64
   src/Desktop/CalendarStore.cpp
   src/Desktop/Todo.cpp
   src/Desktop/TransferClient.cpp
+  src/Desktop/RemoteDesktop.cpp
   src/Desktop/TransferDialogs.cpp
   src/Desktop/TransferEngine.cpp
   src/Desktop/TransferSites.cpp

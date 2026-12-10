@@ -1,0 +1,1584 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
+#include "Network/RemoteDesktop/RemoteKeys.hpp"
+#include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/Tls/TlsSocket.hpp"
+#include "Utility/ByteStream.hpp"
+#include "Utility/Utf16.hpp"
+
+namespace network::remote::rdp {
+
+namespace {
+
+// --- MS-RDPBCGR constants -----------------------------------------------------------------------------------------------------------
+constexpr uint32_t kProtocolRdp = 0, kProtocolSsl = 1, kProtocolHybrid = 2, kProtocolHybridEx = 8;
+constexpr uint8_t kNegRequest = 1, kNegResponse = 2, kNegFailure = 3;
+
+// MCS DomainMCSPDU choices (T.125), shifted into place in the first byte of each PDU.
+constexpr uint8_t kMcsErectDomainRequest = 1, kMcsDisconnectUltimatum = 8, kMcsAttachUserRequest = 10, kMcsAttachUserConfirm = 11,
+                  kMcsChannelJoinRequest = 14, kMcsChannelJoinConfirm = 15, kMcsSendDataRequest = 25, kMcsSendDataIndication = 26;
+constexpr uint16_t kMcsUserBase = 1001;
+
+// Security header flags (2.2.8.1.1.2.1).
+constexpr uint16_t kSecInfoPacket = 0x0040, kSecLicensePacket = 0x0080, kSecEncrypt = 0x0008, kSecRedirection = 0x0400;
+
+// Share control PDU types (2.2.8.1.1.1.1), with TS_PROTOCOL_VERSION in the high bits.
+constexpr uint16_t kPduDemandActive = 1, kPduConfirmActive = 3, kPduDeactivateAll = 6, kPduData = 7, kPduServerRedirect = 10, kProtocolVersion = 0x10;
+
+// Share data PDU types (pduType2).
+constexpr uint8_t kPdu2Update = 2, kPdu2Control = 20, kPdu2Pointer = 27, kPdu2Input = 28, kPdu2Synchronize = 31, kPdu2RefreshRect = 33,
+                  kPdu2PlaySound = 34, kPdu2SuppressOutput = 35, kPdu2ShutdownDenied = 37, kPdu2SaveSessionInfo = 38, kPdu2FontList = 39,
+                  kPdu2FontMap = 40, kPdu2SetKeyboardIndicators = 41, kPdu2SetKeyboardImeStatus = 45, kPdu2SetErrorInfo = 47, kPdu2ArcStatus = 50,
+                  kPdu2StatusInfo = 54, kPdu2MonitorLayout = 55;
+
+// Capability set types (2.2.1.13.1.1.1).
+constexpr uint16_t kCapGeneral = 1, kCapBitmap = 2, kCapOrder = 3, kCapBitmapCache = 4, kCapControl = 5, kCapActivation = 7, kCapPointer = 8, kCapShare = 9,
+                   kCapColorCache = 10, kCapSound = 12, kCapInput = 13, kCapFont = 14, kCapBrush = 15, kCapGlyphCache = 16, kCapOffscreenCache = 17,
+                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27;
+
+// General capability extraFlags, input flags.
+constexpr uint16_t kFastPathOutput = 0x0001, kLongCredentials = 0x0004, kEncSaltedChecksum = 0x0010, kNoBitmapCompressionHeader = 0x0400;
+constexpr uint16_t kInputScancodes = 0x0001, kInputMouseX = 0x0004, kInputFastPath = 0x0008, kInputUnicode = 0x0010, kInputFastPath2 = 0x0020, kInputHorizontalWheel = 0x0100;
+
+// Fast-path output (2.2.9.1.2).
+constexpr uint8_t kFpUpdateOrders = 0, kFpUpdateBitmap = 1, kFpUpdatePalette = 2, kFpUpdateSynchronize = 3, kFpUpdateSurfaceCommands = 4, kFpUpdatePointerNull = 5,
+                  kFpUpdatePointerDefault = 6, kFpUpdatePointerPosition = 8, kFpUpdateColorPointer = 9, kFpUpdateCachedPointer = 10, kFpUpdatePointer = 11,
+                  kFpUpdateLargePointer = 12;
+constexpr uint8_t kFragmentSingle = 0, kFragmentLast = 1, kFragmentFirst = 2, kFragmentNext = 3;
+
+// Slow-path update types and pointer message types.
+constexpr uint16_t kUpdateOrders = 0, kUpdateBitmap = 1, kUpdatePalette = 2, kUpdateSynchronize = 3;
+constexpr uint16_t kPointerSystem = 1, kPointerPosition = 3, kPointerColor = 6, kPointerCached = 7, kPointerNew = 8, kPointerLarge = 9;
+constexpr uint32_t kSystemPointerNull = 0, kSystemPointerDefault = 0x7F00;
+
+// Input events.
+constexpr uint16_t kPtrMove = 0x0800, kPtrDown = 0x8000, kPtrButton1 = 0x1000, kPtrButton2 = 0x2000, kPtrButton3 = 0x4000, kPtrWheel = 0x0200,
+                   kPtrHorizontalWheel = 0x0400, kPtrWheelNegative = 0x0100, kPtrXDown = 0x8000, kPtrXButton1 = 0x0001, kPtrXButton2 = 0x0002;
+constexpr uint8_t kFpInputScancode = 0, kFpInputMouse = 1, kFpInputMouseX = 2, kFpInputSync = 3, kFpInputUnicode = 4;
+constexpr uint8_t kFpKeyRelease = 0x01, kFpKeyExtended = 0x02, kFpKeyExtended1 = 0x04;
+constexpr uint16_t kSlowInputSync = 0, kSlowInputScancode = 4, kSlowInputUnicode = 5, kSlowInputMouse = 0x8001, kSlowInputMouseX = 0x8002;
+constexpr uint16_t kKbdExtended = 0x0100, kKbdExtended1 = 0x0200, kKbdRelease = 0x8000;
+
+// Virtual channels.
+constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10, kChannelCompressed = 0x00200000;
+constexpr uint32_t kChannelChunk = 1600;
+constexpr uint32_t kClipChannelOptions = 0x80000000u | 0x40000000u | 0x00800000u | 0x00200000u;   // INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP | SHOW_PROTOCOL
+
+// MS-RDPECLIP.
+constexpr uint16_t kCbMonitorReady = 1, kCbFormatList = 2, kCbFormatListResponse = 3, kCbFormatDataRequest = 4, kCbFormatDataResponse = 5, kCbTempDirectory = 6,
+                   kCbClipCaps = 7, kCbFileContentsRequest = 8, kCbFileContentsResponse = 9, kCbLockClipdata = 10, kCbUnlockClipdata = 11;
+constexpr uint16_t kCbResponseOk = 1, kCbResponseFail = 2;
+constexpr uint32_t kCbUseLongFormatNames = 0x02, kCfText = 1, kCfOemText = 7, kCfUnicodeText = 13;
+
+constexpr uint32_t kMaxBitmapSide = 8192;
+constexpr uint32_t kPointerCacheSize = 25;
+constexpr uint64_t kMaxReassembly = 64u << 20;   // a fast-path update or channel message in fragments
+
+// --- writing helpers ------------------------------------------------------------------------------------------------------------------
+bool put_be16(ByteBuffer* b, uint32_t v) { return b->put8(static_cast<uint8_t>(v >> 8)) && b->put8(static_cast<uint8_t>(v)); }
+bool patch_le16(ByteBuffer* b, uint64_t at, uint32_t v) { return b->patch8(at, static_cast<uint8_t>(v)) && b->patch8(at + 1, static_cast<uint8_t>(v >> 8)); }
+
+// PER length determinant (X.691 10.9: one byte below 128, else two with the top bit set).
+bool per_length(ByteBuffer* b, uint64_t length) {
+  if (length < 0x80) return b->put8(static_cast<uint8_t>(length));
+  if (length > 0x3FFF) [[unlikely]] return false;
+  return b->put8(static_cast<uint8_t>(0x80 | (length >> 8))) && b->put8(static_cast<uint8_t>(length));
+}
+
+bool read_per_length(ByteReader& r, uint32_t* length) {
+  const uint8_t b = r.u8();
+  *length = (b & 0x80) ? ((b & 0x7Fu) << 8) | r.u8() : b;
+  return r.ok();
+}
+
+// BER (X.690) for the MCS connect PDUs.
+bool ber_length(ByteBuffer* b, uint64_t length) {
+  if (length < 0x80) return b->put8(static_cast<uint8_t>(length));
+  if (length < 0x100) return b->put8(0x81) && b->put8(static_cast<uint8_t>(length));
+  if (length > 0xFFFF) [[unlikely]] return false;
+  return b->put8(0x82) && put_be16(b, static_cast<uint32_t>(length));
+}
+
+bool ber_integer(ByteBuffer* b, uint32_t v) {
+  uint32_t bytes = v < 0x80 ? 1 : v < 0x8000 ? 2 : v < 0x800000 ? 3 : 4;
+  if (!b->put8(0x02) || !b->put8(static_cast<uint8_t>(bytes))) return false;
+  for (uint32_t i = bytes; i-- > 0;)
+    if (!b->put8(static_cast<uint8_t>(i < 4 ? v >> (8 * i) : 0))) return false;
+  return true;
+}
+
+bool ber_wrap(ByteBuffer* out, uint8_t tag, ConstByteView content) { return out->put8(tag) && ber_length(out, content.size()) && out->append(content); }
+
+bool domain_parameters(ByteBuffer* out, const uint32_t (&values)[8]) {
+  ByteBuffer seq(out->allocator());
+  for (uint32_t v : values)
+    if (!ber_integer(&seq, v)) return false;
+  return ber_wrap(out, 0x30, seq.view());
+}
+
+// BER reading: a tag of one byte (or 0x7F and one more), the length.
+bool ber_read_header(ByteReader& r, uint32_t* tag, uint64_t* length) {
+  uint32_t t = r.u8();
+  if (t == 0x7F) t = 0x7F00 | r.u8();
+  uint64_t n = r.u8();
+  if (n & 0x80) {
+    const uint32_t count = n & 0x7F;
+    if (count == 0 || count > 4) [[unlikely]] return false;
+    n = 0;
+    for (uint32_t i = 0; i < count; ++i) n = (n << 8) | r.u8();
+  }
+  *tag = t;
+  *length = n;
+  return r.ok() && n <= r.remaining();
+}
+
+// UTF-8 into a fixed field of UTF-16LE (at most `bytes` - 2 bytes of text, the rest zero).
+bool put_utf16_field(ByteBuffer* out, StringView text, uint32_t bytes) {
+  ByteBuffer units(out->allocator());
+  if (!util::append_utf16le(&units, text)) {
+    units.clear();   // (not valid UTF-8: the field stays empty)
+  }
+  uint64_t n = units.size() > bytes - 2 ? bytes - 2 : units.size();
+  n &= ~uint64_t{1};
+  return out->append(units.view().first(n)) && out->put_zeros(bytes - n);
+}
+
+// The text of a Client Info string: UTF-16LE with its terminating zero; `length` gets the byte count without it.
+bool utf16_with_null(ByteBuffer* out, StringView text, uint64_t* length) {
+  if (!util::append_utf16le(out, text)) [[unlikely]] return false;
+  *length = out->size();
+  return out->put16(0);
+}
+
+// The capability set header around what `body` appends.
+template <class Body>
+bool capability(ByteBuffer* out, uint16_t type, uint32_t* count, Body&& body) {
+  const uint64_t at = out->size();
+  if (!out->put16(type) || !out->put16(0) || !body(out)) [[unlikely]] return false;
+  ++*count;
+  return patch_le16(out, at + 2, static_cast<uint32_t>(out->size() - at));
+}
+
+uint64_t unix_to_filetime(void* context) {
+  const auto* env = static_cast<const SessionEnvironment*>(context);
+  const uint64_t seconds = env->unix_seconds ? env->unix_seconds(env->clock_context) : 0;
+  return seconds ? (seconds + 11644473600ull) * 10000000ull : 0;
+}
+
+}  // namespace
+
+// --- per-session state kept out of the header ------------------------------------------------------------------------------------
+
+struct RdpSession::Capabilities {
+  bool fast_path_output = false;
+  uint16_t input_flags = 0;
+  uint16_t server_bpp = 0;
+  uint32_t width = 0, height = 0;
+  bool large_pointers = false;
+};
+
+struct RdpSession::PointerCache {
+  explicit PointerCache(allocators::IAllocator& allocator) {
+    for (Entry& e : entries) e.pixels = UniquePointer<List<uint32_t>>::make(allocator, allocator);
+  }
+  struct Entry {
+    UniquePointer<List<uint32_t>> pixels;
+    uint32_t width = 0, height = 0, hot_x = 0, hot_y = 0;
+    bool valid = false;
+  };
+  Entry entries[kPointerCacheSize];
+};
+
+struct RdpSession::Clipboard {
+  explicit Clipboard(allocators::IAllocator& allocator) : incoming(allocator), local(allocator) {}
+  ByteBuffer incoming;            // a channel message arriving in chunks
+  String local;                   // this end's text, given to the server when it asks
+  bool have_local = false;
+  bool ready = false;             // the server's Monitor Ready came
+  bool long_names = false;        // both ends use long format names
+  bool asked = false;             // a Format Data Request is out
+  uint32_t asked_format = 0;
+};
+
+RdpSession::RdpSession(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host)
+    : RemoteSession(allocator, Protocol::Rdp, environment, host), pdu_buffer_(allocator), bitmap_(allocator), fragments_(allocator) {}
+
+RdpSession::~RdpSession() {
+  disconnect();
+  wait();
+}
+
+UniquePointer<RemoteSession> make_rdp_session(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host) {
+  UniquePointer<RdpSession> session = UniquePointer<RdpSession>::make(allocator, allocator, environment, host);
+  return UniquePointer<RemoteSession>(util::move(session));
+}
+
+const char* RdpSession::error_info_text(uint32_t code) {
+  switch (code) {
+    case 0x0001: return "An administrator disconnected the session.";
+    case 0x0002: return "An administrator signed the user out.";
+    case 0x0003: return "The session was idle for too long and was disconnected.";
+    case 0x0004: return "The session's time limit was reached.";
+    case 0x0005: return "Another user connected to the session.";
+    case 0x0006: return "The computer ran out of memory.";
+    case 0x0007: return "The computer refused the connection.";
+    case 0x0009: return "The user is not allowed to sign in remotely.";
+    case 0x000A: return "The computer wants the user name and password typed again.";
+    case 0x000B: return "The user disconnected the session from the computer.";
+    case 0x000C: return "The user signed out.";
+    case 0x000F: return "The session was ended to free resources on the computer.";
+    case 0x0010: return "The computer's display driver could not start the session.";
+    case 0x0011: return "The computer's display driver failed during the session.";
+    case 0x0012: return "The computer's session manager refused the connection.";
+    case 0x0016: return "The user's password has expired.";
+    case 0x0017: return "The computer is shutting down.";
+    case 0x0018: return "The computer is restarting.";
+    case 0x0100: case 0x0101: case 0x0102: case 0x0103: case 0x0104: case 0x0105: case 0x0106:
+      return "The computer's licensing failed.";
+    case 0x0107: return "The computer has no client licences left.";
+    case 0x0108: return "The computer's licence server could not be reached.";
+    case 0x010A: return "The client's licence was not accepted.";
+    case 0x010B: return "The client licence is for another version.";
+    default: break;
+  }
+  if (code >= 0x10C9 && code <= 0x111D) return "The computer found an error in what this program sent.";
+  return nullptr;
+}
+
+// --- the connection ---------------------------------------------------------------------------------------------------------------
+
+void RdpSession::protocol_main() {
+  caps_ = UniquePointer<Capabilities>::make(allocator());
+  pointers_ = UniquePointer<PointerCache>::make(allocator(), allocator());
+  clipboard_ = UniquePointer<Clipboard>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_) [[unlikely]] {
+    fail(SessionError::OutOfMemory);
+    return;
+  }
+  for (const auto& e : pointers_->entries)
+    if (!e.pixels) [[unlikely]] {
+      fail(SessionError::OutOfMemory);
+      return;
+    }
+  // A password refused by CredSSP is asked for again and the connection made anew (CredSSP has no second try on one connection).
+  for (uint32_t attempt = 0;; ++attempt) {
+    const Step step = connect_secure();
+    if (step == Step::Done) break;
+    if (step == Step::Failed || attempt >= 4) return;
+    if (!ask_credentials(CredentialFields::DomainUserAndPassword, true) || !clear_failure()) return;
+  }
+  if (!mcs_connect() || !attach_and_join() || !send_client_info() || !licensing()) return;
+  set_state(SessionState::Starting);
+  if (!run()) return;
+}
+
+RdpSession::Step RdpSession::connect_secure() {
+  if (!open_connection()) return Step::Failed;
+  if (!negotiate()) return Step::Failed;
+  if (!start_tls("rdp")) return Step::Failed;
+  if (selected_protocol_ == kProtocolHybrid || selected_protocol_ == kProtocolHybridEx) return authenticate_nla();
+  String security(allocator());
+  if (security.assign(tls() && tls()->protocol_version() == 0x0304 ? "TLS 1.3" : "TLS 1.2")) set_security(security.view());
+  return Step::Done;
+}
+
+bool RdpSession::negotiate() {
+  // X.224 Connection Request (2.2.1.1): the cookie with the user name, as mstsc sends it, and the RDP Negotiation Request.
+  ByteBuffer cr(allocator());
+  StringView cookie_user = settings().user;
+  const uint64_t slash = cookie_user.rfind('\\');
+  if (slash != StringView::npos) cookie_user = cookie_user.substr(slash + 1);
+  bool ok = cr.put8(0) /* LI, patched */ && cr.put8(0xE0) && cr.put16(0) && cr.put16(0) && cr.put8(0);
+  if (!cookie_user.empty()) {
+    ok = ok && cr.append(text_bytes("Cookie: mstshash="));
+    uint32_t n = 0;
+    for (char c : cookie_user) {   // (printable ASCII only: the cookie ends at CR LF)
+      if (n++ >= 9) break;
+      ok = ok && cr.put8(static_cast<uint8_t>(c > 0x20 && c < 0x7F ? c : '_'));
+    }
+    ok = ok && cr.put8('\r') && cr.put8('\n');
+  }
+  ok = ok && cr.put8(kNegRequest) && cr.put8(0) && cr.put16(8) && cr.put32(kProtocolSsl | kProtocolHybrid | kProtocolHybridEx);
+  if (!ok || cr.size() > 254 || !cr.patch8(0, static_cast<uint8_t>(cr.size() - 1))) [[unlikely]] return fail(SessionError::OutOfMemory);
+  ByteBuffer tpkt(allocator());
+  if (!tpkt.put8(3) || !tpkt.put8(0) || !put_be16(&tpkt, static_cast<uint32_t>(cr.size() + 4)) || !tpkt.append(cr.view())) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  if (!write(tpkt.view())) return false;
+
+  // X.224 Connection Confirm (2.2.1.2) with the RDP Negotiation Response or Failure.
+  uint8_t header[4];
+  if (!read(ByteView(header, 4))) return false;
+  const uint32_t length = (uint32_t{header[2]} << 8) | header[3];
+  if (header[0] != 3 || length < 11 || length > 512) [[unlikely]] return fail(SessionError::Protocol, "not an RDP server");
+  pdu_buffer_.clear();
+  if (!read_append(&pdu_buffer_, length - 4)) return false;
+  ByteReader r(pdu_buffer_.view());
+  const uint8_t li = r.u8();
+  const uint8_t code = r.u8();
+  if (!r.ok() || (code & 0xF0) != 0xD0 || li + 1u > pdu_buffer_.size()) [[unlikely]] return fail(SessionError::Protocol, "not an RDP server");
+  if (!r.seek(7) || r.remaining() < 8) {
+    // No negotiation data: the server knows only Standard RDP Security.
+    return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
+  }
+  const uint8_t type = r.u8();
+  const uint8_t flags = r.u8();
+  (void)flags;
+  const uint16_t neg_length = r.le16();
+  const uint32_t value = r.le32();
+  if (!r.ok() || neg_length != 8) [[unlikely]] return fail(SessionError::Protocol, "the negotiation response is not valid");
+  if (type == kNegFailure) {
+    switch (value) {
+      case 1: return fail(SessionError::Unsupported, "The computer requires TLS, which it then refused.");
+      case 2: return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
+      case 3: return fail(SessionError::Unsupported, "The computer has no certificate for TLS.");
+      case 5: return fail(SessionError::Unsupported, "The computer requires Network Level Authentication, which it then refused.");
+      case 6: return fail(SessionError::Unsupported, "The computer requires TLS with a client certificate, which this program does not support.");
+      default: return fail(SessionError::Unsupported, "The computer refused every security protocol offered.");
+    }
+  }
+  if (type != kNegResponse) [[unlikely]] return fail(SessionError::Protocol, "the negotiation response is not valid");
+  if (value != kProtocolSsl && value != kProtocolHybrid && value != kProtocolHybridEx) {
+    if (value == kProtocolRdp)
+      return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
+    return fail(SessionError::Protocol, "the computer chose a security protocol that was not offered");
+  }
+  selected_protocol_ = value;
+  return true;
+}
+
+RdpSession::Step RdpSession::authenticate_nla() {
+  set_state(SessionState::Authenticating);
+  // NLA needs the password before anything else happens.
+  if (credentials().user.empty() || credentials().password.empty()) {
+    if (!ask_credentials(CredentialFields::DomainUserAndPassword, false)) return Step::Failed;
+  }
+  // "DOMAIN\user" names the domain in the user name; "user@domain" is a user principal name NTLM takes as it is.
+  StringView user = credentials().user.view(), domain = credentials().domain.view();
+  const uint64_t slash = user.find('\\');
+  if (domain.empty() && slash != StringView::npos) {
+    domain = user.first(slash);
+    user = user.substr(slash + 1);
+  }
+  const ConstByteView key = CredSspClient::subject_public_key(server_certificate());
+  if (key.empty()) [[unlikely]] {
+    fail(SessionError::Tls, "the computer's certificate has no public key that can be used");
+    return Step::Failed;
+  }
+  CredSspClient credssp(allocator(), *environment().random, &unix_to_filetime, const_cast<SessionEnvironment*>(&environment()));
+  NtlmCredentials ntlm{user, domain, credentials().password.view()};
+  ByteBuffer out(allocator()), in(allocator());
+  if (!credssp.start(ntlm, settings().client_name, key, &out)) [[unlikely]] {
+    fail(SessionError::OutOfMemory);
+    return Step::Failed;
+  }
+  bool sent_authenticate = false;
+  for (uint32_t round = 0; round < 8; ++round) {
+    if (out.size()) {
+      if (!write(out.view())) return Step::Failed;
+      sent_authenticate = round >= 1;
+      out.clear();
+    }
+    in.clear();
+    if (!read_tsrequest(&in)) {
+      // A server of CredSSP version 2 refuses a password by closing the connection.
+      if (sent_authenticate && pending_error() == SessionError::ServerClosed) {
+        fail(SessionError::AuthenticationFailed);
+        return Step::Retry;
+      }
+      return Step::Failed;
+    }
+    const CredSspResult result = credssp.receive(in.view(), &out);
+    if (result == CredSspResult::Continue) continue;
+    if (result == CredSspResult::Failed) {
+      switch (credssp.error()) {
+        case CredSspError::LogonFailed:
+          fail(SessionError::AuthenticationFailed);
+          return Step::Retry;
+        case CredSspError::BadServerKey:
+          fail(SessionError::IdentityRejected, "The computer's answer does not match its certificate: another computer may be in between.");
+          return Step::Failed;
+        case CredSspError::OutOfMemory:
+          fail(SessionError::OutOfMemory);
+          return Step::Failed;
+        case CredSspError::ServerError: {
+          const uint32_t status = credssp.status();
+          const char* why = status == 0xC0000071 || status == 0xC0000224 ? "The user's password has expired and must be changed."
+                            : status == 0xC0000234                        ? "The user's account is locked."
+                            : status == 0xC0000072                        ? "The user's account is disabled."
+                            : status == 0xC000006F || status == 0xC0000070 ? "The user may not sign in at this time or from this computer."
+                            : status == 0xC0000193                        ? "The user's account has expired."
+                                                                          : "The computer refused the sign-in.";
+          fail(SessionError::ServerDenied, why);
+          return Step::Failed;
+        }
+        default:
+          fail(SessionError::Protocol, "the Network Level Authentication messages are not valid");
+          return Step::Failed;
+      }
+    }
+    // Done: the last TSRequest (the credentials) goes out.
+    if (out.size() && !write(out.view())) return Step::Failed;
+    if (selected_protocol_ == kProtocolHybridEx) {   // 2.2.10.2 Early User Authorization Result
+      uint32_t authorization = 0;
+      if (!read_le32(&authorization)) return Step::Failed;
+      if (authorization != 0) {
+        fail(SessionError::ServerDenied, "The user is not allowed to connect to this computer remotely.");
+        return Step::Failed;
+      }
+    }
+    String security(allocator());
+    if (security.assign(tls() && tls()->protocol_version() == 0x0304 ? "TLS 1.3, Network Level Authentication" : "TLS 1.2, Network Level Authentication"))
+      set_security(security.view());
+    return Step::Done;
+  }
+  fail(SessionError::Protocol, "the Network Level Authentication went on too long");
+  return Step::Failed;
+}
+
+bool RdpSession::read_tsrequest(ByteBuffer* out) {
+  // The DER header first (a SEQUENCE and its length, at most 6 bytes), then the rest.
+  for (uint32_t i = 0; i < 6; ++i) {
+    if (!read_append(out, 1)) return false;
+    const uint64_t size = CredSspClient::tsrequest_size(out->view());
+    if (size == ~uint64_t{0}) [[unlikely]] return fail(SessionError::Protocol, "the Network Level Authentication messages are not valid");
+    if (size) {
+      if (size < out->size()) [[unlikely]] return fail(SessionError::Protocol);
+      return read_append(out, size - out->size());
+    }
+  }
+  return fail(SessionError::Protocol, "the Network Level Authentication messages are not valid");
+}
+
+bool RdpSession::send_x224(ConstByteView payload) {
+  ByteBuffer pdu(allocator());
+  const uint64_t length = payload.size() + 7;
+  if (length > 0xFFFF) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!pdu.put8(3) || !pdu.put8(0) || !put_be16(&pdu, static_cast<uint32_t>(length)) || !pdu.put8(2) || !pdu.put8(0xF0) || !pdu.put8(0x80) ||
+      !pdu.append(payload)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  return write(pdu.view());
+}
+
+bool RdpSession::mcs_connect() {
+  set_state(SessionState::Starting);
+  const SessionSettings& s = settings();
+  uint32_t width = s.width < 200 ? 200 : s.width > kMaxBitmapSide ? kMaxBitmapSide : s.width;
+  uint32_t height = s.height < 200 ? 200 : s.height > kMaxBitmapSide ? kMaxBitmapSide : s.height;
+  width &= ~3u;   // (servers want a width that is a multiple of 4)
+  const uint8_t depth = s.color_depth;
+  const uint16_t high_color = depth >= 24 ? 24 : depth == 16 ? 16 : depth == 15 ? 15 : depth == 8 ? 8 : 24;
+
+  // The client data blocks (2.2.1.3).
+  ByteBuffer blocks(allocator());
+  bool ok = true;
+  {   // TS_UD_CS_CORE
+    const uint64_t at = blocks.size();
+    ok = ok && blocks.put16(0xC001) && blocks.put16(0) && blocks.put32(0x00080004) /* RDP 5.0 and later */ && blocks.put16(width) && blocks.put16(height) &&
+         blocks.put16(0xCA01) /* RNS_UD_COLOR_8BPP */ && blocks.put16(0xAA03) /* RNS_UD_SAS_DEL */ && blocks.put32(s.keyboard_layout) && blocks.put32(2600) &&
+         put_utf16_field(&blocks, s.client_name, 32) && blocks.put32(4) /* IBM enhanced (101- or 102-key) */ && blocks.put32(0) && blocks.put32(12) &&
+         blocks.put_zeros(64) /* imeFileName */ && blocks.put16(0xCA01) && blocks.put16(1) /* clientProductId */ && blocks.put32(0) && blocks.put16(high_color) &&
+         blocks.put16(0x000F) /* 24, 16, 15 and 32 bits per pixel */ &&
+         blocks.put16(0x0001 /* SUPPORT_ERRINFO_PDU */ | (depth == 32 ? 0x0002 /* WANT_32BPP_SESSION */ : 0) | 0x0020 /* VALID_CONNECTION_TYPE */) &&
+         blocks.put_zeros(64) /* clientDigProductId */ && blocks.put8(6) /* CONNECTION_TYPE_LAN */ && blocks.put8(0) && blocks.put32(selected_protocol_);
+    ok = ok && patch_le16(&blocks, at + 2, static_cast<uint32_t>(blocks.size() - at));
+  }
+  // TS_UD_CS_CLUSTER: no redirection (it is not supported); TS_UD_CS_SEC: no Standard RDP Security methods (TLS protects the connection).
+  ok = ok && blocks.put16(0xC004) && blocks.put16(12) && blocks.put32(0) && blocks.put32(0);
+  ok = ok && blocks.put16(0xC002) && blocks.put16(12) && blocks.put32(0) && blocks.put32(0);
+  if (s.clipboard && !s.view_only) {   // TS_UD_CS_NET: the clipboard's static channel
+    ok = ok && blocks.put16(0xC003) && blocks.put16(20) && blocks.put32(1) && blocks.append(text_bytes("cliprdr")) && blocks.put8(0) && blocks.put32(kClipChannelOptions);
+  }
+  // The GCC Conference Create Request (T.124) around them, as PER.
+  ByteBuffer ccr(allocator());
+  static const uint8_t kCcrHead[] = {0x00, 0x08, 0x00, 0x10, 0x00, 0x01, 0xC0, 0x00, 'D', 'u', 'c', 'a'};
+  ok = ok && ccr.append(ConstByteView(kCcrHead, sizeof kCcrHead)) && per_length(&ccr, blocks.size()) && ccr.append(blocks.view());
+  ByteBuffer gcc(allocator());
+  static const uint8_t kT124[] = {0x00, 0x05, 0x00, 0x14, 0x7C, 0x00, 0x01};
+  ok = ok && gcc.append(ConstByteView(kT124, sizeof kT124)) && per_length(&gcc, ccr.size()) && gcc.append(ccr.view());
+
+  // MCS Connect Initial (T.125), BER.
+  ByteBuffer body(allocator());
+  static const uint32_t kTarget[8] = {34, 2, 0, 1, 0, 1, 0xFFFF, 2}, kMinimum[8] = {1, 1, 1, 1, 0, 1, 0x420, 2}, kMaximum[8] = {0xFFFF, 0xFC17, 0xFFFF, 1, 0, 1, 0xFFFF, 2};
+  static const uint8_t kSelectors[] = {0x04, 0x01, 0x01, 0x04, 0x01, 0x01, 0x01, 0x01, 0xFF};
+  ok = ok && body.append(ConstByteView(kSelectors, sizeof kSelectors)) && domain_parameters(&body, kTarget) && domain_parameters(&body, kMinimum) &&
+       domain_parameters(&body, kMaximum) && ber_wrap(&body, 0x04, gcc.view());
+  ByteBuffer initial(allocator());
+  ok = ok && initial.put8(0x7F) && initial.put8(0x65) && ber_length(&initial, body.size()) && initial.append(body.view());
+  if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!send_x224(initial.view())) return false;
+
+  // MCS Connect Response.
+  Pdu pdu;
+  if (!read_pdu(&pdu, false)) return false;
+  if (pdu.fast_path) [[unlikely]] return fail(SessionError::Protocol, "no MCS Connect Response");
+  return parse_connect_response(pdu.data);
+}
+
+bool RdpSession::parse_connect_response(ConstByteView data) {
+  ByteReader r(data);
+  uint32_t tag = 0;
+  uint64_t length = 0;
+  if (!ber_read_header(r, &tag, &length) || tag != 0x7F66) [[unlikely]] return fail(SessionError::Protocol, "no MCS Connect Response");
+  ByteReader body(r.take(length));
+  // result (ENUMERATED), calledConnectId (INTEGER), domainParameters (SEQUENCE), userData (OCTET STRING)
+  if (!ber_read_header(body, &tag, &length) || tag != 0x0A || length != 1) [[unlikely]] return fail(SessionError::Protocol);
+  const uint8_t result = body.u8();
+  if (result != 0) return fail(SessionError::ServerDenied, "The computer refused the MCS connection.");
+  if (!ber_read_header(body, &tag, &length) || tag != 0x02 || !body.skip(length)) [[unlikely]] return fail(SessionError::Protocol);
+  if (!ber_read_header(body, &tag, &length) || tag != 0x30 || !body.skip(length)) [[unlikely]] return fail(SessionError::Protocol);
+  if (!ber_read_header(body, &tag, &length) || tag != 0x04) [[unlikely]] return fail(SessionError::Protocol);
+  ByteReader gcc(body.take(length));
+  // GCC Conference Create Response (PER): ConnectData (the T.124 key), ConnectGCCPDU (choice, nodeID, tag, result, the user data set with
+  // the "McDn" H.221 key) and the server data blocks.
+  uint32_t n = 0;
+  if (gcc.u8() != 0x00 || gcc.u8() != 0x05 || !gcc.skip(5) || !read_per_length(gcc, &n)) [[unlikely]] return fail(SessionError::Protocol, "the GCC response is not valid");
+  if (gcc.u8() != 0x14 || !gcc.skip(2) /* nodeID */) [[unlikely]] return fail(SessionError::Protocol, "the GCC response is not valid");
+  const uint8_t tag_length = gcc.u8();
+  if (tag_length > 4 || !gcc.skip(tag_length) || !gcc.skip(1) /* result */ || gcc.u8() != 1 /* one set */ || gcc.u8() != 0xC0) [[unlikely]]
+    return fail(SessionError::Protocol, "the GCC response is not valid");
+  const uint8_t key_length = gcc.u8();   // (an octet string of at least 4)
+  const ConstByteView key = gcc.take(uint64_t{key_length} + 4);
+  if (!gcc.ok() || key.size() != 4 || key[0] != 'M' || key[1] != 'c' || key[2] != 'D' || key[3] != 'n') [[unlikely]]
+    return fail(SessionError::Protocol, "the GCC response is not valid");
+  if (!read_per_length(gcc, &n) || n > gcc.remaining()) [[unlikely]] return fail(SessionError::Protocol, "the GCC response is not valid");
+  return parse_server_data(gcc.take(n));
+}
+
+bool RdpSession::parse_server_data(ConstByteView blocks) {
+  ByteReader r(blocks);
+  bool core = false, net = false;
+  while (r.remaining() >= 4) {
+    const uint16_t type = r.le16();
+    const uint16_t length = r.le16();
+    if (length < 4 || length - 4u > r.remaining()) [[unlikely]] return fail(SessionError::Protocol, "the server data is not valid");
+    ByteReader b(r.take(length - 4u));
+    switch (type) {
+      case 0x0C01:   // SC_CORE
+        server_version_ = b.le32();
+        core = b.ok();
+        break;
+      case 0x0C02: {   // SC_SECURITY: with TLS there is no Standard RDP Security
+        const uint32_t method = b.le32();
+        const uint32_t level = b.le32();
+        if (b.ok() && (method != 0 || level != 0)) [[unlikely]]
+          return fail(SessionError::Unsupported, "The computer wants Standard RDP Security encryption on top of TLS, which this program does not support.");
+        break;
+      }
+      case 0x0C03: {   // SC_NET: the I/O channel and the static channels' numbers, in the order they were asked for
+        io_channel_ = b.le16();
+        const uint16_t count = b.le16();
+        if (!b.ok() || count > 31) [[unlikely]] return fail(SessionError::Protocol, "the server data is not valid");
+        for (uint16_t i = 0; i < count; ++i) {
+          const uint16_t id = b.le16();
+          if (i == 0 && settings().clipboard && !settings().view_only) clip_channel_ = id;
+        }
+        net = b.ok();
+        break;
+      }
+      case 0x0C04:   // SC_MCS_MSGCHANNEL
+        message_channel_ = b.le16();
+        break;
+      default:   // (SC_MULTITRANSPORT and later blocks: nothing to do)
+        break;
+    }
+  }
+  if (!core || !net) [[unlikely]] return fail(SessionError::Protocol, "the server data is incomplete");
+  return true;
+}
+
+bool RdpSession::attach_and_join() {
+  static const uint8_t kErect[] = {kMcsErectDomainRequest << 2, 0x01, 0x00, 0x01, 0x00};
+  static const uint8_t kAttach[] = {kMcsAttachUserRequest << 2};
+  if (!send_x224(ConstByteView(kErect, sizeof kErect)) || !send_x224(ConstByteView(kAttach, sizeof kAttach))) return false;
+  Pdu pdu;
+  if (!read_pdu(&pdu, false)) return false;
+  ByteReader r(pdu.data);
+  const uint8_t choice = r.u8();
+  const uint8_t result = r.u8();
+  const uint16_t initiator = r.be16();
+  if (pdu.fast_path || !r.ok() || (choice >> 2) != kMcsAttachUserConfirm || !(choice & 0x02)) [[unlikely]] return fail(SessionError::Protocol, "no MCS Attach User Confirm");
+  if (result != 0) return fail(SessionError::ServerDenied, "The computer refused the MCS user.");
+  user_channel_ = static_cast<uint16_t>(initiator + kMcsUserBase);
+  if (!join_channel(user_channel_) || !join_channel(io_channel_)) return false;
+  if (message_channel_ && !join_channel(message_channel_)) return false;
+  if (clip_channel_ && !join_channel(clip_channel_)) return false;
+  return true;
+}
+
+bool RdpSession::join_channel(uint16_t channel) {
+  ByteBuffer request(allocator());
+  if (!request.put8(kMcsChannelJoinRequest << 2) || !put_be16(&request, user_channel_ - kMcsUserBase) || !put_be16(&request, channel)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  if (!send_x224(request.view())) return false;
+  Pdu pdu;
+  if (!read_pdu(&pdu, false)) return false;
+  ByteReader r(pdu.data);
+  const uint8_t choice = r.u8();
+  const uint8_t result = r.u8();
+  r.be16();   // initiator
+  const uint16_t requested = r.be16();
+  if (pdu.fast_path || !r.ok() || (choice >> 2) != kMcsChannelJoinConfirm || requested != channel) [[unlikely]] return fail(SessionError::Protocol, "no MCS Channel Join Confirm");
+  if (result != 0) {
+    if (channel == clip_channel_) {   // (the clipboard is a nicety: the session goes on without it)
+      clip_channel_ = 0;
+      return true;
+    }
+    return fail(SessionError::ServerDenied, "The computer refused an MCS channel.");
+  }
+  return true;
+}
+
+bool RdpSession::send_mcs(uint16_t channel, ConstByteView payload) {
+  ByteBuffer pdu(allocator());
+  if (!pdu.put8(kMcsSendDataRequest << 2) || !put_be16(&pdu, user_channel_ - kMcsUserBase) || !put_be16(&pdu, channel) || !pdu.put8(0x70) ||
+      !per_length(&pdu, payload.size()) || !pdu.append(payload)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  return send_x224(pdu.view());
+}
+
+bool RdpSession::send_client_info() {
+  // TS_INFO_PACKET (2.2.1.11.1.1) behind a basic security header that says SEC_INFO_PKT.
+  const Credentials& c = credentials();
+  StringView user = c.user.view(), domain = c.domain.view();
+  const uint64_t slash = user.find('\\');
+  if (domain.empty() && slash != StringView::npos) {
+    domain = user.first(slash);
+    user = user.substr(slash + 1);
+  }
+  const bool autologon = !c.password.empty();
+  ByteBuffer strings(allocator());
+  uint64_t domain_length = 0, user_length = 0, password_length = 0, shell_length = 0, dir_length = 0;
+  ByteBuffer d(allocator()), u(allocator()), p(allocator()), sh(allocator()), wd(allocator());
+  if (!utf16_with_null(&d, domain, &domain_length) || !utf16_with_null(&u, user, &user_length) || !utf16_with_null(&p, autologon ? c.password.view() : StringView(), &password_length) ||
+      !utf16_with_null(&sh, StringView(), &shell_length) || !utf16_with_null(&wd, StringView(), &dir_length)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  if (domain_length > 510 || user_length > 510 || password_length > 510) [[unlikely]] return fail(SessionError::Unsupported, "the user name, domain or password is too long");
+  const uint32_t flags = 0x00000001 /* INFO_MOUSE */ | 0x00000002 /* DISABLECTRLALTDEL */ | (autologon ? 0x00000008u : 0u) /* AUTOLOGON */ | 0x00000010 /* UNICODE */ |
+                         0x00000020 /* MAXIMIZESHELL */ | 0x00000040 /* LOGONNOTIFY */ | 0x00000100 /* ENABLEWINDOWSKEY */ | 0x00020000 /* MOUSE_HAS_WHEEL */ |
+                         0x00080000 /* NOAUDIOPLAYBACK */;
+  ByteBuffer pdu(allocator());
+  bool ok = pdu.put16(kSecInfoPacket) && pdu.put16(0) && pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
+            pdu.put16(static_cast<uint32_t>(user_length)) && pdu.put16(static_cast<uint32_t>(password_length)) && pdu.put16(0) && pdu.put16(0) && pdu.append(d.view()) &&
+            pdu.append(u.view()) && pdu.append(p.view()) && pdu.append(sh.view()) && pdu.append(wd.view());
+  // TS_EXTENDED_INFO_PACKET: the client's address and directory, the time zone (UTC), the performance flags.
+  ByteBuffer address(allocator()), directory(allocator());
+  uint64_t address_length = 0, directory_length = 0;
+  ok = ok && utf16_with_null(&address, "0.0.0.0", &address_length) && utf16_with_null(&directory, "C:\\Windows\\System32\\mstscax.dll", &directory_length);
+  ok = ok && pdu.put16(0x0002) /* AF_INET */ && pdu.put16(static_cast<uint32_t>(address.size())) && pdu.append(address.view()) &&
+       pdu.put16(static_cast<uint32_t>(directory.size())) && pdu.append(directory.view());
+  ok = ok && pdu.put32(0) /* Bias */ && put_utf16_field(&pdu, "Coordinated Universal Time", 64) && pdu.put_zeros(16) && pdu.put32(0) &&
+       put_utf16_field(&pdu, "Coordinated Universal Time", 64) && pdu.put_zeros(16) && pdu.put32(0);
+  ok = ok && pdu.put32(0) /* clientSessionId */ &&
+       pdu.put32(0x00000001 /* DISABLE_WALLPAPER */ | 0x00000002 /* DISABLE_FULLWINDOWDRAG */ | 0x00000004 /* DISABLE_MENUANIMATIONS */ |
+                 0x00000080 /* ENABLE_FONT_SMOOTHING */) &&
+       pdu.put16(0) /* cbAutoReconnectCookie */;
+  p.writable_view().fill(0);
+  if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
+  const bool sent = send_mcs(io_channel_, pdu.view());
+  pdu.writable_view().fill(0);   // (the password)
+  return sent;
+}
+
+bool RdpSession::licensing() {
+  license_ = UniquePointer<RdpLicensing>::make(allocator(), allocator(), *environment().random);
+  StringView user = credentials().user.view();   // (the user name without a "DOMAIN\\" in front, as in the Client Info PDU)
+  const uint64_t slash = user.find('\\');
+  if (slash != StringView::npos) user = user.substr(slash + 1);
+  if (!license_ || !license_->set_client(user, settings().client_name)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  // The licensing PDUs go to license_ (handle_slow_path); it is dropped when licensing is over, or when the server goes on without it.
+  for (uint32_t round = 0; license_; ++round) {
+    if (round >= 32) [[unlikely]] return fail(SessionError::Licensing, "the licensing exchange went on too long");
+    Pdu pdu;
+    if (!read_pdu(&pdu, false) || !(pdu.fast_path ? handle_fast_path(pdu) : handle_slow_path(pdu))) return false;
+    if (ended()) return false;
+  }
+  return true;
+}
+
+// --- reading PDUs and dispatching them ------------------------------------------------------------------------------------------------
+
+bool RdpSession::read_pdu(Pdu* pdu, bool idle) {
+  uint8_t first = 0;
+  if (!read_u8(&first, idle)) return false;
+  pdu_buffer_.clear();
+  if (first == 3) {   // TPKT (slow path): X.224 data, then an MCS PDU
+    uint8_t h[3];
+    if (!read(ByteView(h, 3))) return false;
+    const uint32_t length = (uint32_t{h[1]} << 8) | h[2];
+    if (length < 7) [[unlikely]] return fail(SessionError::Protocol, "a TPKT that is too short");
+    if (!read_append(&pdu_buffer_, length - 4)) return false;
+    const ConstByteView x224 = pdu_buffer_.view();
+    if ((x224[1] & 0xF0) == 0x80) return fail(SessionError::ServerClosed);   // X.224 Disconnect Request
+    if (x224[0] != 2 || x224[1] != 0xF0) [[unlikely]] return fail(SessionError::Protocol, "an X.224 PDU that is not data");
+    pdu->fast_path = false;
+    pdu->header = 0;
+    pdu->data = x224.subview(3);
+    return true;
+  }
+  if ((first & 0x03) != 0) [[unlikely]] return fail(SessionError::Protocol, "neither a TPKT nor a fast-path PDU");
+  uint8_t b1 = 0;
+  if (!read_u8(&b1)) return false;
+  uint32_t length = b1, header = 2;
+  if (b1 & 0x80) {
+    uint8_t b2 = 0;
+    if (!read_u8(&b2)) return false;
+    length = ((b1 & 0x7Fu) << 8) | b2;
+    header = 3;
+  }
+  if (length < header) [[unlikely]] return fail(SessionError::Protocol, "a fast-path PDU that is too short");
+  if (!read_append(&pdu_buffer_, length - header)) return false;
+  pdu->fast_path = true;
+  pdu->header = first;
+  pdu->data = pdu_buffer_.view();
+  return true;
+}
+
+bool RdpSession::handle_slow_path(const Pdu& pdu) {
+  ByteReader r(pdu.data);
+  const uint8_t choice = r.u8() >> 2;
+  if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
+  if (choice == kMcsDisconnectUltimatum) return disconnect_ultimatum(0);
+  if (choice != kMcsSendDataIndication) return true;   // (nothing else is for a client in this state)
+  r.be16();   // initiator
+  const uint16_t channel = r.be16();
+  r.u8();     // dataPriority, segmentation
+  uint32_t length = 0;
+  if (!read_per_length(r, &length) || length > r.remaining()) [[unlikely]] return fail(SessionError::Protocol, "an MCS PDU that is too short");
+  const ConstByteView data = r.take(length);
+  if (channel == io_channel_) {
+    if (license_) {
+      ByteReader s(data);
+      const uint16_t flags = s.le16();
+      s.le16();
+      if (s.ok() && (flags & kSecLicensePacket)) {
+        if (flags & kSecEncrypt) [[unlikely]] return fail(SessionError::Unsupported, "encrypted licensing");
+        ByteBuffer reply(allocator());
+        const RdpLicensing::Result result = license_->receive(s.rest(), &reply);
+        if (result == RdpLicensing::Result::Failed) return fail(SessionError::Licensing, license_->error());
+        if (reply.size()) {
+          ByteBuffer pdu_out(allocator());
+          if (!pdu_out.put16(kSecLicensePacket) || !pdu_out.put16(0) || !pdu_out.append(reply.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
+          if (!send_mcs(io_channel_, pdu_out.view())) return false;
+        }
+        if (result == RdpLicensing::Result::Done) license_ = UniquePointer<RdpLicensing>();
+        return true;
+      }
+      license_ = UniquePointer<RdpLicensing>();   // (the server went on without licensing)
+    }
+    return handle_share_control(data);
+  }
+  if (channel == clip_channel_ && clip_channel_) return handle_virtual_channel(channel, data);
+  return true;   // (the message channel carries auto-detect and heartbeat PDUs, which were not asked for)
+}
+
+bool RdpSession::handle_share_control(ConstByteView data) {
+  ByteReader r(data);
+  while (r.remaining() >= 2) {
+    uint8_t lo = 0, hi = 0;
+    (void)r.peek_u8(0, &lo);
+    (void)r.peek_u8(1, &hi);
+    const uint16_t total = static_cast<uint16_t>(lo | (hi << 8));
+    if (total == 0x8000) {   // a flow PDU (2.2.8.1.1.1.1): not used by RDP
+      if (!r.skip(r.remaining() < 8 ? r.remaining() : 8)) [[unlikely]] return fail(SessionError::Protocol);
+      continue;
+    }
+    if (total < 6 || total > r.remaining()) [[unlikely]] return fail(SessionError::Protocol, "a share control PDU of the wrong length");
+    ByteReader p(r.take(total));
+    p.le16();
+    const uint16_t type = p.le16() & 0x0F;
+    const uint16_t source = p.le16();
+    switch (type) {
+      case kPduDemandActive:
+        server_channel_ = source;
+        if (!process_demand_active(p.rest())) return false;
+        break;
+      case kPduDeactivateAll:   // the capability exchange starts over (a resize, a reconnection)
+        activated_ = false;
+        deactivated_ = true;
+        set_state(SessionState::Starting);
+        break;
+      case kPduData: {
+        p.le32();   // shareId
+        p.u8();
+        p.u8();     // streamId
+        p.le16();   // uncompressedLength
+        const uint8_t type2 = p.u8();
+        const uint8_t compressed = p.u8();
+        p.le16();
+        if (!p.ok()) [[unlikely]] return fail(SessionError::Protocol, "a share data PDU that is too short");
+        if (compressed & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
+        if (!handle_data_pdu(type2, p.rest())) return false;
+        break;
+      }
+      case kPduServerRedirect:
+        return fail(SessionError::Unsupported, "The computer wants to send the session to another computer (server redirection), which this program does not support.");
+      default:
+        break;
+    }
+  }
+  return true;
+}
+
+bool RdpSession::handle_data_pdu(uint8_t type, ConstByteView body) {
+  ByteReader r(body);
+  switch (type) {
+    case kPdu2Update: {
+      const uint16_t update = r.le16();
+      if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
+      if (update == kUpdateBitmap) return handle_bitmap_update(body);
+      if (update == kUpdatePalette) return handle_palette(body);
+      return true;   // (orders were not offered; synchronize says nothing)
+    }
+    case kPdu2Pointer: {
+      const uint16_t message = r.le16();
+      r.le16();
+      if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
+      return handle_pointer(message, r.rest());
+    }
+    case kPdu2FontMap:   // the last PDU of the server's finalization (2.2.1.22)
+      activated_ = true;
+      set_state(SessionState::Connected);
+      return true;
+    case kPdu2PlaySound:
+      ring_bell();
+      return true;
+    case kPdu2SetErrorInfo:
+      error_info_ = r.le32();
+      return true;
+    case kPdu2Synchronize:
+    case kPdu2Control:
+    case kPdu2SaveSessionInfo:
+    case kPdu2ShutdownDenied:
+    case kPdu2SetKeyboardIndicators:
+    case kPdu2SetKeyboardImeStatus:
+    case kPdu2ArcStatus:
+    case kPdu2StatusInfo:
+    case kPdu2MonitorLayout:
+    default:
+      return true;
+  }
+}
+
+// --- the capability exchange and the finalization ----------------------------------------------------------------------------
+
+bool RdpSession::process_demand_active(ConstByteView pdu) {
+  ByteReader r(pdu);
+  share_id_ = r.le32();
+  const uint16_t source_length = r.le16();
+  const uint16_t caps_length = r.le16();
+  r.skip(source_length);
+  ByteReader c(r.take(caps_length));
+  const uint16_t count = c.le16();
+  c.le16();
+  if (!r.ok() || !c.ok()) [[unlikely]] return fail(SessionError::Protocol, "the Demand Active PDU is not valid");
+  *caps_ = Capabilities();
+  for (uint16_t i = 0; i < count && c.remaining() >= 4; ++i) {
+    const uint16_t type = c.le16();
+    const uint16_t length = c.le16();
+    if (length < 4 || length - 4u > c.remaining()) [[unlikely]] return fail(SessionError::Protocol, "a capability set of the wrong length");
+    ByteReader set(c.take(length - 4u));
+    switch (type) {
+      case kCapGeneral:
+        set.skip(10);
+        caps_->fast_path_output = (set.le16() & kFastPathOutput) != 0 && set.ok();
+        break;
+      case kCapBitmap:
+        caps_->server_bpp = set.le16();
+        set.skip(6);
+        caps_->width = set.le16();
+        caps_->height = set.le16();
+        if (!set.ok()) caps_->width = caps_->height = 0;
+        break;
+      case kCapInput:
+        caps_->input_flags = set.le16();
+        break;
+      case kCapLargePointer:
+        caps_->large_pointers = (set.le16() & 0x0001) != 0;
+        break;
+      default:
+        break;
+    }
+  }
+  if (caps_->width == 0 || caps_->height == 0 || caps_->width > kMaxBitmapSide || caps_->height > kMaxBitmapSide) [[unlikely]]
+    return fail(SessionError::Protocol, "the server's desktop size is not valid");
+  {
+    RemoteFramebuffer& fb = framebuffer();
+    kernel::ScopedMutex lock(fb.mutex());
+    if ((fb.width() != caps_->width || fb.height() != caps_->height) && !fb.resize(caps_->width, caps_->height)) [[unlikely]]
+      return fail(SessionError::OutOfMemory);
+  }
+  notify();
+  deactivated_ = false;
+  return send_confirm_active() && send_finalization();
+}
+
+bool RdpSession::send_confirm_active() {
+  const SessionSettings& s = settings();
+  ByteBuffer caps(allocator());
+  uint32_t count = 0;
+  const uint16_t bpp = caps_->server_bpp ? caps_->server_bpp : 32;
+  bool ok =
+      capability(&caps, kCapGeneral, &count, [&](ByteBuffer* b) {
+        return b->put16(0) && b->put16(0) && b->put16(0x0200) && b->put16(0) && b->put16(0) &&
+               b->put16(kFastPathOutput | kLongCredentials | kEncSaltedChecksum | kNoBitmapCompressionHeader) && b->put16(0) && b->put16(0) && b->put16(0) &&
+               b->put8(1) /* refreshRectSupport */ && b->put8(1) /* suppressOutputSupport */;
+      }) &&
+      capability(&caps, kCapBitmap, &count, [&](ByteBuffer* b) {
+        return b->put16(bpp) && b->put16(1) && b->put16(1) && b->put16(1) && b->put16(caps_->width) && b->put16(caps_->height) && b->put16(0) &&
+               b->put16(1) /* desktopResizeFlag */ && b->put16(1) /* bitmapCompressionFlag */ && b->put8(0) &&
+               b->put8(0x02 | 0x04 | 0x08) /* DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY | COLOR_SUBSAMPLING | SKIP_ALPHA */ && b->put16(1) && b->put16(0);
+      }) &&
+      capability(&caps, kCapOrder, &count, [&](ByteBuffer* b) {
+        // No drawing orders: every order support flag is 0, so the server draws with bitmap updates.
+        return b->put_zeros(16) && b->put32(0) && b->put16(1) && b->put16(20) && b->put16(0) && b->put16(1) && b->put16(0) &&
+               b->put16(0x0002 | 0x0008 | 0x0020) /* NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT | COLORINDEXSUPPORT */ && b->put_zeros(32) && b->put16(0) &&
+               b->put16(0) && b->put32(0) && b->put32(0) && b->put16(0) && b->put16(0) && b->put16(0) && b->put16(0);
+      }) &&
+      capability(&caps, kCapBitmapCache, &count, [&](ByteBuffer* b) { return b->put_zeros(36); }) &&
+      capability(&caps, kCapPointer, &count, [&](ByteBuffer* b) { return b->put16(1) && b->put16(kPointerCacheSize) && b->put16(kPointerCacheSize); }) &&
+      capability(&caps, kCapInput, &count, [&](ByteBuffer* b) {
+        return b->put16(kInputScancodes | kInputMouseX | kInputFastPath | kInputUnicode | kInputFastPath2 | kInputHorizontalWheel) && b->put16(0) &&
+               b->put32(s.keyboard_layout) && b->put32(4) && b->put32(0) && b->put32(12) && b->put_zeros(64);
+      }) &&
+      capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return b->put32(0); }) &&
+      capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return b->put_zeros(40) && b->put32(0) && b->put16(0) && b->put16(0); }) &&
+      capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put16(0) && b->put16(0); }) &&
+      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put32(kChannelChunk); }) &&
+      capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
+      capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
+      capability(&caps, kCapFont, &count, [&](ByteBuffer* b) { return b->put16(0x0001) && b->put16(0); }) &&
+      capability(&caps, kCapControl, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0) && b->put16(2) && b->put16(2); }) &&
+      capability(&caps, kCapActivation, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0) && b->put16(0) && b->put16(0); }) &&
+      capability(&caps, kCapColorCache, &count, [&](ByteBuffer* b) { return b->put16(6) && b->put16(0); }) &&
+      capability(&caps, kCapMultifragment, &count, [&](ByteBuffer* b) {
+        const uint64_t frame = uint64_t{caps_->width} * caps_->height * 4 + 0x10000;
+        return b->put32(static_cast<uint32_t>(frame > 0x200000 ? frame : 0x200000));
+      }) &&
+      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; });
+  static const char kSource[] = "MSTSC";
+  ByteBuffer pdu(allocator());
+  ok = ok && pdu.put16(0) && pdu.put16(kPduConfirmActive | kProtocolVersion) && pdu.put16(user_channel_) && pdu.put32(share_id_) && pdu.put16(0x03EA) &&
+       pdu.put16(sizeof kSource) && pdu.put16(static_cast<uint32_t>(caps.size() + 4)) && pdu.append(ConstByteView(reinterpret_cast<const uint8_t*>(kSource), sizeof kSource)) &&
+       pdu.put16(count) && pdu.put16(0) && pdu.append(caps.view());
+  if (!ok || pdu.size() > 0xFFFF || !patch_le16(&pdu, 0, static_cast<uint32_t>(pdu.size()))) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return send_mcs(io_channel_, pdu.view());
+}
+
+bool RdpSession::send_data_pdu(uint8_t type, ConstByteView body) {
+  ByteBuffer pdu(allocator());
+  const uint64_t total = 18 + body.size();
+  if (total > 0xFFFF) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!pdu.put16(static_cast<uint32_t>(total)) || !pdu.put16(kPduData | kProtocolVersion) || !pdu.put16(user_channel_) || !pdu.put32(share_id_) || !pdu.put8(0) ||
+      !pdu.put8(1) /* STREAM_LOW */ || !pdu.put16(static_cast<uint32_t>(total - 14)) || !pdu.put8(type) || !pdu.put8(0) || !pdu.put16(0) || !pdu.append(body)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  return send_mcs(io_channel_, pdu.view());
+}
+
+bool RdpSession::send_finalization() {
+  // Synchronize, Control (Cooperate), Control (Request Control), Font List (2.2.1.14 - 2.2.1.18).
+  const uint8_t sync[] = {1, 0, static_cast<uint8_t>(server_channel_), static_cast<uint8_t>(server_channel_ >> 8)};
+  const uint8_t cooperate[] = {4, 0, 0, 0, 0, 0, 0, 0};
+  const uint8_t request[] = {1, 0, 0, 0, 0, 0, 0, 0};
+  const uint8_t fonts[] = {0, 0, 0, 0, 3, 0, 0x32, 0};
+  return send_data_pdu(kPdu2Synchronize, ConstByteView(sync, sizeof sync)) && send_data_pdu(kPdu2Control, ConstByteView(cooperate, sizeof cooperate)) &&
+         send_data_pdu(kPdu2Control, ConstByteView(request, sizeof request)) && send_data_pdu(kPdu2FontList, ConstByteView(fonts, sizeof fonts));
+}
+
+bool RdpSession::run() {
+  for (;;) {
+    Pdu pdu;
+    if (!read_pdu(&pdu, true)) {
+      // A server that closes the connection after its error info (a sign-out, another user taking the session) ended the session on purpose.
+      if (!cancelled() && pending_error() == SessionError::ServerClosed && (error_info_ != 0 || activated_) && clear_failure()) end_with_error_info();
+      if (cancelled()) {
+        static const uint8_t kGoodbye[] = {3, 0, 0, 9, 2, 0xF0, 0x80, (kMcsDisconnectUltimatum << 2) | 1, 0x80};   // rn-user-requested
+        write_final(ConstByteView(kGoodbye, sizeof kGoodbye));
+      }
+      return false;
+    }
+    const bool ok = pdu.fast_path ? handle_fast_path(pdu) : handle_slow_path(pdu);
+    if (!ok || ended()) return false;
+  }
+}
+
+bool RdpSession::disconnect_ultimatum(uint8_t) {
+  end_with_error_info();
+  return false;
+}
+
+void RdpSession::end_with_error_info() {
+  const uint32_t code = error_info_;
+  if (code == 0 || code == 0x000B || code == 0x000C) {   // (none, or the user disconnected or signed out from the computer)
+    finish(code ? error_info_text(code) : StringView());
+    return;
+  }
+  const char* text = error_info_text(code);
+  if (text) {
+    fail(code >= 0x0100 && code <= 0x010B ? SessionError::Licensing : SessionError::ServerDenied, text);
+    return;
+  }
+  String detail(allocator());
+  static const char kHex[] = "0123456789ABCDEF";
+  bool ok = detail.assign("The computer ended the session (error 0x");
+  for (int shift = 28; shift >= 0; shift -= 4) ok = ok && detail.push_back(kHex[(code >> shift) & 0xF]);
+  ok = ok && detail.append(").");
+  fail(SessionError::ServerDenied, ok ? detail.view() : StringView());
+}
+
+// --- updates -----------------------------------------------------------------------------------------------------------------------
+
+bool RdpSession::handle_fast_path(const Pdu& pdu) {
+  if (pdu.header & 0xC0) [[unlikely]] return fail(SessionError::Protocol, "encrypted fast-path data that was not asked for");
+  ByteReader r(pdu.data);
+  while (!r.at_end()) {
+    const uint8_t header = r.u8();
+    const uint8_t code = header & 0x0F, fragmentation = (header >> 4) & 0x03, compression = header >> 6;
+    if (compression & 0x02) {
+      const uint8_t flags = r.u8();
+      if (flags & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
+    }
+    const uint16_t size = r.le16();
+    const ConstByteView data = r.take(size);
+    if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update that is too short");
+    switch (fragmentation) {
+      case kFragmentSingle:
+        if (in_fragments_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update inside another's fragments");
+        if (!handle_fast_path_update(code, data)) return false;
+        break;
+      case kFragmentFirst:
+        if (in_fragments_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update inside another's fragments");
+        fragments_.clear();
+        if (!fragments_.append(data)) [[unlikely]] return fail(SessionError::OutOfMemory);
+        in_fragments_ = true;
+        fragment_code_ = code;
+        break;
+      case kFragmentNext:
+      case kFragmentLast:
+        if (!in_fragments_ || code != fragment_code_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path fragment without its first part");
+        if (data.size() > kMaxReassembly - fragments_.size()) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update that is too large");
+        if (!fragments_.append(data)) [[unlikely]] return fail(SessionError::OutOfMemory);
+        if (fragmentation == kFragmentLast) {
+          in_fragments_ = false;
+          if (!handle_fast_path_update(code, fragments_.view())) return false;
+        }
+        break;
+    }
+  }
+  return true;
+}
+
+bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
+  switch (code) {
+    case kFpUpdateBitmap: return handle_bitmap_update(data);
+    case kFpUpdatePalette: return handle_palette(data);
+    case kFpUpdatePointerNull: hide_cursor(); return true;
+    case kFpUpdatePointerDefault: default_cursor(); return true;
+    case kFpUpdateColorPointer: return handle_pointer(kPointerColor, data);
+    case kFpUpdateCachedPointer: return handle_pointer(kPointerCached, data);
+    case kFpUpdatePointer: return handle_pointer(kPointerNew, data);
+    case kFpUpdateLargePointer: return handle_pointer(kPointerLarge, data);
+    case kFpUpdateOrders:            // (not offered)
+    case kFpUpdateSynchronize:
+    case kFpUpdateSurfaceCommands:   // (not offered)
+    case kFpUpdatePointerPosition:   // (this end's pointer is the user's: it is not moved by the server)
+    default:
+      return true;
+  }
+}
+
+bool RdpSession::handle_bitmap_update(ConstByteView data) {
+  ByteReader r(data);
+  r.le16();   // updateType
+  const uint16_t count = r.le16();
+  if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a bitmap update that is too short");
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint16_t left = r.le16(), top = r.le16(), right = r.le16(), bottom = r.le16();
+    const uint16_t width = r.le16(), height = r.le16(), bpp = r.le16(), flags = r.le16(), length = r.le16();
+    ConstByteView body = r.take(length);
+    if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a bitmap update that is too short");
+    if (width == 0 || height == 0 || right < left || bottom < top) continue;   // (nothing to draw)
+    if ((flags & 0x0001) && !(flags & kNoBitmapCompressionHeader)) {   // TS_CD_HEADER before the data
+      if (body.size() < 8) [[unlikely]] return fail(SessionError::Protocol, "a bitmap update that is too short");
+      body = body.subview(8);
+    }
+    bitmap_.clear();
+    if (!bitmap_.resize(uint64_t{width} * height)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    bool ok;
+    if (!(flags & 0x0001)) ok = decode_uncompressed(body, width, height, bpp, palette_, bitmap_.view());
+    else if (bpp == 32) ok = decode_planar(body, width, height, bitmap_.view(), allocator());
+    else ok = decode_interleaved(body, width, height, bpp, palette_, bitmap_.view(), allocator());
+    if (!ok) [[unlikely]] return fail(SessionError::Protocol, "a picture from the computer could not be decoded");
+    uint32_t w = right - left + 1u, h = bottom - top + 1u;
+    w = w > width ? width : w;
+    h = h > height ? height : h;
+    RemoteFramebuffer& fb = framebuffer();
+    kernel::ScopedMutex lock(fb.mutex());
+    (void)fb.put(left, top, w, h, bitmap_.view(), width);
+  }
+  if (!activated_) {   // (a server that draws before its Font Map: the session is running)
+    activated_ = true;
+    set_state(SessionState::Connected);
+  }
+  notify();
+  return true;
+}
+
+bool RdpSession::handle_palette(ConstByteView data) {
+  ByteReader r(data);
+  r.le16();
+  r.le16();
+  const uint32_t count = r.le32();
+  if (!r.ok() || count > 256 || r.remaining() < uint64_t{count} * 3) [[unlikely]] return fail(SessionError::Protocol, "a palette update that is not valid");
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t red = r.u8(), green = r.u8(), blue = r.u8();
+    palette_[i] = 0xFF000000u | (red << 16) | (green << 8) | blue;
+  }
+  return true;
+}
+
+bool RdpSession::handle_pointer(uint16_t type, ConstByteView data) {
+  ByteReader r(data);
+  switch (type) {
+    case kPointerSystem: {
+      const uint32_t which = r.le32();
+      if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
+      if (which == kSystemPointerNull) hide_cursor();
+      else if (which == kSystemPointerDefault) default_cursor();
+      return true;
+    }
+    case kPointerPosition:
+      return true;
+    case kPointerColor:
+      return decode_pointer_shape(24, data, false, false);
+    case kPointerNew:
+      return decode_pointer_shape(0, data, false, true);
+    case kPointerLarge:
+      return decode_pointer_shape(0, data, true, true);
+    case kPointerCached: {
+      const uint16_t index = r.le16();
+      if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
+      if (index >= kPointerCacheSize || !pointers_->entries[index].valid) return true;   // (nothing there: keep the pointer as it is)
+      const PointerCache::Entry& e = pointers_->entries[index];
+      set_cursor(e.pixels->view().data(), e.width, e.height, e.hot_x, e.hot_y);
+      return true;
+    }
+    default:
+      return true;
+  }
+}
+
+bool RdpSession::decode_pointer_shape(uint32_t xor_bpp, ConstByteView data, bool large, bool with_bpp) {
+  ByteReader r(data);
+  if (with_bpp) xor_bpp = r.le16();
+  const uint16_t index = r.le16(), hot_x = r.le16(), hot_y = r.le16(), width = r.le16(), height = r.le16();
+  uint32_t and_length, xor_length;
+  if (large) {
+    and_length = r.le32();
+    xor_length = r.le32();
+  } else {
+    and_length = r.le16();
+    xor_length = r.le16();
+  }
+  const ConstByteView xor_mask = r.take(xor_length), and_mask = r.take(and_length);
+  if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a pointer update that is too short");
+  if (width == 0 || height == 0) {
+    hide_cursor();
+    return true;
+  }
+  if (width > 384 || height > 384) [[unlikely]] return fail(SessionError::Protocol, "a pointer that is too large");
+  List<uint32_t> pixels(allocator());
+  if (!pixels.resize(uint64_t{width} * height)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!decode_pointer(xor_bpp, width, height, xor_mask, and_mask, palette_, pixels.view())) [[unlikely]]
+    return fail(SessionError::Protocol, "a pointer from the computer could not be decoded");
+  if (index < kPointerCacheSize) {
+    PointerCache::Entry& e = pointers_->entries[index];
+    e.pixels->clear();
+    e.valid = e.pixels->append(pixels.view());
+    e.width = width;
+    e.height = height;
+    e.hot_x = hot_x;
+    e.hot_y = hot_y;
+  }
+  set_cursor(pixels.view().data(), width, height, hot_x, hot_y);
+  return true;
+}
+
+// --- the clipboard (MS-RDPECLIP over the cliprdr static channel) ----------------------------------------------------------------
+
+bool RdpSession::handle_virtual_channel(uint16_t, ConstByteView data) {
+  ByteReader r(data);
+  const uint32_t total = r.le32();
+  const uint32_t flags = r.le32();
+  if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a virtual channel PDU that is too short");
+  if (flags & kChannelCompressed) return true;   // (compression was not offered)
+  Clipboard& c = *clipboard_;
+  if (flags & kChannelFirst) c.incoming.clear();
+  if (total > (16u << 20) || r.remaining() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
+    c.incoming.clear();
+    return true;
+  }
+  if (!c.incoming.append(r.rest())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!(flags & kChannelLast)) return true;
+  ByteBuffer message(allocator());
+  if (!message.append(c.incoming.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  c.incoming.clear();
+  return handle_clipboard_pdu(message.view());
+}
+
+bool RdpSession::send_virtual_channel(uint16_t channel, ConstByteView data) {
+  uint64_t done = 0;
+  do {
+    const uint64_t n = data.size() - done > kChannelChunk ? kChannelChunk : data.size() - done;
+    uint32_t flags = kChannelShowProtocol;
+    if (done == 0) flags |= kChannelFirst;
+    if (done + n == data.size()) flags |= kChannelLast;
+    ByteBuffer chunk(allocator());
+    if (!chunk.put32(static_cast<uint32_t>(data.size())) || !chunk.put32(flags) || !chunk.append(data.subview(done, n))) [[unlikely]] return fail(SessionError::OutOfMemory);
+    if (!send_mcs(channel, chunk.view())) return false;
+    done += n;
+  } while (done < data.size());
+  return true;
+}
+
+bool RdpSession::send_clipboard_pdu(uint16_t type, uint16_t flags, ConstByteView body) {
+  if (!clip_channel_) return true;
+  ByteBuffer pdu(allocator());
+  if (!pdu.put16(type) || !pdu.put16(flags) || !pdu.put32(static_cast<uint32_t>(body.size())) || !pdu.append(body)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return send_virtual_channel(clip_channel_, pdu.view());
+}
+
+bool RdpSession::send_format_list() {
+  ByteBuffer list(allocator());
+  if (clipboard_->have_local) {
+    // CF_UNICODETEXT; a long format name is an empty string, a short one 32 zero bytes.
+    if (!list.put32(kCfUnicodeText) || !(clipboard_->long_names ? list.put16(0) : list.put_zeros(32))) [[unlikely]] return fail(SessionError::OutOfMemory);
+  }
+  return send_clipboard_pdu(kCbFormatList, 0, list.view());
+}
+
+bool RdpSession::send_clipboard(StringView text) {
+  if (!clip_channel_) return true;
+  Clipboard& c = *clipboard_;
+  if (!c.local.assign(text)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  c.have_local = true;
+  return !c.ready || send_format_list();
+}
+
+bool RdpSession::handle_clipboard_pdu(ConstByteView data) {
+  Clipboard& c = *clipboard_;
+  ByteReader r(data);
+  const uint16_t type = r.le16();
+  const uint16_t flags = r.le16();
+  const uint32_t length = r.le32();
+  if (!r.ok() || length > r.remaining()) return true;   // (a clipboard message that is not valid is dropped: the session goes on)
+  ByteReader body(r.take(length));
+  switch (type) {
+    case kCbClipCaps: {
+      const uint16_t sets = body.le16();
+      body.le16();
+      for (uint16_t i = 0; i < sets && body.remaining() >= 4; ++i) {
+        const uint16_t set_type = body.le16();
+        const uint16_t set_length = body.le16();
+        if (set_length < 4 || set_length - 4u > body.remaining()) break;
+        ByteReader set(body.take(set_length - 4u));
+        if (set_type == 1) {   // CB_CAPSTYPE_GENERAL
+          set.le32();
+          const uint32_t general = set.le32();
+          c.long_names = set.ok() && (general & kCbUseLongFormatNames);
+        }
+      }
+      return true;
+    }
+    case kCbMonitorReady: {
+      // Our capabilities (general: version 2, long format names), then what our clipboard holds.
+      const uint8_t caps[] = {1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, static_cast<uint8_t>(kCbUseLongFormatNames), 0, 0, 0};
+      c.ready = true;
+      return send_clipboard_pdu(kCbClipCaps, 0, ConstByteView(caps, sizeof caps)) && send_format_list();
+    }
+    case kCbFormatList: {
+      bool unicode = false, text = false;
+      if (c.long_names) {
+        while (body.remaining() >= 6) {
+          const uint32_t id = body.le32();
+          while (body.remaining() >= 2 && body.le16() != 0) {}   // (the name: not needed for the standard formats)
+          unicode |= id == kCfUnicodeText;
+          text |= id == kCfText || id == kCfOemText;
+        }
+      } else {
+        while (body.remaining() >= 36) {
+          const uint32_t id = body.le32();
+          body.skip(32);
+          unicode |= id == kCfUnicodeText;
+          text |= id == kCfText || id == kCfOemText;
+        }
+      }
+      if (!send_clipboard_pdu(kCbFormatListResponse, kCbResponseOk, ConstByteView())) return false;
+      if (unicode || text) {
+        c.asked = true;
+        c.asked_format = unicode ? kCfUnicodeText : kCfText;
+        const uint8_t request[] = {static_cast<uint8_t>(c.asked_format), 0, 0, 0};
+        return send_clipboard_pdu(kCbFormatDataRequest, 0, ConstByteView(request, sizeof request));
+      }
+      return true;
+    }
+    case kCbFormatDataRequest: {
+      const uint32_t format = body.le32();
+      if (!body.ok() || !c.have_local || (format != kCfUnicodeText && format != kCfText && format != kCfOemText))
+        return send_clipboard_pdu(kCbFormatDataResponse, kCbResponseFail, ConstByteView());
+      // Line ends as Windows has them (CR LF), and a terminating zero.
+      String crlf(allocator());
+      bool ok = true;
+      for (char ch : c.local.view()) {
+        if (ch == '\n' && (crlf.empty() || crlf[crlf.size() - 1] != '\r')) ok = ok && crlf.push_back('\r');
+        ok = ok && crlf.push_back(ch);
+      }
+      ByteBuffer reply(allocator());
+      if (format == kCfUnicodeText) {
+        ok = ok && util::append_utf16le(&reply, crlf.view()) && reply.put16(0);
+      } else {
+        for (char ch : crlf.view()) ok = ok && reply.put8(static_cast<uint8_t>(ch) < 0x80 ? static_cast<uint8_t>(ch) : '?');
+        ok = ok && reply.put8(0);
+      }
+      if (!ok) return send_clipboard_pdu(kCbFormatDataResponse, kCbResponseFail, ConstByteView());
+      return send_clipboard_pdu(kCbFormatDataResponse, kCbResponseOk, reply.view());
+    }
+    case kCbFormatDataResponse: {
+      if (!c.asked) return true;
+      c.asked = false;
+      if (!(flags & kCbResponseOk)) return true;
+      String text(allocator());
+      const ConstByteView bytes = body.rest();
+      bool ok = true;
+      if (c.asked_format == kCfUnicodeText) {
+        uint64_t units = bytes.size() / 2;
+        for (uint64_t i = 0; i < units; ++i)
+          if (bytes[2 * i] == 0 && bytes[2 * i + 1] == 0) {
+            units = i;
+            break;
+          }
+        String raw(allocator());
+        ok = util::append_utf8_from_utf16le(&raw, bytes.first(units * 2));
+        for (uint64_t i = 0; ok && i < raw.size(); ++i)
+          if (!(raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n')) ok = text.push_back(raw[i]);
+      } else {
+        for (uint64_t i = 0; ok && i < bytes.size() && bytes[i] != 0; ++i) {
+          const uint8_t ch = bytes[i];
+          if (ch == '\r' && i + 1 < bytes.size() && bytes[i + 1] == '\n') continue;
+          ok = text.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+        }
+      }
+      if (ok) clipboard_from_server(text.view());
+      return true;
+    }
+    case kCbFileContentsRequest: {   // (no files are offered: whatever is asked for is not there)
+      const uint32_t stream = body.le32();
+      const uint8_t reply[] = {static_cast<uint8_t>(stream), static_cast<uint8_t>(stream >> 8), static_cast<uint8_t>(stream >> 16), static_cast<uint8_t>(stream >> 24)};
+      return send_clipboard_pdu(kCbFileContentsResponse, kCbResponseFail, ConstByteView(reply, sizeof reply));
+    }
+    case kCbFormatListResponse:
+    case kCbTempDirectory:
+    case kCbLockClipdata:
+    case kCbUnlockClipdata:
+    default:
+      return true;
+  }
+}
+
+// --- input ---------------------------------------------------------------------------------------------------------------------------
+
+bool RdpSession::fast_path_input() const { return (caps_->input_flags & (kInputFastPath | kInputFastPath2)) != 0; }
+
+bool RdpSession::send_fast_path_events(ConstByteView events, uint32_t count) {
+  ByteBuffer pdu(allocator());
+  const uint64_t body = events.size() + (count >= 16 ? 1 : 0);
+  const uint64_t total = body + (body + 2 < 0x80 ? 2 : 3);
+  if (total > 0x7FFF) [[unlikely]] return fail(SessionError::OutOfMemory);
+  bool ok = pdu.put8(static_cast<uint8_t>(count < 16 ? count << 2 : 0));
+  ok = ok && (total < 0x80 ? pdu.put8(static_cast<uint8_t>(total)) : pdu.put8(static_cast<uint8_t>(0x80 | (total >> 8))) && pdu.put8(static_cast<uint8_t>(total)));
+  if (count >= 16) ok = ok && pdu.put8(static_cast<uint8_t>(count));
+  ok = ok && pdu.append(events);
+  if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return write(pdu.view());
+}
+
+bool RdpSession::send_slow_path_events(ConstByteView events, uint32_t count) {
+  ByteBuffer body(allocator());
+  if (!body.put16(count) || !body.put16(0) || !body.append(events)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return send_data_pdu(kPdu2Input, body.view());
+}
+
+bool RdpSession::send_scancode(uint16_t code, bool pressed) {
+  if (code == kPauseScancode) {   // E1 1D 45: Control with EXTENDED1, then Num Lock's code
+    if (fast_path_input()) {
+      const uint8_t release = pressed ? 0 : kFpKeyRelease;
+      const uint8_t events[] = {static_cast<uint8_t>((kFpInputScancode << 5) | kFpKeyExtended1 | release), 0x1D, static_cast<uint8_t>((kFpInputScancode << 5) | release), 0x45};
+      return send_fast_path_events(ConstByteView(events, sizeof events), 2);
+    }
+    const uint16_t release = pressed ? 0 : kKbdRelease;
+    const uint16_t e1 = kKbdExtended1 | release;
+    const uint8_t events[] = {0, 0, 0, 0, kSlowInputScancode, 0, static_cast<uint8_t>(e1), static_cast<uint8_t>(e1 >> 8), 0x1D, 0, 0, 0,
+                              0, 0, 0, 0, kSlowInputScancode, 0, static_cast<uint8_t>(release), static_cast<uint8_t>(release >> 8), 0x45, 0, 0, 0};
+    return send_slow_path_events(ConstByteView(events, sizeof events), 2);
+  }
+  const bool extended = (code & kExtendedScancode) != 0;
+  const uint8_t key = static_cast<uint8_t>(code);
+  if (fast_path_input()) {
+    const uint8_t events[] = {static_cast<uint8_t>((kFpInputScancode << 5) | (extended ? kFpKeyExtended : 0) | (pressed ? 0 : kFpKeyRelease)), key};
+    return send_fast_path_events(ConstByteView(events, sizeof events), 1);
+  }
+  const uint16_t flags = static_cast<uint16_t>((extended ? kKbdExtended : 0) | (pressed ? 0 : kKbdRelease));
+  const uint8_t events[] = {0, 0, 0, 0, kSlowInputScancode, 0, static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8), key, 0, 0, 0};
+  return send_slow_path_events(ConstByteView(events, sizeof events), 1);
+}
+
+bool RdpSession::send_mouse(uint16_t flags, int32_t x, int32_t y) {
+  const int32_t max_x = caps_->width ? static_cast<int32_t>(caps_->width) - 1 : 0, max_y = caps_->height ? static_cast<int32_t>(caps_->height) - 1 : 0;
+  const uint16_t px = static_cast<uint16_t>(x < 0 ? 0 : x > max_x ? max_x : x), py = static_cast<uint16_t>(y < 0 ? 0 : y > max_y ? max_y : y);
+  if (fast_path_input()) {
+    const uint8_t events[] = {kFpInputMouse << 5, static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8), static_cast<uint8_t>(px), static_cast<uint8_t>(px >> 8),
+                              static_cast<uint8_t>(py), static_cast<uint8_t>(py >> 8)};
+    return send_fast_path_events(ConstByteView(events, sizeof events), 1);
+  }
+  const uint8_t events[] = {0, 0, 0, 0, static_cast<uint8_t>(kSlowInputMouse), static_cast<uint8_t>(kSlowInputMouse >> 8), static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8),
+                            static_cast<uint8_t>(px), static_cast<uint8_t>(px >> 8), static_cast<uint8_t>(py), static_cast<uint8_t>(py >> 8)};
+  return send_slow_path_events(ConstByteView(events, sizeof events), 1);
+}
+
+bool RdpSession::send_mouse_x(uint16_t flags, int32_t x, int32_t y) {
+  if (!(caps_->input_flags & kInputMouseX)) return true;   // (the server has no extended buttons)
+  const int32_t max_x = caps_->width ? static_cast<int32_t>(caps_->width) - 1 : 0, max_y = caps_->height ? static_cast<int32_t>(caps_->height) - 1 : 0;
+  const uint16_t px = static_cast<uint16_t>(x < 0 ? 0 : x > max_x ? max_x : x), py = static_cast<uint16_t>(y < 0 ? 0 : y > max_y ? max_y : y);
+  if (fast_path_input()) {
+    const uint8_t events[] = {kFpInputMouseX << 5, static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8), static_cast<uint8_t>(px), static_cast<uint8_t>(px >> 8),
+                              static_cast<uint8_t>(py), static_cast<uint8_t>(py >> 8)};
+    return send_fast_path_events(ConstByteView(events, sizeof events), 1);
+  }
+  const uint8_t events[] = {0, 0, 0, 0, static_cast<uint8_t>(kSlowInputMouseX), static_cast<uint8_t>(kSlowInputMouseX >> 8), static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8),
+                            static_cast<uint8_t>(px), static_cast<uint8_t>(px >> 8), static_cast<uint8_t>(py), static_cast<uint8_t>(py >> 8)};
+  return send_slow_path_events(ConstByteView(events, sizeof events), 1);
+}
+
+bool RdpSession::send_unicode(uint16_t unit, bool pressed) {
+  if (fast_path_input()) {
+    const uint8_t events[] = {static_cast<uint8_t>((kFpInputUnicode << 5) | (pressed ? 0 : kFpKeyRelease)), static_cast<uint8_t>(unit), static_cast<uint8_t>(unit >> 8)};
+    return send_fast_path_events(ConstByteView(events, sizeof events), 1);
+  }
+  const uint16_t flags = pressed ? 0 : kKbdRelease;
+  const uint8_t events[] = {0, 0, 0, 0, kSlowInputUnicode, 0, static_cast<uint8_t>(flags), static_cast<uint8_t>(flags >> 8), static_cast<uint8_t>(unit), static_cast<uint8_t>(unit >> 8), 0, 0};
+  return send_slow_path_events(ConstByteView(events, sizeof events), 1);
+}
+
+bool RdpSession::send_sync(uint32_t locks) {
+  // TS_SYNC_EVENT toggle flags: scroll 1, num 2, caps 4 (the order RemoteSession::sync_locks() gives is caps 1, num 2, scroll 4).
+  const uint32_t toggles = ((locks & 1) ? 4u : 0u) | ((locks & 2) ? 2u : 0u) | ((locks & 4) ? 1u : 0u);
+  if (fast_path_input()) {
+    const uint8_t events[] = {static_cast<uint8_t>((kFpInputSync << 5) | toggles)};
+    return send_fast_path_events(ConstByteView(events, sizeof events), 1);
+  }
+  const uint8_t events[] = {0, 0, 0, 0, kSlowInputSync, 0, 0, 0, static_cast<uint8_t>(toggles), 0, 0, 0};
+  return send_slow_path_events(ConstByteView(events, sizeof events), 1);
+}
+
+bool RdpSession::send_input(const InputEvent& event) {
+  if (!activated_) return true;
+  switch (event.kind) {
+    case InputEvent::Kind::Key: {
+      const uint16_t code = hid_to_scancode(event.usage);
+      return code == 0 || send_scancode(code, event.pressed);
+    }
+    case InputEvent::Kind::Pointer: {
+      struct ButtonMap {
+        uint8_t mask;
+        uint16_t flag;
+        bool extended;
+      };
+      static const ButtonMap kButtons[] = {{button::kLeft, kPtrButton1, false}, {button::kRight, kPtrButton2, false}, {button::kMiddle, kPtrButton3, false},
+                                           {button::kBack, kPtrXButton1, true}, {button::kForward, kPtrXButton2, true}};
+      const uint8_t changed = static_cast<uint8_t>(event.buttons ^ buttons_);
+      if (!changed) return send_mouse(kPtrMove, event.x, event.y);
+      for (const ButtonMap& b : kButtons) {
+        if (!(changed & b.mask)) continue;
+        const bool down = (event.buttons & b.mask) != 0;
+        const bool ok = b.extended ? send_mouse_x(static_cast<uint16_t>(b.flag | (down ? kPtrXDown : 0)), event.x, event.y)
+                                   : send_mouse(static_cast<uint16_t>(b.flag | (down ? kPtrDown : 0)), event.x, event.y);
+        if (!ok) return false;
+      }
+      buttons_ = event.buttons;
+      return true;
+    }
+    case InputEvent::Kind::Wheel: {
+      // One event per click of 120 units (the rotation field is 9 bits with its sign in WHEEL_NEGATIVE).
+      const bool horizontal_ok = (caps_->input_flags & kInputHorizontalWheel) != 0;
+      for (int32_t i = 0; i < (event.vertical < 0 ? -event.vertical : event.vertical) && i < 32; ++i) {
+        const uint16_t flags = event.vertical > 0 ? static_cast<uint16_t>(kPtrWheel | 0x0078) : static_cast<uint16_t>(kPtrWheel | kPtrWheelNegative | 0x0088);
+        if (!send_mouse(flags, event.x, event.y)) return false;
+      }
+      for (int32_t i = 0; horizontal_ok && i < (event.horizontal < 0 ? -event.horizontal : event.horizontal) && i < 32; ++i) {
+        const uint16_t flags = event.horizontal > 0 ? static_cast<uint16_t>(kPtrHorizontalWheel | 0x0078) : static_cast<uint16_t>(kPtrHorizontalWheel | kPtrWheelNegative | 0x0088);
+        if (!send_mouse(flags, event.x, event.y)) return false;
+      }
+      return true;
+    }
+    case InputEvent::Kind::Character: {
+      if (!(caps_->input_flags & kInputUnicode)) return true;   // (the server cannot take characters, only keys)
+      uint16_t units[2];
+      uint32_t count = 1;
+      if (event.value >= 0x10000) {
+        units[0] = static_cast<uint16_t>(0xD800 + ((event.value - 0x10000) >> 10));
+        units[1] = static_cast<uint16_t>(0xDC00 + ((event.value - 0x10000) & 0x3FF));
+        count = 2;
+      } else {
+        units[0] = static_cast<uint16_t>(event.value);
+      }
+      for (uint32_t i = 0; i < count; ++i)
+        if (!send_unicode(units[i], true) || !send_unicode(units[i], false)) return false;
+      return true;
+    }
+    case InputEvent::Kind::CtrlAltDel:
+      return send_scancode(0x1D, true) && send_scancode(0x38, true) && send_scancode(kExtendedScancode | 0x53, true) && send_scancode(kExtendedScancode | 0x53, false) &&
+             send_scancode(0x38, false) && send_scancode(0x1D, false);
+    case InputEvent::Kind::Locks:
+      return send_sync(event.value);
+    case InputEvent::Kind::Refresh: {
+      const uint16_t right = static_cast<uint16_t>(caps_->width ? caps_->width - 1 : 0), bottom = static_cast<uint16_t>(caps_->height ? caps_->height - 1 : 0);
+      const uint8_t body[] = {1, 0, 0, 0, 0, 0, 0, 0, static_cast<uint8_t>(right), static_cast<uint8_t>(right >> 8), static_cast<uint8_t>(bottom), static_cast<uint8_t>(bottom >> 8)};
+      return send_data_pdu(kPdu2RefreshRect, ConstByteView(body, sizeof body));
+    }
+    case InputEvent::Kind::Visible: {
+      const bool visible = event.value != 0;
+      if (visible == !suppressed_) return true;
+      suppressed_ = !visible;
+      const uint16_t right = static_cast<uint16_t>(caps_->width ? caps_->width - 1 : 0), bottom = static_cast<uint16_t>(caps_->height ? caps_->height - 1 : 0);
+      if (!visible) {
+        const uint8_t body[] = {0, 0, 0, 0};
+        return send_data_pdu(kPdu2SuppressOutput, ConstByteView(body, sizeof body));
+      }
+      const uint8_t body[] = {1, 0, 0, 0, 0, 0, 0, 0, static_cast<uint8_t>(right), static_cast<uint8_t>(right >> 8), static_cast<uint8_t>(bottom), static_cast<uint8_t>(bottom >> 8)};
+      return send_data_pdu(kPdu2SuppressOutput, ConstByteView(body, sizeof body));
+    }
+    case InputEvent::Kind::Resize:
+      return true;   // (needs the Display Control dynamic channel, which is not offered: can_resize() is false)
+  }
+  return true;
+}
+
+}  // namespace network::remote::rdp
