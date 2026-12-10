@@ -168,4 +168,57 @@ bool lz4_frame_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output
   return ok;
 }
 
+bool Lz4Compressor::compress(ConstByteView in, ByteBuffer* out) {
+  out->clear();
+  if (in.size() > kMaxInput) [[unlikely]] return false;
+  const uint32_t n = static_cast<uint32_t>(in.size());
+  for (uint32_t& t : table_) t = 0;
+  bool ok = true;
+  auto put_length = [&](uint32_t extra) {   // (the part of a length past the token's 15)
+    for (; extra >= 255; extra -= 255) ok = ok && out->put8(255);
+    ok = ok && out->put8(static_cast<uint8_t>(extra));
+  };
+  auto read32 = [&](uint32_t pos) { return le32_at(in, pos); };
+  auto hash = [&](uint32_t pos) { return (read32(pos) * 2654435761u) >> (32 - kHashBits); };
+  // A sequence: the literals in[from, to), then (unless last) a match of `length` bytes `offset` back.
+  auto sequence = [&](uint32_t from, uint32_t to, uint32_t offset, uint32_t length, bool last) {
+    const uint32_t literals = to - from;
+    const uint32_t m = last ? 0 : length - 4;
+    ok = ok && out->put8(static_cast<uint8_t>(((literals < 15 ? literals : 15) << 4) | (last ? 0 : (m < 15 ? m : 15))));
+    if (literals >= 15) put_length(literals - 15);
+    ok = ok && out->append(in.subview(from, literals));
+    if (last) return;
+    ok = ok && out->put8(static_cast<uint8_t>(offset)) && out->put8(static_cast<uint8_t>(offset >> 8));
+    if (m >= 15) put_length(m - 15);
+  };
+  // (LZ4's end rules: the last match starts at least 12 bytes before the end, and the last 5 bytes are literals)
+  constexpr uint32_t kMfLimit = 12, kLastLiterals = 5;
+  uint32_t anchor = 0;
+  if (n > kMfLimit) {
+    const uint32_t match_limit = n - kLastLiterals;
+    for (uint32_t i = 0; i + kMfLimit <= n;) {
+      const uint32_t h = hash(i);
+      const uint32_t candidate = table_[h];
+      table_[h] = i + 1;
+      if (candidate == 0 || i - (candidate - 1) > 65535 || read32(candidate - 1) != read32(i)) {
+        ++i;
+        continue;
+      }
+      uint32_t from = candidate - 1;
+      // extend backwards over literals not yet sent, then forwards up to the limit
+      uint32_t start = i;
+      while (start > anchor && from > 0 && in[start - 1] == in[from - 1]) --start, --from;
+      uint32_t length = 4 + (i - start);
+      while (i + (length - (i - start)) < match_limit && in[from + length] == in[start + length]) ++length;
+      sequence(anchor, start, start - from, length, false);
+      anchor = start + length;
+      // (positions inside the match: one hash for the next search to find it)
+      if (anchor >= 2 && anchor - 2 + 4 <= n) table_[hash(anchor - 2)] = anchor - 2 + 1;
+      i = anchor;
+    }
+  }
+  sequence(anchor, n, 0, 0, true);
+  return ok;
+}
+
 }  // namespace media
