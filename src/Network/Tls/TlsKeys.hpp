@@ -31,7 +31,12 @@ namespace network::tls {
 // The record protection of a suite: the AEAD ones (TLS 1.2 and 1.3), and AES-CBC with an HMAC (TLS 1.2 only, RFC 5246 6.2.3.2; encrypt-then-MAC when the
 // server agrees to RFC 7366).
 enum class AeadKind : uint8_t { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, Aes128Cbc, Aes256Cbc };
-enum class SuiteAuth : uint8_t { Any, Rsa, Ecdsa };   // the kind of server certificate a TLS 1.2 suite needs
+// The kind of server certificate a TLS 1.2 suite needs; Anon: none at all (the DH_anon and ECDH_anon suites, RFC 5246 A.5 and RFC 4492 2.5, which
+// TlsSocket offers only with TlsConfig::anonymous).
+enum class SuiteAuth : uint8_t { Any, Rsa, Ecdsa, Anon };
+// The key exchange of a TLS 1.2 suite: elliptic-curve Diffie-Hellman (the ECDHE and ECDH_anon suites), or finite-field Diffie-Hellman with the group the
+// server sends (DH_anon).
+enum class SuiteKx : uint8_t { Ecdhe, Dhe };
 
 struct CipherSuite {
   uint16_t id;
@@ -41,7 +46,9 @@ struct CipherSuite {
   bool tls13;
   SuiteAuth auth;
   crypto::HashKind mac = crypto::HashKind::Sha256;   // the HMAC of the records of a CBC suite
+  SuiteKx kx = SuiteKx::Ecdhe;
   bool cbc() const { return aead == AeadKind::Aes128Cbc || aead == AeadKind::Aes256Cbc; }
+  bool anonymous() const { return auth == SuiteAuth::Anon; }
 };
 const CipherSuite* find_suite(uint16_t id);
 constexpr uint32_t aead_key_size(AeadKind k) { return k == AeadKind::Aes128Gcm || k == AeadKind::Aes128Cbc ? 16 : 32; }

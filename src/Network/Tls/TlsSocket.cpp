@@ -18,6 +18,7 @@
 
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Tls/TlsSession.hpp"
+#include "Crypto/BigInt.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Network/Tls/TlsCertificate.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
@@ -37,6 +38,61 @@ bool put_be16(ByteBuffer& b, uint32_t v) { return b.put8(static_cast<uint8_t>(v 
 
 // The largest private scalar and public point of the groups spoken (P-521: 66 bytes, and 1 + 2 * 66).
 constexpr uint32_t kMaxScalar = 66, kMaxPoint = 133;
+// Anonymous finite-field Diffie-Hellman: the largest prime taken (8192 bits), and the length of this end's private exponent (512 bits: twice the
+// strength of the largest groups, as RFC 7919 5.2 and NIST SP 800-56A ask, short enough to keep the exponentiation quick).
+constexpr uint32_t kMaxDhBytes = 1024, kDhExponentBytes = 64;
+static_assert(kMaxDhBytes <= 4 * 258, "MontRsaPrime holds the largest prime");
+
+namespace {
+// Clears secret bytes (volatile, so that the stores are not left out as dead).
+void wipe(ByteView bytes) {
+  for (uint8_t& b : bytes) *static_cast<volatile uint8_t*>(&b) = 0;
+}
+template <uint32_t N>
+void wipe(crypto::BigNum<N>& n) {
+  for (uint32_t& limb : n.w) *static_cast<volatile uint32_t*>(&limb) = 0;
+}
+// A big-endian number without its leading zero bytes.
+ConstByteView trim_zeros(ConstByteView v) {
+  uint64_t i = 0;
+  while (i < v.size() && v[i] == 0) ++i;
+  return v.subview(i);
+}
+// The size of a big-endian number without leading zeros, in bits.
+uint32_t bit_length(ConstByteView v) {
+  if (v.empty()) return 0;
+  return static_cast<uint32_t>((v.size() - 1) * 8) + (32 - static_cast<uint32_t>(__builtin_clz(uint32_t{v[0]})));
+}
+// 1 < x < p - 1 for big-endian x and an odd p, both without leading zeros: a Diffie-Hellman generator, public value or shared secret that is
+// none of 0, 1 and p - 1 (RFC 7919 5.1, NIST SP 800-56A 5.6.2.3.1), whose subgroups have one or two elements. (Public values: no secret in it,
+// except for the shared secret, of which only whether it is degenerate is learnt.)
+bool dh_value_ok(ConstByteView x, ConstByteView p) {
+  if (x.empty() || (x.size() == 1 && x[0] <= 1)) return false;
+  if (x.size() != p.size()) return x.size() < p.size();
+  for (uint64_t i = 0; i + 1 < p.size(); ++i)
+    if (x[i] != p[i]) return x[i] < p[i];
+  return x[x.size() - 1] + 1 < p[p.size() - 1];   // (p is odd: p - 1 differs from it in the last byte only)
+}
+// The Montgomery arithmetic of exponentiations modulo a prime of up to 8192 bits, and the secret exponent: kilobytes, kept off the stack.
+struct DhWork {
+  crypto::MontRsaPrime mont;
+  crypto::MontRsaPrime::Num value, value_mont, power, plain;
+  uint8_t exponent[kDhExponentBytes] = {};
+  ~DhWork() {
+    wipe(ByteView(exponent));
+    wipe(power);
+    wipe(plain);
+  }
+  // base^exponent mod p into `out` (p's length, big-endian). `base` is below p.
+  [[nodiscard]] bool power_of(ConstByteView base, ByteView out) {
+    if (!mont.load(base, &value)) [[unlikely]] return false;
+    mont.to_mont(value, &value_mont);
+    mont.pow_secret(value_mont, ConstByteView(exponent), &power);
+    mont.from_mont(power, &plain);
+    return mont.store(plain, out);
+  }
+};
+}  // namespace
 
 // A TLS 1.3 key share this end made: its private key and what is sent.
 struct KeyShare {
@@ -116,6 +172,9 @@ struct TlsSocket::Handshake {
   uint32_t ske_params_length = 0;
   uint8_t ske_signature[600] = {};
   uint32_t ske_signature_length = 0;
+  // TLS 1.2 anonymous finite-field Diffie-Hellman (DH_anon): the server's prime, generator and public value, big-endian without leading zeros
+  uint8_t dh_p[kMaxDhBytes] = {}, dh_g[kMaxDhBytes] = {}, dh_ys[kMaxDhBytes] = {};
+  uint32_t dh_p_length = 0, dh_g_length = 0, dh_ys_length = 0;
   ByteBuffer leaf;   // the server's certificate
 };
 
@@ -133,6 +192,7 @@ TlsSocket::TlsSocket(INetworkStack& stack, allocators::IAllocator& allocator, co
   config_.server_name = server_name_[0] ? server_name_ : nullptr;
   config_.session_name = session_name_[0] ? session_name_ : nullptr;
   config_.alpn = alpn_[0] ? alpn_ : nullptr;
+  if (config_.anonymous) config_.allow_tls13 = false;   // (TLS 1.3 has no anonymous key exchange)
   if (inner_) {
     state_ = St::Connecting;
     started_ms_ = stack_.now_ms();
@@ -516,7 +576,21 @@ bool TlsSocket::build_client_hello(bool retry) {
     // (the caller's order; only what this TLS has and the versions allow)
     for (uint16_t id : config_.suites) {
       const CipherSuite* suite = find_suite(id);
-      if (suite && (suite->tls13 ? config_.allow_tls13 : config_.allow_tls12) && (config_.allow_cbc_suites || !suite->cbc())) w.u16(id);
+      if (suite && (suite->tls13 ? config_.allow_tls13 : config_.allow_tls12) && (config_.allow_cbc_suites || !suite->cbc()) && suite->anonymous() == config_.anonymous) w.u16(id);
+    }
+  } else if (config_.anonymous) {
+    // Anonymous (EC)DH only (TLS 1.2): the AEAD ones first, then elliptic curves before finite fields (quicker for the same strength).
+    if (config_.allow_tls12) {
+      offer(0x00a7);
+      offer(0x00a6);
+      if (config_.allow_cbc_suites) {
+        offer(0xc019);
+        offer(0xc018);
+        offer(0x006d);
+        offer(0x006c);
+        offer(0x003a);
+        offer(0x0034);
+      }
     }
   } else {
   if (config_.allow_tls13) {
@@ -709,6 +783,8 @@ bool TlsSocket::handle_message(uint8_t type, ConstByteView body, ConstByteView w
       return true;
     case St::RequestOrDone12:
       if (type == kHsCertificateRequest) {
+        // RFC 5246 7.4.4: an anonymous server asking the client for a certificate is a fatal handshake_failure
+        if (suite_->anonymous()) [[unlikely]] { fail(TlsError::Protocol, kAlertHandshakeFailure); return false; }
         if (!on_certificate_request(body, false)) return false;
         transcript_add(whole);
         state_ = St::Done12;
@@ -804,6 +880,9 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
   const CipherSuite* suite = find_suite(suite_id);
   if (compression != 0 || !suite) { fail(TlsError::Unsupported, kAlertIllegalParameter); return false; }
   if (!suite_allowed(suite_id)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }   // (it was not offered)
+  // An anonymous suite is never taken unless asked for (and only those are offered then): a server without a certificate cannot slip one past a
+  // connection that checks certificates.
+  if (suite->anonymous() != config_.anonymous) [[unlikely]] { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
   if (selected_version == 0x0304) {
     if (!config_.allow_tls13 || !suite->tls13 || legacy_version != 0x0303 || sid_length != hs_->session_id_length || !equal_constant_time(sid.data(), hs_->session_id, sid_length)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
     if (hello_retry) {
@@ -885,7 +964,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
     hs_->server_session_id_length = sid_length;
   }
   transcript_add(whole);
-  state_ = St::Certificate12;
+  state_ = suite->anonymous() ? St::KeyExchange12 : St::Certificate12;   // (an anonymous server sends no Certificate: RFC 5246 7.4.2)
   return true;
 }
 
@@ -896,7 +975,8 @@ bool TlsSocket::take_session_12() {
   const CipherSuite* suite = tls::find_suite(session.suite_id);
   // Offered only with its cipher suite among those this ClientHello offers, its master secret whole, and an extended master secret: RFC 7627 5.3
   // says not to offer an abbreviated handshake for a session without one (and require_extended_master_secret would refuse it anyway).
-  const bool usable = suite && !suite->tls13 && (!suite->cbc() || config_.allow_cbc_suites) && session.psk_length == 48 && session.extended_master_secret &&
+  const bool usable = suite && !suite->tls13 && (!suite->cbc() || config_.allow_cbc_suites) && suite->anonymous() == config_.anonymous && session.psk_length == 48 &&
+                      session.extended_master_secret &&
                       (session.ticket_length != 0 || session.session_id_length != 0) && (session.certificate_verified || !config_.verify_certificates);
   if (!usable) {
     session.wipe();
@@ -1161,6 +1241,7 @@ bool TlsSocket::on_finished_13(ConstByteView body, ConstByteView whole) {
 // ---- TLS 1.2
 
 bool TlsSocket::on_server_key_exchange(ConstByteView body) {
+  if (suite_->kx == SuiteKx::Dhe) return on_server_key_exchange_dh(body);
   Reader r(body);
   const uint8_t curve_type = r.u8();
   const uint16_t group = r.u16();
@@ -1169,49 +1250,102 @@ bool TlsSocket::on_server_key_exchange(ConstByteView body) {
   if (!r.ok || curve_type != 3 || !group_offered(group)) { fail(TlsError::Unsupported, kAlertHandshakeFailure); return false; }
   const uint32_t expected = group == kGroupX25519 ? 32 : ec_point_size(curve_of(group));
   if (pl != expected || pl > sizeof hs_->ske_pub) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
-  const uint32_t params_length = static_cast<uint32_t>(body.size() - r.n);
-  const uint16_t scheme = r.u16();
-  const uint16_t sl = r.u16();
-  const ConstByteView signature = r.take(sl);
-  if (!r.done()) { fail(TlsError::Protocol, kAlertDecode); return false; }
-  if (!hs_->saw_certificate) { fail(TlsError::Protocol, kAlertUnexpected); return false; }
-  uint8_t content[64 + 4 + kMaxPoint];
-  uint32_t n = 0;
-  for (int i = 0; i < 32; ++i) content[n++] = hs_->client_random[i];
-  for (int i = 0; i < 32; ++i) content[n++] = hs_->server_random[i];
-  for (uint32_t i = 0; i < params_length; ++i) content[n++] = body[i];
-  if (!verify_signature_with_leaf(scheme, content, n, signature, false)) { cert_status_ = CertStatus::BadSignature; fail(TlsError::Certificate, kAlertDecrypt); return false; }
+  if (suite_->anonymous()) {   // ECDH_anon: the ServerECDHParams alone, unsigned (RFC 4492 5.4)
+    if (!r.done()) [[unlikely]] { fail(TlsError::Protocol, kAlertDecode); return false; }
+  } else {
+    const uint32_t params_length = static_cast<uint32_t>(body.size() - r.n);
+    const uint16_t scheme = r.u16();
+    const uint16_t sl = r.u16();
+    const ConstByteView signature = r.take(sl);
+    if (!r.done()) { fail(TlsError::Protocol, kAlertDecode); return false; }
+    if (!hs_->saw_certificate) { fail(TlsError::Protocol, kAlertUnexpected); return false; }
+    uint8_t content[64 + 4 + kMaxPoint];
+    uint32_t n = 0;
+    for (int i = 0; i < 32; ++i) content[n++] = hs_->client_random[i];
+    for (int i = 0; i < 32; ++i) content[n++] = hs_->server_random[i];
+    for (uint32_t i = 0; i < params_length; ++i) content[n++] = body[i];
+    if (!verify_signature_with_leaf(scheme, content, n, signature, false)) { cert_status_ = CertStatus::BadSignature; fail(TlsError::Certificate, kAlertDecrypt); return false; }
+  }
   hs_->ske_group = group;
   hs_->ske_pub_length = pl;
   for (uint32_t i = 0; i < pl; ++i) hs_->ske_pub[i] = pub[i];
   return true;
 }
 
+// ServerDHParams (RFC 5246 7.4.3): dh_p<1..2^16-1>, dh_g<1..2^16-1>, dh_Ys<1..2^16-1>, which DH_anon does not sign. The group is the
+// server's own: its prime must be odd and of a size this end accepts (TlsConfig::min_dh_bits to 8192 bits), the generator and the server's
+// public value each strictly between 1 and p - 1.
+bool TlsSocket::on_server_key_exchange_dh(ConstByteView body) {
+  Reader r(body);
+  const ConstByteView p_raw = r.take(r.u16());
+  const ConstByteView g_raw = r.take(r.u16());
+  const ConstByteView ys_raw = r.take(r.u16());
+  if (!r.done() || p_raw.empty() || g_raw.empty() || ys_raw.empty()) [[unlikely]] { fail(TlsError::Protocol, kAlertDecode); return false; }
+  const ConstByteView p = trim_zeros(p_raw), g = trim_zeros(g_raw), ys = trim_zeros(ys_raw);
+  const uint32_t bits = bit_length(p);
+  const uint32_t min_bits = config_.min_dh_bits < 512 ? 512 : config_.min_dh_bits;   // (never less than 512, whatever the setting)
+  if (bits < min_bits || p.size() > kMaxDhBytes) [[unlikely]] { fail(TlsError::Unsupported, kAlertInsufficientSecurity); return false; }
+  if ((p[p.size() - 1] & 1) == 0 || !dh_value_ok(g, p) || !dh_value_ok(ys, p)) [[unlikely]] { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  ByteView(hs_->dh_p).first(p.size()).copy_from(p);
+  ByteView(hs_->dh_g).first(g.size()).copy_from(g);
+  ByteView(hs_->dh_ys).first(ys.size()).copy_from(ys);
+  hs_->dh_p_length = static_cast<uint32_t>(p.size());
+  hs_->dh_g_length = static_cast<uint32_t>(g.size());
+  hs_->dh_ys_length = static_cast<uint32_t>(ys.size());
+  dh_bits_ = bits;
+  return true;
+}
+
+// This end's side of the finite-field exchange: a fresh exponent x, the ClientKeyExchange with g^x mod p (ClientDiffieHellmanPublic, RFC 5246
+// 7.4.7.2: dh_Yc<1..2^16-1>) into `message`, and the pre-master secret Ys^x mod p with its leading zero bytes taken off (RFC 5246 8.1.2) into
+// `shared` (kMaxDhBytes).
+bool TlsSocket::dh_key_exchange(ByteBuffer* message, uint8_t* shared, uint32_t* shared_length) {
+  UniquePointer<DhWork> work = UniquePointer<DhWork>::make(allocator_);
+  if (!work) [[unlikely]] { fail(TlsError::Internal, kAlertInternal); return false; }
+  const ConstByteView p(hs_->dh_p, hs_->dh_p_length);
+  const uint32_t length = hs_->dh_p_length;
+  if (!work->mont.init(p)) [[unlikely]] { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  if (!config_.random->fill(ByteView(work->exponent))) [[unlikely]] { fail(TlsError::Internal, kAlertInternal); return false; }
+  work->exponent[0] |= 0x80;   // (a full-length exponent: never a short one)
+  uint8_t yc[kMaxDhBytes], z[kMaxDhBytes];
+  const bool computed = work->power_of(ConstByteView(hs_->dh_g, hs_->dh_g_length), ByteView(yc, length)) &&
+                        work->power_of(ConstByteView(hs_->dh_ys, hs_->dh_ys_length), ByteView(z, length));
+  if (!computed) [[unlikely]] {
+    wipe(ByteView(z, length));
+    fail(TlsError::Internal, kAlertInternal);
+    return false;
+  }
+  const ConstByteView secret = trim_zeros(ConstByteView(z, length));
+  // (with Ys checked this is not 0, 1 or p - 1 unless the group is not what it claims, a prime)
+  if (!dh_value_ok(secret, p)) [[unlikely]] {
+    wipe(ByteView(z, length));
+    fail(TlsError::Protocol, kAlertIllegalParameter);
+    return false;
+  }
+  ByteView(shared, secret.size()).copy_from(secret);
+  *shared_length = static_cast<uint32_t>(secret.size());
+  wipe(ByteView(z, length));
+  const bool ok = message->put8(kHsClientKeyExchange) && message->put8(0) && put_be16(*message, 2 + length) && put_be16(*message, length) &&
+                  message->append(ConstByteView(yc, length));
+  if (!ok) [[unlikely]] { fail(TlsError::Internal, kAlertInternal); return false; }
+  return true;
+}
+
 bool TlsSocket::on_server_hello_done() {
   const CipherSuite* s = suite_;
   const uint32_t hl = hash_size(s->hash);
-  // our ephemeral key and the pre-master secret
-  uint8_t priv[kMaxScalar], pub[kMaxPoint], shared[kMaxScalar];
-  uint32_t pub_length, shared_length;
-  if (hs_->ske_group == kGroupX25519) {
-    pub_length = 32;
-    shared_length = 32;
-    if (!config_.random->fill(ByteView(priv, 32))) { fail(TlsError::Internal, kAlertInternal); return false; }
-    x25519_public_key(priv, pub);
-    if (!x25519_shared_secret(priv, hs_->ske_pub, shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
-  } else {
-    const EcCurve curve = curve_of(hs_->ske_group);
-    pub_length = ec_point_size(curve);
-    shared_length = ec_field_size(curve);
-    if (!ec_generate_private(curve, *config_.random, priv) || !ec_public_key(curve, priv, pub)) { fail(TlsError::Internal, kAlertInternal); return false; }
-    if (!ec_ecdh(curve, priv, ConstByteView(hs_->ske_pub, hs_->ske_pub_length), shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  // our ephemeral key, the ClientKeyExchange and the pre-master secret
+  uint8_t shared[kMaxDhBytes];
+  uint32_t shared_length = 0;
+  ByteBuffer cke(allocator_);
+  if (s->kx == SuiteKx::Dhe) {
+    if (!dh_key_exchange(&cke, shared, &shared_length)) return false;
+  } else if (!ec_key_exchange(&cke, shared, &shared_length)) {
+    return false;
   }
-  for (uint8_t& b : priv) b = 0;
   uint16_t client_scheme = 0;
   if (hs_->cert_requested && !send_client_certificate(false, &client_scheme)) return false;
-  uint8_t cke[4 + 1 + kMaxPoint] = {kHsClientKeyExchange, 0, 0, static_cast<uint8_t>(1 + pub_length), static_cast<uint8_t>(pub_length)};
-  for (uint32_t i = 0; i < pub_length; ++i) cke[5 + i] = pub[i];
-  if (!send_handshake(cke, 5 + pub_length)) { fail(TlsError::Internal, kAlertInternal); return false; }
+  if (!send_handshake(cke.view().data(), static_cast<uint32_t>(cke.size()))) { fail(TlsError::Internal, kAlertInternal); return false; }
   // master secret (the extended one's session hash ends with the ClientKeyExchange: RFC 7627 3)
   if (ems_) {
     uint8_t session_hash[kMaxHashSize];
@@ -1220,7 +1354,39 @@ bool TlsSocket::on_server_hello_done() {
   } else {
     tls12_prf(s->hash, ConstByteView(shared, shared_length), "master secret", ConstByteView(hs_->client_random, 32), ConstByteView(hs_->server_random, 32), ByteView(hs_->master_secret, 48));
   }
-  for (uint8_t& b : shared) b = 0;
+  wipe(ByteView(shared, shared_length));
+  return finish_client_flight_12(client_scheme);
+}
+
+// The elliptic-curve side (ECDHE and ECDH_anon): a fresh key on the server's curve, the ClientKeyExchange with its point (ClientECDiffieHellmanPublic,
+// RFC 4492 5.7) into `message`, the pre-master secret into `shared`.
+bool TlsSocket::ec_key_exchange(ByteBuffer* message, uint8_t* shared, uint32_t* shared_length) {
+  uint8_t priv[kMaxScalar], pub[kMaxPoint];
+  uint32_t pub_length;
+  if (hs_->ske_group == kGroupX25519) {
+    pub_length = 32;
+    *shared_length = 32;
+    if (!config_.random->fill(ByteView(priv, 32))) { fail(TlsError::Internal, kAlertInternal); return false; }
+    x25519_public_key(priv, pub);
+    if (!x25519_shared_secret(priv, hs_->ske_pub, shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  } else {
+    const EcCurve curve = curve_of(hs_->ske_group);
+    pub_length = ec_point_size(curve);
+    *shared_length = ec_field_size(curve);
+    if (!ec_generate_private(curve, *config_.random, priv) || !ec_public_key(curve, priv, pub)) { fail(TlsError::Internal, kAlertInternal); return false; }
+    if (!ec_ecdh(curve, priv, ConstByteView(hs_->ske_pub, hs_->ske_pub_length), shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  }
+  wipe(ByteView(priv));
+  const bool built = message->put8(kHsClientKeyExchange) && message->put8(0) && put_be16(*message, 1 + pub_length) &&
+                     message->put8(static_cast<uint8_t>(pub_length)) && message->append(ConstByteView(pub, pub_length));
+  if (!built) [[unlikely]] { fail(TlsError::Internal, kAlertInternal); return false; }
+  return true;
+}
+
+// After the ClientKeyExchange: the CertificateVerify (when a certificate was sent), our ChangeCipherSpec and Finished.
+bool TlsSocket::finish_client_flight_12(uint16_t client_scheme) {
+  const CipherSuite* s = suite_;
+  const uint32_t hl = hash_size(s->hash);
   if (client_scheme) {   // CertificateVerify: a signature over the handshake messages so far (RFC 5246 7.4.8), with the scheme's hash
     uint8_t digest[kMaxHashSize];
     Hasher copy = scheme_hash(client_scheme) == HashKind::Sha384 ? hs_->t384 : hs_->t256;
@@ -1319,7 +1485,7 @@ void TlsSocket::store_session_12() {
   s->server_name[n] = 0;
   s->version = kTlsTicketVersion12;
   s->suite_id = suite_->id;
-  s->certificate_verified = config_.verify_certificates;
+  s->certificate_verified = config_.verify_certificates && !suite_->anonymous();
   s->extended_master_secret = ems_;
   s->encrypt_then_mac = etm_;
   s->received_ms = stack_.now_ms();

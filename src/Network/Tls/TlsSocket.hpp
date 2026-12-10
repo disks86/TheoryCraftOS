@@ -65,6 +65,14 @@ struct TlsConfig {
   // printers and file servers - that offer nothing else.
   bool allow_cbc_suites = true;
   bool require_extended_master_secret = false; // TLS 1.2: refuse servers that do not do RFC 7627
+  // INSECURE against an active attacker: anonymous Diffie-Hellman, for protocols that use TLS without identities (VNC's VeNCrypt TLSNone, TLSVnc and
+  // TLSPlain, and its old "Anonymous TLS" type). Only the TLS 1.2 DH_anon and ECDH_anon suites are offered and taken (RFC 5246 A.5, RFC 4492 2.5;
+  // TLS 1.3 has none), the server sends no certificate and nothing proves who it is: the connection is safe from eavesdroppers only. Never set it
+  // for anything that has a server certificate to check. Without it these suites are never offered, and a server that picks one is refused.
+  bool anonymous = false;
+  // Anonymous finite-field Diffie-Hellman: the smallest prime taken from the server, in bits (libvncserver and Vino make 1024-bit groups; the largest
+  // taken is 8192 bits).
+  uint32_t min_dh_bits = 1024;
   // Only these cipher suites (TLS numbers) are offered and taken, of the ones above (empty: all of them). Must outlive the socket.
   ArrayView<const uint16_t> suites;
   // Offer `suites` in the order given (a client's preference, as an OpenSSL cipher string sets it) instead of this TLS's own order.
@@ -95,7 +103,8 @@ struct TlsConfig {
 // the server's certificate was accepted; send() before that returns 0. TLS 1.2 and 1.3 with ECDHE (X25519, P-256, P-384) and AEAD suites
 // (AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC for TLS 1.2 servers that have nothing better); a client certificate (TlsConfig::client_identity) when the
 // server asks for one, the keying material exporter (RFC 5705, RFC 8446 7.5), and session resumption with TlsConfig::sessions (TLS 1.3 tickets, TLS 1.2
-// session IDs and RFC 5077 tickets). 0-RTT, renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
+// session IDs and RFC 5077 tickets); with TlsConfig::anonymous only, anonymous (EC)DH for protocols without server identities. 0-RTT,
+// renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
 class TlsSocket final : public ITcpSocket {
  public:
   // `inner` is an existing connection (connected or connecting); leave it empty and call connect() to have the socket opened for you.
@@ -133,6 +142,10 @@ class TlsSocket final : public ITcpSocket {
   crypto::CertStatus certificate_status() const { return cert_status_; }
   uint16_t protocol_version() const { return tls13_ ? 0x0304 : 0x0303; }   // meaningful once the handshake is done
   const char* cipher_suite_name() const { return suite_ ? suite_->name : ""; }
+  // The suite agreed is an anonymous one (TlsConfig::anonymous): the server's identity was not checked, there is no certificate.
+  bool anonymous() const { return suite_ && suite_->anonymous(); }
+  // Anonymous finite-field Diffie-Hellman: the size of the server's prime in bits (0 for elliptic curves); for the status of a connection.
+  uint32_t dh_bits() const { return dh_bits_; }
   const char* alpn_selected() const { return alpn_selected_; }
   // The handshake was a resumption (a TLS 1.3 ticket, or a TLS 1.2 session ID or ticket): the certificate was not sent again
   // (server_certificate() is empty; it was checked when the session was made).
@@ -187,6 +200,10 @@ class TlsSocket final : public ITcpSocket {
   bool on_finished_13(ConstByteView body, ConstByteView whole);
   bool set_keys_12(tls::RecordProtection& side, bool client_write);
   bool on_server_key_exchange(ConstByteView body);
+  bool on_server_key_exchange_dh(ConstByteView body);
+  bool dh_key_exchange(ByteBuffer* message, uint8_t* shared, uint32_t* shared_length);
+  bool ec_key_exchange(ByteBuffer* message, uint8_t* shared, uint32_t* shared_length);
+  bool finish_client_flight_12(uint16_t client_scheme);
   bool on_server_hello_done();
   bool on_finished_12(ConstByteView body, ConstByteView whole);
   bool on_new_session_ticket_12(ConstByteView body);
@@ -225,6 +242,7 @@ class TlsSocket final : public ITcpSocket {
   ByteBuffer server_chain_;      // presented_chain_ once the handshake is done
   const tls::CipherSuite* suite_ = nullptr;
   bool tls13_ = false, ems_ = false, etm_ = false;
+  uint32_t dh_bits_ = 0;
   char alpn_selected_[32] = {};
   tls::RecordProtection read_, write_;
   // after the handshake (TLS 1.3 key updates)

@@ -802,6 +802,10 @@ bool RemoteSession::start_tls(StringView scheme, void (*configure)(TlsConfig& co
     wait_for_network();
   }
 
+  // Anonymous TLS (`configure` asked for it with TlsConfig::anonymous, and only then does TLS agree to it): no certificate, no identity to check.
+  // The protocol tells the user so in its security text.
+  if (tls_->anonymous()) return true;
+
   // The server's identity: a chain to a trusted root for the name (or address) it was reached by...
   ConstByteView certs[8];
   uint32_t count = tls_->server_chain_length();

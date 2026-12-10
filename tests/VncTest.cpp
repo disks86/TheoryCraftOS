@@ -17,9 +17,10 @@
  */
 
 // Host tests for the VNC viewer (src/Network/RemoteDesktop/Vnc): a fake RFB server in the test (RFC 6143) that speaks versions 3.3, 3.7 and
-// 3.8, the security types None, VNC authentication and VeNCrypt (with TLS from tests/VpnTlsServer.hpp), and sends pictures in every
-// encoding the viewer asks for, each built here from the specification; then damaged copies of the same messages. Against a real server
-// (QEMU's): tests/vnc_live.sh.
+// 3.8, the security types None, VNC authentication, VeNCrypt (with X.509 TLS from tests/VpnTlsServer.hpp and anonymous TLS from
+// tests/VncAnonTlsServer.hpp) and the old anonymous "TLS" type, and sends pictures in every encoding the viewer asks for, each built here from
+// the specification; the extended mouse buttons and the Extended Clipboard both ways; then damaged copies of the same messages. Against a real
+// server (QEMU's): tests/vnc_live.sh.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +37,7 @@
 #include "Network/RemoteDesktop/Vnc/VncSession.hpp"
 using namespace network;
 #include "VpnTlsServer.hpp"
+#include "VncAnonTlsServer.hpp"
 using namespace network::remote;
 using fakenet::FakeNetwork;
 using Bytes = std::vector<uint8_t>;
@@ -205,6 +207,13 @@ struct Script {
   std::string user;                // VeNCrypt Plain
   const vpntest::TestPki* pki = nullptr;
   crypto::IRandom* random = nullptr;
+  Bytes inner_types = {2};         // the old "TLS" type (18): the types offered inside TLS
+  // anonymous TLS (VeNCrypt TLSNone/TLSVnc/TLSPlain, type 18): how the server is set up
+  std::function<void(vnctest::AnonTlsServer&)> anon_setup;
+  bool extended_buttons = false;   // the server said it has ExtendedMouseButtons (an update of the script's carries the rectangle)
+  bool anon_for_certificates = false;   // the anonymous TLS server for the X.509 subtypes too (to see what a certificate connection offers)
+  // What the server answers a client message with (the Extended Clipboard's Provide to a Request, ...): bytes said after it, before anything else.
+  std::function<Bytes(const Bytes&)> reply;
   uint32_t fail_result = 1;        // the SecurityResult for a wrong password (2: too many attempts)
   uint16_t width = 64, height = 48;
   std::string name = "Test desktop";
@@ -222,6 +231,11 @@ struct Script {
   int shared = -1;
   std::vector<Bytes> messages;     // what the client sent after ClientInit
   std::string error;               // something the client did that it should not have
+  // what the anonymous TLS server saw
+  std::vector<uint16_t> anon_client_suites;
+  bool anon_client_tls13 = false, anon_client_alert = false;
+  std::string anon_failure;
+  uint32_t inner_chosen = 0;
 
   size_t count(uint8_t type) const {
     size_t n = 0;
@@ -245,7 +259,7 @@ static void vnc_response(const std::string& password, const uint8_t challenge[16
 }
 
 struct VncPeer final : fakenet::IPeer {
-  enum class Stage { Version, Choice, VncResponse, VeVersion, VeSubtype, Tls, Plain, Init, Messages };
+  enum class Stage { Version, Choice, VncResponse, VeVersion, VeSubtype, Tls, InnerChoice, Plain, Init, Messages };
   Script& s;
   Stage stage = Stage::Version;
   Bytes in;
@@ -255,14 +269,34 @@ struct VncPeer final : fakenet::IPeer {
   uint32_t subtype = 0;
   SharedPointer<ServerEnd> end;
   std::unique_ptr<vpntest::TlsServer> tls;
+  std::unique_ptr<vnctest::AnonTlsServer> anon;
+  bool type18 = false;
 
   explicit VncPeer(Script& script) : s(script) {
     for (int i = 0; i < 16; ++i) challenge[i] = static_cast<uint8_t>(0x30 + i * 7 + script.connections);
   }
+  ~VncPeer() {
+    if (anon) {
+      s.anon_client_suites = anon->client_suites;
+      s.anon_client_tls13 = anon->client_offered_tls13;
+      s.anon_client_alert = anon->client_sent_alert;
+      s.anon_failure = anon->failure;
+    }
+  }
 
   void say(const Bytes& b) {
     if (tls && tls->state == vpntest::TlsServer::State::Open) tls->send(b.data(), b.size());
+    else if (anon && anon->state == vnctest::AnonTlsServer::State::Open) anon->send(b.data(), b.size());
     else out->insert(out->end(), b.begin(), b.end());
+  }
+  void start_anon() {
+    end = SharedPointer<ServerEnd>::make(g_alloc);
+    end->out = out;
+    anon = std::make_unique<vnctest::AnonTlsServer>();
+    anon->tcp = SharedPointer<ITcpSocket>(end);
+    anon->random = s.random;
+    if (s.anon_setup) s.anon_setup(*anon);
+    stage = Stage::Tls;
   }
   void result(uint32_t r, const std::string& reason) {
     Bytes b;
@@ -293,6 +327,18 @@ struct VncPeer final : fakenet::IPeer {
       in.insert(in.end(), tls->app_in.begin(), tls->app_in.end());
       tls->app_in.clear();
       if (!was_open && !tls_opened()) return false;
+    } else if (anon) {
+      end->rx.insert(end->rx.end(), data.begin(), data.end());
+      const bool was_open = anon->state == vnctest::AnonTlsServer::State::Open;
+      anon->poll();
+      if (anon->state == vnctest::AnonTlsServer::State::Failed || anon->state == vnctest::AnonTlsServer::State::Closed) {
+        s.anon_failure = anon->failure;
+        return false;
+      }
+      if (anon->state != vnctest::AnonTlsServer::State::Open) return true;
+      in.insert(in.end(), anon->app_in.begin(), anon->app_in.end());
+      anon->app_in.clear();
+      if (!was_open && !tls_opened()) return false;
     } else {
       in.insert(in.end(), data.begin(), data.end());
     }
@@ -301,10 +347,15 @@ struct VncPeer final : fakenet::IPeer {
   bool pending = false;   // an update request is waiting for an update the script has not made yet
 
   bool tls_opened() {
-    if (subtype == kVncX509None()) {
+    if (type18) {   // the list of types again, inside TLS
+      Bytes b = {uint8_t(s.inner_types.size())};
+      add(b, s.inner_types);
+      say(b);
+      stage = Stage::InnerChoice;
+    } else if (subtype == kVncX509None() || subtype == vnc::kVencryptTlsNone) {
       result(0, "");
       stage = Stage::Init;
-    } else if (subtype == vnc::kVencryptX509Vnc) {
+    } else if (subtype == vnc::kVencryptX509Vnc || subtype == vnc::kVencryptTlsVnc) {
       say(Bytes(challenge, challenge + 16));
       stage = Stage::VncResponse;
     } else {
@@ -374,6 +425,14 @@ struct VncPeer final : fakenet::IPeer {
           if (type == vnc::kSecurityNone) {
             if (minor >= 8) result(0, "");
             stage = Stage::Init;
+          } else if (type == vnc::kSecurityTls) {   // anonymous TLS at once
+            type18 = true;
+            start_anon();
+            if (!in.empty()) {
+              s.error = "data before the TLS handshake";
+              return false;
+            }
+            return true;
           } else if (type == vnc::kSecurityVnc) {
             say(Bytes(challenge, challenge + 16));
             stage = Stage::VncResponse;
@@ -405,13 +464,17 @@ struct VncPeer final : fakenet::IPeer {
             break;
           }
           say({1});
-          end = SharedPointer<ServerEnd>::make(g_alloc);
-          end->out = out;
-          tls = std::make_unique<vpntest::TlsServer>();
-          tls->tcp = SharedPointer<ITcpSocket>(end);
-          tls->pki = s.pki;
-          tls->random = s.random;
-          stage = Stage::Tls;
+          if (subtype == vnc::kVencryptTlsNone || subtype == vnc::kVencryptTlsVnc || subtype == vnc::kVencryptTlsPlain || s.anon_for_certificates) {
+            start_anon();
+          } else {
+            end = SharedPointer<ServerEnd>::make(g_alloc);
+            end->out = out;
+            tls = std::make_unique<vpntest::TlsServer>();
+            tls->tcp = SharedPointer<ITcpSocket>(end);
+            tls->pki = s.pki;
+            tls->random = s.random;
+            stage = Stage::Tls;
+          }
           if (!in.empty()) {
             s.error = "data before the TLS handshake";
             return false;
@@ -419,6 +482,23 @@ struct VncPeer final : fakenet::IPeer {
           return true;
         }
         case Stage::Tls: return true;
+        case Stage::InnerChoice: {
+          if (in.empty()) return true;
+          const uint8_t type = take(1)[0];
+          s.inner_chosen = type;
+          if (std::find(s.inner_types.begin(), s.inner_types.end(), type) == s.inner_types.end()) {
+            s.error = "chose a type inside TLS that was not offered";
+            return false;
+          }
+          if (type == vnc::kSecurityNone) {
+            if (minor >= 8) result(0, "");
+            stage = Stage::Init;
+          } else {
+            say(Bytes(challenge, challenge + 16));
+            stage = Stage::VncResponse;
+          }
+          break;
+        }
         case Stage::Plain: {
           if (in.size() < 8) return true;
           const uint32_t ul = get_be32(in, 0), pl = get_be32(in, 4);
@@ -477,11 +557,23 @@ struct VncPeer final : fakenet::IPeer {
               break;
             case 3: length = 10; break;
             case 4: length = 8; break;
-            case 5: length = 6; break;
-            case 6:
-              if (in.size() < 8) return true;
-              length = 8 + size_t{get_be32(in, 4)};
+            case 5:
+              if (in.size() < 2) return true;
+              length = 6;
+              if (in[1] & 0x80) {   // the extended PointerEvent: a byte more
+                if (!s.extended_buttons) {
+                  s.error = "an extended PointerEvent before the server said it has them";
+                  return false;
+                }
+                length = 7;
+              }
               break;
+            case 6: {
+              if (in.size() < 8) return true;
+              const uint32_t l = get_be32(in, 4);
+              length = 8 + size_t{(l & 0x80000000u) ? 0u - l : l};   // (the Extended Clipboard's negative length)
+              break;
+            }
             case 251:
               if (in.size() < 8) return true;
               length = 8 + 16 * size_t{in[6]};
@@ -501,6 +593,10 @@ struct VncPeer final : fakenet::IPeer {
           if (in.size() < length) return true;
           const Bytes m = take(length);
           s.messages.push_back(m);
+          if (s.reply) {
+            const Bytes answer = s.reply(m);
+            if (!answer.empty()) say(answer);
+          }
           if (s.close_when && s.close_when(s)) return false;
           if (m[0] == 3) {
             if (s.next_update >= s.updates.size() && !s.close_when) return false;
@@ -735,7 +831,7 @@ static void test_versions_and_security() {
     if (r.script.messages.size() == 3) {
       CHECK(r.script.messages[0] == pixel_format_message_32());
       const Bytes& e = r.script.messages[1];
-      CHECK(e[0] == 2 && get_be16(e, 2) == 15 && static_cast<int32_t>(get_be32(e, 4)) == vnc::kTight && static_cast<int32_t>(get_be32(e, 8)) == vnc::kZrle);
+      CHECK(e[0] == 2 && get_be16(e, 2) == 17 && static_cast<int32_t>(get_be32(e, 4)) == vnc::kTight && static_cast<int32_t>(get_be32(e, 8)) == vnc::kZrle);
       bool cursor = false, ext = false, qemu = false, quality = false;
       for (size_t i = 4; i < e.size(); i += 4) {
         const int32_t v = static_cast<int32_t>(get_be32(e, i));
@@ -952,22 +1048,200 @@ static void test_vencrypt() {
     r.run();
     CHECK(r.script.chosen_subtypes == std::vector<uint32_t>{vnc::kVencryptPlain} && r.script.auth_good == 1 && r.security() == "VeNCrypt Plain, not encrypted");
   }
-  // Only anonymous TLS: with VNC authentication also offered, a new connection takes that; else unsupported.
+  // VeNCrypt with only Plain while the server's list also has VNC authentication: a new connection takes that (Plain would show the password).
   {
     Rig r;
     r.script.types = {19, 2};
-    r.script.subtypes = {vnc::kVencryptTlsNone, vnc::kVencryptTlsVnc, vnc::kVencryptTlsPlain, vnc::kVencryptPlain};
+    r.script.subtypes = {vnc::kVencryptPlain};
     r.script.password = "pw";
     r.settings.password = "pw";
     r.run();
     CHECK(r.script.connections == 2 && r.script.chosen_types == (Bytes{19, 2}) && r.script.auth_good == 1 && r.script.messages.size() == 3);
   }
+  // VeNCrypt with nothing this viewer has.
   {
     Rig r;
     r.script.types = {19};
-    r.script.subtypes = {vnc::kVencryptTlsNone, vnc::kVencryptTlsVnc};
+    r.script.subtypes = {300, 301};
     r.run();
     CHECK(r.session->error() == SessionError::Unsupported && r.script.connections == 1);
+  }
+}
+
+// ---- anonymous TLS
+
+static bool all_anonymous(const std::vector<uint16_t>& suites) {
+  for (uint16_t id : suites) {
+    const tls::CipherSuite* suite = tls::find_suite(id);
+    if (!suite || !suite->anonymous()) return false;
+  }
+  return !suites.empty();
+}
+
+// A ServerKeyExchange body of DH_anon with the given prime, generator and public value.
+static Bytes dh_params(const Bytes& p, const Bytes& g, const Bytes& ys) {
+  Bytes b;
+  be16(b, static_cast<uint32_t>(p.size()));
+  add(b, p);
+  be16(b, static_cast<uint32_t>(g.size()));
+  add(b, g);
+  be16(b, static_cast<uint32_t>(ys.size()));
+  add(b, ys);
+  return b;
+}
+
+static void test_anonymous_tls() {
+  const Bytes modp1024(vnctest::kTestModp1024, vnctest::kTestModp1024 + sizeof vnctest::kTestModp1024);
+  // Every anonymous suite, VeNCrypt TLSNone; the prime of 2048 bits, and one of 1024 (libvncserver's, Vino's).
+  struct Case {
+    uint16_t suite;
+    uint16_t group;
+    bool small_prime;
+  };
+  const Case cases[] = {{0x00a6, 0, false}, {0x00a7, 0, false}, {0x006c, 0, false}, {0x006d, 0, true}, {0x0034, 0, true}, {0x003a, 0, false},
+                        {0xc018, vnctest::AnonTlsServer::kX25519, false}, {0xc019, vnctest::AnonTlsServer::kP256, false}};
+  for (const Case& c : cases) {
+    Rig r;
+    r.script.types = {19, 1};
+    r.script.subtypes = {vnc::kVencryptTlsNone, vnc::kVencryptPlain};
+    r.script.anon_setup = [&](vnctest::AnonTlsServer& t) {
+      t.suite = c.suite;
+      if (c.group) t.group = c.group;
+      if (c.small_prime) t.dh_p = modp1024;
+    };
+    r.run();
+    const bool ok = r.script.chosen_subtypes == std::vector<uint32_t>{vnc::kVencryptTlsNone} && r.script.messages.size() == 3 && r.host.identity_asks == 0 &&
+                    r.security() == "Anonymous TLS 1.2 (identity not verified), VeNCrypt TLSNone" && all_anonymous(r.script.anon_client_suites) &&
+                    !r.script.anon_client_tls13 && r.script.anon_failure.empty();
+    if (!ok) printf("  suite %04x: %s / %s / %s\n", c.suite, r.security().c_str(), r.detail().c_str(), r.script.anon_failure.c_str());
+    CHECK(ok);
+    // What the client offered: every anonymous suite, nothing else.
+    CHECK(r.script.anon_client_suites.size() == 8);
+  }
+  // TLSVnc: VNC authentication inside; TLSPlain: user and password inside.
+  {
+    Rig r;
+    r.script.types = {19};
+    r.script.subtypes = {vnc::kVencryptTlsVnc};
+    r.script.password = "secret";
+    r.host.passwords = {"secret"};
+    r.run();
+    CHECK(r.script.auth_good == 1 && r.script.messages.size() == 3 && r.security() == "Anonymous TLS 1.2 (identity not verified), VeNCrypt TLSVnc");
+  }
+  {
+    Rig r;
+    r.script.types = {19};
+    r.script.subtypes = {vnc::kVencryptTlsPlain, vnc::kVencryptPlain};
+    r.script.user = "carol";
+    r.script.password = "pw";
+    r.settings.user = "carol";
+    r.host.user = "carol";
+    r.host.passwords = {"pw"};
+    r.settings.password = "wrong";
+    r.run();
+    CHECK(r.script.connections == 2 && (r.script.plain_seen == std::vector<std::string>{"carol:wrong", "carol:pw"}) && r.script.messages.size() == 3);
+    CHECK(r.security() == "Anonymous TLS 1.2 (identity not verified), VeNCrypt TLSPlain");
+  }
+  // X.509 is taken over anonymous TLS when the server has both (above in test_vencrypt too), and anonymous TLS over None.
+  {
+    Rig r;
+    r.script.types = {1, 19};
+    r.script.subtypes = {vnc::kVencryptTlsVnc, vnc::kVencryptTlsNone};
+    r.run();
+    CHECK(r.script.chosen_types == Bytes{19} && r.script.chosen_subtypes == std::vector<uint32_t>{vnc::kVencryptTlsNone} && r.script.messages.size() == 3);
+  }
+  // The old "TLS" type (18): anonymous TLS at once, then the list again inside, VNC authentication or None; preferred to the plain types.
+  {
+    Rig r;
+    r.script.types = {2, 18};
+    r.script.inner_types = {2};
+    r.script.password = "pw18";
+    r.host.passwords = {"bad", "pw18"};
+    r.run();
+    CHECK(r.script.chosen_types == (Bytes{18, 18}) && r.script.connections == 2 && r.script.auth_good == 1 && r.script.auth_bad == 1 && r.script.messages.size() == 3);
+    CHECK(r.security() == "Anonymous TLS 1.2 (identity not verified), VNC authentication" && r.vnc().security_type() == 18 && r.vnc().inner_security_type() == 2);
+  }
+  for (const char* version : {"RFB 003.007\n", "RFB 003.008\n"}) {
+    Rig r;
+    r.script.version = version;
+    r.script.types = {18};
+    r.script.inner_types = {5, 1};
+    r.run();
+    CHECK(r.script.inner_chosen == 1 && r.script.messages.size() == 3 && r.security() == "Anonymous TLS 1.2 (identity not verified), no authentication");
+  }
+  {
+    Rig r;
+    r.script.types = {18};
+    r.script.inner_types = {5, 16};
+    r.run();
+    CHECK(r.session->error() == SessionError::Unsupported && r.script.messages.empty());
+  }
+
+  // What the client refuses: the TLS fails and nothing of the session is sent.
+  auto refused = [&](const char* what, std::function<void(vnctest::AnonTlsServer&)> setup) {
+    Rig r;
+    r.script.types = {19};
+    r.script.subtypes = {vnc::kVencryptTlsNone};
+    r.script.anon_setup = setup;
+    r.run();
+    const bool ok = r.session->error() == SessionError::Tls && r.script.messages.empty() && r.session->state() == SessionState::Disconnected;
+    if (!ok) printf("  not refused: %s (error %d, %s)\n", what, int(r.session->error()), r.detail().c_str());
+    CHECK(ok);
+  };
+  const Bytes p2048(vnctest::kTestModp2048, vnctest::kTestModp2048 + sizeof vnctest::kTestModp2048);
+  Bytes p_minus_1 = p2048;
+  p_minus_1.back() = 0xFE;
+  Bytes p_even = p2048;
+  p_even.back() = 0xFE;
+  const Bytes small(modp1024.begin() + 64, modp1024.end());   // 512 bits
+  Bytes huge(1025, 0xFF);                                     // 8200 bits
+  Bytes big_ys = p2048;
+  big_ys.back() = 0xFF;   // (p itself)
+  const Bytes ys(p2048.size(), 0x5A);
+  refused("a 512-bit prime", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(small, {2}, Bytes(64, 0x33)); }; });
+  refused("a prime over 8192 bits", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(huge, {2}, Bytes(1025, 0x33)); }; });
+  refused("an even modulus", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p_even, {2}, ys); }; });
+  refused("Ys = 0", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, {0}); }; });
+  refused("Ys = 1", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, Bytes{0, 0, 1}); }; });
+  refused("Ys = p - 1", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, p_minus_1); }; });
+  refused("Ys = p", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, big_ys); }; });
+  refused("g = 1", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {1}, ys); }; });
+  refused("a CertificateRequest", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a7, t.send_certificate_request = true; });
+  refused("a wrong Finished", [&](vnctest::AnonTlsServer& t) { t.suite = 0x0034, t.flip_finished = true; });
+  refused("an unknown curve", [&](vnctest::AnonTlsServer& t) { t.suite = 0xc018, t.edit_key_exchange = [&](Bytes& b) { b[2] = 0x55; }; });
+  refused("an ECDH_anon key exchange with a signature after it", [&](vnctest::AnonTlsServer& t) {
+    t.suite = 0xc018, t.edit_key_exchange = [&](Bytes& b) { add(b, Bytes{4, 3, 0, 2, 1, 2}); };
+  });
+  // Every truncation and every bit of the ServerKeyExchange (DH_anon over the 1024-bit group, and ECDH_anon): refused, never a session.
+  for (uint16_t suite : {uint16_t(0x00a6), uint16_t(0xc019)}) {
+    size_t length = suite == 0x00a6 ? 2 + 128 + 2 + 1 + 2 + 128 : 1 + 2 + 1 + 32;
+    for (size_t cut = 0; cut < length; cut += suite == 0x00a6 ? 7 : 1)
+      refused("a short ServerKeyExchange", [&](vnctest::AnonTlsServer& t) {
+        t.suite = suite, t.dh_p = modp1024, t.edit_key_exchange = [cut](Bytes& b) { b.resize(cut); };
+      });
+    for (size_t bit = 0; bit < length * 8; bit += suite == 0x00a6 ? 29 : 3)
+      refused("a damaged ServerKeyExchange", [&](vnctest::AnonTlsServer& t) {
+        t.suite = suite, t.dh_p = modp1024, t.edit_key_exchange = [bit](Bytes& b) {
+          if (bit / 8 < b.size()) b[bit / 8] ^= uint8_t(1u << (bit % 8));
+        };
+      });
+  }
+  // A certificate connection is never given anonymous suites, and never takes one: X509None's TLS against the anonymous server, which picks one
+  // whatever was offered.
+  {
+    Rig r;
+    r.script.types = {19};
+    r.script.subtypes = {vnc::kVencryptX509None};
+    r.script.anon_for_certificates = true;
+    r.script.anon_setup = [](vnctest::AnonTlsServer& t) { t.pick_unoffered = true; };
+    r.run();
+    CHECK(r.session->error() == SessionError::Tls && r.script.messages.empty());
+    bool any_anonymous = false;
+    for (uint16_t id : r.script.anon_client_suites) {
+      const tls::CipherSuite* suite = tls::find_suite(id);
+      any_anonymous |= suite && suite->anonymous();
+    }
+    CHECK(!r.script.anon_client_suites.empty() && !any_anonymous);
   }
 }
 
@@ -1604,7 +1878,6 @@ static void test_input() {
     u.push_back(2);   // num lock on
     bool queued = false;
     r.script.updates = {u};
-    r.script.close_when = [](const Script& s) { return s.count(255) >= 6; };
     r.host.changed = [&] {
       RemoteSession* s = r.host.session;
       if (queued || !s || r.vnc().statistics().updates < 1) return;
@@ -1612,17 +1885,40 @@ static void test_input() {
       s->key(hardware::key::kDelete, true, 0);
       s->key(hardware::key::kDelete, false, 0);
       s->sync_locks(true, false, false);   // caps on, num off: both toggled
+      s->sync_locks(true, false, false);   // (again before the server's LED state: nothing more pressed)
+      s->key(hardware::key::kA, true, 0);
     };
+    r.script.close_when = [](const Script& s) { return s.count(255) >= 7; };
     r.run();
     std::vector<Bytes> keys;
     for (const Bytes& m : r.script.messages)
       if (m[0] == 255) keys.push_back(m);
-    CHECK(keys.size() == 6);
-    if (keys.size() == 6) {
+    CHECK(keys.size() == 7);
+    if (keys.size() == 7) {
+      CHECK(get_be32(keys[6], 8) == 0x1E);   // (A's key code: the second sync pressed nothing)
       CHECK((keys[0] == Bytes{255, 0, 0, 1, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0xD3}) && (keys[1] == Bytes{255, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0xD3}));
       CHECK(get_be32(keys[2], 8) == 0x3A && keys[2][3] == 1 && get_be32(keys[3], 8) == 0x3A && keys[3][3] == 0);
       CHECK(get_be32(keys[4], 8) == 0x45 && get_be32(keys[5], 8) == 0x45);
     }
+  }
+  // Without QEMU's LED state the server's locks are unknown: a sync presses nothing.
+  {
+    Rig r;
+    r.script.updates = {update_header(0)};
+    bool queued = false;
+    r.script.close_when = [](const Script& s) { return s.count(4) >= 1; };
+    r.host.changed = [&] {
+      RemoteSession* s = r.host.session;
+      if (queued || !s || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      s->sync_locks(true, true, true);
+      s->key(hardware::key::kA + 1, true, 0);   // (B)
+    };
+    r.run();
+    std::vector<Bytes> keys;
+    for (const Bytes& m : r.script.messages)
+      if (m[0] == 4 || m[0] == 255) keys.push_back(m);
+    CHECK((keys == std::vector<Bytes>{{4, 1, 0, 0, 0, 0, 0, 'b'}}));
   }
   // View only: nothing is sent.
   {
@@ -1633,6 +1929,382 @@ static void test_input() {
     };
     r.run();
     CHECK(r.script.count(4) == 0);
+  }
+}
+
+// ---- the extended mouse buttons
+
+static std::vector<Bytes> pointer_messages(const Script& s) {
+  std::vector<Bytes> out;
+  for (const Bytes& m : s.messages)
+    if (m[0] == 5) out.push_back(m);
+  return out;
+}
+
+static void test_extended_buttons() {
+  // The server never answered ExtendedMouseButtons: back and forward are not sent (bit 7 of the mask stays 0), the other buttons are.
+  {
+    Rig r;
+    r.script.updates = {update_header(0)};
+    bool queued = false;
+    r.script.close_when = [](const Script& s) { return s.count(5) >= 3; };
+    r.host.changed = [&] {
+      RemoteSession* s = r.host.session;
+      if (queued || !s || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      s->pointer(1, 2, button::kBack);
+      s->pointer(1, 2, button::kForward | button::kLeft);
+      s->pointer(1, 2, 0);
+    };
+    r.run();
+    CHECK(!r.vnc().extended_mouse_buttons() && r.script.error.empty());
+    CHECK((pointer_messages(r.script) == std::vector<Bytes>{{5, 0, 0, 1, 0, 2}, {5, 1, 0, 1, 0, 2}, {5, 0, 0, 1, 0, 2}}));
+    // (the pseudo-encoding was asked for)
+    bool asked = false;
+    for (size_t i = 4; r.script.messages.size() > 1 && i + 4 <= r.script.messages[1].size(); i += 4)
+      asked |= static_cast<int32_t>(get_be32(r.script.messages[1], i)) == vnc::kExtendedMouseButtons;
+    CHECK(asked);
+  }
+  // Its empty rectangle came: the extended PointerEvent while back or forward is held (bit 7 set, the extra byte: bit 0 back, bit 1 forward),
+  // the plain one otherwise; the wheel with back held too.
+  {
+    Rig r;
+    Bytes u = update_header(1);
+    rect(u, 0, 0, 0, 0, vnc::kExtendedMouseButtons);
+    r.script.updates = {u};
+    r.script.extended_buttons = true;
+    bool queued = false;
+    r.script.close_when = [](const Script& s) { return s.count(5) >= 5; };
+    r.host.changed = [&] {
+      RemoteSession* s = r.host.session;
+      if (queued || !s || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      s->pointer(1, 2, button::kBack);
+      s->pointer(1, 2, button::kForward | button::kLeft);
+      s->pointer(1, 2, 0);
+      s->wheel(1, 2, button::kBack, 1, 0);
+    };
+    r.run();
+    CHECK(r.vnc().extended_mouse_buttons() && r.script.error.empty() && (r.vnc().statistics().encodings_seen & (1u << 13)));
+    const std::vector<Bytes> expected = {{5, 0x80, 0, 1, 0, 2, 1}, {5, 0x81, 0, 1, 0, 2, 2}, {5, 0, 0, 1, 0, 2}, {5, 0x88, 0, 1, 0, 2, 1}, {5, 0x80, 0, 1, 0, 2, 1}};
+    CHECK(pointer_messages(r.script) == expected);
+  }
+  // Not asked for (a settings' encoding list without it): the rectangle is a protocol error.
+  {
+    Rig r;
+    const int32_t list[] = {vnc::kRaw};
+    Bytes u = update_header(1);
+    rect(u, 0, 0, 0, 0, vnc::kExtendedMouseButtons);
+    r.script.updates = {u};
+    r.session = make_vnc_session(g_alloc, r.env, r.host);
+    static_cast<VncSession&>(*r.session).set_encodings(ArrayView<const int32_t>(list, 1));
+    r.host.session = r.session.get();
+    r.session->run(r.settings);
+    CHECK(r.session->error() == SessionError::Protocol);
+  }
+}
+
+// ---- the Extended Clipboard
+
+// A ServerCutText of the extended form: minus the length, the flags, the data.
+static Bytes server_clip(uint32_t flags, const Bytes& payload) {
+  Bytes b = {3, 0, 0, 0};
+  be32(b, 0u - static_cast<uint32_t>(4 + payload.size()));
+  be32(b, flags);
+  add(b, payload);
+  return b;
+}
+static Bytes clip_caps(std::vector<uint32_t> sizes) {
+  Bytes b;
+  for (uint32_t size : sizes) be32(b, size);
+  return b;
+}
+// Provide data: each (size, data) pair inside one zlib stream; `whole`: a complete stream with its Adler-32 (libvncserver's), else TigerVNC's,
+// which ends with a sync flush.
+static Bytes clip_provide(const std::vector<Bytes>& formats, bool whole) {
+  Bytes plain;
+  for (const Bytes& f : formats) {
+    be32(plain, static_cast<uint32_t>(f.size()));
+    add(plain, f);
+  }
+  if (!whole) return Deflater().piece(plain);
+  ByteBuffer z(g_alloc);
+  if (!media::deflate(ConstByteView(plain.data(), plain.size()), &z, 6, g_alloc)) abort();
+  return Bytes(z.view().data(), z.view().data() + z.size());
+}
+static Bytes text0(const std::string& s) {
+  Bytes b(s.begin(), s.end());
+  b.push_back(0);
+  return b;
+}
+// The client's extended ClientCutText messages: (flags, data).
+static std::vector<std::pair<uint32_t, Bytes>> client_clips(const Script& s) {
+  std::vector<std::pair<uint32_t, Bytes>> out;
+  for (const Bytes& m : s.messages)
+    if (m[0] == 6 && (get_be32(m, 4) & 0x80000000u) && m.size() >= 12) out.push_back({get_be32(m, 8), Bytes(m.begin() + 12, m.end())});
+  return out;
+}
+static Bytes inflated(const Bytes& z) {
+  ByteBuffer out(g_alloc);
+  if (!media::inflate(ConstByteView(z.data(), z.size()), &out, 1u << 24)) return {0xEE};
+  return Bytes(out.view().data(), out.view().data() + out.size());
+}
+
+static void test_extended_clipboard() {
+  using namespace vnc;
+  constexpr uint32_t kAll = clip::kCaps | clip::kRequest | clip::kPeek | clip::kNotify | clip::kProvide;
+  // The server's caps answered with ours (text only); its text arrives in both zlib styles, UTF-8 with CR LF and a NUL, other formats skipped.
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kText | clip::kRtf | clip::kHtml, clip_caps({1u << 20, 0, 0}));
+    add(u, server_clip(clip::kProvide | clip::kText, clip_provide({text0("Gr\xC3\xBC\xC3\x9F" "e \xE6\x97\xA5\xE6\x9C\xAC\r\nzwei")}, true)));
+    add(u, update_header(0));
+    Bytes v = server_clip(clip::kProvide | clip::kText | clip::kHtml, clip_provide({text0("\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xBE\xD0\xB9"), text0("<b>x</b>")}, false));
+    add(v, update_header(0));
+    std::vector<std::string> got;
+    r.host.changed = [&] {
+      String text(g_alloc);
+      if (r.host.session && r.host.session->take_clipboard(&text)) got.emplace_back(text.view().data(), text.view().size());
+    };
+    run_updates(r, {u, v});
+    CHECK(r.vnc().extended_clipboard() && r.script.error.empty());
+    CHECK((got == std::vector<std::string>{"Gr\xC3\xBC\xC3\x9F" "e \xE6\x97\xA5\xE6\x9C\xAC\nzwei", "\xD0\xB2\xD1\x82\xD0\xBE\xD1\x80\xD0\xBE\xD0\xB9"}));
+    const auto sent = client_clips(r.script);
+    CHECK(sent.size() == 1 && sent[0].first == (kAll | clip::kText) && sent[0].second == clip_caps({16u << 20}));
+  }
+  // Notify: the client asks for the text, the server's Provide brings it.
+  {
+    Rig r;
+    Bytes u = server_clip(clip::kCaps | clip::kRequest | clip::kNotify | clip::kProvide | clip::kText, clip_caps({0}));
+    add(u, server_clip(clip::kNotify | clip::kText | clip::kRtf, {}));
+    add(u, update_header(0));
+    r.script.reply = [](const Bytes& m) {
+      if (m[0] == 6 && m.size() == 12 && get_be32(m, 8) == (clip::kRequest | clip::kText))
+        return server_clip(clip::kProvide | clip::kText, clip_provide({text0("\xE2\x82\xAC 5")}, true));
+      return Bytes();
+    };
+    std::string got;
+    r.script.close_when = [&](const Script& s) { return s.count(6) >= 2 && !got.empty(); };
+    r.host.changed = [&] {
+      String text(g_alloc);
+      if (r.host.session && r.host.session->take_clipboard(&text)) got.assign(text.view().data(), text.view().size());
+    };
+    r.script.updates = {u, update_header(0), update_header(0)};
+    r.run();
+    CHECK(got == "\xE2\x82\xAC 5");
+    const auto sent = client_clips(r.script);
+    CHECK(sent.size() == 2 && sent[1].first == (clip::kRequest | clip::kText) && sent[1].second.empty());
+  }
+  // This end's clipboard: as a Provide when the server takes text of that size unasked (CR LF, NUL, zlib)...
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kText, clip_caps({1u << 20}));
+    add(u, update_header(0));
+    r.script.updates = {u};
+    bool queued = false;
+    r.script.close_when = [](const Script& s) { return s.count(6) >= 2; };
+    r.host.changed = [&] {
+      if (queued || !r.host.session || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      r.host.session->set_clipboard("na\xC3\xAFve \xE2\x82\xAC\nx");
+    };
+    r.run();
+    const auto sent = client_clips(r.script);
+    CHECK(sent.size() == 2);
+    if (sent.size() == 2) {
+      CHECK(sent[1].first == (clip::kProvide | clip::kText));
+      Bytes expected;
+      be32(expected, 14);
+      add(expected, text0("na\xC3\xAFve \xE2\x82\xAC\r\nx"));
+      CHECK(inflated(sent[1].second) == expected);
+    }
+    CHECK(r.script.count(6) == 2);   // (no Latin-1 message besides)
+  }
+  // ...else a Notify, and the Provide when the server asks; a Peek is answered with a Notify of the text, a Request for RTF only with a
+  // Provide of no format.
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kText, clip_caps({0}));
+    add(u, update_header(0));
+    r.script.updates = {u, update_header(0)};
+    bool queued = false;
+    r.script.reply = [](const Bytes& m) {
+      if (m[0] == 6 && m.size() == 12 && get_be32(m, 8) == (clip::kNotify | clip::kText)) {
+        Bytes b = server_clip(clip::kRequest | clip::kText, {});
+        add(b, server_clip(clip::kPeek, {}));
+        add(b, server_clip(clip::kRequest | clip::kRtf, {}));
+        return b;
+      }
+      return Bytes();
+    };
+    r.script.close_when = [](const Script& s) { return s.count(6) >= 5; };
+    r.host.changed = [&] {
+      if (queued || !r.host.session || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      r.host.session->set_clipboard("one\ntwo");
+    };
+    r.run();
+    const auto sent = client_clips(r.script);
+    CHECK(sent.size() == 5);
+    if (sent.size() == 5) {
+      CHECK(sent[1].first == (clip::kNotify | clip::kText) && sent[1].second.empty());
+      Bytes expected;
+      be32(expected, 9);
+      add(expected, text0("one\r\ntwo"));
+      CHECK(sent[2].first == (clip::kProvide | clip::kText) && inflated(sent[2].second) == expected);
+      CHECK(sent[3].first == (clip::kNotify | clip::kText) && sent[3].second.empty());
+      CHECK(sent[4].first == clip::kProvide && inflated(sent[4].second).empty());
+    }
+  }
+  // A Peek with nothing on this end's clipboard: a Notify of no format.
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kText, clip_caps({0}));
+    add(u, server_clip(clip::kPeek, {}));
+    add(u, update_header(0));
+    r.script.updates = {u};
+    r.script.close_when = [](const Script& s) { return s.count(6) >= 2; };
+    r.run();
+    const auto sent = client_clips(r.script);
+    CHECK(sent.size() == 2 && sent.size() == 2 && sent[1].first == clip::kNotify);
+  }
+  // Caps without text: the Latin-1 message, as without the extension.
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kRtf, clip_caps({1000}));
+    add(u, update_header(0));
+    r.script.updates = {u};
+    bool queued = false;
+    r.script.close_when = [](const Script& s) { return s.count(6) >= 2; };
+    r.host.changed = [&] {
+      if (queued || !r.host.session || r.vnc().statistics().updates < 1) return;
+      queued = true;
+      r.host.session->set_clipboard("caf\xC3\xA9");
+    };
+    r.run();
+    CHECK(r.script.messages.size() >= 1 && (r.script.messages.back() == Bytes{6, 0, 0, 0, 0, 0, 0, 4, 'c', 'a', 'f', 0xE9}));
+  }
+  // Positive lengths stay Latin-1 with the extension on.
+  {
+    Rig r;
+    Bytes u = server_clip(kAll | clip::kText, clip_caps({100}));
+    add(u, Bytes{3, 0, 0, 0, 0, 0, 0, 2, 0xE9, '!'});
+    add(u, update_header(0));
+    std::string got;
+    r.host.changed = [&] {
+      String text(g_alloc);
+      if (r.host.session && r.host.session->take_clipboard(&text)) got.assign(text.view().data(), text.view().size());
+    };
+    run_updates(r, {u});
+    CHECK(got == "\xC3\xA9!");
+  }
+  // Refused: the extended form not asked for (the clipboard is not shared), an action before the caps, caps cut short, damaged data.
+  auto refused = [](const char* what, bool clipboard, const Bytes& message) {
+    Rig r;
+    r.settings.clipboard = clipboard;
+    Bytes u = message;
+    add(u, update_header(0));
+    run_updates(r, {u});
+    const bool ok = r.session->error() == SessionError::Protocol;
+    if (!ok) printf("  not refused: %s (error %d)\n", what, int(r.session->error()));
+    CHECK(ok);
+  };
+  refused("not asked for", false, server_clip(kAll | clip::kText, clip_caps({100})));
+  refused("before the caps", true, server_clip(clip::kProvide | clip::kText, clip_provide({text0("x")}, true)));
+  refused("short caps", true, server_clip(kAll | clip::kText | clip::kHtml, clip_caps({100})));
+  {
+    Bytes m = server_clip(kAll | clip::kText, clip_caps({100}));
+    add(m, server_clip(clip::kProvide | clip::kText, clip_provide({Bytes(10, 'a')}, true)));
+    m[16 + 11] |= uint8_t(clip::kRtf);   // (the Provide's flags name RTF too: its data has no pair for it)
+    Rig r;
+    Bytes u = m;
+    add(u, update_header(0));
+    run_updates(r, {u});
+    CHECK(r.session->error() == SessionError::Protocol);
+  }
+  {
+    Bytes too_long = {3, 0, 0, 0};
+    be32(too_long, 0u - (32u << 20));
+    refused("a message too long", true, too_long);
+    Bytes too_short = {3, 0, 0, 0};
+    be32(too_short, 0u - 2u);
+    add(too_short, Bytes{0, 0});
+    refused("a message shorter than its flags", true, too_short);
+  }
+
+  // The decoder on its own: every truncation of a Provide's stream fails (but the Adler-32's, which is not looked at), and so does a size
+  // that runs past the data; bit flips never read or write out of bounds.
+  {
+    const Bytes text = text0("caf\xC3\xA9 \xE2\x82\xAC\r\nline two, and some more of it to make a longer stream");
+    for (bool whole : {true, false}) {
+      const Bytes z = clip_provide({text, text0("{\\rtf1 x}")}, whole);
+      ByteBuffer out(g_alloc);
+      bool has = false;
+      CHECK(decode_clipboard_provide(ConstByteView(z.data(), z.size()), clip::kText | clip::kRtf, 1u << 20, g_alloc, &out, &has) && has &&
+            out.size() == text.size() - 2);
+      CHECK(!decode_clipboard_provide(ConstByteView(z.data(), z.size()), clip::kText | clip::kRtf | clip::kHtml, 1u << 20, g_alloc, &out, &has));
+      CHECK(!decode_clipboard_provide(ConstByteView(z.data(), z.size()), clip::kText | clip::kRtf, 20, g_alloc, &out, &has));
+      for (size_t cut = 0; cut < z.size(); ++cut) {
+        const bool ok = decode_clipboard_provide(ConstByteView(z.data(), cut), clip::kText | clip::kRtf, 1u << 20, g_alloc, &out, &has);
+        // (once every pair is out, what is left is the end of the stream: the last block's end code and the Adler-32, or the sync
+        // flush's empty block, which are not needed)
+        if (ok && cut < z.size() - (whole ? 6 : 5)) {
+          printf("  a Provide cut at %zu of %zu decoded\n", cut, z.size());
+          ++g_failed;
+        }
+      }
+      for (size_t bit = 0; bit < z.size() * 8; ++bit) {
+        Bytes d = z;
+        d[bit / 8] ^= uint8_t(1u << (bit % 8));
+        (void)decode_clipboard_provide(ConstByteView(d.data(), d.size()), clip::kText | clip::kRtf, 1u << 20, g_alloc, &out, &has);
+      }
+    }
+    // Text that is not UTF-8 is taken as Latin-1; caps cut short fail.
+    const Bytes latin = clip_provide({Bytes{'c', 'a', 'f', 0xE9, 0}}, true);
+    ByteBuffer out(g_alloc);
+    bool has = false;
+    CHECK(decode_clipboard_provide(ConstByteView(latin.data(), latin.size()), clip::kText, 1u << 20, g_alloc, &out, &has) && out.size() == 5);
+    ClipboardCaps caps;
+    const Bytes two = clip_caps({7, 9});
+    CHECK(parse_clipboard_caps(ConstByteView(two.data(), two.size()), clip::kText | clip::kDib, &caps) && caps.max_size(0) == 7 && caps.max_size(3) == 9);
+    for (size_t cut = 0; cut < two.size(); ++cut) CHECK(!parse_clipboard_caps(ConstByteView(two.data(), cut), clip::kText | clip::kDib, &caps));
+    // What this end makes decodes again.
+    ByteBuffer message(g_alloc);
+    CHECK(encode_clipboard_provide(ConstByteView(reinterpret_cast<const uint8_t*>("a\nb"), 3), true, g_alloc, &message));
+    CHECK(message.size() > 12 && message.view()[0] == 6 && get_be32(Bytes(message.view().data(), message.view().data() + 12), 4) == 0u - uint32_t(message.size() - 8));
+    CHECK(decode_clipboard_provide(message.view().subview(12), clip::kText, 1u << 20, g_alloc, &out, &has) && has && out.size() == 3 && out.view()[1] == '\n');
+    // Text that has CR LF already: no second CR, and the size says so.
+    CHECK(encode_clipboard_provide(ConstByteView(reinterpret_cast<const uint8_t*>("a\r\nb\nc"), 6), true, g_alloc, &message));
+    Bytes crlf;
+    be32(crlf, 8);
+    add(crlf, text0("a\r\nb\r\nc"));
+    CHECK(inflated(Bytes(message.view().data() + 12, message.view().data() + message.size())) == crlf);
+  }
+  // Damaged Provide messages in a session: every truncation (the server then closes) and bit flips end it cleanly.
+  {
+    Bytes caps = server_clip(kAll | clip::kText, clip_caps({100}));
+    const Bytes provide = server_clip(clip::kProvide | clip::kText, clip_provide({text0("damage me \xE2\x82\xAC")}, false));
+    for (size_t cut = 0; cut < provide.size(); ++cut) {
+      Rig r;
+      Bytes u = caps;
+      u.insert(u.end(), provide.begin(), provide.begin() + cut);
+      r.script.updates = {u};
+      r.script.close_after_updates = true;
+      r.run();
+      CHECK(r.session->state() == SessionState::Disconnected);
+    }
+    for (size_t bit = 64; bit < provide.size() * 8; bit += 3) {
+      Rig r;
+      Bytes p = provide;
+      p[bit / 8] ^= uint8_t(1u << (bit % 8));
+      Bytes u = caps;
+      add(u, p);
+      add(u, update_header(0));
+      r.script.updates = {u};
+      r.script.close_after_updates = true;
+      r.run();
+      CHECK(r.session->state() == SessionState::Disconnected);
+    }
   }
 }
 
@@ -1749,10 +2421,6 @@ static void test_damage() {
     rect(u, 0, 0, 2000, 2, vnc::kCursor);
     expect_protocol(u);
   }
-  {
-    Bytes u = {3, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xF0};   // (extended clipboard's negative length, not asked for)
-    expect_protocol(u);
-  }
   printf("  damage: %d runs, %d of the flipped ones still decoded\n", runs, clean);
 }
 
@@ -1769,7 +2437,7 @@ static void test_cancel() {
 
 int main() {
   for (void (*test)() : {test_decoders_unit, test_versions_and_security, test_vencrypt, test_encodings, test_pixel_formats, test_pseudo_encodings_and_messages,
-                         test_input, test_damage, test_cancel}) {
+                         test_input, test_anonymous_tls, test_extended_buttons, test_extended_clipboard, test_damage, test_cancel}) {
     test();
     CHECK(g_alloc.live == 0);   // (everything a test made is gone)
   }
