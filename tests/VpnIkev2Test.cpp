@@ -3364,7 +3364,7 @@ static void test_ikev2_addke_state_not_found() {
 // A tampered KE in IKE_FOLLOWUP_KE: one of the wrong length or of another method from the server ends the series (the rekey is made
 // again and works); an ML-KEM encapsulation key that fails FIPS 203 7.2 in the server's own is answered with INVALID_SYNTAX.
 static void test_ikev2_addke_followup_tampered() {
-  for (int tamper : {1, 2}) {
+  for (int tamper : {1, 2, 3, 4}) {   // (wrong length, another method, no KE, two KEs)
     Ikev2ServerConfig cfg = addke_server({});
     cfg.esp_addke = {36};
     V2 v(cfg);
@@ -3387,6 +3387,56 @@ static void test_ikev2_addke_followup_tampered() {
   v.bed->run_until([&] { return v.server->followup_refusals >= 1; }, 10000);
   CHECK(v.server->followup_refusals == 1 && v.server->last_followup_error == 7 && v.server->child_rekeys == 0);
   CHECK(v.logged("additional key exchange 1 (ML-KEM-768) is invalid") && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+  // The server's own IKE_FOLLOWUP_KE without a KE, or with two: INVALID_SYNTAX too, and the next one works.
+  v.server->config().server_bad_ke = false;
+  for (int shape : {1, 2}) {
+    v.server->config().server_followup_shape = shape;
+    const int before = v.server->followup_refusals;
+    v.server->start_child_rekey();
+    v.bed->run_until([&] { return v.server->followup_refusals > before; }, 10000);
+    CHECK(v.server->followup_refusals == before + 1 && v.server->last_followup_error == 7 && v.server->child_rekeys == 0);
+  }
+  v.server->config().server_followup_shape = 0;
+  v.server->start_child_rekey();
+  v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 10000);
+  CHECK(v.server->child_rekeys == 1 && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+}
+
+// Two additional key exchanges on ESP (ML-KEM-768, then ML-KEM-512), started by either end; a lost IKE_FOLLOWUP_KE request is
+// retransmitted, a duplicate of the server's is answered again from the cache, and an answer that names no next exchange
+// (ADDITIONAL_KEY_EXCHANGE left out) ends the series.
+static void test_ikev2_addke_followup_more() {
+  Ikev2ServerConfig cfg = addke_server({});
+  cfg.esp_addke = {36, 35};
+  cfg.server_rekey_group = 19;
+  V2 v(cfg);
+  v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768-ke2_mlkem512");
+  v.set(ipsec::keys::kEspRekeyTime, "4");
+  CHECK_UP(v);
+  v.server->config().followup_drop = 1;
+  v.bed->run_until([&] { return v.server->child_rekeys >= 1 && v.logged("ESP SA rekeyed"); }, 20000);
+  CHECK(v.server->child_rekeys >= 1 && v.server->followups_dropped == 1 && v.server->followups >= 2 &&
+        v.server->rekey_addke == std::vector<uint16_t>({36, 35}));
+  CHECK(v.logged("additional key exchange 2 (ML-KEM-512) of the ESP rekey done") && v.logged("PFS ECP-256 + ML-KEM-768 + ML-KEM-512"));
+  CHECK(v.bed->echo(20000));
+  {
+    Ikev2ServerConfig twice = cfg;
+    twice.server_followup_twice = true;
+    V2 w(twice);
+    w.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768-ke2_mlkem512");
+    CHECK_UP(w);
+    w.server->start_child_rekey();
+    w.bed->run_until([&] { return w.server->child_rekeys >= 1 && w.server->followup_answers_again >= 2; }, 10000);
+    CHECK(w.server->child_rekeys == 1 && w.server->followups_answered == 2 && w.server->followup_answers_again == 2);
+    CHECK(w.server->client_rekey_addke == std::vector<uint16_t>({36, 35}) && w.logged(" + ML-KEM-768 + ML-KEM-512") && w.bed->echo(20000));
+  }
+  v.server->config().followup_omit_link = true;
+  v.bed->run_until([&] { return v.logged("named no IKE_FOLLOWUP_KE"); }, 20000);
+  CHECK(v.logged("named no IKE_FOLLOWUP_KE (ADDITIONAL_KEY_EXCHANGE)); trying again"));
+  v.server->config().followup_omit_link = false;
+  const int now = v.server->child_rekeys;
+  v.bed->run_until([&] { return v.server->child_rekeys > now; }, 20000);
+  CHECK(v.server->child_rekeys > now && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
 }
 
 // KeyExchange as the responder (ML-KEM encapsulation, a group's answer) against the initiator's side, and its checks under truncation
@@ -3504,6 +3554,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_addke_rekey_none", test_ikev2_addke_rekey_none},
       {"test_ikev2_addke_state_not_found", test_ikev2_addke_state_not_found},
       {"test_ikev2_addke_followup_tampered", test_ikev2_addke_followup_tampered},
+      {"test_ikev2_addke_followup_more", test_ikev2_addke_followup_more},
       {"test_ikev2_addke_responder_parsers", test_ikev2_addke_responder_parsers},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},

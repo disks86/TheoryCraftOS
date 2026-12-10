@@ -231,6 +231,11 @@ struct Ikev2ServerConfig {
   bool server_bad_link = false;        // this end's IKE_FOLLOWUP_KE names a link the client did not give
   bool server_bad_ke = false;          // ... carries an ML-KEM encapsulation key that fails FIPS 203 7.2
   bool server_followup_hold = false;   // ... waits for release_followup()
+  bool server_followup_twice = false;  // ... goes out twice (a retransmission: the client answers the copy from its cache)
+  int server_followup_shape = 0;       // ... 1: carries no KE; 2: two KE payloads
+  int followup_drop = 0;               // drops this many of the client's IKE_FOLLOWUP_KE requests unanswered (lost on the way)
+  bool followup_omit_link = false;     // answers a rekey with additional key exchanges without ADDITIONAL_KEY_EXCHANGE
+  // tamper_followup also: 3 an answer with no KE; 4 one with two KE payloads
 };
 
 class Ikev2Server {
@@ -289,6 +294,7 @@ class Ikev2Server {
   uint32_t auth_mid = 0;                  // the message ID of the first IKE_AUTH request
   // IKE_FOLLOWUP_KE: the client's answered with a KE, the series of a rekey this end chose (its non-NONE methods, in order), STATE_NOT_FOUND
   // sent; this end's answered by the client with a KE, refused by it (and the last error), its IKE SA rekeys done.
+  int followups_dropped = 0, followup_answers_again = 0;
   int followups = 0, state_not_found_sent = 0, followups_answered = 0, followup_refusals = 0, server_ike_rekeys = 0;
   std::vector<uint16_t> rekey_addke, client_rekey_addke;   // (what this end chose; what the client chose for this end's rekey)
   uint16_t last_followup_error = 0;
@@ -2412,7 +2418,7 @@ class Ikev2Server {
       fu_->transform = transform;
       fu_->link = Bytes(8);
       random_.fill(ByteView(fu_->link.data(), 8));
-      c.add(41, link_notify(fu_->link));
+      if (!cfg_.followup_omit_link) c.add(41, link_notify(fu_->link));
       respond(*sa_, 36, mid, c);
       return;
     }
@@ -2436,6 +2442,13 @@ class Ikev2Server {
   // The client's IKE_FOLLOWUP_KE (RFC 9370 2.2.4).
   void followup(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
     const uint32_t mid = r32(m.data() + 20);
+    if (cfg_.followup_drop > 0) {
+      // (as if it never came: the same message ID is still the one expected)
+      --cfg_.followup_drop;
+      ++followups_dropped;
+      sa_->expect = mid;
+      return;
+    }
     auto refuse = [&](uint16_t type) {
       Chain c;
       Bytes n{0, 0};
@@ -2468,7 +2481,8 @@ class Ikev2Server {
     append(kep, answer);
     if (cfg_.tamper_followup == 1) kep.pop_back();
     Chain c;
-    c.add(34, kep);
+    if (cfg_.tamper_followup != 3) c.add(34, kep);
+    if (cfg_.tamper_followup == 4) c.add(34, kep);
     const bool more = fu_->at < fu_->methods.size();
     if (more) {
       random_.fill(ByteView(fu_->link.data(), fu_->link.size()));
@@ -2513,11 +2527,13 @@ class Ikev2Server {
     if (cfg_.server_bad_ke && value.size() > 2) value[0] = value[1] = 0xFF;   // (a coefficient of 0xFFF, not below q)
     append(kep, value);
     Chain c;
-    c.add(34, kep);
+    if (cfg_.server_followup_shape != 1) c.add(34, kep);
+    if (cfg_.server_followup_shape == 2) c.add(34, Bytes(kep.begin(), kep.begin() + 4));   // (a second, empty one: the message stays one datagram)
     Bytes link = rekey_->link;
     if (cfg_.server_bad_link) link[0] ^= 0x55;
     c.add(41, link_notify(link));
     send_request(44, c);
+    if (cfg_.server_followup_twice) send_datagrams({seal(*sa_, 44, 0, pending_.mid, c.first(), c.bytes())}, on_natt_);
   }
   void finish_server_rekey() {
     std::unique_ptr<Rekey> r = std::move(rekey_);
@@ -2635,7 +2651,10 @@ class Ikev2Server {
   }
   // Answers to this end's own requests.
   void response(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
-    if (!pending_.active || r32(m.data() + 20) != pending_.mid) return;
+    if (!pending_.active || r32(m.data() + 20) != pending_.mid) {
+      followup_answers_again += m[18] == 44;   // (an answer to a retransmitted request)
+      return;
+    }
     pending_.active = false;
     if (pending_.exchange == 37 && !cookie2_.empty()) {
       for (const auto& i : p)

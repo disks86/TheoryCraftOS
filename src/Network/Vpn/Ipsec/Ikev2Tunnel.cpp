@@ -62,7 +62,9 @@
 //                 ADDITIONAL_KEY_EXCHANGE, and SKEYSEED / KEYMAT take SK(0) | Ni | Nr | SK(1) | ... | SK(n). As the initiator a failed
 //                 series (STATE_NOT_FOUND, a bad KE) is made again with a new CREATE_CHILD_SA, three in a row delete the IKE SA; as the
 //                 responder an unknown link or a series kept over 20 seconds is answered with STATE_NOT_FOUND, a bad KE with
-//                 INVALID_SYNTAX.
+//                 INVALID_SYNTAX. Simultaneous rekeys (RFC 9370 2.2.4's nonce rule) do not arise: a server CREATE_CHILD_SA that
+//                 collides with one of this end's, or with its IKE_FOLLOWUP_KE exchanges, is answered with TEMPORARY_FAILURE, and
+//                 this end starts no rekey while a series of the server's is waiting.
 //   not done      ML-KEM as the main key exchange.
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
