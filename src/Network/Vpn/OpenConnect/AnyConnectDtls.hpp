@@ -27,6 +27,10 @@
 //   Psk     - ocserv's PSK-NEGOTIATE: a full DTLS 1.2 handshake with plain PSK key exchange (RFC 4279), identity "psk", the key being
 //             32 bytes exported from the HTTPS session (RFC 5705, "EXPORTER-openconnect-psk"); the ClientHello's session id carries
 //             X-DTLS-App-ID so that the server finds the session. Extended master secret (RFC 7627) when the server agrees.
+//   Certificate - a full DTLS 1.2 handshake with ECDHE (X25519, P-256, P-384) signed by the server's RSA or ECDSA certificate, which is checked
+//             as TLS checks it (network::tls::check_server_certificate with the given TlsConfig: the chain, the name, the dates) or must be
+//             the very certificate given in `pinned_leaf` (the HTTPS session's, when the user trusted it by its fingerprint). A client
+//             certificate (TlsConfig::client_identity) answers a CertificateRequest. Fortinet's DTLS tunnel uses it.
 //
 // Records: AES-CBC with HMAC-SHA1/SHA-256 (explicit IV) or AES-GCM (RFC 5288); a 64-record replay window (RFC 6347 4.1.2.6); records
 // that fail authentication are dropped. Handshake flights are retransmitted with a doubling timer, and a retransmitted server flight is
@@ -35,8 +39,13 @@
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Random.hpp"
+#include "Network/Tls/TlsKeys.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/StringView.hpp"
+
+namespace network {
+struct TlsConfig;
+}
 
 namespace network::vpn::anyconnect {
 
@@ -60,6 +69,8 @@ struct DtlsSuiteInfo {
   crypto::HashKind prf;          // DTLS 1.2: the PRF and Finished hash
   bool psk;                      // a PSK suite (PSK-NEGOTIATE)
   bool dtls09;                   // usable with DTLS 0.9
+  bool ecdhe = false;            // an ECDHE suite (offered in Certificate mode)
+  tls::SuiteAuth auth = tls::SuiteAuth::Any;   // the server certificate an ECDHE suite needs
 };
 // The suite of that name (as in X-DTLS-CipherSuite / X-DTLS12-CipherSuite), or null.
 const DtlsSuiteInfo* find_dtls_suite(StringView name);
@@ -67,7 +78,7 @@ const DtlsSuiteInfo* find_dtls_suite(uint16_t id);
 
 class DtlsClient {
  public:
-  enum class Mode : uint8_t { Resume, Psk };
+  enum class Mode : uint8_t { Resume, Psk, Certificate };
   enum class State : uint8_t { Idle, Handshaking, Established, Failed, Closed };
   static constexpr uint16_t kDtls09 = 0x0100, kDtls12 = 0xFEFD;
 
@@ -79,6 +90,12 @@ class DtlsClient {
     uint8_t session_id[32] = {};         // Resume: X-DTLS-Session-ID; Psk: X-DTLS-App-ID
     uint32_t session_id_length = 0;
     uint8_t psk[32] = {};                // Psk
+    // Certificate: how the server's certificate is checked (server_name, trust, clock, verify_certificates, client_identity, min_rsa_bits;
+    // must outlive the client), the server's IPv4 address for a certificate without a name, and, if not empty, the only certificate
+    // (DER) accepted (then `tls` is used for the client certificate only).
+    const TlsConfig* tls = nullptr;
+    uint32_t peer_ipv4 = 0;
+    ConstByteView pinned_leaf;
   };
 
   DtlsClient(crypto::IRandom& random, IDtlsTransport& transport, allocators::IAllocator& allocator);
@@ -106,6 +123,12 @@ class DtlsClient {
   bool extended_master_secret() const { return ems_; }
   uint64_t records_dropped() const { return dropped_; }
   uint64_t replays_dropped() const { return replays_; }
+  // Certificate mode: the handshake failed because the server's certificate (or its signature) was refused.
+  bool certificate_refused() const { return certificate_refused_; }
+  // Certificate mode: the server's certificate (DER) once it was accepted; empty before.
+  ConstByteView server_certificate() const { return leaf_.view(); }
+  // Certificate mode: the server asked for a certificate and was sent ours (with a CertificateVerify).
+  bool client_certificate_sent() const { return client_certificate_sent_; }
 
  private:
   struct Direction {
@@ -139,6 +162,13 @@ class DtlsClient {
   void replay_accept(uint64_t sequence);
   void resend(uint64_t now_ms);
   void wipe();
+  // Certificate mode
+  bool handle_certificate_message(uint8_t type, uint16_t sequence, ConstByteView body);
+  bool on_certificate(ConstByteView body);
+  bool on_server_key_exchange(ConstByteView body);
+  bool on_certificate_request(ConstByteView body);
+  bool send_key_exchange_flight();
+  void flush_scratch_for(uint64_t record_bytes);
 
   crypto::IRandom& random_;
   IDtlsTransport& transport_;
@@ -166,6 +196,13 @@ class DtlsClient {
   bool reassembling_ = false;
   uint64_t retransmit_at_ = 0, timeout_ms_ = 1000, now_ms_ = 0;
   uint64_t dropped_ = 0, replays_ = 0;
+  // Certificate mode
+  ByteBuffer leaf_, request_schemes_;
+  uint16_t ske_group_ = 0;
+  uint8_t ske_point_[97] = {};
+  uint32_t ske_point_length_ = 0;
+  bool got_certificate_ = false, got_key_exchange_ = false, certificate_requested_ = false;
+  bool certificate_refused_ = false, client_certificate_sent_ = false, sni_offered_ = false;
 };
 
 }  // namespace network::vpn::anyconnect

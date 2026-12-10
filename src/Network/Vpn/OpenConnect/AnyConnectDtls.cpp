@@ -17,7 +17,12 @@
  */
 
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
+#include "Crypto/Aead.hpp"
+#include "Crypto/Ecc.hpp"
+#include "Network/Tls/TlsCertificate.hpp"
+#include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsKeys.hpp"
+#include "Network/Tls/TlsSocket.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace network::vpn::anyconnect {
@@ -27,12 +32,17 @@ using crypto::HashKind;
 namespace {
 
 constexpr uint8_t kChangeCipherSpec = 20, kAlert = 21, kHandshake = 22, kApplicationData = 23;
-constexpr uint8_t kHelloRequest = 0, kClientHello = 1, kServerHello = 2, kHelloVerifyRequest = 3, kServerKeyExchange = 12,
-                  kServerHelloDone = 14, kClientKeyExchange = 16, kFinished = 20;
+constexpr uint8_t kHelloRequest = 0, kClientHello = 1, kServerHello = 2, kHelloVerifyRequest = 3, kCertificate = 11, kServerKeyExchange = 12,
+                  kCertificateRequest = 13, kServerHelloDone = 14, kCertificateVerify = 15, kClientKeyExchange = 16, kFinished = 20;
 constexpr uint8_t kAlertCloseNotify = 0, kAlertUnexpectedMessage = 10, kAlertDecryptError = 51, kAlertHandshakeFailure = 40,
                   kAlertIllegalParameter = 47, kAlertDecodeError = 50, kAlertProtocolVersion = 70, kAlertInternalError = 80;
 constexpr uint32_t kRecordHeader = 13, kHandshakeHeader = 12, kMaxPlaintext = 16384, kMaxHandshakeMessage = 16384;
-constexpr uint16_t kExtEms = 0x0017, kExtRenegotiation = 0xFF01;
+constexpr uint16_t kExtEms = 0x0017, kExtRenegotiation = 0xFF01, kExtServerName = 0, kExtGroups = 10, kExtPointFormats = 11, kExtSigAlgs = 13;
+constexpr uint16_t kGroupX25519 = 0x001D, kGroupP256 = 0x0017, kGroupP384 = 0x0018;
+constexpr uint8_t kAlertBadCertificate = 42, kAlertUnsupportedExtension = 110;
+// The datagrams of a flight stay below this (handshake messages are fragmented to fit, RFC 6347 4.2.3): more than the IPv6 minimum MTU
+// leaves room for, less than any Ethernet path.
+constexpr uint32_t kMaxFlightDatagram = 1200, kMaxFragment = 1000;
 constexpr uint64_t kMaxTimeoutMs = 60000;
 
 constexpr DtlsSuiteInfo kSuites[] = {
@@ -43,8 +53,19 @@ constexpr DtlsSuiteInfo kSuites[] = {
     {0x009C, "AES128-GCM-SHA256", true, 16, HashKind::Sha256, HashKind::Sha256, false, false},
     {0x009D, "AES256-GCM-SHA384", true, 32, HashKind::Sha384, HashKind::Sha384, false, false},
     // (in a resumed session the key exchange of a suite plays no part: these protect records as the plain AES-GCM ones)
-    {0xC02F, "ECDHE-RSA-AES128-GCM-SHA256", true, 16, HashKind::Sha256, HashKind::Sha256, false, false},
-    {0xC030, "ECDHE-RSA-AES256-GCM-SHA384", true, 32, HashKind::Sha384, HashKind::Sha384, false, false},
+    {0xC02F, "ECDHE-RSA-AES128-GCM-SHA256", true, 16, HashKind::Sha256, HashKind::Sha256, false, false, true, tls::SuiteAuth::Rsa},
+    {0xC030, "ECDHE-RSA-AES256-GCM-SHA384", true, 32, HashKind::Sha384, HashKind::Sha384, false, false, true, tls::SuiteAuth::Rsa},
+    // (offered only in Certificate mode)
+    {0xC02B, "ECDHE-ECDSA-AES128-GCM-SHA256", true, 16, HashKind::Sha256, HashKind::Sha256, false, false, true, tls::SuiteAuth::Ecdsa},
+    {0xC02C, "ECDHE-ECDSA-AES256-GCM-SHA384", true, 32, HashKind::Sha384, HashKind::Sha384, false, false, true, tls::SuiteAuth::Ecdsa},
+    {0xC027, "ECDHE-RSA-AES128-SHA256", false, 16, HashKind::Sha256, HashKind::Sha256, false, false, true, tls::SuiteAuth::Rsa},
+    {0xC028, "ECDHE-RSA-AES256-SHA384", false, 32, HashKind::Sha384, HashKind::Sha384, false, false, true, tls::SuiteAuth::Rsa},
+    {0xC023, "ECDHE-ECDSA-AES128-SHA256", false, 16, HashKind::Sha256, HashKind::Sha256, false, false, true, tls::SuiteAuth::Ecdsa},
+    {0xC024, "ECDHE-ECDSA-AES256-SHA384", false, 32, HashKind::Sha384, HashKind::Sha384, false, false, true, tls::SuiteAuth::Ecdsa},
+    {0xC013, "ECDHE-RSA-AES128-SHA", false, 16, HashKind::Sha1, HashKind::Sha256, false, false, true, tls::SuiteAuth::Rsa},
+    {0xC014, "ECDHE-RSA-AES256-SHA", false, 32, HashKind::Sha1, HashKind::Sha256, false, false, true, tls::SuiteAuth::Rsa},
+    {0xC009, "ECDHE-ECDSA-AES128-SHA", false, 16, HashKind::Sha1, HashKind::Sha256, false, false, true, tls::SuiteAuth::Ecdsa},
+    {0xC00A, "ECDHE-ECDSA-AES256-SHA", false, 32, HashKind::Sha1, HashKind::Sha256, false, false, true, tls::SuiteAuth::Ecdsa},
     {0x00A8, "PSK-AES128-GCM-SHA256", true, 16, HashKind::Sha256, HashKind::Sha256, true, false},
     {0x00A9, "PSK-AES256-GCM-SHA384", true, 32, HashKind::Sha384, HashKind::Sha384, true, false},
 };
@@ -118,7 +139,7 @@ const DtlsSuiteInfo* find_dtls_suite(uint16_t id) {
 
 DtlsClient::DtlsClient(crypto::IRandom& random, IDtlsTransport& transport, allocators::IAllocator& allocator)
     : random_(random), transport_(transport), allocator_(allocator), transcript_(allocator), reassembly_(allocator), have_(allocator),
-      flight_(allocator), scratch_(allocator) {}
+      flight_(allocator), scratch_(allocator), leaf_(allocator), request_schemes_(allocator) {}
 
 DtlsClient::~DtlsClient() { wipe(); }
 
@@ -126,6 +147,7 @@ void DtlsClient::wipe() {
   wipe_bytes(ByteView(master_));
   wipe_bytes(ByteView(config_.master_secret));
   wipe_bytes(ByteView(config_.psk));
+  wipe_bytes(ByteView(ske_point_));
   wipe_bytes(ByteView(write_.mac_key));
   wipe_bytes(ByteView(read_.mac_key));
   const uint8_t zero[32] = {};
@@ -166,7 +188,9 @@ bool DtlsClient::start(const Config& config, uint64_t now_ms) {
       return fail("the server chose a DTLS cipher suite this client does not have for that version", 0);
     for (uint32_t i = 0; i < 48; ++i) master_[i] = config.master_secret[i];
   } else if (config.version != kDtls12) [[unlikely]] {
-    return fail("PSK-NEGOTIATE is DTLS 1.2 only", 0);
+    return fail(config.mode == Mode::Psk ? "PSK-NEGOTIATE is DTLS 1.2 only" : "the certificate handshake is DTLS 1.2 only", 0);
+  } else if (config.mode == Mode::Certificate && !config.tls) [[unlikely]] {
+    return fail("no TLS configuration to check the server's certificate with", 0);
   }
   if (!random_.fill(ByteView(client_random_))) [[unlikely]] return fail("no random numbers", 0);
   write_epoch_ = read_epoch_ = 0;
@@ -177,6 +201,10 @@ bool DtlsClient::start(const Config& config, uint64_t now_ms) {
   cookie_length_ = 0;
   transcript_.clear();
   reassembling_ = false;
+  leaf_.clear();
+  request_schemes_.clear();
+  got_certificate_ = got_key_exchange_ = certificate_requested_ = false;
+  certificate_refused_ = client_certificate_sent_ = false;
   wait_ = Wait::ServerHello;
   timeout_ms_ = 1000;
   retransmit_at_ = now_ms + timeout_ms_;
@@ -332,7 +360,16 @@ bool DtlsClient::send_record(uint8_t type, ConstByteView payload, ByteBuffer* fl
                              static_cast<uint8_t>(payload.size())};
     if (!flight->append(ConstByteView(head)) || !flight->append(payload)) [[unlikely]] return false;
   }
+  flush_scratch_for(payload.size());
   return seal(type, payload, write_sequence_[write_epoch_]++, &scratch_);
+}
+
+// Sends what the datagram being built holds when a record of `record_bytes` would take it past kMaxFlightDatagram (the small flights of
+// the Resume and Psk modes always fit one).
+void DtlsClient::flush_scratch_for(uint64_t record_bytes) {
+  if (scratch_.size() == 0 || scratch_.size() + record_bytes + overhead() <= kMaxFlightDatagram) return;
+  (void)transport_.send_datagram(scratch_.view());
+  scratch_.clear();
 }
 
 void DtlsClient::add_transcript(uint8_t type, uint16_t sequence, ConstByteView body) {
@@ -354,21 +391,28 @@ void DtlsClient::add_transcript(uint8_t type, uint16_t sequence, ConstByteView b
 
 bool DtlsClient::add_handshake(uint8_t type, ConstByteView body, ByteBuffer* flight) {
   if (body.size() > kMaxHandshakeMessage) [[unlikely]] return false;
-  ByteBuffer message(allocator_);
-  uint8_t header[kHandshakeHeader];
-  header[0] = type;
-  put24(header + 1, static_cast<uint32_t>(body.size()));
-  put16(header + 4, send_message_seq_);
-  put24(header + 6, 0);
-  put24(header + 9, static_cast<uint32_t>(body.size()));
-  if (!message.append(ConstByteView(header)) || !message.append(body)) [[unlikely]] return false;
   add_transcript(type, send_message_seq_, body);
+  // A record per fragment of at most kMaxFragment bytes (a message that fits is one fragment).
+  uint64_t offset = 0;
+  do {
+    const uint64_t length = body.size() - offset < kMaxFragment ? body.size() - offset : kMaxFragment;
+    ByteBuffer message(allocator_);
+    uint8_t header[kHandshakeHeader];
+    header[0] = type;
+    put24(header + 1, static_cast<uint32_t>(body.size()));
+    put16(header + 4, send_message_seq_);
+    put24(header + 6, static_cast<uint32_t>(offset));
+    put24(header + 9, static_cast<uint32_t>(length));
+    if (!message.append(ConstByteView(header)) || !message.append(body.subview(offset, length))) [[unlikely]] return false;
+    if (!send_record(kHandshake, message.view(), flight)) [[unlikely]] return false;
+    offset += length;
+  } while (offset < body.size());
   ++send_message_seq_;
-  return send_record(kHandshake, message.view(), flight);
+  return true;
 }
 
 bool DtlsClient::send_client_hello() {
-  uint8_t body[512];
+  uint8_t body[1024];
   ByteWriter w{ByteView(body)};
   w.be16(config_.version);
   w.bytes(ConstByteView(client_random_));
@@ -379,6 +423,11 @@ bool DtlsClient::send_client_hello() {
   if (config_.mode == Mode::Resume) {
     w.be16(2);
     w.be16(suite_->id);
+  } else if (config_.mode == Mode::Certificate) {
+    // AEAD first, then the CBC ones for servers that have nothing else
+    static constexpr uint16_t kOffered[] = {0xC02B, 0xC02F, 0xC02C, 0xC030, 0xC023, 0xC027, 0xC024, 0xC028, 0xC009, 0xC013, 0xC00A, 0xC014};
+    w.be16(sizeof kOffered);
+    for (uint16_t id : kOffered) w.be16(id);
   } else {
     w.be16(4);
     w.be16(0x00A9);
@@ -386,8 +435,46 @@ bool DtlsClient::send_client_hello() {
   }
   w.u8(1);
   w.u8(0);   // null compression
-  ems_offered_ = reneg_offered_ = false;
-  if (config_.version == kDtls12) {
+  ems_offered_ = reneg_offered_ = sni_offered_ = false;
+  if (config_.mode == Mode::Certificate) {
+    const uint64_t length_at = w.position();
+    w.be16(0);
+    // server_name (RFC 6066 3), unless the server is reached by its address
+    const char* name = config_.tls->server_name;
+    const StringView host = name ? StringView(name) : StringView();
+    bool literal = true;
+    for (char c : host) literal &= uint32_t(c - '0') < 10 || c == '.' || c == ':';
+    if (!host.empty() && !literal && host.size() < 256) {
+      w.be16(kExtServerName);
+      w.be16(static_cast<uint16_t>(host.size() + 5));
+      w.be16(static_cast<uint16_t>(host.size() + 3));
+      w.u8(0);
+      w.be16(static_cast<uint16_t>(host.size()));
+      w.bytes(host.bytes());
+      sni_offered_ = true;
+    }
+    static constexpr uint16_t kGroups[] = {kGroupX25519, kGroupP256, kGroupP384};
+    w.be16(kExtGroups);
+    w.be16(2 + sizeof kGroups);
+    w.be16(sizeof kGroups);
+    for (uint16_t g : kGroups) w.be16(g);
+    w.be16(kExtPointFormats);
+    w.be16(2);
+    w.u8(1);
+    w.u8(0);   // uncompressed
+    static constexpr uint16_t kSchemes[] = {0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601};
+    w.be16(kExtSigAlgs);
+    w.be16(2 + sizeof kSchemes);
+    w.be16(sizeof kSchemes);
+    for (uint16_t scheme : kSchemes) w.be16(scheme);
+    w.be16(kExtEms);
+    w.be16(0);
+    w.be16(kExtRenegotiation);
+    w.be16(1);
+    w.u8(0);
+    ems_offered_ = reneg_offered_ = true;
+    w.patch_be16(length_at, static_cast<uint16_t>(w.position() - length_at - 2));
+  } else if (config_.version == kDtls12) {
     const bool psk = config_.mode == Mode::Psk;
     w.be16(psk ? 9 : 5);
     if (psk) {
@@ -420,6 +507,7 @@ void DtlsClient::resend(uint64_t now_ms) {
     const ConstByteView payload = r.take(length);
     if (!r.ok()) break;
     write_epoch_ = epoch;
+    flush_scratch_for(payload.size());
     if (!seal(type, payload, write_sequence_[epoch]++, &scratch_)) [[unlikely]] break;
   }
   write_epoch_ = epoch_now;
@@ -548,8 +636,14 @@ bool DtlsClient::on_server_hello(ConstByteView body) {
         ems = true;
       } else if (type == kExtRenegotiation) {
         if (!reneg_offered_ || size != 1 || data.u8() != 0) [[unlikely]] return fail("bad renegotiation_info", kAlertHandshakeFailure);
+      } else if (type == kExtPointFormats && config_.mode == Mode::Certificate) {
+        // (RFC 8422 5.2: the formats the server takes; uncompressed is the one every server has)
+        const uint8_t count = data.u8();
+        if (!data.ok() || count == 0 || count != data.remaining()) [[unlikely]] return fail("malformed ec_point_formats", kAlertDecodeError);
+      } else if (type == kExtServerName && sni_offered_ && size == 0) {
+        // (the server used the name)
       } else [[unlikely]] {
-        return fail("the server sent an extension that was not offered", 110);
+        return fail("the server sent an extension that was not offered", kAlertUnsupportedExtension);
       }
     }
   }
@@ -564,6 +658,12 @@ bool DtlsClient::on_server_hello(ConstByteView body) {
     return true;
   }
   suite_ = find_dtls_suite(suite);
+  if (config_.mode == Mode::Certificate) {
+    if (!suite_ || !suite_->ecdhe) [[unlikely]] return fail("the server chose a DTLS cipher suite that was not offered", kAlertIllegalParameter);
+    ems_ = ems;
+    wait_ = Wait::ServerHelloDone;
+    return true;
+  }
   if (!suite_ || !suite_->psk || (suite != 0x00A8 && suite != 0x00A9)) [[unlikely]]
     return fail("the server chose a DTLS cipher suite that was not offered", kAlertIllegalParameter);
   ems_ = ems;
@@ -588,6 +688,7 @@ bool DtlsClient::handle_message(uint8_t type, uint16_t sequence, ConstByteView b
       add_transcript(type, sequence, body);
       return on_server_hello(body);
     case Wait::ServerHelloDone: {
+      if (config_.mode == Mode::Certificate) return handle_certificate_message(type, sequence, body);
       if (type == kServerKeyExchange) {   // a PSK identity hint, which plain "psk" does not use
         ByteReader r(body);
         const uint16_t length = r.be16();
@@ -643,6 +744,197 @@ bool DtlsClient::handle_message(uint8_t type, uint16_t sequence, ConstByteView b
     case Wait::Done:
       return true;
   }
+  return true;
+}
+
+// ---------------------------------------------------------------- the certificate handshake (Certificate mode)
+
+namespace {
+
+// The hash a TLS 1.2 signature scheme signs with (RFC 8446 4.2.3 numbering, which TLS 1.2 shares).
+HashKind scheme_hash(uint16_t scheme) {
+  switch (scheme) {
+    case 0x0503: case 0x0805: case 0x0501: return HashKind::Sha384;
+    case 0x0603: case 0x0806: case 0x0601: return HashKind::Sha512;
+    default: return HashKind::Sha256;
+  }
+}
+
+}  // namespace
+
+// The server's flight after its ServerHello: Certificate, ServerKeyExchange, CertificateRequest (optional), ServerHelloDone, in that order.
+bool DtlsClient::handle_certificate_message(uint8_t type, uint16_t sequence, ConstByteView body) {
+  switch (type) {
+    case kCertificate:
+      if (got_certificate_) [[unlikely]] return fail("a second Certificate", kAlertUnexpectedMessage);
+      add_transcript(type, sequence, body);
+      return on_certificate(body);
+    case kServerKeyExchange:
+      if (!got_certificate_ || got_key_exchange_) [[unlikely]] return fail("ServerKeyExchange out of order", kAlertUnexpectedMessage);
+      add_transcript(type, sequence, body);
+      return on_server_key_exchange(body);
+    case kCertificateRequest:
+      if (!got_key_exchange_ || certificate_requested_) [[unlikely]] return fail("CertificateRequest out of order", kAlertUnexpectedMessage);
+      add_transcript(type, sequence, body);
+      return on_certificate_request(body);
+    case kServerHelloDone:
+      if (!got_key_exchange_ || !body.empty()) [[unlikely]] return fail("expected ServerHelloDone", kAlertUnexpectedMessage);
+      add_transcript(type, sequence, body);
+      return send_key_exchange_flight();
+    default:
+      return fail("unexpected handshake message", kAlertUnexpectedMessage);
+  }
+}
+
+bool DtlsClient::on_certificate(ConstByteView body) {
+  // With a pinned certificate the chain is not checked (the user trusted that exact certificate): only that it reads, and is the one.
+  TlsConfig check = *config_.tls;
+  const bool pinned = !config_.pinned_leaf.empty();
+  if (pinned) {
+    check.verify_certificates = false;
+    check.skip_hostname_check = true;
+  }
+  tls::CertificateProblem problem;
+  leaf_.clear();
+  if (!tls::check_server_certificate(allocator_, check, config_.peer_ipv4, body, false, suite_->auth, &leaf_, &problem)) [[unlikely]] {
+    certificate_refused_ = true;
+    leaf_.clear();
+    return fail("the server's DTLS certificate was refused", problem.alert ? problem.alert : kAlertBadCertificate);
+  }
+  if (pinned && (leaf_.size() != config_.pinned_leaf.size() ||
+                 !crypto::equal_constant_time(leaf_.view().data(), config_.pinned_leaf.data(), static_cast<uint32_t>(leaf_.size())))) [[unlikely]] {
+    certificate_refused_ = true;
+    leaf_.clear();
+    return fail("the server's DTLS certificate is not the one its HTTPS connection showed", kAlertBadCertificate);
+  }
+  got_certificate_ = true;
+  return true;
+}
+
+bool DtlsClient::on_server_key_exchange(ConstByteView body) {
+  // ECParameters (named_curve), the point, then the signature over client_random | server_random | the parameters (RFC 8422 5.4)
+  ByteReader r(body);
+  const uint8_t curve_type = r.u8();
+  const uint16_t group = r.be16();
+  const uint8_t length = r.u8();
+  const ConstByteView point = r.take(length);
+  const uint64_t params_length = r.position();
+  const uint16_t scheme = r.be16();
+  const uint16_t signature_length = r.be16();
+  const ConstByteView signature = r.take(signature_length);
+  if (!r.ok() || !r.at_end()) [[unlikely]] return fail("malformed ServerKeyExchange", kAlertDecodeError);
+  if (curve_type != 3 || (group != kGroupX25519 && group != kGroupP256 && group != kGroupP384)) [[unlikely]]
+    return fail("the server chose a key exchange group that was not offered", kAlertHandshakeFailure);
+  const uint32_t expected = group == kGroupX25519 ? 32 : crypto::ec_point_size(group == kGroupP256 ? crypto::EcCurve::P256 : crypto::EcCurve::P384);
+  if (length != expected || length > sizeof ske_point_) [[unlikely]] return fail("the server's key exchange point has the wrong size", kAlertIllegalParameter);
+  uint8_t content[64 + 4 + sizeof ske_point_];
+  ByteWriter w{ByteView(content)};
+  w.bytes(ConstByteView(client_random_));
+  w.bytes(ConstByteView(server_random_));
+  w.bytes(body.first(params_length));
+  if (!w.ok() || !tls::verify_leaf_signature(leaf_.view(), scheme, w.written(), signature, false)) [[unlikely]] {
+    certificate_refused_ = true;
+    return fail("the server's DTLS key exchange is not signed by its certificate", kAlertDecryptError);
+  }
+  ske_group_ = group;
+  ByteView(ske_point_).first(length).copy_from(point);
+  ske_point_length_ = length;
+  got_key_exchange_ = true;
+  return true;
+}
+
+bool DtlsClient::on_certificate_request(ConstByteView body) {
+  // certificate_types<1..2^8-1>, supported_signature_algorithms<2..2^16-2>, certificate_authorities<0..2^16-1> (RFC 5246 7.4.4)
+  ByteReader r(body);
+  const uint8_t types = r.u8();
+  r.skip(types);
+  const uint16_t schemes_length = r.be16();
+  const ConstByteView schemes = r.take(schemes_length);
+  const uint16_t authorities = r.be16();
+  r.skip(authorities);
+  if (!r.ok() || !r.at_end() || types == 0 || (schemes_length & 1) != 0) [[unlikely]] return fail("malformed CertificateRequest", kAlertDecodeError);
+  request_schemes_.clear();
+  if (!request_schemes_.append(schemes)) [[unlikely]] return fail("out of memory", kAlertInternalError);
+  certificate_requested_ = true;
+  return true;
+}
+
+// The client's flight: Certificate and CertificateVerify if one was asked for, ClientKeyExchange, ChangeCipherSpec, Finished.
+bool DtlsClient::send_key_exchange_flight() {
+  flight_.clear();
+  scratch_.clear();
+  const tls::ClientIdentity* identity = config_.tls->client_identity;
+  uint16_t scheme = 0;
+  if (certificate_requested_) {
+    if (identity && identity->loaded()) scheme = identity->choose_scheme(request_schemes_.view(), false);
+    // (no certificate, or no scheme in common: an empty list, and the server decides whether that will do)
+    ByteBuffer list(allocator_);
+    bool ok = list.put_zeros(3);
+    for (uint32_t i = 0; scheme && i < identity->chain_length(); ++i) {
+      const ConstByteView der = identity->certificate(i);
+      const uint8_t length[3] = {static_cast<uint8_t>(der.size() >> 16), static_cast<uint8_t>(der.size() >> 8), static_cast<uint8_t>(der.size())};
+      ok = ok && list.append(ConstByteView(length)) && list.append(der);
+    }
+    if (!ok || list.size() - 3 > 0xFFFFFF) [[unlikely]] return fail("out of memory", kAlertInternalError);
+    put24(list.writable_view().data(), static_cast<uint32_t>(list.size() - 3));
+    if (!add_handshake(kCertificate, list.view(), &flight_)) [[unlikely]] return fail("out of memory", kAlertInternalError);
+  }
+  // ECDHE: our key, the shared secret
+  uint8_t secret[48] = {}, point[sizeof ske_point_] = {}, shared[48] = {};
+  uint32_t point_length = 32, shared_length = 32;
+  bool agreed = false;
+  if (ske_group_ == kGroupX25519) {
+    if (!random_.fill(ByteView(secret, 32))) [[unlikely]] return fail("no random numbers", kAlertInternalError);
+    crypto::x25519_public_key(secret, point);
+    agreed = crypto::x25519_shared_secret(secret, ske_point_, shared);
+  } else {
+    const crypto::EcCurve curve = ske_group_ == kGroupP256 ? crypto::EcCurve::P256 : crypto::EcCurve::P384;
+    point_length = crypto::ec_point_size(curve);
+    shared_length = crypto::ec_field_size(curve);
+    if (!crypto::ec_generate_private(curve, random_, secret) || !crypto::ec_public_key(curve, secret, point)) [[unlikely]]
+      return fail("no random numbers", kAlertInternalError);
+    agreed = crypto::ec_ecdh(curve, secret, ConstByteView(ske_point_, ske_point_length_), shared);
+  }
+  wipe_bytes(ByteView(secret));
+  if (!agreed) [[unlikely]] return fail("the server's key exchange point is not valid", kAlertIllegalParameter);
+  uint8_t exchange[1 + sizeof ske_point_];
+  exchange[0] = static_cast<uint8_t>(point_length);
+  ByteView(exchange).subview(1, point_length).copy_from(ConstByteView(point, point_length));
+  if (!add_handshake(kClientKeyExchange, ConstByteView(exchange, 1 + point_length), &flight_)) [[unlikely]] return fail("out of memory", kAlertInternalError);
+  // The master secret (the extended one's session hash ends with the ClientKeyExchange, RFC 7627 3)
+  if (ems_) {
+    uint8_t session_hash[crypto::kMaxHashSize];
+    uint32_t length = 0;
+    transcript_digest(session_hash, &length);
+    prf(ConstByteView(shared, shared_length), "extended master secret", ConstByteView(session_hash, length), ConstByteView(), ByteView(master_));
+  } else {
+    prf(ConstByteView(shared, shared_length), "master secret", ConstByteView(client_random_), ConstByteView(server_random_), ByteView(master_));
+  }
+  wipe_bytes(ByteView(shared));
+  if (scheme) {
+    // CertificateVerify: a signature over the handshake messages so far (RFC 5246 7.4.8)
+    const HashKind hash = scheme_hash(scheme);
+    uint8_t digest[crypto::kMaxHashSize];
+    crypto::hash(hash, transcript_.view(), digest);
+    ByteBuffer signature(allocator_);
+    if (!identity->sign_digest(scheme, ConstByteView(digest, crypto::hash_size(hash)), random_, &signature) || signature.size() > 0xFFFF) [[unlikely]]
+      return fail("the client certificate's key could not sign", kAlertInternalError);
+    ByteBuffer verify(allocator_);
+    const uint8_t head[4] = {static_cast<uint8_t>(scheme >> 8), static_cast<uint8_t>(scheme), static_cast<uint8_t>(signature.size() >> 8),
+                             static_cast<uint8_t>(signature.size())};
+    if (!verify.append(ConstByteView(head)) || !verify.append(signature.view()) || !add_handshake(kCertificateVerify, verify.view(), &flight_)) [[unlikely]]
+      return fail("out of memory", kAlertInternalError);
+    client_certificate_sent_ = true;
+  }
+  if (!derive_keys()) [[unlikely]] return fail("bad keys", kAlertInternalError);
+  const uint8_t ccs = 1;
+  if (!send_record(kChangeCipherSpec, ConstByteView(&ccs, 1), &flight_)) [[unlikely]] return fail("out of memory", kAlertInternalError);
+  write_epoch_ = 1;
+  uint8_t verify_data[12];
+  finished_data("client finished", verify_data);
+  if (!add_handshake(kFinished, ConstByteView(verify_data), &flight_)) [[unlikely]] return fail("out of memory", kAlertInternalError);
+  (void)transport_.send_datagram(scratch_.view());
+  wait_ = Wait::ChangeCipherSpec;
   return true;
 }
 
