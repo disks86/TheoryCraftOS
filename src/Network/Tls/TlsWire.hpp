@@ -93,7 +93,7 @@ struct Writer {
 
 constexpr uint8_t kHsClientHello = 1, kHsServerHello = 2, kHsNewSessionTicket = 4, kHsEncryptedExtensions = 8, kHsCertificate = 11, kHsServerKeyExchange = 12,
                   kHsCertificateRequest = 13, kHsServerHelloDone = 14, kHsCertificateVerify = 15, kHsClientKeyExchange = 16, kHsFinished = 20, kHsKeyUpdate = 24, kHsMessageHash = 254;
-constexpr uint16_t kExtServerName = 0, kExtGroups = 10, kExtPointFormats = 11, kExtSigAlgs = 13, kExtAlpn = 16, kExtEncryptThenMac = 22, kExtEms = 23, kExtPreSharedKey = 41, kExtVersions = 43, kExtCookie = 44, kExtPskModes = 45, kExtKeyShare = 51, kExtRenegotiation = 0xff01;
+constexpr uint16_t kExtServerName = 0, kExtGroups = 10, kExtPointFormats = 11, kExtSigAlgs = 13, kExtAlpn = 16, kExtEncryptThenMac = 22, kExtEms = 23, kExtSessionTicket = 35, kExtPreSharedKey = 41, kExtVersions = 43, kExtCookie = 44, kExtPskModes = 45, kExtKeyShare = 51, kExtRenegotiation = 0xff01;
 constexpr uint16_t kGroupX25519 = 0x001d, kGroupP256 = 0x0017, kGroupP384 = 0x0018;
 constexpr uint8_t kAlertCloseNotify = 0, kAlertUnexpected = 10, kAlertBadMac = 20, kAlertOverflow = 22, kAlertHandshakeFailure = 40, kAlertBadCertificate = 42, kAlertUnsupportedCertificate = 43,
                   kAlertCertificateExpired = 45, kAlertCertificateUnknown = 46, kAlertIllegalParameter = 47, kAlertUnknownCa = 48, kAlertDecode = 50, kAlertDecrypt = 51, kAlertProtocolVersion = 70,
