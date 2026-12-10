@@ -26,19 +26,22 @@
 // http-proxy and socks-proxy auth files, http-proxy-user-pass, crl-verify) are read through `files`: relative to the folder of
 // `file_path` (the configuration's absolute path), or as the absolute path says. Their contents are kept as inline blocks (<ca>...</ca>)
 // would be. A file that is not there, or a configuration with no `files` or no folder that names one, cannot be imported: *why names it.
+// crl-verify DIR dir lists the folder (IVpnImportFiles::list) and keeps the names that are serial numbers in decimal (openvpn_crl_revoked).
 //
 // <connection> blocks are the servers to try in order, each with the options it gives (OpenVPN's connection options, starting from the
 // ones the configuration set before the block: proto, port, proxies, tls-auth / tls-crypt, server-poll-timeout, connect-retry,
-// explicit-exit-notify, tun-mtu, fragment, mssfix); the first becomes the profile's server, the others openvpn_remotes lines
-// with their own options spelled out. Remote lines outside the blocks are then ignored, as OpenVPN does.
+// explicit-exit-notify, tun-mtu, link-mtu, tun-mtu-extra, fragment, mssfix, and the proxy's sign-in: its method and its auth file's user
+// name and password); the first becomes the profile's server, the others openvpn_remotes lines with their own options spelled out (a
+// proxy password of its own goes to `secret` as "proxy_password_<n>"). Remote lines outside the blocks are then ignored, as OpenVPN does.
 //
 // Taken as well: dev tap / dev-type tap and lladdr (layer 2), static key mode (secret [file|inline] [direction], <secret>, ifconfig,
 // ifconfig-ipv6, topology, route-gateway, replay-window, no-replay, cipher none), fragment, mssfix, and the compression options in their
 // order (compress, comp-lzo, comp-noadapt, allow-compression).
 //
 // Options this client has no use for are left out with a line in *notes saying so (and why) instead of failing, unless the configuration
-// cannot work without them. Refused with a reason: server configurations, crl-verify with a folder, keys in the Windows certificate
-// store or PKCS #11 tokens.
+// cannot work without them. Refused with a reason, as OpenVPN 2.6 refuses them: server configurations, keys in the Windows certificate
+// store or PKCS #11 tokens, an HTTP proxy method other than none, basic, ntlm and ntlm2, a tls-cipher or tls-groups list OpenSSL would
+// refuse, tun-mtu with link-mtu.
 #pragma once
 #include "Network/Vpn/VpnControl.hpp"
 #include "Network/Vpn/VpnSettings.hpp"

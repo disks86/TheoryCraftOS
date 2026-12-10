@@ -218,7 +218,9 @@ struct ScriptTunnel final : IVpnTunnel {
   std::vector<INetworkStack*>* moves = nullptr;
   bool* redirect = nullptr;   // set by the test: the server sends the tunnel to 198.51.100.7 (by name), which gives another address
   INetworkStack* redirected_over = nullptr;
+  bool retries = false;   // retries_by_itself(), as OpenVPN's tunnel (connect-retry-max) does
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
+  bool retries_by_itself() const override { return retries; }
   bool network_changed(INetworkStack& transport) override {
     if (moves) moves->push_back(&transport);
     if (!movable) return false;
@@ -349,6 +351,7 @@ struct Bed {
   Prompter prompter;
   std::vector<std::vector<uint8_t>> sent;
   bool drop = false, redirect = false;
+  bool self_retrying = false;
   bool need_password = false, check_identity = false;
   bool full_tunnel_from_server = true;
   bool movable = false;
@@ -384,6 +387,7 @@ struct Bed {
     t->drop = &bed.drop;
     t->redirect = &bed.redirect;
     t->movable = bed.movable;
+    t->retries = bed.self_retrying;
     t->moves = &bed.moves;
     bed.transports.push_back(env.transport);
     t->need_password = bed.need_password;
@@ -529,6 +533,33 @@ static void test_reconnect_and_kill_switch() {
   bed.manager.disconnect();
   CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
   CHECK(!bed.manager.status().kill_switch_blocking && bed.stacks.route(kInternet) == phys);
+}
+
+// A tunnel that does its own retrying (OpenVPN: connect-retry-max rounds through its servers, or for ever) is not tried again by the
+// manager when it could not reach a server before it was up; one that does not is, three times. A drop once up is reconnected either way.
+static void test_tunnel_that_retries_by_itself() {
+  for (const bool self : {false, true}) {
+    Bed bed;
+    bed.self_retrying = self;
+    bed.drop = true;
+    const uint32_t id = bed.add(self ? "Self" : "Managed", {{keys::kReconnect, "1"}});
+    bed.manager.connect(id);
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Failed; }, 20000));
+    CHECK(bed.tunnels_made == (self ? 1 : 3));
+    if (bed.tunnels_made != (self ? 1 : 3)) std::fprintf(stderr, "  %d tunnels made\n", bed.tunnels_made);
+    CHECK(bed.manager.status().error == TunnelError::Timeout);
+    bed.manager.disconnect();
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+    bed.drop = false;
+    bed.manager.connect(id);
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    const int before = bed.tunnels_made;
+    bed.drop = true;
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Reconnecting; }));
+    bed.drop = false;
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }, 5000));
+    CHECK(bed.tunnels_made == before + 1);
+  }
 }
 
 // Another physical network reaches the server (the Ethernet cable came out, Wi-Fi took over): the tunnel is told, and one that cannot
@@ -775,6 +806,7 @@ int main() {
   test_connect_and_route();
   test_split_tunnel();
   test_reconnect_and_kill_switch();
+  test_tunnel_that_retries_by_itself();
   test_network_change();
   test_redirected_server();
   test_secrets();

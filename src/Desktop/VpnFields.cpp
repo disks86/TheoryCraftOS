@@ -231,4 +231,18 @@ StringView vpn_secret_title(StringView name) {
   return name;
 }
 
+bool vpn_secret_title_text(StringView name, String* out) {
+  out->clear();
+  const StringView title = vpn_secret_title(name);
+  if (title.data() != name.data()) return out->append(title);   // (a name it knows)
+  // "<name>_<n>": the secret of server n
+  uint64_t cut = name.size();
+  while (cut > 0 && uint32_t(name[cut - 1] - '0') < 10) --cut;
+  if (cut < 2 || cut == name.size() || name[cut - 1] != '_') return out->append(name);
+  const StringView base = name.substr(0, cut - 1);
+  const StringView base_title = vpn_secret_title(base);
+  if (base_title.data() == base.data() || !(base == secrets::kTlsAuthKey || base == secrets::kProxyPassword)) return out->append(name);
+  return out->append(base_title) && out->append(" for server ") && out->append(name.substr(cut));
+}
+
 }  // namespace desktop

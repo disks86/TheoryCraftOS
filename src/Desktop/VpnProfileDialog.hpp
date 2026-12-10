@@ -83,6 +83,9 @@ VpnFieldTable vpn_network_fields();
 VpnFieldTable vpn_protocol_fields(network::vpn::VpnProtocol protocol);
 // What a secret is called in a question ("Password", "Pre-shared key"); the name itself for one it does not know.
 StringView vpn_secret_title(StringView name);
+// The same, for a server of its own: an OpenVPN server's own key or proxy password ("tls_auth_3", "proxy_password_3") is the title and
+// "for server 3" (its place in the list of servers, the profile's own being 1). False: out of memory.
+[[nodiscard]] bool vpn_secret_title_text(StringView name, String* out);
 
 // A page of fields, laid out a row each in the order of the table.
 class VpnFieldPage : public gui::Panel {

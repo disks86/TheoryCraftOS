@@ -54,6 +54,7 @@
 #include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnPush.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnTlsOptions.hpp"
 #include "VpnHarness.hpp"
 
 using namespace network;
@@ -301,6 +302,11 @@ struct TlsServer13 {
   uint8_t c_hs[32] = {}, s_hs[32] = {}, c_ap[32] = {}, exporter[32] = {};
   bool client_cert_verified = false, client_alert = false;
   uint8_t alert = 0;
+  // the key exchange group it takes (X25519, P-256, P-384 or P-521: the client must have sent a share of it), and what the ClientHello
+  // offered: supported_groups and the groups of its key shares, in order
+  uint16_t group = 0x1d;
+  std::vector<uint16_t> groups_offered, shares_offered;
+  std::vector<uint16_t>*seen_groups = nullptr, *seen_shares = nullptr;   // (copies kept by the OpenVPN test server)
 
   TlsServer13(allocators::IAllocator& a, crypto::IRandom& r, const std::string& cert, const std::string& key) : random(r), identity(a) {
     assert(identity.load(sv(cert), sv(key), StringView()) == tls::KeyLoadStatus::Ok);
@@ -392,6 +398,8 @@ struct TlsServer13 {
     if (!r.ok) return fail(50);
     bool tls13 = false, aes128 = false;
     Bytes peer_key;
+    groups_offered.clear();
+    shares_offered.clear();
     for (size_t i = 0; i + 1 < suites.size(); i += 2) aes128 = aes128 || (suites[i] == 0x13 && suites[i + 1] == 0x01);
     Reader e(extensions);
     while (e.left() >= 4) {
@@ -401,23 +409,40 @@ struct TlsServer13 {
       if (type == 0x2b) {
         const Bytes versions = d.take(d.u8());
         for (size_t i = 0; i + 1 < versions.size(); i += 2) tls13 = tls13 || (versions[i] == 3 && versions[i + 1] == 4);
+      } else if (type == 0x0a) {
+        const Bytes list = d.take(d.u16());
+        for (size_t i = 0; i + 1 < list.size(); i += 2) groups_offered.push_back(static_cast<uint16_t>(list[i] << 8 | list[i + 1]));
       } else if (type == 0x33) {
         const Bytes share_list = d.take(d.u16());
         Reader shares(share_list);
         while (shares.left() >= 4) {
-          const uint32_t group = shares.u16();
+          const uint16_t share_group = static_cast<uint16_t>(shares.u16());
           const Bytes key = shares.take(shares.u16());
-          if (group == 0x1d && key.size() == 32) peer_key = key;
+          shares_offered.push_back(share_group);
+          if (share_group == group) peer_key = key;
         }
       }
     }
+    if (seen_groups) *seen_groups = groups_offered;
+    if (seen_shares) *seen_shares = shares_offered;
     if (!tls13) return fail(70);    // protocol_version: TLS 1.3 only here
     if (!aes128 || peer_key.empty()) return fail(40);
     append(transcript, message);
-    uint8_t priv[32], pub[32], shared[32];
-    random.fill(ByteView(priv));
-    crypto::x25519_public_key(priv, pub);
-    if (!crypto::x25519_shared_secret(priv, peer_key.data(), shared)) return fail(47);
+    uint8_t priv[66] = {}, pub[133] = {}, shared[66] = {};
+    uint32_t pub_size = 32, shared_size = 32;
+    if (group == 0x1d) {
+      if (peer_key.size() != 32) return fail(47);
+      random.fill(ByteView(priv, 32));
+      crypto::x25519_public_key(priv, pub);
+      if (!crypto::x25519_shared_secret(priv, peer_key.data(), shared)) return fail(47);
+    } else {
+      const crypto::EcCurve curve = group == 0x17 ? crypto::EcCurve::P256 : group == 0x18 ? crypto::EcCurve::P384 : crypto::EcCurve::P521;
+      pub_size = crypto::ec_point_size(curve);
+      shared_size = (pub_size - 1) / 2;
+      if (!crypto::ec_generate_private(curve, random, priv) || !crypto::ec_public_key(curve, priv, pub) ||
+          !crypto::ec_ecdh(curve, priv, view(peer_key), shared))
+        return fail(47);
+    }
     Bytes body{3, 3};
     Bytes server_random(32);
     random.fill(ByteView(server_random.data(), 32));
@@ -425,8 +450,11 @@ struct TlsServer13 {
     body.push_back(static_cast<uint8_t>(session.size()));
     append(body, session);
     body.insert(body.end(), {0x13, 0x01, 0x00});
-    Bytes ext{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20};
-    ext.insert(ext.end(), pub, pub + 32);
+    Bytes ext{0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33};
+    put16(ext, 4 + pub_size);
+    put16(ext, group);
+    put16(ext, pub_size);
+    ext.insert(ext.end(), pub, pub + pub_size);
     put16(body, static_cast<uint32_t>(ext.size()));
     append(body, ext);
     const Bytes server_hello = handshake_message(2, body);
@@ -438,7 +466,7 @@ struct TlsServer13 {
     const Bytes empty_hash = sha256(Bytes());
     crypto::hkdf_extract(h, ConstByteView(zero), ConstByteView(zero), early);
     assert(tls::derive_secret(h, ConstByteView(early), "derived", view(empty_hash), derived));
-    crypto::hkdf_extract(h, ConstByteView(derived), ConstByteView(shared), handshake_secret);
+    crypto::hkdf_extract(h, ConstByteView(derived), ConstByteView(shared, shared_size), handshake_secret);
     Bytes th = sha256(transcript);
     assert(tls::derive_secret(h, ConstByteView(handshake_secret), "c hs traffic", view(th), c_hs));
     assert(tls::derive_secret(h, ConstByteView(handshake_secret), "s hs traffic", view(th), s_hs));
@@ -675,6 +703,7 @@ struct ServerOptions {
   std::string extra_push;
   bool request_cert = false, require_cert = false;
   std::string cert_name = "server";  // tests/data/openvpn/<name>.pem and .key
+  uint16_t tls_group = 0x1d;         // the TLS key exchange group it takes (X25519, P-256 0x17, P-384 0x18, P-521 0x19)
   enum class Proxy { None, Http, Socks } proxy = Proxy::None;
   // the HTTP proxy's sign-in: Basic (proxyuser / proxypass), or NTLM (MS-NLMP) with ntlm_user / ntlm_domain / ntlm_password
   enum class HttpAuth { Basic, Ntlm1, Ntlm2 } http_auth = HttpAuth::Basic;
@@ -929,6 +958,7 @@ struct OvpnServer {
     uint64_t created_ms = 0, ready_ms = 0;
   };
   std::unique_ptr<Slot> slots[8];
+  std::vector<uint16_t> groups_offered, shares_offered;   // what the last ClientHello offered (supported_groups, key shares)
   int primary = -1;
   uint8_t next_key_id = 1;
   uint64_t last_ping_ms = 0;
@@ -1366,6 +1396,9 @@ struct OvpnServer {
     s->created_ms = now();
     s->tls = std::make_unique<TlsServer13>(bed.lan.alloc, rnd, cert_pem, key_pem);
     s->tls->request_cert = o.request_cert;
+    s->tls->group = o.tls_group;
+    s->tls->seen_groups = &groups_offered;
+    s->tls->seen_shares = &shares_offered;
     s->tls->require_cert = o.require_cert;
     s->tls->ca_der = ca_der;
     s->unacked.push_back(Out{s->send_next++, reset_opcode, Bytes(), 0, false});
@@ -2357,6 +2390,7 @@ static void test_server_identity() {
     rig.so.wrap_key = pattern_key(13, 5);
     rig.set(ov::keys::kTlsWrap, "tls-auth");
     rig.set(ov::keys::kHandWindow, "8");
+    rig.set(ov::keys::kConnectRetryMax, "1");   // (OpenVPN's default goes on trying for ever)
     rig.bed.secrets.secrets["tls_auth"] = static_key_text(pattern_key(13, 6));
     CHECK(rig.fails_with(TunnelError::Unreachable, 20000));
     CHECK(rig.server->dropped_control > 0);
@@ -2449,9 +2483,27 @@ static void test_timeouts() {
   {
     Rig rig;
     rig.set(ov::keys::kHandWindow, "5");
+    rig.set(ov::keys::kConnectRetryMax, "1");
     CHECK(rig.start(IpAddress(Ipv4Address::make(10, 0, 0, 2)), false));
     rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
     CHECK(rig.client->state() == TunnelState::Failed && rig.client->error() == TunnelError::Unreachable);
+  }
+  // with OpenVPN's default (connect-retry-max unlimited) it goes on trying, the pauses growing to connect-retry's maximum, until stopped
+  {
+    Rig rig;
+    rig.set(ov::keys::kHandWindow, "5");
+    rig.set(ov::keys::kConnectRetry, "1 4");
+    CHECK(rig.start(IpAddress(Ipv4Address::make(10, 0, 0, 2)), false));
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 120000);
+    CHECK(!tunnel_finished(rig.client->state()));
+    int tries = 0;
+    for (const std::string& l : rig.bed.logs.lines) tries += l.find("connecting to") != std::string::npos;
+    // (1 s pauses for the first rounds, then 2, then 4 s, the maximum: some twenty tries in two minutes, never giving up)
+    CHECK(tries >= 12 && tries <= 40 && rig.logged("trying the next server"));
+    if (!(tries >= 12 && tries <= 40)) std::fprintf(stderr, "  unlimited connect-retry tried %d times\n", tries);
+    rig.client->stop();
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 5000);
+    CHECK(rig.client->state() == TunnelState::Closed);
   }
   // the first server is silent; the next in openvpn_remotes answers (over TCP)
   {
@@ -2629,8 +2681,10 @@ static void test_proxies() {
   {
     Rig rig;
     ntlm_rig(rig, ServerOptions::HttpAuth::Basic, "none");
-    CHECK(rig.fails_with(TunnelError::Authentication, 20000));
-    CHECK(rig.server->proxy_requests == 1);
+    // (OpenVPN 2.6: "no support for proxy authentication method", a soft restart: the next server, here the same one again)
+    rig.set(ov::keys::kConnectRetryMax, "2");
+    CHECK(rig.fails_with(TunnelError::Unreachable, 20000));
+    CHECK(rig.server->proxy_requests == 2 && rig.logged("trying the next server"));
   }
   // basic: sent with the first request
   {
@@ -2913,6 +2967,18 @@ struct FakeFiles final : IVpnImportFiles {
     if (it->second.size() > kMaxFileBytes) return Status::TooLarge;
     return out->append(view(to_bytes(it->second))) ? Status::Ok : Status::Unreadable;
   }
+  std::map<std::string, std::vector<std::string>> folders;   // (crl-verify dir)
+  Status list(StringView path, List<String>* out) const override {
+    asked.push_back(str(path));
+    out->clear();
+    const auto it = folders.find(asked.back());
+    if (it == folders.end()) return Status::NotFound;
+    for (const std::string& name : it->second) {
+      String entry(g_alloc);
+      if (!entry.assign(sv(name)) || !out->push_back(static_cast<String&&>(entry))) return Status::Unreadable;
+    }
+    return Status::Ok;
+  }
 };
 
 struct Imported {
@@ -3014,9 +3080,9 @@ static void test_import_files() {
     files.files["/Desktop/Downloads/vpn/user.txt"] = "bob\n";
     const Imported user_only = import_text("remote a\nauth-user-pass user.txt\n", "/Desktop/Downloads/vpn/office.ovpn", &files);
     CHECK(user_only.ok && user_only.profile.settings.get(keys::kUser) == "bob" && user_only.secrets.count("password") == 0);
-    // crl-verify of a folder is not supported
+    // crl-verify of a folder that is not there
     const Imported crl_dir = import_text("remote a\ncrl-verify /etc/crls dir\n", "/Desktop/Downloads/vpn/office.ovpn", &files);
-    CHECK(!crl_dir.ok && crl_dir.why.find("dir") != std::string::npos);
+    CHECK(!crl_dir.ok && crl_dir.why.find("/etc/crls") != std::string::npos);
     // peer-fingerprint, inline, with comments
     const Imported inline_fp = import_text("remote a\n<peer-fingerprint>\n# the server\n" + fp + "\n; old one\n</peer-fingerprint>\n");
     CHECK(inline_fp.ok && str(inline_fp.profile.settings.get(ov::keys::kPeerFingerprint)) == fp);
@@ -3051,6 +3117,343 @@ static void test_import_fuzz() {
                              "<connection>\nremote b\nhttp-proxy p 8080 auto-nct\n</connection>\nverify-x509-name 'C=US, CN=x' subject\nsetenv opt x\n";
   CHECK(import_text(config, "/v/a.ovpn", &files).ok);
   fuzz(to_bytes(config), [&](const Bytes& b) { (void)import_text(std::string(b.begin(), b.end()), "/v/a.ovpn", &files); });
+}
+
+// ---- OpenVPN 2.6's tls-cipher, tls-groups, crl-verify dir, per-connection proxy sign-in, http-proxy with no auth, link-mtu, tun-mtu-extra
+
+static std::vector<uint16_t> cipher_list(const char* text, int* level = nullptr, bool* ok = nullptr) {
+  ov::TlsCipherChoice c;
+  const char* why = "";
+  const bool good = ov::parse_tls_cipher(StringView(text), &c, &why);
+  if (ok) *ok = good;
+  if (level) *level = c.security_level;
+  return std::vector<uint16_t>(c.suites, c.suites + c.count);
+}
+
+static std::vector<uint16_t> group_list(const char* text, uint32_t* left_out = nullptr, bool* ok = nullptr) {
+  ov::TlsGroupChoice g;
+  const char* why = "";
+  const bool good = ov::parse_tls_groups(StringView(text), &g, &why);
+  if (ok) *ok = good;
+  if (left_out) *left_out = g.left_out;
+  return std::vector<uint16_t>(g.groups, g.groups + g.count);
+}
+
+static std::string decimal(const Bytes& serial) {
+  String out(g_alloc);
+  if (!ov::serial_to_decimal(view(serial), &out)) return "(none)";
+  return str(out.view());
+}
+
+static void test_tls_option_units() {
+  using V = std::vector<uint16_t>;
+  // tls-cipher, as SSL_CTX_set_cipher_list evaluates it (OpenSSL 3), for the suites this TLS has; OpenSSL's "ALL" order
+  {
+    bool ok = false;
+    int level = 0;
+    const V all = {0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc024, 0xc028, 0xc023, 0xc027, 0xc00a, 0xc014, 0xc009, 0xc013};
+    CHECK(cipher_list("", &level, &ok) == all && ok && level == -1);   // (OpenVPN's default list)
+    CHECK(cipher_list("DEFAULT") == all && cipher_list("ALL") == all);
+    CHECK(cipher_list("ECDHE+AESGCM") == V({0xc02c, 0xc030, 0xc02b, 0xc02f}));
+    CHECK(cipher_list("HIGH:!aNULL:!SHA1") == V({0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc02b, 0xc02f, 0xc024, 0xc028, 0xc023, 0xc027}));
+    CHECK(cipher_list("CHACHA20") == V({0xcca9, 0xcca8}));
+    CHECK(cipher_list("aRSA+AESGCM") == V({0xc030, 0xc02f}));
+    CHECK(cipher_list("ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256") == V({0xc02c, 0xc02f}));
+    // OpenVPN's IANA names (with dashes), translated before OpenSSL sees them
+    CHECK(cipher_list("TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256:TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256") == V({0xc02f, 0xcca9}));
+    // '!' removes for good, '-' until added again, '+' moves to the end
+    CHECK(cipher_list("AESGCM:!aECDSA:ECDSA") == V({0xc030, 0xc02f}));
+    CHECK(cipher_list("AESGCM:-aECDSA:ECDSA+AESGCM") == V({0xc030, 0xc02f, 0xc02c, 0xc02b}));
+    CHECK(cipher_list("AESGCM:+aECDSA") == V({0xc030, 0xc02f, 0xc02c, 0xc02b}));
+    // @SECLEVEL; a word naming nothing ends its rule; a list that chooses nothing is still a list
+    CHECK(cipher_list("ECDHE-RSA-AES128-GCM-SHA256:@SECLEVEL=3", &level, &ok) == V({0xc02f}) && ok && level == 3);
+    CHECK(cipher_list("NOTACIPHER", nullptr, &ok).empty() && ok);
+    CHECK(cipher_list("ALL:!ECDHE", nullptr, &ok).empty() && ok);
+    // what OpenSSL refuses
+    for (const char* bad : {"@FOO", "@SECLEVEL=9", "AES(GCM)", "HIGH:@", "AES+"}) {
+      (void)cipher_list(bad, nullptr, &ok);
+      CHECK(!ok);
+      if (ok) std::fprintf(stderr, "  tls-cipher \"%s\" was taken\n", bad);
+    }
+    const std::string huge(5000, 'A');
+    (void)cipher_list(huge.c_str(), nullptr, &ok);
+    CHECK(!ok);
+    // the security levels: SHA-1 MACs from level 2 (80 bits), groups by their strength
+    CHECK(ov::tls_suite_allowed_at(0xc013, 3) && !ov::tls_suite_allowed_at(0xc013, 4) && !ov::tls_suite_allowed_at(0xc014, 4));   // (SHA-1 HMAC: 160 bits)
+    CHECK(ov::tls_suite_allowed_at(0xc030, 5) && !ov::tls_suite_allowed_at(0xc02f, 4) && ov::tls_suite_allowed_at(0xc02f, 3));
+    CHECK(ov::tls_group_allowed_at(0x1d, 3) && !ov::tls_group_allowed_at(0x1d, 4) && ov::tls_group_allowed_at(0x18, 4) && ov::tls_group_allowed_at(0x19, 5));
+    CHECK(ov::tls_min_rsa_bits_at(1) == 1024 && ov::tls_min_rsa_bits_at(2) == 2048 && ov::tls_min_rsa_bits_at(3) == 3072);
+  }
+  // tls-groups: OpenSSL's names, any case, in the order given
+  {
+    bool ok = false;
+    uint32_t left_out = 0;
+    CHECK(group_list("X25519:P-256") == V({0x1d, 0x17}));
+    CHECK(group_list("secp384r1:prime256v1:secp521r1") == V({0x18, 0x17, 0x19}));
+    CHECK(group_list("p-521:x25519") == V({0x19, 0x1d}));
+    CHECK(group_list("X448:P-384:ffdhe2048", &left_out, &ok) == V({0x18}) && ok && left_out == 2);
+    CHECK(group_list("?brainpoolP512r1:?nosuch:X25519", &left_out, &ok) == V({0x1d}) && ok);
+    for (const char* bad : {"", "nosuch", "X25519:x25519", "P-256:secp256r1", "X25519::P-256", ":X25519", "X25519:", "?"}) {
+      (void)group_list(bad, nullptr, &ok);
+      CHECK(!ok);
+      if (ok) std::fprintf(stderr, "  tls-groups \"%s\" was taken\n", bad);
+    }
+  }
+  // serial numbers in decimal, as BN_bn2dec writes them
+  CHECK(decimal({0x00}) == "0" && decimal({0x01, 0x00}) == "256" && decimal({0x7f}) == "127");
+  CHECK(decimal({0xff}) == "-1" && decimal({0x80}) == "-128" && decimal({0xff, 0x7f}) == "-129");
+  CHECK(decimal({0x7A, 0x62, 0x99, 0xFA, 0x53, 0x86, 0x7C, 0x41, 0x5A, 0xD1, 0xFC, 0x0A, 0x9D, 0x76, 0xB8, 0xAA, 0x16, 0xCB, 0xE7, 0x36}) ==
+        "698695760431327924202587459982290593894932145974");
+  CHECK(decimal({}) == "(none)" && decimal(Bytes(129, 1)) == "(none)" && decimal(Bytes(128, 0xff)) == "-1");
+  // the parsers take anything: truncated and bit-flipped lists
+  fuzz(to_bytes(std::string("DEFAULT:!EXP:-aECDSA:+AESGCM:ECDHE+CHACHA20:TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256:@STRENGTH:@SECLEVEL=2")), [](const Bytes& b) {
+    const std::string text(b.begin(), b.end());
+    ov::TlsCipherChoice c;
+    const char* why = "";
+    if (ov::parse_tls_cipher(StringView(text.data(), text.size()), &c, &why)) CHECK(c.count <= ov::kMaxTlsSuites);
+  });
+  fuzz(to_bytes(std::string("X25519:?brainpoolP256r1:P-384:secp521r1:ffdhe3072:prime256v1")), [](const Bytes& b) {
+    const std::string text(b.begin(), b.end());
+    ov::TlsGroupChoice g;
+    const char* why = "";
+    if (ov::parse_tls_groups(StringView(text.data(), text.size()), &g, &why)) CHECK(g.count <= 4);
+  });
+}
+
+static void test_openvpn26_import() {
+  FakeFiles files;
+  // crl-verify dir: the serial numbers the folder has files for (canonical decimal names only), kept in the profile
+  {
+    files.folders["/v/crls"] = {"1234", "-7", "0042", "notes.txt", "0", "698695760431327924202587459982290593894932145974"};
+    const Imported r = import_text("remote a\ncrl-verify crls dir\n", "/v/a.ovpn", &files);
+    CHECK(r.ok && r.profile.settings.get_bool(ov::keys::kCrlDir, false) && r.profile.settings.get(ov::keys::kCrl).empty());
+    CHECK(str(r.profile.settings.get(ov::keys::kCrlRevoked)) == "1234\n-7\n0\n698695760431327924202587459982290593894932145974");
+    CHECK(r.notes.find("Import Again") != std::string::npos);
+    const Imported empty = import_text("remote a\ncrl-verify /v/empty dir\n", "/v/a.ovpn", &files);
+    CHECK(!empty.ok && empty.why.find("/v/empty") != std::string::npos);
+    files.folders["/v/empty"] = {};
+    const Imported none = import_text("remote a\ncrl-verify /v/empty dir\n", "/v/a.ovpn", &files);
+    CHECK(none.ok && none.profile.settings.get_bool(ov::keys::kCrlDir, false) && none.profile.settings.get(ov::keys::kCrlRevoked).empty());
+    CHECK(!import_text("remote a\ncrl-verify crls folder\n", "/v/a.ovpn", &files).ok);
+    // the last crl-verify is the one used
+    files.files["/v/crl.pem"] = read_file("tests/data/openvpn/crl/empty.crl");
+    const Imported last = import_text("remote a\ncrl-verify crls dir\ncrl-verify crl.pem\n", "/v/a.ovpn", &files);
+    CHECK(last.ok && !last.profile.settings.get_bool(ov::keys::kCrlDir, false) && last.profile.settings.get(ov::keys::kCrlRevoked).empty() &&
+          !last.profile.settings.get(ov::keys::kCrl).empty());
+  }
+  // http-proxy: no auth argument is the method none; auto / auto-nct; an auth file is Basic unless a method follows; digest is refused
+  {
+    files.files["/v/p1.txt"] = "u1\npw1\n";
+    files.files["/v/p2.txt"] = "CORP\\u2\npw 2\n";
+    const auto auth_of = [&](const std::string& line) {
+      const Imported r = import_text("remote a\nproto tcp\n" + line + "\n", "/v/a.ovpn", &files);
+      return r.ok ? str(r.profile.settings.get(ov::keys::kHttpProxyAuth)) : std::string("refused: ") + r.why;
+    };
+    CHECK(auth_of("http-proxy p 8080") == "none");
+    CHECK(auth_of("http-proxy p 8080 auto") == "" && auth_of("http-proxy p 8080 auto-nct") == "auto-nct");
+    CHECK(auth_of("http-proxy p 8080 p1.txt") == "basic" && auth_of("http-proxy p 8080 p1.txt ntlm2") == "ntlm2");
+    CHECK(auth_of("http-proxy p 8080 p1.txt none") == "none");
+    CHECK(auth_of("http-proxy p 8080 p1.txt digest").rfind("refused", 0) == 0);
+    CHECK(auth_of("http-proxy p").rfind("refused", 0) == 0);
+    CHECK(auth_of("http-proxy p 8080 p1.txt basic extra").rfind("refused", 0) == 0);
+    // http-proxy-user-pass overrides the auth file, not the method
+    const Imported up = import_text("remote a\nproto tcp\nhttp-proxy p 8080 p1.txt ntlm\nhttp-proxy-user-pass p2.txt\n", "/v/a.ovpn", &files);
+    CHECK(up.ok && up.profile.settings.get(ov::keys::kHttpProxyAuth) == "ntlm" && up.profile.settings.get(ov::keys::kHttpProxyUser) == "CORP\\u2" &&
+          up.secrets.count("proxy_password") && up.secrets.at("proxy_password") == "pw 2");
+  }
+  // each <connection>'s own proxy sign-in: the first server's is the profile's, the others' on their lines with secrets of their own
+  {
+    const Imported r = import_text("proto tcp\n<connection>\nremote a\nhttp-proxy p1 8080 p1.txt\n</connection>\n"
+                                   "<connection>\nremote b\nhttp-proxy p2 3128 p2.txt ntlm2\n</connection>\n"
+                                   "<connection>\nremote c\nhttp-proxy p1 8080 p1.txt\n</connection>\n"
+                                   "<connection>\nremote d\nhttp-proxy p1 8080\n</connection>\n", "/v/a.ovpn", &files);
+    CHECK(r.ok);
+    if (!r.ok) std::fprintf(stderr, "  refused: %s\n", r.why.c_str());
+    const VpnSettings& s = r.profile.settings;
+    CHECK(s.get(ov::keys::kHttpProxyUser) == "u1" && s.get(ov::keys::kHttpProxyAuth) == "basic" && r.secrets.at("proxy_password") == "pw1");
+    const std::string remotes = str(s.get(ov::keys::kRemotes));
+    const auto line_of = [&](const char* host) {
+      size_t at = remotes.rfind(std::string("\n") + host + " ");
+      at = at == std::string::npos ? (remotes.rfind(std::string(host) + " ", 0) == 0 ? 0 : std::string::npos) : at + 1;
+      return at == std::string::npos ? std::string() : remotes.substr(at, remotes.find('\n', at) - at);
+    };
+    CHECK(line_of("b").find("http-proxy p2 3128 proxy-auth ntlm2 proxy-user \"CORP\\\\u2\" proxy-password proxy_password_2") != std::string::npos);
+    CHECK(r.secrets.count("proxy_password_2") && r.secrets.at("proxy_password_2") == "pw 2");
+    CHECK(!line_of("c").empty() && line_of("c").find("proxy") == std::string::npos && r.secrets.count("proxy_password_3") == 0);
+    CHECK(line_of("d").find("http-proxy p1 8080 proxy-auth none") != std::string::npos && line_of("d").find("proxy-user") == std::string::npos);
+    CHECK(r.secrets.count("proxy_password_4") == 0);
+    if (line_of("b").find("proxy_password_2") == std::string::npos || line_of("d").find("proxy-auth none") == std::string::npos)
+      std::fprintf(stderr, "  remotes:\n%s\n", remotes.c_str());
+  }
+  // link-mtu and tun-mtu-extra: kept (per connection), never with tun-mtu
+  {
+    const Imported r = import_text("remote a\nlink-mtu 1400\ntun-mtu-extra 64\n<connection>\nremote b\n</connection>\n");
+    CHECK(r.ok && r.profile.settings.get_uint(ov::keys::kLinkMtu, 0) == 1400 && r.profile.settings.get_uint(ov::keys::kTunMtuExtra, 0) == 64);
+    const Imported per = import_text("<connection>\nremote a\nlink-mtu 1400\n</connection>\n<connection>\nremote b\ntun-mtu-extra 10\n</connection>\n");
+    CHECK(per.ok && per.profile.settings.get_uint(ov::keys::kLinkMtu, 0) == 1400);
+    CHECK(str(per.profile.settings.get(ov::keys::kRemotes)).find("link-mtu 0 tun-mtu-extra 10") != std::string::npos);
+    const Imported both = import_text("remote a\nlink-mtu 1400\ntun-mtu 1300\n");
+    CHECK(!both.ok && both.why.find("only one of --tun-mtu or --link-mtu") != std::string::npos);
+    CHECK(!import_text("remote a\nlink-mtu x\n").ok && !import_text("remote a\nlink-mtu 0\n").ok);
+  }
+  // tls-groups and tls-cipher: checked as OpenSSL would; ecdh-curve has no effect on a client
+  {
+    const Imported r = import_text("remote a\ntls-groups X25519:P-521:x448\ntls-cipher HIGH:!SHA1:@SECLEVEL=2\necdh-curve secp384r1\n");
+    CHECK(r.ok && r.profile.settings.get(ov::keys::kTlsGroups) == "X25519:P-521:x448" && r.profile.settings.get(ov::keys::kTlsCipher) == "HIGH:!SHA1:@SECLEVEL=2");
+    CHECK(r.notes.find("tls-groups names groups") != std::string::npos && r.notes.find("ecdh-curve") != std::string::npos);
+    CHECK(!import_text("remote a\ntls-groups X25519:bogus\n").ok);
+    CHECK(!import_text("remote a\ntls-cipher HIGH:@NOPE\n").ok);
+  }
+}
+
+static void test_openvpn26_tunnel() {
+  // crl-verify dir: the server's serial number listed, the CA's, or neither
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrlDir, "1");
+    rig.set(ov::keys::kCrlRevoked, "1234\n-7");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrlDir, "1");
+    rig.set(ov::keys::kCrlRevoked, "1234\n698695760431327924202587459982290593894932145974");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+    CHECK(rig.logged("698695760431327924202587459982290593894932145974"));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrlDir, "1");
+    rig.set(ov::keys::kCrlRevoked, "76332888198063296267281233054412356409269873500");   // (the CA's)
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrlRevoked, "1234");   // (without crl_dir)
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+  // tls-groups: offered in that order, a key share for the first; P-521 works end to end
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsGroups, "X25519:P-521");
+    CHECK(rig.connect());
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1d, 0x19}) && rig.server->shares_offered == std::vector<uint16_t>({0x1d}));
+  }
+  {
+    Rig rig;
+    CHECK(rig.connect());   // (OpenSSL 3's default: X25519, P-256, P-521, P-384, a share for X25519)
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1d, 0x17, 0x19, 0x18}));
+    CHECK(rig.server->shares_offered == std::vector<uint16_t>({0x1d}));
+  }
+  {
+    Rig rig;
+    rig.so.tls_group = 0x19;
+    rig.set(ov::keys::kTlsGroups, "secp521r1");
+    CHECK(rig.connect());
+    CHECK(rig.server->shares_offered == std::vector<uint16_t>({0x19}));
+    CHECK(rig.bed.echo(5000));
+  }
+  {
+    Rig rig;
+    rig.so.tls_group = 0x18;
+    rig.set(ov::keys::kTlsGroups, "P-384:X25519");
+    CHECK(rig.connect());
+  }
+  {
+    // @SECLEVEL=4 (192 bits): X25519 and P-256 are not offered, P-521 and P-384 are
+    Rig rig;
+    rig.so.tls_group = 0x19;
+    rig.set(ov::keys::kTlsCipher, "DEFAULT:@SECLEVEL=4");
+    (void)rig.connect(5000);
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x19, 0x18}));
+  }
+  // link-mtu: the tun MTU is it less OpenVPN 2.6's header for the options' key type (no cipher given: none, SHA1: 1 + 4 + 20)
+  {
+    Rig rig;
+    rig.set(ov::keys::kLinkMtu, "1400");
+    CHECK(rig.connect());
+    CHECK(rig.client->addresses().mtu == 1375);
+    if (rig.client->addresses().mtu != 1375) std::fprintf(stderr, "  link-mtu gave %u\n", rig.client->addresses().mtu);
+  }
+  {
+    // AES-256-CBC given: 1 + (IV 16 + block 16) + HMAC 20 (no packet id outside the encryption); TCP: the length too
+    Rig rig;
+    rig.so.tcp = true;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kCipher, "AES-256-CBC");
+    rig.set(ov::keys::kLinkMtu, "1400");
+    CHECK(rig.connect());
+    CHECK(rig.client->addresses().mtu == 1400 - 2 - 1 - 32 - 20);
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCipher, "AES-128-GCM");
+    rig.set(ov::keys::kLinkMtu, "1400");
+    CHECK(rig.connect());
+    CHECK(rig.client->addresses().mtu == 1400 - 1 - 4 - 16 - 12 - 1);
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kLinkMtu, "1400");
+    rig.set(keys::kMtu, "1300");
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kLinkMtu, "120");
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+  // tun-mtu-extra: what OpenVPN's buffers take from the server, max(tun-mtu, 1600) and the extra
+  for (const char* extra : {"", "100"}) {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.set(ov::keys::kProto, "tcp");
+    if (*extra) rig.set(ov::keys::kTunMtuExtra, extra);
+    CHECK(rig.connect());
+    const uint32_t limit = *extra ? 1700 : 1600;
+    for (uint32_t size : {limit, limit + 1}) {
+      Bytes inner = ipv4_udp_packet(4444, 0x55);
+      inner.resize(size, 0x55);
+      rig.sink.watch = inner;
+      rig.sink.seen = 0;
+      CHECK(rig.server->send_inner(view(inner)));
+      rig.bed.run_until([&] { return rig.sink.seen == 1; }, 1000);
+      CHECK(rig.sink.seen == (size == limit ? 1 : 0));
+    }
+  }
+  // per-server proxy sign-in: the profile's server cannot be reached; the next goes through its own proxy with its own password
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kServerPollTimeout, "2");
+    rig.set(ov::keys::kRemotes, "10.0.0.2 1194 tcp http-proxy 10.0.0.2 8080 proxy-auth basic proxy-user proxyuser");
+    rig.bed.secrets.secrets["proxy_password_2"] = "proxypass";
+    CHECK(rig.connect(20000));
+    CHECK(rig.server->proxy_requests == 1);
+  }
+  {
+    // ... asked for when the proxy wants it, under that server's names
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kServerPollTimeout, "2");
+    rig.set(ov::keys::kHttpProxyUser, "someoneelse");
+    rig.bed.secrets.secrets["proxy_password"] = "wrong";
+    rig.set(ov::keys::kRemotes, "10.0.0.2 1194 tcp http-proxy 10.0.0.2 8080 proxy-auth auto proxy-password office_proxy");
+    rig.bed.secrets.secrets["office_proxy"] = "proxypass";
+    rig.bed.secrets.answers["User name for the proxy:"] = "proxyuser";
+    CHECK(rig.connect(20000));
+    CHECK(rig.server->proxy_requests == 2);
+  }
+  {
+    // the first server's proxy line cannot carry the sign-in (it is the profile's)
+    Rig rig;
+    rig.set(ov::keys::kServerOptions, "proxy-user x");
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
 }
 
 static void test_pkcs12() {
@@ -3331,8 +3734,10 @@ static void test_certificate_checks() {
   }
   {
     Rig rig;
+    // (OpenSSL 3's SSL_CTX_set_ciphersuites passes over names it does not know: no TLS 1.3 suite is left, and the server speaks only 1.3)
     rig.set(ov::keys::kTlsCiphersuites, "TLS_NOT_A_SUITE");
-    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+    CHECK(rig.fails_with(TunnelError::Unsupported, 5000));
+    CHECK(rig.logged("TLS 1.3"));
   }
 }
 
@@ -4058,7 +4463,10 @@ int main(int argc, char** argv) {
                {"fragment", test_fragment_tunnel},
                {"static", test_static_tunnel},
                {"tap", test_tap_tunnel},
-               {"connections-data", test_connections_data_path}};
+               {"connections-data", test_connections_data_path},
+               {"tls-option-units", test_tls_option_units},
+               {"openvpn26-import", test_openvpn26_import},
+               {"openvpn26-tunnel", test_openvpn26_tunnel}};
   for (const auto& t : tests)
     if (argc < 2 || std::strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

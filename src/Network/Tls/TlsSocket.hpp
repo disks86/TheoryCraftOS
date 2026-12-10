@@ -67,6 +67,12 @@ struct TlsConfig {
   bool require_extended_master_secret = false; // TLS 1.2: refuse servers that do not do RFC 7627
   // Only these cipher suites (TLS numbers) are offered and taken, of the ones above (empty: all of them). Must outlive the socket.
   ArrayView<const uint16_t> suites;
+  // Offer `suites` in the order given (a client's preference, as an OpenSSL cipher string sets it) instead of this TLS's own order.
+  bool suites_in_order = false;
+  // The key exchange groups to offer (TLS NamedGroup numbers: X25519 0x001d, P-256 0x0017, P-384 0x0018, P-521 0x0019), best first; TLS 1.3
+  // sends a key share for the first of them, and a server that picks another is given one after its HelloRetryRequest. Groups this TLS does
+  // not have are left out. Empty: X25519, P-256 and P-384, with key shares for X25519 and P-256. Must outlive the socket.
+  ArrayView<const uint16_t> groups;
   uint32_t min_rsa_bits = 2048;
   bool allow_sha1_certificates = false;
   uint32_t handshake_timeout_ms = 30000;
@@ -173,6 +179,9 @@ class TlsSocket final : public ITcpSocket {
   bool derive_handshake_keys_13(ConstByteView shared);
   bool on_encrypted_extensions(ConstByteView body);
   bool suite_allowed(uint16_t id) const;
+  // The groups offered (TlsConfig::groups, or the default ones): how many, into out[0..4).
+  uint32_t offered_groups(uint16_t (&out)[4]) const;
+  bool group_offered(uint16_t group) const;
   bool on_certificate(ConstByteView body, bool tls13);
   bool on_certificate_verify(ConstByteView body);
   bool on_finished_13(ConstByteView body, ConstByteView whole);

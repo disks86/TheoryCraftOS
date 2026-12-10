@@ -149,9 +149,18 @@ class FakeVpn final : public nv::IVpnControl {
   bool has_secret(uint32_t, StringView) const override { return false; }
   bool store_secret(uint32_t, StringView, StringView) override { return unlocked; }
   bool forget_secret(uint32_t, StringView) override { return true; }
-  bool import_profile(StringView, StringView, const nv::IVpnImportFiles*, nv::VpnProfile*, List<nv::VpnImportedSecret>*, String* why, String*) const override {
-    return why->assign("Not in this test.") && false;
+  // (with importing: an OpenVPN profile whose server is the file's text, and its kill switch off; what it was given is counted)
+  bool import_profile(StringView path, StringView text, const nv::IVpnImportFiles*, nv::VpnProfile* out, List<nv::VpnImportedSecret>*, String* why,
+                      String*) const override {
+    if (!importing) return why->assign("Not in this test.") && false;
+    ++imports;
+    last_import_path.assign(path.data(), path.size());
+    out->protocol = nv::VpnProtocol::OpenVpn;
+    return out->name.assign("From the file") && out->server.assign(text.trimmed()) && out->settings.set(nv::keys::kKillSwitch, "0");
   }
+  bool importing = false;
+  mutable int imports = 0;
+  mutable std::string last_import_path;
   bool generate_key_pair(nv::VpnProtocol, String*, String*) const override { return false; }
   bool public_key(nv::VpnProtocol, StringView, String*) const override { return false; }
 
@@ -275,6 +284,65 @@ static void ui_guide_vpn() {
     vc.ask_dialog().accept_button().click();
     vc.tick();
     CHECK(vc.list().item_count() == 1 && vpn_cell(vc.list(), 0, 0, a) == "Home");
+
+    // Import Again: offered for a connection imported from a file (its path kept), which is read again; the properties open with the
+    // connection's own name, and the user's choices the file does not make stay. Escape keeps the connection as it was.
+    {
+      filesystem::RamFileSystem fs(a);
+      CHECK(fs.create_directory("/Desktop") == filesystem::Status::Ok && fs.create_directory("/Desktop/Downloads") == filesystem::Status::Ok);
+      const auto write = [&](const char* text) {
+        UniquePointer<filesystem::IFile> file;
+        uint64_t written = 0;
+        return fs.open_file("/Desktop/Downloads/office.ovpn", filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok &&
+               file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(text), std::strlen(text)), &written) == filesystem::Status::Ok;
+      };
+      CHECK(write("vpn1.example.com"));
+      vc.set_file_system(&fs);
+      vpn.importing = true;
+      Menu& again_menu = vc.list_menu().menu();
+      const auto again_item = [&]() -> MenuItem* {
+        const int32_t index = shell_menu_index(again_menu, "Import Again...");
+        return index >= 0 ? again_menu.item(static_cast<uint32_t>(index)) : nullptr;
+      };
+      CHECK(again_item() != nullptr && shell_menu_index(again_menu, "Import Again...") == shell_menu_index(again_menu, "Import...") + 1);
+      vc.select_profile(home);
+      CHECK(vc.list_menu().show(w, 10, 10, true));
+      CHECK(!again_item()->enabled() && !vc.import_again_button().enabled());   // (Home was not imported)
+      press(w, key::kEscape);
+      CHECK(vc.import_file("/Desktop/Downloads/office.ovpn") && vc.profile_dialog().showing());
+      vc.profile_dialog().ok_button().click();
+      vc.tick();
+      CHECK(!vc.profile_dialog().showing() && vc.list().item_count() == 2);
+      const uint32_t imported = vc.selected_id();
+      nv::VpnProfile p(a);
+      CHECK(imported != 0 && imported != home && vpn.get_profile(imported, &p) && p.settings.get(nv::keys::kImportedFrom).equals("/Desktop/Downloads/office.ovpn"));
+      // the user renames it and turns the kill switch on; the file changes
+      CHECK(p.name.assign("My Office") && p.settings.set(nv::keys::kKillSwitch, "1") && p.settings.set(nv::keys::kAutoConnect, "1"));
+      CHECK(vpn.update_profile(p, nullptr));
+      CHECK(write("vpn2.example.com"));
+      vc.select_profile(imported);
+      CHECK(vc.list_menu().show(w, 10, 10, true));
+      CHECK(again_item()->enabled() && vc.import_again_button().enabled());
+      press(w, key::kEscape);
+      vc.import_again_button().click();   // (the button: a route without the secondary click)
+      CHECK(vc.profile_dialog().showing() && vpn.imports == 2);
+      press(w, key::kEscape);
+      CHECK(!vc.profile_dialog().showing());
+      CHECK(vpn.get_profile(imported, &p) && p.server.view().equals("vpn1.example.com"));   // (Escape: nothing changed)
+      CHECK(vc.import_selected_again() && vc.profile_dialog().showing());
+      vc.profile_dialog().ok_button().click();
+      vc.tick();
+      CHECK(vc.list().item_count() == 2 && vpn.get_profile(imported, &p));
+      CHECK(p.server.view().equals("vpn2.example.com") && p.name.view().equals("My Office"));
+      CHECK(p.settings.get(nv::keys::kKillSwitch).equals("0") && p.settings.get(nv::keys::kAutoConnect).equals("1"));   // (the file's kill switch wins)
+      // a file that has gone: said, and nothing opens
+      CHECK(fs.remove("/Desktop/Downloads/office.ovpn") == filesystem::Status::Ok);
+      CHECK(!vc.import_selected_again() && !vc.profile_dialog().showing());
+      vpn.importing = false;
+      CHECK(vpn.remove_profile(imported));
+      vc.set_file_system(nullptr);
+      vc.tick();
+    }
 
     // New...: the properties dialog opens; Escape closes it and nothing is added.
     vc.new_button().click();

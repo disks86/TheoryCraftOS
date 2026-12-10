@@ -27,6 +27,7 @@
 #include "Network/Vpn/OpenVpn/OpenVpnPush.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnStaticKey.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnTlsOptions.hpp"
 
 namespace network::vpn::openvpn {
 
@@ -45,7 +46,7 @@ void wipe(String& s) {
 // of the configuration's options given before it). Its control channel protection is its own only if the block gives one: otherwise the
 // configuration's (wherever in the file that is) applies, as OpenVPN does.
 struct Connection {
-  explicit Connection(allocators::IAllocator& a) : host(a), proxy(a), fragment(a), mssfix(a), wrap_key(a) {}
+  explicit Connection(allocators::IAllocator& a) : host(a), proxy(a), fragment(a), mssfix(a), wrap_key(a), proxy_user(a), proxy_password(a) {}
   String host;
   uint64_t port = 0;           // 0: not given
   const char* proto = nullptr;
@@ -59,6 +60,19 @@ struct Connection {
   const char* wrap = nullptr;
   String wrap_key;
   const char* key_direction = nullptr;
+  // its proxy's sign-in, as its http-proxy / socks-proxy line gives it: the HTTP auth method ("none", "basic", "ntlm", "ntlm2"; null: none
+  // given) and auth-retry ("auto", "auto-nct" or null), and the user name and password its auth file holds
+  const char* proxy_method = nullptr;
+  const char* proxy_retry = nullptr;
+  String proxy_user, proxy_password;
+  uint64_t link_mtu = kUnset, mtu_extra = kUnset;
+
+  // The HTTP proxy's openvpn_http_proxy_auth: what OpenVPN's http_proxy_new makes of the method and auth-retry ("" for auto).
+  const char* proxy_auth_setting() const {
+    if (proxy_method && StringView(proxy_method) != "none") return proxy_method;
+    if (proxy_retry) return StringView(proxy_retry) == "auto" ? "" : proxy_retry;
+    return "none";
+  }
 
   [[nodiscard]] bool copy_options(const Connection& o) {
     port = o.port;
@@ -69,20 +83,28 @@ struct Connection {
     mtu = o.mtu;
     retry = o.retry;
     retry_max = o.retry_max;
-    return proxy.assign(o.proxy.view()) && fragment.assign(o.fragment.view()) && mssfix.assign(o.mssfix.view());
+    proxy_method = o.proxy_method;
+    proxy_retry = o.proxy_retry;
+    link_mtu = o.link_mtu;
+    mtu_extra = o.mtu_extra;
+    return proxy.assign(o.proxy.view()) && fragment.assign(o.fragment.view()) && mssfix.assign(o.mssfix.view()) && proxy_user.assign(o.proxy_user.view()) &&
+           proxy_password.assign(o.proxy_password.view());
   }
-  ~Connection() { wipe(wrap_key); }
+  ~Connection() {
+    wipe(wrap_key);
+    wipe(proxy_password);
+  }
 };
 
 struct Importer {
   explicit Importer(allocators::IAllocator& a)
       : allocator(a), global(a), blocks(a), remotes(a), routes(a), excluded(a), dns(a), domains(a), pull_filter(a), ca(a), cert(a), key(a), pkcs12(a),
-        key_password(a), user(a), password(a), proxy_user(a), proxy_password(a), data_ciphers(a), verify_name(a), verify_type(a),
+        key_password(a), user(a), password(a), up_user(a), up_password(a), data_ciphers(a), verify_name(a), verify_type(a),
         static_challenge(a), cipher(a), auth(a), fingerprints(a), verify_hash(a), crl(a), remote_cert_ku(a), remote_cert_eku(a), tls_cipher(a),
         tls_ciphersuites(a), setenv(a), ignore_unknown(a), notes_text(a), dir(a), static_key(a), lladdr(a), ifconfig(a), ifconfig6(a), topology(a),
-        route_gateway(a), replay_window(a) {}
+        route_gateway(a), replay_window(a), crl_revoked(a), tls_groups(a) {}
   ~Importer() {
-    String* secret_texts[] = {&key, &pkcs12, &key_password, &password, &proxy_password, &static_key};
+    String* secret_texts[] = {&key, &pkcs12, &key_password, &password, &up_password, &static_key};
     for (String* s : secret_texts) wipe(*s);
   }
   allocators::IAllocator& allocator;
@@ -91,11 +113,16 @@ struct Importer {
   List<UniquePointer<Connection>> blocks;  // the <connection> blocks
   String remotes;                          // remote lines outside the blocks: "host port|- proto|-"
   String routes, excluded, dns, domains, pull_filter;
-  String ca, cert, key, pkcs12, key_password, user, password, proxy_user, proxy_password;
+  String ca, cert, key, pkcs12, key_password, user, password;
+  String up_user, up_password;   // http-proxy-user-pass: the HTTP proxies' sign-in, whatever their auth files say (OpenVPN's auth_file_up)
+  bool up_given = false;
   String data_ciphers, verify_name, verify_type, static_challenge, cipher, auth;
   String fingerprints, verify_hash, crl, remote_cert_ku, remote_cert_eku, tls_cipher, tls_ciphersuites, setenv, ignore_unknown;
   String notes_text, dir;
   String static_key, lladdr, ifconfig, ifconfig6, topology, route_gateway, replay_window;
+  String crl_revoked;   // crl-verify dir: the serial numbers (decimal) the folder has a file for, a line each
+  bool crl_dir = false;
+  String tls_groups;
   CompressOptions comp;            // compress, comp-lzo, comp-noadapt and allow-compression, applied in order as OpenVPN does
   bool secret = false, tap = false, no_replay = false;
   const char* secret_direction = nullptr;
@@ -105,7 +132,6 @@ struct Importer {
   const char* ns_cert_type = nullptr;
   const char* tls_min = nullptr;
   const char* tls_max = nullptr;
-  const char* proxy_auth = nullptr;
   const char* verify_hash_algorithm = nullptr;
   bool redirect = false, route_nopull = false, auth_user_pass = false, static_echo = false, auth_nocache = false, remote_random = false,
        random_hostname = false, push_peer_info = false;
@@ -232,11 +258,14 @@ bool take_inline(Importer& in, Connection* ce, bool in_block, StringView tag, St
     in.auth_user_pass = true;
     ok = user_and_password(body, &in.user, &in.password);
   } else if (tag == "http-proxy-user-pass") {
-    ok = user_and_password(body, &in.proxy_user, &in.proxy_password);
+    ok = user_and_password(body, &in.up_user, &in.up_password);
+    in.up_given = true;
   } else if (tag == "pkcs12") {
     ok = in.pkcs12.assign(body);   // (base64, as OpenVPN takes it inline)
   } else if (tag == "crl-verify") {
-    ok = in.crl.append(body);
+    ok = in.crl.assign(body);   // (the last crl-verify is the one OpenVPN uses)
+    in.crl_dir = false;
+    in.crl_revoked.clear();
   } else if (tag == "peer-fingerprint") {
     uint64_t c = 0;
     StringView l;
@@ -272,6 +301,47 @@ bool auth_file(Importer& in, StringView directive, StringView name, String* user
   const bool ok = user_and_password(text.view(), user, password);
   wipe(text);
   return ok || fail(why, "out of memory");
+}
+
+// A canonical decimal serial number, as OpenSSL's BN_bn2dec writes one ("0", "1234", "-5"): the only names crl-verify dir can match.
+bool decimal_serial_name(StringView name) {
+  const bool negative = name.starts_with('-');
+  if (negative) name = name.substr(1);
+  if (name.empty() || name.size() > 320 || (name[0] == '0' && (name.size() > 1 || negative))) return false;   // (no "-0", no leading zeros)
+  bool digits = true;
+  for (char ch : name) digits &= uint32_t(ch - '0') < 10;
+  return digits;
+}
+
+// crl-verify folder dir: the server's certificate (and each one above it) is refused when the folder has a file named by its serial number
+// in decimal (OpenVPN's verify_check_crl_dir). The names are read now and kept in the profile.
+bool crl_folder(Importer& in, StringView name, String* why) {
+  String path(in.allocator), reason(in.allocator);
+  const auto refuse = [&](StringView what) {
+    (void)(reason.append("the folder \"") && reason.append(name) && reason.append("\" that crl-verify names ") && reason.append(what));
+    return fail(why, reason.view());
+  };
+  if (!in.files) return refuse("cannot be read here");
+  if (!resolve_path(in.dir.view(), name, &path)) return refuse("cannot be found: the configuration's folder is not known");
+  List<String> names(in.allocator);
+  switch (in.files->list(path.view(), &names)) {
+    case IVpnImportFiles::Status::Ok: break;
+    case IVpnImportFiles::Status::NotFound: return refuse("is not there (it must be next to the configuration, or where the path says)");
+    case IVpnImportFiles::Status::TooLarge: return refuse("holds too many files");
+    case IVpnImportFiles::Status::Unreadable: return refuse("could not be read");
+  }
+  in.crl_revoked.clear();
+  for (const String& entry : names) {
+    if (!decimal_serial_name(entry.view())) continue;   // (a file that no serial number can name)
+    if (in.crl_revoked.size() + entry.size() + 1 > VpnSettings::kMaxValueBytes) [[unlikely]]
+      return refuse("names more revoked certificates than a profile can keep (64 KiB of serial numbers)");
+    if (!add_line(&in.crl_revoked, entry.view())) [[unlikely]] return fail(why, "out of memory");
+  }
+  in.crl_dir = true;
+  in.crl.clear();
+  if (!note(in, "crl-verify dir: the revoked serial numbers were read from the folder now; use Import Again... when it changes")) [[unlikely]]
+    return fail(why, "out of memory");
+  return true;
 }
 
 // One directive (the words of its line), in the configuration (ce = &in.global) or in a <connection> block.
@@ -430,14 +500,36 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     ok = in.verify_hash.assign(w[1]);
     in.verify_hash_algorithm = n >= 3 && w[2].equals_ignore_case("SHA256") ? "SHA256" : "SHA1";
   } else if (name == "crl-verify") {
-    if (n < 2) [[unlikely]] return fail(why, "crl-verify needs a file");
-    if (n >= 3 && w[2] == "dir")
-      return fail(why, "crl-verify with a folder of CRLs (dir) is not supported: give the CRL file, or the CRLs inline as <crl-verify>");
-    String text(in.allocator);
-    if (!file_text(1, &text)) return false;
-    ok = in.crl.append(text.view());
+    // crl-verify file|[inline] | crl-verify folder dir (the last one given is the one used)
+    if (n < 2 || n > 3 || (n == 3 && w[2] != "dir")) [[unlikely]] return fail(why, "crl-verify must be \"file\" or \"folder dir\"");
+    if (n == 3) {
+      if (!crl_folder(in, w[1], why)) return false;
+    } else {
+      if (w[1] == "[inline]") return true;
+      String text(in.allocator);
+      if (!file_text(1, &text)) return false;
+      ok = in.crl.assign(text.view());
+      in.crl_dir = false;
+      in.crl_revoked.clear();
+    }
   } else if (name == "tls-cipher") {
-    ok = n >= 2 && in.tls_cipher.assign(w[1]);
+    TlsCipherChoice check;
+    const char* reason = "";
+    if (n != 2) [[unlikely]] return fail(why, "tls-cipher needs one list");
+    if (!parse_tls_cipher(w[1], &check, &reason)) [[unlikely]] return fail(why, reason);
+    ok = in.tls_cipher.assign(w[1]);
+  } else if (name == "tls-groups") {
+    TlsGroupChoice check;
+    const char* reason = "";
+    if (n != 2) [[unlikely]] return fail(why, "tls-groups needs one list");
+    if (!parse_tls_groups(w[1], &check, &reason)) [[unlikely]] return fail(why, reason);
+    ok = in.tls_groups.assign(w[1]);
+    if (ok && check.left_out) ok = note(in, "tls-groups names groups this system does not have (X448, finite-field, brainpool or other curves): they are not offered");
+  } else if (name == "link-mtu" || name == "tun-mtu-extra") {
+    if (n != 2 || !number(w[1], &v) || (name == "link-mtu" && v == 0)) [[unlikely]] return fail(why, "link-mtu / tun-mtu-extra needs a size");
+    if (v > 65535) [[unlikely]] return fail(why, "link-mtu / tun-mtu-extra is too large");
+    if (name == "link-mtu") ce->link_mtu = v;
+    else ce->mtu_extra = v;
   } else if (name == "tls-ciphersuites") {
     ok = n >= 2 && in.tls_ciphersuites.assign(w[1]);
   } else if (name == "tls-version-min") {
@@ -515,6 +607,8 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
   } else if (name == "http-proxy" || name == "socks-proxy") {
     if (n < 2) [[unlikely]] return fail(why, "the proxy needs a host");
     const bool http = name == "http-proxy";
+    if (http && n < 3) [[unlikely]] return fail(why, "http-proxy port number not defined");
+    if (n > (http ? 5 : 4)) [[unlikely]] return fail(why, "the proxy line has too many words");
     if (n >= 3 && (!number(w[2], &v) || v == 0 || v > 65535)) [[unlikely]] return fail(why, "the proxy's port is not a port number");
     ok = ce->proxy.assign(w[1]) && (n < 3 || (ce->proxy.push_back(' ') && ce->proxy.append(w[2])));
     ce->proxy_kind = http ? "http" : "socks";
@@ -522,29 +616,41 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     const StringView third = n >= 4 ? w[3] : StringView();
     String user(in.allocator), password(in.allocator);
     if (!(http && (third == "auto" || third == "auto-nct")) && !auth_file(in, name, third, &user, &password, why)) return false;
-    if (!user.empty()) {
-      if (!in.proxy_user.empty() && (in.proxy_user.view() != user.view() || in.proxy_password.view() != password.view())) {
-        wipe(password);
-        return fail(why, "the <connection> blocks sign in to their proxies with different user names or passwords, which is not supported");
-      }
-      ok = in.proxy_user.assign(user.view()) && in.proxy_password.assign(password.view());
-    }
+    // (this connection's own: OpenVPN reads the auth file when it connects through the proxy; "stdin" or no file: asked for if needed)
+    wipe(ce->proxy_password);
+    ok = ok && ce->proxy_user.assign(user.view()) && ce->proxy_password.assign(password.view());
     wipe(password);
     if (http) {
-      if (third == "auto") in.proxy_auth = "";
-      else if (third == "auto-nct") in.proxy_auth = "auto-nct";
-      else if (!third.empty()) in.proxy_auth = "basic";   // (an auth file: Basic unless the method says otherwise)
-      if (n >= 5) {
-        if (w[4] == "none") in.proxy_auth = "none";
-        else if (w[4] == "basic") in.proxy_auth = "basic";
-        else if (w[4] == "ntlm") in.proxy_auth = "ntlm";
-        else if (w[4] == "ntlm2") in.proxy_auth = "ntlm2";
-        else if (w[4] == "digest") in.proxy_auth = "";   // (Digest is what the proxy asks for)
-        else [[unlikely]] return fail(why, "the HTTP proxy's authentication method must be none, basic, ntlm or ntlm2");
+      // OpenVPN 2.6's http-proxy: auto / auto-nct set auth-retry (what the proxy asks for, once it asks; auto-nct never Basic); an auth file
+      // sets the method, Basic unless the next word names another; with neither the method is none: a proxy that asks for a sign-in
+      // fails the attempt ("no support for proxy authentication method")
+      if (third == "auto" || third == "auto-nct") {
+        ce->proxy_retry = third == "auto" ? "auto" : "auto-nct";
+      } else if (!third.empty()) {
+        ce->proxy_method = "basic";
+        if (n >= 5) {
+          if (w[4] == "none") ce->proxy_method = "none";
+          else if (w[4] == "basic") ce->proxy_method = "basic";
+          else if (w[4] == "ntlm") ce->proxy_method = "ntlm";
+          else if (w[4] == "ntlm2") ce->proxy_method = "ntlm2";
+          else [[unlikely]] return fail(why, "unknown HTTP authentication method: the HTTP proxy's method must be none, basic, ntlm or ntlm2");
+        }
+      } else {
+        ce->proxy_method = "none";
       }
+    } else {
+      // (SOCKS: with an auth file, even "stdin", the user name and password method is offered as well; without one only no authentication)
+      ce->proxy_method = third.empty() ? "none" : nullptr;
+      ce->proxy_retry = third.empty() ? nullptr : "auto";
     }
   } else if (name == "http-proxy-user-pass") {
-    if (!auth_file(in, name, n >= 2 ? w[1] : StringView(), &in.proxy_user, &in.proxy_password, why)) return false;
+    if (n != 2) [[unlikely]] return fail(why, "http-proxy-user-pass needs a file (or [inline] and a <http-proxy-user-pass> block)");
+    if (w[1] != "[inline]") {
+      wipe(in.up_password);
+      in.up_user.clear();
+      if (!auth_file(in, name, w[1], &in.up_user, &in.up_password, why)) return false;
+      in.up_given = true;
+    }
   } else if (name == "static-challenge") {
     if (n < 2) [[unlikely]] return fail(why, "static-challenge needs a text");
     ok = in.static_challenge.assign(w[1]);
@@ -627,8 +733,8 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
   } else if (name == "up" || name == "down" || name == "route-up" || name == "route-pre-down" || name == "ipchange" || name == "tls-verify" ||
              name == "auth-user-pass-verify" || name == "client-connect" || name == "learn-address") {
     ok = note(in, name, " was left out: scripts are not run (the system sets the addresses, routes and DNS servers itself)");
-  } else if (name == "tls-groups" || name == "ecdh-curve") {
-    ok = note(in, name, " was left out: the key exchange groups offered are always X25519, P-256 and P-384");
+  } else if (name == "ecdh-curve") {
+    ok = note(in, name, " was left out: OpenVPN uses it only on a server (a client chooses its groups with tls-groups)");
   } else if (name == "http-proxy-option") {
     ok = note(in, name, " was left out: the HTTP proxy is sent the standard CONNECT request");
   } else if (name == "local" || name == "lport" || name == "bind") {
@@ -637,7 +743,7 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     // what a client has nothing to keep of (or does in any case)
     static constexpr const char* kQuiet[] = {
         "client", "pull", "tls-client", "nobind", "persist-key", "persist-tun", "persist-remote-ip", "persist-local-ip", "resolv-retry", "verb", "mute",
-        "mute-replay-warnings", "float", "user", "group", "script-security", "sndbuf", "rcvbuf", "mtu-disc", "link-mtu", "tun-mtu-extra",
+        "mute-replay-warnings", "float", "user", "group", "script-security", "sndbuf", "rcvbuf", "mtu-disc",
         "auth-retry", "route-delay", "route-method", "ip-win32", "dhcp-renew", "dhcp-release", "register-dns", "block-outside-dns", "windows-driver",
         "allow-recursive-routing", "machine-readable-output", "suppress-timestamps", "status", "status-version", "log", "log-append", "writepid",
         "daemon", "management", "management-hold", "management-query-passwords", "management-query-proxy", "management-query-remote", "tun-ipv6",
@@ -690,10 +796,15 @@ bool parse_lines(Importer& in, StringView text, Connection* ce, bool in_block, S
   return true;
 }
 
+bool append_quoted(String* line, StringView text);
+
 // The options a server line in openvpn_remotes gives of its own: what `c` has that `first` (the profile's) does not.
 bool spell_differences(Importer& in, const Connection& c, const Connection& first, uint32_t index, String* line, ImportSecretSink secret, void* context, String* why) {
   bool ok = true;
-  const bool proxy_differs = (c.proxy_kind == nullptr) != (first.proxy_kind == nullptr) ||
+  // its proxy's own sign-in, when it is not the profile's (the first server's): its method, user name and the secret with its password
+  const bool credentials_differ = c.proxy_kind && (!first.proxy_kind || StringView(c.proxy_auth_setting()) != StringView(first.proxy_auth_setting()) ||
+                                                   c.proxy_user.view() != first.proxy_user.view() || c.proxy_password.view() != first.proxy_password.view());
+  const bool proxy_differs = credentials_differ || (c.proxy_kind == nullptr) != (first.proxy_kind == nullptr) ||
                              (c.proxy_kind && (StringView(c.proxy_kind) != StringView(first.proxy_kind) || c.proxy.view() != first.proxy.view()));
   if (proxy_differs) {
     if (!c.proxy_kind) {
@@ -707,6 +818,20 @@ bool spell_differences(Importer& in, const Connection& c, const Connection& firs
            (n >= 2 ? line->append(words[1]) : line->append(http ? "8080" : "1080"));
     }
   }
+  if (credentials_differ) {
+    const StringView method = c.proxy_auth_setting();
+    ok = ok && line->append(" proxy-auth ") && line->append(method.empty() ? StringView("auto") : method);
+    if (ok && !c.proxy_user.empty()) ok = line->append(" proxy-user ") && append_quoted(line, c.proxy_user.view());
+    if (ok && !c.proxy_password.empty()) {
+      String secret_name(in.allocator);
+      ok = secret_name.append(secrets::kProxyPassword) && secret_name.push_back('_') && secret_name.append_uint(index + 1) && line->append(" proxy-password ") &&
+           line->append(secret_name.view());
+      if (ok && secret) secret(context, secret_name.view(), c.proxy_password.view());
+    }
+  }
+  if (c.link_mtu != first.link_mtu) ok = ok && line->append(" link-mtu ") && line->append_uint(c.link_mtu != kUnset ? c.link_mtu : 0);
+  if (c.mtu_extra != first.mtu_extra && c.mtu_extra != kUnset) ok = ok && line->append(" tun-mtu-extra ") && line->append_uint(c.mtu_extra);
+  if (c.mtu_extra != first.mtu_extra && c.mtu_extra == kUnset) ok = ok && line->append(" tun-mtu-extra -");
   const struct {
     const char* name;
     uint64_t mine, theirs;
@@ -742,6 +867,13 @@ bool spell_differences(Importer& in, const Connection& c, const Connection& firs
     }
   }
   return ok || fail(why, "out of memory");
+}
+
+// `text` as one word of a line split_words reads: in double quotes, with '\\' and '"' escaped.
+bool append_quoted(String* line, StringView text) {
+  bool ok = line->push_back('"');
+  for (char ch : text) ok = ok && ((ch != '\\' && ch != '"') || line->push_back('\\')) && line->push_back(ch);
+  return ok && line->push_back('"');
 }
 
 bool check_wrap_key(const char* mode, StringView key, allocators::IAllocator& a, String* why) {
@@ -790,6 +922,14 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
     }
   }
   if (servers.count() == 0) [[unlikely]] return fail(why, "the configuration names no server (remote)");
+  for (UniquePointer<Connection>& c : servers) {
+    if (c->mtu != kUnset && c->link_mtu != kUnset) [[unlikely]] return fail(why, "only one of --tun-mtu or --link-mtu may be defined");
+    // http-proxy-user-pass is what every HTTP proxy signs in with, whatever its own auth file says (OpenVPN's auth_file_up)
+    if (in.up_given && c->proxy_kind && StringView(c->proxy_kind) == "http") {
+      wipe(c->proxy_password);
+      if (!c->proxy_user.assign(in.up_user.view()) || !c->proxy_password.assign(in.up_password.view())) [[unlikely]] return fail(why, "out of memory");
+    }
+  }
 
   // the credentials
   if (!in.pkcs12.empty()) {
@@ -856,7 +996,7 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
       if (!hex || digits != 64) [[unlikely]] return fail(why, "peer-fingerprint holds something that is not a SHA-256 fingerprint");
     }
   }
-  if (!in.crl.empty()) {
+  if (!in.crl_dir && !in.crl.empty()) {
     List<UniquePointer<ByteBuffer>> crls(a);
     if (!crypto::pem_crls(in.crl.view(), a, &crls) || crls.count() == 0) [[unlikely]] return fail(why, "the CRL (crl-verify) holds no valid X509 CRL block");
   }
@@ -900,7 +1040,8 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
   ok = ok && s.set(keys::kNsCertType, in.ns_cert_type ? in.ns_cert_type : "") && s.set(keys::kRemoteCertKu, in.remote_cert_ku.view()) &&
        s.set(keys::kRemoteCertEku, in.remote_cert_eku.view()) && s.set(keys::kPeerFingerprint, in.fingerprints.view()) &&
        s.set(keys::kVerifyHash, in.verify_hash.view()) && s.set(keys::kVerifyHashAlgorithm, in.verify_hash_algorithm ? in.verify_hash_algorithm : "") &&
-       s.set(keys::kCrl, in.crl.view()) && s.set(keys::kTlsCipher, in.tls_cipher.view()) && s.set(keys::kTlsCiphersuites, in.tls_ciphersuites.view());
+       s.set(keys::kCrl, in.crl.view()) && s.set(keys::kCrlRevoked, in.crl_revoked.view()) && (!in.crl_dir || s.set_bool(keys::kCrlDir, true)) &&
+       s.set(keys::kTlsCipher, in.tls_cipher.view()) && s.set(keys::kTlsCiphersuites, in.tls_ciphersuites.view()) && s.set(keys::kTlsGroups, in.tls_groups.view());
   ok = ok && s.set(keys::kTlsVersionMin, in.tls_min ? in.tls_min : "") && s.set(keys::kTlsVersionMax, in.tls_max ? in.tls_max : "");
   ok = ok && s.set_bool(keys::kAuthUserPass, in.auth_user_pass) && s.set(network::vpn::keys::kUser, in.user.view());
   ok = ok && s.set(keys::kStaticChallenge, in.static_challenge.view()) && (in.static_challenge.empty() || s.set_bool(keys::kStaticChallengeEcho, in.static_echo));
@@ -926,13 +1067,13 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
   } numbers[] = {{keys::kRenegSeconds, in.reneg_sec}, {keys::kRenegBytes, in.reneg_bytes}, {keys::kRenegPackets, in.reneg_pkts},
                  {keys::kHandWindow, in.hand_window}, {keys::kTransitionWindow, in.tran_window}, {keys::kPing, in.ping},
                  {keys::kPingRestart, in.ping_restart}, {keys::kExplicitExitNotify, first.exit_notify}, {keys::kServerPollTimeout, first.poll_timeout},
-                 {keys::kConnectRetryMax, in.retry_rounds}};
+                 {keys::kConnectRetryMax, in.retry_rounds}, {keys::kLinkMtu, first.link_mtu}, {keys::kTunMtuExtra, first.mtu_extra}};
   for (const auto& number_setting : numbers)
     if (number_setting.value != kUnset) ok = ok && s.set_uint(number_setting.key, number_setting.value);
   if (first.proxy_kind) ok = ok && s.set(StringView(first.proxy_kind) == "http" ? keys::kHttpProxy : keys::kSocksProxy, first.proxy.view());
   bool any_proxy = false;
   for (const UniquePointer<Connection>& c : servers) any_proxy |= c->proxy_kind != nullptr;
-  if (any_proxy) ok = ok && s.set(keys::kHttpProxyUser, in.proxy_user.view()) && s.set(keys::kHttpProxyAuth, in.proxy_auth ? in.proxy_auth : "");
+  if (any_proxy) ok = ok && s.set(keys::kHttpProxyUser, first.proxy_user.view()) && s.set(keys::kHttpProxyAuth, first.proxy_kind ? first.proxy_auth_setting() : "");
   if (!ok) [[unlikely]] return fail(why, "a setting could not be stored (too long, or out of memory)");
   // the secrets
   if (secret) {
@@ -942,7 +1083,7 @@ bool import_openvpn_config(StringView text, StringView file_path, const IVpnImpo
     if (!wrap_key.empty() && in.wrap) secret(context, secrets::kTlsAuthKey, wrap_key);
     if (in.secret) secret(context, secrets::kTlsAuthKey, in.static_key.view());   // (static key mode keeps its key where the tls-auth key would be)
     if (!in.password.empty()) secret(context, secrets::kPassword, in.password.view());
-    if (!in.proxy_password.empty()) secret(context, secrets::kProxyPassword, in.proxy_password.view());
+    if (first.proxy_kind && !first.proxy_password.empty()) secret(context, secrets::kProxyPassword, first.proxy_password.view());
   }
   if (notes && !notes->assign(in.notes_text.view())) [[unlikely]] return fail(why, "out of memory");
   return true;

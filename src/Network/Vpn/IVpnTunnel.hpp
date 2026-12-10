@@ -177,6 +177,10 @@ class IVpnTunnel {
     (void)transport;
     return false;
   }
+  // True if the tunnel does its own connection retrying before it is first up (OpenVPN: round after round through its servers with
+  // connect-retry's pauses, connect-retry-max times or for ever). The manager then takes an Unreachable or Timeout failure before the
+  // tunnel was up as final, and does not add its own tries on top; a tunnel that was up and dropped is still connected again by it.
+  virtual bool retries_by_itself() const { return false; }
 
  protected:
   // (Not virtual, as in every interface of this OS: a UniquePointer made with make_as destroys the object as what it really is. A virtual
