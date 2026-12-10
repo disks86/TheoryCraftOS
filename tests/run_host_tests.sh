@@ -747,7 +747,7 @@ for t in "${WANTED[@]}"; do
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
                    src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp src/Network/Vpn/MsChapV2.cpp \
-                   src/Crypto/*.cpp ;;
+                   src/Network/Vpn/DhcpInform.cpp src/Crypto/*.cpp ;;
     VpnManagerTest) build_and_run VpnManagerTest tests/VpnManagerTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
@@ -780,18 +780,11 @@ for t in "${WANTED[@]}"; do
     VpnPppTest) build_and_run VpnPppTest tests/VpnPppTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
-                   src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp src/Network/Vpn/MsChapV2.cpp \
-                   src/Network/Vpn/Ppp/*.cpp src/Network/Vpn/Eap/*.cpp src/Network/Vpn/Pptp/*.cpp src/Network/Vpn/Sstp/*.cpp src/Network/Vpn/L2tp/*.cpp \
-                   src/Network/Vpn/Ipsec/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
-                   src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Media/Zlib.cpp src/Media/Lzs.cpp src/Media/Mppc.cpp \
-                   src/Crypto/*.cpp ;;
+                   $vpn_sources src/Crypto/*.cpp ;;
     VpnIkev2Test) build_and_run VpnIkev2Test tests/VpnIkev2Test.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
-                   src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp src/Network/Vpn/MsChapV2.cpp \
-                   src/Network/Vpn/Ipsec/*.cpp src/Network/Vpn/Eap/*.cpp src/Network/Ssh/SshKey.cpp src/Network/Ssh/SshSecurityKey.cpp src/Hardware/SecurityKey/*.cpp src/FileSystem/FileSystemTypes.cpp \
-                   src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp \
-                   src/Network/Tls/Tls13Client.cpp src/Media/Zlib.cpp src/Media/Lzs.cpp src/Crypto/*.cpp ;;
+                   $vpn_sources src/Crypto/*.cpp ;;
     IpsecAuthTest) build_and_run IpsecAuthTest tests/IpsecAuthTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \

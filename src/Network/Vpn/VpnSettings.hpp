@@ -46,6 +46,9 @@ constexpr const char* kAutoConnect = "auto_connect";     // "1": connect when th
 constexpr const char* kMtu = "mtu";                      // the largest inner packet (0 or absent: the protocol's own default)
 constexpr const char* kIgnoreServerDns = "ignore_server_dns";     // "1": do not use the DNS servers the server gives
 constexpr const char* kIgnoreServerRoutes = "ignore_server_routes";   // "1": do not add the routes the server pushes
+// IKEv2, SSTP, PPTP and L2TP: "1" (default, as Windows does): once connected, ask the server for split routes (DHCP options 249, 121, 33),
+// DNS servers and the DNS suffix with a DHCPINFORM through the tunnel (Windows RRAS answers it: DhcpInform.hpp); "0": do not ask.
+constexpr const char* kDhcpInform = "dhcp_inform";
 // The configuration file the connection was imported from (its full path): Import Again reads it, and the files it names, once more.
 constexpr const char* kImportedFrom = "imported_from";
 }  // namespace keys

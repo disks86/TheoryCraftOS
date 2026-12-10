@@ -28,6 +28,7 @@
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
+#include "VpnManagerBed.hpp"
 #include "Network/Tls/TlsSession.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
@@ -3665,6 +3666,69 @@ static void test_ikev2_addke_responder_parsers() {
   });
 }
 
+
+// ---------------------------------------------------------------- DHCPINFORM through the tunnel, run by the manager (Windows RRAS)
+
+// The IKEv2 tunnel under VpnManager against a server whose DHCP relay answers the DHCPINFORM through the tunnel (as RRAS does): the
+// routes of option 249, the DNS server and suffix are added while the connection is up and traffic to them goes into the tunnel. With
+// traffic selectors that leave out the broadcast address (a narrowed TSr), the DHCPINFORM cannot go and the log says so.
+static void test_ikev2_dhcp_inform() {
+  for (const bool narrowed : {false, true}) {
+    VpnBed bed;
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.split = narrowed;
+    Ikev2Server server(bed, cfg, false);
+    vpntest::DhcpInformServer dhcp;
+    dhcp.routes = {{198, 18, 0, 0, 15}, {172, 20, 0, 0, 16, 10, 99, 0, 1}};
+    dhcp.dns = {{10, 99, 0, 54}};
+    dhcp.domain = "ad.corp.example";
+    server.dhcp = &dhcp;
+    bed.server_poll = [&] { server.poll(); };
+    bed.server_send = [&](ConstByteView p) { return server.send_packet(p); };
+    VpnManagerBed m(bed, [](const TunnelEnvironment& e) { return make_ikev2_tunnel(e); });
+    m.prompter.password = cfg.psk;
+    VpnProfile p(m.a);
+    p.protocol = VpnProtocol::Ikev2;
+    CHECK(p.name.assign("RRAS IKEv2") && p.server.assign("203.0.113.5"));
+    CHECK(p.settings.set(vpn::keys::kAuth, "psk") && p.settings.set(vpn::keys::kFullTunnel, "0"));
+    m.manager.connect(m.add(p));
+    const bool up = m.run_until([&] { return m.state() == VpnState::Connected; }, 30000);
+    CHECK(up);
+    if (!up) {
+      m.dump();
+      return;
+    }
+    NetworkStack* vpn = m.vpn();
+    NetworkStack* phys = m.stacks.at(0);
+    if (narrowed) {
+      CHECK(m.run_until([&] { return m.logged("could not be sent through the tunnel"); }, 3000));
+      CHECK(dhcp.informs == 0 && m.manager.status().addresses.dns_count >= 1 && m.state() == VpnState::Connected);
+      CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 18, 0, 5))) == phys);
+      continue;
+    }
+    CHECK(m.run_until([&] { return m.logged("DHCPINFORM answered"); }, 3000));
+    CHECK(dhcp.informs == 1 && dhcp.last_ciaddr[0] == 10 && dhcp.last_ciaddr[1] == 99 && dhcp.last_ciaddr[3] == 2);
+    // the DHCPINFORM as Windows sends it: htype 8, the RAS adapter's address, "MSFT 5.0"
+    CHECK(!dhcp.messages.empty() && dhcp.messages[0][1] == 8 && dhcp.messages[0][29] == 0x53 && dhcp.messages[0][30] == 0x45);
+    const VpnStatus s = m.manager.status();
+    CHECK(s.state == VpnState::Connected && !s.full_tunnel);
+    CHECK(s.addresses.dns_count >= 1 && s.addresses.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 54)));
+    CHECK(s.addresses.domain_at(0) == "ad.corp.example");
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 19, 7, 7))) == vpn && m.stacks.route(IpAddress(Ipv4Address::make(172, 20, 0, 9))) == vpn);
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(93, 184, 216, 34))) == phys && m.stacks.dns_stack("dc.ad.corp.example") == vpn);
+    // traffic to a DHCP route goes through the tunnel: the server sees ESP carrying it
+    const int before = server.esp_in;
+    auto socket = vpn->udp_open(0);
+    const uint8_t hello[16] = {1, 2, 3};
+    CHECK(socket && socket->send_to(Ipv4Address::make(198, 18, 0, 5), 9, ConstByteView(hello)));
+    CHECK(m.run_until([&] { return server.esp_in > before; }, 2000));
+    m.manager.disconnect();
+    CHECK(m.run_until([&] { return m.state() == VpnState::Disconnected; }, 5000));
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 18, 0, 5))) == phys);
+  }
+}
+
 int main(int argc, char** argv) {
   static const struct {
     const char* name;
@@ -3680,6 +3744,7 @@ int main(int argc, char** argv) {
       {"test_identities", test_identities},
       {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
       {"test_ikev2_split_dns", test_ikev2_split_dns},
+      {"test_ikev2_dhcp_inform", test_ikev2_dhcp_inform},
       {"test_ikev2_eap_password_change", test_ikev2_eap_password_change},
       {"test_ikev2_psk_split", test_ikev2_psk_split},
       {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
