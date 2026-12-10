@@ -25,8 +25,9 @@
 //   IKE_AUTH      IDi, [CERT], CERTREQ, [IDr], [AUTH], CP (addresses, DNS, subnets, domain), SA, TSi, TSr
 //                 - EAP: the server signs first, the MSK then authenticates both ends (RFC 7296 2.16); methods without keys (GTC,
 //                   MD5) make the last AUTH payloads with SK_pi / SK_pr. EAP-MSCHAPv2 (an expired password changed: E=648, op 7);
-//                   EAP-TLS (RFC 5216, RFC 9190), PEAPv0 ([MS-PEAP]: MSCHAPv2 or GTC inside, crypto binding, fast reconnect on a
-//                   resumed session) and EAP-TTLS (RFC 5281: PAP or MSCHAPv2) through eap::TlsPeer, shared with PPP, which resumes
+//                   EAP-TLS (RFC 5216, RFC 9190), PEAPv0 ([MS-PEAP]: MSCHAPv2, GTC or EAP-TLS inside, crypto binding, fast
+//                   reconnect on a resumed session; no Statement of Health, as Windows 10 and later) and PEAPv1 (draft-josefsson-
+//                   pppext-eap-tls-eap-05, when the profile allows it) and EAP-TTLS (RFC 5281: PAP or MSCHAPv2) through eap::TlsPeer, shared with PPP, which resumes
 //                   TLS sessions from the manager's cache (RFC 9190 2.1.2); EAP-GTC; EAP-MD5 only when the profile names it
 //                 - CP: INTERNAL_IP4/IP6_ADDRESS, DNS, subnets, every INTERNAL_DNS_DOMAIN (split DNS, RFC 8598)
 //                 - PSK: AUTH = prf(prf(PSK, "Key Pad for IKEv2"), octets)
@@ -47,7 +48,8 @@
 //                 REDIRECTED_FROM; at most 5 redirects in 5 minutes. The new gateway must prove the configured identity.
 //   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
 //                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
-//                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered.
+//                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered:
+//                 it is defined by ITU-T V.44, whose text is not available here.
 //   childless     (RFC 6023) when the server announces CHILDLESS_IKEV2_SUPPORTED and the profile's `childless` allows it (by default
 //                 when the ESP proposals ask for PFS): IKE_AUTH carries no SA, TSi, TSr or IPCOMP_SUPPORTED, and the first ESP SA
 //                 follows in a CREATE_CHILD_SA with its own key exchange, still part of connecting
@@ -65,7 +67,12 @@
 //                 INVALID_SYNTAX. Simultaneous rekeys (RFC 9370 2.2.4's nonce rule) do not arise: a server CREATE_CHILD_SA that
 //                 collides with one of this end's, or with its IKE_FOLLOWUP_KE exchanges, is answered with TEMPORARY_FAILURE, and
 //                 this end starts no rekey while a series of the server's is waiting.
-//   not done      ML-KEM as the main key exchange.
+//   ML-KEM        (draft-ietf-ipsecme-ikev2-mlkem) as the main key exchange, in IKE_SA_INIT (this end sends the encapsulation key,
+//                 the server the ciphertext; INVALID_KE_PAYLOAD as for groups) and in CREATE_CHILD_SA rekeys of both SAs, both ways
+//                 (as the responder this end encapsulates, and a bad key is answered with INVALID_SYNTAX). ML-KEM-768 and -1024 are
+//                 left out of IKE_SA_INIT over UDP (the draft's 2.1: no IP fragmentation here); with nothing else left, TCP or a
+//                 configuration error. A malformed ciphertext in a rekey or IKE_FOLLOWUP_KE deletes the IKE SA, as the draft requires.
+//   not done      DHCPINFORM over the tunnel (Windows RRAS's split-tunnel routes, option 249); LZJH (above).
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
@@ -139,8 +146,8 @@ constexpr bool is_eap(AuthMethod m) { return m != AuthMethod::Psk && m != AuthMe
 // The EAP methods that run over TLS, and those that sign in with a password.
 constexpr bool eap_over_tls(AuthMethod m) { return m == AuthMethod::EapTls || m == AuthMethod::EapPeap || m == AuthMethod::EapTtls; }
 constexpr bool eap_password(AuthMethod m) { return is_eap(m) && m != AuthMethod::EapTls; }
-// The method inside PEAP (MS-CHAPv2 or GTC) or EAP-TTLS (MS-CHAPv2 or PAP).
-enum class EapInner : uint8_t { MsChapV2, Pap, Gtc };
+// The method inside PEAP (MS-CHAPv2, GTC or TLS) or EAP-TTLS (MS-CHAPv2 or PAP).
+enum class EapInner : uint8_t { MsChapV2, Pap, Gtc, Tls };
 constexpr uint8_t eap_type_of(AuthMethod m) {
   return m == AuthMethod::EapTls ? kEapTypeTls : m == AuthMethod::EapPeap ? eap::kTypePeap : m == AuthMethod::EapTtls ? eap::kTypeTtls
        : m == AuthMethod::EapGtc ? eap::kTypeGtc : m == AuthMethod::EapMd5 ? eap::kTypeMd5 : kEapTypeMsChapV2;
@@ -151,7 +158,7 @@ const char* auth_name(AuthMethod m, EapInner inner) {
     case AuthMethod::Psk: return "pre-shared key";
     case AuthMethod::Certificate: return "certificate";
     case AuthMethod::EapTls: return "EAP-TLS";
-    case AuthMethod::EapPeap: return inner == EapInner::Gtc ? "PEAP with EAP-GTC" : "PEAP with EAP-MSCHAPv2";
+    case AuthMethod::EapPeap: return inner == EapInner::Gtc ? "PEAP with EAP-GTC" : inner == EapInner::Tls ? "PEAP with EAP-TLS" : "PEAP with EAP-MSCHAPv2";
     case AuthMethod::EapTtls: return inner == EapInner::Pap ? "EAP-TTLS with PAP" : "EAP-TTLS with MS-CHAPv2";
     case AuthMethod::EapGtc: return "EAP-GTC";
     case AuthMethod::EapMd5: return "EAP-MD5";
@@ -329,6 +336,9 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool configure();
   bool load_secrets();
   void begin_handshake();
+  // Fills sa_init_proposals_ for the transport in use. False when nothing is left over UDP: the handshake then starts again over TCP
+  // (when `tcp` allows it) or fails.
+  [[nodiscard]] bool choose_sa_init_proposals();
   bool send_sa_init();
   void handle_sa_init_response(ConstByteView message, const Header& h);
   bool start_additional_ke();
@@ -395,6 +405,9 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool send_followup();
   void handle_followup_response(const Payloads& p);
   void followup_failed(StringView why);
+  // The IKE SA cannot go on (a key exchange of a rekey failed its checks): its Delete goes out, and the tunnel fails with `why` a moment
+  // later (draft-ietf-ipsecme-ikev2-mlkem 2.2), or at once when the Delete cannot be sent.
+  void abandon_ike(StringView why);
   void finish_rekey_ike(Followup& f);
   void finish_rekey_child(Followup& f);
   void finish_first_child(Followup& f);
@@ -444,6 +457,9 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   // configuration
   AuthMethod auth_ = AuthMethod::Psk;
   ProposalList ike_proposals_, esp_proposals_;
+  // What IKE_SA_INIT offers: ike_proposals_, over UDP without ML-KEM-768 and ML-KEM-1024 (draft-ietf-ipsecme-ikev2-mlkem 2.1: their
+  // IKE_SA_INIT needs IP fragmentation, which this end's IP layer does not do and which IKE fragmentation cannot replace).
+  ProposalList sa_init_proposals_;
   bool pfs_ = false;
   // Childless initiation (RFC 6023): the profile's choice, whether the server announced it, whether this IKE SA uses it, and what the
   // childless IKE_AUTH answer configured (used once the first ESP SA is up).
@@ -457,6 +473,11 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   StringView outer_identity_;   // PEAP / EAP-TTLS: the identity outside the tunnel (empty: eap_identity_)
   EapInner inner_ = EapInner::MsChapV2;
   bool require_binding_ = false;   // PEAP: refuse a server that sends no cryptobinding TLV
+  uint8_t peap_max_version_ = 0;   // PEAP: the highest version spoken (peap_version)
+  bool peap_v1_eap_label_ = false; // PEAPv1: keys with "client EAP encryption" (peap_v1_label eap)
+  // EAP methods that sign in with the password, and those with this computer's certificate (EAP-TLS, PEAP with EAP-TLS inside).
+  bool needs_password() const { return eap_password(auth_) && !(auth_ == AuthMethod::EapPeap && inner_ == EapInner::Tls); }
+  bool uses_client_certificate() const { return auth_ == AuthMethod::EapTls || (auth_ == AuthMethod::EapPeap && inner_ == EapInner::Tls); }
   CertificateSet local_certs_;
   LocalKey key_;
   StringView ca_pem_, server_name_;
@@ -479,7 +500,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
 
   // handshake
   uint64_t spi_i_ = 0;
-  DhKey dh_;
+  KeyExchange dh_;   // IKE_SA_INIT's key exchange: a Diffie-Hellman group or ML-KEM
   uint8_t ni_[kNonceBytes] = {}, nr_[256] = {};
   uint32_t nr_bytes_ = 0;
   DhGroup group_ = DhGroup::None;
@@ -547,7 +568,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
     Datagrams datagrams;
     uint64_t first_ms = 0, next_ms = 0;
     uint32_t tries = 0;
-    DhKey dh;
+    KeyExchange dh;   // a rekey's key exchange (a group or ML-KEM)
     uint8_t nonce[kNonceBytes] = {};
     uint32_t new_spi = 0, old_spi = 0;
     uint16_t new_cpi = 0;
@@ -609,6 +630,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   UniquePointer<Followup> followup_, answering_;
   uint32_t followup_failures_ = 0;   // this end's series that failed in a row
   uint64_t give_up_at_ms_ = 0;       // when the tunnel fails after they failed too often (the IKE SA's delete sent)
+  char give_up_why_[160] = {};       // and why
   bool want_dpd_ = false, want_rekey_child_ = false, want_create_child_ = false, want_rekey_ike_ = false;
   uint32_t want_delete_child_ = 0;   // this end's inbound SPI of a replaced child, to delete
   bool want_delete_old_ike_ = false, stopping_ = false;
@@ -759,8 +781,9 @@ bool Ikev2Tunnel::configure() {
   if (auth_ == AuthMethod::EapPeap) {
     if (inner.empty() || inner.equals_ignore_case("mschapv2") || inner.equals_ignore_case("eap-mschapv2")) inner_ = EapInner::MsChapV2;
     else if (inner.equals_ignore_case("gtc") || inner.equals_ignore_case("eap-gtc")) inner_ = EapInner::Gtc;
+    else if (inner.equals_ignore_case("tls") || inner.equals_ignore_case("eap-tls")) inner_ = EapInner::Tls;
     else {
-      fail(TunnelError::Configuration, "PEAP's inner method must be mschapv2 or gtc");
+      fail(TunnelError::Configuration, "PEAP's inner method must be mschapv2, gtc or tls");
       return false;
     }
   } else if (auth_ == AuthMethod::EapTtls) {
@@ -773,14 +796,28 @@ bool Ikev2Tunnel::configure() {
   }
   outer_identity_ = s.get(ipsec::keys::kEapAnonymousIdentity).trimmed();
   require_binding_ = s.get_bool(ipsec::keys::kPeapCryptobinding, false);
-  if (eap_password(auth_) && user_.empty()) {
+  const StringView peap_version = s.get(ipsec::keys::kPeapVersion).trimmed();
+  if (peap_version.empty() || peap_version.equals("0")) peap_max_version_ = 0;
+  else if (peap_version.equals("1")) peap_max_version_ = 1;
+  else {
+    fail(TunnelError::Configuration, "peap_version must be 0 or 1");
+    return false;
+  }
+  const StringView label = s.get(ipsec::keys::kPeapV1Label).trimmed();
+  if (label.empty() || label.equals_ignore_case("peap")) peap_v1_eap_label_ = false;
+  else if (label.equals_ignore_case("eap")) peap_v1_eap_label_ = true;
+  else {
+    fail(TunnelError::Configuration, "peap_v1_label must be peap or eap");
+    return false;
+  }
+  if (needs_password() && user_.empty()) {
     Line l;
     l << auth_name(auth_, inner_) << " needs a user name";
     fail(TunnelError::Configuration, l.view());
     return false;
   }
-  if (auth_ == AuthMethod::EapTls && s.get(vpn::keys::kClientCertificate).empty()) {
-    fail(TunnelError::Configuration, "EAP-TLS needs a client certificate");
+  if (uses_client_certificate() && s.get(vpn::keys::kClientCertificate).empty()) {
+    fail(TunnelError::Configuration, auth_ == AuthMethod::EapTls ? "EAP-TLS needs a client certificate" : "PEAP with EAP-TLS needs a client certificate");
     return false;
   }
   return true;
@@ -788,7 +825,7 @@ bool Ikev2Tunnel::configure() {
 
 bool Ikev2Tunnel::load_secrets() {
   String text(alloc_);
-  if (eap_password(auth_)) {
+  if (needs_password()) {
     if (!env_.secrets || !env_.secrets->secret(secrets::kPassword, &text)) {
       fail(TunnelError::Cancelled, "no password was given");
       return false;
@@ -817,7 +854,7 @@ bool Ikev2Tunnel::load_secrets() {
       fail(TunnelError::Configuration, "the pre-shared key cannot be read");
       return false;
     }
-  } else if (auth_ == AuthMethod::EapTls) {
+  } else if (uses_client_certificate()) {
     const StringView cert = env_.profile->settings.get(vpn::keys::kClientCertificate);
     if (!env_.secrets || !env_.secrets->secret(secrets::kPrivateKey, &text)) {
       fail(TunnelError::Cancelled, "no private key was given");
@@ -937,7 +974,8 @@ void Ikev2Tunnel::begin_handshake() {
     local_id_from_address_ = true;
   }
   spi_i_ = new_spi64();
-  group_ = ike_proposals_.items[0].groups[0];
+  if (!choose_sa_init_proposals()) return;
+  group_ = sa_init_proposals_.items[0].groups[0];
   if (!env_.random->fill(ByteView(ni_))) {
     fail(TunnelError::Internal, "no random numbers");
     return;
@@ -960,8 +998,46 @@ void Ikev2Tunnel::begin_handshake() {
 
 // ---------------------------------------------------------------- IKE_SA_INIT
 
+bool Ikev2Tunnel::choose_sa_init_proposals() {
+  sa_init_proposals_ = ike_proposals_;
+  if (transport_.tcp()) return true;
+  // draft-ietf-ipsecme-ikev2-mlkem 2.1: over UDP, without path MTU discovery, ML-KEM-768 and ML-KEM-1024 SHOULD NOT be used in
+  // IKE_SA_INIT (its 1184 and 1568-byte KE payloads make a message larger than the usual path MTU, and IKE fragmentation, RFC 7383, does
+  // not cover IKE_SA_INIT). This end's IP layer neither fragments nor reassembles, so over UDP they are left out of IKE_SA_INIT; the
+  // rekeys (CREATE_CHILD_SA, which IKE fragmentation covers) still offer them. ML-KEM-512 (808 bytes) is kept.
+  ProposalList kept;
+  bool dropped = false;
+  for (uint32_t i = 0; i < ike_proposals_.count; ++i) {
+    Proposal p = ike_proposals_.items[i];
+    p.group_count = 0;
+    for (uint32_t g = 0; g < ike_proposals_.items[i].group_count; ++g) {
+      const DhGroup group = ike_proposals_.items[i].groups[g];
+      const bool big = group == DhGroup::MlKem768 || group == DhGroup::MlKem1024;
+      dropped |= big;
+      if (!big) p.groups[p.group_count++] = group;
+    }
+    if (p.group_count) kept.items[kept.count++] = p;
+  }
+  if (kept.count) {
+    sa_init_proposals_ = kept;
+    if (dropped) log("IKEv2: ML-KEM-768 and ML-KEM-1024 are not offered in IKE_SA_INIT over UDP (too large without IP fragmentation; tcp = fallback "
+                     "or always carries them); rekeys offer them");
+    return true;
+  }
+  if (tcp_mode_ != TcpMode::Off) {
+    log("IKEv2: the IKE proposals' only key exchanges are ML-KEM-768 or ML-KEM-1024, too large for IKE_SA_INIT over UDP; using TCP (RFC 9329)");
+    tcp_chosen_ = true;
+    transport_.close();
+    begin_handshake();
+    return false;
+  }
+  fail(TunnelError::Configuration, "ML-KEM-768 and ML-KEM-1024 as IKE_SA_INIT's key exchange need IKE over TCP (set tcp to fallback or always) or a "
+                                   "smaller group in the ike proposals: UDP cannot carry them without IP fragmentation");
+  return false;
+}
+
 bool Ikev2Tunnel::send_sa_init() {
-  if (!dh_.generate(group_, *env_.random)) {
+  if (!dh_.generate(static_cast<uint16_t>(group_), *env_.random)) {
     fail(TunnelError::Internal, "no Diffie-Hellman key");
     return false;
   }
@@ -971,7 +1047,7 @@ bool Ikev2Tunnel::send_sa_init() {
   if (cookie_.size()) {
     ok &= build_notify(&body_, 0, {}, kNotifyCookie, cookie_.view()) && chain.add(kPayloadNotify, body_.view());
   }
-  ok &= build_sa(&body_, kProtocolIke, ike_proposals_, {}, true, true) && chain.add(kPayloadSa, body_.view());
+  ok &= build_sa(&body_, kProtocolIke, sa_init_proposals_, {}, true, true) && chain.add(kPayloadSa, body_.view());
   uint8_t ke_head[4] = {0, 0, 0, 0};
   put16(ke_head, static_cast<uint32_t>(group_));
   ok &= chain.add2(kPayloadKe, ConstByteView(ke_head), dh_.public_value());
@@ -1068,8 +1144,8 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
       if (n.data.size() != 2) return;
       const DhGroup wanted = static_cast<DhGroup>(get16(n.data.data()));
       bool offered = false;
-      for (uint32_t k = 0; k < ike_proposals_.count; ++k)
-        for (uint32_t g = 0; g < ike_proposals_.items[k].group_count; ++g) offered |= ike_proposals_.items[k].groups[g] == wanted;
+      for (uint32_t k = 0; k < sa_init_proposals_.count; ++k)
+        for (uint32_t g = 0; g < sa_init_proposals_.items[k].group_count; ++g) offered |= sa_init_proposals_.items[k].groups[g] == wanted;
       if (!offered || wanted == group_ || ++ke_retries_ > 2) {
         fail(TunnelError::Unsupported, "the server wants a Diffie-Hellman group that was not offered");
         return;
@@ -1099,7 +1175,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   Suite suite;
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
-  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || suite.group != group_) {
+  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, sa_init_proposals_, true, &suite, spi, &spi_bytes, true) || suite.group != group_) {
     fail(TunnelError::Protocol, "the server chose an IKE proposal that was not offered");
     return;
   }
@@ -1108,8 +1184,9 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
     return;
   }
   uint8_t shared[kMaxDhSharedBytes];
-  const uint32_t shared_bytes = dh_shared_bytes(group_);
-  if (!dh_.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
+  const uint32_t shared_bytes = dh_.shared_bytes();
+  // (ML-KEM: FIPS 203 7.3's ciphertext check, its length, comes first; a bad one ends the attempt, draft-ietf-ipsecme-ikev2-mlkem 2.2)
+  if (!dh_.complete(ke->body.subview(4), ByteView(shared))) {
     fail(TunnelError::Protocol, "the server's Diffie-Hellman value is invalid");
     return;
   }
@@ -1888,12 +1965,15 @@ bool Ikev2Tunnel::handle_eap_tls(ConstByteView data, uint8_t identifier) {
     c.wall_clock = env_.wall_clock;
     c.wall_clock_context = env_.wall_clock_context;
     c.random = env_.random;
-    // (PEAP and EAP-TTLS: no client certificate; the password signs in inside the tunnel.)
+    // (PEAP and EAP-TTLS: no client certificate in the outer TLS; the password, or with PEAP-TLS the certificate, signs in inside.)
     c.identity = auth_ == AuthMethod::EapTls ? &identity_ : nullptr;
+    c.inner_identity = auth_ == AuthMethod::EapPeap && inner_ == EapInner::Tls ? &identity_ : nullptr;
     c.server_check = this;
     c.inner = this;
     c.ttls = this;
-    c.inner_type = inner_ == EapInner::Gtc ? eap::kTypeGtc : eap::kTypeMsChapV2;
+    c.inner_type = inner_ == EapInner::Gtc ? eap::kTypeGtc : inner_ == EapInner::Tls ? eap::kTypeTls : eap::kTypeMsChapV2;
+    c.peap_max_version = peap_max_version_;
+    c.peap_v1_eap_label = peap_v1_eap_label_;
     c.fragment_bytes = kEapTlsFragment;
     c.require_crypto_binding = require_binding_;
     // (RFC 9190 2.1.2, 5.7, RFC 9427 2.3: resumed with a ticket or session of an earlier sign-in of this profile to this server; the
@@ -1969,8 +2049,11 @@ bool Ikev2Tunnel::eap_tls_succeeded() {
   have_msk_ = true;
   Line l;
   l << "IKEv2: " << auth_name(auth_, inner_) << " succeeded";
-  if (auth_ == AuthMethod::EapPeap)
-    l << (eap_tls_->fast_reconnect() ? " (fast reconnect)" : "") << (eap_tls_->crypto_bound() ? ", crypto binding checked" : ", without crypto binding");
+  if (auth_ == AuthMethod::EapPeap) {
+    l << (eap_tls_->peap_version() == 1 ? " (PEAPv1)" : "") << (eap_tls_->fast_reconnect() ? " (fast reconnect)" : "")
+      << (eap_tls_->crypto_bound() ? ", crypto binding checked" : ", without crypto binding");
+    if (!eap_tls_->inner_description().empty()) l << "; inside: " << eap_tls_->inner_description();
+  }
   log(l.view());
   eap_tls_ = UniquePointer<eap::TlsPeer>();
   return true;
@@ -3041,7 +3124,7 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
   // The material for the new SA's keys, and the link of the first IKE_FOLLOWUP_KE when additional key exchanges were chosen.
   UniquePointer<Followup> f = UniquePointer<Followup>::make(alloc_);
   if (!f) [[unlikely]] return;
-  DhKey dh;
+  KeyExchange dh;
   uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   auto key_exchange = [&](DhGroup group) -> bool {   // false: answered with an error
@@ -3055,11 +3138,13 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
       (void)respond_notify(sa, h, kNotifyInvalidKePayload, ConstByteView(g));
       return false;
     }
-    shared_bytes = dh_shared_bytes(group);
-    if (!dh.generate(group, *env_.random) || !dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
+    // (A group's value off the curve or out of range, or an ML-KEM encapsulation key that fails FIPS 203 7.2's checks: INVALID_SYNTAX,
+    // as draft-ietf-ipsecme-ikev2-mlkem 2.2 says; ML-KEM encapsulates with fresh randomness each time, its section 3.)
+    if (!dh.respond(static_cast<uint16_t>(group), *env_.random, ke->body.subview(4), ByteView(shared))) {
       (void)respond_notify(sa, h, kNotifyInvalidSyntax, {});
       return false;
     }
+    shared_bytes = dh.shared_bytes();
     return true;
   };
   if (in.items[0].protocol == kProtocolIke) {
@@ -3313,7 +3398,7 @@ bool Ikev2Tunnel::start_rekey_child(bool create) {
     for (uint32_t i = 0; i < esp_proposals_.count && group == DhGroup::None; ++i)
       if (esp_proposals_.items[i].group_count) group = esp_proposals_.items[i].groups[0];
     if (child_group_ != DhGroup::None) group = child_group_;
-    if (!pending_.dh.generate(group, *env_.random)) [[unlikely]] return false;
+    if (!pending_.dh.generate(static_cast<uint16_t>(group), *env_.random)) [[unlikely]] return false;
   }
   build_.clear();
   ChainBuilder chain(build_);
@@ -3383,10 +3468,10 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
   uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   if (pfs_) {
-    shared_bytes = dh_shared_bytes(suite.group);
-    if (!ke || ke->body.size() < 4 || get16(ke->body.data()) != static_cast<uint32_t>(suite.group) || suite.group != pending_.dh.group() ||
-        !pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
-      fail(TunnelError::Protocol, "the server's key exchange for an ESP rekey is invalid");
+    shared_bytes = pending_.dh.shared_bytes();
+    if (!ke || ke->body.size() < 4 || get16(ke->body.data()) != static_cast<uint32_t>(suite.group) || static_cast<uint16_t>(suite.group) != pending_.dh.method() ||
+        !pending_.dh.complete(ke->body.subview(4), ByteView(shared))) {
+      abandon_ike("the server's key exchange for an ESP rekey is invalid");
       return;
     }
     pending_.dh.wipe();
@@ -3505,11 +3590,11 @@ void Ikev2Tunnel::handle_first_child_response(const Payloads& p) {
   uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   if (pfs_) {
-    shared_bytes = dh_shared_bytes(suite.group);
-    if (!ke || ke->body.size() < 4 || get16(ke->body.data()) != static_cast<uint32_t>(suite.group) || suite.group != pending_.dh.group() ||
-        !pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) [[unlikely]] {
+    shared_bytes = pending_.dh.shared_bytes();
+    if (!ke || ke->body.size() < 4 || get16(ke->body.data()) != static_cast<uint32_t>(suite.group) || static_cast<uint16_t>(suite.group) != pending_.dh.method() ||
+        !pending_.dh.complete(ke->body.subview(4), ByteView(shared))) [[unlikely]] {
       pending_.dh.wipe();
-      fail(TunnelError::Protocol, "the server's key exchange for the first ESP SA is invalid");
+      abandon_ike("the server's key exchange for the first ESP SA is invalid");
       return;
     }
     pending_.dh.wipe();
@@ -3561,7 +3646,7 @@ bool Ikev2Tunnel::start_rekey_ike() {
   pending_.new_ike_spi = new_spi64();
   if (!env_.random->fill(ByteView(pending_.nonce))) [[unlikely]] return false;
   const DhGroup group = group_ != DhGroup::None ? group_ : ike_->suite.group;
-  if (!pending_.dh.generate(group, *env_.random)) [[unlikely]] return false;
+  if (!pending_.dh.generate(static_cast<uint16_t>(group), *env_.random)) [[unlikely]] return false;
   build_.clear();
   ChainBuilder chain(build_);
   uint8_t spi[8];
@@ -3579,8 +3664,13 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
     Notify n;
     if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || !notify_is_error(n.type)) continue;
     pending_.dh.wipe();
-    if (n.type == kNotifyInvalidKePayload && n.data.size() == 2) {
-      group_ = static_cast<DhGroup>(get16(n.data.data()));
+    bool offered = false;
+    const DhGroup wanted = n.data.size() == 2 ? static_cast<DhGroup>(get16(n.data.data())) : DhGroup::None;
+    for (uint32_t k = 0; k < ike_proposals_.count; ++k)
+      for (uint32_t g = 0; g < ike_proposals_.items[k].group_count; ++g) offered |= ike_proposals_.items[k].groups[g] == wanted;
+    if (n.type == kNotifyInvalidKePayload && offered && wanted != group_) {
+      // (RFC 7296 1.3: the KE again with the group, or ML-KEM, that the server names, if this end offered it)
+      group_ = wanted;
       ike_rekey_at_ms_ = env_.transport->now_ms();
     } else {
       ike_rekey_at_ms_ = env_.transport->now_ms() + 10000;
@@ -3598,15 +3688,16 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
   if (!sa || !nonce || !ke || nonce->body.size() < 16 || nonce->body.size() > 256 || ke->body.size() < 4 || !parse_sa(sa->body, &in) ||
-      !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || spi_bytes != 8 || suite.group != pending_.dh.group() ||
+      !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || spi_bytes != 8 || static_cast<uint16_t>(suite.group) != pending_.dh.method() ||
       get16(ke->body.data()) != static_cast<uint32_t>(suite.group)) {
     fail(TunnelError::Protocol, "the server's answer to an IKE rekey is malformed");
     return;
   }
   uint8_t shared[kMaxDhSharedBytes];
-  const uint32_t shared_bytes = dh_shared_bytes(suite.group);
-  if (!pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
-    fail(TunnelError::Protocol, "the server's key exchange for an IKE rekey is invalid");
+  const uint32_t shared_bytes = pending_.dh.shared_bytes();
+  if (!pending_.dh.complete(ke->body.subview(4), ByteView(shared))) {
+    pending_.dh.wipe();
+    abandon_ike("the server's key exchange for an IKE rekey is invalid");
     return;
   }
   pending_.dh.wipe();
@@ -3706,6 +3797,13 @@ void Ikev2Tunnel::handle_followup_response(const Payloads& p) {
   const Payload* ke = p.find(kPayloadKe);
   if (!ke || p.count_of(kPayloadKe) != 1 || ke->body.size() < 4 || get16(ke->body.data()) != f.ke.method() || ke->body.size() - 4 != f.ke.peer_bytes())
     [[unlikely]] {
+    // draft-ietf-ipsecme-ikev2-mlkem 2.2: an ML-KEM ciphertext that fails FIPS 203 7.3's check (its length) in IKE_FOLLOWUP_KE ends the
+    // IKE SA, which is deleted; anything else drops this series, which is made again.
+    if (ke && p.count_of(kPayloadKe) == 1 && ke->body.size() >= 4 && get16(ke->body.data()) == f.ke.method() && ke_is_mlkem(f.ke.method())) {
+      followup_ = UniquePointer<Followup>();
+      abandon_ike("the server's ML-KEM ciphertext in IKE_FOLLOWUP_KE has the wrong length");
+      return;
+    }
     followup_failed("the server's key exchange is malformed");
     return;
   }
@@ -3755,8 +3853,7 @@ void Ikev2Tunnel::followup_failed(StringView why) {
     l << "; giving up";
     log(l.view());
     // (the delete goes out first; the tunnel fails a moment later, once it has left)
-    if (ike_ && send_delete_ike(*ike_)) give_up_at_ms_ = env_.transport->now_ms() + 200;
-    else fail(TunnelError::Protocol, "the additional key exchanges of the rekeys keep failing (RFC 9370)");
+    abandon_ike("the additional key exchanges of the rekeys keep failing (RFC 9370)");
     return;
   }
   l << "; trying again";
@@ -3765,6 +3862,18 @@ void Ikev2Tunnel::followup_failed(StringView why) {
   if (ike) ike_rekey_at_ms_ = now + 2000;
   else if (create) want_create_child_ = true;
   else if (current_) current_->rekey_at_ms = now + 2000;
+}
+
+void Ikev2Tunnel::abandon_ike(StringView why) {
+  const uint64_t n = why.size() < sizeof give_up_why_ - 1 ? why.size() : sizeof give_up_why_ - 1;
+  ArrayView<char>(give_up_why_, sizeof give_up_why_).first(n).copy_from(why.chars().first(n));
+  give_up_why_[n] = 0;
+  // (the delete goes out first; the tunnel fails a moment later, once it has left)
+  if (ike_ && !give_up_at_ms_ && send_delete_ike(*ike_)) {
+    give_up_at_ms_ = env_.transport->now_ms() + 200;
+    return;
+  }
+  if (!give_up_at_ms_) fail(TunnelError::Protocol, why);
 }
 
 bool Ikev2Tunnel::send_delete_child(uint32_t inbound_spi) {
@@ -3906,7 +4015,7 @@ void Ikev2Tunnel::timers() {
   if (answering_ && now >= answering_->deadline_ms) answering_ = UniquePointer<Followup>();   // (the server's series waited too long)
   if (give_up_at_ms_ && now >= give_up_at_ms_) {
     give_up_at_ms_ = 0;
-    fail(TunnelError::Protocol, "the additional key exchanges of the rekeys keep failing (RFC 9370)");
+    fail(TunnelError::Protocol, StringView(give_up_why_));
     return;
   }
   if (current_ && current_->rekey_at_ms && now >= current_->rekey_at_ms) want_rekey_child_ = true;

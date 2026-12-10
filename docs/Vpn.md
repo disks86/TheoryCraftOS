@@ -32,11 +32,11 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
+| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 and PEAPv1 (MSCHAPv2, GTC or EAP-TLS inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem) and as additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate; a truthful CSD host scan report |
-| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
+| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes, DNS servers and suffixes, and split DNS by domain (every `<split-dns>` rule with its own servers) from the XML configuration |
 | GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
@@ -83,10 +83,21 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   announces it, IKE_AUTH sets up only the IKE SA and the first ESP SA follows in a CREATE_CHILD_SA, with PFS when the `esp` proposals
   carry a group (`auto` uses it only then). EAP-TTLS changes an expired MS-CHAPv2 password (MS-CHAP-Error 648) with RADIUS's
   MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW attributes (RFC 2548); RFC 5281 defines no mechanism of its own, so this works with servers that
-  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
-  mandatory SoH TLV leaves the request unanswered), and only PEAP version 0 is spoken; ML-KEM is not used as the main IKE_SA_INIT key
-  exchange. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the subnet's mask there),
-  not as a route.
+  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health: an SoH request is answered with an Expanded Nak, and a
+  mandatory SoH TLV leaves the request unanswered, as Windows 10 and 11 do (the NAP agent that produced SoH was removed with Windows
+  Server 2016 and Windows 10; an honest SoH without System Health Agents carries nothing a policy could use, so NPS treats it as the
+  Nak). PEAP version 1 (`peap_version` 1, draft-josefsson-pppext-eap-tls-eap-05) is used when the server offers it: whole EAP packets
+  inside, the tunneled EAP-Success, keys with "client PEAP encryption" (`peap_v1_label` `eap` for hostapd's "client EAP encryption");
+  it has no crypto binding, so `peap_cryptobinding` 1 refuses it. Version 0 is the default (Windows speaks nothing else). `eap_inner`
+  `tls` runs EAP-TLS inside PEAP with `cert` (PEAP-TLS); its ISK is the inner MSK's first 32 bytes. ML-KEM as the main key exchange
+  (mlkem512/768/1024 in `ike` and `esp`): ML-KEM-768 and ML-KEM-1024 make IKE_SA_INIT too large for a UDP datagram without IP
+  fragmentation (the draft's 2.1), which this network stack neither sends nor reassembles, so over UDP they are offered only in rekeys;
+  a list with nothing else goes over TCP (`tcp` fallback or always) or is refused. A malformed ML-KEM ciphertext in a rekey deletes the
+  IKE SA, as the draft requires. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the
+  subnet's mask there), not as a route. Windows RRAS gives split-tunnel routes and the DNS suffix through DHCPINFORM over the tunnel
+  (option 249 classless routes, option 15), which Windows clients send after connecting; this client does not send DHCPINFORM, so
+  with RRAS only the traffic selectors and INTERNAL_IP4_SUBNET give routes (not done: it needs a DHCP exchange inside the tunnel and
+  a way to change a connected tunnel's routes).
 - **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
   transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
   offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
@@ -129,10 +140,23 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   only shows the gateway logging the string as it came. Any value sent would state a result this computer never produced. Single sign-on (`auth` saml)
   opens a browser window from VPN Connections at the server's `/remote/saml/start` and takes SVPNCOOKIE at `/sslvpn/portal.html`, as
   openconnect does; without a desktop the prompter shows that address, and the user pastes the SVPNCOOKIE value or the address the
-  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Of several split-DNS rules
-  only the first domain is used as the DNS domain (its servers stand in only when no others are given); a second factor's form that
-  posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
-  every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
+  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Every `<split-dns>` rule is kept:
+  its domains go to its own servers (see "Split DNS by domain" below), and its servers also stand in for the tunnel's when the
+  configuration names none, as openfortivpn does (openconnect only logs the rules). A rule with domains but no server sends them to
+  the tunnel's servers; one with no domain is left out (logged). A sign-in step sent to another server - the second factor's form
+  posting to another host, or a redirect of the sign-in page there - is followed as openconnect follows a redirect to another host
+  (`http.c`, `handle_redirect`): the connection is closed, the first server's cookies are not sent to the second, the second is looked
+  up over the physical network and kept out of the tunnel, and its certificate is checked as the first one's was (the profile's CA or
+  the system's roots for its own name, the `servercert` pin, else the user confirms its fingerprint, asked anew). The session cookie is
+  then the second server's, so the configuration, the tunnel, DTLS and the sign-out go to it. Plain HTTP is never followed. FortiOS
+  7.4's sign-in page that sends the browser on with a script (`top.location="..."`) is followed like a redirect, as openconnect does.
+  The "tun" tunnel method (`<tunnel-method value="tun"/>`, FortiOS 7.x, offered with "dual stack") is not spoken, and PPP is used,
+  which every FortiGate that offers SSL VPN tunnel mode takes: its wire format is not documented anywhere public. openconnect's
+  `fortinet.c` only shows the element in a sample configuration and always runs PPP; openfortivpn's maintainers say they have no
+  information about it (issue 801), its request to support it is open (issue 1075, "help wanted"), and openconnect issue 575 (dual
+  stack offering only "tun" and "websocket") has no description of either. Fortinet removed SSL VPN tunnel mode in FortiOS 7.6.3 (IPsec
+  replaces it): such a FortiGate cannot be reached with this protocol at all. DTLS that does not come up
+  within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
 - **GlobalProtect:** a SAML sign-in (REDIRECT or POST) opens the same browser window of VPN Connections at the identity provider and
   reads the result from the page the provider posts back to on the VPN server (`<saml-auth-status>`, `<saml-username>` and
   `<prelogin-cookie>` or `<portal-userauthcookie>` in its comment), through `web_sign_in_page`; without a desktop it shows the address
@@ -148,7 +172,8 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   (the receiver cannot count the key changes it missed, as with Windows and Linux); a flushed frame right after a loss is taken at once.
 - **PPP's EAP-TLS and PEAP** (`ppp_auth` `eap-tls`, `peap`; Windows RRAS/NPS "Smart card or other certificate" and "Protected EAP"):
   EAP-TLS follows RFC 5216 with TLS 1.2 and RFC 9190 with TLS 1.3 (the exporter's keys, the protected success indication, without which
-  an EAP-Success is refused); PEAP is PEAPv0 with EAP-MSCHAPv2 inside as [MS-PEAP] gives it: the Result and Cryptobinding TLVs (the
+  an EAP-Success is refused); PEAP is PEAPv0 as [MS-PEAP] gives it, with EAP-MSCHAPv2 (default), EAP-GTC or EAP-TLS inside (`eap_inner`
+  mschapv2, gtc or tls; GTC only inside PEAP, never in the clear): the Result and Cryptobinding TLVs (the
   Compound MAC over the start packet's Outer TLVs, the IPMK/CMK chain from the inner method's keys, the session key from the CSK), the
   Capabilities request answered, Statement of Health declined with a Nak, an expired password changed in place as outside PEAP. PEAP
   with TLS 1.3 takes its keys as RFC 9427 says. `peap_crypto_binding` `require` refuses a server without crypto binding (Windows'
@@ -157,9 +182,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   else the user is asked about its fingerprint; it must name `eap_server_name` (default: the server's host name; set it when the server
   is given by address, `*` for any name). The certificate for EAP-TLS is the profile's `cert` with the `private_key` secret; L2TP
   uses the same one for IPsec and for EAP-TLS, as there is one per profile. MPPE's master keys and SSTP's HLAK come from the MSK
-  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). Not done: TLS session resumption inside EAP, and with it PEAP fast reconnect (a
-  Result before any inner method is answered with a failure Result, [MS-PEAP] 3.2.5.4.7), and SoH; PEAPv1 and inner methods other than
-  EAP-MSCHAPv2 are Nak-ed. The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
+  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). PEAPv1 (`peap_version` 1, `peap_v1_label`) as for IKEv2. PEAP fast reconnect
+  (a Result before any inner method) is answered with a failure Result ([MS-PEAP] 3.2.5.4.7); Statement of Health is declined as for
+  IKEv2 (see there). The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
   method's data, the server-certificate check (`IServerCheck`) and the inner method (`IInnerMethod`) from its user.
 - **WireGuard:** only the first address of each family is used.
 
@@ -173,6 +198,18 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 - `kill_switch`: after the connection was up, nothing leaves the computer while it is down except the reconnection itself.
 - `reconnect` (default on), `auto_connect` (connect at start-up; the last connection used is chosen first).
 - `dns`, `dns_domains`, `ignore_server_dns`, `ignore_server_routes`, `mtu`.
+
+### Split DNS by domain
+
+A tunnel may give DNS servers for particular domains (`TunnelAddresses::dns_rules`: a list of domains and the servers for them; up to 8
+rules of up to 4 servers). Fortinet fills them from `<split-dns>`; AnyConnect's split-DNS, IKEv2's INTERNAL_DNS_DOMAIN (RFC 8598, whose
+domains go to the configuration's DNS servers and so are carried as the tunnel's domains) and GlobalProtect can fill them the same
+way. `VpnManager` puts the rules in force on the tunnel's stack (`DnsResolver::set_domain_servers`, a `DnsServerRules` table published
+to readers through RCU, `src/Network/Dns/DnsServerRules.hpp`) and adds their domains to the names resolved inside the tunnel. A name
+then goes to the servers of the longest domain it is, or is under ("a.lab.corp.example" to the rule of "lab.corp.example" before that
+of "corp.example"), tried in turn, one per attempt, with an answer from any of them taken; a name no rule covers goes to the tunnel's
+own server, or, in a split tunnel, to the local network's. Cached answers are dropped when the rules change. `ignore_server_dns`
+drops the rules with the rest of the server's DNS; the profile's `dns` replaces only the tunnel's own servers.
 
 ## How it is built
 
@@ -190,6 +227,8 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 ## Tests
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
+- `DnsSplitTest`: split DNS by domain - the rules' table (with truncated and bit-flipped domains), the resolver sending each name to its
+  rule's servers over a test network, and readers on several threads while the rules change (built with ASan and with ThreadSanitizer).
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
   `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`),
   `VpnGlobalProtectTest`. Each also checks its

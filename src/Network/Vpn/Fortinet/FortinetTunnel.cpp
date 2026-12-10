@@ -142,7 +142,7 @@ class FortinetTunnel final : public IVpnTunnel, public ppp::IPppLink, public any
   explicit FortinetTunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), host_(alloc_), host_header_(alloc_), user_(alloc_), realm_(alloc_), user_agent_(alloc_),
         cookie_(alloc_), location_(alloc_), request_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
-        identity_(alloc_), ca_(alloc_), https_leaf_(alloc_), body_(alloc_), cookies_(alloc_), dtls_datagram_(alloc_), frame_(alloc_) {}
+        identity_(alloc_), ca_(alloc_), https_leaf_(alloc_), body_(alloc_), cookies_(alloc_), login_path_(alloc_), dtls_datagram_(alloc_), frame_(alloc_) {}
 
   // (destroyed through UniquePointer::make_as's destroyer for this class: IVpnTunnel's destructor is protected and not virtual)
   ~FortinetTunnel() {
@@ -197,11 +197,19 @@ class FortinetTunnel final : public IVpnTunnel, public ppp::IPppLink, public any
   int take_response(Link& link);
   void remember_cookies();
   bool redirected_to_login() const;
+  // The server's name for SNI, the certificate check and the Host header. False if it does not fit or memory ran out.
+  bool set_server_name(StringView host);
+  // Goes on at another server (`host`, `port`) for the rest of the session; see the definition. False (failed) if it cannot be reached.
+  bool move_to(StringView host, uint16_t port);
+  // Follows an address the server sent the client to (a redirect, a script's top.location, a form's action): an absolute https address
+  // moves to that server, a path stays on this one, a relative path is under /remote/. False (failed) if it cannot be followed.
+  bool follow(StringView target, String* path);
   void serve_http();
   void handle_response();
 
   // ---- sign-in
   bool begin_sign_in();
+  bool send_login(StringView path);   // GET of a sign-in page (login_path_ remembers which)
   bool send_logincheck();
   bool handle_logincheck(Request kind);
   bool answer_token(const LoginReply& reply);
@@ -263,8 +271,9 @@ class FortinetTunnel final : public IVpnTunnel, public ppp::IPppLink, public any
   bool close_after_ = false;
   ByteBuffer body_;
   List<UniquePointer<Cookie>> cookies_;
-  uint32_t auth_rounds_ = 0, redirects_ = 0;
+  uint32_t auth_rounds_ = 0, redirects_ = 0, server_moves_ = 0;
   LoginReply last_reply_;
+  String login_path_;
 
   // the tunnel
   TunnelConfig config_;
@@ -368,16 +377,9 @@ bool FortinetTunnel::start() {
   const char* why = nullptr;
   if (!valid_profile(*env_.profile, &why)) [[unlikely]] return fail(TunnelError::Configuration, why ? why : "the profile is not valid");
   const StringView host = env_.server_name.empty() ? env_.profile->host() : env_.server_name;
-  if (host.empty() || host.size() >= sizeof server_name_ || !host_.assign(host)) [[unlikely]]
-    return fail(TunnelError::Configuration, "the server has no usable name");
-  if (!is_ip_literal(host)) {
-    for (uint64_t i = 0; i < host.size(); ++i) server_name_[i] = host[i];
-    server_name_[host.size()] = 0;
-  }
   if (env_.port == 0) env_.port = 443;
-  Ipv6Address v6;
-  bool ok = parse_ipv6(host, &v6) ? host_header_.assign("[") && host_header_.append(host) && host_header_.append("]") : host_header_.assign(host);
-  if (env_.port != 443) ok = ok && host_header_.append(":") && host_header_.append_uint(env_.port);
+  if (!set_server_name(host)) [[unlikely]] return fail(TunnelError::Configuration, "the server has no usable name");
+  bool ok = true;
   const StringView agent = s.get(fortinet_keys::kUserAgent).trimmed();
   ok = ok && user_agent_.assign(agent.empty() ? StringView(kDefaultUserAgent) : agent);
   ok = ok && user_.assign(s.get(keys::kUser).trimmed()) && realm_.assign(s.get(fortinet_keys::kRealm).trimmed());
@@ -703,6 +705,82 @@ void FortinetTunnel::remember_cookies() {
   }
 }
 
+bool FortinetTunnel::set_server_name(StringView host) {
+  if (host.empty() || host.size() >= sizeof server_name_ || !host_.assign(host)) [[unlikely]] return false;
+  for (char& c : server_name_) c = 0;
+  if (!is_ip_literal(host) && !host.copy_to(ArrayView<char>(server_name_, sizeof server_name_))) [[unlikely]] return false;
+  Ipv6Address v6;
+  host_header_.clear();
+  bool ok = parse_ipv6(host, &v6) ? host_header_.assign("[") && host_header_.append(host) && host_header_.append("]") : host_header_.assign(host);
+  if (env_.port != 443) ok = ok && host_header_.append(":") && host_header_.append_uint(env_.port);
+  return ok;
+}
+
+// The sign-in goes on at another server: a redirect to it, or a form (the second factor's) that posts there. Followed as openconnect
+// follows a redirect to another host (http.c, handle_redirect: the new host and port, the connection closed, the cookies cleared) and as
+// a browser running FortiClient's web sign-in would: the cookies of the sign-in so far belong to the first server and are not sent to the
+// second; the second is reached over the physical network (kept out of the tunnel's routes, IServerLocator::move_server) and its
+// certificate is checked as the first one's was - the profile's CA or the system's roots for its own name, the servercert pin, else the
+// user confirms its fingerprint (asked anew: a fingerprint accepted for the first server does not stand for it). The session cookie it
+// sets is its own, so the rest of the session (the configuration, the tunnel, DTLS, the sign-out) goes to it too.
+bool FortinetTunnel::move_to(StringView host, uint16_t port) {
+  if (host.equals_ignore_case(host_.view()) && port == env_.port) return true;
+  if (++server_moves_ > kMaxRedirects) [[unlikely]] return fail(TunnelError::Protocol, "the server sent the sign-in to other servers too many times");
+  IpAddress target;
+  Ipv4Address v4;
+  Ipv6Address v6;
+  if (parse_ipv4(host, &v4)) target = IpAddress(v4);
+  else if (parse_ipv6(host, &v6)) target = IpAddress(v6);
+  else if (!env_.locator || !env_.locator->resolve(host, &target)) [[unlikely]] {
+    LogLine why("the server sent the sign-in to ");
+    why.s(host).s(", which was not found");
+    return fail(TunnelError::Unreachable, why.view());
+  }
+  INetworkStack* stack = env_.locator ? env_.locator->move_server(target) : env_.transport;
+  if (!stack) [[unlikely]] return fail(TunnelError::Unreachable, "no network reaches the server the sign-in was sent to");
+  close_link(link_);
+  env_.transport = stack;
+  env_.server_address = target;
+  env_.port = port;
+  if (!set_server_name(host)) [[unlikely]] return fail(TunnelError::Protocol, "the server sent the sign-in to a name this client cannot use");
+  // (what was learnt of the first server does not hold for this one)
+  trusted_fingerprint_set_ = false;
+  for (uint8_t& b : trusted_fingerprint_) b = 0;
+  https_leaf_.clear();
+  for (UniquePointer<Cookie>& c : cookies_) wipe_string(c->value);
+  cookies_.clear();
+  LogLine line("the sign-in goes on at ");
+  line.s(host_header_.view()).s(" (").ip(target).s(")");
+  log(line.view());
+  return true;
+}
+
+bool FortinetTunnel::follow(StringView target, String* path) {
+  target = target.trimmed();
+  StringView host, rest;
+  uint16_t port = 0;
+  bool ok;
+  if (parse_https_url(target, &host, &port, &rest)) {
+    if (!move_to(host, port)) return false;
+    ok = path->assign(rest);
+  } else if (target.size() >= 5 && target.first(5).equals_ignore_case("http:")) {
+    return fail(TunnelError::Protocol, "the server sends the client to plain HTTP");
+  } else if (target.size() >= 6 && target.first(6).equals_ignore_case("https:")) {
+    return fail(TunnelError::Protocol, "the server sends the client to an address that is not valid");
+  } else if (target.starts_with("//") || target.find(':') < (target.find('/') < target.find('?') ? target.find('/') : target.find('?'))) {
+    // (a network-path reference, or another scheme - "javascript:", "ftp:" - before any slash or query)
+    return fail(TunnelError::Protocol, "the server sends the client to an address this client does not follow");
+  } else if (target.starts_with('/')) {
+    ok = path->assign(target);
+  } else {
+    ok = path->assign("/remote/") && path->append(target);
+  }
+  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  for (char c : path->view())
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return fail(TunnelError::Protocol, "the server sends the client to an address this client does not follow");
+  return true;
+}
+
 // The answer sends the browser back to the sign-in page: the session (or the cookie given) is not, or no longer, valid.
 bool FortinetTunnel::redirected_to_login() const {
   return status_ >= 300 && status_ < 400 && location_.view().contains("/remote/login");
@@ -768,7 +846,12 @@ bool FortinetTunnel::begin_sign_in() {
   bool ok = path.assign("/remote/login?lang=en");
   if (!realm_.empty()) ok = ok && append_form_field(&path, "realm", realm_.view());
   if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
-  return send_request(Request::Login, "GET", path.view(), StringView());
+  return send_login(path.view());
+}
+
+bool FortinetTunnel::send_login(StringView path) {
+  if (!login_path_.assign(path)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  return send_request(Request::Login, "GET", path, StringView());
 }
 
 bool FortinetTunnel::send_logincheck() {
@@ -928,36 +1011,25 @@ bool FortinetTunnel::answer_html_form() {
     wipe_string(body);
     return fail(TunnelError::Protocol, "the server's form asks for nothing this client can answer");
   }
-  // Where it goes: an absolute path, an address on this server, or a path relative to /remote/.
+  // Where it goes: an absolute path, a path relative to /remote/, or an address on this server or on another one (which the rest of the
+  // session then goes to: move_to()). No action: /remote/logincheck, where openconnect always posts.
   String path(alloc_);
   String action(alloc_);
-  ok = presentation::xml::append_decoded(&action, form.action.trimmed());
-  StringView target = action.view();
-  if (target.starts_with("https://")) {
-    StringView rest = target.substr(8), authority = rest, after;
-    const uint64_t slash = rest.find('/');
-    if (slash != StringView::npos) {
-      authority = rest.first(slash);
-      after = rest.substr(slash);
-    }
-    StringView host = authority, port;
-    if (!authority.starts_with('[')) (void)authority.split_once(':', &host, &port);
-    if (!host.equals_ignore_case(host_.view())) {
-      wipe_string(body);
-      return fail(TunnelError::Unsupported, "the server sends the second sign-in step to another server");
-    }
-    target = after.empty() ? StringView("/remote/logincheck") : after;
-  } else if (target.starts_with("http://")) {
+  if (!presentation::xml::append_decoded(&action, form.action.trimmed())) [[unlikely]] {
     wipe_string(body);
-    return fail(TunnelError::Protocol, "the server's form posts to plain HTTP");
+    return fail(TunnelError::Internal, "out of memory");
   }
-  if (target.empty()) ok = ok && path.assign("/remote/logincheck");
-  else if (target.starts_with('/')) ok = ok && path.assign(target);
-  else ok = ok && path.assign("/remote/") && path.append(target);
-  for (char c : path.view()) ok &= static_cast<uint8_t>(c) > 0x20 && c != 0x7F;
+  if (action.view().trimmed().empty()) {
+    ok = path.assign("/remote/logincheck");
+  } else if (!follow(action.view(), &path)) {
+    wipe_string(body);
+    return false;
+  }
+  // (an address that is the host alone: the sign-in's own place)
+  if (path.view().equals("/") && action.view().trimmed().starts_with("https://")) ok = path.assign("/remote/logincheck");
   if (!ok) [[unlikely]] {
     wipe_string(body);
-    return fail(TunnelError::Protocol, "the server's form has an address this client does not follow");
+    return fail(TunnelError::Internal, "out of memory");
   }
   const bool sent = send_request(Request::HtmlForm, "POST", path.view(), body.view());
   wipe_string(body);
@@ -1032,7 +1104,20 @@ bool FortinetTunnel::handle_config() {
   line.s(config_.dtls ? ", DTLS offered" : ", no DTLS");
   log(line.view());
   if (config_.routes_dropped) log(LogLine("routes left out (too many, or unreadable): ").u(config_.routes_dropped).view());
-  if (config_.split_dns_rules > 1) log(LogLine("split DNS: only the first of ").u(config_.split_dns_rules).s(" domain rules is used").view());
+  if (config_.split_dns_rules) {
+    LogLine split("split DNS: ");
+    split.u(config_.addresses.dns_rule_count).s(config_.addresses.dns_rule_count == 1 ? " rule" : " rules");
+    for (uint32_t r = 0; r < config_.addresses.dns_rule_count && r < TunnelAddresses::kMaxDnsRules; ++r) {
+      const TunnelAddresses::DnsRule& rule = config_.addresses.dns_rules[r];
+      split.s(r ? "; " : " (");
+      for (uint32_t d = 0, n = rule.domain_count(); d < n; ++d) split.s(d ? "," : "").s(rule.domain_at(d));
+      split.s(" ->");
+      for (uint32_t k = 0; k < rule.dns_count && k < TunnelAddresses::kMaxDns; ++k) split.s(" ").ip(rule.dns[k]);
+    }
+    if (config_.addresses.dns_rule_count) split.s(")");
+    if (config_.split_dns_dropped) split.s(", ").u(config_.split_dns_dropped).s(" left out (no domain, no server or no room)");
+    log(split.view());
+  }
   if (config_.auth_timeout) log(LogLine("the session lasts ").u(config_.auth_timeout).s(" seconds").view());
   if (config_.idle_timeout) log(LogLine("the server ends the session after ").u(config_.idle_timeout).s(" idle seconds").view());
   if (config_.tun_method && !config_.ppp_method) log("the server lists only the \"tun\" tunnel method; PPP is used, as every FortiGate takes");
@@ -1047,15 +1132,9 @@ void FortinetTunnel::handle_response() {
     case Request::Login: {
       if (status_ >= 300 && status_ < 400 && !location_.empty()) {
         if (++redirects_ > kMaxRedirects) [[unlikely]] return (void)fail(TunnelError::Protocol, "too many redirects");
-        StringView target = location_.view();
-        if (target.starts_with("https://")) {
-          const uint64_t slash = target.substr(8).find('/');
-          target = slash == StringView::npos ? StringView("/") : target.substr(8 + slash);
-        }
-        if (!target.starts_with('/')) [[unlikely]] return (void)fail(TunnelError::Protocol, "a redirect this client does not follow");
         String path(alloc_);
-        if (!path.assign(target)) [[unlikely]] return (void)fail(TunnelError::Internal, "out of memory");
-        (void)send_request(Request::Login, "GET", path.view(), StringView());
+        if (!follow(location_.view(), &path)) return;
+        (void)send_login(path.view());
         return;
       }
       if (status_ == 404) return (void)fail(TunnelError::Unsupported, "the server has no FortiGate SSL VPN sign-in (/remote/login)");
@@ -1067,6 +1146,23 @@ void FortinetTunnel::handle_response() {
       if (have_cookie()) {
         log("signed in with the client certificate");
         return (void)after_sign_in();
+      }
+      // FortiOS 7.4 and later: a page whose script sends the browser on (top.location="/remote/login?..."), followed like a redirect
+      // (a script that sends the page to the path it already is at - a frame guard - is not a redirect: the sign-in goes on)
+      StringView script_target;
+      if (script_redirect(StringView(body_.view()), &script_target)) {
+        String path(alloc_), target(alloc_);
+        StringView here = login_path_.view(), there = script_target, query;
+        (void)here.split_once('?', &here, &query);
+        (void)there.split_once('?', &there, &query);
+        if (!here.equals(there)) {
+          if (++redirects_ > kMaxRedirects) [[unlikely]] return (void)fail(TunnelError::Protocol, "too many redirects");
+          if (!target.assign(script_target)) [[unlikely]] return (void)fail(TunnelError::Internal, "out of memory");
+          if (!follow(target.view(), &path)) return;
+          log("the sign-in page sends the client on (a FortiOS 7.4 script redirect)");
+          (void)send_login(path.view());
+          return;
+        }
       }
       if (auth_ == Auth::Saml) return (void)ask_sso();
       if (auth_ == Auth::Certificate && user_.empty())
@@ -1371,7 +1467,9 @@ void FortinetTunnel::update_addresses() {
     for (uint32_t i = 0; i < x.route_count; ++i) (void)a.add_route(x.routes[i]);
     for (uint32_t i = 0; i < x.excluded_count; ++i) (void)a.add_excluded(x.excluded[i]);
     a.default_route = x.default_route;
-    if (!x.domain_view().empty()) (void)a.set_domain(x.domain_view());
+    for (uint32_t i = 0, n = x.domain_count(); i < n; ++i) (void)a.add_domain(x.domain_at(i));
+    a.dns_rule_count = 0;
+    for (uint32_t i = 0; i < x.dns_rule_count && i < TunnelAddresses::kMaxDnsRules; ++i) a.dns_rules[a.dns_rule_count++] = x.dns_rules[i];
     if (config_.has_ipv6 && a.ipv6.is_unspecified()) {
       a.ipv6 = x.ipv6;
       a.ipv6_prefix = x.ipv6_prefix;

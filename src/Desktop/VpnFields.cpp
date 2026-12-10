@@ -128,7 +128,7 @@ constexpr VpnField kGlobalProtectFields[] = {
 };
 
 // PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.) At most
-// VpnFieldPage::kMaxRows: lcp_echo_failure and peap_crypto_binding are under Advanced.
+// VpnFieldPage::kMaxRows: lcp_echo_failure, peap_crypto_binding, eap_inner, peap_version and peap_v1_label are under Advanced.
 namespace pk = network::vpn::ppp::keys;
 namespace lk = network::vpn::l2tp::keys;
 constexpr uint16_t kPpp = kPptp | kSstp | kL2tp;
@@ -150,14 +150,14 @@ constexpr VpnField kPppFields[] = {
 };
 
 namespace ik = network::vpn::ipsec::keys;
-// (at most VpnFieldPage::kMaxRows: the key renewal times, ike_rekey_time and esp_rekey_time, PEAP's peap_cryptobinding, rsa_pss and
-// force_encap are under Advanced)
+// (at most VpnFieldPage::kMaxRows: the key renewal times, ike_rekey_time and esp_rekey_time, PEAP's peap_cryptobinding, peap_version and
+// peap_v1_label, rsa_pss and force_encap are under Advanced)
 constexpr VpnField kIkev2Fields[] = {
     {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "",
      "=Automatic|eap-mschapv2=User name and password (EAP-MSCHAPv2)|eap-peap=User name and password in TLS (PEAP)|eap-ttls=User name and password in TLS (EAP-TTLS)|"
      "eap-gtc=Password or token code (EAP-GTC)|eap-md5=User name and password (EAP-MD5, weak)|eap-tls=Certificate through EAP (EAP-TLS)|psk=Pre-shared key|"
      "certificate=Certificate"},
-    {ik::kEapInner, "Method inside PEAP or EAP-TTLS:", VpnFieldKind::Choice, kIkev2, "", "=MS-CHAPv2|gtc=EAP-GTC (PEAP)|pap=PAP (EAP-TTLS)"},
+    {ik::kEapInner, "Method inside PEAP or EAP-TTLS:", VpnFieldKind::Choice, kIkev2, "", "=MS-CHAPv2|gtc=EAP-GTC (PEAP)|tls=Certificate (PEAP with EAP-TLS)|pap=PAP (EAP-TTLS)"},
     {ik::kLocalId, "Your identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kEapIdentity, "EAP identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kEapAnonymousIdentity, "Identity outside the tunnel (PEAP, EAP-TTLS):", VpnFieldKind::Text, kIkev2, "", "", 255},

@@ -38,9 +38,12 @@ namespace network::vpn::ipsec {
 enum class Encryption : uint8_t { None, AesCbc, AesGcm16, ChaCha20Poly1305, TripleDesCbc, AesGcm8, AesGcm12 };
 enum class Prf : uint8_t { None, HmacSha1, HmacSha256, HmacSha384, HmacSha512 };
 enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256 };
-// The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares).
+// The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares). ML-KEM-512/768/1024 (35..37,
+// draft-ietf-ipsecme-ikev2-mlkem) are key exchange methods of IKEv2 only, not Diffie-Hellman groups: DhKey and IKEv1 refuse them
+// (dh_group_known is false), IKEv2 runs them through KeyExchange (ike_group_known).
 enum class DhGroup : uint16_t {
-  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31
+  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31,
+  MlKem512 = 35, MlKem768 = 36, MlKem1024 = 37
 };
 
 bool is_aead(Encryption e);
@@ -53,12 +56,15 @@ uint32_t integrity_key_bytes(Integrity i);
 uint32_t integrity_icv_bytes(Integrity i);
 crypto::HashKind prf_hash(Prf p);
 uint32_t prf_bytes(Prf p);
-// The bytes of a group's public value (the KE payload's data) and of its shared secret.
+// The bytes of a group's public value (the KE payload's data) and of its shared secret (0 for ML-KEM, whose two ends send values of
+// different sizes: KeyExchange::peer_bytes()).
 uint32_t dh_public_bytes(DhGroup g);
 uint32_t dh_shared_bytes(DhGroup g);
 // The largest of them (MODP-4096: 512 bytes of each), for buffers that must hold any group's value.
 constexpr uint32_t kMaxDhPublicBytes = 512, kMaxDhSharedBytes = 512;
 bool dh_group_known(DhGroup g);
+// A Diffie-Hellman group or ML-KEM: what IKEv2 can use as the KE of IKE_SA_INIT and CREATE_CHILD_SA (KeyExchange).
+bool ike_group_known(DhGroup g);
 
 // Names for the log ("AES-256-GCM", "HMAC-SHA256-128", "PRF-HMAC-SHA384", "ECP-256").
 const char* encryption_name(Encryption e, uint16_t key_bits);
@@ -147,7 +153,8 @@ enum class ProposalKind : uint8_t { Ike, Esp };
 //             other sizes (a 12 or 8-byte ICV), chacha20poly1305, 3des
 //   integrity sha1 (HMAC-SHA1-96), sha256 (HMAC-SHA2-256-128), sha384, sha512
 //   prf       prfsha1 prfsha256 prfsha384 prfsha512 (IKE; absent: the PRF that goes with the integrity algorithm, or SHA-256..512 for AEAD)
-//   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
+//   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519"); for IKEv2 also mlkem512
+//             mlkem768 mlkem1024 (ML-KEM as the main key exchange of IKE_SA_INIT, of rekeys, and as ESP's PFS group)
 //   esn       esn noesn (ESP)
 //   additional key exchanges (IKE, RFC 9370): ke1_<method> .. ke7_<method>, the method one of mlkem512 mlkem768 mlkem1024 or a group
 //             above, or "none" (the exchange is optional): "aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none"

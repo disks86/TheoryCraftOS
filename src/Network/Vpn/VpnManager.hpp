@@ -170,6 +170,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   uint64_t route_check_ms_ = 0;               // when to see again which physical network reaches the server
   bool cancelled_ = false;                   // the user cancelled a question: no reconnecting
   TunnelRouting routing_scratch_;            // (large: kept off the thread's stack)
+  DnsServerRules dns_rules_scratch_;         // (the same)
   TunnelAddresses applied_;                  // what the tunnel gave when apply_up() last ran (a change while up is applied again)
 
   // What status() reports (under status_lock_).

@@ -18,6 +18,7 @@
 
 #include "Network/Vpn/VpnManager.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
+#include "Network/Vpn/Ppp/LogLine.hpp"
 #include "Utility/Move.hpp"
 
 namespace network::vpn {
@@ -49,7 +50,9 @@ bool same_addresses(const TunnelAddresses& a, const TunnelAddresses& b) {
   bool same = a.ipv4 == b.ipv4 && a.ipv4_prefix == b.ipv4_prefix && a.ipv4_peer == b.ipv4_peer && a.ipv6 == b.ipv6 && a.ipv6_prefix == b.ipv6_prefix &&
               a.dns_count == b.dns_count && a.route_count == b.route_count && a.excluded_count == b.excluded_count &&
               a.default_route == b.default_route && a.mtu == b.mtu && a.domain_view() == b.domain_view() &&
-              StringView(a.more_domains, a.more_domain_bytes) == StringView(b.more_domains, b.more_domain_bytes);
+              StringView(a.more_domains, a.more_domain_bytes) == StringView(b.more_domains, b.more_domain_bytes) &&
+              a.dns_rule_count == b.dns_rule_count;
+  for (uint32_t i = 0; same && i < a.dns_rule_count && i < TunnelAddresses::kMaxDnsRules; ++i) same = a.dns_rules[i] == b.dns_rules[i];
   for (uint32_t i = 0; same && i < a.dns_count && i < TunnelAddresses::kMaxDns; ++i) same = a.dns[i] == b.dns[i];
   for (uint32_t i = 0; same && i < a.route_count && i < TunnelAddresses::kMaxRoutes; ++i)
     same = a.routes[i].address == b.routes[i].address && a.routes[i].length == b.routes[i].length;
@@ -469,6 +472,7 @@ void VpnManager::apply_up() {
   // The profile's DNS servers replace the server's; ignore_server_dns drops the server's.
   const StringView own_dns = s.get(keys::kDns);
   if (!own_dns.empty() || s.get_bool(keys::kIgnoreServerDns, false)) a.dns_count = 0;
+  if (s.get_bool(keys::kIgnoreServerDns, false)) a.dns_rule_count = 0;   // (the server's split-DNS rules are the server's DNS too)
   uint64_t cursor = 0;
   StringView line;
   while (VpnSettings::next_line(own_dns, &cursor, &line)) {
@@ -506,6 +510,22 @@ void VpnManager::apply_up() {
   }
   stack->configure(c);
   stack->configure6(a.ipv6, a.ipv6_prefix, TunnelInterface::kPeerLinkLocal, dns6);
+  // Split DNS by domain: the tunnel's resolver asks each rule's servers for the names under its domains.
+  DnsServerRules* rules = &dns_rules_scratch_;
+  *rules = DnsServerRules{};
+  uint32_t left_out = 0;
+  for (uint32_t r = 0; r < a.dns_rule_count && r < TunnelAddresses::kMaxDnsRules; ++r) {
+    const TunnelAddresses::DnsRule& rule = a.dns_rules[r];
+    const ArrayView<const IpAddress> servers(rule.dns, rule.dns_count < TunnelAddresses::kMaxDns ? rule.dns_count : TunnelAddresses::kMaxDns);
+    for (uint32_t d = 0, n = rule.domain_count(); d < n; ++d) left_out += !rules->add(rule.domain_at(d), servers);
+  }
+  if (!stack->dns_resolver().set_domain_servers(*rules)) [[unlikely]] add_log("The split-DNS rules could not be put in force (out of memory).");
+  else if (rules->count) {
+    ppp::LogLine line("Split DNS: ");
+    line.u(rules->count).s(rules->count == 1 ? " domain with servers of its own" : " domains with servers of their own");
+    if (left_out) line.s(", ").u(left_out).s(" left out");
+    add_log(line.view());
+  }
 
   {
     kernel::ScopedMutex lock(status_lock_);
@@ -538,6 +558,8 @@ void VpnManager::apply_down(bool keep_kill_switch) {
     NetworkStack* stack = stacks_.at(static_cast<uint32_t>(index));
     stack->configure(IpConfiguration{});
     stack->configure6(kIpv6Any, 0, kIpv6Any, kIpv6Any);
+    dns_rules_scratch_ = DnsServerRules{};
+    if (!stack->dns_resolver().set_domain_servers(dns_rules_scratch_)) [[unlikely]] add_log("The split-DNS rules could not be cleared.");
   }
   kernel::ScopedMutex lock(status_lock_);
   status_.kill_switch_blocking = blocking;
@@ -580,8 +602,12 @@ bool VpnManager::build_routing(TunnelRouting* routing, bool up) const {
   cursor = 0;
   const StringView domains = s.get(keys::kDnsDomains);
   while (VpnSettings::next_line(domains, &cursor, &line)) good = routing->add_domain(line) && good;
-  if (a && !s.get_bool(keys::kIgnoreServerDns, false))
+  if (a && !s.get_bool(keys::kIgnoreServerDns, false)) {
     for (uint32_t i = 0, n = a->domain_count(); i < n; ++i) good = routing->add_domain(a->domain_at(i)) && good;
+    // (the split-DNS rules' domains are resolved inside the tunnel, by their own servers)
+    for (uint32_t r = 0; r < a->dns_rule_count && r < TunnelAddresses::kMaxDnsRules; ++r)
+      for (uint32_t i = 0, n = a->dns_rules[r].domain_count(); i < n; ++i) good = routing->add_domain(a->dns_rules[r].domain_at(i)) && good;
+  }
   // (a list too long for the table loses its tail, which is logged; the server stays excluded, being first)
   return good || routing->excluded_count > 0;
 }

@@ -60,6 +60,10 @@ struct DnsResolver::Query final : IDnsQuery {
   IpAddress address_;
   uint32_t ttl_ = 0;
   uint16_t type = dns::kTypeA;
+  // The servers of the split-DNS rule that covers the name (none: the configuration's server), and the rules' generation then.
+  IpAddress servers[DnsServerRules::kMaxServers];
+  uint32_t server_count = 0;
+  uint64_t generation = 0;
 
   char name[dns::kMaxTextName + 2] = {};
   uint16_t id = 0;
@@ -113,8 +117,10 @@ const DnsResolver::CacheEntry* DnsResolver::lookup(StringView name, uint16_t typ
   return nullptr;
 }
 
-void DnsResolver::remember(StringView name, uint16_t type, bool found, const IpAddress& address, uint32_t ttl_seconds) {
-  if (ttl_seconds == 0) return;  // "do not cache"
+void DnsResolver::remember(const Query& q, bool found, const IpAddress& address, uint32_t ttl_seconds) {
+  StringView name(q.name);
+  const uint16_t type = q.type;
+  if (ttl_seconds == 0 || q.generation != cache_generation_ || q.generation != domain_servers_.generation()) return;  // "do not cache", or asked under rules no longer in force
   if (ttl_seconds > kMaxTtlSeconds) ttl_seconds = kMaxTtlSeconds;
   CacheEntry entry{};
   if (name.ends_with('.')) name = name.without_suffix(1);
@@ -169,6 +175,13 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   if (!q) [[unlikely]] return SharedPointer<IDnsQuery>();
   q->mutex = &stack_.mutex();
   q->type = type;
+  // (cached answers were found under the rules they were asked under: a change of rules drops them)
+  const uint64_t generation = domain_servers_.generation();
+  if (generation != cache_generation_) {
+    cache_.clear();
+    cache_generation_ = generation;
+  }
+  q->generation = generation;
   if (is_v4 || is_v6) {  // an address needs no lookup (one of the other version has no address of this one)
     const bool matches = (type == dns::kTypeA) == is_v4;
     q->status_ = matches ? DnsStatus::Resolved : DnsStatus::NotFound;
@@ -183,6 +196,7 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   }
 
   if (!name.copy_to(ArrayView<char>(q->name))) [[unlikely]] return SharedPointer<IDnsQuery>();  // longer than any valid name
+  q->server_count = domain_servers_.servers_for(name, q->servers);
   q->id = static_cast<uint16_t>(random());
   if (!queries_.push_back(q)) [[unlikely]] return SharedPointer<IDnsQuery>();
   step(*q);  // send the first packet now rather than at the next poll
@@ -198,8 +212,11 @@ void DnsResolver::finish(Query& q, DnsStatus status) {
 
 void DnsResolver::step(Query& q) {
   if (q.status_ != DnsStatus::Pending) return;
+  // The servers: the split-DNS rule's (tried in turn, an answer from any taken), else the configuration's.
+  const bool by_rule = q.server_count > 0;
   IpAddress dns_server;
-  if (!server(&dns_server)) {
+  if (by_rule) dns_server = q.servers[q.attempts % q.server_count];
+  else if (!server(&dns_server)) {
     finish(q, DnsStatus::Failed);
     return;
   }
@@ -223,18 +240,20 @@ void DnsResolver::step(Query& q) {
     uint16_t from_port = 0;
     uint32_t length = 0;
     while (q.udp->receive_from_ip(ByteView(reply), &from, &from_port, &length)) {
-      if (from != dns_server || from_port != 53 || length > sizeof(reply)) continue;  // not from our server
+      bool ours = !by_rule && from == dns_server;
+      for (uint32_t k = 0; k < q.server_count && k < DnsServerRules::kMaxServers; ++k) ours |= from == q.servers[k];
+      if (!ours || from_port != 53 || length > sizeof(reply)) continue;  // not from our server
       dns::Answer answer;
       switch (dns::parse_response(ConstByteView(reply).first(length), q.id, StringView(q.name), &answer, q.type)) {
         case dns::ParseResult::Answer:
           q.address_ = answer.address;
           q.ttl_ = answer.ttl;
-          remember(StringView(q.name), q.type, true, answer.address, answer.ttl);
+          remember(q, true, answer.address, answer.ttl);
           finish(q, DnsStatus::Resolved);
           return;
         case dns::ParseResult::NoSuchName:
         case dns::ParseResult::NoAddress:
-          remember(StringView(q.name), q.type, false, IpAddress(), kNegativeTtlSeconds);
+          remember(q, false, IpAddress(), kNegativeTtlSeconds);
           finish(q, DnsStatus::NotFound);
           return;
         case dns::ParseResult::ServerError:
@@ -245,19 +264,21 @@ void DnsResolver::step(Query& q) {
           q.phase = Query::Phase::Tcp;
           q.next_ms = now + kTcpTimeoutMs;
           q.tcp = stack_.tcp_open();
-          if (!q.tcp || !q.tcp->connect_ip(dns_server, 53)) finish(q, DnsStatus::Failed);
+          if (!q.tcp || !q.tcp->connect_ip(from, 53)) finish(q, DnsStatus::Failed);   // (the server that answered)
           return;
         case dns::ParseResult::Invalid:
           break;  // a stray or forged packet: keep waiting for the real one
       }
     }
     if (q.attempts == 0 || now >= q.next_ms) {
-      if (q.attempts >= kUdpAttempts) {
+      // (with a rule's servers, each is asked at least once)
+      const uint32_t limit = q.server_count > kUdpAttempts ? q.server_count : kUdpAttempts;
+      if (q.attempts >= limit) {
         finish(q, DnsStatus::Failed);
         return;
       }
       q.udp->send_to_ip(dns_server, 53, ConstByteView(request).first(request_length));
-      q.next_ms = now + (1000u << q.attempts);  // 1 s, 2 s, 4 s
+      q.next_ms = now + (1000u << (q.attempts < 2 ? q.attempts : 2));  // 1 s, 2 s, then 4 s
       ++q.attempts;
     }
     return;
@@ -291,12 +312,12 @@ void DnsResolver::step(Query& q) {
           case dns::ParseResult::Answer:
             q.address_ = answer.address;
             q.ttl_ = answer.ttl;
-            remember(StringView(q.name), q.type, true, answer.address, answer.ttl);
+            remember(q, true, answer.address, answer.ttl);
             finish(q, DnsStatus::Resolved);
             break;
           case dns::ParseResult::NoSuchName:
           case dns::ParseResult::NoAddress:
-            remember(StringView(q.name), q.type, false, IpAddress(), kNegativeTtlSeconds);
+            remember(q, false, IpAddress(), kNegativeTtlSeconds);
             finish(q, DnsStatus::NotFound);
             break;
           default:
