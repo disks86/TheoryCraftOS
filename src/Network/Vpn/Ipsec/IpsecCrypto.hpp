@@ -37,7 +37,8 @@ namespace network::vpn::ipsec {
 // AES-GCM with a 16, 12 or 8-byte ICV (RFC 4106 for ESP, RFC 5282 for IKEv2's SK payload).
 enum class Encryption : uint8_t { None, AesCbc, AesGcm16, ChaCha20Poly1305, TripleDesCbc, AesGcm8, AesGcm12 };
 enum class Prf : uint8_t { None, HmacSha1, HmacSha256, HmacSha384, HmacSha512 };
-enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256 };
+// HmacMd5_96 (RFC 2403) is for ESP only: GlobalProtect gateways may choose it; IKE never offers or accepts it.
+enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256, HmacMd5_96 };
 // The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares).
 enum class DhGroup : uint16_t {
   None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31
@@ -60,7 +61,7 @@ uint32_t dh_shared_bytes(DhGroup g);
 constexpr uint32_t kMaxDhPublicBytes = 512, kMaxDhSharedBytes = 512;
 bool dh_group_known(DhGroup g);
 
-// Names for the log ("AES-256-GCM", "HMAC-SHA256-128", "PRF-HMAC-SHA384", "ECP-256").
+// Names for the log ("AES-256-GCM", "HMAC-SHA256-128", "HMAC-MD5-96", "PRF-HMAC-SHA384", "ECP-256").
 const char* encryption_name(Encryption e, uint16_t key_bits);
 const char* integrity_name(Integrity i);
 const char* prf_name(Prf p);

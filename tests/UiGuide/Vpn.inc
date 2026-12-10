@@ -50,6 +50,20 @@ struct SignInLoader final : browser::IPageLoader {
     r->body.append(ConstByteView(reinterpret_cast<const uint8_t*>(html.data()), html.size()));
     return true;
   }
+  // A GlobalProtect gateway's final page: the result in the response's headers ("gp") or only in an HTML comment ("gp-page").
+  bool exchange(const browser::NetRequest& request, browser::NetResponse* response) override {
+    const bool gp = request.url.equals("https://idp.test/login?gp"), gp_page = request.url.equals("https://idp.test/login?gp-page");
+    if (!gp && !gp_page) return browser::IPageLoader::exchange(request, response);
+    ++asked;
+    response->status = 200;
+    response->url.assign("https://gp.test/SAML20/SP/ACS");
+    response->headers.assign("Content-Type: text/html\r\n");
+    if (gp) response->headers.append("saml-auth-status: 1\r\nsaml-username: alice\r\nprelogin-cookie: PLC-9\r\n");
+    const std::string html = gp ? "<title>Done</title><p>Login Successful!</p>"
+                                : "<title>Done</title><!-- <saml-auth-status>1</saml-auth-status><prelogin-cookie>PLC-8</prelogin-cookie> --><p>ok</p>";
+    response->body.clear();
+    return response->body.append(ConstByteView(reinterpret_cast<const uint8_t*>(html.data()), html.size()));
+  }
 };
 
 // A VPN whose connections are kept in a list and whose state the test sets.
@@ -394,6 +408,28 @@ static void ui_guide_vpn() {
       CHECK(vc.disconnect());
       t.join();
       CHECK(result == nv::WebSignInResult::Cancelled && !vc.sign_in_browser()->manager());
+
+      // GlobalProtect's final response: the result in its headers (the page says nothing), or only in the page; both given back
+      auto response_sign_in = [&](const char* login, nv::WebSignInResult* r, String* page, String* headers) {
+        return std::thread([&vc, login, r, page, headers] {
+          *r = vc.web_sign_in_response("Work", "Single sign-on", login, "https://gp.test/", "<saml-auth-status>", "saml-auth-status", page, headers);
+        });
+      };
+      String page(a), headers(a);
+      for (const char* login : {"https://idp.test/login?gp", "https://idp.test/login?gp-page"}) {
+        const bool in_headers = StringView(login).ends_with("?gp");
+        t = response_sign_in(login, &result, &page, &headers);
+        for (int i = 0; i < 500 && !vc.question_waiting(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        for (int i = 0; i < 200 && vc.question_waiting(); ++i) {
+          vc.tick();
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        t.join();
+        CHECK(result == nv::WebSignInResult::Done && !vc.sign_in_browser()->manager());
+        CHECK(headers.view().contains("Content-Type: text/html"));
+        if (in_headers) CHECK(headers.view().contains("prelogin-cookie: PLC-9") && page.view().contains("Login Successful!"));
+        else CHECK(page.view().contains("<prelogin-cookie>PLC-8</prelogin-cookie>") && !headers.view().contains("prelogin-cookie"));
+      }
       d.set_page_loader(nullptr);
     }
     // A question the desktop lets go of (no VPN any more) is answered with Cancel, and the padlock goes.

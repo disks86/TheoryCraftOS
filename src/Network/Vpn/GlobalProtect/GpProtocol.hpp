@@ -93,6 +93,9 @@ enum class AnswerKind : uint8_t {
   Document,    // something else: the caller reads it (a JNLP, a policy, a response with status="success")
   Error,       // <response status="error"><error>...</error>, a prelogin-response with status Error, or respStatus "Error"
   Challenge,   // a second factor wanted: <challenge> or respStatus "Challenge", with the inputStr to send back
+  // The password has expired and must be changed: the server's login page with "var isChangePasswdForm = 1;" (its change-password form,
+  // whose fields are passwd, new-passwd and confirm-new-passwd), the reason in changePasswordMsg or respMsg, and an inputStr if it gave one.
+  PasswordChange,
 };
 struct Answer {
   explicit Answer(allocators::IAllocator& a) : message(a), input(a) {}
@@ -100,7 +103,8 @@ struct Answer {
   String message;   // the error's text, or the challenge's prompt
   String input;     // a challenge's inputStr
 };
-// Classifies a body (XML, or HTML with the JavaScript "var respStatus = ..." lines). False only if memory ran out.
+// Classifies a body (XML, or HTML with the JavaScript "var respStatus = ..." lines; a page whose isChangePasswdForm is 1 wants the password
+// changed whatever its respStatus says). False only if memory ran out.
 [[nodiscard]] bool classify_answer(StringView body, Answer* out);
 // The error says the server is not what was asked for ("GlobalProtect portal does not exist", "... gateway does not exist").
 bool error_means_no_such_server(StringView error);
@@ -124,9 +128,19 @@ struct PortalGateway {
   uint32_t priority = 0;
   bool has_priority = false;   // a priority for this region (or "Any"), or the entry's own <priority>
 };
+// <internal-host-detection>: the computer is inside the company's network when `host` names `address` there (ip-address/host, and
+// ipv6-address/ipv6-host or an <internal-host-detection-v6> block for IPv6).
+struct InternalHostCheck {
+  explicit InternalHostCheck(allocators::IAllocator& a) : host(a) {}
+  IpAddress address;
+  String host;
+};
 struct PortalConfig {
-  explicit PortalConfig(allocators::IAllocator& a) : gateways(a), portal_name(a), userauthcookie(a), prelogon_cookie(a) {}
-  List<UniquePointer<PortalGateway>> gateways;   // the external gateways, as listed
+  explicit PortalConfig(allocators::IAllocator& a)
+      : gateways(a), internal_gateways(a), internal_checks(a), portal_name(a), userauthcookie(a), prelogon_cookie(a) {}
+  List<UniquePointer<PortalGateway>> gateways;            // the external gateways, as listed
+  List<UniquePointer<PortalGateway>> internal_gateways;   // <gateways><internal><list>: the gateways to use from inside
+  List<UniquePointer<InternalHostCheck>> internal_checks; // at most one of each family; incomplete or invalid ones are left out
   String portal_name;
   String userauthcookie, prelogon_cookie;        // "" when the portal gave none (or "empty")
   uint32_t hip_interval = 0;                      // <hip-report-interval> seconds (0: not given)
@@ -189,6 +203,22 @@ struct HipHost {
 // The URL for the user to open for a SAML sign-in: REDIRECT's base64 request decoded (it must be an https: URL), or POST's form as
 // "data:text/html;base64,<request>". False if the request does not decode or is not that.
 [[nodiscard]] bool saml_url(StringView method, StringView request, String* out);
+// The outcome of a SAML sign-in as the gateway's final response gives it: in its headers (saml-auth-status, saml-username, saml-message,
+// prelogin-cookie, portal-userauthcookie) or in its page (the same names as elements, usually in an HTML comment); a header wins over the
+// page for the same item. `cookie_name` is the cookie wanted ("prelogin-cookie" from a gateway, "portal-userauthcookie" from a portal);
+// the other one is taken if that one is missing. False if memory ran out.
+struct SamlResult {
+  explicit SamlResult(allocators::IAllocator& a) : status(a), message(a), user(a), cookie_name(a), cookie(a) {}
+  String status;         // "1" when it succeeded, "-1" (or anything else) when it did not; "" when neither place has it
+  String message;        // saml-message: why it did not
+  String user;           // saml-username
+  String cookie_name;    // which cookie `cookie` is ("" if none was given)
+  String cookie;
+  bool succeeded() const { return status.view().trimmed().equals("1"); }
+  void wipe();
+};
+[[nodiscard]] bool read_saml_result(StringView page, StringView headers, StringView cookie_name, SamlResult* out);
+
 // What the user pasted after the SAML sign-in: the value alone (taken as `default_name`), "name=value" pairs separated by '&', ';' or
 // line breaks, or the gateway's "<saml-username>..</saml-username><prelogin-cookie>..</prelogin-cookie>" text. Sets *cookie_name to
 // "prelogin-cookie" or "portal-userauthcookie", *cookie to its value and *user to the saml-username if given. False if no cookie is in it.

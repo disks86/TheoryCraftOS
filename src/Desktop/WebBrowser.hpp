@@ -186,6 +186,10 @@ class WebBrowser : public gui::Frame {
   // The page shown as it came from the server (what Save Page As writes), at most `limit` bytes, appended to *out. False if it is longer
   // or memory ran out. (A VPN's single sign-on reads its token from the final page this way.)
   [[nodiscard]] bool copy_page_source(ByteBuffer* out, uint64_t limit);
+  // The header lines of the response the page shown came in ("Name: value\r\n" each, as the server sent them, Set-Cookie included), at
+  // most `limit` bytes, appended to *out. Empty for files and built-in pages. False if they are longer or memory ran out. (A VPN's single
+  // sign-on whose server answers in headers, such as GlobalProtect's saml-auth-status and prelogin-cookie, reads them this way.)
+  [[nodiscard]] bool copy_response_headers(String* out, uint64_t limit);
   bool can_go_back() const { return history_.can_go(-1); }
   bool can_go_forward() const { return history_.can_go(1); }
   // Puts an address in the address box without opening it (a restored session shows it so; the user presses Go).
@@ -435,6 +439,7 @@ class WebBrowser : public gui::Frame {
   String menu_link_;                // the link the page's context menu was opened on ("" off a link)
   String shown_title_;              // the name of the page in the title bar
   ByteBuffer saved_;                // the page shown as it came (what Save Page As writes)
+  String saved_headers_;            // the header lines of the response it came in
   bool saved_html_ = false;
   bool stop_requested_ = false;     // Stop was chosen while a page was being fetched (atomic)
   uint8_t page_capture_ = 0;        // the page's key capture mode as last set: kCaptureAll while a field of the page is typed in (atomic)

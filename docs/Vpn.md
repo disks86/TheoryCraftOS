@@ -37,7 +37,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
 | Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
-| GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
+| GlobalProtect | TLS 443, ESP over UDP 4501 (IPv4 or IPv6) | user and password (an expired one changed in place), two-factor challenges, client certificate, SAML single sign-on | portal and gateway, internal host detection and internal gateways, ESP (AES-CBC with HMAC-SHA1/SHA256/MD5, AES-GCM) with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
@@ -111,13 +111,27 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
   every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
 - **GlobalProtect:** a SAML sign-in (REDIRECT or POST) opens the same browser window of VPN Connections at the identity provider and
-  reads the result from the page the provider posts back to on the VPN server (`<saml-auth-status>`, `<saml-username>` and
-  `<prelogin-cookie>` or `<portal-userauthcookie>` in its comment), through `web_sign_in_page`; without a desktop it shows the address
-  and asks for that value, or for the whole `globalprotectcallback:` address, to paste. A result the server gives only in response
-  headers, not in the page, is not seen by the browser window and must be pasted. HMAC-MD5 ESP is not offered or accepted (the HTTPS
-  tunnel is used); AES-GCM ESP is used only when the gateway's key carries the 4-byte salt. Only the portal's external gateways are
-  listed. The HIP report describes this computer as it is, with no security products; with `hip_report` 0 none is sent and the gateway
-  may limit the connection. A password that has expired cannot be changed in place.
+  reads the result from the response the provider posts back to on the VPN server: from its headers (`saml-auth-status`,
+  `saml-username`, `prelogin-cookie`, `portal-userauthcookie`, as gp-saml-gui reads them) or from its page (the same names as elements in
+  an HTML comment), a header winning over the page, through `web_sign_in_response` (the browser hands over the final response's header
+  lines with its source); without a desktop it shows the address and asks for that value, or for the whole `globalprotectcallback:`
+  address, to paste. ESP takes AES-128/256-CBC with HMAC-SHA1-96, HMAC-SHA256-128 or HMAC-MD5-96 (RFC 2403; offered as openconnect
+  does, `hmac-algo=sha1,md5,sha256`) and AES-GCM, which is used only when the gateway's key carries the 4-byte salt. The ESP probe is
+  ICMPv6 to `<gw-address-v6>` when the gateway gives one and the tunnel has an IPv6 address (openconnect's order), else ICMP to
+  `<gw-address>`; ESP goes over the family of the gateway's own address. An expired password: when a portal or gateway answers the
+  sign-in with its change-password form (`var isChangePasswdForm = 1`, the reason in `changePasswordMsg`), the user is asked for the new
+  one twice, the login goes again with `passwd` (the old one), `new-passwd` and `confirm-new-passwd` (the fields of PAN-OS's login page),
+  and once the server takes it the vault's saved password is replaced and the gateway after the portal signs in with the new one. This
+  is the form PAN-OS's own login page uses (the GlobalProtect client's wire exchange for it is not published, and openconnect does not
+  implement it: it only reports `password-expiration-days`); a server that signals expiry some other way ends the sign-in with its message.
+  Internal host detection (`internal_host_detection`, on by default): when the portal's `<internal-host-detection>` names an address and a
+  host (IPv4, and IPv6 as `ipv6-address`/`ipv6-host` or an `-v6` block), the host name is looked up over the physical networks and, if it
+  is that address, the computer is inside and one of the portal's `<internal>` gateways is used, with `internal=yes` in the login and
+  getconfig; otherwise the external list. Palo Alto's client decides by a reverse (PTR) lookup of the address instead; the system's DNS
+  resolver has no PTR queries yet, so the forward lookup stands in for it. Inside with no internal gateways, or with an internal gateway
+  that gives no tunnel (`non-tunnel`), the connection ends saying no VPN is needed there (the real client then keeps only a session for
+  the gateway's user identification and HIP checks, which is not kept here). The HIP report describes this computer as it is, with no
+  security products; with `hip_report` 0 none is sent and the gateway may limit the connection.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with

@@ -23,6 +23,7 @@
 // both ways (VpnBed), IPv4 and IPv6. Then the failures: a wrong password, a server certificate that is not trusted, a pin, malformed XML,
 // a cookie the gateway no longer takes; SAML by pasting the cookie, a client certificate; and truncated or bit-flipped input to every
 // parser.
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -158,6 +159,12 @@ struct GpServer {
   bool tls_request_cert = false;
   EspCipher cipher = EspCipher::Cbc128Sha1;
   uint32_t timeout = 0;            // getconfig's <timeout> (0: the default 3600)
+  bool portal_expired = false;     // the portal shows its change-password form until a new password comes
+  bool gateway_expired = false;    // the same at the gateway
+  bool refuse_first_new = false;   // the first new password is not good enough: the form again
+  bool internal_policy = false;    // the portal names an internal host and lists internal gateways
+  std::string internal_type = "tunnel";   // the connection type an internal gateway gives
+  bool v6_esp = false;             // getconfig names gw-address-v6 (2001:db8::2) as well: the probe is ICMPv6 and ESP goes over IPv6
   // what happened
   std::vector<std::string> requests;   // "POST /path host"
   std::string cookie;                  // the authcookie
@@ -165,6 +172,8 @@ struct GpServer {
   int portal_logins = 0, gateway_logins = 0, getconfigs = 0, hip_checks = 0, hip_reports = 0, logouts = 0, tunnels = 0;
   int probes = 0, esp_in = 0, gpst_in = 0, keepalives = 0, challenges = 0, prelogins = 0;
   std::string gateway_user_seen, prelogin_cookie_seen, portal_cookie_seen;
+  std::string gateway_passwd_seen, login_internal_seen, getconfig_internal_seen, hmac_offered;
+  int change_forms = 0, password_changes = 0, probes6 = 0;
   Bytes client_cert_seen;
 
   struct Conn {
@@ -224,6 +233,35 @@ struct GpServer {
     return x + "</prelogin-response>\n";
   }
 
+  // The login page with its change-password form shown (PAN-OS's login.esp: isChangePasswdForm, changePasswordMsg, the form's
+  // passwd, new-passwd and confirm-new-passwd fields)
+  std::string change_password_page(const std::string& why) {
+    ++change_forms;
+    return "<html><head><script type=\"text/javascript\">\nvar respStatus = \"Error\";\nvar respMsg = \"Password expired\";\n"
+           "var isChangePasswdForm = 1;\nvar changePasswordMsg = \"" + why + "\";\nvar in_change_passwd = 0;\n"
+           "function submitClicked() { if (isChangePasswdForm == 1) { in_change_passwd = 1; } }\n</script></head><body>"
+           "<form name=\"login\" method=\"post\"><input name=\"passwd\"><div id=\"dNewPassword\"><input name=\"new-passwd\"></div>"
+           "<input name=\"confirm-new-passwd\"><input type=\"hidden\" name=\"inputStr\" value=\"\"></form></body></html>";
+  }
+  // A login that carries the change: the old password and the new one twice. True if it changed the password; *page set to the form
+  // again when the request is not right (or the first new password is refused).
+  bool take_new_password(const std::map<std::string, std::string>& f, std::string* page) {
+    auto get = [&](const char* k) { auto it = f.find(k); return it == f.end() ? std::string() : it->second; };
+    if (get("new-passwd").empty()) return false;
+    if (get("passwd") != password || get("new-passwd") != get("confirm-new-passwd")) {
+      *page = change_password_page("The passwords you entered did not match!");
+      return false;
+    }
+    if (refuse_first_new) {
+      refuse_first_new = false;
+      *page = change_password_page("The new password does not meet the complexity requirements.");
+      return false;
+    }
+    password = get("new-passwd");
+    ++password_changes;
+    return true;
+  }
+
   std::string policy() {
     std::string gw;
     if (same_host_gateway) {
@@ -237,20 +275,30 @@ struct GpServer {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<policy><portal-name>corp-portal</portal-name><portal-config-version>4100</portal-config-version>"
            "<version>6.0</version><client-role>global-protect-full</client-role><agent-user-override-key>****</agent-user-override-key>"
            "<root-ca><entry name=\"x\"><cert>MII</cert></entry></root-ca>"
-           "<gateways><cutoff-time>5</cutoff-time><external><list>" + gw + "</list></external></gateways>"
+           + std::string(internal_policy ? "<internal-host-detection><ip-address>10.0.0.53</ip-address><host>dc1.corp.example</host>"
+                                           "<ipv6-address></ipv6-address><ipv6-host></ipv6-host></internal-host-detection>" : "") +
+           "<gateways><cutoff-time>5</cutoff-time>" +
+           std::string(internal_policy ? "<internal><list><entry name=\"gwi.example.test\"><priority-rule><entry name=\"Any\"><priority>1</priority>"
+                                         "</entry></priority-rule><description>Inside</description></entry></list></internal>" : "") +
+           "<external><list>" + gw + "</list></external></gateways>"
            "<hip-collection><max-wait-time>20</max-wait-time><hip-report-interval>600</hip-report-interval></hip-collection>"
            "<portal-userauthcookie>PUAC-1</portal-userauthcookie><portal-prelogonuserauthcookie>empty</portal-prelogonuserauthcookie>"
            "</policy>\n";
   }
 
-  std::string jnlp() {
+  std::string jnlp(const std::string& host = "") {
     uint8_t token[16];
     random.fill(ByteView(token, 16));
     cookie = hex_of(token, 16);
     const char* args[] = {"(null)", nullptr, "persist-xyz", "GW-West", "alice", "LDAP-corp", "vsys1", "corp.example", "(null)", "",
                           "", "", "tunnel", "-1", "4100", "10.99.0.2", "", "", "fd99::2"};
     std::string x = "<?xml version=\"1.0\" encoding=\"utf-8\"?> <jnlp> <application-desc> ";
-    for (const char* a : args) x += "<argument>" + std::string(a ? a : cookie.c_str()) + "</argument> ";
+    const bool inside = host.rfind("gwi.", 0) == 0;
+    for (const char* a : args) {
+      std::string v = a ? a : cookie;
+      if (inside && v == "tunnel") v = internal_type;
+      x += "<argument>" + v + "</argument> ";
+    }
     return x + "</application-desc></jnlp>\n";
   }
 
@@ -276,7 +324,10 @@ struct GpServer {
         s.key_bits = 256;
         s.integrity = ipsec::Integrity::None;
         break;
-      case EspCipher::Md5: hmac = "md5", abits = 128; break;
+      case EspCipher::Md5:
+        hmac = "md5", abits = 128;
+        s.integrity = ipsec::Integrity::HmacMd5_96;   // (RFC 2403)
+        break;
     }
     uint8_t ce[36], se[36], ca[32], sa[32];
     random.fill(ByteView(ce));
@@ -291,7 +342,7 @@ struct GpServer {
     esp_out_sa.wipe();
     esp_keys = false;
     esp_learned = false;
-    if (cipher != EspCipher::Md5 && cipher != EspCipher::GcmNoSalt) {
+    if (cipher != EspCipher::GcmNoSalt) {
       const ConstByteView no;
       const bool aead = s.encryption == ipsec::Encryption::AesGcm16;
       esp_keys = esp_in_sa.init(s, c2s, ConstByteView(ce, ebits / 8), aead ? no : ConstByteView(ca, abits / 8), 64) &&
@@ -317,7 +368,8 @@ struct GpServer {
     return "<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<response status=\"success\"><need-tunnel>yes</need-tunnel>"
            "<ssl-tunnel-url>/ssl-tunnel-connect.sslvpn</ssl-tunnel-url><portal>GW-West</portal><user>alice</user>"
            "<lifetime>86400</lifetime><timeout>" + std::to_string(timeout ? timeout : 3600) + "</timeout><disconnect-on-idle>3600</disconnect-on-idle>"
-           "<bw-c2s>1000</bw-c2s><bw-s2c>1000</bw-s2c><gw-address>10.0.0.2</gw-address><ip-address>10.99.0.2</ip-address>"
+           "<bw-c2s>1000</bw-c2s><bw-s2c>1000</bw-s2c><gw-address>10.0.0.2</gw-address>" +
+           std::string(v6_esp ? "<gw-address-v6>2001:db8::2</gw-address-v6>" : "") + "<ip-address>10.99.0.2</ip-address>"
            "<netmask>255.255.255.0</netmask><ip-address-v6>fd99::2/64</ip-address-v6><mtu>1400</mtu>"
            "<dns><member>10.99.0.1</member></dns><dns-v6><member>fd99::1</member></dns-v6><wins><member>10.99.0.5</member></wins>"
            "<dns-suffix><member>corp.example</member><member>lab.example</member></dns-suffix>"
@@ -362,16 +414,34 @@ struct GpServer {
         return;
       }
       last_os = get("os-version");
+      bool changed_now = false;
+      if (portal_expired) {
+        std::string page;
+        if (take_new_password(f, &page)) {
+          portal_expired = false;
+          changed_now = true;
+        } else {
+          if (page.empty()) {
+            if (get("user") != user || get("passwd") != password) {
+              respond(c, "512 Custom error", "");
+              return;
+            }
+            page = change_password_page("Your password has expired. Please change it.");
+          }
+          respond(c, "200 OK", page);
+          return;
+        }
+      }
       if (portal_challenge && get("inputStr") == input_str) {
         if (get("passwd") != otp) {
           respond(c, "512 Custom error", "");
           return;
         }
-      } else if (get("user") != user || get("passwd") != password) {
+      } else if (!changed_now && (get("user") != user || get("passwd") != password)) {
         if (portal_512) respond(c, "512 Custom error", "");
         else respond(c, "200 OK", "<html><script>var respStatus = \"Error\";\nvar respMsg = \"Invalid username or password\";\n</script></html>");
         return;
-      } else if (portal_challenge) {
+      } else if (portal_challenge && !changed_now) {
         ++challenges;
         respond(c, "200 OK", "<?xml version=\"1.0\"?><challenge><user>alice</user><inputstr>" + input_str +
                                  "</inputstr><respmsg>Enter the portal code</respmsg></challenge>");
@@ -387,27 +457,47 @@ struct GpServer {
         return;
       }
       gateway_user_seen = get("user");
+      gateway_passwd_seen = get("passwd");
+      login_internal_seen = get("internal");
       portal_cookie_seen = get("portal-userauthcookie");
       prelogin_cookie_seen = get("prelogin-cookie");
       for (auto& k : conns)
         if (k->tls && !k->tls->client_certificate.empty()) client_cert_seen = k->tls->client_certificate;
+      bool changed_now = false;
+      if (gateway_expired && !saml && !cert_sign_in) {
+        std::string page;
+        if (take_new_password(f, &page)) {
+          gateway_expired = false;
+          changed_now = true;
+        } else {
+          if (page.empty()) {
+            if (get("user") != user || get("passwd") != password) {
+              respond(c, "200 OK", "<html><script>var respStatus = \"Error\";\nvar respMsg = \"Invalid username or password\";\n</script></html>");
+              return;
+            }
+            page = change_password_page("Password expired");
+          }
+          respond(c, "200 OK", page);
+          return;
+        }
+      }
       bool ok;
       if (saml) ok = get("user") == user && get("prelogin-cookie") == saml_cookie;
       else if (cert_sign_in) ok = get("user") == user && !client_cert_seen.empty();
       else if (gateway_challenge && get("inputStr") == input_str) ok = get("passwd") == otp;
-      else ok = get("user") == user && (get("passwd") == password || get("portal-userauthcookie") == "PUAC-1");
+      else ok = changed_now || (get("user") == user && (get("passwd") == password || get("portal-userauthcookie") == "PUAC-1"));
       if (!ok) {
         respond(c, "200 OK", "<html><script>var respStatus = \"Error\";\nvar respMsg = \"Authentication failed: Invalid username or password \";\n</script></html>");
         return;
       }
-      if (gateway_challenge && !saml && !cert_sign_in && get("inputStr") != input_str) {
+      if (gateway_challenge && !saml && !cert_sign_in && get("inputStr") != input_str && get("new-passwd").empty()) {
         ++challenges;
         respond(c, "200 OK", "<html><head></head><body><script type=\"text/javascript\">var respStatus = \"Challenge\";\n"
                              "var respMsg = \"Enter the code from your token\";\nthisForm.inputStr.value = \"" + input_str + "\";\n</script></body></html>");
         return;
       }
       ++gateway_logins;
-      respond(c, "200 OK", jnlp());
+      respond(c, "200 OK", jnlp(host));
       return;
     }
     if (p == "/ssl-vpn/getconfig.esp") {
@@ -417,6 +507,8 @@ struct GpServer {
       }
       ++getconfigs;
       last_preferred_ip = get("preferred-ip");
+      getconfig_internal_seen = get("internal");
+      hmac_offered = get("hmac-algo");
       respond(c, "200 OK", gateway_config());
       return;
     }
@@ -523,7 +615,42 @@ struct GpServer {
   }
 
   // An ICMP echo request to the gateway's address with the probe's payload: answered with the echo reply
+  // An ICMPv6 echo request to the gateway's IPv6 address (gw-address-v6) from the tunnel's IPv6 address, with the probe's payload
+  bool answer_probe6(const Bytes& ip) {
+    if (ip.size() != 40 + 8 + 16 || (ip[0] >> 4) != 6 || ip[6] != 58 || ip[40] != 128) return false;
+    static const char magic[] = "monitor\x00\x00pan ha ";
+    if (memcmp(ip.data() + 48, magic, 16) != 0) return false;
+    Ipv6Address gw, from, tunnel;
+    parse_ipv6("2001:db8::2", &gw);
+    parse_ipv6("fd99::2", &tunnel);
+    memcpy(from.bytes, ip.data() + 8, 16);
+    CHECK(memcmp(ip.data() + 24, gw.bytes, 16) == 0 && memcmp(from.bytes, tunnel.bytes, 16) == 0);
+    CHECK((uint16_t(ip[4]) << 8 | ip[5]) == 24 && ip[7] == 128);
+    // the checksum over the pseudo-header (RFC 8200 8.1) and the message
+    auto icmp6_sum = [](const Bytes& p) {
+      uint32_t sum = 0;
+      Bytes pseudo(p.begin() + 8, p.begin() + 40);
+      const uint8_t tail[8] = {0, 0, 0, uint8_t(p.size() - 40), 0, 0, 0, 58};
+      pseudo.insert(pseudo.end(), tail, tail + 8);
+      pseudo.insert(pseudo.end(), p.begin() + 40, p.end());
+      return ones_sum(pseudo.data(), pseudo.size(), sum);
+    };
+    CHECK(icmp6_sum(ip) == 0);
+    CHECK((uint16_t(ip[44]) << 8 | ip[45]) == 0x4747);
+    ++probes;
+    ++probes6;
+    Bytes r = ip;
+    for (int i = 0; i < 16; ++i) std::swap(r[8 + i], r[24 + i]);
+    r[40] = 129;
+    r[42] = r[43] = 0;
+    const uint16_t cs = icmp6_sum(r);
+    r[42] = uint8_t(cs >> 8), r[43] = uint8_t(cs);
+    send_esp(r);
+    return true;
+  }
+
   bool answer_probe(const Bytes& ip) {
+    if (answer_probe6(ip)) return true;
     if (ip.size() < 20 + 8 + 16 || (ip[0] >> 4) != 4) return false;
     const size_t h = size_t(ip[0] & 15) * 4;
     if (ip[9] != 1 || ip[16] != 10 || ip[17] != 0 || ip[18] != 0 || ip[19] != 2 || ip[h] != 8) return false;
@@ -636,6 +763,7 @@ struct Fixture {
   VpnProfile profile{a};
   TestLocator locator;
   bool use_locator = true;
+  IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2));
   UniquePointer<IVpnTunnel> client;
 
   Fixture() {
@@ -649,9 +777,10 @@ struct Fixture {
     locator.stack = &bed.lan.a;
     locator.names["gw1.example.test"] = IpAddress(Ipv4Address::make(10, 0, 0, 2));
     locator.names["gw2.example.test"] = IpAddress(Ipv4Address::make(10, 0, 0, 2));
+    locator.names["gwi.example.test"] = IpAddress(Ipv4Address::make(10, 0, 0, 2));
   }
   bool connect(int max_ms = 20000) {
-    TunnelEnvironment env = bed.environment(profile);
+    TunnelEnvironment env = bed.environment(profile, server_address);
     if (use_locator) env.locator = &locator;
     client = make_tunnel(env);   // (the factory the manager uses)
     bed.client = client.get();
@@ -760,25 +889,26 @@ static void test_https_tunnel() {
     CHECK(f.bed.echo(10000));
     f.finish();
   }
-  {  // HMAC-MD5 and AES-GCM without its salt: not used, the HTTPS tunnel at once
-    for (EspCipher c : {EspCipher::Md5, EspCipher::GcmNoSalt}) {
-      Fixture f;
-      f.server.cipher = c;
-      CHECK(f.connect());
-      CHECK(f.server.probes == 0 && f.server.tunnels == 1);
-      CHECK(has_log(f.bed.logs, c == EspCipher::Md5 ? "HMAC-MD5" : "4-byte salt"));
-      CHECK(f.bed.echo(5000));
-      f.finish();
-    }
+  {  // AES-GCM without its salt: not used, the HTTPS tunnel at once
+    Fixture f;
+    f.server.cipher = EspCipher::GcmNoSalt;
+    CHECK(f.connect());
+    CHECK(f.server.probes == 0 && f.server.tunnels == 1);
+    CHECK(has_log(f.bed.logs, "4-byte salt"));
+    CHECK(f.bed.echo(5000));
+    f.finish();
   }
-  {  // AES-256-CBC with SHA-256, and AES-256-GCM: ESP
-    for (EspCipher c : {EspCipher::Cbc256Sha256, EspCipher::Gcm256}) {
+  {  // AES-256-CBC with SHA-256, AES-256-GCM, and AES-128-CBC with HMAC-MD5-96 (offered as openconnect does): ESP
+    for (EspCipher c : {EspCipher::Cbc256Sha256, EspCipher::Gcm256, EspCipher::Md5}) {
       Fixture f;
       f.server.cipher = c;
       CHECK(f.connect());
       CHECK(f.on("ESP"));
       CHECK(f.server.tunnels == 0);
+      CHECK(f.server.hmac_offered == "sha1,md5,sha256");
+      if (c == EspCipher::Md5) CHECK(f.on("HMAC-MD5-96"));
       CHECK(f.bed.echo(20000) && f.bed.echo(10000, true));
+      CHECK(f.bed.udp_round_trip(1350));
       CHECK(f.server.esp_in > 10);
       f.finish();
     }
@@ -1085,10 +1215,46 @@ static void test_saml_and_certificate() {
                               "<saml-username>alice</saml-username><saml-slo>no</saml-slo> --></html>";
     CHECK(f.connect());
     CHECK(f.bed.secrets.web_asked.size() == 1 &&
-          f.bed.secrets.web_asked[0] == "page:https://idp.example.test/sso?SAMLRequest=abc|https://vpn.example.test/|<saml-auth-status>");
+          f.bed.secrets.web_asked[0] ==
+              "response:https://idp.example.test/sso?SAMLRequest=abc|https://vpn.example.test/|<saml-auth-status>|saml-auth-status");
     CHECK(f.server.prelogin_cookie_seen == "PLC-77" && f.server.gateway_user_seen == "alice");
     for (auto& q : f.bed.secrets.asked) CHECK(q.rfind("ask:", 0) != 0);   // (nothing asked in words)
     f.finish();
+  }
+  {  // the result only in the final response's headers (the page says nothing): read from there
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.saml = true;
+    (void)f.profile.settings.set(keys::kUser, "");
+    f.bed.secrets.secrets.erase("password");
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "<html><body>Login Successful!</body></html>";
+    f.bed.secrets.web_headers = "Content-Type: text/html\r\nSAML-Auth-Status: 1\r\nsaml-username: alice\r\nprelogin-cookie: PLC-77\r\n"
+                                "saml-slo: no\r\n";
+    CHECK(f.connect());
+    CHECK(f.server.prelogin_cookie_seen == "PLC-77" && f.server.gateway_user_seen == "alice");
+    for (auto& q : f.bed.secrets.asked) CHECK(q.rfind("ask:", 0) != 0);
+    CHECK(f.bed.echo(5000));
+    f.finish();
+  }
+  {  // headers and page together: the header wins; a refusal in the headers with its message
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.saml = true;
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "<html><!-- <saml-auth-status>1</saml-auth-status><prelogin-cookie>WRONG</prelogin-cookie> --></html>";
+    f.bed.secrets.web_headers = "prelogin-cookie: PLC-77\r\n";
+    CHECK(f.connect());
+    CHECK(f.server.prelogin_cookie_seen == "PLC-77");
+    f.finish();
+    Fixture g;
+    g.server.is_portal = false;
+    g.server.saml = true;
+    g.bed.secrets.web_result = WebSignInResult::Done;
+    g.bed.secrets.web_value = "<html></html>";
+    g.bed.secrets.web_headers = "saml-auth-status: -1\r\nsaml-message: Account disabled\r\n";
+    CHECK(!g.connect());
+    CHECK(g.client->error() == TunnelError::Authentication && str(g.client->error_text()).find("Account disabled") != std::string::npos);
   }
   {  // the final page says the sign-in failed; the browser is closed
     Fixture f;
@@ -1129,6 +1295,135 @@ static void test_saml_and_certificate() {
     CHECK(f.bed.echo(5000));
     f.finish();
   }
+}
+
+// ---------------------------------------------------------------- an expired password changed in place
+
+static void test_password_change() {
+  {  // the gateway shows its change-password form: the new password twice, sent with the old one; the vault's copy replaced
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.gateway_challenge = false;
+    f.server.gateway_expired = true;
+    f.bed.secrets.answers["New VPN password"] = "n3w-Secret!";
+    f.bed.secrets.answers["Confirm the new VPN password"] = "n3w-Secret!";
+    CHECK(f.connect());
+    CHECK(f.server.change_forms == 1 && f.server.password_changes == 1 && f.server.password == "n3w-Secret!");
+    CHECK(f.server.gateway_passwd_seen == "secret");   // (the old one in passwd, the new one in new-passwd and confirm-new-passwd)
+    CHECK(f.bed.secrets.secrets["password"] == "n3w-Secret!");
+    CHECK(std::find(f.bed.secrets.updated.begin(), f.bed.secrets.updated.end(), "password") != f.bed.secrets.updated.end());
+    bool reason = false;
+    for (auto& q : f.bed.secrets.asked) reason |= q.find("Password expired") != std::string::npos;
+    CHECK(reason);
+    CHECK(has_log(f.bed.logs, "the password was changed"));
+    CHECK(f.bed.echo(5000));
+    f.finish();
+  }
+  {  // at the portal, whose first new password is refused (the form again, with why): asked again; the gateway then gets the new one
+    Fixture f;
+    f.server.portal_expired = true;
+    f.server.refuse_first_new = true;
+    f.server.gateway_challenge = false;
+    f.bed.secrets.answers["New VPN password"] = "An0ther-one";
+    f.bed.secrets.answers["Confirm the new VPN password"] = "An0ther-one";
+    CHECK(f.connect());
+    CHECK(f.server.change_forms == 2 && f.server.password_changes == 1 && f.server.password == "An0ther-one");
+    CHECK(f.server.gateway_passwd_seen == "An0ther-one");
+    bool why = false;
+    for (auto& q : f.bed.secrets.asked) why |= q.find("complexity requirements") != std::string::npos;
+    CHECK(why);
+    f.finish();
+  }
+  {  // the two typed passwords differ every time: given up after three tries
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.gateway_expired = true;
+    f.bed.secrets.answers["New VPN password"] = "one";
+    f.bed.secrets.answers["Confirm the new VPN password"] = "two";
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Cancelled && f.server.password_changes == 0);
+    int asked = 0;
+    for (auto& q : f.bed.secrets.asked) asked += q.find("New password for alice") != std::string::npos;
+    CHECK(asked == 3);
+  }
+  {  // no new password given: cancelled, nothing saved
+    Fixture f;
+    f.server.is_portal = false;
+    f.server.gateway_expired = true;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Cancelled && f.bed.secrets.updated.empty() && f.server.password == "secret");
+  }
+}
+
+// ---------------------------------------------------------------- internal host detection and internal gateways
+
+static void test_internal_gateways() {
+  {  // the internal host's name is its address here: inside, the internal gateway, internal=yes
+    Fixture f;
+    f.server.internal_policy = true;
+    f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+    CHECK(f.connect());
+    CHECK(f.server.count("POST /ssl-vpn/login.esp gwi.example.test") >= 1 && f.server.count("gw2.example.test") == 0);
+    CHECK(f.server.login_internal_seen == "yes" && f.server.getconfig_internal_seen == "yes");
+    CHECK(std::find(f.locator.resolved.begin(), f.locator.resolved.end(), "dc1.corp.example") != f.locator.resolved.end());
+    CHECK(has_log(f.bed.logs, "inside the company network") && has_log(f.bed.logs, "internal gateway gwi.example.test"));
+    CHECK(f.bed.echo(5000));
+    f.finish();
+  }
+  for (int variant = 0; variant < 3; ++variant) {  // another address, not found, detection off: outside, the external gateways
+    Fixture f;
+    f.server.internal_policy = true;
+    if (variant == 0) f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(198, 51, 100, 7));
+    if (variant == 2) {
+      f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+      (void)f.profile.settings.set(globalprotect_keys::kInternalHostDetection, "0");
+    }
+    CHECK(f.connect());
+    CHECK(f.server.count("POST /ssl-vpn/login.esp gw2.example.test") >= 1 && f.server.count("gwi.example.test") == 0);
+    CHECK(f.server.login_internal_seen == "no" && f.server.getconfig_internal_seen == "no");
+    const bool looked = std::find(f.locator.resolved.begin(), f.locator.resolved.end(), "dc1.corp.example") != f.locator.resolved.end();
+    CHECK(looked == (variant != 2));
+    f.finish();
+  }
+  {  // inside, and the internal gateway gives no tunnel: nothing to connect, said so
+    Fixture f;
+    f.server.internal_policy = true;
+    f.server.internal_type = "non-tunnel";
+    f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Configuration && str(f.client->error_text()).find("no VPN connection is needed") != std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------- ESP over IPv6, probed with ICMPv6
+
+static void test_esp_ipv6() {
+  Fixture f;
+  f.bed.lan.a.set_manual_ipv6(true);
+  f.bed.lan.b.set_manual_ipv6(true);
+  Ipv6Address a6, b6;
+  parse_ipv6("2001:db8::1", &a6);
+  parse_ipv6("2001:db8::2", &b6);
+  f.bed.lan.a.configure6(a6, 64, kIpv6Any, kIpv6Any);
+  f.bed.lan.b.configure6(b6, 64, kIpv6Any, kIpv6Any);
+  f.server_address = IpAddress(b6);
+  f.locator.names["gw1.example.test"] = IpAddress(b6);
+  f.locator.names["gw2.example.test"] = IpAddress(b6);
+  f.server.v6_esp = true;
+  CHECK(f.connect());
+  CHECK(f.on("ESP"));
+  CHECK(f.server.tunnels == 0 && f.server.probes6 >= 1);
+  CHECK(f.server.esp_learned && f.server.client_udp.v6 && f.server.client_udp.ipv6 == a6);
+  CHECK(has_log(f.bed.logs, "probing 2001:db8::2"));
+  CHECK(f.bed.echo(20000) && f.bed.echo(10000, true));
+  CHECK(f.bed.udp_round_trip(1300));
+  CHECK(f.server.esp_in > 10);
+  // keepalive probes go on over IPv6 while up
+  const int probes = f.server.probes6;
+  f.bed.run_until([] { return false; }, 25000);
+  CHECK(f.server.probes6 > probes && f.client->state() == TunnelState::Up && str(f.client->description()).find("ESP") != std::string::npos);
+  f.finish();
+  CHECK(f.server.logouts == 1);
 }
 
 // ---------------------------------------------------------------- the parsers, alone and under fuzz
@@ -1267,6 +1562,40 @@ static void test_parsers() {
       if (gp::parse_portal_config(sv(s), "US", &r))
         for (auto& g : r.gateways) CHECK(g->name.size() < s.size());
     });
+    CHECK(c.internal_gateways.count() == 0 && c.internal_checks.count() == 0);
+  }
+  // internal host detection and the internal gateways
+  {
+    server.internal_policy = true;
+    const std::string p = server.policy();
+    server.internal_policy = false;
+    gp::PortalConfig c(a);
+    CHECK(gp::parse_portal_config(sv(p), "US", &c));
+    CHECK(c.gateways.count() == 2 && c.internal_gateways.count() == 1 && str(c.internal_gateways[0]->name.view()) == "gwi.example.test" &&
+          str(c.internal_gateways[0]->description.view()) == "Inside" && c.internal_gateways[0]->priority == 1);
+    CHECK(c.internal_checks.count() == 1 && str(c.internal_checks[0]->host.view()) == "dc1.corp.example" &&
+          c.internal_checks[0]->address == IpAddress(Ipv4Address::make(10, 0, 0, 53)));
+    // IPv6 targets (in the same block, or in a -v6 block); incomplete, loopback, multicast or badly named ones left out
+    const std::string v6 =
+        "<policy><internal-host-detection><ip-address>127.0.0.1</ip-address><host>x.example</host><ipv6-address>2001:db8::35</ipv6-address>"
+        "<ipv6-host>dc6.corp.example</ipv6-host></internal-host-detection></policy>";
+    gp::PortalConfig d(a);
+    CHECK(gp::parse_portal_config(sv(v6), "", &d) && d.internal_checks.count() == 1 && d.internal_checks[0]->address.v6 &&
+          str(d.internal_checks[0]->host.view()) == "dc6.corp.example");
+    const std::string other =
+        "<policy><internal-host-detection><ip-address>10.1.2.3</ip-address><host></host></internal-host-detection>"
+        "<internal-host-detection-v6><ip-address>ff02::1</ip-address><host>m.example</host></internal-host-detection-v6>"
+        "<internal-host-detection-v6><ip-address>fd00::9</ip-address><host>bad name</host></internal-host-detection-v6>"
+        "<internal-host-detection-v6><ip-address>fd00::9</ip-address><host>ok-host.example</host></internal-host-detection-v6></policy>";
+    gp::PortalConfig e(a);
+    CHECK(gp::parse_portal_config(sv(other), "", &e) && e.internal_checks.count() == 1 && str(e.internal_checks[0]->host.view()) == "ok-host.example");
+    fuzz(p, 3000, [&](const std::string& s) {
+      gp::PortalConfig r(a);
+      if (!gp::parse_portal_config(sv(s), "US", &r)) return;
+      CHECK(r.internal_checks.count() <= 2 && r.internal_gateways.count() <= 64);
+      for (auto& k : r.internal_checks) CHECK(!k->host.empty() && k->host.size() <= 253);
+      for (auto& g : r.internal_gateways) CHECK(!g->name.empty() && g->name.size() < s.size());
+    });
   }
   // the gateway's configuration, every cipher
   for (EspCipher cipher : {EspCipher::Cbc128Sha1, EspCipher::Cbc256Sha256, EspCipher::Gcm256, EspCipher::GcmNoSalt, EspCipher::Md5}) {
@@ -1278,7 +1607,8 @@ static void test_parsers() {
     CHECK(c.has_gw_v4 && c.gw_v4 == Ipv4Address::make(10, 0, 0, 2) && c.tunnel_path_ok && !c.bad_value);
     CHECK(c.addresses.dns_count == 2 && c.addresses.route_count == 3 && c.addresses.excluded_count == 1 && c.suffix_count == 2 && c.wins_count == 1);
     CHECK(c.esp.present && c.esp.port == 4501);
-    CHECK(c.esp.usable == (cipher != EspCipher::GcmNoSalt && cipher != EspCipher::Md5));
+    CHECK(c.esp.usable == (cipher != EspCipher::GcmNoSalt));
+    if (cipher == EspCipher::Md5) CHECK(c.esp.integrity == ipsec::Integrity::HmacMd5_96 && c.esp.c2s_integrity_bytes == 16);
     if (cipher == EspCipher::Gcm256) CHECK(c.esp.encryption == ipsec::Encryption::AesGcm16 && c.esp.c2s_encryption_bytes == 36);
     if (cipher == EspCipher::Cbc256Sha256) CHECK(c.esp.integrity == ipsec::Integrity::HmacSha256_128 && c.esp.c2s_integrity_bytes == 32);
     fuzz(good, cipher == EspCipher::Cbc128Sha1 ? 4000 : 500, [&](const std::string& s) {
@@ -1350,6 +1680,54 @@ static void test_parsers() {
       if (gp::parse_saml_paste(sv(s), "prelogin-cookie", &n, &c, &u)) CHECK(!c.empty() && c.size() <= s.size());
     });
   }
+  // the SAML result: from the headers, the page, or both (the header first); the cookie asked for first
+  {
+    gp::SamlResult r(a);
+    CHECK(gp::read_saml_result("<html>ok</html>", "Content-Type: text/html\r\nSAML-AUTH-STATUS: 1\r\nsaml-username:  bob \r\nportal-userauthcookie: PC9\r\n",
+                               "portal-userauthcookie", &r));
+    CHECK(r.succeeded() && str(r.user.view()) == "bob" && str(r.cookie_name.view()) == "portal-userauthcookie" && str(r.cookie.view()) == "PC9");
+    CHECK(gp::read_saml_result("<!-- <saml-auth-status>1</saml-auth-status><prelogin-cookie>PL</prelogin-cookie><portal-userauthcookie>PU"
+                               "</portal-userauthcookie> -->",
+                               "saml-username: carol\r\n", "portal-userauthcookie", &r));
+    CHECK(r.succeeded() && str(r.user.view()) == "carol" && str(r.cookie_name.view()) == "portal-userauthcookie" && str(r.cookie.view()) == "PU");
+    CHECK(gp::read_saml_result("", "saml-auth-status: 1\r\nportal-userauthcookie: empty\r\nprelogin-cookie: PL2\r\n", "portal-userauthcookie", &r));
+    CHECK(str(r.cookie_name.view()) == "prelogin-cookie" && str(r.cookie.view()) == "PL2");
+    CHECK(gp::read_saml_result("<saml-auth-status>-1</saml-auth-status><saml-message>No access</saml-message>", "", "prelogin-cookie", &r));
+    CHECK(!r.succeeded() && str(r.message.view()) == "No access" && r.cookie.empty());
+    CHECK(gp::read_saml_result("", "", "prelogin-cookie", &r) && !r.succeeded() && r.status.empty());
+    // (a value with a control character is no value)
+    CHECK(gp::read_saml_result("", "saml-auth-status: 1\r\nprelogin-cookie: a\x01b\r\n", "prelogin-cookie", &r) && r.cookie.empty());
+    const std::string page = "<html><!-- <saml-auth-status>1</saml-auth-status><saml-username>eve</saml-username><prelogin-cookie>C2</prelogin-cookie> --></html>";
+    const std::string headers = "Server: x\r\nsaml-auth-status: 1\r\nsaml-username: eve\r\nprelogin-cookie: C3\r\n";
+    fuzz(page, 2000, [&](const std::string& s) {
+      gp::SamlResult q(a);
+      CHECK(gp::read_saml_result(sv(s), "", "prelogin-cookie", &q));
+      CHECK(q.cookie.size() <= s.size() && q.user.size() <= s.size());
+    });
+    fuzz(headers, 2000, [&](const std::string& s) {
+      gp::SamlResult q(a);
+      CHECK(gp::read_saml_result(sv(page), sv(s), "prelogin-cookie", &q));
+      CHECK(!q.cookie.empty());   // (the page still has one)
+    });
+  }
+  // the change-password form
+  {
+    gp::Answer ans(a);
+    const std::string form = server.change_password_page("Your password has expired.");
+    CHECK(gp::classify_answer(sv(form), &ans) && ans.kind == gp::AnswerKind::PasswordChange && str(ans.message.view()) == "Your password has expired.");
+    // the plain login page (the form hidden) is not one; a respMsg stands in for an empty changePasswordMsg
+    CHECK(gp::classify_answer("<html><script>var respStatus = \"Error\";\nvar respMsg = \"Bad\";\nvar isChangePasswdForm = 0;\n"
+                              "if (isChangePasswdForm == 1) {}</script></html>", &ans) && ans.kind == gp::AnswerKind::Error);
+    CHECK(gp::classify_answer("<html><script>if (isChangePasswdForm == 1) {}\nvar isChangePasswdForm = \"1\";\nvar respMsg = \"Password expired\";\n"
+                              "var changePasswordMsg = \"\";\nthisForm.inputStr.value = \"ab12\";</script></html>", &ans) &&
+          ans.kind == gp::AnswerKind::PasswordChange && str(ans.message.view()) == "Password expired" && str(ans.input.view()) == "ab12");
+    CHECK(gp::classify_answer("var xisChangePasswdForm = 1;", &ans) && ans.kind == gp::AnswerKind::Document);
+    fuzz(form, 3000, [&](const std::string& s) {
+      gp::Answer r(a);
+      CHECK(gp::classify_answer(sv(s), &r));
+      CHECK(r.message.size() <= s.size() && r.input.size() <= s.size());
+    });
+  }
   // GPST framing
   {
     const Bytes payload = {0x45, 0, 0, 20, 1, 2, 3, 4, 64, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2};
@@ -1403,7 +1781,8 @@ int main(int argc, char** argv) {
     const char* name;
     void (*run)();
   } tests[] = {{"parsers", test_parsers},   {"esp", test_full_esp},        {"https", test_https_tunnel}, {"reconnect", test_reconnect},
-               {"choices", test_choices},   {"identity", test_identity},   {"failures", test_failures},  {"saml", test_saml_and_certificate}};
+               {"choices", test_choices},   {"identity", test_identity},   {"failures", test_failures},  {"saml", test_saml_and_certificate},
+               {"password", test_password_change}, {"internal", test_internal_gateways}, {"esp6", test_esp_ipv6}};
   for (const auto& t : tests)
     if (argc < 2 || strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

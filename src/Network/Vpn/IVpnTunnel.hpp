@@ -92,6 +92,18 @@ class ISecretSource {
     (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
     return WebSignInResult::NoBrowser;
   }
+  // The same, for a server that may give the result in the final response's headers instead of (or as well as) in the page (GlobalProtect
+  // gateways send saml-auth-status, saml-username, prelogin-cookie or portal-userauthcookie as HTTP headers): the page counts once its
+  // address starts with `final_url` and either its source contains `marker` or its response carries a header called `header_marker`.
+  // Gives back the page's source in *page and that response's header lines in *headers ("Name: value\r\n" each, as the server sent them;
+  // at most kMaxSignInPage bytes each). The default asks web_sign_in_page() and gives no headers, so a browser without them still works
+  // for servers that put the result in the page.
+  virtual WebSignInResult web_sign_in_response(StringView title, StringView login_url, StringView final_url, StringView marker, StringView header_marker,
+                                               String* page, String* headers) {
+    (void)header_marker;
+    headers->clear();
+    return web_sign_in_page(title, login_url, final_url, marker, page);
+  }
 
   // The user changed the secret called `name` on the server (an expired password replaced during the sign-in) to `value`: if the profile
   // has it saved, the vault's copy is replaced. True if the vault now holds `value`; false if the profile had not saved it, or the vault

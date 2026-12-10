@@ -193,7 +193,7 @@ struct ServerEsp {
   bool aead() const { return gcm() || enc == 28; }
   uint32_t iv_bytes() const { return aead() ? 8 : enc == 3 ? 8 : 16; }
   uint32_t icv_bytes() const { return enc == 18 ? 8 : enc == 19 ? 12 : aead() ? 16 : integ == 12 ? 16 : 12; }
-  crypto::HashKind hash() const { return integ == 12 ? crypto::HashKind::Sha256 : crypto::HashKind::Sha1; }
+  crypto::HashKind hash() const { return integ == 12 ? crypto::HashKind::Sha256 : integ == 1 ? crypto::HashKind::Md5 : crypto::HashKind::Sha1; }   // (1: HMAC-MD5-96)
   void cbc(const uint8_t* iv, uint8_t* data, size_t n, bool decrypt) const {
     if (enc == 3) {
       crypto::TripleDes d;
