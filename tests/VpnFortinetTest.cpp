@@ -762,7 +762,27 @@ static void test_identity() {
 // ---------------------------------------------------------------- other sign-ins
 
 static void test_sign_in_methods() {
-  {  // single sign-on: the pasted cookie
+  {  // single sign-on in the desktop's browser: /remote/saml/start, ending at the portal with SVPNCOOKIE set
+    Fixture f;
+    (void)f.profile.settings.set(fortinet_keys::kAuth, "saml");
+    f.server.cookie = "browser0cookie";
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "browser0cookie";
+    CHECK(f.connect());
+    CHECK(f.bed.secrets.web_asked.size() == 1 &&
+          f.bed.secrets.web_asked[0] == "https://vpn.example.test/remote/saml/start|https://vpn.example.test/sslvpn/portal.html|SVPNCOOKIE|");
+    CHECK(f.server.logincheck_forms.empty());
+    for (auto& q : f.bed.secrets.asked) CHECK(q.find("saml/start") == std::string::npos);   // (nothing to paste)
+    if (f.client->state() == TunnelState::Up) f.finish();
+    CHECK(f.server.logouts == 1);
+  }
+  {  // the user closes the browser
+    Fixture f;
+    (void)f.profile.settings.set(fortinet_keys::kAuth, "saml");
+    f.bed.secrets.web_result = WebSignInResult::Cancelled;
+    CHECK(f.fails(TunnelError::Cancelled));
+  }
+  {  // single sign-on without a browser: the pasted cookie
     Fixture f;
     (void)f.profile.settings.set(fortinet_keys::kAuth, "saml");
     f.server.cookie = "pasted0cookie0value";

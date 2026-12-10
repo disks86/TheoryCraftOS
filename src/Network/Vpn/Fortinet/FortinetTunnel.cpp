@@ -785,6 +785,32 @@ bool FortinetTunnel::send_logincheck() {
 }
 
 bool FortinetTunnel::ask_sso() {
+  // A browser window of the desktop's, at the server's SAML start page; the FortiGate sets SVPNCOOKIE when the identity provider sends the
+  // browser back, and ends at the portal (openconnect's fortinet sso_login / sso_login_final / sso_token_cookie).
+  {
+    LogLine login("https://"), final_url("https://");
+    login.s(host_header_.view()).s("/remote/saml/start");
+    final_url.s(host_header_.view()).s("/sslvpn/portal.html");
+    String value(alloc_);
+    const WebSignInResult r = env_.secrets->web_sign_in("Single sign-on", login.view(), final_url.view(), "SVPNCOOKIE", StringView(), &value);
+    if (r == WebSignInResult::Cancelled) {
+      wipe_string(value);
+      return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+    }
+    if (r == WebSignInResult::Refused) {
+      wipe_string(value);
+      return fail(TunnelError::Authentication, "the identity provider refused the single sign-on");
+    }
+    if (r == WebSignInResult::Done) {
+      StringView cookie, id;
+      const bool usable = parse_sso_answer(value.view(), &cookie, &id) && !cookie.empty() && cookie_.assign(cookie);
+      wipe_string(value);
+      if (!usable) [[unlikely]] return fail(TunnelError::Authentication, "the browser's sign-in ended without a session cookie");
+      log("signed in with the single sign-on in the browser");
+      return after_sign_in();
+    }
+    // (NoBrowser: the user signs in elsewhere and pastes the result)
+  }
   LogLine prompt("Sign in at https://");
   prompt.s(host_header_.view()).s("/remote/saml/start?redirect=1 in a web browser, then paste the SVPNCOOKIE cookie, or the address the browser was sent to at the end:");
   String answer(alloc_);

@@ -27,8 +27,9 @@
 //          VPN prompter and posted with them; with FortiToken Mobile push an empty answer sends "ftmpush=1" and the push is approved on
 //          the phone. An HTML form (HTTP 401) is the older form of the same question.
 //        - a client certificate alone (auth = certificate): the certificate is shown in the TLS handshake and the server sets the cookie.
-//        - single sign-on (auth = saml): the user signs in in a web browser at https://server/remote/saml/start, and gives this
-//          computer either the SVPNCOOKIE value or the address the browser was sent to at the end (".../remote/saml/auth_id?id=..."), as
+//        - single sign-on (auth = saml): a browser window (ISecretSource::web_sign_in) opens https://server/remote/saml/start, and the
+//          SVPNCOOKIE the FortiGate sets is taken when it reaches /sslvpn/portal.html. Without a browser the user signs in elsewhere and
+//          gives either the SVPNCOOKIE value or the address the browser was sent to at the end (".../remote/saml/auth_id?id=..."), as
 //          openfortivpn's --cookie-on-stdin does; with an id, GET /remote/saml/auth_id?id=... yields the cookie.
 //   3. GET /remote/index and /remote/fortisslvpn (the tunnel is allotted), then /remote/fortisslvpn_xml: the addresses, DNS servers and
 //      domains, split DNS, split routes (included, or excluded with negate="1"), IPv6, the DTLS offer and the timeouts.
