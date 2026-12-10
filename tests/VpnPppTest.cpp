@@ -442,7 +442,7 @@ static void test_ppp_engine() {
     CHECK(r.engine->error() == TunnelError::Unsupported);
     CHECK(str(r.engine->error_text()).find("PAP") != std::string::npos);
   }
-  // MS-CHAPv2: an expired password, the server failing to prove itself, a retry with a password asked again.
+  // MS-CHAPv2: an expired password the server does not let be changed, the server failing to prove itself, a retry with a password asked again.
   {
     PppRig r;
     r.peer.ms_error = 648;
@@ -450,6 +450,75 @@ static void test_ppp_engine() {
     CHECK(!r.up());
     CHECK(r.engine->error() == TunnelError::Authentication);
     CHECK(str(r.engine->error_text()).find("expired") != std::string::npos);
+  }
+  // An expired password changed in place (RFC 2759 7): CHAP and EAP-MSCHAPv2, with MPPE keyed from the new password, and the saved
+  // password replaced; then what goes wrong.
+  for (bool eap : {false, true}) {
+    PppRig r;
+    r.peer.expired = true;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    if (eap) {
+      r.peer.auth = PppPeer::Auth::EapMsChapV2;
+      r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    }
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh battery";
+    r.begin();
+    CHECK(r.up());
+    CHECK(r.peer.changed_to == "fresh battery");
+    CHECK(r.secrets.secrets["password"] == "fresh battery");
+    CHECK(std::find(r.peer.events.begin(), r.peer.events.end(), "change-offered") != r.peer.events.end());
+    CHECK(has_line(r.logs, "the saved password was replaced"));
+    CHECK(r.exchange(5));
+    uint8_t hlak[32], send[16];
+    r.engine->higher_layer_key(hlak);
+    MsChapServerMath::start_key(r.peer.ms_master, true, false, send, 16);
+    CHECK(memcmp(hlak, send, 16) == 0);
+  }
+  {   // the two typed passwords differ three times: cancelled
+    PppRig r;
+    r.peer.expired = true;
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh batterz";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Cancelled);
+    CHECK(std::count(r.secrets.asked.begin(), r.secrets.asked.end(), "ask:Type the new password again:") == 3);
+    CHECK(r.secrets.secrets["password"] == "correct horse");
+  }
+  {   // the user cancels
+    PppRig r;
+    r.peer.expired = true;
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Cancelled);
+    CHECK(r.peer.changed_to.empty());
+  }
+  for (bool eap : {false, true}) {   // the server refuses the new password (E=709, or an EAP failure)
+    PppRig r;
+    r.peer.expired = true;
+    r.peer.refuse_new_password = true;
+    if (eap) {
+      r.peer.auth = PppPeer::Auth::EapMsChapV2;
+      r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    }
+    r.secrets.answers["New VPN password"] = "fresh battery";
+    r.secrets.answers["Confirm the new VPN password"] = "fresh battery";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Authentication);
+    if (!eap) CHECK(str(r.engine->error_text()).find("709") != std::string::npos);
+    CHECK(r.secrets.secrets["password"] == "correct horse");
+  }
+  {   // a new password MS-CHAPv2 cannot carry (not UTF-8)
+    PppRig r;
+    r.peer.expired = true;
+    r.secrets.answers["New VPN password"] = "\xC3\x28";
+    r.secrets.answers["Confirm the new VPN password"] = "\xC3\x28";
+    r.begin();
+    CHECK(!r.up());
+    CHECK(r.engine->error() == TunnelError::Configuration);
   }
   {
     PppRig r;

@@ -82,6 +82,16 @@ struct TestSecrets final : ISecretSource {
     identities.push_back(std::string(key.data(), key.size()));
     return trust_identities;
   }
+  // A secret the user changed (an expired password): replaced in the table if it was there, as the vault does with a saved one.
+  std::vector<std::string> updated;
+  bool update_secret(StringView name, StringView value) override {
+    const std::string key(name.data(), name.size());
+    updated.push_back(key);
+    auto it = secrets.find(key);
+    if (it == secrets.end()) return false;
+    it->second.assign(value.data(), value.size());
+    return true;
+  }
 };
 
 // Collects a tunnel's log lines (printed when VPN_TEST_VERBOSE is set) and, when `forward` is set, passes packets on to it.

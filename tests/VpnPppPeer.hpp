@@ -230,6 +230,11 @@ struct PppPeer {
   bool bad_authenticator_response = false;
   int ms_error = 0;                   // MS-CHAPv2 failure code to answer with (691, 648) even for the right password
   bool allow_retry = false;           // R=1 in a 691 failure
+  bool expired = false;               // MS-CHAPv2: the password has expired (E=648 R=1); a Change-Password is taken
+  bool refuse_new_password = false;   // ... and answered with E=709
+  bool change_offered = false;
+  uint8_t ms_failure_id = 0;
+  std::string changed_to;             // the new password the client sent
   bool compress = true;               // ask for and use PFC and ACFC
   uint16_t mru = 1500;
   std::function<void(const std::vector<uint8_t>&)> send;          // a frame to the client (FF 03 included unless compressed)
@@ -491,33 +496,100 @@ struct PppPeer {
     }
   }
 
+  bool password_ok = false;   // the last Response carried the right (old) password
   bool check_ms(const std::vector<uint8_t>& value, const std::string& name) {
     memcpy(peer_challenge, value.data(), 16);
     memcpy(nt, value.data() + 24, 24);
     uint8_t expect[24];
     MsChapServerMath::nt_response(challenge, peer_challenge, user, password, expect);
-    return name == user && memcmp(expect, nt, 24) == 0 && ms_error == 0;
+    password_ok = name == user && memcmp(expect, nt, 24) == 0;
+    return password_ok && ms_error == 0 && !expired;
   }
 
+  // E=648 R=1 when the password has expired (and was right), else the configured error.
+  bool offers_change() const { return expired && password_ok; }
   std::string ms_failure_text() {
-    std::string s = "E=" + std::to_string(ms_error ? ms_error : 691) + " R=" + (allow_retry ? "1" : "0") + " C=";
+    const int e = offers_change() ? 648 : ms_error ? ms_error : 691;
+    std::string s = "E=" + std::to_string(e) + " R=" + (allow_retry || offers_change() ? "1" : "0") + " C=";
     static const char* x = "0123456789ABCDEF";
     // The next challenge.
     for (int i = 0; i < 16; ++i) challenge[i] = static_cast<uint8_t>(challenge[i] + 1);
     for (uint8_t b : challenge) s += x[b >> 4], s += x[b & 15];
-    s += " V=3 M=Access denied";
+    s += offers_change() ? " V=3 M=Password expired" : " V=3 M=Access denied";
     return s;
+  }
+
+  // A Change-Password's fields (RFC 2759 7, 8.9 - 8.13), checked as a server would: the new password out of the block (RC4 under the old
+  // password's NT hash), the old hash encrypted with the new one, and the NT response with the new password to the challenge the failure
+  // carried. True if all of it holds (the password is then the new one).
+  bool take_change_password(const uint8_t* f) {
+    uint8_t old_hash[16], new_hash[16];
+    MsChapServerMath::nt_hash(password, old_hash);
+    std::vector<uint8_t> block(f, f + 516);
+    crypto::Rc4 rc4;
+    (void)rc4.set_key(ConstByteView(old_hash, 16));
+    rc4.apply(ByteView(block.data(), block.size()));
+    const uint32_t n = block[512] | (block[513] << 8) | (block[514] << 16) | (uint32_t{block[515]} << 24);
+    if (n > 512 || (n & 1) || n == 0) return false;
+    std::string fresh;
+    for (uint32_t i = 0; i < n; i += 2) {
+      if (block[512 - n + i + 1] != 0) return false;   // (the tests' passwords are ASCII)
+      fresh += static_cast<char>(block[512 - n + i]);
+    }
+    MsChapServerMath::nt_hash(fresh, new_hash);
+    uint8_t encrypted[16];
+    MsChapServerMath::des_encrypt(old_hash, new_hash, encrypted);
+    MsChapServerMath::des_encrypt(old_hash + 8, new_hash + 7, encrypted + 8);
+    if (memcmp(encrypted, f + 516, 16) != 0) return false;
+    for (int i = 548; i < 556; ++i)
+      if (f[i]) return false;
+    if (f[580] || f[581]) return false;
+    memcpy(peer_challenge, f + 532, 16);
+    memcpy(nt, f + 556, 24);
+    uint8_t expect[24];
+    MsChapServerMath::nt_response(challenge, peer_challenge, user, fresh, expect);
+    if (memcmp(expect, nt, 24) != 0) return false;
+    if (refuse_new_password) return false;
+    password = changed_to = fresh;
+    expired = false;
+    events.push_back("password-changed");
+    return true;
   }
 
   std::vector<uint8_t> chap_result;   // the Success or Failure sent, sent again for a repeated Response (RFC 1994 4.2)
   uint8_t chap_result_code = 0;
   int repeated_responses = 0;
 
+  void chap_success(uint8_t id) {
+    std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
+    if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
+    s += " M=Welcome";
+    chap_result_code = 3, chap_result.assign(s.begin(), s.end());
+    control(0xC223, 3, id, std::vector<uint8_t>(s.begin(), s.end()));
+    MsChapServerMath::master(password, nt, ms_master);
+    have_master = true;
+    auth_done();
+  }
+
   void chap_input(uint8_t code, uint8_t id, const std::vector<uint8_t>& data) {
-    if (code != 2 || id != auth_id || data.empty()) return;
+    if ((code != 2 && code != 7) || id != auth_id || data.empty()) return;
     if (authed || auth_failed) {
       ++repeated_responses;
       if (chap_result_code) control(0xC223, chap_result_code, id, chap_result);
+      return;
+    }
+    if (code == 7) {   // Change-Password
+      if (auth != Auth::MsChapV2 || !change_offered || data.size() != 582) return;
+      change_offered = false;
+      auth_retry = 0;
+      if (take_change_password(data.data())) {
+        chap_success(id);
+      } else {
+        const std::string s = "E=709 R=0 C=00000000000000000000000000000000 V=3 M=Password not changed";
+        chap_result_code = 4, chap_result.assign(s.begin(), s.end());
+        control(0xC223, 4, id, chap_result);
+        auth_failed = true;
+      }
       return;
     }
     const size_t vs = data[0];
@@ -544,18 +616,16 @@ struct PppPeer {
     }
     if (vs != 49) return;
     if (check_ms(value, name)) {
-      std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
-      if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
-      s += " M=Welcome";
-      chap_result_code = 3, chap_result.assign(s.begin(), s.end());
-      control(0xC223, 3, id, std::vector<uint8_t>(s.begin(), s.end()));
-      MsChapServerMath::master(password, nt, ms_master);
-      have_master = true;
-      auth_done();
+      chap_success(id);
     } else {
+      const bool change = offers_change();
       const std::string s = ms_failure_text();
       control(0xC223, 4, id, std::vector<uint8_t>(s.begin(), s.end()));
-      if (allow_retry && ms_error == 0) {
+      if (change) {
+        auth_id = static_cast<uint8_t>(id + 1);   // the Change-Password carries this identifier
+        change_offered = true;
+        events.push_back("change-offered");
+      } else if (allow_retry && ms_error == 0) {
         auth_id = static_cast<uint8_t>(id + 1);   // the client answers the new challenge with this identifier
         events.push_back("retry-offered");
       } else {
@@ -599,28 +669,45 @@ struct PppPeer {
     }
     if (type != 26 || data.size() < 2) return;
     const uint8_t op = data[1];
+    auto success_request = [&] {
+      std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
+      if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
+      s += " M=hello";
+      std::vector<uint8_t> d = {26, 3, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
+      d.insert(d.end(), s.begin(), s.end());
+      d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
+      d[4] = static_cast<uint8_t>(d.size() - 1);
+      control(0xC227, 1, ++auth_id, d);
+      MsChapServerMath::master(password, nt, ms_master);
+      have_master = true;
+    };
     if (op == 2) {   // Response
       if (data.size() < 6 + 49) return;
       const std::vector<uint8_t> value(data.begin() + 6, data.begin() + 6 + 49);
       const std::string name(data.begin() + 6 + 49, data.end());
       if (check_ms(value, name)) {
-        std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
-        if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
-        s += " M=hello";
-        std::vector<uint8_t> d = {26, 3, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
-        d.insert(d.end(), s.begin(), s.end());
-        d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
-        d[4] = static_cast<uint8_t>(d.size() - 1);
-        control(0xC227, 1, ++auth_id, d);
-        MsChapServerMath::master(password, nt, ms_master);
-        have_master = true;
+        success_request();
       } else {
+        change_offered = offers_change();
+        if (change_offered) events.push_back("change-offered");
         const std::string s = ms_failure_text();
-        std::vector<uint8_t> d = {26, 4, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
+        ms_failure_id = static_cast<uint8_t>(auth_id + 0x40);
+        std::vector<uint8_t> d = {26, 4, ms_failure_id, 0, 0};
         d.insert(d.end(), s.begin(), s.end());
         d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
         d[4] = static_cast<uint8_t>(d.size() - 1);
         control(0xC227, 1, ++auth_id, d);
+      }
+      return;
+    }
+    if (op == 7) {   // Change-Password (draft-kamath-pppext-eap-mschapv2 2): op, MS-CHAPv2-ID (the failure's + 1), MS-Length 586, the fields
+      if (!change_offered || data.size() != 1 + 4 + 582 || data[2] != static_cast<uint8_t>(ms_failure_id + 1) || ((data[3] << 8) | data[4]) != 586) return;
+      change_offered = false;
+      if (take_change_password(data.data() + 5)) {
+        success_request();
+      } else {
+        control(0xC227, 4, ++auth_id, {});
+        auth_failed = true;
       }
       return;
     }

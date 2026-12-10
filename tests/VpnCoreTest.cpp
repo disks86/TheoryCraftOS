@@ -23,6 +23,7 @@
 #include <cstdio>
 #include "Network/Checksum.hpp"
 #include "Network/NetworkStackSet.hpp"
+#include "Crypto/Rc4.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
 #include "VpnHarness.hpp"
@@ -343,6 +344,77 @@ static void test_mschapv2() {
   // Not UTF-8: refused.
   CHECK(!nt_password_hash(StringView("\xC3\x28", 2), hash));
   CHECK(nt_password_hash("p\xC3\xA4ss\xF0\x9F\x94\x91", hash));   // (two-byte and four-byte characters)
+
+  // Failure messages (RFC 2759 6), and every truncation of one.
+  const std::string failure = "E=648 R=1 C=5B5D7C7D7B3F2F3E3C2C602132262628 V=3 M=Password expired now";
+  const Failure f = parse_failure(StringView(failure.c_str(), failure.size()));
+  CHECK(f.error == 648 && f.retry && f.have_challenge && f.version == 3 && memcmp(f.challenge, authenticator, 16) == 0);
+  CHECK(std::string(f.text.data(), f.text.size()) == "Password expired now");
+  const Failure g = parse_failure("E=691 R=0 V=3");
+  CHECK(g.error == 691 && !g.retry && !g.have_challenge && g.text.empty());
+  CHECK(parse_failure("").error == 691 && !parse_failure("E=x R=1").have_challenge);
+  CHECK(!parse_failure("E=691 R=1 C=5B5D7C7D7B3F2F3E3C2C60213226262G").have_challenge);   // (not hex)
+  CHECK(!parse_failure("XE=648 R=1").retry || parse_failure("XE=648 R=1").error == 691);
+  for (size_t cut = 0; cut <= failure.size(); ++cut) (void)parse_failure(StringView(failure.c_str(), cut));
+  CHECK(std::string(message_field("S=ABC M=hi there", 'M').data(), 8) == "hi there");
+
+  // Change-Password (RFC 2759 7, 8.9 - 8.13). The block: the new password right-aligned in 512 random bytes, its length (little-endian),
+  // all under RC4 with the old password's hash.
+  struct Counting final : crypto::IRandom {
+    uint8_t next = 1;
+    bool fill(ByteView out) override {
+      for (uint8_t& b : out) b = next++;
+      return true;
+    }
+  } counting;
+  uint8_t old_hash[16];
+  CHECK(nt_password_hash("clientPass", old_hash));
+  uint8_t block[kPasswordBlockBytes];
+  CHECK(encrypt_password_block("newPass1", old_hash, counting, block));
+  uint8_t clear[kPasswordBlockBytes];
+  crypto::Rc4 rc4;
+  CHECK(rc4.set_key(ConstByteView(old_hash, 16)) && rc4.apply(ConstByteView(block), ByteView(clear)));
+  CHECK(clear[512] == 16 && clear[513] == 0 && clear[514] == 0 && clear[515] == 0);
+  CHECK(memcmp(clear + 512 - 16, "n\0e\0w\0P\0a\0s\0s\0" "1\0", 16) == 0);
+  CHECK(clear[0] == 1 && clear[495] == 240);   // (the random fill before it)
+  uint8_t back[512];
+  uint32_t back_length = 0;
+  CHECK(decrypt_password_block(block, old_hash, back, &back_length) && back_length == 16 && memcmp(back, clear + 496, 16) == 0);
+  // A length that is odd or past the block: refused.
+  for (uint32_t bad : {17u, 514u, 0x10000u}) {
+    clear[512] = static_cast<uint8_t>(bad), clear[513] = static_cast<uint8_t>(bad >> 8), clear[514] = static_cast<uint8_t>(bad >> 16);
+    uint8_t forged[kPasswordBlockBytes];
+    crypto::Rc4 r2;
+    CHECK(r2.set_key(ConstByteView(old_hash, 16)) && r2.apply(ConstByteView(clear), ByteView(forged)));
+    CHECK(!decrypt_password_block(forged, old_hash, back, &back_length));
+  }
+  // The old hash under the new one: DES with the new hash's first and second 7 bytes as keys (worked out here with crypto::Des).
+  uint8_t new_hash[16], encrypted[16];
+  CHECK(nt_password_hash("newPass1", new_hash));
+  hash_encrypted_with_hash(old_hash, new_hash, encrypted);
+  for (int half = 0; half < 2; ++half) {
+    const uint8_t* k7 = new_hash + 7 * half;
+    uint8_t k[8] = {k7[0]};
+    for (int i = 1; i < 7; ++i) k[i] = static_cast<uint8_t>((k7[i - 1] << (8 - i)) | (k7[i] >> i));
+    k[7] = static_cast<uint8_t>(k7[6] << 1);
+    crypto::Des des;
+    des.set_key(k);
+    uint8_t expect[8];
+    des.encrypt_block(old_hash + 8 * half, expect);
+    CHECK(memcmp(expect, encrypted + 8 * half, 8) == 0);
+  }
+  // The whole packet's fields.
+  uint8_t fields[kChangePasswordBytes], peer_challenge[16], nt[24];
+  CHECK(change_password("clientPass", "newPass1", "User", authenticator, counting, peer_challenge, nt, fields));
+  CHECK(memcmp(fields + 516, encrypted, 16) == 0 && memcmp(fields + 532, peer_challenge, 16) == 0 && memcmp(fields + 556, nt, 24) == 0);
+  for (int i = 548; i < 556; ++i) CHECK(fields[i] == 0);
+  CHECK(fields[580] == 0 && fields[581] == 0);
+  uint8_t expect_nt[24];
+  CHECK(generate_nt_response(authenticator, peer_challenge, "User", "newPass1", expect_nt) && memcmp(expect_nt, nt, 24) == 0);
+  uint8_t sent_block[kPasswordBlockBytes];
+  memcpy(sent_block, fields, sizeof sent_block);
+  CHECK(decrypt_password_block(sent_block, old_hash, back, &back_length) && back_length == 16);
+  CHECK(!change_password("clientPass", StringView("\xC3\x28", 2), "User", authenticator, counting, peer_challenge, nt, fields));
 }
 
 // ---------------------------------------------------------------- the tunnel interface between two stacks

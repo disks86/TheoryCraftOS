@@ -96,6 +96,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   bool secret(StringView name, String* out) override;
   bool ask(StringView title, StringView prompt, bool hidden, String* answer) override;
   bool confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) override;
+  bool update_secret(StringView name, StringView value) override;
   // IServerLocator (a tunnel the server redirects; on the VPN thread).
   bool resolve(StringView name, IpAddress* out) override;
   INetworkStack* move_server(const IpAddress& server) override;
