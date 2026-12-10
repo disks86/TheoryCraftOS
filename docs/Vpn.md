@@ -31,7 +31,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
@@ -44,10 +44,16 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
 
-- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, `<connection>` blocks, PKCS #11/#12 and other external keys, and
-  directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
-  compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
-  are not spoken.
+- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, PKCS #11 and other external keys (`pkcs11-*`, `cryptoapicert`,
+  `management-external-key`) are refused at import, saying which. Files a configuration names (`ca`, `cert`, `key`, `pkcs12`,
+  `tls-auth`, `tls-crypt`, `auth-user-pass`, `askpass`, `crl-verify`, ...) are read at import, relative to the `.ovpn`'s folder, and kept in
+  the profile and the vault; a missing one is an error that names it, and a later change to the file is not seen. `crl-verify ... dir`
+  is refused. `<connection>` blocks may not carry their own proxy sign-in file, and `connect-retry-max` defaults to 1 (each server once
+  per connection attempt; the manager reconnects) instead of OpenVPN's unlimited. `tls-groups` is not used to narrow the key exchange
+  (X25519, P-256 and P-384 are always offered), and `tls-cipher` restricts only the TLS 1.2 suites it names (OpenSSL keywords and `!`
+  exclusions mean no restriction). Scripts (`up`, `down`, ...), `ifconfig`, `local`/`lport` and unknown options are left out with a
+  note. Nothing is compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and
+  waited for. TLS 1.0 and 1.1 are not spoken.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
