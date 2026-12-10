@@ -787,6 +787,18 @@ static void test_ppp_engine() {
     CHECK(s.set(ppp::keys::kMru, "1400"));
     CHECK(s.set(ppp::keys::kEchoInterval, "10"));
     CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, true, &c, &why) && c.mru == 1400 && c.echo_interval_ms == 10000);
+    // PEAP's inner method, version and PEAPv1 label.
+    CHECK(c.peap_inner == 26 && c.peap_max_version == 0 && !c.peap_v1_eap_label);
+    CHECK(s.set(ppp::keys::kEapInner, "tls") && s.set(ppp::keys::kPeapVersion, "1") && s.set(ppp::keys::kPeapV1Label, "eap"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why) && c.peap_inner == 13 && c.peap_max_version == 1 && c.peap_v1_eap_label);
+    CHECK(s.set(ppp::keys::kEapInner, "GTC"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why) && c.peap_inner == 6);
+    CHECK(s.set(ppp::keys::kEapInner, "pap"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kEapInner, "mschapv2") && s.set(ppp::keys::kPeapVersion, "2"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
+    CHECK(s.set(ppp::keys::kPeapVersion, "0") && s.set(ppp::keys::kPeapV1Label, "ttls"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig{}, false, &c, &why));
   }
 }
 
@@ -1137,6 +1149,130 @@ static void test_ppp_peap() {
 
 // EAP-TLS and PEAP requests cut short and with bits flipped, outside TLS (the EAP-TLS header and fragments) and inside it (the phase 2
 // messages and TLVs, through the test server): no crash, no success the server did not give.
+// PEAP with EAP-GTC and EAP-TLS inside, and PEAP version 1 (draft-josefsson-pppext-eap-tls-eap-05).
+static void test_ppp_peap_inner_methods() {
+  // EAP-GTC inside PEAPv0 (the password, then the Result and crypto binding with a zero ISK).
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Peap, tls13);
+    e.server.inner = EapServer::Inner::Gtc;
+    e.server.soh = true;
+    e.r.config.peap_inner = 6;
+    e.begin();
+    CHECK(e.up());
+    CHECK(str(e.r.engine->description()).find("PEAP-GTC") == 0);
+    CHECK(e.server.gtc_answered && e.server.binding_checked && e.server.soh_naked);
+    CHECK(e.hlak_is_msk());
+    CHECK(e.r.exchange(5));
+  }
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.inner = EapServer::Inner::Gtc;
+    e.server.password = "something else";
+    e.r.config.peap_inner = 6;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(e.server.client_result_failure);
+  }
+  // A server that wants EAP-MSCHAPv2 inside from a GTC profile: the inner Nak names GTC, and nothing succeeds.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.r.config.peap_inner = 6;
+    e.begin();
+    CHECK(!e.up());
+    CHECK(!e.server.gtc_answered);
+  }
+  // EAP-TLS inside PEAPv0 (PEAP-TLS): the certificate goes inside the tunnel only; the ISK is the inner MSK's first 32 bytes.
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Peap, tls13);
+    e.server.inner = EapServer::Inner::Tls;
+    e.server.capabilities = true;
+    e.r.config.peap_inner = 13;
+    e.begin();
+    CHECK(e.up());
+    CHECK(str(e.r.engine->description()).find("PEAP-TLS") == 0);
+    CHECK(!e.server.inner_certificate.empty() && e.server.client_certificate.empty());
+    CHECK(e.server.binding_checked && e.server.inner_tls.fragments_out >= 2);
+    CHECK(has_line(e.r.logs, "inside: "));
+    CHECK(e.hlak_is_msk());
+    CHECK(e.r.exchange(5));
+  }
+  // ... without a certificate PEAP is not offered (a Nak), and the sign-in fails.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.inner = EapServer::Inner::Tls;
+    e.r.config.peap_inner = 13;
+    e.with_identity = false;
+    e.begin();
+    CHECK(e.fails(TunnelError::Unsupported));
+  }
+  // PEAPv1 with EAP-MSCHAPv2, EAP-GTC and EAP-TLS inside: whole inner packets, a tunneled EAP-Success, keys with "client PEAP
+  // encryption" (or "client EAP encryption" on both ends); TLS 1.2 only (the draft predates TLS 1.3 key export).
+  for (int inner = 0; inner < 3; ++inner)
+    for (const bool eap_label : {false, true}) {
+      EapRig e(EapServer::Kind::Peap, false);
+      e.server.peap_version = 1;
+      e.server.v1_eap_label = eap_label;
+      e.r.config.peap_max_version = 1;
+      e.r.config.peap_v1_eap_label = eap_label;
+      if (inner == 1) e.server.inner = EapServer::Inner::Gtc, e.r.config.peap_inner = 6;
+      if (inner == 2) e.server.inner = EapServer::Inner::Tls, e.r.config.peap_inner = 13;
+      e.begin();
+      CHECK(e.up());
+      CHECK(e.server.client_version == 1 && e.server.v1_success_acknowledged);
+      CHECK(has_line(e.r.logs, "PPP: PEAPv1"));
+      CHECK(e.hlak_is_msk());
+      CHECK(e.r.exchange(5));
+    }
+  // PEAPv1 ending with a Result TLV instead of the tunneled success; and the labels disagreeing (the keys then differ).
+  {
+    EapRig e(EapServer::Kind::Peap, false);
+    e.server.peap_version = 1;
+    e.server.v1_result_tlv = true;
+    e.r.config.peap_max_version = 1;
+    e.begin();
+    CHECK(e.up());
+    CHECK(e.server.client_version == 1 && e.hlak_is_msk());
+  }
+  {
+    EapRig e(EapServer::Kind::Peap, false);
+    e.server.peap_version = 1;
+    e.server.v1_eap_label = true;
+    e.r.config.peap_max_version = 1;
+    e.begin();
+    e.r.run_until([&] { return e.r.engine->running() || e.r.engine->finished(); }, 30000);
+    CHECK(e.server.client_version == 1 && !e.hlak_is_msk());
+  }
+  // PEAPv1 with the wrong password: the tunneled EAP-Failure, answered, then EAP-Failure.
+  {
+    EapRig e(EapServer::Kind::Peap, false);
+    e.server.peap_version = 1;
+    e.server.inner = EapServer::Inner::Gtc;
+    e.server.password = "something else";
+    e.r.config.peap_inner = 6;
+    e.r.config.peap_max_version = 1;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+  }
+  // ... and a profile requiring crypto binding refuses PEAPv1 (which has none).
+  {
+    EapRig e(EapServer::Kind::Peap, false);
+    e.server.peap_version = 1;
+    e.r.config.peap_max_version = 1;
+    e.r.config.peap_require_binding = true;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(str(e.r.engine->error_text()).find("crypto binding") != std::string::npos);
+  }
+  // A server offering version 1 to a profile that speaks only 0 (the default): version 0, with crypto binding.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.peap_version = 1;
+    e.begin();
+    CHECK(e.up());
+    CHECK(e.server.client_version == 0 && e.server.binding_checked && e.hlak_is_msk());
+  }
+}
+
 static void test_ppp_eap_fuzz() {
   uint32_t seed = 4711;
   auto rnd = [&] { return seed = seed * 1103515245 + 12345, seed >> 8; };
@@ -1168,12 +1304,17 @@ static void test_ppp_eap_fuzz() {
       e.r.run_until([&] { return e.r.engine->running() || e.r.engine->finished(); }, 5000);
     }
   }
-  // Inside: each phase 2 message the server sends, truncated or with a bit flipped (before TLS protects it).
-  for (int round = 0; round < 40; ++round) {
+  // Inside: each phase 2 message the server sends, truncated or with a bit flipped (before TLS protects it): PEAPv0 and v1, with
+  // EAP-MSCHAPv2, EAP-GTC and EAP-TLS inside.
+  for (int round = 0; round < 96; ++round) {
     EapRig e(EapServer::Kind::Peap, round & 1);
     e.server.capabilities = (round & 2) != 0;
     e.server.soh = (round & 4) != 0;
-    const int victim = static_cast<int>(rnd() % 5);
+    const int mode = round / 16;   // 0, 1: MS-CHAPv2; 2: GTC; 3: TLS; 4: v1 MS-CHAPv2; 5: v1 TLS
+    if (mode == 2) e.server.inner = EapServer::Inner::Gtc, e.r.config.peap_inner = 6;
+    if (mode == 3 || mode == 5) e.server.inner = EapServer::Inner::Tls, e.r.config.peap_inner = 13;
+    if (mode >= 4) e.server.peap_version = 1, e.r.config.peap_max_version = 1;
+    const int victim = static_cast<int>(rnd() % (mode == 3 || mode == 5 ? 9 : 5));
     int count = 0;
     e.server.mutate_inner = [&](std::vector<uint8_t>& m) {
       if (count++ != victim || m.empty()) return;
@@ -1370,6 +1511,7 @@ int main() {
   test_peap_vectors();
   test_ppp_eap_tls();
   test_ppp_eap_resumption();
+  test_ppp_peap_inner_methods();
   test_ppp_peap();
   test_ppp_eap_fuzz();
   test_eap_tunnels();

@@ -31,6 +31,7 @@
 #pragma once
 #include "IpsecTestServer.hpp"
 #include "OpenConnectTestTls.hpp"
+#include "VpnInnerEapTls.hpp"
 #include "VpnTlsServer.hpp"
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
@@ -186,6 +187,7 @@ struct Ikev2ServerConfig {
   bool eap_fail_resumed = false;       //   ... or end a resumed session with EAP-Failure
   // PEAP, EAP-TTLS, EAP-GTC, EAP-MD5 (the TLS ones use eap_pki and eap_tls13; no client certificate is asked for)
   bool peap_gtc = false;               // PEAP's inner method is EAP-GTC (else EAP-MSCHAPv2)
+  bool peap_tls = false;               // PEAP's inner method is EAP-TLS (the client's certificate inside the tunnel)
   bool peap_cryptobinding = true;      // send a cryptobinding request with the Result TLV, and require the answer
   bool peap_bad_binding = false;       // ... with a wrong Compound MAC
   bool peap_soh = false;
@@ -236,6 +238,7 @@ struct Ikev2ServerConfig {
   int followup_drop = 0;               // drops this many of the client's IKE_FOLLOWUP_KE requests unanswered (lost on the way)
   bool followup_omit_link = false;     // answers a rekey with additional key exchanges without ADDITIONAL_KEY_EXCHANGE
   // tamper_followup also: 3 an answer with no KE; 4 one with two KE payloads
+  bool tamper_rekey_ke = false;        // answers the client's CREATE_CHILD_SA with a KE one byte short
 };
 
 class Ikev2Server {
@@ -243,8 +246,9 @@ class Ikev2Server {
   // Statistics and switches the tests use.
   bool dead = false;            // answers nothing, sends nothing
   bool up = false;              // a CHILD SA exists
+  uint16_t last_rekey_group = 0;   // the key exchange of the client's last ESP rekey (0: none, no PFS)
   int auth_failures = 0, eap_rounds = 0, child_rekeys = 0, ike_rekeys = 0, fragments_in = 0, fragments_out = 0, esp_in = 0, esp_out = 0, cookies = 0,
-      invalid_ke = 0, dpd_answered = 0, deletes = 0, retransmits_answered = 0, server_rekeys = 0;
+      invalid_ke = 0, invalid_syntax_sent = 0, dpd_answered = 0, deletes = 0, retransmits_answered = 0, server_rekeys = 0;
   bool ike_deleted = false, client_nat = false, client_signed = false;
   int address_updates = 0, cookie2_answered = 0, eap_tls_fragments_in = 0, eap_tls_fragments_out = 0, naks = 0;
   bool client_mobike = false;
@@ -258,6 +262,8 @@ class Ikev2Server {
   // that came while UDP was blocked, keepalives seen over TCP.
   int tcp_connections = 0, tcp_ike_in = 0, tcp_esp_in = 0, udp_blocked = 0;
   bool tcp_bad_prefix = false;
+  size_t sa_init_bytes = 0;   // the size of the last IKE_SA_INIT request answered
+  std::vector<uint16_t> sa_init_groups;   // the groups (transform type 4) the last IKE_SA_INIT offered
   int childless_auths = 0, first_children = 0, ttls_password_changes = 0;
   uint8_t ttls_ident_ = 0;
   uint16_t first_child_group = 0;   // the KE group of the CREATE_CHILD_SA that made the first ESP SA (0: none)
@@ -306,7 +312,7 @@ class Ikev2Server {
     rekey_->spi64 = (uint64_t{random32()} << 32) | random32();
     rekey_->ni.resize(32);
     random_.fill(ByteView(rekey_->ni.data(), 32));
-    assert(rekey_->dh.generate(cfg_.group, random_));
+    assert(ke_start(rekey_->dh, cfg_.group));
     Chain c;
     Bytes spi;
     w64(spi, rekey_->spi64);
@@ -315,9 +321,9 @@ class Ikev2Server {
     Bytes kep;
     w16(kep, cfg_.group);
     w16(kep, 0);
-    append(kep, rekey_->dh.pub);
+    append(kep, rekey_->dh.ek);
     c.add(34, kep);
-    send_request(36, c);
+    send_request(36, c, true);
     ++server_rekeys;
   }
   // Sends the IKE_FOLLOWUP_KE that server_followup_hold kept back.
@@ -511,16 +517,16 @@ class Ikev2Server {
                                                                                                                       : std::vector<std::pair<uint8_t, uint16_t>>()));
     c.add(40, rekey_->ni);
     if (group) {
-      assert(rekey_->dh.generate(group, random_));
+      assert(ke_start(rekey_->dh, group));
       Bytes kep;
       w16(kep, group);
       w16(kep, 0);
-      append(kep, rekey_->dh.pub);
+      append(kep, rekey_->dh.ek);
       c.add(34, kep);
     }
     c.add(44, ts_server_side());
     c.add(45, ts_client_side());
-    send_request(37 - 1, c);   // CREATE_CHILD_SA
+    send_request(37 - 1, c, group != 0);   // CREATE_CHILD_SA
     ++server_rekeys;
   }
   // A return routability check (RFC 4555 3.7): an INFORMATIONAL with a COOKIE2 the client must send back.
@@ -596,7 +602,7 @@ class Ikev2Server {
     // PFS and additional key exchanges (RFC 9370 2.2.4); an IKE SA rekey (`ike`) with this end's new SPI
     bool ike = false;
     uint64_t spi64 = 0;
-    ServerDh dh;
+    ServerKe dh;   // the main key exchange (a group or ML-KEM)
     std::vector<uint16_t> methods;   // the client's choices that are not NONE, in order
     size_t at = 0;
     Bytes link, material, nr;
@@ -727,6 +733,10 @@ class Ikev2Server {
   // EAP-TLS
   std::unique_ptr<octest::TlsServer> tls12_;
   std::unique_ptr<vpntest::TlsServer> tls13_;
+  vpntest::InnerEapTlsServer inner_tls_;   // PEAP-TLS
+ public:
+  std::vector<uint8_t> inner_certificate;  // PEAP-TLS: the certificate the client showed inside
+ private:
   SharedPointer<network::vpn::StreamPipe> pipe_;
   Bytes eap_tls_in_, eap_tls_out_;
   size_t eap_tls_out_at_ = 0;
@@ -1027,11 +1037,25 @@ class Ikev2Server {
     uint8_t exchange = 0;
     bool active = false;
   } pending_;
-  void send_request(uint8_t exchange, const Chain& c) {
+  // (`fragment`: in IKE fragments of 300 bytes when the client takes them: a request with an ML-KEM key would not fit a datagram)
+  void send_request(uint8_t exchange, const Chain& c, bool fragment = false) {
     pending_.mid = sa_->next_request++;
     pending_.exchange = exchange;
     pending_.active = true;
-    send_datagrams({seal(*sa_, exchange, 0, pending_.mid, c.first(), c.bytes())}, on_natt_);
+    const Bytes inner = c.bytes();
+    if (!(fragment && client_fragmentation_ && inner.size() > 300)) {
+      send_datagrams({seal(*sa_, exchange, 0, pending_.mid, c.first(), inner)}, on_natt_);
+      return;
+    }
+    std::vector<Bytes> out;
+    const size_t piece = 300;
+    const uint16_t total = static_cast<uint16_t>((inner.size() + piece - 1) / piece);
+    for (uint16_t i = 0; i < total; ++i) {
+      const size_t at = i * piece, n = std::min(piece, inner.size() - at);
+      out.push_back(seal(*sa_, exchange, 0, pending_.mid, c.first(), Bytes(inner.begin() + at, inner.begin() + at + n), i + 1, total));
+      ++fragments_out;
+    }
+    send_datagrams(out, on_natt_);
   }
   void notify_only(const Bytes& request_header, uint16_t type, const Bytes& data, uint64_t spi_r) {
     Chain c;
@@ -1416,6 +1440,10 @@ class Ikev2Server {
     if (!sa || !ke || !ni || ke->size() < 4) return;
     bool group_offered = false;
     const std::vector<Offer> offers = parse_sa(*sa);
+    sa_init_groups.clear();
+    for (const Offer& o : offers)
+      for (const auto& t : o.transforms)
+        if (t.first == 4) sa_init_groups.push_back(t.second.first);
     const Offer* chosen = choose_ike(offers, &group_offered);
     if (!chosen) {
       notify_only(m, 14, Bytes(), 0);
@@ -1428,10 +1456,14 @@ class Ikev2Server {
       notify_only(m, 17, g, 0);
       return;
     }
-    ServerDh dh;
-    assert(dh.generate(cfg_.group, random_));
-    const Bytes shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
-    if (shared.empty()) return;
+    Bytes shared, ke_answer;
+    if (!ke_respond(cfg_.group, Bytes(ke->begin() + 4, ke->end()), &ke_answer, &shared) || shared.empty()) {
+      // (draft-ietf-ipsecme-ikev2-mlkem 2.2: an encapsulation key that fails FIPS 203 7.2 is refused with INVALID_SYNTAX)
+      ++invalid_syntax_sent;
+      notify_only(m, 7, Bytes(), 0);
+      return;
+    }
+    sa_init_bytes = m.size();
     sa_ = std::make_unique<Sa>();
     old_sa_.reset();
     children_.clear();
@@ -1493,7 +1525,7 @@ class Ikev2Server {
     Bytes kep;
     w16(kep, cfg_.group);
     w16(kep, 0);
-    append(kep, dh.pub);
+    append(kep, ke_answer);
     c.add(34, kep);
     c.add(40, nr_);
     Bytes n;
@@ -2054,7 +2086,9 @@ class Ikev2Server {
       return;
     }
     Bytes isk(32, 0);
-    if (!cfg_.peap_gtc) {
+    if (cfg_.peap_tls) {
+      std::memcpy(isk.data(), inner_tls_.msk.data(), 32);   // ([MS-PEAP]: inner EAP-TLS's ISK is its MSK's first 32 bytes)
+    } else if (!cfg_.peap_gtc) {
       uint8_t msk[64];
       mschap_->msk(msk);
       std::memcpy(isk.data(), msk, 32);   // MS-MPPE-Send-Key | MS-MPPE-Recv-Key as the client sees them
@@ -2113,6 +2147,10 @@ class Ikev2Server {
       if (app[0] != 1) return eap_tls_fail(mid);
       inner_identity.assign(app.begin() + 1, app.end());
       tunnel_state_ = 2;
+      if (cfg_.peap_tls) {
+        tunnel_state_ = 8;
+        return tunnel_send(mid, inner_tls_.start(random_, cfg_.eap_pki->server_der, cfg_.eap_pki->server_key.priv));
+      }
       if (cfg_.peap_gtc) {
         const char* prompt = "Password: ";
         Bytes td{6};
@@ -2137,6 +2175,14 @@ class Ikev2Server {
       changed_password = mschap_->changed_to;
       if (!next.empty()) return tunnel_send(mid, next);
       return peap_result(mid, mschap_->ok);
+    }
+    if (tunnel_state_ == 8) {
+      Bytes next;
+      const vpntest::InnerEapTlsServer::Step st = inner_tls_.response(app, &next);
+      if (st == vpntest::InnerEapTlsServer::Step::Failed) return eap_tls_fail(mid);
+      if (st == vpntest::InnerEapTlsServer::Step::Send) return tunnel_send(mid, next);
+      inner_certificate = inner_tls_.client_certificate;
+      return peap_result(mid, true);
     }
     if (tunnel_state_ == 3) {
       // The client's EAP-TLV response, with its header: Result, and the cryptobinding response.
@@ -2316,9 +2362,9 @@ class Ikev2Server {
         respond(*sa_, 36, mid, c);
         return;
       }
-      ServerDh dh;
-      assert(dh.generate(cfg_.group, random_));
-      const Bytes shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
+      Bytes shared, ke_answer;
+      assert(ke_respond(cfg_.group, Bytes(ke->begin() + 4, ke->end()), &ke_answer, &shared));
+      if (cfg_.tamper_rekey_ke) ke_answer.pop_back();
       auto fresh = std::make_unique<Sa>();
       fresh->spi_i = r64(chosen->spi.data());
       fresh->spi_r = (uint64_t{random32()} << 32) | random32();
@@ -2332,7 +2378,7 @@ class Ikev2Server {
       Bytes kep;
       w16(kep, cfg_.group);
       w16(kep, 0);
-      append(kep, dh.pub);
+      append(kep, ke_answer);
       c.add(34, kep);
       rekey_addke.clear();
       for (const auto& x : addke)
@@ -2349,11 +2395,11 @@ class Ikev2Server {
         fu_->link = Bytes(8);
         random_.fill(ByteView(fu_->link.data(), 8));
         c.add(41, link_notify(fu_->link));
-        respond(*sa_, 36, mid, c);
+        respond(*sa_, 36, mid, c, true);
         return;
       }
       derive_ike(*fresh, hmac(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, *ni, nr})), *ni, nr);
-      respond(*sa_, 36, mid, c);
+      respond(*sa_, 36, mid, c, true);
       old_sa_ = std::move(sa_);
       sa_ = std::move(fresh);
       ++ike_rekeys;
@@ -2371,13 +2417,12 @@ class Ikev2Server {
       respond(*sa_, 36, mid, c);
       return;
     }
-    Bytes shared;
-    ServerDh dh;
+    Bytes shared, ke_answer;
     uint16_t group = 0;
     if (ke) {
       group = static_cast<uint16_t>(r16(ke->data()));
-      assert(dh.generate(group, random_));
-      shared = dh.shared(Bytes(ke->begin() + 4, ke->end()));
+      assert(ke_respond(group, Bytes(ke->begin() + 4, ke->end()), &ke_answer, &shared));
+      if (cfg_.tamper_rekey_ke) ke_answer.pop_back();   // (one byte short: an ML-KEM ciphertext that fails FIPS 203 7.3)
     }
     const uint32_t ours = random32();
     Bytes spi;
@@ -2394,7 +2439,7 @@ class Ikev2Server {
       Bytes kep;
       w16(kep, group);
       w16(kep, 0);
-      append(kep, dh.pub);
+      append(kep, ke_answer);
       c.add(34, kep);
     }
     // (the first ESP SA after a childless IKE_AUTH: narrowed as IKE_AUTH would have done)
@@ -2419,10 +2464,10 @@ class Ikev2Server {
       fu_->link = Bytes(8);
       random_.fill(ByteView(fu_->link.data(), 8));
       if (!cfg_.followup_omit_link) c.add(41, link_notify(fu_->link));
-      respond(*sa_, 36, mid, c);
+      respond(*sa_, 36, mid, c, ke != nullptr);
       return;
     }
-    respond(*sa_, 36, mid, c);
+    respond(*sa_, 36, mid, c, ke != nullptr);
     if (first) {
       ++first_children;
       first_child_group = group;
@@ -2438,6 +2483,7 @@ class Ikev2Server {
     current_->cpi_out = their_cpi;
     current_->transform = transform;
     ++child_rekeys;
+    last_rekey_group = group;
   }
   // The client's IKE_FOLLOWUP_KE (RFC 9370 2.2.4).
   void followup(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
@@ -2674,10 +2720,10 @@ class Ikev2Server {
       const std::vector<Offer> offers = parse_sa(*sa);
       if (offers.size() != 1 || offers[0].spi.size() != (rekey_->ike ? 8u : 4u)) return;
       Bytes shared;
-      if (rekey_->dh.group) {
+      if (rekey_->dh.method) {
         const Bytes* ke = find(p, 34);
         if (!ke || ke->size() < 4) return;
-        shared = rekey_->dh.shared(Bytes(ke->begin() + 4, ke->end()));
+        if (!ke_finish(rekey_->dh, Bytes(ke->begin() + 4, ke->end()), &shared)) return;
       }
       if (rekey_->ike) rekey_->their_spi64 = r64(offers[0].spi.data());
       else rekey_->their_spi = r32(offers[0].spi.data());

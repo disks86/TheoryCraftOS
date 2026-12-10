@@ -30,6 +30,12 @@
 //                        set, else the system's roots, else the user is asked; it must carry eap_server_name.
 //   eap_server_name      the name the EAP server's certificate must carry (EAP-TLS, PEAP); default: the server's host name. "*": any
 //                        name (then only the CA, or the user, vouches for it).
+//   eap_inner            the method inside PEAP: "mschapv2" (default), "gtc" (EAP-GTC, RFC 3748 5.6: the password, then whatever the
+//                        server asks; no keys of its own, so the ISK is zeros) or "tls" (EAP-TLS with `cert` and private_key: Windows'
+//                        "Smart card or other certificate" inside PEAP; no password is asked).
+//   peap_version         the highest PEAP version spoken: "0" (default: [MS-PEAP], what Windows and NPS speak) or "1"
+//                        (draft-josefsson-pppext-eap-tls-eap-05), used when the server offers it.
+//   peap_v1_label        PEAPv1's key label: "peap" (default: "client PEAP encryption") or "eap" ("client EAP encryption", hostapd's).
 //   peap_crypto_binding  "require": PEAP fails unless the server does crypto binding ([MS-PEAP] 3.1.5.5; Windows' "Require
 //                        Cryptobinding"); "allow" (default): used when the server does it.
 //   mppe                 "require": the connection fails unless MPPE encryption is agreed; "allow": used if the server asks for it;
@@ -67,6 +73,9 @@ constexpr const char* kEchoInterval = "lcp_echo_interval";
 constexpr const char* kEchoFailure = "lcp_echo_failure";
 constexpr const char* kEapServerName = "eap_server_name";
 constexpr const char* kPeapCryptoBinding = "peap_crypto_binding";
+constexpr const char* kEapInner = "eap_inner";
+constexpr const char* kPeapVersion = "peap_version";
+constexpr const char* kPeapV1Label = "peap_v1_label";
 }  // namespace keys
 
 // Sign-in methods, as bits.
@@ -81,6 +90,9 @@ struct PppConfig {
   bool mppe_stateful = false;
   bool mppc = false;                    // offer and accept MPPC compression with MPPE (RFC 2118, CCP option 18 bit C)
   bool peap_require_binding = false;    // PEAP: refuse a server without crypto binding
+  uint8_t peap_inner = 26;              // PEAP: the inner EAP method (26 EAP-MSCHAPv2, 6 EAP-GTC, 13 EAP-TLS)
+  uint8_t peap_max_version = 0;         // PEAP: the highest version spoken (0 or 1)
+  bool peap_v1_eap_label = false;       // PEAPv1: keys with "client EAP encryption"
   uint16_t mru = 1500;
   bool header_compression = true;
   bool ipv6 = true;
