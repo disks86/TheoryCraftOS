@@ -96,6 +96,7 @@ const uint8_t kExtCrlDp[] = {0x55, 0x1d, 0x1f};
 const uint8_t kExtPolicies[] = {0x55, 0x1d, 0x20};
 const uint8_t kExtAuthorityKeyId[] = {0x55, 0x1d, 0x23};
 const uint8_t kExtPolicyConstraints[] = {0x55, 0x1d, 0x24};
+const uint8_t kExtNetscapeCertType[] = {0x60, 0x86, 0x48, 0x01, 0x86, 0xF8, 0x42, 0x01, 0x01};   // 2.16.840.1.113730.1.1
 const uint8_t kExtExtKeyUsage[] = {0x55, 0x1d, 0x25};
 const uint8_t kExtFreshestCrl[] = {0x55, 0x1d, 0x2e};
 const uint8_t kExtInhibitAny[] = {0x55, 0x1d, 0x36};
@@ -272,6 +273,7 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
       Tlv s;
       if (!expect(&body, kSequence, &s) || !body.empty()) return false;
       c->has_ext_key_usage = true;
+      c->ext_key_usage = s.content;
       ConstByteView in = s.content;
       while (!in.empty()) {
         Tlv o;
@@ -299,6 +301,12 @@ bool parse_extensions(ConstByteView content, Certificate* c) {
       Tlv s;
       if (!expect(&body, kSequence, &s) || !body.empty()) return false;
       c->crl_distribution_points = s.content;
+    } else if (oid_is(oid.content, kExtNetscapeCertType)) {
+      // Netscape's certificate type (a BIT STRING: SSL client 0x80, SSL server 0x40, ...), what OpenVPN's ns-cert-type reads
+      Tlv bits;
+      if (!expect(&body, kBitString, &bits) || !body.empty() || bits.content.empty()) return false;
+      c->has_ns_cert_type = true;
+      c->ns_cert_type = bits.content.size() > 1 ? bits.content[1] : 0;
     } else if (oid_is(oid.content, kExtIssuerAlt) || oid_is(oid.content, kExtPolicies) || oid_is(oid.content, kExtFreshestCrl) ||
                oid_is(oid.content, kExtAia) || oid_is(oid.content, kExtSia) || oid_is(oid.content, kExtInhibitAny) || oid_is(oid.content, kExtPolicyConstraints)) {
       // understood well enough to ignore

@@ -61,6 +61,9 @@ struct Certificate {
   bool has_key_usage = false;
   uint16_t key_usage = 0;              // bit n set when the KeyUsage bit n is (digitalSignature is bit 0, keyCertSign bit 5)
   bool has_ext_key_usage = false, server_auth = false;
+  ConstByteView ext_key_usage;         // the ExtKeyUsageSyntax SEQUENCE's content (the OIDs), empty if none
+  bool has_ns_cert_type = false;       // Netscape's certificate type extension (2.16.840.1.113730.1.1)
+  uint8_t ns_cert_type = 0;            // its first byte: 0x80 SSL client, 0x40 SSL server, 0x20 S/MIME, ...
   ConstByteView san;                   // the GeneralNames SEQUENCE's content, empty if none
   ConstByteView subject_key_id, authority_key_id;
   ConstByteView crl_distribution_points;   // the CRLDistributionPoints SEQUENCE's content, empty if none
