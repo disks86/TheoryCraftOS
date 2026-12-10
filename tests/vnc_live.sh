@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the VNC viewer (src/Network/RemoteDesktop/Vnc) against a real VNC server on loopback: QEMU's, serving the screen of a machine that has
 # only its BIOS. Covers no authentication, VNC authentication (good and wrong password), VeNCrypt X509None and X509Vnc with a CA made here by
-# openssl (and without the CA: the identity question), every encoding on its own (each must give the same picture, which must not be black),
+# openssl (and without the CA: the identity question), VeNCrypt TLSNone and TLSVnc with anonymous Diffie-Hellman (groups of 2048 and 1024 bits), the
+# Extended Clipboard's caps, every encoding on its own (each must give the same picture, which must not be black),
 # 16 and 8 bits per pixel, the server changing the desktop's size while the viewer watches, and keys: Ctrl+Alt+2 to QEMU's monitor console and
 # "stop" typed there, which must pause the machine. Needs qemu-system-x86_64, openssl and python3. Not part of run_host_tests.sh.
 # Usage: tests/vnc_live.sh
@@ -87,6 +88,8 @@ done
 check "picture not black" "not_black $work/raw.ppm"
 for e in copyrect rre hextile zlib zrle tight; do check "$e picture identical to raw" "cmp -s $work/raw.ppm $work/$e.ppm"; done
 run "default encodings (tight, JPEG allowed)" "connected: RFB 3.8.*picture written" $H --ppm "$work/default.ppm"
+check "the Extended Clipboard's caps came (and were answered)" "echo \"\$last_output\" | grep -q '^extensions:.* extclipboard'"
+echo "     ($(echo "$last_output" | grep '^extensions:'))"
 run "16 bits per pixel" "picture written" $H --depth 16 --encodings zrle --ppm "$work/d16.ppm"
 run "8 bits per pixel" "picture written" $H --depth 8 --encodings hextile --ppm "$work/d8.ppm"
 check "16-bit picture not black" "not_black $work/d16.ppm"
@@ -126,6 +129,36 @@ qmp '{"execute":"change-vnc-password","arguments":{"password":"tlspw"}}' >/dev/n
 boot_and_pause
 run "VeNCrypt X509Vnc" "connected: RFB 3.8; TLS 1\.[23], VeNCrypt X509Vnc.*picture written" localhost $port --ca "$pki/ca-cert.pem" --password tlspw --ppm "$work/tlsvnc.ppm"
 run "VeNCrypt X509Vnc, wrong password" "refused.*ended:" localhost $port --ca "$pki/ca-cert.pem" --password nope
+
+# --- VeNCrypt with anonymous TLS: QEMU's tls-creds-anon (GnuTLS, "NORMAL:+ANON-DH"), with the group of a dh-params.pem made here from RFC 3526's
+# 2048-bit prime (as src/Network/Vpn/Ipsec/IpsecCrypto.cpp has it), and RFC 2409's 1024-bit one (the size libvncserver and Vino use)
+for bits in 2048 1024; do
+  anon=$work/anon$bits
+  rm -rf "$anon"; mkdir -p "$anon"
+  python3 - "$anon/dh-params.pem" "$bits" <<'PY'
+import base64, re, sys
+src = open('src/Network/Vpn/Ipsec/IpsecCrypto.cpp').read()
+body = re.search(r'kModp%s\[\d+\] = \{([^}]*)\}' % sys.argv[2], src).group(1)
+p = int.from_bytes(bytes(int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{2})', body)), 'big')
+def length(n): return bytes([n]) if n < 128 else bytes([0x81, n]) if n < 256 else bytes([0x82]) + n.to_bytes(2, 'big')
+def integer(n):
+    b = n.to_bytes(n.bit_length() // 8 + 1, 'big')
+    return b'\x02' + length(len(b)) + b
+seq = integer(p) + integer(2)
+der = b'\x30' + length(len(seq)) + seq
+text = base64.b64encode(der).decode()
+open(sys.argv[1], 'w').write('-----BEGIN DH PARAMETERS-----\n' + '\n'.join(text[i:i + 64] for i in range(0, len(text), 64)) + '\n-----END DH PARAMETERS-----\n')
+PY
+  start_qemu ",tls-creds=anon0" -object "tls-creds-anon,id=anon0,endpoint=server,dir=$anon"
+  boot_and_pause
+  run "VeNCrypt TLSNone, anonymous DH of $bits bits" "connected: RFB 3.8; Anonymous TLS 1\.2 \(identity not verified\), VeNCrypt TLSNone.*picture written" $H --encodings zrle --ppm "$work/anon$bits.ppm"
+  check "picture over anonymous TLS ($bits) identical" "cmp -s $work/anon$bits.ppm $work/zrle.ppm"
+done
+start_qemu ",tls-creds=anon0,password=on" -object "tls-creds-anon,id=anon0,endpoint=server,dir=$work/anon2048"
+qmp '{"execute":"change-vnc-password","arguments":{"password":"anonpw"}}' >/dev/null
+boot_and_pause
+run "VeNCrypt TLSVnc" "connected: RFB 3.8; Anonymous TLS 1\.2 \(identity not verified\), VeNCrypt TLSVnc.*picture written" $H --password anonpw --ppm "$work/anonvnc.ppm"
+run "VeNCrypt TLSVnc, wrong password" "refused.*ended:" $H --password nope
 
 run "nothing listening" "ended: " 127.0.0.1 1
 echo "passed $pass, failed $fail"

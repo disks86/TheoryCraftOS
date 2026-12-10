@@ -370,7 +370,8 @@ class RemoteSession {
   // Runs the TLS handshake over the connection (the state is Securing) and checks the server's identity: its chain against the root
   // certificates for the settings' host name, else the certificate accepted for "<scheme>:<host>:<port>" before, else the user is asked. From
   // then on read() and write() go through TLS. False (and the session failed) if the handshake fails or the identity is not accepted.
-  // `configure` may adjust the TLS settings (versions, suites) before the handshake.
+  // `configure` may adjust the TLS settings (versions, suites) before the handshake; one that sets TlsConfig::anonymous gets anonymous TLS, whose
+  // server has no identity to check (tls()->anonymous() is then true and nothing is asked).
   bool start_tls(StringView scheme, void (*configure)(TlsConfig& config, void* context) = nullptr, void* context = nullptr);
   // After start_tls(): the TLS connection (for the RDP's CredSSP binding to the server's key; null before).
   TlsSocket* tls() const { return tls_.get(); }

@@ -398,4 +398,84 @@ bool is_valid_utf8(ConstByteView text) {
   return true;
 }
 
+// --- the extended clipboard ----------------------------------------------------------------------------------------------------------------
+
+bool parse_clipboard_caps(ConstByteView data, uint32_t flags, ClipboardCaps* out) {
+  *out = ClipboardCaps();
+  out->flags = flags;
+  ByteReader r(data);
+  for (uint32_t bit = 0; bit < 16; ++bit)
+    if (flags & (1u << bit)) out->sizes[bit] = r.be32();
+  return r.ok();
+}
+
+bool decode_clipboard_provide(ConstByteView data, uint32_t flags, uint64_t max_size, allocators::IAllocator& allocator, ByteBuffer* text, bool* has_text) {
+  text->clear();
+  *has_text = false;
+  // One stream per message: TigerVNC's ends with a sync flush, libvncserver's is a whole zlib stream (whose Adler-32 is not looked at).
+  ZlibStream stream(allocator);
+  if (!stream.inflate(data, max_size)) [[unlikely]] return false;
+  ByteReader r(stream.output());
+  for (uint32_t bit = 0; bit < 16; ++bit) {
+    if (!(flags & (1u << bit))) continue;
+    const uint32_t size = r.be32();
+    const ConstByteView part = r.take(size);
+    if (!r.ok()) [[unlikely]] return false;
+    if (bit != 0) continue;   // (rtf, html, dib: not asked for, not kept)
+    *has_text = true;
+    // Up to the terminating NUL (the size includes it); CR LF becomes LF.
+    uint64_t end = 0;
+    while (end < part.size() && part[end] != 0) ++end;
+    const ConstByteView body = part.first(end);
+    ByteBuffer utf8(allocator);
+    const bool converted = is_valid_utf8(body) ? utf8.append(body) : latin1_to_utf8(body, &utf8);
+    if (!converted || !text->reserve_more(utf8.size())) [[unlikely]] return false;
+    const ConstByteView u = utf8.view();
+    for (uint64_t i = 0; i < u.size(); ++i) {
+      const bool crlf = u[i] == '\r' && i + 1 < u.size() && u[i + 1] == '\n';
+      if (!crlf && !text->put8(u[i])) [[unlikely]] return false;
+    }
+  }
+  return true;
+}
+
+bool encode_clipboard_message(uint32_t flags, ConstByteView payload, ByteBuffer* out) {
+  out->clear();
+  if (payload.size() > 0x7FFFFFFFu - 4) [[unlikely]] return false;
+  const uint32_t length = static_cast<uint32_t>(4 + payload.size());
+  const uint32_t negative = 0u - length;   // (the extended form: minus the length)
+  const uint8_t head[12] = {6, 0, 0, 0, static_cast<uint8_t>(negative >> 24), static_cast<uint8_t>(negative >> 16), static_cast<uint8_t>(negative >> 8),
+                            static_cast<uint8_t>(negative), static_cast<uint8_t>(flags >> 24), static_cast<uint8_t>(flags >> 16), static_cast<uint8_t>(flags >> 8),
+                            static_cast<uint8_t>(flags)};
+  return out->append(ConstByteView(head, 12)) && out->append(payload);
+}
+
+bool encode_clipboard_provide(ConstByteView text, bool has_text, allocators::IAllocator& allocator, ByteBuffer* out) {
+  ByteBuffer plain(allocator);
+  if (has_text) {
+    // The size, then the text with CR LF line ends and a NUL.
+    uint64_t lines = 0;   // (line feeds that get a CR: those without one before them)
+    uint8_t before = 0;
+    for (const uint8_t c : text) {
+      lines += (c == '\n') & (before != '\r');
+      before = c;
+    }
+    const uint64_t size = text.size() + lines + 1;
+    if (size > 0x7FFFFFFFu) [[unlikely]] return false;
+    if (!plain.reserve_more(4 + size)) [[unlikely]] return false;
+    bool ok = plain.put8(static_cast<uint8_t>(size >> 24)) && plain.put8(static_cast<uint8_t>(size >> 16)) && plain.put8(static_cast<uint8_t>(size >> 8)) &&
+              plain.put8(static_cast<uint8_t>(size));
+    uint8_t previous = 0;
+    for (const uint8_t c : text) {
+      if (c == '\n' && previous != '\r') ok = ok && plain.put8('\r');
+      ok = ok && plain.put8(c);
+      previous = c;
+    }
+    if (!ok || !plain.put8(0)) [[unlikely]] return false;
+  }
+  ByteBuffer compressed(allocator);
+  if (!media::deflate(plain.view(), &compressed, 6, allocator)) [[unlikely]] return false;
+  return encode_clipboard_message(clip::kProvide | (has_text ? clip::kText : 0), compressed.view(), out);
+}
+
 }  // namespace network::remote::vnc
