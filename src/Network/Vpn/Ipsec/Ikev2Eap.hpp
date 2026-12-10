@@ -35,6 +35,10 @@ constexpr uint8_t kAvpVendor = 0x80, kAvpMandatory = 0x40;
 constexpr uint32_t kVendorMicrosoft = 311;
 constexpr uint32_t kAvpUserName = 1, kAvpUserPassword = 2, kAvpReplyMessage = 18;
 constexpr uint32_t kAvpMsChapError = 2, kAvpMsChapChallenge = 11, kAvpMsChap2Response = 25, kAvpMsChap2Success = 26;   // (vendor 311)
+// A password change after MS-CHAP-Error E=648 (RFC 2548 2.3.4, 2.3.6; vendor 311): MS-CHAP2-CPW (code 7, ident, Encrypted-Hash 16,
+// Peer-Challenge 16, reserved 8, NT-Response 24, flags 2) and the 516-byte encrypted password in MS-CHAP-NT-Enc-PW pieces (code 6,
+// ident, sequence number from 1, at most 243 bytes each: what fits a RADIUS attribute).
+constexpr uint32_t kAvpMsChapNtEncPw = 6, kAvpMsChap2Cpw = 27, kNtEncPwPieceBytes = 243;
 struct Avp {
   uint32_t code = 0, vendor = 0;
   uint8_t flags = 0;

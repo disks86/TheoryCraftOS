@@ -54,6 +54,8 @@ constexpr uint16_t kNotifyInitialContact = 16384, kNotifySetWindowSize = 16385, 
                    kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431,
                    kNotifyIpcompSupported = 16387, kNotifyRedirectSupported = 16406, kNotifyRedirect = 16407, kNotifyRedirectedFrom = 16408;
 // RFC 9242 3.1 and RFC 9370 2.2.4, 3.
+// RFC 6023 4.
+constexpr uint16_t kNotifyChildlessIkev2Supported = 16418;
 constexpr uint16_t kNotifyIntermediateExchangeSupported = 16438, kNotifyAdditionalKeyExchange = 16441, kNotifyStateNotFound = 47;
 // IPCOMP_SUPPORTED's transforms (RFC 7296 3.10.1, the IKEv2 registry): DEFLATE (RFC 2394), LZS (RFC 2395), LZJH (RFC 3051). Its data:
 // CPI (2) | transform (1).

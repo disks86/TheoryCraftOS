@@ -48,7 +48,16 @@
 //   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
 //                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
 //                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered.
-//   not done      IKEv2 over TCP (RFC 9329), childless IKE SAs (RFC 6023), IKE_FOLLOWUP_KE (RFC 9370 2.2.4: rekeys never offer
+//   childless     (RFC 6023) when the server announces CHILDLESS_IKEV2_SUPPORTED and the profile's `childless` allows it (by default
+//                 when the ESP proposals ask for PFS): IKE_AUTH carries no SA, TSi, TSr or IPCOMP_SUPPORTED, and the first ESP SA
+//                 follows in a CREATE_CHILD_SA with its own key exchange, still part of connecting
+//   over TCP      (RFC 9329) `tcp` always, or as a fallback when IKE_SA_INIT or an address update gets no answer over UDP: the
+//                 "IKETCP" prefix and 2-byte length framing for IKE (behind the non-ESP marker) and ESP on TCP 4500 (IpsecTransport);
+//                 no keepalives or IKE fragments sent; a broken connection is opened again by this end, which then resends what was
+//                 waiting or announces itself (UPDATE_SA_ADDRESSES, or an empty INFORMATIONAL)
+//   EAP-TTLS      an expired MS-CHAPv2 password (MS-CHAP-Error E=648) is changed with RADIUS's attributes (RFC 2548: MS-CHAP2-CPW,
+//                 MS-CHAP-NT-Enc-PW, MS-CHAP-Challenge), since RFC 5281 defines no change of its own
+//   not done      IKE_FOLLOWUP_KE (RFC 9370 2.2.4: rekeys never offer
 //                 additional key exchanges; an IKE SA that used them is reauthenticated instead), ML-KEM as the main key exchange.
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
@@ -255,12 +264,16 @@ struct ChildSa {
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
-enum class Purpose : uint8_t { None, SaInit, Intermediate, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses };
+// FirstChild: the CREATE_CHILD_SA that sets up the first ESP SA after a childless IKE_AUTH (RFC 6023), still part of connecting.
+enum class Purpose : uint8_t { None, SaInit, Intermediate, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses,
+                               FirstChild };
 
 constexpr uint32_t kMaxChildren = 4;
 // MOBIKE: the server's other addresses kept, and the retransmissions to the current address before the others are tried.
 constexpr uint32_t kMaxPeerAddresses = 8, kProbeAfterTries = 2;
 constexpr uint32_t kNonceBytes = 32;
+// RFC 9329 5.1, 7.1: retransmissions over UDP before the same goes over TCP.
+constexpr uint32_t kTcpFallbackTries = 2;
 
 // The TLS-based EAP methods run in eap::TlsPeer (Eap/EapTlsPeer.hpp, shared with PPP); the tunnel judges the EAP server's certificate,
 // answers PEAP's inner method (EAP-MSCHAPv2 or EAP-GTC) and makes EAP-TTLS's AVPs.
@@ -339,6 +352,9 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool ipcomp_compress(const ChildSa& child, ConstByteView packet);
   bool ipcomp_decompress(const ChildSa& child, ConstByteView data);
   bool complete_child(const Payloads& p);
+  [[nodiscard]] bool take_config(const Payloads& p, TunnelAddresses* a);
+  bool connected(ChildSa* child, const Suite& suite, TunnelAddresses a);
+  void handle_first_child_response(const Payloads& p);
   bool check_server(const Payloads& p, bool msk_auth);
   bool auth_octets(const IkeSa& sa, bool ours, ConstByteView id_body, ByteBuffer* out);
   bool psk_auth(ConstByteView key, ConstByteView octets, uint8_t* out);
@@ -397,6 +413,12 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   AuthMethod auth_ = AuthMethod::Psk;
   ProposalList ike_proposals_, esp_proposals_;
   bool pfs_ = false;
+  // Childless initiation (RFC 6023): the profile's choice, whether the server announced it, whether this IKE SA uses it, and what the
+  // childless IKE_AUTH answer configured (used once the first ESP SA is up).
+  enum class Childless : uint8_t { Never, Auto, Prefer, Force };
+  Childless childless_mode_ = Childless::Auto;
+  bool server_childless_ = false, childless_ = false;
+  TunnelAddresses first_addresses_;
   Identity local_id_, remote_id_;
   ByteBuffer password_, psk_;
   String user_, eap_identity_;
@@ -409,7 +431,14 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   bool force_encap_ = false, fragmentation_ = true, request_ipv6_ = true, rsa_pss_ = false, mobike_wanted_ = true, ipcomp_wanted_ = false,
        redirect_wanted_ = true, local_id_from_address_ = false;
   StringView eap_server_name_;
-  uint16_t nat_port_ = 4500;
+  uint16_t nat_port_ = 4500, tcp_port_ = 4500;
+  // IKEv2 over TCP (RFC 9329): the profile's choice, whether this connection fell back to it, and the reconnections made since the server
+  // last answered (6.1: this end, the originator, re-establishes a connection that breaks).
+  enum class TcpMode : uint8_t { Off, Fallback, Always };
+  TcpMode tcp_mode_ = TcpMode::Off;
+  bool tcp_chosen_ = false, tcp_nat_recheck_ = false;
+  uint32_t tcp_failures_ = 0;
+  uint64_t tcp_retry_at_ms_ = 0;
   uint32_t keepalive_ms_ = 20000, dpd_delay_ms_ = 30000, dpd_timeout_ms_ = 150000, retransmit_ms_ = 2000, retransmit_tries_ = 5;
   uint64_t ike_rekey_s_ = 14400, esp_rekey_s_ = 3600;
   uint32_t replay_window_ = 128, fragment_size_ = 1280, configured_mtu_ = 0;
@@ -503,7 +532,7 @@ class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private 
   // identity and a hash of the settings that decide whom the server must be (so a changed CA or certificate never resumes an old session).
   TlsSessionCache own_sessions_;
   char session_name_[160] = {};
-  uint8_t receive_buffer_[2048] = {};
+  uint8_t receive_buffer_[65536] = {};   // (a whole IKE message over TCP, RFC 9329 3)
   uint8_t esp_buffer_[2048] = {};
   DhGroup child_group_ = DhGroup::None;   // the group for PFS on ESP rekeys, once the server named one
   uint64_t last_received_ms_ = 0, last_keepalive_ms_ = 0, ike_rekey_at_ms_ = 0, reauth_at_ms_ = 0, close_deadline_ms_ = 0;
@@ -550,6 +579,17 @@ bool Ikev2Tunnel::configure() {
     return false;
   }
   for (uint32_t i = 0; i < esp_proposals_.count; ++i) pfs_ |= esp_proposals_.items[i].group_count > 0;
+  {
+    const StringView c = s.get(ipsec::keys::kChildless).trimmed();
+    if (c.empty() || c.equals_ignore_case("auto")) childless_mode_ = Childless::Auto;
+    else if (c.equals_ignore_case("prefer") || c.equals_ignore_case("yes")) childless_mode_ = Childless::Prefer;
+    else if (c.equals_ignore_case("never") || c.equals_ignore_case("no")) childless_mode_ = Childless::Never;
+    else if (c.equals_ignore_case("force")) childless_mode_ = Childless::Force;
+    else [[unlikely]] {
+      fail(TunnelError::Configuration, "childless must be auto, prefer, never or force");
+      return false;
+    }
+  }
   const StringView local = s.get(ipsec::keys::kLocalId).trimmed(), remote = s.get(vpn::keys::kRemoteId).trimmed();
   if (!local.empty() && !parse_identity(local, &local_id_)) {
     fail(TunnelError::Configuration, "the local identity cannot be read");
@@ -593,6 +633,18 @@ bool Ikev2Tunnel::configure() {
   if (eap_server_name_.empty()) eap_server_name_ = server_name_;
   nat_port_ = static_cast<uint16_t>(s.get_uint(ipsec::keys::kNatTPort, 4500, 65535));
   if (nat_port_ == 0) nat_port_ = 4500;
+  {
+    const StringView tcp = s.get(ipsec::keys::kTcp).trimmed();
+    if (tcp.empty() || tcp.equals_ignore_case("no") || tcp.equals("0")) tcp_mode_ = TcpMode::Off;
+    else if (tcp.equals_ignore_case("fallback")) tcp_mode_ = TcpMode::Fallback;
+    else if (tcp.equals_ignore_case("always") || tcp.equals("1")) tcp_mode_ = TcpMode::Always;
+    else [[unlikely]] {
+      fail(TunnelError::Configuration, "tcp must be no, fallback or always");
+      return false;
+    }
+    tcp_port_ = static_cast<uint16_t>(s.get_uint(ipsec::keys::kTcpPort, 4500, 65535));
+    if (tcp_port_ == 0) tcp_port_ = 4500;
+  }
   keepalive_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kNatKeepalive, 20, 3600) * 1000);
   dpd_delay_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kDpdDelay, 30, 86400) * 1000);
   dpd_timeout_ms_ = static_cast<uint32_t>(s.get_uint(ipsec::keys::kDpdTimeout, 150, 86400) * 1000);
@@ -776,11 +828,21 @@ bool Ikev2Tunnel::start() {
 
 void Ikev2Tunnel::begin_handshake() {
   const uint16_t port = env_.port ? env_.port : 500;
-  if (!transport_.open(*env_.transport, env_.server_address, port, nat_port_, port == nat_port_)) {
-    fail(TunnelError::Internal, "no UDP sockets for IKE");
-    return;
+  tcp_failures_ = 0;
+  tcp_nat_recheck_ = false;
+  if (tcp_mode_ == TcpMode::Always || tcp_chosen_) {
+    // (RFC 9329 6.1: the stream prefix, then IKE_SA_INIT; a new SPI and NAT detection with the TCP ports, 5.1.)
+    if (!transport_.open_tcp(*env_.transport, alloc_, env_.server_address, tcp_port_)) {
+      fail(TunnelError::Internal, "no TCP connection for IKE");
+      return;
+    }
+  } else {
+    if (!transport_.open(*env_.transport, env_.server_address, port, nat_port_, port == nat_port_)) {
+      fail(TunnelError::Internal, "no UDP sockets for IKE");
+      return;
+    }
+    if (!transport_.raw_esp()) force_encap_ = true;   // (no raw socket for ESP: everything goes in UDP)
   }
-  if (!transport_.raw_esp()) force_encap_ = true;   // (no raw socket for ESP: everything goes in UDP)
   // (an identity taken from this end's address follows it to another network or gateway)
   if (local_id_.empty() || local_id_from_address_) {
     local_id_ = identity_from_address(transport_.local_address());
@@ -803,7 +865,7 @@ void Ikev2Tunnel::begin_handshake() {
   server_certs_.clear();
   last_received_ms_ = env_.transport->now_ms();
   Line l;
-  l << "IKEv2: connecting to " << env_.server_name << " (" << auth_name(auth_, inner_) << ")";
+  l << "IKEv2: connecting to " << env_.server_name << " (" << auth_name(auth_, inner_) << (transport_.tcp() ? ", over TCP" : "") << ")";
   log(l.view());
   (void)send_sa_init();
 }
@@ -969,6 +1031,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   // NAT detection, now that SPIr is known.
   bool saw_source = false, saw_destination = false, source_ok = false, destination_ok = false, server_intermediate = false;
   server_fragmentation_ = false;
+  server_childless_ = childless_ = false;
   server_hashes_ = 0;
   uint8_t hash_input[8 + 8 + 16 + 2];
   auto nat_hash = [&](const IpAddress& a, uint16_t port, uint8_t (&out)[20]) {
@@ -996,10 +1059,19 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
       server_fragmentation_ = fragmentation_;
     } else if (n.type == kNotifyIntermediateExchangeSupported) {
       server_intermediate = true;
+    } else if (n.type == kNotifyChildlessIkev2Supported) {
+      server_childless_ = true;
     } else if (n.type == kNotifySignatureHashAlgorithms) {
       for (uint64_t k = 0; k + 1 < n.data.size(); k += 2) server_hashes_ |= hash_bit(static_cast<uint16_t>(get16(n.data.data() + k)));
     }
   }
+  // RFC 6023 2: a childless IKE_AUTH only to a server that announced it.
+  if (childless_mode_ == Childless::Force && !server_childless_) [[unlikely]] {
+    fail(TunnelError::Unsupported, "the server does not do childless IKEv2 (RFC 6023), which the profile requires");
+    return;
+  }
+  childless_ = server_childless_ && (childless_mode_ == Childless::Prefer || childless_mode_ == Childless::Force ||
+                                     (childless_mode_ == Childless::Auto && pfs_));
   // RFC 9370 2.2.1: additional key exchanges only with IKE_INTERMEDIATE agreed.
   if (suite.has_addke() && !server_intermediate) {
     fail(TunnelError::Protocol, "the server chose additional key exchanges without agreeing to IKE_INTERMEDIATE");
@@ -1008,7 +1080,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   const bool nat_t = saw_source && saw_destination;
   local_nat_ = nat_t && !destination_ok;
   const bool remote_nat = nat_t && !source_ok;
-  if ((force_encap_ || !transport_.raw_esp()) && !nat_t) {
+  if (!transport_.tcp() && (force_encap_ || !transport_.raw_esp()) && !nat_t) {
     fail(TunnelError::Unsupported, "ESP must be UDP-encapsulated here, but the server does not do NAT traversal");
     return;
   }
@@ -1050,7 +1122,10 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   l << ", " << prf_name(suite.prf) << ", " << dh_name(suite.group);
   for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
     if (suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(suite.addke[x]);
-  if (transport_.encapsulated()) {
+  if (transport_.tcp()) {
+    l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "") << "; over TCP port ";
+    l.num(tcp_port_);
+  } else if (transport_.encapsulated()) {
     l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "; UDP encapsulation forced") << ", NAT-T port ";
     l.num(nat_port_);
   }
@@ -1300,18 +1375,21 @@ bool Ikev2Tunnel::send_auth() {
   }
   attribute(kCfgInternalDnsDomain);
   ok &= chain.add(kPayloadCp, body_.view());
-  // SAi2 (no groups: the IKE_SA_INIT exchange made the keys), TSi, TSr.
-  initial_child_spi_ = new_spi32();
-  uint8_t spi[4];
-  put32(spi, initial_child_spi_);
-  if (ipcomp_wanted_) {
-    initial_child_cpi_ = new_cpi();
-    ok &= initial_child_cpi_ && offer_ipcomp(chain, initial_child_cpi_);
+  // SAi2 (no groups: the IKE_SA_INIT exchange made the keys), TSi, TSr; none of them (nor IPCOMP_SUPPORTED) in a childless IKE_AUTH
+  // (RFC 6023 2), whose ESP SA follows in a CREATE_CHILD_SA.
+  if (!childless_) {
+    initial_child_spi_ = new_spi32();
+    uint8_t spi[4];
+    put32(spi, initial_child_spi_);
+    if (ipcomp_wanted_) {
+      initial_child_cpi_ = new_cpi();
+      ok &= initial_child_cpi_ && offer_ipcomp(chain, initial_child_cpi_);
+    }
+    ok &= build_sa(&body_, kProtocolEsp, esp_proposals_, ConstByteView(spi), false) && chain.add(kPayloadSa, body_.view());
+    const bool v6 = request_ipv6_ || env_.server_address.v6;
+    const TrafficSelectors all = all_traffic(true, v6);
+    ok &= build_ts(&body_, all) && chain.add(kPayloadTsi, body_.view()) && chain.add(kPayloadTsr, body_.view());
   }
-  ok &= build_sa(&body_, kProtocolEsp, esp_proposals_, ConstByteView(spi), false) && chain.add(kPayloadSa, body_.view());
-  const bool v6 = request_ipv6_ || env_.server_address.v6;
-  const TrafficSelectors all = all_traffic(true, v6);
-  ok &= build_ts(&body_, all) && chain.add(kPayloadTsi, body_.view()) && chain.add(kPayloadTsr, body_.view());
   if (!ok) {
     fail(TunnelError::Internal, "out of memory");
     return false;
@@ -1933,11 +2011,61 @@ bool Ikev2Tunnel::ttls_answer(ConstByteView data, ByteBuffer* reply, TunnelError
           !mschapv2::check_authenticator_response(StringView(password_.view()), nt_response_, peer_challenge_, auth_challenge_, user_.view(),
                                                   StringView(avp.data.subview(1, mschapv2::kAuthenticatorResponseChars)))) [[unlikely]]
         return failed(TunnelError::ServerIdentity, "the EAP-TTLS server's MS-CHAPv2 answer does not prove it knows the password");
+      if (password_changed_ && !password_saved_) {
+        password_saved_ = true;
+        const bool saved = env_.secrets && env_.secrets->update_secret(secrets::kPassword, StringView(password_.view()));
+        log(saved ? "IKEv2: the new password was saved" : "IKEv2: the password was changed on the server");
+      }
       mschap_done_ = true;
     } else if (avp.vendor == eap::kVendorMicrosoft && avp.code == eap::kAvpMsChapError) {
       const mschapv2::Failure f = mschapv2::parse_failure(StringView(avp.data.subview(avp.data.empty() ? 0 : 1)));
+      if (inner_ == EapInner::MsChapV2 && f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && mschap_answered_ &&
+          !password_changed_) {
+        // RFC 5281 defines no password change of its own; its AVPs are RADIUS attributes, and RADIUS carries one (RFC 2548 2.3.4, 2.3.6):
+        // MS-CHAP-Challenge (the error's C), MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW, as an access server would forward a PPP Change-Password.
+        String fresh(alloc_);
+        if (!ask_new_password(&fresh)) {
+          wipe_string(fresh);
+          return failed(TunnelError::Cancelled, "the password has expired, and no new password was given (MS-CHAPv2 error 648)");
+        }
+        uint8_t fields[mschapv2::kChangePasswordBytes];
+        ByteView(auth_challenge_).copy_from(ConstByteView(f.challenge));
+        if (!mschapv2::change_password(StringView(password_.view()), fresh.view(), user_.view(), auth_challenge_, *env_.random, peer_challenge_,
+                                       nt_response_, fields)) {
+          wipe_string(fresh);
+          return failed(TunnelError::Configuration, "the new password cannot be used with MS-CHAPv2 (it must be valid text of at most 256 characters)");
+        }
+        wipe_bytes(password_.writable_view());
+        password_.clear();
+        const bool kept = password_.append(fresh.view().bytes());
+        wipe_string(fresh);
+        ttls_ident_ = static_cast<uint8_t>(ttls_ident_ + 1);
+        const ConstByteView all(fields);
+        ByteBuffer value(alloc_);
+        bool ok = kept && eap::put_avp(*reply, eap::kAvpUserName, 0, true, user_.view().bytes()) &&
+                  eap::put_avp(*reply, eap::kAvpMsChapChallenge, eap::kVendorMicrosoft, true, ConstByteView(auth_challenge_)) &&
+                  value.put8(7) && value.put8(ttls_ident_) && value.append(all.subview(mschapv2::kPasswordBlockBytes)) &&
+                  eap::put_avp(*reply, eap::kAvpMsChap2Cpw, eap::kVendorMicrosoft, true, value.view());
+        uint16_t sequence = 1;
+        for (uint32_t at = 0; ok && at < mschapv2::kPasswordBlockBytes; at += eap::kNtEncPwPieceBytes, ++sequence) {
+          const uint32_t n = mschapv2::kPasswordBlockBytes - at < eap::kNtEncPwPieceBytes ? mschapv2::kPasswordBlockBytes - at : eap::kNtEncPwPieceBytes;
+          wipe_bytes(value.writable_view());
+          value.clear();
+          ok = value.put8(6) && value.put8(ttls_ident_) && value.put8(static_cast<uint8_t>(sequence >> 8)) && value.put8(static_cast<uint8_t>(sequence)) &&
+               value.append(all.subview(at, n)) && eap::put_avp(*reply, eap::kAvpMsChapNtEncPw, eap::kVendorMicrosoft, true, value.view());
+        }
+        wipe_bytes(value.writable_view());
+        wipe_bytes(ByteView(fields));
+        if (!ok) [[unlikely]] {
+          wipe_bytes(reply->writable_view());
+          return failed(TunnelError::Internal, "out of memory");
+        }
+        password_changed_ = true;
+        log("IKEv2: the password has expired; sending the new one (EAP-TTLS, MS-CHAP2-CPW)");
+        continue;
+      }
       Line l;
-      l << (f.error == mschapv2::kErrorPasswordExpired ? "the password has expired (MS-CHAPv2 error 648; EAP-TTLS cannot change it)"
+      l << (f.error == mschapv2::kErrorPasswordExpired ? "the password has expired (MS-CHAPv2 error 648)"
                                                         : "the server refused the user name or password (EAP-TTLS MS-CHAPv2)");
       if (!f.text.empty()) l << ": " << f.text.first(f.text.size() < 120 ? f.text.size() : 120);
       return failed(TunnelError::Authentication, l.view());
@@ -2159,6 +2287,7 @@ void Ikev2Tunnel::follow_redirect(const Gateway& gateway) {
   env_.server_address = target;
   env_.transport = stack;
   state_ = TunnelState::Connecting;
+  tcp_chosen_ = false;   // (RFC 9329 7.2: the new gateway is tried over UDP first)
   begin_handshake();
 }
 
@@ -2347,6 +2476,26 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   const Payload* sa = p.find(kPayloadSa);
   const Payload* tsi = p.find(kPayloadTsi);
   const Payload* tsr = p.find(kPayloadTsr);
+  if (childless_) {
+    // RFC 6023 2: the answer to a childless IKE_AUTH sets up no ESP SA; its configuration is kept and the first ESP SA asked for now.
+    if (sa || tsi || tsr) [[unlikely]] {
+      fail(TunnelError::Protocol, "the server set up an ESP SA in answer to a childless IKE_AUTH");
+      return false;
+    }
+    first_addresses_ = TunnelAddresses();
+    first_addresses_.mtu = addresses_.mtu;
+    if (!take_config(p, &first_addresses_)) return false;
+    const bool v6 = request_ipv6_ || env_.server_address.v6;
+    tsi_ = all_traffic(true, v6);
+    tsr_ = tsi_;
+    log(pfs_ ? StringView("IKEv2: signed in without an ESP SA (childless, RFC 6023); creating it with its own key exchange")
+             : StringView("IKEv2: signed in without an ESP SA (childless, RFC 6023); creating it"));
+    if (!start_rekey_child(true)) [[unlikely]] {
+      fail(TunnelError::Internal, "out of memory");
+      return false;
+    }
+    return true;
+  }
   if (!sa || !tsi || !tsr) {
     for (uint32_t i = 0; i < p.count; ++i) {
       Notify n;
@@ -2380,9 +2529,31 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
       return false;
     }
   }
-  // What the server gave this end.
   TunnelAddresses a;
   a.mtu = addresses_.mtu;
+  if (!take_config(p, &a)) return false;
+  uint16_t their_cpi = 0;
+  uint8_t transform = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi, &transform);
+  if (compression < 0 || (compression > 0 && !ipcomp_wanted_)) {
+    fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
+    return false;
+  }
+  ChildSa* child = install_child(suite, initial_child_spi_, get32(spi), true, {}, ConstByteView(ni_), ConstByteView(nr_, nr_bytes_));
+  if (!child) {
+    fail(TunnelError::Internal, "the ESP keys could not be made");
+    return false;
+  }
+  if (compression > 0 && !use_ipcomp(child, initial_child_cpi_, their_cpi, transform)) {
+    fail(TunnelError::Internal, "out of memory");
+    return false;
+  }
+  return connected(child, suite, a);
+}
+
+// What the server's CP(CFG_REPLY) gave this end: addresses, DNS, split routes and domains. False (the tunnel failed) without an address.
+bool Ikev2Tunnel::take_config(const Payloads& p, TunnelAddresses* out) {
+  TunnelAddresses& a = *out;
   bool have_mask = false;
   if (const Payload* cp = p.find(kPayloadCp); cp && cp->body.size() >= 4 && cp->body[0] == kCfgReply) {
     ByteReader r(cp->body.subview(4));
@@ -2445,6 +2616,12 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
     fail(TunnelError::Protocol, "the server assigned no address to this end (no virtual IP)");
     return false;
   }
+  return true;
+}
+
+// The first ESP SA is up (from IKE_AUTH, or the CREATE_CHILD_SA after a childless one): the routes from its traffic selectors, and the
+// tunnel is Up.
+bool Ikev2Tunnel::connected(ChildSa* child, const Suite& suite, TunnelAddresses a) {
   for (uint32_t i = 0; i < tsr_.count; ++i) {
     IpPrefix prefixes[TunnelAddresses::kMaxRoutes];
     const int32_t n = range_to_prefixes(tsr_.items[i], prefixes, TunnelAddresses::kMaxRoutes);
@@ -2452,22 +2629,6 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
       if (prefixes[k].length == 0) a.default_route = true;
       else (void)a.add_route(prefixes[k]);
     }
-  }
-  uint16_t their_cpi = 0;
-  uint8_t transform = 0;
-  const int compression = ipcomp_chosen(p, &their_cpi, &transform);
-  if (compression < 0 || (compression > 0 && !ipcomp_wanted_)) {
-    fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
-    return false;
-  }
-  ChildSa* child = install_child(suite, initial_child_spi_, get32(spi), true, {}, ConstByteView(ni_), ConstByteView(nr_, nr_bytes_));
-  if (!child) {
-    fail(TunnelError::Internal, "the ESP keys could not be made");
-    return false;
-  }
-  if (compression > 0 && !use_ipcomp(child, initial_child_cpi_, their_cpi, transform)) {
-    fail(TunnelError::Internal, "out of memory");
-    return false;
   }
   current_ = child;
   addresses_ = a;
@@ -2480,7 +2641,8 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   d << "IKEv2 " << encryption_name(ike_->suite.encryption, ike_->suite.key_bits) << "; ESP " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) d << "/" << integrity_name(suite.integrity);
   if (child->cpi_out) d << ", IPComp " << ipcomp_name(child->ipcomp);
-  if (transport_.encapsulated()) d << ", NAT-T";
+  if (transport_.tcp()) d << ", over TCP";
+  else if (transport_.encapsulated()) d << ", NAT-T";
   const StringView dv = d.view();
   const uint64_t n = dv.size() < sizeof description_ - 1 ? dv.size() : sizeof description_ - 1;
   ArrayView<char>(description_, sizeof description_).first(n).copy_from(dv.chars().first(n));
@@ -2494,6 +2656,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   l.num(addresses_.mtu);
   l << (a.default_route ? ", all traffic" : ", split tunnel");
   if (mobike_) l << "; MOBIKE";
+  if (childless_) l << "; childless" << (suite.group != DhGroup::None ? ", PFS " : "") << (suite.group != DhGroup::None ? dh_name(suite.group) : "");
   if (child->cpi_out) {
     l << "; IPComp " << ipcomp_name(child->ipcomp) << ", CPI in 0x";
     l.hex(child->cpi_in, 4) << " out 0x";
@@ -2525,7 +2688,8 @@ void Ikev2Tunnel::wipe_handshake() {
 // ---------------------------------------------------------------- requests and responses
 
 uint32_t Ikev2Tunnel::fragment_limit() const {
-  if (!server_fragmentation_) return 0;
+  // (RFC 9329 7.5: no IKE fragments are sent over TCP; received ones are still put together.)
+  if (!server_fragmentation_ || transport_.tcp()) return 0;
   const uint32_t overhead = (env_.server_address.v6 ? 40 : 20) + 8 + (transport_.ike_on_nat_port() ? 4 : 0);
   const uint32_t limit = fragment_size_ > overhead ? fragment_size_ - overhead : 0;
   const uint32_t max = transport_.max_ike_message();
@@ -2629,6 +2793,7 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
   received_first_ = first;
   received_plain_ = chain;
   Payloads p;
+  tcp_failures_ = 0;   // (the server answers over this connection)
   last_received_ms_ = env_.transport->now_ms();
   if (!parse_chain(first, chain, &p)) {
     if (!response) (void)respond_notify(*sa, h, kNotifyInvalidSyntax, {});
@@ -2659,6 +2824,7 @@ void Ikev2Tunnel::handle_response(IkeSa& sa, const Header&, const Payloads& p) {
     case Purpose::Dpd: break;
     case Purpose::RekeyChild:
     case Purpose::CreateChild: handle_rekey_child_response(p); break;
+    case Purpose::FirstChild: handle_first_child_response(p); break;
     case Purpose::RekeyIke: handle_rekey_ike_response(p); break;
     case Purpose::DeleteChild:
       if (ChildSa* c = find_child_in(pending_.old_spi)) remove_child(c);
@@ -2957,7 +3123,8 @@ bool Ikev2Tunnel::start_rekey_child(bool create) {
   }
   ok &= build_ts(&body_, tsi_) && chain.add(kPayloadTsi, body_.view()) && build_ts(&body_, tsr_) && chain.add(kPayloadTsr, body_.view());
   if (!ok) [[unlikely]] return false;
-  return send_request(*ike_, create ? Purpose::CreateChild : Purpose::RekeyChild, kExchangeCreateChild, chain.first(), build_.view());
+  const Purpose purpose = state_ != TunnelState::Up && create ? Purpose::FirstChild : create ? Purpose::CreateChild : Purpose::RekeyChild;
+  return send_request(*ike_, purpose, kExchangeCreateChild, chain.first(), build_.view());
 }
 
 void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
@@ -3041,6 +3208,86 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
   if (pfs_) l << ", PFS " << dh_name(suite.group);
   if (child->cpi_out) l << ", IPComp " << ipcomp_name(child->ipcomp);
   log(l.view());
+}
+
+// The answer to the CREATE_CHILD_SA after a childless IKE_AUTH (RFC 6023): the first ESP SA, with the configuration IKE_AUTH gave.
+void Ikev2Tunnel::handle_first_child_response(const Payloads& p) {
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || !notify_is_error(n.type)) continue;
+    if (n.type == kNotifyInvalidKePayload && n.data.size() == 2 && pfs_) {
+      const DhGroup wanted = static_cast<DhGroup>(get16(n.data.data()));
+      bool offered = false;
+      for (uint32_t k = 0; k < esp_proposals_.count; ++k)
+        for (uint32_t g = 0; g < esp_proposals_.items[k].group_count; ++g) offered |= esp_proposals_.items[k].groups[g] == wanted;
+      if (offered && child_group_ != wanted) {
+        child_group_ = wanted;
+        pending_.dh.wipe();
+        if (!start_rekey_child(true)) [[unlikely]] fail(TunnelError::Internal, "out of memory");
+        return;
+      }
+    }
+    Line l;
+    l << "the server did not set up the tunnel: " << notify_name(n.type);
+    fail(n.type == kNotifyNoProposalChosen || n.type == kNotifyInvalidKePayload ? TunnelError::Unsupported : TunnelError::Protocol, l.view());
+    return;
+  }
+  const Payload* sa = p.find(kPayloadSa);
+  const Payload* nonce = p.find(kPayloadNonce);
+  const Payload* ke = p.find(kPayloadKe);
+  const Payload* tsi = p.find(kPayloadTsi);
+  const Payload* tsr = p.find(kPayloadTsr);
+  ProposalsIn in;
+  Suite suite;
+  uint8_t spi[8];
+  uint8_t spi_bytes = 0;
+  if (!sa || !nonce || nonce->body.size() < 16 || nonce->body.size() > 256 || !parse_sa(sa->body, &in) ||
+      !accept_chosen(in, kProtocolEsp, esp_proposals_, pfs_, &suite, spi, &spi_bytes) || spi_bytes != 4) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's answer creating the first ESP SA is malformed");
+    return;
+  }
+  if (!tsi || !tsr || !parse_ts(tsi->body, &tsi_) || !parse_ts(tsr->body, &tsr_) || tsi_.count == 0 || tsr_.count == 0) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's traffic selectors are malformed");
+    return;
+  }
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type == kPayloadNotify && parse_notify(p.items[i].body, &n) && n.type == kNotifyUseTransportMode) [[unlikely]] {
+      fail(TunnelError::Protocol, "the server set up transport mode, not a tunnel");
+      return;
+    }
+  }
+  uint8_t shared[kMaxDhSharedBytes];
+  uint32_t shared_bytes = 0;
+  if (pfs_) {
+    shared_bytes = dh_shared_bytes(suite.group);
+    if (!ke || ke->body.size() < 4 || get16(ke->body.data()) != static_cast<uint32_t>(suite.group) || suite.group != pending_.dh.group() ||
+        !pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) [[unlikely]] {
+      pending_.dh.wipe();
+      fail(TunnelError::Protocol, "the server's key exchange for the first ESP SA is invalid");
+      return;
+    }
+    pending_.dh.wipe();
+  }
+  uint16_t their_cpi = 0;
+  uint8_t transform = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi, &transform);
+  if (compression < 0 || (compression > 0 && !pending_.new_cpi)) [[unlikely]] {
+    wipe_bytes(ByteView(shared));
+    fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
+    return;
+  }
+  ChildSa* child = install_child(suite, pending_.new_spi, get32(spi), true, ConstByteView(shared, shared_bytes), ConstByteView(pending_.nonce), nonce->body);
+  wipe_bytes(ByteView(shared));
+  if (!child) [[unlikely]] {
+    fail(TunnelError::Internal, "the ESP keys could not be made");
+    return;
+  }
+  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi, transform)) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return;
+  }
+  (void)connected(child, suite, first_addresses_);
 }
 
 bool Ikev2Tunnel::start_rekey_ike() {
@@ -3146,10 +3393,24 @@ void Ikev2Tunnel::timers() {
   const uint64_t now = env_.transport->now_ms();
   if (pending_.purpose != Purpose::None && now >= pending_.next_ms) {
     const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Intermediate || pending_.purpose == Purpose::Auth ||
-                           pending_.purpose == Purpose::AuthFinal;
+                           pending_.purpose == Purpose::AuthFinal || pending_.purpose == Purpose::FirstChild;
     if (handshake) {
+      if (pending_.purpose == Purpose::SaInit && tcp_mode_ == TcpMode::Fallback && !transport_.tcp() &&
+          pending_.tries >= (retransmit_tries_ < kTcpFallbackTries ? retransmit_tries_ : kTcpFallbackTries)) {
+        // RFC 9329 5.1: UDP got no answer after retransmissions: the same from the start over TCP, with a new SPI.
+        Line l;
+        l << "IKEv2: no answer over UDP; trying TCP port ";
+        l.num(tcp_port_) << " (RFC 9329)";
+        log(l.view());
+        tcp_chosen_ = true;
+        pending_.purpose = Purpose::None;
+        transport_.close();
+        begin_handshake();
+        return;
+      }
       if (pending_.tries >= retransmit_tries_) {
-        if (pending_.purpose == Purpose::SaInit) fail(TunnelError::Unreachable, "the server does not answer IKE");
+        if (pending_.purpose == Purpose::SaInit)
+          fail(TunnelError::Unreachable, transport_.tcp() ? StringView("the server does not answer IKE over TCP") : StringView("the server does not answer IKE"));
         else fail(TunnelError::Timeout, "the server stopped answering during authentication");
         return;
       }
@@ -3174,8 +3435,36 @@ void Ikev2Tunnel::timers() {
         probe_next_address();
         if (tunnel_finished(state_)) return;
       }
+      if (pending_.purpose == Purpose::UpdateAddresses && tcp_mode_ != TcpMode::Off && !transport_.tcp() && pending_.tries >= kTcpFallbackTries) {
+        // RFC 9329 7.1: the address update got no answer over UDP: the same request over TCP (no new exchange); then another update
+        // with NAT detection over the TCP ports.
+        log("IKEv2: the address update got no answer over UDP; sending it over TCP (RFC 9329)");
+        if (!transport_.open_tcp(*env_.transport, alloc_, transport_.server(), tcp_port_)) [[unlikely]] {
+          fail(TunnelError::Internal, "no TCP connection for IKE");
+          return;
+        }
+        tcp_chosen_ = tcp_nat_recheck_ = true;
+      }
       send_datagrams(pending_.datagrams);
     }
+  }
+  if (transport_.tcp() && transport_.tcp_broken() && now >= tcp_retry_at_ms_) {
+    // RFC 9329 6.1: the SAs stay; this end connects again, then sends the request that was waiting again (6.2), or an address update
+    // (MOBIKE) or an empty INFORMATIONAL so that the server learns the new connection.
+    if (tcp_failures_ >= retransmit_tries_) {
+      fail(TunnelError::Unreachable, ike_ ? StringView("the TCP connection to the server keeps breaking") : StringView("the server does not take IKE over TCP"));
+      return;
+    }
+    ++tcp_failures_;
+    tcp_retry_at_ms_ = now + retransmit_ms_;
+    if (!stopping_) log("IKEv2: the TCP connection broke; connecting again");
+    if (!transport_.reconnect(*env_.transport)) [[unlikely]] {
+      fail(TunnelError::Internal, "no TCP connection for IKE");
+      return;
+    }
+    if (pending_.purpose != Purpose::None) send_datagrams(pending_.datagrams);
+    else if (state_ == TunnelState::Up && mobike_) want_update_ = true;
+    else if (state_ == TunnelState::Up) want_dpd_ = true;
   }
   if (stopping_) {
     if (now >= close_deadline_ms_) closed("IKEv2: disconnected");
@@ -3195,6 +3484,7 @@ void Ikev2Tunnel::timers() {
     reauthenticating_ = true;
     state_ = TunnelState::Connecting;
     transport_.close();
+    tcp_chosen_ = false;   // (RFC 9329 7.3: the transport is chosen as for a new IKE SA)
     begin_handshake();
     return;
   }
@@ -3219,6 +3509,10 @@ void Ikev2Tunnel::timers() {
   if (current_ && !current_->suite.esn && current_->out.sent() >= 0xF0000000ull) want_rekey_child_ = true;
   if (ike_rekey_at_ms_ && now >= ike_rekey_at_ms_) want_rekey_ike_ = true;
   if (dpd_delay_ms_ && now - last_received_ms_ >= dpd_delay_ms_) want_dpd_ = true;
+  if (pending_.purpose == Purpose::None && tcp_nat_recheck_) {
+    tcp_nat_recheck_ = false;
+    want_update_ = true;
+  }
   if (pending_.purpose == Purpose::None) {
     if (want_update_ && !here.is_unspecified()) {
       want_update_ = false;
@@ -3441,7 +3735,15 @@ void Ikev2Tunnel::handle_update_response(const Payloads& p) {
 
 bool Ikev2Tunnel::network_changed(INetworkStack& transport) {
   if (state_ != TunnelState::Up || !mobike_ || stopping_) return false;
-  if (!transport_.move_to(transport)) {
+  if (transport_.tcp() && tcp_mode_ == TcpMode::Fallback) {
+    // (RFC 9329 7.1: on a new network UDP is tried first; the update goes over TCP again if UDP gets no answer.)
+    if (!transport_.open(transport, transport_.server(), env_.port ? env_.port : 500, nat_port_, true)) {
+      fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
+      return false;
+    }
+    transport_.set_esp_encapsulation(true);
+    tcp_chosen_ = false;
+  } else if (!transport_.move_to(transport)) {
     fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
     return false;
   }

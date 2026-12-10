@@ -1372,6 +1372,31 @@ static void test_ikev2_eap_ttls() {
       for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
     }
     {
+      // An expired password: E=648 in MS-CHAP-Error; the new one goes in MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW (RFC 2548), the server's
+      // MS-CHAP2-Success proves it, and the vault keeps it.
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      cfg.password_expired = true;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.bed->secrets.answers["The password for alice has expired. New password:"] = "N3w-Secret";
+      v.bed->secrets.answers["Type the new password again:"] = "N3w-Secret";
+      CHECK_UP(v);
+      CHECK(v.server->ttls_password_changes == 1 && v.server->changed_password == "N3w-Secret");
+      CHECK(v.bed->secrets.secrets[secrets::kPassword] == "N3w-Secret");
+      CHECK(v.logged("MS-CHAP2-CPW") && v.logged("the new password was saved"));
+      CHECK(v.bed->echo(3000));
+      for (const std::string& l : v.bed->logs.lines) CHECK(l.find("N3w-Secret") == std::string::npos);
+    }
+    {
+      // No new password given: cancelled.
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      cfg.password_expired = true;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      CHECK(!v.connect());
+      CHECK(v.tunnel->error() == TunnelError::Cancelled && v.server->ttls_password_changes == 0);
+    }
+    {
       // A wrong password: MS-CHAP-Error inside the tunnel.
       Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
       V2 v(cfg);
@@ -1715,6 +1740,235 @@ static void test_ikev2_mobike_address_change() {
   if (v.tunnel->state() != TunnelState::Up) v.dump();
 }
 
+
+// ---- IKEv2 over TCP (RFC 9329)
+
+static void test_ikev2_tcp() {
+  {
+    // tcp=always on a network that blocks UDP: the stream prefix, framed IKE and ESP, no IKE fragments, no NAT keepalives.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Cert;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.tcp = cfg.block_udp = true;
+    cfg.mobike = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kNatKeepalive, "1");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 1 && v.server->over_tcp() && !v.server->tcp_bad_prefix && v.server->udp_blocked == 0);
+    CHECK(v.server->fragments_in == 0);
+    CHECK(v.logged("over TCP"));
+    CHECK(std::string(v.tunnel->description().data(), v.tunnel->description().size()).find("over TCP") != std::string::npos);
+    const int esp_before = v.server->tcp_esp_in;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->tcp_esp_in > esp_before && v.server->esp_out > 0);
+    // The connection is reset: the client connects again, says so with an address update (MOBIKE), and traffic flows again.
+    const int updates = v.server->address_updates;
+    v.server->break_tcp();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 2 && v.server->address_updates > updates; }, 15000));
+    CHECK(v.logged("the TCP connection broke"));
+    CHECK(v.bed->echo(5000));
+    {
+      // Frames the client must skip without dropping the connection (3): a length of 2, a NAT keepalive (one 0xFF byte, 5.2), an IKE
+      // message too short for a header, ESP too short for its header; then every truncation and a bit flip at every byte of a real ESP
+      // packet (refused by its ICV), each its own frame.
+      Bytes junk{0, 2, 0, 3, 0xFF, 0, 10, 0, 0, 0, 0, 1, 2, 3, 4, 0, 6, 1, 2, 3, 4};
+      const Bytes esp = v.server->last_esp_out;
+      CHECK(esp.size() > 20);
+      const size_t cut_step = esp.size() / 16 > 7 ? esp.size() / 16 : 7, flip_step = esp.size() / 24 > 5 ? esp.size() / 24 : 5;
+      for (size_t n = 1; n < esp.size(); n += cut_step) {
+        junk.push_back(static_cast<uint8_t>((n + 2) >> 8));
+        junk.push_back(static_cast<uint8_t>(n + 2));
+        junk.insert(junk.end(), esp.begin(), esp.begin() + n);
+      }
+      for (size_t i = 0; i < esp.size(); i += flip_step) {
+        Bytes f = esp;
+        f[i] ^= static_cast<uint8_t>(1u << (i % 8));
+        junk.push_back(static_cast<uint8_t>((f.size() + 2) >> 8));
+        junk.push_back(static_cast<uint8_t>(f.size() + 2));
+        junk.insert(junk.end(), f.begin(), f.end());
+      }
+      v.server->send_raw_tcp(junk);
+      CHECK(v.bed->echo(5000));
+      CHECK(v.server->tcp_connections == 2 && v.tunnel->state() == TunnelState::Up);
+    }
+    // A length of 0 breaks the stream (3): dropped and opened again.
+    v.server->send_bad_tcp_length();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 3; }, 15000));
+    CHECK(v.bed->echo(5000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    // Rekeys go over the stream too.
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1; }, 10000));
+    CHECK(v.bed->echo(5000));
+    v.tunnel->stop();
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000));
+    CHECK(v.server->ike_deleted);
+  }
+  {
+    // Without MOBIKE, a new connection is announced with an empty INFORMATIONAL (6.1).
+    Ikev2ServerConfig cfg;
+    cfg.tcp = cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kMobike, "0");
+    CHECK_UP(v);
+    const int dpd = v.server->dpd_answered;
+    v.server->break_tcp();
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 2 && v.server->dpd_answered > dpd; }, 15000));
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // tcp=fallback: UDP first; with no answer after two retransmissions, IKE_SA_INIT again over TCP.
+    Ikev2ServerConfig cfg;
+    cfg.tcp = cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.server->udp_blocked >= 3 && v.server->tcp_connections == 1 && v.logged("no answer over UDP"));
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // tcp=fallback when UDP works: TCP is never used (5.1: direct ESP or UDP is favoured).
+    Ikev2ServerConfig cfg;
+    cfg.tcp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 0 && !v.server->over_tcp());
+  }
+  {
+    // A server that takes no TCP: the attempt ends.
+    Ikev2ServerConfig cfg;
+    cfg.block_udp = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "always");
+    v.set(ipsec::keys::kRetransmitTimeout, "200");
+    v.set(ipsec::keys::kRetransmitTries, "3");
+    CHECK(!v.connect(60000));
+    CHECK(v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // A bad setting.
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "sometimes");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+  {
+    // MOBIKE with tcp=fallback: the network starts blocking UDP; the address update goes unanswered over UDP and is sent again over
+    // TCP (7.1), then repeated with NAT detection for the TCP ports.
+    Ikev2ServerConfig cfg;
+    cfg.tcp = true;
+    cfg.mobike = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kTcp, "fallback");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.server->tcp_connections == 0);
+    v.server->config().block_udp = true;
+    CHECK(v.tunnel->network_changed(v.bed->lan.a));
+    CHECK(v.bed->run_until([&] { return v.server->tcp_connections == 1 && v.server->address_updates >= 2; }, 20000));
+    CHECK(v.logged("sending it over TCP"));
+    CHECK(v.bed->echo(5000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    // The next network: UDP first again, and it works now.
+    v.server->config().block_udp = false;
+    const int updates = v.server->address_updates;
+    CHECK(v.tunnel->network_changed(v.bed->lan.a));
+    CHECK(v.bed->run_until([&] { return v.server->address_updates > updates && !v.server->over_tcp(); }, 20000));
+    CHECK(v.bed->echo(5000));
+  }
+}
+
+// ---- childless IKEv2 (RFC 6023)
+
+static void test_ikev2_childless() {
+  {
+    // auto with PFS: IKE_AUTH without SA and TS; the first ESP SA in a CREATE_CHILD_SA with its own key exchange.
+    Ikev2ServerConfig cfg;
+    cfg.childless = cfg.split = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256");
+    CHECK_UP(v);
+    CHECK(v.server->childless_auths == 1 && v.server->first_children == 1 && v.server->first_child_group == 19);
+    CHECK(v.logged("childless") && v.logged("PFS"));
+    CHECK(has_route(v.tunnel->addresses(), "10.99.0.0/24") && !v.tunnel->addresses().default_route);
+    CHECK(v.bed->echo(20000));
+    // The first ESP SA rekeys as any other.
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1; }, 10000));
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // auto without PFS: the usual IKE_AUTH (childless would bring nothing).
+    Ikev2ServerConfig cfg;
+    cfg.childless = true;
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.server->childless_auths == 0 && v.server->first_children == 0);
+  }
+  {
+    // prefer, with EAP: childless after the EAP rounds, no PFS.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.childless = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kChildless, "prefer");
+    CHECK_UP(v);
+    CHECK(v.server->childless_auths == 1 && v.server->first_children == 1 && v.server->first_child_group == 0);
+    CHECK(v.bed->echo(5000));
+  }
+  {
+    // prefer against a server that does not announce it: the usual IKE_AUTH (RFC 6023 2: MUST NOT otherwise).
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kChildless, "prefer");
+    CHECK_UP(v);
+    CHECK(v.server->childless_auths == 0);
+  }
+  {
+    // force against a server that does not announce it fails before IKE_AUTH.
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kChildless, "force");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported && v.server->auth_failures == 0);
+  }
+  {
+    // A server announcing it while the profile says never: the usual IKE_AUTH.
+    Ikev2ServerConfig cfg;
+    cfg.childless = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256");
+    v.set(ipsec::keys::kChildless, "never");
+    CHECK_UP(v);
+    CHECK(v.server->childless_auths == 0);
+  }
+  {
+    // The first CREATE_CHILD_SA is refused: the connection fails with the reason.
+    Ikev2ServerConfig cfg;
+    cfg.childless = cfg.childless_first_child_refused = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kChildless, "force");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+    CHECK(v.tunnel->error_text().find(StringView("NO_PROPOSAL_CHOSEN")) != StringView::npos);
+  }
+  {
+    // A bad setting.
+    Ikev2ServerConfig cfg;
+    V2 v(cfg);
+    v.set(ipsec::keys::kChildless, "maybe");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
 
 // ---- redirects (RFC 5685)
 
@@ -2960,6 +3214,8 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
       {"test_ikev2_eap_tls_resumption", test_ikev2_eap_tls_resumption},
       {"test_ikev2_peap_resumption", test_ikev2_peap_resumption},
+      {"test_ikev2_tcp", test_ikev2_tcp},
+      {"test_ikev2_childless", test_ikev2_childless},
       {"test_ikev2_eap_peap", test_ikev2_eap_peap},
       {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
       {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},
