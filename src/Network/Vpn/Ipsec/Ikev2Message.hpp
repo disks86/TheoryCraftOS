@@ -29,6 +29,8 @@ namespace network::vpn::ipsec::ikev2 {
 // ---- numbers
 
 constexpr uint8_t kExchangeSaInit = 34, kExchangeAuth = 35, kExchangeCreateChild = 36, kExchangeInformational = 37;
+// IKE_INTERMEDIATE (RFC 9242) and IKE_FOLLOWUP_KE (RFC 9370).
+constexpr uint8_t kExchangeIntermediate = 43, kExchangeFollowupKe = 44;
 constexpr uint8_t kFlagInitiator = 0x08, kFlagResponse = 0x20;
 constexpr uint8_t kVersion = 0x20;
 constexpr uint32_t kHeaderBytes = 28;
@@ -51,6 +53,8 @@ constexpr uint16_t kNotifyInitialContact = 16384, kNotifySetWindowSize = 16385, 
                    kNotifyAdditionalIp4Address = 16397, kNotifyAdditionalIp6Address = 16398, kNotifyNoAdditionalAddresses = 16399,
                    kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431,
                    kNotifyIpcompSupported = 16387, kNotifyRedirectSupported = 16406, kNotifyRedirect = 16407, kNotifyRedirectedFrom = 16408;
+// RFC 9242 3.1 and RFC 9370 2.2.4, 3.
+constexpr uint16_t kNotifyIntermediateExchangeSupported = 16438, kNotifyAdditionalKeyExchange = 16441, kNotifyStateNotFound = 47;
 // IPCOMP_SUPPORTED's transforms (RFC 7296 3.10.1, the IKEv2 registry): DEFLATE (RFC 2394), LZS (RFC 2395), LZJH (RFC 3051). Its data:
 // CPI (2) | transform (1).
 constexpr uint8_t kIpcompDeflate = 2, kIpcompLzs = 3, kIpcompLzjh = 4;
@@ -155,15 +159,37 @@ bool parse_sa(ConstByteView body, ProposalsIn* out);
 
 // Builds an SA payload body offering `proposals` for `protocol` with this end's SPI (8 bytes for an IKE rekey, 4 for ESP, none for the
 // first IKE_SA_INIT). `with_groups` puts the DH groups in (ESP: only when rekeying with PFS).
-[[nodiscard]] bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals, ConstByteView spi, bool with_groups);
-// An SA payload body with exactly one proposal carrying `suite` (what a responder answers with).
+// `with_addke` (IKE_SA_INIT): a proposal's additional key exchanges go in as transform types 6..12 (RFC 9370), and when all of them are
+// optional the same proposal follows again without them, for a responder that does not know RFC 9370 (it skips proposals with unknown
+// transform types, 2.2.1). Without it (rekeys) a proposal that needs an additional key exchange is left out, and the rest go in without them.
+[[nodiscard]] bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals, ConstByteView spi, bool with_groups,
+                            bool with_addke = false);
+// An SA payload body with exactly one proposal carrying `suite` (what a responder answers with); each additional key exchange of
+// suite.addke_types goes in with its choice, NONE included.
 [[nodiscard]] bool build_sa_chosen(ByteBuffer* body, uint8_t protocol, uint8_t number, const Suite& suite, ConstByteView spi, bool with_group);
 // The suite a responder chose: `in` must be one proposal of `protocol` with exactly one transform of each needed type, all of which this
 // end offered in one of `ours`. `need_group`: the DH group must be there (IKE, PFS). On success *spi (*spi_bytes) is the peer's SPI.
-bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool need_group, Suite* suite, uint8_t* spi, uint8_t* spi_bytes);
+// `allow_addke` (IKE_SA_INIT): the answer may carry one transform of each additional key exchange type offered (RFC 9370 2.2.1); a
+// type left out counts as NONE, which the matching proposal must allow; the methods chosen must not repeat each other or the main
+// group. Without it any additional key exchange in the answer refuses it, and a proposal of `ours` that needs one does not match.
+bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool need_group, Suite* suite, uint8_t* spi, uint8_t* spi_bytes,
+                   bool allow_addke = false);
 // As a responder: the first of the peer's proposals of `protocol` that one of `ours` can take, with the peer's first acceptable
 // transform of each type. `group_needed`: the proposal must carry a DH group (IKE rekey; ESP with a KE). False if none fits.
+// This end runs no additional key exchanges as a responder (IKE_FOLLOWUP_KE): a peer's proposal with one that is not optional is
+// skipped, an optional one is answered with NONE, and a proposal of `ours` that needs one does not match.
 bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool group_needed, Suite* suite, const ProposalIn** chosen);
+
+// ---- IKE_INTERMEDIATE (RFC 9242 3.3)
+
+// One step of the IntAuth chain: prf(SK_p, previous | A | P), where A is the IKE header and the Encrypted payload's header of one
+// IKE_INTERMEDIATE message with their lengths as if it carried only the plaintext (no IV, padding, pad length or ICV; a fragmented
+// message as if it had come whole: its header says SK, the Encrypted payload's next payload is the first inner payload's type), and P
+// is that plaintext, the inner payloads. `header` is the message's 28-byte header (any of its fragments'), `sk_flags` the second byte
+// of its Encrypted payload (the first fragment's), `first` the type of its first inner payload; *out gets prf_bytes(p). `previous`
+// is empty for the first exchange. False for a header that is not 28 bytes or a plaintext too large for the length fields.
+[[nodiscard]] bool intermediate_auth(Prf p, ConstByteView sk_p, ConstByteView previous, ConstByteView header, uint8_t sk_flags, uint8_t first,
+                                     ConstByteView plain, uint8_t* out);
 
 // ---- traffic selectors
 
