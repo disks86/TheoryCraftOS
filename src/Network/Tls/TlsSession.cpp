@@ -33,46 +33,64 @@ void lower_name(char* out, StringView name) {
   out[n] = 0;
 }
 
-bool same_server(const TlsTicket& t, const char* lower, bool quic) {
-  if (t.quic != quic) return false;
-  for (uint32_t i = 0;; ++i) {
+bool same_name(const TlsTicket& t, const char* lower) {
+  for (uint32_t i = 0; i < sizeof t.server_name; ++i) {
     if (t.server_name[i] != lower[i]) return false;
     if (!lower[i]) return true;
   }
+  return false;
 }
+
+bool same_server(const TlsTicket& t, const char* lower, bool quic, uint16_t version) { return t.quic == quic && t.version == version && same_name(t, lower); }
+
+bool expired(const TlsTicket& t, uint64_t now_ms) { return now_ms < t.received_ms || (now_ms - t.received_ms) / 1000 >= t.lifetime_s; }
 
 }  // namespace
 
+void TlsTicket::copy_from(const TlsTicket& from) {
+  if (&from == this) return;
+  for (uint32_t i = 0; i < sizeof server_name; ++i) server_name[i] = from.server_name[i];
+  server_name[sizeof server_name - 1] = 0;
+  quic = from.quic;
+  version = from.version;
+  suite_id = from.suite_id;
+  certificate_verified = from.certificate_verified;
+  extended_master_secret = from.extended_master_secret;
+  encrypt_then_mac = from.encrypt_then_mac;
+  session_id_length = from.session_id_length < sizeof session_id ? from.session_id_length : static_cast<uint8_t>(sizeof session_id);
+  for (uint32_t i = 0; i < session_id_length; ++i) session_id[i] = from.session_id[i];
+  lifetime_s = from.lifetime_s;
+  age_add = from.age_add;
+  received_ms = from.received_ms;
+  ticket_length = from.ticket_length < kMaxTicketBytes ? from.ticket_length : static_cast<uint16_t>(kMaxTicketBytes);
+  for (uint32_t i = 0; i < ticket_length; ++i) ticket[i] = from.ticket[i];
+  wipe();
+  psk_length = from.psk_length < sizeof psk ? from.psk_length : static_cast<uint8_t>(sizeof psk);
+  for (uint32_t i = 0; i < psk_length; ++i) psk[i] = from.psk[i];
+}
+
 bool TlsSessionCache::store(const TlsTicket& ticket) {
+  // A ticket must fit the fixed arrays in TlsTicket (ticket/psk are not growable). Refuse a malformed one.
+  if (ticket.ticket_length > kMaxTicketBytes || ticket.psk_length > sizeof(ticket.psk) || ticket.session_id_length > sizeof(ticket.session_id)) [[unlikely]] return false;
+  if (ticket.version != kTlsTicketVersion13 && ticket.version != kTlsTicketVersion12) [[unlikely]] return false;
+  UniquePointer<TlsTicket> copy = UniquePointer<TlsTicket>::make(allocator_);
+  if (!copy) [[unlikely]] return false;
+  copy->copy_from(ticket);
   kernel::ScopedMutex lock(mutex_);
-  // A ticket must fit the fixed arrays in TlsTicket (ticket/psk are not growable), otherwise the
-  // copy below would run past them. Refuse a malformed one instead of corrupting memory.
-  if (ticket.ticket_length > kMaxTicketBytes || ticket.psk_length > sizeof(ticket.psk)) return false;
-  // too many for this server: the oldest goes
+  // too many for this server: the oldest go (a TLS 1.2 server keeps one session: the new one replaces it)
+  const uint32_t limit = ticket.version == kTlsTicketVersion12 ? 1 : kPerServer;
   uint32_t same = 0;
   for (uint64_t i = 0; i < tickets_.count(); ++i)
-    if (same_server(*tickets_[i], ticket.server_name, ticket.quic)) ++same;
-  while (same >= kPerServer) {
+    if (same_server(*tickets_[i], copy->server_name, ticket.quic, ticket.version)) ++same;
+  while (same >= limit) {
     for (uint64_t i = 0; i < tickets_.count(); ++i)
-      if (same_server(*tickets_[i], ticket.server_name, ticket.quic)) {
+      if (same_server(*tickets_[i], copy->server_name, ticket.quic, ticket.version)) {
         tickets_.remove_at(i);
         break;
       }
     --same;
   }
   if (tickets_.count() >= kMaxTickets) tickets_.remove_at(0);
-  UniquePointer<TlsTicket> copy = UniquePointer<TlsTicket>::make(allocator_);
-  if (!copy) [[unlikely]] return false;
-  copy->quic = ticket.quic;
-  for (uint32_t i = 0; i < sizeof copy->server_name; ++i) copy->server_name[i] = ticket.server_name[i];
-  copy->suite_id = ticket.suite_id;
-  copy->lifetime_s = ticket.lifetime_s;
-  copy->age_add = ticket.age_add;
-  copy->received_ms = ticket.received_ms;
-  copy->ticket_length = ticket.ticket_length;
-  for (uint32_t i = 0; i < ticket.ticket_length; ++i) copy->ticket[i] = ticket.ticket[i];
-  copy->psk_length = ticket.psk_length;
-  for (uint32_t i = 0; i < ticket.psk_length; ++i) copy->psk[i] = ticket.psk[i];
   return tickets_.push_back(static_cast<UniquePointer<TlsTicket>&&>(copy));
 }
 
@@ -82,28 +100,47 @@ bool TlsSessionCache::take(StringView server_name, bool quic, uint64_t now_ms, T
   kernel::ScopedMutex lock(mutex_);
   for (uint64_t i = tickets_.count(); i > 0; --i) {   // newest first
     const TlsTicket& t = *tickets_[i - 1];
-    if (!same_server(t, lower, quic)) continue;
-    const bool expired = now_ms < t.received_ms || (now_ms - t.received_ms) / 1000 >= t.lifetime_s;
-    if (!expired) {
-      // Bound the copy by the fixed array sizes on both sides (a well-formed stored ticket is
-      // always within them, but this keeps the public read path safe against any oversized one).
-      const uint32_t tlen = t.ticket_length < kMaxTicketBytes ? t.ticket_length : static_cast<uint32_t>(kMaxTicketBytes);
-      const uint32_t plen = t.psk_length < sizeof(out->psk) ? t.psk_length : static_cast<uint32_t>(sizeof(out->psk));
-      out->quic = t.quic;
-      for (uint32_t k = 0; k < sizeof out->server_name; ++k) out->server_name[k] = t.server_name[k];
-      out->suite_id = t.suite_id;
-      out->lifetime_s = t.lifetime_s;
-      out->age_add = t.age_add;
-      out->received_ms = t.received_ms;
-      out->ticket_length = tlen;
-      for (uint32_t k = 0; k < tlen; ++k) out->ticket[k] = t.ticket[k];
-      out->psk_length = static_cast<uint8_t>(plen);
-      for (uint32_t k = 0; k < plen; ++k) out->psk[k] = t.psk[k];
-    }
+    if (!same_server(t, lower, quic, kTlsTicketVersion13)) continue;
+    const bool gone = expired(t, now_ms);
+    if (!gone) out->copy_from(t);
     tickets_.remove_at(i - 1);   // (an expired one is of no use to anyone, a good one is used up)
-    if (!expired) return true;
+    if (!gone) return true;
   }
   return false;
+}
+
+bool TlsSessionCache::take_tls12(StringView server_name, uint64_t now_ms, TlsTicket* out) {
+  char lower[256];
+  lower_name(lower, server_name);
+  kernel::ScopedMutex lock(mutex_);
+  for (uint64_t i = tickets_.count(); i > 0; --i) {
+    const TlsTicket& t = *tickets_[i - 1];
+    if (!same_server(t, lower, false, kTlsTicketVersion12)) continue;
+    if (expired(t, now_ms)) {
+      tickets_.remove_at(i - 1);
+      continue;
+    }
+    out->copy_from(t);
+    if (t.ticket_length) tickets_.remove_at(i - 1);   // a ticket is used once; a session ID is kept
+    return true;
+  }
+  return false;
+}
+
+void TlsSessionCache::forget_tls12(StringView server_name) {
+  char lower[256];
+  lower_name(lower, server_name);
+  kernel::ScopedMutex lock(mutex_);
+  for (uint64_t i = tickets_.count(); i > 0; --i)
+    if (same_server(*tickets_[i - 1], lower, false, kTlsTicketVersion12)) tickets_.remove_at(i - 1);
+}
+
+void TlsSessionCache::forget(StringView server_name) {
+  char lower[256];
+  lower_name(lower, server_name);
+  kernel::ScopedMutex lock(mutex_);
+  for (uint64_t i = tickets_.count(); i > 0; --i)
+    if (same_name(*tickets_[i - 1], lower)) tickets_.remove_at(i - 1);
 }
 
 namespace tls {
@@ -120,6 +157,7 @@ bool make_ticket(HashKind hash, uint16_t suite_id, ConstByteView resumption_mast
   r.take(extensions_length);
   if (!r.done() || ticket_length == 0 || lifetime == 0 || ticket_length > kMaxTicketBytes || server_name.empty()) return false;
   out->quic = quic;
+  out->version = kTlsTicketVersion13;
   lower_name(out->server_name, server_name);
   out->suite_id = suite_id;
   out->lifetime_s = lifetime > 604800 ? 604800 : lifetime;

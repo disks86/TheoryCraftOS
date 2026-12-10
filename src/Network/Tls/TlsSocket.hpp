@@ -69,8 +69,13 @@ struct TlsConfig {
   bool allow_sha1_certificates = false;
   uint32_t handshake_timeout_ms = 30000;
   const char* alpn = nullptr;                  // one application protocol to offer ("http/1.1", "ipp"); copied
-  // TLS 1.3 session tickets are kept in it and offered when the same server is connected to again (see TlsSession.hpp); must outlive the socket. null: no resumption.
+  // Sessions are kept in it and resumed when the same server is connected to again (see TlsSession.hpp): TLS 1.3 tickets (RFC 8446 4.6.1), TLS 1.2
+  // session IDs (RFC 5246 7.3) and session tickets (RFC 5077). Must outlive the socket. null: no resumption. A connection that checks certificates
+  // only resumes a session whose certificate was checked when it was made.
   TlsSessionCache* sessions = nullptr;
+  // The name sessions are kept under when server_name is not set (a TLS connection inside another protocol, such as EAP-TLS); never sent. Copied.
+  // With neither name, nothing is resumed.
+  const char* session_name = nullptr;
   // This end's certificate and key (Network/Tls/TlsClientKey.hpp), sent when the server asks for one; must outlive the socket. null: an empty
   // Certificate answers a request (the server decides whether that will do).
   const tls::ClientIdentity* client_identity = nullptr;
@@ -81,7 +86,8 @@ struct TlsConfig {
 // is made while the network stack is being polled. is_connected() (and state() == Established) only turn true once the handshake is done and
 // the server's certificate was accepted; send() before that returns 0. TLS 1.2 and 1.3 with ECDHE (X25519, P-256, P-384) and AEAD suites
 // (AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC for TLS 1.2 servers that have nothing better); a client certificate (TlsConfig::client_identity) when the
-// server asks for one, and the keying material exporter (RFC 5705, RFC 8446 7.5). 0-RTT, renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
+// server asks for one, the keying material exporter (RFC 5705, RFC 8446 7.5), and session resumption with TlsConfig::sessions (TLS 1.3 tickets, TLS 1.2
+// session IDs and RFC 5077 tickets). 0-RTT, renegotiation and SSL 3.0 / TLS 1.0 / 1.1 are not supported.
 class TlsSocket final : public ITcpSocket {
  public:
   // `inner` is an existing connection (connected or connecting); leave it empty and call connect() to have the socket opened for you.
@@ -120,7 +126,8 @@ class TlsSocket final : public ITcpSocket {
   uint16_t protocol_version() const { return tls13_ ? 0x0304 : 0x0303; }   // meaningful once the handshake is done
   const char* cipher_suite_name() const { return suite_ ? suite_->name : ""; }
   const char* alpn_selected() const { return alpn_selected_; }
-  // The handshake was a resumption: the certificate was not sent again (server_certificate() is empty).
+  // The handshake was a resumption (a TLS 1.3 ticket, or a TLS 1.2 session ID or ticket): the certificate was not sent again
+  // (server_certificate() is empty; it was checked when the session was made).
   bool resumed() const { return resumed_; }
   bool extended_master_secret() const { return ems_; }
   bool encrypt_then_mac() const { return etm_; }   // TLS 1.2 CBC: the MAC covers the ciphertext
@@ -165,7 +172,13 @@ class TlsSocket final : public ITcpSocket {
   bool set_keys_12(tls::RecordProtection& side, bool client_write);
   bool on_server_key_exchange(ConstByteView body);
   bool on_server_hello_done();
-  bool on_finished_12(ConstByteView body);
+  bool on_finished_12(ConstByteView body, ConstByteView whole);
+  bool on_new_session_ticket_12(ConstByteView body);
+  bool on_server_hello_12_resumption(uint16_t suite_id, bool have_ems, bool have_etm);
+  void store_session_12();
+  bool take_session_12();
+  // The name sessions are kept under: the SNI name, else TlsConfig::session_name; null when there is neither.
+  const char* session_key() const { return config_.server_name ? config_.server_name : (session_name_[0] ? session_name_ : nullptr); }
   bool on_post_handshake(uint8_t type, ConstByteView body);
   bool verify_signature_with_leaf(uint16_t scheme, const uint8_t* digest_content, uint32_t content_length, ConstByteView signature, bool tls13);
   bool set_traffic_keys(tls::RecordProtection& side, const uint8_t* secret);
@@ -181,6 +194,7 @@ class TlsSocket final : public ITcpSocket {
   allocators::IAllocator& allocator_;
   TlsConfig config_;
   char server_name_[256] = {};
+  char session_name_[256] = {};
   char alpn_[32] = {};
   SharedPointer<ITcpSocket> inner_;
   St state_ = St::Idle;

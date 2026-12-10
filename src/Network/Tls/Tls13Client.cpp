@@ -137,7 +137,9 @@ bool Tls13Client::start() {
   if (!config_.random || !config_.random->fill(ByteView(client_random_, 32)) || !make_share(kGroupX25519, &shares_[0])) [[unlikely]] return fail(TlsError::Internal, kAlertInternal);
   share_count_ = 1;
   if (config_.sessions && config_.server_name && config_.server_name[0] && now_fn_)
-    have_ticket_ = config_.sessions->take(config_.server_name, true, now_fn_(now_context_), &ticket_) && find_suite(ticket_.suite_id) != nullptr;
+    // (a resumed handshake has no certificate: a connection that checks certificates only resumes a session whose certificate was checked)
+    have_ticket_ = config_.sessions->take(config_.server_name, true, now_fn_(now_context_), &ticket_) && find_suite(ticket_.suite_id) != nullptr &&
+                   (ticket_.certificate_verified || !config_.verify_certificates);
   state_ = St::ServerHello;
   return build_client_hello(false);
 }
@@ -342,8 +344,10 @@ bool Tls13Client::handle_message(TlsLevel level, uint8_t type, ConstByteView bod
       if (type == kHsNewSessionTicket && level == TlsLevel::Application) {
         if (config_.sessions && have_resumption_ && config_.server_name && now_fn_) {
           UniquePointer<TlsTicket> ticket = UniquePointer<TlsTicket>::make(allocator_);
-          if (ticket && tls::make_ticket(suite_->hash, suite_->id, ConstByteView(resumption_master_, hash_length_), body, config_.server_name, true, now_fn_(now_context_), ticket.get()))
-            config_.sessions->store(*ticket);
+          if (ticket && tls::make_ticket(suite_->hash, suite_->id, ConstByteView(resumption_master_, hash_length_), body, config_.server_name, true, now_fn_(now_context_), ticket.get())) {
+            ticket->certificate_verified = config_.verify_certificates;
+            (void)config_.sessions->store(*ticket);   // (without room for it the next connection makes a full handshake)
+          }
         }
         return true;
       }

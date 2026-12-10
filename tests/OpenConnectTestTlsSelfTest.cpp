@@ -2,9 +2,13 @@
 // (network::TlsSocket) over the two-machine test network, and DtlsServer against a small hand-written client whose record protection is
 // coded here independently of the server's.
 #include <cstdio>
+#include <functional>
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Tls/TlsSocket.hpp"
+#include "Network/Vpn/StreamPipe.hpp"
 #include "OpenConnectTestTls.hpp"
 #include "VpnHarness.hpp"
+#include "VpnTlsServer.hpp"
 
 using namespace octest;
 using vpntest::TestRandom;
@@ -700,6 +704,392 @@ static void test_dtls_rejections() {
   }
 }
 
+// ---- session resumption: the real client (TLS 1.2 against TlsServer, TLS 1.3 against vpntest::TlsServer) over an in-memory pipe ------------
+
+// The far end of a StreamPipe, for a server that wants an ITcpSocket of its own (vpntest::TlsServer).
+class PipePeer final : public ITcpSocket {
+ public:
+  explicit PipePeer(network::vpn::StreamPipe& pipe) : pipe_(pipe) {}
+  TcpState state() const override { return TcpState::Established; }
+  bool connect(Ipv4Address, uint16_t) override { return false; }
+  bool listen(uint16_t) override { return false; }
+  SharedPointer<ITcpSocket> accept() override { return SharedPointer<ITcpSocket>(); }
+  uint32_t send(ConstByteView data) override { return pipe_.put(data) ? static_cast<uint32_t>(data.size()) : 0; }
+  uint32_t receive(ByteView buffer) override { return pipe_.take(buffer); }
+  uint32_t available() const override { return pipe_.waiting(); }
+  uint32_t unsent_or_unacknowledged() const override { return 0; }
+  bool is_connected() const override { return !aborted_; }
+  bool peer_closed() const override { return false; }
+  bool failed() const override { return false; }
+  void close() override { aborted_ = true; }
+  void abort() override { aborted_ = true; }
+  uint16_t local_port() const override { return 0; }
+  Ipv4Address remote_address() const override { return kAnyAddress; }
+  uint16_t remote_port() const override { return 0; }
+
+ private:
+  network::vpn::StreamPipe& pipe_;
+  bool aborted_ = false;
+};
+
+static const char* const kSessionName = "eap-server.example";
+
+struct ResumeBed {
+  vpntest::VpnBed bed;
+  TestAllocator& alloc = bed.lan.alloc;
+  TestRandom server_random{301}, client_random{302};
+  uint8_t key[32] = {};
+  Bytes cert;
+  crypto::TrustStore trust{alloc};
+  network::TlsSessionCache cache{alloc};
+  TlsServerSessions server_sessions{server_random};
+  ResumeBed() {
+    cert = make_test_certificate(server_random, kHost, key);
+    CHECK(trust.add(cv(cert)));
+  }
+  // The configuration of a TLS connection inside another protocol (EAP-TLS): no SNI name, the certificate checked by the caller afterwards.
+  network::TlsConfig inner_config() {
+    network::TlsConfig config;
+    config.server_name = nullptr;
+    config.session_name = kSessionName;
+    config.skip_hostname_check = true;
+    config.verify_certificates = false;
+    config.random = &client_random;
+    config.clock = fixed_clock;
+    config.sessions = &cache;
+    return config;
+  }
+  network::TlsConfig verified_config() {
+    network::TlsConfig config;
+    config.server_name = kHost;
+    config.trust = &trust;
+    config.verify_certificates = true;
+    config.random = &client_random;
+    config.clock = fixed_clock;
+    config.sessions = &cache;
+    return config;
+  }
+};
+
+struct Result12 {
+  bool connected = false, resumed = false, server_resumed = false, server_established = false, ticket_issued = false, ticket_offered = false;
+  network::TlsError error = network::TlsError::None;
+  size_t certificate_size = 0;
+  bool exporter_matches = false, data_ok = false;
+  Bytes offered_session_id;
+};
+
+// One TLS 1.2 connection. `mutate` may change the server's first flight (the ServerHello and what follows it in the same output).
+static Result12 run12(ResumeBed& t, const network::TlsConfig& config, const std::function<void(TlsServer&)>& setup,
+                      const std::function<void(Bytes&)>& mutate = nullptr) {
+  Result12 result;
+  TlsServer server(t.server_random, t.cert, t.key);
+  server.sessions = &t.server_sessions;
+  if (setup) setup(server);
+  SharedPointer<network::vpn::StreamPipe> pipe = SharedPointer<network::vpn::StreamPipe>::make(t.alloc, t.alloc);
+  CHECK(pipe && pipe->initialize());
+  network::TlsConfig c = config;
+  c.allow_tls13 = false;
+  network::TlsSocket tls(t.bed.lan.a, t.alloc, c, SharedPointer<ITcpSocket>(pipe));
+  bool first = true;
+  int quiet = 0;
+  for (int round = 0; round < 400 && quiet < 3; ++round) {
+    const bool done = tls.is_connected() || tls.failed();
+    uint8_t buffer[4096];
+    bool moved = false;
+    for (uint32_t n; (n = pipe->take(ByteView(buffer))) > 0;) server.receive(ConstByteView(buffer, n)), moved = true;
+    Bytes out = server.take_output();
+    if (!out.empty()) {
+      if (first && mutate) mutate(out);
+      first = false;
+      CHECK(pipe->put(cv(out)));
+      moved = true;
+    }
+    quiet = done && !moved ? quiet + 1 : 0;
+  }
+  result.connected = tls.is_connected();
+  result.resumed = tls.resumed();
+  result.error = tls.error();
+  result.certificate_size = tls.server_certificate().size();
+  result.server_resumed = server.resumed();
+  result.server_established = server.established();
+  result.ticket_issued = server.ticket_issued();
+  result.ticket_offered = server.ticket_offered();
+  result.offered_session_id = server.offered_session_id();
+  if (result.connected && result.server_established) {
+    // the exporter (RFC 5705) gives both ends the same keys: on a resumed session from the cached master secret and the new randoms
+    const uint8_t context[3] = {7, 8, 9};
+    uint8_t a[32], b[32];
+    result.exporter_matches = tls.export_keying_material("EXPORTER_EAP_TLS_Key_Material", ConstByteView(context, 3), true, ByteView(a, 32)) &&
+                              server.export_keying_material("EXPORTER_EAP_TLS_Key_Material", context, 3, true, b, 32) && memcmp(a, b, 32) == 0;
+    // and data goes both ways under the new keys
+    const Bytes ping = str("ping"), pong = str("pong");
+    CHECK(tls.send(cv(ping)) == ping.size());
+    uint8_t buffer[4096];
+    for (uint32_t n; (n = pipe->take(ByteView(buffer))) > 0;) server.receive(ConstByteView(buffer, n));
+    const bool ping_ok = server.take_application() == ping;
+    CHECK(server.send_application(cv(pong)));
+    CHECK(pipe->put(cv(server.take_output())));
+    uint8_t got[16];
+    const uint32_t n = tls.receive(ByteView(got, sizeof got));
+    result.data_ok = ping_ok && Bytes(got, got + n) == pong;
+  }
+  return result;
+}
+
+static void test_tls12_session_id_resumption() {
+  ResumeBed t;
+  auto ids = [](TlsServer& s) { s.offer_session_ids = true; };
+  const Result12 first = run12(t, t.inner_config(), ids);
+  CHECK(first.connected && !first.resumed && !first.server_resumed && first.certificate_size == t.cert.size());
+  CHECK(t.server_sessions.session_ids_issued == 1 && t.cache.count() == 1);
+  for (int again = 0; again < 2; ++again) {   // a session ID is used as often as the server takes it
+    const Result12 r = run12(t, t.inner_config(), ids);
+    CHECK(r.connected && r.resumed && r.server_resumed);
+    CHECK(r.certificate_size == 0);   // (no Certificate in an abbreviated handshake)
+    CHECK(r.exporter_matches && r.data_ok);
+    CHECK(r.offered_session_id.size() == 32 && t.server_sessions.by_id.count(r.offered_session_id) == 1);
+  }
+  CHECK(t.server_sessions.resumptions == 2 && t.server_sessions.full_handshakes == 1 && t.cache.count() == 1);
+
+  // refused: a full handshake; the old session is dropped and the new one kept
+  const Bytes old_id = run12(t, t.inner_config(), [](TlsServer& s) { s.offer_session_ids = true; s.refuse_resumption = true; }).offered_session_id;
+  CHECK(t.server_sessions.full_handshakes == 2 && t.cache.count() == 1);
+  const Result12 after = run12(t, t.inner_config(), ids);
+  CHECK(after.connected && after.resumed && after.offered_session_id != old_id);
+
+  // no name to keep sessions under: nothing is kept
+  ResumeBed u;
+  network::TlsConfig nameless = u.inner_config();
+  nameless.session_name = nullptr;
+  CHECK(run12(u, nameless, ids).connected && u.cache.count() == 0);
+  CHECK(!run12(u, nameless, ids).resumed && u.server_sessions.resumptions == 0);
+}
+
+static void test_tls12_ticket_resumption() {
+  ResumeBed t;
+  auto tickets = [](TlsServer& s) { s.issue_tickets = true; };
+  const Result12 first = run12(t, t.inner_config(), tickets);
+  CHECK(first.connected && !first.resumed && first.ticket_issued && !first.ticket_offered && t.cache.count() == 1);
+  for (int again = 0; again < 3; ++again) {   // each resumption renews the ticket, which is used once
+    const Result12 r = run12(t, t.inner_config(), tickets);
+    CHECK(r.connected && r.resumed && r.server_resumed && r.ticket_offered && r.ticket_issued);
+    CHECK(r.certificate_size == 0 && r.exporter_matches && r.data_ok);
+    CHECK(r.offered_session_id.size() == 32);   // (a random session ID goes with the ticket: RFC 5077 3.4)
+    CHECK(t.cache.count() == 1);
+  }
+  CHECK(t.server_sessions.resumptions == 3 && t.server_sessions.full_handshakes == 1);
+
+  // the server refuses the ticket: a full handshake with a new ticket
+  const Result12 refused = run12(t, t.inner_config(), [](TlsServer& s) { s.issue_tickets = true; s.refuse_resumption = true; });
+  CHECK(refused.connected && !refused.resumed && refused.ticket_offered && refused.ticket_issued && refused.certificate_size == t.cert.size());
+  CHECK(t.cache.count() == 1);
+
+  // a ticket damaged in the cache does not open at the server: a full handshake
+  {
+    network::TlsTicket kept;
+    CHECK(t.cache.take_tls12(kSessionName, t.bed.lan.a.now_ms(), &kept) && kept.ticket_length > 20);
+    kept.ticket[20] ^= 0x40;
+    CHECK(t.cache.store(kept));
+    const int refused_before = t.server_sessions.tickets_refused;
+    const Result12 r = run12(t, t.inner_config(), tickets);
+    CHECK(r.connected && !r.resumed && t.server_sessions.tickets_refused == refused_before + 1);
+  }
+
+  // what the caller does when the server refuses the resumed session at a layer above TLS: forget it
+  CHECK(run12(t, t.inner_config(), tickets).resumed);
+  t.cache.forget(kSessionName);
+  CHECK(t.cache.count() == 0);
+  CHECK(!run12(t, t.inner_config(), tickets).resumed);
+}
+
+static void test_tls12_resumption_rules() {
+  // RFC 7627 5.3: the server drops the extended master secret on resumption: the client aborts
+  {
+    ResumeBed t;
+    CHECK(run12(t, t.inner_config(), [](TlsServer& s) { s.offer_session_ids = true; }).connected);
+    const Result12 r = run12(t, t.inner_config(), [](TlsServer& s) { s.offer_session_ids = true; s.drop_ems_on_resumption = true; });
+    CHECK(!r.connected && !r.resumed && r.server_resumed && !r.server_established);
+  }
+  // a session without an extended master secret is not kept (and so never offered: RFC 7627 5.3)
+  {
+    ResumeBed t;
+    const Result12 r = run12(t, t.inner_config(), [](TlsServer& s) { s.offer_session_ids = true; s.issue_tickets = true; s.offer_ems = false; });
+    CHECK(r.connected && r.ticket_issued && t.cache.count() == 0);
+    network::TlsConfig strict = t.inner_config();
+    strict.require_extended_master_secret = true;
+    CHECK(!run12(t, strict, [](TlsServer& s) { s.offer_ems = false; }).connected);   // (and refused outright when it is required)
+  }
+  // the server resumes with another cipher suite, or another version: refused
+  for (int which = 0; which < 2; ++which) {
+    ResumeBed t;
+    CHECK(run12(t, t.inner_config(), [](TlsServer& s) { s.issue_tickets = true; }).connected);
+    const Result12 r = run12(t, t.inner_config(), [&](TlsServer& s) {
+      s.issue_tickets = true;
+      if (which == 0) s.resumption_suite = 0xC02F;
+      else s.resumption_version = 0x0302;
+    });
+    CHECK(!r.connected && !r.resumed && r.server_resumed);
+  }
+  // a damaged NewSessionTicket fails the handshake (it is covered by the Finished messages, and decoded strictly)
+  {
+    ResumeBed t;
+    const Result12 r = run12(t, t.inner_config(), [](TlsServer& s) { s.issue_tickets = true; s.truncate_new_session_ticket = true; });
+    CHECK(!r.connected && r.error == network::TlsError::Protocol && t.cache.count() == 0);
+  }
+  // a session made without checking the certificate is not resumed by a connection that checks it; one that checked it is
+  {
+    ResumeBed t;
+    network::TlsConfig unchecked = t.verified_config();
+    unchecked.verify_certificates = false;
+    CHECK(run12(t, unchecked, [](TlsServer& s) { s.offer_session_ids = true; }).connected && t.cache.count() == 1);
+    const Result12 checked = run12(t, t.verified_config(), [](TlsServer& s) { s.offer_session_ids = true; });
+    CHECK(checked.connected && !checked.resumed && checked.certificate_size == t.cert.size());
+    const Result12 again = run12(t, t.verified_config(), [](TlsServer& s) { s.offer_session_ids = true; });
+    CHECK(again.connected && again.resumed && again.certificate_size == 0 && again.exporter_matches);
+  }
+  // a TLS 1.2 session is not offered when TLS 1.2 is not allowed (the 1.3 server would have nothing to do with it anyway)
+  {
+    ResumeBed t;
+    CHECK(run12(t, t.inner_config(), [](TlsServer& s) { s.offer_session_ids = true; }).connected);
+    network::TlsTicket kept;
+    CHECK(t.cache.take_tls12(kSessionName, t.bed.lan.a.now_ms(), &kept) && kept.version == 0x0303 && kept.extended_master_secret && kept.psk_length == 48);
+    network::TlsTicket out;
+    CHECK(!t.cache.take(kSessionName, false, t.bed.lan.a.now_ms(), &out));   // (TLS 1.3 tickets and TLS 1.2 sessions are kept apart)
+  }
+}
+
+// The server's resumed ServerHello cut short at every length, and bit flips over its first flight: the client never connects, never crashes.
+static void test_tls12_damaged_server_hello() {
+  ResumeBed t;
+  auto tickets = [](TlsServer& s) { s.issue_tickets = true; s.offer_session_ids = true; };
+  CHECK(run12(t, t.inner_config(), tickets).connected);
+  size_t hello_length = 0;
+  {   // (how long the resumed ServerHello is)
+    const Result12 r = run12(t, t.inner_config(), tickets, [&](Bytes& out) {
+      if (out.size() > 9 && out[0] == 22 && out[5] == 2) hello_length = static_cast<size_t>(out[6]) << 16 | out[7] << 8 | out[8];
+    });
+    CHECK(r.resumed && hello_length > 40);
+  }
+  int refused = 0, tried = 0;
+  for (size_t cut = 0; cut < hello_length; cut += 3) {
+    const Result12 r = run12(t, t.inner_config(), tickets, [&](Bytes& out) {
+      // the first record holds the ServerHello first: shorten that message (and the record) to `cut` bytes of body
+      const size_t record = static_cast<size_t>(out[3]) << 8 | out[4];
+      Bytes rebuilt{22, 3, 3};
+      Bytes body{2};
+      put24(body, cut);
+      append(body, out.data() + 9, cut);
+      append(body, out.data() + 9 + hello_length, record - 4 - hello_length);   // (whatever else the record carried)
+      put16(rebuilt, body.size());
+      append(rebuilt, body);
+      append(rebuilt, out.data() + 5 + record, out.size() - 5 - record);
+      out = rebuilt;
+    });
+    ++tried;
+    refused += !r.connected;
+    if (r.connected) fprintf(stderr, "ServerHello cut to %zu bytes was accepted\n", cut);
+    if (t.cache.count() == 0) CHECK(run12(t, t.inner_config(), tickets).connected);   // (a session for the next try)
+  }
+  CHECK(refused == tried);
+  refused = tried = 0;
+  for (size_t at = 5; at < 9 + hello_length + 40; at += 2) {
+    const Result12 r = run12(t, t.inner_config(), tickets, [&](Bytes& out) {
+      if (at < out.size()) out[at] ^= static_cast<uint8_t>(1u << (at % 8));
+    });
+    ++tried;
+    refused += !r.connected;
+    if (r.connected) fprintf(stderr, "a bit flip at %zu was accepted\n", at);
+    if (t.cache.count() == 0) CHECK(run12(t, t.inner_config(), tickets).connected);
+  }
+  CHECK(refused == tried);
+}
+
+// ---- TLS 1.3 PSK resumption against vpntest::TlsServer
+
+struct Result13 {
+  bool connected = false, resumed = false, server_resumed = false, exporter_matches = false;
+  size_t certificate_size = 0;
+};
+
+static Result13 run13(ResumeBed& t, const vpntest::TestPki& pki, vpntest::Tls13Tickets& tickets, const network::TlsConfig& config,
+                      const std::function<void(vpntest::TlsServer&)>& setup) {
+  Result13 result;
+  SharedPointer<network::vpn::StreamPipe> pipe = SharedPointer<network::vpn::StreamPipe>::make(t.alloc, t.alloc);
+  CHECK(pipe && pipe->initialize());
+  vpntest::TlsServer server;
+  server.tcp = SharedPointer<ITcpSocket>::make_as<PipePeer>(t.alloc, *pipe);
+  server.pki = &pki;
+  server.random = &t.server_random;
+  server.send_ticket = true;
+  server.tickets = &tickets;
+  if (setup) setup(server);
+  network::TlsConfig c = config;
+  c.allow_tls12 = false;
+  network::TlsSocket tls(t.bed.lan.a, t.alloc, c, SharedPointer<ITcpSocket>(pipe));
+  for (int round = 0; round < 200; ++round) {
+    (void)tls.is_connected();
+    server.poll();
+    (void)tls.available();   // (the NewSessionTicket after the handshake)
+  }
+  result.connected = tls.is_connected();
+  result.resumed = tls.resumed();
+  result.server_resumed = server.resumed;
+  result.certificate_size = tls.server_certificate().size();
+  if (result.connected && server.state == vpntest::TlsServer::State::Open) {
+    const std::vector<uint8_t> context = {1, 2, 3};
+    uint8_t ours[32];
+    result.exporter_matches = tls.export_keying_material("EXPORTER_EAP_TLS", ConstByteView(context.data(), 3), true, ByteView(ours, 32)) &&
+                              server.export_keying_material("EXPORTER_EAP_TLS", context, 32) == std::vector<uint8_t>(ours, ours + 32);
+  }
+  return result;
+}
+
+static void test_tls13_psk_resumption() {
+  ResumeBed t;
+  vpntest::TestPki pki;
+  pki.make(kHost, t.server_random);
+  vpntest::Tls13Tickets tickets;
+  // the inner-socket configuration: no SNI, kept under session_name
+  const Result13 first = run13(t, pki, tickets, t.inner_config(), nullptr);
+  CHECK(first.connected && !first.resumed && first.certificate_size == pki.server_der.size() && tickets.issued == 1 && t.cache.count() == 1);
+  for (int again = 0; again < 2; ++again) {
+    const Result13 r = run13(t, pki, tickets, t.inner_config(), nullptr);
+    CHECK(r.connected && r.resumed && r.server_resumed && r.certificate_size == 0 && r.exporter_matches);
+  }
+  CHECK(tickets.resumptions == 2 && t.cache.count() == 1);
+  // refused: a full handshake (with the certificate), and a new ticket
+  const Result13 refused = run13(t, pki, tickets, t.inner_config(), [](vpntest::TlsServer& s) { s.refuse_resumption = true; });
+  CHECK(refused.connected && !refused.resumed && refused.certificate_size == pki.server_der.size() && t.cache.count() == 1);
+  // a damaged PSK makes a wrong binder: the server refuses the handshake, nothing crashes
+  {
+    network::TlsTicket kept;
+    CHECK(t.cache.take(kSessionName, false, t.bed.lan.a.now_ms(), &kept));
+    kept.psk[0] ^= 1;
+    CHECK(t.cache.store(kept));
+    const Result13 r = run13(t, pki, tickets, t.inner_config(), nullptr);
+    CHECK(!r.connected && !r.resumed);
+  }
+  // with the certificate checked (SNI name and a trust store): the first connection checks it, the resumed one is accepted without it
+  {
+    crypto::TrustStore trust(t.alloc);
+    CHECK(trust.add(ConstByteView(pki.ca_der.data(), pki.ca_der.size())));
+    network::TlsConfig checked = t.verified_config();
+    checked.trust = &trust;
+    const Result13 a = run13(t, pki, tickets, checked, nullptr);
+    CHECK(a.connected && !a.resumed && a.certificate_size == pki.server_der.size());
+    const Result13 b = run13(t, pki, tickets, checked, nullptr);
+    CHECK(b.connected && b.resumed && b.certificate_size == 0 && b.exporter_matches);
+    // a ticket from a connection that did not check the certificate is not used by one that does
+    network::TlsConfig unchecked = checked;
+    unchecked.verify_certificates = false;
+    CHECK(run13(t, pki, tickets, unchecked, nullptr).connected);
+    t.cache.forget_tls12(kHost);   // (no effect on TLS 1.3 tickets)
+    const Result13 c = run13(t, pki, tickets, checked, nullptr);
+    CHECK(c.connected && !c.resumed && c.certificate_size == pki.server_der.size());
+  }
+}
+
 int main() {
   test_certificate();
   test_prf();
@@ -711,6 +1101,11 @@ int main() {
   test_dtls12_resume_gcm();
   test_dtls_psk();
   test_dtls_rejections();
+  test_tls12_session_id_resumption();
+  test_tls12_ticket_resumption();
+  test_tls12_resumption_rules();
+  test_tls12_damaged_server_hello();
+  test_tls13_psk_resumption();
   if (g_failures) {
     fprintf(stderr, "OpenConnectTestTlsSelfTest: %d failure(s)\n", g_failures);
     return 1;
