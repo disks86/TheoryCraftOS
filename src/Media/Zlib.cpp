@@ -549,4 +549,105 @@ bool PacketDeflater::compress(ConstByteView in, ByteBuffer* out, uint32_t level,
   return true;
 }
 
+StreamDeflater::StreamDeflater(allocators::IAllocator& allocator, uint32_t window_bits) : allocator_(allocator), data_(allocator) {
+  window_bits = window_bits < 8 ? 8 : window_bits > 15 ? 15 : window_bits;
+  window_ = 1u << window_bits;
+}
+
+StreamDeflater::~StreamDeflater() { release_view(allocator_, chain_); }
+
+void StreamDeflater::reset() {
+  data_.clear();
+  history_ = pending_ = 0;
+}
+
+bool StreamDeflater::compress(ConstByteView in, ByteBuffer* out, uint32_t level) {
+  out->clear();
+  pending_ = 0;
+  if (in.size() > kMaxInput) [[unlikely]] return false;
+  if (chain_.empty()) {
+    chain_ = allocate_view<int32_t>(allocator_, uint64_t{window_} + kMaxInput);
+    if (chain_.empty()) [[unlikely]] return false;
+  }
+  data_.truncate(history_);
+  if (!data_.append(in)) [[unlikely]] return false;
+  const ConstByteView all = data_.view();
+  const uint32_t n = static_cast<uint32_t>(all.size());
+  for (int32_t& h : head_) h = -1;
+  auto hash = [&](uint32_t pos) { return ((uint32_t{all[pos]} << 10) ^ (uint32_t{all[pos + 1]} << 5) ^ all[pos + 2]) * 2654435761u >> (32 - kHashBits); };
+  auto insert = [&](uint32_t pos) {
+    if (pos + 2 < n) {
+      const uint32_t h = hash(pos);
+      chain_[pos] = head_[h];
+      head_[h] = static_cast<int32_t>(pos);
+    }
+  };
+  for (uint32_t pos = 0; pos < history_; ++pos) insert(pos);   // (the context: matches may start there)
+  const uint32_t max_chain = level <= 1 ? 4 : level < 4 ? 16 : level < 7 ? 48 : level == 8 ? 128 : 256;
+  BitWriter w{out};
+  w.bits(0, 1);  // not the final block: the stream goes on
+  w.bits(1, 2);  // fixed Huffman
+  for (uint32_t i = history_; i < n;) {
+    uint32_t best_length = 0, best_distance = 0;
+    if (i + 2 < n) {
+      int32_t candidate = head_[hash(i)];
+      uint32_t tries = max_chain;
+      const uint32_t limit = n - i < 258 ? n - i : 258;
+      // (positions go in in increasing order, so a chain only goes back: candidate < i)
+      while (candidate >= 0 && tries-- > 0 && i - static_cast<uint32_t>(candidate) <= window_) {
+        const uint32_t c = static_cast<uint32_t>(candidate);
+        uint32_t length = 0;
+        while (length < limit && all[c + length] == all[i + length]) ++length;
+        if (length > best_length) {
+          best_length = length;
+          best_distance = i - c;
+          if (length == limit) break;
+        }
+        candidate = chain_[c];
+      }
+    }
+    if (best_length >= 3) {
+      put_match(w, best_length, best_distance);
+      for (uint32_t k = 0; k < best_length; ++k) insert(i + k);
+      i += best_length;
+    } else {
+      put_literal(w, all[i]);
+      insert(i);
+      ++i;
+    }
+  }
+  w.code(0, 7);  // end of block
+  if (!w.ok) [[unlikely]] return false;
+  if (out->size() > in.size() + 5) {
+    // (a message that does not compress: a stored block is smaller)
+    out->clear();
+    w = BitWriter{out};
+    w.bits(0, 1);
+    w.bits(0, 2);
+    w.flush();
+    const uint32_t length = static_cast<uint32_t>(in.size());
+    w.ok = w.ok && out->put16(length) && out->put16(~length & 0xFFFF) && out->append(in);
+  }
+  // The sync flush: an empty stored block (its header bits, padding to a byte, 00 00 FF FF).
+  w.bits(0, 1);
+  w.bits(0, 2);
+  w.flush();
+  w.ok = w.ok && out->put16(0) && out->put16(0xFFFF);
+  if (!w.ok) [[unlikely]] return false;
+  pending_ = static_cast<uint32_t>(in.size());
+  return true;
+}
+
+void StreamDeflater::commit() {
+  history_ += pending_;
+  pending_ = 0;
+  if (history_ <= window_) return;
+  // Keep the last window_ bytes, moved to the front.
+  ByteView all = data_.writable_view();
+  const uint32_t drop = history_ - window_;
+  for (uint32_t i = 0; i < window_; ++i) all[i] = all[drop + i];
+  data_.truncate(window_);
+  history_ = window_;
+}
+
 }  // namespace media

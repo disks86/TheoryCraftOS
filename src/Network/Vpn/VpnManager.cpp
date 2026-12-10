@@ -691,4 +691,12 @@ bool VpnManager::confirm_identity(StringView key, const uint8_t (&fingerprint)[3
   return true;
 }
 
+WebSignInResult VpnManager::web_sign_in(StringView title, StringView login_url, StringView final_url, StringView token_cookie, StringView error_cookie,
+                                        String* value) {
+  if (!prompter_ || !profile_) return WebSignInResult::NoBrowser;
+  const WebSignInResult result = prompter_->web_sign_in(profile_->name.view(), title, login_url, final_url, token_cookie, error_cookie, value);
+  if (result == WebSignInResult::Cancelled) cancelled_ = true;
+  return result;
+}
+
 }  // namespace network::vpn

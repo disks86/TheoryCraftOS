@@ -23,7 +23,8 @@
 // INFORMATIONAL liveness checks and DELETE, EAP-TLS (RFC 5216 over the TLS 1.2 test server of OpenConnectTestTls.hpp, RFC 9190 over the
 // TLS 1.3 one of VpnTlsServer.hpp, fragmented both ways), and MOBIKE (RFC 4555: the client's address is believed only from
 // UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own), redirects (RFC 5685: in
-// IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE (RFC 3173, RFC 2394). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
+// IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE or LZS (RFC 3173, RFC 2394, RFC 2395; LZS
+// here is a separate brute-force coder written from the RFC grammar, so that the client's is checked against another). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
 // HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP.
 #pragma once
 #include "IpsecTestServer.hpp"
@@ -77,7 +78,9 @@ struct Ikev2ServerConfig {
   bool redirect_alternate = true;      // by address: 10.0.0.3 while this end is 10.0.0.2, else 10.0.0.2
   bool redirect_bad_nonce = false;     // IKE_SA_INIT: a nonce that is not the client's
   // IPComp
-  bool ipcomp = false;                 // accept IPCOMP_SUPPORTED with DEFLATE
+  bool ipcomp = false;                 // accept IPCOMP_SUPPORTED
+  std::vector<uint8_t> ipcomp_transforms = {2, 3};   // what this end takes, best first (2 DEFLATE, 3 LZS)
+  bool ipcomp_answer_unoffered = false;              // answer with transform 4 (LZJH), whatever was offered
   bool ipcomp_compress = true;         // compress what goes to the client (else only decompress)
 };
 
@@ -138,11 +141,17 @@ class Ikev2Server {
     if (dead || !current_) return false;
     const uint8_t next = (packet[0] >> 4) == 6 ? 41 : 4;
     if (current_->cpi_out && cfg_.ipcomp_compress && packet.size() >= 90) {
-      ByteBuffer z(bed_.lan.alloc);
-      if (media::deflate(packet, &z, 6, bed_.lan.alloc, true) && z.size() + 4 < packet.size()) {
+      Bytes compressed;
+      if (current_->transform == 3) {
+        compressed = lzs_encode(bytes(packet));
+      } else {
+        ByteBuffer z(bed_.lan.alloc);
+        if (media::deflate(packet, &z, 6, bed_.lan.alloc, true)) compressed.assign(z.view().data(), z.view().data() + z.size());
+      }
+      if (!compressed.empty() && compressed.size() + 4 < packet.size()) {
         Bytes payload{next, 0};
         w16(payload, current_->cpi_out);
-        payload.insert(payload.end(), z.view().data(), z.view().data() + z.size());
+        append(payload, compressed);
         last_esp_out = current_->out.seal(108, payload, random_);
         sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
         ++esp_out;
@@ -176,7 +185,7 @@ class Ikev2Server {
     c.add(41, n);
     if (cfg_.ipcomp && current_->cpi_out) {
       rekey_->cpi = new_cpi();
-      c.add(41, ipcomp_notify(rekey_->cpi));
+      for (uint8_t t : cfg_.ipcomp_transforms) c.add(41, ipcomp_notify(rekey_->cpi, t));
     }
     Bytes spi;
     w32(spi, rekey_->spi);
@@ -213,6 +222,8 @@ class Ikev2Server {
     sockets_.send_esp(last_esp_out, client_, client_natt_port_, encapsulate_);
   }
   uint16_t client_cpi() const { return current_ ? current_->cpi_out : 0; }
+  uint8_t ipcomp_transform() const { return current_ ? current_->transform : 0; }
+  std::vector<uint8_t> client_ipcomp_offers;   // the transforms of the client's last IPComp offer, in its order
   uint16_t server_cpi() const { return current_ ? current_->cpi_in : 0; }
   // Ends the connection from this end: DELETE of the IKE SA.
   void send_delete_ike() {
@@ -225,6 +236,7 @@ class Ikev2Server {
   struct Child {
     ServerEsp in, out;
     uint16_t cpi_in = 0, cpi_out = 0;   // IPComp: this end's CPI and the client's
+    uint8_t transform = 0;
   };
   struct Sa {
     uint64_t spi_i = 0, spi_r = 0;
@@ -282,6 +294,7 @@ class Ikev2Server {
   uint16_t last_port_ = 0;
   Bytes cookie2_;
   uint16_t auth_client_cpi_ = 0;   // the CPI of the client's IPCOMP_SUPPORTED in IKE_AUTH (0: none)
+  uint8_t auth_transform_ = 0;
 
   uint32_t random32() {
     uint8_t b[4];
@@ -304,19 +317,118 @@ class Ikev2Server {
     append(d, nonce);
     return d;
   }
-  // The client's DEFLATE offer among `p` (its CPI; 0: none).
-  static uint16_t ipcomp_offer(const std::vector<std::pair<uint8_t, Bytes>>& p) {
+  // The client's offer among `p` this end takes first (its CPI; 0: none), *transform which.
+  uint16_t ipcomp_offer(const std::vector<std::pair<uint8_t, Bytes>>& p, uint8_t* transform) {
+    client_ipcomp_offers.clear();
     for (const auto& i : p)
-      if (i.first == 41 && i.second.size() == 7 && r16(&i.second[2]) == 16387 && i.second[6] == 2) return static_cast<uint16_t>(r16(&i.second[4]));
+      if (i.first == 41 && i.second.size() == 7 && r16(&i.second[2]) == 16387) client_ipcomp_offers.push_back(i.second[6]);
+    for (uint8_t want : cfg_.ipcomp_transforms)
+      for (const auto& i : p)
+        if (i.first == 41 && i.second.size() == 7 && r16(&i.second[2]) == 16387 && i.second[6] == want) {
+          *transform = want;
+          return static_cast<uint16_t>(r16(&i.second[4]));
+        }
     return 0;
   }
   uint16_t new_cpi() { return static_cast<uint16_t>(300 + random32() % 60000); }
-  static Bytes ipcomp_notify(uint16_t cpi) {
+  Bytes ipcomp_notify(uint16_t cpi, uint8_t transform) const {
     Bytes n{0, 0, 0x40, 0x03};
     w16(n, cpi);
-    n.push_back(2);
+    n.push_back(cfg_.ipcomp_answer_unoffered ? 4 : transform);
     return n;
   }
+
+ public:
+  // ---- LZS (RFC 2395 2.2), written plainly from the grammar: greedy longest match by brute force, the 11-bit offset form whenever the
+  // offset is 128 or more, bits most significant first, an end marker and zero padding.
+  static Bytes lzs_encode(const Bytes& in) {
+    Bytes out;
+    uint32_t acc = 0, n = 0;
+    auto bits = [&](uint32_t v, uint32_t k) {
+      for (uint32_t i = k; i-- > 0;) {
+        acc = (acc << 1) | ((v >> i) & 1);
+        if (++n == 8) {
+          out.push_back(static_cast<uint8_t>(acc));
+          acc = n = 0;
+        }
+      }
+    };
+    for (size_t i = 0; i < in.size();) {
+      size_t best = 0, offset = 0;
+      for (size_t back = 1; back <= 2047 && back <= i; ++back) {
+        size_t l = 0;
+        while (i + l < in.size() && in[i + l - back] == in[i + l]) ++l;
+        if (l > best) best = l, offset = back;
+      }
+      if (best >= 2) {
+        bits(1, 1);
+        if (offset < 128) bits(0x80 | offset, 8);
+        else bits(offset, 12);
+        static const uint32_t code[] = {0, 1, 2, 12, 13, 14}, width[] = {2, 2, 2, 4, 4, 4};
+        if (best < 8) {
+          bits(code[best - 2], width[best - 2]);
+        } else {
+          bits(15, 4);
+          size_t rest = best - 8;
+          while (rest >= 15) bits(15, 4), rest -= 15;
+          bits(static_cast<uint32_t>(rest), 4);
+        }
+        i += best;
+      } else {
+        bits(0, 1);
+        bits(in[i++], 8);
+      }
+    }
+    bits(0x180, 9);
+    while (n) bits(0, 1);
+    return out;
+  }
+  static bool lzs_decode(const Bytes& in, Bytes* out) {
+    size_t at = 0;
+    auto bit = [&](bool* ok) -> uint32_t {
+      if (at >= in.size() * 8) {
+        *ok = false;
+        return 0;
+      }
+      const uint32_t b = (in[at / 8] >> (7 - at % 8)) & 1;
+      ++at;
+      return b;
+    };
+    auto bits = [&](uint32_t k, bool* ok) {
+      uint32_t v = 0;
+      while (k--) v = (v << 1) | bit(ok);
+      return v;
+    };
+    out->clear();
+    for (bool ok = true; ok;) {
+      if (!bit(&ok)) {
+        const uint32_t b = bits(8, &ok);
+        if (ok) out->push_back(static_cast<uint8_t>(b));
+        continue;
+      }
+      uint32_t offset = bit(&ok) ? bits(7, &ok) : bits(11, &ok);
+      if (!ok) break;
+      if (offset == 0) return true;
+      size_t length;
+      const uint32_t a = bits(2, &ok);
+      if (a < 3) length = 2 + a;
+      else {
+        const uint32_t b = bits(2, &ok);
+        if (b < 3) length = 5 + b;
+        else {
+          length = 8;
+          uint32_t nibble;
+          do length += nibble = bits(4, &ok);
+          while (ok && nibble == 15);
+        }
+      }
+      if (!ok || offset > out->size()) return false;
+      for (size_t k = 0; k < length; ++k) out->push_back((*out)[out->size() - offset]);
+    }
+    return false;
+  }
+
+ private:
   bool eap() const { return cfg_.auth == Ikev2ServerConfig::Auth::Eap || cfg_.auth == Ikev2ServerConfig::Auth::EapTls; }
   // RFC 7296 2.23: SHA-1(SPIi | SPIr | address | port).
   static Bytes nat_hash(uint64_t spi_i, uint64_t spi_r, const IpAddress& a, uint16_t port) {
@@ -926,7 +1038,7 @@ class Ikev2Server {
     client_mobike = false;
     for (const auto& i : p)
       if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16396) client_mobike = true;
-    auth_client_cpi_ = ipcomp_offer(p);
+    auth_client_cpi_ = ipcomp_offer(p, &auth_transform_);
     const bool redirect_now = cfg_.redirect == Ikev2ServerConfig::Redirect::Auth && client_redirect_supported && cfg_.redirect_times > 0;
     if (eap()) {
       if (auth) {
@@ -1010,7 +1122,7 @@ class Ikev2Server {
     Bytes spi;
     w32(spi, ours);
     const uint16_t cpi = cfg_.ipcomp && auth_client_cpi_ ? new_cpi() : 0;
-    if (cpi) c.add(41, ipcomp_notify(cpi));
+    if (cpi) c.add(41, ipcomp_notify(cpi, auth_transform_));
     c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, 0));
     c.add(44, ts_client_side());
     c.add(45, ts_server_side());
@@ -1018,6 +1130,7 @@ class Ikev2Server {
     if (cpi) {
       current_->cpi_in = cpi;
       current_->cpi_out = auth_client_cpi_;
+      current_->transform = auth_transform_;
     }
     up = true;
   }
@@ -1280,9 +1393,10 @@ class Ikev2Server {
     Bytes spi;
     w32(spi, ours);
     Chain c;
-    const uint16_t their_cpi = cfg_.ipcomp ? ipcomp_offer(p) : 0;
+    uint8_t transform = 0;
+    const uint16_t their_cpi = cfg_.ipcomp ? ipcomp_offer(p, &transform) : 0;
     const uint16_t cpi = their_cpi ? new_cpi() : 0;
-    if (cpi) c.add(41, ipcomp_notify(cpi));
+    if (cpi) c.add(41, ipcomp_notify(cpi, transform));
     c.add(33, sa_chosen(chosen->number, 3, spi, cfg_.esp_enc, cfg_.esp_key_bits, cfg_.esp_enc == 12 ? 12 : 0, 0, group));
     c.add(40, nr);
     if (ke) {
@@ -1298,6 +1412,7 @@ class Ikev2Server {
     current_ = make_child(shared, *ni, nr, r32(chosen->spi.data()), ours, false);
     current_->cpi_in = cpi;
     current_->cpi_out = their_cpi;
+    current_->transform = transform;
     ++child_rekeys;
   }
   void informational(Sa& sa, const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
@@ -1402,10 +1517,13 @@ class Ikev2Server {
       Child* fresh = make_child(Bytes(), rekey_->ni, *nr, rekey_->spi, r32(offers[0].spi.data()), true);
       if (rekey_->cpi) {
         // (the client answers with its own CPI when it takes the compression)
-        const uint16_t theirs = ipcomp_offer(p);
+        // (the client answers with one transform of those offered, and its own CPI)
+        uint8_t transform = 0;
+        const uint16_t theirs = ipcomp_offer(p, &transform);
         if (theirs) {
           fresh->cpi_in = rekey_->cpi;
           fresh->cpi_out = theirs;
+          fresh->transform = transform;
         }
       }
       Child* old = rekey_->old;
@@ -1489,15 +1607,22 @@ class Ikev2Server {
       if (!c->in.open(packet, &payload, &next)) return;
       ++esp_in;
       if (next == 108) {
-        ByteBuffer out(bed_.lan.alloc);
-        if (!c->cpi_in || payload.size() < 4 || r16(&payload[2]) != c->cpi_in ||
-            !media::inflate(ConstByteView(payload.data() + 4, payload.size() - 4), &out, 65535, true)) {
+        Bytes plain;
+        bool ok = c->cpi_in && payload.size() >= 4 && r16(&payload[2]) == c->cpi_in;
+        if (ok && c->transform == 3) {
+          ok = lzs_decode(Bytes(payload.begin() + 4, payload.end()), &plain);
+        } else if (ok) {
+          ByteBuffer out(bed_.lan.alloc);
+          ok = media::inflate(ConstByteView(payload.data() + 4, payload.size() - 4), &out, 65535, true);
+          if (ok) plain.assign(out.view().data(), out.view().data() + out.size());
+        }
+        if (!ok) {
           ++ipcomp_bad;
           return;
         }
         ++ipcomp_in;
         next = payload[0];
-        payload.assign(out.view().data(), out.view().data() + out.size());
+        payload = plain;
       }
       if (next == 4 || next == 41) bed_.tunnel_b.deliver(view(payload));
       return;

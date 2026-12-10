@@ -21,11 +21,36 @@
 // default: 6.3, 8.4, 11.2), and the bridge that shows the VPN thread's questions on the desktop's thread.
 #include <thread>
 #include "Desktop/Desktop.hpp"
+#include "Desktop/WebBrowser.hpp"
 #include "Network/Vpn/VpnControl.hpp"
 
 namespace {
 
 namespace nv = network::vpn;
+
+// The pages of a single sign-on: the identity provider's login page goes on to the VPN server's final page, whose script sets the token
+// cookie (or, for the user "refused", the error cookie).
+struct SignInLoader final : browser::IPageLoader {
+  int asked = 0;
+  bool fetch(StringView address, browser::PageResult* r) override {
+    ++asked;
+    const std::string key(address.data(), address.size());
+    r->status = 200;
+    r->content_type.assign("text/html");
+    std::string html = "<title>Sign in</title><p>Sign in to Example</p>";
+    if (key == "https://idp.test/login?ok") {
+      r->final_address.assign("https://vpn.test/+CSCOE+/saml_ac_login.html");
+      html = "<title>Done</title><script>document.cookie = 'acSamlv2Token=T0KEN42; path=/'</script><p>signed in</p>";
+    } else if (key == "https://idp.test/login?refused") {
+      r->final_address.assign("https://vpn.test/+CSCOE+/saml_ac_login.html");
+      html = "<title>Done</title><script>document.cookie = 'acSamlv2Error=locked; path=/'</script><p>no</p>";
+    } else {
+      r->final_address.assign(address);
+    }
+    r->body.append(ConstByteView(reinterpret_cast<const uint8_t*>(html.data()), html.size()));
+    return true;
+  }
+};
 
 // A VPN whose connections are kept in a list and whose state the test sets.
 class FakeVpn final : public nv::IVpnControl {
@@ -315,6 +340,61 @@ static void ui_guide_vpn() {
       CHECK(vc.disconnect());
       vpn_thread.join();
       CHECK(!got && !vc.form().showing());
+    }
+    // A single sign-on: a browser window of its own opens at the login page; reaching the final page with the token cookie answers, and
+    // the window closes. The error cookie refuses; closing the window or disconnecting cancels.
+    {
+      SignInLoader loader;
+      d.set_page_loader(&loader);
+      auto sign_in = [&](const char* login, nv::WebSignInResult* result, String* value) {
+        return std::thread([&vc, login, result, value] {
+          *result = vc.web_sign_in("Work", "Sign in", login, "https://vpn.test/+CSCOE+/saml_ac_login.html", "acSamlv2Token", "acSamlv2Error", value);
+        });
+      };
+      String value(a);
+      nv::WebSignInResult result = nv::WebSignInResult::NoBrowser;
+      std::thread t = sign_in("https://idp.test/login?ok", &result, &value);
+      for (int i = 0; i < 500 && !vc.question_waiting(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      for (int i = 0; i < 200 && vc.question_waiting(); ++i) {
+        vc.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      t.join();
+      CHECK(result == nv::WebSignInResult::Done && value.view().equals("T0KEN42"));
+      CHECK(vc.sign_in_browser() && !vc.sign_in_browser()->manager() && loader.asked >= 1);
+      // (the user's own browser kept none of it)
+      String header(a);
+      browser::WebUrl url(a);
+      CHECK(browser::WebUrl::parse(a, "https://vpn.test/", nullptr, &url));
+      d.web_browser().jar().header_for(url, 0, browser::CookieJar::Site::SameSite, false, &header);
+      CHECK(header.empty());
+
+      t = sign_in("https://idp.test/login?refused", &result, &value);
+      for (int i = 0; i < 500 && !vc.question_waiting(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      for (int i = 0; i < 200 && vc.question_waiting(); ++i) {
+        vc.tick();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      }
+      t.join();
+      CHECK(result == nv::WebSignInResult::Refused && value.view().equals("locked"));
+
+      t = sign_in("https://idp.test/start", &result, &value);
+      for (int i = 0; i < 500 && !vc.question_waiting(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      vc.tick();
+      CHECK(vc.sign_in_browser()->manager() && vc.sign_in_browser()->address().equals("https://idp.test/start"));
+      vc.sign_in_browser()->close();
+      vc.tick();
+      t.join();
+      CHECK(result == nv::WebSignInResult::Cancelled);
+
+      t = sign_in("https://idp.test/start", &result, &value);
+      for (int i = 0; i < 500 && !vc.question_waiting(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      vc.tick();
+      CHECK(vc.sign_in_browser()->manager());
+      CHECK(vc.disconnect());
+      t.join();
+      CHECK(result == nv::WebSignInResult::Cancelled && !vc.sign_in_browser()->manager());
+      d.set_page_loader(nullptr);
     }
     // A question the desktop lets go of (no VPN any more) is answered with Cancel, and the padlock goes.
     {

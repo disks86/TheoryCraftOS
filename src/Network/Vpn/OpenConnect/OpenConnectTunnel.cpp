@@ -146,9 +146,9 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
  public:
   OpenConnectTunnel(const TunnelEnvironment& env, const OpenConnectTlsHooks& hooks)
       : env_(env), hooks_(hooks), alloc_(*env.allocator), host_(alloc_), path_(alloc_), url_(alloc_), user_agent_(alloc_),
-        platform_(alloc_), group_select_(alloc_), cookie_(alloc_), webvpn_(alloc_), location_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), identity_(alloc_),
-        key_password_(alloc_), body_(alloc_), request_(alloc_), cookies_(alloc_), ca_(alloc_), deflate_(alloc_), packet_(alloc_),
-        dtls_datagram_(alloc_) {}
+        platform_(alloc_), group_select_(alloc_), cookie_(alloc_), webvpn_(alloc_), location_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
+        identity_(alloc_), body_(alloc_), request_(alloc_), authorization_(alloc_), cookies_(alloc_), ca_(alloc_), deflate_(alloc_),
+        compressor_(alloc_), packet_(alloc_), send_buffer_(alloc_), inflated_(alloc_), dtls_datagram_(alloc_) {}
 
   // (destroyed through UniquePointer::make_as's destroyer for this class: IVpnTunnel's destructor is protected and not virtual)
   ~OpenConnectTunnel() {
@@ -198,6 +198,9 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   bool send_init();
   bool handle_auth_response();
   bool answer_form(AuthMessage& form);
+  bool sign_in_sso(const AuthMessage& form, FormField& field, StringView title);
+  bool post_legacy_reply(const AuthMessage& form);
+  bool cstp_ready(uint64_t payload) const;
   bool choose_group(AuthMessage& form, bool* restarted);
   void remember_cookies();
   bool follow_redirect();
@@ -236,7 +239,8 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   uint32_t requested_mtu_ = 1406;
   String certificate_pem_, private_key_pem_, key_password_;
   tls::ClientIdentity identity_;   // the client certificate and its key, loaded at start() (every TLS link presents it when asked)
-  bool compression_ = true, dtls_enabled_ = true, have_trust_ = false, has_pins_ = false;
+  uint8_t offer_ = kOfferLzs | kOfferLz4;   // the compression offered (CSTP; DTLS the same without deflate)
+  bool dtls_enabled_ = true, have_trust_ = false, has_pins_ = false, sso_enabled_ = true;
   char server_name_[256] = {};
   uint8_t trusted_fingerprint_[32] = {};
   bool trusted_fingerprint_set_ = false;
@@ -253,6 +257,9 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   char reason_[96] = {};
   ByteBuffer body_;
   String request_;
+  String authorization_;           // HTTP Basic credentials, once the server asked for them (base64 of user:password)
+  bool www_basic_ = false;         // the last answer was a 401 that offers Basic authentication
+  bool legacy_ = false, legacy_tried_ = false;   // the legacy sign-in (GET, bare <auth> forms posted as HTML forms)
   List<UniquePointer<Cookie>> cookies_;
   crypto::TrustStore ca_;
   uint32_t auth_rounds_ = 0, redirects_ = 0;
@@ -261,8 +268,11 @@ class OpenConnectTunnel final : public IVpnTunnel, public IDtlsTransport {
   // CSTP
   CstpParameters params_;
   CstpDeflate deflate_;
-  bool compressing_ = false;
-  ByteBuffer packet_;
+  PacketCompressor compressor_;
+  Compression cstp_compression_ = Compression::None, dtls_compression_ = Compression::None;   // what the server agreed to, per channel
+  ByteBuffer packet_;              // a CSTP packet being handled (copied out of the stream)
+  ByteBuffer send_buffer_;         // a packet being compressed on its way out
+  ByteBuffer inflated_;            // a packet that came compressed
   uint64_t last_rx_ms_ = 0, last_tx_ms_ = 0, dpd_sent_ms_ = 0, rekey_at_ms_ = 0, reconnect_deadline_ms_ = 0, reconnect_retry_ms_ = 0;
   uint64_t logout_deadline_ms_ = 0;
   uint8_t master_secret_[48] = {};
@@ -332,9 +342,10 @@ void OpenConnectTunnel::update_description() {
   if (link_ && link_->tls) {
     line << (link_->tls->protocol_version() == 0x0304 ? "TLS 1.3 " : "TLS 1.2 ") << link_->tls->cipher_suite_name();
   }
-  if (compressing_) line << ", deflate";
+  if (cstp_compression_ != Compression::None) line << ", " << compression_name(cstp_compression_);
   if (dtls_up_ && dtls_ && dtls_->suite()) {
     line << "; DTLS " << (dtls_->version() == DtlsClient::kDtls09 ? "0.9 " : "1.2 ") << dtls_->suite()->name;
+    if (dtls_compression_ != Compression::None) line << ", " << compression_name(dtls_compression_);
   }
   const StringView v = line.view();
   (void)v.first(v.size() < sizeof description_ - 1 ? v.size() : sizeof description_ - 1).copy_to(ArrayView<char>(description_, sizeof description_));
@@ -399,8 +410,20 @@ bool OpenConnectTunnel::start() {
   else return fail(TunnelError::Configuration, "os must be win, linux, mac, android or ios");
   ok = ok && platform_.assign(platform);
   if (!ok) [[unlikely]] return fail(TunnelError::Configuration, "the user agent is not valid or memory ran out");
-  compression_ = s.get_bool(openconnect_keys::kCompression, true);
+  const StringView mode = s.get(openconnect_keys::kCompression).trimmed();
+  if (mode.empty() || mode.equals_ignore_case("stateless")) {
+    offer_ = kOfferLzs | kOfferLz4;
+  } else if (mode.equals_ignore_case("all") || mode.equals("1") || mode.equals_ignore_case("true") || mode.equals_ignore_case("yes") ||
+             mode.equals_ignore_case("on")) {
+    offer_ = kOfferLzs | kOfferLz4 | kOfferDeflate;
+  } else if (mode.equals_ignore_case("none") || mode.equals("0") || mode.equals_ignore_case("false") || mode.equals_ignore_case("no") ||
+             mode.equals_ignore_case("off")) {
+    offer_ = 0;
+  } else [[unlikely]] {
+    return fail(TunnelError::Configuration, "compression must be stateless, all or none");
+  }
   dtls_enabled_ = !s.get_bool(openconnect_keys::kDisableDtls, false);
+  sso_enabled_ = s.get_bool(openconnect_keys::kSingleSignOn, true);
 
   // Server identity: pins, the profile's CA, the system's roots
   const StringView pins = s.get(openconnect_keys::kServerCert);
@@ -578,10 +601,12 @@ bool OpenConnectTunnel::queue_request(Link& link, StringView method, StringView 
   else ok = ok && r.append(host_.view());
   if (env_.port != 443) ok = ok && r.append(":") && r.append_uint(env_.port);
   ok = ok && r.append("\r\nUser-Agent: ") && r.append(user_agent_.view()) && r.append("\r\n");
-  const bool connect = method.equals("CONNECT");
+  const bool connect = method.equals("CONNECT"), get = method.equals("GET");
   if (!connect) {
-    ok = ok && r.append("Accept: */*\r\nAccept-Encoding: identity\r\nX-Transcend-Version: 1\r\nX-Aggregate-Auth: 1\r\nX-AnyConnect-Platform: ") &&
-         r.append(platform_.view()) && r.append("\r\nX-Support-HTTP-Auth: true\r\n");
+    ok = ok && r.append("Accept: */*\r\nAccept-Encoding: identity\r\nX-Transcend-Version: 1\r\n");
+    if (!legacy_) ok = ok && r.append("X-Aggregate-Auth: 1\r\n");
+    ok = ok && r.append("X-AnyConnect-Platform: ") && r.append(platform_.view()) && r.append("\r\nX-Support-HTTP-Auth: true\r\n");
+    if (!authorization_.empty()) ok = ok && r.append("Authorization: Basic ") && r.append(authorization_.view()) && r.append("\r\n");
   }
   // Cookies: the session's once there is one, else those the server set while signing in
   if (!cookie_.empty()) {
@@ -596,8 +621,13 @@ bool OpenConnectTunnel::queue_request(Link& link, StringView method, StringView 
     ok = ok && r.append("\r\n");
   }
   if (connect) return ok && link.out.append(r.view().bytes());
-  ok = ok && r.append("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: ") && r.append_uint(body.size()) && r.append("\r\n\r\n") &&
-       r.append(body);
+  if (get) {
+    ok = ok && r.append("\r\n");
+  } else {
+    // (openconnect's types: XML for the aggregate sign-in, an HTML form post for the legacy one)
+    ok = ok && r.append(legacy_ ? StringView("Content-Type: application/x-www-form-urlencoded\r\n") : StringView("Content-Type: application/xml; charset=utf-8\r\n")) &&
+         r.append("Content-Length: ") && r.append_uint(body.size()) && r.append("\r\n\r\n") && r.append(body);
+  }
   ok = ok && link.out.append(r.view().bytes());
   for (uint64_t i = 0; i < r.size(); ++i) r.set(i, 0);   // (it may hold the password)
   r.clear();
@@ -640,6 +670,10 @@ int OpenConnectTunnel::take_response(Link& link, bool connect) {
   const StringView reason = head_.reason;
   (void)reason.first(reason.size() < sizeof reason_ - 1 ? reason.size() : sizeof reason_ - 1).copy_to(ArrayView<char>(reason_, sizeof reason_));
   if (!location_.assign(head_.get("Location"))) [[unlikely]] return -1;
+  www_basic_ = false;
+  for (uint32_t i = 0; i < head_.header_count; ++i)
+    if (head_.headers[i].name.equals_ignore_case("WWW-Authenticate") && head_.headers[i].value.trimmed().first(5).equals_ignore_case("Basic"))
+      www_basic_ = true;
   remember_cookies();
   link.in.consume(response_length_);
   return 1;
@@ -686,10 +720,11 @@ bool OpenConnectTunnel::send_init() {
     if (!open_link(link_, false)) return tunnel_finished(state_) ? false : fail(TunnelError::Unreachable, "could not open a connection to the server");
   }
   String xml(alloc_);
-  const ClientIdentity id{kVersion, platform_.view()};
-  if (!build_init_request(id, url_.view(), group_select_.view(), cert_fail_, &xml) || !queue_request(*link_, "POST", path_.view(), xml.view()))
-    [[unlikely]]
-    return fail(TunnelError::Internal, "out of memory");
+  const ClientIdentity id{kVersion, platform_.view(), sso_enabled_};
+  // (the legacy sign-in starts with a GET of the group's page)
+  const bool queued = legacy_ ? queue_request(*link_, "GET", path_.view(), StringView())
+                              : build_init_request(id, url_.view(), group_select_.view(), cert_fail_, &xml) && queue_request(*link_, "POST", path_.view(), xml.view());
+  if (!queued) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   request_kind_ = Request::Init;
   request_sent_ms_ = now();
   return true;
@@ -771,7 +806,8 @@ bool OpenConnectTunnel::choose_group(AuthMessage& form, bool* restarted) {
   }
   if (!group->value.assign(chosen->value.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   // A group other than the preselected one may ask for other fields: start again with it chosen (as openconnect does), once.
-  if (selected && selected != chosen && !group_restarted_) {
+  // (the legacy form posts the group as one of its fields, so it needs no new start)
+  if (selected && selected != chosen && !group_restarted_ && !legacy_) {
     group_restarted_ = true;
     if (!group_select_.assign(chosen->value.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
     *restarted = true;
@@ -785,13 +821,33 @@ bool OpenConnectTunnel::answer_form(AuthMessage& form) {
   if (!choose_group(form, &restarted)) return false;
   if (restarted) return true;
   const StringView title = !form.message.empty() ? form.message.view() : !form.title.empty() ? form.title.view() : StringView("Sign in");
+  // The chosen group's option: an ASA group may sign in twice (the second-auth fields are for it alone), need no user name and password
+  // (noaaa), or name the second sign-in's user.
+  const FormOption* group = nullptr;
+  for (const UniquePointer<FormField>& f : form.fields)
+    if (f->type == FieldType::Select && f->name.view().equals("group_list"))
+      for (const UniquePointer<FormOption>& o : f->options)
+        if (!group && o->value.view().equals(f->value.view())) group = o.get();
+  const bool second_auth = group && group->second_auth, noaaa = group && group->noaaa;
   for (UniquePointer<FormField>& holder : form.fields) {
     FormField& f = *holder;
     const StringView name = f.name.view();
     const StringView label = f.label.empty() ? name : f.label.view();
+    f.skipped = (f.second_auth && !second_auth) || (noaaa && !f.second_auth && (f.type == FieldType::Text || f.type == FieldType::Password));
+    if (f.skipped) continue;
+    if (name.equals("secondary_username") && group && !group->secondary_username.empty()) {
+      // the group names the second user; the user may change it only where the server allows
+      String answer(alloc_);
+      if (group->secondary_username_editable && !env_.secrets->ask(title, label, false, &answer)) [[unlikely]]
+        return fail(TunnelError::Cancelled, "the sign-in was cancelled");
+      if (!f.value.assign(answer.view().trimmed().empty() ? group->secondary_username.view() : answer.view().trimmed())) [[unlikely]]
+        return fail(TunnelError::Internal, "out of memory");
+      continue;
+    }
     switch (f.type) {
       case FieldType::Sso:
-        return fail(TunnelError::Unsupported, "the server wants a single sign-on (web browser) login, which this client does not do");
+        if (!sign_in_sso(form, f, title)) return false;
+        break;
       case FieldType::Text: {
         const bool username = name.equals("username") || name.equals("user") || (name.contains("user") && !name.contains("secondary"));
         const StringView user = settings().get(keys::kUser).trimmed();
@@ -838,8 +894,9 @@ bool OpenConnectTunnel::answer_form(AuthMessage& form) {
         break;
     }
   }
+  if (legacy_) return post_legacy_reply(form);
   String xml(alloc_);
-  const ClientIdentity id{kVersion, platform_.view()};
+  const ClientIdentity id{kVersion, platform_.view(), sso_enabled_};
   if (!build_auth_reply(id, form, group_select_.view(), &xml)) [[unlikely]]
     return fail(TunnelError::Protocol, "the server's form has a field name that cannot be answered");
   if (!link_ || !link_->socket || link_->socket->failed() || link_->socket->peer_closed()) {
@@ -856,10 +913,106 @@ bool OpenConnectTunnel::answer_form(AuthMessage& form) {
   return true;
 }
 
+bool OpenConnectTunnel::sign_in_sso(const AuthMessage& form, FormField& field, StringView title) {
+  const StringView login = form.sso_login.view().trimmed(), final_url = form.sso_login_final.view().trimmed();
+  const StringView cookie = form.sso_token_cookie.view().trimmed();
+  if (!sso_enabled_) [[unlikely]]
+    return fail(TunnelError::Unsupported, "the server signs in only through a web page (single sign-on), which the profile turns off (sso = 0)");
+  if (login.empty() || final_url.empty() || cookie.empty()) [[unlikely]]
+    return fail(TunnelError::Protocol, "the server asks for a single sign-on but does not say where (no sso-v2-login, -login-final or -token-cookie-name)");
+  if (!login.starts_with("https://") || !final_url.starts_with("https://")) [[unlikely]]
+    return fail(TunnelError::Protocol, "the server's single sign-on page is not an https:// address");
+  Line line;
+  line << "single sign-on in the web browser: " << login;
+  log(line.view());
+  String value(alloc_);
+  switch (env_.secrets->web_sign_in(title, login, final_url, cookie, form.sso_error_cookie.view().trimmed(), &value)) {
+    case WebSignInResult::Done:
+      break;
+    case WebSignInResult::Cancelled:
+      return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+    case WebSignInResult::Refused: {
+      Line why;
+      why << "the single sign-on failed" << (value.empty() ? StringView() : StringView(": ")) << value.view();
+      return fail(TunnelError::Authentication, why.view());
+    }
+    case WebSignInResult::NoBrowser: {
+      // openconnect's way without a browser of its own: the user signs in elsewhere and gives the token
+      log("no web browser can show the single sign-on here: asking for its token");
+      String prompt(alloc_);
+      if (!prompt.append("Open ") || !prompt.append(login) || !prompt.append(" in a web browser and sign in. When it reaches ") || !prompt.append(final_url) ||
+          !prompt.append(", copy the value of its cookie ") || !prompt.append(cookie) || !prompt.append(" here:")) [[unlikely]]
+        return fail(TunnelError::Internal, "out of memory");
+      if (!env_.secrets->ask(title, prompt.view(), true, &value)) [[unlikely]] return fail(TunnelError::Cancelled, "the single sign-on was cancelled");
+      break;
+    }
+  }
+  // (a pasted "name=value" is taken apart)
+  StringView token = value.view().trimmed(), name, rest;
+  if (token.split_once('=', &name, &rest) && name.trimmed().equals(cookie)) token = rest.trimmed();
+  bool printable = !token.empty();
+  for (char c : token) printable &= static_cast<uint8_t>(c) > 0x20 && c != 0x7F;
+  const bool ok = printable && field.value.assign(token);
+  for (uint64_t i = 0; i < value.size(); ++i) value.set(i, 0);
+  if (!printable) [[unlikely]] return fail(TunnelError::Authentication, "the single sign-on gave no token");
+  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  return true;
+}
+
+bool OpenConnectTunnel::post_legacy_reply(const AuthMessage& form) {
+  // Where the form goes: its action (a path, or an https:// address on this server), else where it came from
+  StringView action = form.form_action.view().trimmed();
+  if (action.starts_with("https://")) {
+    StringView rest = action.substr(8), authority = rest, path = "/";
+    const uint64_t slash = rest.find('/');
+    if (slash != StringView::npos) {
+      authority = rest.first(slash);
+      path = rest.substr(slash);
+    }
+    StringView host = authority, port;
+    if (!authority.starts_with('[')) (void)authority.split_once(':', &host, &port);
+    if (!host.equals_ignore_case(host_.view())) [[unlikely]]
+      return fail(TunnelError::Unsupported, "the sign-in form is sent to another server; connect to that one instead");
+    action = path;
+  }
+  if (action.empty()) action = path_.view();
+  if (!action.starts_with('/')) [[unlikely]] return fail(TunnelError::Protocol, "the sign-in form's action is not an address on the server");
+  for (char c : action)
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return fail(TunnelError::Protocol, "the sign-in form's action is not an address on the server");
+  String body(alloc_), target(alloc_);
+  if (!build_form_post(form, group_select_.view(), &body) || !target.assign(action)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  if (!link_ || !link_->socket || link_->socket->failed() || link_->socket->peer_closed()) {
+    if (!open_link(link_, false)) return tunnel_finished(state_) ? false : fail(TunnelError::Unreachable, "could not open a connection to the server");
+  }
+  const bool ok = queue_request(*link_, "POST", target.view(), body.view());
+  for (uint64_t i = 0; i < body.size(); ++i) body.set(i, 0);
+  for (const UniquePointer<FormField>& holder : form.fields)
+    for (uint64_t i = 0; i < holder->value.size(); ++i) holder->value.set(i, 0);
+  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  request_kind_ = Request::Reply;
+  request_sent_ms_ = now();
+  ++auth_rounds_;
+  return true;
+}
+
 bool OpenConnectTunnel::handle_auth_response() {
+  const Request answered = request_kind_;
   request_kind_ = Request::None;
   if (close_after_) close_link(link_);
   if (status_ >= 300 && status_ < 400 && !location_.empty()) return follow_redirect();
+  if (status_ == 401 && www_basic_ && authorization_.empty() && answered == Request::Init) {
+    // HTTP Basic authentication in front of the sign-in (X-Support-HTTP-Auth): the profile's user and password, once
+    const StringView user = settings().get(keys::kUser).trimmed();
+    String password(alloc_), pair(alloc_);
+    if (user.empty() || user.contains(':')) [[unlikely]] return fail(TunnelError::Configuration, "the server wants HTTP authentication: the profile needs a user name");
+    if (!env_.secrets->secret(secrets::kPassword, &password)) [[unlikely]] return fail(TunnelError::Cancelled, "no password was given");
+    const bool ok = pair.append(user) && pair.push_back(':') && pair.append(password.view()) && append_base64(&authorization_, pair.view().bytes());
+    for (uint64_t i = 0; i < password.size(); ++i) password.set(i, 0);
+    for (uint64_t i = 0; i < pair.size(); ++i) pair.set(i, 0);
+    if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+    log("the server wants HTTP Basic authentication: sending the user and password");
+    return send_init();
+  }
   if (status_ == 401 || status_ == 403) [[unlikely]] {
     Line line;
     line << "the server refused the sign-in (" << static_cast<uint64_t>(status_) << " " << StringView(reason_) << ")";
@@ -873,9 +1026,24 @@ bool OpenConnectTunnel::handle_auth_response() {
   const StringView document(body_.view());
   AuthMessage message(alloc_);
   if (!parse_auth_message(document, &message)) [[unlikely]] {
+    if (!legacy_tried_ && answered == Request::Init) {
+      // As openconnect: a server that does not answer the XML sign-in gets the legacy one (a GET of the page, its forms posted)
+      legacy_tried_ = legacy_ = true;
+      log("the server does not answer the XML sign-in; trying the legacy sign-in");
+      return send_init();
+    }
     if (document.contains("<html") || document.contains("<HTML"))
-      return fail(TunnelError::Unsupported, "the server offers only the old HTML login page, not the XML sign-in AnyConnect clients use");
+      return fail(TunnelError::Unsupported, "the server offers only an HTML login page for web browsers, not the sign-in forms AnyConnect clients use");
     return fail(TunnelError::Protocol, "the server's sign-in answer is not AnyConnect XML");
+  }
+  if (message.legacy && !legacy_) {
+    legacy_ = true;
+    log("the server signs in with the legacy forms");
+  }
+  if (!message.profile_uri.empty()) {
+    Line line;
+    line << "the server offers an AnyConnect profile (" << message.profile_uri.view() << "); not downloaded: the connection's settings are used";
+    log(line.view());
   }
   if (!message.banner.empty()) {
     Line line;
@@ -919,8 +1087,11 @@ bool OpenConnectTunnel::handle_auth_response() {
     return fail(TunnelError::Authentication, "the server refused the client certificate");
   }
   if (message.multiple_cert) [[unlikely]]
-    return fail(TunnelError::Unsupported, "the server wants the ASA multiple-certificate sign-in, which this client does not do");
-  if (!message.has_auth || message.fields.count() == 0) [[unlikely]] return fail(TunnelError::Protocol, "the server's sign-in form has nothing to fill in");
+    return fail(TunnelError::Unsupported, "the server wants the ASA multiple-certificate sign-in (a machine and a user certificate), which this client does not do");
+  if (message.host_scan) [[unlikely]]
+    return fail(TunnelError::Unsupported, "the server wants Cisco Secure Desktop's host scan run before the sign-in, which this client cannot run");
+  if (!message.has_auth || (message.fields.count() == 0 && !message.authentication_complete)) [[unlikely]]
+    return fail(TunnelError::Protocol, "the server's sign-in form has nothing to fill in");
   if (auth_rounds_ >= kMaxAuthRounds) [[unlikely]] return fail(TunnelError::Authentication, "the server keeps asking: giving up");
   if (!message.message.empty()) {
     Line line;
@@ -941,12 +1112,28 @@ bool OpenConnectTunnel::send_connect(Link& link) {
   if (mtu < 576) mtu = env_.server_address.v6 ? 1386 : 1406;
   bool ok = r.append("X-CSTP-Version: 1\r\nX-CSTP-Hostname: theorycraft\r\nX-CSTP-Base-MTU: 1500\r\nX-CSTP-MTU: ") && r.append_uint(mtu) &&
             r.append("\r\nX-CSTP-Address-Type: IPv6,IPv4\r\nX-CSTP-Full-IPv6-Capability: true\r\n");
-  if (compression_) ok = ok && r.append("X-CSTP-Accept-Encoding: deflate\r\n");
+  if (offer_) ok = ok && r.append("X-CSTP-Accept-Encoding: ") && append_accept_encoding(&r, offer_) && r.append("\r\n");
+  // (a reconnect asks for the addresses it had)
+  if (ever_up_ && params_.has_ipv4) {
+    char text[24];
+    IpPrefix host;
+    host.address = IpAddress(addresses_.ipv4);
+    host.length = 32;
+    const uint32_t n = format_prefix(host, ArrayView<char>(text, sizeof text));
+    ok = ok && n > 3 && r.append("X-CSTP-Address: ") && r.append(StringView(text, n - 3)) && r.append("\r\n");   // (without "/32")
+  }
+  if (ever_up_ && params_.has_ipv6) {
+    char text[48];
+    const uint32_t n = format_ipv6(addresses_.ipv6, ArrayView<char>(text, sizeof text));
+    ok = ok && r.append("X-CSTP-Address: ") && r.append(StringView(text, n)) && r.append("\r\n");
+  }
   if (dtls_enabled_) {
     ok = ok && r.append("X-DTLS-Master-Secret: ") && append_hex(&r, ConstByteView(master_secret_)) && r.append("\r\nX-DTLS-CipherSuite: ");
     if (hooks_.export_keying_material) ok = ok && r.append("PSK-NEGOTIATE:");
     ok = ok && r.append("AES256-SHA:AES128-SHA\r\nX-DTLS12-CipherSuite: ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:"
                         "AES256-GCM-SHA384:AES128-GCM-SHA256:AES256-SHA256:AES128-SHA256:AES256-SHA:AES128-SHA\r\n");
+    const uint8_t dtls_offer = offer_ & ~kOfferDeflate;
+    if (dtls_offer) ok = ok && r.append("X-DTLS-Accept-Encoding: ") && append_accept_encoding(&r, dtls_offer) && r.append("\r\n");
   }
   ok = ok && r.append("\r\n") && link.out.append(r.view().bytes());
   for (uint64_t i = 0; i < r.size(); ++i) r.set(i, 0);
@@ -973,15 +1160,28 @@ bool OpenConnectTunnel::handle_connect_response(UniquePointer<Link>& holder, boo
   for (uint32_t i = 0; i < head_.header_count; ++i) apply_connect_header(head_.headers[i].name, head_.headers[i].value, &p, &log_thunk, this);
   finish_connect_parameters(&p);
   link.in.consume(response_length_);
-  if (p.unknown_encoding) [[unlikely]] return fail(TunnelError::Protocol, "the server compresses with an encoding that was not offered");
+  auto offered = [](Compression c, uint8_t offer) {
+    const uint8_t bit = c == Compression::Deflate ? kOfferDeflate : c == Compression::Lzs ? kOfferLzs : c == Compression::Lz4 ? kOfferLz4 : 0;
+    return c == Compression::None || (offer & bit) != 0;
+  };
+  if (p.unknown_encoding || !offered(p.compression, offer_)) [[unlikely]]
+    return fail(TunnelError::Protocol, "the server compresses with an encoding that was not offered");
   if (!p.has_ipv4 && !p.has_ipv6) [[unlikely]] return fail(TunnelError::Protocol, "the server gave this end no address");
-  if (p.deflate && !compression_) [[unlikely]] return fail(TunnelError::Protocol, "the server compresses though it was not offered");
+  if (p.has_session_remaining && p.session_timeout_remaining == 0) [[unlikely]]
+    return fail(TunnelError::Authentication, "the server's session has no time left; sign in again");
+  if (p.dtls && !offered(p.dtls_compression, offer_ & ~kOfferDeflate)) [[unlikely]] {
+    log("DTLS: the server compresses with an encoding that was not offered; using CSTP");
+    p.dtls = false;
+  } else if (p.unknown_dtls_encoding) [[unlikely]] {
+    log("DTLS: the server compresses with an encoding not known here; using CSTP");
+  }
   params_ = p;
   if (rekey) {
     close_link(link_);
     link_ = util::move(holder);
   }
-  compressing_ = params_.deflate;
+  cstp_compression_ = params_.compression;
+  dtls_compression_ = params_.dtls ? params_.dtls_compression : Compression::None;
   deflate_.reset();
   came_up(!ever_up_);
   return true;
@@ -1020,8 +1220,18 @@ void OpenConnectTunnel::came_up(bool first) {
   if (params_.dpd) line << ", DPD " << uint64_t{params_.dpd} << " s";
   if (params_.keepalive) line << ", keepalive " << uint64_t{params_.keepalive} << " s";
   if (rekey_at_ms_) line << ", rekey every " << uint64_t{params_.rekey_time} << " s";
-  if (compressing_) line << ", deflate";
+  if (cstp_compression_ != Compression::None) line << ", " << compression_name(cstp_compression_);
+  if (dtls_compression_ != Compression::None) line << ", DTLS " << compression_name(dtls_compression_);
   log(line.view());
+  if (params_.local_lan) log("the server allows local network access");
+  if (params_.client_bypass && params_.has_ipv4 != params_.has_ipv6)
+    log(params_.has_ipv4 ? "IPv6 goes around the tunnel (the server's client bypass)" : "IPv4 goes around the tunnel (the server's client bypass)");
+  if (params_.has_session_remaining) {
+    Line s;
+    s << "the session has " << uint64_t{params_.session_timeout_remaining} << " s left";
+    log(s.view());
+  }
+  if (params_.post_auth_xml) log("the server sent post-sign-in XML (its profile manifest); not followed");
   if (params_.session_timeout) {
     Line s;
     s << "the server ends the session after " << uint64_t{params_.session_timeout} << " s";
@@ -1035,9 +1245,12 @@ void OpenConnectTunnel::came_up(bool first) {
 
 // ---------------------------------------------------------------- CSTP
 
+bool OpenConnectTunnel::cstp_ready(uint64_t payload) const {
+  return link_ && link_->ready && phase_ != Phase::Reconnect && phase_ != Phase::Done && payload <= 0xFFFF && link_->out.size() <= kMaxQueued;
+}
+
 bool OpenConnectTunnel::cstp_send(uint8_t type, ConstByteView payload) {
-  if (!link_ || !link_->ready || phase_ == Phase::Reconnect || phase_ == Phase::Done) return false;
-  if (payload.size() > 0xFFFF || link_->out.size() > kMaxQueued) return false;
+  if (!cstp_ready(payload.size())) return false;
   uint8_t header[kCstpHeader];
   write_cstp_header(type, static_cast<uint16_t>(payload.size()), header);
   if (!link_->out.append(ConstByteView(header)) || !link_->out.append(payload)) [[unlikely]] return false;
@@ -1064,16 +1277,20 @@ void OpenConnectTunnel::handle_cstp(uint8_t type, ConstByteView payload) {
     case kCstpData:
       deliver_inner(payload);
       return;
-    case kCstpCompressed: {
-      ByteBuffer out(alloc_);
-      if (!compressing_ || !deflate_.decompress(payload, &out, kMaxInnerPacket)) [[unlikely]] {
+    case kCstpCompressed:
+      if (cstp_compression_ == Compression::Deflate) {
+        if (!deflate_.decompress(payload, &inflated_, kMaxInnerPacket)) [[unlikely]] {
+          ++stats_.packets_dropped;
+          start_reconnect("a compressed packet did not decompress (the stream is lost)");
+          return;
+        }
+      } else if (cstp_compression_ == Compression::None || !PacketCompressor::decompress(cstp_compression_, payload, &inflated_, kMaxInnerPacket)) [[unlikely]] {
+        // (LZS and LZ4 packets stand alone: a bad one is dropped and the next one is fine)
         ++stats_.packets_dropped;
-        start_reconnect("a compressed packet did not decompress (the stream is lost)");
         return;
       }
-      deliver_inner(out.view());
+      deliver_inner(inflated_.view());
       return;
-    }
     case kCstpDpdRequest:
       (void)cstp_send(kCstpDpdResponse, payload);
       return;
@@ -1141,7 +1358,7 @@ void OpenConnectTunnel::start_reconnect(const char* why) {
   log(line.view());
   close_link(link_);
   close_link(next_);
-  compressing_ = false;
+  cstp_compression_ = Compression::None;
   deflate_.reset();
   const uint64_t t = now();
   uint64_t window = params_.disconnected_timeout ? uint64_t{params_.disconnected_timeout} : 60;
@@ -1335,8 +1552,15 @@ void OpenConnectTunnel::deliver(ConstByteView data) {
     case kCstpTerminate:
       dtls_server_bye_ = true;   // (handled after the DTLS client returns: it is still on the stack)
       return;
+    case kCstpCompressed:
+      if (dtls_compression_ == Compression::None || !PacketCompressor::decompress(dtls_compression_, payload, &inflated_, kMaxInnerPacket)) [[unlikely]] {
+        ++stats_.packets_dropped;
+        return;
+      }
+      deliver_inner(inflated_.view());
+      return;
     default:
-      ++stats_.packets_dropped;   // (compressed DTLS packets: no compression was offered for DTLS)
+      ++stats_.packets_dropped;
       return;
   }
 }
@@ -1419,11 +1643,21 @@ bool OpenConnectTunnel::send_packet(ConstByteView packet) {
     return false;
   }
   bool sent = false;
-  if (dtls_up_) sent = dtls_send(kCstpData, packet);
-  if (!sent && phase_ == Phase::Up) {
-    if (compressing_ && deflate_.compress(packet, &packet_) && packet_.size() < packet.size()) {
-      deflate_.commit(packet, &packet_);
-      sent = cstp_send(kCstpCompressed, packet_.view());
+  if (dtls_up_) {
+    if (dtls_compression_ != Compression::None && compressor_.compress(dtls_compression_, packet, &send_buffer_))
+      sent = dtls_send(kCstpCompressed, send_buffer_.view());
+    else
+      sent = dtls_send(kCstpData, packet);
+  }
+  if (!sent && phase_ == Phase::Up && cstp_ready(packet.size())) {
+    if (cstp_compression_ == Compression::Deflate && deflate_.compress(packet, &send_buffer_) && send_buffer_.size() < packet.size()) {
+      // (committed only now that it goes: the server's inflater must see every packet the stream counts)
+      deflate_.commit(packet, &send_buffer_);
+      sent = cstp_send(kCstpCompressed, send_buffer_.view());
+      if (!sent) [[unlikely]] start_reconnect("out of memory (the compressed stream is lost)");
+    } else if (cstp_compression_ != Compression::None && cstp_compression_ != Compression::Deflate &&
+               compressor_.compress(cstp_compression_, packet, &send_buffer_)) {
+      sent = cstp_send(kCstpCompressed, send_buffer_.view());
     } else {
       sent = cstp_send(kCstpData, packet);
     }
@@ -1542,6 +1776,7 @@ void OpenConnectTunnel::stop() {
   logout_deadline_ms_ = now() + kLogoutTimeoutMs;
   // The logout ends the session on the server for good (the cookie cannot be used again)
   String xml(alloc_);
+  legacy_ = false;   // (the logout is the XML one, as openconnect sends it, whichever sign-in was used)
   if (open_link(next_, false) && build_logout(cookie_.view(), &xml) && queue_request(*next_, "POST", path_.view(), xml.view())) {
     next_kind_ = Request::Logout;
   } else {

@@ -110,6 +110,14 @@ enum class TunnelError : uint8_t {
 };
 const char* tunnel_error_name(TunnelError error);
 
+// How a sign-in in a web browser ended (single sign-on: ISecretSource::web_sign_in, IVpnPrompter::web_sign_in).
+enum class WebSignInResult : uint8_t {
+  Done,        // the browser reached the final address and the token cookie was there
+  Cancelled,   // the user closed the browser or cancelled
+  Refused,     // the sign-in ended with the error cookie set (the value says why)
+  NoBrowser,   // nothing here can show the page: the tunnel asks for the token in words instead
+};
+
 struct TunnelStatistics {
   uint64_t packets_sent = 0, packets_received = 0;
   uint64_t bytes_sent = 0, bytes_received = 0;   // inner IP bytes

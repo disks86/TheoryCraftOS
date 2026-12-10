@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include "Media/Lz4.hpp"
@@ -294,6 +295,28 @@ static void test_lzma(const std::vector<Input>& inputs) {
   CHECK(!decode_to(Kind::Lzma, bad_props, &result));
 }
 
+// LZ4's end-of-block rules, which LZ4_decompress_fast and other decoders rely on: no match starts within the last 12 bytes of the
+// output, and the last 5 bytes are literals (a block of 12 bytes or less is all literals).
+static bool lz4_block_follows_end_rules(const Bytes& block, size_t original) {
+  size_t at = 0, produced = 0;
+  for (;;) {
+    if (at >= block.size()) return false;
+    const uint8_t token = block[at++];
+    size_t literals = token >> 4;
+    if (literals == 15) for (uint8_t b = 255; b == 255 && at < block.size();) literals += b = block[at++];
+    at += literals;
+    produced += literals;
+    if (at == block.size()) return produced == original && (original == 0 || literals >= (original < 5 ? original : 5));
+    if (at + 2 > block.size()) return false;
+    at += 2;
+    size_t match = (token & 15) + 4;
+    if ((token & 15) == 15) for (uint8_t b = 255; b == 255 && at < block.size();) match += b = block[at++];
+    if (produced + 12 > original) return false;   // a match starting in the last 12 bytes
+    produced += match;
+    if (produced + 5 > original) return false;    // a match covering the last 5 bytes
+  }
+}
+
 static void test_lz4(const std::vector<Input>& inputs, bool helper) {
   printf("lz4\n");
   struct Variant {
@@ -330,6 +353,34 @@ static void test_lz4(const std::vector<Input>& inputs, bool helper) {
         exercise((std::string("lz4 block ") + mode + " " + input.name).c_str(), Kind::Lz4Block, compressed, input.data, false, false);
       }
     }
+  }
+  // Lz4Compressor: each input in messages of up to 64 KiB, back through this decoder and (with the helper) LZ4_decompress_safe.
+  {
+    TestAllocator alloc;
+    media::Lz4Compressor c;
+    for (const Input& input : inputs) {
+      for (size_t at = 0; at < input.data.size() || (at == 0 && input.data.empty()); at += media::Lz4Compressor::kMaxInput) {
+        const size_t take = std::min<size_t>(input.data.size() - at, media::Lz4Compressor::kMaxInput);
+        const Bytes part(input.data.begin() + at, input.data.begin() + at + take);
+        ByteBuffer out(alloc);
+        CHECK(c.compress(ConstByteView(part.data(), part.size()), &out));
+        const Bytes block(out.view().data(), out.view().data() + out.size());
+        CHECK(block.size() <= part.size() + part.size() / 255 + 16);
+        CHECK(lz4_block_follows_end_rules(block, part.size()));
+        Bytes back;
+        CHECK(decode_to(Kind::Lz4Block, block, &back) && back == part);
+        if (helper && !part.empty()) {
+          Bytes reference;
+          CHECK(compress_with(kDir + "/helper unlz4 " + std::to_string(part.size()), block, &reference) && reference == part);
+        }
+        if (input.data.empty()) break;
+      }
+    }
+    Bytes run(60000, 'z');
+    ByteBuffer out(alloc);
+    CHECK(c.compress(ConstByteView(run.data(), run.size()), &out) && out.size() < 300);
+    Bytes too_big(media::Lz4Compressor::kMaxInput + 1);
+    CHECK(!c.compress(ConstByteView(too_big.data(), too_big.size()), &out));
   }
   // Concatenated frames and a skippable frame between them.
   Bytes ca, cb;
@@ -423,7 +474,7 @@ int main(int argc, char** argv) {
   size_t cap = 1 << 20, n = 0, got;
   unsigned char* in = malloc(cap);
   while ((got = fread(in + n, 1, cap - n, stdin)) > 0) { n += got; if (n == cap) in = realloc(in, cap *= 2); }
-  size_t out_cap = n + n / 16 + 64 + 3 + LZ4_compressBound((int)n);
+  size_t out_cap = n + n / 16 + 64 + 3 + LZ4_compressBound((int)n) + (argc == 3 ? (size_t)atoi(argv[2]) : 0);
   unsigned char* out = malloc(out_cap);
   lzo_uint out_len = 0;
   if (!strcmp(argv[1], "lzo1")) {
@@ -439,6 +490,10 @@ int main(int argc, char** argv) {
   } else if (!strcmp(argv[1], "lz4hc")) {
     int r = LZ4_compress_HC((const char*)in, (char*)out, (int)n, (int)out_cap, 12);
     if (r <= 0 && n) return 1;
+    out_len = r;
+  } else if (!strcmp(argv[1], "unlz4") && argc == 3) {
+    int r = LZ4_decompress_safe((const char*)in, (char*)out, (int)n, (int)atoi(argv[2]));
+    if (r < 0) return 1;
     out_len = r;
   } else return 2;
   fwrite(out, 1, out_len, stdout);

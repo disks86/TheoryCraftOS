@@ -35,6 +35,7 @@
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
+#include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 
 namespace {
@@ -1444,6 +1445,152 @@ static void test_ikev2_ipcomp_damaged() {
   CHECK(v.bed->echo(5000));
 }
 
+
+static void test_lzs() {
+  VpnBed bed;
+  allocators::IAllocator& alloc = bed.lan.alloc;
+  auto decode = [&](const Bytes& in, Bytes* out) {
+    ByteBuffer b(alloc);
+    if (!media::lzs_decompress(view(in), &b, 65535)) return false;
+    out->assign(b.view().data(), b.view().data() + b.size());
+    return true;
+  };
+  auto encode = [&](const Bytes& in) {
+    media::LzsCompressor c;
+    ByteBuffer b(alloc);
+    CHECK(c.compress(view(in), &b));
+    return Bytes(b.view().data(), b.view().data() + b.size());
+  };
+  // Vectors worked out by hand from the grammar of RFC 2395 2.2.
+  //   10 x 'A': literal 'A' (0 01000001), match offset 1 length 9 (1 1 0000001 1111 0001), end marker (110000000), padding.
+  const Bytes ten(10, 'A');
+  const Bytes ten_lzs{0x20, 0xE0, 0x7C, 0x70, 0x00};
+  CHECK(encode(ten) == ten_lzs);
+  Bytes out;
+  CHECK(decode(ten_lzs, &out) && out == ten);
+  //   30 x 'A': the match is 29 long: 1111 1111 0110 (8 + 15 + 6).
+  const Bytes thirty(30, 'A');
+  const Bytes thirty_lzs{0x20, 0xE0, 0x7F, 0xDB, 0x00};   // 0 01000001 1 10000001 1111 1111 0110 110000000, then 0 (padding)
+  CHECK(encode(thirty) == thirty_lzs && Ikev2Server::lzs_encode(thirty) == thirty_lzs);
+  CHECK(decode(thirty_lzs, &out) && out == thirty);
+  //   An 11-bit offset: "ab", 200 other bytes, "ab" again: 1 0 00011001010 (202) 00 (length 2).
+  Bytes far{'a', 'b'};
+  for (int i = 0; i < 200; ++i) far.push_back(static_cast<uint8_t>(i < 100 ? 'x' + i % 3 : 'q' + i % 5));   // (no 'a' or 'b')
+  far.push_back('a');
+  far.push_back('b');
+  CHECK(decode(encode(far), &out) && out == far);
+  CHECK(Ikev2Server::lzs_decode(encode(far), &out) && out == far);
+  // Both ways against the separate coder of the test server, on text, noise, long runs and the empty message.
+  Bytes text;
+  for (int i = 0; i < 1400; ++i) text.push_back(static_cast<uint8_t>("an IPComp test packet, LZS "[i % 27]));
+  Bytes noise(1400);
+  TestRandom r(4);
+  r.fill(ByteView(noise.data(), noise.size()));
+  Bytes runs;
+  for (int i = 0; i < 3000; ++i) runs.push_back(static_cast<uint8_t>(i / 300));
+  Bytes mixed = text;
+  append(mixed, noise);
+  append(mixed, text);
+  for (const Bytes* in : std::initializer_list<const Bytes*>{&text, &noise, &runs, &mixed, &ten}) {
+    const Bytes ours = encode(*in);
+    CHECK(Ikev2Server::lzs_decode(ours, &out) && out == *in);
+    CHECK(decode(Ikev2Server::lzs_encode(*in), &out) && out == *in);
+    CHECK(decode(ours, &out) && out == *in);
+  }
+  CHECK(encode(Bytes()) == (Bytes{0xC0, 0x00}));
+  CHECK(decode(Bytes{0xC0, 0x00}, &out) && out.empty());
+  CHECK(encode(text).size() < text.size() / 4);
+  // Malformed input: cut short (no end marker), an 11-bit offset of 0, a match before the start, output past the limit.
+  const Bytes good = encode(text);
+  for (size_t n = 0; n + 1 < good.size(); ++n) CHECK(!decode(Bytes(good.begin(), good.begin() + n), &out));
+  CHECK(!decode(Bytes{0x80, 0x00, 0x00}, &out));   // 1 0 00000000000: offset 0 in the 11-bit form
+  CHECK(!decode(Bytes{0xC1, 0x60, 0x00}, &out));   // a match of offset 1 with nothing before it
+  {
+    ByteBuffer b(alloc);
+    CHECK(!media::lzs_decompress(view(encode(thirty)), &b, 20) && b.size() == 0);
+  }
+  for (size_t bit = 0; bit < good.size() * 8; ++bit) {
+    Bytes bad = good;
+    bad[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    ByteBuffer b(alloc);
+    (void)media::lzs_decompress(view(bad), &b, 65535);
+    CHECK(b.size() <= 65535);
+  }
+  {
+    media::LzsCompressor c;
+    ByteBuffer b(alloc);
+    Bytes too_big(media::LzsCompressor::kMaxInput + 1);
+    CHECK(!c.compress(view(too_big), &b));
+  }
+}
+
+static void test_ikev2_ipcomp_lzs() {
+  {
+    // A server that takes only LZS (as Cisco devices offer it): agreed, both ways, against the server's own coder.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {3};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{2, 3}));
+    CHECK(v.server->ipcomp_transform() == 3 && v.logged("IPComp LZS"));
+    CHECK(v.bed->echo(30000));
+    CHECK(v.bed->udp_round_trip(1200));
+    CHECK(v.server->ipcomp_in > 0 && v.server->ipcomp_out > 0 && v.server->ipcomp_bad == 0);
+    // Damaged LZS from the server is dropped.
+    const uint64_t lost = v.tunnel->statistics().packets_dropped;
+    Bytes p{4, 0};
+    w16(p, v.server->client_cpi());
+    append(p, Bytes{0x20, 0xE0});   // (no end marker)
+    v.server->send_raw_esp(108, p);
+    CHECK(v.bed->run_until([&] { return v.tunnel->statistics().packets_dropped > lost; }, 2000));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+  }
+  {
+    // The profile's order: the server picks from what is offered in IKE_AUTH (DEFLATE, its first); when the server rekeys and offers
+    // both, the client takes its own first, LZS.
+    V2 v(ipcomp_config());
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "lzs, deflate");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{3, 2}));
+    CHECK(v.server->ipcomp_transform() == 2);
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1 && v.server->child_rekeys >= 1; }, 10000));
+    CHECK(v.server->ipcomp_transform() == 3);
+    const int in = v.server->ipcomp_in, out = v.server->ipcomp_out;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out && v.server->ipcomp_bad == 0);
+  }
+  {
+    // Only DEFLATE offered: a server that takes only LZS does not compress.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {3};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "deflate");
+    CHECK_UP(v);
+    CHECK(v.server->client_cpi() == 0);
+  }
+  {
+    // A server that answers with a transform that was not offered (LZJH): Protocol.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_answer_unoffered = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK(!v.connect(10000));
+    CHECK(v.tunnel->error() == TunnelError::Protocol);
+  }
+  {
+    // A method this client does not have: refused before anything is sent.
+    V2 v(ipcomp_config());
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "deflate,lzjh");
+    CHECK(!v.connect(1000));
+    CHECK(v.tunnel->error() == TunnelError::Configuration && v.server->sa_inits == 0);
+  }
+}
+
 static void test_ikev2_ipcomp_not_agreed() {
   {
     // The profile does not ask for compression: the server's support is not used.
@@ -1706,6 +1853,8 @@ int main(int argc, char** argv) {
       {"test_ikev2_ipcomp", test_ikev2_ipcomp},
       {"test_ikev2_ipcomp_damaged", test_ikev2_ipcomp_damaged},
       {"test_ikev2_ipcomp_not_agreed", test_ikev2_ipcomp_not_agreed},
+      {"test_lzs", test_lzs},
+      {"test_ikev2_ipcomp_lzs", test_ikev2_ipcomp_lzs},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},

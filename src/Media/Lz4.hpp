@@ -34,4 +34,19 @@ namespace media {
 // `out` unchanged - on corrupt or truncated data, a failed checksum, or output past `max_output` bytes.
 [[nodiscard]] bool lz4_frame_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output);
 
+// Compresses independent messages into raw LZ4 blocks (what LZ4_compress_default() makes and lz4_block_decompress() and every LZ4
+// decoder take: the last 5 bytes are literals and no match starts in the last 12), with no allocation per call: the hash table is this
+// object's own. Messages of at most kMaxInput bytes; one at a time.
+class Lz4Compressor {
+ public:
+  static constexpr uint32_t kMaxInput = 65535;
+  // `in` as one block into `out` (cleared first). False if `in` is too large or memory ran out. An incompressible message comes out a
+  // little larger than it went in (at most in.size() / 255 + 16 bytes more).
+  [[nodiscard]] bool compress(ConstByteView in, ByteBuffer* out);
+
+ private:
+  static constexpr uint32_t kHashBits = 12;
+  uint32_t table_[1u << kHashBits];   // position + 1 of the last 4 bytes with each hash (0: none)
+};
+
 }  // namespace media

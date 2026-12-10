@@ -82,6 +82,17 @@ struct TestSecrets final : ISecretSource {
     identities.push_back(std::string(key.data(), key.size()));
     return trust_identities;
   }
+  // Single sign-on: what the "browser" does (NoBrowser by default), the value it gives, and what it was asked to open.
+  WebSignInResult web_result = WebSignInResult::NoBrowser;
+  std::string web_value;
+  std::vector<std::string> web_asked;   // "login|final|token cookie|error cookie"
+  WebSignInResult web_sign_in(StringView, StringView login, StringView final_url, StringView token, StringView error, String* value) override {
+    web_asked.push_back(std::string(login.data(), login.size()) + "|" + std::string(final_url.data(), final_url.size()) + "|" +
+                        std::string(token.data(), token.size()) + "|" + std::string(error.data(), error.size()));
+    if (web_result == WebSignInResult::Done || web_result == WebSignInResult::Refused)
+      (void)value->assign(StringView(web_value.c_str(), web_value.size()));
+    return web_result;
+  }
 };
 
 // Collects a tunnel's log lines (printed when VPN_TEST_VERBOSE is set) and, when `forward` is set, passes packets on to it.
