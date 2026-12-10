@@ -201,57 +201,62 @@ bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<gra
   return true;
 }
 
-bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t surface_w, uint32_t surface_h, Pass pass, bool* covers) {
-  *covers = false;
+bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out) {
+  *out = Lent();
   Picture* p = find(top);
   if (!p) return false;
   uint32_t now_top = 0, surface = 0;
   gdi::Rect client;
   if (!user::window_picture_place_locked(p->window, &now_top, &surface, &client) || now_top != top) return false;      // (take_changed_locked drops it)
-  const bool all = client.left <= 0 && client.top <= 0 && client.right >= int32_t(surface_w) && client.bottom >= int32_t(surface_h);
-  if (pass == Pass::Alone && !all) return true;      // (the surface first: Pass::Over draws it)
-  if (p->shown) {
+  if (client.right <= client.left || client.bottom <= client.top) return false;
+  out->image = p->image;
+  out->shown = p->shown;
+  out->kernel = p->kernel;
+  out->left = client.left;
+  out->top = client.top;
+  out->width = uint32_t(client.right - client.left);
+  out->height = uint32_t(client.bottom - client.top);
+  out->covers = client.left <= 0 && client.top <= 0 && client.right >= int32_t(surface_w) && client.bottom >= int32_t(surface_h);
+  return out->valid();
+}
+
+Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, int32_t y) {
+  const graphics::Rect2D place{x + lent.left, y + lent.top, lent.width, lent.height};
+  bool drawn = false;
+  if (lent.shown) {
     // An OpenGL program's frame: the device already has the copy that made it (its swap submitted it), so it is drawn as it is - rows upwards, over the
     // client area, resampled when the two are not the same size (a drawing buffer with samples, a scaled desktop).
-    const graphics::ShownPicture& s = *p->shown;
-    const uint32_t cw = uint32_t(client.right - client.left), ch = uint32_t(client.bottom - client.top);
+    const graphics::ShownPicture& s = *lent.shown;
     renderer.set_blend(graphics::BlendMode::Replace);
-    const bool drawn = renderer.draw_device_image_scaled(s.device, *s.image, graphics::Rect2D{0, 0, s.width, s.height}, graphics::Rect2D{x + client.left, y + client.top, cw, ch},
-                                                         cw == s.width && ch == s.height ? graphics::ImageFilter::Nearest : graphics::ImageFilter::Bilinear, s.rows_up);
+    drawn = renderer.draw_device_image_scaled(s.device, *s.image, graphics::Rect2D{0, 0, s.width, s.height}, place,
+                                              lent.width == s.width && lent.height == s.height ? graphics::ImageFilter::Nearest : graphics::ImageFilter::Bilinear, s.rows_up);
     renderer.set_blend(graphics::BlendMode::Alpha);
-    if (drawn) {
-      __atomic_add_fetch(&g_in_place, 1, __ATOMIC_RELAXED);
-      *covers = all;
-      return true;
+  } else if (lent.image && lent.kernel) {
+    dxgk::AcquiredImage image;
+    const dxgk::NtStatus acquired = lent.kernel->acquire_export_image(*lent.image, &image, false);
+    if (acquired == status::kGraphicsAllocationBusy) return Drawn::NotYet;      // (its first frame is still queued: the fence says when it was drawn)
+    if (acquired == status::kSuccess) {
+      const dxgk::ExportInfo& info = dxgk::export_info(*lent.image);
+      const graphics::Rect2D whole{0, 0, info.desc.width, info.desc.height};
+      renderer.set_blend(graphics::BlendMode::Replace);
+      drawn = lent.width == info.desc.width && lent.height == info.desc.height
+                  ? renderer.draw_device_image(*image.device, *image.image, whole, place.x, place.y)
+                  : renderer.draw_device_image_scaled(*image.device, *image.image, whole, place, graphics::ImageFilter::Bilinear);
+      renderer.set_blend(graphics::BlendMode::Alpha);
+      lent.kernel->release_export_image(*lent.image);
     }
-    read_into_surface(*p);
-    drop(*p);
-    return false;
   }
-  dxgk::AcquiredImage lent;
-  const dxgk::NtStatus acquired = p->kernel->acquire_export_image(*p->image, &lent, false);
-  if (acquired == status::kGraphicsAllocationBusy) return false;      // (its first frame is still queued: the surface as it is, until the fence says it was drawn)
-  bool shown = false;
-  if (acquired == status::kSuccess) {
-    const dxgk::ExportInfo& info = dxgk::export_info(*p->image);
-    const uint32_t cw = uint32_t(client.right - client.left), ch = uint32_t(client.bottom - client.top);
-    const graphics::Rect2D whole{0, 0, info.desc.width, info.desc.height};
-    renderer.set_blend(graphics::BlendMode::Replace);
-    shown = cw == info.desc.width && ch == info.desc.height
-                ? renderer.draw_device_image(*lent.device, *lent.image, whole, x + client.left, y + client.top)
-                : renderer.draw_device_image_scaled(*lent.device, *lent.image, whole, graphics::Rect2D{x + client.left, y + client.top, cw, ch}, graphics::ImageFilter::Bilinear);
-    renderer.set_blend(graphics::BlendMode::Alpha);
-    p->kernel->release_export_image(*p->image);
-  }
-  if (shown) {
-    __atomic_add_fetch(&g_in_place, 1, __ATOMIC_RELAXED);
-    *covers = all;
-    return true;
-  }
-  // (a renderer that draws with the CPU, or on another device: through the surface, and the window has no picture until its next present)
+  if (!drawn) return Drawn::Refused;
+  __atomic_add_fetch(&g_in_place, 1, __ATOMIC_RELAXED);
+  return Drawn::Yes;
+}
+
+void refused_locked(uint32_t top, const Lent& lent) {
+  Picture* p = find(top);
+  // (the program may have presented another image, or the window lost its picture, while the desktop drew without the lock: that one is not this one)
+  if (!p || p->image.get() != lent.image.get() || p->shown.get() != lent.shown.get()) return;
   read_into_surface(*p);
   drop(*p);
-  return false;
 }
 
 void materialize_locked(uint32_t top) {

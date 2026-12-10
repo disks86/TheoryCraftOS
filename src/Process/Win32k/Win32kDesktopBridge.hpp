@@ -17,7 +17,7 @@
  */
 
 // The desktop's view of the Windows programs (desktop::IWindowsSession) over win32k. Attached, win32k redirects its top-level windows: each one draws on a window
-// surface of its own, which the desktop draws straight into its picture (draw_window, under the system lock, with no copy in between), and the desktop's frames are
+// surface of its own, which the desktop draws into its picture (draw_window: copied under the system lock, drawn without it), and the desktop's frames are
 // the windows' frames (user::set_redirection). The window manager's observer and GDI's surface sink tell the bridge what changed; they run with the system lock held, so
 // they only note it, in a fixed table guarded by that same lock (no allocation there; a full table notes "everything changed" instead).
 // The desktop's keyboard speaks USB HID usages; here they become the virtual keys and set-1 scan codes of Windows (US layout) and, for a press, the character it types.
@@ -134,6 +134,12 @@ class DesktopBridge final : public desktop::IWindowsSession, public user::IWindo
   void note_placed(uint32_t hwnd, const gdi::Rect& r);
   bool was_placed(uint32_t hwnd, const gdi::Rect& r) const;
   bool mixed_ = false;      // the monitors' scales differ
+  // draw_window and draw_window_scaled: what the window shows is taken with the system lock and drawn without it (Win32kDesktopBridge.cpp)
+  struct Taken;
+  bool take_locked(uint32_t window, uint32_t scale, bool with_picture, Taken* taken, List<uint32_t>* pixels);
+  bool draw_surface(uint32_t window, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t scale, uint32_t* width, uint32_t* height);
+  UniquePointer<List<uint32_t>> copy_;      // the surface's pixels while they are drawn; whoever set copy_busy_ has it
+  bool copy_busy_ = false;                  // (atomic)
 };
 
 }  // namespace process::win32k
