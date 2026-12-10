@@ -16,30 +16,44 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Reading an OpenVPN client configuration (.ovpn / .conf) into a VPN profile.
+// Reading an OpenVPN client configuration (.ovpn / .conf) into a VPN profile, as OpenVPN 2.6 reads it.
 //
 // What a client configuration says becomes the profile's settings (OpenVpnSettings.hpp and the common keys), and the secrets in it (the
-// private key, the tls-auth / tls-crypt key or the static key of secret, an inline auth-user-pass password, an inline proxy password) go to `secret` with their
-// secrets:: names, for the caller to put in the vault. Files are never read: everything must be inline (<ca>...</ca>, <cert>, <key>,
-// <tls-auth>, <tls-crypt>, <tls-crypt-v2>, <secret>, <extra-certs>, <auth-user-pass>, <http-proxy-user-pass>); a directive that names a file is
-// refused with the reason, except auth-user-pass, whose file is simply not read (the user is asked instead).
+// private key, the PKCS #12 bundle and its password (askpass), the tls-auth / tls-crypt key or the static key of secret, the
+// auth-user-pass and proxy passwords) go to `secret` with their secrets:: names, for the caller to put in the vault.
 //
-// Taken as well: dev tap / dev-type tap and lladdr (layer 2), static key mode (secret [inline] [direction], <secret>, ifconfig,
+// The files the directives name (ca, cert, key, extra-certs, tls-auth, tls-crypt, tls-crypt-v2, secret, pkcs12, auth-user-pass, askpass,
+// http-proxy and socks-proxy auth files, http-proxy-user-pass, crl-verify) are read through `files`: relative to the folder of
+// `file_path` (the configuration's absolute path), or as the absolute path says. Their contents are kept as inline blocks (<ca>...</ca>)
+// would be. A file that is not there, or a configuration with no `files` or no folder that names one, cannot be imported: *why names it.
+//
+// <connection> blocks are the servers to try in order, each with the options it gives (OpenVPN's connection options, starting from the
+// ones the configuration set before the block: proto, port, proxies, tls-auth / tls-crypt, server-poll-timeout, connect-retry,
+// explicit-exit-notify, tun-mtu, fragment, mssfix); the first becomes the profile's server, the others openvpn_remotes lines
+// with their own options spelled out. Remote lines outside the blocks are then ignored, as OpenVPN does.
+//
+// Taken as well: dev tap / dev-type tap and lladdr (layer 2), static key mode (secret [file|inline] [direction], <secret>, ifconfig,
 // ifconfig-ipv6, topology, route-gateway, replay-window, no-replay, cipher none), fragment, mssfix, and the compression options in their
 // order (compress, comp-lzo, comp-noadapt, allow-compression).
 //
-// Refused with a reason: server configurations, <pkcs12>, and files.
+// Options this client has no use for are left out with a line in *notes saying so (and why) instead of failing, unless the configuration
+// cannot work without them. Refused with a reason: server configurations, crl-verify with a folder, keys in the Windows certificate
+// store or PKCS #11 tokens.
 #pragma once
+#include "Network/Vpn/VpnControl.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
 
 namespace network::vpn::openvpn {
 
-// Where secrets found in the configuration go: called once per secret, `name` one of secrets::kPrivateKey, kTlsAuthKey, kPassword,
-// kProxyPassword.
+// Where secrets found in the configuration go: called once per secret, `name` one of secrets::kPrivateKey, kPkcs12, kKeyPassword,
+// kTlsAuthKey (and "tls_auth_<n>" for a <connection> block's own key, which its openvpn_remotes line names), kPassword, kProxyPassword.
 using ImportSecretSink = void (*)(void* context, StringView name, StringView value);
 
-// Fills *profile (protocol, server, port, settings; its name and id are left alone) from the configuration `text`. False, with the reason
-// in *why (if not null), when the configuration cannot be used; the profile may then be partly filled.
-[[nodiscard]] bool import_openvpn_config(StringView text, VpnProfile* profile, ImportSecretSink secret, void* context, String* why);
+// Fills *profile (protocol, server, port, settings; its name and id are left alone) from the configuration `text`, read from `file_path`
+// (an absolute path, or just a name when the folder is not known) with the files it names read through `files` (may be null). What was
+// left out goes to *notes (if not null), a line each. False, with the reason in *why (if not null), when the configuration cannot be used;
+// the profile may then be partly filled.
+[[nodiscard]] bool import_openvpn_config(StringView text, StringView file_path, const IVpnImportFiles* files, VpnProfile* profile, ImportSecretSink secret,
+                                         void* context, String* why, String* notes);
 
 }  // namespace network::vpn::openvpn

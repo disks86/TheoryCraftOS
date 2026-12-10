@@ -19,6 +19,7 @@
 #include "Desktop/VpnProfileDialog.hpp"
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "Network/Vpn/GlobalProtect/GlobalProtect.hpp"
 #include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Network/Vpn/Fortinet/Fortinet.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
@@ -36,12 +37,12 @@ namespace secrets = network::vpn::secrets;
 constexpr uint16_t bit(VpnProtocol protocol) { return vpn_protocol_bit(protocol); }
 constexpr uint16_t kWireGuard = bit(VpnProtocol::WireGuard), kOpenVpn = bit(VpnProtocol::OpenVpn), kIkev2 = bit(VpnProtocol::Ikev2),
                   kL2tp = bit(VpnProtocol::L2tpIpsec), kSstp = bit(VpnProtocol::Sstp), kPptp = bit(VpnProtocol::Pptp), kOpenConnect = bit(VpnProtocol::OpenConnect),
-                   kFortinet = bit(VpnProtocol::Fortinet);
+                   kFortinet = bit(VpnProtocol::Fortinet), kGlobalProtect = bit(VpnProtocol::GlobalProtect);
 // Who signs in with a user name and a password; who checks the server's certificate; who can show one of this computer's own.
-constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet;
-constexpr uint16_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect;
+constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet | kGlobalProtect;
+constexpr uint16_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect | kGlobalProtect;
 // (PPTP, SSTP and L2TP show this computer's certificate for EAP-TLS, and PPTP checks the EAP server's against the authority: Ppp/PppEapTls.)
-constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet;
+constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet | kGlobalProtect;
 
 constexpr VpnField kGeneral[] = {
     {"$name", "Connection name:", VpnFieldKind::Text, kAllVpnProtocols, "", "", network::vpn::VpnProfile::kMaxNameBytes},
@@ -108,6 +109,18 @@ constexpr VpnField kFortinetFields[] = {
     {network::vpn::ppp::keys::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kFortinet, "1"},
     {ft::kUserAgent, "Client name the server sees:", VpnFieldKind::Text, kFortinet, "", "", 128},
     {ft::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kFortinet, "", "", 4 * 1024},
+};
+
+namespace gp = network::vpn::globalprotect_keys;
+constexpr VpnField kGlobalProtectFields[] = {
+    {gp::kConnectTo, "The server is:", VpnFieldKind::Choice, kGlobalProtect, "", "=Found out when connecting|portal=A portal (it lists the gateways)|gateway=A gateway"},
+    {gp::kGateway, "Gateway (empty: the portal's choice):", VpnFieldKind::Text, kGlobalProtect, "", "", 255},
+    {gp::kOs, "Report the computer as:", VpnFieldKind::Choice, kGlobalProtect, "Linux", "Linux=Linux|Windows=Windows|Mac=macOS"},
+    {gp::kComputer, "Computer name the server sees:", VpnFieldKind::Text, kGlobalProtect, "tcos", "", 64},
+    {gp::kAppVersion, "Client version the server sees:", VpnFieldKind::Text, kGlobalProtect, "6.3.0-33", "", 32},
+    {gp::kUseEsp, "Send traffic over ESP (UDP) when the gateway allows it", VpnFieldKind::Check, kGlobalProtect, "1"},
+    {gp::kHipReport, "Send the host information report (HIP) when asked", VpnFieldKind::Check, kGlobalProtect, "1"},
+    {gp::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kGlobalProtect, "", "", 4 * 1024},
 };
 
 // PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.) At most
@@ -180,6 +193,7 @@ static_assert(sizeof(kOpenVpnFields) / sizeof(kOpenVpnFields[0]) <= VpnFieldPage
 TCOS_FITS(kWireGuardFields);
 TCOS_FITS(kOpenConnectFields);
 TCOS_FITS(kFortinetFields);
+TCOS_FITS(kGlobalProtectFields);
 TCOS_FITS(kPppFields);
 TCOS_FITS(kIkev2Fields);
 #undef TCOS_FITS
@@ -195,6 +209,7 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
     case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
     case VpnProtocol::OpenConnect: return {kOpenConnectFields, sizeof(kOpenConnectFields) / sizeof(kOpenConnectFields[0])};
     case VpnProtocol::Fortinet: return {kFortinetFields, sizeof(kFortinetFields) / sizeof(kFortinetFields[0])};
+    case VpnProtocol::GlobalProtect: return {kGlobalProtectFields, sizeof(kGlobalProtectFields) / sizeof(kGlobalProtectFields[0])};
     case VpnProtocol::Pptp:
     case VpnProtocol::Sstp:
     case VpnProtocol::L2tpIpsec: return {kPppFields, sizeof(kPppFields) / sizeof(kPppFields[0])};

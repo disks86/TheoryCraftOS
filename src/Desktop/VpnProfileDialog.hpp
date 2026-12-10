@@ -69,6 +69,7 @@ struct VpnField {
 };
 
 constexpr uint16_t kAllVpnProtocols = static_cast<uint16_t>((1u << network::vpn::kVpnProtocolCount) - 1);
+static_assert(network::vpn::kVpnProtocolCount <= 16, "VpnField::protocols has a bit per protocol");
 constexpr uint16_t vpn_protocol_bit(network::vpn::VpnProtocol protocol) { return static_cast<uint16_t>(1u << static_cast<uint32_t>(protocol)); }
 
 // The tables (VpnFields.cpp).

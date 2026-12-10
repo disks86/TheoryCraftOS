@@ -66,6 +66,7 @@ const char* notify_name(uint16_t type) {
     case kNotifyUnexpectedNatDetected: return "UNEXPECTED_NAT_DETECTED";
     case kNotifyRedirect: return "REDIRECT";
     case kNotifyStateNotFound: return "STATE_NOT_FOUND";
+    case kNotifyChildlessIkev2Supported: return "CHILDLESS_IKEV2_SUPPORTED";
     default: return notify_is_error(type) ? "an error" : "a status";
   }
 }

@@ -60,8 +60,9 @@
 //                       choose, and "keN_none" to make one optional: "aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none".
 //                       They run in IKE_INTERMEDIATE exchanges (RFC 9242) after IKE_SA_INIT, each one renewing the IKE keys, and both
 //                       AUTH payloads cover them. A server that chooses NONE, or does not know them, is taken only when every one it
-//                       left out was optional (such a proposal is also offered without them). An IKE SA made with them is renewed by
-//                       reauthentication rather than rekeyed (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not done); ESP proposals take none.
+//                       left out was optional (such a proposal is also offered without them). A rekey offers them again and runs the
+//                       ones chosen in IKE_FOLLOWUP_KE exchanges (RFC 9370 2.2.4). ESP proposals take them too, with a group (PFS),
+//                       for ESP rekeys; the ESP SA of IKE_AUTH comes from the IKE SA's keys and goes without them.
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
 //                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with
@@ -72,6 +73,10 @@
 //                       answer over UDP after two retransmissions, the same goes over TCP; a new network or server is tried over UDP
 //                       first again), or "always". Only for servers set up for it (strongSwan, Windows does not).
 //   tcp_port            the server's TCP port for it (default 4500).
+//   childless           IKEv2 childless initiation (RFC 6023): IKE_AUTH sets up only the IKE SA and the ESP SA follows in a
+//                       CREATE_CHILD_SA, which can carry its own key exchange (PFS from the first ESP SA). "auto" (default: when the
+//                       server announces it and the ESP proposals ask for PFS), "prefer" (whenever the server announces it), "never",
+//                       or "force" (fail against a server that does not announce it).
 //   nat_keepalive       seconds between NAT keepalives while behind a NAT (default 20; 0: none).
 //   dpd_delay           seconds of silence from the server before a liveness check (default 30; 0: no checks).
 //   dpd_timeout         seconds an unanswered request (liveness, rekey) may wait before the server counts as gone (default 150).
@@ -102,6 +107,7 @@ constexpr const char* kEsp = "esp";
 constexpr const char* kForceEncap = "force_encap";
 constexpr const char* kNatTPort = "nat_t_port";
 constexpr const char* kTcp = "tcp";
+constexpr const char* kChildless = "childless";
 constexpr const char* kTcpPort = "tcp_port";
 constexpr const char* kNatKeepalive = "nat_keepalive";
 constexpr const char* kDpdDelay = "dpd_delay";

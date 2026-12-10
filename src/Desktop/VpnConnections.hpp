@@ -119,6 +119,8 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   bool confirm_identity(StringView connection, StringView key, const uint8_t (&fingerprint)[32], StringView description, bool changed) override;
   network::vpn::WebSignInResult web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
                                             StringView error_cookie, String* value) override;
+  network::vpn::WebSignInResult web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                                 String* page) override;
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -218,7 +220,10 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   uint8_t q_fingerprint_[32] = {};
   // The single sign-on: where it starts and ends, the cookies that carry its token and its error, and how it went.
   String q_login_, q_final_, q_token_cookie_, q_error_cookie_;
+  bool q_page_ = false;   // web_sign_in_page(): the answer is the final page's source, which must hold q_token_cookie_ (the marker)
   network::vpn::WebSignInResult web_result_ = network::vpn::WebSignInResult::Cancelled;
+  network::vpn::WebSignInResult start_web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url,
+                                                  StringView token, StringView error_cookie, bool page, String* value);
   SignInBrowserSetup sign_in_setup_ = nullptr;
   UnixClock sign_in_clock_ = nullptr;
   void* sign_in_context_ = nullptr;

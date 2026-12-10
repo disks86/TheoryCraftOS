@@ -31,28 +31,37 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), IKE_INTERMEDIATE with ML-KEM additional key exchanges (RFC 9242, RFC 9370), MODP-3072/4096 |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify; LZ4 / LZO, fragment, static key, dev tap |
+| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
 | Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
+| GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
-`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Fortinet/Fortinet.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Fortinet/Fortinet.hpp`, `GlobalProtect/GlobalProtect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
 dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
 
-- **OpenVPN:** `<connection>` blocks, PKCS #11/#12 and other external keys, and directives that name other files are refused at import,
-  saying which. NTLM proxy authentication fails with Unsupported. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
-  are not spoken. What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive)
-  under 2.6's `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes
-  compression the profile does not allow is refused); `fragment` with mssfix following it; static-key mode (`secret`, CBC ciphers or
-  `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside the tunnel: a stable locally administered MAC address,
-  ARP and neighbor discovery, and the address from the push or, for `server-bridge`, from DHCP over the tunnel. Bridging the tap to a
-  local network interface is not offered: the stack only sees IP packets.
+- **OpenVPN:** PKCS #11 and other external keys (`pkcs11-*`, `cryptoapicert`, `management-external-key`) are refused at import, saying
+  which. Files a configuration names (`ca`, `cert`, `key`, `pkcs12`, `secret`, `tls-auth`, `tls-crypt`, `auth-user-pass`, `askpass`,
+  `crl-verify`, ...) are read at import, relative to the `.ovpn`'s folder, and kept in the profile and the vault; a missing one is an
+  error that names it, and a later change to the file is not seen. `crl-verify ... dir` is refused. `<connection>` blocks may not carry
+  their own proxy sign-in file, and `connect-retry-max` defaults to 1 (each server once per connection attempt; the manager reconnects)
+  instead of OpenVPN's unlimited. In static-key mode the tunnel is up at once, so only `ping-restart` moves it to the next server.
+  `tls-groups` is not used to narrow the key exchange (X25519, P-256 and P-384 are always offered), and `tls-cipher` restricts only the
+  TLS 1.2 suites it names (OpenSSL keywords and `!` exclusions mean no restriction). Scripts (`up`, `down`, ...), `local`/`lport` and
+  unknown options are left out with a note. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1 are not spoken.
+  What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive) under 2.6's
+  `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes compression the
+  profile does not allow is refused); `fragment` with mssfix following it (each `<connection>` may have its own `fragment`, `mssfix`
+  and `tun-mtu`); static-key mode (`secret`, CBC ciphers or `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside
+  the tunnel: a stable locally administered MAC address, ARP and neighbor discovery, and the address from the push or, for
+  `server-bridge`, from DHCP over the tunnel. Bridging the tap to a local network interface is not offered: the stack only sees IP
+  packets.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
@@ -64,10 +73,17 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   answering. EAP-TLS, PEAP and EAP-TTLS run in the TLS peer shared with PPP (`Eap/EapTlsPeer`), and resume TLS sessions (TLS 1.3 tickets,
   TLS 1.2 IDs and tickets) from the manager's in-memory cache, per profile, server, user and trust settings; a failed one is forgotten.
   The server certificate is checked against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the
-  server's name. Additional key exchanges are listed in `ike` (`ke1_mlkem768-ke2_mlkem1024`, `keN_none` for an optional one); rekeys do
-  not use them (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not spoken), so an IKE SA that used them is renewed by reauthentication, with a short
-  gap in traffic. Not supported: IKEv2 over TCP (RFC 9329) and childless IKE SAs (RFC 6023); EAP-TTLS cannot change an expired
-  password (MS-CHAP-Error 648 ends the sign-in); PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
+  server's name. Additional key exchanges are listed in `ike` (`ke1_mlkem768-ke2_mlkem1024`, `keN_none` for an optional one) and run
+  in IKE_INTERMEDIATE exchanges when the IKE SA is made; rekeys of the IKE SA, and of ESP SAs whose `esp` proposals list them (with a
+  group, PFS), run them again in IKE_FOLLOWUP_KE exchanges (RFC 9370 2.2.4), either end starting; a series the server loses
+  (STATE_NOT_FOUND) is made again, and three failures in a row close the connection. IKE over TCP (RFC 9329, `tcp` = `no`, `fallback` or `always`, `tcp_port`): with `fallback`, IKE_SA_INIT goes
+  over TCP after two unanswered UDP retransmissions, and a MOBIKE address update unanswered over UDP is sent again over TCP (a new
+  network or server tries UDP first again); a broken connection is reopened by the client and the SAs kept; no NAT keepalives or IKE
+  fragments are sent over TCP. Childless initiation (RFC 6023, `childless` = `auto`, `prefer`, `never` or `force`): against a server that
+  announces it, IKE_AUTH sets up only the IKE SA and the first ESP SA follows in a CREATE_CHILD_SA, with PFS when the `esp` proposals
+  carry a group (`auto` uses it only then). EAP-TTLS changes an expired MS-CHAPv2 password (MS-CHAP-Error 648) with RADIUS's
+  MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW attributes (RFC 2548); RFC 5281 defines no mechanism of its own, so this works with servers that
+  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
   mandatory SoH TLV leaves the request unanswered), and only PEAP version 0 is spoken; ML-KEM is not used as the main IKE_SA_INIT key
   exchange. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the subnet's mask there),
   not as a route.
@@ -94,6 +110,14 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   only the first domain is used as the DNS domain (its servers stand in only when no others are given); a second factor's form that
   posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
   every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
+- **GlobalProtect:** a SAML sign-in (REDIRECT or POST) opens the same browser window of VPN Connections at the identity provider and
+  reads the result from the page the provider posts back to on the VPN server (`<saml-auth-status>`, `<saml-username>` and
+  `<prelogin-cookie>` or `<portal-userauthcookie>` in its comment), through `web_sign_in_page`; without a desktop it shows the address
+  and asks for that value, or for the whole `globalprotectcallback:` address, to paste. A result the server gives only in response
+  headers, not in the page, is not seen by the browser window and must be pasted. HMAC-MD5 ESP is not offered or accepted (the HTTPS
+  tunnel is used); AES-GCM ESP is used only when the gateway's key carries the 4-byte salt. Only the portal's external gateways are
+  listed. The HIP report describes this computer as it is, with no security products; with `hip_report` 0 none is sent and the gateway
+  may limit the connection. A password that has expired cannot be changed in place.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
@@ -144,7 +168,8 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
-  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`). Each also checks its
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`),
+  `VpnGlobalProtectTest`. Each also checks its
   parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
 - `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
   `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.

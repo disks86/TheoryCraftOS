@@ -98,7 +98,7 @@ struct TlsSocket::Handshake {
 };
 
 TlsSocket::TlsSocket(INetworkStack& stack, allocators::IAllocator& allocator, const TlsConfig& config, SharedPointer<ITcpSocket> inner)
-    : stack_(stack), allocator_(allocator), config_(config), inner_(static_cast<SharedPointer<ITcpSocket>&&>(inner)), server_certificate_(allocator), handshake_data_(allocator), in_(allocator), out_(allocator) {
+    : stack_(stack), allocator_(allocator), config_(config), inner_(static_cast<SharedPointer<ITcpSocket>&&>(inner)), server_certificate_(allocator), presented_chain_(allocator), server_chain_(allocator), handshake_data_(allocator), in_(allocator), out_(allocator) {
   uint32_t n = 0;
   for (; config.server_name && config.server_name[n] && n + 1 < sizeof server_name_; ++n) server_name_[n] = config.server_name[n];
   server_name_[n] = 0;
@@ -493,27 +493,30 @@ bool TlsSocket::build_client_hello(bool retry) {
   w.u8(hs_->session_id_length);
   w.bytes(hs_->session_id, hs_->session_id_length);
   const uint32_t suites_mark = w.mark16();
+  const auto offer = [&](uint16_t id) {
+    if (suite_allowed(id)) w.u16(id);
+  };
   if (config_.allow_tls13) {
-    w.u16(0x1303);
-    w.u16(0x1301);
-    w.u16(0x1302);
+    offer(0x1303);
+    offer(0x1301);
+    offer(0x1302);
   }
   if (config_.allow_tls12) {
-    w.u16(0xcca9);
-    w.u16(0xcca8);
-    w.u16(0xc02b);
-    w.u16(0xc02f);
-    w.u16(0xc02c);
-    w.u16(0xc030);
+    offer(0xcca9);
+    offer(0xcca8);
+    offer(0xc02b);
+    offer(0xc02f);
+    offer(0xc02c);
+    offer(0xc030);
     if (config_.allow_cbc_suites) {   // (last: only for servers with nothing better)
-      w.u16(0xc027);
-      w.u16(0xc023);
-      w.u16(0xc028);
-      w.u16(0xc024);
-      w.u16(0xc013);
-      w.u16(0xc009);
-      w.u16(0xc014);
-      w.u16(0xc00a);
+      offer(0xc027);
+      offer(0xc023);
+      offer(0xc028);
+      offer(0xc024);
+      offer(0xc013);
+      offer(0xc009);
+      offer(0xc014);
+      offer(0xc00a);
     }
   }
   w.end16(suites_mark);
@@ -774,6 +777,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
   const bool hello_retry = random.size() == 32 && equal_constant_time(random.data(), kHelloRetryMagic, 32);
   const CipherSuite* suite = find_suite(suite_id);
   if (compression != 0 || !suite) { fail(TlsError::Unsupported, kAlertIllegalParameter); return false; }
+  if (!suite_allowed(suite_id)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }   // (it was not offered)
   if (selected_version == 0x0304) {
     if (!config_.allow_tls13 || !suite->tls13 || legacy_version != 0x0303 || sid_length != hs_->session_id_length || !equal_constant_time(sid.data(), hs_->session_id, sid_length)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
     if (hello_retry) {
@@ -996,7 +1000,51 @@ bool TlsSocket::on_certificate(ConstByteView body, bool tls13) {
   }
   cert_status_ = CertStatus::Ok;
   hs_->saw_certificate = true;
+  // the list as it came (each entry's length and DER; TLS 1.3's per-certificate extensions left out), for server_chain_certificate()
+  presented_chain_.clear();
+  Reader r(body);
+  if (tls13) r.take(r.u8());
+  Reader list(r.take(r.u24()));
+  while (list.ok && list.n > 0) {
+    const uint32_t length = list.u24();
+    const ConstByteView der = list.take(length);
+    if (tls13) list.take(list.u16());
+    if (!list.ok) [[unlikely]] break;   // (check_server_certificate accepted the message: this does not happen)
+    if (!presented_chain_.put8(static_cast<uint8_t>(length >> 16)) || !presented_chain_.put8(static_cast<uint8_t>(length >> 8)) ||
+        !presented_chain_.put8(static_cast<uint8_t>(length)) || !presented_chain_.append(der)) [[unlikely]] {
+      fail(TlsError::Internal, kAlertInternal);
+      return false;
+    }
+  }
   return true;
+}
+
+bool TlsSocket::suite_allowed(uint16_t id) const {
+  if (config_.suites.empty()) return true;
+  for (uint16_t allowed : config_.suites)
+    if (allowed == id) return true;
+  return false;
+}
+
+uint32_t TlsSocket::server_chain_length() const {
+  uint32_t count = 0;
+  for (ConstByteView rest = server_chain_.view(); rest.size() >= 3;) {
+    const uint64_t length = static_cast<uint64_t>(rest[0]) << 16 | static_cast<uint64_t>(rest[1]) << 8 | rest[2];
+    if (length > rest.size() - 3) [[unlikely]] break;
+    rest = rest.subview(3 + length);
+    ++count;
+  }
+  return count;
+}
+
+ConstByteView TlsSocket::server_chain_certificate(uint32_t index) const {
+  for (ConstByteView rest = server_chain_.view(); rest.size() >= 3;) {
+    const uint64_t length = static_cast<uint64_t>(rest[0]) << 16 | static_cast<uint64_t>(rest[1]) << 8 | rest[2];
+    if (length > rest.size() - 3) [[unlikely]] break;
+    if (index-- == 0) return rest.subview(3, length);
+    rest = rest.subview(3 + length);
+  }
+  return ConstByteView();
 }
 
 bool TlsSocket::verify_signature_with_leaf(uint16_t scheme, const uint8_t* content, uint32_t content_length, ConstByteView signature, bool tls13) {
@@ -1338,6 +1386,9 @@ void TlsSocket::finish_handshake() {
   if (hs_) {
     server_certificate_.clear();
     server_certificate_.append(hs_->leaf.view());
+    server_chain_.clear();
+    if (!hs_->leaf.view().empty()) server_chain_.append(presented_chain_.view());
+    presented_chain_.clear();
     if (!tls13_) {   // what the TLS 1.2 exporter needs
       for (uint32_t i = 0; i < 48; ++i) export_secret_[i] = hs_->master_secret[i];
       for (uint32_t i = 0; i < 32; ++i) export_randoms_[i] = hs_->client_random[i], export_randoms_[32 + i] = hs_->server_random[i];
