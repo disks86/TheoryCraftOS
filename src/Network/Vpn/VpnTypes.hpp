@@ -75,6 +75,9 @@ struct TunnelAddresses {
   bool default_route = false;       // the server asks for all traffic (OpenVPN redirect-gateway, a 0.0.0.0/0 selector)
   char domain[kMaxDomainBytes] = {};   // the DNS search domain the server gave ("" if none); names under it are resolved inside the tunnel
   uint16_t mtu = 1400;              // the largest inner IP packet the tunnel takes
+  // The packet size TCP's MSS is clamped for (OpenVPN's mssfix): 0 for the MTU itself; at most the MTU counts.
+  uint16_t mss_mtu = 0;
+  uint16_t mss_limit() const { return mss_mtu && mss_mtu < mtu ? mss_mtu : mtu; }
 
   bool add_dns(const IpAddress& server);
   bool add_route(const IpPrefix& prefix);
