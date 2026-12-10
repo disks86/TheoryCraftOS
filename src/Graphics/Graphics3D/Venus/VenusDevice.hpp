@@ -342,8 +342,10 @@ class VenusDevice final : public IGraphicsDevice {
   // Buffer memory that destroy_buffer gave back, kept (mapped) for a later create_buffer of the same size. Freeing a blob unmaps it, and QEMU (9.2 to at least
   // 10.0) holds back every virtio-gpu command until its RCU thread has let go of the mapping: 50 to 100 ms an unmap, so a program that makes and drops buffers
   // (Direct3D's conformance scenes: 225 of them on the way to the desktop) would wait for the host most of the time. Blocks up to kSpareBufferMax are a power of
-  // two of bytes, so that the sizes meet; the most recently given back is taken first (its lines are still in the cache).
-  static constexpr uint32_t kSpareBuffers = 32;
+  // two of bytes, so that the sizes meet; the most recently given back is taken first (its lines are still in the cache). As many as a program drops at once
+  // are kept: Chrome destroys some sixty constant and vertex buffers of 4 KiB in one call when a video starts, and with room for 32 the rest were unmapped one
+  // after the other, the desktop and every program's sound waiting for them (0.3 to 0.7 s).
+  static constexpr uint32_t kSpareBuffers = 256;
   static constexpr uint64_t kSpareBufferMax = uint64_t{1} << 20;     // the largest block kept
   static constexpr uint64_t kSpareBufferBytes = uint64_t{16} << 20;  // all blocks kept, together
   static uint64_t buffer_block_bytes(uint64_t room);   // the memory create_buffer makes for `room` bytes

@@ -692,19 +692,64 @@ Frame* on_syscall(Frame* frame, void*) {
 // Each exception a processor fault raises in a Windows program goes to the debug console (the first 64 of each program): a program that handles them quietly
 // but goes wrong afterwards can then be followed.
 // (with the module and offset when the address is inside one; false if it is not)
-bool put_code_address(const process::ModuleSet* modules, uint64_t address) {
-  console::put_hex(address);
+template <typename Out>
+bool put_code_address_to(Out& out, const process::ModuleSet* modules, uint64_t address) {
+  out.put_hex(address);
   for (uint64_t i = 0; modules && i < modules->count(); ++i) {
     const process::Module& m = modules->at(i);
     if (address < m.base || address - m.base >= m.size) continue;
-    console::puts(" (");
-    console::puts(m.name.view());
-    console::puts("+");
-    console::put_hex(address - m.base);
-    console::puts(")");
+    out.puts(" (");
+    out.puts(m.name.view());
+    out.puts("+");
+    out.put_hex(address - m.base);
+    out.puts(")");
     return true;
   }
   return false;
+}
+
+// The console's calls as an object, for code that writes either straight to the console or into a GatheredText.
+struct ConsoleText {
+  void puts(StringView text) { console::puts(text); }
+  void put_hex(uint64_t v) { console::put_hex(v); }
+  void put_dec(int64_t v) { console::put_dec(v); }
+};
+
+// Text gathered in memory and printed afterwards, in the console's formats. report() fills one while it holds a program's lock and prints it once the lock is
+// let go: the console takes microseconds a character, and a program with many threads would otherwise stand still for as long as its part takes to print.
+class GatheredText {
+ public:
+  explicit GatheredText(allocators::IAllocator& allocator) : text_(allocator) {}
+  void puts(StringView text) { complete_ = complete_ && text_.append(text); }
+  void put_hex(uint64_t v) {
+    char digits[18] = {'0', 'x'};
+    for (uint32_t i = 0; i < 16; ++i) digits[2 + i] = "0123456789abcdef"[(v >> (60 - 4 * i)) & 0xF];
+    puts(StringView(digits, sizeof digits));
+  }
+  void put_dec(int64_t v) { complete_ = complete_ && text_.append_int(v); }
+  // Prints what was gathered and empties it. A line at a time: the console's lock is a spin lock, and whoever else has something to say must not spin for
+  // the length of a whole program's part.
+  void print() {
+    StringView rest = text_.view();
+    while (!rest.empty()) {
+      const uint64_t end = rest.find('\n');
+      const uint64_t length = end == StringView::npos ? rest.size() : end + 1;
+      console::puts(rest.first(length));
+      rest = rest.without_prefix(length);
+    }
+    if (!complete_) [[unlikely]] console::puts("\n  (out of memory: the rest of this part is missing)\n");
+    text_.clear();
+    complete_ = true;
+  }
+
+ private:
+  String text_;
+  bool complete_ = true;      // false once an append ran out of memory
+};
+
+bool put_code_address(const process::ModuleSet* modules, uint64_t address) {
+  ConsoleText out;
+  return put_code_address_to(out, modules, address);
 }
 
 void log_exception(Task* task, uint32_t code, uint64_t rip, uint64_t address, uint64_t rsp) {
@@ -1951,23 +1996,26 @@ uint32_t remote_operation(uint64_t pid, process::IProcessRuntime::RemoteOp& op) 
 }
 
 void report() {
-  ScopedMutex registry(g_tasks_mutex);
-  for (Task* task = g_tasks; task; task = task->all_next) {
-    if (!task->program.loaded()) continue;
+  if (!g.allocator) [[unlikely]] return;
+  // The programs are pinned and the registry let go: neither it nor a program's lock is held while the console prints (see GatheredText).
+  Task* pinned[256];
+  const uint32_t count = pin_tasks(ArrayView<Task*>(pinned, 256), [](Task& t) { return t.program.loaded(); });
+  GatheredText out(*g.allocator);
+  for (Task* task : ArrayView<Task*>(pinned, count)) {
     bool locked = false;
     for (int i = 0; i < 100 && !(locked = task->mutex.try_lock()); ++i) sleep_ms(10);
-    console::puts("report: program ");
-    console::put_dec(int64_t(task->program.process()->id()));
-    console::puts(" ");
-    console::puts(task->name);
-    console::puts(locked ? "" : " (its lock is held: what follows may be changing)");
-    console::puts(", memory ");
-    console::put_dec(int64_t(task->program.address_space().resident_bytes() >> 20));
-    console::puts(" MiB resident, ");
-    console::put_dec(int64_t(task->program.address_space().private_bytes() >> 20));
-    console::puts(" MiB of it its own");
-    if (task->program.process()->exited()) { console::puts(", ended with "); console::put_hex(task->program.process()->exit_code()); }
-    console::puts("\n");
+    out.puts("report: program ");
+    out.put_dec(int64_t(task->program.process()->id()));
+    out.puts(" ");
+    out.puts(task->name);
+    out.puts(locked ? "" : " (its lock is held: what follows may be changing)");
+    out.puts(", memory ");
+    out.put_dec(int64_t(task->program.address_space().resident_bytes() >> 20));
+    out.puts(" MiB resident, ");
+    out.put_dec(int64_t(task->program.address_space().private_bytes() >> 20));
+    out.puts(" MiB of it its own");
+    if (task->program.process()->exited()) { out.puts(", ended with "); out.put_hex(task->program.process()->exit_code()); }
+    out.puts("\n");
     {
       // Its addresses: what the regions span, the largest gap left below the top (a 32-bit program runs out of addresses long before memory) and the allocations
       // of 8 MiB or more (private or shared).
@@ -1980,24 +2028,24 @@ void report() {
         previous_end = r.base + r.size;
       }
       if (space.top() > previous_end && space.top() - previous_end > gap) gap = space.top() - previous_end;
-      console::puts("  addresses: ");
-      console::put_dec(int64_t(spanned >> 20));
-      console::puts(" MiB in ");
-      console::put_dec(int64_t(space.region_count()));
-      console::puts(" regions below ");
-      console::put_hex(space.top());
-      console::puts(", largest gap ");
-      console::put_dec(int64_t(gap >> 20));
-      console::puts(" MiB\n");
+      out.puts("  addresses: ");
+      out.put_dec(int64_t(spanned >> 20));
+      out.puts(" MiB in ");
+      out.put_dec(int64_t(space.region_count()));
+      out.puts(" regions below ");
+      out.put_hex(space.top());
+      out.puts(", largest gap ");
+      out.put_dec(int64_t(gap >> 20));
+      out.puts(" MiB\n");
       uint64_t alloc_id = ~uint64_t{0}, alloc_base = 0, alloc_size = 0;
       bool alloc_shared = false;
       auto flush = [&]() {
         if (alloc_size >= (uint64_t{8} << 20)) {
-          console::puts("    ");
-          console::put_hex(alloc_base);
-          console::puts(alloc_shared ? " shared " : " private ");
-          console::put_dec(int64_t(alloc_size >> 20));
-          console::puts(" MiB\n");
+          out.puts("    ");
+          out.put_hex(alloc_base);
+          out.puts(alloc_shared ? " shared " : " private ");
+          out.put_dec(int64_t(alloc_size >> 20));
+          out.puts(" MiB\n");
         }
       };
       for (uint64_t i = 0; i < space.region_count() && space.region_at(i, &r); ++i) {
@@ -2011,29 +2059,29 @@ void report() {
       flush();
     }
     const process::ModuleSet* modules = task->program.modules();
-    auto where = [&](uint64_t address) { return put_code_address(modules, address); };
+    auto where = [&](uint64_t address) { return put_code_address_to(out, modules, address); };
     for (uint64_t i = 0; modules && i < modules->count(); ++i) {      // where its modules are (a library that had to move is not where the others have it)
-      console::puts("  module ");
-      console::puts(modules->at(i).name.view());
-      console::puts(" at ");
-      console::put_hex(modules->at(i).base);
-      console::puts("\n");
+      out.puts("  module ");
+      out.puts(modules->at(i).name.view());
+      out.puts(" at ");
+      out.put_hex(modules->at(i).base);
+      out.puts("\n");
     }
     for (UserThread* t = task->threads; t; t = t->next) {
-      console::puts("  thread ");
-      console::put_dec(int64_t(t->id >> 20));
-      if (t->finished) { console::puts(" finished\n"); continue; }
-      console::puts(t->in_call ? " in call " : " running, last seen at ");
+      out.puts("  thread ");
+      out.put_dec(int64_t(t->id >> 20));
+      if (t->finished) { out.puts(" finished\n"); continue; }
+      out.puts(t->in_call ? " in call " : " running, last seen at ");
       if (t->in_call) {
-        console::put_hex(t->call_service);
-        console::puts(" from ");
+        out.put_hex(t->call_service);
+        out.puts(" from ");
         where(t->call_rip);
       } else {
         where(t->tick_rip);
       }
-      console::puts(", calls ");
-      console::put_dec(int64_t(t->calls));
-      console::puts("\n");
+      out.puts(", calls ");
+      out.put_dec(int64_t(t->calls));
+      out.puts("\n");
       if (t->in_call && t->call_rsp) {      // return addresses on its stack that point into a module
         uint8_t raw[2048] = {};
         if (!task->program.address_space().read_privileged(t->call_rsp, ByteView(raw, sizeof raw)) && !task->program.address_space().read_privileged(t->call_rsp, ByteView(raw, 256))) continue;
@@ -2044,14 +2092,16 @@ void report() {
           bool in_module = false;
           for (uint64_t i = 0; modules && i < modules->count() && !in_module; ++i) in_module = w >= modules->at(i).base && w - modules->at(i).base < modules->at(i).size;
           if (!in_module) continue;
-          console::puts("      ");
+          out.puts("      ");
           where(w);
-          console::puts("\n");
+          out.puts("\n");
           ++shown;
         }
       }
     }
     if (locked) task->mutex.unlock();
+    unpin(task);
+    out.print();
   }
   if (process::ImageCache* cache = process::image_cache()) {      // the images the programs share (each program's "resident" counts the ones it maps)
     console::puts("report: image cache ");
