@@ -139,19 +139,22 @@ bool attribute_flag(const xml::Reader& r, StringView name) {
   return r.attribute_local(name, &v) && (v.trimmed().equals("1") || v.trimmed().equals_ignore_case("on") || v.trimmed().equals_ignore_case("yes"));
 }
 
-// The first name of a list ("a.example,b.example", ';' or spaces between them).
-StringView first_name(StringView list) {
-  list = list.trimmed();
-  uint64_t end = 0;
-  while (end < list.size() && list[end] != ',' && list[end] != ';' && !is_space(list[end])) ++end;
-  return list.first(end);
+// The next name of a list ("a.example,b.example", ';' or spaces between them) from *at on. False when there is none left.
+bool next_name(StringView list, uint64_t* at, StringView* name) {
+  uint64_t i = *at;
+  while (i < list.size() && (list[i] == ',' || list[i] == ';' || is_space(list[i]))) ++i;
+  const uint64_t start = i;
+  while (i < list.size() && list[i] != ',' && list[i] != ';' && !is_space(list[i])) ++i;
+  *at = i;
+  *name = list.substr(start, i - start);
+  return i > start;
 }
 
+// The servers of every <split-dns> rule, which stand in for the tunnel's DNS servers when the configuration names none.
 struct SplitDns {
   static constexpr uint32_t kMax = 9;
   IpAddress servers[kMax];
   uint32_t count = 0;
-  char domain[TunnelAddresses::kMaxDomainBytes] = {};
 };
 
 [[nodiscard]] bool add_route(TunnelConfig* out, const IpPrefix& prefix, bool excluded) {
@@ -173,16 +176,17 @@ struct SplitDns {
         if (!ok) [[unlikely]] return false;
         (void)out->addresses.add_dns(a);   // (a fifth server is left out)
       }
-      if (r.attribute_local("domain", &v) && out->addresses.domain_view().empty()) (void)out->addresses.set_domain(first_name(v));
-    } else if (r.is("split-dns")) {
-      ++out->split_dns_rules;
-      if (r.attribute_local("domains", &v) && split->domain[0] == 0) {
-        const StringView name = first_name(v);
-        if (name.size() < sizeof split->domain) {
-          for (uint64_t i = 0; i < name.size(); ++i) split->domain[i] = name[i];
-          split->domain[name.size()] = 0;
-        }
+      // (the DNS suffixes: every one of them is resolved inside the tunnel, the first is the search domain)
+      if (r.attribute_local("domain", &v)) {
+        uint64_t at = 0;
+        for (StringView name; next_name(v, &at, &name);) (void)out->addresses.add_domain(name);
       }
+    } else if (r.is("split-dns")) {
+      // <split-dns domains="a.example,b.example" dnsserver1="10.0.0.1" dnsserver2="10.0.0.2"/>: one rule, its domains to its servers
+      // (FortiOS lists dnsserver1 to dnsserver9; openconnect stops at the first one missing, which FortiOS never leaves out).
+      ++out->split_dns_rules;
+      IpAddress servers[SplitDns::kMax];
+      uint32_t server_count = 0;
       for (uint32_t i = 1; i <= SplitDns::kMax; ++i) {
         char attribute[] = "dnsserver0";
         attribute[9] = static_cast<char>('0' + i);
@@ -191,7 +195,20 @@ struct SplitDns {
         a.v6 = v6;
         const bool ok = v6 ? parse_ipv6(v.trimmed(), &a.ipv6) : parse_ipv4(v.trimmed(), &a.ipv4);
         if (!ok) [[unlikely]] return false;
+        servers[server_count++] = a;
         if (split->count < SplitDns::kMax) split->servers[split->count++] = a;
+      }
+      StringView domains;
+      if (!r.attribute_local("domains", &domains) || domains.trimmed().empty()) {
+        ++out->split_dns_dropped;   // (servers for no domain: they stand in for the tunnel's own, below)
+      } else if (server_count == 0) {
+        // (domains with no server of their own: resolved inside the tunnel by its own servers)
+        uint64_t at = 0;
+        bool kept = false;
+        for (StringView name; next_name(domains, &at, &name);) kept |= out->addresses.add_domain(name);
+        out->split_dns_dropped += !kept;
+      } else if (!out->addresses.add_dns_rule(domains, ArrayView<const IpAddress>(servers, server_count))) {
+        ++out->split_dns_dropped;
       }
     } else if (r.is("assigned-addr")) {
       if (!v6 && r.attribute_local("ipv4", &v)) {
@@ -433,10 +450,10 @@ bool parse_tunnel_config(StringView text, TunnelConfig* out) {
     }
   }
   if (r.too_deep()) [[unlikely]] return false;
-  // Split DNS: the servers when no others were given, the first domain when no search domain was.
+  // Split DNS: each rule's domains go to its servers (TunnelAddresses::dns_rules); the rules' servers also stand in for the tunnel's own
+  // when the configuration names none, as openfortivpn writes them to resolv.conf.
   if (out->addresses.dns_count == 0)
     for (uint32_t i = 0; i < split.count; ++i) (void)out->addresses.add_dns(split.servers[i]);
-  if (out->addresses.domain_view().empty() && split.domain[0]) (void)out->addresses.set_domain(StringView(split.domain));
   // No split routes: everything goes through the tunnel (excluded ones apart).
   out->addresses.default_route = out->addresses.route_count == 0;
   return true;
@@ -518,6 +535,66 @@ bool parse_sso_answer(StringView answer, StringView* cookie, StringView* auth_id
   }
   if (!is_cookie_text(value)) return false;
   *cookie = value;
+  return true;
+}
+
+bool parse_https_url(StringView url, StringView* host, uint16_t* port, StringView* path) {
+  url = url.trimmed();
+  if (url.size() < 9 || !url.first(8).equals_ignore_case("https://")) return false;
+  for (char c : url)
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return false;
+  const StringView rest = url.substr(8);
+  *path = StringView("/");
+  uint64_t end = 0;
+  while (end < rest.size() && rest[end] != '/' && rest[end] != '?' && rest[end] != '#') ++end;
+  const StringView authority = rest.first(end);
+  if (end < rest.size()) {
+    if (rest[end] == '/') *path = rest.substr(end);
+    else if (rest[end] == '?') [[unlikely]] return false;   // ("https://host?query": never sent by a FortiGate)
+  }
+  if (authority.empty() || authority.find('@') != StringView::npos) [[unlikely]] return false;
+  StringView h = authority, port_text;
+  if (authority.starts_with('[')) {
+    const uint64_t close = authority.find(']');
+    if (close == StringView::npos || close < 2) [[unlikely]] return false;
+    h = authority.substr(1, close - 1);
+    const StringView after = authority.substr(close + 1);
+    if (!after.empty()) {
+      if (!after.starts_with(':')) [[unlikely]] return false;
+      port_text = after.substr(1);
+      if (port_text.empty()) [[unlikely]] return false;
+    }
+    Ipv6Address v6;
+    if (!parse_ipv6(h, &v6)) [[unlikely]] return false;
+  } else {
+    const uint64_t colon = authority.find(':');
+    if (colon != StringView::npos) {
+      h = authority.first(colon);
+      port_text = authority.substr(colon + 1);
+      if (port_text.empty()) [[unlikely]] return false;
+    }
+    for (char c : h)
+      if (!(uint32_t((c | 0x20) - 'a') < 26 || uint32_t(c - '0') < 10 || c == '-' || c == '.' || c == '_')) [[unlikely]] return false;
+  }
+  if (h.empty()) [[unlikely]] return false;
+  uint64_t n = 443;
+  if (!port_text.empty() && (!port_text.parse_uint(&n) || n == 0 || n > 65535)) [[unlikely]] return false;
+  *host = h;
+  *port = static_cast<uint16_t>(n);
+  return true;
+}
+
+bool script_redirect(StringView html, StringView* target) {
+  static constexpr StringView kMarker("top.location=\"");
+  const uint64_t at = html.find(kMarker);
+  if (at == StringView::npos) return false;
+  const StringView rest = html.substr(at + kMarker.size());
+  const uint64_t end = rest.find('"');
+  if (end == StringView::npos || end == 0) [[unlikely]] return false;
+  const StringView found = rest.first(end);
+  for (char c : found)
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return false;
+  *target = found;
   return true;
 }
 

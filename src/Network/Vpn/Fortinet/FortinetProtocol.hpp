@@ -79,7 +79,8 @@ struct TunnelConfig {
   bool reconnect_without_reauth = false;                   // auth-ses tun-connect-without-reauth="1"
   bool check_source_ip = false;
   uint32_t user_session_timeout = 0;                       // auth-ses tun-user-ses-timeout (seconds)
-  uint32_t split_dns_rules = 0;                            // <split-dns> elements read
+  uint32_t split_dns_rules = 0;                            // <split-dns> elements read (each is a rule in addresses.dns_rules)
+  uint32_t split_dns_dropped = 0;                          // of those, rules not kept (no domain, no server, or no room)
   uint32_t routes_dropped = 0;                             // routes beyond TunnelAddresses::kMaxRoutes, or that did not parse
   bool ppp_method = false, tun_method = false;             // <tunnel-method value="ppp"/"tun">
   char fos_version[48] = {};                               // "FortiOS 7.2.5 build 1517" ("" if not given)
@@ -110,6 +111,19 @@ int parse_server_hello(ConstByteView record, StringView* status);
 // What a user gave after signing in in a browser: "SVPNCOOKIE=<value>" or the value alone (*cookie), or the address the browser ended at,
 // ".../remote/saml/auth_id?id=<id>" or "id=<id>" (*auth_id). False for nothing usable (empty, spaces or control characters inside).
 [[nodiscard]] bool parse_sso_answer(StringView answer, StringView* cookie, StringView* auth_id);
+
+// ---------------------------------------------------------------- addresses the server sends the client to
+
+// An absolute https address ("https://host[:port][/path...]", "https://[v6]:port/path"): the host (without brackets), the port (443 when
+// none is given) and the path with its query ("/" when none is given). False for anything else: another scheme (plain http is never
+// followed, as openconnect does not), user information ("user@host"), an empty host, a port that is not 1 to 65535, control
+// characters or blanks.
+[[nodiscard]] bool parse_https_url(StringView url, StringView* host, uint16_t* port, StringView* path);
+
+// FortiOS 7.4 and later answer GET /remote/login (or the address the client was sent to) with a page whose script sends the browser on:
+// top.location="/remote/login?..." (openconnect's fortinet.c follows it the same way). The address in the quotes, or false if the page
+// has none (or it is empty or has control characters in it).
+[[nodiscard]] bool script_redirect(StringView html, StringView* target);
 
 // The value of the SVPNCOOKIE cookie in a Set-Cookie header ("SVPNCOOKIE=abc; path=/; secure" -> "abc"); false if the header sets another
 // cookie. An empty value (the server clearing it) is returned as such.

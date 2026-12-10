@@ -36,7 +36,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
-| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
+| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes, DNS servers and suffixes, and split DNS by domain (every `<split-dns>` rule with its own servers) from the XML configuration |
 | GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML single sign-on | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
@@ -106,10 +106,23 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 - **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in) fails with Unsupported. Single sign-on (`auth` saml)
   opens a browser window from VPN Connections at the server's `/remote/saml/start` and takes SVPNCOOKIE at `/sslvpn/portal.html`, as
   openconnect does; without a desktop the prompter shows that address, and the user pastes the SVPNCOOKIE value or the address the
-  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Of several split-DNS rules
-  only the first domain is used as the DNS domain (its servers stand in only when no others are given); a second factor's form that
-  posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
-  every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
+  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Every `<split-dns>` rule is kept:
+  its domains go to its own servers (see "Split DNS by domain" below), and its servers also stand in for the tunnel's when the
+  configuration names none, as openfortivpn does (openconnect only logs the rules). A rule with domains but no server sends them to
+  the tunnel's servers; one with no domain is left out (logged). A sign-in step sent to another server - the second factor's form
+  posting to another host, or a redirect of the sign-in page there - is followed as openconnect follows a redirect to another host
+  (`http.c`, `handle_redirect`): the connection is closed, the first server's cookies are not sent to the second, the second is looked
+  up over the physical network and kept out of the tunnel, and its certificate is checked as the first one's was (the profile's CA or
+  the system's roots for its own name, the `servercert` pin, else the user confirms its fingerprint, asked anew). The session cookie is
+  then the second server's, so the configuration, the tunnel, DTLS and the sign-out go to it. Plain HTTP is never followed. FortiOS
+  7.4's sign-in page that sends the browser on with a script (`top.location="..."`) is followed like a redirect, as openconnect does.
+  The "tun" tunnel method (`<tunnel-method value="tun"/>`, FortiOS 7.x, offered with "dual stack") is not spoken, and PPP is used,
+  which every FortiGate that offers SSL VPN tunnel mode takes: its wire format is not documented anywhere public. openconnect's
+  `fortinet.c` only shows the element in a sample configuration and always runs PPP; openfortivpn's maintainers say they have no
+  information about it (issue 801), its request to support it is open (issue 1075, "help wanted"), and openconnect issue 575 (dual
+  stack offering only "tun" and "websocket") has no description of either. Fortinet removed SSL VPN tunnel mode in FortiOS 7.6.3 (IPsec
+  replaces it): such a FortiGate cannot be reached with this protocol at all. DTLS that does not come up
+  within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
 - **GlobalProtect:** a SAML sign-in (REDIRECT or POST) opens the same browser window of VPN Connections at the identity provider and
   reads the result from the page the provider posts back to on the VPN server (`<saml-auth-status>`, `<saml-username>` and
   `<prelogin-cookie>` or `<portal-userauthcookie>` in its comment), through `web_sign_in_page`; without a desktop it shows the address
@@ -151,6 +164,18 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 - `reconnect` (default on), `auto_connect` (connect at start-up; the last connection used is chosen first).
 - `dns`, `dns_domains`, `ignore_server_dns`, `ignore_server_routes`, `mtu`.
 
+### Split DNS by domain
+
+A tunnel may give DNS servers for particular domains (`TunnelAddresses::dns_rules`: a list of domains and the servers for them; up to 8
+rules of up to 4 servers). Fortinet fills them from `<split-dns>`; AnyConnect's split-DNS, IKEv2's INTERNAL_DNS_DOMAIN (RFC 8598, whose
+domains go to the configuration's DNS servers and so are carried as the tunnel's domains) and GlobalProtect can fill them the same
+way. `VpnManager` puts the rules in force on the tunnel's stack (`DnsResolver::set_domain_servers`, a `DnsServerRules` table published
+to readers through RCU, `src/Network/Dns/DnsServerRules.hpp`) and adds their domains to the names resolved inside the tunnel. A name
+then goes to the servers of the longest domain it is, or is under ("a.lab.corp.example" to the rule of "lab.corp.example" before that
+of "corp.example"), tried in turn, one per attempt, with an answer from any of them taken; a name no rule covers goes to the tunnel's
+own server, or, in a split tunnel, to the local network's. Cached answers are dropped when the rules change. `ignore_server_dns`
+drops the rules with the rest of the server's DNS; the profile's `dns` replaces only the tunnel's own servers.
+
 ## How it is built
 
 - `VpnManager` runs one connection on a thread of its own: it resolves the server, picks the physical network stack to reach it,
@@ -167,6 +192,8 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 ## Tests
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
+- `DnsSplitTest`: split DNS by domain - the rules' table (with truncated and bit-flipped domains), the resolver sending each name to its
+  rule's servers over a test network, and readers on several threads while the rules change (built with ASan and with ThreadSanitizer).
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
   `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`),
   `VpnGlobalProtectTest`. Each also checks its
