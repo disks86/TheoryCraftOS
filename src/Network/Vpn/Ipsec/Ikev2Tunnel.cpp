@@ -19,6 +19,9 @@
 // The IKEv2 remote-access client (RFC 7296) with ESP in tunnel mode (RFC 4303): what Windows, macOS, iOS and strongSwan clients do.
 //
 //   IKE_SA_INIT   SA, KE, Ni, NAT detection, fragmentation and RFC 7427 hash announcements; INVALID_KE_PAYLOAD and COOKIE retries
+//   IKE_INTERMEDIATE  (RFC 9242) when the profile's proposals carry additional key exchanges (RFC 9370, ML-KEM or groups): one
+//                 exchange per key exchange the server chose, each renewing every IKE key (SKEYSEED(n) = prf(SK_d(n-1), SK(n) | Ni | Nr));
+//                 the IntAuth chain over them goes into both AUTH payloads' octets, and IKE_AUTH's message ID follows theirs
 //   IKE_AUTH      IDi, [CERT], CERTREQ, [IDr], [AUTH], CP (addresses, DNS, subnets, domain), SA, TSi, TSr
 //                 - EAP-MSCHAPv2 and EAP-TLS (RFC 5216, TLS 1.3 as RFC 9190 says, with this end's certificate): the server signs
 //                   first, the MSK then authenticates both ends (RFC 7296 2.16)
@@ -233,6 +236,9 @@ struct IkeSa {
   uint32_t next_request_id = 0, peer_request_id = 0;
   Datagrams response;   // the last response sent, for a retransmitted request
   bool has_response = false;
+  // RFC 9242 3.3.2: IntAuth_iN | IntAuth_rN | IKE_AUTH_MID, which both AUTH payloads sign, once IKE_INTERMEDIATE exchanges took place.
+  uint8_t int_auth[2 * 64 + 4] = {};
+  uint32_t int_auth_bytes = 0;
   uint8_t flags() const { return initiator ? kFlagInitiator : 0; }
 };
 
@@ -244,7 +250,7 @@ struct ChildSa {
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
-enum class Purpose : uint8_t { None, SaInit, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses };
+enum class Purpose : uint8_t { None, SaInit, Intermediate, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses };
 
 // An EAP-TLS conversation: the TLS client runs over a StreamPipe whose bytes travel in EAP-TLS fragments.
 struct EapTlsState {
@@ -306,6 +312,8 @@ class Ikev2Tunnel final : public IVpnTunnel {
   void begin_handshake();
   bool send_sa_init();
   void handle_sa_init_response(ConstByteView message, const Header& h);
+  bool start_additional_ke();
+  void handle_intermediate_response(const Payloads& p);
   bool send_auth();
   void handle_auth_response(const Payloads& p);
   bool handle_eap(ConstByteView eap);
@@ -446,6 +454,16 @@ class Ikev2Tunnel final : public IVpnTunnel {
   uint8_t ttls_ident_ = 0;
   ByteBuffer cookie_, message1_, message2_;
   bool reauthenticating_ = false;
+  // Additional key exchanges in IKE_INTERMEDIATE (RFC 9370, RFC 9242): the one in flight, the index of the next ADDKE to look at, the
+  // IntAuth chain so far (IntAuth_i, IntAuth_r) and the exchanges it covers.
+  UniquePointer<KeyExchange> addke_;
+  uint32_t addke_next_ = 0, int_auth_count_ = 0;
+  uint8_t int_auth_i_[64] = {}, int_auth_r_[64] = {};
+  // The message handle_ike() opened last, for IntAuth: its header, its Encrypted payload's second byte (the first fragment's), its first
+  // inner payload and its plaintext (valid while it is being handled).
+  uint8_t received_header_[kHeaderBytes] = {};
+  uint8_t received_sk_flags_ = 0, received_first_ = 0;
+  ConstByteView received_plain_;
   // EAP-TLS (the client certificate is identity_, below)
   UniquePointer<EapTlsState> eap_tls_;
   // MOBIKE
@@ -818,7 +836,7 @@ bool Ikev2Tunnel::send_sa_init() {
   if (cookie_.size()) {
     ok &= build_notify(&body_, 0, {}, kNotifyCookie, cookie_.view()) && chain.add(kPayloadNotify, body_.view());
   }
-  ok &= build_sa(&body_, kProtocolIke, ike_proposals_, {}, true) && chain.add(kPayloadSa, body_.view());
+  ok &= build_sa(&body_, kProtocolIke, ike_proposals_, {}, true, true) && chain.add(kPayloadSa, body_.view());
   uint8_t ke_head[4] = {0, 0, 0, 0};
   put16(ke_head, static_cast<uint32_t>(group_));
   ok &= chain.add2(kPayloadKe, ConstByteView(ke_head), dh_.public_value());
@@ -841,6 +859,10 @@ bool Ikev2Tunnel::send_sa_init() {
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionSourceIp, ConstByteView(source)) && chain.add(kPayloadNotify, body_.view());
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionDestinationIp, ConstByteView(destination)) && chain.add(kPayloadNotify, body_.view());
   if (fragmentation_) ok &= build_notify(&body_, 0, {}, kNotifyFragmentationSupported, {}) && chain.add(kPayloadNotify, body_.view());
+  // RFC 9370 2.2.1: additional key exchanges need IKE_INTERMEDIATE (RFC 9242 3.1), which this end asks for only then.
+  bool addke_offered = false;
+  for (uint32_t k = 0; k < ike_proposals_.count; ++k) addke_offered |= ike_proposals_.items[k].addke.any();
+  if (addke_offered) ok &= build_notify(&body_, 0, {}, kNotifyIntermediateExchangeSupported, {}) && chain.add(kPayloadNotify, body_.view());
   // (RFC 7427 4; 5: Identity, which Ed25519 signatures use, RFC 8420.)
   const uint8_t hashes[8] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512, 0, kHashIdentity};
   ok &= build_notify(&body_, 0, {}, kNotifySignatureHashAlgorithms, ConstByteView(hashes)) && chain.add(kPayloadNotify, body_.view());
@@ -942,7 +964,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   Suite suite;
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
-  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes) || suite.group != group_) {
+  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || suite.group != group_) {
     fail(TunnelError::Protocol, "the server chose an IKE proposal that was not offered");
     return;
   }
@@ -960,7 +982,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   nr_bytes_ = static_cast<uint32_t>(nonce->body.size());
   ByteView(nr_).first(nr_bytes_).copy_from(nonce->body);
   // NAT detection, now that SPIr is known.
-  bool saw_source = false, saw_destination = false, source_ok = false, destination_ok = false;
+  bool saw_source = false, saw_destination = false, source_ok = false, destination_ok = false, server_intermediate = false;
   server_fragmentation_ = false;
   server_hashes_ = 0;
   uint8_t hash_input[8 + 8 + 16 + 2];
@@ -987,9 +1009,16 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
       destination_ok |= n.data.size() == 20 && n.data.equals(ConstByteView(expect_destination));
     } else if (n.type == kNotifyFragmentationSupported) {
       server_fragmentation_ = fragmentation_;
+    } else if (n.type == kNotifyIntermediateExchangeSupported) {
+      server_intermediate = true;
     } else if (n.type == kNotifySignatureHashAlgorithms) {
       for (uint64_t k = 0; k + 1 < n.data.size(); k += 2) server_hashes_ |= hash_bit(static_cast<uint16_t>(get16(n.data.data() + k)));
     }
+  }
+  // RFC 9370 2.2.1: additional key exchanges only with IKE_INTERMEDIATE agreed.
+  if (suite.has_addke() && !server_intermediate) {
+    fail(TunnelError::Protocol, "the server chose additional key exchanges without agreeing to IKE_INTERMEDIATE");
+    return;
   }
   const bool nat_t = saw_source && saw_destination;
   local_nat_ = nat_t && !destination_ok;
@@ -1034,12 +1063,122 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   l << "IKEv2: IKE SA proposal " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) l << "/" << integrity_name(suite.integrity);
   l << ", " << prf_name(suite.prf) << ", " << dh_name(suite.group);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(suite.addke[x]);
   if (transport_.encapsulated()) {
     l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "; UDP encapsulation forced") << ", NAT-T port ";
     l.num(nat_port_);
   }
   log(l.view());
-  (void)send_auth();
+  addke_next_ = int_auth_count_ = 0;
+  (void)start_additional_ke();
+}
+
+// ---------------------------------------------------------------- IKE_INTERMEDIATE (RFC 9242) with additional key exchanges (RFC 9370)
+
+// The next additional key exchange the server chose, in the order of their transform types (RFC 9370 2.2.2), in an IKE_INTERMEDIATE
+// exchange: HDR, SK {KEi(n)}. Once they are all done (or there were none), IKE_AUTH, whose message ID follows theirs (RFC 9242 3.2).
+bool Ikev2Tunnel::start_additional_ke() {
+  IkeSa& sa = *ike_;
+  while (addke_next_ < kMaxAdditionalKe && sa.suite.addke[addke_next_] == ikev2_id::kKeNone) ++addke_next_;
+  if (addke_next_ >= kMaxAdditionalKe) {
+    addke_ = UniquePointer<KeyExchange>();
+    sa.int_auth_bytes = 0;
+    if (int_auth_count_) {
+      // IntAuth = IntAuth_iN | IntAuth_rN | IKE_AUTH_MID (RFC 9242 3.3.2).
+      ByteView(sa.int_auth).first(sa.prf_bytes).copy_from(ConstByteView(int_auth_i_, sa.prf_bytes));
+      ByteView(sa.int_auth).subview(sa.prf_bytes, sa.prf_bytes).copy_from(ConstByteView(int_auth_r_, sa.prf_bytes));
+      put32(sa.int_auth + 2 * sa.prf_bytes, sa.next_request_id);
+      sa.int_auth_bytes = 2 * sa.prf_bytes + 4;
+    }
+    return send_auth();
+  }
+  if (!addke_) addke_ = UniquePointer<KeyExchange>::make(alloc_);
+  if (!addke_ || !addke_->generate(sa.suite.addke[addke_next_], *env_.random)) [[unlikely]] {
+    fail(TunnelError::Internal, "no key for the additional key exchange");
+    return false;
+  }
+  build_.clear();
+  ChainBuilder chain(build_);
+  uint8_t ke_head[4] = {0, 0, 0, 0};
+  put16(ke_head, addke_->method());
+  if (!chain.add2(kPayloadKe, ConstByteView(ke_head), addke_->public_value())) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return false;
+  }
+  // IntAuth_i(n) = prf(SK_pi(n), IntAuth_i(n-1) | A | P) with the keys that protect this exchange (RFC 9242 3.3.1).
+  Header h;
+  h.spi_i = sa.spi_i;
+  h.spi_r = sa.spi_r;
+  h.exchange = kExchangeIntermediate;
+  h.flags = sa.flags();
+  h.message_id = sa.next_request_id;
+  uint8_t header[kHeaderBytes];
+  write_header(h, header);
+  uint8_t next[crypto::kMaxHashSize];
+  if (!intermediate_auth(sa.suite.prf, ConstByteView(sa.sk_pi, sa.prf_bytes), int_auth_count_ ? ConstByteView(int_auth_i_, sa.prf_bytes) : ConstByteView(),
+                         ConstByteView(header), 0, chain.first(), build_.view(), next)) [[unlikely]] {
+    fail(TunnelError::Internal, "an IKE_INTERMEDIATE message could not be made");
+    return false;
+  }
+  ByteView(int_auth_i_).first(sa.prf_bytes).copy_from(ConstByteView(next, sa.prf_bytes));
+  return send_request(sa, Purpose::Intermediate, kExchangeIntermediate, chain.first(), build_.view());
+}
+
+void Ikev2Tunnel::handle_intermediate_response(const Payloads& p) {
+  IkeSa& sa = *ike_;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || !notify_is_error(n.type)) continue;
+    Line l;
+    l << "the server refused the additional key exchange: " << notify_name(n.type);
+    fail(TunnelError::Protocol, l.view());
+    return;
+  }
+  // RFC 9370 2.2.2: exactly one KE, of the method negotiated for this exchange.
+  const Payload* ke = p.find(kPayloadKe);
+  if (!addke_ || !ke || p.count_of(kPayloadKe) != 1 || ke->body.size() < 4 || get16(ke->body.data()) != addke_->method() ||
+      ke->body.size() - 4 != addke_->peer_bytes()) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's additional key exchange is malformed");
+    return;
+  }
+  // IntAuth_r(n) with the keys that protected this exchange, before they change.
+  uint8_t next[crypto::kMaxHashSize];
+  if (!intermediate_auth(sa.suite.prf, ConstByteView(sa.sk_pr, sa.prf_bytes), int_auth_count_ ? ConstByteView(int_auth_r_, sa.prf_bytes) : ConstByteView(),
+                         ConstByteView(received_header_), received_sk_flags_, received_first_, received_plain_, next)) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's IKE_INTERMEDIATE answer is too large");
+    return;
+  }
+  ByteView(int_auth_r_).first(sa.prf_bytes).copy_from(ConstByteView(next, sa.prf_bytes));
+  ++int_auth_count_;
+  uint8_t shared[KeyExchange::kMaxSharedBytes];
+  const uint32_t shared_bytes = addke_->shared_bytes();
+  const bool agreed = addke_->complete(ke->body.subview(4), ByteView(shared));
+  const uint16_t method = addke_->method();
+  addke_->wipe();
+  if (!agreed) [[unlikely]] {
+    wipe_bytes(ByteView(shared));
+    fail(TunnelError::Protocol, "the server's additional key exchange value is invalid");
+    return;
+  }
+  // SKEYSEED(n) = prf(SK_d(n-1), SK(n) | Ni | Nr); then every SK_* from prf+(SKEYSEED(n), Ni | Nr | SPIi | SPIr) (RFC 9370 2.2.2).
+  uint8_t sk_d[64];
+  ByteView(sk_d).first(sa.prf_bytes).copy_from(ConstByteView(sa.sk_d, sa.prf_bytes));
+  const bool derived = derive_ike(sa, sa.suite.prf, ConstByteView(sk_d, sa.prf_bytes), ConstByteView(shared, shared_bytes), ConstByteView(ni_),
+                                  ConstByteView(nr_, nr_bytes_), ConstByteView(ni_), ConstByteView(nr_, nr_bytes_));
+  wipe_bytes(ByteView(shared));
+  wipe_bytes(ByteView(sk_d));
+  if (!derived) [[unlikely]] {
+    fail(TunnelError::Internal, "the IKE keys could not be made");
+    return;
+  }
+  Line l;
+  l << "IKEv2: additional key exchange ";
+  l.num(addke_next_ + 1);
+  l << " (" << ke_method_name(method) << ") done; new IKE keys";
+  log(l.view());
+  ++addke_next_;
+  (void)start_additional_ke();
 }
 
 // ---------------------------------------------------------------- IKE_AUTH
@@ -1087,7 +1226,7 @@ bool Ikev2Tunnel::auth_octets(const IkeSa& sa, bool ours, ConstByteView id_body,
   uint8_t mac[crypto::kMaxHashSize];
   prf(sa.suite.prf, ConstByteView(ours ? sa.sk_pi : sa.sk_pr, sa.prf_bytes), id_body, mac);
   const bool ok = out->append(ours ? message1_.view() : message2_.view()) && out->append(ours ? ConstByteView(nr_, nr_bytes_) : ConstByteView(ni_)) &&
-                  out->append(ConstByteView(mac, sa.prf_bytes));
+                  out->append(ConstByteView(mac, sa.prf_bytes)) && out->append(ConstByteView(sa.int_auth, sa.int_auth_bytes));   // (RFC 9242 3.3.2)
   return ok;
 }
 
@@ -2702,6 +2841,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
 
 void Ikev2Tunnel::wipe_handshake() {
   dh_.wipe();
+  addke_ = UniquePointer<KeyExchange>();
   wipe_bytes(ByteView(auth_challenge_));
   wipe_bytes(ByteView(peer_challenge_));
   wipe_bytes(ByteView(nt_response_));
@@ -2813,6 +2953,11 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
     if (r != 1) return;
     chain = joined_.view();
   }
+  // (for IntAuth, RFC 9242 3.3.2: a fragmented message counts as if it had come whole, with its first fragment's Encrypted payload flags)
+  ByteView(received_header_).copy_from(message.first(kHeaderBytes));
+  if (outer.items[0].type == kPayloadSk || get16(outer.items[0].body.data()) == 1) received_sk_flags_ = message[kHeaderBytes + 1];
+  received_first_ = first;
+  received_plain_ = chain;
   Payloads p;
   last_received_ms_ = env_.transport->now_ms();
   if (!parse_chain(first, chain, &p)) {
@@ -2838,6 +2983,7 @@ void Ikev2Tunnel::handle_response(IkeSa& sa, const Header&, const Payloads& p) {
   const Purpose purpose = pending_.purpose;
   pending_.purpose = Purpose::None;
   switch (purpose) {
+    case Purpose::Intermediate: handle_intermediate_response(p); break;
     case Purpose::Auth: handle_auth_response(p); break;
     case Purpose::AuthFinal: handle_auth_final(p); break;
     case Purpose::Dpd: break;
@@ -3329,7 +3475,8 @@ bool Ikev2Tunnel::send_delete_ike(IkeSa& sa) {
 void Ikev2Tunnel::timers() {
   const uint64_t now = env_.transport->now_ms();
   if (pending_.purpose != Purpose::None && now >= pending_.next_ms) {
-    const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Auth || pending_.purpose == Purpose::AuthFinal;
+    const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Intermediate || pending_.purpose == Purpose::Auth ||
+                           pending_.purpose == Purpose::AuthFinal;
     if (handshake) {
       if (pending_.tries >= retransmit_tries_) {
         if (pending_.purpose == Purpose::SaInit) fail(TunnelError::Unreachable, "the server does not answer IKE");
@@ -3419,7 +3566,10 @@ void Ikev2Tunnel::timers() {
     } else if (want_rekey_ike_) {
       want_rekey_ike_ = false;
       ike_rekey_at_ms_ = 0;
-      if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
+      // An IKE SA made with additional key exchanges is not rekeyed with CREATE_CHILD_SA, which would need them again in
+      // IKE_FOLLOWUP_KE (RFC 9370 2.2.4, not done here): it is replaced by reauthentication, whose IKE_INTERMEDIATE exchanges run them.
+      if (ike_->suite.has_addke()) reauth_at_ms_ = now;
+      else if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
     } else if (want_rekey_child_ && current_) {
       want_rekey_child_ = false;
       current_->rekey_at_ms = 0;

@@ -25,7 +25,9 @@
 // UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own), redirects (RFC 5685: in
 // IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE or LZS (RFC 3173, RFC 2394, RFC 2395; LZS
 // here is a separate brute-force coder written from the RFC grammar, so that the client's is checked against another). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
-// HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP.
+// HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP. Additional key exchanges (RFC 9370:
+// ML-KEM, which this end encapsulates to, or a group) run in IKE_INTERMEDIATE exchanges (RFC 9242) whose IntAuth chain the AUTH
+// payloads cover; it can also answer without IKE_INTERMEDIATE, leave the choices out, or tamper with them.
 #pragma once
 #include "IpsecTestServer.hpp"
 #include "OpenConnectTestTls.hpp"
@@ -33,6 +35,7 @@
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
+#include "Crypto/MlKem.hpp"
 #include "Media/Zlib.hpp"
 #include <functional>
 
@@ -202,6 +205,15 @@ struct Ikev2ServerConfig {
   std::vector<uint8_t> ipcomp_transforms = {2, 3};   // what this end takes, best first (2 DEFLATE, 3 LZS)
   bool ipcomp_answer_unoffered = false;              // answer with transform 4 (LZJH), whatever was offered
   bool ipcomp_compress = true;         // compress what goes to the client (else only decompress)
+  // Additional key exchanges (RFC 9370) in IKE_INTERMEDIATE (RFC 9242)
+  std::vector<uint16_t> addke;         // what this end wants for ADDKE1, ADDKE2, ...: 35..37 ML-KEM, a group, 0 NONE (a type it does not name: NONE)
+  bool intermediate = true;            // knows RFC 9242 / RFC 9370 (else a proposal with ADDKE transforms is skipped, RFC 9370 2.2.1)
+  bool intermediate_notify = true;     // answers INTERMEDIATE_EXCHANGE_SUPPORTED (when it does)
+  bool addke_omit = false;             // leaves the additional key exchanges out of its answer (as if it chose NONE without saying so)
+  // 1: an IKE_INTERMEDIATE answer with a payload its own IntAuth leaves out (an attacker who has the IKE keys changed it on the way);
+  // 2: the same, and the client's AUTH is let through (so that the client must find it); 3: a KE of the wrong length;
+  // 4: a KE of another method; 5: INVALID_SYNTAX instead of a KE
+  int tamper_intermediate = 0;
 };
 
 class Ikev2Server {
@@ -228,6 +240,17 @@ class Ikev2Server {
   int eap_resumptions = 0;        // EAP-TLS sessions resumed (over every connection)
   int gtc_rounds = 0, md5_rounds = 0;
   Bytes last_esp_out;
+  int intermediates = 0;                  // IKE_INTERMEDIATE exchanges answered with a KE
+  bool client_intermediate = false;       // the client's IKE_SA_INIT carried INTERMEDIATE_EXCHANGE_SUPPORTED
+  std::vector<uint16_t> client_addke;     // what the first client proposal with additional key exchanges offered: ADDKE n method m as n * 100 + m
+  std::vector<uint16_t> addke_chosen;     // what this end chose, ADDKE1 first (0: NONE); empty: no additional key exchanges
+  uint32_t auth_mid = 0;                  // the message ID of the first IKE_AUTH request
+
+  // A chosen SA payload as this server writes them (for the parser tests).
+  static Bytes make_sa_chosen(uint8_t number, uint8_t protocol, const Bytes& spi, uint16_t enc, uint16_t bits, uint16_t integ, uint16_t prf,
+                              uint16_t group, bool esn_none, const std::vector<std::pair<uint8_t, uint16_t>>& extra) {
+    return sa_chosen(number, protocol, spi, enc, bits, integ, prf, group, esn_none, extra);
+  }
 
   Ikev2Server(vpntest::VpnBed& bed, Ikev2ServerConfig config, bool v6 = false) : bed_(bed), cfg_(config), random_(77), v6_(v6) {
     sockets_.open(bed.lan.b, v6);
@@ -411,7 +434,11 @@ class Ikev2Server {
   // fragments being collected (RFC 7383)
   std::vector<Bytes> frag_pieces_;
   uint32_t frag_mid_ = UINT32_MAX;
-  uint8_t frag_first_ = 0;
+  uint8_t frag_first_ = 0, frag_flags_ = 0;
+  // IKE_INTERMEDIATE: the next ADDKE index, the IntAuth chain and the exchanges it covers
+  size_t addke_at_ = 0;
+  int int_count_ = 0;
+  Bytes int_i_, int_r_;
   // EAP-TLS
   std::unique_ptr<octest::TlsServer> tls12_;
   std::unique_ptr<vpntest::TlsServer> tls13_;
@@ -788,12 +815,13 @@ class Ikev2Server {
   }
   // One proposal with exactly the transforms given.
   static Bytes sa_chosen(uint8_t number, uint8_t protocol, const Bytes& spi, uint16_t enc, uint16_t bits, uint16_t integ, uint16_t prf, uint16_t group,
-                         bool esn_none = true) {
+                         bool esn_none = true, const std::vector<std::pair<uint8_t, uint16_t>>& extra = {}) {
     std::vector<Bytes> ts;
     ts.push_back(transform(1, enc, enc == 28 ? 0 : bits, false));
     if (prf && protocol == 1) ts.push_back(transform(2, prf, 0, false));
     if (integ) ts.push_back(transform(3, integ, 0, false));
     if (group) ts.push_back(transform(4, group, 0, false));
+    for (const auto& x : extra) ts.push_back(transform(x.first, x.second, 0, false));
     if (protocol == 3 && esn_none) ts.push_back(transform(5, 0, 0, false));
     ts.back()[0] = 0;
     Bytes p{0, 0, 0, 0, number, protocol, static_cast<uint8_t>(spi.size()), static_cast<uint8_t>(ts.size())};
@@ -803,10 +831,27 @@ class Ikev2Server {
     p[3] = static_cast<uint8_t>(p.size());
     return p;
   }
+  // The additional key exchanges this end takes from `o` (RFC 9370 2.2.1): for each type offered, the method it wants if offered, or
+  // NONE if offered; false if a type cannot be answered (then the proposal is skipped). Types not offered stay out of *chosen.
+  bool choose_addke(const Offer& o, std::vector<std::pair<uint8_t, uint16_t>>* chosen) const {
+    chosen->clear();
+    for (uint8_t type = 6; type <= 12; ++type) {
+      if (!o.has_type(type)) continue;
+      const size_t at = type - 6u;
+      const uint16_t want = at < cfg_.addke.size() ? cfg_.addke[at] : 0;
+      if (!o.has(type, want)) return false;
+      chosen->push_back({type, want});
+    }
+    return true;
+  }
   const Offer* choose_ike(const std::vector<Offer>& offers, bool* group_offered) const {
     *group_offered = false;
     for (const Offer& o : offers) {
       if (o.protocol != 1) continue;
+      bool any_addke = false;
+      for (uint8_t type = 6; type <= 12; ++type) any_addke |= o.has_type(type);
+      std::vector<std::pair<uint8_t, uint16_t>> chosen;
+      if (any_addke && (!cfg_.intermediate || !client_intermediate || !choose_addke(o, &chosen))) continue;
       const bool enc = o.has(1, cfg_.ike_enc, cfg_.ike_key_bits), prf = o.has(2, 5), integ = gcm() ? true : o.has(3, 12);
       if (enc && prf && integ) {
         if (o.has(4, cfg_.group)) {
@@ -939,7 +984,11 @@ class Ikev2Server {
   // ---- AUTH
   Bytes octets(bool client, const Bytes& id_body) const {
     const Bytes mac = hmac(crypto::HashKind::Sha256, client ? sa_->sk_pi : sa_->sk_pr, id_body);
-    return cat({client ? msg1_ : msg2_, client ? nr_ : ni_, mac});
+    if (int_count_ == 0) return cat({client ? msg1_ : msg2_, client ? nr_ : ni_, mac});
+    // RFC 9242 3.3.2: | IntAuth_iN | IntAuth_rN | IKE_AUTH_MID, the message ID this end expects the first IKE_AUTH to have.
+    Bytes mid;
+    w32(mid, static_cast<uint32_t>(int_count_ + 1));
+    return cat({client ? msg1_ : msg2_, client ? nr_ : ni_, mac, int_i_, int_r_, mid});
   }
   static Bytes shared_key_auth(const Bytes& key, const Bytes& octets) {
     const char* pad = "Key Pad for IKEv2";
@@ -1042,6 +1091,9 @@ class Ikev2Server {
       if (r16(&i.second[2]) == 16406) client_redirect_supported = true;
       if (r16(&i.second[2]) == 16408) redirected_from.assign(i.second.begin() + 4, i.second.end());
     }
+    client_intermediate = false;
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16438) client_intermediate = true;
     const bool may_redirect = client_redirect_supported || !redirected_from.empty();
     if (cfg_.redirect == Ikev2ServerConfig::Redirect::SaInit && may_redirect && cfg_.redirect_times > 0) {
       if (const Bytes* ni = find(p, 40)) {
@@ -1101,6 +1153,23 @@ class Ikev2Server {
     nr_.assign(32, 0);
     random_.fill(ByteView(nr_.data(), nr_.size()));
     derive_ike(*sa_, hmac(crypto::HashKind::Sha256, cat({ni_, nr_}), shared), ni_, nr_);
+    std::vector<std::pair<uint8_t, uint16_t>> addke;
+    if (!choose_addke(*chosen, &addke)) return;
+    addke_chosen.clear();
+    for (const auto& x : addke) {
+      addke_chosen.resize(x.first - 5u, 0);
+      addke_chosen[x.first - 6u] = x.second;
+    }
+    client_addke.clear();
+    for (const Offer& o : offers)
+      if (client_addke.empty())
+        for (const auto& t : o.transforms)
+          if (t.first >= 6 && t.first <= 12) client_addke.push_back(static_cast<uint16_t>((t.first - 5u) * 100u + t.second.first));
+    if (cfg_.addke_omit) addke.clear(), addke_chosen.clear();
+    addke_at_ = 0;
+    int_count_ = 0;
+    int_i_.clear();
+    int_r_.clear();
     // NAT detection.
     auto nat_hash = [&](uint64_t spi_r, const IpAddress& a, uint16_t port) {
       Bytes in;
@@ -1126,7 +1195,7 @@ class Ikev2Server {
     const IpAddress self = v6_ ? IpAddress(bed_.lan.b.configuration6().link_local) : IpAddress(bed_.lan.b.configuration().address);
     Chain c;
     Bytes spi_none;
-    c.add(33, sa_chosen(chosen->number, 1, spi_none, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group));
+    c.add(33, sa_chosen(chosen->number, 1, spi_none, cfg_.ike_enc, cfg_.ike_key_bits, gcm() ? 0 : 12, 5, cfg_.group, true, addke));
     Bytes kep;
     w16(kep, cfg_.group);
     w16(kep, 0);
@@ -1142,6 +1211,7 @@ class Ikev2Server {
     c.add(41, n);
     if (cfg_.fragmentation) c.add(41, Bytes{0, 0, 0x40, 0x2e});
     if (cfg_.rfc7427) c.add(41, Bytes{0, 0, 0x40, 0x2f, 0, 2, 0, 3, 0, 4});
+    if (cfg_.intermediate && cfg_.intermediate_notify && client_intermediate) c.add(41, notify(16438));
     const Bytes body = c.bytes();
     msg1_ = m;
     msg2_ = header(spi_i, sa_->spi_r, c.first(), 34, 0x20, 0, static_cast<uint32_t>(28 + body.size()));
@@ -1149,9 +1219,104 @@ class Ikev2Server {
     sockets_.send_ike(msg2_, client_, from_port, on_natt_);
   }
 
+  // ---- IKE_INTERMEDIATE (RFC 9242) with additional key exchanges (RFC 9370)
+  size_t next_addke() const {
+    size_t i = addke_at_;
+    while (i < addke_chosen.size() && addke_chosen[i] == 0) ++i;
+    return i;
+  }
+  // RFC 9242 3.3.2: A | P of one IKE_INTERMEDIATE message as if it came whole, without IV, padding and ICV.
+  static Bytes intermediate_octets(const Bytes& header28, uint8_t first, uint8_t flags, const Bytes& plain) {
+    Bytes a(header28.begin(), header28.begin() + 28);
+    a[16] = 46;
+    const uint32_t total = static_cast<uint32_t>(28 + 4 + plain.size());
+    for (int k = 0; k < 4; ++k) a[24 + k] = static_cast<uint8_t>(total >> (24 - 8 * k));
+    a.push_back(first);
+    a.push_back(flags);
+    w16(a, static_cast<uint32_t>(4 + plain.size()));
+    append(a, plain);
+    return a;
+  }
+  void intermediate(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p, const Bytes& plain, uint8_t first, uint8_t flags) {
+    const uint32_t mid = r32(m.data() + 20);
+    const size_t at = next_addke();
+    const Bytes* ke = find(p, 34);
+    auto refuse = [&](uint16_t type) {
+      Chain c;
+      Bytes n{0, 0};
+      w16(n, type);
+      c.add(41, n);
+      respond(*sa_, 43, mid, c);
+    };
+    if (at >= addke_chosen.size() || !ke || ke->size() < 4 || r16(ke->data()) != addke_chosen[at]) {
+      refuse(7);
+      return;
+    }
+    const uint16_t method = addke_chosen[at];
+    const Bytes peer(ke->begin() + 4, ke->end());
+    // IntAuth_i with the keys of this exchange.
+    int_i_ = hmac(crypto::HashKind::Sha256, sa_->sk_pi, cat({int_i_, intermediate_octets(m, first, flags, plain)}));
+    Bytes answer, shared;
+    if (method >= 35 && method <= 37) {
+      const crypto::MlKemParameterSet set = method == 35 ? crypto::MlKemParameterSet::MlKem512 : method == 36 ? crypto::MlKemParameterSet::MlKem768
+                                                                                                             : crypto::MlKemParameterSet::MlKem1024;
+      answer.assign(crypto::mlkem_ciphertext_size(set), 0);
+      shared.assign(32, 0);
+      // (FIPS 203 7.2: an encapsulation key that fails the checks is refused with INVALID_SYNTAX, draft-ietf-ipsecme-ikev2-mlkem)
+      if (!crypto::mlkem_encaps(set, random_, view(peer), ByteView(shared.data(), 32), ByteView(answer.data(), answer.size()))) {
+        refuse(7);
+        return;
+      }
+    } else {
+      ServerDh dh;
+      if (!dh.generate(method, random_)) {
+        refuse(7);
+        return;
+      }
+      shared = dh.shared(peer);
+      answer = dh.pub;
+      if (shared.empty()) {
+        refuse(7);
+        return;
+      }
+    }
+    if (cfg_.tamper_intermediate == 5) {
+      refuse(7);
+      return;
+    }
+    Bytes kep;
+    w16(kep, cfg_.tamper_intermediate == 4 ? static_cast<uint16_t>(method == 36 ? 37 : 36) : method);
+    w16(kep, 0);
+    append(kep, answer);
+    if (cfg_.tamper_intermediate == 3) kep.pop_back();
+    Chain c;
+    c.add(34, kep);
+    const Bytes honest = c.bytes();
+    const uint8_t honest_first = c.first();
+    if (cfg_.tamper_intermediate == 1 || cfg_.tamper_intermediate == 2) c.add(43, Bytes{'p', 'a', 't', 'c', 'h', 'e', 'd'});
+    // IntAuth_r over the answer as this end means it (a tampered copy differs from what the client sees).
+    const Bytes rh = header(sa_->spi_i, sa_->spi_r, 46, 43, 0x20, mid, 0);
+    int_r_ = hmac(crypto::HashKind::Sha256, sa_->sk_pr, cat({int_r_, intermediate_octets(rh, honest_first, 0, honest)}));
+    respond(*sa_, 43, mid, c, true);
+    ++intermediates;
+    ++int_count_;
+    addke_at_ = at + 1;
+    // SKEYSEED(n) = prf(SK_d(n-1), SK(n) | Ni | Nr), and new SK_* (RFC 9370 2.2.2).
+    derive_ike(*sa_, hmac(crypto::HashKind::Sha256, sa_->sk_d, cat({shared, ni_, nr_})), ni_, nr_);
+  }
+
   // ---- IKE_AUTH
   void ike_auth(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
     const uint32_t mid = r32(m.data() + 20);
+    if (next_addke() < addke_chosen.size()) {
+      // (IKE_AUTH before every additional key exchange is done)
+      ++auth_failures;
+      Chain c;
+      c.add(41, Bytes{0, 0, 0, 7});
+      respond(*sa_, 35, mid, c);
+      return;
+    }
+    if (!find(p, 48) && find(p, 35)) auth_mid = mid;
     if (const Bytes* eap = find(p, 48)) {
       handle_eap(mid, *eap);
       return;
@@ -1214,6 +1379,7 @@ class Ikev2Server {
     bool ok = false;
     if (cfg_.auth == Ikev2ServerConfig::Auth::Psk) {
       ok = auth && *auth == cat({Bytes{2, 0, 0, 0}, shared_key_auth(Bytes(cfg_.psk.begin(), cfg_.psk.end()), octets(true, idi_))});
+      ok |= cfg_.tamper_intermediate == 2 && auth != nullptr;
     } else {
       const Bytes* cert = find(p, 37);
       ok = auth && cert && cert->size() > 1 && verify_client_signature(Bytes(cert->begin() + 1, cert->end()), *auth);
@@ -2009,7 +2175,7 @@ class Ikev2Server {
       }
       if (number == 0 || number > frag_pieces_.size()) return;
       frag_pieces_[number - 1] = plain;
-      if (number == 1) frag_first_ = first;
+      if (number == 1) frag_first_ = first, frag_flags_ = m[29];
       for (const Bytes& piece : frag_pieces_)
         if (piece.empty()) return;
       plain.clear();
@@ -2024,7 +2190,8 @@ class Ikev2Server {
       return;
     }
     sa->expect = mid + 1;
-    if (exchange == 35 && sa == sa_.get()) ike_auth(m, p);
+    if (exchange == 43 && sa == sa_.get()) intermediate(m, p, plain, first, m[16] == 53 ? frag_flags_ : m[29]);
+    else if (exchange == 35 && sa == sa_.get()) ike_auth(m, p);
     else if (exchange == 36 && sa == sa_.get()) create_child(m, p);
     else if (exchange == 37) informational(*sa, m, p);
   }

@@ -54,6 +54,14 @@
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
 //                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only).
+//                       IKEv2 additional key exchanges (RFC 9370), for a key that a quantum computer breaking the group cannot
+//                       recover: "ke1_<method>" .. "ke7_<method>" in a proposal, the method mlkem512, mlkem768, mlkem1024 (ML-KEM,
+//                       FIPS 203, as draft-ietf-ipsecme-ikev2-mlkem uses it) or a group above, several per number to let the server
+//                       choose, and "keN_none" to make one optional: "aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none".
+//                       They run in IKE_INTERMEDIATE exchanges (RFC 9242) after IKE_SA_INIT, each one renewing the IKE keys, and both
+//                       AUTH payloads cover them. A server that chooses NONE, or does not know them, is taken only when every one it
+//                       left out was optional (such a proposal is also offered without them). An IKE SA made with them is renewed by
+//                       reauthentication rather than rekeyed (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not done); ESP proposals take none.
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
 //                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with
