@@ -161,6 +161,9 @@ struct Ikev2ServerConfig {
   // IKEv2 over TCP (RFC 9329): listen on TCP 4500; ignore everything over UDP (a network that blocks it).
   bool tcp = false;
   bool block_udp = false;
+  // Childless IKEv2 (RFC 6023): announce CHILDLESS_IKEV2_SUPPORTED and answer an IKE_AUTH without SA and TS with the IKE SA alone.
+  bool childless = false;
+  bool childless_first_child_refused = false;   // refuse the first CREATE_CHILD_SA after it (NO_PROPOSAL_CHOSEN)
   bool rfc7427 = true;                 // announce SIGNATURE_HASH_ALGORITHMS and sign with method 14 (else method 1)
   bool give_ipv6 = true;
   std::vector<std::string> more_domains;   // INTERNAL_DNS_DOMAIN attributes after "corp.example.test" (split DNS, RFC 8598)
@@ -242,16 +245,24 @@ class Ikev2Server {
   // that came while UDP was blocked, keepalives seen over TCP.
   int tcp_connections = 0, tcp_ike_in = 0, tcp_esp_in = 0, udp_blocked = 0;
   bool tcp_bad_prefix = false;
+  int childless_auths = 0, first_children = 0, ttls_password_changes = 0;
+  uint8_t ttls_ident_ = 0;
+  uint16_t first_child_group = 0;   // the KE group of the CREATE_CHILD_SA that made the first ESP SA (0: none)
   bool over_tcp() const { return on_tcp_; }
   // Drops the TCP connection at once (a reset), as a NAT or middlebox that forgets it would.
   void break_tcp() {
     if (tcp_conn_) tcp_conn_->abort();
     tcp_conn_ = SharedPointer<ITcpSocket>();
+    tcp_out_.clear();
+  }
+  // Writes bytes as they are into the TCP stream (frames made by hand, truncated or damaged ones).
+  void send_raw_tcp(const Bytes& b) {
+    append(tcp_out_, b);
+    tcp_flush();
   }
   // Sends a frame with a length of 0 (RFC 9329 3: the client must drop the connection).
   void send_bad_tcp_length() {
-    const uint8_t zero[2] = {0, 0};
-    if (tcp_conn_) tcp_conn_->send(ConstByteView(zero));
+    send_raw_tcp(Bytes{0, 0});
   }
   Ikev2ServerConfig& config() { return cfg_; }
   Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
@@ -292,18 +303,22 @@ class Ikev2Server {
 
   // ---- IKE over TCP (RFC 9329), written from the RFC: "IKETCP", then 2-byte lengths (counting themselves); IKE behind four zero bytes.
   SharedPointer<ITcpSocket> tcp_listen_, tcp_conn_;
-  Bytes tcp_in_;
+  Bytes tcp_in_, tcp_out_;
   bool tcp_prefix_ok_ = false, on_tcp_ = false;
   void tcp_frame(const Bytes& marker, const Bytes& m) {
     if (!tcp_conn_ || !tcp_conn_->is_connected()) return;
-    Bytes f;
-    w16(f, static_cast<uint32_t>(2 + marker.size() + m.size()));
-    append(f, marker);
-    append(f, m);
-    size_t at = 0;
-    for (int spins = 0; at < f.size() && spins < 1000; ++spins) {
-      at += tcp_conn_->send(ConstByteView(f.data() + at, f.size() - at));
-      if (at < f.size()) bed_.lan.b.poll();
+    // (queued whole, so that frames never interleave when the socket takes only part)
+    w16(tcp_out_, static_cast<uint32_t>(2 + marker.size() + m.size()));
+    append(tcp_out_, marker);
+    append(tcp_out_, m);
+    tcp_flush();
+  }
+  void tcp_flush() {
+    for (int spins = 0; tcp_conn_ && !tcp_out_.empty() && spins < 1000; ++spins) {
+      const size_t n = tcp_conn_->send(ConstByteView(tcp_out_.data(), tcp_out_.size()));
+      tcp_out_.erase(tcp_out_.begin(), tcp_out_.begin() + n);
+      if (!tcp_out_.empty()) bed_.lan.b.poll();
+      if (n == 0) break;
     }
   }
   void out_ike(const Bytes& m, const IpAddress& to, uint16_t port, bool natt) {
@@ -325,10 +340,12 @@ class Ikev2Server {
       if (tcp_conn_) tcp_conn_->abort();
       tcp_conn_ = c;
       tcp_in_.clear();
+      tcp_out_.clear();
       tcp_prefix_ok_ = false;
       ++tcp_connections;
     }
     if (!tcp_conn_) return;
+    tcp_flush();
     uint8_t chunk[4096];
     for (uint32_t n; (n = tcp_conn_->receive(ByteView(chunk))) > 0;) tcp_in_.insert(tcp_in_.end(), chunk, chunk + n);
     if (!tcp_prefix_ok_) {
@@ -1321,6 +1338,7 @@ class Ikev2Server {
     if (cfg_.fragmentation) c.add(41, Bytes{0, 0, 0x40, 0x2e});
     if (cfg_.rfc7427) c.add(41, Bytes{0, 0, 0x40, 0x2f, 0, 2, 0, 3, 0, 4});
     if (cfg_.intermediate && cfg_.intermediate_notify && client_intermediate) c.add(41, notify(16438));
+    if (cfg_.childless) c.add(41, notify(16418));
     const Bytes body = c.bytes();
     msg1_ = m;
     msg2_ = header(spi_i, sa_->spi_r, c.first(), 34, 0x20, 0, static_cast<uint32_t>(28 + body.size()));
@@ -1451,7 +1469,16 @@ class Ikev2Server {
     idi_ = *idi;
     client_identity.assign(idi_.begin() + 4, idi_.end());
     cp_requested_ = find(p, 47) != nullptr;
+    sa_req_.clear();
     if (const Bytes* sa = find(p, 33)) sa_req_ = *sa;
+    if (sa_req_.empty() && !cfg_.childless) {
+      // (RFC 6023 3: a childless IKE_AUTH to a server that did not announce it: INVALID_SYNTAX)
+      ++auth_failures;
+      Chain c;
+      c.add(41, Bytes{0, 0, 0, 7});
+      respond(*sa_, 35, mid, c);
+      return;
+    }
     if (const Bytes* t = find(p, 44)) tsi_req_ = *t;
     if (const Bytes* t = find(p, 45)) tsr_req_ = *t;
     client_mobike = false;
@@ -1533,6 +1560,11 @@ class Ikev2Server {
       c.add(41, n);
     }
     if (cp_requested_) c.add(47, cp_reply());
+    if (sa_req_.empty()) {
+      // RFC 6023 2: the IKE SA alone; the ESP SA comes in a CREATE_CHILD_SA.
+      ++childless_auths;
+      return;
+    }
     const std::vector<Offer> offers = parse_sa(sa_req_);
     const Offer* chosen = choose_esp(offers);
     if (!chosen) {
@@ -1995,7 +2027,8 @@ class Ikev2Server {
       return;
     }
     // The AVPs (code, flags, length, [vendor], data, padding).
-    Bytes challenge_avp, response_avp;
+    Bytes challenge_avp, response_avp, cpw_avp;
+    std::vector<Bytes> nt_enc_pw;   // MS-CHAP-NT-Enc-PW pieces, in the order they came
     for (size_t at = 0; at + 8 <= app.size();) {
       const uint32_t code = r32(app.data() + at);
       const uint8_t flags = app[at + 4];
@@ -2012,7 +2045,45 @@ class Ikev2Server {
       }
       if (vendor == 311 && code == 11) challenge_avp = data;
       if (vendor == 311 && code == 25) response_avp = data;
+      if (vendor == 311 && code == 27) cpw_avp = data;
+      if (vendor == 311 && code == 6) nt_enc_pw.push_back(data);
       at += (length + 3) & ~size_t(3);
+    }
+    if (tunnel_state_ == 6) {
+      // After E=648 (RFC 2548 2.3.4, 2.3.6): MS-CHAP-Challenge (the error's C), MS-CHAP2-CPW (code 7, ident, hash 16, peer challenge 16,
+      // reserved 8, NT response 24, flags 2), and the encrypted password in MS-CHAP-NT-Enc-PW pieces (code 6, ident, sequence from 1).
+      const uint8_t ident = static_cast<uint8_t>(ttls_ident_ + 1);
+      Bytes block;
+      uint16_t sequence = 1;
+      bool ok = cpw_avp.size() == 68 && cpw_avp[0] == 7 && cpw_avp[1] == ident && challenge_avp.size() == 16 &&
+                std::equal(challenge_avp.begin(), challenge_avp.end(), mschap_->ac) && !nt_enc_pw.empty();
+      for (const Bytes& piece : nt_enc_pw) {
+        ok &= piece.size() > 4 && piece.size() <= 4 + 243 && piece[0] == 6 && piece[1] == ident && r16(&piece[2]) == sequence++;
+        if (piece.size() > 4) block.insert(block.end(), piece.begin() + 4, piece.end());
+      }
+      ok &= block.size() == network::vpn::mschapv2::kPasswordBlockBytes;
+      if (!ok) return eap_tls_fail(mid);
+      ++ttls_password_changes;
+      // The same check as a PPP Change-Password (what a RADIUS server does with these attributes).
+      Bytes td{26, 7, static_cast<uint8_t>(mschap_->id + 1), 0, 0};
+      append(td, block);
+      td.insert(td.end(), cpw_avp.begin() + 2, cpw_avp.end());
+      const Bytes answer = mschap_->answer(td);
+      Bytes reply;
+      if (answer.size() < 5 || answer[1] != 3) {
+        Bytes d{ident};
+        const char* text = "E=709 R=0 V=3 M=Change failed";
+        d.insert(d.end(), text, text + std::strlen(text));
+        put_avp(reply, 2, 311, d);
+        tunnel_state_ = 5;
+      } else {
+        changed_password = mschap_->changed_to;
+        Bytes d{ident};
+        d.insert(d.end(), answer.begin() + 5, answer.begin() + 5 + network::vpn::mschapv2::kAuthenticatorResponseChars);
+        put_avp(reply, 26, 311, d);
+        tunnel_state_ = 3;
+      }
+      return tunnel_send(mid, reply);
     }
     if (cfg_.ttls_pap) {
       const bool ok = ttls_user == cfg_.user && ttls_password == cfg_.password;
@@ -2036,6 +2107,14 @@ class Ikev2Server {
       d.insert(d.end(), text, text + std::strlen(text));
       put_avp(reply, 2, 311, d);
       tunnel_state_ = 5;
+    } else if (cfg_.password_expired) {
+      // E=648 R=1 with a new challenge: the client changes the password with RADIUS's attributes.
+      ttls_ident_ = challenge[16];
+      const Bytes f = mschap_->failure(648, true, "Password expired");
+      Bytes d{challenge[16]};
+      d.insert(d.end(), f.begin() + 5, f.end());
+      put_avp(reply, 2, 311, d);
+      tunnel_state_ = 6;
     } else {
       char response[network::vpn::mschapv2::kAuthenticatorResponseChars];
       assert(network::vpn::mschapv2::generate_authenticator_response(StringView(cfg_.password.c_str()), mschap_->nt, mschap_->pc, mschap_->ac,
@@ -2095,6 +2174,8 @@ class Ikev2Server {
     const Offer* chosen = choose_esp(offers);
     const Bytes* tsi = find(p, 44);
     const Bytes* tsr = find(p, 45);
+    const bool first = !up && childless_auths > 0;
+    if (first && cfg_.childless_first_child_refused) chosen = nullptr;
     if (!chosen || !tsi || !tsr) {
       Chain c;
       c.add(41, Bytes{0, 0, 0, 14});
@@ -2126,9 +2207,20 @@ class Ikev2Server {
       append(kep, dh.pub);
       c.add(34, kep);
     }
-    c.add(44, *tsi);
-    c.add(45, *tsr);
+    // (the first ESP SA after a childless IKE_AUTH: narrowed as IKE_AUTH would have done)
+    c.add(44, first ? ts_client_side() : *tsi);
+    c.add(45, first ? ts_server_side() : *tsr);
     respond(*sa_, 36, mid, c);
+    if (first) {
+      ++first_children;
+      first_child_group = group;
+      up = true;
+      current_ = make_child(shared, *ni, nr, r32(chosen->spi.data()), ours, false);
+      current_->cpi_in = cpi;
+      current_->cpi_out = their_cpi;
+      current_->transform = transform;
+      return;
+    }
     current_ = make_child(shared, *ni, nr, r32(chosen->spi.data()), ours, false);
     current_->cpi_in = cpi;
     current_->cpi_out = their_cpi;

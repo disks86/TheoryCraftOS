@@ -72,6 +72,10 @@
 //                       answer over UDP after two retransmissions, the same goes over TCP; a new network or server is tried over UDP
 //                       first again), or "always". Only for servers set up for it (strongSwan, Windows does not).
 //   tcp_port            the server's TCP port for it (default 4500).
+//   childless           IKEv2 childless initiation (RFC 6023): IKE_AUTH sets up only the IKE SA and the ESP SA follows in a
+//                       CREATE_CHILD_SA, which can carry its own key exchange (PFS from the first ESP SA). "auto" (default: when the
+//                       server announces it and the ESP proposals ask for PFS), "prefer" (whenever the server announces it), "never",
+//                       or "force" (fail against a server that does not announce it).
 //   nat_keepalive       seconds between NAT keepalives while behind a NAT (default 20; 0: none).
 //   dpd_delay           seconds of silence from the server before a liveness check (default 30; 0: no checks).
 //   dpd_timeout         seconds an unanswered request (liveness, rekey) may wait before the server counts as gone (default 150).
@@ -102,6 +106,7 @@ constexpr const char* kEsp = "esp";
 constexpr const char* kForceEncap = "force_encap";
 constexpr const char* kNatTPort = "nat_t_port";
 constexpr const char* kTcp = "tcp";
+constexpr const char* kChildless = "childless";
 constexpr const char* kTcpPort = "tcp_port";
 constexpr const char* kNatKeepalive = "nat_keepalive";
 constexpr const char* kDpdDelay = "dpd_delay";

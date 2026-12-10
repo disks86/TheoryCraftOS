@@ -32,7 +32,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), IKE_INTERMEDIATE with ML-KEM additional key exchanges (RFC 9242, RFC 9370), MODP-3072/4096 |
+| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 (MSCHAPv2 or GTC inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), IKE_INTERMEDIATE with ML-KEM additional key exchanges (RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
@@ -66,8 +66,14 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   The server certificate is checked against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the
   server's name. Additional key exchanges are listed in `ike` (`ke1_mlkem768-ke2_mlkem1024`, `keN_none` for an optional one); rekeys do
   not use them (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not spoken), so an IKE SA that used them is renewed by reauthentication, with a short
-  gap in traffic. Not supported: IKEv2 over TCP (RFC 9329) and childless IKE SAs (RFC 6023); EAP-TTLS cannot change an expired
-  password (MS-CHAP-Error 648 ends the sign-in); PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
+  gap in traffic. IKE over TCP (RFC 9329, `tcp` = `no`, `fallback` or `always`, `tcp_port`): with `fallback`, IKE_SA_INIT goes
+  over TCP after two unanswered UDP retransmissions, and a MOBIKE address update unanswered over UDP is sent again over TCP (a new
+  network or server tries UDP first again); a broken connection is reopened by the client and the SAs kept; no NAT keepalives or IKE
+  fragments are sent over TCP. Childless initiation (RFC 6023, `childless` = `auto`, `prefer`, `never` or `force`): against a server that
+  announces it, IKE_AUTH sets up only the IKE SA and the first ESP SA follows in a CREATE_CHILD_SA, with PFS when the `esp` proposals
+  carry a group (`auto` uses it only then). EAP-TTLS changes an expired MS-CHAPv2 password (MS-CHAP-Error 648) with RADIUS's
+  MS-CHAP2-CPW and MS-CHAP-NT-Enc-PW attributes (RFC 2548); RFC 5281 defines no mechanism of its own, so this works with servers that
+  pass these attributes on (FreeRADIUS does). PEAP sends no Statement of Health (an SoH request is answered with a Nak, and a
   mandatory SoH TLV leaves the request unanswered), and only PEAP version 0 is spoken; ML-KEM is not used as the main IKE_SA_INIT key
   exchange. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the subnet's mask there),
   not as a route.
