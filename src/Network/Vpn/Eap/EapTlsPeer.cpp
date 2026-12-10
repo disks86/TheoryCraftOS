@@ -19,6 +19,7 @@
 #include "Network/Vpn/Eap/EapTlsPeer.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Utility/ByteStream.hpp"
@@ -132,6 +133,9 @@ TlsPeer::TlsPeer(allocators::IAllocator& allocator, const TlsPeerConfig& config)
 }
 
 TlsPeer::~TlsPeer() {
+  // (A conversation that started and did not end in success, whatever ended it (the inner method's failure, which the carrier sees first,
+  // a cancelled sign-in, a lost server), leaves no session to resume: RFC 9190 5.7.)
+  if (method_ != 0 && !have_msk_) forget_session();
   wipe(ByteView(isk_));
   wipe(ByteView(msk_));
   wipe(ByteView(ipmk_));
@@ -153,7 +157,7 @@ bool TlsPeer::begin(uint8_t type) {
   out_.clear();
   out_at_ = 0;
   outer_tlvs_.clear();
-  server_checked_ = success_indication_ = crypto_bound_ = inner_failed_ = have_msk_ = false;
+  server_checked_ = success_indication_ = crypto_bound_ = inner_failed_ = have_msk_ = resumed_ = fast_reconnect_ = ttls_started_ = false;
   tls_version_ = 0;
   wipe(ByteView(isk_));
   wipe(ByteView(msk_));
@@ -174,6 +178,10 @@ bool TlsPeer::begin(uint8_t type) {
   c.random = config_.random;
   c.handshake_timeout_ms = config_.handshake_timeout_ms;
   c.client_identity = config_.identity;
+  if (config_.sessions && config_.session_name && config_.session_name[0]) {
+    c.sessions = config_.sessions;
+    c.session_name = config_.session_name;
+  }
   SharedPointer<ITcpSocket> inner = tls_->pipe;
   tls_->socket = UniquePointer<TlsSocket>::make(allocator_, *config_.transport, allocator_, c, static_cast<SharedPointer<ITcpSocket>&&>(inner));
   return static_cast<bool>(tls_->socket);
@@ -182,9 +190,9 @@ bool TlsPeer::begin(uint8_t type) {
 TlsPeer::Status TlsPeer::request(uint8_t type, uint8_t identifier, ConstByteView data, ByteBuffer* response) {
   response->clear();
   if (error_ != TunnelError::None) return Status::Failed;
-  if (!config_.transport || !config_.random || !config_.server_check || (type == kTypePeap && !config_.inner)) [[unlikely]]
+  if (!config_.transport || !config_.random || !config_.server_check || (type == kTypePeap && !config_.inner) || (type == kTypeTtls && !config_.ttls)) [[unlikely]]
     return fail(TunnelError::Internal, "the EAP-TLS client was not given what it needs");
-  if (type != kTypeTls && type != kTypePeap) [[unlikely]] return Status::Ignore;
+  if (type != kTypeTls && type != kTypePeap && type != kTypeTtls) [[unlikely]] return Status::Ignore;
   if (type == kTypeTls && !config_.identity) [[unlikely]]
     return fail(TunnelError::Configuration, "the server asks for EAP-TLS, which needs this computer's certificate (cert and private_key)");
   identifier_ = identifier;
@@ -237,12 +245,17 @@ TlsPeer::Status TlsPeer::pump(ByteBuffer* response) {
   wipe(ByteView(chunk));
   if (tls.failed()) [[unlikely]] return tls_failed(response);
   if (tls.is_connected() && !server_checked_) {
-    // Before this end's last flight (TLS 1.3: its Finished) goes out, and before any application data is looked at (RFC 9427 3).
+    // Before this end's last flight (TLS 1.3: its Finished) goes out, and before any application data is looked at (RFC 9427 3). A
+    // resumed session shows no certificate: it was checked when the session was made.
+    resumed_ = tls.resumed();
     const char* why = "";
-    const TunnelError e = config_.server_check->check_eap_server(tls.server_certificate(), &why);
+    const TunnelError e = resumed_ ? TunnelError::None : config_.server_check->check_eap_server(tls.server_certificate(), &why);
     if (e != TunnelError::None) [[unlikely]] {
+      forget_session();
       String line(allocator_);
-      (void)line.assign(method_ == kTypePeap ? StringView("the PEAP server's certificate was refused: ") : StringView("the EAP-TLS server's certificate was refused: "));
+      (void)line.assign("the ");
+      (void)line.append(method_name());
+      (void)line.append(" server's certificate was refused: ");
       (void)line.append(StringView(why));
       return fail(e, line.view());
     }
@@ -260,11 +273,29 @@ TlsPeer::Status TlsPeer::pump(ByteBuffer* response) {
       if (v.size() != 1 || v[0] != 0 || success_indication_ || tls_version_ != kTls13) [[unlikely]]
         return fail(TunnelError::Protocol, "the EAP-TLS server sent application data that is not the success indication");
       success_indication_ = true;
+    } else if (method_ == kTypeTtls) {
+      const Status s = ttls_data(scratch_.view());
+      if (s == Status::Failed) [[unlikely]] return s;
     } else {
       const Status s = phase2(scratch_.view());
       if (s == Status::Failed) [[unlikely]] return s;
       answer = s == Status::Respond;
     }
+  }
+  if (method_ == kTypeTtls && server_checked_ && !ttls_started_ && tls.is_connected()) {
+    // RFC 5281 7.2: the client speaks first once the handshake is done (with TLS 1.3 its AVPs follow its Finished).
+    ttls_started_ = true;
+    uint8_t challenge[17];
+    TunnelError e = TunnelError::Protocol;
+    const char* why = "the EAP-TTLS sign-in could not start";
+    scratch_.clear();
+    const bool made = tls.export_keying_material("ttls challenge", ConstByteView(), false, ByteView(challenge));
+    const bool begun = made && config_.ttls->ttls_begin(ConstByteView(challenge), &scratch_, &e, &why);
+    wipe(ByteView(challenge));
+    if (!made) [[unlikely]] return fail(TunnelError::Internal, "the EAP-TTLS challenge could not be made");
+    if (!begun) [[unlikely]] return fail(e, StringView(why));
+    if (!scratch_.view().empty() && !seal_inner(scratch_.view())) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the EAP-TTLS AVPs");
+    wipe(scratch_.writable_view());
   }
   if (tls_->pipe->waiting()) return send_output(response);
   if (!answer) return Status::Ignore;
@@ -278,7 +309,8 @@ TlsPeer::Status TlsPeer::tls_failed(ByteBuffer* response) {
   const uint8_t alert = tls.alert_received();
   // A fatal alert of this end's goes to the server (RFC 9190 2.1.4), which then ends EAP.
   if (tls_->pipe->waiting()) (void)send_output(response);
-  const StringView name = method_ == kTypePeap ? StringView("PEAP") : StringView("EAP-TLS");
+  forget_session();
+  const StringView name = method_name();
   String line(allocator_);
   bool ok = true;
   TunnelError code = TunnelError::Protocol;
@@ -351,16 +383,43 @@ bool TlsPeer::key_material(uint8_t (&out)[128]) {
   // RFC 5216 2.3 (and [MS-PEAP] 3.1.5.5.2.1, 3.1.5.7 with TLS 1.2): TLS-PRF-128(master secret, "client EAP encryption", client.random |
   // server.random), which is the RFC 5705 exporter with no context. RFC 9190 2.3 and RFC 9427 2.1 (TLS 1.3): TLS-Exporter(
   // "EXPORTER_EAP_TLS_Key_Material", Type-Code, 128), the type code 0x0D or 0x19 as the context.
+  // EAP-TTLS with TLS 1.2 (RFC 5281 8): "ttls keying material", 64 bytes (the MSK, then the EMSK in the next 64).
   const TlsSocket& tls = *tls_->socket;
   const uint8_t type_code = method_;
   return tls_version_ == kTls13 ? tls.export_keying_material("EXPORTER_EAP_TLS_Key_Material", ConstByteView(&type_code, 1), true, ByteView(out))
-                                : tls.export_keying_material("client EAP encryption", ConstByteView(), false, ByteView(out));
+                                : tls.export_keying_material(method_ == kTypeTtls ? "ttls keying material" : "client EAP encryption", ConstByteView(), false,
+                                                             ByteView(out));
+}
+
+StringView TlsPeer::method_name() const {
+  return method_ == kTypePeap ? StringView("PEAP") : method_ == kTypeTtls ? StringView("EAP-TTLS") : StringView("EAP-TLS");
+}
+
+void TlsPeer::forget_session() {
+  // (RFC 9190 5.7: a session that ended in failure is not offered again.)
+  if (config_.sessions && config_.session_name && config_.session_name[0]) config_.sessions->forget(StringView(config_.session_name));
+}
+
+// EAP-TTLS: the server's AVPs, answered with what ITtlsInner gives back (nothing: an empty response).
+TlsPeer::Status TlsPeer::ttls_data(ConstByteView avps) {
+  if (!ttls_started_) [[unlikely]] return fail(TunnelError::Protocol, "the EAP-TTLS server sent AVPs before this end's");
+  ByteBuffer reply(allocator_);
+  TunnelError e = TunnelError::Protocol;
+  const char* why = "the EAP-TTLS server's AVPs were refused";
+  if (!config_.ttls->ttls_answer(avps, &reply, &e, &why)) {
+    forget_session();
+    return fail(e, StringView(why));
+  }
+  if (!reply.view().empty() && !seal_inner(reply.view())) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the EAP-TTLS AVPs");
+  wipe(reply.writable_view());
+  return Status::Respond;
 }
 
 void TlsPeer::set_description() {
-  (void)description_.assign(method_ == kTypePeap ? StringView("PEAP (TLS ") : StringView("EAP-TLS (TLS "));
-  (void)description_.append(tls_version_ == kTls13 ? StringView("1.3, ") : StringView("1.2, "));
+  (void)description_.assign(method_name());
+  (void)description_.append(tls_version_ == kTls13 ? StringView(" (TLS 1.3, ") : StringView(" (TLS 1.2, "));
   (void)description_.append(StringView(tls_->socket->cipher_suite_name()));
+  if (resumed_) (void)description_.append(", session resumed");
   (void)description_.append(tls_->socket->client_certificate_sent() ? StringView(", certificate sent)") : StringView(")"));
 }
 
@@ -492,10 +551,12 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
     inner_failed_ = true;
     return respond(kResultFailure, Peap::FailureSent);
   }
-  // Steps 4 and 5: a result before any inner method is fast reconnect, which this end does not allow.
-  if (peap_ == Peap::Tunnel) return have_result ? respond(kResultFailure, Peap::Tunnel) : Status::Ignore;
+  // Steps 4 and 5: a result before any inner method is fast reconnect, allowed only on a resumed session (the TLS session was made by a
+  // sign-in that this end and the server completed); otherwise refused.
+  const bool fast = peap_ == Peap::Tunnel;
+  if (fast && !(resumed_ && config_.allow_fast_reconnect)) return have_result ? respond(kResultFailure, Peap::Tunnel) : Status::Ignore;
   // Steps 2 and 3: the inner method's outcome, and its keys.
-  if (!config_.inner->inner_succeeded(isk_)) {
+  if (!fast && !config_.inner->inner_succeeded(isk_)) {
     (void)error_text_.assign("the sign-in inside PEAP did not finish before the server's result");
     return respond(kResultFailure, Peap::FailureSent);
   }
@@ -509,7 +570,14 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
   if (have_binding) {
     // Step 6 and 3.2.5.3: the server's Cryptobinding request must be a request, and its Compound MAC what this end computes.
     uint8_t cmk[20], expected[20], mac[20];
-    const bool keys = peap::compound_keys(ConstByteView(material).first(60), isk_, ipmk_, cmk);
+    bool keys = true;
+    if (fast) {
+      // 3.1.5.5.2.2: with fast reconnect the IPMK and CMK are obtained from TK (its first 40 bytes, then the next 20).
+      ByteView(ipmk_).copy_from(ConstByteView(material).first(40));
+      ByteView(cmk).copy_from(ConstByteView(material).subview(40, 20));
+    } else {
+      keys = peap::compound_keys(ConstByteView(material).first(60), isk_, ipmk_, cmk);
+    }
     const bool good = keys && binding[4 + 3] == 0 && peap::compound_mac(cmk, binding, kTypePeap, outer_tlvs_.view(), expected) &&
                       crypto::equal_constant_time(expected, binding.subview(kCryptobindingTlvBytes - 20, 20).data(), 20);
     if (!good) {
@@ -547,6 +615,7 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
       return fail(TunnelError::Internal, "the PEAP crypto binding could not be made");
     }
     crypto_bound_ = true;
+    fast_reconnect_ = fast;
     peap_ = Peap::SuccessSent;
   } else if (config_.require_crypto_binding) {
     // Step 7.
@@ -555,6 +624,7 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
   } else {
     // Step 10, and 3.1.5.7 2: without crypto binding the keys are the TLS key material's first 64 bytes.
     ByteView(msk_).copy_from(ConstByteView(material).first(64));
+    fast_reconnect_ = fast;
     status = respond(kResultSuccess, Peap::SuccessSent);
   }
   wipe(ByteView(material));
@@ -588,6 +658,26 @@ bool TlsPeer::success() {
     tls_ = UniquePointer<Tls>();
     return true;
   }
+  if (method_ == kTypeTtls) {
+    // RFC 9427 3: EAP-Success itself is not protected; it is believed once the inner sign-in is done (the MSK it gives is what the
+    // carrier's own authentication then proves).
+    TlsSocket* tls = tls_ ? tls_->socket.get() : nullptr;
+    if (!tls || !tls->handshake_complete() || !server_checked_ || !ttls_started_ || out_at_ < out_.size() || !config_.ttls->ttls_done()) [[unlikely]] {
+      fail(TunnelError::Protocol, "the server reported EAP success before the EAP-TTLS sign-in finished");
+      return false;
+    }
+    uint8_t material[128];
+    const bool ok = key_material(material);
+    if (ok) ByteView(msk_).copy_from(ConstByteView(material).first(64));
+    wipe(ByteView(material));
+    if (!ok) [[unlikely]] {
+      fail(TunnelError::Internal, "the EAP-TTLS keys could not be made");
+      return false;
+    }
+    have_msk_ = true;
+    tls_ = UniquePointer<Tls>();
+    return true;
+  }
   if (method_ == kTypePeap) {
     // 3.2.5.4.8: success only after this end sent a success Result TLV; after a failure one, the sign-in failed.
     if (peap_ == Peap::SuccessSent) {
@@ -607,12 +697,15 @@ bool TlsPeer::success() {
 }
 
 void TlsPeer::failure() {
+  forget_session();
   if (error_ != TunnelError::None) return;
   if (!error_text_.empty()) {
     error_ = TunnelError::Authentication;   // (a reason found on the way: a failed crypto binding, a missing one, an unfinished inner method)
   } else if (method_ == kTypeTls) {
     (void)fail(TunnelError::Authentication, server_checked_ ? StringView("the server refused this computer's certificate (EAP failure)")
                                                               : StringView("the EAP-TLS server ended the sign-in (EAP failure)"));
+  } else if (method_ == kTypeTtls) {
+    (void)fail(TunnelError::Authentication, "the server refused the user name or password (EAP-TTLS: EAP failure)");
   } else if (inner_failed_) {
     (void)fail(TunnelError::Authentication, "the server refused the user name or password (PEAP result: failure)");
   } else {

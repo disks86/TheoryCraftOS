@@ -19,9 +19,16 @@
 // The IKEv2 remote-access client (RFC 7296) with ESP in tunnel mode (RFC 4303): what Windows, macOS, iOS and strongSwan clients do.
 //
 //   IKE_SA_INIT   SA, KE, Ni, NAT detection, fragmentation and RFC 7427 hash announcements; INVALID_KE_PAYLOAD and COOKIE retries
+//   IKE_INTERMEDIATE  (RFC 9242) when the profile's proposals carry additional key exchanges (RFC 9370, ML-KEM or groups): one
+//                 exchange per key exchange the server chose, each renewing every IKE key (SKEYSEED(n) = prf(SK_d(n-1), SK(n) | Ni | Nr));
+//                 the IntAuth chain over them goes into both AUTH payloads' octets, and IKE_AUTH's message ID follows theirs
 //   IKE_AUTH      IDi, [CERT], CERTREQ, [IDr], [AUTH], CP (addresses, DNS, subnets, domain), SA, TSi, TSr
-//                 - EAP-MSCHAPv2 and EAP-TLS (RFC 5216, TLS 1.3 as RFC 9190 says, with this end's certificate): the server signs
-//                   first, the MSK then authenticates both ends (RFC 7296 2.16)
+//                 - EAP: the server signs first, the MSK then authenticates both ends (RFC 7296 2.16); methods without keys (GTC,
+//                   MD5) make the last AUTH payloads with SK_pi / SK_pr. EAP-MSCHAPv2 (an expired password changed: E=648, op 7);
+//                   EAP-TLS (RFC 5216, RFC 9190), PEAPv0 ([MS-PEAP]: MSCHAPv2 or GTC inside, crypto binding, fast reconnect on a
+//                   resumed session) and EAP-TTLS (RFC 5281: PAP or MSCHAPv2) through eap::TlsPeer, shared with PPP, which resumes
+//                   TLS sessions from the manager's cache (RFC 9190 2.1.2); EAP-GTC; EAP-MD5 only when the profile names it
+//                 - CP: INTERNAL_IP4/IP6_ADDRESS, DNS, subnets, every INTERNAL_DNS_DOMAIN (split DNS, RFC 8598)
 //                 - PSK: AUTH = prf(prf(PSK, "Key Pad for IKEv2"), octets)
 //                 - certificate: RSA (method 1), ECDSA (9, 10, 11) or RFC 7427 signatures (14)
 //   afterwards    ESP over IP protocol 50 or UDP 4500 (NAT-T, RFC 3948, keepalives); CREATE_CHILD_SA rekeying of the ESP SA (with PFS
@@ -29,7 +36,11 @@
 //                 fragmentation (RFC 7383) both ways; reauthentication when the server asks for it (AUTH_LIFETIME, RFC 4478);
 //                 MOBIKE (RFC 4555): when this end's address changes, or the manager moves the tunnel to another network
 //                 (network_changed), UPDATE_SA_ADDRESSES with NAT detection and COOKIE2 moves both SAs, turning UDP encapsulation on or
-//                 off as a NAT appears or goes; the server's COOKIE2 checks are answered.
+//                 off as a NAT appears or goes; the server's COOKIE2 checks are answered. The server's other addresses
+//                 (ADDITIONAL_IP4/IP6_ADDRESS, replaced by each new list, emptied by NO_ADDITIONAL_ADDRESSES, RFC 4555 3.4, 3.6) are
+//                 tried in turn when the one in use stops answering (an unanswered request goes to the next one at each
+//                 retransmission, 3.5); the first that answers takes the connection: the manager keeps it out of the tunnel
+//                 (IServerLocator::move_server), and an UPDATE_SA_ADDRESSES with COOKIE2 from there proves the path and moves the SAs.
 //   redirects     (RFC 5685) REDIRECT_SUPPORTED in IKE_SA_INIT; a REDIRECT in the IKE_SA_INIT answer (its nonce must be this end's Ni),
 //                 in the first or last IKE_AUTH answer (once the server's AUTH is verified) or in an INFORMATIONAL request while
 //                 connected sends the connection to the gateway it names (an address, or a name looked up through env.locator), with
@@ -37,21 +48,23 @@
 //   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
 //                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
 //                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered.
-// Not done: the server's ADDITIONAL_*_ADDRESS lists are read but not used: the manager keeps only the server this end talks to out of
-// the tunnel, so this end never moves to another one by itself (a redirect is how a server sends it elsewhere).
+//   not done      IKEv2 over TCP (RFC 9329), childless IKE SAs (RFC 6023), IKE_FOLLOWUP_KE (RFC 9370 2.2.4: rekeys never offer
+//                 additional key exchanges; an IKE SA that used them is reauthenticated instead), ML-KEM as the main key exchange.
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Vpn/IpPacket.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
+#include "Network/Vpn/Eap/EapTlsPeer.hpp"
+#include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Message.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/Ipsec/IpsecTransport.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
-#include "Network/Vpn/StreamPipe.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Move.hpp"
 
@@ -105,12 +118,33 @@ class Line {
   uint32_t n_ = 0;
 };
 
-enum class AuthMethod : uint8_t { EapMsChapV2, Psk, Certificate, EapTls };
-constexpr bool is_eap(AuthMethod m) { return m == AuthMethod::EapMsChapV2 || m == AuthMethod::EapTls; }
+enum class AuthMethod : uint8_t { EapMsChapV2, Psk, Certificate, EapTls, EapPeap, EapTtls, EapGtc, EapMd5 };
+constexpr bool is_eap(AuthMethod m) { return m != AuthMethod::Psk && m != AuthMethod::Certificate; }
+// The EAP methods that run over TLS, and those that sign in with a password.
+constexpr bool eap_over_tls(AuthMethod m) { return m == AuthMethod::EapTls || m == AuthMethod::EapPeap || m == AuthMethod::EapTtls; }
+constexpr bool eap_password(AuthMethod m) { return is_eap(m) && m != AuthMethod::EapTls; }
+// The method inside PEAP (MS-CHAPv2 or GTC) or EAP-TTLS (MS-CHAPv2 or PAP).
+enum class EapInner : uint8_t { MsChapV2, Pap, Gtc };
+constexpr uint8_t eap_type_of(AuthMethod m) {
+  return m == AuthMethod::EapTls ? kEapTypeTls : m == AuthMethod::EapPeap ? eap::kTypePeap : m == AuthMethod::EapTtls ? eap::kTypeTtls
+       : m == AuthMethod::EapGtc ? eap::kTypeGtc : m == AuthMethod::EapMd5 ? eap::kTypeMd5 : kEapTypeMsChapV2;
+}
+const char* auth_name(AuthMethod m, EapInner inner) {
+  switch (m) {
+    case AuthMethod::EapMsChapV2: return "EAP-MSCHAPv2";
+    case AuthMethod::Psk: return "pre-shared key";
+    case AuthMethod::Certificate: return "certificate";
+    case AuthMethod::EapTls: return "EAP-TLS";
+    case AuthMethod::EapPeap: return inner == EapInner::Gtc ? "PEAP with EAP-GTC" : "PEAP with EAP-MSCHAPv2";
+    case AuthMethod::EapTtls: return inner == EapInner::Pap ? "EAP-TTLS with PAP" : "EAP-TTLS with MS-CHAPv2";
+    case AuthMethod::EapGtc: return "EAP-GTC";
+    case AuthMethod::EapMd5: return "EAP-MD5";
+  }
+  return "?";
+}
 
 // EAP-TLS (RFC 5216 3): the TLS data of one EAP message at most, and the most a fragmented TLS message set may hold.
-constexpr uint32_t kEapTlsFragment = 1000, kEapTlsMaxMessage = 128 * 1024;
-constexpr uint8_t kZeroFlags = 0;   // an EAP-TLS message with no flags and no data: an acknowledgement
+constexpr uint32_t kEapTlsFragment = 1000;   // the most TLS data in one EAP-TLS, PEAP or EAP-TTLS response
 
 // RFC 5685 7: at most this many redirects within the period (its MAX_REDIRECTS and REDIRECT_LOOP_DETECT_PERIOD defaults).
 constexpr uint32_t kMaxRedirects = 5;
@@ -207,6 +241,9 @@ struct IkeSa {
   uint32_t next_request_id = 0, peer_request_id = 0;
   Datagrams response;   // the last response sent, for a retransmitted request
   bool has_response = false;
+  // RFC 9242 3.3.2: IntAuth_iN | IntAuth_rN | IKE_AUTH_MID, which both AUTH payloads sign, once IKE_INTERMEDIATE exchanges took place.
+  uint8_t int_auth[2 * 64 + 4] = {};
+  uint32_t int_auth_bytes = 0;
   uint8_t flags() const { return initiator ? kFlagInitiator : 0; }
 };
 
@@ -218,31 +255,24 @@ struct ChildSa {
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
-enum class Purpose : uint8_t { None, SaInit, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses };
-
-// An EAP-TLS conversation: the TLS client runs over a StreamPipe whose bytes travel in EAP-TLS fragments.
-struct EapTlsState {
-  explicit EapTlsState(allocators::IAllocator& a) : in(a), out(a) {}
-  SharedPointer<StreamPipe> pipe;
-  UniquePointer<TlsSocket> tls;
-  ByteBuffer in;                 // a TLS message set being put together from the server's fragments
-  uint64_t in_expected = 0;      // its TLS Message Length (0: not given)
-  ByteBuffer out;                // what TLS sent, going out in fragments
-  uint64_t out_at = 0;
-  bool server_checked = false, success_indication = false;
-};
+enum class Purpose : uint8_t { None, SaInit, Intermediate, Auth, AuthFinal, Dpd, RekeyChild, CreateChild, RekeyIke, DeleteChild, DeleteIke, UpdateAddresses };
 
 constexpr uint32_t kMaxChildren = 4;
+// MOBIKE: the server's other addresses kept, and the retransmissions to the current address before the others are tried.
+constexpr uint32_t kMaxPeerAddresses = 8, kProbeAfterTries = 2;
 constexpr uint32_t kNonceBytes = 32;
 
-class Ikev2Tunnel final : public IVpnTunnel {
+// The TLS-based EAP methods run in eap::TlsPeer (Eap/EapTlsPeer.hpp, shared with PPP); the tunnel judges the EAP server's certificate,
+// answers PEAP's inner method (EAP-MSCHAPv2 or EAP-GTC) and makes EAP-TTLS's AVPs.
+class Ikev2Tunnel final : public IVpnTunnel, private eap::IServerCheck, private eap::IInnerMethod, private eap::ITtlsInner {
  public:
   explicit Ikev2Tunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), password_(alloc_), psk_(alloc_), user_(alloc_), eap_identity_(alloc_), local_certs_(alloc_), key_(alloc_),
         server_certs_(alloc_), cookie_(alloc_), message1_(alloc_), message2_(alloc_), pending_(alloc_), scratch_(alloc_), joined_(alloc_), build_(alloc_),
-        body_(alloc_), body2_(alloc_), compressed_(alloc_), inflated_(alloc_), assembly_(alloc_), identity_(alloc_) {}
+        body_(alloc_), body2_(alloc_), compressed_(alloc_), inflated_(alloc_), assembly_(alloc_), identity_(alloc_), own_sessions_(alloc_) {}
   // (destroyed through UniquePointer::make_as's destroyer for this class: the interface's destructor is protected and not virtual)
   ~Ikev2Tunnel() {
+    eap_tls_ = UniquePointer<eap::TlsPeer>();   // (first: it forgets an unfinished session in own_sessions_, declared after it)
     wipe_bytes(password_.writable_view());
     wipe_bytes(psk_.writable_view());
     wipe_bytes(ByteView(msk_));
@@ -269,19 +299,34 @@ class Ikev2Tunnel final : public IVpnTunnel {
   void begin_handshake();
   bool send_sa_init();
   void handle_sa_init_response(ConstByteView message, const Header& h);
+  bool start_additional_ke();
+  void handle_intermediate_response(const Payloads& p);
   bool send_auth();
   void handle_auth_response(const Payloads& p);
   bool handle_eap(ConstByteView eap);
-  bool handle_eap_mschapv2(ByteReader& in, ConstByteView eap, uint8_t identifier);
+  bool handle_eap_mschapv2(ConstByteView ms, uint8_t identifier);
+  bool mschap_step(ConstByteView ms, ByteBuffer* out);
+  bool ask_new_password(String* out);
   bool handle_eap_tls(ConstByteView data, uint8_t identifier);
-  bool eap_tls_pump(uint8_t identifier);
-  bool eap_tls_send_fragment(uint8_t identifier);
-  bool eap_tls_check_server();
   bool eap_tls_succeeded();
+  const char* eap_session_name();
+  void forget_eap_session();
+  // eap::IServerCheck, eap::IInnerMethod, eap::ITtlsInner (for eap_tls_)
+  TunnelError check_eap_server(ConstByteView leaf, const char** why) override;
+  bool inner_request(uint8_t identifier, uint8_t type, ConstByteView data, ByteBuffer* response) override;
+  bool inner_succeeded(uint8_t (&isk)[32]) override;
+  bool ttls_begin(ConstByteView challenge, ByteBuffer* avps, TunnelError* error, const char** why) override;
+  bool ttls_answer(ConstByteView avps, ByteBuffer* reply, TunnelError* error, const char** why) override;
+  bool ttls_done() override;
+  bool gtc_answer(ConstByteView prompt, ByteBuffer* out);
+  bool handle_eap_md5(ConstByteView data, uint8_t identifier);
+  ConstByteView eap_auth_key(bool ours) const;
   bool send_eap_response(uint8_t identifier, uint8_t type, ConstByteView data);
   bool start_update_addresses();
   void handle_update_response(const Payloads& p);
   void note_mobike(const Payloads& p);
+  void probe_next_address();
+  bool commit_path();
   void nat_detection_hash(const IpAddress& address, uint16_t port, uint8_t (&out)[20]) const;
   bool send_auth_final();
   void handle_auth_final(const Payloads& p);
@@ -355,6 +400,9 @@ class Ikev2Tunnel final : public IVpnTunnel {
   Identity local_id_, remote_id_;
   ByteBuffer password_, psk_;
   String user_, eap_identity_;
+  StringView outer_identity_;   // PEAP / EAP-TTLS: the identity outside the tunnel (empty: eap_identity_)
+  EapInner inner_ = EapInner::MsChapV2;
+  bool require_binding_ = false;   // PEAP: refuse a server that sends no cryptobinding TLV
   CertificateSet local_certs_;
   LocalKey key_;
   StringView ca_pem_, server_name_;
@@ -383,16 +431,33 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool server_authenticated_ = false;
   // EAP-MSCHAPv2
   uint8_t auth_challenge_[16] = {}, peer_challenge_[16] = {}, nt_response_[24] = {}, msk_[64] = {};
-  bool mschap_answered_ = false, have_msk_ = false, eap_started_ = false;
+  bool mschap_answered_ = false, mschap_done_ = false, have_msk_ = false, eap_started_ = false, password_changed_ = false, password_saved_ = false;
+  // EAP-GTC, EAP-MD5 and the inner methods: the method answered (EAP-Success before that is refused), GTC's rounds, TTLS's MS-CHAP ident.
+  bool method_done_ = false;
+  uint32_t gtc_rounds_ = 0;
+  uint8_t ttls_ident_ = 0;
   ByteBuffer cookie_, message1_, message2_;
   bool reauthenticating_ = false;
-  // EAP-TLS (the client certificate is identity_, below)
-  UniquePointer<EapTlsState> eap_tls_;
+  // Additional key exchanges in IKE_INTERMEDIATE (RFC 9370, RFC 9242): the one in flight, the index of the next ADDKE to look at, the
+  // IntAuth chain so far (IntAuth_i, IntAuth_r) and the exchanges it covers.
+  UniquePointer<KeyExchange> addke_;
+  uint32_t addke_next_ = 0, int_auth_count_ = 0;
+  uint8_t int_auth_i_[64] = {}, int_auth_r_[64] = {};
+  // The message handle_ike() opened last, for IntAuth: its header, its Encrypted payload's second byte (the first fragment's), its first
+  // inner payload and its plaintext (valid while it is being handled).
+  uint8_t received_header_[kHeaderBytes] = {};
+  uint8_t received_sk_flags_ = 0, received_first_ = 0;
+  ConstByteView received_plain_;
+  // EAP-TLS, PEAP, EAP-TTLS (the client certificate is identity_, below)
+  UniquePointer<eap::TlsPeer> eap_tls_;
+  bool eap_tls_logged_ = false, in_eap_peer_ = false;
   // MOBIKE
   bool mobike_ = false, want_update_ = false;
   IpAddress local_address_, update_from_;
   uint8_t cookie2_[16] = {};
-  uint32_t server_additional_addresses_ = 0;
+  IpAddress peer_addresses_[kMaxPeerAddresses];   // the server's other addresses (RFC 4555 3.4), not the one in use
+  uint32_t peer_address_count_ = 0, probe_index_ = 0;
+  bool probing_ = false;   // the request in flight goes to the server's addresses in turn
   uint8_t server_idr_[4 + Identity::kMaxBytes] = {};
   uint32_t server_idr_bytes_ = 0;
   // redirects (RFC 5685)
@@ -434,6 +499,10 @@ class Ikev2Tunnel final : public IVpnTunnel {
   ByteBuffer scratch_, joined_, build_, body_, body2_, compressed_, inflated_;
   FragmentAssembly assembly_;
   tls::ClientIdentity identity_;   // EAP-TLS: the client certificate and key
+  // EAP-TLS resumption: the manager's cache (or this tunnel's own), and the name sessions are kept under there: the profile, the server, the
+  // identity and a hash of the settings that decide whom the server must be (so a changed CA or certificate never resumes an old session).
+  TlsSessionCache own_sessions_;
+  char session_name_[160] = {};
   uint8_t receive_buffer_[2048] = {};
   uint8_t esp_buffer_[2048] = {};
   DhGroup child_group_ = DhGroup::None;   // the group for PFS on ESP rekeys, once the server named one
@@ -456,6 +525,14 @@ bool Ikev2Tunnel::configure() {
     auth_ = AuthMethod::Certificate;
   } else if (auth.equals_ignore_case("eap-tls")) {
     auth_ = AuthMethod::EapTls;
+  } else if (auth.equals_ignore_case("eap-peap") || auth.equals_ignore_case("peap")) {
+    auth_ = AuthMethod::EapPeap;
+  } else if (auth.equals_ignore_case("eap-ttls") || auth.equals_ignore_case("ttls")) {
+    auth_ = AuthMethod::EapTtls;
+  } else if (auth.equals_ignore_case("eap-gtc") || auth.equals_ignore_case("gtc")) {
+    auth_ = AuthMethod::EapGtc;
+  } else if (auth.equals_ignore_case("eap-md5") || auth.equals_ignore_case("md5")) {
+    auth_ = AuthMethod::EapMd5;
   } else {
     fail(TunnelError::Configuration, "unknown IKEv2 authentication method");
     return false;
@@ -538,8 +615,28 @@ bool Ikev2Tunnel::configure() {
     fail(TunnelError::Internal, "out of memory");
     return false;
   }
-  if (auth_ == AuthMethod::EapMsChapV2 && user_.empty()) {
-    fail(TunnelError::Configuration, "EAP-MSCHAPv2 needs a user name");
+  const StringView inner = s.get(ipsec::keys::kEapInner).trimmed();
+  if (auth_ == AuthMethod::EapPeap) {
+    if (inner.empty() || inner.equals_ignore_case("mschapv2") || inner.equals_ignore_case("eap-mschapv2")) inner_ = EapInner::MsChapV2;
+    else if (inner.equals_ignore_case("gtc") || inner.equals_ignore_case("eap-gtc")) inner_ = EapInner::Gtc;
+    else {
+      fail(TunnelError::Configuration, "PEAP's inner method must be mschapv2 or gtc");
+      return false;
+    }
+  } else if (auth_ == AuthMethod::EapTtls) {
+    if (inner.empty() || inner.equals_ignore_case("mschapv2")) inner_ = EapInner::MsChapV2;
+    else if (inner.equals_ignore_case("pap")) inner_ = EapInner::Pap;
+    else {
+      fail(TunnelError::Configuration, "EAP-TTLS's inner method must be mschapv2 or pap");
+      return false;
+    }
+  }
+  outer_identity_ = s.get(ipsec::keys::kEapAnonymousIdentity).trimmed();
+  require_binding_ = s.get_bool(ipsec::keys::kPeapCryptobinding, false);
+  if (eap_password(auth_) && user_.empty()) {
+    Line l;
+    l << auth_name(auth_, inner_) << " needs a user name";
+    fail(TunnelError::Configuration, l.view());
     return false;
   }
   if (auth_ == AuthMethod::EapTls && s.get(vpn::keys::kClientCertificate).empty()) {
@@ -551,7 +648,7 @@ bool Ikev2Tunnel::configure() {
 
 bool Ikev2Tunnel::load_secrets() {
   String text(alloc_);
-  if (auth_ == AuthMethod::EapMsChapV2) {
+  if (eap_password(auth_)) {
     if (!env_.secrets || !env_.secrets->secret(secrets::kPassword, &text)) {
       fail(TunnelError::Cancelled, "no password was given");
       return false;
@@ -563,7 +660,8 @@ bool Ikev2Tunnel::load_secrets() {
       return false;
     }
     uint8_t check[16];
-    if (!mschapv2::nt_password_hash(StringView(password_.view()), check)) {
+    const bool mschap = auth_ == AuthMethod::EapMsChapV2 || ((auth_ == AuthMethod::EapPeap || auth_ == AuthMethod::EapTtls) && inner_ == EapInner::MsChapV2);
+    if (mschap && !mschapv2::nt_password_hash(StringView(password_.view()), check)) {
       fail(TunnelError::Configuration, "the password cannot be used with MS-CHAPv2 (not UTF-8, or longer than 256 characters)");
       return false;
     }
@@ -696,15 +794,16 @@ void Ikev2Tunnel::begin_handshake() {
   }
   ke_retries_ = cookie_retries_ = 0;
   cookie_.clear();
-  server_authenticated_ = mschap_answered_ = have_msk_ = eap_started_ = false;
-  eap_tls_ = UniquePointer<EapTlsState>();
+  server_authenticated_ = mschap_answered_ = mschap_done_ = have_msk_ = eap_started_ = method_done_ = false;
+  gtc_rounds_ = 0;
+  eap_tls_ = UniquePointer<eap::TlsPeer>();
   mobike_ = want_update_ = false;
-  server_additional_addresses_ = 0;
+  peer_address_count_ = probe_index_ = 0;
+  probing_ = false;
   server_certs_.clear();
   last_received_ms_ = env_.transport->now_ms();
   Line l;
-  l << "IKEv2: connecting to " << env_.server_name << " ("
-    << (auth_ == AuthMethod::EapMsChapV2 ? "EAP-MSCHAPv2" : auth_ == AuthMethod::EapTls ? "EAP-TLS" : auth_ == AuthMethod::Psk ? "pre-shared key" : "certificate") << ")";
+  l << "IKEv2: connecting to " << env_.server_name << " (" << auth_name(auth_, inner_) << ")";
   log(l.view());
   (void)send_sa_init();
 }
@@ -722,7 +821,7 @@ bool Ikev2Tunnel::send_sa_init() {
   if (cookie_.size()) {
     ok &= build_notify(&body_, 0, {}, kNotifyCookie, cookie_.view()) && chain.add(kPayloadNotify, body_.view());
   }
-  ok &= build_sa(&body_, kProtocolIke, ike_proposals_, {}, true) && chain.add(kPayloadSa, body_.view());
+  ok &= build_sa(&body_, kProtocolIke, ike_proposals_, {}, true, true) && chain.add(kPayloadSa, body_.view());
   uint8_t ke_head[4] = {0, 0, 0, 0};
   put16(ke_head, static_cast<uint32_t>(group_));
   ok &= chain.add2(kPayloadKe, ConstByteView(ke_head), dh_.public_value());
@@ -745,7 +844,12 @@ bool Ikev2Tunnel::send_sa_init() {
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionSourceIp, ConstByteView(source)) && chain.add(kPayloadNotify, body_.view());
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionDestinationIp, ConstByteView(destination)) && chain.add(kPayloadNotify, body_.view());
   if (fragmentation_) ok &= build_notify(&body_, 0, {}, kNotifyFragmentationSupported, {}) && chain.add(kPayloadNotify, body_.view());
-  const uint8_t hashes[6] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512};
+  // RFC 9370 2.2.1: additional key exchanges need IKE_INTERMEDIATE (RFC 9242 3.1), which this end asks for only then.
+  bool addke_offered = false;
+  for (uint32_t k = 0; k < ike_proposals_.count; ++k) addke_offered |= ike_proposals_.items[k].addke.any();
+  if (addke_offered) ok &= build_notify(&body_, 0, {}, kNotifyIntermediateExchangeSupported, {}) && chain.add(kPayloadNotify, body_.view());
+  // (RFC 7427 4; 5: Identity, which Ed25519 signatures use, RFC 8420.)
+  const uint8_t hashes[8] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512, 0, kHashIdentity};
   ok &= build_notify(&body_, 0, {}, kNotifySignatureHashAlgorithms, ConstByteView(hashes)) && chain.add(kPayloadNotify, body_.view());
   if (!redirected_from_.is_unspecified()) {
     // REDIRECTED_FROM: the gateway that sent this end here (it also says that this end supports redirects, RFC 5685 3).
@@ -845,7 +949,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   Suite suite;
   uint8_t spi[8];
   uint8_t spi_bytes = 0;
-  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes) || suite.group != group_) {
+  if (!parse_sa(sa->body, &in) || !accept_chosen(in, kProtocolIke, ike_proposals_, true, &suite, spi, &spi_bytes, true) || suite.group != group_) {
     fail(TunnelError::Protocol, "the server chose an IKE proposal that was not offered");
     return;
   }
@@ -853,7 +957,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
     fail(TunnelError::Protocol, "the server's key exchange or nonce is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   const uint32_t shared_bytes = dh_shared_bytes(group_);
   if (!dh_.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
     fail(TunnelError::Protocol, "the server's Diffie-Hellman value is invalid");
@@ -863,7 +967,7 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   nr_bytes_ = static_cast<uint32_t>(nonce->body.size());
   ByteView(nr_).first(nr_bytes_).copy_from(nonce->body);
   // NAT detection, now that SPIr is known.
-  bool saw_source = false, saw_destination = false, source_ok = false, destination_ok = false;
+  bool saw_source = false, saw_destination = false, source_ok = false, destination_ok = false, server_intermediate = false;
   server_fragmentation_ = false;
   server_hashes_ = 0;
   uint8_t hash_input[8 + 8 + 16 + 2];
@@ -890,9 +994,16 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
       destination_ok |= n.data.size() == 20 && n.data.equals(ConstByteView(expect_destination));
     } else if (n.type == kNotifyFragmentationSupported) {
       server_fragmentation_ = fragmentation_;
+    } else if (n.type == kNotifyIntermediateExchangeSupported) {
+      server_intermediate = true;
     } else if (n.type == kNotifySignatureHashAlgorithms) {
       for (uint64_t k = 0; k + 1 < n.data.size(); k += 2) server_hashes_ |= hash_bit(static_cast<uint16_t>(get16(n.data.data() + k)));
     }
+  }
+  // RFC 9370 2.2.1: additional key exchanges only with IKE_INTERMEDIATE agreed.
+  if (suite.has_addke() && !server_intermediate) {
+    fail(TunnelError::Protocol, "the server chose additional key exchanges without agreeing to IKE_INTERMEDIATE");
+    return;
   }
   const bool nat_t = saw_source && saw_destination;
   local_nat_ = nat_t && !destination_ok;
@@ -937,12 +1048,122 @@ void Ikev2Tunnel::handle_sa_init_response(ConstByteView message, const Header& h
   l << "IKEv2: IKE SA proposal " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) l << "/" << integrity_name(suite.integrity);
   l << ", " << prf_name(suite.prf) << ", " << dh_name(suite.group);
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if (suite.addke[x] != ikev2_id::kKeNone) l << " + " << ke_method_name(suite.addke[x]);
   if (transport_.encapsulated()) {
     l << (local_nat_ ? "; behind a NAT" : remote_nat ? "; the server is behind a NAT" : "; UDP encapsulation forced") << ", NAT-T port ";
     l.num(nat_port_);
   }
   log(l.view());
-  (void)send_auth();
+  addke_next_ = int_auth_count_ = 0;
+  (void)start_additional_ke();
+}
+
+// ---------------------------------------------------------------- IKE_INTERMEDIATE (RFC 9242) with additional key exchanges (RFC 9370)
+
+// The next additional key exchange the server chose, in the order of their transform types (RFC 9370 2.2.2), in an IKE_INTERMEDIATE
+// exchange: HDR, SK {KEi(n)}. Once they are all done (or there were none), IKE_AUTH, whose message ID follows theirs (RFC 9242 3.2).
+bool Ikev2Tunnel::start_additional_ke() {
+  IkeSa& sa = *ike_;
+  while (addke_next_ < kMaxAdditionalKe && sa.suite.addke[addke_next_] == ikev2_id::kKeNone) ++addke_next_;
+  if (addke_next_ >= kMaxAdditionalKe) {
+    addke_ = UniquePointer<KeyExchange>();
+    sa.int_auth_bytes = 0;
+    if (int_auth_count_) {
+      // IntAuth = IntAuth_iN | IntAuth_rN | IKE_AUTH_MID (RFC 9242 3.3.2).
+      ByteView(sa.int_auth).first(sa.prf_bytes).copy_from(ConstByteView(int_auth_i_, sa.prf_bytes));
+      ByteView(sa.int_auth).subview(sa.prf_bytes, sa.prf_bytes).copy_from(ConstByteView(int_auth_r_, sa.prf_bytes));
+      put32(sa.int_auth + 2 * sa.prf_bytes, sa.next_request_id);
+      sa.int_auth_bytes = 2 * sa.prf_bytes + 4;
+    }
+    return send_auth();
+  }
+  if (!addke_) addke_ = UniquePointer<KeyExchange>::make(alloc_);
+  if (!addke_ || !addke_->generate(sa.suite.addke[addke_next_], *env_.random)) [[unlikely]] {
+    fail(TunnelError::Internal, "no key for the additional key exchange");
+    return false;
+  }
+  build_.clear();
+  ChainBuilder chain(build_);
+  uint8_t ke_head[4] = {0, 0, 0, 0};
+  put16(ke_head, addke_->method());
+  if (!chain.add2(kPayloadKe, ConstByteView(ke_head), addke_->public_value())) [[unlikely]] {
+    fail(TunnelError::Internal, "out of memory");
+    return false;
+  }
+  // IntAuth_i(n) = prf(SK_pi(n), IntAuth_i(n-1) | A | P) with the keys that protect this exchange (RFC 9242 3.3.1).
+  Header h;
+  h.spi_i = sa.spi_i;
+  h.spi_r = sa.spi_r;
+  h.exchange = kExchangeIntermediate;
+  h.flags = sa.flags();
+  h.message_id = sa.next_request_id;
+  uint8_t header[kHeaderBytes];
+  write_header(h, header);
+  uint8_t next[crypto::kMaxHashSize];
+  if (!intermediate_auth(sa.suite.prf, ConstByteView(sa.sk_pi, sa.prf_bytes), int_auth_count_ ? ConstByteView(int_auth_i_, sa.prf_bytes) : ConstByteView(),
+                         ConstByteView(header), 0, chain.first(), build_.view(), next)) [[unlikely]] {
+    fail(TunnelError::Internal, "an IKE_INTERMEDIATE message could not be made");
+    return false;
+  }
+  ByteView(int_auth_i_).first(sa.prf_bytes).copy_from(ConstByteView(next, sa.prf_bytes));
+  return send_request(sa, Purpose::Intermediate, kExchangeIntermediate, chain.first(), build_.view());
+}
+
+void Ikev2Tunnel::handle_intermediate_response(const Payloads& p) {
+  IkeSa& sa = *ike_;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    Notify n;
+    if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || !notify_is_error(n.type)) continue;
+    Line l;
+    l << "the server refused the additional key exchange: " << notify_name(n.type);
+    fail(TunnelError::Protocol, l.view());
+    return;
+  }
+  // RFC 9370 2.2.2: exactly one KE, of the method negotiated for this exchange.
+  const Payload* ke = p.find(kPayloadKe);
+  if (!addke_ || !ke || p.count_of(kPayloadKe) != 1 || ke->body.size() < 4 || get16(ke->body.data()) != addke_->method() ||
+      ke->body.size() - 4 != addke_->peer_bytes()) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's additional key exchange is malformed");
+    return;
+  }
+  // IntAuth_r(n) with the keys that protected this exchange, before they change.
+  uint8_t next[crypto::kMaxHashSize];
+  if (!intermediate_auth(sa.suite.prf, ConstByteView(sa.sk_pr, sa.prf_bytes), int_auth_count_ ? ConstByteView(int_auth_r_, sa.prf_bytes) : ConstByteView(),
+                         ConstByteView(received_header_), received_sk_flags_, received_first_, received_plain_, next)) [[unlikely]] {
+    fail(TunnelError::Protocol, "the server's IKE_INTERMEDIATE answer is too large");
+    return;
+  }
+  ByteView(int_auth_r_).first(sa.prf_bytes).copy_from(ConstByteView(next, sa.prf_bytes));
+  ++int_auth_count_;
+  uint8_t shared[KeyExchange::kMaxSharedBytes];
+  const uint32_t shared_bytes = addke_->shared_bytes();
+  const bool agreed = addke_->complete(ke->body.subview(4), ByteView(shared));
+  const uint16_t method = addke_->method();
+  addke_->wipe();
+  if (!agreed) [[unlikely]] {
+    wipe_bytes(ByteView(shared));
+    fail(TunnelError::Protocol, "the server's additional key exchange value is invalid");
+    return;
+  }
+  // SKEYSEED(n) = prf(SK_d(n-1), SK(n) | Ni | Nr); then every SK_* from prf+(SKEYSEED(n), Ni | Nr | SPIi | SPIr) (RFC 9370 2.2.2).
+  uint8_t sk_d[64];
+  ByteView(sk_d).first(sa.prf_bytes).copy_from(ConstByteView(sa.sk_d, sa.prf_bytes));
+  const bool derived = derive_ike(sa, sa.suite.prf, ConstByteView(sk_d, sa.prf_bytes), ConstByteView(shared, shared_bytes), ConstByteView(ni_),
+                                  ConstByteView(nr_, nr_bytes_), ConstByteView(ni_), ConstByteView(nr_, nr_bytes_));
+  wipe_bytes(ByteView(shared));
+  wipe_bytes(ByteView(sk_d));
+  if (!derived) [[unlikely]] {
+    fail(TunnelError::Internal, "the IKE keys could not be made");
+    return;
+  }
+  Line l;
+  l << "IKEv2: additional key exchange ";
+  l.num(addke_next_ + 1);
+  l << " (" << ke_method_name(method) << ") done; new IKE keys";
+  log(l.view());
+  ++addke_next_;
+  (void)start_additional_ke();
 }
 
 // ---------------------------------------------------------------- IKE_AUTH
@@ -990,7 +1211,7 @@ bool Ikev2Tunnel::auth_octets(const IkeSa& sa, bool ours, ConstByteView id_body,
   uint8_t mac[crypto::kMaxHashSize];
   prf(sa.suite.prf, ConstByteView(ours ? sa.sk_pi : sa.sk_pr, sa.prf_bytes), id_body, mac);
   const bool ok = out->append(ours ? message1_.view() : message2_.view()) && out->append(ours ? ConstByteView(nr_, nr_bytes_) : ConstByteView(ni_)) &&
-                  out->append(ConstByteView(mac, sa.prf_bytes));
+                  out->append(ConstByteView(mac, sa.prf_bytes)) && out->append(ConstByteView(sa.int_auth, sa.int_auth_bytes));   // (RFC 9242 3.3.2)
   return ok;
 }
 
@@ -1249,20 +1470,32 @@ bool Ikev2Tunnel::handle_eap(ConstByteView eap) {
   ByteReader in(eap);
   const uint8_t code = in.u8(), identifier = in.u8();
   const uint16_t length = in.be16();
-  if (!in.ok() || length != eap.size()) {
+  if (!in.ok() || length != eap.size()) [[unlikely]] {
     fail(TunnelError::Protocol, "a malformed EAP message");
     return false;
   }
   if (code == kEapSuccess) {
-    if (auth_ == AuthMethod::EapTls) {
+    if (eap_over_tls(auth_)) {
       if (!eap_tls_succeeded()) return false;
       return send_auth_final();
     }
-    if (!mschap_answered_) {
+    if (auth_ == AuthMethod::EapGtc || auth_ == AuthMethod::EapMd5) {
+      // No keys (RFC 7296 2.16): the last AUTH payloads are made with SK_pi and SK_pr; the server proved itself with its certificate.
+      if (!method_done_) [[unlikely]] {
+        fail(TunnelError::Protocol, "EAP succeeded before the method ran");
+        return false;
+      }
+      have_msk_ = false;
+      Line l;
+      l << "IKEv2: " << auth_name(auth_, inner_) << " succeeded (no EAP keys: AUTH uses the IKE keys)";
+      log(l.view());
+      return send_auth_final();
+    }
+    if (!mschap_answered_ || !mschap_done_) [[unlikely]] {
       fail(TunnelError::Protocol, "EAP succeeded before MS-CHAPv2 finished");
       return false;
     }
-    if (!mschapv2::eap_msk(StringView(password_.view()), nt_response_, msk_)) {
+    if (!mschapv2::eap_msk(StringView(password_.view()), nt_response_, msk_)) [[unlikely]] {
       fail(TunnelError::Internal, "the EAP keys could not be made");
       return false;
     }
@@ -1271,353 +1504,516 @@ bool Ikev2Tunnel::handle_eap(ConstByteView eap) {
     return send_auth_final();
   }
   if (code == kEapFailure) {
-    fail(TunnelError::Authentication, auth_ == AuthMethod::EapTls ? "the server refused this computer's certificate (EAP failure)"
-                                                                  : "the server refused the user name or password (EAP failure)");
+    // (A TLS session the server ends with a failure is not resumed.)
+    if (eap_over_tls(auth_) && eap_tls_) {
+      // (RFC 9190 5.7: a session that ended in failure is not resumed again: TlsPeer forgets it.)
+      const bool resumed = eap_tls_->resumed();
+      eap_tls_->failure();
+      if (resumed && auth_ == AuthMethod::EapTls) fail(TunnelError::Authentication, "the server refused the resumed EAP-TLS session (EAP failure)");
+      else fail(eap_tls_->error(), eap_tls_->error_text());
+    } else if (auth_ == AuthMethod::EapTls) {
+      fail(TunnelError::Authentication, "the EAP-TLS server ended the sign-in (EAP failure)");
+    } else {
+      Line l;
+      l << "the server refused the user name or password (" << auth_name(auth_, inner_) << ": EAP failure)";
+      fail(TunnelError::Authentication, l.view());
+    }
     return false;
   }
-  if (code != kEapRequest) {
+  if (code != kEapRequest) [[unlikely]] {
     fail(TunnelError::Protocol, "an unexpected EAP message");
     return false;
   }
   const uint8_t type = in.u8();
-  if (!in.ok()) {
+  if (!in.ok()) [[unlikely]] {
     fail(TunnelError::Protocol, "a malformed EAP request");
     return false;
   }
-  const uint8_t wanted = auth_ == AuthMethod::EapTls ? kEapTypeTls : kEapTypeMsChapV2;
+  const uint8_t wanted = eap_type_of(auth_);
   if (type == kEapTypeIdentity) {
     eap_started_ = true;
-    const ConstByteView id = eap_identity_.view().bytes();
-    if (id.size() >= 1000) {
+    // PEAP and EAP-TTLS: the outer identity (often "anonymous@realm"); the real one goes inside the tunnel.
+    const ConstByteView id = (auth_ == AuthMethod::EapPeap || auth_ == AuthMethod::EapTtls) && !outer_identity_.empty() ? outer_identity_.bytes()
+                                                                                                                       : eap_identity_.view().bytes();
+    if (id.size() >= 1000) [[unlikely]] {
       fail(TunnelError::Configuration, "the EAP identity is too long");
       return false;
     }
     return send_eap_response(identifier, kEapTypeIdentity, id);
   }
+  if (type == eap::kTypeNotification) {
+    // RFC 3748 5.2: shown (logged), and answered with an empty Notification.
+    const ConstByteView text = in.rest();
+    Line l;
+    l << "IKEv2: the EAP server says: " << StringView(text.first(text.size() < 200 ? text.size() : 200));
+    log(l.view());
+    return send_eap_response(identifier, eap::kTypeNotification, ConstByteView());
+  }
   if (type == wanted) {
     eap_started_ = true;
-    return wanted == kEapTypeTls ? handle_eap_tls(in.rest(), identifier) : handle_eap_mschapv2(in, eap, identifier);
+    if (eap_over_tls(auth_)) return handle_eap_tls(in.rest(), identifier);
+    if (auth_ == AuthMethod::EapGtc) {
+      ByteBuffer answer(alloc_);
+      if (!gtc_answer(in.rest(), &answer)) return false;
+      const bool sent = send_eap_response(identifier, eap::kTypeGtc, answer.view().subview(1));
+      wipe_bytes(answer.writable_view());
+      return sent;
+    }
+    if (auth_ == AuthMethod::EapMd5) return handle_eap_md5(in.rest(), identifier);
+    return handle_eap_mschapv2(in.rest(), identifier);
   }
-  // Another method: ask for ours (Legacy Nak, RFC 3748 5.3.1).
+  // Another method: ask for ours (Legacy Nak, RFC 3748 5.3.1). (EAP-MD5 is never offered unless the profile names it.)
   Line l;
   l << "IKEv2: the server offered EAP method ";
-  l.num(type) << "; asking for " << (wanted == kEapTypeTls ? "EAP-TLS" : "MS-CHAPv2");
+  l.num(type) << "; asking for " << auth_name(auth_, inner_);
   log(l.view());
   return send_eap_response(identifier, kEapTypeNak, ConstByteView(&wanted, 1));
 }
 
-bool Ikev2Tunnel::handle_eap_mschapv2(ByteReader& in, ConstByteView eap, uint8_t identifier) {
-  body_.clear();
-  auto header = [&](uint16_t total) {
-    uint8_t h[4] = {kEapResponse, identifier, 0, 0};
-    put16(h + 2, total);
-    return body_.append(ConstByteView(h));
-  };
-  bool ok = true;
+bool Ikev2Tunnel::handle_eap_mschapv2(ConstByteView ms, uint8_t identifier) {
+  ByteBuffer answer(alloc_);
+  if (!mschap_step(ms, &answer)) return false;
+  const bool sent = send_eap_response(identifier, answer.view()[0], answer.view().subview(1));
+  wipe_bytes(answer.writable_view());
+  return sent;
+}
+
+namespace {
+void wipe_string(String& s) {
+  for (uint64_t i = 0; i < s.size(); ++i) s.set(i, 0);
+}
+}  // namespace
+
+// The server says the password has expired: the user types a new one twice (asked again if the two differ, three times at most).
+bool Ikev2Tunnel::ask_new_password(String* out) {
+  if (!env_.secrets) [[unlikely]] return false;
+  for (uint32_t attempt = 0; attempt < 3; ++attempt) {
+    String first(alloc_), second(alloc_);
+    Line prompt;
+    prompt << "The password for " << user_.view() << (attempt ? " has expired, and the two passwords typed differed. New password:" : " has expired. New password:");
+    const bool given = env_.secrets->ask("New VPN password", prompt.view(), true, &first) && !first.empty() &&
+                       env_.secrets->ask("Confirm the new VPN password", "Type the new password again:", true, &second);
+    const bool same = given && first.view().equals(second.view());
+    const bool kept = same && out->assign(first.view());
+    wipe_string(first);
+    wipe_string(second);
+    if (same) return kept;
+    if (!given) return false;
+    log("IKEv2: the two new passwords differ; asking again");
+  }
+  return false;
+}
+
+// One MS-CHAPv2 message (draft-kamath-pppext-eap-mschapv2 2, RFC 2759): `ms` is what follows the EAP type (op code, MS-CHAPv2 id,
+// length, data); *out gets the answer's type data, the type (26) first. EAP-MSCHAPv2 and the MS-CHAPv2 inside PEAP both come here. An
+// expired password (Failure with E=648 R=1) is answered with Change-Password (op code 7) and a new password the user types twice, which
+// the server's Success then proves and the vault keeps. False if the sign-in failed (fail() called).
+bool Ikev2Tunnel::mschap_step(ConstByteView ms, ByteBuffer* out) {
+  ByteReader in(ms);
   const uint8_t opcode = in.u8(), ms_id = in.u8();
   const uint16_t ms_length = in.be16();
-  if (!in.ok() || ms_length != eap.size() - 5) {
+  if (!in.ok() || ms_length != ms.size()) [[unlikely]] {
     fail(TunnelError::Protocol, "a malformed MS-CHAPv2 message");
     return false;
   }
+  out->clear();
+  bool ok = true;
   if (opcode == 1) {   // Challenge
     const uint8_t value_size = in.u8();
-    if (value_size != 16 || !in.read_into(ByteView(auth_challenge_))) {
+    if (value_size != 16 || !in.read_into(ByteView(auth_challenge_))) [[unlikely]] {
       fail(TunnelError::Protocol, "a malformed MS-CHAPv2 challenge");
       return false;
     }
     if (!env_.random->fill(ByteView(peer_challenge_)) ||
-        !mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, user_.view(), StringView(password_.view()), nt_response_)) {
+        !mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, user_.view(), StringView(password_.view()), nt_response_)) [[unlikely]] {
       fail(TunnelError::Internal, "the MS-CHAPv2 response could not be made");
       return false;
     }
     const ConstByteView name = user_.view().bytes();
-    if (name.size() > 900) {
+    if (name.size() > 900) [[unlikely]] {
       fail(TunnelError::Configuration, "the user name is too long");
       return false;
     }
-    const uint16_t ms = static_cast<uint16_t>(4 + 1 + 49 + name.size());
+    const uint16_t length = static_cast<uint16_t>(4 + 1 + 49 + name.size());
     uint8_t head[5] = {kEapTypeMsChapV2, 2, ms_id, 0, 0};
-    put16(head + 3, ms);
+    put16(head + 3, length);
     const uint8_t value_size_out = 49, reserved[8] = {}, flags = 0;
-    ok = header(static_cast<uint16_t>(4 + 1 + ms)) && body_.append(ConstByteView(head)) && body_.put8(value_size_out) && body_.append(ConstByteView(peer_challenge_)) &&
-         body_.append(ConstByteView(reserved)) && body_.append(ConstByteView(nt_response_)) && body_.put8(flags) && body_.append(name);
+    ok = out->append(ConstByteView(head)) && out->put8(value_size_out) && out->append(ConstByteView(peer_challenge_)) && out->append(ConstByteView(reserved)) &&
+         out->append(ConstByteView(nt_response_)) && out->put8(flags) && out->append(name);
     mschap_answered_ = true;
   } else if (opcode == 3) {   // Success: the server proves it knows the password
     const ConstByteView message = in.rest();
     if (!mschap_answered_ || message.size() < mschapv2::kAuthenticatorResponseChars ||
         !mschapv2::check_authenticator_response(StringView(password_.view()), nt_response_, peer_challenge_, auth_challenge_, user_.view(),
-                                                StringView(message.first(mschapv2::kAuthenticatorResponseChars)))) {
+                                                StringView(message.first(mschapv2::kAuthenticatorResponseChars)))) [[unlikely]] {
       fail(TunnelError::ServerIdentity, "the server's MS-CHAPv2 answer does not prove it knows the password");
       return false;
     }
-    ok = header(6) && body_.put8(kEapTypeMsChapV2) && body_.put8(3);
+    if (password_changed_ && !password_saved_) {
+      // The server took the new password: the vault's copy (if the profile keeps one) becomes it.
+      password_saved_ = true;
+      const bool saved = env_.secrets && env_.secrets->update_secret(secrets::kPassword, StringView(password_.view()));
+      log(saved ? "IKEv2: the new password was saved" : "IKEv2: the password was changed on the server");
+    }
+    mschap_done_ = true;
+    ok = out->put8(kEapTypeMsChapV2) && out->put8(3);
   } else if (opcode == 4) {   // Failure: "E=691 R=0 C=... V=3 M=..."
-    const StringView text(in.rest());
-    Line l;
-    l << "the server refused the user name or password";
-    if (text.starts_with("E=648")) l << " (the password has expired)";
-    else if (text.starts_with("E=647")) l << " (the account is disabled)";
-    else if (text.starts_with("E=649")) l << " (no dial-in permission)";
-    const uint64_t m = text.find("M=");
-    if (m != StringView::npos) l << ": " << text.substr(m + 2).first(text.size() - m - 2 < 120 ? text.size() - m - 2 : 120);
-    fail(TunnelError::Authentication, l.view());
-    return false;
+    const mschapv2::Failure f = mschapv2::parse_failure(StringView(in.rest()));
+    if (f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && mschap_answered_ && !password_changed_) {
+      // Change-Password (RFC 2759 7; draft-kamath 2: op code 7, its identifier the failure's plus one), for the failure's challenge.
+      String fresh(alloc_);
+      if (!ask_new_password(&fresh)) {
+        wipe_string(fresh);
+        fail(TunnelError::Cancelled, "the password has expired, and no new password was given (MS-CHAPv2 error 648)");
+        return false;
+      }
+      uint8_t fields[mschapv2::kChangePasswordBytes];
+      ByteView(auth_challenge_).copy_from(ConstByteView(f.challenge));
+      if (!mschapv2::change_password(StringView(password_.view()), fresh.view(), user_.view(), auth_challenge_, *env_.random, peer_challenge_, nt_response_,
+                                     fields)) {
+        wipe_string(fresh);
+        fail(TunnelError::Configuration, "the new password cannot be used with MS-CHAPv2 (it must be valid text of at most 256 characters)");
+        return false;
+      }
+      wipe_bytes(password_.writable_view());
+      password_.clear();
+      const bool kept = password_.append(fresh.view().bytes());
+      wipe_string(fresh);
+      uint8_t head[5] = {kEapTypeMsChapV2, 7, static_cast<uint8_t>(ms_id + 1), 0, 0};
+      put16(head + 3, 4 + mschapv2::kChangePasswordBytes);
+      ok = kept && out->append(ConstByteView(head)) && out->append(ConstByteView(fields));
+      wipe_bytes(ByteView(fields));
+      password_changed_ = true;
+      log("IKEv2: the password has expired; sending the new one (MS-CHAPv2 Change-Password)");
+    } else {
+      Line l;
+      switch (f.error) {
+        case mschapv2::kErrorPasswordExpired: l << "the password has expired (MS-CHAPv2 error 648)"; break;
+        case mschapv2::kErrorAccountDisabled: l << "the account is disabled (MS-CHAPv2 error 647)"; break;
+        case mschapv2::kErrorRestrictedLogonHours: l << "the account may not sign in at this time (MS-CHAPv2 error 646)"; break;
+        case mschapv2::kErrorNoDialinPermission: l << "the account has no permission to connect remotely (MS-CHAPv2 error 649)"; break;
+        case mschapv2::kErrorChangingPassword: l << "the server did not take the new password (MS-CHAPv2 error 709)"; break;
+        default: l << "the server refused the user name or password"; break;
+      }
+      if (!f.text.empty()) l << ": " << f.text.first(f.text.size() < 120 ? f.text.size() : 120);
+      fail(TunnelError::Authentication, l.view());
+      return false;
+    }
   } else {
     fail(TunnelError::Protocol, "an unknown MS-CHAPv2 message");
     return false;
   }
-  if (!ok) {
+  if (!ok) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
   }
-  build_.clear();
-  ChainBuilder chain(build_);
-  if (!chain.add(kPayloadEap, body_.view())) {
-    fail(TunnelError::Internal, "out of memory");
-    return false;
-  }
-  return send_request(*ike_, Purpose::Auth, kExchangeAuth, chain.first(), build_.view());
+  return true;
 }
 
-// ---------------------------------------------------------------- EAP-TLS (RFC 5216, RFC 9190)
+// ---------------------------------------------------------------- EAP-TLS, PEAP, EAP-TTLS (RFC 5216, RFC 9190, [MS-PEAP], RFC 5281)
 
-// One EAP-TLS request from the server: `data` is what follows the type (flags, [length], TLS data).
+// One request of the TLS-based method: `data` is what follows the type (flags, [length], TLS data). eap::TlsPeer reassembles and
+// fragments, runs TLS, and asks this end for the server check and the inner sign-in.
 bool Ikev2Tunnel::handle_eap_tls(ConstByteView data, uint8_t identifier) {
-  ByteReader r(data);
-  const uint8_t flags = r.u8();
-  uint32_t total = 0;
-  if (flags & kEapTlsLength) total = r.be32();
-  if (!r.ok()) {
-    fail(TunnelError::Protocol, "a malformed EAP-TLS request");
-    return false;
-  }
-  const ConstByteView piece = r.rest();
-  if (flags & kEapTlsStart) {
-    // The server starts (again): a new TLS session.
-    eap_tls_ = UniquePointer<EapTlsState>::make(alloc_, alloc_);
+  const uint8_t type = eap_type_of(auth_);
+  if (!eap_tls_) {
+    eap::TlsPeerConfig c;
+    c.transport = env_.transport;
+    c.wall_clock = env_.wall_clock;
+    c.wall_clock_context = env_.wall_clock_context;
+    c.random = env_.random;
+    // (PEAP and EAP-TTLS: no client certificate; the password signs in inside the tunnel.)
+    c.identity = auth_ == AuthMethod::EapTls ? &identity_ : nullptr;
+    c.server_check = this;
+    c.inner = this;
+    c.ttls = this;
+    c.inner_type = inner_ == EapInner::Gtc ? eap::kTypeGtc : eap::kTypeMsChapV2;
+    c.fragment_bytes = kEapTlsFragment;
+    c.require_crypto_binding = require_binding_;
+    // (RFC 9190 2.1.2, 5.7, RFC 9427 2.3: resumed with a ticket or session of an earlier sign-in of this profile to this server; the
+    // certificates were checked then. Never by SNI: no server name is sent.)
+    c.sessions = env_.tls_sessions ? env_.tls_sessions : &own_sessions_;
+    c.session_name = eap_session_name();
+    c.handshake_timeout_ms = 10 * 60 * 1000;   // (IKE's own retransmission limits decide when the server is gone)
+    eap_tls_ = UniquePointer<eap::TlsPeer>::make(alloc_, alloc_, c);
     if (!eap_tls_) [[unlikely]] {
       fail(TunnelError::Internal, "out of memory");
       return false;
     }
-    eap_tls_->pipe = SharedPointer<StreamPipe>::make(alloc_, alloc_);
-    if (!eap_tls_->pipe || !eap_tls_->pipe->initialize(kEapTlsMaxMessage)) [[unlikely]] {
-      fail(TunnelError::Internal, "out of memory");
-      return false;
-    }
-    TlsConfig config;
-    // (The server's TLS certificate is checked once the handshake is done, against what IKE_AUTH showed or the profile's CA, as the
-    // IKE server's is: see eap_tls_check_server.)
-    config.server_name = nullptr;
-    config.skip_hostname_check = true;
-    config.verify_certificates = false;
-    config.clock = env_.wall_clock;
-    config.clock_context = env_.wall_clock_context;
-    config.random = env_.random;
-    config.handshake_timeout_ms = 10 * 60 * 1000;   // (IKE's own retransmission limits decide when the server is gone)
-    config.client_identity = &identity_;
-    SharedPointer<ITcpSocket> inner = eap_tls_->pipe;
-    eap_tls_->tls = UniquePointer<TlsSocket>::make(alloc_, *env_.transport, alloc_, config, static_cast<SharedPointer<ITcpSocket>&&>(inner));
-    if (!eap_tls_->tls) [[unlikely]] {
-      fail(TunnelError::Internal, "out of memory");
-      return false;
-    }
-    log("IKEv2: EAP-TLS started");
-    return eap_tls_pump(identifier);
-  }
-  if (!eap_tls_) {
-    fail(TunnelError::Protocol, "EAP-TLS data came before the server started EAP-TLS");
-    return false;
-  }
-  EapTlsState& t = *eap_tls_;
-  if (t.out_at < t.out.size()) {
-    // This end is sending a fragmented message: an empty request acknowledges a fragment, and asks for the next.
-    if (!piece.empty() || (flags & kEapTlsMore)) {
-      fail(TunnelError::Protocol, "the EAP-TLS server sent data while this end was sending fragments");
-      return false;
-    }
-    return eap_tls_send_fragment(identifier);
-  }
-  if ((flags & kEapTlsLength) && t.in.size() == 0) {
-    if (total == 0 || total > kEapTlsMaxMessage) {
-      fail(TunnelError::Protocol, "the EAP-TLS server's message is too long");
-      return false;
-    }
-    t.in_expected = total;
-  }
-  if (piece.size() > kEapTlsMaxMessage - t.in.size() || (t.in_expected && piece.size() > t.in_expected - t.in.size())) {
-    fail(TunnelError::Protocol, "the EAP-TLS server's fragments are longer than the message");
-    return false;
-  }
-  if (!t.in.append(piece)) [[unlikely]] {
-    fail(TunnelError::Internal, "out of memory");
-    return false;
-  }
-  if (flags & kEapTlsMore) return send_eap_response(identifier, kEapTypeTls, ConstByteView(&kZeroFlags, 1));   // (an acknowledgement)
-  if (t.in_expected && t.in.size() != t.in_expected) {
-    fail(TunnelError::Protocol, "the EAP-TLS server's fragments do not add up to the message length");
-    return false;
-  }
-  if (!t.pipe->put(t.in.view())) {
-    fail(TunnelError::Protocol, "the EAP-TLS server sent more than fits");
-    return false;
-  }
-  t.in.clear();
-  t.in_expected = 0;
-  return eap_tls_pump(identifier);
-}
-
-// Lets TLS work on what came, and answers: with what TLS sends (in fragments), or an empty EAP-TLS response.
-bool Ikev2Tunnel::eap_tls_pump(uint8_t identifier) {
-  EapTlsState& t = *eap_tls_;
-  uint8_t data[256];
-  for (uint32_t n; (n = t.tls->receive(ByteView(data))) > 0;) {
-    // TLS 1.3 (RFC 9190 2.1.1): the protected success indication, one byte 0x00. Nothing else is ever sent as application data.
-    if (n != 1 || data[0] != 0 || t.success_indication || t.tls->protocol_version() != 0x0304) {
-      fail(TunnelError::Protocol, "the EAP-TLS server sent application data that is not the success indication");
-      return false;
-    }
-    t.success_indication = true;
-  }
-  if (t.tls->failed()) {
-    const TlsError e = t.tls->error();
-    const uint8_t alert = t.tls->alert_received();
-    // A fatal alert of this end's goes to the server (RFC 9190 2.1.4), which then ends EAP; this end does not wait for that.
-    if (t.pipe->waiting()) {
-      t.out.clear();
-      uint8_t chunk[512];
-      for (uint32_t n; (n = t.pipe->take(ByteView(chunk))) > 0;)
-        if (!t.out.append(ConstByteView(chunk, n))) break;
-      t.out_at = 0;
-      (void)eap_tls_send_fragment(identifier);
-    }
+    eap_tls_logged_ = false;
     Line l;
-    if (e == TlsError::Alert && (alert == 42 || alert == 43 || alert == 44 || alert == 45 || alert == 46 || alert == 48 || alert == 49 || alert == 116)) {
-      l << "the server refused this computer's certificate (TLS alert ";
-      l.num(alert) << ")";
-      fail(TunnelError::Authentication, l.view());
-    } else if (e == TlsError::Unsupported || (e == TlsError::Alert && (alert == 40 || alert == 70 || alert == 71))) {
-      fail(TunnelError::Unsupported, "the EAP-TLS server has no TLS version, cipher suite or signature in common");
-    } else if (e == TlsError::Internal) {
-      fail(TunnelError::Internal, "TLS ran out of memory or random numbers");
-    } else if (e == TlsError::Alert) {
-      l << "the EAP-TLS server ended the handshake (TLS alert ";
-      l.num(alert) << ")";
-      fail(TunnelError::Protocol, l.view());
-    } else {
-      fail(TunnelError::Protocol, "the EAP-TLS handshake failed");
-    }
-    return false;
-  }
-  if (t.tls->is_connected() && !t.server_checked) {
-    // Before this end's last flight (TLS 1.3: its Finished) goes out.
-    if (!eap_tls_check_server()) return false;
-    t.server_checked = true;
-    Line l;
-    l << "IKEv2: EAP-TLS: " << (t.tls->protocol_version() == 0x0304 ? "TLS 1.3, " : "TLS 1.2, ") << t.tls->cipher_suite_name()
-      << (t.tls->client_certificate_sent() ? ", client certificate sent" : ", no client certificate was asked for");
+    l << "IKEv2: " << (auth_ == AuthMethod::EapPeap ? "PEAP" : auth_ == AuthMethod::EapTtls ? "EAP-TTLS" : "EAP-TLS") << " started";
     log(l.view());
   }
-  if (t.pipe->waiting()) {
-    t.out.clear();
-    t.out_at = 0;
-    uint8_t chunk[1024];
-    for (uint32_t n; (n = t.pipe->take(ByteView(chunk))) > 0;)
-      if (!t.out.append(ConstByteView(chunk, n))) [[unlikely]] {
-        fail(TunnelError::Internal, "out of memory");
-        return false;
-      }
-    return eap_tls_send_fragment(identifier);
-  }
-  // Nothing to send: the TLS 1.2 handshake is done (RFC 5216 2.1.3), the success indication came (RFC 9190 2.1.1), or a ticket did.
-  return send_eap_response(identifier, kEapTypeTls, ConstByteView(&kZeroFlags, 1));
-}
-
-bool Ikev2Tunnel::eap_tls_send_fragment(uint8_t identifier) {
-  EapTlsState& t = *eap_tls_;
-  const uint64_t remaining = t.out.size() - t.out_at;
-  const uint32_t n = static_cast<uint32_t>(remaining < kEapTlsFragment ? remaining : kEapTlsFragment);
-  const bool first = t.out_at == 0, more = n < remaining;
-  uint8_t head[5] = {0, 0, 0, 0, 0};
-  uint32_t head_bytes = 1;
-  // (RFC 9190 2.1.9: the length only in the first fragment of a message that is fragmented.)
-  if (first && more) {
-    head[0] = kEapTlsLength;
-    put32(head + 1, static_cast<uint32_t>(t.out.size()));
-    head_bytes = 5;
-  }
-  if (more) head[0] |= kEapTlsMore;
-  body2_.clear();
-  if (!body2_.append(ConstByteView(head, head_bytes)) || !body2_.append(t.out.view().subview(t.out_at, n))) [[unlikely]] {
-    fail(TunnelError::Internal, "out of memory");
+  ByteBuffer response(alloc_);
+  in_eap_peer_ = true;
+  const eap::TlsPeer::Status st = eap_tls_->request(type, identifier, data, &response);
+  in_eap_peer_ = false;
+  if (tunnel_finished(state_)) [[unlikely]] {
+    // (The inner method failed: fail() was called.)
+    eap_tls_ = UniquePointer<eap::TlsPeer>();
     return false;
   }
-  t.out_at += n;
-  if (t.out_at == t.out.size()) {
-    t.out.clear();
-    t.out_at = 0;
+  if (!eap_tls_logged_ && !eap_tls_->description().empty()) {
+    eap_tls_logged_ = true;
+    Line l;
+    l << "IKEv2: " << eap_tls_->description();
+    log(l.view());
   }
-  return send_eap_response(identifier, kEapTypeTls, body2_.view());
+  if (st == eap::TlsPeer::Status::Respond) return send_eap_response(identifier, response.view()[0], response.view().subview(1));
+  if (st == eap::TlsPeer::Status::Failed) {
+    // (A fatal TLS alert of this end's goes to the server, RFC 9190 2.1.4; this end does not wait for the EAP-Failure.)
+    if (response.size() > 0) (void)send_eap_response(identifier, response.view()[0], response.view().subview(1));
+    fail(eap_tls_->error(), eap_tls_->error_text());
+    return false;
+  }
+  return true;   // (ignored, as the method's rules say: the server sends it again)
 }
 
 // The EAP server's TLS certificate: the one the IKE server signed IKE_AUTH with (already checked), or else a chain that check_server_chain
 // accepts for eap_server_name (the profile's CA, the system's roots, or the user), with the IKE server's intermediates to help.
-bool Ikev2Tunnel::eap_tls_check_server() {
-  const ConstByteView leaf = eap_tls_->tls->server_certificate();
-  if (leaf.empty()) {
-    fail(TunnelError::ServerIdentity, "the EAP-TLS server showed no certificate");
-    return false;
+TunnelError Ikev2Tunnel::check_eap_server(ConstByteView leaf, const char** why) {
+  if (leaf.empty()) [[unlikely]] {
+    *why = "it showed no certificate";
+    return TunnelError::ServerIdentity;
   }
-  if (server_certs_.count() && leaf.equals(server_certs_.at(0))) return true;
+  if (server_certs_.count() && leaf.equals(server_certs_.at(0))) return TunnelError::None;
   CertificateSet chain(alloc_);
   bool ok = chain.add(leaf);
   for (uint32_t i = 1; i < server_certs_.count() && ok; ++i) ok = chain.add(server_certs_.at(i));
   if (!ok) [[unlikely]] {
-    fail(TunnelError::Internal, "out of memory");
-    return false;
+    *why = "out of memory";
+    return TunnelError::Internal;
   }
   Line key;
   key << "ikev2-eap:" << env_.server_name;
-  const char* why = "";
   crypto::Certificate parsed;
-  const TunnelError e = check_server_chain(env_, ca_pem_, chain, eap_server_name_, key.view(), &parsed, &why);
-  if (e != TunnelError::None) {
-    Line l;
-    l << "the EAP-TLS server's certificate was refused: " << why;
-    fail(e, l.view());
+  return check_server_chain(env_, ca_pem_, chain, eap_server_name_, key.view(), &parsed, why);
+}
+
+// EAP-Success: believed only as TlsPeer says (EAP-TLS: the handshake and TLS 1.3's success indication; PEAP: this end's success Result;
+// EAP-TTLS: the inner sign-in done); the MSK is what it made.
+bool Ikev2Tunnel::eap_tls_succeeded() {
+  if (!eap_tls_ || !eap_tls_->success()) [[unlikely]] {
+    if (eap_tls_) fail(eap_tls_->error(), eap_tls_->error_text());
+    else fail(TunnelError::Protocol, "EAP succeeded before the TLS handshake started");
+    return false;
+  }
+  ByteView(msk_).copy_from(eap_tls_->msk());
+  have_msk_ = true;
+  Line l;
+  l << "IKEv2: " << auth_name(auth_, inner_) << " succeeded";
+  if (auth_ == AuthMethod::EapPeap)
+    l << (eap_tls_->fast_reconnect() ? " (fast reconnect)" : "") << (eap_tls_->crypto_bound() ? ", crypto binding checked" : ", without crypto binding");
+  log(l.view());
+  eap_tls_ = UniquePointer<eap::TlsPeer>();
+  return true;
+}
+
+// The name TLS sessions of EAP-TLS, PEAP and EAP-TTLS are kept under: "ikev2-eap-tls:<profile>:<server>:<identity>:<settings hash>". The hash (FNV-1a) covers the
+// profile's CA, the EAP server name and the client certificate, so a session is never resumed after the trust it was made under changed.
+const char* Ikev2Tunnel::eap_session_name() {
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix = [&h](StringView text) {
+    for (char c : text) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+    h = (h ^ 0xFF) * 0x100000001B3ull;
+  };
+  mix(ca_pem_);
+  mix(eap_server_name_);
+  mix(env_.profile->settings.get(vpn::keys::kClientCertificate));
+  Line l;
+  l << "ikev2-eap-tls:";
+  l.num(env_.profile->id) << ":" << env_.server_name << ":" << eap_identity_.view() << ":";
+  l.hex(h, 16);
+  const StringView v = l.view().first(l.view().size() < sizeof session_name_ - 1 ? l.view().size() : sizeof session_name_ - 1);
+  uint64_t n = 0;
+  for (char c : v) session_name_[n++] = c;
+  session_name_[v.size()] = 0;
+  return session_name_;
+}
+
+void Ikev2Tunnel::forget_eap_session() {
+  if (!eap_over_tls(auth_) || !session_name_[0]) return;
+  (env_.tls_sessions ? env_.tls_sessions : &own_sessions_)->forget(StringView(session_name_));
+}
+
+// ---------------------------------------------------------------- PEAP and EAP-TTLS: inside the tunnel
+
+// PEAP's inner requests ([MS-PEAP] 3.2.5.4.2, decompressed by TlsPeer): the Identity, then EAP-MSCHAPv2 or EAP-GTC. *response gets the
+// type and the data. False: nothing to send (fail() was called when the sign-in cannot go on).
+bool Ikev2Tunnel::inner_request(uint8_t, uint8_t type, ConstByteView data, ByteBuffer* response) {
+  response->clear();
+  bool ok = true;
+  if (type == kEapTypeIdentity) {
+    ok = response->put8(kEapTypeIdentity) && response->append(eap_identity_.view().bytes().first(eap_identity_.size() < 1000 ? eap_identity_.size() : 1000));
+  } else if (type == kEapTypeMsChapV2 && inner_ == EapInner::MsChapV2) {
+    return mschap_step(data, response);
+  } else if (type == eap::kTypeGtc && inner_ == EapInner::Gtc) {
+    return gtc_answer(data, response);
+  } else {
+    return false;
+  }
+  if (!ok) [[unlikely]] fail(TunnelError::Internal, "out of memory");
+  return ok;
+}
+
+// The inner method's outcome and its ISK ([MS-PEAP] 3.1.5.5.2.2): MS-CHAPv2's MSK (send key | receive key, 32 bytes), zeros for GTC.
+bool Ikev2Tunnel::inner_succeeded(uint8_t (&isk)[32]) {
+  ByteView(isk).fill(0);
+  if (inner_ == EapInner::Gtc) return method_done_;
+  if (!mschap_done_) return false;
+  uint8_t msk[64];
+  const bool ok = mschapv2::eap_msk(StringView(password_.view()), nt_response_, msk);
+  if (ok) ByteView(isk).copy_from(ConstByteView(msk).first(32));
+  wipe_bytes(ByteView(msk));
+  return ok;
+}
+
+// EAP-TTLS (RFC 5281 11.2): User-Name, then PAP's User-Password (padded to 16 bytes, 11.2.5) or MS-CHAPv2's challenge (the implicit
+// challenge's first 16 bytes; its 17th is the identifier) and response.
+bool Ikev2Tunnel::ttls_begin(ConstByteView challenge, ByteBuffer* avps, TunnelError* error, const char** why) {
+  avps->clear();
+  bool ok = eap::put_avp(*avps, eap::kAvpUserName, 0, true, user_.view().bytes());
+  if (inner_ == EapInner::Pap) {
+    const uint64_t padded = (password_.size() + 15) / 16 * 16;
+    ByteBuffer pw(alloc_);
+    ok = ok && pw.append(password_.view()) && pw.put_zeros((padded ? padded : 16) - password_.size()) &&
+         eap::put_avp(*avps, eap::kAvpUserPassword, 0, true, pw.view());
+    wipe_bytes(pw.writable_view());
+    method_done_ = true;
+  } else {
+    if (challenge.size() != 17) [[unlikely]] {
+      *error = TunnelError::Internal;
+      *why = "the EAP-TTLS challenge could not be made";
+      return false;
+    }
+    ByteView(auth_challenge_).copy_from(challenge.first(16));
+    ttls_ident_ = challenge[16];
+    if (!env_.random->fill(ByteView(peer_challenge_)) ||
+        !mschapv2::generate_nt_response(auth_challenge_, peer_challenge_, user_.view(), StringView(password_.view()), nt_response_)) [[unlikely]] {
+      *error = TunnelError::Internal;
+      *why = "the MS-CHAPv2 response could not be made";
+      return false;
+    }
+    uint8_t response[50] = {ttls_ident_, 0};
+    ByteView(response).subview(2, 16).copy_from(ConstByteView(peer_challenge_));
+    ByteView(response).subview(26, 24).copy_from(ConstByteView(nt_response_));
+    ok = ok && eap::put_avp(*avps, eap::kAvpMsChapChallenge, eap::kVendorMicrosoft, true, ConstByteView(auth_challenge_)) &&
+         eap::put_avp(*avps, eap::kAvpMsChap2Response, eap::kVendorMicrosoft, true, ConstByteView(response));
+    mschap_answered_ = true;
+  }
+  if (!ok) [[unlikely]] {
+    wipe_bytes(avps->writable_view());
+    *error = TunnelError::Internal;
+    *why = "out of memory";
     return false;
   }
   return true;
 }
 
-// EAP-Success: the keys, if the TLS session really finished.
-bool Ikev2Tunnel::eap_tls_succeeded() {
-  if (!eap_tls_ || !eap_tls_->tls->handshake_complete() || !eap_tls_->server_checked || eap_tls_->out_at < eap_tls_->out.size()) {
-    fail(TunnelError::Protocol, "EAP succeeded before the EAP-TLS handshake finished");
+// The server's AVPs: MS-CHAP2-Success (its proof of the password, checked; the answer is an empty EAP-TTLS message), MS-CHAP-Error,
+// Reply-Message (logged). A mandatory AVP this end does not know fails the sign-in (RFC 5281 10.1). (Failures go through fail(), whose
+// text then outlives *why.)
+bool Ikev2Tunnel::ttls_answer(ConstByteView data, ByteBuffer* reply, TunnelError* error, const char** why) {
+  reply->clear();
+  auto failed = [&](TunnelError e, StringView text) {
+    fail(e, text);
+    *error = error_;
+    *why = error_text_;
+    return false;
+  };
+  ByteReader in(data);
+  eap::Avp avp;
+  for (;;) {
+    const eap::AvpStatus st = eap::next_avp(in, &avp);
+    if (st == eap::AvpStatus::End) return true;
+    if (st == eap::AvpStatus::Malformed) [[unlikely]] return failed(TunnelError::Protocol, "a malformed AVP from the EAP-TTLS server");
+    if (avp.vendor == eap::kVendorMicrosoft && avp.code == eap::kAvpMsChap2Success && inner_ == EapInner::MsChapV2) {
+      if (!mschap_answered_ || avp.data.size() < 1 + mschapv2::kAuthenticatorResponseChars || avp.data[0] != ttls_ident_ ||
+          !mschapv2::check_authenticator_response(StringView(password_.view()), nt_response_, peer_challenge_, auth_challenge_, user_.view(),
+                                                  StringView(avp.data.subview(1, mschapv2::kAuthenticatorResponseChars)))) [[unlikely]]
+        return failed(TunnelError::ServerIdentity, "the EAP-TTLS server's MS-CHAPv2 answer does not prove it knows the password");
+      mschap_done_ = true;
+    } else if (avp.vendor == eap::kVendorMicrosoft && avp.code == eap::kAvpMsChapError) {
+      const mschapv2::Failure f = mschapv2::parse_failure(StringView(avp.data.subview(avp.data.empty() ? 0 : 1)));
+      Line l;
+      l << (f.error == mschapv2::kErrorPasswordExpired ? "the password has expired (MS-CHAPv2 error 648; EAP-TTLS cannot change it)"
+                                                        : "the server refused the user name or password (EAP-TTLS MS-CHAPv2)");
+      if (!f.text.empty()) l << ": " << f.text.first(f.text.size() < 120 ? f.text.size() : 120);
+      return failed(TunnelError::Authentication, l.view());
+    } else if (avp.vendor == 0 && avp.code == eap::kAvpReplyMessage) {
+      Line l;
+      l << "IKEv2: the EAP-TTLS server says: " << StringView(avp.data.first(avp.data.size() < 200 ? avp.data.size() : 200));
+      log(l.view());
+    } else if (avp.flags & eap::kAvpMandatory) [[unlikely]] {
+      Line l;
+      l << "the EAP-TTLS server sent a mandatory AVP this end does not know (";
+      l.num(avp.vendor) << ":";
+      l.num(avp.code) << ")";
+      return failed(TunnelError::Unsupported, l.view());
+    }
+  }
+}
+
+bool Ikev2Tunnel::ttls_done() { return inner_ == EapInner::Pap ? method_done_ : mschap_done_; }
+
+// EAP-GTC (RFC 3748 5.6): the first request is answered with the password ("RESPONSE=<identity>\0<password>" when the prompt is
+// "CHALLENGE=...", as EAP-FAST and Cisco servers ask); later ones (a token code, a new PIN) are asked from the user with the server's
+// text. *out gets the type (6) and the answer.
+bool Ikev2Tunnel::gtc_answer(ConstByteView prompt, ByteBuffer* out) {
+  out->clear();
+  if (gtc_rounds_ >= 5) [[unlikely]] {
+    fail(TunnelError::Protocol, "the EAP-GTC server keeps asking");
     return false;
   }
-  const bool tls13 = eap_tls_->tls->protocol_version() == 0x0304;
-  if (tls13 && !eap_tls_->success_indication) {
-    // (RFC 9190 2.1.1: with TLS 1.3 only the protected indication says the server is done; a bare EAP-Success could be forged.)
-    fail(TunnelError::Protocol, "EAP succeeded without EAP-TLS's protected success indication");
-    return false;
+  bool ok = out->put8(eap::kTypeGtc);
+  const StringView text(prompt);
+  if (gtc_rounds_++ == 0) {
+    if (text.starts_with("CHALLENGE=")) ok = ok && out->append(StringView("RESPONSE=").bytes()) && out->append(eap_identity_.view().bytes()) && out->put8(0);
+    ok = ok && out->append(password_.view());
+  } else {
+    String answer(alloc_);
+    const StringView shown = text.empty() ? StringView("Response:") : text.first(text.size() < 300 ? text.size() : 300);
+    if (!env_.secrets || !env_.secrets->ask("VPN sign-in", shown, true, &answer)) {
+      fail(TunnelError::Cancelled, "the server asked for more (EAP-GTC), and nothing was given");
+      return false;
+    }
+    ok = ok && out->append(answer.view().bytes());
+    wipe_string(answer);
   }
-  // RFC 5216 2.3: TLS-PRF-128(master secret, "client EAP encryption", client.random | server.random), which is the RFC 5705 exporter
-  // with no context; RFC 9190 2.3: TLS-Exporter("EXPORTER_EAP_TLS_Key_Material", Type-Code 0x0D, 128). The MSK is the first 64 bytes.
-  uint8_t key_material[128];
-  const uint8_t type_code = kEapTypeTls;
-  const bool ok = tls13 ? eap_tls_->tls->export_keying_material("EXPORTER_EAP_TLS_Key_Material", ConstByteView(&type_code, 1), true, ByteView(key_material))
-                        : eap_tls_->tls->export_keying_material("client EAP encryption", ConstByteView(), false, ByteView(key_material));
-  if (ok) ByteView(msk_).copy_from(ConstByteView(key_material).first(64));
-  wipe_bytes(ByteView(key_material));
-  eap_tls_ = UniquePointer<EapTlsState>();
   if (!ok) [[unlikely]] {
-    fail(TunnelError::Internal, "the EAP-TLS keys could not be made");
+    fail(TunnelError::Internal, "out of memory");
     return false;
   }
-  have_msk_ = true;
-  log("IKEv2: EAP-TLS succeeded");
+  method_done_ = true;
   return true;
+}
+
+// EAP-MD5 (RFC 3748 5.4): Value-Size, the challenge, the server's name; answered with MD5(identifier | password | challenge). It proves
+// nothing about the server, and makes no keys: only a profile that names it uses it.
+bool Ikev2Tunnel::handle_eap_md5(ConstByteView data, uint8_t identifier) {
+  ByteReader in(data);
+  const uint8_t size = in.u8();
+  const ConstByteView challenge = in.take(size);
+  if (!in.ok() || size == 0) [[unlikely]] {
+    fail(TunnelError::Protocol, "a malformed EAP-MD5 challenge");
+    return false;
+  }
+  uint8_t answer[17] = {16};
+  uint8_t digest[16];
+  if (!eap::md5_response(identifier, password_.view(), challenge, digest)) [[unlikely]] {
+    fail(TunnelError::Configuration, "the password is too long for EAP-MD5");
+    return false;
+  }
+  ByteView(answer).subview(1).copy_from(ConstByteView(digest));
+  method_done_ = true;
+  return send_eap_response(identifier, eap::kTypeMd5, ConstByteView(answer));
+}
+
+// The key the last IKE_AUTH payloads are made with (RFC 7296 2.16): the MSK, or for a method without one SK_pi (this end) / SK_pr.
+ConstByteView Ikev2Tunnel::eap_auth_key(bool ours) const {
+  if (have_msk_) return ConstByteView(msk_);
+  return ConstByteView(ours ? ike_->sk_pi : ike_->sk_pr).first(ike_->prf_bytes);
 }
 
 bool Ikev2Tunnel::send_auth_final() {
@@ -1628,7 +2024,7 @@ bool Ikev2Tunnel::send_auth_final() {
     return false;
   }
   uint8_t value[crypto::kMaxHashSize];
-  psk_auth(ConstByteView(msk_), body2_.view(), value);
+  psk_auth(eap_auth_key(true), body2_.view(), value);
   body_.clear();
   const uint8_t head[4] = {kAuthPsk, 0, 0, 0};
   build_.clear();
@@ -1667,7 +2063,7 @@ void Ikev2Tunnel::handle_auth_final(const Payloads& p) {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
-  psk_auth(ConstByteView(msk_), octets.view(), expected);
+  psk_auth(eap_auth_key(false), octets.view(), expected);
   if (auth->body.size() - 4 != ike_->prf_bytes || !crypto::equal_constant_time(expected, auth->body.data() + 4, ike_->prf_bytes)) {
     fail(TunnelError::ServerIdentity, "the server's AUTH after EAP is wrong");
     return;
@@ -1885,7 +2281,7 @@ ChildSa* Ikev2Tunnel::install_child(const Suite& suite, uint32_t our_spi, uint32
                                     ConstByteView nr) {
   // KEYMAT = prf+(SK_d, [g^ir (new)] | Ni | Nr) (RFC 7296 2.17): the initiator-to-responder keys first, encryption then integrity.
   const uint32_t encr = encryption_key_bytes(suite.encryption, suite.key_bits), integ = is_aead(suite.encryption) ? 0 : integrity_key_bytes(suite.integrity);
-  uint8_t seed[256 + 256 + 256];
+  uint8_t seed[kMaxDhSharedBytes + 256 + 256];
   uint8_t keymat[2 * (36 + 64)];
   if (shared.size() > sizeof seed - ni.size() - nr.size() || ni.size() + nr.size() > sizeof seed) [[unlikely]] return nullptr;
   ByteView sv(seed);
@@ -2026,10 +2422,23 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
         prefix.length = v[16] > 128 ? 128 : v[16];
         prefix.normalize();
         (void)a.add_route(prefix);
-      } else if (type == kCfgInternalDnsDomain && length > 0 && a.domain_view().empty()) {
-        (void)a.set_domain(StringView(v));
+      } else if (type == kCfgInternalDnsDomain && length > 0) {
+        // Split DNS (RFC 8598 4): names under each domain are resolved through the tunnel's DNS servers. The root (".") would take
+        // every name and is not taken from the server.
+        const StringView name = StringView(v).trimmed();
+        if (!name.equals(".") && !a.add_domain(name.ends_with(".") ? name.first(name.size() - 1) : name)) {
+          Line l;
+          l << "IKEv2: a DNS domain from the server was not used: " << name.first(name.size() < 100 ? name.size() : 100);
+          log(l.view());
+        }
       }
     }
+  }
+  if (a.dns_count == 0 && a.domain_count() > 0) {
+    // (RFC 8598 4: domains without a DNS server to ask are ignored.)
+    log("IKEv2: the server gave DNS domains but no DNS server; the domains are not used");
+    a.domain[0] = 0;
+    a.more_domain_bytes = 0;
   }
   if (!have_mask) a.ipv4_prefix = 32;
   if (a.ipv4.is_unspecified() && a.ipv6.is_unspecified()) {
@@ -2101,12 +2510,14 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
 
 void Ikev2Tunnel::wipe_handshake() {
   dh_.wipe();
+  addke_ = UniquePointer<KeyExchange>();
   wipe_bytes(ByteView(auth_challenge_));
   wipe_bytes(ByteView(peer_challenge_));
   wipe_bytes(ByteView(nt_response_));
   wipe_bytes(ByteView(msk_));
   have_msk_ = false;
-  eap_tls_ = UniquePointer<EapTlsState>();
+  // (Not while TlsPeer is calling this end, an inner method failing: handle_eap_tls drops it once the call has returned.)
+  if (!in_eap_peer_) eap_tls_ = UniquePointer<eap::TlsPeer>();
   message1_.clear();
   message2_.clear();
 }
@@ -2212,6 +2623,11 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
     if (r != 1) return;
     chain = joined_.view();
   }
+  // (for IntAuth, RFC 9242 3.3.2: a fragmented message counts as if it had come whole, with its first fragment's Encrypted payload flags)
+  ByteView(received_header_).copy_from(message.first(kHeaderBytes));
+  if (outer.items[0].type == kPayloadSk || get16(outer.items[0].body.data()) == 1) received_sk_flags_ = message[kHeaderBytes + 1];
+  received_first_ = first;
+  received_plain_ = chain;
   Payloads p;
   last_received_ms_ = env_.transport->now_ms();
   if (!parse_chain(first, chain, &p)) {
@@ -2228,6 +2644,7 @@ void Ikev2Tunnel::handle_ike(ConstByteView message) {
     }
     return;
   }
+  if (response && sa == ike_.get() && transport_.server() != env_.server_address && !commit_path()) return;
   if (response) handle_response(*sa, h, p);
   else handle_request(*sa, h, p);
 }
@@ -2236,6 +2653,7 @@ void Ikev2Tunnel::handle_response(IkeSa& sa, const Header&, const Payloads& p) {
   const Purpose purpose = pending_.purpose;
   pending_.purpose = Purpose::None;
   switch (purpose) {
+    case Purpose::Intermediate: handle_intermediate_response(p); break;
     case Purpose::Auth: handle_auth_response(p); break;
     case Purpose::AuthFinal: handle_auth_final(p); break;
     case Purpose::Dpd: break;
@@ -2352,7 +2770,7 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
   uint8_t nr[kNonceBytes];
   if (!env_.random->fill(ByteView(nr))) [[unlikely]] return;
   DhKey dh;
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   auto key_exchange = [&](DhGroup group) -> bool {   // false: answered with an error
     if (!ke || ke->body.size() < 4) {
@@ -2579,7 +2997,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server's answer to an ESP rekey is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   uint32_t shared_bytes = 0;
   if (pfs_) {
     shared_bytes = dh_shared_bytes(suite.group);
@@ -2671,7 +3089,7 @@ void Ikev2Tunnel::handle_rekey_ike_response(const Payloads& p) {
     fail(TunnelError::Protocol, "the server's answer to an IKE rekey is malformed");
     return;
   }
-  uint8_t shared[256];
+  uint8_t shared[kMaxDhSharedBytes];
   const uint32_t shared_bytes = dh_shared_bytes(suite.group);
   if (!pending_.dh.shared_secret(ke->body.subview(4), ByteView(shared).first(shared_bytes))) {
     fail(TunnelError::Protocol, "the server's key exchange for an IKE rekey is invalid");
@@ -2727,7 +3145,8 @@ bool Ikev2Tunnel::send_delete_ike(IkeSa& sa) {
 void Ikev2Tunnel::timers() {
   const uint64_t now = env_.transport->now_ms();
   if (pending_.purpose != Purpose::None && now >= pending_.next_ms) {
-    const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Auth || pending_.purpose == Purpose::AuthFinal;
+    const bool handshake = pending_.purpose == Purpose::SaInit || pending_.purpose == Purpose::Intermediate || pending_.purpose == Purpose::Auth ||
+                           pending_.purpose == Purpose::AuthFinal;
     if (handshake) {
       if (pending_.tries >= retransmit_tries_) {
         if (pending_.purpose == Purpose::SaInit) fail(TunnelError::Unreachable, "the server does not answer IKE");
@@ -2750,6 +3169,11 @@ void Ikev2Tunnel::timers() {
       ++pending_.tries;
       const uint32_t shift = pending_.tries < 6 ? pending_.tries : 6;
       pending_.next_ms = now + (uint64_t{retransmit_ms_} << shift);
+      // (MOBIKE, RFC 4555 3.5: an unanswered request also tries the server's other addresses, one per retransmission.)
+      if (!handshake && mobike_ && !stopping_ && peer_address_count_ && pending_.sa == ike_.get() && pending_.tries >= kProbeAfterTries) {
+        probe_next_address();
+        if (tunnel_finished(state_)) return;
+      }
       send_datagrams(pending_.datagrams);
     }
   }
@@ -2812,7 +3236,10 @@ void Ikev2Tunnel::timers() {
     } else if (want_rekey_ike_) {
       want_rekey_ike_ = false;
       ike_rekey_at_ms_ = 0;
-      if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
+      // An IKE SA made with additional key exchanges is not rekeyed with CREATE_CHILD_SA, which would need them again in
+      // IKE_FOLLOWUP_KE (RFC 9370 2.2.4, not done here): it is replaced by reauthentication, whose IKE_INTERMEDIATE exchanges run them.
+      if (ike_->suite.has_addke()) reauth_at_ms_ = now;
+      else if (!start_rekey_ike()) fail(TunnelError::Internal, "the IKE rekey could not be requested");
     } else if (want_rekey_child_ && current_) {
       want_rekey_child_ = false;
       current_->rekey_at_ms = 0;
@@ -2843,25 +3270,100 @@ void Ikev2Tunnel::nat_detection_hash(const IpAddress& address, uint16_t port, ui
   crypto::hash(crypto::HashKind::Sha1, ConstByteView(input, 18 + alen), out);
 }
 
-// What an IKE_AUTH answer or a server's INFORMATIONAL request says about MOBIKE: whether the server supports it, and its other addresses.
+// What an IKE_AUTH answer or a server's INFORMATIONAL request says about MOBIKE: whether the server supports it, and its other addresses
+// (RFC 4555 3.4, 3.6). A list replaces the one before it whole; NO_ADDITIONAL_ADDRESSES empties it. The address this end talks to is the
+// one in the IP header and is not part of the list (if the server names it anyway, it is left out).
 void Ikev2Tunnel::note_mobike(const Payloads& p) {
+  IpAddress listed_addresses[kMaxPeerAddresses];
   uint32_t additional = 0;
   bool listed = false;
   for (uint32_t i = 0; i < p.count; ++i) {
     Notify n;
     if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n)) continue;
     if (n.type == kNotifyMobikeSupported && mobike_wanted_) mobike_ = true;
-    if ((n.type == kNotifyAdditionalIp4Address && n.data.size() == 4) || (n.type == kNotifyAdditionalIp6Address && n.data.size() == 16)) ++additional, listed = true;
     if (n.type == kNotifyNoAdditionalAddresses) listed = true;
+    IpAddress a;
+    if (n.type == kNotifyAdditionalIp4Address && n.data.size() == 4) {
+      a = IpAddress(Ipv4Address::make(n.data[0], n.data[1], n.data[2], n.data[3]));
+    } else if (n.type == kNotifyAdditionalIp6Address && n.data.size() == 16) {
+      Ipv6Address v6;
+      ByteView(v6.bytes).copy_from(n.data);
+      a = IpAddress(v6);
+    } else {
+      continue;
+    }
+    listed = true;
+    // (Unusable addresses - unspecified, the current one, repeats - are not kept; past kMaxPeerAddresses the rest are dropped.)
+    bool skip = a.is_unspecified() || a == env_.server_address || additional == kMaxPeerAddresses;
+    for (uint32_t k = 0; k < additional && !skip; ++k) skip = listed_addresses[k] == a;
+    if (!skip) listed_addresses[additional++] = a;
   }
-  if (listed && additional != server_additional_addresses_) {
-    // (Kept as information only: this end stays on the configured address, the one the manager keeps out of the tunnel.)
-    server_additional_addresses_ = additional;
+  if (!listed) return;
+  bool same = additional == peer_address_count_;
+  for (uint32_t k = 0; k < additional && same; ++k) same = listed_addresses[k] == peer_addresses_[k];
+  for (uint32_t k = 0; k < kMaxPeerAddresses; ++k) peer_addresses_[k] = k < additional ? listed_addresses[k] : IpAddress();
+  peer_address_count_ = additional;
+  if (probe_index_ > additional) probe_index_ = 0;
+  if (same) return;
+  Line l;
+  l << "IKEv2: the server has ";
+  l.num(additional) << " other address(es)";
+  for (uint32_t k = 0; k < additional; ++k) {
+    char text[64];
+    l << (k ? ", " : ": ") << StringView(text, address_text(listed_addresses[k], ArrayView<char>(text, sizeof text)));
+  }
+  log(l.view());
+}
+
+// The current path is not answering (RFC 4555 3.5): the request in flight is retransmitted to the server's next address in turn, the
+// one in use included. A valid answer from one of them moves the connection there (commit_path).
+void Ikev2Tunnel::probe_next_address() {
+  const uint32_t candidates = peer_address_count_ + 1;
+  probe_index_ = (probe_index_ + 1) % candidates;
+  const IpAddress target = probe_index_ == 0 ? env_.server_address : peer_addresses_[probe_index_ - 1];
+  if (!probing_) {
+    probing_ = true;
+    char text[64];
     Line l;
-    l << "IKEv2: the server has ";
-    l.num(additional) << " other address(es)";
+    l << "IKEv2: the server does not answer at " << StringView(text, address_text(env_.server_address, ArrayView<char>(text, sizeof text)))
+      << "; trying its other addresses (MOBIKE)";
     log(l.view());
   }
+  if (transport_.server() == target) return;
+  if (!transport_.retarget(*env_.transport, target)) [[unlikely]] fail(TunnelError::Internal, "no UDP sockets for IKE to the server's other address");
+}
+
+// A valid answer came from the address the request was last sent to, which is not the one the connection uses: the connection moves
+// there. The manager keeps the new address out of the tunnel (move_server); an UPDATE_SA_ADDRESSES from there, with a COOKIE2, then
+// checks the path once more (RFC 4555 3.7: an answer to a request sent to several addresses proves none of them) and moves the SAs.
+bool Ikev2Tunnel::commit_path() {
+  const IpAddress target = transport_.server();
+  char text[64];
+  const StringView name(text, address_text(target, ArrayView<char>(text, sizeof text)));
+  INetworkStack* stack = env_.locator ? env_.locator->move_server(target) : env_.transport;
+  if (!stack) [[unlikely]] {
+    Line l;
+    l << "no network reaches the server's other address " << name;
+    fail(TunnelError::Unreachable, l.view());
+    return false;
+  }
+  if (stack != transport_.stack() && !transport_.retarget(*stack, target)) [[unlikely]] {
+    fail(TunnelError::Internal, "no UDP sockets for IKE on the new network");
+    return false;
+  }
+  // The address left becomes one of the server's others (it may come back), and the new one leaves that list.
+  for (uint32_t k = 0; k < peer_address_count_; ++k)
+    if (peer_addresses_[k] == target) peer_addresses_[k] = env_.server_address;
+  env_.transport = stack;
+  env_.server_address = target;
+  probing_ = false;
+  probe_index_ = 0;
+  local_address_ = transport_.local_address();
+  want_update_ = true;
+  Line l;
+  l << "IKEv2: the server answers at " << name << "; moving the connection there (MOBIKE)";
+  log(l.view());
+  return true;
 }
 
 // INFORMATIONAL { N(UPDATE_SA_ADDRESSES), N(NAT_DETECTION_SOURCE_IP), N(NAT_DETECTION_DESTINATION_IP), N(COOKIE2) } from the address

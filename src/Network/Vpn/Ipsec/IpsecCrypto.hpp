@@ -25,6 +25,7 @@
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Ecc.hpp"
+#include "Crypto/MlKem.hpp"
 #include "Crypto/Random.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
@@ -72,6 +73,11 @@ constexpr uint16_t kEncr3Des = 3, kEncrAesCbc = 12, kEncrAesGcm8 = 18, kEncrAesG
 constexpr uint16_t kPrfHmacSha1 = 2, kPrfHmacSha256 = 5, kPrfHmacSha384 = 6, kPrfHmacSha512 = 7;
 constexpr uint16_t kIntegSha1_96 = 2, kIntegSha256_128 = 12, kIntegSha384_192 = 13, kIntegSha512_256 = 14;
 constexpr uint16_t kAttributeKeyLength = 14;
+// The additional key exchanges of RFC 9370: transform types 6..12 (ADDKE1..ADDKE7), whose IDs are those of transform type 4; 0 is NONE.
+constexpr uint8_t kTransformAddKe1 = 6, kTransformAddKe7 = 12;
+// ML-KEM (FIPS 203) as IKEv2 key exchange methods (IANA "Transform Type 4", draft-ietf-ipsecme-ikev2-mlkem): the initiator's KE payload
+// carries the encapsulation key, the responder's the ciphertext, the shared secret is the 32-byte K.
+constexpr uint16_t kKeNone = 0, kKeMlKem512 = 35, kKeMlKem768 = 36, kKeMlKem1024 = 37;
 }  // namespace ikev2_id
 uint16_t ikev2_encryption_id(Encryption e);
 uint16_t ikev2_prf_id(Prf p);
@@ -82,6 +88,18 @@ Integrity integrity_from_ikev2(uint16_t id);
 
 // ---- proposals
 
+// The additional key exchanges a proposal offers (RFC 9370): for ADDKE n (index n - 1) the methods, best first, as transform type 4 IDs
+// (ikev2_id::kKeNone: the exchange is optional). An ADDKE with no methods is not offered.
+constexpr uint32_t kMaxAdditionalKe = 7;
+struct AdditionalKeOffer {
+  static constexpr uint32_t kMaxMethods = 8;
+  uint16_t methods[kMaxAdditionalKe][kMaxMethods] = {};
+  uint32_t counts[kMaxAdditionalKe] = {};
+  bool any() const;
+  // Every ADDKE offered may be NONE (a peer may choose none of them, or leave them out).
+  bool all_optional() const;
+  bool allows(uint32_t index, uint16_t method) const;
+};
 // One proposal: the algorithms of each kind this end accepts, best first (the peer picks one of each). For ESP, `groups` holds the PFS
 // groups (none: no PFS) and `esn` which sequence number sizes are offered.
 struct Proposal {
@@ -99,6 +117,7 @@ struct Proposal {
   DhGroup groups[kMax] = {};
   uint32_t group_count = 0;
   bool esn_off = true, esn_on = false;
+  AdditionalKeOffer addke;   // IKE only
   bool aead() const { return cipher_count > 0 && is_aead(ciphers[0].encryption); }
 };
 struct ProposalList {
@@ -115,6 +134,11 @@ struct Suite {
   Prf prf = Prf::None;
   DhGroup group = DhGroup::None;
   bool esn = false;
+  // RFC 9370: the method chosen for each additional key exchange (ikev2_id::kKeNone: none), and which of them were negotiated at all (bit
+  // n - 1 for ADDKE n), so that a chosen SA payload names each one, NONE included.
+  uint16_t addke[kMaxAdditionalKe] = {};
+  uint8_t addke_types = 0;
+  bool has_addke() const;
 };
 
 enum class ProposalKind : uint8_t { Ike, Esp };
@@ -125,8 +149,10 @@ enum class ProposalKind : uint8_t { Ike, Esp };
 //   prf       prfsha1 prfsha256 prfsha384 prfsha512 (IKE; absent: the PRF that goes with the integrity algorithm, or SHA-256..512 for AEAD)
 //   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
 //   esn       esn noesn (ESP)
+//   additional key exchanges (IKE, RFC 9370): ke1_<method> .. ke7_<method>, the method one of mlkem512 mlkem768 mlkem1024 or a group
+//             above, or "none" (the exchange is optional): "aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none"
 // A trailing '!' (strongSwan's "strict") is accepted and ignored. False (with *why) for an unknown name or a proposal that lacks a
-// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. modp3072 and modp4096 only with `ikev1` (L2TP/IPsec).
+// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. `ikev1`: the proposals are for IKEv1 (L2TP/IPsec).
 bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why, bool ikev1 = false);
 // The proposals used when the profile names none (see IpsecSettings.hpp for the lists).
 void default_ike_proposals(ProposalList* out);
@@ -134,6 +160,11 @@ void default_esp_proposals(ProposalList* out);
 // IKEv1 defaults (the suites Windows and the common L2TP servers offer).
 void default_ikev1_proposals(ProposalList* out);
 void default_ikev1_esp_proposals(ProposalList* out);
+
+// The names of the key exchange methods ("ML-KEM-768", or dh_name()), and whether this end can use one as an additional key exchange.
+const char* ke_method_name(uint16_t method);
+bool ke_method_known(uint16_t method);
+bool ke_is_mlkem(uint16_t method);
 
 // ---- PRF
 
@@ -169,6 +200,35 @@ class DhKey {
   uint32_t private_bytes_ = 0;
   uint8_t public_[512] = {};                     // (MODP-4096)
   uint32_t public_bytes_ = 0;
+};
+
+// One additional key exchange (RFC 9370) as its initiator: a Diffie-Hellman group (DhKey) or ML-KEM, whose public value is the
+// encapsulation key and whose answer is the ciphertext (draft-ietf-ipsecme-ikev2-mlkem). Secrets are wiped when it goes away.
+class KeyExchange {
+ public:
+  static constexpr uint32_t kMaxPublicBytes = crypto::kMlKemMaxEncapsulationKeySize, kMaxSharedBytes = kMaxDhSharedBytes;
+  KeyExchange() = default;
+  ~KeyExchange() { wipe(); }
+  KeyExchange(const KeyExchange&) = delete;
+  KeyExchange& operator=(const KeyExchange&) = delete;
+  // A fresh key pair for `method` (a transform type 4 ID). False for a method this end does not know or if the random source failed.
+  [[nodiscard]] bool generate(uint16_t method, crypto::IRandom& random);
+  uint16_t method() const { return method_; }
+  // What the KE payload carries after its 4-byte head.
+  ConstByteView public_value() const;
+  // The bytes the responder's value must have (a DH public value, an ML-KEM ciphertext), and of the shared secret.
+  uint32_t peer_bytes() const;
+  uint32_t shared_bytes() const;
+  // The shared secret from the responder's value into the first shared_bytes() bytes of `out`. False for a value of the wrong length or
+  // one the group refuses (an ML-KEM ciphertext of the right length always decapsulates: implicit rejection gives a wrong key).
+  [[nodiscard]] bool complete(ConstByteView peer, ByteView out) const;
+  void wipe();
+
+ private:
+  uint16_t method_ = 0;
+  DhKey dh_;
+  uint8_t encapsulation_key_[kMaxPublicBytes] = {};
+  uint8_t decapsulation_key_[crypto::kMlKemMaxDecapsulationKeySize] = {};
 };
 
 // ---- ciphers

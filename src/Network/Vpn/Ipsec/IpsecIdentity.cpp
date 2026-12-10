@@ -17,6 +17,7 @@
  */
 
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
+#include "Crypto/Aead.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Rsa.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
@@ -434,8 +435,10 @@ TunnelError check_server_chain(const TunnelEnvironment& env, StringView ca_pem, 
 
 const char* signature_scheme_name(SignatureScheme s) {
   constexpr const char* kNames[] = {"none", "RSA PKCS#1 SHA-1", "RSA PKCS#1 SHA-256", "RSA PKCS#1 SHA-384", "RSA PKCS#1 SHA-512", "RSA-PSS SHA-256",
-                                    "RSA-PSS SHA-384", "RSA-PSS SHA-512", "ECDSA SHA-1", "ECDSA SHA-256", "ECDSA SHA-384", "ECDSA SHA-512"};
-  return static_cast<uint32_t>(s) < 12 ? kNames[static_cast<uint32_t>(s)] : "none";
+                                    "RSA-PSS SHA-384", "RSA-PSS SHA-512", "ECDSA SHA-1", "ECDSA SHA-256", "ECDSA SHA-384", "ECDSA SHA-512", "Ed25519"};
+  constexpr uint32_t kCount = sizeof kNames / sizeof kNames[0];
+  static_assert(kCount == static_cast<uint32_t>(SignatureScheme::Ed25519) + 1);
+  return static_cast<uint32_t>(s) < kCount ? kNames[static_cast<uint32_t>(s)] : "none";
 }
 
 namespace {
@@ -450,12 +453,12 @@ crypto::HashKind scheme_hash(SignatureScheme s) {
     case SignatureScheme::RsaPkcs1Sha512:
     case SignatureScheme::RsaPssSha512:
     case SignatureScheme::EcdsaSha512: return crypto::HashKind::Sha512;
-    default: return crypto::HashKind::Sha256;
+    default: return crypto::HashKind::Sha256;   // (Ed25519 hashes nothing)
   }
 }
 bool scheme_rsa(SignatureScheme s) { return s >= SignatureScheme::RsaPkcs1Sha1 && s <= SignatureScheme::RsaPssSha512; }
 bool scheme_pss(SignatureScheme s) { return s >= SignatureScheme::RsaPssSha256 && s <= SignatureScheme::RsaPssSha512; }
-bool scheme_ecdsa(SignatureScheme s) { return s >= SignatureScheme::EcdsaSha1; }
+bool scheme_ecdsa(SignatureScheme s) { return s >= SignatureScheme::EcdsaSha1 && s <= SignatureScheme::EcdsaSha512; }
 crypto::RsaDigest rsa_digest(crypto::HashKind h) {
   return h == crypto::HashKind::Sha1 ? crypto::RsaDigest::Sha1 : h == crypto::HashKind::Sha384 ? crypto::RsaDigest::Sha384
        : h == crypto::HashKind::Sha512 ? crypto::RsaDigest::Sha512 : crypto::RsaDigest::Sha256;
@@ -466,6 +469,7 @@ constexpr uint8_t kOidEcdsaSha1[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x01};
 constexpr uint8_t kOidEcdsaSha2[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03};       // then 2, 3, 4
 constexpr uint8_t kOidSha2[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02};      // then 1, 2, 3
 constexpr uint8_t kOidSha1[] = {0x2B, 0x0E, 0x03, 0x02, 0x1A};
+constexpr uint8_t kOidEd25519[] = {0x2B, 0x65, 0x70};                                 // 1.3.101.112 (RFC 8410)
 
 uint8_t sha2_arc(crypto::HashKind h) { return h == crypto::HashKind::Sha384 ? 2 : h == crypto::HashKind::Sha512 ? 3 : 1; }
 
@@ -487,12 +491,14 @@ void put_hash_algorithm(ByteWriter& w, crypto::HashKind h) {
   der_put(w, 0x30, ConstByteView(b.written()));
 }
 
-// RFC 7427's AlgorithmIdentifier for a scheme.
+// RFC 7427's AlgorithmIdentifier for a scheme (RFC 7427 appendix A; RFC 8420 for Ed25519).
 bool algorithm_identifier(SignatureScheme s, ByteWriter& out) {
   const crypto::HashKind h = scheme_hash(s);
   uint8_t body[128];
   ByteWriter b(ByteView(body, sizeof body));
-  if (scheme_pss(s)) {
+  if (s == SignatureScheme::Ed25519) {
+    put_oid(b, ConstByteView(kOidEd25519), -1);   // parameters absent (RFC 8410 3)
+  } else if (scheme_pss(s)) {
     put_oid(b, ConstByteView(kOidRsaPkcs1), 10);
     uint8_t params[112], tmp[64], mgf[48];
     ByteWriter p(ByteView(params, sizeof params));
@@ -518,95 +524,127 @@ bool algorithm_identifier(SignatureScheme s, ByteWriter& out) {
     der_put(b, 0x05, ConstByteView());
   } else if (s == SignatureScheme::EcdsaSha1) {
     put_oid(b, ConstByteView(kOidEcdsaSha1), -1);
-  } else {
+  } else if (scheme_ecdsa(s)) {
     put_oid(b, ConstByteView(kOidEcdsaSha2), h == crypto::HashKind::Sha384 ? 3 : h == crypto::HashKind::Sha512 ? 4 : 2);
+  } else [[unlikely]] {
+    return false;
   }
   der_put(out, 0x30, ConstByteView(b.written()));
   return b.ok() && out.ok();
 }
 
-// Reads a hash AlgorithmIdentifier.
+bool is_null(const DerItem& item) { return item.tag == 0x05 && item.content.empty(); }
+
+// Reads a hash AlgorithmIdentifier that is all of `whole`: SHA-1 or SHA-256/384/512, with NULL or absent parameters.
 bool read_hash_algorithm(ConstByteView whole, crypto::HashKind* h) {
   ByteReader in(whole);
-  DerItem seq, oid;
-  if (!der_next(in, &seq) || seq.tag != 0x30) return false;
+  DerItem seq, oid, param;
+  if (!der_next(in, &seq) || seq.tag != 0x30 || !in.at_end()) [[unlikely]] return false;
   ByteReader s(seq.content);
-  if (!der_next(s, &oid) || oid.tag != 0x06) return false;
+  if (!der_next(s, &oid) || oid.tag != 0x06) [[unlikely]] return false;
+  if (!s.at_end() && (!der_next(s, &param) || !is_null(param) || !s.at_end())) [[unlikely]] return false;
   if (oid.content.equals(ConstByteView(kOidSha1))) {
     *h = crypto::HashKind::Sha1;
     return true;
   }
-  if (oid.content.size() != sizeof kOidSha2 + 1 || !oid.content.first(sizeof kOidSha2).equals(ConstByteView(kOidSha2))) return false;
+  if (oid.content.size() != sizeof kOidSha2 + 1 || !oid.content.first(sizeof kOidSha2).equals(ConstByteView(kOidSha2))) [[unlikely]] return false;
   const uint8_t arc = oid.content[sizeof kOidSha2];
-  if (arc < 1 || arc > 3) return false;
+  if (arc < 1 || arc > 3) [[unlikely]] return false;
   *h = arc == 1 ? crypto::HashKind::Sha256 : arc == 2 ? crypto::HashKind::Sha384 : crypto::HashKind::Sha512;
   return true;
 }
 
-// Which scheme an RFC 7427 AlgorithmIdentifier names (PSS: with its salt length).
+// A non-negative, minimally encoded DER INTEGER of up to 16 bits that is all of `whole`.
+bool read_small_integer(ConstByteView whole, uint32_t* value) {
+  ByteReader in(whole);
+  DerItem integer;
+  if (!der_next(in, &integer) || integer.tag != 0x02 || !in.at_end()) [[unlikely]] return false;
+  const ConstByteView c = integer.content;
+  if (c.empty() || (c[0] & 0x80) || c.size() > 3 || (c.size() > 1 && c[0] == 0 && !(c[1] & 0x80))) [[unlikely]] return false;
+  uint32_t v = 0;
+  for (uint8_t b : c) v = (v << 8) | b;
+  if (v > 0xFFFF) [[unlikely]] return false;
+  *value = v;
+  return true;
+}
+
+// RSASSA-PSS-params (RFC 4055 3.1, RFC 8017 A.2.3): every field optional, at most once and in order - hashAlgorithm [0] (default SHA-1),
+// maskGenAlgorithm [1] (default MGF1 with SHA-1), saltLength [2] (default 20), trailerField [3] (must be 1). Absent parameters are all
+// the defaults. Taken: the same SHA-2 hash for the message and MGF1, with whatever salt length the peer names. Refused: RSASSA-PSS with
+// SHA-1, and MGF1 with another hash than the message's (rsa_verify_ex uses one hash for both; no IKEv2 implementation signs that way).
+bool read_pss_params(const DerItem* params, SignatureScheme* scheme, uint32_t* salt) {
+  crypto::HashKind hash = crypto::HashKind::Sha1, mgf_hash = crypto::HashKind::Sha1;
+  *salt = 20;
+  if (params) {
+    if (params->tag != 0x30) [[unlikely]] return false;
+    ByteReader p(params->content);
+    uint32_t next = 0xA0;   // the lowest tag still allowed
+    while (!p.at_end()) {
+      DerItem field;
+      if (!der_next(p, &field) || field.tag < next || field.tag > 0xA3) [[unlikely]] return false;
+      next = field.tag + 1u;
+      if (field.tag == 0xA0) {
+        if (!read_hash_algorithm(field.content, &hash)) [[unlikely]] return false;
+      } else if (field.tag == 0xA1) {
+        ByteReader m(field.content);
+        DerItem mseq, moid, mparam;
+        if (!der_next(m, &mseq) || mseq.tag != 0x30 || !m.at_end()) [[unlikely]] return false;
+        ByteReader ms(mseq.content);
+        if (!der_next(ms, &moid) || moid.tag != 0x06 || moid.content.size() != sizeof kOidRsaPkcs1 + 1 ||
+            !moid.content.first(sizeof kOidRsaPkcs1).equals(ConstByteView(kOidRsaPkcs1)) || moid.content[sizeof kOidRsaPkcs1] != 8) [[unlikely]]
+          return false;
+        if (!der_next(ms, &mparam) || !ms.at_end() || !read_hash_algorithm(mparam.whole, &mgf_hash)) [[unlikely]] return false;
+      } else if (field.tag == 0xA2) {
+        if (!read_small_integer(field.content, salt)) [[unlikely]] return false;
+      } else {
+        uint32_t trailer = 0;
+        if (!read_small_integer(field.content, &trailer) || trailer != 1) [[unlikely]] return false;
+      }
+    }
+  }
+  if (hash != mgf_hash || hash == crypto::HashKind::Sha1) [[unlikely]] return false;
+  *scheme = hash == crypto::HashKind::Sha384 ? SignatureScheme::RsaPssSha384 : hash == crypto::HashKind::Sha512 ? SignatureScheme::RsaPssSha512
+                                                                                                                  : SignatureScheme::RsaPssSha256;
+  return true;
+}
+
+// Which scheme an RFC 7427 AlgorithmIdentifier names (PSS: with its salt length). All of `whole` must be the AlgorithmIdentifier, with
+// the parameters its algorithm allows: NULL or absent for PKCS #1 v1.5 and ECDSA (RFC 5758 says absent; NULL changes nothing and is
+// taken), absent for Ed25519 (RFC 8410), RSASSA-PSS-params for PSS.
 bool identify_algorithm(ConstByteView whole, SignatureScheme* scheme, uint32_t* salt) {
   ByteReader in(whole);
-  DerItem seq, oid;
-  if (!der_next(in, &seq) || seq.tag != 0x30 || !in.at_end()) return false;
+  DerItem seq, oid, params;
+  if (!der_next(in, &seq) || seq.tag != 0x30 || !in.at_end()) [[unlikely]] return false;
   ByteReader s(seq.content);
-  if (!der_next(s, &oid) || oid.tag != 0x06) return false;
+  if (!der_next(s, &oid) || oid.tag != 0x06) [[unlikely]] return false;
+  const bool has_params = !s.at_end();
+  if (has_params && (!der_next(s, &params) || !s.at_end())) [[unlikely]] return false;
+  const bool null_or_absent = !has_params || is_null(params);
   const ConstByteView o = oid.content;
   if (o.size() == sizeof kOidRsaPkcs1 + 1 && o.first(sizeof kOidRsaPkcs1).equals(ConstByteView(kOidRsaPkcs1))) {
     const uint8_t arc = o[sizeof kOidRsaPkcs1];
+    if (arc == 10) return read_pss_params(has_params ? &params : nullptr, scheme, salt);
+    if (!null_or_absent) [[unlikely]] return false;
     if (arc == 5) *scheme = SignatureScheme::RsaPkcs1Sha1;
     else if (arc == 11) *scheme = SignatureScheme::RsaPkcs1Sha256;
     else if (arc == 12) *scheme = SignatureScheme::RsaPkcs1Sha384;
     else if (arc == 13) *scheme = SignatureScheme::RsaPkcs1Sha512;
-    else if (arc != 10) return false;
-    if (arc != 10) return true;
-    // RSASSA-PSS-params (RFC 4055): hash [0] (SHA-1), mask generation [1] (MGF1 with the hash), salt [2] (20), trailer [3] (1).
-    crypto::HashKind hash = crypto::HashKind::Sha1, mgf_hash = crypto::HashKind::Sha1;
-    *salt = 20;
-    DerItem params;
-    if (der_next(s, &params)) {
-      if (params.tag != 0x30) return false;
-      ByteReader p(params.content);
-      while (!p.at_end()) {
-        DerItem field;
-        if (!der_next(p, &field)) return false;
-        if (field.tag == 0xA0) {
-          if (!read_hash_algorithm(field.content, &hash)) return false;
-        } else if (field.tag == 0xA1) {
-          ByteReader m(field.content);
-          DerItem mseq, moid, mparam;
-          if (!der_next(m, &mseq) || mseq.tag != 0x30) return false;
-          ByteReader ms(mseq.content);
-          if (!der_next(ms, &moid) || moid.tag != 0x06 || moid.content.size() != sizeof kOidRsaPkcs1 + 1 ||
-              !moid.content.first(sizeof kOidRsaPkcs1).equals(ConstByteView(kOidRsaPkcs1)) || moid.content[sizeof kOidRsaPkcs1] != 8)
-            return false;
-          if (!der_next(ms, &mparam) || !read_hash_algorithm(mparam.whole, &mgf_hash)) return false;
-        } else if (field.tag == 0xA2) {
-          ByteReader si(field.content);
-          DerItem integer;
-          if (!der_next(si, &integer) || integer.tag != 0x02 || integer.content.empty() || integer.content.size() > 2) return false;
-          *salt = 0;
-          for (uint8_t b : integer.content) *salt = (*salt << 8) | b;
-        } else if (field.tag == 0xA3) {
-          ByteReader ti(field.content);
-          DerItem integer;
-          if (!der_next(ti, &integer) || integer.tag != 0x02 || integer.content.size() != 1 || integer.content[0] != 1) return false;
-        } else {
-          return false;
-        }
-      }
-    }
-    if (hash != mgf_hash || hash == crypto::HashKind::Sha1) return false;   // (MGF1 with another hash, or PSS with SHA-1: not taken)
-    *scheme = hash == crypto::HashKind::Sha384 ? SignatureScheme::RsaPssSha384 : hash == crypto::HashKind::Sha512 ? SignatureScheme::RsaPssSha512
-                                                                                                                    : SignatureScheme::RsaPssSha256;
+    else [[unlikely]] return false;
     return true;
   }
+  if (o.equals(ConstByteView(kOidEd25519))) {
+    if (has_params) [[unlikely]] return false;
+    *scheme = SignatureScheme::Ed25519;
+    return true;
+  }
+  if (!null_or_absent) [[unlikely]] return false;
   if (o.equals(ConstByteView(kOidEcdsaSha1))) {
     *scheme = SignatureScheme::EcdsaSha1;
     return true;
   }
   if (o.size() == sizeof kOidEcdsaSha2 + 1 && o.first(sizeof kOidEcdsaSha2).equals(ConstByteView(kOidEcdsaSha2))) {
     const uint8_t arc = o[sizeof kOidEcdsaSha2];
-    if (arc < 2 || arc > 4) return false;
+    if (arc < 2 || arc > 4) [[unlikely]] return false;
     *scheme = arc == 2 ? SignatureScheme::EcdsaSha256 : arc == 3 ? SignatureScheme::EcdsaSha384 : SignatureScheme::EcdsaSha512;
     return true;
   }
@@ -641,6 +679,7 @@ ConstByteView ssh_mpint(ByteReader& r) {
   return v;
 }
 
+bool kind_ecdsa(LocalKey::Kind k) { return k == LocalKey::Kind::EcP256 || k == LocalKey::Kind::EcP384 || k == LocalKey::Kind::EcP521; }
 crypto::EcCurve key_curve(LocalKey::Kind k) {
   return k == LocalKey::Kind::EcP384 ? crypto::EcCurve::P384 : k == LocalKey::Kind::EcP521 ? crypto::EcCurve::P521 : crypto::EcCurve::P256;
 }
@@ -662,7 +701,7 @@ LocalKey::Status LocalKey::load(StringView pem, StringView password) {
   if (s != filesystem::Status::Ok || !key) return Status::Malformed;
   const SshPrivateKey::Kind kind = key->kind();
   if (kind != SshPrivateKey::Kind::Rsa && kind != SshPrivateKey::Kind::EcdsaP256 && kind != SshPrivateKey::Kind::EcdsaP384 &&
-      kind != SshPrivateKey::Kind::EcdsaP521)
+      kind != SshPrivateKey::Kind::EcdsaP521 && kind != SshPrivateKey::Kind::Ed25519)
     return Status::Unsupported;
   ByteBuffer agent(allocator_);
   if (!key->serialize_agent(&agent)) [[unlikely]] return Status::NoMemory;
@@ -694,6 +733,22 @@ LocalKey::Status LocalKey::load(StringView pem, StringView password) {
       }
       wipe_bytes(blob.writable_view());
     }
+  } else if (kind == SshPrivateKey::Kind::Ed25519) {
+    // The agent form's secret is the seed followed by the public key (RFC 8410's PKCS #8 carries the seed alone; SshPrivateKey derives
+    // the public key from it). Checked: the public key is the seed's.
+    const ConstByteView public_key = ssh_string(r), both = ssh_string(r);
+    if (r.ok() && public_key.size() == 32 && both.size() == 64 && both.subview(32).equals(public_key)) {
+      uint8_t derived[32];
+      crypto::ed25519_public_key(both.data(), derived);
+      if (!ConstByteView(derived).equals(public_key)) [[unlikely]] {
+        result = Status::Malformed;
+      } else if (!secret_.append(both)) [[unlikely]] {
+        result = Status::NoMemory;
+      } else {
+        kind_ = Kind::Ed25519;
+        result = Status::Ok;
+      }
+    }
   } else {
     (void)ssh_string(r);   // the curve's name
     (void)ssh_string(r);   // Q
@@ -723,10 +778,17 @@ uint32_t LocalKey::signature_bytes() const {
     crypto::RsaKeyParts parts;
     return crypto::rsa_parse_blob(secret_.view(), &parts) ? (crypto::rsa_modulus_bits(parts.modulus) + 7) / 8 : 0;
   }
+  if (kind_ == Kind::Ed25519) return 64;
   return kind_ == Kind::None ? 0 : 2 * crypto::ec_field_size(key_curve(kind_));
 }
 
 bool LocalKey::sign(SignatureScheme scheme, ConstByteView data, bool der_ecdsa, crypto::IRandom& random, ByteBuffer* out) const {
+  if (scheme == SignatureScheme::Ed25519 || kind_ == Kind::Ed25519) {
+    if (scheme != SignatureScheme::Ed25519 || kind_ != Kind::Ed25519 || secret_.size() != 64) [[unlikely]] return false;
+    uint8_t signature[64];
+    crypto::ed25519_sign(secret_.view().data(), secret_.view().subview(32).data(), data, signature);
+    return out->append(ConstByteView(signature));
+  }
   const crypto::HashKind h = scheme_hash(scheme);
   uint8_t digest[crypto::kMaxHashSize];
   crypto::hash(h, data, digest);
@@ -741,10 +803,10 @@ bool LocalKey::sign(SignatureScheme scheme, ConstByteView data, bool der_ecdsa, 
     const bool pss = scheme_pss(scheme);
     const bool ok = crypto::rsa_sign(pss ? crypto::RsaPadding::Pss : crypto::RsaPadding::Pkcs1V15, pss ? crypto::RsaDigest::None : rsa_digest(h), h,
                                      pss ? crypto::hash_size(h) : 0, parts, d, random, out->writable_view().subview(at, k));
-    if (!ok) out->truncate(at);
+    if (!ok) [[unlikely]] out->truncate(at);
     return ok;
   }
-  if (kind_ == Kind::None || !scheme_ecdsa(scheme)) [[unlikely]] return false;
+  if (!kind_ecdsa(kind_) || !scheme_ecdsa(scheme)) [[unlikely]] return false;
   const crypto::EcCurve curve = key_curve(kind_);
   uint8_t rs[2 * crypto::kMaxEcField];
   if (!crypto::ecdsa_sign(curve, secret_.view().data(), digest, crypto::hash_size(h), random, rs)) [[unlikely]] return false;
@@ -761,10 +823,10 @@ bool LocalKey::sign_raw(ConstByteView hash, crypto::IRandom& random, ByteBuffer*
     if (!out->put_zeros(k)) [[unlikely]] return false;
     const bool ok = crypto::rsa_sign(crypto::RsaPadding::Pkcs1V15, crypto::RsaDigest::None, crypto::HashKind::Sha1, 0, parts, hash, random,
                                      out->writable_view().subview(at, k));
-    if (!ok) out->truncate(at);
+    if (!ok) [[unlikely]] out->truncate(at);
     return ok;
   }
-  if (kind_ == Kind::None) [[unlikely]] return false;
+  if (!kind_ecdsa(kind_)) [[unlikely]] return false;   // (no key, or Ed25519, which IKEv1 has no method for)
   const crypto::EcCurve curve = key_curve(kind_);
   uint8_t rs[2 * crypto::kMaxEcField];
   if (!crypto::ecdsa_sign(curve, secret_.view().data(), hash.data(), static_cast<uint32_t>(hash.size()), random, rs)) [[unlikely]] return false;
@@ -777,7 +839,8 @@ bool sign_ikev2_auth(const LocalKey& key, uint32_t peer_hashes, bool prefer_pss,
   const LocalKey::Kind kind = key.kind();
   if (kind == LocalKey::Kind::None) [[unlikely]] return false;
   if (peer_hashes == 0) {
-    // Before RFC 7427: RSA with SHA-1 (method 1), ECDSA with the curve's hash (RFC 4754).
+    // Before RFC 7427: RSA with SHA-1 (method 1), ECDSA with the curve's hash (RFC 4754). Ed25519 exists only with RFC 7427 (RFC 8420).
+    if (kind == LocalKey::Kind::Ed25519) [[unlikely]] return false;
     SignatureScheme s = SignatureScheme::RsaPkcs1Sha1;
     *method = kAuthRsa;
     if (kind == LocalKey::Kind::EcP256) s = SignatureScheme::EcdsaSha256, *method = kAuthEcdsa256;
@@ -787,9 +850,11 @@ bool sign_ikev2_auth(const LocalKey& key, uint32_t peer_hashes, bool prefer_pss,
     return key.sign(s, octets, false, random, data);
   }
   const bool h256 = peer_hashes & hash_bit(kHashSha256), h384 = peer_hashes & hash_bit(kHashSha384), h512 = peer_hashes & hash_bit(kHashSha512),
-             h1 = peer_hashes & hash_bit(kHashSha1);
+             h1 = peer_hashes & hash_bit(kHashSha1), identity = peer_hashes & hash_bit(kHashIdentity);
   SignatureScheme s = SignatureScheme::None;
-  if (kind == LocalKey::Kind::Rsa) {
+  if (kind == LocalKey::Kind::Ed25519) {
+    s = identity ? SignatureScheme::Ed25519 : s;
+  } else if (kind == LocalKey::Kind::Rsa) {
     if (prefer_pss) s = h256 ? SignatureScheme::RsaPssSha256 : h384 ? SignatureScheme::RsaPssSha384 : h512 ? SignatureScheme::RsaPssSha512 : s;
     if (s == SignatureScheme::None)
       s = h256 ? SignatureScheme::RsaPkcs1Sha256 : h384 ? SignatureScheme::RsaPkcs1Sha384 : h512 ? SignatureScheme::RsaPkcs1Sha512
@@ -820,7 +885,7 @@ bool verify_ikev2_auth(const crypto::Certificate& leaf, uint8_t method, ConstByt
     s = SignatureScheme::RsaPkcs1Sha1;
   } else if (method == kAuthEcdsa256 || method == kAuthEcdsa384 || method == kAuthEcdsa521) {
     s = method == kAuthEcdsa256 ? SignatureScheme::EcdsaSha256 : method == kAuthEcdsa384 ? SignatureScheme::EcdsaSha384 : SignatureScheme::EcdsaSha512;
-    const crypto::KeyType want = method == kAuthEcdsa256 ? crypto::KeyType::EcP256 : method == kAuthEcdsa384 ? crypto::KeyType::EcP384 : crypto::KeyType::Unsupported;
+    const crypto::KeyType want = method == kAuthEcdsa256 ? crypto::KeyType::EcP256 : method == kAuthEcdsa384 ? crypto::KeyType::EcP384 : crypto::KeyType::EcP521;
     if (leaf.key_type != want) [[unlikely]] {
       *why = "the server's ECDSA AUTH does not fit its certificate's key";
       return false;
@@ -840,15 +905,24 @@ bool verify_ikev2_auth(const crypto::Certificate& leaf, uint8_t method, ConstByt
     return false;
   }
   *used = s;
+  if (s == SignatureScheme::Ed25519) {
+    if (leaf.key_type != crypto::KeyType::Ed25519) [[unlikely]] {
+      *why = "an Ed25519 signature from a server whose key is not Ed25519";
+      return false;
+    }
+    const bool good = crypto::verify_ed25519_signature(leaf, octets, signature);
+    if (!good) [[unlikely]] *why = "the server's AUTH signature is wrong";
+    return good;
+  }
+  if (scheme_rsa(s) != (leaf.key_type == crypto::KeyType::Rsa) || scheme_ecdsa(s) != crypto::key_is_ec(leaf.key_type)) [[unlikely]] {
+    *why = scheme_rsa(s) ? "an RSA signature from a server whose key is not RSA" : "an ECDSA signature from a server whose key is not ECDSA";
+    return false;
+  }
   const crypto::HashKind h = scheme_hash(s);
   uint8_t digest[crypto::kMaxHashSize];
   crypto::hash(h, octets, digest);
   bool good = false;
   if (scheme_rsa(s)) {
-    if (leaf.key_type != crypto::KeyType::Rsa) [[unlikely]] {
-      *why = "an RSA signature from a server whose key is not RSA";
-      return false;
-    }
     if (scheme_pss(s))
       good = crypto::rsa_verify_ex(crypto::RsaPadding::Pss, crypto::RsaDigest::None, h, salt, leaf.rsa_modulus, leaf.rsa_exponent,
                                    ConstByteView(digest, crypto::hash_size(h)), signature);
@@ -857,12 +931,12 @@ bool verify_ikev2_auth(const crypto::Certificate& leaf, uint8_t method, ConstByt
   } else if (method == kAuthDigitalSignature) {
     good = crypto::verify_digest_signature(leaf, true, crypto::RsaPadding::Pkcs1V15, h, digest, signature);
   } else {
-    const crypto::EcCurve curve = leaf.key_type == crypto::KeyType::EcP384 ? crypto::EcCurve::P384 : crypto::EcCurve::P256;
+    const crypto::EcCurve curve = crypto::key_curve(leaf.key_type);
     const uint32_t field = crypto::ec_field_size(curve);
     if (signature.size() == 2 * field)
       good = crypto::ecdsa_verify(curve, leaf.ec_point, digest, crypto::hash_size(h), signature.first(field), signature.subview(field));
   }
-  if (!good) *why = "the server's AUTH signature is wrong";
+  if (!good) [[unlikely]] *why = "the server's AUTH signature is wrong";
   return good;
 }
 
@@ -870,8 +944,8 @@ bool verify_ikev1_signature(const crypto::Certificate& leaf, ConstByteView hash,
   if (leaf.key_type == crypto::KeyType::Rsa)
     return crypto::rsa_verify_ex(crypto::RsaPadding::Pkcs1V15, crypto::RsaDigest::None, crypto::HashKind::Sha1, 0, leaf.rsa_modulus, leaf.rsa_exponent, hash,
                                  signature);
-  if (leaf.key_type != crypto::KeyType::EcP256 && leaf.key_type != crypto::KeyType::EcP384) return false;
-  const crypto::EcCurve curve = leaf.key_type == crypto::KeyType::EcP384 ? crypto::EcCurve::P384 : crypto::EcCurve::P256;
+  if (!crypto::key_is_ec(leaf.key_type)) return false;
+  const crypto::EcCurve curve = crypto::key_curve(leaf.key_type);
   const uint32_t field = crypto::ec_field_size(curve);
   if (signature.size() != 2 * field) return false;
   return crypto::ecdsa_verify(curve, leaf.ec_point, hash.data(), static_cast<uint32_t>(hash.size()), signature.first(field), signature.subview(field));

@@ -2,7 +2,8 @@
 // client in src/Network/Vpn/OpenConnect:
 //   make_test_certificate() - a self-signed P-256 server certificate (RFC 5280) for a DNS name, and pem_of()
 //   TlsServer               - TLS 1.2 (RFC 5246) over a byte stream: ECDHE (X25519) + ECDSA, AES-128-GCM (RFC 5288), extended master secret
-//                             (RFC 7627), renegotiation_info (RFC 5746), the RFC 5705 exporter
+//                             (RFC 7627), renegotiation_info (RFC 5746), the RFC 5705 exporter; with a TlsServerSessions, session resumption
+//                             by session ID (RFC 5246 7.3) and session tickets (RFC 5077)
 //   DtlsServer              - the AnyConnect data channel (RFC 6347): Cisco's "legacy" abbreviated handshake on a session the HTTPS channel
 //                             agreed on (DTLS 1.2, or the pre-standard DTLS 0.9 / OpenSSL's DTLS1_BAD_VER), or ocserv's PSK-NEGOTIATE
 //                             (DTLS 1.2 full handshake with plain PSK, RFC 4279)
@@ -204,10 +205,79 @@ inline std::string pem_of(const Bytes& der_bytes) {
 constexpr uint8_t kAlertCloseNotify = 0, kAlertUnexpectedMessage = 10, kAlertBadRecordMac = 20, kAlertRecordOverflow = 22, kAlertHandshakeFailure = 40,
                   kAlertIllegalParameter = 47, kAlertDecodeError = 50, kAlertDecryptError = 51, kAlertProtocolVersion = 70, kAlertUnknownPskIdentity = 115;
 
+// The sessions a TLS 1.2 server keeps across connections (RFC 5246 7.3) and the key its tickets are sealed with (RFC 5077 4: here AES-128-GCM
+// over the session state, so a ticket changed on the way does not open). The test owns it and gives it to each TlsServer.
+struct TlsServerSessions {
+  struct Session {
+    uint16_t suite = 0;
+    bool ems = false;
+    uint8_t master[48] = {};
+  };
+  std::map<Bytes, Session> by_id;
+  uint8_t ticket_key[16] = {};
+  uint64_t ticket_serial = 0;
+  // counted over every connection
+  int full_handshakes = 0, resumptions = 0, tickets_issued = 0, session_ids_issued = 0, tickets_refused = 0;
+
+  explicit TlsServerSessions(crypto::IRandom& random) {
+    const bool ok = random.fill(ByteView(ticket_key, 16));
+    assert(ok);
+    (void)ok;
+  }
+  // nonce (12) | AES-GCM(suite (2) | ems (1) | master (48)) | tag (16)
+  Bytes seal(const Session& session) {
+    crypto::AesGcm gcm;
+    const bool ok = gcm.set_key(ConstByteView(ticket_key, 16));
+    assert(ok);
+    (void)ok;
+    Bytes nonce;
+    put32(nonce, 0x54494B54);
+    put64(nonce, ++ticket_serial);
+    Bytes plain;
+    put16(plain, session.suite);
+    put8(plain, session.ems);
+    append(plain, session.master, 48);
+    uint8_t tag[16];
+    gcm.seal(nonce.data(), ConstByteView(), ByteView(plain.data(), plain.size()), tag);
+    return cat(cat(nonce, plain), Bytes(tag, tag + 16));
+  }
+  bool open(const Bytes& ticket, Session* out) const {
+    if (ticket.size() != 12 + 51 + 16) return false;
+    crypto::AesGcm gcm;
+    if (!gcm.set_key(ConstByteView(ticket_key, 16))) return false;
+    Bytes plain(ticket.begin() + 12, ticket.end() - 16);
+    if (!gcm.open(ticket.data(), ConstByteView(), ByteView(plain.data(), plain.size()), ticket.data() + ticket.size() - 16)) return false;
+    out->suite = static_cast<uint16_t>(plain[0] << 8 | plain[1]);
+    out->ems = plain[2] != 0;
+    memcpy(out->master, plain.data() + 3, 48);
+    return true;
+  }
+
+ private:
+  static void put32(Bytes& b, uint64_t v) { put16(b, v >> 16); put16(b, v); }
+};
+
 // One connection, server side: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 with X25519 and ecdsa_secp256r1_sha256, nothing else.
 class TlsServer {
  public:
   bool corrupt_finished = false;   // send a Finished whose verify_data is wrong (negative tests)
+  // Session resumption (all off unless `sessions` is set; then the ServerHello of a full handshake carries a new session ID or none, never the
+  // client's):
+  TlsServerSessions* sessions = nullptr;   // the sessions kept across connections (owned by the test)
+  bool offer_session_ids = false;          // give each full handshake a session ID and resume it when a client offers it
+  bool issue_tickets = false;              // send a NewSessionTicket to a client that asks (session_ticket extension), and resume its tickets
+  bool refuse_resumption = false;          // never resume: a full handshake whatever the client offers
+  bool drop_ems_on_resumption = false;     // (negative test) resume without the extended_master_secret extension in the ServerHello
+  uint16_t resumption_suite = 0;           // (negative test) not 0: the cipher suite a resumed ServerHello names
+  uint16_t resumption_version = 0;         // (negative test) not 0: the version a resumed ServerHello names
+  bool offer_ems = true;                   // false: never agree to the extended master secret
+  bool truncate_new_session_ticket = false;   // (negative test) a NewSessionTicket cut short by a byte
+  // What happened on this connection:
+  bool resumed() const { return resumed_; }
+  bool ticket_issued() const { return ticket_issued_; }
+  bool ticket_offered() const { return ticket_offered_; }   // the client's session_ticket extension carried a ticket
+  const Bytes& offered_session_id() const { return offered_session_id_; }
+  const Bytes& session_id() const { return session_id_; }   // the one in our ServerHello
   bool request_certificate = false;   // send a CertificateRequest (ecdsa_sign, ecdsa_secp256r1_sha256); an empty answer is accepted
   Bytes client_certificate;           // the leaf the client sent, once its CertificateVerify has checked out with the certificate's key
 
@@ -389,7 +459,8 @@ class TlsServer {
     const uint32_t suites_length = r.u16();
     Reader suites = r.sub(suites_length);
     const Bytes compressions = r.bytes(r.u8());
-    bool offered = false, groups_ok = false, signature_ok = true, ems = false, reneg = false;
+    bool offered = false, groups_ok = false, signature_ok = true, ems = false, reneg = false, ticket_extension = false;
+    Bytes client_ticket;
     while (suites.left() >= 2) {
       const uint32_t s = suites.u16();
       offered |= s == 0xC02B;
@@ -409,6 +480,9 @@ class TlsServer {
           while (s.left() >= 2) signature_ok |= s.u16() == 0x0403;
         } else if (type == 23) {
           ems = true;
+        } else if (type == 35) {   // RFC 5077 3.2
+          ticket_extension = true;
+          client_ticket = e.bytes(e.left());
         } else if (type == 0xFF01) {
           reneg = true;
           if (e.u8() != 0 || !e.done()) return fail(kAlertHandshakeFailure, "renegotiation_info is not empty");
@@ -423,23 +497,57 @@ class TlsServer {
     if (!offered) return fail(kAlertHandshakeFailure, "client does not offer TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256");
     if (!groups_ok) return fail(kAlertHandshakeFailure, "client does not offer X25519");
     if (!signature_ok) return fail(kAlertHandshakeFailure, "client does not accept ecdsa_secp256r1_sha256");
+    ems = ems && offer_ems;
     ems_ = ems;
     memcpy(client_random_, random.data(), 32);
     append(transcript_, message);
     if (!random_.fill(ByteView(server_random_, 32)) || !random_.fill(ByteView(ephemeral_, 32))) return fail(80, "no random numbers");
+    offered_session_id_ = session_id;
+    ticket_offered_ = !client_ticket.empty();
+    send_ticket_ = sessions && issue_tickets && ticket_extension;
+    if (sessions && !refuse_resumption) {
+      // a session to resume: the ticket's (RFC 5077 3.4) or the one with that ID (RFC 5246 7.4.1.2)
+      TlsServerSessions::Session session;
+      bool found = false;
+      if (issue_tickets && !client_ticket.empty()) {
+        found = sessions->open(client_ticket, &session);
+        if (!found) ++sessions->tickets_refused;
+      }
+      if (!found && offer_session_ids && !session_id.empty()) {
+        const auto it = sessions->by_id.find(session_id);
+        if (it != sessions->by_id.end()) session = it->second, found = true;
+      }
+      if (found && session.suite == 0xC02B) {
+        // RFC 7627 5.3: a session with an extended master secret is not resumed without the extension; one without it is not resumed by a
+        // client that has it (a full handshake instead)
+        if (session.ems && !ems) return fail(kAlertHandshakeFailure, "the session has an extended master secret, the ClientHello does not");
+        if (session.ems == ems) return resume(session, session_id, reneg);
+      }
+    }
     uint8_t public_key[32];
     crypto::x25519_public_key(ephemeral_, public_key);
+    if (sessions) {
+      ++sessions->full_handshakes;
+      session_id_.clear();
+      if (offer_session_ids) {
+        session_id_.resize(32);
+        if (!random_.fill(ByteView(session_id_.data(), 32))) return fail(80, "no random numbers");
+      }
+    } else {
+      session_id_ = session_id;   // (the client's: what this server has always done)
+    }
 
     Bytes hello;
     put16(hello, 0x0303);
     append(hello, server_random_, 32);
-    put8(hello, session_id.size());
-    append(hello, session_id);
+    put8(hello, session_id_.size());
+    append(hello, session_id_);
     put16(hello, 0xC02B);
     put8(hello, 0);
     Bytes extensions;
     if (reneg) append(extensions, Bytes{0xFF, 0x01, 0x00, 0x01, 0x00});
     if (ems) append(extensions, Bytes{0x00, 0x17, 0x00, 0x00});
+    if (send_ticket_) append(extensions, Bytes{0x00, 0x23, 0x00, 0x00});
     append(extensions, Bytes{0x00, 0x0B, 0x00, 0x02, 0x01, 0x00});
     put16(hello, extensions.size());
     append(hello, extensions);
@@ -521,11 +629,70 @@ class TlsServer {
     const Bytes master = ems_ ? prf12(HashKind::Sha256, premaster, "extended master secret", digest(HashKind::Sha256, transcript_), 48)
                               : prf12(HashKind::Sha256, premaster, "master secret", randoms, 48);
     memcpy(master_, master.data(), 48);
-    const Bytes block = prf12(HashKind::Sha256, master, "key expansion", cat(Bytes(server_random_, server_random_ + 32), Bytes(client_random_, client_random_ + 32)), 40);
-    if (!read_gcm_.set_key(ConstByteView(block.data(), 16)) || !write_gcm_.set_key(ConstByteView(block.data() + 16, 16))) return fail(80, "key setup failed");
+    if (!derive_keys()) return fail(80, "key setup failed");
+    state_ = pending_certificate_.empty() ? St::ChangeCipherSpec : St::CertificateVerify;
+    return true;
+  }
+
+  bool derive_keys() {
+    const Bytes block = prf12(HashKind::Sha256, Bytes(master_, master_ + 48), "key expansion", cat(Bytes(server_random_, server_random_ + 32), Bytes(client_random_, client_random_ + 32)), 40);
+    if (!read_gcm_.set_key(ConstByteView(block.data(), 16)) || !write_gcm_.set_key(ConstByteView(block.data() + 16, 16))) return false;
     memcpy(client_salt_, block.data() + 32, 4);
     memcpy(server_salt_, block.data() + 36, 4);
-    state_ = pending_certificate_.empty() ? St::ChangeCipherSpec : St::CertificateVerify;
+    return true;
+  }
+
+  // RFC 5077 3.3: lifetime_hint (uint32), ticket<0..2^16-1>
+  void send_new_session_ticket() {
+    TlsServerSessions::Session session;
+    session.suite = 0xC02B;
+    session.ems = ems_;
+    memcpy(session.master, master_, 48);
+    const Bytes ticket = sessions->seal(session);
+    Bytes body;
+    put16(body, 0);
+    put16(body, 3600);
+    put16(body, ticket.size());
+    append(body, ticket);
+    if (truncate_new_session_ticket) body.pop_back();
+    send_handshake(4, body);
+    ticket_issued_ = true;
+    ++sessions->tickets_issued;
+  }
+
+  // The abbreviated handshake (RFC 5246 7.3): ServerHello echoing the client's session ID, [NewSessionTicket], ChangeCipherSpec, Finished; the
+  // client answers with its ChangeCipherSpec and Finished.
+  bool resume(const TlsServerSessions::Session& session, const Bytes& client_session_id, bool reneg) {
+    memcpy(master_, session.master, 48);
+    ems_ = session.ems;
+    resumed_ = true;
+    ++sessions->resumptions;
+    session_id_ = client_session_id;
+    Bytes hello;
+    put16(hello, resumption_version ? resumption_version : 0x0303);
+    append(hello, server_random_, 32);
+    put8(hello, session_id_.size());
+    append(hello, session_id_);
+    put16(hello, resumption_suite ? resumption_suite : session.suite);
+    put8(hello, 0);
+    Bytes extensions;
+    if (reneg) append(extensions, Bytes{0xFF, 0x01, 0x00, 0x01, 0x00});
+    if (ems_ && !drop_ems_on_resumption) append(extensions, Bytes{0x00, 0x17, 0x00, 0x00});
+    if (send_ticket_) append(extensions, Bytes{0x00, 0x23, 0x00, 0x00});   // (a renewed ticket)
+    append(extensions, Bytes{0x00, 0x0B, 0x00, 0x02, 0x01, 0x00});
+    put16(hello, extensions.size());
+    append(hello, extensions);
+    send_handshake(2, hello);
+    if (!derive_keys()) return fail(80, "key setup failed");
+    if (send_ticket_) send_new_session_ticket();
+    const uint8_t ccs = 1;
+    send_record(20, ConstByteView(&ccs, 1));
+    write_active_ = true;
+    write_seq_ = 0;
+    Bytes verify = prf12(HashKind::Sha256, Bytes(master_, master_ + 48), "server finished", digest(HashKind::Sha256, transcript_), 12);
+    if (corrupt_finished) verify[0] ^= 0x01;
+    send_handshake(20, verify);
+    state_ = St::ChangeCipherSpec;
     return true;
   }
 
@@ -534,6 +701,18 @@ class TlsServer {
     const Bytes expected = prf12(HashKind::Sha256, master, "client finished", digest(HashKind::Sha256, transcript_), 12);
     if (message.size() != 16 || !crypto::equal_constant_time(message.data() + 4, expected.data(), 12)) return fail(kAlertDecryptError, "client Finished does not verify");
     append(transcript_, message);
+    if (resumed_) {   // (our Finished came first)
+      state_ = St::Open;
+      return true;
+    }
+    if (sessions && offer_session_ids && !session_id_.empty()) {
+      TlsServerSessions::Session& kept = sessions->by_id[session_id_];
+      kept.suite = 0xC02B;
+      kept.ems = ems_;
+      memcpy(kept.master, master_, 48);
+      ++sessions->session_ids_issued;
+    }
+    if (send_ticket_) send_new_session_ticket();
     const uint8_t ccs = 1;
     send_record(20, ConstByteView(&ccs, 1));
     write_active_ = true;
@@ -556,6 +735,8 @@ class TlsServer {
   crypto::AesGcm read_gcm_, write_gcm_;
   bool read_active_ = false, write_active_ = false, ems_ = false, peer_closed_ = false, closed_ = false;
   uint64_t read_seq_ = 0, write_seq_ = 0;
+  bool resumed_ = false, ticket_issued_ = false, ticket_offered_ = false, send_ticket_ = false;
+  Bytes offered_session_id_, session_id_;
 };
 
 // ---- DTLS server ------------------------------------------------------------------------------------------------------------------------

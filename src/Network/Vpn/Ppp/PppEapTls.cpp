@@ -24,7 +24,7 @@
 namespace network::vpn::ppp {
 
 EapTlsSetup::EapTlsSetup(const TunnelEnvironment& env, const PppConfig& config)
-    : env_(env), config_(config), identity_(*env.allocator), server_name_(*env.allocator), tofu_key_(*env.allocator) {}
+    : env_(env), config_(config), identity_(*env.allocator), server_name_(*env.allocator), tofu_key_(*env.allocator), session_name_(*env.allocator) {}
 
 bool EapTlsSetup::load(TunnelError* error, const char** why) {
   const VpnSettings& s = env_.profile->settings;
@@ -36,6 +36,23 @@ bool EapTlsSetup::load(TunnelError* error, const char** why) {
     return false;
   }
   const StringView cert = s.get(network::vpn::keys::kClientCertificate);
+  // The name TLS sessions are kept under: "ppp-eap:<profile>:<server>:<user>:<hash>", the hash (FNV-1a) covering the CA, the EAP server
+  // name and the certificate, so that a session is never resumed after the trust it was made under changed.
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix = [&h](StringView text) {
+    for (char c : text) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+    h = (h ^ 0xFF) * 0x100000001B3ull;
+  };
+  mix(s.get(network::vpn::keys::kCaCertificate));
+  mix(server_name_.view());
+  mix(cert);
+  if (!session_name_.assign("ppp-eap:") || !session_name_.append_uint(env_.profile->id) || !session_name_.append(":") ||
+      !session_name_.append(env_.server_name) || !session_name_.append(":") || !session_name_.append(s.get(network::vpn::keys::kUser)) ||
+      !session_name_.append(":") || !session_name_.append_uint(h)) [[unlikely]] {
+    *error = TunnelError::Internal;
+    *why = "out of memory";
+    return false;
+  }
   const bool only_tls = (config_.auth & ~kAuthEapTls) == 0;
   if (cert.trimmed().empty()) {
     if (only_tls) [[unlikely]] {
@@ -88,6 +105,8 @@ eap::TlsPeerConfig EapTlsSetup::peer_config() {
   c.identity = have_identity_ ? &identity_ : nullptr;
   c.server_check = this;
   c.require_crypto_binding = config_.peap_require_binding;
+  c.sessions = env_.tls_sessions;
+  c.session_name = session_name_.c_str();
   return c;
 }
 

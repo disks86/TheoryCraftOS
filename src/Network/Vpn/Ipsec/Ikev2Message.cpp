@@ -65,6 +65,7 @@ const char* notify_name(uint16_t type) {
     case kNotifyUnacceptableAddresses: return "UNACCEPTABLE_ADDRESSES";
     case kNotifyUnexpectedNatDetected: return "UNEXPECTED_NAT_DETECTED";
     case kNotifyRedirect: return "REDIRECT";
+    case kNotifyStateNotFound: return "STATE_NOT_FOUND";
     default: return notify_is_error(type) ? "an error" : "a status";
   }
 }
@@ -254,37 +255,60 @@ uint16_t natural_bits(Encryption e, uint16_t attribute) {
 
 }  // namespace
 
-bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals, ConstByteView spi, bool with_groups) {
+bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals, ConstByteView spi, bool with_groups, bool with_addke) {
   body->clear();
-  for (uint32_t n = 0; n < proposals.count; ++n) {
-    const Proposal& p = proposals.items[n];
-    TransformOut t[5 * Proposal::kMax + 2];
+  // The proposals that go out, each with or without its additional key exchanges.
+  struct Item {
+    uint32_t index;
+    bool addke;
+  };
+  Item items[2 * ProposalList::kMax];
+  uint32_t item_count = 0;
+  for (uint32_t n = 0; n < proposals.count && n < ProposalList::kMax; ++n) {
+    const AdditionalKeOffer& a = proposals.items[n].addke;
+    if (protocol != kProtocolIke || !a.any()) {
+      items[item_count++] = Item{n, false};
+      continue;
+    }
+    if (with_addke) items[item_count++] = Item{n, true};
+    if (a.all_optional()) items[item_count++] = Item{n, false};
+  }
+  if (item_count == 0) [[unlikely]] return false;
+  for (uint32_t i = 0; i < item_count; ++i) {
+    const Proposal& p = proposals.items[items[i].index];
+    TransformOut t[5 * Proposal::kMax + 2 + kMaxAdditionalKe * AdditionalKeOffer::kMaxMethods];
     uint32_t count = 0;
-    for (uint32_t i = 0; i < p.cipher_count; ++i)
-      t[count++] = TransformOut{ikev2_id::kTransformEncr, ikev2_encryption_id(p.ciphers[i].encryption), key_attribute(p.ciphers[i].encryption, p.ciphers[i].key_bits)};
+    for (uint32_t k = 0; k < p.cipher_count; ++k)
+      t[count++] = TransformOut{ikev2_id::kTransformEncr, ikev2_encryption_id(p.ciphers[k].encryption), key_attribute(p.ciphers[k].encryption, p.ciphers[k].key_bits)};
     if (protocol == kProtocolIke)
-      for (uint32_t i = 0; i < p.prf_count; ++i) t[count++] = TransformOut{ikev2_id::kTransformPrf, ikev2_prf_id(p.prfs[i]), 0};
+      for (uint32_t k = 0; k < p.prf_count; ++k) t[count++] = TransformOut{ikev2_id::kTransformPrf, ikev2_prf_id(p.prfs[k]), 0};
     if (!p.aead())
-      for (uint32_t i = 0; i < p.integrity_count; ++i) t[count++] = TransformOut{ikev2_id::kTransformInteg, ikev2_integrity_id(p.integrities[i]), 0};
+      for (uint32_t k = 0; k < p.integrity_count; ++k) t[count++] = TransformOut{ikev2_id::kTransformInteg, ikev2_integrity_id(p.integrities[k]), 0};
     if (with_groups)
-      for (uint32_t i = 0; i < p.group_count; ++i) t[count++] = TransformOut{ikev2_id::kTransformDh, static_cast<uint16_t>(p.groups[i]), 0};
+      for (uint32_t k = 0; k < p.group_count; ++k) t[count++] = TransformOut{ikev2_id::kTransformDh, static_cast<uint16_t>(p.groups[k]), 0};
+    if (items[i].addke)
+      for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+        for (uint32_t k = 0; k < p.addke.counts[x] && k < AdditionalKeOffer::kMaxMethods; ++k)
+          t[count++] = TransformOut{static_cast<uint8_t>(ikev2_id::kTransformAddKe1 + x), p.addke.methods[x][k], 0};
     if (protocol != kProtocolIke) {
       if (p.esn_off || !p.esn_on) t[count++] = TransformOut{ikev2_id::kTransformEsn, 0, 0};
       if (p.esn_on) t[count++] = TransformOut{ikev2_id::kTransformEsn, 1, 0};
     }
-    if (!emit_proposal(body, n + 1 == proposals.count, static_cast<uint8_t>(n + 1), protocol, spi, t, count)) [[unlikely]] return false;
+    if (!emit_proposal(body, i + 1 == item_count, static_cast<uint8_t>(i + 1), protocol, spi, t, count)) [[unlikely]] return false;
   }
   return true;
 }
 
 bool build_sa_chosen(ByteBuffer* body, uint8_t protocol, uint8_t number, const Suite& suite, ConstByteView spi, bool with_group) {
   body->clear();
-  TransformOut t[5];
+  TransformOut t[5 + kMaxAdditionalKe];
   uint32_t count = 0;
   t[count++] = TransformOut{ikev2_id::kTransformEncr, ikev2_encryption_id(suite.encryption), key_attribute(suite.encryption, suite.key_bits)};
   if (protocol == kProtocolIke) t[count++] = TransformOut{ikev2_id::kTransformPrf, ikev2_prf_id(suite.prf), 0};
   if (!is_aead(suite.encryption)) t[count++] = TransformOut{ikev2_id::kTransformInteg, ikev2_integrity_id(suite.integrity), 0};
   if (with_group && suite.group != DhGroup::None) t[count++] = TransformOut{ikev2_id::kTransformDh, static_cast<uint16_t>(suite.group), 0};
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x)
+    if ((suite.addke_types >> x) & 1) t[count++] = TransformOut{static_cast<uint8_t>(ikev2_id::kTransformAddKe1 + x), suite.addke[x], 0};
   if (protocol != kProtocolIke) t[count++] = TransformOut{ikev2_id::kTransformEsn, static_cast<uint16_t>(suite.esn ? 1 : 0), 0};
   return emit_proposal(body, true, number, protocol, spi, t, count);
 }
@@ -305,11 +329,13 @@ bool in_list(const T* list, uint32_t count, T value) {
 
 }  // namespace
 
-bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool need_group, Suite* suite, uint8_t* spi, uint8_t* spi_bytes) {
+bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& ours, bool need_group, Suite* suite, uint8_t* spi, uint8_t* spi_bytes,
+                   bool allow_addke) {
   if (in.count != 1 || in.items[0].protocol != protocol) [[unlikely]] return false;
   const ProposalIn& p = in.items[0];
   Suite s;
   uint32_t encr = 0, prf_n = 0, integ = 0, dh = 0, esn = 0;
+  uint32_t addke_n[kMaxAdditionalKe] = {};
   bool bad = false;
   for (uint32_t i = 0; i < p.transform_count; ++i) {
     const ProposalIn::Transform& t = p.transforms[i];
@@ -339,8 +365,24 @@ bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& 
         s.esn = t.id == 1;
         bad |= t.id > 1;
         break;
-      default: bad = true;
+      default:
+        if (allow_addke && protocol == kProtocolIke && t.type >= ikev2_id::kTransformAddKe1 && t.type <= ikev2_id::kTransformAddKe7) {
+          const uint32_t x = t.type - ikev2_id::kTransformAddKe1;
+          ++addke_n[x];
+          s.addke[x] = t.id;
+          s.addke_types = static_cast<uint8_t>(s.addke_types | (1u << x));
+          bad |= t.id != ikev2_id::kKeNone && !ke_method_known(t.id);
+        } else {
+          bad = true;
+        }
     }
+  }
+  // RFC 9370 2.2.1: one of each, and no method twice (NONE aside), the main group included.
+  for (uint32_t x = 0; x < kMaxAdditionalKe; ++x) {
+    bad |= addke_n[x] > 1;
+    if (s.addke[x] == ikev2_id::kKeNone) continue;
+    bad |= s.addke[x] == static_cast<uint16_t>(s.group);
+    for (uint32_t y = x + 1; y < kMaxAdditionalKe; ++y) bad |= s.addke[x] == s.addke[y];
   }
   if (bad || encr != 1 || integ > 1 || dh > 1 || esn > 1 || s.encryption == Encryption::None || s.key_bits == 0) [[unlikely]] return false;
   if (protocol == kProtocolIke && (prf_n != 1 || s.prf == Prf::None || dh != 1 || esn != 0)) [[unlikely]] return false;
@@ -355,6 +397,12 @@ bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& 
     if (protocol == kProtocolIke && !in_list(o.prfs, o.prf_count, s.prf)) continue;
     if (dh == 1 && !in_list(o.groups, o.group_count, s.group)) continue;
     if (protocol != kProtocolIke && (s.esn ? !o.esn_on : !(o.esn_off || !o.esn_on))) continue;
+    bool addke_fits = true;
+    for (uint32_t x = 0; x < kMaxAdditionalKe; ++x) {
+      addke_fits &= o.addke.allows(x, s.addke[x]);
+      addke_fits &= !((s.addke_types >> x) & 1) || o.addke.counts[x] != 0;   // (an answer for a type that was not offered)
+    }
+    if (!addke_fits) continue;
     *suite = s;
     *spi_bytes = p.spi_bytes;
     ByteView(spi, 8).first(p.spi_bytes).copy_from(ConstByteView(p.spi, p.spi_bytes));
@@ -372,6 +420,7 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
       Suite s;
       bool have_encr = false, have_prf = false, have_integ = false, have_group = false, have_esn = false, offered_group = false, offered_esn = false;
       bool none_group = false;
+      uint8_t addke_types = 0, addke_none = 0;
       for (uint32_t i = 0; i < p.transform_count; ++i) {
         const ProposalIn::Transform& t = p.transforms[i];
         if (t.unknown_attribute) continue;
@@ -397,8 +446,15 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
         } else if (t.type == ikev2_id::kTransformEsn) {
           offered_esn = true;
           if (!have_esn && ((t.id == 1 && o.esn_on) || (t.id == 0 && (o.esn_off || !o.esn_on)))) s.esn = t.id == 1, have_esn = true;
+        } else if (t.type >= ikev2_id::kTransformAddKe1 && t.type <= ikev2_id::kTransformAddKe7) {
+          const uint8_t bit = static_cast<uint8_t>(1u << (t.type - ikev2_id::kTransformAddKe1));
+          addke_types |= bit;
+          if (t.id == ikev2_id::kKeNone) addke_none |= bit;
         }
       }
+      // (No additional key exchanges here: only a proposal where each is optional, answered with NONE.)
+      if ((addke_types & ~addke_none) != 0 || !o.addke.all_optional()) continue;
+      s.addke_types = addke_types;
       if (!have_encr) continue;
       if (!is_aead(s.encryption) && !have_integ) continue;
       if (protocol == kProtocolIke && !have_prf) continue;
@@ -412,6 +468,22 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
     }
   }
   return false;
+}
+
+// ---- IKE_INTERMEDIATE
+
+bool intermediate_auth(Prf p, ConstByteView sk_p, ConstByteView previous, ConstByteView header, uint8_t sk_flags, uint8_t first, ConstByteView plain,
+                       uint8_t* out) {
+  if (header.size() != kHeaderBytes || plain.size() > 0xFFFFu - 4) [[unlikely]] return false;
+  uint8_t a[kHeaderBytes + 4];
+  ByteView(a).first(kHeaderBytes).copy_from(header);
+  a[16] = kPayloadSk;
+  put32(a + 24, static_cast<uint32_t>(kHeaderBytes + 4 + plain.size()));
+  a[28] = first;
+  a[29] = sk_flags;
+  put16(a + 30, static_cast<uint32_t>(4 + plain.size()));
+  prf_parts(p, sk_p, previous, ConstByteView(a), plain, {}, out);
+  return true;
 }
 
 // ---- traffic selectors

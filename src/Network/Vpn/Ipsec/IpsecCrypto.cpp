@@ -225,6 +225,29 @@ constexpr NamedGroup kGroups[] = {{"modp1024", DhGroup::Modp1024}, {"modp1536", 
                                   {"ecp384", DhGroup::Ecp384}, {"ecp521", DhGroup::Ecp521}, {"curve25519", DhGroup::Curve25519},
                                   {"x25519", DhGroup::Curve25519}};
 
+struct NamedKem {
+  const char* name;
+  uint16_t method;
+};
+constexpr NamedKem kKems[] = {{"mlkem512", ikev2_id::kKeMlKem512}, {"mlkem768", ikev2_id::kKeMlKem768}, {"mlkem1024", ikev2_id::kKeMlKem1024},
+                              {"none", ikev2_id::kKeNone}};
+
+// The method of a "ke<n>_" token: ML-KEM, NONE or a group.
+uint16_t additional_ke_method(StringView name, bool* known) {
+  for (const NamedKem& k : kKems)
+    if (name.equals_ignore_case(k.name)) {
+      *known = true;
+      return k.method;
+    }
+  for (const NamedGroup& g : kGroups)
+    if (name.equals_ignore_case(g.name)) {
+      *known = true;
+      return static_cast<uint16_t>(g.group);
+    }
+  *known = false;
+  return 0;
+}
+
 bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, const char** why) {
   *out = Proposal();
   out->esn_off = false;
@@ -258,11 +281,6 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
       }
     for (const NamedGroup& g : kGroups)
       if (token.equals_ignore_case(g.name)) {
-        // (IKEv2 keeps its Diffie-Hellman values in 256-byte buffers, so MODP-3072 and MODP-4096 are IKEv1's for now.)
-        if (!ikev1 && dh_shared_bytes(g.group) > 256) [[unlikely]] {
-          *why = "MODP-3072 and MODP-4096 are only available for L2TP/IPsec (IKEv1), not for IKEv2";
-          return false;
-        }
         add_unique(out->groups, &out->group_count, g.group);
         known = true;
       }
@@ -273,11 +291,27 @@ bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, co
       out->esn_off = true;
       esn_given = known = true;
     }
+    // RFC 9370: "ke<n>_<method>" for ADDKE n.
+    if (!known && token.size() > 4 && (token[0] == 'k' || token[0] == 'K') && (token[1] == 'e' || token[1] == 'E') && token[3] == '_' &&
+        static_cast<uint8_t>(token[2] - '1') < kMaxAdditionalKe) {
+      if (kind != ProposalKind::Ike || ikev1) [[unlikely]] {
+        *why = kind != ProposalKind::Ike ? "additional key exchanges (ke1_ ...) are only for IKE proposals" : "IKEv1 has no additional key exchanges";
+        return false;
+      }
+      const uint16_t method = additional_ke_method(token.substr(4), &known);
+      if (known) {
+        const uint32_t index = static_cast<uint32_t>(token[2] - '1');
+        add_unique(out->addke.methods[index], &out->addke.counts[index], method);
+      }
+    }
     if (!known) [[unlikely]] {
       *why = "unknown algorithm in a proposal";
       return false;
     }
   }
+  // (An additional key exchange whose only choice is NONE is not offered at all.)
+  for (uint32_t i = 0; i < kMaxAdditionalKe; ++i)
+    if (out->addke.counts[i] == 1 && out->addke.methods[i][0] == ikev2_id::kKeNone) out->addke.counts[i] = 0;
   if (!esn_given) out->esn_off = true;
   if (out->cipher_count == 0) [[unlikely]] {
     *why = "a proposal names no cipher";
@@ -345,6 +379,29 @@ bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, cons
     return false;
   }
   return true;
+}
+
+bool AdditionalKeOffer::any() const {
+  uint32_t total = 0;
+  for (uint32_t c : counts) total |= c;
+  return total != 0;
+}
+bool AdditionalKeOffer::all_optional() const {
+  for (uint32_t i = 0; i < kMaxAdditionalKe; ++i)
+    if (counts[i] && !allows(i, ikev2_id::kKeNone)) return false;
+  return true;
+}
+bool AdditionalKeOffer::allows(uint32_t index, uint16_t method) const {
+  if (index >= kMaxAdditionalKe) [[unlikely]] return false;
+  if (counts[index] == 0) return method == ikev2_id::kKeNone;   // (not offered: as if NONE had been, RFC 9370 2.2.1)
+  for (uint32_t k = 0; k < counts[index]; ++k)
+    if (methods[index][k] == method) return true;
+  return false;
+}
+bool Suite::has_addke() const {
+  uint32_t any = 0;
+  for (uint16_t m : addke) any |= m;
+  return any != 0;
 }
 
 void default_ike_proposals(ProposalList* out) {
@@ -595,6 +652,85 @@ bool DhKey::shared_secret(ConstByteView peer, ByteView out) const {
     return crypto::ec_ecdh(ec_curve(group_), private_, ConstByteView(point, 1 + peer.size()), out.data());
   }
   return crypto::x25519_shared_secret(private_, peer.data(), out.data());
+}
+
+// ---- key exchange methods (RFC 9370 additional key exchanges)
+
+namespace {
+
+// The ML-KEM parameter set of a transform type 4 ID; false for anything else.
+bool mlkem_set(uint16_t method, crypto::MlKemParameterSet* out) {
+  if (method == ikev2_id::kKeMlKem512) *out = crypto::MlKemParameterSet::MlKem512;
+  else if (method == ikev2_id::kKeMlKem768) *out = crypto::MlKemParameterSet::MlKem768;
+  else if (method == ikev2_id::kKeMlKem1024) *out = crypto::MlKemParameterSet::MlKem1024;
+  else return false;
+  return true;
+}
+
+}  // namespace
+
+bool ke_is_mlkem(uint16_t method) {
+  crypto::MlKemParameterSet set;
+  return mlkem_set(method, &set);
+}
+bool ke_method_known(uint16_t method) { return ke_is_mlkem(method) || dh_group_known(static_cast<DhGroup>(method)); }
+const char* ke_method_name(uint16_t method) {
+  if (method == ikev2_id::kKeMlKem512) return "ML-KEM-512";
+  if (method == ikev2_id::kKeMlKem768) return "ML-KEM-768";
+  if (method == ikev2_id::kKeMlKem1024) return "ML-KEM-1024";
+  return dh_name(static_cast<DhGroup>(method));
+}
+
+void KeyExchange::wipe() {
+  dh_.wipe();
+  wipe_bytes(ByteView(decapsulation_key_));
+  method_ = 0;
+}
+
+bool KeyExchange::generate(uint16_t method, crypto::IRandom& random) {
+  wipe();
+  crypto::MlKemParameterSet set;
+  if (mlkem_set(method, &set)) {
+    if (!crypto::mlkem_keygen(set, random, ByteView(encapsulation_key_).first(crypto::mlkem_encapsulation_key_size(set)),
+                              ByteView(decapsulation_key_).first(crypto::mlkem_decapsulation_key_size(set)))) [[unlikely]] {
+      wipe();
+      return false;
+    }
+    method_ = method;
+    return true;
+  }
+  if (!dh_group_known(static_cast<DhGroup>(method)) || !dh_.generate(static_cast<DhGroup>(method), random)) [[unlikely]] {
+    wipe();
+    return false;
+  }
+  method_ = method;
+  return true;
+}
+
+ConstByteView KeyExchange::public_value() const {
+  crypto::MlKemParameterSet set;
+  if (mlkem_set(method_, &set)) return ConstByteView(encapsulation_key_).first(crypto::mlkem_encapsulation_key_size(set));
+  return method_ ? dh_.public_value() : ConstByteView();
+}
+
+uint32_t KeyExchange::peer_bytes() const {
+  crypto::MlKemParameterSet set;
+  if (mlkem_set(method_, &set)) return crypto::mlkem_ciphertext_size(set);
+  return method_ ? dh_public_bytes(static_cast<DhGroup>(method_)) : 0;
+}
+
+uint32_t KeyExchange::shared_bytes() const {
+  if (ke_is_mlkem(method_)) return crypto::kMlKemSharedSecretSize;
+  return method_ ? dh_shared_bytes(static_cast<DhGroup>(method_)) : 0;
+}
+
+bool KeyExchange::complete(ConstByteView peer, ByteView out) const {
+  const uint32_t n = shared_bytes();
+  if (n == 0 || out.size() < n || peer.size() != peer_bytes()) [[unlikely]] return false;
+  crypto::MlKemParameterSet set;
+  if (mlkem_set(method_, &set))
+    return crypto::mlkem_decaps(set, ConstByteView(decapsulation_key_).first(crypto::mlkem_decapsulation_key_size(set)), peer, out.first(n));
+  return dh_.shared_secret(peer, out.first(n));
 }
 
 // ---- ciphers

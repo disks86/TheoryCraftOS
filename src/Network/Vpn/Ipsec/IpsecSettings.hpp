@@ -22,15 +22,23 @@
 // (for an encrypted private_key).
 //
 //   auth                IKEv2: "eap-mschapv2" (also "eap"), "psk", "certificate" (also "pubkey", "cert"), "eap-tls" (the certificate and
-//                       key in `cert` and private_key, presented inside EAP with TLS 1.2 or 1.3, RFC 5216 / RFC 9190). Default:
-//                       certificate when `cert` is set, else eap-mschapv2 when `user` is set, else psk.
+//                       key in `cert` and private_key, presented inside EAP with TLS 1.2 or 1.3, RFC 5216 / RFC 9190), "eap-peap"
+//                       (PEAP version 0, [MS-PEAP]: TLS, then `eap_inner` with `user` and password inside it), "eap-ttls" (EAP-TTLS
+//                       version 0, RFC 5281: TLS, then `eap_inner`), "eap-gtc" (RFC 3748 5.6: the password, then whatever the server
+//                       asks), "eap-md5" (RFC 3748 5.4: never chosen otherwise, as it proves nothing about the server). EAP-GTC and
+//                       EAP-MD5 make no keys: the last AUTH payloads use the IKE keys (RFC 7296 2.16). Default: certificate when `cert`
+//                       is set, else eap-mschapv2 when `user` is set, else psk.
 //                       L2TP/IPsec: "psk" or "certificate"; default: certificate when `cert` is set, else psk.
 //   local_id            this end's identity (IDi), strongSwan syntax: an address, "@fqdn", "user@host", "C=.., O=.., CN=.." or "@#hex".
 //                       Default: the certificate's subject with certificate authentication, else this end's IP address.
 //   remote_id           (common) the identity the server must show; also the name its certificate must carry. Default: the server's
 //                       host name (or address), which the certificate is checked against; the IDr itself is then not checked.
 //   eap_identity        the EAP identity (default: `user`; for EAP-TLS without a user, the certificate's common name).
-//   eap_server_name     EAP-TLS: the name the EAP server's TLS certificate must carry when it is not the certificate the IKE server
+//   eap_inner           the method inside the tunnel: PEAP "mschapv2" (default) or "gtc"; EAP-TTLS "mschapv2" (default) or "pap".
+//   eap_anonymous_identity  PEAP / EAP-TTLS: the identity sent outside the tunnel ("anonymous@example.com"); the real one
+//                       (eap_identity) goes inside. Default: eap_identity.
+//   peap_cryptobinding  "1": refuse a PEAP server that sends no cryptobinding TLV (default "0": it is used when the server sends one).
+//   eap_server_name     EAP-TLS, PEAP, EAP-TTLS: the name the EAP server's TLS certificate must carry when it is not the certificate the IKE server
 //                       showed (default: the IKE server's name, as for remote_id).
 //   mobike              "1" (default): MOBIKE (RFC 4555) when the server supports it: the connection survives a change of this end's
 //                       address or network (UPDATE_SA_ADDRESSES); IKE moves to the NAT-T port after IKE_SA_INIT.
@@ -45,8 +53,15 @@
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
-//                       Groups: modp1024 modp1536 modp2048 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only), modp3072 and
-//                       modp4096 (L2TP/IPsec only, for now).
+//                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only).
+//                       IKEv2 additional key exchanges (RFC 9370), for a key that a quantum computer breaking the group cannot
+//                       recover: "ke1_<method>" .. "ke7_<method>" in a proposal, the method mlkem512, mlkem768, mlkem1024 (ML-KEM,
+//                       FIPS 203, as draft-ietf-ipsecme-ikev2-mlkem uses it) or a group above, several per number to let the server
+//                       choose, and "keN_none" to make one optional: "aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none".
+//                       They run in IKE_INTERMEDIATE exchanges (RFC 9242) after IKE_SA_INIT, each one renewing the IKE keys, and both
+//                       AUTH payloads cover them. A server that chooses NONE, or does not know them, is taken only when every one it
+//                       left out was optional (such a proposal is also offered without them). An IKE SA made with them is renewed by
+//                       reauthentication rather than rekeyed (IKE_FOLLOWUP_KE, RFC 9370 2.2.4, is not done); ESP proposals take none.
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
 //                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with
@@ -71,6 +86,9 @@ namespace network::vpn::ipsec::keys {
 constexpr const char* kLocalId = "local_id";
 constexpr const char* kEapIdentity = "eap_identity";
 constexpr const char* kEapServerName = "eap_server_name";
+constexpr const char* kEapInner = "eap_inner";
+constexpr const char* kEapAnonymousIdentity = "eap_anonymous_identity";
+constexpr const char* kPeapCryptobinding = "peap_cryptobinding";
 constexpr const char* kMobike = "mobike";
 constexpr const char* kIpcomp = "ipcomp";
 constexpr const char* kIpcompTransforms = "ipcomp_transforms";

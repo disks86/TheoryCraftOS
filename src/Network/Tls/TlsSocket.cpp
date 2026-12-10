@@ -72,6 +72,17 @@ struct TlsSocket::Handshake {
   // resumption: the ticket taken from the cache, whether it was offered and whether the server took it
   TlsTicket ticket;
   bool have_ticket = false, psk_offered = false, psk_accepted = false;
+  // TLS 1.2 resumption: the session taken from the cache and offered (by its session ID, or by its ticket with a random session ID, RFC 5077 3.4)
+  TlsTicket session12;
+  bool have_session12 = false;
+  uint8_t session_id_length = 32;   // how much of session_id the ClientHello carried
+  bool abbreviated = false;         // the server resumed it (RFC 5246 7.3): its ChangeCipherSpec and Finished come first
+  bool ticket_offered = false;      // the ClientHello had the session_ticket extension
+  bool expect_ticket = false;       // the ServerHello had it: a NewSessionTicket comes before the server's ChangeCipherSpec (RFC 5077 3.3)
+  bool got_ticket = false;
+  TlsTicket new_ticket;             // the ticket the server sent, kept until its Finished checks out
+  uint8_t server_session_id[32] = {};
+  uint8_t server_session_id_length = 0;   // the ServerHello's session ID, when it is one the server gave the new session
   // TLS 1.3
   uint8_t handshake_secret[48] = {}, master_secret[48] = {}, client_hs_secret[48] = {}, server_hs_secret[48] = {};
   // TLS 1.2
@@ -92,9 +103,13 @@ TlsSocket::TlsSocket(INetworkStack& stack, allocators::IAllocator& allocator, co
   for (; config.server_name && config.server_name[n] && n + 1 < sizeof server_name_; ++n) server_name_[n] = config.server_name[n];
   server_name_[n] = 0;
   n = 0;
+  for (; config.session_name && config.session_name[n] && n + 1 < sizeof session_name_; ++n) session_name_[n] = config.session_name[n];
+  session_name_[n] = 0;
+  n = 0;
   for (; config.alpn && config.alpn[n] && n + 1 < sizeof alpn_; ++n) alpn_[n] = config.alpn[n];
   alpn_[n] = 0;
   config_.server_name = server_name_[0] ? server_name_ : nullptr;
+  config_.session_name = session_name_[0] ? session_name_ : nullptr;
   config_.alpn = alpn_[0] ? alpn_ : nullptr;
   if (inner_) {
     state_ = St::Connecting;
@@ -356,6 +371,8 @@ bool TlsSocket::handle_record(uint8_t type, uint8_t* payload, uint32_t length) {
       return true;   // the middlebox compatibility record: ignored
     }
     if (state_ != St::ChangeCipherSpec12 || handshake_pos_ != handshake_data_.size()) { fail(TlsError::Protocol, kAlertUnexpected); return false; }
+    // a server that announced a ticket sends it first (RFC 5077 3.3)
+    if (hs_->expect_ticket && !hs_->got_ticket) [[unlikely]] { fail(TlsError::Protocol, kAlertUnexpected); return false; }
     // switch to the server's keys
     if (!set_keys_12(read_, false)) { fail(TlsError::Internal, kAlertInternal); return false; }
     state_ = St::Finished12;
@@ -437,9 +454,12 @@ bool TlsSocket::start_handshake() {
   hs_ = UniquePointer<Handshake>::make(allocator_, allocator_);
   if (!hs_ || !in_.reserve(32 * 1024) || !out_.reserve(40 * 1024)) { fail(TlsError::Internal, 0); return false; }
   if (!config_.random->fill(ByteView(hs_->client_random, 32)) || !config_.random->fill(ByteView(hs_->session_id, 32))) { fail(TlsError::Internal, 0); return false; }
-  if (config_.allow_tls13 && config_.sessions && config_.server_name && config_.server_name[0]) {
-    hs_->have_ticket = config_.sessions->take(config_.server_name, false, stack_.now_ms(), &hs_->ticket) && tls::find_suite(hs_->ticket.suite_id) != nullptr;
+  if (config_.allow_tls13 && config_.sessions && session_key()) {
+    // (a resumed handshake has no certificate: a connection that checks certificates only resumes a session whose certificate was checked)
+    hs_->have_ticket = config_.sessions->take(session_key(), false, stack_.now_ms(), &hs_->ticket) && tls::find_suite(hs_->ticket.suite_id) != nullptr &&
+                       (hs_->ticket.certificate_verified || !config_.verify_certificates);
   }
+  if (config_.allow_tls12 && config_.sessions && session_key()) hs_->have_session12 = take_session_12();
   // key shares: X25519 and P-256
   if (config_.allow_tls13) {
     Handshake::Share& x = hs_->shares[0];
@@ -460,14 +480,18 @@ bool TlsSocket::start_handshake() {
 }
 
 bool TlsSocket::build_client_hello(bool retry) {
-  uint8_t buffer[1100 + kMaxTicketBytes + 160];
-  Writer w(buffer, sizeof buffer);
+  // (on the heap: with a TLS 1.3 ticket and a TLS 1.2 one it is several kilobytes)
+  constexpr uint32_t kCapacity = 1100 + 2 * (kMaxTicketBytes + 8) + 160;
+  ByteBuffer message(allocator_);
+  if (!message.put_zeros(kCapacity)) [[unlikely]] { fail(TlsError::Internal, kAlertInternal); return false; }
+  uint8_t* const buffer = message.writable_view().data();
+  Writer w(buffer, kCapacity);
   w.u8(kHsClientHello);
   const uint32_t length_mark = w.mark24();
   w.u16(0x0303);
   w.bytes(hs_->client_random, 32);
-  w.u8(32);
-  w.bytes(hs_->session_id, 32);
+  w.u8(hs_->session_id_length);
+  w.bytes(hs_->session_id, hs_->session_id_length);
   const uint32_t suites_mark = w.mark16();
   const auto offer = [&](uint16_t id) {
     if (suite_allowed(id)) w.u16(id);
@@ -535,6 +559,14 @@ bool TlsSocket::build_client_hello(bool retry) {
     w.u16(kExtRenegotiation);
     w.u16(1);
     w.u8(0);
+    // RFC 5077 3.2: empty to ask for a ticket, or the ticket of the session being resumed
+    hs_->ticket_offered = config_.sessions && session_key();
+    if (hs_->ticket_offered) {
+      const uint32_t n = hs_->have_session12 ? hs_->session12.ticket_length : 0;
+      w.u16(kExtSessionTicket);
+      w.u16(n);
+      w.bytes(hs_->session12.ticket, n);
+    }
   }
   if (config_.alpn) {
     const uint32_t n = length_of(config_.alpn);
@@ -663,9 +695,14 @@ bool TlsSocket::handle_message(uint8_t type, ConstByteView body, ConstByteView w
       if (type != kHsServerHelloDone) break;
       transcript_add(whole);
       return body.empty() ? on_server_hello_done() : (fail(TlsError::Protocol, kAlertDecode), false);
+    case St::ChangeCipherSpec12:
+      if (type != kHsNewSessionTicket || !hs_->expect_ticket || hs_->got_ticket) break;
+      if (!on_new_session_ticket_12(body)) return false;
+      transcript_add(whole);   // (the Finished messages cover it)
+      return true;
     case St::Finished12:
       if (type != kHsFinished) break;
-      return on_finished_12(body);
+      return on_finished_12(body, whole);
     case St::Open:
       return on_post_handshake(type, body);
     default:
@@ -688,7 +725,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
   if (!r.ok || sid_length > 32) { fail(TlsError::Protocol, kAlertDecode); return false; }
   uint16_t selected_version = 0, key_share_group = 0;
   ConstByteView key_share_data, cookie;
-  bool have_key_share = false, have_ems = false, have_reneg = false, have_psk = false, have_etm = false;
+  bool have_key_share = false, have_ems = false, have_reneg = false, have_psk = false, have_etm = false, have_ticket_ext = false;
   uint16_t psk_selected = 0;
   char alpn_chosen[32] = {};
   if (r.n > 0) {
@@ -720,6 +757,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
         }
         case kExtPreSharedKey: psk_selected = d.u16(); have_psk = true; if (!d.done()) { fail(TlsError::Protocol, kAlertDecode); return false; } break;
         case kExtEms: have_ems = true; break;
+        case kExtSessionTicket: have_ticket_ext = true; if (d.n != 0) { fail(TlsError::Protocol, kAlertDecode); return false; } break;
         case kExtEncryptThenMac: have_etm = true; if (d.n != 0) { fail(TlsError::Protocol, kAlertDecode); return false; } break;
         case kExtRenegotiation: have_reneg = true; if (!(d.n == 1 && d.u8() == 0)) { fail(TlsError::Protocol, kAlertHandshakeFailure); return false; } break;
         case kExtAlpn: {
@@ -731,7 +769,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
           if (!equal_constant_time(reinterpret_cast<const uint8_t*>(alpn_chosen), reinterpret_cast<const uint8_t*>(config_.alpn), pl)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
           break;
         }
-        default: break;   // server_name, ec_point_formats, session_ticket and unknown ones are ignored in TLS 1.2
+        default: break;   // server_name, ec_point_formats and unknown ones are ignored in TLS 1.2
       }
     }
   }
@@ -741,7 +779,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
   if (compression != 0 || !suite) { fail(TlsError::Unsupported, kAlertIllegalParameter); return false; }
   if (!suite_allowed(suite_id)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }   // (it was not offered)
   if (selected_version == 0x0304) {
-    if (!config_.allow_tls13 || !suite->tls13 || legacy_version != 0x0303 || sid_length != 32 || !equal_constant_time(sid.data(), hs_->session_id, 32)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+    if (!config_.allow_tls13 || !suite->tls13 || legacy_version != 0x0303 || sid_length != hs_->session_id_length || !equal_constant_time(sid.data(), hs_->session_id, sid_length)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
     if (hello_retry) {
       if (!have_key_share || key_share_data.size() != 0) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
       return on_hello_retry_request(body, whole, suite_id, key_share_group, cookie);
@@ -792,14 +830,68 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
   }
   if (config_.require_extended_master_secret && !have_ems) { fail(TlsError::Unsupported, kAlertHandshakeFailure); return false; }
   if (suite->cbc() && !config_.allow_cbc_suites) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }   // (it was not offered)
+  if (have_ticket_ext && !hs_->ticket_offered) { fail(TlsError::Protocol, kAlertUnsupportedExtension); return false; }   // (RFC 5246 7.4.1.4)
   suite_ = suite;
   tls13_ = false;
   ems_ = have_ems;
   etm_ = have_etm && suite->cbc();
+  hs_->expect_ticket = have_ticket_ext;
   for (uint32_t i = 0; i < 32; ++i) hs_->server_random[i] = random[i];
   for (uint32_t i = 0; i < sizeof alpn_selected_; ++i) alpn_selected_[i] = alpn_chosen[i];
+  // The server resumed the session offered when it echoes the session ID (RFC 5246 7.4.1.3; with a ticket, the random one sent with it,
+  // RFC 5077 3.4); any other ID (or none) is a full handshake.
+  const bool echoed = hs_->have_session12 && sid_length != 0 && sid_length == hs_->session_id_length && equal_constant_time(sid.data(), hs_->session_id, sid_length);
+  if (echoed) {
+    if (!on_server_hello_12_resumption(suite_id, have_ems, have_etm)) return false;
+    transcript_add(whole);
+    state_ = St::ChangeCipherSpec12;   // (the server's NewSessionTicket, if it sends one, then its ChangeCipherSpec and Finished)
+    return true;
+  }
+  if (hs_->have_session12) {   // refused: the session is of no further use
+    config_.sessions->forget_tls12(session_key());
+    hs_->have_session12 = false;
+    hs_->session12.wipe();
+  }
+  // A session ID for the new session: one the server chose (not the random one this end sent, which a server that keeps no sessions may echo).
+  const bool ours = sid_length == hs_->session_id_length && equal_constant_time(sid.data(), hs_->session_id, sid_length);
+  if (!ours) {
+    for (uint32_t i = 0; i < sid_length; ++i) hs_->server_session_id[i] = sid[i];
+    hs_->server_session_id_length = sid_length;
+  }
   transcript_add(whole);
   state_ = St::Certificate12;
+  return true;
+}
+
+// The cached session, if there is one this connection can offer (RFC 5246 7.4.1.2, RFC 5077 3.4, RFC 7627 5.3).
+bool TlsSocket::take_session_12() {
+  TlsTicket& session = hs_->session12;
+  if (!config_.sessions->take_tls12(session_key(), stack_.now_ms(), &session)) return false;
+  const CipherSuite* suite = tls::find_suite(session.suite_id);
+  // Offered only with its cipher suite among those this ClientHello offers, its master secret whole, and an extended master secret: RFC 7627 5.3
+  // says not to offer an abbreviated handshake for a session without one (and require_extended_master_secret would refuse it anyway).
+  const bool usable = suite && !suite->tls13 && (!suite->cbc() || config_.allow_cbc_suites) && session.psk_length == 48 && session.extended_master_secret &&
+                      (session.ticket_length != 0 || session.session_id_length != 0) && (session.certificate_verified || !config_.verify_certificates);
+  if (!usable) {
+    session.wipe();
+    return false;   // (kept for a connection that can use it; a ticket was taken out of the cache already)
+  }
+  if (session.ticket_length == 0) {   // resumed by its ID; with a ticket, the random session ID made for this ClientHello goes with it
+    for (uint32_t i = 0; i < session.session_id_length; ++i) hs_->session_id[i] = session.session_id[i];
+    hs_->session_id_length = session.session_id_length;
+  }
+  return true;
+}
+
+// A ServerHello that resumes the session offered: it must be the session's (RFC 5246 7.4.1.3: the same cipher suite; RFC 7627 5.3: the
+// extended master secret again; RFC 7366 3.1: encrypt-then-MAC is not downgraded). The keys come from the session's master secret and the new randoms.
+bool TlsSocket::on_server_hello_12_resumption(uint16_t suite_id, bool have_ems, bool have_etm) {
+  const TlsTicket& session = hs_->session12;
+  if (suite_id != session.suite_id) [[unlikely]] { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  if (have_ems != session.extended_master_secret) [[unlikely]] { fail(TlsError::Protocol, kAlertHandshakeFailure); return false; }
+  if (session.encrypt_then_mac && suite_->cbc() && !have_etm) [[unlikely]] { fail(TlsError::Protocol, kAlertHandshakeFailure); return false; }
+  for (uint32_t i = 0; i < 48; ++i) hs_->master_secret[i] = session.psk[i];
+  hs_->abbreviated = true;
   return true;
 }
 
@@ -1130,14 +1222,86 @@ bool TlsSocket::set_keys_12(RecordProtection& side, bool client_write) {
   return ok;
 }
 
-bool TlsSocket::on_finished_12(ConstByteView body) {
+bool TlsSocket::on_finished_12(ConstByteView body, ConstByteView whole) {
   const uint32_t hl = hash_size(suite_->hash);
   uint8_t th[kMaxHashSize], expected[12];
   transcript_hash(th);
   tls12_prf(suite_->hash, ConstByteView(hs_->master_secret, 48), "server finished", ConstByteView(th, hl), ConstByteView(), ByteView(expected, 12));
   if (body.size() != 12 || !equal_constant_time(expected, body.data(), 12)) { fail(TlsError::Protocol, kAlertDecrypt); return false; }
+  if (hs_->abbreviated) {
+    // RFC 5246 7.3: in a resumed handshake the server finishes first; our ChangeCipherSpec and Finished (over everything, its Finished too) answer
+    transcript_add(whole);
+    const uint8_t ccs = 1;
+    if (!send_record(kChangeCipherSpec, ConstByteView(&ccs, 1)) || !set_keys_12(write_, true)) { fail(TlsError::Internal, kAlertInternal); return false; }
+    transcript_hash(th);
+    uint8_t finished[4 + 12] = {kHsFinished, 0, 0, 12};
+    tls12_prf(suite_->hash, ConstByteView(hs_->master_secret, 48), "client finished", ConstByteView(th, hl), ConstByteView(), ByteView(finished + 4, 12));
+    if (!send_handshake(finished, 16)) { fail(TlsError::Internal, kAlertInternal); return false; }
+    flush();
+    resumed_ = true;
+  }
+  store_session_12();
   finish_handshake();
   return true;
+}
+
+// RFC 5077 3.3: lifetime_hint_in_seconds (uint32), ticket<0..2^16-1>. An empty ticket: the server keeps none for us this time.
+bool TlsSocket::on_new_session_ticket_12(ConstByteView body) {
+  Reader r(body);
+  const uint32_t hint = (static_cast<uint32_t>(r.u16()) << 16) | r.u16();
+  const uint16_t length = r.u16();
+  const ConstByteView ticket = r.take(length);
+  if (!r.done()) [[unlikely]] { fail(TlsError::Protocol, kAlertDecode); return false; }
+  hs_->got_ticket = true;
+  TlsTicket& t = hs_->new_ticket;
+  t.ticket_length = 0;
+  if (length == 0 || length > kMaxTicketBytes) return true;   // (one too long to keep is not kept: the next connection makes a full handshake)
+  for (uint32_t i = 0; i < length; ++i) t.ticket[i] = ticket[i];
+  t.ticket_length = length;
+  t.lifetime_s = hint;
+  return true;
+}
+
+// After a TLS 1.2 handshake whose Finished checked out: the session, kept for the next connection to the same server. A new ticket, or (after
+// a full handshake) a session ID the server gave, replaces what was kept; a session resumed by its ID without a new ticket stays as it is.
+void TlsSocket::store_session_12() {
+  const char* key = session_key();
+  if (!config_.sessions || !key) return;
+  if (!ems_) return;   // (never offered again: RFC 7627 5.3)
+  constexpr uint32_t kSessionLifetime = 24 * 3600;   // RFC 5246 F.1.4 suggests no more than 24 hours
+  constexpr uint32_t kMaxTicketLifetime = 7 * 24 * 3600;
+  const bool ticket = hs_->new_ticket.ticket_length != 0;
+  const bool by_id = !hs_->abbreviated && hs_->server_session_id_length != 0;
+  if (!ticket && !by_id) return;
+  UniquePointer<TlsTicket> s = UniquePointer<TlsTicket>::make(allocator_);
+  if (!s) [[unlikely]] return;   // (the next connection makes a full handshake)
+  uint32_t n = 0;
+  for (; key[n] && n + 1 < sizeof s->server_name; ++n) s->server_name[n] = key[n] >= 'A' && key[n] <= 'Z' ? static_cast<char>(key[n] + 32) : key[n];
+  s->server_name[n] = 0;
+  s->version = kTlsTicketVersion12;
+  s->suite_id = suite_->id;
+  s->certificate_verified = config_.verify_certificates;
+  s->extended_master_secret = ems_;
+  s->encrypt_then_mac = etm_;
+  s->received_ms = stack_.now_ms();
+  for (uint32_t i = 0; i < 48; ++i) s->psk[i] = hs_->master_secret[i];
+  s->psk_length = 48;
+  if (hs_->abbreviated) {   // (a renewed ticket for the resumed session: its ID, if it had one, goes with it)
+    for (uint32_t i = 0; i < hs_->session12.session_id_length; ++i) s->session_id[i] = hs_->session12.session_id[i];
+    s->session_id_length = hs_->session12.session_id_length;
+  } else {
+    for (uint32_t i = 0; i < hs_->server_session_id_length; ++i) s->session_id[i] = hs_->server_session_id[i];
+    s->session_id_length = hs_->server_session_id_length;
+  }
+  if (ticket) {
+    const TlsTicket& t = hs_->new_ticket;
+    for (uint32_t i = 0; i < t.ticket_length; ++i) s->ticket[i] = t.ticket[i];
+    s->ticket_length = t.ticket_length;
+    s->lifetime_s = t.lifetime_s == 0 ? kSessionLifetime : (t.lifetime_s > kMaxTicketLifetime ? kMaxTicketLifetime : t.lifetime_s);
+  } else {
+    s->lifetime_s = kSessionLifetime;
+  }
+  (void)config_.sessions->store(*s);   // (without room for it the next connection makes a full handshake)
 }
 
 bool TlsSocket::on_certificate_request(ConstByteView body, bool tls13) {
@@ -1257,10 +1421,12 @@ bool TlsSocket::on_post_handshake(uint8_t type, ConstByteView body) {
     return false;
   }
   if (type == kHsNewSessionTicket) {
-    if (config_.sessions && have_resumption_ && config_.server_name && suite_) {
+    if (config_.sessions && have_resumption_ && session_key() && suite_) {
       UniquePointer<TlsTicket> ticket = UniquePointer<TlsTicket>::make(allocator_);
-      if (ticket && tls::make_ticket(suite_->hash, suite_->id, ConstByteView(resumption_master_, hash_size(suite_->hash)), body, config_.server_name, false, stack_.now_ms(), ticket.get()))
-        config_.sessions->store(*ticket);
+      if (ticket && tls::make_ticket(suite_->hash, suite_->id, ConstByteView(resumption_master_, hash_size(suite_->hash)), body, session_key(), false, stack_.now_ms(), ticket.get())) {
+        ticket->certificate_verified = config_.verify_certificates;
+        (void)config_.sessions->store(*ticket);   // (without room for it the next connection makes a full handshake)
+      }
     }
     return true;
   }

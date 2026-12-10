@@ -41,6 +41,7 @@ struct EapServer final : PppPeer::EapMethod {
   bool request_certificate = true;        // EAP-TLS: ask for the client's certificate (PEAP: never)
   bool skip_indication = false;           // EAP-TLS 1.3: no protected success indication (RFC 9190 2.1.1)
   bool send_ticket = false;               // TLS 1.3: a NewSessionTicket after the handshake
+  Tls13Tickets* tickets = nullptr;        // ... real ones, kept here (across connections), and resumed when offered
   bool binding = true;                    // PEAP: a Cryptobinding TLV with the success Result
   bool bad_binding = false;               // ... whose Compound MAC is wrong
   bool check_client_binding = true;       // ... and the client's response checked
@@ -85,6 +86,7 @@ struct EapServer final : PppPeer::EapMethod {
       tls13s->random = random;
       tls13s->request_client_certificate = kind == Kind::Tls && request_certificate;
       tls13s->send_ticket = send_ticket;
+      tls13s->tickets = tickets;
     } else {
       tls12 = std::make_unique<octest::TlsServer>(*random, pki->server_der, pki->server_key.priv);
       tls12->request_certificate = kind == Kind::Tls && request_certificate;

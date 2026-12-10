@@ -17,6 +17,7 @@
  */
 
 #include "Crypto/X509.hpp"
+#include "Crypto/Aead.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Utility/Move.hpp"
 
@@ -79,6 +80,8 @@ const uint8_t kOidMgf1[] = {0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08
 const uint8_t kOidEcPublicKey[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
 const uint8_t kOidP256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
 const uint8_t kOidP384[] = {0x2b, 0x81, 0x04, 0x00, 0x22};
+const uint8_t kOidP521[] = {0x2b, 0x81, 0x04, 0x00, 0x23};
+const uint8_t kOidEd25519[] = {0x2b, 0x65, 0x70};   // 1.3.101.112 (RFC 8410); Ed448 is 1.3.101.113 and is not taken
 const uint8_t kOidEcdsaSha1[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01};
 const uint8_t kOidEcdsaSha256[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02};
 const uint8_t kOidEcdsaSha384[] = {0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03};
@@ -113,7 +116,7 @@ HashKind hash_of(SignatureAlgorithm a) {
     default: return HashKind::Sha512;
   }
 }
-bool is_ecdsa(SignatureAlgorithm a) { return a >= SignatureAlgorithm::EcdsaSha1; }
+bool is_ecdsa(SignatureAlgorithm a) { return a >= SignatureAlgorithm::EcdsaSha1 && a <= SignatureAlgorithm::EcdsaSha512; }
 bool is_pss(SignatureAlgorithm a) { return a >= SignatureAlgorithm::RsaPssSha256 && a <= SignatureAlgorithm::RsaPssSha512; }
 bool is_sha1(SignatureAlgorithm a) { return a == SignatureAlgorithm::RsaSha1 || a == SignatureAlgorithm::EcdsaSha1; }
 
@@ -179,6 +182,7 @@ SignatureAlgorithm parse_signature_algorithm(ConstByteView alg_id_content) {
   if (oid_is(oid.content, kOidEcdsaSha512)) return SignatureAlgorithm::EcdsaSha512;
   if (oid_is(oid.content, kOidEcdsaSha1)) return SignatureAlgorithm::EcdsaSha1;
   if (oid_is(oid.content, kOidRsaPss)) return parse_pss_params(in);
+  if (oid_is(oid.content, kOidEd25519)) return in.empty() ? SignatureAlgorithm::Ed25519 : SignatureAlgorithm::Unknown;   // parameters MUST be absent
   return SignatureAlgorithm::Unknown;
 }
 
@@ -424,7 +428,13 @@ CertStatus parse_certificate(ConstByteView der, Certificate* out) {
     if (!expect(&ka, kOid, &curve)) [[unlikely]] return CertStatus::Malformed;
     if (oid_is(curve.content, kOidP256) && key.size() == 65) out->key_type = KeyType::EcP256;
     else if (oid_is(curve.content, kOidP384) && key.size() == 97) out->key_type = KeyType::EcP384;
+    else if (oid_is(curve.content, kOidP521) && key.size() == 133) out->key_type = KeyType::EcP521;
     out->ec_point = key;
+  } else if (oid_is(key_oid.content, kOidEd25519)) {
+    // RFC 8410 3: the parameters MUST be absent; the key is the 32 byte encoding of the point
+    if (!ka.empty() || key.size() != 32) [[unlikely]] return CertStatus::Malformed;
+    out->ed25519_key = key;
+    out->key_type = KeyType::Ed25519;
   }
 
   // optional fields: issuerUniqueID [1], subjectUniqueID [2], extensions [3]
@@ -453,26 +463,40 @@ bool parse_ecdsa_signature(ConstByteView der, ConstByteView* r, ConstByteView* s
   return true;
 }
 
+bool key_is_ec(KeyType type) { return type == KeyType::EcP256 || type == KeyType::EcP384 || type == KeyType::EcP521; }
+
+EcCurve key_curve(KeyType type) { return type == KeyType::EcP384 ? EcCurve::P384 : type == KeyType::EcP521 ? EcCurve::P521 : EcCurve::P256; }
+
 bool verify_digest_signature(const Certificate& signer, bool ecdsa, RsaPadding padding, HashKind hash, const uint8_t* digest, ConstByteView signature) {
   if (ecdsa) {
-    if (signer.key_type != KeyType::EcP256 && signer.key_type != KeyType::EcP384) return false;
+    if (!key_is_ec(signer.key_type)) [[unlikely]] return false;
     ConstByteView r, s;
     if (!parse_ecdsa_signature(signature, &r, &s)) [[unlikely]] return false;
-    return ecdsa_verify(signer.key_type == KeyType::EcP256 ? EcCurve::P256 : EcCurve::P384, signer.ec_point, digest, hash_size(hash), r, s);
+    return ecdsa_verify(key_curve(signer.key_type), signer.ec_point, digest, hash_size(hash), r, s);
   }
   if (signer.key_type != KeyType::Rsa) return false;
   return rsa_verify(padding, hash, signer.rsa_modulus, signer.rsa_exponent, digest, signature);
 }
 
+bool verify_ed25519_signature(const Certificate& signer, ConstByteView message, ConstByteView signature) {
+  if (signer.key_type != KeyType::Ed25519 || signer.ed25519_key.size() != 32 || signature.size() != 64) [[unlikely]] return false;
+  return ed25519_verify(signer.ed25519_key.data(), message, signature.data());
+}
+
 namespace {
 // Checks the signature `signature` with algorithm `alg` over the signed bytes `tbs` (a certificate's or a CRL's) against the key in `issuer`.
+// Ed25519 (RFC 8410) signs `tbs` itself; the others sign its digest.
 CertStatus verify_signed(ConstByteView tbs, SignatureAlgorithm alg, ConstByteView signature, const Certificate& issuer) {
   if (alg == SignatureAlgorithm::Unknown || issuer.key_type == KeyType::Unsupported) [[unlikely]] return CertStatus::UnsupportedAlgorithm;
+  if (alg == SignatureAlgorithm::Ed25519 || issuer.key_type == KeyType::Ed25519) {
+    if (alg != SignatureAlgorithm::Ed25519 || issuer.key_type != KeyType::Ed25519) [[unlikely]] return CertStatus::BadSignature;
+    return verify_ed25519_signature(issuer, tbs, signature) ? CertStatus::Ok : CertStatus::BadSignature;
+  }
   const HashKind hash = hash_of(alg);
   uint8_t digest[kMaxHashSize];
   crypto::hash(hash, tbs, digest);
   const bool ecdsa = is_ecdsa(alg);
-  if (ecdsa != (issuer.key_type != KeyType::Rsa)) [[unlikely]] return CertStatus::BadSignature;
+  if (ecdsa ? !key_is_ec(issuer.key_type) : issuer.key_type != KeyType::Rsa) [[unlikely]] return CertStatus::BadSignature;
   return verify_digest_signature(issuer, ecdsa, is_pss(alg) ? RsaPadding::Pss : RsaPadding::Pkcs1V15, hash, digest, signature) ? CertStatus::Ok : CertStatus::BadSignature;
 }
 }  // namespace
@@ -725,7 +749,8 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
       if (parse_certificate(trust.at(i), &anchor) != CertStatus::Ok || !names_match(*current, anchor)) continue;
       s = check_issuer(anchor, depth);
       if (s != CertStatus::Ok) { failure = s; continue; }
-      if (verify_signature(*current, anchor) != CertStatus::Ok) { failure = CertStatus::BadSignature; continue; }
+      s = verify_signature(*current, anchor);
+      if (s != CertStatus::Ok) { failure = s == CertStatus::UnsupportedAlgorithm ? s : CertStatus::BadSignature; continue; }
       s = check_time(anchor, options.now);
       if (s != CertStatus::Ok) [[unlikely]] return s;
       return CertStatus::Ok;
@@ -737,7 +762,8 @@ CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustS
       if (used[i] || !names_match(*current, parsed[i])) continue;
       const CertStatus issuer_status = check_issuer(parsed[i], depth);
       if (issuer_status != CertStatus::Ok) { failure = issuer_status; continue; }
-      if (verify_signature(*current, parsed[i]) != CertStatus::Ok) { failure = CertStatus::BadSignature; continue; }
+      const CertStatus signature_status = verify_signature(*current, parsed[i]);
+      if (signature_status != CertStatus::Ok) { failure = signature_status == CertStatus::UnsupportedAlgorithm ? signature_status : CertStatus::BadSignature; continue; }
       next = &parsed[i];
       next_index = i;
       break;

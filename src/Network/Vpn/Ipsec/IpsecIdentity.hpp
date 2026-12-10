@@ -19,7 +19,8 @@
 // Who the two ends of an IPsec connection are, and how they prove it: identities as IKE carries them (ID payloads, RFC 7296 3.5 and
 // RFC 2407 4.6.2, written as text the way strongSwan writes them), certificates from PEM, this end's private key (PEM in any of the forms
 // SshKey.hpp reads, encrypted ones too) and the signatures IKE authenticates with - IKEv2's RSA (method 1), ECDSA (methods 9 to 11) and
-// RFC 7427 digital signatures (method 14: PKCS #1 v1.5, RSASSA-PSS, ECDSA), IKEv1's RSA signature over the bare hash - and the check of
+// RFC 7427 digital signatures (method 14: PKCS #1 v1.5 with SHA-1/256/384/512, RSASSA-PSS with its parameters, ECDSA on P-256/384/521 with
+// SHA-1/256/384/512, and Ed25519 as RFC 8420 has it), IKEv1's RSA signature over the bare hash - and the check of
 // the server's certificate chain against the profile's CA, the system's roots or, failing both, the user (trust on first use).
 #pragma once
 #include "Crypto/X509.hpp"
@@ -99,47 +100,62 @@ TunnelError check_server_chain(const TunnelEnvironment& env, StringView ca_pem, 
 enum class SignatureScheme : uint8_t {
   None, RsaPkcs1Sha1, RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512, RsaPssSha256, RsaPssSha384, RsaPssSha512,
   EcdsaSha1, EcdsaSha256, EcdsaSha384, EcdsaSha512,
+  Ed25519,   // RFC 8420: PureEdDSA over the AUTH octets themselves (no hash); only in RFC 7427 AUTH, when the peer announced kHashIdentity
 };
 const char* signature_scheme_name(SignatureScheme s);
 
 // This end's private key.
 class LocalKey {
  public:
-  enum class Kind : uint8_t { None, Rsa, EcP256, EcP384, EcP521 };
+  enum class Kind : uint8_t { None, Rsa, EcP256, EcP384, EcP521, Ed25519 };
   enum class Status : uint8_t { Ok, NeedsPassword, WrongPassword, Malformed, Unsupported, NoMemory };
   explicit LocalKey(allocators::IAllocator& allocator) : allocator_(allocator), secret_(allocator) {}
   ~LocalKey();
   LocalKey(const LocalKey&) = delete;
   LocalKey& operator=(const LocalKey&) = delete;
-  // Reads a PEM private key (PKCS #1, SEC 1, PKCS #8, encrypted with `password`). RSA and ECDSA (P-256, P-384, P-521) keys.
+  // Reads a PEM private key (PKCS #1, SEC 1, PKCS #8, encrypted with `password`). RSA, ECDSA (P-256, P-384, P-521) and Ed25519 (PKCS #8,
+  // RFC 8410) keys.
   [[nodiscard]] Status load(StringView pem, StringView password);
   Kind kind() const { return kind_; }
   uint32_t signature_bytes() const;
   // Signs the digest of `data` with `scheme`. ECDSA signatures are r | s (each the field's length); `der_ecdsa` gives a DER
-  // Ecdsa-Sig-Value instead (RFC 7427). PSS uses a salt as long as the hash.
+  // Ecdsa-Sig-Value instead (RFC 7427). PSS uses a salt as long as the hash. SignatureScheme::Ed25519 (an Ed25519 key only) signs `data`
+  // itself: 64 bytes. False when the scheme does not fit the key.
   [[nodiscard]] bool sign(SignatureScheme scheme, ConstByteView data, bool der_ecdsa, crypto::IRandom& random, ByteBuffer* out) const;
   // IKEv1 (RFC 2409 5.1): an RSA PKCS #1 v1.5 signature of the bare `hash` (no DigestInfo); ECDSA keys sign it as RFC 4754 says (r | s).
+  // False for Ed25519 keys (IKEv1 has no method for them).
   [[nodiscard]] bool sign_raw(ConstByteView hash, crypto::IRandom& random, ByteBuffer* out) const;
 
  private:
   allocators::IAllocator& allocator_;
   Kind kind_ = Kind::None;
-  ByteBuffer secret_;   // RSA: the full private key blob; ECDSA: the scalar, as long as the field
+  ByteBuffer secret_;   // RSA: the full private key blob; ECDSA: the scalar, as long as the field; Ed25519: the seed, then the public key
 };
 
 // IKEv2 authentication methods (RFC 7296 3.8, RFC 4754, RFC 7427) and the SIGNATURE_HASH_ALGORITHMS hash numbers (RFC 7427 7).
 constexpr uint8_t kAuthRsa = 1, kAuthPsk = 2, kAuthEcdsa256 = 9, kAuthEcdsa384 = 10, kAuthEcdsa521 = 11, kAuthDigitalSignature = 14;
-constexpr uint16_t kHashSha1 = 1, kHashSha256 = 2, kHashSha384 = 3, kHashSha512 = 4;
+// kHashIdentity (RFC 8420) means "no hash": what Ed25519 signs with.
+constexpr uint16_t kHashSha1 = 1, kHashSha256 = 2, kHashSha384 = 3, kHashSha512 = 4, kHashIdentity = 5;
 // A mask of announced hashes: bit n for hash number n.
 constexpr uint32_t hash_bit(uint16_t h) { return h < 32 ? 1u << h : 0; }
 
 // The AUTH payload's method and data proving this end signed `octets`. `peer_hashes` is the mask the peer announced (0: it announced
-// none, so the methods before RFC 7427 are used); `prefer_pss` signs RSA with RSASSA-PSS when RFC 7427 is in use.
+// none, so the methods before RFC 7427 are used); `prefer_pss` signs RSA with RSASSA-PSS when RFC 7427 is in use. The choice:
+//   peer_hashes == 0: RSA -> method 1 (PKCS #1 v1.5, SHA-1); P-256 -> method 9 (SHA-256); P-384 -> method 10 (SHA-384); P-521 -> method 11
+//                     (SHA-512), r | s; Ed25519 -> fails (RFC 8420 has no method without RFC 7427).
+//   otherwise method 14, with the first hash the peer announced in this order:
+//     RSA:     prefer_pss: PSS SHA-256, SHA-384, SHA-512 (MGF1 with the same hash, salt as long as the hash, trailer 1); otherwise, or when
+//              none of those was announced, PKCS #1 v1.5 SHA-256, SHA-384, SHA-512, then SHA-1 (only if SHA-1 is all that is left).
+//     ECDSA:   the curve's own hash (P-256 SHA-256, P-384 SHA-384, P-521 SHA-512) if announced, else SHA-256, SHA-384, SHA-512, then SHA-1.
+//     Ed25519: Ed25519 if kHashIdentity was announced; fails otherwise.
+//   It fails (false) when no announced hash fits the key.
 [[nodiscard]] bool sign_ikev2_auth(const LocalKey& key, uint32_t peer_hashes, bool prefer_pss, ConstByteView octets, crypto::IRandom& random, uint8_t* method,
                                    ByteBuffer* data, SignatureScheme* used);
-// Is `data` (of AUTH method `method`) a signature of `octets` by the key in `leaf`? *why says what is wrong.
+// Is `data` (of AUTH method `method`) a signature of `octets` by the key in `leaf`? *why says what is wrong. Methods 1, 9, 10, 11 and 14;
+// for 14 the AlgorithmIdentifier is parsed in full (parameters included: NULL or absent for PKCS #1 v1.5, absent or NULL for ECDSA, absent
+// for Ed25519; RSASSA-PSS-params with every field checked and the peer's salt length used) and must fit the certificate's key.
 bool verify_ikev2_auth(const crypto::Certificate& leaf, uint8_t method, ConstByteView data, ConstByteView octets, SignatureScheme* used, const char** why);
-// IKEv1: is `signature` the RSA (PKCS #1 v1.5, bare hash) or ECDSA (r | s) signature of `hash` by `leaf`?
+// IKEv1: is `signature` the RSA (PKCS #1 v1.5, bare hash) or ECDSA (r | s; P-256, P-384, P-521) signature of `hash` by `leaf`?
 bool verify_ikev1_signature(const crypto::Certificate& leaf, ConstByteView hash, ConstByteView signature);
 
 // ---- pre-shared keys

@@ -21,12 +21,15 @@
 // ESP's anti-replay window, truncation and bit-flip fuzz of every parser, and the IKEv2 client (make_ikev2_tunnel) and the L2TP/IPsec
 // channel (make_l2tp_ipsec_channel) against independent test servers (Ikev2TestServer.hpp, Ikev1TestServer.hpp) over the test network:
 // full and split tunnels, EAP-MSCHAPv2 / PSK / certificates, NAT-T, rekeying under traffic, dead peers, wrong passwords, rogue servers and
-// trust on first use, fragmented IKE_AUTH, tampered and replayed ESP, clean stops, IPv4 and IPv6 outside and inside.
+// trust on first use, fragmented IKE_AUTH, tampered and replayed ESP, clean stops, IPv4 and IPv6 outside and inside; additional key
+// exchanges with ML-KEM in IKE_INTERMEDIATE (RFC 9370, RFC 9242).
 #include <cstdio>
 #include <map>
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
+#include "Network/Tls/TlsSession.hpp"
+#include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
 #include "Network/Vpn/Ipsec/Ikev1Message.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Message.hpp"
@@ -303,9 +306,9 @@ static void test_dh() {
     const char* why = nullptr;
     CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why, true) && list.count == 1 &&
           list.items[0].group_count == 4 && list.items[0].groups[3] == DhGroup::Ecp521);
-    // (IKEv2 takes ECP-521 and MODP-1536, not the two largest MODP groups.)
+    // (IKEv2 takes every group too: its key exchange buffers hold MODP-4096.)
     CHECK(parse_proposals("aes256-sha256-modp1536-ecp521", ProposalKind::Ike, &list, &why) && list.items[0].group_count == 2);
-    CHECK(!parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && !parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
+    CHECK(parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
   }
 }
 
@@ -768,6 +771,7 @@ struct V2 {
   std::unique_ptr<VpnProfile> profile;
   UniquePointer<IVpnTunnel> tunnel;
   IServerLocator* locator = nullptr;
+  TlsSessionCache* sessions = nullptr;   // the manager's TLS session cache (null: the tunnel's own)
 
   V2(const Ikev2ServerConfig& config, bool outer_v6 = false) {
     if (outer_v6) bed->run_until([&] { return bed->lan.a.configuration6().link_local_ready && bed->lan.b.configuration6().link_local_ready; }, 5000);
@@ -796,6 +800,15 @@ struct V2 {
         set(vpn::keys::kClientCertificate, k_client_ec_pem);
         bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
         break;
+      case Ikev2ServerConfig::Auth::EapPeap:
+      case Ikev2ServerConfig::Auth::EapTtls:
+      case Ikev2ServerConfig::Auth::EapGtc:
+      case Ikev2ServerConfig::Auth::EapMd5:
+        set(vpn::keys::kAuth, config.auth == Ikev2ServerConfig::Auth::EapPeap ? "eap-peap" : config.auth == Ikev2ServerConfig::Auth::EapTtls ? "eap-ttls"
+                              : config.auth == Ikev2ServerConfig::Auth::EapGtc ? "eap-gtc" : "eap-md5");
+        set(vpn::keys::kUser, "alice");
+        bed->secrets.secrets[secrets::kPassword] = "Pa55word!";
+        break;
     }
   }
   void set(const char* key, const char* value) { CHECK(profile->settings.set(StringView(key), StringView(value))); }
@@ -804,6 +817,7 @@ struct V2 {
   bool connect(int max_ms = 30000, IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2))) {
     TunnelEnvironment env = bed->environment(*profile, server_address);
     env.locator = locator;
+    env.tls_sessions = sessions;
     tunnel = make_ikev2_tunnel(env);
     if (!tunnel) return false;
     bed->client = tunnel.get();
@@ -885,6 +899,69 @@ static void test_ikev2_eap_full_tunnel() {
   v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
   CHECK(v.tunnel->state() == TunnelState::Closed && v.tunnel->error() == TunnelError::None);
   CHECK(v.server->ike_deleted);
+}
+
+// EAP-MSCHAPv2 with an expired password (E=648 R=1): the user types a new one twice, it goes to the server in a Change-Password, the
+// server's Success proves it, the vault keeps it, and the keys come from it. Two passwords that differ are asked again; none given fails.
+static void test_ikev2_eap_password_change() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.password_expired = true;
+    V2 v(cfg);
+    v.bed->secrets.answers["The password for alice has expired. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["The password for alice has expired, and the two passwords typed differed. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["Type the new password again:"] = "N3w-Secret";
+    CHECK_UP(v);
+    CHECK(v.server->changed_password == "N3w-Secret");
+    CHECK(v.bed->secrets.secrets[secrets::kPassword] == "N3w-Secret");
+    CHECK(v.bed->secrets.updated.size() == 1 && v.bed->secrets.updated[0] == secrets::kPassword);
+    CHECK(v.bed->echo(3000));
+    for (const std::string& l : v.bed->logs.lines) CHECK(l.find("N3w-Secret") == std::string::npos);
+  }
+  {
+    // No new password: the sign-in is cancelled.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Eap;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.password_expired = true;
+    V2 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Cancelled);
+    CHECK(v.server->changed_password.empty() && v.bed->secrets.updated.empty());
+  }
+}
+
+// Split DNS (RFC 8598): every INTERNAL_DNS_DOMAIN is kept (a trailing dot dropped, duplicates and the root not), and none without a
+// DNS server; INTERNAL_IP4_SUBNET becomes a route.
+static void test_ikev2_split_dns() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.split = true;
+    cfg.more_domains = {"lab.example.test.", "corp.example.test", ".", "eng.example.test"};
+    V2 v(cfg);
+    CHECK_UP(v);
+    const TunnelAddresses& a = v.tunnel->addresses();
+    CHECK(a.domain_count() == 3);
+    CHECK(std::string(a.domain_at(0).data(), a.domain_at(0).size()) == "corp.example.test");
+    CHECK(std::string(a.domain_at(1).data(), a.domain_at(1).size()) == "lab.example.test");
+    CHECK(std::string(a.domain_at(2).data(), a.domain_at(2).size()) == "eng.example.test");
+    CHECK(a.domain_at(3).empty());
+    CHECK(has_route(a, "10.99.0.0/24"));
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.give_dns = false;
+    cfg.more_domains = {"lab.example.test"};
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.tunnel->addresses().domain_count() == 0 && v.logged("no DNS server"));
+  }
 }
 
 static void test_ikev2_psk_split() {
@@ -1176,6 +1253,376 @@ static void test_ikev2_eap_tls12_small_fragments() {
   CHECK(!v.server->eap_client_certificate.empty());
   CHECK(v.server->eap_tls_fragments_out > 5);
   CHECK(v.bed->echo(20000));
+}
+
+
+static Ikev2ServerConfig tunnel_eap_config(const EapPki& e, Ikev2ServerConfig::Auth auth, bool tls13) {
+  Ikev2ServerConfig cfg = eap_tls_config(e);
+  cfg.auth = auth;
+  cfg.eap_tls13 = tls13;
+  return cfg;
+}
+
+// PEAPv0 with EAP-MSCHAPv2 and with EAP-GTC inside, over TLS 1.3 and 1.2: the outer identity outside, the real one inside, the Result TLV
+// and the cryptobinding (the test server computes it from [MS-PEAP] on its own), the MSK from the Compound Session Key.
+static void test_ikev2_eap_peap() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const bool gtc : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, tls13);
+      cfg.peap_gtc = gtc;
+      cfg.eap_offer_mschap_first = !gtc;   // (the client Naks MS-CHAPv2 outside the tunnel)
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.set(ipsec::keys::kEapAnonymousIdentity, "anonymous@example.test");
+      if (gtc) v.set(ipsec::keys::kEapInner, "gtc");
+      v.set(ipsec::keys::kPeapCryptobinding, "1");
+      CHECK_UP(v);
+      CHECK(v.server->eap_identity == "anonymous@example.test" && v.server->inner_identity == "alice");
+      CHECK(v.server->binding_checked);
+      CHECK(v.logged(gtc ? "PEAP with EAP-GTC succeeded" : "PEAP with EAP-MSCHAPv2 succeeded"));
+      CHECK(v.logged("crypto binding checked"));
+      CHECK(v.bed->echo(3000));
+      for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
+    }
+  }
+  {
+    // No cryptobinding: the TLS keys are the MSK; a profile that requires the binding refuses the server.
+    for (const bool require : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+      cfg.peap_cryptobinding = false;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      if (require) v.set(ipsec::keys::kPeapCryptobinding, "1");
+      const bool up = v.connect();
+      CHECK(up == !require);
+      // ([MS-PEAP] 3.2.5.4.7 step 7: a failure Result TLV, then the server's EAP-Failure.)
+      if (require) CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("does not do crypto binding"));
+      if (!require) CHECK(v.logged("without crypto binding"));
+    }
+  }
+  {
+    // A wrong Compound MAC: someone between relayed the inner method.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, false);
+    cfg.peap_bad_binding = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("crypto binding does not match"));
+  }
+  {
+    // A Statement of Health request: a mandatory TLV this end does not know; the packet is discarded ([MS-PEAP] 2.2.4), and the sign-in
+    // never finishes.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.peap_soh = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() != TunnelState::Up);
+  }
+  {
+    // A wrong password inside the tunnel.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.server->auth_failures >= 1);
+  }
+  {
+    // An expired password inside the tunnel: changed there as outside.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.password_expired = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.answers["The password for alice has expired. New password:"] = "N3w-Secret";
+    v.bed->secrets.answers["Type the new password again:"] = "N3w-Secret";
+    CHECK_UP(v);
+    CHECK(v.server->changed_password == "N3w-Secret" && v.bed->secrets.secrets[secrets::kPassword] == "N3w-Secret");
+    CHECK(v.server->binding_checked);
+  }
+  {
+    // The EAP server's certificate from a CA the profile does not trust.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.eap_pki = &e.rogue;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.bed->secrets.trust_identities = false;
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+  }
+}
+
+// EAP-TTLS with PAP and with MS-CHAPv2 (the challenge from the TLS keys, the server's MS-CHAP2-Success checked), TLS 1.3 and 1.2.
+static void test_ikev2_eap_ttls() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const bool pap : {false, true}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      cfg.ttls_pap = pap;
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.set(ipsec::keys::kEapAnonymousIdentity, "anonymous@example.test");
+      if (pap) v.set(ipsec::keys::kEapInner, "pap");
+      CHECK_UP(v);
+      CHECK(v.server->eap_identity == "anonymous@example.test" && v.server->ttls_user == "alice");
+      if (pap) CHECK(v.server->ttls_password == "Pa55word!");
+      CHECK(v.logged(pap ? "EAP-TTLS with PAP succeeded" : "EAP-TTLS with MS-CHAPv2 succeeded"));
+      CHECK(v.bed->echo(3000));
+      for (const std::string& l : v.bed->logs.lines) CHECK(l.find("Pa55word") == std::string::npos);
+    }
+    {
+      // A wrong password: MS-CHAP-Error inside the tunnel.
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+      V2 v(cfg);
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+      CHECK(!v.connect());
+      CHECK(v.tunnel->error() == TunnelError::Authentication);
+    }
+  }
+  {
+    // An inner method the profile does not know.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, true);
+    V2 v(cfg);
+    v.set(ipsec::keys::kEapInner, "chap");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
+
+// EAP-GTC and EAP-MD5 make no keys: the last AUTH payloads use SK_pi / SK_pr (the test server checks them so). GTC's later prompts
+// are asked from the user; MD5 runs only when the profile names it.
+static void test_ikev2_eap_gtc_md5() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapGtc;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.gtc_second_prompt = "Token code:";
+    cfg.gtc_second_answer = "123456";
+    V2 v(cfg);
+    v.bed->secrets.answers["Token code:"] = "123456";
+    CHECK_UP(v);
+    CHECK(v.server->gtc_rounds == 2);
+    CHECK(v.logged("EAP-GTC succeeded (no EAP keys"));
+    CHECK(v.bed->echo(3000));
+  }
+  {
+    // The second prompt goes unanswered.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapGtc;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    cfg.gtc_second_prompt = "Token code:";
+    V2 v(cfg);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Cancelled);
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.server->md5_rounds == 1);
+    CHECK(v.bed->echo(3000));
+  }
+  {
+    // A wrong password.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    v.bed->secrets.secrets[secrets::kPassword] = "wrong";
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication);
+  }
+  {
+    // A profile for EAP-MSCHAPv2 never answers EAP-MD5: it asks for its own method.
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::EapMd5;
+    cfg.cert_pem = k_server_pem;
+    cfg.key_pem = k_server_key;
+    V2 v(cfg);
+    v.set(vpn::keys::kAuth, "eap-mschapv2");
+    CHECK(!v.connect());
+    CHECK(v.server->md5_rounds == 0 && v.logged("asking for EAP-MSCHAPv2"));
+  }
+}
+
+// PEAP's PRF+ (the shared TlsPeer's) and the EAP-TTLS AVP reader: every truncation and every single bit flip of good messages is read or refused, never more.
+static void test_ikev2_eap_parsers() {
+  using namespace network::vpn::eap;
+  // PRF+ is HMAC-SHA1 in counter mode with two zero bytes after the counter.
+  uint8_t out[45];
+  const uint8_t key[3] = {1, 2, 3}, seed[4] = {9, 8, 7, 6};
+  CHECK(peap::prf_plus(ConstByteView(key), ConstByteView(seed), ByteView(out)));
+  uint8_t t1[20];
+  const uint8_t in1[7] = {9, 8, 7, 6, 1, 0, 0};
+  crypto::hmac(crypto::HashKind::Sha1, ConstByteView(key), ConstByteView(in1), t1);
+  CHECK(std::memcmp(out, t1, 20) == 0);
+  uint8_t in2[27];
+  std::memcpy(in2, t1, 20);
+  std::memcpy(in2 + 20, seed, 4);
+  in2[24] = 2, in2[25] = 0, in2[26] = 0;
+  uint8_t t2[20];
+  crypto::hmac(crypto::HashKind::Sha1, ConstByteView(key), ConstByteView(in2), t2);
+  CHECK(std::memcmp(out + 20, t2, 20) == 0);
+
+  // AVPs: one plain (padded), one with a vendor, one unpadded at the end.
+  VpnBed bed;
+  ByteBuffer avps(bed.lan.alloc);
+  const uint8_t name[5] = {'a', 'l', 'i', 'c', 'e'}, mac[16] = {1};
+  CHECK(put_avp(avps, kAvpUserName, 0, true, ConstByteView(name)));
+  CHECK(put_avp(avps, kAvpMsChapChallenge, kVendorMicrosoft, true, ConstByteView(mac)));
+  CHECK(avps.size() == 16 + 28);
+  std::vector<uint8_t> a(avps.view().data(), avps.view().data() + avps.size());
+  a.insert(a.end(), {0, 0, 0, 18, 0, 0, 0, 10, 'h', 'i'});   // Reply-Message, its padding left out
+  {
+    ByteReader r(ConstByteView(a.data(), a.size()));
+    Avp avp;
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpUserName && avp.vendor == 0 && avp.data.size() == 5 && (avp.flags & kAvpMandatory));
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpMsChapChallenge && avp.vendor == kVendorMicrosoft && avp.data.size() == 16);
+    CHECK(next_avp(r, &avp) == AvpStatus::Ok && avp.code == kAvpReplyMessage && avp.data.size() == 2);
+    CHECK(next_avp(r, &avp) == AvpStatus::End);
+  }
+  auto walk = [](const std::vector<uint8_t>& m, size_t n) {
+    ByteReader r(ConstByteView(m.data(), n));
+    Avp avp;
+    uint64_t seen = 0;
+    for (int i = 0; i < 16; ++i) {
+      const AvpStatus st = next_avp(r, &avp);
+      if (st != AvpStatus::Ok) return st;
+      seen += avp.data.size();
+      if (avp.data.size() > n) return AvpStatus::Malformed;   // (never more than was given)
+    }
+    return seen <= n ? AvpStatus::End : AvpStatus::Malformed;
+  };
+  int truncations_refused = 0;
+  for (size_t n = 0; n < a.size(); ++n) truncations_refused += walk(a, n) == AvpStatus::Malformed;
+  CHECK(truncations_refused > 0);
+  for (size_t bit = 0; bit < a.size() * 8; ++bit) {
+    std::vector<uint8_t> m = a;
+    m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    (void)walk(m, m.size());   // (sanitizers watch the reads)
+  }
+  // EAP-MD5: MD5(identifier | password | challenge).
+  uint8_t digest[16], expected[16];
+  const uint8_t challenge[4] = {0xDE, 0xAD, 0xBE, 0xEF};
+  CHECK(md5_response(7, StringView("pw").bytes(), ConstByteView(challenge), digest));
+  const uint8_t joined[7] = {7, 'p', 'w', 0xDE, 0xAD, 0xBE, 0xEF};
+  crypto::hash(crypto::HashKind::Md5, ConstByteView(joined), expected);
+  CHECK(std::memcmp(digest, expected, 16) == 0);
+}
+
+
+// EAP-TLS resumption (RFC 9190 2.1.2, RFC 5216 2.1.2): a later sign-in of the profile resumes the session (TLS 1.3 ticket; TLS 1.2
+// session ID or ticket) and skips the certificates; a refused resumption falls back to a full handshake; a resumed session the server
+// ends with EAP-Failure is forgotten, so the next sign-in is a full one; changed trust settings never resume.
+// PEAP over a resumed TLS session (the shared TlsPeer's cache): the inner method again, or fast reconnect ([MS-PEAP] 3.2.5.4.7 step 4:
+// the Result and the binding from TK alone) only on a resumed session.
+static void test_ikev2_peap_resumption() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    for (const int fast : {0, 1}) {
+      Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, tls13);
+      cfg.eap_resumption = true;
+      cfg.peap_fast_reconnect = fast;
+      V2 v(cfg);
+      TlsSessionCache cache(v.bed->lan.alloc);
+      v.sessions = &cache;
+      v.set(vpn::keys::kCaCertificate, e.both.c_str());
+      CHECK_UP(v);
+      CHECK(v.server->peap_resumptions == 0 && v.server->peap_fast_reconnects == 0 && v.server->binding_checked);
+      v.tunnel->stop();
+      v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+      v.bed->logs.lines.clear();
+      v.server->inner_identity.clear();
+      CHECK(v.connect());
+      CHECK(v.server->peap_resumptions == 1 && v.logged("session resumed") && v.server->binding_checked);
+      CHECK(v.server->peap_fast_reconnects == fast);
+      CHECK(fast ? v.server->inner_identity.empty() && v.logged("(fast reconnect)") : v.server->inner_identity == "alice");
+      CHECK(v.bed->echo(3000));
+    }
+  }
+  {
+    // Fast reconnect on a session that was not resumed: refused (a failure Result), and the sign-in fails.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapPeap, true);
+    cfg.peap_fast_reconnect = 2;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.server->peap_fast_reconnects == 1);
+  }
+  for (const bool tls13 : {true, false}) {
+    // EAP-TTLS resumes too (RFC 9427 2.3), and signs in with its AVPs again.
+    Ikev2ServerConfig cfg = tunnel_eap_config(e, Ikev2ServerConfig::Auth::EapTtls, tls13);
+    cfg.eap_resumption = true;
+    V2 v(cfg);
+    TlsSessionCache cache(v.bed->lan.alloc);
+    v.sessions = &cache;
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK_UP(v);
+    v.tunnel->stop();
+    v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+    v.bed->logs.lines.clear();
+    v.server->ttls_user.clear();
+    CHECK(v.connect());
+    CHECK(v.logged("session resumed") && v.server->ttls_user == "alice");
+  }
+}
+
+static void test_ikev2_eap_tls_resumption() {
+  EapPki e;
+  struct Case {
+    bool tls13, tickets12;
+  };
+  for (const Case c : {Case{true, false}, Case{false, false}, Case{false, true}}) {
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    cfg.eap_tls13 = c.tls13;
+    cfg.eap_tls12_tickets = c.tickets12;
+    cfg.eap_resumption = true;
+    V2 v(cfg);
+    TlsSessionCache cache(v.bed->lan.alloc);
+    v.sessions = &cache;
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    auto reconnect = [&]() {
+      if (v.tunnel && v.tunnel->state() == TunnelState::Up) {
+        v.tunnel->stop();
+        v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+      }
+      v.bed->logs.lines.clear();
+      return v.connect();
+    };
+    CHECK_UP(v);
+    CHECK(v.server->eap_resumptions == 0 && cache.count() >= 1);
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == 1 && v.logged("session resumed"));
+    CHECK(v.bed->echo(3000));
+    // The server will not resume: a full handshake, and the certificate checked again.
+    v.server->config().eap_refuse_resumption = true;
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == 1 && !v.logged("session resumed"));
+    v.server->config().eap_refuse_resumption = false;
+    // A resumed session refused with EAP-Failure: forgotten, and the next sign-in is a full one.
+    v.server->config().eap_fail_resumed = true;
+    CHECK(!reconnect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("resumed EAP-TLS session"));
+    v.server->config().eap_fail_resumed = false;
+    const int before = v.server->eap_resumptions;
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before && !v.logged("session resumed"));
+    // Changed trust (another CA list): never resumed.
+    v.set(vpn::keys::kCaCertificate, (e.pki.ca_pem + std::string(k_ca_pem)).c_str());
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before && !v.logged("session resumed"));
+    // And again with the same settings: resumed.
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before + 1 && v.logged("session resumed"));
+  }
 }
 
 static void test_ikev2_eap_tls_failures() {
@@ -1764,6 +2211,75 @@ static void test_ikev2_ipcomp_not_agreed() {
   }
 }
 
+// The server's other addresses (RFC 4555 3.4-3.6): when the address in use stops answering, the request in flight goes to the others in
+// turn; the first that answers takes the connection (the manager is told, UPDATE_SA_ADDRESSES with COOKIE2 moves the SAs there).
+static void test_ikev2_mobike_server_addresses() {
+  {
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    cfg.additional_ipv6 = true;
+    V2 v(cfg);
+    TestLocator locator;
+    locator.stack = &v.bed->lan.a;
+    v.locator = &locator;
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.logged("2 other address(es): 10.0.0.9, fd00::9"));
+    CHECK(v.bed->echo(5000));
+    // The server is now only at 10.0.0.9.
+    move_server(v, 9);
+    const int updates = v.server->address_updates;
+    CHECK(v.bed->run_until([&] { return v.server->address_updates == updates + 1 && v.logged("the connection moved"); }, 30000));
+    CHECK(v.logged("does not answer at 10.0.0.2; trying its other addresses"));
+    CHECK(v.logged("the server answers at 10.0.0.9; moving the connection there"));
+    CHECK(locator.moves.size() == 1 && locator.moves[0] == IpAddress(Ipv4Address::make(10, 0, 0, 9)));
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    CHECK(v.bed->echo(10000));
+    // A new list from the server replaces the old one; the address left (10.0.0.2) is not on it any more.
+    v.server->send_addresses({Bytes{10, 0, 0, 2}});
+    CHECK(v.bed->run_until([&] { return v.logged("1 other address(es): 10.0.0.2"); }, 5000));
+    // ... and back when 10.0.0.9 goes away.
+    move_server(v, 2);
+    CHECK(v.bed->run_until([&] { return v.logged("the server answers at 10.0.0.2"); }, 30000));
+    CHECK(v.bed->run_until([&] { return v.server->address_updates == updates + 2; }, 10000));
+    CHECK(locator.moves.size() == 2 && locator.moves[1] == IpAddress(Ipv4Address::make(10, 0, 0, 2)));
+    CHECK(v.bed->echo(10000));
+    if (v.tunnel->state() != TunnelState::Up) v.dump();
+  }
+  {
+    // NO_ADDITIONAL_ADDRESSES empties the list: a server that stops answering is then gone (dead peer detection), with nothing tried.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kDpdTimeout, "6");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    CHECK(v.logged("1 other address(es): 10.0.0.9"));
+    v.server->send_addresses({});
+    CHECK(v.bed->run_until([&] { return v.logged("0 other address(es)"); }, 5000));
+    v.server->dead = true;
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 30000));
+    CHECK(v.tunnel->error() == TunnelError::Timeout);
+    CHECK(!v.logged("trying its other addresses"));
+  }
+  {
+    // Without MOBIKE the list is not used.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.additional_address = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kMobike, "0");
+    v.set(ipsec::keys::kDpdDelay, "2");
+    v.set(ipsec::keys::kDpdTimeout, "6");
+    v.set(ipsec::keys::kRetransmitTimeout, "300");
+    CHECK_UP(v);
+    move_server(v, 9);
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 30000));
+    CHECK(!v.logged("trying its other addresses"));
+  }
+}
+
 static void test_ikev2_mobike_refused() {
   {
     // The server does not support MOBIKE: a changed address ends the tunnel at once (Unreachable), not at the liveness check.
@@ -2092,6 +2608,327 @@ static void test_l2tp_responder_lifetime() {
   CHECK(v.round_trip(100));
 }
 
+// ---------------------------------------------------------------- additional key exchanges (RFC 9370) in IKE_INTERMEDIATE (RFC 9242)
+
+// The ke<n>_ proposal syntax, the SA payloads with ADDKE transforms both ways, IntAuth's octets, the key exchange methods, and fuzz of the
+// SA parser and both choosers over proposals that carry them.
+static void test_ikev2_addke_parsers() {
+  TestAllocator alloc;
+  const char* why = nullptr;
+  ProposalList ike;
+  CHECK(parse_proposals(StringView("aes256gcm16-prfsha384-ecp384-ke1_mlkem768-ke2_mlkem1024-ke2_none"), ProposalKind::Ike, &ike, &why));
+  CHECK(ike.count == 1 && ike.items[0].addke.counts[0] == 1 && ike.items[0].addke.methods[0][0] == 36);
+  CHECK(ike.items[0].addke.counts[1] == 2 && ike.items[0].addke.methods[1][0] == 37 && ike.items[0].addke.methods[1][1] == 0);
+  CHECK(ike.items[0].addke.any() && !ike.items[0].addke.all_optional() && ike.items[0].addke.allows(1, 0) && !ike.items[0].addke.allows(0, 0));
+  CHECK(ike.items[0].addke.allows(4, 0) && !ike.items[0].addke.allows(4, 36) && !ike.items[0].addke.allows(7, 0));
+  // A group as an additional key exchange, an ADDKE that is only NONE (not offered), and the names that are refused.
+  CHECK(parse_proposals(StringView("aes128gcm16-ecp256-ke3_curve25519-KE1_MLKEM512-ke2_none"), ProposalKind::Ike, &ike, &why));
+  CHECK(ike.items[0].addke.counts[2] == 1 && ike.items[0].addke.methods[2][0] == 31 && ike.items[0].addke.methods[0][0] == 35 && ike.items[0].addke.counts[1] == 0);
+  CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke8_mlkem768"), ProposalKind::Ike, &ike, &why));
+  CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke1_mlkem999"), ProposalKind::Ike, &ike, &why));
+  CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke0_mlkem768"), ProposalKind::Ike, &ike, &why));
+  CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-mlkem768"), ProposalKind::Ike, &ike, &why));   // (not as the main key exchange)
+  CHECK(!parse_proposals(StringView("aes128gcm16-ke1_mlkem768"), ProposalKind::Esp, &ike, &why));
+  CHECK(!parse_proposals(StringView("aes128-sha1-modp2048-ke1_mlkem768"), ProposalKind::Ike, &ike, &why, true));
+
+  // build_sa: the ADDKE transforms in IKE_SA_INIT, the copy without them when all are optional, none of them in a rekey.
+  CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none,aes256gcm16-prfsha256-ecp384-ke1_mlkem1024"), ProposalKind::Ike,
+                        &ike, &why));
+  ByteBuffer sa(alloc);
+  CHECK(ikev2::build_sa(&sa, 1, ike, ConstByteView(), true, true));
+  ikev2::ProposalsIn in;
+  CHECK(ikev2::parse_sa(sa.view(), &in) && in.count == 3);
+  auto count_type = [](const ikev2::ProposalIn& p, uint8_t type) {
+    int n = 0;
+    for (uint32_t i = 0; i < p.transform_count; ++i) n += p.transforms[i].type == type;
+    return n;
+  };
+  CHECK(count_type(in.items[0], 6) == 2 && count_type(in.items[1], 6) == 0 && count_type(in.items[2], 6) == 1);
+  CHECK(in.items[0].number == 1 && in.items[1].number == 2 && in.items[2].number == 3);
+  CHECK(ikev2::build_sa(&sa, 1, ike, view(Bytes(8, 1)), true));
+  CHECK(ikev2::parse_sa(sa.view(), &in) && in.count == 1 && count_type(in.items[0], 6) == 0);
+  ProposalList strict;
+  CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp384-ke1_mlkem1024"), ProposalKind::Ike, &strict, &why));
+  CHECK(!ikev2::build_sa(&sa, 1, strict, view(Bytes(8, 1)), true));   // (nothing left to offer in a rekey)
+
+  // accept_chosen: what a responder may answer.
+  auto answer = [&](const std::vector<std::pair<uint8_t, uint16_t>>& extra, uint16_t group, Suite* s) {
+    const Bytes body = Ikev2Server::make_sa_chosen(1, 1, Bytes(), 20, 256, 0, 5, group, true, extra);
+    ikev2::ProposalsIn chosen;
+    uint8_t spi[8], spi_bytes = 0;
+    return ikev2::parse_sa(view(body), &chosen) && ikev2::accept_chosen(chosen, 1, ike, true, s, spi, &spi_bytes, true);
+  };
+  Suite s;
+  CHECK(answer({{6, 36}}, 19, &s) && s.addke[0] == 36 && s.addke_types == 1 && s.has_addke());
+  CHECK(answer({{6, 0}}, 19, &s) && s.addke[0] == 0 && !s.has_addke());
+  CHECK(answer({}, 19, &s) && !s.has_addke());          // (left out: NONE, which the first proposal allows)
+  CHECK(!answer({}, 20, &s));                           // (the second needs ML-KEM-1024)
+  CHECK(answer({{6, 37}}, 20, &s) && s.addke[0] == 37);
+  CHECK(!answer({{6, 37}}, 19, &s));                    // (a method the proposal did not offer)
+  CHECK(!answer({{6, 36}, {6, 0}}, 19, &s));            // (two of one type)
+  CHECK(!answer({{6, 36}, {7, 0}}, 19, &s));            // (a type that was not offered)
+  CHECK(!answer({{6, 19}}, 19, &s));                    // (the main group again)
+  {
+    ProposalList two;
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke2_mlkem768"), ProposalKind::Ike, &two, &why));
+    const Bytes body = Ikev2Server::make_sa_chosen(1, 1, Bytes(), 20, 256, 0, 5, 19, true, {{6, 36}, {7, 36}});
+    ikev2::ProposalsIn chosen;
+    uint8_t spi[8], spi_bytes = 0;
+    CHECK(ikev2::parse_sa(view(body), &chosen) && !ikev2::accept_chosen(chosen, 1, two, true, &s, spi, &spi_bytes, true));   // (a method twice)
+    CHECK(!ikev2::accept_chosen(chosen, 1, two, true, &s, spi, &spi_bytes));   // (none at all outside IKE_SA_INIT)
+  }
+  // select_proposal (this end as a responder): an optional ADDKE is answered with NONE, a required one is skipped.
+  {
+    ProposalList ours;
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256"), ProposalKind::Ike, &ours, &why));
+    ProposalList peer;
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none"), ProposalKind::Ike, &peer, &why));
+    CHECK(ikev2::build_sa(&sa, 1, peer, view(Bytes(8, 1)), true, true));
+    ikev2::ProposalsIn pin;
+    const ikev2::ProposalIn* chosen = nullptr;
+    CHECK(ikev2::parse_sa(sa.view(), &pin) && pin.count == 2 && ikev2::select_proposal(pin, 1, ours, true, &s, &chosen) && chosen == &pin.items[0]);
+    CHECK(s.addke_types == 1 && s.addke[0] == 0);
+    ByteBuffer back(alloc);
+    CHECK(ikev2::build_sa_chosen(&back, 1, chosen->number, s, view(Bytes(8, 2)), true));
+    ikev2::ProposalsIn bin;
+    CHECK(ikev2::parse_sa(back.view(), &bin) && bin.count == 1 && count_type(bin.items[0], 6) == 1);
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768"), ProposalKind::Ike, &peer, &why));
+    CHECK(ikev2::build_sa(&sa, 1, peer, view(Bytes(8, 1)), true, true));
+    CHECK(ikev2::parse_sa(sa.view(), &pin) && !ikev2::select_proposal(pin, 1, ours, true, &s, &chosen));
+  }
+
+  // IntAuth's octets (RFC 9242 3.3.2) against a computation from the RFC's text: the header and the Encrypted payload's header with
+  // lengths as if only the plaintext were there.
+  {
+    const Bytes plain = from_hex("000000082400000a0102");   // (any bytes: the inner payloads are not looked at)
+    const Bytes header = from_hex("0102030405060708090a0b0c0d0e0f1035202b080000000100000999");
+    const Bytes key(32, 0x5a), previous(32, 0x11);
+    uint8_t out[64];
+    CHECK(ikev2::intermediate_auth(Prf::HmacSha256, view(key), view(previous), view(header), 0x80, 34, view(plain), out));
+    Bytes a = header;
+    a[16] = 46;
+    a[24] = 0, a[25] = 0, a[26] = 0, a[27] = static_cast<uint8_t>(32 + plain.size());
+    a.push_back(34);
+    a.push_back(0x80);
+    a.push_back(0);
+    a.push_back(static_cast<uint8_t>(4 + plain.size()));
+    CHECK(same(ConstByteView(out, 32), hmac(crypto::HashKind::Sha256, key, ipsectest::cat({previous, a, plain}))));
+    CHECK(ikev2::intermediate_auth(Prf::HmacSha256, view(key), ConstByteView(), view(header), 0, 34, view(plain), out));
+    a[29] = 0;
+    CHECK(same(ConstByteView(out, 32), hmac(crypto::HashKind::Sha256, key, ipsectest::cat({a, plain}))));
+    CHECK(!ikev2::intermediate_auth(Prf::HmacSha256, view(key), ConstByteView(), ConstByteView(header.data(), 27), 0, 34, view(plain), out));
+    CHECK(!ikev2::intermediate_auth(Prf::HmacSha256, view(key), ConstByteView(), view(header), 0, 34, view(Bytes(0xFFFC, 0)), out));
+  }
+
+  // The key exchange methods: ML-KEM against FIPS 203 encapsulation, a group against the other end's DH.
+  {
+    TestRandom r(5);
+    for (uint16_t method : {uint16_t(35), uint16_t(36), uint16_t(37)}) {
+      KeyExchange k;
+      CHECK(k.generate(method, r) && ke_is_mlkem(method) && ke_method_known(method));
+      const crypto::MlKemParameterSet set = method == 35 ? crypto::MlKemParameterSet::MlKem512 : method == 36 ? crypto::MlKemParameterSet::MlKem768
+                                                                                                             : crypto::MlKemParameterSet::MlKem1024;
+      CHECK(k.public_value().size() == crypto::mlkem_encapsulation_key_size(set) && k.peer_bytes() == crypto::mlkem_ciphertext_size(set) && k.shared_bytes() == 32);
+      Bytes ct(crypto::mlkem_ciphertext_size(set)), ss(32), mine(KeyExchange::kMaxSharedBytes);
+      CHECK(crypto::mlkem_encaps(set, r, k.public_value(), ByteView(ss.data(), 32), ByteView(ct.data(), ct.size())));
+      CHECK(k.complete(view(ct), ByteView(mine.data(), mine.size())) && same(ConstByteView(mine.data(), 32), ss));
+      ct[5] ^= 1;   // (implicit rejection: another key, not a failure)
+      CHECK(k.complete(view(ct), ByteView(mine.data(), mine.size())) && !same(ConstByteView(mine.data(), 32), ss));
+      CHECK(!k.complete(ConstByteView(ct.data(), ct.size() - 1), ByteView(mine.data(), mine.size())));
+      CHECK(!k.complete(view(ct), ByteView(mine.data(), 31)));
+    }
+    KeyExchange d;
+    CHECK(d.generate(31, r) && d.public_value().size() == 32 && d.peer_bytes() == 32);
+    ServerDh other;
+    CHECK(other.generate(31, r));
+    Bytes mine(64);
+    CHECK(d.complete(view(other.pub), ByteView(mine.data(), mine.size())) && same(ConstByteView(mine.data(), 32), other.shared(bytes(d.public_value()))));
+    CHECK(!d.generate(36 + 100, r) && !d.generate(0, r) && d.public_value().empty() && !ke_method_known(38) && !ke_method_known(0));
+    CHECK(std::string(ke_method_name(37)) == "ML-KEM-1024" && std::string(ke_method_name(31)) == "Curve25519");
+  }
+
+  // Truncations and bit flips of an SA payload with additional key exchanges, through both choosers.
+  CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none-ke2_mlkem1024-ke2_none-ke7_curve25519-ke7_none"), ProposalKind::Ike,
+                        &ike, &why));
+  CHECK(ikev2::build_sa(&sa, 1, ike, ConstByteView(), true, true));
+  mutate(bytes(sa.view()), [&](const Bytes& b) {
+    ikev2::ProposalsIn pin;
+    if (ikev2::parse_sa(view(b), &pin)) {
+      Suite x;
+      const ikev2::ProposalIn* chosen = nullptr;
+      if (ikev2::select_proposal(pin, 1, ike, true, &x, &chosen)) CHECK(!x.has_addke());
+      uint8_t spi[8], spi_bytes = 0;
+      if (ikev2::accept_chosen(pin, 1, ike, true, &x, spi, &spi_bytes, true))
+        for (uint32_t t = 0; t < kMaxAdditionalKe; ++t) CHECK(ike.items[0].addke.allows(t, x.addke[t]));
+    }
+  });
+}
+
+static Ikev2ServerConfig addke_server(std::vector<uint16_t> addke, Ikev2ServerConfig::Auth auth = Ikev2ServerConfig::Auth::Psk) {
+  Ikev2ServerConfig cfg;
+  cfg.auth = auth;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  cfg.client_ca_pem = k_ca_pem;
+  cfg.addke = std::move(addke);
+  return cfg;
+}
+
+// ML-KEM-768 as the one additional key exchange: one IKE_INTERMEDIATE, then IKE_AUTH (message ID 2) whose AUTH covers it; the keys of
+// every later message come from both key exchanges (the server decrypts IKE_AUTH and ESP with its own derivation).
+static void test_ikev2_mlkem768() {
+  V2 v(addke_server({36}));
+  v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+  CHECK_UP(v);
+  CHECK(v.server->client_intermediate && v.server->intermediates == 1 && v.server->auth_mid == 2 && v.server->auth_failures == 0);
+  CHECK(v.server->client_addke == std::vector<uint16_t>({136}));
+  CHECK(v.logged("ECP-256 + ML-KEM-768") && v.logged("additional key exchange 1 (ML-KEM-768) done"));
+  CHECK(v.bed->echo(20000));
+  CHECK(v.bed->udp_round_trip(1300));
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed && v.server->ike_deleted);
+}
+
+// ML-KEM-768 and ML-KEM-1024 in two exchanges (the 1568-byte values travel in IKE fragments both ways), with EAP (the AUTH payloads are
+// made twice, the last with the MSK); and a group with ML-KEM-512 in types that are not consecutive, with certificates.
+static void test_ikev2_mlkem768_1024() {
+  {
+    V2 v(addke_server({36, 37}, Ikev2ServerConfig::Auth::Eap));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke2_mlkem1024");
+    v.set(ipsec::keys::kFragmentSize, "1000");
+    CHECK_UP(v);
+    CHECK(v.server->intermediates == 2 && v.server->auth_mid == 3 && v.server->auth_failures == 0 && v.server->eap_rounds > 0);
+    CHECK(v.server->fragments_in >= 2 && v.server->fragments_out >= 2);
+    CHECK(v.logged("ECP-256 + ML-KEM-768 + ML-KEM-1024") && v.logged("additional key exchange 2 (ML-KEM-1024) done"));
+    CHECK(v.bed->echo(20000));
+  }
+  {
+    V2 v(addke_server({35, 0, 31}, Ikev2ServerConfig::Auth::Cert));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem512-ke3_curve25519-ke2_none");
+    CHECK_UP(v);
+    CHECK(v.server->intermediates == 2 && v.server->auth_mid == 3 && v.server->client_signed);
+    CHECK(v.logged("additional key exchange 3 (Curve25519) done"));
+    CHECK(v.bed->echo(20000));
+  }
+}
+
+// The server chooses NONE, or leaves the additional key exchanges out, or does not know them at all: the client goes on without them
+// exactly when it offered NONE too.
+static void test_ikev2_addke_none() {
+  {
+    V2 v(addke_server({0}));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none");
+    CHECK_UP(v);
+    CHECK(v.server->intermediates == 0 && v.server->auth_mid == 1 && v.server->client_addke == std::vector<uint16_t>({136, 100}));
+    CHECK(!v.logged("ML-KEM") && v.bed->echo(20000));
+  }
+  {
+    // (ML-KEM required, NONE wanted: no proposal fits)
+    V2 v(addke_server({0}));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.addke_omit = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none");
+    CHECK_UP(v);
+    CHECK(v.server->intermediates == 0 && v.bed->echo(20000));
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.addke_omit = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Protocol && v.server->intermediates == 0);
+  }
+}
+
+// A server without IKE_INTERMEDIATE skips the proposals with ADDKE transforms (RFC 9370 2.2.1): the copy without them serves when they
+// were optional; when they were not, nothing is chosen. One that chooses them without agreeing to IKE_INTERMEDIATE is refused.
+static void test_ikev2_addke_no_intermediate() {
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.intermediate = false;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none");
+    CHECK_UP(v);
+    CHECK(v.server->intermediates == 0 && v.bed->echo(20000));
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.intermediate = false;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Unsupported);
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.intermediate_notify = false;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Protocol && v.server->intermediates == 0);
+  }
+  {
+    // (no additional key exchange offered: no INTERMEDIATE_EXCHANGE_SUPPORTED either)
+    V2 v(addke_server({36}));
+    CHECK_UP(v);
+    CHECK(!v.server->client_intermediate && v.server->intermediates == 0);
+  }
+}
+
+// An IKE_INTERMEDIATE answer changed on the way by someone who has the IKE keys (as a quantum computer that broke ECDH would): the
+// IntAuth chain in the AUTH payloads differs, so the server refuses the client's AUTH, or (when it lets it pass) the client refuses the
+// server's. Malformed answers end the attempt.
+static void test_ikev2_addke_tampered() {
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.tamper_intermediate = 1;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.server->intermediates == 1 && v.server->auth_failures == 1);
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Authentication);
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.tamper_intermediate = 2;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.server->intermediates == 1 && v.server->auth_failures == 0);
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() != TunnelError::None);
+  }
+  for (int mode : {3, 4, 5}) {
+    Ikev2ServerConfig cfg = addke_server({36});
+    cfg.tamper_intermediate = mode;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Protocol && !v.server->up);
+    CHECK(v.logged(mode == 5 ? "refused the additional key exchange" : "additional key exchange is malformed"));
+  }
+}
+
+// An IKE SA made with additional key exchanges is replaced by reauthentication (a new IKE_SA_INIT with its IKE_INTERMEDIATE exchanges),
+// not by a CREATE_CHILD_SA rekey that would leave them out.
+static void test_ikev2_addke_rekey() {
+  V2 v(addke_server({36}));
+  v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+  v.set(ipsec::keys::kIkeRekeyTime, "5");
+  CHECK_UP(v);
+  CHECK(v.server->sa_inits == 1);
+  v.bed->run_until([&] { return v.server->sa_inits >= 2 && v.tunnel->state() == TunnelState::Up && v.server->up; }, 30000);
+  CHECK(v.server->sa_inits >= 2 && v.server->ike_rekeys == 0 && v.server->intermediates == 2 && v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->echo(20000));
+}
+
 int main(int argc, char** argv) {
   static const struct {
     const char* name;
@@ -2106,6 +2943,8 @@ int main(int argc, char** argv) {
       {"test_ikev1_parsers", test_ikev1_parsers},
       {"test_identities", test_identities},
       {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
+      {"test_ikev2_split_dns", test_ikev2_split_dns},
+      {"test_ikev2_eap_password_change", test_ikev2_eap_password_change},
       {"test_ikev2_psk_split", test_ikev2_psk_split},
       {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
       {"test_ikev2_rekey_under_traffic", test_ikev2_rekey_under_traffic},
@@ -2119,8 +2958,15 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls13", test_ikev2_eap_tls13},
       {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
+      {"test_ikev2_eap_tls_resumption", test_ikev2_eap_tls_resumption},
+      {"test_ikev2_peap_resumption", test_ikev2_peap_resumption},
+      {"test_ikev2_eap_peap", test_ikev2_eap_peap},
+      {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
+      {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},
+      {"test_ikev2_eap_parsers", test_ikev2_eap_parsers},
       {"test_ikev2_mobike_address_change", test_ikev2_mobike_address_change},
       {"test_ikev2_mobike_refused", test_ikev2_mobike_refused},
+      {"test_ikev2_mobike_server_addresses", test_ikev2_mobike_server_addresses},
       {"test_ikev2_redirect_sa_init", test_ikev2_redirect_sa_init},
       {"test_ikev2_redirect_auth", test_ikev2_redirect_auth},
       {"test_ikev2_redirect_while_connected", test_ikev2_redirect_while_connected},
@@ -2131,6 +2977,13 @@ int main(int argc, char** argv) {
       {"test_ikev2_ipcomp_not_agreed", test_ikev2_ipcomp_not_agreed},
       {"test_lzs", test_lzs},
       {"test_ikev2_ipcomp_lzs", test_ikev2_ipcomp_lzs},
+      {"test_ikev2_addke_parsers", test_ikev2_addke_parsers},
+      {"test_ikev2_mlkem768", test_ikev2_mlkem768},
+      {"test_ikev2_mlkem768_1024", test_ikev2_mlkem768_1024},
+      {"test_ikev2_addke_none", test_ikev2_addke_none},
+      {"test_ikev2_addke_no_intermediate", test_ikev2_addke_no_intermediate},
+      {"test_ikev2_addke_tampered", test_ikev2_addke_tampered},
+      {"test_ikev2_addke_rekey", test_ikev2_addke_rekey},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},

@@ -19,7 +19,9 @@
 // What PPTP, SSTP and L2TP give the PPP engine for EAP-TLS and PEAP (PppEngine::set_eap_tls): this computer's certificate and key (the
 // profile's `cert` with the `private_key` and `key_password` secrets), and the check of the EAP server's certificate: against the profile's
 // `ca` if set (nothing else then), else the system's roots, else the user is asked to trust its fingerprint; it must name
-// eap_server_name (default: the server's host name; "*": any name).
+// eap_server_name (default: the server's host name; "*": any name). TLS sessions are resumed from the manager's cache
+// (TunnelEnvironment::tls_sessions), kept under the profile, the server, the user and a hash of the trust settings (RFC 9190 2.1.2,
+// [MS-PEAP] fast reconnect).
 #pragma once
 #include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Vpn/Eap/EapTlsPeer.hpp"
@@ -47,7 +49,7 @@ class EapTlsSetup final : public eap::IServerCheck {
   PppConfig config_;
   tls::ClientIdentity identity_;
   bool have_identity_ = false;
-  String server_name_, tofu_key_;
+  String server_name_, tofu_key_, session_name_;
 };
 
 }  // namespace network::vpn::ppp

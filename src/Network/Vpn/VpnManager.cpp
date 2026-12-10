@@ -48,7 +48,8 @@ namespace {
 bool same_addresses(const TunnelAddresses& a, const TunnelAddresses& b) {
   bool same = a.ipv4 == b.ipv4 && a.ipv4_prefix == b.ipv4_prefix && a.ipv4_peer == b.ipv4_peer && a.ipv6 == b.ipv6 && a.ipv6_prefix == b.ipv6_prefix &&
               a.dns_count == b.dns_count && a.route_count == b.route_count && a.excluded_count == b.excluded_count &&
-              a.default_route == b.default_route && a.mtu == b.mtu && a.domain_view() == b.domain_view();
+              a.default_route == b.default_route && a.mtu == b.mtu && a.domain_view() == b.domain_view() &&
+              StringView(a.more_domains, a.more_domain_bytes) == StringView(b.more_domains, b.more_domain_bytes);
   for (uint32_t i = 0; same && i < a.dns_count && i < TunnelAddresses::kMaxDns; ++i) same = a.dns[i] == b.dns[i];
   for (uint32_t i = 0; same && i < a.route_count && i < TunnelAddresses::kMaxRoutes; ++i)
     same = a.routes[i].address == b.routes[i].address && a.routes[i].length == b.routes[i].length;
@@ -379,6 +380,7 @@ void VpnManager::begin_attempt() {
   env.trust = trust_;
   env.wall_clock = wall_clock_;
   env.wall_clock_context = wall_clock_context_;
+  env.tls_sessions = &tls_sessions_;
   tunnel_ = factory_ ? factory_(env, factory_context_) : make_tunnel(env);
   if (!tunnel_) [[unlikely]] {
     fail(TunnelError::Internal, "Out of memory.");
@@ -577,7 +579,8 @@ bool VpnManager::build_routing(TunnelRouting* routing, bool up) const {
   cursor = 0;
   const StringView domains = s.get(keys::kDnsDomains);
   while (VpnSettings::next_line(domains, &cursor, &line)) good = routing->add_domain(line) && good;
-  if (a && !s.get_bool(keys::kIgnoreServerDns, false) && !a->domain_view().empty()) good = routing->add_domain(a->domain_view()) && good;
+  if (a && !s.get_bool(keys::kIgnoreServerDns, false))
+    for (uint32_t i = 0, n = a->domain_count(); i < n; ++i) good = routing->add_domain(a->domain_at(i)) && good;
   // (a list too long for the table loses its tail, which is logged; the server stays excluded, being first)
   return good || routing->excluded_count > 0;
 }

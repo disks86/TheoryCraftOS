@@ -40,6 +40,7 @@
 #include "Kernel/Thread.hpp"
 #include "Network/HostTrust.hpp"
 #include "Network/NetworkStackSet.hpp"
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/TunnelInterface.hpp"
 #include "Network/Vpn/VpnControl.hpp"
@@ -153,6 +154,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
 
   // The connection (the VPN thread's own).
   UniquePointer<VpnProfile> profile_;        // the profile being connected (a copy)
+  TlsSessionCache tls_sessions_{allocator_};   // EAP-TLS sessions to resume, in memory only (named by profile: see TunnelEnvironment)
   UniquePointer<IVpnTunnel> tunnel_;
   INetworkStack* transport_ = nullptr;
   INetworkStack* clock_ = nullptr;           // the last transport, for status() on other threads (stacks are never removed)
