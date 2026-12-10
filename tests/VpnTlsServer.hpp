@@ -18,11 +18,14 @@
 
 // A minimal TLS 1.3 server for tests (RFC 8446), over any ITcpSocket: TLS_AES_128_GCM_SHA256 with an X25519 key share, an ECDSA P-256
 // certificate (made here, with a CA of its own: TestPki), no HelloRetryRequest; on request a CertificateRequest (ECDSA P-256 client
-// certificates, whose CertificateVerify is checked), a NewSessionTicket after the handshake, and the exporter (RFC 8446 7.5). It does
+// certificates, whose CertificateVerify is checked), a NewSessionTicket after the handshake, and the exporter (RFC 8446 7.5). With a
+// Tls13Tickets store the tickets are real: a client that offers one (pre_shared_key with psk_dhe_ke, its binder checked) is resumed, with no
+// Certificate or CertificateVerify (RFC 8446 2.2, 4.2.11). It does
 // what a server must for the client in src/Network/Tls to connect, and checks the client's Finished. Built from the RFC on the crypto primitives and the
 // record layer (tls::RecordProtection), not on the client's handshake code.
 #pragma once
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 #include "Crypto/Aead.hpp"
@@ -132,6 +135,12 @@ struct TestPki {
 
 // ---- the server
 
+// The tickets a TLS 1.3 server issued (ticket -> its PSK, RFC 8446 4.6.1), kept across connections; the test owns it.
+struct Tls13Tickets {
+  std::map<std::vector<uint8_t>, std::vector<uint8_t>> psk_by_ticket;
+  int issued = 0, resumptions = 0, refused = 0;
+};
+
 struct TlsServer {
   enum class State { Hello, ClientFinished, Open, Failed, Closed };
   SharedPointer<ITcpSocket> tcp;
@@ -146,6 +155,10 @@ struct TlsServer {
   bool replay_next = false;   // send the next application record twice
   bool request_client_certificate = false;   // send a CertificateRequest (ecdsa_secp256r1_sha256)
   bool send_ticket = false;                  // a NewSessionTicket once the client's Finished checks out
+  Tls13Tickets* tickets = nullptr;           // with send_ticket: real tickets, kept here, and resumed when a client offers one
+  bool refuse_resumption = false;            // a full handshake whatever ticket the client offers
+  bool resumed = false;                      // this connection resumed a ticket (no certificate was sent)
+  uint8_t master_secret[32] = {};
   std::vector<uint8_t> client_certificate;   // the client's leaf, once its CertificateVerify checked out
   std::vector<uint8_t> client_handshake;     // the client's second flight, collected until whole messages are there
   uint8_t exporter_master[32] = {};
@@ -252,10 +265,18 @@ struct TlsServer {
     const size_t ext_end = at + 2 + ((m[at] << 8) | m[at + 1]);
     at += 2;
     const uint8_t* client_share = nullptr;
+    std::vector<uint8_t> psk;   // the ticket's, when the client offered one we issued and its binder checks out
+    bool psk_dhe_ke = false;
     while (at + 4 <= ext_end) {
       const uint16_t type = static_cast<uint16_t>((m[at] << 8) | m[at + 1]);
       const size_t length = (m[at + 2] << 8) | m[at + 3];
-      if (type == 0x0033) {
+      if (at + 4 + length > ext_end || ext_end > m.size()) return fail("a malformed ClientHello extension");
+      if (type == 0x002D) {   // psk_key_exchange_modes
+        for (size_t k = at + 5; k < at + 4 + length; ++k) psk_dhe_ke |= m[k] == 1;
+      } else if (type == 0x0029) {   // pre_shared_key: identities, then binders; it is the last extension (RFC 8446 4.2.11)
+        if (at + 4 + length != ext_end) return fail("pre_shared_key is not the last extension");
+        if (!parse_pre_shared_key(m, at + 4, at + 4 + length, psk_dhe_ke, &psk)) return;
+      } else if (type == 0x0033) {
         for (size_t k = at + 6; k + 4 <= at + 4 + length;) {
           const uint16_t group = static_cast<uint16_t>((m[k] << 8) | m[k + 1]);
           const size_t kl = (m[k + 2] << 8) | m[k + 3];
@@ -266,6 +287,8 @@ struct TlsServer {
       at += 4 + length;
     }
     if (!aes128 || !client_share) return fail("the client offers nothing this server does");
+    resumed = !psk.empty();
+    if (resumed) ++tickets->resumptions;
     uint8_t priv[32], pub[32], shared[32], server_random[32];
     (void)random->fill(ByteView(priv));
     (void)random->fill(ByteView(server_random));
@@ -278,6 +301,7 @@ struct TlsServer {
     sh.insert(sh.end(), {0x13, 0x01, 0x00});
     std::vector<uint8_t> ext = {0x00, 0x2B, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x24, 0x00, 0x1D, 0x00, 0x20};
     ext.insert(ext.end(), pub, pub + 32);
+    if (resumed) ext.insert(ext.end(), {0x00, 0x29, 0x00, 0x02, 0x00, 0x00});   // selected_identity 0
     put16(sh, static_cast<uint32_t>(ext.size()));
     sh.insert(sh.end(), ext.begin(), ext.end());
     const auto sh_message = handshake(2, sh);
@@ -288,7 +312,8 @@ struct TlsServer {
     const uint8_t zeros[32] = {};
     uint8_t early[32], derived[32], empty_hash[32], hash[32];
     crypto::hash(crypto::HashKind::Sha256, ConstByteView(), empty_hash);
-    crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(zeros), ConstByteView(zeros), early);
+    if (resumed) crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(zeros), ConstByteView(psk.data(), psk.size()), early);
+    else crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(zeros), ConstByteView(zeros), early);
     (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(early), "derived", ConstByteView(empty_hash), derived);
     crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(derived), ConstByteView(shared), handshake_secret);
     transcript_hash(hash);
@@ -303,8 +328,15 @@ struct TlsServer {
       flight.insert(flight.end(), message.begin(), message.end());
     };
     add(handshake(8, {0x00, 0x00}));
-    if (request_client_certificate)   // context empty; signature_algorithms: ecdsa_secp256r1_sha256
+    if (request_client_certificate && !resumed)   // context empty; signature_algorithms: ecdsa_secp256r1_sha256
       add(handshake(13, {0x00, 0x00, 0x08, 0x00, 0x0D, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03}));
+    if (!resumed) certificate_and_verify(add);
+    finish_flight(add, flight, empty_hash);
+  }
+
+  template <typename Add>
+  void certificate_and_verify(Add& add) {
+    uint8_t hash[32];
     std::vector<uint8_t> cert = {0x00};
     std::vector<uint8_t> list;
     put24(list, static_cast<uint32_t>(pki->server_der.size()));
@@ -324,6 +356,12 @@ struct TlsServer {
     put16(cv, static_cast<uint32_t>(signature.size()));
     cv.insert(cv.end(), signature.begin(), signature.end());
     add(handshake(15, cv));
+  }
+
+  template <typename Add>
+  void finish_flight(Add& add, std::vector<uint8_t>& flight, const uint8_t empty_hash[32]) {
+    const uint8_t zeros[32] = {};
+    uint8_t hash[32];
     transcript_hash(hash);
     uint8_t finished_key[32], verify[32];
     (void)network::tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(server_hs), "finished", ConstByteView(), ByteView(finished_key));
@@ -331,15 +369,57 @@ struct TlsServer {
     add(handshake(20, std::vector<uint8_t>(verify, verify + 32)));
     send_record(network::tls::kHandshake, flight);
     // Application secrets (from the transcript up to the server's Finished).
-    uint8_t derived2[32], master[32];
-    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(handshake_secret), "derived", ConstByteView(empty_hash), derived2);
+    uint8_t derived2[32];
+    uint8_t* const master = master_secret;
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(handshake_secret), "derived", ConstByteView(empty_hash, 32), derived2);
     crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(derived2), ConstByteView(zeros), master);
     transcript_hash(hash);
-    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "c ap traffic", ConstByteView(hash), client_ap);
-    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "s ap traffic", ConstByteView(hash), server_ap);
-    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "exp master", ConstByteView(hash), exporter_master);
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master, 32), "c ap traffic", ConstByteView(hash), client_ap);
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master, 32), "s ap traffic", ConstByteView(hash), server_ap);
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master, 32), "exp master", ConstByteView(hash), exporter_master);
     set(tx, server_ap);
     state = State::ClientFinished;
+  }
+
+  // pre_shared_key in a ClientHello (RFC 8446 4.2.11): identities<7..2^16-1> of (identity<1..2^16-1>, obfuscated_ticket_age u32), binders<33..2^16-1>
+  // of PskBinderEntry<32..255>. The first identity is taken when it is a ticket this server issued, the client allows psk_dhe_ke, and its binder
+  // (HMAC over the ClientHello up to the binders, with the binder key of the PSK, 4.2.11.2) checks out. False if the extension is malformed or
+  // the binder is wrong (the connection has failed).
+  bool parse_pre_shared_key(const std::vector<uint8_t>& m, size_t at, size_t end, bool psk_dhe_ke, std::vector<uint8_t>* psk) {
+    if (at + 2 > end) return fail("a malformed pre_shared_key"), false;
+    const size_t identities_end = at + 2 + ((m[at] << 8) | m[at + 1]);
+    if (identities_end + 2 > end) return fail("a malformed pre_shared_key"), false;
+    std::vector<uint8_t> first;
+    for (size_t k = at + 2; k < identities_end;) {
+      if (k + 2 > identities_end) return fail("a malformed pre_shared_key"), false;
+      const size_t n = (m[k] << 8) | m[k + 1];
+      if (n == 0 || k + 2 + n + 4 > identities_end) return fail("a malformed pre_shared_key"), false;
+      if (first.empty()) first.assign(m.begin() + k + 2, m.begin() + k + 2 + n);
+      k += 2 + n + 4;
+    }
+    const size_t binders_at = identities_end;   // the ClientHello up to here is what the binders cover
+    const size_t binders_end = binders_at + 2 + ((m[binders_at] << 8) | m[binders_at + 1]);
+    if (binders_end != end || binders_at + 3 > end) return fail("a malformed pre_shared_key"), false;
+    const size_t binder_length = m[binders_at + 2];
+    if (binder_length < 32 || binders_at + 3 + binder_length > end) return fail("a malformed pre_shared_key"), false;
+    if (!tickets || refuse_resumption || !psk_dhe_ke || first.empty()) return true;
+    const auto it = tickets->psk_by_ticket.find(first);
+    if (it == tickets->psk_by_ticket.end() || binder_length != 32) {
+      ++tickets->refused;
+      return true;   // (not ours: a full handshake)
+    }
+    const uint8_t zeros[32] = {};
+    uint8_t early[32], empty_hash[32], binder_key[32], finished_key[32], hash[32], expected[32];
+    crypto::hkdf_extract(crypto::HashKind::Sha256, ConstByteView(zeros), ConstByteView(it->second.data(), it->second.size()), early);
+    crypto::hash(crypto::HashKind::Sha256, ConstByteView(), empty_hash);
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(early), "res binder", ConstByteView(empty_hash), binder_key);
+    (void)network::tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(binder_key), "finished", ConstByteView(), ByteView(finished_key));
+    crypto::hash(crypto::HashKind::Sha256, ConstByteView(m.data(), binders_at), hash);
+    crypto::hmac(crypto::HashKind::Sha256, ConstByteView(finished_key), ConstByteView(hash), expected);
+    if (memcmp(expected, m.data() + binders_at + 3, 32) != 0) return fail("the PSK binder is wrong"), false;
+    *psk = it->second;
+    tickets->psk_by_ticket.erase(it);   // (a ticket is used once)
+    return true;
   }
 
   // RFC 8446 7.5: HKDF-Expand-Label(Derive-Secret(exporter_master, label, ""), "exporter", Hash(context), length). (Written out here
@@ -418,11 +498,24 @@ struct TlsServer {
     (void)network::tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(client_hs), "finished", ConstByteView(), ByteView(finished_key));
     crypto::hmac(crypto::HashKind::Sha256, ConstByteView(finished_key), ConstByteView(hash), verify);
     if (memcmp(verify, m.data() + 4, 32) != 0) return fail("the client's Finished is wrong");
+    transcript.insert(transcript.end(), m.begin(), m.end());
     set(rx, client_ap);
     state = State::Open;
     if (send_ticket) {   // lifetime 7200, age_add, nonce "n", ticket of 16 bytes, no extensions
+      std::vector<uint8_t> ticket(16, 0xAB);
+      if (tickets) {   // a ticket of its own, whose PSK (RFC 8446 4.6.1) is remembered
+        (void)random->fill(ByteView(ticket.data(), ticket.size()));
+        uint8_t res_master[32];
+        std::vector<uint8_t> psk(32);
+        transcript_hash(hash);
+        (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master_secret), "res master", ConstByteView(hash), res_master);
+        const uint8_t nonce = 'n';
+        (void)network::tls::hkdf_expand_label(crypto::HashKind::Sha256, ConstByteView(res_master), "resumption", ConstByteView(&nonce, 1), ByteView(psk.data(), psk.size()));
+        tickets->psk_by_ticket[ticket] = psk;
+        ++tickets->issued;
+      }
       std::vector<uint8_t> t = {0x00, 0x00, 0x1C, 0x20, 0x11, 0x22, 0x33, 0x44, 0x01, 'n', 0x00, 0x10};
-      t.insert(t.end(), 16, 0xAB);
+      t.insert(t.end(), ticket.begin(), ticket.end());
       t.insert(t.end(), {0x00, 0x00});
       send_record(network::tls::kHandshake, handshake(4, t));
     }
