@@ -20,10 +20,12 @@
 //
 //   1. HTTPS to the server (TLS, the profile's `ca`, else the system's roots, else the user confirms the certificate's fingerprint, or a
 //      `servercert` pin), and the XML "aggregate authentication": <config-auth type="init"> to the group URL, then one <auth> form after
-//      another (group choice, user name, password, a second password, a one-time code, ...) until the server answers with a session
-//      cookie (Set-Cookie webvpn=..., <session-token>).
+//      another (group choice, user name, password, a second password for groups that sign in twice, a one-time code, a SAML single
+//      sign-on in the web browser, ...) until the server answers with a session cookie (Set-Cookie webvpn=..., <session-token>). A server
+//      that does not speak it gets the legacy sign-in: a GET of the group URL and its bare <auth> forms posted as HTML forms. HTTP Basic
+//      authentication (a 401 with WWW-Authenticate: Basic) is answered with the user and password.
 //   2. CONNECT /CSCOSSLC/tunnel with the cookie: the server answers with the addresses, routes, DNS and timers in X-CSTP-* headers, and the
-//      connection becomes CSTP: IP packets framed "STF\1" with keepalives, dead peer detection and optional deflate compression.
+//      connection becomes CSTP: IP packets framed "STF\1" with keepalives, dead peer detection and LZ4, LZS or deflate compression.
 //   3. DTLS for the packets when the server offers it: the legacy Cisco DTLS (an abbreviated handshake resuming the session whose master
 //      secret this end sent in X-DTLS-Master-Secret, DTLS 0.9 or 1.2) or ocserv's PSK-NEGOTIATE (DTLS 1.2 with a key exported from the
 //      HTTPS session). CSTP carries the packets until DTLS is up and whenever it fails.
@@ -55,8 +57,15 @@ constexpr const char* kUserAgent = "user_agent";
 constexpr const char* kOs = "os";
 // "1": never use DTLS, everything over CSTP (TCP). Default "0".
 constexpr const char* kDisableDtls = "disable_dtls";
-// "0": do not offer deflate compression of CSTP packets. Default "1".
+// The compression offered for the packets (openconnect's --compression): "stateless" (default, as openconnect): LZ4 and LZS, on CSTP and
+// DTLS ("X-CSTP-Accept-Encoding: oc-lz4,lzs", the same for DTLS); "all": deflate on CSTP as well ("oc-lz4,lzs,deflate"); "none" (or "0";
+// openconnect's --no-compression): nothing. ("1" means "all".) The server picks one per channel; packets go compressed when that makes
+// them smaller.
 constexpr const char* kCompression = "compression";
+// "0": do not offer single sign-on (openconnect's --no-external-auth): the server then signs in with its forms only. Default "1": a SAML
+// sign-in opens the login page in the system's web browser (with cookies of its own) and takes the token cookie when the page reaches
+// the server's final address; with no browser to show it, the token is asked for (pasted from another browser).
+constexpr const char* kSingleSignOn = "sso";
 // Accept the server's certificate only if it matches this pin, whatever authority signed it (openconnect's --servercert):
 // "pin-sha256:<base64 SHA-256 of the SubjectPublicKeyInfo>", "sha256:<hex SHA-256 of the certificate>", "sha1:<hex SHA-1 of the
 // certificate>" or bare hex (40 or 64 digits; colons allowed). Several pins may be given, one per line. "" (default): no pin.

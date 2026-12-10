@@ -760,7 +760,7 @@ for t in "${WANTED[@]}"; do
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
                    src/Network/Vpn/VpnTypes.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/IpPacket.cpp src/Network/Vpn/TunnelInterface.cpp \
                    src/Network/Vpn/OpenConnect/*.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp \
-                   src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Crypto/*.cpp src/Media/Zlib.cpp src/Presentation/Xml.cpp ;;
+                   src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Crypto/*.cpp src/Media/Zlib.cpp src/Media/Lzs.cpp src/Media/Lz4.cpp src/Presentation/Xml.cpp ;;
     VpnPppTest) build_and_run VpnPppTest tests/VpnPppTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
                    src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \
                    src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp \
