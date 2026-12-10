@@ -69,4 +69,35 @@ class PacketDeflater {
   uint16_t chain_[kMaxInput];
 };
 
+// Raw deflate (RFC 1951) of a stream of messages that share one compression context, each ended by a sync flush (what zlib's deflate() with
+// Z_SYNC_FLUSH gives, the way AnyConnect's CSTP deflate sends every packet): a non-final fixed-Huffman block (or a stored block, when that is
+// smaller) whose matches may reach back into the messages before, at most 2^window_bits bytes, then the empty stored block of the flush. The
+// receiver inflates each with inflate_message(), the earlier messages' output as its history. No allocation per message after the first.
+class StreamDeflater {
+ public:
+  static constexpr uint32_t kMaxInput = 65535;
+  explicit StreamDeflater(allocators::IAllocator& allocator, uint32_t window_bits = 15);
+  ~StreamDeflater();
+  StreamDeflater(const StreamDeflater&) = delete;
+  StreamDeflater& operator=(const StreamDeflater&) = delete;
+  // Forgets the context (a new stream).
+  void reset();
+  // `in` into `out` (cleared first), the flush's 00 00 FF FF included. The message joins the context only with commit(): a message that is
+  // not sent compressed after all must not be committed, as the receiver never saw it. False if `in` is larger than kMaxInput or memory ran out.
+  [[nodiscard]] bool compress(ConstByteView in, ByteBuffer* out, uint32_t level = 6);
+  // The message of the last compress() went out: later messages may refer to it.
+  void commit();
+  uint32_t window() const { return window_; }
+
+ private:
+  static constexpr uint32_t kHashBits = 12;
+  allocators::IAllocator& allocator_;
+  uint32_t window_ = 0;
+  ByteBuffer data_;              // the context (the last window_ bytes committed), then the message being compressed
+  uint32_t history_ = 0;         // bytes of context at the front of data_
+  uint32_t pending_ = 0;         // bytes of the last compress()'s message after them (0: nothing to commit)
+  int32_t head_[1u << kHashBits];
+  ArrayView<int32_t> chain_;     // window_ + kMaxInput entries, made by the first compress()
+};
+
 }  // namespace media
