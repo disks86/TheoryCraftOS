@@ -49,6 +49,7 @@ struct Picture {
   uint64_t reported = 0;                          // the fence's value the desktop was last told of
   bool fresh = false;                             // presented since the desktop was last told (a picture without a fence, or a new one)
   bool rgba = false;
+  bool leaving = false;                           // its window went: told to the desktop (take_changed_locked), which reads it into the surface (read_gone)
 };
 
 constexpr uint32_t kPictures = 64;
@@ -216,6 +217,7 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   p->pid = pid;
   p->kernel = &kernel;
   p->rgba = rgba;
+  p->leaving = false;      // (shown again before the desktop read it back: it stays)
   gdi::set_window_surface_pictured(surface, true);
   return status::kSuccess;
 }
@@ -318,20 +320,44 @@ void materialize_locked(uint32_t top) {
   drop(*p);
 }
 
-uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
-  uint32_t n = 0;
+void read_gone(const Gone& gone) {
+  allocators::IAllocator* a = system_allocator();
+  if (!a) [[unlikely]] return;
+  Fetched f(*a);
+  fetch(gone.lent.shown, gone.lent.image, gone.lent.kernel, gone.lent.rgba, &f);      // (waits for the device: before the lock is taken)
+  {
+    user_misc::SystemLock lock;
+    Picture* p = find(gone.top);
+    // (presented into again meanwhile, read by GDI, or its program ended: then it is not this one any more, or not leaving)
+    if (p && p->leaving && p->image.get() == gone.lent.image.get() && p->shown.get() == gone.lent.shown.get()) {
+      put_locked(p->window, f);
+      drop(*p);
+    }
+  }
+  done(f);
+}
+
+uint32_t take_changed_locked(ArrayView<uint32_t> tops, ArrayView<Gone> gone, uint32_t* gone_count) {
+  uint32_t n = 0, g = 0;
   for (Picture& p : table()) {
     if (p.top == 0) continue;
     uint32_t top = 0, surface = 0;
     gdi::Rect client;
     if (!user::window_picture_place_locked(p.window, &top, &surface, &client) || top != p.top) {
-      // (the window went, hid, or is drawn another way now: what it showed last goes into its surface, if it still has one)
-      const uint32_t was = p.top;
-      read_into_surface(p);
-      drop(p);
-      if (n < tops.size()) tops[n++] = was;
+      // (the window went, hid, or is drawn another way now: what it showed last goes into its surface, if it still has one - read from the device by the
+      // caller, once it has let go of the lock)
+      if (p.leaving || g == gone.size()) continue;      // (being read; or told by the next call)
+      p.leaving = true;
+      Gone& out = gone[g++];
+      out = Gone();
+      out.top = p.top;
+      out.lent.image = p.image;
+      out.lent.shown = p.shown;
+      out.lent.kernel = p.kernel;
+      out.lent.rgba = p.rgba;
       continue;
     }
+    p.leaving = false;      // (back where it was before it was read)
     if (surface != p.surface) {      // (the surface was made again: the mark with it)
       p.surface = surface;
       gdi::set_window_surface_pictured(surface, true);
@@ -343,6 +369,7 @@ uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
     p.reported = value;
     tops[n++] = p.top;
   }
+  *gone_count = g;
   return n;
 }
 

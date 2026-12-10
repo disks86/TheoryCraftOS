@@ -1683,7 +1683,10 @@ bool ObjectManager::security_set(StringView path, ConstByteView descriptor, uint
     if (e.used) in_use += e.size;
     if (!e.used && !slot) slot = &e;
   }
-  if (!slot || in_use + descriptor.size() > kMaxSecurityBytes) return false;
+  if (!slot || in_use + descriptor.size() > kMaxSecurityBytes) [[unlikely]] {
+    ++security_refused_;
+    return false;
+  }
   Optional<String> key;
   if (!slot->used && !copy_name(allocator_, path, &key)) [[unlikely]] return false;
   uint8_t* bytes = nullptr;
@@ -1711,6 +1714,20 @@ uint32_t ObjectManager::security_get(StringView path, ByteView out, uint8_t kind
     return e.size;
   }
   return 0;
+}
+
+ObjectManager::SecurityUse ObjectManager::security_use() {
+  Locked hold(sync_);
+  SecurityUse use;
+  use.refused = security_refused_;
+  use.capacity = kMaxSecurity;
+  if (!security_) return use;
+  for (uint32_t i = 0; i < kMaxSecurity; ++i) {
+    const uint32_t used = security_[i].used;
+    use.entries += used;
+    use.bytes += used ? security_[i].size : 0;
+  }
+  return use;
 }
 
 uint32_t ObjectManager::security_size(StringView path, uint8_t kind) {

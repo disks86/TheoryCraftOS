@@ -364,6 +364,13 @@ class ObjectManager {
   bool security_set(StringView path, ConstByteView descriptor, uint8_t kind = kBlobSecurity);
   uint32_t security_get(StringView path, ByteView out, uint8_t kind = kBlobSecurity);      // the size of the descriptor written to `out`, 0 if the node has none or it does not fit
   uint32_t security_size(StringView path, uint8_t kind = kBlobSecurity);      // the size of the descriptor kept, 0 if none
+  // How much of the table is in use (of kMaxSecurity entries and kMaxSecurityBytes): a full one refuses security_set(), and with it new tokens and
+  // changes to them. `refused`: how often that happened so far.
+  struct SecurityUse {
+    uint32_t entries = 0, capacity = 0, refused = 0;
+    uint64_t bytes = 0;
+  };
+  SecurityUse security_use();
   void security_erase(StringView path, uint8_t kind);      // the node keeps no blob of that kind any more
   static constexpr uint32_t kMaxSecurityBlob = 16384, kMaxSecurityBytes = 4u << 20;      // the longest blob, and all of them together
   static constexpr uint32_t kMaxExtendedAttributesBlob = 65536;      // (the most extended attributes NTFS keeps on one file)
@@ -715,6 +722,7 @@ class ObjectManager {
   void free_security_table();      // (the manager's destructor)
   void forget_object_security_locked(uint32_t id);
   SecurityEntry* security_ = nullptr;      // kMaxSecurity of them, made with the first
+  uint32_t security_refused_ = 0;         // security_set() calls that found no room (under sync_)
   struct LinkEntry;
   LinkEntry* links_ = nullptr;      // kMaxLinkTexts of them, made with the first
   struct ImageEntry;
