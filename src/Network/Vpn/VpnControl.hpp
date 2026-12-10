@@ -47,6 +47,12 @@ class IVpnPrompter {
     (void)connection, (void)title, (void)login_url, (void)final_url, (void)token_cookie, (void)error_cookie, (void)value;
     return WebSignInResult::NoBrowser;
   }
+  // The same, giving back the final page's source (see ISecretSource::web_sign_in_page).
+  virtual WebSignInResult web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                           String* page) {
+    (void)connection, (void)title, (void)login_url, (void)final_url, (void)marker, (void)page;
+    return WebSignInResult::NoBrowser;
+  }
 
  protected:
   IVpnPrompter() = default;

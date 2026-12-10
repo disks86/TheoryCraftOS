@@ -93,6 +93,13 @@ struct TestSecrets final : ISecretSource {
       (void)value->assign(StringView(web_value.c_str(), web_value.size()));
     return web_result;
   }
+  // The final-page sign-in (web_sign_in_page): the same result, web_value is the page; asked as "page:login|final|marker".
+  WebSignInResult web_sign_in_page(StringView, StringView login, StringView final_url, StringView marker, String* page) override {
+    web_asked.push_back("page:" + std::string(login.data(), login.size()) + "|" + std::string(final_url.data(), final_url.size()) + "|" +
+                        std::string(marker.data(), marker.size()));
+    if (web_result == WebSignInResult::Done) (void)page->assign(StringView(web_value.c_str(), web_value.size()));
+    return web_result;
+  }
 
   // A secret the user changed (an expired password): replaced in the table if it was there, as the vault does with a saved one.
   std::vector<std::string> updated;

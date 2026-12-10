@@ -830,12 +830,25 @@ bool VpnConnections::confirm_identity(StringView connection, StringView key, con
 
 vpn::WebSignInResult VpnConnections::web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token_cookie,
                                                  StringView error_cookie, String* value) {
+  return start_web_sign_in(connection, title, login_url, final_url, token_cookie, error_cookie, false, value);
+}
+
+vpn::WebSignInResult VpnConnections::web_sign_in_page(StringView connection, StringView title, StringView login_url, StringView final_url, StringView marker,
+                                                      String* page) {
+  if (marker.empty()) [[unlikely]] return vpn::WebSignInResult::Cancelled;
+  return start_web_sign_in(connection, title, login_url, final_url, marker, StringView(), true, page);
+}
+
+// (on the VPN thread: posts the sign-in and waits for watch_sign_in() to answer it)
+vpn::WebSignInResult VpnConnections::start_web_sign_in(StringView connection, StringView title, StringView login_url, StringView final_url, StringView token,
+                                                       StringView error_cookie, bool page, String* value) {
   kernel::ScopedMutex lock(prompt_lock_);
   if (!sign_in_setup_ || !prompt_manager_) return vpn::WebSignInResult::NoBrowser;
   if (closing_ || question_ != Question::None) [[unlikely]] return vpn::WebSignInResult::Cancelled;
   if (!q_connection_.assign(connection) || !q_title_.assign(title) || !q_login_.assign(login_url) || !q_final_.assign(final_url) ||
-      !q_token_cookie_.assign(token_cookie) || !q_error_cookie_.assign(error_cookie)) [[unlikely]]
+      !q_token_cookie_.assign(token) || !q_error_cookie_.assign(error_cookie)) [[unlikely]]
     return vpn::WebSignInResult::Cancelled;
+  q_page_ = page;
   web_result_ = vpn::WebSignInResult::Cancelled;
   const bool accepted = post_question(Question::WebSignIn);
   vpn::WebSignInResult result = accepted ? web_result_ : web_result_ == vpn::WebSignInResult::NoBrowser ? vpn::WebSignInResult::NoBrowser : vpn::WebSignInResult::Cancelled;
@@ -875,10 +888,11 @@ bool VpnConnections::show_sign_in() {
 void VpnConnections::watch_sign_in() {
   if (!sign_in_) return;
   WebBrowser& web = *sign_in_;
-  bool ours;
+  bool ours, page = false;
   {
     kernel::ScopedMutex lock(prompt_lock_);
     ours = question_ == Question::WebSignIn && question_shown_ && !answered_;
+    page = q_page_;
   }
   if (!ours) {   // (answered elsewhere: a disconnect, the VPN going away)
     end_sign_in();
@@ -894,6 +908,26 @@ void VpnConnections::watch_sign_in() {
     return;
   }
   if (web.loading() || !web.address().starts_with(q_final_.view())) return;
+  if (page) {   // (web_sign_in_page: the result is in the page itself, once a page there holds the marker)
+    ByteBuffer source(allocator());
+    if (!web.copy_page_source(&source, vpn::kMaxSignInPage)) return;
+    const StringView text(source.view());
+    if (!text.contains(q_token_cookie_.view())) return;   // (not yet: an intermediate page on the same server)
+    bool accepted;
+    {
+      kernel::ScopedMutex lock(prompt_lock_);
+      answer_.wipe();
+      web_result_ = vpn::WebSignInResult::Done;
+      accepted = answer_.assign(text);
+      if (!accepted) [[unlikely]] web_result_ = vpn::WebSignInResult::Cancelled;
+      answer_accepted_ = accepted;
+      answered_ = true;
+    }
+    source.writable_view().fill(0);
+    end_sign_in();
+    prompt_cv_.notify_all();
+    return;
+  }
   // The cookies the final page's server set, as a request to it would carry them
   browser::WebUrl url(allocator());
   String header(allocator());

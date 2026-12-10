@@ -183,6 +183,9 @@ class WebBrowser : public gui::Frame {
   bool can_save() const { return dialog_ && fs_ && !current_.empty() && saved_.size() > 0; }
   // File > Save Page As: asks for a name (offering the page's, in the Downloads folder) and writes the page as it came.
   void ask_save();
+  // The page shown as it came from the server (what Save Page As writes), at most `limit` bytes, appended to *out. False if it is longer
+  // or memory ran out. (A VPN's single sign-on reads its token from the final page this way.)
+  [[nodiscard]] bool copy_page_source(ByteBuffer* out, uint64_t limit);
   bool can_go_back() const { return history_.can_go(-1); }
   bool can_go_forward() const { return history_.can_go(1); }
   // Puts an address in the address box without opening it (a restored session shows it so; the user presses Go).

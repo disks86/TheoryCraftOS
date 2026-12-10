@@ -22,9 +22,9 @@
 namespace network::vpn {
 
 namespace {
-constexpr const char* kNames[kVpnProtocolCount] = {"WireGuard", "OpenVPN", "IKEv2", "L2TP/IPsec", "SSTP", "PPTP", "Cisco AnyConnect", "Fortinet SSL VPN"};
-constexpr const char* kKeys[kVpnProtocolCount] = {"wireguard", "openvpn", "ikev2", "l2tp", "sstp", "pptp", "openconnect", "fortinet"};
-constexpr uint16_t kPorts[kVpnProtocolCount] = {51820, 1194, 500, 500, 443, 1723, 443, 443};
+constexpr const char* kNames[kVpnProtocolCount] = {"WireGuard", "OpenVPN", "IKEv2", "L2TP/IPsec", "SSTP", "PPTP", "Cisco AnyConnect", "Fortinet SSL VPN", "GlobalProtect"};
+constexpr const char* kKeys[kVpnProtocolCount] = {"wireguard", "openvpn", "ikev2", "l2tp", "sstp", "pptp", "openconnect", "fortinet", "globalprotect"};
+constexpr uint16_t kPorts[kVpnProtocolCount] = {51820, 1194, 500, 500, 443, 1723, 443, 443, 443};
 }  // namespace
 
 const char* protocol_name(VpnProtocol protocol) {
