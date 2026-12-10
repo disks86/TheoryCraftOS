@@ -891,6 +891,7 @@ add_executable(BOOTX64
   src/Media/Xxh3.cpp
   src/Media/Xz.cpp
   src/Media/Lz4.cpp
+  src/Media/Lzs.cpp
   src/Media/Lzo.cpp
   src/Media/Image/Png.cpp
   src/Media/Image/Jpeg.cpp

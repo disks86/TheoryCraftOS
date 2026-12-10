@@ -51,8 +51,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
-  redirects in 5 minutes end the attempt. IPComp (RFC 3173 with DEFLATE) is off unless `ipcomp` is 1; packets of 90 bytes or more go
-  compressed when that makes them smaller, and only DEFLATE is offered (no LZS or LZJH). With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
+  redirects in 5 minutes end the attempt. IPComp (RFC 3173) is off unless `ipcomp` is 1; packets of 90 bytes or more go
+  compressed when that makes them smaller. DEFLATE (RFC 2394) and LZS (RFC 2395) are offered, in the order `ipcomp_transforms` gives
+  (default `deflate,lzs`); LZJH (RFC 3051) is not, since it is defined only by ITU-T V.44, which is not available here. With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
   new address or another network moves the SAs with UPDATE_SA_ADDRESSES; without it the tunnel ends as soon as the address changes and
   the manager connects again at once. The server's ADDITIONAL addresses are logged but not used: the tunnel stays on the server
   address it was given (or redirected to), the one the manager keeps out of the tunnel. EAP-TLS does not resume TLS sessions; its server certificate is checked

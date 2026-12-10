@@ -34,11 +34,12 @@
 //                 in the first or last IKE_AUTH answer (once the server's AUTH is verified) or in an INFORMATIONAL request while
 //                 connected sends the connection to the gateway it names (an address, or a name looked up through env.locator), with
 //                 REDIRECTED_FROM; at most 5 redirects in 5 minutes. The new gateway must prove the configured identity.
-//   IPComp        (RFC 3173, DEFLATE as RFC 2394 says, negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the profile asks for it:
-//                 inner packets of 90 bytes or more that DEFLATE makes smaller travel compressed (ESP next header 108); the rest, and
-//                 what the server does not compress, as they are.
+//   IPComp        (RFC 3173 with DEFLATE, RFC 2394, or LZS, RFC 2395; negotiated with IPCOMP_SUPPORTED, RFC 7296 2.22) when the
+//                 profile asks for it: inner packets of 90 bytes or more that the agreed method makes smaller travel compressed (ESP
+//                 next header 108); the rest, and what the server does not compress, as they are. LZJH (RFC 3051) is not offered.
 // Not done: the server's ADDITIONAL_*_ADDRESS lists are read but not used: the manager keeps only the server this end talks to out of
 // the tunnel, so this end never moves to another one by itself (a redirect is how a server sends it elsewhere).
+#include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsSocket.hpp"
@@ -117,6 +118,8 @@ constexpr uint64_t kRedirectPeriodMs = 300000;
 // IPComp: packets smaller than this are not worth compressing (Linux's DEFLATE threshold); CPIs this end picks (RFC 3173 3.3: 256-61439).
 constexpr uint32_t kIpcompThreshold = 90;
 constexpr uint32_t kCpiFirst = 256, kCpiLast = 61439;
+constexpr uint32_t kMaxIpcompTransforms = 2;
+const char* ipcomp_name(uint8_t transform) { return transform == kIpcompLzs ? "LZS" : "DEFLATE"; }
 
 // The gateway of a REDIRECT or REDIRECTED_FROM notify (RFC 5685 9.2): its identity, and the nonce after it (REDIRECT in IKE_SA_INIT).
 struct Gateway {
@@ -210,7 +213,8 @@ struct IkeSa {
 struct ChildSa {
   EspSa in, out;   // in.spi(): this end's SPI; out.spi(): the server's
   Suite suite;
-  uint16_t cpi_in = 0, cpi_out = 0;   // IPComp (DEFLATE): this end's CPI and the server's; 0: none
+  uint16_t cpi_in = 0, cpi_out = 0;   // IPComp: this end's CPI and the server's; 0: none
+  uint8_t ipcomp = 0;                 // the agreed IPComp transform (kIpcompDeflate, kIpcompLzs)
   uint64_t created_ms = 0, rekey_at_ms = 0;
 };
 
@@ -285,8 +289,10 @@ class Ikev2Tunnel final : public IVpnTunnel {
   void follow_redirect(const Gateway& gateway);
   uint16_t new_cpi();
   bool offer_ipcomp(ChainBuilder& chain, uint16_t cpi);
-  int ipcomp_chosen(const Payloads& p, uint16_t* cpi) const;
-  bool use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi);
+  int ipcomp_chosen(const Payloads& p, uint16_t* cpi, uint8_t* transform) const;
+  bool use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi, uint8_t transform);
+  bool ipcomp_compress(const ChildSa& child, ConstByteView packet);
+  bool ipcomp_decompress(const ChildSa& child, ConstByteView data);
   bool complete_child(const Payloads& p);
   bool check_server(const Payloads& p, bool msk_auth);
   bool auth_octets(const IkeSa& sa, bool ours, ConstByteView id_body, ByteBuffer* out);
@@ -395,7 +401,10 @@ class Ikev2Tunnel final : public IVpnTunnel {
   uint32_t redirects_ = 0;
   // IPComp
   uint16_t initial_child_cpi_ = 0;
+  uint8_t ipcomp_transforms_[kMaxIpcompTransforms] = {};   // what this end offers and takes, best first
+  uint32_t ipcomp_transform_count_ = 0;
   UniquePointer<media::PacketDeflater> deflater_;
+  UniquePointer<media::LzsCompressor> lzs_;
 
   // SAs
   UniquePointer<IkeSa> ike_, old_ike_;
@@ -482,6 +491,26 @@ bool Ikev2Tunnel::configure() {
   rsa_pss_ = s.get_bool(ipsec::keys::kRsaPss, false);
   mobike_wanted_ = s.get_bool(ipsec::keys::kMobike, true);
   ipcomp_wanted_ = s.get_bool(ipsec::keys::kIpcomp, false);
+  {
+    const StringView list = s.get(ipsec::keys::kIpcompTransforms).trimmed();
+    StringView rest = list.empty() ? StringView("deflate,lzs") : list;
+    ipcomp_transform_count_ = 0;
+    while (!rest.empty()) {
+      const uint64_t comma = rest.find(',');
+      const StringView name = (comma == StringView::npos ? rest : rest.first(comma)).trimmed();
+      rest = comma == StringView::npos ? StringView() : rest.substr(comma + 1);
+      if (name.empty()) continue;
+      const uint8_t t = name.equals_ignore_case("deflate") ? kIpcompDeflate : name.equals_ignore_case("lzs") ? kIpcompLzs : 0;
+      bool listed = false;
+      for (uint32_t i = 0; i < ipcomp_transform_count_; ++i) listed |= ipcomp_transforms_[i] == t;
+      if (t == 0 || listed || ipcomp_transform_count_ == kMaxIpcompTransforms) [[unlikely]] {
+        fail(TunnelError::Configuration, "ipcomp_transforms must list deflate and/or lzs, each once");
+        return false;
+      }
+      ipcomp_transforms_[ipcomp_transform_count_++] = t;
+    }
+    if (ipcomp_transform_count_ == 0) ipcomp_wanted_ = false;
+  }
   redirect_wanted_ = s.get_bool(ipsec::keys::kRedirect, true);
   eap_server_name_ = s.get(ipsec::keys::kEapServerName).trimmed();
   if (eap_server_name_.empty()) eap_server_name_ = server_name_;
@@ -1752,32 +1781,56 @@ uint16_t Ikev2Tunnel::new_cpi() {
   return 0;
 }
 
-// N(IPCOMP_SUPPORTED) offering DEFLATE with this end's CPI.
+// N(IPCOMP_SUPPORTED) with this end's CPI for each transform it takes, best first (RFC 7296 2.22: one notify per transform).
 bool Ikev2Tunnel::offer_ipcomp(ChainBuilder& chain, uint16_t cpi) {
-  uint8_t data[3] = {0, 0, kIpcompDeflate};
-  put16(data, cpi);
-  return build_notify(&body_, 0, {}, kNotifyIpcompSupported, ConstByteView(data)) && chain.add(kPayloadNotify, body_.view());
+  bool ok = true;
+  for (uint32_t i = 0; i < ipcomp_transform_count_; ++i) {
+    uint8_t data[3] = {0, 0, ipcomp_transforms_[i]};
+    put16(data, cpi);
+    ok = ok && build_notify(&body_, 0, {}, kNotifyIpcompSupported, ConstByteView(data)) && chain.add(kPayloadNotify, body_.view());
+  }
+  return ok;
 }
 
-// What a responder answered about IPComp: 0 none, 1 DEFLATE (*cpi the server's CPI), -1 something that was not offered or is malformed.
-int Ikev2Tunnel::ipcomp_chosen(const Payloads& p, uint16_t* cpi) const {
+// What a responder answered about IPComp: 0 none, 1 one transform (*cpi the server's CPI, *transform which), -1 more than one, or one that
+// was not offered, or a malformed one.
+int Ikev2Tunnel::ipcomp_chosen(const Payloads& p, uint16_t* cpi, uint8_t* transform) const {
   int result = 0;
   for (uint32_t i = 0; i < p.count; ++i) {
     Notify n;
     if (p.items[i].type != kPayloadNotify || !parse_notify(p.items[i].body, &n) || n.type != kNotifyIpcompSupported) continue;
-    if (result != 0 || n.data.size() != 3 || n.data[2] != kIpcompDeflate || get16(n.data.data()) == 0) [[unlikely]] return -1;
+    if (result != 0 || n.data.size() != 3 || get16(n.data.data()) == 0) [[unlikely]] return -1;
+    bool offered = false;
+    for (uint32_t k = 0; k < ipcomp_transform_count_; ++k) offered |= ipcomp_transforms_[k] == n.data[2];
+    if (!offered) [[unlikely]] return -1;
     *cpi = static_cast<uint16_t>(get16(n.data.data()));
+    *transform = n.data[2];
     result = 1;
   }
   return result;
 }
 
-bool Ikev2Tunnel::use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi) {
-  if (!deflater_) deflater_ = UniquePointer<media::PacketDeflater>::make(alloc_);
-  if (!deflater_) [[unlikely]] return false;
+bool Ikev2Tunnel::use_ipcomp(ChildSa* child, uint16_t our_cpi, uint16_t their_cpi, uint8_t transform) {
+  if (transform == kIpcompDeflate && !deflater_) deflater_ = UniquePointer<media::PacketDeflater>::make(alloc_);
+  if (transform == kIpcompLzs && !lzs_) lzs_ = UniquePointer<media::LzsCompressor>::make(alloc_);
+  if (transform == kIpcompDeflate ? !deflater_ : !lzs_) [[unlikely]] return false;
   child->cpi_in = our_cpi;
   child->cpi_out = their_cpi;
+  child->ipcomp = transform;
   return true;
+}
+
+// `packet` compressed with the SA's transform into compressed_. False if it could not be (the packet then goes as it is).
+bool Ikev2Tunnel::ipcomp_compress(const ChildSa& child, ConstByteView packet) {
+  if (child.ipcomp == kIpcompLzs) return lzs_ && lzs_->compress(packet, &compressed_);
+  return deflater_ && deflater_->compress(packet, &compressed_);
+}
+
+// The payload of an IPComp packet decompressed into inflated_ (a whole inner packet of at most 64 KiB: RFC 3173 2.2).
+bool Ikev2Tunnel::ipcomp_decompress(const ChildSa& child, ConstByteView data) {
+  inflated_.clear();
+  if (child.ipcomp == kIpcompLzs) return media::lzs_decompress(data, &inflated_, 65535);
+  return media::inflate(data, &inflated_, 65535, true);
 }
 
 // ---------------------------------------------------------------- the CHILD SA
@@ -1992,7 +2045,8 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
     }
   }
   uint16_t their_cpi = 0;
-  const int compression = ipcomp_chosen(p, &their_cpi);
+  uint8_t transform = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi, &transform);
   if (compression < 0 || (compression > 0 && !ipcomp_wanted_)) {
     fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
     return false;
@@ -2002,7 +2056,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
     fail(TunnelError::Internal, "the ESP keys could not be made");
     return false;
   }
-  if (compression > 0 && !use_ipcomp(child, initial_child_cpi_, their_cpi)) {
+  if (compression > 0 && !use_ipcomp(child, initial_child_cpi_, their_cpi, transform)) {
     fail(TunnelError::Internal, "out of memory");
     return false;
   }
@@ -2016,7 +2070,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   Line d;
   d << "IKEv2 " << encryption_name(ike_->suite.encryption, ike_->suite.key_bits) << "; ESP " << encryption_name(suite.encryption, suite.key_bits);
   if (!is_aead(suite.encryption)) d << "/" << integrity_name(suite.integrity);
-  if (child->cpi_out) d << ", IPComp";
+  if (child->cpi_out) d << ", IPComp " << ipcomp_name(child->ipcomp);
   if (transport_.encapsulated()) d << ", NAT-T";
   const StringView dv = d.view();
   const uint64_t n = dv.size() < sizeof description_ - 1 ? dv.size() : sizeof description_ - 1;
@@ -2032,7 +2086,7 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
   l << (a.default_route ? ", all traffic" : ", split tunnel");
   if (mobike_) l << "; MOBIKE";
   if (child->cpi_out) {
-    l << "; IPComp DEFLATE, CPI in 0x";
+    l << "; IPComp " << ipcomp_name(child->ipcomp) << ", CPI in 0x";
     l.hex(child->cpi_in, 4) << " out 0x";
     l.hex(child->cpi_out, 4);
   }
@@ -2393,21 +2447,29 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
     return;
   }
   if (ke && !key_exchange(suite.group)) return;
-  // IPComp: the server's offers (one notify per transform, RFC 7296 2.22); this end takes DEFLATE when the profile wants compression.
+  // IPComp: the server's offers (one notify per transform, RFC 7296 2.22); this end takes the one it prefers, when the profile wants
+  // compression.
   uint16_t their_cpi = 0;
-  for (uint32_t i = 0; i < p.count && ipcomp_wanted_ && !their_cpi; ++i) {
-    Notify n;
-    if (p.items[i].type == kPayloadNotify && parse_notify(p.items[i].body, &n) && n.type == kNotifyIpcompSupported && n.data.size() == 3 &&
-        n.data[2] == kIpcompDeflate)
-      their_cpi = static_cast<uint16_t>(get16(n.data.data()));
-  }
+  uint8_t transform = 0;
+  for (uint32_t k = 0; k < ipcomp_transform_count_ && ipcomp_wanted_ && !their_cpi; ++k)
+    for (uint32_t i = 0; i < p.count && !their_cpi; ++i) {
+      Notify n;
+      if (p.items[i].type == kPayloadNotify && parse_notify(p.items[i].body, &n) && n.type == kNotifyIpcompSupported && n.data.size() == 3 &&
+          n.data[2] == ipcomp_transforms_[k] && get16(n.data.data()) != 0) {
+        their_cpi = static_cast<uint16_t>(get16(n.data.data()));
+        transform = n.data[2];
+      }
+    }
   const uint16_t our_cpi = their_cpi ? new_cpi() : 0;
   const uint32_t our_spi = new_spi32();
   build_.clear();
   ChainBuilder chain(build_);
   uint8_t spi[4];
   put32(spi, our_spi);
-  bool ok = (!our_cpi || offer_ipcomp(chain, our_cpi)) && build_sa_chosen(&body_, kProtocolEsp, chosen->number, suite, ConstByteView(spi), ke != nullptr) && chain.add(kPayloadSa, body_.view()) &&
+  uint8_t ipcomp_answer[3] = {0, 0, transform};
+  put16(ipcomp_answer, our_cpi);
+  bool ok = (!our_cpi || (build_notify(&body_, 0, {}, kNotifyIpcompSupported, ConstByteView(ipcomp_answer)) && chain.add(kPayloadNotify, body_.view()))) &&
+            build_sa_chosen(&body_, kProtocolEsp, chosen->number, suite, ConstByteView(spi), ke != nullptr) && chain.add(kPayloadSa, body_.view()) &&
             chain.add(kPayloadNonce, ConstByteView(nr));
   if (ke) {
     uint8_t ke_head[4] = {0, 0, 0, 0};
@@ -2423,7 +2485,7 @@ void Ikev2Tunnel::answer_create_child(IkeSa& sa, const Header& h, const Payloads
   ChildSa* child = install_child(suite, our_spi, their_spi, false, ConstByteView(shared, shared_bytes), nonce->body, ConstByteView(nr));
   wipe_bytes(ByteView(shared));
   if (!child) [[unlikely]] return;
-  if (our_cpi && !use_ipcomp(child, our_cpi, their_cpi)) [[unlikely]] {
+  if (our_cpi && !use_ipcomp(child, our_cpi, their_cpi, transform)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
@@ -2529,7 +2591,8 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     pending_.dh.wipe();
   }
   uint16_t their_cpi = 0;
-  const int compression = ipcomp_chosen(p, &their_cpi);
+  uint8_t transform = 0;
+  const int compression = ipcomp_chosen(p, &their_cpi, &transform);
   if (compression < 0 || (compression > 0 && !pending_.new_cpi)) {
     wipe_bytes(ByteView(shared));
     fail(TunnelError::Protocol, "the server chose an IP compression that was not offered");
@@ -2543,7 +2606,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
     fail(TunnelError::Internal, "the ESP keys could not be made");
     return;
   }
-  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi)) [[unlikely]] {
+  if (compression > 0 && !use_ipcomp(child, pending_.new_cpi, their_cpi, transform)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return;
   }
@@ -2558,7 +2621,7 @@ void Ikev2Tunnel::handle_rekey_child_response(const Payloads& p) {
   l.hex(child->in.spi(), 8) << " out 0x";
   l.hex(child->out.spi(), 8);
   if (pfs_) l << ", PFS " << dh_name(suite.group);
-  if (child->cpi_out) l << ", IPComp";
+  if (child->cpi_out) l << ", IPComp " << ipcomp_name(child->ipcomp);
   log(l.view());
 }
 
@@ -2929,10 +2992,8 @@ void Ikev2Tunnel::handle_esp(ConstByteView packet) {
   // (The payload lies inside esp_buffer_, which this tunnel owns: take the same bytes writable for the MSS clamp.)
   ByteView inner = p.subview(static_cast<uint64_t>(opened.data() - p.data()), opened.size());
   if (next == kNextHeaderIpcomp) {
-    // IPComp (RFC 3173 2.2): next header (1) | flags (1) | CPI (2) | DEFLATE data, inflated into a whole inner packet of at most 64 KiB.
-    inflated_.clear();
-    if (!c->cpi_in || inner.size() < 4 || get16(inner.data() + 2) != c->cpi_in || !media::inflate(ConstByteView(inner).subview(4), &inflated_, 65535, true))
-        [[unlikely]] {
+    // IPComp (RFC 3173 2.2): next header (1) | flags (1) | CPI (2) | compressed data, decompressed into a whole inner packet.
+    if (!c->cpi_in || inner.size() < 4 || get16(inner.data() + 2) != c->cpi_in || !ipcomp_decompress(*c, ConstByteView(inner).subview(4))) [[unlikely]] {
       ++stats_.packets_dropped;
       return;
     }
@@ -2980,7 +3041,7 @@ bool Ikev2Tunnel::send_packet(ConstByteView ip_packet) {
   uint8_t next = info.v6 ? kNextHeaderIpv6 : kNextHeaderIpv4;
   ConstByteView payload(inner);
   uint8_t compressed[4 + sizeof copy];
-  if (current_->cpi_out && inner.size() >= kIpcompThreshold && deflater_ && deflater_->compress(ConstByteView(inner), &compressed_) &&
+  if (current_->cpi_out && inner.size() >= kIpcompThreshold && ipcomp_compress(*current_, ConstByteView(inner)) &&
       compressed_.size() + 4 < inner.size()) {
     // IPComp (RFC 3173 2.2): only when it makes the packet smaller; otherwise it goes as it is.
     compressed[0] = next;
