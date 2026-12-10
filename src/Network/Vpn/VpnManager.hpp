@@ -32,7 +32,9 @@
 //
 // When a connection that was up drops, the manager connects again (keys::kReconnect, waiting 1, 2, 4 ... up to 60 seconds between tries;
 // not after the server refused the password). With the kill switch (keys::kKillSwitch) nothing but the LAN (if allowed) and the server
-// is reachable from then on until the VPN is up again or the user disconnects.
+// is reachable from then on until the VPN is up again or the user disconnects. Once a second, the manager checks which physical network
+// reaches the server: when another one does now, the tunnel is told (IVpnTunnel::network_changed), and one that cannot move with it is
+// connected again from the start at once.
 #pragma once
 #include "Kernel/Sync.hpp"
 #include "Kernel/Thread.hpp"
@@ -151,6 +153,7 @@ class VpnManager final : public ISecretSource {
   bool tunnel_up_ = false;
   uint64_t retry_at_ms_ = 0;
   uint32_t retry_delay_ms_ = 0;
+  uint64_t route_check_ms_ = 0;               // when to see again which physical network reaches the server
   bool cancelled_ = false;                   // the user cancelled a question: no reconnecting
   TunnelRouting routing_scratch_;            // (large: kept off the thread's stack)
 

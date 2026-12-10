@@ -62,6 +62,8 @@ const char* notify_name(uint16_t type) {
     case kNotifyInvalidSelectors: return "INVALID_SELECTORS";
     case kNotifyTemporaryFailure: return "TEMPORARY_FAILURE";
     case kNotifyChildSaNotFound: return "CHILD_SA_NOT_FOUND";
+    case kNotifyUnacceptableAddresses: return "UNACCEPTABLE_ADDRESSES";
+    case kNotifyUnexpectedNatDetected: return "UNEXPECTED_NAT_DETECTED";
     default: return notify_is_error(type) ? "an error" : "a status";
   }
 }

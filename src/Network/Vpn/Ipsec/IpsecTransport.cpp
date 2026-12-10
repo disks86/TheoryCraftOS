@@ -31,7 +31,7 @@ bool IpsecTransport::open(INetworkStack& stack, const IpAddress& server, uint16_
   server_ = server;
   ike_port_ = ike_port;
   nat_port_ = nat_port;
-  encapsulated_ = encapsulated;
+  encapsulated_ = ike_nat_port_ = encapsulated;
   const IpFamilies families = server.v6 ? IpFamilies::V6 : IpFamilies::V4;
   ike_ = stack.udp_open_families(0, families);
   natt_ = stack.udp_open_families(0, families);
@@ -40,6 +40,14 @@ bool IpsecTransport::open(INetworkStack& stack, const IpAddress& server, uint16_
     return false;
   }
   raw_ = stack.raw_open(server.v6, kProtocolEsp, RawKind::Packets, 0);
+  return true;
+}
+
+bool IpsecTransport::move_to(INetworkStack& stack) {
+  const bool encapsulated = encapsulated_, nat_port = ike_nat_port_;
+  if (!open(stack, server_, ike_port_, nat_port_, nat_port)) return false;
+  encapsulated_ = encapsulated || !raw_;
+  ike_nat_port_ = nat_port || encapsulated_;
   return true;
 }
 
@@ -59,13 +67,13 @@ IpAddress IpsecTransport::local_address() const {
 }
 
 uint16_t IpsecTransport::local_ike_port() const {
-  const SharedPointer<IUdpSocket>& s = encapsulated_ ? natt_ : ike_;
+  const SharedPointer<IUdpSocket>& s = ike_nat_port_ ? natt_ : ike_;
   return s ? s->local_port() : 0;
 }
 
 uint32_t IpsecTransport::max_ike_message() const {
   const uint32_t ip = server_.v6 ? kIpv6Header : kIpv4Header;
-  return kPathMtu - ip - kUdpHeader - (encapsulated_ ? 4 : 0);
+  return kPathMtu - ip - kUdpHeader - (ike_nat_port_ ? 4 : 0);
 }
 
 uint32_t IpsecTransport::max_esp_packet() const {
@@ -75,7 +83,7 @@ uint32_t IpsecTransport::max_esp_packet() const {
 
 bool IpsecTransport::send_ike(ConstByteView message) {
   if (!ike_ || !natt_) [[unlikely]] return false;
-  if (!encapsulated_) return ike_->send_to_ip(server_, ike_port_, message);
+  if (!ike_nat_port_) return ike_->send_to_ip(server_, ike_port_, message);
   uint8_t datagram[kPathMtu];
   if (message.size() + 4 > sizeof datagram) [[unlikely]] return false;
   ByteView d(datagram, message.size() + 4);

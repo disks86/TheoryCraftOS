@@ -117,15 +117,17 @@ constexpr VpnField kPppFields[] = {
 
 namespace ik = network::vpn::ipsec::keys;
 constexpr VpnField kIkev2Fields[] = {
-    {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "", "=Automatic|eap-mschapv2=User name and password (EAP)|psk=Pre-shared key|certificate=Certificate"},
+    {keys::kAuth, "Sign in with:", VpnFieldKind::Choice, kIkev2, "", "=Automatic|eap-mschapv2=User name and password (EAP)|eap-tls=Certificate through EAP (EAP-TLS)|psk=Pre-shared key|certificate=Certificate"},
     {ik::kLocalId, "Your identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kEapIdentity, "EAP identity:", VpnFieldKind::Text, kIkev2, "", "", 255},
+    {ik::kEapServerName, "EAP-TLS server's name:", VpnFieldKind::Text, kIkev2, "", "", 255},
     {ik::kIke, "IKE proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
     {ik::kEsp, "ESP proposals:", VpnFieldKind::Text, kIkev2, "", "", 512},
     {ik::kForceEncap, "Always send over UDP (NAT traversal)", VpnFieldKind::Check, kIkev2, "0"},
     {ik::kRequestIpv6, "Ask for an IPv6 address", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kFragmentation, "Split large IKE messages", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kRsaPss, "Sign with RSA-PSS", VpnFieldKind::Check, kIkev2, "0"},
+    {ik::kMobike, "Keep the connection when the network changes (MOBIKE)", VpnFieldKind::Check, kIkev2, "1"},
     {ik::kDpdDelay, "Check the server every (seconds, 0 for never):", VpnFieldKind::Number, kIkev2, "30", "", 5},
     {ik::kIkeRekeyTime, "Renew the IKE keys every (seconds):", VpnFieldKind::Number, kIkev2, "14400", "", 6},
     {ik::kEspRekeyTime, "Renew the traffic keys every (seconds):", VpnFieldKind::Number, kIkev2, "3600", "", 6},

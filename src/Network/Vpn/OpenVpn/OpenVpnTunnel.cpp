@@ -31,6 +31,7 @@
 #include "Network/Vpn/OpenVpn/OpenVpnLink.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "Network/Vpn/StreamPipe.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace network::vpn {
@@ -39,45 +40,14 @@ using namespace openvpn;
 
 namespace {
 
-constexpr uint32_t kRingBytes = 64 * 1024;
 constexpr uint32_t kPushRequestIntervalMs = 3000;
 constexpr uint32_t kExitLingerMs = 3000;
 constexpr uint32_t kMaxReconnects = 8;
 constexpr uint32_t kMaxPayload = Link::kMaxPacket;
 
-// The control channel's TLS session sees this as its TCP connection: what the TLS layer sends is taken out and carried in P_CONTROL_V1
-// messages; the messages' payloads, in order, are put in.
-class ControlPipe final : public ITcpSocket {
- public:
-  explicit ControlPipe(allocators::IAllocator& allocator) : to_tls_(allocator), from_tls_(allocator) {}
-  bool initialize() { return to_tls_.reserve(kRingBytes) && from_tls_.reserve(kRingBytes); }
-  // From the server (in order).
-  bool put(ConstByteView bytes) { return to_tls_.write(bytes) == bytes.size(); }
-  // What TLS wants sent, up to out.size() bytes.
-  uint32_t take(ByteView out) { return from_tls_.read(out); }
-  uint32_t waiting() const { return from_tls_.size(); }
-
-  TcpState state() const override { return closed_ ? TcpState::Closed : TcpState::Established; }
-  bool connect(Ipv4Address, uint16_t) override { return false; }
-  bool listen(uint16_t) override { return false; }
-  SharedPointer<ITcpSocket> accept() override { return SharedPointer<ITcpSocket>(); }
-  uint32_t send(ConstByteView data) override { return closed_ ? 0 : from_tls_.write(data); }
-  uint32_t receive(ByteView buffer) override { return to_tls_.read(buffer); }
-  uint32_t available() const override { return to_tls_.size(); }
-  uint32_t unsent_or_unacknowledged() const override { return from_tls_.size(); }
-  bool is_connected() const override { return !closed_; }
-  bool peer_closed() const override { return false; }
-  bool failed() const override { return false; }
-  void close() override { closed_ = true; }
-  void abort() override { closed_ = true; }
-  uint16_t local_port() const override { return 0; }
-  Ipv4Address remote_address() const override { return kAnyAddress; }
-  uint16_t remote_port() const override { return 0; }
-
- private:
-  ByteRing to_tls_, from_tls_;
-  bool closed_ = false;
-};
+// The control channel's TLS session runs over a StreamPipe: what the TLS layer sends is taken out and carried in P_CONTROL_V1 messages;
+// the messages' payloads, in order, are put in.
+using ControlPipe = StreamPipe;
 
 // A DER reader for the certificate's subject name (what verify-x509-name compares).
 struct DerItem {

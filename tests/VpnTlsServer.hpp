@@ -17,15 +17,18 @@
  */
 
 // A minimal TLS 1.3 server for tests (RFC 8446), over any ITcpSocket: TLS_AES_128_GCM_SHA256 with an X25519 key share, an ECDSA P-256
-// certificate (made here, with a CA of its own: TestPki), no HelloRetryRequest, no client certificates, no tickets. It does what a server
-// must for the client in src/Network/Tls to connect, and checks the client's Finished. Built from the RFC on the crypto primitives and the
+// certificate (made here, with a CA of its own: TestPki), no HelloRetryRequest; on request a CertificateRequest (ECDSA P-256 client
+// certificates, whose CertificateVerify is checked), a NewSessionTicket after the handshake, and the exporter (RFC 8446 7.5). It does
+// what a server must for the client in src/Network/Tls to connect, and checks the client's Finished. Built from the RFC on the crypto primitives and the
 // record layer (tls::RecordProtection), not on the client's handshake code.
 #pragma once
+#include <cstring>
 #include <string>
 #include <vector>
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Ecc.hpp"
+#include "Crypto/X509.hpp"
 #include "Network/Tls/TlsKeys.hpp"
 
 namespace vpntest {
@@ -141,6 +144,11 @@ struct TlsServer {
   uint8_t handshake_secret[32] = {}, client_hs[32] = {}, server_hs[32] = {}, client_ap[32] = {}, server_ap[32] = {};
   bool tamper_next = false;   // flip a bit in the next application record sent
   bool replay_next = false;   // send the next application record twice
+  bool request_client_certificate = false;   // send a CertificateRequest (ecdsa_secp256r1_sha256)
+  bool send_ticket = false;                  // a NewSessionTicket once the client's Finished checks out
+  std::vector<uint8_t> client_certificate;   // the client's leaf, once its CertificateVerify checked out
+  std::vector<uint8_t> client_handshake;     // the client's second flight, collected until whole messages are there
+  uint8_t exporter_master[32] = {};
 
   void fail(const std::string& why) {
     if (state == State::Failed) return;
@@ -221,7 +229,7 @@ struct TlsServer {
         return;
       }
       if (state == State::Hello && inner == network::tls::kHandshake) client_hello(data);
-      else if (state == State::ClientFinished && inner == network::tls::kHandshake) client_finished(data);
+      else if (state == State::ClientFinished && inner == network::tls::kHandshake) client_flight(data);
       else if (state == State::Open && inner == network::tls::kApplicationData) app_in.insert(app_in.end(), data.begin(), data.end());
       else if (state == State::Open && inner == network::tls::kHandshake) continue;   // (KeyUpdate and the like are not sent by the client)
       else return fail("an unexpected record");
@@ -295,6 +303,8 @@ struct TlsServer {
       flight.insert(flight.end(), message.begin(), message.end());
     };
     add(handshake(8, {0x00, 0x00}));
+    if (request_client_certificate)   // context empty; signature_algorithms: ecdsa_secp256r1_sha256
+      add(handshake(13, {0x00, 0x00, 0x08, 0x00, 0x0D, 0x00, 0x04, 0x00, 0x02, 0x04, 0x03}));
     std::vector<uint8_t> cert = {0x00};
     std::vector<uint8_t> list;
     put24(list, static_cast<uint32_t>(pki->server_der.size()));
@@ -327,8 +337,78 @@ struct TlsServer {
     transcript_hash(hash);
     (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "c ap traffic", ConstByteView(hash), client_ap);
     (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "s ap traffic", ConstByteView(hash), server_ap);
+    (void)network::tls::derive_secret(crypto::HashKind::Sha256, ConstByteView(master), "exp master", ConstByteView(hash), exporter_master);
     set(tx, server_ap);
     state = State::ClientFinished;
+  }
+
+  // RFC 8446 7.5: HKDF-Expand-Label(Derive-Secret(exporter_master, label, ""), "exporter", Hash(context), length). (Written out here
+  // rather than through tls13_export, so a mistake there does not cancel out; hkdf_expand_label takes labels of 12 bytes at most.)
+  static std::vector<uint8_t> expand_label(const uint8_t* secret, const std::string& label, const uint8_t* context, size_t context_length, size_t length) {
+    std::vector<uint8_t> info = {static_cast<uint8_t>(length >> 8), static_cast<uint8_t>(length), static_cast<uint8_t>(6 + label.size())};
+    const std::string full = "tls13 " + label;
+    info.insert(info.end(), full.begin(), full.end());
+    info.push_back(static_cast<uint8_t>(context_length));
+    info.insert(info.end(), context, context + context_length);
+    std::vector<uint8_t> out(length);
+    if (!crypto::hkdf_expand(crypto::HashKind::Sha256, ConstByteView(secret, 32), ConstByteView(info.data(), info.size()), ByteView(out.data(), out.size()))) out.clear();
+    return out;
+  }
+  std::vector<uint8_t> export_keying_material(const std::string& label, const std::vector<uint8_t>& context, size_t length) const {
+    uint8_t empty_hash[32], context_hash[32];
+    crypto::hash(crypto::HashKind::Sha256, ConstByteView(), empty_hash);
+    crypto::hash(crypto::HashKind::Sha256, ConstByteView(context.data(), context.size()), context_hash);
+    const std::vector<uint8_t> secret = expand_label(exporter_master, label, empty_hash, 32, 32);
+    return expand_label(secret.data(), "exporter", context_hash, 32, length);
+  }
+
+  // The client's Certificate, CertificateVerify (when a certificate was asked for) and Finished, however they were split into records.
+  void client_flight(const std::vector<uint8_t>& data) {
+    client_handshake.insert(client_handshake.end(), data.begin(), data.end());
+    while (client_handshake.size() >= 4 && state == State::ClientFinished) {
+      const size_t length = (size_t{client_handshake[1]} << 16) | (client_handshake[2] << 8) | client_handshake[3];
+      if (client_handshake.size() < 4 + length) return;
+      const std::vector<uint8_t> m(client_handshake.begin(), client_handshake.begin() + 4 + length);
+      client_handshake.erase(client_handshake.begin(), client_handshake.begin() + 4 + length);
+      if (m[0] == 11 && request_client_certificate) client_certificate_message(m);
+      else if (m[0] == 15 && request_client_certificate && !pending_leaf.empty()) client_certificate_verify(m);
+      else if (m[0] == 20) client_finished(m);
+      else return fail("an unexpected message in the client's second flight");
+    }
+  }
+  std::vector<uint8_t> pending_leaf;
+  void client_certificate_message(const std::vector<uint8_t>& m) {
+    // context<0..255>, certificate_list<0..2^24-1> of (cert_data<1..2^24-1>, extensions<0..2^16-1>)
+    if (m.size() < 4 + 1 + 3 || m[4] != 0) return fail("a malformed client Certificate");
+    const size_t list = (size_t{m[5]} << 16) | (m[6] << 8) | m[7];
+    if (8 + list != m.size()) return fail("a malformed client Certificate");
+    if (list) {
+      if (list < 3) return fail("a malformed client Certificate");
+      const size_t n = (size_t{m[8]} << 16) | (m[9] << 8) | m[10];
+      if (11 + n > m.size()) return fail("a malformed client Certificate");
+      pending_leaf.assign(m.begin() + 11, m.begin() + 11 + n);
+    }
+    transcript.insert(transcript.end(), m.begin(), m.end());
+  }
+  void client_certificate_verify(const std::vector<uint8_t>& m) {
+    if (m.size() < 8 || m[4] != 0x04 || m[5] != 0x03) return fail("a client CertificateVerify with a scheme that was not asked for");
+    const size_t n = (m[6] << 8) | m[7];
+    if (8 + n != m.size()) return fail("a malformed client CertificateVerify");
+    uint8_t hash[32], digest[32];
+    transcript_hash(hash);
+    std::vector<uint8_t> content(64, 0x20);
+    const char* context = "TLS 1.3, client CertificateVerify";
+    content.insert(content.end(), context, context + strlen(context));
+    content.push_back(0);
+    content.insert(content.end(), hash, hash + 32);
+    crypto::hash(crypto::HashKind::Sha256, ConstByteView(content.data(), content.size()), digest);
+    crypto::Certificate leaf;
+    ConstByteView r, sv;
+    if (crypto::parse_certificate(ConstByteView(pending_leaf.data(), pending_leaf.size()), &leaf) != crypto::CertStatus::Ok || leaf.ec_point.size() != 65 ||
+        !crypto::parse_ecdsa_signature(ConstByteView(m.data() + 8, n), &r, &sv) || !crypto::ecdsa_verify(crypto::EcCurve::P256, leaf.ec_point, digest, 32, r, sv))
+      return fail("the client's CertificateVerify does not verify");
+    client_certificate = pending_leaf;
+    transcript.insert(transcript.end(), m.begin(), m.end());
   }
 
   void client_finished(const std::vector<uint8_t>& m) {
@@ -340,6 +420,12 @@ struct TlsServer {
     if (memcmp(verify, m.data() + 4, 32) != 0) return fail("the client's Finished is wrong");
     set(rx, client_ap);
     state = State::Open;
+    if (send_ticket) {   // lifetime 7200, age_add, nonce "n", ticket of 16 bytes, no extensions
+      std::vector<uint8_t> t = {0x00, 0x00, 0x1C, 0x20, 0x11, 0x22, 0x33, 0x44, 0x01, 'n', 0x00, 0x10};
+      t.insert(t.end(), 16, 0xAB);
+      t.insert(t.end(), {0x00, 0x00});
+      send_record(network::tls::kHandshake, handshake(4, t));
+    }
   }
 };
 

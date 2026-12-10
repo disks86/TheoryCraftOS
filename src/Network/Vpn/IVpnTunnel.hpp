@@ -122,6 +122,13 @@ class IVpnTunnel {
   virtual uint32_t poll_interval_ms() const { return 20; }
   // A short description of what was negotiated, for the connection's details ("ChaCha20-Poly1305", "AES-256-GCM, TLS 1.3"); "" before.
   virtual StringView description() const { return StringView(); }
+  // The server is now reached through another physical network (VpnManager noticed that `transport` routes to it instead of the stack
+  // the tunnel was given; it outlives the tunnel). True if the tunnel carries on over it by itself (IKEv2 with MOBIKE); false if it cannot,
+  // and the manager then connects again from the start.
+  virtual bool network_changed(INetworkStack& transport) {
+    (void)transport;
+    return false;
+  }
 
  protected:
   // (Not virtual, as in every interface of this OS: a UniquePointer made with make_as destroys the object as what it really is. A virtual

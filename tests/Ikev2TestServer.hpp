@@ -20,17 +20,22 @@
 // INVALID_KE_PAYLOAD, NAT detection and UDP encapsulation (RFC 3948), IKE_AUTH with a pre-shared key, EAP-MSCHAPv2 (RFC 2759 inside EAP,
 // the MSK authenticating both ends) or certificates (RFC 7427 and the older methods), IKE fragmentation (RFC 7383) both ways, the
 // configuration payload, narrowed traffic selectors, CREATE_CHILD_SA rekeys of both kinds (answered, and an ESP rekey started here),
-// INFORMATIONAL liveness checks and DELETE. The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
+// INFORMATIONAL liveness checks and DELETE, EAP-TLS (RFC 5216 over the TLS 1.2 test server of OpenConnectTestTls.hpp, RFC 9190 over the
+// TLS 1.3 one of VpnTlsServer.hpp, fragmented both ways), and MOBIKE (RFC 4555: the client's address is believed only from
+// UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
 // HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP.
 #pragma once
 #include "IpsecTestServer.hpp"
+#include "OpenConnectTestTls.hpp"
+#include "VpnTlsServer.hpp"
+#include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
 
 namespace ipsectest {
 
 struct Ikev2ServerConfig {
-  enum class Auth { Psk, Eap, Cert };
+  enum class Auth { Psk, Eap, Cert, EapTls };
   Auth auth = Auth::Psk;
   std::string psk = "correct horse battery staple";
   std::string user = "alice", password = "Pa55word!";
@@ -48,6 +53,19 @@ struct Ikev2ServerConfig {
   const char* key_pem = nullptr;
   const char* client_ca_pem = nullptr; // what client certificates must be signed by (Cert)
   uint32_t auth_lifetime = 0;          // AUTH_LIFETIME to announce (0: none)
+  // EAP-TLS
+  const vpntest::TestPki* eap_pki = nullptr;   // the EAP server's TLS certificate and key (ECDSA P-256)
+  bool eap_tls13 = true;               // TLS 1.3 (RFC 9190), else TLS 1.2 (RFC 5216)
+  bool eap_offer_mschap_first = false; // offer MS-CHAPv2 first (the client must Nak it)
+  bool eap_skip_indication = false;    // TLS 1.3: EAP-Success without the protected success indication
+  bool eap_send_ticket = true;         // TLS 1.3: a NewSessionTicket before the indication
+  size_t eap_tls_fragment = 400;       // the TLS data per EAP-Request
+  // MOBIKE
+  bool mobike = false;                 // answer MOBIKE_SUPPORTED, and move to the client's address only on UPDATE_SA_ADDRESSES
+  bool mobike_claim_nat = false;       // answer an UPDATE_SA_ADDRESSES as if a NAT stood between (and encapsulate ESP from then on)
+  bool mobike_bad_cookie2 = false;     // answer it with a COOKIE2 that is not the client's
+  bool mobike_refuse = false;          // answer it with UNACCEPTABLE_ADDRESSES
+  bool additional_address = false;     // ADDITIONAL_IP4_ADDRESS 10.0.0.9 in IKE_AUTH
 };
 
 class Ikev2Server {
@@ -58,7 +76,12 @@ class Ikev2Server {
   int auth_failures = 0, eap_rounds = 0, child_rekeys = 0, ike_rekeys = 0, fragments_in = 0, fragments_out = 0, esp_in = 0, esp_out = 0, cookies = 0,
       invalid_ke = 0, dpd_answered = 0, deletes = 0, retransmits_answered = 0, server_rekeys = 0;
   bool ike_deleted = false, client_nat = false, client_signed = false;
-  std::string client_identity;
+  int address_updates = 0, cookie2_answered = 0, eap_tls_fragments_in = 0, eap_tls_fragments_out = 0, naks = 0;
+  bool client_mobike = false;
+  IpAddress client_address() const { return client_; }
+  Ikev2ServerConfig& config() { return cfg_; }
+  Bytes eap_client_certificate;   // the certificate the EAP-TLS client presented
+  std::string client_identity, eap_identity;
   Bytes last_esp_out;
 
   Ikev2Server(vpntest::VpnBed& bed, Ikev2ServerConfig config, bool v6 = false) : bed_(bed), cfg_(config), random_(77), v6_(v6) {
@@ -79,9 +102,15 @@ class Ikev2Server {
     bool on_natt = false;
     for (ServerSockets::Kind k; (k = sockets_.receive(&data, &from, &port, &on_natt)) != ServerSockets::Kind::None;) {
       if (dead) continue;
-      client_ = from;
-      if (on_natt) client_natt_port_ = port;
-      else if (k == ServerSockets::Kind::Ike) client_ike_port_ = port;
+      last_from_ = from;
+      last_port_ = port;
+      // (With MOBIKE agreed, the client's address changes only through UPDATE_SA_ADDRESSES: RFC 4555 3.5.)
+      const bool pinned = mobike_agreed_ && !(k == ServerSockets::Kind::Ike && data.size() > 18 && data[18] == 34);
+      if (!pinned) {
+        client_ = from;
+        if (on_natt) client_natt_port_ = port;
+        else if (k == ServerSockets::Kind::Ike) client_ike_port_ = port;
+      }
       if (k == ServerSockets::Kind::Ike) handle_ike(data, on_natt);
       else handle_esp(data);
     }
@@ -122,6 +151,17 @@ class Ikev2Server {
     c.add(45, ts_client_side());
     send_request(37 - 1, c);   // CREATE_CHILD_SA
     ++server_rekeys;
+  }
+  // A return routability check (RFC 4555 3.7): an INFORMATIONAL with a COOKIE2 the client must send back.
+  void send_cookie2_check() {
+    Chain c;
+    Bytes n{0, 0};
+    w16(n, 16401);
+    cookie2_.assign(16, 0);
+    random_.fill(ByteView(cookie2_.data(), 16));
+    append(n, cookie2_);
+    c.add(41, n);
+    send_request(37, c);
   }
   // Ends the connection from this end: DELETE of the IKE SA.
   void send_delete_ike() {
@@ -176,6 +216,18 @@ class Ikev2Server {
   std::vector<Bytes> frag_pieces_;
   uint32_t frag_mid_ = UINT32_MAX;
   uint8_t frag_first_ = 0;
+  // EAP-TLS
+  std::unique_ptr<octest::TlsServer> tls12_;
+  std::unique_ptr<vpntest::TlsServer> tls13_;
+  SharedPointer<network::vpn::StreamPipe> pipe_;
+  Bytes eap_tls_in_, eap_tls_out_;
+  size_t eap_tls_out_at_ = 0;
+  bool eap_tls_started_ = false, indication_sent_ = false;
+  // MOBIKE
+  bool mobike_agreed_ = false;
+  IpAddress last_from_;
+  uint16_t last_port_ = 0;
+  Bytes cookie2_;
 
   uint32_t random32() {
     uint8_t b[4];
@@ -183,6 +235,23 @@ class Ikev2Server {
     return r32(b) | 0x1000;
   }
   bool gcm() const { return cfg_.ike_enc == 20; }
+  bool eap() const { return cfg_.auth == Ikev2ServerConfig::Auth::Eap || cfg_.auth == Ikev2ServerConfig::Auth::EapTls; }
+  // RFC 7296 2.23: SHA-1(SPIi | SPIr | address | port).
+  static Bytes nat_hash(uint64_t spi_i, uint64_t spi_r, const IpAddress& a, uint16_t port) {
+    Bytes in;
+    w64(in, spi_i);
+    w64(in, spi_r);
+    if (a.v6) in.insert(in.end(), a.ipv6.bytes, a.ipv6.bytes + 16);
+    else in.insert(in.end(), a.ipv4.octets, a.ipv4.octets + 4);
+    w16(in, port);
+    return digest(crypto::HashKind::Sha1, in);
+  }
+  static Bytes notify(uint16_t type, const Bytes& data = Bytes()) {
+    Bytes n{0, 0};
+    w16(n, type);
+    append(n, data);
+    return n;
+  }
   size_t ike_enc_bytes() const { return cfg_.ike_key_bits / 8 + (gcm() ? 4 : 0); }
   size_t ike_integ_bytes() const { return gcm() ? 0 : 32; }
   size_t esp_enc_bytes() const { return cfg_.esp_enc == 12 ? cfg_.esp_key_bits / 8u : cfg_.esp_enc == 28 ? 36 : cfg_.esp_key_bits / 8u + 4; }
@@ -664,6 +733,8 @@ class Ikev2Server {
     current_ = nullptr;
     up = false;
     eap_done_ = false;
+    eap_tls_started_ = false;
+    mobike_agreed_ = false;
     sa_->spi_i = spi_i;
     sa_->spi_r = (uint64_t{random32()} << 32) | random32();
     sa_->expect = 1;
@@ -727,7 +798,7 @@ class Ikev2Server {
       return;
     }
     const Bytes* auth = find(p, 39);
-    if (cfg_.auth == Ikev2ServerConfig::Auth::Eap && eap_done_) {
+    if (eap() && eap_done_) {
       // The final AUTH, made with the MSK.
       if (!auth || *auth != cat({Bytes{2, 0, 0, 0}, shared_key_auth(msk_, octets(true, idi_))})) {
         ++auth_failures;
@@ -750,7 +821,10 @@ class Ikev2Server {
     if (const Bytes* sa = find(p, 33)) sa_req_ = *sa;
     if (const Bytes* t = find(p, 44)) tsi_req_ = *t;
     if (const Bytes* t = find(p, 45)) tsr_req_ = *t;
-    if (cfg_.auth == Ikev2ServerConfig::Auth::Eap) {
+    client_mobike = false;
+    for (const auto& i : p)
+      if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16396) client_mobike = true;
+    if (eap()) {
       if (auth) {
         ++auth_failures;
         Chain c;
@@ -794,6 +868,11 @@ class Ikev2Server {
     respond(*sa_, 35, mid, c, true);
   }
   void finish_child(Chain& c) {
+    if (cfg_.mobike && client_mobike) {
+      c.add(41, notify(16396));
+      mobike_agreed_ = true;
+    }
+    if (cfg_.additional_address) c.add(41, notify(16397, Bytes{10, 0, 0, 9}));
     if (cfg_.auth_lifetime) {
       Bytes n{0, 0, 0x40, 0x13};   // AUTH_LIFETIME (16403)
       w32(n, cfg_.auth_lifetime);
@@ -820,9 +899,23 @@ class Ikev2Server {
     Chain c;
     if (eap.size() < 5 || eap[0] != 2) return;
     const uint8_t type = eap[4];
+    if (type == 1) eap_identity.assign(eap.begin() + 5, eap.end());
+    if (cfg_.auth == Ikev2ServerConfig::Auth::EapTls) {
+      if (type == 1 && !cfg_.eap_offer_mschap_first) return eap_tls_start(mid);
+      if (type == 3 && eap.size() == 6 && eap[5] == 13) {
+        ++naks;
+        return eap_tls_start(mid);
+      }
+      if (type == 13 && eap_tls_started_) return eap_tls_response(mid, eap);
+      if (type != 1) {
+        c.add(48, Bytes{4, eap_id_, 0, 4});
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+    }
     if (type == 1) {
       const std::string id(eap.begin() + 5, eap.end());
-      if (id != cfg_.user) {
+      if (id != cfg_.user && cfg_.auth == Ikev2ServerConfig::Auth::Eap) {
         c.add(48, Bytes{4, eap[1], 0, 4});
         respond(*sa_, 35, mid, c);
         return;
@@ -876,6 +969,122 @@ class Ikev2Server {
     } else {
       return;
     }
+    respond(*sa_, 35, mid, c);
+  }
+
+  // ---- EAP-TLS
+  void eap_tls_start(uint32_t mid) {
+    assert(cfg_.eap_pki);
+    eap_tls_started_ = true;
+    indication_sent_ = false;
+    eap_tls_in_.clear();
+    eap_tls_out_.clear();
+    eap_tls_out_at_ = 0;
+    if (cfg_.eap_tls13) {
+      pipe_ = SharedPointer<network::vpn::StreamPipe>::make(bed_.lan.alloc, bed_.lan.alloc);
+      assert(pipe_ && pipe_->initialize());
+      tls13_ = std::make_unique<vpntest::TlsServer>();
+      tls13_->tcp = pipe_;
+      tls13_->pki = cfg_.eap_pki;
+      tls13_->random = &random_;
+      tls13_->request_client_certificate = true;
+      tls13_->send_ticket = cfg_.eap_send_ticket;
+    } else {
+      tls12_ = std::make_unique<octest::TlsServer>(random_, cfg_.eap_pki->server_der, cfg_.eap_pki->server_key.priv);
+      tls12_->request_certificate = true;
+    }
+    Chain c;
+    c.add(48, Bytes{1, ++eap_id_, 0, 6, 13, 0x20});
+    respond(*sa_, 35, mid, c);
+  }
+  void eap_tls_fragment(uint32_t mid) {
+    const size_t remaining = eap_tls_out_.size() - eap_tls_out_at_, n = std::min(remaining, cfg_.eap_tls_fragment);
+    uint8_t flags = 0;
+    if (eap_tls_out_at_ == 0 && n < remaining) flags = 0x80;
+    if (n < remaining) flags |= 0x40;
+    Bytes e{1, ++eap_id_, 0, 0, 13, flags};
+    if (flags & 0x80) w32(e, static_cast<uint32_t>(eap_tls_out_.size()));
+    e.insert(e.end(), eap_tls_out_.begin() + eap_tls_out_at_, eap_tls_out_.begin() + eap_tls_out_at_ + n);
+    e[2] = static_cast<uint8_t>(e.size() >> 8);
+    e[3] = static_cast<uint8_t>(e.size());
+    eap_tls_out_at_ += n;
+    if (eap_tls_out_at_ == eap_tls_out_.size()) {
+      eap_tls_out_.clear();
+      eap_tls_out_at_ = 0;
+    }
+    ++eap_tls_fragments_out;
+    Chain c;
+    c.add(48, e);
+    respond(*sa_, 35, mid, c);
+  }
+  void eap_tls_fail(uint32_t mid) {
+    ++auth_failures;
+    Chain c;
+    c.add(48, Bytes{4, eap_id_, 0, 4});
+    respond(*sa_, 35, mid, c);
+  }
+  Bytes eap_tls_take() {
+    if (tls12_) return tls12_->take_output();
+    Bytes out;
+    uint8_t b[2048];
+    for (uint32_t n; (n = pipe_->take(ByteView(b))) > 0;) out.insert(out.end(), b, b + n);
+    return out;
+  }
+  void eap_tls_response(uint32_t mid, const Bytes& eap) {
+    if (eap.size() < 6) return eap_tls_fail(mid);
+    const uint8_t flags = eap[5];
+    size_t at = 6 + ((flags & 0x80) ? 4 : 0);
+    if (at > eap.size()) return eap_tls_fail(mid);
+    const Bytes data(eap.begin() + at, eap.end());
+    if (!data.empty()) {
+      ++eap_tls_fragments_in;
+      append(eap_tls_in_, data);
+      if (flags & 0x40) {
+        Chain c;
+        c.add(48, Bytes{1, ++eap_id_, 0, 6, 13, 0});
+        respond(*sa_, 35, mid, c);
+        return;
+      }
+      bool ok = true;
+      if (tls12_) {
+        ok = tls12_->receive(view(eap_tls_in_));
+      } else {
+        ok = pipe_->put(view(eap_tls_in_));
+        tls13_->poll();
+        ok = ok && tls13_->state != vpntest::TlsServer::State::Failed;
+      }
+      eap_tls_in_.clear();
+      if (!ok) {
+        if (getenv("VPN_TEST_VERBOSE"))
+          std::fprintf(stderr, "  [ikev2 server] EAP-TLS failed: %s\n", tls12_ ? tls12_->failure() : tls13_->failure.c_str());
+        return eap_tls_fail(mid);
+      }
+      append(eap_tls_out_, eap_tls_take());
+      if (!eap_tls_out_.empty()) return eap_tls_fragment(mid);
+    } else if (!eap_tls_out_.empty()) {
+      return eap_tls_fragment(mid);   // (the client acknowledged a fragment)
+    }
+    const bool established = tls12_ ? tls12_->established() : tls13_->state == vpntest::TlsServer::State::Open;
+    const Bytes& cert = tls12_ ? tls12_->client_certificate : tls13_->client_certificate;
+    if (!established || cert.empty()) return eap_tls_fail(mid);
+    if (tls13_ && !indication_sent_ && !cfg_.eap_skip_indication) {
+      indication_sent_ = true;
+      const uint8_t zero = 0;
+      tls13_->send(&zero, 1);
+      eap_tls_out_ = eap_tls_take();
+      return eap_tls_fragment(mid);
+    }
+    Bytes key(128);
+    if (tls12_) {
+      assert(tls12_->export_keying_material("client EAP encryption", nullptr, 0, false, key.data(), key.size()));
+    } else {
+      key = tls13_->export_keying_material("EXPORTER_EAP_TLS_Key_Material", Bytes{13}, 128);
+    }
+    eap_client_certificate = cert;
+    msk_.assign(key.begin(), key.begin() + 64);
+    eap_done_ = true;
+    Chain c;
+    c.add(48, Bytes{3, eap_id_, 0, 4});
     respond(*sa_, 35, mid, c);
   }
 
@@ -986,8 +1195,52 @@ class Ikev2Server {
       append(d, ours);
       c.add(42, d);
     }
+    bool update = false;
+    Bytes cookie2, source_hash;
+    for (const auto& i : p) {
+      if (i.first != 41 || i.second.size() < 4) continue;
+      const uint16_t type = static_cast<uint16_t>(r16(&i.second[2]));
+      if (type == 16400) update = true;
+      if (type == 16401) cookie2.assign(i.second.begin() + 4, i.second.end());
+      if (type == 16388) source_hash.assign(i.second.begin() + 4, i.second.end());
+    }
+    if (update && mobike_agreed_) {
+      if (cfg_.mobike_refuse) {
+        c.add(41, Bytes{0, 0, 0, 40});   // UNACCEPTABLE_ADDRESSES
+      } else {
+        // RFC 4555 3.5: the addresses from the IP header; NAT detection answered from them.
+        client_ = last_from_;
+        if (on_natt_) client_natt_port_ = last_port_;
+        else client_ike_port_ = last_port_;
+        ++address_updates;
+        const uint16_t port = on_natt_ ? client_natt_port_ : client_ike_port_;
+        client_nat = !source_hash.empty() && source_hash != nat_hash(sa.spi_i, sa.spi_r, client_, port);
+        encapsulate_ = client_nat || cfg_.mobike_claim_nat;
+        const IpAddress self = v6_ ? IpAddress(bed_.lan.b.configuration6().link_local) : IpAddress(bed_.lan.b.configuration().address);
+        c.add(41, notify(16388, nat_hash(sa.spi_i, sa.spi_r, self, on_natt_ ? 4500 : 500)));
+        Bytes destination = nat_hash(sa.spi_i, sa.spi_r, client_, port);
+        if (cfg_.mobike_claim_nat) destination[0] ^= 0xFF;
+        c.add(41, notify(16389, destination));
+      }
+    }
+    if (!cookie2.empty()) {
+      if (cfg_.mobike_bad_cookie2) cookie2[0] ^= 1;
+      c.add(41, notify(16401, cookie2));
+    }
     if (p.empty()) ++dpd_answered;
-    respond(sa, 37, mid, c);
+    if (update && mobike_agreed_ && cfg_.mobike_refuse) {
+      // (The answer goes where the request came from, RFC 7296 2.11, even though the SAs stay where they were.)
+      const IpAddress kept = client_;
+      const uint16_t kept_natt = client_natt_port_, kept_ike = client_ike_port_;
+      client_ = last_from_;
+      (on_natt_ ? client_natt_port_ : client_ike_port_) = last_port_;
+      respond(sa, 37, mid, c);
+      client_ = kept;
+      client_natt_port_ = kept_natt;
+      client_ike_port_ = kept_ike;
+    } else {
+      respond(sa, 37, mid, c);
+    }
     if (delete_ike) {
       if (&sa == old_sa_.get()) old_sa_.reset();
       else {
@@ -1002,6 +1255,11 @@ class Ikev2Server {
   void response(const Bytes& m, const std::vector<std::pair<uint8_t, Bytes>>& p) {
     if (!pending_.active || r32(m.data() + 20) != pending_.mid) return;
     pending_.active = false;
+    if (pending_.exchange == 37 && !cookie2_.empty()) {
+      for (const auto& i : p)
+        if (i.first == 41 && i.second.size() >= 4 && r16(&i.second[2]) == 16401 && Bytes(i.second.begin() + 4, i.second.end()) == cookie2_) ++cookie2_answered;
+      cookie2_.clear();
+    }
     if (pending_.exchange == 36 && rekey_) {
       const Bytes* sa = find(p, 33);
       const Bytes* nr = find(p, 40);

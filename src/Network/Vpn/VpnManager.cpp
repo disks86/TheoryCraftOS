@@ -255,6 +255,32 @@ void VpnManager::step() {
   }
 
   tunnel_->poll();
+  if (tunnel_->state() == TunnelState::Up && now_ms() >= route_check_ms_) {
+    route_check_ms_ = now_ms() + 1000;
+    INetworkStack* route = stacks_.route_physical(server_address_);
+    if (route && route != transport_) {
+      if (tunnel_->network_changed(*route)) {
+        transport_ = route;
+        __atomic_store_n(&clock_, transport_, __ATOMIC_RELEASE);
+        add_log("The network changed; the connection moved to it.");
+      } else if (!tunnel_finished(tunnel_->state())) {
+        // (The old path is gone: the tunnel would only time out. Connect again over the new one now, as a drop would, unless the profile
+        // says not to reconnect.)
+        end_tunnel(false);
+        const bool kill_switch = profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
+        if (!profile_ || !profile_->settings.get_bool(keys::kReconnect, true)) {
+          fail(TunnelError::Unreachable, "The network changed, and the connection cannot move to the new one.");
+          return;
+        }
+        add_log("The network changed; connecting again.");
+        apply_down(kill_switch);
+        retry_delay_ms_ = 0;
+        retry_at_ms_ = now_ms();
+        set_state(VpnState::Reconnecting);
+        return;
+      }
+    }
+  }
   const TunnelState state = tunnel_->state();
   if (state == TunnelState::Up) {
     if (!tunnel_up_) {

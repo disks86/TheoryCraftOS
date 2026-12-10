@@ -32,7 +32,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
-| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, pre-shared key | NAT traversal, rekeying, fragmentation |
+| IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes | DTLS PSK-NEGOTIATE or the legacy DTLS |
@@ -48,7 +48,11 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
   compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
   are not spoken.
-- **IKEv2:** no EAP-TLS (Unsupported), MOBIKE, redirects or IPComp; a network change rebuilds the tunnel instead of moving it.
+- **IKEv2:** no redirects (RFC 5685) or IPComp. With MOBIKE (RFC 4555, on unless `mobike` is 0, and only if the server supports it) a
+  new address or another network moves the SAs with UPDATE_SA_ADDRESSES; without it the tunnel ends as soon as the address changes and
+  the manager connects again at once. The server's ADDITIONAL addresses are logged but not used: the tunnel stays on the configured
+  server address, the one the manager keeps out of the tunnel. EAP-TLS does not resume TLS sessions; its server certificate is checked
+  against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
 - **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
 - **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.

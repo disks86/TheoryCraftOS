@@ -44,11 +44,12 @@ constexpr uint16_t kNotifyUnsupportedCriticalPayload = 1, kNotifyInvalidIkeSpi =
                    kNotifyInvalidMessageId = 9, kNotifyInvalidSpi = 11, kNotifyNoProposalChosen = 14, kNotifyInvalidKePayload = 17,
                    kNotifyAuthenticationFailed = 24, kNotifySinglePairRequired = 34, kNotifyNoAdditionalSas = 35, kNotifyInternalAddressFailure = 36,
                    kNotifyFailedCpRequired = 37, kNotifyTsUnacceptable = 38, kNotifyInvalidSelectors = 39, kNotifyTemporaryFailure = 43,
-                   kNotifyChildSaNotFound = 44;
+                   kNotifyChildSaNotFound = 44, kNotifyUnacceptableAddresses = 40, kNotifyUnexpectedNatDetected = 41;
 constexpr uint16_t kNotifyInitialContact = 16384, kNotifySetWindowSize = 16385, kNotifyAdditionalTsPossible = 16386, kNotifyNatDetectionSourceIp = 16388,
                    kNotifyNatDetectionDestinationIp = 16389, kNotifyCookie = 16390, kNotifyUseTransportMode = 16391, kNotifyRekeySa = 16393,
                    kNotifyEspTfcPaddingNotSupported = 16394, kNotifyNonFirstFragmentsAlso = 16395, kNotifyMobikeSupported = 16396,
-                   kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431;
+                   kNotifyAdditionalIp4Address = 16397, kNotifyAdditionalIp6Address = 16398, kNotifyNoAdditionalAddresses = 16399,
+                   kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431;
 // Error notifications are below 16384.
 constexpr bool notify_is_error(uint16_t type) { return type != 0 && type < 16384; }
 const char* notify_name(uint16_t type);
@@ -61,7 +62,9 @@ constexpr uint16_t kCfgInternalIp4Address = 1, kCfgInternalIp4Netmask = 2, kCfgI
 constexpr uint8_t kTsIpv4 = 7, kTsIpv6 = 8;
 constexpr uint8_t kCertX509Signature = 4;
 constexpr uint8_t kEapRequest = 1, kEapResponse = 2, kEapSuccess = 3, kEapFailure = 4;
-constexpr uint8_t kEapTypeIdentity = 1, kEapTypeNak = 3, kEapTypeMsChapV2 = 26;
+constexpr uint8_t kEapTypeIdentity = 1, kEapTypeNak = 3, kEapTypeTls = 13, kEapTypeMsChapV2 = 26;
+// EAP-TLS flags (RFC 5216 3.1): the TLS Message Length follows, more fragments follow, the server's Start.
+constexpr uint8_t kEapTlsLength = 0x80, kEapTlsMore = 0x40, kEapTlsStart = 0x20;
 
 // ---- header and payloads
 

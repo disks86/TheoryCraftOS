@@ -645,6 +645,11 @@ struct V2 {
         set(vpn::keys::kClientCertificate, k_client_ec_pem);
         bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
         break;
+      case Ikev2ServerConfig::Auth::EapTls:
+        set(vpn::keys::kAuth, "eap-tls");
+        set(vpn::keys::kClientCertificate, k_client_ec_pem);
+        bed->secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
+        break;
     }
   }
   void set(const char* key, const char* value) { CHECK(profile->settings.set(StringView(key), StringView(value))); }
@@ -970,6 +975,193 @@ static void test_ikev2_auth_lifetime() {
   CHECK(v.bed->echo(4000));
 }
 
+// ---------------------------------------------------------------- EAP-TLS (RFC 5216, RFC 9190)
+
+// The EAP server's TLS certificate comes from a CA of its own (TestPki); the profile trusts both that CA and the IKE server's.
+struct EapPki {
+  vpntest::TestRandom random{4242};
+  vpntest::TestPki pki, rogue;
+  std::string both;
+  EapPki() {
+    pki.make("vpn.example.test", random, "Test EAP CA");
+    rogue.make("vpn.example.test", random, "Rogue EAP CA");
+    both = std::string(k_ca_pem) + pki.ca_pem;
+  }
+};
+
+static Ikev2ServerConfig eap_tls_config(const EapPki& e) {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::EapTls;
+  cfg.cert_pem = k_server_pem;
+  cfg.key_pem = k_server_key;
+  cfg.eap_pki = &e.pki;
+  return cfg;
+}
+
+static void test_ikev2_eap_tls13() {
+  EapPki e;
+  Ikev2ServerConfig cfg = eap_tls_config(e);
+  cfg.eap_offer_mschap_first = true;   // the client must Nak MS-CHAPv2 and ask for EAP-TLS
+  V2 v(cfg);
+  v.set(vpn::keys::kCaCertificate, e.both.c_str());
+  CHECK_UP(v);
+  CHECK(v.server->naks == 1);
+  CHECK(v.server->eap_identity == "alice");   // (the certificate's common name)
+  CHECK(!v.server->eap_client_certificate.empty());
+  CHECK(v.server->eap_tls_fragments_out > 2 && v.server->eap_tls_fragments_in >= 1);   // (the server's flight came in pieces)
+  CHECK(v.logged("EAP-TLS"));
+  CHECK(v.bed->secrets.identities.empty());
+  CHECK(v.bed->echo(20000));
+  for (const std::string& l : v.bed->logs.lines) CHECK(l.find("PRIVATE KEY") == std::string::npos);
+}
+
+static void test_ikev2_eap_tls12_small_fragments() {
+  EapPki e;
+  Ikev2ServerConfig cfg = eap_tls_config(e);
+  cfg.eap_tls13 = false;
+  cfg.eap_tls_fragment = 120;
+  V2 v(cfg);
+  v.set(vpn::keys::kCaCertificate, e.both.c_str());
+  v.set(ipsec::keys::kEapIdentity, "anonymous@example.test");
+  CHECK_UP(v);
+  CHECK(v.server->eap_identity == "anonymous@example.test");
+  CHECK(!v.server->eap_client_certificate.empty());
+  CHECK(v.server->eap_tls_fragments_out > 5);
+  CHECK(v.bed->echo(20000));
+}
+
+static void test_ikev2_eap_tls_failures() {
+  EapPki e;
+  for (const bool tls13 : {true, false}) {
+    // The EAP server's certificate is from a CA the profile does not trust: ServerIdentity.
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    cfg.eap_pki = &e.rogue;
+    cfg.eap_tls13 = tls13;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::ServerIdentity);
+    if (v.tunnel->error() != TunnelError::ServerIdentity) v.dump();
+  }
+  {
+    // TLS 1.3 without the protected success indication: the client does not take EAP-Success for it.
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    cfg.eap_skip_indication = true;
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed);
+  }
+  {
+    // The client's certificate is RSA and the server asks for ECDSA only: the server refuses the handshake.
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    V2 v(cfg);
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    v.set(vpn::keys::kClientCertificate, k_client_rsa_pem);
+    v.bed->secrets.secrets[secrets::kPrivateKey] = k_client_rsa_key;
+    CHECK(!v.connect());
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() != TunnelError::None);
+    CHECK(v.server->eap_client_certificate.empty());
+  }
+  {
+    // No certificate configured: a configuration error before anything is sent.
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    V2 v(cfg);
+    v.unset(vpn::keys::kClientCertificate);
+    CHECK(!v.connect());
+    CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
+
+// ---------------------------------------------------------------- MOBIKE (RFC 4555)
+
+static void move_client(V2& v, uint8_t last) {
+  IpConfiguration c = v.bed->lan.a.configuration();
+  c.address = Ipv4Address::make(10, 0, 0, last);
+  v.bed->lan.a.configure(c);
+}
+
+static Ikev2ServerConfig mobike_config() {
+  Ikev2ServerConfig cfg;
+  cfg.auth = Ikev2ServerConfig::Auth::Psk;
+  cfg.mobike = true;
+  return cfg;
+}
+
+static void test_ikev2_mobike_address_change() {
+  Ikev2ServerConfig cfg = mobike_config();
+  cfg.additional_address = true;
+  V2 v(cfg);
+  CHECK_UP(v);
+  CHECK(v.server->client_mobike);
+  CHECK(v.logged("MOBIKE"));
+  CHECK(v.logged("1 other address"));
+  CHECK(v.bed->echo(5000));
+  move_client(v, 5);
+  CHECK(v.bed->run_until([&] { return v.server->address_updates == 1; }, 10000));
+  CHECK(v.server->client_address() == IpAddress(Ipv4Address::make(10, 0, 0, 5)));
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->run_until([&] { return v.logged("the connection moved to 10.0.0.5"); }, 2000));
+  CHECK(v.bed->echo(10000));
+  // The server checks that the client is still there (a return routability check): the COOKIE2 comes back.
+  v.server->send_cookie2_check();
+  CHECK(v.bed->run_until([&] { return v.server->cookie2_answered == 1; }, 5000));
+  // A NAT appears on the next move: ESP goes into UDP.
+  v.server->config().mobike_claim_nat = true;
+  move_client(v, 6);
+  CHECK(v.bed->run_until([&] { return v.server->address_updates == 2; }, 10000));
+  CHECK(v.bed->run_until([&] { return v.logged("behind a NAT now"); }, 2000));
+  CHECK(v.bed->echo(10000));
+  // The manager's path: a tunnel told about another network moves itself.
+  CHECK(v.tunnel->network_changed(v.bed->lan.a));
+  CHECK(v.bed->run_until([&] { return v.server->address_updates == 3; }, 10000));
+  CHECK(v.bed->echo(10000));
+  CHECK(v.tunnel->state() == TunnelState::Up);
+  if (v.tunnel->state() != TunnelState::Up) v.dump();
+}
+
+static void test_ikev2_mobike_refused() {
+  {
+    // The server does not support MOBIKE: a changed address ends the tunnel at once (Unreachable), not at the liveness check.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.mobike = false;
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(!v.tunnel->network_changed(v.bed->lan.a));
+    move_client(v, 5);
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 3000));
+    CHECK(v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // The profile turns MOBIKE off: not offered.
+    V2 v(mobike_config());
+    v.set(ipsec::keys::kMobike, "0");
+    CHECK_UP(v);
+    CHECK(!v.server->client_mobike);
+    CHECK(!v.tunnel->network_changed(v.bed->lan.a));
+  }
+  {
+    // UNACCEPTABLE_ADDRESSES: Unreachable.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.mobike_refuse = true;
+    V2 v(cfg);
+    CHECK_UP(v);
+    move_client(v, 5);
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 10000));
+    CHECK(v.tunnel->error() == TunnelError::Unreachable);
+  }
+  {
+    // An answer that does not return the client's COOKIE2: Protocol.
+    Ikev2ServerConfig cfg = mobike_config();
+    cfg.mobike_bad_cookie2 = true;
+    V2 v(cfg);
+    CHECK_UP(v);
+    move_client(v, 5);
+    CHECK(v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Failed; }, 10000));
+    CHECK(v.tunnel->error() == TunnelError::Protocol);
+  }
+}
+
 // ---------------------------------------------------------------- L2TP/IPsec channel against the IKEv1 test server
 
 struct V1 {
@@ -1146,6 +1338,11 @@ int main(int argc, char** argv) {
       {"test_ikev2_unreachable_and_no_proposal", test_ikev2_unreachable_and_no_proposal},
       {"test_ikev2_server_delete_and_outer_v6", test_ikev2_server_delete_and_outer_v6},
       {"test_ikev2_auth_lifetime", test_ikev2_auth_lifetime},
+      {"test_ikev2_eap_tls13", test_ikev2_eap_tls13},
+      {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},
+      {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
+      {"test_ikev2_mobike_address_change", test_ikev2_mobike_address_change},
+      {"test_ikev2_mobike_refused", test_ikev2_mobike_refused},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},

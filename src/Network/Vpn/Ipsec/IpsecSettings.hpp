@@ -18,17 +18,22 @@
 
 // The profile settings of the IPsec protocols: IKEv2 (VpnProtocol::Ikev2) and the IPsec half of L2TP/IPsec (VpnProtocol::L2tpIpsec).
 // Besides these, both read the common keys (VpnSettings.hpp): user (IKEv2 EAP), auth, ca, cert, remote_id, mtu; and the secrets password
-// (EAP-MSCHAPv2), psk (pre-shared key: text, or "0x" + hex, or "0s" + base64), private_key (PEM, with cert) and key_password (for an
-// encrypted private_key).
+// (EAP-MSCHAPv2), psk (pre-shared key: text, or "0x" + hex, or "0s" + base64), private_key (PEM, with cert; also EAP-TLS) and key_password
+// (for an encrypted private_key).
 //
-//   auth                IKEv2: "eap-mschapv2" (also "eap"), "psk", "certificate" (also "pubkey", "cert"), "eap-tls" (refused:
-//                       Unsupported). Default: certificate when `cert` is set, else eap-mschapv2 when `user` is set, else psk.
+//   auth                IKEv2: "eap-mschapv2" (also "eap"), "psk", "certificate" (also "pubkey", "cert"), "eap-tls" (the certificate and
+//                       key in `cert` and private_key, presented inside EAP with TLS 1.2 or 1.3, RFC 5216 / RFC 9190). Default:
+//                       certificate when `cert` is set, else eap-mschapv2 when `user` is set, else psk.
 //                       L2TP/IPsec: "psk" or "certificate"; default: certificate when `cert` is set, else psk.
 //   local_id            this end's identity (IDi), strongSwan syntax: an address, "@fqdn", "user@host", "C=.., O=.., CN=.." or "@#hex".
 //                       Default: the certificate's subject with certificate authentication, else this end's IP address.
 //   remote_id           (common) the identity the server must show; also the name its certificate must carry. Default: the server's
 //                       host name (or address), which the certificate is checked against; the IDr itself is then not checked.
-//   eap_identity        the EAP identity (default: `user`).
+//   eap_identity        the EAP identity (default: `user`; for EAP-TLS without a user, the certificate's common name).
+//   eap_server_name     EAP-TLS: the name the EAP server's TLS certificate must carry when it is not the certificate the IKE server
+//                       showed (default: the IKE server's name, as for remote_id).
+//   mobike              "1" (default): MOBIKE (RFC 4555) when the server supports it: the connection survives a change of this end's
+//                       address or network (UPDATE_SA_ADDRESSES); IKE moves to the NAT-T port after IKE_SA_INIT.
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
@@ -54,6 +59,8 @@
 namespace network::vpn::ipsec::keys {
 constexpr const char* kLocalId = "local_id";
 constexpr const char* kEapIdentity = "eap_identity";
+constexpr const char* kEapServerName = "eap_server_name";
+constexpr const char* kMobike = "mobike";
 constexpr const char* kIke = "ike";
 constexpr const char* kEsp = "esp";
 constexpr const char* kForceEncap = "force_encap";

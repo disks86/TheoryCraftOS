@@ -214,7 +214,15 @@ struct ScriptTunnel final : IVpnTunnel {
   std::string expected_password;
   bool check_identity = false;
   bool* drop;   // set by the test: the server goes away
+  bool movable = false;   // network_changed() carries on over the new network (as IKEv2 with MOBIKE does)
+  std::vector<INetworkStack*>* moves = nullptr;
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
+  bool network_changed(INetworkStack& transport) override {
+    if (moves) moves->push_back(&transport);
+    if (!movable) return false;
+    env.transport = &transport;
+    return true;
+  }
   bool start() override {
     if (need_password) {
       String pw(*env.allocator);
@@ -327,7 +335,9 @@ struct Bed {
   bool drop = false;
   bool need_password = false, check_identity = false;
   bool full_tunnel_from_server = true;
+  bool movable = false;
   int tunnels_made = 0;
+  std::vector<INetworkStack*> moves, transports;
 
   Bed() {
     wire.clock = &clock;
@@ -356,6 +366,9 @@ struct Bed {
     UniquePointer<ScriptTunnel> t = UniquePointer<ScriptTunnel>::make(*env.allocator, env);
     t->sent = &bed.sent;
     t->drop = &bed.drop;
+    t->movable = bed.movable;
+    t->moves = &bed.moves;
+    bed.transports.push_back(env.transport);
     t->need_password = bed.need_password;
     t->expected_password = "s3cret";
     t->check_identity = bed.check_identity;
@@ -499,6 +512,52 @@ static void test_reconnect_and_kill_switch() {
   bed.manager.disconnect();
   CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
   CHECK(!bed.manager.status().kill_switch_blocking && bed.stacks.route(kInternet) == phys);
+}
+
+// Another physical network reaches the server (the Ethernet cable came out, Wi-Fi took over): the tunnel is told, and one that cannot
+// move with it is connected again at once over the new network.
+static void test_network_change() {
+  for (const bool movable : {true, false}) {
+    Bed bed;
+    bed.movable = movable;
+    const uint32_t id = bed.add("Roaming", {{keys::kKillSwitch, "1"}});
+    bed.manager.connect(id);
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    NetworkStack* ethernet = bed.stacks.at(0);
+    CHECK(bed.transports.size() == 1 && bed.transports[0] == ethernet);
+    // Stays put while nothing changes.
+    CHECK(!bed.run_until([&] { return !bed.moves.empty(); }, 3000));
+    CHECK(bed.stacks.add(bed.other));
+    NetworkStack* wifi = bed.stacks.at(bed.stacks.count() - 1);
+    IpConfiguration c;
+    c.address = Ipv4Address::make(172, 20, 1, 7);
+    c.netmask = Ipv4Address::make(255, 255, 0, 0);
+    c.gateway = Ipv4Address::make(172, 20, 0, 1);
+    wifi->configure(c);
+    ethernet->configure(IpConfiguration());
+    CHECK(bed.run_until([&] { return !bed.moves.empty(); }, 3000));
+    CHECK(!bed.moves.empty() && bed.moves[0] == wifi);
+    List<String> log(bed.a);
+    if (movable) {
+      CHECK(bed.state() == VpnState::Connected && bed.tunnels_made == 1);
+      CHECK(!bed.run_until([&] { return bed.moves.size() > 1 || bed.state() != VpnState::Connected; }, 3000));   // (told once)
+      bed.manager.log_lines(&log);
+      bool saw = false;
+      for (const String& line : log) saw |= str(line.view()) == "The network changed; the connection moved to it.";
+      CHECK(saw);
+    } else {
+      // Connected again over the new network, without waiting for a retry delay; the kill switch held meanwhile.
+      CHECK(bed.run_until([&] { return bed.tunnels_made == 2 && bed.state() == VpnState::Connected; }, 3000));
+      CHECK(bed.transports.size() == 2 && bed.transports[1] == wifi);
+      bed.manager.log_lines(&log);
+      bool saw = false;
+      for (const String& line : log) saw |= str(line.view()) == "The network changed; connecting again.";
+      CHECK(saw);
+    }
+    CHECK(bed.stacks.route(kServer) == wifi);
+    bed.manager.disconnect();
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+  }
 }
 
 static void test_secrets() {
@@ -664,6 +723,7 @@ int main() {
   test_connect_and_route();
   test_split_tunnel();
   test_reconnect_and_kill_switch();
+  test_network_change();
   test_secrets();
   test_identity();
   test_service();
