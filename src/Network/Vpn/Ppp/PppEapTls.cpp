@@ -54,10 +54,16 @@ bool EapTlsSetup::load(TunnelError* error, const char** why) {
     return false;
   }
   const bool only_tls = (config_.auth & ~kAuthEapTls) == 0;
+  const bool peap_tls = (config_.auth & kAuthPeap) && config_.peap_inner == 13;
   if (cert.trimmed().empty()) {
     if (only_tls) [[unlikely]] {
       *error = TunnelError::Configuration;
       *why = "EAP-TLS signs in with this computer's certificate, and none is set (cert)";
+      return false;
+    }
+    if (peap_tls) [[unlikely]] {
+      *error = TunnelError::Configuration;
+      *why = "PEAP with EAP-TLS inside signs in with this computer's certificate, and none is set (cert)";
       return false;
     }
     return true;   // (EAP-TLS is then Nak-ed; PEAP answers a certificate request with an empty Certificate, [MS-PEAP] 3.1.5.4)

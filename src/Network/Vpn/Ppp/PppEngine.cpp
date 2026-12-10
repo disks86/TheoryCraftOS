@@ -44,7 +44,7 @@ constexpr uint8_t kOptInterfaceId = 1;
 constexpr uint8_t kOptMppe = 18;
 // EAP (RFC 3748) codes and types.
 constexpr uint8_t kEapRequest = 1, kEapResponse = 2, kEapSuccess = 3, kEapFailure = 4;
-constexpr uint8_t kEapIdentity = 1, kEapNotification = 2, kEapNak = 3, kEapMd5 = 4, kEapTls = 13, kEapPeap = 25, kEapMsChapV2 = 26;
+constexpr uint8_t kEapIdentity = 1, kEapNotification = 2, kEapNak = 3, kEapMd5 = 4, kEapGtc = 6, kEapTls = 13, kEapPeap = 25, kEapMsChapV2 = 26;
 // The largest answer to an EAP method request (an EAP-MSCHAPv2 Change-Password), and the largest EAP response (that, or EAP-TLS's
 // type, flags and length with at most 1000 bytes of TLS data).
 constexpr uint32_t kEapMethodResponseBytes = 1 + 1 + 1 + 2 + mschapv2::kChangePasswordBytes + 64;
@@ -347,6 +347,7 @@ struct PppEngine::Impl final : eap::IInnerMethod {
   bool eap_tls_logged = false;
   uint8_t peap_inner = 0;            // the inner method in use inside PEAP (kEapMsChapV2)
   bool peap_inner_proved = false;    // ... and the server's "S=" there was checked
+  uint8_t gtc_rounds = 0;            // PEAP with EAP-GTC: the requests answered
   String inner_error;                // what the inner method's failure said
   TunnelError pending_error = TunnelError::None;
   String pending_text;
@@ -489,6 +490,9 @@ struct PppEngine::Impl final : eap::IInnerMethod {
   void eap_nak_types(ByteWriter& w, bool tunneled) const;
   bool eap_has_alternative() const;
   bool eap_method(uint8_t id, uint8_t type, ConstByteView data, bool tunneled, ByteWriter& w);
+  bool gtc_answer(ConstByteView prompt, ByteWriter& w);
+  // PEAP may be used: allowed, set up, and with EAP-TLS inside, a certificate to sign in with.
+  bool peap_usable() const { return (config.auth & kAuthPeap) && have_tls_config && (config.peap_inner != kEapTls || tls_config.identity); }
   void eap_tls_request(uint8_t id, uint8_t type, ConstByteView data);
   void eap_tls_succeeded();
   bool inner_request(uint8_t identifier, uint8_t type, ConstByteView data, ByteBuffer* response) override;
@@ -1436,6 +1440,7 @@ void PppEngine::Impl::auth_start() {
   eap_tls = UniquePointer<eap::TlsPeer>();
   peap_inner = 0;
   peap_inner_proved = false;
+  gtc_rounds = 0;
   inner_error.clear();
   pending_error = TunnelError::None;
   eap_keys_direct = false;
@@ -1467,7 +1472,7 @@ void PppEngine::Impl::auth_succeeded(Auth method) {
   auth_done = true;
   auth_deadline = 0;
   const char* name = method == Auth::Pap ? "PAP" : method == Auth::ChapMd5 ? "CHAP-MD5" : method == Auth::MsChapV2 ? "MS-CHAPv2"
-                     : method == Auth::Eap ? (eap_inner == kEapMsChapV2 ? "EAP-MSCHAPv2" : eap_inner == kEapTls ? "EAP-TLS" : eap_inner == kEapPeap ? "PEAP-MSCHAPv2" : "EAP-MD5")
+                     : method == Auth::Eap ? (eap_inner == kEapMsChapV2 ? "EAP-MSCHAPv2" : eap_inner == kEapTls ? "EAP-TLS" : eap_inner == kEapPeap ? (config.peap_inner == kEapGtc ? "PEAP-GTC" : config.peap_inner == kEapTls ? "PEAP-TLS" : "PEAP-MSCHAPv2") : "EAP-MD5")
                      : "no sign-in";
   (void)description.assign(StringView(name));
   if (method != Auth::None) log(LogLine("PPP: signed in with ").s(name));
@@ -2088,10 +2093,10 @@ void PppEngine::Impl::eap_respond(uint8_t id, ConstByteView data) {
 void PppEngine::Impl::eap_nak_types(ByteWriter& w, bool tunneled) const {
   uint32_t count = 0;
   if (tunneled) {
-    w.u8(kEapMsChapV2);
+    w.u8(config.peap_inner);
     return;
   }
-  if ((config.auth & kAuthPeap) && have_tls_config) w.u8(kEapPeap), ++count;
+  if (peap_usable()) w.u8(kEapPeap), ++count;
   if ((config.auth & kAuthEapTls) && have_tls_config && tls_config.identity) w.u8(kEapTls), ++count;
   if (config.auth & kAuthMsChapV2) w.u8(kEapMsChapV2), ++count;
   if (config.auth & kAuthChap) w.u8(kEapMd5), ++count;
@@ -2101,7 +2106,7 @@ void PppEngine::Impl::eap_nak_types(ByteWriter& w, bool tunneled) const {
 // Whether a Nak can name any method this end could use (otherwise the sign-in cannot succeed).
 bool PppEngine::Impl::eap_has_alternative() const {
   return (config.auth & (kAuthMsChapV2 | kAuthChap)) != 0 ||
-         (have_tls_config && ((config.auth & kAuthPeap) || ((config.auth & kAuthEapTls) && tls_config.identity)));
+         (peap_usable() || (have_tls_config && (config.auth & kAuthEapTls) && tls_config.identity));
 }
 
 void PppEngine::Impl::eap_input(ConstByteView info) {
@@ -2172,6 +2177,8 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
 bool PppEngine::Impl::eap_method(uint8_t id, uint8_t type, ConstByteView data, bool tunneled, ByteWriter& w) {
   uint8_t& inner = tunneled ? peap_inner : eap_inner;
   bool& proved = tunneled ? peap_inner_proved : eap_server_proved;
+  // (EAP-GTC only inside PEAP: outside it the password would go in the clear, and it makes no keys for MPPE.)
+  if (tunneled && type == kEapGtc && config.peap_inner == kEapGtc) return gtc_answer(data, w);
   switch (type) {
     case kEapIdentity:
       w.u8(kEapIdentity);
@@ -2297,8 +2304,8 @@ bool PppEngine::Impl::eap_method(uint8_t id, uint8_t type, ConstByteView data, b
 
 // EAP-TLS or PEAP: the request goes to the TLS peer, which answers it.
 void PppEngine::Impl::eap_tls_request(uint8_t id, uint8_t type, ConstByteView data) {
-  const uint32_t wanted = type == kEapTls ? kAuthEapTls : kAuthPeap;
-  const bool usable = (config.auth & wanted) && have_tls_config && (type == kEapPeap || tls_config.identity);
+  // (EAP-TLS, and PEAP with EAP-TLS inside, need this computer's certificate.)
+  const bool usable = type == kEapPeap ? peap_usable() : (config.auth & kAuthEapTls) && have_tls_config && tls_config.identity;
   if (!usable || (eap_inner != 0 && eap_inner != type)) {
     uint8_t out[16];
     ByteWriter w{ByteView(out)};
@@ -2312,7 +2319,10 @@ void PppEngine::Impl::eap_tls_request(uint8_t id, uint8_t type, ConstByteView da
   if (!eap_tls) {
     eap::TlsPeerConfig c = tls_config;
     c.inner = this;
-    c.inner_type = kEapMsChapV2;
+    c.inner_type = config.peap_inner;
+    c.inner_identity = config.peap_inner == kEapTls ? tls_config.identity : nullptr;
+    c.peap_max_version = config.peap_max_version;
+    c.peap_v1_eap_label = config.peap_v1_eap_label;
     c.require_crypto_binding = config.peap_require_binding;
     // The most TLS data per response: what the server takes (its MRU) and the transport carries, less the EAP and EAP-TLS headers.
     uint32_t fragment = 1000;
@@ -2327,7 +2337,8 @@ void PppEngine::Impl::eap_tls_request(uint8_t id, uint8_t type, ConstByteView da
     }
     eap_tls_logged = false;
   }
-  if (type == kEapPeap && !have_password && !get_password()) return;   // (PEAP's inner MS-CHAPv2 needs it; asked before the TLS work)
+  // (PEAP's inner MS-CHAPv2 or GTC needs it; asked before the TLS work. PEAP-TLS signs in with the certificate.)
+  if (type == kEapPeap && config.peap_inner != kEapTls && !have_password && !get_password()) return;
   eap_inner = type;
   const eap::TlsPeer::Status s = eap_tls->request(type, id, data, &eap_scratch);
   if (!eap_tls_logged && !eap_tls->description().empty()) {
@@ -2361,17 +2372,59 @@ void PppEngine::Impl::eap_tls_succeeded() {
   ByteView(hlak).copy_from(msk.first(32));
   have_keys = true;
   eap_keys_direct = true;
-  if (eap_inner == kEapPeap) log(LogLine(eap_tls->crypto_bound() ? "PPP: PEAP crypto binding checked" : "PPP: PEAP without crypto binding"));
+  if (eap_inner == kEapPeap) {
+    LogLine l(eap_tls->peap_version() == 1 ? "PPP: PEAPv1" : eap_tls->crypto_bound() ? "PPP: PEAP crypto binding checked" : "PPP: PEAP without crypto binding");
+    if (!eap_tls->inner_description().empty()) l.s("; inside: ").s(eap_tls->inner_description());
+    log(l);
+  }
   eap_tls = UniquePointer<eap::TlsPeer>();
   auth_succeeded(Auth::Eap);
 }
 
-// PEAP's inner method (eap::IInnerMethod): the Identity, then EAP-MSCHAPv2.
+// EAP-GTC inside PEAP (RFC 3748 5.6): the first request is answered with the password ("RESPONSE=<identity>\0<password>" when it
+// starts "CHALLENGE=", as Cisco's servers ask); a further one (a token code, a new PIN) is shown to the user. At most 5 rounds.
+bool PppEngine::Impl::gtc_answer(ConstByteView prompt, ByteWriter& w) {
+  if (gtc_rounds >= 5) [[unlikely]] {
+    pending_error = TunnelError::Protocol;
+    (void)pending_text.assign("the EAP-GTC server keeps asking");
+    return false;
+  }
+  const StringView text(prompt);
+  w.u8(kEapGtc);
+  if (gtc_rounds++ == 0) {
+    if (!have_password && !get_password()) return false;
+    if (text.starts_with("CHALLENGE=")) {
+      w.bytes(StringView("RESPONSE=").bytes());
+      w.bytes(user.view().bytes().at_most(253));
+      w.u8(0);
+    }
+    w.bytes(password.view().bytes());
+  } else {
+    String answer(allocator);
+    const StringView shown = text.empty() ? StringView("Response:") : text.first(text.size() < 300 ? text.size() : 300);
+    if (!secrets.ask("VPN sign-in", shown, true, &answer)) {
+      pending_error = TunnelError::Cancelled;
+      (void)pending_text.assign("the server asked for more (EAP-GTC), and nothing was given");
+      return false;
+    }
+    w.bytes(answer.view().bytes());
+    answer.wipe();
+  }
+  if (!w.ok()) [[unlikely]] {
+    pending_error = TunnelError::Configuration;
+    (void)pending_text.assign("the EAP-GTC answer is too long");
+    return false;
+  }
+  peap_inner = kEapGtc;
+  return true;
+}
+
+// PEAP's inner method (eap::IInnerMethod): the Identity, then EAP-MSCHAPv2 or EAP-GTC (EAP-TLS inside runs in TlsPeer itself).
 bool PppEngine::Impl::inner_request(uint8_t identifier, uint8_t type, ConstByteView data, ByteBuffer* response) {
   response->clear();
   uint8_t out[kEapMethodResponseBytes];
   ByteWriter w{ByteView(out)};
-  const bool answer = (type == kEapIdentity || type == kEapMsChapV2) && eap_method(identifier, type, data, true, w) && w.ok();
+  const bool answer = (type == kEapIdentity || type == kEapMsChapV2 || type == kEapGtc) && eap_method(identifier, type, data, true, w) && w.ok();
   const bool ok = answer && response->append(w.written());
   wipe(ByteView(out));
   return ok;
@@ -2381,6 +2434,7 @@ bool PppEngine::Impl::inner_succeeded(uint8_t (&isk)[32]) {
   // [MS-PEAP] 3.1.5.5.2.2: Peer ISK = InnerMPPESendKey | InnerMPPERecvKey, EAP-MSCHAPv2's (RFC 3079 3: the client's MasterSendKey and
   // MasterReceiveKey, 16 bytes each), which is what mschap_keys() leaves in hlak.
   ByteView(isk).fill(0);
+  if (config.peap_inner == kEapGtc) return peap_inner == kEapGtc;   // (GTC makes no keys: the ISK is zeros, 3.1.5.5.2.2)
   if (peap_inner != kEapMsChapV2 || !peap_inner_proved) return false;
   mschap_keys();
   if (!have_keys) return false;

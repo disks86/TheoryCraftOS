@@ -28,8 +28,9 @@ namespace network::vpn::eap {
 
 namespace {
 
-// EAP-TLS and PEAP flags (RFC 5216 3.1, [MS-PEAP] 2.2.2); the low three bits of PEAP's are its version, 0 in every response (3.2.5.2).
-constexpr uint8_t kFlagLength = 0x80, kFlagMore = 0x40, kFlagStart = 0x20;
+// EAP-TLS and PEAP flags (RFC 5216 3.1, [MS-PEAP] 2.2.2); the low three bits of PEAP's are its version, the one agreed in every
+// response (3.2.5.2; draft-josefsson-pppext-eap-tls-eap-05 3.1).
+constexpr uint8_t kFlagLength = 0x80, kFlagMore = 0x40, kFlagStart = 0x20, kVersionMask = 0x07;
 // TLVs of the EAP TLV Extensions method ([MS-PEAP] 2.2.4, 2.2.8.1).
 constexpr uint16_t kTlvMandatory = 0x8000, kTlvTypeMask = 0x3FFF;
 constexpr uint16_t kTlvResult = 3, kTlvCryptobinding = 12;
@@ -159,6 +160,8 @@ bool TlsPeer::begin(uint8_t type) {
   outer_tlvs_.clear();
   server_checked_ = success_indication_ = crypto_bound_ = inner_failed_ = have_msk_ = resumed_ = fast_reconnect_ = ttls_started_ = false;
   tls_version_ = 0;
+  peap_version_ = 0;
+  inner_tls_ = UniquePointer<TlsPeer>();
   wipe(ByteView(isk_));
   wipe(ByteView(msk_));
   wipe(ByteView(ipmk_));
@@ -206,6 +209,12 @@ TlsPeer::Status TlsPeer::request(uint8_t type, uint8_t identifier, ConstByteView
     if (type == kTypePeap && piece.size() > kMaxOuterTlvs) [[unlikely]] return fail(TunnelError::Protocol, "the PEAP server's start packet is too long");
     if (!begin(type)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
     if (type == kTypePeap && !outer_tlvs_.append(piece)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+    if (type == kTypePeap) {
+      // The server names the highest version it speaks; this end answers with the lower of it and its own (draft-josefsson-pppext-
+      // eap-tls-eap-05 3.1, [MS-PEAP] 3.2.5.2), and a server that does not take that ends EAP.
+      const uint8_t offered = flags & kVersionMask, mine = config_.peap_max_version > 1 ? 1 : config_.peap_max_version;
+      peap_version_ = offered < mine ? offered : mine;
+    }
     return pump(response);
   }
   if (!tls_) [[unlikely]] return fail(TunnelError::Protocol, "EAP-TLS data came before the server started EAP-TLS");
@@ -278,7 +287,11 @@ TlsPeer::Status TlsPeer::pump(ByteBuffer* response) {
       if (s == Status::Failed) [[unlikely]] return s;
     } else {
       const Status s = phase2(scratch_.view());
-      if (s == Status::Failed) [[unlikely]] return s;
+      if (s == Status::Failed) [[unlikely]] {
+        // (an inner EAP-TLS alert of this end's goes to the server inside the tunnel before the conversation ends)
+        if (tls_->pipe->waiting()) (void)send_output(response);
+        return Status::Failed;
+      }
       answer = s == Status::Respond;
     }
   }
@@ -361,6 +374,7 @@ TlsPeer::Status TlsPeer::send_fragment(ByteBuffer* response) {
     head_bytes = 6;
   }
   if (more) head[1] |= kFlagMore;
+  if (method_ == kTypePeap) head[1] |= peap_version_;
   response->clear();
   if (!response->append(ConstByteView(head, head_bytes)) || !response->append(out_.view().subview(out_at_, n))) [[unlikely]]
     return fail(TunnelError::Internal, "out of memory");
@@ -373,7 +387,7 @@ TlsPeer::Status TlsPeer::send_fragment(ByteBuffer* response) {
 }
 
 TlsPeer::Status TlsPeer::empty_response(ByteBuffer* response) {
-  const uint8_t head[2] = {method_, 0};
+  const uint8_t head[2] = {method_, method_ == kTypePeap ? peap_version_ : uint8_t{0}};
   response->clear();
   if (!response->append(ConstByteView(head))) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   return Status::Respond;
@@ -383,12 +397,15 @@ bool TlsPeer::key_material(uint8_t (&out)[128]) {
   // RFC 5216 2.3 (and [MS-PEAP] 3.1.5.5.2.1, 3.1.5.7 with TLS 1.2): TLS-PRF-128(master secret, "client EAP encryption", client.random |
   // server.random), which is the RFC 5705 exporter with no context. RFC 9190 2.3 and RFC 9427 2.1 (TLS 1.3): TLS-Exporter(
   // "EXPORTER_EAP_TLS_Key_Material", Type-Code, 128), the type code 0x0D or 0x19 as the context.
-  // EAP-TTLS with TLS 1.2 (RFC 5281 8): "ttls keying material", 64 bytes (the MSK, then the EMSK in the next 64).
+  // EAP-TTLS with TLS 1.2 (RFC 5281 8): "ttls keying material", 64 bytes (the MSK, then the EMSK in the next 64). PEAPv1 with TLS 1.2
+  // (draft-josefsson-pppext-eap-tls-eap-05 2.5): "client PEAP encryption", or the older "client EAP encryption" when the profile says so.
   const TlsSocket& tls = *tls_->socket;
   const uint8_t type_code = method_;
   return tls_version_ == kTls13 ? tls.export_keying_material("EXPORTER_EAP_TLS_Key_Material", ConstByteView(&type_code, 1), true, ByteView(out))
-                                : tls.export_keying_material(method_ == kTypeTtls ? "ttls keying material" : "client EAP encryption", ConstByteView(), false,
-                                                             ByteView(out));
+                                : tls.export_keying_material(method_ == kTypeTtls                               ? "ttls keying material"
+                                                             : method_ == kTypePeap && peap_version_ == 1 && !config_.peap_v1_eap_label ? "client PEAP encryption"
+                                                                                                                                          : "client EAP encryption",
+                                                             ConstByteView(), false, ByteView(out));
 }
 
 StringView TlsPeer::method_name() const {
@@ -443,13 +460,104 @@ bool TlsPeer::seal_full(uint8_t identifier, uint8_t type, ConstByteView body) {
   return w.ok() && seal_inner(w.written());
 }
 
+// The inner method's response (its type octet, then its data): compressed in PEAPv0 (3.1.5.6), a whole EAP Response in PEAPv1.
+bool TlsPeer::seal_response(uint8_t identifier, ConstByteView typed) {
+  if (peap_version_ == 0) return seal_inner(typed);
+  if (typed.empty() || typed.size() > 0xFFFF - 4) [[unlikely]] return false;
+  ByteBuffer packet(allocator_);
+  const bool ok = packet.put8(kCodeResponse) && packet.put8(identifier) && packet.put8(static_cast<uint8_t>((typed.size() + 4) >> 8)) &&
+                  packet.put8(static_cast<uint8_t>(typed.size() + 4)) && packet.append(typed) && seal_inner(packet.view());
+  wipe(packet.writable_view());
+  return ok;
+}
+
+// Inner EAP-TLS (PEAP-TLS: Windows' "Smart card or other certificate" inside PEAP): a second TlsPeer, run over the inner method's packets,
+// with the inner certificate. Its server is checked as the outer one is.
+TlsPeer::Status TlsPeer::inner_tls_step(uint8_t identifier, ConstByteView body) {
+  if (!inner_tls_) {
+    TlsPeerConfig c = config_;
+    c.identity = config_.inner_identity;
+    c.inner = nullptr;
+    c.ttls = nullptr;
+    c.inner_identity = nullptr;
+    c.inner_type = kTypeMsChapV2;
+    c.sessions = nullptr;   // (resumption and fast reconnect belong to the outer session)
+    c.session_name = nullptr;
+    c.peap_max_version = 0;
+    inner_tls_ = UniquePointer<TlsPeer>::make(allocator_, allocator_, c);
+    if (!inner_tls_) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+  }
+  ByteBuffer out(allocator_);
+  const Status s = inner_tls_->request(kTypeTls, identifier, body, &out);
+  if (s == Status::Ignore) return Status::Ignore;
+  const bool sealed = !out.view().empty() && seal_response(identifier, out.view());
+  if (s == Status::Failed) {
+    String line(allocator_);
+    const bool ok = line.assign("inside PEAP: ") && line.append(inner_tls_->error_text());
+    return fail(inner_tls_->error(), ok ? line.view() : inner_tls_->error_text());
+  }
+  if (!sealed) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the PEAP response");
+  return Status::Respond;
+}
+
+// isEAPAuthSuccess and the ISK ([MS-PEAP] 3.1.5.5.2.2): the carrier's inner method, or inner EAP-TLS, whose ISK is its MSK's first 32
+// bytes (InnerMPPESendKey | InnerMPPERecvKey of RFC 5216 2.3's MS-MPPE keys: the peer's send key is the key material's first 32 bytes).
+bool TlsPeer::inner_done(uint8_t (&isk)[32]) {
+  ByteView(isk).fill(0);
+  if (config_.inner_type != kTypeTls) return config_.inner->inner_succeeded(isk);
+  if (!inner_tls_) return false;
+  if (!inner_tls_->succeeded() && (inner_tls_->error() != TunnelError::None || !inner_tls_->success())) return false;
+  ByteView(isk).copy_from(inner_tls_->msk().first(32));
+  return true;
+}
+
+StringView TlsPeer::inner_description() const { return inner_tls_ ? inner_tls_->description() : StringView(); }
+
+// PEAPv1's tunneled EAP-Success or EAP-Failure. Success is believed only once the inner method finished (or, on a resumed session, as
+// fast reconnect when allowed: the draft's 2.4 lets the server skip phase 2 then); either is answered with an empty PEAP response.
+TlsPeer::Status TlsPeer::v1_result(bool success) {
+  if (peap_ != Peap::Tunnel && peap_ != Peap::IdentitySent && peap_ != Peap::InnerRunning) return Status::Ignore;
+  if (!success) {
+    inner_failed_ = true;
+    peap_ = Peap::FailureSent;
+    return Status::Respond;
+  }
+  const bool fast = peap_ == Peap::Tunnel;
+  if (fast ? !(resumed_ && config_.allow_fast_reconnect) : !inner_done(isk_)) [[unlikely]] {
+    if (inner_tls_ && inner_tls_->error() != TunnelError::None) return fail(inner_tls_->error(), inner_tls_->error_text());
+    return fail(TunnelError::Protocol, "the PEAPv1 server reported success before the sign-in inside it finished");
+  }
+  if (config_.require_crypto_binding) {
+    (void)error_text_.assign("the PEAP server does not do crypto binding, which this connection requires (PEAPv1 has none)");
+    peap_ = Peap::FailureSent;
+    return Status::Respond;
+  }
+  uint8_t material[128];
+  const bool ok = key_material(material);
+  if (ok) ByteView(msk_).copy_from(ConstByteView(material).first(64));
+  wipe(ByteView(material));
+  if (!ok) [[unlikely]] return fail(TunnelError::Internal, "the PEAP keys could not be made");
+  fast_reconnect_ = fast;
+  peap_ = Peap::SuccessSent;
+  return Status::Respond;
+}
+
 // One inner message, as 3.2.5.4.2 sorts them by the state.
 TlsPeer::Status TlsPeer::phase2(ConstByteView message) {
-  // The EAP TLV Extensions method and the Expanded Types come whole (code, identifier, length); everything else compressed, with the
-  // outer packet's code and identifier (3.1.5.6).
-  const bool full = message.size() >= 5 && message[0] == kCodeRequest && load_be16(message, 2) == message.size() &&
-                    (message[4] == kTypeExtensions || message[4] == kTypeExpanded);
   if (message.empty()) [[unlikely]] return Status::Ignore;
+  bool full = false;
+  if (peap_version_ == 1) {
+    // PEAPv1: whole EAP packets; a tunneled EAP-Success or EAP-Failure (4 bytes) ends phase 2 (draft-josefsson-pppext-eap-tls-eap-05 2.2).
+    if (message.size() < 4 || load_be16(message, 2) != message.size()) [[unlikely]] return Status::Ignore;
+    if (message[0] == kCodeSuccess || message[0] == kCodeFailure) return message.size() == 4 ? v1_result(message[0] == kCodeSuccess) : Status::Ignore;
+    if (message[0] != kCodeRequest || message.size() < 5) [[unlikely]] return Status::Ignore;
+    full = true;
+  } else {
+    // The EAP TLV Extensions method and the Expanded Types come whole (code, identifier, length); everything else compressed, with the
+    // outer packet's code and identifier (3.1.5.6).
+    full = message.size() >= 5 && message[0] == kCodeRequest && load_be16(message, 2) == message.size() &&
+           (message[4] == kTypeExtensions || message[4] == kTypeExpanded);
+  }
   const uint8_t identifier = full ? message[1] : identifier_;
   const uint8_t type = full ? message[4] : message[0];
   const ConstByteView body = message.dropped(full ? 5 : 1);
@@ -480,7 +588,7 @@ TlsPeer::Status TlsPeer::phase2(ConstByteView message) {
     case Peap::Tunnel:
       // 3.2.5.4.4: the inner Identity.
       if (type != kTypeIdentity) return Status::Ignore;
-      if (!config_.inner->inner_request(identifier, type, body, &scratch_) || !seal_inner(scratch_.view())) [[unlikely]]
+      if (!config_.inner->inner_request(identifier, type, body, &scratch_) || !seal_response(identifier, scratch_.view())) [[unlikely]]
         return fail(TunnelError::Internal, "the PEAP inner identity could not be sent");
       peap_ = Peap::IdentitySent;
       return Status::Respond;
@@ -488,15 +596,16 @@ TlsPeer::Status TlsPeer::phase2(ConstByteView message) {
       if (type != config_.inner_type) {
         // 3.2.5.4.2 4.4: a Nak naming the inner method this end is configured with.
         const uint8_t nak[2] = {kTypeNak, config_.inner_type};
-        if (!seal_inner(ConstByteView(nak))) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the PEAP response");
+        if (!seal_response(identifier, ConstByteView(nak))) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the PEAP response");
         return Status::Respond;
       }
       peap_ = Peap::InnerRunning;
       [[fallthrough]];
     case Peap::InnerRunning:
       if (type != config_.inner_type) return Status::Ignore;
+      if (config_.inner_type == kTypeTls) return inner_tls_step(identifier, body);
       if (!config_.inner->inner_request(identifier, type, body, &scratch_)) return Status::Ignore;
-      if (!seal_inner(scratch_.view())) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the PEAP response");
+      if (!seal_response(identifier, scratch_.view())) [[unlikely]] return fail(TunnelError::Internal, "TLS could not take the PEAP response");
       return Status::Respond;
     default: return Status::Ignore;
   }
@@ -520,7 +629,8 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
       result = load_be16(value, 0);
       if (result != kResultSuccess && result != kResultFailure) [[unlikely]] return Status::Ignore;   // (reserved values: 2.2.8.1.2)
       have_result = true;
-    } else if (tlv == kTlvCryptobinding) {
+    } else if (tlv == kTlvCryptobinding && peap_version_ == 0) {
+      // ([MS-PEAP]'s crypto binding is version 0's; in version 1 it is a TLV this end does not know, below.)
       if (length != kCryptobindingTlvBytes - 4 || have_binding) [[unlikely]] return Status::Ignore;
       binding = tlvs.subview(at, kCryptobindingTlvBytes);
       have_binding = true;
@@ -556,8 +666,9 @@ TlsPeer::Status TlsPeer::tlv_request(uint8_t identifier, ConstByteView tlvs) {
   const bool fast = peap_ == Peap::Tunnel;
   if (fast && !(resumed_ && config_.allow_fast_reconnect)) return have_result ? respond(kResultFailure, Peap::Tunnel) : Status::Ignore;
   // Steps 2 and 3: the inner method's outcome, and its keys.
-  if (!fast && !config_.inner->inner_succeeded(isk_)) {
-    (void)error_text_.assign("the sign-in inside PEAP did not finish before the server's result");
+  if (!fast && !inner_done(isk_)) {
+    if (inner_tls_ && inner_tls_->error() != TunnelError::None) (void)error_text_.assign(inner_tls_->error_text());
+    else (void)error_text_.assign("the sign-in inside PEAP did not finish before the server's result");
     return respond(kResultFailure, Peap::FailureSent);
   }
   if (!have_result) return Status::Ignore;   // (step 11)
@@ -707,7 +818,8 @@ void TlsPeer::failure() {
   } else if (method_ == kTypeTtls) {
     (void)fail(TunnelError::Authentication, "the server refused the user name or password (EAP-TTLS: EAP failure)");
   } else if (inner_failed_) {
-    (void)fail(TunnelError::Authentication, "the server refused the user name or password (PEAP result: failure)");
+    (void)fail(TunnelError::Authentication, config_.inner_type == kTypeTls ? StringView("the server refused this computer's certificate (PEAP result: failure)")
+                                                                           : StringView("the server refused the user name or password (PEAP result: failure)"));
   } else {
     (void)fail(TunnelError::Authentication, "the PEAP server ended the sign-in (EAP failure)");
   }
