@@ -261,7 +261,8 @@ bool NetworkStackSet::resolve(StringView name, uint32_t timeout_ms, Ipv4Address*
     if (only >= 0 && i != static_cast<uint32_t>(only)) continue;
     if (only < 0 && skip_tunnels && kind(i) == StackKind::Tunnel) continue;
     NetworkStack& stack = *at(i);
-    if (!stack.configuration().configured() || stack.configuration().dns.is_unspecified()) continue;
+    // (a tunnel whose split-DNS rules name servers for this name may answer it without a server in its configuration)
+    if (!stack.configuration().configured() || (stack.configuration().dns.is_unspecified() && !stack.dns().has_domain_server(name))) continue;
     SharedPointer<IDnsQuery> query = stack.dns().query(name);
     if (!query) return false;  // not a valid name (the same for every interface) or out of memory
     if (!queries.push_back(query) || !owners.push_back(i)) [[unlikely]] return false;
@@ -433,7 +434,7 @@ INetworkStack* NetworkStackSet::dns_stack(StringView name) const {
       block = routing_.block_outside;
     }
     INetworkStack* vpn = tunnel >= 0 ? at(static_cast<uint32_t>(tunnel)) : nullptr;
-    if (vpn && covered && !vpn->configuration().dns.is_unspecified()) return vpn;
+    if (vpn && covered && (!vpn->configuration().dns.is_unspecified() || vpn->dns().has_domain_server(name))) return vpn;
     if (block) return vpn;   // (null while the tunnel is down: no name leaks)
   }
   return physical_default(*this, &NetworkStackSet::is_tunnel);

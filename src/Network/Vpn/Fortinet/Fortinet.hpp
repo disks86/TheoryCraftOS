@@ -25,16 +25,22 @@
 //        - user and password: POST /remote/logincheck (username, credential, realm, ajax=1). A second factor comes back as "ret=...,
 //          tokeninfo=..." with reqid, polid, grp, portal, peer and magic: the one-time code (FortiToken, e-mail, SMS) is asked through the
 //          VPN prompter and posted with them; with FortiToken Mobile push an empty answer sends "ftmpush=1" and the push is approved on
-//          the phone. An HTML form (HTTP 401) is the older form of the same question.
+//          the phone. An HTML form (HTTP 401) is the older form of the same question. A form (or a redirect of the sign-in page) that
+//          sends the client to another server is followed as openconnect follows a redirect to another host: that server is looked up
+//          over the physical network (IServerLocator), its certificate is checked as the first one's was (CA, pin, else the user
+//          confirms its fingerprint), the first server's cookies are not sent to it, and the rest of the session goes to it.
+//        - FortiOS 7.4 and later may answer the sign-in page with a script that sends the browser on (top.location="..."): followed.
 //        - a client certificate alone (auth = certificate): the certificate is shown in the TLS handshake and the server sets the cookie.
 //        - single sign-on (auth = saml): a browser window (ISecretSource::web_sign_in) opens https://server/remote/saml/start, and the
 //          SVPNCOOKIE the FortiGate sets is taken when it reaches /sslvpn/portal.html. Without a browser the user signs in elsewhere and
 //          gives either the SVPNCOOKIE value or the address the browser was sent to at the end (".../remote/saml/auth_id?id=..."), as
 //          openfortivpn's --cookie-on-stdin does; with an id, GET /remote/saml/auth_id?id=... yields the cookie.
 //   3. GET /remote/index and /remote/fortisslvpn (the tunnel is allotted), then /remote/fortisslvpn_xml: the addresses, DNS servers and
-//      domains, split DNS, split routes (included, or excluded with negate="1"), IPv6, the DTLS offer and the timeouts.
+//      domains, split DNS (each <split-dns> rule's domains to its own servers: TunnelAddresses::dns_rules), split routes (included, or
+//      excluded with negate="1"), IPv6, the DTLS offer and the timeouts.
 //   4. The tunnel: PPP (Ppp/PppEngine: LCP, IPCP and IPV6CP; no sign-in and no header compression, which FortiGates refuse) in Fortinet's
-//      framing, a 6-byte header (the whole length, 0x5050, the PPP frame's length) before each frame:
+//      framing, a 6-byte header (the whole length, 0x5050, the PPP frame's length) before each frame. (The "tun" tunnel method that
+//      newer FortiOS lists beside "ppp" is not spoken: its wire format is documented nowhere public - see docs/Vpn.md.)
 //        - over DTLS 1.2 on the same port, when the server offers it (sslvpn-tunnel dtls="1") and `dtls` is not 0: the handshake checks
 //          the server's certificate as HTTPS did, then "GFtype clthello SVPNCOOKIE <cookie>" must be answered "GFtype svrhello
 //          handshake ok";

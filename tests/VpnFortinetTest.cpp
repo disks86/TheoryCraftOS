@@ -126,10 +126,15 @@ struct FortiGate {
   bool reconnect_without_reauth = true;
   bool xml_404 = false, bad_xml = false, bad_logincheck = false, hostcheck = false, refuse_tunnel = false, bad_frames = false, dead = false;
   uint32_t client_hello_timeout = 10;
+  std::string html_action = "/remote/logincheck";   // where the second factor's HTML form posts
+  std::string login_location;          // GET /remote/login answers 302 with this Location (another server)
+  bool script_redirect_once = false;   // FortiOS 7.4: the first sign-in page is a script that sends the browser on (top.location="...")
+  bool frame_guard = false;            // the sign-in page has a script that names its own address (not a redirect)
   // what happened
   std::vector<std::string> requests;
   std::vector<std::map<std::string, std::string>> logincheck_forms;
   std::string cookie, last_user_agent, last_host;
+  std::vector<std::string> cookie_headers;   // the Cookie header of each request ("" for none)
   Bytes client_cert_seen;
   int logouts = 0, tls_tunnels = 0, dtls_tunnels = 0, dtls_hellos = 0, lcp_compression_asked = 0, bad_headers = 0, frames_tls = 0, frames_dtls = 0;
   int tunnel_requests_rejected = 0;
@@ -149,12 +154,12 @@ struct FortiGate {
   std::unique_ptr<PppPeer> peer;
   Carrier carrier = Carrier::None;
 
-  explicit FortiGate(VpnBed& b) : bed(b) {
+  explicit FortiGate(VpnBed& b, const char* host = "vpn.example.test", uint16_t port = 443) : bed(b), name(host) {
     cert = octest::make_test_certificate(random, name.c_str(), key);
     other_cert = octest::make_test_certificate(random, name.c_str(), other_key);
     listener = bed.lan.b.tcp_open();
-    assert(listener && listener->listen(443));
-    udp = bed.lan.b.udp_open(443);
+    assert(listener && listener->listen(port));
+    udp = bed.lan.b.udp_open(port);
     assert(udp);
   }
   uint64_t now() const { return bed.lan.clock.us / 1000; }
@@ -195,6 +200,8 @@ struct FortiGate {
                     "<client-config save-password='off' keep-alive='off' auto-connect='off' />\n"
                     "<ipv4>\n<dns ip='10.99.0.53' />\n<dns ip='10.99.0.54' domain='corp.example' />\n"
                     "<split-dns domains='intranet.example,lab.example' dnsserver1='10.99.0.55' dnsserver2='' />\n"
+                    "<split-dns domains='*.dev.example; Build.Dev.Example.' dnsserver1='10.99.0.56' dnsserver2='10.99.0.57' />\n"
+                    "<split-dns dnsserver1='10.99.0.58' />\n"
                     "<assigned-addr ipv4='10.99.0.2' />\n<split-tunnel-info>\n<addr ip='10.99.0.0' mask='255.255.255.0' />\n"
                     "<addr ip='172.16.0.0' mask='255.240.0.0' />\n</split-tunnel-info>\n<split-tunnel-info negate='1'>\n"
                     "<addr ip='10.99.0.200' mask='255.255.255.255' />\n</split-tunnel-info>\n</ipv4>\n";
@@ -237,7 +244,7 @@ struct FortiGate {
         return respond(c, "200 OK", "", "ret=2,reqid=5,polid=1-1-26,grp=staff,portal=full-access,peer=alice-peer,magic=1-12345,tokeninfo=ftm_push,chal_msg=");
       case TwoFactor::Html:
         return respond(c, "401 Unauthorized", "",
-                       "<html><body><FORM action=\"/remote/logincheck\" method=\"post\" name=\"f\">Please enter the code sent by <b>e-mail</b>"
+                       "<html><body><FORM action=\"" + html_action + "\" method=\"post\" name=\"f\">Please enter the code sent by <b>e-mail</b>"
                        "<INPUT type=\"hidden\" name=\"magic\" value=\"1-777\"><input type=hidden name=reqid value=9>"
                        "<input type=\"hidden\" name=\"username\" value=\"alice\"><input type=\"password\" name=\"credential\" size=\"20\">"
                        "<input type=\"submit\" value=\"OK\"></form></body></html>");
@@ -251,6 +258,7 @@ struct FortiGate {
     requests.push_back(line);
     last_user_agent = header(head, "User-Agent");
     last_host = header(head, "Host");
+    cookie_headers.push_back(header(head, "Cookie"));
     const size_t sp = line.find(' '), sp2 = line.rfind(' ');
     const std::string method = line.substr(0, sp), path = line.substr(sp + 1, sp2 - sp - 1);
     if (line.substr(sp2 + 1) != "HTTP/1.1") return respond(c, "400 Bad Request", "", "");
@@ -259,6 +267,14 @@ struct FortiGate {
     if (path.rfind("/remote/login", 0) == 0 && method == "GET") {
       if (path.find("realm=" + realm) == std::string::npos) return respond(c, "200 OK", "", "<html>no realm</html>");
       if (certificate_sign_in && !c.tls->client_certificate.empty()) return respond(c, "200 OK", new_session(), "<html>signed in</html>");
+      if (!login_location.empty()) return respond(c, "302 Found", "Location: " + login_location + "\r\n", "");
+      if (script_redirect_once) {
+        script_redirect_once = false;
+        return respond(c, "200 OK", "", "<html><head><script language=\"javascript\">top.location=\"/remote/login/?realm=" + realm +
+                                            "&lang=en\";</script></head></html>");
+      }
+      if (frame_guard)
+        return respond(c, "200 OK", "", "<html><script>if (top != self) top.location=\"/remote/login\";</script><form>login</form></html>");
       return respond(c, "200 OK", "Set-Cookie: SVPNTMPCOOKIE=tmp1; path=/\r\n",
                      "<html><head><script>var x=1;</script></head><body><form>login</form></body></html>");
     }
@@ -518,9 +534,28 @@ static bool echo(VpnBed& bed, uint32_t total, bool v6 = false, int max_ms = 1200
 
 // ---------------------------------------------------------------- a connection through the bed
 
+// Names the tunnel looks up (another server it is sent to) and the moves it makes there.
+struct TestLocator final : IServerLocator {
+  network::INetworkStack* stack = nullptr;
+  std::map<std::string, IpAddress> names;
+  std::vector<IpAddress> moves;
+  bool resolve(StringView name, IpAddress* out) override {
+    auto it = names.find(std::string(name.data(), name.size()));
+    if (it == names.end()) return false;
+    *out = it->second;
+    return true;
+  }
+  network::INetworkStack* move_server(const IpAddress& server) override {
+    moves.push_back(server);
+    return stack;
+  }
+};
+
 struct Fixture {
   VpnBed bed;
   FortiGate server{bed};
+  FortiGate* other = nullptr;   // a second server the sign-in may be sent to (polled too; the tunnel's packets go to it once it has one)
+  TestLocator locator;
   TestAllocator a;
   VpnProfile profile{a};
   UniquePointer<IVpnTunnel> client;
@@ -534,10 +569,16 @@ struct Fixture {
     bed.secrets.secrets["password"] = "secret";
   }
   bool start() {
-    client = make_tunnel(bed.environment(profile));
+    locator.stack = &bed.lan.a;
+    TunnelEnvironment env = bed.environment(profile);
+    env.locator = &locator;
+    client = make_tunnel(env);
     bed.client = client.get();
-    bed.server_poll = [this] { server.poll(); };
-    bed.server_send = [this](ConstByteView p) { return server.send_packet(p); };
+    bed.server_poll = [this] {
+      server.poll();
+      if (other) other->poll();
+    };
+    bed.server_send = [this](ConstByteView p) { return other && other->peer ? other->send_packet(p) : server.send_packet(p); };
     return client && client->start();
   }
   bool connect(int max_ms = 30000) {
@@ -592,6 +633,7 @@ static void test_dtls_tunnel() {
   CHECK(t.dns_count >= 2 && t.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 53)) && t.dns[1] == IpAddress(Ipv4Address::make(10, 99, 0, 54)));
   CHECK(t.route_count == 3 && t.excluded_count == 1 && !t.default_route);
   CHECK(str(t.domain_view()) == "corp.example");
+  CHECK(t.dns_rule_count == 2 && t.dns_rules[1].dns_count == 2 && has_log(f.bed.logs, "split DNS: 2 rules"));
   CHECK(!t.ipv6.is_unspecified());
   CHECK(has_log(f.bed.logs, "FortiOS 7.2.5 build 1517"));
   // traffic both ways, IPv4 and IPv6, TCP and UDP
@@ -756,6 +798,114 @@ static void test_identity() {
     h[0] ^= 1;
     (void)p.profile.settings.set(fortinet_keys::kServerCert, StringView(("sha256:" + hex_of(h, 32)).c_str()));
     CHECK(p.fails(TunnelError::ServerIdentity));
+  }
+}
+
+// ---------------------------------------------------------------- a sign-in sent to another server
+
+static void test_other_server() {
+  const IpAddress kOther(Ipv4Address::make(10, 0, 0, 2));   // (the second server listens on the same machine, on another port)
+  {  // the second factor's form posts to another server: the sign-in, and the whole session after it, go on there
+    Fixture f;
+    FortiGate otp(f.bed, "otp.example.test", 8443);
+    f.other = &otp;
+    f.locator.names["otp.example.test"] = kOther;
+    f.server.two_factor = otp.two_factor = TwoFactor::Html;
+    f.server.html_action = "https://otp.example.test:8443/remote/logincheck";
+    f.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(f.connect());
+    CHECK(f.server.logincheck_forms.size() == 1 && otp.logincheck_forms.size() == 1 && otp.logincheck_forms[0]["magic"] == "1-777");
+    // its certificate is checked on its own (no trust configured here: the user is asked about each), and the first one's cookies stay there
+    CHECK(f.bed.secrets.identities.size() == 2 && f.bed.secrets.identities[0] == "fortinet:vpn.example.test:443" &&
+          f.bed.secrets.identities[1] == "fortinet:otp.example.test:8443");
+    CHECK(!otp.cookie_headers.empty() && otp.cookie_headers[0].find("SVPNTMPCOOKIE") == std::string::npos);
+    CHECK(f.locator.moves.size() == 1 && f.locator.moves[0] == kOther);
+    CHECK(otp.requested("GET /remote/index ") && otp.requested("GET /remote/fortisslvpn_xml") && !f.server.requested("GET /remote/index "));
+    CHECK(otp.last_host == "otp.example.test:8443" && otp.dtls_tunnels == 1 && f.server.dtls_tunnels == 0);
+    CHECK(has_log(f.bed.logs, "the sign-in goes on at otp.example.test:8443"));
+    CHECK(echo(f.bed, 8000));
+    if (f.client->state() == TunnelState::Up) f.finish();
+    CHECK(otp.logouts == 1 && f.server.logouts == 0);
+  }
+  {  // a redirect of the sign-in page to another server: followed the same way
+    Fixture f;
+    FortiGate other(f.bed, "portal.example.test", 10443);
+    f.other = &other;
+    f.locator.names["portal.example.test"] = kOther;
+    f.server.login_location = "https://portal.example.test:10443/remote/login?realm=staff";
+    CHECK(f.connect());
+    CHECK(other.logincheck_forms.size() == 1 && f.server.logincheck_forms.empty() && other.tls_tunnels + other.dtls_tunnels == 1);
+    if (f.client->state() == TunnelState::Up) f.finish();
+  }
+  {  // a servercert pin of the first server does not stand for the second: ServerIdentity
+    Fixture f;
+    FortiGate otp(f.bed, "otp.example.test", 8443);
+    f.other = &otp;
+    f.locator.names["otp.example.test"] = kOther;
+    f.server.two_factor = otp.two_factor = TwoFactor::Html;
+    f.server.html_action = "https://otp.example.test:8443/remote/logincheck";
+    f.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    uint8_t h[32];
+    crypto::hash(crypto::HashKind::Sha256, octest::cv(f.server.cert), h);
+    (void)f.profile.settings.set(fortinet_keys::kServerCert, StringView(("sha256:" + hex_of(h, 32)).c_str()));
+    CHECK(f.fails(TunnelError::ServerIdentity));
+    CHECK(otp.logincheck_forms.empty());
+  }
+  {  // the user does not trust the second server's certificate: ServerIdentity, nothing posted to it
+    Fixture f;
+    FortiGate otp(f.bed, "otp.example.test", 8443);
+    f.other = &otp;
+    f.locator.names["otp.example.test"] = kOther;
+    f.server.two_factor = TwoFactor::Html;
+    f.server.html_action = "https://otp.example.test:8443/remote/logincheck";
+    f.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    int asked = 0;
+    f.bed.each_step = [&] { f.bed.secrets.trust_identities = (asked = int(f.bed.secrets.identities.size())) < 1; };
+    CHECK(f.fails(TunnelError::ServerIdentity));
+    CHECK(asked == 2 && otp.logincheck_forms.empty());
+  }
+  {  // a name that does not resolve: Unreachable; plain HTTP: Protocol
+    Fixture f;
+    f.server.two_factor = TwoFactor::Html;
+    f.server.html_action = "https://nowhere.example.test/remote/logincheck";
+    f.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(f.fails(TunnelError::Unreachable));
+    Fixture g;
+    g.server.two_factor = TwoFactor::Html;
+    g.server.html_action = "http://otp.example.test/remote/logincheck";
+    g.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(g.fails(TunnelError::Protocol));
+    Fixture h;
+    h.server.two_factor = TwoFactor::Html;
+    h.server.html_action = "javascript:submit()";
+    h.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(h.fails(TunnelError::Protocol));
+  }
+  {  // the same server written out in full: no move
+    Fixture f;
+    f.server.two_factor = TwoFactor::Html;
+    f.server.html_action = "https://VPN.example.test/remote/logincheck";
+    f.bed.secrets.answers["Please enter the code sent by e-mail"] = "654321";
+    CHECK(f.connect());
+    CHECK(f.locator.moves.empty() && f.server.logincheck_forms.size() == 2);
+    if (f.client->state() == TunnelState::Up) f.finish();
+  }
+  {  // FortiOS 7.4: the sign-in page is a script that sends the browser on; followed
+    Fixture f;
+    f.server.script_redirect_once = true;
+    CHECK(f.connect());
+    CHECK(f.server.requested("GET /remote/login/?realm=staff&lang=en ") && f.server.logincheck_forms.size() == 1);
+    CHECK(has_log(f.bed.logs, "script redirect"));
+    if (f.client->state() == TunnelState::Up) f.finish();
+  }
+  {  // a script that names the page's own address (a frame guard) is not a redirect
+    Fixture f;
+    f.server.frame_guard = true;
+    CHECK(f.connect());
+    int logins = 0;
+    for (const std::string& r : f.server.requests) logins += r.rfind("GET /remote/login", 0) == 0;
+    CHECK(logins == 1 && f.server.logincheck_forms.size() == 1);
+    if (f.client->state() == TunnelState::Up) f.finish();
   }
 }
 
@@ -975,17 +1125,77 @@ static void test_parsers() {
     CHECK(c.dtls && c.has_ipv4 && c.has_ipv6 && c.addresses.ipv4 == Ipv4Address::make(10, 99, 0, 2));
     CHECK(c.addresses.ipv6 == Ipv6Address::make(0xFD99, 0, 0, 0, 0, 0, 0, 2) && c.addresses.ipv6_prefix == 64);
     CHECK(c.addresses.dns_count == 3 && c.addresses.route_count == 3 && c.addresses.excluded_count == 1 && !c.addresses.default_route);
-    CHECK(str(c.addresses.domain_view()) == "corp.example" && c.split_dns_rules == 1);
+    CHECK(str(c.addresses.domain_view()) == "corp.example" && c.addresses.domain_count() == 1);
+    // every <split-dns> rule kept, each with its domains and its servers (one with no domain is left out)
+    CHECK(c.split_dns_rules == 3 && c.split_dns_dropped == 1 && c.addresses.dns_rule_count == 2);
+    {
+      const TunnelAddresses::DnsRule& r0 = c.addresses.dns_rules[0];
+      const TunnelAddresses::DnsRule& r1 = c.addresses.dns_rules[1];
+      CHECK(r0.domain_count() == 2 && str(r0.domain_at(0)) == "intranet.example" && str(r0.domain_at(1)) == "lab.example");
+      CHECK(r0.dns_count == 1 && r0.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 55)));
+      CHECK(r1.domain_count() == 2 && str(r1.domain_at(0)) == "dev.example" && str(r1.domain_at(1)) == "build.dev.example");
+      CHECK(r1.dns_count == 2 && r1.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 56)) && r1.dns[1] == IpAddress(Ipv4Address::make(10, 99, 0, 57)));
+    }
+    // several DNS suffixes on <dns domain=...>: all of them are resolved inside the tunnel
+    CHECK(parse_tunnel_config("<sslvpn-tunnel><ipv4><dns ip='10.0.0.1' domain='a.example;b.example c.example'/></ipv4></sslvpn-tunnel>", &c));
+    CHECK(c.addresses.domain_count() == 3 && str(c.addresses.domain_at(0)) == "a.example" && str(c.addresses.domain_at(2)) == "c.example");
+    // a rule with domains but no server: its domains go to the tunnel's own servers
+    CHECK(parse_tunnel_config("<sslvpn-tunnel><ipv4><dns ip='10.0.0.1'/><split-dns domains='n.example'/></ipv4></sslvpn-tunnel>", &c));
+    CHECK(c.addresses.dns_rule_count == 0 && c.addresses.domain_count() == 1 && str(c.addresses.domain_at(0)) == "n.example" && c.split_dns_dropped == 0);
+    // IPv6 split DNS servers
+    CHECK(parse_tunnel_config("<sslvpn-tunnel><ipv6><split-dns domains='v6.example' dnsserver1='fd00::53'/></ipv6></sslvpn-tunnel>", &c));
+    CHECK(c.addresses.dns_rule_count == 1 && c.addresses.dns_rules[0].dns[0] == IpAddress(Ipv6Address::make(0xFD00, 0, 0, 0, 0, 0, 0, 0x53)));
+    // a server that is not an address: the document is refused
+    CHECK(!parse_tunnel_config("<sslvpn-tunnel><ipv4><split-dns domains='x.example' dnsserver1='10.1.1'/></ipv4></sslvpn-tunnel>", &c));
+    CHECK(parse_tunnel_config(sv(xml), &c));
     CHECK(c.idle_timeout == 300 && c.auth_timeout == 28800 && c.client_hello_timeout == 10 && c.reconnect_without_reauth && c.check_source_ip);
     CHECK(c.ppp_method && c.tun_method && std::string(c.fos_version) == "FortiOS 7.2.5 build 1517");
-    // no split routes: the default route; split DNS fills in for missing servers and domain
+    // no split routes: the default route; split DNS's servers fill in for missing ones, and its domain is a rule (not the search domain)
     CHECK(parse_tunnel_config("<sslvpn-tunnel><ipv4><assigned-addr ipv4='10.1.2.3'/><split-dns domains='x.example' dnsserver1='10.1.1.1'/></ipv4></sslvpn-tunnel>", &c));
-    CHECK(c.addresses.default_route && !c.dtls && c.addresses.dns_count == 1 && str(c.addresses.domain_view()) == "x.example");
+    CHECK(c.addresses.default_route && !c.dtls && c.addresses.dns_count == 1 && c.addresses.domain_count() == 0 && c.addresses.dns_rule_count == 1);
     CHECK(!parse_tunnel_config("<html/>", &c) && !parse_tunnel_config("", &c));
     CHECK(!parse_tunnel_config("<sslvpn-tunnel><ipv4><assigned-addr ipv4='1.2.3'/></ipv4></sslvpn-tunnel>", &c));
     fuzz(xml, 4000, [&](const std::string& s) {
       TunnelConfig d;
-      if (parse_tunnel_config(sv(s), &d)) CHECK(d.addresses.route_count <= TunnelAddresses::kMaxRoutes && d.addresses.dns_count <= TunnelAddresses::kMaxDns);
+      if (parse_tunnel_config(sv(s), &d)) {
+        CHECK(d.addresses.route_count <= TunnelAddresses::kMaxRoutes && d.addresses.dns_count <= TunnelAddresses::kMaxDns);
+        CHECK(d.addresses.dns_rule_count <= TunnelAddresses::kMaxDnsRules);
+        for (uint32_t r = 0; r < d.addresses.dns_rule_count; ++r) {
+          const TunnelAddresses::DnsRule& rule = d.addresses.dns_rules[r];
+          CHECK(rule.dns_count >= 1 && rule.dns_count <= TunnelAddresses::kMaxDns && rule.domain_count() >= 1);
+          CHECK(rule.domain_bytes <= TunnelAddresses::kMaxDomainBytes);
+          for (uint32_t i = 0, n = rule.domain_count(); i < n; ++i) CHECK(!rule.domain_at(i).empty());
+        }
+      }
+    });
+  }
+  // addresses the server sends the client to
+  {
+    StringView host, path;
+    uint16_t port = 0;
+    CHECK(parse_https_url("https://otp.example.test:8443/remote/logincheck?x=1", &host, &port, &path));
+    CHECK(str(host) == "otp.example.test" && port == 8443 && str(path) == "/remote/logincheck?x=1");
+    CHECK(parse_https_url("HTTPS://vpn.example.test", &host, &port, &path) && str(host) == "vpn.example.test" && port == 443 && str(path) == "/");
+    CHECK(parse_https_url("https://[fd00::1]:10443/a", &host, &port, &path) && str(host) == "fd00::1" && port == 10443 && str(path) == "/a");
+    CHECK(parse_https_url("https://10.1.2.3/", &host, &port, &path) && str(host) == "10.1.2.3" && port == 443);
+    for (const char* bad : {"http://a.example/", "https://", "https://:443/", "https://a.example:0/", "https://a.example:65536/", "https://a.example:/x",
+                            "https://user@a.example/", "https://a b.example/", "https://a.example/x y", "https://[fd00::1/", "https://[zz::1]/",
+                            "https://[fd00::1]x/", "ftp://a.example/", "/remote/login", "https://a.example?x", "https://a\x01.example/"})
+      CHECK(!parse_https_url(bad, &host, &port, &path));
+    StringView target;
+    CHECK(script_redirect("<script>top.location=\"/remote/login?lang=en\";</script>", &target) && str(target) == "/remote/login?lang=en");
+    CHECK(!script_redirect("<html>top.location=\"\"</html>", &target) && !script_redirect("<html>top.location=\"/a", &target));
+    CHECK(!script_redirect("<html>no script</html>", &target) && !script_redirect("top.location=\"/a b\"", &target));
+    const std::string url = "https://otp.example.test:8443/remote/logincheck?a=1";
+    fuzz(url, 3000, [&](const std::string& s) {
+      StringView h, p;
+      uint16_t n = 0;
+      if (parse_https_url(sv(s), &h, &n, &p)) CHECK(!h.empty() && n != 0 && p.starts_with('/'));
+    });
+    const std::string page = "<html><script>top.location=\"https://a.example/remote/login\";</script></html>";
+    fuzz(page, 3000, [&](const std::string& s) {
+      StringView t;
+      if (script_redirect(sv(s), &t)) CHECK(!t.empty() && t.find('"') == StringView::npos);
     });
   }
   // framing
@@ -1149,8 +1359,15 @@ static void test_manager() {
   CHECK(s.addresses.ipv4 == Ipv4Address::make(10, 99, 0, 2) && !s.full_tunnel);
   CHECK(m.prompter.identities == 1 && m.prompter.secrets_asked >= 1 && m.prompter.asks == 1);
   CHECK(m.server.logincheck_forms.size() == 2);
+  // split DNS: each <split-dns> rule's domains are resolved inside the tunnel by that rule's servers
+  CHECK(s.addresses.dns_rule_count == 2 && m.manager.tunnel_stack_index() >= 0);
+  NetworkStack* vpn = m.stacks.at(static_cast<uint32_t>(m.manager.tunnel_stack_index()));
+  CHECK(vpn && vpn->dns_resolver().domain_server_rules() == 4);
+  CHECK(m.stacks.dns_stack("x.build.dev.example") == vpn && m.stacks.dns_stack("www.lab.example") == vpn && m.stacks.dns_stack("corp.example") == vpn);
+  CHECK(m.stacks.dns_stack("example.com") != vpn && vpn->dns().has_domain_server("a.intranet.example") && !vpn->dns().has_domain_server("corp.example"));
   m.manager.disconnect();
   CHECK(m.run_until([&] { return m.state() == VpnState::Disconnected; }, 20000));
+  CHECK(vpn->dns_resolver().domain_server_rules() == 0 && !vpn->dns().has_domain_server("a.intranet.example"));
   // (the sign-out itself is not checked here: the manager gives the goodbye a moment of its own polling, in which this test cannot run
   // the FortiGate; the direct tests above check it)
   // the type: name, key, port
@@ -1165,7 +1382,8 @@ int main(int argc, char** argv) {
     const char* name;
     void (*run)();
   } tests[] = {{"parsers", test_parsers},    {"dtls", test_dtls_tunnel},       {"tls", test_tls_tunnel_and_token}, {"fallback", test_dtls_fallback},
-               {"identity", test_identity},  {"sign-in", test_sign_in_methods}, {"failures", test_failures},        {"manager", test_manager}};
+               {"identity", test_identity},  {"sign-in", test_sign_in_methods}, {"failures", test_failures},
+               {"other-server", test_other_server},        {"manager", test_manager}};
   for (const auto& t : tests)
     if (argc < 2 || strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

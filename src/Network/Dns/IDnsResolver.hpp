@@ -76,6 +76,13 @@ class IDnsResolver {
     return SharedPointer<IDnsQuery>();
   }
 
+  // Whether `name` is under a domain that has DNS servers of its own here (split DNS: a VPN's per-domain rules), so that this resolver
+  // can answer it even when the configuration names no server.
+  virtual bool has_domain_server(StringView name) const {
+    (void)name;
+    return false;
+  }
+
   // Throws away every cached result.
   virtual void clear_cache() = 0;
   // Cached results currently held (including negative ones).

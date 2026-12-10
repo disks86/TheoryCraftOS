@@ -255,6 +255,7 @@ add_executable(BOOTX64
   src/Network/Dns/AddressText.cpp
   src/Network/Dns/DnsMessage.cpp
   src/Network/Dns/DnsResolver.cpp
+  src/Network/Dns/DnsServerRules.cpp
   src/Hardware/Clock/TscClock.cpp
   src/AudioDemo.cpp
   src/Audio/Resampler.cpp

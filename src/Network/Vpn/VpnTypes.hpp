@@ -111,6 +111,26 @@ struct TunnelAddresses {
   bool add_domain(StringView text);
   uint32_t domain_count() const;
   StringView domain_at(uint32_t index) const;
+
+  // --- Split DNS by domain (Fortinet <split-dns>, AnyConnect's split-DNS, IKEv2's INTERNAL_DNS_DOMAIN with its servers, GlobalProtect):
+  // names under a rule's domains are asked of that rule's servers, the longest matching domain deciding (Network/Dns/DnsServerRules.hpp),
+  // and are resolved inside the tunnel as names under `domain` are. A name no rule covers goes to `dns` as before.
+  static constexpr uint32_t kMaxDnsRules = 8;
+  struct DnsRule {
+    char domains[kMaxDomainBytes] = {};   // one after another, each ended by a zero byte, lower case
+    uint32_t domain_bytes = 0;
+    IpAddress dns[kMaxDns];
+    uint32_t dns_count = 0;
+    uint32_t domain_count() const;
+    StringView domain_at(uint32_t index) const;
+    bool operator==(const DnsRule& o) const;
+  };
+  DnsRule dns_rules[kMaxDnsRules];
+  uint32_t dns_rule_count = 0;
+  // Adds a rule: the names in `domains` (separated by commas, semicolons or blanks; a leading "*." or "." and a trailing dot are dropped)
+  // go to `servers`. Names that are not valid DNS names, or do not fit, are left out, as are unspecified servers and those past kMaxDns.
+  // False if no name or no server is left, or kMaxDnsRules are there.
+  bool add_dns_rule(StringView domains, ArrayView<const IpAddress> servers);
 };
 
 // What a tunnel says about itself.

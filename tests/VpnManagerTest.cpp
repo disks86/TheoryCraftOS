@@ -357,6 +357,7 @@ struct Bed {
   bool full_tunnel_from_server = true;
   bool several_addresses = false;   // the server assigns 172.31.5.2/24 beside 10.99.0.2, and fd31::2/64 and fd31::3/64
   bool grow = false;
+  bool split_dns_rule = false;   // the server sends "lab.example" (and a name under it) to a server of its own, 10.99.0.77
   bool movable = false;
   int tunnels_made = 0;
   std::vector<INetworkStack*> moves, transports;
@@ -407,6 +408,10 @@ struct Bed {
     }
     (void)t->given.add_dns(IpAddress(Ipv4Address::make(10, 99, 0, 1)));
     (void)t->given.set_domain("corp.example");
+    if (bed.split_dns_rule) {
+      const IpAddress lab_dns[] = {IpAddress(Ipv4Address::make(10, 99, 0, 77))};
+      (void)t->given.add_dns_rule("lab.example, *.build.example", ArrayView<const IpAddress>(lab_dns, 1));
+    }
     if (bed.full_tunnel_from_server) {
       t->given.default_route = true;
     } else {
@@ -536,6 +541,43 @@ static void test_several_addresses() {
   CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
   CHECK(!vpn->has_address(IpAddress(Ipv4Address::make(172, 31, 5, 2))) && !vpn->has_address(IpAddress(second)));
   CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 31, 5, 77))) == phys);
+}
+
+// Split DNS by domain: the server's rule's domains are resolved inside the tunnel, by the rule's own server; the profile's
+// ignore_server_dns drops the rules with the rest of the server's DNS.
+static void test_split_dns_rules() {
+  Bed bed;
+  bed.full_tunnel_from_server = false;
+  bed.split_dns_rule = true;
+  const uint32_t id = bed.add("Split DNS", {});
+  bed.manager.connect(id);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+  NetworkStack* vpn = bed.stacks.at(1);
+  NetworkStack* phys = bed.stacks.at(0);
+  CHECK(bed.manager.status().addresses.dns_rule_count == 1 && vpn->dns_resolver().domain_server_rules() == 2);
+  CHECK(bed.stacks.dns_stack("x.lab.example") == vpn && bed.stacks.dns_stack("a.build.example") == vpn && bed.stacks.dns_stack("a.corp.example") == vpn);
+  CHECK(bed.stacks.dns_stack("example.com") == phys);
+  // the query goes into the tunnel, to the rule's server
+  bed.sent.clear();
+  SharedPointer<IDnsQuery> q = vpn->dns().query("x.lab.example");
+  CHECK(q && q->status() == DnsStatus::Pending);
+  CHECK(bed.run_until([&] { return !bed.sent.empty(); }, 2000));
+  CHECK(!bed.sent.empty() && bed.sent[0].size() > 28 && bed.sent[0][9] == 17 && bed.sent[0][16] == 10 && bed.sent[0][17] == 99 && bed.sent[0][18] == 0 &&
+        bed.sent[0][19] == 77 && bed.sent[0][22] == 0 && bed.sent[0][23] == 53);
+  // a name under the server's general domain goes to its general server
+  bed.sent.clear();
+  SharedPointer<IDnsQuery> general = vpn->dns().query("host.corp.example");
+  CHECK(bed.run_until([&] { return !bed.sent.empty(); }, 2000));
+  CHECK(!bed.sent.empty() && bed.sent[0][19] == 1 && bed.sent[0][23] == 53);
+  bed.manager.disconnect();
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+  CHECK(vpn->dns_resolver().domain_server_rules() == 0);
+  // ignore_server_dns: no rules
+  const uint32_t own = bed.add("Own DNS", {{keys::kIgnoreServerDns, "1"}, {keys::kDns, "9.9.9.9"}});
+  bed.manager.connect(own);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+  CHECK(bed.manager.status().addresses.dns_rule_count == 0 && vpn->dns_resolver().domain_server_rules() == 0);
+  CHECK(bed.stacks.dns_stack("x.lab.example") == phys);
 }
 
 static void test_reconnect_and_kill_switch() {
@@ -827,6 +869,7 @@ int main() {
   test_connect_and_route();
   test_split_tunnel();
   test_several_addresses();
+  test_split_dns_rules();
   test_reconnect_and_kill_switch();
   test_network_change();
   test_redirected_server();
