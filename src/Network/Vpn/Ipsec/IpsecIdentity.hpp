@@ -90,9 +90,9 @@ class CertificateSet {
 // when neither vouches for it (no CA anywhere, or an unknown root without a profile CA) the user is asked through
 // env.secrets->confirm_identity(tofu_key, SHA-256 of the leaf). The leaf must carry `expected_name` (a host name or an address) unless it
 // is empty or the user vouched for it. On success *leaf is the parsed leaf (pointing into `chain`). Otherwise TunnelError::ServerIdentity
-// (or Internal) with the reason in *why.
+// (or Internal) with the reason in *why. `what` begins the description the user is shown ("IKE certificate of " the expected name, ...).
 TunnelError check_server_chain(const TunnelEnvironment& env, StringView ca_pem, const CertificateSet& chain, StringView expected_name, StringView tofu_key,
-                               crypto::Certificate* leaf, const char** why);
+                               crypto::Certificate* leaf, const char** why, StringView what = StringView("IKE certificate of "));
 
 // ---- signatures
 

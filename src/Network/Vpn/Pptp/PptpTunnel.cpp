@@ -24,6 +24,7 @@
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
 #include "Network/Vpn/Ppp/Mppe.hpp"
+#include "Network/Vpn/Ppp/PppEapTls.hpp"
 #include "Network/Vpn/Ppp/PppEngine.hpp"
 #include "Utility/ByteStream.hpp"
 
@@ -135,6 +136,7 @@ class PptpTunnel final : public IVpnTunnel, public ppp::IPppLink {
   Step step_ = Step::Idle;
   SharedPointer<ITcpSocket> tcp_;
   SharedPointer<IRawSocket> gre_;
+  UniquePointer<ppp::EapTlsSetup> eap_setup_;   // (before engine_, which points into it)
   UniquePointer<ppp::PppEngine> engine_;
   ppp::PppConfig config_;
   uint64_t step_deadline_ = 0;
@@ -216,6 +218,17 @@ bool PptpTunnel::start() {
   if (!engine_) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
+  }
+  if (ppp::EapTlsSetup::wanted(config_)) {
+    // EAP-TLS and PEAP: this computer's certificate and the check of the EAP server's (Ppp/PppEapTls.hpp).
+    eap_setup_ = UniquePointer<ppp::EapTlsSetup>::make(*env_.allocator, env_, config_);
+    TunnelError eap_error = TunnelError::Internal;
+    const char* eap_why = "out of memory";
+    if (!eap_setup_ || !eap_setup_->load(&eap_error, &eap_why)) {
+      fail(eap_error, eap_why);
+      return false;
+    }
+    engine_->set_eap_tls(eap_setup_->peer_config());
   }
   env_.sink->log(LogLine("PPTP: warning: PPTP's security (MS-CHAPv2 sign-in, MPPE encryption) is broken; a captured connection can be "
                          "decrypted. Use it only for servers that offer nothing else.").view());

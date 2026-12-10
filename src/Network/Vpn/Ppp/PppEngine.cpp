@@ -44,7 +44,11 @@ constexpr uint8_t kOptInterfaceId = 1;
 constexpr uint8_t kOptMppe = 18;
 // EAP (RFC 3748) codes and types.
 constexpr uint8_t kEapRequest = 1, kEapResponse = 2, kEapSuccess = 3, kEapFailure = 4;
-constexpr uint8_t kEapIdentity = 1, kEapNotification = 2, kEapNak = 3, kEapMd5 = 4, kEapMsChapV2 = 26;
+constexpr uint8_t kEapIdentity = 1, kEapNotification = 2, kEapNak = 3, kEapMd5 = 4, kEapTls = 13, kEapPeap = 25, kEapMsChapV2 = 26;
+// The largest answer to an EAP method request (an EAP-MSCHAPv2 Change-Password), and the largest EAP response (that, or EAP-TLS's
+// type, flags and length with at most 1000 bytes of TLS data).
+constexpr uint32_t kEapMethodResponseBytes = 1 + 1 + 1 + 2 + mschapv2::kChangePasswordBytes + 64;
+constexpr uint32_t kEapLastBytes = 4 + (kEapMethodResponseBytes > 6 + 1000 ? kEapMethodResponseBytes : 6 + 1000);
 // EAP-MSCHAPv2 op codes.
 constexpr uint8_t kMsChallenge = 1, kMsResponse = 2, kMsSuccess = 3, kMsFailure = 4;
 
@@ -271,15 +275,17 @@ class CcpFsm final : public Fsm {
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-struct PppEngine::Impl {
+struct PppEngine::Impl final : eap::IInnerMethod {
   enum class Auth : uint8_t { None, Pap, ChapMd5, MsChapV2, Eap };
 
   Impl(allocators::IAllocator& a, const PppConfig& c, IPppLink& l, ITunnelSink& s, ISecretSource& sec, crypto::IRandom& r)
       : allocator(a), config(c), link(l), sink(s), secrets(sec), random(r), error_text(a), user(a), password(a), description(a), lcp(*this),
-        ipcp(*this), ipv6cp(*this), ccp(*this) {}
+        ipcp(*this), ipv6cp(*this), ccp(*this), eap_scratch(a), inner_error(a), pending_text(a) {}
   ~Impl() {
     wipe(ByteView(master_key));
     wipe(ByteView(hlak));
+    wipe(ByteView(eap_send_key));
+    wipe(ByteView(eap_receive_key));
     wipe(ByteView(nt_response));
     if (password.size()) {
       for (uint64_t i = 0; i < password.size(); ++i) password.set(i, 0);
@@ -331,10 +337,24 @@ struct PppEngine::Impl {
   bool eap_server_proved = false;   // EAP-MSCHAPv2: the server's "S=" was checked
   uint8_t eap_last_id = 0;
   bool eap_have_last = false;
-  uint8_t eap_last[4 + 5 + mschapv2::kChangePasswordBytes + 64] = {};
+  uint8_t eap_last[kEapLastBytes] = {};
   uint32_t eap_last_length = 0;
+  // EAP-TLS and PEAP (set_eap_tls): the TLS peer while it runs, PEAP's inner MS-CHAPv2, a failure to report once the answer is out.
+  eap::TlsPeerConfig tls_config;
+  bool have_tls_config = false;
+  UniquePointer<eap::TlsPeer> eap_tls;
+  ByteBuffer eap_scratch;
+  bool eap_tls_logged = false;
+  uint8_t peap_inner = 0;            // the inner method in use inside PEAP (kEapMsChapV2)
+  bool peap_inner_proved = false;    // ... and the server's "S=" there was checked
+  String inner_error;                // what the inner method's failure said
+  TunnelError pending_error = TunnelError::None;
+  String pending_text;
   bool have_keys = false;
   uint8_t master_key[16] = {}, hlak[32] = {};
+  // MPPE's master keys taken straight from an EAP method's MSK (EAP-TLS, PEAP) rather than made from MS-CHAPv2's master key.
+  bool eap_keys_direct = false;
+  uint8_t eap_send_key[16] = {}, eap_receive_key[16] = {};
 
   // Keepalive.
   uint64_t echo_next = 0;
@@ -466,6 +486,13 @@ struct PppEngine::Impl {
   void send_chap(uint8_t code, uint8_t id, ConstByteView data);
   void eap_input(ConstByteView info);
   void eap_respond(uint8_t id, ConstByteView data);
+  void eap_nak_types(ByteWriter& w, bool tunneled) const;
+  bool eap_has_alternative() const;
+  bool eap_method(uint8_t id, uint8_t type, ConstByteView data, bool tunneled, ByteWriter& w);
+  void eap_tls_request(uint8_t id, uint8_t type, ConstByteView data);
+  void eap_tls_succeeded();
+  bool inner_request(uint8_t identifier, uint8_t type, ConstByteView data, ByteBuffer* response) override;
+  bool inner_succeeded(uint8_t (&isk)[32]) override;
 
   // --- IPv6 router discovery
   void send_router_solicitation();
@@ -856,7 +883,7 @@ uint8_t LcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
         const bool pap_ok = proto == kProtocolPap && value.size() == 2 && (allowed & kAuthPap);
         const bool md5_ok = proto == kProtocolChap && value.size() == 3 && algorithm == kChapMd5 && (allowed & kAuthChap);
         const bool ms_ok = proto == kProtocolChap && value.size() == 3 && algorithm == kChapMsV2 && (allowed & kAuthMsChapV2);
-        const bool eap_ok = proto == kProtocolEap && value.size() == 2 && (allowed & kAuthEap);
+        const bool eap_ok = proto == kProtocolEap && value.size() == 2 && (allowed & kAuthEapAny);
         if (pap_ok || md5_ok || ms_ok || eap_ok) {
           auth = proto;
           chap = proto == kProtocolChap ? algorithm : 0;
@@ -870,7 +897,7 @@ uint8_t LcpFsm::request_options(ConstByteView options, ByteWriter& reply, bool r
             nak.u8(5);
             nak.be16(kProtocolChap);
             nak.u8(kChapMsV2);
-          } else if (allowed & kAuthEap) {
+          } else if (allowed & kAuthEapAny) {
             nak.u8(4);
             nak.be16(kProtocolEap);
           } else if (allowed & kAuthChap) {
@@ -1298,9 +1325,16 @@ void CcpFsm::layer_up() {
   }
   uint8_t send_start[16], receive_start[16];
   const uint32_t n = key_bytes(send_key);
-  const bool ok = mschapv2::asymmetric_start_key(engine_.master_key, ByteView(send_start, n), true, false) &&
-                  mschapv2::asymmetric_start_key(engine_.master_key, ByteView(receive_start, n), false, false) &&
-                  engine_.mppe_tx.start(ConstByteView(send_start, n), send_key, !send_stateless) &&
+  bool keys = true;
+  if (engine_.eap_keys_direct) {
+    // EAP-TLS and PEAP: the master keys truncated to the key's length (RFC 3079 4 step 2); see eap_tls_succeeded.
+    ByteView(send_start).first(n).copy_from(ConstByteView(engine_.eap_send_key).first(n));
+    ByteView(receive_start).first(n).copy_from(ConstByteView(engine_.eap_receive_key).first(n));
+  } else {
+    keys = mschapv2::asymmetric_start_key(engine_.master_key, ByteView(send_start, n), true, false) &&
+           mschapv2::asymmetric_start_key(engine_.master_key, ByteView(receive_start, n), false, false);
+  }
+  const bool ok = keys && engine_.mppe_tx.start(ConstByteView(send_start, n), send_key, !send_stateless) &&
                   engine_.mppe_rx.start(ConstByteView(receive_start, n), receive_key, !receive_stateless);
   wipe(ByteView(send_start));
   wipe(ByteView(receive_start));
@@ -1399,6 +1433,12 @@ void PppEngine::Impl::auth_start() {
   eap_inner = 0;
   eap_server_proved = false;
   eap_have_last = false;
+  eap_tls = UniquePointer<eap::TlsPeer>();
+  peap_inner = 0;
+  peap_inner_proved = false;
+  inner_error.clear();
+  pending_error = TunnelError::None;
+  eap_keys_direct = false;
   chap_answered = false;
   chap_resend = 0;
   switch (lcp.auth_protocol) {
@@ -1414,8 +1454,9 @@ void PppEngine::Impl::auth_start() {
   }
   phase = Phase::Authenticate;
   auth_deadline = now + config.auth_timeout_ms;
-  if (!get_password()) return;
+  // (The password is asked for when a method needs it: EAP-TLS signs in with the certificate alone.)
   if (auth == Auth::Pap) {
+    if (!get_password()) return;
     pap_tries = 0;
     pap_id = static_cast<uint8_t>(pap_id + 1);
     pap_send();
@@ -1426,7 +1467,8 @@ void PppEngine::Impl::auth_succeeded(Auth method) {
   auth_done = true;
   auth_deadline = 0;
   const char* name = method == Auth::Pap ? "PAP" : method == Auth::ChapMd5 ? "CHAP-MD5" : method == Auth::MsChapV2 ? "MS-CHAPv2"
-                     : method == Auth::Eap ? (eap_inner == kEapMsChapV2 ? "EAP-MSCHAPv2" : "EAP-MD5") : "no sign-in";
+                     : method == Auth::Eap ? (eap_inner == kEapMsChapV2 ? "EAP-MSCHAPv2" : eap_inner == kEapTls ? "EAP-TLS" : eap_inner == kEapPeap ? "PEAP-MSCHAPv2" : "EAP-MD5")
+                     : "no sign-in";
   (void)description.assign(StringView(name));
   if (method != Auth::None) log(LogLine("PPP: signed in with ").s(name));
   if (password_changed) {
@@ -2023,10 +2065,14 @@ void PppEngine::Impl::chap_input(ConstByteView info) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
-// EAP (RFC 3748) with MS-CHAPv2 (draft-kamath-pppext-eap-mschapv2-01) or MD5-Challenge inside
+// EAP (RFC 3748) with MS-CHAPv2 (draft-kamath-pppext-eap-mschapv2-01) or MD5-Challenge inside, EAP-TLS (RFC 5216, RFC 9190) and PEAPv0
+// ([MS-PEAP]) with EAP-MSCHAPv2 inside, the last two through eap::TlsPeer (Eap/EapTlsPeer.hpp)
 
 void PppEngine::Impl::eap_respond(uint8_t id, ConstByteView data) {
-  if (data.size() + 4 > sizeof eap_last) return;
+  if (data.size() + 4 > sizeof eap_last) [[unlikely]] {
+    fail_now(TunnelError::Internal, "an EAP response does not fit in a frame");
+    return;
+  }
   ByteWriter w{ByteView(eap_last)};
   w.u8(kEapResponse);
   w.u8(id);
@@ -2038,14 +2084,39 @@ void PppEngine::Impl::eap_respond(uint8_t id, ConstByteView data) {
   (void)send_frame(kProtocolEap, ConstByteView(eap_last, eap_last_length));
 }
 
+// The EAP methods this end would use, best first, for a Nak (RFC 3748 5.3.1); `tunneled`: inside PEAP, where only the inner method goes.
+void PppEngine::Impl::eap_nak_types(ByteWriter& w, bool tunneled) const {
+  uint32_t count = 0;
+  if (tunneled) {
+    w.u8(kEapMsChapV2);
+    return;
+  }
+  if ((config.auth & kAuthPeap) && have_tls_config) w.u8(kEapPeap), ++count;
+  if ((config.auth & kAuthEapTls) && have_tls_config && tls_config.identity) w.u8(kEapTls), ++count;
+  if (config.auth & kAuthMsChapV2) w.u8(kEapMsChapV2), ++count;
+  if (config.auth & kAuthChap) w.u8(kEapMd5), ++count;
+  if (count == 0) w.u8(0);   // (RFC 3748 5.3.1: no alternative)
+}
+
+// Whether a Nak can name any method this end could use (otherwise the sign-in cannot succeed).
+bool PppEngine::Impl::eap_has_alternative() const {
+  return (config.auth & (kAuthMsChapV2 | kAuthChap)) != 0 ||
+         (have_tls_config && ((config.auth & kAuthPeap) || ((config.auth & kAuthEapTls) && tls_config.identity)));
+}
+
 void PppEngine::Impl::eap_input(ConstByteView info) {
   ByteReader in(info);
   const uint8_t code = in.u8(), id = in.u8();
   const uint16_t length = in.be16();
   if (!in.ok() || length < 4 || length > info.size()) return;
   const ConstByteView body = info.subview(4, length - 4u);
+  const bool tls_method = eap_inner == kEapTls || eap_inner == kEapPeap;
   if (code == kEapSuccess) {
     if (auth_done) return;
+    if (tls_method) {
+      eap_tls_succeeded();
+      return;
+    }
     if (eap_inner == kEapMsChapV2 && !eap_server_proved) {
       auth_failed(TunnelError::ServerIdentity, "the server reported success without proving that it knows the password (EAP-MSCHAPv2)");
       return;
@@ -2059,7 +2130,17 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
     return;
   }
   if (code == kEapFailure) {
-    if (error == TunnelError::None) auth_failed(TunnelError::Authentication, "the server refused the user name or password (EAP failure)");
+    if (error != TunnelError::None) return;
+    if (tls_method && eap_tls) {
+      if (!inner_error.empty()) {
+        auth_failed(TunnelError::Authentication, inner_error.view());   // (what the inner MS-CHAPv2 failure said: E=691, E=649, ...)
+        return;
+      }
+      eap_tls->failure();
+      auth_failed(eap_tls->error(), eap_tls->error_text());
+      return;
+    }
+    auth_failed(TunnelError::Authentication, "the server refused the user name or password (EAP failure)");
     return;
   }
   if (code != kEapRequest || body.empty()) return;
@@ -2070,40 +2151,57 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
   }
   const uint8_t type = body[0];
   const ConstByteView data = body.dropped(1);
-  uint8_t out[1 + 1 + 1 + 2 + mschapv2::kChangePasswordBytes + 64];
+  if (type == kEapTls || type == kEapPeap) {
+    eap_tls_request(id, type, data);
+    return;
+  }
+  uint8_t out[kEapMethodResponseBytes];
   ByteWriter w{ByteView(out)};
+  const bool answer = eap_method(id, type, data, false, w);
+  if (answer && w.ok()) eap_respond(id, w.written());
+  wipe(ByteView(out));
+  if (pending_error != TunnelError::None) {
+    // (a failure found while answering, sent first so that the server hears the answer)
+    const TunnelError e = pending_error;
+    pending_error = TunnelError::None;
+    auth_failed(e, pending_text.view());
+  }
+}
+
+// One EAP method request, outside PEAP or (`tunneled`) inside it: the response's type and data into `w`. False: nothing to send.
+bool PppEngine::Impl::eap_method(uint8_t id, uint8_t type, ConstByteView data, bool tunneled, ByteWriter& w) {
+  uint8_t& inner = tunneled ? peap_inner : eap_inner;
+  bool& proved = tunneled ? peap_inner_proved : eap_server_proved;
   switch (type) {
     case kEapIdentity:
       w.u8(kEapIdentity);
       w.bytes(user.view().bytes().at_most(253));
-      eap_respond(id, w.written());
-      return;
+      return true;
     case kEapNotification:
+      if (tunneled) return false;
       if (!data.empty()) log(LogLine("PPP: the server says: ").s(StringView(data)));
       w.u8(kEapNotification);
-      eap_respond(id, w.written());
-      return;
+      return true;
     case kEapMsChapV2:
-      if (config.auth & kAuthMsChapV2) break;
+      if (tunneled || (config.auth & kAuthMsChapV2)) break;
       [[fallthrough]];
     case kEapMd5:
-      if (type == kEapMd5 && (config.auth & kAuthChap)) break;
+      if (type == kEapMd5 && !tunneled && (config.auth & kAuthChap)) break;
       [[fallthrough]];
     default: {
       // A method this end does not do (or may not use): a legacy Nak naming the ones it would (RFC 3748 5.3.1).
       w.u8(kEapNak);
-      if (config.auth & kAuthMsChapV2) w.u8(kEapMsChapV2);
-      if (config.auth & kAuthChap) w.u8(kEapMd5);
-      if (!(config.auth & (kAuthMsChapV2 | kAuthChap))) w.u8(0);
-      eap_respond(id, w.written());
-      if (!(config.auth & (kAuthMsChapV2 | kAuthChap)))
-        auth_failed(TunnelError::Unsupported, "the server offers only EAP methods this connection does not do");
-      return;
+      eap_nak_types(w, tunneled);
+      if (!tunneled && !eap_has_alternative()) {
+        pending_error = TunnelError::Unsupported;
+        (void)pending_text.assign("the server offers only EAP methods this connection does not do");
+      }
+      return true;
     }
   }
-  if (!have_password && !get_password()) return;
+  if (!have_password && !get_password()) return false;
   if (type == kEapMd5) {
-    if (data.empty() || data[0] == 0 || data[0] > data.size() - 1) return;
+    if (data.empty() || data[0] == 0 || data[0] > data.size() - 1) return false;
     const ConstByteView challenge = data.subview(1, data[0]);
     uint8_t digest[16];
     crypto::Hasher md5(crypto::HashKind::Md5);
@@ -2116,23 +2214,22 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
     w.bytes(ConstByteView(digest));
     w.bytes(user.view().bytes().at_most(200));
     wipe(ByteView(digest));
-    eap_inner = kEapMd5;
-    eap_respond(id, w.written());
-    return;
+    inner = kEapMd5;
+    return true;
   }
   // EAP-MSCHAPv2: OpCode, MS-CHAPv2-ID, MS-Length, then the op's data.
   ByteReader ms(data);
   const uint8_t op = ms.u8();
-  if (!ms.ok()) return;
+  if (!ms.ok()) return false;
   if (op == kMsChallenge) {
     const uint8_t ms_id = ms.u8();
     (void)ms.be16();
     const uint8_t size = ms.u8();
-    if (!ms.ok() || size != 16 || ms.remaining() < 16) return;
+    if (!ms.ok() || size != 16 || ms.remaining() < 16) return false;
     uint8_t challenge[16];
     (void)ms.read_into(ByteView(challenge));
     uint8_t value[49];
-    if (!mschap_response(challenge, value)) return;
+    if (!mschap_response(challenge, value)) return false;
     const ConstByteView name = user.view().bytes().at_most(200);
     w.u8(kEapMsChapV2);
     w.u8(kMsResponse);
@@ -2141,11 +2238,11 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
     w.u8(49);
     w.bytes(ConstByteView(value));
     w.bytes(name);
-    eap_inner = kEapMsChapV2;
-    eap_respond(id, w.written());
-    return;
+    inner = kEapMsChapV2;
+    proved = false;
+    return true;
   }
-  if (eap_inner != kEapMsChapV2) return;
+  if (inner != kEapMsChapV2) return false;
   if (op == kMsSuccess) {
     (void)ms.u8();
     (void)ms.be16();
@@ -2154,15 +2251,14 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
         !mschapv2::check_authenticator_response(password.view(), nt_response, peer_challenge, authenticator_challenge, user.view(),
                                                 message.first(mschapv2::kAuthenticatorResponseChars))) {
       auth_failed(TunnelError::ServerIdentity, "the server did not prove that it knows the password (EAP-MSCHAPv2 authenticator response)");
-      return;
+      return false;
     }
-    eap_server_proved = true;
+    proved = true;
     const StringView text = mschapv2::message_field(message, 'M');
     if (!text.empty()) log(LogLine("PPP: the server says: ").s(text));
     w.u8(kEapMsChapV2);
     w.u8(kMsSuccess);
-    eap_respond(id, w.written());
-    return;
+    return true;
   }
   if (op == kMsFailure) {
     const uint8_t ms_id = ms.u8();
@@ -2172,23 +2268,124 @@ void PppEngine::Impl::eap_input(ConstByteView info) {
     if (ms.ok() && f.error == mschapv2::kErrorPasswordExpired && f.retry && f.have_challenge && !password_changed) {
       // draft-kamath-pppext-eap-mschapv2 2: Change-Password (op code 7) answers the Failure Request, MS-CHAPv2-ID one more than its.
       uint8_t fields[mschapv2::kChangePasswordBytes];
-      if (!change_password_fields(f, fields)) return;
+      if (!change_password_fields(f, fields)) return false;
       w.u8(kEapMsChapV2);
       w.u8(7);
       w.u8(static_cast<uint8_t>(ms_id + 1));
       w.be16(static_cast<uint16_t>(4 + mschapv2::kChangePasswordBytes));   // (from the op code on)
       w.bytes(ConstByteView(fields));
       wipe(ByteView(fields));
-      eap_respond(id, w.written());
-      wipe(ByteView(out));
       auth_deadline = now + config.auth_timeout_ms;
-      return;
+      return true;
     }
     w.u8(kEapMsChapV2);
     w.u8(kMsFailure);
-    eap_respond(id, w.written());
-    (void)mschap_failure(message, id, true);
+    LogLine why(mschap_error_text(f.error));
+    if (!f.text.empty()) why.s(": ").s(f.text);
+    if (tunneled) {
+      // Inside PEAP the server ends with a failure Result TLV and then EAP-Failure; this is what the user is told then.
+      (void)inner_error.assign(why.view());
+      log(LogLine("PPP: PEAP: ").s(why.view()));
+    } else {
+      pending_error = TunnelError::Authentication;
+      (void)pending_text.assign(why.view());
+    }
+    return true;
   }
+  return false;
+}
+
+// EAP-TLS or PEAP: the request goes to the TLS peer, which answers it.
+void PppEngine::Impl::eap_tls_request(uint8_t id, uint8_t type, ConstByteView data) {
+  const uint32_t wanted = type == kEapTls ? kAuthEapTls : kAuthPeap;
+  const bool usable = (config.auth & wanted) && have_tls_config && (type == kEapPeap || tls_config.identity);
+  if (!usable || (eap_inner != 0 && eap_inner != type)) {
+    uint8_t out[16];
+    ByteWriter w{ByteView(out)};
+    w.u8(kEapNak);
+    eap_nak_types(w, false);
+    eap_respond(id, w.written());
+    if (!eap_has_alternative())
+      auth_failed(TunnelError::Unsupported, "the server offers only EAP methods this connection does not do");
+    return;
+  }
+  if (!eap_tls) {
+    eap::TlsPeerConfig c = tls_config;
+    c.inner = this;
+    c.inner_type = kEapMsChapV2;
+    c.require_crypto_binding = config.peap_require_binding;
+    // The most TLS data per response: what the server takes (its MRU) and the transport carries, less the EAP and EAP-TLS headers.
+    uint32_t fragment = 1000;
+    const uint32_t mru_room = lcp.peer_mru > 16 ? lcp.peer_mru - 16u : 0u, link_room = config.link_mtu > 18 ? config.link_mtu - 18u : 0u;
+    fragment = fragment < mru_room ? fragment : mru_room;
+    fragment = fragment < link_room ? fragment : link_room;
+    c.fragment_bytes = fragment;
+    eap_tls = UniquePointer<eap::TlsPeer>::make(allocator, allocator, c);
+    if (!eap_tls) [[unlikely]] {
+      fail_now(TunnelError::Internal, "out of memory");
+      return;
+    }
+    eap_tls_logged = false;
+  }
+  if (type == kEapPeap && !have_password && !get_password()) return;   // (PEAP's inner MS-CHAPv2 needs it; asked before the TLS work)
+  eap_inner = type;
+  const eap::TlsPeer::Status s = eap_tls->request(type, id, data, &eap_scratch);
+  if (!eap_tls_logged && !eap_tls->description().empty()) {
+    eap_tls_logged = true;
+    log(LogLine("PPP: ").s(eap_tls->description()));
+  }
+  if (s == eap::TlsPeer::Status::Respond) {
+    eap_respond(id, eap_scratch.view());
+  } else if (s == eap::TlsPeer::Status::Failed) {
+    if (!eap_scratch.view().empty()) eap_respond(id, eap_scratch.view());   // (a TLS alert of this end's)
+    auth_failed(eap_tls->error(), eap_tls->error_text());
+  }
+}
+
+// EAP-Success after EAP-TLS or PEAP: believed only as TlsPeer says; the keys come from the MSK.
+void PppEngine::Impl::eap_tls_succeeded() {
+  if (!eap_tls || !eap_tls->success()) {
+    if (eap_tls) auth_failed(eap_tls->error(), eap_tls->error_text());
+    else auth_failed(TunnelError::Protocol, "the server reported EAP success before any sign-in");
+    return;
+  }
+  const ConstByteView msk = eap_tls->msk();
+  // MPPE: RFC 3079 4 takes the master keys "as described in" EAP-TLS's key derivation (RFC 2716 3.5, RFC 5216 2.3): the peer's
+  // encryption key (its MasterSendKey) is the first 32 bytes of the key material, the server's (this end's MasterReceiveKey) the next 32,
+  // each truncated to the MPPE key's length; [MS-PEAP] 3.1.5.7 gives PEAP's the same layout ("PEAP peer: MS-MPPE-Send-Key" first). The
+  // session keys are made from them as from MS-CHAPv2's start keys (MppeDirection::start: GetNewKeyFromSHA, RFC 3079 4 step 3).
+  ByteView(eap_send_key).copy_from(msk.first(16));
+  ByteView(eap_receive_key).copy_from(msk.subview(32, 16));
+  // MS-SSTP 3.2.5.2.2: "For EAP-TLS ... SSTP Client HLAK = Client MasterSendKey", and for other EAP methods the client's MSK; the HLAK is
+  // its first 32 octets (the MSK is 64): the same bytes either way.
+  ByteView(hlak).copy_from(msk.first(32));
+  have_keys = true;
+  eap_keys_direct = true;
+  if (eap_inner == kEapPeap) log(LogLine(eap_tls->crypto_bound() ? "PPP: PEAP crypto binding checked" : "PPP: PEAP without crypto binding"));
+  eap_tls = UniquePointer<eap::TlsPeer>();
+  auth_succeeded(Auth::Eap);
+}
+
+// PEAP's inner method (eap::IInnerMethod): the Identity, then EAP-MSCHAPv2.
+bool PppEngine::Impl::inner_request(uint8_t identifier, uint8_t type, ConstByteView data, ByteBuffer* response) {
+  response->clear();
+  uint8_t out[kEapMethodResponseBytes];
+  ByteWriter w{ByteView(out)};
+  const bool answer = (type == kEapIdentity || type == kEapMsChapV2) && eap_method(identifier, type, data, true, w) && w.ok();
+  const bool ok = answer && response->append(w.written());
+  wipe(ByteView(out));
+  return ok;
+}
+
+bool PppEngine::Impl::inner_succeeded(uint8_t (&isk)[32]) {
+  // [MS-PEAP] 3.1.5.5.2.2: Peer ISK = InnerMPPESendKey | InnerMPPERecvKey, EAP-MSCHAPv2's (RFC 3079 3: the client's MasterSendKey and
+  // MasterReceiveKey, 16 bytes each), which is what mschap_keys() leaves in hlak.
+  ByteView(isk).fill(0);
+  if (peap_inner != kEapMsChapV2 || !peap_inner_proved) return false;
+  mschap_keys();
+  if (!have_keys) return false;
+  ByteView(isk).copy_from(ConstByteView(hlak));
+  return true;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -2301,6 +2498,13 @@ PppEngine::PppEngine(allocators::IAllocator& allocator, const PppConfig& config,
     : impl_(UniquePointer<Impl>::make(allocator, allocator, config, link, sink, secrets, random)) {}
 
 PppEngine::~PppEngine() = default;
+
+void PppEngine::set_eap_tls(const eap::TlsPeerConfig& config) {
+  if (!impl_) [[unlikely]] return;
+  impl_->tls_config = config;
+  impl_->tls_config.inner = nullptr;
+  impl_->have_tls_config = config.transport && config.random && config.server_check;
+}
 
 bool PppEngine::start(StringView user, uint64_t now_ms) {
   if (!impl_) [[unlikely]] return false;

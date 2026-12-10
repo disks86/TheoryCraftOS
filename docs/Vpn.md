@@ -33,11 +33,11 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
-| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
-| SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
+| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
+| SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
 | Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
-| PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
+| PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
 `Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Fortinet/Fortinet.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
@@ -91,6 +91,21 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
   MPPE: an MPPC-only offer is answered with a Nak that asks for encryption. In stateful MPPE a lost flushed frame cannot be recovered
   (the receiver cannot count the key changes it missed, as with Windows and Linux); a flushed frame right after a loss is taken at once.
+- **PPP's EAP-TLS and PEAP** (`ppp_auth` `eap-tls`, `peap`; Windows RRAS/NPS "Smart card or other certificate" and "Protected EAP"):
+  EAP-TLS follows RFC 5216 with TLS 1.2 and RFC 9190 with TLS 1.3 (the exporter's keys, the protected success indication, without which
+  an EAP-Success is refused); PEAP is PEAPv0 with EAP-MSCHAPv2 inside as [MS-PEAP] gives it: the Result and Cryptobinding TLVs (the
+  Compound MAC over the start packet's Outer TLVs, the IPMK/CMK chain from the inner method's keys, the session key from the CSK), the
+  Capabilities request answered, Statement of Health declined with a Nak, an expired password changed in place as outside PEAP. PEAP
+  with TLS 1.3 takes its keys as RFC 9427 says. `peap_crypto_binding` `require` refuses a server without crypto binding (Windows'
+  "Require Cryptobinding"); by default it is used when the server sends it. The EAP server's certificate is checked against `ca` if
+  set (nothing else then: for SSTP that one authority must vouch for both the HTTPS and the NPS certificate), else the system's roots,
+  else the user is asked about its fingerprint; it must name `eap_server_name` (default: the server's host name; set it when the server
+  is given by address, `*` for any name). The certificate for EAP-TLS is the profile's `cert` with the `private_key` secret; L2TP
+  uses the same one for IPsec and for EAP-TLS, as there is one per profile. MPPE's master keys and SSTP's HLAK come from the MSK
+  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). Not done: TLS session resumption inside EAP, and with it PEAP fast reconnect (a
+  Result before any inner method is answered with a failure Result, [MS-PEAP] 3.2.5.4.7), and SoH; PEAPv1 and inner methods other than
+  EAP-MSCHAPv2 are Nak-ed. The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
+  method's data, the server-certificate check (`IServerCheck`) and the inner method (`IInnerMethod`) from its user.
 - **WireGuard:** only the first address of each family is used.
 
 ## Options (every protocol)

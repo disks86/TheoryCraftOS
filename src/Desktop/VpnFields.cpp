@@ -40,7 +40,8 @@ constexpr uint16_t kWireGuard = bit(VpnProtocol::WireGuard), kOpenVpn = bit(VpnP
 // Who signs in with a user name and a password; who checks the server's certificate; who can show one of this computer's own.
 constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet;
 constexpr uint16_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect;
-constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kOpenConnect | kFortinet;
+// (PPTP, SSTP and L2TP show this computer's certificate for EAP-TLS, and PPTP checks the EAP server's against the authority: Ppp/PppEapTls.)
+constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet;
 
 constexpr VpnField kGeneral[] = {
     {"$name", "Connection name:", VpnFieldKind::Text, kAllVpnProtocols, "", "", network::vpn::VpnProfile::kMaxNameBytes},
@@ -55,7 +56,7 @@ constexpr VpnField kSignIn[] = {
     {keys::kUser, "User name:", VpnFieldKind::Text, kPasswords},
     {secrets::kPassword, "Password:", VpnFieldKind::Secret, kPasswords, "", "", 1024},
     {secrets::kPresharedKey, "Pre-shared key:", VpnFieldKind::Secret, kIkev2 | kL2tp, "", "", 1024},
-    {keys::kCaCertificate, "Server's certificate authority:", VpnFieldKind::Pem, kServerCertificates | kFortinet, "", "", 64 * 1024},
+    {keys::kCaCertificate, "Server's certificate authority:", VpnFieldKind::Pem, kServerCertificates | kFortinet | kPptp, "", "", 64 * 1024},
     {keys::kRemoteId, "Server's name in its certificate:", VpnFieldKind::Text, kServerCertificates},
     {keys::kClientCertificate, "Your certificate:", VpnFieldKind::Pem, kClientCertificates, "", "", 64 * 1024},
     {secrets::kPrivateKey, "Your certificate's key:", VpnFieldKind::SecretFile, kClientCertificates},
@@ -109,12 +110,14 @@ constexpr VpnField kFortinetFields[] = {
     {ft::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kFortinet, "", "", 4 * 1024},
 };
 
-// PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.)
+// PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.) At most
+// VpnFieldPage::kMaxRows: lcp_echo_failure and peap_crypto_binding are under Advanced.
 namespace pk = network::vpn::ppp::keys;
 namespace lk = network::vpn::l2tp::keys;
 constexpr uint16_t kPpp = kPptp | kSstp | kL2tp;
 constexpr VpnField kPppFields[] = {
-    {pk::kAuth, "Sign-in methods (pap, chap, mschapv2, eap):", VpnFieldKind::Text, kPpp, "", "", 64},
+    {pk::kAuth, "Sign-in methods (mschapv2, eap, peap, eap-tls, chap, pap):", VpnFieldKind::Text, kPpp, "", "", 64},
+    {pk::kEapServerName, "EAP server's name in its certificate:", VpnFieldKind::Text, kPpp, "", "", 255},
     {pk::kMppe, "Encryption (MPPE):", VpnFieldKind::Choice, kSstp | kL2tp, "allow", "allow=Use it if the server offers it|require=Required|refuse=Never"},
     {pk::kMppeBits, "MPPE key lengths (40, 56, 128):", VpnFieldKind::Text, kSstp | kL2tp, "", "", 16},
     {pk::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kPpp, "1"},
@@ -122,7 +125,6 @@ constexpr VpnField kPppFields[] = {
     {pk::kMppc, "Compress traffic (MPPC, with MPPE)", VpnFieldKind::Check, kPpp, "0"},
     {pk::kMru, "Largest packet received (MRU):", VpnFieldKind::Number, kPpp, "1500", "", 4},
     {pk::kEchoInterval, "Check the link every (seconds, 0 for never):", VpnFieldKind::Number, kPpp, "30", "", 4},
-    {pk::kEchoFailure, "Unanswered checks before it is down:", VpnFieldKind::Number, kPpp, "4", "", 3},
     {lk::kHostName, "L2TP host name:", VpnFieldKind::Text, kL2tp, "", "", 64},
     {lk::kTunnelAuth, "Authenticate the L2TP tunnel (needs its secret)", VpnFieldKind::Check, kL2tp, "0"},
     {network::vpn::l2tp::secrets::kTunnelSecret, "L2TP tunnel secret:", VpnFieldKind::Secret, kL2tp, "", "", 256},
