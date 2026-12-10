@@ -183,7 +183,9 @@ struct SstpServer {
     if (memcmp(&p[48], cert_hash, 32) != 0) return abort_call(4, "wrong certificate hash");
     // The server's HLAK: MasterReceiveKey | MasterSendKey (zeros when the sign-in made no keys).
     uint8_t hlak[32] = {};
-    if (peer.have_master) {
+    if (peer.eap_msk.size() >= 32) {
+      memcpy(hlak, peer.eap_msk.data(), 32);   // (3.2.5.2.2: EAP-TLS's Server MasterReceiveKey, PEAP's MSK: the MSK's first 32 bytes)
+    } else if (peer.have_master) {
       MsChapServerMath::start_key(peer.ms_master, false, true, hlak, 16);
       MsChapServerMath::start_key(peer.ms_master, true, true, hlak + 16, 16);
     }

@@ -51,12 +51,21 @@ bool parse_list(StringView text, const char* const (&names)[N], const uint32_t (
 
 bool config_from_settings(const VpnSettings& settings, const PppConfig& defaults, bool pptp, PppConfig* out, const char** why) {
   PppConfig c = defaults;
-  static const char* const kAuthNames[] = {"pap", "chap", "mschapv2", "eap"};
-  static const uint32_t kAuthBits[] = {kAuthPap, kAuthChap, kAuthMsChapV2, kAuthEap};
+  static const char* const kAuthNames[] = {"pap", "chap", "mschapv2", "eap", "eap-tls", "peap"};
+  static const uint32_t kAuthBits[] = {kAuthPap, kAuthChap, kAuthMsChapV2, kAuthEap, kAuthEapTls, kAuthPeap};
   const StringView auth = settings.get(keys::kAuth).trimmed();
   if (!auth.empty() && !parse_list(auth, kAuthNames, kAuthBits, &c.auth)) [[unlikely]] {
-    *why = "ppp_auth must list pap, chap, mschapv2 or eap";
+    *why = "ppp_auth must list pap, chap, mschapv2, eap, peap or eap-tls";
     return false;
+  }
+  const StringView binding = settings.get(keys::kPeapCryptoBinding).trimmed();
+  if (!binding.empty()) {
+    if (binding.equals_ignore_case("require")) c.peap_require_binding = true;
+    else if (binding.equals_ignore_case("allow")) c.peap_require_binding = false;
+    else [[unlikely]] {
+      *why = "peap_crypto_binding must be require or allow";
+      return false;
+    }
   }
   const StringView mppe = settings.get(keys::kMppe).trimmed();
   if (!mppe.empty()) {
@@ -95,13 +104,13 @@ bool config_from_settings(const VpnSettings& settings, const PppConfig& defaults
       *why = "PPTP needs 128-bit MPPE: mppe must be require and mppe_bits 128";
       return false;
     }
-    if ((c.auth & ~(kAuthMsChapV2 | kAuthEap)) != 0) [[unlikely]] {
-      *why = "PPTP signs in with MS-CHAPv2 only: ppp_auth may list mschapv2 and eap";
+    if ((c.auth & ~(kAuthMsChapV2 | kAuthEapAny)) != 0) [[unlikely]] {
+      *why = "PPTP needs a sign-in that makes MPPE keys: ppp_auth may list mschapv2, eap, peap and eap-tls";
       return false;
     }
   }
-  if (c.mppe == MppePolicy::Require && !(c.auth & (kAuthMsChapV2 | kAuthEap))) [[unlikely]] {
-    *why = "MPPE keys come from MS-CHAPv2: mppe require needs mschapv2 or eap in ppp_auth";
+  if (c.mppe == MppePolicy::Require && !(c.auth & (kAuthMsChapV2 | kAuthEapAny))) [[unlikely]] {
+    *why = "MPPE keys come from MS-CHAPv2, PEAP or EAP-TLS: mppe require needs mschapv2, eap, peap or eap-tls in ppp_auth";
     return false;
   }
   *out = c;

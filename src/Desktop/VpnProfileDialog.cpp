@@ -536,7 +536,7 @@ bool VpnProfileDialog::covered(StringView key) const {
 }
 
 void VpnProfileDialog::update_controls() {
-  const uint8_t bit = vpn_protocol_bit(working_.protocol);
+  const uint16_t bit = vpn_protocol_bit(working_.protocol);
   VpnFieldPage* const pages[] = {&general_, &sign_in_, &network_, &protocol_};
   for (VpnFieldPage* page : pages)
     for (uint32_t i = 0; i < page->row_count(); ++i) {

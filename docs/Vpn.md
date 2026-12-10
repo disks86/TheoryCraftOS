@@ -33,13 +33,14 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
-| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
-| SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
+| L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
+| SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate |
-| PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
+| Fortinet SSL VPN | TLS 443 and DTLS 1.2 | user and password with FortiToken, e-mail or SMS codes and FortiToken Mobile push, client certificate, single sign-on (SAML) | PPP in Fortinet's framing; split routes and DNS from the XML configuration |
+| PPTP | TCP 1723 and GRE | MS-CHAPv2, PEAP or EAP-TLS with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
-`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Fortinet/Fortinet.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
 dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
@@ -78,11 +79,33 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   same way. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
   deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
   address and Always-On are logged but not acted on.
+- **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in) fails with Unsupported. Single sign-on (`auth` saml)
+  opens a browser window from VPN Connections at the server's `/remote/saml/start` and takes SVPNCOOKIE at `/sslvpn/portal.html`, as
+  openconnect does; without a desktop the prompter shows that address, and the user pastes the SVPNCOOKIE value or the address the
+  browser ended at (`.../remote/saml/auth_id?id=...`), as openfortivpn's `--cookie-on-stdin` does. Of several split-DNS rules
+  only the first domain is used as the DNS domain (its servers stand in only when no others are given); a second factor's form that
+  posts to another server fails with Unsupported. The "tun" tunnel method (FortiOS 7.4 without PPP) is not spoken: PPP is used, which
+  every FortiGate takes. DTLS that does not come up within the server's client-hello-timeout (at most 10 seconds) falls back to TLS.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
   MPPE: an MPPC-only offer is answered with a Nak that asks for encryption. In stateful MPPE a lost flushed frame cannot be recovered
   (the receiver cannot count the key changes it missed, as with Windows and Linux); a flushed frame right after a loss is taken at once.
+- **PPP's EAP-TLS and PEAP** (`ppp_auth` `eap-tls`, `peap`; Windows RRAS/NPS "Smart card or other certificate" and "Protected EAP"):
+  EAP-TLS follows RFC 5216 with TLS 1.2 and RFC 9190 with TLS 1.3 (the exporter's keys, the protected success indication, without which
+  an EAP-Success is refused); PEAP is PEAPv0 with EAP-MSCHAPv2 inside as [MS-PEAP] gives it: the Result and Cryptobinding TLVs (the
+  Compound MAC over the start packet's Outer TLVs, the IPMK/CMK chain from the inner method's keys, the session key from the CSK), the
+  Capabilities request answered, Statement of Health declined with a Nak, an expired password changed in place as outside PEAP. PEAP
+  with TLS 1.3 takes its keys as RFC 9427 says. `peap_crypto_binding` `require` refuses a server without crypto binding (Windows'
+  "Require Cryptobinding"); by default it is used when the server sends it. The EAP server's certificate is checked against `ca` if
+  set (nothing else then: for SSTP that one authority must vouch for both the HTTPS and the NPS certificate), else the system's roots,
+  else the user is asked about its fingerprint; it must name `eap_server_name` (default: the server's host name; set it when the server
+  is given by address, `*` for any name). The certificate for EAP-TLS is the profile's `cert` with the `private_key` secret; L2TP
+  uses the same one for IPsec and for EAP-TLS, as there is one per profile. MPPE's master keys and SSTP's HLAK come from the MSK
+  ([MS-SSTP] 3.2.5.2.2, RFC 3079 4, [MS-PEAP] 3.1.5.7). Not done: TLS session resumption inside EAP, and with it PEAP fast reconnect (a
+  Result before any inner method is answered with a failure Result, [MS-PEAP] 3.2.5.4.7), and SoH; PEAPv1 and inner methods other than
+  EAP-MSCHAPv2 are Nak-ed. The EAP-TLS/PEAP client (`Eap/EapTlsPeer.hpp`, `eap::TlsPeer`) does not depend on PPP: it takes the EAP
+  method's data, the server-certificate check (`IServerCheck`) and the inner method (`IInnerMethod`) from its user.
 - **WireGuard:** only the first address of each family is used.
 
 ## Options (every protocol)
@@ -113,7 +136,7 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
-  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`. Each also checks its
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`). Each also checks its
   parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
 - `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
   `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.

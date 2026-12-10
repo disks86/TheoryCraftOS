@@ -20,6 +20,7 @@
 #include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
+#include "Network/Vpn/Ppp/PppEapTls.hpp"
 #include "Network/Vpn/Ppp/PppEngine.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
 #include "Utility/ByteStream.hpp"
@@ -208,6 +209,7 @@ class L2tpTunnel final : public IVpnTunnel, public ppp::IPppLink {
   uint32_t description_length_ = 0;
   TunnelAddresses none_;
   Step step_ = Step::Idle;
+  UniquePointer<ppp::EapTlsSetup> eap_setup_;   // (before engine_, which points into it)
   UniquePointer<ppp::PppEngine> engine_;
   ppp::PppConfig config_;
   uint64_t deadline_ = 0;
@@ -939,6 +941,14 @@ void L2tpTunnel::poll() {
     config_.link_mtu = static_cast<uint16_t>(room - 10 < 1500 ? room - 10 : 1500);
     engine_ = UniquePointer<ppp::PppEngine>::make(*env_.allocator, *env_.allocator, config_, *this, *env_.sink, *env_.secrets, *env_.random);
     if (!engine_) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
+    if (ppp::EapTlsSetup::wanted(config_)) {
+      // EAP-TLS and PEAP: this computer's certificate and the check of the EAP server's (Ppp/PppEapTls.hpp).
+      eap_setup_ = UniquePointer<ppp::EapTlsSetup>::make(*env_.allocator, env_, config_);
+      TunnelError eap_error = TunnelError::Internal;
+      const char* eap_why = "out of memory";
+      if (!eap_setup_ || !eap_setup_->load(&eap_error, &eap_why)) return fail(eap_error, eap_why);
+      engine_->set_eap_tls(eap_setup_->peer_config());
+    }
     send_sccrq();
     if (tunnel_finished(state_)) return;
   }

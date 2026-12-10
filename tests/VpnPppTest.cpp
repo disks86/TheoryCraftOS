@@ -839,6 +839,481 @@ static void test_ppp_fuzz() {
 #include "VpnSstpServer.hpp"
 #include "VpnL2tpServer.hpp"
 
+// ---------------------------------------------------------------- EAP-TLS and PEAP (Eap/EapTlsPeer, through the engine and the tunnels)
+
+#include "VpnEapServer.hpp"
+#include "VpnIkev2Certs.inc"
+#include "Network/Tls/TlsClientKey.hpp"
+
+// [MS-PEAP] 4.4: the compound keys, the Compound MACs of a server's request and a client's response, and the CSK.
+static void test_peap_vectors() {
+  using namespace network::vpn::eap;
+  const auto tk = hex("738BB5F462D58E7ED844E1F00D0EBE50C50A2050DE11997710D65F45FB5FBAB7E3181E924F429738DE40C846CDF50BCBF9CEDB1E851D2252453BDF63");
+  const auto isk_v = hex("673E961401BEFBA560717B3B5DDD40386567F9F416FD3E9DFC71163BDFF2FA95");
+  CHECK(tk.size() == 60 && isk_v.size() == 32);
+  uint8_t isk[32], ipmk[40], cmk[20];
+  memcpy(isk, isk_v.data(), 32);
+  CHECK(peap::compound_keys(ConstByteView(tk.data(), tk.size()), isk, ipmk, cmk));
+  const auto t1 = hex("3A911C255473E83E9A0CC333AE1F8A35CDC74163"), t2 = hex("E7F60F6C65EF71C26442AAACA2B6F1EB4F25ECA3"),
+             t3 = hex("3355353B6920D074C782E475DFB0999D4DB467EB");
+  CHECK(memcmp(ipmk, t1.data(), 20) == 0 && memcmp(ipmk + 20, t2.data(), 20) == 0);
+  CHECK(memcmp(cmk, t3.data(), 20) == 0);
+  // The server's request (SubType 0) and the client's response (SubType 1), no Outer TLVs.
+  auto tlv = [](uint8_t subtype, const char* nonce) {
+    std::vector<uint8_t> t = {0x00, 0x0C, 0x00, 0x38, 0, 0, 0, subtype};
+    const auto n = hex(nonce);
+    t.insert(t.end(), n.begin(), n.end());
+    t.insert(t.end(), 20, 0);
+    return t;
+  };
+  uint8_t mac[20];
+  const auto request = tlv(0, "BDA7A599FA816521AD3064C2BDDBD16EAA949E7D98A8D7943147CF425D85DA7B");
+  CHECK(peap::compound_mac(cmk, ConstByteView(request.data(), request.size()), 25, ConstByteView(), mac));
+  CHECK(std::vector<uint8_t>(mac, mac + 20) == hex("0CBF105E91755748224FBB83000626911CFB1B0F"));
+  const auto response = tlv(1, "6C6BA38784237457CCC90B1A908CBDF4711B69994D0CFE8D3DB44ECBCDAD37E9");
+  CHECK(peap::compound_mac(cmk, ConstByteView(response.data(), response.size()), 25, ConstByteView(), mac));
+  CHECK(std::vector<uint8_t>(mac, mac + 20) == hex("42E086071D1C8B8C8E458F7021F06A6EAB16B646"));
+  // (the MAC field's contents do not matter: it is zeroed)
+  auto filled = request;
+  std::fill(filled.begin() + 40, filled.end(), 0x5A);
+  CHECK(peap::compound_mac(cmk, ConstByteView(filled.data(), filled.size()), 25, ConstByteView(), mac));
+  CHECK(std::vector<uint8_t>(mac, mac + 20) == hex("0CBF105E91755748224FBB83000626911CFB1B0F"));
+  CHECK(!peap::compound_mac(cmk, ConstByteView(request.data(), 59), 25, ConstByteView(), mac));
+  uint8_t csk[128];
+  CHECK(peap::session_key(ipmk, csk));
+  CHECK(std::vector<uint8_t>(csk, csk + 80) == hex("6A02D782201BC7138BF8EFF733B496970D7CAB300AC9577278E1DDD5AEF766971752D4E584A1C895"
+                                                   "039B4D05E3BC9A8484DDC2AA6E2CE162765C4068BFF65A4510E3057485DB98B799D86E66763C64D4"));
+  // PRF+ is HMAC-SHA1 in a chain (with "n, 0x00, 0x00" after the seed); an output too long for one byte of n is refused.
+  uint8_t big[255 * 20 + 1];
+  CHECK(!peap::prf_plus(ConstByteView(ipmk), ConstByteView(isk), ByteView(big)));
+}
+
+// The test's check of the EAP server: its certificate must be the one expected.
+struct LeafCheck final : eap::IServerCheck {
+  std::vector<uint8_t> expected;
+  int calls = 0;
+  TunnelError check_eap_server(ConstByteView leaf, const char** why) override {
+    ++calls;
+    if (leaf.size() == expected.size() && memcmp(leaf.data(), expected.data(), leaf.size()) == 0) return TunnelError::None;
+    *why = "not the expected certificate";
+    return TunnelError::ServerIdentity;
+  }
+};
+
+// The engine with EAP-TLS or PEAP: the PPP rig, a TLS server of its own, this end's certificate.
+struct EapRig {
+  Lan lan;
+  PppRig r;
+  TestRandom server_random{77};
+  TestPki pki, rogue;
+  EapServer server;
+  LeafCheck check;
+  tls::ClientIdentity identity{r.alloc};
+  bool with_identity = true;
+  EapRig(EapServer::Kind kind, bool tls13) {
+    lan.configure_static();
+    TestRandom keys(91);
+    pki.make("nps.example.test", keys, "Test NPS CA");
+    rogue.make("nps.example.test", keys, "Rogue CA");
+    server.kind = kind;
+    server.tls13 = tls13;
+    server.pki = &pki;
+    server.random = &server_random;
+    server.allocator = &r.alloc;
+    r.peer.auth = kind == EapServer::Kind::Tls ? PppPeer::Auth::EapTls : PppPeer::Auth::Peap;
+    r.peer.eap_method = &server;
+    r.config.auth = kind == EapServer::Kind::Tls ? ppp::kAuthEapTls : ppp::kAuthPeap;
+    r.config.mppe = ppp::MppePolicy::Require;
+    r.peer.mppe = PppPeer::Mppe::Stateless;
+    r.peer.ipv6 = false;
+    check.expected = pki.server_der;
+    CHECK(identity.load(StringView(k_client_ec_pem), StringView(k_client_ec_key), StringView()) == tls::KeyLoadStatus::Ok);
+  }
+  void begin() {
+    r.engine = UniquePointer<ppp::PppEngine>::make(r.alloc, r.alloc, r.config, r.link, r.sink, r.secrets, r.random);
+    eap::TlsPeerConfig c;
+    c.transport = &lan.a;
+    c.wall_clock = &fake_wall_clock;
+    c.wall_clock_context = &lan.clock;
+    c.random = &r.random;
+    c.identity = with_identity ? &identity : nullptr;
+    c.server_check = &check;
+    r.engine->set_eap_tls(c);
+    CHECK(r.engine->start("alice", r.now));
+    r.peer.start(r.now);
+  }
+  bool up() { return r.up(); }
+  bool fails(TunnelError e) {
+    r.run_until([&] { return r.engine->finished(); });
+    if (getenv("VPN_TEST_VERBOSE")) std::fprintf(stderr, "  (eap: %s)\n", str(r.engine->error_text()).c_str());
+    return r.engine->finished() && r.engine->error() == e;
+  }
+  bool hlak_is_msk() {
+    uint8_t hlak[32];
+    r.engine->higher_layer_key(hlak);
+    return server.msk.size() == 64 && memcmp(hlak, server.msk.data(), 32) == 0;
+  }
+};
+
+static void test_ppp_eap_tls() {
+  // EAP-TLS over TLS 1.3 (RFC 9190: the exporter's keys, the protected success indication) and TLS 1.2 (RFC 5216), the server's flight
+  // and this end's in fragments; MPPE keyed from the MSK both ways; the HLAK is the MSK's first 32 bytes.
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Tls, tls13);
+    e.server.fragment = 200;
+    e.r.config.link_mtu = 400;   // (this end's TLS data in pieces as well)
+    e.begin();
+    CHECK(e.up());
+    CHECK(str(e.r.engine->description()).find("EAP-TLS, MPPE-128") == 0);
+    CHECK(has_line(e.r.logs, tls13 ? "PPP: EAP-TLS (TLS 1.3, " : "PPP: EAP-TLS (TLS 1.2, "));
+    CHECK(has_line(e.r.logs, "certificate sent)"));
+    CHECK(e.server.client_certificate.size() > 100);
+    CHECK(e.server.fragments_out > 2 && e.server.fragments_in > 1 && e.server.acks_sent > 0);
+    CHECK(e.check.calls == 1);
+    CHECK(e.hlak_is_msk());
+    CHECK(e.r.exchange(20));
+    CHECK(e.r.secrets.asked.empty());   // (no password)
+  }
+  // A ticket after the TLS 1.3 handshake is not the success indication: the client waits for it.
+  {
+    EapRig e(EapServer::Kind::Tls, true);
+    e.server.send_ticket = true;
+    e.begin();
+    CHECK(e.up());
+  }
+  // TLS 1.3 without the protected success indication: an EAP-Success alone is not believed.
+  {
+    EapRig e(EapServer::Kind::Tls, true);
+    e.server.skip_indication = true;
+    e.begin();
+    CHECK(e.fails(TunnelError::Protocol));
+    CHECK(str(e.r.engine->error_text()).find("protected success indication") != std::string::npos);
+  }
+  // A server certificate the check refuses (the wrong one): this end stops before sending its Finished.
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Tls, tls13);
+    e.check.expected = e.rogue.server_der;
+    e.begin();
+    CHECK(e.fails(TunnelError::ServerIdentity));
+    CHECK(str(e.r.engine->error_text()).find("EAP-TLS server's certificate was refused") != std::string::npos);
+    CHECK(e.server.client_certificate.empty() && e.server.msk.empty());
+  }
+  // No certificate of this end's: EAP-TLS is Nak-ed, and with nothing else allowed the sign-in ends.
+  {
+    EapRig e(EapServer::Kind::Tls, true);
+    e.with_identity = false;
+    e.begin();
+    CHECK(e.fails(TunnelError::Unsupported));
+    CHECK(std::find(e.r.peer.events.begin(), e.r.peer.events.end(), "eap-nak") != e.r.peer.events.end());
+  }
+  // EAP-TLS not allowed by the profile (only EAP-MSCHAPv2): Nak-ed.
+  {
+    EapRig e(EapServer::Kind::Tls, true);
+    e.r.config.auth = ppp::kAuthEap | ppp::kAuthMsChapV2;
+    e.begin();
+    e.r.run_until([&] { return e.r.peer.auth_failed || e.r.engine->finished(); });
+    CHECK(std::find(e.r.peer.events.begin(), e.r.peer.events.end(), "eap-nak") != e.r.peer.events.end());
+    CHECK(e.server.client_certificate.empty());
+  }
+}
+
+static void test_ppp_peap() {
+  // PEAPv0 with EAP-MSCHAPv2 inside and crypto binding, TLS 1.3 and 1.2: the Capabilities and SoH requests, Outer TLVs in the start
+  // packet (part of the Compound MAC), MPPE keyed from the CSK; the HLAK is its first 32 bytes.
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Peap, tls13);
+    e.server.capabilities = true;
+    e.server.soh = true;
+    e.server.outer_tlvs = {0x00, 0x07, 0x00, 0x04, 0x00, 0x00, 0x01, 0x37};   // (an optional Vendor-Specific TLV)
+    e.begin();
+    CHECK(e.up());
+    CHECK(str(e.r.engine->description()).find("PEAP-MSCHAPv2, MPPE-128") == 0);
+    CHECK(has_line(e.r.logs, "PPP: PEAP crypto binding checked"));
+    CHECK(e.server.binding_checked && e.server.capabilities_answered && e.server.soh_naked);
+    CHECK(e.server.client_certificate.empty());
+    CHECK(e.hlak_is_msk());
+    CHECK(e.r.exchange(20));
+  }
+  // Without crypto binding (servers before Windows Server 2008): the keys from the TLS key material.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.binding = false;
+    e.begin();
+    CHECK(e.up());
+    CHECK(has_line(e.r.logs, "PPP: PEAP without crypto binding"));
+    CHECK(e.hlak_is_msk());
+    CHECK(e.r.exchange(5));
+  }
+  // ... which a profile that requires crypto binding refuses (a failure Result, then EAP-Failure).
+  {
+    EapRig e(EapServer::Kind::Peap, false);
+    e.server.binding = false;
+    e.r.config.peap_require_binding = true;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(e.server.client_result_failure);
+    CHECK(str(e.r.engine->error_text()).find("crypto binding") != std::string::npos);
+  }
+  // A Compound MAC that does not match (a relayed sign-in): refused the same way.
+  for (const bool tls13 : {true, false}) {
+    EapRig e(EapServer::Kind::Peap, tls13);
+    e.server.bad_binding = true;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(e.server.client_result_failure && !e.server.binding_checked);
+    CHECK(str(e.r.engine->error_text()).find("crypto binding does not match") != std::string::npos);
+  }
+  // The wrong password: the inner MS-CHAPv2 failure, the failure Result, EAP-Failure; the user is told what the server said.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.password = "something else";
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(e.server.client_result_failure);
+    CHECK(str(e.r.engine->error_text()).find("Access denied") != std::string::npos);
+  }
+  // Fast reconnect (a Result before any inner method) is refused.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.server.fast_reconnect_result = true;
+    e.begin();
+    CHECK(e.fails(TunnelError::Authentication));
+    CHECK(e.server.fast_reconnect_refused);
+  }
+  // The wrong server certificate: nothing of the password goes out.
+  {
+    EapRig e(EapServer::Kind::Peap, true);
+    e.check.expected = e.rogue.server_der;
+    e.begin();
+    CHECK(e.fails(TunnelError::ServerIdentity));
+    CHECK(e.server.p2 == EapServer::Phase2::None);
+  }
+}
+
+// EAP-TLS and PEAP requests cut short and with bits flipped, outside TLS (the EAP-TLS header and fragments) and inside it (the phase 2
+// messages and TLVs, through the test server): no crash, no success the server did not give.
+static void test_ppp_eap_fuzz() {
+  uint32_t seed = 4711;
+  auto rnd = [&] { return seed = seed * 1103515245 + 12345, seed >> 8; };
+  // Outside: the frames of a PEAP and of an EAP-TLS sign-in, replayed damaged into engines at every stage.
+  for (const bool peap : {true, false}) {
+    std::vector<std::vector<uint8_t>> captured;
+    {
+      EapRig e(peap ? EapServer::Kind::Peap : EapServer::Kind::Tls, !peap);
+      auto inner = e.r.peer.send;
+      e.r.peer.send = [&](const std::vector<uint8_t>& f) {
+        captured.push_back(f);
+        inner(f);
+      };
+      e.begin();
+      CHECK(e.up());
+    }
+    for (int round = 0; round < 4; ++round) {
+      EapRig e(peap ? EapServer::Kind::Peap : EapServer::Kind::Tls, !peap);
+      e.begin();
+      for (auto& f : captured) {
+        for (size_t cut = 0; cut <= f.size(); cut += 1 + f.size() / 11) e.r.engine->input(ConstByteView(f.data(), cut), e.r.now);
+        for (int k = 0; k < 6; ++k) {
+          auto g = f;
+          g[rnd() % g.size()] ^= static_cast<uint8_t>(1u << (rnd() % 8));
+          e.r.engine->input(ConstByteView(g.data(), g.size()), e.r.now);
+        }
+        e.r.step();
+      }
+      e.r.run_until([&] { return e.r.engine->running() || e.r.engine->finished(); }, 5000);
+    }
+  }
+  // Inside: each phase 2 message the server sends, truncated or with a bit flipped (before TLS protects it).
+  for (int round = 0; round < 40; ++round) {
+    EapRig e(EapServer::Kind::Peap, round & 1);
+    e.server.capabilities = (round & 2) != 0;
+    e.server.soh = (round & 4) != 0;
+    const int victim = static_cast<int>(rnd() % 5);
+    int count = 0;
+    e.server.mutate_inner = [&](std::vector<uint8_t>& m) {
+      if (count++ != victim || m.empty()) return;
+      if (rnd() & 1) m.resize(rnd() % m.size());
+      else m[rnd() % m.size()] ^= static_cast<uint8_t>(1u << (rnd() % 8));
+    };
+    e.begin();
+    e.r.run_until([&] { return e.r.engine->running() || e.r.engine->finished(); }, 30000);
+    // (a damaged message is refused or ignored; when the sign-in still succeeds, both ends agree on the keys)
+    if (e.r.engine->running()) CHECK(e.hlak_is_msk());
+  }
+  // TlsPeer directly: requests before a start, damaged starts and headers, a fragment length beyond the limit.
+  {
+    TestAllocator alloc;
+    Lan lan;
+    TestRandom random(5);
+    LeafCheck check;
+    eap::TlsPeerConfig c;
+    c.transport = &lan.a;
+    c.random = &random;
+    c.server_check = &check;
+    struct NoInner final : eap::IInnerMethod {
+      bool inner_request(uint8_t, uint8_t, ConstByteView, ByteBuffer*) override { return false; }
+      bool inner_succeeded(uint8_t (&)[32]) override { return false; }
+    } inner;
+    c.inner = &inner;
+    ByteBuffer out(alloc);
+    {
+      eap::TlsPeer p(alloc, c);
+      const uint8_t data[] = {0x00, 0x16, 0x03, 0x01};
+      CHECK(p.request(25, 1, ConstByteView(data), &out) == eap::TlsPeer::Status::Failed);   // (data before the start)
+    }
+    {
+      eap::TlsPeer p(alloc, c);
+      CHECK(p.request(25, 1, ConstByteView(), &out) == eap::TlsPeer::Status::Ignore);   // (no flags byte)
+      const uint8_t start[] = {0x20};
+      CHECK(p.request(25, 2, ConstByteView(start), &out) == eap::TlsPeer::Status::Respond);
+      CHECK(out.size() > 50 && out.view()[0] == 25 && (out.view()[1] & 7) == 0);   // (the ClientHello, PEAP version 0)
+      const uint8_t too_long[] = {0xC0, 0x7F, 0xFF, 0xFF, 0xFF, 0x16};
+      CHECK(p.request(25, 3, ConstByteView(too_long), &out) == eap::TlsPeer::Status::Failed);
+      CHECK(!p.success());
+    }
+    {
+      eap::TlsPeer p(alloc, c);
+      const uint8_t start[] = {0x20};
+      CHECK(p.request(25, 2, ConstByteView(start), &out) == eap::TlsPeer::Status::Respond);
+      // Fragments longer than their stated total; a record that is not TLS.
+      const uint8_t first[] = {0xC0, 0x00, 0x00, 0x00, 0x04, 1, 2, 3};
+      CHECK(p.request(25, 3, ConstByteView(first), &out) == eap::TlsPeer::Status::Respond && out.size() == 2);
+      const uint8_t second[] = {0x00, 4, 5};
+      CHECK(p.request(25, 4, ConstByteView(second), &out) == eap::TlsPeer::Status::Failed);
+    }
+    for (int k = 0; k < 300; ++k) {
+      eap::TlsPeer p(alloc, c);
+      const uint8_t start[] = {0x20};
+      (void)p.request(k & 1 ? 13 : 25, 1, ConstByteView(start), &out);
+      std::vector<uint8_t> junk(rnd() % 40);
+      for (auto& b : junk) b = static_cast<uint8_t>(rnd());
+      if (!junk.empty()) junk[0] &= 0xDF;   // (not a new start)
+      (void)p.request(k & 1 ? 13 : 25, 2, ConstByteView(junk.data(), junk.size()), &out);
+      CHECK(!p.success());
+    }
+  }
+}
+
+// SSTP, PPTP and L2TP with PEAP and EAP-TLS against the test servers: the EAP server's certificate checked against the profile's CA (or
+// asked about), this computer's certificate from the profile; SSTP's crypto binding keyed with the MSK.
+static void test_eap_tunnels() {
+  TestRandom eap_random(808);
+  auto set_up = [&](EapServer& s, PppPeer& peer, TestPki& pki, allocators::IAllocator& alloc, EapServer::Kind kind) {
+    s.kind = kind;
+    s.pki = &pki;
+    s.random = &eap_random;
+    s.allocator = &alloc;
+    peer.auth = kind == EapServer::Kind::Tls ? PppPeer::Auth::EapTls : PppPeer::Auth::Peap;
+    peer.eap_method = &s;
+  };
+  // SSTP with PEAP: the binding's HLAK is the MSK's.
+  for (const bool tls13 : {true, false}) {
+    SstpRun r;
+    r.with_ca();
+    EapServer s;
+    s.tls13 = tls13;
+    set_up(s, r.server->peer, r.pki, r.bed.lan.alloc, EapServer::Kind::Peap);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "peap"));
+    CHECK(r.connect());
+    CHECK(r.server->binding_ok && s.binding_checked);
+    CHECK(str(r.client->description()).find("PEAP-MSCHAPv2") != std::string::npos);
+    CHECK(r.bed.echo(5000));
+  }
+  // SSTP with EAP-TLS: this computer's certificate (cert, private_key).
+  {
+    SstpRun r;
+    r.with_ca();
+    EapServer s;
+    set_up(s, r.server->peer, r.pki, r.bed.lan.alloc, EapServer::Kind::Tls);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "eap-tls"));
+    CHECK(r.profile.settings.set(keys::kClientCertificate, StringView(k_client_ec_pem)));
+    r.bed.secrets.secrets[secrets::kPrivateKey] = k_client_ec_key;
+    r.bed.secrets.secrets.erase("password");
+    CHECK(r.connect());
+    CHECK(r.server->binding_ok && !s.client_certificate.empty());
+    CHECK(str(r.client->description()).find("EAP-TLS") != std::string::npos);
+    CHECK(r.bed.echo(5000));
+    for (const std::string& l : r.bed.logs.lines) CHECK(l.find("PRIVATE KEY") == std::string::npos);
+  }
+  // EAP-TLS with no certificate set: a configuration error before anything is sent.
+  {
+    SstpRun r;
+    r.with_ca();
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "eap-tls"));
+    CHECK(!r.connect());
+    CHECK(r.client && r.client->error() == TunnelError::Configuration);
+  }
+  // The EAP server's certificate from another CA than the profile's: refused (no question asked).
+  {
+    SstpRun r;
+    r.with_ca();
+    TestPki other;
+    TestRandom keys(12);
+    other.make("vpn.example.test", keys, "Other CA");
+    EapServer s;
+    set_up(s, r.server->peer, other, r.bed.lan.alloc, EapServer::Kind::Peap);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "peap"));
+    CHECK(!r.connect());
+    CHECK(r.client->error() == TunnelError::ServerIdentity);
+    CHECK(s.p2 == EapServer::Phase2::None);
+  }
+  // ... and a name that is not eap_server_name.
+  {
+    SstpRun r;
+    r.with_ca();
+    EapServer s;
+    set_up(s, r.server->peer, r.pki, r.bed.lan.alloc, EapServer::Kind::Peap);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "peap"));
+    CHECK(r.profile.settings.set(ppp::keys::kEapServerName, "nps.corp.example"));
+    CHECK(!r.connect());
+    CHECK(r.client->error() == TunnelError::ServerIdentity);
+  }
+  // No CA: the user is asked about the EAP server's certificate (after the SSTP server's).
+  {
+    SstpRun r;
+    EapServer s;
+    set_up(s, r.server->peer, r.pki, r.bed.lan.alloc, EapServer::Kind::Peap);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "peap"));
+    CHECK(r.connect());
+    CHECK(r.bed.secrets.identities.size() == 2 && r.bed.secrets.identities[1] == "ppp-eap:vpn.example.test");
+  }
+  // PPTP with PEAP: MPPE-128 keyed from the CSK.
+  {
+    PptpRun r;
+    TestPki pki;
+    TestRandom keys(13);
+    pki.make("vpn.example.test", keys, "NPS CA");
+    EapServer s;
+    set_up(s, r.server.peer, pki, r.bed.lan.alloc, EapServer::Kind::Peap);
+    CHECK(r.profile.settings.set(ppp::keys::kAuth, "peap"));
+    CHECK(r.profile.settings.set(keys::kCaCertificate, StringView(pki.ca_pem.c_str(), pki.ca_pem.size())));
+    CHECK(r.profile.settings.set(ppp::keys::kEapServerName, "vpn.example.test"));   // (the profile names the server by its address)
+    CHECK(r.connect());
+    CHECK(str(r.client->description()) == "PPTP, PEAP-MSCHAPv2, MPPE-128 stateless");
+    CHECK(r.bed.echo(10000));
+  }
+  // Settings: the new names and their checks.
+  {
+    TestAllocator alloc;
+    VpnSettings s(alloc);
+    ppp::PppConfig c;
+    const char* why = nullptr;
+    CHECK(s.set(ppp::keys::kAuth, "peap,eap-tls"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig(), false, &c, &why));
+    CHECK(c.auth == (ppp::kAuthPeap | ppp::kAuthEapTls) && !c.peap_require_binding);
+    CHECK(s.set(ppp::keys::kPeapCryptoBinding, "require"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig(), false, &c, &why) && c.peap_require_binding);
+    CHECK(s.set(ppp::keys::kPeapCryptoBinding, "maybe"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig(), false, &c, &why));
+    CHECK(s.set(ppp::keys::kPeapCryptoBinding, "allow"));
+    CHECK(s.set(ppp::keys::kAuth, "eap-tls"));
+    CHECK(s.set(ppp::keys::kMppe, "require"));
+    CHECK(ppp::config_from_settings(s, ppp::PppConfig(), false, &c, &why));
+    CHECK(s.set(ppp::keys::kAuth, "pap,peap-ish"));
+    CHECK(!ppp::config_from_settings(s, ppp::PppConfig(), false, &c, &why));
+  }
+}
+
 int main() {
   test_rc4();
   test_mppe();
@@ -847,6 +1322,11 @@ int main() {
   test_pptp();
   test_sstp();
   test_l2tp();
+  test_peap_vectors();
+  test_ppp_eap_tls();
+  test_ppp_peap();
+  test_ppp_eap_fuzz();
+  test_eap_tunnels();
   if (g_failures) {
     std::fprintf(stderr, "VpnPppTest: %d failure(s)\n", g_failures);
     return 1;

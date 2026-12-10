@@ -232,7 +232,28 @@ struct TestMppe {
 };
 
 struct PppPeer {
-  enum class Auth { None, Pap, Chap, MsChapV2, EapMsChapV2, EapMd5 };
+  enum class Auth { None, Pap, Chap, MsChapV2, EapMsChapV2, EapMd5, EapTls, Peap };
+  // EAP-TLS and PEAP (Auth::EapTls, Auth::Peap): the server's side of the method (VpnEapServer.hpp), started after the Identity.
+  struct EapMethod {
+    virtual ~EapMethod() = default;
+    virtual void start(PppPeer& peer) = 0;
+    virtual void response(PppPeer& peer, uint8_t id, const std::vector<uint8_t>& data) = 0;
+  };
+  EapMethod* eap_method = nullptr;
+  std::vector<uint8_t> eap_msk;            // the MSK the method made (MPPE's keys, SSTP's HLAK)
+  std::vector<uint8_t> eap_last_request;   // sent again when the client does not answer
+  bool tls_method() const { return auth == Auth::EapTls || auth == Auth::Peap; }
+  void eap_request(const std::vector<uint8_t>& d) {
+    eap_last_request = d;
+    control(0xC227, 1, ++auth_id, d);
+    auth_retry = now + 3000;
+  }
+  void eap_end(bool success) {
+    auth_retry = 0;
+    control(0xC227, success ? 3 : 4, auth_id, {});
+    if (success) auth_done();
+    else auth_failed = true;
+  }
   enum class Mppe { Off, Stateless, Stateful };
   // What the server does.
   Auth auth = Auth::MsChapV2;
@@ -319,7 +340,7 @@ struct PppPeer {
       case Auth::Pap: o.insert(o.end(), {3, 4, 0xC0, 0x23}); break;
       case Auth::Chap: o.insert(o.end(), {3, 5, 0xC2, 0x23, 5}); break;
       case Auth::MsChapV2: o.insert(o.end(), {3, 5, 0xC2, 0x23, 0x81}); break;
-      case Auth::EapMsChapV2: case Auth::EapMd5: o.insert(o.end(), {3, 4, 0xC2, 0x27}); break;
+      case Auth::EapMsChapV2: case Auth::EapMd5: case Auth::EapTls: case Auth::Peap: o.insert(o.end(), {3, 4, 0xC2, 0x27}); break;
       case Auth::None: break;
     }
     o.insert(o.end(), {5, 6, static_cast<uint8_t>(magic >> 24), static_cast<uint8_t>(magic >> 16), static_cast<uint8_t>(magic >> 8), static_cast<uint8_t>(magic)});
@@ -431,7 +452,7 @@ struct PppPeer {
       case 0xC021: lcp_input(code, id, data); break;
       case 0xC023: if (auth == Auth::Pap) pap_input(code, id, data); break;
       case 0xC223: if (auth == Auth::Chap || auth == Auth::MsChapV2) chap_input(code, id, data); break;
-      case 0xC227: if (auth == Auth::EapMsChapV2 || auth == Auth::EapMd5) eap_input(code, id, data); break;
+      case 0xC227: if (auth == Auth::EapMsChapV2 || auth == Auth::EapMd5 || tls_method()) eap_input(code, id, data); break;
       case 0x8021: ncp_input(ipcp, code, id, data); break;
       case 0x8057: if (ipv6) ncp_input(ipv6cp, code, id, data); else protocol_reject(protocol, info); break;
       case 0x80FD:
@@ -509,6 +530,10 @@ struct PppPeer {
       d.insert(d.end(), challenge, challenge + 16);
       d.insert(d.end(), {'s', 'r', 'v'});
       control(0xC223, 1, auth_id, d);
+    } else if (tls_method()) {
+      if (!eap_identity_done) control(0xC227, 1, auth_id, {1});
+      else if (fresh) eap_method->start(*this);
+      else control(0xC227, 1, auth_id, eap_last_request);
     } else if (auth == Auth::EapMsChapV2 || auth == Auth::EapMd5) {
       if (!eap_identity_done) {
         control(0xC227, 1, auth_id, {1});
@@ -699,6 +724,11 @@ struct PppPeer {
       auth_send_challenge(true);
       return;
     }
+    if (tls_method()) {
+      if (type == 3) events.push_back("eap-nak");
+      eap_method->response(*this, id, data);
+      return;
+    }
     if (type == 3) {   // Nak
       events.push_back("eap-nak");
       control(0xC227, 4, ++auth_id, {});
@@ -862,8 +892,15 @@ struct PppPeer {
     if (&n == &ccp) {
       uint8_t send_key[16], receive_key[16];
       const size_t len = mppe_bits == 128 ? 16 : 8;
-      MsChapServerMath::start_key(ms_master, true, true, send_key, len);
-      MsChapServerMath::start_key(ms_master, false, true, receive_key, len);
+      if (eap_msk.size() >= 64) {
+        // EAP-TLS and PEAP (RFC 3079 4, [MS-PEAP] 3.1.5.7): the server sends with the peer's receive key (MSK 32..63), receives with its
+        // send key (MSK 0..31), truncated.
+        memcpy(send_key, eap_msk.data() + 32, len);
+        memcpy(receive_key, eap_msk.data(), len);
+      } else {
+        MsChapServerMath::start_key(ms_master, true, true, send_key, len);
+        MsChapServerMath::start_key(ms_master, false, true, receive_key, len);
+      }
       tx.start(send_key, mppe_bits, mppe == Mppe::Stateful);
       rx.start(receive_key, mppe_bits, mppe == Mppe::Stateful);
       mppc_send = (client_ccp & 1) != 0;

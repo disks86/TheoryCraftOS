@@ -21,9 +21,17 @@
 // changes them with these keys:
 //
 //   user                 who to sign in as ("DOMAIN\user" is sent as it is; MS-CHAPv2 hashes the part after the backslash). Required.
-//   ppp_auth             the sign-in methods allowed, a comma-separated list of "pap", "chap" (CHAP-MD5), "mschapv2" and "eap" (EAP with
-//                        MS-CHAPv2 or MD5-Challenge inside). Defaults: PPTP "mschapv2"; SSTP and L2TP "mschapv2,eap" (add "chap" and
-//                        "pap" only for servers that have nothing else: PAP sends the password itself, protected only by the outer layer).
+//   ppp_auth             the sign-in methods allowed, a comma-separated list of "pap", "chap" (CHAP-MD5), "mschapv2", "eap" (EAP with
+//                        MS-CHAPv2 or MD5-Challenge inside), "peap" (PEAP with EAP-MSCHAPv2 inside: the user name and password inside
+//                        TLS, as Windows' "Protected EAP (PEAP)") and "eap-tls" (EAP-TLS: this computer's certificate, `cert` with the
+//                        `private_key` secret; Windows' "Smart card or other certificate"). Defaults: PPTP "mschapv2"; SSTP and L2TP
+//                        "mschapv2,eap" (add "chap" and "pap" only for servers that have nothing else: PAP sends the password itself,
+//                        protected only by the outer layer). The EAP server's certificate (EAP-TLS and PEAP) is checked against `ca` if
+//                        set, else the system's roots, else the user is asked; it must carry eap_server_name.
+//   eap_server_name      the name the EAP server's certificate must carry (EAP-TLS, PEAP); default: the server's host name. "*": any
+//                        name (then only the CA, or the user, vouches for it).
+//   peap_crypto_binding  "require": PEAP fails unless the server does crypto binding ([MS-PEAP] 3.1.5.5; Windows' "Require
+//                        Cryptobinding"); "allow" (default): used when the server does it.
 //   mppe                 "require": the connection fails unless MPPE encryption is agreed; "allow": used if the server asks for it;
 //                        "refuse": never. Defaults: PPTP "require" (and only "require" is accepted), SSTP and L2TP "allow".
 //   mppe_bits            the key lengths MPPE may use, a comma-separated list of "40", "56" and "128". Default "128". PPTP accepts only "128".
@@ -57,10 +65,13 @@ constexpr const char* kHeaderCompression = "ppp_header_compression";
 constexpr const char* kIpv6 = "ppp_ipv6";
 constexpr const char* kEchoInterval = "lcp_echo_interval";
 constexpr const char* kEchoFailure = "lcp_echo_failure";
+constexpr const char* kEapServerName = "eap_server_name";
+constexpr const char* kPeapCryptoBinding = "peap_crypto_binding";
 }  // namespace keys
 
 // Sign-in methods, as bits.
-constexpr uint32_t kAuthPap = 1, kAuthChap = 2, kAuthMsChapV2 = 4, kAuthEap = 8;
+constexpr uint32_t kAuthPap = 1, kAuthChap = 2, kAuthMsChapV2 = 4, kAuthEap = 8, kAuthEapTls = 16, kAuthPeap = 32;
+constexpr uint32_t kAuthEapAny = kAuthEap | kAuthEapTls | kAuthPeap;   // what lets LCP take EAP
 enum class MppePolicy : uint8_t { Refuse, Allow, Require };
 
 struct PppConfig {
@@ -69,6 +80,7 @@ struct PppConfig {
   uint32_t mppe_bits = 0x40;            // kMppe128 (Mppe.hpp): the key lengths allowed
   bool mppe_stateful = false;
   bool mppc = false;                    // offer and accept MPPC compression with MPPE (RFC 2118, CCP option 18 bit C)
+  bool peap_require_binding = false;    // PEAP: refuse a server without crypto binding
   uint16_t mru = 1500;
   bool header_compression = true;
   bool ipv6 = true;

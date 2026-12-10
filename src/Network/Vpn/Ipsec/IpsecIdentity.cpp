@@ -366,7 +366,7 @@ bool certificate_spki_sha1(ConstByteView der, uint8_t (&out)[20]) {
 }
 
 TunnelError check_server_chain(const TunnelEnvironment& env, StringView ca_pem, const CertificateSet& chain, StringView expected_name, StringView tofu_key,
-                               crypto::Certificate* leaf, const char** why) {
+                               crypto::Certificate* leaf, const char** why, StringView what) {
   if (chain.count() == 0) [[unlikely]] {
     *why = "the server sent no certificate";
     return TunnelError::ServerIdentity;
@@ -420,7 +420,7 @@ TunnelError check_server_chain(const TunnelEnvironment& env, StringView ca_pem, 
   crypto::hash(crypto::HashKind::Sha256, chain.at(0), fingerprint);
   char description[320];
   ByteWriter d(ByteView(reinterpret_cast<uint8_t*>(description), sizeof description - 1));
-  d.bytes(text_bytes("IKE certificate of "));
+  d.bytes(what.bytes().at_most(80));
   d.bytes(expected_name.bytes().at_most(200));
   d.bytes(text_bytes(", not vouched for by any configured certificate authority"));
   const StringView shown(description, d.ok() ? d.position() : 0);
