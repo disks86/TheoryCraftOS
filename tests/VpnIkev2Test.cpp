@@ -224,6 +224,55 @@ static void test_dh() {
     // A point off the curve is refused.
     CHECK(!k.shared_secret(view(Bytes(64, 0x11)), ByteView(shared)));
   }
+  // MODP-1536, -3072 and -4096 (RFC 3526): g^x and 5^x against Python's pow() with the RFC's primes, the exponent the random bytes
+  // 1, 2, 3 ... with the top bit set (32 bytes for 1536, 48 for the larger two).
+  {
+    struct Case {
+      DhGroup group;
+      size_t bytes;
+      const char* pub_sha256;
+      const char* shared_sha256;
+    } cases[] = {
+        {DhGroup::Modp1536, 192, "454b8432cbd942213571751b20b50e2a506be75f9d9463d55d58722a9650cc61", "e5a5cee2fd442c86760dc49f7696d467994338fef87a3ad483c0712f9f975864"},
+        {DhGroup::Modp3072, 384, "f97360cfa770053e79f5bd9d7a2dd59d99613a4374a3a90ea0bd223f37408b61", "1aced9bbc6cac577543d0b7b4aa3e8267b8552b467adf2cc7733511c19480cde"},
+        {DhGroup::Modp4096, 512, "89cf24bd5be568cea97d833beef090fb38b12095d950172f7a8a420689b21617", "87b5830150986324eaa8bc9dd6100d9abd2bccc753a4a8614f7dd4e4ddaee498"},
+    };
+    for (const Case& c : cases) {
+      Bytes x;
+      for (int i = 0; i < 48; ++i) x.push_back(static_cast<uint8_t>(i + 1));
+      FixedRandom r(x);
+      DhKey k;
+      CHECK(k.generate(c.group, r));
+      CHECK(k.public_value().size() == c.bytes && dh_public_bytes(c.group) == c.bytes && dh_shared_bytes(c.group) == c.bytes);
+      CHECK(same_hex(view(digest(crypto::HashKind::Sha256, bytes(k.public_value()))), c.pub_sha256));
+      Bytes five(c.bytes, 0);
+      five.back() = 5;
+      Bytes shared(c.bytes);
+      CHECK(k.shared_secret(view(five), ByteView(shared.data(), shared.size())));
+      CHECK(same_hex(view(digest(crypto::HashKind::Sha256, shared)), c.shared_sha256));
+      Bytes one(c.bytes, 0);
+      one.back() = 1;
+      CHECK(!k.shared_secret(view(one), ByteView(shared.data(), shared.size())));
+    }
+  }
+  // ECP-521 (RFC 5903): two keys agree, the values have the sizes of RFC 5903 7 (x | y of 66 bytes each; the secret is x), and a point
+  // off the curve is refused.
+  {
+    TestRandom sys(21);
+    DhKey a, b;
+    CHECK(a.generate(DhGroup::Ecp521, sys) && b.generate(DhGroup::Ecp521, sys));
+    CHECK(a.public_value().size() == 132 && dh_shared_bytes(DhGroup::Ecp521) == 66);
+    uint8_t s1[66], s2[66];
+    CHECK(a.shared_secret(b.public_value(), ByteView(s1)) && b.shared_secret(a.public_value(), ByteView(s2)) && std::memcmp(s1, s2, 66) == 0);
+    CHECK(!a.shared_secret(view(Bytes(132, 0x11)), ByteView(s1)));
+  }
+  // The proposal names.
+  {
+    ProposalList list;
+    const char* why = nullptr;
+    CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why) && list.count == 1 &&
+          list.items[0].group_count == 4 && list.items[0].groups[3] == DhGroup::Ecp521);
+  }
 }
 
 static void test_ikev1_keys() {

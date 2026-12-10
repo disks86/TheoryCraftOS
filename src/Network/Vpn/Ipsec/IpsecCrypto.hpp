@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Ecc.hpp"
 #include "Crypto/Random.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
@@ -36,7 +37,9 @@ enum class Encryption : uint8_t { None, AesCbc, AesGcm16, ChaCha20Poly1305, Trip
 enum class Prf : uint8_t { None, HmacSha1, HmacSha256, HmacSha384, HmacSha512 };
 enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256 };
 // The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares).
-enum class DhGroup : uint16_t { None = 0, Modp1024 = 2, Modp2048 = 14, Ecp256 = 19, Ecp384 = 20, Curve25519 = 31 };
+enum class DhGroup : uint16_t {
+  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31
+};
 
 bool is_aead(Encryption e);
 // Bytes of key a cipher takes (`key_bits` for AES; 32 for ChaCha20, 24 for 3DES) plus the salt an AEAD takes from the key material (4).
@@ -113,7 +116,7 @@ enum class ProposalKind : uint8_t { Ike, Esp };
 //   ciphers   aes128 aes192 aes256 (CBC), aes128gcm16 aes256gcm16 (also "aes128gcm", "aes256gcm"), chacha20poly1305, 3des
 //   integrity sha1 (HMAC-SHA1-96), sha256 (HMAC-SHA2-256-128), sha384, sha512
 //   prf       prfsha1 prfsha256 prfsha384 prfsha512 (IKE; absent: the PRF that goes with the integrity algorithm, or SHA-256..512 for AEAD)
-//   groups    modp1024 modp2048 ecp256 ecp384 curve25519 (also "x25519")
+//   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
 //   esn       esn noesn (ESP)
 // A trailing '!' (strongSwan's "strict") is accepted and ignored. False (with *why) for an unknown name or a proposal that lacks a
 // cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group.
@@ -155,9 +158,9 @@ class DhKey {
 
  private:
   DhGroup group_ = DhGroup::None;
-  uint8_t private_[64] = {};
+  uint8_t private_[crypto::kMaxEcField] = {};   // (P-521's 66 bytes; a MODP exponent is at most 48)
   uint32_t private_bytes_ = 0;
-  uint8_t public_[256] = {};
+  uint8_t public_[512] = {};                     // (MODP-4096)
   uint32_t public_bytes_ = 0;
 };
 
