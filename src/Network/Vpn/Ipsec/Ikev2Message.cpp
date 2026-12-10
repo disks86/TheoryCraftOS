@@ -266,7 +266,9 @@ bool build_sa(ByteBuffer* body, uint8_t protocol, const ProposalList& proposals,
   uint32_t item_count = 0;
   for (uint32_t n = 0; n < proposals.count && n < ProposalList::kMax; ++n) {
     const AdditionalKeOffer& a = proposals.items[n].addke;
-    if (protocol != kProtocolIke || !a.any()) {
+    // (ESP without a key exchange, as the child SA of IKE_AUTH: its keys come from SK_d, which the additional key exchanges of the
+    // IKE SA already went into, so a proposal goes in without them as it goes in without its groups, RFC 9370 2.2.3)
+    if (!a.any() || (protocol != kProtocolIke && !with_groups)) {
       items[item_count++] = Item{n, false};
       continue;
     }
@@ -366,7 +368,7 @@ bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& 
         bad |= t.id > 1;
         break;
       default:
-        if (allow_addke && protocol == kProtocolIke && t.type >= ikev2_id::kTransformAddKe1 && t.type <= ikev2_id::kTransformAddKe7) {
+        if (allow_addke && t.type >= ikev2_id::kTransformAddKe1 && t.type <= ikev2_id::kTransformAddKe7) {
           const uint32_t x = t.type - ikev2_id::kTransformAddKe1;
           ++addke_n[x];
           s.addke[x] = t.id;
@@ -397,8 +399,11 @@ bool accept_chosen(const ProposalsIn& in, uint8_t protocol, const ProposalList& 
     if (protocol == kProtocolIke && !in_list(o.prfs, o.prf_count, s.prf)) continue;
     if (dh == 1 && !in_list(o.groups, o.group_count, s.group)) continue;
     if (protocol != kProtocolIke && (s.esn ? !o.esn_on : !(o.esn_off || !o.esn_on))) continue;
-    bool addke_fits = true;
-    for (uint32_t x = 0; x < kMaxAdditionalKe; ++x) {
+    // (ESP without a key exchange, the child SA of IKE_AUTH: the proposal went without its additional key exchanges, and none may
+    // come back)
+    const bool child_without_ke = protocol != kProtocolIke && dh == 0;
+    bool addke_fits = !child_without_ke || s.addke_types == 0;
+    for (uint32_t x = 0; x < kMaxAdditionalKe && !child_without_ke; ++x) {
       addke_fits &= o.addke.allows(x, s.addke[x]);
       addke_fits &= !((s.addke_types >> x) & 1) || o.addke.counts[x] != 0;   // (an answer for a type that was not offered)
     }
@@ -420,7 +425,7 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
       Suite s;
       bool have_encr = false, have_prf = false, have_integ = false, have_group = false, have_esn = false, offered_group = false, offered_esn = false;
       bool none_group = false;
-      uint8_t addke_types = 0, addke_none = 0;
+      uint8_t addke_types = 0;
       for (uint32_t i = 0; i < p.transform_count; ++i) {
         const ProposalIn::Transform& t = p.transforms[i];
         if (t.unknown_attribute) continue;
@@ -447,15 +452,36 @@ bool select_proposal(const ProposalsIn& in, uint8_t protocol, const ProposalList
           offered_esn = true;
           if (!have_esn && ((t.id == 1 && o.esn_on) || (t.id == 0 && (o.esn_off || !o.esn_on)))) s.esn = t.id == 1, have_esn = true;
         } else if (t.type >= ikev2_id::kTransformAddKe1 && t.type <= ikev2_id::kTransformAddKe7) {
-          const uint8_t bit = static_cast<uint8_t>(1u << (t.type - ikev2_id::kTransformAddKe1));
-          addke_types |= bit;
-          if (t.id == ikev2_id::kKeNone) addke_none |= bit;
+          addke_types = static_cast<uint8_t>(addke_types | (1u << (t.type - ikev2_id::kTransformAddKe1)));
         }
       }
-      // (No additional key exchanges here: only a proposal where each is optional, answered with NONE.)
-      if ((addke_types & ~addke_none) != 0 || !o.addke.all_optional()) continue;
-      s.addke_types = addke_types;
       if (!have_encr) continue;
+      // The additional key exchanges (RFC 9370 2.2.1, 2.2.4): for each type the peer offered, its first method that this proposal
+      // allows and that repeats neither the main group nor an earlier choice (NONE aside); a type it did not offer counts as NONE.
+      // Without a key exchange (group_needed false) only NONE can be taken.
+      bool addke_fits = true;
+      for (uint32_t x = 0; x < kMaxAdditionalKe && addke_fits; ++x) {
+        if (!((addke_types >> x) & 1)) {
+          addke_fits = o.addke.allows(x, ikev2_id::kKeNone);
+          continue;
+        }
+        bool picked = false;
+        for (uint32_t i = 0; i < p.transform_count && !picked; ++i) {
+          const ProposalIn::Transform& t = p.transforms[i];
+          if (t.unknown_attribute || t.type != ikev2_id::kTransformAddKe1 + x || !o.addke.allows(x, t.id)) continue;
+          if (t.id != ikev2_id::kKeNone) {
+            if (!group_needed || !have_group || !ke_method_known(t.id) || t.id == static_cast<uint16_t>(s.group)) continue;
+            bool repeated = false;
+            for (uint32_t y = 0; y < x; ++y) repeated |= s.addke[y] == t.id;
+            if (repeated) continue;
+          }
+          s.addke[x] = t.id;
+          picked = true;
+        }
+        addke_fits = picked;
+      }
+      if (!addke_fits) continue;
+      s.addke_types = addke_types;
       if (!is_aead(s.encryption) && !have_integ) continue;
       if (protocol == kProtocolIke && !have_prf) continue;
       if (group_needed && !have_group) continue;

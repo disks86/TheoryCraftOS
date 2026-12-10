@@ -2747,7 +2747,9 @@ static void test_ikev2_addke_parsers() {
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke1_mlkem999"), ProposalKind::Ike, &ike, &why));
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-ke0_mlkem768"), ProposalKind::Ike, &ike, &why));
   CHECK(!parse_proposals(StringView("aes128gcm16-ecp256-mlkem768"), ProposalKind::Ike, &ike, &why));   // (not as the main key exchange)
+  // ESP: additional key exchanges for rekeys with PFS (RFC 9370 2.2.4), which need a group.
   CHECK(!parse_proposals(StringView("aes128gcm16-ke1_mlkem768"), ProposalKind::Esp, &ike, &why));
+  CHECK(parse_proposals(StringView("aes128gcm16-ecp256-ke1_mlkem768"), ProposalKind::Esp, &ike, &why) && ike.items[0].addke.methods[0][0] == 36);
   CHECK(!parse_proposals(StringView("aes128-sha1-modp2048-ke1_mlkem768"), ProposalKind::Ike, &ike, &why, true));
 
   // build_sa: the ADDKE transforms in IKE_SA_INIT, the copy without them when all are optional, none of them in a rekey.
@@ -2796,7 +2798,8 @@ static void test_ikev2_addke_parsers() {
     CHECK(ikev2::parse_sa(view(body), &chosen) && !ikev2::accept_chosen(chosen, 1, two, true, &s, spi, &spi_bytes, true));   // (a method twice)
     CHECK(!ikev2::accept_chosen(chosen, 1, two, true, &s, spi, &spi_bytes));   // (none at all outside IKE_SA_INIT)
   }
-  // select_proposal (this end as a responder): an optional ADDKE is answered with NONE, a required one is skipped.
+  // select_proposal (this end as a responder): without ADDKE of its own an optional one is answered with NONE and a required one is
+  // skipped; with them the peer's first allowed method is taken, never one that repeats another choice, and only with a key exchange.
   {
     ProposalList ours;
     CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256"), ProposalKind::Ike, &ours, &why));
@@ -2814,6 +2817,34 @@ static void test_ikev2_addke_parsers() {
     CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768"), ProposalKind::Ike, &peer, &why));
     CHECK(ikev2::build_sa(&sa, 1, peer, view(Bytes(8, 1)), true, true));
     CHECK(ikev2::parse_sa(sa.view(), &pin) && !ikev2::select_proposal(pin, 1, ours, true, &s, &chosen));
+    ProposalList with;
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem1024-ke1_mlkem768-ke2_mlkem768-ke2_none"), ProposalKind::Ike, &with, &why));
+    CHECK(ikev2::select_proposal(pin, 1, with, true, &s, &chosen) && s.addke[0] == 36 && s.addke_types == 1 && s.addke[1] == 0);
+    CHECK(!ikev2::select_proposal(pin, 1, with, false, &s, &chosen));   // (no key exchange: NONE only)
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_mlkem1024-ke2_mlkem768-ke2_none"), ProposalKind::Ike, &peer, &why));
+    CHECK(ikev2::build_sa(&sa, 1, peer, view(Bytes(8, 1)), true, true));
+    CHECK(ikev2::parse_sa(sa.view(), &pin) && ikev2::select_proposal(pin, 1, with, true, &s, &chosen));
+    CHECK(s.addke[0] == 36 && s.addke[1] == 0 && s.addke_types == 3);   // (ML-KEM-768 is taken by ADDKE1: then NONE)
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke2_mlkem768"), ProposalKind::Ike, &peer, &why));
+    CHECK(ikev2::build_sa(&sa, 1, peer, view(Bytes(8, 1)), true, true));
+    CHECK(ikev2::parse_sa(sa.view(), &pin) && !ikev2::select_proposal(pin, 1, with, true, &s, &chosen));   // (only a repeat is left)
+    // ESP: the ADDKEs of a rekey with PFS; in IKE_AUTH (no groups) a proposal goes without them, and an answer may not carry them.
+    ProposalList esp;
+    CHECK(parse_proposals(StringView("aes256gcm16-ecp256-ke1_mlkem768"), ProposalKind::Esp, &esp, &why));
+    CHECK(ikev2::build_sa(&sa, 3, esp, view(Bytes(4, 1)), true, true) && ikev2::parse_sa(sa.view(), &pin) && pin.count == 1 &&
+          count_type(pin.items[0], 6) == 1);
+    CHECK(ikev2::select_proposal(pin, 3, esp, true, &s, &chosen) && s.addke[0] == 36);
+    CHECK(ikev2::build_sa(&sa, 3, esp, view(Bytes(4, 1)), false) && ikev2::parse_sa(sa.view(), &pin) && pin.count == 1 &&
+          count_type(pin.items[0], 6) == 0 && count_type(pin.items[0], 4) == 0);
+    uint8_t spi[8], spi_bytes = 0;
+    const Bytes plain = Ikev2Server::make_sa_chosen(1, 3, Bytes(4, 7), 20, 256, 0, 0, 0, true, {});
+    const Bytes with_addke = Ikev2Server::make_sa_chosen(1, 3, Bytes(4, 7), 20, 256, 0, 0, 0, true, {{6, 36}});
+    const Bytes rekey = Ikev2Server::make_sa_chosen(1, 3, Bytes(4, 7), 20, 256, 0, 0, 19, true, {{6, 36}});
+    const Bytes rekey_none = Ikev2Server::make_sa_chosen(1, 3, Bytes(4, 7), 20, 256, 0, 0, 19, true, {});
+    CHECK(ikev2::parse_sa(view(plain), &pin) && ikev2::accept_chosen(pin, 3, esp, false, &s, spi, &spi_bytes, false) && !s.has_addke());
+    CHECK(ikev2::parse_sa(view(with_addke), &pin) && !ikev2::accept_chosen(pin, 3, esp, false, &s, spi, &spi_bytes, true));
+    CHECK(ikev2::parse_sa(view(rekey), &pin) && ikev2::accept_chosen(pin, 3, esp, true, &s, spi, &spi_bytes, true) && s.addke[0] == 36);
+    CHECK(ikev2::parse_sa(view(rekey_none), &pin) && !ikev2::accept_chosen(pin, 3, esp, true, &s, spi, &spi_bytes, true));   // (required)
   }
 
   // IntAuth's octets (RFC 9242 3.3.2) against a computation from the RFC's text: the header and the Encrypted payload's header with
@@ -2875,7 +2906,13 @@ static void test_ikev2_addke_parsers() {
     if (ikev2::parse_sa(view(b), &pin)) {
       Suite x;
       const ikev2::ProposalIn* chosen = nullptr;
-      if (ikev2::select_proposal(pin, 1, ike, true, &x, &chosen)) CHECK(!x.has_addke());
+      if (ikev2::select_proposal(pin, 1, ike, true, &x, &chosen)) {
+        for (uint32_t t = 0; t < kMaxAdditionalKe; ++t) {
+          CHECK(ike.items[0].addke.allows(t, x.addke[t]));
+          for (uint32_t u = t + 1; u < kMaxAdditionalKe; ++u) CHECK(x.addke[t] == 0 || x.addke[t] != x.addke[u]);
+          CHECK(x.addke[t] != static_cast<uint16_t>(x.group));
+        }
+      }
       uint8_t spi[8], spi_bytes = 0;
       if (ikev2::accept_chosen(pin, 1, ike, true, &x, spi, &spi_bytes, true))
         for (uint32_t t = 0; t < kMaxAdditionalKe; ++t) CHECK(ike.items[0].addke.allows(t, x.addke[t]));
@@ -3035,17 +3072,217 @@ static void test_ikev2_addke_tampered() {
   }
 }
 
-// An IKE SA made with additional key exchanges is replaced by reauthentication (a new IKE_SA_INIT with its IKE_INTERMEDIATE exchanges),
-// not by a CREATE_CHILD_SA rekey that would leave them out.
+// An IKE SA made with additional key exchanges is rekeyed with them again (RFC 9370 2.2.4): CREATE_CHILD_SA with ECP-256, then one
+// IKE_FOLLOWUP_KE for ML-KEM-768 and one for ML-KEM-1024 (fragmented both ways); the new SA's keys come from all three (the server
+// decrypts the client's later messages, its delete at the end among them, with its own derivation).
 static void test_ikev2_addke_rekey() {
-  V2 v(addke_server({36}));
+  V2 v(addke_server({36, 37}));
+  v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke2_mlkem1024");
+  v.set(ipsec::keys::kIkeRekeyTime, "5");
+  v.set(ipsec::keys::kFragmentSize, "1280");
+  CHECK_UP(v);
+  CHECK(v.server->sa_inits == 1 && v.server->intermediates == 2);
+  v.bed->run_until([&] { return v.server->ike_rekeys >= 2; }, 30000);
+  CHECK(v.server->ike_rekeys >= 2 && v.server->sa_inits == 1 && v.server->followups >= 4 && v.server->state_not_found_sent == 0);
+  CHECK(v.server->rekey_addke == std::vector<uint16_t>({36, 37}) && v.tunnel->state() == TunnelState::Up);
+  CHECK(v.logged("additional key exchange 2 (ML-KEM-1024) of the IKE rekey done") && v.logged("ECP-256 + ML-KEM-768 + ML-KEM-1024)"));
+  CHECK(!v.logged("reauthentication"));
+  CHECK(v.bed->echo(20000));
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed && v.server->ike_deleted);
+}
+
+// ESP with ML-KEM-768 after ECP-256 (PFS): the CHILD SA of IKE_AUTH goes without either; each rekey runs one IKE_FOLLOWUP_KE, and
+// KEYMAT = prf+(SK_d, SK(0) | Ni | Nr | SK(1)) on both ends (traffic flows over the new SA).
+static void test_ikev2_addke_child_rekey() {
+  Ikev2ServerConfig cfg = addke_server({});
+  cfg.esp_addke = {36};
+  V2 v(cfg);
+  v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768");
+  v.set(ipsec::keys::kEspRekeyTime, "4");
+  CHECK_UP(v);
+  CHECK(v.server->intermediates == 0 && v.bed->echo(20000));
+  v.bed->run_until([&] { return v.server->child_rekeys >= 2; }, 30000);
+  CHECK(v.server->child_rekeys >= 2 && v.server->followups >= 2 && v.server->rekey_addke == std::vector<uint16_t>({36}));
+  CHECK(v.logged("ESP SA rekeyed") && v.logged("PFS ECP-256 + ML-KEM-768") && v.tunnel->state() == TunnelState::Up);
+  CHECK(v.bed->echo(20000));
+  CHECK(v.bed->udp_round_trip(1300));
+}
+
+// The server rekeys from its end: the ESP SA with PFS and ML-KEM-512 (this end answers its IKE_FOLLOWUP_KE with the ciphertext), then
+// the IKE SA with ML-KEM-768 (the test server does not fragment its requests); the new IKE SA (the server its initiator) carries the next ESP rekey and the delete at the end.
+static void test_ikev2_addke_server_rekeys() {
+  Ikev2ServerConfig cfg = addke_server({36});
+  cfg.esp_addke = {35};
+  cfg.server_rekey_group = 19;
+  V2 v(cfg);
   v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+  v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem512");
+  CHECK_UP(v);
+  v.server->start_child_rekey();
+  v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 10000);
+  CHECK(v.server->child_rekeys == 1 && v.server->followups_answered == 1 && v.server->client_rekey_addke == std::vector<uint16_t>({35}));
+  CHECK(v.logged("the server rekeyed the ESP SA") && v.logged(" + ML-KEM-512") && v.bed->echo(20000));
+  v.server->start_ike_rekey();
+  v.bed->run_until([&] { return v.server->server_ike_rekeys >= 1; }, 10000);
+  CHECK(v.server->server_ike_rekeys == 1 && v.server->followups_answered == 2 && v.server->client_rekey_addke == std::vector<uint16_t>({36}));
+  CHECK(v.logged("the server rekeyed the IKE SA (") && v.logged("ECP-256 + ML-KEM-768)"));
+  v.server->start_child_rekey();
+  v.bed->run_until([&] { return v.server->child_rekeys >= 2; }, 10000);
+  CHECK(v.server->child_rekeys == 2 && v.server->followups_answered == 3 && v.server->followup_refusals == 0 && v.bed->echo(20000));
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed && v.server->ike_deleted);
+}
+
+// NONE chosen in a rekey: the IKE SA was made with ML-KEM-768, which this end offered as optional; the server's rekey answer takes NONE,
+// so the new SA comes from the CREATE_CHILD_SA alone, with no IKE_FOLLOWUP_KE.
+static void test_ikev2_addke_rekey_none() {
+  V2 v(addke_server({36}));
+  v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768-ke1_none");
   v.set(ipsec::keys::kIkeRekeyTime, "5");
   CHECK_UP(v);
-  CHECK(v.server->sa_inits == 1);
-  v.bed->run_until([&] { return v.server->sa_inits >= 2 && v.tunnel->state() == TunnelState::Up && v.server->up; }, 30000);
-  CHECK(v.server->sa_inits >= 2 && v.server->ike_rekeys == 0 && v.server->intermediates == 2 && v.tunnel->state() == TunnelState::Up);
+  CHECK(v.server->intermediates == 1);
+  v.server->config().addke = {0};
+  v.bed->run_until([&] { return v.server->ike_rekeys >= 1 && v.logged("IKE SA rekeyed ("); }, 15000);
+  CHECK(v.server->ike_rekeys >= 1 && v.server->followups == 0 && v.server->rekey_addke.empty() && v.tunnel->state() == TunnelState::Up);
+  CHECK(v.logged("IKE SA rekeyed (") && !v.logged("of the IKE rekey done"));
   CHECK(v.bed->echo(20000));
+  v.tunnel->stop();
+  v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+  CHECK(v.tunnel->state() == TunnelState::Closed && v.server->ike_deleted);
+}
+
+// STATE_NOT_FOUND (RFC 9370 2.2.4). As the initiator: the series is dropped and the rekey made again with a new CREATE_CHILD_SA; three
+// in a row delete the IKE SA. As the responder: an unknown link, or a series that waited past its time, is answered with it.
+static void test_ikev2_addke_state_not_found() {
+  {
+    V2 v(addke_server({36}));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    v.set(ipsec::keys::kIkeRekeyTime, "5");
+    CHECK_UP(v);
+    v.server->config().followup_lose_state = 1;
+    v.bed->run_until([&] { return v.server->ike_rekeys >= 1; }, 20000);
+    CHECK(v.server->ike_rekeys >= 1 && v.server->state_not_found_sent == 1 && v.tunnel->state() == TunnelState::Up);
+    CHECK(v.logged("failed (the server answered STATE_NOT_FOUND); trying again"));
+    CHECK(v.bed->echo(20000));
+  }
+  {
+    V2 v(addke_server({36}));
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-ke1_mlkem768");
+    v.set(ipsec::keys::kIkeRekeyTime, "5");
+    CHECK_UP(v);
+    v.server->config().followup_lose_state = 3;
+    v.bed->run_until([&] { return tunnel_finished(v.tunnel->state()); }, 30000);
+    CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Protocol && v.server->state_not_found_sent == 3);
+    CHECK(v.logged("giving up") && v.server->ike_deleted && v.server->ike_rekeys == 0);
+  }
+  {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.esp_addke = {36};
+    cfg.server_rekey_group = 19;
+    cfg.server_bad_link = true;
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768");
+    CHECK_UP(v);
+    v.server->start_child_rekey();
+    v.bed->run_until([&] { return v.server->followup_refusals >= 1; }, 10000);
+    CHECK(v.server->followup_refusals == 1 && v.server->last_followup_error == 47 && v.server->child_rekeys == 0);
+    CHECK(v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+    // (then a series that is held past 20 seconds: dropped by the client, which answers the late exchange the same way)
+    v.server->config().server_bad_link = false;
+    v.server->config().server_followup_hold = true;
+    v.server->start_child_rekey();
+    v.bed->run_until([] { return false; }, 25000);
+    v.server->release_followup();
+    v.bed->run_until([&] { return v.server->followup_refusals >= 2; }, 10000);
+    CHECK(v.server->followup_refusals == 2 && v.server->last_followup_error == 47 && v.server->child_rekeys == 0);
+    v.server->config().server_followup_hold = false;
+    v.server->start_child_rekey();
+    v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 10000);
+    CHECK(v.server->child_rekeys == 1 && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+  }
+}
+
+// A tampered KE in IKE_FOLLOWUP_KE: one of the wrong length or of another method from the server ends the series (the rekey is made
+// again and works); an ML-KEM encapsulation key that fails FIPS 203 7.2 in the server's own is answered with INVALID_SYNTAX.
+static void test_ikev2_addke_followup_tampered() {
+  for (int tamper : {1, 2}) {
+    Ikev2ServerConfig cfg = addke_server({});
+    cfg.esp_addke = {36};
+    V2 v(cfg);
+    v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768");
+    v.set(ipsec::keys::kEspRekeyTime, "4");
+    CHECK_UP(v);
+    v.server->config().tamper_followup = tamper;
+    v.bed->run_until([&] { return v.server->child_rekeys >= 1; }, 20000);
+    CHECK(v.server->child_rekeys >= 1 && v.server->followups >= 2 && v.tunnel->state() == TunnelState::Up);
+    CHECK(v.logged("failed (the server's key exchange is malformed); trying again") && v.bed->echo(20000));
+  }
+  Ikev2ServerConfig cfg = addke_server({});
+  cfg.esp_addke = {36};
+  cfg.server_rekey_group = 19;
+  cfg.server_bad_ke = true;
+  V2 v(cfg);
+  v.set(ipsec::keys::kEsp, "aes256gcm16-ecp256-ke1_mlkem768");
+  CHECK_UP(v);
+  v.server->start_child_rekey();
+  v.bed->run_until([&] { return v.server->followup_refusals >= 1; }, 10000);
+  CHECK(v.server->followup_refusals == 1 && v.server->last_followup_error == 7 && v.server->child_rekeys == 0);
+  CHECK(v.logged("additional key exchange 1 (ML-KEM-768) is invalid") && v.tunnel->state() == TunnelState::Up && v.bed->echo(20000));
+}
+
+// KeyExchange as the responder (ML-KEM encapsulation, a group's answer) against the initiator's side, and its checks under truncation
+// and bit flips of the encapsulation key.
+static void test_ikev2_addke_responder_parsers() {
+  TestRandom r(9);
+  for (uint16_t method : {uint16_t(35), uint16_t(36), uint16_t(37)}) {
+    KeyExchange i, rsp;
+    Bytes ss_i(KeyExchange::kMaxSharedBytes), ss_r(KeyExchange::kMaxSharedBytes);
+    CHECK(i.generate(method, r) && rsp.respond(method, r, i.public_value(), ByteView(ss_r.data(), ss_r.size())));
+    CHECK(rsp.public_value().size() == i.peer_bytes() && rsp.peer_bytes() == i.public_value().size() && rsp.shared_bytes() == 32);
+    CHECK(i.complete(rsp.public_value(), ByteView(ss_i.data(), ss_i.size())) && same(ConstByteView(ss_i.data(), 32), Bytes(ss_r.begin(), ss_r.begin() + 32)));
+    CHECK(!rsp.complete(i.public_value(), ByteView(ss_i.data(), ss_i.size())));   // (the responder has nothing to complete)
+    const Bytes ek = bytes(i.public_value());
+    Bytes bad = ek;
+    bad[0] = bad[1] = 0xFF;   // (a coefficient of 0xFFF: FIPS 203 7.2 refuses it)
+    CHECK(!rsp.respond(method, r, view(bad), ByteView(ss_r.data(), ss_r.size())) && rsp.public_value().empty() && rsp.method() == 0);
+    CHECK(!rsp.respond(method, r, ConstByteView(ek.data(), ek.size() - 1), ByteView(ss_r.data(), ss_r.size())));
+    CHECK(!rsp.respond(method, r, view(ek), ByteView(ss_r.data(), 31)));
+    if (method == 36)
+      mutate(ek, [&](const Bytes& b) {
+        KeyExchange k;
+        Bytes out(KeyExchange::kMaxSharedBytes);
+        if (k.respond(method, r, view(b), ByteView(out.data(), out.size()))) CHECK(b.size() == ek.size() && k.public_value().size() == 1088);
+      });
+  }
+  KeyExchange i, rsp;
+  Bytes ss_i(64), ss_r(64);
+  CHECK(i.generate(19, r) && rsp.respond(19, r, i.public_value(), ByteView(ss_r.data(), ss_r.size())));
+  CHECK(i.complete(rsp.public_value(), ByteView(ss_i.data(), ss_i.size())) && same(ConstByteView(ss_i.data(), 32), Bytes(ss_r.begin(), ss_r.begin() + 32)));
+  CHECK(!rsp.respond(19, r, ConstByteView(i.public_value().data(), 10), ByteView(ss_r.data(), ss_r.size())));
+  CHECK(!rsp.respond(38, r, i.public_value(), ByteView(ss_r.data(), ss_r.size())));
+  // An ESP SA payload with additional key exchanges through both choosers, truncated and with bits flipped.
+  ProposalList esp;
+  const char* why = nullptr;
+  CHECK(parse_proposals(StringView("aes256gcm16-ecp256-ke1_mlkem768-ke1_none-ke2_mlkem1024"), ProposalKind::Esp, &esp, &why));
+  TestAllocator alloc;
+  ByteBuffer sa(alloc);
+  CHECK(ikev2::build_sa(&sa, 3, esp, view(Bytes(4, 3)), true, true));
+  mutate(bytes(sa.view()), [&](const Bytes& b) {
+    ikev2::ProposalsIn pin;
+    if (!ikev2::parse_sa(view(b), &pin)) return;
+    Suite x;
+    const ikev2::ProposalIn* chosen = nullptr;
+    if (ikev2::select_proposal(pin, 3, esp, true, &x, &chosen))
+      for (uint32_t t = 0; t < kMaxAdditionalKe; ++t) CHECK(esp.items[0].addke.allows(t, x.addke[t]));
+    if (ikev2::select_proposal(pin, 3, esp, false, &x, &chosen)) CHECK(!x.has_addke());
+    uint8_t spi[8], spi_bytes = 0;
+    if (ikev2::accept_chosen(pin, 3, esp, true, &x, spi, &spi_bytes, true))
+      for (uint32_t t = 0; t < kMaxAdditionalKe; ++t) CHECK(esp.items[0].addke.allows(t, x.addke[t]));
+    if (ikev2::accept_chosen(pin, 3, esp, false, &x, spi, &spi_bytes, true)) CHECK(!x.has_addke());
+  });
 }
 
 int main(int argc, char** argv) {
@@ -3104,6 +3341,12 @@ int main(int argc, char** argv) {
       {"test_ikev2_addke_no_intermediate", test_ikev2_addke_no_intermediate},
       {"test_ikev2_addke_tampered", test_ikev2_addke_tampered},
       {"test_ikev2_addke_rekey", test_ikev2_addke_rekey},
+      {"test_ikev2_addke_child_rekey", test_ikev2_addke_child_rekey},
+      {"test_ikev2_addke_server_rekeys", test_ikev2_addke_server_rekeys},
+      {"test_ikev2_addke_rekey_none", test_ikev2_addke_rekey_none},
+      {"test_ikev2_addke_state_not_found", test_ikev2_addke_state_not_found},
+      {"test_ikev2_addke_followup_tampered", test_ikev2_addke_followup_tampered},
+      {"test_ikev2_addke_responder_parsers", test_ikev2_addke_responder_parsers},
       {"test_l2tp_psk", test_l2tp_psk},
       {"test_l2tp_cert_natt", test_l2tp_cert_natt},
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},
