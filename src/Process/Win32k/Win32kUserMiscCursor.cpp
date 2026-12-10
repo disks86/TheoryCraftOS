@@ -20,9 +20,17 @@
 // Cursors and icons (one kind of object, HCURSOR == HICON), the cursor of the screen (position, clip rectangle, show counter) and the system cursors. The images are GDI bitmaps
 // the icon owns (SetCursorIconData takes them over); GetIconInfo hands out copies. Drawing an icon (DrawIconEx) needs a way to blit to a device context that the gdi:: contract
 // does not have, and is not part of this module.
+namespace process::win32k::user {
+uint64_t thread_of(Call& call);      // (Win32kUserInternal.hpp)
+}
+
 namespace process::win32k::user_misc {
 
 namespace {
+
+// The calling thread as the window manager names it: a window's thread is this one, and the pointer's cursor is looked up by the thread of the window under it
+// (thread_cursor), so SetCursor has to file it under the same number. (The two differ only in a host test that plays several threads from one.)
+uint64_t caller(Call& c) { return user::thread_of(c); }
 
 constexpr uint32_t kMaxFrames = 1024, kMaxSteps = 4096, kMaxNameChars = 512, kDefaultCursorSize = 32;
 constexpr uint32_t kLrShared = 0x8000;
@@ -203,7 +211,7 @@ uint64_t svc_destroy_cursor(Call& c) {
   if (icon->system) [[unlikely]] return c.fail(kErrorAccessDenied);      // a system cursor is never destroyed
   if ((icon->flags & kLrShared) && c.arg32(1) == 0) return 1;      // a shared resource stays (only a forced destroy removes it)
   const uint32_t handle = c.arg32(0);
-  if (ThreadRecord* t = find_thread_record(c.tid())) if (t->cursor == handle) t->cursor = 0;
+  if (ThreadRecord* t = find_thread_record(caller(c))) if (t->cursor == handle) t->cursor = 0;
   s->icons.destroy(handle);
   return 1;
 }
@@ -271,7 +279,7 @@ uint64_t svc_set_cursor(Call& c) {
   if (!s) return 0;
   const uint64_t handle = c.arg(0);
   if (handle != 0 && !find_icon(*s, handle)) [[unlikely]] return c.fail(kErrorInvalidCursorHandle);
-  ThreadRecord* t = thread_record(c.tid(), c.pid());
+  ThreadRecord* t = thread_record(caller(c), c.pid());
   if (!t) return 0;
   const uint32_t previous = t->cursor;
   t->cursor = uint32_t(handle);
@@ -280,7 +288,7 @@ uint64_t svc_set_cursor(Call& c) {
 }
 
 uint64_t svc_get_cursor(Call& c) {
-  ThreadRecord* t = find_thread_record(c.tid());
+  ThreadRecord* t = find_thread_record(caller(c));
   return t ? t->cursor : 0;
 }
 
@@ -325,7 +333,7 @@ uint64_t svc_get_cursor_info(Call& c) {
     if (!c.read_u32(c.arg(0), &size)) [[unlikely]] return c.fail(kErrorNoAccess);
     if (size != 24) [[unlikely]] return c.fail(kErrorInvalidParameter);
     flags = s->show_count >= 0 ? 1 : 0;
-    ThreadRecord* t = find_thread_record(c.tid());
+    ThreadRecord* t = find_thread_record(caller(c));
     cursor = t ? t->cursor : 0;
   }
   int32_t x = 0, y = 0;

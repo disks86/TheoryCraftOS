@@ -21,6 +21,7 @@
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
 #include "Network/Vpn/GlobalProtect/GlobalProtect.hpp"
 #include "Network/Vpn/L2tp/L2tp.hpp"
+#include "Network/Vpn/Fortinet/Fortinet.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Network/Vpn/Ppp/PppSettings.hpp"
 #include "Network/Vpn/WireGuard/WireGuard.hpp"
@@ -36,11 +37,11 @@ namespace secrets = network::vpn::secrets;
 constexpr uint16_t bit(VpnProtocol protocol) { return vpn_protocol_bit(protocol); }
 constexpr uint16_t kWireGuard = bit(VpnProtocol::WireGuard), kOpenVpn = bit(VpnProtocol::OpenVpn), kIkev2 = bit(VpnProtocol::Ikev2),
                   kL2tp = bit(VpnProtocol::L2tpIpsec), kSstp = bit(VpnProtocol::Sstp), kPptp = bit(VpnProtocol::Pptp), kOpenConnect = bit(VpnProtocol::OpenConnect),
-                   kGlobalProtect = bit(VpnProtocol::GlobalProtect);
+                   kFortinet = bit(VpnProtocol::Fortinet), kGlobalProtect = bit(VpnProtocol::GlobalProtect);
 // Who signs in with a user name and a password; who checks the server's certificate; who can show one of this computer's own.
-constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kGlobalProtect;
+constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kFortinet | kGlobalProtect;
 constexpr uint16_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect | kGlobalProtect;
-constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kOpenConnect | kGlobalProtect;
+constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kOpenConnect | kFortinet | kGlobalProtect;
 
 constexpr VpnField kGeneral[] = {
     {"$name", "Connection name:", VpnFieldKind::Text, kAllVpnProtocols, "", "", network::vpn::VpnProfile::kMaxNameBytes},
@@ -55,7 +56,7 @@ constexpr VpnField kSignIn[] = {
     {keys::kUser, "User name:", VpnFieldKind::Text, kPasswords},
     {secrets::kPassword, "Password:", VpnFieldKind::Secret, kPasswords, "", "", 1024},
     {secrets::kPresharedKey, "Pre-shared key:", VpnFieldKind::Secret, kIkev2 | kL2tp, "", "", 1024},
-    {keys::kCaCertificate, "Server's certificate authority:", VpnFieldKind::Pem, kServerCertificates, "", "", 64 * 1024},
+    {keys::kCaCertificate, "Server's certificate authority:", VpnFieldKind::Pem, kServerCertificates | kFortinet, "", "", 64 * 1024},
     {keys::kRemoteId, "Server's name in its certificate:", VpnFieldKind::Text, kServerCertificates},
     {keys::kClientCertificate, "Your certificate:", VpnFieldKind::Pem, kClientCertificates, "", "", 64 * 1024},
     {secrets::kPrivateKey, "Your certificate's key:", VpnFieldKind::SecretFile, kClientCertificates},
@@ -99,6 +100,16 @@ constexpr VpnField kOpenConnectFields[] = {
     {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
 };
 
+namespace ft = network::vpn::fortinet_keys;
+constexpr VpnField kFortinetFields[] = {
+    {ft::kAuth, "Sign in with:", VpnFieldKind::Choice, kFortinet, "password", "password=User name and password|certificate=Your certificate alone|saml=Single sign-on in a web browser"},
+    {ft::kRealm, "Realm:", VpnFieldKind::Text, kFortinet, "", "", 128},
+    {ft::kDtls, "Use DTLS over UDP when the server offers it", VpnFieldKind::Check, kFortinet, "1"},
+    {network::vpn::ppp::keys::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kFortinet, "1"},
+    {ft::kUserAgent, "Client name the server sees:", VpnFieldKind::Text, kFortinet, "", "", 128},
+    {ft::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kFortinet, "", "", 4 * 1024},
+};
+
 namespace gp = network::vpn::globalprotect_keys;
 constexpr VpnField kGlobalProtectFields[] = {
     {gp::kConnectTo, "The server is:", VpnFieldKind::Choice, kGlobalProtect, "", "=Found out when connecting|portal=A portal (it lists the gateways)|gateway=A gateway"},
@@ -121,6 +132,7 @@ constexpr VpnField kPppFields[] = {
     {pk::kMppeBits, "MPPE key lengths (40, 56, 128):", VpnFieldKind::Text, kSstp | kL2tp, "", "", 16},
     {pk::kIpv6, "Use IPv6 over the connection", VpnFieldKind::Check, kPpp, "1"},
     {pk::kHeaderCompression, "Compress PPP headers", VpnFieldKind::Check, kPpp, "1"},
+    {pk::kMppc, "Compress traffic (MPPC, with MPPE)", VpnFieldKind::Check, kPpp, "0"},
     {pk::kMru, "Largest packet received (MRU):", VpnFieldKind::Number, kPpp, "1500", "", 4},
     {pk::kEchoInterval, "Check the link every (seconds, 0 for never):", VpnFieldKind::Number, kPpp, "30", "", 4},
     {pk::kEchoFailure, "Unanswered checks before it is down:", VpnFieldKind::Number, kPpp, "4", "", 3},
@@ -174,6 +186,7 @@ static_assert(sizeof(kOpenVpnFields) / sizeof(kOpenVpnFields[0]) <= VpnFieldPage
 #define TCOS_FITS(table) static_assert(sizeof(table) / sizeof(table[0]) <= VpnFieldPage::kMaxRows, #table " has more rows than a page holds")
 TCOS_FITS(kWireGuardFields);
 TCOS_FITS(kOpenConnectFields);
+TCOS_FITS(kFortinetFields);
 TCOS_FITS(kGlobalProtectFields);
 TCOS_FITS(kPppFields);
 TCOS_FITS(kIkev2Fields);
@@ -189,6 +202,7 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
   switch (protocol) {
     case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
     case VpnProtocol::OpenConnect: return {kOpenConnectFields, sizeof(kOpenConnectFields) / sizeof(kOpenConnectFields[0])};
+    case VpnProtocol::Fortinet: return {kFortinetFields, sizeof(kFortinetFields) / sizeof(kFortinetFields[0])};
     case VpnProtocol::GlobalProtect: return {kGlobalProtectFields, sizeof(kGlobalProtectFields) / sizeof(kGlobalProtectFields[0])};
     case VpnProtocol::Pptp:
     case VpnProtocol::Sstp:

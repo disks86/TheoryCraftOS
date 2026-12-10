@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Ecc.hpp"
 #include "Crypto/Random.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
@@ -32,13 +33,19 @@ namespace network::vpn::ipsec {
 
 // ---- algorithms
 
-enum class Encryption : uint8_t { None, AesCbc, AesGcm16, ChaCha20Poly1305, TripleDesCbc };
+// AES-GCM with a 16, 12 or 8-byte ICV (RFC 4106 for ESP, RFC 5282 for IKEv2's SK payload).
+enum class Encryption : uint8_t { None, AesCbc, AesGcm16, ChaCha20Poly1305, TripleDesCbc, AesGcm8, AesGcm12 };
 enum class Prf : uint8_t { None, HmacSha1, HmacSha256, HmacSha384, HmacSha512 };
 enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256 };
 // The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares).
-enum class DhGroup : uint16_t { None = 0, Modp1024 = 2, Modp2048 = 14, Ecp256 = 19, Ecp384 = 20, Curve25519 = 31 };
+enum class DhGroup : uint16_t {
+  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31
+};
 
 bool is_aead(Encryption e);
+bool is_aes_gcm(Encryption e);
+// The bytes of an AEAD's tag (16, 12 or 8; 0 for a CBC cipher).
+uint32_t aead_icv_bytes(Encryption e);
 // Bytes of key a cipher takes (`key_bits` for AES; 32 for ChaCha20, 24 for 3DES) plus the salt an AEAD takes from the key material (4).
 uint32_t encryption_key_bytes(Encryption e, uint16_t key_bits);
 uint32_t integrity_key_bytes(Integrity i);
@@ -48,6 +55,8 @@ uint32_t prf_bytes(Prf p);
 // The bytes of a group's public value (the KE payload's data) and of its shared secret.
 uint32_t dh_public_bytes(DhGroup g);
 uint32_t dh_shared_bytes(DhGroup g);
+// The largest of them (MODP-4096: 512 bytes of each), for buffers that must hold any group's value.
+constexpr uint32_t kMaxDhPublicBytes = 512, kMaxDhSharedBytes = 512;
 bool dh_group_known(DhGroup g);
 
 // Names for the log ("AES-256-GCM", "HMAC-SHA256-128", "PRF-HMAC-SHA384", "ECP-256").
@@ -59,7 +68,7 @@ const char* dh_name(DhGroup g);
 // ---- IKEv2 transform IDs (RFC 7296 3.3.2, IANA "IKEv2 Parameters")
 namespace ikev2_id {
 constexpr uint8_t kTransformEncr = 1, kTransformPrf = 2, kTransformInteg = 3, kTransformDh = 4, kTransformEsn = 5;
-constexpr uint16_t kEncr3Des = 3, kEncrAesCbc = 12, kEncrAesGcm16 = 20, kEncrChaCha20Poly1305 = 28;
+constexpr uint16_t kEncr3Des = 3, kEncrAesCbc = 12, kEncrAesGcm8 = 18, kEncrAesGcm12 = 19, kEncrAesGcm16 = 20, kEncrChaCha20Poly1305 = 28;
 constexpr uint16_t kPrfHmacSha1 = 2, kPrfHmacSha256 = 5, kPrfHmacSha384 = 6, kPrfHmacSha512 = 7;
 constexpr uint16_t kIntegSha1_96 = 2, kIntegSha256_128 = 12, kIntegSha384_192 = 13, kIntegSha512_256 = 14;
 constexpr uint16_t kAttributeKeyLength = 14;
@@ -110,14 +119,15 @@ struct Suite {
 
 enum class ProposalKind : uint8_t { Ike, Esp };
 // Parses a strongSwan-style list: proposals separated by ',' (or spaces), each a '-'-separated list of algorithm names:
-//   ciphers   aes128 aes192 aes256 (CBC), aes128gcm16 aes256gcm16 (also "aes128gcm", "aes256gcm"), chacha20poly1305, 3des
+//   ciphers   aes128 aes192 aes256 (CBC), aes128gcm16 aes256gcm16 (also "aes128gcm", "aes256gcm"), aes128gcm12 aes256gcm8 and the
+//             other sizes (a 12 or 8-byte ICV), chacha20poly1305, 3des
 //   integrity sha1 (HMAC-SHA1-96), sha256 (HMAC-SHA2-256-128), sha384, sha512
 //   prf       prfsha1 prfsha256 prfsha384 prfsha512 (IKE; absent: the PRF that goes with the integrity algorithm, or SHA-256..512 for AEAD)
-//   groups    modp1024 modp2048 ecp256 ecp384 curve25519 (also "x25519")
+//   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
 //   esn       esn noesn (ESP)
 // A trailing '!' (strongSwan's "strict") is accepted and ignored. False (with *why) for an unknown name or a proposal that lacks a
-// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group.
-bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why);
+// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. modp3072 and modp4096 only with `ikev1` (L2TP/IPsec).
+bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why, bool ikev1 = false);
 // The proposals used when the profile names none (see IpsecSettings.hpp for the lists).
 void default_ike_proposals(ProposalList* out);
 void default_esp_proposals(ProposalList* out);
@@ -155,9 +165,9 @@ class DhKey {
 
  private:
   DhGroup group_ = DhGroup::None;
-  uint8_t private_[64] = {};
+  uint8_t private_[crypto::kMaxEcField] = {};   // (P-521's 66 bytes; a MODP exponent is at most 48)
   uint32_t private_bytes_ = 0;
-  uint8_t public_[256] = {};
+  uint8_t public_[512] = {};                     // (MODP-4096)
   uint32_t public_bytes_ = 0;
 };
 
@@ -176,12 +186,14 @@ class Cipher {
   uint32_t iv_bytes() const;
   // What the plaintext must be padded to (CBC: the block; AEAD: 1).
   uint32_t block_bytes() const;
-  uint32_t icv_bytes() const { return aead() ? 16 : 0; }
+  // The AEAD tag's bytes (16, 12 or 8; 0 for CBC).
+  uint32_t icv_bytes() const { return aead_icv_bytes(encryption_); }
   // CBC over whole blocks, in place.
   void cbc(const uint8_t* iv, ByteView data, bool decrypt) const;
-  // AEAD: seals `data` in place and writes the 16-byte tag; open() checks the tag (constant time) before it decrypts.
-  void seal(const uint8_t iv[8], ConstByteView aad, ByteView data, uint8_t tag[16]) const;
-  [[nodiscard]] bool open(const uint8_t iv[8], ConstByteView aad, ByteView data, const uint8_t tag[16]) const;
+  // AEAD: seals `data` in place and writes the tag, `tag` being icv_bytes() long (a shorter GCM tag is the first bytes of the full one,
+  // RFC 4106 6); open() checks the tag (constant time) before it decrypts. A tag of another size: seal() writes nothing, open() is false.
+  void seal(const uint8_t iv[8], ConstByteView aad, ByteView data, ByteView tag) const;
+  [[nodiscard]] bool open(const uint8_t iv[8], ConstByteView aad, ByteView data, ConstByteView tag) const;
   void wipe();
 
  private:

@@ -34,16 +34,17 @@ namespace network::vpn {
 //   Sstp         - Microsoft SSTP: PPP over HTTPS (TCP 443).
 //   Pptp         - PPTP (RFC 2637): PPP over GRE, MS-CHAPv2 and MPPE. Broken cryptography: offered for old servers only, and says so.
 //   OpenConnect  - Cisco AnyConnect / ocserv: CSTP over HTTPS, with DTLS for the data when the server offers it.
+//   Fortinet     - FortiGate SSL VPN: PPP over HTTPS (TCP 443), or over DTLS 1.2 when the server offers it.
 //   GlobalProtect - a GlobalProtect portal or gateway: HTTPS sign-in, ESP over UDP 4501 with the HTTPS tunnel as the fallback.
-enum class VpnProtocol : uint8_t { WireGuard, OpenVpn, Ikev2, L2tpIpsec, Sstp, Pptp, OpenConnect, GlobalProtect };
-constexpr uint32_t kVpnProtocolCount = 8;
+enum class VpnProtocol : uint8_t { WireGuard, OpenVpn, Ikev2, L2tpIpsec, Sstp, Pptp, OpenConnect, Fortinet, GlobalProtect };
+constexpr uint32_t kVpnProtocolCount = 9;
 // The name the windows show ("WireGuard", "IKEv2", ...); "" for a value out of range.
 const char* protocol_name(VpnProtocol protocol);
 // The port its servers usually listen on (the first one, for IKE: 500).
 uint16_t protocol_default_port(VpnProtocol protocol);
 // A protocol whose cryptography is known to be broken (PPTP): the windows warn about it.
 inline bool protocol_is_weak(VpnProtocol protocol) { return protocol == VpnProtocol::Pptp; }
-// Parses a protocol's short name as the settings store it ("wireguard", "openvpn", "ikev2", "l2tp", "sstp", "pptp", "openconnect", "globalprotect").
+// Parses a protocol's short name as the settings store it ("wireguard", "openvpn", "ikev2", "l2tp", "sstp", "pptp", "openconnect", "fortinet", "globalprotect").
 bool parse_protocol(StringView text, VpnProtocol* out);
 const char* protocol_key(VpnProtocol protocol);
 

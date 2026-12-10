@@ -24,6 +24,7 @@
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Win32kGdi.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
+#include "Process/Win32k/Win32kUserMisc.hpp"
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/Win32k/Win32kWindowPictures.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -78,22 +79,33 @@ void drop(Picture& p) {
   p = Picture();      // (the exports go: with the system lock, not the kernel's)
 }
 
-// The picture's pixels into the window's surface, as a present that copies would have put them there.
-void read_into_surface(Picture& p) {
-  if (p.shown) {
-    const graphics::ShownPicture& s = *p.shown;
+// A picture's pixels, read from the graphics device: what a present that copies would have put into the window's surface. Reading waits for the device and
+// needs no lock; putting them into the surface (put_locked) needs the system lock. An export's pixels are read in place and must be given back (done()).
+struct Fetched {
+  explicit Fetched(allocators::IAllocator& a) : rows(a) {}
+  ByteBuffer rows;            // an OpenGL picture's pixels, B, G, R, A bytes, top row first
+  ConstByteView data;         // the pixels: `rows`, or the export's own memory
+  uint32_t width = 0, height = 0, pitch = 0;
+  bool rgba = false;
+  dxgk::Kernel* kernel = nullptr;                    // an export is being read: until done()
+  SharedPointer<dxgk::ExportedAllocation> image;
+  bool ok = false;
+};
+
+void fetch(const SharedPointer<graphics::ShownPicture>& shown, const SharedPointer<dxgk::ExportedAllocation>& image, dxgk::Kernel* kernel, bool rgba, Fetched* out) {
+  if (shown) {
+    const graphics::ShownPicture& s = *shown;
     const uint64_t pixels = uint64_t{s.width} * s.height;
     allocators::IAllocator* a = system_allocator();
     if (!a || pixels == 0) return;
     ArrayView<uint32_t> device_rows = allocate_view<uint32_t>(*a, pixels);
     if (device_rows.empty()) return;
-    ByteBuffer rows(*a);
-    if (rows.put_zeros(pixels * 4) && s.image->read_pixels(device_rows)) {
+    if (out->rows.put_zeros(pixels * 4) && s.image->read_pixels(device_rows)) {
       // (0xAARRGGBB words are B, G, R, A bytes; the picture's top row is the image's last when its rows run upwards)
-      ByteView out = rows.writable_view();
+      ByteView to_all = out->rows.writable_view();
       for (uint32_t y = 0; y < s.height; ++y) {
         const ArrayView<uint32_t> from = device_rows.subview(uint64_t{s.rows_up ? s.height - 1 - y : y} * s.width, s.width);
-        ByteView to = out.subview(uint64_t{y} * s.width * 4, uint64_t{s.width} * 4);
+        ByteView to = to_all.subview(uint64_t{y} * s.width * 4, uint64_t{s.width} * 4);
         for (uint32_t x = 0; x < s.width; ++x) {
           const uint32_t v = s.opaque ? from[x] | 0xFF000000u : from[x];
           to[x * 4] = static_cast<uint8_t>(v);
@@ -102,19 +114,49 @@ void read_into_surface(Picture& p) {
           to[x * 4 + 3] = static_cast<uint8_t>(v >> 24);
         }
       }
-      user::present_to_window_locked(p.window, rows.view(), s.width, s.height, s.width * 4, false);
-      __atomic_add_fetch(&g_from_cpu, 1, __ATOMIC_RELAXED);
+      out->data = out->rows.view();
+      out->width = s.width;
+      out->height = s.height;
+      out->pitch = s.width * 4;
+      out->ok = true;
     }
     release_view(*a, device_rows);
     return;
   }
-  if (!p.image || !p.kernel) return;
+  if (!image || !kernel) return;
   dxgk::LockResult view;
-  if (p.kernel->read_export(*p.image, &view) != status::kSuccess) return;
-  const dxgk::ExportInfo& info = dxgk::export_info(*p.image);
-  user::present_to_window_locked(p.window, view.data, info.desc.width, info.desc.height, view.pitch, p.rgba);
-  p.kernel->end_read_export(*p.image);
+  if (kernel->read_export(*image, &view) != status::kSuccess) return;
+  const dxgk::ExportInfo& info = dxgk::export_info(*image);
+  out->data = view.data;
+  out->width = info.desc.width;
+  out->height = info.desc.height;
+  out->pitch = view.pitch;
+  out->rgba = rgba;
+  out->kernel = kernel;
+  out->image = image;
+  out->ok = true;
+}
+
+void put_locked(uint32_t window, const Fetched& f) {
+  if (!f.ok) return;
+  user::present_to_window_locked(window, f.data, f.width, f.height, f.pitch, f.rgba);
   __atomic_add_fetch(&g_from_cpu, 1, __ATOMIC_RELAXED);
+}
+
+void done(Fetched& f) {
+  if (f.kernel && f.image) f.kernel->end_read_export(*f.image);
+  f.kernel = nullptr;
+  f.image.reset();
+}
+
+// The picture's pixels into the window's surface, with the system lock held throughout (GDI is about to use the surface, or the window is going).
+void read_into_surface(Picture& p) {
+  allocators::IAllocator* a = system_allocator();
+  if (!a) return;
+  Fetched f(*a);
+  fetch(p.shown, p.image, p.kernel, p.rgba, &f);
+  put_locked(p.window, f);
+  done(f);
 }
 
 }  // namespace
@@ -212,6 +254,7 @@ bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out
   out->image = p->image;
   out->shown = p->shown;
   out->kernel = p->kernel;
+  out->rgba = p->rgba;
   out->left = client.left;
   out->top = client.top;
   out->width = uint32_t(client.right - client.left);
@@ -251,12 +294,21 @@ Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, in
   return Drawn::Yes;
 }
 
-void refused_locked(uint32_t top, const Lent& lent) {
-  Picture* p = find(top);
-  // (the program may have presented another image, or the window lost its picture, while the desktop drew without the lock: that one is not this one)
-  if (!p || p->image.get() != lent.image.get() || p->shown.get() != lent.shown.get()) return;
-  read_into_surface(*p);
-  drop(*p);
+void read_refused(uint32_t top, const Lent& lent) {
+  allocators::IAllocator* a = system_allocator();
+  if (!a) [[unlikely]] return;
+  Fetched f(*a);
+  fetch(lent.shown, lent.image, lent.kernel, lent.rgba, &f);      // (waits for the device: before the lock is taken)
+  {
+    user_misc::SystemLock lock;
+    Picture* p = find(top);
+    // (the program may have presented another image, or the window lost its picture, while the desktop drew without the lock: that one is not this one)
+    if (p && p->image.get() == lent.image.get() && p->shown.get() == lent.shown.get()) {
+      put_locked(p->window, f);
+      drop(*p);
+    }
+  }
+  done(f);
 }
 
 void materialize_locked(uint32_t top) {

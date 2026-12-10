@@ -574,6 +574,7 @@ inline const DtlsSuite* dtls_suite(uint32_t id) {
       {0x003C, false, 16, HashKind::Sha256, 32, HashKind::Sha256}, {0x003D, false, 32, HashKind::Sha256, 32, HashKind::Sha256},
       {0x009C, true, 16, HashKind::Sha256, 0, HashKind::Sha256},   {0x009D, true, 32, HashKind::Sha256, 0, HashKind::Sha384},
       {0x00A8, true, 16, HashKind::Sha256, 0, HashKind::Sha256},   {0x00A9, true, 32, HashKind::Sha256, 0, HashKind::Sha384},
+      {0xC02B, true, 16, HashKind::Sha256, 0, HashKind::Sha256},
   };
   for (const DtlsSuite& s : kSuites)
     if (s.id == id) return &s;
@@ -692,6 +693,14 @@ class DtlsServer {
       state_ = St::Failed;
     }
   }
+  // A full DTLS 1.2 handshake with a certificate (as FortiGates do): TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 over X25519, the
+  // ServerKeyExchange signed with the P-256 key of `certificate_der`.
+  void configure_certificate(const Bytes& certificate_der, const uint8_t private_key[32]) {
+    mode_ = Mode::Certificate;
+    version_ = 0xFEFD;
+    certificate_ = certificate_der;
+    memcpy(key_, private_key, 32);
+  }
   // ocserv PSK-NEGOTIATE: DTLS 1.2, plain PSK, identity "psk".
   void configure_psk(const uint8_t psk[32], const Bytes& expected_session_id) {
     mode_ = Mode::Psk;
@@ -744,7 +753,7 @@ class DtlsServer {
   uint64_t retransmissions() const { return retransmissions_; }
 
  private:
-  enum class Mode : uint8_t { None, Resume, Psk };
+  enum class Mode : uint8_t { None, Resume, Psk, Certificate };
   enum class St : uint8_t { Hello, ClientKeyExchange, ChangeCipherSpec, Finished, Established, Failed };
   struct FlightRecord {
     uint8_t type;
@@ -984,11 +993,15 @@ class DtlsServer {
       const uint32_t s = suites.u16();
       reneg |= s == 0x00FF;
       if (mode_ == Mode::Resume) offered |= s == suite_->id;
+      else if (mode_ == Mode::Certificate) chosen = chosen ? chosen : s == 0xC02B ? dtls_suite(s) : nullptr;
       else if (!chosen && (s == 0x00A8 || s == 0x00A9)) chosen = dtls_suite(s);
     }
     if (mode_ == Mode::Resume) {
       if (session_id != session_id_) return fail(kAlertHandshakeFailure, "ClientHello session id does not match");
       if (!offered) return fail(kAlertHandshakeFailure, "ClientHello does not offer the session's cipher suite");
+    } else if (mode_ == Mode::Certificate) {
+      if (!chosen) return fail(kAlertHandshakeFailure, "ClientHello does not offer TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256");
+      suite_ = chosen;
     } else {
       if (session_id != expected_session_id_) return fail(kAlertHandshakeFailure, "ClientHello session id does not match");
       if (!chosen) return fail(kAlertHandshakeFailure, "ClientHello offers no PSK cipher suite");
@@ -1022,7 +1035,7 @@ class DtlsServer {
     transcript_.clear();
     add_transcript(full);
     if (!random_.fill(ByteView(server_random_.data(), 32))) return fail(80, "no random numbers");
-    if (mode_ == Mode::Psk) {
+    if (mode_ == Mode::Psk || mode_ == Mode::Certificate) {
       session_id_.assign(32, 0);
       if (!random_.fill(ByteView(session_id_.data(), 32))) return fail(80, "no random numbers");
     }
@@ -1036,13 +1049,14 @@ class DtlsServer {
     Bytes extensions;
     if (version_ != 0x0100) {
       if (reneg) append(extensions, Bytes{0xFF, 0x01, 0x00, 0x01, 0x00});
-      if (mode_ == Mode::Psk && ems_) append(extensions, Bytes{0x00, 0x17, 0x00, 0x00});
+      if (mode_ != Mode::Resume && ems_) append(extensions, Bytes{0x00, 0x17, 0x00, 0x00});
+      if (mode_ == Mode::Certificate) append(extensions, Bytes{0x00, 0x0B, 0x00, 0x02, 0x01, 0x00});
     }
     if (!extensions.empty()) {
       put16(hello, extensions.size());
       append(hello, extensions);
     }
-    if (mode_ != Mode::Psk) ems_ = false;   // (EMS only means something for the full handshake)
+    if (mode_ == Mode::Resume) ems_ = false;   // (EMS only means something for the full handshake)
     flight_.clear();
     last_trigger_ = seq;
     send_handshake(2, hello, 0);
@@ -1052,6 +1066,28 @@ class DtlsServer {
       write_epoch_ = 1;
       send_handshake(20, finished_mac("server finished"), 1);
       state_ = St::ChangeCipherSpec;
+    } else if (mode_ == Mode::Certificate) {
+      Bytes certificate;
+      put24(certificate, certificate_.size() + 3);
+      put24(certificate, certificate_.size());
+      append(certificate, certificate_);
+      send_handshake(11, certificate, 0);
+      if (!random_.fill(ByteView(ephemeral_, 32))) return fail(80, "no random numbers");
+      uint8_t public_key[32];
+      crypto::x25519_public_key(ephemeral_, public_key);
+      Bytes params{3, 0x00, 0x1D, 32};   // named_curve x25519
+      append(params, public_key, 32);
+      const Bytes signed_data = cat(cat(client_random_, server_random_), params);
+      uint8_t raw[64];
+      if (!crypto::ecdsa_sign(crypto::EcCurve::P256, key_, digest(HashKind::Sha256, signed_data).data(), 32, random_, raw)) return fail(80, "signing failed");
+      const Bytes signature = der_ecdsa_signature(raw);
+      Bytes key_exchange = params;
+      put16(key_exchange, 0x0403);
+      put16(key_exchange, signature.size());
+      append(key_exchange, signature);
+      send_handshake(12, key_exchange, 0);
+      send_handshake(14, Bytes{}, 0);
+      state_ = St::ClientKeyExchange;
     } else {
       send_handshake(14, Bytes{}, 0);
       state_ = St::ClientKeyExchange;
@@ -1061,6 +1097,21 @@ class DtlsServer {
 
   void on_client_key_exchange(const Bytes& full, const Bytes& body) {
     Reader r(body);
+    if (mode_ == Mode::Certificate) {
+      const uint32_t n = r.u8();
+      const Bytes peer = r.bytes(n);
+      if (!r.done() || n != 32) return fail(kAlertDecodeError, "malformed ClientKeyExchange");
+      uint8_t shared[32];
+      if (!crypto::x25519_shared_secret(ephemeral_, peer.data(), shared)) return fail(kAlertIllegalParameter, "bad X25519 key share");
+      add_transcript(full);
+      const Bytes premaster(shared, shared + 32);
+      const Bytes master = ems_ ? prf12(suite_->prf, premaster, "extended master secret", digest(suite_->prf, transcript_), 48)
+                                : prf12(suite_->prf, premaster, "master secret", cat(client_random_, server_random_), 48);
+      memcpy(master_, master.data(), 48);
+      derive_keys();
+      state_ = St::ChangeCipherSpec;
+      return;
+    }
     const Bytes identity = r.bytes(r.u16());
     if (!r.done()) return fail(kAlertDecodeError, "malformed ClientKeyExchange");
     if (identity != str("psk")) return fail(kAlertUnknownPskIdentity, "unknown PSK identity");
@@ -1081,7 +1132,7 @@ class DtlsServer {
     const Bytes expected = finished_mac("client finished");
     if (body.size() != 12 || !crypto::equal_constant_time(body.data(), expected.data(), 12)) return fail(kAlertDecryptError, "client Finished does not verify");
     add_transcript(full);
-    if (mode_ == Mode::Psk) {
+    if (mode_ != Mode::Resume) {
       flight_.clear();
       add_change_cipher_spec();
       write_epoch_ = 1;
@@ -1100,7 +1151,8 @@ class DtlsServer {
   const DtlsSuite* suite_ = nullptr;
   const char* failure_ = nullptr;
   Bytes session_id_, expected_session_id_, cookie_, transcript_, client_random_, server_random_;
-  uint8_t master_[48] = {}, psk_[32] = {};
+  uint8_t master_[48] = {}, psk_[32] = {}, key_[32] = {}, ephemeral_[32] = {};
+  Bytes certificate_;
   bool ems_ = false, receiving_epoch1_ = false, peer_closed_ = false, armed_ = false;
   DtlsCipher read_, write_;
   uint16_t next_rx_ = 0, next_tx_ = 0, write_epoch_ = 0;

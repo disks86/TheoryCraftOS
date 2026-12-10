@@ -203,6 +203,9 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   static constexpr uint64_t max_submit_bytes() { return kRequestBytes - sizeof(virtio_gpu::CmdSubmit); }
   // How many commands timed out so far (the host was not answering).
   uint32_t timeouts() const { return __atomic_load_n(&timeouts_, __ATOMIC_ACQUIRE); }
+  // How long ago the last command was sent (microseconds): how quiet the device is. Whoever has slow work for it that can wait (BlobRetirer.hpp: unmapping
+  // a blob holds every other command back) does it when nobody else is using the device.
+  uint64_t quiet_us() const;
   static constexpr uint64_t kCommandTimeoutUs = 250000;
   // ... but a 3D command (a submission of virgl commands) waits longer: the host may be compiling a big shader for it, which takes seconds when its shader cache does not have it.
   static constexpr uint64_t k3dCommandTimeoutUs = 20000000;
@@ -259,6 +262,7 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   uint64_t work_done_ = 0;
   bool in_flight_ = false;  // a command timed out and the device still holds its buffers
   uint32_t timeouts_ = 0;
+  uint64_t last_command_us_ = 0;      // when a command last took the device (atomic)
 
   struct Output {
     bool enabled = false;

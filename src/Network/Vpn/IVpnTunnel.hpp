@@ -89,6 +89,15 @@ class ISecretSource {
     return WebSignInResult::NoBrowser;
   }
 
+  // The user changed the secret called `name` on the server (an expired password replaced during the sign-in) to `value`: if the profile
+  // has it saved, the vault's copy is replaced. True if the vault now holds `value`; false if the profile had not saved it, or the vault
+  // could not be opened or written (the connection goes on: only the saved copy is out of date). The default saves nothing.
+  virtual bool update_secret(StringView name, StringView value) {
+    (void)name;
+    (void)value;
+    return false;
+  }
+
  protected:
   ISecretSource() = default;
   ~ISecretSource() = default;
@@ -181,6 +190,7 @@ UniquePointer<IVpnTunnel> make_l2tp_ipsec_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_sstp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_pptp_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_openconnect_tunnel(const TunnelEnvironment& env);
+UniquePointer<IVpnTunnel> make_fortinet_tunnel(const TunnelEnvironment& env);
 UniquePointer<IVpnTunnel> make_globalprotect_tunnel(const TunnelEnvironment& env);
 
 }  // namespace network::vpn

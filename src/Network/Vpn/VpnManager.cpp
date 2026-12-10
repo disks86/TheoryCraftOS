@@ -677,6 +677,21 @@ bool VpnManager::ask(StringView title, StringView prompt, bool hidden, String* a
   return false;
 }
 
+bool VpnManager::update_secret(StringView name, StringView value) {
+  if (!profile_) [[unlikely]] return false;
+  const uint32_t id = profile_->id;
+  if (!profiles_.has_secret(id, name)) return false;   // (not saved: nothing to bring up to date)
+  if (!profiles_.unlocked() && (!prompter_ || !prompter_->unlock_vault(false))) [[unlikely]] {
+    add_log("The new password was not saved (the vault is locked): the saved one is out of date.");
+    return false;
+  }
+  if (!profiles_.store_secret(id, name, value)) [[unlikely]] {
+    add_log("The new password could not be saved: the saved one is out of date.");
+    return false;
+  }
+  return true;
+}
+
 bool VpnManager::confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) {
   if (!known_servers_.ask_first(key)) [[unlikely]] return false;
   const HostTrust::Result result = known_servers_.check(key, fingerprint);

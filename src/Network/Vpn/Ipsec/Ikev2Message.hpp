@@ -190,7 +190,7 @@ int32_t range_to_prefixes(const TrafficSelector& ts, IpPrefix* out, uint32_t cap
 struct SkKeys {
   Cipher cipher;
   Mac mac;   // (unused with an AEAD)
-  uint32_t icv_bytes() const { return cipher.aead() ? 16 : mac.icv_bytes(); }
+  uint32_t icv_bytes() const { return cipher.aead() ? cipher.icv_bytes() : mac.icv_bytes(); }
 };
 
 // Datagrams of one message (one, or its fragments), kept for retransmission.

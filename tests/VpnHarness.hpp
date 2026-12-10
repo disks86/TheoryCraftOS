@@ -100,6 +100,17 @@ struct TestSecrets final : ISecretSource {
     if (web_result == WebSignInResult::Done) (void)page->assign(StringView(web_value.c_str(), web_value.size()));
     return web_result;
   }
+
+  // A secret the user changed (an expired password): replaced in the table if it was there, as the vault does with a saved one.
+  std::vector<std::string> updated;
+  bool update_secret(StringView name, StringView value) override {
+    const std::string key(name.data(), name.size());
+    updated.push_back(key);
+    auto it = secrets.find(key);
+    if (it == secrets.end()) return false;
+    it->second.assign(value.data(), value.size());
+    return true;
+  }
 };
 
 // Collects a tunnel's log lines (printed when VPN_TEST_VERBOSE is set) and, when `forward` is set, passes packets on to it.
