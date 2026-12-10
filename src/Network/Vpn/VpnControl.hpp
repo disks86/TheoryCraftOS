@@ -21,6 +21,7 @@
 #pragma once
 #include "Network/Vpn/VpnSettings.hpp"
 #include "ObjectContainer/List.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
 
 namespace network::vpn {
@@ -71,6 +72,20 @@ struct VpnImportedSecret {
   String value;
 };
 
+// The files a configuration names (OpenVPN's ca, cert, key, tls-auth, pkcs12, auth-user-pass, crl-verify ... directives), read for the
+// importer by whoever has the file system: the window that imports it.
+class IVpnImportFiles {
+ public:
+  enum class Status : uint8_t { Ok, NotFound, TooLarge, Unreadable };
+  static constexpr uint64_t kMaxFileBytes = 1 << 20;
+  // The whole file at the absolute `path` into *out (replacing what it held). TooLarge above kMaxFileBytes.
+  [[nodiscard]] virtual Status read(StringView path, ByteBuffer* out) const = 0;
+
+ protected:
+  IVpnImportFiles() = default;
+  ~IVpnImportFiles() = default;
+};
+
 class IVpnControl {
  public:
   // --- The connection (see VpnManager)
@@ -112,10 +127,12 @@ class IVpnControl {
 
   // --- Configuration files and keys
   // Makes a profile from a configuration file another VPN program wrote: a WireGuard .conf (wg-quick), an OpenVPN .ovpn, a strongSwan or
-  // NetworkManager file, ... (`file_name` helps tell them apart). The profile's name comes from the file's name when the file has none.
-  // Secrets the file holds go into *secrets; *notes gets what in the file was left out (and why), one line each. False with the reason in
-  // *why if the file is not one that can be read.
-  virtual bool import_profile(StringView file_name, StringView text, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why, String* notes) const = 0;
+  // NetworkManager file, ... (`file_path`, its absolute path or just its name, helps tell them apart). The profile's name comes from the
+  // file's name when the file has none. The files it names (relative to its folder, or absolute) are read through `files` (null: a file
+  // that names another one cannot be imported). Secrets the file and those it names hold go into *secrets; *notes gets what in the file was
+  // left out (and why), one line each. False with the reason in *why if the file is not one that can be read.
+  virtual bool import_profile(StringView file_path, StringView text, const IVpnImportFiles* files, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why,
+                              String* notes) const = 0;
   // A new key pair for a protocol that has them (WireGuard: base64 Curve25519 keys). False for a protocol without.
   virtual bool generate_key_pair(VpnProtocol protocol, String* private_key, String* public_key) const = 0;
   // The public key that belongs to `private_key`. False if it is not a key of that protocol.

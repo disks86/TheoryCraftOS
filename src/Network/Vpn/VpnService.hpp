@@ -24,7 +24,8 @@
 namespace network::vpn {
 
 // Reads a configuration file of another VPN program into a profile (VpnImport.cpp): see IVpnControl::import_profile.
-bool import_vpn_config(allocators::IAllocator& allocator, StringView file_name, StringView text, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why, String* notes);
+bool import_vpn_config(allocators::IAllocator& allocator, StringView file_path, StringView text, const IVpnImportFiles* files, VpnProfile* out,
+                       List<VpnImportedSecret>* secrets, String* why, String* notes);
 // Key pairs of the protocols that have them (VpnImport.cpp): see IVpnControl::generate_key_pair and public_key.
 bool generate_vpn_key_pair(allocators::IAllocator& allocator, crypto::IRandom& random, VpnProtocol protocol, String* private_key, String* public_key);
 bool vpn_public_key(allocators::IAllocator& allocator, VpnProtocol protocol, StringView private_key, String* out);
@@ -86,8 +87,9 @@ class VpnService final : public IVpnControl {
   bool has_secret(uint32_t profile_id, StringView name) const override { return profiles_.has_secret(profile_id, name); }
   bool store_secret(uint32_t profile_id, StringView name, StringView value) override { return profiles_.store_secret(profile_id, name, value); }
   bool forget_secret(uint32_t profile_id, StringView name) override { return profiles_.forget_secret(profile_id, name); }
-  bool import_profile(StringView file_name, StringView text, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why, String* notes) const override {
-    return import_vpn_config(allocator_, file_name, text, out, secrets, why, notes);
+  bool import_profile(StringView file_path, StringView text, const IVpnImportFiles* files, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why,
+                      String* notes) const override {
+    return import_vpn_config(allocator_, file_path, text, files, out, secrets, why, notes);
   }
   bool generate_key_pair(VpnProtocol protocol, String* private_key, String* public_key) const override {
     return generate_vpn_key_pair(allocator_, random_, protocol, private_key, public_key);

@@ -124,7 +124,7 @@ class FakeVpn final : public nv::IVpnControl {
   bool has_secret(uint32_t, StringView) const override { return false; }
   bool store_secret(uint32_t, StringView, StringView) override { return unlocked; }
   bool forget_secret(uint32_t, StringView) override { return true; }
-  bool import_profile(StringView, StringView, nv::VpnProfile*, List<nv::VpnImportedSecret>*, String* why, String*) const override {
+  bool import_profile(StringView, StringView, const nv::IVpnImportFiles*, nv::VpnProfile*, List<nv::VpnImportedSecret>*, String* why, String*) const override {
     return why->assign("Not in this test.") && false;
   }
   bool generate_key_pair(nv::VpnProtocol, String*, String*) const override { return false; }

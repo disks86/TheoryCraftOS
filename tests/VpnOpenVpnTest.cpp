@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -107,6 +108,20 @@ static std::string base64(const Bytes& in) {
     out += i + 1 < in.size() ? t[(v >> 6) & 63] : '=';
     out += i + 2 < in.size() ? t[v & 63] : '=';
   }
+  return out;
+}
+static void put16le(Bytes& b, uint32_t v) {
+  b.push_back(static_cast<uint8_t>(v));
+  b.push_back(static_cast<uint8_t>(v >> 8));
+}
+static void put32le(Bytes& b, uint32_t v) {
+  put16le(b, v & 0xFFFF);
+  put16le(b, v >> 16);
+}
+static Bytes from_base64(const std::string& text) {
+  Bytes out(text.size());
+  const int64_t n = crypto::base64_decode(text.data(), text.size(), out.data(), out.size());
+  out.resize(n > 0 ? static_cast<size_t>(n) : 0);
   return out;
 }
 static Bytes pem_der(const std::string& pem) {
@@ -654,6 +669,12 @@ struct ServerOptions {
   bool request_cert = false, require_cert = false;
   std::string cert_name = "server";  // tests/data/openvpn/<name>.pem and .key
   enum class Proxy { None, Http, Socks } proxy = Proxy::None;
+  // the HTTP proxy's sign-in: Basic (proxyuser / proxypass), or NTLM (MS-NLMP) with ntlm_user / ntlm_domain / ntlm_password
+  enum class HttpAuth { Basic, Ntlm1, Ntlm2 } http_auth = HttpAuth::Basic;
+  std::string ntlm_user = "proxyuser", ntlm_domain = "CORP", ntlm_password = "proxypass";
+  Bytes ntlm_challenge = {0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef};
+  bool ntlm_timestamp = true;        // the CHALLENGE's target information carries the proxy's time (MsvAvTimestamp)
+  std::function<void(Bytes&)> ntlm_mangle;   // changes the CHALLENGE before it is sent (fuzzing the client's parser)
   bool socks_udp = false;
   uint64_t server_reneg_ms = 0;      // the server starts a renegotiation this long after keys are made
   bool chaos = false;                // every control packet also goes tampered (first) and again (after: a replay)
@@ -705,7 +726,8 @@ struct OvpnServer {
   bool silent = false;
   // what happened
   int hard_resets = 0, exits = 0, occ_exits = 0, pings = 0, data_in = 0, dropped_control = 0, dropped_data = 0, key_states = 0, push_requests = 0;
-  int auth_failures = 0, proxy_requests = 0;
+  int auth_failures = 0, proxy_requests = 0, ntlm_authenticated = 0;
+  Bytes ntlm_target_info;
   std::vector<std::string> passwords_seen, cr_responses;
   std::vector<Bytes> sent_data;   // data packets as sent (for the replay test)
   std::string last_peer_info;
@@ -799,7 +821,158 @@ struct OvpnServer {
       }
     }
   }
+  // ---------------------------------------------------------------- NTLM, written from MS-NLMP (independent of the client's)
+  static Bytes utf16le(const std::string& s) {
+    Bytes out;
+    for (char c : s) {
+      out.push_back(static_cast<uint8_t>(c));
+      out.push_back(0);
+    }
+    return out;
+  }
+  static uint32_t le16(const Bytes& b, size_t at) { return b[at] | b[at + 1] << 8; }
+  static uint32_t le32(const Bytes& b, size_t at) { return le16(b, at) | le16(b, at + 2) << 16; }
+  static bool security_buffer(const Bytes& m, size_t field, Bytes* out) {
+    if (m.size() < field + 8) return false;
+    const uint32_t length = le16(m, field), offset = le32(m, field + 4);
+    if (offset > m.size() || length > m.size() - offset) return false;
+    out->assign(m.begin() + offset, m.begin() + offset + length);
+    return true;
+  }
+  // NTOWFv2 (MS-NLMP 3.3.2): HMAC-MD5(MD4(UNICODE(password)), UNICODE(uppercase(user) + domain))
+  static Bytes ntowf_v2(const std::string& user, const std::string& domain, const std::string& password) {
+    uint8_t nt[16], v2[16];
+    const Bytes p = utf16le(password);
+    crypto::md4(view(p), nt);
+    std::string upper = user;
+    for (char& c : upper) c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+    const Bytes id = utf16le(upper + domain);
+    crypto::hmac(crypto::HashKind::Md5, ConstByteView(nt, 16), view(id), v2);
+    return Bytes(v2, v2 + 16);
+  }
+  static Bytes ntlm_proof(const Bytes& v2_hash, const Bytes& server_challenge, const Bytes& blob) {
+    Bytes data = server_challenge;
+    append(data, blob);
+    uint8_t out[16];
+    crypto::hmac(crypto::HashKind::Md5, view(v2_hash), view(data), out);
+    return Bytes(out, out + 16);
+  }
+  Bytes ntlm_challenge_message() {
+    // target information: NetBIOS domain, NetBIOS computer, the time (FILETIME), end
+    ntlm_target_info.clear();
+    const auto pair = [&](uint16_t id, const Bytes& value) {
+      put16le(ntlm_target_info, id);
+      put16le(ntlm_target_info, static_cast<uint16_t>(value.size()));
+      append(ntlm_target_info, value);
+    };
+    pair(2, utf16le(o.ntlm_domain));
+    pair(1, utf16le("PROXY"));
+    if (o.ntlm_timestamp) {
+      const uint64_t filetime = (static_cast<uint64_t>(wall()) + 11644473600ull) * 10000000ull + 1234567;
+      Bytes t;
+      for (int i = 0; i < 8; ++i) t.push_back(static_cast<uint8_t>(filetime >> (8 * i)));
+      pair(7, t);
+    }
+    pair(0, Bytes());
+    Bytes m = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0, 2, 0, 0, 0};
+    const Bytes target = utf16le(o.ntlm_domain);
+    put16le(m, static_cast<uint16_t>(target.size()));
+    put16le(m, static_cast<uint16_t>(target.size()));
+    put32le(m, 48);
+    put32le(m, 0x00810201 | 0x00800000);   // UNICODE, NTLM, TARGET_TYPE_DOMAIN, TARGET_INFO
+    append(m, o.ntlm_challenge);
+    m.insert(m.end(), 8, 0);
+    put16le(m, static_cast<uint16_t>(ntlm_target_info.size()));
+    put16le(m, static_cast<uint16_t>(ntlm_target_info.size()));
+    put32le(m, static_cast<uint32_t>(48 + target.size()));
+    append(m, target);
+    append(m, ntlm_target_info);
+    return m;
+  }
+  // The AUTHENTICATE message checked: true if it proves the password.
+  bool ntlm_verify(const Bytes& m, std::string* why) {
+    static const Bytes kSignature = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0};
+    Bytes lm, nt, domain, user, workstation;
+    if (m.size() < 64 || !std::equal(kSignature.begin(), kSignature.end(), m.begin()) || le32(m, 8) != 3) return *why = "not an AUTHENTICATE message", false;
+    if (!security_buffer(m, 12, &lm) || !security_buffer(m, 20, &nt) || !security_buffer(m, 28, &domain) || !security_buffer(m, 36, &user) ||
+        !security_buffer(m, 44, &workstation))
+      return *why = "a security buffer is out of bounds", false;
+    if (!lm.empty() || !workstation.empty()) return *why = "OpenVPN sends no LM response and no workstation", false;
+    const std::string user_text(user.begin(), user.end()), domain_text(domain.begin(), domain.end());
+    if (user_text != o.ntlm_user || domain_text != o.ntlm_domain) return *why = "user " + user_text + " domain " + domain_text, false;
+    if (o.http_auth == ServerOptions::HttpAuth::Ntlm1) {
+      // the MS-NLMP 4.2.2 vector: password "Password", challenge 0123456789abcdef
+      static const Bytes kExpected = {0x67, 0xc4, 0x30, 0x11, 0xf3, 0x02, 0x98, 0xa2, 0xad, 0x35, 0xec, 0xe6,
+                                      0x4f, 0x16, 0x33, 0x1c, 0x44, 0xbd, 0xbe, 0xd9, 0x27, 0x84, 0x1f, 0x94};
+      return nt == kExpected || (*why = "the NTLMv1 response is wrong", false);
+    }
+    if (nt.size() < 16 + 28 + 4) return *why = "the NTLMv2 response is too short", false;
+    const Bytes blob(nt.begin() + 16, nt.end());
+    if (blob[0] != 1 || blob[1] != 1 || le16(blob, 2) != 0 || le32(blob, 4) != 0) return *why = "the blob's header is wrong", false;
+    if (le32(blob, 24) != 0) return *why = "the blob's reserved field is not zero", false;
+    const Bytes info(blob.begin() + 28, blob.end() - 4);
+    if (info != ntlm_target_info || le32(blob, blob.size() - 4) != 0) return *why = "the blob does not carry the target information", false;
+    if (o.ntlm_timestamp) {
+      const Bytes time(blob.begin() + 8, blob.begin() + 16);
+      bool same = false;
+      for (size_t at = 0; at + 4 <= ntlm_target_info.size();) {
+        const uint32_t id = le16(ntlm_target_info, at), length = le16(ntlm_target_info, at + 2);
+        if (id == 7) same = Bytes(ntlm_target_info.begin() + at + 4, ntlm_target_info.begin() + at + 12) == time;
+        at += 4 + length;
+      }
+      if (!same) return *why = "the blob's time is not the proxy's", false;
+    }
+    const Bytes proof(nt.begin(), nt.begin() + 16);
+    if (ntlm_proof(ntowf_v2(o.ntlm_user, o.ntlm_domain, o.ntlm_password), o.ntlm_challenge, blob) != proof) return *why = "the NTProofStr is wrong", false;
+    return true;
+  }
+  Bytes mangled(Bytes m) const {
+    if (o.ntlm_mangle) o.ntlm_mangle(m);
+    return m;
+  }
+  static std::string header_value(const std::string& text, const std::string& name) {
+    const size_t at = text.find("\r\n" + name + ": ");
+    if (at == std::string::npos) return std::string();
+    const size_t start = at + 4 + name.size(), end = text.find("\r\n", start);
+    return text.substr(start, end - start);
+  }
+  void ntlm_step(const std::string& text) {
+    const std::string auth = header_value(text, "Proxy-Authorization");
+    const auto refuse = [&](const std::string& why) {
+      if (!why.empty()) std::fprintf(stderr, "  ntlm proxy: %s\n", why.c_str());
+      const std::string reply = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+      conn->send(view(to_bytes(reply)));
+      conn->close();
+    };
+    if (auth.rfind("NTLM ", 0) != 0) return refuse("");
+    const Bytes message = from_base64(auth.substr(5));
+    if (proxy_phase == ProxyPhase::Request) {
+      static const Bytes kNegotiate = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0, 1, 0, 0, 0, 2, 2, 0, 0};
+      if (message != kNegotiate || header_value(text, "Proxy-Connection") != "Keep-Alive") return refuse("not OpenVPN's NEGOTIATE message");
+      // the CHALLENGE, with a body the client must skip
+      const std::string reply = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: NTLM " + base64(mangled(ntlm_challenge_message())) +
+                                "\r\nContent-Length: 5\r\n\r\nabcde";
+      conn->send(view(to_bytes(reply)));
+      proxy_phase = ProxyPhase::Auth;
+      return;
+    }
+    std::string why;
+    if (!ntlm_verify(message, &why)) return refuse(why);
+    ++ntlm_authenticated;
+    conn->send(view(to_bytes(std::string("HTTP/1.1 200 Connection established\r\n\r\n"))));
+    proxy_phase = ProxyPhase::Passthrough;
+  }
+
   void proxy_step() {
+    if (o.proxy == ServerOptions::Proxy::Http && (o.http_auth == ServerOptions::HttpAuth::Ntlm1 || o.http_auth == ServerOptions::HttpAuth::Ntlm2)) {
+      const std::string text(tcp_in.begin(), tcp_in.end());
+      const size_t end = text.find("\r\n\r\n");
+      if (end == std::string::npos) return;
+      ++proxy_requests;
+      tcp_in.erase(tcp_in.begin(), tcp_in.begin() + static_cast<long>(end + 4));
+      if (text.rfind("CONNECT 10.0.0.2:1194 HTTP/1.", 0) != 0) return conn->close();
+      return ntlm_step(text);
+    }
     if (o.proxy == ServerOptions::Proxy::Http) {
       const std::string text(tcp_in.begin(), tcp_in.end());
       const size_t end = text.find("\r\n\r\n");
@@ -1314,8 +1487,25 @@ struct CountingSink final : ITunnelSink {
   void log(StringView line) override { forward->log(line); }
 };
 
+// The VPN manager's side of moving to another server: every move recorded, the same stack returned.
+struct TestLocator final : IServerLocator {
+  INetworkStack* stack = nullptr;
+  std::vector<std::string> moves;
+  bool refuse = false;
+  bool resolve(StringView, IpAddress*) override { return false; }
+  INetworkStack* move_server(const IpAddress& server) override {
+    char text[64];
+    const uint32_t n = server.v6 ? format_ipv6(server.ipv6, ArrayView<char>(text)) : 0;
+    moves.push_back(server.v6 ? std::string(text, n)
+                              : std::to_string(server.ipv4.octets[0]) + "." + std::to_string(server.ipv4.octets[1]) + "." + std::to_string(server.ipv4.octets[2]) + "." +
+                                    std::to_string(server.ipv4.octets[3]));
+    return refuse ? nullptr : stack;
+  }
+};
+
 struct Rig {
   VpnBed bed;
+  TestLocator* locator = nullptr;
   VpnProfile profile{bed.lan.alloc};
   ServerOptions so;
   std::unique_ptr<OvpnServer> server;
@@ -1334,6 +1524,10 @@ struct Rig {
   bool start(IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2)), bool with_server = true) {
     if (with_server) server = std::make_unique<OvpnServer>(bed, so);
     TunnelEnvironment env = bed.environment(profile, server_address);
+    if (locator) {
+      locator->stack = env.transport;
+      env.locator = locator;
+    }
     sink.forward = &bed.sink;
     env.sink = &sink;
     client = make_openvpn_tunnel(env);
@@ -1879,6 +2073,110 @@ static void test_proxies() {
     CHECK(rig.bed.echo(10000));
     CHECK(rig.client->addresses().mtu == 1500 - 20 - 8 - 10 - 4 - 4 - 16);
   }
+  // NTLM: the test proxy's own arithmetic, against the MS-NLMP 4.2.4 vectors (user "User", domain "Domain", password "Password")
+  {
+    const Bytes v2 = OvpnServer::ntowf_v2("User", "Domain", "Password");
+    CHECK(v2 == (Bytes{0x0c, 0x86, 0x8a, 0x40, 0x3b, 0xfd, 0x7a, 0x93, 0xa3, 0x00, 0x1e, 0xf2, 0x2e, 0xf0, 0x2e, 0x3f}));
+    Bytes blob = {1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0, 0, 0, 0};
+    const Bytes info = {0x02, 0x00, 0x0c, 0x00, 'D', 0, 'o', 0, 'm', 0, 'a', 0, 'i', 0, 'n', 0, 0x01, 0x00, 0x0c, 0x00, 'S', 0, 'e', 0, 'r', 0, 'v', 0, 'e', 0, 'r', 0, 0, 0, 0, 0};
+    append(blob, info);
+    blob.insert(blob.end(), 4, 0);
+    CHECK(OvpnServer::ntlm_proof(v2, Bytes{0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}, blob) ==
+          (Bytes{0x68, 0xcd, 0x0a, 0xb8, 0x51, 0xe5, 0x1c, 0x96, 0xaa, 0xbc, 0x92, 0x7b, 0xeb, 0xef, 0x6a, 0x1c}));
+  }
+  const auto ntlm_rig = [](Rig& rig, ServerOptions::HttpAuth mode, const char* method) {
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.so.http_auth = mode;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kHttpProxy, "10.0.0.2 8080");
+    rig.set(ov::keys::kHttpProxyUser, "CORP\\proxyuser");
+    if (method) rig.set(ov::keys::kHttpProxyAuth, method);
+    rig.bed.secrets.secrets["proxy_password"] = "proxypass";
+  };
+  // NTLMv2 (http-proxy ... ntlm2), the domain in the user name, the proxy's time in the blob
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm2, "ntlm2");
+    CHECK(rig.connect());
+    CHECK(rig.server->ntlm_authenticated == 1 && rig.server->proxy_requests == 2);
+    CHECK(rig.bed.echo(10000));
+  }
+  // ... without the proxy's time: the client's own
+  {
+    Rig rig;
+    rig.so.ntlm_timestamp = false;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm2, "ntlm2");
+    CHECK(rig.connect());
+    CHECK(rig.server->ntlm_authenticated == 1);
+  }
+  // NTLMv1 (http-proxy ... ntlm): the MS-NLMP 4.2.2 response
+  {
+    Rig rig;
+    rig.so.ntlm_user = "User";
+    rig.so.ntlm_domain = "Domain";
+    ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm1, "ntlm");
+    rig.set(ov::keys::kHttpProxyUser, "Domain\\User");
+    rig.bed.secrets.secrets["proxy_password"] = "Password";
+    CHECK(rig.connect());
+    CHECK(rig.server->ntlm_authenticated == 1);
+  }
+  // auto: the proxy answers the first CONNECT with "Proxy-Authenticate: NTLM"; the client signs in with NTLMv2 on a new connection
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm2, nullptr);
+    CHECK(rig.connect());
+    CHECK(rig.server->ntlm_authenticated == 1 && rig.server->proxy_requests == 3);
+  }
+  // a CHALLENGE cut short or with a bit flipped: the client refuses it or signs in with what it says, and never reads past it
+  {
+    Bytes challenge;
+    {
+      Rig probe;
+      probe.so.proxy = ServerOptions::Proxy::Http;
+      OvpnServer server(probe.bed, probe.so);
+      challenge = server.ntlm_challenge_message();
+    }
+    std::vector<std::function<void(Bytes&)>> mangles;
+    for (size_t n = 0; n < challenge.size(); n += 3) mangles.push_back([n](Bytes& m) { m.resize(n); });
+    for (size_t bit = 0; bit < challenge.size() * 8; bit += 5) mangles.push_back([bit](Bytes& m) { m[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8)); });
+    for (const auto& mangle : mangles) {
+      Rig rig;
+      ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm2, "ntlm2");
+      rig.so.ntlm_mangle = mangle;
+      CHECK(rig.start());
+      rig.bed.run_until([&] { return rig.finished_or_up(); }, 20000);
+      CHECK(rig.finished_or_up());
+    }
+  }
+  // a wrong NTLM password
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Ntlm2, "ntlm2");
+    rig.bed.secrets.secrets["proxy_password"] = "wrong";
+    CHECK(rig.fails_with(TunnelError::Authentication, 20000));
+    CHECK(rig.server->ntlm_authenticated == 0);
+  }
+  // auto-nct: a proxy that wants Basic (the password in the clear) is refused; none: no sign-in at all
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Basic, "auto-nct");
+    CHECK(rig.fails_with(TunnelError::Unsupported, 20000));
+  }
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Basic, "none");
+    CHECK(rig.fails_with(TunnelError::Authentication, 20000));
+    CHECK(rig.server->proxy_requests == 1);
+  }
+  // basic: sent with the first request
+  {
+    Rig rig;
+    ntlm_rig(rig, ServerOptions::HttpAuth::Basic, "basic");
+    rig.set(ov::keys::kHttpProxyUser, "proxyuser");
+    CHECK(rig.connect());
+    CHECK(rig.server->proxy_requests == 1);
+  }
   // a proxy that refuses the password
   {
     Rig rig;
@@ -2079,7 +2377,7 @@ static void test_import() {
   auto sink = [](void* context, StringView name, StringView value) { static_cast<Collected*>(context)->secrets[str(name)] = str(value); };
   VpnProfile p(a);
   String why(a);
-  CHECK(ov::import_openvpn_config(sv(config), &p, sink, &collected, &why));
+  CHECK(ov::import_openvpn_config(sv(config), "client.ovpn", nullptr, &p, sink, &collected, &why, nullptr));
   if (!why.empty()) std::fprintf(stderr, "  import: %s\n", why.view().data());
   CHECK(p.protocol == VpnProtocol::OpenVpn && p.server.view() == "vpn.example.com" && p.port == 1194);
   CHECK(p.settings.get(ov::keys::kProto) == "udp");
@@ -2103,7 +2401,7 @@ static void test_import() {
                            "</tls-crypt-v2>\n<ca>\n" + ca + "</ca>\nroute-nopull\n";
     VpnProfile q(a);
     Collected c;
-    CHECK(ov::import_openvpn_config(sv(c2), &q, sink, &c, &why));
+    CHECK(ov::import_openvpn_config(sv(c2), "client.ovpn", nullptr, &q, sink, &c, &why, nullptr));
     CHECK(q.server.view() == "192.0.2.1" && q.port == 1195 && q.settings.get(ov::keys::kProto) == "tcp" && q.settings.get(ov::keys::kCompress) == "lzo-no");
     CHECK(q.settings.get(keys::kUser) == "bob" && c.secrets["password"] == "hunter2" && q.settings.get(ov::keys::kTlsWrap) == "tls-crypt-v2");
     CHECK(q.settings.get_bool(keys::kIgnoreServerRoutes, false) && q.settings.get_bool(keys::kIgnoreServerDns, false) && !q.settings.get_bool(keys::kFullTunnel, true));
@@ -2116,7 +2414,7 @@ static void test_import() {
     VpnProfile r(a);
     Collected c;
     why.clear();
-    CHECK(!ov::import_openvpn_config(StringView(bad), &r, sink, &c, &why));
+    CHECK(!ov::import_openvpn_config(StringView(bad), "client.ovpn", nullptr, &r, sink, &c, &why, nullptr));
     CHECK(!why.empty());
   }
   // fuzzed: never crashes, and a refusal always says why
@@ -2124,17 +2422,491 @@ static void test_import() {
     VpnProfile r(a);
     Collected c;
     why.clear();
-    if (!ov::import_openvpn_config(StringView(reinterpret_cast<const char*>(b.data()), b.size()), &r, sink, &c, &why)) CHECK(!why.empty());
+    if (!ov::import_openvpn_config(StringView(reinterpret_cast<const char*>(b.data()), b.size()), "client.ovpn", nullptr, &r, sink, &c, &why, nullptr)) CHECK(!why.empty());
   });
   // an imported profile connects to the test server
   {
     Rig rig;
     const std::string c3 = "client\ndev tun\nremote 10.0.0.2 1194 udp\nauth-user-pass\nremote-cert-tls server\nverify-x509-name vpn.example.com name\n<ca>\n" + ca + "</ca>\n";
     Collected c;
-    CHECK(ov::import_openvpn_config(sv(c3), &rig.profile, sink, &c, &why));
+    CHECK(ov::import_openvpn_config(sv(c3), "client.ovpn", nullptr, &rig.profile, sink, &c, &why, nullptr));
     CHECK(rig.profile.settings.set(keys::kUser, "alice"));
     CHECK(rig.connect());
     CHECK(rig.bed.echo(5000));
+  }
+}
+
+// ================================================================================================ files, bundles, servers, certificate checks
+
+// The files a configuration names, as the desktop's file system would give them.
+struct FakeFiles final : IVpnImportFiles {
+  std::map<std::string, std::string> files;
+  mutable std::vector<std::string> asked;
+  Status read(StringView path, ByteBuffer* out) const override {
+    asked.push_back(str(path));
+    out->clear();
+    const auto it = files.find(asked.back());
+    if (it == files.end()) return Status::NotFound;
+    if (it->second.size() > kMaxFileBytes) return Status::TooLarge;
+    return out->append(view(to_bytes(it->second))) ? Status::Ok : Status::Unreadable;
+  }
+};
+
+struct Imported {
+  VpnProfile profile{g_alloc};
+  std::map<std::string, std::string> secrets;
+  std::string why, notes;
+  bool ok = false;
+  Imported(const std::string& config, const char* path, const FakeFiles* files) {
+    String w(g_alloc), n(g_alloc);
+    auto sink = [](void* context, StringView name, StringView value) { static_cast<Imported*>(context)->secrets[str(name)] = str(value); };
+    ok = ov::import_openvpn_config(sv(config), StringView(path), files, &profile, sink, this, &w, &n);
+    why = str(w.view());
+    notes = str(n.view());
+    if (!ok && why.empty()) std::fprintf(stderr, "  import refused without a reason\n");
+  }
+};
+
+// (a prvalue: no copy of the profile)
+static Imported import_text(const std::string& config, const char* path = "/Desktop/Downloads/vpn/office.ovpn", const FakeFiles* files = nullptr) {
+  return Imported(config, path, files);
+}
+
+// "AB:CD:..." of a hash of a PEM certificate's DER.
+static std::string fingerprint(const std::string& pem, crypto::HashKind kind) {
+  const Bytes der = pem_der(pem);
+  uint8_t h[32];
+  crypto::hash(kind, view(der), h);
+  std::string out;
+  static const char* hex = "0123456789ABCDEF";
+  for (uint32_t i = 0; i < crypto::hash_size(kind); ++i) {
+    if (i) out += ':';
+    out += hex[h[i] >> 4];
+    out += hex[h[i] & 15];
+  }
+  return out;
+}
+
+static void copy_into(Rig& rig, const Imported& imported) {
+  CHECK(rig.profile.server.assign(imported.profile.server.view()));
+  rig.profile.port = imported.profile.port;
+  CHECK(rig.profile.settings.assign(imported.profile.settings));
+  for (const auto& [name, value] : imported.secrets) rig.bed.secrets.secrets[name] = value;
+  if (imported.profile.settings.get(keys::kUser).empty()) rig.set(keys::kUser, "alice");   // (the test server wants a sign-in)
+}
+
+static void test_import_files() {
+  const std::string ca = read_file("tests/data/openvpn/ca.pem"), cert = read_file("tests/data/openvpn/client-ec.pem"), key = read_file("tests/data/openvpn/client-ec.key");
+  const std::string ta = static_key_text(pattern_key(7, 3)), crl = read_file("tests/data/openvpn/crl/empty.crl");
+  const std::string fp = fingerprint(read_file("tests/data/openvpn/server.pem"), crypto::HashKind::Sha256);
+  const std::string ca_sha1 = fingerprint(ca, crypto::HashKind::Sha1);
+  FakeFiles files;
+  files.files["/Desktop/Downloads/vpn/ca.crt"] = ca;
+  files.files["/Desktop/Downloads/keys/alice.crt"] = cert;
+  files.files["/etc/keys/alice.key"] = key;
+  files.files["/Desktop/Downloads/vpn/ta.key"] = ta;
+  files.files["/Desktop/Downloads/vpn/creds.txt"] = "alice\nsecret\n";
+  files.files["/Desktop/Downloads/vpn/proxy.txt"] = "CORP\\proxyuser\nproxypass\n";
+  files.files["/Desktop/Downloads/vpn/crl.pem"] = crl;
+  files.files["/Desktop/Downloads/vpn/pass.txt"] = "keypass\n";
+  const std::string config = "client\ndev tun\nproto tcp\nremote 10.0.0.2 1194\nca ca.crt\ncert ../keys/alice.crt\nkey /etc/keys/alice.key\ntls-crypt ./ta.key\n"
+                             "auth-user-pass creds.txt\naskpass sub/../pass.txt\ncrl-verify crl.pem\nhttp-proxy 10.0.0.2 8080 proxy.txt ntlm2\n"
+                             "peer-fingerprint " + fp + "\nverify-hash " + ca_sha1 + "\nverify-x509-name vpn.example.com name\nns-cert-type server\n"
+                             "remote-cert-ku 80 a0\nremote-cert-eku \"TLS Web Server Authentication\"\ntls-cipher TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256\n"
+                             "tls-ciphersuites TLS_AES_128_GCM_SHA256\nsetenv opt block-outside-dns\nsetenv UV_ID 42\nsetenv opt unknown-thing 1\n"
+                             "ignore-unknown-option frobnicate\nfrobnicate 1\nmystery-option\nup /etc/openvpn/update-resolv-conf\nauth-nocache\nremote-random\n"
+                             "connect-retry 5 60\nconnect-retry-max 3\nserver-poll-timeout 10\npush-peer-info\nremote-random-hostname\n";
+  const Imported r = import_text(config, "/Desktop/Downloads/vpn/office.ovpn", &files);
+  CHECK(r.ok);
+  if (!r.ok) std::fprintf(stderr, "  import: %s\n", r.why.c_str());
+  const VpnSettings& s = r.profile.settings;
+  CHECK(str(s.get(keys::kCaCertificate)) == ca && str(s.get(keys::kClientCertificate)) == cert);
+  CHECK(r.secrets.at("private_key") == key && r.secrets.at("tls_auth") == ta && r.secrets.at("password") == "secret" && r.secrets.at("key_password") == "keypass");
+  CHECK(r.secrets.at("proxy_password") == "proxypass" && s.get(ov::keys::kHttpProxyUser) == "CORP\\proxyuser" && s.get(ov::keys::kHttpProxyAuth) == "ntlm2");
+  CHECK(s.get(keys::kUser) == "alice" && s.get(ov::keys::kTlsWrap) == "tls-crypt" && str(s.get(ov::keys::kCrl)) == crl);
+  CHECK(str(s.get(ov::keys::kPeerFingerprint)) == fp && str(s.get(ov::keys::kVerifyHash)) == ca_sha1 && s.get(ov::keys::kVerifyHashAlgorithm) == "SHA1");
+  CHECK(s.get(ov::keys::kVerifyX509Name) == "vpn.example.com" && s.get(ov::keys::kVerifyX509Type) == "name" && s.get(ov::keys::kNsCertType) == "server");
+  CHECK(s.get(ov::keys::kRemoteCertKu) == "80 a0" && s.get(ov::keys::kRemoteCertEku) == "TLS Web Server Authentication");
+  CHECK(s.get(ov::keys::kTlsCipher) == "TLS-ECDHE-ECDSA-WITH-AES-128-GCM-SHA256" && s.get(ov::keys::kTlsCiphersuites) == "TLS_AES_128_GCM_SHA256");
+  CHECK(s.get(ov::keys::kSetenv) == "UV_ID=42" && s.get_bool(ov::keys::kPushPeerInfo, false) && s.get_bool(ov::keys::kAuthNoCache, false));
+  CHECK(s.get_bool(ov::keys::kRemoteRandom, false) && s.get_bool(ov::keys::kRemoteRandomHostname, false) && s.get(ov::keys::kConnectRetry) == "5 60");
+  CHECK(s.get_uint(ov::keys::kConnectRetryMax, 0) == 3 && s.get_uint(ov::keys::kServerPollTimeout, 0) == 10);
+  CHECK(r.notes.find("mystery-option") != std::string::npos && r.notes.find("up was left out") != std::string::npos);
+  CHECK(r.notes.find("frobnicate") == std::string::npos && r.notes.find("unknown-thing") == std::string::npos && r.notes.find("block-outside-dns") == std::string::npos);
+  CHECK(std::find(files.asked.begin(), files.asked.end(), "/Desktop/Downloads/vpn/pass.txt") != files.asked.end());
+  // a file that is not there, and files with no reader or no folder: refused, naming the file
+  {
+    const Imported missing = import_text("remote a\nca nothere.crt\n", "/Desktop/Downloads/vpn/office.ovpn", &files);
+    CHECK(!missing.ok && missing.why.find("nothere.crt") != std::string::npos);
+    const Imported no_reader = import_text("remote a\ncert ../keys/alice.crt\n");
+    CHECK(!no_reader.ok && no_reader.why.find("alice.crt") != std::string::npos);
+    const Imported no_folder = import_text("remote a\nca ca.crt\n", "office.ovpn", &files);
+    CHECK(!no_folder.ok && no_folder.why.find("ca.crt") != std::string::npos);
+    const Imported absolute = import_text("remote a\nca /Desktop/Downloads/vpn/ca.crt\n", "office.ovpn", &files);
+    CHECK(absolute.ok && str(absolute.profile.settings.get(keys::kCaCertificate)) == ca);
+    // "[inline]" names the block that follows
+    const Imported inline_ca = import_text("remote a\nca [inline]\n<ca>\n" + ca + "</ca>\n");
+    CHECK(inline_ca.ok && str(inline_ca.profile.settings.get(keys::kCaCertificate)) == ca);
+    // an auth file with the user name only: the password is asked for
+    files.files["/Desktop/Downloads/vpn/user.txt"] = "bob\n";
+    const Imported user_only = import_text("remote a\nauth-user-pass user.txt\n", "/Desktop/Downloads/vpn/office.ovpn", &files);
+    CHECK(user_only.ok && user_only.profile.settings.get(keys::kUser) == "bob" && user_only.secrets.count("password") == 0);
+    // crl-verify of a folder is not supported
+    const Imported crl_dir = import_text("remote a\ncrl-verify /etc/crls dir\n", "/Desktop/Downloads/vpn/office.ovpn", &files);
+    CHECK(!crl_dir.ok && crl_dir.why.find("dir") != std::string::npos);
+    // peer-fingerprint, inline, with comments
+    const Imported inline_fp = import_text("remote a\n<peer-fingerprint>\n# the server\n" + fp + "\n; old one\n</peer-fingerprint>\n");
+    CHECK(inline_fp.ok && str(inline_fp.profile.settings.get(ov::keys::kPeerFingerprint)) == fp);
+    const Imported bad_fp = import_text("remote a\npeer-fingerprint AB:CD\n");
+    CHECK(!bad_fp.ok);
+  }
+  // the imported profile (less the checks that cannot hold for the test server) connects
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.proxy = ServerOptions::Proxy::Http;
+    rig.so.http_auth = ServerOptions::HttpAuth::Ntlm2;
+    rig.so.wrap = ov::TlsWrap::TlsCrypt;
+    rig.so.wrap_key = pattern_key(7, 3);
+    rig.so.request_cert = rig.so.require_cert = true;
+    copy_into(rig, r);
+    CHECK(rig.profile.settings.set(ov::keys::kCrl, ""));            // (the test CA has no CRL)
+    CHECK(rig.profile.settings.set(ov::keys::kTlsCipher, ""));      // (the test server speaks TLS 1.3 only)
+    CHECK(rig.profile.settings.set(ov::keys::kRemoteRandomHostname, "0"));
+    CHECK(rig.connect());
+    CHECK(rig.server->ntlm_authenticated == 1 && rig.logged("client certificate sent"));
+    CHECK(rig.server->last_peer_info.find("UV_ID=42\n") != std::string::npos);
+  }
+}
+
+static void test_import_fuzz() {
+  FakeFiles files;
+  files.files["/v/ca.crt"] = read_file("tests/data/openvpn/ca.pem");
+  files.files["/v/creds"] = "alice\nsecret\n";
+  files.files["/v/ta.key"] = static_key_text(pattern_key(7, 3));
+  const std::string config = "client\nproto tcp\nca ca.crt\nauth-user-pass creds\n<connection>\nremote a 1194 udp\ntls-auth ta.key 1\n</connection>\n"
+                             "<connection>\nremote b\nhttp-proxy p 8080 auto-nct\n</connection>\nverify-x509-name 'C=US, CN=x' subject\nsetenv opt x\n";
+  CHECK(import_text(config, "/v/a.ovpn", &files).ok);
+  fuzz(to_bytes(config), [&](const Bytes& b) { (void)import_text(std::string(b.begin(), b.end()), "/v/a.ovpn", &files); });
+}
+
+static void test_pkcs12() {
+  const std::string ca = read_file("tests/data/openvpn/ca.pem");
+  const std::string bundle = read_file("tests/data/openvpn/client-ec.p12"), legacy = read_file("tests/data/openvpn/client-ec-legacy.p12");
+  // inline <pkcs12> (base64): the certificate and key for the client, the CA in it trusted (the configuration has no <ca>)
+  {
+    std::string b64 = base64(to_bytes(bundle)), wrapped;
+    for (size_t i = 0; i < b64.size(); i += 64) wrapped += b64.substr(i, 64) + "\n";
+    const Imported r = import_text("client\ndev tun\nremote 10.0.0.2 1194 udp\nauth-user-pass\n<pkcs12>\n" + wrapped + "</pkcs12>\n");
+    CHECK(r.ok && r.secrets.count("pkcs12") == 1 && r.secrets.at("pkcs12") == b64);
+    Rig rig;
+    rig.so.request_cert = rig.so.require_cert = true;
+    copy_into(rig, r);
+    CHECK(rig.profile.settings.set(keys::kCaCertificate, ""));
+    rig.bed.secrets.answers["Certificate password"] = "bundlepass";
+    CHECK(rig.connect());
+    CHECK(rig.logged("client certificate sent") && rig.bed.secrets.identities.empty());   // (no TOFU: the bundle's CA)
+    CHECK(rig.bed.echo(5000));
+  }
+  // a legacy bundle (RC2-40, 3DES) from a file, its password from askpass's file
+  {
+    FakeFiles files;
+    files.files["/home/alice/client.p12"] = legacy;
+    files.files["/home/alice/pass"] = "bundlepass";
+    const Imported r = import_text("client\nremote 10.0.0.2\nauth-user-pass\npkcs12 client.p12\naskpass pass\n<ca>\n" + ca + "</ca>\n", "/home/alice/vpn.ovpn", &files);
+    CHECK(r.ok && r.secrets.at("key_password") == "bundlepass");
+    Rig rig;
+    rig.so.request_cert = rig.so.require_cert = true;
+    copy_into(rig, r);
+    CHECK(rig.connect());
+    CHECK(rig.logged("client certificate sent"));
+  }
+  // a wrong password: asked again, then refused
+  {
+    Rig rig;
+    rig.bed.secrets.secrets["pkcs12"] = base64(to_bytes(bundle));
+    rig.bed.secrets.answers["Certificate password"] = "wrong";
+    CHECK(rig.fails_with(TunnelError::Authentication, 1000));
+    int asked = 0;
+    for (const std::string& a : rig.bed.secrets.asked) asked += a.rfind("ask:", 0) == 0;
+    CHECK(asked == 4);
+  }
+  // no password given: cancelled
+  {
+    Rig rig;
+    rig.bed.secrets.secrets["pkcs12"] = base64(to_bytes(bundle));
+    CHECK(rig.fails_with(TunnelError::Cancelled, 1000));
+  }
+  // both a certificate and a bundle; a bundle cut short or damaged
+  {
+    const std::string cert = read_file("tests/data/openvpn/client-ec.pem"), key = read_file("tests/data/openvpn/client-ec.key");
+    const std::string b64 = base64(to_bytes(bundle));
+    CHECK(!import_text("remote a\n<cert>\n" + cert + "</cert>\n<key>\n" + key + "</key>\n<pkcs12>\n" + b64 + "\n</pkcs12>\n").ok);
+    const Bytes der = to_bytes(bundle);
+    for (size_t n = 0; n < der.size(); n += 37) CHECK(!import_text("remote a\n<pkcs12>\n" + base64(Bytes(der.begin(), der.begin() + static_cast<long>(n))) + "\n</pkcs12>\n").ok);
+  }
+}
+
+static void test_connections() {
+  const std::string ca = read_file("tests/data/openvpn/ca.pem");
+  const std::string k1 = static_key_text(pattern_key(7, 3)), k2 = static_key_text(pattern_key(8, 4));
+  // the blocks become the servers, each with its options (a block starts from what came before it; tls-auth applies to all that have
+  // none of their own); remote lines outside them are left out
+  {
+    const std::string config = "client\nproto udp\nport 1194\nsocks-proxy 10.0.0.5 1080\n<connection>\nremote a.example.com\n</connection>\nproto tcp\n"
+                               "<connection>\nremote b.example.com 443\nhttp-proxy 10.0.0.6 8080\nserver-poll-timeout 7\n<tls-crypt>\n" + k2 +
+                               "</tls-crypt>\n</connection>\n<connection>\nremote c.example.com\nexplicit-exit-notify 3\n</connection>\nremote ignored.example.com\n"
+                               "tls-auth [inline] 1\n<tls-auth>\n" + k1 + "</tls-auth>\n";
+    const Imported r = import_text(config);
+    CHECK(r.ok);
+    if (!r.ok) std::fprintf(stderr, "  import: %s\n", r.why.c_str());
+    CHECK(r.profile.server.view() == "a.example.com" && r.profile.port == 1194 && r.profile.settings.get(ov::keys::kProto) == "udp");
+    CHECK(r.profile.settings.get(ov::keys::kSocksProxy) == "10.0.0.5 1080" && r.profile.settings.get(ov::keys::kTlsWrap) == "tls-auth");
+    CHECK(str(r.profile.settings.get(ov::keys::kRemotes)) ==
+          "b.example.com 443 tcp http-proxy 10.0.0.6 8080 server-poll-timeout 7 tls-wrap tls-crypt 1 tls_auth_2\nc.example.com 1194 tcp explicit-exit-notify 3");
+    if (str(r.profile.settings.get(ov::keys::kRemotes)).find("b.example") != 0) std::fprintf(stderr, "  remotes: %s\n", str(r.profile.settings.get(ov::keys::kRemotes)).c_str());
+    CHECK(r.secrets.at("tls_auth") == k1 && r.secrets.at("tls_auth_2") == k2);
+    CHECK(r.notes.find("outside the <connection> blocks") != std::string::npos);
+    // what a block cannot hold, a block without a server, two servers in one
+    CHECK(!import_text("<connection>\nremote a\nca x.crt\n</connection>\n").ok);
+    CHECK(!import_text("<connection>\nproto tcp\n</connection>\n").ok);
+    CHECK(!import_text("<connection>\nremote a\nremote b\n</connection>\n").ok);
+    CHECK(!import_text("<connection>\nremote a\nfragment 1300\n</connection>\n").ok);
+  }
+  // the first server does not answer within its server-poll-timeout; the second, over TCP at another address (the server's IPv6 one), does:
+  // the VPN manager is told the tunnel moved there
+  {
+    Rig rig;
+    TestLocator locator;
+    rig.locator = &locator;
+    rig.bed.lan.run_until([&] { return rig.bed.lan.a.configuration6().link_local_ready && rig.bed.lan.b.configuration6().link_local_ready; }, 5000);
+    char text[64];
+    const uint32_t n = format_ipv6(rig.bed.lan.b.configuration6().link_local, ArrayView<char>(text));
+    const std::string v6(text, n);
+    rig.so.tcp = true;
+    rig.so.port = 443;
+    const Imported r = import_text("client\nauth-user-pass\n<connection>\nremote 10.0.0.2 1194 udp\nserver-poll-timeout 2\n</connection>\n<connection>\nremote " + v6 +
+                                   " 443 tcp\n</connection>\n<ca>\n" + ca + "</ca>\n");
+    CHECK(r.ok);
+    copy_into(rig, r);
+    CHECK(rig.connect(20000));
+    CHECK(rig.logged("server-poll-timeout") && locator.moves.size() == 1 && locator.moves[0] == v6);
+    CHECK(rig.bed.echo(5000));
+  }
+  // a server's own tls-crypt key
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.so.port = 443;
+    rig.so.wrap = ov::TlsWrap::TlsCrypt;
+    rig.so.wrap_key = pattern_key(8, 4);
+    rig.set(ov::keys::kServerPollTimeout, "2");
+    rig.set(ov::keys::kTlsWrap, "tls-auth");
+    rig.bed.secrets.secrets["tls_auth"] = k1;
+    rig.bed.secrets.secrets["tls_auth_2"] = k2;
+    rig.set(ov::keys::kRemotes, "10.0.0.2 443 tcp tls-wrap tls-crypt - tls_auth_2");
+    CHECK(rig.connect(20000));
+  }
+  // connect-retry-max: each server tried that many times, connect-retry seconds apart, then the tunnel fails
+  {
+    Rig rig;
+    rig.set(ov::keys::kServerPollTimeout, "1");
+    rig.set(ov::keys::kConnectRetry, "2 10");
+    rig.set(ov::keys::kConnectRetryMax, "2");
+    rig.set(ov::keys::kRemotes, "10.0.0.2 1195 udp");
+    CHECK(rig.start(IpAddress(Ipv4Address::make(10, 0, 0, 2)), false));
+    const uint64_t started = rig.bed.lan.clock.us;
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 30000);
+    CHECK(rig.client->state() == TunnelState::Failed && rig.client->error() == TunnelError::Unreachable);
+    int tries = 0;
+    for (const std::string& l : rig.bed.logs.lines) tries += l.find("connecting to") != std::string::npos;
+    CHECK(tries == 4);
+    // four waits of a second for an answer, three pauses of two seconds between them
+    const uint64_t took_ms = (rig.bed.lan.clock.us - started) / 1000;
+    CHECK(took_ms >= 10000 && took_ms < 12000);
+    if (!(took_ms >= 10000 && took_ms < 12000)) std::fprintf(stderr, "  connect-retry took %llu ms\n", static_cast<unsigned long long>(took_ms));
+  }
+  // remote-random: the servers in a random order, the one that answers found whatever it is
+  for (uint64_t seed = 0; seed < 3; ++seed) {
+    Rig rig;
+    rig.bed.client_random = TestRandom(seed + 100);
+    rig.set(ov::keys::kRemoteRandom, "1");
+    rig.set(ov::keys::kServerPollTimeout, "2");
+    rig.set(ov::keys::kRemotes, "10.0.0.2 1196 udp\n10.0.0.2 1197 udp");
+    rig.profile.port = 1194;
+    CHECK(rig.connect(20000));
+  }
+}
+
+static void test_certificate_checks() {
+  const std::string server_fp = fingerprint(read_file("tests/data/openvpn/server.pem"), crypto::HashKind::Sha256);
+  const std::string other_fp = fingerprint(read_file("tests/data/openvpn/other-server.pem"), crypto::HashKind::Sha256);
+  const std::string ca = read_file("tests/data/openvpn/ca.pem");
+  // peer-fingerprint without a CA: the fingerprint alone (no TOFU question)
+  {
+    Rig rig;
+    rig.set(keys::kCaCertificate, "");
+    rig.set(ov::keys::kPeerFingerprint, other_fp + "\n" + server_fp);
+    CHECK(rig.connect());
+    CHECK(rig.bed.secrets.identities.empty());
+  }
+  {
+    Rig rig;
+    rig.set(keys::kCaCertificate, "");
+    rig.set(ov::keys::kPeerFingerprint, other_fp);
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // ... and with one: both must hold
+  {
+    Rig rig;
+    rig.set(ov::keys::kPeerFingerprint, server_fp);
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kPeerFingerprint, other_fp);
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // verify-hash: the CA's (the certificate at depth 1) fingerprint, SHA1 or SHA256
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyHash, fingerprint(ca, crypto::HashKind::Sha1));
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyHash, fingerprint(ca, crypto::HashKind::Sha256));
+    rig.set(ov::keys::kVerifyHashAlgorithm, "SHA256");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kVerifyHash, server_fp);
+    rig.set(ov::keys::kVerifyHashAlgorithm, "SHA256");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // ns-cert-type server; remote-cert-ku; remote-cert-eku
+  {
+    Rig rig;
+    rig.set(ov::keys::kNsCertType, "server");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.so.cert_name = "server-noeku";
+    rig.set(ov::keys::kNsCertType, "server");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  for (const char* ku : {"80", "a0", "08 80", "*"}) {
+    Rig rig;
+    rig.set(ov::keys::kRemoteCertKu, ku);
+    CHECK(rig.connect());
+  }
+  for (const char* ku : {"08", "a8", "40 10"}) {
+    Rig rig;
+    rig.set(ov::keys::kRemoteCertKu, ku);
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  for (const char* eku : {"TLS Web Server Authentication", "serverAuth", "1.3.6.1.5.5.7.3.1"}) {
+    Rig rig;
+    rig.set(ov::keys::kRemoteCertEku, eku);
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kRemoteCertEku, "clientAuth");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  // crl-verify: a CRL from the server's CA that does not list it, one that does, one out of date, one from another CA
+  const auto crl_rig = [](Rig& rig, const char* cert, const char* crl) {
+    rig.so.cert_name = cert;
+    rig.set(keys::kCaCertificate, read_file("tests/data/openvpn/crl/ca.pem"));
+    rig.set(ov::keys::kCrl, read_file(crl));
+  };
+  {
+    Rig rig;
+    crl_rig(rig, "crl/server", "tests/data/openvpn/crl/revoked.crl");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    crl_rig(rig, "crl/revoked", "tests/data/openvpn/crl/revoked.crl");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+    CHECK(rig.logged("revoked"));
+  }
+  {
+    Rig rig;
+    crl_rig(rig, "crl/revoked", "tests/data/openvpn/crl/empty.crl");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    crl_rig(rig, "crl/server", "tests/data/openvpn/crl/expired.crl");
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrl, read_file("tests/data/openvpn/crl/empty.crl"));
+    CHECK(rig.fails_with(TunnelError::ServerIdentity));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kCrl, "-----BEGIN X509 CRL-----\nAAAA\n-----END X509 CRL-----\n");
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+  // tls-ciphersuites / tls-cipher: what is offered
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsCiphersuites, "TLS_AES_256_GCM_SHA384");
+    CHECK(rig.fails_with(TunnelError::Unsupported));
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsCiphersuites, "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256");
+    rig.set(ov::keys::kTlsCipher, "DEFAULT:!aNULL:!EXP");
+    CHECK(rig.connect());
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kTlsCiphersuites, "TLS_NOT_A_SUITE");
+    CHECK(rig.fails_with(TunnelError::Configuration, 1000));
+  }
+}
+
+static void test_session_options() {
+  // auth-nocache: the password is read again for the next key negotiation
+  {
+    Rig rig;
+    rig.so.server_reneg_ms = 2500;
+    rig.set(ov::keys::kAuthNoCache, "1");
+    CHECK(rig.connect());
+    rig.bed.run_until([&] { return rig.client->statistics().rekeys >= 1; }, 10000);
+    int asked = 0;
+    for (const std::string& a : rig.bed.secrets.asked) asked += a == "password";
+    CHECK(rig.client->statistics().rekeys >= 1 && asked >= 2 && rig.server->passwords_seen.size() >= 2);
+  }
+  {
+    Rig rig;
+    rig.so.server_reneg_ms = 2500;
+    CHECK(rig.connect());
+    rig.bed.run_until([&] { return rig.client->statistics().rekeys >= 1; }, 10000);
+    int asked = 0;
+    for (const std::string& a : rig.bed.secrets.asked) asked += a == "password";
+    CHECK(asked == 1);
+  }
+  // setenv: IV_GUI_VER always, UV_ variables with push-peer-info
+  {
+    Rig rig;
+    rig.set(ov::keys::kSetenv, "IV_GUI_VER=TheoryCraft 1\nUV_TEAM=blue\nOTHER=1");
+    CHECK(rig.connect());
+    CHECK(rig.server->last_peer_info.find("IV_GUI_VER=TheoryCraft 1\n") != std::string::npos && rig.server->last_peer_info.find("UV_TEAM") == std::string::npos);
+  }
+  {
+    Rig rig;
+    rig.set(ov::keys::kSetenv, "UV_TEAM=blue\nOTHER=1");
+    rig.set(ov::keys::kPushPeerInfo, "1");
+    CHECK(rig.connect());
+    CHECK(rig.server->last_peer_info.find("UV_TEAM=blue\n") != std::string::npos && rig.server->last_peer_info.find("OTHER") == std::string::npos);
   }
 }
 
@@ -2156,7 +2928,13 @@ int main(int argc, char** argv) {
                {"identity", test_server_identity},
                {"tampering", test_tampering},
                {"timeouts", test_timeouts},
-               {"proxies", test_proxies}};
+               {"proxies", test_proxies},
+               {"import-files", test_import_files},
+               {"pkcs12", test_pkcs12},
+               {"import-fuzz", test_import_fuzz},
+               {"connections", test_connections},
+               {"certificates", test_certificate_checks},
+               {"session-options", test_session_options}};
   for (const auto& t : tests)
     if (argc < 2 || std::strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

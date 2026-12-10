@@ -98,6 +98,41 @@ StringView key_host(StringView key) {
   return last == StringView::npos ? rest : rest.substr(0, last);
 }
 
+// The whole file at `path` (at most `limit` bytes, Corrupt for an empty or larger one) into *out.
+filesystem::Status read_whole_file(filesystem::IFileSystem& fs, StringView path, uint64_t limit, ByteBuffer* out) {
+  out->clear();
+  UniquePointer<filesystem::IFile> file;
+  filesystem::Status status = fs.open_file(path, filesystem::OpenMode::Read, &file);
+  if (status != filesystem::Status::Ok) return status;
+  if (file->size() == 0 || file->size() > limit) return filesystem::Status::Corrupt;
+  uint64_t got = 0;
+  if (!out->put_zeros(file->size())) [[unlikely]] return filesystem::Status::OutOfMemory;
+  status = file->read(0, out->writable_view(), &got);
+  if (status == filesystem::Status::Ok && got != out->size()) status = filesystem::Status::Corrupt;
+  return status;
+}
+
+// The files an imported configuration names (OpenVPN's ca, key, pkcs12, ...), read for the importer from the same file system.
+class ImportFiles final : public vpn::IVpnImportFiles {
+ public:
+  explicit ImportFiles(filesystem::IFileSystem& fs) : fs_(fs) {}
+  Status read(StringView path, ByteBuffer* out) const override {
+    out->clear();
+    UniquePointer<filesystem::IFile> file;
+    const filesystem::Status opened = fs_.open_file(path, filesystem::OpenMode::Read, &file);
+    if (opened == filesystem::Status::NotFound) return Status::NotFound;
+    if (opened != filesystem::Status::Ok) return Status::Unreadable;
+    if (file->size() > kMaxFileBytes) return Status::TooLarge;
+    uint64_t got = 0;
+    if (!out->put_zeros(file->size())) [[unlikely]] return Status::Unreadable;
+    if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != out->size()) return Status::Unreadable;
+    return Status::Ok;
+  }
+
+ private:
+  filesystem::IFileSystem& fs_;
+};
+
 }  // namespace
 
 VpnConnections::VpnConnections(allocators::IAllocator& allocator)
@@ -586,16 +621,8 @@ bool VpnConnections::import_file(StringView path) {
   UiGuard lock(this);
   WindowManager* wm = dialogs();
   if (!vpn_ || !wm || !fs_ || profile_dialog_.showing()) return false;
-  UniquePointer<filesystem::IFile> file;
-  filesystem::Status status = fs_->open_file(path, filesystem::OpenMode::Read, &file);
   ByteBuffer bytes(allocator());
-  if (status == filesystem::Status::Ok && (file->size() == 0 || file->size() > kMaxImportBytes)) status = filesystem::Status::Corrupt;
-  if (status == filesystem::Status::Ok) {
-    uint64_t got = 0;
-    if (!bytes.put_zeros(file->size())) [[unlikely]] status = filesystem::Status::OutOfMemory;
-    else status = file->read(0, bytes.writable_view(), &got);
-    if (status == filesystem::Status::Ok && got != bytes.size()) status = filesystem::Status::Corrupt;
-  }
+  const filesystem::Status status = read_whole_file(*fs_, path, kMaxImportBytes, &bytes);
   String line(allocator());
   if (status != filesystem::Status::Ok) {
     static_cast<void>(describe_failure(&line, "\"%1\" could not be imported because %2.", path, status));
@@ -609,7 +636,9 @@ bool VpnConnections::import_file(StringView path) {
   vpn::VpnProfile profile(allocator());
   List<vpn::VpnImportedSecret> secrets(allocator());
   String why(allocator()), notes(allocator());
-  const bool good = vpn_->import_profile(stem, bytes_as_text(bytes.view()), &profile, &secrets, &why, &notes);
+  // (the full path: the files the configuration names are found next to it)
+  const ImportFiles files(*fs_);
+  const bool good = vpn_->import_profile(path, bytes_as_text(bytes.view()), &files, &profile, &secrets, &why, &notes);
   bytes.writable_view().fill(0);   // (it held keys)
   if (!good) {
     static_cast<void>(format_message(&line, "\"%1\" could not be imported. %2", stem, why.view()));
