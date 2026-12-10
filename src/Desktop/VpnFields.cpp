@@ -91,7 +91,9 @@ constexpr VpnField kOpenConnectFields[] = {
     {oc::kOs, "Report the computer as:", VpnFieldKind::Choice, kOpenConnect, "linux", "linux=Linux|win=Windows|mac=macOS|android=Android|ios=iOS"},
     {oc::kUserAgent, "Client name the server sees:", VpnFieldKind::Text, kOpenConnect, "", "", 128},
     {oc::kDisableDtls, "Use only TLS (no DTLS over UDP)", VpnFieldKind::Check, kOpenConnect, "0"},
-    {oc::kCompression, "Compress traffic", VpnFieldKind::Check, kOpenConnect, "1"},
+    {oc::kCompression, "Compression:", VpnFieldKind::Choice, kOpenConnect, "stateless",
+     "stateless=Fast (LZ4 or LZS)|all=Smallest (deflate too)|none=None"},
+    {oc::kSingleSignOn, "Allow sign-in through a web page (single sign-on)", VpnFieldKind::Check, kOpenConnect, "1"},
     {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
 };
 
