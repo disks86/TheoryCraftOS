@@ -157,6 +157,8 @@ struct Ikev2ServerConfig {
   bool fragment_auth_response = false; // send the last IKE_AUTH answer in fragments
   bool rfc7427 = true;                 // announce SIGNATURE_HASH_ALGORITHMS and sign with method 14 (else method 1)
   bool give_ipv6 = true;
+  std::vector<std::string> more_domains;   // INTERNAL_DNS_DOMAIN attributes after "corp.example.test" (split DNS, RFC 8598)
+  bool give_dns = true;                    // INTERNAL_IP4_DNS / INTERNAL_IP6_DNS
   bool tamper_auth_response = false;   // send a corrupted copy of the last IKE_AUTH answer first
   const char* cert_pem = nullptr;      // the server's certificate (Eap / Cert) and key
   const char* key_pem = nullptr;
@@ -169,6 +171,10 @@ struct Ikev2ServerConfig {
   bool eap_skip_indication = false;    // TLS 1.3: EAP-Success without the protected success indication
   bool eap_send_ticket = true;         // TLS 1.3: a NewSessionTicket before the indication
   size_t eap_tls_fragment = 400;       // the TLS data per EAP-Request
+  bool eap_resumption = false;         // EAP-TLS: keep sessions (TLS 1.3 tickets; TLS 1.2 session IDs, or tickets with eap_tls12_tickets)
+  bool eap_tls12_tickets = false;      //   and resume them on later connections
+  bool eap_refuse_resumption = false;  //   ... or always run a full handshake
+  bool eap_fail_resumed = false;       //   ... or end a resumed session with EAP-Failure
   // PEAP, EAP-TTLS, EAP-GTC, EAP-MD5 (the TLS ones use eap_pki and eap_tls13; no client certificate is asked for)
   bool peap_gtc = false;               // PEAP's inner method is EAP-GTC (else EAP-MSCHAPv2)
   bool peap_cryptobinding = true;      // send a cryptobinding request with the Result TLV, and require the answer
@@ -219,6 +225,7 @@ class Ikev2Server {
   std::string client_identity, eap_identity, changed_password;
   std::string inner_identity, ttls_user, ttls_password;   // PEAP's inner identity; EAP-TTLS's User-Name and PAP password
   bool binding_checked = false;   // PEAP: the client's cryptobinding response checked out
+  int eap_resumptions = 0;        // EAP-TLS sessions resumed (over every connection)
   int gtc_rounds = 0, md5_rounds = 0;
   Bytes last_esp_out;
 
@@ -413,6 +420,8 @@ class Ikev2Server {
   size_t eap_tls_out_at_ = 0;
   bool eap_tls_started_ = false, indication_sent_ = false;
   std::unique_ptr<MsChapServer> mschap_;
+  vpntest::Tls13Tickets tickets13_;
+  octest::TlsServerSessions sessions12_{random_};
   int tunnel_state_ = 0;   // PEAP / EAP-TTLS: 0 handshake, 1 identity asked, 2 inner method, 3 Result sent, 4 done
   uint8_t binding_nonce_[32] = {};
   uint8_t md5_challenge_[16] = {};
@@ -913,15 +922,16 @@ class Ikev2Server {
     };
     attr(1, Bytes{10, 99, 0, 2});
     attr(2, Bytes{255, 255, 255, 0});
-    attr(3, Bytes{10, 99, 0, 53});
+    if (cfg_.give_dns) attr(3, Bytes{10, 99, 0, 53});
     if (cfg_.give_ipv6) {
       Bytes a6 = from_hex("fd990000000000000000000000000002");
       a6.push_back(64);
       attr(8, a6);
-      attr(10, from_hex("fd990000000000000000000000000053"));
+      if (cfg_.give_dns) attr(10, from_hex("fd990000000000000000000000000053"));
     }
     const char* domain = "corp.example.test";
     attr(25, Bytes(domain, domain + std::strlen(domain)));
+    for (const std::string& d : cfg_.more_domains) attr(25, Bytes(d.begin(), d.end()));
     if (cfg_.split) attr(13, Bytes{10, 99, 0, 0, 255, 255, 255, 0});
     return b;
   }
@@ -1345,10 +1355,18 @@ class Ikev2Server {
       tls13_->pki = cfg_.eap_pki;
       tls13_->random = &random_;
       tls13_->request_client_certificate = cfg_.auth == Ikev2ServerConfig::Auth::EapTls;
-      tls13_->send_ticket = cfg_.eap_send_ticket;
+      tls13_->send_ticket = cfg_.eap_send_ticket || cfg_.eap_resumption;
+      if (cfg_.eap_resumption) tls13_->tickets = &tickets13_;
+      tls13_->refuse_resumption = cfg_.eap_refuse_resumption;
     } else {
       tls12_ = std::make_unique<octest::TlsServer>(random_, cfg_.eap_pki->server_der, cfg_.eap_pki->server_key.priv);
       tls12_->request_certificate = cfg_.auth == Ikev2ServerConfig::Auth::EapTls;
+      if (cfg_.eap_resumption) {
+        tls12_->sessions = &sessions12_;
+        tls12_->offer_session_ids = !cfg_.eap_tls12_tickets;
+        tls12_->issue_tickets = cfg_.eap_tls12_tickets;
+        tls12_->refuse_resumption = cfg_.eap_refuse_resumption;
+      }
     }
     tunnel_state_ = 0;
     Chain c;
@@ -1425,8 +1443,11 @@ class Ikev2Server {
     }
     if (cfg_.auth != Ikev2ServerConfig::Auth::EapTls) return tunnel_step(mid);
     const bool established = tls12_ ? tls12_->established() : tls13_->state == vpntest::TlsServer::State::Open;
-    const Bytes& cert = tls12_ ? tls12_->client_certificate : tls13_->client_certificate;
+    const bool resumed = tls12_ ? tls12_->resumed() : tls13_->resumed;
+    // (A resumed session shows no certificate: the one of the session it resumes stands.)
+    const Bytes& cert = resumed ? eap_client_certificate : tls12_ ? tls12_->client_certificate : tls13_->client_certificate;
     if (!established || cert.empty()) return eap_tls_fail(mid);
+    if (resumed && cfg_.eap_fail_resumed) return eap_tls_fail(mid);
     if (tls13_ && !indication_sent_ && !cfg_.eap_skip_indication) {
       indication_sent_ = true;
       const uint8_t zero = 0;
@@ -1440,6 +1461,7 @@ class Ikev2Server {
     } else {
       key = tls13_->export_keying_material("EXPORTER_EAP_TLS_Key_Material", Bytes{13}, 128);
     }
+    if (resumed) ++eap_resumptions;
     eap_client_certificate = cert;
     msk_.assign(key.begin(), key.begin() + 64);
     eap_done_ = true;

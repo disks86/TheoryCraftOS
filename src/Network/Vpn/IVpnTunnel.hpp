@@ -42,6 +42,10 @@
 #include "Network/Vpn/VpnSettings.hpp"
 #include "Utility/UniquePointer.hpp"
 
+namespace network {
+class TlsSessionCache;
+}
+
 namespace network::vpn {
 
 // Where a tunnel's packets and news go.
@@ -128,6 +132,9 @@ struct TunnelEnvironment {
   // WireGuard counts from the transport's clock plus `boot_seconds`).
   uint64_t (*wall_clock)(void* context) = nullptr;
   void* wall_clock_context = nullptr;
+  // TLS sessions kept across the connections of this manager (IKEv2's EAP-TLS resumes them; the tunnel names them by profile, server and
+  // settings). Null: a tunnel keeps its own, for the reconnections it makes itself.
+  TlsSessionCache* tls_sessions = nullptr;
   uint64_t wall_seconds() const { return wall_clock ? wall_clock(wall_clock_context) : 0; }
 };
 

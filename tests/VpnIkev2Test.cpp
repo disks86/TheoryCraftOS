@@ -27,6 +27,7 @@
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
 #include "Network/Vpn/Ipsec/Ikev1Message.hpp"
@@ -769,6 +770,7 @@ struct V2 {
   std::unique_ptr<VpnProfile> profile;
   UniquePointer<IVpnTunnel> tunnel;
   IServerLocator* locator = nullptr;
+  TlsSessionCache* sessions = nullptr;   // the manager's TLS session cache (null: the tunnel's own)
 
   V2(const Ikev2ServerConfig& config, bool outer_v6 = false) {
     if (outer_v6) bed->run_until([&] { return bed->lan.a.configuration6().link_local_ready && bed->lan.b.configuration6().link_local_ready; }, 5000);
@@ -814,6 +816,7 @@ struct V2 {
   bool connect(int max_ms = 30000, IpAddress server_address = IpAddress(Ipv4Address::make(10, 0, 0, 2))) {
     TunnelEnvironment env = bed->environment(*profile, server_address);
     env.locator = locator;
+    env.tls_sessions = sessions;
     tunnel = make_ikev2_tunnel(env);
     if (!tunnel) return false;
     bed->client = tunnel.get();
@@ -928,6 +931,35 @@ static void test_ikev2_eap_password_change() {
     CHECK(!v.connect());
     CHECK(v.tunnel->state() == TunnelState::Failed && v.tunnel->error() == TunnelError::Cancelled);
     CHECK(v.server->changed_password.empty() && v.bed->secrets.updated.empty());
+  }
+}
+
+// Split DNS (RFC 8598): every INTERNAL_DNS_DOMAIN is kept (a trailing dot dropped, duplicates and the root not), and none without a
+// DNS server; INTERNAL_IP4_SUBNET becomes a route.
+static void test_ikev2_split_dns() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.split = true;
+    cfg.more_domains = {"lab.example.test.", "corp.example.test", ".", "eng.example.test"};
+    V2 v(cfg);
+    CHECK_UP(v);
+    const TunnelAddresses& a = v.tunnel->addresses();
+    CHECK(a.domain_count() == 3);
+    CHECK(std::string(a.domain_at(0).data(), a.domain_at(0).size()) == "corp.example.test");
+    CHECK(std::string(a.domain_at(1).data(), a.domain_at(1).size()) == "lab.example.test");
+    CHECK(std::string(a.domain_at(2).data(), a.domain_at(2).size()) == "eng.example.test");
+    CHECK(a.domain_at(3).empty());
+    CHECK(has_route(a, "10.99.0.0/24"));
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.give_dns = false;
+    cfg.more_domains = {"lab.example.test"};
+    V2 v(cfg);
+    CHECK_UP(v);
+    CHECK(v.tunnel->addresses().domain_count() == 0 && v.logged("no DNS server"));
   }
 }
 
@@ -1524,6 +1556,60 @@ static void test_ikev2_eap_parsers() {
   const uint8_t joined[7] = {7, 'p', 'w', 0xDE, 0xAD, 0xBE, 0xEF};
   crypto::hash(crypto::HashKind::Md5, ConstByteView(joined), expected);
   CHECK(std::memcmp(digest, expected, 16) == 0);
+}
+
+
+// EAP-TLS resumption (RFC 9190 2.1.2, RFC 5216 2.1.2): a later sign-in of the profile resumes the session (TLS 1.3 ticket; TLS 1.2
+// session ID or ticket) and skips the certificates; a refused resumption falls back to a full handshake; a resumed session the server
+// ends with EAP-Failure is forgotten, so the next sign-in is a full one; changed trust settings never resume.
+static void test_ikev2_eap_tls_resumption() {
+  EapPki e;
+  struct Case {
+    bool tls13, tickets12;
+  };
+  for (const Case c : {Case{true, false}, Case{false, false}, Case{false, true}}) {
+    Ikev2ServerConfig cfg = eap_tls_config(e);
+    cfg.eap_tls13 = c.tls13;
+    cfg.eap_tls12_tickets = c.tickets12;
+    cfg.eap_resumption = true;
+    V2 v(cfg);
+    TlsSessionCache cache(v.bed->lan.alloc);
+    v.sessions = &cache;
+    v.set(vpn::keys::kCaCertificate, e.both.c_str());
+    auto reconnect = [&]() {
+      if (v.tunnel && v.tunnel->state() == TunnelState::Up) {
+        v.tunnel->stop();
+        v.bed->run_until([&] { return v.tunnel->state() == TunnelState::Closed; }, 10000);
+      }
+      v.bed->logs.lines.clear();
+      return v.connect();
+    };
+    CHECK_UP(v);
+    CHECK(v.server->eap_resumptions == 0 && cache.count() >= 1);
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == 1 && v.logged("session resumed"));
+    CHECK(v.bed->echo(3000));
+    // The server will not resume: a full handshake, and the certificate checked again.
+    v.server->config().eap_refuse_resumption = true;
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == 1 && !v.logged("session resumed"));
+    v.server->config().eap_refuse_resumption = false;
+    // A resumed session refused with EAP-Failure: forgotten, and the next sign-in is a full one.
+    v.server->config().eap_fail_resumed = true;
+    CHECK(!reconnect());
+    CHECK(v.tunnel->error() == TunnelError::Authentication && v.logged("resumed EAP-TLS session"));
+    v.server->config().eap_fail_resumed = false;
+    const int before = v.server->eap_resumptions;
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before && !v.logged("session resumed"));
+    // Changed trust (another CA list): never resumed.
+    v.set(vpn::keys::kCaCertificate, (e.pki.ca_pem + std::string(k_ca_pem)).c_str());
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before && !v.logged("session resumed"));
+    // And again with the same settings: resumed.
+    CHECK(reconnect());
+    CHECK(v.server->eap_resumptions == before + 1 && v.logged("session resumed"));
+  }
 }
 
 static void test_ikev2_eap_tls_failures() {
@@ -2523,6 +2609,7 @@ int main(int argc, char** argv) {
       {"test_ikev1_parsers", test_ikev1_parsers},
       {"test_identities", test_identities},
       {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
+      {"test_ikev2_split_dns", test_ikev2_split_dns},
       {"test_ikev2_eap_password_change", test_ikev2_eap_password_change},
       {"test_ikev2_psk_split", test_ikev2_psk_split},
       {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
@@ -2537,6 +2624,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_eap_tls13", test_ikev2_eap_tls13},
       {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},
       {"test_ikev2_eap_tls_failures", test_ikev2_eap_tls_failures},
+      {"test_ikev2_eap_tls_resumption", test_ikev2_eap_tls_resumption},
       {"test_ikev2_eap_peap", test_ikev2_eap_peap},
       {"test_ikev2_eap_ttls", test_ikev2_eap_ttls},
       {"test_ikev2_eap_gtc_md5", test_ikev2_eap_gtc_md5},

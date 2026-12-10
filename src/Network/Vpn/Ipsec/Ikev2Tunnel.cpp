@@ -44,6 +44,7 @@
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
+#include "Network/Tls/TlsSession.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Vpn/IpPacket.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
@@ -258,7 +259,7 @@ struct EapTlsState {
   uint64_t in_expected = 0;      // its TLS Message Length (0: not given)
   ByteBuffer out;                // what TLS sent, going out in fragments
   uint64_t out_at = 0;
-  bool server_checked = false, success_indication = false;
+  bool server_checked = false, success_indication = false, resumed = false;
   // PEAP and EAP-TTLS: what came inside the tunnel from one EAP message set, whether this end started the inner method (TTLS) or answered
   // the server's Result (PEAP), and PEAP's cryptobinding: done, and the MSK from its Compound Session Key.
   ByteBuffer app;
@@ -276,7 +277,7 @@ class Ikev2Tunnel final : public IVpnTunnel {
   explicit Ikev2Tunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), password_(alloc_), psk_(alloc_), user_(alloc_), eap_identity_(alloc_), local_certs_(alloc_), key_(alloc_),
         server_certs_(alloc_), cookie_(alloc_), message1_(alloc_), message2_(alloc_), pending_(alloc_), scratch_(alloc_), joined_(alloc_), build_(alloc_),
-        body_(alloc_), body2_(alloc_), compressed_(alloc_), inflated_(alloc_), assembly_(alloc_), identity_(alloc_) {}
+        body_(alloc_), body2_(alloc_), compressed_(alloc_), inflated_(alloc_), assembly_(alloc_), identity_(alloc_), own_sessions_(alloc_) {}
   // (destroyed through UniquePointer::make_as's destroyer for this class: the interface's destructor is protected and not virtual)
   ~Ikev2Tunnel() {
     wipe_bytes(password_.writable_view());
@@ -317,6 +318,8 @@ class Ikev2Tunnel final : public IVpnTunnel {
   bool eap_tls_check_server();
   bool eap_tls_succeeded();
   bool eap_tls_application_data(uint8_t identifier);
+  const char* eap_session_name();
+  void forget_eap_session();
   bool peap_inner(uint8_t identifier, ConstByteView data);
   bool peap_tlv(uint8_t identifier, ConstByteView tlvs);
   bool peap_tunnel_key(uint8_t (&key)[128]);
@@ -493,6 +496,10 @@ class Ikev2Tunnel final : public IVpnTunnel {
   ByteBuffer scratch_, joined_, build_, body_, body2_, compressed_, inflated_;
   FragmentAssembly assembly_;
   tls::ClientIdentity identity_;   // EAP-TLS: the client certificate and key
+  // EAP-TLS resumption: the manager's cache (or this tunnel's own), and the name sessions are kept under there: the profile, the server, the
+  // identity and a hash of the settings that decide whom the server must be (so a changed CA or certificate never resumes an old session).
+  TlsSessionCache own_sessions_;
+  char session_name_[160] = {};
   uint8_t receive_buffer_[2048] = {};
   uint8_t esp_buffer_[2048] = {};
   DhGroup child_group_ = DhGroup::None;   // the group for PFS on ESP rekeys, once the server named one
@@ -834,7 +841,8 @@ bool Ikev2Tunnel::send_sa_init() {
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionSourceIp, ConstByteView(source)) && chain.add(kPayloadNotify, body_.view());
   ok &= build_notify(&body_, 0, {}, kNotifyNatDetectionDestinationIp, ConstByteView(destination)) && chain.add(kPayloadNotify, body_.view());
   if (fragmentation_) ok &= build_notify(&body_, 0, {}, kNotifyFragmentationSupported, {}) && chain.add(kPayloadNotify, body_.view());
-  const uint8_t hashes[6] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512};
+  // (RFC 7427 4; 5: Identity, which Ed25519 signatures use, RFC 8420.)
+  const uint8_t hashes[8] = {0, kHashSha256, 0, kHashSha384, 0, kHashSha512, 0, kHashIdentity};
   ok &= build_notify(&body_, 0, {}, kNotifySignatureHashAlgorithms, ConstByteView(hashes)) && chain.add(kPayloadNotify, body_.view());
   if (!redirected_from_.is_unspecified()) {
     // REDIRECTED_FROM: the gateway that sent this end here (it also says that this end supports redirects, RFC 5685 3).
@@ -1374,7 +1382,11 @@ bool Ikev2Tunnel::handle_eap(ConstByteView eap) {
   if (code == kEapFailure) {
     // (A TLS session the server ends with a failure is not resumed.)
     if (auth_ == AuthMethod::EapTls) {
-      fail(TunnelError::Authentication, "the server refused this computer's certificate (EAP failure)");
+      // (RFC 9190 5.7: a session that ended in failure is not resumed again.)
+      const bool resumed = eap_tls_ && eap_tls_->resumed;
+      forget_eap_session();
+      fail(TunnelError::Authentication, resumed ? "the server refused the resumed EAP-TLS session (EAP failure)"
+                                                : "the server refused this computer's certificate (EAP failure)");
     } else {
       Line l;
       l << "the server refused the user name or password (" << auth_name(auth_, inner_) << ": EAP failure)";
@@ -1610,6 +1622,12 @@ bool Ikev2Tunnel::handle_eap_tls(ConstByteView data, uint8_t identifier) {
     // (PEAP and EAP-TTLS: no client certificate; the password signs in inside the tunnel. RFC 9427 2.4 would then require the inner
     // method anyway.)
     config.client_identity = auth_ == AuthMethod::EapTls ? &identity_ : nullptr;
+    if (auth_ == AuthMethod::EapTls) {
+      // (RFC 9190 2.1.2, 5.7: resumed with a ticket or session of an earlier sign-in of this profile to this server; the certificates were
+      // checked then. Never by SNI: no server name is sent, as before.)
+      config.sessions = env_.tls_sessions ? env_.tls_sessions : &own_sessions_;
+      config.session_name = eap_session_name();
+    }
     SharedPointer<ITcpSocket> inner = eap_tls_->pipe;
     eap_tls_->tls = UniquePointer<TlsSocket>::make(alloc_, *env_.transport, alloc_, config, static_cast<SharedPointer<ITcpSocket>&&>(inner));
     if (!eap_tls_->tls) [[unlikely]] {
@@ -1688,6 +1706,7 @@ bool Ikev2Tunnel::eap_tls_pump(uint8_t identifier) {
     t.success_indication = true;
   }
   if (t.tls->failed()) {
+    forget_eap_session();
     const TlsError e = t.tls->error();
     const uint8_t alert = t.tls->alert_received();
     // A fatal alert of this end's goes to the server (RFC 9190 2.1.4), which then ends EAP; this end does not wait for that.
@@ -1718,11 +1737,17 @@ bool Ikev2Tunnel::eap_tls_pump(uint8_t identifier) {
     return false;
   }
   if (t.tls->is_connected() && !t.server_checked) {
-    // Before this end's last flight (TLS 1.3: its Finished) goes out.
-    if (!eap_tls_check_server()) return false;
+    // Before this end's last flight (TLS 1.3: its Finished) goes out. A resumed session shows no certificate: it was checked when the
+    // session was made.
+    t.resumed = auth_ == AuthMethod::EapTls && t.tls->resumed();
+    if (!t.resumed && !eap_tls_check_server()) {
+      forget_eap_session();
+      return false;
+    }
     t.server_checked = true;
     Line l;
     l << "IKEv2: EAP-TLS: " << (t.tls->protocol_version() == 0x0304 ? "TLS 1.3, " : "TLS 1.2, ") << t.tls->cipher_suite_name()
+      << (t.resumed ? ", session resumed" : "")
       << (auth_ != AuthMethod::EapTls ? "" : t.tls->client_certificate_sent() ? ", client certificate sent" : ", no client certificate was asked for");
     log(l.view());
   }
@@ -1849,6 +1874,33 @@ bool Ikev2Tunnel::eap_tls_succeeded() {
   l << "IKEv2: " << auth_name(auth_, inner_) << " succeeded";
   log(l.view());
   return true;
+}
+
+// The name EAP-TLS sessions are kept under: "ikev2-eap-tls:<profile>:<server>:<identity>:<settings hash>". The hash (FNV-1a) covers the
+// profile's CA, the EAP server name and the client certificate, so a session is never resumed after the trust it was made under changed.
+const char* Ikev2Tunnel::eap_session_name() {
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix = [&h](StringView text) {
+    for (char c : text) h = (h ^ static_cast<uint8_t>(c)) * 0x100000001B3ull;
+    h = (h ^ 0xFF) * 0x100000001B3ull;
+  };
+  mix(ca_pem_);
+  mix(eap_server_name_);
+  mix(env_.profile->settings.get(vpn::keys::kClientCertificate));
+  Line l;
+  l << "ikev2-eap-tls:";
+  l.num(env_.profile->id) << ":" << env_.server_name << ":" << eap_identity_.view() << ":";
+  l.hex(h, 16);
+  const StringView v = l.view().first(l.view().size() < sizeof session_name_ - 1 ? l.view().size() : sizeof session_name_ - 1);
+  uint64_t n = 0;
+  for (char c : v) session_name_[n++] = c;
+  session_name_[v.size()] = 0;
+  return session_name_;
+}
+
+void Ikev2Tunnel::forget_eap_session() {
+  if (auth_ != AuthMethod::EapTls || !session_name_[0]) return;
+  (env_.tls_sessions ? env_.tls_sessions : &own_sessions_)->forget(StringView(session_name_));
 }
 
 // ---------------------------------------------------------------- PEAP and EAP-TTLS: inside the tunnel
@@ -2562,10 +2614,23 @@ bool Ikev2Tunnel::complete_child(const Payloads& p) {
         prefix.length = v[16] > 128 ? 128 : v[16];
         prefix.normalize();
         (void)a.add_route(prefix);
-      } else if (type == kCfgInternalDnsDomain && length > 0 && a.domain_view().empty()) {
-        (void)a.set_domain(StringView(v));
+      } else if (type == kCfgInternalDnsDomain && length > 0) {
+        // Split DNS (RFC 8598 4): names under each domain are resolved through the tunnel's DNS servers. The root (".") would take
+        // every name and is not taken from the server.
+        const StringView name = StringView(v).trimmed();
+        if (!name.equals(".") && !a.add_domain(name.ends_with(".") ? name.first(name.size() - 1) : name)) {
+          Line l;
+          l << "IKEv2: a DNS domain from the server was not used: " << name.first(name.size() < 100 ? name.size() : 100);
+          log(l.view());
+        }
       }
     }
+  }
+  if (a.dns_count == 0 && a.domain_count() > 0) {
+    // (RFC 8598 4: domains without a DNS server to ask are ignored.)
+    log("IKEv2: the server gave DNS domains but no DNS server; the domains are not used");
+    a.domain[0] = 0;
+    a.more_domain_bytes = 0;
   }
   if (!have_mask) a.ipv4_prefix = 32;
   if (a.ipv4.is_unspecified() && a.ipv6.is_unspecified()) {

@@ -189,4 +189,38 @@ bool TunnelAddresses::set_domain(StringView text) {
 
 StringView TunnelAddresses::domain_view() const { return StringView(domain); }
 
+bool TunnelAddresses::add_domain(StringView text) {
+  text = text.trimmed();
+  if (text.empty() || text.size() >= kMaxDomainBytes) [[unlikely]] return false;
+  for (char c : text)
+    if (static_cast<uint8_t>(c) <= 0x20 || c == 0x7F) [[unlikely]] return false;
+  for (uint32_t i = 0, n = domain_count(); i < n; ++i)
+    if (domain_at(i).equals_ignore_case(text)) return false;
+  if (domain[0] == 0) return set_domain(text);
+  if (text.size() + 1 > kMaxDomainBytes - more_domain_bytes) return false;
+  for (char c : text) more_domains[more_domain_bytes++] = c;
+  more_domains[more_domain_bytes++] = 0;
+  return true;
+}
+
+uint32_t TunnelAddresses::domain_count() const {
+  uint32_t n = domain[0] != 0;
+  for (uint32_t i = 0; i < more_domain_bytes && i < kMaxDomainBytes; ++i) n += more_domains[i] == 0;
+  return n;
+}
+
+StringView TunnelAddresses::domain_at(uint32_t index) const {
+  if (domain[0] != 0) {
+    if (index == 0) return domain_view();
+    --index;
+  }
+  uint32_t start = 0;
+  for (uint32_t i = 0; i < more_domain_bytes && i < kMaxDomainBytes; ++i) {
+    if (more_domains[i] != 0) continue;
+    if (index-- == 0) return StringView(more_domains + start, i - start);
+    start = i + 1;
+  }
+  return StringView();
+}
+
 }  // namespace network::vpn

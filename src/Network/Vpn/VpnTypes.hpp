@@ -74,6 +74,10 @@ struct TunnelAddresses {
   uint32_t excluded_count = 0;
   bool default_route = false;       // the server asks for all traffic (OpenVPN redirect-gateway, a 0.0.0.0/0 selector)
   char domain[kMaxDomainBytes] = {};   // the DNS search domain the server gave ("" if none); names under it are resolved inside the tunnel
+  // More domains resolved inside the tunnel (split DNS: IKEv2's INTERNAL_DNS_DOMAIN, RFC 8598, may name several): one after another,
+  // each ended by a zero byte. domain_count() and domain_at() see `domain` first, then these.
+  char more_domains[kMaxDomainBytes] = {};
+  uint32_t more_domain_bytes = 0;
   uint16_t mtu = 1400;              // the largest inner IP packet the tunnel takes
   // The packet size TCP's MSS is clamped for (OpenVPN's mssfix): 0 for the MTU itself; at most the MTU counts.
   uint16_t mss_mtu = 0;
@@ -84,6 +88,10 @@ struct TunnelAddresses {
   bool add_excluded(const IpPrefix& prefix);
   bool set_domain(StringView text);
   StringView domain_view() const;
+  // Adds a domain: the first goes in `domain`, later ones in more_domains. False if it is not a name, is there already, or has no room.
+  bool add_domain(StringView text);
+  uint32_t domain_count() const;
+  StringView domain_at(uint32_t index) const;
 };
 
 // What a tunnel says about itself.
