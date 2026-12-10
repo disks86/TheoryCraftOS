@@ -100,8 +100,10 @@ bool verify_leaf_signature(ConstByteView leaf_der, uint16_t scheme, ConstByteVie
   bool ecdsa = false, pss = false;
   switch (scheme) {
     // TLS 1.3 ties the ECDSA scheme to the curve; TLS 1.2 only names the hash, so any EC key will do
-    case kSigEcdsaP256: ecdsa = true; if (tls13 ? leaf.key_type != KeyType::EcP256 : (leaf.key_type != KeyType::EcP256 && leaf.key_type != KeyType::EcP384)) return false; break;
-    case kSigEcdsaP384: ecdsa = true; if (tls13 ? leaf.key_type != KeyType::EcP384 : (leaf.key_type != KeyType::EcP256 && leaf.key_type != KeyType::EcP384)) return false; break;
+    case kSigEcdsaP256: ecdsa = true; if (tls13 ? leaf.key_type != KeyType::EcP256 : !key_is_ec(leaf.key_type)) return false; break;
+    case kSigEcdsaP384: ecdsa = true; if (tls13 ? leaf.key_type != KeyType::EcP384 : !key_is_ec(leaf.key_type)) return false; break;
+    case kSigEcdsaP521: ecdsa = true; if (tls13 ? leaf.key_type != KeyType::EcP521 : !key_is_ec(leaf.key_type)) return false; break;
+    case kSigEd25519: return verify_ed25519_signature(leaf, content, signature);   // (RFC 8446 4.2.3, RFC 8422 5.10: the content itself, no prehash)
     case kSigPssSha256: case kSigPssSha384: case kSigPssSha512: pss = true; if (leaf.key_type != KeyType::Rsa) return false; break;
     case kSigPkcs1Sha256: case kSigPkcs1Sha384: case kSigPkcs1Sha512: if (tls13 || leaf.key_type != KeyType::Rsa) return false; break;
     default: return false;

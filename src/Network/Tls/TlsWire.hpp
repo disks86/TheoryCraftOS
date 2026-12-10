@@ -104,6 +104,8 @@ inline constexpr uint8_t kHelloRetryMagic[32] = {0xcf, 0x21, 0xad, 0x74, 0xe5, 0
 // signature schemes
 constexpr uint16_t kSigEcdsaP256 = 0x0403, kSigEcdsaP384 = 0x0503, kSigPssSha256 = 0x0804, kSigPssSha384 = 0x0805, kSigPssSha512 = 0x0806,
                    kSigPkcs1Sha256 = 0x0401, kSigPkcs1Sha384 = 0x0501, kSigPkcs1Sha512 = 0x0601;
+// Checked when a server signs with them (P-521 and Ed25519 certificates), not offered in signature_algorithms.
+constexpr uint16_t kSigEcdsaP521 = 0x0603, kSigEd25519 = 0x0807;
 
 inline bool group_supported(uint16_t g) { return g == kGroupX25519 || g == kGroupP256 || g == kGroupP384; }
 inline crypto::EcCurve curve_of(uint16_t g) { return g == kGroupP256 ? crypto::EcCurve::P256 : crypto::EcCurve::P384; }
@@ -117,7 +119,7 @@ inline uint32_t length_of(const char* s) {
 inline crypto::HashKind scheme_hash(uint16_t s) {
   switch (s) {
     case kSigEcdsaP384: case kSigPssSha384: case kSigPkcs1Sha384: return crypto::HashKind::Sha384;
-    case kSigPssSha512: case kSigPkcs1Sha512: return crypto::HashKind::Sha512;
+    case kSigEcdsaP521: case kSigPssSha512: case kSigPkcs1Sha512: return crypto::HashKind::Sha512;
     default: return crypto::HashKind::Sha256;
   }
 }
