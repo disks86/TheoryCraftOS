@@ -19,7 +19,8 @@
 // SSTP ([MS-SSTP]), the client side: an HTTPS connection to the server (port 443), the SSTP_DUPLEX_POST request that turns it into a
 // byte stream, the SSTP control messages (Call Connect Request / Acknowledge / Nak, Call Connected with the crypto binding, Echo,
 // Call Abort, Call Disconnect) and SSTP data packets carrying PPP frames. PPP itself (Ppp/PppEngine) signs in with MS-CHAPv2, EAP-MSCHAPv2,
-// CHAP or PAP; TLS does the encryption, so MPPE is not asked for (ppp_mppe "allow": used only if the server insists).
+// PEAP, EAP-TLS, CHAP or PAP; TLS does the encryption, so MPPE is not asked for (ppp_mppe "allow": used only if the server insists).
+// The crypto binding's HLAK is the sign-in's (3.2.5.2.2: MS-CHAPv2's master keys, or the first 32 bytes of PEAP's or EAP-TLS's MSK).
 //
 // The server's certificate: checked against the profile's `ca` certificates if it has some (and then nothing else is accepted), else
 // against the system's roots; if those do not vouch for it, the user is asked to trust its SHA-256 fingerprint (TOFU). The crypto binding
@@ -30,6 +31,7 @@
 #include "Network/Tls/TlsSocket.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
+#include "Network/Vpn/Ppp/PppEapTls.hpp"
 #include "Network/Vpn/Ppp/PppEngine.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
 #include "Utility/ByteStream.hpp"
@@ -162,6 +164,7 @@ class SstpTunnel final : public IVpnTunnel, public ppp::IPppLink {
   char host_[256] = {};
   ByteRing outbox_;
   ByteBuffer certificate_;
+  UniquePointer<ppp::EapTlsSetup> eap_setup_;   // (before engine_, which points into it)
   UniquePointer<ppp::PppEngine> engine_;
   ppp::PppConfig config_;
   uint64_t deadline_ = 0;
@@ -247,6 +250,17 @@ bool SstpTunnel::start() {
   if (!engine_ || !outbox_.reserve(kOutboxBytes)) [[unlikely]] {
     fail(TunnelError::Internal, "out of memory");
     return false;
+  }
+  if (ppp::EapTlsSetup::wanted(config_)) {
+    // EAP-TLS and PEAP: this computer's certificate and the check of the EAP server's (Ppp/PppEapTls.hpp).
+    eap_setup_ = UniquePointer<ppp::EapTlsSetup>::make(*env_.allocator, env_, config_);
+    TunnelError eap_error = TunnelError::Internal;
+    const char* eap_why = "out of memory";
+    if (!eap_setup_ || !eap_setup_->load(&eap_error, &eap_why)) {
+      fail(eap_error, eap_why);
+      return false;
+    }
+    engine_->set_eap_tls(eap_setup_->peer_config());
   }
   LogLine line("SSTP: connecting to ");
   line.s(host).s(" (").ip(env_.server_address).s(") port ").u(env_.port ? env_.port : 443);
