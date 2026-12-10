@@ -36,10 +36,11 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes | DTLS PSK-NEGOTIATE or the legacy DTLS |
+| GlobalProtect | TLS 443, ESP over UDP 4501 | user and password, two-factor challenges, client certificate, SAML by pasting the cookie | portal and gateway, ESP with the HTTPS tunnel as the fallback, HIP report |
 | PPTP | TCP 1723 and GRE | MS-CHAPv2 with MPPE | weak: the dialog says so; only for old servers |
 
 Each protocol's settings header lists the settings it reads: `WireGuard/WireGuard.hpp`, `OpenVpn/OpenVpnSettings.hpp`,
-`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
+`Ipsec/IpsecSettings.hpp`, `OpenConnect/OpenConnect.hpp`, `GlobalProtect/GlobalProtect.hpp`, `Ppp/PppSettings.hpp` and `L2tp/L2tp.hpp` under `src/Network/Vpn/`. The properties
 dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
@@ -59,6 +60,11 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
 - **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
 - **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
+- **GlobalProtect:** there is no browser the tunnel can drive, so a SAML sign-in shows the address to open in a web browser and asks
+  for the `prelogin-cookie` (or `portal-userauthcookie`) the server shows at the end, or the whole `globalprotectcallback:` address.
+  HMAC-MD5 ESP is not offered or accepted (the HTTPS tunnel is used); AES-GCM ESP is used only when the gateway's key carries the 4-byte
+  salt. Only the portal's external gateways are listed. The HIP report describes this computer as it is, with no security products;
+  with `hip_report` 0 none is sent and the gateway may limit the connection. A password that has expired cannot be changed in place.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password cannot be changed in place, and there is no MPPC compression.
 - **WireGuard:** only the first address of each family is used.
 
@@ -90,7 +96,8 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 
 - `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
-  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`. Each also checks its
+  `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`,
+  `VpnGlobalProtectTest`. Each also checks its
   parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
 - `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to
   `WireGuardTestServer` on the host, sends an echo through the tunnel with the padlock closed, and disconnects.

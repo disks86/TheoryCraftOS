@@ -19,6 +19,7 @@
 #include "Desktop/VpnProfileDialog.hpp"
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
+#include "Network/Vpn/GlobalProtect/GlobalProtect.hpp"
 #include "Network/Vpn/L2tp/L2tp.hpp"
 #include "Network/Vpn/OpenConnect/OpenConnect.hpp"
 #include "Network/Vpn/Ppp/PppSettings.hpp"
@@ -32,13 +33,14 @@ using network::vpn::VpnProtocol;
 namespace keys = network::vpn::keys;
 namespace secrets = network::vpn::secrets;
 
-constexpr uint8_t bit(VpnProtocol protocol) { return vpn_protocol_bit(protocol); }
-constexpr uint8_t kWireGuard = bit(VpnProtocol::WireGuard), kOpenVpn = bit(VpnProtocol::OpenVpn), kIkev2 = bit(VpnProtocol::Ikev2),
-                  kL2tp = bit(VpnProtocol::L2tpIpsec), kSstp = bit(VpnProtocol::Sstp), kPptp = bit(VpnProtocol::Pptp), kOpenConnect = bit(VpnProtocol::OpenConnect);
+constexpr uint16_t bit(VpnProtocol protocol) { return vpn_protocol_bit(protocol); }
+constexpr uint16_t kWireGuard = bit(VpnProtocol::WireGuard), kOpenVpn = bit(VpnProtocol::OpenVpn), kIkev2 = bit(VpnProtocol::Ikev2),
+                  kL2tp = bit(VpnProtocol::L2tpIpsec), kSstp = bit(VpnProtocol::Sstp), kPptp = bit(VpnProtocol::Pptp), kOpenConnect = bit(VpnProtocol::OpenConnect),
+                   kGlobalProtect = bit(VpnProtocol::GlobalProtect);
 // Who signs in with a user name and a password; who checks the server's certificate; who can show one of this computer's own.
-constexpr uint8_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect;
-constexpr uint8_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect;
-constexpr uint8_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kOpenConnect;
+constexpr uint16_t kPasswords = kOpenVpn | kIkev2 | kL2tp | kSstp | kPptp | kOpenConnect | kGlobalProtect;
+constexpr uint16_t kServerCertificates = kOpenVpn | kIkev2 | kL2tp | kSstp | kOpenConnect | kGlobalProtect;
+constexpr uint16_t kClientCertificates = kOpenVpn | kIkev2 | kL2tp | kOpenConnect | kGlobalProtect;
 
 constexpr VpnField kGeneral[] = {
     {"$name", "Connection name:", VpnFieldKind::Text, kAllVpnProtocols, "", "", network::vpn::VpnProfile::kMaxNameBytes},
@@ -95,10 +97,22 @@ constexpr VpnField kOpenConnectFields[] = {
     {oc::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kOpenConnect, "", "", 4 * 1024},
 };
 
+namespace gp = network::vpn::globalprotect_keys;
+constexpr VpnField kGlobalProtectFields[] = {
+    {gp::kConnectTo, "The server is:", VpnFieldKind::Choice, kGlobalProtect, "", "=Found out when connecting|portal=A portal (it lists the gateways)|gateway=A gateway"},
+    {gp::kGateway, "Gateway (empty: the portal's choice):", VpnFieldKind::Text, kGlobalProtect, "", "", 255},
+    {gp::kOs, "Report the computer as:", VpnFieldKind::Choice, kGlobalProtect, "Linux", "Linux=Linux|Windows=Windows|Mac=macOS"},
+    {gp::kComputer, "Computer name the server sees:", VpnFieldKind::Text, kGlobalProtect, "tcos", "", 64},
+    {gp::kAppVersion, "Client version the server sees:", VpnFieldKind::Text, kGlobalProtect, "6.3.0-33", "", 32},
+    {gp::kUseEsp, "Send traffic over ESP (UDP) when the gateway allows it", VpnFieldKind::Check, kGlobalProtect, "1"},
+    {gp::kHipReport, "Send the host information report (HIP) when asked", VpnFieldKind::Check, kGlobalProtect, "1"},
+    {gp::kServerCert, "Accept the server certificates (pins):", VpnFieldKind::Lines, kGlobalProtect, "", "", 4 * 1024},
+};
+
 // PPTP, SSTP and L2TP sign in and encrypt through PPP. (PPTP always uses 128-bit MPPE: it has no choice of encryption.)
 namespace pk = network::vpn::ppp::keys;
 namespace lk = network::vpn::l2tp::keys;
-constexpr uint8_t kPpp = kPptp | kSstp | kL2tp;
+constexpr uint16_t kPpp = kPptp | kSstp | kL2tp;
 constexpr VpnField kPppFields[] = {
     {pk::kAuth, "Sign-in methods (pap, chap, mschapv2, eap):", VpnFieldKind::Text, kPpp, "", "", 64},
     {pk::kMppe, "Encryption (MPPE):", VpnFieldKind::Choice, kSstp | kL2tp, "allow", "allow=Use it if the server offers it|require=Required|refuse=Never"},
@@ -157,6 +171,7 @@ static_assert(sizeof(kOpenVpnFields) / sizeof(kOpenVpnFields[0]) <= VpnFieldPage
 #define TCOS_FITS(table) static_assert(sizeof(table) / sizeof(table[0]) <= VpnFieldPage::kMaxRows, #table " has more rows than a page holds")
 TCOS_FITS(kWireGuardFields);
 TCOS_FITS(kOpenConnectFields);
+TCOS_FITS(kGlobalProtectFields);
 TCOS_FITS(kPppFields);
 TCOS_FITS(kIkev2Fields);
 #undef TCOS_FITS
@@ -171,6 +186,7 @@ VpnFieldTable vpn_protocol_fields(VpnProtocol protocol) {
   switch (protocol) {
     case VpnProtocol::WireGuard: return {kWireGuardFields, sizeof(kWireGuardFields) / sizeof(kWireGuardFields[0])};
     case VpnProtocol::OpenConnect: return {kOpenConnectFields, sizeof(kOpenConnectFields) / sizeof(kOpenConnectFields[0])};
+    case VpnProtocol::GlobalProtect: return {kGlobalProtectFields, sizeof(kGlobalProtectFields) / sizeof(kGlobalProtectFields[0])};
     case VpnProtocol::Pptp:
     case VpnProtocol::Sstp:
     case VpnProtocol::L2tpIpsec: return {kPppFields, sizeof(kPppFields) / sizeof(kPppFields[0])};
