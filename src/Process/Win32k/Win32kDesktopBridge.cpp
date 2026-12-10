@@ -509,8 +509,8 @@ bool DesktopBridge::draw_surface(uint32_t window, graphics::IRenderer2D& rendere
     if (drawn == pictures::Drawn::Yes) return true;
     // (not drawn: the surface instead - with the picture read into it, when this renderer cannot take pictures where they are)
     const pictures::Lent lent = t.picture;
+    if (drawn == pictures::Drawn::Refused) pictures::read_refused(window, lent);
     user_misc::SystemLock lock;
-    if (drawn == pictures::Drawn::Refused) pictures::refused_locked(window, lent);
     if (!take_locked(window, scale, false, &t, &pixels)) return false;
     *width = t.uw;
     *height = t.uh;
@@ -526,10 +526,8 @@ bool DesktopBridge::draw_surface(uint32_t window, graphics::IRenderer2D& rendere
   else renderer.draw_image(s, {0, 0, t.w, t.h}, x, y);
   renderer.set_blend(graphics::BlendMode::Alpha);
   // (a picture over a part of the surface: over what was just drawn)
-  if (t.picture.valid() && pictures::draw_lent(t.picture, renderer, x, y) == pictures::Drawn::Refused) {
-    user_misc::SystemLock lock;
-    pictures::refused_locked(window, t.picture);      // (in the surface from now on: the surface's change is the desktop's next frame)
-  }
+  // (not taken: in the surface from now on - the surface's change is the desktop's next frame)
+  if (t.picture.valid() && pictures::draw_lent(t.picture, renderer, x, y) == pictures::Drawn::Refused) pictures::read_refused(window, t.picture);
   return true;
 }
 

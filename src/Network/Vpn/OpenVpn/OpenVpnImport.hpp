@@ -19,13 +19,16 @@
 // Reading an OpenVPN client configuration (.ovpn / .conf) into a VPN profile.
 //
 // What a client configuration says becomes the profile's settings (OpenVpnSettings.hpp and the common keys), and the secrets in it (the
-// private key, the tls-auth / tls-crypt key, an inline auth-user-pass password, an inline proxy password) go to `secret` with their
+// private key, the tls-auth / tls-crypt key or the static key of secret, an inline auth-user-pass password, an inline proxy password) go to `secret` with their
 // secrets:: names, for the caller to put in the vault. Files are never read: everything must be inline (<ca>...</ca>, <cert>, <key>,
-// <tls-auth>, <tls-crypt>, <tls-crypt-v2>, <extra-certs>, <auth-user-pass>, <http-proxy-user-pass>); a directive that names a file is
+// <tls-auth>, <tls-crypt>, <tls-crypt-v2>, <secret>, <extra-certs>, <auth-user-pass>, <http-proxy-user-pass>); a directive that names a file is
 // refused with the reason, except auth-user-pass, whose file is simply not read (the user is asked instead).
 //
-// Refused with a reason: dev tap (layer 2: the tunnel carries IP packets only), static key mode (secret), server configurations,
-// fragment (OpenVPN's own fragmentation), <pkcs12>, and files.
+// Taken as well: dev tap / dev-type tap and lladdr (layer 2), static key mode (secret [inline] [direction], <secret>, ifconfig,
+// ifconfig-ipv6, topology, route-gateway, replay-window, no-replay, cipher none), fragment, mssfix, and the compression options in their
+// order (compress, comp-lzo, comp-noadapt, allow-compression).
+//
+// Refused with a reason: server configurations, <pkcs12>, and files.
 #pragma once
 #include "Network/Vpn/VpnSettings.hpp"
 

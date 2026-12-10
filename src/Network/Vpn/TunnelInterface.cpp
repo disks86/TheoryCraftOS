@@ -281,7 +281,7 @@ void TunnelInterface::outbound_packet(ByteView packet) {
     if (a.ipv4.is_unspecified()) return local_only();
     if (a.ipv4_prefix < 31 && d == Ipv4Address::subnet_broadcast(a.ipv4, netmask_from_length(a.ipv4_prefix))) return local_only();
   }
-  if (info.protocol == kProtocolTcp && clamp_mss(packet, mss_for(a.mtu, info.v6))) {
+  if (info.protocol == kProtocolTcp && clamp_mss(packet, mss_for(a.mss_limit(), info.v6))) {
     kernel::ScopedMutex guard(counter_lock_);
     ++counters_.mss_clamped;
   }
@@ -348,7 +348,7 @@ void TunnelInterface::deliver(ConstByteView ip_packet) {
   uint16_t mtu;
   {
     kernel::ScopedMutex guard(config_lock_);
-    mtu = addresses_.mtu;
+    mtu = addresses_.mss_limit();
   }
   if (info.protocol == kProtocolTcp && clamp_mss(packet, mss_for(mtu, info.v6))) {
     kernel::ScopedMutex guard(counter_lock_);

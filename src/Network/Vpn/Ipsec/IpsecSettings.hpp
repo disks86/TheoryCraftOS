@@ -34,18 +34,23 @@
 //                       showed (default: the IKE server's name, as for remote_id).
 //   mobike              "1" (default): MOBIKE (RFC 4555) when the server supports it: the connection survives a change of this end's
 //                       address or network (UPDATE_SA_ADDRESSES); IKE moves to the NAT-T port after IKE_SA_INIT.
-//   ipcomp              "1": IP payload compression (IPComp, RFC 3173, with DEFLATE, RFC 2394) when the server agrees: packets of 90 bytes
-//                       or more that DEFLATE makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted
-//                       traffic, which is mostly compressed already, and costs time on every packet).
+//   ipcomp              "1": IP payload compression (IPComp, RFC 3173) when the server agrees: packets of 90 bytes or more that the agreed
+//                       method makes smaller go compressed inside ESP (default "0": compression rarely helps encrypted traffic, which is
+//                       mostly compressed already, and costs time on every packet).
+//   ipcomp_transforms   the methods offered, best first: "deflate" (RFC 2394), "lzs" (RFC 2395, what Cisco devices speak). Default
+//                       "deflate,lzs".
 //   redirect            "1" (default): follow the server's redirects to another gateway (RFC 5685), in IKE_SA_INIT (checked against
 //                       this end's nonce), in IKE_AUTH (after the server's AUTH is verified) and while connected. The new gateway must
 //                       prove the same identity as the configured one; at most 5 redirects in 5 minutes.
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
+//                       Groups: modp1024 modp1536 modp2048 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only), modp3072 and
+//                       modp4096 (L2TP/IPsec only, for now).
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
-//                       AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS.
+//                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with
+//                       a 12 or 8-byte ICV ("aes256gcm12", "aes128gcm8"); ChaCha20-Poly1305 has no IKEv1 transform.
 //   force_encap         "1": UDP-encapsulate ESP (port 4500) even without a NAT (default "0").
 //   nat_t_port          the server's NAT-T port (default 4500).
 //   nat_keepalive       seconds between NAT keepalives while behind a NAT (default 20; 0: none).
@@ -68,6 +73,7 @@ constexpr const char* kEapIdentity = "eap_identity";
 constexpr const char* kEapServerName = "eap_server_name";
 constexpr const char* kMobike = "mobike";
 constexpr const char* kIpcomp = "ipcomp";
+constexpr const char* kIpcompTransforms = "ipcomp_transforms";
 constexpr const char* kRedirect = "redirect";
 constexpr const char* kIke = "ike";
 constexpr const char* kEsp = "esp";

@@ -26,6 +26,8 @@
 #include <fstream>
 #include <sstream>
 #include <memory>
+#include "Media/Lz4.hpp"
+#include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectDtls.hpp"
 #include "Network/Vpn/OpenConnect/AnyConnectProtocol.hpp"
@@ -201,6 +203,24 @@ struct OcServer {
   std::vector<uint8_t> client_cert_seen;   // the client certificate a connection proved it holds the key of
   bool reject_cookie = false;
   bool compress = false;           // compress what it sends when the client offers deflate
+  anyconnect::Compression cstp_with = anyconnect::Compression::None;   // (else) the CSTP encoding it picks, when offered
+  anyconnect::Compression dtls_with = anyconnect::Compression::None;   // the DTLS encoding it picks, when offered
+  std::string accept_encoding, dtls_accept_encoding, reconnect_address;   // what the client's CONNECT said
+  bool legacy_only = false;        // the XML sign-in is answered with an HTML page; GET gives bare <auth> forms posted as HTML forms
+  bool html_only = false;          // every sign-in request gets an HTML page
+  bool basic_auth = false;         // a 401 with WWW-Authenticate: Basic until the right Authorization comes
+  bool host_scan = false;          // the sign-in wants the CSD host scan
+  bool multiple_cert = false;
+  bool double_auth = false;        // a group "dual" that signs in twice (second-auth fields, a fixed secondary user)
+  bool noaaa_group = false;        // a group "guest" with no user and password
+  bool auth_complete = false;      // after the password: <authentication-complete/> with nothing to fill in
+  bool awaiting_complete = false;
+  bool root_error = false;         // a wrong password is answered with an <error> outside <auth>
+  std::string sso_token;           // a SAML sign-in: the form has an sso field; the reply must carry this token
+  bool session_over = false;       // a reconnect is told no session time is left
+  bool bypass = false;             // only IPv4, with X-CSTP-Client-Bypass-Protocol: true
+  std::string legacy_body, authorization_seen;
+  int basic_challenges = 0, gets = 0;
   bool dead = false;               // stops answering anything
   bool drop_udp = false;           // DTLS datagrams vanish
   bool wrong_dtls_session = false; // the DTLS server expects another session id
@@ -224,6 +244,7 @@ struct OcServer {
     std::unique_ptr<octest::TlsServer> tls;
     Bytes pending, app;
     bool cstp = false, closed = false, deflate = false;
+    anyconnect::Compression comp = anyconnect::Compression::None;
     TestDeflater deflater;
     ByteBuffer inflate_window;
     uint32_t inflate_adler = 1;
@@ -232,6 +253,8 @@ struct OcServer {
   std::vector<std::unique_ptr<Conn>> conns;
   Conn* tunnel = nullptr;
   std::unique_ptr<octest::DtlsServer> dtls;
+  anyconnect::Compression dtls_comp = anyconnect::Compression::None;
+  int dtls_compressed_in = 0, dtls_compressed_out = 0, compressed_out = 0;
   IpAddress client_udp;
   uint16_t client_udp_port = 0;
 
@@ -277,22 +300,119 @@ struct OcServer {
     for (auto& c : conns)
       if (c->tls && !c->tls->client_certificate.empty()) client_cert_seen = c->tls->client_certificate;
     if (ask_cert && client_cert_seen.empty()) x += "<client-cert-request/>\n";
+    if (multiple_cert) x += "<multiple-client-cert-request><hash-algorithm>sha256</hash-algorithm></multiple-client-cert-request>\n";
+    if (host_scan)
+      x += "<host-scan><host-scan-ticket>T1</host-scan-ticket><host-scan-token>TOK</host-scan-token><host-scan-base-uri>https://" + name +
+           "/CACHE/sdesktop/install</host-scan-base-uri><host-scan-wait-uri>/+CSCOE+/sdesktop/wait.html</host-scan-wait-uri></host-scan>\n";
+    if (root_error && !error.empty()) x += "<error>" + error + "</error>\n";
     x += "<auth id=\"main\"><title>Login</title><message>Please enter your username and password.</message>\n";
-    if (!error.empty()) x += "<error id=\"88\" param1=\"\" param2=\"\">" + error + "</error>\n";
+    if (!error.empty() && !root_error) x += "<error id=\"88\" param1=\"\" param2=\"\">" + error + "</error>\n";
+    if (!sso_token.empty())
+      x += "<sso-v2-login>https://idp.example.test/saml?req=1</sso-v2-login>\n<sso-v2-login-final>https://" + name +
+           "/+CSCOE+/saml_ac_login.html</sso-v2-login-final>\n<sso-v2-token-cookie-name>acSamlv2Token</sso-v2-token-cookie-name>\n"
+           "<sso-v2-error-cookie-name>acSamlv2Error</sso-v2-error-cookie-name>\n<sso-v2-browser-mode>embedded</sso-v2-browser-mode>\n";
     x += "<form method=\"post\" action=\"/+webvpn+/index.html\">\n";
-    if (sso) x += "<input type=\"sso\" name=\"sso-token\"/>\n";
-    x += "<input type=\"text\" name=\"username\" label=\"Username:\"></input>\n<input type=\"password\" name=\"password\" label=\"Password:\"></input>\n"
-         "<input type=\"hidden\" name=\"realm\" value=\"corp &amp; co\"/>\n"
+    if (sso || !sso_token.empty()) x += "<input type=\"sso\" name=\"sso-token\"/>\n";
+    if (sso_token.empty())
+      x += "<input type=\"text\" name=\"username\" label=\"Username:\"></input>\n<input type=\"password\" name=\"password\" label=\"Password:\"></input>\n";
+    if (double_auth)
+      x += "<input type=\"text\" name=\"secondary_username\" label=\"Second user:\" second-auth=\"1\"/>\n"
+           "<input type=\"password\" name=\"secondary_password\" label=\"Second password:\" second-auth=\"1\"/>\n";
+    x += "<input type=\"hidden\" name=\"realm\" value=\"corp &amp; co\"/>\n"
          "<select name=\"group_list\" label=\"GROUP:\">\n<option value=\"eng\"" + std::string(group == "eng" ? " selected=\"true\"" : "") +
-         ">Engineering</option>\n<option value=\"sales\"" + std::string(group == "sales" ? " selected=\"true\"" : "") + ">Sales</option>\n</select>\n"
-         "<input type=\"submit\" name=\"Login\" value=\"Login\"/>\n</form></auth>\n</config-auth>\n";
+         ">Engineering</option>\n<option value=\"sales\"" + std::string(group == "sales" ? " selected=\"true\"" : "") + ">Sales</option>\n";
+    if (double_auth)
+      x += "<option value=\"dual\" second-auth=\"1\" secondary_username=\"bob\"" + std::string(group == "dual" ? " selected=\"true\"" : "") + ">Dual</option>\n";
+    if (noaaa_group) x += "<option value=\"guest\" noaaa=\"1\"" + std::string(group == "guest" ? " selected=\"true\"" : "") + ">Guest</option>\n";
+    x += "</select>\n<input type=\"submit\" name=\"Login\" value=\"Login\"/>\n</form></auth>\n</config-auth>\n";
     return x;
+  }
+
+  static std::string form_value(const std::string& body, const std::string& name) {
+    size_t at = 0;
+    while (at <= body.size()) {
+      size_t end = body.find('&', at);
+      if (end == std::string::npos) end = body.size();
+      const std::string pair = body.substr(at, end - at);
+      const size_t eq = pair.find('=');
+      if (eq != std::string::npos && pair.substr(0, eq) == name) {
+        std::string v;
+        const std::string raw = pair.substr(eq + 1);
+        for (size_t i = 0; i < raw.size(); ++i) {
+          if (raw[i] == '+') v += ' ';
+          else if (raw[i] == '%' && i + 2 < raw.size()) {
+            v += static_cast<char>(std::stoi(raw.substr(i + 1, 2), nullptr, 16));
+            i += 2;
+          } else v += raw[i];
+        }
+        return v;
+      }
+      at = end + 1;
+    }
+    return "\x01";   // (missing)
+  }
+
+  void cookie_reply(Conn& c) {
+    uint8_t token[16];
+    random.fill(ByteView(token, 16));
+    cookie = hex_of(token, 16);
+  }
+
+  void handle_legacy(Conn& c, const std::string& line, const std::string& head, const std::string& body) {
+    if (line.rfind("GET ", 0) == 0) {
+      ++gets;
+      respond(c, "200 OK", "",
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<auth id=\"main\"><title>Login</title><message>Please enter your username and password.</message>\n"
+              "<form method=\"post\" action=\"/+webvpn+/index.html\">\n<input type=\"text\" name=\"username\" label=\"Username:\"/>\n"
+              "<input type=\"password\" name=\"password\" label=\"Password:\"/>\n<input type=\"hidden\" name=\"realm\" value=\"corp &amp; co\"/>\n"
+              "<select name=\"group_list\" label=\"GROUP:\"><option value=\"eng\" selected=\"true\">Engineering</option><option value=\"sales\">Sales</option></select>\n"
+              "<input type=\"submit\" name=\"Login\" value=\"Login\"/></form></auth>\n");
+      return;
+    }
+    legacy_body = body;
+    if (line.find("/+webvpn+/index.html") == std::string::npos || header(head, "Content-Type") != "application/x-www-form-urlencoded" ||
+        !header(head, "X-Aggregate-Auth").empty()) {
+      respond(c, "400 Bad Request", "", "");
+      return;
+    }
+    if (form_value(body, "username") != user || form_value(body, "password") != password || form_value(body, "realm") != "corp & co" ||
+        form_value(body, "group_list") != "sales") {
+      respond(c, "200 OK", "", "<auth id=\"main\"><error>Login failed.</error><form><input type=\"text\" name=\"username\"/></form></auth>");
+      return;
+    }
+    selected_group = "sales";
+    cookie_reply(c);
+    respond(c, "200 OK", "Set-Cookie: webvpn=" + cookie + "; Secure\r\n", "<auth id=\"success\"><title>SSL VPN Service</title></auth>");
   }
 
   void handle_request(Conn& c, const std::string& head, const std::string& body) {
     const std::string line = head.substr(0, head.find("\r\n"));
     requests.push_back(line);
     if (line.rfind("CONNECT ", 0) == 0) return handle_connect(c, head);
+    if (basic_auth) {
+      authorization_seen = header(head, "Authorization");
+      static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      const std::string pair = user + ":" + password;
+      std::string want = "Basic ";
+      for (size_t i = 0; i < pair.size(); i += 3) {
+        const uint32_t v = uint32_t(uint8_t(pair[i])) << 16 | (i + 1 < pair.size() ? uint32_t(uint8_t(pair[i + 1])) << 8 : 0) | (i + 2 < pair.size() ? uint8_t(pair[i + 2]) : 0);
+        want += b64[v >> 18];
+        want += b64[(v >> 12) & 63];
+        want += i + 1 < pair.size() ? b64[(v >> 6) & 63] : '=';
+        want += i + 2 < pair.size() ? b64[v & 63] : '=';
+      }
+      if (authorization_seen != want) {
+        ++basic_challenges;
+        send_tls(c, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"vpn\"\r\nContent-Length: 0\r\n\r\n");
+        return;
+      }
+    }
+    if (html_only || (legacy_only && header(head, "X-Aggregate-Auth") == "1" && body.find("type=\"logout\"") == std::string::npos)) {
+      const std::string page = "<html><body><form action=\"/+webvpn+/login\"></form></body></html>";
+      send_tls(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: " + std::to_string(page.size()) + "\r\n\r\n" + page);
+      return;
+    }
+    if (legacy_only && body.find("type=\"logout\"") == std::string::npos) return handle_legacy(c, line, head, body);
     if (header(head, "X-Aggregate-Auth") != "1" || header(head, "X-Transcend-Version") != "1") {
       respond(c, "400 Bad Request", "", "");
       return;
@@ -327,11 +447,43 @@ struct OcServer {
         return;
       }
       const std::string group = between(body, "<group-select>", "</group-select>");
-      if (body.find("<password>") != std::string::npos && body.find("<username>") != std::string::npos) {
+      if (header(head, "Content-Type") != "application/xml; charset=utf-8" ||
+          body.find("<capabilities>\n<auth-method>single-sign-on-v2</auth-method>") == std::string::npos) {
+        respond(c, "400 Bad Request", "", "");
+        return;
+      }
+      if (!sso_token.empty()) {
+        if (between(body, "<sso-token>", "</sso-token>") != sso_token || body.find("<username>") != std::string::npos) {
+          respond(c, "200 OK", "", form(group, "SSO failed."));
+          return;
+        }
+      } else if (group == "guest" && noaaa_group) {
+        if (body.find("<username>") != std::string::npos || body.find("<password>") != std::string::npos) {
+          respond(c, "400 Bad Request", "", "");
+          return;
+        }
+      } else if (awaiting_complete) {
+        awaiting_complete = false;
+      } else if (body.find("<password>") != std::string::npos && body.find("<username>") != std::string::npos) {
+        // (the second-auth fields go with the dual group only, and then they must be right)
+        const bool second = body.find("<secondary_username>") != std::string::npos;
+        if (second != (group == "dual") || (second && (between(body, "<secondary_username>", "</secondary_username>") != "bob" ||
+                                                      between(body, "<secondary_password>", "</secondary_password>") != "second"))) {
+          respond(c, "200 OK", "", form(group, "Login failed."));
+          return;
+        }
         if (between(body, "<username>", "</username>") != user || between(body, "<password>", "</password>") != password ||
             between(body, "<realm>", "</realm>") != "corp &amp; co") {
           if (fail_with_401) respond(c, "401 Unauthorized", "", "");
           else respond(c, "200 OK", "", form(group, "Login failed."));
+          return;
+        }
+        if (auth_complete) {
+          auth_complete = false;
+          awaiting_complete = true;
+          respond(c, "200 OK", "",
+                  "<?xml version=\"1.0\"?>\n<config-auth client=\"vpn\" type=\"auth-request\">\n<opaque is-for=\"sg\"><config-hash>1595829378234</config-hash></opaque>\n"
+                  "<auth id=\"main\"><message>Checking...</message><authentication-complete/></auth></config-auth>\n");
           return;
         }
         if (group == "sales" && otp_for_sales) {
@@ -346,9 +498,7 @@ struct OcServer {
         return;
       }
       selected_group = group;
-      uint8_t token[16];
-      random.fill(ByteView(token, 16));
-      cookie = hex_of(token, 16);
+      cookie_reply(c);
       respond(c, "200 OK", "Set-Cookie: webvpn=" + cookie + "; Secure\r\n",
               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config-auth client=\"vpn\" type=\"complete\" aggregate-auth-version=\"2\">\n"
               "<session-id>1</session-id>\n<session-token>" + cookie + "</session-token>\n"
@@ -369,18 +519,32 @@ struct OcServer {
     if (tunnel && tunnel != &c) tunnel->closed = true;   // (a new tunnel replaces the old one, as ocserv does)
     tunnel = &c;
     c.cstp = true;
-    offered_deflate = header(head, "X-CSTP-Accept-Encoding").find("deflate") != std::string::npos;
+    accept_encoding = header(head, "X-CSTP-Accept-Encoding");
+    dtls_accept_encoding = header(head, "X-DTLS-Accept-Encoding");
+    reconnect_address = header(head, "X-CSTP-Address");
+    offered_deflate = accept_encoding.find("deflate") != std::string::npos;
     offered_psk = header(head, "X-DTLS-CipherSuite").find("PSK-NEGOTIATE") != std::string::npos;
     c.deflate = compress && offered_deflate;
+    c.comp = c.deflate ? anyconnect::Compression::Deflate : anyconnect::Compression::None;
+    if (!c.deflate && cstp_with != anyconnect::Compression::None && accept_encoding.find(anyconnect::compression_name(cstp_with)) != std::string::npos)
+      c.comp = cstp_with;
+    c.deflate = c.comp == anyconnect::Compression::Deflate;
     std::string h = "HTTP/1.1 200 CONNECTED\r\nX-CSTP-Version: 1\r\nX-CSTP-Server-Name: ocserv-test\r\nX-CSTP-Address: 10.99.0.2\r\n"
-                    "X-CSTP-Netmask: 255.255.255.0\r\nX-CSTP-Address-IP6: fd99::2/64\r\nX-CSTP-DNS: 10.99.0.1\r\nX-CSTP-DNS: fd99::1\r\n"
+                    "X-CSTP-Netmask: 255.255.255.0\r\n";
+    if (!bypass) h += "X-CSTP-Address-IP6: fd99::2/64\r\n";
+    else h += "X-CSTP-Client-Bypass-Protocol: true\r\nX-CSTP-Split-Exclude: 0.0.0.0/255.255.255.255\r\n";
+    if (session_over && connects > 1) h += "X-CSTP-Session-Timeout-Remaining: 0\r\n";
+    h += "X-CSTP-DNS: 10.99.0.1\r\nX-CSTP-DNS: fd99::1\r\n"
                     "X-CSTP-Default-Domain: corp.example\r\nX-CSTP-Split-Include: 10.99.0.0/255.255.255.0\r\nX-CSTP-Split-Include: 172.16.0.0/12\r\n"
                     "X-CSTP-Split-Include-IP6: fd99::/64\r\nX-CSTP-Split-Exclude: 10.99.0.200/255.255.255.255\r\nX-CSTP-Split-DNS: corp.example\r\n"
                     "X-CSTP-Banner: Authorized use only\r\nX-CSTP-MTU: 1400\r\nX-CSTP-Base-MTU: 1500\r\n";
     h += "X-CSTP-DPD: " + std::to_string(dpd) + "\r\nX-CSTP-Keepalive: " + std::to_string(keepalive) + "\r\n";
     h += "X-CSTP-Disconnected-Timeout: " + std::to_string(disconnected) + "\r\nX-CSTP-Idle-Timeout: none\r\nX-CSTP-Session-Timeout: 86400\r\n";
     if (rekey) h += "X-CSTP-Rekey-Time: " + std::to_string(rekey) + "\r\nX-CSTP-Rekey-Method: new-tunnel\r\n";
-    if (c.deflate) h += "X-CSTP-Content-Encoding: deflate\r\n";
+    if (c.comp != anyconnect::Compression::None) h += std::string("X-CSTP-Content-Encoding: ") + anyconnect::compression_name(c.comp) + "\r\n";
+    dtls_comp = anyconnect::Compression::None;
+    if (dtls_with != anyconnect::Compression::None && dtls_accept_encoding.find(anyconnect::compression_name(dtls_with)) != std::string::npos)
+      dtls_comp = dtls_with;
     dtls.reset();
     const std::string master_hex = header(head, "X-DTLS-Master-Secret");
     uint8_t master[48];
@@ -392,6 +556,7 @@ struct OcServer {
       memcpy(expected, sid, 32);
       if (wrong_dtls_session) expected[0] ^= 1;
       h += "X-DTLS-Port: 443\r\nX-DTLS-Keepalive: 20\r\nX-DTLS-DPD: 30\r\nX-DTLS-MTU: 1390\r\nX-DTLS-Rekey-Method: none\r\n";
+      if (dtls_comp != anyconnect::Compression::None) h += std::string("X-DTLS-Content-Encoding: ") + anyconnect::compression_name(dtls_comp) + "\r\n";
       if (dtls_mode == DtlsMode::Legacy09) {
         h += "X-DTLS-Session-ID: " + hex_of(sid, 32) + "\r\nX-DTLS-CipherSuite: " + (legacy_suite == 0x002F ? "AES128-SHA" : "AES256-SHA") + "\r\n";
         dtls->configure_resume(0x0100, legacy_suite, expected, master);
@@ -430,6 +595,16 @@ struct OcServer {
         break;
       case 8: {
         ++compressed_seen;
+        if (c.comp == anyconnect::Compression::Lzs || c.comp == anyconnect::Compression::Lz4) {
+          ByteBuffer out(alloc);
+          const bool ok = c.comp == anyconnect::Compression::Lzs ? media::lzs_decompress(octest::cv(payload), &out, 65536)
+                                                                  : media::lz4_block_decompress(octest::cv(payload), &out, 65536);
+          CHECK(ok && payload.size() < out.size());
+          CHECK(out.size() >= anyconnect::PacketCompressor::kMinPacket);
+          bed.tunnel_b.deliver(out.view());
+          break;
+        }
+        CHECK(c.comp == anyconnect::Compression::Deflate);
         assert(payload.size() > 4);
         ByteBuffer out(alloc);
         out.append(c.inflate_window.view());
@@ -546,6 +721,15 @@ struct OcServer {
         if (a[0] == 0) {
           ++dtls_packets_in;
           bed.tunnel_b.deliver(octest::cv(payload));
+        } else if (a[0] == 8) {
+          ++dtls_packets_in;
+          ++dtls_compressed_in;
+          ByteBuffer out(alloc);
+          const bool ok = dtls_comp == anyconnect::Compression::Lzs ? media::lzs_decompress(octest::cv(payload), &out, 65536)
+                        : dtls_comp == anyconnect::Compression::Lz4 ? media::lz4_block_decompress(octest::cv(payload), &out, 65536)
+                                                                    : false;
+          CHECK(ok);
+          if (ok) bed.tunnel_b.deliver(out.view());
         } else if (a[0] == 3) {
           Bytes answer = {4};
           dtls->send_application(octest::cv(answer));
@@ -564,20 +748,51 @@ struct OcServer {
     }
   }
 
+  Bytes packet_;
   // An inner packet for the client: over DTLS when it is up, else CSTP (compressed when agreed).
   bool send_packet(ConstByteView p) {
     if (dead) return false;
     const Bytes packet(p.data(), p.data() + p.size());
+    auto stateless = [&](anyconnect::Compression kind, Bytes* out) {
+      if (packet.size() < 40 || kind == anyconnect::Compression::None) return false;
+      ByteBuffer b(alloc);
+      bool ok = false;
+      if (kind == anyconnect::Compression::Lzs) {
+        auto z = std::make_unique<media::LzsCompressor>();
+        ok = z->compress(octest::cv(packet), &b);
+      } else if (kind == anyconnect::Compression::Lz4) {
+        auto z = std::make_unique<media::Lz4Compressor>();
+        ok = z->compress(octest::cv(packet), &b);
+      }
+      if (!ok || b.size() >= packet.size()) return false;
+      out->assign(b.view().data(), b.view().data() + b.size());
+      return true;
+    };
     if (dtls && dtls->established() && !drop_udp) {
-      Bytes d = {0};
-      d.insert(d.end(), packet.begin(), packet.end());
+      Bytes d = {0}, z;
+      if (stateless(dtls_comp, &z)) {
+        d[0] = 8;
+        packet_ = z;
+        ++dtls_compressed_out;
+      } else {
+        packet_ = packet;
+      }
+      d.insert(d.end(), packet_.begin(), packet_.end());
       dtls->send_application(octest::cv(d));
       for (const Bytes& out : dtls->take_datagrams()) udp->send_to_ip(client_udp, client_udp_port, octest::cv(out));
       return true;
     }
     if (!tunnel) return false;
-    if (tunnel->deflate) send_cstp(*tunnel, 8, tunnel->deflater.compress(packet));
-    else send_cstp(*tunnel, 0, packet);
+    Bytes z;
+    if (tunnel->deflate) {
+      send_cstp(*tunnel, 8, tunnel->deflater.compress(packet));
+      ++compressed_out;
+    } else if (stateless(tunnel->comp, &z)) {
+      send_cstp(*tunnel, 8, z);
+      ++compressed_out;
+    } else {
+      send_cstp(*tunnel, 0, packet);
+    }
     serve_conn(*tunnel);
     return true;
   }
@@ -741,10 +956,11 @@ static void test_psk_and_deflate() {
   CHECK(n.bed.echo(10000));
   n.finish();
 
-  // deflate, DTLS off: both directions compressed, the server's packets reaching back into earlier ones
+  // deflate ("all"), DTLS off: both directions compressed, the packets of each reaching back into earlier ones
   Fixture d;
   d.server.compress = true;
   (void)d.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+  (void)d.profile.settings.set(openconnect_keys::kCompression, "all");
   CHECK(d.connect());
   if (d.client->state() != TunnelState::Up) return;
   CHECK(d.server.offered_deflate);
@@ -762,9 +978,246 @@ static void test_psk_and_deflate() {
   o.server.compress = true;
   (void)o.profile.settings.set(openconnect_keys::kCompression, "0");
   CHECK(o.connect());
-  CHECK(!o.server.offered_deflate);
+  CHECK(!o.server.offered_deflate && o.server.accept_encoding.empty() && o.server.dtls_accept_encoding.empty());
   CHECK(o.bed.echo(5000));
   o.finish();
+
+  // the default (openconnect's "stateless"): deflate is not offered, so a server that wants it sends plain packets
+  Fixture s;
+  s.server.compress = true;
+  (void)s.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+  CHECK(s.connect());
+  CHECK(!s.server.offered_deflate && s.server.accept_encoding == "oc-lz4,lzs");
+  CHECK(s.bed.echo(5000) && s.server.compressed_seen == 0);
+  s.finish();
+}
+
+// ---------------------------------------------------------------- LZS and LZ4 on CSTP and DTLS
+
+static void test_stateless_compression() {
+  using anyconnect::Compression;
+  for (Compression kind : {Compression::Lzs, Compression::Lz4}) {
+    // CSTP (DTLS off)
+    Fixture f;
+    f.server.cstp_with = kind;
+    (void)f.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+    CHECK(f.connect());
+    if (f.client->state() != TunnelState::Up) continue;
+    CHECK(f.server.accept_encoding == "oc-lz4,lzs" && f.server.dtls_accept_encoding.empty());
+    CHECK(str(f.client->description()).find(anyconnect::compression_name(kind)) != std::string::npos);
+    CHECK(f.bed.echo(3000) && f.bed.echo(20000, true));
+    CHECK(f.server.compressed_seen > 5 && f.server.compressed_out > 5);
+    CHECK(f.server.cstp_packets_in > 0);   // (the small ones go as they are)
+    f.finish();
+
+    // DTLS (legacy 0.9 and PSK): the datagrams compressed the same way, CSTP plain
+    for (DtlsMode mode : {DtlsMode::Legacy09, DtlsMode::Psk}) {
+      Fixture d(mode == DtlsMode::Psk);
+      d.server.dtls_mode = mode;
+      d.server.dtls_with = kind;
+      CHECK(d.connect());
+      if (d.client->state() != TunnelState::Up) continue;
+      CHECK(d.server.dtls_accept_encoding == "oc-lz4,lzs");
+      CHECK(d.dtls_up());
+      CHECK(d.bed.echo(3000) && d.bed.echo(20000, true));
+      CHECK(d.server.dtls_compressed_in > 5 && d.server.dtls_compressed_out > 5);
+      const std::string want = std::string(", ") + anyconnect::compression_name(kind);
+      CHECK(str(d.client->description()).rfind(want) == str(d.client->description()).size() - want.size());
+      d.finish();
+    }
+  }
+  {  // "all" offers deflate too, on CSTP only
+    Fixture f;
+    (void)f.profile.settings.set(openconnect_keys::kCompression, "all");
+    CHECK(f.connect());
+    CHECK(f.server.accept_encoding == "oc-lz4,lzs,deflate" && f.server.dtls_accept_encoding == "oc-lz4,lzs");
+    f.finish();
+  }
+  {  // a setting that is not one
+    Fixture f;
+    (void)f.profile.settings.set(openconnect_keys::kCompression, "zip");
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Configuration);
+  }
+}
+
+// ---------------------------------------------------------------- the other sign-in forms
+
+static void test_sign_in_forms() {
+  {  // the legacy sign-in: the XML is answered with HTML, so a GET and the bare <auth> form posted as an HTML form
+    Fixture f;
+    f.server.legacy_only = true;
+    CHECK(f.connect());
+    CHECK(f.server.gets == 1 && has_log(f.bed.logs, "trying the legacy sign-in"));
+    CHECK(f.server.legacy_body.find("username=alice&password=secret&realm=corp+%26+co&group_list=sales") == 0);
+    CHECK(f.server.legacy_body.find("Login") == std::string::npos);
+    CHECK(f.bed.echo(5000));
+    f.finish();
+    CHECK(f.server.logouts == 1);
+  }
+  {  // only a web page: Unsupported, saying so
+    Fixture f;
+    f.server.html_only = true;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Unsupported && str(f.client->error_text()).find("HTML login page") != std::string::npos);
+  }
+  {  // HTTP Basic authentication in front of the sign-in
+    Fixture f;
+    f.server.basic_auth = true;
+    CHECK(f.connect());
+    CHECK(f.server.basic_challenges == 1 && f.server.authorization_seen.rfind("Basic ", 0) == 0);
+    f.finish();
+    Fixture w;
+    w.server.basic_auth = true;
+    w.bed.secrets.secrets["password"] = "wrong";
+    CHECK(!w.connect());
+    CHECK(w.client->error() == TunnelError::Authentication && w.server.basic_challenges == 2);
+  }
+  {  // a host scan, and the multiple-certificate sign-in: Unsupported, saying which
+    Fixture f;
+    f.server.host_scan = true;
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Unsupported && str(f.client->error_text()).find("host scan") != std::string::npos);
+    Fixture m;
+    m.server.multiple_cert = true;
+    CHECK(!m.connect());
+    CHECK(m.client->error() == TunnelError::Unsupported && str(m.client->error_text()).find("multiple-certificate") != std::string::npos);
+  }
+  {  // a group that signs in twice: the second user comes from the group, the second password is asked
+    Fixture f;
+    f.server.double_auth = true;
+    (void)f.profile.settings.set(openconnect_keys::kGroup, "Dual");
+    f.bed.secrets.answers["Second password:"] = "second";
+    CHECK(f.connect());
+    CHECK(f.server.selected_group == "dual");
+    bool asked_user = false;
+    for (auto& q : f.bed.secrets.asked) asked_user |= q == "ask:Second user:";
+    CHECK(!asked_user);
+    f.finish();
+    // the preselected group does not: the second-auth fields stay out of the reply
+    Fixture e;
+    e.server.double_auth = true;
+    e.server.otp_for_sales = false;
+    (void)e.profile.settings.set(openconnect_keys::kGroup, "");
+    CHECK(e.connect());
+    CHECK(e.server.selected_group == "eng");
+    e.finish();
+  }
+  {  // a group without user and password
+    Fixture f;
+    f.server.noaaa_group = true;
+    (void)f.profile.settings.set(openconnect_keys::kGroup, "guest");
+    CHECK(f.connect());
+    CHECK(f.server.selected_group == "guest");
+    bool asked_password = false;
+    for (auto& q : f.bed.secrets.asked) asked_password |= q == "password";
+    CHECK(!asked_password);
+    f.finish();
+  }
+  {  // <authentication-complete/>: posted with nothing to fill in
+    Fixture f;
+    f.server.auth_complete = true;
+    f.server.otp_for_sales = false;
+    CHECK(f.connect());
+    CHECK(f.server.auth_rounds == 2);
+    f.finish();
+  }
+  {  // an <error> outside <auth>
+    Fixture f;
+    f.server.root_error = true;
+    f.bed.secrets.secrets["password"] = "wrong";
+    CHECK(!f.connect());
+    CHECK(f.client->error() == TunnelError::Authentication && str(f.client->error_text()).find("Login failed.") != std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------- SAML single sign-on
+
+static void test_single_sign_on() {
+  const std::string asked = "https://idp.example.test/saml?req=1|https://vpn.example.test/+CSCOE+/saml_ac_login.html|acSamlv2Token|acSamlv2Error";
+  {  // the browser signs in and gives the token
+    Fixture f;
+    f.server.sso_token = "C0FFEE42";
+    f.server.otp_for_sales = false;
+    f.bed.secrets.web_result = WebSignInResult::Done;
+    f.bed.secrets.web_value = "C0FFEE42";
+    CHECK(f.connect());
+    CHECK(f.bed.secrets.web_asked.size() == 1 && f.bed.secrets.web_asked[0] == asked);
+    bool asked_password = false;
+    for (auto& q : f.bed.secrets.asked) asked_password |= q == "password";
+    CHECK(!asked_password);
+    CHECK(f.bed.echo(3000));
+    f.finish();
+  }
+  {  // no browser: the token is asked for (a pasted "name=value" is taken apart)
+    Fixture f;
+    f.server.sso_token = "C0FFEE42";
+    f.server.otp_for_sales = false;
+    f.bed.secrets.answers["Please enter your username and password."] = " acSamlv2Token=C0FFEE42 ";
+    CHECK(f.connect());
+    CHECK(has_log(f.bed.logs, "asking for its token"));
+    f.finish();
+  }
+  {  // cancelled, refused, a wrong token, and turned off
+    Fixture c;
+    c.server.sso_token = "C0FFEE42";
+    c.bed.secrets.web_result = WebSignInResult::Cancelled;
+    CHECK(!c.connect());
+    CHECK(c.client->error() == TunnelError::Cancelled);
+    Fixture r;
+    r.server.sso_token = "C0FFEE42";
+    r.bed.secrets.web_result = WebSignInResult::Refused;
+    r.bed.secrets.web_value = "account locked";
+    CHECK(!r.connect());
+    CHECK(r.client->error() == TunnelError::Authentication && str(r.client->error_text()).find("account locked") != std::string::npos);
+    Fixture w;
+    w.server.sso_token = "C0FFEE42";
+    w.bed.secrets.web_result = WebSignInResult::Done;
+    w.bed.secrets.web_value = "BADBAD";
+    CHECK(!w.connect());
+    CHECK(w.client->error() == TunnelError::Authentication && str(w.client->error_text()).find("SSO failed.") != std::string::npos);
+    Fixture o;
+    o.server.sso_token = "C0FFEE42";
+    o.bed.secrets.web_result = WebSignInResult::Done;
+    (void)o.profile.settings.set(openconnect_keys::kSingleSignOn, "0");
+    CHECK(!o.connect());
+    CHECK(o.client->error() == TunnelError::Unsupported && o.bed.secrets.web_asked.empty());
+  }
+}
+
+// ---------------------------------------------------------------- what the CONNECT answer may say
+
+static void test_connect_options() {
+  {  // IPv4 only, client bypass: IPv6 goes around the tunnel; local LAN access is allowed
+    Fixture f;
+    f.server.bypass = true;
+    (void)f.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+    CHECK(f.connect());
+    const TunnelAddresses& t = f.client->addresses();
+    bool v6_out = false;
+    for (uint32_t i = 0; i < t.excluded_count; ++i) v6_out |= t.excluded[i].address.v6 && t.excluded[i].length == 0;
+    CHECK(v6_out && t.excluded_count == 2);
+    CHECK(has_log(f.bed.logs, "IPv6 goes around the tunnel") && has_log(f.bed.logs, "allows local network access"));
+    CHECK(f.bed.echo(3000));
+    f.finish();
+  }
+  {  // a reconnect asks for the address it had; a session with no time left ends it
+    Fixture f;
+    (void)f.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+    CHECK(f.connect());
+    CHECK(f.server.reconnect_address.empty());
+    f.server.drop_tcp();
+    CHECK(f.bed.run_until([&] { return f.client->statistics().rekeys == 1; }, 15000));
+    CHECK(f.server.reconnect_address == "10.99.0.2");
+    f.finish();
+    Fixture o;
+    o.server.session_over = true;
+    (void)o.profile.settings.set(openconnect_keys::kDisableDtls, "1");
+    CHECK(o.connect());
+    o.server.drop_tcp();
+    CHECK(o.bed.run_until([&] { return tunnel_finished(o.client->state()); }, 15000));
+    CHECK(o.client->state() == TunnelState::Failed && o.client->error() == TunnelError::Authentication);
+  }
 }
 
 // ---------------------------------------------------------------- server identity
@@ -863,11 +1316,11 @@ static void test_auth_failures() {
     CHECK(!f.connect());
     CHECK(f.client->error() == TunnelError::Configuration);
   }
-  {  // single sign-on only
+  {  // a single sign-on field without the addresses it needs
     Fixture f;
     f.server.sso = true;
     CHECK(!f.connect());
-    CHECK(f.client->error() == TunnelError::Unsupported);
+    CHECK(f.client->error() == TunnelError::Protocol);
   }
   {  // the server asks for a certificate; there is none: <client-cert-fail/> and the password form
     Fixture f;
@@ -1033,7 +1486,69 @@ static void test_parsers() {
     if (parse_auth_message(StringView(s.data(), s.size()), &m)) {
       String reply(a);
       (void)build_auth_reply(ClientIdentity{"v", "p"}, m, "", &reply);
+      (void)build_form_post(m, "g", &reply);
     }
+  });
+  // the other forms: SAML, groups that sign in twice, a host scan, the profile manifest, a bare legacy <auth>
+  server.sso_token = "T";
+  server.double_auth = server.noaaa_group = server.host_scan = true;
+  const std::string rich = server.form("dual", "").substr(0, server.form("dual", "").size() - 15) +
+                           "<config client=\"vpn\" type=\"private\"><vpn-profile-manifest><vpn rev=\"1.0\"><file type=\"profile\" service-type=\"user\">"
+                           "<uri>/CACHE/stc/profiles/corp.xml</uri><hash type=\"sha1\">00</hash></file></vpn></vpn-profile-manifest></config>\n</config-auth>\n";
+  {
+    AuthMessage m(a);
+    CHECK(parse_auth_message(StringView(rich.c_str()), &m));
+    CHECK(str(m.sso_login.view()) == "https://idp.example.test/saml?req=1" && str(m.sso_token_cookie.view()) == "acSamlv2Token");
+    CHECK(str(m.sso_login_final.view()).find("saml_ac_login.html") != std::string::npos && str(m.sso_browser_mode.view()) == "embedded");
+    CHECK(m.host_scan && str(m.host_scan_ticket.view()) == "T1" && str(m.host_scan_wait_uri.view()) == "/+CSCOE+/sdesktop/wait.html");
+    CHECK(str(m.profile_uri.view()) == "/CACHE/stc/profiles/corp.xml");
+    CHECK(str(m.form_method.view()) == "post" && str(m.form_action.view()) == "/+webvpn+/index.html");
+    const FormField* group = nullptr;
+    int second = 0;
+    for (auto& f : m.fields) {
+      if (f->name.view().equals("group_list")) group = f.get();
+      second += f->second_auth;
+    }
+    CHECK(second == 2 && group && group->options.count() == 4);
+    if (group && group->options.count() == 4) {
+      CHECK(group->options[2]->second_auth && str(group->options[2]->secondary_username.view()) == "bob" && group->options[2]->selected);
+      CHECK(group->options[3]->noaaa && !group->options[3]->second_auth);
+    }
+    (void)m.fields[0]->value.assign("tok");
+    String reply(a);
+    CHECK(build_auth_reply(ClientIdentity{"v9.12", "win"}, m, "", &reply));
+    CHECK(str(reply.view()).find("<sso-token>tok</sso-token>") != std::string::npos);
+    CHECK(str(reply.view()).find("<capabilities>\n<auth-method>single-sign-on-v2</auth-method>\n</capabilities>") != std::string::npos);
+    m.fields[0]->skipped = true;
+    CHECK(build_auth_reply(ClientIdentity{"v9.12", "win", false}, m, "", &reply));
+    CHECK(str(reply.view()).find("sso-token") == std::string::npos && str(reply.view()).find("capabilities") == std::string::npos);
+  }
+  fuzz(rich, 2000, [&](const std::string& s) {
+    AuthMessage m(a);
+    (void)parse_auth_message(StringView(s.data(), s.size()), &m);
+  });
+  const std::string legacy = "<?xml version=\"1.0\"?><auth id=\"main\"><message>Hi</message><form method=\"post\" action=\"/x\">"
+                             "<input type=\"text\" name=\"username\"/><input type=\"password\" name=\"pass word\"/>"
+                             "<select name=\"group_list\"><option>A &amp; B</option></select></form></auth>";
+  {
+    AuthMessage m(a);
+    CHECK(parse_auth_message(StringView(legacy.c_str()), &m) && m.legacy && m.has_auth && m.fields.count() == 3);
+    (void)m.fields[0]->value.assign("al ice@x");
+    (void)m.fields[1]->value.assign("p=&%");
+    (void)m.fields[2]->value.assign("A & B");
+    String post(a);
+    CHECK(build_form_post(m, "", &post));
+    CHECK(str(post.view()) == "username=al+ice%40x&pass+word=p%3D%26%25&group_list=A+%26+B");
+    CHECK(build_form_post(m, "C", &post) && str(post.view()).find("&group_list=C") != std::string::npos);
+    String b64(a);
+    CHECK(append_base64(&b64, StringView("alice:secret").bytes()) && str(b64.view()) == "YWxpY2U6c2VjcmV0");
+    b64.clear();
+    CHECK(append_base64(&b64, StringView("ab").bytes()) && str(b64.view()) == "YWI=");
+  }
+  fuzz(legacy, 2000, [&](const std::string& s) {
+    AuthMessage m(a);
+    String post(a);
+    if (parse_auth_message(StringView(s.data(), s.size()), &m)) (void)build_form_post(m, "", &post);
   });
   // HTTP heads and chunked bodies
   const std::string head = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nSet-Cookie: webvpn=ABC; path=/\r\nConnection: close\r\n\r\n";
@@ -1086,12 +1601,36 @@ static void test_parsers() {
     apply_connect_header("X-CSTP-Split-Include", "10.0.0.0/8", &q, nullptr, nullptr);
     finish_connect_parameters(&q);
     CHECK(!q.addresses.default_route && q.addresses.route_count == 2 && q.addresses.routes[1].address.v6 && q.addresses.routes[1].length == 0);
+    // compression, the DTLS 1.2 names, local LAN access, client bypass, the session left
+    CstpParameters c;
+    apply_connect_header("X-CSTP-Address", "10.1.2.3", &c, nullptr, nullptr);
+    apply_connect_header("X-CSTP-Content-Encoding", "oc-lz4", &c, nullptr, nullptr);
+    apply_connect_header("X-DTLS12-Content-Encoding", "lzs", &c, nullptr, nullptr);
+    apply_connect_header("X-DTLS12-MTU", "1300", &c, nullptr, nullptr);
+    apply_connect_header("X-CSTP-Split-Exclude", "0.0.0.0/255.255.255.255", &c, nullptr, nullptr);
+    apply_connect_header("X-CSTP-Client-Bypass-Protocol", "true", &c, nullptr, nullptr);
+    apply_connect_header("X-CSTP-Session-Timeout-Remaining", "3600", &c, nullptr, nullptr);
+    apply_connect_header("X-CSTP-Post-Auth-XML", "<config-auth/>", &c, nullptr, nullptr);
+    finish_connect_parameters(&c);
+    CHECK(c.compression == Compression::Lz4 && c.dtls_compression == Compression::Lzs && c.dtls_mtu == 1300 && !c.unknown_dtls_encoding);
+    CHECK(c.local_lan && c.client_bypass && c.addresses.excluded_count == 1 && c.addresses.excluded[0].address.v6 && c.addresses.excluded[0].length == 0);
+    CHECK(c.has_session_remaining && c.session_timeout_remaining == 3600 && c.post_auth_xml && !c.bad_header);
+    CstpParameters d;
+    apply_connect_header("X-CSTP-Content-Encoding", "bzip2", &d, nullptr, nullptr);
+    apply_connect_header("X-DTLS-Content-Encoding", "deflate", &d, nullptr, nullptr);
+    CHECK(d.unknown_encoding && d.unknown_dtls_encoding && d.compression == Compression::None);
+    String accept(a);
+    CHECK(append_accept_encoding(&accept, kOfferLzs | kOfferLz4 | kOfferDeflate) && str(accept.view()) == "oc-lz4,lzs,deflate");
+    accept.clear();
+    CHECK(append_accept_encoding(&accept, kOfferLzs) && str(accept.view()) == "lzs");
   }
   const char* names[] = {"X-CSTP-Address", "X-CSTP-Netmask", "X-CSTP-Address-IP6", "X-CSTP-DNS", "X-CSTP-Split-Include", "X-CSTP-Split-Exclude-IP6",
-                         "X-CSTP-Default-Domain", "X-DTLS-Session-ID", "X-DTLS-App-ID", "X-DTLS-Port", "X-CSTP-MTU", "X-DTLS-CipherSuite"};
+                         "X-CSTP-Default-Domain", "X-DTLS-Session-ID", "X-DTLS-App-ID", "X-DTLS-Port", "X-CSTP-MTU", "X-DTLS-CipherSuite",
+                         "X-CSTP-Split-Exclude", "X-CSTP-Session-Timeout-Remaining", "X-DTLS12-Content-Encoding", "X-CSTP-Content-Encoding"};
   const char* values[] = {"10.99.0.2", "255.255.255.0", "fd99::2/64", "10.99.0.1", "10.0.0.0/255.0.0.0", "fd00::/8", "corp.example",
-                          "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff", "0011", "443", "1400", "AES256-SHA"};
-  for (int i = 0; i < 12; ++i) {
+                          "00112233445566778899AABBCCDDEEFF00112233445566778899aabbccddeeff", "0011", "443", "1400", "AES256-SHA",
+                          "0.0.0.0/255.255.255.255", "3600", "oc-lz4", "lzs"};
+  for (int i = 0; i < 16; ++i) {
     fuzz(values[i], 300, [&](const std::string& s) {
       CstpParameters p;
       apply_connect_header(names[i], StringView(s.data(), s.size()), &p, nullptr, nullptr);
@@ -1117,22 +1656,79 @@ static void test_parsers() {
     CstpDeflate sender(a), receiver(a);
     TestDeflater server_side;
     Bytes last;
+    CstpDeflate ours(a);   // (decompresses the sender's stream)
+    size_t first_size = 0, last_size = 0;
     for (int i = 0; i < 40; ++i) {
       Bytes packet(200 + i * 30);
       for (size_t k = 0; k < packet.size(); ++k) packet[k] = static_cast<uint8_t>((k % 50) + (i % 3));
       ByteBuffer compressed(a), out(a);
       CHECK(sender.compress(octest::cv(packet), &compressed));
+      if (i % 7 == 3) {   // (one not sent after all: the stream must not count it)
+        CHECK(sender.compress(octest::cv(packet), &compressed));
+      }
       sender.commit(octest::cv(packet), &compressed);
-      // (media's inflate of our packet alone)
+      // the sync flush ends every packet, then the checksum
+      CHECK(compressed.size() > 8 && compressed.view()[compressed.size() - 8] == 0 && compressed.view()[compressed.size() - 7] == 0 &&
+            compressed.view()[compressed.size() - 6] == 0xFF && compressed.view()[compressed.size() - 5] == 0xFF);
       ByteBuffer plain(a);
-      CHECK(media::inflate_message(compressed.view().first(compressed.size() - 4), &plain, 65536));
+      CHECK(ours.decompress(compressed.view(), &plain, 65536));
       CHECK(plain.size() == packet.size() && memcmp(plain.view().data(), packet.data(), packet.size()) == 0);
+      if (i == 0) first_size = compressed.size();
+      last_size = compressed.size();
       const Bytes theirs = server_side.compress(packet);
       CHECK(receiver.decompress(octest::cv(theirs), &out, 65536));
       CHECK(out.size() == packet.size() && memcmp(out.view().data(), packet.data(), packet.size()) == 0);
       last = theirs;
     }
     CHECK(server_side.cross_matches > 10);
+    CHECK(last_size < first_size);   // (a later, longer packet costs less: it reaches back into the ones before)
+    {  // the stream deflater alone: a skipped (uncommitted) message, incompressible data stored, matches across messages
+      media::StreamDeflater z(a, 12);
+      ByteBuffer history(a), msg(a);
+      uint32_t seed = 7;
+      for (int i = 0; i < 30; ++i) {
+        Bytes m(i % 5 == 4 ? 1500 : 100 + i * 11);
+        for (size_t k = 0; k < m.size(); ++k) {
+          seed = seed * 1103515245 + 12345;
+          m[k] = i % 5 == 4 ? static_cast<uint8_t>(seed >> 16) : static_cast<uint8_t>("the quick brown fox "[k % 20]);
+        }
+        CHECK(z.compress(octest::cv(m), &msg));
+        if (i % 6 == 5) continue;   // (never sent)
+        z.commit();
+        if (i % 5 == 4) CHECK(msg.size() <= m.size() + 10);
+        ByteBuffer out(a);
+        CHECK(out.append(history.view()));
+        const uint64_t h = out.size();
+        CHECK(media::inflate_message(msg.view(), &out, 1 << 20, h));   // (no checksum: that is CstpDeflate's)
+        CHECK(out.size() - h == m.size() && memcmp(out.view().data() + h, m.data(), m.size()) == 0);
+        const uint64_t keep = out.size() < 4096 ? out.size() : 4096;
+        history.clear();
+        CHECK(history.append(out.view().subview(out.size() - keep)));
+      }
+      Bytes huge(media::StreamDeflater::kMaxInput + 1);
+      CHECK(!z.compress(octest::cv(huge), &msg));
+    }
+    {  // LZS and LZ4 packets: round trips, short packets left alone, damage refused without a crash
+      anyconnect::PacketCompressor pc(a);
+      for (anyconnect::Compression kind : {anyconnect::Compression::Lzs, anyconnect::Compression::Lz4}) {
+        Bytes packet(1200);
+        for (size_t k = 0; k < packet.size(); ++k) packet[k] = static_cast<uint8_t>(k % 37 == 0 ? k : 'a' + k % 7);
+        ByteBuffer z(a), back(a);
+        CHECK(pc.compress(kind, octest::cv(packet), &z) && z.size() < packet.size());
+        CHECK(anyconnect::PacketCompressor::decompress(kind, z.view(), &back, 16384));
+        CHECK(back.size() == packet.size() && memcmp(back.view().data(), packet.data(), packet.size()) == 0);
+        CHECK(!anyconnect::PacketCompressor::decompress(kind, z.view(), &back, 1000));   // (larger than allowed)
+        CHECK(!anyconnect::PacketCompressor::decompress(kind, ConstByteView(), &back, 16384));
+        const Bytes small(39, 'x');
+        CHECK(!pc.compress(kind, octest::cv(small), &z));
+        CHECK(!pc.compress(anyconnect::Compression::Deflate, octest::cv(packet), &z));
+        std::string good(z.view().data(), z.view().data() + z.size());
+        fuzz(good, 1500, [&](const std::string& f) {
+          ByteBuffer o(a);
+          if (anyconnect::PacketCompressor::decompress(kind, StringView(f.data(), f.size()).bytes(), &o, 16384)) CHECK(o.size() <= 16384);
+        });
+      }
+    }
     CstpDeflate broken(a);
     ByteBuffer out(a);
     CHECK(!broken.decompress(octest::cv(last), &out, 65536));   // (a stream that starts in the middle: the matches reach into nothing)
@@ -1330,7 +1926,8 @@ int main(int argc, char** argv) {
   } tests[] = {{"parsers", test_parsers},         {"dtls", test_dtls_direct},          {"legacy09", test_full_legacy09},
                {"dtls12", test_dtls12_resume},    {"psk", test_psk_and_deflate},       {"identity", test_identity},
                {"auth", test_auth_failures},      {"failures", test_failures_and_recovery},
-               {"certificate", test_client_certificate}};
+               {"certificate", test_client_certificate}, {"stateless", test_stateless_compression}, {"forms", test_sign_in_forms},
+               {"sso", test_single_sign_on},      {"options", test_connect_options}};
   for (const auto& t : tests)
     if (argc < 2 || strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

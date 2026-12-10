@@ -677,6 +677,21 @@ bool VpnManager::ask(StringView title, StringView prompt, bool hidden, String* a
   return false;
 }
 
+bool VpnManager::update_secret(StringView name, StringView value) {
+  if (!profile_) [[unlikely]] return false;
+  const uint32_t id = profile_->id;
+  if (!profiles_.has_secret(id, name)) return false;   // (not saved: nothing to bring up to date)
+  if (!profiles_.unlocked() && (!prompter_ || !prompter_->unlock_vault(false))) [[unlikely]] {
+    add_log("The new password was not saved (the vault is locked): the saved one is out of date.");
+    return false;
+  }
+  if (!profiles_.store_secret(id, name, value)) [[unlikely]] {
+    add_log("The new password could not be saved: the saved one is out of date.");
+    return false;
+  }
+  return true;
+}
+
 bool VpnManager::confirm_identity(StringView key, const uint8_t (&fingerprint)[32], StringView description) {
   if (!known_servers_.ask_first(key)) [[unlikely]] return false;
   const HostTrust::Result result = known_servers_.check(key, fingerprint);
@@ -689,6 +704,14 @@ bool VpnManager::confirm_identity(StringView key, const uint8_t (&fingerprint)[3
   if (!known_servers_.confirm(key)) [[unlikely]] return false;
   if (!profiles_.save_known_servers(known_servers_)) add_log("The server's identity could not be saved; it will be asked about again.");
   return true;
+}
+
+WebSignInResult VpnManager::web_sign_in(StringView title, StringView login_url, StringView final_url, StringView token_cookie, StringView error_cookie,
+                                        String* value) {
+  if (!prompter_ || !profile_) return WebSignInResult::NoBrowser;
+  const WebSignInResult result = prompter_->web_sign_in(profile_->name.view(), title, login_url, final_url, token_cookie, error_cookie, value);
+  if (result == WebSignInResult::Cancelled) cancelled_ = true;
+  return result;
 }
 
 }  // namespace network::vpn

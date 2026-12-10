@@ -1181,6 +1181,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       // The render node (/dev/dri/renderD128, NtTcosVirtGpu): processes' own contexts on the device. As on Linux, only a device with 3D has one.
       if (virtio->has_3d()) {
         static graphics::virtgpu::VirtioVirtGpuHost render_node_host(*virtio);
+        // (buffers a program drops are unmapped in the background: QEMU takes a tenth of a second over each, with the device answering nobody meanwhile)
+        if (!render_node_host.start_retiring(shared_allocator)) Entry(Level::Warning, "GPU").text("virtio-gpu: no thread to unmap buffers in the background");
         graphics::virtgpu::set_system_host(&render_node_host);
         // (its PCI function in /sys: libdrm finds the device there, then opens the node; segment 0, as the firmware's tables give it)
         static process::RenderNodePci render_node_pci;

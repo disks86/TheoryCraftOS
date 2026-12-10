@@ -22,7 +22,7 @@
 // uploading it again. The surface still holds what GDI drew: when GDI draws on, or reads, a window that has a picture, the picture is first read into the
 // surface once (materialize_locked) and the window goes on without one until the next present, so the two kinds of drawing mix as they do on Windows.
 //
-// Everything here is called with the system lock held. The table is in Dxg/DxgWindowPictures.cpp; a build without the Direct3D services has the fallbacks of
+// Everything named *_locked is called with the system lock held; draw_lent and read_refused are called without it. The table is in Dxg/DxgWindowPictures.cpp; a build without the Direct3D services has the fallbacks of
 // Win32kWindowPicturesFallback.cpp (no window ever has a picture).
 #pragma once
 #include <stdint.h>
@@ -51,6 +51,7 @@ struct Lent {
   dxgk::Kernel* kernel = nullptr;                     // (the system's: it lives as long as the system)
   int32_t left = 0, top = 0;
   uint32_t width = 0, height = 0;
+  bool rgba = false;        // the image's bytes are R, G, B, A
   bool covers = false;      // it hides all of the surface, which then need not be drawn
   bool valid() const { return image || shown; }
 };
@@ -58,12 +59,13 @@ struct Lent {
 bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out);
 // Draws a lent picture over the client area, where the window's surface is drawn at (x, y) one pixel to one. Called WITHOUT the system lock.
 // Yes: drawn. NotYet: its first frame has not been drawn yet (the surface as it is, meanwhile). Refused: this renderer cannot take it where it is (it draws
-// with the CPU, or on another device); the caller then says so with refused_locked.
+// with the CPU, or on another device); the caller then says so with read_refused.
 enum class Drawn : uint8_t { Yes, NotYet, Refused };
 Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, int32_t y);
-// The renderer did not take the picture lent for `top`: it is read into the surface, and the window has none until its next present. Nothing happens when
-// the window has another picture by now.
-void refused_locked(uint32_t top, const Lent& lent);
+// The renderer did not take the picture lent for `top`: it is read into the surface, and the window has none until its next present. Called WITHOUT the
+// system lock: the pixels are read from the device first, then the lock is taken to put them into the surface. Nothing is put there when the window has
+// another picture by then.
+void read_refused(uint32_t top, const Lent& lent);
 // The window's picture, if it has one, goes into its surface, and the window has none from now on (GDI is about to draw on the surface or read it; the
 // desktop has to resample it).
 void materialize_locked(uint32_t top);

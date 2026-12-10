@@ -207,7 +207,10 @@ bool apply_push_option(StringView option, PushedOptions* o, const char** why) {
   }
   if (name == "route-gateway") {
     if (n < 2) [[unlikely]] return bad("bad route-gateway in the push");
-    if (w[1] == "dhcp") return true;   // (taken from DHCP on a TAP device: not for tun)
+    if (w[1] == "dhcp") {   // (dev tap: the gateway DHCP over the tunnel gives)
+      o->route_gateway_dhcp = true;
+      return true;
+    }
     if (!parse_ipv4(w[1], &o->route_gateway)) [[unlikely]] return bad("bad route-gateway in the push");
     o->have_route_gateway = true;
     return true;
@@ -340,8 +343,14 @@ bool apply_push_option(StringView option, PushedOptions* o, const char** why) {
     }
     return true;
   }
-  if (name == "compress" || name == "comp-lzo") {
-    if (!parse_compress(n >= 2 ? w[1] : StringView(), name == "comp-lzo", &o->compress)) [[unlikely]] return bad("the server pushed a compression that is not supported");
+  if (name == "compress" || name == "comp-lzo" || name == "comp-noadapt") {
+    const StringView value = n >= 2 ? w[1] : StringView();
+    if (n > 2 || value.size() >= sizeof(PushedOptions::CompressOption::value)) [[unlikely]] return bad("the server pushed a compression that is not supported");
+    if (name != "comp-noadapt" && !parse_compress(value, name == "comp-lzo", &o->compress)) [[unlikely]] return bad("the server pushed a compression that is not supported");
+    if (o->compress_count >= PushedOptions::kMaxCompressOptions) [[unlikely]] return bad("the server pushed too many compression options");
+    PushedOptions::CompressOption& c = o->compress_options[o->compress_count++];
+    c.kind = name == "compress" ? 0 : name == "comp-lzo" ? 1 : 2;
+    for (uint64_t i = 0; i < value.size(); ++i) c.value[i] = value[i];
     o->have_compress = true;
     return true;
   }

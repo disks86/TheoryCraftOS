@@ -28,6 +28,11 @@
 //                        "refuse": never. Defaults: PPTP "require" (and only "require" is accepted), SSTP and L2TP "allow".
 //   mppe_bits            the key lengths MPPE may use, a comma-separated list of "40", "56" and "128". Default "128". PPTP accepts only "128".
 //   mppe_stateful        "1": allow stateful MPPE (a key per 256 packets, slower to recover from loss); default "0" (stateless only).
+//   mppc                 "1": offer MPPC compression (RFC 2118) along with MPPE, and accept it when the server offers it; default "0".
+//                        Windows RRAS takes it (Windows' own "Enable software compression"); pppd and accel-ppp do not implement it and
+//                        say no, which costs nothing. Off by default because most traffic today is already compressed or encrypted
+//                        (MPPC then only spends time), and because compressing before encrypting lets packet sizes reveal content.
+//                        With stateless MPPE the history starts again with every packet, as Windows does it.
 //   ppp_mru              the largest frame this end takes (128 to 1500); default 1500 (the MTU the tunnel reports is also limited by
 //                        the transport and by the common `mtu` key).
 //   ppp_header_compression  "1" (default): offer protocol and address/control field compression (RFC 1661 PFC and ACFC).
@@ -46,6 +51,7 @@ constexpr const char* kAuth = "ppp_auth";
 constexpr const char* kMppe = "mppe";
 constexpr const char* kMppeBits = "mppe_bits";
 constexpr const char* kMppeStateful = "mppe_stateful";
+constexpr const char* kMppc = "mppc";
 constexpr const char* kMru = "ppp_mru";
 constexpr const char* kHeaderCompression = "ppp_header_compression";
 constexpr const char* kIpv6 = "ppp_ipv6";
@@ -62,6 +68,7 @@ struct PppConfig {
   MppePolicy mppe = MppePolicy::Allow;
   uint32_t mppe_bits = 0x40;            // kMppe128 (Mppe.hpp): the key lengths allowed
   bool mppe_stateful = false;
+  bool mppc = false;                    // offer and accept MPPC compression with MPPE (RFC 2118, CCP option 18 bit C)
   uint16_t mru = 1500;
   bool header_compression = true;
   bool ipv6 = true;

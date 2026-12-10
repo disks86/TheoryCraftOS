@@ -51,8 +51,9 @@ constexpr uint16_t kNotifyInitialContact = 16384, kNotifySetWindowSize = 16385, 
                    kNotifyAdditionalIp4Address = 16397, kNotifyAdditionalIp6Address = 16398, kNotifyNoAdditionalAddresses = 16399,
                    kNotifyUpdateSaAddresses = 16400, kNotifyCookie2 = 16401, kNotifyNoNatsAllowed = 16402, kNotifyAuthLifetime = 16403, kNotifyFragmentationSupported = 16430, kNotifySignatureHashAlgorithms = 16431,
                    kNotifyIpcompSupported = 16387, kNotifyRedirectSupported = 16406, kNotifyRedirect = 16407, kNotifyRedirectedFrom = 16408;
-// IPCOMP_SUPPORTED's transform (RFC 7296 3.10.1, RFC 2394): DEFLATE. Its data: CPI (2) | transform (1).
-constexpr uint8_t kIpcompDeflate = 2;
+// IPCOMP_SUPPORTED's transforms (RFC 7296 3.10.1, the IKEv2 registry): DEFLATE (RFC 2394), LZS (RFC 2395), LZJH (RFC 3051). Its data:
+// CPI (2) | transform (1).
+constexpr uint8_t kIpcompDeflate = 2, kIpcompLzs = 3, kIpcompLzjh = 4;
 // The gateway identity types of REDIRECT and REDIRECTED_FROM (RFC 5685 9.2): type (1) | length (1) | identity [| nonce (REDIRECT in
 // IKE_SA_INIT only)].
 constexpr uint8_t kGatewayIpv4 = 1, kGatewayIpv6 = 2, kGatewayFqdn = 3;
@@ -189,7 +190,7 @@ int32_t range_to_prefixes(const TrafficSelector& ts, IpPrefix* out, uint32_t cap
 struct SkKeys {
   Cipher cipher;
   Mac mac;   // (unused with an AEAD)
-  uint32_t icv_bytes() const { return cipher.aead() ? 16 : mac.icv_bytes(); }
+  uint32_t icv_bytes() const { return cipher.aead() ? cipher.icv_bytes() : mac.icv_bytes(); }
 };
 
 // Datagrams of one message (one, or its fragments), kept for retransmission.

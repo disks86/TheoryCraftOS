@@ -24,10 +24,12 @@
 #pragma once
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
+#include "Media/Mppc.hpp"
 
 namespace vpntest {
 
@@ -168,8 +170,17 @@ struct TestMppe {
     rc4.apply(ByteView(out.data() + 2, out.size() - 2));
     return out;
   }
-  // False if dropped; `lost` set when a stateful receiver needs a Reset-Request.
-  bool decrypt(const uint8_t* p, size_t n, uint16_t* protocol, std::vector<uint8_t>* out, bool* lost) {
+  // With MPPC: the next count, flushed (a new key) when MPPE wants it or `want_flush`; returns whether it is.
+  bool begin(bool want_flush, uint8_t* header) {
+    count = (count + 1) & 0xFFF;
+    const bool flushed = !stateful || (count & 0xFF) == 0xFF || flush || want_flush;
+    if (flushed) new_key(false), flush = false;
+    header[0] = static_cast<uint8_t>(0x10 | (flushed ? 0x80 : 0) | (count >> 8));
+    header[1] = static_cast<uint8_t>(count);
+    return flushed;
+  }
+  // False if dropped; `lost` set when a stateful receiver needs a Reset-Request. `raw`: everything after the header into `out`.
+  bool decrypt(const uint8_t* p, size_t n, uint16_t* protocol, std::vector<uint8_t>* out, bool* lost, bool raw = false) {
     *lost = false;
     if (n < 4) return false;
     const bool flushed = p[0] & 0x80;
@@ -185,12 +196,14 @@ struct TestMppe {
     } else {
       if (!discard) {
         count = (count + 1) & 0xFFF;
-        if (c != count) {
+        if (c != count && !flushed) {
           discard = true;
           *lost = true;
           return false;
         }
-      } else {
+        if (c != count) discard = true;   // (a flushed frame right after a loss: in step at once, as the engine does it)
+      }
+      if (discard) {
         if (!flushed) return false;
         while ((c & ~0xFF) != (count & ~0xFF)) {
           new_key(false);
@@ -203,6 +216,10 @@ struct TestMppe {
     }
     std::vector<uint8_t> plain(p + 2, p + n);
     rc4.apply(ByteView(plain.data(), plain.size()));
+    if (raw) {
+      *out = plain;
+      return true;
+    }
     if (plain[0] & 1) {
       *protocol = plain[0];
       out->assign(plain.begin() + 1, plain.end());
@@ -230,7 +247,18 @@ struct PppPeer {
   bool bad_authenticator_response = false;
   int ms_error = 0;                   // MS-CHAPv2 failure code to answer with (691, 648) even for the right password
   bool allow_retry = false;           // R=1 in a 691 failure
+  bool expired = false;               // MS-CHAPv2: the password has expired (E=648 R=1); a Change-Password is taken
+  bool refuse_new_password = false;   // ... and answered with E=709
+  bool change_offered = false;
+  uint8_t ms_failure_id = 0;
+  std::string changed_to;             // the new password the client sent
   bool compress = true;               // ask for and use PFC and ACFC
+  bool mppc = false;                  // offer MPPC with MPPE (dropped if the client NAKs it away)
+  bool mppc_send = false, mppc_receive = false;   // as agreed: the client asked for it / acked ours
+  std::unique_ptr<media::mppc::Compressor> mppc_tx = std::make_unique<media::mppc::Compressor>();
+  std::unique_ptr<media::mppc::Decompressor> mppc_rx = std::make_unique<media::mppc::Decompressor>();
+  uint64_t mppc_bytes_in = 0, mppc_bytes_out = 0;   // what the client sent: before and after its compression
+  uint32_t client_ccp = 0;            // the client's acked CCP request
   uint16_t mru = 1500;
   std::function<void(const std::vector<uint8_t>&)> send;          // a frame to the client (FF 03 included unless compressed)
   std::function<void(const uint8_t*, size_t)> deliver;            // an inner packet from the client
@@ -267,7 +295,7 @@ struct PppPeer {
 
   uint32_t ccp_bits() const {
     const uint32_t key = mppe_bits == 128 ? 0x40 : mppe_bits == 56 ? 0x80 : 0x20;
-    return key | (mppe == Mppe::Stateless ? 0x01000000u : 0);
+    return key | (mppe == Mppe::Stateless ? 0x01000000u : 0) | (mppc ? 1u : 0u);
   }
 
   void frame_out(uint16_t protocol, const std::vector<uint8_t>& info) {
@@ -322,7 +350,22 @@ struct PppPeer {
     const uint16_t protocol = (p[0] >> 4) == 6 ? 0x57 : 0x21;
     if (mppe != Mppe::Off) {
       if (!ccp.open) return false;
-      frame_out(0xFD, tx.encrypt(protocol, p, n));
+      if (mppc_send) {
+        std::vector<uint8_t> in = {static_cast<uint8_t>(protocol >> 8), static_cast<uint8_t>(protocol)};
+        in.insert(in.end(), p, p + n);
+        uint8_t header[2];
+        const bool flushed = tx.begin(mppc_tx->flush_pending(), header);
+        std::vector<uint8_t> packed(in.size());
+        media::mppc::Compressor::Packet pk;
+        if (!mppc_tx->compress(ConstByteView(in.data(), in.size()), ByteView(packed.data(), packed.size()), flushed, &pk)) return false;
+        packed.resize(pk.length);
+        tx.rc4.apply(ByteView(packed.data(), packed.size()));
+        std::vector<uint8_t> f = {static_cast<uint8_t>(header[0] | (pk.flags & 0x60)), header[1]};
+        f.insert(f.end(), packed.begin(), packed.end());
+        frame_out(0xFD, f);
+      } else {
+        frame_out(0xFD, tx.encrypt(protocol, p, n));
+      }
     } else {
       frame_out(protocol, std::vector<uint8_t>(p, p + n));
     }
@@ -350,10 +393,23 @@ struct PppPeer {
       uint16_t inner = 0;
       std::vector<uint8_t> plain;
       bool lost = false;
-      if (!rx.decrypt(info.data(), info.size(), &inner, &plain, &lost)) {
+      if (!rx.decrypt(info.data(), info.size(), &inner, &plain, &lost, mppc_receive)) {
         ++dropped;
         if (lost) control(0x80FD, 14, ++ccp.id, {});
         return;
+      }
+      if (mppc_receive) {
+        std::vector<uint8_t> out(4096);
+        uint32_t length = 0;
+        if (!mppc_rx->decompress(info[0], ConstByteView(plain.data(), plain.size()), ByteView(out.data(), out.size()), &length) || length < 2) {
+          ++dropped;
+          control(0x80FD, 14, ++ccp.id, {});
+          return;
+        }
+        mppc_bytes_in += length;
+        mppc_bytes_out += plain.size();
+        inner = (out[0] & 1) ? out[0] : static_cast<uint16_t>((out[0] << 8) | out[1]);
+        plain.assign(out.begin() + ((out[0] & 1) ? 1 : 2), out.begin() + length);
       }
       if (inner == 0x21 || inner == 0x57) deliver_ip(plain);
       return;
@@ -491,33 +547,100 @@ struct PppPeer {
     }
   }
 
+  bool password_ok = false;   // the last Response carried the right (old) password
   bool check_ms(const std::vector<uint8_t>& value, const std::string& name) {
     memcpy(peer_challenge, value.data(), 16);
     memcpy(nt, value.data() + 24, 24);
     uint8_t expect[24];
     MsChapServerMath::nt_response(challenge, peer_challenge, user, password, expect);
-    return name == user && memcmp(expect, nt, 24) == 0 && ms_error == 0;
+    password_ok = name == user && memcmp(expect, nt, 24) == 0;
+    return password_ok && ms_error == 0 && !expired;
   }
 
+  // E=648 R=1 when the password has expired (and was right), else the configured error.
+  bool offers_change() const { return expired && password_ok; }
   std::string ms_failure_text() {
-    std::string s = "E=" + std::to_string(ms_error ? ms_error : 691) + " R=" + (allow_retry ? "1" : "0") + " C=";
+    const int e = offers_change() ? 648 : ms_error ? ms_error : 691;
+    std::string s = "E=" + std::to_string(e) + " R=" + (allow_retry || offers_change() ? "1" : "0") + " C=";
     static const char* x = "0123456789ABCDEF";
     // The next challenge.
     for (int i = 0; i < 16; ++i) challenge[i] = static_cast<uint8_t>(challenge[i] + 1);
     for (uint8_t b : challenge) s += x[b >> 4], s += x[b & 15];
-    s += " V=3 M=Access denied";
+    s += offers_change() ? " V=3 M=Password expired" : " V=3 M=Access denied";
     return s;
+  }
+
+  // A Change-Password's fields (RFC 2759 7, 8.9 - 8.13), checked as a server would: the new password out of the block (RC4 under the old
+  // password's NT hash), the old hash encrypted with the new one, and the NT response with the new password to the challenge the failure
+  // carried. True if all of it holds (the password is then the new one).
+  bool take_change_password(const uint8_t* f) {
+    uint8_t old_hash[16], new_hash[16];
+    MsChapServerMath::nt_hash(password, old_hash);
+    std::vector<uint8_t> block(f, f + 516);
+    crypto::Rc4 rc4;
+    (void)rc4.set_key(ConstByteView(old_hash, 16));
+    rc4.apply(ByteView(block.data(), block.size()));
+    const uint32_t n = block[512] | (block[513] << 8) | (block[514] << 16) | (uint32_t{block[515]} << 24);
+    if (n > 512 || (n & 1) || n == 0) return false;
+    std::string fresh;
+    for (uint32_t i = 0; i < n; i += 2) {
+      if (block[512 - n + i + 1] != 0) return false;   // (the tests' passwords are ASCII)
+      fresh += static_cast<char>(block[512 - n + i]);
+    }
+    MsChapServerMath::nt_hash(fresh, new_hash);
+    uint8_t encrypted[16];
+    MsChapServerMath::des_encrypt(old_hash, new_hash, encrypted);
+    MsChapServerMath::des_encrypt(old_hash + 8, new_hash + 7, encrypted + 8);
+    if (memcmp(encrypted, f + 516, 16) != 0) return false;
+    for (int i = 548; i < 556; ++i)
+      if (f[i]) return false;
+    if (f[580] || f[581]) return false;
+    memcpy(peer_challenge, f + 532, 16);
+    memcpy(nt, f + 556, 24);
+    uint8_t expect[24];
+    MsChapServerMath::nt_response(challenge, peer_challenge, user, fresh, expect);
+    if (memcmp(expect, nt, 24) != 0) return false;
+    if (refuse_new_password) return false;
+    password = changed_to = fresh;
+    expired = false;
+    events.push_back("password-changed");
+    return true;
   }
 
   std::vector<uint8_t> chap_result;   // the Success or Failure sent, sent again for a repeated Response (RFC 1994 4.2)
   uint8_t chap_result_code = 0;
   int repeated_responses = 0;
 
+  void chap_success(uint8_t id) {
+    std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
+    if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
+    s += " M=Welcome";
+    chap_result_code = 3, chap_result.assign(s.begin(), s.end());
+    control(0xC223, 3, id, std::vector<uint8_t>(s.begin(), s.end()));
+    MsChapServerMath::master(password, nt, ms_master);
+    have_master = true;
+    auth_done();
+  }
+
   void chap_input(uint8_t code, uint8_t id, const std::vector<uint8_t>& data) {
-    if (code != 2 || id != auth_id || data.empty()) return;
+    if ((code != 2 && code != 7) || id != auth_id || data.empty()) return;
     if (authed || auth_failed) {
       ++repeated_responses;
       if (chap_result_code) control(0xC223, chap_result_code, id, chap_result);
+      return;
+    }
+    if (code == 7) {   // Change-Password
+      if (auth != Auth::MsChapV2 || !change_offered || data.size() != 582) return;
+      change_offered = false;
+      auth_retry = 0;
+      if (take_change_password(data.data())) {
+        chap_success(id);
+      } else {
+        const std::string s = "E=709 R=0 C=00000000000000000000000000000000 V=3 M=Password not changed";
+        chap_result_code = 4, chap_result.assign(s.begin(), s.end());
+        control(0xC223, 4, id, chap_result);
+        auth_failed = true;
+      }
       return;
     }
     const size_t vs = data[0];
@@ -544,18 +667,16 @@ struct PppPeer {
     }
     if (vs != 49) return;
     if (check_ms(value, name)) {
-      std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
-      if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
-      s += " M=Welcome";
-      chap_result_code = 3, chap_result.assign(s.begin(), s.end());
-      control(0xC223, 3, id, std::vector<uint8_t>(s.begin(), s.end()));
-      MsChapServerMath::master(password, nt, ms_master);
-      have_master = true;
-      auth_done();
+      chap_success(id);
     } else {
+      const bool change = offers_change();
       const std::string s = ms_failure_text();
       control(0xC223, 4, id, std::vector<uint8_t>(s.begin(), s.end()));
-      if (allow_retry && ms_error == 0) {
+      if (change) {
+        auth_id = static_cast<uint8_t>(id + 1);   // the Change-Password carries this identifier
+        change_offered = true;
+        events.push_back("change-offered");
+      } else if (allow_retry && ms_error == 0) {
         auth_id = static_cast<uint8_t>(id + 1);   // the client answers the new challenge with this identifier
         events.push_back("retry-offered");
       } else {
@@ -599,28 +720,45 @@ struct PppPeer {
     }
     if (type != 26 || data.size() < 2) return;
     const uint8_t op = data[1];
+    auto success_request = [&] {
+      std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
+      if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
+      s += " M=hello";
+      std::vector<uint8_t> d = {26, 3, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
+      d.insert(d.end(), s.begin(), s.end());
+      d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
+      d[4] = static_cast<uint8_t>(d.size() - 1);
+      control(0xC227, 1, ++auth_id, d);
+      MsChapServerMath::master(password, nt, ms_master);
+      have_master = true;
+    };
     if (op == 2) {   // Response
       if (data.size() < 6 + 49) return;
       const std::vector<uint8_t> value(data.begin() + 6, data.begin() + 6 + 49);
       const std::string name(data.begin() + 6 + 49, data.end());
       if (check_ms(value, name)) {
-        std::string s = MsChapServerMath::authenticator_response(password, nt, peer_challenge, challenge, user);
-        if (bad_authenticator_response) s[5] = s[5] == 'A' ? 'B' : 'A';
-        s += " M=hello";
-        std::vector<uint8_t> d = {26, 3, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
-        d.insert(d.end(), s.begin(), s.end());
-        d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
-        d[4] = static_cast<uint8_t>(d.size() - 1);
-        control(0xC227, 1, ++auth_id, d);
-        MsChapServerMath::master(password, nt, ms_master);
-        have_master = true;
+        success_request();
       } else {
+        change_offered = offers_change();
+        if (change_offered) events.push_back("change-offered");
         const std::string s = ms_failure_text();
-        std::vector<uint8_t> d = {26, 4, static_cast<uint8_t>(auth_id + 0x40), 0, 0};
+        ms_failure_id = static_cast<uint8_t>(auth_id + 0x40);
+        std::vector<uint8_t> d = {26, 4, ms_failure_id, 0, 0};
         d.insert(d.end(), s.begin(), s.end());
         d[3] = static_cast<uint8_t>((d.size() - 1) >> 8);
         d[4] = static_cast<uint8_t>(d.size() - 1);
         control(0xC227, 1, ++auth_id, d);
+      }
+      return;
+    }
+    if (op == 7) {   // Change-Password (draft-kamath-pppext-eap-mschapv2 2): op, MS-CHAPv2-ID (the failure's + 1), MS-Length 586, the fields
+      if (!change_offered || data.size() != 1 + 4 + 582 || data[2] != static_cast<uint8_t>(ms_failure_id + 1) || ((data[3] << 8) | data[4]) != 586) return;
+      change_offered = false;
+      if (take_change_password(data.data() + 5)) {
+        success_request();
+      } else {
+        control(0xC227, 4, ++auth_id, {});
+        auth_failed = true;
       }
       return;
     }
@@ -685,10 +823,12 @@ struct PppPeer {
             if (t != 1 || l != 10) rej.insert(rej.end(), data.begin() + i, data.begin() + i + l);
             else memcpy(client_iid, v, 8);
           } else {
-            const uint32_t want = ccp_bits();
+            const uint32_t want = ccp_bits() & ~1u;   // (MPPC towards the client: if it asks)
+            const uint32_t asked = (uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3];
             if (t != 18 || l != 6) rej.insert(rej.end(), data.begin() + i, data.begin() + i + l);
-            else if (((uint32_t{v[0]} << 24) | (uint32_t{v[1]} << 16) | (uint32_t{v[2]} << 8) | v[3]) != want)
-              nak.insert(nak.end(), {18, 6, static_cast<uint8_t>(want >> 24), static_cast<uint8_t>(want >> 16), static_cast<uint8_t>(want >> 8), static_cast<uint8_t>(want)});
+            else if ((asked & ~1u) != want)
+              nak.insert(nak.end(), {18, 6, static_cast<uint8_t>(want >> 24), static_cast<uint8_t>(want >> 16), static_cast<uint8_t>(want >> 8), static_cast<uint8_t>(want | (asked & 1u))});   // (keeping MPPC if it asked)
+            else client_ccp = asked;
           }
           i += l;
         }
@@ -702,7 +842,12 @@ struct PppPeer {
         break;
       }
       case 2: if (id == n.id) n.ours = true, check_ncp(n); break;
-      case 3: case 4: ++n.id; ncp_request(n); break;
+      case 3: case 4:
+        // A CCP Nak that leaves out MPPC's bit: offered without it next time.
+        if (&n == &ccp && code == 3 && data.size() >= 6 && data[0] == 18 && !(data[5] & 1)) mppc = false;
+        ++n.id;
+        ncp_request(n);
+        break;
       case 5: control(protocol, 6, id, {}); n.open = false; break;
       case 14: if (&n == &ccp) ++reset_requests, tx.flush = true, control(protocol, 15, id, {}); break;
       default: break;
@@ -721,6 +866,10 @@ struct PppPeer {
       MsChapServerMath::start_key(ms_master, false, true, receive_key, len);
       tx.start(send_key, mppe_bits, mppe == Mppe::Stateful);
       rx.start(receive_key, mppe_bits, mppe == Mppe::Stateful);
+      mppc_send = (client_ccp & 1) != 0;
+      mppc_receive = mppc;
+      mppc_tx->restart();
+      mppc_rx->restart();
       events.push_back("ccp-up");
     }
   }
