@@ -158,7 +158,7 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   uint32_t max_payload() const override { return kMaxIpPayload; }
   uint64_t now_ms() const override { return clock_.now_ms(); }
   bool send_ip(Ipv4Address destination, uint8_t protocol, ConstByteView payload) override;
-  bool send_raw(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) override;
+  bool send_raw(const IpAddress& source, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) override;
   bool send_ip_from(Ipv4Address source, Ipv4Address destination, uint8_t protocol, ConstByteView payload,
                     bool link_broadcast) override;
   uint32_t max_segmented_payload(const IpAddress& destination) const override;

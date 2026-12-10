@@ -75,11 +75,15 @@ class IIpLayer {
   // `address` is one of this host's own (packets to it are delivered here; a socket may be bound to it).
   virtual bool is_local_address(const IpAddress& address) const { return !address.is_unspecified() && source_for_ip(address) == address; }
 
-  // For raw sockets: send_ip_to() with a say in how far the packet may go (`hop_limit`: the time to live or hop limit; 0: the usual one). An ICMPv6
-  // message gets its checksum here (it covers the addresses); anything else is sent as it is handed in, TCP and UDP as for send_ip().
-  virtual bool send_raw(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
+  // For raw sockets: send_ip_from_to() with a say in how far the packet may go (`hop_limit`: the time to live or hop limit; 0: the usual one).
+  // `source` unspecified: the one source_for_ip() picks; else the packet carries it whether or not it is one of this host's (a raw socket's
+  // caller checks a bound or pktinfo address; with IP_HDRINCL the program may write any, as Linux lets CAP_NET_RAW do). An ICMPv6 message gets
+  // its checksum here (it covers the addresses); anything else is sent as it is handed in, TCP and UDP as for send_ip().
+  virtual bool send_raw(const IpAddress& source, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
     (void)hop_limit;
-    return send_ip_to(destination, protocol, payload);
+    if (source.is_unspecified()) return send_ip_to(destination, protocol, payload);
+    if (source.v6 != destination.v6 || source.v6) [[unlikely]] return false;
+    return send_ip_from(source.ipv4, destination.ipv4, protocol, payload, false);
   }
 
   // TCP segmentation offload. The largest TCP segment (header and data) that may go to `destination` in one send_tcp_segmented(): more

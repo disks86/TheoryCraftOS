@@ -29,8 +29,30 @@ void RawSocket::set_blocked_types(ArrayView<const uint32_t> blocked) {
   for (uint32_t i = 0; i < kTypeWords; ++i) __atomic_store_n(&blocked_[i], i < blocked.size() ? blocked[i] : 0, __ATOMIC_RELEASE);
 }
 
-bool RawSocket::send_to_ip(const IpAddress& address, uint16_t, ConstByteView data) {
+void RawSocket::set_local(const IpAddress& address, bool source) {
+  kernel::ScopedMutex guard(address_lock_);
+  local_ = address;
+  source_ = source ? address : IpAddress();
+}
+
+void RawSocket::set_peer(const IpAddress& address) {
+  kernel::ScopedMutex guard(address_lock_);
+  peer_ = address;
+}
+
+IpAddress RawSocket::local_ip() const {
+  kernel::ScopedMutex guard(address_lock_);
+  return local_;
+}
+
+bool RawSocket::send_from_to(const IpAddress& source, const IpAddress& address, ConstByteView data) {
   if (closed() || address.v6 != v6_) return false;
+  if (!source.is_unspecified() && source.v6 != v6_) [[unlikely]] return false;
+  IpAddress from = source;      // (what sendmsg's pktinfo named comes before the bound address: raw_sendmsg's ipc.addr, ip6_datagram_send_ctl)
+  if (from.is_unspecified()) {
+    kernel::ScopedMutex guard(address_lock_);
+    from = source_;
+  }
   const uint8_t hops = __atomic_load_n(&hop_limit_, __ATOMIC_ACQUIRE);
   if (kind_ == RawKind::Echo) {      // an echo request, sent under this socket's identifier whatever the program wrote there
     uint8_t storage[kMaxIpPayload];
@@ -46,27 +68,38 @@ bool RawSocket::send_to_ip(const IpAddress& address, uint16_t, ConstByteView dat
       message[2] = static_cast<uint8_t>(sum >> 8);
       message[3] = static_cast<uint8_t>(sum);
     }
-    return ip_.send_raw(address, protocol_, message, hops);
+    return ip_.send_raw(from, address, protocol_, message, hops);
   }
   if (!v6_ && (protocol_ == kProtocolRaw || __atomic_load_n(&header_included_, __ATOMIC_ACQUIRE))) {
-    // A whole IPv4 packet: where it goes, what it carries and how far it may go are read from its header; the header itself is written anew (the
-    // source address, the identification, the lengths and the checksum are this stack's to say, and options are not carried).
+    // A whole IPv4 packet: where it goes, where it says it comes from, what it carries and how far it may go are read from its header; the
+    // header itself is written anew (the identification, the lengths and the checksum are this stack's to say, and options are not carried).
+    // A source address of 0 is filled in as Linux's raw_send_hdrinc does: the bound (or pktinfo) address, else the route's.
     ByteReader in(data);
     const uint8_t version_and_length = in.u8();
     in.skip(7);
     const uint8_t time_to_live = in.u8(), protocol = in.u8();
-    in.skip(6);
+    in.skip(2);
+    const Ipv4Address written_source = Ipv4Address::read(in);
     const Ipv4Address destination = Ipv4Address::read(in);
     const uint32_t header = (version_and_length & 0x0Fu) * 4u;
     if (!in.ok() || (version_and_length >> 4) != 4 || header < kIpv4HeaderSize || header > data.size()) return false;
-    return ip_.send_raw(destination.is_unspecified() ? address : IpAddress(destination), protocol, data.dropped(header), time_to_live != 0 ? time_to_live : hops);
+    if (!written_source.is_unspecified()) from = IpAddress(written_source);
+    return ip_.send_raw(from, destination.is_unspecified() ? address : IpAddress(destination), protocol, data.dropped(header),
+                        time_to_live != 0 ? time_to_live : hops);
   }
   if (protocol_ == kProtocolRaw) return false;
-  return ip_.send_raw(address, protocol_, data, hops);
+  return ip_.send_raw(from, address, protocol_, data, hops);
 }
 
-void RawSocket::deliver(bool v6, uint8_t protocol, const IpAddress& from, ConstByteView packet, uint32_t header) {
+void RawSocket::deliver(bool v6, uint8_t protocol, const IpAddress& from, const IpAddress& to, ConstByteView packet, uint32_t header) {
   if (closed() || v6 != v6_ || protocol != protocol_ || header > packet.size() || packet.size() > kMtu) return;
+  {
+    // raw_v4_match / raw_v6_match: a bound address has to be where the packet went (of IPv6 a group address passes too: inet6_mc_check with no
+    // memberships of the socket's own answers mc_all, which is on), a connected one where it came from (ping sockets look at the bound one only).
+    kernel::ScopedMutex guard(address_lock_);
+    if (!local_.is_unspecified() && local_ != to && !(v6_ && to.is_multicast())) return;
+    if (kind_ != RawKind::Echo && !peer_.is_unspecified() && peer_ != from) return;
+  }
   const ConstByteView message = packet.dropped(header);
   ConstByteView taken = packet;
   if (kind_ == RawKind::Echo) {      // only the replies to what this socket sent
@@ -80,6 +113,7 @@ void RawSocket::deliver(bool v6, uint8_t protocol, const IpAddress& from, ConstB
   }
   Packet p;      // (filled before the lock: only the enqueue's copy happens under it)
   p.from = from;
+  p.to = to;
   p.length = static_cast<uint16_t>(taken.size());
   ByteView(p.data).first(taken.size()).copy_from(taken);
   kernel::ScopedMutex guard(queue_lock_);
@@ -87,7 +121,7 @@ void RawSocket::deliver(bool v6, uint8_t protocol, const IpAddress& from, ConstB
   queue_.enqueue(p);
 }
 
-bool RawSocket::receive_from_ip(ByteView buffer, IpAddress* from_address, uint16_t* from_port, uint32_t* length) {
+bool RawSocket::receive_from_to(ByteView buffer, IpAddress* from_address, uint16_t* from_port, IpAddress* to_address, uint32_t* length) {
   Packet p;
   {
     kernel::ScopedMutex guard(queue_lock_);
@@ -95,6 +129,7 @@ bool RawSocket::receive_from_ip(ByteView buffer, IpAddress* from_address, uint16
   }
   buffer.copy_from(ConstByteView(p.data).first(p.length).at_most(buffer.size()));      // as much as fits
   if (from_address) *from_address = p.from;
+  if (to_address) *to_address = p.to;
   if (from_port) *from_port = 0;
   if (length) *length = p.length;
   return true;
@@ -144,10 +179,10 @@ SharedPointer<RawSocket> RawManager::open(bool v6, uint8_t protocol, RawKind kin
   return socket;
 }
 
-void RawManager::deliver(bool v6, uint8_t protocol, const IpAddress& from, ConstByteView packet, uint32_t header) {
+void RawManager::deliver(bool v6, uint8_t protocol, const IpAddress& from, const IpAddress& to, ConstByteView packet, uint32_t header) {
   if (__atomic_load_n(&open_, __ATOMIC_ACQUIRE) == 0) return;
   kernel::ScopedMutex guard(mutex_);
-  for (const SharedPointer<RawSocket>& s : sockets_) s->deliver(v6, protocol, from, packet, header);
+  for (const SharedPointer<RawSocket>& s : sockets_) s->deliver(v6, protocol, from, to, packet, header);
 }
 
 void RawManager::reap() {

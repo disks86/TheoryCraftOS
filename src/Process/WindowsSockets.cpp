@@ -30,7 +30,7 @@ namespace {
 constexpr uint32_t kSuccess = 0, kAccessViolation = 0xC0000005u, kInvalidHandle = 0xC0000008u, kInvalidParameter = 0xC000000Du, kNotImplemented = 0xC0000002u,
                    kNoResources = 0xC000009Au, kInfoLengthMismatch = 0xC0000004u, kInvalidInfoClass = 0xC0000003u;
 constexpr uint32_t kStatusWouldBlock = 0xC0000103u;      // "not a directory" everywhere else; here, always on a Socket handle, it means WSAEWOULDBLOCK
-constexpr uint32_t kSockStream = 1, kSockDgram = 2, kNotFound = 0xC0000225u, kBufferTooSmall = 0xC0000023u;
+constexpr uint32_t kSockStream = 1, kSockDgram = 2, kSockRaw = 3, kNotFound = 0xC0000225u, kBufferTooSmall = 0xC0000023u;
 
 bool slot_of(uint64_t handle, uint64_t* slot) {
   if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return false;
@@ -143,9 +143,14 @@ uint32_t nt_create_socket(Process& p, const SyscallRequest& r) {
   const uint32_t family = uint32_t(r.args[0]);
   if (family != 0 && family != kWinAfInet && family != kWinAfInet6) return kInvalidParameter;
   const uint32_t type = uint32_t(r.args[1]);
-  if (type != kSockStream && type != kSockDgram) return kInvalidParameter;
+  if (type != kSockStream && type != kSockDgram && type != kSockRaw) return kInvalidParameter;
   if (r.args[3] == 0) return kAccessViolation;
-  const SocketManager::Created c = sockets->create(type == kSockStream ? SocketProto::Tcp : SocketProto::Udp, family == kWinAfInet6);
+  // SOCK_RAW: IP packets of one protocol (1..255; IPPROTO_RAW, whole IPv4 packets, only over IPv4), as SocketManager::create_raw keeps them. The
+  // protocol of the other types is TCP's or UDP's (ws2_32 checked it).
+  const uint64_t protocol = r.args[2];
+  if (type == kSockRaw && (protocol == 0 || protocol > 255 || (protocol == 255 && family == kWinAfInet6))) [[unlikely]] return kInvalidParameter;
+  const SocketManager::Created c = type == kSockRaw ? sockets->create_raw(family == kWinAfInet6, uint8_t(protocol), false)
+                                                    : sockets->create(type == kSockStream ? SocketProto::Tcp : SocketProto::Udp, family == kWinAfInet6);
   if (c.id == 0) return c.status;
   uint64_t handle = 0;
   const uint32_t status = give_socket_handle(p, c.id, &handle);
@@ -162,6 +167,8 @@ uint32_t nt_bind_socket(Process& p, const SyscallRequest& r) {
   network::IpAddress address;
   uint16_t port = 0;
   if (const uint32_t status = read_address(p, r.args[1], r.args[2], &address, &port); status != kSuccess) [[unlikely]] return status;
+  // (a raw socket is bound once, as any Winsock socket: WSAEINVAL the second time; the manager would let it again, as Linux does)
+  if (sockets->is_raw(uint32_t(id)) && sockets->is_bound(uint32_t(id))) [[unlikely]] return kInvalidParameter;
   return sockets->bind(uint32_t(id), address, port);
 }
 
@@ -328,14 +335,28 @@ uint32_t nt_socket_control(Process& p, const SyscallRequest& r) {
       for (uint32_t v : values) w.be32(v);
       return p.write_user(out_at, ConstByteView(out, 16)) ? kSuccess : kAccessViolation;
     }
-    case 7: {    // GetSocketInfo (Out: ULONG family, ULONG type, BOOLEAN v6only, 3 bytes padding)
+    case 7: {    // GetSocketInfo (Out: ULONG family, ULONG type, BOOLEAN v6only, UCHAR protocol (a raw socket's; else 0), BOOLEAN header included, 1 pad)
       if (out_length < 12) return kInfoLengthMismatch;
       uint8_t out[12] = {};
       ByteWriter w{ByteView(out)};
+      const bool raw = sockets->is_raw(uint32_t(id));
+      const SocketManager::Options* options = sockets->options(uint32_t(id));
       w.le32(sockets->is_ipv6(uint32_t(id)) ? kWinAfInet6 : kWinAfInet);
-      w.le32(sockets->is_tcp(uint32_t(id)) ? kSockStream : kSockDgram);
+      w.le32(sockets->is_tcp(uint32_t(id)) ? kSockStream : raw ? kSockRaw : kSockDgram);
       w.u8(sockets->v6_only(uint32_t(id)) ? 1 : 0);
+      w.u8(sockets->raw_protocol(uint32_t(id)));
+      w.u8(raw && options && (options->header_included || sockets->raw_protocol(uint32_t(id)) == 255) ? 1 : 0);
       return p.write_user(out_at, ConstByteView(out, 12)) ? kSuccess : kAccessViolation;
+    }
+    case 14: {   // SetHeaderIncluded (In: BOOLEAN): IP_HDRINCL of an IPv4 raw socket
+      uint8_t in = 0;
+      if (in_length != 1) return kInfoLengthMismatch;
+      if (!p.read_user(r.args[2], ByteView(&in, 1))) [[unlikely]] return kAccessViolation;
+      SocketManager::Options* options = sockets->options(uint32_t(id));
+      if (!options || !sockets->is_raw(uint32_t(id)) || sockets->is_ipv6(uint32_t(id))) [[unlikely]] return kInvalidParameter;
+      options->header_included = in != 0;
+      sockets->apply_raw_options(uint32_t(id));
+      return kSuccess;
     }
     case 8: {    // InterfaceConfiguration6 (In: ULONG index; Out: link-local, global, router, DNS server (16 bytes each), UCHAR prefix length, UCHAR flags, 2 pad, ULONG MTU)
       uint32_t index = 0;
