@@ -219,12 +219,19 @@ struct OcServer {
   bool scan_legacy = false;        // in the legacy <csd> elements (token and ticket in <csd>, the addresses in <csdLinux>)
   bool scan_ticket_only = false;   // no token in the sign-in: the client trades the ticket for one at token.xml
   bool scan_no_data = false;       // data.xml is not there (404)
-  bool scan_reject_report = false; // scan.xml answers TOKEN_INVALID
-  bool scan_again = false;         // the sign-in asks for the scan again however the report went
+  // scan.xml answers a status other than TOKEN_SUCCESS. (No such status is published: TOKEN_INVALID is this test's own word; the
+  // client takes any status but TOKEN_SUCCESS as a refusal.)
+  bool scan_reject_report = false;
   bool scan_require_notepad = false;   // the policy (DAP) lets in only a computer whose report says notepad.exe exists
   int scan_wait_pages = 2;         // how many times the wait page refreshes before the decision
-  std::string scan_token = "TOK";
-  std::string scan_report, scan_cookie_seen, scan_content_type;
+  // How the wait ends: a 302 to / with the sdesktop cookie (the ASA in the openconnect-devel log, 2015), an empty 200 (the ASAv in
+  // sing-openconnect PR 2), an XML document (openconnect's check_response_type), or a page openconnect does not know (an error).
+  enum class WaitEnd { Redirect, Empty, Xml, Unknown } scan_wait_end = WaitEnd::Redirect;
+  std::string scan_token = "TOK";          // the sign-in's host-scan-token: the sdesktop cookie of the wait page and the sign-in after it
+  std::string scan_report_token = "RTOK";  // token.xml's: the sdesktop cookie of scan.xml (csd-post.sh)
+  std::string signin_scan_token() const { return scan_ticket_only ? scan_report_token : scan_token; }
+  std::string scan_report, scan_cookie_seen, scan_content_type, scan_wait_cookie_seen;
+  int scan_token_echoed = 0;       // auth-replies after the report that carried <host-scan-token> with the sign-in's token
   std::vector<std::string> scan_requests;
   bool scan_accepted = false;      // a report came with the token
   bool scan_clear = false;         // (the sign-in being answered came after an accepted report)
@@ -319,12 +326,13 @@ struct OcServer {
       if (c->tls && !c->tls->client_certificate.empty()) client_cert_seen = c->tls->client_certificate;
     if (ask_cert && client_cert_seen.empty()) x += "<client-cert-request/>\n";
     if (multiple_cert) x += "<multiple-client-cert-request><hash-algorithm>sha256</hash-algorithm></multiple-client-cert-request>\n";
-    if (host_scan && !scan_legacy && (!scan_clear || scan_again))
+    // (an ASA keeps sending the host-scan elements after the report, sing-openconnect PR 2; openconnect ignores them then)
+    if (host_scan && !scan_legacy)
       x += "<host-scan><host-scan-ticket>T1</host-scan-ticket>" + std::string(scan_ticket_only ? "" : "<host-scan-token>" + scan_token + "</host-scan-token>") +
            "<host-scan-base-uri>https://" + name + "/CACHE/sdesktop/install</host-scan-base-uri><host-scan-wait-uri>/+CSCOE+/sdesktop/wait.html</host-scan-wait-uri></host-scan>\n";
     if (root_error && !error.empty()) x += "<error>" + error + "</error>\n";
     x += "<auth id=\"main\"><title>Login</title><message>Please enter your username and password.</message>\n";
-    if (host_scan && scan_legacy && (!scan_clear || scan_again))
+    if (host_scan && scan_legacy)
       x += "<csd token=\"" + scan_token + "\" ticket=\"T1\"/>\n<csdMac stuburl=\"/CACHE/stc/mac\" starturl=\"/CACHE/mac\" waiturl=\"/+CSCOE+/mac-wait.html\"/>\n"
            "<csdLinux stuburl=\"/CACHE/stc/linux\" starturl=\"/CACHE/sdesktop/install/binaries\" waiturl=\"https://" + name + "/+CSCOE+/sdesktop/wait.html\"/>\n";
     if (!error.empty() && !root_error) x += "<error id=\"88\" param1=\"\" param2=\"\">" + error + "</error>\n";
@@ -458,8 +466,8 @@ struct OcServer {
       }
       selected_group = between(body, "<group-select>", "</group-select>");
       if (!selected_group.empty()) ++init_with_group;
-      scan_clear = scan_accepted && header(head, "Cookie").find("sdesktop=" + scan_token) != std::string::npos;
-      if (host_scan && scan_clear && !scan_again && scan_require_notepad &&
+      scan_clear = scan_accepted && header(head, "Cookie").find("sdesktop=" + signin_scan_token()) != std::string::npos;
+      if (host_scan && scan_clear && scan_require_notepad &&
           scan_report.find("endpoint.file[\"10001\"].exists=\"true\";") == std::string::npos) {
         respond(c, "200 OK", "", form(selected_group.empty() ? "eng" : selected_group, "Login denied, unauthorized connection mechanism, contact your administrator."));
         return;
@@ -479,6 +487,15 @@ struct OcServer {
           body.find("<capabilities>\n<auth-method>single-sign-on-v2</auth-method>") == std::string::npos) {
         respond(c, "400 Bad Request", "", "");
         return;
+      }
+      if (host_scan && scan_accepted) {
+        // (an ASA whose auth-reply lacks the host-scan-token answers error 13, sing-openconnect PR 2)
+        if (between(body, "<host-scan-token>", "</host-scan-token>") != signin_scan_token() ||
+            (body.find("</group-select>\n<host-scan-token>") == std::string::npos && body.find("</auth>\n<host-scan-token>") == std::string::npos)) {
+          respond(c, "200 OK", "", form(group, "Cisco Secure Desktop not installed on the client"));
+          return;
+        }
+        ++scan_token_echoed;
       }
       if (!sso_token.empty()) {
         if (between(body, "<sso-token>", "</sso-token>") != sso_token || body.find("<username>") != std::string::npos) {
@@ -544,7 +561,7 @@ struct OcServer {
       send_tls(c, "HTTP/1.1 200 OK\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(text.size()) + "\r\n\r\n" + text);
     };
     if (line.rfind("GET /+CSCOE+/sdesktop/token.xml?ticket=T1&stub=0 ", 0) == 0) {
-      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan><token>" + scan_token + "</token></hostscan>\n");
+      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan><token>" + scan_report_token + "</token></hostscan>\n");
       return;
     }
     if (line.rfind("GET /CACHE/sdesktop/data.xml ", 0) == 0) {
@@ -566,20 +583,33 @@ struct OcServer {
       scan_cookie_seen = header(head, "Cookie");
       scan_content_type = header(head, "Content-Type");
       scan_report = body;
-      const bool token_ok = scan_cookie_seen.find("sdesktop=" + scan_token) != std::string::npos;
+      const bool token_ok = scan_cookie_seen.find("sdesktop=" + scan_report_token) != std::string::npos;
       scan_accepted = token_ok && !scan_reject_report;
       page("text/xml", std::string("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\" ?><hostscan><status>") +
                            (scan_accepted ? "TOKEN_SUCCESS" : "TOKEN_INVALID") + "</status></hostscan>");
       return;
     }
     if (line.rfind("GET /+CSCOE+/sdesktop/wait.html ", 0) == 0) {
+      scan_wait_cookie_seen = header(head, "Cookie");
       if (scan_wait_pages > 0) {
         --scan_wait_pages;
         page("text/html", "<html><head><meta http-equiv=\"refresh\" content=\"1\"></head><body>Please wait...</body></html>");
         return;
       }
-      page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan><status>DONE</status></hostscan>\n");
-      return;
+      switch (scan_wait_end) {
+        case WaitEnd::Redirect:
+          send_tls(c, "HTTP/1.1 302 Found\r\nLocation: /\r\nSet-Cookie: sdesktop=" + signin_scan_token() + "; path=/; secure\r\nContent-Length: 0\r\n\r\n");
+          return;
+        case WaitEnd::Empty:
+          page("text/html", "");
+          return;
+        case WaitEnd::Xml:
+          page("text/xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<hostscan/>\n");
+          return;
+        case WaitEnd::Unknown:
+          page("text/html", "<html><body>Something else</body></html>");
+          return;
+      }
     }
     respond(c, "404 Not Found", "", "");
   }
@@ -1555,6 +1585,10 @@ static void test_parsers() {
     const std::string r = str(reply.view());
     CHECK(r.find("<username>a&lt;b</username>") != std::string::npos && r.find("<password>p&amp;w</password>") != std::string::npos &&
           r.find("<group-select>eng</group-select>") != std::string::npos && r.find("<Login>") == std::string::npos);
+    CHECK(r.find("host-scan-token") == std::string::npos);
+    // the host scan's token goes last, after <group-select> (openconnect's xmlpost_append_form_opts)
+    CHECK(build_auth_reply(ClientIdentity{"v9.12", "linux-64"}, m, "", &reply, "ABC"));
+    CHECK(str(reply.view()).find("<group-select>eng</group-select>\n<host-scan-token>ABC</host-scan-token>\n</config-auth>") != std::string::npos);
   }
   fuzz(form, 3000, [&](const std::string& s) {
     AuthMessage m(a);
@@ -2044,7 +2078,8 @@ struct FakeEndpoint final : IEndpointInfo {
 static bool has(const std::string& text, const char* needle) { return text.find(needle) != std::string::npos; }
 
 static void test_host_scan() {
-  {  // the newer sign-in (<host-scan> with a token): data.xml, the report, the wait page twice, then the sign-in again with the cookie
+  {  // the newer sign-in (<host-scan> with a token and a ticket): token.xml, data.xml, the report, the wait page twice, its redirect,
+     // then the sign-in again with the cookie and the token in each auth-reply (the host-scan elements that keep coming ignored)
     Fixture f;
     FakeEndpoint e;
     EndpointFile notepad;
@@ -2058,18 +2093,21 @@ static void test_host_scan() {
     f.server.host_scan = true;
     f.server.otp_for_sales = false;
     CHECK(f.connect());
-    const std::vector<std::string> want = {"GET /CACHE/sdesktop/data.xml", "POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1", "GET /+CSCOE+/sdesktop/wait.html",
+    const std::vector<std::string> want = {"GET /+CSCOE+/sdesktop/token.xml?ticket=T1&stub=0", "GET /CACHE/sdesktop/data.xml",
+                                           "POST /+CSCOE+/sdesktop/scan.xml?reusebrowser=1", "GET /+CSCOE+/sdesktop/wait.html",
                                            "GET /+CSCOE+/sdesktop/wait.html", "GET /+CSCOE+/sdesktop/wait.html"};
     CHECK(f.server.scan_requests == want);
     const std::string& r = f.server.scan_report;
-    CHECK(f.server.scan_content_type == "text/xml" && has(f.server.scan_cookie_seen, "sdesktop=TOK"));
+    // (scan.xml gets token.xml's token, the wait page and the sign-in the sign-in's; no cookie from before the scan goes along)
+    CHECK(f.server.scan_content_type == "text/xml" && f.server.scan_cookie_seen == "sdesktop=RTOK");
+    CHECK(f.server.scan_wait_cookie_seen == "sdesktop=TOK" && f.server.scan_token_echoed >= 1);
     CHECK(has(r, "endpoint.os.version=\"TheoryCraftOS\";\n") && has(r, "endpoint.os.architecture=\"") && has(r, "endpoint.device.hostname=\"tcos\";\n"));
     CHECK(has(r, "endpoint.device.protection=\"none\";\n") && has(r, "endpoint.device.MAC[\"0252.5400.12AB\"]=\"true\";\n"));
     CHECK(has(r, "endpoint.file[\"10001\"]={};\nendpoint.file[\"10001\"].path=\"C:\\Windows\\System32\\notepad.exe\";\n"
                  "endpoint.file[\"10001\"].name=\"notepad.exe\";\nendpoint.file[\"10001\"].exists=\"true\";\n"));
     CHECK(has(r, "endpoint.file[\"10001\"].timestamp=\"1700000000\";\n") && has(r, "endpoint.file[\"10001\"].crc32=\"0x1234abcd\";\n"));
     CHECK(has(r, "endpoint.file[\"10002\"].exists=\"false\";\n") && !has(r, "endpoint.file[\"10002\"].timestamp"));
-    CHECK(has(r, "endpoint.registry[\"10003\"].path=\"HKEY_LOCAL_MACHINE\\SOFTWARE\\Corp\\Agent\\Version\";\nendpoint.registry[\"10003\"].exists=\"false\";\n"));
+    CHECK(has(r, "endpoint.registry[\"10003\"]={};\nendpoint.registry[\"10003\"].exists=\"false\";\n") && !has(r, "registry[\"10003\"].path"));
     CHECK(has(r, "endpoint.process[\"10004\"].name=\"vpnagent.exe\";\nendpoint.process[\"10004\"].exists=\"false\";\n"));
     // nothing claimed that is not there: no security products, ports or scanner versions; the unknown and malformed checks unanswered
     CHECK(!has(r, "endpoint.fw") && !has(r, "endpoint.av") && !has(r, "endpoint.as") && !has(r, "port") && !has(r, "protection_version"));
@@ -2104,7 +2142,7 @@ static void test_host_scan() {
     f.server.otp_for_sales = false;
     (void)f.profile.settings.set(openconnect_keys::kHostScanMac, "0");
     CHECK(f.connect());
-    CHECK(f.server.scan_requests.size() >= 3 && f.server.scan_requests[2] == "GET /+CSCOE+/sdesktop/wait.html");
+    CHECK(f.server.scan_requests.size() >= 4 && f.server.scan_requests[3] == "GET /+CSCOE+/sdesktop/wait.html");
     CHECK(!has(f.server.scan_report, "device.MAC") && has(f.server.scan_report, "endpoint.os.version"));
     f.finish();
   }
@@ -2149,17 +2187,29 @@ static void test_host_scan() {
     CHECK(f.client->error() == TunnelError::Authentication && has(str(f.client->error_text()), "Login denied, unauthorized connection mechanism"));
     CHECK(has(f.server.scan_report, "endpoint.file[\"10001\"].exists=\"false\";"));
   }
-  {  // it asks for the scan again after the report: refused, not a loop
+  {  // the wait ends with an empty page or an XML document: signed in; a page that is neither: refused as openconnect does
+    for (auto end : {OcServer::WaitEnd::Empty, OcServer::WaitEnd::Xml}) {
+      Fixture f;
+      FakeEndpoint e;
+      f.bed.endpoint = &e;
+      f.server.host_scan = true;
+      f.server.otp_for_sales = false;
+      f.server.scan_wait_pages = 1;
+      f.server.scan_wait_end = end;
+      CHECK(f.connect());
+      int reports = 0;
+      for (const auto& q : f.server.scan_requests) reports += q.rfind("POST", 0) == 0;
+      CHECK(reports == 1 && f.server.scan_token_echoed >= 1);
+      f.finish();
+    }
     Fixture f;
     FakeEndpoint e;
     f.bed.endpoint = &e;
-    f.server.host_scan = f.server.scan_again = true;
+    f.server.host_scan = true;
     f.server.scan_wait_pages = 0;
+    f.server.scan_wait_end = OcServer::WaitEnd::Unknown;
     CHECK(!f.connect());
-    CHECK(f.client->error() == TunnelError::Authentication && has(str(f.client->error_text()), "asks for the Cisco Secure Desktop host scan again"));
-    int reports = 0;
-    for (const auto& q : f.server.scan_requests) reports += q.rfind("POST", 0) == 0;
-    CHECK(reports == 1);
+    CHECK(f.client->error() == TunnelError::Protocol && has(str(f.client->error_text()), "neither XML nor a page that refreshes itself"));
   }
   {  // checks that cannot be made are left out of the report, never answered with a guess
     Fixture f;
@@ -2242,8 +2292,12 @@ static void test_host_scan_parsers() {
     CHECK(parse_host_scan_status("<hostscan><status>TOKEN_SUCCESS</status></hostscan>", &st) == 1);
     CHECK(parse_host_scan_status("<hostscan><status>TOKEN_INVALID</status></hostscan>", &st) == 0 && str(st.view()) == "TOKEN_INVALID");
     CHECK(parse_host_scan_status("<hostscan/>", &st) == -1 && parse_host_scan_status("not xml", &st) == -1);
-    CHECK(host_scan_wait_page("<html><META HTTP-EQUIV=\"Refresh\" content=\"1\"></html>") && !host_scan_wait_page("<?xml version=\"1.0\"?><hostscan/>") &&
-          !host_scan_wait_page("<html>done</html>"));
+    CHECK(host_scan_wait_answer("<html><META HTTP-EQUIV=\"Refresh\" content=\"1\"></html>") == HostScanWait::Refresh);
+    CHECK(host_scan_wait_answer("<?xml version=\"1.0\"?><hostscan/>") == HostScanWait::Done && host_scan_wait_answer("") == HostScanWait::Done &&
+          host_scan_wait_answer(" \r\n") == HostScanWait::Done);
+    // (as openconnect: only the double-quoted form refreshes, and only a body that starts with <?xml is XML)
+    CHECK(host_scan_wait_answer("<html>done</html>") == HostScanWait::Unknown && host_scan_wait_answer("<meta http-equiv=refresh>") == HostScanWait::Unknown &&
+          host_scan_wait_answer(" <?xml version=\"1.0\"?><a/>") == HostScanWait::Unknown);
   }
   {  // the legacy <csd> elements, for each platform
     VpnBed bed;
@@ -2279,7 +2333,7 @@ static void test_host_scan_parsers() {
     String t(a), st(a);
     if (parse_host_scan_token(StringView(s.data(), s.size()), &t)) for (char c : t.view()) CHECK(static_cast<uint8_t>(c) > 0x20 && c != ';');
     (void)parse_host_scan_status(StringView(s.data(), s.size()), &st);
-    (void)host_scan_wait_page(StringView(s.data(), s.size()));
+    (void)host_scan_wait_answer(StringView(s.data(), s.size()));
   });
   // more checks than a report takes
   std::string many = "<data><hostscan>";

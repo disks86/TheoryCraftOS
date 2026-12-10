@@ -127,10 +127,17 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   page meant only for web browsers fails the same way.
 - **OpenConnect host scan (Cisco Secure Desktop):** a server that wants the CSD host scan before the sign-in (`<host-scan>`, or the
   legacy `<csd>` elements, of which this end takes the one for the platform it reports) is answered without Cisco's scanner, as
-  openconnect's `csd-post.sh` does, but with this computer's real state (`OpenConnect/HostScan.hpp`, `EndpointInfo.hpp`): the token
-  (or the ticket traded for one at `/+CSCOE+/sdesktop/token.xml?ticket=...&stub=0`), the server's list of checks from
-  `/CACHE/sdesktop/data.xml`, the report posted to `/+CSCOE+/sdesktop/scan.xml?reusebrowser=1` with the `sdesktop` cookie, the wait page
-  looked at once a second until the server has decided, and the sign-in started again with the cookie. **What is sent:**
+  openconnect's `csd-post.sh` does, but with this computer's real state (`OpenConnect/HostScan.hpp`, `EndpointInfo.hpp`): every cookie
+  dropped (as openconnect), the ticket traded for the report's token at `/+CSCOE+/sdesktop/token.xml?ticket=...&stub=0`, the server's
+  list of checks from `/CACHE/sdesktop/data.xml`, the report posted to `/+CSCOE+/sdesktop/scan.xml?reusebrowser=1` as `text/xml` with
+  that token in the `sdesktop` cookie (answered `TOKEN_SUCCESS`), the wait page looked at once a second with the sign-in's token as
+  the cookie while it is a page with `http-equiv="refresh"` (a redirect, an XML document or an empty page ends the wait, anything else
+  is an error, as openconnect), and the sign-in started again with the cookie; each auth-reply after it carries `<host-scan-token>`,
+  and the `<host-scan>` elements the server keeps sending are ignored. The wire format follows openconnect's `csd-post.sh`, `auth.c`
+  and `http.c`, Cisco's DAP endpoint-attribute table and two published server exchanges; `HostScan.cpp`'s header cites the source of
+  each part. Still without a public source: how Cisco's own scanner writes a registry entry beyond the `exists`, `type` ("dword" or
+  "string") and `value` attributes the DAP table names (the `{}` line, the order, a dword in decimal), the eight lower-case hex digits
+  of `crc32`, and any scan.xml status other than `TOKEN_SUCCESS` (taken as a refusal). **What is sent:**
   `endpoint.os.version` "TheoryCraftOS" and `endpoint.os.architecture` (the kernel has no release number, so no service pack),
   `endpoint.policy.location` "Default", `endpoint.device.protection` "none", `endpoint.device.hostname` (the node name, `tcos`), each
   physical adapter's `endpoint.device.MAC` (unless `csd_mac` is 0), and for each check of data.xml whether it is there: a file
@@ -139,9 +146,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   `..` names nothing here), a registry key or value of the Windows programs' registry (`endpoint.registry[..]`: exists, and a value's
   type and value), a running program (`endpoint.process[..]`). No antivirus, firewall or antispyware product is claimed (there is
   none), nor open ports or a scanner version; a check of another kind, or one that cannot be made, is left out of the report rather
-  than guessed. `csd` 0 refuses such servers (Unsupported). If the server refuses the report (`TOKEN_INVALID`), its policy turns the
-  computer away (its message), or it asks for the scan again after taking the report, the connection fails with Authentication and
-  the server's words. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
+  than guessed. `csd` 0 refuses such servers (Unsupported). If the server refuses the report (a status other than `TOKEN_SUCCESS`),
+  its policy turns the computer away (its message), or after the scan it offers nothing but the scan again, the connection fails with
+  Authentication and the server's words. Compression is as openconnect: `compression` `stateless` (default) offers LZ4 and LZS on CSTP and DTLS, `all` adds
   deflate on CSTP, `none` offers nothing. The server's AnyConnect profile (`vpn-profile-manifest`), Post-Auth-XML, NBNS, the proxy PAC
   address and Always-On are logged but not acted on.
 - **Fortinet:** FortiClient's host check (a `hostcheck` redirect after signing in, or from `/remote/index`) fails with Unsupported,
