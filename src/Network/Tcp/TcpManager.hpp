@@ -61,16 +61,18 @@ class TcpManager {
 
   // --- used by TcpSocket (with its own lock held): what it is, published in the tables
   // A free local port for a connection to `remote`:`remote_port`, taken for `socket` at once (0: none free).
-  uint16_t claim_connection(TcpSocket* socket, const IpAddress& remote, uint16_t remote_port);
-  // `socket` listens on `port` for `families`; false if another listener has the port for one of them.
-  bool claim_listener(TcpSocket* socket, uint16_t port, IpFamilies families);
+  // `local`: the address of this host it leaves from.
+  uint16_t claim_connection(TcpSocket* socket, const IpAddress& local, const IpAddress& remote, uint16_t remote_port);
+  // `socket` listens on `port` for `families` at `local` (unspecified: any address of this host); false if another listener has the port
+  // for one of them and an address in common.
+  bool claim_listener(TcpSocket* socket, uint16_t port, IpFamilies families, const IpAddress& local);
   // `socket` is closed: no segment finds it any more, and its port is free.
   void release(TcpSocket* socket);
   // The manager's reference to `socket` (null once it was forgotten).
   SharedPointer<TcpSocket> reference(TcpSocket* socket) const;
 
-  // Answers a segment for which there is no connection with a reset.
-  void send_reset(const IpAddress& to, uint16_t to_port, uint16_t from_port, const TcpSegment& cause);
+  // Answers a segment for which there is no connection with a reset (from `from`, the address it was sent to).
+  void send_reset(const IpAddress& from, const IpAddress& to, uint16_t to_port, uint16_t from_port, const TcpSegment& cause);
 
   uint32_t connection_count() const { return connections_.count(); }   // (for tests)
 
@@ -89,7 +91,8 @@ class TcpManager {
   void unpublish(TcpSocket* socket);
   SharedPointer<TcpSocket> shared(TcpSocket* socket) const;
   bool snapshot(List<Snapshot>* out) const;
-  void spawn(TcpSocket& listener, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port, const TcpSegment& syn);
+  void spawn(TcpSocket& listener, const IpAddress& local_address, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
+             const TcpSegment& syn);
 
   IIpLayer& ip_;
   allocators::IAllocator& allocator_;

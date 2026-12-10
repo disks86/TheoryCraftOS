@@ -565,7 +565,33 @@ static void test_routing() {
   set.clear();
 }
 
+// TunnelAddresses' several addresses: the primary one of each version first, the others beside it, at most 8 more of each.
+static void test_tunnel_addresses() {
+  TunnelAddresses t;
+  CHECK(t.address_count() == 0);
+  CHECK(!t.add_address(IpAddress(), 24) && !t.add_address(IpAddress(Ipv4Address::make(224, 0, 0, 1)), 4) &&
+        !t.add_address(IpAddress(Ipv4Address::make(127, 0, 0, 1)), 8) && !t.add_address(IpAddress(Ipv4Address::make(10, 0, 0, 1)), 33));
+  CHECK(t.add_address(IpAddress(Ipv4Address::make(10, 1, 0, 2)), 24));
+  CHECK(t.ipv4 == Ipv4Address::make(10, 1, 0, 2) && t.ipv4_prefix == 24 && t.extra_address_count == 0);
+  Ipv6Address v6a, v6b;
+  CHECK(parse_ipv6("fd01::2", &v6a) && parse_ipv6("fd01::3", &v6b));
+  CHECK(t.add_address(IpAddress(v6a), 64) && t.ipv6 == v6a && t.ipv6_prefix == 64);
+  CHECK(t.add_address(IpAddress(v6b), 64) && t.add_address(IpAddress(Ipv4Address::make(10, 1, 0, 3)), 24));
+  CHECK(t.add_address(IpAddress(Ipv4Address::make(10, 1, 0, 3)), 24) && t.extra_address_count == 2);   // (once only)
+  CHECK(t.address_count() == 4);
+  CHECK(t.address_at(0) == (InterfaceAddress{IpAddress(Ipv4Address::make(10, 1, 0, 2)), 24}));
+  CHECK(t.address_at(1) == (InterfaceAddress{IpAddress(Ipv4Address::make(10, 1, 0, 3)), 24}));
+  CHECK(t.address_at(2) == (InterfaceAddress{IpAddress(v6a), 64}) && t.address_at(3) == (InterfaceAddress{IpAddress(v6b), 64}));
+  CHECK(t.has_address(IpAddress(v6b)) && !t.has_address(IpAddress(Ipv4Address::make(10, 1, 0, 4))) && !t.has_address(IpAddress()));
+  for (uint8_t i = 0; i < 7; ++i) CHECK(t.add_address(IpAddress(Ipv4Address::make(10, 2, 0, i + 1)), 24));
+  CHECK(!t.add_address(IpAddress(Ipv4Address::make(10, 3, 0, 1)), 24));   // (8 more IPv4 ones already)
+  CHECK(t.add_address(IpAddress(v6a), 64));                                // (one there: no room needed)
+  TunnelAddresses copy = t;
+  CHECK(copy.address_count() == t.address_count() && copy.address_at(9) == t.address_at(9));
+}
+
 int main() {
+  test_tunnel_addresses();
   test_settings();
   test_profiles();
   test_prefixes();

@@ -216,6 +216,7 @@ struct ScriptTunnel final : IVpnTunnel {
   bool* drop;   // set by the test: the server goes away
   bool movable = false;   // network_changed() carries on over the new network (as IKEv2 with MOBIKE does)
   std::vector<INetworkStack*>* moves = nullptr;
+  bool* grow = nullptr;       // set by the test: the server assigns one more address while the tunnel is up
   bool* redirect = nullptr;   // set by the test: the server sends the tunnel to 198.51.100.7 (by name), which gives another address
   INetworkStack* redirected_over = nullptr;
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
@@ -263,6 +264,9 @@ struct ScriptTunnel final : IVpnTunnel {
       }
       env.sink->log("handshake done");
       state_ = TunnelState::Up;
+    } else if (state_ == TunnelState::Up && grow && *grow) {
+      *grow = false;
+      (void)given.add_address(IpAddress(Ipv4Address::make(172, 31, 9, 2)), 24);
     } else if (state_ == TunnelState::Up && redirect && *redirect) {
       *redirect = false;
       IpAddress target;
@@ -351,6 +355,8 @@ struct Bed {
   bool drop = false, redirect = false;
   bool need_password = false, check_identity = false;
   bool full_tunnel_from_server = true;
+  bool several_addresses = false;   // the server assigns 172.31.5.2/24 beside 10.99.0.2, and fd31::2/64 and fd31::3/64
+  bool grow = false;
   bool split_dns_rule = false;   // the server sends "lab.example" (and a name under it) to a server of its own, 10.99.0.77
   bool movable = false;
   int tunnels_made = 0;
@@ -384,6 +390,7 @@ struct Bed {
     t->sent = &bed.sent;
     t->drop = &bed.drop;
     t->redirect = &bed.redirect;
+    t->grow = &bed.grow;
     t->movable = bed.movable;
     t->moves = &bed.moves;
     bed.transports.push_back(env.transport);
@@ -392,6 +399,13 @@ struct Bed {
     t->check_identity = bed.check_identity;
     t->given.ipv4 = Ipv4Address::make(10, 99, 0, 2);
     t->given.ipv4_prefix = 24;
+    if (bed.several_addresses) {
+      Ipv6Address first, second;
+      (void)parse_ipv6("fd31::2", &first);
+      (void)parse_ipv6("fd31::3", &second);
+      CHECK(t->given.add_address(IpAddress(Ipv4Address::make(172, 31, 5, 2)), 24) && t->given.add_address(IpAddress(first), 64) &&
+            t->given.add_address(IpAddress(second), 64));
+    }
     (void)t->given.add_dns(IpAddress(Ipv4Address::make(10, 99, 0, 1)));
     (void)t->given.set_domain("corp.example");
     if (bed.split_dns_rule) {
@@ -489,6 +503,44 @@ static void test_split_tunnel() {
   CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
   CHECK(bed.manager.status().full_tunnel && bed.stacks.route(kInternet) == vpn);
   CHECK(bed.manager.status().addresses.dns_count == 1 && bed.manager.status().addresses.dns[0] == IpAddress(Ipv4Address::make(9, 9, 9, 9)));
+}
+
+// A tunnel with several addresses: each goes on the tunnel's stack, its subnets go through the tunnel even in a split tunnel, the status
+// has them all, and an address the server adds later is put on too.
+static void test_several_addresses() {
+  Bed bed;
+  bed.full_tunnel_from_server = false;
+  bed.several_addresses = true;
+  const uint32_t id = bed.add("Several", {});
+  bed.manager.connect(id);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+  NetworkStack* vpn = bed.stacks.at(1);
+  NetworkStack* phys = bed.stacks.at(0);
+  const VpnStatus s = bed.manager.status();
+  CHECK(s.addresses.address_count() == 4 && s.addresses.has_address(IpAddress(Ipv4Address::make(172, 31, 5, 2))));
+  Ipv6Address second;
+  CHECK(parse_ipv6("fd31::3", &second));
+  CHECK(vpn->has_address(IpAddress(Ipv4Address::make(172, 31, 5, 2))) && vpn->has_address(IpAddress(second)));
+  CHECK(vpn->has_address(IpAddress(Ipv4Address::make(10, 99, 0, 2))) && !phys->has_address(IpAddress(Ipv4Address::make(172, 31, 5, 2))));
+  CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 31, 5, 77))) == vpn);   // (on a tunnel address's subnet: no route needed)
+  CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 31, 6, 77))) == phys);
+  CHECK(bed.stacks.route(kInternet) == phys);
+  // A packet from the secondary address goes out of the tunnel with it as its source.
+  auto socket = vpn->udp_open_at(IpAddress(Ipv4Address::make(172, 31, 5, 2)), 0, IpFamilies::V4);
+  CHECK(socket);
+  bed.sent.clear();
+  const uint8_t hello[4] = {1, 2, 3, 4};
+  CHECK(socket && socket->send_to(Ipv4Address::make(10, 1, 2, 3), 9999, ConstByteView(hello)));
+  CHECK(bed.run_until([&] { return !bed.sent.empty(); }, 2000));
+  CHECK(!bed.sent.empty() && bed.sent[0][12] == 172 && bed.sent[0][13] == 31 && bed.sent[0][14] == 5 && bed.sent[0][15] == 2);
+  // The server adds an address: the manager sees the change and puts it on.
+  bed.grow = true;
+  CHECK(bed.run_until([&] { return vpn->has_address(IpAddress(Ipv4Address::make(172, 31, 9, 2))); }, 3000));
+  CHECK(bed.manager.status().addresses.address_count() == 5 && bed.stacks.route(IpAddress(Ipv4Address::make(172, 31, 9, 1))) == vpn);
+  bed.manager.disconnect();
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+  CHECK(!vpn->has_address(IpAddress(Ipv4Address::make(172, 31, 5, 2))) && !vpn->has_address(IpAddress(second)));
+  CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 31, 5, 77))) == phys);
 }
 
 // Split DNS by domain: the server's rule's domains are resolved inside the tunnel, by the rule's own server; the profile's
@@ -816,6 +868,7 @@ int main() {
   test_vault_binding();
   test_connect_and_route();
   test_split_tunnel();
+  test_several_addresses();
   test_split_dns_rules();
   test_reconnect_and_kill_switch();
   test_network_change();

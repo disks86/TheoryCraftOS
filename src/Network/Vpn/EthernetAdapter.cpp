@@ -461,7 +461,7 @@ void EthernetAdapter::handle_ipv4(ConstByteView packet, bool for_our_mac) {
       const uint32_t length = static_cast<uint32_t>(udp[4] << 8 | udp[5]);
       if (length >= 8 && length <= udp.size()) {
         const Ipv4Address source = Ipv4Address::make(packet[12], packet[13], packet[14], packet[15]);
-        dhcp_socket_->deliver(IpAddress(source), static_cast<uint16_t>(udp[0] << 8 | udp[1]), udp.subview(8, length - 8));
+        dhcp_socket_->deliver(IpAddress(source), static_cast<uint16_t>(udp[0] << 8 | udp[1]), IpAddress(destination), udp.subview(8, length - 8));
       }
       return;
     }

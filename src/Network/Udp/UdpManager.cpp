@@ -21,29 +21,41 @@
 
 namespace network {
 
-bool UdpManager::port_in_use(uint16_t port, IpFamilies families) const {
+// (two sockets clash on a port when they take a common IP version and a common local address: a socket bound to one address and one bound
+// to another share the port, as on Linux; one bound to any address clashes with both)
+bool UdpManager::port_in_use(uint16_t port, IpFamilies families, const IpAddress& local) const {
+  SocketKey wanted;
+  wanted.local = local;
   return table_.any(hash_port(port), [&](const SocketKey& k, const UdpSocket& s) {
-    return k.local_port == port && !s.closed() && families_overlap(k.families, families);
+    return k.local_port == port && !s.closed() && families_overlap(k.families, families) && k.local_overlaps(wanted);
   });
 }
 
-SharedPointer<UdpSocket> UdpManager::open(uint16_t port, IpFamilies families) {
+SharedPointer<UdpSocket> UdpManager::open(uint16_t port, IpFamilies families) { return open_at(IpAddress(), port, families); }
+
+SharedPointer<UdpSocket> UdpManager::open_at(const IpAddress& local, uint16_t port, IpFamilies families) {
+  if (!local.is_unspecified()) {   // (bound to an address: only its version)
+    const IpFamilies own = local.v6 ? IpFamilies::V6 : IpFamilies::V4;
+    if (!families_overlap(families, own)) [[unlikely]] return SharedPointer<UdpSocket>();
+    families = own;
+  }
   kernel::ScopedMutex guard(table_mutex_);
   if (port == 0) {
     for (uint32_t tries = 0; tries < 16384 && port == 0; ++tries) {
       const uint16_t candidate = next_ephemeral_;
       next_ephemeral_ = next_ephemeral_ == 65535 ? 49152 : next_ephemeral_ + 1;
-      if (!port_in_use(candidate, IpFamilies::Both)) port = candidate;  // (an ephemeral port is free for both versions)
+      if (!port_in_use(candidate, IpFamilies::Both, IpAddress())) port = candidate;  // (an ephemeral port is free for both versions and every address)
     }
     if (port == 0) return SharedPointer<UdpSocket>();
-  } else if (port_in_use(port, families)) {
+  } else if (port_in_use(port, families, local)) {
     return SharedPointer<UdpSocket>();
   }
-  SharedPointer<UdpSocket> socket = SharedPointer<UdpSocket>::make(allocator_, ip_, allocator_, port, families);
+  SharedPointer<UdpSocket> socket = SharedPointer<UdpSocket>::make(allocator_, ip_, allocator_, port, families, local);
   if (!socket || !sockets_.push_back(socket)) [[unlikely]] return SharedPointer<UdpSocket>();
   SocketKey key;
   key.local_port = port;
   key.families = families;
+  key.local = local;
   if (!table_.insert(hash_port(port), key, socket)) {
     sockets_.remove_at(sockets_.count() - 1);
     return SharedPointer<UdpSocket>();
@@ -66,10 +78,10 @@ bool UdpManager::handle(const IpAddress& source, const IpAddress& destination, C
   }
   // (a closed socket may linger in the table until reap(); one opened on its port since then comes after it in the bucket)
   const SharedPointer<UdpSocket> to = table_.find(hash_port(port), [&](const SocketKey& k, const UdpSocket& s) {
-    return k.local_port == port && !s.closed() && families_take(k.families, source.v6);
+    return k.local_port == port && !s.closed() && families_take(k.families, source.v6) && k.takes_local(destination);
   });
   if (!to) return false;
-  to->deliver(source, source_port, datagram.dropped(8));
+  to->deliver(source, source_port, destination, datagram.dropped(8));
   return true;
 }
 

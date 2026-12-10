@@ -1298,6 +1298,17 @@ static void test_parsers() {
     });
   }
   server.cipher = EspCipher::Cbc128Sha1;
+  {  // several addresses: the first of each version is the primary one, the others go beside it with the same netmask
+    const std::string several =
+        "<response status=\"success\"><ip-address>10.80.0.5</ip-address><ip-address>10.80.0.6</ip-address>"
+        "<ip-address-v6>fd80::5/64</ip-address-v6><ip-address-v6>fd80::6/64</ip-address-v6><netmask>255.255.0.0</netmask></response>";
+    gp::GatewayConfig c;
+    CHECK(gp::parse_gateway_config(sv(several), a, &c));
+    CHECK(c.has_ipv4 && c.has_ipv6 && !c.bad_value && c.addresses.ipv4 == Ipv4Address::make(10, 80, 0, 5) && c.addresses.ipv4_prefix == 16);
+    CHECK(c.addresses.address_count() == 4 && c.addresses.extra_address_count == 2);
+    CHECK(c.addresses.address_at(1) == (InterfaceAddress{IpAddress(Ipv4Address::make(10, 80, 0, 6)), 16}));
+    CHECK(c.addresses.address_at(3).address.v6 && c.addresses.address_at(3).prefix_length == 64);
+  }
   {
     gp::GatewayConfig c;
     CHECK(!gp::parse_gateway_config("<response status=\"error\"><error>x</error></response>", a, &c));

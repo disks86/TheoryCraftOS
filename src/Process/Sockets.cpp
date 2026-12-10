@@ -30,7 +30,8 @@ namespace {
 SocketManager* g_sockets = nullptr;
 constexpr uint32_t kSuccess = 0, kInvalidHandle = 0xC0000008u, kInvalidParameter = 0xC000000Du, kConnectionRefused = 0xC0000236u,
                    kAddressAlreadyInUse = 0xC000020Au, kConnectionReset = 0xC0000050u, kNoSuchDevice = 0xC000000Eu, kInvalidConnection = 0xC0000140u,
-                   kTooManyAddresses = 0xC0000209u, kInvalidAddress = 0xC0000141u;
+                   kTooManyAddresses = 0xC0000209u, kInvalidAddress = 0xC0000141u,
+                   kAddressNotAvailable = 0xC0000207u;   // STATUS_INVALID_ADDRESS_COMPONENT: WSAEADDRNOTAVAIL, EADDRNOTAVAIL
 
 // ::ffff:a.b.c.d (RFC 4291 2.5.5.2)
 bool is_v4_mapped(const Ipv6Address& a) {
@@ -147,20 +148,38 @@ uint32_t SocketManager::open_udp(Socket& s, network::INetworkStack& stack, uint1
     s.udp = s.raw_socket;
     return kSuccess;
   }
-  s.udp = stack.udp_open_families(port, families_of(s));
+  s.udp = stack.udp_open_at(s.bound_local, port, families_of(s));
   return s.udp ? kSuccess : kAddressAlreadyInUse;
 }
 
+// The interface that has `local` as one of its addresses (a socket bound to it lives there), or null.
+network::INetworkStack* SocketManager::stack_with(const IpAddress& local) const {
+  for (uint32_t i = 0; i < stacks_.count(); ++i) {
+    network::INetworkStack* stack = stacks_.at(i);
+    if (stack && stack->has_address(local)) return stack;
+  }
+  return nullptr;
+}
+
 uint32_t SocketManager::bind(uint32_t id, const IpAddress& address, uint16_t port) {
-  // Binding to one of several local addresses is not offered: every interface's own address is used as whatever it is. The address must still be one the
-  // socket's family can carry.
+  // An unspecified address takes any of the interface's; a specific one must be an address of some interface (any of its addresses: the primary
+  // one or a secondary one), which the socket then lives on, hears only packets to, and sends from. A loopback address is every interface's.
   Socket* s = at(id);
   if (!s) return kInvalidHandle;
   IpAddress local;
   if (!to_network(*s, address, &local)) return kInvalidAddress;
   if (s->bound) return kAddressAlreadyInUse;
-  network::INetworkStack* stack = stack_for(*s, IpAddress());
+  network::INetworkStack* stack = nullptr;
+  if (local.is_unspecified() || local.is_loopback() || s->raw) {
+    stack = stack_for(*s, local.is_loopback() ? local : IpAddress());
+  } else {
+    stack = stack_with(local);
+    if (!stack) [[unlikely]] return kAddressNotAvailable;   // (no interface has it)
+    if (s->stack && s->stack != stack) [[unlikely]] return kAddressNotAvailable;   // (a raw socket opened on another one already)
+    s->stack = stack;
+  }
   if (!stack) return kNoSuchDevice;
+  if (!s->raw) s->bound_local = local.is_unspecified() ? IpAddress() : local;
   if (s->proto == SocketProto::Udp) {
     // (a raw socket that hears packets already stays as it is: there is no port to give it)
     if (!(s->raw && !s->raw_echo && s->udp))
@@ -198,7 +217,9 @@ uint32_t SocketManager::connect(uint32_t id, const IpAddress& address, uint16_t 
   }
   network::INetworkStack* stack = stack_for(*s, destination);
   if (!stack) return kNoSuchDevice;
+  if (!s->bound_local.is_unspecified() && s->bound_local.v6 != destination.v6) return kInvalidAddress;   // (bound to an address of the other version)
   s->tcp = stack->tcp_open();
+  if (s->tcp && !s->tcp->bind_address(s->bound_local)) { s->tcp.reset(); return kAddressNotAvailable; }   // (the address went away since bind())
   if (!s->tcp || !s->tcp->connect_ip(destination, port)) { s->tcp.reset(); return kTooManyAddresses; }
   s->peer_address = destination;
   s->peer_port = port;
@@ -213,7 +234,7 @@ bool SocketManager::arrival(uint32_t id, const IpAddress& sender, IpAddress* des
   if (sender.v6 && is_v4_mapped(sender.ipv6))
     from = IpAddress(Ipv4Address::make(sender.ipv6.bytes[12], sender.ipv6.bytes[13], sender.ipv6.bytes[14], sender.ipv6.bytes[15]));
   if (from.is_loopback()) {
-    *destination = to_program(*s, from);
+    *destination = to_program(*s, s->last_to.v6 == from.v6 && s->last_to.is_loopback() ? s->last_to : from);
     *interface_index = 1;
     return true;
   }
@@ -222,7 +243,9 @@ bool SocketManager::arrival(uint32_t id, const IpAddress& sender, IpAddress* des
     if (stacks_.at(i) == s->stack) index = i;
   *interface_index = 2 + index;
   IpAddress local = from.v6 ? IpAddress(network::kIpv6Any) : IpAddress(network::kAnyAddress);
-  if (s->stack) {
+  if (!s->last_to.is_unspecified() && s->last_to.v6 == from.v6) {
+    local = s->last_to;      // (where the last datagram taken was sent: one of the interface's addresses, or a broadcast or group address)
+  } else if (s->stack) {
     if (from.v6) {
       const network::Ipv6Configuration c6 = s->stack->configuration6();
       local = IpAddress(from.ipv6.is_link_local() || !c6.global_ready ? c6.link_local : c6.global);
@@ -252,6 +275,7 @@ uint32_t SocketManager::listen(uint32_t id, uint32_t backlog) {
     if (!stack) return kNoSuchDevice;
     s->tcp = stack->tcp_open();
     if (!s->tcp) return kAddressAlreadyInUse;
+    if (!s->tcp->bind_address(s->bound_local)) { s->tcp.reset(); return kAddressNotAvailable; }
   }
   if (!s->tcp->listen_families(s->bound_port, families_of(*s))) return kAddressAlreadyInUse;
   s->listening = true;
@@ -336,6 +360,7 @@ uint32_t SocketManager::receive(uint32_t id, ByteView buffer, uint32_t* got, IpA
       if (datagram_length) *datagram_length = s->held_count();
       if (from_address) *from_address = to_program(*s, s->held_from);
       if (from_port) *from_port = s->held_port;
+      s->last_to = s->held_to;
       s->held_datagram = false;
       s->held->clear();
       return kSuccess;
@@ -344,7 +369,7 @@ uint32_t SocketManager::receive(uint32_t id, ByteView buffer, uint32_t* got, IpA
     IpAddress sender;
     uint16_t sender_port = 0;
     uint32_t length = 0;
-    if (!s->udp->receive_from_ip(buffer, &sender, &sender_port, &length)) { *would_block = true; return kSuccess; }
+    if (!s->udp->receive_from_to(buffer, &sender, &sender_port, &s->last_to, &length)) { *would_block = true; return kSuccess; }
     *got = length < buffer.size() ? length : uint32_t(buffer.size());
     if (datagram_length) *datagram_length = length;
     if (from_address) *from_address = to_program(*s, sender);
@@ -396,7 +421,7 @@ uint32_t SocketManager::peek(uint32_t id, ByteView buffer, uint32_t* got, IpAddr
       held.clear();
       if (!held.put_zeros(kLargest)) return 0xC000009Au;
       uint32_t length = 0;
-      if (!s->udp->receive_from_ip(held.writable_view(), &s->held_from, &s->held_port, &length)) {
+      if (!s->udp->receive_from_to(held.writable_view(), &s->held_from, &s->held_port, &s->held_to, &length)) {
         held.clear();
         *would_block = true;
         return kSuccess;
@@ -408,6 +433,7 @@ uint32_t SocketManager::peek(uint32_t id, ByteView buffer, uint32_t* got, IpAddr
     const uint32_t n = s->held_count() < buffer.size() ? s->held_count() : uint32_t(buffer.size());
     buffer.first(n).copy_from(held.view().first(n));
     *got = n;
+    s->last_to = s->held_to;
     if (datagram_length) *datagram_length = s->held_count();
     if (from_address) *from_address = to_program(*s, s->held_from);
     if (from_port) *from_port = s->held_port;
@@ -486,10 +512,18 @@ bool SocketManager::local_name(uint32_t id, IpAddress* address, uint16_t* port) 
   if (!s) return false;
   const bool has_peer = s->proto == SocketProto::Udp ? s->udp_connected : !!s->tcp && !s->listening;
   IpAddress local = s->ipv6 && (!has_peer || s->peer_address.v6) ? IpAddress(network::kIpv6Any) : IpAddress(network::kAnyAddress);
-  if (s->stack && has_peer) {
-    // The address this socket's packets leave from: the loopback for a loopback peer, else the interface's own of the peer's kind.
+  const IpAddress connection_local = s->proto == SocketProto::Tcp && s->tcp ? s->tcp->local_ip() : IpAddress();
+  if (!s->bound_local.is_unspecified()) {
+    local = s->bound_local;      // (bound to one address: it is the socket's, connected or not)
+  } else if (has_peer && !connection_local.is_unspecified()) {
+    local = connection_local;    // (a connection: the address it was reached on or left from)
+  } else if (s->stack && has_peer) {
+    // The address this socket's packets leave from: the loopback for a loopback peer, else the one the interface's source selection picks for the peer.
     const IpAddress& peer = s->peer_address;
-    if (peer.is_loopback()) {
+    const IpAddress picked = s->stack->source_address(peer);
+    if (!picked.is_unspecified() && picked.v6 == peer.v6) {
+      local = picked;
+    } else if (peer.is_loopback()) {
       local = peer;
     } else if (peer.v6) {
       const network::Ipv6Configuration c6 = s->stack->configuration6();

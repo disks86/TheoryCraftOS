@@ -83,9 +83,9 @@ class SocketManager {
   static constexpr uint32_t kMostHeld = 65536;
   uint32_t peek(uint32_t id, ByteView buffer, uint32_t* got, network::IpAddress* from_address, uint16_t* from_port, bool* would_block, bool* peer_closed,
                 allocators::IAllocator& allocator, uint32_t* datagram_length = nullptr);
-  // Where a packet from `sender` (as the program sees the address) arrived at this socket: the address it was sent to, as far as that can be told (the
-  // loopback for a loopback sender, else the socket's interface's own address of the sender's kind), and the interface's number as Linux counts them (1 the
-  // loopback, 2 the first interface, ...). False if there is no such socket.
+  // Where a packet from `sender` (as the program sees the address) arrived at this socket: the address the last datagram taken was sent to (one of the
+  // interface's addresses, a secondary one too, or a broadcast or group address), else the loopback for a loopback sender or the interface's own address
+  // of the sender's kind; and the interface's number as Linux counts them (1 the loopback, 2 the first interface, ...). False if there is no such socket.
   bool arrival(uint32_t id, const network::IpAddress& sender, network::IpAddress* destination, uint32_t* interface_index);
   uint32_t shutdown(uint32_t id, uint32_t how);  // 0 receive, 1 send, 2 both
   bool set_non_blocking(uint32_t id, bool on);
@@ -173,6 +173,11 @@ class SocketManager {
     bool listening = false;
     bool bound = false;
     uint16_t bound_port = 0;
+    // The address bind() named, as the network stack has it, when it named one (unspecified: any): the socket lives on the interface that has it,
+    // hears only packets to it and sends from it.
+    network::IpAddress bound_local;
+    // Where the last datagram a receive() took was sent (the interface's address it came to, or a broadcast or group address), for IP_PKTINFO.
+    network::IpAddress last_to;
     network::INetworkStack* stack = nullptr;       // the interface it ended up on (chosen at connect()/first send, or bind()/listen())
     SharedPointer<network::ITcpSocket> tcp;
     SharedPointer<network::IUdpSocket> udp;
@@ -190,7 +195,7 @@ class SocketManager {
     UniquePointer<ByteBuffer> held;
     uint32_t held_start = 0;
     bool held_datagram = false;
-    network::IpAddress held_from;      // (as the stack gave it)
+    network::IpAddress held_from, held_to;      // (as the stack gave them)
     uint16_t held_port = 0;
     uint32_t held_count() const { return held ? uint32_t(held->size()) - held_start : 0; }
   };
@@ -206,6 +211,7 @@ class SocketManager {
   static network::IpAddress to_program(const Socket& s, const network::IpAddress& address);
   static network::IpFamilies families_of(const Socket& s);
   uint32_t open_udp(Socket& s, network::INetworkStack& stack, uint16_t port);
+  network::INetworkStack* stack_with(const network::IpAddress& local) const;
 
   network::IStackProvider& stacks_;
   Socket sockets_[kCapacity];

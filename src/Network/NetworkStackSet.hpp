@@ -68,7 +68,11 @@ INetworkStack* physical_default(const IStackProvider& stacks, bool (*skip)(const
 // The interface reaches beyond itself for this family (an IPv4 address; a global IPv6 one with a router), and `destination` is on the
 // interface's own network (its IPv4 subnet, its on-link IPv6 prefix, or link-local).
 bool stack_reaches(const INetworkStack& stack, bool v6);
+// (Its secondary addresses' subnets count too: see INetworkStack::add_address.)
 bool stack_on_network(const INetworkStack& stack, const IpAddress& destination);
+// `destination` is a unicast address on the subnet of one of the interface's addresses (primary or secondary, either version; never a
+// link-local, multicast or broadcast one): for a VPN's interface, the tunnel's own network.
+bool stack_has_subnet(const INetworkStack& stack, const IpAddress& destination);
 // IStackProvider::route()'s rule: physical_route(), and the loopback by any stack.
 INetworkStack* provider_route(const IStackProvider& stacks, const IpAddress& destination, IpFamilies families);
 

@@ -28,18 +28,31 @@ bool stack_reaches(const INetworkStack& stack, bool v6) {
   return c6.global_ready && !c6.router.is_unspecified();
 }
 
-// `destination` is on the interface's own network: its IPv4 subnet, its on-link IPv6 prefix, or link-local.
+bool stack_has_subnet(const INetworkStack& stack, const IpAddress& destination) {
+  if (destination.is_unspecified() || destination.is_multicast() || destination.is_loopback()) return false;
+  if (destination.v6 ? destination.ipv6.is_link_local() : destination.ipv4.is_limited_broadcast()) return false;
+  InterfaceAddress list[2 * INetworkStack::kMaxSecondaryAddresses + 2];
+  const uint32_t n = stack.addresses(ArrayView<InterfaceAddress>(list));
+  for (uint32_t i = 0; i < n && i < sizeof(list) / sizeof(list[0]); ++i)
+    if (list[i].prefix_length != 0 && list[i].on_subnet(destination)) return true;   // (a /0 is no subnet: it would take everything)
+  return false;
+}
+
+// `destination` is on the interface's own network: its IPv4 subnet, its on-link IPv6 prefix, or link-local - or a secondary address's subnet.
 bool stack_on_network(const INetworkStack& stack, const IpAddress& destination) {
   if (destination.v6) {
     const Ipv6Configuration c6 = stack.configuration6();
     const Ipv6Address& d = destination.ipv6;
     if (d.is_link_local() || d.is_multicast()) return c6.link_local_ready;
-    return c6.global_ready && c6.prefix_length != 0 && d.in_prefix(c6.prefix, c6.prefix_length);
+    if (c6.global_ready && c6.prefix_length != 0 && d.in_prefix(c6.prefix, c6.prefix_length)) return true;
+    return stack_has_subnet(stack, destination);
   }
   const IpConfiguration c = stack.configuration();
-  if (c.address.is_unspecified()) return false;
-  return destination.ipv4.in_subnet(c.address, c.netmask) || destination.ipv4.is_limited_broadcast() || destination.ipv4.is_multicast() ||
-         destination.ipv4 == Ipv4Address::subnet_broadcast(c.address, c.netmask);
+  if (!c.address.is_unspecified() &&
+      (destination.ipv4.in_subnet(c.address, c.netmask) || destination.ipv4.is_limited_broadcast() || destination.ipv4.is_multicast() ||
+       destination.ipv4 == Ipv4Address::subnet_broadcast(c.address, c.netmask)))
+    return true;
+  return stack_has_subnet(stack, destination);
 }
 
 INetworkStack* physical_default(const IStackProvider& stacks, bool (*skip)(const IStackProvider&, uint32_t)) {

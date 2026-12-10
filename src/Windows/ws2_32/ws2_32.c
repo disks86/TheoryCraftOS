@@ -120,6 +120,7 @@ static int wsa_error_for(NTSTATUS status) {
     case 0xC000000Eu: return WSAENETUNREACH_;
     case 0xC0000140u: return WSAENOTCONN_;
     case 0xC0000209u: return WSAEADDRNOTAVAIL_;
+    case 0xC0000207u: return WSAEADDRNOTAVAIL_;     /* STATUS_INVALID_ADDRESS_COMPONENT: bind() to an address no interface has */
     case 0xC0000141u: return WSAEAFNOSUPPORT_;      /* STATUS_INVALID_ADDRESS: the address is not one this socket's family can use (IPv4 on an IPv6-only socket) */
     case 0xC0000023u: return WSAEFAULT_;            /* STATUS_BUFFER_TOO_SMALL: an address buffer too small for the address */
     case 0xC0000238u: return WSAENOTCONN_;          /* STATUS_NOT_CONNECTED */

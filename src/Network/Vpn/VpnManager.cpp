@@ -54,6 +54,8 @@ bool same_addresses(const TunnelAddresses& a, const TunnelAddresses& b) {
               a.dns_rule_count == b.dns_rule_count;
   for (uint32_t i = 0; same && i < a.dns_rule_count && i < TunnelAddresses::kMaxDnsRules; ++i) same = a.dns_rules[i] == b.dns_rules[i];
   for (uint32_t i = 0; same && i < a.dns_count && i < TunnelAddresses::kMaxDns; ++i) same = a.dns[i] == b.dns[i];
+  same = same && a.extra_address_count == b.extra_address_count;
+  for (uint32_t i = 0; same && i < a.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i) same = a.extra_addresses[i] == b.extra_addresses[i];
   for (uint32_t i = 0; same && i < a.route_count && i < TunnelAddresses::kMaxRoutes; ++i)
     same = a.routes[i].address == b.routes[i].address && a.routes[i].length == b.routes[i].length;
   for (uint32_t i = 0; same && i < a.excluded_count && i < TunnelAddresses::kMaxRoutes; ++i)
@@ -509,6 +511,28 @@ void VpnManager::apply_up() {
   }
   stack->configure(c);
   stack->configure6(a.ipv6, a.ipv6_prefix, TunnelInterface::kPeerLinkLocal, dns6);
+  // The server's other addresses: secondary ones on the same interface (taken away first: a change of addresses replaces them all).
+  static_assert(TunnelAddresses::kMaxExtraPerVersion <= INetworkStack::kMaxSecondaryAddresses, "the stack holds every extra address of a version");
+  stack->clear_secondary_addresses();
+  for (uint32_t i = 0; i < a.extra_address_count && i < TunnelAddresses::kMaxExtraAddresses; ++i)
+    if (!stack->add_address(a.extra_addresses[i])) [[unlikely]] add_log("An address of the connection could not be put on the tunnel's adapter.");
+  if (a.extra_address_count != 0) {   // (the window shows the addresses on one line; the log has each with its prefix)
+    char line[40 + (TunnelAddresses::kMaxExtraAddresses + 2) * 46];
+    uint32_t used = 0;
+    const auto put = [&](StringView piece) {
+      for (char ch : piece)
+        if (used + 1 < sizeof line) line[used++] = ch;
+    };
+    put("Addresses: ");
+    for (uint32_t i = 0, n = a.address_count(); i < n; ++i) {
+      const InterfaceAddress entry = a.address_at(i);
+      char text[64];
+      const uint32_t length = format_prefix(IpPrefix{entry.address, entry.prefix_length}, ArrayView<char>(text, sizeof text));
+      if (i) put(", ");
+      put(StringView(text, length));
+    }
+    add_log(StringView(line, used));
+  }
   // Split DNS by domain: the tunnel's resolver asks each rule's servers for the names under its domains.
   DnsServerRules* rules = &dns_rules_scratch_;
   *rules = DnsServerRules{};
@@ -555,6 +579,7 @@ void VpnManager::apply_down(bool keep_kill_switch) {
   const int32_t index = tunnel_stack_index();
   if (index >= 0) {
     NetworkStack* stack = stacks_.at(static_cast<uint32_t>(index));
+    stack->clear_secondary_addresses();
     stack->configure(IpConfiguration{});
     stack->configure6(kIpv6Any, 0, kIpv6Any, kIpv6Any);
     dns_rules_scratch_ = DnsServerRules{};

@@ -56,13 +56,24 @@ TcpSocket::~TcpSocket() {
 
 // ------------------------------------------------------------------ user API
 
+bool TcpSocket::bind_address(const IpAddress& local) {
+  Owner owner(*this);
+  if (state_ != TcpState::Closed || failed_ || local_port_ != 0) [[unlikely]] return false;
+  if (!local.is_unspecified() && !ip_.is_local_address(local)) [[unlikely]] return false;   // (EADDRNOTAVAIL: not an address of this host)
+  bound_ = local;
+  return true;
+}
+
 bool TcpSocket::connect_ip(const IpAddress& address, uint16_t port) {
   Owner owner(*this);
-  if (state_ != TcpState::Closed || failed_ || port == 0 || ip_.source_for_ip(address).is_unspecified()) return false;
-  set_remote(address, port);
-  const uint16_t local = manager_.claim_connection(this, address, port);   // (from now on its segments find it)
-  if (local == 0) return false;
-  prepare_to_connect(local, manager_.next_initial_sequence());
+  if (state_ != TcpState::Closed || failed_ || port == 0) return false;
+  // From the bound address (which must be of the destination's version), else the one source selection picks.
+  const IpAddress local = bound_.is_unspecified() ? ip_.source_for_ip(address) : bound_;
+  if (local.is_unspecified() || local.v6 != address.v6) return false;
+  set_remote(local, address, port);
+  const uint16_t local_port = manager_.claim_connection(this, local, address, port);   // (from now on its segments find it)
+  if (local_port == 0) return false;
+  prepare_to_connect(local_port, manager_.next_initial_sequence());
   if (failed_) {
     manager_.release(this);
     return false;
@@ -89,9 +100,10 @@ void TcpSocket::prepare_to_connect(uint16_t local_port, uint32_t initial_sequenc
   if (!reserved) __atomic_store_n(&failed_, true, __ATOMIC_RELEASE);
 }
 
-void TcpSocket::set_remote(const IpAddress& address, uint16_t port) {
+void TcpSocket::set_remote(const IpAddress& local, const IpAddress& address, uint16_t port) {
   {
     kernel::ScopedMutex guard(remote_lock_);
+    local_ = local;
     remote_ = address;
   }
   __atomic_store_n(&remote_port_, port, __ATOMIC_RELEASE);
@@ -99,7 +111,16 @@ void TcpSocket::set_remote(const IpAddress& address, uint16_t port) {
 
 bool TcpSocket::listen_families(uint16_t port, IpFamilies families) {
   Owner owner(*this);
-  if (state_ != TcpState::Closed || failed_ || port == 0 || !manager_.claim_listener(this, port, families)) return false;
+  if (!bound_.is_unspecified()) {   // (bound to an address: connections of its version only)
+    const IpFamilies own = bound_.v6 ? IpFamilies::V6 : IpFamilies::V4;
+    if (!families_overlap(families, own)) [[unlikely]] return false;
+    families = own;
+  }
+  if (state_ != TcpState::Closed || failed_ || port == 0 || !manager_.claim_listener(this, port, families, bound_)) return false;
+  {
+    kernel::ScopedMutex guard(remote_lock_);
+    local_ = bound_;
+  }
   __atomic_store_n(&local_port_, port, __ATOMIC_RELEASE);
   listen_families_ = families;
   enter(TcpState::Listen);
@@ -327,7 +348,7 @@ void TcpSocket::send_segment(uint8_t flags, uint32_t sequence, ConstByteView dat
   out.bytes(data);
   if (!out.ok()) return;  // payload larger than a packet: cannot happen, the sender chunks to the MSS (less the room options take)
 
-  ip_.send_ip_to(remote_, kProtocolTcp, out.written(), ecn);  // a lost segment is retransmitted
+  ip_.send_ip_from_to(local_, remote_, kProtocolTcp, out.written(), ecn);  // a lost segment is retransmitted
 }
 
 bool TcpSocket::send_burst(uint8_t flags, uint32_t sequence, uint32_t offset, uint32_t length, uint16_t mss) {
@@ -353,7 +374,7 @@ bool TcpSocket::send_burst(uint8_t flags, uint32_t sequence, uint32_t offset, ui
   out.be16(0);
   if (!out.ok()) [[unlikely]] return false;
   send_peek(offset, burst_.subview(20, length));
-  return ip_.send_tcp_segmented(remote_, burst_.first(20 + length), mss, ecn_ok_ && fresh_data ? kEcnEct0 : 0);
+  return ip_.send_tcp_segmented(remote_, burst_.first(20 + length), mss, ecn_ok_ && fresh_data ? kEcnEct0 : 0, local_);
 }
 
 // Sends whatever the peer's window and our send buffer allow, then the FIN if
@@ -558,11 +579,11 @@ void TcpSocket::fail() {
   enter(TcpState::Closed);
 }
 
-bool TcpSocket::accept_syn(TcpSocket* listener, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
+bool TcpSocket::accept_syn(TcpSocket* listener, const IpAddress& local_address, const IpAddress& remote_address, uint16_t remote_port, uint16_t local_port,
                            const TcpSegment& syn, uint32_t initial_sequence) {
   Owner owner(*this);
   listener_ = listener;
-  set_remote(remote_address, remote_port);
+  set_remote(local_address, remote_address, remote_port);
   prepare_to_connect(local_port, initial_sequence);
   if (failed_) {
     listener_ = nullptr;

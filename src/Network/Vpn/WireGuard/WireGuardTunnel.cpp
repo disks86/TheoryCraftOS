@@ -246,29 +246,21 @@ bool WireGuardTunnel::configure() {
   const StringView address_list = settings.get(wireguard_keys::kAddress);
   uint64_t cursor = 0;
   StringView line;
-  bool have_v4 = false, have_v6 = false;
+  // Every Address line: the first of each IP version is the interface's primary address, the others its secondary ones (as wg-quick's
+  // `ip address add` for each).
   while (VpnSettings::next_line(address_list, &cursor, &line)) {
     IpAddress a;
     uint8_t length = 0;
-    if (!wireguard_parse_address(line, &a, &length) || a.is_unspecified()) [[unlikely]] {
+    if (!wireguard_parse_address(line, &a, &length) || a.is_unspecified() || a.is_multicast() || a.is_loopback()) [[unlikely]] {
       fail(TunnelError::Configuration, "A tunnel address is not an address with its prefix, such as 10.66.0.2/32.");
       return false;
     }
-    if (a.v6 ? have_v6 : have_v4) {
-      log("only one tunnel address of each IP version is used; left out: ", line);
-      continue;
-    }
-    if (a.v6) {
-      addresses_.ipv6 = a.ipv6;
-      addresses_.ipv6_prefix = length;
-      have_v6 = true;
-    } else {
-      addresses_.ipv4 = a.ipv4;
-      addresses_.ipv4_prefix = length;
-      have_v4 = true;
+    if (!addresses_.add_address(a, length)) [[unlikely]] {
+      fail(TunnelError::Configuration, "The connection has more tunnel addresses of one IP version than an adapter holds (9).");
+      return false;
     }
   }
-  if (!have_v4 && !have_v6) [[unlikely]] {
+  if (addresses_.address_count() == 0) [[unlikely]] {
     fail(TunnelError::Configuration, "The connection has no tunnel address (the Address line of a WireGuard configuration).");
     return false;
   }

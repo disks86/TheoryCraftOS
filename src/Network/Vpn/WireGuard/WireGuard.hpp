@@ -25,7 +25,8 @@
 //   settings:
 //     public_key              the server's public key, base64 (44 characters). Required.
 //     address                 this end's tunnel addresses with their prefix, one per line ("10.66.0.2/32", "fd66::2/128"). At least one.
-//                             The first IPv4 and the first IPv6 one are used (TunnelAddresses holds one of each); others are logged and left out.
+//                             Every one is used: the first IPv4 and the first IPv6 one are the tunnel adapter's primary addresses,
+//                             the others (up to 8 more of each version) its secondary ones, as wg-quick adds each with `ip address add`.
 //     preshared_key           "1": the vault holds a preshared key (secrets::kPresharedKey); "0" or absent: none (all zero, as the protocol says).
 //     persistent_keepalive    seconds between keepalives sent when nothing else was, 1 to 65535; "0", "off" or absent: none (the default).
 //     listen_port             the local UDP port, 1 to 65535; "0" or absent: any free one (the default).

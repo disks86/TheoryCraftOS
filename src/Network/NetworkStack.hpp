@@ -43,6 +43,12 @@ namespace network {
 //   - ICMP: replies to echo requests and sends them for ping().
 //   - Multicast: join_multicast() receives a group's datagrams (IGMPv2 reports, answers to queries); multicast is sent to the
 //     group's Ethernet address.
+//   - Several addresses (add_address(), as Linux's `ip addr add`): up to kMaxSecondaryAddresses secondary addresses of each version besides
+//     the primary ones (config_, and IPv6's global one), each with its prefix length. Packets to any of them are for this host, ARP and
+//     neighbor solicitations are answered for each, and their subnets are on the link. A new connection or datagram leaves from the address
+//     source selection picks (source_for(): the destination itself when it is ours, else the first address whose subnet holds the next hop,
+//     else the primary one; source_for6(): RFC 6724's rules); a connection reached on an address answers from it, and a socket bound to one
+//     sends from it (IIpLayer::send_ip_from_to). The secondary addresses are manual: DHCP, autoconfiguration and configure() leave them be.
 class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLayer, private IDhcpListener {
  public:
   // The stack drives `nic` and takes time from `clock`; both must outlive it.
@@ -70,6 +76,14 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   // address) are used at once, without duplicate address detection, and no router is asked for. An unspecified address turns IPv6 off on
   // the interface. Only for a stack with set_manual_ipv6(true).
   void configure6(const Ipv6Address& address, uint8_t prefix_length, const Ipv6Address& router, const Ipv6Address& dns);
+  // (see the class comment and INetworkStack) - all under the IP lock: safe from any thread while packets are received.
+  [[nodiscard]] bool add_address(const InterfaceAddress& address) override;
+  bool remove_address(const IpAddress& address) override;
+  void clear_secondary_addresses() override;
+  uint32_t addresses(ArrayView<InterfaceAddress> out) const override;
+  bool has_address(const IpAddress& address) const override;
+  IpAddress source_address(const IpAddress& destination) const override { return source_for_ip(destination); }
+  SharedPointer<IUdpSocket> udp_open_at(const IpAddress& local, uint16_t port, IpFamilies families) override;
 
   // The address the stack tries on its `attempt`-th try (0 first): from the MAC address and the attempt, in 169.254.1.0 - 169.254.254.255 as the RFC reserves the first and last 256.
   static Ipv4Address link_local_candidate(const hardware::MacAddress& mac, uint32_t attempt);
@@ -149,17 +163,25 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
                     bool link_broadcast) override;
   uint32_t max_segmented_payload(const IpAddress& destination) const override;
   uint32_t queued_for(const IpAddress& remote, uint16_t local_port, uint16_t remote_port) const override;
-  bool send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn = kEcnNotEct) override;
+  bool send_tcp_segmented(const IpAddress& destination, ConstByteView segment, uint16_t mss, uint8_t ecn = kEcnNotEct,
+                          const IpAddress& source = IpAddress()) override;
+  // The IPv4 source address for `destination`: a loopback destination itself, an address of ours itself, else the first of our addresses
+  // (the primary one first) whose subnet holds the next hop (the destination on the link, else the gateway), else the primary one (the first
+  // secondary one without it); 0.0.0.0 with none.
+  Ipv4Address source_for(Ipv4Address destination) const override;
   IpAddress source_for_ip(const IpAddress& destination) const override;
   bool send_ip_to(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t ecn = kEcnNotEct) override;
+  bool send_ip_from_to(const IpAddress& source, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t ecn = kEcnNotEct) override;
+  bool is_local_address(const IpAddress& address) const override;
 
   // --- IPv6 (NetworkStackIpv6.cpp)
   Ipv6Configuration configuration6() const override;
   hardware::MacAddress mac_address() const override { return nic_.mac_address(); }
   bool ping6(const Ipv6Address& address, uint32_t timeout_ms, uint32_t* rtt_ms) override;
   bool resolve_ip(StringView name, uint32_t timeout_ms, IpAddress* address, bool prefer_ipv6 = false) override;
-  // The address an IPv6 packet to `destination` goes out from: ::1 to itself, the link-local one on the link, else the global one (:: when
-  // there is none that fits yet).
+  // The address an IPv6 packet to `destination` goes out from (RFC 6724 section 5, among the link-local, the global and the secondary
+  // addresses): ::1 to itself, the destination when it is ours, else the candidate of the destination's scope (rule 2), with its label
+  // (rule 6, the default policy table) and then the longest common prefix (rule 8, up to the candidate's prefix length); :: when none fits.
   Ipv6Address source_for6(const Ipv6Address& destination) const;
 
   // Receive offload: TCP segments put together before TCP saw them (0 without), see TcpCoalescer.
@@ -214,7 +236,7 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   bool next_hop_for(Ipv4Address destination, hardware::MacAddress* mac) const;
   void handle_arp(ConstByteView arp);
   void handle_ipv4(ConstByteView packet, bool looped = false, const hardware::ReceivedFrame& checks = hardware::ReceivedFrame{});
-  void handle_icmp(Ipv4Address source, ConstByteView icmp);
+  void handle_icmp(Ipv4Address source, Ipv4Address destination, ConstByteView icmp);
   // --- IPv6 (NetworkStackIpv6.cpp)
   void start_ipv6();
   void stop_ipv6();
@@ -226,6 +248,9 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   void handle_neighbor_advertisement(ConstByteView message);
   bool accepts_destination6(const Ipv6Address& destination) const;
   bool is_my_ipv6(const Ipv6Address& address) const;
+  // Turns IPv6 on for a set_manual_ipv6() stack that has no address yet (its link-local address only), so that a secondary one works.
+  void start_manual_ipv6();
+  bool on_link6(const Ipv6Address& destination) const;   // the primary prefix (with its on-link flag) or a secondary address's subnet
   // Builds and sends an IPv6 packet (TCP/UDP: checksum as for IPv4; ICMPv6: computed here). `router_alert`: a hop-by-hop header with the
   // router alert option in front (MLD).
   bool send_ip6(const Ipv6Address& source, const Ipv6Address& destination, uint8_t next_header, ConstByteView payload, uint8_t hop_limit,
@@ -260,6 +285,18 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   void flush_pending(Ipv4Address resolved);
   void service_pending();
   bool accepts_destination(Ipv4Address destination) const;
+  // (under ip_lock_) The secondary addresses' side of the IPv4 checks: an address of ours, a subnet's broadcast address, a subnet.
+  bool is_secondary4(Ipv4Address address) const {
+    bool hit = false;   // (a handful of compares on one cache line: no early exit, no branch to mispredict)
+    for (uint32_t i = 0; i < secondary4_count_; ++i) hit |= secondary4_[i] == address;
+    return hit;
+  }
+  bool is_my_ipv4(Ipv4Address address) const { return (config_.configured() && address == config_.address) || is_secondary4(address); }
+  bool has_ipv4() const { return config_.configured() || secondary4_count_ != 0; }
+  bool is_subnet_broadcast4(Ipv4Address address) const;
+  bool on_link4(Ipv4Address destination) const;
+  // The next hop of a unicast packet to `destination` (itself on the link, else the gateway). False: off the link with no gateway.
+  bool next_hop4(Ipv4Address destination, Ipv4Address* next_hop) const;
   bool is_member(Ipv4Address group) const;
   void handle_igmp(ConstByteView igmp);
   void send_igmp_report(Ipv4Address group);
@@ -292,6 +329,13 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   uint32_t link_local_attempt_ = 0, link_local_step_ = 0;   // addresses tried so far; probes or announcements sent for this one
   uint64_t link_local_next_ms_ = 0, link_local_defended_ms_ = 0, link_local_dhcp_retry_ms_ = 0;
   IpConfiguration config_;
+  // Secondary addresses (add_address), under ip_lock_. IPv4's as parallel arrays: the receive path compares only addresses (one cache line).
+  Ipv4Address secondary4_[kMaxSecondaryAddresses];
+  Ipv4Address secondary4_mask_[kMaxSecondaryAddresses];
+  uint32_t secondary4_count_ = 0;
+  Ipv6Address secondary6_[kMaxSecondaryAddresses];
+  uint8_t secondary6_length_[kMaxSecondaryAddresses] = {};
+  uint32_t secondary6_count_ = 0;
   Dictionary<uint32_t, ArpEntry> arp_;
   Queue<PendingPacket> pending_;
   Queue<LoopedPacket> looped_;

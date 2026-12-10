@@ -133,6 +133,67 @@ class INetworkStack {
     return true;
   }
 
+  // --- Several addresses on one interface (Linux's `ip addr add`). Besides its primary addresses (configuration()'s and configuration6()'s
+  // global one) an interface may hold up to kMaxSecondaryAddresses more of each version, each with its subnet's prefix length. Packets to
+  // any of them are for this host (ARP and neighbor discovery answer for each); a new connection or datagram leaves from the address the
+  // source address selection picks (source_address()); a socket bound to one of them (udp_open_at(), ITcpSocket::bind_address()) or a
+  // connection reached on one keeps using it. Stacks without secondary addresses keep these defaults.
+  static constexpr uint32_t kMaxSecondaryAddresses = 8;
+  // Adds a secondary address. True if it is there afterwards (also when it was already, or is the primary one); false for an address an
+  // interface cannot have (unspecified, multicast, the loopback, a prefix longer than the version allows) or when the version's slots are full.
+  [[nodiscard]] virtual bool add_address(const InterfaceAddress& address) {
+    (void)address;
+    return false;
+  }
+  // Takes a secondary address away. False if it was not one.
+  virtual bool remove_address(const IpAddress& address) {
+    (void)address;
+    return false;
+  }
+  // Takes every secondary address of both versions away.
+  virtual void clear_secondary_addresses() {}
+  // Every address the interface has now: the primary IPv4 one, the secondary IPv4 ones, the primary (global) IPv6 one, the secondary IPv6
+  // ones (link-local addresses are not listed). Copies as many as fit `out` and returns how many there are.
+  virtual uint32_t addresses(ArrayView<InterfaceAddress> out) const {
+    uint32_t n = 0;
+    const IpConfiguration c = configuration();
+    if (c.configured()) {
+      uint8_t length = 0;
+      for (uint32_t mask = c.netmask.value(); mask & 0x80000000u; mask <<= 1) ++length;
+      if (n < out.size()) out[n] = InterfaceAddress{IpAddress(c.address), length};
+      ++n;
+    }
+    const Ipv6Configuration c6 = configuration6();
+    if (c6.global_ready) {
+      if (n < out.size()) out[n] = InterfaceAddress{IpAddress(c6.global), c6.prefix_length};
+      ++n;
+    }
+    return n;
+  }
+  // `address` is one of this interface's (a primary or secondary one, or its IPv6 link-local one): a socket may be bound to it.
+  virtual bool has_address(const IpAddress& address) const {
+    if (address.v6) {
+      const Ipv6Configuration c6 = configuration6();
+      return (c6.global_ready && address.ipv6 == c6.global) || (c6.link_local_ready && address.ipv6 == c6.link_local);
+    }
+    const IpConfiguration c = configuration();
+    return c.configured() && address.ipv4 == c.address;
+  }
+  // The address a new connection or datagram to `destination` leaves from (unspecified: none fits).
+  virtual IpAddress source_address(const IpAddress& destination) const {
+    if (destination.is_loopback()) return destination;
+    if (!destination.v6) return IpAddress(configuration().address);
+    const Ipv6Configuration c6 = configuration6();
+    const bool link = destination.ipv6.is_link_local() || !c6.global_ready;
+    return IpAddress(link ? (c6.link_local_ready ? c6.link_local : kIpv6Any) : c6.global);
+  }
+  // udp_open_families() for a socket bound to the local address `local` (unspecified: udp_open_families() itself): it takes only datagrams
+  // sent to that address and sends from it. Null when `local` is not one of this interface's addresses, or the port is taken for it.
+  virtual SharedPointer<IUdpSocket> udp_open_at(const IpAddress& local, uint16_t port, IpFamilies families) {
+    if (local.is_unspecified()) return udp_open_families(port, families);
+    return SharedPointer<IUdpSocket>();
+  }
+
  protected:
   INetworkStack() = default;
   ~INetworkStack() = default;
