@@ -43,6 +43,8 @@
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
+//                       Groups: modp1024 modp1536 modp2048 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only), modp3072 and
+//                       modp4096 (L2TP/IPsec only, for now).
 //   esp                 ESP proposals ("aes256gcm16", "aes128-sha1-modp2048"; a group there turns on PFS for rekeying). Default IKEv2:
 //                       AES-GCM 256/128, ChaCha20-Poly1305, AES-CBC 256/128 with SHA-256/1/384/512, no PFS, no ESN. Default IKEv1:
 //                       AES-GCM 256/128 (RFC 4106), then AES-256/AES-128/3DES with SHA-1/SHA-256, no PFS. IKEv1 also takes AES-GCM with

@@ -55,6 +55,8 @@ uint32_t prf_bytes(Prf p);
 // The bytes of a group's public value (the KE payload's data) and of its shared secret.
 uint32_t dh_public_bytes(DhGroup g);
 uint32_t dh_shared_bytes(DhGroup g);
+// The largest of them (MODP-4096: 512 bytes of each), for buffers that must hold any group's value.
+constexpr uint32_t kMaxDhPublicBytes = 512, kMaxDhSharedBytes = 512;
 bool dh_group_known(DhGroup g);
 
 // Names for the log ("AES-256-GCM", "HMAC-SHA256-128", "PRF-HMAC-SHA384", "ECP-256").
@@ -124,8 +126,8 @@ enum class ProposalKind : uint8_t { Ike, Esp };
 //   groups    modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 curve25519 (also "x25519")
 //   esn       esn noesn (ESP)
 // A trailing '!' (strongSwan's "strict") is accepted and ignored. False (with *why) for an unknown name or a proposal that lacks a
-// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group.
-bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why);
+// cipher, lacks integrity for a CBC cipher, or (IKE) lacks a group. modp3072 and modp4096 only with `ikev1` (L2TP/IPsec).
+bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why, bool ikev1 = false);
 // The proposals used when the profile names none (see IpsecSettings.hpp for the lists).
 void default_ike_proposals(ProposalList* out);
 void default_esp_proposals(ProposalList* out);

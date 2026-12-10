@@ -300,8 +300,11 @@ static void test_dh() {
   {
     ProposalList list;
     const char* why = nullptr;
-    CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why) && list.count == 1 &&
+    CHECK(parse_proposals("aes256-sha256-modp1536-modp3072-modp4096-ecp521", ProposalKind::Ike, &list, &why, true) && list.count == 1 &&
           list.items[0].group_count == 4 && list.items[0].groups[3] == DhGroup::Ecp521);
+    // (IKEv2 takes ECP-521 and MODP-1536, not the two largest MODP groups.)
+    CHECK(parse_proposals("aes256-sha256-modp1536-ecp521", ProposalKind::Ike, &list, &why) && list.items[0].group_count == 2);
+    CHECK(!parse_proposals("aes256-sha256-modp3072", ProposalKind::Ike, &list, &why) && !parse_proposals("aes256gcm16-modp4096", ProposalKind::Esp, &list, &why));
   }
 }
 
@@ -1852,6 +1855,96 @@ static void test_l2tp_rekey() {
   CHECK(v.round_trip(300));
 }
 
+static int logged_count(const V1& v, const char* text) {
+  int n = 0;
+  for (const std::string& l : v.bed->logs.lines) n += l.find(text) != std::string::npos;
+  return n;
+}
+static bool logged(const V1& v, const char* text) {
+  for (const std::string& l : v.bed->logs.lines)
+    if (l.find(text) != std::string::npos) return true;
+  return false;
+}
+
+// The server renews the SAs itself: a Main Mode and Quick Modes it starts are answered, the new SAs take over and the old ones go.
+static void test_l2tp_server_rekey() {
+  for (int variant = 0; variant < 4; ++variant) {
+    // 0: PSK, the old IKE SA deleted under itself; 1: PSK, deleted under the new one; 2: certificates over NAT-T; 3: AES-GCM ESP.
+    Ikev1ServerConfig cfg;
+    if (variant == 2) {
+      cfg.cert_pem = k_server_pem;
+      cfg.key_pem = k_server_key;
+      cfg.client_ca_pem = k_ca_pem;
+    }
+    if (variant == 3) cfg.esp_transform = 20;
+    V1 v(cfg);
+    v.server->delete_old_on_new = variant == 1;
+    if (variant == 2) v.set(ipsec::keys::kForceEncap, "1");
+    CHECK_READY(v);
+    CHECK(v.round_trip(200));
+    const int client_main_modes = v.server->main_modes;
+    for (int round = 0; round < 2; ++round) {
+      v.server->start_main_mode();
+      v.bed->run_until([&] { return v.server->server_main_modes == round + 1; }, 5000);
+      CHECK(v.server->server_main_modes == round + 1);
+      CHECK(v.server->client_natt_vid && v.server->responder_nat_d_seen);
+      CHECK(v.channel->state() == IDatagramChannel::State::Ready);
+      CHECK(v.round_trip(300));
+      // A Quick Mode on the new IKE SA: the new ESP SA carries the traffic and the old one is deleted.
+      v.server->start_quick_mode();
+      // (until the client has the QM3 too: the server takes only the new SA once it sent it)
+      v.bed->run_until([&] { return v.server->server_quick_modes == round + 1 && logged_count(v, "the server rekeyed the ESP SA") == round + 1; }, 5000);
+      CHECK(v.server->server_quick_modes == round + 1);
+      CHECK(v.round_trip(700));
+      CHECK(v.round_trip(20));
+    }
+    if (variant == 3) CHECK(v.server->esp_key_bits == 256 && !v.server->esp_auth_attribute);
+    // The client did not start Main Modes of its own, and its liveness checks go over the new SA.
+    CHECK(v.server->main_modes == client_main_modes);
+    CHECK(logged(v, "the server renewed the IKE SA") && logged(v, "the server deleted the IKE SA it renewed"));
+    CHECK(!logged(v, "starting a new one"));
+    CHECK(v.server->auth_failures == 0);
+    if (variant == 0) {
+      v.channel->close();
+      v.bed->run_until([&] { return v.server->deletes >= 2; }, 2000);
+      CHECK(v.server->deletes >= 2);
+    }
+  }
+  {
+    // A server-started Main Mode with another pre-shared key is given up; the connection goes on under the current SAs.
+    Ikev1ServerConfig cfg;
+    V1 v(cfg);
+    CHECK_READY(v);
+    v.server->start_main_mode("not the key");
+    v.bed->run_until([&] { return logged(v, "new Main Mode was refused"); }, 5000);
+    CHECK(logged(v, "new Main Mode was refused"));
+    CHECK(v.server->server_main_modes == 0 && v.channel->state() == IDatagramChannel::State::Ready);
+    CHECK(v.round_trip(100));
+    // And the next one, with the right key, is answered.
+    v.server->start_main_mode();
+    v.bed->run_until([&] { return v.server->server_main_modes == 1; }, 5000);
+    CHECK(v.server->server_main_modes == 1);
+    CHECK(v.round_trip(100));
+  }
+}
+
+// RESPONDER-LIFETIME in an informational exchange after the SAs are up: the client renews them before the shorter lifetimes end.
+static void test_l2tp_responder_lifetime() {
+  Ikev1ServerConfig cfg;
+  V1 v(cfg);
+  CHECK_READY(v);
+  CHECK(v.round_trip(50));
+  const int main_before = v.server->main_modes, quick_before = v.server->quick_modes;
+  v.server->send_responder_lifetime(6, true);
+  v.server->send_responder_lifetime(4, false);
+  v.bed->run_until([&] { return v.server->main_modes > main_before && v.server->quick_modes > quick_before; }, 9000);
+  CHECK(logged(v, "shortened the IKE SA's lifetime to 6 s"));
+  CHECK(v.server->main_modes > main_before && v.server->quick_modes > quick_before);
+  if (v.server->main_modes == main_before || v.server->quick_modes == quick_before) v.dump();
+  CHECK(v.channel->state() == IDatagramChannel::State::Ready);
+  CHECK(v.round_trip(100));
+}
+
 int main(int argc, char** argv) {
   static const struct {
     const char* name;
@@ -1894,6 +1987,8 @@ int main(int argc, char** argv) {
       {"test_l2tp_wrong_psk_and_dpd", test_l2tp_wrong_psk_and_dpd},
       {"test_l2tp_gcm", test_l2tp_gcm},
       {"test_l2tp_rekey", test_l2tp_rekey},
+      {"test_l2tp_server_rekey", test_l2tp_server_rekey},
+      {"test_l2tp_responder_lifetime", test_l2tp_responder_lifetime},
   };
   for (const auto& t : tests) {
     if (argc > 1 && !std::strstr(t.name, argv[1])) continue;

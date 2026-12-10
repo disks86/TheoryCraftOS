@@ -25,8 +25,9 @@
 //                HDR*, HASH(3) ->
 //   Informational  HDR*, HASH(1), N | D      (R-U-THERE / ACK, DELETE, errors)
 //
-// The server may also start a Quick Mode (to rekey the ESP SA); this end answers it. A Main Mode the server starts is not answered: this
-// end renews phase 1 itself before it expires, and a server that deletes it sees a new one started at once.
+// The server may also start a Quick Mode (to rekey the ESP SA) or a Main Mode (to renew phase 1) once the connection is up; this end
+// answers both as the responder (MM2, MM4 and MM6 above in the other direction), and the new phase 1 SA takes over from the old one,
+// which the server deletes. This end also renews phase 1 itself before it expires, and starts a new one when the server deletes it.
 #include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
 #include "Network/Vpn/Ipsec/Ikev1Message.hpp"
@@ -107,6 +108,30 @@ uint16_t udp_checksum(const IpAddress& source, const IpAddress& destination, Con
   return c ? c : 0xFFFF;
 }
 
+// The lifetime in seconds a RESPONDER-LIFETIME notify's data states (RFC 2407 4.6.3.1: SA attributes, a life type and a duration, the
+// phase 1 numbers for an ISAKMP SA and the phase 2 ones for ESP), or 0 when it states none in seconds.
+uint32_t responder_lifetime(ConstByteView data, bool phase1) {
+  const uint16_t type_attribute = phase1 ? kAttrLifeType : kAttrSaLifeType, duration_attribute = phase1 ? kAttrLifeDuration : kAttrSaLifeDuration;
+  ByteReader r(data);
+  uint16_t life_type = 0;
+  uint32_t seconds = 0;
+  while (r.ok() && !r.at_end()) {
+    const uint16_t head = r.be16();
+    uint64_t value = 0;
+    if (head & 0x8000) {
+      value = r.be16();
+    } else {
+      const ConstByteView v = r.take(r.be16());
+      for (uint8_t b : v) value = value > 0xFFFFFFFFull ? value : (value << 8) | b;
+    }
+    if (!r.ok()) [[unlikely]] break;
+    const uint32_t v32 = value > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(value);
+    if ((head & 0x7FFF) == type_attribute) life_type = static_cast<uint16_t>(v32);
+    else if ((head & 0x7FFF) == duration_attribute && life_type == kLifeSeconds && v32) seconds = v32;
+  }
+  return seconds;
+}
+
 // One phase 1 (ISAKMP) SA, while it is negotiated and after.
 struct Isakmp {
   explicit Isakmp(allocators::IAllocator& a) : sai(a) {}
@@ -115,16 +140,21 @@ struct Isakmp {
     wipe_bytes(ByteView(iv));
   }
   uint64_t cookie_i = 0, cookie_r = 0;
-  uint8_t stage = 0;   // 1: MM1 sent; 2: MM2 sent; 3: MM3 sent; 4: established
+  // This end started it: 1: MM1 sent; 2: MM3 sent; 3: MM5 sent. The server did: 11: MM2 sent; 12: MM4 sent. Both: 4: established.
+  uint8_t stage = 0;
+  bool initiator = true;
+  uint8_t natt = 0;              // (a server-started one: the NAT traversal its MM1 offered)
+  uint64_t deadline_ms = 0;      // (a server-started one: dropped if not done by then)
   Suite suite;
   Phase1Keys keys;
   uint8_t iv[16] = {};   // the Main Mode CBC chain
   DhKey dh;
+  // This end's nonce in `ni`; the server's nonce and public value in `nr` and `gxr`, whichever end started.
   uint8_t ni[kNonceBytes] = {}, nr[256] = {};
   uint32_t nr_bytes = 0;
-  uint8_t gxr[256] = {};
+  uint8_t gxr[kMaxDhPublicBytes] = {};
   uint32_t gxr_bytes = 0;
-  ByteBuffer sai;   // this end's SA payload body (for HASH_I and HASH_R)
+  ByteBuffer sai;   // the initiator's SA payload body, SAi_b (for HASH_I and HASH_R)
   uint64_t renew_ms = 0, expire_ms = 0;
   uint32_t dpd_sequence = 0;
   bool established() const { return stage == 4; }
@@ -146,7 +176,7 @@ struct QuickMode {
   uint32_t our_spi = 0, their_spi = 0;
   Transform chosen;
   DhKey dh;
-  uint8_t shared[256] = {};
+  uint8_t shared[kMaxDhSharedBytes] = {};
   uint32_t shared_bytes = 0;
   bool rekey = false;
   void wipe() {
@@ -202,7 +232,17 @@ class L2tpIpsecChannel final : public IDatagramChannel {
   bool send_main3(Isakmp& sa);
   bool finish_main(Isakmp& sa, const Payloads& p);
   void nat_hash(const Isakmp& sa, const IpAddress& a, uint16_t port, uint8_t* out) const;
+  [[nodiscard]] bool add_nat_d(const Isakmp& sa, uint8_t natt, ChainBuilder& chain);
+  [[nodiscard]] bool add_cert_request(ChainBuilder& chain);
   bool id_payload(ByteBuffer* out) const;
+  void main_hash(const Isakmp& sa, bool of_initiator, ConstByteView id_body, uint8_t* out) const;
+  [[nodiscard]] bool add_proof(const Isakmp& sa, ConstByteView hash, ChainBuilder& chain);
+  TunnelError check_server_proof(const Isakmp& sa, const Payloads& p, bool of_initiator, Line* why);
+  // phase 1 started by the server
+  void answer_main1(ConstByteView message, const Header& h);
+  void responder_main(Isakmp& sa, ConstByteView message, const Header& h);
+  void drop_responder(StringView why);
+  void adopt_isakmp(bool delete_previous);
   // phase 2
   bool begin_quick(bool rekey);
   void handle_quick(Isakmp& sa, ConstByteView message, const Header& h);
@@ -309,20 +349,21 @@ bool L2tpIpsecChannel::configure() {
   const char* why = nullptr;
   const StringView ike = s.get(ipsec::keys::kIke).trimmed(), esp = s.get(ipsec::keys::kEsp).trimmed();
   if (ike.empty()) default_ikev1_proposals(&ike_proposals_);
-  else if (!parse_proposals(ike, ProposalKind::Ike, &ike_proposals_, &why)) {
+  else if (!parse_proposals(ike, ProposalKind::Ike, &ike_proposals_, &why, true)) {
     fail(TunnelError::Configuration, why);
     return false;
   }
   if (esp.empty()) default_ikev1_esp_proposals(&esp_proposals_);
-  else if (!parse_proposals(esp, ProposalKind::Esp, &esp_proposals_, &why)) {
+  else if (!parse_proposals(esp, ProposalKind::Esp, &esp_proposals_, &why, true)) {
     fail(TunnelError::Configuration, why);
     return false;
   }
   for (uint32_t i = 0; i < esp_proposals_.count && pfs_group_ == DhGroup::None; ++i)
     if (esp_proposals_.items[i].group_count) pfs_group_ = esp_proposals_.items[i].groups[0];
-  // (IKEv1 knows MODP-1024/2048 and ECP-256/384; AEAD ciphers and Curve25519 are IKEv2 only.)
+  // (IKEv1's groups: MODP-1024/1536/2048/3072/4096 and ECP-256/384/521. Curve25519 has no IKEv1 group description: RFC 8031 defines it
+  // for IKEv2 only.)
   if (pfs_group_ == DhGroup::Curve25519) {
-    fail(TunnelError::Configuration, "Curve25519 cannot be used with IKEv1");
+    fail(TunnelError::Configuration, "Curve25519 is not defined for IKEv1 (RFC 8031 is IKEv2 only); choose ECP or MODP for PFS");
     return false;
   }
   const StringView local = s.get(ipsec::keys::kLocalId).trimmed(), remote = s.get(vpn::keys::kRemoteId).trimmed();
@@ -557,7 +598,7 @@ bool L2tpIpsecChannel::begin_main_mode() {
   sa->cookie_i = (uint64_t{get32(c)} << 32) | get32(c + 4);
   if (!sa->cookie_i) sa->cookie_i = 1;
   if (!build_phase1_sa(ike_proposals_, auth_method(), ike_life_s_, &sa->sai)) {
-    fail(TunnelError::Configuration, "the IKE proposals have nothing IKEv1 can offer (AES-CBC or 3DES, SHA-1/2, MODP or ECP groups)");
+    fail(TunnelError::Configuration, "the IKE proposals have nothing IKEv1 can offer (AES-CBC or 3DES, SHA-1/2, MODP or ECP groups; Curve25519 is not defined for IKEv1)");
     return false;
   }
   build_.clear();
@@ -597,26 +638,8 @@ bool L2tpIpsecChannel::send_main2(Isakmp& sa) {
   }
   build_.clear();
   ChainBuilder chain(build_);
-  bool ok = chain.add(kPayloadKe, sa.dh.public_value()) && chain.add(kPayloadNonce, ConstByteView(sa.ni));
-  if (certificate_) {
-    // CR: the profile's CA by its subject, or any.
-    body_.clear();
-    ok = ok && body_.put8(kCertX509Signature);
-    CertificateSet cas(alloc_);
-    crypto::Certificate ca;
-    if (cas.add_pem(ca_pem_) && crypto::parse_certificate(cas.at(0), &ca) == crypto::CertStatus::Ok) ok = ok && body_.append(ca.subject);
-    ok = ok && chain.add(kPayloadCertReq, body_.view());
-  }
-  if (natt_) {
-    const uint8_t type = natt_ == 1 ? kPayloadNatD : kPayloadNatDDraft;
-    const uint32_t n = prf_bytes(sa.suite.prf) == 0 ? 0 : crypto::hash_size(prf_hash(sa.suite.prf));
-    uint8_t remote[crypto::kMaxHashSize], local[crypto::kMaxHashSize];
-    nat_hash(sa, env_.server_address, transport_.server_ike_port(), remote);
-    nat_hash(sa, transport_.local_address(), transport_.local_ike_port(), local);
-    // (force_encap: a local hash that cannot match, so the server believes in a NAT and encapsulates.)
-    if (force_encap_ && !env_.random->fill(ByteView(local, n))) ok = false;
-    ok = ok && chain.add(type, ConstByteView(remote, n)) && chain.add(type, ConstByteView(local, n));
-  }
+  bool ok = chain.add(kPayloadKe, sa.dh.public_value()) && chain.add(kPayloadNonce, ConstByteView(sa.ni)) && add_cert_request(chain) &&
+            add_nat_d(sa, natt_, chain);
   Header h;
   h.cookie_i = sa.cookie_i;
   h.cookie_r = sa.cookie_r;
@@ -638,34 +661,15 @@ bool L2tpIpsecChannel::id_payload(ByteBuffer* out) const {
 
 bool L2tpIpsecChannel::send_main3(Isakmp& sa) {
   if (!id_payload(&body2_)) return false;
-  // HASH_I = prf(SKEYID, g^xi | g^xr | CKY-I | CKY-R | SAi_b | IDii_b)
-  uint8_t gx[512];
-  const ConstByteView gxi = sa.dh.public_value();
-  ByteView(gx).first(gxi.size()).copy_from(gxi);
-  ByteView(gx).subview(gxi.size(), sa.gxr_bytes).copy_from(ConstByteView(sa.gxr, sa.gxr_bytes));
+  uint8_t hash_i[crypto::kMaxHashSize];
+  main_hash(sa, true, body2_.view(), hash_i);
   uint8_t cookies[16];
   put64(cookies, sa.cookie_i);
   put64(cookies + 8, sa.cookie_r);
-  uint8_t hash_i[crypto::kMaxHashSize];
-  hash_parts(sa.keys, ConstByteView(sa.keys.skeyid, sa.keys.prf_bytes), ConstByteView(gx, gxi.size() + sa.gxr_bytes), ConstByteView(cookies), sa.sai.view(),
-             body2_.view(), hash_i);
   build_.clear();
   ChainBuilder chain(build_);
   bool ok = chain.add(kPayloadId, body2_.view());
-  if (certificate_) {
-    for (uint32_t i = 0; i < local_certs_.count(); ++i) {
-      const uint8_t encoding = kCertX509Signature;
-      ok = ok && chain.add2(kPayloadCert, ConstByteView(&encoding, 1), local_certs_.at(i));
-    }
-    ByteBuffer signature(alloc_);
-    if (!key_.sign_raw(ConstByteView(hash_i, sa.keys.prf_bytes), *env_.random, &signature)) {
-      fail(TunnelError::Configuration, "the Main Mode signature could not be made with the private key");
-      return false;
-    }
-    ok = ok && chain.add(kPayloadSig, signature.view());
-  } else {
-    ok = ok && chain.add(kPayloadHash, ConstByteView(hash_i, sa.keys.prf_bytes));
-  }
+  if (!add_proof(sa, ConstByteView(hash_i, sa.keys.prf_bytes), chain)) return false;
   if (initial_contact_) {
     uint8_t n[12 + 16] = {0, 0, 0, 1, kProtocolIsakmp, 16, 0, 0};
     put16(n + 6, kNotifyInitialContact);
@@ -686,6 +690,10 @@ bool L2tpIpsecChannel::send_main3(Isakmp& sa) {
 }
 
 void L2tpIpsecChannel::handle_main(Isakmp& sa, ConstByteView message, const Header& h) {
+  if (!sa.initiator) {
+    responder_main(sa, message, h);
+    return;
+  }
   if (sa.stage == 1) {
     if (pending_ != Pending::Main1 || h.cookie_r == 0 || (h.flags & kFlagEncryption)) return;
     Payloads p;
@@ -741,7 +749,7 @@ void L2tpIpsecChannel::handle_main(Isakmp& sa, ConstByteView message, const Head
       fail(TunnelError::Protocol, "the server's key exchange or nonce is malformed");
       return;
     }
-    uint8_t shared[256];
+    uint8_t shared[kMaxDhSharedBytes];
     const uint32_t shared_bytes = dh_shared_bytes(sa.suite.group);
     if (!sa.dh.shared_secret(ke->body, ByteView(shared).first(shared_bytes))) {
       fail(TunnelError::Protocol, "the server's Diffie-Hellman value is invalid");
@@ -811,85 +819,109 @@ void L2tpIpsecChannel::handle_main(Isakmp& sa, ConstByteView message, const Head
   }
 }
 
-bool L2tpIpsecChannel::finish_main(Isakmp& sa, const Payloads& p) {
-  const Payload* id = p.find(kPayloadId);
-  if (id->body.size() < 4) {
-    fail(TunnelError::Protocol, "the server's identity is malformed");
+// The prf of RFC 2409 5 over a Main Mode, from either end's view:
+//   HASH_I = prf(SKEYID, g^xi | g^xr | CKY-I | CKY-R | SAi_b | IDii_b)   HASH_R = prf(SKEYID, g^xr | g^xi | CKY-R | CKY-I | SAi_b | IDir_b)
+void L2tpIpsecChannel::main_hash(const Isakmp& sa, bool of_initiator, ConstByteView id_body, uint8_t* out) const {
+  const ConstByteView ours = sa.dh.public_value(), theirs(sa.gxr, sa.gxr_bytes);
+  const ConstByteView gxi = sa.initiator ? ours : theirs, gxr = sa.initiator ? theirs : ours;
+  const ConstByteView first = of_initiator ? gxi : gxr, second = of_initiator ? gxr : gxi;
+  uint8_t gx[1024];
+  ByteView(gx).first(first.size()).copy_from(first);
+  ByteView(gx).subview(first.size(), second.size()).copy_from(second);
+  uint8_t cookies[16];
+  put64(cookies, of_initiator ? sa.cookie_i : sa.cookie_r);
+  put64(cookies + 8, of_initiator ? sa.cookie_r : sa.cookie_i);
+  hash_parts(sa.keys, ConstByteView(sa.keys.skeyid, sa.keys.prf_bytes), ConstByteView(gx, first.size() + second.size()), ConstByteView(cookies), sa.sai.view(),
+             id_body, out);
+}
+
+// This end's proof after its ID: the certificates and a signature of `hash`, or `hash` itself (pre-shared key).
+bool L2tpIpsecChannel::add_proof(const Isakmp&, ConstByteView hash, ChainBuilder& chain) {
+  if (!certificate_) return chain.add(kPayloadHash, hash);
+  for (uint32_t i = 0; i < local_certs_.count(); ++i) {
+    const uint8_t encoding = kCertX509Signature;
+    if (!chain.add2(kPayloadCert, ConstByteView(&encoding, 1), local_certs_.at(i))) [[unlikely]] return false;
+  }
+  ByteBuffer signature(alloc_);
+  if (!key_.sign_raw(hash, *env_.random, &signature)) [[unlikely]] {
+    fail(TunnelError::Configuration, "the Main Mode signature could not be made with the private key");
     return false;
+  }
+  return chain.add(kPayloadSig, signature.view());
+}
+
+// Checks the server's Main Mode proof: its ID against the one configured, then HASH or its certificate chain and SIG, over HASH_I when the
+// server started the exchange (`of_initiator`), else HASH_R. TunnelError::None, or the error with its reason in *why.
+TunnelError L2tpIpsecChannel::check_server_proof(const Isakmp& sa, const Payloads& p, bool of_initiator, Line* why) {
+  const Payload* id = p.find(kPayloadId);
+  if (!id || id->body.size() < 4) [[unlikely]] {
+    *why << "the server's identity is malformed";
+    return TunnelError::Protocol;
   }
   const uint8_t id_type = id->body[0];
   const ConstByteView id_data = id->body.subview(4);
-  if (!remote_id_.empty() && !identity_matches(remote_id_, id_type, id_data)) {
+  if (!remote_id_.empty() && !identity_matches(remote_id_, id_type, id_data)) [[unlikely]] {
     char shown[160];
     format_identity(id_type, id_data, ArrayView<char>(shown, sizeof shown));
-    Line l;
-    l << "the server's identity is " << StringView(shown) << ", not the one configured";
-    fail(TunnelError::ServerIdentity, l.view());
-    return false;
+    *why << "the server's identity is " << StringView(shown) << ", not the one configured";
+    return TunnelError::ServerIdentity;
   }
-  // HASH_R = prf(SKEYID, g^xr | g^xi | CKY-R | CKY-I | SAi_b | IDir_b)
-  uint8_t gx[512];
-  const ConstByteView gxi = sa.dh.public_value();
-  ByteView(gx).first(sa.gxr_bytes).copy_from(ConstByteView(sa.gxr, sa.gxr_bytes));
-  ByteView(gx).subview(sa.gxr_bytes, gxi.size()).copy_from(gxi);
-  uint8_t cookies[16];
-  put64(cookies, sa.cookie_r);
-  put64(cookies + 8, sa.cookie_i);
-  uint8_t hash_r[crypto::kMaxHashSize];
-  hash_parts(sa.keys, ConstByteView(sa.keys.skeyid, sa.keys.prf_bytes), ConstByteView(gx, gxi.size() + sa.gxr_bytes), ConstByteView(cookies), sa.sai.view(),
-             id->body, hash_r);
+  uint8_t expected[crypto::kMaxHashSize];
+  main_hash(sa, of_initiator, id->body, expected);
   if (!certificate_) {
     const Payload* hash = p.find(kPayloadHash);
-    if (!hash || hash->body.size() != sa.keys.prf_bytes || !crypto::equal_constant_time(hash_r, hash->body.data(), sa.keys.prf_bytes)) {
-      fail(TunnelError::Authentication, "the server's Main Mode hash is wrong: the pre-shared keys differ");
-      return false;
+    if (!hash || hash->body.size() != sa.keys.prf_bytes || !crypto::equal_constant_time(expected, hash->body.data(), sa.keys.prf_bytes)) [[unlikely]] {
+      *why << "the server's Main Mode hash is wrong: the pre-shared keys differ";
+      return TunnelError::Authentication;
     }
     log("L2TP/IPsec: the server proved the pre-shared key");
-  } else {
-    server_certs_.clear();
-    for (uint32_t i = 0; i < p.count; ++i)
-      if (p.items[i].type == kPayloadCert && p.items[i].body.size() > 1 && p.items[i].body[0] == kCertX509Signature)
-        if (!server_certs_.add(p.items[i].body.subview(1))) break;
-    const Payload* sig = p.find(kPayloadSig);
-    if (!sig) {
-      fail(TunnelError::Protocol, "the server's last Main Mode message has no signature");
-      return false;
+    return TunnelError::None;
+  }
+  server_certs_.clear();
+  for (uint32_t i = 0; i < p.count; ++i)
+    if (p.items[i].type == kPayloadCert && p.items[i].body.size() > 1 && p.items[i].body[0] == kCertX509Signature)
+      if (!server_certs_.add(p.items[i].body.subview(1))) break;
+  const Payload* sig = p.find(kPayloadSig);
+  if (!sig) [[unlikely]] {
+    *why << "the server's Main Mode message has no signature";
+    return TunnelError::Protocol;
+  }
+  Line key;
+  key << "l2tp-ipsec:" << env_.server_name;
+  const char* reason = "";
+  const TunnelError e = check_server_chain(env_, ca_pem_, server_certs_, server_name_, key.view(), &server_leaf_, &reason);
+  if (e != TunnelError::None) [[unlikely]] {
+    *why << "the server's certificate was refused: " << reason;
+    return e;
+  }
+  if (id_type == kIdDerAsn1Dn && remote_id_.empty()) {
+    Identity subject;
+    if (!subject.set(kIdDerAsn1Dn, server_leaf_.subject) || !identity_matches(subject, id_type, id_data)) [[unlikely]] {
+      *why << "the server's identity is not its certificate's subject";
+      return TunnelError::ServerIdentity;
     }
-    Line key;
-    key << "l2tp-ipsec:" << env_.server_name;
-    const char* why = "";
-    const TunnelError e = check_server_chain(env_, ca_pem_, server_certs_, server_name_, key.view(), &server_leaf_, &why);
-    if (e != TunnelError::None) {
-      Line l;
-      l << "the server's certificate was refused: " << why;
-      fail(e, l.view());
-      return false;
-    }
-    if (id_type == kIdDerAsn1Dn && remote_id_.empty()) {
-      Identity subject;
-      if (!subject.set(kIdDerAsn1Dn, server_leaf_.subject) || !identity_matches(subject, id_type, id_data)) {
-        fail(TunnelError::ServerIdentity, "the server's identity is not its certificate's subject");
-        return false;
-      }
-    }
-    if (!verify_ikev1_signature(server_leaf_, ConstByteView(hash_r, sa.keys.prf_bytes), sig->body)) {
-      fail(TunnelError::ServerIdentity, "the server's Main Mode signature does not verify with its certificate");
-      return false;
-    }
-    log("L2TP/IPsec: the server's certificate and signature were accepted");
+  }
+  if (!verify_ikev1_signature(server_leaf_, ConstByteView(expected, sa.keys.prf_bytes), sig->body)) [[unlikely]] {
+    *why << "the server's Main Mode signature does not verify with its certificate";
+    return TunnelError::ServerIdentity;
+  }
+  log("L2TP/IPsec: the server's certificate and signature were accepted");
+  return TunnelError::None;
+}
+
+bool L2tpIpsecChannel::finish_main(Isakmp& sa, const Payloads& p) {
+  Line why;
+  const TunnelError e = check_server_proof(sa, p, false, &why);
+  if (e != TunnelError::None) [[unlikely]] {
+    fail(e, why.view());
+    return false;
   }
   ByteView(sa.keys.last_block).first(sa.keys.block).copy_from(ConstByteView(sa.iv, sa.keys.block));
   sa.stage = 4;
   sa.dh.wipe();
   pending_ = Pending::None;
   initial_contact_ = false;
-  // The new phase 1 SA takes over; an old one is deleted.
-  UniquePointer<Isakmp> previous = util::move(isakmp_);
-  isakmp_ = util::move(handshake_);
-  if (previous && previous->established()) {
-    (void)send_delete_isakmp(*previous);
-    old_isakmp_ = UniquePointer<Isakmp>();
-  }
+  adopt_isakmp(true);
   log("L2TP/IPsec: Main Mode done");
   if (quick_after_main_ || want_quick_) {
     const bool rekey = current_ != nullptr;
@@ -897,6 +929,233 @@ bool L2tpIpsecChannel::finish_main(Isakmp& sa, const Payloads& p) {
     return begin_quick(rekey);
   }
   return true;
+}
+
+// The new phase 1 SA (handshake_) takes over from the current one. This end deletes the old one when it started the new exchange; when the
+// server did, the server deletes it (RFC 2409 leaves that to the end that renews), and it is kept until then for the server's last
+// messages on it.
+void L2tpIpsecChannel::adopt_isakmp(bool delete_previous) {
+  UniquePointer<Isakmp> previous = util::move(isakmp_);
+  isakmp_ = util::move(handshake_);
+  old_isakmp_ = UniquePointer<Isakmp>();
+  if (!previous || !previous->established()) return;
+  if (delete_previous) (void)send_delete_isakmp(*previous);
+  else old_isakmp_ = util::move(previous);
+}
+
+bool L2tpIpsecChannel::add_cert_request(ChainBuilder& chain) {
+  if (!certificate_) return true;
+  // CR: the profile's CA by its subject, or any.
+  body_.clear();
+  bool ok = body_.put8(kCertX509Signature);
+  CertificateSet cas(alloc_);
+  crypto::Certificate ca;
+  if (cas.add_pem(ca_pem_) && crypto::parse_certificate(cas.at(0), &ca) == crypto::CertStatus::Ok) ok = ok && body_.append(ca.subject);
+  return ok && chain.add(kPayloadCertReq, body_.view());
+}
+
+// NAT-D (RFC 3947 3.2): first the other end's address and port as this end sends to them, then this end's own.
+bool L2tpIpsecChannel::add_nat_d(const Isakmp& sa, uint8_t natt, ChainBuilder& chain) {
+  if (!natt) return true;
+  const uint8_t type = natt == 1 ? kPayloadNatD : kPayloadNatDDraft;
+  const uint32_t n = prf_bytes(sa.suite.prf) == 0 ? 0 : crypto::hash_size(prf_hash(sa.suite.prf));
+  uint8_t remote[crypto::kMaxHashSize], local[crypto::kMaxHashSize];
+  nat_hash(sa, env_.server_address, transport_.server_ike_port(), remote);
+  nat_hash(sa, transport_.local_address(), transport_.local_ike_port(), local);
+  // (force_encap: a local hash that cannot match, so the server believes in a NAT and encapsulates.)
+  if (force_encap_ && !env_.random->fill(ByteView(local, n))) [[unlikely]] return false;
+  return chain.add(type, ConstByteView(remote, n)) && chain.add(type, ConstByteView(local, n));
+}
+
+void L2tpIpsecChannel::drop_responder(StringView why) {
+  Line l;
+  l << "L2TP/IPsec: the server's new Main Mode was refused: " << why << "; the current IKE SA stays";
+  log(l.view());
+  handshake_ = UniquePointer<Isakmp>();
+}
+
+// MM1 of a Main Mode the server starts (to renew phase 1): answered only while connected and while this end is not renewing phase 1
+// itself (the server then retries, or takes this end's).
+void L2tpIpsecChannel::answer_main1(ConstByteView message, const Header& h) {
+  if (state_ != State::Ready || closing_ || !isakmp_ || !isakmp_->established() || h.cookie_i == 0) return;
+  if (handshake_ && handshake_->initiator) return;
+  Payloads p;
+  if (!parse_chain(h.next_payload, message.subview(kHeaderBytes, h.length - kHeaderBytes), &p)) return;
+  const Payload* sap = p.find(kPayloadSa);
+  SaIn in;
+  if (!sap || !parse_sa(sap->body, true, &in)) return;
+  const ProposalIn* proposal = nullptr;
+  const Transform* chosen = nullptr;
+  for (uint32_t i = 0; i < in.count && !chosen; ++i) {
+    if (in.items[i].protocol != kProtocolIsakmp) continue;
+    for (uint32_t k = 0; k < in.items[i].count && !chosen; ++k)
+      if (phase1_acceptable(ike_proposals_, auth_method(), in.items[i].transforms[k])) {
+        proposal = &in.items[i];
+        chosen = &in.items[i].transforms[k];
+      }
+  }
+  if (!chosen) {
+    log("L2TP/IPsec: the server started a Main Mode with no proposal this end takes; not answered");
+    return;
+  }
+  UniquePointer<Isakmp> sa = UniquePointer<Isakmp>::make(alloc_, alloc_);
+  if (!sa) [[unlikely]] return;
+  sa->initiator = false;
+  sa->cookie_i = h.cookie_i;
+  uint8_t c[8];
+  if (!env_.random->fill(ByteView(c)) || !env_.random->fill(ByteView(sa->ni))) [[unlikely]] return;
+  sa->cookie_r = (uint64_t{get32(c)} << 32) | get32(c + 4);
+  if (!sa->cookie_r) sa->cookie_r = 1;
+  if (!sa->sai.append(sap->body)) [[unlikely]] return;
+  sa->suite.encryption = chosen->encryption;
+  sa->suite.key_bits = chosen->key_bits;
+  sa->suite.prf = chosen->prf;
+  sa->suite.group = chosen->group;
+  const uint64_t now = env_.transport->now_ms();
+  const uint64_t life = chosen->life_seconds && chosen->life_seconds < ike_life_s_ ? chosen->life_seconds : ike_life_s_;
+  // (The server renews it again; this end only does when the server has not, a little before it ends.)
+  sa->renew_ms = life ? now + life * 1000 * 19 / 20 : 0;
+  sa->expire_ms = life ? now + life * 1000 : 0;
+  sa->deadline_ms = now + dpd_timeout_ms_;
+  // The vendor IDs to answer with: the NAT traversal the server offered (RFC 3947 before the drafts), DPD, fragmentation.
+  const uint8_t* natt_vendor = nullptr;
+  bool fragmentation = false;
+  for (uint32_t i = 0; i < p.count; ++i) {
+    if (p.items[i].type != kPayloadVendor) continue;
+    const ConstByteView v = p.items[i].body;
+    if (v.equals(ConstByteView(kVendorNatTRfc3947))) {
+      sa->natt = 1;
+      natt_vendor = kVendorNatTRfc3947;
+    } else if (sa->natt != 1) {
+      const uint8_t* const drafts[] = {kVendorNatTDraft03, kVendorNatTDraft02n, kVendorNatTDraft02};
+      for (const uint8_t* draft : drafts)
+        if (v.equals(ConstByteView(draft, 16)) && !natt_vendor) {
+          sa->natt = 2;
+          natt_vendor = draft;
+        }
+    }
+    if (v.size() >= 16 && v.first(16).equals(ConstByteView(kVendorFragmentation))) fragmentation = fragmentation_;
+  }
+  if (transport_.encapsulated() && !sa->natt) {
+    log("L2TP/IPsec: the server started a Main Mode without NAT traversal while ESP is UDP-encapsulated; not answered");
+    return;
+  }
+  build_.clear();
+  ChainBuilder chain(build_);
+  bool ok = build_phase1_sa(ike_proposals_, auth_method(), 0, &body_, chosen, proposal->number) && chain.add(kPayloadSa, body_.view());
+  if (natt_vendor) ok = ok && chain.add(kPayloadVendor, ConstByteView(natt_vendor, 16));
+  ok = ok && chain.add(kPayloadVendor, ConstByteView(kVendorDpd));
+  if (fragmentation) ok = ok && chain.add(kPayloadVendor, ConstByteView(kVendorFragmentation));
+  Header out;
+  out.cookie_i = sa->cookie_i;
+  out.cookie_r = sa->cookie_r;
+  out.exchange = kExchangeMain;
+  ByteBuffer reply(alloc_);
+  if (!ok || !seal(out, chain.first(), build_.view(), nullptr, nullptr, &reply)) [[unlikely]] return;
+  sa->stage = 11;
+  handshake_ = util::move(sa);
+  Line l;
+  l << "L2TP/IPsec: the server is renewing the IKE SA: Main Mode " << encryption_name(chosen->encryption, chosen->key_bits) << ", " << prf_name(chosen->prf)
+    << ", " << dh_name(chosen->group);
+  log(l.view());
+  (void)send_message(reply.view(), false, Pending::None);
+}
+
+// MM3 and MM5 of a Main Mode the server started.
+void L2tpIpsecChannel::responder_main(Isakmp& sa, ConstByteView message, const Header& h) {
+  if (h.cookie_r != sa.cookie_r) return;
+  if (sa.stage == 11) {
+    // MM3: KE, Ni, [CR], NAT-D. Answered with MM4: KE, Nr, [CR], NAT-D; the keys follow.
+    if (h.flags & kFlagEncryption) return;
+    Payloads p;
+    if (!parse_chain(h.next_payload, message.subview(kHeaderBytes, h.length - kHeaderBytes), &p)) return;
+    const Payload* ke = p.find(kPayloadKe);
+    const Payload* nonce = p.find(kPayloadNonce);
+    if (!ke || !nonce || nonce->body.size() < 8 || nonce->body.size() > 256 || ke->body.size() != dh_public_bytes(sa.suite.group)) [[unlikely]] {
+      drop_responder("its key exchange or nonce is malformed");
+      return;
+    }
+    if (!sa.dh.generate(sa.suite.group, *env_.random)) [[unlikely]] return;
+    uint8_t shared[kMaxDhSharedBytes];
+    const uint32_t shared_bytes = dh_shared_bytes(sa.suite.group);
+    if (!sa.dh.shared_secret(ke->body, ByteView(shared).first(shared_bytes))) [[unlikely]] {
+      drop_responder("its Diffie-Hellman value is invalid");
+      return;
+    }
+    sa.gxr_bytes = static_cast<uint32_t>(ke->body.size());
+    ByteView(sa.gxr).first(sa.gxr_bytes).copy_from(ke->body);
+    sa.nr_bytes = static_cast<uint32_t>(nonce->body.size());
+    ByteView(sa.nr).first(sa.nr_bytes).copy_from(nonce->body);
+    // (The server is the initiator: its nonce and value come first.)
+    const bool derived = derive_phase1(sa.suite, certificate_ ? ConstByteView() : psk_.view(), ConstByteView(sa.nr, sa.nr_bytes), ConstByteView(sa.ni),
+                                       ConstByteView(shared, shared_bytes), ConstByteView(sa.gxr, sa.gxr_bytes), sa.dh.public_value(), sa.cookie_i, sa.cookie_r,
+                                       &sa.keys, sa.iv);
+    wipe_bytes(ByteView(shared));
+    if (!derived) [[unlikely]] {
+      fail(TunnelError::Internal, "the phase 1 keys could not be made");
+      return;
+    }
+    if (sa.natt) {
+      // The server's NAT-D: first this end's address as the server sends to it. A NAT that comes or goes now is only logged: ESP keeps the
+      // encapsulation the connection started with.
+      const uint8_t type = sa.natt == 1 ? kPayloadNatD : kPayloadNatDDraft;
+      uint8_t mine[crypto::kMaxHashSize];
+      nat_hash(sa, transport_.local_address(), transport_.local_ike_port(), mine);
+      const Payload* first = p.find(type, 0);
+      const bool nat = !first || !first->body.equals(ConstByteView(mine, crypto::hash_size(prf_hash(sa.suite.prf))));
+      if (nat != (local_nat_ || force_encap_) && transport_.encapsulated() != nat) log("L2TP/IPsec: the NAT detection of the new Main Mode differs; ESP stays as it is");
+    }
+    build_.clear();
+    ChainBuilder chain(build_);
+    const bool ok = chain.add(kPayloadKe, sa.dh.public_value()) && chain.add(kPayloadNonce, ConstByteView(sa.ni)) && add_cert_request(chain) &&
+                    add_nat_d(sa, sa.natt, chain);
+    Header out;
+    out.cookie_i = sa.cookie_i;
+    out.cookie_r = sa.cookie_r;
+    out.exchange = kExchangeMain;
+    ByteBuffer reply(alloc_);
+    if (!ok || !seal(out, chain.first(), build_.view(), nullptr, nullptr, &reply)) [[unlikely]] return;
+    sa.stage = 12;
+    (void)send_message(reply.view(), false, Pending::None);
+    return;
+  }
+  if (sa.stage != 12 || !(h.flags & kFlagEncryption)) return;
+  // MM5: IDii, [CERT], HASH_I or SIG_I, [N]. Answered with MM6: IDir, [CERT], HASH_R or SIG_R.
+  uint8_t iv[16];
+  ByteView(iv).copy_from(ConstByteView(sa.iv));
+  if (!open(message, sa.keys, iv, &plain_)) return;
+  Payloads p;
+  if (!parse_chain(h.next_payload, plain_.view(), &p) || !p.find(kPayloadId)) {
+    drop_responder(certificate_ ? "its MM5 is malformed" : "its MM5 does not decrypt: the pre-shared keys differ");
+    return;
+  }
+  Line why;
+  const TunnelError e = check_server_proof(sa, p, true, &why);
+  if (e != TunnelError::None) {
+    drop_responder(why.view());
+    return;
+  }
+  ByteView(sa.iv).copy_from(ConstByteView(iv));
+  if (!id_payload(&body2_)) [[unlikely]] return;
+  uint8_t hash_r[crypto::kMaxHashSize];
+  main_hash(sa, false, body2_.view(), hash_r);
+  build_.clear();
+  ChainBuilder chain(build_);
+  if (!chain.add(kPayloadId, body2_.view()) || !add_proof(sa, ConstByteView(hash_r, sa.keys.prf_bytes), chain)) [[unlikely]] return;
+  Header out;
+  out.cookie_i = sa.cookie_i;
+  out.cookie_r = sa.cookie_r;
+  out.exchange = kExchangeMain;
+  ByteBuffer reply(alloc_);
+  if (!seal(out, chain.first(), build_.view(), &sa.keys, sa.iv, &reply)) [[unlikely]] return;
+  (void)send_message(reply.view(), false, Pending::None);
+  // (The IVs of later exchanges come from MM6's last block, RFC 2409 appendix B.)
+  ByteView(sa.keys.last_block).first(sa.keys.block).copy_from(ConstByteView(sa.iv, sa.keys.block));
+  sa.stage = 4;
+  sa.dh.wipe();
+  natt_ = sa.natt;
+  adopt_isakmp(false);
+  log("L2TP/IPsec: the server renewed the IKE SA");
 }
 
 // ---------------------------------------------------------------- Quick Mode
@@ -1038,22 +1297,9 @@ void L2tpIpsecChannel::quick_response(Isakmp& sa, const Header& h, const Payload
     if (p.items[i].type != kPayloadNotify || p.items[i].body.size() < 8) continue;
     const ConstByteView n = p.items[i].body;
     const uint16_t type = static_cast<uint16_t>(get16(n.data() + 6));
-    if (type != kNotifyResponderLifetime) continue;
-    // (Its data: phase 2 attributes - a life type and duration.)
-    ByteReader r(n.subview(8 + n[5]));
-    uint16_t life_type = 0;
-    while (r.ok() && !r.at_end()) {
-      const uint16_t head = r.be16();
-      uint32_t value = 0;
-      if (head & 0x8000) value = r.be16();
-      else {
-        const ConstByteView v = r.take(r.be16());
-        for (uint8_t b : v) value = (value << 8) | b;
-      }
-      if (!r.ok()) break;
-      if ((head & 0x7FFF) == kAttrSaLifeType) life_type = static_cast<uint16_t>(value);
-      else if ((head & 0x7FFF) == kAttrSaLifeDuration && life_type == kLifeSeconds && value && value < life) life = value;
-    }
+    if (type != kNotifyResponderLifetime || n.size() < 8u + n[5]) continue;
+    const uint32_t stated = responder_lifetime(n.subview(8 + n[5]), false);
+    if (stated && stated < life) life = stated;
   }
   if (t.life_seconds && t.life_seconds < life) life = t.life_seconds;
   // QM2: HASH(3) = prf(SKEYID_a, 0 | M-ID | Ni_b | Nr_b)
@@ -1344,6 +1590,11 @@ bool L2tpIpsecChannel::send_delete_isakmp(Isakmp& sa) {
 }
 
 void L2tpIpsecChannel::handle_informational(Isakmp& sa, ConstByteView message, const Header& h) {
+  if (!sa.initiator && !sa.established()) {
+    // (An error about a Main Mode the server started: that one is given up; the connection goes on with the current IKE SA.)
+    drop_responder("the server sent an error during it");
+    return;
+  }
   if (!(h.flags & kFlagEncryption)) {
     // An error in the clear: only believed while Main Mode is under way (there are no keys to protect it yet).
     if (sa.established()) return;
@@ -1387,6 +1638,27 @@ void L2tpIpsecChannel::handle_informational(Isakmp& sa, ConstByteView message, c
         (void)send_notify(sa, kNotifyRUThereAck, data);
       } else if (type == kNotifyRUThereAck && data.size() == 4) {
         if (dpd_outstanding_ && get32(data.data()) == sa.dpd_sequence) dpd_outstanding_ = false;
+      } else if (type == kNotifyResponderLifetime) {
+        // A shorter lifetime than this end proposed (RFC 2407 4.6.3.1), for the ISAKMP SA or an ESP SA (by its SPI, either direction).
+        const bool phase1 = n[4] == kProtocolIsakmp;
+        const uint32_t seconds = responder_lifetime(data, phase1);
+        const uint64_t now = env_.transport->now_ms(), end = now + uint64_t{seconds} * 1000;
+        if (seconds && phase1 && sa.established() && (!sa.expire_ms || end < sa.expire_ms)) {
+          sa.renew_ms = now + jittered_90(seconds);
+          sa.expire_ms = end;
+          Line l;
+          l << "L2TP/IPsec: the server shortened the IKE SA's lifetime to ";
+          l.num(seconds) << " s";
+          log(l.view());
+        } else if (seconds && n[4] == kProtocolEsp && spi_bytes == 4) {
+          const uint32_t spi = get32(n.data() + 8);
+          Child* c = find_out(spi);
+          if (!c) c = find_in(spi);
+          if (c && (!c->expire_ms || end < c->expire_ms)) {
+            c->rekey_ms = now + jittered_90(seconds);
+            c->expire_ms = end;
+          }
+        }
       } else if (type < 8192) {
         Line l;
         l << "the server refused " << (pending_ == Pending::Quick ? "Quick Mode" : sa.established() ? "a request" : "Main Mode") << ": " << notify_name(type);
@@ -1406,12 +1678,19 @@ void L2tpIpsecChannel::handle_informational(Isakmp& sa, ConstByteView message, c
       const uint8_t protocol = r.u8(), spi_bytes = r.u8();
       const uint16_t count = r.be16();
       if (protocol == kProtocolIsakmp && spi_bytes == 16) {
-        if (&sa == isakmp_.get()) {
+        // The SPI is the cookie pair of the SA deleted: the one the message came under, or (after a renewal) the one it replaces.
+        const ConstByteView cookies = r.take(16);
+        if (!r.ok()) return;
+        const uint64_t ci = (uint64_t{get32(cookies.data())} << 32) | get32(cookies.data() + 4);
+        const uint64_t cr = (uint64_t{get32(cookies.data() + 8)} << 32) | get32(cookies.data() + 12);
+        auto named = [&](const UniquePointer<Isakmp>& s) { return s && s->cookie_i == ci && s->cookie_r == cr; };
+        if (named(old_isakmp_)) {
+          old_isakmp_ = UniquePointer<Isakmp>();
+          log("L2TP/IPsec: the server deleted the IKE SA it renewed");
+        } else if (named(isakmp_)) {
           log("L2TP/IPsec: the server deleted the IKE SA; starting a new one");
           isakmp_ = UniquePointer<Isakmp>();
           if (current_ && !handshake_ && !closing_) (void)begin_main_mode();
-        } else if (&sa == old_isakmp_.get()) {
-          old_isakmp_ = UniquePointer<Isakmp>();
         }
         return;
       }
@@ -1464,11 +1743,14 @@ void L2tpIpsecChannel::handle_datagram(ConstByteView message) {
   if (handshake_ && h.cookie_i == handshake_->cookie_i && (handshake_->stage == 1 || h.cookie_r == handshake_->cookie_r)) sa = handshake_.get();
   else if (isakmp_ && h.cookie_i == isakmp_->cookie_i && h.cookie_r == isakmp_->cookie_r) sa = isakmp_.get();
   else if (old_isakmp_ && h.cookie_i == old_isakmp_->cookie_i && h.cookie_r == old_isakmp_->cookie_r) sa = old_isakmp_.get();
-  if (!sa) return;
+  const bool new_main = !sa && h.exchange == kExchangeMain && h.cookie_r == 0 && !(h.flags & kFlagEncryption);
+  if (!sa && !new_main) return;
   const uint32_t before = response_count_;
   response_count_ = 0;
   const ConstByteView m = message.first(h.length);
-  if (h.exchange == kExchangeMain) {
+  if (new_main) {
+    answer_main1(m, h);
+  } else if (h.exchange == kExchangeMain) {
     if (sa == handshake_.get()) handle_main(*sa, m, h);
   } else if (h.exchange == kExchangeQuick) {
     if (sa->established()) handle_quick(*sa, m, h);
@@ -1560,6 +1842,7 @@ void L2tpIpsecChannel::timers() {
       at += pending_lengths_[i];
     }
   }
+  if (handshake_ && !handshake_->initiator && now >= handshake_->deadline_ms) drop_responder("it was not finished in time");
   // Retired and expired ESP SAs.
   for (UniquePointer<Child>& c : children_) {
     if (!c) continue;

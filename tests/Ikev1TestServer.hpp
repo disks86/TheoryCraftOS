@@ -18,8 +18,10 @@
 
 // A test-only IKEv1 responder for L2TP/IPsec, written from RFC 2408 / 2409 / 2407, RFC 3947 / 3948 (NAT traversal) and RFC 3706 (dead
 // peer detection) for VpnIkev2Test: Main Mode with a pre-shared key or RSA signatures (AES-256-CBC, HMAC-SHA-256 as the PRF, MODP-2048),
-// Quick Mode for an ESP SA in transport mode (AES-CBC with HMAC-SHA1-96) between UDP ports 1701, informational exchanges (R-U-THERE,
-// DELETE), and ESP over IP protocol 50 or UDP 4500. It echoes every L2TP datagram it receives back to the client.
+// Quick Mode for an ESP SA in transport mode (AES-CBC with HMAC-SHA1-96, or AES-GCM) between UDP ports 1701, informational exchanges
+// (R-U-THERE, DELETE), and ESP over IP protocol 50 or UDP 4500. It echoes every L2TP datagram it receives back to the client. Once the
+// client is connected it can also start a Main Mode or a Quick Mode itself (start_main_mode, start_quick_mode), as servers do to renew
+// the SAs, and delete the old ones afterwards.
 #pragma once
 #include <map>
 #include "IpsecTestServer.hpp"
@@ -39,8 +41,11 @@ struct Ikev1ServerConfig {
 class Ikev1Server {
  public:
   bool dead = false, transport_mode = false, client_nat = false, client_signed = false, nat_oa_seen = false;
+  bool client_natt_vid = false, responder_nat_d_seen = false;   // (the client's MM2 and MM4 in a Main Mode this server started)
   int datagrams_in = 0, deletes = 0, dpd_answered = 0, quick_modes = 0, main_modes = 0, auth_failures = 0;
   int keepalives = 0;
+  int server_main_modes = 0, server_quick_modes = 0;   // finished exchanges this server started
+  bool delete_old_isakmp = true, delete_old_on_new = false, delete_old_child = true;
   uint16_t esp_key_bits = 0;   // of the newest ESP SA
   bool esp_auth_attribute = false;
   Bytes last_esp_out;
@@ -81,12 +86,113 @@ class Ikev1Server {
     p[p.size() - 5] ^= 0x10;
     sockets_.send_esp(p, client_, client_natt_port_, encapsulate_);
   }
+  // MM1 of a Main Mode this server starts (AES-256-CBC, SHA-256, MODP-2048, the configured authentication), with `psk` (empty: the
+  // configured one).
+  void start_main_mode(const std::string& psk = std::string()) {
+    auto p1 = std::make_unique<P1>();
+    p1->server_started = true;
+    p1->ci = (uint64_t{random32()} << 32) | random32();
+    p1->auth = cfg_.cert_pem ? 3 : 1;
+    psk_override_ = psk;
+    Bytes t{0, 0, 0, 0, 1, 1, 0, 0};
+    for (const auto& [type, value] : std::initializer_list<std::pair<uint16_t, uint16_t>>{
+             {1, 7}, {14, 256}, {2, 4}, {3, p1->auth}, {4, 14}, {11, 1}, {12, 28800}}) {
+      w16(t, 0x8000u | type);
+      w16(t, value);
+    }
+    t[3] = static_cast<uint8_t>(t.size());
+    p1->sai_b = sa_reply(1, Bytes(), t);
+    Chain c;
+    c.add(1, p1->sai_b);
+    c.add(13, digest(crypto::HashKind::Md5, Bytes{'R', 'F', 'C', ' ', '3', '9', '4', '7'}));
+    c.add(13, from_hex("afcad71368a1f1c96b8696fc77570100"));
+    const Bytes body = c.bytes();
+    Bytes out = header(p1->ci, 0, c.first(), 2, 0, 0, static_cast<uint32_t>(28 + body.size()));
+    append(out, body);
+    p1->stage = 101;
+    p1->last_out = out;
+    send(out);
+    p1s_.push_back(std::move(p1));
+  }
+  // An informational RESPONDER-LIFETIME (RFC 2407 4.6.3.1, as Cisco sends after phase 1) for the newest IKE SA or the newest ESP SA, with
+  // the duration as a variable-length attribute.
+  void send_responder_lifetime(uint32_t seconds, bool isakmp) {
+    P1* p1 = nullptr;
+    for (auto& p : p1s_)
+      if (p->stage == 3 && !p->deleted) p1 = p.get();
+    if (!p1 || (!isakmp && children_.empty())) return;
+    Bytes n{0, 0, 0, 1, static_cast<uint8_t>(isakmp ? 1 : 3), static_cast<uint8_t>(isakmp ? 16 : 4), 0x60, 0x00};
+    if (isakmp) {
+      w64(n, p1->ci);
+      w64(n, p1->cr);
+    } else {
+      w32(n, children_.back()->in.spi);
+    }
+    w16(n, 0x8000u | (isakmp ? 11u : 1u));
+    w16(n, 1);
+    w16(n, isakmp ? 12u : 2u);
+    w16(n, 4);
+    w32(n, seconds);
+    send_informational(*p1, 11, n);
+  }
+  // A Quick Mode this server starts on its newest IKE SA (the configured ESP transform, no PFS).
+  void start_quick_mode() {
+    P1* p1 = nullptr;
+    for (auto& p : p1s_)
+      if (p->stage == 3 && !p->deleted) p1 = p.get();
+    if (!p1) return;
+    Qm q;
+    q.server_started = true;
+    q.mid = random32();
+    q.p1 = p1;
+    q.iv = phase2_iv(*p1, q.mid);
+    q.server_spi = random32();
+    q.key_bits = 256;
+    q.ni.assign(32, 0);
+    random_.fill(ByteView(q.ni.data(), q.ni.size()));
+    const bool gcm = cfg_.esp_transform != 12;
+    Bytes t{0, 0, 0, 0, 1, cfg_.esp_transform, 0, 0};
+    std::vector<std::pair<uint16_t, uint16_t>> attrs{{1, 1}, {2, 3600}, {4, static_cast<uint16_t>(encapsulate_ ? 4 : 2)}, {6, 256}};
+    if (!gcm) attrs.push_back({5, 2});
+    for (const auto& [type, value] : attrs) {
+      w16(t, 0x8000u | type);
+      w16(t, value);
+    }
+    t[3] = static_cast<uint8_t>(t.size());
+    Bytes spi;
+    w32(spi, q.server_spi);
+    Chain c;
+    c.add(1, sa_reply(3, spi, t));
+    c.add(10, q.ni);
+    // IDci (this server, the initiator) and IDcr (the client): UDP 1701.
+    const Ipv4Address self = bed_.lan.b.configuration().address;
+    Bytes idci{1, 17, 0x06, 0xa5}, idcr{1, 17, 0x06, 0xa5};
+    idci.insert(idci.end(), self.octets, self.octets + 4);
+    idcr.insert(idcr.end(), client_.ipv4.octets, client_.ipv4.octets + 4);
+    c.add(5, idci);
+    c.add(5, idcr);
+    const Bytes rest = c.bytes();
+    Bytes hin;
+    w32(hin, q.mid);
+    append(hin, rest);
+    Chain h;
+    h.add(8, prf(p1->a, hin));
+    Bytes chain = h.bytes();
+    chain[0] = c.first();
+    append(chain, rest);
+    q.last_out = seal(*p1, 32, q.mid, 8, chain, &q.iv);
+    send(q.last_out);
+    qms_[q.mid] = q;
+  }
 
  private:
   static constexpr crypto::HashKind kHash = crypto::HashKind::Sha256;
   struct P1 {
     uint64_t ci = 0, cr = 0;
-    int stage = 0;   // 1: MM2 sent, 2: MM4 sent, 3: established
+    // 1: MM2 sent, 2: MM4 sent (the client started it); 101: MM1 sent, 102: MM3 sent, 103: MM5 sent (this server did); 3: established.
+    // Either way ni, gxi are the initiator's and nr, gxr the responder's.
+    int stage = 0;
+    bool server_started = false;
     Bytes sai_b, ni, nr, gxi, gxr, shared, skeyid, d, a, e, iv, last_block;
     ServerDh dh;
     uint16_t auth = 1;
@@ -95,6 +201,7 @@ class Ikev1Server {
   };
   struct Qm {
     uint32_t mid = 0;
+    bool server_started = false;   // (ni is then this server's nonce)
     P1* p1 = nullptr;
     Bytes iv, ni, nr, shared;
     uint32_t client_spi = 0, server_spi = 0;
@@ -118,6 +225,11 @@ class Ikev1Server {
   std::vector<std::unique_ptr<P1>> p1s_;
   std::map<uint32_t, Qm> qms_;
   std::vector<std::unique_ptr<Child>> children_;
+  std::string psk_override_;
+  Bytes psk_bytes() const {
+    const std::string& k = psk_override_.empty() ? cfg_.psk : psk_override_;
+    return Bytes(k.begin(), k.end());
+  }
 
   uint32_t random32() {
     uint8_t b[4];
@@ -318,10 +430,21 @@ class Ikev1Server {
       p1s_.push_back(std::move(p1));
       return;
     }
+    for (auto& p : p1s_)
+      if (p->server_started && p->stage == 101 && p->ci == ci && !p->deleted) {
+        if (m[19] & 1) return;
+        p->cr = cr;
+        server_main2(*p, m);
+        return;
+      }
     P1* p1 = find_p1(ci, cr);
     if (!p1) return;
     if (m == p1->last_in) {
       send(p1->last_out);
+      return;
+    }
+    if (p1->server_started) {
+      server_main_reply(*p1, m);
       return;
     }
     if (p1->stage == 1 && !(m[19] & 1)) {
@@ -343,7 +466,7 @@ class Ikev1Server {
       client_nat = nd_local && *nd_local != nat_hash(*p1, client_, from_port);
       // Keys (RFC 2409 5).
       const Bytes nonces = cat({p1->ni, p1->nr});
-      p1->skeyid = p1->auth == 1 ? prf(Bytes(cfg_.psk.begin(), cfg_.psk.end()), nonces) : prf(nonces, p1->shared);
+      p1->skeyid = p1->auth == 1 ? prf(psk_bytes(), nonces) : prf(nonces, p1->shared);
       Bytes cookies;
       w64(cookies, p1->ci);
       w64(cookies, p1->cr);
@@ -395,28 +518,11 @@ class Ikev1Server {
       }
       p1->iv = iv;
       // MM6.
-      Bytes idr;
-      if (p1->auth == 1) {
-        idr = {1, 0, 0, 0};
-        const Ipv4Address self = bed_.lan.b.configuration().address;
-        idr.insert(idr.end(), self.octets, self.octets + 4);
-      } else {
-        crypto::Certificate leaf;
-        assert(crypto::parse_certificate(certs_->at(0), &leaf) == crypto::CertStatus::Ok);
-        idr = {9, 0, 0, 0};
-        append(idr, leaf.subject);
-      }
+      const Bytes idr = server_id(*p1);
       const Bytes hash_r = prf(p1->skeyid, cat({p1->gxr, p1->gxi, Bytes(m.begin() + 8, m.begin() + 16), Bytes(m.begin(), m.begin() + 8), p1->sai_b, idr}));
       Chain c;
       c.add(5, idr);
-      if (p1->auth == 1) {
-        c.add(8, hash_r);
-      } else {
-        c.add(6, cat({Bytes{4}, bytes(certs_->at(0))}));
-        ByteBuffer sig(bed_.lan.alloc);
-        assert(key_->sign_raw(view(hash_r), random_, &sig));
-        c.add(9, bytes(sig.view()));
-      }
+      add_server_proof(*p1, hash_r, c);
       const Bytes out = seal(*p1, 2, 0, c.first(), c.bytes(), &p1->iv);
       p1->last_block = p1->iv;
       p1->stage = 3;
@@ -439,6 +545,133 @@ class Ikev1Server {
     return crypto::rsa_verify_ex(crypto::RsaPadding::Pkcs1V15, crypto::RsaDigest::None, kHash, 0, leaf.rsa_modulus, leaf.rsa_exponent, view(hash), view(sig));
   }
 
+  // ---- Main Mode started by this server
+  // MM2 from the client: its SA (the transform as offered) and vendor IDs. Answered with MM3: KE, Ni, NAT-D.
+  void server_main2(P1& p1, const Bytes& m) {
+    std::vector<std::pair<uint8_t, Bytes>> p;
+    if (!parse_payloads(m[16], m.data() + 28, m.size() - 28, &p, true)) return;
+    const Bytes* sa = find(p, 1);
+    Bytes spi, transform;
+    Attrs attrs;
+    uint8_t id = 0;
+    auto ok = [&](uint8_t, const Attrs& a) { return a.get(1) == 7 && a.get(14) == 256 && a.get(2) == 4 && a.get(4) == 14 && a.get(3) == p1.auth; };
+    if (!sa || !pick(*sa, ok, &spi, &transform, &attrs, &id)) return;
+    client_natt_vid = false;
+    for (const auto& item : p)
+      if (item.first == 13 && item.second == digest(crypto::HashKind::Md5, Bytes{'R', 'F', 'C', ' ', '3', '9', '4', '7'})) client_natt_vid = true;
+    assert(p1.dh.generate(14, random_));
+    p1.gxi = p1.dh.pub;
+    p1.ni.assign(32, 0);
+    random_.fill(ByteView(p1.ni.data(), p1.ni.size()));
+    const uint16_t to_port = on_natt_ ? client_natt_port_ : client_ike_port_;
+    Chain c;
+    c.add(4, p1.gxi);
+    c.add(10, p1.ni);
+    if (cfg_.cert_pem) c.add(7, Bytes{4});
+    c.add(20, nat_hash(p1, client_, to_port));
+    c.add(20, nat_hash(p1, IpAddress(bed_.lan.b.configuration().address), on_natt_ ? 4500 : 500));
+    const Bytes body = c.bytes();
+    Bytes out = header(p1.ci, p1.cr, c.first(), 2, 0, 0, static_cast<uint32_t>(28 + body.size()));
+    append(out, body);
+    p1.stage = 102;
+    p1.last_in = m;
+    p1.last_out = out;
+    send(out);
+  }
+  // MM4 (KE, Nr, NAT-D), answered with MM5 (IDii, HASH_I or CERT and SIG_I); then MM6 (IDir, HASH_R or CERT and SIG_R).
+  void server_main_reply(P1& p1, const Bytes& m) {
+    if (p1.stage == 102 && !(m[19] & 1)) {
+      std::vector<std::pair<uint8_t, Bytes>> p;
+      if (!parse_payloads(m[16], m.data() + 28, m.size() - 28, &p, true)) return;
+      const Bytes* ke = find(p, 4);
+      const Bytes* nr = find(p, 10);
+      if (!ke || !nr) return;
+      p1.gxr = *ke;
+      p1.nr = *nr;
+      p1.shared = p1.dh.shared(p1.gxr);
+      if (p1.shared.empty()) return;
+      responder_nat_d_seen = find(p, 20, 1) != nullptr;
+      const Bytes nonces = cat({p1.ni, p1.nr});
+      p1.skeyid = p1.auth == 1 ? prf(psk_bytes(), nonces) : prf(nonces, p1.shared);
+      Bytes cookies;
+      w64(cookies, p1.ci);
+      w64(cookies, p1.cr);
+      p1.d = prf(p1.skeyid, cat({p1.shared, cookies, Bytes{0}}));
+      p1.a = prf(p1.skeyid, cat({p1.d, p1.shared, cookies, Bytes{1}}));
+      p1.e = prf(p1.skeyid, cat({p1.a, p1.shared, cookies, Bytes{2}}));
+      p1.iv = digest(kHash, cat({p1.gxi, p1.gxr}));
+      p1.iv.resize(16);
+      const Bytes idi = server_id(p1);
+      const Bytes hash_i = prf(p1.skeyid, cat({p1.gxi, p1.gxr, cookies, p1.sai_b, idi}));
+      Chain c;
+      c.add(5, idi);
+      add_server_proof(p1, hash_i, c);
+      p1.last_in = m;
+      p1.last_out = seal(p1, 2, 0, c.first(), c.bytes(), &p1.iv);
+      p1.stage = 103;
+      send(p1.last_out);
+      return;
+    }
+    if (p1.stage != 103 || !(m[19] & 1)) return;
+    Bytes plain, iv = p1.iv;
+    if (!open(p1, m, &iv, &plain)) return;
+    std::vector<std::pair<uint8_t, Bytes>> p;
+    if (!parse_payloads(m[16], plain.data(), plain.size(), &p, true)) return;
+    const Bytes* id = find(p, 5);
+    const Bytes* proof = find(p, p1.auth == 1 ? 8 : 9);
+    if (!id || !proof) return;
+    Bytes rcookies;
+    w64(rcookies, p1.cr);
+    w64(rcookies, p1.ci);
+    const Bytes hash_r = prf(p1.skeyid, cat({p1.gxr, p1.gxi, rcookies, p1.sai_b, *id}));
+    bool ok = p1.auth == 1 ? *proof == hash_r : false;
+    if (p1.auth == 3) {
+      const Bytes* cert = find(p, 6);
+      ok = cert && cert->size() > 1 && verify_client(Bytes(cert->begin() + 1, cert->end()), hash_r, *proof);
+    }
+    if (!ok) {
+      ++auth_failures;
+      return;
+    }
+    p1.iv = iv;
+    p1.last_block = iv;   // (MM6's last block: the client sent the last Main Mode message)
+    p1.last_in = m;
+    p1.stage = 3;
+    ++server_main_modes;
+    // The old IKE SA goes: deleted under itself (as most servers do), or under the new one naming its cookies.
+    for (auto& old : p1s_) {
+      if (old.get() == &p1 || old->stage != 3 || old->deleted || !delete_old_isakmp) continue;
+      Bytes d{0, 0, 0, 1, 1, 16, 0, 1};
+      w64(d, old->ci);
+      w64(d, old->cr);
+      send_informational(delete_old_on_new ? p1 : *old, 12, d);
+      old->deleted = true;
+    }
+  }
+  Bytes server_id(const P1& p1) const {
+    if (p1.auth == 1) {
+      Bytes id{1, 0, 0, 0};
+      const Ipv4Address self = bed_.lan.b.configuration().address;
+      id.insert(id.end(), self.octets, self.octets + 4);
+      return id;
+    }
+    crypto::Certificate leaf;
+    assert(crypto::parse_certificate(certs_->at(0), &leaf) == crypto::CertStatus::Ok);
+    Bytes id{9, 0, 0, 0};
+    append(id, leaf.subject);
+    return id;
+  }
+  void add_server_proof(const P1& p1, const Bytes& hash, Chain& c) {
+    if (p1.auth == 1) {
+      c.add(8, hash);
+      return;
+    }
+    c.add(6, cat({Bytes{4}, bytes(certs_->at(0))}));
+    ByteBuffer sig(bed_.lan.alloc);
+    assert(key_->sign_raw(view(hash), random_, &sig));
+    c.add(9, bytes(sig.view()));
+  }
+
   // ---- Quick Mode
   void quick_mode(const Bytes& m) {
     P1* p1 = find_p1(r64(m.data()), r64(m.data() + 8));
@@ -452,6 +685,10 @@ class Ikev1Server {
         return;
       }
       if (q.done) return;
+      if (q.server_started) {
+        server_quick_reply(q, m);
+        return;
+      }
       // QM3: HASH(3) = prf(SKEYID_a, 0 | M-ID | Ni_b | Nr_b).
       Bytes plain;
       if (!open(*q.p1, m, &q.iv, &plain)) return;
@@ -566,6 +803,51 @@ class Ikev1Server {
     child->out.akey.assign(out.begin() + ek, out.end());
     children_.push_back(std::move(child));
     ++quick_modes;
+  }
+
+  // QR1 from the client to a Quick Mode this server started: HASH(2), SA (the chosen transform, the client's SPI), Nr, the IDs. Answered
+  // with QM3, HASH(3); the new SA then carries the echoes, and the one it replaces is deleted.
+  void server_quick_reply(Qm& q, const Bytes& m) {
+    Bytes plain;
+    if (!open(*q.p1, m, &q.iv, &plain)) return;
+    std::vector<std::pair<uint8_t, Bytes>> p;
+    if (!parse_payloads(m[16], plain.data(), plain.size(), &p, true) || p.empty() || p[0].first != 8) return;
+    const size_t end = chain_end(m[16], plain);
+    Bytes h2in;
+    w32(h2in, q.mid);
+    append(h2in, q.ni);
+    append(h2in, Bytes(plain.begin() + 4 + p[0].second.size(), plain.begin() + end));
+    if (p[0].second != prf(q.p1->a, h2in)) return;
+    const Bytes* sa = find(p, 1);
+    const Bytes* nr = find(p, 10);
+    Bytes spi, transform;
+    Attrs attrs;
+    uint8_t id = 0;
+    auto ok = [&](uint8_t transform_id, const Attrs& a) { return transform_id == cfg_.esp_transform && a.get(6) == 256; };
+    if (!sa || !nr || !pick(*sa, ok, &spi, &transform, &attrs, &id) || spi.size() != 4) return;
+    q.client_spi = r32(spi.data());
+    q.nr = *nr;
+    Bytes h3in{0};
+    w32(h3in, q.mid);
+    Chain h;
+    h.add(8, prf(q.p1->a, cat({h3in, q.ni, q.nr})));
+    q.last_in = m;
+    send(seal(*q.p1, 32, q.mid, 8, h.bytes(), &q.iv));
+    const uint32_t old_in = children_.empty() ? 0 : children_.back()->in.spi;
+    install(q);
+    q.done = true;
+    ++server_quick_modes;
+    esp_key_bits = q.key_bits;
+    if (delete_old_child && old_in) {
+      Bytes d{0, 0, 0, 1, 3, 4, 0, 1};
+      w32(d, old_in);
+      send_informational(*q.p1, 12, d);
+      for (size_t k = 0; k < children_.size(); ++k)
+        if (children_[k]->in.spi == old_in) {
+          children_.erase(children_.begin() + k);
+          break;
+        }
+    }
   }
 
   // ---- informational

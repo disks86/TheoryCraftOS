@@ -225,7 +225,7 @@ constexpr NamedGroup kGroups[] = {{"modp1024", DhGroup::Modp1024}, {"modp1536", 
                                   {"ecp384", DhGroup::Ecp384}, {"ecp521", DhGroup::Ecp521}, {"curve25519", DhGroup::Curve25519},
                                   {"x25519", DhGroup::Curve25519}};
 
-bool parse_one(StringView text, ProposalKind kind, Proposal* out, const char** why) {
+bool parse_one(StringView text, ProposalKind kind, bool ikev1, Proposal* out, const char** why) {
   *out = Proposal();
   out->esn_off = false;
   bool esn_given = false;
@@ -258,6 +258,11 @@ bool parse_one(StringView text, ProposalKind kind, Proposal* out, const char** w
       }
     for (const NamedGroup& g : kGroups)
       if (token.equals_ignore_case(g.name)) {
+        // (IKEv2 keeps its Diffie-Hellman values in 256-byte buffers, so MODP-3072 and MODP-4096 are IKEv1's for now.)
+        if (!ikev1 && dh_shared_bytes(g.group) > 256) [[unlikely]] {
+          *why = "MODP-3072 and MODP-4096 are only available for L2TP/IPsec (IKEv1), not for IKEv2";
+          return false;
+        }
         add_unique(out->groups, &out->group_count, g.group);
         known = true;
       }
@@ -315,7 +320,7 @@ bool parse_one(StringView text, ProposalKind kind, Proposal* out, const char** w
 
 }  // namespace
 
-bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why) {
+bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, const char** why, bool ikev1) {
   *out = ProposalList();
   const char* ignored = nullptr;
   if (!why) why = &ignored;
@@ -332,7 +337,7 @@ bool parse_proposals(StringView text, ProposalKind kind, ProposalList* out, cons
       *why = "too many proposals";
       return false;
     }
-    if (!parse_one(piece, kind, &out->items[out->count], why)) [[unlikely]] return false;
+    if (!parse_one(piece, kind, ikev1, &out->items[out->count], why)) [[unlikely]] return false;
     ++out->count;
   }
   if (out->count == 0) [[unlikely]] {
@@ -354,11 +359,11 @@ void default_esp_proposals(ProposalList* out) {
 }
 void default_ikev1_proposals(ProposalList* out) {
   const char* ignored = nullptr;
-  (void)parse_proposals("aes256-aes128-3des-sha256-sha1-modp2048-modp1024", ProposalKind::Ike, out, &ignored);
+  (void)parse_proposals("aes256-aes128-3des-sha256-sha1-modp2048-modp1024", ProposalKind::Ike, out, &ignored, true);
 }
 void default_ikev1_esp_proposals(ProposalList* out) {
   const char* ignored = nullptr;
-  (void)parse_proposals("aes256gcm16-aes128gcm16,aes256-aes128-3des-sha1-sha256", ProposalKind::Esp, out, &ignored);
+  (void)parse_proposals("aes256gcm16-aes128gcm16,aes256-aes128-3des-sha1-sha256", ProposalKind::Esp, out, &ignored, true);
 }
 
 // ---- PRF

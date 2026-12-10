@@ -367,15 +367,37 @@ bool parse_sa(ConstByteView body, bool phase1, SaIn* out) {
   return out->count > 0 && in.at_end();
 }
 
-bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out) {
+bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out, const Transform* chosen,
+                     uint8_t proposal_number) {
   out->clear();
   if (!append32(out, kDoiIpsec) || !append32(out, kSituationIdentityOnly)) [[unlikely]] return false;
   const uint64_t proposal_at = out->size();
-  const uint8_t proposal_head[8] = {kPayloadNone, 0, 0, 0, 1, kProtocolIsakmp, 0, 0};
+  const uint8_t proposal_head[8] = {kPayloadNone, 0, 0, 0, proposal_number, kProtocolIsakmp, 0, 0};
   if (!out->append(ConstByteView(proposal_head))) [[unlikely]] return false;
   uint32_t number = 0;
   int64_t last = -1;
-  for (uint32_t pi = 0; pi < proposals.count; ++pi) {
+  if (chosen) {
+    const Transform& t = *chosen;
+    if ((t.encryption != Encryption::AesCbc && t.encryption != Encryption::TripleDesCbc) || !group_v1(t.group)) [[unlikely]] return false;
+    uint16_t hash = 0;
+    constexpr uint16_t kHashes[] = {kHashSha1, kHashSha256, kHashSha384, kHashSha512};
+    for (const uint16_t h : kHashes)
+      if (prf_from_hash(h) == t.prf) hash = h;
+    if (!hash) [[unlikely]] return false;
+    const uint8_t head[8] = {kPayloadNone, 0, 0, 0, t.number, kTransformKeyIke, 0, 0};
+    bool ok = out->append(ConstByteView(head)) && attribute(out, kAttrEncryption, t.encryption == Encryption::AesCbc ? kEncrAes : kEncr3Des);
+    if (t.encryption == Encryption::AesCbc) ok = ok && attribute(out, kAttrKeyLength, t.key_bits);
+    ok = ok && attribute(out, kAttrHash, hash) && attribute(out, kAttrAuthMethod, t.auth_method) && attribute(out, kAttrGroup, static_cast<uint16_t>(t.group));
+    if (t.life_seconds) ok = ok && attribute(out, kAttrLifeType, kLifeSeconds) && duration(out, kAttrLifeDuration, t.life_seconds);
+    if (t.life_kilobytes) ok = ok && attribute(out, kAttrLifeType, kLifeKilobytes) && duration(out, kAttrLifeDuration, t.life_kilobytes);
+    if (!ok || out->size() - proposal_at > 0xFFFF) [[unlikely]] return false;
+    uint8_t length[2];
+    put16(length, static_cast<uint32_t>(out->size() - proposal_at - 8));
+    (void)out->patch8(proposal_at + 8 + 2, length[0]);
+    (void)out->patch8(proposal_at + 8 + 3, length[1]);
+    number = 1;
+  }
+  for (uint32_t pi = 0; pi < proposals.count && !chosen; ++pi) {
     const Proposal& p = proposals.items[pi];
     for (uint32_t c = 0; c < p.cipher_count; ++c) {
       const Proposal::Cipher& cipher = p.ciphers[c];

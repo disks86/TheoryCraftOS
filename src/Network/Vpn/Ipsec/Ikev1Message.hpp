@@ -145,8 +145,10 @@ struct SaIn {
 bool parse_sa(ConstByteView body, bool phase1, SaIn* out);
 
 // The phase 1 SA payload's body offering every combination of the proposals' ciphers, hashes and groups with `auth_method` and a
-// lifetime of `life_seconds` (0: none stated). False if out of memory or more than 64 transforms.
-[[nodiscard]] bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out);
+// lifetime of `life_seconds` (0: none stated). False if out of memory or more than 64 transforms. With `chosen` only that transform, with
+// its number and lifetimes, in proposal `proposal_number` (a responder's answer; `proposals` and `life_seconds` are then not used).
+[[nodiscard]] bool build_phase1_sa(const ProposalList& proposals, uint16_t auth_method, uint32_t life_seconds, ByteBuffer* out,
+                                   const Transform* chosen = nullptr, uint8_t proposal_number = 1);
 // The phase 2 SA payload's body: one ESP proposal (with `spi`) whose transforms are every cipher / integrity combination, each with
 // `encapsulation`, `group` (PFS; None: no attribute) and `life_seconds`. With `chosen` only that transform (a responder's answer).
 [[nodiscard]] bool build_phase2_sa(const ProposalList& proposals, uint32_t spi, uint16_t encapsulation, DhGroup group, uint32_t life_seconds, ByteBuffer* out,

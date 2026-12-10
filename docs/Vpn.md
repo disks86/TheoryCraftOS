@@ -57,7 +57,12 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   the manager connects again at once. The server's ADDITIONAL addresses are logged but not used: the tunnel stays on the server
   address it was given (or redirected to), the one the manager keeps out of the tunnel. EAP-TLS does not resume TLS sessions; its server certificate is checked
   against the profile's CA (or trusted on first use) for `eap_server_name`, which defaults to the server's name.
-- **L2TP/IPsec:** IKEv1 with Curve25519 or AEAD ciphers is refused (Configuration); a server-started Main Mode is not answered.
+- **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
+  transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
+  offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
+  SA. A RESPONDER-LIFETIME notify shortens the SA it names. Aggressive Mode, XAUTH and Mode Config are not spoken (L2TP/IPsec servers
+  use Main Mode with PPP authentication). MODP-3072 and MODP-4096 are taken here but not yet for IKEv2. The HMAC-SHA-256 ICV is the
+  RFC 4868 128 bits; the 96-bit truncation of old Linux kernels ("sha2-truncbug") is not offered.
 - **OpenConnect:** single sign-on and HTML sign-in pages fail with Unsupported; no LZS/LZ4 compression.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
