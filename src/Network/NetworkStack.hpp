@@ -118,6 +118,8 @@ class NetworkStack final : public INetworkStack, public IIpLayer, public ILinkLa
   bool wait_for_address(uint32_t timeout_ms) override;
   bool resolve(StringView name, uint32_t timeout_ms, Ipv4Address* address) override;
   IDnsResolver& dns() override { return *resolver_; }
+  // The resolver itself (split-DNS rules: DnsResolver::set_domain_servers()).
+  DnsResolver& dns_resolver() { return *resolver_; }
   bool ping(Ipv4Address address, uint32_t timeout_ms, uint32_t* rtt_ms) override;
   SharedPointer<IUdpSocket> udp_open(uint16_t port) override { return udp_open_families(port, IpFamilies::Both); }
   SharedPointer<IUdpSocket> udp_open_families(uint16_t port, IpFamilies families) override;
