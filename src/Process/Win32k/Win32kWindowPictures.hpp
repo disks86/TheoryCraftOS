@@ -33,16 +33,37 @@
 namespace graphics {
 class IRenderer2D;
 }
+namespace dxgk {
+class ExportedAllocation;
+class Kernel;
+}
 
 namespace process::win32k::pictures {
 
-// Draws the picture of top-level window `top` for the desktop: over the window's client area, where the window's surface (surface_w x surface_h pixels) is
-// drawn at (x, y) one pixel to one. The desktop asks twice: before it draws the surface (Pass::Alone: the picture is drawn only if it hides all of the
-// surface, which then need not be drawn - *covers) and, when it did not, after (Pass::Over). True: the window has a picture this renderer takes (drawn, or
-// in Pass::Alone left for the second pass). False: it has none, or the renderer cannot take it - it has then been read into the surface, which the caller
-// draws as ever -, or its first frame has not been drawn yet.
-enum class Pass : uint8_t { Alone, Over };
-bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t surface_w, uint32_t surface_h, Pass pass, bool* covers);
+// The desktop draws a window's picture in three steps, and only the first and the last with the system lock: the drawing waits for the graphics device, which
+// may be busy for a tenth of a second with another program's work, and every wait of every Windows program goes through that lock.
+//
+// What lend_locked hands out: the window's picture (kept alive by the references here, whatever the program does meanwhile) and where it shows - the window's
+// client area, in pixels of the window's surface.
+struct Lent {
+  SharedPointer<dxgk::ExportedAllocation> image;      // a Direct3D program's picture, with `kernel`
+  SharedPointer<graphics::ShownPicture> shown;        // an OpenGL program's
+  dxgk::Kernel* kernel = nullptr;                     // (the system's: it lives as long as the system)
+  int32_t left = 0, top = 0;
+  uint32_t width = 0, height = 0;
+  bool covers = false;      // it hides all of the surface, which then need not be drawn
+  bool valid() const { return image || shown; }
+};
+// The picture of top-level window `top`, whose surface is surface_w x surface_h pixels. False: it has none (the surface is all there is to draw).
+bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out);
+// Draws a lent picture over the client area, where the window's surface is drawn at (x, y) one pixel to one. Called WITHOUT the system lock.
+// Yes: drawn. NotYet: its first frame has not been drawn yet (the surface as it is, meanwhile). Refused: this renderer cannot take it where it is (it draws
+// with the CPU, or on another device); the caller then says so with refused_locked.
+enum class Drawn : uint8_t { Yes, NotYet, Refused };
+Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, int32_t y);
+// The renderer did not take the picture lent for `top`: it is read into the surface, and the window has none until its next present. Nothing happens when
+// the window has another picture by now.
+void refused_locked(uint32_t top, const Lent& lent);
 // The window's picture, if it has one, goes into its surface, and the window has none from now on (GDI is about to draw on the surface or read it; the
 // desktop has to resample it).
 void materialize_locked(uint32_t top);

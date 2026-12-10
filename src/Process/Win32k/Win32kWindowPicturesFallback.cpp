@@ -29,11 +29,15 @@ TCOS_WEAK bool present_shown_locked(uint64_t pid, uint32_t window, const SharedP
   return false;
 }
 
-TCOS_WEAK bool draw_locked(uint32_t top, graphics::IRenderer2D& renderer, int32_t x, int32_t y, uint32_t surface_w, uint32_t surface_h, Pass pass, bool* covers) {
-  (void)top, (void)renderer, (void)x, (void)y, (void)surface_w, (void)surface_h, (void)pass;
-  *covers = false;
+TCOS_WEAK bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out) {
+  (void)top, (void)surface_w, (void)surface_h, (void)out;
   return false;
 }
+TCOS_WEAK Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, int32_t y) {
+  (void)lent, (void)renderer, (void)x, (void)y;
+  return Drawn::Refused;
+}
+TCOS_WEAK void refused_locked(uint32_t top, const Lent& lent) { (void)top, (void)lent; }
 TCOS_WEAK void materialize_locked(uint32_t top) { (void)top; }
 TCOS_WEAK uint32_t take_changed_locked(ArrayView<uint32_t> tops) {
   (void)tops;
