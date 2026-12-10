@@ -46,6 +46,8 @@ constexpr const char* kAutoConnect = "auto_connect";     // "1": connect when th
 constexpr const char* kMtu = "mtu";                      // the largest inner packet (0 or absent: the protocol's own default)
 constexpr const char* kIgnoreServerDns = "ignore_server_dns";     // "1": do not use the DNS servers the server gives
 constexpr const char* kIgnoreServerRoutes = "ignore_server_routes";   // "1": do not add the routes the server pushes
+// The configuration file the connection was imported from (its full path): Import Again reads it, and the files it names, once more.
+constexpr const char* kImportedFrom = "imported_from";
 }  // namespace keys
 
 // The secrets a profile may have in the vault. A protocol asks for them by these names.

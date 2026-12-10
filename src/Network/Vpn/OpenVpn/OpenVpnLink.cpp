@@ -336,9 +336,9 @@ void Link::advance(uint64_t now_ms) {
     if (proxy_.kind == ProxyKind::Http) {
       if (!send_http_connect()) [[unlikely]] return fail("out of memory", TunnelError::Internal);
     } else {
-      // methods: no authentication, and user name / password when there is one
+      // methods: no authentication, and user name / password unless the sign-in is none (OpenVPN: socks-proxy with an auth file)
       const uint8_t with[4] = {5, 2, 0, 2}, without[3] = {5, 1, 0};
-      const ConstByteView greeting = proxy_.user.empty() ? ConstByteView(without) : ConstByteView(with);
+      const ConstByteView greeting = proxy_.user.empty() && proxy_.http_auth == HttpProxyAuth::None ? ConstByteView(without) : ConstByteView(with);
       if (tcp_socket_->send(greeting) != greeting.size()) [[unlikely]] return fail("the proxy connection has no room", TunnelError::Internal);
       phase_ = Phase::SocksGreeting;
     }
@@ -385,7 +385,7 @@ void Link::advance(uint64_t now_ms) {
         phase_ = Phase::SocksAuth;
         return;
       }
-      if (method == 2) {
+      if (method == 2 && proxy_.http_auth != HttpProxyAuth::None) {
         wants_credentials_ = true;
         return fail("the SOCKS proxy wants a user name and password", TunnelError::Authentication);
       }
@@ -530,7 +530,9 @@ bool Link::handle_http_reply() {
   }
   if (code == 407) {
     if (proxy_.http_auth == HttpProxyAuth::None) {
-      fail("the HTTP proxy wants a sign-in, and the configuration's http-proxy says none", TunnelError::Authentication);
+      // (OpenVPN 2.6: "HTTP proxy returned bad status" / "no support for proxy authentication method", then SIGUSR1: this attempt ends,
+      // and the next server is tried, as after any connection failure)
+      fail("the HTTP proxy wants a sign-in, and the configuration gives it none (http-proxy with no auth file): trying the next server", TunnelError::Unreachable);
       return false;
     }
     if (http_sent_credentials_) {

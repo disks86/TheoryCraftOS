@@ -100,6 +100,15 @@ class IVpnImportFiles {
   static constexpr uint64_t kMaxFileBytes = 1 << 20;
   // The whole file at the absolute `path` into *out (replacing what it held). TooLarge above kMaxFileBytes.
   [[nodiscard]] virtual Status read(StringView path, ByteBuffer* out) const = 0;
+  // The names of what the folder at the absolute `path` holds (files and folders, without "." and "..") into *out (replacing what it
+  // held), for OpenVPN's crl-verify dir. NotFound if there is no such folder, TooLarge above kMaxFolderEntries. A reader with no
+  // folders (the default) answers Unreadable.
+  static constexpr uint32_t kMaxFolderEntries = 1 << 16;
+  [[nodiscard]] virtual Status list(StringView path, List<String>* out) const {
+    (void)path;
+    out->clear();
+    return Status::Unreadable;
+  }
 
  protected:
   IVpnImportFiles() = default;

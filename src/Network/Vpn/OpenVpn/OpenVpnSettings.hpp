@@ -35,8 +35,14 @@ constexpr const char* kProto = "openvpn_proto";
 // Further servers to try, in order, after the profile's server (and after a server's RESTART with [N]): one per line,
 // "host [port [udp|tcp]] [options]" (the profile's port and proto when left out). The options are what an OpenVPN <connection> block can
 // give a server of its own; left out, the profile's own setting applies:
-//   http-proxy HOST PORT | socks-proxy HOST PORT | direct     the proxy (or none) for this server (its credentials are the profile's)
+//   http-proxy HOST PORT | socks-proxy HOST PORT | direct     the proxy (or none) for this server
+//   proxy-auth METHOD    proxy-user USER    proxy-password SECRET
+//                            the sign-in of this server's proxy, its own when any of these is given (else the profile's): the method
+//                            (openvpn_http_proxy_auth's values, "auto" for ""), the user name (quoted when it has spaces or '\'), and
+//                            the secret with its password (default "proxy_password_<n>", n the server's place: 2 for the first line);
+//                            what is missing is asked for when the proxy wants it
 //   server-poll-timeout N    explicit-exit-notify N    tun-mtu N    connect-retry N MAX
+//   link-mtu N (0: none: tun-mtu applies)    tun-mtu-extra N|- (-: the default)
 //   fragment MAX [mtu] | fragment 0 (off)    mssfix MAX [mtu|fixed] | mssfix - (OpenVPN's default)
 //   tls-wrap none|tls-auth|tls-crypt|tls-crypt-v2 0|1|- SECRET   the control channel's protection, the tls-auth key-direction ("-":
 //                            bidirectional) and the secret that holds its key
@@ -83,11 +89,25 @@ constexpr const char* kVerifyHash = "openvpn_verify_hash";
 constexpr const char* kVerifyHashAlgorithm = "openvpn_verify_hash_algorithm";
 // crl-verify: the CRLs (PEM "X509 CRL" blocks) the server's certificate is checked against; its issuer's CRL must be there and current.
 constexpr const char* kCrl = "openvpn_crl";
-// tls-cipher / tls-ciphersuites: the TLS 1.2 and TLS 1.3 cipher suites to offer, colon-separated, in OpenSSL's or IANA's spelling (with
-// dashes or underscores). Names this TLS does not have are left out; a list with OpenSSL's keywords ("DEFAULT", "HIGH", "!aNULL", ...)
-// restricts nothing. "" (default): all of them.
+// crl-verify DIR dir: "1", and the names of the files the folder held when it was imported, the serial numbers in decimal, a line each.
+// A certificate of the server's chain (its own, those above it, the CA) whose serial number (decimal, "-" before a negative one, as
+// OpenSSL's BN_bn2dec writes it) is listed is refused, as OpenVPN's verify_check_crl_dir refuses one whose file it can open.
+constexpr const char* kCrlDir = "openvpn_crl_dir";
+constexpr const char* kCrlRevoked = "openvpn_crl_revoked";
+// tls-cipher: the TLS 1.2 cipher suites, as an OpenSSL cipher string read as OpenVPN with OpenSSL 3 reads it (OpenVpnTlsOptions.hpp):
+// names (OpenSSL's, IANA's), keywords (HIGH, ECDHE, AESGCM, CHACHA20, aRSA, SHA1, ...), '!', '-' and '+' rules, @STRENGTH and @SECLEVEL=n
+// (which also sets the smallest RSA key: 0 any, 1 1024 bits, 2 2048, 3 3072, 4 7680, 5 15360, and allows SHA-1 signatures at 0). ""
+// (default): OpenVPN's own "DEFAULT:!EXP:!LOW:!MEDIUM:!kDH:!kECDH:!DSS:!PSK:!SRP:!kRSA". When nothing this TLS has is left, TLS 1.2 is not
+// offered.
+// tls-ciphersuites: the TLS 1.3 suites, colon-separated (dashes taken as underscores; unknown names left out). "" (default): OpenSSL's
+// TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256. When none is left, TLS 1.3 is not offered.
 constexpr const char* kTlsCipher = "openvpn_tls_cipher";
 constexpr const char* kTlsCiphersuites = "openvpn_tls_ciphersuites";
+// tls-groups: the key exchange groups offered, colon-separated, best first, in OpenSSL's names (any case): X25519, P-256 / prime256v1 /
+// secp256r1, P-384 / secp384r1, P-521 / secp521r1; groups OpenSSL has and this TLS does not (X448, ffdhe2048, brainpoolP256r1, ...) are
+// left out; an unknown name (unless it starts with '?') or one named twice is refused, as OpenSSL refuses it. TLS 1.3 sends its key share
+// for the first. "" (default): OpenSSL 3's list, X25519, P-256, P-521, P-384.
+constexpr const char* kTlsGroups = "openvpn_tls_groups";
 // tls-version-min / tls-version-max: "1.2" or "1.3" ("" : 1.2 to 1.3; 1.0 and 1.1 are not spoken).
 constexpr const char* kTlsVersionMin = "openvpn_tls_version_min";
 constexpr const char* kTlsVersionMax = "openvpn_tls_version_max";
@@ -126,8 +146,11 @@ constexpr const char* kPullFilter = "openvpn_pull_filter";
 // proxy_password secret; asked for when the proxy wants one).
 constexpr const char* kHttpProxy = "openvpn_http_proxy";
 constexpr const char* kHttpProxyUser = "openvpn_http_proxy_user";
-// How to sign in to the HTTP proxy: "" (default: what the proxy asks for: Digest, NTLMv2 or Basic), "auto-nct" (the same, but never
-// Basic), "none", "basic", "ntlm" (NTLMv1) or "ntlm2" (NTLMv2). A user name "DOMAIN\\user" names the NTLM domain.
+// How to sign in to the proxy: "" or "auto" (default: nothing until the proxy asks, then what it asks for: Digest, NTLM or Basic: OpenVPN's
+// "auto"), "auto-nct" (the same, but never Basic), "none" (never: a proxy that asks for a sign-in fails the attempt, which goes on to the
+// next server, as OpenVPN 2.6's http-proxy with no auth file does), "basic", "ntlm" (NTLMv1) or "ntlm2" (NTLMv2). A user name
+// "DOMAIN\\user" names the NTLM domain. For a SOCKS proxy, "none" offers only no authentication (socks-proxy with no auth file), anything
+// else the user name and password method too.
 constexpr const char* kHttpProxyAuth = "openvpn_http_proxy_auth";
 // socks-proxy: "host port" (SOCKS 5: CONNECT for TCP, UDP ASSOCIATE for UDP; no authentication, or the http_proxy_user / proxy_password
 // pair when set, RFC 1929).
@@ -139,8 +162,9 @@ constexpr const char* kRemoteRandomHostname = "openvpn_remote_random_hostname";
 // connect-retry: "n [max]": seconds to wait before trying a server again after a failure (default 1), doubling after five rounds through
 // the servers, up to max (default 300).
 constexpr const char* kConnectRetry = "openvpn_connect_retry";
-// connect-retry-max: how many times each server is tried before the tunnel fails (default: 1, after which the VPN manager's own reconnect
-// policy takes over; OpenVPN's default is to go on for ever).
+// connect-retry-max: how many rounds through the servers are tried before the tunnel fails ("" or 0, the default: for ever, as OpenVPN
+// does). The tunnel does its own retrying (IVpnTunnel::retries_by_itself): before it was first up, its report that no server could be
+// reached is final for the VPN manager, which adds no tries of its own.
 constexpr const char* kConnectRetryMax = "openvpn_connect_retry_max";
 // server-poll-timeout (connect-timeout): seconds to wait for a server (and for its TCP connection or proxy) before the next is tried
 // (default 120; hand-window ends the wait first when shorter).
@@ -177,6 +201,13 @@ constexpr const char* kRouteGateway = "openvpn_route_gateway";
 // fragment "max [mtu]": OpenVPN's own fragmentation of data packets so that no UDP datagram is larger than max bytes ("mtu": counting the
 // outer IP and UDP headers too); 68 at least; UDP only. "" (default): off.
 constexpr const char* kFragment = "openvpn_fragment";
+// link-mtu: the size of the packets on the link; the tunnel's MTU is it less OpenVPN's protocol header for the profile's cipher (2.6's
+// get_frame_mtu: the opcode, the packet id and the cipher's OCC overhead, the TCP length, SOCKS's UDP header). Cannot go with mtu. ""
+// (default): none.
+constexpr const char* kLinkMtu = "openvpn_link_mtu";
+// tun-mtu-extra: bytes the tunnel may carry beyond tun-mtu (default 32 for dev tap, 0 otherwise; only with tun-mtu, not link-mtu): a packet
+// from the server larger than max(tun-mtu, 1600) and this is dropped, as OpenVPN's buffers would not take it.
+constexpr const char* kTunMtuExtra = "openvpn_tun_mtu_extra";
 // mssfix "[max] [mtu|fixed]": TCP segments inside the tunnel are kept small enough that their packets fit max bytes once sealed (OpenVPN
 // 2.6's rules: "" is the default, 1492 with "mtu", or the fragment size when fragment is on, or tun-mtu when that is not 1500), "0" off.
 constexpr const char* kMssfix = "openvpn_mssfix";

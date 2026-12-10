@@ -40,7 +40,7 @@ enum class ProxyKind : uint8_t { None, Http, Socks5 };
 enum class HttpProxyAuth : uint8_t {
   Auto,              // nothing until the proxy asks (407), then what it asks for: Digest, NTLM (v2) or Basic, in that order of preference
   AutoNoCleartext,   // the same, except that Basic is refused (auto-nct)
-  None,              // never: a proxy that wants a sign-in fails the connection
+  None,              // never: a proxy that wants a sign-in ends this attempt (Unreachable: the next server is tried, as OpenVPN does)
   Basic,             // Basic in the first request
   Ntlm,              // NTLMv1 in the first request (OpenVPN's "ntlm")
   Ntlm2,             // NTLMv2 in the first request (OpenVPN's "ntlm2")

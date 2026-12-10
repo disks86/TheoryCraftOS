@@ -328,9 +328,12 @@ void VpnManager::step() {
   String text(allocator_);
   if (!text.assign(state == TunnelState::Failed ? tunnel_->error_text() : StringView("The server ended the connection."))) [[unlikely]] text.clear();
   const bool up_before = tunnel_up_;
+  // (a tunnel that retries by itself has already gone through its servers as its settings say: before it was up, a server it could not
+  // reach is final; other failures are tried again as for any tunnel)
+  const bool retried = !up_before && tunnel_->retries_by_itself() && (error == TunnelError::Unreachable || error == TunnelError::Timeout);
   end_tunnel(false);
   const bool kill_switch = profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
-  const bool reconnect = profile_ && profile_->settings.get_bool(keys::kReconnect, true) && !cancelled_ && !permanent(error);
+  const bool reconnect = profile_ && profile_->settings.get_bool(keys::kReconnect, true) && !cancelled_ && !permanent(error) && !retried;
   uint32_t attempts = 0;
   {
     kernel::ScopedMutex lock(status_lock_);

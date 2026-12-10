@@ -84,6 +84,10 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   bool import_connection();
   // Reads the file at `path` into a new connection and opens its properties (Import... does this with the file chosen).
   bool import_file(StringView path);
+  // Import Again: reads the selected connection's configuration file (imported_from) once more, and the files it names, and opens the
+  // connection's properties with what it holds now; OK replaces the connection's settings (its name and the user's own choices stay).
+  bool import_selected_again();
+  bool can_import_again(uint32_t id) const;
   bool edit_selected();
   bool delete_selected();
   bool change_master_password();
@@ -100,6 +104,7 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   gui::Button& disconnect_button() { return disconnect_; }
   gui::Button& new_button() { return new_; }
   gui::Button& import_button() { return import_; }
+  gui::Button& import_again_button() { return import_again_; }
   gui::Button& edit_button() { return edit_; }
   gui::Button& delete_button() { return delete_; }
   gui::Button& master_button() { return master_; }
@@ -169,6 +174,8 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   void disconnect_now() { static_cast<void>(disconnect()); }
   void new_now() { static_cast<void>(new_connection()); }
   void import_now() { static_cast<void>(import_connection()); }
+  void import_again_now() { static_cast<void>(import_selected_again()); }
+  bool import_path(StringView path, uint32_t again_id);
   void edit_now() { static_cast<void>(edit_selected()); }
   void delete_now() { static_cast<void>(delete_selected()); }
   void master_button_now() { static_cast<void>(change_master_password()); }
@@ -186,8 +193,10 @@ class VpnConnections : public gui::Frame, public network::vpn::IVpnPrompter {
   gui::ListView list_;
   gui::TextEditor log_;
   gui::Button new_, import_, edit_, delete_, connect_, disconnect_, master_, close_;
+  gui::Button import_again_;   // (also in the list's menu: a route that needs no secondary click)
   gui::ContextMenu list_menu_;
   gui::MenuItem *list_connect_ = nullptr, *list_disconnect_ = nullptr, *list_delete_ = nullptr, *list_properties_ = nullptr;
+  gui::MenuItem* list_import_again_ = nullptr;
   // The padlock and its menu
   VpnTrayIcon icon_;
   gui::ContextMenu tray_menu_;

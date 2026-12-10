@@ -119,7 +119,7 @@ filesystem::Status read_whole_file(filesystem::IFileSystem& fs, StringView path,
 // The files an imported configuration names (OpenVPN's ca, key, pkcs12, ...), read for the importer from the same file system.
 class ImportFiles final : public vpn::IVpnImportFiles {
  public:
-  explicit ImportFiles(filesystem::IFileSystem& fs) : fs_(fs) {}
+  ImportFiles(filesystem::IFileSystem& fs, allocators::IAllocator& allocator) : fs_(fs), allocator_(allocator) {}
   Status read(StringView path, ByteBuffer* out) const override {
     out->clear();
     UniquePointer<filesystem::IFile> file;
@@ -132,9 +132,28 @@ class ImportFiles final : public vpn::IVpnImportFiles {
     if (file->read(0, out->writable_view(), &got) != filesystem::Status::Ok || got != out->size()) return Status::Unreadable;
     return Status::Ok;
   }
+  Status list(StringView path, List<String>* out) const override {
+    out->clear();
+    UniquePointer<filesystem::IDirectory> folder;
+    const filesystem::Status opened = fs_.open_directory(path, &folder);
+    if (opened == filesystem::Status::NotFound || opened == filesystem::Status::NotADirectory) return Status::NotFound;
+    if (opened != filesystem::Status::Ok) return Status::Unreadable;
+    filesystem::DirectoryEntry entry;
+    for (;;) {
+      const filesystem::Status next = folder->next(&entry);
+      if (next == filesystem::Status::EndOfDirectory) return Status::Ok;
+      if (next != filesystem::Status::Ok) [[unlikely]] return Status::Unreadable;
+      const StringView name = entry.name.view();
+      if (name.empty() || name == "." || name == "..") continue;
+      if (out->count() >= kMaxFolderEntries) [[unlikely]] return Status::TooLarge;
+      String copy(allocator_);
+      if (!copy.assign(name) || !out->push_back(util::move(copy))) [[unlikely]] return Status::Unreadable;
+    }
+  }
 
  private:
   filesystem::IFileSystem& fs_;
+  allocators::IAllocator& allocator_;
 };
 
 }  // namespace
@@ -143,7 +162,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
     : Frame(allocator), list_label_(allocator), status_label_(allocator), status_value_(allocator), connection_label_(allocator), connection_value_(allocator),
       server_label_(allocator), server_value_(allocator), address_label_(allocator), address_value_(allocator), dns_label_(allocator), dns_value_(allocator),
       traffic_label_(allocator), traffic_value_(allocator), time_label_(allocator), time_value_(allocator), log_label_(allocator), list_(allocator), log_(allocator),
-      new_(allocator), import_(allocator), edit_(allocator), delete_(allocator), connect_(allocator), disconnect_(allocator), master_(allocator), close_(allocator),
+      new_(allocator), import_(allocator), edit_(allocator), delete_(allocator), connect_(allocator), disconnect_(allocator), master_(allocator), close_(allocator), import_again_(allocator),
       list_menu_(allocator), icon_(allocator), tray_menu_(allocator), profile_dialog_(allocator), form_(allocator), identity_(allocator), ask_(allocator),
       file_dialog_(allocator), ids_(allocator), q_connection_(allocator), q_name_(allocator), q_title_(allocator), q_prompt_(allocator), q_key_(allocator),
       q_description_(allocator), answer_(allocator), q_login_(allocator), q_final_(allocator), q_token_cookie_(allocator), q_error_cookie_(allocator),
@@ -170,6 +189,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
   log_.set_read_only(true);
   new_.set_text("New...");
   import_.set_text("Import...");
+  import_again_.set_text("Import Again...");
   edit_.set_text("Properties");
   delete_.set_text("Delete");
   connect_.set_text("Connect");
@@ -179,6 +199,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
   close_.set_default(true);
   new_.on_click(Handler::immediate(&call<&VpnConnections::new_now>, this));
   import_.on_click(Handler::immediate(&call<&VpnConnections::import_now>, this));
+  import_again_.on_click(Handler::immediate(&call<&VpnConnections::import_again_now>, this));
   edit_.on_click(Handler::immediate(&call<&VpnConnections::edit_now>, this));
   delete_.on_click(Handler::immediate(&call<&VpnConnections::delete_now>, this));
   connect_.on_click(Handler::immediate(&call<&VpnConnections::connect_now>, this));
@@ -191,6 +212,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
   list_menu_.add_separator();
   list_menu_.add_item("New Connection...", Handler::immediate(&call<&VpnConnections::new_now>, this));
   list_menu_.add_item("Import...", Handler::immediate(&call<&VpnConnections::import_now>, this));
+  list_import_again_ = list_menu_.add_item("Import Again...", Handler::immediate(&call<&VpnConnections::import_again_now>, this));
   list_menu_.add_separator();
   list_delete_ = list_menu_.add_item("Delete", Handler::immediate(&call<&VpnConnections::delete_now>, this));
   list_menu_.add_separator();
@@ -207,7 +229,7 @@ VpnConnections::VpnConnections(allocators::IAllocator& allocator)
   // (in the order Tab visits them)
   Control* const parts[] = {&list_label_, &list_, &new_, &import_, &edit_, &delete_, &status_label_, &status_value_, &connection_label_, &connection_value_,
                             &server_label_, &server_value_, &address_label_, &address_value_, &dns_label_, &dns_value_, &traffic_label_, &traffic_value_,
-                            &time_label_, &time_value_, &connect_, &disconnect_, &log_label_, &log_, &master_, &close_};
+                            &time_label_, &time_value_, &connect_, &disconnect_, &log_label_, &log_, &master_, &import_again_, &close_};
   for (Control* part : parts) static_cast<void>(add(part));
   update_controls();
   refresh_status(vpn::VpnStatus());
@@ -467,6 +489,7 @@ void VpnConnections::update_controls() {
   const bool this_one = chosen && active && status.profile_id == id;
   new_.set_enabled(vpn_ != nullptr);
   import_.set_enabled(vpn_ != nullptr && fs_ != nullptr);
+  import_again_.set_enabled(can_import_again(id));
   edit_.set_enabled(chosen);
   delete_.set_enabled(chosen);
   connect_.set_enabled(chosen && !this_one);
@@ -501,6 +524,14 @@ void VpnConnections::list_opening() {
   list_disconnect_->set_enabled(active);
   list_delete_->set_enabled(id != 0);
   list_properties_->set_enabled(id != 0);
+  list_import_again_->set_enabled(can_import_again(id));
+}
+
+// Import Again: for a connection that came from a file, which is read again.
+bool VpnConnections::can_import_again(uint32_t id) const {
+  if (!id || !vpn_ || !fs_ || profile_dialog_.showing()) return false;
+  vpn::VpnProfile profile(allocator());
+  return vpn_->get_profile(id, &profile) && profile.settings.has(vpn::keys::kImportedFrom);
 }
 
 // The padlock's menu: every connection (the one in use checked), Disconnect, a new connection, and this window last.
@@ -624,10 +655,26 @@ void VpnConnections::import_picked() {
   if (file_dialog_.accepted()) static_cast<void>(import_file(file_dialog_.selected_path()));
 }
 
-bool VpnConnections::import_file(StringView path) {
+bool VpnConnections::import_file(StringView path) { return import_path(path, 0); }
+
+bool VpnConnections::import_selected_again() {
+  UiGuard lock(this);
+  const uint32_t id = selected_id();
+  if (!vpn_ || !fs_ || !id) return false;
+  vpn::VpnProfile profile(allocator());
+  if (!vpn_->get_profile(id, &profile) || !profile.settings.has(vpn::keys::kImportedFrom)) return false;
+  String path(allocator());
+  if (!path.assign(profile.settings.get(vpn::keys::kImportedFrom))) [[unlikely]] return false;
+  return import_path(path.view(), id);
+}
+
+// Imports the file at `path`: into a new connection, or (again_id) once more into that one.
+bool VpnConnections::import_path(StringView path, uint32_t again_id) {
   UiGuard lock(this);
   WindowManager* wm = dialogs();
   if (!vpn_ || !wm || !fs_ || profile_dialog_.showing()) return false;
+  vpn::VpnProfile before(allocator());
+  if (again_id && !vpn_->get_profile(again_id, &before)) return false;
   ByteBuffer bytes(allocator());
   const filesystem::Status status = read_whole_file(*fs_, path, kMaxImportBytes, &bytes);
   String line(allocator());
@@ -644,7 +691,7 @@ bool VpnConnections::import_file(StringView path) {
   List<vpn::VpnImportedSecret> secrets(allocator());
   String why(allocator()), notes(allocator());
   // (the full path: the files the configuration names are found next to it)
-  const ImportFiles files(*fs_);
+  const ImportFiles files(*fs_, allocator());
   const bool good = vpn_->import_profile(path, bytes_as_text(bytes.view()), &files, &profile, &secrets, &why, &notes);
   bytes.writable_view().fill(0);   // (it held keys)
   if (!good) {
@@ -652,13 +699,34 @@ bool VpnConnections::import_file(StringView path) {
     say(NoticeKind::Error, line.view());
     return false;
   }
-  if (profile.name.empty()) {
-    const uint64_t dot = stem.rfind('.');
-    static_cast<void>(profile.name.assign(dot == StringView::npos || dot == 0 ? stem : stem.substr(0, dot)));
+  if (again_id) {
+    // the same connection: its name, and the choices that are the user's rather than the file's, when the file does not give them
+    static constexpr const char* kUserChoices[] = {vpn::keys::kFullTunnel, vpn::keys::kAllowLan, vpn::keys::kKillSwitch, vpn::keys::kReconnect,
+                                                   vpn::keys::kAutoConnect, vpn::keys::kIgnoreServerDns, vpn::keys::kIgnoreServerRoutes,
+                                                   vpn::keys::kExcludedRoutes, vpn::keys::kDns, vpn::keys::kDnsDomains, vpn::keys::kRoutes};
+    bool kept = profile.name.assign(before.name.view());
+    for (const char* key : kUserChoices)
+      if (kept && !profile.settings.has(key) && before.settings.has(key)) kept = profile.settings.set(key, before.settings.get(key));
+    if (!kept) [[unlikely]] {
+      say(NoticeKind::Error, "The connection could not be imported again because the computer is out of memory.");
+      for (vpn::VpnImportedSecret& secret : secrets.view()) secret.value.wipe();
+      return false;
+    }
+    profile.id = again_id;
+  } else {
+    if (profile.name.empty()) {
+      const uint64_t dot = stem.rfind('.');
+      static_cast<void>(profile.name.assign(dot == StringView::npos || dot == 0 ? stem : stem.substr(0, dot)));
+    }
+    String unique(allocator());
+    if (vpn_->unique_profile_name(profile.name.view(), &unique)) static_cast<void>(profile.name.assign(unique.view()));
+    profile.id = 0;
   }
-  String unique(allocator());
-  if (vpn_->unique_profile_name(profile.name.view(), &unique)) static_cast<void>(profile.name.assign(unique.view()));
-  profile.id = 0;
+  // (where it came from: Import Again reads it once more)
+  if (!profile.settings.set(vpn::keys::kImportedFrom, path)) {
+    if (!notes.empty() && !notes.push_back('\n')) [[unlikely]] notes.clear();
+    static_cast<void>(notes.append("The file's path is too long to keep: Import Again will not be offered."));
+  }
   // (the notes are lines; the dialog's message line shows the first, which says how many were left out when there are several)
   StringView note = notes.view();
   const uint64_t newline = note.find('\n');
@@ -1047,7 +1115,8 @@ void VpnConnections::show_question() {
       break;
     }
     case Question::Secret: {
-      const StringView title = vpn_secret_title(q_name_.view());
+      String title_text(allocator());
+      const StringView title = vpn_secret_title_text(q_name_.view(), &title_text) ? title_text.view() : vpn_secret_title(q_name_.view());
       static_cast<void>(format_message(&heading, "Connecting to %1", q_connection_.view()));
       static_cast<void>(format_message(&label, "%1:", title));
       static_cast<void>(format_message(&note, "The connection needs its %1, which is not saved.", title));
@@ -1146,7 +1215,7 @@ bool VpnConnections::on_key(const KeyArgs& args) {
   }
   if (args.usage == key::kEnter || args.usage == key::kKeypadEnter) {
     if (log_.focused()) return Frame::on_key(args);
-    Button* const buttons[] = {&new_, &import_, &edit_, &delete_, &connect_, &disconnect_, &master_};
+    Button* const buttons[] = {&new_, &import_, &edit_, &delete_, &connect_, &disconnect_, &master_, &import_again_};
     for (Button* button : buttons)
       if (button->focused()) {
         button->click();
@@ -1187,6 +1256,7 @@ void VpnConnections::layout() {
   log_label_.set_bounds(rect(c.x, list_bottom + kGap, 200, kLine - 4));
   log_.set_bounds(rect(c.x, list_bottom + kGap + kLine, width, bottom - kGap - (list_bottom + kGap + kLine)));
   master_.set_bounds(rect(c.x, bottom, 150, kButtonHeight));
+  import_again_.set_bounds(rect(c.x + 150 + kGap, bottom, 130, kButtonHeight));
   close_.set_bounds(rect(c.x + width - kButtonWidth, bottom, kButtonWidth, kButtonHeight));
   Frame::layout();
 }

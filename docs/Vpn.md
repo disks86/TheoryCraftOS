@@ -15,6 +15,9 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
   doing: its state, server, addresses, DNS servers, traffic, how long it has been up, and its log.
   - **New...**, **Import...** (a WireGuard `.conf` or an OpenVPN `.ovpn` file), **Properties** and **Delete** (it asks first, with Cancel
     the default) for the list; **Connect** and **Disconnect** for the connection. Enter or a double click on a connection connects.
+  - **Import Again...** (a button, and in the list's menu) reads an imported connection's file once more, with the files it names
+    (its path is kept as `imported_from`), and opens its properties with what the file says now; OK replaces the settings, keeping
+    the connection's name and the choices the file does not make (tunnel, kill switch, DNS, start-up), and Cancel leaves it as it was.
   - **Master Password...** sets or changes the password that encrypts saved passwords and keys. "Forgot It..." deletes every saved
     secret so that one can start again.
 - **The properties dialog** has the tabs General (name, type, server, port, connect at start-up, reconnect), Sign In (user, password,
@@ -49,16 +52,27 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 - **OpenVPN:** PKCS #11 and other external keys (`pkcs11-*`, `cryptoapicert`, `management-external-key`) are refused at import, saying
   which. Files a configuration names (`ca`, `cert`, `key`, `pkcs12`, `secret`, `tls-auth`, `tls-crypt`, `auth-user-pass`, `askpass`,
   `crl-verify`, ...) are read at import, relative to the `.ovpn`'s folder, and kept in the profile and the vault; a missing one is an
-  error that names it, and a later change to the file is not seen. `crl-verify ... dir` is refused. `<connection>` blocks may not carry
-  their own proxy sign-in file, and `connect-retry-max` defaults to 1 (each server once per connection attempt; the manager reconnects)
-  instead of OpenVPN's unlimited. In static-key mode the tunnel is up at once, so only `ping-restart` moves it to the next server.
-  `tls-groups` is not used to narrow the key exchange (X25519, P-256 and P-384 are always offered), and `tls-cipher` restricts only the
-  TLS 1.2 suites it names (OpenSSL keywords and `!` exclusions mean no restriction). Scripts (`up`, `down`, ...), `local`/`lport` and
-  unknown options are left out with a note. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1 are not spoken.
+  error that names it. A later change to the files is not seen until **Import Again...**; that includes `crl-verify DIR dir`, whose
+  folder's file names (the revoked serial numbers in decimal, checked against every certificate of the server's chain as OpenVPN's
+  `verify_check_crl_dir` does) are read at import. Each `<connection>` keeps its own proxy sign-in (its auth file, or
+  `http-proxy-user-pass` for every HTTP proxy), saved in the vault per server (`proxy_password_<n>`) and asked for per proxy when
+  missing. `http-proxy` with no auth file is the method `none` as in 2.6: a proxy that asks for a sign-in ends that attempt and the next
+  server is tried; `digest` as a method is refused as 2.6 refuses it. `connect-retry-max` is unlimited by default: the tunnel goes
+  round its servers with OpenVPN's connect-retry back-off until stopped, and the VPN manager adds no tries of its own before the
+  tunnel was first up; `connect-retry-max n` stops after n rounds. `link-mtu` sets the tunnel MTU to it less 2.6's protocol header for
+  the profile's cipher (and cannot go with `tun-mtu`); `tun-mtu-extra` (32 for dev tap) bounds the packets taken from the server.
+  `tls-cipher` is read as OpenSSL 3 reads a cipher string (keywords such as `HIGH`, `ECDHE`, `AESGCM`, `CHACHA20`, `!`/`-`/`+` rules,
+  `@STRENGTH`, `@SECLEVEL=n`, OpenVPN's IANA names), for the suites the TLS has; the security level (1 by default, OpenVPN's legacy
+  profile) also filters TLS 1.3 suites and groups. `tls-groups` narrows and orders the groups offered (X25519, P-256, P-384, P-521,
+  OpenSSL names, `?` for optional ones), with a key share for the first; X448, finite-field and brainpool groups are not in the TLS and
+  are left out with a note. `ecdh-curve` is a server option and is left out. In static-key mode the tunnel is up at once, so only
+  `ping-restart` moves it to the next server. Scripts (`up`, `down`, ...), `local`/`lport` and unknown options are left out with a
+  note. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1 are not spoken.
   What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive) under 2.6's
   `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes compression the
-  profile does not allow is refused); `fragment` with mssfix following it (each `<connection>` may have its own `fragment`, `mssfix`
-  and `tun-mtu`); static-key mode (`secret`, CBC ciphers or `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside
+  profile does not allow is refused); `fragment` with mssfix following it (each `<connection>` may have its own `fragment`, `mssfix`,
+  `tun-mtu`, `link-mtu` and `tun-mtu-extra`); static-key mode (`secret`, CBC ciphers or `none`, packet-id replay protection, OCC); and
+  `dev tap`, which stays inside
   the tunnel: a stable locally administered MAC address, ARP and neighbor discovery, and the address from the push or, for
   `server-bridge`, from DHCP over the tunnel. Bridging the tap to a local network interface is not offered: the stack only sees IP
   packets.

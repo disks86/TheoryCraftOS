@@ -35,14 +35,36 @@ namespace {
 bool put_be16(ByteBuffer& b, uint32_t v) { return b.put8(static_cast<uint8_t>(v >> 8)) && b.put8(static_cast<uint8_t>(v)); }
 }  // namespace
 
+// The largest private scalar and public point of the groups spoken (P-521: 66 bytes, and 1 + 2 * 66).
+constexpr uint32_t kMaxScalar = 66, kMaxPoint = 133;
+
+// A TLS 1.3 key share this end made: its private key and what is sent.
+struct KeyShare {
+  uint16_t group = 0;
+  bool have = false;
+  uint8_t priv[kMaxScalar] = {};
+  uint8_t pub[kMaxPoint] = {};
+  uint32_t pub_length = 0;
+};
+
+// A fresh key share for `group` (one of tlswire::group_known) into *s.
+[[nodiscard]] static bool make_share(IRandom& random, uint16_t group, KeyShare* s) {
+  s->group = group;
+  if (group == kGroupX25519) {
+    s->pub_length = 32;
+    if (!random.fill(ByteView(s->priv, 32))) [[unlikely]] return false;
+    x25519_public_key(s->priv, s->pub);
+  } else {
+    const EcCurve curve = curve_of(group);
+    s->pub_length = ec_point_size(curve);
+    if (s->pub_length > sizeof s->pub || !ec_generate_private(curve, random, s->priv) || !ec_public_key(curve, s->priv, s->pub)) [[unlikely]] return false;
+  }
+  s->have = true;
+  return true;
+}
+
 struct TlsSocket::Handshake {
-  struct Share {
-    uint16_t group = 0;
-    bool have = false;
-    uint8_t priv[48] = {};
-    uint8_t pub[97] = {};
-    uint32_t pub_length = 0;
-  };
+  using Share = KeyShare;
   Handshake(allocators::IAllocator& a) : t256(HashKind::Sha256), t384(HashKind::Sha384), leaf(a) {}
   ~Handshake() {
     // wipe the secrets
@@ -86,11 +108,11 @@ struct TlsSocket::Handshake {
   // TLS 1.3
   uint8_t handshake_secret[48] = {}, master_secret[48] = {}, client_hs_secret[48] = {}, server_hs_secret[48] = {};
   // TLS 1.2
-  uint8_t ske_pub[97] = {};
+  uint8_t ske_pub[kMaxPoint] = {};
   uint32_t ske_pub_length = 0;
   uint16_t ske_group = 0;
   uint16_t ske_scheme = 0;
-  uint8_t ske_params[2 + 1 + 97] = {};
+  uint8_t ske_params[2 + 1 + kMaxPoint] = {};
   uint32_t ske_params_length = 0;
   uint8_t ske_signature[600] = {};
   uint32_t ske_signature_length = 0;
@@ -460,20 +482,14 @@ bool TlsSocket::start_handshake() {
                        (hs_->ticket.certificate_verified || !config_.verify_certificates);
   }
   if (config_.allow_tls12 && config_.sessions && session_key()) hs_->have_session12 = take_session_12();
-  // key shares: X25519 and P-256
+  // key shares: X25519 and P-256 by default, else the first group of TlsConfig::groups (as OpenSSL sends one for the first of its list)
   if (config_.allow_tls13) {
-    Handshake::Share& x = hs_->shares[0];
-    x.group = kGroupX25519;
-    x.pub_length = 32;
-    if (!config_.random->fill(ByteView(x.priv, 32))) { fail(TlsError::Internal, 0); return false; }
-    x25519_public_key(x.priv, x.pub);
-    x.have = true;
-    Handshake::Share& p = hs_->shares[1];
-    p.group = kGroupP256;
-    p.pub_length = 65;
-    if (!ec_generate_private(EcCurve::P256, *config_.random, p.priv) || !ec_public_key(EcCurve::P256, p.priv, p.pub)) { fail(TlsError::Internal, 0); return false; }
-    p.have = true;
-    hs_->share_count = 2;
+    uint16_t groups[4];
+    const uint32_t n = offered_groups(groups);
+    if (n == 0) { fail(TlsError::Internal, 0); return false; }
+    const uint32_t shares = config_.groups.empty() ? 2 : 1;
+    for (uint32_t i = 0; i < shares && i < n; ++i)
+      if (!make_share(*config_.random, groups[i], &hs_->shares[hs_->share_count++])) { fail(TlsError::Internal, 0); return false; }
   }
   state_ = St::ServerHello;
   return build_client_hello(false);
@@ -496,6 +512,13 @@ bool TlsSocket::build_client_hello(bool retry) {
   const auto offer = [&](uint16_t id) {
     if (suite_allowed(id)) w.u16(id);
   };
+  if (config_.suites_in_order && !config_.suites.empty()) {
+    // (the caller's order; only what this TLS has and the versions allow)
+    for (uint16_t id : config_.suites) {
+      const CipherSuite* suite = find_suite(id);
+      if (suite && (suite->tls13 ? config_.allow_tls13 : config_.allow_tls12) && (config_.allow_cbc_suites || !suite->cbc())) w.u16(id);
+    }
+  } else {
   if (config_.allow_tls13) {
     offer(0x1303);
     offer(0x1301);
@@ -519,6 +542,7 @@ bool TlsSocket::build_client_hello(bool retry) {
       offer(0xc00a);
     }
   }
+  }
   w.end16(suites_mark);
   w.u8(1);
   w.u8(0);
@@ -532,12 +556,14 @@ bool TlsSocket::build_client_hello(bool retry) {
     w.u16(n);
     w.bytes(reinterpret_cast<const uint8_t*>(config_.server_name), n);
   }
-  w.u16(kExtGroups);
-  w.u16(8);
-  w.u16(6);
-  w.u16(kGroupX25519);
-  w.u16(kGroupP256);
-  w.u16(kGroupP384);
+  {
+    uint16_t groups[4];
+    const uint32_t n = offered_groups(groups);
+    w.u16(kExtGroups);
+    w.u16(static_cast<uint16_t>(2 + 2 * n));
+    w.u16(static_cast<uint16_t>(2 * n));
+    for (uint32_t i = 0; i < n; ++i) w.u16(groups[i]);
+  }
   if (config_.allow_tls12) {
     w.u16(kExtPointFormats);
     w.u16(2);
@@ -799,7 +825,7 @@ bool TlsSocket::on_server_hello(ConstByteView body, ConstByteView whole) {
     for (uint32_t i = 0; i < hs_->share_count; ++i)
       if (hs_->shares[i].have && hs_->shares[i].group == key_share_group) share = &hs_->shares[i];
     if (!share) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
-    uint8_t shared[48];
+    uint8_t shared[kMaxScalar];
     uint32_t shared_length = 32;
     if (key_share_group == kGroupX25519) {
       if (key_share_data.size() != 32 || !x25519_shared_secret(share->priv, key_share_data.data(), shared)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
@@ -897,7 +923,7 @@ bool TlsSocket::on_server_hello_12_resumption(uint16_t suite_id, bool have_ems, 
 
 bool TlsSocket::on_hello_retry_request(ConstByteView body, ConstByteView whole, uint16_t suite_id, uint16_t group, ConstByteView cookie) {
   (void)body;
-  if (hs_->retried || !group_supported(group)) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
+  if (hs_->retried || !group_offered(group) || hs_->share_count >= sizeof hs_->shares / sizeof hs_->shares[0]) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
   for (uint32_t i = 0; i < hs_->share_count; ++i)
     if (hs_->shares[i].have && hs_->shares[i].group == group) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }   // it would not ask for what we sent
   if (cookie.size() > sizeof hs_->cookie) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
@@ -917,18 +943,7 @@ bool TlsSocket::on_hello_retry_request(ConstByteView body, ConstByteView whole, 
   hs_->cookie_length = static_cast<uint32_t>(cookie.size());
   for (uint32_t i = 0; i < cookie.size(); ++i) hs_->cookie[i] = cookie[i];
   // a share for the group it wants
-  Handshake::Share& s = hs_->shares[hs_->share_count++];
-  s.group = group;
-  if (group == kGroupX25519) {
-    s.pub_length = 32;
-    if (!config_.random->fill(ByteView(s.priv, 32))) { fail(TlsError::Internal, kAlertInternal); return false; }
-    x25519_public_key(s.priv, s.pub);
-  } else {
-    const EcCurve curve = curve_of(group);
-    s.pub_length = ec_point_size(curve);
-    if (!ec_generate_private(curve, *config_.random, s.priv) || !ec_public_key(curve, s.priv, s.pub)) { fail(TlsError::Internal, kAlertInternal); return false; }
-  }
-  s.have = true;
+  if (!make_share(*config_.random, group, &hs_->shares[hs_->share_count++])) { fail(TlsError::Internal, kAlertInternal); return false; }
   tls13_ = true;
   if (!hs_->sent_ccs) {
     const uint8_t ccs = 1;
@@ -1017,6 +1032,30 @@ bool TlsSocket::on_certificate(ConstByteView body, bool tls13) {
     }
   }
   return true;
+}
+
+uint32_t TlsSocket::offered_groups(uint16_t (&out)[4]) const {
+  if (config_.groups.empty()) {
+    out[0] = kGroupX25519;
+    out[1] = kGroupP256;
+    out[2] = kGroupP384;
+    return 3;
+  }
+  uint32_t n = 0;
+  for (uint16_t g : config_.groups) {
+    bool seen = false;
+    for (uint32_t i = 0; i < n; ++i) seen |= out[i] == g;
+    if (group_known(g) && !seen && n < 4) out[n++] = g;
+  }
+  return n;
+}
+
+bool TlsSocket::group_offered(uint16_t group) const {
+  uint16_t groups[4];
+  const uint32_t n = offered_groups(groups);
+  for (uint32_t i = 0; i < n; ++i)
+    if (groups[i] == group) return true;
+  return false;
 }
 
 bool TlsSocket::suite_allowed(uint16_t id) const {
@@ -1127,7 +1166,7 @@ bool TlsSocket::on_server_key_exchange(ConstByteView body) {
   const uint16_t group = r.u16();
   const uint8_t pl = r.u8();
   const ConstByteView pub = r.take(pl);
-  if (!r.ok || curve_type != 3 || !group_supported(group)) { fail(TlsError::Unsupported, kAlertHandshakeFailure); return false; }
+  if (!r.ok || curve_type != 3 || !group_offered(group)) { fail(TlsError::Unsupported, kAlertHandshakeFailure); return false; }
   const uint32_t expected = group == kGroupX25519 ? 32 : ec_point_size(curve_of(group));
   if (pl != expected || pl > sizeof hs_->ske_pub) { fail(TlsError::Protocol, kAlertIllegalParameter); return false; }
   const uint32_t params_length = static_cast<uint32_t>(body.size() - r.n);
@@ -1136,7 +1175,7 @@ bool TlsSocket::on_server_key_exchange(ConstByteView body) {
   const ConstByteView signature = r.take(sl);
   if (!r.done()) { fail(TlsError::Protocol, kAlertDecode); return false; }
   if (!hs_->saw_certificate) { fail(TlsError::Protocol, kAlertUnexpected); return false; }
-  uint8_t content[64 + 4 + 97];
+  uint8_t content[64 + 4 + kMaxPoint];
   uint32_t n = 0;
   for (int i = 0; i < 32; ++i) content[n++] = hs_->client_random[i];
   for (int i = 0; i < 32; ++i) content[n++] = hs_->server_random[i];
@@ -1152,7 +1191,7 @@ bool TlsSocket::on_server_hello_done() {
   const CipherSuite* s = suite_;
   const uint32_t hl = hash_size(s->hash);
   // our ephemeral key and the pre-master secret
-  uint8_t priv[48], pub[97], shared[48];
+  uint8_t priv[kMaxScalar], pub[kMaxPoint], shared[kMaxScalar];
   uint32_t pub_length, shared_length;
   if (hs_->ske_group == kGroupX25519) {
     pub_length = 32;
@@ -1170,7 +1209,7 @@ bool TlsSocket::on_server_hello_done() {
   for (uint8_t& b : priv) b = 0;
   uint16_t client_scheme = 0;
   if (hs_->cert_requested && !send_client_certificate(false, &client_scheme)) return false;
-  uint8_t cke[4 + 1 + 97] = {kHsClientKeyExchange, 0, 0, static_cast<uint8_t>(1 + pub_length), static_cast<uint8_t>(pub_length)};
+  uint8_t cke[4 + 1 + kMaxPoint] = {kHsClientKeyExchange, 0, 0, static_cast<uint8_t>(1 + pub_length), static_cast<uint8_t>(pub_length)};
   for (uint32_t i = 0; i < pub_length; ++i) cke[5 + i] = pub[i];
   if (!send_handshake(cke, 5 + pub_length)) { fail(TlsError::Internal, kAlertInternal); return false; }
   // master secret (the extended one's session hash ends with the ClientKeyExchange: RFC 7627 3)
