@@ -2137,15 +2137,29 @@ find_file(OVMF_VARS NAMES OVMF_VARS.4m.fd OVMF_VARS_4M.fd OVMF_VARS.fd
         /usr/share/ovmf/x64 /usr/share/qemu)
 
 if(QEMU AND OVMF_CODE AND OVMF_VARS)
-  # The host sound backend: PipeWire, else PulseAudio, ALSA or SDL, whichever this QEMU has first (`none` discards the sound).
+  # The host sound backend: PipeWire, else PulseAudio, ALSA or SDL, the first that this QEMU has and that works on this host (`none`
+  # discards the sound). A backend QEMU was built with is not one the host runs: with -audiodev pipewire on a PulseAudio host QEMU ends at
+  # once ("Could not create PipeWire context"). So each candidate is tried: a QEMU with no machine is started with it, stopped (-S), under
+  # timeout(1). One that is still there after two seconds has opened the backend (timeout ends it and says 124); one that could not has
+  # ended with an error by then. (timeout(1) and not execute_process's TIMEOUT, which left the QEMU running.) Without timeout(1) nothing is
+  # tried and the first backend QEMU has is taken.
   # Override with -DQEMU_AUDIO_DRIVER=wav,path=... or any other -audiodev driver.
   if(NOT QEMU_AUDIO_DRIVER)
     execute_process(COMMAND ${QEMU} -audiodev help OUTPUT_VARIABLE QEMU_AUDIO_DRIVERS ERROR_QUIET)
+    find_program(TCOS_TIMEOUT_PROGRAM timeout)
     set(QEMU_AUDIO_DRIVER none)
     foreach(driver pipewire pa alsa sdl)
       if(QEMU_AUDIO_DRIVERS MATCHES "(^|\n)${driver}(\n|$)")
-        set(QEMU_AUDIO_DRIVER ${driver})
-        break()
+        set(_audio_probe 124)
+        if(TCOS_TIMEOUT_PROGRAM)
+          execute_process(COMMAND ${TCOS_TIMEOUT_PROGRAM} -k 2 2 ${QEMU} -machine none -nodefaults -display none -S -audiodev ${driver},id=probe
+            RESULT_VARIABLE _audio_probe OUTPUT_QUIET ERROR_QUIET)
+        endif()
+        if(_audio_probe EQUAL 124)      # (still running when the two seconds were over: the backend opened)
+          set(QEMU_AUDIO_DRIVER ${driver})
+          break()
+        endif()
+        message(STATUS "QEMU audio backend ${driver}: not usable on this host")
       endif()
     endforeach()
     set(QEMU_AUDIO_DRIVER ${QEMU_AUDIO_DRIVER} CACHE STRING "QEMU -audiodev driver for the guest's sound card")
