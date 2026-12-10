@@ -135,7 +135,8 @@ constexpr VpnField kIkev2Fields[] = {
 };
 
 namespace ov = network::vpn::openvpn::keys;
-// (at most VpnFieldPage::kMaxRows: renegotiation, timers, TLS versions, the static challenge and pull filters are under Advanced)
+// (at most VpnFieldPage::kMaxRows: renegotiation, timers, TLS versions, the static challenge, pull filters, allow-compression, static key
+// mode, dev tap, ifconfig, fragment and mssfix are under Advanced)
 constexpr VpnField kOpenVpnFields[] = {
     {ov::kProto, "Transport:", VpnFieldKind::Choice, kOpenVpn, "udp", "udp=UDP|tcp=TCP"},
     {ov::kRemotes, "Other servers (host port protocol):", VpnFieldKind::Lines, kOpenVpn, "", "", 4 * 1024},
@@ -146,7 +147,7 @@ constexpr VpnField kOpenVpnFields[] = {
     {ov::kKeyDirection, "Key direction:", VpnFieldKind::Choice, kOpenVpn, "", "=Both ways|0=0|1=1"},
     {ov::kRemoteCertTls, "Server's certificate:", VpnFieldKind::Choice, kOpenVpn, "", "=Any use|server=Must be issued for a server"},
     {ov::kVerifyX509Name, "Server's certificate name:", VpnFieldKind::Text, kOpenVpn, "", "", 255},
-    {ov::kCompress, "Compression framing:", VpnFieldKind::Choice, kOpenVpn, "", "=None|stub=stub|stub-v2=stub-v2|lz4=LZ4|lz4-v2=LZ4 v2|lzo=LZO|migrate=migrate"},
+    {ov::kCompress, "Compression framing:", VpnFieldKind::Choice, kOpenVpn, "", "=None|stub=stub|stub-v2=stub-v2|lz4=LZ4|lz4-v2=LZ4 v2|lzo=LZO|lzo-adaptive=LZO adaptive (comp-lzo)|lzo-no=LZO framing only (comp-lzo no)|migrate=migrate"},
     {ov::kHttpProxy, "HTTP proxy (host port):", VpnFieldKind::Text, kOpenVpn, "", "", 255},
     {ov::kSocksProxy, "SOCKS proxy (host port):", VpnFieldKind::Text, kOpenVpn, "", "", 255},
     {ov::kHttpProxyUser, "Proxy user name:", VpnFieldKind::Text, kOpenVpn, "", "", 255},

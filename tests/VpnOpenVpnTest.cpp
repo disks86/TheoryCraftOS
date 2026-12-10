@@ -41,8 +41,15 @@
 #include "Crypto/X509.hpp"
 #include "Network/Tls/TlsClientKey.hpp"
 #include "Network/Tls/TlsKeys.hpp"
+#include "Media/Lz4.hpp"
+#include "Media/Lzo.hpp"
+#include "Network/Checksum.hpp"
+#include "Network/Vpn/EthernetAdapter.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnCompression.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnCrypto.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnFragment.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnImport.hpp"
+#include "Network/Vpn/OpenVpn/OpenVpnStaticKey.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnPush.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnSettings.hpp"
@@ -658,7 +665,209 @@ struct ServerOptions {
   uint64_t server_reneg_ms = 0;      // the server starts a renegotiation this long after keys are made
   bool chaos = false;                // every control packet also goes tampered (first) and again (after: a replay)
   bool cc_exit = true;
+  // compression: the server's framing ("", "lzo" for comp-lzo yes, "lzo-no", "lz4", "lz4-v2", "stub", "stub-v2"), pushed as compress /
+  // comp-lzo when push_compress; with server_compresses, what it sends is compressed when that makes it smaller
+  std::string compress;
+  bool push_compress = false, server_compresses = false;
+  uint32_t fragment = 0;             // the fragment layer, with this largest fragment for what the server sends (0: none)
+  // static key mode: the shared key2, the server's key direction, the cipher (none: encrypt false) and the auth digest above
+  bool static_key = false;
+  Bytes static_key2;
+  int server_key_direction = -1;
+  bool static_encrypt = true, static_packet_ids = true;
+  // dev tap: the server bridges the client to a network where 10.99.0.1 / fd99::1 is a host with its own MAC address; with tap_dhcp it
+  // pushes no address (server-bridge) and a DHCP server there gives 10.99.0.50/24
+  bool tap = false, tap_dhcp = false;
 };
+
+// The test server's compression framing (written from OpenVPN's comp-lz4.c / lzo.c, not from the client's code).
+static bool server_unframe(const std::string& mode, Bytes in, Bytes* out, int* compressed) {
+  if (mode.empty()) {
+    *out = in;
+    return true;
+  }
+  ByteBuffer work(g_alloc);
+  if (mode == "lzo" || mode == "lzo-no") {
+    if (in.empty()) return false;
+    if (in[0] == 0xFA) {
+      out->assign(in.begin() + 1, in.end());
+      return true;
+    }
+    if (in[0] != 0x66 || !media::lzo1x_decompress(ConstByteView(in.data() + 1, in.size() - 1), &work, 4096)) return false;
+    ++*compressed;
+    *out = to_bytes(work.view());
+    return true;
+  }
+  if (mode == "lz4" || mode == "stub") {
+    if (in.size() < 2) return false;
+    // the swap: the head byte took the place of the first byte, which went to the end
+    Bytes data{in.back()};
+    data.insert(data.end(), in.begin() + 1, in.end() - 1);
+    if (in[0] == 0xFB) {
+      *out = data;
+      return true;
+    }
+    if (in[0] != 0x69 || !media::lz4_block_decompress(view(data), &work, 4096)) return false;
+    ++*compressed;
+    *out = to_bytes(work.view());
+    return true;
+  }
+  // v2
+  if (in.size() >= 2 && in[0] == 0x50) {
+    if (in[1] == 0) {
+      out->assign(in.begin() + 2, in.end());
+      return true;
+    }
+    if (in[1] != 1 || !media::lz4_block_decompress(ConstByteView(in.data() + 2, in.size() - 2), &work, 4096)) return false;
+    ++*compressed;
+    *out = to_bytes(work.view());
+    return true;
+  }
+  *out = in;
+  return true;
+}
+
+static Bytes server_frame(const std::string& mode, bool compress, const Bytes& in) {
+  if (mode.empty()) return in;
+  ByteBuffer work(g_alloc);
+  if (mode == "lzo" || mode == "lzo-no") {
+    media::Lzo1xCompressor lzo;
+    if (compress && mode == "lzo" && in.size() >= 100 && lzo.compress(view(in), &work) && work.size() < in.size()) {
+      Bytes out{0x66};
+      append(out, work.view());
+      return out;
+    }
+    Bytes out{0xFA};
+    append(out, in);
+    return out;
+  }
+  media::Lz4Compressor lz4;
+  const bool lz4_mode = mode == "lz4" || mode == "lz4-v2";
+  const bool shrank = compress && lz4_mode && in.size() >= 100 && lz4.compress(view(in), &work);
+  if (mode == "lz4" || mode == "stub") {
+    const bool use = shrank && work.size() < in.size();
+    const Bytes data = use ? to_bytes(work.view()) : in;
+    Bytes out{static_cast<uint8_t>(use ? 0x69 : 0xFB)};
+    out.insert(out.end(), data.begin() + 1, data.end());
+    out.push_back(data[0]);
+    return out;
+  }
+  if (shrank && work.size() + 2 < in.size()) {
+    Bytes out{0x50, 1};
+    append(out, work.view());
+    return out;
+  }
+  if (!in.empty() && in[0] == 0x50) {
+    Bytes out{0x50, 0};
+    append(out, in);
+    return out;
+  }
+  return in;
+}
+
+// The test server's static key mode (crypto.c's openvpn_encrypt_v1 / openvpn_decrypt_v1, long-form packet ids).
+struct ServerStatic {
+  ov::Cipher cipher = ov::Cipher::BfCbc;
+  ov::Digest digest = ov::Digest::Sha1;
+  bool encrypt = true, ids = true;
+  crypto::Aes aes_tx, aes_rx;
+  ov::Blowfish bf_tx, bf_rx;
+  Bytes mac_tx, mac_rx;
+  uint32_t send_id = 0, time = 0;
+  std::set<std::pair<uint32_t, uint32_t>> seen;
+  TestRandom random{99};
+
+  void init(const Bytes& key2, int direction, ov::Cipher c, ov::Digest d, bool enc, bool packet_ids, uint32_t now) {
+    cipher = c;
+    digest = d;
+    encrypt = enc;
+    ids = packet_ids;
+    time = now;
+    const uint32_t out_key = direction == 1 ? 1 : 0, in_key = direction == 0 ? 1 : 0;
+    const uint32_t kb = ov::cipher_key_bytes(c);
+    const ConstByteView tx(key2.data() + out_key * 128, kb), rx(key2.data() + in_key * 128, kb);
+    if (c == ov::Cipher::BfCbc) assert(bf_tx.set_key(tx) && bf_rx.set_key(rx));
+    else assert(aes_tx.set_key(tx) && aes_rx.set_key(rx));
+    const uint32_t mac = ov::digest_bytes(d);
+    mac_tx.assign(key2.begin() + out_key * 128 + 64, key2.begin() + out_key * 128 + 64 + mac);
+    mac_rx.assign(key2.begin() + in_key * 128 + 64, key2.begin() + in_key * 128 + 64 + mac);
+  }
+  Bytes seal(const Bytes& payload) {
+    Bytes plain;
+    if (ids) {
+      put32(plain, ++send_id);
+      put32(plain, time);
+    }
+    append(plain, payload);
+    Bytes body;
+    if (encrypt) {
+      const uint32_t block = ov::cipher_block_bytes(cipher);
+      Bytes iv(block);
+      random.fill(ByteView(iv.data(), iv.size()));
+      const uint8_t pad = static_cast<uint8_t>(block - plain.size() % block);
+      plain.insert(plain.end(), pad, pad);
+      if (cipher == ov::Cipher::BfCbc) bf_tx.cbc(iv.data(), ByteView(plain.data(), plain.size()), false);
+      else aes_tx.cbc(iv.data(), ByteView(plain.data(), plain.size()), false);
+      body = iv;
+      append(body, plain);
+    } else {
+      body = plain;
+    }
+    Bytes out;
+    if (digest != ov::Digest::None) out = hmac(ov::digest_hash(digest), view(mac_tx), body);
+    append(out, body);
+    return out;
+  }
+  bool open(const Bytes& packet, Bytes* payload) {
+    const uint32_t mac = ov::digest_bytes(digest);
+    if (packet.size() < mac) return false;
+    const Bytes body(packet.begin() + mac, packet.end());
+    if (mac && hmac(ov::digest_hash(digest), view(mac_rx), body) != Bytes(packet.begin(), packet.begin() + mac)) return false;
+    Bytes plain;
+    if (encrypt) {
+      const uint32_t block = ov::cipher_block_bytes(cipher);
+      if (body.size() < 2 * block || body.size() % block) return false;
+      plain.assign(body.begin() + block, body.end());
+      if (cipher == ov::Cipher::BfCbc) bf_rx.cbc(body.data(), ByteView(plain.data(), plain.size()), true);
+      else aes_rx.cbc(body.data(), ByteView(plain.data(), plain.size()), true);
+      const uint8_t pad = plain.back();
+      if (pad == 0 || pad > block || plain.size() < pad) return false;
+      plain.resize(plain.size() - pad);
+    } else {
+      plain = body;
+    }
+    if (ids) {
+      Reader r(plain);
+      const uint32_t id = r.u32(), t = r.u32();
+      if (!r.ok || id == 0 || !seen.insert({t, id}).second) return false;
+      plain.erase(plain.begin(), plain.begin() + 8);
+    }
+    *payload = plain;
+    return true;
+  }
+};
+
+// IPv4 and UDP for the test server's DHCP answers and ARP / NDP replies.
+static Bytes ipv4_udp(Ipv4Address from, Ipv4Address to, uint16_t sport, uint16_t dport, const Bytes& data) {
+  Bytes p{0x45, 0};
+  put16(p, static_cast<uint32_t>(28 + data.size()));
+  put16(p, 7);
+  put16(p, 0);
+  p.push_back(64);
+  p.push_back(17);
+  put16(p, 0);
+  p.insert(p.end(), from.octets, from.octets + 4);
+  p.insert(p.end(), to.octets, to.octets + 4);
+  const uint16_t sum = checksum_finish(checksum_add(0, ConstByteView(p.data(), 20)));
+  p[10] = static_cast<uint8_t>(sum >> 8);
+  p[11] = static_cast<uint8_t>(sum);
+  put16(p, sport);
+  put16(p, dport);
+  put16(p, static_cast<uint32_t>(8 + data.size()));
+  put16(p, 0);   // (no UDP checksum: allowed over IPv4)
+  append(p, data);
+  return p;
+}
 
 struct OvpnServer {
   VpnBed& bed;
@@ -709,6 +918,18 @@ struct OvpnServer {
   std::vector<std::string> passwords_seen, cr_responses;
   std::vector<Bytes> sent_data;   // data packets as sent (for the replay test)
   std::string last_peer_info;
+  // compression, fragment, static key mode and tap
+  int compressed_in = 0, compressed_out = 0, fragments_in = 0, fragmented_in = 0, fragments_out = 0, occ_requests = 0, arp_requests = 0,
+      arp_replies = 0, neighbor_solicits = 0, dhcp_discovers = 0, dhcp_requests = 0, bad_frames = 0;
+  uint32_t frag_seq = 0;
+  std::map<uint32_t, std::map<uint32_t, Bytes>> frag_parts;   // seq id -> fragment number -> data
+  std::map<uint32_t, uint32_t> frag_last;                     // seq id -> the number of the last fragment
+  ServerStatic stat;
+  static constexpr uint8_t kHostMac[6] = {0x02, 0x00, 0x5E, 0x10, 0x99, 0x01};   // 10.99.0.1 / fd99::1 on the bridged network
+  uint8_t client_mac[6] = {};
+  bool client_mac_known = false;
+  std::vector<Bytes> waiting_ip;   // IPv4 packets for the client until its ARP reply comes
+  std::string static_peer_options;
 
   OvpnServer(VpnBed& b, const ServerOptions& options) : bed(b), o(options) {
     cert_pem = read_file(("tests/data/openvpn/" + o.cert_name + ".pem").c_str());
@@ -728,6 +949,7 @@ struct OvpnServer {
       udp = bed.lan.b.udp_open(o.port);
     }
     proxy_phase = o.proxy == ServerOptions::Proxy::None ? ProxyPhase::Passthrough : ProxyPhase::Request;
+    if (o.static_key) stat.init(o.static_key2, o.server_key_direction, o.cipher, o.auth, o.static_encrypt, o.static_packet_ids, wall());
   }
   uint64_t now() const { return bed.lan.clock.us / 1000; }
   uint32_t wall() const { return static_cast<uint32_t>(fake_wall_clock(&bed.lan.clock)); }
@@ -980,6 +1202,15 @@ struct OvpnServer {
 
   void handle_packet(const Bytes& packet) {
     if (packet.empty()) return;
+    if (o.static_key) {
+      // static key mode: no opcode, no control channel; every packet is data
+      Bytes payload;
+      if (!stat.open(packet, &payload)) {
+        ++dropped_data;
+        return;
+      }
+      return handle_payload(payload);
+    }
     const uint8_t opcode = packet[0] >> 3, key_id = packet[0] & 7;
     if (opcode == 6 || opcode == 9) return handle_data(packet, opcode == 9 ? 4 : 1, key_id);
     Bytes rest;
@@ -1044,44 +1275,265 @@ struct OvpnServer {
       ++dropped_data;
       return;
     }
+    handle_payload(payload);
+  }
+
+  // A decrypted data-channel payload: fragments put together, then the compression framing, then ping, OCC or a packet (a frame in tap).
+  void handle_payload(Bytes payload) {
+    if (o.fragment) {
+      Reader r(payload);
+      const uint32_t h = r.u32();
+      if (!r.ok) {
+        ++dropped_data;
+        return;
+      }
+      payload.erase(payload.begin(), payload.begin() + 4);
+      const uint32_t type = h & 3, seq = h >> 2 & 0xFF, id = h >> 10 & 0x1F;
+      if (type == 0) {
+        if (h != 0) {
+          ++dropped_data;
+          return;
+        }
+      } else if (type == 1 || type == 2) {
+        ++fragments_in;
+        frag_parts[seq][id] = payload;
+        if (type == 2) frag_last[seq] = id;
+        auto last = frag_last.find(seq);
+        if (last == frag_last.end() || frag_parts[seq].size() != last->second + 1) return;
+        payload.clear();
+        for (auto& part : frag_parts[seq]) append(payload, part.second);
+        frag_parts.erase(seq);
+        frag_last.erase(seq);
+        ++fragmented_in;
+      } else {
+        ++dropped_data;
+        return;
+      }
+    }
+    Bytes plain;
     if (o.lzo_framing) {
       if (payload.empty() || payload[0] != 0xFA) {
         ++dropped_data;
         return;
       }
-      payload.erase(payload.begin());
+      plain.assign(payload.begin() + 1, payload.end());
+    } else if (!server_unframe(o.compress, payload, &plain, &compressed_in)) {
+      ++dropped_data;
+      return;
     }
-    if (payload.size() == 16 && std::equal(payload.begin(), payload.end(), ov::kPingMessage)) {
+    if (plain.size() == 16 && std::equal(plain.begin(), plain.end(), ov::kPingMessage)) {
       ++pings;
       return;
     }
-    if (payload.size() > 16 && std::equal(payload.begin(), payload.begin() + 16, ov::kOccMagic)) {
-      if (payload[16] == 6) ++occ_exits;
+    if (plain.size() > 16 && std::equal(plain.begin(), plain.begin() + 16, ov::kOccMagic)) {
+      if (plain[16] == 6) ++occ_exits;
+      if (plain[16] == 0) {
+        // OCC_REQUEST: the reply carries the server's options string
+        ++occ_requests;
+        Bytes reply(ov::kOccMagic, ov::kOccMagic + 16);
+        reply.push_back(1);
+        const std::string options = "V4,dev-type " + std::string(o.tap ? "tap" : "tun") + ",link-mtu 1544,tun-mtu 1500,proto UDPv4,ifconfig 10.99.0.1 10.99.0.2,secret";
+        append(reply, to_bytes(options));
+        reply.push_back(0);
+        send_payload(reply);
+      }
+      if (plain[16] == 1) {
+        auto nul = std::find(plain.begin() + 17, plain.end(), 0);
+        static_peer_options.assign(plain.begin() + 17, nul);
+      }
       return;
     }
     ++data_in;
-    bed.tunnel_b.deliver(view(payload));
+    if (o.tap) return handle_frame(plain);
+    bed.tunnel_b.deliver(view(plain));
   }
 
-  // Sends an inner packet to the client on the newest keys.
-  bool send_inner(ConstByteView inner) {
-    if (primary < 0) return false;
-    Slot* s = slots[primary].get();
-    Bytes header;
-    if (o.peer_id >= 0) {
-      header.push_back(static_cast<uint8_t>(9 << 3 | s->key_id));
-      put24(header, static_cast<uint32_t>(o.peer_id));
-    } else {
-      header.push_back(static_cast<uint8_t>(6 << 3 | s->key_id));
-    }
+  // Sends one data-channel payload: compression framing, fragments, then the keys of the mode.
+  bool send_payload(const Bytes& inner) {
+    if (!o.static_key && primary < 0) return false;
+    if (o.static_key && !have_peer) return false;
     Bytes payload;
-    if (o.lzo_framing) payload.push_back(0xFA);
-    append(payload, inner);
-    const Bytes packet = s->data.seal(header, payload);
-    sent_data.push_back(packet);
-    if (sent_data.size() > 64) sent_data.erase(sent_data.begin());
-    send_raw(packet);
+    if (o.lzo_framing) {
+      payload.push_back(0xFA);
+      append(payload, inner);
+    } else {
+      payload = server_frame(o.compress, o.server_compresses, inner);
+      if (payload.size() >= 2 && (payload[0] == 0x66 || payload[0] == 0x69 || (payload[0] == 0x50 && payload[1] == 1)) && payload != inner) ++compressed_out;
+    }
+    std::vector<Bytes> pieces;
+    if (!o.fragment) {
+      pieces.push_back(payload);
+    } else if (payload.size() <= o.fragment) {
+      Bytes piece{0, 0, 0, 0};
+      append(piece, payload);
+      pieces.push_back(piece);
+    } else {
+      // cut into fragments of a multiple of 4 bytes; the last one says how large the others are
+      const uint32_t size = o.fragment & ~3u;
+      frag_seq = (frag_seq + 1) & 0xFF;
+      uint32_t id = 0;
+      for (size_t at = 0; at < payload.size(); at += size, ++id) {
+        const bool last = payload.size() - at <= size;
+        uint32_t h = (last ? 2u : 1u) | frag_seq << 2 | id << 10;
+        if (last) h |= (size >> 2) << 15;
+        Bytes piece;
+        put32(piece, h);
+        piece.insert(piece.end(), payload.begin() + static_cast<long>(at), payload.begin() + static_cast<long>(last ? payload.size() : at + size));
+        pieces.push_back(piece);
+        ++fragments_out;
+      }
+    }
+    for (const Bytes& piece : pieces) {
+      Bytes packet;
+      if (o.static_key) {
+        packet = stat.seal(piece);
+      } else {
+        Slot* s = slots[primary].get();
+        Bytes header;
+        if (o.peer_id >= 0) {
+          header.push_back(static_cast<uint8_t>(9 << 3 | s->key_id));
+          put24(header, static_cast<uint32_t>(o.peer_id));
+        } else {
+          header.push_back(static_cast<uint8_t>(6 << 3 | s->key_id));
+        }
+        packet = s->data.seal(header, piece);
+      }
+      sent_data.push_back(packet);
+      if (sent_data.size() > 64) sent_data.erase(sent_data.begin());
+      send_raw(packet);
+    }
     return true;
+  }
+
+  // Sends an inner packet to the client on the newest keys (in tap, in a frame to its MAC address, after ARP or NDP found it).
+  bool send_inner(ConstByteView inner) {
+    if (!o.tap) return send_payload(to_bytes(inner));
+    if (inner.size() < 20) return false;
+    const bool v6 = inner[0] >> 4 == 6;
+    if (!client_mac_known) {
+      if (v6) return false;   // (the client's NS for fd99::1 told the server its address: none came yet)
+      waiting_ip.push_back(to_bytes(inner));
+      // who has the client's address? (the destination of the packet)
+      Bytes arp{0, 1, 8, 0, 6, 4, 0, 1};
+      arp.insert(arp.end(), kHostMac, kHostMac + 6);
+      arp.insert(arp.end(), {10, 99, 0, 1, 0, 0, 0, 0, 0, 0});
+      arp.insert(arp.end(), inner.begin() + 16, inner.begin() + 20);
+      return send_frame(nullptr, 0x0806, arp);
+    }
+    return send_frame(client_mac, v6 ? 0x86DD : 0x0800, to_bytes(inner));
+  }
+  bool send_frame(const uint8_t* to, uint16_t type, const Bytes& body) {
+    static const uint8_t broadcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    Bytes f(to ? to : broadcast, (to ? to : broadcast) + 6);
+    f.insert(f.end(), kHostMac, kHostMac + 6);
+    put16(f, type);
+    append(f, body);
+    return send_payload(f);
+  }
+
+  // A frame from the client: ARP and NDP for the host on the bridged network, DHCP, IP for the far stack.
+  void handle_frame(const Bytes& f) {
+    if (f.size() < 14) {
+      ++bad_frames;
+      return;
+    }
+    const uint16_t type = static_cast<uint16_t>(f[12] << 8 | f[13]);
+    const Bytes body(f.begin() + 14, f.end());
+    const bool to_host = std::equal(f.begin(), f.begin() + 6, kHostMac), to_all = f[0] & 1;
+    if (!to_host && !to_all) {
+      ++bad_frames;
+      return;
+    }
+    if (type == 0x0806) {
+      if (body.size() < 28 || body[0] != 0 || body[1] != 1 || body[2] != 8 || body[3] != 0) {
+        ++bad_frames;
+        return;
+      }
+      const uint16_t op = static_cast<uint16_t>(body[6] << 8 | body[7]);
+      if (!std::equal(f.begin() + 6, f.begin() + 12, body.begin() + 8)) ++bad_frames;   // (the sender's MAC is the frame's source)
+      if (op == 1 && body[24] == 10 && body[25] == 99 && body[26] == 0 && body[27] == 1) {
+        ++arp_requests;
+        Bytes reply{0, 1, 8, 0, 6, 4, 0, 2};
+        reply.insert(reply.end(), kHostMac, kHostMac + 6);
+        reply.insert(reply.end(), {10, 99, 0, 1});
+        reply.insert(reply.end(), body.begin() + 8, body.begin() + 18);
+        send_frame(body.data() + 8, 0x0806, reply);
+      } else if (op == 2) {
+        ++arp_replies;
+        std::copy(body.begin() + 8, body.begin() + 14, client_mac);
+        client_mac_known = true;
+        std::vector<Bytes> w;
+        w.swap(waiting_ip);
+        for (const Bytes& p : w) send_frame(client_mac, 0x0800, p);
+      }
+      return;
+    }
+    if (type == 0x86DD && body.size() >= 40 + 24 && body[6] == 58 && body[40] == 135) {
+      // a neighbor solicitation: for fd99::1 (from fd99::2 with its link-layer address), or the client's duplicate address detection
+      ++neighbor_solicits;
+      const Ipv6Address host = Ipv6Address::make(0xFD99, 0, 0, 0, 0, 0, 0, 1);
+      if (body[7] != 255 || !std::equal(body.begin() + 48, body.begin() + 64, host.bytes)) return;
+      if (body.size() >= 72 && body[64] == 1 && body[65] == 1) {
+        std::copy(body.begin() + 66, body.begin() + 72, client_mac);
+        client_mac_known = true;
+      }
+      Bytes na{0x60, 0, 0, 0, 0, 32, 58, 255};
+      na.insert(na.end(), host.bytes, host.bytes + 16);
+      na.insert(na.end(), body.begin() + 8, body.begin() + 24);   // to the solicitor
+      Bytes icmp{136, 0, 0, 0, 0x60, 0, 0, 0};                    // solicited, override
+      icmp.insert(icmp.end(), host.bytes, host.bytes + 16);
+      icmp.insert(icmp.end(), {2, 1});
+      icmp.insert(icmp.end(), kHostMac, kHostMac + 6);
+      Ipv6Address src, dst;
+      std::copy(na.begin() + 8, na.begin() + 24, src.bytes);
+      std::copy(na.begin() + 24, na.begin() + 40, dst.bytes);
+      const uint16_t sum = checksum_finish(checksum_add(pseudo_header_sum(src, dst, 58, 32), view(icmp)));
+      icmp[2] = static_cast<uint8_t>(sum >> 8);
+      icmp[3] = static_cast<uint8_t>(sum);
+      append(na, icmp);
+      send_frame(f.data() + 6, 0x86DD, na);
+      return;
+    }
+    if (type == 0x0800 && body.size() >= 28 && body[9] == 17 && body[22] == 0 && body[23] == 67 && o.tap_dhcp) return handle_dhcp(f, body);
+    if (type == 0x0800 || type == 0x86DD) {
+      if (!to_host) return;   // (broadcasts and multicasts that are not DHCP: not for the far stack)
+      bed.tunnel_b.deliver(view(body));
+      return;
+    }
+    ++bad_frames;
+  }
+
+  // The bridged network's DHCP server (RFC 2131): 10.99.0.50/24, router and DNS 10.99.0.1.
+  void handle_dhcp(const Bytes& f, const Bytes& ip) {
+    const size_t header = static_cast<size_t>(ip[0] & 15) * 4;
+    if (ip.size() < header + 8 + 240) return;
+    const Bytes m(ip.begin() + static_cast<long>(header + 8), ip.end());
+    if (m[0] != 1 || m[236] != 99 || m[237] != 130 || m[238] != 83 || m[239] != 99) return;
+    uint8_t message = 0;
+    for (size_t at = 240; at + 1 < m.size() && m[at] != 255;) {
+      if (m[at] == 0) {
+        ++at;
+        continue;
+      }
+      if (m[at] == 53 && at + 2 < m.size()) message = m[at + 2];
+      at += 2 + m[at + 1];
+    }
+    if (message != 1 && message != 3) return;
+    message == 1 ? ++dhcp_discovers : ++dhcp_requests;
+    Bytes r(240, 0);
+    r[0] = 2;
+    r[1] = 1;
+    r[2] = 6;
+    std::copy(m.begin() + 4, m.begin() + 8, r.begin() + 4);     // xid
+    std::copy(m.begin() + 10, m.begin() + 12, r.begin() + 10);  // flags
+    r[16] = 10, r[17] = 99, r[18] = 0, r[19] = 50;               // yiaddr
+    r[20] = 10, r[21] = 99, r[22] = 0, r[23] = 1;                // siaddr
+    std::copy(m.begin() + 28, m.begin() + 44, r.begin() + 28);  // chaddr
+    r[236] = 99, r[237] = 130, r[238] = 83, r[239] = 99;
+    r.insert(r.end(), {53, 1, static_cast<uint8_t>(message == 1 ? 2 : 5), 54, 4, 10, 99, 0, 1, 51, 4, 0, 0, 0x0E, 0x10, 1, 4, 255, 255, 255, 0,
+                       3, 4, 10, 99, 0, 1, 6, 4, 10, 99, 0, 1, 255});
+    const Bytes udp = ipv4_udp(Ipv4Address::make(10, 99, 0, 1), Ipv4Address::make(255, 255, 255, 255), 67, 68, r);
+    send_frame(f.data() + 6, 0x0800, udp);
   }
 
   // ---------------------------------------------------------------- key states
@@ -1113,8 +1565,15 @@ struct OvpnServer {
     primary = s.key_id;
   }
   std::string push_reply() {
-    std::string p = "PUSH_REPLY,route-gateway 10.99.0.1,topology subnet,ping 10,ping-restart 60,ifconfig 10.99.0.2 255.255.255.0,"
-                    "ifconfig-ipv6 fd99::2/64 fd99::1,route 10.98.0.0 255.255.0.0,dhcp-option DNS 10.99.0.1,dhcp-option DOMAIN corp.example";
+    std::string p = o.tap_dhcp ? "PUSH_REPLY,route-gateway dhcp,ping 10,ping-restart 60,ifconfig-ipv6 fd99::2/64 fd99::1,route 10.98.0.0 255.255.0.0"
+                               : "PUSH_REPLY,route-gateway 10.99.0.1,topology subnet,ping 10,ping-restart 60,ifconfig 10.99.0.2 255.255.255.0,"
+                                 "ifconfig-ipv6 fd99::2/64 fd99::1,route 10.98.0.0 255.255.0.0,dhcp-option DNS 10.99.0.1,dhcp-option DOMAIN corp.example";
+    if (o.push_compress) {
+      if (o.compress == "lzo") p += ",comp-lzo yes";
+      else if (o.compress == "lzo-no") p += ",comp-lzo no";
+      else if (o.compress == "stub") p += ",compress";
+      else p += ",compress " + o.compress;
+    }
     if (o.peer_id >= 0) p += ",peer-id " + std::to_string(o.peer_id);
     if (o.negotiate_cipher) p += std::string(",cipher ") + ov::cipher_name(o.cipher);
     if (o.ekm) p += ",key-derivation tls-ekm";
@@ -1158,7 +1617,8 @@ struct OvpnServer {
         km.push_back(2);
         km.insert(km.end(), s.s_r1, s.s_r1 + 32);
         km.insert(km.end(), s.s_r2, s.s_r2 + 32);
-        const std::string server_options = "V4,dev-type tun,link-mtu 1549,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-server";
+        const std::string server_options = std::string("V4,dev-type ") + (o.tap ? "tap" : "tun") +
+                                           ",link-mtu 1549,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth [null-digest],keysize 256,key-method 2,tls-server";
         put16(km, static_cast<uint32_t>(server_options.size() + 1));
         km.insert(km.end(), server_options.begin(), server_options.end());
         km.push_back(0);
@@ -1243,19 +1703,22 @@ struct OvpnServer {
 
   void poll() {
     receive();
+    if (o.static_key) {
+      if (have_peer && !silent && now() - last_ping_ms >= 10000) {
+        last_ping_ms = now();
+        send_payload(Bytes(ov::kPingMessage, ov::kPingMessage + 16));
+      }
+      return flush_tcp();
+    }
     if (!have_client) return flush_tcp();
     for (auto& s : slots)
       if (s) drive(*s);
     const uint64_t t = now();
     if (primary >= 0 && !silent) {
       Slot& p = *slots[primary];
-      if (t - last_ping_ms >= 10000) {
+      if (t - last_ping_ms >= 10000 && p.data_ready) {
         last_ping_ms = t;
-        Bytes ping;
-        if (o.lzo_framing) ping.push_back(0xFA);
-        ping.insert(ping.end(), ov::kPingMessage, ov::kPingMessage + 16);
-        Bytes header{static_cast<uint8_t>(6 << 3 | p.key_id)};
-        send_raw(p.data.seal(header, ping));
+        send_payload(Bytes(ov::kPingMessage, ov::kPingMessage + 16));
       }
       if (o.server_reneg_ms && p.data_ready && t - p.ready_ms >= o.server_reneg_ms && (!slots[next_key_id] || slots[next_key_id]->data_ready) &&
           !negotiating()) {
@@ -1319,8 +1782,8 @@ struct Rig {
   VpnProfile profile{bed.lan.alloc};
   ServerOptions so;
   std::unique_ptr<OvpnServer> server;
+  CountingSink sink;   // (before the client: the client logs to it until it is gone)
   UniquePointer<IVpnTunnel> client;
-  CountingSink sink;
 
   Rig() {
     profile.protocol = VpnProtocol::OpenVpn;
@@ -2109,7 +2572,7 @@ static void test_import() {
     CHECK(q.settings.get_bool(keys::kIgnoreServerRoutes, false) && q.settings.get_bool(keys::kIgnoreServerDns, false) && !q.settings.get_bool(keys::kFullTunnel, true));
   }
   // what is refused
-  for (const char* bad : {"remote a\ndev tap\n", "remote a\nca ca.crt\n", "remote a\nsecret static.key\n", "remote a\nfragment 1300\n", "remote a\n<pkcs12>\nAAAA\n</pkcs12>\n",
+  for (const char* bad : {"remote a\nca ca.crt\n", "remote a\nsecret static.key\n", "remote a\n<pkcs12>\nAAAA\n</pkcs12>\n",
                           "dev tun\n", "server 10.8.0.0 255.255.255.0\nremote a\n", "remote a\n<ca>\nunterminated\n", "remote a\nproto sctp\n", "remote a 99999\n",
                           "remote a\ncipher DES-CBC\n", "remote a\nhttp-proxy p 80 creds.txt\n", "remote a\n<cert>\nx\n</cert>\n", "remote a\ntls-auth\n",
                           "remote a\n<tls-crypt>\nnot a key\n</tls-crypt>\n"}) {
@@ -2138,6 +2601,588 @@ static void test_import() {
   }
 }
 
+// ================================================================================================ compression, fragment, static key, tap
+
+// A test of an inner TCP and UDP exchange that also sends a large compressible UDP datagram both ways (for compression and fragments).
+static bool exchange(Rig& rig, bool v6 = true) {
+  const bool e4 = rig.bed.echo(30000);
+  const bool e6 = !v6 || rig.bed.echo(8000, true);
+  const bool u1 = rig.bed.udp_round_trip(1200), u2 = rig.bed.udp_round_trip(200);
+  if (!(e4 && e6 && u1 && u2)) std::fprintf(stderr, "  echo v4 %d v6 %d udp %d %d\n", e4, e6, u1, u2);
+  return e4 && e6 && u1 && u2;
+}
+
+static void test_compression_units() {
+  // the options, in OpenVPN 2.6's order and with its refusals
+  auto options = [](std::initializer_list<std::pair<const char*, const char*>> list, ov::CompressOptions* out) {
+    *out = ov::CompressOptions();
+    for (const auto& o : list) {
+      const char* why = "";
+      if (!ov::apply_compress_option(StringView(o.first), StringView(o.second), out, &why)) return false;
+    }
+    ov::apply_compress_defaults(out);
+    const char* why = "";
+    return ov::compress_options_valid(*out, &why);
+  };
+  ov::CompressOptions c;
+  CHECK(options({{"compress", "lz4"}}, &c) && c.algorithm == ov::CompressAlgorithm::Lz4 && !(c.flags & ov::kCompAllowCompress));   // asym by default
+  CHECK(options({{"allow-compression", "yes"}, {"compress", "lz4-v2"}}, &c) && c.algorithm == ov::CompressAlgorithm::V2Lz4 && (c.flags & ov::kCompAllowCompress));
+  CHECK(options({{"comp-lzo", ""}}, &c) && c.algorithm == ov::CompressAlgorithm::Lzo && (c.flags & ov::kCompAdaptive));
+  CHECK(options({{"comp-lzo", "yes"}, {"comp-noadapt", ""}}, &c) && c.algorithm == ov::CompressAlgorithm::Lzo && !(c.flags & ov::kCompAdaptive));
+  CHECK(options({{"comp-lzo", "no"}}, &c) && ov::compress_framing(c) == ov::CompressFraming::LzoV1 && !ov::compress_non_stub(c));
+  CHECK(options({{"compress", ""}}, &c) && c.algorithm == ov::CompressAlgorithm::Stub);
+  CHECK(options({{"compress", "stub-v2"}}, &c) && c.algorithm == ov::CompressAlgorithm::V2Uncompressed);
+  CHECK(!options({{"allow-compression", "no"}, {"compress", "lz4"}}, &c));        // real compression with allow-compression no
+  CHECK(!options({{"compress", "zstd"}}, &c));
+  CHECK(!options({{"allow-compression", "maybe"}}, &c));
+  CHECK(options({{"allow-compression", "no"}, {"compress", "stub"}}, &c));
+  // what the server is told
+  {
+    String info(g_alloc);
+    CHECK(options({{"compress", "lz4"}}, &c));
+    CHECK(ov::append_compress_peer_info(c, &info));
+    const std::string s = str(info.view());
+    CHECK(s.find("IV_LZ4=1") != std::string::npos && s.find("IV_LZ4v2=1") != std::string::npos && s.find("IV_LZO=1") != std::string::npos &&
+          s.find("IV_COMP_STUB=1") != std::string::npos && s.find("IV_COMP_STUBv2=1") != std::string::npos && s.find("IV_LZO_STUB") == std::string::npos);
+    String none(g_alloc);
+    CHECK(options({}, &c));
+    CHECK(ov::append_compress_peer_info(c, &none));
+    const std::string n = str(none.view());
+    CHECK(n.find("IV_LZ4") == std::string::npos && n.find("IV_LZO_STUB=1") != std::string::npos && n.find("IV_COMP_STUBv2=1") != std::string::npos);
+  }
+  // the compressor: what it makes the test server's own decoder takes back; nothing grows; small packets go as they are
+  Bytes text;
+  for (int i = 0; i < 1400; ++i) text.push_back(static_cast<uint8_t>("the quick brown fox "[i % 20]));
+  Bytes noise(1400);
+  TestRandom r(5);
+  r.fill(ByteView(noise.data(), noise.size()));
+  const Bytes v2_escape{0x50, 1, 2, 3};
+  for (const char* mode : {"lz4", "lz4-v2", "lzo", "stub", "stub-v2", "lzo-no"}) {
+    CHECK(options({{"allow-compression", "yes"}, {StringView(mode).starts_with("lzo") ? "comp-lzo" : "compress",
+                                                   StringView(mode) == "lzo" ? "yes" : StringView(mode) == "lzo-no" ? "no" : StringView(mode) == "stub" ? "" : mode}},
+                  &c));
+    ov::Compressor comp(g_alloc);
+    comp.configure(c);
+    const std::string server_mode = StringView(mode) == "stub-v2" ? "lz4-v2" : mode;
+    for (const Bytes* in : {static_cast<const Bytes*>(&text), static_cast<const Bytes*>(&noise), &v2_escape}) {
+      ByteBuffer out(g_alloc);
+      CHECK(comp.compress(view(*in), 1, &out));
+      Bytes back;
+      int compressed = 0;
+      CHECK(server_unframe(server_mode, to_bytes(out.view()), &back, &compressed));
+      CHECK(back == *in);
+      const bool real = StringView(mode) == "lz4" || StringView(mode) == "lz4-v2" || StringView(mode) == "lzo";
+      if (in == &text) CHECK(compressed == (real ? 1 : 0) && (!real || out.size() < 700));
+      if (in != &text) CHECK(compressed == 0 && out.size() <= in->size() + 2);
+    }
+  }
+  // comp-lzo adaptive: after packets that do not shrink it stops trying for a while
+  {
+    CHECK(options({{"allow-compression", "yes"}, {"comp-lzo", "adaptive"}}, &c));
+    ov::Compressor comp(g_alloc);
+    comp.configure(c);
+    ByteBuffer out(g_alloc);
+    for (int i = 0; i < 400; ++i) {
+      r.fill(ByteView(noise.data(), noise.size()));
+      CHECK(comp.compress(view(noise), static_cast<uint64_t>(i / 100), &out));
+    }
+    CHECK(comp.adaptive_off());
+    const uint64_t before = comp.packets_compressed();
+    CHECK(comp.compress(view(text), 5, &out) && out.view()[0] == 0xFA && comp.packets_compressed() == before);   // (off: framed only)
+    CHECK(comp.compress(view(text), 200, &out) && out.view()[0] == 0x66);                                          // (on again later)
+  }
+}
+
+static void test_fragment_units() {
+  CHECK(ov::fragment_header(ov::kFragYesLast, 0x1FF, 33, 1300) == (2u | 0xFFu << 2 | 1u << 10 | (1300u >> 2) << 15));
+  CHECK(ov::optimal_fragment_size(1000, 400) % 4 == 0 && ov::optimal_fragment_size(1000, 400) <= 400 && ov::optimal_fragment_size(1000, 400) * 3 >= 1000);
+  ov::FragmentSender sender(g_alloc);
+  ov::FragmentReassembler receiver(g_alloc, 2000);
+  Bytes packet(1500);
+  for (size_t i = 0; i < packet.size(); ++i) packet[i] = static_cast<uint8_t>(i * 3);
+  std::vector<Bytes> pieces;
+  CHECK(sender.send(view(packet), 400, [&](ConstByteView p) {
+    pieces.push_back(to_bytes(p));
+    return true;
+  }));
+  CHECK(pieces.size() == 4);
+  // out of order, with a duplicate: one packet comes out, when the last missing piece comes
+  ConstByteView out;
+  const int order[] = {2, 0, 0, 3, 1};
+  int whole = 0;
+  for (int i : order) {
+    const ov::FragmentReassembler::Result res = receiver.incoming(view(pieces[static_cast<size_t>(i)]), 1, &out);
+    CHECK(res != ov::FragmentReassembler::Result::Error);
+    if (res == ov::FragmentReassembler::Result::Packet) {
+      ++whole;
+      CHECK(to_bytes(out) == packet);
+    }
+  }
+  CHECK(whole == 1 && receiver.pending() == 0);
+  // a small packet is FRAG_WHOLE; too many fragments are refused
+  pieces.clear();
+  CHECK(sender.send(ConstByteView(packet.data(), 100), 400, [&](ConstByteView p) {
+    pieces.push_back(to_bytes(p));
+    return true;
+  }));
+  CHECK(pieces.size() == 1 && pieces[0][0] == 0 && pieces[0][3] == 0 && pieces[0].size() == 104);
+  CHECK(!sender.send(view(packet), 40, [](ConstByteView) { return true; }));
+  // an incomplete packet is dropped 10 seconds after its last piece
+  pieces.clear();
+  CHECK(sender.send(view(packet), 400, [&](ConstByteView p) {
+    pieces.push_back(to_bytes(p));
+    return true;
+  }));
+  CHECK(receiver.incoming(view(pieces[0]), 100, &out) == ov::FragmentReassembler::Result::Pending && receiver.pending() == 1);
+  receiver.housekeeping(105);
+  CHECK(receiver.pending() == 1);
+  receiver.housekeeping(111);
+  CHECK(receiver.pending() == 0);
+  // malformed: no header, FRAG_TEST, spurious bits on FRAG_WHOLE
+  CHECK(receiver.incoming(ConstByteView(packet.data(), 3), 120, &out) == ov::FragmentReassembler::Result::Error);
+  const Bytes test{0, 0, 0, 3, 1}, spurious{0, 0, 4, 0, 1};
+  CHECK(receiver.incoming(view(test), 120, &out) == ov::FragmentReassembler::Result::Error);
+  CHECK(receiver.incoming(view(spurious), 120, &out) == ov::FragmentReassembler::Result::Error);
+  // fuzzed pieces never crash and never make a packet larger than the limit
+  for (const Bytes& p : pieces)
+    fuzz(p, [&](const Bytes& b) {
+      ConstByteView o;
+      if (receiver.incoming(view(b), 130, &o) == ov::FragmentReassembler::Result::Packet) CHECK(o.size() <= 2000);
+    });
+}
+
+static void test_static_key_units() {
+  // packet_id_rec: within the window in any order, each once; a newer time starts over; an older one is refused
+  ov::PacketIdReplay rep(g_alloc);
+  CHECK(rep.init(64, 15));
+  CHECK(rep.check(1, 1000, 100) && rep.check(3, 1000, 100) && rep.check(2, 1000, 100));
+  CHECK(!rep.check(2, 1000, 100) && !rep.check(0, 1000, 100));
+  CHECK(rep.check(100, 1000, 100) && !rep.check(36, 1000, 100) && rep.check(37, 1000, 100));   // (100 - 37 = 63: the last id the window holds)
+  CHECK(!rep.check(5, 999, 100));
+  CHECK(rep.check(1, 1001, 100) && !rep.check(101, 1000, 100));
+  // the time limit: an id seen more than 15 seconds ago is marked expired and refused (OpenVPN's clock never reads 1 or less: 0 and 1 mean
+  // unseen and expired, so the times here start at 100)
+  CHECK(rep.check(5, 1001, 102));
+  rep.reap_test(130);
+  CHECK(!rep.check(5, 1001, 130));
+  ov::PacketIdReplay strict(g_alloc);   // no window (TCP): one up each time
+  CHECK(strict.init(0, 15));
+  CHECK(strict.check(1, 5, 100) && strict.check(2, 5, 100) && !strict.check(4, 5, 100) && strict.check(3, 5, 100) && !strict.check(3, 5, 100));
+
+  // the channel against the test server's own sealing, both ways, every cipher and digest it takes
+  const Bytes key = pattern_key(11, 7);
+  ov::Key2 k2;
+  CHECK(ov::parse_static_key(sv(static_key_text(key)), &k2));
+  struct Case {
+    ov::Cipher cipher;
+    ov::Digest digest;
+    bool encrypt, ids;
+    int direction;
+  } cases[] = {{ov::Cipher::BfCbc, ov::Digest::Sha1, true, true, -1},     {ov::Cipher::Aes256Cbc, ov::Digest::Sha256, true, true, 1},
+               {ov::Cipher::Aes128Cbc, ov::Digest::Sha512, true, false, 0}, {ov::Cipher::BfCbc, ov::Digest::Sha1, false, true, 1},
+               {ov::Cipher::BfCbc, ov::Digest::None, false, true, -1}};
+  TestRandom rnd(17);
+  for (const Case& t : cases) {
+    ov::StaticKeyConfig cfg;
+    cfg.cipher = t.cipher;
+    cfg.digest = t.digest;
+    cfg.encrypt = t.encrypt;
+    cfg.packet_ids = t.ids;
+    cfg.key_direction = t.direction;
+    ov::StaticKeyChannel ch(g_alloc);
+    CHECK(ch.init(k2, cfg, &rnd));
+    ServerStatic srv;
+    srv.init(key, t.direction < 0 ? -1 : 1 - t.direction, t.cipher, t.digest, t.encrypt, t.ids, 5000);
+    const Bytes payload = to_bytes(std::string("an inner packet of some length, more than a block or two"));
+    uint8_t buffer[512];
+    const uint32_t n = ch.seal(view(payload), 4000, ByteView(buffer));
+    CHECK(n == payload.size() + ch.overhead(static_cast<uint32_t>(payload.size())));
+    Bytes got;
+    CHECK(srv.open(Bytes(buffer, buffer + n), &got) && got == payload);
+    const Bytes from_server = srv.seal(payload);
+    uint32_t length = 0;
+    CHECK(ch.open(view(from_server), 10, ByteView(buffer), &length) && Bytes(buffer, buffer + length) == payload);
+    // a replay is refused (with packet ids), a flipped bit always when there is an HMAC
+    CHECK(ch.open(view(from_server), 10, ByteView(buffer), &length) == !t.ids);
+    const bool authenticated = t.digest != ov::Digest::None;
+    fuzz(from_server, [&](const Bytes& b) {
+      uint32_t l = 0;
+      const bool opened = ch.open(view(b), 10, ByteView(buffer), &l);
+      if (authenticated && b != from_server) CHECK(!opened);
+      if (opened) CHECK(l <= b.size());
+    });
+  }
+  ov::StaticKeyConfig aead;
+  aead.cipher = ov::Cipher::Aes256Gcm;
+  ov::StaticKeyChannel refuse(g_alloc);
+  CHECK(!refuse.init(k2, aead, &rnd));   // (no AEAD in static key mode, as OpenVPN)
+}
+
+// The adapter against hand-made frames: ARP both ways, NDP, the MAC filter, delivery only of what is ours.
+struct FakeEthernet final : IEthernetTunnel {
+  std::vector<Bytes> frames, delivered;
+  uint64_t now = 1000;
+  bool send_frame(ConstByteView f) override {
+    frames.push_back(to_bytes(f));
+    return true;
+  }
+  void deliver_packet(ConstByteView p) override { delivered.push_back(to_bytes(p)); }
+  uint64_t ethernet_now_ms() const override { return now; }
+};
+
+static void test_ethernet_units() {
+  const hardware::MacAddress mac = stable_mac(ConstByteView(reinterpret_cast<const uint8_t*>("seed"), 4));
+  CHECK((mac.bytes[0] & 3) == 2);   // locally administered, unicast
+  CHECK(stable_mac(ConstByteView(reinterpret_cast<const uint8_t*>("seed"), 4)) == mac);
+  hardware::MacAddress parsed;
+  CHECK(parse_mac("02:11:22:33:44:55", &parsed) && parsed.bytes[5] == 0x55 && !parse_mac("01:11:22:33:44:55", &parsed) && !parse_mac("02:11:22", &parsed));
+  FakeEthernet tunnel;
+  EthernetAdapter ether(g_alloc, tunnel, mac);
+  ether.set_ipv4(Ipv4Address::make(10, 99, 0, 2), 24, Ipv4Address::make(10, 99, 0, 1));
+  const uint8_t host[6] = {0x02, 0, 0x5E, 0x10, 0x99, 0x01};
+  // an IPv4 packet off the link waits for the gateway's ARP reply, then goes to its MAC
+  Bytes ip = ipv4_udp(Ipv4Address::make(10, 99, 0, 2), Ipv4Address::make(10, 98, 0, 7), 1000, 2000, to_bytes(std::string("hello")));
+  CHECK(ether.send_packet(view(ip)));
+  CHECK(tunnel.frames.size() == 1 && tunnel.frames[0][12] == 0x08 && tunnel.frames[0][13] == 0x06 && tunnel.frames[0][0] == 0xFF);
+  const Bytes& request = tunnel.frames[0];
+  CHECK(request.size() >= 42 && request[21] == 1 && request[38] == 10 && request[39] == 99 && request[40] == 0 && request[41] == 1);
+  Bytes reply(mac.bytes, mac.bytes + 6);
+  reply.insert(reply.end(), host, host + 6);
+  reply.insert(reply.end(), {0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2});
+  reply.insert(reply.end(), host, host + 6);
+  reply.insert(reply.end(), {10, 99, 0, 1});
+  reply.insert(reply.end(), mac.bytes, mac.bytes + 6);
+  reply.insert(reply.end(), {10, 99, 0, 2});
+  ether.receive_frame(view(reply));
+  CHECK(tunnel.frames.size() == 2 && std::equal(host, host + 6, tunnel.frames[1].begin()) && Bytes(tunnel.frames[1].begin() + 14, tunnel.frames[1].end()) == ip);
+  hardware::MacAddress learned;
+  CHECK(ether.neighbor(IpAddress(Ipv4Address::make(10, 99, 0, 1)), &learned) && std::equal(host, host + 6, learned.bytes));
+  // an ARP request for our address is answered
+  Bytes ask{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  ask.insert(ask.end(), host, host + 6);
+  ask.insert(ask.end(), {0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1});
+  ask.insert(ask.end(), host, host + 6);
+  ask.insert(ask.end(), {10, 99, 0, 1, 0, 0, 0, 0, 0, 0, 10, 99, 0, 2});
+  ether.receive_frame(view(ask));
+  CHECK(tunnel.frames.size() == 3 && tunnel.frames[2][21] == 2 && std::equal(mac.bytes, mac.bytes + 6, tunnel.frames[2].begin() + 22));
+  // IP for us is delivered; for another MAC or another address, or not IP, it is not
+  Bytes in(mac.bytes, mac.bytes + 6);
+  in.insert(in.end(), host, host + 6);
+  in.insert(in.end(), {0x08, 0x00});
+  append(in, ipv4_udp(Ipv4Address::make(10, 98, 0, 7), Ipv4Address::make(10, 99, 0, 2), 2000, 1000, to_bytes(std::string("back"))));
+  ether.receive_frame(view(in));
+  CHECK(tunnel.delivered.size() == 1);
+  Bytes other = in;
+  other[5] ^= 1;
+  ether.receive_frame(view(other));
+  Bytes elsewhere(in.begin(), in.begin() + 14);
+  append(elsewhere, ipv4_udp(Ipv4Address::make(10, 98, 0, 7), Ipv4Address::make(10, 99, 0, 3), 2000, 1000, to_bytes(std::string("back"))));
+  ether.receive_frame(view(elsewhere));
+  CHECK(tunnel.delivered.size() == 1 && ether.statistics().not_for_us >= 2);
+  // an unanswered next hop: three solicitations a second apart, then the packet is dropped
+  ether.set_ipv4(Ipv4Address::make(10, 99, 0, 2), 24, Ipv4Address::make(10, 99, 0, 9));
+  const size_t before = tunnel.frames.size();
+  CHECK(ether.send_packet(view(ip)));
+  for (int i = 0; i < 5; ++i) {
+    tunnel.now += 1000;
+    ether.poll();
+  }
+  CHECK(tunnel.frames.size() - before == 3 && ether.statistics().unresolved_dropped == 1);
+  // fuzzed frames never crash
+  for (const Bytes* f : {&reply, &ask, &in}) fuzz(*f, [&](const Bytes& b) { ether.receive_frame(view(b)); });
+}
+
+static void test_compression_tunnel() {
+  // each method, compressing both ways
+  struct Case {
+    const char* name;
+    const char* client;   // openvpn_compress
+    const char* server;   // the server's framing
+    bool real;
+  } cases[] = {{"lz4", "lz4", "lz4", true},     {"lz4-v2", "lz4-v2", "lz4-v2", true}, {"lzo", "lzo", "lzo", true},
+               {"comp-lzo adaptive", "lzo-adaptive", "lzo", true}, {"stub", "stub", "stub", false},   {"stub-v2", "stub-v2", "stub-v2", false}};
+  for (const Case& t : cases) {
+    Rig rig;
+    rig.so.compress = t.server;
+    rig.so.server_compresses = true;
+    rig.set(ov::keys::kCompress, t.client);
+    rig.set(ov::keys::kAllowCompression, "yes");
+    const bool up = rig.connect();
+    if (!up) std::fprintf(stderr, "  compression %s did not come up\n", t.name);
+    CHECK(up);
+    if (!up) continue;
+    CHECK(exchange(rig));
+    if (t.real) {
+      if (rig.server->compressed_in == 0 || rig.server->compressed_out == 0) std::fprintf(stderr, "  %s: in %d out %d\n", t.name, rig.server->compressed_in, rig.server->compressed_out);
+      CHECK(rig.server->compressed_in > 0 && rig.server->compressed_out > 0);
+    }
+    CHECK(rig.server->dropped_data == 0);
+    CHECK(rig.server->last_peer_info.find("IV_COMP_STUBv2=1") != std::string::npos);
+  }
+  // the server pushes the compression (the profile says nothing but allow-compression yes)
+  {
+    Rig rig;
+    rig.so.compress = "lz4-v2";
+    rig.so.push_compress = true;
+    rig.so.server_compresses = true;
+    rig.set(ov::keys::kAllowCompression, "yes");
+    CHECK(rig.connect());
+    CHECK(exchange(rig, false));
+    CHECK(rig.server->compressed_in > 0 && rig.server->compressed_out > 0);
+  }
+  // asym (the default when the profile compresses): decompresses, never compresses
+  {
+    Rig rig;
+    rig.so.compress = "lz4";
+    rig.so.server_compresses = true;
+    rig.set(ov::keys::kCompress, "lz4");
+    CHECK(rig.connect());
+    CHECK(exchange(rig, false));
+    CHECK(rig.server->compressed_in == 0 && rig.server->compressed_out > 0);
+    CHECK(rig.logged("(decompress only)"));
+  }
+  // a pushed real compression with allow-compression no (the default without compression in the profile) fails the tunnel
+  {
+    Rig rig;
+    rig.so.compress = "lz4";
+    rig.so.push_compress = true;
+    CHECK(rig.fails_with(TunnelError::Unsupported));
+  }
+  // a pushed comp-lzo no (the stub framing) is fine without any compression option
+  {
+    Rig rig;
+    rig.so.compress = "lzo-no";
+    rig.so.push_compress = true;
+    CHECK(rig.connect());
+    CHECK(exchange(rig, false));
+  }
+}
+
+static void test_fragment_tunnel() {
+  for (bool lz4 : {false, true}) {
+    Rig rig;
+    rig.so.fragment = 500;
+    rig.set(ov::keys::kFragment, "600");
+    if (lz4) {
+      rig.so.compress = "lz4-v2";
+      rig.set(ov::keys::kCompress, "lz4-v2");
+    }
+    CHECK(rig.connect());
+    CHECK(exchange(rig));
+    CHECK(rig.server->fragmented_in > 0 && rig.server->fragments_out > 0 && rig.server->dropped_data == 0);
+    CHECK(rig.logged("fragments of"));
+    // TCP segments are kept to the fragment size: mssfix follows fragment
+    const TunnelAddresses& a = rig.client->addresses();
+    CHECK(a.mss_mtu > 0 && a.mss_mtu <= 600);
+  }
+  // fragment over TCP is refused
+  {
+    Rig rig;
+    rig.so.tcp = true;
+    rig.set(ov::keys::kProto, "tcp");
+    rig.set(ov::keys::kFragment, "600");
+    CHECK(rig.fails_with(TunnelError::Configuration));
+  }
+}
+
+static void setup_static(Rig& r, ov::Cipher cipher, ov::Digest digest, const char* cipher_name, const char* auth_name, const Bytes& key) {
+  r.so.static_key = true;
+  r.so.static_key2 = key;
+  r.so.server_key_direction = 0;
+  r.so.cipher = cipher;
+  r.so.auth = digest;
+  r.so.static_encrypt = cipher_name != std::string("none");
+  r.set(ov::keys::kMode, "static");
+  r.set(ov::keys::kKeyDirection, "1");
+  r.set(ov::keys::kCipher, cipher_name);
+  r.set(ov::keys::kAuth, auth_name);
+  r.set(ov::keys::kIfconfig, "10.99.0.2 10.99.0.1");
+  r.set(ov::keys::kIfconfigIpv6, "fd99::2/64 fd99::1");
+  r.bed.secrets.secrets["tls_auth"] = static_key_text(key);
+}
+
+static void test_static_tunnel() {
+  const Bytes key = pattern_key(19, 23);
+  struct Case {
+    const char* name;
+    ov::Cipher cipher;
+    ov::Digest digest;
+    const char* c;
+    const char* a;
+  } cases[] = {{"bf-cbc sha1", ov::Cipher::BfCbc, ov::Digest::Sha1, "BF-CBC", "SHA1"},
+               {"aes-256-cbc sha256", ov::Cipher::Aes256Cbc, ov::Digest::Sha256, "AES-256-CBC", "SHA256"},
+               {"cipher none", ov::Cipher::BfCbc, ov::Digest::Sha1, "none", "SHA1"}};
+  for (const Case& t : cases) {
+    Rig rig;
+    setup_static(rig, t.cipher, t.digest, t.c, t.a, key);
+    const bool up = rig.connect();
+    if (!up) std::fprintf(stderr, "  static %s did not come up\n", t.name);
+    CHECK(up);
+    if (!up) continue;
+    const TunnelAddresses& a = rig.client->addresses();
+    CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 2) && a.ipv4_peer == Ipv4Address::make(10, 99, 0, 1) && a.ipv6_prefix == 64);
+    CHECK(exchange(rig));
+    // the OCC request comes 10 seconds after the start (OCC_INTERVAL_SECONDS), and stops when the server answers
+    rig.bed.run_until([&] { return rig.server->occ_requests > 0 && rig.logged("the peer's options: V4,dev-type"); }, 12000);
+    CHECK(rig.server->dropped_data == 0 && rig.server->occ_requests == 1 && rig.logged("the peer's options: V4,dev-type"));
+    CHECK(str(rig.client->description()).find("static key") != std::string::npos);
+    // replays and flipped bits are dropped; the packet itself came once
+    const Bytes inner = ipv4_udp_packet(4444, 0x77);
+    rig.sink.watch = inner;
+    CHECK(rig.server->send_inner(view(inner)));
+    const Bytes sent = rig.server->sent_data.back();
+    rig.bed.run_until([&] { return rig.sink.seen == 1; }, 2000);
+    for (size_t bit = 0; bit < sent.size() * 8; bit += 29) {
+      Bytes bad = sent;
+      bad[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+      rig.server->send_raw(bad);
+    }
+    rig.server->send_raw(sent);
+    rig.bed.run_until([&] { return false; }, 300);
+    CHECK(rig.sink.seen == 1);
+    rig.client->stop();
+    rig.bed.run_until([&] { return tunnel_finished(rig.client->state()); }, 10000);
+    CHECK(rig.client->state() == TunnelState::Closed);
+  }
+  // no-replay: no packet ids at all; a replay is taken (as OpenVPN does)
+  {
+    Rig rig;
+    setup_static(rig, ov::Cipher::Aes128Cbc, ov::Digest::Sha1, "AES-128-CBC", "SHA1", key);
+    rig.so.static_packet_ids = false;
+    rig.set(ov::keys::kNoReplay, "1");
+    CHECK(rig.connect());
+    CHECK(exchange(rig, false));
+    const Bytes inner = ipv4_udp_packet(4445, 0x78);
+    rig.sink.watch = inner;
+    CHECK(rig.server->send_inner(view(inner)));
+    rig.server->send_raw(rig.server->sent_data.back());
+    rig.bed.run_until([&] { return rig.sink.seen == 2; }, 2000);
+    CHECK(rig.sink.seen == 2);
+  }
+  // bidirectional keys (no key direction on either side), with LZO
+  {
+    Rig rig;
+    setup_static(rig, ov::Cipher::BfCbc, ov::Digest::Sha1, "BF-CBC", "SHA1", key);
+    rig.so.server_key_direction = -1;
+    rig.so.compress = "lzo";
+    rig.so.server_compresses = true;
+    rig.set(ov::keys::kKeyDirection, "");
+    rig.set(ov::keys::kCompress, "lzo");
+    rig.set(ov::keys::kAllowCompression, "yes");
+    CHECK(rig.connect());
+    CHECK(exchange(rig, false));
+    CHECK(rig.server->compressed_in > 0);
+  }
+  // the wrong key: never up (no answer authenticates), and an AEAD cipher is refused
+  {
+    Rig rig;
+    setup_static(rig, ov::Cipher::BfCbc, ov::Digest::Sha1, "BF-CBC", "SHA1", key);
+    rig.so.static_key2 = pattern_key(3, 1);
+    CHECK(rig.start());
+    rig.bed.run_until([&] { return rig.server->dropped_data > 0; }, 12000);   // (the first packet: the OCC request after 10 seconds)
+    CHECK(rig.server->dropped_data > 0 && rig.server->occ_requests == 0);
+  }
+  {
+    Rig rig;
+    setup_static(rig, ov::Cipher::BfCbc, ov::Digest::Sha1, "AES-256-GCM", "SHA1", key);
+    CHECK(rig.fails_with(TunnelError::Configuration));
+  }
+}
+
+static void test_tap_tunnel() {
+  // the server pushes ifconfig with a netmask and route-gateway: ARP for the gateway, NDP for fd99::1, the server's ARP for us
+  {
+    Rig rig;
+    rig.so.tap = true;
+    rig.set(ov::keys::kDev, "tap");
+    CHECK(rig.connect());
+    const TunnelAddresses& a = rig.client->addresses();
+    CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 2) && a.ipv4_prefix == 24);
+    CHECK(exchange(rig));
+    CHECK(rig.server->arp_requests >= 1 && rig.server->arp_replies >= 1 && rig.server->neighbor_solicits >= 1 && rig.server->bad_frames == 0);
+    CHECK(str(rig.client->description()).find("tap") != std::string::npos);
+    CHECK(rig.server->dropped_data == 0);
+  }
+  // server-bridge: no address pushed (route-gateway dhcp); DHCP over the tunnel gives 10.99.0.50
+  {
+    Rig rig;
+    rig.so.tap = true;
+    rig.so.tap_dhcp = true;
+    rig.set(ov::keys::kDev, "tap");
+    rig.set(ov::keys::kLladdr, "02:aa:bb:cc:dd:ee");
+    CHECK(rig.connect());
+    const TunnelAddresses& a = rig.client->addresses();
+    CHECK(a.ipv4 == Ipv4Address::make(10, 99, 0, 50) && a.ipv4_prefix == 24);
+    CHECK(rig.server->dhcp_discovers >= 1 && rig.server->dhcp_requests >= 1);
+    CHECK(exchange(rig, false));
+    const uint8_t want[6] = {0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE};
+    CHECK(rig.server->client_mac_known && std::equal(want, want + 6, rig.server->client_mac));
+  }
+  // tap in static key mode, with fragments
+  {
+    Rig rig;
+    setup_static(rig, ov::Cipher::Aes256Cbc, ov::Digest::Sha256, "AES-256-CBC", "SHA256", pattern_key(41, 3));
+    rig.so.tap = true;
+    rig.so.fragment = 700;
+    rig.set(ov::keys::kDev, "tap");
+    rig.set(ov::keys::kFragment, "800");
+    rig.set(ov::keys::kIfconfig, "10.99.0.2 255.255.255.0");
+    CHECK(rig.connect());
+    CHECK(rig.client->addresses().ipv4_prefix == 24);
+    CHECK(exchange(rig));
+    CHECK(rig.server->fragmented_in > 0 && rig.server->arp_requests >= 1);
+  }
+}
+
+static void test_import_data_options() {
+  allocators::IAllocator& a = g_alloc;
+  String why(a);
+  auto sink = [](void* context, StringView name, StringView value) {
+    (*static_cast<std::map<std::string, std::string>*>(context))[str(name)] = str(value);
+  };
+  const std::string key = static_key_text(pattern_key(19, 23));
+  {
+    const std::string c = "remote 192.0.2.9\ndev tap0\nsecret [inline] 1\ncipher AES-256-CBC\nauth SHA256\nifconfig 10.99.0.2 255.255.255.0\n"
+                          "ifconfig-ipv6 fd99::2/64\nfragment 1300 mtu\nmssfix 1200 fixed\nlladdr 02:01:02:03:04:05\nreplay-window 128 30\n"
+                          "comp-lzo\nallow-compression yes\n<secret>\n" + key + "</secret>\n";
+    VpnProfile p(a);
+    std::map<std::string, std::string> secrets;
+    const bool ok = ov::import_openvpn_config(sv(c), &p, sink, &secrets, &why);
+    if (!ok) std::fprintf(stderr, "  import: %s\n", str(why.view()).c_str());
+    CHECK(ok);
+    CHECK(p.settings.get(ov::keys::kMode) == "static" && p.settings.get(ov::keys::kKeyDirection) == "1" && p.settings.get(ov::keys::kDev) == "tap");
+    CHECK(p.settings.get(ov::keys::kIfconfig) == "10.99.0.2 255.255.255.0" && p.settings.get(ov::keys::kIfconfigIpv6) == "fd99::2/64");
+    CHECK(p.settings.get(ov::keys::kFragment) == "1300 mtu" && p.settings.get(ov::keys::kMssfix) == "1200 fixed");
+    CHECK(p.settings.get(ov::keys::kLladdr) == "02:01:02:03:04:05" && p.settings.get(ov::keys::kReplayWindow) == "128 30");
+    CHECK(p.settings.get(ov::keys::kCompress) == "lzo-adaptive" && p.settings.get(ov::keys::kAllowCompression) == "yes");
+    CHECK(secrets["tls_auth"] == key);
+  }
+  {
+    const std::string c = "remote 192.0.2.9\ndev-type tap\ndev vpn0\ncomp-lzo yes\ncomp-noadapt\nroute-gateway dhcp\n";
+    VpnProfile p(a);
+    std::map<std::string, std::string> secrets;
+    CHECK(ov::import_openvpn_config(sv(c), &p, sink, &secrets, &why));
+    CHECK(p.settings.get(ov::keys::kDev) == "tap" && p.settings.get(ov::keys::kCompress) == "lzo" && p.settings.get(ov::keys::kRouteGateway) == "dhcp");
+  }
+  for (const char* bad : {"remote a\nsecret\n", "remote a\nsecret [inline] 2\n<secret>\nx\n</secret>\n", "remote a\n<secret>\nnot a key\n</secret>\nsecret [inline]\n",
+                          "remote a\nproto tcp\nfragment 1300\n", "remote a\nfragment 40\n", "remote a\ncipher none\n", "remote a\nallow-compression no\ncompress lz4\n",
+                          "remote a\ndev-type ppp\n", "remote a\nlladdr 01:00:00:00:00:01\n", "remote a\ntopology star\n", "remote a\nmssfix big\n"}) {
+    VpnProfile r(a);
+    std::map<std::string, std::string> secrets;
+    why.clear();
+    CHECK(!ov::import_openvpn_config(StringView(bad), &r, sink, &secrets, &why));
+    if (why.empty()) std::fprintf(stderr, "  no reason for: %s\n", bad);
+    CHECK(!why.empty());
+  }
+  // the secret line with AEAD is refused
+  {
+    const std::string c = "remote a\nsecret [inline]\ncipher AES-256-GCM\n<secret>\n" + key + "</secret>\n";
+    VpnProfile r(a);
+    std::map<std::string, std::string> secrets;
+    CHECK(!ov::import_openvpn_config(sv(c), &r, sink, &secrets, &why));
+  }
+}
+
 int main(int argc, char** argv) {
   const struct {
     const char* name;
@@ -2156,7 +3201,16 @@ int main(int argc, char** argv) {
                {"identity", test_server_identity},
                {"tampering", test_tampering},
                {"timeouts", test_timeouts},
-               {"proxies", test_proxies}};
+               {"proxies", test_proxies},
+               {"compression-units", test_compression_units},
+               {"fragment-units", test_fragment_units},
+               {"static-units", test_static_key_units},
+               {"ethernet-units", test_ethernet_units},
+               {"import-data", test_import_data_options},
+               {"compression", test_compression_tunnel},
+               {"fragment", test_fragment_tunnel},
+               {"static", test_static_tunnel},
+               {"tap", test_tap_tunnel}};
   for (const auto& t : tests)
     if (argc < 2 || std::strcmp(argv[1], t.name) == 0) t.run();
   if (g_failures) {

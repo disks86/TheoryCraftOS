@@ -31,7 +31,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2 |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2) | |
@@ -44,10 +44,14 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
 
-- **OpenVPN:** layer-2 (`dev tap`), static-key mode, `fragment`, `<connection>` blocks, PKCS #11/#12 and other external keys, and
-  directives that name other files are refused at import, saying which. NTLM proxy authentication fails with Unsupported. Nothing is
-  compressed on the way out (incoming LZ4 and LZO is decompressed). WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
-  are not spoken.
+- **OpenVPN:** `<connection>` blocks, PKCS #11/#12 and other external keys, and directives that name other files are refused at import,
+  saying which. NTLM proxy authentication fails with Unsupported. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
+  are not spoken. What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive)
+  under 2.6's `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes
+  compression the profile does not allow is refused); `fragment` with mssfix following it; static-key mode (`secret`, CBC ciphers or
+  `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside the tunnel: a stable locally administered MAC address,
+  ARP and neighbor discovery, and the address from the push or, for `server-bridge`, from DHCP over the tunnel. Bridging the tap to a
+  local network interface is not offered: the stack only sees IP packets.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5
