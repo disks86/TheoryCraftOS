@@ -56,6 +56,7 @@ constexpr const char* kPresharedKey = "psk";             // IPsec's pre-shared k
 constexpr const char* kKeyPassword = "key_password";     // what an encrypted PEM private key is opened with
 constexpr const char* kTlsAuthKey = "tls_auth";          // OpenVPN's tls-auth / tls-crypt / tls-crypt-v2 key (the static key file's text)
 constexpr const char* kProxyPassword = "proxy_password";
+constexpr const char* kPkcs12 = "pkcs12";                 // a PKCS #12 bundle (base64): this computer's certificate, its key, CA certificates
 }  // namespace secrets
 
 class VpnSettings {

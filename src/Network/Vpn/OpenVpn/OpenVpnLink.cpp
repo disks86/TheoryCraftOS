@@ -18,13 +18,15 @@
 
 #include "Network/Vpn/OpenVpn/OpenVpnLink.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/X509.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
+#include "Network/Vpn/MsChapV2.hpp"
 #include "Network/Vpn/OpenVpn/OpenVpnProtocol.hpp"
 
 namespace network::vpn::openvpn {
 
 namespace {
-constexpr uint32_t kProxyTimeoutMs = 30000, kMaxProxyReply = 8192;
+constexpr uint32_t kMaxProxyReply = 8192;
 
 bool append_ipv4(String* out, Ipv4Address a) {
   for (int i = 0; i < 4; ++i)
@@ -80,10 +82,162 @@ void md5_hex(const StringView* parts, int count, char out[33]) {
   out[32] = 0;
   ByteView(digest).fill(0);
 }
+
+// ---- NTLM (MS-NLMP), as OpenVPN's ntlm.c speaks it
+
+// NEGOTIATE: the signature, type 1, flags NEGOTIATE_OEM | NEGOTIATE_NTLM (0x00000202), no domain or workstation.
+constexpr uint8_t kNtlmNegotiate[] = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0, 1, 0, 0, 0, 0x02, 0x02, 0, 0};
+constexpr uint8_t kNtlmSignature[] = {'N', 'T', 'L', 'M', 'S', 'S', 'P', 0};
+constexpr uint32_t kNtlmTargetInfoFlag = 0x00800000;   // NTLMSSP_NEGOTIATE_TARGET_INFO
+constexpr uint64_t kFiletimeAt1970 = 11644473600ull;   // seconds from 1601-01-01 to 1970-01-01
+
+uint32_t le16(ConstByteView v, uint64_t at) { return static_cast<uint32_t>(v[at]) | static_cast<uint32_t>(v[at + 1]) << 8; }
+uint32_t le32(ConstByteView v, uint64_t at) { return le16(v, at) | le16(v, at + 2) << 16; }
+bool put_le16(ByteBuffer* b, uint32_t v) { return b->put8(static_cast<uint8_t>(v)) && b->put8(static_cast<uint8_t>(v >> 8)); }
+bool put_le32(ByteBuffer* b, uint32_t v) { return put_le16(b, v & 0xFFFF) && put_le16(b, v >> 16); }
+
+// UTF-8 text as UTF-16LE (surrogate pairs above U+FFFF). False if it is not valid UTF-8 or memory ran out.
+[[nodiscard]] bool append_utf16le(StringView text, ByteBuffer* out) {
+  const ConstByteView b = text.bytes();
+  for (uint64_t i = 0; i < b.size();) {
+    const uint8_t c = b[i];
+    uint32_t code = 0, extra = 0;
+    if (c < 0x80) code = c;
+    else if ((c & 0xE0) == 0xC0) code = c & 0x1F, extra = 1;
+    else if ((c & 0xF0) == 0xE0) code = c & 0x0F, extra = 2;
+    else if ((c & 0xF8) == 0xF0) code = c & 0x07, extra = 3;
+    else [[unlikely]] return false;
+    if (extra > b.size() - i - 1) [[unlikely]] return false;
+    for (uint32_t k = 1; k <= extra; ++k) {
+      if ((b[i + k] & 0xC0) != 0x80) [[unlikely]] return false;
+      code = code << 6 | (b[i + k] & 0x3F);
+    }
+    static constexpr uint32_t kMinimum[4] = {0, 0x80, 0x800, 0x10000};
+    if (code < kMinimum[extra] || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) [[unlikely]] return false;
+    i += 1 + extra;
+    if (code >= 0x10000) {
+      const uint32_t v = code - 0x10000;
+      if (!put_le16(out, 0xD800 + (v >> 10)) || !put_le16(out, 0xDC00 + (v & 0x3FF))) [[unlikely]] return false;
+    } else if (!put_le16(out, code)) [[unlikely]] {
+      return false;
+    }
+  }
+  return true;
+}
+
+enum class NtlmResult : uint8_t { Ok, Malformed, BadText, Internal };
+
+// The AUTHENTICATE message answering the proxy's CHALLENGE `challenge_message` (already base64-decoded), into *out (binary).
+NtlmResult build_ntlm_authenticate(ConstByteView challenge_message, StringView user_name, StringView password, bool v2, const ProxySpec& proxy,
+                                   allocators::IAllocator& allocator, ByteBuffer* out) {
+  if (challenge_message.size() < 32 || !challenge_message.first(8).equals(ConstByteView(kNtlmSignature)) || le32(challenge_message, 8) != 2) [[unlikely]]
+    return NtlmResult::Malformed;
+  const ConstByteView server_challenge = challenge_message.subview(24, 8);
+  const uint32_t flags = le32(challenge_message, 20);
+  ConstByteView target_info;
+  if ((flags & kNtlmTargetInfoFlag) && challenge_message.size() >= 48) {
+    const uint64_t length = le16(challenge_message, 40), offset = le32(challenge_message, 44);
+    if (offset > challenge_message.size() || length > challenge_message.size() - offset) [[unlikely]] return NtlmResult::Malformed;
+    target_info = challenge_message.subview(offset, length);
+  }
+  // "DOMAIN\user"
+  StringView domain, user = user_name;
+  const uint64_t slash = user_name.find('\\');
+  if (slash != StringView::npos) {
+    domain = user_name.substr(0, slash);
+    user = user_name.substr(slash + 1);
+  }
+  if (user.size() > 255 || domain.size() > 255) [[unlikely]] return NtlmResult::BadText;
+  uint8_t nt_hash[16];
+  if (!mschapv2::nt_password_hash(password, nt_hash)) [[unlikely]] return NtlmResult::BadText;
+  ByteBuffer response(allocator);
+  bool ok = true;
+  if (v2) {
+    // NTOWFv2 = HMAC-MD5(NT hash, UNICODE(uppercase(user) + domain)); the user is uppercased in ASCII, as OpenVPN does
+    ByteBuffer identity(allocator);
+    String upper(allocator);
+    for (char c : user) ok = ok && upper.push_back(c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c);
+    ok = ok && append_utf16le(upper.view(), &identity) && append_utf16le(domain, &identity);
+    if (!ok) [[unlikely]] {
+      ByteView(nt_hash).fill(0);
+      return NtlmResult::BadText;
+    }
+    uint8_t v2_hash[16];
+    crypto::hmac(crypto::HashKind::Md5, ConstByteView(nt_hash), identity.view(), v2_hash);
+    // the blob: 1 1 0 0, 4 reserved, the time (FILETIME), the client challenge, 4 reserved, the target information, 4 reserved
+    uint64_t filetime = 0;
+    bool have_time = false;
+    for (uint64_t at = 0; at + 4 <= target_info.size();) {   // MsvAvTimestamp (7): the proxy's own time, when it gave it
+      const uint32_t id = le16(target_info, at), length = le16(target_info, at + 2);
+      if (id == 0 || length > target_info.size() - at - 4) break;
+      if (id == 7 && length == 8) {
+        filetime = static_cast<uint64_t>(le32(target_info, at + 4)) | static_cast<uint64_t>(le32(target_info, at + 8)) << 32;
+        have_time = true;
+      }
+      at += 4 + length;
+    }
+    if (!have_time) filetime = ((proxy.wall_clock ? proxy.wall_clock(proxy.wall_clock_context) : 0) + kFiletimeAt1970) * 10000000ull;
+    uint8_t client_challenge[8] = {};
+    if (!proxy.random || !proxy.random->fill(ByteView(client_challenge))) [[unlikely]] {
+      ByteView(nt_hash).fill(0);
+      ByteView(v2_hash).fill(0);
+      return NtlmResult::Internal;
+    }
+    ByteBuffer blob(allocator), proved(allocator);
+    ok = blob.put8(1) && blob.put8(1) && blob.put_zeros(6) && put_le32(&blob, static_cast<uint32_t>(filetime)) && put_le32(&blob, static_cast<uint32_t>(filetime >> 32)) &&
+         blob.append(ConstByteView(client_challenge)) && blob.put_zeros(4) && blob.append(target_info) && blob.put_zeros(4);
+    ok = ok && proved.append(server_challenge) && proved.append(blob.view());
+    uint8_t proof[16] = {};
+    if (ok) crypto::hmac(crypto::HashKind::Md5, ConstByteView(v2_hash), proved.view(), proof);
+    ok = ok && response.append(ConstByteView(proof)) && response.append(blob.view());
+    ByteView(v2_hash).fill(0);
+  } else {
+    // NTLMv1: the challenge DES-encrypted under the three 7-byte thirds of the zero-padded NT hash
+    uint8_t challenge[8], nt_response[24];
+    ByteView(challenge).copy_from(server_challenge);
+    mschapv2::challenge_response(challenge, nt_hash, nt_response);
+    ok = response.append(ConstByteView(nt_response));
+  }
+  ByteView(nt_hash).fill(0);
+  if (!ok || response.size() > 0xFFFF) [[unlikely]] return NtlmResult::Internal;
+  // signature, type 3, six security buffers (LM, NT, domain, user, workstation, session key), the flags, then the payload at 64
+  const uint32_t nt_at = 64, domain_at = nt_at + static_cast<uint32_t>(response.size()), user_at = domain_at + static_cast<uint32_t>(domain.size()),
+                 end = user_at + static_cast<uint32_t>(user.size());
+  const auto buffer = [&](uint32_t length, uint32_t offset) { return put_le16(out, length) && put_le16(out, length) && put_le32(out, offset); };
+  out->clear();
+  ok = out->append(ConstByteView(kNtlmSignature)) && put_le32(out, 3) && buffer(0, end) && buffer(static_cast<uint32_t>(response.size()), nt_at) &&
+       buffer(static_cast<uint32_t>(domain.size()), domain_at) && buffer(static_cast<uint32_t>(user.size()), user_at) && buffer(0, end) && buffer(0, end) &&
+       put_le32(out, 0x00000202) && out->append(response.view()) && out->append(domain.bytes()) && out->append(user.bytes());
+  response.writable_view().fill(0);
+  return ok ? NtlmResult::Ok : NtlmResult::Internal;
+}
+
+// A response's Content-Length (0 when it has none or it is not a number).
+uint64_t content_length(StringView headers) {
+  StringView line;
+  while (headers.next_token('\n', &line)) {
+    StringView name, value;
+    uint64_t n = 0;
+    if (line.trimmed().split_once(':', &name, &value) && name.trimmed().equals_ignore_case("Content-Length") && value.trimmed().parse_uint(&n)) return n;
+  }
+  return 0;
+}
+
+// The token of a "Proxy-Authenticate: NTLM <base64>" header, empty if there is none.
+StringView ntlm_token(StringView headers) {
+  StringView line;
+  while (headers.next_token('\n', &line)) {
+    StringView name, value;
+    if (!line.trimmed().split_once(':', &name, &value) || !name.trimmed().equals_ignore_case("Proxy-Authenticate")) continue;
+    value = value.trimmed();
+    if (value.size() > 5 && value.substr(0, 5).equals_ignore_case("NTLM ")) return value.substr(5).trimmed();
+  }
+  return StringView();
+}
 }  // namespace
 
 Link::Link(INetworkStack& stack, allocators::IAllocator& allocator)
-    : stack_(stack), allocator_(allocator), host_(allocator), in_(allocator), http_challenge_(allocator) {}
+    : stack_(&stack), allocator_(allocator), host_(allocator), in_(allocator), http_challenge_(allocator) {}
 
 Link::~Link() {
   if (tcp_socket_) tcp_socket_->abort();
@@ -122,7 +276,7 @@ bool Link::open(const IpAddress& server, uint16_t port, bool tcp, const ProxySpe
   status_ = Status::Connecting;
   const bool via_tcp = tcp || proxy.kind != ProxyKind::None;   // (SOCKS UDP ASSOCIATE keeps a TCP connection to the proxy)
   if (!via_tcp) {
-    udp_ = stack_.udp_open_families(0, server.v6 ? IpFamilies::V6 : IpFamilies::V4);
+    udp_ = stack_->udp_open_families(0, server.v6 ? IpFamilies::V6 : IpFamilies::V4);
     if (!udp_) [[unlikely]] {
       fail("no UDP socket could be opened", TunnelError::Internal);
       return false;
@@ -131,7 +285,7 @@ bool Link::open(const IpAddress& server, uint16_t port, bool tcp, const ProxySpe
     status_ = Status::Ready;
     return true;
   }
-  tcp_socket_ = stack_.tcp_open();
+  tcp_socket_ = stack_->tcp_open();
   const IpAddress target = proxy.kind == ProxyKind::None ? server : proxy.address;
   const uint16_t target_port = proxy.kind == ProxyKind::None ? port : proxy.port;
   if (!tcp_socket_ || !tcp_socket_->connect_ip(target, target_port)) [[unlikely]] {
@@ -161,7 +315,7 @@ void Link::close() {
 void Link::poll(uint64_t now_ms) {
   if (status_ != Status::Connecting) return;
   advance(now_ms);
-  if (status_ == Status::Connecting && now_ms - started_ms_ > kProxyTimeoutMs) {
+  if (status_ == Status::Connecting && now_ms > started_ms_ && now_ms - started_ms_ > connect_timeout_ms_) {
     fail(proxy_.kind == ProxyKind::None ? "the server did not accept the TCP connection" : "the proxy did not answer", TunnelError::Unreachable);
   }
 }
@@ -181,7 +335,6 @@ void Link::advance(uint64_t now_ms) {
     }
     if (proxy_.kind == ProxyKind::Http) {
       if (!send_http_connect()) [[unlikely]] return fail("out of memory", TunnelError::Internal);
-      phase_ = Phase::HttpConnect;
     } else {
       // methods: no authentication, and user name / password when there is one
       const uint8_t with[4] = {5, 2, 0, 2}, without[3] = {5, 1, 0};
@@ -200,6 +353,9 @@ void Link::advance(uint64_t now_ms) {
   switch (phase_) {
     case Phase::HttpConnect:
       handle_http_reply();
+      return;
+    case Phase::HttpNtlmChallenge:
+      handle_ntlm_challenge();
       return;
     case Phase::SocksGreeting: {
       if (got.size() < 2) return;
@@ -267,7 +423,7 @@ void Link::advance(uint64_t now_ms) {
         // UDP ASSOCIATE: datagrams go to the relay the proxy named (its own address if it named 0.0.0.0)
         relay_ = bound.is_unspecified() ? proxy_.address : bound;
         relay_port_ = bound_port;
-        udp_ = stack_.udp_open_families(0, relay_.v6 ? IpFamilies::V6 : IpFamilies::V4);
+        udp_ = stack_->udp_open_families(0, relay_.v6 ? IpFamilies::V6 : IpFamilies::V4);
         if (!udp_) [[unlikely]] return fail("no UDP socket could be opened", TunnelError::Internal);
         in_.clear();
       } else {
@@ -290,9 +446,30 @@ bool Link::send_http_connect() {
   String request(allocator_);
   bool ok = request.append("CONNECT ") && request.append(host_.view()) && request.push_back(':') && request.append_uint(port_) && request.append(" HTTP/1.0\r\nHost: ") &&
             request.append(host_.view()) && request.push_back(':') && request.append_uint(port_) && request.append("\r\nUser-Agent: OpenVPN\r\n");
-  if (ok && !proxy_.user.empty() && !http_challenge_.empty()) {
-    const StringView challenge = http_challenge_.view();
-    if (challenge.size() >= 6 && challenge.substr(0, 6).equals_ignore_case("Digest")) {
+  // what to sign in with: the configured method, or (auto) what the proxy asked for last time
+  const StringView challenge = http_challenge_.view();
+  const bool asked_digest = challenge.size() >= 6 && challenge.substr(0, 6).equals_ignore_case("Digest");
+  enum class Scheme : uint8_t { None, Basic, Digest, Ntlm1, Ntlm2 } scheme = Scheme::None;
+  if (!proxy_.user.empty()) {
+    switch (proxy_.http_auth) {
+      case HttpProxyAuth::None: break;
+      case HttpProxyAuth::Basic: scheme = Scheme::Basic; break;
+      case HttpProxyAuth::Ntlm: scheme = Scheme::Ntlm1; break;
+      case HttpProxyAuth::Ntlm2: scheme = Scheme::Ntlm2; break;
+      case HttpProxyAuth::Auto:
+      case HttpProxyAuth::AutoNoCleartext:
+        scheme = asked_digest ? Scheme::Digest : challenge.equals_ignore_case("NTLM") ? Scheme::Ntlm2 : challenge.equals_ignore_case("Basic") ? Scheme::Basic : Scheme::None;
+        break;
+    }
+  }
+  phase_ = Phase::HttpConnect;
+  if (ok && (scheme == Scheme::Ntlm1 || scheme == Scheme::Ntlm2)) {
+    // NTLM's NEGOTIATE; the CHALLENGE comes back on this connection
+    ntlm_v2_ = scheme == Scheme::Ntlm2;
+    ok = request.append("Proxy-Connection: Keep-Alive\r\nProxy-Authorization: NTLM ") && append_base64(ConstByteView(kNtlmNegotiate), &request) && request.append("\r\n");
+    phase_ = Phase::HttpNtlmChallenge;
+  } else if (ok && scheme != Scheme::None) {
+    if (scheme == Scheme::Digest) {
       // RFC 2617 Digest with MD5 (qop "auth" when offered)
       const StringView realm = challenge_parameter(challenge, "realm"), nonce = challenge_parameter(challenge, "nonce"),
                        opaque = challenge_parameter(challenge, "opaque"), qop = challenge_parameter(challenge, "qop");
@@ -352,33 +529,43 @@ bool Link::handle_http_reply() {
     return false;
   }
   if (code == 407) {
-    // Proxy-Authenticate: take a Digest challenge over a Basic one
-    StringView headers = text.substr(0, end), line;
-    bool digest = false;
-    while (headers.next_token('\n', &line)) {
-      StringView name, value;
-      if (!line.trimmed().split_once(':', &name, &value) || !name.trimmed().equals_ignore_case("Proxy-Authenticate")) continue;
-      value = value.trimmed();
-      const bool is_digest = value.size() >= 6 && value.substr(0, 6).equals_ignore_case("Digest");
-      const bool is_basic = value.size() >= 5 && value.substr(0, 5).equals_ignore_case("Basic");
-      if (is_digest && !digest) {
-        digest = true;
-        if (!http_challenge_.assign(value)) [[unlikely]] return false;
-      } else if (is_basic && !digest) {
-        if (!http_challenge_.assign("Basic")) [[unlikely]] return false;
-      } else if (!is_digest && !is_basic && http_challenge_.empty()) {
-        if (!http_challenge_.assign(value)) [[unlikely]] return false;
-      }
-    }
-    const StringView scheme = http_challenge_.view();
-    if (!(scheme.starts_with("Digest") || scheme.starts_with("digest") || scheme.equals_ignore_case("Basic"))) {
-      fail("the HTTP proxy wants an authentication method that is not supported (only Basic and Digest are)", TunnelError::Unsupported);
+    if (proxy_.http_auth == HttpProxyAuth::None) {
+      fail("the HTTP proxy wants a sign-in, and the configuration's http-proxy says none", TunnelError::Authentication);
       return false;
     }
     if (http_sent_credentials_) {
       fail("the HTTP proxy refused the user name or password", TunnelError::Authentication);
       return false;
     }
+    // Proxy-Authenticate: Digest over NTLM over Basic
+    StringView headers = text.substr(0, end), line;
+    int best = 0;   // 3 Digest, 2 NTLM, 1 Basic
+    http_challenge_.clear();
+    String other(allocator_);
+    while (headers.next_token('\n', &line)) {
+      StringView name, value;
+      if (!line.trimmed().split_once(':', &name, &value) || !name.trimmed().equals_ignore_case("Proxy-Authenticate")) continue;
+      value = value.trimmed();
+      const bool is_digest = value.size() >= 6 && value.substr(0, 6).equals_ignore_case("Digest");
+      const bool is_ntlm = value.equals_ignore_case("NTLM") || (value.size() > 5 && value.substr(0, 5).equals_ignore_case("NTLM "));
+      const bool is_basic = value.size() >= 5 && value.substr(0, 5).equals_ignore_case("Basic");
+      const int rank = is_digest ? 3 : is_ntlm ? 2 : is_basic ? 1 : 0;
+      if (rank > best) {
+        best = rank;
+        if (!http_challenge_.assign(is_digest ? value : is_ntlm ? StringView("NTLM") : StringView("Basic"))) [[unlikely]] return false;
+      } else if (rank == 0 && other.empty() && !other.assign(value)) [[unlikely]] {
+        return false;
+      }
+    }
+    if (best == 0) {
+      fail("the HTTP proxy wants an authentication method that is not supported (Basic, Digest and NTLM are)", TunnelError::Unsupported);
+      return false;
+    }
+    if (best == 1 && proxy_.http_auth == HttpProxyAuth::AutoNoCleartext) {
+      fail("the HTTP proxy wants Basic authentication, which sends the password in the clear (auto-nct does not allow it)", TunnelError::Unsupported);
+      return false;
+    }
+    // (a new connection signs in with it: the tunnel opens the link again, with the user name and password)
     wants_credentials_ = true;
     fail("the HTTP proxy wants a user name and password", TunnelError::Authentication);
     return false;
@@ -394,6 +581,89 @@ bool Link::handle_http_reply() {
   if (!in_.append(rest_bytes.view())) [[unlikely]] return false;
   phase_ = Phase::Open;
   status_ = Status::Ready;
+  return true;
+}
+
+bool Link::handle_ntlm_challenge() {
+  // the proxy's answer to NEGOTIATE, its body read and skipped (the connection goes on)
+  const StringView text(in_.view());
+  const uint64_t end = text.find(StringView("\r\n\r\n"));
+  if (end == StringView::npos) return true;
+  const StringView headers = text.substr(0, end);
+  const uint64_t body = content_length(headers);
+  if (body > kMaxProxyReply) [[unlikely]] {
+    fail("the proxy's answer is too long", TunnelError::Protocol);
+    return false;
+  }
+  if (in_.size() - end - 4 < body) return true;   // (the rest of the body is still to come)
+  StringView status_line = headers.substr(0, headers.find(StringView("\r\n"))), version, rest, code_text;
+  uint64_t code = 0;
+  if (!status_line.split_once(' ', &version, &rest) || !version.starts_with("HTTP/")) [[unlikely]] {
+    fail("the HTTP proxy's answer is not HTTP", TunnelError::Protocol);
+    return false;
+  }
+  if (!rest.split_once(' ', &code_text, &rest)) code_text = rest;
+  if (!code_text.parse_uint(&code)) [[unlikely]] {
+    fail("the HTTP proxy's answer is not HTTP", TunnelError::Protocol);
+    return false;
+  }
+  if (code >= 200 && code <= 299) {   // (it let the connection through without a sign-in)
+    phase_ = Phase::HttpConnect;
+    return handle_http_reply();
+  }
+  if (code != 407) [[unlikely]] {
+    fail("the HTTP proxy refused to connect to the server", TunnelError::Unreachable);
+    return false;
+  }
+  const StringView token = ntlm_token(headers);
+  if (token.empty()) [[unlikely]] {
+    fail("the HTTP proxy did not answer the NTLM sign-in with a challenge", TunnelError::Authentication);
+    return false;
+  }
+  uint8_t decoded[2048];
+  const int64_t n = crypto::base64_decode(token.data(), token.size(), decoded, sizeof decoded);
+  if (n < 0) [[unlikely]] {
+    fail("the HTTP proxy's NTLM challenge is malformed", TunnelError::Protocol);
+    return false;
+  }
+  ByteBuffer challenge(allocator_), rest_bytes(allocator_);
+  if (!challenge.append(ConstByteView(decoded, static_cast<uint64_t>(n))) || !rest_bytes.append(in_.view().subview(end + 4 + body))) [[unlikely]] {
+    fail("out of memory", TunnelError::Internal);
+    return false;
+  }
+  in_.clear();
+  if (!in_.append(rest_bytes.view())) [[unlikely]] {
+    fail("out of memory", TunnelError::Internal);
+    return false;
+  }
+  return send_ntlm_authenticate(challenge.view());
+}
+
+bool Link::send_ntlm_authenticate(ConstByteView challenge_message) {
+  ByteBuffer message(allocator_);
+  const NtlmResult result = build_ntlm_authenticate(challenge_message, proxy_.user, proxy_.password, ntlm_v2_, proxy_, allocator_, &message);
+  if (result != NtlmResult::Ok) [[unlikely]] {
+    message.writable_view().fill(0);
+    if (result == NtlmResult::Malformed) fail("the HTTP proxy's NTLM challenge is malformed", TunnelError::Protocol);
+    else if (result == NtlmResult::BadText) fail("the proxy user name or password cannot be used with NTLM (not UTF-8, or too long)", TunnelError::Configuration);
+    else fail("out of memory or random numbers", TunnelError::Internal);
+    return false;
+  }
+  String request(allocator_);
+  bool ok = request.append("CONNECT ") && request.append(host_.view()) && request.push_back(':') && request.append_uint(port_) && request.append(" HTTP/1.0\r\nHost: ") &&
+            request.append(host_.view()) && request.push_back(':') && request.append_uint(port_) &&
+            request.append("\r\nUser-Agent: OpenVPN\r\nProxy-Connection: Keep-Alive\r\nProxy-Authorization: NTLM ") && append_base64(message.view(), &request) &&
+            request.append("\r\n\r\n");
+  message.writable_view().fill(0);
+  const ConstByteView bytes = request.view().bytes();
+  ok = ok && tcp_socket_->send(bytes) == bytes.size();
+  for (uint64_t i = 0; i < request.size(); ++i) request.set(i, 0);
+  if (!ok) [[unlikely]] {
+    fail("the proxy connection has no room", TunnelError::Internal);
+    return false;
+  }
+  http_sent_credentials_ = true;
+  phase_ = Phase::HttpConnect;
   return true;
 }
 

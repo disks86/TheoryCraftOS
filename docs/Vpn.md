@@ -31,7 +31,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | Type | Transport | Sign in | Notes |
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
-| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP or SOCKS 5 proxy | certificate, user and password, challenge/response, auth-token | `.ovpn` import; tls-auth, tls-crypt, tls-crypt-v2; LZ4 / LZO, fragment, static key, dev tap |
+| OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify; LZ4 / LZO, fragment, static key, dev tap |
 | IKEv2/IPsec | UDP 500/4500 | certificate, EAP-MSCHAPv2, EAP-TLS (TLS 1.2 and 1.3), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE, redirects, IPComp |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
@@ -45,14 +45,22 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
 
 ### What is not supported, and what happens instead
 
-- **OpenVPN:** `<connection>` blocks, PKCS #11/#12 and other external keys, and directives that name other files are refused at import,
-  saying which. NTLM proxy authentication fails with Unsupported. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1
-  are not spoken. What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive)
-  under 2.6's `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes
-  compression the profile does not allow is refused); `fragment` with mssfix following it; static-key mode (`secret`, CBC ciphers or
-  `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside the tunnel: a stable locally administered MAC address,
-  ARP and neighbor discovery, and the address from the push or, for `server-bridge`, from DHCP over the tunnel. Bridging the tap to a
-  local network interface is not offered: the stack only sees IP packets.
+- **OpenVPN:** PKCS #11 and other external keys (`pkcs11-*`, `cryptoapicert`, `management-external-key`) are refused at import, saying
+  which. Files a configuration names (`ca`, `cert`, `key`, `pkcs12`, `secret`, `tls-auth`, `tls-crypt`, `auth-user-pass`, `askpass`,
+  `crl-verify`, ...) are read at import, relative to the `.ovpn`'s folder, and kept in the profile and the vault; a missing one is an
+  error that names it, and a later change to the file is not seen. `crl-verify ... dir` is refused. `<connection>` blocks may not carry
+  their own proxy sign-in file, and `connect-retry-max` defaults to 1 (each server once per connection attempt; the manager reconnects)
+  instead of OpenVPN's unlimited. In static-key mode the tunnel is up at once, so only `ping-restart` moves it to the next server.
+  `tls-groups` is not used to narrow the key exchange (X25519, P-256 and P-384 are always offered), and `tls-cipher` restricts only the
+  TLS 1.2 suites it names (OpenSSL keywords and `!` exclusions mean no restriction). Scripts (`up`, `down`, ...), `local`/`lport` and
+  unknown options are left out with a note. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1 are not spoken.
+  What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive) under 2.6's
+  `allow-compression` rules (by default only decompression when the profile compresses, and a server that pushes compression the
+  profile does not allow is refused); `fragment` with mssfix following it (each `<connection>` may have its own `fragment`, `mssfix`
+  and `tun-mtu`); static-key mode (`secret`, CBC ciphers or `none`, packet-id replay protection, OCC); and `dev tap`, which stays inside
+  the tunnel: a stable locally administered MAC address, ARP and neighbor discovery, and the address from the push or, for
+  `server-bridge`, from DHCP over the tunnel. Bridging the tap to a local network interface is not offered: the stack only sees IP
+  packets.
 - **IKEv2:** redirects (RFC 5685, on unless `redirect` is 0) are followed in IKE_SA_INIT (only with this end's nonce), in IKE_AUTH
   (only after the server's AUTH checks out) and while connected; the new gateway must prove the configured identity, a name is
   looked up over the physical networks, the manager keeps the new server out of the tunnel instead of the old one, and more than 5

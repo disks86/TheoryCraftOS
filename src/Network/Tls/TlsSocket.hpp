@@ -65,6 +65,8 @@ struct TlsConfig {
   // printers and file servers - that offer nothing else.
   bool allow_cbc_suites = true;
   bool require_extended_master_secret = false; // TLS 1.2: refuse servers that do not do RFC 7627
+  // Only these cipher suites (TLS numbers) are offered and taken, of the ones above (empty: all of them). Must outlive the socket.
+  ArrayView<const uint16_t> suites;
   uint32_t min_rsa_bits = 2048;
   bool allow_sha1_certificates = false;
   uint32_t handshake_timeout_ms = 30000;
@@ -126,6 +128,10 @@ class TlsSocket final : public ITcpSocket {
   bool encrypt_then_mac() const { return etm_; }   // TLS 1.2 CBC: the MAC covers the ciphertext
   // The server's certificate (DER) once the handshake is done: what a program that pins certificates compares.
   ConstByteView server_certificate() const { return server_certificate_.view(); }
+  // Every certificate the server presented (DER), in the order it sent them: index 0 is server_certificate(), then whatever intermediates
+  // it sent. Empty past the end, before the handshake is done, and after a resumption.
+  uint32_t server_chain_length() const;
+  ConstByteView server_chain_certificate(uint32_t index) const;
   // The server asked for a certificate and was sent ours (with a CertificateVerify).
   bool client_certificate_sent() const { return client_certificate_sent_; }
   // Keying material for `label` (RFC 5705 for TLS 1.2, RFC 8446 7.5 for 1.3) into `out`, once the handshake is done. `use_context` false: no
@@ -159,6 +165,7 @@ class TlsSocket final : public ITcpSocket {
   bool on_hello_retry_request(ConstByteView body, ConstByteView whole, uint16_t suite_id, uint16_t group, ConstByteView cookie);
   bool derive_handshake_keys_13(ConstByteView shared);
   bool on_encrypted_extensions(ConstByteView body);
+  bool suite_allowed(uint16_t id) const;
   bool on_certificate(ConstByteView body, bool tls13);
   bool on_certificate_verify(ConstByteView body);
   bool on_finished_13(ConstByteView body, ConstByteView whole);
@@ -191,6 +198,8 @@ class TlsSocket final : public ITcpSocket {
 
   UniquePointer<Handshake> hs_;
   ByteBuffer server_certificate_;
+  ByteBuffer presented_chain_;   // the server's certificates as the Certificate message lists them: a u24 length, then the DER, each
+  ByteBuffer server_chain_;      // presented_chain_ once the handshake is done
   const tls::CipherSuite* suite_ = nullptr;
   bool tls13_ = false, ems_ = false, etm_ = false;
   char alpn_selected_[32] = {};

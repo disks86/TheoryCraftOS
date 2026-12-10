@@ -56,7 +56,11 @@ struct SecretCollector {
   }
 };
 
-bool import_vpn_config(allocators::IAllocator& allocator, StringView file_name, StringView text, VpnProfile* out, List<VpnImportedSecret>* secrets, String* why, String* notes) {
+bool import_vpn_config(allocators::IAllocator& allocator, StringView file_path, StringView text, const IVpnImportFiles* files, VpnProfile* out,
+                       List<VpnImportedSecret>* secrets, String* why, String* notes) {
+  StringView file_name = file_path;
+  const uint64_t slash = file_name.rfind('/');
+  if (slash != StringView::npos) file_name = file_name.substr(slash + 1);
   secrets->clear();
   notes->clear();
   SecretCollector collector{allocator, secrets};
@@ -66,7 +70,7 @@ bool import_vpn_config(allocators::IAllocator& allocator, StringView file_name, 
       good = import_wireguard_config(text, out, &SecretCollector::take, &collector, why, notes);
       break;
     case ConfigFormat::OpenVpn:
-      good = openvpn::import_openvpn_config(text, out, &SecretCollector::take, &collector, why);
+      good = openvpn::import_openvpn_config(text, file_path, files, out, &SecretCollector::take, &collector, why, notes);
       break;
     case ConfigFormat::Unknown:
       static_cast<void>(why->assign("The file is not a VPN configuration that can be read: a WireGuard .conf or an OpenVPN .ovpn file."));

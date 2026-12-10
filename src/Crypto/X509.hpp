@@ -22,7 +22,11 @@
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Rsa.hpp"
+#include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
+#include "Utility/ByteBuffer.hpp"
+#include "Utility/StringView.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace crypto {
 
@@ -32,8 +36,8 @@ namespace crypto {
 // What is checked: the signatures along the chain (RSA PKCS#1 v1.5 and PSS, ECDSA on P-256 / P-384; SHA-256/384/512, SHA-1 only if the
 // options allow it), validity dates, that issuers are CAs with the keyCertSign usage and a path length that is not exceeded, the leaf's
 // extended key usage, and the host name or IP address against the subject alternative names. Critical extensions that are not understood
-// make a certificate invalid. Not checked: revocation (CRL, OCSP), name constraints (a certificate with that extension marked critical is
-// refused), certificate policies, Ed25519 / RSA-PSS keys.
+// make a certificate invalid. Not checked by verify_chain: revocation (check_revocation() below does CRLs; OCSP is not done), name
+// constraints (a certificate with that extension marked critical is refused), certificate policies, Ed25519 / RSA-PSS keys.
 
 enum class KeyType : uint8_t { Unsupported, Rsa, EcP256, EcP384 };
 enum class SignatureAlgorithm : uint8_t {
@@ -57,10 +61,14 @@ struct Certificate {
   bool has_key_usage = false;
   uint16_t key_usage = 0;              // bit n set when the KeyUsage bit n is (digitalSignature is bit 0, keyCertSign bit 5)
   bool has_ext_key_usage = false, server_auth = false;
+  ConstByteView ext_key_usage;         // the ExtKeyUsageSyntax SEQUENCE's content (the OIDs), empty if none
+  bool has_ns_cert_type = false;       // Netscape's certificate type extension (2.16.840.1.113730.1.1)
+  uint8_t ns_cert_type = 0;            // its first byte: 0x80 SSL client, 0x40 SSL server, 0x20 S/MIME, ...
   ConstByteView san;                   // the GeneralNames SEQUENCE's content, empty if none
   ConstByteView subject_key_id, authority_key_id;
+  ConstByteView crl_distribution_points;   // the CRLDistributionPoints SEQUENCE's content, empty if none
 
-  static constexpr uint16_t kDigitalSignature = 1 << 0, kKeyEncipherment = 1 << 2, kKeyAgreement = 1 << 4, kKeyCertSign = 1 << 5;
+  static constexpr uint16_t kDigitalSignature = 1 << 0, kKeyEncipherment = 1 << 2, kKeyAgreement = 1 << 4, kKeyCertSign = 1 << 5, kCrlSign = 1 << 6;
   bool self_issued() const;            // issuer name == subject name
 };
 
@@ -80,6 +88,13 @@ enum class CertStatus : uint8_t {
   HostnameMismatch,
   WeakKey,
   ChainTooLong,
+  // check_revocation()
+  Revoked,               // the issuer's CRL lists the certificate
+  NoCrl,                 // no CRL from the issuer that covers the certificate (or the ones there only cover some revocation reasons)
+  CrlExpired,            // the issuer's CRL is past its nextUpdate
+  CrlNotYetValid,        // the issuer's CRL has a thisUpdate in the future
+  CrlBadSignature,       // the issuer's CRL is not signed by the issuer's key
+  CrlSignNotAllowed,     // the issuer's key usage leaves out cRLSign
 };
 const char* cert_status_name(CertStatus s);
 
@@ -145,6 +160,56 @@ struct VerifyOptions {
 // Validates a chain as a TLS server sends it: certs[0] is the leaf, the others are intermediates in any order. The chain must end in a
 // certificate that is in `trust` (a self-signed server certificate that was added to the store as it is is accepted on its own).
 CertStatus verify_chain(const ConstByteView* certs, uint32_t count, const TrustStore& trust, const VerifyOptions& options, Certificate* leaf = nullptr);
+
+// ---- certificate revocation lists (RFC 5280 section 5)
+
+// A parsed CRL. It points into the DER it was parsed from, which must stay valid.
+struct Crl {
+  ConstByteView der, tbs, issuer;           // issuer: the Name as encoded
+  ConstByteView signature_algorithm;        // the AlgorithmIdentifier as encoded
+  ConstByteView signature;                  // the BIT STRING's bytes
+  SignatureAlgorithm sig_alg = SignatureAlgorithm::Unknown;
+  uint32_t version = 1;                     // 1 or 2
+  uint64_t this_update = 0, next_update = 0;   // seconds since 1970; next_update 0: the CRL has none
+  ConstByteView revoked;                    // the revokedCertificates SEQUENCE's content, empty if none
+  ConstByteView authority_key_id;           // the authorityKeyIdentifier's keyIdentifier, empty if none
+  bool delta = false;                       // deltaCRLIndicator: a delta CRL, not a complete one
+  // issuingDistributionPoint (RFC 5280 5.2.5)
+  bool has_idp = false;
+  ConstByteView idp_name;                   // its distributionPoint: the DistributionPointName element, empty if none
+  bool only_user = false, only_ca = false, only_attribute = false, indirect = false;
+  bool has_only_reasons = false;
+  uint16_t only_reasons = 0;                // ReasonFlags: bit n set when the ReasonFlags bit n is (keyCompromise is bit 1)
+  static constexpr uint16_t kAllReasons = 0x1fe;   // bits 1 (keyCompromise) to 8 (aACompromise)
+};
+
+// Parses one DER CertificateList. Malformed; UnknownCriticalExtension when the CRL or one of its entries has a critical extension that is
+// not handled (every field is still filled in: such a CRL cannot be used, as OpenSSL refuses it); or Ok. The critical CRL extensions
+// handled are issuingDistributionPoint, authorityKeyIdentifier and deltaCRLIndicator (OpenSSL's set); of entry extensions, certificateIssuer.
+CertStatus parse_crl(ConstByteView der, Crl* out);
+
+// Checks that `crl` was signed by the key in `issuer` (Ok, BadSignature, UnsupportedAlgorithm).
+CertStatus verify_crl_signature(const Crl& crl, const Certificate& issuer);
+
+// Checks `leaf`, issued by `issuer`, against the CRLs in `crls` (each one DER CertificateList), as OpenSSL does with X509_V_FLAG_CRL_CHECK
+// (the leaf only; the caller checks the chain). The CRLs that count are complete CRLs (delta CRLs are skipped) whose issuer name is the
+// leaf's issuer, whose authority key identifier (when both have one) is the issuer's subject key identifier, and whose issuing distribution
+// point (if any) covers the leaf: not onlyContainsAttributeCerts, not onlyContainsCACerts for a leaf that is no CA (onlyContainsUserCerts
+// for one that is), not an indirect CRL (not supported), and a distribution point name that one of the leaf's CRL distribution points
+// names (names compared as DER). Such a CRL must be signed by the issuer's key, the issuer's key usage (if any) must allow cRLSign, and with
+// `now` != 0 (seconds since 1970) it must be current (thisUpdate <= now <= nextUpdate).
+//   Revoked: a CRL that counts lists the leaf's serial number (an entry with the reason removeFromCRL does not count).
+//   Ok: the CRLs that count do not list it and together cover every revocation reason (onlySomeReasons and the reasons of the leaf's
+//       distribution point can each limit a CRL to some reasons).
+//   Otherwise why no usable CRL was found: CrlBadSignature, CrlSignNotAllowed, UnknownCriticalExtension, UnsupportedAlgorithm, Malformed,
+//   CrlExpired, CrlNotYetValid (in this order of precedence when several CRLs fail), or NoCrl.
+CertStatus check_revocation(const Certificate& leaf, const Certificate& issuer, const ConstByteView* crls, uint32_t count, uint64_t now);
+
+// Appends the decoded bytes of every "-----BEGIN <label>-----" ... "-----END <label>-----" block of a PEM text to `out`, in order. False
+// if a block is not valid base64 or memory ran out (`out` then holds the blocks before it). No block at all is true, with nothing added.
+[[nodiscard]] bool pem_blocks(StringView text, StringView label, allocators::IAllocator& allocator, List<UniquePointer<ByteBuffer>>* out);
+// pem_blocks() for "X509 CRL": the CRLs of a PEM file (what OpenVPN's crl-verify reads), each a DER CertificateList for check_revocation().
+[[nodiscard]] bool pem_crls(StringView text, allocators::IAllocator& allocator, List<UniquePointer<ByteBuffer>>* out);
 
 // Base64 (standard alphabet, whitespace skipped). Returns the decoded length, or -1 if the text is not valid base64 or `out` is too small.
 int64_t base64_decode(const char* text, uint64_t length, uint8_t* out, uint64_t capacity);

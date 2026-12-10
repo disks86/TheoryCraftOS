@@ -17,9 +17,16 @@
  */
 
 // How OpenVPN packets reach the server: UDP datagrams, or a TCP stream where each packet is preceded by its length (a big-endian u16), and
-// either of them through a proxy: an HTTP proxy's CONNECT (TCP only, with Basic or Digest authentication) or a SOCKS 5 proxy (RFC 1928:
+// either of them through a proxy: an HTTP proxy's CONNECT (TCP only, with Basic, Digest or NTLM authentication) or a SOCKS 5 proxy (RFC 1928:
 // CONNECT for TCP, UDP ASSOCIATE for UDP, with RFC 1929 user name and password authentication).
+//
+// NTLM is done as OpenVPN 2.6 does it (ntlm.c): a NEGOTIATE message (flags NEGOTIATE_OEM | NEGOTIATE_NTLM), the proxy's CHALLENGE on the same
+// connection (a 407 with "Proxy-Authenticate: NTLM <base64>", its body skipped), then the AUTHENTICATE message with the NT response only
+// (no LM response), the domain and user name as OEM text, and no workstation: NTLMv2 (MS-NLMP 3.3.2, the blob with the time and an 8-byte
+// client challenge and the proxy's target information) for "ntlm2" and for a proxy that asks for NTLM on its own, NTLMv1 (DESL of the NT
+// hash) for "ntlm". A user name "DOMAIN\user" names the domain.
 #pragma once
+#include "Crypto/Random.hpp"
 #include "Network/INetworkStack.hpp"
 #include "Network/Vpn/VpnTypes.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -29,11 +36,26 @@ namespace network::vpn::openvpn {
 
 enum class ProxyKind : uint8_t { None, Http, Socks5 };
 
+// How an HTTP proxy is signed in to (OpenVPN's http-proxy auth-method, and "auto" / "auto-nct").
+enum class HttpProxyAuth : uint8_t {
+  Auto,              // nothing until the proxy asks (407), then what it asks for: Digest, NTLM (v2) or Basic, in that order of preference
+  AutoNoCleartext,   // the same, except that Basic is refused (auto-nct)
+  None,              // never: a proxy that wants a sign-in fails the connection
+  Basic,             // Basic in the first request
+  Ntlm,              // NTLMv1 in the first request (OpenVPN's "ntlm")
+  Ntlm2,             // NTLMv2 in the first request (OpenVPN's "ntlm2")
+};
+
 struct ProxySpec {
   ProxyKind kind = ProxyKind::None;
   IpAddress address;
   uint16_t port = 0;
   StringView user, password;   // (borrowed) empty user: no credentials to offer
+  HttpProxyAuth http_auth = HttpProxyAuth::Auto;
+  // For NTLMv2: the client challenge, and the time in the blob when the proxy's target information has none (seconds since 1970; null: 0).
+  crypto::IRandom* random = nullptr;
+  uint64_t (*wall_clock)(void* context) = nullptr;
+  void* wall_clock_context = nullptr;
 };
 
 class Link {
@@ -51,6 +73,10 @@ class Link {
   [[nodiscard]] bool open(const IpAddress& server, uint16_t port, bool tcp, const ProxySpec& proxy, StringView server_host, uint64_t now_ms);
   // Advances the TCP connection and the proxy's handshake.
   void poll(uint64_t now_ms);
+  // The stack the next open() uses (another physical network, when the tunnel moved to a server that it reaches). Close first.
+  void set_stack(INetworkStack& stack) { stack_ = &stack; }
+  // How long a TCP connection (and a proxy's handshake) may take before the link fails as unreachable (default 30 s).
+  void set_connect_timeout(uint32_t ms) { connect_timeout_ms_ = ms ? ms : 30000; }
   Status status() const { return status_; }
   // Why it failed, and how the tunnel should report it.
   const char* failure() const { return failure_; }
@@ -73,15 +99,18 @@ class Link {
   uint32_t unsent() const;
 
  private:
-  enum class Phase : uint8_t { TcpConnecting, HttpConnect, SocksGreeting, SocksAuth, SocksRequest, Open };
+  enum class Phase : uint8_t { TcpConnecting, HttpConnect, HttpNtlmChallenge, SocksGreeting, SocksAuth, SocksRequest, Open };
   void fail(const char* why, TunnelError error);
   void advance(uint64_t now_ms);
   bool send_http_connect();
   bool handle_http_reply();
+  bool handle_ntlm_challenge();
+  bool send_ntlm_authenticate(ConstByteView challenge_message);
   bool send_socks_request();
   bool parse_socks_address(ConstByteView data, uint64_t at, IpAddress* address, uint16_t* port, uint64_t* end);
 
-  INetworkStack& stack_;
+  INetworkStack* stack_;
+  uint32_t connect_timeout_ms_ = 30000;
   allocators::IAllocator& allocator_;
   SharedPointer<IUdpSocket> udp_;
   SharedPointer<ITcpSocket> tcp_socket_;
@@ -96,8 +125,9 @@ class Link {
   TunnelError failure_error_ = TunnelError::None;
   uint64_t started_ms_ = 0;
   ByteBuffer in_;                // TCP bytes received and not yet taken
-  String http_challenge_;        // the HTTP proxy's Digest challenge, when it sent one
+  String http_challenge_;        // the HTTP proxy's Digest challenge, "Basic" or "NTLM" when it asked for one of those (kept across open())
   bool http_sent_credentials_ = false;
+  bool ntlm_v2_ = false;         // the NTLM sign-in under way is NTLMv2
 };
 
 }  // namespace network::vpn::openvpn
