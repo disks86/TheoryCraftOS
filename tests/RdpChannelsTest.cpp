@@ -2441,6 +2441,10 @@ void test_smart_cards() {
       }
     }
     CHECK(runs > 1000);
+  }
+  CHECK(a.live == 0);
+}
+
 // --- serial and parallel ports (MS-RDPESP) --------------------------------------------------------------------------------------------
 
 // The answers a redirected port gives.
