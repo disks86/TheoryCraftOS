@@ -101,6 +101,7 @@ build_one() {
         msxml3) imports="$imports oleaut32" ;;      # (BSTRs)
         mfplat) imports="$imports ole32 advapi32" ;;      # (COM's allocator, PROPVARIANTs and class objects; the registry of transforms)
         mf) imports="$imports mfplat ole32" ;;      # (the pipeline is built from the platform's objects; COM's allocator, PROPVARIANTs and CoCreateInstance)
+        mfreadwrite|mfsrcsnk) imports="$imports ole32 mfplat" ;;      # (the platform's objects; so mfplat is built before them: `ordered` below)
       esac
       local result=0
       [ "$1" = d3dcompiler_47 ] && result=0x80004001      # (E_NOTIMPL: no HLSL compiler here; see CMakeLists.txt)
@@ -115,7 +116,7 @@ build_one() {
 # The first fifteen in the order they need each other; the rest need only those (and bcrypt before crypt32). Not built for i386: vulkan-1, whose
 # source does not compile for it yet (a 32-bit program's Vulkan handles are 64-bit numbers, not pointers; docs/Wow64.md).
 LIBRARIES="ntdll kernel32 kernelbase ucrtbase msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcrt msvcr90 msvcr80
-           rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
+           rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite mfsrcsnk dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
 # The libraries others are linked against are built one after the other; the rest, which nothing here imports from, side by side.
 ordered=" ntdll kernel32 kernelbase ucrtbase advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core mfplat "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1; mfplat: mf)
 pids=()

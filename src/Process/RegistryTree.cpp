@@ -223,6 +223,24 @@ void RegistryTree::make_defaults(uint64_t now) {
       set_text(common_folders, "Fonts", "C:\\Windows\\Fonts");
     }
   }
+  // Media Foundation's byte stream handlers: the source resolver of mfplat.dll looks a file's extension and a stream's MIME type up below
+  // ...\Windows Media Foundation\ByteStreamHandlers, where the names of a key's values are the handler classes. The WAVE handler of mfsrcsnk.dll
+  // (ole32.dll knows the library of the class) is the one that comes with the system. SOFTWARE\Microsoft is redirected, so each view has the keys.
+  static const char* const kWaveSelectors[] = {".wav", "audio/wav", "audio/x-wav", "audio/vnd.wave"};
+  for (const char* view : kSoftwareViews) {
+    for (const char* selector : kWaveSelectors) {
+      String path(allocator_);
+      if (!path.assign(StringView(view)) || !path.append(StringView("Microsoft\\Windows Media Foundation\\ByteStreamHandlers\\")) || !path.append(StringView(selector))) [[unlikely]] continue;
+      const StringView whole = path.view();
+      uint32_t id = 0;
+      uint32_t result = kRegSuccess;
+      for (uint64_t end = whole.find('\\'); ; end = whole.find('\\', end + 1)) {      // (a path is made one key at a time)
+        result = resolve(kRoot, end == StringView::npos ? whole : whole.first(end), true, now, &id, &created);
+        if (end == StringView::npos || result != kRegSuccess) break;
+      }
+      if (result == kRegSuccess) set_text(id, "{42C9B9F5-16FC-47EF-AF22-DA05F7C842E3}", "WAV Byte Stream Handler");
+    }
+  }
   // AppID and TypeLib below Classes\Wow6432Node (made by systems before the two views were kept apart) are shared keys: an empty one is taken away.
   static const char* const kNoLongerPerView[] = {"MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\AppID", "MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\TypeLib"};
   for (const char* path : kNoLongerPerView) {
