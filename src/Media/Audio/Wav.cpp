@@ -145,6 +145,37 @@ bool decode_ms(ConstByteView data, uint32_t channels, uint32_t block, uint32_t r
 }
 }  // namespace
 
+namespace pcm {
+
+bool decode_ima_adpcm(ConstByteView data, uint32_t channels, uint32_t block_align, uint32_t sample_rate, AudioData* out) {
+  out->clear();
+  return decode_ima(data, channels, block_align, sample_rate, out);
+}
+
+bool decode_ms_adpcm(ConstByteView data, uint32_t channels, uint32_t block_align, uint32_t sample_rate, ConstByteView extra, AudioData* out) {
+  out->clear();
+  // ADPCMWAVEFORMAT's extra data: wSamplesPerBlock, wNumCoef, then the coefficient pairs (the seven standard ones when it has none).
+  int16_t coefficients[16][2];
+  uint32_t count = 7;
+  for (uint32_t i = 0; i < 7; ++i) {
+    coefficients[i][0] = kMsDefaultCoefficients[i][0];
+    coefficients[i][1] = kMsDefaultCoefficients[i][1];
+  }
+  if (extra.size() >= 4) {
+    const uint32_t n = le16(extra, 2);
+    if (n >= 1 && n <= 16 && 4 + uint64_t{n} * 4 <= extra.size()) {
+      count = n;
+      for (uint32_t i = 0; i < n; ++i) {
+        coefficients[i][0] = static_cast<int16_t>(le16(extra, 4 + 4 * i));
+        coefficients[i][1] = static_cast<int16_t>(le16(extra, 6 + 4 * i));
+      }
+    }
+  }
+  return decode_ms(data, channels, block_align, sample_rate, coefficients, count, out);
+}
+
+}  // namespace pcm
+
 bool decode_wav(ConstByteView data, AudioData* out) {
   out->clear();
   if (data.size() < 12 || detect_audio_format(data) != AudioFileFormat::Wav) return false;
@@ -190,26 +221,9 @@ bool decode_wav(ConstByteView data, AudioData* out) {
           return false;
         case 6: return pcm::convert(pcm_data, Encoding::ALaw, false, channels, rate, out);
         case 7: return pcm::convert(pcm_data, Encoding::ULaw, false, channels, rate, out);
-        case 0x11: return decode_ima(pcm_data, channels, block_align, rate, out);
-        case 2: {  // Microsoft ADPCM: the coefficient pairs are in the format's extra data
-          int16_t coefficients[16][2];
-          uint32_t count = 7;
-          for (uint32_t i = 0; i < 7; ++i) {
-            coefficients[i][0] = kMsDefaultCoefficients[i][0];
-            coefficients[i][1] = kMsDefaultCoefficients[i][1];
-          }
-          if (fmt_extra_size >= 4) {
-            const uint32_t n = le16(data, fmt_extra + 2);
-            if (n >= 1 && n <= 16 && 4 + uint64_t{n} * 4 <= fmt_extra_size) {
-              count = n;
-              for (uint32_t i = 0; i < n; ++i) {
-                coefficients[i][0] = static_cast<int16_t>(le16(data, fmt_extra + 4 + 4 * i));
-                coefficients[i][1] = static_cast<int16_t>(le16(data, fmt_extra + 6 + 4 * i));
-              }
-            }
-          }
-          return decode_ms(pcm_data, channels, block_align, rate, coefficients, count, out);
-        }
+        case 0x11: return pcm::decode_ima_adpcm(pcm_data, channels, block_align, rate, out);
+        case 2:  // Microsoft ADPCM: the coefficient pairs are in the format's extra data
+          return pcm::decode_ms_adpcm(pcm_data, channels, block_align, rate, data.subview(fmt_extra, fmt_extra_size), out);
         default: return false;
       }
     }

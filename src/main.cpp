@@ -2784,6 +2784,18 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     remote_environment.trust = &host_trust;
     remote_environment.unix_seconds = unix_seconds;
     remote_environment.clock_context = st;
+    // RDP's channels: the sound plays through the mixer, the microphone records through the capture hub, the shared folder is in the
+    // system's files, the printers are the system's.
+    struct RemotePrinters final : network::remote::IRedirectedPrinters {
+      explicit RemotePrinters(hardware::SystemPrinters& printers) : printers(printers) {}
+      uint32_t printer_count() override { return printers.count(); }
+      SharedPointer<hardware::IPrinter> printer(uint32_t index) override { return printers.share(index); }
+      hardware::SystemPrinters& printers;
+    } remote_printers(printers);
+    remote_environment.mixer = mixer.get();
+    remote_environment.capture = capture_hub.get();
+    remote_environment.files = &explorer_files.file_system();
+    remote_environment.printers = &remote_printers;
     desktop.set_remote_environment(&remote_environment);
 
     database::local::LocalDriver system_driver(shared_allocator);

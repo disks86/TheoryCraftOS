@@ -21,6 +21,7 @@
 #include "Network/Kerberos/ServerKdcTransport.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
@@ -278,6 +279,15 @@ struct RdpSession::Links {
   ByteBuffer sent_token;      // the routing token this connection's X.224 Connection Request carried
 };
 
+struct RdpSession::ChannelHost final : rdp::IChannelHost {
+  explicit ChannelHost(RdpSession& session) : session(session) {}
+  allocators::IAllocator& channel_allocator() override { return session.allocator(); }
+  bool send_channel(uint16_t channel_id, ConstByteView message) override { return session.send_virtual_channel(channel_id, message); }
+  uint64_t channel_now_ms() override { return session.now_ms(); }
+  bool channel_fail(SessionError error, StringView detail) override { return session.fail(error, detail); }
+  RdpSession& session;
+};
+
 RdpSession::RdpSession(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host)
     : RemoteSession(allocator, Protocol::Rdp, environment, host), pdu_buffer_(allocator), decrypted_(allocator), bitmap_(allocator), fragments_(allocator) {}
 
@@ -337,7 +347,8 @@ void RdpSession::protocol_main() {
   surface_ = UniquePointer<SurfaceCommands>::make(allocator(), allocator());
   standard_ = UniquePointer<StandardSecurity>::make(allocator(), allocator());
   links_ = UniquePointer<Links>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_ || !standard_ || !links_) [[unlikely]] {
+  channel_host_ = UniquePointer<ChannelHost>::make(allocator(), *this);
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_ || !standard_ || !links_ || !channel_host_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -380,7 +391,7 @@ void RdpSession::protocol_main() {
   }
 }
 
-void RdpSession::reset_connection() {
+bool RdpSession::reset_connection() {
   selected_protocol_ = 0;
   server_version_ = 0;
   error_info_ = 0;
@@ -405,6 +416,14 @@ void RdpSession::reset_connection() {
   Clipboard& c = *clipboard_;
   c.incoming.clear();
   c.ready = c.long_names = c.asked = false;
+  // The channels belong to one connection (their ids, the dynamic channels the server opened, the sound being played): new ones for each.
+  channels_ = UniquePointer<RdpChannelSet>();
+  channels_ = UniquePointer<RdpChannelSet>::make(allocator(), allocator(), *channel_host_, environment(), settings());
+  if (!channels_ || !channels_->initialize()) [[unlikely]] {
+    channels_ = UniquePointer<RdpChannelSet>();
+    return fail(SessionError::OutOfMemory);
+  }
+  return true;
 }
 
 bool RdpSession::network_failure() const {
@@ -413,14 +432,14 @@ bool RdpSession::network_failure() const {
 }
 
 RdpSession::Outcome RdpSession::connect_and_run() {
-  reset_connection();
+  if (!reset_connection()) return Outcome::Ended;
   // A password refused by CredSSP is asked for again and the connection made anew (CredSSP has no second try on one connection).
   for (uint32_t attempt = 0;; ++attempt) {
     const Step step = connect_secure();
     if (step == Step::Done) break;
     if (step == Step::Downgrade) {   // (the server allows only Standard RDP Security: a new connection that offers only it)
       if (!clear_failure()) return Outcome::Ended;
-      reset_connection();
+      if (!reset_connection()) return Outcome::Ended;
       continue;
     }
     if (step == Step::Failed) {
@@ -429,7 +448,7 @@ RdpSession::Outcome RdpSession::connect_and_run() {
       if (pending_error() == SessionError::Unreachable && l.redirected && l.target_index + 1 < l.targets.count() && !cancelled()) {
         ++l.target_index;
         if (!clear_failure() || !set_target(l.targets[l.target_index].view(), target_port())) [[unlikely]] return Outcome::Ended;
-        reset_connection();
+        if (!reset_connection()) return Outcome::Ended;
         continue;
       }
       return l.reconnecting && network_failure() && !cancelled() && l.cookie.valid ? Outcome::Lost : Outcome::Ended;
@@ -437,7 +456,7 @@ RdpSession::Outcome RdpSession::connect_and_run() {
     if (attempt >= 4) return Outcome::Ended;
     if (!ask_credentials(CredentialFields::DomainUserAndPassword, true) || !clear_failure()) return Outcome::Ended;
     links_->active.flags &= ~(kLbPassword | kLbPasswordIsPkEncrypted);   // (the user's password now, not the one a redirection gave)
-    reset_connection();
+    if (!reset_connection()) return Outcome::Ended;
   }
   const bool ok = mcs_connect() && attach_and_join() && security_exchange() && send_client_info() && licensing();
   if (ok) {
@@ -760,8 +779,19 @@ bool RdpSession::mcs_connect() {
   ok = ok && blocks.put16(0xC004) && blocks.put16(12) && blocks.put32(kRedirectionSupported | kRedirectionVersion6 | (session ? kRedirectedSessionIdValid : 0)) &&
        blocks.put32(session ? l.active.session_id : 0);
   ok = ok && blocks.put16(0xC002) && blocks.put16(12) && blocks.put32(selected_protocol_ == kProtocolRdp ? kEncryptionAll : 0) && blocks.put32(0);
-  if (s.clipboard && !s.view_only) {   // TS_UD_CS_NET: the clipboard's static channel
-    ok = ok && blocks.put16(0xC003) && blocks.put16(20) && blocks.put32(1) && blocks.append(text_bytes("cliprdr")) && blocks.put8(0) && blocks.put32(kClipChannelOptions);
+  {   // TS_UD_CS_NET: the static channels, the clipboard's first (CHANNEL_DEF: an 8-byte name, the options)
+    const bool clip = s.clipboard && !s.view_only;
+    const uint32_t count = (clip ? 1 : 0) + channels_->static_count();
+    if (count) {
+      ok = ok && blocks.put16(0xC003) && blocks.put16(8 + 12 * count) && blocks.put32(count);
+      if (clip) ok = ok && blocks.append(text_bytes("cliprdr")) && blocks.put8(0) && blocks.put32(kClipChannelOptions);
+      for (uint32_t i = 0; i < channels_->static_count(); ++i) {
+        uint8_t name[8] = {};
+        const StringView n(channels_->static_name(i));
+        for (uint64_t k = 0; k < n.size() && k < 7; ++k) name[k] = static_cast<uint8_t>(n[k]);
+        ok = ok && blocks.append(ConstByteView(name, sizeof name)) && blocks.put32(channels_->static_options(i));
+      }
+    }
   }
   // The GCC Conference Create Request (T.124) around them, as PER.
   ByteBuffer ccr(allocator());
@@ -869,7 +899,9 @@ bool RdpSession::parse_server_data(ConstByteView blocks) {
         if (!b.ok() || count > 31) [[unlikely]] return fail(SessionError::Protocol, "the server data is not valid");
         for (uint16_t i = 0; i < count; ++i) {
           const uint16_t id = b.le16();
-          if (i == 0 && settings().clipboard && !settings().view_only) clip_channel_ = id;
+          const bool clip = settings().clipboard && !settings().view_only;
+          if (i == 0 && clip) clip_channel_ = id;
+          else channels_->set_static_id(i - (clip ? 1 : 0), id);
         }
         net = b.ok();
         break;
@@ -929,6 +961,8 @@ bool RdpSession::attach_and_join() {
   if (!join_channel(user_channel_) || !join_channel(io_channel_)) return false;
   if (message_channel_ && !join_channel(message_channel_)) return false;
   if (clip_channel_ && !join_channel(clip_channel_)) return false;
+  for (uint32_t i = 0; i < channels_->static_count(); ++i)
+    if (channels_->static_id(i) && !join_channel(channels_->static_id(i))) return false;
   return true;
 }
 
@@ -950,8 +984,13 @@ bool RdpSession::join_channel(uint16_t channel) {
       clip_channel_ = 0;
       return true;
     }
+    if (channels_->owns(channel)) {   // (as are the other channels)
+      channels_->joined(channel, false);
+      return true;
+    }
     return fail(SessionError::ServerDenied, "The computer refused an MCS channel.");
   }
+  if (channels_->owns(channel)) channels_->joined(channel, true);
   return true;
 }
 
@@ -1055,9 +1094,9 @@ bool RdpSession::send_client_info() {
   if (domain_length > 510 || user_length > 510 || password_length > 510) [[unlikely]] return fail(SessionError::Unsupported, "the user name, domain or password is too long");
   const uint32_t flags = 0x00000001 /* INFO_MOUSE */ | 0x00000002 /* DISABLECTRLALTDEL */ | (autologon ? 0x00000008u : 0u) /* AUTOLOGON */ | 0x00000010 /* UNICODE */ |
                          0x00000020 /* MAXIMIZESHELL */ | 0x00000040 /* LOGONNOTIFY */ | 0x00000100 /* ENABLEWINDOWSKEY */ | 0x00020000 /* MOUSE_HAS_WHEEL */ |
-                         0x00080000 /* NOAUDIOPLAYBACK */ | 0x00000080 /* COMPRESSION */ | (bulk::kTypeRdp61 << 9) /* PACKET_COMPR_TYPE_RDP61 */;
+                         0x00080000 /* NOAUDIOPLAYBACK (cleared, and AUDIOCAPTURE set, by the channels that play and record) */ | 0x00000080 /* COMPRESSION */ | (bulk::kTypeRdp61 << 9) /* PACKET_COMPR_TYPE_RDP61 */;
   ByteBuffer pdu(allocator());
-  bool ok = pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
+  bool ok = pdu.put32(0) /* CodePage */ && pdu.put32(channels_->info_flags(flags)) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
             pdu.put16(static_cast<uint32_t>(user_length)) && pdu.put16(static_cast<uint32_t>(password_length)) && pdu.put16(0) && pdu.put16(0) && pdu.append(d.view()) &&
             pdu.append(u.view()) && pdu.append(p.view()) && pdu.append(sh.view()) && pdu.append(wd.view());
   // TS_EXTENDED_INFO_PACKET: the client's address and directory, the time zone (UTC), the performance flags.
@@ -1175,6 +1214,15 @@ bool RdpSession::handle_slow_path(const Pdu& pdu) {
     return handle_share_control(data);
   }
   if (channel == clip_channel_ && clip_channel_) return handle_virtual_channel(channel, data);
+  if (channels_->owns(channel)) {   // (CHANNEL_PDU_HEADER, then the chunk, decompressed in the static channels' shared context)
+    ByteReader r(data);
+    const uint32_t total = r.le32();
+    const uint32_t flags = r.le32();
+    if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a virtual channel chunk without its header");
+    ConstByteView chunk = r.rest();
+    if (!decompress(*channel_bulk_, static_cast<uint8_t>(flags >> 16), &chunk)) return false;
+    return channels_->receive(channel, total, flags, chunk);
+  }
   return true;   // (the message channel carries auto-detect and heartbeat PDUs, which were not asked for)
 }
 
@@ -1521,7 +1569,7 @@ bool RdpSession::run() {
     }
     const bool ok = pdu.fast_path ? handle_fast_path(pdu) : handle_slow_path(pdu);
     if (!ok && !redirect_ && can_reconnect()) lost_ = true;
-    if (!ok || ended()) return false;
+    if (!ok || ended() || !protocol_poll()) return false;
   }
 }
 
@@ -1538,6 +1586,17 @@ void RdpSession::on_activated() {
   set_reconnecting(false);
   set_state(SessionState::Connected);
 }
+
+bool RdpSession::protocol_poll() {
+  if (!channels_) return true;
+  set_poll_interval(channels_->poll_interval_ms());
+  const bool ok = channels_->poll(now_ms(), activated_, caps_->width, caps_->height);
+  __atomic_store_n(&resizable_, channels_->can_resize(), __ATOMIC_RELEASE);
+  return ok;
+}
+
+// (asked from the window's thread: the answer the session's thread last left)
+bool RdpSession::protocol_can_resize() const { return __atomic_load_n(&resizable_, __ATOMIC_ACQUIRE); }
 
 bool RdpSession::disconnect_ultimatum(uint8_t) {
   ultimatum_ = true;
@@ -2136,8 +2195,9 @@ bool RdpSession::send_input(const InputEvent& event) {
       const uint8_t body[] = {1, 0, 0, 0, 0, 0, 0, 0, static_cast<uint8_t>(right), static_cast<uint8_t>(right >> 8), static_cast<uint8_t>(bottom), static_cast<uint8_t>(bottom >> 8)};
       return send_data_pdu(kPdu2SuppressOutput, ConstByteView(body, sizeof body));
     }
-    case InputEvent::Kind::Resize:
-      return true;   // (needs the Display Control dynamic channel, which is not offered: can_resize() is false)
+    case InputEvent::Kind::Resize:   // (display control sends it once the size settles)
+      if (channels_) (void)channels_->request_resize(static_cast<uint32_t>(event.value), static_cast<uint32_t>(event.value2));
+      return true;
   }
   return true;
 }
