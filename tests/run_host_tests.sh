@@ -998,9 +998,10 @@ for t in "${WANTED[@]}"; do
       "$out/ProofingThreadTest"
       $cxx -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -Wall -Wextra -o "$out/ProofingThreadTestTsan" tests/ProofingThreadTest.cpp $proofing_src "$out/EnglishUsWords.o"
       "$out/ProofingThreadTestTsan" ;;
-    DnsSplitTest)  # split DNS by domain: the rules, the resolver on a LAN, readers on threads while the rules change (ASan and ThreadSanitizer)
+    DnsSplitTest)  # split DNS by domain: the rules, the resolver on a LAN, readers on threads while the rules change (ASan and ThreadSanitizer); SRV records and udp_exchange
       echo "== DnsSplitTest"
       dns_split_src="tests/DnsSplitTest.cpp tests/HostThreads.cpp src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp \
+                     src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp src/Network/ServerNetwork.cpp src/FileSystem/FileSystemTypes.cpp \
                      src/Network/Ip/*.cpp src/Network/Link/*.cpp src/Network/Udp/*.cpp src/Network/Tcp/*.cpp src/Network/Dhcp/*.cpp src/Network/Dns/*.cpp"
       $cxx -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -pthread -I src -I tests -Wall -Wextra -Wno-unused-parameter -o "$out/DnsSplitTest" $dns_split_src
       "$out/DnsSplitTest"

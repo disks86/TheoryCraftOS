@@ -32,6 +32,17 @@ enum class DnsStatus : uint8_t {
 
 const char* dns_status_name(DnsStatus status);
 
+// One SRV record (RFC 2782): a server that offers a service, and in which order clients try it. Lower priorities are tried first; among
+// servers of one priority, the weight shares out the load (higher: chosen more often).
+struct SrvRecord {
+  uint16_t priority;
+  uint16_t weight;
+  uint16_t port;
+  char target[254];  // the server's host name as dotted text, no trailing dot, zero-terminated
+
+  StringView target_view() const { return StringView(target); }
+};
+
 // One lookup in progress or finished.
 class IDnsQuery {
  public:
@@ -42,6 +53,12 @@ class IDnsQuery {
   virtual IpAddress ip_address() const { return IpAddress(address()); }
   // How many seconds the answer may be cached (as the server stated it).
   virtual uint32_t ttl_seconds() const = 0;
+  // An SRV query's records (valid when status() is Resolved): copies as many as fit `out`, sorted by priority (ascending) and, within a
+  // priority, by weight (descending). Returns how many were copied; 0 for other queries.
+  virtual uint32_t srv_records(ArrayView<SrvRecord> out) const {
+    (void)out;
+    return 0;
+  }
 
  protected:
   IDnsQuery() = default;
@@ -72,6 +89,14 @@ class IDnsResolver {
   virtual SharedPointer<IDnsQuery> query(StringView name) = 0;
   // The same for the name's IPv6 address (AAAA records; IPv6 text resolves to itself). Null where there is no IPv6.
   virtual SharedPointer<IDnsQuery> query_aaaa(StringView name) {
+    (void)name;
+    return SharedPointer<IDnsQuery>();
+  }
+
+  // The same for the name's SRV records (RFC 2782; `name` is a service name such as "_kerberos._tcp.corp.example.com"). Resolved when the
+  // name has at least one usable record (srv_records()); NotFound when it has none, or says the service is not offered there (the single
+  // record with target "."). Answers are not cached. Null where there is no DNS.
+  virtual SharedPointer<IDnsQuery> query_srv(StringView name) {
     (void)name;
     return SharedPointer<IDnsQuery>();
   }
