@@ -115,6 +115,20 @@ class LsbBits {
 BulkDecompressor::BulkDecompressor(allocators::IAllocator& allocator)
     : mppc_(allocator), inner_(allocator), ncrush_history_(allocator), xcrush_history_(allocator) {}
 
+void BulkDecompressor::reset() {
+  Mppc* const states[] = {&mppc_, &inner_};
+  for (Mppc* state : states) {
+    state->history.clear();
+    state->offset = 0;
+    state->type = 0xFF;
+  }
+  ncrush_history_.clear();
+  ncrush_offset_ = 0;
+  for (uint32_t& entry : offset_cache_) entry = 0;
+  xcrush_history_.clear();
+  xcrush_offset_ = 0;
+}
+
 BulkDecompressor::Status BulkDecompressor::decompress(uint8_t flags, ConstByteView in, ConstByteView* out) {
   *out = ConstByteView();
   switch (flags & bulk::kTypeMask) {

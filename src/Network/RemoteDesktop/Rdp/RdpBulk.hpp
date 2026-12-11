@@ -111,6 +111,8 @@ class BulkDecompressor {
   // until the next call. Corrupt: not valid for the format (an unknown type, a code that does not exist, a copy from outside the history,
   // more data than the history holds, an RDP 6.0 stream without its end).
   [[nodiscard]] Status decompress(uint8_t flags, ConstByteView in, ConstByteView* out);
+  // Forgets every history, as for a new connection (a redirection or a reconnection starts the compression over).
+  void reset();
 
  private:
   struct Mppc {

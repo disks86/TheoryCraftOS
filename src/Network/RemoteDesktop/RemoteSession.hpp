@@ -63,6 +63,7 @@ enum class SessionState : uint8_t {
   Authenticating,  // signing in
   Starting,        // the protocol's own setup after signing in (capabilities, the first picture)
   Connected,       // the server's screen is shown and input goes to it
+  Reconnecting,    // the connection was lost and is being made again to the same session (RDP's automatic reconnection)
   Disconnected,    // over: error() says why
 };
 
@@ -112,6 +113,8 @@ struct IdentityQuestion {
   crypto::CertStatus status = crypto::CertStatus::Ok;   // why the root certificates did not vouch for it
   bool changed = false;                // a different certificate was accepted for this server before
   uint8_t fingerprint[32] = {};        // SHA-256 of `certificate`
+  bool key_only = false;               // the server showed only a public key, not a certificate (RDP's Standard RDP Security): `certificate`
+                                       // holds what it sent and `fingerprint` is of the key; nothing could vouch for it
 };
 
 // What a session needs of the program that shows it. Called on the session's thread.
@@ -377,6 +380,22 @@ class RemoteSession {
   TlsSocket* tls() const { return tls_.get(); }
   // The server's certificate after start_tls() (DER; empty before).
   ConstByteView server_certificate() const;
+  // The server that open_connection() and start_tls() go to, in place of the settings' (RDP's server redirection); an empty host goes back
+  // to the settings' server. False if memory ran out.
+  [[nodiscard]] bool set_target(StringView host, uint16_t port);
+  StringView target_host() const { return target_host_.empty() ? host_.view() : target_host_.view(); }
+  uint16_t target_port() const { return target_port_ ? target_port_ : port_; }
+  // A certificate (DER) start_tls() accepts for the next server without asking, as one the roots vouch for: the one a server that was
+  // trusted named for the server it sends the session to. Empty: none.
+  void pin_certificate(ConstByteView certificate);
+  // A server identity that is only a public key (`material` as the server sent it, `fingerprint` the SHA-256 of the key): accepted if it was
+  // accepted for "<scheme>:<host>:<port>" before (HostTrust, or earlier in this session), else put to the user. False (and the session
+  // failed with IdentityRejected) if it is not accepted.
+  bool confirm_server_key(StringView scheme, ConstByteView material, const uint8_t fingerprint[32]);
+  // While on, the states a new connection passes through (Connecting to Starting) are shown as Reconnecting.
+  void set_reconnecting(bool on);
+  // Waits `ms` milliseconds; false (at once) if the session is cancelled meanwhile.
+  bool pause_ms(uint32_t ms);
   // Closes the connection (at the end of the session).
   void close_connection();
   // Sends what the program queued, as the protocol's send_input() / send_clipboard() (also called by read() while it waits).
@@ -387,6 +406,8 @@ class RemoteSession {
 
  private:
   static void thread_main(void* self);
+  // The identity question with what is known about the server: true if it is accepted (by HostTrust, earlier in this session or the user).
+  bool confirm_identity(StringView scheme, IdentityQuestion& question);
   bool copy_settings(const SessionSettings& settings);
   void enqueue(const InputEvent& event);
   // Fills the receive buffer with what the connection has (at least one byte): waits, sending input, as read() says.
@@ -400,6 +421,17 @@ class RemoteSession {
   ISessionHost& host_iface_;
   SessionSettings settings_;
   String host_, user_, domain_, password_, client_name_;
+  String target_host_;
+  uint16_t target_port_ = 0;
+  uint8_t pinned_[32] = {};
+  bool has_pin_ = false;
+  bool reconnecting_ = false;
+  struct Accepted {
+    explicit Accepted(allocators::IAllocator& allocator) : key(allocator) {}
+    String key;
+    uint8_t fingerprint[32] = {};
+  };
+  List<Accepted> accepted_;          // the identities the user accepted in this session (asked once, also without a HostTrust)
   Credentials credentials_;
   uint16_t port_ = 0;
   bool view_only_ = false;
