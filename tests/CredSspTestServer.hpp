@@ -20,11 +20,17 @@
 // against the password, the MIC (and the MsvAvFlags bit that says one is there), the encrypted session key, the client's binding to the TLS
 // key (versions 2 to 6) and the TSCredentials it finally sends.
 //
+// With `kerberos` set (a TestAcceptor holding the service's key, from KerberosTestKdc.hpp) it also takes SPNEGO (RFC 4178) as Windows'
+// Negotiate package does: a NegTokenInit with a Kerberos AP-REQ is answered with the AP-REP (mutual authentication), the binding and the
+// credentials then come in RFC 4121 Wrap tokens, and mechListMIC is checked where RFC 4178 asks for it. With `spnego_pick_ntlm` it picks
+// NTLM from the client's list instead (a server that cannot use the ticket) and runs NTLM inside SPNEGO, mechListMIC both ways.
+//
 //   CredSspTestServer server("alice", "CORP", "S3cret!", subject_public_key);
 //   std::vector<uint8_t> reply;
 //   server.receive(client_ts_request, reply);   // the next server TSRequest, or empty when there is nothing to send
 //
-// Link with src/Network/Smb/Ntlm.cpp and src/Crypto/*.cpp (it uses NtlmClient::ntowf_v2, NtlmSecurity and the crypto primitives).
+// Link with src/Network/Smb/Ntlm.cpp, the Kerberos library and src/Crypto/*.cpp (it uses NtlmClient::ntowf_v2, NtlmSecurity, the RFC 3961
+// encryption and the crypto primitives).
 #pragma once
 
 #include <stdlib.h>
@@ -35,6 +41,7 @@
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
 #include "Network/Smb/Ntlm.hpp"
+#include "KerberosTestKdc.hpp"
 
 namespace credssp_test {
 
@@ -166,6 +173,11 @@ struct CredSspTestServer {
   uint32_t version;                    // the CredSSP version this server speaks (2..6)
   bool reply_logon_failure = true;     // a wrong user or password is answered with errorCode STATUS_LOGON_FAILURE (versions 3 and up only)
   bool tamper_key = false;             // corrupt the server's pubKeyAuth (a client must refuse it)
+  krb_test::TestAcceptor* kerberos = nullptr;   // SPNEGO with Kerberos (else SPNEGO is answered with NTLM)
+  bool spnego_pick_ntlm = false;       // SPNEGO: choose NTLM even when the client offers Kerberos
+  bool spnego_server_mic = false;      // SPNEGO with Kerberos: send mechListMIC with the AP-REP (then the client must send one)
+  bool spnego_request_mic = false;     // SPNEGO with Kerberos: answer request-mic (the client must send one)
+  bool tamper_mic = false;             // corrupt the server's mechListMIC
   uint8_t server_challenge[8] = {1, 2, 3, 4, 5, 6, 7, 8};
 
   // Results.
@@ -174,6 +186,8 @@ struct CredSspTestServer {
   std::string failure;
   std::string got_user, got_domain, got_password;
   bool response_ok = false, mic_ok = false, binding_ok = false;
+  bool spnego = false, used_kerberos = false, client_mic = false;   // SPNEGO was used; with Kerberos; the client's mechListMIC was checked
+  std::vector<Bytes> offered;          // the mechanisms the client offered (their OIDs' DER), in its order
 
   // Consumes one TSRequest from the client and writes the server's next one into `reply` (empty when there is nothing to send: after the
   // credentials, or after a failure that gets no errorCode). Returns false when the exchange failed.
@@ -184,8 +198,12 @@ struct CredSspTestServer {
     if (!parse_request(request, &r)) return fail("malformed TSRequest");
     if (r.version < 2) return fail("bad client version");
     switch (step_) {
-      case 0: return negotiate(r, reply);
+      case 0:
+        if (r.token.size() > 10 && r.token[0] == 0x60) return spnego_init(r, reply);
+        return negotiate(r, reply);
       case 1: return authenticate(r, reply);
+      case 10: return spnego_negotiate(r, reply);
+      case 11: return kerberos_binding(r, reply);
       default: return credentials(r);
     }
   }
@@ -206,6 +224,131 @@ struct CredSspTestServer {
     return fail(why);
   }
 
+  Bytes mech_list_;                    // SPNEGO: the MechTypeList's DER
+  Bytes client_mic_;
+
+  static Bytes oid_ntlm() { return {0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A}; }
+  static Bytes oid_krb5() { return {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02}; }
+  static Bytes oid_ms_krb5() { return {0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02}; }
+  // NegTokenResp ::= [1] SEQUENCE { negState [0] ENUMERATED, supportedMech [1] OID, responseToken [2] OCTET STRING, mechListMIC [3] OCTET STRING }
+  static Bytes neg_token_resp(int state, const Bytes& mech, const Bytes& token, const Bytes& mic) {
+    Bytes b;
+    if (state >= 0) b = tlv(0xA0, tlv(0x0A, {uint8_t(state)}));
+    if (!mech.empty()) b = cat({b, tlv(0xA1, mech)});
+    if (!token.empty()) b = cat({b, tlv(0xA2, tlv(0x04, token))});
+    if (!mic.empty()) b = cat({b, tlv(0xA3, tlv(0x04, mic))});
+    return tlv(0xA1, tlv(0x30, b));
+  }
+  // The client's NegTokenResp: its responseToken and mechListMIC.
+  bool parse_resp(const Bytes& token, Bytes* response, Bytes* mic) {
+    krb_test::Node n;
+    if (!krb_test::parse(token, &n) || n.tag != 0xA1 || n.sub.size() != 1 || n.sub[0].tag != 0x30) return false;
+    const krb_test::Node* t = n.sub[0].get(2);
+    const krb_test::Node* m = n.sub[0].get(3);
+    if (n.sub[0].get(0)) return false;   // (the client sends no state after its first token)
+    *response = t ? t->value : Bytes();
+    *mic = m ? m->value : Bytes();
+    return true;
+  }
+
+  // NegTokenInit ::= 60 { SPNEGO OID, [0] SEQUENCE { mechTypes [0], reqFlags [1], mechToken [2], mechListMIC [3] } }
+  bool spnego_init(const ClientRequest& r, Bytes& reply) {
+    static const Bytes kSpnego = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x02};
+    krb_test::Node n;
+    if (!krb_test::parse(r.token, &n) || n.sub.size() != 2 || n.sub[0].tag != 0x06 || n.sub[0].value != kSpnego || n.sub[1].tag != 0xA0 ||
+        n.sub[1].sub.size() != 1 || n.sub[1].sub[0].tag != 0x30)
+      return fail("not a NegTokenInit");
+    spnego = true;
+    const krb_test::Node& init = n.sub[1].sub[0];
+    const krb_test::Node* list = init.get(0);
+    if (!list || list->tag != 0x30 || list->sub.empty()) return fail("no mechTypes");
+    mech_list_ = list->raw;
+    for (const krb_test::Node& m : list->sub) offered.push_back(m.raw);
+    const krb_test::Node* token = init.get(2);
+    bool ntlm_offered = false;
+    for (const Bytes& m : offered) ntlm_offered |= m == oid_ntlm();
+    const bool krb_first = offered[0] == oid_ms_krb5() || offered[0] == oid_krb5();
+    if (!kerberos || spnego_pick_ntlm || !krb_first) {
+      if (!ntlm_offered) return fail("no mechanism in common");
+      // NTLM, which is not the first mechanism: accept-incomplete with NTLM as the supportedMech, no token (the optimistic one was not NTLM's).
+      reply = ts_request(version, neg_token_resp(1, oid_ntlm(), {}, {}), {});
+      step_ = 10;
+      return true;
+    }
+    if (!token || token->tag != 0x04) return fail("no optimistic Kerberos token");
+    Bytes ap_rep;
+    if (!kerberos->accept(token->value, &ap_rep)) return fail(("AP-REQ refused: " + kerberos->why).c_str());
+    if (kerberos->error_code) {
+      reply = ts_request(version, neg_token_resp(2, {}, ap_rep, {}), {});
+      return fail("KRB-ERROR sent");
+    }
+    used_kerberos = true;
+    Bytes mic;
+    if (spnego_server_mic) {
+      mic = kerberos->mic(mech_list_);
+      if (tamper_mic && !mic.empty()) mic.back() ^= 1;
+    }
+    // Windows answers with the OID the client listed first.
+    reply = ts_request(version, neg_token_resp(spnego_request_mic ? 3 : 0, offered[0], ap_rep, mic), {});
+    step_ = 11;
+    return true;
+  }
+
+  // NTLM inside SPNEGO: the NEGOTIATE_MESSAGE in a NegTokenResp, answered with the CHALLENGE_MESSAGE in one.
+  bool spnego_negotiate(const ClientRequest& r, Bytes& reply) {
+    Bytes inner, mic;
+    if (!parse_resp(r.token, &inner, &mic) || !mic.empty()) return fail("malformed NegTokenResp");
+    ClientRequest n = r;
+    n.token = inner;
+    if (!negotiate(n, reply)) return false;
+    reply = ts_request(version, neg_token_resp(1, {}, challenge_, {}), {});
+    return true;
+  }
+
+  Bytes expected_binding() const {
+    if (version >= 5) {
+      uint8_t h[32];
+      binding_hash("CredSSP Client-To-Server Binding Hash", nonce_, public_key, h);
+      return Bytes(h, h + 32);
+    }
+    return public_key;
+  }
+  Bytes server_binding() const {
+    Bytes answer;
+    if (version >= 5) {
+      uint8_t h[32];
+      binding_hash("CredSSP Server-To-Client Binding Hash", nonce_, public_key, h);
+      answer.assign(h, h + 32);
+    } else {
+      answer = public_key;
+      if (!answer.empty()) answer[0] = uint8_t(answer[0] + 1);
+    }
+    if (tamper_key && answer.size() > 1) answer[1] ^= 0x80;
+    return answer;
+  }
+
+  // Kerberos: the client's mechListMIC (where one is due), then its binding in a Wrap token.
+  bool kerberos_binding(const ClientRequest& r, Bytes& reply) {
+    Bytes inner, mic;
+    if (!r.token.empty() && (!parse_resp(r.token, &inner, &mic) || !inner.empty())) return fail("malformed NegTokenResp");
+    if ((spnego_server_mic || spnego_request_mic) && mic.empty()) return fail("no mechListMIC from the client");
+    if (!mic.empty()) {
+      if (!kerberos->verify_mic(mech_list_, mic)) return fail(("client's mechListMIC: " + kerberos->why).c_str());
+      client_mic = true;
+    }
+    if (version >= 5) {
+      if (r.nonce.size() != 32) return fail("no clientNonce");
+      nonce_ = r.nonce;
+    }
+    Bytes plain;
+    if (r.pub_key_auth.empty() || !kerberos->unwrap(r.pub_key_auth, &plain)) return fail(("pubKeyAuth does not unwrap: " + kerberos->why).c_str());
+    binding_ok = plain == expected_binding();
+    if (!binding_ok) return fail("client's pubKeyAuth does not match the TLS key");
+    reply = ts_request(version, {}, kerberos->wrap(server_binding()));
+    step_ = 2;
+    return true;
+  }
+
   bool negotiate(const ClientRequest& r, Bytes& reply) {
     if (r.token.size() < 32 || memcmp(r.token.data(), "NTLMSSP\0\1\0\0\0", 12) != 0) return fail("no NTLM NEGOTIATE_MESSAGE");
     const uint32_t flags = le32(&r.token[12]);
@@ -219,7 +362,14 @@ struct CredSspTestServer {
     return true;
   }
 
-  bool authenticate(const ClientRequest& r, Bytes& reply) {
+  bool authenticate(const ClientRequest& request, Bytes& reply) {
+    ClientRequest r = request;
+    if (spnego) {
+      Bytes inner;
+      if (!parse_resp(request.token, &inner, &client_mic_)) return fail("malformed NegTokenResp");
+      r.token = inner;
+      if (client_mic_.empty()) return fail("no mechListMIC from the client");
+    }
     const Bytes& m = r.token;
     if (m.size() < 88 || memcmp(m.data(), "NTLMSSP\0\3\0\0\0", 12) != 0) return fail("no NTLM AUTHENTICATE_MESSAGE");
     auto field = [&](size_t at) {
@@ -264,6 +414,11 @@ struct CredSspTestServer {
     mic_ok = flagged && memcmp(mic, &m[72], 16) == 0;
     if (!mic_ok) return fail("bad MIC");
     security_.start(exported, false, true, 128);
+    if (spnego) {
+      // RFC 4178 5: NTLM was not the first mechanism offered, so both ends send mechListMIC (GSS_GetMIC over the MechTypeList).
+      if (!security_.verify(view(mech_list_), view(client_mic_))) return fail("bad mechListMIC");
+      client_mic = true;
+    }
     // The client's binding to the TLS key.
     ByteBuffer plain(allocator_);
     if (!security_.unseal(view(r.pub_key_auth), &plain)) return fail("pubKeyAuth does not unseal");
@@ -289,17 +444,30 @@ struct CredSspTestServer {
       if (!answer.empty()) answer[0] = uint8_t(answer[0] + 1);
     }
     if (tamper_key && answer.size() > 1) answer[1] ^= 0x80;
+    Bytes final_token;
+    if (spnego) {
+      ByteBuffer mic(allocator_);
+      if (!security_.sign(view(mech_list_), &mic)) return fail("sign");
+      Bytes m2 = bytes(mic);
+      if (tamper_mic) m2.back() ^= 1;
+      final_token = neg_token_resp(0, {}, {}, m2);
+    }
     ByteBuffer sealed(allocator_);
     if (!security_.seal(view(answer), &sealed)) return fail("seal");
-    reply = ts_request(version, {}, bytes(sealed));
+    reply = ts_request(version, final_token, bytes(sealed));
     step_ = 2;
     return true;
   }
 
   bool credentials(const ClientRequest& r) {
     ByteBuffer plain(allocator_);
-    if (r.auth_info.empty() || !security_.unseal(view(r.auth_info), &plain)) return fail("authInfo does not unseal");
-    const Bytes creds = bytes(plain);
+    Bytes creds;
+    if (used_kerberos) {
+      if (r.auth_info.empty() || !kerberos->unwrap(r.auth_info, &creds)) return fail("authInfo does not unwrap");
+    } else {
+      if (r.auth_info.empty() || !security_.unseal(view(r.auth_info), &plain)) return fail("authInfo does not unseal");
+      creds = bytes(plain);
+    }
     Der whole{creds.data(), creds.size()}, seq, f, in, pw, field, inner;
     uint8_t tag;
     if (!whole.next(&tag, &seq) || tag != 0x30) return fail("malformed TSCredentials");

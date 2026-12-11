@@ -32,6 +32,17 @@ enum class DnsStatus : uint8_t {
 
 const char* dns_status_name(DnsStatus status);
 
+// One SRV record (RFC 2782): a server that offers a service, and in which order clients try it. Lower priorities are tried first; among
+// servers of one priority, the weight shares out the load (higher: chosen more often).
+struct SrvRecord {
+  uint16_t priority;
+  uint16_t weight;
+  uint16_t port;
+  char target[254];  // the server's host name as dotted text, no trailing dot, zero-terminated
+
+  StringView target_view() const { return StringView(target); }
+};
+
 // One lookup in progress or finished.
 class IDnsQuery {
  public:
@@ -48,6 +59,12 @@ class IDnsQuery {
   // `out` with a terminating zero. Returns its length; 0 if the query is not a resolved reverse lookup, or `out` is too small (256 bytes
   // always suffice).
   virtual uint32_t host_name(ArrayView<char> out) const {
+    (void)out;
+    return 0;
+  }
+  // An SRV query's records (valid when status() is Resolved): copies as many as fit `out`, sorted by priority (ascending) and, within a
+  // priority, by weight (descending). Returns how many were copied; 0 for other queries.
+  virtual uint32_t srv_records(ArrayView<SrvRecord> out) const {
     (void)out;
     return 0;
   }
@@ -92,6 +109,14 @@ class IDnsResolver {
   // glibc and Windows do). The answer is the query's host_name(). Null if memory ran out, or where there are no reverse lookups.
   virtual SharedPointer<IDnsQuery> query_ptr(const IpAddress& address) {
     (void)address;
+    return SharedPointer<IDnsQuery>();
+  }
+
+  // The name's SRV records (RFC 2782; `name` is a service name such as "_kerberos._tcp.corp.example.com"). Resolved when the
+  // name has at least one usable record (srv_records()); NotFound when it has none, or says the service is not offered there (the single
+  // record with target "."). Answers are not cached. Null where there is no DNS.
+  virtual SharedPointer<IDnsQuery> query_srv(StringView name) {
+    (void)name;
     return SharedPointer<IDnsQuery>();
   }
 

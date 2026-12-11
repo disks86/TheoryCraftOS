@@ -16,7 +16,8 @@ before trusting a certificate it cannot check.
 | --- | --- |
 | `src/Network/RemoteDesktop/RemoteSession.hpp` | The session every protocol shares: the connection on a thread of its own, the framebuffer, the pointer, the input queue, the clipboard, TLS with certificate checks, and the questions to the user (`ISessionHost`). |
 | `src/Network/RemoteDesktop/RemoteKeys.hpp` | USB HID usages to PC scancodes (RDP), QEMU key codes and X keysyms (VNC). |
-| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with NTLM), `RdpSecurity` (Standard RDP Security: the server's key, the session keys, RC4 and FIPS encryption, the MACs), `RdpRedirection` (server redirection and RDSTLS), `RdpAutoReconnect` (the logon notifications and the auto-reconnect cookie), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions for a later RemoteFX Progressive / GFX decoder), `RdpNsc` (NSCodec). |
+| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with Kerberos or NTLM), `RdpSecurity` (Standard RDP Security: the server's key, the session keys, RC4 and FIPS encryption, the MACs), `RdpRedirection` (server redirection and RDSTLS), `RdpAutoReconnect` (the logon notifications and the auto-reconnect cookie), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions for a later RemoteFX Progressive / GFX decoder), `RdpNsc` (NSCodec). |
+| `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
 
@@ -25,9 +26,18 @@ a case to `make_session()`.
 
 ## RDP
 
-- **Security**: TLS (1.2 or 1.3) and Network Level Authentication (CredSSP versions 2 to 6 with NTLMv2, the MIC, sealing and the binding
-  of the TLS key), including the early user authorization result of `HYBRID_EX`. A refused password is asked for again and the connection
-  made anew. TLS and NLA are always preferred; Standard RDP Security is used only when the server picks it.
+- **Security**: TLS (1.2 or 1.3) and Network Level Authentication (CredSSP versions 2 to 6 and the binding of the TLS key), including the
+  early user authorization result of `HYBRID_EX`. NLA signs in with Kerberos where the user's domain has a KDC that can be reached, as
+  Windows does: a ticket for `TERMSRV/<the computer's name as typed>` (the realm from `user@domain`, `DOMAIN\user` or the domain field, a
+  NetBIOS domain name found through the computer's DNS domain; the KDCs through the `_kerberos._tcp` and `_kerberos._udp` SRV records,
+  else the domain's own name; PA-ENC-TIMESTAMP pre-authentication with the salt and iteration count the KDC names, the PAC asked for,
+  referrals to other realms, a clock that is off corrected once from the KDC's) offered through SPNEGO (Microsoft's and the standard
+  Kerberos OID, then NTLM) with mutual authentication, the binding and the credentials sealed in RFC 4121 Wrap tokens (or RFC 4757's for
+  rc4-hmac) and mechListMIC both ways where RFC 4178 asks for it. The tickets are kept in memory for the session's later connections, never
+  in files. Without a ticket (no KDC answers, the KDC does not know the computer's name, the computer is given by its address) NTLMv2 is
+  used as before (the MIC, sealing), and a server that picks NTLM from the SPNEGO list gets NTLM inside SPNEGO. A password the KDC or the
+  server refuses is asked for again and the connection made anew. TLS and NLA are always preferred; Standard RDP
+  Security is used only when the server picks it.
 - **Standard RDP Security** (MS-RDPBCGR 5.3), for a server that allows nothing else: one that sends no negotiation response (RDP 4 and
   5), one that refuses TLS with `SSL_NOT_ALLOWED_BY_SERVER` (the client connects again offering Standard RDP Security alone), or one that
   picks `PROTOCOL_RDP`. All four methods are offered: RC4 with 40, 56 and 128-bit keys (the MAC, the salted MAC once both ends say so in
@@ -117,15 +127,18 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   server draws with bitmap updates and surface commands instead; the graphics pipeline (MS-RDPEGFX, which needs dynamic virtual
   channels) and RemoteFX Progressive are not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
   need no acknowledgement); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
-  or printer redirection); smart-card sign-in (also when a redirection asks for it: there is no smart-card reader layer) and Kerberos
-  sign-in.
+  or printer redirection); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
+  which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
+  delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
+  changed from the window (kpasswd).
 - VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
   buttons only reach servers with the ExtendedMouseButtons extension; TigerVNC's Fence and ContinuousUpdates extensions are not offered (the
   viewer asks for each update, which every server supports); the Extended Clipboard carries text only (RTF, HTML and pictures are declined).
 - The window shows the remote screen at its actual size with scroll bars; there is no scaling to the window yet. The lock-key state of
   this keyboard is not known to the toolkit, so it is not sent when the screen gets the focus.
 - The RDP client was checked against a server written from the specifications in the host tests (`tests/RdpTest.cpp`), not against a
-  Windows or FreeRDP server: none was available where it was written.
+  Windows or FreeRDP server: none was available where it was written. Likewise the Kerberos client was checked against a KDC and an
+  acceptor written from the RFCs in the host tests, not against Active Directory or an MIT or Heimdal KDC.
 
 ## Tests
 
@@ -139,6 +152,15 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   truncated and with bits flipped.
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
+- `tests/CredSspTest.cpp` also runs CredSSP with SPNEGO and Kerberos against that server with a Kerberos acceptor (it opens the AP-REQ with
+  the service's key and checks the GSS checksum and its flags, sends an AP-REP with a subkey, Windows' Wrap tokens and mechListMIC): every
+  version, the fallbacks to NTLM (no KDC, an unknown server, an address, the server picking NTLM in SPNEGO), wrong passwords and unknown
+  users, a refused AP-REQ, damaged MICs and server keys, and every SPNEGO answer cut short and damaged.
+- `tests/KerberosTest.cpp`, `tests/KerberosTestKdc.hpp`: the encryption types against RFC 3961's n-fold, RFC 3962's string-to-key and CTS
+  and RFC 8009's vectors (rc4-hmac checked against RFC 4757's definitions), DER, then the client against a KDC written from RFC 4120 (DNS
+  SRV and the fallbacks, TCP and UDP with KRB_ERR_RESPONSE_TOO_BIG, pre-authentication, salts and iteration counts, every encryption type,
+  enterprise names, KDC_ERR_WRONG_REALM, referrals and their loops, clock skew, wrong passwords, unknown and locked accounts, the cache),
+  every KDC reply and message cut short and damaged, and the GSS-API tokens and SPNEGO against an acceptor written from RFC 4121 and RFC 4757.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
 - `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
   the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
@@ -160,4 +182,4 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
   QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
-Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.

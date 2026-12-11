@@ -18,6 +18,7 @@
 
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Network/Kerberos/Gss.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Utf16.hpp"
 
@@ -180,19 +181,26 @@ void secure_zero(uint8_t* p, uint64_t n) {
 }  // namespace
 
 struct CredSspClient::State {
-  explicit State(allocators::IAllocator& allocator)
-      : ntlm(allocator), user(allocator), domain(allocator), password(allocator), workstation(allocator), public_key(allocator) {}
+  State(allocators::IAllocator& allocator, crypto::IRandom& random)
+      : ntlm(allocator), user(allocator), domain(allocator), password(allocator), workstation(allocator), public_key(allocator), host(allocator),
+        mech_list(allocator), gss(allocator, random) {}
   ~State() {
     password.wipe();
     secure_zero(nonce, sizeof nonce);
   }
-  enum class Step : uint8_t { WaitChallenge, WaitPublicKey, Done, Failed };
+  enum class Step : uint8_t { WaitChallenge, SpnegoWaitResponse, SpnegoWaitChallenge, WaitPublicKey, Done, Failed };
   NtlmClient ntlm;
   String user, domain, password, workstation;
   ByteBuffer public_key;
+  String host;
+  ByteBuffer mech_list;              // SPNEGO: the MechTypeList's DER, which the mechListMIC covers
+  kerberos::GssKerberosInitiator gss;
   uint8_t nonce[32] = {};
   Step step = Step::WaitChallenge;
   bool version_known = false;
+  bool spnego = false;               // the negoTokens are SPNEGO tokens
+  bool kerberos = false;             // the messages are protected by the Kerberos context (else NTLM's)
+  bool expect_server_mic = false;    // SPNEGO with NTLM (not the first mechanism offered): the server must send mechListMIC
   NtlmCredentials credentials() const {
     NtlmCredentials c;
     c.user = user.view();
@@ -211,6 +219,14 @@ CredSspResult CredSspClient::failed(CredSspError error) {
   error_ = error;
   if (state_) state_->step = State::Step::Failed;
   return CredSspResult::Failed;
+}
+
+void CredSspClient::set_kerberos(kerberos::IKdcTransport* transport, kerberos::TicketCache* cache, StringView host, uint64_t (*unix_now)(void*), void* context) {
+  kdc_ = transport;
+  tickets_ = cache;
+  kerberos_host_ = host;
+  unix_now_ = unix_now;
+  unix_context_ = context;
 }
 
 namespace {
@@ -238,14 +254,88 @@ bool build_ts_request(ByteBuffer* out, uint32_t version, ConstByteView nego_toke
   return ok;
 }
 
+bool is_address(StringView host) {
+  if (host.empty() || host[0] == '[' || host.contains(':')) return true;
+  for (char c : host)
+    if (!((c >= '0' && c <= '9') || c == '.')) return false;
+  return true;
+}
+
+// The NTSTATUS that stands for a Kerberos refusal when the KDC gave none.
+uint32_t kerberos_ntstatus(kerberos::KrbStatus status, uint32_t from_kdc) {
+  if (from_kdc) return from_kdc;
+  switch (status) {
+    case kerberos::KrbStatus::PasswordExpired: return 0xC0000071;     // STATUS_PASSWORD_EXPIRED
+    case kerberos::KrbStatus::AccountRestricted: return 0xC000006E;   // STATUS_ACCOUNT_RESTRICTION
+    default: return 0xC000006D;                                        // STATUS_LOGON_FAILURE
+  }
+}
+
 }  // namespace
 
+bool CredSspClient::start_kerberos(StringView user, StringView domain, StringView password, ByteBuffer* token, bool* fall_back) {
+  State& s = *state_;
+  *fall_back = true;
+  StringView host = s.host.view();
+  if (host.ends_with('.')) host = host.without_suffix(1);
+  if (is_address(host)) return false;   // (a server given by its address has no service principal name to ask for)
+  kerberos::KerberosIdentity identity{user, domain, password, host};
+  kerberos::KerberosClient::ParsedIdentity parsed;
+  if (!kerberos::KerberosClient::parse_identity(identity, &parsed)) {
+    kerberos_status_ = kerberos::KrbStatus::NoRealm;
+    return false;
+  }
+  String service(allocator_);
+  if (!service.assign("TERMSRV/") || !service.append(host)) [[unlikely]] {
+    *fall_back = false;
+    error_ = CredSspError::OutOfMemory;
+    return false;
+  }
+  kerberos::KerberosClient client(allocator_, *kdc_, random_, *tickets_, unix_now_, unix_context_);
+  kerberos::Credential ticket(allocator_);
+  kerberos_status_ = client.get_ticket(identity, service.view(), &ticket);
+  kerberos_error_ = client.error_code();
+  switch (kerberos_status_) {
+    case kerberos::KrbStatus::Ok: break;
+    case kerberos::KrbStatus::WrongPassword:
+    case kerberos::KrbStatus::UnknownClient:
+    case kerberos::KrbStatus::AccountRestricted:
+    case kerberos::KrbStatus::PasswordExpired:
+      // The domain refused the user. When the realm was only guessed from the server's name the user may be one of the server's own
+      // accounts: NTLM then asks the server itself.
+      if (parsed.from_host) return false;
+      *fall_back = false;
+      status_ = kerberos_ntstatus(kerberos_status_, client.ntstatus());
+      error_ = is_logon_failure(status_) ? CredSspError::LogonFailed : CredSspError::ServerError;
+      return false;
+    case kerberos::KrbStatus::OutOfMemory:
+      *fall_back = false;
+      error_ = CredSspError::OutOfMemory;
+      return false;
+    default: return false;   // no KDC, the server unknown to it, nothing in common: NTLM
+  }
+  ByteBuffer ap_req(allocator_);
+  const uint32_t flags = kerberos::gss_flag::kMutual | kerberos::gss_flag::kSequence | kerberos::gss_flag::kConfidentiality | kerberos::gss_flag::kIntegrity;
+  const ConstByteView mechanisms[3] = {ConstByteView(kerberos::kOidMsKrb5), ConstByteView(kerberos::kOidKrb5), ConstByteView(kerberos::kOidNtlm)};
+  s.mech_list.clear();
+  if (!s.gss.init(ticket, client.now(), flags, &ap_req) ||
+      !kerberos::encode_neg_token_init(ArrayView<const ConstByteView>(mechanisms), ap_req.view(), token, &s.mech_list)) [[unlikely]] {
+    *fall_back = false;
+    error_ = CredSspError::OutOfMemory;
+    return false;
+  }
+  return true;
+}
+
 bool CredSspClient::start(const NtlmCredentials& credentials, StringView workstation, ConstByteView server_public_key, ByteBuffer* out) {
-  state_ = UniquePointer<State>::make(allocator_, allocator_);
+  state_ = UniquePointer<State>::make(allocator_, allocator_, random_);
   if (!state_) [[unlikely]] return false;
   error_ = CredSspError::None;
   status_ = 0;
   version_ = kVersion;
+  mechanism_ = CredSspMechanism::None;
+  kerberos_status_ = kerberos::KrbStatus::Ok;
+  kerberos_error_ = 0;
   State& s = *state_;
   // "DOMAIN\user" with no domain of its own is split, as Windows' own client does; "user@domain" (a UPN) stays whole with an empty domain,
   // which NTLM and the server's logon accept as it is.
@@ -256,11 +346,98 @@ bool CredSspClient::start(const NtlmCredentials& credentials, StringView worksta
     user = user.substr(slash + 1);
   }
   if (!s.user.assign(user) || !s.domain.assign(domain) || !s.password.assign(credentials.password) || !s.workstation.assign(workstation) ||
-      !s.public_key.append(server_public_key)) [[unlikely]]
+      !s.public_key.append(server_public_key) || !s.host.assign(kerberos_host_)) [[unlikely]]
     return false;
   s.ntlm.set_confidentiality(true);
+  if (kdc_ && tickets_ && !credentials.anonymous()) {
+    ByteBuffer token(allocator_);
+    bool fall_back = false;
+    if (start_kerberos(credentials.user, credentials.domain, credentials.password, &token, &fall_back)) {
+      s.spnego = s.kerberos = true;
+      s.step = State::Step::SpnegoWaitResponse;
+      mechanism_ = CredSspMechanism::SpnegoKerberos;
+      return build_ts_request(out, kVersion, token.view(), {}, {}, {}, allocator_);
+    }
+    if (!fall_back) return false;
+  }
+  mechanism_ = CredSspMechanism::Ntlm;
   ByteBuffer negotiate(allocator_);
   return s.ntlm.negotiate(&negotiate) && build_ts_request(out, kVersion, negotiate.view(), {}, {}, {}, allocator_);
+}
+
+// pubKeyAuth (the TLS key, or for version 5 and later its hash with the client nonce) protected by the context, sent with `nego_token` (the
+// last NTLM or SPNEGO token, may be empty).
+CredSspResult CredSspClient::send_binding(ConstByteView nego_token, ByteBuffer* out) {
+  State& s = *state_;
+  ByteBuffer binding(allocator_);
+  bool ok;
+  uint8_t hash[32];
+  ConstByteView proof = s.public_key.view();
+  if (version_ >= 5) {
+    if (!random_.fill(ByteView(s.nonce, 32))) [[unlikely]] return failed(CredSspError::OutOfMemory);
+    binding_hash(kClientMagic, sizeof kClientMagic - 1, s.nonce, s.public_key.view(), hash);
+    proof = ConstByteView(hash, 32);
+  }
+  if (s.kerberos) {
+    ok = s.gss.security().wrap(allocator_, random_, proof, true, &binding);
+  } else {
+    NtlmSecurity* security = s.ntlm.security();
+    ok = security && security->seal(proof, &binding);
+  }
+  if (!ok) [[unlikely]] return failed(CredSspError::OutOfMemory);
+  if (!build_ts_request(out, version_, nego_token, {}, binding.view(), version_ >= 5 ? ConstByteView(s.nonce, 32) : ConstByteView(), allocator_)) [[unlikely]]
+    return failed(CredSspError::OutOfMemory);
+  s.step = State::Step::WaitPublicKey;
+  return CredSspResult::Continue;
+}
+
+CredSspResult CredSspClient::spnego_response(ConstByteView nego_token, ByteBuffer* out) {
+  State& s = *state_;
+  kerberos::NegTokenResp r;
+  if (nego_token.empty() || !kerberos::parse_neg_token_resp(nego_token, &r)) [[unlikely]] return failed(CredSspError::Malformed);
+  if (r.has_state && r.state == kerberos::neg_state::kReject) return failed(CredSspError::Kerberos);
+  ConstByteView challenge;
+  if (s.step == State::Step::SpnegoWaitResponse) {
+    const ConstByteView mech = r.supported_mech;
+    if (mech.equals(ConstByteView(kerberos::kOidMsKrb5)) || mech.equals(ConstByteView(kerberos::kOidKrb5))) {
+      // The AP-REP (mutual authentication); then the mechListMIC where the server sent one or asks for one.
+      if (r.response_token.empty() || s.gss.step(r.response_token) != kerberos::GssStatus::Complete) {
+        kerberos_error_ = s.gss.error_code();
+        return failed(CredSspError::Kerberos);
+      }
+      if (!r.mic.empty() && !s.gss.security().verify_mic(allocator_, s.mech_list.view(), r.mic)) return failed(CredSspError::Kerberos);
+      const bool send_mic = !r.mic.empty() || (r.has_state && r.state == kerberos::neg_state::kRequestMic);
+      ByteBuffer mic(allocator_), resp(allocator_);
+      if (send_mic && (!s.gss.security().get_mic(allocator_, s.mech_list.view(), &mic) || !kerberos::encode_neg_token_resp(-1, {}, {}, mic.view(), &resp))) [[unlikely]]
+        return failed(CredSspError::OutOfMemory);
+      return send_binding(resp.view(), out);
+    }
+    if (!mech.equals(ConstByteView(kerberos::kOidNtlm))) return failed(CredSspError::Kerberos);
+    // The server chose NTLM (it could not use the ticket): NTLM inside SPNEGO.
+    s.kerberos = false;
+    s.expect_server_mic = true;
+    mechanism_ = CredSspMechanism::SpnegoNtlm;
+    if (r.response_token.empty()) {
+      ByteBuffer negotiate(allocator_), resp(allocator_);
+      if (!s.ntlm.negotiate(&negotiate) || !kerberos::encode_neg_token_resp(-1, {}, negotiate.view(), {}, &resp) ||
+          !build_ts_request(out, version_, resp.view(), {}, {}, {}, allocator_)) [[unlikely]]
+        return failed(CredSspError::OutOfMemory);
+      s.step = State::Step::SpnegoWaitChallenge;
+      return CredSspResult::Continue;
+    }
+    challenge = r.response_token;   // (a CHALLENGE_MESSAGE without a NEGOTIATE_MESSAGE before it)
+  } else {
+    if (r.response_token.empty()) [[unlikely]] return failed(CredSspError::Malformed);
+    challenge = r.response_token;
+  }
+  ByteBuffer authenticate(allocator_), mic(allocator_), resp(allocator_);
+  const uint64_t now = filetime_ ? filetime_(context_) : 0;
+  if (!s.ntlm.authenticate(challenge, s.credentials(), s.workstation.view(), now, random_, &authenticate)) return failed(CredSspError::Ntlm);
+  NtlmSecurity* security = s.ntlm.security();
+  if (!security) return failed(CredSspError::Ntlm);
+  if (!security->sign(s.mech_list.view(), &mic) || !kerberos::encode_neg_token_resp(-1, {}, authenticate.view(), mic.view(), &resp)) [[unlikely]]
+    return failed(CredSspError::OutOfMemory);
+  return send_binding(resp.view(), out);
 }
 
 CredSspResult CredSspClient::receive(ConstByteView ts_request, ByteBuffer* out) {
@@ -278,33 +455,43 @@ CredSspResult CredSspClient::receive(ConstByteView ts_request, ByteBuffer* out) 
     s.version_known = true;
   }
 
+  if (s.step == State::Step::SpnegoWaitResponse || s.step == State::Step::SpnegoWaitChallenge) return spnego_response(request.nego_token, out);
+
   if (s.step == State::Step::WaitChallenge) {
     if (request.nego_token.empty()) [[unlikely]] return failed(CredSspError::Malformed);
     ByteBuffer authenticate(allocator_);
     const uint64_t now = filetime_ ? filetime_(context_) : 0;
     if (!s.ntlm.authenticate(request.nego_token, s.credentials(), s.workstation.view(), now, random_, &authenticate)) return failed(CredSspError::Ntlm);
-    NtlmSecurity* security = s.ntlm.security();
-    if (!security) return failed(CredSspError::Ntlm);   // (the server would not seal: CredSSP cannot hand over the password then)
-    ByteBuffer binding(allocator_);
-    if (version_ >= 5) {
-      if (!random_.fill(ByteView(s.nonce, 32))) [[unlikely]] return failed(CredSspError::OutOfMemory);
-      uint8_t hash[32];
-      binding_hash(kClientMagic, sizeof kClientMagic - 1, s.nonce, s.public_key.view(), hash);
-      if (!security->seal(ConstByteView(hash, 32), &binding)) [[unlikely]] return failed(CredSspError::OutOfMemory);
-    } else if (!security->seal(s.public_key.view(), &binding)) [[unlikely]] {
-      return failed(CredSspError::OutOfMemory);
-    }
-    if (!build_ts_request(out, version_, authenticate.view(), {}, binding.view(), version_ >= 5 ? ConstByteView(s.nonce, 32) : ConstByteView(), allocator_)) [[unlikely]]
-      return failed(CredSspError::OutOfMemory);
-    s.step = State::Step::WaitPublicKey;
-    return CredSspResult::Continue;
+    if (!s.ntlm.security()) return failed(CredSspError::Ntlm);   // (the server would not seal: CredSSP cannot hand over the password then)
+    return send_binding(authenticate.view(), out);
   }
 
-  // The server's proof that it holds the TLS key (and that nobody in between does), then the credentials.
+  // The server's proof that it holds the TLS key (and that nobody in between does), then the credentials. With SPNEGO its last token comes
+  // along: the mechListMIC, checked before anything else it protects.
+  if (s.spnego && !request.nego_token.empty()) {
+    kerberos::NegTokenResp r;
+    if (!kerberos::parse_neg_token_resp(request.nego_token, &r)) [[unlikely]] return failed(CredSspError::Malformed);
+    if (r.has_state && r.state == kerberos::neg_state::kReject) return failed(CredSspError::Kerberos);
+    if (!r.mic.empty()) {
+      bool ok;
+      if (s.kerberos) {
+        ok = s.gss.security().verify_mic(allocator_, s.mech_list.view(), r.mic);
+      } else {
+        NtlmSecurity* security = s.ntlm.security();
+        ok = security && security->verify(s.mech_list.view(), r.mic);
+      }
+      if (!ok) return failed(CredSspError::Kerberos);
+      s.expect_server_mic = false;
+    }
+  }
+  if (s.expect_server_mic) return failed(CredSspError::Kerberos);   // (RFC 4178 5: without it the choice of NTLM could have been forced)
   if (request.pub_key_auth.empty()) [[unlikely]] return failed(CredSspError::Malformed);
-  NtlmSecurity* security = s.ntlm.security();
   ByteBuffer proof(allocator_);
-  if (!security || !security->unseal(request.pub_key_auth, &proof)) return failed(CredSspError::BadServerKey);
+  bool unsealed;
+  NtlmSecurity* security = s.kerberos ? nullptr : s.ntlm.security();
+  if (s.kerberos) unsealed = s.gss.security().unwrap(allocator_, request.pub_key_auth, &proof);
+  else unsealed = security && security->unseal(request.pub_key_auth, &proof);
+  if (!unsealed) return failed(CredSspError::BadServerKey);
   bool match;
   if (version_ >= 5) {
     uint8_t expected[32];
@@ -330,7 +517,8 @@ CredSspResult CredSspClient::receive(ConstByteView ts_request, ByteBuffer* out) 
   field.clear();
   ok = ok && put_tlv(&field, 0x04, creds.view()) && put_explicit(&outer, 1, field.view());
   ByteBuffer ts_credentials(allocator_), sealed(allocator_);
-  ok = ok && put_tlv(&ts_credentials, 0x30, outer.view()) && security->seal(ts_credentials.view(), &sealed);
+  ok = ok && put_tlv(&ts_credentials, 0x30, outer.view());
+  if (ok) ok = s.kerberos ? s.gss.security().wrap(allocator_, random_, ts_credentials.view(), true, &sealed) : security->seal(ts_credentials.view(), &sealed);
   ok = ok && build_ts_request(out, version_, {}, sealed.view(), {}, {}, allocator_);
   // (the password's copies: plain in these buffers, sealed in `sealed` and `out`)
   auto scrub = [](ByteBuffer& b) { secure_zero(b.writable_view().data(), b.size()); };
@@ -345,6 +533,7 @@ CredSspResult CredSspClient::receive(ConstByteView ts_request, ByteBuffer* out) 
   s.step = State::Step::Done;
   return CredSspResult::Done;
 }
+
 
 uint64_t CredSspClient::tsrequest_size(ConstByteView prefix) {
   if (prefix.size() < 2) return 0;

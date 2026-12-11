@@ -123,80 +123,183 @@ uint32_t build_query(uint16_t id, StringView name, ByteView out, uint16_t type) 
   return w.ok() ? static_cast<uint32_t>(w.position()) : 0;
 }
 
-ParseResult parse_response(ConstByteView m, uint16_t id, StringView name, Answer* answer, uint16_t type_asked) {
+namespace {
+
+// The header and question of an answer: checks that `m` answers the question (id, `name`, `type_asked`) and reports its outcome. Answer
+// means "no error, the answer section follows": *offset is where it starts, *answers how many records it holds, `qname` the name asked.
+ParseResult check_answer(ConstByteView m, uint16_t id, StringView name, uint16_t type_asked, ArrayView<char> qname, uint64_t* offset, uint16_t* answers) {
   ByteReader in(m);
   const uint16_t wire_id = in.be16();
   const uint16_t flags = in.be16();
   const uint16_t questions = in.be16();
-  const uint16_t answers = in.be16();
+  *answers = in.be16();
   in.skip(4);  // authority and additional record counts
   if (!in.ok() || wire_id != id) [[unlikely]] return ParseResult::Invalid;
   if (!(flags & 0x8000) || (flags & 0x7800)) [[unlikely]] return ParseResult::Invalid;  // not a response to a standard query
   if (questions != 1) [[unlikely]] return ParseResult::Invalid;
 
   // The question must be the one we asked.
-  char qname_storage[kMaxName + 1];
-  const ArrayView<char> qname(qname_storage);
   uint64_t o = kHeaderSize;
   if (!read_name(m, o, qname, &o)) [[unlikely]] return ParseResult::Invalid;
   in.seek(o);
   const uint16_t qtype = in.be16(), qclass = in.be16();
   if (!in.ok()) [[unlikely]] return ParseResult::Invalid;
   if (!names_equal(StringView(qname.data()), name) || qtype != type_asked || qclass != kClassIn) [[unlikely]] return ParseResult::Invalid;
-  o = in.position();
+  *offset = in.position();
 
   if (flags & 0x0200) [[unlikely]] return ParseResult::Truncated;
   const uint8_t rcode = flags & 0x0F;
   if (rcode == 3) return ParseResult::NoSuchName;
   if (rcode != 0) [[unlikely]] return ParseResult::ServerError;
+  return ParseResult::Answer;
+}
 
-  // Follow the CNAME chain from the name asked for to an A record.
+// One resource record of the answer section.
+struct Record {
+  char owner[kMaxName + 1];
+  uint16_t type;
+  uint16_t klass;
+  uint32_t ttl;
+  uint64_t rdata_offset;  // where the record data starts in the message
+  ConstByteView rdata;
+};
+
+// Reads the record at *offset and moves *offset past it. False on malformed data (the record runs past the end of the message).
+bool read_record(ConstByteView m, uint64_t* offset, Record* r) {
+  uint64_t o = *offset;
+  if (!read_name(m, o, ArrayView<char>(r->owner), &o)) [[unlikely]] return false;
+  ByteReader in(m);
+  in.seek(o);
+  r->type = in.be16();
+  r->klass = in.be16();
+  r->ttl = in.be32();
+  const uint16_t rdlength = in.be16();
+  r->rdata_offset = in.position();
+  r->rdata = in.take(rdlength);  // the record data must lie inside the message
+  if (!in.ok()) [[unlikely]] return false;
+  *offset = in.position();
+  return true;
+}
+
+// Follows the CNAME chain in the answer section (`answers` records from `start`) from `target` (the name asked) to the name that holds the
+// records, leaving that name in `target` and lowering *min_ttl to the smallest TTL along the way. Every record must be well-formed,
+// whatever it is for. Servers put the chain in order, but nothing requires it: each step looks through the whole answer section again.
+// Answer, or Invalid for a malformed message or a CNAME loop.
+ParseResult follow_aliases(ConstByteView m, uint64_t start, uint16_t answers, ArrayView<char> target, uint32_t* min_ttl) {
+  Record r;
+  for (uint32_t hop = 0;; ++hop) {
+    uint64_t o = start;
+    bool aliased = false;
+    for (uint16_t i = 0; i < answers; ++i) {
+      if (!read_record(m, &o, &r)) [[unlikely]] return ParseResult::Invalid;
+      if (aliased || r.klass != kClassIn || r.type != kTypeCname || !names_equal(StringView(r.owner), StringView(target.data()))) continue;
+      uint64_t unused;
+      char next_storage[kMaxName + 1];
+      // The alias may use compression pointers into the whole message, so it is read from there.
+      if (!read_name(m, r.rdata_offset, ArrayView<char>(next_storage), &unused)) [[unlikely]] return ParseResult::Invalid;
+      if (!copy_name(target, StringView(next_storage))) [[unlikely]] return ParseResult::Invalid;
+      *min_ttl = r.ttl < *min_ttl ? r.ttl : *min_ttl;
+      aliased = true;
+    }
+    if (!aliased) return ParseResult::Answer;
+    if (hop >= 16) [[unlikely]] return ParseResult::Invalid;  // a CNAME loop, or a chain longer than any real one
+  }
+}
+
+}  // namespace
+
+ParseResult parse_response(ConstByteView m, uint16_t id, StringView name, Answer* answer, uint16_t type_asked) {
+  char qname_storage[kMaxName + 1];
+  const ArrayView<char> qname(qname_storage);
+  uint64_t start = 0;
+  uint16_t answers = 0;
+  const ParseResult header = check_answer(m, id, name, type_asked, qname, &start, &answers);
+  if (header != ParseResult::Answer) return header;
+
+  // The CNAME chain from the name asked for (for PTR also RFC 2317's classless delegation), then that name's record of the type asked.
   char target_storage[kMaxName + 1];
   const ArrayView<char> target(target_storage);
   if (!copy_name(target, StringView(qname.data()))) [[unlikely]] return ParseResult::Invalid;
   uint32_t min_ttl = 0xFFFFFFFF;
+  const ParseResult chain = follow_aliases(m, start, answers, target, &min_ttl);
+  if (chain != ParseResult::Answer) [[unlikely]] return chain;
+  uint64_t o = start;
+  Record r;
   for (uint16_t i = 0; i < answers; ++i) {
-    char owner_storage[kMaxName + 1];
-    if (!read_name(m, o, ArrayView<char>(owner_storage), &o)) [[unlikely]] return ParseResult::Invalid;
-    in.seek(o);
-    const uint16_t type = in.be16(), klass = in.be16();
-    const uint32_t ttl = in.be32();
-    const uint16_t rdlength = in.be16();
-    ConstByteView rdata = in.take(rdlength);  // the record data must lie inside the message
-    if (!in.ok()) [[unlikely]] return ParseResult::Invalid;
-    if (klass == kClassIn && names_equal(StringView(owner_storage), StringView(target.data()))) {
-      if (type == type_asked && type == kTypePtr) {
-        // The host name the record points to; it may use compression pointers into the whole message, so it is read from there. A
-        // malformed one makes the message invalid; one that is no host name is passed over.
-        uint64_t unused;
-        char host_storage[kMaxName + 1];
-        const uint64_t at = in.position() - rdlength;
-        if (!read_name(m, at, ArrayView<char>(host_storage), &unused)) [[unlikely]] return ParseResult::Invalid;
-        if (unused > in.position()) [[unlikely]] return ParseResult::Invalid;  // the name runs past its record
-        if (read_name(m, at, ArrayView<char>(host_storage), &unused, true) && is_host_name(StringView(host_storage)) &&
-            copy_name(ArrayView<char>(answer->host), StringView(host_storage))) {
-          answer->address = IpAddress();
-          answer->ttl = ttl < min_ttl ? ttl : min_ttl;
-          return ParseResult::Answer;
-        }
-      } else if (type == type_asked && ((type == kTypeA && rdlength == 4) || (type == kTypeAaaa && rdlength == 16))) {
-        ByteReader address(rdata);
-        if (type == kTypeA) answer->address = IpAddress(Ipv4Address::read(address));
-        else answer->address = IpAddress(Ipv6Address::read(address));
-        answer->ttl = ttl < min_ttl ? ttl : min_ttl;
+    if (!read_record(m, &o, &r)) [[unlikely]] return ParseResult::Invalid;
+    if (r.klass != kClassIn || r.type != type_asked || !names_equal(StringView(r.owner), StringView(target.data()))) continue;
+    const uint32_t ttl = r.ttl < min_ttl ? r.ttl : min_ttl;
+    if (type_asked == kTypePtr) {
+      // The host name the record points to; it may use compression pointers into the whole message, so it is read from there. A
+      // malformed one makes the message invalid; one that is no host name is passed over.
+      uint64_t name_end = 0;
+      char host_storage[kMaxName + 1];
+      if (!read_name(m, r.rdata_offset, ArrayView<char>(host_storage), &name_end)) [[unlikely]] return ParseResult::Invalid;
+      if (name_end > r.rdata_offset + r.rdata.size()) [[unlikely]] return ParseResult::Invalid;  // the name runs past its record
+      if (read_name(m, r.rdata_offset, ArrayView<char>(host_storage), &name_end, true) && is_host_name(StringView(host_storage)) &&
+          copy_name(ArrayView<char>(answer->host), StringView(host_storage))) {
+        answer->address = IpAddress();
+        answer->ttl = ttl;
         return ParseResult::Answer;
-      } else if (type == kTypeCname) {  // the name is an alias: from here on look for the target's records
-        uint64_t unused;
-        char next_storage[kMaxName + 1];
-        // The target name may use compression pointers into the whole message, so it is read from there.
-        if (!read_name(m, in.position() - rdlength, ArrayView<char>(next_storage), &unused)) [[unlikely]] return ParseResult::Invalid;
-        if (!copy_name(target, StringView(next_storage))) [[unlikely]] return ParseResult::Invalid;
-        if (ttl < min_ttl) min_ttl = ttl;
       }
+    } else if ((type_asked == kTypeA && r.rdata.size() == 4) || (type_asked == kTypeAaaa && r.rdata.size() == 16)) {
+      ByteReader address(r.rdata);
+      if (type_asked == kTypeA) answer->address = IpAddress(Ipv4Address::read(address));
+      else answer->address = IpAddress(Ipv6Address::read(address));
+      answer->ttl = ttl;
+      return ParseResult::Answer;
     }
-    o = in.position();
   }
   return ParseResult::NoAddress;
+}
+
+ParseResult parse_srv_response(ConstByteView m, uint16_t id, StringView name, ArrayView<SrvRecord> out, uint32_t* count, uint32_t* ttl) {
+  *count = 0;
+  *ttl = 0;
+  char qname_storage[kMaxName + 1];
+  const ArrayView<char> qname(qname_storage);
+  uint64_t start = 0;
+  uint16_t answers = 0;
+  const ParseResult header = check_answer(m, id, name, kTypeSrv, qname, &start, &answers);
+  if (header != ParseResult::Answer) return header;
+
+  // The CNAME chain from the name asked for to the name that holds the SRV records.
+  char target_storage[kMaxName + 1];
+  const ArrayView<char> target(target_storage);
+  if (!copy_name(target, StringView(qname.data()))) [[unlikely]] return ParseResult::Invalid;
+  uint32_t min_ttl = 0xFFFFFFFF;
+  const ParseResult chain = follow_aliases(m, start, answers, target, &min_ttl);
+  if (chain != ParseResult::Answer) [[unlikely]] return chain;
+  Record r;
+
+  // The SRV records of that name: priority, weight, port, then the target (RFC 2782).
+  uint64_t o = start;
+  uint32_t found = 0;
+  for (uint16_t i = 0; i < answers; ++i) {
+    if (!read_record(m, &o, &r)) [[unlikely]] return ParseResult::Invalid;
+    if (r.klass != kClassIn || r.type != kTypeSrv || !names_equal(StringView(r.owner), StringView(target.data()))) continue;
+    ByteReader fields(r.rdata);
+    SrvRecord record{};
+    record.priority = fields.be16();
+    record.weight = fields.be16();
+    record.port = fields.be16();
+    if (!fields.ok()) [[unlikely]] return ParseResult::Invalid;
+    char host_storage[kMaxName + 1];
+    uint64_t name_end = 0;
+    // (RFC 2782 forbids compression in the target, but servers use it: read from the whole message, the name itself inside the record)
+    if (!read_name(m, r.rdata_offset + 6, ArrayView<char>(host_storage), &name_end)) [[unlikely]] return ParseResult::Invalid;
+    if (name_end != r.rdata_offset + r.rdata.size()) [[unlikely]] return ParseResult::Invalid;
+    StringView host(host_storage);
+    if (host.ends_with('.')) host = host.without_suffix(1);
+    min_ttl = r.ttl < min_ttl ? r.ttl : min_ttl;
+    if (host.empty()) continue;  // the target ".": the service is not offered at this name
+    if (!host.copy_to(ArrayView<char>(record.target))) [[unlikely]] return ParseResult::Invalid;
+    ++found;
+    if (*count < out.size()) out[(*count)++] = record;
+  }
+  if (found == 0) return ParseResult::NoAddress;
+  *ttl = min_ttl;
+  return ParseResult::Answer;
 }
 
 }  // namespace network::dns

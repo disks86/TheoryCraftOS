@@ -59,6 +59,10 @@ class NtlmSecurity {
   // Takes what the other end sealed (signature, then the encrypted message) and appends the message to `out`. False if not started, it is
   // shorter than a signature, or its signature is wrong (the message did not come from the other end, or not in this order).
   [[nodiscard]] bool unseal(ConstByteView sealed, ByteBuffer* out);
+  // GSS_GetMICEx / GSS_VerifyMICEx (MS-NLMP 3.4.4): the 16-byte signature of `message` alone (SPNEGO's mechListMIC), in the same sequence
+  // and RC4 key stream as seal() and unseal().
+  [[nodiscard]] bool sign(ConstByteView message, ByteBuffer* out);
+  [[nodiscard]] bool verify(ConstByteView message, ConstByteView signature);
   // The four keys (16 bytes each; the sealing keys are 5 or 7 significant bytes for 40- and 56-bit strength), for the tests.
   const uint8_t* sign_key_out() const { return sign_out_; }
   const uint8_t* seal_key_out() const { return seal_out_key_; }

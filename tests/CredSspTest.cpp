@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <functional>
 #include <vector>
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
@@ -313,12 +314,262 @@ static void test_subject_public_key() {
   CHECK(CredSspClient::subject_public_key(ConstByteView(der.data(), 100)).empty());
 }
 
+// --- Kerberos through SPNEGO (the domain and the acceptor of KerberosTestKdc.hpp) ---------------------------------------------------------
+
+static uint64_t kdc_clock(void*) { return 1700000000; }
+static const char* kServerKey = "3082010a0282010100c3a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f900203010001";
+
+struct KrbOptions {
+  uint32_t version = 6;
+  const char* user = "CORP\\alice";
+  const char* domain = "";
+  const char* password = "S3cret!";
+  const char* host = "rdp.corp.example.com";
+  bool server_mic = false, request_mic = false, pick_ntlm = false, tamper_key = false, tamper_mic = false, no_kdc = false, windows_ec = false;
+  int acceptor_error = 0;
+  // Damages the server's n-th message (0: the answer to the first token) before the client reads it.
+  int damage_message = -1;
+  std::function<void(Bytes&)> damage;
+};
+
+struct KrbResult {
+  bool started = false;
+  CredSspResult result = CredSspResult::Failed;
+  CredSspError error = CredSspError::None;
+  CredSspMechanism mechanism = CredSspMechanism::None;
+  uint32_t status = 0;
+  kerberos::KrbStatus krb = kerberos::KrbStatus::Ok;
+  int32_t krb_error = 0;
+  bool credentials_sent = false;   // the server opened the TSCredentials (whoever they named)
+  bool server_done = false, used_kerberos = false, client_mic = false, spnego = false;
+  uint32_t checksum_flags = 0;
+  std::string failure;
+  size_t offered = 0;
+};
+
+static KrbResult run_kerberos(const KrbOptions& o) {
+  KrbResult res;
+  TestAllocator a;
+  {
+    krb_test::TestDomain d;
+    if (o.no_kdc) d.transport.kdcs.clear();
+    krb_test::TestAcceptor acceptor;
+    acceptor.service_key = d.termsrv;
+    acceptor.error_code = o.acceptor_error;
+    if (o.windows_ec) {
+      acceptor.ec = 16;
+      acceptor.windows_rotation = true;
+    }
+    CredSspTestServer server("alice", "CORP", "S3cret!", unhex(kServerKey), o.version);
+    server.kerberos = &acceptor;
+    server.spnego_pick_ntlm = o.pick_ntlm;
+    server.spnego_server_mic = o.server_mic;
+    server.spnego_request_mic = o.request_mic;
+    server.tamper_key = o.tamper_key;
+    server.tamper_mic = o.tamper_mic;
+    kerberos::TicketCache cache(a);
+    ScriptRandom random;
+    CredSspClient client(a, random, fixed_filetime, nullptr);
+    client.set_kerberos(&d.transport, &cache, StringView(o.host), &kdc_clock, nullptr);
+    NtlmCredentials cred;
+    cred.user = o.user;
+    cred.domain = o.domain;
+    cred.password = o.password;
+    ByteBuffer out(a);
+    res.started = client.start(cred, "WORKSTATION", view(server.public_key), &out);
+    res.error = client.error();
+    res.status = client.status();
+    res.mechanism = client.mechanism();
+    res.krb = client.kerberos_status();
+    res.krb_error = client.kerberos_error();
+    if (res.started) {
+      CHECK(CredSspClient::tsrequest_size(out.view()) == out.size());
+      for (int message = 0; message < 6; ++message) {
+        Bytes reply;
+        const bool ok = server.receive(bytes(out), reply);
+        if (server.done) break;
+        if (reply.empty()) {
+          CHECK(!ok);
+          break;
+        }
+        if (message == o.damage_message && o.damage) o.damage(reply);
+        out.clear();
+        res.result = client.receive(view(reply), &out);
+        if (res.result != CredSspResult::Continue && res.result != CredSspResult::Done) break;
+        if (res.result == CredSspResult::Done) {
+          Bytes none;
+          // (the server checks the credentials; res.server_done says whether they were the ones it knows)
+          res.credentials_sent = server.receive(bytes(out), none) || server.failure == "credentials do not match";
+          break;
+        }
+      }
+      res.error = client.error();
+      res.status = client.status();
+      res.mechanism = client.mechanism();
+      res.krb_error = client.kerberos_error();
+    }
+    res.server_done = server.done && server.got_user == "alice" && server.got_domain == "CORP" && server.got_password == "S3cret!";
+    res.used_kerberos = server.used_kerberos;
+    res.client_mic = server.client_mic;
+    res.spnego = server.spnego;
+    res.checksum_flags = acceptor.checksum_flags;
+    res.failure = server.failure;
+    res.offered = server.offered.size();
+  }
+  CHECK(a.live == 0);
+  return res;
+}
+
+static void test_kerberos() {
+  // Kerberos for every CredSSP version: the AP-REQ (mutual, integrity, confidentiality, sequence; no delegation), the AP-REP with the acceptor's
+  // subkey, the binding and the credentials in Wrap tokens.
+  for (uint32_t v = 2; v <= 6; ++v) {
+    KrbOptions o;
+    o.version = v;
+    const KrbResult r = run_kerberos(o);
+    CHECK(r.started && r.result == CredSspResult::Done && r.mechanism == CredSspMechanism::SpnegoKerberos);
+    CHECK(r.server_done && r.used_kerberos && r.spnego && r.offered == 3 && r.checksum_flags == 58);
+    if (!r.server_done) printf("  version %u: %s\n", v, r.failure.c_str());
+  }
+  {   // The server sends mechListMIC, or asks for one: the client checks and sends its own.
+    KrbOptions o;
+    o.server_mic = true;
+    KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.server_done && r.client_mic);
+    o.server_mic = false;
+    o.request_mic = true;
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.server_done && r.client_mic);
+    // A damaged one is refused.
+    o.server_mic = true;
+    o.request_mic = false;
+    o.tamper_mic = true;
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Failed && r.error == CredSspError::Kerberos && !r.server_done);
+  }
+  {   // Windows' Wrap tokens (EC 16, rotated by RRC + EC).
+    KrbOptions o;
+    o.windows_ec = true;
+    const KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.server_done);
+  }
+  {   // A UPN, and the domain in its own field.
+    KrbOptions o;
+    o.user = "alice@corp.example.com";
+    KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.used_kerberos && r.credentials_sent);   // (sent as typed: the UPN, no domain)
+    o.user = "alice";
+    o.domain = "CORP";
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.server_done && r.used_kerberos);
+  }
+  {   // The server's key does not match: someone is in between.
+    KrbOptions o;
+    o.tamper_key = true;
+    const KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Failed && r.error == CredSspError::BadServerKey);
+  }
+  {   // A wrong password: the KDC refuses it before anything is sent, a logon failure (the window asks again).
+    KrbOptions o;
+    o.password = "wrong";
+    const KrbResult r = run_kerberos(o);
+    CHECK(!r.started && r.error == CredSspError::LogonFailed && r.status == 0xC000006A && r.krb == kerberos::KrbStatus::WrongPassword && r.krb_error == 24);
+  }
+  {   // A user the domain does not know: a logon failure too. But when the realm was only guessed from the server's name, the user may be
+      // one of the server's own: NTLM asks the server.
+    KrbOptions o;
+    o.user = "CORP\\zed";
+    KrbResult r = run_kerberos(o);
+    CHECK(!r.started && r.error == CredSspError::LogonFailed && r.krb == kerberos::KrbStatus::UnknownClient);
+    o.user = "alice";
+    o.host = "rdp.corp.example.com";
+    o.password = "S3cret!";
+    // (alice is in the domain: Kerberos works with the guessed realm)
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.used_kerberos && r.credentials_sent);
+    o.user = "zed";
+    r = run_kerberos(o);
+    CHECK(r.started && r.mechanism == CredSspMechanism::Ntlm && r.krb == kerberos::KrbStatus::UnknownClient && !r.spnego);
+    CHECK(r.result == CredSspResult::Failed && r.error == CredSspError::LogonFailed);   // (and the server does not know zed either)
+  }
+  {   // No KDC, a server the KDC does not know, a host given as an address: NTLM as before.
+    KrbOptions o;
+    o.no_kdc = true;
+    KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.mechanism == CredSspMechanism::Ntlm && r.krb == kerberos::KrbStatus::NoKdc && !r.spnego && r.server_done);
+    o.no_kdc = false;
+    o.host = "other.corp.example.com";
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.mechanism == CredSspMechanism::Ntlm && r.krb == kerberos::KrbStatus::UnknownService && r.server_done);
+    o.host = "10.0.0.5";
+    r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Done && r.mechanism == CredSspMechanism::Ntlm && r.server_done);
+  }
+  {   // The server picks NTLM from the list: NTLM inside SPNEGO, mechListMIC both ways.
+    for (uint32_t v : {3u, 6u}) {
+      KrbOptions o;
+      o.version = v;
+      o.pick_ntlm = true;
+      KrbResult r = run_kerberos(o);
+      CHECK(r.result == CredSspResult::Done && r.mechanism == CredSspMechanism::SpnegoNtlm && r.server_done && r.client_mic && !r.used_kerberos);
+      if (!r.server_done) printf("  spnego ntlm: %s\n", r.failure.c_str());
+      o.tamper_mic = true;
+      r = run_kerberos(o);
+      CHECK(r.result == CredSspResult::Failed && r.error == CredSspError::Kerberos);
+    }
+  }
+  {   // The server refuses the AP-REQ (KRB_AP_ERR_SKEW): the exchange fails with the code.
+    KrbOptions o;
+    o.acceptor_error = 37;
+    const KrbResult r = run_kerberos(o);
+    CHECK(r.result == CredSspResult::Failed && r.error == CredSspError::Kerberos);
+  }
+}
+
+// The server's SPNEGO messages cut short and damaged: the exchange fails (or the damage is harmless), never reads out of bounds.
+static void test_kerberos_damaged() {
+  struct Plan {
+    bool pick_ntlm, server_mic;
+    int message;
+  } plans[] = {{false, true, 0}, {false, false, 1}, {true, false, 0}, {true, false, 1}, {true, false, 2}};
+  for (const Plan& p : plans) {
+    size_t size = 0;
+    {
+      KrbOptions o;
+      o.pick_ntlm = p.pick_ntlm;
+      o.server_mic = p.server_mic;
+      o.damage_message = p.message;
+      o.damage = [&](Bytes& b) { size = b.size(); };
+      CHECK(run_kerberos(o).result == CredSspResult::Done);
+    }
+    CHECK(size > 0);
+    for (size_t cut = 0; cut < size; cut += cut < 40 ? 1 : 13) {
+      KrbOptions o;
+      o.pick_ntlm = p.pick_ntlm;
+      o.server_mic = p.server_mic;
+      o.damage_message = p.message;
+      o.damage = [&](Bytes& b) { b.resize(cut); };
+      CHECK(run_kerberos(o).result == CredSspResult::Failed);
+    }
+    for (size_t bit = 0; bit < size * 8; bit += 11) {
+      KrbOptions o;
+      o.pick_ntlm = p.pick_ntlm;
+      o.server_mic = p.server_mic;
+      o.damage_message = p.message;
+      o.damage = [&](Bytes& b) { b[bit / 8] ^= uint8_t(1 << (bit % 8)); };
+      (void)run_kerberos(o);
+    }
+  }
+}
+
 int main() {
   test_nlmp_vectors();
   test_exchanges();
   test_damaged();
   test_sizes();
   test_subject_public_key();
+  test_kerberos();
+  test_kerberos_damaged();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

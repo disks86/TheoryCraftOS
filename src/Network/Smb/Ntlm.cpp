@@ -160,6 +160,20 @@ bool NtlmSecurity::unseal(ConstByteView sealed, ByteBuffer* out) {
   return true;
 }
 
+bool NtlmSecurity::sign(ConstByteView message, ByteBuffer* out) {
+  if (!active_) [[unlikely]] return false;
+  uint8_t signature[16];
+  make_signature(sign_out_, seal_out_, key_exchange_, sequence_out_++, message, signature);
+  return out->append(ConstByteView(signature, 16));
+}
+
+bool NtlmSecurity::verify(ConstByteView message, ConstByteView signature) {
+  if (!active_ || signature.size() != kSignatureSize) [[unlikely]] return false;
+  uint8_t expected[16];
+  make_signature(sign_in_, seal_in_, key_exchange_, sequence_in_++, message, expected);
+  return crypto::equal_constant_time(expected, signature.data(), 16);
+}
+
 // --- NtlmClient -------------------------------------------------------------------------------------------------------------------------
 
 NtlmClient::~NtlmClient() { secure_zero(session_key_, 16); }

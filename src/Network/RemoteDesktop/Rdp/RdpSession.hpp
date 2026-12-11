@@ -56,6 +56,10 @@
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Utility/ByteStream.hpp"
 
+namespace network::kerberos {
+class TicketCache;
+}
+
 namespace network::remote::rdp {
 
 class RdpLicensing;
@@ -199,6 +203,7 @@ class RdpSession final : public RemoteSession {
   uint8_t fragment_code_ = 0;
   bool in_fragments_ = false;
   uint32_t selected_protocol_ = 0;
+  UniquePointer<kerberos::TicketCache> kerberos_tickets_;   // the session's Kerberos tickets (in memory only), made at the first sign-in
   uint32_t server_version_ = 0;
   uint32_t error_info_ = 0;
   uint16_t user_channel_ = 0, io_channel_ = 1003, message_channel_ = 0, clip_channel_ = 0;

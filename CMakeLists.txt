@@ -204,6 +204,12 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpRedirection.cpp
   src/Network/RemoteDesktop/Rdp/RdpAutoReconnect.cpp
   src/Network/RemoteDesktop/Rdp/CredSsp.cpp
+  src/Network/Kerberos/Der.cpp
+  src/Network/Kerberos/Gss.cpp
+  src/Network/Kerberos/KerberosClient.cpp
+  src/Network/Kerberos/KerberosCrypto.cpp
+  src/Network/Kerberos/KerberosMessages.cpp
+  src/Network/Kerberos/ServerKdcTransport.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
   src/Network/Smb/SmbConnection.cpp

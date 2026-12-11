@@ -24,6 +24,10 @@
 #include "Network/INetworkStack.hpp"
 #include "ObjectContainer/List.hpp"
 
+namespace network::dns {
+enum class ParseResult : uint8_t;  // (Network/Dns/DnsMessage.hpp, private to the resolver)
+}  // namespace network::dns
+
 namespace network {
 
 // The default IDnsResolver. Uses the stack's UDP and TCP sockets to reach the
@@ -36,6 +40,7 @@ class DnsResolver final : public IDnsResolver {
   static constexpr uint32_t kTcpTimeoutMs = 5000;
   static constexpr uint32_t kNegativeTtlSeconds = 30;
   static constexpr uint32_t kMaxTtlSeconds = 3600;
+  static constexpr uint32_t kMaxSrvRecords = 8;      // an SRV query keeps this many records (the first in priority and weight order)
 
   DnsResolver(INetworkStack& stack, allocators::IAllocator& allocator)
       : stack_(stack), allocator_(allocator), queries_(allocator), cache_(allocator), domain_servers_(allocator) {}
@@ -43,6 +48,7 @@ class DnsResolver final : public IDnsResolver {
   SharedPointer<IDnsQuery> query(StringView name) override;
   SharedPointer<IDnsQuery> query_aaaa(StringView name) override;
   SharedPointer<IDnsQuery> query_ptr(const IpAddress& address) override;
+  SharedPointer<IDnsQuery> query_srv(StringView name) override;
   void clear_cache() override;
   uint32_t cache_size() const override;
   bool has_domain_server(StringView name) const override { return domain_servers_.covers(name); }
@@ -60,7 +66,7 @@ class DnsResolver final : public IDnsResolver {
   struct CacheEntry {
     uint64_t expires_ms;
     IpAddress address;  // A, AAAA
-    uint16_t type;      // A, AAAA or PTR
+    uint16_t type;      // A, AAAA or PTR (SRV answers are not cached)
     bool found;         // false: a cached "no such name" or "no such record"
     bool no_such_name;  // (not found: NXDOMAIN rather than NODATA)
     char name[dns::kMaxTextName + 1];  // the name asked for (an ip6.arpa name is 72 characters)
@@ -69,10 +75,10 @@ class DnsResolver final : public IDnsResolver {
 
   void step(Query& query);
   void finish(Query& query, DnsStatus status);
+  // Parses a reply to `query` and takes in what it says (the answer, the cache); the status is left for the caller to set.
+  dns::ParseResult take_reply(Query& query, ConstByteView message);
   SharedPointer<IDnsQuery> start(StringView name, uint16_t type);
   void remember(const Query& query, bool found, const IpAddress& address, StringView host, uint32_t ttl_seconds);
-  void resolved(Query& query, const dns::Answer& answer);
-  void missing(Query& query, bool no_such_name);
   const CacheEntry* lookup(StringView name, uint16_t type);
   bool server(IpAddress* address) const;
   uint32_t random();

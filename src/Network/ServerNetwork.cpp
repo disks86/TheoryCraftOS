@@ -55,6 +55,75 @@ bool resolve_ipv6_only(INetworkStack& stack, StringView host, uint32_t timeout_m
   return true;
 }
 
+// Waits up to `timeout_ms` for the SRV records of `name` from `stack`'s resolver.
+uint32_t lookup_srv(INetworkStack& stack, StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) {
+  SharedPointer<IDnsQuery> query = stack.dns().query_srv(name);
+  if (!query) [[unlikely]] return 0;
+  const uint64_t deadline = stack.now_ms() + timeout_ms;
+  while (query->status() == DnsStatus::Pending && stack.now_ms() < deadline) {
+    stack.poll();
+    kernel::sleep_us(200);
+  }
+  if (query->status() != DnsStatus::Resolved) return 0;
+  return query->srv_records(out);
+}
+
+// The most a request may carry: one datagram that needs no fragments (the stack sends none) over IPv4, 20 bytes less over IPv6.
+constexpr uint64_t kMaxRequestIpv4 = 1472, kMaxRequestIpv6 = 1452;
+// The most a reply is read as: the largest UDP payload there is.
+constexpr uint64_t kMaxReply = 65535;
+
+// Sends `request` from `stack` to `destination`:`port` on a socket of its own and takes the first datagram back from there.
+Status exchange(INetworkStack& stack, const IpAddress& destination, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+  if (request.empty() || request.size() > (destination.v6 ? kMaxRequestIpv6 : kMaxRequestIpv4)) [[unlikely]] return Status::InvalidArgument;
+  SharedPointer<IUdpSocket> socket = stack.udp_open(0);
+  if (!socket) [[unlikely]] return Status::Network;
+  // The reply is read straight into the end of `reply` (room for the largest datagram, cut back to what arrived).
+  const uint64_t start = reply->size();
+  if (!reply->append_unwritten(kMaxReply)) [[unlikely]] return Status::OutOfMemory;
+  const uint64_t deadline = stack.now_ms() + timeout_ms;
+  bool sent = false;
+  for (;;) {
+    // (a send can be refused for a moment, a full transmit queue say: it is tried again until the deadline)
+    if (!sent) sent = socket->send_to_ip(destination, port, request);
+    if (sent) {
+      IpAddress from;
+      uint16_t from_port = 0;
+      uint32_t length = 0;
+      while (socket->receive_from_ip(reply->writable_view().subview(start, kMaxReply), &from, &from_port, &length)) {
+        if (from != destination || from_port != port) continue;  // not from the server asked
+        reply->truncate(start + (length < kMaxReply ? length : kMaxReply));
+        socket->close();
+        return Status::Ok;
+      }
+    }
+    if (stack.now_ms() > deadline) break;
+    stack.poll();
+    kernel::sleep_us(100);
+  }
+  socket->close();
+  reply->truncate(start);
+  return Status::Network;
+}
+
+// Where `host` is for `stack`: an address as it stands, else the name's IPv4 address, else its IPv6 one (if the stack has IPv6).
+bool host_address(INetworkStack& stack, StringView host, uint32_t timeout_ms, IpAddress* out) {
+  Ipv4Address address;
+  Ipv6Address address6;
+  if (parse_ipv4(host, &address)) {
+    *out = IpAddress(address);
+  } else if (parse_ipv6_host(host, &address6)) {
+    *out = IpAddress(address6);
+  } else if (stack.resolve(host, timeout_ms, &address)) {
+    *out = IpAddress(address);
+  } else if (stack.configuration6().configured() && resolve_ipv6_only(stack, host, timeout_ms, &address6)) {
+    *out = IpAddress(address6);
+  } else {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 bool parse_ipv6_host(StringView host, Ipv6Address* address) {
@@ -76,29 +145,63 @@ Status SingleStackNetwork::connect(StringView host, uint16_t port, uint32_t time
   return Status::Network;
 }
 
+uint32_t SingleStackNetwork::lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) {
+  return lookup_srv(stack_, name, timeout_ms, out);
+}
+
+Status SingleStackNetwork::udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+  IpAddress destination;
+  if (!host_address(stack_, host, timeout_ms, &destination)) return Status::Network;
+  if (destination.v6 && !reaches_ipv6(stack_, destination.ipv6)) return Status::Network;
+  return exchange(stack_, destination, port, request, timeout_ms, reply);
+}
+
+namespace {
+
 // Every address goes by the stack the machine's routing picks for it (NetworkStackSet::route: the interface whose network holds it, else the
 // first one that reaches beyond itself; through the VPN when it carries the address), and a name is resolved the way the routing says (the
-// VPN's DNS servers for its domains or a full tunnel).
-Status StackSetNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) {
+// VPN's DNS servers for its domains or a full tunnel). False if the host cannot be found or no interface reaches it.
+bool route_host(NetworkStackSet& stacks, StringView host, uint32_t timeout_ms, IpAddress* destination, INetworkStack** via) {
   Ipv4Address address;
   Ipv6Address address6;
-  IpAddress destination;
   if (parse_ipv4(host, &address)) {
-    destination = IpAddress(address);
+    *destination = IpAddress(address);
   } else if (parse_ipv6_host(host, &address6)) {
-    destination = IpAddress(address6);
-  } else if (stacks_.resolve(host, timeout_ms, &address)) {
-    destination = IpAddress(address);
+    *destination = IpAddress(address6);
+  } else if (stacks.resolve(host, timeout_ms, &address)) {
+    *destination = IpAddress(address);
   } else {
     // No IPv4 address: the name's IPv6 address, asked of the stack that answers for the name.
-    INetworkStack* resolver = stacks_.dns_stack(host);
-    if (!resolver || !resolver->configuration6().configured() || !resolve_ipv6_only(*resolver, host, timeout_ms, &address6)) return Status::Network;
-    destination = IpAddress(address6);
+    INetworkStack* resolver = stacks.dns_stack(host);
+    if (!resolver || !resolver->configuration6().configured() || !resolve_ipv6_only(*resolver, host, timeout_ms, &address6)) return false;
+    *destination = IpAddress(address6);
   }
-  INetworkStack* via = stacks_.route(destination);
-  if (!via || (destination.v6 && !reaches_ipv6(*via, destination.ipv6))) return Status::Network;
+  *via = stacks.route(*destination);
+  return *via && (!destination->v6 || reaches_ipv6(**via, destination->ipv6));
+}
+
+}  // namespace
+
+Status StackSetNetwork::connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) {
+  IpAddress destination;
+  INetworkStack* via = nullptr;
+  if (!route_host(stacks_, host, timeout_ms, &destination, &via)) return Status::Network;
   *stack = via;
   return open_socket(*via, destination, port, timeout_ms, socket);
+}
+
+// A service name is asked of the stack that answers for it (the VPN's DNS servers for its domains).
+uint32_t StackSetNetwork::lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) {
+  INetworkStack* resolver = stacks_.dns_stack(name);
+  if (!resolver) return 0;
+  return lookup_srv(*resolver, name, timeout_ms, out);
+}
+
+Status StackSetNetwork::udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+  IpAddress destination;
+  INetworkStack* via = nullptr;
+  if (!route_host(stacks_, host, timeout_ms, &destination, &via)) return Status::Network;
+  return exchange(*via, destination, port, request, timeout_ms, reply);
 }
 
 }  // namespace network

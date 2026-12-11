@@ -18,14 +18,15 @@
 
 // DNS wire format helpers (RFC 1035): host-name encoding with compression
 // pointers, and building / parsing the one kind of message the resolver uses -
-// a recursive A, AAAA or PTR question and its answer. Private to Network/Dns/.
+// a recursive A, AAAA, PTR or SRV question and its answer. Private to Network/Dns/.
 #pragma once
+#include "Network/Dns/IDnsResolver.hpp"
 #include "Network/NetworkTypes.hpp"
 #include "Utility/StringView.hpp"
 
 namespace network::dns {
 
-constexpr uint16_t kTypeA = 1, kTypeCname = 5, kTypePtr = 12, kTypeAaaa = 28, kClassIn = 1;
+constexpr uint16_t kTypeA = 1, kTypeCname = 5, kTypePtr = 12, kTypeAaaa = 28, kTypeSrv = 33, kClassIn = 1;
 constexpr uint32_t kHeaderSize = 12;
 constexpr uint32_t kMaxName = 255;       // longest encoded name, including the length bytes
 constexpr uint32_t kMaxTextName = 253;   // longest name as dotted text
@@ -62,6 +63,11 @@ ParseResult parse_response(ConstByteView message, uint16_t id, StringView name, 
 
 // Whether `name` (dotted text) is fit to hand a program as a host name: printable ASCII other than space in every label, no empty label.
 bool is_host_name(StringView name);
+// Checks that `message` answers the SRV question (id, `name`) and extracts its SRV records (RFC 2782) into `out`, in the order the message
+// has them; records past out.size() are dropped. *count is how many were written, *ttl the smallest TTL along the CNAME chain and the
+// records. CNAME chains (in any order in the answer section) and name compression (also inside the targets) are handled. Answer when at
+// least one record was found; NoAddress when the name has none, or only records with the target "." ("service not available here").
+ParseResult parse_srv_response(ConstByteView message, uint16_t id, StringView name, ArrayView<SrvRecord> out, uint32_t* count, uint32_t* ttl);
 
 // Case-insensitive comparison of two host names given as text (a trailing dot is ignored).
 bool names_equal(StringView a, StringView b);
