@@ -19,8 +19,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
-#include "Crypto/Rsa.hpp"
-#include "Crypto/X509.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace network::remote::rdp {
@@ -34,7 +33,6 @@ constexpr uint8_t kPreambleVersion3 = 0x03, kExtendedErrors = 0x80;
 
 // Binary blob types (2.2.1.12.1.2).
 constexpr uint16_t kBlobRandom = 0x0002, kBlobEncryptedData = 0x0009, kBlobUserName = 0x000F, kBlobMachineName = 0x0010;
-constexpr uint16_t kBlobRsaKey = 0x0006;
 
 // Error alert codes and state transitions (2.2.1.12.1.3).
 constexpr uint32_t kStatusValidClient = 0x07;
@@ -42,7 +40,6 @@ constexpr uint32_t kTransitionTotalAbort = 1, kTransitionNone = 2, kTransitionRe
 
 constexpr uint32_t kKeyExchangeRsa = 1;
 constexpr uint32_t kPlatformId = 0x04000000 /* CLIENT_OS_ID_WINNT_POST_52 */ | 0x00010000 /* CLIENT_IMAGE_ID_MICROSOFT */;
-constexpr uint32_t kMaxModulusBytes = 512;
 
 // SaltedHash(S, I, R1, R2) = MD5(S + SHA1(I + S + R1 + R2)) (MS-RDPBCGR 5.3.5.1), 16 bytes.
 void salted_hash(ConstByteView secret, ConstByteView salt, const uint8_t* r1, const uint8_t* r2, uint8_t out[16]) {
@@ -191,67 +188,20 @@ RdpLicensing::Result RdpLicensing::on_license_request(ConstByteView body, ByteBu
   if (!rsa) [[unlikely]] return fail("the server offers no key exchange this program knows");
   // (The scope list follows; a client names no scope in its request, so it is not needed.)
 
-  // The licence server's RSA key: a proprietary certificate (version 1), or an X.509 chain whose last certificate holds it (version 2).
-  uint8_t modulus_be[kMaxModulusBytes], exponent_be[4];
-  uint32_t modulus_bytes = 0;
-  ByteReader c(certificate);
-  const uint32_t version = c.le32() & 0x7FFFFFFF;
-  if (!c.ok()) [[unlikely]] return fail("the server did not send its licensing key");
-  if (version == 1) {
-    // dwSigAlgId, dwKeyAlgId, then the RSA public key blob. The signature after it is made with a key Microsoft published, so it proves
-    // nothing about the server and is not checked (the connection is already protected by TLS).
-    c.le32();
-    c.le32();
-    const uint16_t blob_type = c.le16();
-    ByteReader key(c.take(c.le16()));
-    const uint32_t magic = key.le32(), key_length = key.le32(), bits = key.le32();
-    key.le32();
-    const uint32_t exponent = key.le32();
-    if (!c.ok() || !key.ok() || blob_type != kBlobRsaKey || magic != 0x31415352 || key_length < 8 + 64 || key_length - 8 > kMaxModulusBytes ||
-        bits / 8 != key_length - 8 || exponent == 0) [[unlikely]]
-      return fail("the server's licensing key is not valid");
-    modulus_bytes = key_length - 8;
-    const ConstByteView modulus_le = key.take(modulus_bytes);
-    if (!key.ok()) [[unlikely]] return fail("the server's licensing key is not valid");
-    for (uint32_t i = 0; i < modulus_bytes; ++i) modulus_be[i] = modulus_le[modulus_bytes - 1 - i];
-    for (int i = 0; i < 4; ++i) exponent_be[i] = static_cast<uint8_t>(exponent >> (24 - 8 * i));
-  } else if (version == 2) {
-    const uint32_t count = c.le32();
-    if (!c.ok() || count == 0 || count > 16) [[unlikely]] return fail("the server's licensing certificates are not valid");
-    ConstByteView leaf;
-    for (uint32_t i = 0; i < count; ++i) leaf = c.take(c.le32());
-    crypto::Certificate cert;
-    if (!c.ok() || crypto::parse_certificate(leaf, &cert) != crypto::CertStatus::Ok || cert.key_type != crypto::KeyType::Rsa) [[unlikely]]
-      return fail("the server's licensing certificate is not valid");
-    ConstByteView m = cert.rsa_modulus, e = cert.rsa_exponent;
-    while (m.size() && m[0] == 0) m = m.subview(1);
-    while (e.size() && e[0] == 0) e = e.subview(1);
-    if (m.size() < 64 || m.size() > kMaxModulusBytes || e.size() == 0 || e.size() > 4) [[unlikely]] return fail("the server's licensing key is not valid");
-    modulus_bytes = static_cast<uint32_t>(m.size());
-    for (uint32_t i = 0; i < modulus_bytes; ++i) modulus_be[i] = m[i];
-    for (int i = 0; i < 4; ++i) exponent_be[i] = 0;
-    for (uint64_t i = 0; i < e.size(); ++i) exponent_be[4 - e.size() + i] = e[i];
-  } else {
-    return fail("the server did not send its licensing key");
-  }
+  // The licence server's RSA key: a proprietary certificate (version 1), or an X.509 chain whose last certificate holds it (version 2). The
+  // proprietary certificate's signature is made with a key Microsoft published, so it proves nothing about the server and is not checked.
+  ServerKey key;
+  if (!parse_server_certificate(certificate, &key)) [[unlikely]] return fail("the server's licensing key is not valid");
 
   if (!random_.fill(ByteView(s.client_random, 32)) || !random_.fill(ByteView(s.premaster, 48))) [[unlikely]] return fail("no random numbers");
   derive_keys(s.premaster, s.client_random, s.server_random, s.mac_salt, s.licensing_key);
   s.have_keys = true;
 
-  // The premaster secret, encrypted as MS-RDPBCGR 5.3.4.1 does it: a little-endian number raised to the exponent, written little-endian
-  // and followed by 8 zero bytes.
-  uint8_t message[kMaxModulusBytes], encrypted[kMaxModulusBytes];
-  for (uint32_t i = 0; i < modulus_bytes; ++i) message[i] = 0;
-  for (uint32_t i = 0; i < 48; ++i) message[modulus_bytes - 1 - i] = s.premaster[i];
-  const bool encrypted_ok = crypto::rsa_encrypt(crypto::RsaEncryption::None, crypto::HashKind::Sha1, ConstByteView(), ConstByteView(modulus_be, modulus_bytes),
-                                                ConstByteView(exponent_be, 4), ConstByteView(message, modulus_bytes), random_, ByteView(encrypted, modulus_bytes));
-  wipe(message, sizeof message);
-  if (!encrypted_ok) [[unlikely]] return fail("the premaster secret could not be encrypted with the server's key");
+  // The premaster secret, encrypted as MS-RDPBCGR 5.3.4.1 does it (little-endian, followed by 8 zero bytes).
   ByteBuffer secret(allocator_);
+  if (!rsa_encrypt_little_endian(key, ConstByteView(s.premaster, 48), random_, &secret)) [[unlikely]]
+    return fail("the premaster secret could not be encrypted with the server's key");
   bool ok = true;
-  for (uint32_t i = 0; i < modulus_bytes; ++i) ok = ok && secret.put8(encrypted[modulus_bytes - 1 - i]);
-  ok = ok && secret.put_zeros(8);
 
   ByteBuffer& m = s.last;
   m.clear();

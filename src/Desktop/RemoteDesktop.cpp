@@ -364,6 +364,10 @@ void RemoteDesktop::build_menus() {
   if (Menu* options = menu_.add_menu("Options")) {
     clipboard_item_ = options->add_item("Share Clipboard", {&call<&RemoteDesktop::toggle_clipboard>, this});
     view_only_item_ = options->add_item("View Only", {&call<&RemoteDesktop::toggle_view_only>, this});
+    sound_item_ = options->add_item("Play Remote Sound", {&call<&RemoteDesktop::toggle_sound>, this});
+    microphone_item_ = options->add_item("Use Microphone", {&call<&RemoteDesktop::toggle_microphone>, this});
+    desktop_item_ = options->add_item("Share Desktop Folder", {&call<&RemoteDesktop::toggle_desktop_folder>, this});
+    printers_item_ = options->add_item("Share Printers", {&call<&RemoteDesktop::toggle_printers>, this});
   }
   if (Menu* help = menu_.add_menu("Help")) help->add_item("About Remote Desktop", {&call<&RemoteDesktop::about>, this});
 }
@@ -426,6 +430,10 @@ bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView u
   settings.user = user;
   settings.view_only = view_only_;
   settings.clipboard = share_clipboard_;
+  settings.sound = play_sound_;
+  settings.microphone = use_microphone_;
+  settings.share_desktop = share_desktop_;
+  settings.printers = share_printers_;
   // The desktop size asked of an RDP server: what the window shows without scrolling (whole multiples of 4 wide). A VNC server's desktop is
   // shared with whoever sits at it, so its size is left as it is (0).
   const bool rdp = protocol == Protocol::Rdp;
@@ -504,6 +512,34 @@ void RemoteDesktop::toggle_clipboard() {
   update_commands();
 }
 
+void RemoteDesktop::toggle_sound() {
+  play_sound_ = !play_sound_;
+  say(play_sound_ ? StringView("The remote computer's sound plays here with the next connection.")
+                  : StringView("The remote computer's sound does not play here with the next connection."));
+  update_commands();
+}
+
+void RemoteDesktop::toggle_microphone() {
+  use_microphone_ = !use_microphone_;
+  say(use_microphone_ ? StringView("The remote computer may record from this microphone with the next connection.")
+                      : StringView("The remote computer may not record from this microphone with the next connection."));
+  update_commands();
+}
+
+void RemoteDesktop::toggle_desktop_folder() {
+  share_desktop_ = !share_desktop_;
+  say(share_desktop_ ? StringView("The Desktop folder is shared as a drive with the next connection: the remote computer can read and change its files.")
+                     : StringView("The Desktop folder is not shared with the next connection."));
+  update_commands();
+}
+
+void RemoteDesktop::toggle_printers() {
+  share_printers_ = !share_printers_;
+  say(share_printers_ ? StringView("This computer's printers are offered with the next connection.")
+                      : StringView("This computer's printers are not offered with the next connection."));
+  update_commands();
+}
+
 void RemoteDesktop::toggle_view_only() {
   view_only_ = !view_only_;
   say(view_only_ ? StringView("The next connection only shows the screen: no keys or mouse are sent.")
@@ -536,6 +572,24 @@ bool RemoteDesktop::on_key(const KeyArgs& args) {
 void RemoteDesktop::layout() {
   Frame::layout();
   update_scroll();
+  follow_view_size();
+}
+
+void RemoteDesktop::follow_view_size() {
+  // The remote desktop follows the view's size, where the server can change it (an RDP server with display control); the session waits
+  // for the size to settle before it asks the server.
+  if (!session_ || !session_->can_resize()) {
+    asked_width_ = asked_height_ = 0;
+    return;
+  }
+  const Rect2D view = screen_.bounds();
+  if (view.width < 200 || view.height < 200) return;
+  const uint32_t width = static_cast<uint32_t>(view.width) & ~1u, height = static_cast<uint32_t>(view.height);
+  if (width == asked_width_ && height == asked_height_) return;
+  if (session_->request_size(width, height)) {
+    asked_width_ = width;
+    asked_height_ = height;
+  }
 }
 
 void RemoteDesktop::update_scroll() {
@@ -563,6 +617,10 @@ void RemoteDesktop::update_commands() {
   if (reconnect_item_) reconnect_item_->set_enabled(!last_computer_.empty());
   if (clipboard_item_) clipboard_item_->set_checked(share_clipboard_);
   if (view_only_item_) view_only_item_->set_checked(view_only_);
+  if (sound_item_) sound_item_->set_checked(play_sound_);
+  if (microphone_item_) microphone_item_->set_checked(use_microphone_);
+  if (desktop_item_) desktop_item_->set_checked(share_desktop_);
+  if (printers_item_) printers_item_->set_checked(share_printers_);
   if (refresh_item_) refresh_item_->set_enabled(running);
   if (focus_item_) focus_item_->set_enabled(running);
   if (cad_item_) cad_item_->set_enabled(input);
@@ -662,6 +720,7 @@ void RemoteDesktop::update_status() {
     case SessionState::Securing: ok = text.assign("Checking the identity of ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Authenticating: ok = text.assign("Signing in to ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Starting: ok = text.assign("Starting the session on ") && text.append(host_text_.view()) && text.append("..."); break;
+    case SessionState::Reconnecting: ok = text.assign("The connection to ") && text.append(host_text_.view()) && text.append(" was lost. Reconnecting..."); break;
     case SessionState::Connected: was_connected_ = true; ok = text.assign("Connected to ") && text.append(host_text_.view()) && text.append(s.view_only() ? ", view only." : "."); break;
     case SessionState::Disconnected: {
       const SessionError error = s.error();
@@ -757,6 +816,7 @@ bool RemoteDesktop::ask_identity(const IdentityQuestion& question) {
     answer_ = Answer::Waiting;
     question_shown_ = false;
     question_changed_ = question.changed;
+    question_key_only_ = question.key_only;
     for (int i = 0; i < 32; ++i) question_fingerprint_[i] = question.fingerprint[i];
     if (!question_user_.assign(question.host)) [[unlikely]] {
       question_ = Question::None;
@@ -794,7 +854,7 @@ void RemoteDesktop::show_question() {
     const CredentialsDialog::Style style = question_fields_ == CredentialFields::Password ? CredentialsDialog::Style::PasswordOnly : CredentialsDialog::Style::Login;
     if (!credentials_.show(*wm, host_text_.view(), note, question_user_.view(), {&RemoteDesktop::on_credentials_done, this}, style)) answer_ = Answer::No;
   } else {
-    if (!identity_.show(*wm, host_text_.view(), question_fingerprint_, false, question_changed_, {&RemoteDesktop::on_identity_done, this})) answer_ = Answer::No;
+    if (!identity_.show(*wm, host_text_.view(), question_fingerprint_, question_key_only_, question_changed_, {&RemoteDesktop::on_identity_done, this})) answer_ = Answer::No;
   }
 }
 
@@ -823,6 +883,7 @@ void RemoteDesktop::on_identity_done(void* self, Control&) {
 
 void RemoteDesktop::tick() {
   if (__atomic_load_n(&events_, __ATOMIC_SEQ_CST) && !__atomic_load_n(&dispatched_, __ATOMIC_SEQ_CST)) process_events();   // (see wake())
+  follow_view_size();   // (display control may have opened since the last layout)
   if (!session_ || !share_clipboard_ || session_->state() != SessionState::Connected || session_->view_only()) return;
   kernel::Clipboard* clipboard = clipboard_to_use();
   if (!clipboard) return;

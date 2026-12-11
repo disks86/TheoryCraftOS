@@ -121,6 +121,12 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void refresh_screen();
   void toggle_clipboard();
   void toggle_view_only();
+  // RDP's redirection, each for the next connection: the remote sound here (on), this microphone there (off), the Desktop folder as a drive
+  // there (off: the remote computer could read and change its files), this computer's printers there (on).
+  void toggle_sound();
+  void toggle_microphone();
+  void toggle_desktop_folder();
+  void toggle_printers();
   // Gives the keyboard back to this computer: the focus goes to the Computer box.
   void release_keyboard();
   // Puts the keyboard focus on the remote screen.
@@ -147,6 +153,10 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   ServerIdentityDialog& identity_dialog() { return identity_; }
   bool clipboard_shared() const { return share_clipboard_; }
   bool view_only() const { return view_only_; }
+  bool sound_played() const { return play_sound_; }
+  bool microphone_used() const { return use_microphone_; }
+  bool desktop_shared() const { return share_desktop_; }
+  bool printers_shared() const { return share_printers_; }
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -177,6 +187,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void show_question();
   void say(StringView text);
   kernel::Clipboard* clipboard_to_use();
+  // Asks the session for a remote desktop the size of the view, when it can change it and the view changed.
+  void follow_view_size();
   void ring_bell();
   void notify(gui::NoticeKind kind, StringView text);
   void manager_changed() override;
@@ -197,6 +209,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   CredentialsDialog credentials_;
   ServerIdentityDialog identity_;
   gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *reconnect_item_ = nullptr, *clipboard_item_ = nullptr, *view_only_item_ = nullptr,
+                *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr,
                 *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr;
 
   // The last connection (for Reconnect) and what is shown.
@@ -205,6 +218,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   network::remote::SessionState shown_state_ = network::remote::SessionState::Idle;
   uint64_t shown_generation_ = 0;
   bool share_clipboard_ = true, view_only_ = false, was_connected_ = false;
+  bool play_sound_ = true, use_microphone_ = false, share_desktop_ = false, share_printers_ = true;
+  uint32_t asked_width_ = 0, asked_height_ = 0;   // the remote desktop size last asked for (follow_view_size())
   uint64_t clipboard_sequence_ = 0;   // the local clipboard as last passed on (or set from the server)
 
   // The questions the session's thread waits on (under question_mutex_).
@@ -215,7 +230,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   Answer answer_ = Answer::Waiting;
   bool question_shown_ = false, abandon_questions_ = false;
   network::remote::CredentialFields question_fields_ = network::remote::CredentialFields::Password;
-  bool question_failed_ = false, question_changed_ = false;
+  bool question_failed_ = false, question_changed_ = false, question_key_only_ = false;
   String question_user_, answer_user_, answer_password_;
   uint8_t question_fingerprint_[32] = {};
   // Waking the interface's thread.

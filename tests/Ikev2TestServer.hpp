@@ -34,6 +34,7 @@
 #include "OpenConnectTestTls.hpp"
 #include "VpnInnerEapTls.hpp"
 #include "VpnTlsServer.hpp"
+#include "VpnDhcpServer.hpp"
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
@@ -262,6 +263,7 @@ class Ikev2Server {
   // IKE over TCP: connections accepted, messages and packets over them, a connection that did not start with "IKETCP", UDP messages
   // that came while UDP was blocked, keepalives seen over TCP.
   int tcp_connections = 0, tcp_ike_in = 0, tcp_esp_in = 0, udp_blocked = 0;
+  vpntest::DhcpInformServer* dhcp = nullptr;   // answers the client's DHCPINFORM (null: it goes to the network behind, unanswered)
   bool tcp_bad_prefix = false;
   size_t sa_init_bytes = 0;   // the size of the last IKE_SA_INIT request answered
   std::vector<uint16_t> sa_init_groups;   // the groups (transform type 4) the last IKE_SA_INIT offered
@@ -3040,6 +3042,13 @@ class Ikev2Server {
         ++ipcomp_in;
         next = payload[0];
         payload = plain;
+      }
+      if (next == 4 && dhcp) {   // (RRAS's DHCP Relay Agent: a DHCPINFORM from the client is answered through the tunnel)
+        std::vector<uint8_t> answer;
+        if (dhcp->handle(payload.data(), payload.size(), &answer)) {
+          if (!answer.empty()) send_packet(ConstByteView(answer.data(), answer.size()));
+          return;
+        }
       }
       if (next == 4 || next == 41) bed_.tunnel_b.deliver(view(payload));
       return;

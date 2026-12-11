@@ -16,12 +16,15 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// How the network filesystems (SMB, NFS) reach a server: finds the host (by name or address), picks the network interface that can reach it and
-// opens the TCP connection, waiting for it to complete.
+// How the network filesystems (SMB, NFS) and other clients reach a server: finds the host (by name or address), picks the network interface
+// that can reach it and opens the TCP connection, waiting for it to complete; finds a service's servers by their DNS SRV records; and sends
+// one UDP request and waits for its answer (a Kerberos KDC, say).
 #pragma once
 #include "FileSystem/FileSystemTypes.hpp"
+#include "Network/Dns/IDnsResolver.hpp"
 #include "Network/INetworkStack.hpp"
 #include "Network/NetworkStackSet.hpp"
+#include "Utility/ByteBuffer.hpp"
 
 namespace network {
 
@@ -32,6 +35,27 @@ class IServerNetwork {
   // IPv6. *stack is the network stack the socket belongs to: the one to poll while using it. Status::Network if the host cannot be found
   // or reached within `timeout_ms`.
   virtual filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) = 0;
+
+  // The SRV records of `name` (e.g. "_kerberos._tcp.CORP.EXAMPLE.COM"), sorted by priority (ascending) then weight (descending); returns
+  // how many were written to `out` (0: none, not found, or no DNS). Waits up to `timeout_ms` for the answer.
+  virtual uint32_t lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) {
+    (void)name;
+    (void)timeout_ms;
+    (void)out;
+    return 0;
+  }
+  // Sends one UDP datagram `request` to `host` (a name or an IPv4/IPv6 address) on `port` and waits up to `timeout_ms` for one datagram back
+  // from that address and port, appending it to `reply` (datagrams from anywhere else are ignored). Status::Ok; Status::InvalidArgument for
+  // an empty request or one longer than an unfragmented datagram carries (1472 bytes); Status::OutOfMemory; Status::Network if the host
+  // cannot be resolved or reached or no answer came in time; Status::Unsupported where there is no network.
+  virtual filesystem::Status udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+    (void)host;
+    (void)port;
+    (void)request;
+    (void)timeout_ms;
+    (void)reply;
+    return filesystem::Status::Unsupported;
+  }
 
  protected:
   IServerNetwork() = default;
@@ -47,6 +71,8 @@ class StackSetNetwork final : public IServerNetwork {
  public:
   explicit StackSetNetwork(NetworkStackSet& stacks) : stacks_(stacks) {}
   filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) override;
+  uint32_t lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) override;
+  filesystem::Status udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) override;
 
  private:
   NetworkStackSet& stacks_;
@@ -57,6 +83,8 @@ class SingleStackNetwork final : public IServerNetwork {
  public:
   explicit SingleStackNetwork(INetworkStack& stack) : stack_(stack) {}
   filesystem::Status connect(StringView host, uint16_t port, uint32_t timeout_ms, SharedPointer<ITcpSocket>* socket, INetworkStack** stack) override;
+  uint32_t lookup_service(StringView name, uint32_t timeout_ms, ArrayView<SrvRecord> out) override;
+  filesystem::Status udp_exchange(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) override;
 
  private:
   INetworkStack& stack_;

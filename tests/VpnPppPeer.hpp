@@ -30,6 +30,7 @@
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Rc4.hpp"
 #include "Media/Mppc.hpp"
+#include "VpnDhcpServer.hpp"
 
 namespace vpntest {
 
@@ -283,6 +284,7 @@ struct PppPeer {
   uint16_t mru = 1500;
   std::function<void(const std::vector<uint8_t>&)> send;          // a frame to the client (FF 03 included unless compressed)
   std::function<void(const uint8_t*, size_t)> deliver;            // an inner packet from the client
+  DhcpInformServer* dhcp = nullptr;                               // answers the client's DHCPINFORM (as RRAS's relay does)
 
   // State.
   uint64_t now = 0;
@@ -924,6 +926,11 @@ struct PppPeer {
     // A router solicitation from the client: answer with the advertisement (prefix fd99::/64, RDNSS fd99::53, DNSSL corp.example).
     if (p.size() >= 48 && (p[0] >> 4) == 6 && p[6] == 58 && p[40] == 133) {
       if (send_ra) send_router_advertisement();
+      return;
+    }
+    std::vector<uint8_t> answer;
+    if (dhcp && dhcp->handle(p.data(), p.size(), &answer)) {
+      if (!answer.empty()) send_ip(answer.data(), answer.size());
       return;
     }
     if (deliver) deliver(p.data(), p.size());

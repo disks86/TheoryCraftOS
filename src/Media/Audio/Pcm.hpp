@@ -42,5 +42,11 @@ bool convert(ConstByteView data, Encoding encoding, bool big_endian, uint32_t ch
 // How many frames `bytes` of 16-bit audio hold in the given layout.
 inline uint64_t frames_in(uint64_t bytes, Encoding e, uint32_t channels) { return channels ? bytes / (uint64_t{channels} * bytes_per_sample(e)) : 0; }
 
+// ADPCM in whole blocks of `block_align` bytes (a partial block at the end is left out), as WAV files and RDP's sound channel carry it: IMA
+// (WAVE_FORMAT_IMA_ADPCM) and Microsoft's (WAVE_FORMAT_ADPCM, whose coefficients are in `extra`, the WAVEFORMATEX extra bytes; the seven
+// standard ones when it has none). 16-bit audio into `out`. False if the layout is not valid or memory ran out.
+bool decode_ima_adpcm(ConstByteView data, uint32_t channels, uint32_t block_align, uint32_t sample_rate, AudioData* out);
+bool decode_ms_adpcm(ConstByteView data, uint32_t channels, uint32_t block_align, uint32_t sample_rate, ConstByteView extra, AudioData* out);
+
 }  // namespace pcm
 }  // namespace media

@@ -37,11 +37,25 @@
 #include "Network/Tcp/ITcpSocket.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace kernel {
 struct Thread;
+}
+
+namespace audio {
+class AudioMixer;
+class AudioCaptureHub;
+}  // namespace audio
+
+namespace filesystem {
+class IFileSystem;
+}
+
+namespace hardware {
+class IPrinter;
 }
 
 namespace network {
@@ -63,6 +77,7 @@ enum class SessionState : uint8_t {
   Authenticating,  // signing in
   Starting,        // the protocol's own setup after signing in (capabilities, the first picture)
   Connected,       // the server's screen is shown and input goes to it
+  Reconnecting,    // the connection was lost and is being made again to the same session (RDP's automatic reconnection)
   Disconnected,    // over: error() says why
 };
 
@@ -112,6 +127,8 @@ struct IdentityQuestion {
   crypto::CertStatus status = crypto::CertStatus::Ok;   // why the root certificates did not vouch for it
   bool changed = false;                // a different certificate was accepted for this server before
   uint8_t fingerprint[32] = {};        // SHA-256 of `certificate`
+  bool key_only = false;               // the server showed only a public key, not a certificate (RDP's Standard RDP Security): `certificate`
+                                       // holds what it sent and `fingerprint` is of the key; nothing could vouch for it
 };
 
 // What a session needs of the program that shows it. Called on the session's thread.
@@ -130,6 +147,18 @@ class ISessionHost {
   ~ISessionHost() = default;
 };
 
+// The printers a session may offer the remote computer (RDP's printer redirection): a list that may change while it runs. Called on the
+// session's thread.
+class IRedirectedPrinters {
+ public:
+  virtual uint32_t printer_count() = 0;
+  // The index'th printer (null past the end), kept alive for as long as the caller holds it.
+  virtual SharedPointer<hardware::IPrinter> printer(uint32_t index) = 0;
+
+ protected:
+  ~IRedirectedPrinters() = default;
+};
+
 // What every session is given; everything must outlive the sessions.
 struct SessionEnvironment {
   IServerNetwork* network = nullptr;            // required: how servers are reached
@@ -139,6 +168,11 @@ struct SessionEnvironment {
   HostTrust* trust = nullptr;                   // the certificates accepted for servers so far (null: every unchecked certificate is asked about)
   uint64_t (*unix_seconds)(void* context) = nullptr;   // the time for certificate validity, and RDP's time zone and NTLM's time (null: none)
   void* clock_context = nullptr;
+  // RDP's channels (each null: that channel is not offered).
+  audio::AudioMixer* mixer = nullptr;            // where the remote computer's sound plays
+  audio::AudioCaptureHub* capture = nullptr;     // the microphone the remote computer may record from
+  filesystem::IFileSystem* files = nullptr;      // the system's files, for the folder shared as a drive
+  IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
 };
 
 // What a session is started with. Strings are copied by start().
@@ -153,6 +187,11 @@ struct SessionSettings {
   bool clipboard = true;               // exchange clipboard text with the server
   uint32_t keyboard_layout = 0x409;    // RDP: the Windows keyboard layout identifier (0x409: US English)
   StringView client_name;              // RDP: the computer name the server is told (empty: "TheoryCraftOS")
+  // RDP's redirection (each needs what SessionEnvironment gives for it):
+  bool sound = true;                   // play the remote computer's sound here (the mixer)
+  bool microphone = false;             // let the remote computer record from this computer's microphone (the capture hub)
+  bool share_desktop = false;          // share the /Desktop folder as a drive, read and write (the files)
+  bool printers = true;                // offer this computer's printers (the printers)
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.
@@ -307,6 +346,11 @@ class RemoteSession {
   // Tells the server this end's clipboard has new text.
   virtual bool send_clipboard(StringView text) = 0;
   virtual bool protocol_can_resize() const { return false; }
+  // Called by the session's thread after it sent the queued input, while it waits for the server: the protocol's timers. False if the
+  // session failed.
+  virtual bool protocol_poll() { return true; }
+  // The longest the session's thread waits for the network before it calls protocol_poll() again (0: a few seconds).
+  void set_poll_interval(uint32_t ms) { poll_interval_ms_ = ms; }
 
   // --- Helpers for the protocols
   allocators::IAllocator& allocator() const { return allocator_; }
@@ -377,6 +421,22 @@ class RemoteSession {
   TlsSocket* tls() const { return tls_.get(); }
   // The server's certificate after start_tls() (DER; empty before).
   ConstByteView server_certificate() const;
+  // The server that open_connection() and start_tls() go to, in place of the settings' (RDP's server redirection); an empty host goes back
+  // to the settings' server. False if memory ran out.
+  [[nodiscard]] bool set_target(StringView host, uint16_t port);
+  StringView target_host() const { return target_host_.empty() ? host_.view() : target_host_.view(); }
+  uint16_t target_port() const { return target_port_ ? target_port_ : port_; }
+  // A certificate (DER) start_tls() accepts for the next server without asking, as one the roots vouch for: the one a server that was
+  // trusted named for the server it sends the session to. Empty: none.
+  void pin_certificate(ConstByteView certificate);
+  // A server identity that is only a public key (`material` as the server sent it, `fingerprint` the SHA-256 of the key): accepted if it was
+  // accepted for "<scheme>:<host>:<port>" before (HostTrust, or earlier in this session), else put to the user. False (and the session
+  // failed with IdentityRejected) if it is not accepted.
+  bool confirm_server_key(StringView scheme, ConstByteView material, const uint8_t fingerprint[32]);
+  // While on, the states a new connection passes through (Connecting to Starting) are shown as Reconnecting.
+  void set_reconnecting(bool on);
+  // Waits `ms` milliseconds; false (at once) if the session is cancelled meanwhile.
+  bool pause_ms(uint32_t ms);
   // Closes the connection (at the end of the session).
   void close_connection();
   // Sends what the program queued, as the protocol's send_input() / send_clipboard() (also called by read() while it waits).
@@ -387,6 +447,8 @@ class RemoteSession {
 
  private:
   static void thread_main(void* self);
+  // The identity question with what is known about the server: true if it is accepted (by HostTrust, earlier in this session or the user).
+  bool confirm_identity(StringView scheme, IdentityQuestion& question);
   bool copy_settings(const SessionSettings& settings);
   void enqueue(const InputEvent& event);
   // Fills the receive buffer with what the connection has (at least one byte): waits, sending input, as read() says.
@@ -400,6 +462,17 @@ class RemoteSession {
   ISessionHost& host_iface_;
   SessionSettings settings_;
   String host_, user_, domain_, password_, client_name_;
+  String target_host_;
+  uint16_t target_port_ = 0;
+  uint8_t pinned_[32] = {};
+  bool has_pin_ = false;
+  bool reconnecting_ = false;
+  struct Accepted {
+    explicit Accepted(allocators::IAllocator& allocator) : key(allocator) {}
+    String key;
+    uint8_t fingerprint[32] = {};
+  };
+  List<Accepted> accepted_;          // the identities the user accepted in this session (asked once, also without a HostTrust)
   Credentials credentials_;
   uint16_t port_ = 0;
   bool view_only_ = false;
@@ -432,6 +505,7 @@ class RemoteSession {
   uint8_t rx_[16384];
   uint32_t rx_start_ = 0, rx_end_ = 0;
   bool pumping_ = false;             // (no input is sent from inside send_input())
+  uint32_t poll_interval_ms_ = 0;
 };
 
 // A session of the protocol (RDP or VNC). Null if memory ran out.
