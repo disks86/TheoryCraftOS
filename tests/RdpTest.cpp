@@ -22,6 +22,8 @@
 // reactivation at a new size, fast-path and slow-path bitmap updates (uncompressed and interleaved), pointers and the pointer cache, the bell,
 // the clipboard both ways, every kind of input (fast path) and the slow-path Refresh Rect and Suppress Output, and the server's error info
 // at the end. Then the server's messages truncated and with bits flipped, one at a time: the client must end the session cleanly.
+#include "RdpBulkReference.hpp"
+#include "RdpRfxReference.hpp"
 #include <algorithm>
 #include <memory>
 #include <stdio.h>
@@ -180,6 +182,7 @@ struct Config {
   int damage_index = -1;
   enum class Damage { Truncate, FlipBit, Garbage } damage = Damage::Truncate;
   uint32_t damage_seed = 0;
+  int compression = -1;            // 0 to 3: the updates from the first bitmap on are bulk compressed with this type, the clipboard channel with RDP 5.0
 };
 
 struct Results {
@@ -193,6 +196,8 @@ struct Results {
   bool closed_by_server = false;
   std::string error;   // what the server found wrong with the client
   int messages_sent = 0;
+  int compressed_sent = 0;          // updates and channel PDUs the server sent bulk compressed
+  bool channel_compression = false; // the client's Virtual Channel capability says VCCAPS_COMPR_SC
 };
 
 struct RsaKey {
@@ -220,6 +225,19 @@ struct RdpServer final : fakenet::IPeer {
   // Licensing
   uint8_t server_random[32], client_random[32], mac_salt[16], licensing_key[16];
   Bytes challenge = {'T', 'E', 'S', 'T', 0};
+  // Bulk compression (once the updates start).
+  bool compressing = false;
+  bulkref::Mppc mppc8{false}, mppc64{true}, channel_mppc{true};
+  bulkref::Ncrush ncrush;
+  bulkref::Xcrush xcrush;
+  bulkref::Packet compress(const Bytes& data) {
+    switch (config.compression) {
+      case 0: return mppc8.compress(data);
+      case 1: return mppc64.compress(data);
+      case 2: return ncrush.compress(data);
+      default: return xcrush.compress(data);
+    }
+  }
 
   RdpServer(TestAllocator& alloc, const vpntest::TestPki& p, const Config& c, Results& r) : a(alloc), pki(p), config(c), results(r) {
     end = SharedPointer<ServerEnd>::make(a);
@@ -288,15 +306,32 @@ struct RdpServer final : fakenet::IPeer {
     m.push_back(1);
     le16(m, uint32_t(body.size() + 4));
     m.push_back(type2);
-    m.push_back(0);
-    le16(m, 0);
-    add(m, body);
+    if (compressing) {
+      const bulkref::Packet p = compress(body);
+      results.compressed_sent += (p.flags & 0x20) != 0;
+      m.push_back(p.flags);
+      le16(m, uint32_t(p.data.size() + 18));
+      add(m, p.data);
+    } else {
+      m.push_back(0);
+      le16(m, 0);
+      add(m, body);
+    }
     share_control(7, m);
   }
   void fast_path(uint8_t code, const Bytes& data) {
     Bytes update = {code};
-    le16(update, uint32_t(data.size()));
-    add(update, data);
+    if (compressing) {
+      const bulkref::Packet p = compress(data);
+      results.compressed_sent += (p.flags & 0x20) != 0;
+      update[0] |= 0x80;   // FASTPATH_OUTPUT_COMPRESSION_USED
+      update.push_back(p.flags);
+      le16(update, uint32_t(p.data.size()));
+      add(update, p.data);
+    } else {
+      le16(update, uint32_t(data.size()));
+      add(update, data);
+    }
     Bytes m = {0x00};
     be16(m, 0x8000 | uint32_t(update.size() + 3));
     add(m, update);
@@ -306,8 +341,15 @@ struct RdpServer final : fakenet::IPeer {
   void channel(uint16_t id, const Bytes& data) {
     Bytes m;
     le32(m, uint32_t(data.size()));
-    le32(m, 0x03 | 0x10);   // FIRST | LAST | SHOW_PROTOCOL
-    add(m, data);
+    if (compressing) {
+      const bulkref::Packet p = channel_mppc.compress(data);
+      results.compressed_sent += (p.flags & 0x20) != 0;
+      le32(m, 0x03 | 0x10 | uint32_t(p.flags) << 16);   // CHANNEL_PACKET_* and the type in bits 16 to 23
+      add(m, p.data);
+    } else {
+      le32(m, 0x03 | 0x10);   // FIRST | LAST | SHOW_PROTOCOL
+      add(m, data);
+    }
     mcs(id, m);
   }
   void clipboard(uint16_t type, uint16_t flags, const Bytes& body) {
@@ -583,7 +625,7 @@ struct RdpServer final : fakenet::IPeer {
     results.info_user = from_utf16(&d[at], cb_user);
     at += cb_user + 2;
     results.info_password = from_utf16(&d[at], cb_password);
-    results.info_ok = (flags & 0x10) && (flags & 0x00020000);
+    results.info_ok = (flags & 0x10) && (flags & 0x00020000) && (flags & 0x80) /* COMPRESSION */ && ((flags >> 9) & 0xF) == 3 /* RDP 6.1 */;
     // Licensing.
     if (config.licensing == Licensing::Skip) return demand_active(800, 600);
     if (config.licensing == Licensing::ValidClient) {
@@ -774,7 +816,7 @@ struct RdpServer final : fakenet::IPeer {
     const uint32_t sets = get16(&d[at]);
     at += 4;
     uint32_t seen = 0;
-    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false;
+    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false;
     for (uint32_t i = 0; i < sets; ++i) {
       if (at + 4 > d.size()) return error("a Confirm Active with too few capability sets");
       const uint32_t type = get16(&d[at]), n = get16(&d[at + 2]);
@@ -784,13 +826,24 @@ struct RdpServer final : fakenet::IPeer {
       if (type == 2) bitmap_ok = n == 28 && get16(&d[at + 12]) == expected_width() && get16(&d[at + 14]) == expected_height();
       if (type == 3) order_ok = n == 88 && std::all_of(d.begin() + long(at) + 36, d.begin() + long(at) + 68, [](uint8_t b) { return b == 0; });
       if (type == 13) input_ok = n == 88 && (get16(&d[at + 4]) & 0x0001);
+      if (type == 28) surface_ok = n == 12 && get32(&d[at + 4]) == (0x02 | 0x10 | 0x40);
+      if (type == 29) codecs_ok = n == 4 + 1 + 2 * 19 + 3 + 49 && d[at + 4] == 2 && d[at + 4 + 17] == 1 && d[at + 4 + 1 + 19 + 3 + 16] == 3;
+      if (type == 20) results.channel_compression = n >= 8 && (get32(&d[at + 4]) & 0x01);
       at += n;
     }
     if (at != d.size()) return error("bytes after the capability sets");
     const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 20);
-    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok;
-    if (!results.confirm_ok) printf("  confirm active: sets %x general %d bitmap %d input %d order %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok);
+    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok;
+    if (!results.confirm_ok)
+      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok, surface_ok,
+             codecs_ok);
     ++results.confirm_actives;
+  }
+  static std::vector<uint32_t> surface_picture(uint32_t w, uint32_t h) {
+    std::vector<uint32_t> v(size_t(w) * h);
+    for (uint32_t y = 0; y < h; ++y)
+      for (uint32_t x = 0; x < w; ++x) v[size_t(y) * w + x] = 0xFF000000u | ((x * 2) & 0xFF) << 16 | ((y * 3) & 0xFF) << 8 | 0x80;
+    return v;
   }
   uint16_t expected_width() const { return activations == 0 ? 800 : 1024; }
   uint16_t expected_height() const { return activations == 0 ? 600 : 768; }
@@ -815,6 +868,7 @@ struct RdpServer final : fakenet::IPeer {
   }
 
   void updates() {
+    compressing = config.compression >= 0;
     // A fast-path bitmap update: 4 x 2 uncompressed at 32 bits per pixel, bottom row first.
     Bytes bitmap;
     le16(bitmap, 1), le16(bitmap, 1);
@@ -837,6 +891,28 @@ struct RdpServer final : fakenet::IPeer {
     fast_path(5, {});
     fast_path(10, {0, 0});
     share_data(34, {0xE8, 3, 0, 0, 0xC8, 0, 0, 0});   // Play Sound
+    // Surface commands: a frame of RemoteFX (100 x 70 at (200, 100), image mode, RLGR3), NSCodec (40 x 30 at (320, 100), bottom-up, colour
+    // loss 2 and subsampling) and an uncompressed picture (4 x 2 at (380, 100), bottom-up), between frame markers.
+    {
+      Bytes cmds;
+      le16(cmds, 4), le16(cmds, 0), le32(cmds, 77);   // Frame Marker: begin frame 77
+      auto bits = [&](uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t codec, const Bytes& data) {
+        le16(cmds, 1), le16(cmds, x), le16(cmds, y), le16(cmds, x + w), le16(cmds, y + h);
+        cmds.push_back(32), cmds.push_back(0), cmds.push_back(0), cmds.push_back(codec);
+        le16(cmds, w), le16(cmds, h), le32(cmds, uint32_t(data.size()));
+        add(cmds, data);
+      };
+      bits(200, 100, 100, 70, 3, rfxref::encode_picture(surface_picture(100, 70), 100, 70, {{0, 0, 100, 70}}, true, true));
+      std::vector<uint32_t> nsc = surface_picture(40, 30), flipped(nsc.size());
+      for (uint32_t y = 0; y < 30; ++y) std::copy(nsc.begin() + (29 - y) * 40, nsc.begin() + (30 - y) * 40, flipped.begin() + y * 40);
+      bits(320, 100, 40, 30, 1, rfxref::nsc_encode(flipped, 40, 30, 2, true));
+      Bytes raw;
+      for (int y = 1; y >= 0; --y)
+        for (int x = 0; x < 4; ++x) add(raw, {uint8_t(0x20 * x), uint8_t(0x70 * y), 0x33, 0xFF});
+      bits(380, 100, 4, 2, 0, raw);
+      le16(cmds, 4), le16(cmds, 1), le32(cmds, 77);   // end frame 77
+      fast_path(4, cmds);
+    }
     if (clip) {
       clipboard(7, 0, {1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x02 | 0x04 | 0x08, 0, 0, 0});   // capabilities: version 2, long format names (and more)
       clipboard(1, 0, {});                                                                    // Monitor Ready
@@ -1076,10 +1152,13 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
 
 uint32_t pixel(const Run& r, uint32_t x, uint32_t y) { return x < r.width && y < r.height ? r.pixels[size_t(y) * r.width + x] : 0xDEADBEEF; }
 
-void test_full_session() {
+void test_full_session(int compression) {
+  if (compression < 0) printf("full session\n");
+  else printf("full session, bulk compression type %d\n", compression);
   Run run;
   run.pki.make("rdp.test", run.random);
   Config config;
+  config.compression = compression;
   run_session(run, config);
   const Results& r = run.results;
   if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
@@ -1089,6 +1168,8 @@ void test_full_session() {
   CHECK(r.tls_done);
   CHECK(r.info_ok && r.info_user == "alice" && r.info_domain == "CORP" && r.info_password == "S3cret!");
   CHECK(r.confirm_actives == 2 && r.confirm_ok && r.finalizations == 2);
+  CHECK(r.channel_compression);
+  CHECK(compression < 0 ? r.compressed_sent == 0 : r.compressed_sent > 3);
   CHECK(run.state == SessionState::Disconnected);
   CHECK(run.error == SessionError::None);   // (the user signed out: the session ended normally)
   CHECK(run.detail == "The user signed out.");
@@ -1101,6 +1182,24 @@ void test_full_session() {
   CHECK(pixel(run, 14, 20) == 0xFF000000 && pixel(run, 9, 20) == 0xFF000000);
   CHECK((pixel(run, 100, 50) & 0xFFF8FFFF) == 0xFFF80000 && (pixel(run, 103, 51) & 0xFFF8FFFF) == 0xFFF80000);
   CHECK(pixel(run, 104, 50) == 0xFF000000);
+  // The surface commands' pictures.
+  {
+    const std::vector<uint32_t> rfx = RdpServer::surface_picture(100, 70), nsc = RdpServer::surface_picture(40, 30);
+    int rfx_worst = 0, nsc_worst = 0;
+    auto diff = [](uint32_t a, uint32_t b) {
+      int w = 0;
+      for (int s = 0; s < 24; s += 8) w = std::max(w, abs(int((a >> s) & 0xFF) - int((b >> s) & 0xFF)));
+      return w;
+    };
+    for (uint32_t y = 0; y < 70; ++y)
+      for (uint32_t x = 0; x < 100; ++x) rfx_worst = std::max(rfx_worst, diff(pixel(run, 200 + x, 100 + y), rfx[y * 100 + x]));
+    for (uint32_t y = 0; y < 30; ++y)
+      for (uint32_t x = 0; x < 40; ++x) nsc_worst = std::max(nsc_worst, diff(pixel(run, 320 + x, 100 + y), nsc[y * 40 + x]));
+    if (rfx_worst > 24 || nsc_worst > 12) printf("  surface bits: RemoteFX differs by %d, NSCodec by %d\n", rfx_worst, nsc_worst);
+    CHECK(rfx_worst <= 24 && nsc_worst <= 12);
+    CHECK(pixel(run, 300, 100) == 0xFF000000 && pixel(run, 200, 170) == 0xFF000000);
+    CHECK(pixel(run, 380, 100) == 0xFF330000 && pixel(run, 383, 100) == 0xFF330060 && pixel(run, 380, 101) == 0xFF337000);
+  }
   CHECK(run.have_cursor && !run.cursor_hidden && run.cursor_w == 2 && run.cursor_h == 2 && run.cursor_hot == 101);
   CHECK(run.bell);
   // The clipboard both ways.
@@ -1306,6 +1405,7 @@ void test_damage() {
         Run run;
         run.pki.make("rdp.test", run.random);
         Config config;
+        config.compression = index % 5 - 1;   // (the damaged message may be compressed, with each of the types)
         config.damage_index = index;
         config.damage = Config::Damage(kind);
         config.damage_seed = seed * 31 + uint32_t(index);
@@ -1327,8 +1427,7 @@ int main() {
   CHECK(crypto::rsa_parse_blob(ConstByteView(key.blob.data(), key.blob.size()), &key.parts));
   g_rsa = &key;
 
-  printf("full session\n");
-  test_full_session();
+  for (int compression = -1; compression <= 3; ++compression) test_full_session(compression);
   printf("network level authentication\n");
   test_nla();
   printf("licensing\n");

@@ -19,8 +19,10 @@
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
 #include "Network/RemoteDesktop/RemoteKeys.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Utf16.hpp"
@@ -53,7 +55,7 @@ constexpr uint8_t kPdu2Update = 2, kPdu2Control = 20, kPdu2Pointer = 27, kPdu2In
 // Capability set types (2.2.1.13.1.1.1).
 constexpr uint16_t kCapGeneral = 1, kCapBitmap = 2, kCapOrder = 3, kCapBitmapCache = 4, kCapControl = 5, kCapActivation = 7, kCapPointer = 8, kCapShare = 9,
                    kCapColorCache = 10, kCapSound = 12, kCapInput = 13, kCapFont = 14, kCapBrush = 15, kCapGlyphCache = 16, kCapOffscreenCache = 17,
-                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27;
+                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27, kCapSurfaceCommands = 28, kCapBitmapCodecs = 29;
 
 // General capability extraFlags, input flags.
 constexpr uint16_t kFastPathOutput = 0x0001, kLongCredentials = 0x0004, kEncSaltedChecksum = 0x0010, kNoBitmapCompressionHeader = 0x0400;
@@ -79,7 +81,7 @@ constexpr uint16_t kSlowInputSync = 0, kSlowInputScancode = 4, kSlowInputUnicode
 constexpr uint16_t kKbdExtended = 0x0100, kKbdExtended1 = 0x0200, kKbdRelease = 0x8000;
 
 // Virtual channels.
-constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10, kChannelCompressed = 0x00200000;
+constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10;
 constexpr uint32_t kChannelChunk = 1600;
 constexpr uint32_t kClipChannelOptions = 0x80000000u | 0x40000000u | 0x00800000u | 0x00200000u;   // INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP | SHOW_PROTOCOL
 
@@ -270,7 +272,10 @@ void RdpSession::protocol_main() {
   caps_ = UniquePointer<Capabilities>::make(allocator());
   pointers_ = UniquePointer<PointerCache>::make(allocator(), allocator());
   clipboard_ = UniquePointer<Clipboard>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_) [[unlikely]] {
+  bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  channel_bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  surface_ = UniquePointer<SurfaceCommands>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -674,7 +679,7 @@ bool RdpSession::send_client_info() {
   if (domain_length > 510 || user_length > 510 || password_length > 510) [[unlikely]] return fail(SessionError::Unsupported, "the user name, domain or password is too long");
   const uint32_t flags = 0x00000001 /* INFO_MOUSE */ | 0x00000002 /* DISABLECTRLALTDEL */ | (autologon ? 0x00000008u : 0u) /* AUTOLOGON */ | 0x00000010 /* UNICODE */ |
                          0x00000020 /* MAXIMIZESHELL */ | 0x00000040 /* LOGONNOTIFY */ | 0x00000100 /* ENABLEWINDOWSKEY */ | 0x00020000 /* MOUSE_HAS_WHEEL */ |
-                         0x00080000 /* NOAUDIOPLAYBACK */;
+                         0x00080000 /* NOAUDIOPLAYBACK */ | 0x00000080 /* COMPRESSION */ | (bulk::kTypeRdp61 << 9) /* PACKET_COMPR_TYPE_RDP61 */;
   ByteBuffer pdu(allocator());
   bool ok = pdu.put16(kSecInfoPacket) && pdu.put16(0) && pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
             pdu.put16(static_cast<uint32_t>(user_length)) && pdu.put16(static_cast<uint32_t>(password_length)) && pdu.put16(0) && pdu.put16(0) && pdu.append(d.view()) &&
@@ -823,10 +828,14 @@ bool RdpSession::handle_share_control(ConstByteView data) {
         p.le16();   // uncompressedLength
         const uint8_t type2 = p.u8();
         const uint8_t compressed = p.u8();
-        p.le16();
+        const uint16_t compressed_length = p.le16();   // (with the 18 bytes of the share data header)
         if (!p.ok()) [[unlikely]] return fail(SessionError::Protocol, "a share data PDU that is too short");
-        if (compressed & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-        if (!handle_data_pdu(type2, p.rest())) return false;
+        ConstByteView body = p.rest();
+        if (compressed & bulk::kCompressed) {
+          if (compressed_length < 18 || compressed_length - 18u > body.size()) [[unlikely]] return fail(SessionError::Protocol, "a compressed share data PDU of the wrong length");
+          body = body.first(compressed_length - 18u);
+        }
+        if (!decompress(*bulk_, compressed, &body) || !handle_data_pdu(type2, body)) return false;
         break;
       }
       case kPduServerRedirect:
@@ -928,6 +937,7 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
   }
   notify();
   deactivated_ = false;
+  surface_->reset();   // (RemoteFX's header messages come again after a new activation)
   return send_confirm_active() && send_finalization();
 }
 
@@ -962,7 +972,7 @@ bool RdpSession::send_confirm_active() {
       capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return b->put32(0); }) &&
       capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return b->put_zeros(40) && b->put32(0) && b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put16(0) && b->put16(0); }) &&
-      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put32(kChannelChunk); }) &&
+      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapFont, &count, [&](ByteBuffer* b) { return b->put16(0x0001) && b->put16(0); }) &&
@@ -973,7 +983,9 @@ bool RdpSession::send_confirm_active() {
         const uint64_t frame = uint64_t{caps_->width} * caps_->height * 4 + 0x10000;
         return b->put32(static_cast<uint32_t>(frame > 0x200000 ? frame : 0x200000));
       }) &&
-      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; });
+      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; }) &&
+      capability(&caps, kCapSurfaceCommands, &count, [&](ByteBuffer* b) { return b->put32(SurfaceCommands::kCommandFlags) && b->put32(0); }) &&
+      capability(&caps, kCapBitmapCodecs, &count, [&](ByteBuffer* b) { return SurfaceCommands::write_bitmap_codecs(b); });
   static const char kSource[] = "MSTSC";
   ByteBuffer pdu(allocator());
   ok = ok && pdu.put16(0) && pdu.put16(kPduConfirmActive | kProtocolVersion) && pdu.put16(user_channel_) && pdu.put32(share_id_) && pdu.put16(0x03EA) &&
@@ -1052,13 +1064,11 @@ bool RdpSession::handle_fast_path(const Pdu& pdu) {
   while (!r.at_end()) {
     const uint8_t header = r.u8();
     const uint8_t code = header & 0x0F, fragmentation = (header >> 4) & 0x03, compression = header >> 6;
-    if (compression & 0x02) {
-      const uint8_t flags = r.u8();
-      if (flags & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-    }
+    const uint8_t flags = (compression & 0x02) ? r.u8() : 0;   // FASTPATH_OUTPUT_COMPRESSION_USED: compressionFlags
     const uint16_t size = r.le16();
-    const ConstByteView data = r.take(size);
+    ConstByteView data = r.take(size);
     if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update that is too short");
+    if (!decompress(*bulk_, flags, &data)) return false;   // (each fragment is compressed on its own)
     switch (fragmentation) {
       case kFragmentSingle:
         if (in_fragments_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update inside another's fragments");
@@ -1096,9 +1106,20 @@ bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
     case kFpUpdateCachedPointer: return handle_pointer(kPointerCached, data);
     case kFpUpdatePointer: return handle_pointer(kPointerNew, data);
     case kFpUpdateLargePointer: return handle_pointer(kPointerLarge, data);
+    case kFpUpdateSurfaceCommands:
+      switch (surface_->handle(data, framebuffer(), palette_)) {
+        case SurfaceCommands::Status::Ok:
+          if (!activated_) {   // (as for a bitmap update: a server that draws before its Font Map)
+            activated_ = true;
+            set_state(SessionState::Connected);
+          }
+          notify();
+          return true;
+        case SurfaceCommands::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+        default: return fail(SessionError::Protocol, "a surface command from the computer could not be decoded");
+      }
     case kFpUpdateOrders:            // (not offered)
     case kFpUpdateSynchronize:
-    case kFpUpdateSurfaceCommands:   // (not offered)
     case kFpUpdatePointerPosition:   // (this end's pointer is the user's: it is not moved by the server)
     default:
       return true;
@@ -1229,19 +1250,30 @@ bool RdpSession::handle_virtual_channel(uint16_t, ConstByteView data) {
   const uint32_t total = r.le32();
   const uint32_t flags = r.le32();
   if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a virtual channel PDU that is too short");
-  if (flags & kChannelCompressed) return true;   // (compression was not offered)
+  ConstByteView chunk = r.rest();
+  if (!decompress(*channel_bulk_, static_cast<uint8_t>(flags >> 16), &chunk)) return false;   // (CHANNEL_PACKET_* and the type: bits 16 to 23)
   Clipboard& c = *clipboard_;
   if (flags & kChannelFirst) c.incoming.clear();
-  if (total > (16u << 20) || r.remaining() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
+  if (total > (16u << 20) || chunk.size() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
     c.incoming.clear();
     return true;
   }
-  if (!c.incoming.append(r.rest())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!c.incoming.append(chunk)) [[unlikely]] return fail(SessionError::OutOfMemory);
   if (!(flags & kChannelLast)) return true;
   ByteBuffer message(allocator());
   if (!message.append(c.incoming.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
   c.incoming.clear();
   return handle_clipboard_pdu(message.view());
+}
+
+bool RdpSession::decompress(BulkDecompressor& context, uint8_t flags, ConstByteView* data) {
+  if (!(flags & (bulk::kCompressed | bulk::kAtFront | bulk::kFlushed))) return true;
+  switch (context.decompress(flags, *data, data)) {
+    case BulkDecompressor::Status::Ok: return true;
+    case BulkDecompressor::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+    case BulkDecompressor::Status::Corrupt:
+    default: return fail(SessionError::Protocol, "compressed data that does not decompress");
+  }
 }
 
 bool RdpSession::send_virtual_channel(uint16_t channel, ConstByteView data) {
