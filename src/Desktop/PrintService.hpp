@@ -80,6 +80,10 @@ class IPrintService {
   // Prints the pages options.first_page .. options.last_page of `pages` (counted from 1; 0 for the last means to the end), each fitted
   // on a sheet as a picture is.
   virtual bool print_pages(uint32_t printer, IPrintPages& pages, StringView job_name, const PrintOptions& options, String* error) = 0;
+  // Prints an XPS or OpenXPS document. Its print ticket chooses the paper, orientation, duplex, colour and tray (where the printer has
+  // them); `options` give the pages (options.first_page .. options.last_page), the resolution, the copies, toner saving and the halftone.
+  // Each page is drawn at the printer's resolution and sent in its language (PCL or PostScript).
+  virtual bool print_xps(uint32_t printer, ConstByteView document, StringView job_name, const PrintOptions& options, String* error) = 0;
 
  protected:
   constexpr IPrintService() = default;

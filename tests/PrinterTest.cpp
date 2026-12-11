@@ -26,6 +26,7 @@
 #include "Hardware/Printer/Brother/BrotherHl2070n.hpp"
 #include "SystemPrintService.hpp"
 #include "Hardware/Printer/PrintJob.hpp"
+#include "Media/Zip.hpp"
 #include "Hardware/Printer/TextLayout.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
 #include "Hardware/Printer/Usb/UsbPrinter.hpp"
@@ -533,6 +534,177 @@ static void test_print_service() {
   fake->here = true;
   fake->printer_info.languages = 1u << static_cast<uint8_t>(PrinterLanguage::PostScript);
   CHECK(!service.print_text(0, "x", "j", options, &error) && error.view().equals("This printer does not understand PCL."));
+  printers.shutdown();
+}
+
+// ---- Streamed raster pages, two-sided and colour jobs ----
+
+static std::string job_text(ConstByteView bytes) { return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size()); }
+
+static void test_streamed_raster() {
+  TestAllocator a;
+  PrinterInfo info;
+  info.languages = (1u << static_cast<uint8_t>(PrinterLanguage::Pcl)) | (1u << static_cast<uint8_t>(PrinterLanguage::PostScript));
+  info.paper_sizes = 1u << static_cast<uint8_t>(PaperSize::A4);
+  info.max_dpi = 600;
+  JobSettings settings;
+  settings.dpi = 300;
+  // A page streamed row by row is the same PCL as the page given whole.
+  {
+    PageBitmap page(a);
+    CHECK(page.create(64, 8));
+    for (uint32_t y = 0; y < 8; ++y)
+      for (uint32_t x = y; x < 64; x += 3) page.set(x, y, true);
+    PrintJob whole(a, info, settings);
+    CHECK(whole.begin() && whole.add_page(page) && whole.finish());
+    PrintJob streamed(a, info, settings);
+    CHECK(streamed.begin() && streamed.begin_raster(64, 8, RasterFormat::Mono));
+    CHECK(!streamed.finish());   // not in the middle of a page
+    for (uint32_t y = 0; y < 8; ++y) CHECK(streamed.add_raster_row(ConstByteView(page.row(y), 8)));
+    CHECK(streamed.end_raster() && streamed.finish() && streamed.pages() == 1);
+    std::string w = job_text(whole.bytes()), s = job_text(streamed.bytes());
+    // The streamed page also names its size (ESC*r64S ESC*r8T); the rows are the same.
+    const size_t rw = w.find("\x1b*b2M"), rs = s.find("\x1b*b2M");
+    CHECK(rw != std::string::npos && rs != std::string::npos && w.substr(rw) == s.substr(rs));
+    CHECK(s.find("\x1b*r64S\x1b*r8T") != std::string::npos);
+  }
+  // Gray is not a PCL raster; RGB needs a colour job; colour and two-sided jobs need a printer that does them.
+  {
+    PrintJob job(a, info, settings);
+    CHECK(job.begin() && !job.begin_raster(10, 10, RasterFormat::Gray) && job.failed());
+    PrintJob rgb(a, info, settings);
+    CHECK(rgb.begin() && !rgb.begin_raster(10, 10, RasterFormat::Rgb));
+    JobSettings two = settings;
+    two.duplex = Duplex::LongEdge;
+    PrintJob d(a, info, two);
+    CHECK(!d.begin());
+    JobSettings colour = settings;
+    colour.color = true;
+    PrintJob c(a, info, colour);
+    CHECK(!c.begin());
+    PrintJob big(a, info, settings);
+    CHECK(big.begin() && !big.begin_raster(big.page_width() + 1, 10, RasterFormat::Mono));
+  }
+  // A two-sided colour PCL job: PJL DUPLEX and BINDING, ESC&l2S on the page, the PCL 5c RGB configuration and RGB rows.
+  {
+    PrinterInfo colour_info = info;
+    colour_info.color = true;
+    colour_info.duplex = true;
+    JobSettings s2 = settings;
+    s2.color = true;
+    s2.duplex = Duplex::ShortEdge;
+    PrintJob job(a, colour_info, s2);
+    CHECK(job.begin() && job.begin_raster(4, 2, RasterFormat::Rgb));
+    const uint8_t row[12] = {255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0};
+    CHECK(job.add_raster_row(ConstByteView(row, 12)) && job.end_raster());   // (the second row is left white)
+    CHECK(job.begin_raster(16, 1, RasterFormat::Mono) && job.end_raster() && job.finish() && job.pages() == 2);
+    const std::string t = job_text(job.bytes());
+    CHECK(t.find("@PJL SET DUPLEX=ON\r\n@PJL SET BINDING=SHORTEDGE") != std::string::npos && t.find("@PJL SET RENDERMODE=COLOR") != std::string::npos);
+    CHECK(t.find("\x1b&l2S") != std::string::npos);
+    CHECK(t.find(std::string("\x1b*v6W\x00\x03\x08\x08\x08\x08", 11)) != std::string::npos);
+    CHECK(t.find("\x1b*rC") != std::string::npos && t.find("\x1b*r1U") != std::string::npos);   // back to black and white for the mono page
+  }
+  // PostScript: the page device, then an image fed through ASCII85 and RunLength; rows not given are white.
+  {
+    JobSettings ps = settings;
+    ps.language = PrinterLanguage::PostScript;
+    ps.copies = 3;
+    PrintJob job(a, info, ps);
+    CHECK(job.begin() && job.begin_raster(8, 3, RasterFormat::Gray));
+    const uint8_t row[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(job.add_raster_row(ConstByteView(row, 8)) && job.end_raster() && job.finish());
+    const std::string t = job_text(job.bytes());
+    CHECK(t.find("<< /PageSize [595 842] /NumCopies 3 /Duplex false >> setpagedevice") != std::string::npos);
+    CHECK(t.find("/DeviceGray setcolorspace") != std::string::npos && t.find("/Width 8 /Height 3 /BitsPerComponent 8 /Decode [0 1]") != std::string::npos);
+    CHECK(t.find("/ImageMatrix [8 0 0 -3 0 3]") != std::string::npos && t.find("~>\ngrestore\nshowpage\n") != std::string::npos);
+    // The data: run (-7, 0) for the black row, (-7, 255) twice for the white ones, the end code 128: 7 bytes, ASCII85 "...".
+    const size_t at = t.find("image\n") + 6, end = t.find("~>", at);
+    const std::string a85 = t.substr(at, end - at);
+    std::vector<uint8_t> raw;
+    uint32_t group[5], n = 0;
+    for (const char c : a85) {
+      if (c == '\n') continue;
+      group[n++] = uint32_t(c - '!');
+      if (n == 5) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 5; ++k) v = v * 85 + group[k];
+        for (int k = 3; k >= 0; --k) raw.push_back(uint8_t(v >> (k * 8)));
+        n = 0;
+      }
+    }
+    for (uint32_t k = n; k < 5; ++k) group[k] = 84;
+    uint32_t v = 0;
+    for (uint32_t k = 0; k < 5; ++k) v = v * 85 + group[k];
+    for (uint32_t k = 0; k + 1 < n; ++k) raw.push_back(uint8_t(v >> ((3 - k) * 8)));
+    const std::vector<uint8_t> want = {249, 0, 249, 255, 249, 255, 128};
+    CHECK(raw == want);
+    CHECK(t.back() == '\x1b' || t.find("%%EOF\n\x04") != std::string::npos);
+  }
+}
+
+static void test_row_halftoner() {
+  TestAllocator a;
+  for (const Halftone method : {Halftone::Threshold, Halftone::Ordered, Halftone::ErrorDiffusion}) {
+    RowHalftoner h(a);
+    CHECK(h.init(100, method));
+    std::vector<uint8_t> gray(100, 191), bits(13);
+    uint32_t ink = 0;
+    for (uint32_t y = 0; y < 100; ++y) {
+      CHECK(h.row(ConstByteView(gray.data(), gray.size()), y, ByteView(bits.data(), bits.size())));
+      for (uint32_t x = 0; x < 100; ++x) ink += (bits[x / 8] >> (7 - x % 8)) & 1;
+    }
+    // Light grey (191): no toner by threshold, a quarter of the dots by the patterns.
+    if (method == Halftone::Threshold) CHECK(ink == 0);
+    else CHECK(ink > 2300 && ink < 2700);
+    CHECK(!h.row(ConstByteView(gray.data(), 99), 0, ByteView(bits.data(), bits.size())));
+  }
+  RowHalftoner none(a);
+  CHECK(!none.init(0, Halftone::Ordered));
+  CHECK(a.live == 0);
+}
+
+// ---- Printing an XPS document through the print service ----
+
+static void test_print_service_xps() {
+  TestAllocator a;
+  SystemPrinters printers(a);
+  UniquePointer<RecordingPrinter> owned = UniquePointer<RecordingPrinter>::make(a);
+  RecordingPrinter* fake = owned.get();
+  fake->printer_info.languages = 1u << static_cast<uint8_t>(PrinterLanguage::Pcl);
+  fake->printer_info.paper_sizes = 1u << static_cast<uint8_t>(PaperSize::A4);
+  fake->printer_info.max_dpi = 600;
+  CHECK(printers.add(UniquePointer<IPrinter>(static_cast<UniquePointer<RecordingPrinter>&&>(owned))));
+  SystemPrintService service(a, printers);
+  // A one-page XPS package with a black square.
+  ByteBuffer zip(a);
+  {
+    media::ZipWriter w(a, &zip);
+    auto add = [&](const char* name, const char* text) { CHECK(w.add(name, ConstByteView(reinterpret_cast<const uint8_t*>(text), strlen(text)))); };
+    add("[Content_Types].xml", "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" "
+                               "ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>");
+    add("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"R\" "
+                       "Type=\"http://schemas.microsoft.com/xps/2005/06/fixedrepresentation\" Target=\"/seq.xml\"/></Relationships>");
+    add("seq.xml", "<FixedDocumentSequence xmlns=\"http://schemas.microsoft.com/xps/2005/06\"><DocumentReference Source=\"doc.xml\"/></FixedDocumentSequence>");
+    add("doc.xml", "<FixedDocument xmlns=\"http://schemas.microsoft.com/xps/2005/06\"><PageContent Source=\"page.xml\"/></FixedDocument>");
+    add("page.xml", "<FixedPage xmlns=\"http://schemas.microsoft.com/xps/2005/06\" Width=\"793.7\" Height=\"1122.5\">"
+                    "<Path Data=\"M 96,96 L 192,96 192,192 96,192 Z\" Fill=\"#000000\"/></FixedPage>");
+    CHECK(w.finish());
+  }
+  desktop::PrintOptions options;
+  options.dpi = 300;
+  options.copies = 2;
+  String error(a);
+  CHECK(service.print_xps(0, zip.view(), "an xps", options, &error) && fake->submits == 1 && fake->job_name == "an xps");
+  CHECK(contains_text(fake->job, "@PJL SET RESOLUTION=300") && contains_text(fake->job, "\x1b&l26A") && contains_text(fake->job, "\x1b&l2X") && contains_text(fake->job, "\x1b*b2M"));
+  // Errors: not XPS, no pages in the range, a printer that cannot.
+  CHECK(!service.print_xps(0, ConstByteView(reinterpret_cast<const uint8_t*>("junk"), 4), "j", options, &error) && error.view().starts_with("The XPS document cannot be printed"));
+  desktop::PrintOptions ranged = options;
+  ranged.first_page = 4;
+  CHECK(!service.print_xps(0, zip.view(), "j", ranged, &error) && error.view().equals("There are no pages in that range."));
+  CHECK(!service.print_xps(3, zip.view(), "j", options, &error) && error.view().equals("There is no such printer."));
+  fake->printer_info.languages = 0;
+  CHECK(!service.print_xps(0, zip.view(), "j", options, &error) && error.view().equals("This printer cannot print this document."));
+  CHECK(fake->submits == 1);
   printers.shutdown();
 }
 
@@ -2108,6 +2280,9 @@ int main() {
   test_failures_and_registry();
   test_text_layout();
   test_print_service();
+  test_streamed_raster();
+  test_row_halftoner();
+  test_print_service_xps();
   test_device_id();
   test_usb_printer();
   test_usb_variants();

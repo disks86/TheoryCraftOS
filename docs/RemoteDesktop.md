@@ -143,10 +143,21 @@ a case to `make_session()`.
   - secondary: Cache Bitmap revisions 1, 2 and 3 (uncompressed, interleaved, planar, and NSCodec and RemoteFX in revision 3), Cache Color
     Table, Cache Glyph revisions 1 and 2, Cache Brush (1 bit per pixel and colour, compressed or not);
   - alternate secondary: Create Offscreen Bitmap, Switch Surface, Frame Marker, Stream Bitmap First and Next (uncompressed or planar) and
-    Create NineGrid Bitmap (GDI+ is not offered).
+    Create NineGrid Bitmap, and the six GDI+ orders (below).
   The caches offered: three revision 2 bitmap caches when the server's Bitmap Cache Host Support asks for them, else revision 1; the
   NineGrid cache (256 bitmaps in 2560 KB); ten glyph caches and the fragment cache (`GLYPH_SUPPORT_ENCODE`); 500 offscreen bitmaps
   in 7680 KB; 256 brushes of each kind (`BRUSH_COLOR_FULL`); six colour tables.
+  **GDI+ 1.1 remoting** (`Rdp/RdpGdiPlus.*`, MS-RDPEGDI 2.2.1.3 and 2.2.2.2.1.3.6): TS_DRAW_GDIPLUS_CAPABILITYSET is sent with
+  caching level one and every cache at the specification's maxima (10 graphics, 5 brush, 5 pen, 10 image and 2 image attributes entries;
+  chunks of 512, 2048, 1024 and 64 bytes; an image cache of 256 chunks of 4096 bytes, 128 to an image). Draw GDI+ First, Next and End carry
+  EMF+ records (with the 8-byte header servers send or MS-EMFPLUS's 12-byte one); at the End the records that refer to a cache entry (Size
+  with its top bit set) are replaced by the entry, the result is checked against cbTotalEmfSize, and the records are played by the EMF+
+  player (`src/Graphics/Metafile`, [Metafiles.md](Metafiles.md)) onto the current surface, the screen or an offscreen bitmap, with the
+  damage it drew. The player's objects and graphics state last for the connection, as the server expects; EmfPlusSetTSGraphics and
+  EmfPlusSetTSClip set the state of a drawing. Draw GDI+ Cache First, Next and End fill the five caches (GDIP_REMOVE_CACHEENTRY honoured,
+  entries larger than their chunk size or the image cache refused). Contents that cannot be drawn or cached (records that do not play, a
+  missing cache entry, sizes that do not add up) are not a protocol error: the client sends the GDI+ Error PDU
+  (GDIPLUS_ERR_FLUSH_AND_DISABLE_DRAWGDIPLUS) once and draws no further GDI+ orders, and the server falls back to bitmaps (3.2.5.2.4).
   **Persistent bitmap caches** (`Rdp/RdpPersistentCache.*`): with the system's files the revision 2 caches are persistent. Pictures the
   server sends with a key, and the graphics pipeline's cache entries, are kept at the end of a connection in
   `/AppStore/RemoteDesktop/BitmapCache/<host>_<port>.cache` (`filesystem::layout::kRemoteDesktopBitmapCache`; at most 600, 600 and 1024
@@ -320,8 +331,11 @@ Keyboard Output Report in boot mode). The toolkit has it as `Window::lock_keys()
 
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
-- RDP: the GDI+ orders (EMF+ records: there is no EMF+ renderer, so TS_DRAW_GDIPLUS_CAPABILITYSET is not sent and servers draw with the
-  other orders); the DrawNineGrid Cache Error PDU is never sent (a NineGrid bitmap that does not fit ends the session as a protocol
+- RDP: GDI+ remoting is tested only against the fake server and orders written from the specification (no Windows server with GDI+
+  remoting was available); how a reference to a cached entry counts in cbTotalEmfSize (the entry's records as they were sent) and the
+  life of GDI+ objects across Draw GDI+ orders (kept for the connection) are read from the specification, which does not spell them out.
+  Text of EmfPlusDrawDriverString with glyph indices is drawn with the closest bundled font, whose glyph indices may differ from the
+  server's font. See [Metafiles.md](Metafiles.md) for the metafile players' own gaps. The DrawNineGrid Cache Error PDU is never sent (a NineGrid bitmap that does not fit ends the session as a protocol
   error); in the graphics pipeline, QoE Frame Acknowledge is not sent (it is optional); the Frame Acknowledge capability of surface
   commands is not offered (frame markers are taken and need no acknowledgement); smart-card sign-in to the network level authentication itself (PKINIT and CredSSP's
   TSSmartCardCreds: the card can be used on the remote sign-in screen through the redirection, but not to authenticate before the session);
@@ -331,8 +345,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
   ends of the tests, written from the specifications, not against a Windows server.
-- RDP channels: printers get PostScript or PCL, not XPS (nothing on
-  this system renders XPS to what a printer reads). On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
+- RDP channels: printers get PostScript or PCL, not XPS. The XPS renderer and XPS printing exist ([Xps.md](Xps.md)), but Easy Print also
+  needs the client end of MS-RDPEXPS (the TSVCTKT and XPSRD dynamic channels: print capabilities, print ticket and DEVMODE conversion),
+  which is not written, so RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT is not announced and DR_PRN_USING_XPS is ignored. On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
   volumes and the read-only file systems (setting them, or creating a file with them, answers `STATUS_NOT_SUPPORTED`); short names are the
   session's, not written to the volume (another program on this computer does not see them, and a FAT volume's own short names are not
   read); byte-range locks hold only between the handles of the session; the file systems report one kind of modification, so a request
@@ -436,7 +451,13 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   transparent colour, with per-pixel alpha and mirrored, at true size and clipped by MultiDrawNineGrid, against a reference transformation;
   the persistent caches (keys kept and listed in Persistent Key List PDUs of at most 169 keys with their totals and flags, a MemBlt read
   from disk, other colour depths ignored) and their file cut at every length and with every bit flipped (all of it dropped); then every
-  order cut short (each prefix must fail) and with bits flipped.
+  order cut short (each prefix must fail) and with bits flipped. GDI+ remoting: the capability set byte for byte, Draw GDI+ End alone
+  and First/Next/End split inside records (8- and 12-byte record headers), brushes and graphics state cached in pieces and referenced
+  (with GDIP_REMOVE_CACHEENTRY), drawing on an offscreen bitmap shown by MemBlt, pixels compared with rectangles painted by their pixel
+  centres; every kind of wrong contents (cbTotalEmfSize, missing or unknown cache entries, records of the wrong cache, entries over their
+  chunk size, records that do not play, a Next without a First) reporting the Error PDU once and disabling GDI+; every order cut short and
+  with bits flipped.
+- `tests/MetafileTest.cpp`: the EMF+, EMF and WMF players (see [Metafiles.md](Metafiles.md)).
 - `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
   the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
   included), then cut short and with bits flipped.

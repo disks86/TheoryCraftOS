@@ -17,6 +17,7 @@
  */
 
 #include "SystemPrintService.hpp"
+#include "Document/Xps/XpsPrint.hpp"
 
 using namespace hardware;
 using desktop::PrinterListing;
@@ -133,4 +134,35 @@ bool SystemPrintService::print_pages(uint32_t index, desktop::IPrintPages& pages
     if (!job.add_page(page)) [[unlikely]] return fail(error, "The page could not be turned into a job.");
   }
   return deliver(printer, job, name, error);
+}
+
+bool SystemPrintService::print_xps(uint32_t index, ConstByteView document, StringView job_name, const PrintOptions& options, String* error) {
+  SharedPointer<IPrinter> printer = printers_.share(index);
+  if (!printer) [[unlikely]] return fail(error, "There is no such printer.");
+  char name[64];
+  copy_name(job_name, name);
+  document::xps::XpsPrintRequest request;
+  request.job_name = name;
+  request.first_page = options.first_page;
+  request.last_page = options.last_page;
+  request.halftone = options.halftone;
+  request.dpi = options.dpi;
+  request.copies = options.copies;
+  request.toner_save = options.toner_save;
+  ByteBuffer job(allocator_);
+  const document::xps::Status status = document::xps::build_xps_job(allocator_, printer->info(), document, request, &job);
+  if (status != document::xps::Status::Ok) [[unlikely]] {
+    if (status == document::xps::Status::BadArgument) return fail(error, "There are no pages in that range.");
+    if (status == document::xps::Status::Unprintable) return fail(error, "This printer cannot print this document.");
+    if (status == document::xps::Status::OutOfMemory) return fail(error, "There is not enough memory to print the document.");
+    if (error) {
+      (void)error->assign("The XPS document cannot be printed: ");
+      (void)error->append(document::xps::status_text(status));
+      (void)error->append(".");
+    }
+    return false;
+  }
+  if (!printer->present()) [[unlikely]] return fail(error, "The printer is not connected.");
+  if (!printer->submit(job.view(), name)) [[unlikely]] return fail(error, "The printer's queue is full.");
+  return true;
 }

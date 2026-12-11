@@ -36,6 +36,8 @@ constexpr uint32_t mm10_to_pixels(uint32_t mm10, uint32_t dpi) { return static_c
 
 enum class PaperSource : uint8_t { Auto, Tray1, Manual, Tray2 };
 enum class PrinterLanguage : uint8_t { Pcl, PostScript };
+// Printing on both sides of the sheet, bound on the long edge (the pages turn like a book's) or the short edge (like a calendar's).
+enum class Duplex : uint8_t { OneSided, LongEdge, ShortEdge };
 
 // What a printer is and can do.
 struct PrinterInfo {
@@ -62,6 +64,8 @@ struct JobSettings {
   uint16_t copies = 1;
   bool toner_save = false;
   bool landscape = false;
+  Duplex duplex = Duplex::OneSided;   // needs PrinterInfo::duplex
+  bool color = false;                 // colour raster pages (begin_raster with RasterFormat::Rgb); needs PrinterInfo::color
 };
 
 // A page as the engine prints it: one bit per dot, 1 = toner, rows from the top, most significant bit first, rows

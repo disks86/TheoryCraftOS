@@ -1627,6 +1627,8 @@ bool RdpSession::send_confirm_active() {
       capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_glyph_cache(b); }) &&
       capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_offscreen_cache(b); }) &&
       capability(&caps, DrawingOrders::kCapDrawNineGridCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_draw_nine_grid_cache(b); }) &&
+      // GDI+ 1.1 remoting (Rdp/RdpGdiPlus.hpp): the Draw GDI+ orders and their caches, played by the EMF+ player.
+      capability(&caps, GdiPlusOrders::kCapDrawGdiPlus, &count, [&](ByteBuffer* b) { return GdiPlusOrders::write_capability(b); }) &&
       capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
@@ -1888,7 +1890,13 @@ bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
 }
 
 bool RdpSession::handle_orders(ConstByteView orders, uint32_t count) {
-  switch (orders_->handle(orders, count, framebuffer(), palette_)) {
+  const DrawingOrders::Status status = orders_->handle(orders, count, framebuffer(), palette_);
+  if (orders_->take_gdiplus_error()) {   // a GDI+ order that could not be drawn: the server is to send bitmaps instead (MS-RDPEGDI 3.2.5.2.4)
+    ByteBuffer body(allocator());
+    if (!GdiPlusOrders::write_error_pdu(&body)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    if (!send_data_pdu(GdiPlusOrders::kPdu2DrawGdiPlusError, body.view())) [[unlikely]] return false;
+  }
+  switch (status) {
     case DrawingOrders::Status::Ok:
       if (!activated_) {   // (as for a bitmap update: a server that draws before its Font Map)
         activated_ = true;

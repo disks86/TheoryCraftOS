@@ -54,6 +54,7 @@
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGdi.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpGdiPlus.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpPersistentCache.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpRfx.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -122,6 +123,10 @@ class DrawingOrders {
   [[nodiscard]] Status handle(ConstByteView orders, uint32_t count, RemoteFramebuffer& framebuffer, const uint32_t* palette);
   // The same with the screen as a plain target; `*damage` grows by what changed on it.
   [[nodiscard]] Status handle(ConstByteView orders, uint32_t count, gdi::Target screen, const uint32_t* palette, gdi::Rect* damage);
+
+  // GDI+ remoting (the Draw GDI+ orders, RdpGdiPlus.hpp): true once after a GDI+ order failed, when the GDI+ Error PDU is to be sent.
+  bool take_gdiplus_error() { return gdiplus_ && gdiplus_->take_error(); }
+  const GdiPlusOrders* gdiplus() const { return gdiplus_.get(); }
 
   // What the last failure was about (a static text), for the status bar and the tests.
   const char* failure() const { return failure_; }
@@ -277,6 +282,7 @@ class DrawingOrders {
   uint8_t glyph_support_ = kGlyphSupportEncode;
   const char* failure_ = "";
   IWindowOrders* window_orders_ = nullptr;
+  UniquePointer<GdiPlusOrders> gdiplus_;
 };
 
 }  // namespace network::remote::rdp

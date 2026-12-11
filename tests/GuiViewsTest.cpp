@@ -4928,6 +4928,17 @@ struct FakePrintService final : desktop::IPrintService {
     }
     return true;
   }
+  uint64_t xps_bytes = 0;
+  bool print_xps(uint32_t p, ConstByteView document, StringView name, const desktop::PrintOptions& o, String* error) override {
+    if (fail_with) { error->assign(fail_with); return false; }
+    ++jobs;
+    last_printer = p;
+    last_name.assign(name.data(), name.size());
+    last_options = o;
+    last_text.clear();
+    xps_bytes = document.size();
+    return true;
+  }
 };
 
 static void test_print_dialog() {
