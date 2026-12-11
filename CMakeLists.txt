@@ -224,6 +224,8 @@ add_executable(BOOTX64
   src/Crypto/XChaCha20Poly1305.cpp
   src/Crypto/Blake2s.cpp
   src/Crypto/X25519.cpp
+  src/Crypto/X448.cpp
+  src/Crypto/Ffdh.cpp
   src/Crypto/Sha3.cpp
   src/Crypto/MlKem.cpp
   src/Crypto/BcryptPbkdf.cpp

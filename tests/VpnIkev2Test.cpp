@@ -288,6 +288,31 @@ static void test_dh() {
     CHECK(k.shared_secret(view(from_hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")), ByteView(shared)));
     CHECK(same_hex(ConstByteView(shared, 32), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742"));
   }
+  // Curve448 (RFC 8031, with RFC 7748 6.2's keys): the KE value is the u coordinate, the secret X448(a, peer); an all-zero result (a point
+  // of small order, here u = 0 and u = 1) is refused, and so is a value of the wrong length.
+  {
+    FixedRandom r(from_hex("9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b"));
+    DhKey k;
+    CHECK(k.generate(DhGroup::Curve448, r));
+    CHECK(dh_public_bytes(DhGroup::Curve448) == 56 && dh_shared_bytes(DhGroup::Curve448) == 56 && std::string(dh_name(DhGroup::Curve448)) == "Curve448");
+    CHECK(same_hex(k.public_value(), "9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0"));
+    uint8_t shared[56];
+    CHECK(k.shared_secret(view(from_hex("3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609")),
+                          ByteView(shared)));
+    CHECK(same_hex(ConstByteView(shared, 56), "07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d"));
+    Bytes small(56, 0);
+    CHECK(!k.shared_secret(view(small), ByteView(shared)));
+    small[0] = 1;
+    CHECK(!k.shared_secret(view(small), ByteView(shared)));
+    CHECK(!k.shared_secret(ConstByteView(small.data(), 32), ByteView(shared)));
+    // IKEv2 only: IKEv1 has no group description for it
+    CHECK(dh_group_known(DhGroup::Curve448) && ike_group_known(DhGroup::Curve448));
+    ProposalList list;
+    const char* why = nullptr;
+    CHECK(parse_proposals(StringView("aes256gcm16-prfsha384-curve448"), ProposalKind::Ike, &list, &why) && list.count == 1 &&
+          list.items[0].group_count == 1 && list.items[0].groups[0] == DhGroup::Curve448);
+    CHECK(parse_proposals(StringView("aes128gcm16-prfsha256-x448"), ProposalKind::Ike, &list, &why) && list.items[0].groups[0] == DhGroup::Curve448);
+  }
   // ECP-256 (RFC 5903 8.1): the KE value is x | y, the shared secret x.
   {
     FixedRandom r(from_hex("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433"));
@@ -1211,6 +1236,31 @@ static void test_ikev2_unreachable_and_no_proposal() {
     v.set(ipsec::keys::kIke, "rot13-md4");
     CHECK(!v.connect());
     CHECK(v.tunnel->error() == TunnelError::Configuration);
+  }
+}
+
+// IKE_SA_INIT with Curve448 (RFC 8031, IKEv2 group 32) as the key exchange: offered alone, and taken after the server asks for it with
+// INVALID_KE_PAYLOAD.
+static void test_ikev2_curve448() {
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.group = 32;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-curve448");
+    CHECK_UP(v);
+    CHECK(v.logged("Curve448"));
+    CHECK(v.bed->echo(20000));
+  }
+  {
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.group = 32;
+    V2 v(cfg);
+    v.set(ipsec::keys::kIke, "aes256gcm16-prfsha256-ecp256-curve25519-curve448");
+    CHECK_UP(v);
+    CHECK(v.logged("the server prefers Curve448"));
+    CHECK(v.bed->echo(20000));
   }
 }
 
@@ -3931,6 +3981,7 @@ int main(int argc, char** argv) {
       {"test_ikev2_tampered_auth_and_retransmit", test_ikev2_tampered_auth_and_retransmit},
       {"test_ikev2_unreachable_and_no_proposal", test_ikev2_unreachable_and_no_proposal},
       {"test_ikev2_server_delete_and_outer_v6", test_ikev2_server_delete_and_outer_v6},
+      {"test_ikev2_curve448", test_ikev2_curve448},
       {"test_ikev2_auth_lifetime", test_ikev2_auth_lifetime},
       {"test_ikev2_eap_tls13", test_ikev2_eap_tls13},
       {"test_ikev2_eap_tls12_small_fragments", test_ikev2_eap_tls12_small_fragments},

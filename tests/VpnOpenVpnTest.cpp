@@ -302,7 +302,7 @@ struct TlsServer13 {
   uint8_t c_hs[32] = {}, s_hs[32] = {}, c_ap[32] = {}, exporter[32] = {};
   bool client_cert_verified = false, client_alert = false;
   uint8_t alert = 0;
-  // the key exchange group it takes (X25519, P-256, P-384 or P-521: the client must have sent a share of it), and what the ClientHello
+  // the key exchange group it takes (any TLS 1.3 group: the client must have sent a share of it), and what the ClientHello
   // offered: supported_groups and the groups of its key shares, in order
   uint16_t group = 0x1d;
   std::vector<uint16_t> groups_offered, shares_offered;
@@ -428,21 +428,13 @@ struct TlsServer13 {
     if (!tls13) return fail(70);    // protocol_version: TLS 1.3 only here
     if (!aes128 || peer_key.empty()) return fail(40);
     append(transcript, message);
-    uint8_t priv[66] = {}, pub[133] = {}, shared[66] = {};
-    uint32_t pub_size = 32, shared_size = 32;
-    if (group == 0x1d) {
-      if (peer_key.size() != 32) return fail(47);
-      random.fill(ByteView(priv, 32));
-      crypto::x25519_public_key(priv, pub);
-      if (!crypto::x25519_shared_secret(priv, peer_key.data(), shared)) return fail(47);
-    } else {
-      const crypto::EcCurve curve = group == 0x17 ? crypto::EcCurve::P256 : group == 0x18 ? crypto::EcCurve::P384 : crypto::EcCurve::P521;
-      pub_size = crypto::ec_point_size(curve);
-      shared_size = (pub_size - 1) / 2;
-      if (!crypto::ec_generate_private(curve, random, priv) || !crypto::ec_public_key(curve, priv, pub) ||
-          !crypto::ec_ecdh(curve, priv, view(peer_key), shared))
-        return fail(47);
-    }
+    // (any TLS 1.3 group: X25519, X448, the NIST and Brainpool curves, FFDHE with Y and the secret left padded to the prime's size)
+    tls::KeyShare share;
+    uint8_t shared[tls::kMaxGroupSecretBytes] = {};
+    uint32_t shared_size = 0;
+    if (!share.generate(group, random, g_alloc) || !share.shared_secret(view(peer_key), g_alloc, ByteView(shared), &shared_size)) return fail(47);
+    const uint8_t* pub = share.public_value().data();
+    const uint32_t pub_size = static_cast<uint32_t>(share.public_value().size());
     Bytes body{3, 3};
     Bytes server_random(32);
     random.fill(ByteView(server_random.data(), 32));
@@ -703,7 +695,7 @@ struct ServerOptions {
   std::string extra_push;
   bool request_cert = false, require_cert = false;
   std::string cert_name = "server";  // tests/data/openvpn/<name>.pem and .key
-  uint16_t tls_group = 0x1d;         // the TLS key exchange group it takes (X25519, P-256 0x17, P-384 0x18, P-521 0x19)
+  uint16_t tls_group = 0x1d;         // the TLS key exchange group it takes (X25519, P-256 0x17, P-384 0x18, P-521 0x19, X448 0x1e, ffdhe 0x100..)
   enum class Proxy { None, Http, Socks } proxy = Proxy::None;
   // the HTTP proxy's sign-in: Basic (proxyuser / proxypass), or NTLM (MS-NLMP) with ntlm_user / ntlm_domain / ntlm_password
   enum class HttpAuth { Basic, Ntlm1, Ntlm2 } http_auth = HttpAuth::Basic;
@@ -3182,6 +3174,10 @@ static void test_tls_option_units() {
     CHECK(ov::tls_suite_allowed_at(0xc013, 3) && !ov::tls_suite_allowed_at(0xc013, 4) && !ov::tls_suite_allowed_at(0xc014, 4));   // (SHA-1 HMAC: 160 bits)
     CHECK(ov::tls_suite_allowed_at(0xc030, 5) && !ov::tls_suite_allowed_at(0xc02f, 4) && ov::tls_suite_allowed_at(0xc02f, 3));
     CHECK(ov::tls_group_allowed_at(0x1d, 3) && !ov::tls_group_allowed_at(0x1d, 4) && ov::tls_group_allowed_at(0x18, 4) && ov::tls_group_allowed_at(0x19, 5));
+    // (X448 224 bits, ffdhe2048 112, ffdhe3072 128, ffdhe8192 192, the Brainpool curves as the NIST ones of their size)
+    CHECK(ov::tls_group_allowed_at(0x1e, 4) && !ov::tls_group_allowed_at(0x1e, 5) && ov::tls_group_allowed_at(0x100, 2) && !ov::tls_group_allowed_at(0x100, 3));
+    CHECK(ov::tls_group_allowed_at(0x101, 3) && !ov::tls_group_allowed_at(0x103, 4) && ov::tls_group_allowed_at(0x104, 4) && !ov::tls_group_allowed_at(0x104, 5));
+    CHECK(!ov::tls_group_allowed_at(0x1a, 4) && ov::tls_group_allowed_at(0x20, 4) && ov::tls_group_allowed_at(0x1c, 5) && ov::tls_group_allowed_at(0x21, 5));
     CHECK(ov::tls_min_rsa_bits_at(1) == 1024 && ov::tls_min_rsa_bits_at(2) == 2048 && ov::tls_min_rsa_bits_at(3) == 3072);
   }
   // tls-groups: OpenSSL's names, any case, in the order given
@@ -3191,8 +3187,15 @@ static void test_tls_option_units() {
     CHECK(group_list("X25519:P-256") == V({0x1d, 0x17}));
     CHECK(group_list("secp384r1:prime256v1:secp521r1") == V({0x18, 0x17, 0x19}));
     CHECK(group_list("p-521:x25519") == V({0x19, 0x1d}));
-    CHECK(group_list("X448:P-384:ffdhe2048", &left_out, &ok) == V({0x18}) && ok && left_out == 2);
-    CHECK(group_list("?brainpoolP512r1:?nosuch:X25519", &left_out, &ok) == V({0x1d}) && ok);
+    CHECK(group_list("X448:P-384:ffdhe2048", &left_out, &ok) == V({0x1e, 0x18, 0x100}) && ok && left_out == 0);
+    CHECK(group_list("?brainpoolP512r1:?nosuch:X25519", &left_out, &ok) == V({0x1c, 0x1d}) && ok);
+    CHECK(group_list("ffdhe3072:FFDHE4096:ffdhe6144:ffdhe8192:x448") == V({0x101, 0x102, 0x103, 0x104, 0x1e}));
+    CHECK(group_list("brainpoolP256r1:brainpoolP384r1tls13:BRAINPOOLP512R1TLS13:brainpoolP256r1tls13") == V({0x1a, 0x20, 0x21, 0x1f}));
+    // what OpenSSL has and this TLS does not is left out (and counted)
+    CHECK(group_list("secp224r1:X25519:sect571r1:X25519MLKEM768", &left_out, &ok) == V({0x1d}) && ok && left_out == 3);
+    // at most 16 are kept, as TlsSocket keeps
+    CHECK(group_list("x25519:x448:P-256:P-384:P-521:ffdhe2048:ffdhe3072:ffdhe4096:ffdhe6144:ffdhe8192:brainpoolP256r1:brainpoolP384r1:"
+                     "brainpoolP512r1:brainpoolP256r1tls13:brainpoolP384r1tls13:brainpoolP512r1tls13:secp256k1", &left_out, &ok).size() == 16 && ok && left_out == 1);
     for (const char* bad : {"", "nosuch", "X25519:x25519", "P-256:secp256r1", "X25519::P-256", ":X25519", "X25519:", "?"}) {
       (void)group_list(bad, nullptr, &ok);
       CHECK(!ok);
@@ -3216,7 +3219,7 @@ static void test_tls_option_units() {
     const std::string text(b.begin(), b.end());
     ov::TlsGroupChoice g;
     const char* why = "";
-    if (ov::parse_tls_groups(StringView(text.data(), text.size()), &g, &why)) CHECK(g.count <= 4);
+    if (ov::parse_tls_groups(StringView(text.data(), text.size()), &g, &why)) CHECK(g.count <= ov::kMaxTlsGroups);
   });
 }
 
@@ -3298,8 +3301,8 @@ static void test_openvpn26_import() {
   }
   // tls-groups and tls-cipher: checked as OpenSSL would; ecdh-curve has no effect on a client
   {
-    const Imported r = import_text("remote a\ntls-groups X25519:P-521:x448\ntls-cipher HIGH:!SHA1:@SECLEVEL=2\necdh-curve secp384r1\n");
-    CHECK(r.ok && r.profile.settings.get(ov::keys::kTlsGroups) == "X25519:P-521:x448" && r.profile.settings.get(ov::keys::kTlsCipher) == "HIGH:!SHA1:@SECLEVEL=2");
+    const Imported r = import_text("remote a\ntls-groups X25519:P-521:x448:secp224r1\ntls-cipher HIGH:!SHA1:@SECLEVEL=2\necdh-curve secp384r1\n");
+    CHECK(r.ok && r.profile.settings.get(ov::keys::kTlsGroups) == "X25519:P-521:x448:secp224r1" && r.profile.settings.get(ov::keys::kTlsCipher) == "HIGH:!SHA1:@SECLEVEL=2");
     CHECK(r.notes.find("tls-groups names groups") != std::string::npos && r.notes.find("ecdh-curve") != std::string::npos);
     CHECK(!import_text("remote a\ntls-groups X25519:bogus\n").ok);
     CHECK(!import_text("remote a\ntls-cipher HIGH:@NOPE\n").ok);
@@ -3341,8 +3344,8 @@ static void test_openvpn26_tunnel() {
   }
   {
     Rig rig;
-    CHECK(rig.connect());   // (OpenSSL 3's default: X25519, P-256, P-521, P-384, a share for X25519)
-    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1d, 0x17, 0x19, 0x18}));
+    CHECK(rig.connect());   // (OpenSSL 3's default: X25519, P-256, X448, P-521, P-384, ffdhe2048 to ffdhe8192, a share for X25519)
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1d, 0x17, 0x1e, 0x19, 0x18, 0x100, 0x101, 0x102, 0x103, 0x104}));
     CHECK(rig.server->shares_offered == std::vector<uint16_t>({0x1d}));
   }
   {
@@ -3360,12 +3363,33 @@ static void test_openvpn26_tunnel() {
     CHECK(rig.connect());
   }
   {
-    // @SECLEVEL=4 (192 bits): X25519 and P-256 are not offered, P-521 and P-384 are
+    // @SECLEVEL=4 (192 bits): X25519, P-256 and ffdhe2048 to ffdhe6144 are not offered, X448, P-521, P-384 and ffdhe8192 are
     Rig rig;
-    rig.so.tls_group = 0x19;
+    rig.so.tls_group = 0x1e;
     rig.set(ov::keys::kTlsCipher, "DEFAULT:@SECLEVEL=4");
     (void)rig.connect(5000);
-    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x19, 0x18}));
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1e, 0x19, 0x18, 0x104}));
+  }
+  // X448, the FFDHE groups and the Brainpool curves end to end: the key share is the first group, the server takes it, the tunnel carries
+  // traffic (TLS 1.3: RFC 7748, RFC 7919 with RFC 8446 4.2.8.1's padding, RFC 8734)
+  for (const auto& c : {std::pair<const char*, uint16_t>{"X448:X25519", 0x1e}, {"ffdhe2048", 0x100}, {"ffdhe3072:P-256", 0x101},
+                        {"ffdhe8192", 0x104}, {"brainpoolP256r1tls13", 0x1f}, {"brainpoolP384r1tls13:x448", 0x20},
+                        {"brainpoolP256r1:brainpoolP512r1tls13", 0x21}}) {
+    Rig rig;
+    rig.so.tls_group = c.second;
+    rig.set(ov::keys::kTlsGroups, c.first);
+    CHECK(rig.connect());
+    CHECK(rig.server->shares_offered == std::vector<uint16_t>({c.second}));
+    CHECK(rig.bed.echo(5000));
+    if (rig.server->shares_offered != std::vector<uint16_t>({c.second})) std::fprintf(stderr, "  tls-groups %s\n", c.first);
+  }
+  // a TLS 1.2 Brainpool code point is offered but has no TLS 1.3 key share: the share is for the next group
+  {
+    Rig rig;
+    rig.so.tls_group = 0x1d;
+    rig.set(ov::keys::kTlsGroups, "brainpoolP384r1:X25519");
+    CHECK(rig.connect());
+    CHECK(rig.server->groups_offered == std::vector<uint16_t>({0x1b, 0x1d}) && rig.server->shares_offered == std::vector<uint16_t>({0x1d}));
   }
   // link-mtu: the tun MTU is it less OpenVPN 2.6's header for the options' key type (no cipher given: none, SHA1: 1 + 4 + 20)
   {

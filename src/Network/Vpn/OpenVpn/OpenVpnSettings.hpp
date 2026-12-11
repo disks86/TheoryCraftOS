@@ -103,10 +103,11 @@ constexpr const char* kCrlRevoked = "openvpn_crl_revoked";
 // TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256. When none is left, TLS 1.3 is not offered.
 constexpr const char* kTlsCipher = "openvpn_tls_cipher";
 constexpr const char* kTlsCiphersuites = "openvpn_tls_ciphersuites";
-// tls-groups: the key exchange groups offered, colon-separated, best first, in OpenSSL's names (any case): X25519, P-256 / prime256v1 /
-// secp256r1, P-384 / secp384r1, P-521 / secp521r1; groups OpenSSL has and this TLS does not (X448, ffdhe2048, brainpoolP256r1, ...) are
-// left out; an unknown name (unless it starts with '?') or one named twice is refused, as OpenSSL refuses it. TLS 1.3 sends its key share
-// for the first. "" (default): OpenSSL 3's list, X25519, P-256, P-521, P-384.
+// tls-groups: the key exchange groups offered, colon-separated, best first, in OpenSSL's names (any case): X25519, X448, P-256 /
+// prime256v1 / secp256r1, P-384 / secp384r1, P-521 / secp521r1, ffdhe2048 to ffdhe8192, brainpoolP256r1 / P384r1 / P512r1 (TLS 1.2) and
+// brainpoolP256r1tls13 / P384r1tls13 / P512r1tls13 (TLS 1.3); groups OpenSSL has and this TLS does not (secp224r1, binary curves, ML-KEM)
+// are left out; an unknown name (unless it starts with '?') or one named twice is refused, as OpenSSL refuses it. TLS 1.3 sends its key
+// share for the first it can. "" (default): OpenSSL 3's list, X25519, P-256, X448, P-521, P-384, ffdhe2048 to ffdhe8192.
 constexpr const char* kTlsGroups = "openvpn_tls_groups";
 // tls-version-min / tls-version-max: "1.2" or "1.3" ("" : 1.2 to 1.3; 1.0 and 1.1 are not spoken).
 constexpr const char* kTlsVersionMin = "openvpn_tls_version_min";

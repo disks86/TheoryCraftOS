@@ -17,7 +17,9 @@
  */
 
 #include "Network/Tls/TlsKeys.hpp"
+#include "Crypto/X448.hpp"
 #include "Utility/ByteStream.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace network::tls {
 
@@ -43,6 +45,11 @@ const CipherSuite kSuites[] = {
     {0xc014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Rsa, HashKind::Sha1},
     {0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", AeadKind::Aes128Cbc, HashKind::Sha256, false, SuiteAuth::Ecdsa, HashKind::Sha1},
     {0xc00a, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Ecdsa, HashKind::Sha1},
+    // Finite-field Diffie-Hellman signed with the server's RSA key (RFC 5288, RFC 7905), in the groups of RFC 7919 when the server takes one the
+    // client offered. TlsSocket offers them only when its groups name an FFDHE group (RFC 7919 section 3) or TlsConfig::suites asks for them.
+    {0xccaa, "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256", AeadKind::ChaCha20Poly1305, HashKind::Sha256, false, SuiteAuth::Rsa, HashKind::Sha256, SuiteKx::Dhe},
+    {0x009e, "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256", AeadKind::Aes128Gcm, HashKind::Sha256, false, SuiteAuth::Rsa, HashKind::Sha256, SuiteKx::Dhe},
+    {0x009f, "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384", AeadKind::Aes256Gcm, HashKind::Sha384, false, SuiteAuth::Rsa, HashKind::Sha256, SuiteKx::Dhe},
     // Anonymous Diffie-Hellman, no certificate (RFC 5246 A.5, RFC 5288, RFC 5246's SHA-256 ones, RFC 4492 2.5): what GnuTLS's ANON-DH and ANON-ECDH
     // negotiate with the NORMAL ciphers and MACs (VNC servers' VeNCrypt TLSNone/TLSVnc/TLSPlain and the old "TLS" type). Offered only with
     // TlsConfig::anonymous.
@@ -398,6 +405,139 @@ bool tls13_export(HashKind hash_kind, ConstByteView exporter_master_secret, Stri
   const bool ok = expand_label_any(hash_kind, ConstByteView(derived, hl), "exporter", ConstByteView(context_hash, hl), out);
   ByteView(derived).fill(0);
   return ok;
+}
+
+// ---- key exchange groups (RFC 8446 4.2.7, RFC 8422 5.1.1, RFC 7919, RFC 8734)
+
+namespace {
+constexpr GroupInfo kGroupTable[] = {
+    {0x001d, GroupKind::X25519, EcCurve::P256, FfdhGroup::Ffdhe2048, true, true, "x25519"},
+    {0x001e, GroupKind::X448, EcCurve::P256, FfdhGroup::Ffdhe2048, true, true, "x448"},
+    {0x0017, GroupKind::Ecdhe, EcCurve::P256, FfdhGroup::Ffdhe2048, true, true, "secp256r1"},
+    {0x0018, GroupKind::Ecdhe, EcCurve::P384, FfdhGroup::Ffdhe2048, true, true, "secp384r1"},
+    {0x0019, GroupKind::Ecdhe, EcCurve::P521, FfdhGroup::Ffdhe2048, true, true, "secp521r1"},
+    // RFC 7027 (TLS 1.2 only: TLS 1.3 has its own code points for the same curves, RFC 8734)
+    {0x001a, GroupKind::Ecdhe, EcCurve::BrainpoolP256r1, FfdhGroup::Ffdhe2048, true, false, "brainpoolP256r1"},
+    {0x001b, GroupKind::Ecdhe, EcCurve::BrainpoolP384r1, FfdhGroup::Ffdhe2048, true, false, "brainpoolP384r1"},
+    {0x001c, GroupKind::Ecdhe, EcCurve::BrainpoolP512r1, FfdhGroup::Ffdhe2048, true, false, "brainpoolP512r1"},
+    {0x001f, GroupKind::Ecdhe, EcCurve::BrainpoolP256r1, FfdhGroup::Ffdhe2048, false, true, "brainpoolP256r1tls13"},
+    {0x0020, GroupKind::Ecdhe, EcCurve::BrainpoolP384r1, FfdhGroup::Ffdhe2048, false, true, "brainpoolP384r1tls13"},
+    {0x0021, GroupKind::Ecdhe, EcCurve::BrainpoolP512r1, FfdhGroup::Ffdhe2048, false, true, "brainpoolP512r1tls13"},
+    // RFC 7919: key shares in TLS 1.3; in TLS 1.2 they name the groups a DHE suite's ServerKeyExchange may use (not an ECDHE curve)
+    {0x0100, GroupKind::Ffdhe, EcCurve::P256, FfdhGroup::Ffdhe2048, false, true, "ffdhe2048"},
+    {0x0101, GroupKind::Ffdhe, EcCurve::P256, FfdhGroup::Ffdhe3072, false, true, "ffdhe3072"},
+    {0x0102, GroupKind::Ffdhe, EcCurve::P256, FfdhGroup::Ffdhe4096, false, true, "ffdhe4096"},
+    {0x0103, GroupKind::Ffdhe, EcCurve::P256, FfdhGroup::Ffdhe6144, false, true, "ffdhe6144"},
+    {0x0104, GroupKind::Ffdhe, EcCurve::P256, FfdhGroup::Ffdhe8192, false, true, "ffdhe8192"},
+};
+
+void wipe_bytes(ByteView bytes) {
+  for (uint8_t& b : bytes) *static_cast<volatile uint8_t*>(&b) = 0;
+}
+}  // namespace
+
+const GroupInfo* find_group(uint16_t id) {
+  for (const GroupInfo& g : kGroupTable)
+    if (g.id == id) return &g;
+  return nullptr;
+}
+
+const GroupInfo* find_ffdhe_group(FfdhGroup group) {
+  for (const GroupInfo& g : kGroupTable)
+    if (g.kind == GroupKind::Ffdhe && g.ffdh == group) return &g;
+  return nullptr;
+}
+
+uint32_t group_share_bytes(const GroupInfo& g) {
+  switch (g.kind) {
+    case GroupKind::X25519: return 32;
+    case GroupKind::X448: return kX448Bytes;
+    case GroupKind::Ecdhe: return ec_point_size(g.curve);
+    case GroupKind::Ffdhe: return ffdh_size(g.ffdh);
+  }
+  return 0;
+}
+
+uint32_t group_secret_bytes(const GroupInfo& g) {
+  switch (g.kind) {
+    case GroupKind::X25519: return 32;
+    case GroupKind::X448: return kX448Bytes;
+    case GroupKind::Ecdhe: return ec_field_size(g.curve);
+    case GroupKind::Ffdhe: return ffdh_size(g.ffdh);
+  }
+  return 0;
+}
+
+KeyShare::~KeyShare() { wipe(); }
+
+void KeyShare::wipe() {
+  wipe_bytes(ByteView(private_));
+  ffdh_.wipe();
+  info_ = nullptr;
+  public_length_ = 0;
+}
+
+ConstByteView KeyShare::public_value() const {
+  if (!info_) return ConstByteView();
+  if (info_->kind == GroupKind::Ffdhe) return ffdh_.public_value();
+  return ConstByteView(public_, public_length_);
+}
+
+bool KeyShare::generate(uint16_t group, IRandom& random, allocators::IAllocator& allocator) {
+  wipe();
+  const GroupInfo* g = find_group(group);
+  if (!g) [[unlikely]] return false;
+  switch (g->kind) {
+    case GroupKind::X25519:
+      if (!random.fill(ByteView(private_).first(32))) [[unlikely]] return false;
+      x25519_public_key(private_, public_);
+      public_length_ = 32;
+      break;
+    case GroupKind::X448:
+      if (!random.fill(ByteView(private_).first(kX448Bytes))) [[unlikely]] return false;
+      x448_public_key(private_, public_);
+      public_length_ = kX448Bytes;
+      break;
+    case GroupKind::Ecdhe:
+      if (!ec_generate_private(g->curve, random, private_) || !ec_public_key(g->curve, private_, public_)) [[unlikely]] {
+        wipe();
+        return false;
+      }
+      public_length_ = ec_point_size(g->curve);
+      break;
+    case GroupKind::Ffdhe: {
+      // (seven kilobytes of Montgomery arithmetic: kept off the stack)
+      UniquePointer<FfdhWork> work = UniquePointer<FfdhWork>::make(allocator);
+      if (!work || !ffdh_.generate(g->ffdh, random, *work)) [[unlikely]] return false;
+      break;
+    }
+  }
+  info_ = g;
+  return true;
+}
+
+bool KeyShare::shared_secret(ConstByteView peer, allocators::IAllocator& allocator, ByteView out, uint32_t* length) const {
+  *length = 0;
+  if (!info_) [[unlikely]] return false;
+  const uint32_t share = group_share_bytes(*info_), secret = group_secret_bytes(*info_);
+  if (peer.size() != share || out.size() < secret) [[unlikely]] return false;
+  bool ok = false;
+  switch (info_->kind) {
+    case GroupKind::X25519: ok = x25519_shared_secret(private_, peer.data(), out.data()); break;
+    case GroupKind::X448: ok = x448_shared_secret(private_, peer.data(), out.data()); break;
+    case GroupKind::Ecdhe: ok = ec_ecdh(info_->curve, private_, peer, out.data()); break;
+    case GroupKind::Ffdhe: {
+      UniquePointer<FfdhWork> work = UniquePointer<FfdhWork>::make(allocator);
+      ok = work && ffdh_.shared_secret(*work, peer, out.first(secret));
+      break;
+    }
+  }
+  if (!ok) [[unlikely]] {
+    wipe_bytes(out.first(secret));
+    return false;
+  }
+  *length = secret;
+  return true;
 }
 
 }  // namespace network::tls

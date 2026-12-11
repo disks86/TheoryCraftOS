@@ -41,9 +41,10 @@ enum class Prf : uint8_t { None, HmacSha1, HmacSha256, HmacSha384, HmacSha512 };
 enum class Integrity : uint8_t { None, HmacSha1_96, HmacSha256_128, HmacSha384_192, HmacSha512_256, HmacMd5_96 };
 // The IANA numbers (IKEv2 transform type 4; IKEv1 uses the same numbers for the groups it shares). ML-KEM-512/768/1024 (35..37,
 // draft-ietf-ipsecme-ikev2-mlkem) are key exchange methods of IKEv2 only, not Diffie-Hellman groups: DhKey and IKEv1 refuse them
-// (dh_group_known is false), IKEv2 runs them through KeyExchange (ike_group_known).
+// (dh_group_known is false), IKEv2 runs them through KeyExchange (ike_group_known). Curve25519 and Curve448 (31, 32: RFC 8031) are IKEv2's
+// only: IKEv1 has no group description for them.
 enum class DhGroup : uint16_t {
-  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31,
+  None = 0, Modp1024 = 2, Modp1536 = 5, Modp2048 = 14, Modp3072 = 15, Modp4096 = 16, Ecp256 = 19, Ecp384 = 20, Ecp521 = 21, Curve25519 = 31, Curve448 = 32,
   MlKem512 = 35, MlKem768 = 36, MlKem1024 = 37
 };
 
@@ -195,7 +196,8 @@ class DhKey {
   // A fresh private value for `group`. False for an unknown group or if the random source failed.
   [[nodiscard]] bool generate(DhGroup group, crypto::IRandom& random);
   DhGroup group() const { return group_; }
-  // The public value as the KE payload carries it (MODP: the modulus' length, big-endian; ECP: x | y; Curve25519: the u coordinate).
+  // The public value as the KE payload carries it (MODP: the modulus' length, big-endian; ECP: x | y; Curve25519 and Curve448: the u
+  // coordinate, RFC 8031 section 3).
   ConstByteView public_value() const { return ConstByteView(public_, public_bytes_); }
   // The shared secret with the peer's public value into `out` (dh_shared_bytes long). False for a peer value of the wrong length, out
   // of range (MODP 1 < y < p-1), not on the curve, or a low-order point.
@@ -204,7 +206,7 @@ class DhKey {
 
  private:
   DhGroup group_ = DhGroup::None;
-  uint8_t private_[crypto::kMaxEcField] = {};   // (P-521's 66 bytes; a MODP exponent is at most 48)
+  uint8_t private_[crypto::kMaxEcField] = {};   // (P-521's 66 bytes; a MODP exponent is at most 48, a Curve448 key 56)
   uint32_t private_bytes_ = 0;
   uint8_t public_[512] = {};                     // (MODP-4096)
   uint32_t public_bytes_ = 0;

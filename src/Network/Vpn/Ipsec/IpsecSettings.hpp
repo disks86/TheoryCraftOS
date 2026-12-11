@@ -60,7 +60,7 @@
 //   ike                 IKE proposals, strongSwan syntax ("aes256gcm16-prfsha384-ecp384,aes256-sha256-modp2048"). Default IKEv2: AES-GCM
 //                       256/128 and ChaCha20-Poly1305 with PRF SHA-256/384/512, and AES-CBC 256/128 with SHA-256/384/512/1; groups ECP-256,
 //                       ECP-384, Curve25519, MODP-2048. Default IKEv1: AES-256/AES-128/3DES with SHA-256/SHA-1, MODP-2048/MODP-1024.
-//                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521 and curve25519 (IKEv2 only), and for
+//                       Groups: modp1024 modp1536 modp2048 modp3072 modp4096 ecp256 ecp384 ecp521, curve25519 and curve448 (IKEv2 only; x25519 and x448 are the same), and for
 //                       IKEv2 mlkem512 mlkem768 mlkem1024: ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem), in
 //                       IKE_SA_INIT and the rekeys (CREATE_CHILD_SA). Over UDP, ML-KEM-768 and ML-KEM-1024 are left out of IKE_SA_INIT
 //                       (the draft's 2.1: too large without IP fragmentation, which this end does not do; IKE fragmentation does not

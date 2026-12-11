@@ -38,6 +38,7 @@
 using namespace network;
 #include "VpnTlsServer.hpp"
 #include "VncAnonTlsServer.hpp"
+#include "Crypto/Ffdh.hpp"
 using namespace network::remote;
 using fakenet::FakeNetwork;
 using Bytes = std::vector<uint8_t>;
@@ -1206,6 +1207,31 @@ static void test_anonymous_tls() {
   refused("Ys = p - 1", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, p_minus_1); }; });
   refused("Ys = p", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {2}, big_ys); }; });
   refused("g = 1", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.edit_key_exchange = [&](Bytes& b) { b = dh_params(p2048, {1}, ys); }; });
+  // An RFC 7919 prime is that group (TlsSocket::key_exchange_group names it): taken with generator 2, refused with any other (RFC 7919's
+  // groups have g = 2); and every truncation and some bits of its ServerKeyExchange are refused.
+  {
+    const ConstByteView ffdhe = crypto::ffdh_prime(crypto::FfdhGroup::Ffdhe2048);
+    const Bytes ffdhe2048(ffdhe.data(), ffdhe.data() + ffdhe.size());
+    Rig r;
+    r.script.types = {19};
+    r.script.subtypes = {vnc::kVencryptTlsNone};
+    r.script.anon_setup = [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.dh_p = ffdhe2048; };
+    r.run();
+    if (r.script.messages.size() != 3) printf("  ffdhe2048: error %d, %s / %s\n", int(r.session->error()), r.detail().c_str(), r.script.anon_failure.c_str());
+    CHECK(r.script.messages.size() == 3 && r.script.anon_failure.empty());
+    refused("an FFDHE prime with g = 5", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a6, t.dh_p = ffdhe2048, t.dh_g = {5}; });
+    const size_t length = 2 + 256 + 2 + 1 + 2 + 256;
+    for (size_t cut = 0; cut < length; cut += 37)
+      refused("a short FFDHE ServerKeyExchange", [&](vnctest::AnonTlsServer& t) {
+        t.suite = 0x00a6, t.dh_p = ffdhe2048, t.edit_key_exchange = [cut](Bytes& b) { b.resize(cut); };
+      });
+    for (size_t bit = 0; bit < length * 8; bit += 211)
+      refused("a damaged FFDHE ServerKeyExchange", [&](vnctest::AnonTlsServer& t) {
+        t.suite = 0x00a6, t.dh_p = ffdhe2048, t.edit_key_exchange = [bit](Bytes& b) {
+          if (bit / 8 < b.size()) b[bit / 8] ^= uint8_t(1u << (bit % 8));
+        };
+      });
+  }
   refused("a CertificateRequest", [&](vnctest::AnonTlsServer& t) { t.suite = 0x00a7, t.send_certificate_request = true; });
   refused("a wrong Finished", [&](vnctest::AnonTlsServer& t) { t.suite = 0x0034, t.flip_finished = true; });
   refused("an unknown curve", [&](vnctest::AnonTlsServer& t) { t.suite = 0xc018, t.edit_key_exchange = [&](Bytes& b) { b[2] = 0x55; }; });
