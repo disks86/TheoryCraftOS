@@ -421,6 +421,11 @@ class RemoteSession {
   TlsSocket* tls() const { return tls_.get(); }
   // The server's certificate after start_tls() (DER; empty before).
   ConstByteView server_certificate() const;
+  // The connection's network stack, and its peer's address and port (for side connections such as RDP's UDP transport; null / empty
+  // before open_connection()).
+  INetworkStack* network_stack() const { return stack_; }
+  IpAddress peer_address() const { return tcp_ ? tcp_->remote_ip() : IpAddress(); }
+  uint16_t peer_port() const { return tcp_ ? tcp_->remote_port() : 0; }
   // The server that open_connection() and start_tls() go to, in place of the settings' (RDP's server redirection); an empty host goes back
   // to the settings' server. False if memory ran out.
   [[nodiscard]] bool set_target(StringView host, uint16_t port);

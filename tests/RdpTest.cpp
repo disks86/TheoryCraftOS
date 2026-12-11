@@ -462,10 +462,19 @@ struct Config {
   // The graphics pipeline (MS-RDPEGFX) after the first finalization: capabilities, Reset Graphics, a surface with a fill in a frame, and the
   // session ends once that frame is acknowledged.
   bool graphics = false;
+  // The message channel and multitransport after the first finalization: an RTT Measure Request, a Heartbeat, a Bandwidth Measure
+  // Start / Stop, and an Initiate Multitransport Request for a reliable tunnel (which, with no UDP in the test's network, the client must
+  // refuse with E_ABORT and go on over TCP).
+  bool multitransport = false;
 };
 
 struct Results {
   bool tls_done = false, nla_done = false, info_ok = false, confirm_ok = false, license_done = false;
+  bool msgchannel_block = false;            // the client sent TS_UD_CS_MCS_MSGCHANNEL
+  uint32_t multitransport_flags = 0;        // and TS_UD_CS_MULTITRANSPORT's flags
+  Bytes rtt_response, bandwidth_results;    // its Auto-Detect Responses on the message channel
+  int mt_responses = 0;
+  uint32_t mt_request_id = 0, mt_hr = 0;    // its Initiate Multitransport Response
   int confirm_actives = 0, finalizations = 0;
   uint32_t requested_protocols = 0;
   std::string cookie, info_user, info_domain, info_password, nla_user, nla_password, license_user, license_machine;
@@ -992,6 +1001,7 @@ struct RdpServer final : fakenet::IPeer {
         if (channel == io) return io_data(data);
         if (clip && channel == clip) return clipboard_data(data);
         if (dynvc_id && channel == dynvc_id) return dynvc_data(data);
+        if (config.multitransport && channel == kMessageChannel) return message_channel_data(data);
         if (channel >= 1004 && channel < 1004 + results.channel_names.size()) return;   // (the other channels: not this test's)
         return error("data on an unknown channel");
       }
@@ -1117,6 +1127,8 @@ struct RdpServer final : fakenet::IPeer {
         if (n >= 146) results.high_color_depth = get16(&p[b + 140]), results.early_flags = get16(&p[b + 144]);
       }
       if (type == 0xC002 && n >= 12) results.client_methods = get32(&p[b + 4]);
+      if (type == 0xC006 && n == 8) results.msgchannel_block = true;
+      if (type == 0xC00A && n == 8) results.multitransport_flags = get32(&p[b + 4]);
       if (type == 0xC004 && n >= 12) results.cluster_flags = get32(&p[b + 4]), results.cluster_session = get32(&p[b + 8]);
       if (type == 0xC003) {
         channels = int(get32(&p[b + 4]));
@@ -1150,6 +1162,10 @@ struct RdpServer final : fakenet::IPeer {
     le16(blocks, 0x0C03), le16(blocks, uint32_t(8 + 2 * channels + (channels & 1 ? 2 : 0))), le16(blocks, io), le16(blocks, uint32_t(channels));
     for (int i = 0; i < channels; ++i) le16(blocks, uint32_t(1004 + i));
     if (channels & 1) le16(blocks, 0);
+    if (config.multitransport && results.msgchannel_block) {   // SC_MCS_MSGCHANNEL and SC_MULTITRANSPORT (UDPFECR | UDPFECL | SOFTSYNC)
+      le16(blocks, 0x0C04), le16(blocks, 6), le16(blocks, kMessageChannel);
+      le16(blocks, 0x0C08), le16(blocks, 8), le32(blocks, 0x205);
+    }
     Bytes ccr = {0x14, 0x76, 0x0A, 0x01, 0x01, 0x00, 0x01, 0xC0, 0x00, 'M', 'c', 'D', 'n'};
     per_length(ccr, blocks.size());
     add(ccr, blocks);
@@ -1464,8 +1480,30 @@ struct RdpServer final : fakenet::IPeer {
   uint16_t expected_width() const { return demanded_width; }
   uint16_t expected_height() const { return demanded_height; }
 
+  static constexpr uint16_t kMessageChannel = 1020;
+  void message_channel_data(const Bytes& d) {
+    if (d.size() < 4) return error("a message channel PDU without its security header");
+    const uint32_t flags = get16(&d[0]);
+    const Bytes body(d.begin() + 4, d.end());
+    if (flags == 0x2000 && body.size() == 6) results.rtt_response = body;
+    else if (flags == 0x2000) results.bandwidth_results = body;
+    else if (flags == 0x0004 && body.size() == 8) ++results.mt_responses, results.mt_request_id = get32(&body[0]), results.mt_hr = get32(&body[4]);
+    else error("an unexpected message channel PDU");
+  }
+  void message_channel_requests() {
+    mcs(kMessageChannel, {6, 0, 0x21, 0x00, 0x01, 0x10}, 0x1000);              // RTT Measure Request (connect-time), sequence 0x21
+    mcs(kMessageChannel, {0, 60, 3, 200}, 0x4000);                             // Heartbeat: every 60 s
+    mcs(kMessageChannel, {6, 0, 0x22, 0x00, 0x14, 0x00}, 0x1000);              // Bandwidth Measure Start (continuous)
+    mcs(kMessageChannel, {6, 0, 0x23, 0x00, 0x29, 0x04}, 0x1000);              // Bandwidth Measure Stop
+    Bytes rq;
+    le32(rq, 0x77), le16(rq, 1), le16(rq, 0);
+    for (int i = 0; i < 16; ++i) rq.push_back(uint8_t(i));
+    mcs(kMessageChannel, rq, 0x0002);                                          // Initiate Multitransport Request (UDPFECR)
+  }
+
   void font_list() {
     ++results.finalizations;
+    if (config.multitransport && activations == 0) message_channel_requests();
     // The server's finalization: Synchronize, Control Cooperate, Control Granted Control, Font Map.
     share_data(31, {1, 0, 0xEA, 0x03});
     share_data(20, {4, 0, 0, 0, 0, 0, 0, 0});
@@ -2076,6 +2114,25 @@ void test_full_session(int compression) {
   CHECK(r.clipboard_from_client == "local\r\ntext");
   CHECK(input_as_expected(r));
   CHECK(run.a.live == 0);
+}
+
+// The message channel: the client offers it and multitransport (with Soft-Sync), answers the RTT and bandwidth requests there, takes the
+// heartbeat, and refuses the multitransport request with E_ABORT, once, as the test's network has no UDP; the session goes on over TCP.
+void test_multitransport_fallback() {
+  Config config;
+  config.multitransport = true;
+  Run run;
+  run.pki.make("rdp.test", run.random);
+  run_session(run, config);
+  const Results& r = run.results;
+  CHECK(r.msgchannel_block && r.multitransport_flags == 0x205);
+  CHECK((r.early_flags & 0x0480) == 0x0480);   // (SUPPORT_NETCHAR_AUTODETECT, SUPPORT_HEARTBEAT_PDU)
+  CHECK(r.rtt_response == Bytes({6, 1, 0x21, 0x00, 0x00, 0x00}));
+  CHECK(r.bandwidth_results.size() == 14 && r.bandwidth_results[0] == 0x0E && r.bandwidth_results[2] == 0x23 && r.bandwidth_results[4] == 0x0B);
+  CHECK(r.mt_responses == 1 && r.mt_request_id == 0x77 && r.mt_hr == 0x80004004u);
+  if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+  CHECK(r.error.empty() && r.finalizations == 2);
+  CHECK(run.state == SessionState::Disconnected && run.error == SessionError::None);
 }
 
 // Display control: the server opens drdynvc and the display control channel; a size asked for (twice, as a drag does) is sent once, the last,
@@ -2937,6 +2994,8 @@ int main() {
   g_rsa = &key;
 
   for (int compression = -1; compression <= 3; ++compression) test_full_session(compression);
+  printf("message channel and multitransport\n");
+  test_multitransport_fallback();
   printf("display control\n");
   test_display_control();
   test_graphics();

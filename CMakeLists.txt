@@ -219,6 +219,8 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp
   src/Network/RemoteDesktop/Rdp/RdpChannels.cpp
   src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp
+  src/Network/RemoteDesktop/Rdp/RdpMultitransport.cpp
+  src/Network/RemoteDesktop/Rdp/RdpUdp.cpp
   src/Network/RemoteDesktop/Rdp/RdpDisplayControl.cpp
   src/Network/RemoteDesktop/Rdp/RdpSound.cpp
   src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
@@ -271,6 +273,7 @@ add_executable(BOOTX64
   src/Network/Tls/TlsClientKey.cpp
   src/Network/Tls/TlsSession.cpp
   src/Network/Tls/Tls13Client.cpp
+  src/Network/Tls/DtlsClient.cpp
   src/Network/Quic/QuicCommon.cpp
   src/Network/Quic/QuicCrypto.cpp
   src/Network/Quic/QuicStreams.cpp

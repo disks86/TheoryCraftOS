@@ -17,6 +17,7 @@
  */
 
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
 #include "Audio/AudioMixer.hpp"
 #include "Media/Audio/Pcm.hpp"
 
@@ -68,7 +69,13 @@ void RdpSound::close_stream() {
   stream_ = SharedPointer<audio::AudioStream>();
 }
 
-bool RdpSound::fail(const char* why) { return host_.channel_fail(SessionError::Protocol, why); }
+bool RdpSound::fail(const char* why) {
+  if (lossy_input_) {   // (a lost datagram on the lossy tunnel: what does not fit is dropped, and the next PDU starts afresh)
+    wave_waiting_ = false;
+    return true;
+  }
+  return host_.channel_fail(SessionError::Protocol, why);
+}
 
 bool RdpSound::send(uint8_t type, ConstByteView body) {
   // SNDPROLOG (2.2.1): msgType, bPad, BodySize.
@@ -95,7 +102,10 @@ bool RdpSound::dvc_message(DynamicChannels& channels, uint32_t channel_id, Const
   dynamic_ = &channels;
   dynamic_id_ = channel_id;
   via_dynamic_ = true;
-  return handle(message);
+  lossy_input_ = channels.tunnel_of(channel_id) == Multitransport::kTunnelUdpFecL;
+  const bool ok = handle(message);
+  lossy_input_ = false;
+  return ok;
 }
 
 void RdpSound::dvc_closed(DynamicChannels&, uint32_t channel_id) {

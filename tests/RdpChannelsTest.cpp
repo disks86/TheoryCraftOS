@@ -53,6 +53,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpDisplayControl.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
 
 using namespace network::remote;
@@ -437,6 +438,21 @@ void test_rdp8() {
 
 // --- dynamic virtual channels -----------------------------------------------------------------------------------------------------------
 
+// The UDP tunnels as the dynamic channels see them: which are ready, how large a PDU they take, what was sent and switched.
+struct FakeTunnels final : IDvcTunnels {
+  bool ready[4] = {false, true, false, true};
+  uint32_t max_pdu = 500;
+  std::vector<std::pair<uint32_t, Bytes>> sent;
+  std::vector<uint32_t> switched;
+  bool dvc_tunnel_ready(uint32_t type) const override { return type < 4 && ready[type]; }
+  uint32_t dvc_tunnel_max_pdu(uint32_t type) const override { return type == 3 ? max_pdu : 1600; }
+  bool dvc_tunnel_send(uint32_t type, ConstByteView pdu) override {
+    sent.emplace_back(type, Bytes(pdu.data(), pdu.data() + pdu.size()));
+    return true;
+  }
+  void dvc_tunnel_switched(uint32_t type) override { switched.push_back(type); }
+};
+
 struct RecordingListener final : IDynamicChannelListener {
   bool accept = true, close_in_message = false, fail_in_message = false;
   std::vector<uint32_t> opened, closed;
@@ -580,6 +596,53 @@ void test_dynamic_channels() {
       Bytes bad = sync;
       bad[2] ^= 1;
       CHECK(!dvc.channel_message(view(bad)));
+      host.reset();
+    }
+    // Soft-Sync with tunnels ready: the reliable one (no channels) and the lossy one (channel 7) switched to, in the order listed, and a
+    // tunnel that is not ready (type 1 made not ready below) left out; channel 7 then sends on the lossy tunnel in PDUs of its size and
+    // takes its PDUs from there, a message whose pieces were lost dropped there without an error; when the tunnel goes, TCP again.
+    {
+      FakeTunnels tunnels;
+      dvc.set_tunnels(&tunnels);
+      Bytes sync = {0x80, 0x00};
+      le32(sync, 0);
+      le16(sync, 0x0003);
+      le16(sync, 2);
+      le32(sync, 1), le16(sync, 0);
+      le32(sync, 3), le16(sync, 1), le32(sync, 7);
+      sync[2] = uint8_t(sync.size());
+      CHECK(dvc.channel_message(view(sync)));
+      CHECK(host.sent.back().second == Bytes({0x90, 0x00, 2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0}));
+      CHECK(tunnels.switched == std::vector<uint32_t>({1, 3}) && dvc.tunnel_of(7) == 3 && dvc.tunnel_of(0x1234) == 0);
+      const size_t tcp_before = host.sent.size();
+      const Bytes message = sample_text(1200, 3);
+      CHECK(dvc.send(7, view(message)));
+      CHECK(host.sent.size() == tcp_before && tunnels.sent.size() == 3);
+      Bytes joined;
+      for (size_t i = 0; i < tunnels.sent.size(); ++i) {
+        const Bytes& p = tunnels.sent[i].second;
+        CHECK(tunnels.sent[i].first == 3 && p.size() <= 500);
+        joined.insert(joined.end(), p.begin() + (i == 0 ? 4 : 2), p.end());
+      }
+      CHECK(joined == message);
+      CHECK(dvc.channel_message(view(data_pdu(3, 7, text("c")))));   // (the end of the message the errors above left open)
+      const size_t before = echo.messages.size();
+      CHECK(dvc.tunnel_message(3, view(data_pdu(3, 7, text("via udp")))));
+      CHECK(echo.messages.size() == before + 1 && echo.messages.back() == text("via udp"));
+      CHECK(dvc.tunnel_message(3, view(data_pdu(2, 7, text("ab"), 10))));    // (a Data First whose Data PDUs were lost...)
+      CHECK(dvc.tunnel_message(3, view(data_pdu(2, 7, text("xyz"), 3))));    // (...and the next message: no error)
+      CHECK(dvc.tunnel_message(3, view(data_pdu(2, 7, text("abc"), 5))));
+      CHECK(dvc.tunnel_message(3, view(data_pdu(3, 7, text("defghi")))));    // (longer than said: dropped on the lossy tunnel)
+      CHECK(host.error == SessionError::None && echo.messages.back() == text("xyz"));
+      dvc.tunnel_closed(3);
+      CHECK(dvc.send(7, view(text("tcp"))) && host.sent.size() == tcp_before + 1 && dvc.tunnel_of(7) == 0);
+      // A tunnel not ready is not switched to.
+      tunnels.ready[1] = false;
+      tunnels.switched.clear();
+      CHECK(dvc.channel_message(view(sync)));
+      CHECK(host.sent.back().second == Bytes({0x90, 0x00, 1, 0, 0, 0, 3, 0, 0, 0}) && tunnels.switched == std::vector<uint32_t>({3}));
+      dvc.tunnel_closed(3);
+      dvc.set_tunnels(nullptr);
       host.reset();
     }
     // This end's messages: one Data PDU when it fits, else Data First and Data PDUs of at most 1600 bytes.
