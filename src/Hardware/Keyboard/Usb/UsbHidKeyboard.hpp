@@ -40,6 +40,7 @@ class UsbHidKeyboard final : public KeyboardBase {
  private:
   void fetch() override;
   void on_release_all() override;
+  bool write_leds(uint8_t locks) override;
 
   IUsbHostController& host_;
   uint32_t port_;

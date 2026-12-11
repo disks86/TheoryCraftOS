@@ -61,6 +61,8 @@ typedef struct { LONG tv_sec, tv_usec; } TIMEVAL_, *PTIMEVAL_;
 #define AF_INET6_ 23
 #define SOCK_STREAM_ 1
 #define SOCK_DGRAM_ 2
+#define SOCK_RAW_ 3
+#define IPPROTO_RAW_ 255
 #define IPPROTO_TCP_ 6
 #define IPPROTO_UDP_ 17
 #define INADDR_ANY_ 0u
@@ -212,6 +214,13 @@ EXPORT SOCKET WSAAPI socket(int af, int type, int protocol) {
     return (SOCKET)(UINT_PTR)h;
   }
   if (af != AF_INET_ && af != AF_INET6_) { set_wsa_error(WSAEAFNOSUPPORT_); return INVALID_SOCKET; }
+  if (type == SOCK_RAW_) {      /* IP packets of one protocol; bound to an address, it sends from it and hears only what is sent to it */
+    if (protocol <= 0 || protocol > 255 || (protocol == IPPROTO_RAW_ && af == AF_INET6_)) { set_wsa_error(WSAEPROTONOSUPPORT_); return INVALID_SOCKET; }
+    HANDLE h = NULL;
+    const NTSTATUS status = NtCreateSocket((ULONG)af, SOCK_RAW_, (ULONG)protocol, &h);
+    if (!NT_SUCCESS(status)) return fail_nt(status, INVALID_SOCKET);
+    return (SOCKET)(UINT_PTR)h;
+  }
   if (type != SOCK_STREAM_ && type != SOCK_DGRAM_) { set_wsa_error(WSAESOCKTNOSUPPORT_); return INVALID_SOCKET; }
   HANDLE h = NULL;
   const NTSTATUS status = NtCreateSocket((ULONG)af, (ULONG)type, (ULONG)(type == SOCK_STREAM_ ? IPPROTO_TCP_ : IPPROTO_UDP_), &h);
@@ -1178,10 +1187,11 @@ EXPORT int WSAAPI WSALookupServiceEnd(HANDLE lookup) {
 #define TCP_NODELAY_ 0x0001
 #define IP_TOS_ 3
 #define IP_TTL_ 4
+#define IP_HDRINCL_ 2
 #define IPV6_UNICAST_HOPS_ 4
 #define IPV6_V6ONLY_ 27
 
-typedef struct { ULONG family, type; UCHAR v6only, pad[3]; } SOCKET_INFO_;
+typedef struct { ULONG family, type; UCHAR v6only, protocol, header_included, pad; } SOCKET_INFO_;      /* (protocol, header_included: a raw socket's) */
 static BOOL socket_info(SOCKET s, SOCKET_INFO_ *info) {
   const NTSTATUS status = NtSocketControl((HANDLE)(UINT_PTR)s, 7 /* GetSocketInfo */, NULL, 0, info, sizeof *info);
   if (!NT_SUCCESS(status)) { fail_nt(status, SOCKET_ERROR); return FALSE; }
@@ -1218,6 +1228,14 @@ EXPORT int WSAAPI setsockopt(SOCKET s, int level, int optname, const char *optva
     const NTSTATUS status = NtSocketControl((HANDLE)(UINT_PTR)s, 6 /* SetV6Only */, (PVOID)&on, 1, NULL, 0);
     return NT_SUCCESS(status) ? 0 : (int)fail_nt(status, SOCKET_ERROR);
   }
+  if (level == IPPROTO_IP_ && optname == IP_HDRINCL_ && info.type == SOCK_RAW_ && info.family == AF_INET_) {      /* the program writes the IPv4 header */
+    if (!optval || optlen < 1) { set_wsa_error(WSAEFAULT_); return SOCKET_ERROR; }
+    DWORD value = 0;
+    memcpy(&value, optval, optlen < 4 ? (size_t_)optlen : 4);
+    const UCHAR on = value != 0;
+    const NTSTATUS status = NtSocketControl((HANDLE)(UINT_PTR)s, 14 /* SetHeaderIncluded */, (PVOID)&on, 1, NULL, 0);
+    return NT_SUCCESS(status) ? 0 : (int)fail_nt(status, SOCKET_ERROR);
+  }
   if (!inert_option(level, optname)) { set_wsa_error(WSAENOPROTOOPT_); return SOCKET_ERROR; }
   if (level == IPPROTO_IPV6_ && info.family != AF_INET6_) { set_wsa_error(WSAEINVAL_); return SOCKET_ERROR; }
   if (!optval && optlen > 0) { set_wsa_error(WSAEFAULT_); return SOCKET_ERROR; }
@@ -1247,7 +1265,8 @@ EXPORT int WSAAPI getsockopt(SOCKET s, int level, int optname, char *optval, int
   } else if (level == IPPROTO_IPV6_ && optname == IPV6_V6ONLY_) {
     if (info.family != AF_INET6_) { set_wsa_error(WSAEINVAL_); return SOCKET_ERROR; }
     value = info.v6only;
-  } else if (level == IPPROTO_IP_ && optname == IP_TTL_) value = 128;
+  } else if (level == IPPROTO_IP_ && optname == IP_HDRINCL_ && info.type == SOCK_RAW_ && info.family == AF_INET_) value = info.header_included;
+  else if (level == IPPROTO_IP_ && optname == IP_TTL_) value = 128;
   else if (level == IPPROTO_IPV6_ && optname == IPV6_UNICAST_HOPS_) value = 64;
   else if (inert_option(level, optname)) value = 0;
   else { set_wsa_error(WSAENOPROTOOPT_); return SOCKET_ERROR; }

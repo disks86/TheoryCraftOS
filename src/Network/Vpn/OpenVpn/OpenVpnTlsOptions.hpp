@@ -31,9 +31,10 @@
 // tls-ciphersuites: names separated by ':', dashes taken as underscores; names that are not TLS 1.3 suites this TLS has are left out
 // (OpenSSL 3 ignores unknown ones).
 //
-// tls-groups: SSL_CTX_set1_groups_list's names, any case: X25519, P-256 / prime256v1 / secp256r1, P-384 / secp384r1, P-521 / secp521r1;
-// groups OpenSSL has that this TLS does not (X448, ffdhe*, brainpool*, secp224r1, ...) are left out; an unknown name is an error unless it
-// starts with '?', and a group named twice is an error, as in OpenSSL.
+// tls-groups: SSL_CTX_set1_groups_list's names, any case: X25519, X448, P-256 / prime256v1 / secp256r1, P-384 / secp384r1, P-521 /
+// secp521r1, ffdhe2048 to ffdhe8192, brainpoolP256r1 / brainpoolP384r1 / brainpoolP512r1 (TLS 1.2) and their *tls13 code points (TLS 1.3);
+// groups OpenSSL has that this TLS does not (secp224r1, the binary curves, ML-KEM and the hybrids) are left out; an unknown name is an error
+// unless it starts with '?', and a group named twice is an error, as in OpenSSL.
 //
 // The security level (OpenVPN's default tls-cert-profile, "legacy", is level 1; @SECLEVEL=n in tls-cipher sets another) leaves out the
 // suites and groups weaker than it, and sets the smallest RSA key and whether SHA-1 signatures are accepted (OpenSSL 3's
@@ -62,8 +63,9 @@ struct TlsCipherChoice {
 // ids[*count], in its order. The list may be empty.
 void parse_tls_ciphersuites(StringView text, uint16_t (&ids)[kMaxTlsSuites], uint32_t* count);
 
+constexpr uint32_t kMaxTlsGroups = 16;   // (what TlsSocket keeps of TlsConfig::groups)
 struct TlsGroupChoice {
-  uint16_t groups[4] = {};   // TLS NamedGroup numbers, best first
+  uint16_t groups[kMaxTlsGroups] = {};   // TLS NamedGroup numbers, best first
   uint32_t count = 0;
   uint32_t left_out = 0;     // groups named that OpenSSL has and this TLS does not
 };

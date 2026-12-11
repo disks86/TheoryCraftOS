@@ -66,13 +66,20 @@ class SocketManager {
   // Connects (TCP: begins the handshake, which completes later - *would_block is set the first time regardless, and the caller watches is_connected()/failed()
   // itself; UDP: just remembers the peer for send()/recv() without an address, as a real connected UDP socket does - no packet is exchanged to establish it).
   uint32_t connect(uint32_t id, const network::IpAddress& address, uint16_t port, bool* would_block);
-  // A datagram socket forgets the peer connect() gave it (connect() with AF_UNSPEC). False for anything else.
+  // A datagram socket forgets the peer connect() gave it (connect() with AF_UNSPEC). A raw socket forgets its bound address too, as Linux's
+  // __udp_disconnect does for one (raw_bind takes no SOCK_BINDADDR_LOCK). False for anything else.
   bool disconnect(uint32_t id);
+  // Linux's ip4_datagram_connect and ip6_datagram_connect: a connected raw socket that was bound to no address takes the one the route to its
+  // peer leaves from as its own (it then hears only packets to that address, and sends from it). Nothing for any other socket.
+  void raw_take_route_source(uint32_t id);
   uint32_t listen(uint32_t id, uint32_t backlog);
   // *out_id is a new socket (already add_ref()'d once, for the caller's handle) on success.
   uint32_t accept(uint32_t id, uint32_t* out_id, network::IpAddress* peer_address, uint16_t* peer_port, bool* would_block);
   // `address`/`port` non-null: send to them (sendto, UDP only). Null: send to the connected peer (send; UDP must already be "connected").
-  uint32_t send(uint32_t id, ConstByteView data, const network::IpAddress* address, const uint16_t* port, uint32_t* sent, bool* would_block);
+  // `source` (non-null, a raw socket's only): the source address sendmsg's IP_PKTINFO or IPV6_PKTINFO named for this datagram (unspecified: the
+  // usual one); it has to be one of this host's (IPv4: STATUS_NO_SUCH_DEVICE, ENETUNREACH as Linux's route lookup says; IPv6: EINVAL).
+  uint32_t send(uint32_t id, ConstByteView data, const network::IpAddress* address, const uint16_t* port, uint32_t* sent, bool* would_block,
+                const network::IpAddress* source = nullptr);
   // `from_address`/`from_port` are filled in when given (recvfrom); for TCP they are the (already known) peer.
   // `datagram_length` (when given): the whole size of the datagram that was taken, which is more than *got when the buffer was too small for it.
   uint32_t receive(uint32_t id, ByteView buffer, uint32_t* got, network::IpAddress* from_address, uint16_t* from_port, bool* would_block, bool* peer_closed,
@@ -220,6 +227,9 @@ class SocketManager {
   static network::IpFamilies families_of(const Socket& s);
   uint32_t open_udp(Socket& s, network::INetworkStack& stack, uint16_t port);
   network::INetworkStack* stack_with(const network::IpAddress& local) const;
+  // `address` is a group or broadcast address of some interface (a raw socket may be bound to one: it then hears what is sent there).
+  bool is_group_address(const network::IpAddress& address) const;
+  uint32_t bind_raw(Socket& s, const network::IpAddress& local, uint16_t port);
 
   network::IStackProvider& stacks_;
   Socket sockets_[kCapacity];

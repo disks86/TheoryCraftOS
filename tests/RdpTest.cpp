@@ -456,6 +456,9 @@ struct Config {
   using Redirect = RedirectSpec;
   Redirect redirect;
   uint32_t rdstls_result = 0;
+  // Display control (MS-RDPEDISP over MS-RDPEDYC) after the first finalization: the client is asked for a size, sends the monitor layout,
+  // and the server reactivates at that size.
+  bool display = false;
 };
 
 struct Results {
@@ -484,6 +487,11 @@ struct Results {
   std::string rdstls_user, rdstls_domain;
   Bytes rdstls_guid, rdstls_password;
   int flood_keys = 0;
+  std::vector<std::string> channel_names;   // the static channels the client asked for, in order
+  uint32_t dvc_version = 0;                 // the client's DYNVC_CAPS_RSP
+  uint32_t dvc_create_status = 0xFFFFFFFF;  // its Create Response for display control
+  uint32_t layout_width = 0, layout_height = 0, layouts = 0, layout_flags = 0;
+  int persistent_key_lists = 0;     // empty Persistent Key List PDUs (the revision 2 bitmap caches, nothing kept on disk)
 };
 
 struct RsaKey {
@@ -558,7 +566,8 @@ struct RdpServer final : fakenet::IPeer {
   bool secure = false, closing = false, nla = false, nla_finished = false;
   std::unique_ptr<credssp_test::CredSspTestServer> credssp;
   Bytes plain, stream;   // the bytes before TLS; the application data being taken apart
-  uint16_t user_id = 7, io = 1003, clip = 0;
+  uint16_t user_id = 7, io = 1003, clip = 0, dynvc_id = 0;
+  uint16_t demanded_width = 800, demanded_height = 600;
   int activations = 0;
   bool exercised = false, clip_data_asked = false, info_seen = false, in_licensing = false;
   // Standard RDP Security, RDSTLS, the connection's number
@@ -974,6 +983,8 @@ struct RdpServer final : fakenet::IPeer {
         if (!unwrap(raw, &data)) return;
         if (channel == io) return io_data(data);
         if (clip && channel == clip) return clipboard_data(data);
+        if (dynvc_id && channel == dynvc_id) return dynvc_data(data);
+        if (channel >= 1004 && channel < 1004 + results.channel_names.size()) return;   // (the other channels: not this test's)
         return error("data on an unknown channel");
       }
       case 8:   // Disconnect Provider Ultimatum
@@ -1089,6 +1100,7 @@ struct RdpServer final : fakenet::IPeer {
     if (at + length != p.size()) return error("the GCC user data length does not match");
     bool core = false;
     int channels = 0;
+    results.channel_names.clear();   // (of this connection)
     for (size_t b = at; b + 4 <= p.size();) {
       const uint32_t type = get16(&p[b]), n = get16(&p[b + 2]);
       if (n < 4 || b + n > p.size()) return error("a client data block of the wrong length");
@@ -1099,13 +1111,20 @@ struct RdpServer final : fakenet::IPeer {
       if (type == 0xC004 && n >= 12) results.cluster_flags = get32(&p[b + 4]), results.cluster_session = get32(&p[b + 8]);
       if (type == 0xC003) {
         channels = int(get32(&p[b + 4]));
-        if (channels != 1 || std::string(p.begin() + long(b) + 8, p.begin() + long(b) + 15) != "cliprdr") return error("not the clipboard channel");
+        if (channels < 1 || channels > 8 || n != 8 + 12 * uint32_t(channels)) return error("a client network data block of the wrong length");
+        for (int i = 0; i < channels; ++i) {
+          const char* name = reinterpret_cast<const char*>(&p[b + 8 + 12 * size_t(i)]);
+          results.channel_names.push_back(std::string(name, strnlen(name, 8)));
+        }
       }
       b += n;
     }
     if (!core) return error("no valid client core data");
     if (results.client_methods != (rdp ? 0x1Bu : 0u)) return error("the wrong encryption methods in the client security data");
-    clip = channels ? 1004 : 0;
+    for (size_t i = 0; i < results.channel_names.size(); ++i) {
+      if (results.channel_names[i] == "cliprdr") clip = uint16_t(1004 + i);
+      if (results.channel_names[i] == "drdynvc") dynvc_id = uint16_t(1004 + i);
+    }
     // Server data: SC_CORE, SC_SECURITY (with Standard RDP Security: the method, the level, the server random and the certificate), SC_NET.
     Bytes blocks;
     le16(blocks, 0x0C01), le16(blocks, 16), le32(blocks, 0x00080004), le32(blocks, selected), le32(blocks, 0);
@@ -1120,7 +1139,8 @@ struct RdpServer final : fakenet::IPeer {
       le16(blocks, 0x0C02), le16(blocks, 12), le32(blocks, rdp ? config.method : 0), le32(blocks, rdp ? config.level : 0);
     }
     le16(blocks, 0x0C03), le16(blocks, uint32_t(8 + 2 * channels + (channels & 1 ? 2 : 0))), le16(blocks, io), le16(blocks, uint32_t(channels));
-    if (channels) le16(blocks, clip), le16(blocks, 0);
+    for (int i = 0; i < channels; ++i) le16(blocks, uint32_t(1004 + i));
+    if (channels & 1) le16(blocks, 0);
     Bytes ccr = {0x14, 0x76, 0x0A, 0x01, 0x01, 0x00, 0x01, 0xC0, 0x00, 'M', 'c', 'D', 'n'};
     per_length(ccr, blocks.size());
     add(ccr, blocks);
@@ -1167,6 +1187,11 @@ struct RdpServer final : fakenet::IPeer {
       case 31: return;                       // Synchronize
       case 20: return;                       // Control (cooperate, request control)
       case 39: return font_list();
+      case 43:                               // Persistent Key List: no keys, one PDU (PERSIST_FIRST_PDU | PERSIST_LAST_PDU)
+        if (body.size() != 24 || !std::all_of(body.begin(), body.begin() + 20, [](uint8_t b) { return b == 0; }) || body[20] != 0x03)
+          return error("a Persistent Key List that is not empty");
+        ++results.persistent_key_lists;
+        return;
       case 28: return slow_path_input(body);
       case 33: {                             // Refresh Rect
         char b[64];
@@ -1339,6 +1364,8 @@ struct RdpServer final : fakenet::IPeer {
   }
 
   void demand_active(uint16_t width, uint16_t height) {
+    demanded_width = width;
+    demanded_height = height;
     Bytes caps;
     int count = 0;
     auto cap = [&](uint16_t type, const Bytes& body) {
@@ -1363,6 +1390,7 @@ struct RdpServer final : fakenet::IPeer {
     Bytes large;
     le16(large, 1);
     cap(27, large);
+    cap(18, {1, 0, 0, 0});   // Bitmap Cache Host Support: TS_BITMAPCACHE_REV2
     Bytes m;
     le32(m, 0x000103EA);
     le16(m, 4);
@@ -1384,7 +1412,7 @@ struct RdpServer final : fakenet::IPeer {
     const uint32_t sets = get16(&d[at]);
     at += 4;
     uint32_t seen = 0;
-    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false;
+    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false, caches_ok = true;
     for (uint32_t i = 0; i < sets; ++i) {
       if (at + 4 > d.size()) return error("a Confirm Active with too few capability sets");
       const uint32_t type = get16(&d[at]), n = get16(&d[at + 2]);
@@ -1392,7 +1420,17 @@ struct RdpServer final : fakenet::IPeer {
       seen |= 1u << (type & 31);
       if (type == 1) general_ok = n == 24 && (get16(&d[at + 14]) & 0x0001);
       if (type == 2) bitmap_ok = n == 28 && get16(&d[at + 12]) == expected_width() && get16(&d[at + 14]) == expected_height();
-      if (type == 3) order_ok = n == 88 && std::all_of(d.begin() + long(at) + 36, d.begin() + long(at) + 68, [](uint8_t b) { return b == 0; });
+      if (type == 3) {   // orderFlags, the orderSupport array (every primary order but DrawNineGrid and MultiDrawNineGrid), orderSupportExFlags
+        static const uint8_t kSupport[32] = {1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1};
+        order_ok = n == 88 && get16(&d[at + 34]) == (0x02 | 0x08 | 0x20 | 0x80) && std::equal(kSupport, kSupport + 32, d.begin() + long(at) + 36) &&
+                   get16(&d[at + 70]) == (0x02 | 0x04) && get32(&d[at + 76]) == 480 * 480;
+      }
+      if (type == 4) caches_ok = false;   // (revision 1: the server asked for revision 2)
+      if (type == 19) caches_ok &= n == 40 && get16(&d[at + 4]) == 0 && d[at + 7] == 3 && get32(&d[at + 8]) == 600 && get32(&d[at + 16]) == 1024;
+      if (type == 15) caches_ok &= n == 8 && get32(&d[at + 4]) == 2;                       // BRUSH_COLOR_FULL
+      if (type == 16) caches_ok &= n == 52 && get16(&d[at + 48]) == 3;                     // GLYPH_SUPPORT_ENCODE
+      if (type == 17) caches_ok &= n == 12 && get32(&d[at + 4]) == 1 && get16(&d[at + 10]) == 500;   // offscreen bitmaps
+      if (type == 10) caches_ok &= n == 8 && get16(&d[at + 4]) == 6;                       // six colour tables
       if (type == 13) input_ok = n == 88 && (get16(&d[at + 4]) & 0x0001);
       if (type == 28) surface_ok = n == 12 && get32(&d[at + 4]) == (0x02 | 0x10 | 0x40);
       if (type == 29) codecs_ok = n == 4 + 1 + 2 * 19 + 3 + 49 && d[at + 4] == 2 && d[at + 4 + 17] == 1 && d[at + 4 + 1 + 19 + 3 + 16] == 3;
@@ -1400,11 +1438,12 @@ struct RdpServer final : fakenet::IPeer {
       at += n;
     }
     if (at != d.size()) return error("bytes after the capability sets");
-    const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 20);
-    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok;
+    const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 10) | (1u << 13) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 19) |
+                            (1u << 20);
+    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok && caches_ok;
     if (!results.confirm_ok)
-      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok, surface_ok,
-             codecs_ok);
+      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d caches %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok,
+             surface_ok, codecs_ok, caches_ok);
     ++results.confirm_actives;
   }
   static std::vector<uint32_t> surface_picture(uint32_t w, uint32_t h) {
@@ -1413,8 +1452,8 @@ struct RdpServer final : fakenet::IPeer {
       for (uint32_t x = 0; x < w; ++x) v[size_t(y) * w + x] = 0xFF000000u | ((x * 2) & 0xFF) << 16 | ((y * 3) & 0xFF) << 8 | 0x80;
     return v;
   }
-  uint16_t expected_width() const { return activations == 0 ? 800 : 1024; }
-  uint16_t expected_height() const { return activations == 0 ? 600 : 768; }
+  uint16_t expected_width() const { return demanded_width; }
+  uint16_t expected_height() const { return demanded_height; }
 
   void font_list() {
     ++results.finalizations;
@@ -1437,6 +1476,10 @@ struct RdpServer final : fakenet::IPeer {
     if (config.reactivate && activations == 1) {
       share_control(6, {0, 0, 0, 0, 1, 0, 0});   // Deactivate All (shareId, lengthSourceDescriptor, source)
       return demand_active(1024, 768);
+    }
+    if (config.display) {
+      if (activations == 1) return display_control();
+      return finish();   // (the reactivation at the layout's size)
     }
     if (!config.exercise) return finish();
     updates();
@@ -1488,10 +1531,82 @@ struct RdpServer final : fakenet::IPeer {
       le16(cmds, 4), le16(cmds, 1), le32(cmds, 77);   // end frame 77
       fast_path(4, cmds);
     }
+    // Drawing orders, fast-path: an OpaqueRect, a revision 2 Cache Bitmap and its MemBlt, a revision 2 Cache Glyph and a GlyphIndex.
+    {
+      Bytes o;
+      le16(o, 5);
+      o.push_back(0x09), o.push_back(0x0A), o.push_back(0x7F);   // TS_STANDARD | TS_TYPE_CHANGE, OpaqueRect, all seven fields
+      le16(o, 500), le16(o, 300), le16(o, 40), le16(o, 20), add(o, {0x11, 0x22, 0x33});
+      Bytes bmp;   // 2 x 2 at 32 bits, bottom row first: blue, white; red, green
+      bmp.push_back(2), bmp.push_back(2), bmp.push_back(16), bmp.push_back(5);
+      add(bmp, {0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0xFF, 0, 0});
+      o.push_back(0x03), le16(o, uint32_t(bmp.size() - 7)), le16(o, 0 | 6 << 3), o.push_back(4), add(o, bmp);   // cache 0, CBR2_32BPP
+      o.push_back(0x09), o.push_back(0x0D), le16(o, 0x01FF);    // MemBlt, all nine fields
+      le16(o, 0), le16(o, 550), le16(o, 300), le16(o, 2), le16(o, 2), o.push_back(0xCC), le16(o, 0), le16(o, 0), le16(o, 5);
+      const Bytes glyph = {1, 0, 0, 8, 2, 0xFF, 0x81, 0, 0};    // index 1 at (0, 0), 8 x 2
+      o.push_back(0x03), le16(o, uint32_t(glyph.size() - 7)), le16(o, 3 | 1 << 8), o.push_back(3), add(o, glyph);   // cache 3, one glyph
+      // GlyphIndex: cacheId, BackColor (the text), the background rectangle (inclusive), X, Y, the glyph with its offset.
+      o.push_back(0x09), o.push_back(0x1B), o.push_back(0xD1), o.push_back(0x03), o.push_back(0x38);
+      o.push_back(3), add(o, {0xFF, 0xFF, 0xFF}), le16(o, 560), le16(o, 300), le16(o, 567), le16(o, 301), le16(o, 560), le16(o, 300);
+      add(o, {2, 1, 0});
+      fast_path(0, o);
+      // Slow-path: a LineTo (R2_COPYPEN, red).
+      Bytes slow;
+      le16(slow, 0), le16(slow, 0), le16(slow, 1), le16(slow, 0);
+      slow.push_back(0x09), slow.push_back(0x09), le16(slow, 0x035E);
+      le16(slow, 500), le16(slow, 330), le16(slow, 520), le16(slow, 330), slow.push_back(13), slow.push_back(1), add(slow, {0xFF, 0, 0});
+      share_data(2, slow);
+    }
     if (clip) {
       clipboard(7, 0, {1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x02 | 0x04 | 0x08, 0, 0, 0});   // capabilities: version 2, long format names (and more)
       clipboard(1, 0, {});                                                                    // Monitor Ready
     }
+  }
+
+  // --- dynamic virtual channels and display control
+  void dynvc(const Bytes& pdu) { channel(dynvc_id, pdu); }
+  void display_control() {
+    if (!dynvc_id) return error("no drdynvc channel");
+    dynvc({0x50, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0});   // DYNVC_CAPS_VERSION3
+    Bytes create = {0x10, 3};                                   // DYNVC_CREATE_REQ, a 1-byte ChannelId
+    const std::string name = "Microsoft::Windows::RDS::DisplayControl";
+    create.insert(create.end(), name.begin(), name.end());
+    create.push_back(0);
+    dynvc(create);
+  }
+  void dynvc_data(const Bytes& d) {
+    if (d.size() < 9) return error("a short drdynvc chunk");
+    const uint32_t total = get32(&d[0]), flags = get32(&d[4]);
+    if ((flags & 3) != 3 || total != d.size() - 8) return error("a drdynvc message in pieces");
+    const Bytes m(d.begin() + 8, d.end());
+    const uint8_t command = m[0] >> 4;
+    if (command == 5) {   // DYNVC_CAPS_RSP
+      if (m.size() != 4) return error("a DYNVC_CAPS_RSP of the wrong size");
+      results.dvc_version = get16(&m[2]);
+      return;
+    }
+    if (command == 1) {   // DYNVC_CREATE_RSP
+      if (m.size() != 6 || m[1] != 3) return error("a DYNVC_CREATE_RSP of the wrong size");
+      results.dvc_create_status = get32(&m[2]);
+      // DISPLAYCONTROL_CAPS_PDU: 16 monitors, 8192 x 8192 each.
+      Bytes caps = {0x30, 3};
+      le32(caps, 5), le32(caps, 20), le32(caps, 16), le32(caps, 8192), le32(caps, 8192);
+      return dynvc(caps);
+    }
+    if (command == 3) {   // DYNVC_DATA: the Monitor Layout PDU
+      if (m.size() < 2 || m[1] != 3) return error("dynamic channel data on another channel");
+      const Bytes pdu(m.begin() + 2, m.end());
+      if (pdu.size() != 56 || get32(&pdu[0]) != 2 || get32(&pdu[4]) != 56 || get32(&pdu[8]) != 40 || get32(&pdu[12]) != 1) return error("a monitor layout that is not valid");
+      ++results.layouts;
+      results.layout_flags = get32(&pdu[16]);
+      results.layout_width = get32(&pdu[28]);
+      results.layout_height = get32(&pdu[32]);
+      if (get32(&pdu[20]) != 0 || get32(&pdu[24]) != 0 || get32(&pdu[48]) != 100 || get32(&pdu[52]) != 100) return error("a monitor layout with the wrong fields");
+      // The server resizes its desktop: a Deactivate All and the capability exchange at the new size.
+      share_control(6, {0, 0, 0, 0, 1, 0, 0});
+      return demand_active(uint16_t(results.layout_width), uint16_t(results.layout_height));
+    }
+    error("an unexpected drdynvc PDU");
   }
 
   void clipboard_data(const Bytes& d) {
@@ -1732,6 +1847,25 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
         session->disconnect();
       }
     });
+    std::thread resizer;
+    if (config.display)
+      resizer = std::thread([&] {
+        // As the window does: once the session can resize, the view's size, asked for twice (a drag), then a third that settles.
+        for (int i = 0; i < 3000; ++i) {
+          {
+            std::lock_guard<std::mutex> lock(m);
+            if (over) return;
+          }
+          if (session->state() == SessionState::Connected && session->can_resize()) {
+            // (back to back: the fake stack's clock moves a millisecond each time it is read, so a pause here could outlast the settling
+            // time; the settling itself is tested with a clock of its own in RdpChannelsTest)
+            (void)session->request_size(1100, 700);
+            (void)session->request_size(1281, 801);
+            return;
+          }
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      });
     (void)session->run(settings);
     {
       std::lock_guard<std::mutex> lock(m);
@@ -1739,6 +1873,7 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
     }
     cv.notify_all();
     watchdog.join();
+    if (resizer.joinable()) resizer.join();
     CHECK(!timed_out);
     if (timed_out) printf("  the session hung (damage index %d)\n", config.damage_index);
     run.state = session->state();
@@ -1840,12 +1975,43 @@ void test_full_session(int compression) {
     CHECK(pixel(run, 300, 100) == 0xFF000000 && pixel(run, 200, 170) == 0xFF000000);
     CHECK(pixel(run, 380, 100) == 0xFF330000 && pixel(run, 383, 100) == 0xFF330060 && pixel(run, 380, 101) == 0xFF337000);
   }
+  // The drawing orders' pictures, and the empty Persistent Key List of each activation.
+  CHECK(r.persistent_key_lists == 2);
+  CHECK(pixel(run, 500, 300) == 0xFF112233 && pixel(run, 539, 319) == 0xFF112233 && pixel(run, 540, 300) == 0xFF000000 && pixel(run, 500, 320) == 0xFF000000);
+  CHECK(pixel(run, 550, 300) == 0xFFFF0000 && pixel(run, 551, 300) == 0xFF00FF00 && pixel(run, 550, 301) == 0xFF0000FF && pixel(run, 551, 301) == 0xFFFFFFFF);
+  CHECK(pixel(run, 560, 300) == 0xFFFFFFFF && pixel(run, 567, 300) == 0xFFFFFFFF && pixel(run, 560, 301) == 0xFFFFFFFF && pixel(run, 567, 301) == 0xFFFFFFFF);
+  CHECK(pixel(run, 561, 301) == 0xFF000000 && pixel(run, 566, 301) == 0xFF000000 && pixel(run, 568, 300) == 0xFF000000);
+  CHECK(pixel(run, 500, 330) == 0xFFFF0000 && pixel(run, 519, 330) == 0xFFFF0000 && pixel(run, 520, 330) == 0xFF000000 && pixel(run, 500, 331) == 0xFF000000);
   CHECK(run.have_cursor && !run.cursor_hidden && run.cursor_w == 2 && run.cursor_h == 2 && run.cursor_hot == 101);
   CHECK(run.bell);
   // The clipboard both ways.
   CHECK(run.clipboard == "h\xC3\xA9llo\nworld");
   CHECK(r.clipboard_from_client == "local\r\ntext");
   CHECK(input_as_expected(r));
+  CHECK(run.a.live == 0);
+}
+
+// Display control: the server opens drdynvc and the display control channel; a size asked for (twice, as a drag does) is sent once, the last,
+// and brought within the limits (an even width), and the server's reactivation at that size resizes the framebuffer.
+void test_display_control() {
+  Run run;
+  run.pki.make("rdp.test", run.random);
+  Config config;
+  config.reactivate = false;
+  config.exercise = false;
+  config.display = true;
+  run_session(run, config);
+  const Results& r = run.results;
+  if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+  CHECK(r.error.empty());
+  CHECK(r.channel_names == std::vector<std::string>({"cliprdr", "drdynvc"}));
+  CHECK(r.dvc_version == 3);
+  CHECK(r.dvc_create_status == 0);
+  CHECK(r.layouts == 1 && r.layout_flags == 1);
+  CHECK(r.layout_width == 1280 && r.layout_height == 801);
+  CHECK(r.confirm_actives == 2 && r.confirm_ok && r.finalizations == 2);
+  CHECK(run.width == 1280 && run.height == 801);
+  CHECK(run.error == SessionError::None);
   CHECK(run.a.live == 0);
 }
 
@@ -2662,6 +2828,8 @@ int main() {
   g_rsa = &key;
 
   for (int compression = -1; compression <= 3; ++compression) test_full_session(compression);
+  printf("display control\n");
+  test_display_control();
   printf("network level authentication\n");
   test_nla();
   printf("licensing\n");

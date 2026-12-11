@@ -20,6 +20,24 @@ before trusting a certificate it cannot check.
 | `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
+| `src/Desktop/RemoteScreenScaler.hpp` | Scale to Window: area averaging when smaller, bilinear when larger, rescaling only what changed; the mapping of the mouse back. |
+| `src/Desktop/RemoteDesktopSettings.hpp` | The settings file, `/AppStore/RemoteDesktop/settings.txt`: the recent connections and the view. |
+
+## Viewing
+
+**View > Actual Size** (`Ctrl+Alt+Page Up`) shows the remote screen pixel for pixel, with scroll bars when it is larger than the window.
+**View > Scale to Window** (`Ctrl+Alt+Page Down`) fits it to the window with its shape kept, centred, the rest in the theme's backdrop; no
+scroll bars. Smaller is area averaging, larger is bilinear filtering, and only the part of the picture a remote update reached is scaled
+again. A click maps back to the remote pixel shown under the pointer; clicks and the wheel in the bars beside the picture go nowhere. When
+the remote desktop changes size the picture takes the new shape. The choice is remembered.
+
+## Recent connections
+
+After a connection is made, its protocol, computer and user name (never a password) go to the top of the list on the **File** menu,
+numbered `1` to `9` and `0` as their access keys, at most ten. Choosing one fills in the connection row and connects. **File > Clear
+Recent Connections** asks first (Cancel is the default) and empties the list. The list is kept in `/AppStore/RemoteDesktop/settings.txt`
+(a text file: a header line, then `view` and `recent` lines of tab-separated fields; damaged lines are left out, and the file is written
+to `settings.txt.new` and renamed, so a save cut short leaves the old or the new list).
 
 New protocols plug in by deriving from `RemoteSession` (implementing `protocol_main()`, `send_input()` and `send_clipboard()`) and adding
 a case to `make_session()`.
@@ -74,6 +92,19 @@ a case to `make_session()`.
   (MS-RDPRFX: RLGR1 and RLGR3, dequantization, the three-level inverse wavelet transform, YCbCr to RGB, regions and tilesets, image and video
   mode), NSCodec (MS-RDPNSC: run-length planes, colour loss, chroma subsampling, YCoCg) and uncompressed pictures. The uncompressed and
   NSCodec pictures of a surface command are bottom-up, as Windows' and FreeRDP's clients take them.
+- **Drawing orders** (MS-RDPEGDI, `Rdp/RdpOrders.*`), over the fast path and the slow path, with the whole field encoding (field flags, zero
+  field bytes, coordinate deltas, bounds and their deltas, DELTA_RECTS and DELTA_PTS):
+  - primary: DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, their Multi forms, OpaqueRect and MultiOpaqueRect, LineTo, Polyline, PolygonSC and
+    PolygonCB, EllipseSC and EllipseCB, SaveBitmap, GlyphIndex, FastIndex and FastGlyph (DrawNineGrid and MultiDrawNineGrid are not offered);
+  - secondary: Cache Bitmap revisions 1, 2 and 3 (uncompressed, interleaved, planar, and NSCodec and RemoteFX in revision 3), Cache Color
+    Table, Cache Glyph revisions 1 and 2, Cache Brush (1 bit per pixel and colour, compressed or not);
+  - alternate secondary: Create Offscreen Bitmap, Switch Surface and Frame Marker (Stream Bitmap and GDI+ are not offered).
+  The caches offered: three revision 2 bitmap caches (not persistent, so the Persistent Key List sent is empty) when the server's Bitmap
+  Cache Host Support asks for them, else revision 1; ten glyph caches and the fragment cache (`GLYPH_SUPPORT_ENCODE`); 500 offscreen bitmaps
+  in 7680 KB; 256 brushes of each kind (`BRUSH_COLOR_FULL`); six colour tables.
+  The rasterizer (`Rdp/RdpGdi.*`) has all 256 ROP3 codes (the common ones specialised), lines with the ROP2 codes drawn as Windows' Bresenham
+  draws them, polygons in alternate and winding fill, ellipses, glyphs, palette translation at 8 bits per pixel, offscreen bitmaps as
+  targets, every write clipped, and the damage reported to the screen.
 - **Bulk compression** (MS-RDPBCGR 3.1.8): the client offers RDP 6.1 and takes whatever type the server sends, RDP 4.0 (8 KB MPPC), 5.0
   (64 KB MPPC), 6.0 (NCRUSH) and 6.1 (XCRUSH, with its level-2 RDP 5.0 pass), on slow-path share data PDUs, fast-path updates (each fragment
   on its own) and static virtual channel chunks (`VCCAPS_COMPR_SC`). The updates (slow and fast path together) share one context; the
@@ -82,6 +113,29 @@ a case to `make_session()`.
 - **Input**: scancodes (Pause as its `E1` sequence), the mouse with the wheel both ways and the back and forward buttons, Unicode
   characters, the lock keys, Ctrl+Alt+Del; over the fast path when the server offers it. Refresh Rect and Suppress Output.
 - **Clipboard**: text both ways over the `cliprdr` channel (MS-RDPECLIP), Unicode, with Windows line ends converted.
+- **Dynamic virtual channels** (MS-RDPEDYC, `Rdp/RdpDynamicChannels.*`) over `drdynvc`: capabilities versions 1 to 3, channels opened by
+  name for a listener (`IDynamicChannelListener`: `dvc_opened`, `dvc_message`, `dvc_closed`, added with `DynamicChannels::add_listener`) and
+  refused with `STATUS_UNSUCCESSFUL` otherwise, messages in one PDU or reassembled from Data First and Data PDUs, the compressed variants
+  (RDP 8.0 Lite, `Rdp/Rdp8Bulk.*`, which also decompresses the RDP 8.0 segmented form the graphics pipeline uses), close from either end,
+  Soft-Sync (answered with no tunnels: there is no UDP transport). The static channels are reassembled from their chunks, and what the
+  client sends while the server has suspended them waits for the resume.
+- **Resizing** (MS-RDPEDISP, `Rdp/RdpDisplayControl.*`): when the server opens the display control channel, the remote desktop follows
+  the window. A size is sent once it has settled for half a second, within the server's limits (200 to 8192, an even width, the largest
+  area), one at a time: the next goes after the server reactivated at the new size (Deactivate All and Demand Active), or kept its size.
+- **Sound** (MS-RDPEA, `Rdp/RdpSound.*`) over `rdpsnd` or `AUDIO_PLAYBACK_DVC`/`AUDIO_PLAYBACK_LOSSY_DVC`: PCM at 8 and 16 bits, A-law,
+  mu-law, IMA and Microsoft ADPCM, at any rate, into the system's mixer as a stream called "Remote Desktop" (it shows in the volume
+  controls); training, Wave Info and Wave, Wave2, the Wave Confirm with the time the sound will have been heard, volume and pan, Quality
+  Mode. With **Options > Play Remote Sound** off, the server is told not to send sound.
+- **Microphone** (MS-RDPEAI, `Rdp/RdpAudioInput.*`, `AUDIO_INPUT`), only with **Options > Use Microphone** (off by default): PCM formats
+  from the system's capture hub, Open and Format Change, the recorded sound in packets of the size the server asks for.
+- **Drive and printer redirection** (MS-RDPEFS, `Rdp/RdpDevices.*`, `Rdp/RdpDrive.*`) over `rdpdr`. With **Options > Share Desktop
+  Folder** (off by default: the remote computer can then read and change the files) `/Desktop` is the drive "Desktop", read and write:
+  create with every disposition, option, access right and sharing mode, read, write, flush, close with delete-on-close, query and set
+  information (basic, standard, attribute tag, end of file, allocation, disposition, rename), volume information, directory queries in the
+  four classes Windows uses with its wildcards (`*`, `?`, `<`, `>`, `"`), change notifications (the folder is compared every second),
+  byte-range locks (waiting ones granted when the range is freed) and the file system controls Windows asks of a redirected drive. With
+  **Options > Share Printers** (on) each of the system's printers is offered with the PostScript or PCL class driver, and a print job
+  goes to the printer when the remote computer closes it.
 - **Ending**: the server's error info is shown in the status bar ("Another user connected to the session."); signing out or disconnecting
   on the remote computer ends the session normally.
 
@@ -116,26 +170,37 @@ While the remote screen has the keyboard focus every key goes to the remote comp
 Windows key and the modifier keys themselves. The desktop's own shortcuts still work. `Ctrl+Alt+Home` (**Keyboard > Release Keyboard**)
 gives the keyboard back to this computer; clicking the screen or **View > Remote Screen** sends it there again. `Ctrl+Alt+Del` cannot be
 typed (this computer takes it), so it is on the Keyboard menu. Keys held down when the focus leaves the screen are released on the remote
-computer.
+computer. `Ctrl+Alt+Page Up` and `Ctrl+Alt+Page Down` (Actual Size, Scale to Window) also work while the screen has the keyboard, and are
+not sent.
+
+When the screen gets the keyboard, and when a connection is made while it has it, the remote computer's Caps Lock, Num Lock and Scroll
+Lock are brought in line with this keyboard's (RDP's synchronize event; VNC through QEMU's LED state, see below). The keyboard drivers
+keep the lock state (`IKeyboard::locks()`), light the LEDs (PS/2 `0xED`, USB HID output report) and share it among all keyboards; the
+toolkit has it as `Window::lock_keys()`, `caps_lock()`, `num_lock()` and `scroll_lock()`.
 
 ## Open gaps
 
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
-- RDP: drawing orders (MS-RDPEGDI primary, secondary and alternate secondary orders, the glyph, brush, offscreen and
-  revision 2 bitmap caches, and so the Persistent Key List PDU) are not offered: the Order capability's support array is all zero, so the
-  server draws with bitmap updates and surface commands instead; the graphics pipeline (MS-RDPEGFX, which needs dynamic virtual
-  channels) and RemoteFX Progressive are not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
-  need no acknowledgement); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
-  or printer redirection); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
+- RDP: the persistent bitmap cache (bitmaps kept on disk between sessions: the revision 2 caches are offered without it, and the
+  Persistent Key List is empty); the DrawNineGrid, MultiDrawNineGrid, Stream Bitmap and GDI+ orders (not offered, so servers draw those
+  with other orders); the graphics pipeline (MS-RDPEGFX) is not a dynamic channel listener
+  yet and RemoteFX Progressive is not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
+  need no acknowledgement); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
   which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
   delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
   changed from the window (kpasswd).
+- RDP channels: no UDP transport (MS-RDPEMT), so Soft-Sync never moves a channel and the sound's UDP and encrypted waves are not offered;
+  smart-card, serial and parallel ports are not redirected (there is no reader layer: they are not announced); printers get PostScript or
+  PCL, not XPS. On the redirected drive the Windows attributes other than read-only (hidden, system, archive) cannot be kept by the file
+  systems underneath (setting them answers `STATUS_NOT_SUPPORTED`), there are no 8.3 short names, byte-range locks hold only between the
+  handles of the session, and change notifications come from comparing the folder each second rather than from the file system.
+  Printers are called from the session's thread; that the printer drivers take a job from another thread than the print spooler's has
+  not been checked on hardware.
 - VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
   buttons only reach servers with the ExtendedMouseButtons extension; TigerVNC's Fence and ContinuousUpdates extensions are not offered (the
   viewer asks for each update, which every server supports); the Extended Clipboard carries text only (RTF, HTML and pictures are declined).
-- The window shows the remote screen at its actual size with scroll bars; there is no scaling to the window yet. The lock-key state of
-  this keyboard is not known to the toolkit, so it is not sent when the screen gets the focus.
+- The virtio and Bluetooth keyboards keep the lock state but do not light their LEDs: neither driver has an output path for them yet.
 - The RDP client was checked against a server written from the specifications in the host tests (`tests/RdpTest.cpp`), not against a
   Windows or FreeRDP server: none was available where it was written. Likewise the Kerberos client was checked against a KDC and an
   acceptor written from the RFCs in the host tests, not against Active Directory or an MIT or Heimdal KDC.
@@ -143,13 +208,19 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 ## Tests
 
 - `tests/RdpTest.cpp`: the RDP client against a server written from the specifications, from negotiation to sign-out, with NLA, full
-  licensing, the clipboard and every kind of input; then every server message cut short or damaged. Standard RDP Security with a server
+  licensing, the clipboard, every kind of input and a resize through display control; then every server message cut short or damaged. Standard RDP Security with a server
   side written from the specification (not with `RdpSecurity`): the client random decrypted with the server's private key, every MAC
   checked, the key updates after more than 4096 packets each way, each method and level, the proprietary certificate and the X.509 chain,
   licensing encrypted and not; server redirection in both forms (unreachable first address, routing token, cluster data, credentials,
   the pinned certificate, RDSTLS, `LB_NOREDIRECT`, the TsvUrl, the loop limit, smart cards); automatic reconnection (TLS and Standard RDP
   Security, a failed attempt, the Auto-Reconnect Status PDU, no reconnection after a sign-out, every attempt failing); the new parsers
   truncated and with bits flipped.
+- `tests/RdpChannelsTest.cpp`: the channels against server ends written from the specifications: RDP 8.0 bulk decompression against a
+  compressor written from MS-RDPEGFX 3.1.9.1 (every literal and match class, far distances in the 2.5 MB history, single and multipart
+  segments); dynamic channels (create, refuse, fragments, compression, close both ways, Soft-Sync, the client's fragmentation); the chunks
+  and suspend/resume of static channels; display control's settling and limits; sound into a mixer over a fake device (formats, training,
+  Wave Info/Wave, Wave2, confirms, volume); the microphone from a capture hub; device redirection with every drive request against a
+  folder of the host, byte for byte, and a print job; every parser cut short and with bits flipped.
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/CredSspTest.cpp` also runs CredSSP with SPNEGO and Kerberos against that server with a Kerberos acceptor (it opens the AP-REQ with
@@ -162,6 +233,11 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   enterprise names, KDC_ERR_WRONG_REALM, referrals and their loops, clock skew, wrong passwords, unknown and locked accounts, the cache),
   every KDC reply and message cut short and damaged, and the GSS-API tokens and SPNEGO against an acceptor written from RFC 4121 and RFC 4757.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
+- `tests/RdpOrdersTest.cpp`: the drawing orders through a reference encoder written from MS-RDPEGDI (every primary order, field deltas,
+  zero field bytes, bounds with deltas, DELTA_RECTS and DELTA_PTS, the secondary and alternate secondary orders), drawn and compared pixel by
+  pixel with reference rasterizers: all 256 ROP3 codes from their truth tables, lines against Windows' Bresenham in closed form, polygons
+  and ellipses by testing every pixel centre, glyphs bit by bit; the bitmap (revisions 1, 2 and 3), colour table, brush, glyph, fragment and
+  offscreen caches, 8- and 16-bit sessions; then every order cut short (each prefix must fail) and with bits flipped.
 - `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
   the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
   included), then cut short and with bits flipped.
@@ -169,7 +245,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   whole tiles within a tolerance, RemoteFX message streams with clipping regions in image and video mode, NSCodec's run-length coding and
   pictures at every colour loss level with and without subsampling, and damaged streams.
 - `tests/RdpTest.cpp` also runs the whole session with each bulk compression type (the updates and the clipboard channel compressed) and
-  checks the pictures of RemoteFX, NSCodec and uncompressed surface commands; its damage runs cover compressed messages.
+  checks the pictures of RemoteFX, NSCodec and uncompressed surface commands and of drawing orders over both paths (with the Confirm
+  Active's order, cache, glyph, brush and offscreen sets and the empty Persistent Key List checked); its damage runs cover compressed
+  messages.
 - `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages. Anonymous TLS
   against `tests/VncAnonTlsServer.hpp`, a TLS 1.2 DH_anon/ECDH_anon server written from RFC 5246 and RFC 4492: every anonymous suite, groups
   of 1024 and 2048 bits, the type 18 handshake, and the groups, public values and messages that must be refused (small, huge or even primes,
@@ -177,9 +255,14 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   key exchange), and that a certificate connection never offers or takes an anonymous suite. The extended mouse buttons, the Extended
   Clipboard both ways (caps, notify, request, peek, provide in both zlib styles) with truncated and damaged messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
-  connection row, the password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
-  disconnecting, and the messages when something goes wrong.
+  connection row, the device options (sound, microphone, Desktop folder, printers) and the settings they give the next connection, the
+  password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
+  disconnecting, and the messages when something goes wrong; Scale to Window (the picture, the letterbox, the mouse mapped back, a remote
+  resize), the recent connections (saved, chosen by the keyboard, cleared after the question), the lock keys sent on focus; and the
+  settings file cut short and bit-flipped.
+- `tests/GuiTest.cpp`: the scaler's values and partial rescaling, the lock-key state of the drivers, the composite keyboard and the
+  window, and digit access keys in menus.
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
   QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
-Run them with `tests/run_host_tests.sh RdpTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest GuiTest`.

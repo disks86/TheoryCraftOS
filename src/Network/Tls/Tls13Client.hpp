@@ -25,7 +25,9 @@
 //   tls.receive(TlsLevel::Initial, bytes);         // the server's ServerHello, then Handshake bytes, then Application bytes (tickets)
 //   if (tls.has_secrets(TlsLevel::Handshake)) ...  // install the handshake packet keys from client_secret()/server_secret()
 //
-// The certificate is checked as for TlsSocket (Network/Tls/TlsCertificate.hpp). HelloRetryRequest, key updates by the transport and ALPN are handled;
+// The certificate is checked as for TlsSocket (Network/Tls/TlsCertificate.hpp). The groups are TlsConfig::groups' TLS 1.3 ones (X25519, X448, the NIST and
+// Brainpool curves, ffdhe2048-8192; tls::KeyShare does the arithmetic) or X25519, P-256 and P-384, with a key share for the first.
+// HelloRetryRequest, key updates by the transport and ALPN are handled;
 // session resumption with tickets (not 0-RTT) is; client certificates (an empty answer is given to a request for one), 0-RTT and TLS 1.2 are not. A server that does not choose TLS 1.3 fails the handshake.
 #pragma once
 #include "Crypto/Crypto.hpp"
@@ -93,18 +95,13 @@ class Tls13Client {
   uint64_t (*now_fn_)(void* context) = nullptr;
   void* now_context_ = nullptr;
   enum class St : uint8_t { Idle, ServerHello, EncryptedExtensions, CertificateOrRequest, Certificate, CertificateVerify, Finished, Connected, Failed };
-  struct Share {
-    uint16_t group = 0;
-    bool have = false;
-    uint8_t priv[48] = {};
-    uint8_t pub[97] = {};
-    uint32_t pub_length = 0;
-  };
+  static constexpr uint32_t kMaxOfferedGroups = 16;
 
   bool fail(TlsError error, uint8_t alert);
   bool process(TlsLevel level);
   bool handle_message(TlsLevel level, uint8_t type, ConstByteView body, ConstByteView whole);
-  bool make_share(uint16_t group, Share* share);
+  uint32_t offered_groups(uint16_t (&out)[kMaxOfferedGroups]) const;
+  bool group_offered(uint16_t group) const;
   bool build_client_hello(bool retry);
   void send(TlsLevel level, ConstByteView message);
   void transcript_add(ConstByteView message);
@@ -131,7 +128,7 @@ class Tls13Client {
   uint64_t out_taken_[3] = {};
   crypto::Hasher t256_, t384_;
   uint8_t client_random_[32] = {};
-  Share shares_[3];
+  tls::KeyShare shares_[2];
   uint32_t share_count_ = 0;
   uint16_t selected_group_ = 0;
   uint8_t cookie_[256] = {};

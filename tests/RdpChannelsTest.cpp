@@ -1,0 +1,1831 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The RDP client's channels, each against a server end written here from its specification:
+//   * RDP 8.0 bulk decompression (MS-RDPEGFX 3.1.9.1) against a compressor written here from the same section: literals (both kinds),
+//     matches at every distance class and length class, unencoded runs, history across blocks and wrapping, single and multipart segments;
+//   * dynamic virtual channels (MS-RDPEDYC): capabilities 1 to 3, create (known, unknown, refused, duplicate), data in one PDU and in
+//     fragments, compressed data, close both ways (a listener closing from inside its message), soft-sync, this end's fragmentation;
+//   * display control (MS-RDPEDISP): the caps, a size that settles before it is sent, the limits, one layout at a time;
+//   * sound (MS-RDPEA) into an AudioMixer over a fake device: formats, quality mode, training, Wave Info and Wave, Wave2, the confirm's time
+//     stamp, volume, pitch, close, the dynamic channel variant;
+//   * the microphone (MS-RDPEAI) from an AudioCaptureHub over a fake input;
+//   * device redirection (MS-RDPEFS): the announce sequence, the device list (drive and printer), every drive request against a folder of
+//     this host (a file system written here on POSIX calls), with the reply layouts byte for byte, and a print job into a fake printer;
+//   * every parser with its input cut short and with bits flipped: no read out of bounds (ASan), no leak, no hang.
+#include <dirent.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <map>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include "Audio/AudioCaptureHub.hpp"
+#include "Audio/AudioMixer.hpp"
+#include "Hardware/Printer/IPrinter.hpp"
+#include "Network/RemoteDesktop/Rdp/Rdp8Bulk.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpAudioInput.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpDevices.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpDisplayControl.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
+
+using namespace network::remote;
+using namespace network::remote::rdp;
+using Bytes = std::vector<uint8_t>;
+
+namespace {
+
+struct TestAllocator final : allocators::IAllocator {
+  std::atomic<int> live{0};
+  void* allocate(uint64_t size) override {
+    if (!size) return nullptr;
+    ++live;
+    return malloc(size);
+  }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    if (!size) return nullptr;
+    ++live;
+    return aligned_alloc(alignment < 16 ? 16 : alignment, (size + alignment - 1) / alignment * alignment);
+  }
+  void deallocate(void* p) override {
+    if (p) {
+      --live;
+      free(p);
+    }
+  }
+};
+
+int g_failed = 0;
+#define CHECK(...)                                            \
+  do {                                                        \
+    if (!(__VA_ARGS__)) {                                     \
+      printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); \
+      ++g_failed;                                             \
+    }                                                         \
+  } while (0)
+
+void le16(Bytes& v, uint32_t x) { v.push_back(uint8_t(x)), v.push_back(uint8_t(x >> 8)); }
+void le32(Bytes& v, uint32_t x) { le16(v, x & 0xFFFF), le16(v, x >> 16); }
+void le64(Bytes& v, uint64_t x) { le32(v, uint32_t(x)), le32(v, uint32_t(x >> 32)); }
+void add(Bytes& v, const Bytes& more) { v.insert(v.end(), more.begin(), more.end()); }
+uint32_t get16(const uint8_t* p) { return p[0] | (p[1] << 8); }
+uint32_t get32(const uint8_t* p) { return get16(p) | (get16(p + 2) << 16); }
+uint64_t get64(const uint8_t* p) { return get32(p) | (uint64_t(get32(p + 4)) << 32); }
+Bytes utf16(const std::string& s, bool zero = false) {
+  Bytes v;
+  for (char c : s) le16(v, uint8_t(c));
+  if (zero) le16(v, 0);
+  return v;
+}
+std::string from_utf16(const uint8_t* p, size_t bytes) {
+  std::string s;
+  for (size_t i = 0; i + 1 < bytes; i += 2) {
+    const uint32_t c = get16(p + i);
+    if (!c) break;
+    s += char(c);
+  }
+  return s;
+}
+ConstByteView view(const Bytes& b) { return ConstByteView(b.data(), b.size()); }
+Bytes bytes_of(ConstByteView v) { return Bytes(v.data(), v.data() + v.size()); }
+Bytes text(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+// The session's end of the channels: what is sent, the time, the failure.
+struct FakeHost final : IChannelHost {
+  explicit FakeHost(TestAllocator& a) : a(a) {}
+  TestAllocator& a;
+  uint64_t now = 1000;
+  std::vector<std::pair<uint16_t, Bytes>> sent;
+  SessionError error = SessionError::None;
+  std::string failure;
+  allocators::IAllocator& channel_allocator() override { return a; }
+  bool send_channel(uint16_t channel_id, ConstByteView message) override {
+    sent.emplace_back(channel_id, bytes_of(message));
+    return true;
+  }
+  uint64_t channel_now_ms() override { return now; }
+  bool channel_fail(SessionError e, StringView detail) override {
+    if (error == SessionError::None) error = e, failure.assign(detail.data(), detail.size());
+    return false;
+  }
+  void reset() {
+    sent.clear();
+    error = SessionError::None;
+    failure.clear();
+  }
+};
+
+// A pseudo-random stream for the damage runs.
+struct Xorshift {
+  uint64_t s;
+  explicit Xorshift(uint64_t seed) : s(seed | 1) {}
+  uint32_t next() {
+    s ^= s << 13;
+    s ^= s >> 7;
+    s ^= s << 17;
+    return uint32_t(s);
+  }
+};
+
+// Each truncation of `m`, and `flips` copies with a bit flipped, through `feed` (which builds a fresh receiver each time).
+template <class F>
+void damage(const Bytes& m, uint32_t flips, uint64_t seed, F&& feed) {
+  for (size_t n = 0; n < m.size(); ++n) feed(Bytes(m.begin(), m.begin() + long(n)));
+  Xorshift r(seed);
+  for (uint32_t i = 0; i < flips && !m.empty(); ++i) {
+    Bytes copy = m;
+    const uint32_t bit = r.next() % uint32_t(m.size() * 8);
+    copy[bit / 8] ^= uint8_t(1u << (bit % 8));
+    feed(copy);
+  }
+}
+
+// --- RDP 8.0 bulk compression, written from MS-RDPEGFX 3.1.9.1 --------------------------------------------------------------------------
+
+struct BitWriter {
+  Bytes out;
+  uint32_t used = 0;   // bits of the last byte used
+  void put(uint32_t value, uint32_t count) {
+    for (uint32_t i = count; i-- > 0;) {
+      if (used == 0 || used == 8) out.push_back(0), used = 0;
+      out.back() |= uint8_t(((value >> i) & 1) << (7 - used));
+      ++used;
+    }
+  }
+  void align() { used = used ? 8 : 0; }
+  void raw(const uint8_t* p, size_t n) {
+    align();
+    out.insert(out.end(), p, p + n);
+    used = n ? 8 : used;
+  }
+  Bytes finish() {
+    Bytes v = out;
+    v.push_back(uint8_t(out.empty() || used == 8 ? 0 : 8 - used));   // the padding bits of the last byte
+    return v;
+  }
+};
+
+struct Rdp8Compressor {
+  size_t window;
+  std::vector<uint8_t> all;   // everything this compressor has seen (the history is its tail)
+  explicit Rdp8Compressor(size_t w) : window(w) {}
+
+  static void literal(BitWriter& w, uint8_t b) {
+    static const std::map<uint8_t, std::pair<uint32_t, uint32_t>> kSpecial = {
+        {0x00, {0x18, 5}}, {0x01, {0x19, 5}}, {0x02, {0x34, 6}}, {0x03, {0x35, 6}}, {0xFF, {0x36, 6}}, {0x04, {0x6E, 7}}, {0x05, {0x6F, 7}},
+        {0x06, {0x70, 7}}, {0x07, {0x71, 7}}, {0x08, {0x72, 7}}, {0x09, {0x73, 7}}, {0x0A, {0x74, 7}}, {0x0B, {0x75, 7}}, {0x3A, {0x76, 7}},
+        {0x3B, {0x77, 7}}, {0x3C, {0x78, 7}}, {0x3D, {0x79, 7}}, {0x3E, {0x7A, 7}}, {0x3F, {0x7B, 7}}, {0x40, {0x7C, 7}}, {0x80, {0x7D, 7}},
+        {0x0C, {0xFC, 8}}, {0x38, {0xFD, 8}}, {0x39, {0xFE, 8}}, {0x66, {0xFF, 8}}};
+    auto it = kSpecial.find(b);
+    if (it != kSpecial.end()) return w.put(it->second.first, it->second.second);
+    w.put(0, 1);
+    w.put(b, 8);
+  }
+  static void distance(BitWriter& w, uint32_t d) {
+    struct D {
+      uint32_t base, bits, code, length;
+    };
+    static const D kDistances[] = {{0, 5, 0x11, 5},           {32, 7, 0x12, 5},         {160, 9, 0x13, 5},        {672, 10, 0x14, 5},
+                                   {1696, 12, 0x15, 5},       {5792, 14, 0x2C, 6},      {22176, 15, 0x2D, 6},     {54944, 18, 0x5C, 7},
+                                   {317088, 20, 0x5D, 7},     {1365664, 20, 0xBC, 8},   {2414240, 21, 0xBD, 8},   {4511392, 22, 0x17C, 9},
+                                   {8705696, 23, 0x17D, 9},   {17094304, 24, 0x17E, 9}};
+    const D* pick = &kDistances[0];
+    for (const D& k : kDistances)
+      if (k.base <= d) pick = &k;
+    w.put(pick->code, pick->length);
+    w.put(d - pick->base, pick->bits);
+  }
+  static void length(BitWriter& w, uint32_t n) {
+    if (n == 3) return w.put(0, 1);
+    // 4 << j <= n < 8 << j: "1", j ones, "0", then n - (4 << j) in j + 2 bits.
+    uint32_t j = 0;
+    while ((8u << j) <= n) ++j;
+    w.put(1, 1);
+    for (uint32_t k = 0; k < j; ++k) w.put(1, 1);
+    w.put(0, 1);
+    w.put(n - (4u << j), j + 2);
+  }
+  // A compressed block of `in`: matches against the history where they are three bytes or longer, raw runs where `raw_runs` asks, literals
+  // for the rest.
+  Bytes compress(const Bytes& in, uint8_t type, bool raw_runs = false) {
+    BitWriter w;
+    const size_t base = all.size();
+    all.insert(all.end(), in.begin(), in.end());
+    size_t i = 0;
+    while (i < in.size()) {
+      const size_t at = base + i;
+      if (raw_runs && i % 97 == 0 && in.size() - i > 10) {
+        const uint32_t n = 7;
+        distance(w, 0);
+        w.put(n, 15);
+        w.raw(&all[at], n);
+        i += n;
+        continue;
+      }
+      size_t best = 0, best_d = 0;
+      const size_t lo = at > window ? at - window : 0;
+      for (size_t p = at; p-- > lo;) {
+        size_t n = 0;
+        while (i + n < in.size() && n < 4000 && all[p + n] == all[at + n]) ++n;   // (may run into what it writes: an overlapping match)
+        if (n > best) best = n, best_d = at - p;
+        if (best >= 64) break;
+        if (at - p > 4096) break;   // (enough for the test data; the long distances are made on purpose below)
+      }
+      if (best >= 3) {
+        distance(w, uint32_t(best_d));
+        length(w, uint32_t(best));
+        i += best;
+      } else {
+        literal(w, all[at]);
+        ++i;
+      }
+    }
+    Bytes block = {uint8_t(type | 0x20)};
+    add(block, w.finish());
+    return block;
+  }
+  // A block that is one match at `d` of `n` bytes (for the far distances).
+  Bytes match_block(uint32_t d, uint32_t n, uint8_t type) {
+    BitWriter w;
+    distance(w, d);
+    length(w, n);
+    for (uint32_t k = 0; k < n; ++k) all.push_back(all[all.size() - d]);
+    Bytes block = {uint8_t(type | 0x20)};
+    add(block, w.finish());
+    return block;
+  }
+  Bytes plain(const Bytes& in, uint8_t type) {
+    all.insert(all.end(), in.begin(), in.end());
+    Bytes block = {type};
+    add(block, in);
+    return block;
+  }
+};
+
+Bytes sample_text(size_t n, uint32_t seed) {
+  static const char* kWords[] = {"remote ", "desktop ", "channel ", "the ", "a ", "graphics ", "pipeline ", "\x00\x01\x02", "\xFF\xFF", "\x0C\x38\x39\x66"};
+  Xorshift r(seed);
+  Bytes v;
+  while (v.size() < n) {
+    const char* w = kWords[r.next() % 10];
+    const size_t len = (w[0] == 0) ? 3 : strlen(w);
+    v.insert(v.end(), w, w + len);
+    if (r.next() % 5 == 0) v.push_back(uint8_t(r.next()));
+  }
+  v.resize(n);
+  return v;
+}
+
+void test_rdp8() {
+  TestAllocator a;
+  {
+    Rdp8Decompressor d(a, Rdp8Decompressor::kLiteHistorySize);
+    CHECK(d.initialize());
+    Rdp8Compressor c(Rdp8Decompressor::kLiteHistorySize);
+    // Blocks one after the other: each may refer back into the ones before (one history), plain blocks too.
+    for (uint32_t round = 0; round < 12; ++round) {
+      const Bytes in = sample_text(300 + round * 211, round);
+      const Bytes block = round % 4 == 3 ? c.plain(in, 0x06) : c.compress(in, 0x06, round % 3 == 1);
+      ByteBuffer out(a);
+      CHECK(d.decompress_bulk(view(block), &out) == Rdp8Status::Ok);
+      CHECK(bytes_of(out.view()) == in);
+    }
+    // An overlapping match: one byte, then a run of it.
+    {
+      Bytes in(500, 'z');
+      const Bytes block = c.compress(in, 0x06);
+      CHECK(block.size() < 20);
+      ByteBuffer out(a);
+      CHECK(d.decompress_bulk(view(block), &out) == Rdp8Status::Ok && bytes_of(out.view()) == in);
+    }
+    // A match farther back than the history (8192): not valid.
+    {
+      BitWriter w;
+      Rdp8Compressor::distance(w, 9000);
+      Rdp8Compressor::length(w, 3);
+      Bytes block = {0x26};
+      add(block, w.finish());
+      ByteBuffer out(a);
+      CHECK(d.decompress_bulk(view(block), &out) == Rdp8Status::Invalid);
+    }
+    // The wrong type, a padding count over 7, nothing at all.
+    ByteBuffer out(a);
+    CHECK(d.decompress_bulk(view(Bytes{0x21, 0x00, 0x00}), &out) == Rdp8Status::Invalid);
+    CHECK(d.decompress_bulk(view(Bytes{0x26, 0x00, 0x08}), &out) == Rdp8Status::Invalid);
+    CHECK(d.decompress_bulk(ConstByteView(), &out) == Rdp8Status::Invalid);
+    CHECK(d.decompress_bulk(view(Bytes{0x26, 0x00}), &out) == Rdp8Status::Ok && out.size() == 0);   // (an empty compressed block)
+  }
+  {   // The graphics history (2.5 MB): far distances, every distance class, and a long match.
+    Rdp8Decompressor d(a);
+    CHECK(d.initialize());
+    Rdp8Compressor c(Rdp8Decompressor::kHistorySize);
+    Bytes big(2400000);
+    Xorshift r(7);
+    for (auto& b : big) b = uint8_t(r.next());
+    size_t done = 0;
+    while (done < big.size()) {
+      const size_t n = std::min<size_t>(60000, big.size() - done);
+      const Bytes block = c.plain(Bytes(big.begin() + long(done), big.begin() + long(done + n)), 0x04);
+      ByteBuffer out(a);
+      CHECK(d.decompress_bulk(view(block), &out) == Rdp8Status::Ok && out.size() == n);
+      done += n;
+    }
+    for (uint32_t distance : {1u, 31u, 32u, 159u, 160u, 671u, 672u, 1695u, 1696u, 5791u, 5792u, 22175u, 22176u, 54943u, 54944u, 317087u, 317088u, 1365663u,
+                              1365664u, 2414239u, 2414240u, 2499999u}) {
+      for (uint32_t length : {3u, 4u, 7u, 8u, 15u, 16u, 300u, 4095u, 4096u, 60000u}) {
+        const Bytes block = c.match_block(distance, length, 0x04);
+        ByteBuffer out(a);
+        const Rdp8Status s = d.decompress_bulk(view(block), &out);
+        CHECK(s == Rdp8Status::Ok);
+        CHECK(s == Rdp8Status::Ok && bytes_of(out.view()) == Bytes(c.all.end() - long(length), c.all.end()));
+      }
+    }
+    // More than 65535 bytes from one block: not valid.
+    BitWriter w;
+    Rdp8Compressor::distance(w, 1);
+    Rdp8Compressor::length(w, 65535);
+    Rdp8Compressor::distance(w, 1);
+    Rdp8Compressor::length(w, 3);
+    Bytes block = {0x24};
+    add(block, w.finish());
+    ByteBuffer out(a);
+    CHECK(d.decompress_bulk(view(block), &out) == Rdp8Status::TooLarge);
+  }
+  {   // Segmented: one segment, and several (RDP_SEGMENTED_DATA with RDP_DATA_SEGMENTs).
+    Rdp8Decompressor d(a);
+    CHECK(d.initialize());
+    Rdp8Compressor c(Rdp8Decompressor::kHistorySize);
+    const Bytes one = sample_text(1000, 3);
+    Bytes single = {0xE0};
+    add(single, c.compress(one, 0x04));
+    ByteBuffer out(a);
+    CHECK(d.decompress_segmented(view(single), &out, 1 << 20) == Rdp8Status::Ok && bytes_of(out.view()) == one);
+    Bytes multi = {0xE1}, expected;
+    le16(multi, 3);
+    const Bytes parts[3] = {sample_text(700, 4), sample_text(900, 5), sample_text(40, 6)};
+    le32(multi, 1640);
+    for (const Bytes& p : parts) {
+      const Bytes s = c.compress(p, 0x04);
+      le32(multi, uint32_t(s.size()));
+      add(multi, s);
+      add(expected, p);
+    }
+    out.clear();
+    CHECK(d.decompress_segmented(view(multi), &out, 1 << 20) == Rdp8Status::Ok && bytes_of(out.view()) == expected);
+    out.clear();
+    CHECK(d.decompress_segmented(view(multi), &out, 1000) == Rdp8Status::TooLarge);
+    Bytes wrong_total = multi;
+    wrong_total[3] ^= 1;
+    out.clear();
+    CHECK(d.decompress_segmented(view(wrong_total), &out, 1 << 20) != Rdp8Status::Ok);
+  }
+  {   // Truncated and with bits flipped: never out of bounds, never more than a segment's output.
+    Rdp8Compressor c(Rdp8Decompressor::kLiteHistorySize);
+    Bytes stream = c.compress(sample_text(800, 9), 0x06, true);
+    damage(stream, 3000, 11, [&](const Bytes& m) {
+      Rdp8Decompressor d(a, Rdp8Decompressor::kLiteHistorySize);
+      if (!d.initialize()) return;
+      ByteBuffer out(a);
+      const Rdp8Status s = d.decompress_bulk(view(m), &out);
+      CHECK(out.size() <= Rdp8Decompressor::kMaxSegmentOutput);
+      (void)s;
+    });
+    Bytes multi = {0xE1};
+    le16(multi, 2);
+    le32(multi, 1200);
+    Rdp8Compressor c2(Rdp8Decompressor::kHistorySize);
+    for (int k = 0; k < 2; ++k) {
+      const Bytes s = c2.compress(sample_text(600, 20 + k), 0x04);
+      le32(multi, uint32_t(s.size()));
+      add(multi, s);
+    }
+    damage(multi, 2000, 12, [&](const Bytes& m) {
+      Rdp8Decompressor d(a);
+      if (!d.initialize()) return;
+      ByteBuffer out(a);
+      (void)d.decompress_segmented(view(m), &out, 1 << 20);
+    });
+  }
+  CHECK(a.live == 0);
+}
+
+// --- dynamic virtual channels -----------------------------------------------------------------------------------------------------------
+
+struct RecordingListener final : IDynamicChannelListener {
+  bool accept = true, close_in_message = false, fail_in_message = false;
+  std::vector<uint32_t> opened, closed;
+  std::vector<Bytes> messages;
+  bool dvc_opened(DynamicChannels&, uint32_t id) override {
+    if (accept) opened.push_back(id);
+    return accept;
+  }
+  bool dvc_message(DynamicChannels& channels, uint32_t id, ConstByteView message) override {
+    messages.push_back(bytes_of(message));
+    if (close_in_message) return channels.close(id);
+    return !fail_in_message;
+  }
+  void dvc_closed(DynamicChannels&, uint32_t id) override { closed.push_back(id); }
+};
+
+Bytes caps_pdu(uint16_t version) {
+  Bytes m = {0x50, 0x00};
+  le16(m, version);
+  if (version >= 2) le16(m, 100), le16(m, 200), le16(m, 300), le16(m, 400);
+  return m;
+}
+Bytes create_pdu(uint32_t id, const std::string& name, uint8_t priority = 0) {
+  const uint8_t cb = id <= 0xFF ? 0 : id <= 0xFFFF ? 1 : 2;
+  Bytes m = {uint8_t(0x10 | (priority << 2) | cb)};
+  if (cb == 0) m.push_back(uint8_t(id));
+  else if (cb == 1) le16(m, id);
+  else le32(m, id);
+  add(m, text(name));
+  m.push_back(0);
+  return m;
+}
+Bytes data_pdu(uint8_t command, uint32_t id, const Bytes& data, uint32_t total = 0) {
+  const uint8_t cb = id <= 0xFF ? 0 : id <= 0xFFFF ? 1 : 2;
+  const uint8_t len = total <= 0xFF ? 0 : total <= 0xFFFF ? 1 : 2;
+  const bool first = command == 2 || command == 6;
+  Bytes m = {uint8_t((command << 4) | (first ? len << 2 : 0) | cb)};
+  if (cb == 0) m.push_back(uint8_t(id));
+  else if (cb == 1) le16(m, id);
+  else le32(m, id);
+  if (first) {
+    if (len == 0) m.push_back(uint8_t(total));
+    else if (len == 1) le16(m, total);
+    else le32(m, total);
+  }
+  add(m, data);
+  return m;
+}
+
+void test_dynamic_channels() {
+  TestAllocator a;
+  {
+    FakeHost host(a);
+    RecordingListener display, other;   // (listeners outlive the channels)
+    DynamicChannels dvc(a, host);
+    CHECK(dvc.initialize());
+    CHECK(dvc.add_listener("Microsoft::Windows::RDS::DisplayControl", display));
+    CHECK(dvc.add_listener("ECHO", other));
+    CHECK(!dvc.add_listener("ECHO", other));   // (a name once)
+    dvc.channel_joined(1005);
+    // Nothing before the capabilities.
+    CHECK(!dvc.channel_message(view(create_pdu(1, "ECHO"))));
+    CHECK(host.error == SessionError::Protocol);
+    host.reset();
+  }
+  for (uint16_t version : {1, 2, 3, 7}) {
+    FakeHost host(a);
+    DynamicChannels dvc(a, host);
+    CHECK(dvc.initialize());
+    dvc.channel_joined(1005);
+    CHECK(dvc.channel_message(view(caps_pdu(version))));
+    const uint16_t agreed = version < 3 ? version : 3;
+    CHECK(host.sent.size() == 1 && host.sent[0].first == 1005 && host.sent[0].second == Bytes({0x50, 0x00, uint8_t(agreed), 0x00}));
+    CHECK(dvc.version() == agreed);
+    CHECK(dvc.priority_charge(0) == (version >= 2 ? 100 : 0) && dvc.priority_charge(3) == (version >= 2 ? 400 : 0));
+  }
+  {
+    FakeHost host(a);
+    RecordingListener echo, picky;
+    DynamicChannels dvc(a, host);
+    picky.accept = false;
+    CHECK(dvc.initialize() && dvc.add_listener("ECHO", echo) && dvc.add_listener("PICKY", picky));
+    dvc.channel_joined(1005);
+    CHECK(dvc.channel_message(view(caps_pdu(3))));
+    host.sent.clear();
+    // Known: opened (status 0); unknown: refused with STATUS_UNSUCCESSFUL; refused by its listener; an id that is in use.
+    CHECK(dvc.channel_message(view(create_pdu(7, "ECHO", 2))));
+    CHECK(host.sent.back().second == Bytes({0x10, 7, 0, 0, 0, 0}));
+    CHECK(echo.opened == std::vector<uint32_t>{7} && dvc.is_open(7) && dvc.priority_of(7) == 2 && dvc.channel_name_of(7).equals("ECHO"));
+    CHECK(dvc.channel_message(view(create_pdu(8, "Microsoft::Windows::RDS::Graphics"))));
+    CHECK(host.sent.back().second == Bytes({0x10, 8, 0x01, 0x00, 0x00, 0xC0}));
+    CHECK(dvc.channel_message(view(create_pdu(9, "PICKY"))));
+    CHECK(host.sent.back().second == Bytes({0x10, 9, 0x01, 0x00, 0x00, 0xC0}) && !dvc.is_open(9));
+    CHECK(dvc.channel_message(view(create_pdu(7, "ECHO"))));
+    CHECK(host.sent.back().second == Bytes({0x10, 7, 0x01, 0x00, 0x00, 0xC0}) && echo.opened.size() == 1);
+    // Two- and four-byte ids.
+    CHECK(dvc.channel_message(view(create_pdu(0x1234, "ECHO"))));
+    CHECK(host.sent.back().second == Bytes({0x11, 0x34, 0x12, 0, 0, 0, 0}));
+    CHECK(dvc.channel_message(view(create_pdu(0x12345678, "ECHO"))));
+    CHECK(host.sent.back().second == Bytes({0x12, 0x78, 0x56, 0x34, 0x12, 0, 0, 0, 0}));
+    // Data in one PDU; in fragments (Data First with the length, then Data); compressed; to a channel that is not open (dropped).
+    CHECK(dvc.channel_message(view(data_pdu(3, 7, text("hello")))));
+    CHECK(echo.messages.back() == text("hello"));
+    CHECK(dvc.channel_message(view(data_pdu(2, 0x1234, text("abc"), 9))));
+    CHECK(dvc.channel_message(view(data_pdu(3, 0x1234, text("def")))));
+    CHECK(echo.messages.size() == 1);
+    CHECK(dvc.channel_message(view(data_pdu(3, 0x1234, text("ghi")))));
+    CHECK(echo.messages.size() == 2 && echo.messages.back() == text("abcdefghi"));
+    {
+      Bytes big = sample_text(70000, 2);
+      CHECK(dvc.channel_message(view(data_pdu(2, 0x12345678, Bytes(big.begin(), big.begin() + 1000), uint32_t(big.size())))));
+      for (size_t at = 1000; at < big.size(); at += 1590)
+        CHECK(dvc.channel_message(view(data_pdu(3, 0x12345678, Bytes(big.begin() + long(at), big.begin() + long(std::min(big.size(), at + 1590)))))));
+      CHECK(echo.messages.back() == big);
+    }
+    CHECK(dvc.channel_message(view(data_pdu(3, 99, text("lost")))));
+    Rdp8Compressor c(Rdp8Decompressor::kLiteHistorySize);
+    const Bytes words = sample_text(1200, 5);
+    CHECK(dvc.channel_message(view(data_pdu(7, 7, c.compress(words, 0x06)))));
+    CHECK(echo.messages.back() == words);
+    const Bytes more = sample_text(900, 6);
+    const Bytes compressed = c.compress(more, 0x06);
+    CHECK(dvc.channel_message(view(data_pdu(6, 7, compressed, uint32_t(more.size() + 5)))));
+    CHECK(dvc.channel_message(view(data_pdu(3, 7, text("12345")))));
+    CHECK(echo.messages.back().size() == more.size() + 5 && std::equal(more.begin(), more.end(), echo.messages.back().begin()));
+    // A message longer than its Data First said, and a second Data First inside a message: protocol errors.
+    CHECK(dvc.channel_message(view(data_pdu(2, 7, text("ab"), 3))));
+    CHECK(!dvc.channel_message(view(data_pdu(3, 7, text("cd")))));
+    CHECK(host.error == SessionError::Protocol);
+    host.reset();
+    // Soft-Sync: a request with a channel list; the answer has no tunnels.
+    {
+      Bytes sync = {0x80, 0x00};
+      le32(sync, 0);
+      le16(sync, 0x0003);
+      le16(sync, 1);
+      le32(sync, 1), le16(sync, 1), le32(sync, 7);
+      sync[2] = uint8_t(sync.size());
+      CHECK(dvc.channel_message(view(sync)));
+      CHECK(host.sent.back().second == Bytes({0x90, 0x00, 0, 0, 0, 0}));
+      Bytes bad = sync;
+      bad[2] ^= 1;
+      CHECK(!dvc.channel_message(view(bad)));
+      host.reset();
+    }
+    // This end's messages: one Data PDU when it fits, else Data First and Data PDUs of at most 1600 bytes.
+    host.sent.clear();
+    CHECK(dvc.send(7, view(text("pong"))));
+    CHECK(host.sent.size() == 1 && host.sent[0].second == Bytes({0x30, 7, 'p', 'o', 'n', 'g'}));
+    host.sent.clear();
+    const Bytes long_message = sample_text(5000, 8);
+    CHECK(dvc.send(0x1234, view(long_message)));
+    {
+      CHECK(host.sent.size() == 4);
+      Bytes joined;
+      for (size_t i = 0; i < host.sent.size(); ++i) {
+        const Bytes& p = host.sent[i].second;
+        CHECK(p.size() <= 1600);
+        if (i == 0) {
+          CHECK(p[0] == (0x20 | (1 << 2) | 1) && get16(&p[1]) == 0x1234 && get16(&p[3]) == 5000);
+          joined.insert(joined.end(), p.begin() + 5, p.end());
+        } else {
+          CHECK(p[0] == 0x31 && get16(&p[1]) == 0x1234);
+          joined.insert(joined.end(), p.begin() + 3, p.end());
+        }
+      }
+      CHECK(joined == long_message);
+    }
+    // Close from the server: answered with Close, the listener told. Close from this end, and a listener that closes from its message.
+    host.sent.clear();
+    CHECK(dvc.channel_message(view(Bytes{0x40, 7})));
+    CHECK(host.sent.back().second == Bytes({0x40, 7}) && !dvc.is_open(7) && echo.closed == std::vector<uint32_t>{7});
+    CHECK(dvc.close(0x1234));
+    CHECK(host.sent.back().second == Bytes({0x41, 0x34, 0x12}) && !dvc.is_open(0x1234));
+    echo.close_in_message = true;
+    CHECK(dvc.channel_message(view(data_pdu(3, 0x12345678, text("bye")))));
+    CHECK(!dvc.is_open(0x12345678) && host.sent.back().second == Bytes({0x42, 0x78, 0x56, 0x34, 0x12}));
+    CHECK(echo.closed.size() == 3);
+    // The answer to this end's Close: nothing more.
+    host.sent.clear();
+    CHECK(dvc.channel_message(view(Bytes{0x40, 7})) && host.sent.empty());
+    // A version 2 server sending compressed data: an error.
+    FakeHost host2(a);
+    DynamicChannels old(a, host2);
+    CHECK(old.initialize() && old.add_listener("ECHO", echo));
+    old.channel_joined(1);
+    CHECK(old.channel_message(view(caps_pdu(2))) && old.channel_message(view(create_pdu(3, "ECHO"))));
+    CHECK(!old.channel_message(view(data_pdu(7, 3, c.compress(words, 0x06)))));
+    echo.close_in_message = false;
+  }
+  {   // Every PDU kind cut short and with bits flipped.
+    Rdp8Compressor c(Rdp8Decompressor::kLiteHistorySize);
+    std::vector<Bytes> pdus = {caps_pdu(1), caps_pdu(3), create_pdu(5, "ECHO"), create_pdu(0x4321, "ECHO"), data_pdu(3, 5, text("data")),
+                               data_pdu(2, 5, text("12"), 4), data_pdu(7, 5, c.compress(sample_text(300, 1), 0x06)), Bytes{0x40, 5}};
+    Bytes sync = {0x80, 0x00, 18, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 1, 0, 5, 0, 0, 0};
+    sync[2] = uint8_t(sync.size());
+    pdus.push_back(sync);
+    uint64_t seed = 1;
+    for (const Bytes& p : pdus)
+      damage(p, 300, seed++, [&](const Bytes& m) {
+        FakeHost host(a);
+        RecordingListener echo;
+        DynamicChannels dvc(a, host);
+        if (!dvc.initialize() || !dvc.add_listener("ECHO", echo)) return;
+        dvc.channel_joined(1);
+        if (m.empty() || m[0] >> 4 != 5) {
+          (void)dvc.channel_message(view(caps_pdu(3)));
+          (void)dvc.channel_message(view(create_pdu(5, "ECHO")));
+          (void)dvc.channel_message(view(create_pdu(0x4321, "ECHO")));
+        }
+        (void)dvc.channel_message(view(m));
+        (void)dvc.channel_message(view(data_pdu(3, 5, text("after"))));
+      });
+  }
+  CHECK(a.live == 0);
+}
+
+// --- the static channel set: chunks, suspend and resume ----------------------------------------------------------------------------------
+
+// A static channel chunk as it comes off the wire (CHANNEL_PDU_HEADER and data), handed to the set as the session does once it has read
+// the header (and bulk decompressed the data, which these chunks are not).
+bool receive_chunk(RdpChannelSet& set, uint16_t id, ConstByteView chunk) {
+  if (chunk.size() < 8) return false;
+  const uint32_t total = uint32_t(chunk[0]) | uint32_t(chunk[1]) << 8 | uint32_t(chunk[2]) << 16 | uint32_t(chunk[3]) << 24;
+  const uint32_t flags = uint32_t(chunk[4]) | uint32_t(chunk[5]) << 8 | uint32_t(chunk[6]) << 16 | uint32_t(chunk[7]) << 24;
+  return set.receive(id, total, flags, chunk.subview(8, chunk.size() - 8));
+}
+
+void test_channel_set() {
+  TestAllocator a;
+  FakeHost host(a);
+  SessionEnvironment env;
+  SessionSettings settings;
+  {
+    RdpChannelSet set(a, host, env, settings);
+    CHECK(set.initialize());
+    // Without a mixer, files or printers: only drdynvc (display control lives on it).
+    CHECK(set.static_count() == 1 && strcmp(set.static_name(0), "drdynvc") == 0);
+    CHECK((set.static_options(0) & 0x80000000u) && !(set.static_options(0) & 0x00800000u));
+    CHECK(set.info_flags(0) == 0x00080000u);   // no sound: INFO_NOAUDIOPLAYBACK
+    set.set_static_id(0, 1005);
+    set.joined(1005, true);
+    CHECK(set.owns(1005) && !set.owns(1004) && !set.owns(0));
+    auto chunk = [](uint32_t total, uint32_t flags, const Bytes& data) {
+      Bytes m;
+      le32(m, total), le32(m, flags), add(m, data);
+      return m;
+    };
+    // The capabilities in two chunks.
+    const Bytes caps = caps_pdu(3);
+    CHECK(receive_chunk(set, 1005, view(chunk(uint32_t(caps.size()), 0x01, Bytes(caps.begin(), caps.begin() + 2)))));
+    CHECK(host.sent.empty());
+    CHECK(receive_chunk(set, 1005, view(chunk(uint32_t(caps.size()), 0x02, Bytes(caps.begin() + 2, caps.end())))));
+    CHECK(host.sent.size() == 1 && host.sent[0].second == Bytes({0x50, 0, 3, 0}));
+    // Suspended: what the channels send waits for the resume.
+    CHECK(receive_chunk(set, 1005, view(chunk(0, 0x20, {}))));
+    const Bytes create = create_pdu(2, "Microsoft::Windows::RDS::DisplayControl");
+    CHECK(receive_chunk(set, 1005, view(chunk(uint32_t(create.size()), 0x03, create))));
+    CHECK(host.sent.size() == 1);
+    CHECK(receive_chunk(set, 1005, view(chunk(0, 0x40, {}))));
+    CHECK(host.sent.size() == 2 && host.sent[1].second == Bytes({0x10, 2, 0, 0, 0, 0}));
+    // A chunk that says more than its message, a middle chunk without a first. (Compressed chunks are decompressed by the session before
+    // they get here: the set ignores the compression bits.)
+    CHECK(!receive_chunk(set, 1005, view(chunk(2, 0x03, text("abc")))));
+    host.reset();
+    CHECK(!receive_chunk(set, 1005, view(chunk(3, 0x02, text("abc")))));
+    host.reset();
+  }
+  {   // With everything: rdpdr, rdpsnd and drdynvc; sound clears INFO_NOAUDIOPLAYBACK, the microphone sets INFO_AUDIOCAPTURE.
+    struct NullDevice final : hardware::IAudioDevice {
+      const char* name() const override { return "null"; }
+      bool initialize() override { return true; }
+      void shutdown() override {}
+      uint32_t write(ConstByteView pcm) override { return uint32_t(pcm.size()); }
+      uint32_t queued_bytes() override { return 0; }
+      uint32_t free_bytes() override { return 65536; }
+      void set_volume(uint8_t) override {}
+      uint8_t volume() const override { return 100; }
+      void set_muted(bool) override {}
+      bool muted() const override { return false; }
+      hardware::AudioStatistics statistics() override { return {}; }
+    } device;
+    audio::AudioMixer mixer(device, a);
+    CHECK(mixer.initialize());
+    audio::AudioCaptureHub hub(a);
+    CHECK(hub.initialize());
+    env.mixer = &mixer;
+    env.capture = &hub;
+    settings.microphone = true;
+    RdpChannelSet set(a, host, env, settings);
+    CHECK(set.initialize());
+    CHECK(set.static_count() == 3 && strcmp(set.static_name(0), "rdpdr") == 0 && strcmp(set.static_name(1), "rdpsnd") == 0 &&
+          strcmp(set.static_name(2), "drdynvc") == 0);
+    CHECK(set.info_flags(0x00080000u) == 0x00200000u);
+    settings.microphone = false;
+    env.mixer = nullptr;
+    env.capture = nullptr;
+  }
+  CHECK(a.live == 0);
+}
+
+// --- display control --------------------------------------------------------------------------------------------------------------------
+
+void test_display_control() {
+  TestAllocator a;
+  {
+    FakeHost host(a);
+    DisplayControl display(host);
+    DynamicChannels dvc(a, host);
+    CHECK(dvc.initialize() && dvc.add_listener(DisplayControl::kName, display));
+    dvc.channel_joined(1005);
+    CHECK(dvc.channel_message(view(caps_pdu(3))) && dvc.channel_message(view(create_pdu(4, DisplayControl::kName))));
+    CHECK(!display.available() && !display.request(1000, 700, host.now));
+    // DISPLAYCONTROL_CAPS_PDU: 2 monitors, each at most 2000 x 1000 (an area of 4,000,000 in all).
+    Bytes caps;
+    le32(caps, 5), le32(caps, 20), le32(caps, 2), le32(caps, 2000), le32(caps, 1000);
+    CHECK(dvc.channel_message(view(data_pdu(3, 4, caps))));
+    CHECK(display.available() && display.max_monitors() == 2 && display.max_area() == 4000000);
+    // The limits: at least 200, at most 8192, an even width, within the area.
+    uint32_t w = 101, h = 9000;
+    display.clamp(&w, &h);
+    CHECK(w == 200 && h == 8192);
+    w = 3001, h = 2000;
+    display.clamp(&w, &h);
+    CHECK(w == 3000 && h == 1333);
+    // A drag: sizes come and go; only the last, once settled for 500 ms, is sent; then nothing until the server reactivated.
+    host.sent.clear();
+    CHECK(display.request(900, 600, 1000));
+    CHECK(display.poll(dvc, 1200, true, 1024, 768) && host.sent.empty());
+    CHECK(display.request(1001, 700, 1300));
+    CHECK(display.poll(dvc, 1700, true, 1024, 768) && host.sent.empty());
+    CHECK(display.poll(dvc, 1800, true, 1024, 768) && host.sent.size() == 1);
+    {
+      const Bytes& p = host.sent[0].second;
+      CHECK(p.size() == 58 && p[0] == 0x30 && p[1] == 4);
+      const uint8_t* l = p.data() + 2;
+      CHECK(get32(l) == 2 && get32(l + 4) == 56 && get32(l + 8) == 40 && get32(l + 12) == 1);
+      CHECK(get32(l + 16) == 1 && get32(l + 20) == 0 && get32(l + 24) == 0 && get32(l + 28) == 1000 && get32(l + 32) == 700);
+      CHECK(get32(l + 36) == 0 && get32(l + 40) == 0 && get32(l + 44) == 0 && get32(l + 48) == 100 && get32(l + 52) == 100);
+    }
+    CHECK(display.request(1200, 800, 1900));
+    CHECK(display.poll(dvc, 2600, true, 1024, 768) && host.sent.size() == 1);   // (the first layout is still out)
+    CHECK(display.poll(dvc, 2700, false, 1024, 768) && host.sent.size() == 1);  // the Deactivate All
+    CHECK(display.poll(dvc, 2800, true, 1000, 700) && host.sent.size() == 2);   // reactivated: the next goes
+    // A size the desktop has already is not sent; a server that keeps its size lets the next one go after a while.
+    CHECK(display.poll(dvc, 2900, false, 1000, 700) && display.poll(dvc, 3000, true, 1200, 800));
+    CHECK(display.request(1200, 800, 3000) && display.poll(dvc, 3600, true, 1200, 800) && host.sent.size() == 2);
+    CHECK(display.request(640, 480, 3600) && display.poll(dvc, 4200, true, 1200, 800) && host.sent.size() == 3);
+    CHECK(display.request(800, 600, 4300) && display.poll(dvc, 5000, true, 1200, 800) && host.sent.size() == 3);
+    CHECK(display.poll(dvc, 9300, true, 1200, 800) && host.sent.size() == 4);
+    // A caps PDU of the wrong length, or with a zero: protocol errors. Closing the channel ends it.
+    Bytes bad = caps;
+    bad[4] = 24;
+    CHECK(!dvc.channel_message(view(data_pdu(3, 4, bad))));
+    host.reset();
+    CHECK(dvc.channel_message(view(Bytes{0x40, 4})) && !display.available());
+    damage(caps, 200, 77, [&](const Bytes& m) {
+      FakeHost h(a);
+      DisplayControl dc(h);
+      DynamicChannels d(a, h);
+      if (!d.initialize() || !d.add_listener(DisplayControl::kName, dc)) return;
+      d.channel_joined(1);
+      (void)d.channel_message(view(caps_pdu(3)));
+      (void)d.channel_message(view(create_pdu(4, DisplayControl::kName)));
+      (void)d.channel_message(view(data_pdu(3, 4, m)));
+      if (dc.request(5000, 5000, 0)) (void)dc.poll(d, 1000, true, 800, 600);
+    });
+  }
+  CHECK(a.live == 0);
+}
+
+// --- sound ------------------------------------------------------------------------------------------------------------------------------
+
+struct FakeAudioDevice final : hardware::IAudioDevice {
+  uint64_t recorded = 0;
+  const char* name() const override { return "fake"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  uint32_t write(ConstByteView pcm) override {
+    recorded += pcm.size();
+    return uint32_t(pcm.size());
+  }
+  uint32_t queued_bytes() override { return 0; }
+  uint32_t free_bytes() override { return 1 << 20; }
+  void set_volume(uint8_t) override {}
+  uint8_t volume() const override { return 100; }
+  void set_muted(bool) override {}
+  bool muted() const override { return false; }
+  hardware::AudioStatistics statistics() override { return {}; }
+};
+
+void audio_format(Bytes& v, uint16_t tag, uint16_t channels, uint32_t rate, uint16_t block, uint16_t bits, const Bytes& extra = {}) {
+  le16(v, tag), le16(v, channels), le32(v, rate), le32(v, rate * block), le16(v, block), le16(v, bits), le16(v, uint32_t(extra.size()));
+  add(v, extra);
+}
+Bytes sound_pdu(uint8_t type, const Bytes& body, int body_size = -1) {
+  Bytes m = {type, 0};
+  le16(m, body_size < 0 ? uint32_t(body.size()) : uint32_t(body_size));
+  add(m, body);
+  return m;
+}
+Bytes server_formats(uint16_t version) {
+  Bytes body;
+  le32(body, 0), le32(body, 0), le32(body, 0), le16(body, 0);
+  le16(body, 6);
+  body.push_back(0);
+  le16(body, version);
+  body.push_back(0);
+  audio_format(body, 0x0001, 2, 44100, 4, 16);                    // PCM 44.1 kHz stereo 16-bit
+  audio_format(body, 0x0055, 2, 44100, 1, 0, {1, 0, 2, 0, 0, 0, 0x71, 0x05, 0, 0, 0, 0});   // MP3: not offered
+  Bytes ima;
+  le16(ima, 1017);
+  audio_format(body, 0x0011, 1, 22050, 512, 4, ima);              // IMA ADPCM mono
+  audio_format(body, 0x0006, 1, 8000, 1, 8);                      // A-law
+  audio_format(body, 0x0001, 1, 22050, 1, 8);                     // PCM 8-bit mono
+  audio_format(body, 0x0001, 6, 48000, 12, 16);                   // 5.1: not offered
+  return sound_pdu(0x07, body);
+}
+
+void test_sound() {
+  TestAllocator a;
+  {
+    FakeHost host(a);
+    FakeAudioDevice device;
+    audio::AudioMixer mixer(device, a);
+    CHECK(mixer.initialize());
+    RdpSound sound(a, host, mixer);
+    sound.channel_joined(1006);
+    CHECK(sound.channel_message(view(server_formats(8))));
+    // Client Audio Formats and Version: ALIVE | VOLUME, full volume, no UDP port, the four formats it plays, version 8; then Quality Mode.
+    CHECK(host.sent.size() == 2);
+    {
+      const Bytes& m = host.sent[0].second;
+      CHECK(m[0] == 0x07 && get16(&m[2]) == m.size() - 4);
+      const uint8_t* b = m.data() + 4;
+      CHECK(get32(b) == 3 && get32(b + 4) == 0xFFFFFFFF && get32(b + 8) == 0 && get16(b + 12) == 0 && get16(b + 14) == 4 && b[16] == 0 &&
+            get16(b + 17) == 8 && b[19] == 0);
+      CHECK(get16(b + 20) == 0x0001 && get16(b + 22) == 2 && get32(b + 24) == 44100 && get16(b + 32) == 4 && get16(b + 34) == 16 && get16(b + 36) == 0);
+      CHECK(get16(b + 38) == 0x0011 && get16(b + 54) == 2 && get16(b + 56) == 1017);
+      CHECK(get16(b + 58) == 0x0006 && get16(b + 76) == 0x0001 && get16(b + 76 + 14) == 8);
+      CHECK(m.size() == 4 + 20 + 18 + 20 + 18 + 18);
+      CHECK(host.sent[1].second == Bytes({0x0C, 0, 4, 0, 2, 0, 0, 0}));
+    }
+    CHECK(sound.format_count() == 4 && sound.server_version() == 8);
+    // Training: confirmed with its time stamp and size.
+    host.sent.clear();
+    Bytes training;
+    le16(training, 0x1234), le16(training, 16);
+    add(training, Bytes(12, 0x55));
+    CHECK(sound.channel_message(view(sound_pdu(0x06, training))));
+    CHECK(host.sent.size() == 1 && host.sent[0].second == Bytes({0x06, 0, 4, 0, 0x34, 0x12, 16, 0}));
+    // Wave Info and Wave: 100 ms of PCM 44.1 kHz stereo (17,640 bytes), the first four in the Wave Info PDU.
+    host.sent.clear();
+    Bytes audio_data(17640);
+    for (size_t i = 0; i < audio_data.size(); ++i) audio_data[i] = uint8_t(i * 7);
+    Bytes info;
+    le16(info, 1000), le16(info, 0);
+    info.push_back(5);
+    add(info, {0, 0, 0});
+    add(info, Bytes(audio_data.begin(), audio_data.begin() + 4));
+    CHECK(sound.channel_message(view(sound_pdu(0x02, info, int(12 + audio_data.size())))));
+    CHECK(host.sent.empty());
+    Bytes wave = {0, 0, 0, 0};
+    wave.insert(wave.end(), audio_data.begin() + 4, audio_data.end());
+    host.now += 20;   // (20 ms on the way)
+    CHECK(sound.channel_message(view(wave)));
+    CHECK(sound.waves_played() == 1 && sound.frames_written() == 4410 && mixer.stream_count() == 1);
+    // SNDWAV_CONFIRM: the time stamp plus the 20 ms here, the 100 ms queued and the mixer's 50 ms; the block number.
+    CHECK(host.sent.size() == 1);
+    CHECK(host.sent.size() == 1 && host.sent[0].second[0] == 0x05 && get16(&host.sent[0].second[2]) == 4);
+    if (host.sent.size() == 1) {
+      const uint32_t stamp = get16(&host.sent[0].second[4]);
+      CHECK(stamp == 1000 + 20 + 100 + 50);
+      CHECK(host.sent[0].second[6] == 5);
+    }
+    // Wave2: IMA ADPCM, one block (1017 samples), and A-law; each in its own stream format.
+    host.sent.clear();
+    Bytes w2;
+    le16(w2, 2000), le16(w2, 1);
+    w2.push_back(6);
+    add(w2, {0, 0, 0});
+    le32(w2, 123456);
+    Bytes block(512, 0x11);
+    block[0] = 0, block[1] = 0, block[2] = 0, block[3] = 0;
+    add(w2, block);
+    CHECK(sound.channel_message(view(sound_pdu(0x0D, w2))));
+    CHECK(host.sent.size() == 1 && host.sent[0].second[6] == 6 && sound.waves_played() == 2 && sound.frames_written() == 4410 + 1017);
+    host.sent.clear();
+    Bytes w3;
+    le16(w3, 0xFFF0), le16(w3, 2);
+    w3.push_back(7);
+    add(w3, {0, 0, 0});
+    le32(w3, 0);
+    add(w3, Bytes(800, 0xD5));
+    CHECK(sound.channel_message(view(sound_pdu(0x0D, w3))));
+    CHECK(host.sent.size() == 1 && host.sent[0].second[6] == 7 && sound.frames_written() == 4410 + 1017 + 800);
+    // (the time stamp wraps at 16 bits)
+    CHECK(host.sent.size() == 1 && get16(&host.sent[0].second[4]) == ((0xFFF0 + 50 + 100) & 0xFFFF));
+    // Volume (left full, right half), Pitch (ignored), a format that was not agreed, Close.
+    Bytes volume;
+    le32(volume, 0x8000FFFF);
+    CHECK(sound.channel_message(view(sound_pdu(0x03, volume))) && sound.volume() == 0x8000FFFF);
+    Bytes pitch;
+    le32(pitch, 0x00010000);
+    CHECK(sound.channel_message(view(sound_pdu(0x04, pitch))));
+    Bytes w4 = w3;
+    w4[2] = 9;
+    CHECK(!sound.channel_message(view(sound_pdu(0x0D, w4))));
+    host.reset();
+    CHECK(sound.channel_message(view(sound_pdu(0x01, {}))));
+    mixer.pump();
+    // UDP sound was not offered.
+    CHECK(!sound.channel_message(view(sound_pdu(0x0A, {1, 2, 3}))));
+  }
+  {   // The dynamic channel variant: the same PDUs, the answers on the dynamic channel.
+    FakeHost host(a);
+    FakeAudioDevice device;
+    audio::AudioMixer mixer(device, a);
+    CHECK(mixer.initialize());
+    RdpSound sound(a, host, mixer);
+    DynamicChannels dvc(a, host);
+    CHECK(dvc.initialize() && dvc.add_listener(RdpSound::kDvcName, sound) && dvc.add_listener(RdpSound::kLossyDvcName, sound));
+    dvc.channel_joined(1005);
+    CHECK(dvc.channel_message(view(caps_pdu(3))) && dvc.channel_message(view(create_pdu(9, RdpSound::kDvcName))));
+    host.sent.clear();
+    const Bytes formats = server_formats(5);
+    CHECK(dvc.channel_message(view(data_pdu(2, 9, Bytes(formats.begin(), formats.begin() + 50), uint32_t(formats.size())))));
+    CHECK(dvc.channel_message(view(data_pdu(3, 9, Bytes(formats.begin() + 50, formats.end())))));
+    CHECK(host.sent.size() == 1 && host.sent[0].first == 1005 && host.sent[0].second[0] == 0x30 && host.sent[0].second[1] == 9 && host.sent[0].second[2] == 0x07);
+    CHECK(sound.format_count() == 4);   // (version 5: no Quality Mode PDU)
+  }
+  {   // Damage, every PDU.
+    Bytes info;
+    le16(info, 1), le16(info, 0);
+    info.push_back(1);
+    add(info, {0, 0, 0, 1, 2, 3, 4});
+    Bytes w2;
+    le16(w2, 2), le16(w2, 2);
+    w2.push_back(3);
+    add(w2, {0, 0, 0, 0, 0, 0, 0});
+    add(w2, Bytes(64, 0xD5));
+    Bytes w3;
+    le16(w3, 2), le16(w3, 1);
+    w3.push_back(3);
+    add(w3, {0, 0, 0, 0, 0, 0, 0});
+    add(w3, Bytes(512, 0x37));
+    const std::vector<Bytes> pdus = {server_formats(8), sound_pdu(0x06, {1, 2, 8, 0, 9, 9, 9, 9}), sound_pdu(0x02, info, 12 + 40), sound_pdu(0x0D, w2),
+                                     sound_pdu(0x0D, w3), sound_pdu(0x03, {1, 2, 3, 4})};
+    uint64_t seed = 100;
+    for (const Bytes& p : pdus)
+      damage(p, 300, seed++, [&](const Bytes& m) {
+        FakeHost host(a);
+        FakeAudioDevice device;
+        audio::AudioMixer mixer(device, a);
+        if (!mixer.initialize()) return;
+        RdpSound sound(a, host, mixer);
+        sound.channel_joined(1);
+        if (m.empty() || m[0] != 0x07) (void)sound.channel_message(view(server_formats(8)));
+        (void)sound.channel_message(view(m));
+        (void)sound.channel_message(view(Bytes(40, 0)));   // (a Wave PDU, if a Wave Info came)
+      });
+  }
+  CHECK(a.live == 0);
+}
+
+// --- the microphone ---------------------------------------------------------------------------------------------------------------------
+
+struct FakeInput final : hardware::IAudioCapture {
+  std::vector<uint8_t> pending;
+  const char* name() const override { return "fake input"; }
+  uint32_t read(ByteView out) override {
+    uint32_t n = uint32_t(std::min<size_t>(out.size(), pending.size()));
+    n -= n % hardware::kAudioFrameSize;
+    std::copy(pending.begin(), pending.begin() + n, out.data());
+    pending.erase(pending.begin(), pending.begin() + n);
+    return n;
+  }
+  uint32_t available_bytes() override { return uint32_t(pending.size()); }
+  void flush() override { pending.clear(); }
+  void set_gain(uint8_t) override {}
+  uint8_t gain() const override { return 100; }
+  void set_muted(bool) override {}
+  bool muted() const override { return false; }
+  hardware::AudioCaptureStatistics statistics() override { return {}; }
+};
+
+void test_audio_input() {
+  TestAllocator a;
+  {
+    FakeHost host(a);
+    FakeInput input;
+    audio::AudioCaptureHub hub(a);
+    CHECK(hub.initialize());
+    hub.set_source(&input, SharedPointer<hardware::IAudioDevice>());
+    RdpAudioInput mic(a, host, hub);
+    DynamicChannels dvc(a, host);
+    CHECK(dvc.initialize() && dvc.add_listener(RdpAudioInput::kName, mic));
+    dvc.channel_joined(1005);
+    CHECK(dvc.channel_message(view(caps_pdu(3))) && dvc.channel_message(view(create_pdu(6, RdpAudioInput::kName))));
+    auto last = [&]() { return Bytes(host.sent.back().second.begin() + 2, host.sent.back().second.end()); };
+    host.sent.clear();
+    CHECK(dvc.channel_message(view(data_pdu(3, 6, {0x01, 0x01, 0, 0, 0}))));
+    CHECK(last() == Bytes({0x01, 0x01, 0, 0, 0}));
+    // MSG_SNDIN_FORMATS: PCM 44.1 kHz stereo and AAC; the answer has PCM only, with cbSizeFormatsPacket the whole PDU.
+    Bytes formats = {0x02};
+    le32(formats, 2), le32(formats, 0);
+    audio_format(formats, 0x0001, 2, 44100, 4, 16);
+    audio_format(formats, 0x00FF, 2, 44100, 1, 16, {0x12, 0x10});
+    CHECK(dvc.channel_message(view(data_pdu(3, 6, formats))));
+    {
+      const Bytes m = last();
+      CHECK(m.size() == 9 + 18 && m[0] == 0x02 && get32(&m[1]) == 1 && get32(&m[5]) == m.size() && get16(&m[9]) == 0x0001 && get32(&m[13]) == 44100);
+    }
+    CHECK(mic.format_count() == 1);
+    // MSG_SNDIN_OPEN: 441 frames a packet, format 0. The answer: Format Change (0), then Open Reply (S_OK).
+    host.sent.clear();
+    Bytes open = {0x03};
+    le32(open, 441), le32(open, 0);
+    audio_format(open, 0x0001, 2, 44100, 4, 16);
+    CHECK(dvc.channel_message(view(data_pdu(3, 6, open))));
+    CHECK(host.sent.size() == 2);
+    CHECK(host.sent.size() == 2 && Bytes(host.sent[0].second.begin() + 2, host.sent[0].second.end()) == Bytes({0x07, 0, 0, 0, 0}));
+    CHECK(last() == Bytes({0x04, 0, 0, 0, 0}));
+    CHECK(mic.recording());
+    // Recorded sound: 100 ms at 48 kHz in, packets of 441 frames at 44.1 kHz out (Incoming Data, then Data).
+    host.sent.clear();
+    for (int i = 0; i < 4800; ++i) le16(input.pending, uint32_t(i * 13)), le16(input.pending, uint32_t(i * 13));
+    for (int i = 0; i < 4; ++i) hub.pump();
+    CHECK(mic.poll(host.now));
+    CHECK(mic.packets_sent() >= 2);
+    // Each packet: MSG_SNDIN_DATA_INCOMING alone, then MSG_SNDIN_DATA (1 + 441 * 4 bytes: a Data First PDU of 1600 and a Data PDU).
+    {
+      size_t i = 0, packets = 0;
+      while (i < host.sent.size()) {
+        CHECK(host.sent[i].second == Bytes({0x30, 6, 0x05}));
+        CHECK(i + 2 < host.sent.size());
+        if (i + 2 >= host.sent.size()) break;
+        const Bytes& first = host.sent[i + 1].second;
+        const Bytes& rest = host.sent[i + 2].second;
+        CHECK(first.size() == 1600 && first[0] == 0x24 && first[1] == 6 && get16(&first[2]) == 1765 && first[4] == 0x06);
+        CHECK(rest.size() == 2 + 1765 - 1596 && rest[0] == 0x30 && rest[1] == 6);
+        i += 3, ++packets;
+      }
+      CHECK(packets == mic.packets_sent());
+    }
+    // A Format Change to a format that is not there: an error. Closing the channel stops recording.
+    CHECK(!dvc.channel_message(view(data_pdu(3, 6, {0x07, 5, 0, 0, 0}))));
+    host.reset();
+    CHECK(dvc.channel_message(view(Bytes{0x40, 6})) && !mic.recording());
+  }
+  {
+    Bytes formats = {0x02};
+    le32(formats, 1), le32(formats, 0);
+    audio_format(formats, 0x0001, 1, 16000, 2, 16);
+    Bytes open = {0x03};
+    le32(open, 160), le32(open, 0);
+    audio_format(open, 0x0001, 1, 16000, 2, 16);
+    uint64_t seed = 300;
+    for (const Bytes& p : {formats, open, Bytes{0x01, 1, 0, 0, 0}, Bytes{0x07, 0, 0, 0, 0}})
+      damage(p, 300, seed++, [&](const Bytes& m) {
+        FakeHost host(a);
+        audio::AudioCaptureHub hub(a);
+        if (!hub.initialize()) return;
+        RdpAudioInput mic(a, host, hub);
+        DynamicChannels dvc(a, host);
+        if (!dvc.initialize() || !dvc.add_listener(RdpAudioInput::kName, mic)) return;
+        dvc.channel_joined(1);
+        (void)dvc.channel_message(view(caps_pdu(3)));
+        (void)dvc.channel_message(view(create_pdu(6, RdpAudioInput::kName)));
+        if (m.empty() || m[0] != 0x02) (void)dvc.channel_message(view(data_pdu(3, 6, formats)));
+        (void)dvc.channel_message(view(data_pdu(3, 6, m)));
+        (void)mic.poll(0);
+      });
+  }
+  CHECK(a.live == 0);
+}
+
+// --- device redirection -----------------------------------------------------------------------------------------------------------------
+
+// A folder of this host as an IFileSystem (paths from the root are under `base`): what the drive works on.
+class HostFileSystem final : public filesystem::IFileSystem {
+ public:
+  HostFileSystem(allocators::IAllocator& a, std::string base) : a_(a), base_(std::move(base)) {}
+  std::string real(StringView path) const { return base_ + std::string(path.data(), path.size()); }
+
+  filesystem::FileSystemInfo info() const override {
+    filesystem::FileSystemInfo i;
+    (void)i.type_name.assign("NTFS");
+    struct statvfs s;
+    if (statvfs(base_.c_str(), &s) == 0) i.total_bytes = uint64_t(s.f_blocks) * s.f_frsize, i.free_bytes = uint64_t(s.f_bavail) * s.f_frsize;
+    return i;
+  }
+  static filesystem::Status from_errno(int e) {
+    using filesystem::Status;
+    switch (e) {
+      case ENOENT: return Status::NotFound;
+      case EEXIST: return Status::AlreadyExists;
+      case ENOTDIR: return Status::NotADirectory;
+      case EISDIR: return Status::IsADirectory;
+      case ENOTEMPTY: return Status::NotEmpty;
+      case EACCES:
+      case EPERM: return Status::AccessDenied;
+      case ENOSPC: return Status::NoSpace;
+      default: return Status::IoError;
+    }
+  }
+  class File final : public filesystem::IFile {
+   public:
+    explicit File(int fd) : fd_(fd) {}
+    ~File() { ::close(fd_); }
+    uint64_t size() const override {
+      struct stat s;
+      return fstat(fd_, &s) == 0 ? uint64_t(s.st_size) : 0;
+    }
+    filesystem::Status read(uint64_t offset, ByteView buffer, uint64_t* transferred) override {
+      const ssize_t n = pread(fd_, buffer.data(), buffer.size(), off_t(offset));
+      if (n < 0) return from_errno(errno);
+      *transferred = uint64_t(n);
+      return filesystem::Status::Ok;
+    }
+    filesystem::Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
+      const ssize_t n = pwrite(fd_, data.data(), data.size(), off_t(offset));
+      if (n < 0) return from_errno(errno);
+      *transferred = uint64_t(n);
+      return filesystem::Status::Ok;
+    }
+    filesystem::Status resize(uint64_t new_size) override { return ftruncate(fd_, off_t(new_size)) == 0 ? filesystem::Status::Ok : from_errno(errno); }
+    filesystem::Status flush() override { return filesystem::Status::Ok; }
+
+   private:
+    int fd_;
+  };
+  class Directory final : public filesystem::IDirectory {
+   public:
+    Directory(DIR* d, std::string path) : d_(d), path_(std::move(path)) {}
+    ~Directory() { closedir(d_); }
+    filesystem::Status next(filesystem::DirectoryEntry* entry) override {
+      for (;;) {
+        dirent* e = readdir(d_);
+        if (!e) return filesystem::Status::EndOfDirectory;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        return fill(path_ + "/" + e->d_name, e->d_name, entry);
+      }
+    }
+    void rewind() override { rewinddir(d_); }
+
+   private:
+    DIR* d_;
+    std::string path_;
+  };
+  static filesystem::Status fill(const std::string& path, const char* name, filesystem::DirectoryEntry* entry) {
+    struct stat s;
+    if (::stat(path.c_str(), &s) != 0) return from_errno(errno);
+    *entry = filesystem::DirectoryEntry();
+    (void)entry->name.assign(name);
+    entry->type = S_ISDIR(s.st_mode) ? filesystem::NodeType::Directory : filesystem::NodeType::File;
+    entry->size = S_ISDIR(s.st_mode) ? 0 : uint64_t(s.st_size);
+    entry->read_only = !(s.st_mode & S_IWUSR);
+    entry->modified = uint64_t(s.st_mtime);
+    entry->created = uint64_t(s.st_mtime);
+    entry->link_count = uint32_t(s.st_nlink);
+    return filesystem::Status::Ok;
+  }
+  filesystem::Status open_file(StringView path, filesystem::OpenMode mode, UniquePointer<filesystem::IFile>* file) override {
+    int flags = O_RDONLY;
+    switch (mode) {
+      case filesystem::OpenMode::Read: flags = O_RDONLY; break;
+      case filesystem::OpenMode::ReadWrite: flags = O_RDWR; break;
+      case filesystem::OpenMode::CreateOrOpen: flags = O_RDWR | O_CREAT; break;
+      case filesystem::OpenMode::CreateTruncate: flags = O_RDWR | O_CREAT | O_TRUNC; break;
+    }
+    struct stat s;
+    if (::stat(real(path).c_str(), &s) == 0 && S_ISDIR(s.st_mode)) return filesystem::Status::IsADirectory;
+    const int fd = ::open(real(path).c_str(), flags, 0644);
+    if (fd < 0) return from_errno(errno);
+    *file = UniquePointer<filesystem::IFile>(UniquePointer<File>::make(a_, fd));
+    return filesystem::Status::Ok;
+  }
+  filesystem::Status open_directory(StringView path, UniquePointer<filesystem::IDirectory>* directory) override {
+    DIR* d = opendir(real(path).c_str());
+    if (!d) return from_errno(errno);
+    *directory = UniquePointer<filesystem::IDirectory>(UniquePointer<Directory>::make(a_, d, real(path)));
+    return filesystem::Status::Ok;
+  }
+  filesystem::Status stat(StringView path, filesystem::DirectoryEntry* entry) override {
+    const std::string p(path.data(), path.size());
+    const size_t slash = p.rfind('/');
+    return fill(real(path), slash == std::string::npos ? p.c_str() : p.c_str() + slash + 1, entry);
+  }
+  filesystem::Status create_directory(StringView path) override { return mkdir(real(path).c_str(), 0755) == 0 ? filesystem::Status::Ok : from_errno(errno); }
+  filesystem::Status remove(StringView path) override {
+    struct stat s;
+    if (::stat(real(path).c_str(), &s) != 0) return from_errno(errno);
+    const int r = S_ISDIR(s.st_mode) ? rmdir(real(path).c_str()) : unlink(real(path).c_str());
+    return r == 0 ? filesystem::Status::Ok : from_errno(errno);
+  }
+  filesystem::Status rename(StringView from, StringView to) override {
+    struct stat s;
+    if (::stat(real(to).c_str(), &s) == 0) return filesystem::Status::AlreadyExists;
+    return ::rename(real(from).c_str(), real(to).c_str()) == 0 ? filesystem::Status::Ok : from_errno(errno);
+  }
+  filesystem::Status flush() override { return filesystem::Status::Ok; }
+  filesystem::Status set_metadata(StringView path, const filesystem::MetadataChange& change) override {
+    struct stat s;
+    if (::stat(real(path).c_str(), &s) != 0) return from_errno(errno);
+    if (change.set_read_only && chmod(real(path).c_str(), change.read_only ? (s.st_mode & ~0222) : (s.st_mode | 0200)) != 0) return from_errno(errno);
+    if (change.set_modified) {
+      struct timespec t[2] = {{0, UTIME_OMIT}, {time_t(change.modified), 0}};
+      if (utimensat(AT_FDCWD, real(path).c_str(), t, 0) != 0) return from_errno(errno);
+    }
+    return filesystem::Status::Ok;   // (no creation time on this host: set_created is the one part not kept)
+  }
+
+ private:
+  allocators::IAllocator& a_;
+  std::string base_;
+};
+
+struct FakePrinter final : hardware::IPrinter {
+  hardware::PrinterInfo printer_info;
+  std::vector<Bytes> jobs;
+  bool full = false;
+  FakePrinter() { printer_info.languages = 1u << uint8_t(hardware::PrinterLanguage::PostScript); }
+  const char* name() const override { return "Office Laser"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  const hardware::PrinterInfo& info() const override { return printer_info; }
+  hardware::PrinterState state() const override { return hardware::PrinterState::Ready; }
+  bool submit(ConstByteView job, const char*) override {
+    if (full) return false;
+    jobs.push_back(bytes_of(job));
+    return true;
+  }
+  void poll() override {}
+  uint32_t pending_jobs() const override { return 0; }
+  void cancel_all() override {}
+  hardware::PrinterStatistics statistics() const override { return {}; }
+};
+
+struct Printers final : IRedirectedPrinters {
+  SharedPointer<hardware::IPrinter> the_printer;
+  uint32_t printer_count() override { return the_printer ? 1 : 0; }
+  SharedPointer<hardware::IPrinter> printer(uint32_t index) override { return index == 0 ? the_printer : SharedPointer<hardware::IPrinter>(); }
+};
+
+struct Completion {
+  uint32_t device = 0, completion = 0, status = 0xFFFFFFFF;
+  Bytes body;
+  bool valid = false;
+};
+
+struct DeviceRig {
+  TestAllocator& a;
+  FakeHost host;
+  std::string base;
+  HostFileSystem files;
+  Printers printers;
+  FakePrinter* printer = nullptr;
+  UniquePointer<RdpDevices> devices;
+  uint32_t next_completion = 1;
+
+  DeviceRig(TestAllocator& alloc, const std::string& dir) : a(alloc), host(alloc), base(dir), files(alloc, dir) {
+    SharedPointer<FakePrinter> p = SharedPointer<FakePrinter>::make(a);
+    printer = p.get();
+    printers.the_printer = SharedPointer<hardware::IPrinter>(p);
+    mkdir((dir + "/Desktop").c_str(), 0755);
+    devices = UniquePointer<RdpDevices>::make(a, a, host, &files, StringView("/Desktop"), &printers, StringView("PC-7"));
+  }
+  ~DeviceRig() { devices = UniquePointer<RdpDevices>(); }
+  bool message(const Bytes& m) { return devices->channel_message(view(m)); }
+  static Bytes core(uint16_t packet, const Bytes& body) {
+    Bytes m;
+    le16(m, 0x4472), le16(m, packet);
+    add(m, body);
+    return m;
+  }
+  // The announce sequence up to the device list.
+  void start() {
+    Bytes announce;
+    le16(announce, 1), le16(announce, 0x000D), le32(announce, 0x2A);
+    CHECK(message(core(0x496E, announce)));
+    Bytes caps;
+    le16(caps, 1), le16(caps, 0);
+    le16(caps, 1), le16(caps, 44), le32(caps, 2), add(caps, Bytes(36, 0));
+    CHECK(message(core(0x5350, caps)));
+    Bytes confirm;
+    le16(confirm, 1), le16(confirm, 0x000C), le32(confirm, 0x2A);
+    CHECK(message(core(0x4343, confirm)));
+    CHECK(message(core(0x554C, {})));
+    Bytes reply;
+    le32(reply, 1), le32(reply, 0);
+    CHECK(message(core(0x6472, reply)));
+    Bytes reply2;
+    le32(reply2, 2), le32(reply2, 0);
+    CHECK(message(core(0x6472, reply2)));
+  }
+  // One I/O request; the completion it got (if one came).
+  Completion irp(uint32_t device, uint32_t file, uint32_t major, uint32_t minor, const Bytes& body, bool expect_reply = true) {
+    const size_t before = host.sent.size();
+    Bytes m;
+    le32(m, device), le32(m, file), le32(m, next_completion), le32(m, major), le32(m, minor);
+    add(m, body);
+    const uint32_t id = next_completion++;
+    CHECK(message(core(0x4952, m)));
+    Completion c;
+    if (host.sent.size() == before) {
+      CHECK(!expect_reply);
+      return c;
+    }
+    CHECK(expect_reply);
+    return parse(host.sent.back().second, id);
+  }
+  static Completion parse(const Bytes& p, uint32_t id) {
+    Completion c;
+    if (p.size() < 16 || get16(&p[0]) != 0x4472 || get16(&p[2]) != 0x4943) return c;
+    c.device = get32(&p[4]);
+    c.completion = get32(&p[8]);
+    c.status = get32(&p[12]);
+    c.body.assign(p.begin() + 16, p.end());
+    c.valid = c.completion == id || id == 0;
+    return c;
+  }
+  Completion create(const std::string& path, uint32_t access, uint32_t disposition, uint32_t options = 0, uint32_t share = 7, uint32_t attributes = 0) {
+    Bytes b;
+    const Bytes name = utf16(path, true);
+    le32(b, access), le64(b, 0), le32(b, attributes), le32(b, share), le32(b, disposition), le32(b, options), le32(b, uint32_t(name.size()));
+    add(b, name);
+    return irp(1, 0, 0, 0, b);
+  }
+  static uint32_t file_of(const Completion& c) { return c.body.size() >= 4 ? get32(c.body.data()) : 0; }
+  Completion read(uint32_t file, uint32_t length, uint64_t offset) {
+    Bytes b;
+    le32(b, length), le64(b, offset), add(b, Bytes(20, 0));
+    return irp(1, file, 3, 0, b);
+  }
+  Completion write(uint32_t file, const Bytes& data, uint64_t offset) {
+    Bytes b;
+    le32(b, uint32_t(data.size())), le64(b, offset), add(b, Bytes(20, 0)), add(b, data);
+    return irp(1, file, 4, 0, b);
+  }
+  Completion query(uint32_t major, uint32_t file, uint32_t klass) {
+    Bytes b;
+    le32(b, klass), le32(b, 0), add(b, Bytes(24, 0));
+    return irp(1, file, major, 0, b);
+  }
+  Completion set(uint32_t file, uint32_t klass, const Bytes& buffer) {
+    Bytes b;
+    le32(b, klass), le32(b, uint32_t(buffer.size())), add(b, Bytes(24, 0)), add(b, buffer);
+    return irp(1, file, 6, 0, b);
+  }
+  Completion directory(uint32_t file, uint32_t klass, bool initial, const std::string& pattern) {
+    Bytes b;
+    const Bytes name = initial ? utf16(pattern, true) : Bytes();
+    le32(b, klass), b.push_back(initial ? 1 : 0), le32(b, uint32_t(name.size())), add(b, Bytes(23, 0)), add(b, name);
+    return irp(1, file, 0x0C, 1, b);
+  }
+  Completion control(uint32_t file, uint32_t code, const Bytes& input, uint32_t output_length = 1024) {
+    Bytes b;
+    le32(b, output_length), le32(b, uint32_t(input.size())), le32(b, code), add(b, Bytes(20, 0)), add(b, input);
+    return irp(1, file, 0x0E, 0, b);
+  }
+  Completion lock(uint32_t file, uint32_t operation, bool wait, uint64_t offset, uint64_t length, bool expect_reply = true) {
+    Bytes b;
+    le32(b, operation), le32(b, wait ? 1 : 0), le32(b, 1), add(b, Bytes(20, 0)), le64(b, length), le64(b, offset);
+    return irp(1, file, 0x11, 0, b, expect_reply);
+  }
+  Completion close(uint32_t file) { return irp(1, file, 2, 0, Bytes(32, 0)); }
+  std::string host_file(const std::string& path) {
+    FILE* f = fopen((base + "/Desktop" + path).c_str(), "rb");
+    if (!f) return "<missing>";
+    std::string s;
+    int c;
+    while ((c = fgetc(f)) != EOF) s += char(c);
+    fclose(f);
+    return s;
+  }
+};
+
+constexpr uint32_t kGenericRead = 0x80000000, kGenericWrite = 0x40000000, kDelete = 0x00010000, kReadAttributes = 0x80, kWriteAttributes = 0x100;
+
+// The names a directory query gives, one request at a time, until STATUS_NO_MORE_FILES.
+std::vector<std::string> list(DeviceRig& rig, uint32_t file, uint32_t klass, const std::string& pattern, uint32_t* first_status = nullptr) {
+  std::vector<std::string> names;
+  for (int i = 0; i < 100; ++i) {
+    const Completion c = rig.directory(file, klass, i == 0, pattern);
+    if (i == 0 && first_status) *first_status = c.status;
+    if (c.status != 0) {
+      CHECK(c.body.size() == 5 && get32(c.body.data()) == 0);
+      break;
+    }
+    const uint32_t length = get32(c.body.data());
+    CHECK(length == c.body.size() - 4);
+    const uint8_t* e = c.body.data() + 4;
+    CHECK(get32(e) == 0);   // NextEntryOffset: one entry
+    size_t name_at = 0;
+    uint32_t name_length = 0;
+    switch (klass) {
+      case 1: name_at = 64, name_length = get32(e + 60); break;
+      case 2: name_at = 68, name_length = get32(e + 60); break;
+      case 3:
+        name_at = 94, name_length = get32(e + 60);
+        CHECK(e[68] == 0);
+        break;
+      case 12: name_at = 12, name_length = get32(e + 8); break;
+    }
+    CHECK(name_at + name_length == length);
+    names.push_back(from_utf16(e + name_at, name_length));
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
+void test_devices(const std::string& tmp) {
+  TestAllocator a;
+  {
+    DeviceRig rig(a, tmp);
+    CHECK(rig.devices->initialize());
+    rig.devices->channel_joined(1004);
+    CHECK(rig.devices->has_devices() && rig.devices->printer_count() == 1);
+    rig.start();
+    // The answers to the announce: Client Announce Reply (version 1.12, the server's id), Client Name, Client Core Capability, Device List.
+    auto& sent = rig.host.sent;
+    CHECK(sent.size() == 4);
+    if (sent.size() == 4) {
+      CHECK(sent[0].second == DeviceRig::core(0x4343, {1, 0, 0x0C, 0, 0x2A, 0, 0, 0}));
+      {
+        const Bytes& m = sent[1].second;
+        CHECK(get16(&m[2]) == 0x434E && get32(&m[4]) == 1 && get32(&m[8]) == 0 && get32(&m[12]) == 10 && from_utf16(&m[16], 10) == "PC-7");
+      }
+      {
+        const Bytes& m = sent[2].second;
+        CHECK(get16(&m[2]) == 0x4350 && get16(&m[4]) == 3);
+        const uint8_t* g = &m[8];
+        CHECK(get16(g) == 1 && get16(g + 2) == 44 && get32(g + 4) == 2 && get16(g + 16) == 1 && get16(g + 18) == 0x0C && get32(g + 20) == 0xFFFF &&
+              get32(g + 28) == 5 && get32(g + 32) == 1 && get32(g + 40) == 0);
+        CHECK(get16(g + 44) == 2 && get16(g + 46) == 8 && get32(g + 48) == 1);
+        CHECK(get16(g + 52) == 4 && get16(g + 54) == 8 && get32(g + 56) == 2);
+        CHECK(m.size() == 8 + 44 + 8 + 8);
+      }
+      {
+        const Bytes& m = sent[3].second;
+        CHECK(get16(&m[2]) == 0x4441 && get32(&m[4]) == 2);
+        const uint8_t* d = &m[8];
+        CHECK(get32(d) == 8 && get32(d + 4) == 1 && std::string(reinterpret_cast<const char*>(d + 8), 8) == std::string("DESKTOP\0", 8) && get32(d + 16) == 0);
+        const uint8_t* p = d + 20;
+        CHECK(get32(p) == 4 && get32(p + 4) == 2 && std::string(reinterpret_cast<const char*>(p + 8), 4) == "PRN1");
+        const uint32_t data_length = get32(p + 16);
+        const uint8_t* pd = p + 20;
+        const uint32_t driver_length = get32(pd + 12), name_length = get32(pd + 16);
+        CHECK(get32(pd) == 2 /* default */ && get32(pd + 8) == 0 && get32(pd + 20) == 0 && data_length == 24 + driver_length + name_length);
+        CHECK(from_utf16(pd + 24, driver_length) == "Microsoft PS Class Driver" && from_utf16(pd + 24 + driver_length, name_length) == "Office Laser");
+        CHECK(m.size() == size_t(p + 20 + data_length - m.data()));
+      }
+    }
+    // --- create, write, read
+    const uint32_t rw = kGenericRead | kGenericWrite | kDelete;
+    Completion c = rig.create("\\notes.txt", rw, 2 /* FILE_CREATE */, 0x40, 0 /* no sharing */);
+    CHECK(c.status == 0 && c.body.size() == 5 && c.body[4] == 2 /* FILE_CREATED */);
+    const uint32_t notes = DeviceRig::file_of(c);
+    c = rig.write(notes, text("hello world"), 0);
+    CHECK(c.status == 0 && c.body == Bytes({11, 0, 0, 0, 0}));
+    c = rig.read(notes, 5, 6);
+    CHECK(c.status == 0 && c.body == Bytes({5, 0, 0, 0, 'w', 'o', 'r', 'l', 'd'}));
+    c = rig.read(notes, 5, 100);
+    CHECK(c.status == ntstatus::kEndOfFile && c.body == Bytes({0, 0, 0, 0}));
+    CHECK(rig.host_file("/notes.txt") == "hello world");
+    // The sharing mode: no one else may open it; FILE_CREATE of a name that is there.
+    CHECK(rig.create("\\notes.txt", kGenericRead, 1).status == ntstatus::kSharingViolation);
+    CHECK(rig.create("\\NOTES.TXT", kReadAttributes, 2).status == ntstatus::kObjectNameCollision);
+    // --- query information
+    c = rig.query(5, notes, 4);   // FileBasicInformation
+    CHECK(c.status == 0 && c.body.size() == 4 + 36 && get32(c.body.data()) == 36);
+    if (c.body.size() == 40) CHECK(get64(&c.body[4 + 16]) > 116444736000000000ull && get32(&c.body[4 + 32]) == 0x20);
+    c = rig.query(5, notes, 5);   // FileStandardInformation
+    CHECK(c.status == 0 && c.body.size() == 4 + 22 && get32(c.body.data()) == 22);
+    if (c.body.size() == 26) CHECK(get64(&c.body[4]) == 4096 && get64(&c.body[12]) == 11 && get32(&c.body[20]) == 1 && c.body[24] == 0 && c.body[25] == 0);
+    c = rig.query(5, notes, 35);  // FileAttributeTagInformation
+    CHECK(c.status == 0 && c.body == Bytes({8, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0, 0}));
+    CHECK(rig.query(5, notes, 18).status == ntstatus::kInvalidInfoClass);
+    // --- query volume information
+    c = rig.query(0x0A, notes, 1);   // FileFsVolumeInformation
+    CHECK(c.status == 0 && get32(c.body.data()) == 18 + 14 && c.body.size() == 4 + 18 + 14);
+    if (c.body.size() == 36) CHECK(get32(&c.body[4 + 12]) == 14 && from_utf16(&c.body[4 + 18], 14) == "Desktop");
+    c = rig.query(0x0A, notes, 3);   // FileFsSizeInformation
+    CHECK(c.status == 0 && c.body.size() == 4 + 24 && get32(&c.body[4 + 16]) == 8 && get32(&c.body[4 + 20]) == 512);
+    c = rig.query(0x0A, notes, 7);   // FileFsFullSizeInformation
+    CHECK(c.status == 0 && c.body.size() == 4 + 32 && get64(&c.body[4 + 8]) == get64(&c.body[4 + 16]));
+    c = rig.query(0x0A, notes, 4);   // FileFsDeviceInformation
+    CHECK(c.status == 0 && c.body == Bytes({8, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0}));
+    c = rig.query(0x0A, notes, 5);   // FileFsAttributeInformation
+    CHECK(c.status == 0 && c.body.size() == 4 + 12 + 8 && get32(&c.body[4 + 4]) == 255 && get32(&c.body[4 + 8]) == 8 && from_utf16(&c.body[16], 8) == "NTFS");
+    CHECK(rig.query(0x0B, notes, 2).status == ntstatus::kNotSupported);
+    // --- set information: the end of file, the allocation, the basic times and read-only
+    Bytes eof;
+    le64(eof, 5);
+    c = rig.set(notes, 20, eof);
+    CHECK(c.status == 0 && c.body == Bytes({8, 0, 0, 0}));
+    CHECK(rig.host_file("/notes.txt") == "hello");
+    le64(eof, 3), eof.erase(eof.begin(), eof.begin() + 8);
+    CHECK(rig.set(notes, 19, eof).status == 0 && rig.host_file("/notes.txt") == "hel");
+    {
+      Bytes basic;
+      const uint64_t when = (1700000000ull + 11644473600ull) * 10000000ull;
+      le64(basic, 0), le64(basic, 0), le64(basic, when), le64(basic, 0), le32(basic, 0);
+      CHECK(rig.set(notes, 4, basic).status == 0);
+      struct stat s;
+      CHECK(::stat((tmp + "/Desktop/notes.txt").c_str(), &s) == 0 && s.st_mtime == 1700000000);
+      Bytes hidden;
+      le64(hidden, 0), le64(hidden, 0), le64(hidden, 0), le64(hidden, 0), le32(hidden, 0x02);
+      CHECK(rig.set(notes, 4, hidden).status == ntstatus::kNotSupported);
+    }
+    // --- folders, and names found without regard to case
+    c = rig.create("\\Sub", kGenericRead, 2, 0x01);
+    CHECK(c.status == 0 && c.body[4] == 2);
+    const uint32_t sub = DeviceRig::file_of(c);
+    c = rig.create("\\sub\\Inner.TXT", kGenericWrite, 5 /* FILE_OVERWRITE_IF */, 0x40);
+    CHECK(c.status == 0 && c.body[4] == 2 && rig.host_file("/Sub/Inner.TXT") == "");
+    const uint32_t inner = DeviceRig::file_of(c);
+    CHECK(rig.write(inner, text("x"), 0).status == 0);
+    CHECK(rig.close(inner).status == 0 && rig.close(inner).status == ntstatus::kInvalidHandle);
+    c = rig.create("\\SUB\\inner.txt", kGenericWrite, 5, 0x40);
+    CHECK(c.status == 0 && c.body[4] == 3 /* FILE_OVERWRITTEN */ && rig.host_file("/Sub/Inner.TXT") == "");
+    CHECK(rig.close(DeviceRig::file_of(c)).body == Bytes(5, 0));
+    CHECK(rig.create("\\missing.txt", kGenericRead, 1).status == ntstatus::kObjectNameNotFound);
+    CHECK(rig.create("\\no\\such\\file", kGenericRead, 1).status == ntstatus::kObjectPathNotFound);
+    CHECK(rig.create("\\..\\etc\\passwd", kGenericRead, 1).status == ntstatus::kObjectNameInvalid);
+    CHECK(rig.create("\\a|b", kGenericRead, 3).status == ntstatus::kObjectNameInvalid);
+    CHECK(rig.create("\\Sub", kGenericRead, 1, 0x40).status == ntstatus::kFileIsADirectory);
+    CHECK(rig.create("\\notes.txt", kGenericRead, 1, 0x01).status == ntstatus::kNotADirectory);   // (the type is checked before the sharing)
+    // --- directory queries: every class, the patterns, ".", ".." (not at the root)
+    c = rig.create("\\", kGenericRead, 1, 0x01);
+    CHECK(c.status == 0);
+    const uint32_t root = DeviceRig::file_of(c);
+    CHECK(list(rig, root, 3, "\\*") == std::vector<std::string>({"Sub", "notes.txt"}));
+    CHECK(list(rig, root, 1, "\\*.TXT") == std::vector<std::string>({"notes.txt"}));
+    CHECK(list(rig, root, 2, "\\?ub") == std::vector<std::string>({"Sub"}));
+    CHECK(list(rig, sub, 12, "\\Sub\\*") == std::vector<std::string>({".", "..", "Inner.TXT"}));
+    CHECK(list(rig, sub, 12, "\\Sub\\<.txt") == std::vector<std::string>({"Inner.TXT"}));
+    uint32_t first = 0;
+    CHECK(list(rig, root, 3, "\\nothing*", &first).empty() && first == ntstatus::kNoSuchFile);
+    CHECK(rig.directory(root, 37, true, "\\*").status == ntstatus::kInvalidInfoClass);
+    CHECK(rig.directory(notes, 3, true, "\\*").status == ntstatus::kInvalidParameter);
+    // --- device control
+    c = rig.control(notes, 0x000900A8, {});   // FSCTL_GET_REPARSE_POINT
+    CHECK(c.status == ntstatus::kNotAReparsePoint && c.body == Bytes({0, 0, 0, 0}));
+    c = rig.control(notes, 0x00090028, {});   // FSCTL_IS_VOLUME_MOUNTED
+    CHECK(c.status == 0 && c.body == Bytes({0, 0, 0, 0}));
+    c = rig.control(notes, 0x0009003C, {});   // FSCTL_GET_COMPRESSION
+    CHECK(c.status == 0 && c.body == Bytes({2, 0, 0, 0, 0, 0}));
+    {
+      Bytes range;
+      le64(range, 1), le64(range, 100);
+      c = rig.control(notes, 0x000940CF, range);   // FSCTL_QUERY_ALLOCATED_RANGES: the file is 3 bytes
+      CHECK(c.status == 0 && c.body.size() == 4 + 16 && get64(&c.body[4]) == 1 && get64(&c.body[12]) == 2);
+    }
+    c = rig.control(notes, 0x00090018, {});   // FSCTL_LOCK_VOLUME: not here
+    CHECK(c.status == ntstatus::kInvalidDeviceRequest && c.body == Bytes({0, 0, 0, 0}));
+    // --- rename (with and without replacing), delete on close
+    {
+      Bytes rename = {0, 0};
+      const Bytes name = utf16("\\Sub\\moved.txt");
+      le32(rename, uint32_t(name.size()));
+      add(rename, name);
+      c = rig.set(notes, 10, rename);
+      CHECK(c.status == 0 && get32(c.body.data()) == rename.size());
+      CHECK(rig.host_file("/Sub/moved.txt") == "hel" && rig.host_file("/notes.txt") == "<missing>");
+      CHECK(rig.read(notes, 3, 0).body == Bytes({3, 0, 0, 0, 'h', 'e', 'l'}));   // (the handle follows the file)
+      Bytes onto = {0, 0};
+      const Bytes inner_name = utf16("\\Sub\\Inner.TXT");
+      le32(onto, uint32_t(inner_name.size()));
+      add(onto, inner_name);
+      CHECK(rig.set(notes, 10, onto).status == ntstatus::kObjectNameCollision);
+      onto[0] = 1;   // ReplaceIfExists
+      CHECK(rig.set(notes, 10, onto).status == 0 && rig.host_file("/Sub/Inner.TXT") == "hel");
+      // The disposition: deleted when the last handle closes.
+      CHECK(rig.set(notes, 13, {1}).status == 0);
+      c = rig.query(5, notes, 5);
+      CHECK(c.body.size() == 26 && c.body[24] == 1);
+      CHECK(rig.close(notes).status == 0 && rig.host_file("/Sub/Inner.TXT") == "<missing>");
+      // A folder that is not empty cannot be deleted.
+      FILE* f = fopen((tmp + "/Desktop/Sub/keep").c_str(), "w");
+      if (f) fclose(f);
+      c = rig.create("\\Sub", kDelete | kReadAttributes, 1, 0x01);
+      CHECK(rig.set(DeviceRig::file_of(c), 13, {1}).status == ntstatus::kDirectoryNotEmpty);
+      CHECK(rig.close(DeviceRig::file_of(c)).status == 0);
+    }
+    // --- byte-range locks between two handles
+    {
+      const uint32_t x = DeviceRig::file_of(rig.create("\\lock.bin", kGenericRead | kGenericWrite, 5, 0x40, 3));
+      const uint32_t y = DeviceRig::file_of(rig.create("\\lock.bin", kGenericRead | kGenericWrite, 1, 0x40, 3));
+      CHECK(x && y && rig.write(x, Bytes(100, 7), 0).status == 0);
+      CHECK(rig.lock(x, 3, false, 0, 10).status == 0);
+      CHECK(rig.lock(y, 2, false, 5, 5).status == ntstatus::kLockNotGranted);
+      CHECK(rig.read(y, 4, 0).status == ntstatus::kFileLockConflict);
+      CHECK(rig.read(x, 4, 0).status == 0);
+      CHECK(rig.write(y, Bytes(1, 1), 50).status == 0);
+      const uint32_t waiting = rig.next_completion;
+      rig.lock(y, 2, true, 5, 5, false);   // (pending)
+      CHECK(rig.lock(x, 4, false, 0, 9).status == ntstatus::kRangeNotLocked);
+      // The unlock is answered, then the lock that waited for it is granted (DR_DRIVE_LOCK_RSP: the reply and 5 bytes of padding).
+      const size_t before = rig.host.sent.size();
+      const uint32_t unlock = rig.next_completion;
+      (void)rig.lock(x, 4, false, 0, 10);
+      CHECK(rig.host.sent.size() == before + 2);
+      if (rig.host.sent.size() == before + 2) {
+        const Completion unlocked = DeviceRig::parse(rig.host.sent[before].second, unlock);
+        CHECK(unlocked.valid && unlocked.status == 0 && unlocked.body == Bytes(5, 0));
+        const Completion granted = DeviceRig::parse(rig.host.sent[before + 1].second, waiting);
+        CHECK(granted.valid && granted.status == 0 && granted.body == Bytes(5, 0));
+      }
+      CHECK(rig.write(x, Bytes(1, 1), 6).status == ntstatus::kFileLockConflict);   // (a shared lock: nobody writes)
+      CHECK(rig.close(y).status == 0 && rig.write(x, Bytes(1, 1), 6).status == 0);
+      CHECK(rig.close(x).status == 0);
+    }
+    // --- change notifications
+    {
+      Bytes notify = {0};
+      le32(notify, 0x01 | 0x02 | 0x08 | 0x10);
+      add(notify, Bytes(27, 0));
+      const uint32_t id = rig.next_completion;
+      CHECK(!rig.irp(1, root, 0x0C, 2, notify, false).valid);
+      CHECK(rig.devices->drive()->watching());
+      rig.host.sent.clear();
+      CHECK(rig.devices->poll(5000) && rig.host.sent.empty());   // (nothing changed)
+      FILE* f = fopen((tmp + "/Desktop/new.txt").c_str(), "w");
+      if (f) fclose(f);
+      CHECK(rig.devices->poll(7000) && rig.host.sent.size() == 1);
+      if (rig.host.sent.size() == 1) {
+        const Completion n = DeviceRig::parse(rig.host.sent[0].second, id);
+        CHECK(n.valid && n.status == 0);
+        const uint32_t length = get32(n.body.data());
+        CHECK(length == 12 + 14 && n.body.size() == 4 + length);
+        if (n.body.size() == 4 + 26) CHECK(get32(&n.body[4]) == 0 && get32(&n.body[8]) == 1 && get32(&n.body[12]) == 14 && from_utf16(&n.body[16], 14) == "new.txt");
+      }
+      // Another waits; the handle closes: STATUS_NOTIFY_CLEANUP.
+      const uint32_t id2 = rig.next_completion;
+      CHECK(!rig.irp(1, root, 0x0C, 2, notify, false).valid);
+      rig.host.sent.clear();
+      CHECK(rig.close(root).status == 0);
+      CHECK(rig.host.sent.size() == 2);
+      if (rig.host.sent.size() == 2) {
+        const Completion cleanup = DeviceRig::parse(rig.host.sent[0].second, id2);
+        CHECK(cleanup.valid && cleanup.status == ntstatus::kNotifyCleanup);
+      }
+    }
+    CHECK(rig.close(sub).status == 0);
+    CHECK(rig.irp(1, 999, 3, 0, Bytes(32, 0)).status == ntstatus::kInvalidHandle);
+    CHECK(rig.devices->drive()->open_handles() == 0);
+    // --- a print job: create, two writes, close: one job for the printer
+    {
+      Bytes create;
+      le32(create, 0x40000000), le64(create, 0), le32(create, 0), le32(create, 0), le32(create, 2), le32(create, 0), le32(create, 0);
+      Completion job = rig.irp(2, 0, 0, 0, create);
+      CHECK(job.status == 0 && job.device == 2);
+      const uint32_t file = DeviceRig::file_of(job);
+      Bytes w;
+      le32(w, 6), le64(w, 0), add(w, Bytes(20, 0)), add(w, text("%!PS\n%"));
+      CHECK(rig.irp(2, file, 4, 0, w).body == Bytes({6, 0, 0, 0, 0}));
+      Bytes w2;
+      le32(w2, 4), le64(w2, 6), add(w2, Bytes(20, 0)), add(w2, text("%EOF"));
+      CHECK(rig.irp(2, file, 4, 0, w2).status == 0);
+      CHECK(rig.irp(2, file, 2, 0, Bytes(32, 0)).status == 0);
+      CHECK(rig.printer->jobs.size() == 1 && rig.printer->jobs[0] == text("%!PS\n%%EOF") && rig.devices->jobs_submitted() == 1);
+      rig.printer->full = true;
+      job = rig.irp(2, 0, 0, 0, create);
+      CHECK(rig.irp(2, DeviceRig::file_of(job), 4, 0, w).status == 0);
+      CHECK(rig.irp(2, DeviceRig::file_of(job), 2, 0, Bytes(32, 0)).status == ntstatus::kPrintQueueFull);
+      CHECK(rig.irp(2, 0, 3, 0, Bytes(32, 0)).status == ntstatus::kInvalidDeviceRequest);
+    }
+    CHECK(rig.irp(77, 0, 0, 0, Bytes(40, 0)).status == 0xC000000E);   // STATUS_NO_SUCH_DEVICE
+  }
+  {   // Damage: the announce sequence and every request kind, cut short and with bits flipped.
+    std::vector<Bytes> requests;
+    auto req = [&](uint32_t file, uint32_t major, uint32_t minor, const Bytes& body) {
+      Bytes m;
+      le32(m, 1), le32(m, file), le32(m, 9), le32(m, major), le32(m, minor);
+      add(m, body);
+      requests.push_back(DeviceRig::core(0x4952, m));
+    };
+    {
+      Bytes b;
+      const Bytes name = utf16("\\fuzz.txt", true);
+      le32(b, kGenericRead | kGenericWrite | kDelete), le64(b, 0), le32(b, 0), le32(b, 7), le32(b, 3), le32(b, 0x40), le32(b, uint32_t(name.size()));
+      add(b, name);
+      req(0, 0, 0, b);
+      Bytes w;
+      le32(w, 3), le64(w, 0), add(w, Bytes(20, 0)), add(w, text("abc"));
+      req(1, 4, 0, w);
+      Bytes r;
+      le32(r, 3), le64(r, 0), add(r, Bytes(20, 0));
+      req(1, 3, 0, r);
+      for (uint32_t klass : {4u, 5u, 35u}) {
+        Bytes q;
+        le32(q, klass), le32(q, 0), add(q, Bytes(24, 0));
+        req(1, 5, 0, q);
+      }
+      for (uint32_t klass : {1u, 3u, 4u, 5u, 7u}) {
+        Bytes q;
+        le32(q, klass), le32(q, 0), add(q, Bytes(24, 0));
+        req(1, 0x0A, 0, q);
+      }
+      Bytes rename = {1, 0};
+      const Bytes to = utf16("\\fuzz2.txt");
+      le32(rename, uint32_t(to.size())), add(rename, to);
+      for (const auto& [klass, buffer] : std::vector<std::pair<uint32_t, Bytes>>{{20, Bytes(8, 1)}, {13, Bytes{1}}, {10, rename}, {4, Bytes(36, 0)}}) {
+        Bytes s;
+        le32(s, klass), le32(s, uint32_t(buffer.size())), add(s, Bytes(24, 0)), add(s, buffer);
+        req(1, 6, 0, s);
+      }
+      Bytes d;
+      const Bytes pattern = utf16("\\*", true);
+      le32(d, 3), d.push_back(1), le32(d, uint32_t(pattern.size())), add(d, Bytes(23, 0)), add(d, pattern);
+      req(2, 0x0C, 1, d);
+      Bytes n = {1};
+      le32(n, 0x1F), add(n, Bytes(27, 0));
+      req(2, 0x0C, 2, n);
+      Bytes c;
+      Bytes range;
+      le64(range, 0), le64(range, 10);
+      le32(c, 64), le32(c, 16), le32(c, 0x000940CF), add(c, Bytes(20, 0)), add(c, range);
+      req(1, 0x0E, 0, c);
+      Bytes l;
+      le32(l, 3), le32(l, 0), le32(l, 1), add(l, Bytes(20, 0)), le64(l, 10), le64(l, 0);
+      req(1, 0x11, 0, l);
+    }
+    Bytes announce;
+    le16(announce, 1), le16(announce, 0x000D), le32(announce, 0x2A);
+    requests.push_back(DeviceRig::core(0x496E, announce));
+    uint64_t seed = 500;
+    for (const Bytes& r : requests)
+      damage(r, 120, seed++, [&](const Bytes& m) {
+        DeviceRig rig(a, tmp);
+        if (!rig.devices->initialize()) return;
+        rig.devices->channel_joined(1004);
+        // An open file (id 1) and the root (id 2), then the damaged message.
+        (void)rig.create("\\fuzz.txt", kGenericRead | kGenericWrite | kDelete, 3, 0x40);
+        (void)rig.create("\\", kGenericRead, 1, 0x01);
+        (void)rig.message(m);
+        (void)rig.devices->poll(100000);
+      });
+    // (whatever the damaged requests did: undone)
+    unlink((tmp + "/Desktop/fuzz.txt").c_str());
+    unlink((tmp + "/Desktop/fuzz2.txt").c_str());
+  }
+  {   // The patterns of FsRtlIsNameInExpression.
+    CHECK(name_matches("*", "anything") && name_matches("*", "") && name_matches("*.*", "a.b") && name_matches("*.txt", "A.TXT"));
+    CHECK(name_matches("?", "x") && !name_matches("?", "xy") && name_matches("a?c", "abc") && !name_matches("a?c", "ac"));
+    CHECK(name_matches("<.txt", "file.txt") && name_matches("<.txt", "a.b.txt") && !name_matches("<.txt", "file.doc"));
+    CHECK(name_matches("<\"*", "noext") && name_matches("<\"*", "has.ext"));           // "*.*" as Win32 sends it
+    CHECK(name_matches(">>>>>>>>\">>>", "file.txt") && name_matches(">>>>>>>>\">>>", "a") && !name_matches(">>>>>>>>\">>>", "toolongname.txt"));
+    CHECK(name_matches("*a*b*c*", "xxaxxbxxcxx") && !name_matches("*a*b*c*", "xxaxxcxxbxx"));
+    CHECK(name_matches("\xC3\xA9?", "\xC3\xA9\xC3\xA8"));   // (one character, not one byte)
+  }
+  CHECK(a.live == 0);
+}
+
+}  // namespace
+
+int main() {
+  const char* t = getenv("TMPDIR");
+  std::string tmp = std::string(t && *t ? t : "/tmp") + "/rdpchannels-XXXXXX";
+  std::vector<char> path(tmp.begin(), tmp.end());
+  path.push_back(0);
+  if (!mkdtemp(path.data())) {
+    printf("RdpChannelsTest: no temporary folder\n");
+    return 1;
+  }
+  tmp = path.data();
+
+  printf("rdp8 bulk\n");
+  test_rdp8();
+  printf("dynamic channels\n");
+  test_dynamic_channels();
+  printf("channel set\n");
+  test_channel_set();
+  printf("display control\n");
+  test_display_control();
+  printf("sound\n");
+  test_sound();
+  printf("audio input\n");
+  test_audio_input();
+  printf("device redirection\n");
+  test_devices(tmp);
+  const std::string cleanup = "rm -rf '" + tmp + "'";
+  if (system(cleanup.c_str()) != 0) printf("  (the temporary folder was not removed)\n");
+  if (g_failed) {
+    printf("RdpChannelsTest: %d checks FAILED\n", g_failed);
+    return 1;
+  }
+  printf("RdpChannelsTest: all passed\n");
+  return 0;
+}

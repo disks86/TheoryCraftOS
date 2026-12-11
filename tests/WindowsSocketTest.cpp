@@ -20,11 +20,12 @@
 // through the NT-ish socket services exactly as ws2_32.dll would call them; the other side of the wire (lan.b) is driven directly through the network stack's own API,
 // standing in for a peer somewhere else on the network. A blocking service call's retry loop sleeps through the fake host, which steps the simulated wire and, if one is
 // set, runs a test's own "what the peer does meanwhile" hook - the host test has no separate thread to run the peer on, unlike the real OS's network service thread.
-// Covers IPv4 and IPv6 (global, link-local and loopback), dual-stack sockets, per-family listeners on one port, DNS lookups, and the socket address codec.
+// Covers IPv4 and IPv6 (global, link-local and loopback), dual-stack sockets, raw sockets, per-family listeners on one port, DNS lookups, and the socket address codec.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <vector>
 #include "NetworkHarness.hpp"
 #include "Ipv6Harness.hpp"
 #include "Network/Dns/DnsMessage.hpp"
@@ -595,6 +596,101 @@ static void test_resolve_name() {
   CHECK(resolve(kAfInet6, "2001:db8::7") == kSuccess && !memcmp(out, v6("2001:db8::7").bytes, 16) && dns.queries == before);
 }
 
+// SOCK_RAW (ws2_32's socket(AF_INET or AF_INET6, SOCK_RAW, protocol)): bound to one of the interface's addresses, a raw socket sends from it and receives
+// only the packets sent to it; bound to INADDR_ANY (or not bound) it receives every packet of its protocol. IP_HDRINCL through SetHeaderIncluded (14).
+static void test_raw_sockets() {
+  constexpr uint32_t kSockRaw = 3, kProtocol = 253, kAddressNotAvailable = 0xC0000207u;
+  Setup s;
+  s.configure_ipv6();
+  CHECK(s.lan.a.add_address(network::InterfaceAddress{ip4(10, 0, 0, 11), 24}));
+  CHECK(s.lan.a.add_address(network::InterfaceAddress{ip6("2001:db8:1::11"), 64}));
+  auto create_raw = [&](uint32_t family, uint32_t protocol, uint64_t* handle) {
+    const uint32_t status = s.call(WindowsSyscallNumber::NtCreateSocket, family, kSockRaw, protocol, kBase + 0x100);
+    *handle = s.memory.get64(kBase + 0x100);
+    return status;
+  };
+  // every datagram waiting (the socket does not wait): the senders, and of IPv4 the destination its header names
+  auto drain = [&](uint64_t handle, std::vector<network::IpAddress>* to = nullptr) {
+    std::vector<network::IpAddress> from;
+    s.lan.step(30);
+    for (;;) {
+      s.memory.put32(kBase + 0x320, 28);
+      if (s.call(WindowsSyscallNumber::NtReceiveSocket, handle, kBase + 0x400, 256, kBase + 0x300, kBase + 0x340, kBase + 0x320, 0) != kSuccess) break;
+      uint16_t port = 0;
+      from.push_back(s.get_address(kBase + 0x340, &port));
+      if (to) to->push_back(ip4(s.memory.at(kBase + 0x400)[16], s.memory.at(kBase + 0x400)[17], s.memory.at(kBase + 0x400)[18], s.memory.at(kBase + 0x400)[19]));
+    }
+    return from;
+  };
+  auto senders = [&](network::IRawSocket& socket) {
+    std::vector<network::IpAddress> got;
+    s.lan.step(30);
+    uint8_t seen[1500];
+    network::IpAddress from;
+    uint16_t port = 0;
+    uint32_t length = 0;
+    while (socket.receive_from_ip(ByteView(seen), &from, &port, &length)) got.push_back(from);
+    return got;
+  };
+  uint64_t bad = 0;
+  CHECK(create_raw(kAfInet, 0, &bad) == kInvalidParameter && create_raw(kAfInet6, 255, &bad) == kInvalidParameter && create_raw(kAfInet, 256, &bad) == kInvalidParameter);
+
+  uint64_t bound = 0, any = 0, other = 0;
+  CHECK(create_raw(kAfInet, kProtocol, &bound) == kSuccess && create_raw(kAfInet, kProtocol, &any) == kSuccess && create_raw(kAfInet, kProtocol, &other) == kSuccess);
+  CHECK(s.set_flag(bound, 1, true) == kSuccess && s.set_flag(any, 1, true) == kSuccess);
+  // GetSocketInfo: SOCK_RAW, the protocol, not header-included; IP_HDRINCL turns on and off
+  CHECK(s.call(WindowsSyscallNumber::NtSocketControl, bound, 7, 0, 0, kBase + 0x500, 12) == kSuccess && s.memory.get32(kBase + 0x504) == kSockRaw &&
+        s.memory.at(kBase + 0x509)[0] == kProtocol && s.memory.at(kBase + 0x50A)[0] == 0);
+  CHECK(s.set_flag(bound, 14, true) == kSuccess && s.call(WindowsSyscallNumber::NtSocketControl, bound, 7, 0, 0, kBase + 0x500, 12) == kSuccess &&
+        s.memory.at(kBase + 0x50A)[0] == 1 && s.set_flag(bound, 14, false) == kSuccess);
+  uint64_t udp = 0;
+  CHECK(s.create_socket(false, &udp) == kSuccess && s.set_flag(udp, 14, true) == kInvalidParameter);      // (IP_HDRINCL is a raw socket's)
+  // bind: an address of the interface (a secondary one too), once; one nobody has is refused
+  CHECK(s.bind(other, ip4(10, 0, 0, 99), 0) == kAddressNotAvailable);
+  CHECK(s.bind(bound, ip4(10, 0, 0, 11), 0) == kSuccess && s.bind(bound, ip4(10, 0, 0, 1), 0) == kInvalidParameter);
+  CHECK(s.bind(any, ip4(0, 0, 0, 0), 0) == kSuccess);
+  network::IpAddress local;
+  uint16_t port = 0;
+  CHECK(s.name(bound, 2, &local, &port) == kSuccess && local == ip4(10, 0, 0, 11) && port == 0);
+
+  // receiving: the other machine sends to both addresses
+  SharedPointer<network::IRawSocket> peer = s.lan.b.raw_open(false, kProtocol, network::RawKind::Packets, 0);
+  CHECK(peer);
+  if (!peer) return;
+  const uint8_t data[] = {'r', 'a', 'w'};
+  CHECK(peer->send_to_ip(ip4(10, 0, 0, 1), 0, ConstByteView(data, 3)) && peer->send_to_ip(ip4(10, 0, 0, 11), 0, ConstByteView(data, 3)));
+  std::vector<network::IpAddress> to;
+  std::vector<network::IpAddress> from = drain(bound, &to);
+  CHECK(from.size() == 1 && from[0] == ip4(10, 0, 0, 2) && to.size() == 1 && to[0] == ip4(10, 0, 0, 11));
+  to.clear();
+  from = drain(any, &to);
+  CHECK(from.size() == 2 && to.size() == 2 && to[0] == ip4(10, 0, 0, 1) && to[1] == ip4(10, 0, 0, 11));
+  CHECK(s.memory.get32(kBase + 0x300) == 20 + 3);      // (IPv4: the header comes with it)
+
+  // sending: from the bound address, and from the route's when bound to INADDR_ANY
+  CHECK(s.send_to(bound, ConstByteView(data, 3), ip4(10, 0, 0, 2), 0) == kSuccess && s.send_to(any, ConstByteView(data, 3), ip4(10, 0, 0, 2), 0) == kSuccess);
+  from = senders(*peer);
+  CHECK(from.size() == 2 && from[0] == ip4(10, 0, 0, 11) && from[1] == ip4(10, 0, 0, 1));
+
+  // IPv6
+  uint64_t bound6 = 0, any6 = 0;
+  CHECK(create_raw(kAfInet6, kProtocol, &bound6) == kSuccess && create_raw(kAfInet6, kProtocol, &any6) == kSuccess);
+  CHECK(s.set_flag(bound6, 1, true) == kSuccess && s.set_flag(any6, 1, true) == kSuccess && s.set_flag(bound6, 14, true) == kInvalidParameter);
+  CHECK(s.bind(bound6, ip6("2001:db8:1::99"), 0) == kAddressNotAvailable && s.bind(bound6, ip6("2001:db8:1::11"), 0) == kSuccess);
+  SharedPointer<network::IRawSocket> peer6 = s.lan.b.raw_open(true, kProtocol, network::RawKind::Packets, 0);
+  CHECK(peer6);
+  if (!peer6) return;
+  const network::Ipv6Address global = s.lan.a.configuration6().global;
+  CHECK(peer6->send_to_ip(network::IpAddress(global), 0, ConstByteView(data, 3)) && peer6->send_to_ip(ip6("2001:db8:1::11"), 0, ConstByteView(data, 3)));
+  CHECK(drain(bound6).size() == 1 && drain(any6).size() == 2);
+  CHECK(s.memory.get32(kBase + 0x300) == 3);      // (IPv6: what follows the headers)
+  CHECK(s.send_to(bound6, ConstByteView(data, 3), network::IpAddress(s.lan.b.configuration6().global), 0) == kSuccess &&
+        s.send_to(any6, ConstByteView(data, 3), network::IpAddress(s.lan.b.configuration6().global), 0) == kSuccess);
+  from = senders(*peer6);
+  CHECK(from.size() == 2 && from[0] == ip6("2001:db8:1::11") && from[1] == network::IpAddress(global));
+  if (g_failed == 0) printf("raw sockets: ok\n");
+}
+
 int main() {
   test_socket_address_codec();
   test_interface_configuration();
@@ -606,6 +702,7 @@ int main() {
   test_ipv6_sockets();
   test_ipv6_loopback_and_dual_stack();
   test_resolve_name();
+  test_raw_sockets();
   if (g_failed) { printf("WindowsSocketTest: %d failed\n", g_failed); return 1; }
   printf("WindowsSocketTest: all passed\n");
   return 0;

@@ -196,6 +196,8 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSession.cpp
   src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp
   src/Network/RemoteDesktop/Rdp/RdpSurfaceCommands.cpp
+  src/Network/RemoteDesktop/Rdp/RdpGdi.cpp
+  src/Network/RemoteDesktop/Rdp/RdpOrders.cpp
   src/Network/RemoteDesktop/Rdp/RdpNsc.cpp
   src/Network/RemoteDesktop/Rdp/RdpRfx.cpp
   src/Network/RemoteDesktop/Rdp/RdpBulk.cpp
@@ -210,6 +212,14 @@ add_executable(BOOTX64
   src/Network/Kerberos/KerberosCrypto.cpp
   src/Network/Kerberos/KerberosMessages.cpp
   src/Network/Kerberos/ServerKdcTransport.cpp
+  src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp
+  src/Network/RemoteDesktop/Rdp/RdpChannels.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDisplayControl.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSound.cpp
+  src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDevices.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDrive.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
   src/Network/Smb/SmbConnection.cpp
@@ -237,6 +247,8 @@ add_executable(BOOTX64
   src/Crypto/XChaCha20Poly1305.cpp
   src/Crypto/Blake2s.cpp
   src/Crypto/X25519.cpp
+  src/Crypto/X448.cpp
+  src/Crypto/Ffdh.cpp
   src/Crypto/Sha3.cpp
   src/Crypto/MlKem.cpp
   src/Crypto/BcryptPbkdf.cpp
@@ -784,6 +796,8 @@ add_executable(BOOTX64
   src/Desktop/Todo.cpp
   src/Desktop/TransferClient.cpp
   src/Desktop/RemoteDesktop.cpp
+  src/Desktop/RemoteDesktopSettings.cpp
+  src/Desktop/RemoteScreenScaler.cpp
   src/Desktop/TransferDialogs.cpp
   src/Desktop/TransferEngine.cpp
   src/Desktop/TransferSites.cpp

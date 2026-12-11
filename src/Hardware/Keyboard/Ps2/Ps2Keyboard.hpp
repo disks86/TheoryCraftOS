@@ -35,6 +35,7 @@ class Ps2Keyboard final : public KeyboardBase {
 
  private:
   void fetch() override;
+  bool write_leds(uint8_t locks) override;
 
   I8042Controller& controller_;
   bool extended_ = false;   // saw 0xE0

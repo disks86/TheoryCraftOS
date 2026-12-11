@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <string>
 #include <vector>
 #include "PosixNetwork.hpp"
@@ -75,6 +76,7 @@ int main(int argc, char** argv) {
   size_t want_bytes = 0, echo_bytes = 0, hold_seconds = 0;
   const char* ipps_text = nullptr;
   std::string cert_file, key_file, key_password, export_label;   // --cert/--key/--key-password: a client certificate; --export: print keying material
+  std::vector<uint16_t> groups;   // --groups x448:ffdhe2048:...: TlsConfig::groups, by their IANA names
   for (int i = 3; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--name" && i + 1 < argc) name = argv[++i];
@@ -91,6 +93,24 @@ int main(int argc, char** argv) {
     else if (a == "--no-clock") config.clock = nullptr;
     else if (a == "--ems") config.require_extended_master_secret = true;
     else if (a == "--no-cbc") config.allow_cbc_suites = false;
+    else if (a == "--groups" && i + 1 < argc) {
+      std::string list = argv[++i];
+      size_t at = 0;
+      while (at <= list.size()) {
+        size_t end = list.find(':', at);
+        if (end == std::string::npos) end = list.size();
+        const std::string item = list.substr(at, end - at);
+        uint16_t id = 0;
+        for (uint32_t g = 1; g < 0x300 && !id; ++g) {
+          const network::tls::GroupInfo* info = network::tls::find_group(static_cast<uint16_t>(g));
+          if (info && strcasecmp(info->name, item.c_str()) == 0) id = info->id;
+        }
+        if (!id) { fprintf(stderr, "unknown group %s\n", item.c_str()); return 2; }
+        groups.push_back(id);
+        at = end + 1;
+      }
+      config.groups = ArrayView<const uint16_t>(groups.data(), groups.size());
+    }
     else if (a == "--echo" && i + 1 < argc) echo_bytes = strtoul(argv[++i], nullptr, 10);
     else if (a == "--ipps-print" && i + 1 < argc) ipps_text = argv[++i];
     else if (a == "--cert" && i + 1 < argc) cert_file = argv[++i];
@@ -155,6 +175,7 @@ int main(int argc, char** argv) {
   }
   printf("handshake ok: version 0x%04x, %s, alpn \"%s\"%s%s%s\n", tls.protocol_version(), tls.cipher_suite_name(), tls.alpn_selected(), tls.extended_master_secret() ? ", ems" : "",
          tls.encrypt_then_mac() ? ", etm" : "", tls.resumed() ? ", resumed" : "");
+  printf("group 0x%04x, dh %u bits\n", tls.key_exchange_group(), tls.dh_bits());
   if (tls.client_certificate_sent()) printf("client certificate sent\n");
   if (!export_label.empty()) {
     uint8_t km[64];

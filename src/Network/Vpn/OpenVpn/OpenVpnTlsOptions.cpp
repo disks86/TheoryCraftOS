@@ -408,10 +408,10 @@ bool parse_tls_groups(StringView text, TlsGroupChoice* out, const char** why) {
   } kGroups[] = {
       {"x25519", 0x001d, true},       {"secp256r1", 0x0017, true},     {"P-256", 0x0017, true},        {"prime256v1", 0x0017, true},
       {"secp384r1", 0x0018, true},    {"P-384", 0x0018, true},         {"secp521r1", 0x0019, true},    {"P-521", 0x0019, true},
-      {"x448", 0x001e, false},        {"ffdhe2048", 0x0100, false},    {"ffdhe3072", 0x0101, false},   {"ffdhe4096", 0x0102, false},
-      {"ffdhe6144", 0x0103, false},   {"ffdhe8192", 0x0104, false},    {"brainpoolP256r1", 0x001a, false}, {"brainpoolP384r1", 0x001b, false},
-      {"brainpoolP512r1", 0x001c, false}, {"brainpoolP256r1tls13", 0x001f, false}, {"brainpoolP384r1tls13", 0x0020, false},
-      {"brainpoolP512r1tls13", 0x0021, false}, {"secp224r1", 0x0015, false}, {"P-224", 0x0015, false}, {"secp192r1", 0x0013, false},
+      {"x448", 0x001e, true},         {"ffdhe2048", 0x0100, true},     {"ffdhe3072", 0x0101, true},    {"ffdhe4096", 0x0102, true},
+      {"ffdhe6144", 0x0103, true},    {"ffdhe8192", 0x0104, true},     {"brainpoolP256r1", 0x001a, true}, {"brainpoolP384r1", 0x001b, true},
+      {"brainpoolP512r1", 0x001c, true}, {"brainpoolP256r1tls13", 0x001f, true}, {"brainpoolP384r1tls13", 0x0020, true},
+      {"brainpoolP512r1tls13", 0x0021, true}, {"secp224r1", 0x0015, false}, {"P-224", 0x0015, false}, {"secp192r1", 0x0013, false},
       {"P-192", 0x0013, false},       {"prime192v1", 0x0013, false},   {"secp256k1", 0x0016, false},   {"secp224k1", 0x0014, false},
       {"secp192k1", 0x0012, false},   {"secp160k1", 0x000f, false},    {"secp160r1", 0x0010, false},   {"secp160r2", 0x0011, false},
       {"sect163k1", 0x0001, false},   {"sect163r1", 0x0002, false},    {"sect163r2", 0x0003, false},   {"sect193r1", 0x0004, false},
@@ -462,7 +462,7 @@ bool parse_tls_groups(StringView text, TlsGroupChoice* out, const char** why) {
       return false;
     }
     seen[seen_count++] = id;
-    if (!spoken || out->count >= 4) {
+    if (!spoken || out->count >= kMaxTlsGroups) {
       ++out->left_out;
       continue;
     }
@@ -495,7 +495,16 @@ bool tls_suite_allowed_at(uint16_t suite, int level) {
 }
 
 bool tls_group_allowed_at(uint16_t group, int level) {
-  const uint32_t bits = group == 0x0019 ? 256 : group == 0x0018 ? 192 : 128;   // P-521, P-384, then X25519 and P-256
+  // OpenSSL 3's security bits of each group (the default provider's TLS group table): X25519, P-256 and brainpoolP256r1 128, X448 224, P-384
+  // and brainpoolP384r1 192, P-521 and brainpoolP512r1 256, ffdhe2048 112, ffdhe3072 to ffdhe6144 128, ffdhe8192 192
+  uint32_t bits = 128;
+  switch (group) {
+    case 0x001e: bits = 224; break;
+    case 0x0018: case 0x001b: case 0x0020: case 0x0104: bits = 192; break;
+    case 0x0019: case 0x001c: case 0x0021: bits = 256; break;
+    case 0x0100: bits = 112; break;
+    default: break;
+  }
   return bits >= level_bits(level);
 }
 

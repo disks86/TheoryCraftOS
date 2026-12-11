@@ -90,17 +90,22 @@ uint32_t InputPump::pump() {
       modifiers_ = key.pressed ? (modifiers_ | bit) : (modifiers_ & ~bit);
     }
     window_.set_held_modifiers(modifiers_);   // (a click that follows is modified by what is held now)
+    const uint8_t locks = keyboard_->locks();   // (a lock key's press has toggled its lock by the time it is delivered)
+    window_.set_lock_keys(locks);
     if (key_tap_) key_tap_(tap_context_, key, modifiers_);
     KeyArgs args;
     args.usage = key.usage;
     args.modifiers = modifiers_;
-    args.character = hardware::key_to_ascii(key.usage, args.modifiers);
-    if (window_.raw_key(args, key.pressed) || !key.pressed) continue;
-    window_.key(args);
+    args.character = hardware::key_to_ascii(key.usage, args.modifiers, locks);
+    if (window_.raw_key(args, key.pressed) || !key.pressed) continue;   // (raw: the key as it is; the other end has locks of its own)
+    // Without Num Lock a keypad digit is the navigation key printed on it.
+    if (!(locks & hardware::lock_key::kNumLock)) args.usage = hardware::keypad_navigation(args.usage);
+    if (args.usage) window_.key(args);
   }
   if (keyboard_) {
     modifiers_ = keyboard_->modifiers();  // everything is delivered: the keyboard's own state is the truth again
     window_.set_held_modifiers(modifiers_);
+    window_.set_lock_keys(keyboard_->locks());
   }
 
   hardware::MouseEvent m;

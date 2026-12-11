@@ -1605,6 +1605,152 @@ static void test_raw_sockets() {
   }
 }
 
+// Raw sockets bound to one of several addresses (raw_bind, rawv6_bind, raw_v4_match, raw_v6_match): bind() takes only an address of this host (or
+// of IPv4 a group or broadcast one), the socket then hears only packets sent there and sends from it; IP_PKTINFO and IPV6_PKTINFO name another
+// source for one datagram; connect() fixes an unbound one to the route's source address and to its peer, and AF_UNSPEC takes both away again.
+static void test_raw_bound_address() {
+  constexpr uint64_t kRaw = 3;
+  constexpr uint8_t kProtocol = 253;      // (experimental: nothing in the stack answers it)
+  Setup t;
+  t.configure_ipv6();
+  const network::Ipv6Configuration a6 = t.lan.a.configuration6(), b6 = t.lan.b.configuration6();
+  CHECK(t.lan.a.add_address(network::InterfaceAddress{network::IpAddress(network::Ipv4Address::make(10, 0, 0, 11)), 24}));
+  CHECK(t.lan.b.add_address(network::InterfaceAddress{network::IpAddress(network::Ipv4Address::make(10, 0, 0, 12)), 24}));
+  const network::Ipv6Address secondary6 = v6("2001:db8:1::11");
+  CHECK(t.lan.a.add_address(network::InterfaceAddress{network::IpAddress(secondary6), 64}));
+  const uint64_t buffer = t.alloc(2048), name = t.alloc(32), size = t.alloc(8);
+  const std::string payload("bound");
+  auto send_to = [&](int64_t fd, uint64_t to, uint64_t to_size) { return t.s(44, fd, t.bytes(payload), payload.size(), 0, to, to_size); };
+  // every datagram waiting at a descriptor: for IPv4 the destination address its header names, for IPv6 the sender
+  auto drain = [&](int64_t fd, uint64_t name_size = 16) {
+    std::vector<std::string> got;
+    t.lan.step(30);
+    for (;;) {
+      t.put32(size, uint32_t(name_size));
+      const int64_t n = t.s(45, fd, buffer, 2048, 0x40 /* MSG_DONTWAIT */, name, size);
+      if (n <= 0) break;
+      got.push_back(name_size == 16 ? t.text(buffer + 16, 4) : t.text(name + 8, 16));
+    }
+    return got;
+  };
+  auto local_name = [&](int64_t fd, uint64_t name_size = 16) {
+    t.put32(size, uint32_t(name_size));
+    return t.s(51, fd, name, size) == 0 ? t.text(name, name_size) : std::string();
+  };
+  // what the other machine's raw sockets got: the senders
+  auto senders = [&](network::IRawSocket& socket) {
+    std::vector<network::IpAddress> got;
+    t.lan.step(30);
+    uint8_t seen[1500];
+    network::IpAddress from, to;
+    uint16_t port = 0;
+    uint32_t length = 0;
+    while (socket.receive_from_to(ByteView(seen), &from, &port, &to, &length)) got.push_back(from);
+    return got;
+  };
+  const std::string primary("\x0A\0\0\x01", 4), secondary("\x0A\0\0\x0B", 4);
+  const network::IpAddress b_primary(network::Ipv4Address::make(10, 0, 0, 2)), a_primary(network::Ipv4Address::make(10, 0, 0, 1)),
+                           a_secondary(network::Ipv4Address::make(10, 0, 0, 11));
+
+  // --- IPv4: what bind() takes
+  const int64_t bound = t.s(41, kAfInet, kRaw | kNonBlock, kProtocol), unbound = t.s(41, kAfInet, kRaw | kNonBlock, kProtocol);
+  const int64_t other = t.s(41, kAfInet, kRaw | kNonBlock, kProtocol);
+  CHECK(bound >= 3 && unbound >= 3 && other >= 3);
+  CHECK(t.s(49, other, t.in4(10, 0, 0, 99, 0), 16) == -99);      // (no interface has it: EADDRNOTAVAIL)
+  CHECK(t.s(49, other, t.in4(10, 0, 0, 11, 0), 8) == -22);       // (too short)
+  CHECK(t.s(49, other, t.in4(10, 0, 0, 1, 0), 16) == 0 && t.s(49, other, t.in4(224, 0, 0, 1, 0), 16) == 0 && t.s(49, other, t.in4(10, 0, 0, 255, 0), 16) == 0 &&
+        t.s(49, other, t.in4(255, 255, 255, 255, 0), 16) == 0 && t.s(49, other, t.in4(127, 0, 0, 1, 0), 16) == 0);      // (again and again, as raw_bind lets it)
+  CHECK(t.s(49, bound, t.in4(10, 0, 0, 11, 0), 16) == 0 && local_name(bound).substr(4, 4) == secondary);
+  CHECK(t.s(3, other) == 0);
+  const int64_t echo = t.s(41, kAfInet, kDgram, 1);      // (an echo socket is bound once)
+  CHECK(t.s(49, echo, t.in4(10, 0, 0, 11, 0), 16) == 0 && t.s(49, echo, t.in4(10, 0, 0, 1, 0), 16) == -22 && t.s(3, echo) == 0);
+
+  // --- receiving: the bound one only what is sent to its address, the unbound one everything
+  SharedPointer<network::IRawSocket> peer = t.lan.b.raw_open(false, kProtocol, network::RawKind::Packets, 0);
+  SharedPointer<network::IRawSocket> peer_secondary = t.lan.b.raw_open(false, kProtocol, network::RawKind::Packets, 0);
+  CHECK(peer && peer_secondary);
+  if (!peer || !peer_secondary) return;
+  peer_secondary->set_local(network::IpAddress(network::Ipv4Address::make(10, 0, 0, 12)), true);
+  const ConstByteView bytes(reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
+  CHECK(peer->send_to_ip(a_primary, 0, bytes) && peer->send_to_ip(a_secondary, 0, bytes));
+  std::vector<std::string> got = drain(bound);
+  CHECK(got.size() == 1 && got[0] == secondary);
+  got = drain(unbound);
+  CHECK(got.size() == 2 && got[0] == primary && got[1] == secondary);
+
+  // --- sending: from the bound address, from the route's, and from what IP_PKTINFO's ipi_spec_dst names
+  CHECK(send_to(bound, t.in4(10, 0, 0, 2, 0), 16) == 5 && send_to(unbound, t.in4(10, 0, 0, 2, 0), 16) == 5);
+  std::vector<network::IpAddress> from = senders(*peer);
+  CHECK(from.size() == 2 && from[0] == a_secondary && from[1] == a_primary);
+  const uint64_t vectors = t.alloc(16), message = t.alloc(56), control = t.alloc(64);
+  auto send_with_source = [&](int64_t fd, uint64_t to, uint32_t to_size, int level, int type, const std::string& data) {
+    t.put64(vectors, t.bytes(payload)); t.put64(vectors + 8, payload.size());
+    const uint64_t length = 16 + data.size();
+    t.put64(control, length); t.put32(control + 8, uint32_t(level)); t.put32(control + 12, uint32_t(type));
+    t.memory.write(control + 16, ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size()));
+    t.put64(message, to); t.put32(message + 8, to_size); t.put32(message + 12, 0); t.put64(message + 16, vectors); t.put64(message + 24, 1);
+    t.put64(message + 32, control); t.put64(message + 40, (length + 7) & ~uint64_t{7}); t.put32(message + 48, 0);
+    return t.s(46, fd, message, 0);
+  };
+  CHECK(send_with_source(bound, t.in4(10, 0, 0, 2, 0), 16, 0, 8, std::string(4, '\0') + primary + std::string(4, '\0')) == 5);
+  CHECK(send_with_source(unbound, t.in4(10, 0, 0, 2, 0), 16, 0, 8, std::string(4, '\0') + secondary + std::string(4, '\0')) == 5);
+  CHECK(send_with_source(bound, t.in4(10, 0, 0, 2, 0), 16, 0, 8, std::string(12, '\0')) == 5);      // (0.0.0.0: the bound one)
+  CHECK(send_with_source(bound, t.in4(10, 0, 0, 2, 0), 16, 0, 8, std::string(4, '\0') + std::string("\x0A\0\0\x63", 4) + std::string(4, '\0')) == -101);      // (not ours)
+  from = senders(*peer);
+  CHECK(from.size() == 3 && from[0] == a_primary && from[1] == a_secondary && from[2] == a_secondary);
+
+  // --- IP_HDRINCL: a zero source in the header becomes the bound address, a written one stays
+  std::string header("\x45\0\0\0\0\0\0\0\x40\xFD\0\0\0\0\0\0\x0A\0\0\x02", 20);
+  CHECK(t.s(54, bound, 0, 3, t.word(1), 4) == 0);
+  CHECK(t.s(44, bound, t.bytes(header + payload), header.size() + payload.size(), 0, t.in4(10, 0, 0, 2, 0), 16) == 25);
+  header.replace(12, 4, primary);
+  CHECK(t.s(44, bound, t.bytes(header + payload), header.size() + payload.size(), 0, t.in4(10, 0, 0, 2, 0), 16) == 25);
+  CHECK(t.s(54, bound, 0, 3, t.word(0), 4) == 0);
+  from = senders(*peer);
+  CHECK(from.size() == 2 && from[0] == a_secondary && from[1] == a_primary);
+
+  // --- connect(): an unbound one takes the route's source (10.0.0.1) and hears only its peer; AF_UNSPEC undoes both
+  const int64_t connected = t.s(41, kAfInet, kRaw | kNonBlock, kProtocol);
+  CHECK(t.s(42, connected, t.in4(10, 0, 0, 2, 0), 16) == 0 && local_name(connected).substr(4, 4) == primary);
+  CHECK(peer->send_to_ip(a_primary, 0, bytes) && peer->send_to_ip(a_secondary, 0, bytes) && peer_secondary->send_to_ip(a_primary, 0, bytes));
+  got = drain(connected);
+  CHECK(got.size() == 1 && got[0] == primary);      // (not the one to 10.0.0.11, not the one from 10.0.0.12)
+  const uint64_t unspecified = t.alloc(16);
+  t.memory.write(unspecified, ConstByteView(reinterpret_cast<const uint8_t*>("\0\0\0\0\0\0\0\0"), 8));
+  CHECK(t.s(42, connected, unspecified, 16) == 0 && local_name(connected).substr(4, 4) == std::string(4, '\0'));
+  CHECK(peer->send_to_ip(a_secondary, 0, bytes) && peer_secondary->send_to_ip(a_primary, 0, bytes));
+  got = drain(connected);
+  CHECK(got.size() == 2);
+  (void)drain(bound);
+  (void)drain(unbound);
+
+  // --- the bound address taken away: what is sent from it cannot go (ENETUNREACH, as the route lookup says)
+  CHECK(t.lan.a.remove_address(a_secondary));
+  CHECK(send_to(bound, t.in4(10, 0, 0, 2, 0), 16) == -101 && send_to(unbound, t.in4(10, 0, 0, 2, 0), 16) == 5);
+  CHECK(t.s(3, bound) == 0 && t.s(3, unbound) == 0 && t.s(3, connected) == 0);
+
+  // --- IPv6: the same over the global address and a secondary one
+  const int64_t bound6 = t.s(41, kAfInet6, kRaw | kNonBlock, kProtocol), unbound6 = t.s(41, kAfInet6, kRaw | kNonBlock, kProtocol);
+  CHECK(bound6 >= 3 && unbound6 >= 3);
+  CHECK(t.s(49, bound6, t.in6(v6("2001:db8:1::99"), 0), 28) == -99 && t.s(49, bound6, t.in6(network::Ipv6Address::make(0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001), 0), 28) == -99);
+  CHECK(t.s(49, bound6, t.in6(secondary6, 0), 28) == 0 && local_name(bound6, 28).substr(8, 16) == std::string(reinterpret_cast<const char*>(secondary6.bytes), 16));
+  SharedPointer<network::IRawSocket> peer6 = t.lan.b.raw_open(true, kProtocol, network::RawKind::Packets, 0);
+  CHECK(peer6);
+  if (!peer6) return;
+  CHECK(peer6->send_to_ip(network::IpAddress(a6.global), 0, bytes) && peer6->send_to_ip(network::IpAddress(secondary6), 0, bytes));
+  std::vector<std::string> got6 = drain(bound6, 28);
+  CHECK(got6.size() == 1);      // (the one to the secondary address)
+  got6 = drain(unbound6, 28);
+  CHECK(got6.size() == 2);
+  CHECK(send_to(bound6, t.in6(b6.global, 0), 28) == 5 && send_to(unbound6, t.in6(b6.global, 0), 28) == 5);
+  const std::string global(reinterpret_cast<const char*>(a6.global.bytes), 16);
+  CHECK(send_with_source(bound6, t.in6(b6.global, 0), 28, 41, 50, global + std::string(4, '\0')) == 5);      // (IPV6_PKTINFO's ipi6_addr)
+  CHECK(send_with_source(bound6, t.in6(b6.global, 0), 28, 41, 50, std::string(reinterpret_cast<const char*>(v6("2001:db8:1::99").bytes), 16) + std::string(4, '\0')) == -22);
+  from = senders(*peer6);
+  CHECK(from.size() == 3 && from[0] == network::IpAddress(secondary6) && from[1] == network::IpAddress(a6.global) && from[2] == network::IpAddress(a6.global));
+  CHECK(t.s(3, bound6) == 0 && t.s(3, unbound6) == 0);
+}
+
 // --- socket filters and AF_PACKET ---------------------------------------------------------------------------------------------------------------------------
 namespace filter {
 // one instruction of a classic BPF program
@@ -2459,6 +2605,7 @@ int main() {
   test_netlink_messages();
   test_netlink_sockets();
   test_raw_sockets();
+  test_raw_bound_address();
   test_socket_filter();
   test_packet_sockets();
   test_packet_ring_formats();

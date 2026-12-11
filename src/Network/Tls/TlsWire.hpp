@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Ecc.hpp"
+#include "Network/Tls/TlsKeys.hpp"
 #include "Utility/ArrayView.hpp"
 
 namespace network::tlswire {
@@ -95,8 +96,13 @@ constexpr uint8_t kHsClientHello = 1, kHsServerHello = 2, kHsNewSessionTicket = 
                   kHsCertificateRequest = 13, kHsServerHelloDone = 14, kHsCertificateVerify = 15, kHsClientKeyExchange = 16, kHsFinished = 20, kHsKeyUpdate = 24, kHsMessageHash = 254;
 constexpr uint16_t kExtServerName = 0, kExtGroups = 10, kExtPointFormats = 11, kExtSigAlgs = 13, kExtAlpn = 16, kExtEncryptThenMac = 22, kExtEms = 23, kExtSessionTicket = 35, kExtPreSharedKey = 41, kExtVersions = 43, kExtCookie = 44, kExtPskModes = 45, kExtKeyShare = 51, kExtRenegotiation = 0xff01;
 constexpr uint16_t kGroupX25519 = 0x001d, kGroupP256 = 0x0017, kGroupP384 = 0x0018;
-// (offered by TlsSocket only when TlsConfig::groups names it)
-constexpr uint16_t kGroupP521 = 0x0019;
+// (offered by TlsSocket only when TlsConfig::groups names them: tls::find_group has them all)
+constexpr uint16_t kGroupP521 = 0x0019, kGroupX448 = 0x001e;
+constexpr uint16_t kGroupBrainpoolP256 = 0x001a, kGroupBrainpoolP384 = 0x001b, kGroupBrainpoolP512 = 0x001c;                   // RFC 7027, TLS 1.2
+constexpr uint16_t kGroupBrainpoolP256Tls13 = 0x001f, kGroupBrainpoolP384Tls13 = 0x0020, kGroupBrainpoolP512Tls13 = 0x0021;    // RFC 8734, TLS 1.3
+constexpr uint16_t kGroupFfdhe2048 = 0x0100, kGroupFfdhe3072 = 0x0101, kGroupFfdhe4096 = 0x0102, kGroupFfdhe6144 = 0x0103, kGroupFfdhe8192 = 0x0104;   // RFC 7919
+// RFC 7919 section 2: 256..511 are the finite-field groups (known or not)
+inline bool group_is_ffdhe_range(uint16_t g) { return g >= 0x0100 && g <= 0x01ff; }
 constexpr uint8_t kAlertCloseNotify = 0, kAlertUnexpected = 10, kAlertBadMac = 20, kAlertOverflow = 22, kAlertHandshakeFailure = 40, kAlertBadCertificate = 42, kAlertUnsupportedCertificate = 43,
                   kAlertCertificateExpired = 45, kAlertCertificateUnknown = 46, kAlertIllegalParameter = 47, kAlertUnknownCa = 48, kAlertDecode = 50, kAlertDecrypt = 51, kAlertProtocolVersion = 70,
                   kAlertInsufficientSecurity = 71, kAlertInternal = 80, kAlertNoRenegotiation = 100, kAlertMissingExtension = 109, kAlertUnsupportedExtension = 110;
@@ -111,8 +117,7 @@ constexpr uint16_t kSigEcdsaP521 = 0x0603, kSigEd25519 = 0x0807;
 
 inline bool group_supported(uint16_t g) { return g == kGroupX25519 || g == kGroupP256 || g == kGroupP384; }
 // The groups TlsSocket can speak (TlsConfig::groups); group_supported() is the default set, offered when no list is given.
-inline bool group_known(uint16_t g) { return group_supported(g) || g == kGroupP521; }
-inline crypto::EcCurve curve_of(uint16_t g) { return g == kGroupP256 ? crypto::EcCurve::P256 : g == kGroupP521 ? crypto::EcCurve::P521 : crypto::EcCurve::P384; }
+inline bool group_known(uint16_t g) { return tls::find_group(g) != nullptr; }
 
 inline uint32_t length_of(const char* s) {
   uint32_t n = 0;

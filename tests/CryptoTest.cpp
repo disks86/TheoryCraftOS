@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Host-side tests for src/Crypto: hashes, HMAC, AES-CFB and DES-CBC against OpenSSL's output (tests/CryptoVectors.inc), the
+// Host-side tests for src/Crypto: X448 and the fixed finite-field groups (RFC 7748, RFC 7919), hashes, HMAC, AES-CFB and DES-CBC against OpenSSL's output (tests/CryptoVectors.inc), the
 // standards' published vectors, and the streaming and tamper checks.
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +29,11 @@
 #include "Crypto/Crypto.hpp"
 #include "Crypto/Dsa.hpp"
 #include "Crypto/Ecc.hpp"
+#include "Crypto/Ffdh.hpp"
 #include "Crypto/Kdf.hpp"
 #include "Crypto/Random.hpp"
 #include "Crypto/Rsa.hpp"
+#include "Crypto/X448.hpp"
 
 using namespace crypto;
 
@@ -56,6 +58,242 @@ static std::string hex(const uint8_t* p, size_t n) {
 static bool same_bytes(const void* a, const void* b, size_t n) { return n == 0 || memcmp(a, b, n) == 0; }
 static ConstByteView view(const std::vector<uint8_t>& v) { return ConstByteView(v.data(), v.size()); }
 static ConstByteView text(const char* s) { return ConstByteView(reinterpret_cast<const uint8_t*>(s), strlen(s)); }
+
+// X448 (RFC 7748): the two vectors of section 5.2, the iterated function after 1 and 1,000 iterations (1,000,000 with TCOS_SLOW_TESTS=1),
+// the Diffie-Hellman example of section 6.2, points of small order, and a damaged peer value.
+static void test_x448() {
+  struct Vector {
+    const char* scalar;
+    const char* u;
+    const char* out;
+  };
+  static const Vector kVectors[] = {
+      {"3d262fddf9ec8e88495266fea19a34d28882acef045104d0d1aae121700a779c984c24f8cdd78fbff44943eba368f54b29259a4f1c600ad3",
+       "06fce640fa3487bfda5f6cf2d5263f8aad88334cbd07437f020f08f9814dc031ddbdc38c19c6da2583fa5429db94ada18aa7a7fb4ef8a086",
+       "ce3e4ff95a60dc6697da1db1d85e6afbdf79b50a2412d7546d5f239fe14fbaadeb445fc66a01b0779d98223961111e21766282f73dd96b6f"},
+      {"203d494428b8399352665ddca42f9de8fef600908e0d461cb021f8c538345dd77c3e4806e25f46d3315c44e0a5b4371282dd2c8d5be3095f",
+       "0fbcc2f993cd56d3305b0b7d9e55d4c1a8fb5dbb52f8e9a1e9b6201b165d015894e56c4d3570bee52fe205e28a78b91cdfbde71ce8d157db",
+       "884a02576239ff7a2f2f63b2db6a9ff37047ac13568e1e30fe63c4a7ad1b3ee3a5700df34321d62077e63633c575c1c954514e99da7c179d"},
+  };
+  uint8_t out[56];
+  for (const Vector& v : kVectors) {
+    const std::vector<uint8_t> k = unhex(v.scalar), u = unhex(v.u);
+    x448(k.data(), u.data(), out);
+    CHECK(hex(out, 56) == v.out);
+  }
+  // iterated: k = u = 5; each round u takes the old k and k the result
+  {
+    uint8_t k[56] = {5}, u[56] = {5};
+    const bool slow = getenv("TCOS_SLOW_TESTS") != nullptr;
+    const long rounds = slow ? 1000000 : 1000;
+    for (long i = 1; i <= rounds; ++i) {
+      x448(k, u, out);
+      memcpy(u, k, 56);
+      memcpy(k, out, 56);
+      if (i == 1) CHECK(hex(k, 56) == "3f482c8a9f19b01e6c46ee9711d9dc14fd4bf67af30765c2ae2b846a4d23a8cd0db897086239492caf350b51f833868b9bc2b3bca9cf4113");
+      if (i == 1000) CHECK(hex(k, 56) == "aa3b4749d55b9daf1e5b00288826c467274ce3ebbdd5c17b975e09d4af6c67cf10d087202db88286e2b79fceea3ec353ef54faa26e219f38");
+      if (i == 1000000) CHECK(hex(k, 56) == "077f453681caca3693198420bbe515cae0002472519b3e67661a7e89cab94695c8f4bcd66e61b9b9c946da8d524de3d69bd9d9d66b997e37");
+    }
+  }
+  // section 6.2
+  const std::vector<uint8_t> a = unhex("9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28dd9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b");
+  const std::vector<uint8_t> b = unhex("1c306a7ac2a0e2e0990b294470cba339e6453772b075811d8fad0d1d6927c120bb5ee8972b0d3e21374c9c921b09d1b0366f10b65173992d");
+  uint8_t pa[56], pb[56], s1[56], s2[56];
+  x448_public_key(a.data(), pa);
+  x448_public_key(b.data(), pb);
+  CHECK(hex(pa, 56) == "9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0");
+  CHECK(hex(pb, 56) == "3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b43027d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609");
+  CHECK(x448_shared_secret(a.data(), pb, s1) && x448_shared_secret(b.data(), pa, s2));
+  CHECK(hex(s1, 56) == "07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282bb60c0b56fd2464c335543936521c24403085d59a449a5037514a879d" && same_bytes(s1, s2, 56));
+  // points of small order give an all-zero secret, which is refused: u = 0, u = 1 and u = p - 1 (order 2); u = p is u = 0
+  uint8_t small[56] = {};
+  CHECK(!x448_shared_secret(a.data(), small, s1));
+  small[0] = 1;
+  CHECK(!x448_shared_secret(a.data(), small, s1));
+  for (int i = 0; i < 56; ++i) small[i] = 0xff;
+  small[28] = 0xfe;   // p - 1 = 2^448 - 2^224 - 2: bit 224 clear, bit 0 clear
+  small[0] = 0xfe;
+  CHECK(!x448_shared_secret(a.data(), small, s1));
+  small[0] = 0xff;   // p itself: reduced to 0
+  CHECK(!x448_shared_secret(a.data(), small, s1));
+  uint8_t r1[56], r2[56];
+  // a u-coordinate at or above p is taken modulo p (all 448 bits count, RFC 7748 5): 2^448 - 1 = p + 2^224 is u = 2^224
+  uint8_t all_ones[56], two_224[56] = {};
+  for (int i = 0; i < 56; ++i) all_ones[i] = 0xff;
+  two_224[28] = 1;
+  x448(a.data(), all_ones, r1);
+  x448(a.data(), two_224, r2);
+  CHECK(same_bytes(r1, r2, 56));
+  // every single bit flipped in the peer's value changes the secret
+  int unchanged = 0;
+  for (int bit = 0; bit < 448; bit += 7) {
+    uint8_t damaged[56];
+    memcpy(damaged, pb, 56);
+    damaged[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    if (x448_shared_secret(a.data(), damaged, s2) && same_bytes(s1, s2, 56)) ++unchanged;
+  }
+  CHECK(unchanged == 0);
+}
+
+// The fixed finite-field groups (Crypto/Ffdh.hpp): RFC 7919's primes (their first and last 64 bits, their size, generator 2 generating the
+// subgroup of prime order q = (p - 1) / 2, and q passing a Fermat test), RFC 3526's MODP-2048, the public value check of RFC 7919 5.1 at
+// its edges, an exchange between two keys, and the group of a prime.
+static void test_ffdh() {
+  struct Group {
+    FfdhGroup group;
+    uint32_t bytes;
+    const char* tail;   // the last 16 bytes
+  };
+  static const Group kGroups[] = {
+      {FfdhGroup::Ffdhe2048, 256, "886b423861285c97ffffffffffffffff"},
+      {FfdhGroup::Ffdhe3072, 384, "25e41d2b66c62e37ffffffffffffffff"},
+      {FfdhGroup::Ffdhe4096, 512, "c68a007e5e655f6affffffffffffffff"},
+      {FfdhGroup::Ffdhe6144, 768, "a40e329cd0e40e65ffffffffffffffff"},
+      {FfdhGroup::Ffdhe8192, 1024, "d68c8bb7c5c6424cffffffffffffffff"},
+  };
+  for (const Group& g : kGroups) {
+    const ConstByteView p = ffdh_prime(g.group);
+    CHECK(p.size() == g.bytes && ffdh_size(g.group) == g.bytes);
+    CHECK(hex(p.data(), 24) == "ffffffffffffffffadf85458a2bb4a9aafdc5620273d3cf1");
+    CHECK(hex(p.data() + g.bytes - 16, 16) == g.tail);
+    CHECK(ffdhe_group_of_prime(p).has_value() && ffdhe_group_of_prime(p).value() == g.group);
+    CHECK(ffdh_exponent_bytes(g.group) * 8 >= (g.bytes == 256 ? 225u : g.bytes == 384 ? 275u : g.bytes == 512 ? 325u : g.bytes == 768 ? 375u : 400u));
+    // q = (p - 1) / 2: p shifted right by one bit
+    std::vector<uint8_t> q(p.data(), p.data() + p.size());
+    uint8_t carry = 0;
+    for (uint8_t& byte : q) {
+      const uint8_t next = byte & 1;
+      byte = static_cast<uint8_t>((byte >> 1) | (carry << 7));
+      carry = next;
+    }
+    MontRsaPrime mp;
+    CHECK(mp.init(p));
+    MontRsaPrime::Num two, two_m, r, plain, one;
+    const uint8_t two_be = 2, one_be = 1;
+    CHECK(mp.load(ConstByteView(&two_be, 1), &two) && mp.load(ConstByteView(&one_be, 1), &one));
+    mp.to_mont(two, &two_m);
+    mp.pow(two_m, view(q), &r);
+    mp.from_mont(r, &plain);
+    CHECK(plain == one);   // 2 has order q (it is a square: p = 7 mod 8)
+    // q prime (Fermat, base 3): 3^(q-1) = 1 mod q
+    std::vector<uint8_t> q_minus_1 = q;
+    q_minus_1.back() -= 1;   // (q is odd)
+    MontRsaPrime mq;
+    CHECK(mq.init(view(q)));
+    MontRsaPrime::Num three, three_m, rq, plain_q, one_q;
+    const uint8_t three_be = 3;
+    CHECK(mq.load(ConstByteView(&three_be, 1), &three) && mq.load(ConstByteView(&one_be, 1), &one_q));
+    mq.to_mont(three, &three_m);
+    mq.pow(three_m, view(q_minus_1), &rq);
+    mq.from_mont(rq, &plain_q);
+    CHECK(plain_q == one_q);
+  }
+  CHECK(!ffdhe_group_of_prime(ffdh_prime(FfdhGroup::Modp2048)).has_value());
+  CHECK(std::string(ffdh_name(FfdhGroup::Ffdhe3072)) == "ffdhe3072" && std::string(ffdh_name(FfdhGroup::Modp1536)) == "MODP-1536");
+  // 1 < y < p - 1, with leading zeros allowed and nothing longer than p
+  const ConstByteView p = ffdh_prime(FfdhGroup::Ffdhe2048);
+  std::vector<uint8_t> y(256, 0);
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));        // 0
+  y[255] = 1;
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));        // 1
+  y[255] = 2;
+  CHECK(ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));         // 2
+  CHECK(ffdh_public_valid(FfdhGroup::Ffdhe2048, ConstByteView(y.data() + 200, 56)));   // (fewer bytes: the same number)
+  y.assign(p.data(), p.data() + p.size());
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));        // p
+  y[255] = 0xfe;
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));        // p - 1
+  y[255] = 0xfd;
+  CHECK(ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));         // p - 2
+  y.insert(y.begin(), 0);
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, view(y)));        // longer than p
+  CHECK(!ffdh_public_valid(FfdhGroup::Ffdhe2048, ConstByteView()));
+  // an exchange: both ends get the same left-padded secret; a damaged or out-of-range peer value is refused or gives another secret
+  struct Counter final : IRandom {
+    uint8_t n = 1;
+    bool fill(ByteView out) override {
+      for (uint8_t& b : out) b = n++;
+      return true;
+    }
+  } random;
+  for (FfdhGroup g : {FfdhGroup::Ffdhe2048, FfdhGroup::Ffdhe3072, FfdhGroup::Modp1024}) {
+    std::vector<FfdhWork> works(1);
+    FfdhWork& work = works[0];
+    std::vector<FfdhKey> keys(2);
+    CHECK(keys[0].generate(g, random, work) && keys[1].generate(g, random, work));
+    const uint32_t size = ffdh_size(g);
+    CHECK(keys[0].public_value().size() == size && ffdh_public_valid(g, keys[0].public_value()));
+    std::vector<uint8_t> z1(size), z2(size);
+    CHECK(keys[0].shared_secret(work, keys[1].public_value(), ByteView(z1.data(), size)));
+    CHECK(keys[1].shared_secret(work, keys[0].public_value(), ByteView(z2.data(), size)));
+    CHECK(z1 == z2);
+    CHECK(!keys[0].shared_secret(work, keys[1].public_value(), ByteView(z1.data(), size - 1)));   // (the wrong size)
+    std::vector<uint8_t> peer(keys[1].public_value().data(), keys[1].public_value().data() + size);
+    peer[size / 2] ^= 0x10;
+    std::vector<uint8_t> z3(size);
+    CHECK(!keys[0].shared_secret(work, view(peer), ByteView(z3.data(), size)) || z3 != z2);
+    std::vector<uint8_t> one(size, 0);
+    one[size - 1] = 1;
+    CHECK(!keys[0].shared_secret(work, view(one), ByteView(z3.data(), size)));
+    const ConstByteView prime = ffdh_prime(g);
+    std::vector<uint8_t> p_minus_1(prime.data(), prime.data() + prime.size());
+    p_minus_1.back() -= 1;
+    CHECK(!keys[0].shared_secret(work, view(p_minus_1), ByteView(z3.data(), size)));
+    // the TLS 1.2 form takes the leading zero bytes off
+    std::vector<uint8_t> padded(size, 0);
+    padded[size - 1] = 7;
+    CHECK(ffdh_strip_leading_zeros(view(padded)).size() == 1);
+  }
+  // a random source that fails leaves the key unusable
+  struct Failing final : IRandom {
+    bool fill(ByteView) override { return false; }
+  } failing;
+  std::vector<FfdhWork> works(1);
+  std::vector<FfdhKey> key(1);
+  CHECK(!key[0].generate(FfdhGroup::Ffdhe2048, failing, works[0]) && !key[0].ready() && key[0].public_value().empty());
+}
+
+// RFC 7027 appendix A: ECDH on brainpoolP256r1, brainpoolP384r1 and brainpoolP512r1 (the curves of TLS's groups 26-28 and RFC 8734's
+// 31-33): each private key's public point and the shared secret's X coordinate, both ways.
+static void test_brainpool_rfc7027() {
+  struct Vector {
+    EcCurve curve;
+    const char *da, *qa, *db, *qb, *z;
+  };
+  static const Vector kVectors[] = {
+      {EcCurve::BrainpoolP256r1, "81db1ee100150ff2ea338d708271be38300cb54241d79950f77b063039804f1d",
+       "44106e913f92bc02a1705d9953a8414db95e1aaa49e81d9e85f929a8e3100be58ab4846f11caccb73ce49cbdd120f5a900a69fd32c272223f789ef10eb089bdc",
+       "55e40bc41e37e3e2ad25c3c6654511ffa8474a91a0032087593852d3e7d76bd3",
+       "8d2d688c6cf93e1160ad04cc4429117dc2c41825e1e9fca0addd34e6f1b39f7b990c57520812be512641e47034832106bc7d3e8dd0e4c7f1136d7006547cec6a",
+       "89afc39d41d3b327814b80940b042590f96556ec91e6ae7939bce31f3a18bf2b"},
+      {EcCurve::BrainpoolP384r1, "1e20f5e048a5886f1f157c74e91bde2b98c8b52d58e5003d57053fc4b0bd65d6f15eb5d1ee1610df870795143627d042",
+       "68b665dd91c195800650cdd363c625f4e742e8134667b767b1b476793588f885ab698c852d4a6e77a252d6380fcaf06855bc91a39c9ec01dee36017b7d673a931236d2f1f5c83942d049e3fa20607493e0d038ff2fd30c2ab67d15c85f7faa59",
+       "032640bc6003c59260f7250c3db58ce647f98e1260acce4acda3dd869f74e01f8ba5e0324309db6a9831497abac96670",
+       "4d44326f269a597a5b58bba565da5556ed7fd9a8a9eb76c25f46db69d19dc8ce6ad18e404b15738b2086df37e71d1eb462d692136de56cbe93bf5fa3188ef58bc8a3a0ec6c1e151a21038a42e9185329b5b275903d192f8d4e1f32fe9cc78c48",
+       "0bd9d3a7ea0b3d519d09d8e48d0785fb744a6b355e6304bc51c229fbbce239bbadf6403715c35d4fb2a5444f575d4f42"},
+      {EcCurve::BrainpoolP512r1, "16302ff0dbbb5a8d733dab7141c1b45acbc8715939677f6a56850a38bd87bd59b09e80279609ff333eb9d4c061231fb26f92eeb04982a5f1d1764cad57665422",
+       "0a420517e406aac0acdce90fcd71487718d3b953efd7fbec5f7f27e28c6149999397e91e029e06457db2d3e640668b392c2a7e737a7f0bf04436d11640fd09fd72e6882e8db28aad36237cd25d580db23783961c8dc52dfa2ec138ad472a0fcef3887cf62b623b2a87de5c588301ea3e5fc269b373b60724f5e82a6ad147fde7",
+       "230e18e1bcc88a362fa54e4ea3902009292f7f8033624fd471b5d8ace49d12cfabbc19963dab8e2f1eba00bffb29e4d72d13f2224562f405cb80503666b25429",
+       "9d45f66de5d67e2e6db6e93a59ce0bb48106097ff78a081de781cdb31fce8ccbaaea8dd4320c4119f1e9cd437a2eab3731fa9668ab268d871deda55a5473199f2fdc313095bcdd5fb3a91636f07a959c8e86b5636a1e930e8396049cb481961d365cc11453a06c719835475b12cb52fc3c383bce35e27ef194512b71876285fa",
+       "a7927098655f1f9976fa50a9d566865dc530331846381c87256baf3226244b76d36403c024d7bbf0aa0803eaff405d3d24f11a9b5c0bef679fe1454b21c4cd1f"},
+  };
+  for (const Vector& v : kVectors) {
+    const uint32_t n = ec_field_size(v.curve);
+    const std::vector<uint8_t> da = unhex(v.da), db = unhex(v.db);
+    std::vector<uint8_t> qa{4}, qb{4};
+    const std::vector<uint8_t> qa_xy = unhex(v.qa), qb_xy = unhex(v.qb);
+    qa.insert(qa.end(), qa_xy.begin(), qa_xy.end());
+    qb.insert(qb.end(), qb_xy.begin(), qb_xy.end());
+    uint8_t point[kMaxEcPoint], z[kMaxEcField];
+    CHECK(ec_public_key(v.curve, da.data(), point) && hex(point, 1 + 2 * n) == hex(qa.data(), qa.size()));
+    CHECK(ec_public_key(v.curve, db.data(), point) && hex(point, 1 + 2 * n) == hex(qb.data(), qb.size()));
+    CHECK(ec_ecdh(v.curve, da.data(), view(qb), z) && hex(z, n) == v.z);
+    CHECK(ec_ecdh(v.curve, db.data(), view(qa), z) && hex(z, n) == v.z);
+    std::vector<uint8_t> off = qb;   // a point off the curve is refused
+    off[off.size() - 1] ^= 1;
+    CHECK(!ec_ecdh(v.curve, da.data(), view(off), z));
+  }
+}
 
 // MD4 (RFC 1320 appendix A.5), AES-CMAC (RFC 4493 section 4) and the SP 800-108 counter KDF (checked against an independent computation).
 static void test_smb_primitives() {
@@ -879,6 +1117,9 @@ static void test_key_derivation() {
 }
 
 int main() {
+  test_x448();
+  test_ffdh();
+  test_brainpool_rfc7027();
   test_key_derivation();
   test_smb_primitives();
   test_cng_symmetric();

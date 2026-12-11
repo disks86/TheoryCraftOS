@@ -9,7 +9,7 @@ work=${TMPDIR:-/tmp}/tcos-tls-live
 mkdir -p "$work"
 tool=$work/TlsLive
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/TlsLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
-  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Ipp/*.cpp src/Hardware/Printer/IppPrinter.cpp src/Crypto/*.cpp -o "$tool" || exit 1
+  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Ipp/*.cpp src/Hardware/Printer/IppPrinter.cpp src/Crypto/*.cpp -o "$tool" || exit 1
 
 cd "$work"
 make_ca() { openssl req -x509 -newkey "${@:2}" -nodes -keyout "$1-ca.key" -out "$1-ca.pem" -days 365 -subj "/CN=Test CA $1" \
@@ -75,6 +75,32 @@ for g in X25519 P-256 P-384; do
   run "1.3 group $g" rsa "-www -tls1_3 -groups $g" "--tls13" "$OK13"
   run "1.2 group $g" rsa "-www -tls1_2 -groups $g" "--tls12" "$OK12"
 done
+# the other groups (TlsConfig::groups): X448 (RFC 7748), the RFC 7919 FFDHE groups as TLS 1.3 key shares and as TLS 1.2 DHE_RSA groups, the
+# Brainpool curves with RFC 8734's TLS 1.3 code points and RFC 7027's TLS 1.2 ones; then a HelloRetryRequest into each kind
+run "1.3 group X448" rsa "-www -tls1_3 -groups X448" "--tls13 --groups x448" "group 0x001e"
+run "1.2 group X448" rsa "-www -tls1_2 -groups X448" "--tls12 --groups x448" "group 0x001e"
+n=0
+for g in ffdhe2048 ffdhe3072 ffdhe4096 ffdhe6144 ffdhe8192; do
+  run "1.3 group $g" rsa "-www -tls1_3 -groups $g" "--tls13 --groups $g" "group 0x010$n"
+  # (OpenSSL's TLS 1.2 server does not choose its DH group from supported_groups; it is given the RFC 7919 group, whose prime the client
+  # recognises)
+  openssl genpkey -genparam -algorithm DH -pkeyopt group:$g -out $g.pem 2>/dev/null
+  run "1.2 DHE-RSA $g" rsa "-www -tls1_2 -dhparam $g.pem -cipher DHE-RSA-AES128-GCM-SHA256" "--tls12 --groups $g" "group 0x010$n"
+  n=$((n + 1))
+done
+run "1.2 DHE-RSA-AES256-GCM-SHA384"     rsa "-www -tls1_2 -dhparam ffdhe3072.pem -cipher DHE-RSA-AES256-GCM-SHA384" "--tls12 --groups ffdhe3072:x25519" "TLS_DHE_RSA_WITH_AES_256_GCM_SHA384"
+run "1.2 DHE-RSA-CHACHA20-POLY1305"     rsa "-www -tls1_2 -dhparam ffdhe2048.pem -cipher DHE-RSA-CHACHA20-POLY1305" "--tls12 --groups ffdhe2048" "TLS_DHE_RSA_WITH_CHACHA20_POLY1305_SHA256"
+run "1.2 DHE-RSA, the server's own group" rsa "-www -tls1_2 -cipher DHE-RSA-AES128-GCM-SHA256" "--tls12 --groups ffdhe2048" "group 0x0000, dh 2048 bits"
+run "1.2 DHE not offered without FFDHE" rsa "-www -tls1_2 -cipher DHE-RSA-AES128-GCM-SHA256" "--tls12" "FAILED handshake"
+n=f
+for b in 256 384 512; do
+  run "1.3 group brainpoolP${b}r1tls13" rsa "-www -tls1_3 -groups brainpoolP${b}r1tls13" "--tls13 --groups brainpoolP${b}r1tls13" "group 0x00(1f|20|21)"
+  run "1.2 group brainpoolP${b}r1" rsa "-www -tls1_2 -groups brainpoolP${b}r1" "--tls12 --groups brainpoolP${b}r1" "group 0x001[abc]"
+done
+run "1.3 HRR to X448"      rsa "-www -tls1_3 -groups X448" "--tls13 --groups x25519:x448" "group 0x001e"
+run "1.3 HRR to ffdhe3072" rsa "-www -tls1_3 -groups ffdhe3072" "--tls13 --groups x25519:ffdhe3072" "group 0x0101"
+run "1.3 HRR to brainpoolP384r1tls13" rsa "-www -tls1_3 -groups brainpoolP384r1tls13" "--tls13 --groups secp256r1:brainpoolP384r1tls13" "group 0x0020"
+run "1.3 TLS 1.2 brainpool code point has no key share" rsa "-www -tls1_3 -groups brainpoolP256r1tls13" "--tls13 --groups brainpoolP256r1" "FAILED handshake"
 run "1.3 ALPN"            rsa "-www -tls1_3 -alpn http/1.1" "--alpn http/1.1" 'alpn "http/1.1"'
 run "1.2 ALPN"            rsa "-www -tls1_2 -alpn http/1.1" "--alpn http/1.1" 'alpn "http/1.1"'
 run "1.2 with EMS required"  rsa "-www -tls1_2" "--tls12 --ems" "$OK12.*ems"
