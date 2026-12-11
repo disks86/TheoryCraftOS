@@ -173,6 +173,7 @@ struct CredSspTestServer {
   uint32_t version;                    // the CredSSP version this server speaks (2..6)
   bool reply_logon_failure = true;     // a wrong user or password is answered with errorCode STATUS_LOGON_FAILURE (versions 3 and up only)
   bool tamper_key = false;             // corrupt the server's pubKeyAuth (a client must refuse it)
+  uint32_t password_status = 0;        // the right password is answered with this errorCode (STATUS_PASSWORD_EXPIRED, ..._MUST_CHANGE)
   krb_test::TestAcceptor* kerberos = nullptr;   // SPNEGO with Kerberos (else SPNEGO is answered with NTLM)
   bool spnego_pick_ntlm = false;       // SPNEGO: choose NTLM even when the client offers Kerberos
   bool spnego_server_mic = false;      // SPNEGO with Kerberos: send mechListMIC with the AP-REP (then the client must send one)
@@ -393,6 +394,10 @@ struct CredSspTestServer {
     crypto::hmac(crypto::HashKind::Md5, ConstByteView(ntowf, 16), view(input), proof);
     response_ok = memcmp(proof, nt.data(), 16) == 0;
     if (!response_ok) return logon_failure(reply, "wrong password");
+    if (password_status) {   // (right, but it may not be used until it is changed)
+      reply = ts_request(version, {}, {}, password_status, true);
+      return fail("password must be changed");
+    }
     crypto::hmac(crypto::HashKind::Md5, ConstByteView(ntowf, 16), ConstByteView(proof, 16), base);
     uint8_t exported[16];
     crypto::Rc4 rc4;

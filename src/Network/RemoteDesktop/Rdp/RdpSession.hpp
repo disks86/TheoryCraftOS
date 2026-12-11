@@ -70,6 +70,7 @@
 
 namespace network::kerberos {
 class TicketCache;
+enum class KrbStatus : uint8_t;
 }
 
 namespace network::remote::rdp {
@@ -125,7 +126,7 @@ class RdpSession final : public RemoteSession {
   struct Clipboard;
   struct StandardSecurity;
   struct Links;
-  enum class Step : uint8_t { Retry, Failed, Done, Downgrade };
+  enum class Step : uint8_t { Retry, Failed, Done, Downgrade, Reconnect };   // Reconnect: with the credentials as they are now
   enum class Outcome : uint8_t { Ended, Redirect, Lost };
   struct ChannelHost;   // the session as the channels' IChannelHost
 
@@ -136,6 +137,8 @@ class RdpSession final : public RemoteSession {
   Step connect_secure();                                      // TCP, X.224 negotiation, TLS, CredSSP or RDSTLS
   bool negotiate(bool* downgrade);   // *downgrade: the server allows only Standard RDP Security, and a new connection should offer it
   Step authenticate_nla();
+  // The password has expired: a new one asked for and set through the domain (RdpPasswordChange.cpp). `tried`: how Kerberos fared.
+  Step change_expired_password(kerberos::KrbStatus tried);
   Step authenticate_rdstls();
   bool security_exchange();                                   // Standard RDP Security: the server's key and the client random
   bool parse_server_security(ByteReader& b, uint32_t method, uint32_t level);

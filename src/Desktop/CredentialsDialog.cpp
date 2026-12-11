@@ -26,8 +26,11 @@ namespace desktop {
 using namespace gui;
 
 CredentialsDialog::CredentialsDialog(allocators::IAllocator& allocator)
-    : Frame(allocator), heading_(allocator), note_(allocator), user_label_(allocator), password_label_(allocator), user_row_(allocator), password_row_(allocator),
-      spacer_(allocator), gap_(allocator), buttons_(allocator), user_(allocator), password_(allocator), ok_(allocator), cancel_(allocator), server_(allocator) {
+    : Frame(allocator), heading_(allocator), note_(allocator), user_label_(allocator), password_label_(allocator),
+      note_more_{Label(allocator), Label(allocator), Label(allocator), Label(allocator), Label(allocator)}, note_text_(allocator), note_storage_(allocator),
+      user_row_(allocator), password_row_(allocator), spacer_(allocator), gap_(allocator), buttons_(allocator), user_(allocator), password_(allocator),
+      ok_(allocator), cancel_(allocator), server_(allocator) {
+  static_assert(sizeof(note_more_) / sizeof(note_more_[0]) == kNoteLines - 1);
   set_title("Sign In");
   set_minimize_enabled(false);
   set_maximize_enabled(false);
@@ -38,7 +41,12 @@ CredentialsDialog::CredentialsDialog(allocators::IAllocator& allocator)
   heading_.set_dock(DockStyle::Top);
   heading_.set_size(0, 22);
   note_.set_dock(DockStyle::Top);
-  note_.set_size(0, 22);
+  note_.set_size(0, kLineHeight);
+  for (Label& line : note_more_) {
+    line.set_dock(DockStyle::Top);
+    line.set_size(0, kLineHeight);
+    line.set_visible(false);   // (only the lines a wrapped note needs are shown)
+  }
 
   user_label_.set_text("User name:");
   user_label_.set_dock(DockStyle::Left);
@@ -84,6 +92,7 @@ CredentialsDialog::CredentialsDialog(allocators::IAllocator& allocator)
 
   add(&heading_);
   add(&note_);
+  for (Label& line : note_more_) add(&line);
   add(&user_row_);
   add(&password_row_);
   add(&buttons_);
@@ -102,28 +111,91 @@ bool CredentialsDialog::show(WindowManager& manager, StringView server, StringVi
   on_closed(result);
   server_.assign(server);
   style_ = style;
-  const bool ids = style == Style::UnixIds;
+  const bool ids = style == Style::UnixIds, change = style == Style::NewPassword;
+  set_title(change ? "Change Password" : "Sign In");
   String heading(allocator());
-  format_message(&heading, ids ? "User and group IDs to use on %1." : "Sign in to %1.", server);
+  format_message(&heading, ids ? "User and group IDs to use on %1." : change ? "The password of %2 on %1 has expired." : "Sign in to %1.", server, user);
   heading_.set_text(heading.view());
-  note_.set_text(note);
-  user_label_.set_text(ids ? "User ID:" : "User name:");
-  password_label_.set_text(ids ? "Group ID:" : "Password:");
+  set_note(note.empty() && change ? StringView("Type a new password twice.") : note);
+  user_label_.set_text(ids ? "User ID:" : change ? "New password:" : "User name:");
+  password_label_.set_text(ids ? "Group ID:" : change ? "Confirm password:" : "Password:");
+  // (the labels as wide as the longer of the two needs, so both boxes start at the same place)
+  const int32_t a = Painter::text_width(user_label_.text()), b = Painter::text_width(password_label_.text());
+  const int32_t label_w = (a > b ? a : b) + Painter::kGlyphWidth < 100 ? 100 : (a > b ? a : b) + Painter::kGlyphWidth;
+  user_label_.set_size(label_w, 0);
+  password_label_.set_size(label_w, 0);
+  user_.set_password(change);
   password_.set_password(!ids);
   const bool password_only = style == Style::PasswordOnly;
-  user_.set_text(ids && user.empty() ? StringView("65534") : password_only ? StringView() : user);
+  user_.set_text(change || password_only ? StringView() : ids && user.empty() ? StringView("65534") : user);
   user_.set_enabled(!password_only);
   user_label_.set_enabled(!password_only);
   password_.set_text(ids ? (password.empty() ? StringView("65534") : password) : StringView());
+  const int32_t h = height();
   const int32_t area_w = static_cast<int32_t>(manager.dialog_area().width), area_h = static_cast<int32_t>(manager.dialog_area().height);
-  set_bounds({manager.dialog_area().x + ((area_w - kWidth) / 2 > 0 ? (area_w - kWidth) / 2 : 0), manager.dialog_area().y + ((area_h - kHeight) / 3 > 0 ? (area_h - kHeight) / 3 : 0), static_cast<uint32_t>(kWidth),
-              static_cast<uint32_t>(kHeight)});
+  set_bounds({manager.dialog_area().x + ((area_w - kWidth) / 2 > 0 ? (area_w - kWidth) / 2 : 0), manager.dialog_area().y + ((area_h - h) / 3 > 0 ? (area_h - h) / 3 : 0),
+              static_cast<uint32_t>(kWidth), static_cast<uint32_t>(h)});
   if (!manager.add_window(this, /*modal=*/true)) return false;
   if (Window* win = window()) {
     win->layout();
-    win->set_focus(user.empty() && !password_only ? static_cast<Control*>(&user_) : static_cast<Control*>(&password_));
+    win->set_focus((user.empty() || change) && !password_only ? static_cast<Control*>(&user_) : static_cast<Control*>(&password_));
   }
   return true;
+}
+
+int32_t CredentialsDialog::height() const { return kHeight + static_cast<int32_t>(note_lines_ - 1) * kLineHeight; }
+
+void CredentialsDialog::set_note(StringView note) {
+  (void)note_text_.assign(note);
+  if (style_ != Style::NewPassword) {
+    // (one line, as it always was)
+    note_.set_text(note);
+    for (Label& line : note_more_) {
+      line.set_text(StringView());
+      line.set_visible(false);
+    }
+    note_lines_ = 1;
+    return;
+  }
+  // Words wrapped to the width inside the padding; one longer than a line is cut. Lines are slices of note_storage_, one after the other.
+  const int32_t width = kWidth - 20;
+  note_storage_.clear();
+  uint64_t starts[kNoteLines] = {}, lengths[kNoteLines] = {};
+  uint32_t count = 0;
+  uint64_t pos = 0;
+  const uint64_t n = note.size();
+  while (pos < n && count < static_cast<uint32_t>(kNoteLines)) {
+    while (pos < n && note[pos] == ' ') ++pos;
+    if (pos >= n) break;
+    uint64_t end = pos, fit = pos;
+    // The longest run of whole words that fits.
+    while (end < n) {
+      uint64_t word = end;
+      while (word < n && note[word] == ' ') ++word;
+      uint64_t stop = word;
+      while (stop < n && note[stop] != ' ') ++stop;
+      if (Painter::text_width(note.substr(pos, stop - pos)) > width) break;
+      end = fit = stop;
+    }
+    if (fit == pos) {   // one word wider than the line
+      fit = pos;
+      while (fit < n && Painter::text_width(note.substr(pos, fit + 1 - pos)) <= width) ++fit;
+      if (fit == pos) fit = pos + 1;
+    }
+    starts[count] = note_storage_.size();
+    (void)note_storage_.append(note.substr(pos, fit - pos));
+    lengths[count++] = fit - pos;
+    pos = fit;
+  }
+  note_lines_ = count ? count : 1;
+  const StringView all = note_storage_.view();
+  note_.set_text(count ? all.substr(starts[0], lengths[0]) : StringView());
+  for (uint32_t i = 1; i < static_cast<uint32_t>(kNoteLines); ++i) {
+    Label& line = note_more_[i - 1];
+    line.set_text(i < count ? all.substr(starts[i], lengths[i]) : StringView());
+    line.set_visible(i < note_lines_);
+  }
+  if (Window* win = window()) win->layout();   // (shown already: the rows move for the lines)
 }
 
 namespace {
@@ -150,9 +222,21 @@ void CredentialsDialog::on_ok(void* self, Control&) {
   } else if (d->style_ == Style::Login && d->user_.text().empty()) {
     fault = &d->user_;
     what = "Type your user name for this server.";
+  } else if (d->style_ == Style::NewPassword && d->user_.text().empty()) {
+    fault = &d->user_;
+    what = "Type the new password.";
+  } else if (d->style_ == Style::NewPassword && d->password_.text().empty()) {
+    fault = &d->password_;
+    what = "Type the new password again, to confirm it.";
+  } else if (d->style_ == Style::NewPassword && !d->user_.text().equals(d->password_.text())) {
+    // (which of the two is wrong cannot be told: both again)
+    d->user_.set_text(StringView());
+    d->password_.set_text(StringView());
+    fault = &d->user_;
+    what = "The two passwords are not the same. Type them again.";
   }
   if (fault) {
-    d->note_.set_text(what);
+    d->set_note(what);
     if (Window* win = d->window()) win->set_focus(fault);
     return;
   }

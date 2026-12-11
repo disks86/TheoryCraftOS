@@ -434,6 +434,7 @@ struct Config {
   bool exercise = true;            // updates, the clipboard and the input
   uint32_t final_error = 0x0C;     // the error info sent before closing (0: none)
   uint32_t early_authorization = 0;   // HYBRID_EX: what the Early User Authorization Result says
+  uint32_t password_status = 0;    // NLA: the right password is refused with this NTSTATUS (STATUS_PASSWORD_EXPIRED...)
   std::string user = "alice", domain = "CORP", password = "S3cret!";
   // Damage: the server message (counting from the first after the TLS handshake) to damage, how, and the connection is closed after it.
   int damage_index = -1;
@@ -844,6 +845,7 @@ struct RdpServer final : fakenet::IPeer {
     if (nla) {
       const ConstByteView key = CredSspClient::subject_public_key(ConstByteView(pki.server_der.data(), pki.server_der.size()));
       credssp = std::make_unique<credssp_test::CredSspTestServer>(config.user, config.domain, config.password, Bytes(key.data(), key.data() + key.size()));
+      credssp->password_status = config.password_status;
     }
   }
 
@@ -1839,7 +1841,38 @@ struct RdpServer final : fakenet::IPeer {
   }
 };
 
+// A KDC or a password service (krb_test's) behind a TCP connection: RFC 4120 7.2.2's four-byte length before each message.
+struct KdcPeer final : fakenet::IPeer {
+  krb_test::FakeKdc* kdc = nullptr;
+  krb_test::FakeKpasswd* kpasswd = nullptr;
+  std::vector<uint8_t> got;
+  bool on_data(const std::vector<uint8_t>& data, std::vector<uint8_t>& out) override {
+    got.insert(got.end(), data.begin(), data.end());
+    if (got.size() < 4) return true;
+    const size_t n = size_t(got[0]) << 24 | size_t(got[1]) << 16 | size_t(got[2]) << 8 | got[3];
+    if (got.size() < 4 + n) return true;
+    const Bytes request(got.begin() + 4, got.begin() + 4 + long(n));
+    const Bytes answer = kpasswd ? kpasswd->handle(request) : kdc->handle(request);
+    const size_t m = answer.size();
+    out.insert(out.end(), {uint8_t(m >> 24), uint8_t(m >> 16), uint8_t(m >> 8), uint8_t(m)});
+    out.insert(out.end(), answer.begin(), answer.end());
+    return false;
+  }
+};
+
 struct Host final : ISessionHost {
+  std::vector<std::string> new_passwords;   // the answers to the password-change questions
+  std::vector<std::string> refusals;        // what each password-change question said
+  int password_asked = 0;
+  bool ask_new_password(const PasswordChangeQuestion& q, String* out) override {
+    refusals.emplace_back(q.refusal.data(), q.refusal.size());
+    if (size_t(password_asked) >= new_passwords.size()) {
+      ++password_asked;
+      return false;
+    }
+    const std::string& p = new_passwords[size_t(password_asked++)];
+    return out->assign(StringView(p.data(), p.size()));
+  }
   std::vector<std::pair<std::string, std::string>> answers;   // (user, password) for each question
   int asked = 0, identity_asked = 0, changes = 0;
   bool asked_failed = false;
@@ -1883,6 +1916,7 @@ struct Run {
   uint32_t cursor_w = 0, cursor_h = 0, cursor_hot = 0;
   bool cursor_hidden = true, have_cursor = false, bell = false;
   std::vector<std::pair<std::string, Config>> extra;   // more servers: "host:port" and how they behave
+  krb_test::TestDomain* domain = nullptr;   // the domain's KDC at test:88 and its password service at test:464 (the realm of rdp.test)
   std::vector<std::string> connects;
   uint32_t session_id = 0, redirections = 0, reconnections = 0, method = 0, level = 0;
 };
@@ -1915,6 +1949,22 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
         server->license_key = g_rsa;
         return std::unique_ptr<fakenet::IPeer>(std::move(server));
       });
+    }
+    if (run.domain) {
+      run.domain->kdc.now = int64_t(test_time(nullptr));
+      // (found first by the computer's DNS domain for "CORP"; once the KDC names its realm, by that realm's name)
+      for (const char* host : {"test", "corp.example.com"}) {
+        net.serve(std::string(host) + ":88", [&run]() {
+          auto peer = std::make_unique<KdcPeer>();
+          peer->kdc = &run.domain->kdc;
+          return std::unique_ptr<fakenet::IPeer>(std::move(peer));
+        });
+        net.serve(std::string(host) + ":464", [&run]() {
+          auto peer = std::make_unique<KdcPeer>();
+          peer->kpasswd = &run.domain->kpasswd;
+          return std::unique_ptr<fakenet::IPeer>(std::move(peer));
+        });
+      }
     }
     run.host.session = session.get();
     SessionSettings settings;
@@ -2178,6 +2228,74 @@ void test_nla() {
     run_session(refused, config);
     CHECK(refused.error == SessionError::ServerDenied);
     CHECK(run.a.live == 0 && refused.a.live == 0);
+  }
+}
+
+// An expired password (MS-CSSP's errorCode STATUS_PASSWORD_EXPIRED, or the domain's KDC_ERR_KEY_EXPIRED): changed through the domain's
+// password service and the sign-in made again with the new one; refused by the domain's rules and asked again; no domain to change it.
+void test_expired_password() {
+  {   // The KDC says the password has expired: the new one is set through kpasswd, then NTLM signs in with it (no ticket for rdp.test).
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    krb_test::TestDomain domain;
+    domain.kdc.users["alice"].error = 23;   // KDC_ERR_KEY_EXPIRED
+    domain.kpasswd.min_length = 8;
+    domain.kpasswd.complex = true;
+    run.domain = &domain;
+    run.host.new_passwords = {"short", "N3w-Passw0rd"};
+    Config config;
+    config.select = 2;
+    config.reactivate = false;
+    config.exercise = false;
+    config.password = "N3w-Passw0rd";   // (the server knows the new one)
+    run_session(run, config);
+    if (!run.results.error.empty()) printf("  server: %s\n", run.results.error.c_str());
+    CHECK(run.host.password_asked == 2 && run.host.asked == 0 && run.host.refusals.size() == 2 && run.host.refusals[0].empty());
+    CHECK(run.host.refusals.size() == 2 && run.host.refusals[1].find("at least 8 characters") != std::string::npos);
+    CHECK(domain.kpasswd.requests == 2 && domain.kdc.users["alice"].password == "N3w-Passw0rd" && domain.kdc.users["alice"].error == 0);
+    CHECK(run.results.nla_done && run.results.nla_password == "N3w-Passw0rd" && run.error == SessionError::None);
+    CHECK(run.a.live == 0);
+  }
+  {   // The server says so (NTLM): the same change through the domain's KDC, then the new password.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    krb_test::TestDomain domain;
+    domain.kdc.services.erase("TERMSRV/rdp.corp.example.com");
+    run.domain = &domain;
+    run.host.new_passwords = {"N3w-Passw0rd"};
+    Config config;
+    config.select = 2;
+    config.reactivate = false;
+    config.exercise = false;
+    config.password_status = 0xC0000224;   // STATUS_PASSWORD_MUST_CHANGE
+    run_session(run, config);
+    CHECK(run.host.password_asked == 1 && domain.kpasswd.requests == 1 && domain.kdc.users["alice"].password == "N3w-Passw0rd");
+    // (this test server knows only the old password: the new one is refused there, the sign-in is asked for, and the user gives up)
+    CHECK(run.host.asked == 1 && run.host.asked_failed && run.error == SessionError::AuthenticationFailed);
+    CHECK(run.a.live == 0);
+  }
+  {   // No domain to change it through: the user is told to change it on the remote computer, and not asked for a new one.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.new_passwords = {"N3w-Passw0rd"};
+    Config config;
+    config.select = 2;
+    config.password_status = 0xC0000071;   // STATUS_PASSWORD_EXPIRED
+    run_session(run, config);
+    CHECK(run.host.password_asked == 0 && run.error == SessionError::ServerDenied && run.detail.find("on the remote computer") != std::string::npos);
+    CHECK(run.a.live == 0);
+  }
+  {   // The user cancels the change.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    krb_test::TestDomain domain;
+    domain.kdc.users["alice"].error = 23;
+    run.domain = &domain;
+    Config config;
+    config.select = 2;
+    run_session(run, config);
+    CHECK(run.host.password_asked == 1 && domain.kpasswd.requests == 0 && run.error == SessionError::NoCredentials);
+    CHECK(run.a.live == 0);
   }
 }
 
@@ -2942,6 +3060,7 @@ int main() {
   test_graphics();
   printf("network level authentication\n");
   test_nla();
+  test_expired_password();
   printf("licensing\n");
   test_licensing();
   printf("refusals\n");

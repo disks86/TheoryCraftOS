@@ -131,6 +131,13 @@ struct IdentityQuestion {
                                        // holds what it sent and `fingerprint` is of the key; nothing could vouch for it
 };
 
+// The user's password has expired and the domain can change it: a new password is asked for (typed twice). `refusal` says, in plain words,
+// why the last new password was not taken (empty the first time).
+struct PasswordChangeQuestion {
+  StringView user, domain;
+  StringView refusal;
+};
+
 // What a session needs of the program that shows it. Called on the session's thread.
 class ISessionHost {
  public:
@@ -142,6 +149,13 @@ class ISessionHost {
   virtual bool ask_credentials(CredentialFields fields, bool failed, Credentials* credentials) = 0;
   // The server's identity could not be checked (see IdentityQuestion). Blocks until the user answers; true to go on with this server.
   virtual bool ask_identity(const IdentityQuestion& question) = 0;
+  // The password has expired (see PasswordChangeQuestion): the new one in `new_password`. Blocks until the user answers; false if they
+  // cancelled, or if the host cannot ask (the default).
+  virtual bool ask_new_password(const PasswordChangeQuestion& question, String* new_password) {
+    (void)question;
+    (void)new_password;
+    return false;
+  }
 
  protected:
   ~ISessionHost() = default;
@@ -386,6 +400,9 @@ class RemoteSession {
   // Asks the user (through the host) for credentials of the kind given; false (and the session failed with NoCredentials) if they
   // cancelled. `failed`: the last ones were refused.
   bool ask_credentials(CredentialFields fields, bool failed);
+  // Asks the user for a new password to replace an expired one (see ISessionHost::ask_new_password); false (and the session failed with
+  // NoCredentials) if they cancelled or the host cannot ask.
+  bool ask_new_password(StringView refusal, String* new_password);
   // The input queued for sending: taken one at a time.
   bool next_input(InputEvent* out);
   bool take_outgoing_clipboard(String* out);

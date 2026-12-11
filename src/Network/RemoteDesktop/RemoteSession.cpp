@@ -595,6 +595,14 @@ bool RemoteSession::ask_credentials(CredentialFields fields, bool failed) {
   return true;
 }
 
+bool RemoteSession::ask_new_password(StringView refusal, String* new_password) {
+  const SessionState before = state();
+  const PasswordChangeQuestion question{credentials_.user.view(), credentials_.domain.view(), refusal};
+  if (!host_iface_.ask_new_password(question, new_password) || cancelled()) return fail(SessionError::NoCredentials);
+  set_state(before);
+  return true;
+}
+
 bool RemoteSession::next_input(InputEvent* out) {
   kernel::ScopedMutex lock(mutex_);
   if (input_head_ >= input_.count()) return false;
