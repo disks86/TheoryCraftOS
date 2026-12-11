@@ -27,6 +27,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpOrders.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpPersistentCache.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpRedirection.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
@@ -363,6 +364,16 @@ void RdpSession::protocol_main() {
       fail(SessionError::OutOfMemory);
       return;
     }
+  // The pictures kept between sessions, in a file named after the server asked for (Rdp/RdpPersistentCache.hpp): only with the system's files.
+  if (environment().files) {
+    store_ = UniquePointer<PersistentBitmapStore>::make(allocator(), allocator(), *environment().files, settings().host,
+                                                        settings().port ? settings().port : uint16_t{3389});
+    if (!store_) [[unlikely]] {
+      fail(SessionError::OutOfMemory);
+      return;
+    }
+    orders_->set_persistent_store(store_.get());
+  }
   uint32_t redirections = 0, attempts = 0;
   for (;;) {
     const Outcome outcome = connect_and_run();
@@ -429,7 +440,16 @@ bool RdpSession::reset_connection() {
     channels_ = UniquePointer<RdpChannelSet>();
     return fail(SessionError::OutOfMemory);
   }
+  if (channels_->graphics()) channels_->graphics()->set_persistent_store(store_.get());
   return true;
+}
+
+void RdpSession::save_persistent() {
+  if (!store_) return;
+  List<PersistentBitmapStore::Item> items(allocator());
+  GraphicsPipeline* gfx = channels_ ? channels_->graphics() : nullptr;
+  if (!orders_->persistent_items(&items) || (gfx && !gfx->persistent_items(&items))) [[unlikely]] return;
+  (void)store_->save(items.view(), DrawingOrders::kPersistentLimits);   // (a cache that could not be kept costs only the next session's time)
 }
 
 bool RdpSession::network_failure() const {
@@ -468,6 +488,7 @@ RdpSession::Outcome RdpSession::connect_and_run() {
   if (ok) {
     set_state(SessionState::Starting);
     (void)run();
+    save_persistent();
   }
   if (redirect_ && !cancelled()) return Outcome::Redirect;
   if (lost_ && !cancelled()) return Outcome::Lost;
@@ -1514,7 +1535,8 @@ bool RdpSession::send_confirm_active() {
       // The drawing orders (Rdp/RdpOrders.hpp) and their caches: revision 2 bitmap caches when the server's Bitmap Cache Host Support asks.
       capability(&caps, kCapOrder, &count, [&](ByteBuffer* b) { return DrawingOrders::write_order_capability(b); }) &&
       (caps_->bitmap_cache_rev2
-           ? capability(&caps, DrawingOrders::kCapBitmapCacheRev2, &count, [&](ByteBuffer* b) { return DrawingOrders::write_bitmap_cache_rev2(b); })
+           ? capability(&caps, DrawingOrders::kCapBitmapCacheRev2, &count,
+                        [&](ByteBuffer* b) { return DrawingOrders::write_bitmap_cache_rev2(b, orders_->persistent()); })
            : capability(&caps, kCapBitmapCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_bitmap_cache(b, bpp); })) &&
       capability(&caps, kCapPointer, &count, [&](ByteBuffer* b) { return b->put16(1) && b->put16(kPointerCacheSize) && b->put16(kPointerCacheSize); }) &&
       capability(&caps, kCapInput, &count, [&](ByteBuffer* b) {
@@ -1524,6 +1546,7 @@ bool RdpSession::send_confirm_active() {
       capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return DrawingOrders::write_brush(b); }) &&
       capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_glyph_cache(b); }) &&
       capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_offscreen_cache(b); }) &&
+      capability(&caps, DrawingOrders::kCapDrawNineGridCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_draw_nine_grid_cache(b); }) &&
       capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
@@ -1558,8 +1581,8 @@ bool RdpSession::send_data_pdu(uint8_t type, ConstByteView body) {
 }
 
 bool RdpSession::send_finalization() {
-  // Synchronize, Control (Cooperate), Control (Request Control), the Persistent Key List with the revision 2 bitmap caches (empty: nothing is
-  // kept on disk), Font List (2.2.1.14 - 2.2.1.18).
+  // Synchronize, Control (Cooperate), Control (Request Control), the Persistent Key List with the revision 2 bitmap caches (the keys of the
+  // pictures kept on disk; not in a deactivation-reactivation, 2.2.1.17), Font List (2.2.1.14 - 2.2.1.18).
   const uint8_t sync[] = {1, 0, static_cast<uint8_t>(server_channel_), static_cast<uint8_t>(server_channel_ >> 8)};
   const uint8_t cooperate[] = {4, 0, 0, 0, 0, 0, 0, 0};
   const uint8_t request[] = {1, 0, 0, 0, 0, 0, 0, 0};
@@ -1567,10 +1590,14 @@ bool RdpSession::send_finalization() {
   if (!send_data_pdu(kPdu2Synchronize, ConstByteView(sync, sizeof sync)) || !send_data_pdu(kPdu2Control, ConstByteView(cooperate, sizeof cooperate)) ||
       !send_data_pdu(kPdu2Control, ConstByteView(request, sizeof request)))
     return false;
-  if (caps_->bitmap_cache_rev2) {
-    ByteBuffer keys(allocator());
-    if (!DrawingOrders::write_persistent_key_list(&keys)) [[unlikely]] return fail(SessionError::OutOfMemory);
-    if (!send_data_pdu(DrawingOrders::kPdu2PersistentKeyList, keys.view())) return false;
+  if (caps_->bitmap_cache_rev2 && !ever_activated_) {
+    if (!orders_->prepare_persistent_keys()) [[unlikely]] return fail(SessionError::OutOfMemory);
+    const uint32_t pdus = orders_->persistent_key_pdus();
+    for (uint32_t i = 0; i < pdus; ++i) {
+      ByteBuffer keys(allocator());
+      if (!orders_->write_persistent_key_list(i, &keys)) [[unlikely]] return fail(SessionError::OutOfMemory);
+      if (!send_data_pdu(DrawingOrders::kPdu2PersistentKeyList, keys.view())) return false;
+    }
   }
   return send_data_pdu(kPdu2FontList, ConstByteView(fonts, sizeof fonts));
 }

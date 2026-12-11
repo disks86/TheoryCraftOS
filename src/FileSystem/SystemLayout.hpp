@@ -74,6 +74,9 @@ inline constexpr const char* kFileTransferEdits = "/AppStore/FileTransfer/Edit";
 inline constexpr const char* kRemoteDesktopFolder = "/AppStore/RemoteDesktop";
 inline constexpr const char* kRemoteDesktopSettings = "/AppStore/RemoteDesktop/settings.txt";
 inline constexpr const char* kRemoteDesktopSettingsNew = "/AppStore/RemoteDesktop/settings.txt.new";   // (written first, then put in its place)
+// The pictures RDP servers asked to be kept between sessions (the persistent bitmap caches), one file per server: <host>_<port>.cache
+// (network::remote::rdp::PersistentBitmapStore).
+inline constexpr const char* kRemoteDesktopBitmapCache = "/AppStore/RemoteDesktop/BitmapCache";
 
 // The VPN connections the user set up, their secrets (encrypted under the user's master password) and the VPN servers whose identity was
 // accepted (the "Vpn" application's folder in the AppStore; network::vpn::VpnProfiles).

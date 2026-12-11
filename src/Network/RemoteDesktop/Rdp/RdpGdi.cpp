@@ -145,7 +145,7 @@ Brush Brush::solid(uint32_t color) {
 
 uint32_t rop3(uint8_t rop, uint32_t d, uint32_t s, uint32_t p) { return GenericRop(rop)(d, s, p); }
 
-Rasterizer::Rasterizer(allocators::IAllocator& allocator) : scratch_(allocator), edges_(allocator), crossings_(allocator) {}
+Rasterizer::Rasterizer(allocators::IAllocator& allocator) : scratch_(allocator), columns_(allocator), rows_(allocator), edges_(allocator), crossings_(allocator) {}
 
 bool Rasterizer::blit(Target& target, const Rect& rect, const Rect& clip, uint8_t rop, const Source* source, const Brush& brush, bool transparent,
                       Rect* drawn) {
@@ -370,6 +370,98 @@ void Rasterizer::glyph(Target& target, int32_t x, int32_t y, uint32_t cx, uint32
     }
   }
   unite(drawn, r);
+}
+
+// --- NineGrid -----------------------------------------------------------------------------------------------------------------------------
+
+bool Rasterizer::nine_grid_axis(List<int32_t>* table, int32_t first, uint32_t source, uint32_t shown, uint32_t before, uint32_t after, bool tile,
+                                bool true_size) {
+  table->clear();
+  if (!table->resize(shown)) [[unlikely]] return false;
+  ArrayView<int32_t> t = table->view();
+  if (true_size) {
+    for (uint32_t i = 0; i < shown; ++i) t[i] = i < source ? first + static_cast<int32_t>(i) : -1;
+    return true;
+  }
+  // Borders wider than the source part, then than the destination, shrink in proportion.
+  const uint64_t borders = uint64_t{before} + after;
+  if (borders > source) {
+    before = static_cast<uint32_t>(uint64_t{source} * before / borders);
+    after = source - before;
+  }
+  uint32_t shown_before = before, shown_after = after;
+  if (uint64_t{before} + after > shown) {
+    shown_before = static_cast<uint32_t>(uint64_t{shown} * before / (uint64_t{before} + after));
+    shown_after = shown - shown_before;
+  }
+  const uint32_t middle_source = source - before - after, middle_shown = shown - shown_before - shown_after;
+  for (uint32_t i = 0; i < shown_before; ++i)   // (the pixel under each shown pixel's centre)
+    t[i] = first + static_cast<int32_t>((2 * uint64_t{i} + 1) * before / (2 * uint64_t{shown_before}));
+  for (uint32_t j = 0; j < shown_after; ++j)
+    t[shown - shown_after + j] = first + static_cast<int32_t>(source - after + (2 * uint64_t{j} + 1) * after / (2 * uint64_t{shown_after}));
+  for (uint32_t j = 0; j < middle_shown; ++j) {
+    int32_t v = -1;
+    if (middle_source != 0)
+      v = first + static_cast<int32_t>(before + (tile ? j % middle_source : static_cast<uint32_t>((2 * uint64_t{j} + 1) * middle_source / (2 * uint64_t{middle_shown}))));
+    t[shown_before + j] = v;
+  }
+  return true;
+}
+
+bool Rasterizer::nine_grid(Target& target, ArrayView<const uint32_t> bitmap, uint32_t width, uint32_t height, const Rect& part, const Rect& dest,
+                           const NineGridInfo& info, const Rect& clip, Rect* drawn) {
+  if (!target.valid() || bitmap.size() < uint64_t{width} * height) [[unlikely]] return true;
+  const Rect s = intersect(part, Rect{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)});
+  const Rect r = intersect(intersect(dest, clip), target.bounds());
+  if (s.empty() || dest.empty() || r.empty()) return true;
+  const uint32_t dw = static_cast<uint32_t>(int64_t{dest.right} - dest.left), dh = static_cast<uint32_t>(int64_t{dest.bottom} - dest.top);
+  const bool tile = (info.flags & NineGridInfo::kTile) != 0, true_size = (info.flags & NineGridInfo::kTrueSize) != 0;
+  if (!nine_grid_axis(&columns_, s.left, static_cast<uint32_t>(s.right - s.left), dw, info.left_width, info.right_width, tile, true_size) ||
+      !nine_grid_axis(&rows_, s.top, static_cast<uint32_t>(s.bottom - s.top), dh, info.top_height, info.bottom_height, tile, true_size)) [[unlikely]]
+    return false;
+  if (info.flags & NineGridInfo::kMustFlip) {   // (mirrored left to right)
+    ArrayView<int32_t> c = columns_.view();
+    for (uint32_t i = 0, j = dw - 1; i < j; ++i, --j) {
+      const int32_t t = c[i];
+      c[i] = c[j];
+      c[j] = t;
+    }
+  }
+  // The composition, chosen once (per-pixel alpha first, as GDI's DrvNineGrid checks it first).
+  const uint32_t mode = (info.flags & NineGridInfo::kPerPixelAlpha) ? 2u : (info.flags & NineGridInfo::kTransparent) ? 1u : 0u;
+  const uint32_t key = info.transparent & 0xFFFFFF;
+  const ArrayView<const int32_t> columns = columns_.view().subview(uint64_t(r.left - dest.left), uint64_t(r.right - r.left));
+  const ArrayView<const int32_t> rows = rows_.view().subview(uint64_t(r.top - dest.top), uint64_t(r.bottom - r.top));
+  Rect touched;
+  for (int32_t y = r.top; y < r.bottom; ++y) {
+    const int32_t sy = rows[uint64_t(y - r.top)];
+    if (sy < 0) continue;
+    const ArrayView<const uint32_t> line = bitmap.subview(uint64_t(sy) * width, width);
+    ArrayView<uint32_t> out = target.pixels.subview(uint64_t(y) * target.width + uint32_t(r.left), uint64_t(r.right - r.left));
+    for (uint64_t i = 0; i < columns.size(); ++i) {
+      const int32_t sx = columns[i];
+      if (sx < 0) continue;
+      const uint32_t p = line[uint32_t(sx)];
+      if (mode == 0) {
+        out[i] = p | kOpaque;
+      } else if (mode == 1) {
+        out[i] = (p & 0xFFFFFF) == key ? out[i] : (p | kOpaque);
+      } else {
+        // AlphaBlend with AC_SRC_ALPHA: D = S + D (255 - As) / 255 per channel (S premultiplied; clamped should it not be).
+        const uint32_t inverse = 255 - (p >> 24), d = out[i];
+        uint32_t result = kOpaque;
+        for (uint32_t shift = 0; shift < 24; shift += 8) {
+          const uint32_t t = ((d >> shift) & 0xFF) * inverse + 128;
+          const uint32_t v = ((p >> shift) & 0xFF) + ((t + (t >> 8)) >> 8);
+          result |= (v < 255 ? v : 255) << shift;
+        }
+        out[i] = result;
+      }
+    }
+    unite(&touched, Rect{r.left, y, r.right, y + 1});
+  }
+  unite(drawn, touched);
+  return true;
 }
 
 }  // namespace network::remote::rdp::gdi

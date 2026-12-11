@@ -30,6 +30,14 @@
 //  - ellipse(): the ellipse inscribed in a rectangle (right and bottom exclusive, as GDI's Ellipse), filled (the pixels whose centres lie in
 //    it) or outlined (those of them with a 4-neighbour outside).
 //  - glyph(): a 1-bit glyph (rows padded to a byte, the most significant bit leftmost) whose set bits take the brush.
+//  - nine_grid(): a NineGrid bitmap (MS-RDPEGDI 2.2.2.2.1.3.4.1, 4.4) drawn into a rectangle as Windows' DrawNineGrid (DrvNineGrid) does: the
+//    four corners keep their size, the top and bottom edges are stretched or tiled across, the left and right ones down, the centre both
+//    ways (DSDNG_TILE tiles the edges and the centre, from their first pixel; otherwise they are stretched, each shown pixel taking the
+//    source pixel under its centre, as StretchBlt's COLORONCOLOR mode). A destination narrower or lower than the two borders shrinks them
+//    in proportion, as does a source part smaller than its borders. DSDNG_TRUESIZE draws the source part unscaled from the top left,
+//    clipped to the rectangle; DSDNG_MUSTFLIP mirrors the result left to right. The pixels are composed with AlphaBlend's per-pixel alpha
+//    (the source premultiplied: D = S + D (255 - As) / 255) with DSDNG_PERPIXELALPHA, with TransparentBlt (the transparent colour left out)
+//    with DSDNG_TRANSPARENT, else copied.
 // Pixels are 0xAARRGGBB; alpha is always written as 0xFF (the raster operations act on the colour bits).
 #pragma once
 #include "Allocators/IAllocator.hpp"
@@ -77,6 +85,14 @@ struct Source {
   int32_t x = 0, y = 0;
 };
 
+// NINEGRID_BITMAP_INFO: the DSDNG_* flags, the borders' sizes and the transparent colour (0xRRGGBB).
+struct NineGridInfo {
+  static constexpr uint32_t kStretch = 0x01, kTile = 0x02, kPerPixelAlpha = 0x04, kTransparent = 0x08, kMustFlip = 0x10, kTrueSize = 0x20;
+  uint32_t flags = 0;
+  uint32_t left_width = 0, right_width = 0, top_height = 0, bottom_height = 0;
+  uint32_t transparent = 0;
+};
+
 // The ternary raster operation `rop` on one value of each operand, bit by bit (the generic evaluator; for the tests and the rare codes).
 uint32_t rop3(uint8_t rop, uint32_t d, uint32_t s, uint32_t p);
 // The ROP3 code of a binary raster operation (R2_BLACK 1 ... R2_WHITE 16; the pen or brush is the pattern).
@@ -109,6 +125,11 @@ class Rasterizer {
   // nothing is drawn if it holds less.
   void glyph(Target& target, int32_t x, int32_t y, uint32_t cx, uint32_t cy, ConstByteView bits, const Brush& brush, const Rect& clip, Rect* drawn);
 
+  // The part `part` of `bitmap` (`width` x `height` premultiplied 0xAARRGGBB pixels) drawn into `dest` with the NineGrid transformation of
+  // `info`, clipped to `clip` and the target. False if memory ran out (nothing drawn).
+  [[nodiscard]] bool nine_grid(Target& target, ArrayView<const uint32_t> bitmap, uint32_t width, uint32_t height, const Rect& part, const Rect& dest,
+                               const NineGridInfo& info, const Rect& clip, Rect* drawn);
+
   // The pixels [*x0, *x1) of row y inside the ellipse inscribed in `box`; false if the row has none.
   static bool ellipse_span(const Rect& box, int32_t y, int32_t* x0, int32_t* x1);
 
@@ -124,7 +145,12 @@ class Rasterizer {
   // Row y from x0 to x1 (clipped already) with `rop` and the brush.
   void span(Target& target, int32_t y, int32_t x0, int32_t x1, uint8_t rop, const Brush& brush, bool transparent, Rect* drawn);
 
+  // One axis of a NineGrid: for each shown pixel the source pixel (-1: none).
+  [[nodiscard]] static bool nine_grid_axis(List<int32_t>* table, int32_t first, uint32_t source, uint32_t shown, uint32_t before, uint32_t after,
+                                           bool tile, bool true_size);
+
   List<uint32_t> scratch_;
+  List<int32_t> columns_, rows_;
   List<Edge> edges_;
   List<Crossing> crossings_;
 };

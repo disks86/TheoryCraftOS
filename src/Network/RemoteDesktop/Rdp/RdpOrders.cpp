@@ -34,15 +34,19 @@ constexpr uint8_t kStandard = 0x01, kSecondary = 0x02, kBounds = 0x04, kTypeChan
 // Primary order types (2.2.2.2.1.1.2).
 constexpr uint8_t kDstBlt = 0x00, kPatBlt = 0x01, kScrBlt = 0x02, kLineTo = 0x09, kOpaqueRect = 0x0A, kSaveBitmap = 0x0B, kMemBlt = 0x0D, kMem3Blt = 0x0E,
                   kMultiDstBlt = 0x0F, kMultiPatBlt = 0x10, kMultiScrBlt = 0x11, kMultiOpaqueRect = 0x12, kFastIndex = 0x13, kPolygonSc = 0x14,
-                  kPolygonCb = 0x15, kPolyline = 0x16, kFastGlyph = 0x18, kEllipseSc = 0x19, kEllipseCb = 0x1A, kGlyphIndex = 0x1B;
-// The field flag bytes of each order type (one bit per field: ceil((fields + 1) / 8)); 0 for the types this end does not take (DrawNineGrid
-// 0x07 and MultiDrawNineGrid 0x08 were not offered, the others do not exist).
-constexpr uint8_t kFieldBytes[32] = {1, 2, 1, 0, 0, 0, 0, 0, 0, 2, 1, 1, 0, 2, 3, 1, 2, 2, 2, 2, 1, 2, 1, 0, 2, 1, 2, 3, 0, 0, 0, 0};
+                  kPolygonCb = 0x15, kPolyline = 0x16, kFastGlyph = 0x18, kEllipseSc = 0x19, kEllipseCb = 0x1A, kGlyphIndex = 0x1B,
+                  kDrawNineGrid = 0x07, kMultiDrawNineGrid = 0x08;
+// The field flag bytes of each order type (one bit per field: ceil((fields + 1) / 8)); 0 for the types that do not exist.
+constexpr uint8_t kFieldBytes[32] = {1, 2, 1, 0, 0, 0, 0, 1, 1, 2, 1, 1, 0, 2, 3, 1, 2, 2, 2, 2, 1, 2, 1, 0, 2, 1, 2, 3, 0, 0, 0, 0};
 
 // Secondary order types (2.2.2.2.1.2.1.1) and alternate secondary order types (2.2.2.2.1.3.1.1).
 constexpr uint8_t kCacheBitmap = 0x00, kCacheColorTable = 0x01, kCacheBitmapCompressed = 0x02, kCacheGlyph = 0x03, kCacheBitmapRev2 = 0x04,
                   kCacheBitmapCompressedRev2 = 0x05, kCacheBrush = 0x07, kCacheBitmapRev3 = 0x08;
-constexpr uint8_t kSwitchSurface = 0x00, kCreateOffscreenBitmap = 0x01, kFrameMarker = 0x0D;
+constexpr uint8_t kSwitchSurface = 0x00, kCreateOffscreenBitmap = 0x01, kStreamBitmapFirst = 0x02, kStreamBitmapNext = 0x03, kCreateNineGridBitmap = 0x04,
+                  kFrameMarker = 0x0D;
+// Stream bitmaps (2.2.2.2.1.3.5): BitmapFlags and BitmapType.
+constexpr uint8_t kStreamEnd = 0x01, kStreamCompressed = 0x02, kStreamRev2 = 0x04;
+constexpr uint16_t kStreamNineGrid = 0x0001;
 
 // Glyph flAccel bits and the fragment entries (2.2.2.2.1.1.2.13).
 constexpr uint8_t kSoVertical = 0x04, kSoReversed = 0x08, kSoCharIncEqualBmBase = 0x20;
@@ -97,6 +101,30 @@ uint32_t four_byte_unsigned(ByteReader& r) {
 }
 
 // The bits per pixel of a CBR2_*/CBR23_* or BMF_* identifier (0: none).
+// A Delta-Encoded Rectangles list (2.2.2.2.1.1.1.5) of `entries` rectangles into `out` (kMaxDeltaRects of them). False if it is not valid.
+bool delta_rects(ConstByteView list, uint32_t entries, gdi::Rect* out) {
+  if (entries > kMaxDeltaRects) [[unlikely]] return false;
+  ByteReader r(list);
+  const ConstByteView zero = r.take((entries + 1) / 2);
+  if (!r.ok()) [[unlikely]] return false;
+  int32_t l = 0, t = 0, w = 0, h = 0, v = 0;
+  for (uint32_t i = 0; i < entries; ++i) {
+    const uint32_t flags = (i & 1) ? zero[i / 2] & 0x0F : zero[i / 2] >> 4;
+    if (!(flags & 0x8)) {
+      if (!read_delta(r, &v)) [[unlikely]] return false;
+      l += v;
+    }
+    if (!(flags & 0x4)) {
+      if (!read_delta(r, &v)) [[unlikely]] return false;
+      t += v;
+    }
+    if (!(flags & 0x2) && !read_delta(r, &w)) [[unlikely]] return false;
+    if (!(flags & 0x1) && !read_delta(r, &h)) [[unlikely]] return false;
+    out[i] = rect_of(l, t, w, h);
+  }
+  return true;
+}
+
 uint32_t bpp_of_id(uint32_t id, uint32_t session_bpp) {
   switch (id) {
     case 3: return 8;
@@ -234,6 +262,16 @@ struct DrawingOrders::State {
     Bytes data;
   };
   Fast fast_index, fast_glyph;
+  struct {
+    int32_t src[4] = {};   // srcLeft, srcTop, srcRight, srcBottom
+    uint16_t bitmap_id = 0;
+  } draw_nine_grid;
+  struct {
+    int32_t src[4] = {};
+    uint16_t bitmap_id = 0;
+    uint8_t entries = 0;
+    Bytes list;
+  } multi_draw_nine_grid;
 };
 
 // The fields of one primary order: present or not by the field flags, coordinates absolute or as deltas.
@@ -308,7 +346,8 @@ bool DrawingOrders::write_order_capability(ByteBuffer* b) {
   // TS_ORDER_CAPABILITYSET (MS-RDPBCGR 2.2.7.1.3). orderSupport: the TS_NEG_*_INDEX entries of the orders drawn here. 0x0A (OpaqueRect),
   // 0x0D and 0x0E (MemBlt and Mem3Blt with the revision 2 bitmap caches) are set as mstsc and FreeRDP set them.
   uint8_t support[32] = {};
-  static constexpr uint8_t kSupported[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x08, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x10,
+  // TS_NEG_DRAWNINEGRID_INDEX 0x07 and TS_NEG_MULTI_DRAWNINEGRID_INDEX 0x09 with the DrawNineGrid Cache capability set.
+  static constexpr uint8_t kSupported[] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0D, 0x0E, 0x0F, 0x10,
                                            0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x18, 0x19, 0x1A, 0x1B};
   for (uint8_t index : kSupported) support[index] = 1;
   // orderFlags: NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT | COLORINDEXSUPPORT | ORDERFLAGS_EXTRA_FLAGS (orderSupportExFlags is valid).
@@ -327,11 +366,16 @@ bool DrawingOrders::write_bitmap_cache(ByteBuffer* b, uint32_t bpp) {
   return ok;
 }
 
-bool DrawingOrders::write_bitmap_cache_rev2(ByteBuffer* b) {
-  // TS_BITMAPCACHE_CAPABILITYSET_REV2: no persistent keys, no waiting list; the cell caches' entries (not persistent: bit 31 clear).
-  bool ok = b->put16(0) && b->put8(0) && b->put8(kBitmapCaches);
-  for (uint32_t i = 0; i < 5; ++i) ok = ok && b->put32(i < kBitmapCaches ? kBitmapCacheEntries[i] : 0);
+bool DrawingOrders::write_bitmap_cache_rev2(ByteBuffer* b, bool persistent) {
+  // TS_BITMAPCACHE_CAPABILITYSET_REV2 (MS-RDPBCGR 2.2.7.1.4.2): CacheFlags (PERSISTENT_KEYS_EXPECTED_FLAG 0x0001 with a persistent store; no
+  // waiting list), Pad2, NumCellCaches, the TS_BITMAPCACHE_CELL_CACHE_INFOs (NumEntries, bit 31 k: persistent), Pad3.
+  bool ok = b->put16(persistent ? 0x0001 : 0) && b->put8(0) && b->put8(kBitmapCaches);
+  for (uint32_t i = 0; i < 5; ++i) ok = ok && b->put32(i < kBitmapCaches ? kBitmapCacheEntries[i] | (persistent ? 0x80000000u : 0) : 0);
   return ok && b->put_zeros(12);
+}
+
+bool DrawingOrders::write_draw_nine_grid_cache(ByteBuffer* b) {
+  return b->put32(2) /* DRAW_NINEGRID_SUPPORTED_REV2 */ && b->put16(kNineGridKilobytes) && b->put16(kNineGridEntries);
 }
 
 bool DrawingOrders::write_glyph_cache(ByteBuffer* b) {
@@ -345,9 +389,84 @@ bool DrawingOrders::write_brush(ByteBuffer* b) { return b->put32(2); }   // BRUS
 
 bool DrawingOrders::write_offscreen_cache(ByteBuffer* b) { return b->put32(1) && b->put16(kOffscreenKilobytes) && b->put16(kOffscreenEntries); }
 
-bool DrawingOrders::write_persistent_key_list(ByteBuffer* b) {
-  // numEntriesCache0-4, totalEntriesCache0-4 (all 0), bBitMask PERSIST_FIRST_PDU | PERSIST_LAST_PDU, Pad2, Pad3.
-  return b->put_zeros(20) && b->put8(0x01 | 0x02) && b->put8(0) && b->put16(0);
+bool DrawingOrders::prepare_persistent_keys() {
+  for (uint32_t c = 0; c < kBitmapCaches; ++c) offered_[c].clear();
+  if (!store_ || !rev2_ || !state_) return true;
+  if (!store_->load()) [[unlikely]] return false;
+  for (uint32_t c = 0; c < kBitmapCaches; ++c) {
+    if (!store_->list(static_cast<uint8_t>(c), static_cast<uint8_t>(bpp_), &offered_[c])) [[unlikely]] return false;
+    if (offered_[c].count() > kBitmapCacheEntries[c] && !offered_[c].resize(kBitmapCacheEntries[c])) [[unlikely]] return false;
+    // (the entries the keys name are read from disk when first drawn: whatever an earlier connection left in them is not theirs)
+    for (uint64_t i = 0; i < offered_[c].count(); ++i) bitmaps_[c].view()[i] = UniquePointer<Picture>();
+  }
+  return true;
+}
+
+uint32_t DrawingOrders::persistent_key_pdus() const {
+  uint64_t total = 0;
+  for (const List<uint32_t>& keys : offered_) total += keys.count();
+  return total == 0 ? 1 : static_cast<uint32_t>((total + kKeysPerPdu - 1) / kKeysPerPdu);
+}
+
+bool DrawingOrders::write_persistent_key_list(uint32_t pdu, ByteBuffer* b) const {
+  // numEntriesCache0-4 (this PDU's), totalEntriesCache0-4 (all PDUs'), bBitMask (PERSIST_PDU_FIRST 0x01, PERSIST_PDU_LAST 0x02), Pad2, Pad3,
+  // then the TS_BITMAPCACHE_PERSISTENT_LIST_ENTRYs (Key1: the low 32 bits, Key2: the high ones), cache 0's first.
+  const uint32_t pdus = persistent_key_pdus();
+  const uint64_t first = uint64_t{pdu} * kKeysPerPdu, end = first + kKeysPerPdu;
+  uint32_t here[5] = {}, total[5] = {};
+  uint64_t at = 0;
+  for (uint32_t c = 0; c < kBitmapCaches; ++c) {
+    const uint64_t n = offered_[c].count();
+    total[c] = static_cast<uint32_t>(n);
+    const uint64_t lo = first > at ? first : at, hi = end < at + n ? end : at + n;
+    here[c] = hi > lo ? static_cast<uint32_t>(hi - lo) : 0;
+    at += n;
+  }
+  bool ok = pdu < pdus;
+  for (uint32_t v : here) ok = ok && b->put16(v);
+  for (uint32_t v : total) ok = ok && b->put16(v);
+  ok = ok && b->put8(static_cast<uint8_t>((pdu == 0 ? 0x01 : 0) | (pdu + 1 == pdus ? 0x02 : 0))) && b->put8(0) && b->put16(0);
+  at = 0;
+  for (uint32_t c = 0; c < kBitmapCaches && ok; ++c) {
+    for (uint32_t index : offered_[c]) {
+      if (at >= first && at < end) {
+        const uint64_t key = store_->entry(index).key;
+        ok = ok && b->put32(static_cast<uint32_t>(key)) && b->put32(static_cast<uint32_t>(key >> 32));
+      }
+      ++at;
+    }
+  }
+  return ok;
+}
+
+bool DrawingOrders::persistent_items(List<PersistentBitmapStore::Item>* items) const {
+  for (uint32_t c = 0; c < kBitmapCaches; ++c) {
+    for (uint32_t i = 0; i < kBitmapCacheEntries[c] && i < bitmaps_[c].count(); ++i) {
+      const Picture* p = bitmaps_[c][i].get();
+      if (!p || !p->persistent || p->width == 0 || p->height == 0) continue;
+      PersistentBitmapStore::Item item;
+      item.key = p->key, item.stamp = p->stamp, item.pixels = p->pixels.view(), item.width = p->width, item.height = p->height;
+      item.space = static_cast<uint8_t>(c), item.bpp = static_cast<uint8_t>(bpp_);
+      if (!items->push_back(item)) [[unlikely]] return false;
+    }
+  }
+  return true;
+}
+
+// A picture of an earlier session the server named by its key (entry `index` of the cache), read from the store into the cache.
+const DrawingOrders::Picture* DrawingOrders::load_persistent(uint32_t cache, uint32_t index) {
+  if (!store_ || cache >= kBitmapCaches || index >= offered_[cache].count()) return nullptr;
+  const uint32_t entry = offered_[cache][index];
+  const PersistentBitmapStore::Entry& e = store_->entry(entry);
+  if (uint64_t{e.width} * e.height > kBitmapCellPixels[cache]) [[unlikely]] return nullptr;
+  UniquePointer<Picture> picture = UniquePointer<Picture>::make(allocator_, allocator_);
+  if (!picture || !picture->pixels.resize(uint64_t{e.width} * e.height)) [[unlikely]] return nullptr;
+  if (!store_->read(entry, picture->pixels.view())) [[unlikely]] return nullptr;
+  picture->width = e.width, picture->height = e.height, picture->indexed = bpp_ == 8;
+  picture->persistent = true, picture->key = e.key, picture->stamp = store_->next_stamp();
+  UniquePointer<Picture>* slot = bitmaps_[cache].get(index);
+  *slot = static_cast<UniquePointer<Picture>&&>(picture);
+  return slot->get();
 }
 
 // --- set-up -------------------------------------------------------------------------------------------------------------------------
@@ -356,7 +475,8 @@ DrawingOrders::DrawingOrders(allocators::IAllocator& allocator)
     : allocator_(allocator), gdi_(allocator), rfx_(allocator), bitmaps_{List<UniquePointer<Picture>>(allocator), List<UniquePointer<Picture>>(allocator),
                                                                          List<UniquePointer<Picture>>(allocator)},
       offscreen_(allocator), fragments_(allocator), mono_brushes_(allocator), color_brushes_(allocator), color_tables_(allocator), save_(allocator),
-      scratch_(allocator), scratch_bytes_(allocator), points_(allocator) {
+      scratch_(allocator), scratch_bytes_(allocator), points_(allocator),
+      offered_{List<uint32_t>(allocator), List<uint32_t>(allocator), List<uint32_t>(allocator)}, nine_grids_(allocator), stream_(allocator) {
   for (uint32_t i = 0; i < 256; ++i) identity_[i] = i;
 }
 
@@ -371,7 +491,13 @@ bool DrawingOrders::reset(uint32_t bpp, bool rev2, uint8_t glyph_support) {
   bpp_ = bpp;
   rev2_ = rev2;
   glyph_support_ = glyph_support;
+  stream_.clear();
+  streaming_ = stream_complete_ = false;
   if (keep) return true;
+  for (List<uint32_t>& keys : offered_) keys.clear();
+  nine_grids_.clear();
+  nine_grid_pixels_ = 0;
+  if (!nine_grids_.resize(kNineGridEntries)) [[unlikely]] return false;
   for (uint32_t i = 0; i < kBitmapCaches; ++i) {
     bitmaps_[i].clear();
     if (!bitmaps_[i].resize(uint64_t{kBitmapCacheEntries[i]} + 1)) [[unlikely]] return false;
@@ -405,6 +531,7 @@ bool DrawingOrders::has_bitmap(uint32_t cache, uint32_t index) const {
   const uint64_t slot = index == kWaitingListIndex ? kBitmapCacheEntries[cache] : index;
   return slot < bitmaps_[cache].count() && bool(bitmaps_[cache][slot]);
 }
+bool DrawingOrders::has_nine_grid(uint32_t id) const { return id < nine_grids_.count() && bool(nine_grids_[id]); }
 bool DrawingOrders::has_glyph(uint32_t cache, uint32_t index, uint16_t* unicode) const {
   if (cache >= kGlyphCaches || !glyphs_[cache] || index >= glyphs_[cache]->glyphs.count() || !glyphs_[cache]->glyphs[index].valid) return false;
   if (unicode) *unicode = glyphs_[cache]->glyphs[index].unicode;
@@ -874,9 +1001,47 @@ Status DrawingOrders::primary(ByteReader& r, uint8_t control, Context& c) {
       if (s.type == kFastIndex) return text(c, o.cache_id, accel, char_inc, brush, false, color(o.fore), bk, opaque, x, y, o.data.view());
       return fast_glyph(c, o.cache_id, brush, color(o.fore), bk, opaque, x, y, o.data.view());
     }
+    case kDrawNineGrid: {
+      auto& o = s.draw_nine_grid;
+      for (uint32_t i = 0; i < 4; ++i) f.coord(1 + i, o.src[i]);
+      f.u16(5, o.bitmap_id);
+      if (!r.ok()) [[unlikely]] return short_order();
+      return draw_nine_grid(c, o.bitmap_id, o.src[0], o.src[1], o.src[2], o.src[3], gdi::Rect{INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX});
+    }
+    case kMultiDrawNineGrid: {
+      auto& o = s.multi_draw_nine_grid;
+      for (uint32_t i = 0; i < 4; ++i) f.coord(1 + i, o.src[i]);
+      f.u16(5, o.bitmap_id);
+      f.u8(6, o.entries);
+      if (!f.bytes(7, 2, kMaxDeltaBytes, o.list)) [[unlikely]] return fail(Status::Corrupt, "a delta list that is too long");
+      if (!r.ok()) [[unlikely]] return short_order();
+      gdi::Rect clips[kMaxDeltaRects];
+      if (!delta_rects(o.list.view(), o.entries, clips)) [[unlikely]] return fail(Status::Corrupt, "a MultiDrawNineGrid with a delta list that is not valid");
+      for (uint32_t i = 0; i < o.entries; ++i) {
+        const Status st = draw_nine_grid(c, o.bitmap_id, o.src[0], o.src[1], o.src[2], o.src[3], clips[i]);
+        if (st != Status::Ok) [[unlikely]] return st;
+      }
+      return Status::Ok;
+    }
     default:
       return fail(Status::Corrupt, "a primary drawing order of a type that was not offered");
   }
+}
+
+// DrawNineGrid and MultiDrawNineGrid: the NineGrid bitmap's part from (srcLeft, srcTop) to (srcRight, srcBottom) (right and bottom
+// exclusive, as GDI's RECTL) into the order's bounds (inclusive; the destination rectangle of DrvNineGrid), clipped to `clip`.
+Status DrawingOrders::draw_nine_grid(Context& c, uint16_t id, int32_t src_left, int32_t src_top, int32_t src_right, int32_t src_bottom, const gdi::Rect& clip) {
+  const NineGrid* grid = id < nine_grids_.count() ? nine_grids_[id].get() : nullptr;
+  if (!grid) [[unlikely]] return fail(Status::Corrupt, "a DrawNineGrid of a NineGrid bitmap that is not cached");
+  gdi::Target t;
+  gdi::Rect* drawn;
+  if (!target(c, &t, &drawn)) [[unlikely]] return fail(Status::Corrupt, "drawing on an offscreen bitmap that is gone");
+  const State& s = *state_;
+  const gdi::Rect dest = inclusive(s.bounds[0], s.bounds[1], s.bounds[2], s.bounds[3]);
+  if (!gdi_.nine_grid(t, grid->pixels.view(), grid->width, grid->height, gdi::Rect{src_left, src_top, src_right, src_bottom}, dest, grid->info, clip, drawn))
+      [[unlikely]]
+    return Status::OutOfMemory;
+  return Status::Ok;
 }
 
 Status DrawingOrders::multi(Context& c, const Bytes& list, uint32_t entries, uint8_t rop, const gdi::Brush& brush, bool screen_source, int32_t left, int32_t top,
@@ -947,7 +1112,12 @@ Status DrawingOrders::mem_blt(Context& c, uint16_t cache_id, uint16_t cache_inde
     UniquePointer<Picture>* slot = bitmap_slot(cache, cache_index);
     if (slot) picture = slot->get();
   }
+  if (!picture && cache < kBitmapCaches) picture = load_persistent(cache, cache_index);   // (kept from an earlier session: read once)
   if (!picture) [[unlikely]] return fail(Status::Corrupt, "a MemBlt of a bitmap that is not cached");
+  if (picture->persistent && store_) {
+    UniquePointer<Picture>* slot = bitmap_slot(cache, cache_index);
+    if (slot && *slot) (*slot)->stamp = store_->next_stamp();
+  }
   ArrayView<const uint32_t> pixels = picture->pixels.view();
   if (picture->indexed) {
     const uint32_t* colors = table < kColorTableCacheSize && color_table_valid_[table] ? &color_tables_[uint64_t{table} * 256] : palette_;
@@ -1187,7 +1357,11 @@ Status DrawingOrders::cache_bitmap_v2(ConstByteView body, uint16_t extra, bool c
   // 0x02, CBR2_NO_BITMAP_COMPRESSION_HDR 0x08, CBR2_DO_NOT_CACHE 0x10).
   const uint32_t cache = extra & 0x07, bpp = bpp_of_id((extra >> 3) & 0x0F, bpp_), flags = extra >> 7;
   ByteReader r(body);
-  if (flags & 0x02) (void)r.skip(8);   // key1, key2 (nothing is kept on disk: no use for them)
+  uint64_t key = 0;
+  if (flags & 0x02) {   // key1 (the low 32 bits), key2: the picture is to be kept on disk
+    const uint32_t key1 = r.le32(), key2 = r.le32();
+    key = uint64_t{key2} << 32 | key1;
+  }
   const uint32_t width = two_byte_unsigned(r);
   const uint32_t height = (flags & 0x01) ? width : two_byte_unsigned(r);
   const uint32_t length = four_byte_unsigned(r);
@@ -1207,6 +1381,11 @@ Status DrawingOrders::cache_bitmap_v2(ConstByteView body, uint16_t extra, bool c
   if (!picture) [[unlikely]] return Status::OutOfMemory;
   const Status s = decode_bitmap(data, width, height, bpp, compressed, *picture);
   if (s != Status::Ok) [[unlikely]] return s;
+  if ((flags & 0x02) && store_ && index != kWaitingListIndex) {
+    picture->persistent = true;
+    picture->key = key;
+    picture->stamp = store_->next_stamp();
+  }
   *slot = static_cast<UniquePointer<Picture>&&>(picture);
   return Status::Ok;
 }
@@ -1449,6 +1628,11 @@ Status DrawingOrders::alternate(ByteReader& r, uint8_t type, Context&) {
       offscreen_pixels_ += pixels;
       return Status::Ok;
     }
+    case kStreamBitmapFirst:
+    case kStreamBitmapNext:
+      return stream_bitmap(r, type == kStreamBitmapFirst);
+    case kCreateNineGridBitmap:
+      return create_nine_grid(r);
     case kFrameMarker: {
       const uint32_t action = r.le32();
       if (!r.ok() || action > 1) [[unlikely]] return fail(Status::Corrupt, "a Frame Marker order that is not valid");
@@ -1458,6 +1642,88 @@ Status DrawingOrders::alternate(ByteReader& r, uint8_t type, Context&) {
     default:
       return fail(Status::Corrupt, "an alternate secondary drawing order of a type that was not offered");
   }
+}
+
+// STREAM_BITMAP_FIRST_ORDER (2.2.2.2.1.3.5.1): BitmapFlags, BitmapBpp, BitmapType, BitmapWidth, BitmapHeight, BitmapSize (4 bytes with
+// STREAM_BITMAP_REV2, else 2), BitmapBlockSize, BitmapBlock; STREAM_BITMAP_NEXT_ORDER (2.2.2.2.1.3.5.2): BitmapFlags, BitmapType,
+// BitmapBlockSize, BitmapBlock. The blocks make up BitmapSize bytes, the last one marked STREAM_BITMAP_END; a Create NineGrid Bitmap order
+// takes the bitmap (the only type there is: TS_DRAW_NINEGRID_BITMAP_CACHE, 32 bits per pixel).
+Status DrawingOrders::stream_bitmap(ByteReader& r, bool first) {
+  const bool continued = streaming_;
+  streaming_ = stream_complete_ = false;   // (until this block is taken: a damaged stream is not continued)
+  const uint8_t flags = r.u8();
+  if (first) {
+    const uint8_t bpp = r.u8();
+    const uint16_t type = r.le16(), width = r.le16(), height = r.le16();
+    const uint32_t size = (flags & kStreamRev2) ? r.le32() : r.le16();
+    if (!r.ok()) [[unlikely]] return fail(Status::Corrupt, "a Stream Bitmap First order cut short");
+    // (a planar picture may be larger than the raw one: its header, and RLE control bytes that did not pay off: at most twice, bounded)
+    const uint64_t raw = uint64_t{width} * height * 4;
+    if (type != kStreamNineGrid || bpp != 32 || width == 0 || height == 0 || raw > uint64_t{kNineGridKilobytes} * 1024 ||
+        size > 2 * raw + 64 || ((flags & kStreamCompressed) == 0 && size != raw)) [[unlikely]]
+      return fail(Status::Corrupt, "a Stream Bitmap First order that is not valid");
+    stream_.clear();
+    stream_size_ = size, stream_width_ = width, stream_height_ = height, stream_bpp_ = bpp;
+    stream_compressed_ = (flags & kStreamCompressed) != 0;
+  } else {
+    const uint16_t type = r.le16();
+    if (!r.ok() || type != kStreamNineGrid || !continued || ((flags & kStreamCompressed) != 0) != stream_compressed_) [[unlikely]]
+      return fail(Status::Corrupt, "a Stream Bitmap Next order that is not valid");
+  }
+  const uint16_t block_size = r.le16();
+  const ConstByteView block = r.take(block_size);
+  if (!r.ok()) [[unlikely]] return fail(Status::Corrupt, "a Stream Bitmap order cut short");
+  if (block_size > stream_size_ - stream_.size()) [[unlikely]] return fail(Status::Corrupt, "a streamed bitmap longer than its size");
+  if (!stream_.append(block)) [[unlikely]] return Status::OutOfMemory;
+  if (flags & kStreamEnd) {
+    if (stream_.size() != stream_size_) [[unlikely]] return fail(Status::Corrupt, "a streamed bitmap shorter than its size");
+    stream_complete_ = true;
+  } else {
+    streaming_ = true;
+  }
+  return Status::Ok;
+}
+
+// CREATE_NINEGRID_BITMAP_ORDER (2.2.2.2.1.3.4): BitmapBpp (32), BitmapId, cx, cy, NINEGRID_BITMAP_INFO (flFlags, ulLeftWidth, ulRightWidth,
+// ulTopHeight, ulBottomHeight, crTransparent as red, green, blue, pad). The bitmap is the one just streamed, of the same size: rows bottom
+// up, B, G, R, A bytes (premultiplied), or the planar codec.
+Status DrawingOrders::create_nine_grid(ByteReader& r) {
+  const uint8_t bpp = r.u8();
+  const uint16_t id = r.le16(), cx = r.le16(), cy = r.le16();
+  gdi::NineGridInfo info;
+  info.flags = r.le32();
+  info.left_width = r.le16();
+  info.right_width = r.le16();
+  info.top_height = r.le16();
+  info.bottom_height = r.le16();
+  const uint8_t red = r.u8(), green = r.u8(), blue = r.u8();
+  (void)r.u8();
+  info.transparent = uint32_t{red} << 16 | uint32_t{green} << 8 | blue;
+  if (!r.ok()) [[unlikely]] return fail(Status::Corrupt, "a Create NineGrid Bitmap order cut short");
+  if (bpp != 32 || id >= kNineGridEntries || !stream_complete_ || cx != stream_width_ || cy != stream_height_ || stream_bpp_ != 32) [[unlikely]]
+    return fail(Status::Corrupt, "a Create NineGrid Bitmap order without its streamed bitmap");
+  stream_complete_ = false;
+  UniquePointer<NineGrid>& slot = nine_grids_.view()[id];
+  const uint64_t pixels = uint64_t{cx} * cy, freed = slot ? uint64_t{slot->width} * slot->height : 0;
+  if (pixels > uint64_t{kNineGridKilobytes} * 256 - (nine_grid_pixels_ - freed)) [[unlikely]]
+    return fail(Status::Corrupt, "NineGrid bitmaps larger than the NineGrid bitmap cache");
+  UniquePointer<NineGrid> grid = UniquePointer<NineGrid>::make(allocator_, allocator_);
+  if (!grid || !grid->pixels.resize(pixels)) [[unlikely]] return Status::OutOfMemory;
+  grid->width = cx, grid->height = cy, grid->info = info;
+  const ConstByteView data = stream_.view();
+  if (stream_compressed_) {
+    if (!decode_planar(data, cx, cy, grid->pixels.view(), allocator_)) [[unlikely]] return fail(Status::Corrupt, "a NineGrid bitmap that could not be decoded");
+  } else {
+    ArrayView<uint32_t> out = grid->pixels.view();
+    for (uint32_t y = 0; y < cy; ++y) {
+      ByteReader row(data.subview(uint64_t(cy - 1 - y) * cx * 4, uint64_t{cx} * 4));
+      for (uint32_t& p : out.subview(uint64_t{y} * cx, cx)) p = row.le32();   // (B, G, R, A read little-endian: 0xAARRGGBB)
+    }
+  }
+  stream_.clear();
+  nine_grid_pixels_ = nine_grid_pixels_ - freed + pixels;
+  slot = static_cast<UniquePointer<NineGrid>&&>(grid);
+  return Status::Ok;
 }
 
 }  // namespace network::remote::rdp

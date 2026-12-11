@@ -95,26 +95,41 @@ a case to `make_session()`.
 - **Graphics pipeline** (MS-RDPEGFX, `Rdp/RdpGfx.*`), on the dynamic channel `Microsoft::Windows::RDS::Graphics`, offered when the
   session asks for 32 bits per pixel (earlyCapabilityFlags `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL`); a server that does not open it keeps
   using the bitmap updates, surface commands and orders above. The capability sets of versions 8.0 to 10.7 (the small cache; AVC420 in
-  8.1; scaled mappings disabled in 10.7), Caps Confirm, the RDP 8.0 segmented and compressed messages, Reset Graphics (the framebuffer
-  takes the size, up to 16 monitors), surfaces in XRGB and ARGB created, deleted and mapped to the output, Start and End Frame with a Frame
+  8.1; scaled mappings allowed in 10.7), Caps Confirm, the RDP 8.0 segmented and compressed messages, Reset Graphics (the framebuffer
+  takes the size, up to 16 monitors), surfaces in XRGB and ARGB created, deleted, mapped to the output and to a scaled output (area
+  averaging or bilinear through `desktop::RemoteScreenScaler`, only the part a change reached scaled again), Map Surface To Window and To
+  Scaled Window handed to an `IGraphicsWindows` hook (none yet: without one they end the session as unsupported), Start and End Frame with a Frame
   Acknowledge for each (the surfaces are composited onto the framebuffer at the end of a frame and the damage reported), Solid Fill,
   Surface to Surface, Surface to Cache, Cache to Surface and Evict Cache Entry with the slot and byte limits of the confirmed cache (1024
-  slots and 16 MB, or 4096 and 100 MB), an empty Cache Import Offer and its reply, and Delete Encoding Context. Codecs
+  slots and 16 MB, or 4096 and 100 MB), the Cache Import Offer of the pictures kept on disk (below) and its reply putting them in the
+  slots the server names, and Delete Encoding Context. Codecs
   (`Rdp/RdpGfxCodecs.hpp`): uncompressed, planar (top-down), RemoteFX, ClearCodec (`Rdp/RdpClearCodec.cpp`: residual, bands with the
   V-bar and short V-bar caches, the uncompressed, RLEX and NSCodec subcodecs, the glyph cache), RemoteFX Progressive in Wire To Surface 2
   (`Rdp/RdpProgressive.cpp`: encoding contexts, simple, first and upgrade tiles through the SRL and RAW streams, coefficient differences,
   both band layouts and the reduce-extrapolate transform), AVC420 and AVC444 versions 1 and 2 (`Rdp/RdpAvc.cpp`: the metablocks' regions
-  over the software H.264 decoder, the two 4:2:0 pictures merged back into 4:4:4 as 3.3.8.3 describes, BT.709 full range) and alpha.
+  over the software H.264 decoder, the two 4:2:0 pictures merged back into 4:4:4 as 3.3.8.3 describes, converted with the matrix and range the
+  stream's VUI names: BT.601, BT.709, BT.2020, FCC, SMPTE 240M, YCgCo and GBR, full or limited; BT.709 full range without a colour
+  description) and alpha.
 - **Drawing orders** (MS-RDPEGDI, `Rdp/RdpOrders.*`), over the fast path and the slow path, with the whole field encoding (field flags, zero
   field bytes, coordinate deltas, bounds and their deltas, DELTA_RECTS and DELTA_PTS):
   - primary: DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, their Multi forms, OpaqueRect and MultiOpaqueRect, LineTo, Polyline, PolygonSC and
-    PolygonCB, EllipseSC and EllipseCB, SaveBitmap, GlyphIndex, FastIndex and FastGlyph (DrawNineGrid and MultiDrawNineGrid are not offered);
+    PolygonCB, EllipseSC and EllipseCB, SaveBitmap, GlyphIndex, FastIndex and FastGlyph, DrawNineGrid and MultiDrawNineGrid (the
+    NineGrid transformation of Windows' DrvNineGrid: corners kept, edges and centre stretched or tiled, borders shrunk to fit, true size,
+    mirroring, per-pixel alpha or a transparent colour);
   - secondary: Cache Bitmap revisions 1, 2 and 3 (uncompressed, interleaved, planar, and NSCodec and RemoteFX in revision 3), Cache Color
     Table, Cache Glyph revisions 1 and 2, Cache Brush (1 bit per pixel and colour, compressed or not);
-  - alternate secondary: Create Offscreen Bitmap, Switch Surface and Frame Marker (Stream Bitmap and GDI+ are not offered).
-  The caches offered: three revision 2 bitmap caches (not persistent, so the Persistent Key List sent is empty) when the server's Bitmap
-  Cache Host Support asks for them, else revision 1; ten glyph caches and the fragment cache (`GLYPH_SUPPORT_ENCODE`); 500 offscreen bitmaps
+  - alternate secondary: Create Offscreen Bitmap, Switch Surface, Frame Marker, Stream Bitmap First and Next (uncompressed or planar) and
+    Create NineGrid Bitmap (GDI+ is not offered).
+  The caches offered: three revision 2 bitmap caches when the server's Bitmap Cache Host Support asks for them, else revision 1; the
+  NineGrid cache (256 bitmaps in 2560 KB); ten glyph caches and the fragment cache (`GLYPH_SUPPORT_ENCODE`); 500 offscreen bitmaps
   in 7680 KB; 256 brushes of each kind (`BRUSH_COLOR_FULL`); six colour tables.
+  **Persistent bitmap caches** (`Rdp/RdpPersistentCache.*`): with the system's files the revision 2 caches are persistent. Pictures the
+  server sends with a key, and the graphics pipeline's cache entries, are kept at the end of a connection in
+  `/AppStore/RemoteDesktop/BitmapCache/<host>_<port>.cache` (`filesystem::layout::kRemoteDesktopBitmapCache`; at most 600, 600 and 1024
+  pictures for the three caches, 5461 for the pipeline and 48 MB, the least recently used dropped). The next connection's Persistent Key
+  List PDUs (at most 169 keys each) offer the keys, cache entry k being the k-th key of its cache, and a picture is read from disk the first
+  time the server draws with it; the pipeline's Cache Import Offer lists its entries. The file is checksummed throughout (CRC-32C of the
+  header, of every entry header and of every picture): a damaged or foreign file, or entry, is dropped, never drawn.
   The rasterizer (`Rdp/RdpGdi.*`) has all 256 ROP3 codes (the common ones specialised), lines with the ROP2 codes drawn as Windows' Bresenham
   draws them, polygons in alternate and winding fill, ellipses, glyphs, palette translation at 8 bits per pixel, offscreen bitmaps as
   targets, every write clipped, and the damage reported to the screen.
@@ -195,12 +210,10 @@ toolkit has it as `Window::lock_keys()`, `caps_lock()`, `num_lock()` and `scroll
 
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
-- RDP: the persistent bitmap cache (bitmaps kept on disk between sessions: the revision 2 caches are offered without it, and the
-  Persistent Key List is empty); the DrawNineGrid, MultiDrawNineGrid, Stream Bitmap and GDI+ orders (not offered, so servers draw those
-  with other orders); in the graphics pipeline, the cache import offer is always empty (no persistent cache), QoE Frame Acknowledge is not
-  sent (it is optional), Map Surface To Window, Map Surface To Scaled Output and Map Surface To Scaled Window end the session as
-  unsupported (10.7 asks the server not to send the scaled ones; the window ones are for RemoteApp), and AVC pictures are always converted
-  with BT.709 full range rather than the matrix the stream's VUI names; the Frame Acknowledge capability of surface commands is not offered
+- RDP: the GDI+ orders (EMF+ records: there is no EMF+ renderer, so TS_DRAW_GDIPLUS_CAPABILITYSET is not sent and servers draw with the
+  other orders); the DrawNineGrid Cache Error PDU is never sent (a NineGrid bitmap that does not fit ends the session as a protocol
+  error); in the graphics pipeline, QoE Frame Acknowledge is not sent (it is optional) and Map Surface To Window and To Scaled Window
+  have only their `IGraphicsWindows` hook (RemoteApp windows are not built yet, so they end the session as unsupported); the Frame Acknowledge capability of surface commands is not offered
   (frame markers are taken and need no acknowledgement); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
   which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
   delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
@@ -253,14 +266,21 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   short V-bar caches, every subcodec, glyphs, cache resets), RemoteFX Progressive (first passes, upgrades through SRL and RAW, differences,
   regions, both transforms, the reduce-extrapolate one against a reference written from the lifting equations), AVC420 and AVC444 versions
   1 and 2 (pictures coded by the software H.264 encoder, the expected pictures made from its reconstructions), planar, alpha, uncompressed
-  and RemoteFX; then every PDU and codec stream cut short and with bits flipped. `tests/RdpTest.cpp` opens the pipeline from its server and
-  checks a frame on the session's framebuffer.
+  and RemoteFX; every colour matrix of H.264 Table E-5 in both ranges against its floating-point definition; scaled output (identity,
+  up and down, partial updates), the window hook's mapping, updates and unmapping; the Cache Import Offer of a store a first session
+  saved and its reply drawn from; then every PDU and codec stream cut short and with bits flipped. `tests/RdpTest.cpp` opens the pipeline
+  from its server and checks a frame on the session's framebuffer, and runs two sessions over one RAM filesystem: the second lists the
+  key the first kept and draws the picture from disk (the capability flags checked both with and without files).
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
 - `tests/RdpOrdersTest.cpp`: the drawing orders through a reference encoder written from MS-RDPEGDI (every primary order, field deltas,
   zero field bytes, bounds with deltas, DELTA_RECTS and DELTA_PTS, the secondary and alternate secondary orders), drawn and compared pixel by
   pixel with reference rasterizers: all 256 ROP3 codes from their truth tables, lines against Windows' Bresenham in closed form, polygons
   and ellipses by testing every pixel centre, glyphs bit by bit; the bitmap (revisions 1, 2 and 3), colour table, brush, glyph, fragment and
-  offscreen caches, 8- and 16-bit sessions; then every order cut short (each prefix must fail) and with bits flipped.
+  offscreen caches, 8- and 16-bit sessions; NineGrid bitmaps streamed in blocks (raw and planar) and drawn stretched, shrunk, tiled with a
+  transparent colour, with per-pixel alpha and mirrored, at true size and clipped by MultiDrawNineGrid, against a reference transformation;
+  the persistent caches (keys kept and listed in Persistent Key List PDUs of at most 169 keys with their totals and flags, a MemBlt read
+  from disk, other colour depths ignored) and their file cut at every length and with every bit flipped (all of it dropped); then every
+  order cut short (each prefix must fail) and with bits flipped.
 - `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
   the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
   included), then cut short and with bits flipped.

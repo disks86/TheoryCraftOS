@@ -302,10 +302,14 @@ bool ParameterSets::parse_sps(BitReader& br) {
       if (br.u(8) == 255) br.u(32);
     }
     if (br.u(1)) br.u(1);
-    if (br.u(1)) {
+    if (br.u(1)) {  // video_signal_type_present_flag: video_format, video_full_range_flag, colour_description_present_flag
       br.u(3);
+      s.video_signal_type = true;
       s.full_range = br.u(1) != 0;
-      if (br.u(1)) br.u(24);
+      if (br.u(1)) {  // colour_primaries, transfer_characteristics, matrix_coefficients
+        br.u(16);
+        s.matrix_coefficients = static_cast<uint8_t>(br.u(8));
+      }
     }
     if (br.u(1)) {
       br.ue();
@@ -348,6 +352,8 @@ bool ParameterSets::parse_sps(BitReader& br) {
     if (br.error()) {  // damaged VUI: ignore what was read of it
       s.num_reorder_frames = s.max_dec_frame_buffering = -1;
       s.full_range = false;
+      s.video_signal_type = false;
+      s.matrix_coefficients = 2;
     }
   }
   int frames = max_dpb_mbs(s.level_idc) / (s.mb_w * s.mb_h);
@@ -1067,6 +1073,8 @@ bool Core::receive(VideoFrame* frame) {
   frame->pts_us = p->pts;
   frame->keyframe = p->keyframe;
   frame->limited_range = !s.full_range;
+  frame->video_signal_type = s.video_signal_type;
+  frame->matrix_coefficients = s.matrix_coefficients;
   return true;
 }
 

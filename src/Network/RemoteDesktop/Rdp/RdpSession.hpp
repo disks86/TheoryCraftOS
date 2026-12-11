@@ -79,6 +79,7 @@ class BulkDecompressor;
 class SurfaceCommands;
 class RdpChannelSet;
 class DrawingOrders;
+class PersistentBitmapStore;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -151,6 +152,7 @@ class RdpSession final : public RemoteSession {
   bool process_demand_active(ConstByteView pdu);
   bool send_confirm_active();
   bool send_finalization();
+  void save_persistent();   // what the bitmap caches hold to the persistent store, at the end of a connection
   bool run();                                                 // the session after activation
 
   // --- reading and writing PDUs
@@ -217,6 +219,7 @@ class RdpSession final : public RemoteSession {
   UniquePointer<ChannelHost> channel_host_;
   UniquePointer<RdpChannelSet> channels_;
   UniquePointer<DrawingOrders> orders_;            // the drawing orders and their caches
+  UniquePointer<PersistentBitmapStore> store_;     // the persistent bitmap caches on disk (null without the system's files)
   ByteBuffer pdu_buffer_;          // the PDU being read
   ByteBuffer decrypted_;           // the PDU being read, decrypted
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded

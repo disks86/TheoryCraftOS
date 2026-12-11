@@ -198,6 +198,7 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSurfaceCommands.cpp
   src/Network/RemoteDesktop/Rdp/RdpGdi.cpp
   src/Network/RemoteDesktop/Rdp/RdpOrders.cpp
+  src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp
   src/Network/RemoteDesktop/Rdp/RdpNsc.cpp
   src/Network/RemoteDesktop/Rdp/RdpRfx.cpp
   src/Network/RemoteDesktop/Rdp/RdpGfx.cpp
