@@ -42,6 +42,19 @@ a case to `make_session()`.
   (MS-RDPRFX: RLGR1 and RLGR3, dequantization, the three-level inverse wavelet transform, YCbCr to RGB, regions and tilesets, image and video
   mode), NSCodec (MS-RDPNSC: run-length planes, colour loss, chroma subsampling, YCoCg) and uncompressed pictures. The uncompressed and
   NSCodec pictures of a surface command are bottom-up, as Windows' and FreeRDP's clients take them.
+- **Drawing orders** (MS-RDPEGDI, `Rdp/RdpOrders.*`), over the fast path and the slow path, with the whole field encoding (field flags, zero
+  field bytes, coordinate deltas, bounds and their deltas, DELTA_RECTS and DELTA_PTS):
+  - primary: DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, their Multi forms, OpaqueRect and MultiOpaqueRect, LineTo, Polyline, PolygonSC and
+    PolygonCB, EllipseSC and EllipseCB, SaveBitmap, GlyphIndex, FastIndex and FastGlyph (DrawNineGrid and MultiDrawNineGrid are not offered);
+  - secondary: Cache Bitmap revisions 1, 2 and 3 (uncompressed, interleaved, planar, and NSCodec and RemoteFX in revision 3), Cache Color
+    Table, Cache Glyph revisions 1 and 2, Cache Brush (1 bit per pixel and colour, compressed or not);
+  - alternate secondary: Create Offscreen Bitmap, Switch Surface and Frame Marker (Stream Bitmap and GDI+ are not offered).
+  The caches offered: three revision 2 bitmap caches (not persistent, so the Persistent Key List sent is empty) when the server's Bitmap
+  Cache Host Support asks for them, else revision 1; ten glyph caches and the fragment cache (`GLYPH_SUPPORT_ENCODE`); 500 offscreen bitmaps
+  in 7680 KB; 256 brushes of each kind (`BRUSH_COLOR_FULL`); six colour tables.
+  The rasterizer (`Rdp/RdpGdi.*`) has all 256 ROP3 codes (the common ones specialised), lines with the ROP2 codes drawn as Windows' Bresenham
+  draws them, polygons in alternate and winding fill, ellipses, glyphs, palette translation at 8 bits per pixel, offscreen bitmaps as
+  targets, every write clipped, and the damage reported to the screen.
 - **Bulk compression** (MS-RDPBCGR 3.1.8): the client offers RDP 6.1 and takes whatever type the server sends, RDP 4.0 (8 KB MPPC), 5.0
   (64 KB MPPC), 6.0 (NCRUSH) and 6.1 (XCRUSH, with its level-2 RDP 5.0 pass), on slow-path share data PDUs, fast-path updates (each fragment
   on its own) and static virtual channel chunks (`VCCAPS_COMPR_SC`). The updates (slow and fast path together) share one context; the
@@ -90,9 +103,9 @@ computer.
 
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
-- RDP: Standard RDP Security; drawing orders (MS-RDPEGDI primary, secondary and alternate secondary orders, the glyph, brush, offscreen and
-  revision 2 bitmap caches, and so the Persistent Key List PDU) are not offered: the Order capability's support array is all zero, so the
-  server draws with bitmap updates and surface commands instead; the graphics pipeline (MS-RDPEGFX, which needs dynamic virtual
+- RDP: Standard RDP Security; the persistent bitmap cache (bitmaps kept on disk between sessions: the revision 2 caches are offered without
+  it, and the Persistent Key List is empty); the DrawNineGrid, MultiDrawNineGrid, Stream Bitmap and GDI+ orders (not offered, so servers
+  draw those with other orders); the graphics pipeline (MS-RDPEGFX, which needs dynamic virtual
   channels) and RemoteFX Progressive are not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
   need no acknowledgement); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
   or printer redirection); server redirection (load-balanced farms); auto-reconnect cookies; smart-card and Kerberos sign-in.
@@ -111,6 +124,11 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
+- `tests/RdpOrdersTest.cpp`: the drawing orders through a reference encoder written from MS-RDPEGDI (every primary order, field deltas,
+  zero field bytes, bounds with deltas, DELTA_RECTS and DELTA_PTS, the secondary and alternate secondary orders), drawn and compared pixel by
+  pixel with reference rasterizers: all 256 ROP3 codes from their truth tables, lines against Windows' Bresenham in closed form, polygons
+  and ellipses by testing every pixel centre, glyphs bit by bit; the bitmap (revisions 1, 2 and 3), colour table, brush, glyph, fragment and
+  offscreen caches, 8- and 16-bit sessions; then every order cut short (each prefix must fail) and with bits flipped.
 - `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
   the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
   included), then cut short and with bits flipped.
@@ -118,7 +136,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   whole tiles within a tolerance, RemoteFX message streams with clipping regions in image and video mode, NSCodec's run-length coding and
   pictures at every colour loss level with and without subsampling, and damaged streams.
 - `tests/RdpTest.cpp` also runs the whole session with each bulk compression type (the updates and the clipboard channel compressed) and
-  checks the pictures of RemoteFX, NSCodec and uncompressed surface commands; its damage runs cover compressed messages.
+  checks the pictures of RemoteFX, NSCodec and uncompressed surface commands and of drawing orders over both paths (with the Confirm
+  Active's order, cache, glyph, brush and offscreen sets and the empty Persistent Key List checked); its damage runs cover compressed
+  messages.
 - `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages. Anonymous TLS
   against `tests/VncAnonTlsServer.hpp`, a TLS 1.2 DH_anon/ECDH_anon server written from RFC 5246 and RFC 4492: every anonymous suite, groups
   of 1024 and 2048 bits, the type 18 handshake, and the groups, public values and messages that must be refused (small, huge or even primes,
@@ -131,4 +151,4 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
   QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
-Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest RdpBulkTest RdpRfxTest RdpOrdersTest VncTest RemoteDesktopTest`.

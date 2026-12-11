@@ -27,13 +27,15 @@
 // (a server that changes the desktop size, a reconnection).
 //
 // Pictures: bitmap updates, uncompressed or compressed with interleaved RLE (8 to 24 bits per pixel) or the planar codec (32), and surface
-// commands (Rdp/RdpSurfaceCommands.hpp) with RemoteFX (Rdp/RdpRfx.hpp), NSCodec (Rdp/RdpNsc.hpp) or uncompressed pictures. Bulk compression
+// commands (Rdp/RdpSurfaceCommands.hpp) with RemoteFX (Rdp/RdpRfx.hpp), NSCodec (Rdp/RdpNsc.hpp) or uncompressed pictures, and drawing
+// orders (Rdp/RdpOrders.hpp, MS-RDPEGDI: every primary order but DrawNineGrid and MultiDrawNineGrid, the bitmap (revision 1, 2 and 3), colour
+// table, glyph, fragment, brush and offscreen caches, Switch Surface and Frame Marker; drawn by Rdp/RdpGdi.hpp). Bulk compression
 // (Rdp/RdpBulk.hpp: RDP 4.0, 5.0, 6.0 and 6.1, offered as 6.1) of the slow-path and fast-path updates (one context) and of the static
 // virtual channels (another). Pointers: the system pointers, colour, new (1 to 32 bits) and large pointers and the pointer cache. The
 // clipboard: text both ways over the cliprdr channel (MS-RDPECLIP).
 //
 // Not done (the server is not offered them, so it does not use them): Standard RDP Security (servers that allow nothing but it are refused
-// with Unsupported), drawing orders and the caches that go with them (glyph, brush, offscreen, bitmap cache revision 2, persistent keys),
+// with Unsupported), the persistent bitmap cache (the Persistent Key List sent is empty), the DrawNineGrid, Stream Bitmap and GDI+ orders,
 // the graphics pipeline (GFX) and RemoteFX Progressive, dynamic virtual channels (and so display resizing while connected), sound, drive and
 // printer redirection, auto-reconnect and server redirection.
 #pragma once
@@ -44,6 +46,7 @@ namespace network::remote::rdp {
 class RdpLicensing;
 class BulkDecompressor;
 class SurfaceCommands;
+class DrawingOrders;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -107,6 +110,7 @@ class RdpSession final : public RemoteSession {
   bool handle_fast_path(const Pdu& pdu);
   bool handle_fast_path_update(uint8_t code, ConstByteView data);
   bool handle_bitmap_update(ConstByteView data);
+  bool handle_orders(ConstByteView orders, uint32_t count);   // the drawing orders of one update (Rdp/RdpOrders.hpp)
   bool handle_palette(ConstByteView data);
   bool handle_pointer(uint16_t type, ConstByteView data);   // a TS_PTRMSGTYPE_* message
   bool decode_pointer_shape(uint32_t xor_bpp, ConstByteView data, bool large, bool with_bpp);
@@ -138,6 +142,7 @@ class RdpSession final : public RemoteSession {
   UniquePointer<BulkDecompressor> bulk_;           // the updates' compression context (slow and fast path share it)
   UniquePointer<BulkDecompressor> channel_bulk_;   // the static virtual channels'
   UniquePointer<SurfaceCommands> surface_;         // Set/Stream Surface Bits and Frame Marker (RemoteFX, NSCodec)
+  UniquePointer<DrawingOrders> orders_;            // the drawing orders and their caches
   ByteBuffer pdu_buffer_;          // the PDU being read
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded
   ByteBuffer fragments_;           // a fast-path update in fragments

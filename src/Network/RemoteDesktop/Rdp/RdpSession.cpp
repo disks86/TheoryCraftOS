@@ -22,6 +22,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpOrders.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Utility/ByteStream.hpp"
@@ -196,6 +197,7 @@ struct RdpSession::Capabilities {
   uint16_t server_bpp = 0;
   uint32_t width = 0, height = 0;
   bool large_pointers = false;
+  bool bitmap_cache_rev2 = false;   // the server's Bitmap Cache Host Support capability asks for revision 2
 };
 
 struct RdpSession::PointerCache {
@@ -275,7 +277,8 @@ void RdpSession::protocol_main() {
   bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
   channel_bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
   surface_ = UniquePointer<SurfaceCommands>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_) [[unlikely]] {
+  orders_ = UniquePointer<DrawingOrders>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_ || !orders_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -855,7 +858,14 @@ bool RdpSession::handle_data_pdu(uint8_t type, ConstByteView body) {
       if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol);
       if (update == kUpdateBitmap) return handle_bitmap_update(body);
       if (update == kUpdatePalette) return handle_palette(body);
-      return true;   // (orders were not offered; synchronize says nothing)
+      if (update == kUpdateOrders) {   // TS_UPDATE_ORDERS_PDU_DATA: updateType, pad2Octets, numberOrders, pad2Octets, orderData
+        r.le16();
+        const uint16_t count = r.le16();
+        r.le16();
+        if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "an orders update that is too short");
+        return handle_orders(r.rest(), count);
+      }
+      return true;   // (synchronize says nothing)
     }
     case kPdu2Pointer: {
       const uint16_t message = r.le16();
@@ -923,6 +933,9 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
       case kCapLargePointer:
         caps_->large_pointers = (set.le16() & 0x0001) != 0;
         break;
+      case DrawingOrders::kCapBitmapCacheHostSupport:   // cacheVersion: TS_BITMAPCACHE_REV2 (1)
+        caps_->bitmap_cache_rev2 = set.u8() == 0x01 && set.ok();
+        break;
       default:
         break;
     }
@@ -938,6 +951,7 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
   notify();
   deactivated_ = false;
   surface_->reset();   // (RemoteFX's header messages come again after a new activation)
+  if (!orders_->reset(caps_->server_bpp ? caps_->server_bpp : 32, caps_->bitmap_cache_rev2)) [[unlikely]] return fail(SessionError::OutOfMemory);
   return send_confirm_active() && send_finalization();
 }
 
@@ -957,28 +971,26 @@ bool RdpSession::send_confirm_active() {
                b->put16(1) /* desktopResizeFlag */ && b->put16(1) /* bitmapCompressionFlag */ && b->put8(0) &&
                b->put8(0x02 | 0x04 | 0x08) /* DRAW_ALLOW_DYNAMIC_COLOR_FIDELITY | COLOR_SUBSAMPLING | SKIP_ALPHA */ && b->put16(1) && b->put16(0);
       }) &&
-      capability(&caps, kCapOrder, &count, [&](ByteBuffer* b) {
-        // No drawing orders: every order support flag is 0, so the server draws with bitmap updates.
-        return b->put_zeros(16) && b->put32(0) && b->put16(1) && b->put16(20) && b->put16(0) && b->put16(1) && b->put16(0) &&
-               b->put16(0x0002 | 0x0008 | 0x0020) /* NEGOTIATEORDERSUPPORT | ZEROBOUNDSDELTASSUPPORT | COLORINDEXSUPPORT */ && b->put_zeros(32) && b->put16(0) &&
-               b->put16(0) && b->put32(0) && b->put32(0) && b->put16(0) && b->put16(0) && b->put16(0) && b->put16(0);
-      }) &&
-      capability(&caps, kCapBitmapCache, &count, [&](ByteBuffer* b) { return b->put_zeros(36); }) &&
+      // The drawing orders (Rdp/RdpOrders.hpp) and their caches: revision 2 bitmap caches when the server's Bitmap Cache Host Support asks.
+      capability(&caps, kCapOrder, &count, [&](ByteBuffer* b) { return DrawingOrders::write_order_capability(b); }) &&
+      (caps_->bitmap_cache_rev2
+           ? capability(&caps, DrawingOrders::kCapBitmapCacheRev2, &count, [&](ByteBuffer* b) { return DrawingOrders::write_bitmap_cache_rev2(b); })
+           : capability(&caps, kCapBitmapCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_bitmap_cache(b, bpp); })) &&
       capability(&caps, kCapPointer, &count, [&](ByteBuffer* b) { return b->put16(1) && b->put16(kPointerCacheSize) && b->put16(kPointerCacheSize); }) &&
       capability(&caps, kCapInput, &count, [&](ByteBuffer* b) {
         return b->put16(kInputScancodes | kInputMouseX | kInputFastPath | kInputUnicode | kInputFastPath2 | kInputHorizontalWheel) && b->put16(0) &&
                b->put32(s.keyboard_layout) && b->put32(4) && b->put32(0) && b->put32(12) && b->put_zeros(64);
       }) &&
-      capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return b->put32(0); }) &&
-      capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return b->put_zeros(40) && b->put32(0) && b->put16(0) && b->put16(0); }) &&
-      capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put16(0) && b->put16(0); }) &&
+      capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return DrawingOrders::write_brush(b); }) &&
+      capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_glyph_cache(b); }) &&
+      capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return DrawingOrders::write_offscreen_cache(b); }) &&
       capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapFont, &count, [&](ByteBuffer* b) { return b->put16(0x0001) && b->put16(0); }) &&
       capability(&caps, kCapControl, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0) && b->put16(2) && b->put16(2); }) &&
       capability(&caps, kCapActivation, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0) && b->put16(0) && b->put16(0); }) &&
-      capability(&caps, kCapColorCache, &count, [&](ByteBuffer* b) { return b->put16(6) && b->put16(0); }) &&
+      capability(&caps, kCapColorCache, &count, [&](ByteBuffer* b) { return b->put16(DrawingOrders::kColorTableCacheSize) && b->put16(0); }) &&
       capability(&caps, kCapMultifragment, &count, [&](ByteBuffer* b) {
         const uint64_t frame = uint64_t{caps_->width} * caps_->height * 4 + 0x10000;
         return b->put32(static_cast<uint32_t>(frame > 0x200000 ? frame : 0x200000));
@@ -1006,13 +1018,21 @@ bool RdpSession::send_data_pdu(uint8_t type, ConstByteView body) {
 }
 
 bool RdpSession::send_finalization() {
-  // Synchronize, Control (Cooperate), Control (Request Control), Font List (2.2.1.14 - 2.2.1.18).
+  // Synchronize, Control (Cooperate), Control (Request Control), the Persistent Key List with the revision 2 bitmap caches (empty: nothing is
+  // kept on disk), Font List (2.2.1.14 - 2.2.1.18).
   const uint8_t sync[] = {1, 0, static_cast<uint8_t>(server_channel_), static_cast<uint8_t>(server_channel_ >> 8)};
   const uint8_t cooperate[] = {4, 0, 0, 0, 0, 0, 0, 0};
   const uint8_t request[] = {1, 0, 0, 0, 0, 0, 0, 0};
   const uint8_t fonts[] = {0, 0, 0, 0, 3, 0, 0x32, 0};
-  return send_data_pdu(kPdu2Synchronize, ConstByteView(sync, sizeof sync)) && send_data_pdu(kPdu2Control, ConstByteView(cooperate, sizeof cooperate)) &&
-         send_data_pdu(kPdu2Control, ConstByteView(request, sizeof request)) && send_data_pdu(kPdu2FontList, ConstByteView(fonts, sizeof fonts));
+  if (!send_data_pdu(kPdu2Synchronize, ConstByteView(sync, sizeof sync)) || !send_data_pdu(kPdu2Control, ConstByteView(cooperate, sizeof cooperate)) ||
+      !send_data_pdu(kPdu2Control, ConstByteView(request, sizeof request)))
+    return false;
+  if (caps_->bitmap_cache_rev2) {
+    ByteBuffer keys(allocator());
+    if (!DrawingOrders::write_persistent_key_list(&keys)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    if (!send_data_pdu(DrawingOrders::kPdu2PersistentKeyList, keys.view())) return false;
+  }
+  return send_data_pdu(kPdu2FontList, ConstByteView(fonts, sizeof fonts));
 }
 
 bool RdpSession::run() {
@@ -1118,11 +1138,30 @@ bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
         case SurfaceCommands::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
         default: return fail(SessionError::Protocol, "a surface command from the computer could not be decoded");
       }
-    case kFpUpdateOrders:            // (not offered)
+    case kFpUpdateOrders: {          // TS_FP_UPDATE_ORDERS: numberOrders, orderData
+      ByteReader r(data);
+      const uint16_t count = r.le16();
+      if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "an orders update that is too short");
+      return handle_orders(r.rest(), count);
+    }
     case kFpUpdateSynchronize:
     case kFpUpdatePointerPosition:   // (this end's pointer is the user's: it is not moved by the server)
     default:
       return true;
+  }
+}
+
+bool RdpSession::handle_orders(ConstByteView orders, uint32_t count) {
+  switch (orders_->handle(orders, count, framebuffer(), palette_)) {
+    case DrawingOrders::Status::Ok:
+      if (!activated_) {   // (as for a bitmap update: a server that draws before its Font Map)
+        activated_ = true;
+        set_state(SessionState::Connected);
+      }
+      notify();
+      return true;
+    case DrawingOrders::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+    default: return fail(SessionError::Protocol, orders_->failure());
   }
 }
 
