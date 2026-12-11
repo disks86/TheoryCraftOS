@@ -885,6 +885,35 @@ Status ExtFileSystem::delete_inode(Inode* inode) {
   return free_inode(inode->number, directory);
 }
 
+Status ExtFileSystem::set_metadata(StringView path, const MetadataChange& change) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
+  Resolved r;
+  Status s = resolve(path, &r);
+  if (s != Status::Ok) return s;
+  Inode node;
+  s = read_inode(r.number, &node);
+  if (s != Status::Ok) [[unlikely]] return s;
+  const bool has_crtime = inode_size_ > kGoodOldInodeSize && rd16(node.bytes(), kInExtraIsize) >= 24;
+  if (change.set_created && !has_crtime) [[unlikely]] return Status::Unsupported;      // (a 128-byte inode has no creation time)
+  const bool attributes_asked = change.set_windows_attributes && (change.windows_attributes & windows_attribute::kStorable) != 0;
+  if (attributes_asked && !xattrs_storable()) [[unlikely]] return Status::Unsupported;
+  if (!(change.set_read_only || change.set_modified || change.set_created || change.set_unix_mode || change.set_windows_attributes)) return Status::Ok;
+  s = begin_write();
+  if (s != Status::Ok) [[unlikely]] return s;
+  // (metadata changes on an immutable file too: immutable is what read-only is here, and Windows lets a read-only file's attributes change)
+  if (change.set_windows_attributes) {
+    s = store_dos_attributes(&node, change.windows_attributes & windows_attribute::kStorable);
+    if (s != Status::Ok) [[unlikely]] return s;
+  }
+  if (change.set_read_only) wr32(node.bytes(), kInFlags, change.read_only ? node.flags() | kFlagImmutable : node.flags() & ~kFlagImmutable);
+  if (change.set_unix_mode) wr16(node.bytes(), kInMode, static_cast<uint32_t>((node.mode() & kModeTypeMask) | (change.unix_mode & 07777)));
+  if (change.set_modified) set_inode_time(&node, kInMtime, kInMtimeExtra, change.modified);
+  if (change.set_created) set_inode_time(&node, kInCrtime, kInCrtimeExtra, change.created);
+  touch(&node, false);      // (the inode changed: its change time is now)
+  return write_inode(node);
+}
+
 Status ExtFileSystem::create_directory(StringView path) {
   kernel::ScopedRecursiveMutex lock(mutex_);
   if (!writable_) [[unlikely]] return Status::ReadOnly;

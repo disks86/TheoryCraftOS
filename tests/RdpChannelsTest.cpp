@@ -37,6 +37,8 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #include <algorithm>
+#include <deque>
+#include <utility>
 #include <atomic>
 #include <map>
 #include <set>
@@ -45,6 +47,7 @@
 #include <vector>
 #include "Audio/AudioCaptureHub.hpp"
 #include "Audio/AudioMixer.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Hardware/Printer/IPrinter.hpp"
 #include "Network/RemoteDesktop/Rdp/Rdp8Bulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpAudioInput.hpp"
@@ -54,6 +57,8 @@
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSerial.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpShortNames.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSmartCard.hpp"
 #include "FakeSmartCard.hpp"
@@ -1378,6 +1383,10 @@ struct DeviceRig {
     mkdir((dir + "/Desktop").c_str(), 0755);
     devices = UniquePointer<RdpDevices>::make(a, a, host, &files, StringView("/Desktop"), &printers, StringView("PC-7"));
   }
+  // The drive on `other` (no printers).
+  DeviceRig(TestAllocator& alloc, const std::string& dir, filesystem::IFileSystem& other) : a(alloc), host(alloc), base(dir), files(alloc, dir) {
+    devices = UniquePointer<RdpDevices>::make(a, a, host, &other, StringView("/Desktop"), nullptr, StringView("PC-7"));
+  }
   ~DeviceRig() { devices = UniquePointer<RdpDevices>(); }
   bool message(const Bytes& m) { return devices->channel_message(view(m)); }
   static Bytes core(uint16_t packet, const Bytes& body) {
@@ -1511,7 +1520,16 @@ std::vector<std::string> list(DeviceRig& rig, uint32_t file, uint32_t klass, con
       case 2: name_at = 68, name_length = get32(e + 60); break;
       case 3:
         name_at = 94, name_length = get32(e + 60);
-        CHECK(e[68] == 0);
+        {
+          // ShortNameLength: none for a name that is 8.3 already (and for "." and ".."), an 8.3 name for any other.
+          const std::string long_name = from_utf16(e + name_at, name_length);
+          const bool plain = long_name == "." || long_name == ".." || network::remote::rdp::is_short_name(StringView(long_name.data(), long_name.size()));
+          CHECK(e[68] <= 24 && e[68] % 2 == 0 && (e[68] == 0) == plain);
+          if (e[68]) {
+            const std::string short_name = from_utf16(e + 70, e[68]);
+            CHECK(network::remote::rdp::is_short_name(StringView(short_name.data(), short_name.size())) && short_name.find('~') != std::string::npos);
+          }
+        }
         break;
       case 12: name_at = 12, name_length = get32(e + 8); break;
     }
@@ -2423,6 +2441,1120 @@ void test_smart_cards() {
       }
     }
     CHECK(runs > 1000);
+// --- serial and parallel ports (MS-RDPESP) --------------------------------------------------------------------------------------------
+
+// The answers a redirected port gives.
+struct Answers final : IIoCompletions {
+  struct Done {
+    uint32_t device = 0, completion = 0, status = 0xFFFFFFFF;
+    Bytes body;
+  };
+  std::vector<Done> done;
+  bool complete(uint32_t device, uint32_t completion, uint32_t status, ConstByteView body) override {
+    done.push_back({device, completion, status, bytes_of(body)});
+    return true;
+  }
+  bool has(uint32_t id) const {
+    for (const Done& d : done)
+      if (d.completion == id) return true;
+    return false;
+  }
+  // The answer to `id`, taken out (status 0xFFFFFFFF: none came).
+  Done take(uint32_t id) {
+    for (size_t i = 0; i < done.size(); ++i)
+      if (done[i].completion == id) {
+        Done d = done[i];
+        done.erase(done.begin() + long(i));
+        return d;
+      }
+    return Done();
+  }
+};
+
+// A serial port driver as the tests want it: bytes go out only when send() says they have, come in with receive().
+struct FakeSerial final : hardware::ISerialPort {
+  bool is_present = true, opened = false, events_reported = true, options_ok = true;
+  int opens = 0, closes = 0;
+  hardware::SerialConfig cfg;
+  hardware::SerialOptions opts;
+  std::deque<uint8_t> rx, txq;
+  Bytes wire;
+  size_t tx_room = 64;
+  uint8_t line_state = 0;
+  bool brk = false, held = false;
+  int immediate = -1;
+  uint32_t events = 0, errors = 0, holds = 0, queue = 4096;
+  uint8_t mcr = 0x0B, fcr = 0;
+  hardware::SerialStatistics stats;
+
+  const char* name() const override { return "COM1"; }
+  bool initialize() override { return true; }
+  bool present() const override { return is_present; }
+  void shutdown() override {}
+  bool open(const hardware::SerialConfig& c) override {
+    if (!c.valid()) return false;
+    cfg = c, opened = true, ++opens;
+    return true;
+  }
+  void close() override { opened = false, ++closes; }
+  hardware::SerialState state() const override { return opened ? hardware::SerialState::Open : hardware::SerialState::Closed; }
+  const hardware::SerialConfig& config() const override { return cfg; }
+  uint32_t write(ConstByteView d) override {
+    const size_t n = std::min<size_t>(d.size(), tx_room > txq.size() ? tx_room - txq.size() : 0);
+    for (size_t i = 0; i < n; ++i) txq.push_back(d[i]);
+    return uint32_t(n);
+  }
+  uint32_t read(ByteView out) override {
+    size_t n = 0;
+    while (n < out.size() && !rx.empty()) out[n++] = rx.front(), rx.pop_front();
+    return uint32_t(n);
+  }
+  uint32_t bytes_readable() const override { return uint32_t(rx.size()); }
+  uint32_t bytes_writable() const override { return uint32_t(tx_room - txq.size()); }
+  bool transmit_pending() const override { return !txq.empty() || immediate >= 0; }
+  void discard_input() override { rx.clear(); }
+  void poll() override {}
+  uint8_t lines() const override { return line_state; }
+  void set_lines(uint8_t v) override { line_state = uint8_t((line_state & 0x0F) | (v & 0x30)); }
+  void set_break(bool on) override { brk = on; }
+  hardware::SerialStatistics statistics() const override { return stats; }
+  bool configure(const hardware::SerialConfig& c) override {
+    if (!c.valid()) return false;
+    cfg = c;
+    return true;
+  }
+  bool set_options(const hardware::SerialOptions& o) override {
+    if (!options_ok && !o.plain()) return false;
+    opts = o;
+    return true;
+  }
+  bool reports_events() const override { return events_reported; }
+  uint32_t take_events() override { return std::exchange(events, 0u); }
+  uint32_t take_errors() override { return std::exchange(errors, 0u); }
+  uint32_t hold_reasons() const override { return holds; }
+  uint32_t bytes_queued_for_send() const override { return uint32_t(txq.size()); }
+  void discard_output() override { txq.clear(); }
+  bool write_immediate(uint8_t b) override {
+    if (immediate >= 0) return false;
+    immediate = b;
+    return true;
+  }
+  bool immediate_pending() const override { return immediate >= 0; }
+  void set_transmit_hold(bool h) override { held = h; }
+  bool set_receive_queue_size(uint32_t b) override { return queue = b, true; }
+  uint32_t receive_queue_size() const override { return queue; }
+  bool modem_control(uint8_t* v) const override { return *v = mcr, true; }
+  bool set_modem_control(uint8_t v) override { return mcr = v, true; }
+  bool set_fifo_control(uint8_t v) override { return fcr = v, true; }
+  void clear_statistics() override { stats = {}; }
+  // The line takes `n` bytes (the immediate one first).
+  void send(size_t n) {
+    if (n && immediate >= 0) wire.push_back(uint8_t(immediate)), immediate = -1, --n, ++stats.bytes_sent;
+    while (n-- && !txq.empty()) wire.push_back(txq.front()), txq.pop_front(), ++stats.bytes_sent;
+    if (txq.empty() && immediate < 0) events |= hardware::SerialEvent::kTxEmpty;
+  }
+  void receive(const Bytes& b) {
+    for (uint8_t c : b) rx.push_back(c);
+    stats.bytes_received += b.size();
+    events |= hardware::SerialEvent::kRxChar;
+  }
+};
+
+constexpr uint32_t kOk = 0, kStatusTimeout = 0x102, kInvalidParameter = 0xC000000D, kBufferTooSmall = 0xC0000023, kInvalidDeviceRequest = 0xC0000010,
+                   kCancelled = 0xC0000120, kAccessDenied = 0xC0000022, kNoSuchDevice = 0xC000000E, kIoTimeout = 0xC00000B5;
+
+// One redirected port and its requests, with the time.
+template <class Port>
+struct PortRig {
+  TestAllocator& a;
+  Answers answers;
+  UniquePointer<Port> port;
+  uint64_t now = 5000;
+  uint32_t next = 1, file = 0;
+  std::vector<Bytes> keep;   // the bodies the requests point into
+  explicit PortRig(TestAllocator& alloc) : a(alloc) {}
+  // One request; its id. `reply` is the answer if it came at once.
+  uint32_t send(uint32_t major, const Bytes& body, uint32_t file_id) {
+    keep.push_back(body);
+    DeviceIoRequest r;
+    r.device_id = 0x40, r.file_id = file_id, r.completion_id = next++, r.major = major;
+    r.body = view(keep.back());
+    CHECK(port->handle(r, now));
+    return r.completion_id;
+  }
+  Answers::Done now_answer(uint32_t id) { return answers.take(id); }
+  Answers::Done create(uint32_t options = 0) {
+    Bytes b;
+    le32(b, 0xC0000000u), le64(b, 0), le32(b, 0), le32(b, 0), le32(b, 1), le32(b, options), le32(b, 10), add(b, utf16("COM1", true));
+    Answers::Done d = answers.take(send(0, b, 0));
+    if (d.status == 0 && d.body.size() == 5) file = get32(d.body.data());
+    return d;
+  }
+  uint32_t ioctl_id(uint32_t code, const Bytes& in, uint32_t out_length = 256) {
+    Bytes b;
+    le32(b, out_length), le32(b, uint32_t(in.size())), le32(b, code), add(b, Bytes(20, 0)), add(b, in);
+    return send(0x0E, b, file);
+  }
+  Answers::Done ioctl(uint32_t code, const Bytes& in = {}, uint32_t out_length = 256) { return answers.take(ioctl_id(code, in, out_length)); }
+  uint32_t read_id(uint32_t length) {
+    Bytes b;
+    le32(b, length), le64(b, 0), add(b, Bytes(20, 0));
+    return send(3, b, file);
+  }
+  uint32_t write_id(const Bytes& data) {
+    Bytes b;
+    le32(b, uint32_t(data.size())), le64(b, 0), add(b, Bytes(20, 0)), add(b, data);
+    return send(4, b, file);
+  }
+  Answers::Done close() { return answers.take(send(2, Bytes(32, 0), file)); }
+  void poll(uint64_t at) {
+    now = at;
+    CHECK(port->poll(now));
+  }
+};
+
+Bytes operator+(Bytes left, const Bytes& right) {
+  left.insert(left.end(), right.begin(), right.end());
+  return left;
+}
+Bytes u32s(std::initializer_list<uint32_t> values) {
+  Bytes b;
+  for (uint32_t v : values) le32(b, v);
+  return b;
+}
+uint32_t answer32(const Answers::Done& d) { return d.body.size() == 8 && get32(d.body.data()) == 4 ? get32(&d.body[4]) : 0xDEADBEEF; }
+// A read's data, if it came with `status`.
+bool read_answer(const Answers::Done& d, uint32_t status, const Bytes& data) {
+  return d.status == status && d.body.size() == 4 + data.size() && get32(d.body.data()) == data.size() && Bytes(d.body.begin() + 4, d.body.end()) == data;
+}
+bool write_answer(const Answers::Done& d, uint32_t status, uint32_t count) {
+  return d.status == status && d.body.size() == 5 && get32(d.body.data()) == count;
+}
+
+using SerialRig = PortRig<RedirectedSerialPort>;
+namespace sio = serial_ioctl;
+
+SharedPointer<FakeSerial> serial_rig(SerialRig& rig) {
+  SharedPointer<FakeSerial> fake = SharedPointer<FakeSerial>::make(rig.a);
+  rig.port = UniquePointer<RedirectedSerialPort>::make(rig.a, rig.a, SharedPointer<hardware::ISerialPort>(fake), 0x40, rig.answers);
+  return fake;
+}
+
+void test_serial_settings() {
+  TestAllocator a;
+  {
+    SerialRig rig(a);
+    SharedPointer<FakeSerial> fake = serial_rig(rig);
+    // --- create: serial.sys's settings, one handle at a time, not a directory
+    Answers::Done d = rig.create();
+    CHECK(d.status == kOk && d.body.size() == 5 && rig.file != 0 && d.body[4] == 0);
+    CHECK(fake->opened && fake->cfg.baud == 1200 && fake->cfg.data_bits == 7 && fake->cfg.parity == hardware::SerialParity::Even);
+    CHECK((fake->line_state & (hardware::SerialLines::kDtr | hardware::SerialLines::kRts)) == (hardware::SerialLines::kDtr | hardware::SerialLines::kRts));
+    const uint32_t first = rig.file;
+    CHECK(rig.create().status == kAccessDenied);
+    CHECK(rig.create(1).status == 0xC0000103);
+    rig.file = first;
+    // --- baud rate
+    CHECK(answer32(rig.ioctl(sio::kGetBaudRate)) == 1200);
+    CHECK(rig.ioctl(sio::kSetBaudRate, u32s({9600})).status == kOk && fake->cfg.baud == 9600 && answer32(rig.ioctl(sio::kGetBaudRate)) == 9600);
+    CHECK(rig.ioctl(sio::kSetBaudRate, u32s({0})).status == kInvalidParameter && fake->cfg.baud == 9600);
+    CHECK(rig.ioctl(sio::kSetBaudRate, Bytes{1, 2}).status == kBufferTooSmall);
+    CHECK(rig.ioctl(sio::kGetBaudRate, {}, 2).status == kBufferTooSmall);
+    // --- line control: StopBits, Parity, WordLength
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{0, 0, 8}).status == kOk);
+    d = rig.ioctl(sio::kGetLineControl);
+    CHECK(d.status == kOk && d.body == Bytes({3, 0, 0, 0, 0, 0, 8}));
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{1, 0, 8}).status == kInvalidParameter);   // 1.5 stop bits only with 5 data bits
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{2, 0, 5}).status == kInvalidParameter);   // 2 not with 5
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{0, 5, 8}).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{0, 0, 9}).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{1, 1, 5}).status == kOk && fake->cfg.stop_bits == hardware::SerialStopBits::Two && fake->cfg.data_bits == 5);
+    CHECK(rig.ioctl(sio::kGetLineControl).body == Bytes({3, 0, 0, 0, 1, 1, 5}));
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{2, 2, 7}).status == kOk && rig.ioctl(sio::kGetLineControl).body == Bytes({3, 0, 0, 0, 2, 2, 7}));
+    CHECK(rig.ioctl(sio::kSetLineControl, Bytes{0, 0}).status == kBufferTooSmall);
+    // --- handflow: the defaults, the checks, what reaches the driver
+    d = rig.ioctl(sio::kGetHandflow);
+    CHECK(d.body == Bytes({16, 0, 0, 0}) + u32s({1, 0x40, 2048, 512}));
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x04, 0x40, 10, 10})).status == kInvalidParameter);        // a reserved control bit
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x03, 0x40, 10, 10})).status == kInvalidParameter);        // DTR mask 3
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x01, 0x100, 10, 10})).status == kInvalidParameter);       // a reserved flow bit
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x01, 0x40, 0xFFFFFFFF, 10})).status == kInvalidParameter);  // a negative limit
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x01, 0x40, 5000, 10})).status == kInvalidParameter);      // more than the queue
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x0A, 0x83, 100, 200})).status == kOk);
+    CHECK(fake->opts.dtr == hardware::SerialLineControl::Handshake && fake->opts.rts == hardware::SerialLineControl::Handshake && fake->opts.cts_handshake &&
+          !fake->opts.dsr_handshake && fake->opts.xon_xoff_transmit && fake->opts.xon_xoff_receive && fake->opts.xon_limit == 100 &&
+          fake->opts.xoff_limit == 200 && fake->opts.xon_char == 0x11 && fake->opts.xoff_char == 0x13);
+    CHECK(rig.ioctl(sio::kGetHandflow).body == Bytes({16, 0, 0, 0}) + u32s({0x0A, 0x83, 100, 200}));
+    // (the handshakes own DTR and RTS)
+    CHECK(rig.ioctl(sio::kSetDtr).status == kInvalidParameter && rig.ioctl(sio::kClrRts).status == kInvalidParameter);
+    // XON the same as XOFF with XON/XOFF flow control: refused.
+    CHECK(rig.ioctl(sio::kSetChars, Bytes{0x1A, 0, 0, 0, 0x11, 0x11}).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kSetChars, Bytes{0x1A, '?', 0x7F, '\n', 0x11, 0x13}).status == kOk);
+    CHECK(rig.ioctl(sio::kGetChars).body == Bytes({6, 0, 0, 0, 0x1A, '?', 0x7F, '\n', 0x11, 0x13}));
+    CHECK(fake->opts.event_char == '\n' && fake->opts.error_char == '?' && fake->opts.break_char == 0x7F);
+    // The escape character for the line and modem status may not be XON or XOFF then either.
+    CHECK(rig.ioctl(sio::kLsrMstInsert, Bytes{0x11}).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kLsrMstInsert, Bytes{0xFF}).status == kOk && fake->opts.status_escape == 0xFF);
+    CHECK(rig.ioctl(sio::kLsrMstInsert, Bytes{0}).status == kOk && fake->opts.status_escape == 0);
+    // A driver without flow control: plain settings only, the others NOT_SUPPORTED and left as they were.
+    fake->options_ok = false;
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x01, 0x40, 100, 200})).status == kOk);
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x09, 0x40, 100, 200})).status == 0xC00000BB);
+    CHECK(rig.ioctl(sio::kGetHandflow).body == Bytes({16, 0, 0, 0}) + u32s({0x01, 0x40, 100, 200}));
+    fake->options_ok = true;
+    // --- DTR and RTS under the program's control
+    CHECK(rig.ioctl(sio::kClrDtr).status == kOk && answer32(rig.ioctl(sio::kGetDtrRts)) == 2);
+    CHECK(rig.ioctl(sio::kClrRts).status == kOk && answer32(rig.ioctl(sio::kGetDtrRts)) == 0);
+    CHECK(rig.ioctl(sio::kSetDtr).status == kOk && rig.ioctl(sio::kSetRts).status == kOk && answer32(rig.ioctl(sio::kGetDtrRts)) == 3);
+    // Handflow with DTR and RTS off drops them.
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x00, 0x00, 100, 200})).status == kOk && answer32(rig.ioctl(sio::kGetDtrRts)) == 0);
+    // --- the modem status register
+    fake->line_state |= hardware::SerialLines::kCts | hardware::SerialLines::kDsr | hardware::SerialLines::kCarrier;
+    CHECK(answer32(rig.ioctl(sio::kGetModemStatus)) == 0xB0);
+    fake->line_state = uint8_t(fake->line_state ^ (hardware::SerialLines::kCarrier | hardware::SerialLines::kRing));
+    CHECK(answer32(rig.ioctl(sio::kGetModemStatus)) == 0x70);
+    // --- timeouts
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0, 0})).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({1, 2, 3, 4, 5})).status == kOk);
+    CHECK(rig.ioctl(sio::kGetTimeouts).body == Bytes({20, 0, 0, 0}) + u32s({1, 2, 3, 4, 5}));
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({1, 2, 3, 4})).status == kBufferTooSmall && rig.ioctl(sio::kGetTimeouts, {}, 19).status == kBufferTooSmall);
+    // --- break, XON / XOFF by hand
+    CHECK(rig.ioctl(sio::kSetBreakOn).status == kOk && fake->brk && rig.ioctl(sio::kSetBreakOff).status == kOk && !fake->brk);
+    CHECK(rig.ioctl(sio::kSetXoff).status == kOk && fake->held && rig.ioctl(sio::kSetXon).status == kOk && !fake->held);
+    // --- properties: SERIAL_COMMPROP as serial.sys fills it
+    d = rig.ioctl(sio::kGetProperties);
+    CHECK(d.status == kOk && d.body.size() == 4 + 64 && get32(d.body.data()) == 64);
+    if (d.body.size() == 68) {
+      const uint8_t* p = &d.body[4];
+      CHECK(get16(p) == 64 && get16(p + 2) == 2 && get32(p + 4) == 1 && get32(p + 20) == 0x10000000 && get32(p + 24) == 1);
+      CHECK(get32(p + 28) == 0xFF && get32(p + 32) == 0x7F && (get32(p + 36) & 0x00060000) == 0x00060000 && get16(p + 40) == 0x0F);
+      CHECK(get16(p + 42) == 0x1F07 && get32(p + 48) == 4096);
+    }
+    CHECK(rig.ioctl(sio::kGetProperties, {}, 63).status == kBufferTooSmall);
+    // --- statistics
+    fake->stats.bytes_received = 10, fake->stats.bytes_sent = 20, fake->stats.framing_errors = 1, fake->stats.overruns = 5, fake->stats.queue_overruns = 2,
+    fake->stats.parity_errors = 3;
+    CHECK(rig.ioctl(sio::kGetStats).body == Bytes({24, 0, 0, 0}) + u32s({10, 20, 1, 3, 2, 3}));
+    CHECK(rig.ioctl(sio::kClearStats).status == kOk && rig.ioctl(sio::kGetStats).body == Bytes({24, 0, 0, 0}) + u32s({0, 0, 0, 0, 0, 0}));
+    // --- the rest
+    CHECK(answer32(rig.ioctl(sio::kConfigSize)) == 0);
+    CHECK(rig.ioctl(sio::kSetQueueSize, u32s({8192, 4096})).status == kOk && fake->queue == 8192);
+    CHECK(rig.ioctl(sio::kSetQueueSize, u32s({100, 100})).status == kOk && fake->queue == 8192);   // (never smaller)
+    CHECK(answer32(rig.ioctl(sio::kGetModemControl)) == 0x0B && rig.ioctl(sio::kSetModemControl, u32s({0x03})).status == kOk && fake->mcr == 3);
+    CHECK(rig.ioctl(sio::kSetFifoControl, u32s({0xC7})).status == kOk && fake->fcr == 0xC7);
+    CHECK(rig.ioctl(sio::kResetDevice).status == kOk);
+    CHECK(rig.ioctl(sio::kGetCommConfig).status == kInvalidDeviceRequest && rig.ioctl(sio::kSetCommConfig).status == kInvalidDeviceRequest);
+    CHECK(rig.ioctl(0x001B0FFC).status == kInvalidDeviceRequest && rig.ioctl(0x00090028).status == kInvalidDeviceRequest);
+    // --- query and set information
+    {
+      Bytes b;
+      le32(b, 5), le32(b, 0), add(b, Bytes(24, 0));
+      d = rig.answers.take(rig.send(5, b, rig.file));
+      CHECK(d.status == kOk && d.body.size() == 4 + 22 && get32(d.body.data()) == 22);
+      Bytes p;
+      le32(p, 14), le32(p, 0), add(p, Bytes(24, 0));
+      CHECK(rig.answers.take(rig.send(5, p, rig.file)).body == Bytes({8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+      Bytes q;
+      le32(q, 4), le32(q, 0), add(q, Bytes(24, 0));
+      CHECK(rig.answers.take(rig.send(5, q, rig.file)).status == kInvalidParameter);
+      Bytes e;
+      le32(e, 20), le32(e, 8), add(e, Bytes(24, 0)), le64(e, 0);
+      CHECK(rig.answers.take(rig.send(6, e, rig.file)).status == kOk);
+      Bytes f;
+      le32(f, 4), le32(f, 36), add(f, Bytes(24, 0)), add(f, Bytes(36, 0));
+      CHECK(rig.answers.take(rig.send(6, f, rig.file)).status == kInvalidParameter);
+    }
+    // --- a request on another handle
+    CHECK(rig.answers.take(rig.send(3, u32s({4, 0, 0, 0, 0, 0, 0, 0}), rig.file + 7)).status == 0xC0000008);
+    // --- close and open again: the settings stay, the wait mask does not
+    CHECK(rig.ioctl(sio::kSetWaitMask, u32s({1})).status == kOk);
+    CHECK(rig.close().status == kOk && !fake->opened && fake->closes == 1);
+    CHECK(rig.create().status == kOk && fake->opened && fake->opens == 2 && fake->cfg.baud == 9600);
+    CHECK(answer32(rig.ioctl(sio::kGetBaudRate)) == 9600 && answer32(rig.ioctl(sio::kGetWaitMask)) == 0);
+    CHECK(rig.ioctl(sio::kGetTimeouts).body == Bytes({20, 0, 0, 0}) + u32s({1, 2, 3, 4, 5}));
+    // A port that is gone: STATUS_NO_SUCH_DEVICE.
+    CHECK(rig.close().status == kOk);
+    fake->is_present = false;
+    CHECK(rig.create().status == kNoSuchDevice);
+    CHECK(rig.answers.done.empty());
+  }
+  CHECK(a.live == 0);
+}
+
+void test_serial_reads_writes() {
+  TestAllocator a;
+  {
+    SerialRig rig(a);
+    SharedPointer<FakeSerial> fake = serial_rig(rig);
+    CHECK(rig.create().status == kOk);
+    // --- no timeouts: a read waits until it has every byte
+    uint32_t id = rig.read_id(4);
+    CHECK(!rig.answers.has(id) && rig.port->busy());
+    fake->receive({1, 2});
+    rig.poll(5001);
+    CHECK(!rig.answers.has(id));
+    fake->receive({3, 4, 5});
+    rig.poll(900000);
+    CHECK(read_answer(rig.answers.take(id), kOk, {1, 2, 3, 4}));
+    // --- MAXULONG, 0, 0: at once with what there is
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0xFFFFFFFF, 0, 0, 0, 0})).status == kOk);
+    CHECK(read_answer(rig.answers.take(rig.read_id(10)), kOk, {5}));
+    CHECK(read_answer(rig.answers.take(rig.read_id(10)), kOk, {}));
+    // --- MAXULONG, MAXULONG, 100: the first byte, or STATUS_TIMEOUT after 100 ms
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0xFFFFFFFF, 0xFFFFFFFF, 100, 0, 0})).status == kOk);
+    rig.now = 10000;
+    id = rig.read_id(10);
+    rig.poll(10050);
+    CHECK(!rig.answers.has(id));
+    fake->receive({9, 8});
+    rig.poll(10060);
+    CHECK(read_answer(rig.answers.take(id), kOk, {9, 8}));
+    id = rig.read_id(10);
+    rig.poll(10159);
+    CHECK(!rig.answers.has(id));
+    rig.poll(10160);
+    CHECK(read_answer(rig.answers.take(id), kStatusTimeout, {}));
+    // --- the total timeout: 10 ms a byte and 50
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 10, 50, 0, 0})).status == kOk);
+    rig.now = 20000;
+    id = rig.read_id(5);
+    fake->receive({1, 2});
+    rig.poll(20099);
+    CHECK(!rig.answers.has(id));
+    rig.poll(20100);
+    CHECK(read_answer(rig.answers.take(id), kStatusTimeout, {1, 2}));
+    // --- the interval timeout: from the first byte on, no gap longer than 20 ms
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({20, 0, 0, 0, 0})).status == kOk);
+    rig.now = 30000;
+    id = rig.read_id(5);
+    rig.poll(90000);
+    CHECK(!rig.answers.has(id));   // (no byte yet: no timer)
+    fake->receive({7});
+    rig.poll(90001);
+    rig.poll(90021);
+    CHECK(!rig.answers.has(id));
+    fake->receive({6});
+    rig.poll(90030);
+    rig.poll(90050);
+    CHECK(!rig.answers.has(id));
+    rig.poll(90051);
+    CHECK(read_answer(rig.answers.take(id), kStatusTimeout, {7, 6}));
+    // Two reads queue: the second's timers start when it is served.
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 100, 0, 0})).status == kOk);
+    rig.now = 100000;
+    const uint32_t r1 = rig.read_id(1), r2 = rig.read_id(1);
+    rig.poll(100050);
+    fake->receive({0x55});
+    rig.poll(100060);
+    CHECK(read_answer(rig.answers.take(r1), kOk, {0x55}) && !rig.answers.has(r2));
+    rig.poll(100159);
+    CHECK(!rig.answers.has(r2));
+    rig.poll(100160);
+    CHECK(read_answer(rig.answers.take(r2), kStatusTimeout, {}));
+    CHECK(!rig.port->busy());
+
+    // --- writes: done when the hardware has every byte
+    Bytes data(100);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i);
+    id = rig.write_id(data);
+    CHECK(!rig.answers.has(id) && fake->txq.size() == 64);
+    const uint32_t flush = rig.answers.take(rig.send(9, Bytes(32, 0), rig.file)).completion;   // (pending behind the write: no answer yet)
+    CHECK(flush == 0);
+    const uint32_t flush_id = rig.next - 1;
+    fake->send(64);
+    rig.poll(100200);
+    CHECK(!rig.answers.has(id) && fake->txq.size() == 36);
+    fake->send(36);
+    rig.poll(100201);
+    CHECK(write_answer(rig.answers.take(id), kOk, 100) && fake->wire == data);
+    CHECK(rig.answers.take(flush_id).status == kOk);
+    CHECK(rig.answers.take(rig.send(9, Bytes(32, 0), rig.file)).status == kOk);   // (nothing before it)
+    // The write total timeout: 1 ms a byte and 10; what is still queued is not sent.
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 0, 1, 10})).status == kOk);
+    fake->wire.clear();
+    rig.now = 200000;
+    id = rig.write_id(data);
+    fake->send(30);
+    rig.poll(200109);
+    CHECK(!rig.answers.has(id));
+    rig.poll(200110);
+    CHECK(write_answer(rig.answers.take(id), kStatusTimeout, 30) && fake->txq.empty() && fake->wire.size() == 30);
+    // A zero-length read and write complete at once.
+    CHECK(read_answer(rig.answers.take(rig.read_id(0)), kOk, {}) && write_answer(rig.answers.take(rig.write_id({})), kOk, 0));
+
+    // --- immediate characters: pending until sent, one at a time, the write timeout for one byte
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 0, 0, 0})).status == kOk);
+    id = rig.ioctl_id(sio::kImmediateChar, {0x42});
+    CHECK(!rig.answers.has(id) && fake->immediate == 0x42);
+    CHECK(rig.ioctl(sio::kImmediateChar, {0x43}).status == kInvalidParameter);
+    {
+      Answers::Done d = rig.ioctl(sio::kGetCommStatus);
+      CHECK(d.status == kOk && d.body.size() == 24 && d.body[4 + 17] == 1);   // WaitForImmediate
+    }
+    fake->send(1);
+    rig.poll(200200);
+    CHECK(rig.answers.take(id).status == kOk && fake->wire.back() == 0x42);
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 0, 0, 10})).status == kOk);
+    rig.now = 300000;
+    id = rig.ioctl_id(sio::kImmediateChar, {0x44});
+    rig.poll(300010);
+    CHECK(rig.answers.take(id).status == kStatusTimeout);
+    fake->immediate = -1;
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 0, 0, 0})).status == kOk);
+
+    // --- XOFF_COUNTER: the XOFF goes out, then it waits for the count, its timeout, or a write after it
+    CHECK(rig.ioctl(sio::kXoffCounter, u32s({100, 0, 0x13})).status == kInvalidParameter);
+    rig.now = 400000;
+    fake->wire.clear();
+    id = rig.ioctl_id(sio::kXoffCounter, u32s({100, 3, 0x13}));
+    CHECK(!rig.answers.has(id));
+    fake->send(1);
+    CHECK(fake->wire == Bytes({0x13}));
+    fake->receive({1, 2});
+    rig.poll(400010);
+    CHECK(!rig.answers.has(id));
+    fake->receive({3});
+    rig.poll(400020);
+    CHECK(rig.answers.take(id).status == kOk);
+    (void)rig.read_id(3);   // (takes the three bytes)
+    rig.answers.done.clear();
+    id = rig.ioctl_id(sio::kXoffCounter, u32s({50, 5, 0x13}));
+    fake->send(1);
+    rig.poll(400069);
+    CHECK(!rig.answers.has(id));
+    rig.poll(400070);
+    CHECK(rig.answers.take(id).status == 0x4000000C);   // STATUS_SERIAL_COUNTER_TIMEOUT
+    id = rig.ioctl_id(sio::kXoffCounter, u32s({0, 5, 0x13}));
+    const uint32_t w = rig.write_id({0xAA});
+    rig.poll(400100);
+    CHECK(rig.answers.take(id).status == 0x40000008);   // STATUS_SERIAL_MORE_WRITES
+    fake->send(8);
+    rig.poll(400101);
+    CHECK(write_answer(rig.answers.take(w), kOk, 1));
+
+    // --- purge
+    CHECK(rig.ioctl(sio::kPurge, u32s({0})).status == kInvalidParameter && rig.ioctl(sio::kPurge, u32s({0x10})).status == kInvalidParameter);
+    id = rig.read_id(8);
+    fake->receive({1, 2, 3});
+    CHECK(rig.ioctl(sio::kPurge, u32s({2})).status == kOk);   // RXABORT
+    {
+      const Answers::Done cancelled = rig.answers.take(id);
+      CHECK(read_answer(cancelled, kCancelled, {1, 2, 3}) || read_answer(cancelled, kCancelled, {}));
+    }
+    fake->receive({4, 5});
+    CHECK(rig.ioctl(sio::kPurge, u32s({8})).status == kOk && fake->rx.empty());   // RXCLEAR
+    fake->tx_room = 4;
+    id = rig.write_id({1, 2, 3, 4, 5, 6});
+    CHECK(rig.ioctl(sio::kPurge, u32s({1 | 4})).status == kOk);   // TXABORT | TXCLEAR
+    CHECK(write_answer(rig.answers.take(id), kCancelled, 0) && fake->txq.empty());
+    fake->tx_room = 64;
+
+    // --- the comm status, and ERROR_ABORT
+    fake->receive({1, 2, 3});
+    fake->errors |= hardware::SerialError::kFraming;
+    fake->holds = 1;
+    fake->tx_room = 2;
+    id = rig.write_id({1, 2, 3, 4, 5});
+    Answers::Done d = rig.ioctl(sio::kGetCommStatus);
+    CHECK(d.status == kOk && d.body.size() == 24 && get32(d.body.data()) == 20);
+    if (d.body.size() == 24) CHECK(get32(&d.body[4]) == 2 && get32(&d.body[8]) == 1 && get32(&d.body[12]) == 3 && get32(&d.body[16]) == 5 && d.body[20] == 0);
+    d = rig.ioctl(sio::kGetCommStatus);
+    CHECK(get32(&d.body[4]) == 0);   // (read: cleared)
+    CHECK(rig.ioctl(sio::kGetCommStatus, {}, 19).status == kBufferTooSmall);
+    CHECK(rig.ioctl(sio::kPurge, u32s({1 | 2 | 4 | 8})).status == kOk && write_answer(rig.answers.take(id), kCancelled, 0));
+    fake->tx_room = 64;
+    CHECK(rig.ioctl(sio::kSetHandflow, u32s({0x80000001, 0x40, 100, 200})).status == kOk);
+    id = rig.read_id(4);
+    fake->errors |= hardware::SerialError::kParity;
+    fake->events |= hardware::SerialEvent::kError;
+    rig.poll(500000);
+    CHECK(read_answer(rig.answers.take(id), kCancelled, {}));
+    CHECK(read_answer(rig.answers.take(rig.read_id(4)), kCancelled, {}) && write_answer(rig.answers.take(rig.write_id({1})), kCancelled, 0));
+    d = rig.ioctl(sio::kGetCommStatus);
+    CHECK(get32(&d.body[4]) == 0x10);
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0xFFFFFFFF, 0, 0, 0, 0})).status == kOk);
+    CHECK(read_answer(rig.answers.take(rig.read_id(4)), kOk, {}));   // (and works again)
+
+    // --- the close: what is pending is cancelled, the port goes when the last bytes have
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({0, 0, 0, 0, 0})).status == kOk);
+    fake->send(100);
+    const uint32_t pending_read = rig.read_id(4);
+    const uint32_t pending_immediate = rig.ioctl_id(sio::kImmediateChar, {0x41});
+    const uint32_t pending_write = rig.write_id({1, 2, 3});
+    CHECK(rig.close().status == kOk);
+    CHECK(read_answer(rig.answers.take(pending_read), kCancelled, {}) && write_answer(rig.answers.take(pending_write), kCancelled, 0));
+    CHECK(rig.answers.take(pending_immediate).status == kCancelled && fake->txq.empty());
+    CHECK(fake->opened);   // (the byte the transmitter has: still going)
+    rig.poll(600000);
+    CHECK(fake->opened);
+    fake->send(1);
+    rig.poll(600001);
+    CHECK(!fake->opened && fake->wire.back() == 0x41);
+    // A transmitter that never empties: the port goes after kCloseDrainMs.
+    CHECK(rig.create().status == kOk);
+    (void)rig.ioctl_id(sio::kImmediateChar, {0x42});
+    CHECK(rig.close().status == kOk);
+    rig.answers.done.clear();
+    rig.poll(700000);
+    rig.poll(700000 + RedirectedSerialPort::kCloseDrainMs - 1);
+    CHECK(fake->opened);
+    rig.poll(700000 + RedirectedSerialPort::kCloseDrainMs);
+    CHECK(!fake->opened);
+    CHECK(rig.answers.done.empty());
+  }
+  CHECK(a.live == 0);
+}
+
+void test_serial_events() {
+  TestAllocator a;
+  for (int reported = 0; reported < 2; ++reported) {
+    SerialRig rig(a);
+    SharedPointer<FakeSerial> fake = serial_rig(rig);
+    fake->events_reported = reported == 1;
+    CHECK(rig.create().status == kOk);
+    CHECK(rig.ioctl(sio::kWaitOnMask).status == kInvalidParameter);   // (no mask)
+    CHECK(rig.ioctl(sio::kSetWaitMask, u32s({0x4000})).status == kInvalidParameter);
+    CHECK(rig.ioctl(sio::kSetWaitMask, u32s({0x0001 | 0x0008 | 0x0004})).status == kOk);   // RXCHAR, CTS, TXEMPTY
+    CHECK(answer32(rig.ioctl(sio::kGetWaitMask)) == 0x000D);
+    uint32_t id = rig.ioctl_id(sio::kWaitOnMask, {});
+    CHECK(!rig.answers.has(id) && rig.port->busy());
+    CHECK(rig.ioctl(sio::kWaitOnMask).status == kInvalidParameter);   // (one at a time)
+    fake->line_state |= hardware::SerialLines::kDsr;   // (not in the mask)
+    fake->events |= hardware::SerialEvent::kDsr;
+    rig.poll(6000);
+    CHECK(!rig.answers.has(id));
+    fake->receive({0x31});
+    rig.poll(6001);
+    Answers::Done d = rig.answers.take(id);
+    CHECK(d.status == kOk && d.body == Bytes({4, 0, 0, 0, 1, 0, 0, 0}));
+    // What happened before the wait answers it at once.
+    fake->line_state ^= hardware::SerialLines::kCts;
+    fake->events |= hardware::SerialEvent::kCts;
+    rig.poll(6002);
+    CHECK(answer32(rig.ioctl(sio::kWaitOnMask)) == 0x0008);
+    // The last byte leaving: TXEMPTY.
+    (void)rig.write_id({1, 2});
+    rig.poll(6003);
+    fake->send(2);
+    rig.poll(6004);
+    rig.answers.done.clear();
+    CHECK(answer32(rig.ioctl(sio::kWaitOnMask)) == 0x0004);
+    // A new mask ends a wait with no events.
+    id = rig.ioctl_id(sio::kWaitOnMask, {});
+    CHECK(rig.ioctl(sio::kSetWaitMask, u32s({0x0001})).status == kOk);
+    d = rig.answers.take(id);
+    CHECK(d.status == kOk && answer32(d) == 0);
+    // The close ends one too.
+    id = rig.ioctl_id(sio::kWaitOnMask, {});
+    CHECK(rig.close().status == kOk && answer32(rig.answers.take(id)) == 0);
+    CHECK(rig.answers.done.empty());
+  }
+  CHECK(a.live == 0);
+}
+
+// A parallel port driver for the tests.
+struct FakeParallel final : hardware::IParallelPort {
+  bool is_present = true, opened = false, feed = false;
+  int resets = 0;
+  std::deque<uint8_t> q;
+  Bytes wire, reverse, device_id;
+  size_t room = 64;
+  uint8_t lines = hardware::ParallelStatus::kSelected;
+  hardware::ParallelResult read_result = hardware::ParallelResult::Ok, id_result = hardware::ParallelResult::Ok;
+  hardware::ParallelStatistics stats;
+  const char* name() const override { return "LPT1"; }
+  bool initialize() override { return true; }
+  bool present() const override { return is_present; }
+  void shutdown() override {}
+  bool open() override { return opened ? false : (opened = true); }
+  void close() override { opened = false; }
+  bool is_open() const override { return opened; }
+  uint32_t write(ConstByteView d) override {
+    const size_t n = std::min<size_t>(d.size(), room > q.size() ? room - q.size() : 0);
+    for (size_t i = 0; i < n; ++i) q.push_back(d[i]);
+    return uint32_t(n);
+  }
+  uint32_t bytes_writable() const override { return uint32_t(room - q.size()); }
+  bool transmit_pending() const override { return !q.empty(); }
+  void discard_output() override { q.clear(); }
+  void poll() override {}
+  uint8_t status() const override { return lines; }
+  void reset_peripheral() override { ++resets; }
+  void set_auto_feed(bool on) override { feed = on; }
+  bool auto_feed() const override { return feed; }
+  hardware::ParallelResult read(ByteView out, uint32_t* got) override {
+    *got = 0;
+    if (read_result != hardware::ParallelResult::Ok) return read_result;
+    while (*got < out.size() && *got < reverse.size()) out[*got] = reverse[*got], ++*got;
+    reverse.erase(reverse.begin(), reverse.begin() + *got);
+    return hardware::ParallelResult::Ok;
+  }
+  hardware::ParallelResult read_device_id(ByteBuffer* out) override {
+    out->clear();
+    if (id_result != hardware::ParallelResult::Ok) return id_result;
+    return out->append(view(device_id)) ? hardware::ParallelResult::Ok : hardware::ParallelResult::OutOfMemory;
+  }
+  hardware::ParallelStatistics statistics() const override { return stats; }
+  void take(size_t n) {
+    while (n-- && !q.empty()) wire.push_back(q.front()), q.pop_front(), ++stats.bytes_sent;
+  }
+};
+
+using ParallelRig = PortRig<RedirectedParallelPort>;
+namespace pio = parallel_ioctl;
+
+void test_parallel() {
+  TestAllocator a;
+  {
+    ParallelRig rig(a);
+    SharedPointer<FakeParallel> fake = SharedPointer<FakeParallel>::make(a);
+    rig.port = UniquePointer<RedirectedParallelPort>::make(a, a, SharedPointer<hardware::IParallelPort>(fake), StringView("LPT1"), 0x50, rig.answers);
+    CHECK(rig.create().status == kOk && fake->opened);
+    const uint32_t first = rig.file;
+    CHECK(rig.create().status == kAccessDenied);
+    rig.file = first;
+    // --- writes: done when the printer has taken every byte
+    uint32_t id = rig.write_id(text("Hello, printer"));
+    CHECK(!rig.answers.has(id) && rig.port->busy());
+    fake->take(5);
+    rig.poll(6000);
+    CHECK(!rig.answers.has(id));
+    fake->take(100);
+    rig.poll(6001);
+    CHECK(write_answer(rig.answers.take(id), kOk, 14) && fake->wire == text("Hello, printer"));
+    // SERIAL_TIMEOUTS' write part: STATUS_IO_TIMEOUT with what went.
+    CHECK(rig.ioctl(sio::kSetTimeouts, u32s({1, 2, 3, 0, 10})).status == kOk);
+    CHECK(rig.ioctl(sio::kGetTimeouts).body == Bytes({20, 0, 0, 0}) + u32s({1, 2, 3, 0, 10}));
+    fake->room = 4;
+    rig.now = 7000;
+    id = rig.write_id(text("0123456789"));
+    fake->take(3);
+    rig.poll(7009);
+    CHECK(!rig.answers.has(id));
+    rig.poll(7010);
+    CHECK(write_answer(rig.answers.take(id), kIoTimeout, 3) && fake->q.empty());
+    fake->room = 64;
+    // --- the status
+    Answers::Done d = rig.ioctl(pio::kQueryInformation);
+    CHECK(d.status == kOk && d.body == Bytes({1, 0, 0, 0, 0x80}));
+    fake->lines = hardware::ParallelStatus::kBusy | hardware::ParallelStatus::kError | hardware::ParallelStatus::kPaperOut;
+    CHECK(rig.ioctl(pio::kQueryInformation).body == Bytes({1, 0, 0, 0, 0x40 | 0x08 | 0x04 | 0x10}));
+    fake->lines = hardware::ParallelStatus::kSelected;
+    CHECK(rig.ioctl(pio::kQueryInformation, {}, 0).status == kBufferTooSmall);
+    CHECK(rig.ioctl(pio::kSetInformation, Bytes{0x01 | 0x02}).status == kOk && fake->resets == 1 && fake->feed);
+    CHECK(rig.ioctl(pio::kQueryInformation).body == Bytes({1, 0, 0, 0, 0x80 | 0x02}));
+    CHECK(rig.ioctl(pio::kSetInformation, Bytes{0x04}).status == kInvalidParameter && rig.ioctl(pio::kSetInformation, Bytes{}).status == kBufferTooSmall);
+    CHECK(rig.ioctl(pio::kSetInformation, Bytes{0}).status == kOk && !fake->feed);
+    // --- the IEEE 1284 Device ID
+    fake->device_id = {0x00, 0x10};
+    add(fake->device_id, text("MFG:ACME;MDL:X1;"));
+    d = rig.ioctl(pio::kQueryDeviceId);
+    Bytes expected = {17, 0, 0, 0};
+    add(expected, text("MFG:ACME;MDL:X1;")), expected.push_back(0);
+    CHECK(d.status == kOk && d.body == expected);
+    CHECK(answer32(rig.ioctl(pio::kQueryDeviceIdSize)) == 17);
+    d = rig.ioctl(pio::kQueryRawDeviceId);
+    CHECK(d.status == kOk && d.body.size() == 4 + 19 && d.body[4] == 0 && d.body[5] == 0x10 && d.body.back() == 0);
+    CHECK(rig.ioctl(pio::kQueryDeviceId, {}, 16).status == kBufferTooSmall);
+    fake->id_result = hardware::ParallelResult::NotSupported;
+    CHECK(rig.ioctl(pio::kQueryDeviceId).status == kInvalidDeviceRequest);
+    fake->id_result = hardware::ParallelResult::Timeout;
+    CHECK(rig.ioctl(pio::kQueryDeviceId).status == kIoTimeout);
+    // --- modes
+    CHECK(rig.ioctl(pio::kIeee1284GetMode).body == Bytes({4, 0, 0, 0, 0, 0, 1, 0}));
+    CHECK(rig.ioctl(pio::kGetDeviceCaps).body == Bytes({4, 0, 0, 0, 4, 0, 3, 0}));
+    CHECK(rig.ioctl(pio::kGetDefaultModes).body == Bytes({4, 0, 0, 0, 4, 0, 1, 0}));
+    CHECK(rig.ioctl(pio::kIeee1284Negotiate, Bytes{0x04, 0, 0x02, 0}, 4).body == Bytes({4, 0, 0, 0, 4, 0, 2, 0}));
+    CHECK(rig.ioctl(pio::kIeee1284Negotiate, Bytes{0x10, 0, 0, 0}, 4).status == kInvalidDeviceRequest);   // ECP: not this port
+    CHECK(rig.ioctl(pio::kIeee1284GetMode).body == Bytes({4, 0, 0, 0, 4, 0, 2, 0}));
+    // --- the reverse channel
+    fake->reverse = text("ok");
+    d = rig.answers.take(rig.read_id(10));
+    CHECK(read_answer(d, kOk, text("ok")));
+    fake->read_result = hardware::ParallelResult::NotSupported;
+    CHECK(rig.answers.take(rig.read_id(10)).status == kInvalidDeviceRequest);
+    // --- the rest
+    CHECK(rig.ioctl(pio::kPing).status == kOk && rig.ioctl(pio::kIsPortFree).body == Bytes({1, 0, 0, 0, 1}));
+    CHECK(rig.ioctl(pio::kQueryLocation).body == Bytes({5, 0, 0, 0, 'L', 'P', 'T', '1', 0}));
+    CHECK(rig.ioctl(pio::kSetWriteAddress, Bytes{1}).status == kInvalidDeviceRequest && rig.ioctl(pio::kTest).status == kInvalidDeviceRequest);
+    CHECK(rig.ioctl(pio::kEcpHostRecovery).status == kInvalidDeviceRequest);
+    // --- close with a write pending, then a port that is gone
+    fake->room = 2;
+    id = rig.write_id(text("abcdef"));
+    CHECK(rig.close().status == kOk && rig.answers.take(id).status == kCancelled && !fake->opened);
+    fake->is_present = false;
+    CHECK(rig.create().status == kNoSuchDevice);
+    CHECK(rig.answers.done.empty());
+  }
+  CHECK(a.live == 0);
+}
+
+// Every request body of a port cut short and with bits flipped: no crash, no leak, an answer for each.
+void test_ports_damage() {
+  TestAllocator a;
+  std::vector<std::pair<uint32_t, Bytes>> requests;
+  auto control = [](uint32_t code, const Bytes& in) {
+    Bytes b;
+    le32(b, 256), le32(b, uint32_t(in.size())), le32(b, code), add(b, Bytes(20, 0)), add(b, in);
+    return b;
+  };
+  {
+    Bytes w;
+    le32(w, 4), le64(w, 0), add(w, Bytes(20, 0)), add(w, {1, 2, 3, 4});
+    requests.push_back({4, w});
+    requests.push_back({3, u32s({4, 0, 0, 0, 0, 0, 0, 0})});
+    requests.push_back({0x0E, control(sio::kSetHandflow, u32s({0x0A, 0x83, 100, 200}))});
+    requests.push_back({0x0E, control(sio::kSetLineControl, {0, 0, 8})});
+    requests.push_back({0x0E, control(sio::kSetChars, {0x1A, 0, 0, 0, 0x11, 0x13})});
+    requests.push_back({0x0E, control(sio::kSetTimeouts, u32s({1, 2, 3, 4, 5}))});
+    requests.push_back({0x0E, control(sio::kXoffCounter, u32s({10, 2, 0x13}))});
+    requests.push_back({0x0E, control(sio::kSetWaitMask, u32s({0x1FF}))});
+    requests.push_back({0x0E, control(sio::kPurge, u32s({15}))});
+    requests.push_back({0x0E, control(pio::kIeee1284Negotiate, {4, 0, 2, 0})});
+    requests.push_back({0x0E, control(pio::kSetInformation, {3})});
+  }
+  uint32_t seed = 1;
+  for (const auto& [major, body] : requests) {
+    damage(body, 64, seed++, [&](const Bytes& m) {
+      {
+        SerialRig rig(a);
+        SharedPointer<FakeSerial> fake = serial_rig(rig);
+        CHECK(rig.create().status == kOk);
+        const size_t before = rig.answers.done.size();
+        (void)rig.send(major, m, rig.file);
+        fake->send(1000);
+        fake->receive({1, 2, 3, 4});
+        rig.poll(rig.now + 100000);
+        CHECK(rig.answers.done.size() <= before + 1);
+        (void)rig.close();
+      }
+      {
+        ParallelRig rig(a);
+        SharedPointer<FakeParallel> fake = SharedPointer<FakeParallel>::make(a);
+        rig.port = UniquePointer<RedirectedParallelPort>::make(a, a, SharedPointer<hardware::IParallelPort>(fake), StringView("LPT1"), 0x50, rig.answers);
+        CHECK(rig.create().status == kOk);
+        (void)rig.send(major, m, rig.file);
+        fake->take(1000);
+        rig.poll(rig.now + 100000);
+        (void)rig.close();
+      }
+    });
+  }
+  CHECK(a.live == 0);
+}
+
+// The ports through the device redirection channel: announced, routed, polled.
+struct TwoPorts final : IRedirectedPorts {
+  SharedPointer<hardware::ISerialPort> serial;
+  SharedPointer<hardware::IParallelPort> parallel;
+  uint32_t serial_port_count() override { return 1; }
+  SharedPointer<hardware::ISerialPort> serial_port(uint32_t index) override { return index == 0 ? serial : SharedPointer<hardware::ISerialPort>(); }
+  uint32_t parallel_port_count() override { return 1; }
+  SharedPointer<hardware::IParallelPort> parallel_port(uint32_t index) override { return index == 0 ? parallel : SharedPointer<hardware::IParallelPort>(); }
+};
+
+void test_ports_channel(const std::string& tmp) {
+  TestAllocator a;
+  {
+    DeviceRig rig(a, tmp);
+    SharedPointer<FakeSerial> serial = SharedPointer<FakeSerial>::make(a);
+    SharedPointer<FakeParallel> parallel = SharedPointer<FakeParallel>::make(a);
+    TwoPorts ports;
+    ports.serial = SharedPointer<hardware::ISerialPort>(serial);
+    ports.parallel = SharedPointer<hardware::IParallelPort>(parallel);
+    rig.devices->set_ports(&ports);
+    CHECK(rig.devices->initialize());
+    rig.devices->channel_joined(1004);
+    rig.start();
+    auto& sent = rig.host.sent;
+    CHECK(sent.size() == 4);
+    if (sent.size() == 4) {
+      // The capability set has CAP_PORT_TYPE (version 1).
+      const Bytes& caps = sent[2].second;
+      bool port_cap = false;
+      for (size_t i = 8; i + 8 <= caps.size();) {
+        const uint32_t type = get16(&caps[i]), length = get16(&caps[i + 2]);
+        if (type == 3) port_cap = length == 8 && get32(&caps[i + 4]) == 1;
+        if (length < 8) break;
+        i += length;
+      }
+      CHECK(get16(&caps[4]) == 4 && port_cap);
+      // The device list: the drive, the printer, COM1 (id 0x40) and LPT1 (0x50).
+      const Bytes& list = sent[3].second;
+      CHECK(get32(&list[4]) == 4);
+      const std::string all(list.begin(), list.end());
+      const size_t com = all.find(std::string("COM1\0\0\0\0", 8)), lpt = all.find(std::string("LPT1\0\0\0\0", 8));
+      CHECK(com != std::string::npos && lpt != std::string::npos);
+      if (com != std::string::npos && lpt != std::string::npos) {
+        CHECK(get32(&list[com - 8]) == 1 && get32(&list[com - 4]) == 0x40 && get32(&list[com + 8]) == 0);
+        CHECK(get32(&list[lpt - 8]) == 2 && get32(&list[lpt - 4]) == 0x50 && get32(&list[lpt + 8]) == 0 && lpt + 12 == list.size());
+      }
+    }
+    // A create on COM1, a read that waits, the byte, the poll.
+    Bytes b;
+    le32(b, 0xC0000000u), le64(b, 0), le32(b, 0), le32(b, 0), le32(b, 1), le32(b, 0), le32(b, 0);
+    Completion c = rig.irp(0x40, 0, 0, 0, b);
+    CHECK(c.status == 0 && c.device == 0x40 && serial->opened);
+    const uint32_t file = DeviceRig::file_of(c);
+    Bytes r;
+    le32(r, 2), le64(r, 0), add(r, Bytes(20, 0));
+    c = rig.irp(0x40, file, 3, 0, r, false);
+    CHECK(rig.devices->ports_busy());
+    serial->receive({'h', 'i'});
+    const size_t before = sent.size();
+    CHECK(rig.devices->poll(rig.host.now + 10));
+    CHECK(sent.size() == before + 1);
+    if (sent.size() == before + 1) {
+      c = DeviceRig::parse(sent.back().second, 0);
+      CHECK(c.device == 0x40 && c.status == 0 && c.body == Bytes({2, 0, 0, 0, 'h', 'i'}));
+    }
+    CHECK(!rig.devices->ports_busy());
+    // LPT1 too; a device the server turned down gets no requests.
+    c = rig.irp(0x50, 0, 0, 0, b);
+    CHECK(c.status == 0 && parallel->opened);
+    Bytes no;
+    le32(no, 0x50), le32(no, 0xC0000001u);
+    CHECK(rig.message(DeviceRig::core(0x6472, no)));
+    CHECK(rig.irp(0x50, 0, 0, 0, b).status == kNoSuchDevice);
+  }
+  CHECK(a.live == 0);
+}
+
+// --- short names --------------------------------------------------------------------------------------------------------------------
+
+struct NamesIn final : IShortNameFolder {
+  std::set<std::string> names;   // upper case
+  bool has_name(StringView name) override {
+    std::string s(name.data(), name.size());
+    for (char& c : s) c = char(toupper(uint8_t(c)));
+    return names.count(s) != 0;
+  }
+};
+
+std::string short_of(ShortNameTable& table, StringView folder, const std::string& name, IShortNameFolder& in) {
+  FixedString<16> out;
+  const ShortNameTable::Result r = table.short_name(folder, StringView(name.data(), name.size()), in, &out);
+  if (r == ShortNameTable::Result::None) return "";
+  if (r != ShortNameTable::Result::Ok) return "<failed>";
+  return std::string(out.view().data(), out.view().size());
+}
+
+void test_short_names() {
+  auto sv = [](const char* s) { return StringView(s); };
+  // --- what is 8.3 already
+  CHECK(is_short_name(sv("README.TXT")) && is_short_name(sv("readme.txt")) && is_short_name(sv("README")) && is_short_name(sv("A.B")));
+  CHECK(is_short_name(sv("readme.TXT")) && is_short_name(sv("LONGFI~1.HTM")) && is_short_name(sv("12345678.123")));
+  CHECK(!is_short_name(sv("ReadMe.txt")) && !is_short_name(sv("a.b.c")) && !is_short_name(sv("toolongname.txt")) && !is_short_name(sv("file.html")));
+  CHECK(!is_short_name(sv("my file.txt")) && !is_short_name(sv("a+b.txt")) && !is_short_name(sv(".profile")) && !is_short_name(sv("")));
+  CHECK(!is_short_name(sv("name.")) && !is_short_name(sv("[x].txt")) && !is_short_name(sv("caf\xc3\xa9.txt")) && !is_short_name(sv(".")));
+  // --- RtlGenerate8dot3Name's checksum (worked through by hand from its definition)
+  CHECK(short_name_checksum(sv("")) == 0 && short_name_checksum(sv("a")) == 0x61 && short_name_checksum(sv("ab")) == 0x6162);
+  CHECK(short_name_checksum(sv("abc")) == 0x93B1);
+  // --- the candidates
+  FixedString<16> c;
+  auto cand = [&](const char* name, uint32_t attempt) {
+    if (!short_name_candidate(StringView(name), attempt, &c)) return std::string("<none>");
+    return std::string(c.view().data(), c.view().size());
+  };
+  CHECK(cand("Long File Name.html", 1) == "LONGFI~1.HTM" && cand("Long File Name.html", 4) == "LONGFI~4.HTM");
+  char hex[8];
+  snprintf(hex, sizeof hex, "%04X", short_name_checksum(sv("Long File Name.html")));
+  CHECK(cand("Long File Name.html", 5) == std::string("LO") + hex + "~1.HTM" && cand("Long File Name.html", 13) == std::string("LO") + hex + "~9.HTM");
+  CHECK(cand("Long File Name.html", 14) == std::string("LO") + std::string(hex, 3) + "~10.HTM");
+  CHECK(cand("Long File Name.html", 4 + 999999 - 4).size() == 12);
+  CHECK(cand("Long File Name.html", 1000000) == "<none>" && cand("x", 0) == "<none>");
+  CHECK(cand(".profile", 1) == "PROFIL~1" && cand("a.b.c.d", 1) == "ABC~1.D" && cand("my file", 1) == "MYFILE~1");
+  CHECK(cand("caf\xc3\xa9 au lait.text", 1) == "CAF_AU~1.TEX" && cand("a+b=c;d.txt", 1) == "A_B_C_~1.TXT");
+  CHECK(cand("x.tar.gz", 1) == "XTAR~1.GZ" && cand("...", 1) == "<none>" && cand("  .txt", 1) == "TXT~1");
+  CHECK(cand("ab.html", 7) == std::string("AB") + [&] { snprintf(hex, sizeof hex, "%04X", short_name_checksum(sv("ab.html"))); return std::string(hex); }() + "~3.HTM");
+  // --- the table: kept for the session, never given twice, collisions avoided
+  TestAllocator a;
+  {
+    ShortNameTable table(a);
+    NamesIn folder;
+    folder.names = {"LONGFI~3.HTM", "OTHER.TXT"};
+    CHECK(short_of(table, sv("/D"), "README.TXT", folder) == "");
+    CHECK(short_of(table, sv("/D"), "Long File Name.html", folder) == "LONGFI~1.HTM");
+    CHECK(short_of(table, sv("/D"), "Long File Name 2.html", folder) == "LONGFI~2.HTM");
+    CHECK(short_of(table, sv("/D"), "Long File Name.html", folder) == "LONGFI~1.HTM");      // (stable)
+    CHECK(short_of(table, sv("/d"), "LONG FILE NAME.HTML", folder) == "LONGFI~1.HTM");      // (without regard to case)
+    CHECK(short_of(table, sv("/D"), "Long File Name 3.html", folder) == "LONGFI~4.HTM");    // (~3 is a file's name)
+    const std::string fifth = short_of(table, sv("/D"), "Long File Name 4.html", folder);
+    snprintf(hex, sizeof hex, "%04X", short_name_checksum(sv("Long File Name 4.html")));
+    CHECK(fifth == std::string("LO") + hex + "~1.HTM");
+    CHECK(short_of(table, sv("/E"), "Long File Name 2.html", folder) == "LONGFI~1.HTM");    // (another folder)
+    String found(a);
+    CHECK(table.long_name(sv("/D"), sv("longfi~2.htm"), &found) && found.view().equals("Long File Name 2.html"));
+    CHECK(table.long_name(sv("/E"), sv("LONGFI~1.HTM"), &found) && found.view().equals("Long File Name 2.html"));
+    CHECK(!table.long_name(sv("/D"), sv("LONGFI~3.HTM"), &found) && !table.long_name(sv("/F"), sv("LONGFI~1.HTM"), &found));
+    // Many names alike: every one its own, every one 8.3.
+    std::set<std::string> seen;
+    bool all_ok = true;
+    for (int i = 0; i < 2000; ++i) {
+      const std::string s = short_of(table, sv("/many"), "Quarterly report " + std::to_string(i) + ".docx", folder);
+      all_ok &= is_short_name(StringView(s.data(), s.size())) && seen.insert(s).second;
+    }
+    CHECK(all_ok && seen.size() == 2000 && table.count() == 2000 + 5);
+  }
+  CHECK(a.live == 0);
+}
+
+// --- the drive on a file system that keeps attributes and reports changes -------------------------------------------------------------
+
+void test_drive_ram() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem ram(a);
+    CHECK(ram.create_directory("/Desktop") == filesystem::Status::Ok);
+    DeviceRig rig(a, "/nonexistent", ram);
+    CHECK(rig.devices->initialize());
+    rig.devices->channel_joined(1004);
+    rig.start();
+    rig.host.sent.clear();
+    const uint32_t rw = kGenericRead | kGenericWrite | kDelete | kWriteAttributes | kReadAttributes;
+    // --- hidden and system are kept; archive for a new file
+    Completion c = rig.create("\\secret.txt", rw, 2, 0x40, 7, 0x02 | 0x04);
+    CHECK(c.status == 0);
+    const uint32_t secret = DeviceRig::file_of(c);
+    filesystem::DirectoryEntry e;
+    CHECK(ram.stat("/Desktop/secret.txt", &e) == filesystem::Status::Ok && e.windows_attributes_known &&
+          (e.windows_attributes & 0x27) == (0x02 | 0x04 | 0x20));
+    c = rig.query(5, secret, 35);
+    CHECK(c.status == 0 && c.body.size() == 12 && get32(&c.body[4]) == (0x02 | 0x04 | 0x20));
+    // FileBasicInformation: hidden only (and read-only), then normal.
+    Bytes basic(32, 0);
+    le32(basic, 0x02 | 0x01);
+    basic.resize(40, 0);
+    CHECK(rig.set(secret, 4, basic).status == 0);
+    CHECK(ram.stat("/Desktop/secret.txt", &e) == filesystem::Status::Ok && (e.windows_attributes & 0x27) == 0x02 && e.read_only);
+    Bytes normal(32, 0);
+    le32(normal, 0x80);
+    normal.resize(40, 0);
+    CHECK(rig.set(secret, 4, normal).status == 0);
+    CHECK(ram.stat("/Desktop/secret.txt", &e) == filesystem::Status::Ok && (e.windows_attributes & 0x27) == 0 && !e.read_only);
+    Bytes offline(32, 0);
+    le32(offline, 0x1000);
+    offline.resize(40, 0);
+    CHECK(rig.set(secret, 4, offline).status == ntstatus::kNotSupported);
+    // Overwriting a hidden file asks for hidden again (NTFS's rule).
+    Bytes hidden(32, 0);
+    le32(hidden, 0x02);
+    hidden.resize(40, 0);
+    CHECK(rig.set(secret, 4, hidden).status == 0 && rig.close(secret).status == 0);
+    CHECK(rig.create("\\secret.txt", rw, 5 /* FILE_OVERWRITE_IF */, 0x40).status == ntstatus::kAccessDenied);
+    c = rig.create("\\secret.txt", rw, 5, 0x40, 7, 0x02);
+    CHECK(c.status == 0 && rig.close(DeviceRig::file_of(c)).status == 0);
+    // --- short names: in the listing, as FileAlternateNameInformation, and as a path
+    for (const char* name : {"\\Quarterly Report.docx", "\\Quarterly Results.xlsx", "\\notes.txt"}) {
+      c = rig.create(name, rw, 2, 0x40);
+      CHECK(c.status == 0 && rig.close(DeviceRig::file_of(c)).status == 0);
+    }
+    c = rig.create("\\", kReadAttributes, 1, 1);
+    const uint32_t root = DeviceRig::file_of(c);
+    std::map<std::string, std::string> shorts;
+    for (int i = 0; i < 10; ++i) {
+      c = rig.directory(root, 3, i == 0, "\\*");
+      if (c.status != 0) break;
+      const uint8_t* p = c.body.data() + 4;
+      shorts[from_utf16(p + 94, get32(p + 60))] = from_utf16(p + 70, p[68]);
+    }
+    // (QUARTE~1.DOC and QUARTE~1.XLS are two names: both are ~1)
+    CHECK(shorts.size() == 4 && shorts["Quarterly Report.docx"] == "QUARTE~1.DOC" && shorts["Quarterly Results.xlsx"] == "QUARTE~1.XLS");
+    CHECK(shorts["notes.txt"] == "" && shorts["secret.txt"] == "");
+    c = rig.create("\\QUARTE~1.XLS", kGenericRead, 1, 0x40);
+    CHECK(c.status == 0);
+    const uint32_t results = DeviceRig::file_of(c);
+    c = rig.query(5, results, 21);
+    CHECK(c.status == 0 && c.body.size() == 4 + 4 + 24 && from_utf16(&c.body[8], get32(&c.body[4])) == "QUARTE~1.XLS");
+    c = rig.create("\\notes.txt", kGenericRead, 1, 0x40);
+    CHECK(rig.query(5, DeviceRig::file_of(c), 21).status == ntstatus::kObjectNameNotFound && rig.close(DeviceRig::file_of(c)).status == 0);
+    CHECK(rig.close(results).status == 0);
+    // A short name that was never listed: made the way Windows makes them, found all the same (a fresh drive, a fresh session).
+    {
+      DeviceRig other(a, "/nonexistent", ram);
+      CHECK(other.devices->initialize());
+      other.devices->channel_joined(1004);
+      other.start();
+      c = other.create("\\quarte~1.doc", kGenericRead, 1, 0x40);
+      CHECK(c.status == 0 && other.close(DeviceRig::file_of(c)).status == 0);
+      CHECK(other.create("\\QUARTE~9.DOC", kGenericRead, 1, 0x40).status == ntstatus::kObjectNameNotFound);
+    }
+    // --- change notifications as they happen
+    Bytes notify;
+    notify.push_back(1), le32(notify, 0x01 | 0x02 | 0x10), add(notify, Bytes(27, 0));
+    c = rig.irp(1, root, 0x0C, 2, notify, false);
+    const uint32_t watch_id = rig.next_completion - 1;
+    CHECK(rig.devices->drive()->watching() && rig.devices->drive()->notify_poll_ms() == RedirectedDrive::kWatchPollMs);
+    CHECK(ram.create_directory("/Desktop/sub") == filesystem::Status::Ok);
+    {
+      UniquePointer<filesystem::IFile> f;
+      CHECK(ram.open_file("/Desktop/sub/made here.txt", filesystem::OpenMode::CreateTruncate, &f) == filesystem::Status::Ok);
+    }
+    CHECK(ram.rename("/Desktop/notes.txt", "/Desktop/old notes.txt") == filesystem::Status::Ok);
+    const size_t before = rig.host.sent.size();
+    CHECK(rig.devices->poll(rig.host.now + 1));
+    CHECK(rig.host.sent.size() == before + 1);
+    if (rig.host.sent.size() == before + 1) {
+      c = DeviceRig::parse(rig.host.sent.back().second, watch_id);
+      CHECK(c.valid && c.status == 0 && c.body.size() >= 4 && get32(c.body.data()) == c.body.size() - 4);
+      std::vector<std::pair<uint32_t, std::string>> got;
+      for (size_t at = 4; at + 12 <= c.body.size();) {
+        const uint8_t* n = &c.body[at];
+        got.push_back({get32(n + 4), from_utf16(n + 12, get32(n + 8))});
+        if (!get32(n)) break;
+        at += get32(n);
+      }
+      CHECK(got == (std::vector<std::pair<uint32_t, std::string>>{{1, "sub"}, {1, "sub\\made here.txt"}, {4, "notes.txt"}, {5, "old notes.txt"}}));
+    }
+    // Between two requests the changes wait for the next one.
+    CHECK(ram.remove("/Desktop/old notes.txt") == filesystem::Status::Ok);
+    c = rig.irp(1, root, 0x0C, 2, notify, true);
+    CHECK(c.status == 0 && c.body.size() >= 16 && get32(&c.body[4 + 4]) == 2 && from_utf16(&c.body[4 + 12], get32(&c.body[4 + 8])) == "old notes.txt");
+    // A change it does not watch for (attributes) is not told; more than fits: STATUS_NOTIFY_ENUM_DIR.
+    Bytes names_only;
+    names_only.push_back(1), le32(names_only, 0x01 | 0x02), add(names_only, Bytes(27, 0));
+    (void)rig.irp(1, root, 0x0C, 2, names_only, false);
+    const uint32_t flood_id = rig.next_completion - 1;
+    filesystem::MetadataChange hide;
+    hide.set_windows_attributes = true, hide.windows_attributes = 0x02;
+    CHECK(ram.set_metadata("/Desktop/sub", hide) == filesystem::Status::Ok);
+    const size_t quiet = rig.host.sent.size();
+    CHECK(rig.devices->poll(rig.host.now + 2) && rig.host.sent.size() == quiet);
+    for (int i = 0; i < 300; ++i) {
+      UniquePointer<filesystem::IFile> f;
+      CHECK(ram.open_file(StringView(("/Desktop/sub/file number " + std::to_string(i) + ".txt").c_str()), filesystem::OpenMode::CreateTruncate, &f) ==
+            filesystem::Status::Ok);
+    }
+    CHECK(rig.devices->poll(rig.host.now + 3) && rig.host.sent.size() == quiet + 1);
+    c = DeviceRig::parse(rig.host.sent.back().second, flood_id);
+    CHECK(c.valid && c.status == ntstatus::kNotifyEnumDir);
+    // The close: a pending request ends with STATUS_NOTIFY_CLEANUP, the watch goes (a change after it reaches nobody).
+    (void)rig.irp(1, root, 0x0C, 2, notify, false);
+    const uint32_t last_id = rig.next_completion - 1;
+    rig.host.sent.clear();
+    CHECK(rig.close(root).status == 0);
+    bool cleanup = false;
+    for (const auto& m : rig.host.sent) cleanup |= DeviceRig::parse(m.second, last_id).status == ntstatus::kNotifyCleanup;
+    CHECK(cleanup && !rig.devices->drive()->watching());
+    CHECK(ram.create_directory("/Desktop/after") == filesystem::Status::Ok);
+    // Damage: notify and query requests cut short and with bits flipped.
+    c = rig.create("\\", kReadAttributes, 1, 1);
+    const uint32_t again = DeviceRig::file_of(c);
+    damage(notify, 32, 77, [&](const Bytes& m) {
+      Bytes msg;
+      le32(msg, 1), le32(msg, again), le32(msg, rig.next_completion++), le32(msg, 0x0C), le32(msg, 2);
+      add(msg, m);
+      (void)rig.message(DeviceRig::core(0x4952, msg));
+    });
+    Bytes alt;
+    le32(alt, 21), le32(alt, 0), add(alt, Bytes(24, 0));
+    damage(alt, 32, 78, [&](const Bytes& m) {
+      Bytes msg;
+      le32(msg, 1), le32(msg, again), le32(msg, rig.next_completion++), le32(msg, 5), le32(msg, 0);
+      add(msg, m);
+      (void)rig.message(DeviceRig::core(0x4952, msg));
+    });
+    CHECK(rig.close(again).status == 0);
   }
   CHECK(a.live == 0);
 }
@@ -2456,6 +3588,18 @@ int main() {
   test_devices(tmp);
   printf("smart-card redirection\n");
   test_smart_cards();
+  printf("serial ports\n");
+  test_serial_settings();
+  test_serial_reads_writes();
+  test_serial_events();
+  printf("parallel ports\n");
+  test_parallel();
+  test_ports_damage();
+  test_ports_channel(tmp);
+  printf("short names\n");
+  test_short_names();
+  printf("drive on a file system with attributes and watches\n");
+  test_drive_ram();
   const std::string cleanup = "rm -rf '" + tmp + "'";
   if (system(cleanup.c_str()) != 0) printf("  (the temporary folder was not removed)\n");
   if (g_failed) {

@@ -80,6 +80,9 @@ class NtfsFileSystem final : public IFileSystem {
   Status flush() override;
   Status send_discards() override;
   Status trim(StringView path, uint64_t* discarded_bytes) override;
+  // The times (created, last written) and the attributes (read-only, hidden, system, archive) in the node's $STANDARD_INFORMATION, and their
+  // copies in its $FILE_NAME attributes and the folders' index entries. Unix permission bits: Unsupported (NTFS keeps none).
+  Status set_metadata(StringView path, const MetadataChange& change) override;
 
  private:
   class File;
@@ -299,7 +302,9 @@ class NtfsFileSystem final : public IFileSystem {
   Status build_file_name(const Record& parent, Units name, uint8_t ns, uint32_t flags, ByteBuffer* value);
   Status delete_file_record(uint64_t number);
   Status drop_links(Record& record, uint64_t parent, const NameInfo& matched, ByteBuffer* removed_keys, uint32_t* remaining);
-  Status sync_names(uint64_t number);
+  // `written`: the file's data was written (its times become now and it is marked for backing up); otherwise only the copies are brought up
+  // to date (after set_metadata), of a folder's attributes too.
+  Status sync_names(uint64_t number, bool written = true);
   Status touch_folder(uint64_t number);  // modified, changed and accessed become now (a name was added or removed); nothing without a clock
   static uint64_t stamp_now() { const uint64_t now = ntfs::filetime_now(); return now ? now : ntfs::kTimeStamp; }
   Status touch_volume_flag(bool dirty);

@@ -52,6 +52,7 @@ struct RamFileSystem::Content {
   uint32_t open_count = 0;
   uint64_t created = 0, modified = 0;    // seconds since 1970 UTC (0: no clock when it was made)
   bool read_only = false;
+  uint32_t windows_attributes = 0;   // windows_attribute::kStorable bits: a new file, and one written to, is marked for backing up (archive), as on Windows
   uint64_t id = 0;          // the file's identity, the same through every hard link
   uint32_t links = 0;       // directory entries that name this data
   NodeAttributes attributes;      // the file's reparse point and object identifier (every hard link's)
@@ -75,12 +76,14 @@ struct RamFileSystem::Node {
   bool target_is_directory = false;        // symbolic links: a hint for a target that may not exist yet
   uint32_t open_count = 0;                 // directories and symbolic links (files count through their Content instead, shared by every link)
   uint64_t created = 0, modified = 0;      // directories and symbolic links keep their own (a file's are on its Content, shared by every hard link)
+  uint32_t windows_attributes = 0;         // directories and symbolic links: their own windows_attribute::kStorable bits (a file's are on its Content)
   NodeAttributes attributes;               // directories and symbolic links: their reparse point and object identifier (a file's are on its Content)
 };
 
 class RamFileSystem::File final : public IFile {
  public:
-  File(RamFileSystem& fs, SharedPointer<Content> content, bool writable) : fs_(fs), content_(util::move(content)), writable_(writable) { ++content_->open_count; }
+  File(RamFileSystem& fs, SharedPointer<Content> content, bool writable, String path)
+      : fs_(fs), content_(util::move(content)), writable_(writable), path_(util::move(path)) { ++content_->open_count; }
   ~File() {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     --content_->open_count;
@@ -113,14 +116,21 @@ class RamFileSystem::File final : public IFile {
     }
     __builtin_memmove(content_->data + offset, data.data(), data.size());
     touch_time(&content_->modified);
+    content_->windows_attributes |= windows_attribute::kArchive;
     *transferred = data.size();
+    fs_.report(ChangeAction::Modified, path_.view(), false);
     return Status::Ok;
   }
   Status resize(uint64_t new_size) override {
     kernel::ScopedRecursiveMutex lock(fs_.mutex_);
     if (!writable_) [[unlikely]] return Status::ReadOnly;
+    const uint64_t old_size = content_->size;
     const Status s = fs_.set_size(*content_, new_size);
-    if (s == Status::Ok) touch_time(&content_->modified);
+    if (s == Status::Ok) {
+      touch_time(&content_->modified);
+      content_->windows_attributes |= windows_attribute::kArchive;
+      if (old_size != new_size) fs_.report(ChangeAction::Modified, path_.view(), false);
+    }
     return s;
   }
   Status flush() override { return Status::Ok; }
@@ -129,6 +139,7 @@ class RamFileSystem::File final : public IFile {
   RamFileSystem& fs_;
   SharedPointer<Content> content_;
   const bool writable_;
+  String path_;   // the name it was opened by (watch_path()), for the change watches; empty when nobody watched then or memory ran out
 };
 
 class RamFileSystem::Directory final : public IDirectory {
@@ -157,7 +168,19 @@ class RamFileSystem::Directory final : public IDirectory {
 };
 
 RamFileSystem::RamFileSystem(allocators::IAllocator& allocator, uint64_t limit_bytes)
-    : allocator_(allocator), limit_(limit_bytes), root_(UniquePointer<Node>::make(allocator, allocator, nullptr, StringView(), NodeType::Directory)) {}
+    : allocator_(allocator), limit_(limit_bytes), root_(UniquePointer<Node>::make(allocator, allocator, nullptr, StringView(), NodeType::Directory)),
+      watches_(allocator) {}
+
+Status RamFileSystem::add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) {
+  return watches_.add(directory, subtree, listener, id);
+}
+
+void RamFileSystem::report(ChangeAction action, StringView path, bool is_directory) {
+  if (watches_.empty()) return;
+  String spelled(allocator_);
+  if (!watch_path(path, &spelled)) [[unlikely]] return;      // (no memory to say what changed: the watcher misses one notification, the change itself stands)
+  watches_.notify(action, spelled.view(), is_directory);
+}
 
 Status RamFileSystem::lookup_no_follow(StringView path, Node** node) {
   StringView rest = path, component;
@@ -197,6 +220,7 @@ Status RamFileSystem::set_node_attribute(StringView path, NodeAttribute which, C
   ByteBuffer& kept = node_attributes(*node).of(which);
   if (data.empty()) {
     kept.clear();
+    report(ChangeAction::Modified, path, node->type == NodeType::Directory);
     return Status::Ok;
   }
   ByteBuffer fresh(allocator_);      // (built aside: the attribute stays as it was if there is no memory for the new one)
@@ -204,6 +228,7 @@ Status RamFileSystem::set_node_attribute(StringView path, NodeAttribute which, C
   kept.clear();
   if (!kept.append(fresh.view())) [[unlikely]] return Status::OutOfMemory;
   if (which == NodeAttribute::ReparsePoint) __atomic_store_n(&reparse_used_, true, __ATOMIC_RELEASE);
+  report(ChangeAction::Modified, path, node->type == NodeType::Directory);
   return Status::Ok;
 }
 
@@ -242,6 +267,8 @@ FileSystemInfo RamFileSystem::info() const {
   result.total_bytes = limit_;
   result.free_bytes = limit_ ? limit_ - used_ : 0;
   result.node_attributes = true;
+  result.windows_attributes = windows_attribute::kStorable;
+  result.watches = true;
   return result;
 }
 
@@ -262,6 +289,8 @@ void RamFileSystem::describe(const Node& node, DirectoryEntry* entry) {
   entry->created = file_node ? node.content->created : node.created;
   entry->file_id = file_node ? node.content->id : 0;
   entry->link_count = file_node ? node.content->links : 0;
+  entry->windows_attributes = file_node ? node.content->windows_attributes : node.windows_attributes;
+  entry->windows_attributes_known = true;
   const ConstByteView reparse = (file_node ? node.content->attributes : node.attributes).reparse.view();
   entry->reparse_tag = reparse.size() >= 4 ? reparse[0] | (uint32_t{reparse[1]} << 8) | (uint32_t{reparse[2]} << 16) | (uint32_t{reparse[3]} << 24) : 0;
 }
@@ -380,6 +409,8 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
       node->content->created = node->content->modified = unix_time_now();
       node->content->id = (uint64_t{1} << 62) | ++next_file_id_;
       node->content->links = 1;
+      node->content->windows_attributes = windows_attribute::kArchive;
+      report(ChangeAction::Added, path, false);
     } else {
       node = parent->children[at].get();
       if (node->type == NodeType::Symlink) {
@@ -392,10 +423,14 @@ Status RamFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
       if (mode == OpenMode::CreateTruncate) {
         if (node->content->open_count) return Status::Busy;
         set_size(*node->content, 0);
+        node->content->windows_attributes |= windows_attribute::kArchive;
+        report(ChangeAction::Modified, path, false);
       }
     }
   }
-  UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, node->content, mode != OpenMode::Read);
+  String opened_as(allocator_);      // (only a writable handle reports: it keeps its name for when somebody watches)
+  if (mode != OpenMode::Read && !watch_path(path, &opened_as)) [[unlikely]] return Status::OutOfMemory;
+  UniquePointer<IFile> handle = UniquePointer<IFile>::make_as<File>(allocator_, *this, node->content, mode != OpenMode::Read, util::move(opened_as));
   if (!handle) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(handle);
   return Status::Ok;
@@ -427,10 +462,14 @@ Status RamFileSystem::set_metadata(StringView path, const MetadataChange& change
   Node* node = nullptr;
   const Status found = resolve(path, &node);
   if (found != Status::Ok) return found;
-  if (node->type != NodeType::File) [[unlikely]] return Status::Unsupported;      // directories and symbolic links keep none of this
+  const bool file_node = node->type == NodeType::File && node->content;
+  // Directories and symbolic links keep only the Windows attributes of all this.
+  if (!file_node && (change.set_read_only || change.set_modified || change.set_created)) [[unlikely]] return Status::Unsupported;
   if (change.set_read_only) node->content->read_only = change.read_only;
   if (change.set_modified) node->content->modified = change.modified;
   if (change.set_created) node->content->created = change.created;
+  if (change.set_windows_attributes) (file_node ? node->content->windows_attributes : node->windows_attributes) = change.windows_attributes & windows_attribute::kStorable;
+  if (change.set_read_only || change.set_modified || change.set_created || change.set_windows_attributes) report(ChangeAction::Modified, path, !file_node);
   return Status::Ok;
 }
 
@@ -442,7 +481,9 @@ Status RamFileSystem::create_directory(StringView path) {
   if (found != Status::Ok) return found;
   if (find_child(*parent, leaf) != StringView::npos) return Status::AlreadyExists;
   Node* created = nullptr;
-  return add_child(*parent, leaf, NodeType::Directory, &created);
+  const Status added = add_child(*parent, leaf, NodeType::Directory, &created);
+  if (added == Status::Ok) report(ChangeAction::Added, path, true);
+  return added;
 }
 
 Status RamFileSystem::remove(StringView path) {
@@ -460,8 +501,10 @@ Status RamFileSystem::remove(StringView path) {
   if (node.type == NodeType::Directory && node.children.count()) return Status::NotEmpty;
   // Only when this is the last name for the content (no other hard link, and nothing has it open, or this would have been Busy above) does removing it free the bytes.
   if (node.type == NodeType::File && node.content && node.content.use_count() == 1) used_ -= node.content->size;
+  const bool directory = node.type == NodeType::Directory;
   parent->children.remove_at(at);
   touch_time(&parent->modified);
+  report(ChangeAction::Removed, path, directory);
   return Status::Ok;
 }
 
@@ -489,6 +532,11 @@ Status RamFileSystem::rename(StringView from, StringView to) {
   to_parent->children.push_back(util::move(moved));  // cannot fail: reserved above
   touch_time(&from_parent->modified);
   touch_time(&to_parent->modified);
+  if (!watches_.empty()) {
+    String old_name(allocator_), new_name(allocator_);
+    if (!watch_path(from, &old_name) || !watch_path(to, &new_name)) [[unlikely]] return Status::Ok;      // (the rename stands; only its report is lost)
+    watches_.notify_rename(old_name.view(), new_name.view(), node->type == NodeType::Directory);
+  }
   return Status::Ok;
 }
 
@@ -508,6 +556,7 @@ Status RamFileSystem::create_hard_link(StringView existing, StringView link) {
   if (found != Status::Ok) return found;
   created->content = target->content;      // the new name shares the same data, size, times and read-only flag
   ++created->content->links;
+  report(ChangeAction::Added, link, false);
   return Status::Ok;
 }
 
@@ -524,6 +573,7 @@ Status RamFileSystem::create_symbolic_link(StringView link, StringView target, b
   if (added != Status::Ok) [[unlikely]] return added;
   if (!created->target.assign(target)) [[unlikely]] { parent->children.remove_at(parent->children.count() - 1); return Status::OutOfMemory; }
   created->target_is_directory = target_is_directory;
+  report(ChangeAction::Added, link, target_is_directory);
   return Status::Ok;
 }
 

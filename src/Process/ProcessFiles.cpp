@@ -541,8 +541,10 @@ void ProcessFiles::apply_precise_times(StringView virtual_path, DirectoryEntry* 
   ObjectManager* objects = system_objects();
   ObjectManager::FileTimes t;
   if (!objects || !objects->file_times_get(virtual_path, &t)) return;
-  entry->windows_attributes = t.attributes;
-  entry->windows_attributes_known = t.attributes_known;
+  if (t.attributes_known) {      // (what was set while the system runs wins; otherwise the file system's own, from a volume that keeps them, stays)
+    entry->windows_attributes = t.attributes;
+    entry->windows_attributes_known = true;
+  }
   if (t.written != 0) {      // (a time before 1970 is 0 seconds to the file systems)
     const int64_t known = static_cast<int64_t>(t.written / 10000000ull) - static_cast<int64_t>(kNtEpochSeconds), have = static_cast<int64_t>(entry->modified);
     if (have != 0 && (known > have ? known - have : have - known) > 3) return;      // (a file system without a clock, or a time before 1970, has 0)

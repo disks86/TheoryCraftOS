@@ -23,7 +23,13 @@
 #include <string.h>
 #include "DiscardWorkload.hpp"
 #include "FatImage.hpp"
+#include <atomic>
+#include <string>
+#include <thread>
+#include <vector>
+#include "FileSystem/ChangeWatch.hpp"
 #include "FileSystem/Fat/FatFileSystem.hpp"
+#include "FileSystem/Mount/MountTable.hpp"
 #include "FileSystem/Path.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -43,6 +49,7 @@ static int g_failed = 0;
 #define CHECK_STATUS(expr, want) do { Status got_ = (expr); if (got_ != (want)) { printf("FAILED line %d: %s -> %s, want %s\n", __LINE__, #expr, status_name(got_), status_name(want)); ++g_failed; } } while (0)
 
 #include "FileTimes.hpp"
+#include "WindowsAttributesCheck.hpp"
 
 static ConstByteView bytes_of(const char* s) { return ConstByteView(reinterpret_cast<const uint8_t*>(s), strlen(s)); }
 
@@ -979,6 +986,378 @@ static void test_node_attributes() {
   CHECK(a.live == 0);
 }
 
+// --- Windows attributes (hidden, system, archive) kept by the volumes
+
+static void test_windows_attributes() {
+  TestAllocator a;
+  {
+    RamFileSystem ram(a);
+    windows_attributes_check::check(ram, "ram", true);
+    windows_attributes_check::check_kept(ram);
+  }
+  CHECK(a.live == 0);
+  const FatImage::Kind kinds[] = {FatImage::F12, FatImage::F16, FatImage::F32};
+  const char* labels[] = {"FAT12", "FAT16", "FAT32"};
+  for (int k = 0; k < 3; ++k) {
+    FatImage im(kinds[k]);
+    im.file(im.root, "OLD     TXT", nullptr, reinterpret_cast<const uint8_t*>("x"), 1);
+    MemDisk disk(im.img, im.total * 512ull, 512, true);
+    {
+      UniquePointer<IFileSystem> fsp;
+      CHECK_STATUS(FatFileSystem::mount(a, disk, 0, &fsp), Status::Ok);
+      if (!fsp) continue;
+      // A file the image was made with: its attribute byte is what is reported.
+      bool known = false;
+      const uint32_t old = windows_attributes_check::attributes_of(*fsp, "/OLD.TXT", &known);
+      CHECK(known && (old & ~windows_attribute::kStorable) == 0);
+      CHECK(windows_attributes_check::attributes_of(*fsp, "/", &known) == 0 && known);
+      windows_attributes_check::check(*fsp, labels[k], true);
+      CHECK_STATUS(fsp->flush(), Status::Ok);
+    }
+    {
+      UniquePointer<IFileSystem> fsp;      // mounted again: kept on the medium
+      CHECK_STATUS(FatFileSystem::mount(a, disk, 0, &fsp), Status::Ok);
+      if (fsp) windows_attributes_check::check_kept(*fsp);
+    }
+    MemDisk read_only(disk.data, disk.blocks * 512ull, 512, false);
+    {
+      UniquePointer<IFileSystem> fsp;
+      CHECK_STATUS(FatFileSystem::mount(a, read_only, 0, &fsp), Status::Ok);
+      if (!fsp) continue;
+      CHECK(fsp->info().read_only && fsp->info().windows_attributes == windows_attribute::kStorable);
+      windows_attributes_check::check_kept(*fsp);      // (reported from a read-only volume too)
+      CHECK_STATUS(windows_attributes_check::set_attributes(*fsp, "/wad", 0), Status::ReadOnly);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// --- change watches
+
+struct Seen {
+  ChangeAction action;
+  std::string path;
+  bool directory;
+};
+
+struct Recorder final : IChangeListener {
+  std::vector<Seen> seen;
+  void file_changed(ChangeAction action, StringView path, bool is_directory) override {
+    seen.push_back(Seen{action, std::string(path.data(), path.size()), is_directory});
+  }
+  bool has(ChangeAction action, const char* path, bool directory = false) const {
+    for (const Seen& s : seen)
+      if (s.action == action && s.path == path && s.directory == directory) return true;
+    return false;
+  }
+  void dump(const char* label) const {
+    printf("  %s saw %zu:\n", label, seen.size());
+    for (const Seen& s : seen) printf("    %d %s%s\n", int(s.action), s.path.c_str(), s.directory ? " (dir)" : "");
+  }
+};
+
+static void test_watch_list() {
+  TestAllocator a;
+  {
+    ChangeWatchList list(a);
+    CHECK(list.empty());
+    Recorder top, sub, root, deep, other;
+    uint64_t top_id = 0, sub_id = 0, root_id = 0, deep_id = 0, other_id = 0;
+    CHECK_STATUS(list.add("/Desktop", false, top, &top_id), Status::Ok);
+    CHECK_STATUS(list.add("/Desktop/", true, sub, &sub_id), Status::Ok);
+    CHECK_STATUS(list.add("/", true, root, &root_id), Status::Ok);
+    CHECK_STATUS(list.add("//Desktop/./a", false, deep, &deep_id), Status::Ok);
+    CHECK_STATUS(list.add("/Elsewhere", true, other, &other_id), Status::Ok);
+    CHECK(!list.empty() && top_id && sub_id && top_id != sub_id);
+    list.notify(ChangeAction::Added, "/Desktop/x.txt", false);
+    list.notify(ChangeAction::Modified, "/Desktop/a/b.txt", false);
+    list.notify(ChangeAction::Removed, "/Desktop", true);            // the folder itself: not one of its entries
+    list.notify(ChangeAction::Added, "/desktop/A/c", true);          // (ASCII letters without regard to case)
+    list.notify(ChangeAction::Added, "/DesktopX/y", false);          // (a longer name is not below it)
+    CHECK(top.seen.size() == 1 && top.has(ChangeAction::Added, "/Desktop/x.txt"));
+    CHECK(sub.seen.size() == 3 && sub.has(ChangeAction::Modified, "/Desktop/a/b.txt") && sub.has(ChangeAction::Added, "/desktop/A/c", true));
+    CHECK(root.seen.size() == 5);
+    CHECK(deep.seen.size() == 2 && deep.has(ChangeAction::Modified, "/Desktop/a/b.txt") && deep.has(ChangeAction::Added, "/desktop/A/c", true));
+    CHECK(other.seen.empty());
+    // Renames: both names seen (old then new), only the old (Removed), only the new (Added).
+    for (Recorder* r : {&top, &sub, &root, &deep}) r->seen.clear();
+    list.notify_rename("/Desktop/x.txt", "/Desktop/y.txt", false);
+    CHECK(top.seen.size() == 2 && top.seen[0].action == ChangeAction::RenamedOldName && top.seen[0].path == "/Desktop/x.txt" &&
+          top.seen[1].action == ChangeAction::RenamedNewName && top.seen[1].path == "/Desktop/y.txt");
+    top.seen.clear();
+    sub.seen.clear();
+    list.notify_rename("/Desktop/y.txt", "/Desktop/a/y.txt", false);
+    CHECK(top.seen.size() == 1 && top.has(ChangeAction::Removed, "/Desktop/y.txt"));
+    CHECK(deep.seen.size() == 1 && deep.has(ChangeAction::Added, "/Desktop/a/y.txt"));
+    CHECK(sub.seen.size() == 2 && sub.seen[0].action == ChangeAction::RenamedOldName && sub.seen[1].action == ChangeAction::RenamedNewName);
+    CHECK(other.seen.empty());
+    list.notify_rename("/Desktop/a/d", "/Elsewhere/d", true);
+    CHECK(other.has(ChangeAction::Added, "/Elsewhere/d", true) && sub.has(ChangeAction::Removed, "/Desktop/a/d", true));
+    // Removed watches hear nothing more; an unknown id is ignored.
+    list.remove(top_id);
+    list.remove(top_id);
+    list.remove(12345);
+    top.seen.clear();
+    list.notify(ChangeAction::Added, "/Desktop/z", false);
+    CHECK(top.seen.empty() && sub.has(ChangeAction::Added, "/Desktop/z"));
+    list.remove(sub_id);
+    list.remove(root_id);
+    list.remove(deep_id);
+    list.remove(other_id);
+    CHECK(list.empty());
+    // At most kMaxWatches.
+    std::vector<uint64_t> ids;
+    Recorder many;
+    for (uint32_t i = 0; i < ChangeWatchList::kMaxWatches; ++i) {
+      uint64_t id = 0;
+      CHECK_STATUS(list.add("/m", false, many, &id), Status::Ok);
+      ids.push_back(id);
+    }
+    uint64_t refused = 99;
+    CHECK_STATUS(list.add("/m", false, many, &refused), Status::NoSpace);
+    CHECK(refused == 0);
+    list.notify(ChangeAction::Added, "/m/one", false);
+    CHECK(many.seen.size() == ChangeWatchList::kMaxWatches);
+    for (uint64_t id : ids) list.remove(id);
+    CHECK(list.empty());
+    // No memory: refused cleanly.
+    a.fail = true;
+    uint64_t id = 7;
+    CHECK_STATUS(list.add("/a/long/enough/path/to/need/memory", false, many, &id), Status::OutOfMemory);
+    a.fail = false;
+    CHECK(id == 0 && list.empty());
+    String spelled(a);
+    CHECK(watch_path("//a/./b//", &spelled) && spelled.view().equals("/a/b"));
+    CHECK(watch_path("/./", &spelled) && spelled.view().equals("/"));
+  }
+  CHECK(a.live == 0);
+}
+
+// Several threads: one adds and removes watches while others report changes. A listener is never called after remove() returned (it is
+// marked dead right after and counts any later call), and a watch there all along sees every change.
+struct CountingListener final : IChangeListener {
+  std::atomic<uint64_t> calls{0};
+  std::atomic<bool> removed{false};
+  std::atomic<uint64_t> late{0};
+  void file_changed(ChangeAction, StringView path, bool) override {
+    if (removed.load()) late.fetch_add(1);
+    calls.fetch_add(1);
+    if (path.empty()) late.fetch_add(1000);
+  }
+};
+
+static void test_watch_threads() {
+  TestAllocator a;
+  {
+    ChangeWatchList list(a);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reported{0};
+    CountingListener steady;
+    uint64_t steady_id = 0;
+    CHECK_STATUS(list.add("/w", true, steady, &steady_id), Status::Ok);
+    std::vector<std::thread> notifiers;
+    for (int t = 0; t < 3; ++t)
+      notifiers.emplace_back([&, t] {
+        char path[64];
+        uint32_t i = 0;
+        while (!stop.load()) {
+          snprintf(path, sizeof path, "/w/t%d/f%u", t, i++ % 50);
+          if (i % 7 == 0) list.notify_rename(path, "/w/renamed", false);
+          else list.notify(ChangeAction::Modified, path, false);
+          reported.fetch_add(i % 7 == 0 ? 2 : 1);
+        }
+      });
+    uint64_t late = 0, transient_calls = 0;
+    for (int round = 0; round < 400; ++round) {
+      CountingListener transient[4];
+      uint64_t ids[4] = {};
+      for (int k = 0; k < 4; ++k) CHECK_STATUS(list.add(k % 2 ? "/w" : "/w/t1", k >= 2, transient[k], &ids[k]), Status::Ok);
+      std::this_thread::yield();
+      for (int k = 0; k < 4; ++k) {
+        list.remove(ids[k]);
+        transient[k].removed.store(true);      // (after remove() returned: any call from now on is a late one)
+      }
+      for (CountingListener& c : transient) {
+        late += c.late.load();
+        transient_calls += c.calls.load();
+      }
+    }
+    stop.store(true);
+    for (std::thread& t : notifiers) t.join();
+    list.remove(steady_id);
+    CHECK(late == 0);
+    CHECK(steady.calls.load() == reported.load());      // (every change below /w, a rename counted twice: old and new names)
+    CHECK(list.empty());
+    printf("  watch threads: %llu changes, %llu seen by passing watches\n", (unsigned long long)reported.load(), (unsigned long long)transient_calls);
+  }
+  CHECK(a.live == 0);
+}
+
+// The RAM file system reports what changes through it.
+static void test_ram_watch() {
+  TestAllocator a;
+  {
+    RamFileSystem fs(a);
+    CHECK(fs.info().watches);
+    CHECK_STATUS(fs.create_directory("/d"), Status::Ok);
+    Recorder r, all;
+    uint64_t id = 0, all_id = 0;
+    CHECK_STATUS(fs.add_watch("/d", false, r, &id), Status::Ok);
+    CHECK_STATUS(fs.add_watch("/", true, all, &all_id), Status::Ok);
+    UniquePointer<IFile> f;
+    uint64_t n = 0;
+    CHECK_STATUS(fs.open_file("/d/./f.txt", OpenMode::CreateOrOpen, &f), Status::Ok);
+    CHECK(r.has(ChangeAction::Added, "/d/f.txt"));
+    r.seen.clear();
+    CHECK_STATUS(f->write(0, bytes_of("abc"), &n), Status::Ok);
+    CHECK(r.seen.size() == 1 && r.has(ChangeAction::Modified, "/d/f.txt"));
+    CHECK_STATUS(f->resize(10), Status::Ok);
+    CHECK_STATUS(f->resize(10), Status::Ok);      // (no change: no report)
+    CHECK(r.seen.size() == 2);
+    f.reset();
+    r.seen.clear();
+    CHECK_STATUS(fs.open_file("/d/f.txt", OpenMode::CreateTruncate, &f), Status::Ok);
+    f.reset();
+    CHECK(r.seen.size() == 1 && r.has(ChangeAction::Modified, "/d/f.txt"));
+    CHECK_STATUS(fs.open_file("/d/f.txt", OpenMode::Read, &f), Status::Ok);
+    f.reset();
+    CHECK(r.seen.size() == 1);      // (reading changes nothing)
+    CHECK_STATUS(fs.create_directory("/d/sub"), Status::Ok);
+    CHECK(r.has(ChangeAction::Added, "/d/sub", true));
+    CHECK_STATUS(fs.create_directory("/d/sub/deeper"), Status::Ok);
+    CHECK(!r.has(ChangeAction::Added, "/d/sub/deeper", true) && all.has(ChangeAction::Added, "/d/sub/deeper", true));
+    MetadataChange change;
+    change.set_windows_attributes = true;
+    change.windows_attributes = windows_attribute::kHidden;
+    CHECK_STATUS(fs.set_metadata("/d/sub", change), Status::Ok);
+    CHECK(r.has(ChangeAction::Modified, "/d/sub", true));
+    r.seen.clear();
+    CHECK_STATUS(fs.rename("/d/f.txt", "/d/g.txt"), Status::Ok);
+    CHECK(r.seen.size() == 2 && r.seen[0].action == ChangeAction::RenamedOldName && r.seen[1].path == "/d/g.txt");
+    CHECK_STATUS(fs.rename("/d/g.txt", "/g.txt"), Status::Ok);
+    CHECK(r.seen.size() == 3 && r.has(ChangeAction::Removed, "/d/g.txt"));
+    CHECK_STATUS(fs.create_hard_link("/g.txt", "/d/link"), Status::Ok);
+    CHECK_STATUS(fs.create_symbolic_link("/d/sym", "/d/sub", true), Status::Ok);
+    CHECK(r.has(ChangeAction::Added, "/d/link") && r.has(ChangeAction::Added, "/d/sym", true));
+    CHECK_STATUS(fs.set_node_attribute("/d/link", NodeAttribute::ObjectId, bytes_of("0123456789abcdef")), Status::Ok);
+    CHECK(r.has(ChangeAction::Modified, "/d/link"));
+    CHECK_STATUS(fs.remove("/d/sub/deeper"), Status::Ok);
+    CHECK_STATUS(fs.remove("/d/sub"), Status::Ok);
+    CHECK(r.has(ChangeAction::Removed, "/d/sub", true) && all.has(ChangeAction::Removed, "/d/sub/deeper", true));
+    // Failed changes report nothing.
+    const size_t before = r.seen.size();
+    CHECK_STATUS(fs.create_directory("/d/link"), Status::AlreadyExists);
+    CHECK_STATUS(fs.remove("/d/missing"), Status::NotFound);
+    CHECK(r.seen.size() == before);
+    fs.remove_watch(id);
+    CHECK_STATUS(fs.create_directory("/d/after"), Status::Ok);
+    CHECK(r.seen.size() == before && all.has(ChangeAction::Added, "/d/after", true));
+    fs.remove_watch(all_id);
+  }
+  CHECK(a.live == 0);
+}
+
+// A RAM volume for a mount table.
+struct RamVolume final : IVolume {
+  explicit RamVolume(allocators::IAllocator& a) : fs(a) {}
+  IFileSystem& file_system() override { return fs; }
+  RamFileSystem fs;
+};
+
+// The mount table reports every change made through it, with its own paths (a volume's under its folder).
+static void test_mount_table_watch() {
+  TestAllocator a;
+  {
+    MountTable table(a);
+    SharedPointer<RamVolume> root_volume = SharedPointer<RamVolume>::make(a, a);
+    SharedPointer<RamVolume> stick = SharedPointer<RamVolume>::make(a, a);
+    CHECK(table.mount("System", SharedPointer<IVolume>(root_volume), 1));
+    CHECK(table.mount("USB", SharedPointer<IVolume>(stick), 2));
+    CHECK(table.set_root("System"));
+    CHECK(table.info().watches && table.info_at("/USB/x").watches);
+    CHECK(table.info_at("/USB").windows_attributes == windows_attribute::kStorable);
+    CHECK_STATUS(table.create_directory("/Desktop"), Status::Ok);
+    Recorder desk, usb, everything;
+    uint64_t desk_id = 0, usb_id = 0, all_id = 0;
+    CHECK_STATUS(table.add_watch("/Desktop", false, desk, &desk_id), Status::Ok);
+    CHECK_STATUS(table.add_watch("/usb", true, usb, &usb_id), Status::Ok);
+    CHECK_STATUS(table.add_watch("/", true, everything, &all_id), Status::Ok);
+    // Files: made (Added), written and resized through the handle (Modified), emptied by CreateTruncate (Modified).
+    UniquePointer<IFile> f;
+    uint64_t n = 0;
+    CHECK_STATUS(table.open_file("/Desktop/a.txt", OpenMode::CreateTruncate, &f), Status::Ok);
+    CHECK(desk.seen.size() == 1 && desk.has(ChangeAction::Added, "/Desktop/a.txt"));
+    CHECK_STATUS(f->write(0, bytes_of("hello"), &n), Status::Ok);
+    CHECK_STATUS(f->resize(2), Status::Ok);
+    CHECK(desk.seen.size() == 3 && desk.seen[1].action == ChangeAction::Modified && desk.seen[2].action == ChangeAction::Modified);
+    f.reset();
+    CHECK_STATUS(table.open_file("/Desktop/a.txt", OpenMode::CreateTruncate, &f), Status::Ok);
+    f.reset();
+    CHECK(desk.seen.size() == 4 && desk.seen[3].action == ChangeAction::Modified);
+    CHECK_STATUS(table.open_file("/Desktop/a.txt", OpenMode::CreateOrOpen, &f), Status::Ok);
+    f.reset();
+    CHECK_STATUS(table.open_file("/Desktop/a.txt", OpenMode::Read, &f), Status::Ok);
+    f.reset();
+    CHECK(desk.seen.size() == 4);      // (opened, not changed)
+    // A volume's paths are the table's: under its folder.
+    CHECK_STATUS(table.open_file("/USB/doc.txt", OpenMode::CreateOrOpen, &f), Status::Ok);
+    CHECK_STATUS(f->write(0, bytes_of("x"), &n), Status::Ok);
+    f.reset();
+    CHECK(usb.has(ChangeAction::Added, "/USB/doc.txt") && usb.has(ChangeAction::Modified, "/USB/doc.txt") && usb.seen.size() == 2);
+    CHECK(desk.seen.size() == 4);
+    CHECK_STATUS(table.create_directory("/USB/folder"), Status::Ok);
+    CHECK(usb.has(ChangeAction::Added, "/USB/folder", true));
+    // Metadata, node attributes, special nodes.
+    MetadataChange change;
+    change.set_windows_attributes = true;
+    change.windows_attributes = windows_attribute::kHidden;
+    CHECK_STATUS(table.set_metadata("/Desktop/a.txt", change), Status::Ok);
+    CHECK(desk.has(ChangeAction::Modified, "/Desktop/a.txt") && desk.seen.size() == 5);
+    DirectoryEntry e;
+    CHECK_STATUS(table.stat("/Desktop/a.txt", &e), Status::Ok);
+    CHECK(e.windows_attributes_known && e.windows_attributes == windows_attribute::kHidden);
+    CHECK_STATUS(table.set_metadata("/USB/folder", change), Status::Ok);
+    CHECK(usb.has(ChangeAction::Modified, "/USB/folder", true));
+    CHECK_STATUS(table.set_node_attribute("/Desktop/a.txt", NodeAttribute::ObjectId, bytes_of("0123456789abcdef")), Status::Ok);
+    CHECK(desk.seen.size() == 6 && desk.seen[5].action == ChangeAction::Modified);
+    const Status special = table.create_special("/Desktop/pipe", SpecialNode::Fifo);
+    if (special == Status::Ok) CHECK(desk.has(ChangeAction::Added, "/Desktop/pipe"));
+    else CHECK(!desk.has(ChangeAction::Added, "/Desktop/pipe"));      // (the RAM file system makes none: nothing to report)
+    // Renames within a folder, out of it, and removal.
+    desk.seen.clear();
+    CHECK_STATUS(table.rename("/Desktop/a.txt", "/Desktop/b.txt"), Status::Ok);
+    CHECK(desk.seen.size() == 2 && desk.seen[0].action == ChangeAction::RenamedOldName && desk.seen[0].path == "/Desktop/a.txt" &&
+          desk.seen[1].action == ChangeAction::RenamedNewName && desk.seen[1].path == "/Desktop/b.txt");
+    CHECK_STATUS(table.rename("/Desktop/b.txt", "/b.txt"), Status::Ok);
+    CHECK(desk.seen.size() == 3 && desk.has(ChangeAction::Removed, "/Desktop/b.txt"));
+    CHECK(everything.has(ChangeAction::RenamedNewName, "/b.txt"));
+    CHECK_STATUS(table.rename("/USB/folder", "/USB/renamed"), Status::Ok);
+    CHECK(usb.has(ChangeAction::RenamedOldName, "/USB/folder", true) && usb.has(ChangeAction::RenamedNewName, "/USB/renamed", true));
+    CHECK_STATUS(table.remove("/USB/renamed"), Status::Ok);
+    CHECK(usb.has(ChangeAction::Removed, "/USB/renamed", true));
+    CHECK_STATUS(table.remove("/USB/doc.txt"), Status::Ok);
+    CHECK(usb.has(ChangeAction::Removed, "/USB/doc.txt", false));
+    // Refused changes report nothing; a write through a file opened before the watch is reported under the name it was opened by.
+    const size_t before = desk.seen.size();
+    CHECK_STATUS(table.create_directory("/Desktop"), Status::AlreadyExists);
+    CHECK_STATUS(table.remove("/Desktop/none"), Status::NotFound);
+    CHECK(desk.seen.size() == before);
+    CHECK_STATUS(table.open_file("/Desktop/early.txt", OpenMode::CreateOrOpen, &f), Status::Ok);
+    table.remove_watch(desk_id);
+    Recorder late;
+    uint64_t late_id = 0;
+    CHECK_STATUS(table.add_watch("/DESKTOP", false, late, &late_id), Status::Ok);
+    CHECK_STATUS(f->write(0, bytes_of("late"), &n), Status::Ok);
+    f.reset();
+    CHECK(late.seen.size() == 1 && late.has(ChangeAction::Modified, "/Desktop/early.txt"));
+    CHECK(desk.seen.size() == before + 1);      // (removed: the write was not seen; the Added of early.txt was)
+    table.remove_watch(late_id);
+    table.remove_watch(usb_id);
+    table.remove_watch(all_id);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_times();
   test_paths();
@@ -1000,6 +1379,11 @@ int main() {
   test_fat_bad();
   test_links();
   test_set_metadata();
+  test_windows_attributes();
+  test_watch_list();
+  test_watch_threads();
+  test_ram_watch();
+  test_mount_table_watch();
   test_fat_offset();
   test_fat_discard(FatImage::F12, 512, "FAT12 discard");
   test_fat_discard(FatImage::F16, 512, "FAT16 discard");

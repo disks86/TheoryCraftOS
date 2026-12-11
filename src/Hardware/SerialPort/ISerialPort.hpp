@@ -60,6 +60,43 @@ class ISerialPort {
 
   virtual SerialStatistics statistics() const = 0;
 
+  // What a full driver adds (Windows' serial.sys answers every one of these); the defaults are those of a driver that has none of it.
+  //
+  // Changes the framing of an open port, keeping what is queued; false if the hardware cannot do it. A driver that cannot change it on the
+  // fly opens the port again (which clears the queues).
+  virtual bool configure(const SerialConfig& config) { return open(config); }
+  // Flow control and the special characters (SerialTypes.hpp). False (nothing changed) if the driver cannot do what is asked; a driver
+  // without them takes only plain options.
+  virtual bool set_options(const SerialOptions& options) { return options.plain(); }
+  // Whether take_events(), take_errors() and hold_reasons() report anything: when not, a caller works out what it can from lines(),
+  // statistics() and the queues.
+  virtual bool reports_events() const { return false; }
+  // SerialEvent bits since the last call (and clears them).
+  virtual uint32_t take_events() { return 0; }
+  // SerialError bits since the last call (and clears them).
+  virtual uint32_t take_errors() { return 0; }
+  // SerialHold bits now.
+  virtual uint32_t hold_reasons() const { return 0; }
+  // Bytes queued and not yet handed to the hardware.
+  virtual uint32_t bytes_queued_for_send() const { return 0; }
+  // Drops what is queued for sending (and what the hardware's FIFO still holds, where it can).
+  virtual void discard_output() {}
+  // Sends `byte` ahead of everything queued (Windows' TransmitCommChar). False if the last one has not gone yet or the driver cannot.
+  virtual bool write_immediate(uint8_t byte) { (void)byte; return false; }
+  virtual bool immediate_pending() const { return false; }
+  // Stops (or resumes) sending as if XOFF (XON) had been received (Windows' SETXOFF / SETXON).
+  virtual void set_transmit_hold(bool held) { (void)held; }
+  // The receive queue holds at least `bytes` from now on (it never shrinks; what it holds is kept). False if memory ran out.
+  virtual bool set_receive_queue_size(uint32_t bytes) { (void)bytes; return false; }
+  virtual uint32_t receive_queue_size() const { return 0; }
+  // A UART's modem control and FIFO control registers as such (Windows' IOCTL_SERIAL_GET/SET_MODEM_CONTROL, SET_FIFO_CONTROL). False if
+  // the hardware has no such register.
+  virtual bool modem_control(uint8_t* value) const { (void)value; return false; }
+  virtual bool set_modem_control(uint8_t value) { (void)value; return false; }
+  virtual bool set_fifo_control(uint8_t value) { (void)value; return false; }
+  // Sets the counters of statistics() back to zero.
+  virtual void clear_statistics() {}
+
  protected:
   constexpr ISerialPort() = default;
   ~ISerialPort() = default;

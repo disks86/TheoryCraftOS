@@ -35,6 +35,7 @@
 #include <vector>
 #include "DiscardWorkload.hpp"
 #include "FileSystem/Ext/ExtFileSystem.hpp"
+#include "FileSystem/Ext/ExtXattr.hpp"
 
 using namespace filesystem;
 
@@ -49,6 +50,7 @@ static int g_failed = 0;
 static bool g_verbose = false;
 #define CHECK(cond) do { if (!(cond)) { printf("FAILED line %d: %s\n", __LINE__, #cond); ++g_failed; } } while (0)
 #define CHECK_STATUS(expr, want) do { Status got_ = (expr); if (got_ != (want)) { printf("FAILED line %d: %s -> %s, want %s\n", __LINE__, #expr, status_name(got_), status_name(want)); ++g_failed; } } while (0)
+#include "WindowsAttributesCheck.hpp"
 
 struct MemDisk : hardware::IStorageDevice {
   MemDisk(const uint8_t* image, uint64_t length, uint32_t block, uint64_t lead_blocks = 0, bool writable = false) : block_size(block), can_write(writable) {
@@ -1427,6 +1429,267 @@ static void test_special(const Variant& v) {
   CHECK_FSCK(mt.image());
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Windows attributes in Samba's user.DOSATTRIB
+
+static Bytes bytes_of_string(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+// The parser of the value: both of Samba's forms, and nothing else.
+static void test_dos_attrib_values() {
+  TestAllocator a;
+  uint32_t v = 0;
+  auto parse = [&](const Bytes& b, uint32_t* out) { return ext::parse_dos_attrib(ConstByteView(b.data(), b.size()), out); };
+  CHECK(parse(Bytes{'0', 'x', '2', '2', 0}, &v) && v == 0x22);
+  CHECK(parse(bytes_of_string("0x22"), &v) && v == 0x22);             // (no NUL: a tool that left it out)
+  CHECK(parse(bytes_of_string("0X1a"), &v) && v == 0x1A);
+  CHECK(parse(Bytes{'0', 'x', '0', 0}, &v) && v == 0);
+  CHECK(parse(bytes_of_string("0xffffffff"), &v) && v == 0xFFFFFFFFu);
+  for (const char* bad : {"", "0x", "0x123456789", "22", "x22", "0x2g", " 0x22", "0x22 "}) {
+    CHECK(!parse(bytes_of_string(bad), &v));
+    Bytes with_nul = bytes_of_string(bad);
+    with_nul.push_back(0);
+    CHECK(!parse(with_nul, &v));
+  }
+  CHECK(!parse(Bytes{'0', 'x', '2', '2', 0, 'z', 'z'}, &v));         // (garbage after the string that is no NDR)
+  CHECK(!parse(Bytes{0}, &v));
+  // Samba 4: an empty string, then version 5 (level 5), padding, valid flags 0x11, attributes 0x20, the creation time.
+  const Bytes v5 = {0, 0, 5, 0, 5, 0, 0, 0, 0x11, 0, 0, 0, 0x20, 0, 0, 0, 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0x01};
+  CHECK(parse(v5, &v) && v == 0x20);
+  // Version 3 after the string "0x26": the binary attributes win.
+  Bytes v3 = {'0', 'x', '2', '6', 0, 0, 3, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0x22, 0, 0, 0};
+  for (int i = 0; i < 24; ++i) v3.push_back(uint8_t(i));
+  CHECK(parse(v3, &v) && v == 0x22);
+  Bytes v3_invalid = v3;
+  v3_invalid[12] = 0;      // (the valid flag says the attributes are not valid: the string's)
+  CHECK(parse(v3_invalid, &v) && v == 0x26);
+  const Bytes v1 = {0, 0, 1, 0, 1, 0, 0, 0, 0x06, 0};
+  CHECK(parse(v1, &v) && v == 0x06);
+  const Bytes bad_version = {0, 0, 6, 0, 6, 0, 0, 0, 0x11, 0, 0, 0, 0x20, 0, 0, 0};
+  const Bytes bad_level = {0, 0, 5, 0, 4, 0, 0, 0, 0x11, 0, 0, 0, 0x20, 0, 0, 0};
+  CHECK(!parse(bad_version, &v) && !parse(bad_level, &v));
+  // Every cut and every flipped bit: accepted or refused, never read past the value (the sanitizers watch).
+  int refused = 0;
+  for (const Bytes* sample : std::initializer_list<const Bytes*>{&v5, &v3, &v1}) {
+    for (size_t cut = 0; cut < sample->size(); ++cut) {
+      Bytes shorter(sample->begin(), sample->begin() + cut);
+      refused += !parse(shorter, &v);
+    }
+    for (size_t bit = 0; bit < sample->size() * 8; ++bit) {
+      Bytes flipped = *sample;
+      flipped[bit / 8] ^= uint8_t(1u << (bit % 8));
+      refused += !parse(flipped, &v);
+    }
+  }
+  CHECK(refused > 0);
+  // v5 cut inside the attributes is refused (no string to fall back on).
+  CHECK(!parse(Bytes(v5.begin(), v5.begin() + 14), &v));
+  // Building: the legacy string, keeping the bits a value had beyond hidden, system and archive; Samba 4's form patched in place.
+  ByteBuffer out(a);
+  CHECK(ext::build_dos_attrib(ConstByteView(), windows_attribute::kHidden | windows_attribute::kArchive, &out));
+  CHECK(std::string(out.view().data(), out.view().data() + out.size()) == std::string("0x22\0", 5));
+  CHECK(ext::build_dos_attrib(ConstByteView(), 0, &out) && out.size() == 4 && !memcmp(out.view().data(), "0x0", 4));
+  const Bytes directory = {'0', 'x', '1', '0', 0};
+  CHECK(ext::build_dos_attrib(ConstByteView(directory.data(), directory.size()), windows_attribute::kSystem, &out));
+  CHECK(std::string(out.view().data(), out.view().data() + out.size()) == std::string("0x14\0", 5));
+  CHECK(ext::build_dos_attrib(ConstByteView(v5.data(), v5.size()), windows_attribute::kHidden, &out));
+  CHECK(out.size() == v5.size() && parse(Bytes(out.view().data(), out.view().data() + out.size()), &v) && v == windows_attribute::kHidden);
+  CHECK(!memcmp(out.view().data() + 16, v5.data() + 16, 8));      // (the creation time stays)
+  CHECK(ext::build_dos_attrib(ConstByteView(v3_invalid.data(), v3_invalid.size()), windows_attribute::kArchive, &out));
+  CHECK(parse(Bytes(out.view().data(), out.view().data() + out.size()), &v) && v == windows_attribute::kArchive);
+  CHECK(ext::build_dos_attrib(ConstByteView(v1.data(), v1.size()), windows_attribute::kArchive, &out));
+  CHECK(parse(Bytes(out.view().data(), out.view().data() + out.size()), &v) && v == windows_attribute::kArchive);
+}
+
+// The list of extended attributes: what is built reads back, and a damaged one is refused without reading outside it.
+static void test_xattr_lists() {
+  TestAllocator a;
+  {
+    ext::XattrSet set(a), back(a);
+    const Bytes acl(28, 0x41), label = bytes_of_string("system_u:object_r:etc_t:s0");
+    CHECK(set.add(6, ConstByteView(reinterpret_cast<const uint8_t*>("selinux"), 7), ConstByteView(label.data(), label.size())));
+    CHECK(set.add(2, ConstByteView(), ConstByteView()) == false);      // (an empty name is not one)
+    CHECK(set.add(1, ConstByteView(reinterpret_cast<const uint8_t*>("DOSATTRIB"), 9), ConstByteView(reinterpret_cast<const uint8_t*>("0x22"), 5)));
+    CHECK(set.add(1, ConstByteView(reinterpret_cast<const uint8_t*>("a"), 1), ConstByteView(acl.data(), acl.size())));
+    for (bool block : {false, true}) {
+      Bytes region(block ? 1024 : 160, 0xCC);      // (the three need 76 bytes of entries and end marker, 64 of values)
+      uint32_t hash = 0;
+      const uint32_t first = block ? ext::kXattrBlockHeader : 0;
+      CHECK(ext::xattr_build(set, ByteView(region.data(), region.size()), first, block, &hash));
+      CHECK(hash != 0 || !block);
+      CHECK(ext::xattr_parse(ConstByteView(region.data(), region.size()), first, &back));
+      CHECK(back.entries.count() == 3);
+      const int64_t at = back.find(1, ConstByteView(reinterpret_cast<const uint8_t*>("DOSATTRIB"), 9));
+      CHECK(at >= 0 && back.value(back.entries[uint64_t(at)]).equals(ConstByteView(reinterpret_cast<const uint8_t*>("0x22"), 5)));
+      if (block) CHECK(back.entries[0].index == 1 && back.entries[0].name_length == 1);      // (a block's order: index, then name length)
+      for (const ext::XattrEntry& e : back.entries.view()) CHECK(e.hash == ext::xattr_entry_hash(back.name(e), back.value(e)));
+      int refused = 0;
+      for (size_t cut = 0; cut < region.size(); cut += 3) refused += !ext::xattr_parse(ConstByteView(region.data(), cut), first, &back);
+      for (size_t bit = first * 8; bit < region.size() * 8; bit += block ? 7 : 1) {
+        Bytes flipped = region;
+        flipped[bit / 8] ^= uint8_t(1u << (bit % 8));
+        refused += !ext::xattr_parse(ConstByteView(flipped.data(), flipped.size()), first, &back);
+      }
+      CHECK(refused > 0);
+    }
+    Bytes small(139, 0);
+    uint32_t hash = 0;
+    CHECK(!ext::xattr_build(set, ByteView(small.data(), small.size()), 0, false, &hash));      // (does not fit)
+    // The kernel's hash of an entry (ext4_xattr_hash_entry) for a known name and value.
+    uint32_t want = 0;
+    for (char c : std::string("DOSATTRIB")) want = (want << 5) ^ (want >> 27) ^ uint8_t(c);
+    want = (want << 16) ^ (want >> 16) ^ 0x32327830u;      // "0x22"
+    want = (want << 16) ^ (want >> 16) ^ 0u;               // the NUL, padded
+    CHECK(ext::xattr_entry_hash(ConstByteView(reinterpret_cast<const uint8_t*>("DOSATTRIB"), 9), ConstByteView(reinterpret_cast<const uint8_t*>("0x22"), 5)) == want);
+  }
+  CHECK(a.live == 0);
+}
+
+static std::string debugfs_tool() { return have_tool("debugfs") ? "debugfs" : "/sbin/debugfs"; }
+
+// What debugfs says the value of an attribute is (empty when it has none).
+static std::string debugfs_get(const Bytes& image, const std::string& path, const std::string& name) {
+  const std::string img = g_work + "/ea.img", out = g_work + "/ea.value";
+  spit(img, image);
+  sh("rm -f '" + out + "'");
+  sh(debugfs_tool() + " -R \"ea_get -f " + out + " " + path + " " + name + "\" '" + img + "' >/dev/null 2>&1");
+  const Bytes v = slurp(out);
+  return std::string(v.begin(), v.end());
+}
+
+static void test_dos_attributes(const Variant& v) {
+  if (g_verbose) printf("dos attributes: %s\n", v.name);
+  Bytes image = make_image(v);
+  Mounted mt;
+  CHECK_STATUS(mt.mount(image, 512, true), Status::Ok);
+  if (!mt.fs) return;
+  bool known = false;
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/", &known) == 0 && known);
+  windows_attributes_check::check(*mt.fs, v.name, false);
+  // The root folder too.
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/", windows_attribute::kSystem), Status::Ok);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/") == windows_attribute::kSystem);
+  // A file that already has another attribute filling the inode's space: DOSATTRIB goes to a block.
+  CHECK_STATUS(write_file(*mt.fs, "/plain", make_data(10, 3)), Status::Ok);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/plain", &known) == 0 && known);   // (no DOSATTRIB: none set)
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/plain", 0), Status::Ok);  // (nothing to store)
+  // The other times and bits set_metadata changes here.
+  MetadataChange change;
+  change.set_modified = true;
+  change.modified = 1700000000;
+  change.set_unix_mode = true;
+  change.unix_mode = 0600;
+  CHECK_STATUS(mt.fs->set_metadata("/plain", change), Status::Ok);
+  DirectoryEntry e;
+  CHECK_STATUS(mt.fs->stat("/plain", &e), Status::Ok);
+  CHECK(e.modified == 1700000000 && e.unix_mode_known && e.unix_mode == 0600);
+  CHECK_STATUS(mt.fs->flush(), Status::Ok);
+  const Bytes written = mt.image();
+  CHECK_FSCK(written);
+  // What another implementation reads: the legacy string Samba also reads.
+  CHECK(debugfs_get(written, "/wad/moved.txt", "user.DOSATTRIB") == std::string("0x22\0", 5));
+  CHECK(debugfs_get(written, "/wad", "user.DOSATTRIB") == std::string("0x6\0", 4));
+  CHECK(debugfs_get(written, "/plain", "user.DOSATTRIB").empty());
+  {
+    Mounted again;
+    CHECK_STATUS(again.mount(written, 512, true), Status::Ok);
+    if (again.fs) {
+      windows_attributes_check::check_kept(*again.fs);
+      CHECK(windows_attributes_check::attributes_of(*again.fs, "/") == windows_attribute::kSystem);
+      // Cleared again: the value says none (it is kept, as Samba keeps it).
+      CHECK_STATUS(windows_attributes_check::set_attributes(*again.fs, "/wad", 0), Status::Ok);
+      CHECK(windows_attributes_check::attributes_of(*again.fs, "/wad") == 0);
+      CHECK_STATUS(again.fs->flush(), Status::Ok);
+      CHECK_FSCK(again.image());
+    }
+  }
+  {
+    Mounted read_only;
+    CHECK_STATUS(read_only.mount(written, 512, false), Status::Ok);
+    if (read_only.fs) {
+      CHECK(read_only.fs->info().read_only && read_only.fs->info().windows_attributes == windows_attribute::kStorable);
+      windows_attributes_check::check_kept(*read_only.fs);
+      CHECK_STATUS(windows_attributes_check::set_attributes(*read_only.fs, "/wad", 0), Status::ReadOnly);
+    }
+  }
+}
+
+// Values another program wrote (debugfs here, as Samba would through the kernel): both of Samba's forms read; a damaged value is known to be
+// unreadable, not an error of the file; a file whose inode is full of other attributes gets DOSATTRIB in a block.
+static void test_dos_attributes_foreign(const Variant& v) {
+  if (g_verbose) printf("foreign dos attributes: %s\n", v.name);
+  const std::string tree = g_work + "/eatree";
+  sh("rm -rf '" + tree + "'; mkdir -p '" + tree + "'");
+  for (const char* name : {"legacy", "samba4", "broken", "crowded", "nonul"}) spit(tree + "/" + name, make_data(20, 1));
+  Bytes image = make_image(v, tree);
+  const std::string img = g_work + "/foreign.img";
+  spit(img, image);
+  const Bytes v5 = {0, 0, 5, 0, 5, 0, 0, 0, 0x11, 0, 0, 0, 0x26, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+  spit(g_work + "/legacy.val", Bytes{'0', 'x', '2', '2', 0});
+  spit(g_work + "/samba4.val", v5);
+  spit(g_work + "/broken.val", Bytes{'0', 'x', 'Q', 0});
+  spit(g_work + "/crowd.val", Bytes(60, 0x5A));
+  const std::string tool = debugfs_tool();
+  auto ea_set = [&](const std::string& path, const std::string& name, const std::string& file) {
+    CHECK(sh(tool + " -w -R \"ea_set -f " + g_work + "/" + file + " " + path + " " + name + "\" '" + img + "' >/dev/null 2>&1") == 0);
+  };
+  ea_set("/legacy", "user.DOSATTRIB", "legacy.val");
+  ea_set("/samba4", "user.DOSATTRIB", "samba4.val");
+  ea_set("/broken", "user.DOSATTRIB", "broken.val");
+  ea_set("/crowded", "user.other", "crowd.val");
+  CHECK(sh(tool + " -w -R \"ea_set /nonul user.DOSATTRIB 0x4\" '" + img + "' >/dev/null 2>&1") == 0);
+  image = slurp(img);
+  CHECK_FSCK(image);
+  Mounted mt;
+  CHECK_STATUS(mt.mount(image, 512, true), Status::Ok);
+  if (!mt.fs) return;
+  bool known = false;
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/legacy", &known) == 0x22 && known);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/samba4", &known) == 0x26 && known);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/nonul", &known) == 0x4 && known);
+  windows_attributes_check::attributes_of(*mt.fs, "/broken", &known);
+  CHECK(!known);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/crowded", &known) == 0 && known);
+  // Changing them: Samba 4's value keeps its form and its times; the crowded file's goes where there is room.
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/samba4", windows_attribute::kHidden), Status::Ok);
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/crowded", windows_attribute::kHidden | windows_attribute::kSystem), Status::Ok);
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/broken", windows_attribute::kArchive), Status::Ok);
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/legacy", windows_attribute::kSystem), Status::Ok);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/samba4") == windows_attribute::kHidden);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/crowded") == (windows_attribute::kHidden | windows_attribute::kSystem));
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/broken", &known) == windows_attribute::kArchive && known);
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/legacy") == windows_attribute::kSystem);
+  CHECK_STATUS(mt.fs->flush(), Status::Ok);
+  const Bytes after = mt.image();
+  CHECK_FSCK(after);
+  Bytes patched = v5;
+  patched[12] = 0x02;
+  const std::string samba4 = debugfs_get(after, "/samba4", "user.DOSATTRIB");
+  CHECK(samba4 == std::string(patched.begin(), patched.end()));
+  CHECK(debugfs_get(after, "/crowded", "user.DOSATTRIB") == std::string("0x6\0", 4));
+  CHECK(debugfs_get(after, "/crowded", "user.other") == std::string(60, 'Z'));      // (the other attribute is untouched)
+  CHECK(debugfs_get(after, "/legacy", "user.DOSATTRIB") == std::string("0x4\0", 4));
+  // A file with DOSATTRIB in a block, removed: its block goes with it (e2fsck counts the blocks).
+  CHECK_STATUS(mt.fs->remove("/crowded"), Status::Ok);
+  CHECK_STATUS(mt.fs->flush(), Status::Ok);
+  CHECK_FSCK(mt.image());
+}
+
+// A revision 0 volume has no feature flags, so no extended attributes: the attributes cannot be kept there.
+static void test_dos_attributes_rev0(const Variant& v) {
+  Bytes image = make_image(v);
+  Mounted mt;
+  CHECK_STATUS(mt.mount(image, 512, true), Status::Ok);
+  if (!mt.fs) return;
+  CHECK(mt.fs->info().windows_attributes == 0);
+  CHECK_STATUS(write_file(*mt.fs, "/f", make_data(10, 3)), Status::Ok);
+  bool known = false;
+  CHECK(windows_attributes_check::attributes_of(*mt.fs, "/f", &known) == 0 && known);
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/f", windows_attribute::kHidden), Status::Unsupported);
+  CHECK_STATUS(windows_attributes_check::set_attributes(*mt.fs, "/f", 0), Status::Ok);      // (clearing what cannot be set is no error)
+  CHECK_STATUS(mt.fs->flush(), Status::Ok);
+  CHECK_FSCK(mt.image());
+}
+
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IONBF, 0);
   g_verbose = getenv("EXT_VERBOSE") != nullptr;
@@ -1468,6 +1731,13 @@ int main(int argc, char** argv) {
   if (want("fifo")) for (size_t i : {size_t{0}, size_t{3}, size_t{5}, size_t{7}, size_t{9}}) test_special(variants[i]);
   if (want("times")) for (size_t i : {size_t{0}, size_t{2}, size_t{7}, size_t{8}, size_t{10}}) test_timestamps(variants[i]);
   if (want("mount")) { test_mount_rules(); test_mount_rules_ext4(); }
+  if (want("attributes")) {
+    test_dos_attrib_values();
+    test_xattr_lists();
+    for (const Variant& v : {variants[0], variants[2], ext3[0], ext4[0], ext4[1], ext4[2], ext4[3]}) test_dos_attributes(v);
+    for (const Variant& v : {variants[0], ext4[0], ext4[1], ext4[3]}) test_dos_attributes_foreign(v);
+    test_dos_attributes_rev0(variants[3]);
+  }
   if (want("discard")) {
     test_discard(variants[0], 512, 0);     // ext2 1k
     test_discard(ext3[1], 512, 63);        // ext3 4k, at an offset

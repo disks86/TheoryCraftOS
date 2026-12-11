@@ -56,6 +56,8 @@ class IFileSystem;
 
 namespace hardware {
 class IPrinter;
+class ISerialPort;
+class IParallelPort;
 }
 
 namespace smartcard {
@@ -181,6 +183,19 @@ class IRedirectedPrinters {
   ~IRedirectedPrinters() = default;
 };
 
+// The serial and parallel ports a session may offer the remote computer (RDP's port redirection). Called on the session's thread.
+class IRedirectedPorts {
+ public:
+  virtual uint32_t serial_port_count() = 0;
+  // The index'th port (null past the end), kept alive for as long as the caller holds it.
+  virtual SharedPointer<hardware::ISerialPort> serial_port(uint32_t index) = 0;
+  virtual uint32_t parallel_port_count() = 0;
+  virtual SharedPointer<hardware::IParallelPort> parallel_port(uint32_t index) = 0;
+
+ protected:
+  ~IRedirectedPorts() = default;
+};
+
 // What every session is given; everything must outlive the sessions.
 struct SessionEnvironment {
   IServerNetwork* network = nullptr;            // required: how servers are reached
@@ -196,6 +211,7 @@ struct SessionEnvironment {
   filesystem::IFileSystem* files = nullptr;      // the system's files, for the folder shared as a drive
   IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
   smartcard::SmartCardManager* smart_cards = nullptr;   // the smart-card readers offered to the remote computer (and for smart-card sign-in)
+  IRedirectedPorts* ports = nullptr;             // the serial and parallel ports offered to the remote computer
 };
 
 // What a session is started with. Strings are copied by start().
@@ -219,6 +235,7 @@ struct SessionSettings {
   // RDP: run one program of the remote computer as windows of this desktop (RemoteApp, MS-RDPERP: Rdp/RdpRail.hpp) instead of showing its
   // desktop. The model holds the program to start and the windows; it must outlive the session (null: the remote desktop).
   rdp::RemoteApps* remote_apps = nullptr;
+  bool ports = false;                  // offer this computer's serial ports as COMn and parallel ports as LPTn (the ports)
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.

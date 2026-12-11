@@ -51,6 +51,11 @@ inline uint64_t filetime_now() {
   const uint64_t unix_seconds = unix_time_now();
   return unix_seconds ? kFileTimeOfUnixEpoch + unix_seconds * 10000000ull : 0;
 }
+// Seconds since 1970 as a FILETIME (a time past what a FILETIME holds is the last one it does).
+inline uint64_t filetime_from_unix(uint64_t unix_seconds) {
+  constexpr uint64_t kLast = (~uint64_t{0} - kFileTimeOfUnixEpoch) / 10000000ull;
+  return kFileTimeOfUnixEpoch + (unix_seconds < kLast ? unix_seconds : kLast) * 10000000ull;
+}
 inline uint64_t unix_from_filetime(uint64_t filetime) { return filetime > kFileTimeOfUnixEpoch ? (filetime - kFileTimeOfUnixEpoch) / 10000000ull : 0; }
 
 inline uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }

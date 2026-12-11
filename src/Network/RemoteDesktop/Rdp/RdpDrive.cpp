@@ -17,6 +17,9 @@
  */
 
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
+#include "FileSystem/ChangeWatch.hpp"
+#include "Kernel/Sync.hpp"
+#include "ObjectContainer/Dictionary.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Move.hpp"
@@ -51,7 +54,8 @@ constexpr uint32_t kAttrAccepted = kAttrReadOnly | kAttrDirectory | kAttrArchive
 // FS_INFORMATION_CLASS and FILE_INFORMATION_CLASS values.
 constexpr uint32_t kFsVolume = 1, kFsLabel = 2, kFsSize = 3, kFsDevice = 4, kFsAttribute = 5, kFsFullSize = 7;
 constexpr uint32_t kFileDirectory = 1, kFileFullDirectory = 2, kFileBothDirectory = 3, kFileBasic = 4, kFileStandard = 5, kFileRename = 10,
-                   kFileNames = 12, kFileDisposition = 13, kFileAllocation = 19, kFileEndOfFile = 20, kFileAttributeTag = 35;
+                   kFileNames = 12, kFileDisposition = 13, kFileAllocation = 19, kFileEndOfFile = 20, kFileAlternateName = 21,
+                   kFileAttributeTag = 35;
 // FILE_FS_ATTRIBUTE_INFORMATION's flags.
 constexpr uint32_t kFsCasePreserved = 0x00000002, kFsUnicodeOnDisk = 0x00000004, kFsCaseSensitive = 0x00000001, kFsReadOnlyVolume = 0x00080000,
                    kFsReparsePoints = 0x00000080, kFsObjectIds = 0x00010000;
@@ -63,7 +67,12 @@ constexpr uint32_t kFsctlIsVolumeMounted = 0x00090028, kFsctlGetCompression = 0x
 constexpr uint32_t kSharedLock = 2, kExclusiveLock = 3, kUnlock = 4, kUnlockMultiple = 5;
 constexpr uint32_t kInvalidLockRange = 0xC00001A1;
 // FILE_NOTIFY_CHANGE_* and FILE_ACTION_*.
-constexpr uint32_t kNotifyFileName = 0x01, kNotifyDirName = 0x02, kNotifyAttributes = 0x04, kNotifySize = 0x08, kNotifyLastWrite = 0x10;
+constexpr uint32_t kNotifyFileName = 0x01, kNotifyDirName = 0x02, kNotifyAttributes = 0x04, kNotifySize = 0x08, kNotifyLastWrite = 0x10,
+                   kNotifyLastAccess = 0x20, kNotifyCreation = 0x40;
+// What a modification (ChangeAction::Modified: contents, times or attributes) answers to.
+constexpr uint32_t kNotifyModified = kNotifyAttributes | kNotifySize | kNotifyLastWrite | kNotifyLastAccess | kNotifyCreation;
+// The Windows attributes a volume may keep (FileSystemInfo::windows_attributes).
+constexpr uint32_t kAttrKept = kAttrHidden | kAttrSystem | kAttrArchive;
 constexpr uint32_t kActionAdded = 1, kActionRemoved = 2, kActionModified = 3;
 constexpr uint64_t kWriteToEnd = 0xFFFFFFFFFFFFFFFFull, kUseFilePointer = 0xFFFFFFFFFFFFFFFEull;
 constexpr uint64_t kUnixEpochAsFiletime = 116444736000000000ull;
@@ -126,6 +135,41 @@ uint32_t next_code_point(StringView text, uint64_t* at) {
 }
 
 uint32_t fold(uint32_t c) { return c - 'A' < 26u ? c + 32 : c; }
+
+StringView fs_path(StringView path) { return path.empty() ? StringView("/") : path; }
+
+// `path` (a watch's spelling) below `directory` (watch_path()'s), joined with '\' into *out; false when it is not below it. Components are
+// compared without regard to ASCII case, as the watch list does, and empty and "." components do not count.
+bool relative_below(StringView directory, StringView path, ByteBuffer* out, bool* nested) {
+  auto next = [](StringView text, uint64_t* at) {
+    for (;;) {
+      while (*at < text.size() && text[*at] == '/') ++*at;
+      const uint64_t start = *at;
+      while (*at < text.size() && text[*at] != '/') ++*at;
+      const StringView c = text.substr(start, *at - start);
+      if (!c.equals(".")) return c;
+    }
+  };
+  uint64_t d = 0, p = 0;
+  for (;;) {
+    const StringView dc = next(directory, &d);
+    if (dc.empty()) break;
+    if (!next(path, &p).equals_ignore_case(dc)) return false;
+  }
+  *nested = false;
+  bool any = false;
+  for (;;) {
+    const StringView c = next(path, &p);
+    if (c.empty()) break;
+    if (any) {
+      *nested = true;
+      if (!out->put8('\\')) [[unlikely]] return false;
+    }
+    if (!out->append(c.bytes())) [[unlikely]] return false;
+    any = true;
+  }
+  return any;
+}
 
 }  // namespace
 
@@ -262,8 +306,96 @@ struct RedirectedDrive::Snapshot {
   ByteBuffer names;
 };
 
+// A handle's watch: the changes the file system reports under its folder, kept until a request takes them. file_changed() runs on the thread
+// that made the change, under the watch list's lock: it only records, under its own lock, which deliver() takes too.
+struct RedirectedDrive::Recorder final : filesystem::IChangeListener {
+  struct Event {
+    uint32_t offset = 0;
+    uint16_t length = 0;
+    uint8_t action = 0;
+  };
+  explicit Recorder(allocators::IAllocator& allocator) : directory(allocator), events(allocator), names(allocator) {}
+  void file_changed(filesystem::ChangeAction action, StringView path, bool is_directory) override {
+    kernel::ScopedMutex guard(mutex);
+    if (overflow) return;
+    const uint32_t a = static_cast<uint32_t>(action);
+    const uint32_t wanted = action == filesystem::ChangeAction::Modified ? kNotifyModified : is_directory ? kNotifyDirName : kNotifyFileName;
+    if (!(filter & wanted)) return;
+    const uint64_t mark = names.size();
+    bool nested = false;
+    const bool below = relative_below(directory.view(), path, &names, &nested);
+    if (!below || (nested && !tree)) {
+      names.truncate(mark);
+      return;
+    }
+    if (events.count() >= kMaxWatchEvents || names.size() > kMaxNotifyBytes || names.size() - mark > 0xFFFF) {
+      overflow = true;   // (more than one answer can hold: the server lists the folder again)
+      names.truncate(mark);
+      return;
+    }
+    Event e;
+    e.offset = static_cast<uint32_t>(mark);
+    e.length = static_cast<uint16_t>(names.size() - mark);
+    e.action = static_cast<uint8_t>(a);
+    if (!events.push_back(e)) [[unlikely]] {
+      overflow = true;
+      names.truncate(mark);
+    }
+  }
+  String directory;            // the watched folder, as watch_path() spells it
+  uint32_t filter = 0;
+  bool tree = false;
+  uint64_t id = 0;             // IFileSystem::add_watch's
+  kernel::Mutex mutex;         // events, names, overflow, filter
+  List<Event> events;
+  ByteBuffer names;
+  bool overflow = false;
+};
+
+// The names of a folder that an 8.3 name could be the same as (at most 12 characters), without regard to case: what a short name may not
+// be (IShortNameFolder). Read once, when first asked.
+class RedirectedDrive::FolderNames final : public IShortNameFolder {
+ public:
+  FolderNames(allocators::IAllocator& allocator, filesystem::IFileSystem& files) : allocator_(allocator), files_(files), folder_(allocator), names_(allocator) {}
+  [[nodiscard]] bool reset(StringView folder) {
+    read_ = false;
+    names_.clear();
+    return folder_.assign(folder);
+  }
+  StringView folder() const { return folder_.view(); }
+  bool has_name(StringView name) override {
+    if (!read_) {
+      read_ = true;
+      UniquePointer<filesystem::IDirectory> listing;
+      if (files_.open_directory(fs_path(folder_.view()), &listing) == Status::Ok) {
+        DirectoryEntry e;
+        while (listing->next(&e) == Status::Ok)
+          if (e.name.size() <= 12) (void)names_.put(folded(e.name.view()), 1);   // (no room: the name is not avoided, a later stat finds it)
+      }
+    }
+    if (names_.contains(folded(name))) return true;
+    // (one made after the folder was read)
+    String path(allocator_);
+    DirectoryEntry e;
+    return path.assign(folder_.view()) && path.push_back('/') && path.append(name) && files_.stat(path.view(), &e) == Status::Ok;
+  }
+
+ private:
+  static uint64_t folded(StringView name) {
+    uint64_t h = 1469598103934665603ull;
+    for (char c : name) h = (h ^ fold(static_cast<uint8_t>(c))) * 1099511628211ull;
+    return h;
+  }
+  allocators::IAllocator& allocator_;
+  filesystem::IFileSystem& files_;
+  String folder_;
+  Dictionary<uint64_t, uint8_t> names_;
+  bool read_ = false;
+};
+
 struct RedirectedDrive::Handle {
-  explicit Handle(allocators::IAllocator& allocator) : path(allocator), pattern(allocator), notifies(allocator) {}
+  explicit Handle(allocators::IAllocator& allocator, filesystem::IFileSystem& files)
+      : path(allocator), pattern(allocator), notifies(allocator), folder_names(allocator, files) {}
   uint32_t id = 0;
   String path;                 // in the file system
   bool directory = false, root = false;
@@ -281,6 +413,11 @@ struct RedirectedDrive::Handle {
   uint32_t notify_filter = 0;
   bool watch_tree = false;
   UniquePointer<Snapshot> baseline;
+  bool baseline_tree = false;
+  uint32_t baseline_filter = 0;
+  UniquePointer<Recorder> recorder;   // the file system's watch (no baseline then)
+  // Query directory: the folder's names, for the short names.
+  FolderNames folder_names;
 };
 
 struct RedirectedDrive::PendingLock {
@@ -292,7 +429,7 @@ struct RedirectedDrive::PendingLock {
 RedirectedDrive::RedirectedDrive(allocators::IAllocator& allocator, filesystem::IFileSystem& files, StringView root, StringView label, uint32_t device_id,
                                  IIoCompletions& completions)
     : allocator_(allocator), files_(files), root_(allocator), label_(allocator), root_in_(root), label_in_(label), device_id_(device_id),
-      completions_(completions), handles_(allocator), locks_(allocator), pending_locks_(allocator) {}
+      completions_(completions), handles_(allocator), locks_(allocator), pending_locks_(allocator), short_names_(allocator) {}
 
 RedirectedDrive::~RedirectedDrive() { close_all(); }
 
@@ -305,6 +442,7 @@ bool RedirectedDrive::initialize() {
 }
 
 void RedirectedDrive::close_all() {
+  for (const UniquePointer<Handle>& h : handles_) unwatch(*h);
   handles_.clear();
   locks_.clear();
   pending_locks_.clear();
@@ -314,6 +452,13 @@ bool RedirectedDrive::watching() const {
   for (const UniquePointer<Handle>& h : handles_)
     if (h->notifies.count()) return true;
   return false;
+}
+
+uint32_t RedirectedDrive::notify_poll_ms() const {
+  uint32_t ms = kNotifyPollMs;
+  for (const UniquePointer<Handle>& h : handles_)
+    if (h->notifies.count() && h->recorder) ms = kWatchPollMs;
+  return ms;
 }
 
 RedirectedDrive::Handle* RedirectedDrive::find(uint32_t id) {
@@ -349,10 +494,10 @@ uint32_t RedirectedDrive::resolve(StringView windows, String* path, DirectoryEnt
     if (!path->push_back('/') || !path->append(component)) [[unlikely]] return ntstatus::kNoMemory;
     DirectoryEntry found;
     Status s = files_.stat(path->view(), &found);
+    String parent(allocator_);
     if (s == Status::NotFound) {
       // Without regard to case: the folder's names, the first one that is the same but for case.
       UniquePointer<filesystem::IDirectory> folder;
-      String parent(allocator_);
       if (!parent.assign(path->view().first(parent_length))) [[unlikely]] return ntstatus::kNoMemory;
       if (files_.open_directory(parent.empty() ? StringView("/") : parent.view(), &folder) == Status::Ok) {
         DirectoryEntry e;
@@ -363,6 +508,29 @@ uint32_t RedirectedDrive::resolve(StringView windows, String* path, DirectoryEnt
             s = files_.stat(path->view(), &found);
             break;
           }
+      }
+    }
+    if (s == Status::NotFound && component.find('~') != StringView::npos && is_short_name(component)) {
+      // A short name: the long name it was given for, giving the folder's names theirs first if this one is not known yet (a program that
+      // kept a short name from an earlier listing of this session, or that made one up the way Windows makes them).
+      String long_name(allocator_);
+      bool known = short_names_.long_name(parent.view(), component, &long_name);
+      if (!known) {
+        UniquePointer<filesystem::IDirectory> folder;
+        FolderNames names(allocator_, files_);
+        if (!names.reset(parent.view())) [[unlikely]] return ntstatus::kNoMemory;
+        if (files_.open_directory(fs_path(parent.view()), &folder) == Status::Ok) {
+          DirectoryEntry e;
+          FixedString<16> ignored;
+          for (uint32_t n = 0; n < kMaxSnapshot && folder->next(&e) == Status::Ok; ++n)
+            if (!short_name_of(parent.view(), e.name.view(), names, &ignored)) [[unlikely]] return ntstatus::kNoMemory;
+        }
+        known = short_names_.long_name(parent.view(), component, &long_name);
+      }
+      if (known) {
+        path->clear();
+        if (!path->append(parent.view()) || !path->push_back('/') || !path->append(long_name.view())) [[unlikely]] return ntstatus::kNoMemory;
+        s = files_.stat(path->view(), &found);
       }
     }
     if (s == Status::NotFound) {
@@ -447,7 +615,7 @@ bool RedirectedDrive::create(const DeviceIoRequest& request) {
   if (options & kOpenByFileId) return reply_status(request, ntstatus::kNotSupported, 5);   // (no file system here opens by an index)
   if (handles_.count() >= kMaxHandles) [[unlikely]] return reply_status(request, ntstatus::kTooManyOpenedFiles, 5);
 
-  UniquePointer<Handle> handle = UniquePointer<Handle>::make(allocator_, allocator_);
+  UniquePointer<Handle> handle = UniquePointer<Handle>::make(allocator_, allocator_, files_);
   if (!handle) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 5);
   DirectoryEntry entry;
   bool exists = false;
@@ -469,6 +637,11 @@ bool RedirectedDrive::create(const DeviceIoRequest& request) {
   if (volume.read_only && (wants_write || (access & (kWriteEa | kWriteAttributes | kDelete)) || truncates || (!exists && disposition != kOpen)))
     return reply_status(request, ntstatus::kMediaWriteProtected, 5);
 
+  // Hidden and system for a new (or overwritten) file: only where the volume keeps them.
+  const uint32_t kept = files_.info_at(fs_path(handle->path.view())).windows_attributes & kAttrKept;
+  const uint32_t asked = attributes & (kAttrHidden | kAttrSystem);
+  const bool replaces = !exists || (entry.type != NodeType::Directory && truncates);
+  if (replaces && disposition != kOpen && (asked & ~kept)) return reply_status(request, ntstatus::kNotSupported, 5);
   uint8_t information = kOpened;
   if (exists) {
     const bool is_directory = entry.type == NodeType::Directory;
@@ -477,6 +650,9 @@ bool RedirectedDrive::create(const DeviceIoRequest& request) {
     if (!is_directory && want_directory) return reply_status(request, ntstatus::kNotADirectory, 5);
     if (is_directory && truncates) return reply_status(request, ntstatus::kFileIsADirectory, 5);
     if (read_only_target && (wants_write || truncates)) return reply_status(request, ntstatus::kAccessDenied, 5);
+    // (overwriting a hidden or system file must ask for those attributes again, as NTFS wants)
+    const uint32_t has = attributes_of(entry) & (kAttrHidden | kAttrSystem);
+    if (!is_directory && truncates && (has & ~asked)) return reply_status(request, ntstatus::kAccessDenied, 5);
     if (read_only_target && (options & kDeleteOnClose)) return reply_status(request, ntstatus::kCannotDelete, 5);
     if (handle->root && (options & kDeleteOnClose)) return reply_status(request, ntstatus::kCannotDelete, 5);
     // The sharing modes of the handles open to it already, and theirs against this one's.
@@ -500,10 +676,12 @@ bool RedirectedDrive::create(const DeviceIoRequest& request) {
         const Status t = handle->file->resize(0);
         if (t != Status::Ok) return reply_status(request, nt_status(t), 5);
         information = disposition == kSupersede ? kSuperseded : kOverwritten;
-        if (attributes & kAttrReadOnly) {
-          filesystem::MetadataChange change;
-          change.set_read_only = change.read_only = true;
-          (void)files_.set_metadata(handle->path.view(), change);   // (the handle keeps the access it was opened with)
+        filesystem::MetadataChange change;
+        if (attributes & kAttrReadOnly) change.set_read_only = change.read_only = true;
+        if (kept) change.set_windows_attributes = true, change.windows_attributes = (asked | kAttrArchive) & kept;
+        if (change.set_read_only || change.set_windows_attributes) {
+          const Status m = files_.set_metadata(handle->path.view(), change);   // (the handle keeps the access it was opened with)
+          if (m != Status::Ok) return reply_status(request, nt_status(m), 5);
         }
       }
     }
@@ -518,10 +696,15 @@ bool RedirectedDrive::create(const DeviceIoRequest& request) {
       if (s != Status::Ok) return reply_status(request, nt_status(s), 5);
       handle->writable = true;
     }
-    if (attributes & kAttrReadOnly) {
-      filesystem::MetadataChange change;
-      change.set_read_only = change.read_only = true;
-      (void)files_.set_metadata(handle->path.view(), change);
+    filesystem::MetadataChange change;
+    if (attributes & kAttrReadOnly) change.set_read_only = change.read_only = true;
+    if (asked) change.set_windows_attributes = true, change.windows_attributes = (asked | (want_directory ? 0 : kAttrArchive)) & kept;
+    if (change.set_read_only || change.set_windows_attributes) {
+      const Status m = files_.set_metadata(handle->path.view(), change);
+      if (m != Status::Ok) {
+        (void)files_.remove(handle->path.view());   // (not made as asked: not made)
+        return reply_status(request, nt_status(m), 5);
+      }
     }
     information = kCreated;
   }
@@ -573,6 +756,7 @@ bool RedirectedDrive::forget(uint32_t id) {
     else ++i;
   }
   if (handle->delete_on_close) handle->delete_pending = true;
+  unwatch(*handle);
   release(*handle);
   // The file goes with the last handle to it when its deletion is pending.
   bool pending = false, others = false;
@@ -796,8 +980,23 @@ bool RedirectedDrive::query_information(const DeviceIoRequest& request, Handle& 
     case kFileAttributeTag:   // FILE_ATTRIBUTE_TAG_INFORMATION: FileAttributes, ReparseTag
       ok = ok && out.put32(attributes_of(e)) && out.put32(e.reparse_tag);
       break;
+    case kFileAlternateName: {   // FILE_NAME_INFORMATION: FileNameLength, FileName (the short name)
+      const uint64_t slash = handle.path.view().rfind('/');
+      if (handle.root || slash == StringView::npos) return reply_status(request, ntstatus::kObjectNameNotFound, 4);
+      const StringView folder = handle.path.view().first(slash), name = handle.path.view().substr(slash + 1);
+      FolderNames names(allocator_, files_);
+      FixedString<16> short_name;
+      if (!names.reset(folder) || !short_name_of(folder, name, names, &short_name)) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 4);
+      if (short_name.empty()) return reply_status(request, ntstatus::kObjectNameNotFound, 4);   // (an 8.3 name has no other)
+      const uint64_t length_at = out.size();
+      ok = ok && out.put32(0);
+      const uint64_t before = out.size();
+      ok = ok && util::append_utf16le(&out, short_name.view());
+      if (ok) (void)out.patch32(length_at, static_cast<uint32_t>(out.size() - before));
+      break;
+    }
     default:
-      return reply_status(request, ntstatus::kInvalidInfoClass, 4);   // (MS-RDPEFS allows only these three)
+      return reply_status(request, ntstatus::kInvalidInfoClass, 4);
   }
   if (!ok) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 4);
   (void)out.patch32(0, static_cast<uint32_t>(out.size() - 4));
@@ -815,13 +1014,16 @@ uint32_t RedirectedDrive::set_basic(Handle& handle, ConstByteView buffer) {
   if (!r.ok()) [[unlikely]] return ntstatus::kInfoLengthMismatch;
   if (!(handle.access & kWriteAttributes)) return ntstatus::kAccessDenied;
   if ((attributes & kAttrDirectory) && !handle.directory) return ntstatus::kInvalidParameter;
-  // Hidden, system, offline and the rest: no file system here keeps them, and saying they were set would be a lie.
-  if (attributes & ~kAttrAccepted) return ntstatus::kNotSupported;
+  // Hidden and system where the volume keeps them; offline, encrypted and the rest nowhere: saying they were set would be a lie.
+  if (attributes & ~(kAttrAccepted | kAttrHidden | kAttrSystem)) return ntstatus::kNotSupported;
+  const uint32_t kept = files_.info_at(fs_path(handle.path.view())).windows_attributes & kAttrKept;
+  if (attributes & (kAttrHidden | kAttrSystem) & ~kept) return ntstatus::kNotSupported;
   filesystem::MetadataChange change;
   auto real_time = [](uint64_t t) { return t != 0 && static_cast<int64_t>(t) > 0; };
   if (real_time(created)) change.set_created = true, change.created = unix_from_filetime(created);
   if (real_time(written)) change.set_modified = true, change.modified = unix_from_filetime(written);
   if (attributes) change.set_read_only = true, change.read_only = attributes & kAttrReadOnly;
+  if (attributes && kept) change.set_windows_attributes = true, change.windows_attributes = attributes & kept;
   if (!change.set_created && !change.set_modified && !change.set_read_only) return ntstatus::kSuccess;
   const Status s = files_.set_metadata(handle.path.view(), change);
   return nt_status(s);
@@ -998,6 +1200,7 @@ bool RedirectedDrive::query_directory(const DeviceIoRequest& request, Handle& ha
     if (s != Status::Ok) return reply_status(request, nt_status(s), 5);
     handle.dots = handle.root ? 2 : 0;   // (a drive's root has no "." or "..")
     handle.returned_any = false;
+    if (!handle.folder_names.reset(handle.path.view())) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 5);
   }
   // The next name that matches: ".", "..", then the folder's own.
   DirectoryEntry e;
@@ -1033,7 +1236,16 @@ bool RedirectedDrive::query_directory(const DeviceIoRequest& request, Handle& ha
     ok = ok && put64(&out, filetime(e.created, e.exact_created)) && put64(&out, accessed) && put64(&out, written) && put64(&out, written) &&
          put64(&out, e.size) && put64(&out, allocation_of(e.size)) && out.put32(attributes_of(e)) && out.put32(name_bytes);
     if (klass != kFileDirectory) ok = ok && out.put32(0);   // EaSize
-    if (klass == kFileBothDirectory) ok = ok && out.put8(0) && out.put8(0) && out.put_zeros(24);   // ShortNameLength, Reserved, ShortName: none
+    if (klass == kFileBothDirectory) {
+      // ShortNameLength (bytes), Reserved, ShortName (12 UTF-16 units); none for "." and ".." and a name that is 8.3 already.
+      FixedString<16> short_name;
+      const bool dots = e.name.view().equals(".") || e.name.view().equals("..");
+      if (!dots && !short_name_of(handle.path.view(), e.name.view(), handle.folder_names, &short_name)) [[unlikely]]
+        return reply_status(request, ntstatus::kNoMemory, 5);
+      ok = ok && out.put8(static_cast<uint8_t>(short_name.size() * 2)) && out.put8(0);
+      const uint64_t before = out.size();
+      ok = ok && util::append_utf16le(&out, short_name.view()) && out.put_zeros(24 - (out.size() - before));
+    }
     ok = ok && out.append(name.view());
   }
   if (!ok) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 5);
@@ -1152,23 +1364,99 @@ bool RedirectedDrive::notify_change(const DeviceIoRequest& request, Handle& hand
   if (!r.ok() || filter == 0) [[unlikely]] return reply_status(request, ntstatus::kInvalidParameter, 5);
   if (!handle.directory) return reply_status(request, ntstatus::kInvalidParameter, 5);
   if (handle.notifies.count() >= 8) return reply_status(request, ntstatus::kInsufficientResources, 5);
-  if (!handle.baseline || handle.watch_tree != (tree != 0) || handle.notify_filter != filter) {
-    handle.watch_tree = tree != 0;
-    handle.notify_filter = filter;
+  const bool same_watch = handle.recorder && handle.watch_tree == (tree != 0);
+  handle.watch_tree = tree != 0;
+  handle.notify_filter = filter;
+  if (same_watch) {
+    // (the watch goes on: what it recorded since the last request is this one's)
+    kernel::ScopedMutex guard(handle.recorder->mutex);
+    handle.recorder->filter = filter;
+  } else if (start_watch(handle)) {
+    handle.baseline = UniquePointer<Snapshot>();
+  } else if (!handle.baseline || handle.baseline_tree != handle.watch_tree || handle.baseline_filter != filter) {
+    handle.baseline_tree = handle.watch_tree;
+    handle.baseline_filter = filter;
     // What changes from now on is reported against the folder as it is now.
     UniquePointer<Snapshot> baseline = UniquePointer<Snapshot>::make(allocator_, allocator_);
     if (!baseline || !take_snapshot(handle, baseline.get())) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 5);
     handle.baseline = util::move(baseline);
   }
   if (!handle.notifies.push_back(request.completion_id)) [[unlikely]] return reply_status(request, ntstatus::kNoMemory, 5);
-  return true;   // (pending)
+  return handle.recorder ? deliver(handle) : true;   // (pending, unless the watch has something already)
+}
+
+bool RedirectedDrive::start_watch(Handle& handle) {
+  unwatch(handle);
+  UniquePointer<Recorder> recorder = UniquePointer<Recorder>::make(allocator_, allocator_);
+  if (!recorder || !filesystem::watch_path(fs_path(handle.path.view()), &recorder->directory)) [[unlikely]] return false;
+  recorder->filter = handle.notify_filter;
+  recorder->tree = handle.watch_tree;
+  if (files_.add_watch(recorder->directory.view(), handle.watch_tree, *recorder, &recorder->id) != Status::Ok) return false;   // (Unsupported: snapshots)
+  handle.recorder = util::move(recorder);
+  return true;
+}
+
+void RedirectedDrive::unwatch(Handle& handle) {
+  if (!handle.recorder) return;
+  files_.remove_watch(handle.recorder->id);   // (after this the listener is never called again)
+  handle.recorder = UniquePointer<Recorder>();
+}
+
+bool RedirectedDrive::deliver(Handle& handle) {
+  if (!handle.notifies.count() || !handle.recorder) return true;
+  Recorder& w = *handle.recorder;
+  ByteBuffer out(allocator_);
+  bool overflow = false, any = false, ok = true;
+  {
+    kernel::ScopedMutex guard(w.mutex);
+    any = w.events.count() || w.overflow;
+    overflow = w.overflow;
+    // FILE_NOTIFY_INFORMATION (MS-FSCC 2.7.1): NextEntryOffset, Action, FileNameLength, FileName; each on a four-byte boundary.
+    uint64_t last_entry = UINT64_MAX;
+    for (const Recorder::Event& e : w.events) {
+      if (overflow || !ok) break;
+      while (ok && out.size() % 4) ok = out.put8(0);
+      const uint64_t start = out.size();
+      ok = ok && out.put32(0) && out.put32(e.action) && out.put32(0);
+      const uint64_t before = out.size();
+      ok = ok && util::append_utf16le(&out, StringView(w.names.view().subview(e.offset, e.length)));
+      if (!ok) break;
+      (void)out.patch32(start + 8, static_cast<uint32_t>(out.size() - before));
+      if (last_entry != UINT64_MAX) (void)out.patch32(last_entry, static_cast<uint32_t>(start - last_entry));
+      last_entry = start;
+      overflow |= out.size() > kMaxNotifyBytes;
+    }
+    if (ok) {
+      w.events.clear();
+      w.names.clear();
+      w.overflow = false;
+    }
+  }
+  if (!ok) [[unlikely]] return true;   // (kept: tried again at the next poll)
+  if (!any) return true;
+  DeviceIoRequest r;
+  r.completion_id = handle.notifies[0];
+  (void)handle.notifies.remove_at(0);
+  if (overflow) return reply_status(r, ntstatus::kNotifyEnumDir, 5);
+  ByteBuffer body(allocator_);
+  if (!body.put32(static_cast<uint32_t>(out.size())) || !body.append(out.view())) [[unlikely]] return reply_status(r, ntstatus::kNoMemory, 5);
+  return reply(r, ntstatus::kSuccess, body.view());
+}
+
+bool RedirectedDrive::short_name_of(StringView folder, StringView name, FolderNames& names, FixedString<16>* out) {
+  if (!names.folder().equals(folder) && !names.reset(folder)) [[unlikely]] return false;
+  // (Full: no more are made this session, and the name goes without; None: it needs none)
+  return short_names_.short_name(folder, name, names, out) != ShortNameTable::Result::OutOfMemory;
 }
 
 bool RedirectedDrive::poll(uint64_t now_ms) {
-  if (!watching() || now_ms - last_poll_ < kNotifyPollMs) return true;
-  last_poll_ = now_ms;
-  for (uint64_t i = 0; i < handles_.count(); ++i)
-    if (!notify_now(*handles_[i], false)) return false;
+  if (!watching()) return true;
+  const bool look = now_ms - last_poll_ >= kNotifyPollMs;
+  if (look) last_poll_ = now_ms;
+  for (uint64_t i = 0; i < handles_.count(); ++i) {
+    Handle& h = *handles_[i];
+    if (h.recorder ? !deliver(h) : look && !notify_now(h, false)) return false;
+  }
   return true;
 }
 

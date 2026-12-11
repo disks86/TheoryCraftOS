@@ -1463,34 +1463,82 @@ Status NtfsFileSystem::touch_folder(uint64_t number) {
   return write_record(record);
 }
 
+Status NtfsFileSystem::set_metadata(StringView path, const MetadataChange& change) {
+  kernel::ScopedRecursiveMutex lock(mutex_);
+  if (!writable_) [[unlikely]] return Status::ReadOnly;
+  if (change.set_unix_mode) [[unlikely]] return Status::Unsupported;      // (NTFS keeps security descriptors, not Unix permission bits)
+  Resolved r;
+  Status s = resolve(path, &r);
+  if (s != Status::Ok) return s;
+  Record record(allocator_);
+  s = read_record(r.number, &record);
+  if (s != Status::Ok) [[unlikely]] return s;
+  Attr a;
+  if (attr_find(record, kAttrStandardInformation, "", &a) != Status::Ok || a.nonresident || a.value_length < 0x24) [[unlikely]] return Status::Corrupt;
+  if (!(change.set_read_only || change.set_modified || change.set_created || change.set_windows_attributes)) return Status::Ok;
+  s = begin_write();
+  if (s != Status::Ok) [[unlikely]] return s;
+  ByteView value = record.bytes().subview(a.value_offset, a.value_length);
+  uint32_t attributes = rd32(value, 0x20);
+  if (change.set_read_only) attributes = change.read_only ? attributes | kFileReadOnly : attributes & ~kFileReadOnly;
+  if (change.set_windows_attributes)
+    attributes = (attributes & ~windows_attribute::kStorable) | (change.windows_attributes & windows_attribute::kStorable);
+  wr32(value, 0x20, attributes);
+  if (change.set_created) wr64(value, 0, ntfs::filetime_from_unix(change.created));
+  if (change.set_modified) wr64(value, 8, ntfs::filetime_from_unix(change.modified));
+  const uint64_t now = ntfs::filetime_now();
+  if (now != 0) wr64(value, 0x10, now);      // (the record changed: its "MFT changed" time is now)
+  epoch_++;
+  s = write_record(record);
+  if (s != Status::Ok) [[unlikely]] return s;
+  if (r.number == kRecRoot) return Status::Ok;      // (the root has no name in any folder: no copies to bring up to date)
+  return sync_names(r.number, false);
+}
+
 // Brings the copies of a file's sizes and attributes in its $FILE_NAME attributes and in the folders' index entries up to date (Windows
 // does that when a file is closed; the folders only show these copies to programs that do not open the file).
-Status NtfsFileSystem::sync_names(uint64_t number) {
+Status NtfsFileSystem::sync_names(uint64_t number, bool written) {
   if (!writable_) return Status::Ok;
   Record record(allocator_);
   Status s = read_record(number, &record);
   if (s != Status::Ok) [[unlikely]] return s;
-  if (rd16(record.bytes(), 0x16) & kRecordDirectory) return Status::Ok;
-  uint32_t attributes = kFileArchive;
+  const bool directory = (rd16(record.bytes(), 0x16) & kRecordDirectory) != 0;
+  if (directory && written) return Status::Ok;
+  bool changed = false;
+  uint32_t attributes = directory ? 0 : kFileArchive;
   Attr a;
-  if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x24)
+  if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x24) {
     attributes = rd32(record.bytes(), a.value_offset + 0x20);
+    if (written && !(attributes & kFileArchive)) {      // (a file written to is marked for backing up again, as Windows does)
+      attributes |= kFileArchive;
+      wr32(record.bytes(), a.value_offset + 0x20, attributes);
+      changed = true;
+    }
+  }
+  // A folder's copies carry only its flags (with "has an index"); a file's its sizes too.
+  const uint32_t flags = directory ? attributes | kFileIndexPresent : attributes;
   Stream data(allocator_);
-  s = stream_open(record, kAttrData, "", &data);
-  if (s == Status::NotFound) return Status::Ok;
-  if (s != Status::Ok) [[unlikely]] return s;
+  if (!directory) {
+    s = stream_open(record, kAttrData, "", &data);
+    if (s == Status::NotFound) return Status::Ok;
+    if (s != Status::Ok) [[unlikely]] return s;
+  }
   uint8_t copy[0x18];  // allocated size, real size, flags
   wr64(ByteView(copy), 0, data.resident ? 0 : data.allocated);
   wr64(ByteView(copy), 8, data.size);
-  wr32(ByteView(copy), 0x10, attributes);
+  wr32(ByteView(copy), 0x10, flags);
   wr32(ByteView(copy), 0x14, 0);
+  auto copy_differs = [&](ConstByteView v) { return rd32(v, 0x38) != flags || (!directory && !v.subview(0x28, 0x10).equals(ConstByteView(copy, 0x10))); };
+  auto put_copy = [&](ByteView v) {
+    if (!directory) v.subview(0x28, 0x10).copy_from(ConstByteView(copy, 0x10));
+    wr32(v, 0x38, flags);
+  };
   struct Name {
     uint64_t parent;
     uint32_t units;
     uint16_t chars[255];
   };
   List<Name> names(allocator_);
-  bool changed = false;
   Attr n;
   Status it = attr_first(record, &n);
   while (it == Status::Ok) {
@@ -1503,16 +1551,15 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
       ArrayView<uint16_t> name_chars(name.chars);
       for (uint32_t i = 0; i < name.units; ++i) name_chars[i] = rd16(v, 0x42 + 2 * i);
       if (!names.push_back(name)) [[unlikely]] return Status::OutOfMemory;
-      if (!v.subview(0x28, 0x10).equals(ConstByteView(copy, 0x10)) || rd32(v, 0x38) != attributes) {
-        v.subview(0x28, 0x10).copy_from(ConstByteView(copy, 0x10));
-        wr32(v, 0x38, attributes);
+      if (copy_differs(v)) {
+        put_copy(v);
         changed = true;
       }
     }
     it = attr_next(record, &n);
   }
   if (it != Status::EndOfDirectory) return it;
-  const uint64_t now = ntfs::filetime_now();
+  const uint64_t now = written ? ntfs::filetime_now() : 0;
   if (now != 0 && attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x20) {
     for (uint32_t k = 1; k <= 3; ++k) wr64(record.bytes(), a.value_offset + 8 * k, now);  // written: modified, MFT changed, accessed
     changed = true;
@@ -1539,9 +1586,9 @@ Status NtfsFileSystem::sync_names(uint64_t number) {
     Entry entry;
     if (!node_offset(node, steps[depth - 1].ordinal, &offset, &entry)) [[unlikely]] return Status::Corrupt;
     ByteView key = node.entries.writable_view().subview(entry.offset + 16, entry.key_length);
-    if (key.subview(0x28, 0x10).equals(ConstByteView(copy, 0x10)) && rd32(key, 0x38) == attributes) continue;
-    key.subview(0x28, 0x10).copy_from(ConstByteView(copy, 0x10));
-    wr32(key, 0x38, attributes);
+    if (key.size() < 0x3C) [[unlikely]] return Status::Corrupt;
+    if (!copy_differs(key)) continue;
+    put_copy(key);
     s = index_store(ctx, node);
     if (s != Status::Ok) [[unlikely]] return s;
   }

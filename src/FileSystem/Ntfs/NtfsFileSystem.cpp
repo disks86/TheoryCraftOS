@@ -1309,6 +1309,8 @@ Status NtfsFileSystem::describe(uint64_t number, const NameInfo& name, Directory
   if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x24)
     attributes = rd32(record.bytes(), a.value_offset + 0x20);
   result.read_only = (attributes & kFileReadOnly) != 0;
+  result.windows_attributes = attributes & windows_attribute::kStorable;
+  result.windows_attributes_known = true;
   if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x10) {
     result.created = unix_from_filetime(rd64(record.bytes(), a.value_offset));
     result.modified = unix_from_filetime(rd64(record.bytes(), a.value_offset + 8));
@@ -1382,6 +1384,7 @@ FileSystemInfo NtfsFileSystem::info() const {
   result.label = label_;
   result.total_bytes = cluster_count_ * cluster_bytes_;
   result.read_only = !writable_;
+  result.windows_attributes = windows_attribute::kStorable;
   if (writable_) {
     kernel::ScopedRecursiveMutex lock(mutex_);
     result.free_bytes = const_cast<NtfsFileSystem*>(this)->free_cluster_count() * cluster_bytes_;
@@ -1397,6 +1400,16 @@ Status NtfsFileSystem::stat(StringView path, DirectoryEntry* entry) {
   if (r.number == kRecRoot && r.parent == kRecRoot && r.name.units == 0) {
     DirectoryEntry root;
     root.type = NodeType::Directory;
+    Record record(allocator_);      // (the root folder has no name, but its own $STANDARD_INFORMATION: Windows marks it hidden and system)
+    s = read_record(kRecRoot, &record);
+    if (s != Status::Ok) [[unlikely]] return s;
+    Attr a;
+    if (attr_find(record, kAttrStandardInformation, "", &a) == Status::Ok && !a.nonresident && a.value_length >= 0x24) {
+      const uint32_t attributes = rd32(record.bytes(), a.value_offset + 0x20);
+      root.read_only = (attributes & kFileReadOnly) != 0;
+      root.windows_attributes = attributes & windows_attribute::kStorable;
+    }
+    root.windows_attributes_known = true;
     *entry = root;
     return Status::Ok;
   }

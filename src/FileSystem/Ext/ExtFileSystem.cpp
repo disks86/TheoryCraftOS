@@ -853,6 +853,10 @@ Status ExtFileSystem::describe(const Inode& inode, StringView name, DirectoryEnt
   result.read_only = inode_immutable(inode);
   result.modified = inode_time(inode, kInMtime, kInMtimeExtra);
   if (inode_size_ > kGoodOldInodeSize && rd16(inode.bytes(), kInExtraIsize) >= 24) result.created = inode_time(inode, kInCrtime, kInCrtimeExtra);
+  result.unix_mode = inode.mode() & 07777;
+  result.unix_mode_known = true;
+  const Status s = dos_attributes(inode, &result.windows_attributes, &result.windows_attributes_known);
+  if (s != Status::Ok) [[unlikely]] return s;
   *entry = result;
   return Status::Ok;
 }
@@ -915,6 +919,7 @@ FileSystemInfo ExtFileSystem::info() const {
   result.label = label_;
   result.total_bytes = blocks_count_ * block_size_;
   result.read_only = !writable_;
+  result.windows_attributes = xattrs_storable() ? windows_attribute::kStorable : 0;   // (in user.DOSATTRIB, as Samba keeps them)
   if (writable_) {
     kernel::ScopedRecursiveMutex lock(mutex_);
     result.free_bytes = free_blocks_ * block_size_;
@@ -930,6 +935,11 @@ Status ExtFileSystem::stat(StringView path, DirectoryEntry* entry) {
   if (r.number == kRootInode) {
     DirectoryEntry root;
     root.type = NodeType::Directory;
+    Inode inode;
+    s = read_inode(kRootInode, &inode);
+    if (s != Status::Ok) [[unlikely]] return s;
+    s = dos_attributes(inode, &root.windows_attributes, &root.windows_attributes_known);
+    if (s != Status::Ok) [[unlikely]] return s;
     *entry = root;
     return Status::Ok;
   }

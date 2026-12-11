@@ -31,6 +31,19 @@ void SerialRing::release(allocators::IAllocator& allocator) {
   clear();
 }
 
+bool SerialRing::grow(allocators::IAllocator& allocator, uint32_t capacity) {
+  if (capacity <= this->capacity()) return true;
+  ByteView bigger = allocate_view<uint8_t>(allocator, capacity);
+  if (bigger.size() == 0) [[unlikely]] return false;
+  const uint32_t held = size_;
+  (void)pop(bigger.first(held));
+  release_view(allocator, memory_);
+  memory_ = bigger;
+  head_ = 0;
+  size_ = held;
+  return true;
+}
+
 uint32_t SerialRing::push(ConstByteView data) {
   const uint32_t cap = capacity();
   uint32_t count = data.size() < space() ? static_cast<uint32_t>(data.size()) : space();

@@ -510,6 +510,11 @@ static void ui_guide_remote() {
     CHECK(choose(w, bar, "Options", "Share Smart Cards") && !c.smart_cards_shared() && !bar.find_item("Options", "Share Smart Cards")->checked());
     CHECK(choose(w, bar, "Options", "Share Smart Cards") && c.smart_cards_shared());
     CHECK(choose(w, bar, "Options", "Play Remote Sound") && c.sound_played());
+    // The serial and parallel ports only when asked for (off by default), and off again.
+    CHECK(!c.ports_shared() && !bar.find_item("Options", "Share Serial Ports")->checked());
+    CHECK(choose(w, bar, "Options", "Share Serial Ports") && c.ports_shared() && bar.find_item("Options", "Share Serial Ports")->checked());
+    CHECK(c.status_label().text().contains("serial and parallel ports") && c.status_label().text().contains("next connection"));
+    CHECK(choose(w, bar, "Options", "Share Serial Ports") && !c.ports_shared() && c.status_label().text().contains("not offered"));
 
     // The labels of the connection row carry access keys (Alt+C: the Computer box). Enter there with nothing typed says what is missing; so
     // does a port that cannot be (an error message, and the status bar).

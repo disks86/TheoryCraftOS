@@ -184,9 +184,14 @@ a case to `make_session()`.
 - **Drive and printer redirection** (MS-RDPEFS, `Rdp/RdpDevices.*`, `Rdp/RdpDrive.*`) over `rdpdr`. With **Options > Share Desktop
   Folder** (off by default: the remote computer can then read and change the files) `/Desktop` is the drive "Desktop", read and write:
   create with every disposition, option, access right and sharing mode, read, write, flush, close with delete-on-close, query and set
-  information (basic, standard, attribute tag, end of file, allocation, disposition, rename), volume information, directory queries in the
-  four classes Windows uses with its wildcards (`*`, `?`, `<`, `>`, `"`), change notifications (the folder is compared every second),
-  byte-range locks (waiting ones granted when the range is freed) and the file system controls Windows asks of a redirected drive. With
+  information (basic, standard, attribute tag, alternate name, end of file, allocation, disposition, rename), volume information, directory
+  queries in the four classes Windows uses with its wildcards (`*`, `?`, `<`, `>`, `"`), change notifications, byte-range locks (waiting
+  ones granted when the range is freed) and the file system controls Windows asks of a redirected drive. The hidden, system and archive
+  attributes are kept where the volume keeps them (FAT and NTFS natively, ext in Samba's `user.DOSATTRIB`, the RAM file system in memory).
+  Names have 8.3 short names made the way Windows makes them (`Rdp/RdpShortNames.*`: `LONGFI~1.HTM`, from the fifth on two characters,
+  the checksum of RtlGenerate8dot3Name and `~N`), kept for the session and never given twice in a folder; a path may use them. Change
+  notifications come from the file system's watches (`IFileSystem::add_watch`) as the change happens, with the old and new names of a
+  rename, and changes between two requests wait for the next one as on NTFS; a file system without watches is compared every second. With
   **Options > Share Printers** (on) each of the system's printers is offered with the PostScript or PCL class driver, and a print job
   goes to the printer when the remote computer closes it.
 - **Smart-card redirection** (MS-RDPESC, `Rdp/RdpSmartCard.*`) over `rdpdr`. With **Options > Share Smart Cards** (on) this computer's
@@ -196,6 +201,14 @@ a case to `make_session()`.
   (GetStatusChange with a time-out, BeginTransaction on a card another handle holds) are kept and answered from the channel's poll;
   Cancel and ReleaseContext end them. The remote computer reaches only the contexts it established and the cards it connected; the session
   ending releases them. See [SmartCards.md](SmartCards.md).
+- **Serial and parallel ports** (MS-RDPESP over `rdpdr`, `Rdp/RdpSerial.*`), only with **Options > Share Serial Ports** (off by default):
+  each of the system's serial ports as COM1, COM2, ... and parallel ports as LPT1, ..., answered as serial.sys and parallel.sys answer:
+  one handle at a time, reads with every SERIAL_TIMEOUTS mode (at once, the first byte or a time, total and interval timeouts ending with
+  `STATUS_TIMEOUT`), writes done when the hardware has every byte (or the write timeout), every `IOCTL_SERIAL_*` code serial.sys takes
+  (baud rate, line control, special characters, handflow with its checks, DTR and RTS, break, XON/XOFF, immediate characters,
+  XOFF_COUNTER, wait masks and WAIT_ON_MASK, purge, comm status with ERROR_ABORT, properties, statistics, the modem control and FIFO
+  registers, LSRMST_INSERT), and on LPTn compatibility mode writes, nibble mode reads, the status, the IEEE 1284 Device ID and the mode
+  negotiation. The 16550 driver does the flow control, special characters and events itself; a USB adapter takes plain settings only.
 - **Ending**: the server's error info is shown in the status bar ("Another user connected to the session."); signing out or disconnecting
   on the remote computer ends the session normally.
 
@@ -306,10 +319,16 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
   ends of the tests, written from the specifications, not against a Windows server.
-- RDP channels: serial and parallel ports are not redirected (they are not announced); printers get PostScript or
-  PCL, not XPS. On the redirected drive the Windows attributes other than read-only (hidden, system, archive) cannot be kept by the file
-  systems underneath (setting them answers `STATUS_NOT_SUPPORTED`), there are no 8.3 short names, byte-range locks hold only between the
-  handles of the session, and change notifications come from comparing the folder each second rather than from the file system.
+- RDP channels: printers get PostScript or PCL, not XPS (nothing on
+  this system renders XPS to what a printer reads). On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
+  volumes and the read-only file systems (setting them, or creating a file with them, answers `STATUS_NOT_SUPPORTED`); short names are the
+  session's, not written to the volume (another program on this computer does not see them, and a FAT volume's own short names are not
+  read); byte-range locks hold only between the handles of the session; the file systems report one kind of modification, so a request
+  watching any of attributes, size, last write, last access or creation is told of every modification. Serial ports: a USB adapter (CDC-ACM)
+  has no flow control, special characters, MCR or FIFO registers (those requests answer `STATUS_NOT_SUPPORTED` or
+  `STATUS_INVALID_DEVICE_REQUEST`) and its events are worked out from its lines and counters, without EV_RXFLAG; IOCTL_SERIAL_GET/SET_COMMCONFIG
+  answer `STATUS_INVALID_DEVICE_REQUEST` as serial.sys does. Parallel ports: no EPP or ECP modes; the nibble mode reads and the Device ID
+  have been checked against the test's peripheral only, not on hardware.
   Printers are called from the session's thread; that the printer drivers take a job from another thread than the print spooler's has
   not been checked on hardware.
 - VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
@@ -357,7 +376,13 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   channels' PDUs over a tunnel and back to TCP, the lossy tunnel's lost pieces, the client's fragmentation); the chunks
   and suspend/resume of static channels; display control's settling and limits; sound into a mixer over a fake device (formats, training,
   Wave Info/Wave, Wave2, confirms, volume); the microphone from a capture hub; device redirection with every drive request against a
-  folder of the host, byte for byte, and a print job; every parser cut short and with bits flipped.
+  folder of the host, byte for byte, and a print job; the drive on the RAM file system (hidden, system and archive kept and refused, the
+  NTFS overwrite rule, short names in listings, FileAlternateNameInformation and paths, watch notifications with renames, buffering between
+  requests, the filter, the overflow and the cleanup); the 8.3 names (validity, RtlGenerate8dot3Name's checksum, every candidate form,
+  collisions, stability, 2000 names alike); a serial port against a fake driver (every IOCTL_SERIAL_* code and its errors, each timeout
+  mode, writes, flushes, immediate characters, XOFF_COUNTER's three endings, wait masks with reported and worked-out events, purge,
+  ERROR_ABORT, close and drain) and a parallel port against a fake peripheral, both through the channel (announce, CAP_PORT_TYPE,
+  routing, a refused device); every parser cut short and with bits flipped.
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/CredSspTest.cpp` also runs CredSSP with SPNEGO and Kerberos against that server with a Kerberos acceptor (it opens the AP-REQ with
@@ -413,7 +438,7 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   (enabling, a server without them, a resize, the window hidden and shown, the server ending them) and QEMU audio, each with truncated and
   bit-flipped messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
-  connection row, the device options (sound, microphone, Desktop folder, printers) and the settings they give the next connection, the
+  connection row, the device options (sound, microphone, Desktop folder, printers, serial ports) and the settings they give the next connection, the
   password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
   disconnecting, and the messages when something goes wrong; Scale to Window (the picture, the letterbox, the mouse mapped back, a remote
   resize), the recent connections (saved, chosen by the keyboard, cleared after the question), the lock keys sent on focus; and the

@@ -30,24 +30,31 @@
 //             system without the feature answers.
 //   Query volume information   FileFsVolumeInformation, FileFsSizeInformation, FileFsFullSizeInformation, FileFsAttributeInformation,
 //             FileFsDeviceInformation. Set volume information: the label cannot be changed (STATUS_NOT_SUPPORTED).
-//   Query information   FileBasicInformation, FileStandardInformation, FileAttributeTagInformation.
-//   Set information   FileBasicInformation (the creation and write times and the read-only attribute), FileEndOfFileInformation,
+//   Query information   FileBasicInformation, FileStandardInformation, FileAttributeTagInformation, FileAlternateNameInformation (the
+//             short name; STATUS_OBJECT_NAME_NOT_FOUND for a name that is 8.3 already, as NTFS answers).
+//   Set information   FileBasicInformation (the creation and write times, read-only, and hidden, system and archive where the volume keeps
+//             them: FileSystemInfo::windows_attributes), FileEndOfFileInformation,
 //             FileAllocationInformation, FileDispositionInformation, FileRenameInformation (with ReplaceIfExists).
-//   Query directory   FileDirectoryInformation, FileFullDirectoryInformation, FileBothDirectoryInformation, FileNamesInformation, one entry
-//             per request, with the patterns of FsRtlIsNameInExpression (*, ?, and DOS's <, > and "), "." and ".." in every folder but the
-//             drive's root.
-//   Notify change directory   pending until something changes: the folder (or its tree) is looked at again every kNotifyPollMs and the
-//             difference reported as FILE_NOTIFY_INFORMATION entries (added, removed, modified); STATUS_NOTIFY_ENUM_DIR when there is more
-//             than fits, STATUS_NOTIFY_CLEANUP when the handle closes.
+//   Query directory   FileDirectoryInformation, FileFullDirectoryInformation, FileBothDirectoryInformation (with the 8.3 short name,
+//             RdpShortNames.hpp), FileNamesInformation, one entry per request, with the patterns of FsRtlIsNameInExpression (*, ?, and DOS's <,
+//             > and "), "." and ".." in every folder but the drive's root. A path may name a file by its short name.
+//   Notify change directory   pending until something changes. On a file system that reports changes (IFileSystem::add_watch) the
+//             handle's watch records them as they happen, from the first request until the close (changes between two requests wait for the
+//             next one, as on NTFS), each as its FILE_NOTIFY_INFORMATION (added, removed, modified, renamed old and new name); elsewhere the
+//             folder (or its tree) is looked at again every kNotifyPollMs and the difference reported (added, removed, modified). The file
+//             systems report one kind of modification: any of the attribute, size, write, access and creation filters takes it.
+//             STATUS_NOTIFY_ENUM_DIR when there is more than fits, STATUS_NOTIFY_CLEANUP when the handle closes.
 //   Lock control   shared and exclusive byte-range locks and unlocks between this session's handles (reads and writes on other handles that
 //             cross them fail with STATUS_FILE_LOCK_CONFLICT); a lock that conflicts waits unless the request says to fail at once.
 //
-// Not kept (the system's file systems have no place for them): the hidden, system and other Windows attributes besides read-only (asking
-// to set them is STATUS_NOT_SUPPORTED; ARCHIVE and NORMAL, which carry nothing, are taken), short (8.3) names (none are reported), the last
-// access and change times (what is reported is the write time). The locks are this session's: other programs on this computer do not see
-// them.
+// Not kept: hidden and system on a volume that has no place for them (BeFS, a revision 0 ext volume, the read-only ones: asking to set
+// them is STATUS_NOT_SUPPORTED, for a new file too) and the other Windows attributes (offline, encrypted, ...: STATUS_NOT_SUPPORTED;
+// ARCHIVE where it is not kept, NORMAL, TEMPORARY and NOT_CONTENT_INDEXED, which carry nothing, are taken); the last access and change
+// times (what is reported is the write time). Short names are made for the session (RdpShortNames.hpp), not written to the volume. The
+// locks are this session's: other programs on this computer do not see them.
 #pragma once
 #include "FileSystem/IFileSystem.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpShortNames.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -102,7 +109,9 @@ class RedirectedDrive {
  public:
   static constexpr uint32_t kMaxHandles = 1024;
   static constexpr uint32_t kMaxTransfer = 16u << 20;     // a read or write
-  static constexpr uint32_t kNotifyPollMs = 1000;
+  static constexpr uint32_t kNotifyPollMs = 1000;          // a folder looked at again (a file system without watches)
+  static constexpr uint32_t kWatchPollMs = 20;             // what a watch recorded, answered
+  static constexpr uint32_t kMaxWatchEvents = 1024;        // changes a watch keeps between two requests (more: STATUS_NOTIFY_ENUM_DIR)
   static constexpr uint32_t kMaxSnapshot = 4096;           // names looked at for one change notification
   static constexpr uint32_t kMaxNotifyBytes = 4096;        // FILE_NOTIFY_INFORMATION in one answer (more: STATUS_NOTIFY_ENUM_DIR)
   static constexpr uint32_t kBytesPerSector = 512, kSectorsPerUnit = 8;   // the allocation unit reported (4 KiB)
@@ -125,12 +134,15 @@ class RedirectedDrive {
   // Every handle is closed (the channel is going): pending requests are not answered.
   void close_all();
   uint32_t open_handles() const { return static_cast<uint32_t>(handles_.count()); }
-  // A notification is waiting for a change (poll() has work).
+  // A notification is waiting for a change (poll() has work), and how soon poll() wants to run for it.
   bool watching() const;
+  uint32_t notify_poll_ms() const;
 
  private:
   struct Snapshot;
   struct Handle;
+  struct Recorder;
+  class FolderNames;
   struct Lock {
     uint32_t file = 0;
     uint64_t offset = 0, length = 0;
@@ -165,6 +177,12 @@ class RedirectedDrive {
   uint32_t set_disposition(Handle& handle, bool delete_file);
   bool take_snapshot(const Handle& handle, Snapshot* out);
   bool notify_now(Handle& handle, bool closing);
+  // Watches the handle's folder through the file system; false if it cannot (the snapshots are used then).
+  bool start_watch(Handle& handle);
+  void unwatch(Handle& handle);
+  bool deliver(Handle& handle);   // what the watch recorded, to the first waiting request
+  // The short name of `name` in `folder` (an empty *out if it needs none); false if memory ran out.
+  bool short_name_of(StringView folder, StringView name, FolderNames& names, FixedString<16>* out);
   void release(Handle& handle);   // drops the handle's open file and listing
   bool forget(uint32_t id);       // removes the handle (deleting its file if that is pending), answering its pending requests
   uint32_t reopen(Handle& handle);
@@ -181,6 +199,7 @@ class RedirectedDrive {
   uint32_t next_id_ = 1;
   uint64_t last_poll_ = 0;
   uint32_t serial_ = 0;
+  ShortNameTable short_names_;
 };
 
 }  // namespace network::remote::rdp

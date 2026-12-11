@@ -26,6 +26,9 @@ namespace filesystem {
 
 namespace {
 constexpr uint8_t kAttrReadOnly = 0x01, kAttrVolumeLabel = 0x08, kAttrDirectory = 0x10, kAttrLongName = 0x0F;
+// The attribute byte's ATTR_HIDDEN (0x02), ATTR_SYSTEM (0x04) and ATTR_ARCHIVE (0x20) are Windows' FILE_ATTRIBUTE_* bits of the same values.
+constexpr uint8_t kAttrArchive = 0x20, kAttrWindows = static_cast<uint8_t>(windows_attribute::kStorable);
+static_assert(windows_attribute::kStorable == 0x26 && windows_attribute::kArchive == kAttrArchive);
 
 uint16_t le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 uint32_t le32(const uint8_t* p) { return uint32_t{p[0]} | (uint32_t{p[1]} << 8) | (uint32_t{p[2]} << 16) | (uint32_t{p[3]} << 24); }
@@ -172,6 +175,11 @@ class FatFileSystem::File final : public IFile {
       if (s != Status::Ok) [[unlikely]] return s;
       s = fs_.update_entry(entry_offset_, first, static_cast<uint32_t>(end));
       if (s != Status::Ok) [[unlikely]] return s;
+      marked_ = true;
+    } else if (!marked_) {      // written in place: the entry still says when it was written last, and whether it was backed up since
+      s = fs_.update_entry(entry_offset_, first, size);
+      if (s != Status::Ok) [[unlikely]] return s;
+      marked_ = true;
     }
     const uint32_t cluster_bytes = fs_.cluster_bytes_;
     uint64_t done = 0;
@@ -223,6 +231,7 @@ class FatFileSystem::File final : public IFile {
   FatFileSystem& fs_;
   uint64_t entry_offset_;      // (where the directory entry is: it moves when the file is renamed)
   const bool writable_;
+  bool marked_ = false;        // the entry has the archive bit and the time of a write made through this handle
   File* next_open_ = nullptr;
   ChainCursor cursor_;
 };
@@ -328,6 +337,7 @@ FileSystemInfo FatFileSystem::info() const {
   result.label = label_;
   result.total_bytes = uint64_t{cluster_count_} * cluster_bytes_;
   result.read_only = read_only_;
+  result.windows_attributes = windows_attribute::kStorable;
   if (!read_only_) {
     kernel::ScopedRecursiveMutex lock(mutex_);
     result.free_bytes = uint64_t{const_cast<FatFileSystem*>(this)->free_cluster_count()} * cluster_bytes_;
@@ -557,6 +567,8 @@ Status FatFileSystem::next_node(Position* position, Node* node) {
     node->entry.type = (attributes & kAttrDirectory) ? NodeType::Directory : NodeType::File;
     node->entry.size = node->entry.type == NodeType::File ? le32(raw + 28) : 0;
     node->entry.read_only = (attributes & kAttrReadOnly) != 0;
+    node->entry.windows_attributes = attributes & kAttrWindows;
+    node->entry.windows_attributes_known = true;
     node->entry.modified = fat_to_unix(le16(raw + 24), le16(raw + 22), 0);
     node->entry.created = fat_to_unix(le16(raw + 16), le16(raw + 14), raw[13]);
     node->cluster = le16(raw + 26);
@@ -582,6 +594,7 @@ Status FatFileSystem::resolve(StringView path, Node* node) {
   if (block_.empty()) [[unlikely]] return Status::InvalidArgument;
   Node current;
   current.entry.type = NodeType::Directory;
+  current.entry.windows_attributes_known = true;      // (the root folder has no entry, so no attributes: 0)
   current.cluster = kind_ == Kind::Fat32 ? root_cluster_ : 0;
   StringView rest = path, component;
   while (next_component(&rest, &component)) {
@@ -608,7 +621,7 @@ Status FatFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IF
     StringView leaf;
     s = split(path, &parent, &leaf);
     if (s != Status::Ok) return s;
-    s = make_entry(parent, leaf, 0x20, 0, 0, 0, &node);
+    s = make_entry(parent, leaf, kAttrArchive, 0, 0, 0, &node);      // (a new file is marked for backing up, as Windows does)
     if (s != Status::Ok) return s;
   } else if (s != Status::Ok) {
     return s;
@@ -1071,6 +1084,7 @@ Status FatFileSystem::update_entry(uint64_t short_offset, uint32_t first, uint32
     raw[21] = static_cast<uint8_t>(first >> 24);
   }
   for (int i = 0; i < 4; ++i) raw[28 + i] = static_cast<uint8_t>(size >> (8 * i));
+  raw[11] |= kAttrArchive;      // (a file written to is marked for backing up again, as Windows does)
   const FatStamp stamp = fat_stamp_now();
   if (stamp.known) {  // the file was written
     put16(raw + 18, stamp.date);
@@ -1092,6 +1106,7 @@ Status FatFileSystem::set_metadata(StringView path, const MetadataChange& change
   s = read_bytes(node.short_offset, ByteView(raw, 32));
   if (s != Status::Ok) [[unlikely]] return s;
   if (change.set_read_only) raw[11] = change.read_only ? static_cast<uint8_t>(raw[11] | kAttrReadOnly) : static_cast<uint8_t>(raw[11] & ~kAttrReadOnly);
+  if (change.set_windows_attributes) raw[11] = static_cast<uint8_t>((raw[11] & ~kAttrWindows) | (change.windows_attributes & kAttrWindows));
   if (change.set_modified) {
     const FatStamp stamp = fat_stamp_of(change.modified);
     put16(raw + 22, stamp.time);
@@ -1308,6 +1323,9 @@ Status FatFileSystem::make_entry(const Node& parent, StringView name, uint8_t at
     created->slots = pieces + 1;
     created->entry.type = (attributes & kAttrDirectory) ? NodeType::Directory : NodeType::File;
     created->entry.size = size;
+    created->entry.read_only = (attributes & kAttrReadOnly) != 0;
+    created->entry.windows_attributes = attributes & kAttrWindows;
+    created->entry.windows_attributes_known = true;
   }
   return touch_directory(parent);
 }
