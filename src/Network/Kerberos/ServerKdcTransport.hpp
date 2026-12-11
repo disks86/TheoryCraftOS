@@ -18,7 +18,7 @@
 
 // The Kerberos client's way to KDCs over the machine's network (IServerNetwork): SRV lookups through its DNS, a datagram for UDP, and a
 // TCP connection per request (RFC 4120 7.2.2: the KDC closes it after answering). Blocks the calling thread; `cancelled` (may be null) is
-// polled so that a session being closed does not wait out the timeouts.
+// polled so that a session being closed does not wait out the timeouts. kpasswd requests over TCP name the connection's local address.
 #pragma once
 #include "Network/Kerberos/KerberosClient.hpp"
 #include "Network/ServerNetwork.hpp"
@@ -33,8 +33,12 @@ class ServerKdcTransport final : public IKdcTransport {
 
   uint32_t lookup_service(StringView name, ArrayView<SrvRecord> out) override;
   bool exchange(StringView host, uint16_t port, bool tcp, ConstByteView request, ByteBuffer* reply) override;
+  // Over TCP the request is built once the connection is there, from the address it left from (ITcpSocket::local_ip()).
+  bool exchange_built(StringView host, uint16_t port, bool tcp, BuildRequest build, void* context, ByteBuffer* reply) override;
 
  private:
+  // One request over a new connection (`build`, when given, makes it from the connection's local address) and the framed answer.
+  bool tcp_exchange(StringView host, uint16_t port, ConstByteView request, BuildRequest build, void* context, ByteBuffer* reply);
   bool cancelled() const { return cancelled_ && cancelled_(context_); }
   IServerNetwork& network_;
   bool (*cancelled_)(void*);

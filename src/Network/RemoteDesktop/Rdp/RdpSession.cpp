@@ -444,7 +444,7 @@ RdpSession::Outcome RdpSession::connect_and_run() {
   for (uint32_t attempt = 0;; ++attempt) {
     const Step step = connect_secure();
     if (step == Step::Done) break;
-    if (step == Step::Downgrade) {   // (the server allows only Standard RDP Security: a new connection that offers only it)
+    if (step == Step::Downgrade || step == Step::Reconnect) {   // (Standard RDP Security only, or a changed password: a new connection)
       if (!clear_failure()) return Outcome::Ended;
       if (!reset_connection()) return Outcome::Ended;
       continue;
@@ -637,6 +637,9 @@ const char* logon_status_text(uint32_t status) {
                                                        : "The computer refused the sign-in.";
 }
 
+// STATUS_PASSWORD_EXPIRED, STATUS_PASSWORD_MUST_CHANGE: the password is right but must be changed first.
+bool password_expired(uint32_t status) { return status == 0xC0000071 || status == 0xC0000224; }
+
 }  // namespace
 
 RdpSession::Step RdpSession::authenticate_nla() {
@@ -661,6 +664,7 @@ RdpSession::Step RdpSession::authenticate_nla() {
   ByteBuffer out(allocator()), in(allocator());
   if (!credssp.start(typed, settings().client_name, key, &out)) [[unlikely]] {
     if (credssp.error() == CredSspError::LogonFailed) {   // the domain's KDC refused the password
+      if (password_expired(credssp.status())) return change_expired_password(credssp.kerberos_status());
       kerberos_tickets_->clear();
       fail(SessionError::AuthenticationFailed);
       return Step::Retry;
@@ -693,6 +697,11 @@ RdpSession::Step RdpSession::authenticate_nla() {
     if (result == CredSspResult::Failed) {
       switch (credssp.error()) {
         case CredSspError::LogonFailed:
+          if (password_expired(credssp.status())) return change_expired_password(credssp.kerberos_status());
+          if (credssp.kerberos_status() == kerberos::KrbStatus::ArmorRequired) {
+            fail(SessionError::ServerDenied, "The domain takes only armored (FAST) Kerberos sign-ins, which need a domain-joined computer, and NTLM was refused.");
+            return Step::Failed;
+          }
           if (kerberos_tickets_) kerberos_tickets_->clear();
           fail(SessionError::AuthenticationFailed);
           return Step::Retry;

@@ -197,6 +197,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   gui::Label& security_label() { return security_; }
   RemoteScreenView& screen() { return screen_; }
   CredentialsDialog& credentials_dialog() { return credentials_; }
+  // What the sessions ask the window (their questions, on their own thread): for tests that ask without a session.
+  network::remote::ISessionHost& session_questions() { return *this; }
   ServerIdentityDialog& identity_dialog() { return identity_; }
   gui::MessageDialog& clear_recent_question() { return clear_question_; }
   gui::ScrollBar& horizontal_scroll_bar() { return hscroll_; }
@@ -224,6 +226,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void session_changed() override;
   bool ask_credentials(network::remote::CredentialFields fields, bool failed, network::remote::Credentials* credentials) override;
   bool ask_identity(const network::remote::IdentityQuestion& question) override;
+  // An expired password: the sign-in dialog as "Change Password" (CredentialsDialog::Style::NewPassword), the refusal in its note.
+  bool ask_new_password(const network::remote::PasswordChangeQuestion& question, String* new_password) override;
 
   void build_menus();
   void menus_opening();
@@ -299,7 +303,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   uint64_t clipboard_sequence_ = 0;   // the local clipboard as last passed on (or set from the server)
 
   // The questions the session's thread waits on (under question_mutex_).
-  enum class Question : uint8_t { None, Credentials, Identity };
+  enum class Question : uint8_t { None, Credentials, Identity, NewPassword };
   enum class Answer : uint8_t { Waiting, Yes, No };
   mutable kernel::Mutex question_mutex_;
   Question question_ = Question::None;
@@ -307,7 +311,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   bool question_shown_ = false, abandon_questions_ = false;
   network::remote::CredentialFields question_fields_ = network::remote::CredentialFields::Password;
   bool question_failed_ = false, question_changed_ = false, question_key_only_ = false;
-  String question_user_, answer_user_, answer_password_;
+  String question_user_, question_note_, answer_user_, answer_password_;
   uint8_t question_fingerprint_[32] = {};
   // Waking the interface's thread.
   bool events_ = false, dispatched_ = false;

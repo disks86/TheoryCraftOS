@@ -264,6 +264,44 @@ static void ui_guide_settings() {
     click_center(w, dlg.ok_button());
     CHECK(!dlg.showing() && dlg.accepted() && dlg.password().equals("100"));
     dlg.clear();
+
+    // Change Password: both boxes hidden, the new one first; empty or different answers keep it open (both emptied when they differ); a
+    // long refusal wraps over several lines and the dialog grows for them; Escape cancels and Cancel is not the default.
+    CHECK(dlg.show(mgr, "rdp.corp", "", "CORP\\alice", done.handler(), desktop::CredentialsDialog::Style::NewPassword));
+    w.layout();
+    CHECK(dlg.title().equals("Change Password") && dlg.heading_label().text().equals("The password of CORP\\alice on rdp.corp has expired."));
+    CHECK(dlg.user_box().password() && dlg.password_box().password() && dlg.user_box().text().empty() && w.focus() == &dlg.user_box());
+    CHECK(dlg.ok_button().is_default() && !dlg.cancel_button().is_default() && dlg.note_lines() == 1 && dlg.bounds().height == 200);
+    alt(w, 'c');
+    CHECK(w.focus() == &dlg.password_box());
+    alt(w, 'n');
+    CHECK(w.focus() == &dlg.user_box());
+    press(w, key::kEnter);
+    CHECK(dlg.showing() && w.focus() == &dlg.user_box() && dlg.note().equals("Type the new password."));
+    type_text(w, "N3w-Passw0rd");
+    press(w, key::kEnter);
+    CHECK(dlg.showing() && w.focus() == &dlg.password_box() && dlg.note().contains("again"));
+    type_text(w, "N3w-Passw0rx");
+    press(w, key::kEnter);
+    CHECK(dlg.showing() && w.focus() == &dlg.user_box() && dlg.note().contains("not the same") && dlg.user_box().text().empty() && dlg.password_box().text().empty());
+    type_text(w, "N3w-Passw0rd");
+    press(w, key::kTab);
+    type_text(w, "N3w-Passw0rd");
+    press(w, key::kEnter);
+    CHECK(!dlg.showing() && dlg.accepted() && dlg.new_password().equals("N3w-Passw0rd"));
+    dlg.clear();
+    const char* refusal = "The domain did not accept the new password. Use at least 8 characters. Do not use any of your last 24 passwords. "
+                          "Mix three of: capital letters, small letters, digits, symbols; leave out your name.";
+    CHECK(dlg.show(mgr, "rdp.corp", refusal, "CORP\\alice", done.handler(), desktop::CredentialsDialog::Style::NewPassword));
+    w.layout();
+    CHECK(dlg.note_lines() >= 3 && dlg.note_lines() <= uint32_t(desktop::CredentialsDialog::kNoteLines) && dlg.note().equals(refusal));
+    CHECK(dlg.bounds().height == uint32_t(200 + (dlg.note_lines() - 1) * desktop::CredentialsDialog::kLineHeight));
+    CHECK(gui::Painter::text_width(dlg.note_label().text()) <= desktop::CredentialsDialog::kWidth - 20 && dlg.note_label().text().starts_with("The domain"));
+    press(w, key::kEscape);
+    CHECK(!dlg.showing() && !dlg.accepted());
+    // The same dialog as Sign In again: one note line, the user name box in plain text.
+    CHECK(dlg.show(mgr, "srv", "", "", done.handler()) && !dlg.user_box().password() && dlg.title().equals("Sign In") && dlg.bounds().height == 200);
+    press(w, key::kEscape);
   }
   CHECK(a.live == 0);
 

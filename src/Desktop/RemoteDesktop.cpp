@@ -30,6 +30,7 @@ using namespace gui;
 using network::remote::CredentialFields;
 using network::remote::Credentials;
 using network::remote::IdentityQuestion;
+using network::remote::PasswordChangeQuestion;
 using network::remote::Protocol;
 using network::remote::RemoteSession;
 using network::remote::SessionError;
@@ -381,7 +382,7 @@ RemoteDesktop::RemoteDesktop(allocators::IAllocator& allocator)
       user_label_(allocator), status_(allocator), security_(allocator), protocol_(allocator), computer_(allocator), user_(allocator), connect_(allocator),
       disconnect_(allocator), screen_(allocator, *this), hscroll_(allocator, Orientation::Horizontal), vscroll_(allocator, Orientation::Vertical), credentials_(allocator),
       identity_(allocator), settings_(allocator), clear_question_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator),
-      title_text_(allocator), question_user_(allocator), answer_user_(allocator), answer_password_(allocator) {
+      title_text_(allocator), question_user_(allocator), question_note_(allocator), answer_user_(allocator), answer_password_(allocator) {
   set_title("Remote Desktop");
   set_bounds({60, 40, 1060, 820});
   set_padding(Insets::all(4));
@@ -1128,6 +1129,34 @@ bool RemoteDesktop::ask_identity(const IdentityQuestion& question) {
   }
 }
 
+bool RemoteDesktop::ask_new_password(const PasswordChangeQuestion& question, String* new_password) {
+  {
+    kernel::ScopedMutex lock(question_mutex_);
+    if (abandon_questions_ || question_ != Question::None) return false;
+    question_ = Question::NewPassword;
+    answer_ = Answer::Waiting;
+    question_shown_ = false;
+    String user(allocator());
+    bool ok = question.domain.empty() || (user.assign(question.domain) && user.append("\\"));
+    ok = ok && user.append(question.user) && question_user_.assign(user.view()) && question_note_.assign(question.refusal);
+    if (!ok) [[unlikely]] {
+      question_ = Question::None;
+      return false;
+    }
+  }
+  session_changed();
+  for (;;) {   // (as ask_credentials)
+    kernel::sleep_us(20000);
+    kernel::ScopedMutex lock(question_mutex_);
+    if (abandon_questions_ || answer_ != Answer::Waiting) {
+      const bool yes = !abandon_questions_ && answer_ == Answer::Yes && new_password->assign(answer_password_.view());
+      question_ = Question::None;
+      answer_password_.wipe();
+      return yes;
+    }
+  }
+}
+
 void RemoteDesktop::show_question() {
   WindowManager* wm = manager();
   kernel::ScopedMutex lock(question_mutex_);
@@ -1143,6 +1172,10 @@ void RemoteDesktop::show_question() {
                                                                              : StringView("Type the user name (DOMAIN\\name for a domain account) and the password.");
     const CredentialsDialog::Style style = question_fields_ == CredentialFields::Password ? CredentialsDialog::Style::PasswordOnly : CredentialsDialog::Style::Login;
     if (!credentials_.show(*wm, host_text_.view(), note, question_user_.view(), {&RemoteDesktop::on_credentials_done, this}, style)) answer_ = Answer::No;
+  } else if (question_ == Question::NewPassword) {
+    if (!credentials_.show(*wm, host_text_.view(), question_note_.view(), question_user_.view(), {&RemoteDesktop::on_credentials_done, this},
+                           CredentialsDialog::Style::NewPassword))
+      answer_ = Answer::No;
   } else {
     if (!identity_.show(*wm, host_text_.view(), question_fingerprint_, question_key_only_, question_changed_, {&RemoteDesktop::on_identity_done, this})) answer_ = Answer::No;
   }
@@ -1153,12 +1186,15 @@ void RemoteDesktop::on_credentials_done(void* self, Control&) {
   {
     kernel::ScopedMutex lock(d->question_mutex_);
     const bool yes = d->credentials_.accepted();
-    if (yes && (!d->answer_user_.assign(d->credentials_.user()) || !d->answer_password_.assign(d->credentials_.password()))) [[unlikely]] {
+    if (d->question_ == Question::NewPassword) {   // (the account stays; only the new password is the answer)
+      d->answer_ = yes && d->answer_password_.assign(d->credentials_.new_password()) ? Answer::Yes : Answer::No;
+    } else if (yes && (!d->answer_user_.assign(d->credentials_.user()) || !d->answer_password_.assign(d->credentials_.password()))) [[unlikely]] {
       d->answer_ = Answer::No;
     } else {
       d->answer_ = yes ? Answer::Yes : Answer::No;
     }
-    if (yes && !d->answer_user_.empty() && d->last_user_.assign(d->answer_user_.view())) d->user_.set_text(d->answer_user_.view());
+    if (yes && d->question_ == Question::Credentials && !d->answer_user_.empty() && d->last_user_.assign(d->answer_user_.view()))
+      d->user_.set_text(d->answer_user_.view());
   }
   d->credentials_.clear();
 }

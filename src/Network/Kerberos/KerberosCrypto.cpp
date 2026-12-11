@@ -548,4 +548,95 @@ bool verify_checksum(allocators::IAllocator& allocator, const Key& key, int32_t 
   return crypto::equal_constant_time(expected, checksum.data(), n);
 }
 
+// --- PRF, PRF+ and KRB-FX-CF2 ---
+
+uint32_t prf_size(int32_t e) {
+  switch (e) {
+    case etype::kAes128Sha1:
+    case etype::kAes256Sha1: return 16;
+    case etype::kAes128Sha256: return 32;
+    case etype::kAes256Sha384: return 48;
+    case etype::kRc4Hmac: return 20;
+    default: return 0;
+  }
+}
+
+bool prf(const Key& key, ConstByteView input, uint8_t out[48]) {
+  if (!key.valid() || key.size != key_size(key.etype)) [[unlikely]] return false;
+  if (key.etype == etype::kRc4Hmac) {
+    crypto::hmac(crypto::HashKind::Sha1, key.view(), input, out);
+    return true;
+  }
+  if (is_aes_sha1(key.etype)) {
+    // tmp = SHA-1(input) cut to the block size; PRF = E(DK(key, "prf"), tmp) with a zero IV (one block).
+    uint8_t digest[20];
+    crypto::Hasher sha1(crypto::HashKind::Sha1);
+    sha1.update(input);
+    sha1.finish(digest);
+    Key dk;
+    crypto::Aes aes;
+    const bool ok = derive_key(key, StringView("prf").bytes(), &dk) && aes.set_key(dk.view());
+    if (ok) aes.encrypt_block(digest, out);
+    secure_zero(ByteView(digest));
+    return ok;
+  }
+  if (!is_aes_sha2(key.etype)) [[unlikely]] return false;
+  // KDF-HMAC-SHA2(key, "prf", input, k) = HMAC(key, 00000001 | "prf" | 00 | input | k), k the hash's length in bits.
+  const crypto::HashKind h = sha2_hash(key.etype);
+  const uint32_t hs = crypto::hash_size(h), bs = crypto::hash_block_size(h);
+  uint8_t ipad[128], opad[128], ih[64];
+  for (uint32_t i = 0; i < bs; ++i) {
+    const uint8_t k = i < key.size ? key.bytes[i] : 0;
+    ipad[i] = k ^ 0x36;
+    opad[i] = k ^ 0x5C;
+  }
+  const uint8_t head[8] = {0, 0, 0, 1, 'p', 'r', 'f', 0};
+  uint8_t bits[4];
+  put_be32(bits, hs * 8);
+  crypto::Hasher inner(h);
+  inner.update(ConstByteView(ipad).first(bs));
+  inner.update(ConstByteView(head));
+  inner.update(input);
+  inner.update(ConstByteView(bits));
+  inner.finish(ih);
+  crypto::Hasher outer(h);
+  outer.update(ConstByteView(opad).first(bs));
+  outer.update(ConstByteView(ih).first(hs));
+  outer.finish(out);
+  secure_zero(ByteView(ipad));
+  secure_zero(ByteView(opad));
+  return true;
+}
+
+bool prf_plus(const Key& key, ConstByteView input, ByteView out) {
+  const uint32_t step = prf_size(key.etype);
+  if (step == 0 || input.size() > 256 || out.size() > uint64_t{step} * 255) [[unlikely]] return false;
+  uint8_t counted[1 + 256], block[48];
+  ByteView whole(counted, 1 + input.size());
+  if (!whole.subview(1).copy_from(input)) [[unlikely]] return false;
+  uint64_t have = 0;
+  for (uint32_t round = 1; have < out.size(); ++round) {
+    whole[0] = static_cast<uint8_t>(round);
+    if (!prf(key, ConstByteView(whole), block)) [[unlikely]] return false;
+    const uint64_t take = out.size() - have < step ? out.size() - have : step;
+    (void)out.subview(have, take).copy_from(ConstByteView(block).first(take));
+    have += take;
+  }
+  secure_zero(ByteView(block));
+  return true;
+}
+
+bool fx_cf2(const Key& k1, const Key& k2, StringView pepper1, StringView pepper2, Key* out) {
+  // random-to-key is the identity for the AES types and rc4-hmac: the key is the XOR of the two PRF+ streams, k1's key length long.
+  const uint32_t n = key_size(k1.etype);
+  if (n == 0 || !k2.valid()) [[unlikely]] return false;
+  uint8_t a[32], b[32];
+  bool ok = prf_plus(k1, pepper1.bytes(), ByteView(a).first(n)) && prf_plus(k2, pepper2.bytes(), ByteView(b).first(n));
+  for (uint32_t i = 0; i < n; ++i) a[i] ^= b[i];
+  ok = ok && out->set(k1.etype, ConstByteView(a).first(n));
+  secure_zero(ByteView(a));
+  secure_zero(ByteView(b));
+  return ok;
+}
+
 }  // namespace network::kerberos

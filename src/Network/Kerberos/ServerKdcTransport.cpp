@@ -29,9 +29,30 @@ uint32_t ServerKdcTransport::lookup_service(StringView name, ArrayView<SrvRecord
 bool ServerKdcTransport::exchange(StringView host, uint16_t port, bool tcp, ConstByteView request, ByteBuffer* reply) {
   if (cancelled()) return false;
   if (!tcp) return network_.udp_exchange(host, port, request, kUdpTimeoutMs, reply) == filesystem::Status::Ok;
+  return tcp_exchange(host, port, request, nullptr, nullptr, reply);
+}
+
+bool ServerKdcTransport::exchange_built(StringView host, uint16_t port, bool tcp, BuildRequest build, void* context, ByteBuffer* reply) {
+  if (cancelled()) return false;
+  if (!tcp) return IKdcTransport::exchange_built(host, port, false, build, context, reply);   // (a datagram's source is not known before it is sent)
+  return tcp_exchange(host, port, ConstByteView(), build, context, reply);
+}
+
+bool ServerKdcTransport::tcp_exchange(StringView host, uint16_t port, ConstByteView request, BuildRequest build, void* context, ByteBuffer* reply) {
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
   if (network_.connect(host, port, kConnectTimeoutMs, &socket, &stack) != filesystem::Status::Ok || !socket || !stack) return false;
+  ByteBuffer built(reply->allocator());
+  if (build) {
+    // The request names the address the connection left from.
+    const IpAddress local = socket->local_ip();
+    const ConstByteView address = local.is_unspecified() ? ConstByteView() : local.v6 ? ConstByteView(local.ipv6.bytes) : ConstByteView(local.ipv4.octets);
+    if (!build(context, address, &built)) [[unlikely]] {
+      socket->close();
+      return false;
+    }
+    request = built.view();
+  }
   const uint64_t deadline = stack->now_ms() + kTcpTimeoutMs;
   const uint64_t start = reply->size();
   uint64_t sent = 0;

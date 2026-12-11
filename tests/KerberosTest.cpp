@@ -355,14 +355,51 @@ struct ClientRun {
   Credential out;
   int32_t error = 0;
   uint32_t ntstatus = 0;
-  explicit ClientRun(TestDomain& domain) : d(domain), cache(a), out(a) {}
+  IArmorSource* armor = nullptr;
+  PasswordChangeOutcome outcome;
+  explicit ClientRun(TestDomain& domain) : d(domain), cache(a), out(a), outcome(a) {}
   KrbStatus get(const char* user, const char* domain, const char* password, const char* host, const char* service) {
     KerberosClient client(a, d.transport, d.random, cache, &test_clock, nullptr);
+    client.set_armor_source(armor);
     const KerberosIdentity id{StringView(user), StringView(domain), StringView(password), StringView(host)};
     const KrbStatus s = client.get_ticket(id, StringView(service), &out);
     error = client.error_code();
     ntstatus = client.ntstatus();
     return s;
+  }
+  // Changes the password (the old one in `password`) through the domain's password service.
+  KrbStatus change(const char* user, const char* domain, const char* password, const char* new_password, const char* host = "rdp.corp.example.com") {
+    KerberosClient client(a, d.transport, d.random, cache, &test_clock, nullptr);
+    client.set_armor_source(armor);
+    const KerberosIdentity id{StringView(user), StringView(domain), StringView(password), StringView(host)};
+    const KrbStatus s = client.change_password(id, StringView(new_password), &outcome);
+    error = client.error_code();
+    return s;
+  }
+  std::string message() const { return std::string(outcome.message.view().data(), outcome.message.size()); }
+};
+
+// A domain-joined machine's TGT (WS1$), as an armor source: what FAST armors AS requests with.
+struct MachineArmor final : IArmorSource {
+  MallocAllocator a;
+  Credential tgt;
+  int calls = 0;
+  bool have = true;
+  MachineArmor(FakeKdc& kdc, int32_t etype) : tgt(a) {
+    const Key session = make_key(etype, kdc.random);
+    (void)tgt.ticket.append(view(kdc.ticket({"krbtgt", kdc.realm}, kdc.krbtgt, session, kdc.realm, "WS1$")));
+    tgt.session_key = session;
+    (void)tgt.client_realm.assign(StringView(kdc.realm.data(), kdc.realm.size()));
+    tgt.client_name_type = 1;
+    (void)tgt.client_name.assign("WS1$");
+    (void)tgt.server.assign("krbtgt/");
+    (void)tgt.server.append(StringView(kdc.realm.data(), kdc.realm.size()));
+    (void)tgt.server_realm.assign(StringView(kdc.realm.data(), kdc.realm.size()));
+    tgt.endtime = 1700036000;
+  }
+  bool armor_ticket(StringView realm, Credential* out) override {
+    ++calls;
+    return have && realm.equals_ignore_case(tgt.server_realm.view()) && out->assign(tgt);
   }
 };
 
@@ -806,7 +843,450 @@ static void test_spnego() {
   CHECK(!parse_neg_token_resp(view(unhex("a1073005a0030a0104")), &r));
 }
 
+// --- PRF and KRB-FX-CF2 (RFC 3961, RFC 6113 5.1), against MIT krb5's krb5_c_prf and krb5_c_fx_cf2_simple ------------------------------------
+// (keys 01 02 03 ... and a0 a1 a2 ..., the PRF of "test", KRB-FX-CF2 with the peppers "a" and "b": computed with MIT krb5 1.21's libk5crypto)
+
+static void test_prf_cf2() {
+  struct V { int32_t etype; const char* prf; const char* cf2; } vs[] = {
+      {17, "400d20b2feaaf2d8014d1bbcf418d769", "3ee9eb5b92499c35cfc442d7e212468a"},
+      {18, "e7c2c4f5abe1c901363ebbb30485a8f8", "9883c5ba81368c5d86639bd604618fa4294e9ca3dcf3dffacf04b80ebfb9e210"},
+      {19, "d7c1d24a28587e11db5dbd7dc565e575813d863f6f7e9ff7b1847aef7a772f75", "05a89919ff3bf498c2d2e7c143bc93f6"},
+      {20, "90ce6d6b880d80df287128f6937812328f29186ca6456dae3d0868b90c91340c848de6907dda16ae70ac2507e90d4c17",
+       "21358072942c039b5fdec9c0e85c477c1c7ae985eb82c451f5aa4d4f1e8262ba"},
+      {23, "17175fef4386b3d35ef0e7c57672c6ee1e4450c1", "14f08457683343b6cfb43f167613c6d1"},
+  };
+  for (const V& v : vs) {
+    uint8_t k1[32], k2[32];
+    for (int i = 0; i < 32; ++i) {
+      k1[i] = uint8_t(i + 1);
+      k2[i] = uint8_t(0xA0 + i);
+    }
+    Key a, b, c;
+    CHECK(a.set(v.etype, ConstByteView(k1).first(key_size(v.etype))) && b.set(v.etype, ConstByteView(k2).first(key_size(v.etype))));
+    uint8_t out[48];
+    CHECK(prf(a, StringView("test").bytes(), out) && hexs(ConstByteView(out).first(prf_size(v.etype))) == v.prf);
+    CHECK(fx_cf2(a, b, "a", "b", &c) && c.etype == v.etype && hexs(c.view()) == v.cf2);
+    if (hexs(c.view()) != v.cf2) printf("  cf2 %d: %s\n", v.etype, hexs(c.view()).c_str());
+  }
+  // PRF+ is the PRF of 1 | input, 2 | input, ...
+  Key k;
+  CHECK(k.set(18, view(unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))));
+  uint8_t plus[40], one[48], two[48];
+  CHECK(prf_plus(k, StringView("x").bytes(), ByteView(plus)) && prf(k, view(Bytes{1, 'x'}), one) && prf(k, view(Bytes{2, 'x'}), two));
+  CHECK(memcmp(plus, one, 16) == 0 && memcmp(plus + 16, two, 16) == 0);
+  Key none;
+  CHECK(!prf(none, {}, one) && !fx_cf2(none, k, "a", "b", &none));
+}
+
+// --- The FAST and kpasswd messages on their own ----------------------------------------------------------------------------------------------
+
+static void test_fast_kpasswd_parsers() {
+  MallocAllocator a;
+  ScriptRandom random;
+  const Key armor = make_key(18, random), sk = make_key(17, random);
+  // KrbFastResponse with every field, and the PA-FX-FAST-REPLY around it.
+  const Bytes fin = seq({ctx(0, der_time(1700000000)), ctx(1, der_int(7)), ctx(2, der_str("R.TEST")), ctx(3, principal(1, {"user"})),
+                         ctx(4, checksum_der(16, Bytes(12, 0xAB)))});
+  const Bytes response = seq({ctx(0, pa_list({pa_item(133, {'c'}), pa_item(138, {1, 2})})), ctx(1, key_der(sk)), ctx(2, fin), ctx(3, der_int(4000000000))});
+  FastResponse fr;
+  CHECK(parse_fast_response(view(response), &fr) && fr.padata_count == 2 && fr.find(133) && fr.find(138)->value.size() == 2 && fr.has_strengthen_key &&
+        fr.strengthen_type == 17 && fr.has_finished && fr.finished.usec == 7 && fr.finished.crealm == "R.TEST" && fr.finished.cname.count == 1 &&
+        fr.finished.checksum_type == 16 && fr.finished.checksum.size() == 12 && fr.nonce == 4000000000u);
+  for (size_t cut = 0; cut < response.size(); ++cut) CHECK(!parse_fast_response(ConstByteView(response.data(), cut), &fr));
+  for (size_t bit = 0; bit < response.size() * 8; ++bit) {
+    Bytes b = response;
+    b[bit / 8] ^= uint8_t(1 << (bit % 8));
+    if (parse_fast_response(view(b), &fr)) CHECK(fr.padata_count <= FastResponse::kMaxPadata);
+  }
+  const Bytes minimal = seq({ctx(0, pa_list({})), ctx(3, der_int(5))});
+  CHECK(parse_fast_response(view(minimal), &fr) && fr.padata_count == 0 && !fr.has_strengthen_key && !fr.has_finished && fr.nonce == 5);
+  const Bytes reply = ctx(0, seq({ctx(0, encrypted(18, {9, 8, 7}))}));
+  EncryptedData ed;
+  CHECK(parse_fx_fast_reply(view(reply), &ed) && ed.etype == 18 && ed.cipher.size() == 3);
+  for (size_t cut = 0; cut < reply.size(); ++cut) CHECK(!parse_fx_fast_reply(ConstByteView(reply.data(), cut), &ed));
+  for (size_t bit = 0; bit < reply.size() * 8; ++bit) {
+    Bytes b = reply;
+    b[bit / 8] ^= uint8_t(1 << (bit % 8));
+    (void)parse_fx_fast_reply(view(b), &ed);
+  }
+  const Bytes enc = encrypted(23, {1});
+  CHECK(parse_encrypted_data(view(enc), &ed) && ed.etype == 23);
+  for (size_t cut = 0; cut < enc.size(); ++cut) CHECK(!parse_encrypted_data(ConstByteView(enc.data(), cut), &ed));
+  const Bytes ts = seq({ctx(0, der_time(1700000000)), ctx(1, der_int(99))});
+  uint64_t t;
+  uint32_t us;
+  CHECK(parse_pa_enc_ts(view(ts), &t, &us) && t == 1700000000 && us == 99);
+  for (size_t cut = 0; cut < ts.size(); ++cut) CHECK(!parse_pa_enc_ts(ConstByteView(ts.data(), cut), &t, &us));
+  // The encoders: KrbFastReq, PA-FX-FAST-REQUEST with and without armor, PA-PAC-OPTIONS, as the test KDC reads them.
+  ByteBuffer out(a);
+  const Bytes empty_seq{0x30, 0};
+  const PaData pa[1] = {PaData{128, view(empty_seq)}};
+  CHECK(encode_fast_req(0, ArrayView<const PaData>(pa), view(seq({})), &out));
+  Node n;
+  CHECK(parse(bytes(out), &n) && n.get(0) && n.get(0)->bits32() == 0 && n.get(1) && n.get(1)->sub.size() == 1 && n.get(2) && n.get(2)->tag == 0x30);
+  out.clear();
+  EncryptedData fe;
+  fe.etype = 18;
+  const Bytes cipher{1, 2, 3};
+  fe.cipher = view(cipher);
+  CHECK(encode_fx_fast_request({}, 16, view(Bytes(12, 1)), fe, &out) && parse(bytes(out), &n) && n.tag == 0xA0 && !n.sub[0].get(0) && n.sub[0].get(1) && n.sub[0].get(2));
+  out.clear();
+  CHECK(encode_pac_options(0x80000000u, &out) && parse(bytes(out), &n) && n.get(0)->bits32() == 0x80000000u);
+  (void)armor;
+
+  // kpasswd: the reply's framing, KRB-PRIV, EncKrbPrivPart, the result and Active Directory's policy (as MIT's krb5_chpw_message reads it).
+  const Bytes priv = app(21, seq({ctx(0, der_int(5)), ctx(1, der_int(21)), ctx(3, encrypted(18, {5, 5}))}));
+  const Bytes ap_rep = app(15, seq({ctx(0, der_int(5)), ctx(1, der_int(15)), ctx(2, encrypted(18, {6}))}));
+  const Bytes message = cat({FakeKpasswd::be16(uint32_t(6 + ap_rep.size() + priv.size())), FakeKpasswd::be16(1), FakeKpasswd::be16(uint32_t(ap_rep.size())), ap_rep, priv});
+  KpasswdReply kr;
+  CHECK(parse_kpasswd_reply(view(message), &kr) && kr.version == 1 && kr.ap_rep.size() == ap_rep.size() && kr.body.size() == priv.size());
+  for (size_t cut = 0; cut < message.size(); ++cut) CHECK(!parse_kpasswd_reply(ConstByteView(message.data(), cut), &kr));
+  CHECK(parse_krb_priv(view(priv), &ed) && ed.etype == 18 && ed.cipher.size() == 2);
+  for (size_t cut = 0; cut < priv.size(); ++cut) CHECK(!parse_krb_priv(ConstByteView(priv.data(), cut), &ed));
+  for (size_t bit = 0; bit < priv.size() * 8; ++bit) {
+    Bytes b = priv;
+    b[bit / 8] ^= uint8_t(1 << (bit % 8));
+    (void)parse_krb_priv(view(b), &ed);
+  }
+  const Bytes part = app(28, seq({ctx(0, der_oct({0, 4, 'x'})), ctx(1, der_time(1700000000)), ctx(2, der_int(3)), ctx(3, der_int(77)),
+                                  ctx(4, seq({ctx(0, der_int(2)), ctx(1, der_oct({10, 0, 0, 1}))}))}));
+  EncKrbPrivPart pp;
+  CHECK(parse_enc_krb_priv_part(view(part), &pp) && pp.user_data.size() == 3 && pp.has_timestamp && pp.usec == 3 && pp.has_seq && pp.seq == 77);
+  for (size_t cut = 0; cut < part.size(); ++cut) CHECK(!parse_enc_krb_priv_part(ConstByteView(part.data(), cut), &pp));
+  for (size_t bit = 0; bit < part.size() * 8; ++bit) {
+    Bytes b = part;
+    b[bit / 8] ^= uint8_t(1 << (bit % 8));
+    (void)parse_enc_krb_priv_part(view(b), &pp);
+  }
+  // The encoders round-trip through the parsers.
+  ByteBuffer enc_part(a);
+  PrivFields f;
+  const Bytes user_data{'p', 'w'};
+  f.user_data = view(user_data);
+  f.timestamp = 1700000000;
+  f.has_seq = true;
+  f.seq = 5;
+  CHECK(encode_enc_krb_priv_part(f, &enc_part) && parse_enc_krb_priv_part(enc_part.view(), &pp) && pp.seq == 5 && bytes(pp.user_data) == user_data);
+  // The policy: min length 8, history 24, complexity, a day's minimum age; MIT's text for the same blob is "The password must include
+  // numbers or symbols. ... at least 8 characters. ... different from the previous 24 passwords. The password can only be changed once a day."
+  const Bytes policy = FakeKpasswd::policy_blob(8, 24, 1, 0, 864000000000ull);
+  CHECK(policy == unhex("0000 00000008 00000018 00000001 0000000000000000 000000c92a69c000"));
+  KpasswdResult result;
+  CHECK(parse_kpasswd_result(view(cat({{0, 4}, policy})), &result) && result.code == 4 && result.has_policy && result.policy.min_length == 8 &&
+        result.policy.history == 24 && result.policy.properties == 1 && result.policy.min_age == 864000000000ull);
+  String words(a);
+  CHECK(describe_kpasswd_result(result, &words));
+  const std::string w(words.view().data(), words.size());
+  CHECK(w.find("did not accept") != std::string::npos && w.find("at least 8 characters") != std::string::npos && w.find("last 24 passwords") != std::string::npos &&
+        w.find("Mix three") != std::string::npos && w.find("once a day") != std::string::npos);
+  for (size_t cut = 0; cut + 2 < policy.size(); ++cut) {
+    KpasswdResult r2;
+    CHECK(parse_kpasswd_result(view(cat({{0, 4}, Bytes(policy.begin(), policy.begin() + long(cut))})), &r2) && !r2.has_policy);
+  }
+  CHECK(!parse_kpasswd_result(view(Bytes{0}), &result));
+  for (uint16_t code = 0; code < 9; ++code) {
+    words.clear();
+    const Bytes text{'b', 'e', 'c', 'a', 'u', 's', 'e'};
+    CHECK(parse_kpasswd_result(view(cat({FakeKpasswd::be16(code), text})), &result) && describe_kpasswd_result(result, &words) && words.size() > 10);
+    const std::string s(words.view().data(), words.size());
+    CHECK((code == 0) == (s.find("because") == std::string::npos));
+  }
+  words.clear();
+  CHECK(parse_kpasswd_result(view(Bytes{0, 2, 1, 2}), &result) && describe_kpasswd_result(result, &words) && std::string(words.view().data(), words.size()).find("says") == std::string::npos);
+}
+
+// --- FAST: the client against the KDC's armor ---------------------------------------------------------------------------------------------
+
+static void test_fast_client() {
+  g_clock = 1700000000;
+  const char* host = "rdp.corp.example.com";
+  const char* termsrv = "TERMSRV/rdp.corp.example.com";
+  {   // A KDC that offers FAST but does not need it, and no armor: PA-ENC-TIMESTAMP as before; the TGT's TGS requests are armored by it.
+    TestDomain d;
+    d.kdc.fast = true;
+    ClientRun r(d);
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok && ticket_is_for(r.out, d.termsrv, "alice"));
+    CHECK(d.kdc.fast_as == 0 && d.kdc.fast_tgs == 1 && d.kdc.saw_pac_options);
+    const Credential* tgt = r.cache.find_tgt("CORP\\alice|", 1700000000);
+    CHECK(tgt && tgt->fast);
+  }
+  {   // FAST required and no ticket to armor with: ArmorRequired (no machine TGT, no PKINIT).
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    ClientRun r(d);
+    MachineArmor none(d.kdc, 18);
+    none.have = false;
+    r.armor = &none;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::ArmorRequired && none.calls == 1 && d.kdc.fast_as == 0);
+  }
+  for (const char* user : {"CORP\\alice", "carol@corp.example.com", "CORP\\dave", "CORP\\erin"}) {
+    // FAST required, the machine's TGT as armor: encrypted challenge both ways, the cookie, claims asked for, the reply key strengthened.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    MachineArmor machine(d.kdc, std::string(user) == "CORP\\dave" ? 23 : 17);
+    ClientRun r(d);
+    r.armor = &machine;
+    const char* password = std::string(user) == "CORP\\alice" ? "S3cret!" : std::string(user) == "CORP\\dave" ? "rc4 password" : std::string(user) == "CORP\\erin" ? "sha2 password" : "pässwörd";
+    const KrbStatus s = r.get(user, "", password, host, termsrv);
+    if (s != KrbStatus::Ok) printf("  FAST %s: %s (error %d)\n", user, krb_status_name(s), r.error);
+    CHECK(s == KrbStatus::Ok);
+    CHECK(d.kdc.armor_client == "WS1$" && d.kdc.challenges == 1 && d.kdc.cookies_returned == 1 && d.kdc.fast_as == 2 && d.kdc.fast_tgs == 1);
+    CHECK(d.kdc.saw_pac_options && d.kdc.saw_pac_request && d.kdc.as_requests == 3);
+    CHECK(r.out.session_key.valid() && r.out.server == "TERMSRV/rdp.corp.example.com");
+    // Wrong password inside the armor: the KDC's PREAUTH_FAILED comes in PA-FX-ERROR.
+    ClientRun wrong(d);
+    wrong.armor = &machine;
+    CHECK(wrong.get(user, "", "nope", host, termsrv) == KrbStatus::WrongPassword && wrong.error == 24 && wrong.ntstatus == 0);
+  }
+  {   // PA-ENC-TIMESTAMP inside the armor (a KDC that does not offer encrypted challenge), no cookie, no strengthening.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    d.kdc.fast_challenge = d.kdc.send_cookie = d.kdc.strengthen = false;
+    MachineArmor machine(d.kdc, 18);
+    ClientRun r(d);
+    r.armor = &machine;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok && d.kdc.challenges == 0 && d.kdc.preauth_accepted == 1 && d.kdc.fast_as == 2);
+  }
+  {   // The armor from the cache: bob signed in before FAST was required; alice's request is armored with bob's TGT.
+    TestDomain d;
+    d.kdc.fast = true;
+    FakeKdc::User bob;
+    bob.name = "bob";
+    bob.password = "B0b!";
+    d.kdc.users["bob"] = bob;
+    ClientRun r(d);
+    CHECK(r.get("CORP\\bob", "", "B0b!", host, termsrv) == KrbStatus::Ok);
+    d.kdc.require_fast = true;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok && d.kdc.armor_client == "bob" && d.kdc.challenges == 1);
+  }
+  {   // An expired password inside the armor; the account's NTSTATUS-less errors; a KDC that answers unarmored requests with KDC_ERR_POLICY.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    MachineArmor machine(d.kdc, 18);
+    d.kdc.users["alice"].error = 23;
+    ClientRun r(d);
+    r.armor = &machine;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::PasswordExpired && r.error == 23);
+    d.kdc.users["alice"].error = 0;
+    d.kdc.policy_unarmored = true;
+    ClientRun p(d);
+    p.armor = &machine;
+    CHECK(p.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok && d.kdc.challenges == 2);
+    ClientRun q(d);
+    MachineArmor none(d.kdc, 18);
+    none.have = false;
+    q.armor = &none;
+    CHECK(q.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::AccountRestricted && q.error == 12);
+  }
+  {   // The cookie expired once (KDC_ERR_PREAUTH_EXPIRED): the conversation starts again.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    d.kdc.expire_cookie = 1;
+    MachineArmor machine(d.kdc, 18);
+    ClientRun r(d);
+    r.armor = &machine;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok && d.kdc.challenges == 1 && d.kdc.cookies_returned == 2);
+  }
+  for (int damage = 1; damage <= 7; ++damage) {
+    // A wrong finished checksum, nonce, KDC challenge (missing, wrong, an hour off), no strengthen key, errors outside the armor: never Ok.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    d.kdc.fast_damage = damage;
+    MachineArmor machine(d.kdc, 18);
+    ClientRun r(d);
+    r.armor = &machine;
+    const KrbStatus s = r.get("CORP\\alice", "", "S3cret!", host, termsrv);
+    if (s == KrbStatus::Ok) printf("  FAST damage %d accepted\n", damage);
+    CHECK(s != KrbStatus::Ok);
+  }
+  {   // A damaged TGS armor (no strengthen key in the TGS-REP) is refused too.
+    TestDomain d;
+    d.kdc.fast = true;
+    ClientRun r(d);
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, "krbtgt/CORP.EXAMPLE.COM") != KrbStatus::Malformed);
+    d.kdc.fast_damage = 5;
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Malformed);
+  }
+  // Every armored reply cut short and with bits flipped.
+  for (int which = 0; which < 5; ++which) {   // unarmored PREAUTH_REQUIRED, armored PREAUTH_REQUIRED, the AS-REP, the TGS-REP
+    size_t size = 0;
+    auto setup = [](TestDomain& d) {
+      d.kdc.fast = d.kdc.require_fast = true;
+    };
+    {
+      TestDomain d;
+      setup(d);
+      MachineArmor machine(d.kdc, 18);
+      int n = 0;
+      d.transport.mangle = [&](Bytes& b) {
+        if (n++ == which) size = b.size();
+      };
+      ClientRun r(d);
+      r.armor = &machine;
+      CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok);
+    }
+    if (size == 0) continue;
+    for (size_t cut = 0; cut < size; cut += cut < 48 ? 3 : 41) {
+      TestDomain d;
+      setup(d);
+      MachineArmor machine(d.kdc, 18);
+      int n = 0;
+      d.transport.mangle = [&](Bytes& b) {
+        if (n++ == which) b.resize(cut);
+      };
+      ClientRun r(d);
+      r.armor = &machine;
+      CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) != KrbStatus::Ok);
+    }
+    for (size_t bit = 0; bit < size * 8; bit += 53) {
+      TestDomain d;
+      setup(d);
+      MachineArmor machine(d.kdc, 18);
+      int n = 0;
+      d.transport.mangle = [&](Bytes& b) {
+        if (n++ == which && bit / 8 < b.size()) b[bit / 8] ^= uint8_t(1 << (bit % 8));
+      };
+      ClientRun r(d);
+      r.armor = &machine;
+      if (r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::Ok) CHECK(r.out.ticket.size() > 0 && r.out.session_key.valid());
+    }
+  }
+}
+
+// --- Changing a password (kpasswd) ---------------------------------------------------------------------------------------------------------
+
+static void test_kpasswd_client() {
+  g_clock = 1700000000;
+  const char* host = "rdp.corp.example.com";
+  const char* termsrv = "TERMSRV/rdp.corp.example.com";
+  {   // An expired password: KDC_ERR_KEY_EXPIRED; the change (version 1, over TCP from 10.0.0.9); then the new password signs in.
+    TestDomain d;
+    d.kdc.users["alice"].error = 23;
+    d.kpasswd.want_type = 2;
+    d.kpasswd.want_address = {10, 0, 0, 9};
+    ClientRun r(d);
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::PasswordExpired);
+    const KrbStatus s = r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd");
+    if (s != KrbStatus::Ok) printf("  change: %s, server: %s\n", krb_status_name(s), d.kpasswd.why.c_str());
+    CHECK(s == KrbStatus::Ok && r.outcome.answered && r.outcome.code == 0 && r.outcome.version == 1 && d.kpasswd.last_version == 1);
+    CHECK(d.kpasswd.last_user == "alice" && d.kpasswd.last_password == "N3w-Passw0rd" && d.kdc.users["alice"].password == "N3w-Passw0rd");
+    CHECK(d.transport.logged("srv _kpasswd._tcp.corp.example.com") && d.transport.logged("tcp dc1.corp.example.com:464"));
+    CHECK(r.message() == "The password was changed.");
+    CHECK(r.get("CORP\\alice", "", "S3cret!", host, termsrv) == KrbStatus::WrongPassword);
+    CHECK(r.get("CORP\\alice", "", "N3w-Passw0rd", host, termsrv) == KrbStatus::Ok && ticket_is_for(r.out, d.termsrv, "alice"));
+    // The wrong old password: the AS exchange for kadmin/changepw refuses it.
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "Other-0ne") == KrbStatus::WrongPassword && d.kpasswd.requests == 1);
+  }
+  {   // A server that knows only RFC 3244's version: BAD_VERSION to version 1, then 0xFF80 (ChangePasswdData).
+    TestDomain d;
+    d.kpasswd.accept_v1 = false;
+    ClientRun r(d);
+    CHECK(r.change("CORP\\dave", "", "rc4 password", "Rc4-N3w!") == KrbStatus::Ok && r.outcome.version == 0xFF80 && d.kpasswd.requests == 2);
+    CHECK(d.kdc.users["dave"].password == "Rc4-N3w!");
+    // And one that knows neither.
+    d.kpasswd.accept_v2 = false;
+    CHECK(r.change("CORP\\dave", "", "Rc4-N3w!", "x") == KrbStatus::PasswordRejected && r.outcome.code == 6);
+    CHECK(r.message().find("does not support") != std::string::npos);
+  }
+  {   // The domain's policy refuses: too short, not complex, used before (history); the policy in plain words. Then a good one.
+    TestDomain d;
+    d.kpasswd.min_length = 8;
+    d.kpasswd.complex = true;
+    d.kpasswd.history = 24;
+    d.kpasswd.min_age = 864000000000ull;
+    ClientRun r(d);
+    for (const char* bad : {"Sh0rt!", "alllowercaseletters", "S3cret!"}) {
+      CHECK(r.change("CORP\\alice", "", "S3cret!", bad) == KrbStatus::PasswordRejected && r.outcome.code == 4 && r.outcome.has_policy);
+      CHECK(r.outcome.policy.min_length == 8 && r.outcome.policy.history == 24 && (r.outcome.policy.properties & 1));
+      CHECK(r.message().find("at least 8 characters") != std::string::npos && r.message().find("once a day") != std::string::npos);
+    }
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "G00d-Enough") == KrbStatus::Ok && d.kdc.users["alice"].password == "G00d-Enough");
+    // A policy refusal as text (not Active Directory's blob).
+    d.kpasswd.ad_policy = false;
+    CHECK(r.change("CORP\\alice", "", "G00d-Enough", "x") == KrbStatus::PasswordRejected && !r.outcome.has_policy && r.message().find("Policy") != std::string::npos);
+  }
+  for (int code : {1, 2, 3, 5, 7}) {   // Every other result code, with the server's words.
+    TestDomain d;
+    d.kpasswd.force_code = code;
+    d.kpasswd.force_text = "server words";
+    ClientRun r(d);
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::PasswordRejected && r.outcome.code == code);
+    CHECK(r.message().find("server words") != std::string::npos);
+  }
+  {   // The answer as a KRB-ERROR with the result in its e-data; an AP-REP with a subkey (the KRB-PRIV sealed with it); a wrong AP-REP.
+    TestDomain d;
+    d.kpasswd.error_reply = true;
+    d.kpasswd.force_code = 5;
+    ClientRun r(d);
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::PasswordRejected && r.outcome.code == 5 && r.error == 60);
+    d.kpasswd.error_reply = false;
+    d.kpasswd.force_code = -1;
+    d.kpasswd.reply_subkey = true;
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::Ok);
+    d.kpasswd.skew_ap = 1;
+    CHECK(r.change("CORP\\alice", "", "N3w-Passw0rd", "Th1rd-0ne") == KrbStatus::Malformed);
+  }
+  {   // UDP only: no TCP record; the address is not known, so the KRB-PRIV names the directional address (RFC 4120 8.1).
+    TestDomain d;
+    d.transport.srv.erase("_kpasswd._tcp.corp.example.com");
+    d.transport.srv["_kpasswd._udp.corp.example.com"] = {{"kpw.corp.example.com", 464}};
+    d.transport.kpasswds["kpw.corp.example.com:464"] = &d.kpasswd;
+    d.kpasswd.want_type = 3;
+    d.kpasswd.want_address = {0, 0, 0, 0};
+    ClientRun r(d);
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::Ok && d.transport.logged("udp kpw.corp.example.com:464"));
+    // No password service at all (no records, nothing at the domain's name).
+    d.transport.srv.erase("_kpasswd._udp.corp.example.com");
+    CHECK(r.change("CORP\\alice", "", "N3w-Passw0rd", "Th1rd-0ne") == KrbStatus::NoPasswordService);
+    CHECK(d.transport.logged("tcp corp.example.com:464") && d.transport.logged("udp corp.example.com:464"));
+  }
+  {   // A domain that requires FAST: the kadmin/changepw ticket is asked for inside the machine's armor.
+    TestDomain d;
+    d.kdc.fast = d.kdc.require_fast = true;
+    d.kdc.users["alice"].error = 23;
+    MachineArmor machine(d.kdc, 18);
+    ClientRun r(d);
+    r.armor = &machine;
+    CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::Ok && d.kdc.challenges == 1);
+    CHECK(r.get("CORP\\alice", "", "N3w-Passw0rd", host, termsrv) == KrbStatus::Ok);
+  }
+  {   // The password service's replies cut short and with bits flipped: never taken as a success that was not.
+    size_t size = 0;
+    {
+      TestDomain d;
+      d.transport.mangle = [&](Bytes& b) { size = b.size(); };
+      ClientRun r(d);
+      CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") == KrbStatus::Ok);
+    }
+    CHECK(size > 0);
+    for (size_t cut = 0; cut < size; cut += cut < 32 ? 1 : 7) {
+      TestDomain d;
+      int n = 0;
+      d.transport.mangle = [&](Bytes& b) {
+        if (n++ == 2) b.resize(cut);   // (after the two AS replies)
+      };
+      ClientRun r(d);
+      CHECK(r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd") != KrbStatus::Ok);
+    }
+    for (size_t bit = 0; bit < size * 8; bit += 5) {
+      TestDomain d;
+      int n = 0;
+      d.transport.mangle = [&](Bytes& b) {
+        if (n++ == 2 && bit / 8 < b.size()) b[bit / 8] ^= uint8_t(1 << (bit % 8));
+      };
+      ClientRun r(d);
+      const KrbStatus s = r.change("CORP\\alice", "", "S3cret!", "N3w-Passw0rd");
+      // (the password did change on the server; only a reply that still decrypts and says so may report it)
+      if (s == KrbStatus::Ok) CHECK(r.outcome.code == 0);
+    }
+  }
+}
+
 void run_kdc_tests() {
+  test_prf_cf2();
+  test_fast_kpasswd_parsers();
+  test_fast_client();
+  test_kpasswd_client();
   test_client();
   test_client_damage();
   test_message_parsers();

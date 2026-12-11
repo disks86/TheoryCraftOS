@@ -17,7 +17,7 @@ before trusting a certificate it cannot check.
 | `src/Network/RemoteDesktop/RemoteSession.hpp` | The session every protocol shares: the connection on a thread of its own, the framebuffer, the pointer, the input queue, the clipboard, TLS with certificate checks, and the questions to the user (`ISessionHost`). |
 | `src/Network/RemoteDesktop/RemoteKeys.hpp` | USB HID usages to PC scancodes (RDP), QEMU key codes and X keysyms (VNC). |
 | `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with Kerberos or NTLM), `RdpSecurity` (Standard RDP Security: the server's key, the session keys, RC4 and FIPS encryption, the MACs), `RdpRedirection` (server redirection and RDSTLS), `RdpAutoReconnect` (the logon notifications and the auto-reconnect cookie), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions that RemoteFX Progressive uses too), `RdpNsc` (NSCodec), `RdpGfx` (the graphics pipeline) with its codecs `RdpClearCodec`, `RdpProgressive` and `RdpAvc`. |
-| `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
+| `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`, password changes), `KerberosFast` (RFC 6113's armoring messages), `Kpasswd` (the password-change protocol of RFC 3244 and its version 1), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
 | `src/Desktop/RemoteScreenScaler.hpp` | Scale to Window: area averaging when smaller, bilinear when larger, rescaling only what changed; the mapping of the mouse back. |
@@ -56,6 +56,25 @@ a case to `make_session()`.
   used as before (the MIC, sealing), and a server that picks NTLM from the SPNEGO list gets NTLM inside SPNEGO. A password the KDC or the
   server refuses is asked for again and the connection made anew. TLS and NLA are always preferred; Standard RDP
   Security is used only when the server picks it.
+- **Kerberos armoring (FAST, RFC 6113)**: a KDC that offers PA-FX-FAST is asked inside the armor of a TGT (an `IArmorSource`, such as a
+  domain-joined machine's TGT, else any TGT of the realm already in the session's cache): the armor AP-REQ with a subkey and the armor key
+  from KRB-FX-CF2, the req-checksum, PA-FX-COOKIE echoed, errors in PA-FX-ERROR, PA-ENCRYPTED-CHALLENGE both ways (or PA-ENC-TIMESTAMP
+  inside the armor where the KDC asks for it), the strengthen key, the finished checksum over the ticket, KDC_ERR_PREAUTH_EXPIRED restarting
+  the conversation, and MS-KILE's PA-PAC-OPTIONS asking for claims. A FAST TGT's TGS requests are armored with it (the PA-TGS-REQ's subkey).
+  A KDC that takes only armored requests while there is no ticket to armor with (no machine account; PKINIT's anonymous armor of RFC 8062
+  needs smart-card or anonymous PKINIT, which is not there) is reported as such; NTLM is tried and, if refused, the user is told why.
+  KERB-AD-RESTRICTION is not sent: Windows adds it only for a machine's own sign-ins (the restriction of the logon's integrity), which this
+  client does not make. PA-ENC-TIMESTAMP stays for KDCs without FAST.
+- **Expired passwords**: when NLA is refused because the password has expired (the KDC's KDC_ERR_KEY_EXPIRED, or the server's
+  STATUS_PASSWORD_EXPIRED or STATUS_PASSWORD_MUST_CHANGE in the TSRequest's errorCode) and the user's domain can be reached, the window asks
+  for a new password (the sign-in dialog as Change Password: the new password twice, hidden; different or empty answers are refused there),
+  gets a `kadmin/changepw` ticket with the old password (inside FAST where the KDC wants it) and sends the change to the domain's password
+  service (`_kpasswd._tcp` and `_kpasswd._udp` SRV records, else the domain's name, port 464; version 1, then RFC 3244's 0xFF80 if the server
+  answers BAD_VERSION; KRB-PRIV naming the connection's address, or the directional address over UDP). A refusal is shown in the dialog in
+  plain words (Active Directory's policy: the minimum length, the history, the complexity rule, the minimum age) and the user may try again;
+  once the change is made the connection is made anew with the new password. Where no KDC of the domain answers (a local account of the
+  server, a domain that cannot be reached) the user is told to change the password on the remote computer (a server with NLA turned off
+  shows its own change screen after signing in with the old password).
 - **Standard RDP Security** (MS-RDPBCGR 5.3), for a server that allows nothing else: one that sends no negotiation response (RDP 4 and
   5), one that refuses TLS with `SSL_NOT_ALLOWED_BY_SERVER` (the client connects again offering Standard RDP Security alone), or one that
   picks `PROTOCOL_RDP`. All four methods are offered: RC4 with 40, 56 and 128-bit keys (the MAC, the salted MAC once both ends say so in
@@ -242,11 +261,10 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   sent (it is optional), Map Surface To Window, Map Surface To Scaled Output and Map Surface To Scaled Window end the session as
   unsupported (10.7 asks the server not to send the scaled ones; the window ones are for RemoteApp), and AVC pictures are always converted
   with BT.709 full range rather than the matrix the stream's VUI names; the Frame Acknowledge capability of surface commands is not offered
-  (frame markers are taken and need no acknowledgement); smart-card sign-in to the network level authentication itself (PKINIT and CredSSP's TSSmartCardCreds: the card can be used on the
-  remote sign-in screen through the redirection, but not to authenticate before the session); Kerberos armoring (FAST),
-  which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
-  delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
-  changed from the window (kpasswd).
+  (frame markers are taken and need no acknowledgement); smart-card sign-in to the network level authentication itself (PKINIT and CredSSP's
+  TSSmartCardCreds: the card can be used on the remote sign-in screen through the redirection, but not to authenticate before the session);
+  FAST armor without a TGT to armor with (PKINIT anonymous armor, RFC 8062: a domain that requires FAST is reported when the computer has
+  no ticket of the domain); Kerberos credential delegation (CredSSP hands over the password instead, as Windows does by default).
 - RDP UDP: TRANSPORTTYPE_UDP_PREFERRED (static channels over UDP) and MS-RDPEUDP2 (RDP-UDP version 3) are not offered; servers without
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
@@ -306,6 +324,16 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   SRV and the fallbacks, TCP and UDP with KRB_ERR_RESPONSE_TOO_BIG, pre-authentication, salts and iteration counts, every encryption type,
   enterprise names, KDC_ERR_WRONG_REALM, referrals and their loops, clock skew, wrong passwords, unknown and locked accounts, the cache),
   every KDC reply and message cut short and damaged, and the GSS-API tokens and SPNEGO against an acceptor written from RFC 4121 and RFC 4757.
+  PRF and KRB-FX-CF2 against MIT krb5's results for every encryption type; FAST against the test KDC's armor (a machine TGT and a cached
+  TGT as armor, encrypted challenge both ways, the cookie, PA-ENC-TIMESTAMP inside the armor, PA-FX-ERROR, KDC_ERR_POLICY to unarmored
+  requests, an expired cookie, a wrong finished checksum, nonce or KDC challenge, a missing strengthen key, no armor at all) and every armored
+  reply cut short and damaged; kpasswd against a password service written from RFC 3244 (both versions, TCP and UDP, every result code,
+  Active Directory's policy refusals as the 30-byte blob and as text, a KRB-ERROR answer, an AP-REP subkey, a wrong AP-REP, no service), its
+  replies cut short and damaged, and each new parser (KrbFastResponse, PA-FX-FAST-REPLY, KRB-PRIV, EncKrbPrivPart, the kpasswd reply and
+  result) cut at every byte and with every bit flipped.
+- `tests/RdpTest.cpp` changes an expired password through a test KDC and password service (the KDC's KEY_EXPIRED and the server's
+  STATUS_PASSWORD_MUST_CHANGE, a policy refusal asked again, no domain, the user cancelling); `tests/RemoteDesktopTest.cpp` and the UI
+  guide test drive the Change Password dialog (different passwords, the refusal wrapped in its note, Cancel).
 - `tests/RdpGfxTest.cpp`: the graphics pipeline against a server end written from MS-RDPEGFX: the capability sets, the PDU flow (surfaces,
   frames and their acknowledgements, fills, surface and cache copies, eviction, Reset Graphics, deletion, the refused mappings) checked on the
   framebuffer; each codec through a reference encoder written from the specification: ClearCodec (residual, bands with mirrored V-bar and

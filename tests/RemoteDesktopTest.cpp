@@ -22,6 +22,7 @@
 // of UiGuideTest: the session runs on a thread, so it is built with tests/HostThreads.cpp (real threads) instead of the kernel stubs.
 #include <unistd.h>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include "FakeNet.hpp"
 #include "UiGuide/Harness.hpp"
@@ -517,6 +518,58 @@ static void ui_guide_remote() {
     }
     CHECK(w.focus() == &c.screen());   // (the keyboard goes to the remote computer at once)
     CHECK(c.security_label().text().contains("Security:"));
+    // An expired password (RDP's NLA, the domain can change it), asked while a session is open: the sign-in dialog as Change Password. Two
+    // different passwords are refused in the dialog itself; the domain's refusal comes back in its note; a good one is the answer; Cancel gives none.
+    {
+      desktop::CredentialsDialog& ask = c.credentials_dialog();
+      std::string refusal;
+      auto question = [&](const char* why, bool* answered, std::string* got) {
+        return std::thread([&c, why, answered, got, &a] {
+          String out(a);
+          const network::remote::PasswordChangeQuestion q{StringView("alice"), StringView("CORP"), StringView(why)};
+          *answered = c.session_questions().ask_new_password(q, &out);
+          got->assign(out.view().data(), out.size());
+        });
+      };
+      bool answered = false;
+      std::string got;
+      const std::string user_before(c.user_box().text().data(), c.user_box().text().size());
+      std::thread t = question("", &answered, &got);
+      CHECK(remote_wait(c, [&] { return ask.showing(); }));
+      CHECK(ask.title().equals("Change Password") && ask.heading_label().text().contains("CORP\\alice") && ask.note().contains("twice"));
+      CHECK(w.focus() == &ask.user_box() && ask.user_box().password() && ask.password_box().password());
+      type_text(w, "Sh0rt!");
+      press(w, key::kTab);
+      type_text(w, "Sh0rt?");
+      press(w, key::kEnter);
+      CHECK(ask.showing() && ask.note().contains("not the same") && ask.user_box().text().empty());
+      type_text(w, "Sh0rt!");
+      press(w, key::kTab);
+      type_text(w, "Sh0rt!");
+      press(w, key::kEnter);
+      t.join();
+      CHECK(answered && got == "Sh0rt!" && !ask.showing() && ask.user_box().text().empty() && ask.password_box().text().empty());
+      CHECK(c.user_box().text().equals(StringView(user_before.data(), user_before.size())));   // (the answer is not a user name)
+      // The domain refused it: asked again, saying why.
+      const char* why = "The domain did not accept the new password. Use at least 8 characters. Mix three of: capital letters, small letters, digits, symbols; leave out your name.";
+      t = question(why, &answered, &got);
+      CHECK(remote_wait(c, [&] { return ask.showing(); }));
+      CHECK(ask.note().equals(why) && ask.note_lines() >= 2 && ask.note_label().text().starts_with("The domain"));
+      type_text(w, "L0nger-Passw0rd");
+      press(w, key::kTab);
+      type_text(w, "L0nger-Passw0rd");
+      click_center(w, ask.ok_button());
+      t.join();
+      CHECK(answered && got == "L0nger-Passw0rd");
+      // Cancelled: no answer.
+      t = question("", &answered, &got);
+      CHECK(remote_wait(c, [&] { return ask.showing(); }));
+      press(w, key::kEscape);
+      t.join();
+      CHECK(!answered && !ask.showing());
+      w.set_focus(&c.screen());
+    }
+
     bar.open_menu(0);
     w.close_popup();
     CHECK(bar.find_item("File", "Disconnect")->enabled() && bar.find_item("Keyboard", "Send Ctrl+Alt+Del")->enabled() && bar.find_item("View", "Refresh Screen")->enabled());

@@ -21,6 +21,9 @@
 // kept only until clear() (call it when done with it) or the next show().
 // OK with a box that cannot be right (no user name, an id that is not a number) keeps the dialog open, says what is missing in the note line and puts
 // the focus in that box. Tab goes user name, password, OK, Cancel; Alt+U and Alt+P reach the boxes (the labels' access keys).
+// Style::NewPassword ("Change Password"): an expired password is replaced; the boxes are the new password and the same again, both hidden.
+// OK with either empty, or with the two different (both are then emptied), keeps the dialog open and says so. Its note (why the last new
+// password was refused, such as a domain's password rules) is wrapped over up to kNoteLines lines, and the dialog is as tall as it needs.
 #pragma once
 #include "Desktop/StackPanel.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -34,7 +37,7 @@ namespace desktop {
 
 class CredentialsDialog : public gui::Frame {
  public:
-  static constexpr int32_t kWidth = 400, kHeight = 200;
+  static constexpr int32_t kWidth = 400, kHeight = 200, kNoteLines = 6, kLineHeight = 22;
 
   explicit CredentialsDialog(allocators::IAllocator& allocator);
 
@@ -42,8 +45,9 @@ class CredentialsDialog : public gui::Frame {
   // the dialog is back. The user name box starts with `user` (what was typed last time). `result` runs once the dialog is gone.
   // Style::UnixIds (NFS): the two boxes are a user id and a group id (user() and password() are the numbers as typed; `password` starts the second box,
   // else 65534), shown in plain text. Style::PasswordOnly (a VNC server): only a password is asked for; the user name box is disabled and may
-  // stay empty.
-  enum class Style { Login, UnixIds, PasswordOnly };
+  // stay empty. Style::NewPassword: see above; `server` is named in the heading, `user` is the account (shown, not edited); new_password() is
+  // the answer.
+  enum class Style { Login, UnixIds, PasswordOnly, NewPassword };
   bool show(gui::WindowManager& manager, StringView server, StringView note, StringView user, gui::Handler result, Style style = Style::Login,
             StringView password = StringView());
   bool showing() const { return manager() != nullptr; }
@@ -51,6 +55,11 @@ class CredentialsDialog : public gui::Frame {
   StringView server() const { return server_.view(); }
   StringView user() const { return user_.text(); }
   StringView password() const { return password_.text(); }
+  // Style::NewPassword: the new password (typed the same in both boxes).
+  StringView new_password() const { return password_.text(); }
+  // The whole note, as set (its lines are note_label() and the ones after it).
+  StringView note() const { return note_text_.view(); }
+  uint32_t note_lines() const { return note_lines_; }
   // Forgets the password (and the user name).
   void clear();
 
@@ -66,8 +75,14 @@ class CredentialsDialog : public gui::Frame {
  private:
   static void on_ok(void* self, gui::Control&);
   static void on_cancel(void* self, gui::Control&);
+  // The note set and wrapped to the dialog's width (only Style::NewPassword's takes more than one line); its height for that.
+  void set_note(StringView note);
+  int32_t height() const;
 
   gui::Label heading_, note_, user_label_, password_label_;
+  gui::Label note_more_[kNoteLines - 1];
+  String note_text_, note_storage_;
+  uint32_t note_lines_ = 1;
   gui::Panel user_row_, password_row_, spacer_, gap_;
   StackRow buttons_;      // (left to right: the space, OK, Cancel - so Tab reaches OK before Cancel)
   gui::TextBox user_, password_;
