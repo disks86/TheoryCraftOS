@@ -476,6 +476,7 @@ struct Dev {
   ID3D12CommandAllocator *allocator;
   ID3D12GraphicsCommandList *list;
   ID3D12RootSignature *root;
+  BOOL centre_positions;                   /* the list has every sample at the pixel's centre (draw_prepare: targets made D3D11_CENTER_MULTISAMPLE_PATTERN) */
   ID3D12RootSignature *bound_root;         /* the graphics root signature the list has now (draw_prepare: the narrow or the wide one) */
   ID3D12RootSignature *root_wide;          /* the same with a table of SRV_SLOTS shader resources: for the draws and dispatches whose shaders declare one above t7 */
   ID3D12RootSignature *root_mid[2];        /* the same with a table of MID_SLOTS shader resources (which most draws of many textures need: a table of SRV_SLOTS is 128 descriptors to write
@@ -1493,6 +1494,7 @@ static int tex_share_read(const BYTE *in, UINT size, D3D11_TEXTURE2D_DESC *t, UI
  * depth of a volume (`in` then has one layer). */
 static UINT dev_ms_levels(Dev *d, DXGI_FORMAT format, UINT samples);
 static UINT dev_ms_levels_for(Dev *d, DXGI_FORMAT format, UINT samples, UINT bind);
+static BOOL dev_sample_positions(Dev *d);
 static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3D12Resource *res, Tex **out) {
   D3D11_TEXTURE2D_DESC desc = *in;
   *out = NULL;
@@ -1608,10 +1610,18 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
       return E_INVALIDARG;
     }
   }
-  /* (a sample count the adapter has, and a quality below the levels it has for it) */
+  /* (a sample count the adapter has, and a quality below the levels it has for it - or one of the two patterns Direct3D 10.1 names, which are not among the levels
+   * CheckMultisampleQualityLevels counts: D3D11_STANDARD_MULTISAMPLE_PATTERN, the standard positions of 1, 2, 4, 8 or 16 samples - what quality 0 is here, the adapters
+   * below having that one pattern -, and D3D11_CENTER_MULTISAMPLE_PATTERN, every sample at the pixel's centre, which is drawn with Direct3D 12's programmable sample
+   * positions (draw_prepare) and so made only where the adapter has them: without them it is E_INVALIDARG, as a quality the hardware has not got is on Windows.
+   * ANGLE makes every multisampled texture with the standard pattern) */
   if (!res && (desc.SampleDesc.Count > 1 || desc.SampleDesc.Quality)) {
     const UINT levels = dev_ms_levels_for(d, desc.Format, desc.SampleDesc.Count, desc.BindFlags);
-    if (!levels || desc.SampleDesc.Quality >= levels) return E_INVALIDARG;
+    const UINT count = desc.SampleDesc.Count;
+    const BOOL pattern_count = count <= 16 && (count & (count - 1)) == 0;      /* (1, 2, 4, 8, 16: the counts the patterns are defined for) */
+    const BOOL standard = desc.SampleDesc.Quality == (UINT)D3D11_STANDARD_MULTISAMPLE_PATTERN && pattern_count;
+    const BOOL centre = desc.SampleDesc.Quality == (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN && pattern_count && (count == 1 || dev_sample_positions(d));
+    if (!levels || (desc.SampleDesc.Quality >= levels && !standard && !centre)) return E_INVALIDARG;
   }
   UINT full = 1;
   UINT largest = desc.Width > desc.Height ? desc.Width : desc.Height;

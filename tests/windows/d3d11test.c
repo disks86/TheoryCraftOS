@@ -935,9 +935,100 @@ static void test_multisample(void) {
   printf("d3d11test: (resolved: corner %08x, middle %08x, %d green, %d on the edges)\n", (unsigned)pixel(0, 0), (unsigned)pixel(32, 32), green_inside, mixed);
   check(blue(pixel(0, 0)) > 250 && green(pixel(0, 0)) < 5 && green(pixel(32, 32)) > 250 && green_inside > 600, "the triangle drawn over the clear colour");
   check(mixed > 0, "edge pixels mix both colours (the samples were kept apart and averaged)");
-  ID3D11Buffer_Release(vertices);
   ID3D11RenderTargetView_Release(view);
   ID3D11Texture2D_Release(ms);
+  /* The two patterns Direct3D 10.1 names as qualities, which are not among the counted levels. ANGLE (Chrome's WebGL) makes every multisampled texture with
+   * D3D11_STANDARD_MULTISAMPLE_PATTERN and loses its context when that is refused. */
+  ID3D11Texture2D *pattern = NULL;
+  D3D11_TEXTURE2D_DESC got;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+  desc.SampleDesc.Quality = (UINT)D3D11_STANDARD_MULTISAMPLE_PATTERN;
+  check(SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern)) && pattern, "a 4x texture of D3D11_STANDARD_MULTISAMPLE_PATTERN");
+  if (pattern) {
+    ID3D11Texture2D_GetDesc(pattern, &got);
+    check(got.SampleDesc.Count == 4 && got.SampleDesc.Quality == (UINT)D3D11_STANDARD_MULTISAMPLE_PATTERN, "... whose description keeps the pattern as its quality");
+    view = NULL;
+    check(SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)pattern, NULL, &view)) && view, "... its view");
+    if (view) {
+      begin(NULL);
+      ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &view, NULL);
+      ID3D11DeviceContext_ClearRenderTargetView(g_context, view, sky);
+      bind_floats(vertices);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      ID3D11DeviceContext_ResolveSubresource(g_context, (ID3D11Resource *)g_target, 0, (ID3D11Resource *)pattern, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+      int standard_mixed = 0;
+      check(read_target(), "... drawn into and resolved");
+      for (int i = 0; i < SIZE * SIZE; ++i) standard_mixed += green(g_pixels[i]) > 20 && blue(g_pixels[i]) > 20;
+      check(standard_mixed == mixed, "... as quality 0 is: the standard positions (the same edge pixels mix)");
+      ID3D11RenderTargetView_Release(view);
+    }
+    ID3D11Texture2D_Release(pattern);
+  }
+  pattern = NULL;
+  desc.SampleDesc.Count = 1;
+  check(SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern)) && pattern, "the standard pattern of one sample");
+  if (pattern) ID3D11Texture2D_Release(pattern);
+  pattern = NULL;
+  desc.SampleDesc.Count = 3;
+  check(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern) == E_INVALIDARG && !pattern, "the standard pattern of 3 samples, which has none: E_INVALIDARG");
+  if (pattern) ID3D11Texture2D_Release(pattern);
+  pattern = NULL;
+  desc.SampleDesc.Count = 4;
+  desc.SampleDesc.Quality = levels;
+  check(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern) == E_INVALIDARG && !pattern, "a quality that is no level and no pattern: E_INVALIDARG");
+  if (pattern) ID3D11Texture2D_Release(pattern);
+  pattern = NULL;
+  desc.SampleDesc.Quality = (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN;
+  desc.SampleDesc.Count = 1;
+  check(SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern)) && pattern, "the centre pattern of one sample");
+  if (pattern) ID3D11Texture2D_Release(pattern);
+  pattern = NULL;
+  desc.SampleDesc.Count = 4;
+  const HRESULT centre = ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &pattern);
+  if (FAILED(centre)) {
+    printf("d3d11test: (this adapter does not move its samples: no 4x D3D11_CENTER_MULTISAMPLE_PATTERN)\n");
+    check(centre == E_INVALIDARG && !pattern, "... so a 4x texture of the centre pattern is E_INVALIDARG");
+  } else {
+    view = NULL;
+    check(pattern && SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)pattern, NULL, &view)) && view, "a 4x texture of D3D11_CENTER_MULTISAMPLE_PATTERN and its view");
+    if (view) {
+      begin(NULL);
+      ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &view, NULL);
+      ID3D11DeviceContext_ClearRenderTargetView(g_context, view, sky);
+      bind_floats(vertices);
+      ID3D11DeviceContext_PSSetShader(g_context, g_ps_color, NULL, 0);
+      ID3D11DeviceContext_Draw(g_context, 3, 0);
+      ID3D11DeviceContext_ResolveSubresource(g_context, (ID3D11Resource *)g_target, 0, (ID3D11Resource *)pattern, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+      int centre_mixed = 0, centre_green = 0;
+      check(read_target(), "... drawn into and resolved");
+      for (int i = 0; i < SIZE * SIZE; ++i) {
+        centre_mixed += green(g_pixels[i]) > 20 && blue(g_pixels[i]) > 20;
+        centre_green += green(g_pixels[i]) > 250 && blue(g_pixels[i]) < 5;
+      }
+      printf("d3d11test: (centre pattern: %d green, %d on the edges)\n", centre_green, centre_mixed);
+      check(centre_mixed == 0 && centre_green > 600, "every sample at the pixel's centre: a pixel is all the triangle's or all the clear colour's");
+      /* (and the standard positions again for the next targets) */
+      ID3D11RenderTargetView *plain_view = NULL;
+      ID3D11Texture2D *plain = NULL;
+      desc.SampleDesc.Quality = 0;
+      if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &desc, NULL, &plain)) && SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)plain, NULL, &plain_view))) {
+        ID3D11DeviceContext_OMSetRenderTargets(g_context, 1, &plain_view, NULL);
+        ID3D11DeviceContext_ClearRenderTargetView(g_context, plain_view, sky);
+        ID3D11DeviceContext_Draw(g_context, 3, 0);
+        ID3D11DeviceContext_ResolveSubresource(g_context, (ID3D11Resource *)g_target, 0, (ID3D11Resource *)plain, 0, DXGI_FORMAT_B8G8R8A8_UNORM);
+        int after = 0;
+        check(read_target(), "a quality 0 target drawn after it");
+        for (int i = 0; i < SIZE * SIZE; ++i) after += green(g_pixels[i]) > 20 && blue(g_pixels[i]) > 20;
+        check(after == mixed, "... has the standard positions again");
+      }
+      if (plain_view) ID3D11RenderTargetView_Release(plain_view);
+      if (plain) ID3D11Texture2D_Release(plain);
+      ID3D11RenderTargetView_Release(view);
+    }
+    if (pattern) ID3D11Texture2D_Release(pattern);
+  }
+  ID3D11Buffer_Release(vertices);
   begin(NULL);
 }
 

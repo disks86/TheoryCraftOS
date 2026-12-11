@@ -999,6 +999,19 @@ static BOOL draw_prepare(Ctx *c, BOOL indexed) {
     D3D12_CPU_DESCRIPTOR_HANDLE targets[8];
     for (UINT i = 0; i < c->rtv_count; ++i) targets[i] = c->rtv[i]->handle;
     ID3D12GraphicsCommandList_OMSetRenderTargets(list, c->rtv_count, targets, FALSE, c->dsv ? &c->dsv->handle : NULL);
+    /* (targets made D3D11_CENTER_MULTISAMPLE_PATTERN are drawn with every sample at the pixel's centre; the others with the standard positions. Direct3D 11 wants
+     * the targets bound together to be of one sample count and quality, so the first says it for all. A new list starts with the standard positions, and with the
+     * targets dirty) */
+    const Tex *first = c->rtv_count ? c->rtv[0]->tex : c->dsv ? c->dsv->tex : NULL;
+    const BOOL centre = first && first->desc.SampleDesc.Quality == (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN && first->desc.SampleDesc.Count > 1;
+    if (centre) {
+      D3D12_SAMPLE_POSITION middle[16];
+      memset(middle, 0, sizeof middle);
+      ID3D12GraphicsCommandList1_SetSamplePositions((ID3D12GraphicsCommandList1 *)list, first->desc.SampleDesc.Count, 1, middle);
+    } else if (d->centre_positions) {
+      ID3D12GraphicsCommandList1_SetSamplePositions((ID3D12GraphicsCommandList1 *)list, 0, 0, NULL);
+    }
+    d->centre_positions = centre;
   }
   if (d->dirty & (DIRTY_VIEWPORT | DIRTY_TARGETS)) {
     static const Tex none = {.desc = {1, 1}};
