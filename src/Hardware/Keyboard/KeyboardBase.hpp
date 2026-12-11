@@ -43,7 +43,8 @@ class KeyboardBase : public IKeyboard {
   virtual void fetch() = 0;
   virtual void on_release_all() {}   // (with the lock held) push() the releases
   // Shows `locks` (lock_key:: bits) on the device's LEDs (with the lock held). False if the device did not take it (it is asked again at
-  // the next change only). The default: a keyboard without LEDs.
+  // the next change only). The default: a keyboard without LEDs. (PS/2 0xED, USB HID SET_REPORT, virtio-input EV_LED on the status queue,
+  // Bluetooth HID the LED output report that HIDP or HID over GATT sends.)
   virtual bool write_leds(uint8_t locks) { (void)locks; return true; }
   void push(uint8_t usage, bool pressed);
   // Brings the LEDs in line with the state (with the lock held): for initialize().

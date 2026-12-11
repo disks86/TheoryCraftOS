@@ -29,6 +29,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "Audio/AudioMixer.hpp"
 #include "FakeNet.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Hardware/VideoCodec/Software/Jpeg.hpp"
@@ -212,6 +213,15 @@ struct Script {
   // anonymous TLS (VeNCrypt TLSNone/TLSVnc/TLSPlain, type 18): how the server is set up
   std::function<void(vnctest::AnonTlsServer&)> anon_setup;
   bool extended_buttons = false;   // the server said it has ExtendedMouseButtons (an update of the script's carries the rectangle)
+  // TigerVNC's extensions: the server has continuous updates (an EndOfContinuousUpdates answers a SetEncodings that asks for them) and fences
+  // (a ServerFence with these flags and payload answers one that asks for them); the client's fences that ask are answered (with the flags
+  // the server knows, which `fence_echo_mask` says) unless `fence_echo` is off; enabling continuous updates sends every update the script has
+  // left at once.
+  bool continuous = false, fence = false, fence_echo = true;
+  uint32_t first_fence_flags = vnc::fence::kRequest | vnc::fence::kBlockBefore, fence_echo_mask = 7;
+  Bytes first_fence_payload = {1, 2, 3};
+  bool cu_on = false;              // the client has them enabled
+  int incremental_while_cu = 0;    // incremental requests while they were on (which the server ignores and the client should not send)
   bool anon_for_certificates = false;   // the anonymous TLS server for the X.509 subtypes too (to see what a certificate connection offers)
   // What the server answers a client message with (the Extended Clipboard's Provide to a Request, ...): bytes said after it, before anything else.
   std::function<Bytes(const Bytes&)> reply;
@@ -244,6 +254,15 @@ struct Script {
     return n;
   }
 };
+
+// A ServerFence (or the client's, the same layout): padding, the flags, the payload's length and the payload.
+static Bytes server_fence_message(uint32_t flags, const Bytes& payload) {
+  Bytes b = {248, 0, 0, 0};
+  be32(b, flags);
+  b.push_back(uint8_t(payload.size()));
+  add(b, payload);
+  return b;
+}
 
 static void vnc_response(const std::string& password, const uint8_t challenge[16], uint8_t out[16]) {
   // The key as VNC servers make it: each password byte mirrored (bit 0 becomes bit 7), written independently of the client's loop.
@@ -581,11 +600,21 @@ struct VncPeer final : fakenet::IPeer {
               break;
             case 255:
               if (in.size() < 2) return true;
+              if (in[1] == 1) {   // audio: enable and disable, or the format
+                if (in.size() < 4) return true;
+                length = get_be16(in, 2) == vnc::qemu_audio::kSetFormat ? 10 : 4;
+                break;
+              }
               if (in[1] != 0) {
                 s.error = "an unknown QEMU message";
                 return false;
               }
               length = 12;
+              break;
+            case 150: length = 10; break;
+            case 248:
+              if (in.size() < 9) return true;
+              length = 9 + size_t{in[8]};
               break;
             default:
               s.error = "an unknown client message " + std::to_string(in[0]);
@@ -594,6 +623,25 @@ struct VncPeer final : fakenet::IPeer {
           if (in.size() < length) return true;
           const Bytes m = take(length);
           s.messages.push_back(m);
+          if (m[0] == 2) {   // SetEncodings: the extensions' first messages
+            bool cu = false, fence = false;
+            for (size_t i = 4; i + 4 <= m.size(); i += 4) {
+              cu |= static_cast<int32_t>(get_be32(m, i)) == vnc::kContinuousUpdates;
+              fence |= static_cast<int32_t>(get_be32(m, i)) == vnc::kFence;
+            }
+            if (cu && s.continuous) say({150});
+            if (fence && s.fence) say(server_fence_message(s.first_fence_flags, s.first_fence_payload));
+          } else if (m[0] == 150) {   // EnableContinuousUpdates
+            s.cu_on = m[1] != 0;
+            if (!s.cu_on) say({150});
+            else while (s.next_update < s.updates.size()) send_update();
+          } else if (m[0] == 248) {   // a fence of the client's
+            const uint32_t flags = get_be32(m, 4);
+            if ((flags & vnc::fence::kRequest) && s.fence_echo)
+              say(server_fence_message(flags & s.fence_echo_mask & ~vnc::fence::kRequest, Bytes(m.begin() + 9, m.end())));
+          } else if (m[0] == 3 && m[1] == 1 && s.cu_on) {
+            ++s.incremental_while_cu;
+          }
           if (s.reply) {
             const Bytes answer = s.reply(m);
             if (!answer.empty()) say(answer);
@@ -832,16 +880,19 @@ static void test_versions_and_security() {
     if (r.script.messages.size() == 3) {
       CHECK(r.script.messages[0] == pixel_format_message_32());
       const Bytes& e = r.script.messages[1];
-      CHECK(e[0] == 2 && get_be16(e, 2) == 17 && static_cast<int32_t>(get_be32(e, 4)) == vnc::kTight && static_cast<int32_t>(get_be32(e, 8)) == vnc::kZrle);
-      bool cursor = false, ext = false, qemu = false, quality = false;
+      CHECK(e[0] == 2 && get_be16(e, 2) == 19 && static_cast<int32_t>(get_be32(e, 4)) == vnc::kTight && static_cast<int32_t>(get_be32(e, 8)) == vnc::kZrle);
+      bool cursor = false, ext = false, qemu = false, quality = false, fence = false, cu = false, audio = false;
       for (size_t i = 4; i < e.size(); i += 4) {
         const int32_t v = static_cast<int32_t>(get_be32(e, i));
+        fence |= v == vnc::kFence;
+        cu |= v == vnc::kContinuousUpdates;
+        audio |= v == vnc::kQemuAudio;   // (not without a mixer)
         cursor |= v == vnc::kCursor;
         ext |= v == vnc::kExtendedDesktopSize;
         qemu |= v == vnc::kQemuExtendedKey;
         quality |= v >= vnc::kQualityLevel0 && v <= vnc::kQualityLevel0 + 9;
       }
-      CHECK(cursor && ext && qemu && quality);
+      CHECK(cursor && ext && qemu && quality && fence && cu && !audio);
       CHECK((r.script.messages[2] == Bytes{3, 0, 0, 0, 0, 0, 0, 64, 0, 48}));
     }
     CHECK(r.session->state() == SessionState::Disconnected && r.session->error() == SessionError::ServerClosed);
@@ -2450,6 +2501,405 @@ static void test_damage() {
   printf("  damage: %d runs, %d of the flipped ones still decoded\n", runs, clean);
 }
 
+// ---- TigerVNC's Fence and ContinuousUpdates, QEMU audio
+
+// The client's fences (message 248) as the server saw them.
+static std::vector<Bytes> client_fences(const Script& s) {
+  std::vector<Bytes> out;
+  for (const Bytes& m : s.messages)
+    if (m[0] == 248) out.push_back(m);
+  return out;
+}
+static std::vector<Bytes> messages_of(const Script& s, uint8_t type) {
+  std::vector<Bytes> out;
+  for (const Bytes& m : s.messages)
+    if (m[0] == type) out.push_back(m);
+  return out;
+}
+static Bytes raw_fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb) {
+  Bytes u = update_header(1);
+  rect(u, x, y, w, h, vnc::kRaw);
+  for (uint32_t i = 0; i < w * h; ++i) pixel32(u, argb);
+  return u;
+}
+static uint32_t pixel_at(RemoteSession& s, uint32_t x, uint32_t y) {
+  kernel::ScopedMutex lock(s.framebuffer().mutex());
+  ArrayView<const uint32_t> row = static_cast<const RemoteFramebuffer&>(s.framebuffer()).span(x, y, 1);
+  return row.empty() ? 0 : row[0];
+}
+
+static void test_fence() {
+  using namespace vnc::fence;
+  // Every combination of the four flags, with unknown bits besides and payloads of 0 to 64 bytes: a request is answered at once with the same
+  // payload and the flags this end honours (BlockBefore, BlockAfter, SyncNext; unknown ones and Request cleared); anything else is not answered.
+  for (uint32_t combo = 0; combo < 16; ++combo) {
+    const uint32_t flags = (combo & 7) | ((combo & 8) ? kRequest : 0) | (combo % 3 == 0 ? 0x00F00008u : 0);
+    Rig r;
+    Bytes payload;
+    for (uint32_t i = 0; i < combo * 4 + (combo == 15 ? 4 : 0); ++i) payload.push_back(uint8_t(i * 7 + combo));
+    Bytes u = server_fence_message(flags, payload);
+    add(u, update_header(0));
+    run_updates(r, {u});
+    const std::vector<Bytes> answers = client_fences(r.script);
+    CHECK(r.script.error.empty() && r.session->error() == SessionError::ServerClosed && r.vnc().fence_supported());
+    if (flags & kRequest) {
+      Bytes expected = server_fence_message(flags & 7, payload);
+      CHECK(answers.size() == 1 && answers[0] == expected && r.vnc().statistics().fences_answered == 1);
+    } else {
+      CHECK(answers.empty() && r.vnc().statistics().fences_answered == 0);
+    }
+  }
+  // 65 bytes of payload: not valid.
+  {
+    Rig r;
+    Bytes u = server_fence_message(kRequest, Bytes(64, 1));
+    u[8] = 65;
+    u.push_back(1);
+    run_updates(r, {u});
+    CHECK(r.session->error() == SessionError::Protocol && client_fences(r.script).empty());
+  }
+  // Not asked for (a settings' encoding list without it): a fence is a message of an unknown type.
+  {
+    Rig r;
+    const int32_t list[] = {vnc::kRaw};
+    r.script.updates = {server_fence_message(kRequest, {})};
+    r.session = make_vnc_session(g_alloc, r.env, r.host);
+    static_cast<VncSession&>(*r.session).set_encodings(ArrayView<const int32_t>(list, 1));
+    r.host.session = r.session.get();
+    r.session->run(r.settings);
+    CHECK(r.session->error() == SessionError::Protocol && client_fences(r.script).empty());
+  }
+  // BlockBefore: when the answer comes, what came before the fence has been drawn.
+  {
+    Rig r;
+    Bytes u = raw_fill(0, 0, 4, 4, 0xFF123456u);
+    add(u, server_fence_message(kRequest | kBlockBefore, {9}));
+    add(u, raw_fill(0, 0, 4, 4, 0xFF654321u));
+    uint32_t seen = 0;
+    r.script.reply = [&](const Bytes& m) {
+      if (m[0] == 248) seen = pixel_at(*r.session, 1, 1);
+      return Bytes();
+    };
+    r.script.close_when = [](const Script& s) { return s.count(3) >= 3; };
+    run_updates(r, {u});
+    CHECK(seen == 0xFF123456u && pixel_at(*r.session, 1, 1) == 0xFF654321u);
+  }
+  // BlockAfter: nothing after the fence is acted on before the answer has gone (the bell and the clipboard text after it come later).
+  {
+    Rig r;
+    Bytes u = server_fence_message(kRequest | kBlockAfter, {1, 2});
+    u.push_back(2);   // bell
+    add(u, Bytes{3, 0, 0, 0});
+    be32(u, 2);
+    add(u, Bytes{'o', 'k'});
+    add(u, update_header(0));
+    bool bell_before = true, clip_before = true;
+    r.script.reply = [&](const Bytes& m) {
+      if (m[0] == 248) {
+        String text(g_alloc);
+        bell_before = r.session->take_bell();
+        clip_before = r.session->take_clipboard(&text);
+      }
+      return Bytes();
+    };
+    r.script.close_when = [](const Script& s) { return s.count(3) >= 2; };
+    run_updates(r, {u});
+    String text(g_alloc);
+    CHECK(!bell_before && !clip_before && r.session->take_bell() && r.session->take_clipboard(&text));
+    CHECK(client_fences(r.script).size() == 1 && get_be32(client_fences(r.script)[0], 4) == kBlockAfter);
+  }
+  // SyncNext: the message after the fence (a new desktop size) takes effect after the answer, not before it.
+  {
+    Rig r;
+    Bytes u = server_fence_message(kRequest | kSyncNext | kBlockAfter, {});
+    add(u, update_header(1));
+    rect(u, 0, 0, 80, 60, vnc::kDesktopSize);
+    uint32_t width_at_answer = 0;
+    r.script.reply = [&](const Bytes& m) {
+      if (m[0] == 248) {
+        kernel::ScopedMutex lock(r.session->framebuffer().mutex());
+        width_at_answer = r.session->framebuffer().width();
+      }
+      return Bytes();
+    };
+    r.script.close_when = [](const Script& s) { return s.count(3) >= 2; };
+    run_updates(r, {u});
+    CHECK(width_at_answer == 64 && r.session->framebuffer().width() == 80);
+    CHECK(client_fences(r.script).size() == 1 && get_be32(client_fences(r.script)[0], 4) == (kSyncNext | kBlockAfter));
+  }
+  // An answer to nothing this end sent (no Request, another payload) is ignored.
+  {
+    Rig r;
+    Bytes u = server_fence_message(kBlockBefore, {'T', 'C', 'O', 'S', 0, 0, 0, 9});
+    add(u, update_header(0));
+    run_updates(r, {u});
+    CHECK(r.script.error.empty() && r.session->error() == SessionError::ServerClosed && r.vnc().statistics().fence_round_trips == 0);
+  }
+}
+
+static void test_continuous_updates() {
+  using namespace vnc::fence;
+  // The server has both: its fence is answered; after the first update continuous updates are enabled for the framebuffer and the rest comes
+  // unasked; this end's fence (Request|BlockBefore, 8 bytes) measures the round trip.
+  {
+    Rig r;
+    r.script.continuous = r.script.fence = true;
+    r.script.close_when = [](const Script& s) { return client_fences(s).size() >= 2 && s.cu_on; };
+    run_updates(r, {raw_fill(0, 0, 2, 2, 0xFF0000FFu), raw_fill(2, 2, 2, 2, 0xFF00FF00u), raw_fill(4, 4, 2, 2, 0xFFFF0000u)});
+    const VncSession::Statistics st = r.vnc().statistics();
+    CHECK(r.script.error.empty() && r.session->error() == SessionError::ServerClosed);
+    CHECK(r.vnc().continuous_updates_supported() && r.vnc().continuous_updates() && r.vnc().fence_supported());
+    CHECK(st.updates == 3 && r.script.count(3) == 1 && r.script.incremental_while_cu == 0);
+    CHECK(pixel_at(*r.session, 5, 5) == 0xFFFF0000u && pixel_at(*r.session, 3, 3) == 0xFF00FF00u);
+    const std::vector<Bytes> enables = messages_of(r.script, 150);
+    CHECK((enables == std::vector<Bytes>{{150, 1, 0, 0, 0, 0, 0, 64, 0, 48}}));
+    const std::vector<Bytes> fences = client_fences(r.script);
+    CHECK(fences.size() == 2);
+    if (fences.size() == 2) {
+      CHECK(fences[0] == server_fence_message(kBlockBefore, {1, 2, 3}));   // (the answer to the server's)
+      CHECK(fences[1].size() == 17 && get_be32(fences[1], 4) == (kRequest | kBlockBefore) && fences[1][8] == 8 && fences[1][9] == 'T' && get_be32(fences[1], 13) == 1);
+    }
+    CHECK(st.fences_answered == 1 && st.fence_round_trips == 1 && st.round_trip_ms < 10000);
+    // (the enable came after the first update and before the rest)
+    size_t enable_at = 0, request_at = 0;
+    for (size_t i = 0; i < r.script.messages.size(); ++i) {
+      if (r.script.messages[i][0] == 150) enable_at = i;
+      if (r.script.messages[i][0] == 3) request_at = i;
+    }
+    CHECK(request_at < enable_at);
+  }
+  // Without the server's EndOfContinuousUpdates they are never enabled: every update is asked for.
+  {
+    Rig r;
+    r.script.fence = true;
+    run_updates(r, {raw_fill(0, 0, 1, 1, 1), raw_fill(0, 0, 1, 1, 2)});
+    CHECK(r.script.count(150) == 0 && r.script.count(3) == 3 && !r.vnc().continuous_updates());
+  }
+  // A new desktop size: they are enabled again for the new area, and a full update is asked for (which servers answer while they are on).
+  {
+    Rig r;
+    r.script.continuous = r.script.fence = true;
+    Bytes resize = update_header(1);
+    rect(resize, 0, 0, 100, 50, vnc::kDesktopSize);
+    r.script.close_when = [](const Script& s) { return s.count(150) >= 2 && s.count(3) >= 2; };
+    run_updates(r, {raw_fill(0, 0, 1, 1, 1), resize});
+    const std::vector<Bytes> enables = messages_of(r.script, 150);
+    CHECK((enables == std::vector<Bytes>{{150, 1, 0, 0, 0, 0, 0, 64, 0, 48}, {150, 1, 0, 0, 0, 0, 0, 100, 0, 50}}));
+    const std::vector<Bytes> requests = messages_of(r.script, 3);
+    CHECK(requests.size() == 2 && requests.back() == (Bytes{3, 0, 0, 0, 0, 0, 0, 100, 0, 50}) && r.script.incremental_while_cu == 0);
+  }
+  // The view hidden: they are disabled (the server's EndOfContinuousUpdates is the expected answer, no request follows); shown: enabled again.
+  {
+    Rig r;
+    r.script.continuous = r.script.fence = true;
+    bool toggled = false;
+    r.host.changed = [&] {
+      if (toggled || !r.host.session || !r.vnc().continuous_updates()) return;
+      toggled = true;
+      r.host.session->set_visible(false);
+      r.host.session->set_visible(true);
+    };
+    r.script.close_when = [](const Script& s) { return s.count(150) >= 3; };
+    run_updates(r, {raw_fill(0, 0, 1, 1, 1), raw_fill(0, 0, 1, 1, 2)});
+    const std::vector<Bytes> enables = messages_of(r.script, 150);
+    CHECK(toggled && enables.size() == 3);
+    if (enables.size() == 3) CHECK(enables[0][1] == 1 && enables[1][1] == 0 && enables[2][1] == 1 && get_be16(enables[1], 6) == 64);
+    CHECK(r.script.count(3) == 1 && r.vnc().continuous_updates() && r.script.error.empty());
+  }
+  // The server ends them unasked: updates are asked for again, and they are not enabled again.
+  {
+    Rig r;
+    r.script.continuous = r.script.fence = true;
+    r.script.reply = [](const Bytes& m) { return m[0] == 150 ? Bytes{150} : Bytes(); };
+    r.script.close_when = [](const Script& s) { return s.count(3) >= 2; };
+    run_updates(r, {raw_fill(0, 0, 1, 1, 1)});
+    const std::vector<Bytes> requests = messages_of(r.script, 3);
+    CHECK(requests.size() == 2 && requests.back()[1] == 1 && r.script.count(150) == 1 && !r.vnc().continuous_updates());
+  }
+  // Flow control: with this end's fence unanswered and more than kMaxInputInFlight bytes of input out, movements are folded into the latest; a
+  // button press sends the held one first; the fence's answer confirms the input, and a new fence follows for what went after it.
+  {
+    Rig r;
+    r.script.continuous = r.script.fence = true;
+    r.script.fence_echo = false;
+    bool queued = false;
+    r.host.changed = [&] {
+      if (queued || !r.host.session || !r.vnc().continuous_updates()) return;
+      queued = true;
+      // (each movement on its own: the session's queue folds movements that follow each other while they wait in it)
+      for (int x = 0; x < 600; ++x) {
+        r.host.session->pointer(x % 64, 1, 0);
+        r.host.session->set_visible(true);
+      }
+      r.host.session->pointer(5, 6, button::kLeft);
+    };
+    r.script.reply = [&](const Bytes& m) {
+      if (m[0] == 150) return Bytes{2};   // (a bell: the host hears of the change and queues the movements)
+      if (m[0] == 5 && (m[1] & 1)) {   // the press: now the client's fence is answered
+        const std::vector<Bytes> f = client_fences(r.script);
+        return server_fence_message(get_be32(f.back(), 4) & ~kRequest, Bytes(f.back().begin() + 9, f.back().end()));
+      }
+      return Bytes();
+    };
+    r.script.close_when = [](const Script& s) { return client_fences(s).size() >= 3; };
+    run_updates(r, {raw_fill(0, 0, 1, 1, 1)});
+    const std::vector<Bytes> pointers = pointer_messages(r.script);
+    const VncSession::Statistics st = r.vnc().statistics();
+    const size_t moves = pointers.size() - 1;
+    if (getenv("VNC_DEBUG")) printf("  flow: %zu pointer messages, %llu coalesced, %zu fences\n", pointers.size(), (unsigned long long)st.pointer_coalesced, client_fences(r.script).size());
+    CHECK(pointers.size() > 2 && moves * 6 <= VncSession::kMaxInputInFlight + 12 && moves + st.pointer_coalesced == 601);
+    if (pointers.size() > 2) {
+      CHECK((pointers[pointers.size() - 2] == Bytes{5, 0, 0, 599 % 64, 0, 1}));   // the held movement, the latest one
+      CHECK((pointers.back() == Bytes{5, 1, 0, 5, 0, 6}));
+    }
+    const std::vector<Bytes> fences = client_fences(r.script);
+    CHECK(fences.size() == 3 && st.fence_round_trips == 1);
+    if (fences.size() == 3) CHECK(get_be32(fences[2], 13) == get_be32(fences[1], 13) + 1);
+  }
+}
+
+struct NullAudioDevice final : hardware::IAudioDevice {
+  uint64_t written = 0;
+  const char* name() const override { return "fake"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  uint32_t write(ConstByteView pcm) override {
+    written += pcm.size();
+    return uint32_t(pcm.size());
+  }
+  uint32_t queued_bytes() override { return 0; }
+  uint32_t free_bytes() override { return 1 << 20; }
+  void set_volume(uint8_t) override {}
+  uint8_t volume() const override { return 100; }
+  void set_muted(bool) override {}
+  bool muted() const override { return false; }
+  hardware::AudioStatistics statistics() override { return {}; }
+};
+
+static Bytes audio_ack() {
+  Bytes u = update_header(1);
+  rect(u, 0, 0, 64, 48, vnc::kQemuAudio);
+  return u;
+}
+static Bytes audio_message(uint16_t operation, const Bytes& data = {}) {
+  Bytes b = {255, 1};
+  be16(b, operation);
+  if (operation == vnc::qemu_audio::kData) {
+    be32(b, uint32_t(data.size()));
+    add(b, data);
+  }
+  return b;
+}
+
+static void test_qemu_audio() {
+  NullAudioDevice device;
+  audio::AudioMixer mixer(device, g_alloc);
+  CHECK(mixer.initialize());
+  // The server's empty rectangle: the format (S16, stereo, the mixer's rate), then capture on; a stream begins, its data plays, it ends.
+  {
+    Rig r;
+    r.env.mixer = &mixer;
+    Bytes u = audio_ack();
+    Bytes v = audio_message(vnc::qemu_audio::kBegin);
+    Bytes pcm;
+    for (int i = 0; i < 400; ++i) pcm.push_back(uint8_t(i * 13));
+    add(v, audio_message(vnc::qemu_audio::kData, pcm));
+    add(v, audio_message(vnc::qemu_audio::kData, Bytes(16, 0)));
+    add(v, audio_message(vnc::qemu_audio::kEnd));
+    add(v, update_header(0));
+    run_updates(r, {u, v});
+    const std::vector<Bytes> qemu = messages_of(r.script, 255);
+    CHECK((qemu == std::vector<Bytes>{{255, 1, 0, 2, 3, 2, 0, 0, 0xBB, 0x80}, {255, 1, 0, 0}}));
+    const VncSession::Statistics st = r.vnc().statistics();
+    CHECK(r.vnc().audio_enabled() && st.audio_streams == 1 && st.audio_bytes == 416 && (st.encodings_seen & (1u << 14)) && r.script.error.empty());
+    CHECK(r.session->error() == SessionError::ServerClosed);
+    bool asked = false;
+    for (size_t i = 4; r.script.messages.size() > 1 && i + 4 <= r.script.messages[1].size(); i += 4)
+      asked |= static_cast<int32_t>(get_be32(r.script.messages[1], i)) == vnc::kQemuAudio;
+    CHECK(asked);
+  }
+  // Data before a begin (QEMU sends one, but a stream may be enabled late): it plays too.
+  {
+    Rig r;
+    r.env.mixer = &mixer;
+    Bytes v = audio_message(vnc::qemu_audio::kData, Bytes(8, 1));
+    add(v, update_header(0));
+    run_updates(r, {audio_ack(), v});
+    CHECK(r.vnc().statistics().audio_bytes == 8 && r.session->error() == SessionError::ServerClosed);
+  }
+  // Sound turned off in the settings, or no mixer: not asked for, and the rectangle or a message is a protocol error.
+  for (int variant = 0; variant < 2; ++variant) {
+    Rig r;
+    r.env.mixer = variant == 0 ? &mixer : nullptr;
+    r.settings.sound = variant != 0;
+    run_updates(r, {audio_ack()});
+    CHECK(r.session->error() == SessionError::Protocol && r.script.count(255) == 0 && !r.vnc().audio_enabled());
+    Rig q;
+    q.env.mixer = variant == 0 ? &mixer : nullptr;
+    q.settings.sound = variant != 0;
+    run_updates(q, {audio_message(vnc::qemu_audio::kBegin)});
+    CHECK(q.session->error() == SessionError::Protocol);
+  }
+  // Damaged: data that is not whole frames, more than 1 MiB, an unknown operation, an unknown QEMU submessage.
+  for (const Bytes& bad : {audio_message(vnc::qemu_audio::kData, Bytes(6, 0)), Bytes{255, 1, 0, 2, 0, 0x10, 0, 4}, Bytes{255, 1, 0, 7}, Bytes{255, 0, 0, 0}}) {
+    Rig r;
+    r.env.mixer = &mixer;
+    Bytes v = bad;
+    add(v, Bytes(64, 0));
+    r.script.close_after_updates = true;
+    run_updates(r, {audio_ack(), v});
+    CHECK(r.session->error() == SessionError::Protocol);
+  }
+}
+
+// The new server messages cut short at every byte and with bits flipped: the session ends cleanly (no sanitizer report, no hang). (The server's
+// audio rectangle comes first, whole, so that the audio messages are taken.)
+static void test_extension_damage() {
+  NullAudioDevice device;
+  audio::AudioMixer mixer(device, g_alloc);
+  CHECK(mixer.initialize());
+  Bytes good = {150};
+  add(good, server_fence_message(vnc::fence::kRequest | vnc::fence::kSyncNext, Bytes(64, 0x5A)));
+  add(good, audio_message(vnc::qemu_audio::kBegin));
+  add(good, audio_message(vnc::qemu_audio::kData, Bytes(64, 3)));
+  add(good, audio_message(vnc::qemu_audio::kEnd));
+  add(good, server_fence_message(vnc::fence::kBlockBefore, {'T', 'C', 'O', 'S', 0, 0, 0, 1}));
+  add(good, raw_fill(0, 0, 2, 2, 0xFF111111u));
+  {   // (whole, it decodes: the fence is answered, the sound played, the picture drawn, continuous updates enabled and this end's fence sent)
+    Rig r;
+    r.env.mixer = &mixer;
+    r.script.close_when = [](const Script& s) { return client_fences(s).size() >= 2; };
+    run_updates(r, {audio_ack(), good});
+    const VncSession::Statistics st = r.vnc().statistics();
+    CHECK(r.session->error() == SessionError::ServerClosed && st.audio_bytes == 64 && st.audio_streams == 1 && st.fences_answered == 1);
+    CHECK(pixel_at(*r.session, 1, 1) == 0xFF111111u && r.vnc().continuous_updates() && r.script.count(150) == 1);
+  }
+  int runs = 0, protocol = 0;
+  for (size_t cut = 0; cut < good.size(); ++cut) {
+    Rig r;
+    r.env.mixer = &mixer;
+    r.script.close_after_updates = true;
+    run_updates(r, {audio_ack(), Bytes(good.begin(), good.begin() + cut)});
+    ++runs;
+    CHECK(r.session->state() == SessionState::Disconnected && r.session->error() != SessionError::None);
+  }
+  uint64_t seed = 777;
+  for (int flip = 0; flip < 300; ++flip) {
+    Bytes bad = good;
+    seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+    bad[(seed >> 33) % bad.size()] ^= uint8_t(1u << ((seed >> 20) & 7));
+    if (flip % 3 == 0) bad[(seed >> 40) % bad.size()] ^= 0x80;
+    Rig r;
+    r.env.mixer = &mixer;
+    r.script.close_after_updates = true;
+    run_updates(r, {audio_ack(), bad});
+    ++runs;
+    protocol += r.session->error() == SessionError::Protocol;
+    CHECK(r.session->state() == SessionState::Disconnected && r.session->error() != SessionError::None);
+  }
+  printf("  extension damage: %d runs, %d of the flipped ones refused as not valid\n", runs, protocol);
+}
+
 // A cancelled session (disconnect() from the host while it waits for the server) ends with Cancelled.
 static void test_cancel() {
   Rig r;
@@ -2463,7 +2913,8 @@ static void test_cancel() {
 
 int main() {
   for (void (*test)() : {test_decoders_unit, test_versions_and_security, test_vencrypt, test_encodings, test_pixel_formats, test_pseudo_encodings_and_messages,
-                         test_input, test_anonymous_tls, test_extended_buttons, test_extended_clipboard, test_damage, test_cancel}) {
+                         test_input, test_anonymous_tls, test_extended_buttons, test_extended_clipboard, test_damage, test_fence,
+                         test_continuous_updates, test_qemu_audio, test_extension_damage, test_cancel}) {
     test();
     CHECK(g_alloc.live == 0);   // (everything a test made is gone)
   }

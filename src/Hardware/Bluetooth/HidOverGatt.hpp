@@ -58,11 +58,26 @@ class BluetoothHidKeyboard final : public KeyboardBase {
   // The media keys (volume, play/pause ...) come in reports of their own; they are held together with the keys of the keyboard report, whose state is kept for that.
   void deliver_consumer(const hid::KeyboardState& state);
 
+  // The LEDs. The keyboard's LED output report (from its report map, or the boot keyboard's), and whether its id goes in front of the data (HIDP
+  // with numbered reports; over GATT the characteristic stands for the id): set before the keyboard goes to SystemInput. Without one the lock
+  // state is kept but no LED lit. A change of the locks makes the report that shows them, which the profile takes on the adapter's thread
+  // (take_led_report) and sends: HIDP as DATA|Output on the interrupt channel, HID over GATT as a write of the output report's characteristic.
+  static constexpr uint32_t kMaxLedReport = 64;
+  void set_led_report(const hid::LedReport& report, bool with_id);
+  bool has_leds() const;
+  // The LED report waiting to be sent (the latest: an earlier one that was not taken yet is replaced); false if there is none. Any thread.
+  [[nodiscard]] bool take_led_report(ByteView out, uint32_t* length);
+
  private:
   void fetch() override;
   void on_release_all() override;
+  bool write_leds(uint8_t locks) override;
+  hid::LedReport leds_;                     // (mutex_)
+  bool leds_with_id_ = false, led_pending_ = false;
+  uint8_t led_data_[kMaxLedReport] = {};
+  uint32_t led_length_ = 0;
   static constexpr uint32_t kRing = 16;
-  kernel::Mutex mutex_;
+  mutable kernel::Mutex mutex_;
   hid::KeyboardState ring_[kRing];
   uint32_t head_ = 0, count_ = 0;
   hid::KeyboardState typed_, media_;      // the latest keyboard report and the latest consumer report
@@ -152,7 +167,7 @@ class HidOverGatt final : public IBluetoothProfile, public IInputDeviceSource, p
   bool matches(const BluetoothDeviceInfo& info, const GattDatabase& database) const override;
   bool attach(IBluetoothRemote& remote) override;
   void detach(IBluetoothRemote& remote) override;
-  void service(IBluetoothRemote& remote) override;   // (the adapter's thread: writes the pads' queued output)
+  void service(IBluetoothRemote& remote) override;   // (the adapter's thread: writes the pads' queued output and the keyboards' LED reports)
 
   // Where game controllers go (null: they are not taken). Set before devices connect; the service must outlive this profile.
   void set_game_controllers(GameControllerService* service) { game_controllers_ = service; }
@@ -162,6 +177,7 @@ class HidOverGatt final : public IBluetoothProfile, public IInputDeviceSource, p
   void detach_all(IInputSink& sink) override;
 
   uint32_t device_count() const;
+  uint32_t led_reports() const;            // keyboards' LED reports written
 
  private:
   struct Route {
@@ -182,9 +198,13 @@ class HidOverGatt final : public IBluetoothProfile, public IInputDeviceSource, p
     uint32_t route_count = 0;
     SharedPointer<HidPadChannel> channel;   // a game controller's
     SharedPointer<GattPadLink> link;        // (shared: service() keeps its own reference while it writes)
+    int led_characteristic = -1;            // the keyboard's LED output report (or the boot keyboard's output report); -1: none
+    bool led_with_response = false;
     void clear() {
       used = ready = gone = keyboard_added = mouse_added = announced = false;
       remote_id = 0;
+      led_characteristic = -1;
+      led_with_response = false;
       label[0] = 0;
       keyboard.reset();
       mouse.reset();
@@ -202,8 +222,9 @@ class HidOverGatt final : public IBluetoothProfile, public IInputDeviceSource, p
 
   allocators::IAllocator& allocator_;
   GameControllerService* game_controllers_ = nullptr;
-  kernel::Mutex mutex_;
+  mutable kernel::Mutex mutex_;
   Record records_[kMaxDevices];
+  uint32_t led_reports_ = 0;               // (mutex_) LED reports written
 };
 
 }  // namespace hardware

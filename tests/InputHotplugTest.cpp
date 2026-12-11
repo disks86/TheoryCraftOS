@@ -10,6 +10,7 @@
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Hardware/Keyboard/KeyboardBase.hpp"
 #include "Hardware/Mouse/MouseBase.hpp"
+#include "Hardware/Bus/Virtio/VirtioInputDevice.hpp"
 
 using namespace hardware;
 
@@ -384,7 +385,86 @@ static void test_source() {
   CHECK(f.alloc.live == 0);
 }
 
+// --- the virtio-input status queue, against a device made of the queue's rings: the driver's EV_LED events are posted device-readable, one per
+// buffer, and the buffers come back once the device has used them.
+
+// The device's side of a virtqueue (split rings, as the driver lays them out). (The casts read the rings at the addresses the queue gives the
+// device; on the host those are the rings' own addresses.)
+struct FakeVirtioDevice {
+  Virtqueue& q;
+  uint16_t seen = 0, used = 0;
+  struct Descriptor { uint64_t address; uint32_t length; uint16_t flags, next; };
+  const Descriptor& descriptor(uint16_t i) const { return reinterpret_cast<const Descriptor*>(q.descriptor_address())[i]; }
+  uint16_t available() const { return reinterpret_cast<volatile const uint16_t*>(q.available_address())[1]; }
+  uint16_t available_slot(uint16_t i) const { return reinterpret_cast<volatile const uint16_t*>(q.available_address())[2 + i % q.size()]; }
+  // The events posted since the last call, with the buffers they came in (the device keeps them until give_back).
+  std::vector<std::pair<uint16_t, VirtioInputEvent>> take() {
+    std::vector<std::pair<uint16_t, VirtioInputEvent>> v;
+    for (; seen != available(); ++seen) {
+      const uint16_t id = available_slot(seen);
+      const Descriptor& d = descriptor(id);
+      CHECK(d.length == sizeof(VirtioInputEvent) && (d.flags & 2) == 0);   // (one event, and the device reads it)
+      v.push_back({id, *reinterpret_cast<const VirtioInputEvent*>(d.address)});
+    }
+    return v;
+  }
+  void give_back(uint16_t id) {
+    uint8_t* ring = reinterpret_cast<uint8_t*>(q.used_address());
+    uint32_t* element = reinterpret_cast<uint32_t*>(ring + 4 + 8 * uint64_t{static_cast<uint16_t>(used % q.size())});
+    element[0] = id;
+    element[1] = 0;
+    ++used;
+    __atomic_store_n(reinterpret_cast<uint16_t*>(ring + 2), used, __ATOMIC_RELEASE);
+  }
+};
+
+static void test_virtio_status_queue() {
+  TestAllocator alloc;
+  {
+    Virtqueue q;
+    CHECK(q.init(alloc, 8));
+    VirtioInputStatusQueue status;
+    CHECK(!status.ready() && !status.post(ArrayView<const VirtioInputEvent>()));
+    CHECK(status.init(&q, alloc) && status.ready() && status.in_flight() == 0);
+    FakeVirtioDevice dev{q};
+    const VirtioInputEvent leds[3] = {{kEvLed, kLedNumLock, 1}, {kEvLed, kLedCapsLock, 0}, {kEvLed, kLedScrollLock, 1}};
+    CHECK(status.post(ArrayView<const VirtioInputEvent>(leds, 3)) && status.in_flight() == 3);
+    auto got = dev.take();
+    CHECK(got.size() == 3 && got[0].second.type == kEvLed && got[0].second.code == 0 && got[0].second.value == 1 && got[1].second.code == 1 &&
+          got[1].second.value == 0 && got[2].second.code == 2 && got[2].second.value == 1);
+    CHECK(got[0].first != got[1].first && got[1].first != got[2].first && got[0].first != got[2].first);
+    // the queue holds 8: a second set fits, a third does not until the device gives buffers back
+    CHECK(status.post(ArrayView<const VirtioInputEvent>(leds, 3)) && status.in_flight() == 6);
+    CHECK(!status.post(ArrayView<const VirtioInputEvent>(leds, 3)) && status.in_flight() == 6);   // (nothing of it posted)
+    auto second = dev.take();
+    CHECK(second.size() == 3);
+    for (const auto& e : got) dev.give_back(e.first);
+    dev.give_back(200);                                                                          // (an id that is not one of the queue's)
+    CHECK(status.in_flight() == 3);
+    CHECK(status.post(ArrayView<const VirtioInputEvent>(leds, 3)) && status.in_flight() == 6);
+    auto again = dev.take();
+    CHECK(again.size() == 3 && again[2].second.code == kLedScrollLock);
+    // many rounds: the buffers go round and nothing is lost
+    uint32_t posted = 0, matched = 0;
+    std::vector<uint16_t> held;
+    for (const auto& e : second) held.push_back(e.first);
+    for (const auto& e : again) held.push_back(e.first);
+    for (int round = 0; round < 200; ++round) {
+      for (uint16_t id : held) dev.give_back(id);
+      held.clear();
+      const VirtioInputEvent one[1] = {{kEvLed, kLedCapsLock, static_cast<uint32_t>(round & 1)}};
+      if (status.post(ArrayView<const VirtioInputEvent>(one, 1))) ++posted;
+      for (const auto& e : dev.take()) { held.push_back(e.first); matched += e.second.value == static_cast<uint32_t>(round & 1); }
+    }
+    CHECK(posted == 200 && matched == 200 && status.in_flight() == 1);
+    status.release(alloc);
+    q.release(alloc);
+  }
+  CHECK(alloc.live == 0);
+}
+
 int main() {
+  test_virtio_status_queue();
   test_keyboard();
   test_media_keys();
   test_mouse_and_tablet();

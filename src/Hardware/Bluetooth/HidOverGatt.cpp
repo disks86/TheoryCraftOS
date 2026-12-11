@@ -25,12 +25,31 @@ namespace hardware {
 namespace {
 constexpr uint16_t kDeviceInformation = 0x180A, kPnpId = 0x2A50;
 constexpr uint8_t kReportInput = 1, kReportOutput = 2, kReportFeature = 3;
-constexpr uint16_t kHidService = 0x1812, kReportMap = 0x2A4B, kReport = 0x2A4D, kBootKeyboardInput = 0x2A22, kBootMouseInput = 0x2A33, kProtocolMode = 0x2A4E, kReportReference = 0x2908;
+constexpr uint16_t kHidService = 0x1812, kReportMap = 0x2A4B, kReport = 0x2A4D, kBootKeyboardInput = 0x2A22, kBootKeyboardOutput = 0x2A32, kBootMouseInput = 0x2A33,
+                   kProtocolMode = 0x2A4E, kReportReference = 0x2908;
 
 void copy_text(char* out, uint32_t capacity, const char* text) {
   uint32_t n = 0;
   for (; text[n] && n + 1 < capacity; ++n) out[n] = text[n];
   out[n] = 0;
+}
+
+// The boot keyboard's output report (HID 1.11 appendix B.1): one byte, LEDs 1 to 5 (Num Lock, Caps Lock, Scroll Lock, Compose, Kana) in bits 0 to 4.
+hid::LedReport boot_keyboard_leds() {
+  hid::LedReport r;
+  r.present = true;
+  r.bits = 8;
+  hid::InputField f;
+  f.page = hid::kPageLed;
+  f.usage_min = 1;
+  f.usage_max = 5;
+  f.bit_size = 1;
+  f.count = 5;
+  f.logical_max = 1;
+  f.variable = true;
+  r.fields[0] = f;
+  r.field_count = 1;
+  return r;
 }
 
 // The fixed layouts of the boot protocol, as input reports: a keyboard (modifiers, one reserved byte, six keys) and a mouse (three buttons, X, Y).
@@ -131,6 +150,41 @@ void BluetoothHidKeyboard::fetch() {
     }
     diff_.update(state, [this](uint8_t usage, bool pressed) { push(usage, pressed); });
   }
+}
+
+void BluetoothHidKeyboard::set_led_report(const hid::LedReport& report, bool with_id) {
+  kernel::ScopedMutex guard(mutex_);
+  leds_ = report;
+  leds_with_id_ = with_id;
+  led_pending_ = false;
+}
+
+bool BluetoothHidKeyboard::has_leds() const {
+  kernel::ScopedMutex guard(mutex_);
+  return leds_.present;
+}
+
+// (KeyboardBase's lock held) The report that shows `locks`, waiting for the profile.
+bool BluetoothHidKeyboard::write_leds(uint8_t locks) {
+  kernel::ScopedMutex guard(mutex_);
+  if (!leds_.present) return true;   // (a keyboard without LEDs)
+  const uint32_t at = leds_with_id_ ? 1 : 0;
+  uint32_t length = 0;
+  if (!hid::build_led_report(leds_, locks, ByteView(led_data_).subview(at), &length)) [[unlikely]] return false;
+  if (leds_with_id_) led_data_[0] = leds_.id;
+  led_length_ = at + length;
+  led_pending_ = true;
+  return true;
+}
+
+bool BluetoothHidKeyboard::take_led_report(ByteView out, uint32_t* length) {
+  kernel::ScopedMutex guard(mutex_);
+  *length = 0;
+  if (!led_pending_ || led_length_ > out.size()) return false;
+  out.first(led_length_).copy_from(ConstByteView(led_data_).first(led_length_));
+  *length = led_length_;
+  led_pending_ = false;
+  return true;
 }
 
 void BluetoothHidKeyboard::on_release_all() {
@@ -343,13 +397,32 @@ bool HidOverGatt::attach_pad(IBluetoothRemote& remote, Record& record, ConstByte
 
 void HidOverGatt::service(IBluetoothRemote& remote) {
   SharedPointer<GattPadLink> link;
+  uint8_t led[BluetoothHidKeyboard::kMaxLedReport];
+  uint32_t led_length = 0;
+  bool have_led = false, with_response = false;
+  int led_characteristic = -1;
   {
     kernel::ScopedMutex guard(mutex_);
     Record* record = record_for(remote.id());
-    if (!record || record->gone || !record->link) return;
+    if (!record || record->gone) return;
     link = record->link;          // (a reference of its own: the record may be cleared meanwhile)
+    if (record->keyboard && record->led_characteristic >= 0) {
+      have_led = record->keyboard->take_led_report(ByteView(led), &led_length);
+      led_characteristic = record->led_characteristic;
+      with_response = record->led_with_response;
+    }
   }
-  link->flush(remote);
+  // The keyboard's LEDs: the output report's value (without the id, which the characteristic stands for). (The lock is not held for the traffic.)
+  if (have_led && remote.write(led_characteristic, ConstByteView(led).first(led_length), with_response) == AttStatus::Ok) {
+    kernel::ScopedMutex guard(mutex_);
+    ++led_reports_;
+  }
+  if (link) link->flush(remote);
+}
+
+uint32_t HidOverGatt::led_reports() const {
+  kernel::ScopedMutex guard(mutex_);
+  return led_reports_;
 }
 
 // ------------------------------------------------------------------ the profile
@@ -443,6 +516,25 @@ bool HidOverGatt::attach_reports(IBluetoothRemote& remote, Record& record) {
         if (!record.routes[i].keyboard && !record.routes[i].consumer && record.mouse) record.mouse->configure(record.routes[i].pointer_decoder.absolute(), record.routes[i].pointer_decoder.max_x(), record.routes[i].pointer_decoder.max_y());
     }
   }
+  // The keyboard's LEDs: the output Report characteristic whose report reference names the map's LED report.
+  if (want_keyboard && map->leds.present) {
+    for (uint32_t c = 0; c < db.characteristic_count; ++c) {
+      const GattCharacteristic& ch = db.characteristics[c];
+      if (ch.service != service || ch.uuid != Uuid::from16(kReport) || !(ch.properties & (gatt::kPropWrite | gatt::kPropWriteWithoutResponse))) continue;
+      uint16_t reference = 0;
+      for (uint32_t d = 0; d < db.descriptor_count; ++d)
+        if (db.descriptors[d].characteristic == c && db.descriptors[d].uuid == Uuid::from16(kReportReference)) reference = db.descriptors[d].handle;
+      uint8_t ref[4];
+      uint32_t ref_length = 0;
+      if (reference == 0 || remote.read_descriptor(reference, ByteView(ref), &ref_length) != AttStatus::Ok || ref_length < 2) continue;
+      if (ref[1] != kReportOutput || ref[0] != map->leds.id) continue;
+      kernel::ScopedMutex guard(mutex_);
+      if (record.keyboard) record.keyboard->set_led_report(map->leds, false);
+      record.led_characteristic = static_cast<int>(c);
+      record.led_with_response = !(ch.properties & gatt::kPropWriteWithoutResponse);
+      break;
+    }
+  }
   uint32_t subscribed = 0;
   for (uint32_t i = 0; i < record.route_count; ++i)
     if (remote.subscribe(route_characteristic[i], false, this) == AttStatus::Ok) ++subscribed;
@@ -474,6 +566,13 @@ bool HidOverGatt::attach_boot(IBluetoothRemote& remote, Record& record) {
   {
     kernel::ScopedMutex guard(mutex_);
     if (keyboard >= 0) record.keyboard = UniquePointer<BluetoothHidKeyboard>::make(allocator_);
+    // (the boot keyboard's LEDs: its output report characteristic, one byte)
+    const int leds = keyboard >= 0 ? db.find_characteristic(Uuid::from16(kBootKeyboardOutput), Uuid::from16(kHidService)) : -1;
+    if (record.keyboard && leds >= 0 && (db.characteristics[leds].properties & (gatt::kPropWrite | gatt::kPropWriteWithoutResponse))) {
+      record.keyboard->set_led_report(boot_keyboard_leds(), false);
+      record.led_characteristic = leds;
+      record.led_with_response = !(db.characteristics[leds].properties & gatt::kPropWriteWithoutResponse);
+    }
     if (mouse >= 0) {
       record.mouse = UniquePointer<BluetoothHidMouse>::make(allocator_);
       if (record.mouse) record.mouse->configure(false, 0, 0);

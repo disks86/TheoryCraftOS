@@ -17,6 +17,8 @@
  */
 
 #include "Network/RemoteDesktop/Vnc/VncSession.hpp"
+#include "Audio/AudioMixer.hpp"
+#include "Audio/AudioStream.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Hardware/VideoCodec/Software/Jpeg.hpp"
 #include "Network/RemoteDesktop/RemoteKeys.hpp"
@@ -41,10 +43,18 @@ constexpr uint32_t kMaxAuthTries = 3;
 constexpr uint32_t kWheelClicksLimit = 64;
 
 // Client message types (RFC 6143 7.5) and QEMU's.
-constexpr uint8_t kSetPixelFormat = 0, kSetEncodings = 2, kUpdateRequest = 3, kKeyEvent = 4, kPointerEvent = 5, kClientCutText = 6, kSetDesktopSize = 251,
-                  kQemuClientMessage = 255;
+constexpr uint8_t kSetPixelFormat = 0, kSetEncodings = 2, kUpdateRequest = 3, kKeyEvent = 4, kPointerEvent = 5, kClientCutText = 6,
+                  kEnableContinuousUpdates = 150, kClientFence = 248, kSetDesktopSize = 251, kQemuClientMessage = 255;
 // Server message types.
-constexpr uint8_t kFramebufferUpdate = 0, kSetColourMapEntries = 1, kBell = 2, kServerCutText = 3;
+constexpr uint8_t kFramebufferUpdate = 0, kSetColourMapEntries = 1, kBell = 2, kServerCutText = 3, kEndOfContinuousUpdates = 150, kServerFence = 248,
+                  kQemuServerMessage = 255;
+constexpr uint8_t kQemuAudioMessage = 1;   // (the submessage type of QEMU's audio, client and server)
+// QEMU audio: the most one data message may carry (QEMU sends what its capture produced since the last one: a few kilobytes), and the ring
+// the stream plays from (about two seconds at 48 kHz stereo).
+constexpr uint32_t kMaxAudioData = 1u << 20;
+constexpr uint32_t kAudioRingBytes = 384 * 1024;
+// The payload of this end's fences: a mark, then the fence's number.
+constexpr uint8_t kFenceMark[4] = {'T', 'C', 'O', 'S'};
 
 // The pointer buttons as RFB's button mask has them (bits 0..6: left, middle, right, wheel up, down, left, right).
 uint8_t vnc_buttons(uint8_t buttons) {
@@ -76,7 +86,8 @@ const char* vencrypt_name(uint32_t subtype) {
 
 // The default encodings, best first, then the pseudo-encodings.
 constexpr int32_t kDefaultEncodings[] = {kTight, kZrle, kHextile, kZlib, kRre, kCopyRect, kRaw, kCursor, kDesktopSize, kExtendedDesktopSize, kLastRect,
-                                         kQemuExtendedKey, kQemuLedState, kExtendedMouseButtons, kExtendedClipboard, kCompressLevel0 + 6, kQualityLevel0 + 8};
+                                         kQemuExtendedKey, kQemuLedState, kExtendedMouseButtons, kExtendedClipboard, kFence, kContinuousUpdates, kQemuAudio,
+                                         kCompressLevel0 + 6, kQualityLevel0 + 8};
 
 }  // namespace
 
@@ -108,6 +119,7 @@ VncSession::VncSession(allocators::IAllocator& allocator, const SessionEnvironme
 VncSession::~VncSession() {
   disconnect();
   wait();   // (the thread uses this object's members: it must be gone before they are)
+  if (audio_stream_) audio_stream_->close();   // (what is queued still plays)
 }
 
 void VncSession::set_encodings(ArrayView<const int32_t> encodings) {
@@ -439,12 +451,17 @@ bool VncSession::send_setup() {
   w.u8(0);
   w.be16(0);   // (the count, below)
   uint32_t sent = 0;
-  asked_extended_buttons_ = asked_extended_clipboard_ = false;
+  asked_extended_buttons_ = asked_extended_clipboard_ = asked_fence_ = asked_continuous_ = asked_audio_ = false;
   for (uint32_t i = 0; i < count; ++i) {
     // JPEG (the quality level) only where the pixels are 24-bit true colour; the extended clipboard only when the clipboard is shared.
     if (list[i] >= kQualityLevel0 && list[i] <= kQualityLevel0 + 9 && !format_.tight_rgb()) continue;
     if (list[i] == kExtendedClipboard && !settings().clipboard) continue;
+    // QEMU audio only where it can be played and the settings want it (RDP's "Play Remote Sound" too).
+    if (list[i] == kQemuAudio && !(settings().sound && environment().mixer)) continue;
     asked_extended_buttons_ |= list[i] == kExtendedMouseButtons;
+    asked_fence_ |= list[i] == kFence;
+    asked_continuous_ |= list[i] == kContinuousUpdates;
+    asked_audio_ |= list[i] == kQemuAudio;
     asked_extended_clipboard_ |= list[i] == kExtendedClipboard;
     w.be32(static_cast<uint32_t>(list[i]));
     ++sent;
@@ -484,6 +501,19 @@ bool VncSession::run_messages() {
       case kSetColourMapEntries: ok = colour_map(); break;
       case kBell: ring_bell(); ok = true; break;
       case kServerCutText: ok = cut_text(); break;
+      // (each only after it was asked for: a server must not send them otherwise)
+      case kEndOfContinuousUpdates:
+        if (!asked_continuous_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server sent a message of an unknown type");
+        ok = end_of_continuous_updates();
+        break;
+      case kServerFence:
+        if (!asked_fence_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server sent a message of an unknown type");
+        ok = server_fence();
+        break;
+      case kQemuServerMessage:
+        if (!asked_audio_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server sent a message of an unknown type");
+        ok = qemu_server_message();
+        break;
       default: return fail(SessionError::Protocol, "the VNC server sent a message of an unknown type");
     }
     if (!ok) return false;
@@ -533,7 +563,199 @@ bool VncSession::framebuffer_update() {
     update_wanted_ = true;
     return true;
   }
+  // Continuous updates, once the server has said it has them (as TigerVNC's viewer: after the first update), for the whole framebuffer; enabled
+  // again for a new size. While they are on, only a full update (after a resize) is asked for.
+  if (continuous_updates_supported() && !continuous_on_ && !continuous_refused_) {
+    if (!enable_continuous(true)) return false;
+    return (!full || request_update(false)) && send_latency_fence();
+  }
+  if (continuous_on_) {
+    uint32_t fw, fh;
+    {
+      kernel::ScopedMutex lock(framebuffer().mutex());
+      fw = framebuffer().width();
+      fh = framebuffer().height();
+    }
+    if ((fw != region_width_ || fh != region_height_) && !enable_continuous(true)) return false;
+    return (!full || request_update(false)) && send_latency_fence();
+  }
   return request_update(!full);
+}
+
+// EnableContinuousUpdates for the whole framebuffer (enable), or off: the server then answers with EndOfContinuousUpdates, which is expected.
+bool VncSession::enable_continuous(bool enable) {
+  uint32_t width, height;
+  {
+    kernel::ScopedMutex lock(framebuffer().mutex());
+    width = framebuffer().width();
+    height = framebuffer().height();
+  }
+  width = width > 0xFFFF ? 0xFFFF : width;
+  height = height > 0xFFFF ? 0xFFFF : height;
+  uint8_t m[10];
+  ByteWriter w{ByteView(m, 10)};
+  w.u8(kEnableContinuousUpdates);
+  w.u8(enable ? 1 : 0);
+  w.be16(0);
+  w.be16(0);
+  w.be16(static_cast<uint16_t>(width));
+  w.be16(static_cast<uint16_t>(height));
+  if (enable) {
+    region_width_ = static_cast<uint16_t>(width);
+    region_height_ = static_cast<uint16_t>(height);
+  } else {
+    ++pending_ends_;
+  }
+  __atomic_store_n(&continuous_on_, enable, __ATOMIC_RELEASE);
+  return write(w.written());
+}
+
+// EndOfContinuousUpdates: the first says the server has them; one for each disable of this end is expected; any other means the server ended
+// them itself, and updates are asked for again.
+bool VncSession::end_of_continuous_updates() {
+  __atomic_store_n(&continuous_supported_, true, __ATOMIC_RELEASE);
+  if (pending_ends_ > 0) {
+    --pending_ends_;
+    return true;
+  }
+  if (!continuous_on_) return true;
+  __atomic_store_n(&continuous_on_, false, __ATOMIC_RELEASE);
+  continuous_refused_ = true;
+  if (!visible_) {
+    update_wanted_ = true;
+    return true;
+  }
+  return request_update(true);
+}
+
+// A ServerFence: the padding, the flags, the payload's length and the payload (at most 64 bytes).
+bool VncSession::server_fence() {
+  uint8_t head[8];
+  if (!read(ByteView(head, 8))) return false;
+  ByteReader r{ConstByteView(head, 8)};
+  (void)r.skip(3);
+  const uint32_t flags = r.be32();
+  const uint32_t length = r.u8();
+  if (length > fence::kMaxPayload) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's fence carries more than 64 bytes");
+  uint8_t payload[fence::kMaxPayload];
+  if (!read(ByteView(payload, length))) return false;
+  __atomic_store_n(&fence_supported_, true, __ATOMIC_RELEASE);
+  if (flags & fence::kRequest) {
+    // The answer: the same payload, the flags this end honours (unknown ones cleared). Everything before the fence has been decoded into the
+    // framebuffer (BlockBefore), and nothing after it is read before this is sent (BlockAfter; SyncNext's message is the next one read).
+    {
+      kernel::ScopedMutex lock(stats_mutex_);
+      ++stats_.fences_answered;
+    }
+    return send_fence(flags & fence::kKnown, ConstByteView(payload, length));
+  }
+  // An answer: to this end's fence in flight, or to nothing this end knows (ignored).
+  if (!fence_out_ || length != 8 || !ConstByteView(payload, 4).equals(ConstByteView(kFenceMark, 4))) return true;
+  ByteReader p{ConstByteView(payload + 4, 4)};
+  if (p.be32() != fence_sequence_) return true;
+  fence_out_ = false;
+  input_confirmed_ = fence_input_mark_;   // (BlockBefore: the server took all the input sent before the fence)
+  {
+    kernel::ScopedMutex lock(stats_mutex_);
+    ++stats_.fence_round_trips;
+    const uint64_t took = now_ms() - fence_sent_ms_;
+    stats_.round_trip_ms = took > 0xFFFFFFFFu ? 0xFFFFFFFFu : static_cast<uint32_t>(took);
+  }
+  if (pointer_held_ && !flush_held_pointer()) return false;
+  // Input went out since that fence: another one, so that it too is confirmed.
+  return input_bytes_ == input_confirmed_ || send_latency_fence();
+}
+
+bool VncSession::send_fence(uint32_t flags, ConstByteView payload) {
+  uint8_t m[9 + fence::kMaxPayload];
+  ByteWriter w{ByteView(m, sizeof m)};
+  w.u8(kClientFence);
+  w.u8(0);
+  w.be16(0);
+  w.be32(flags);
+  w.u8(static_cast<uint8_t>(payload.size()));
+  w.bytes(payload);
+  return write(w.written());
+}
+
+// This end's fence (Request|BlockBefore), when the server has fences and none of ours is in flight.
+bool VncSession::send_latency_fence() {
+  if (!fence_supported() || fence_out_) return true;
+  uint8_t payload[8];
+  ByteWriter w{ByteView(payload, 8)};
+  w.bytes(ConstByteView(kFenceMark, 4));
+  w.be32(++fence_sequence_);
+  fence_out_ = true;
+  fence_sent_ms_ = now_ms();
+  fence_input_mark_ = input_bytes_;
+  return send_fence(fence::kRequest | fence::kBlockBefore, w.written());
+}
+
+// QEMU's server message: its audio (submessage 1), the only one there is: the end of a stream, its beginning, and data in the format set.
+bool VncSession::qemu_server_message() {
+  uint8_t head[3];
+  if (!read(ByteView(head, 3))) return false;
+  if (head[0] != kQemuAudioMessage) [[unlikely]] return fail(SessionError::Protocol, "the VNC server sent a QEMU message of an unknown kind");
+  const uint16_t operation = static_cast<uint16_t>((uint32_t{head[1]} << 8) | head[2]);
+  switch (operation) {
+    case qemu_audio::kEnd:   // the stream ended: what is queued plays out
+      if (audio_stream_) audio_stream_->close();
+      audio_stream_ = SharedPointer<audio::AudioStream>();
+      return true;
+    case qemu_audio::kBegin: {
+      {
+        kernel::ScopedMutex lock(stats_mutex_);
+        ++stats_.audio_streams;
+      }
+      open_audio_stream();
+      return true;
+    }
+    case qemu_audio::kData: {
+      uint32_t length = 0;
+      if (!read_be32(&length)) return false;
+      // (the format set is 16-bit stereo: whole frames of four bytes)
+      if (length > kMaxAudioData || length % 4 != 0) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's audio data is not valid");
+      scratch_.clear();
+      if (!read_append(&scratch_, length)) return false;
+      open_audio_stream();
+      // (a ring that is full - a server far ahead of what is heard - drops the rest, as RDP's sound does; a mixer that had no room for another
+      // stream plays nothing)
+      const uint32_t taken = audio_stream_ ? audio_stream_->write(scratch_.view()) : 0;
+      kernel::ScopedMutex lock(stats_mutex_);
+      stats_.audio_bytes += taken;
+      return true;
+    }
+    default: return fail(SessionError::Protocol, "the VNC server sent an unknown audio operation");
+  }
+}
+
+// A stream of the mixer in the format asked of the server, if there is none.
+void VncSession::open_audio_stream() {
+  if (audio_stream_ || !environment().mixer) return;
+  audio::StreamFormat format;
+  format.sample_rate = hardware::kAudioSampleRate;
+  format.channels = 2;
+  format.type = audio::SampleType::S16;
+  audio_stream_ = environment().mixer->open_stream(format, kAudioRingBytes);
+  if (audio_stream_) audio_stream_->set_label("Remote Desktop");
+}
+
+// The server answered QEMU audio: the format this end plays (signed 16-bit little-endian stereo at the mixer's rate), then capture on.
+bool VncSession::enable_audio() {
+  if (audio_enabled()) return true;
+  uint8_t m[14];
+  ByteWriter w{ByteView(m, 14)};
+  w.u8(kQemuClientMessage);
+  w.u8(kQemuAudioMessage);
+  w.be16(qemu_audio::kSetFormat);
+  w.u8(qemu_audio::kS16);
+  w.u8(2);
+  w.be32(hardware::kAudioSampleRate);
+  w.u8(kQemuClientMessage);
+  w.u8(kQemuAudioMessage);
+  w.be16(qemu_audio::kEnable);
+  __atomic_store_n(&audio_enabled_, true, __ATOMIC_RELEASE);
+  return write(w.written());
 }
 
 bool VncSession::rectangle(int32_t encoding, uint32_t x, uint32_t y, uint32_t w, uint32_t h, bool* last) {
@@ -567,6 +789,9 @@ bool VncSession::rectangle(int32_t encoding, uint32_t x, uint32_t y, uint32_t w,
     case kExtendedDesktopSize: return extended_desktop_size(x, y, w, h);
     case kLastRect: *last = true; return true;
     case kQemuExtendedKey: qemu_keys_ = true; return true;
+    case kQemuAudio:   // (the server's empty rectangle: it has audio)
+      if (!asked_audio_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server used an encoding this viewer did not ask for");
+      return enable_audio();
     case kExtendedMouseButtons:   // (the server's empty rectangle: the extended PointerEvent may be sent from now on)
       if (!asked_extended_buttons_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server used an encoding this viewer did not ask for");
       __atomic_store_n(&extended_buttons_, true, __ATOMIC_RELEASE);
@@ -966,7 +1191,7 @@ bool VncSession::send_key(uint32_t keysym, uint32_t qemu_keycode, bool down) {
     w.be16(down ? 1 : 0);
     w.be32(keysym);
     w.be32(qemu_keycode);
-    return write(w.written());
+    return write_input(w.written());
   }
   if (keysym == 0) return true;
   uint8_t m[8];
@@ -975,7 +1200,18 @@ bool VncSession::send_key(uint32_t keysym, uint32_t qemu_keycode, bool down) {
   w.u8(down ? 1 : 0);
   w.be16(0);
   w.be32(keysym);
-  return write(w.written());
+  return write_input(w.written());
+}
+
+// Input, counted for the flow control.
+bool VncSession::write_input(ConstByteView data) {
+  input_bytes_ += data.size();
+  return write(data);
+}
+
+bool VncSession::flush_held_pointer() {
+  pointer_held_ = false;
+  return send_pointer(held_x_, held_y_, held_mask_, held_extended_);
 }
 
 // A PointerEvent; with back or forward held (`extended`) and the server's ExtendedMouseButtons answer, the extended one: bit 7 of the mask
@@ -998,7 +1234,8 @@ bool VncSession::send_pointer(int32_t x, int32_t y, uint8_t mask, uint8_t extend
   w.be16(static_cast<uint16_t>(x));
   w.be16(static_cast<uint16_t>(y));
   if (extended_form) w.u8(extended);
-  return write(w.written());
+  extended_sent_ = extended;
+  return write_input(w.written());
 }
 
 // SetDesktopSize (the ExtendedDesktopSize extension): one screen covering the desktop, keeping the id and flags of the server's first screen.
@@ -1023,6 +1260,29 @@ bool VncSession::send_desktop_size(uint32_t width, uint32_t height) {
 }
 
 bool VncSession::send_input(const InputEvent& event) {
+  // The flow control: with more input unconfirmed than kMaxInputInFlight, a movement that changes no button waits for the next fence answer
+  // (a later one replaces it); other input sends the waiting movement first, so that the order stays. (RemoteSession's queue already folds
+  // movements that wait in it together; this folds those that come one at a time faster than the server takes them.)
+  if (event.kind == InputEvent::Kind::Pointer && fence_out_ && input_bytes_ - input_confirmed_ > kMaxInputInFlight &&
+      vnc_buttons(event.buttons) == buttons_ && vnc_extended_buttons(event.buttons) == extended_sent_) {
+    pointer_held_ = true;
+    held_x_ = event.x;
+    held_y_ = event.y;
+    held_mask_ = buttons_;
+    held_extended_ = extended_sent_;
+    kernel::ScopedMutex lock(stats_mutex_);
+    ++stats_.pointer_coalesced;
+    return true;
+  }
+  const bool input = event.kind != InputEvent::Kind::Refresh && event.kind != InputEvent::Kind::Resize && event.kind != InputEvent::Kind::Visible;
+  if (input && pointer_held_ && !flush_held_pointer()) return false;
+  const uint64_t before = input_bytes_;
+  if (!send_input_event(event)) return false;
+  // Input went out: a fence after it (if none is in flight), whose answer confirms it.
+  return input_bytes_ == before || send_latency_fence();
+}
+
+bool VncSession::send_input_event(const InputEvent& event) {
   switch (event.kind) {
     case InputEvent::Kind::Key: {
       if (event.usage == 0) return true;
@@ -1077,7 +1337,13 @@ bool VncSession::send_input(const InputEvent& event) {
     case InputEvent::Kind::Refresh: return request_update(false);
     case InputEvent::Kind::Visible:
       visible_ = event.value != 0;
-      if (visible_ && update_wanted_) {
+      // Continuous updates stop while nothing is shown, and start again when it is.
+      if (!visible_) return !continuous_on_ || enable_continuous(false);
+      if (continuous_updates_supported() && !continuous_on_ && !continuous_refused_) {
+        update_wanted_ = false;
+        return enable_continuous(true);
+      }
+      if (update_wanted_) {
         update_wanted_ = false;
         return request_update(true);
       }
@@ -1110,7 +1376,7 @@ bool VncSession::send_clipboard(StringView text) {
   w.u8(0);
   w.be16(0);
   w.be32(static_cast<uint32_t>(latin1.size()));
-  return write(w.written()) && write(latin1.view());
+  return write_input(w.written()) && write_input(latin1.view());
 }
 
 UniquePointer<RemoteSession> make_vnc_session(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host) {

@@ -53,6 +53,74 @@ void add_field(InputReport& r, const InputField& f) {
   if (r.field_count == InputReport::kMaxFields) { r.truncated = true; return; }
   r.fields[r.field_count++] = f;
 }
+
+void add_led_field(LedReport& r, const InputField& f) {
+  if (r.field_count == LedReport::kMaxFields) { r.truncated = true; return; }
+  r.fields[r.field_count++] = f;
+}
+
+// The size so far of each output report (by id), for the offsets of the LED report's fields.
+struct OutputSizes {
+  static constexpr uint32_t kMax = 16;
+  uint8_t ids[kMax] = {};
+  uint32_t bits[kMax] = {};
+  uint32_t count = 0;
+};
+
+uint32_t* output_bits_for(OutputSizes& sizes, uint8_t id) {
+  for (uint32_t i = 0; i < sizes.count; ++i)
+    if (sizes.ids[i] == id) return &sizes.bits[i];
+  if (sizes.count == OutputSizes::kMax) [[unlikely]] return nullptr;
+  sizes.ids[sizes.count] = id;
+  sizes.bits[sizes.count] = 0;
+  return &sizes.bits[sizes.count++];
+}
+
+// Writes `bits` bits of `value` at `bit_offset` (least significant bit first, as HID reports are); nothing outside `data`.
+void put_bits(ByteView data, uint32_t bit_offset, uint32_t bits, uint32_t value) {
+  if (bits == 0 || bits > 32 || uint64_t{bit_offset} + bits > uint64_t{data.size()} * 8) [[unlikely]] return;
+  for (uint32_t b = 0; b < bits; ++b) {
+    const uint32_t bit = bit_offset + b;
+    const uint8_t mask = static_cast<uint8_t>(1u << (bit % 8));
+    data[bit / 8] = static_cast<uint8_t>(((value >> b) & 1) ? (data[bit / 8] | mask) : (data[bit / 8] & ~mask));
+  }
+}
+
+// Whether the LED `usage` (1 Num Lock, 2 Caps Lock, 3 Scroll Lock) is lit by `locks`; the other LEDs (Compose, Kana, ...) stay dark.
+bool led_lit(uint16_t usage, uint8_t locks) {
+  return (usage == LedReport::kUsageNumLock && (locks & lock_key::kNumLock)) || (usage == LedReport::kUsageCapsLock && (locks & lock_key::kCapsLock)) ||
+         (usage == LedReport::kUsageScrollLock && (locks & lock_key::kScrollLock));
+}
+}  // namespace
+
+bool build_led_report(const LedReport& report, uint8_t locks, ByteView out, uint32_t* length) {
+  *length = 0;
+  if (!report.present || report.bits == 0 || report.bytes() > out.size()) [[unlikely]] return false;
+  const ByteView data = out.first(report.bytes());
+  data.fill(0);
+  bool has_lock_led = false;
+  for (uint32_t i = 0; i < report.field_count; ++i) {
+    const InputField& f = report.fields[i];
+    if (f.usage_max < f.usage_min) continue;
+    // (does the field name one of the three at all)
+    has_lock_led = has_lock_led || (f.usage_min <= LedReport::kUsageScrollLock && f.usage_max >= LedReport::kUsageNumLock);
+    if (f.variable) {   // a bit (or a value of bit_size bits: 1 is on) per usage
+      for (uint32_t e = 0; e < f.count && uint32_t{f.usage_min} + e <= f.usage_max; ++e)
+        if (led_lit(static_cast<uint16_t>(f.usage_min + e), locks)) put_bits(data, f.bit_offset + e * f.bit_size, f.bit_size, 1);
+    } else {            // an array: each element the index of a lit LED in the field's usage range (from logical_min), 0 elements left empty
+      uint32_t slot = 0;
+      for (uint16_t usage = LedReport::kUsageNumLock; usage <= LedReport::kUsageScrollLock && slot < f.count; ++usage) {
+        if (!led_lit(usage, locks) || usage < f.usage_min || usage > f.usage_max) continue;
+        const int64_t value = int64_t{f.logical_min} + (usage - f.usage_min);
+        if (value > f.logical_max) continue;
+        put_bits(data, f.bit_offset + slot * f.bit_size, f.bit_size, static_cast<uint32_t>(value));
+        ++slot;
+      }
+    }
+  }
+  if (!has_lock_led) [[unlikely]] return false;
+  *length = report.bytes();
+  return true;
 }
 
 const InputReport* ReportMap::find(uint8_t id) const {
@@ -80,6 +148,7 @@ bool parse_report_map(ConstByteView descriptor, ReportMap* out) {
   uint16_t collection_page[kMaxDepth] = {};
   uint32_t depth = 0;
   uint16_t app_page = 0, app_usage = 0;               // the outermost (application) collection
+  OutputSizes outputs;                                // how far each output report has got
 
   ByteReader in(descriptor);
   while (!in.at_end()) {
@@ -159,6 +228,43 @@ bool parse_report_map(ConstByteView descriptor, ReportMap* out) {
             }
           }
           report->bits = static_cast<uint32_t>(base + total_bits);
+        }
+      } else if (tag == 9) {                           // output: the LED report's fields, and every output report's size
+        uint32_t* bits = output_bits_for(outputs, g.report_id);
+        const bool constant = data & 1, variable = data & 2;
+        const uint64_t total_bits = uint64_t{g.report_size} * g.report_count;
+        if (!bits) {
+          out->leds.truncated = out->leds.truncated || g.page == kPageLed;
+        } else if (total_bits <= 0xFFFFFF && *bits <= 0xFFFFFF) {
+          const uint32_t base = *bits;
+          LedReport& leds = out->leds;
+          if (!constant && g.page == kPageLed && g.report_size > 0 && g.report_size <= 32 && (!leds.present || leds.id == g.report_id)) {
+            leds.present = true;
+            leds.id = g.report_id;
+            InputField f;
+            f.page = g.page;
+            f.logical_min = g.logical_min;
+            f.logical_max = g.logical_max;
+            f.bit_size = g.report_size;
+            if (variable && !has_range && usage_count > 0) {
+              for (uint32_t n = 0; n < g.report_count && n < kMaxUsages; ++n) {
+                f.usage_min = f.usage_max = usages[n < usage_count ? n : usage_count - 1];
+                f.count = 1;
+                f.variable = true;
+                f.bit_offset = base + n * g.report_size;
+                add_led_field(leds, f);
+              }
+            } else {
+              f.variable = variable;
+              f.usage_min = has_range ? usage_min : (usage_count ? usages[0] : 0);
+              f.usage_max = has_range ? usage_max : f.usage_min;
+              f.count = g.report_count;
+              f.bit_offset = base;
+              add_led_field(leds, f);
+            }
+          }
+          *bits = static_cast<uint32_t>(base + total_bits);
+          if (leds.present && leds.id == g.report_id) leds.bits = *bits;
         }
       }
       usage_count = 0;                                 // every main item ends the local state

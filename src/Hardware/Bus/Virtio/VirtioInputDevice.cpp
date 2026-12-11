@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Bus/Virtio/VirtioInputDevice.hpp"
+#include "console.hpp"
 
 namespace hardware {
 
@@ -76,6 +77,15 @@ bool VirtioInputDevice::initialize() {
     transport_.shutdown();
     return false;
   }
+  // Queue 1 (the status queue) carries a keyboard's LED state to the device, where it has LEDs. Without it the keyboard works, unlit.
+  if (kind_ == VirtioInputKind::Keyboard) {
+    for (uint16_t code = kLedNumLock; code <= kLedScrollLock; ++code)
+      if (supports(kEvLed, code)) led_codes_ = static_cast<uint8_t>(led_codes_ | (1u << code));
+    if (led_codes_ && transport_.queue_count() >= 2 && transport_.setup_queue(1, &status_queue_) && !status_.init(&status_queue_, allocator_)) [[unlikely]] {
+      shutdown();
+      return false;
+    }
+  }
   const uint16_t count = events_.size() < kEventBuffers ? events_.size() : kEventBuffers;
   buffers_ = allocate_dma_view<VirtioInputEvent>(allocator_, count, 64);
   if (buffers_.empty()) {
@@ -108,11 +118,79 @@ bool VirtioInputDevice::next_event(VirtioInputEvent* out) {
   return true;
 }
 
+bool VirtioInputDevice::set_leds(bool num_lock, bool caps_lock, bool scroll_lock) {
+  if (!started_ || !has_leds()) return false;
+  // One EV_LED event per LED the device has (as Linux's virtio_input sends them: no SYN_REPORT after them, which QEMU would not know).
+  VirtioInputEvent events[3];
+  uint32_t count = 0;
+  const bool lit[3] = {num_lock, caps_lock, scroll_lock};
+  for (uint16_t code = kLedNumLock; code <= kLedScrollLock; ++code)
+    if (led_codes_ & (1u << code)) events[count++] = {kEvLed, code, lit[code] ? 1u : 0u};
+  if (!status_.post(ArrayView<const VirtioInputEvent>(events, count))) [[unlikely]] return false;
+  transport_.notify(1);
+  // One line on the debug console per change of the locks (they are rare), saying whether the device has used the events yet (QEMU does
+  // so before the notification returns): the way a test run sees the LEDs reach the device.
+  char line[] = "virtio-input: LEDs num 0 caps 0 scroll 0, taken by the device: ";
+  line[sizeof "virtio-input: LEDs num " - 1] = num_lock ? '1' : '0';
+  line[sizeof "virtio-input: LEDs num 0 caps " - 1] = caps_lock ? '1' : '0';
+  line[sizeof "virtio-input: LEDs num 0 caps 0 scroll " - 1] = scroll_lock ? '1' : '0';
+  console::debug_puts(StringView(line, sizeof line - 1));
+  console::debug_puts(status_.in_flight() == 0 ? "yes\n" : "no\n");
+  return true;
+}
+
 void VirtioInputDevice::shutdown() {
   started_ = false;
-  transport_.shutdown();  // resets the device first: it must stop writing to our queue
+  transport_.shutdown();  // resets the device first: it must stop writing to our queue (and reading the status queue)
   events_.release(allocator_);
   release_view(allocator_, buffers_);
+  status_.release(allocator_);
+  status_queue_.release(allocator_);
+  led_codes_ = 0;
+}
+
+// --- the status queue
+
+bool VirtioInputStatusQueue::init(Virtqueue* queue, allocators::IAllocator& allocator) {
+  const uint16_t count = queue->size() < kBuffers ? queue->size() : kBuffers;
+  buffers_ = allocate_dma_view<VirtioInputEvent>(allocator, count, 64);
+  if (buffers_.empty()) [[unlikely]] return false;
+  queue_ = queue;
+  busy_ = 0;
+  return true;
+}
+
+void VirtioInputStatusQueue::release(allocators::IAllocator& allocator) {
+  release_view(allocator, buffers_);
+  queue_ = nullptr;
+  busy_ = 0;
+}
+
+void VirtioInputStatusQueue::reclaim() {
+  uint16_t id;
+  uint32_t length;
+  while (queue_->take_used(&id, &length))
+    if (id < buffers_.size()) busy_ &= ~(1u << id);   // (an id that is not one of ours is passed over)
+}
+
+uint32_t VirtioInputStatusQueue::in_flight() {
+  if (!queue_) return 0;
+  reclaim();
+  return static_cast<uint32_t>(__builtin_popcount(busy_));
+}
+
+bool VirtioInputStatusQueue::post(ArrayView<const VirtioInputEvent> events) {
+  if (!queue_) [[unlikely]] return false;
+  reclaim();
+  const uint32_t all = (1u << buffers_.size()) - 1;
+  if (static_cast<uint32_t>(__builtin_popcount(all & ~busy_)) < events.size()) [[unlikely]] return false;
+  for (const VirtioInputEvent& e : events) {
+    const uint16_t id = static_cast<uint16_t>(__builtin_ctz(all & ~busy_));
+    busy_ |= 1u << id;
+    buffers_[id] = e;
+    queue_->post(id, &buffers_[id], sizeof(VirtioInputEvent), false);   // (the device reads it)
+  }
+  return true;
 }
 
 }  // namespace hardware

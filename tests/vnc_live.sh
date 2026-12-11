@@ -4,7 +4,10 @@
 # openssl (and without the CA: the identity question), VeNCrypt TLSNone and TLSVnc with anonymous Diffie-Hellman (groups of 2048 and 1024 bits), the
 # Extended Clipboard's caps, every encoding on its own (each must give the same picture, which must not be black),
 # 16 and 8 bits per pixel, the server changing the desktop's size while the viewer watches, and keys: Ctrl+Alt+2 to QEMU's monitor console and
-# "stop" typed there, which must pause the machine. Needs qemu-system-x86_64, openssl and python3. Not part of run_host_tests.sh.
+# "stop" typed there, which must pause the machine; the Fence and ContinuousUpdates pseudo-encodings offered to a server that has neither (QEMU
+# ignores them: the viewer keeps asking for updates), and QEMU's audio: with an audiodev the server answers the pseudo-encoding and takes the
+# format and the enable (with no guest playing anything no stream begins; the data path is tested against the fake server in VncTest), without
+# one it does not answer. Needs qemu-system-x86_64, openssl and python3. Not part of run_host_tests.sh.
 # Usage: tests/vnc_live.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -15,7 +18,7 @@ rm -f "$work"/*.ppm
 tool=$work/RemoteLive
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/RemoteLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
   src/FileSystem/FileSystemTypes.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/RemoteDesktop/Vnc/*.cpp \
-  src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp \
+  src/Audio/Resampler.cpp src/Audio/AudioStream.cpp src/Audio/AudioMixer.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp \
   src/Media/Zlib.cpp src/Hardware/VideoCodec/Software/Jpeg*.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp \
   src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/Keyboard/KeyCodes.cpp src/Network/ServerNetwork.cpp src/Network/Checksum.cpp src/Network/NetworkStack.cpp \
   src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp src/Network/Ip/*.cpp src/Network/Link/*.cpp \
@@ -90,9 +93,19 @@ for e in copyrect rre hextile zlib zrle tight; do check "$e picture identical to
 run "default encodings (tight, JPEG allowed)" "connected: RFB 3.8.*picture written" $H --ppm "$work/default.ppm"
 check "the Extended Clipboard's caps came (and were answered)" "echo \"\$last_output\" | grep -q '^extensions:.* extclipboard'"
 echo "     ($(echo "$last_output" | grep '^extensions:'))"
+check "QEMU has neither Fence nor ContinuousUpdates (updates are asked for)" "! echo \"\$last_output\" | grep -Eq '^extensions:.* (fence|continuousupdates)'"
+run "no audiodev: QEMU does not answer audio" "connected: RFB 3.8.*picture written" $H --sound --ppm "$work/noaudio.ppm"
+check "no audio without an audiodev" "! echo \"\$last_output\" | grep -q '^extensions:.* audio'"
 run "16 bits per pixel" "picture written" $H --depth 16 --encodings zrle --ppm "$work/d16.ppm"
 run "8 bits per pixel" "picture written" $H --depth 8 --encodings hextile --ppm "$work/d8.ppm"
 check "16-bit picture not black" "not_black $work/d16.ppm"
+
+# --- QEMU audio: the server answers the pseudo-encoding, and takes the format (S16 stereo 48 kHz) and the enable without closing the connection
+start_qemu ",audiodev=snd0" -audiodev none,id=snd0
+boot_and_pause
+run "QEMU audio enabled" "connected: RFB 3.8.*extensions:.* audio.*picture written.*ended by the viewer" $H --sound --settle 1500 --ppm "$work/audio.ppm"
+echo "     ($(echo "$last_output" | grep '^fences answered'))"
+check "picture with audio on identical" "cmp -s $work/audio.ppm $work/default.ppm || not_black $work/audio.ppm"
 
 # --- the server changes its size while the viewer watches (the placeholder screen, then the BIOS's text mode)
 start_qemu "" -S
@@ -131,13 +144,13 @@ run "VeNCrypt X509Vnc" "connected: RFB 3.8; TLS 1\.[23], VeNCrypt X509Vnc.*pictu
 run "VeNCrypt X509Vnc, wrong password" "refused.*ended:" localhost $port --ca "$pki/ca-cert.pem" --password nope
 
 # --- VeNCrypt with anonymous TLS: QEMU's tls-creds-anon (GnuTLS, "NORMAL:+ANON-DH"), with the group of a dh-params.pem made here from RFC 3526's
-# 2048-bit prime (as src/Network/Vpn/Ipsec/IpsecCrypto.cpp has it), and RFC 2409's 1024-bit one (the size libvncserver and Vino use)
+# 2048-bit prime (as src/Crypto/Ffdh.cpp has it), and RFC 2409's 1024-bit one (the size libvncserver and Vino use)
 for bits in 2048 1024; do
   anon=$work/anon$bits
   rm -rf "$anon"; mkdir -p "$anon"
   python3 - "$anon/dh-params.pem" "$bits" <<'PY'
 import base64, re, sys
-src = open('src/Network/Vpn/Ipsec/IpsecCrypto.cpp').read()
+src = open('src/Crypto/Ffdh.cpp').read()
 body = re.search(r'kModp%s\[\d+\] = \{([^}]*)\}' % sys.argv[2], src).group(1)
 p = int.from_bytes(bytes(int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{2})', body)), 'big')
 def length(n): return bytes([n]) if n < 128 else bytes([0x81, n]) if n < 256 else bytes([0x82]) + n.to_bytes(2, 'big')

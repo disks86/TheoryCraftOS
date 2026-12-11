@@ -25,7 +25,7 @@
 //   session:    with both channels open a pad gets a HidPadChannel (its link is this host) and goes to the game controller service; any other device has its keyboard, consumer
 //               (media keys) and pointer reports decoded into a BluetoothHidKeyboard / BluetoothHidMouse that SystemInput takes up. Input reports are DATA|Input (0xA1) on the
 //               interrupt channel, the report id after the header when the map numbers its reports.
-//   output:     DATA|Output (0xA2) on the interrupt channel; GET_REPORT (feature) and SET_REPORT on the control channel, one transaction at a time, each answered by DATA|Feature
+//   output:     DATA|Output (0xA2) on the interrupt channel (a keyboard's LED report too, when the locks change); GET_REPORT (feature) and SET_REPORT on the control channel, one transaction at a time, each answered by DATA|Feature
 //               (0xA3) or a HANDSHAKE within 1 s (10 polls). HID_CONTROL VIRTUAL_CABLE_UNPLUG from the device deletes its bond and disconnects it.
 //   detach():   the pad's channel is detached and the keyboard and mouse leave the input system with their keys released.
 //
@@ -137,6 +137,7 @@ class HidpHost final : public IBluetoothProfile, public IInputDeviceSource {
   uint32_t input_reports() const { return input_reports_; }
   uint32_t malformed() const { return malformed_; }
   uint32_t unplugged() const { return unplugged_; }
+  uint32_t led_reports() const { return led_reports_; }   // LED output reports sent to keyboards
 
  private:
   struct Device;
@@ -162,7 +163,7 @@ class HidpHost final : public IBluetoothProfile, public IInputDeviceSource {
   UniquePointer<Device> devices_[kMaxDevices];          // (the adapter's thread only)
   kernel::Mutex mutex_;                                  // the input records (the adapter's thread and SystemInput's)
   InputRecord records_[kMaxDevices];
-  uint32_t sessions_ = 0, pads_ = 0, input_reports_ = 0, malformed_ = 0, unplugged_ = 0;
+  uint32_t sessions_ = 0, pads_ = 0, input_reports_ = 0, malformed_ = 0, unplugged_ = 0, led_reports_ = 0;
 };
 
 }  // namespace hardware

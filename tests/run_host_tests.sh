@@ -888,7 +888,7 @@ for t in "${WANTED[@]}"; do
                 src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Math/FloatMath.cpp src/Hardware/Keyboard/KeyCodes.cpp $remote_src src/Crypto/*.cpp \
                 src/Network/Tls/TlsKeys.cpp src/Network/Dns/AddressText.cpp src/Media/Zlib.cpp src/Hardware/VideoCodec/Software/Jpeg*.cpp \
                 src/Hardware/VideoCodec/ColorConvert.cpp $rdp_channel_deps $h264_dec ;;
-    VncTest) build_and_run VncTest tests/VncTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/FileSystemTypes.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/RemoteDesktop/Vnc/*.cpp \
+    VncTest) build_and_run VncTest tests/VncTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/FileSystemTypes.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/RemoteDesktop/Vnc/*.cpp src/Audio/Resampler.cpp src/Audio/AudioStream.cpp src/Audio/AudioMixer.cpp \
                 src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp src/Media/Zlib.cpp \
                 src/Hardware/VideoCodec/Software/Jpeg*.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/Keyboard/KeyCodes.cpp \
                 src/Network/ServerNetwork.cpp src/Network/Checksum.cpp src/Network/NetworkStack.cpp src/Network/NetworkStackIpv6.cpp src/Network/EgressQueue.cpp src/Network/NetworkStackSet.cpp src/Network/PhysicalRoute.cpp \

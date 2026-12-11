@@ -56,11 +56,31 @@ struct InputReport {
   uint32_t bytes() const { return (bits + 7) / 8; }
 };
 
+// A keyboard's LED output report: the first output report whose items have usages of the LED page (8), with those fields (Num Lock is usage 1,
+// Caps Lock 2, Scroll Lock 3; a variable field has a bit per usage, an array field's elements each name one LED that is lit) and the size of
+// the whole report, the other outputs of the same id (padding, Compose, Kana, other pages) included, which are sent as 0.
+struct LedReport {
+  static constexpr uint32_t kMaxFields = 4;
+  static constexpr uint16_t kUsageNumLock = 1, kUsageCapsLock = 2, kUsageScrollLock = 3;
+  bool present = false;
+  uint8_t id = 0;                       // 0: the device numbers its reports not at all
+  uint32_t bits = 0;                    // the report's size in bits (without the id)
+  InputField fields[kMaxFields];        // (InputField's layout: page 8, the usages, offset, size, count, logical range, variable)
+  uint32_t field_count = 0;
+  bool truncated = false;               // LED fields were left out
+  uint32_t bytes() const { return (bits + 7) / 8; }
+};
+
+// The data of an LED report (without the id) that lights the LEDs of `locks` (lock_key:: bits) and no others: `*length` bytes written to `out`.
+// False if there is no report, it has none of the three LEDs, or `out` is smaller than the report.
+[[nodiscard]] bool build_led_report(const LedReport& report, uint8_t locks, ByteView out, uint32_t* length);
+
 struct ReportMap {
   static constexpr uint32_t kMaxReports = 12;
   InputReport reports[kMaxReports];
   uint32_t report_count = 0;
   bool truncated = false;
+  LedReport leds;                       // the LED output report, if the map has one
   // The input report with this id, or null. (An id of 0 is the report of a device that uses none.)
   const InputReport* find(uint8_t id) const;
   const InputReport* find_application(uint16_t page, uint16_t usage) const;

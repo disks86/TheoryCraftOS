@@ -20,10 +20,30 @@
 // authentication, VeNCrypt (Plain, X509None, X509Vnc, X509Plain, and with anonymous TLS TLSNone, TLSVnc, TLSPlain) and the old anonymous "TLS"
 // type (18, Vino's and gtk-vnc's); the encodings Raw, CopyRect, RRE, Hextile, Zlib, ZRLE and Tight (with JPEG); the pseudo-encodings Cursor,
 // DesktopSize, ExtendedDesktopSize (with SetDesktopSize), LastRect, the Tight compression and quality levels, ExtendedMouseButtons (the back
-// and forward buttons), the Extended Clipboard (UTF-8 text), and QEMU's extended key event and LED state. See docs/RemoteDesktop.md.
+// and forward buttons), the Extended Clipboard (UTF-8 text), QEMU's extended key event, LED state and audio, and TigerVNC's Fence and
+// ContinuousUpdates. See docs/RemoteDesktop.md.
+//
+// Fence and ContinuousUpdates (rfbproto), used as TigerVNC's viewer uses them: both are asked for in SetEncodings. Once the server has said it
+// has continuous updates (its first EndOfContinuousUpdates) and the first update is in, they are enabled for the whole framebuffer, and from
+// then on the server sends what changes without being asked: no incremental FramebufferUpdateRequest is sent (only a full one after a resize,
+// which servers must still answer). A new desktop size enables them again for the new area; a hidden view disables them (and enables them when it
+// is shown again); a server that ends them unasked gets requests again. A fence from the server that asks for an answer is answered at once
+// with the same payload and the flags this end honours (BlockBefore, BlockAfter, SyncNext: the messages are decoded one after the other and the
+// answer goes before anything after the fence is read), its unknown flags cleared. This end sends fences of its own (Request|BlockBefore, an
+// 8-byte payload) after input and after each update while continuous updates run: their round trip is the latency (statistics()), and they
+// bound the input in flight: while more than kMaxInputInFlight bytes of input have gone out that the server has not confirmed taking (by
+// answering a later fence), pointer movements that change no button are folded into the latest one, which goes when the next answer comes.
+//
+// QEMU audio (settings().sound with a mixer in the environment, like RDP's "Play Remote Sound"): the pseudo-encoding is asked for; when the server
+// answers with its empty rectangle, the format (16-bit signed stereo at the mixer's rate) is set and capture enabled. The audio data goes to an
+// audio::AudioStream of the mixer; the end of a stream lets it play out.
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Network/RemoteDesktop/Vnc/VncDecoders.hpp"
+
+namespace audio {
+class AudioStream;
+}
 
 namespace network::remote {
 
@@ -33,6 +53,19 @@ constexpr int32_t kRaw = 0, kCopyRect = 1, kRre = 2, kHextile = 5, kZlib = 6, kT
 constexpr int32_t kCursor = -239, kDesktopSize = -223, kLastRect = -224, kExtendedDesktopSize = -308, kQemuExtendedKey = -258, kQemuLedState = -261;
 constexpr int32_t kExtendedMouseButtons = -316, kExtendedClipboard = static_cast<int32_t>(0xC0A1E5CEu);
 constexpr int32_t kCompressLevel0 = -256, kQualityLevel0 = -32;
+constexpr int32_t kQemuAudio = -259, kFence = -312, kContinuousUpdates = -313;
+// The Fence message's flags (rfbproto: ClientFence / ServerFence) and the most payload it carries.
+namespace fence {
+constexpr uint32_t kBlockBefore = 1u << 0, kBlockAfter = 1u << 1, kSyncNext = 1u << 2, kRequest = 1u << 31;
+constexpr uint32_t kKnown = kBlockBefore | kBlockAfter | kSyncNext;   // what this end honours when it answers
+constexpr uint32_t kMaxPayload = 64;
+}  // namespace fence
+// QEMU audio: the operations of the client and server messages (message 255, submessage 1) and the sample formats.
+namespace qemu_audio {
+constexpr uint16_t kEnable = 0, kDisable = 1, kSetFormat = 2;          // client
+constexpr uint16_t kEnd = 0, kBegin = 1, kData = 2;                    // server
+constexpr uint8_t kU8 = 0, kS8 = 1, kU16 = 2, kS16 = 3, kU32 = 4, kS32 = 5;
+}  // namespace qemu_audio
 // Security types.
 constexpr uint8_t kSecurityNone = 1, kSecurityVnc = 2, kSecurityTls = 18, kSecurityVencrypt = 19;
 constexpr uint32_t kVencryptPlain = 256, kVencryptTlsNone = 257, kVencryptTlsVnc = 258, kVencryptTlsPlain = 259, kVencryptX509None = 260,
@@ -54,9 +87,18 @@ class VncSession final : public RemoteSession {
   struct Statistics {
     uint64_t updates = 0, rectangles = 0;
     uint32_t encodings_seen = 0;   // bit n: encoding n of kEncodingBits arrived
+    uint64_t fences_answered = 0;  // the server's fence requests answered
+    uint64_t fence_round_trips = 0;// this end's fences the server answered
+    uint32_t round_trip_ms = 0;    // the last of those round trips
+    uint64_t pointer_coalesced = 0;// pointer movements folded into a later one (input flow control)
+    uint64_t audio_bytes = 0;      // QEMU audio data played
+    uint32_t audio_streams = 0;    // QEMU audio streams begun
   };
   static constexpr int32_t kEncodingBits[] = {vnc::kRaw, vnc::kCopyRect, vnc::kRre, vnc::kHextile, vnc::kZlib, vnc::kTight, vnc::kZrle, vnc::kCursor, vnc::kDesktopSize,
-                                              vnc::kExtendedDesktopSize, vnc::kLastRect, vnc::kQemuExtendedKey, vnc::kQemuLedState, vnc::kExtendedMouseButtons};
+                                              vnc::kExtendedDesktopSize, vnc::kLastRect, vnc::kQemuExtendedKey, vnc::kQemuLedState, vnc::kExtendedMouseButtons,
+                                              vnc::kQemuAudio};
+  // Input bytes that may be out unconfirmed before pointer movements are folded together (with fences).
+  static constexpr uint64_t kMaxInputInFlight = 2048;
   Statistics statistics() const;
   // The RFB version agreed (3, 7 or 8 for 3.3, 3.7, 3.8) and the security type used (with VeNCrypt's subtype); 0 before.
   uint32_t minor_version() const { return __atomic_load_n(&minor_, __ATOMIC_ACQUIRE); }
@@ -67,6 +109,11 @@ class VncSession final : public RemoteSession {
   // (the clipboard goes as UTF-8).
   bool extended_mouse_buttons() const { return __atomic_load_n(&extended_buttons_, __ATOMIC_ACQUIRE); }
   bool extended_clipboard() const { return __atomic_load_n(&extended_clipboard_, __ATOMIC_ACQUIRE); }
+  // The server sent a fence (it has the extension); it said it has continuous updates; they are on now; its QEMU audio was enabled.
+  bool fence_supported() const { return __atomic_load_n(&fence_supported_, __ATOMIC_ACQUIRE); }
+  bool continuous_updates_supported() const { return __atomic_load_n(&continuous_supported_, __ATOMIC_ACQUIRE); }
+  bool continuous_updates() const { return __atomic_load_n(&continuous_on_, __ATOMIC_ACQUIRE); }
+  bool audio_enabled() const { return __atomic_load_n(&audio_enabled_, __ATOMIC_ACQUIRE); }
 
  private:
   enum class Outcome : uint8_t { Ok, Retry, Fail };
@@ -77,6 +124,7 @@ class VncSession final : public RemoteSession {
 
   void protocol_main() override;
   bool send_input(const InputEvent& event) override;
+  bool send_input_event(const InputEvent& event);
   bool send_clipboard(StringView text) override;
   bool protocol_can_resize() const override { return __atomic_load_n(&can_resize_, __ATOMIC_ACQUIRE); }
 
@@ -118,6 +166,16 @@ class VncSession final : public RemoteSession {
   bool fill(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t argb);
 
   bool request_update(bool incremental);
+  bool server_fence();
+  bool end_of_continuous_updates();
+  bool qemu_server_message();
+  void open_audio_stream();
+  bool enable_audio();
+  bool send_fence(uint32_t flags, ConstByteView payload);
+  bool send_latency_fence();
+  bool enable_continuous(bool enable);
+  bool write_input(ConstByteView data);
+  bool flush_held_pointer();
   bool send_key(uint32_t keysym, uint32_t qemu_keycode, bool down);
   bool send_pointer(int32_t x, int32_t y, uint8_t mask, uint8_t extended = 0);
   bool send_desktop_size(uint32_t width, uint32_t height);
@@ -150,6 +208,25 @@ class VncSession final : public RemoteSession {
   vnc::ClipboardCaps server_clipboard_;
   ByteBuffer local_clipboard_;
   bool have_local_clipboard_ = false;
+  // Fence and ContinuousUpdates: asked for; (atomic) the server has them; they are on, for this area; the EndOfContinuousUpdates still to come
+  // for this end's disables; the server ended them unasked (they are not enabled again).
+  bool asked_fence_ = false, asked_continuous_ = false, fence_supported_ = false, continuous_supported_ = false, continuous_on_ = false;
+  bool continuous_refused_ = false;
+  uint32_t pending_ends_ = 0;
+  uint16_t region_width_ = 0, region_height_ = 0;
+  // This end's fence in flight: its number, when it went, and how much input had gone before it. The input sent, and how much of it the
+  // server has confirmed (by answering a fence sent after it).
+  bool fence_out_ = false;
+  uint32_t fence_sequence_ = 0;
+  uint64_t fence_sent_ms_ = 0, fence_input_mark_ = 0;
+  uint64_t input_bytes_ = 0, input_confirmed_ = 0;
+  // A pointer movement held back by the flow control (sent with the next fence answer, or before any other input).
+  bool pointer_held_ = false;
+  int32_t held_x_ = 0, held_y_ = 0;
+  uint8_t held_mask_ = 0, held_extended_ = 0, extended_sent_ = 0;
+  // QEMU audio: asked for, (atomic) enabled, the stream it plays into.
+  bool asked_audio_ = false, audio_enabled_ = false;
+  SharedPointer<audio::AudioStream> audio_stream_;
   uint32_t pressed_keysym_[256] = {};    // what a key's press sent, for its release
   uint32_t colour_map_[256] = {};
   mutable kernel::Mutex stats_mutex_;

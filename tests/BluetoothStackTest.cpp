@@ -824,7 +824,9 @@ static void test_service_stack() {
 // A keyboard with report id 1 and a mouse with report id 2, as one descriptor.
 static const uint8_t kKeyboardMouseMap[] = {
     0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x85, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
-    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
+    0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
+    // the LEDs: an output report (id 1), Num Lock to Kana in bits 0 to 4, then 3 bits of padding
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x91, 0x02, 0x95, 0x01, 0x75, 0x03, 0x91, 0x01, 0xC0,
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03,
     0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08,
     0x95, 0x03, 0x81, 0x06, 0xC0, 0xC0};
@@ -948,6 +950,56 @@ static void test_hid_descriptor() {
       for (uint32_t i = 0; i < m.report_count; ++i) { ConsumerDecoder d; d.init(m.reports[i]); d.decode(ConstByteView(down, 1), &ck); d.decode(ConstByteView(all, 1), &ck); }
     }
   }
+  // the LED output report: where the three lock LEDs are, and the report that lights them
+  {
+    CHECK(map.leds.present && map.leds.id == 1 && map.leds.bits == 8 && map.leds.field_count == 1 && !map.leds.truncated);
+    CHECK(map.leds.fields[0].usage_min == 1 && map.leds.fields[0].usage_max == 5 && map.leds.fields[0].bit_offset == 0 && map.leds.fields[0].variable);
+    uint8_t out[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+    uint32_t n = 0;
+    CHECK(build_led_report(map.leds, lock_key::kNumLock | lock_key::kCapsLock, ByteView(out), &n) && n == 1 && out[0] == 0x03 && out[1] == 0xFF);
+    CHECK(build_led_report(map.leds, lock_key::kScrollLock, ByteView(out), &n) && n == 1 && out[0] == 0x04);
+    CHECK(build_led_report(map.leds, 0, ByteView(out), &n) && n == 1 && out[0] == 0x00);
+    CHECK(!build_led_report(map.leds, 0, ByteView(out, 0), &n) && n == 0);
+    CHECK(!build_led_report(LedReport(), lock_key::kAll, ByteView(out), &n));
+    // no ids; another output (8 bits) before the LEDs in the report, the LEDs named one by one (Caps Lock first), a second LED field as an
+    // array (two 2-bit elements naming usages 1 to 3), and an LED item of another page's report that does not count
+    const uint8_t leds[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02,
+                            0x05, 0x0C, 0x75, 0x08, 0x95, 0x01, 0x91, 0x02,                                     // (an output of the consumer page first)
+                            0x05, 0x08, 0x09, 0x02, 0x09, 0x01, 0x75, 0x01, 0x95, 0x02, 0x91, 0x02,             // Caps Lock, Num Lock
+                            0x19, 0x01, 0x29, 0x03, 0x15, 0x01, 0x25, 0x03, 0x75, 0x02, 0x95, 0x02, 0x91, 0x00, // the array
+                            0x75, 0x02, 0x95, 0x01, 0x91, 0x01, 0xC0};                                          // (padding)
+    ReportMap lm;
+    CHECK(parse_report_map(ConstByteView(leds, sizeof leds), &lm) && lm.leds.present && lm.leds.id == 0 && lm.leds.bits == 16 && lm.leds.field_count == 3);
+    CHECK(build_led_report(lm.leds, lock_key::kCapsLock | lock_key::kScrollLock, ByteView(out), &n) && n == 2 && out[0] == 0x00 && out[1] == (0x01 | (0x02 << 2) | (0x03 << 4)));
+    CHECK(build_led_report(lm.leds, lock_key::kNumLock, ByteView(out), &n) && n == 2 && out[1] == (0x02 | (0x01 << 2)));
+    // a map whose LED items name none of the three (Compose and Kana only): no report to build
+    const uint8_t kana[] = {0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x08, 0x19, 0x04, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x91, 0x02, 0xC0};
+    ReportMap km;
+    parse_report_map(ConstByteView(kana, sizeof kana), &km);
+    CHECK(km.leds.present && !build_led_report(km.leds, lock_key::kAll, ByteView(out), &n));
+    // cut and flipped: the report built never runs past its buffer, and never past the report's size
+    for (size_t cut = 0; cut <= sizeof leds; ++cut) {
+      ReportMap m;
+      parse_report_map(ConstByteView(leds, cut), &m);
+      uint8_t buffer[64];
+      uint32_t length = 0;
+      if (build_led_report(m.leds, lock_key::kAll, ByteView(buffer), &length)) CHECK(length == m.leds.bytes() && length <= sizeof buffer);
+    }
+    for (const uint8_t* source : {leds, kKeyboardMouseMap}) {
+      const size_t size = source == leds ? sizeof leds : sizeof kKeyboardMouseMap;
+      for (size_t bit = 0; bit < size * 8; ++bit) {
+        uint8_t flipped[sizeof kKeyboardMouseMap > sizeof leds ? sizeof kKeyboardMouseMap : sizeof leds];
+        memcpy(flipped, source, size);
+        flipped[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+        ReportMap m;
+        parse_report_map(ConstByteView(flipped, size), &m);
+        uint8_t buffer[8];
+        uint32_t length = 0;
+        for (uint8_t locks = 0; locks <= lock_key::kAll; ++locks)
+          if (build_led_report(m.leds, locks, ByteView(buffer), &length)) CHECK(length == m.leds.bytes() && length <= sizeof buffer);
+      }
+    }
+  }
   // a huge report size and count do not wrap
   const uint8_t huge[] = {0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x75, 0xFF, 0x96, 0xFF, 0xFF, 0x81, 0x02, 0x75, 0x20, 0x95, 0xFF, 0x81, 0x02, 0xC0};
   ReportMap hm;
@@ -997,6 +1049,7 @@ static void build_hid_database(Peripheral& per, bool report_protocol, bool boot_
   if (boot_keyboard) {
     per.add_characteristic(46, gatt::kPropRead | gatt::kPropNotify, Uuid::from16(0x2A22), Bytes(8, 0), true);
     per.add_cccd(48);
+    per.add_characteristic(49, gatt::kPropRead | gatt::kPropWrite | gatt::kPropWriteWithoutResponse, Uuid::from16(0x2A32), Bytes{0xFF}, true, true);   // boot keyboard output (LEDs)
   }
 }
 
@@ -1061,6 +1114,16 @@ static void test_hid_end_to_end() {
     w.p->notify(44, Bytes{1});
     w.adapter->poll();
     CHECK(w.sink.drain_keys().empty());
+    // the LEDs: the system's lock state (Num Lock on) went to the LED output report's characteristic (without the id); a change goes too
+    w.adapter->poll();
+    const uint32_t led_reports = w.hogp.led_reports();
+    CHECK(led_reports >= 1);
+    w.sink.keyboards.set_locks(lock_key::kCapsLock | lock_key::kScrollLock);
+    w.adapter->poll();
+    CHECK(w.p->attr(44)->value == Bytes{0x06} && w.hogp.led_reports() == led_reports + 1);
+    w.sink.keyboards.set_locks(lock_key::kNumLock);
+    w.adapter->poll();
+    CHECK(w.p->attr(44)->value == Bytes{0x01} && w.hogp.led_reports() == led_reports + 2);
     // a key held when the link drops is released
     w.p->notify(36, Bytes{0, 0, 0x07, 0, 0, 0, 0, 0});
     w.adapter->poll();
@@ -1108,6 +1171,11 @@ static void test_hid_end_to_end() {
     w.adapter->poll();
     std::vector<KeyEvent> keys = w.sink.drain_keys();
     CHECK(keys.size() == 2 && keys[0].usage == 0xE0 && keys[1].usage == 0x1E);
+    // the LEDs: the boot keyboard's output report, one byte (Num Lock from the start, then Caps Lock and Scroll Lock)
+    CHECK(w.p->attr(50)->value == Bytes{0x01} && w.hogp.led_reports() == 1);
+    w.sink.keyboards.set_locks(lock_key::kCapsLock | lock_key::kScrollLock);
+    w.adapter->poll();
+    CHECK(w.p->attr(50)->value == Bytes{0x06} && w.hogp.led_reports() == 2);
   }
   {   // refusals and failures
     HidWorld w;

@@ -20,6 +20,17 @@
 
 namespace hardware {
 
+bool VirtioKeyboard::initialize() {
+  if (!device_.initialize() || device_.kind() != VirtioInputKind::Keyboard) return false;
+  set_locks(locks());   // the LEDs show the system's lock state from the start
+  return true;
+}
+
+bool VirtioKeyboard::write_leds(uint8_t locks) {
+  if (!device_.has_leds()) return true;   // (a device without LEDs, or without a status queue)
+  return device_.set_leds(locks & lock_key::kNumLock, locks & lock_key::kCapsLock, locks & lock_key::kScrollLock);
+}
+
 void VirtioKeyboard::fetch() {
   VirtioInputEvent e;
   while (device_.next_event(&e)) {
