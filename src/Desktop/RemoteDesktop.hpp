@@ -36,6 +36,7 @@
 #include "Desktop/CredentialsDialog.hpp"
 #include "Desktop/RemoteDesktopSettings.hpp"
 #include "Desktop/RemoteProgramDialog.hpp"
+#include "Desktop/RemotePrintDialog.hpp"
 #include "Desktop/RemoteScreenScaler.hpp"
 #include "Desktop/TransferDialogs.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -49,6 +50,7 @@
 #include "Gui/NoticeDialog.hpp"
 #include "Gui/Windows/Frame.hpp"
 #include "Kernel/Sync.hpp"
+#include "Network/RemoteDesktop/EasyPrint.hpp"
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 
 namespace network::remote::rdp {
@@ -237,6 +239,9 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   gui::MessageDialog& clear_recent_question() { return clear_question_; }
   gui::ScrollBar& horizontal_scroll_bar() { return hscroll_; }
   gui::ScrollBar& vertical_scroll_bar() { return vscroll_; }
+  // Easy Print: the questions remote programs ask about this computer's printers, and the dialog that shows them (process_events()).
+  network::remote::PrintPrompts& print_prompts() { return print_prompts_; }
+  RemotePrintDialog& print_dialog() { return print_dialog_; }
   bool clipboard_shared() const { return share_clipboard_; }
   bool view_only() const { return view_only_; }
   bool sound_played() const { return play_sound_; }
@@ -292,6 +297,10 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void update_status();
   void update_scroll();
   void show_question();
+  // Easy Print: the printing preferences a remote program asked for, one dialog at a time (the others wait their turn in print_prompts_).
+  void process_print_prompts();
+  static void on_print_dialog_done(void* self, gui::Control&);
+  static void on_print_prompts(void* self);
   void say(StringView text);
   kernel::Clipboard* clipboard_to_use();
   // Asks the session for a remote desktop the size of the view, when it can change it and the view changed.
@@ -321,6 +330,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   gui::ScrollBar hscroll_, vscroll_;
   CredentialsDialog credentials_;
   ServerIdentityDialog identity_;
+  network::remote::PrintPrompts print_prompts_;
+  RemotePrintDialog print_dialog_;
   gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *reconnect_item_ = nullptr, *clipboard_item_ = nullptr, *view_only_item_ = nullptr,
                 *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr, *smart_cards_item_ = nullptr, *ports_item_ = nullptr,
                 *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr, *actual_size_item_ = nullptr,

@@ -37,6 +37,7 @@ class RdpDevices;
 class GraphicsPipeline;
 class IGraphicsOutput;
 class RailChannel;
+class XpsPrinting;
 
 // What a channel's code needs of the session.
 class IChannelHost {
@@ -129,6 +130,8 @@ class RdpChannelSet final : private IChannelHost {
   GraphicsPipeline* graphics() { return graphics_.get(); }
   // RemoteApp's channel ("rail", MS-RDPERP), made when the settings have a RemoteApp model (null otherwise).
   RailChannel* rail() { return rail_.get(); }
+  // Easy Print's channels ("TSVCTKT", "XPSRD", MS-RDPEXPS), made when printers are offered and the environment has an Easy Print driver.
+  XpsPrinting* xps() { return xps_.get(); }
 
  private:
   struct Static {
@@ -168,6 +171,7 @@ class RdpChannelSet final : private IChannelHost {
   UniquePointer<RdpAudioInput> microphone_;
   UniquePointer<RdpDevices> devices_;
   UniquePointer<RailChannel> rail_;
+  UniquePointer<XpsPrinting> xps_;   // (after devices_, whose printers it uses: gone first)
 };
 
 }  // namespace network::remote::rdp

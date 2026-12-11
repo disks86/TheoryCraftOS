@@ -75,6 +75,9 @@ class RemoteApps;
 
 namespace network::remote {
 
+class IEasyPrintDriver;
+class PrintPrompts;
+
 enum class Protocol : uint8_t { Rdp, Vnc };
 constexpr uint16_t kRdpPort = 3389, kVncPort = 5900;
 const char* protocol_name(Protocol protocol);   // "RDP", "VNC"
@@ -212,6 +215,7 @@ struct SessionEnvironment {
   IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
   smartcard::SmartCardManager* smart_cards = nullptr;   // the smart-card readers offered to the remote computer (and for smart-card sign-in)
   IRedirectedPorts* ports = nullptr;             // the serial and parallel ports offered to the remote computer
+  IEasyPrintDriver* easy_print = nullptr;        // RDP's Easy Print: the printers are offered for XPS too, rendered here (EasyPrint.hpp)
 };
 
 // What a session is started with. Strings are copied by start().
@@ -235,6 +239,8 @@ struct SessionSettings {
   // RDP: run one program of the remote computer as windows of this desktop (RemoteApp, MS-RDPERP: Rdp/RdpRail.hpp) instead of showing its
   // desktop. The model holds the program to start and the windows; it must outlive the session (null: the remote desktop).
   rdp::RemoteApps* remote_apps = nullptr;
+  // Where Easy Print's dialogs go (a printer's properties, a document's settings: EasyPrint.hpp); null: none can be shown.
+  PrintPrompts* print_prompts = nullptr;
   bool ports = false;                  // offer this computer's serial ports as COMn and parallel ports as LPTn (the ports)
 };
 

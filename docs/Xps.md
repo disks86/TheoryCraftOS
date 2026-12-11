@@ -73,10 +73,13 @@ range, resolution, copies, toner saving and halftone, the rest from the ticket.
 
 ### Remote Desktop
 
-Redirected RDP printers are still announced with the PostScript and PCL class drivers, without
-`RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`. Easy Print (the XPS mode) also needs the client end of MS-RDPEXPS (the `TSVCTKT` and `XPSRD`
-dynamic channels, through which the server's Easy Print driver asks the client's driver for print capabilities and converts print
-tickets and DEVMODEs), which is not written yet, so the whole XPS path cannot work and the flag is not set.
+Remote Desktop Easy Print prints a server program's XPS documents on this computer's printers ([RemoteDesktop.md](RemoteDesktop.md)).
+`XpsPrintDriver.*` is the printer driver the server's Easy Print driver talks to over MS-RDPEXPS: `PrintDriver` turns a printer's
+`hardware::PrinterInfo` into the settings it offers (`DriverSettings`: paper, orientation, copies, duplex, colour, resolution, source,
+draft), writes and reads DEVMODEW (with `DrvConvertDevMode`'s modes), answers every DeviceCapabilities index, and writes and reads Print
+Schema PrintTickets and PrintCapabilities (its own options, such as Tray 2 and the resolutions, in
+`http://schemas.theorycraftos.org/printing/2026/driver`, which `XpsPrintTicket` also reads). `XpsEasyPrint.*` puts it behind
+`network::remote::IEasyPrintDriver` and prints a job with `build_xps_job` and the job's own ticket.
 
 ## Tests
 
@@ -87,5 +90,7 @@ spread and interpolation, canvases (group opacity, clips, transforms, opacity ma
 glyphs (plain and obfuscated fonts, indices, offsets, cluster maps, right to left, simulations, sideways) with the bundled sans face,
 ContextColor through a gray profile, print tickets, banded drawing, and damaged input (the package and each XML part cut short or with
 bits flipped, tickets, profiles). The printing half decodes the PCL and PostScript jobs it builds (PackBits rows, ASCII85 and
-RunLength images) and checks the dots, the PJL and the page device. `tests/PrinterTest.cpp` checks the streamed raster pages, two-sided
+RunLength images) and checks the dots, the PJL and the page device. The driver tests check the DEVMODE's members at their offsets,
+its round trip, conversion and every truncation and flipped bit of it, DeviceCapabilities, tickets in UTF-8 and both UTF-16 orders, and
+the capabilities document. `tests/PrinterTest.cpp` checks the streamed raster pages, two-sided
 and colour jobs, the row halftoner and `SystemPrintService::print_xps`.

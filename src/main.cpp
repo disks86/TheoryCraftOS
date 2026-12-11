@@ -97,6 +97,7 @@
 #include "WebGl/AccelConformance.hpp"
 #include "Graphics/Logo/Logo.hpp"
 #include "Utility/AllocatedView.hpp"
+#include "Document/Xps/XpsEasyPrint.hpp"
 #include "Desktop/AppMan/HttpNetwork.hpp"
 #include "Network/Vpn/EndpointInfo.hpp"
 #include "Network/Vpn/VpnService.hpp"
@@ -2838,6 +2839,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     remote_environment.capture = capture_hub.get();
     remote_environment.files = &explorer_files.file_system();
     remote_environment.printers = &remote_printers;
+    // Easy Print: redirected printers take XPS documents from the server's programs, rendered here for the printer (src/Document/Xps).
+    document::xps::EasyPrintDriver easy_print(shared_allocator);
+    remote_environment.easy_print = &easy_print;
     remote_environment.smart_cards = smartcard::system_smart_cards();
     desktop.set_remote_environment(&remote_environment);
 
