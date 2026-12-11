@@ -20,12 +20,15 @@
 // big", IPv4 fragments), MS-CHAPv2 against RFC 2759 and RFC 3079, the tunnel interface carrying TCP and UDP between two network stacks,
 // and NetworkStackSet's routing while a VPN is up (full and split tunnels, excluded ranges, the kill switch, DNS).
 #include <algorithm>
+#include <random>
 #include <cstdio>
 #include "Network/Checksum.hpp"
 #include "Network/NetworkStackSet.hpp"
 #include "Crypto/Rc4.hpp"
+#include "Network/Vpn/DhcpInform.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
+#include "VpnDhcpServer.hpp"
 #include "VpnHarness.hpp"
 
 using namespace network;
@@ -590,8 +593,198 @@ static void test_tunnel_addresses() {
   CHECK(copy.address_count() == t.address_count() && copy.address_at(9) == t.address_at(9));
 }
 
+
+// ---------------------------------------------------------------- DHCPINFORM through a tunnel (DhcpInform.hpp)
+
+static uint16_t ones_sum(const uint8_t* p, size_t n, uint32_t sum = 0) { return DhcpInformServer::sum16(p, n, sum); }
+
+static void test_dhcp_inform() {
+  using State = DhcpInformClient::State;
+  const Ipv4Address me = Ipv4Address::make(10, 99, 0, 2);
+  TestRandom random{77};
+  DhcpInformClient client;
+  uint8_t packet[DhcpInformClient::kMaxPacket];
+  CHECK(client.state() == State::Idle && client.poll(0, ByteView(packet)) == 0);
+  client.start(me, "tcos", random, 1000);
+  uint32_t n = client.poll(1000, ByteView(packet));
+  CHECK(n > 300 && client.state() == State::Waiting && client.transmissions() == 1);
+  // The IPv4 and UDP headers: from the tunnel address to the broadcast address, port 68 to 67, both checksums right.
+  CHECK(packet[0] == 0x45 && uint32_t((packet[2] << 8) | packet[3]) == n && packet[8] == 128 && packet[9] == 17);
+  CHECK(ones_sum(packet, 20) == 0xFFFF);
+  CHECK(packet[12] == 10 && packet[13] == 99 && packet[14] == 0 && packet[15] == 2 && packet[16] == 255 && packet[19] == 255);
+  CHECK(((packet[20] << 8) | packet[21]) == 68 && ((packet[22] << 8) | packet[23]) == 67 && uint32_t((packet[24] << 8) | packet[25]) == n - 20);
+  {
+    const uint8_t pseudo[12] = {10, 99, 0, 2, 255, 255, 255, 255, 0, 17, static_cast<uint8_t>((n - 20) >> 8), static_cast<uint8_t>(n - 20)};
+    CHECK(ones_sum(packet + 20, n - 20, ones_sum(pseudo, 12)) == 0xFFFF);
+  }
+  // The DHCP message, as Windows' RAS client sends it.
+  const uint8_t* m = packet + 28;
+  CHECK(m[0] == 1 && m[1] == 8 && m[2] == 6 && m[3] == 0 && m[10] == 0 && m[11] == 0);   // op, htype 8, hlen 6, hops; flags 0
+  CHECK(m[12] == 10 && m[13] == 99 && m[14] == 0 && m[15] == 2);                          // ciaddr
+  CHECK(m[28] == 0x00 && m[29] == 0x53 && m[30] == 0x45 && m[31] == 0 && m[32] == 0 && m[33] == 0);
+  CHECK(m[236] == 0x63 && m[237] == 0x82 && m[238] == 0x53 && m[239] == 0x63);
+  std::vector<std::vector<uint8_t>> options(256);
+  std::vector<uint8_t> codes;
+  for (size_t i = 240; i < n - 28 && m[i] != 255;) {
+    if (m[i] == 0) { ++i; continue; }
+    codes.push_back(m[i]);
+    options[m[i]].assign(m + i + 2, m + i + 2 + m[i + 1]);
+    i += 2 + m[i + 1];
+  }
+  CHECK((codes == std::vector<uint8_t>{53, 61, 12, 60, 55}));
+  CHECK(std::string(options[12].begin(), options[12].end()) == "tcos");
+  CHECK((options[53] == std::vector<uint8_t>{8}));
+  CHECK((options[61] == std::vector<uint8_t>{8, 0x00, 0x53, 0x45, 0, 0, 0}));
+  CHECK(std::string(options[60].begin(), options[60].end()) == "MSFT 5.0");
+  CHECK((options[55] == std::vector<uint8_t>{6, 44, 43, 1, 249, 15, 121, 33, 119}));
+
+  // Retransmissions: about 4, 8, 16, 32 and 64 seconds apart (a second either way), then it gives up.
+  uint64_t now = 1000, last = 1000;
+  const uint64_t base[] = {4000, 8000, 16000, 32000, 64000};
+  for (int k = 0; k < 4; ++k) {
+    const uint64_t due = client.next_due_ms();
+    CHECK(due >= last + base[k] - 1000 && due <= last + base[k] + 1000);
+    CHECK(client.poll(due - 1, ByteView(packet)) == 0);
+    now = due;
+    CHECK(client.poll(now, ByteView(packet)) > 300 && client.transmissions() == uint32_t(k + 2));
+    CHECK(uint64_t((packet[28 + 8] << 8) | packet[28 + 9]) == (now - 1000) / 1000);   // secs since the first
+    last = now;
+  }
+  const uint64_t final_due = client.next_due_ms();
+  CHECK(final_due >= last + 63000 && final_due <= last + 65000);
+  CHECK(client.poll(final_due, ByteView(packet)) == 0 && client.state() == State::NoAnswer);
+
+  // An answer from the RRAS-like server: option 249's routes, option 6, 15 (with Windows' NUL) and 119.
+  DhcpInformServer server;
+  server.routes = {{10, 20, 0, 0, 16}, {172, 16, 0, 0, 12, 10, 99, 0, 1}, {192, 0, 2, 9, 32}};
+  server.dns = {{10, 20, 0, 53}, {10, 20, 0, 54}};
+  server.domain = "corp.example";
+  server.search = {"corp.example", "lab.corp.example"};
+  client.start(me, "tcos", random, 0);
+  n = client.poll(0, ByteView(packet));
+  std::vector<uint8_t> reply;
+  CHECK(server.handle(packet, n, &reply) && server.informs == 1 && !reply.empty());
+  std::vector<uint8_t> good = reply;
+  // other packets are not this client's: another transaction, another port, another address
+  std::vector<uint8_t> other = reply;
+  other[28 + 4] ^= 1;
+  CHECK(!client.take(ConstByteView(other.data(), other.size())));
+  other = reply;
+  other[23] = 69;
+  CHECK(!client.take(ConstByteView(other.data(), other.size())));
+  other = reply;
+  other[19] = 7;   // to 10.99.0.7 (the IP checksum is now wrong too)
+  CHECK(!client.take(ConstByteView(other.data(), other.size())));
+  // a broken UDP checksum: this transaction's, so taken away from the stack, but left out
+  other = reply;
+  other[28 + 300] ^= 0xFF;
+  CHECK(client.take(ConstByteView(other.data(), other.size())) && client.state() == State::Waiting && !client.rejected().empty());
+  CHECK(client.take(ConstByteView(reply.data(), reply.size())) && client.state() == State::Answered && client.rejected().empty());
+  const DhcpInformResult& r = client.result();
+  CHECK(r.route_source == DhcpInformResult::RouteSource::Classless249 && r.route_count == 3 && r.routes_dropped == 0);
+  CHECK(r.routes[0].destination.address.ipv4 == Ipv4Address::make(10, 20, 0, 0) && r.routes[0].destination.length == 16);
+  CHECK(r.routes[1].destination.length == 12 && r.routes[1].router == Ipv4Address::make(10, 99, 0, 1));
+  CHECK(r.routes[2].destination.address.ipv4 == Ipv4Address::make(192, 0, 2, 9) && r.routes[2].destination.length == 32);
+  CHECK(r.dns_count == 2 && r.dns[0] == Ipv4Address::make(10, 20, 0, 53) && r.dns[1] == Ipv4Address::make(10, 20, 0, 54));
+  CHECK(str(r.domain_view()) == "corp.example" && r.server == Ipv4Address::make(10, 99, 0, 1));
+  CHECK(r.search_bytes == 13 + 17 && std::string(r.search) == "corp.example" && std::string(r.search + 13) == "lab.corp.example");
+  CHECK(client.take(ConstByteView(reply.data(), reply.size())) && client.state() == State::Answered);   // a copy: taken, the first stands
+
+  // Both 121 and 249: the one that comes last counts (Windows Vista and later); the test server sends 121 first.
+  server.send_121 = true;
+  server.routes = {{10, 30, 0, 0, 16}};
+  client.start(me, "tcos", random, 0);
+  n = client.poll(0, ByteView(packet));
+  CHECK(server.handle(packet, n, &reply) && client.take(ConstByteView(reply.data(), reply.size())) && client.state() == State::Answered);
+  CHECK(client.result().route_source == DhcpInformResult::RouteSource::Classless249 && client.result().route_count == 1);
+  // 121 alone
+  server.send_249 = false;
+  client.start(me, "tcos", random, 0);
+  n = client.poll(0, ByteView(packet));
+  CHECK(server.handle(packet, n, &reply) && client.take(ConstByteView(reply.data(), reply.size())));
+  CHECK(client.result().route_source == DhcpInformResult::RouteSource::Classless121 && client.result().routes[0].destination.length == 16);
+  server.send_249 = true;
+  server.send_121 = false;
+
+  // An invalid option 249 discards the whole message ([MS-DHCPE] 3.1.5.2): the client goes on waiting.
+  server.raw_249 = {24, 10, 40};   // cut short
+  client.start(me, "tcos", random, 0);
+  n = client.poll(0, ByteView(packet));
+  CHECK(server.handle(packet, n, &reply) && client.take(ConstByteView(reply.data(), reply.size())));
+  CHECK(client.state() == State::Waiting && str(client.rejected()).find("249") != std::string::npos);
+  server.raw_249.clear();
+
+  // read_ack on its own: 249 then 121 takes 121; option 33 counts only without classless routes; a DHCPNAK is no answer.
+  {
+    uint8_t msg[600];
+    const auto make = [&](std::initializer_list<std::vector<uint8_t>> opts, uint8_t type) {
+      ByteWriter w{ByteView(msg)};
+      dhcp::RequestHeader h;
+      h.xid = 42;
+      h.htype = 8;
+      h.chaddr = ConstByteView(DhcpInformClient::kHardwareAddress);
+      (void)dhcp::write_request_header(w, h);
+      msg[0] = dhcp::kBootReply;
+      const uint8_t t[] = {type};
+      dhcp::write_option(w, dhcp::kOptionMessageType, ConstByteView(t));
+      for (const auto& o : opts) dhcp::write_option(w, o[0], ConstByteView(o.data() + 1, o.size() - 1));
+      dhcp::finish_message(w);
+      return ConstByteView(msg, w.position());
+    };
+    DhcpInformResult res;
+    const char* why = "";
+    CHECK(DhcpInformClient::read_ack(make({{249, 8, 10, 0, 0, 0, 0}, {121, 16, 10, 9, 0, 0, 0, 0}}, dhcp::kAck), 42, &res, &why));
+    CHECK(res.route_source == DhcpInformResult::RouteSource::Classless121 && res.route_count == 1 && res.routes[0].destination.length == 16);
+    CHECK(DhcpInformClient::read_ack(make({{33, 10, 0, 0, 0, 10, 99, 0, 1}, {249, 8, 11, 0, 0, 0, 0}}, dhcp::kAck), 42, &res, &why));
+    CHECK(res.route_source == DhcpInformResult::RouteSource::Classless249 && res.route_count == 1);
+    CHECK(DhcpInformClient::read_ack(make({{33, 10, 0, 0, 0, 10, 99, 0, 1}, {3, 10, 99, 0, 1}}, dhcp::kAck), 42, &res, &why));
+    CHECK(res.route_source == DhcpInformResult::RouteSource::Classful33 && res.route_count == 1 && res.routes[0].destination.length == 8);
+    CHECK(!DhcpInformClient::read_ack(make({}, dhcp::kNak), 42, &res, &why) && std::string(why).find("DHCPACK") != std::string::npos);
+    CHECK(!DhcpInformClient::read_ack(make({}, dhcp::kAck), 43, &res, &why));
+    // a malformed option 6 or 119 is left out, the rest used
+    CHECK(DhcpInformClient::read_ack(make({{6, 10, 0, 0}, {119, 3, 'a', 'b'}, {15, 'x', '.', 'y'}}, dhcp::kAck), 42, &res, &why));
+    CHECK(res.dns_count == 0 && res.search_bytes == 0 && str(res.domain_view()) == "x.y");
+  }
+
+  // Cut and bit-flipped answers through take(): never a fault, and anything taken as the answer is sound.
+  std::mt19937 rng(2131);
+  for (int round = 0; round < 3000; ++round) {
+    std::vector<uint8_t> copy = good;
+    const int flips = 1 + int(rng() % 3);
+    for (int f = 0; f < flips; ++f) copy[28 + rng() % (copy.size() - 28)] ^= static_cast<uint8_t>(1u << (rng() % 8));
+    if (round % 3 == 0) copy.resize(rng() % (copy.size() + 1));
+    // (the IP header kept whole and its checksum right, so the flips reach DHCP; the UDP checksum is cleared so they are read)
+    if (copy.size() >= 28) {
+      const uint16_t total = static_cast<uint16_t>(copy.size());
+      copy[2] = static_cast<uint8_t>(total >> 8), copy[3] = static_cast<uint8_t>(total);
+      copy[10] = copy[11] = 0;
+      const uint16_t hs = static_cast<uint16_t>(~ones_sum(copy.data(), 20));
+      copy[10] = static_cast<uint8_t>(hs >> 8), copy[11] = static_cast<uint8_t>(hs);
+      copy[26] = copy[27] = 0;
+      const uint16_t ulen = static_cast<uint16_t>(copy.size() - 20);
+      copy[24] = static_cast<uint8_t>(ulen >> 8), copy[25] = static_cast<uint8_t>(ulen);
+    }
+    client.start(me, "tcos", random, 0);
+    (void)client.poll(0, ByteView(packet));
+    // (the transaction ID differs per start: put this one's in)
+    if (copy.size() >= 28 + 8) {
+      const uint32_t xid = client.transaction();
+      copy[28 + 4] = static_cast<uint8_t>(xid >> 24), copy[28 + 5] = static_cast<uint8_t>(xid >> 16), copy[28 + 6] = static_cast<uint8_t>(xid >> 8),
+      copy[28 + 7] = static_cast<uint8_t>(xid);
+    }
+    (void)client.take(ConstByteView(copy.data(), copy.size()));
+    if (client.state() == State::Answered) {
+      const DhcpInformResult& got = client.result();
+      CHECK(got.route_count <= DhcpInformResult::kMaxRoutes && got.dns_count <= DhcpInformResult::kMaxDns);
+      for (uint32_t i = 0; i < got.route_count; ++i) CHECK(got.routes[i].destination.length <= 32);
+      CHECK(got.search_bytes == 0 || got.search[got.search_bytes - 1] == 0);
+    }
+  }
+}
+
 int main() {
   test_tunnel_addresses();
+  test_dhcp_inform();
   test_settings();
   test_profiles();
   test_prefixes();

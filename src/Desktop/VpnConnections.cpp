@@ -703,7 +703,8 @@ bool VpnConnections::import_path(StringView path, uint32_t again_id) {
     // the same connection: its name, and the choices that are the user's rather than the file's, when the file does not give them
     static constexpr const char* kUserChoices[] = {vpn::keys::kFullTunnel, vpn::keys::kAllowLan, vpn::keys::kKillSwitch, vpn::keys::kReconnect,
                                                    vpn::keys::kAutoConnect, vpn::keys::kIgnoreServerDns, vpn::keys::kIgnoreServerRoutes,
-                                                   vpn::keys::kExcludedRoutes, vpn::keys::kDns, vpn::keys::kDnsDomains, vpn::keys::kRoutes};
+                                                   vpn::keys::kExcludedRoutes, vpn::keys::kDns, vpn::keys::kDnsDomains, vpn::keys::kRoutes,
+                                                   vpn::keys::kDhcpInform};
     bool kept = profile.name.assign(before.name.view());
     for (const char* key : kUserChoices)
       if (kept && !profile.settings.has(key) && before.settings.has(key)) kept = profile.settings.set(key, before.settings.get(key));

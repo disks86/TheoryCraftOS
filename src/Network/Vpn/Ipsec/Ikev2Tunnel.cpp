@@ -72,7 +72,9 @@
 //                 (as the responder this end encapsulates, and a bad key is answered with INVALID_SYNTAX). ML-KEM-768 and -1024 are
 //                 left out of IKE_SA_INIT over UDP (the draft's 2.1: no IP fragmentation here); with nothing else left, TCP or a
 //                 configuration error. A malformed ciphertext in a rekey or IKE_FOLLOWUP_KE deletes the IKE SA, as the draft requires.
-//   not done      DHCPINFORM over the tunnel (Windows RRAS's split-tunnel routes, option 249).
+//   DHCPINFORM    Windows RRAS's split-tunnel routes (options 249 and 121), DNS servers and suffix: asked for through this tunnel
+//                 once it is up by VpnManager (Vpn/DhcpInform.hpp), as Windows' client does; a narrowed TSr that leaves out
+//                 255.255.255.255 drops the DHCPINFORM in send_packet(), which the manager logs.
 #include "Media/Lzjh.hpp"
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"

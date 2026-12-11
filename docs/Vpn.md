@@ -109,10 +109,9 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   fragmentation (the draft's 2.1), which this network stack neither sends nor reassembles, so over UDP they are offered only in rekeys;
   a list with nothing else goes over TCP (`tcp` fallback or always) or is refused. A malformed ML-KEM ciphertext in a rekey deletes the
   IKE SA, as the draft requires. An INTERNAL_IP4_NETMASK is taken as the prefix of the assigned address (Windows servers send the
-  subnet's mask there), not as a route. Windows RRAS gives split-tunnel routes and the DNS suffix through DHCPINFORM over the tunnel
-  (option 249 classless routes, option 15), which Windows clients send after connecting; this client does not send DHCPINFORM, so
-  with RRAS only the traffic selectors and INTERNAL_IP4_SUBNET give routes (not done: it needs a DHCP exchange inside the tunnel and
-  a way to change a connected tunnel's routes).
+  subnet's mask there), not as a route. Windows RRAS's split-tunnel routes and DNS suffix come by DHCPINFORM through the tunnel (see
+  "Routes and the DNS suffix by DHCPINFORM" below); with traffic selectors that leave out 255.255.255.255 (a narrowed TSr) the
+  DHCPINFORM cannot be sent, which is logged, and only the selectors and INTERNAL_IP4_SUBNET give routes, as for a Windows client.
 - **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
   transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
   offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
@@ -241,6 +240,42 @@ The common settings are in `network::vpn::keys` (`src/Network/Vpn/VpnSettings.hp
 - `kill_switch`: after the connection was up, nothing leaves the computer while it is down except the reconnection itself.
 - `reconnect` (default on), `auto_connect` (connect at start-up; the last connection used is chosen first).
 - `dns`, `dns_domains`, `ignore_server_dns`, `ignore_server_routes`, `mtu`.
+- `dhcp_inform` (IKEv2, SSTP, PPTP, L2TP; default on): ask the server for routes, DNS servers and the DNS suffix with a DHCPINFORM through
+  the tunnel once connected, as Windows does (below).
+
+### Routes and the DNS suffix by DHCPINFORM
+
+Neither IPCP nor IKEv2's configuration payload carries the split-tunnel routes and the DNS suffix that Windows servers keep in DHCP.
+Windows' VPN client asks for them after every connection (IKEv2, SSTP, PPTP, L2TP; split tunnel or not): it sends a DHCPINFORM
+(RFC 2131 3.4) from its tunnel address to 255.255.255.255 through the tunnel, RRAS's DHCP Relay Agent on its Internal interface passes it
+to a DHCP server, and the DHCPACK comes back through the tunnel (Microsoft's "Determining Routing for VPN Remote Access Clients" and
+KB 232703; strongSwan's "Windows Clients" page: Windows "sends a DHCPINFORM request upon connecting and adds routes supplied in option
+249"). `VpnManager` does the same (`Vpn/DhcpInform.hpp`, its messages built and read by `Network/Dhcp/DhcpMessage.hpp`, which the
+network stack's DHCP client shares):
+
+- The DHCPINFORM carries what Windows' carries: htype 8 and the RAS adapter's hardware address 00:53:45:00:00:00, ciaddr the tunnel
+  address, option 61 (08 and that address), option 12 (the computer's name), option 60 "MSFT 5.0" ([MS-DHCPE] 3.1.4.1), and option 55 with 6, 44, 43, 1, 249, 15 (the
+  RAS client's order), 121 (Windows Vista and later ask for both 121 and 249), 33 and 119. It is retransmitted after 4, 8, 16, 32 and
+  64 seconds, each a second either way (RFC 2131 4.1); after the fifth wait it gives up.
+- From the DHCPACK: the routes of option 121 or 249, from whichever comes last when both do (what Windows Vista and later do,
+  [MS-DHCPE] 3.1.5.2 and appendix note 31). An invalid or cut-short 121 or 249 discards the whole message, as [MS-DHCPE] requires, and
+  the client goes on waiting. With classless routes the Router option and the classful Static Routes option 33 are ignored (RFC 3442);
+  without them option 33's routes are used (class A, B or C mask; a destination with host bits set is a host route). A route of length
+  0 makes the connection a full tunnel. Every route goes through the tunnel whatever its router (the server is the only next hop).
+- Option 6's DNS servers replace the IPv4 ones IPCP or IKEv2 gave (KB 232703: "DNS and WINS addresses that are received by using
+  DHCPInform override" the server's); IPv6 ones stay. Option 15 (Windows' DHCP server ends it with a NUL, which is dropped) becomes the
+  connection's DNS suffix, the tunnel's own domains follow, then option 119's search list (RFC 3397, with name compression).
+- The routes and names join the tunnel's own while the connection stays up: the manager applies the merged addresses again (the tunnel
+  interface's configuration, the resolver's servers and domains, `NetworkStackSet::set_tunnel_routing`, all on the VPN thread, the
+  routing table published to the stacks' threads as before), keeping the connection's time and state. They count as the server's:
+  `ignore_server_routes` and `ignore_server_dns` leave them out, and with `full_tunnel` unset, server routes without a default make the
+  connection a split tunnel, as the tunnel's own do.
+- No answer: the connection keeps what the tunnel was given, and the log says so. Nothing is assumed. A reply to this transaction that
+  is not a valid DHCPACK is logged and left out; DHCP replies never reach the tunnel's network stack. A new connection, or a new IPv4
+  address while up, asks again.
+- Windows applies the routes whatever "use default gateway" says (strongSwan: "you can't ignore DHCP routes in Windows"); here
+  `dhcp_inform` 0 turns the exchange off, and `ignore_server_routes` keeps the routes out while the DNS settings still come. Other
+  protocols do not send it: their servers are not made for Windows' client.
 
 ### Split DNS by domain
 
@@ -269,11 +304,18 @@ drops the rules with the rest of the server's DNS; the profile's `dns` replaces 
 
 ## Tests
 
-- `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing.
+- `VpnCoreTest`, `VpnManagerTest`, `VpnManagerThreadTest`: the core, the store and vault, the manager and routing. `VpnCoreTest` checks
+  the DHCPINFORM against Windows' fields and the retransmission times and reads DHCPACKs (121 against 249, invalid 249, option 33, cut
+  and bit-flipped answers); `VpnManagerTest` its routes, DNS and suffix applied while up and traffic following them, retransmissions,
+  no answer, the setting off and other protocols, on one thread and (`VpnManagerThreadTest`) on the manager's own.
+- `NetworkTest`: the DHCP message readers (`DhcpMessage.hpp`): RFC 3442's routes, option 33, RFC 3397's names with compression,
+  RFC 3396 long options and option overload, each with every truncation and with bit flips.
 - `DnsSplitTest`: split DNS by domain - the rules' table (with truncated and bit-flipped domains), the resolver sending each name to its
   rule's servers over a test network, and readers on several threads while the rules change (built with ASan and with ThreadSanitizer).
 - One test per protocol against a test server written in the test from the specifications: `VpnWireGuardTest`, `VpnOpenVpnTest`,
   `VpnIkev2Test` (IKEv2 and the IKEv1 channel under L2TP), `VpnPppTest` (PPTP, SSTP, L2TP), `VpnOpenConnectTest`, `VpnFortinetTest` (which also runs its tunnel under `VpnManager`),
+  (`VpnIkev2Test` and `VpnPppTest` also run IKEv2, SSTP, PPTP and L2TP under `VpnManager` against servers whose DHCP relay answers the
+  DHCPINFORM, `tests/VpnDhcpServer.hpp`, as RRAS does),
   `VpnGlobalProtectTest`. Each also checks its
   parsers with every truncation and bit flip, and its crypto against RFC vectors or OpenSSL.
 - `tests/vpn_qemu.sh`: boots a `TCOS_VPN_SELFTEST` build in QEMU, imports a WireGuard configuration through VPN Connections, connects to

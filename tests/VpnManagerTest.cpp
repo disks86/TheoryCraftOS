@@ -29,6 +29,7 @@
 #include "Network/Vpn/VpnManager.hpp"
 #include "Network/Vpn/VpnService.hpp"
 #include "NetworkHarness.hpp"
+#include "VpnDhcpServer.hpp"
 #include "Utility/Move.hpp"
 
 using namespace network;
@@ -220,6 +221,8 @@ struct ScriptTunnel final : IVpnTunnel {
   bool* redirect = nullptr;   // set by the test: the server sends the tunnel to 198.51.100.7 (by name), which gives another address
   INetworkStack* redirected_over = nullptr;
   bool retries = false;   // retries_by_itself(), as OpenVPN's tunnel (connect-retry-max) does
+  vpntest::DhcpInformServer* dhcp = nullptr;   // the server behind answers DHCPINFORM (as RRAS's relay agent does)
+  std::vector<std::vector<uint8_t>> answers;   // its answers, delivered at the next poll
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
   bool retries_by_itself() const override { return retries; }
   bool network_changed(INetworkStack& transport) override {
@@ -252,6 +255,11 @@ struct ScriptTunnel final : IVpnTunnel {
     return false;
   }
   void poll() override {
+    if (state_ == TunnelState::Up && !answers.empty()) {
+      std::vector<std::vector<uint8_t>> now;
+      now.swap(answers);
+      for (const auto& p : now) env.sink->deliver(ConstByteView(p.data(), p.size()));
+    }
     if (state_ == TunnelState::Connecting) {
       if (drop && *drop) {
         state_ = TunnelState::Failed;
@@ -292,6 +300,8 @@ struct ScriptTunnel final : IVpnTunnel {
   bool send_packet(ConstByteView p) override {
     if (state_ != TunnelState::Up) return false;
     sent->emplace_back(p.data(), p.data() + p.size());
+    std::vector<uint8_t> answer;
+    if (dhcp && dhcp->handle(p.data(), p.size(), &answer) && !answer.empty()) answers.push_back(answer);
     return true;
   }
   void stop() override { state_ = TunnelState::Closed; }
@@ -362,6 +372,8 @@ struct Bed {
   bool grow = false;
   bool split_dns_rule = false;   // the server sends "lab.example" (and a name under it) to a server of its own, 10.99.0.77
   bool movable = false;
+  VpnProtocol protocol = VpnProtocol::WireGuard;   // the profiles add() makes
+  vpntest::DhcpInformServer* dhcp = nullptr;
   int tunnels_made = 0;
   std::vector<INetworkStack*> moves, transports;
 
@@ -396,6 +408,7 @@ struct Bed {
     t->grow = &bed.grow;
     t->movable = bed.movable;
     t->retries = bed.self_retrying;
+    t->dhcp = bed.dhcp;
     t->moves = &bed.moves;
     bed.transports.push_back(env.transport);
     t->need_password = bed.need_password;
@@ -439,6 +452,7 @@ struct Bed {
   uint32_t add(const char* name, std::initializer_list<std::pair<const char*, const char*>> settings) {
     VpnProfile p(a);
     make_profile(&p, name, "203.0.113.5");
+    p.protocol = protocol;
     for (auto& kv : settings) CHECK(p.settings.set(kv.first, kv.second));
     const uint32_t id = profiles.add(p);
     CHECK(id != 0);
@@ -797,6 +811,139 @@ static void test_identity() {
 }
 
 // The manager on its own thread, as in the kernel.
+
+// ---------------------------------------------------------------- DHCPINFORM (as Windows' VPN client sends it)
+
+static bool logged(Bed& bed, const char* text) {
+  List<String> log(bed.a);
+  bed.manager.log_lines(&log);
+  for (const String& line : log)
+    if (str(line.view()).find(text) != std::string::npos) return true;
+  return false;
+}
+static int count_logged(Bed& bed, const char* text) {
+  List<String> log(bed.a);
+  bed.manager.log_lines(&log);
+  int n = 0;
+  for (const String& line : log) n += str(line.view()).find(text) != std::string::npos;
+  return n;
+}
+static int informs_sent(const std::vector<std::vector<uint8_t>>& sent) {
+  int n = 0;
+  for (const auto& p : sent) n += p.size() > 28 && p[9] == 17 && p[22] == 0 && p[23] == 67 && p[16] == 255;
+  return n;
+}
+
+// An IKEv2 connection's routes, DNS server and suffix from the DHCPACK, added while it is up: routing, the resolver and the status follow,
+// traffic to the new routes goes through the tunnel, and the connection's time and state stay.
+static void test_dhcp_inform() {
+  {
+    Bed bed;
+    vpntest::DhcpInformServer server;
+    server.routes = {{172, 20, 0, 0, 16}, {192, 0, 2, 0, 24, 10, 99, 0, 1}};
+    server.dns = {{10, 99, 0, 53}};
+    server.domain = "ad.corp.example";
+    server.search = {"lab.example"};
+    bed.dhcp = &server;
+    bed.protocol = VpnProtocol::Ikev2;
+    bed.full_tunnel_from_server = false;
+    const uint32_t id = bed.add("RRAS", {});
+    bed.manager.connect(id);
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    NetworkStack* vpn = bed.stacks.at(1);
+    NetworkStack* phys = bed.stacks.at(0);
+    const uint64_t connected_at = bed.manager.status().connected_ms;
+    CHECK(bed.run_until([&] { return logged(bed, "DHCPINFORM answered"); }, 3000));
+    CHECK(server.informs == 1 && server.last_ciaddr[0] == 10 && server.last_ciaddr[3] == 2);
+    CHECK(logged(bed, "DHCPINFORM answered by 10.99.0.1: 2 routes (option 249), 1 DNS server, DNS suffix ad.corp.example, a search list."));
+    const VpnStatus s = bed.manager.status();
+    CHECK(s.state == VpnState::Connected && s.connected_ms == connected_at && count_logged(bed, "Connected.") == 1);
+    CHECK(!s.full_tunnel && s.addresses.route_count == 3);
+    CHECK(s.addresses.dns_count == 1 && s.addresses.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 53)));
+    CHECK(s.addresses.domain_count() == 3 && str(s.addresses.domain_at(0)) == "ad.corp.example" && str(s.addresses.domain_at(1)) == "corp.example" &&
+          str(s.addresses.domain_at(2)) == "lab.example");
+    CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 4, 4))) == vpn && bed.stacks.route(IpAddress(Ipv4Address::make(192, 0, 2, 80))) == vpn);
+    CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(10, 1, 2, 3))) == vpn && bed.stacks.route(kInternet) == phys);
+    CHECK(bed.stacks.dns_stack("dc1.ad.corp.example") == vpn && bed.stacks.dns_stack("build.lab.example") == vpn && bed.stacks.dns_stack("example.com") == phys);
+    CHECK(vpn->configuration().dns == Ipv4Address::make(10, 99, 0, 53));
+    // Traffic to a DHCP route goes out of the tunnel from the tunnel's address.
+    bed.sent.clear();
+    auto socket = bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 4, 4)))->udp_open(0);
+    const uint8_t hello[4] = {1, 2, 3, 4};
+    CHECK(socket && socket->send_to(Ipv4Address::make(172, 20, 4, 4), 9999, ConstByteView(hello)));
+    CHECK(bed.run_until([&] { return !bed.sent.empty(); }, 2000));
+    CHECK(!bed.sent.empty() && bed.sent[0][12] == 10 && bed.sent[0][15] == 2 && bed.sent[0][16] == 172 && bed.sent[0][17] == 20);
+    // No more informs once answered; after a reconnection, one again (Windows asks after every connection).
+    CHECK(bed.run_until([&] { return false; }, 20000) == false && server.informs == 1);
+    bed.drop = true;
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Reconnecting; }, 3000));
+    bed.drop = false;
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected && server.informs == 2 && bed.manager.status().addresses.route_count == 3; }, 10000));
+    bed.manager.disconnect();
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+    CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 4, 4))) == phys);
+  }
+  {   // A route of length 0 asks for everything: the split tunnel becomes a full one. Lost answers: the retransmission is answered.
+    Bed bed;
+    vpntest::DhcpInformServer server;
+    server.routes = {{0, 0, 0, 0, 0, 10, 99, 0, 1}};
+    server.answer_after = 2;
+    bed.dhcp = &server;
+    bed.protocol = VpnProtocol::Sstp;
+    bed.full_tunnel_from_server = false;
+    bed.manager.connect(bed.add("Everything", {}));
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    CHECK(!bed.manager.status().full_tunnel && bed.stacks.route(kInternet) == bed.stacks.at(0));
+    CHECK(bed.run_until([&] { return logged(bed, "DHCPINFORM answered"); }, 20000));
+    CHECK(server.informs == 3 && informs_sent(bed.sent) == 3);
+    CHECK(bed.manager.status().full_tunnel && bed.stacks.route(kInternet) == bed.stacks.at(1));
+  }
+  {   // No answer: five DHCPINFORMs about 4, 8, 16, 32 s apart, then the tunnel keeps what it was given; the log says so.
+    Bed bed;
+    vpntest::DhcpInformServer server;
+    server.answer = false;
+    bed.dhcp = &server;
+    bed.protocol = VpnProtocol::L2tpIpsec;
+    bed.full_tunnel_from_server = false;
+    bed.manager.connect(bed.add("Silent", {}));
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    CHECK(bed.run_until([&] { return logged(bed, "No answer to the DHCPINFORM"); }, 130000));
+    CHECK(server.informs == 5 && bed.state() == VpnState::Connected);
+    const VpnStatus s = bed.manager.status();
+    CHECK(s.addresses.route_count == 1 && s.addresses.dns_count == 1 && str(s.addresses.domain_at(0)) == "corp.example");
+    CHECK(bed.run_until([&] { return false; }, 70000) == false && server.informs == 5);
+  }
+  {   // Turned off in the profile; and never for a protocol Windows' client does not speak (WireGuard).
+    Bed bed;
+    vpntest::DhcpInformServer server;
+    bed.dhcp = &server;
+    bed.protocol = VpnProtocol::Pptp;
+    bed.full_tunnel_from_server = false;
+    const uint32_t off = bed.add("Off", {{keys::kDhcpInform, "0"}});
+    bed.manager.connect(off);
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    CHECK(bed.run_until([&] { return false; }, 10000) == false && server.informs == 0 && informs_sent(bed.sent) == 0 && !logged(bed, "DHCPINFORM"));
+    bed.manager.disconnect();
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+    bed.protocol = VpnProtocol::WireGuard;
+    bed.manager.connect(bed.add("WireGuard", {}));
+    CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
+    CHECK(bed.run_until([&] { return false; }, 10000) == false && server.informs == 0);
+  }
+  {   // ignore_server_routes and ignore_server_dns leave the DHCP server's out, as the tunnel's own.
+    Bed bed;
+    vpntest::DhcpInformServer server;
+    server.routes = {{172, 20, 0, 0, 16}};
+    server.dns = {{10, 99, 0, 53}};
+    bed.dhcp = &server;
+    bed.protocol = VpnProtocol::Ikev2;
+    bed.full_tunnel_from_server = false;
+    bed.manager.connect(bed.add("Ignoring", {{keys::kIgnoreServerRoutes, "1"}, {keys::kIgnoreServerDns, "1"}, {keys::kFullTunnel, "0"}}));
+    CHECK(bed.run_until([&] { return logged(bed, "DHCPINFORM answered"); }, 3000));
+    CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 4, 4))) == bed.stacks.at(0) && bed.manager.status().addresses.dns_count == 0);
+  }
+}
+
 [[maybe_unused]] static void test_thread() {
   Bed bed;
   const uint32_t id = bed.add("Threaded", {});
@@ -813,6 +960,24 @@ static void test_identity() {
   for (int i = 0; i < 2000 && bed.state() != VpnState::Disconnected; ++i) {
     bed.manager.wait_for_change(bed.manager.version(), 1000);
   }
+  CHECK(bed.state() == VpnState::Disconnected);
+  // An IKEv2 connection whose routes come by DHCPINFORM while it is up, read from this thread as the manager's thread changes them.
+  vpntest::DhcpInformServer server;
+  server.routes = {{172, 20, 0, 0, 16}};
+  server.domain = "ad.corp.example";
+  bed.dhcp = &server;
+  bed.protocol = VpnProtocol::Ikev2;
+  bed.full_tunnel_from_server = false;
+  CHECK(bed.manager.connect(bed.add("Threaded RRAS", {})));
+  for (int i = 0; i < 4000 && bed.manager.status().addresses.route_count < 2; ++i) {
+    (void)bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 1, 1)));
+    (void)bed.stacks.dns_stack("dc.ad.corp.example");
+    bed.manager.wait_for_change(bed.manager.version(), 5);
+  }
+  CHECK(bed.manager.status().addresses.route_count == 2 && bed.state() == VpnState::Connected);
+  CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(172, 20, 1, 1))) == bed.stacks.at(1) && bed.stacks.dns_stack("dc.ad.corp.example") == bed.stacks.at(1));
+  bed.manager.disconnect();
+  for (int i = 0; i < 2000 && bed.state() != VpnState::Disconnected; ++i) bed.manager.wait_for_change(bed.manager.version(), 1000);
   CHECK(bed.state() == VpnState::Disconnected);
   bed.manager.stop();
   bed.stacks.stop_service();
@@ -905,6 +1070,7 @@ int main() {
   test_tunnel_that_retries_by_itself();
   test_network_change();
   test_redirected_server();
+  test_dhcp_inform();
   test_secrets();
   test_identity();
   test_service();
