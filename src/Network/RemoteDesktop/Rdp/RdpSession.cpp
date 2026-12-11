@@ -27,6 +27,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpOrders.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRail.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpRedirection.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
@@ -222,6 +223,8 @@ struct RdpSession::Capabilities {
   uint32_t width = 0, height = 0;
   bool large_pointers = false;
   bool bitmap_cache_rev2 = false;   // the server's Bitmap Cache Host Support capability asks for revision 2
+  bool rail = false;                // the server sent the Remote Programs capability (MS-RDPERP 2.2.1.1.1) with RAIL_LEVEL_SUPPORTED
+  bool window_list = false;         // ... and the Window List capability (2.2.1.1.2) with a level of at least TS_WINDOW_LEVEL_SUPPORTED
 };
 
 struct RdpSession::PointerCache {
@@ -282,10 +285,25 @@ struct RdpSession::Links {
   ByteBuffer sent_token;      // the routing token this connection's X.224 Connection Request carried
 };
 
-struct RdpSession::ChannelHost final : rdp::IChannelHost, rdp::IGraphicsOutput {
+struct RdpSession::ChannelHost final : rdp::IChannelHost, rdp::IGraphicsOutput, rdp::IWindowOrders {
   explicit ChannelHost(RdpSession& session) : session(session) {}
   RemoteFramebuffer& graphics_framebuffer() override { return session.framebuffer(); }
   void graphics_changed() override { session.notify(); }
+  // RemoteApp: the windowing orders and the graphics pipeline's window surfaces go to the settings' model.
+  bool window_order(ConstByteView body) override {
+    rdp::RemoteApps* apps = session.settings().remote_apps;
+    return apps && apps->window_order(body) == rdp::rail::ParseStatus::Ok;
+  }
+  bool graphics_windows() override { return session.settings().remote_apps != nullptr; }
+  bool graphics_window_update(uint64_t window, ArrayView<const uint32_t> pixels, uint32_t pitch, uint32_t width, uint32_t height, uint32_t target_width,
+                              uint32_t target_height, const rdp::gfx::Rect& dirty) override {
+    rdp::RemoteApps* apps = session.settings().remote_apps;
+    return !apps || apps->graphics_window_update(window, pixels, pitch, width, height, target_width, target_height,
+                                                 rdp::rail::Rect{dirty.left, dirty.top, dirty.right, dirty.bottom});
+  }
+  void graphics_window_unmapped(uint64_t window) override {
+    if (rdp::RemoteApps* apps = session.settings().remote_apps) apps->graphics_window_unmapped(window);
+  }
   allocators::IAllocator& channel_allocator() override { return session.allocator(); }
   bool send_channel(uint16_t channel_id, ConstByteView message) override { return session.send_virtual_channel(channel_id, message); }
   uint64_t channel_now_ms() override { return session.now_ms(); }
@@ -363,6 +381,7 @@ void RdpSession::protocol_main() {
       fail(SessionError::OutOfMemory);
       return;
     }
+  if (settings().remote_apps) orders_->set_window_orders(channel_host_.get());
   uint32_t redirections = 0, attempts = 0;
   for (;;) {
     const Outcome outcome = connect_and_run();
@@ -423,7 +442,9 @@ bool RdpSession::reset_connection() {
   c.incoming.clear();
   c.ready = c.long_names = c.asked = false;
   // The channels belong to one connection (their ids, the dynamic channels the server opened, the sound being played): new ones for each.
+  // So do RemoteApp's windows: the server describes them again on the new connection.
   channels_ = UniquePointer<RdpChannelSet>();
+  if (settings().remote_apps) settings().remote_apps->reset();
   channels_ = UniquePointer<RdpChannelSet>::make(allocator(), allocator(), *channel_host_, environment(), settings(), channel_host_.get());
   if (!channels_ || !channels_->initialize()) [[unlikely]] {
     channels_ = UniquePointer<RdpChannelSet>();
@@ -1476,12 +1497,23 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
       case DrawingOrders::kCapBitmapCacheHostSupport:   // cacheVersion: TS_BITMAPCACHE_REV2 (1)
         caps_->bitmap_cache_rev2 = set.u8() == 0x01 && set.ok();
         break;
+      case rdp::rail::kCapRail:
+        caps_->rail = (set.le32() & rdp::rail::kRailLevelSupported) != 0 && set.ok();
+        break;
+      case rdp::rail::kCapWindow:
+        caps_->window_list = set.le32() != 0 && set.ok();
+        break;
       default:
         break;
     }
   }
   if (caps_->width == 0 || caps_->height == 0 || caps_->width > kMaxBitmapSide || caps_->height > kMaxBitmapSide) [[unlikely]]
     return fail(SessionError::Protocol, "the server's desktop size is not valid");
+  // A RemoteApp program needs a server that runs them (its capabilities) and its channel.
+  if (settings().remote_apps && (!caps_->rail || !caps_->window_list)) [[unlikely]]
+    return fail(SessionError::Unsupported, "The remote computer does not run RemoteApp programs (it offered no Remote Programs capability).");
+  if (settings().remote_apps && (!channels_->rail() || !channels_->rail()->joined())) [[unlikely]]
+    return fail(SessionError::Unsupported, "The remote computer did not open the RemoteApp channel.");
   {
     RemoteFramebuffer& fb = framebuffer();
     kernel::ScopedMutex lock(fb.mutex());
@@ -1537,7 +1569,12 @@ bool RdpSession::send_confirm_active() {
       }) &&
       capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; }) &&
       capability(&caps, kCapSurfaceCommands, &count, [&](ByteBuffer* b) { return b->put32(SurfaceCommands::kCommandFlags) && b->put32(0); }) &&
-      capability(&caps, kCapBitmapCodecs, &count, [&](ByteBuffer* b) { return SurfaceCommands::write_bitmap_codecs(b); });
+      capability(&caps, kCapBitmapCodecs, &count, [&](ByteBuffer* b) { return SurfaceCommands::write_bitmap_codecs(b); }) &&
+      // RemoteApp (MS-RDPERP 2.2.1.1.1 and 2.2.1.1.2): what this end runs of it, and the windowing orders with its icon caches.
+      (!s.remote_apps || (capability(&caps, rdp::rail::kCapRail, &count, [&](ByteBuffer* b) { return b->put32(rdp::rail::kRailLevelOffered); }) &&
+                          capability(&caps, rdp::rail::kCapWindow, &count, [&](ByteBuffer* b) {
+                            return b->put32(rdp::rail::kWindowLevelSupportedEx) && b->put8(rdp::rail::kIconCaches) && b->put16(rdp::rail::kIconCacheEntries);
+                          })));
   static const char kSource[] = "MSTSC";
   ByteBuffer pdu(allocator());
   ok = ok && pdu.put16(0) && pdu.put16(kPduConfirmActive | kProtocolVersion) && pdu.put16(user_channel_) && pdu.put32(share_id_) && pdu.put16(0x03EA) &&

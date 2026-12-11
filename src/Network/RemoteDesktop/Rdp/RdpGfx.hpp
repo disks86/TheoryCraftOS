@@ -31,8 +31,10 @@
 //  - SolidFill, SurfaceToSurface, SurfaceToCache, CacheToSurface, EvictCacheEntry: the bitmap cache (4,096 slots in 100 MB, or 1,024 in
 //    16 MB with the small cache), which this end offers nothing to import into (an empty Cache Import Offer: there is no persistent cache).
 // The server's PDUs come in RDP_SEGMENTED_DATA (RDP 8.0 bulk compression: Rdp/Rdp8Bulk.hpp, one history for the channel); this end's are
-// sent as they are. MapSurfaceToWindow and MapSurfaceToScaledWindow (RemoteApp, which is not offered) and MapSurfaceToScaledOutput (refused by
-// RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE) end the session as unsupported; anything else that is not valid ends it as a protocol error.
+// sent as they are. MapSurfaceToWindow and MapSurfaceToScaledWindow (RemoteApp, Rdp/RdpRail.hpp) give a surface to a remote window: its changed
+// parts go to IGraphicsOutput::graphics_window_update() at each End Frame instead of to the output (an output without RemoteApp ends the session
+// as unsupported). MapSurfaceToScaledOutput (refused by RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE) ends the session as unsupported; anything else that
+// is not valid ends it as a protocol error.
 //
 // Everything runs on the session's thread; the framebuffer's mutex is taken only while the output is written.
 #pragma once
@@ -47,6 +49,15 @@ class IGraphicsOutput {
  public:
   virtual RemoteFramebuffer& graphics_framebuffer() = 0;
   virtual void graphics_changed() = 0;
+  // RemoteApp: whether surfaces may be mapped to remote windows; a mapped surface's picture changed (`pixels` rows of `pitch` pixels, the mapped
+  // `width` x `height` of it, shown scaled to target_width x target_height; `dirty` in surface pixels); a mapping ended. False: memory ran out.
+  virtual bool graphics_windows() { return false; }
+  virtual bool graphics_window_update(uint64_t window, ArrayView<const uint32_t> pixels, uint32_t pitch, uint32_t width, uint32_t height,
+                                      uint32_t target_width, uint32_t target_height, const gfx::Rect& dirty) {
+    (void)window, (void)pixels, (void)pitch, (void)width, (void)height, (void)target_width, (void)target_height, (void)dirty;
+    return false;
+  }
+  virtual void graphics_window_unmapped(uint64_t window) { (void)window; }
 
  protected:
   ~IGraphicsOutput() = default;
@@ -122,6 +133,7 @@ class GraphicsPipeline final : public IDynamicChannelListener {
   bool create_surface(ByteReader& r);
   bool delete_surface(ByteReader& r);
   bool map_surface(ByteReader& r);
+  bool map_surface_to_window(ByteReader& r, bool scaled);
   bool end_frame(ByteReader& r);
   bool wire_to_surface1(ByteReader& r);
   bool wire_to_surface2(ByteReader& r);

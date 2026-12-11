@@ -42,7 +42,7 @@ constexpr uint8_t kFieldBytes[32] = {1, 2, 1, 0, 0, 0, 0, 0, 0, 2, 1, 1, 0, 2, 3
 // Secondary order types (2.2.2.2.1.2.1.1) and alternate secondary order types (2.2.2.2.1.3.1.1).
 constexpr uint8_t kCacheBitmap = 0x00, kCacheColorTable = 0x01, kCacheBitmapCompressed = 0x02, kCacheGlyph = 0x03, kCacheBitmapRev2 = 0x04,
                   kCacheBitmapCompressedRev2 = 0x05, kCacheBrush = 0x07, kCacheBitmapRev3 = 0x08;
-constexpr uint8_t kSwitchSurface = 0x00, kCreateOffscreenBitmap = 0x01, kFrameMarker = 0x0D;
+constexpr uint8_t kSwitchSurface = 0x00, kCreateOffscreenBitmap = 0x01, kWindowOrder = 0x0B, kFrameMarker = 0x0D;
 
 // Glyph flAccel bits and the fragment entries (2.2.2.2.1.1.2.13).
 constexpr uint8_t kSoVertical = 0x04, kSoReversed = 0x08, kSoCharIncEqualBmBase = 0x20;
@@ -1453,6 +1453,15 @@ Status DrawingOrders::alternate(ByteReader& r, uint8_t type, Context&) {
       const uint32_t action = r.le32();
       if (!r.ok() || action > 1) [[unlikely]] return fail(Status::Corrupt, "a Frame Marker order that is not valid");
       ++(action == 0 ? frames_begun_ : frames_ended_);   // (TS_FRAME_START 0, TS_FRAME_END 1)
+      return Status::Ok;
+    }
+    case kWindowOrder: {   // TS_ALTSEC_WINDOW (MS-RDPERP 2.2.1.3): OrderSize counts the control byte too; the order is RemoteApp's
+      const uint16_t size = r.le16();
+      if (!r.ok() || size < 7) [[unlikely]] return fail(Status::Corrupt, "a windowing order cut short");
+      const ConstByteView body = r.take(size - 3u);
+      if (!r.ok()) [[unlikely]] return fail(Status::Corrupt, "a windowing order cut short");
+      if (!window_orders_) [[unlikely]] return fail(Status::Corrupt, "a windowing order, which was not offered");
+      if (!window_orders_->window_order(body)) [[unlikely]] return fail(Status::Corrupt, "a windowing order that is not valid");
       return Status::Ok;
     }
     default:

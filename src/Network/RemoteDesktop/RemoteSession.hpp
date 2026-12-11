@@ -63,6 +63,10 @@ class TlsSocket;
 struct TlsConfig;
 }  // namespace network
 
+namespace network::remote::rdp {
+class RemoteApps;
+}  // namespace network::remote::rdp
+
 namespace network::remote {
 
 enum class Protocol : uint8_t { Rdp, Vnc };
@@ -192,6 +196,9 @@ struct SessionSettings {
   bool microphone = false;             // let the remote computer record from this computer's microphone (the capture hub)
   bool share_desktop = false;          // share the /Desktop folder as a drive, read and write (the files)
   bool printers = true;                // offer this computer's printers (the printers)
+  // RDP: run one program of the remote computer as windows of this desktop (RemoteApp, MS-RDPERP: Rdp/RdpRail.hpp) instead of showing its
+  // desktop. The model holds the program to start and the windows; it must outlive the session (null: the remote desktop).
+  rdp::RemoteApps* remote_apps = nullptr;
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.

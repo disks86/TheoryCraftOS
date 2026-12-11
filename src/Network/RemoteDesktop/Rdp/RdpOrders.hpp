@@ -27,8 +27,9 @@
 //  - Secondary orders: Cache Bitmap (revision 1 uncompressed and compressed, revision 2, revision 3 with TS_BITMAP_DATA_EX of codec 0,
 //    NSCodec or RemoteFX), Cache Color Table, Cache Glyph (revision 1 or 2, by the glyph support level), Cache Brush (1, 8, 16, 24 and 32
 //    bits per pixel, and the compressed brush encoding).
-//  - Alternate secondary orders: Switch Surface, Create Offscreen Bitmap (with its delete list) and Frame Marker. Stream Bitmap, the
-//    nine-grid bitmap, GDI+, windowing and desktop composition orders are not offered and are refused.
+//  - Alternate secondary orders: Switch Surface, Create Offscreen Bitmap (with its delete list) and Frame Marker; the windowing orders of
+//    RemoteApp (MS-RDPERP's TS_ALTSEC_WINDOW) go to set_window_orders()' handler (Rdp/RdpRail.hpp), and are refused without one. Stream
+//    Bitmap, the nine-grid bitmap, GDI+ and desktop composition orders are not offered and are refused.
 // The bitmap caches are revision 2 when the server's Bitmap Cache Host Support capability asks for it, revision 1 otherwise; neither is
 // persistent (nothing is kept on disk, so no persistent keys are offered and the Persistent Key List is empty).
 //
@@ -53,9 +54,20 @@
 
 namespace network::remote::rdp {
 
+// Where the windowing orders (MS-RDPERP 2.2.1.3) go: `body` is the order after its OrderSize. False: the order is not valid (the update fails).
+class IWindowOrders {
+ public:
+  virtual bool window_order(ConstByteView body) = 0;
+
+ protected:
+  ~IWindowOrders() = default;
+};
+
 class DrawingOrders {
  public:
   explicit DrawingOrders(allocators::IAllocator& allocator);
+  // The handler of the windowing orders (null: none, they are refused). Called while the framebuffer's mutex is held.
+  void set_window_orders(IWindowOrders* handler) { window_orders_ = handler; }
   DrawingOrders(const DrawingOrders&) = delete;
   DrawingOrders& operator=(const DrawingOrders&) = delete;
 
@@ -216,6 +228,7 @@ class DrawingOrders {
   bool rev2_ = false;
   uint8_t glyph_support_ = kGlyphSupportEncode;
   const char* failure_ = "";
+  IWindowOrders* window_orders_ = nullptr;
 };
 
 }  // namespace network::remote::rdp

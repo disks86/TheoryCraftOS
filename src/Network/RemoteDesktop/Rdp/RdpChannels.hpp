@@ -36,6 +36,7 @@ class RdpAudioInput;
 class RdpDevices;
 class GraphicsPipeline;
 class IGraphicsOutput;
+class RailChannel;
 
 // What a channel's code needs of the session.
 class IChannelHost {
@@ -100,7 +101,7 @@ class RdpChannelSet final : private IChannelHost {
   // The server joined (`joined`) or refused the channel `id`.
   void joined(uint16_t id, bool joined);
   // The Client Info PDU's flags (MS-RDPBCGR 2.2.1.11.1.1) as these channels want them: INFO_NOAUDIOPLAYBACK without sound, INFO_AUDIOCAPTURE
-  // with the microphone.
+  // with the microphone, INFO_RAIL (and no INFO_MAXIMIZESHELL) for a RemoteApp program.
   uint32_t info_flags(uint32_t flags) const;
 
   // --- while the session runs
@@ -126,6 +127,8 @@ class RdpChannelSet final : private IChannelHost {
   RdpDevices* devices() { return devices_.get(); }
   DisplayControl* display() { return display_.get(); }
   GraphicsPipeline* graphics() { return graphics_.get(); }
+  // RemoteApp's channel ("rail", MS-RDPERP), made when the settings have a RemoteApp model (null otherwise).
+  RailChannel* rail() { return rail_.get(); }
 
  private:
   struct Static {
@@ -164,6 +167,7 @@ class RdpChannelSet final : private IChannelHost {
   UniquePointer<RdpSound> sound_;
   UniquePointer<RdpAudioInput> microphone_;
   UniquePointer<RdpDevices> devices_;
+  UniquePointer<RailChannel> rail_;
 };
 
 }  // namespace network::remote::rdp

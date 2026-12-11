@@ -70,6 +70,10 @@ struct GraphicsPipeline::Surface {
   List<uint32_t> pixels;
   bool mapped = false;
   uint32_t origin_x = 0, origin_y = 0;
+  // RemoteApp: mapped to a remote window instead (its mapped part, shown at the target size)
+  bool to_window = false;
+  uint64_t window = 0;
+  uint32_t mapped_width = 0, mapped_height = 0, target_width = 0, target_height = 0;
   gfx::Rect dirty;   // changed since the last present (empty when left == right)
   UniquePointer<gfx::AvcDecoder> avc;
   List<UniquePointer<Context>> contexts;
@@ -116,6 +120,8 @@ const GraphicsPipeline::Surface* GraphicsPipeline::find(uint16_t id) const {
 }
 
 void GraphicsPipeline::forget() {
+  for (UniquePointer<Surface>& s : surfaces_)
+    if (s->to_window) output_.graphics_window_unmapped(s->window);
   surfaces_.clear();
   surface_pixels_ = 0;
   cache_.clear();
@@ -257,7 +263,10 @@ bool GraphicsPipeline::handle(uint16_t command, ConstByteView body) {
       break;
     case kMapSurfaceToWindow:
     case kMapSurfaceToScaledWindow:
-      return unsupported("the server mapped a graphics surface to a RemoteApp window, which this client does not offer");
+      if (!output_.graphics_windows()) [[unlikely]]
+        return unsupported("the server mapped a graphics surface to a RemoteApp window, which this client does not offer");
+      ok = map_surface_to_window(r, command == kMapSurfaceToScaledWindow);
+      break;
     case kMapSurfaceToScaledOutput:
       return unsupported("the server mapped a graphics surface with scaling, which this client said it does not take");
     default:
@@ -340,6 +349,7 @@ bool GraphicsPipeline::delete_surface(ByteReader& r) {
   for (uint64_t i = 0; i < surfaces_.count(); ++i) {
     if (surfaces_[i]->id != id) continue;
     surface_pixels_ -= uint64_t{surfaces_[i]->width} * surfaces_[i]->height;
+    if (surfaces_[i]->to_window) output_.graphics_window_unmapped(surfaces_[i]->window);
     (void)surfaces_.remove_at(i);
     return true;
   }
@@ -353,8 +363,30 @@ bool GraphicsPipeline::map_surface(ByteReader& r) {
   const uint32_t x = r.le32(), y = r.le32();
   Surface* s = find(id);
   if (!r.ok() || !s || x > kMaxSide || y > kMaxSide) [[unlikely]] return fail("a graphics Map Surface To Output that is not valid");
+  if (s->to_window) output_.graphics_window_unmapped(s->window);
+  s->to_window = false;
   s->mapped = true;
   s->origin_x = x, s->origin_y = y;
+  touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
+  return true;
+}
+
+// RDPGFX_MAP_SURFACE_TO_WINDOW_PDU (2.2.2.20): surfaceId, windowId (64 bits), mappedWidth, mappedHeight; RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU
+// (2.2.2.23) adds targetWidth and targetHeight. The surface's top left mappedWidth x mappedHeight is the window's picture.
+bool GraphicsPipeline::map_surface_to_window(ByteReader& r, bool scaled) {
+  const uint16_t id = r.le16();
+  const uint64_t window = r.le64();
+  const uint32_t width = r.le32(), height = r.le32();
+  const uint32_t target_width = scaled ? r.le32() : width, target_height = scaled ? r.le32() : height;
+  Surface* s = find(id);
+  if (!r.ok() || !r.at_end() || !s || width == 0 || height == 0 || width > s->width || height > s->height || target_width == 0 || target_height == 0 ||
+      target_width > kMaxSide || target_height > kMaxSide) [[unlikely]]
+    return fail("a graphics Map Surface To Window that is not valid");
+  if (s->to_window && s->window != window) output_.graphics_window_unmapped(s->window);
+  s->mapped = false;
+  s->to_window = true;
+  s->window = window;
+  s->mapped_width = width, s->mapped_height = height, s->target_width = target_width, s->target_height = target_height;
   touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
   return true;
 }
@@ -390,6 +422,18 @@ void GraphicsPipeline::touch(Surface& surface, const gfx::Rect& rect) {
 
 void GraphicsPipeline::present() {
   bool any = false;
+  // The surfaces of RemoteApp windows: their changed parts to the windows.
+  for (UniquePointer<Surface>& sp : surfaces_) {
+    Surface& s = *sp;
+    if (!s.to_window || s.dirty.left >= s.dirty.right) continue;
+    const gfx::Rect d = s.dirty;
+    s.dirty = gfx::Rect();
+    if (!output_.graphics_window_update(s.window, s.pixels.view(), s.width, s.mapped_width, s.mapped_height, s.target_width, s.target_height, d)) [[unlikely]] {
+      (void)host_.channel_fail(SessionError::OutOfMemory, StringView());
+      return;
+    }
+    any = true;
+  }
   RemoteFramebuffer& fb = output_.graphics_framebuffer();
   {
     kernel::ScopedMutex lock(fb.mutex());
