@@ -1279,7 +1279,7 @@ void test_offscreen(Fixture& f) {
   CHECK(g.send(alternate(0x00, {3, 0})) == Status::Corrupt);                 // (no such bitmap)
   CHECK(g.send(alternate(0x0D, {2, 0, 0, 0})) == Status::Corrupt);           // (no such action)
   CHECK(g.send(alternate(0x02, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // Stream Bitmap First cut short
-  CHECK(g.send(alternate(0x05, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // GDI+: not offered
+  CHECK(g.send(alternate(0x05, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // Draw GDI+ First cut short
   Bytes huge;
   le16(huge, 1), le16(huge, 0xFFFF), le16(huge, 0xFFFF);
   CHECK(g.send(alternate(0x01, huge)) == Status::Corrupt);                   // (larger than the offscreen cache)
@@ -1724,6 +1724,245 @@ void test_damage(const Bytes& stream, uint32_t count) {
 
 }  // namespace
 
+// --- GDI+ remoting -----------------------------------------------------------------------------------------------------------------------
+// EMF+ records written from MS-EMFPLUS in the 8-byte header form servers send (Type, Flags, Size) or the 12-byte form, carried by the Draw
+// GDI+ orders and the cache orders written from MS-RDPEGDI 2.2.2.2.1.3.6; what they draw is compared with rectangles painted by their
+// pixel centres (PixelOffsetMode none: a pixel is in when its centre (x, y) is within [left, right) x [top, bottom)).
+
+void f32(Bytes& v, float f) {
+  uint32_t x;
+  memcpy(&x, &f, 4);
+  le32(v, x);
+}
+Bytes plus_record(uint16_t type, uint16_t flags, const Bytes& data, bool twelve = false) {
+  Bytes r;
+  le16(r, type), le16(r, flags), le32(r, uint32_t(data.size() + (twelve ? 12 : 8)));
+  if (twelve) le32(r, uint32_t(data.size()));
+  add(r, data);
+  return r;
+}
+Bytes plus_reference(uint16_t type, uint16_t flags, uint16_t index) {
+  Bytes r;
+  le16(r, type), le16(r, flags), le32(r, 0x80000000u | 10), le16(r, index);
+  return r;
+}
+Bytes fill_rect_record(uint32_t argb, float x, float y, float w, float h, bool twelve = false) {
+  Bytes d;
+  le32(d, argb), le32(d, 1), f32(d, x), f32(d, y), f32(d, w), f32(d, h);
+  return plus_record(0x400A, 0x8000, d, twelve);
+}
+Bytes fill_rect_brush_record(uint8_t brush, float x, float y, float w, float h) {
+  Bytes d;
+  le32(d, brush), le32(d, 1), f32(d, x), f32(d, y), f32(d, w), f32(d, h);
+  return plus_record(0x400A, 0, d);
+}
+Bytes brush_object_record(uint8_t id, uint32_t argb) {
+  Bytes d;
+  le32(d, 0xDBC01002), le32(d, 0), le32(d, argb);
+  return plus_record(0x4008, uint16_t(1 << 8 | id), d);
+}
+// SetTSGraphics: the world transform a translation, PixelOffsetMode none, no palette.
+Bytes ts_graphics_record(float dx, float dy) {
+  Bytes d;
+  d.push_back(0), d.push_back(0), d.push_back(0), d.push_back(0);   // AntiAliasMode, TextRenderHint, CompositingMode, CompositingQuality
+  le16(d, 0), le16(d, 0), le16(d, 0);                               // RenderOriginX, RenderOriginY, TextContrast
+  d.push_back(0), d.push_back(0);                                   // FilterType, PixelOffset
+  f32(d, 1), f32(d, 0), f32(d, 0), f32(d, 1), f32(d, dx), f32(d, dy);
+  return plus_record(0x4039, 0, d);
+}
+// Draw GDI+ First/Next/End: the records cut at `cuts`, cbTotalEmfSize `emf` (the size with the cached entries in).
+std::vector<Bytes> gdip_draw(const Bytes& records, uint32_t emf, std::vector<size_t> cuts = {}) {
+  std::vector<Bytes> out;
+  size_t at = 0;
+  cuts.push_back(records.size());
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    const bool first = i == 0, last = i + 1 == cuts.size();
+    const uint8_t type = last ? 0x07 : first ? 0x05 : 0x06;
+    Bytes b = {0};
+    le16(b, uint32_t(cuts[i] - at));
+    if (type != 0x06) le32(b, uint32_t(records.size())), le32(b, emf);
+    b.insert(b.end(), records.begin() + long(at), records.begin() + long(cuts[i]));
+    out.push_back(alternate(type, b));
+    at = cuts[i];
+  }
+  return out;
+}
+std::vector<Bytes> gdip_cache(uint16_t type, uint16_t index, const Bytes& records, uint8_t flags = 0, std::vector<size_t> cuts = {}) {
+  std::vector<Bytes> out;
+  size_t at = 0;
+  cuts.push_back(records.size());
+  for (size_t i = 0; i < cuts.size(); ++i) {
+    const bool first = i == 0, last = i + 1 == cuts.size();
+    const uint8_t order = last ? 0x0A : first ? 0x08 : 0x09;
+    Bytes b = {first ? flags : uint8_t(0)};
+    le16(b, type), le16(b, index), le16(b, uint32_t(cuts[i] - at));
+    if (order != 0x09) le32(b, uint32_t(records.size()));
+    b.insert(b.end(), records.begin() + long(at), records.begin() + long(cuts[i]));
+    out.push_back(alternate(order, b));
+    at = cuts[i];
+  }
+  return out;
+}
+Status send_all(Fixture& f, const std::vector<Bytes>& orders, gdi::Rect* damage = nullptr) {
+  for (const Bytes& o : orders) {
+    const Status s = f.send(o, damage);
+    if (s != Status::Ok) return s;
+  }
+  return Status::Ok;
+}
+
+void test_gdiplus() {
+  printf("GDI+ orders\n");
+  {
+    // The capability set: 36 bytes after the type and length, every cache at the specification's maxima.
+    TestAllocator a;
+    {
+      ByteBuffer cap(a);
+      CHECK(GdiPlusOrders::write_capability(&cap) && cap.size() == 36);
+      const Bytes want = {1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 10, 0, 5, 0, 5, 0, 10, 0, 2, 0, 0, 2, 0, 8, 0, 4, 64, 0, 0, 16, 0, 1, 128, 0};
+      CHECK(cap.size() == want.size() && memcmp(cap.view().data(), want.data(), want.size()) == 0);
+      ByteBuffer err(a);
+      CHECK(GdiPlusOrders::write_error_pdu(&err) && err.size() == 4 && err.view()[0] == 1);
+    }
+  }
+  Fixture f;
+  auto& e = f.expected;
+  {
+    // A Draw GDI+ End on its own, 8-byte headers.
+    const Bytes recs = fill_rect_record(0xFF336699, 10, 5, 20, 10);
+    gdi::Rect damage;
+    CHECK(send_all(f, gdip_draw(recs, uint32_t(recs.size())), &damage) == Status::Ok);
+    ref_paint(e, gdi::Rect{10, 5, 30, 15}, kNoClip, 0xF0, nullptr, solid(0xFF336699));
+    f.check("Draw GDI+ End");
+    CHECK(damage.left <= 10 && damage.top <= 5 && damage.right >= 30 && damage.bottom >= 15 && damage.right <= 31 && damage.bottom <= 16);
+  }
+  {
+    // First, Next, Next, End with the records split mid-record, 12-byte headers.
+    Bytes recs = fill_rect_record(0xFF00FF00, 40, 0, 8, 8, true);
+    add(recs, fill_rect_record(0xFFFF0000, 50, 30, 30, 4, true));
+    CHECK(send_all(f, gdip_draw(recs, uint32_t(recs.size()), {5, 20, 40})) == Status::Ok);
+    ref_paint(e, gdi::Rect{40, 0, 48, 8}, kNoClip, 0xF0, nullptr, solid(0xFF00FF00));
+    ref_paint(e, gdi::Rect{50, 30, 80, 34}, kNoClip, 0xF0, nullptr, solid(0xFFFF0000));
+    f.check("Draw GDI+ First, Next and End");
+    CHECK(f.orders.gdiplus()->drawings() == 2);
+  }
+  {
+    // A brush cached in pieces (Cache First, Next, End) at brush entry 4, then drawn through a reference (an EmfPlusObject record with the
+    // cached flag: object id 7), and the graphics state cached and referenced: a translation by (3, 40).
+    const Bytes brush = brush_object_record(7, 0xFF8040C0);
+    CHECK(send_all(f, gdip_cache(2, 4, brush, 0, {3, 9})) == Status::Ok);
+    CHECK(f.orders.gdiplus()->has_cache_entry(2, 4));
+    const Bytes graphics = ts_graphics_record(3, 40);
+    CHECK(send_all(f, gdip_cache(1, 0, graphics)) == Status::Ok);
+    Bytes recs = plus_reference(0x4039, 0, 0);
+    add(recs, plus_reference(0x4008, 1 << 8 | 7, 4));
+    add(recs, fill_rect_brush_record(7, 0, 0, 5, 6));
+    const uint32_t emf = uint32_t(recs.size() - 20 + brush.size() + graphics.size());
+    CHECK(send_all(f, gdip_draw(recs, emf)) == Status::Ok);
+    ref_paint(e, gdi::Rect{3, 40, 8, 46}, kNoClip, 0xF0, nullptr, solid(0xFF8040C0));
+    f.check("cached brush and graphics state");
+    CHECK(!f.orders.take_gdiplus_error());
+    // The state stays: the next drawing (no SetTSGraphics) is still translated.
+    const Bytes more = fill_rect_record(0xFFFFFFFF, 0, 0, 2, 2);
+    CHECK(send_all(f, gdip_draw(more, uint32_t(more.size()))) == Status::Ok);
+    ref_paint(e, gdi::Rect{3, 40, 5, 42}, kNoClip, 0xF0, nullptr, solid(0xFFFFFFFF));
+    f.check("the graphics state stays");
+    // GDIP_REMOVE_CACHEENTRY with a new brush in the same entry.
+    CHECK(send_all(f, gdip_cache(2, 4, brush_object_record(7, 0xFF0000FF), 0x01)) == Status::Ok);
+    Bytes again = ts_graphics_record(0, 0);
+    add(again, plus_reference(0x4008, 1 << 8 | 7, 4));
+    add(again, fill_rect_brush_record(7, 90, 60, 6, 4));
+    CHECK(send_all(f, gdip_draw(again, uint32_t(again.size() - 10 + brush.size()))) == Status::Ok);
+    ref_paint(e, gdi::Rect{90, 60, 96, 64}, kNoClip, 0xF0, nullptr, solid(0xFF0000FF));
+    f.check("a cache entry replaced");
+  }
+  {
+    // Drawing on an offscreen bitmap leaves the screen, and MemBlt shows it.
+    Bytes create;
+    le16(create, 9), le16(create, 16), le16(create, 8);
+    CHECK(f.send(alternate(0x01, create)) == Status::Ok);
+    CHECK(f.send(alternate(0x00, {9, 0})) == Status::Ok);
+    const Bytes recs = fill_rect_record(0xFF102030, 4, 2, 8, 4);
+    gdi::Rect damage;
+    CHECK(send_all(f, gdip_draw(recs, uint32_t(recs.size())), &damage) == Status::Ok);
+    CHECK(damage.empty());
+    f.check("GDI+ drawing offscreen");
+    CHECK(f.send(alternate(0x00, {0xFF, 0xFF})) == Status::Ok);
+    CHECK(f.send(f.enc.order(0x0D, {0xFF, 0, 48, 16, 8, 0xCC, 0, 0, 9})) == Status::Ok);
+    ref_paint(e, gdi::Rect{0, 48, 16, 56}, kNoClip, 0xF0, nullptr, solid(0xFF000000));
+    ref_paint(e, gdi::Rect{4, 50, 12, 54}, kNoClip, 0xF0, nullptr, solid(0xFF102030));
+    f.check("MemBlt of the GDI+ offscreen drawing");
+  }
+  {
+    // Contents that are wrong: the order is dropped (no protocol failure), the Error PDU is due once, and GDI+ drawing stops.
+    Bytes big;
+    for (int i = 0; i < 150; ++i) add(big, brush_object_record(1, 0xFFFFFFFF));
+    const std::vector<std::vector<Bytes>> wrong = {
+        gdip_draw(fill_rect_record(0xFFFFFFFF, 0, 0, 96, 64), 99),           // cbTotalEmfSize
+        gdip_draw(plus_reference(0x4008, 1 << 8 | 2, 3), 10),                // an empty cache entry
+        gdip_draw(plus_reference(0x400A, 0x8000, 0), 10),                    // a reference to no cache
+        gdip_cache(2, 5, brush_object_record(1, 0xFFFFFFFF)),                // entry 5 of 5
+        gdip_cache(6, 0, brush_object_record(1, 0xFFFFFFFF)),                // no cache type 6
+        gdip_cache(3, 0, brush_object_record(1, 0xFFFFFFFF)),                // a brush in the pen cache
+        gdip_draw(Bytes{1, 0x40, 0, 0, 4, 0, 0, 0}, 8),                      // a record shorter than its header
+        gdip_draw(plus_record(0x4026, 0, Bytes{9, 0, 0, 0}), 12),            // Restore of no state: does not play
+        {gdip_draw(fill_rect_record(0xFFFFFFFF, 0, 0, 96, 64), 32, {8})[1]}, // a lone End with 24 of its 32 bytes
+        gdip_cache(2, 0, big),                                               // larger than the brush chunk size
+    };
+    for (const auto& orders : wrong) {
+      Fixture g;
+      CHECK(send_all(g, orders) == Status::Ok);
+      CHECK(g.orders.take_gdiplus_error());
+      CHECK(!g.orders.take_gdiplus_error());
+      CHECK(g.orders.gdiplus()->disabled());
+      const Bytes recs = fill_rect_record(0xFFFFFFFF, 0, 0, 4, 4);
+      CHECK(send_all(g, gdip_draw(recs, uint32_t(recs.size()))) == Status::Ok);
+      CHECK(g.screen.get(1, 1) == 0xFF000000u);
+      CHECK(!g.orders.take_gdiplus_error());
+    }
+    // A Next with no First.
+    {
+      Fixture g;
+      Bytes next = {0};
+      le16(next, 2), next.push_back(1), next.push_back(0x40);
+      CHECK(g.send(alternate(0x06, next)) == Status::Ok && g.orders.take_gdiplus_error());
+    }
+    // A reactivation at the same depth keeps the caches; a new colour depth starts over (and draws again).
+    Fixture g;
+    CHECK(send_all(g, gdip_draw(Bytes{1, 0x40}, 2)) == Status::Ok && g.orders.take_gdiplus_error());
+    CHECK(g.orders.reset(32, true));
+    CHECK(g.orders.gdiplus()->disabled());
+    CHECK(g.orders.reset(16, true));
+    CHECK(!g.orders.gdiplus()->disabled());
+    const Bytes recs = fill_rect_record(0xFFFFFFFF, 0, 0, 4, 4);
+    CHECK(send_all(g, gdip_draw(recs, uint32_t(recs.size()))) == Status::Ok);
+    CHECK(g.screen.get(1, 1) == 0xFFFFFFFFu);
+  }
+  {
+    // Every order cut short within its fixed fields is a protocol failure, never a read past the end; then bit flips.
+    Bytes recs = ts_graphics_record(1, 1);
+    add(recs, fill_rect_record(0xFF00FF00, 0, 0, 10, 10));
+    std::vector<Bytes> orders = gdip_cache(2, 1, brush_object_record(3, 0xFF112233), 0, {10});
+    for (const Bytes& o : gdip_draw(recs, uint32_t(recs.size()), {30})) orders.push_back(o);
+    for (const Bytes& o : orders)
+      for (size_t cut = 1; cut < o.size(); ++cut) {
+        Fixture g;
+        const Bytes part(o.begin(), o.begin() + long(cut));
+        CHECK(g.send(part) == Status::Corrupt);
+      }
+    Bytes all;
+    for (const Bytes& o : orders) add(all, o);
+    for (int i = 0; i < 3000; ++i) {
+      Fixture g;
+      Bytes t = all;
+      const int flips = 1 + int(rnd() % 4);
+      for (int k = 0; k < flips; ++k) t[rnd() % t.size()] ^= uint8_t(1u << (rnd() % 8));
+      gdi::Rect d;
+      (void)g.orders.handle(ConstByteView(t.data(), t.size()), uint32_t(orders.size()), g.screen.target(), g.palette, &d);
+    }
+  }
+}
+
 int main() {
   test_rop3();
   test_lines();
@@ -1745,6 +1984,7 @@ int main() {
   }
   test_damage(stream, count);
   test_persistent();
+  test_gdiplus();
   if (g_failed) {
     printf("RdpOrdersTest: %d checks FAILED\n", g_failed);
     return 1;

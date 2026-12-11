@@ -523,6 +523,8 @@ struct Results {
   uint32_t gfx_create_status = 0xFFFFFFFF, gfx_ack_frame = 0, gfx_ack_total = 0;
   int gfx_acks = 0;
   int persistent_key_lists = 0;     // Persistent Key List PDUs (the revision 2 bitmap caches)
+  int gdiplus_errors = 0;           // GDI+ Error PDUs (pduType2 49), and whether each had flags GDIPLUS_ERR_FLUSH_AND_DISABLE_DRAWGDIPLUS
+  bool gdiplus_error_flags_ok = true;
   std::vector<uint64_t> persistent_keys;   // the keys they listed, cache 0's first
   uint32_t persistent_totals[5] = {};
   // RemoteApp.
@@ -1241,6 +1243,10 @@ struct RdpServer final : fakenet::IPeer {
       case 31: return;                       // Synchronize
       case 20: return;                       // Control (cooperate, request control)
       case 39: return font_list();
+      case 49:                               // GDI+ Error PDU (MS-RDPEGDI 2.2.2.3.4): flags
+        ++results.gdiplus_errors;
+        results.gdiplus_error_flags_ok &= body.size() == 4 && get32(&body[0]) == 1;
+        return;
       case 43: {                             // Persistent Key List (2.2.1.17.1): the entries of this PDU, the totals, the first and last flags, keys
         if (body.size() < 24) return error("a short Persistent Key List");
         uint32_t here = 0, sum = 0;
@@ -1503,6 +1509,12 @@ struct RdpServer final : fakenet::IPeer {
       if (type == 19)
         caches_ok &= n == 40 && get16(&d[at + 4]) == (config.persistent ? 1 : 0) && d[at + 7] == 3 &&
                      get32(&d[at + 8]) == (600 | (config.persistent ? 0x80000000u : 0)) && get32(&d[at + 16]) == (1024 | (config.persistent ? 0x80000000u : 0));
+      // TS_DRAW_GDIPLUS_CAPABILITYSET: supported, cache level one, the caches at the specification's maxima.
+      if (type == 22)
+        caches_ok &= n == 40 && get32(&d[at + 4]) == 1 && get32(&d[at + 12]) == 1 && get16(&d[at + 16]) == 10 && get16(&d[at + 18]) == 5 &&
+                     get16(&d[at + 20]) == 5 && get16(&d[at + 22]) == 10 && get16(&d[at + 24]) == 2 && get16(&d[at + 26]) == 512 &&
+                     get16(&d[at + 28]) == 2048 && get16(&d[at + 30]) == 1024 && get16(&d[at + 32]) == 64 && get16(&d[at + 34]) == 4096 &&
+                     get16(&d[at + 36]) == 256 && get16(&d[at + 38]) == 128;
       if (type == 21) caches_ok &= n == 12 && get32(&d[at + 4]) == 2 && get16(&d[at + 8]) == 2560 && get16(&d[at + 10]) == 256;   // DrawNineGrid cache
       if (type == 15) caches_ok &= n == 8 && get32(&d[at + 4]) == 2;                       // BRUSH_COLOR_FULL
       if (type == 16) caches_ok &= n == 52 && get16(&d[at + 48]) == 3;                     // GLYPH_SUPPORT_ENCODE
@@ -1518,7 +1530,7 @@ struct RdpServer final : fakenet::IPeer {
     }
     if (at != d.size()) return error("bytes after the capability sets");
     const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 10) | (1u << 13) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 19) |
-                            (1u << 20) | (1u << 21);
+                            (1u << 20) | (1u << 21) | (1u << 22);
     results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok && caches_ok;
     if (!results.confirm_ok)
       printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d caches %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok,
@@ -1658,6 +1670,26 @@ struct RdpServer final : fakenet::IPeer {
       o.push_back(3), add(o, {0xFF, 0xFF, 0xFF}), le16(o, 560), le16(o, 300), le16(o, 567), le16(o, 301), le16(o, 560), le16(o, 300);
       add(o, {2, 1, 0});
       fast_path(0, o);
+      // GDI+ remoting: a Draw GDI+ End with an EmfPlusFillRects (8-byte record header, a solid colour, 10 x 5 at (600, 340)), then one whose
+      // cbTotalEmfSize is wrong: the client answers that with the GDI+ Error PDU and draws no more GDI+ (the second rectangle stays out).
+      const auto gdip = [&](float x, uint32_t emf_extra) {
+        Bytes rec;
+        le16(rec, 0x400A), le16(rec, 0x8000), le32(rec, 32);
+        const float f[4] = {x, 340, 10, 5};
+        le32(rec, 0xFF445566), le32(rec, 1);
+        for (float v : f) {
+          uint32_t bits;
+          memcpy(&bits, &v, 4);
+          le32(rec, bits);
+        }
+        Bytes g;
+        le16(g, 1);
+        g.push_back(0x07 << 2 | 0x02), g.push_back(0), le16(g, uint32_t(rec.size())), le32(g, uint32_t(rec.size())), le32(g, uint32_t(rec.size()) + emf_extra);
+        add(g, rec);
+        fast_path(0, g);
+      };
+      gdip(600, 0);
+      gdip(620, 4);
       // Slow-path: a LineTo (R2_COPYPEN, red).
       Bytes slow;
       le16(slow, 0), le16(slow, 0), le16(slow, 1), le16(slow, 0);
@@ -2479,6 +2511,10 @@ void test_full_session(int compression) {
   }
   // The drawing orders' pictures, and the empty Persistent Key List of the first activation (none in a deactivation-reactivation).
   CHECK(r.persistent_key_lists == 1 && r.persistent_keys.empty());
+  // GDI+: the first rectangle drawn (pixel centres within [600, 610) x [340, 345)), the second refused and reported once.
+  CHECK(pixel(run, 600, 340) == 0xFF445566 && pixel(run, 609, 344) == 0xFF445566 && pixel(run, 610, 340) == 0xFF000000 && pixel(run, 600, 345) == 0xFF000000);
+  CHECK(pixel(run, 620, 340) == 0xFF000000);
+  CHECK(r.gdiplus_errors == 1 && r.gdiplus_error_flags_ok);
   CHECK(pixel(run, 500, 300) == 0xFF112233 && pixel(run, 539, 319) == 0xFF112233 && pixel(run, 540, 300) == 0xFF000000 && pixel(run, 500, 320) == 0xFF000000);
   CHECK(pixel(run, 550, 300) == 0xFFFF0000 && pixel(run, 551, 300) == 0xFF00FF00 && pixel(run, 550, 301) == 0xFF0000FF && pixel(run, 551, 301) == 0xFFFFFFFF);
   CHECK(pixel(run, 560, 300) == 0xFFFFFFFF && pixel(run, 567, 300) == 0xFFFFFFFF && pixel(run, 560, 301) == 0xFFFFFFFF && pixel(run, 567, 301) == 0xFFFFFFFF);

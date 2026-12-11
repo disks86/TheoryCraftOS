@@ -486,6 +486,9 @@ bool DrawingOrders::reset(uint32_t bpp, bool rev2, uint8_t glyph_support) {
   const bool keep = state_ && bpp == bpp_ && rev2 == rev2_ && glyph_support == glyph_support_;
   state_ = UniquePointer<State>::make(allocator_);
   if (!state_) [[unlikely]] return false;
+  if (!gdiplus_) gdiplus_ = UniquePointer<GdiPlusOrders>::make(allocator_, allocator_);
+  if (!gdiplus_) [[unlikely]] return false;
+  if (!keep) gdiplus_->reset();
   surface_ = -1;
   rfx_.reset();
   bpp_ = bpp;
@@ -1581,8 +1584,23 @@ uint32_t DrawingOrders::color_from_bitmap(uint32_t v, uint32_t bpp) {
 
 // --- alternate secondary orders ---------------------------------------------------------------------------------------------------
 
-Status DrawingOrders::alternate(ByteReader& r, uint8_t type, Context&) {
+Status DrawingOrders::alternate(ByteReader& r, uint8_t type, Context& c) {
   switch (type) {
+    case GdiPlusOrders::kFirst:
+    case GdiPlusOrders::kNext:
+    case GdiPlusOrders::kEnd:
+    case GdiPlusOrders::kCacheFirst:
+    case GdiPlusOrders::kCacheNext:
+    case GdiPlusOrders::kCacheEnd: {   // GDI+ 1.1 remoting: drawn onto the current surface
+      gdi::Target t;
+      gdi::Rect* drawn = nullptr;
+      if (!gdiplus_ || !target(c, &t, &drawn)) [[unlikely]] return fail(Status::Corrupt, "a Draw GDI+ order with no surface to draw on");
+      switch (gdiplus_->order(type, r, t, drawn)) {
+        case GdiPlusOrders::Status::Ok: return Status::Ok;
+        case GdiPlusOrders::Status::OutOfMemory: return Status::OutOfMemory;
+        default: return fail(Status::Corrupt, gdiplus_->failure());
+      }
+    }
     case kSwitchSurface: {
       const uint16_t id = r.le16();
       if (!r.ok()) [[unlikely]] return fail(Status::Corrupt, "a Switch Surface order cut short");
