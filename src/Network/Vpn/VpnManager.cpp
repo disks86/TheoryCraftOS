@@ -250,6 +250,7 @@ void VpnManager::step() {
     }
     profile_ = util::move(profile);
     was_up_ = false;
+    was_tunnel_ = false;
     cancelled_ = false;
     retry_delay_ms_ = 0;
     {
@@ -320,6 +321,7 @@ void VpnManager::step() {
     if (!tunnel_up_) {
       tunnel_up_ = true;
       was_up_ = true;
+      was_tunnel_ = true;
       retry_delay_ms_ = 0;
       start_dhcp_inform();
       apply_up();
@@ -339,13 +341,17 @@ void VpnManager::step() {
     status_.statistics = tunnel_->statistics();
     return;
   }
+  if (state == TunnelState::Inside) {
+    serve_inside();
+    return;
+  }
   if (!tunnel_finished(state)) return;
 
   // The connection ended by itself (the server went away, said goodbye, or refused us).
   const TunnelError error = state == TunnelState::Failed ? tunnel_->error() : TunnelError::Unreachable;
   String text(allocator_);
   if (!text.assign(state == TunnelState::Failed ? tunnel_->error_text() : StringView("The server ended the connection."))) [[unlikely]] text.clear();
-  const bool up_before = tunnel_up_;
+  const bool up_before = tunnel_up_ || tunnel_inside_;
   // (a tunnel that retries by itself has already gone through its servers as its settings say: before it was up, a server it could not
   // reach is final; other failures are tried again as for any tunnel)
   const bool retried = !up_before && tunnel_->retries_by_itself() && (error == TunnelError::Unreachable || error == TunnelError::Timeout);
@@ -360,7 +366,7 @@ void VpnManager::step() {
   if (reconnect && (was_up_ || attempts < kTriesBeforeUp)) {
     retry_delay_ms_ = retry_delay_ms_ ? (retry_delay_ms_ * 2 > kMaxRetryMs ? kMaxRetryMs : retry_delay_ms_ * 2) : kFirstRetryMs;
     retry_at_ms_ = now_ms() + retry_delay_ms_;
-    apply_down(kill_switch && was_up_);
+    apply_down(kill_switch && was_tunnel_);
     {
       kernel::ScopedMutex lock(status_lock_);
       status_.error = error;
@@ -372,6 +378,50 @@ void VpnManager::step() {
     return;
   }
   fail(error, text.view());
+}
+
+// The tunnel found this computer inside the corporate network and keeps a session without a tunnel (TunnelState::Inside): nothing goes
+// through the VPN (no addresses, no routes, no kill switch), and the state says so. When the network that reaches the server changes, the
+// connection starts again from the beginning, which looks again whether this computer is inside.
+void VpnManager::serve_inside() {
+  if (!tunnel_inside_) {
+    tunnel_inside_ = true;
+    was_up_ = true;
+    retry_delay_ms_ = 0;
+    apply_down(false);
+    {
+      kernel::ScopedMutex lock(status_lock_);
+      status_.addresses = TunnelAddresses();
+      status_.connected_ms = now_ms();
+      status_.attempt = 0;
+      status_.retry_in_ms = 0;
+      status_.error = TunnelError::None;
+      status_.error_text[0] = 0;
+      status_.full_tunnel = false;
+      copy_text(status_.description, tunnel_->description());
+    }
+    route_check_ms_ = now_ms() + 1000;
+    add_log_parts("Inside the corporate network: no tunnel is needed. ", tunnel_->description());
+    set_state(VpnState::Inside);
+  }
+  if (now_ms() >= route_check_ms_) {
+    route_check_ms_ = now_ms() + 1000;
+    INetworkStack* route = stacks_.route_physical(server_address_);
+    if (route != transport_) {
+      end_tunnel(true);
+      if (!profile_ || !profile_->settings.get_bool(keys::kReconnect, true)) {
+        fail(TunnelError::Unreachable, "The network changed.");
+        return;
+      }
+      add_log("The network changed; looking again for the corporate network.");
+      retry_delay_ms_ = 0;
+      retry_at_ms_ = now_ms();
+      set_state(VpnState::Reconnecting);
+      return;
+    }
+  }
+  kernel::ScopedMutex lock(status_lock_);
+  status_.statistics = tunnel_->statistics();
 }
 
 void VpnManager::begin_attempt() {
@@ -391,7 +441,7 @@ void VpnManager::begin_attempt() {
     fail(TunnelError::Unreachable, "No network connection reaches the server.");
     return;
   }
-  if (was_up_ && profile_->settings.get_bool(keys::kKillSwitch, false)) apply_down(true);
+  if (was_tunnel_ && profile_->settings.get_bool(keys::kKillSwitch, false)) apply_down(true);
   TunnelEnvironment env;
   env.allocator = &allocator_;
   env.transport = transport_;
@@ -442,6 +492,13 @@ bool VpnManager::resolve_host(StringView host, IpAddress* out) {
 
 bool VpnManager::resolve(StringView name, IpAddress* out) { return resolve_host(name, out); }
 
+bool VpnManager::resolve_address(const IpAddress& address, String* name) {
+  char host[256];
+  uint32_t length = 0;
+  if (stacks_.resolve_address(address, kResolveTimeoutMs, ArrayView<char>(host), &length, true) != NetworkStackSet::ReverseResult::Found) return false;
+  return name->assign(StringView(host, length));
+}
+
 INetworkStack* VpnManager::move_server(const IpAddress& server) {
   INetworkStack* route = stacks_.route_physical(server);
   if (!route) return nullptr;
@@ -487,6 +544,10 @@ void VpnManager::end_tunnel(bool tell_server) {
     tunnel_up_ = false;
     nic_->set_down();
     add_log("Disconnected.");
+  }
+  if (tunnel_inside_) {
+    tunnel_inside_ = false;
+    add_log("The session inside the corporate network ended.");
   }
 }
 
@@ -771,7 +832,7 @@ void VpnManager::fail(TunnelError error, StringView text) {
   }
   add_log_parts("Failed: ", text);
   retry_at_ms_ = 0;
-  const bool keep = was_up_ && profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
+  const bool keep = was_tunnel_ && profile_ && profile_->settings.get_bool(keys::kKillSwitch, false);
   apply_down(keep);
   if (!keep) profile_.reset();
   set_state(VpnState::Failed);

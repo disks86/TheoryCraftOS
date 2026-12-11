@@ -53,6 +53,16 @@ struct DnsResolver::Query final : IDnsQuery {
     kernel::ScopedRecursiveMutex guard(*mutex);
     return ttl_;
   }
+  bool no_such_name() const override {
+    kernel::ScopedRecursiveMutex guard(*mutex);
+    return status_ == DnsStatus::NotFound && no_such_name_;
+  }
+  uint32_t host_name(ArrayView<char> out) const override {
+    kernel::ScopedRecursiveMutex guard(*mutex);
+    if (status_ != DnsStatus::Resolved || type != dns::kTypePtr) return 0;
+    const StringView host(host_);
+    return host.copy_to(out) ? static_cast<uint32_t>(host.size()) : 0;
+  }
   uint32_t srv_records(ArrayView<SrvRecord> out) const override {
     kernel::ScopedRecursiveMutex guard(*mutex);
     uint32_t n = 0;
@@ -65,6 +75,8 @@ struct DnsResolver::Query final : IDnsQuery {
   DnsStatus status_ = DnsStatus::Pending;
   IpAddress address_;
   uint32_t ttl_ = 0;
+  char host_[dns::kMaxTextName + 2] = {};  // PTR: the answer's host name
+  bool no_such_name_ = false;              // NotFound: NXDOMAIN (else NODATA)
   // An SRV query's records, in priority (ascending) then weight (descending) order.
   SrvRecord srv_[kMaxSrvRecords] = {};
   SrvRecord srv_parsed[kMaxSrvRecords * 2] = {};  // (a reply's records before sorting: kept here rather than on the stack)
@@ -127,7 +139,7 @@ const DnsResolver::CacheEntry* DnsResolver::lookup(StringView name, uint16_t typ
   return nullptr;
 }
 
-void DnsResolver::remember(const Query& q, bool found, const IpAddress& address, uint32_t ttl_seconds) {
+void DnsResolver::remember(const Query& q, bool found, const IpAddress& address, StringView host, uint32_t ttl_seconds) {
   StringView name(q.name);
   const uint16_t type = q.type;
   if (type == dns::kTypeSrv) return;  // SRV answers are not cached
@@ -136,8 +148,10 @@ void DnsResolver::remember(const Query& q, bool found, const IpAddress& address,
   CacheEntry entry{};
   if (name.ends_with('.')) name = name.without_suffix(1);
   if (name.empty() || !name.copy_to(ArrayView<char>(entry.name))) return;  // names too long for the cache are simply not cached
+  if (!host.copy_to(ArrayView<char>(entry.host))) [[unlikely]] return;
   entry.type = type;
   entry.found = found;
+  entry.no_such_name = !found && q.no_such_name_;
   entry.address = address;
   entry.expires_ms = stack_.now_ms() + uint64_t{ttl_seconds} * 1000;
 
@@ -158,6 +172,13 @@ void DnsResolver::remember(const Query& q, bool found, const IpAddress& address,
 
 SharedPointer<IDnsQuery> DnsResolver::query(StringView name) { return start(name, dns::kTypeA); }
 SharedPointer<IDnsQuery> DnsResolver::query_aaaa(StringView name) { return start(name, dns::kTypeAaaa); }
+SharedPointer<IDnsQuery> DnsResolver::query_ptr(const IpAddress& address) {
+  char name[80];
+  const uint32_t n = reverse_lookup_name(address, ArrayView<char>(name));
+  if (n == 0) [[unlikely]] return SharedPointer<IDnsQuery>();
+  return start(StringView(name, n), dns::kTypePtr);
+}
+
 SharedPointer<IDnsQuery> DnsResolver::query_srv(StringView name) { return start(name, dns::kTypeSrv); }
 
 // The server: the IPv4 one the configuration names, else the IPv6 one from the router advertisements.
@@ -180,7 +201,7 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   uint8_t scratch[dns::kMaxName + 1];
   Ipv4Address literal4;
   Ipv6Address literal6;
-  const bool is_v4 = parse_ipv4(name, &literal4), is_v6 = !is_v4 && parse_ipv6(name, &literal6);
+  const bool is_v4 = type != dns::kTypePtr && parse_ipv4(name, &literal4), is_v6 = type != dns::kTypePtr && !is_v4 && parse_ipv6(name, &literal6);
   if (!is_v4 && !is_v6 && !dns::encode_name(name, ByteView(scratch))) [[unlikely]] return SharedPointer<IDnsQuery>();  // not a valid host name
 
   SharedPointer<Query> q = SharedPointer<Query>::make(allocator_);
@@ -202,7 +223,9 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   }
   if (const CacheEntry* cached = type == dns::kTypeSrv ? nullptr : lookup(name, type)) {
     q->status_ = cached->found ? DnsStatus::Resolved : DnsStatus::NotFound;
+    q->no_such_name_ = cached->no_such_name;
     q->address_ = cached->address;
+    if (!StringView(cached->host).copy_to(ArrayView<char>(q->host_))) [[unlikely]] return SharedPointer<IDnsQuery>();
     q->ttl_ = static_cast<uint32_t>((cached->expires_ms - stack_.now_ms() + 999) / 1000);  // what is left of it, rounded up
     return SharedPointer<IDnsQuery>(q);
   }
@@ -249,11 +272,18 @@ dns::ParseResult DnsResolver::take_reply(Query& q, ConstByteView message) {
   dns::Answer answer;
   result = dns::parse_response(message, q.id, StringView(q.name), &answer, q.type);
   if (result == dns::ParseResult::Answer) {
+    StringView host;
+    if (q.type == dns::kTypePtr) {
+      host = StringView(answer.host);
+      if (!host.copy_to(ArrayView<char>(q.host_))) [[unlikely]] return dns::ParseResult::ServerError;   // (parse_response never gives a longer one)
+    }
     q.address_ = answer.address;
     q.ttl_ = answer.ttl;
-    remember(q, true, answer.address, answer.ttl);
+    remember(q, true, answer.address, host, answer.ttl);
   } else if (result == dns::ParseResult::NoSuchName || result == dns::ParseResult::NoAddress) {
-    remember(q, false, IpAddress(), kNegativeTtlSeconds);
+    // (NXDOMAIN and NODATA are told apart: Windows' getnameinfo gives WSAHOST_NOT_FOUND for one, WSANO_DATA for the other)
+    q.no_such_name_ = result == dns::ParseResult::NoSuchName;
+    remember(q, false, IpAddress(), StringView(), kNegativeTtlSeconds);
   }
   return result;
 }

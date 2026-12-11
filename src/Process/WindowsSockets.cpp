@@ -30,7 +30,8 @@ namespace {
 constexpr uint32_t kSuccess = 0, kAccessViolation = 0xC0000005u, kInvalidHandle = 0xC0000008u, kInvalidParameter = 0xC000000Du, kNotImplemented = 0xC0000002u,
                    kNoResources = 0xC000009Au, kInfoLengthMismatch = 0xC0000004u, kInvalidInfoClass = 0xC0000003u;
 constexpr uint32_t kStatusWouldBlock = 0xC0000103u;      // "not a directory" everywhere else; here, always on a Socket handle, it means WSAEWOULDBLOCK
-constexpr uint32_t kSockStream = 1, kSockDgram = 2, kSockRaw = 3, kNotFound = 0xC0000225u, kBufferTooSmall = 0xC0000023u;
+constexpr uint32_t kSockStream = 1, kSockDgram = 2, kSockRaw = 3, kNotFound = 0xC0000225u, kBufferTooSmall = 0xC0000023u, kIoTimeout = 0xC00000B5u,
+                   kNoMatch = 0xC0000272u;      // (STATUS_NO_MATCH: a reverse lookup's name exists, without a PTR record)
 
 bool slot_of(uint64_t handle, uint64_t* slot) {
   if (handle == 0 || handle % 4 != 0 || handle / 4 > Process::kMaxDescriptors) return false;
@@ -407,6 +408,37 @@ uint32_t nt_socket_control(Process& p, const SyscallRequest& r) {
       ByteWriter w{ByteView(v4)};
       w.be32(found.ipv4.value());
       return p.write_user(out_at, ConstByteView(v4)) ? kSuccess : kAccessViolation;
+    }
+    case 20: {   // ReverseLookup (In: ULONG family, then the 4- or 16-byte address; Out: the host name, NUL-terminated). Always waits for the answer.
+      uint8_t in[4 + 16];
+      if (in_length != 8 && in_length != 20) return kInfoLengthMismatch;
+      if (!p.read_user(r.args[2], ByteView(in, in_length))) return kAccessViolation;
+      ByteReader reader{ConstByteView(in, in_length)};
+      const uint32_t family = reader.le32();
+      if ((family != kWinAfInet || in_length != 8) && (family != kWinAfInet6 || in_length != 20)) return kInvalidParameter;
+      network::IpAddress address;
+      if (family == kWinAfInet) address = network::IpAddress(network::Ipv4Address::read(reader));
+      else address = network::IpAddress(network::Ipv6Address::read(reader));
+      if (out_length == 0) return kInfoLengthMismatch;
+      SocketManager::NameLookup lookup;
+      if (!sockets->start_reverse_lookup(address, &lookup)) return kNotFound;      // (no interface has a DNS server: nobody to ask)
+      char name[256];
+      uint32_t length = 0;
+      SocketManager::LookupResult result = SocketManager::LookupResult::Pending;
+      const uint64_t started = p.host().monotonic_ns();
+      constexpr uint64_t kLookupLimitNs = 15000000000ull;      // (the resolver gives up by itself sooner: this is only a backstop)
+      const uint32_t status = socket_wait(p, id, [&](bool* would_block) {
+        result = sockets->reverse_lookup_result(lookup, ArrayView<char>(name), &length);
+        if (result == SocketManager::LookupResult::Pending && p.host().monotonic_ns() - started > kLookupLimitNs) result = SocketManager::LookupResult::Failed;
+        *would_block = result == SocketManager::LookupResult::Pending;
+        return kSuccess;
+      }, true);
+      if (status != kSuccess) return status;
+      if (result == SocketManager::LookupResult::NotFound) return kNotFound;
+      if (result == SocketManager::LookupResult::NoRecord) return kNoMatch;
+      if (result != SocketManager::LookupResult::Found) return kIoTimeout;      // (no answer either way: a temporary failure)
+      if (out_length < length + 1) return kBufferTooSmall;
+      return p.write_user(out_at, StringView(name, length + 1).bytes()) ? kSuccess : kAccessViolation;      // (with its terminating zero)
     }
     case 10: {   // HasIpv6Route (Out: BOOLEAN: some interface has a global IPv6 address and a default router)
       if (out_length < 1) return kInfoLengthMismatch;

@@ -18,6 +18,7 @@
 
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Network/Dns/DnsMessage.hpp"
 #include "Network/Dns/DnsServerRules.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
 #include "Network/INetworkStack.hpp"
@@ -46,6 +47,7 @@ class DnsResolver final : public IDnsResolver {
 
   SharedPointer<IDnsQuery> query(StringView name) override;
   SharedPointer<IDnsQuery> query_aaaa(StringView name) override;
+  SharedPointer<IDnsQuery> query_ptr(const IpAddress& address) override;
   SharedPointer<IDnsQuery> query_srv(StringView name) override;
   void clear_cache() override;
   uint32_t cache_size() const override;
@@ -62,11 +64,13 @@ class DnsResolver final : public IDnsResolver {
  private:
   struct Query;
   struct CacheEntry {
-    char name[64];  // names longer than this are simply not cached
-    uint16_t type;  // A or AAAA (SRV answers are not cached)
-    bool found;     // false: a cached "no such name"
-    IpAddress address;
     uint64_t expires_ms;
+    IpAddress address;  // A, AAAA
+    uint16_t type;      // A, AAAA or PTR (SRV answers are not cached)
+    bool found;         // false: a cached "no such name" or "no such record"
+    bool no_such_name;  // (not found: NXDOMAIN rather than NODATA)
+    char name[dns::kMaxTextName + 1];  // the name asked for (an ip6.arpa name is 72 characters)
+    char host[dns::kMaxTextName + 1];  // PTR: the host name of the answer
   };
 
   void step(Query& query);
@@ -74,7 +78,7 @@ class DnsResolver final : public IDnsResolver {
   // Parses a reply to `query` and takes in what it says (the answer, the cache); the status is left for the caller to set.
   dns::ParseResult take_reply(Query& query, ConstByteView message);
   SharedPointer<IDnsQuery> start(StringView name, uint16_t type);
-  void remember(const Query& query, bool found, const IpAddress& address, uint32_t ttl_seconds);
+  void remember(const Query& query, bool found, const IpAddress& address, StringView host, uint32_t ttl_seconds);
   const CacheEntry* lookup(StringView name, uint16_t type);
   bool server(IpAddress* address) const;
   uint32_t random();

@@ -63,6 +63,9 @@ uint32_t nt_receive_socket(Process& p, const SyscallRequest& r);
 //   9 ResolveName (In: ULONG family - AF_INET asks DNS for A records, AF_INET6 for AAAA - then the name's bytes; Out: the 4- or 16-byte address). Always waits
 //     for the answer; STATUS_NOT_FOUND if there is none. Any socket handle will do.
 //  10 HasIpv6Route (Out: BOOLEAN - some interface has a global IPv6 address and a default router)
+//  20 ReverseLookup (In: ULONG family - AF_INET or AF_INET6 - then the 4- or 16-byte address; Out: the host name its PTR record names, NUL-terminated,
+//     at most 254 bytes). Always waits for the answer; STATUS_NOT_FOUND if the name does not exist (or no interface has a DNS server), STATUS_NO_MATCH if it has no PTR record,
+//     STATUS_IO_TIMEOUT if no server answered either way, STATUS_BUFFER_TOO_SMALL if Out cannot hold the name.
 uint32_t nt_socket_control(Process& p, const SyscallRequest& r);
 // NtSelectSockets(PULONG ReadCount, PULONG ReadHandles, PULONG WriteCount, PULONG WriteHandles, PULONG ExceptCount, PULONG ExceptHandles, PLARGE_INTEGER Timeout,
 // PULONG ReadyCount): each *Count is read/write, like a real fd_set's own fd_count field - in, how many handles its *Handles array holds; out, how many of them are

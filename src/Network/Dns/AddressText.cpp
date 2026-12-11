@@ -131,4 +131,42 @@ uint32_t format_ipv6(const Ipv6Address& address, ArrayView<char> out) {
   return n;
 }
 
+IpAddress unmapped_address(const IpAddress& address) {
+  if (!address.v6) return address;
+  const uint8_t* b = address.ipv6.bytes;
+  bool mapped = b[10] == 0xFF && b[11] == 0xFF;
+  for (uint32_t i = 0; i < 10; ++i) mapped &= b[i] == 0;
+  return mapped ? IpAddress(Ipv4Address::make(b[12], b[13], b[14], b[15])) : address;
+}
+
+uint32_t reverse_lookup_name(const IpAddress& given, ArrayView<char> out) {
+  constexpr char kHex[] = "0123456789abcdef";
+  const IpAddress address = unmapped_address(given);
+  char text[74];
+  uint32_t n = 0;
+  if (!address.v6) {
+    for (int i = 3; i >= 0; --i) {  // the octets in reverse order, in decimal
+      const uint8_t octet = address.ipv4.octets[i];
+      if (octet >= 100) text[n++] = static_cast<char>('0' + octet / 100);
+      if (octet >= 10) text[n++] = static_cast<char>('0' + octet / 10 % 10);
+      text[n++] = static_cast<char>('0' + octet % 10);
+      text[n++] = '.';
+    }
+    for (char c : StringView("in-addr.arpa")) text[n++] = c;
+  } else {
+    for (int i = 15; i >= 0; --i) {  // the nibbles in reverse order: the low one of each byte first
+      const uint8_t byte = address.ipv6.bytes[i];
+      text[n++] = kHex[byte & 15];
+      text[n++] = '.';
+      text[n++] = kHex[byte >> 4];
+      text[n++] = '.';
+    }
+    for (char c : StringView("ip6.arpa")) text[n++] = c;
+  }
+  if (out.size() <= n) [[unlikely]] return 0;
+  for (uint32_t i = 0; i < n; ++i) out[i] = text[i];
+  out[n] = '\0';
+  return n;
+}
+
 }  // namespace network

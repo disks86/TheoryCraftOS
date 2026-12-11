@@ -236,6 +236,82 @@ static void test_loopback(void)
     closesocket(udp_b);
 }
 
+/* Reverse lookups: loopback and this machine's own addresses are its name (as on Windows, which asks no DNS server for them); the flags and
+ * the argument errors of getnameinfo, GetNameInfoW and gethostbyaddr as Windows has them. */
+static void test_reverse(void)
+{
+    char own[256], host[256], service[32], first[256];
+    WCHAR whost[256], wservice[32];
+    SOCKADDR_IN sin;
+    SOCKADDR_IN6 sin6;
+    struct in_addr loop;
+    HOSTENT *he;
+    char *dot;
+
+    ok(!gethostname(own, sizeof(own)), "gethostname\n");
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_port = htons(80);
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ok(!getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, sizeof(host), service, sizeof(service), NI_NAMEREQD), "loopback by name\n");
+    ok(!_stricmp(host, own), "loopback is this machine: %s (%s)\n", host, own);
+    ok(!strcmp(service, "http"), "port 80 is %s\n", service);
+    ok(!getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, sizeof(host), service, sizeof(service), NI_NUMERICSERV), "NI_NUMERICSERV\n");
+    ok(!strcmp(service, "80"), "port 80 by number %s\n", service);
+    sin.sin_port = htons(53);
+    ok(!getnameinfo((SOCKADDR *)&sin, sizeof(sin), NULL, 0, service, sizeof(service), NI_DGRAM), "NI_DGRAM\n");
+    ok(!strcmp(service, "domain"), "UDP 53 is %s\n", service);
+    sin.sin_port = htons(80);
+    strcpy(first, own);
+    dot = strchr(first, '.');
+    if (dot) *dot = 0;
+    ok(!getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, sizeof(host), NULL, 0, NI_NOFQDN), "NI_NOFQDN\n");
+    ok(!_stricmp(host, first) && !strchr(host, '.'), "NI_NOFQDN gives %s\n", host);
+
+    /* the errors */
+    ok(getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, sizeof(host), NULL, 0, NI_NUMERICHOST | NI_NAMEREQD) == WSAEINVAL, "NUMERICHOST with NAMEREQD\n");
+    ok(getnameinfo((SOCKADDR *)&sin, sizeof(sin), NULL, 0, NULL, 0, 0) == WSAHOST_NOT_FOUND, "neither buffer\n");
+    ok(getnameinfo((SOCKADDR *)&sin, sizeof(sin) - 1, host, sizeof(host), NULL, 0, 0) == WSAEFAULT, "a short address\n");
+    ok(getnameinfo(NULL, sizeof(sin), host, sizeof(host), NULL, 0, 0) == WSAEFAULT, "no address\n");
+    ok(getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, 3, NULL, 0, NI_NUMERICHOST) == WSAEFAULT, "a host buffer too small\n");
+    sin.sin_family = AF_UNIX;
+    ok(getnameinfo((SOCKADDR *)&sin, sizeof(sin), host, sizeof(host), NULL, 0, 0) == WSAEAFNOSUPPORT, "another family\n");
+    sin.sin_family = AF_INET;
+
+    /* IPv6 loopback, numerically with its scope */
+    memset(&sin6, 0, sizeof(sin6));
+    sin6.sin6_family = AF_INET6;
+    sin6.sin6_addr.s6_addr[15] = 1;
+    ok(!getnameinfo((SOCKADDR *)&sin6, sizeof(sin6), host, sizeof(host), NULL, 0, NI_NAMEREQD), "::1 by name\n");
+    ok(!_stricmp(host, own), "::1 is this machine: %s\n", host);
+    sin6.sin6_addr.s6_addr[0] = 0xfe;
+    sin6.sin6_addr.s6_addr[1] = 0x80;
+    sin6.sin6_scope_id = 3;
+    ok(!getnameinfo((SOCKADDR *)&sin6, sizeof(sin6), host, sizeof(host), NULL, 0, NI_NUMERICHOST), "fe80::1 numerically\n");
+    ok(!strcmp(host, "fe80::1%3"), "fe80::1 with its scope: %s\n", host);
+
+    /* GetNameInfoW: the same in UTF-16, the sizes in characters */
+    ok(!GetNameInfoW((SOCKADDR *)&sin, sizeof(sin), whost, ARRAY_SIZE(whost), wservice, ARRAY_SIZE(wservice), NI_NUMERICHOST | NI_NUMERICSERV), "GetNameInfoW\n");
+    ok(!lstrcmpW(whost, L"127.0.0.1") && !lstrcmpW(wservice, L"80"), "GetNameInfoW %s %s\n", wine_dbgstr_w(whost), wine_dbgstr_w(wservice));
+    ok(GetNameInfoW((SOCKADDR *)&sin, sizeof(sin), whost, 3, NULL, 0, NI_NUMERICHOST) == WSAEFAULT, "GetNameInfoW: too small\n");
+
+    /* gethostbyaddr */
+    loop.s_addr = htonl(INADDR_LOOPBACK);
+    he = gethostbyaddr((const char *)&loop, sizeof(loop), AF_INET);
+    ok(he != NULL, "gethostbyaddr(127.0.0.1) %d\n", WSAGetLastError());
+    if (he)
+    {
+        ok(!_stricmp(he->h_name, own), "gethostbyaddr names %s\n", he->h_name);
+        ok(he->h_addrtype == AF_INET && he->h_length == 4, "type %d length %d\n", he->h_addrtype, he->h_length);
+        ok(he->h_addr_list[0] && !memcmp(he->h_addr_list[0], &loop, 4) && !he->h_addr_list[1], "the address list\n");
+        ok(he->h_aliases && !he->h_aliases[0], "no aliases\n");
+    }
+    WSASetLastError(0);
+    ok(!gethostbyaddr((const char *)&loop, 3, AF_INET) && WSAGetLastError() == WSAEFAULT, "a short address: %d\n", WSAGetLastError());
+    WSASetLastError(0);
+    ok(!gethostbyaddr((const char *)&loop, sizeof(loop), AF_IPX) && WSAGetLastError() == WSAEAFNOSUPPORT, "another family: %d\n", WSAGetLastError());
+}
+
 START_TEST(tcos_resolve)
 {
     WSADATA data;
@@ -246,5 +322,6 @@ START_TEST(tcos_resolve)
     test_own_name();
     test_socket_address();
     test_loopback();
+    test_reverse();
     WSACleanup();
 }

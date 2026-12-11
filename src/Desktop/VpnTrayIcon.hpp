@@ -17,8 +17,9 @@
  */
 // The VPN's indicator in the taskbar's status area, left of the clock: a padlock that is closed while a VPN connection is up and open while
 // there is none. While a connection is being made the open padlock has three dots in it; while the kill switch keeps everything out (the
-// connection dropped and is being made again) it has a bar across it. The shapes differ, not only the colours, and the tooltip says the
-// same in words.
+// connection dropped and is being made again) it has a bar across it. While the connection found this computer inside the corporate network
+// and keeps a session without a tunnel (VpnState::Inside: nothing goes through a VPN, so nothing is locked), it is a house, as the
+// GlobalProtect app shows that state. The shapes differ, not only the colours, and the tooltip says the same in words.
 //
 // A click (or Space or Enter) opens the VPN Connections window; the secondary click, Shift+F10 and the Menu key open its menu (the
 // owner sets it with set_context_menu()). Everything the menu does can also be done in the window.
@@ -30,7 +31,7 @@ namespace desktop {
 
 class VpnTrayIcon : public gui::Control {
  public:
-  enum class Look : uint8_t { Unlocked, Connecting, Locked, Blocked };
+  enum class Look : uint8_t { Unlocked, Connecting, Locked, Blocked, Inside };
   static constexpr int32_t kWidth = 28;
 
   explicit VpnTrayIcon(allocators::IAllocator& allocator) : Control(allocator), hint_(allocator) {}

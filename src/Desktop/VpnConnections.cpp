@@ -58,6 +58,7 @@ void state_text(const vpn::VpnStatus& status, String* out) {
     case VpnState::Failed:
       static_cast<void>(format_message(out, "Not connected: %1", status.error_text[0] ? StringView(status.error_text) : StringView(vpn::tunnel_error_name(status.error))));
       break;
+    case VpnState::Inside: static_cast<void>(out->assign("Inside the corporate network: no tunnel needed")); break;
   }
 }
 
@@ -324,7 +325,8 @@ void VpnConnections::tick() {
     const uint64_t version = vpn_->status_version();
     const vpn::VpnStatus status = vpn_->status();
     const uint64_t second = status.now_ms / 1000;
-    if (version != shown_status_ || (status.state == VpnState::Connected && second != shown_second_) || status.state == VpnState::Reconnecting) {
+    const bool ticking = status.state == VpnState::Connected || status.state == VpnState::Inside;
+    if (version != shown_status_ || (ticking && second != shown_second_) || status.state == VpnState::Reconnecting) {
       shown_status_ = version;
       shown_second_ = second;
       refresh_status(status);
@@ -410,7 +412,8 @@ void VpnConnections::refresh_status(const vpn::VpnStatus& status) {
   }
   traffic_value_.set_text(text.view());
   text.clear();
-  if (up && status.now_ms >= status.connected_ms) {
+  const bool inside = status.state == VpnState::Inside;
+  if ((up || inside) && status.now_ms >= status.connected_ms) {
     const uint64_t seconds = (status.now_ms - status.connected_ms) / 1000;
     const uint64_t parts[3] = {seconds / 3600, seconds / 60 % 60, seconds % 60};
     for (uint32_t i = 0; i < 3; ++i) {
@@ -420,8 +423,10 @@ void VpnConnections::refresh_status(const vpn::VpnStatus& status) {
     }
   }
   time_value_.set_text(text.view());
-  // The padlock: closed only while connected; dots while on the way; a bar while the kill switch holds everything back.
+  // The padlock: closed only while connected; dots while on the way; a bar while the kill switch holds everything back; a house while inside
+  // the corporate network without a tunnel.
   const VpnTrayIcon::Look look = up ? VpnTrayIcon::Look::Locked
+                                 : inside ? VpnTrayIcon::Look::Inside
                                  : status.kill_switch_blocking ? VpnTrayIcon::Look::Blocked
                                  : status.state == VpnState::Connecting || status.state == VpnState::Reconnecting ? VpnTrayIcon::Look::Connecting
                                                                                                                     : VpnTrayIcon::Look::Unlocked;
@@ -432,6 +437,9 @@ void VpnConnections::refresh_status(const vpn::VpnStatus& status) {
     case VpnTrayIcon::Look::Connecting: static_cast<void>(format_message(&hint, "VPN: connecting to %1", StringView(status.profile_name))); break;
     case VpnTrayIcon::Look::Blocked: static_cast<void>(format_message(&hint, "VPN: %1 is down. Traffic is blocked until it is back.", StringView(status.profile_name))); break;
     case VpnTrayIcon::Look::Unlocked: static_cast<void>(hint.assign("VPN: not connected")); break;
+    case VpnTrayIcon::Look::Inside:
+      static_cast<void>(format_message(&hint, "VPN: inside the corporate network (%1). No tunnel is needed.", StringView(status.profile_name)));
+      break;
   }
   icon_.set_hint(hint.view());
   // The list's status column follows too.
@@ -476,7 +484,10 @@ void VpnConnections::announce(const vpn::VpnStatus& status) {
   } else if (status.state == VpnState::Reconnecting && before == VpnState::Connected) {
     static_cast<void>(format_message(&line, status.kill_switch_blocking ? "The connection to %1 was lost. Traffic is blocked until it is back." : "The connection to %1 was lost. Trying again.", name));
     toasts_->post("VPN", line.view(), NoticeKind::Warning);
-  } else if (status.state == VpnState::Disconnected && before == VpnState::Connected) {
+  } else if (status.state == VpnState::Inside && (before != VpnState::Inside || before_profile != status.profile_id)) {
+    static_cast<void>(format_message(&line, "%1: this computer is inside the corporate network. No tunnel is needed.", name));
+    toasts_->post("VPN", line.view());
+  } else if (status.state == VpnState::Disconnected && (before == VpnState::Connected || before == VpnState::Inside)) {
     toasts_->post("VPN", "Disconnected.");
   }
 }
@@ -573,7 +584,7 @@ bool VpnConnections::connect_profile(uint32_t id) {
   UiGuard lock(this);
   if (!vpn_ || !id) return false;
   const vpn::VpnStatus status = vpn_->status();
-  if (status.profile_id == id && (status.state == VpnState::Connected || status.state == VpnState::Connecting)) return true;   // (already)
+  if (status.profile_id == id && (status.state == VpnState::Connected || status.state == VpnState::Connecting || status.state == VpnState::Inside)) return true;   // (already)
   if (!vpn_->connect(id)) {
     say(NoticeKind::Error, "The connection could not be started because the VPN is not running.");
     return false;

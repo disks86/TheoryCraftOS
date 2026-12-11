@@ -75,6 +75,7 @@ const char* vpn_state_name(VpnState state) {
     case VpnState::Reconnecting: return "Reconnecting";
     case VpnState::Disconnecting: return "Disconnecting";
     case VpnState::Failed: return "Failed";
+    case VpnState::Inside: return "Inside the corporate network";
   }
   return "";
 }

@@ -57,6 +57,15 @@ void VpnTrayIcon::paint(Painter& painter) {
   };
   // The shackle: an arch two pixels thick and two legs. Closed, both legs reach the body; open, the shackle is a pixel higher and its
   // right leg stops three pixels short of the body.
+  if (look_ == Look::Inside) {
+    // A house in the same box: a roof of five rows, then the walls with a door (the inside of the corporate network, no lock).
+    for (int32_t row = 0; row < 7; ++row) bar(7 - row, 1 + row, 2 + 2 * row, 1, ink);
+    bar(2, 8, 12, 8, ink);
+    bar(4, 9, 8, 6, t.face);
+    bar(7, 11, 2, 5, ink);   // the door
+    if (focused() && bounds_.width > 4 && bounds_.height > 4) painter.focus_frame({2, 2, bounds_.width - 4, bounds_.height - 4});
+    return;
+  }
   const bool closed = look_ == Look::Locked;
   const int32_t arch = closed ? 1 : 0;
   bar(5, arch, 6, 2, ink);
@@ -79,6 +88,8 @@ void VpnTrayIcon::paint(Painter& painter) {
       break;
     case Look::Blocked:      // a bar across: nothing gets through
       bar(2, 11, 12, 2, t.face);
+      break;
+    case Look::Inside:       // (drawn above)
       break;
   }
   if (focused() && bounds_.width > 4 && bounds_.height > 4) painter.focus_frame({2, 2, bounds_.width - 4, bounds_.height - 4});

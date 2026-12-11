@@ -163,7 +163,7 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   explicit GlobalProtectTunnel(const TunnelEnvironment& env)
       : env_(env), alloc_(*env.allocator), portal_host_(alloc_), host_(alloc_), clientos_(alloc_), computer_(alloc_), app_version_(alloc_), ca_(alloc_),
         user_(alloc_), password_(alloc_), alt_name_(alloc_), alt_secret_(alloc_), input_str_(alloc_), region_(alloc_),
-        portal_cookie_(alloc_), prelogon_cookie_(alloc_), reply_(alloc_), new_password_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
+        portal_cookie_(alloc_), prelogon_cookie_(alloc_), reply_(alloc_), new_password_(alloc_), internal_gateway_(alloc_), certificate_pem_(alloc_), private_key_pem_(alloc_), key_password_(alloc_),
         identity_(alloc_), body_(alloc_), request_text_(alloc_), session_(alloc_), info_(alloc_), packet_(alloc_) {}
 
   // (destroyed through UniquePointer::make_as's destroyer for this class: IVpnTunnel's destructor is protected and not virtual)
@@ -189,7 +189,9 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   // Auth: the requests of signing in (one at a time on link_). Data: getconfig answered, the data path being made (ESP probes, the HTTPS
   // tunnel). Up: packets flow (requests for the HIP check and new keys go on link_ beside them). Reconnect: getconfig again after the
   // data path was lost.
-  enum class Phase : uint8_t { Idle, Auth, Data, Up, Reconnect, Closing, Done };
+  // Inside: no tunnel (TunnelState::Inside): this computer is inside the corporate network; with a session of an internal gateway, its HIP
+  // check is made again every hip-report-interval, as for a tunnel.
+  enum class Phase : uint8_t { Idle, Auth, Data, Up, Reconnect, Closing, Done, Inside };
   enum class Path : uint8_t { None, Probing, Esp, TunnelWaiting, Tunnel };
 
   // ---- basics
@@ -241,6 +243,9 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   bool handle_hip_report();
   bool begin_data();
   void apply_config();
+  bool after_hip();
+  bool enter_inside(bool with_session);
+  bool append_client_addresses(String* body, bool* has4, IpAddress* v4, bool* has6, IpAddress* v6);
 
   // ---- the data paths
   bool start_esp();
@@ -290,6 +295,9 @@ class GlobalProtectTunnel final : public IVpnTunnel {
   uint32_t password_changes_ = 0;
   // The portal's gateway in use is one of its internal ones (internal host detection found this computer inside): internal=yes.
   bool internal_ = false;
+  // The internal gateway's session gives no tunnel: no getconfig; the HIP check carries this end's physical addresses.
+  bool no_tunnel_ = false;
+  String internal_gateway_;
   String certificate_pem_, private_key_pem_, key_password_;
   tls::ClientIdentity identity_;
 
@@ -399,7 +407,9 @@ void GlobalProtectTunnel::update_description() {
     line << "; HTTPS tunnel";
   }
   const StringView v = line.view();
-  (void)v.first(v.size() < sizeof description_ - 1 ? v.size() : sizeof description_ - 1).copy_to(ArrayView<char>(description_, sizeof description_));
+  const uint64_t n = v.size() < sizeof description_ - 1 ? v.size() : sizeof description_ - 1;
+  (void)v.first(n).copy_to(ArrayView<char>(description_, sizeof description_));
+  description_[n] = 0;   // (a shorter description after a longer one)
 }
 
 // ---------------------------------------------------------------- start
@@ -757,6 +767,7 @@ void GlobalProtectTunnel::request_lost(Request kind) {
   close_link(link_);
   request_ = Request::None;
   renewing_ = false;
+  if (phase_ == Phase::Inside && (kind == Request::HipCheck || kind == Request::HipReport)) hip_due_ms_ = now() + 60000;
   if (phase_ != Phase::Up) return;
   if (kind == Request::GatewayConfig) renew_due_ms_ = now() + 60000;
   if (kind == Request::HipCheck || kind == Request::HipReport) hip_due_ms_ = now() + 60000;
@@ -988,6 +999,12 @@ bool GlobalProtectTunnel::append_login_body(String* body) {
     const uint32_t n = address_text(IpAddress(addresses_.ipv4), preferred);
     ok = ok && append_form(body, "preferred-ip", StringView(preferred, n));
   }
+  if (internal_) {
+    // (an internal gateway is told this end's physical address, which is the one it sees: the real client's client-ip)
+    bool has4 = false, has6 = false;
+    IpAddress a4, a6;
+    ok = ok && append_client_addresses(body, &has4, &a4, &has6, &a6);
+  }
   if (!input_str_.empty()) ok = ok && append_form(body, "inputStr", input_str_.view());
   ok = ok && append_form(body, "user", user_.view());
   if (changing_password_) {
@@ -1074,8 +1091,11 @@ bool GlobalProtectTunnel::handle_portal_config() {
   return choose_gateway(config);
 }
 
-// Internal host detection, as the real client does it before choosing a gateway: the computer is inside the company network when a
-// detection target's host name, looked up over the physical networks (never through a tunnel), is the address the portal gives with it.
+// Internal host detection, as the real client does it before choosing a gateway (Palo Alto's "Internal Host Detection": "the app does a
+// reverse DNS lookup of an internal host using the specified IP Address", over the physical networks, never through a tunnel): the computer
+// is inside the company network when the PTR record of a detection target's address names its host. The name must be the configured one
+// exactly (Palo Alto: "Hostname is case-sensitive"), but for one trailing dot, which is only how a name is written. A failed lookup means
+// outside. With an IPv4 and an IPv6 target, either one found is enough.
 bool GlobalProtectTunnel::inside_network(const PortalConfig& config) {
   if (config.internal_checks.count() == 0) return false;
   if (!settings().get_bool(globalprotect_keys::kInternalHostDetection, true)) {
@@ -1087,28 +1107,32 @@ bool GlobalProtectTunnel::inside_network(const PortalConfig& config) {
     return false;
   }
   for (const UniquePointer<InternalHostCheck>& check : config.internal_checks) {
-    IpAddress found;
-    const bool resolved = env_.locator->resolve(check->host.view(), &found);
+    String found(alloc_);
+    const bool resolved = env_.locator->resolve_address(check->address, &found);
+    StringView want = check->host.view();
+    StringView got = found.view();
+    if (want.ends_with('.')) want = want.without_suffix(1);
+    if (got.ends_with('.')) got = got.without_suffix(1);
+    const bool same = resolved && got.equals(want);
     Line line;
-    line << "internal host detection: " << check->host.view();
-    if (!resolved) {
-      line << " was not found";
-    } else {
-      line << " is " << found << (found == check->address ? ", as the portal says: this computer is inside the company network" : "");
-      if (found != check->address) line << ", not " << check->address;
-    }
+    line << "internal host detection: the reverse lookup of " << check->address;
+    if (!resolved) line << " found no name";
+    else if (same) line << " names " << got << ", as the portal says: this computer is inside the company network";
+    else if (got.equals_ignore_case(want)) line << " names " << got << ", not " << want << " (the case differs, and the client compares names exactly)";
+    else line << " names " << got << ", not " << want;
     log(line.view());
-    if (resolved && found == check->address) return true;
+    if (same) return true;
   }
   return false;
 }
 
 bool GlobalProtectTunnel::choose_gateway(PortalConfig& config) {
   if (inside_network(config)) {
-    if (config.internal_gateways.count() == 0) [[unlikely]] {
-      // (the real client then shows the connection as internal and makes none)
-      return fail(TunnelError::Configuration,
-                  "this computer is inside the company network and the portal lists no internal gateways: no VPN connection is needed here");
+    if (config.internal_gateways.count() == 0) {
+      // (the real client then shows the connection as internal and signs in nowhere: Palo Alto's "If no internal gateway is configured, the
+      // app displays the internal status")
+      log("this computer is inside the company network and the portal lists no internal gateways: no tunnel and no gateway session are needed");
+      return enter_inside(false);
     }
     internal_ = true;
     Line line;
@@ -1175,6 +1199,7 @@ bool GlobalProtectTunnel::choose_from(List<UniquePointer<PortalGateway>>& gatewa
   }
   Line line;
   line << (internal ? "internal gateway " : "gateway ") << chosen->name.view();
+  if (internal && !internal_gateway_.assign(chosen->name.view())) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   if (!chosen->description.empty()) line << " (" << chosen->description.view() << ")";
   if (chosen->has_priority) line << ", priority " << uint64_t{chosen->priority};
   log(line.view());
@@ -1338,12 +1363,17 @@ bool GlobalProtectTunnel::handle_gateway_login() {
   if (info_.has("authentication-source")) line << " (" << info_.get("authentication-source") << ")";
   log(line.view());
   if (internal_ && !info_.get("connection-type").equals("tunnel")) {
-    // An internal gateway that gives no tunnel ("non-tunnel" or "internal"): this computer is inside and reaches the network directly. The
-    // real client keeps such a session only for the gateway's user identification and HIP checks; a VPN connection has nothing to carry.
+    // An internal gateway in non-tunnel mode ("notunnel", "non-tunnel", ...): this computer is inside and reaches the network directly. The
+    // real client keeps the session for the gateway's user identification (User-ID) and HIP checks, without getconfig and without a
+    // tunnel, its physical address standing in for the tunnel's; the HIP check every hip-report-interval keeps the session alive.
     Line line;
-    line << "this computer is inside the company network, and the internal gateway gives a session without a tunnel (connection type "
-         << info_.get("connection-type") << "): no VPN connection is needed here";
-    return fail(TunnelError::Configuration, line.view());
+    line << "the internal gateway gives a session without a tunnel (connection type " << info_.get("connection-type")
+         << "): no tunnel; the session is kept for the gateway's user identification and HIP checks";
+    log(line.view());
+    no_tunnel_ = true;
+    config_ = GatewayConfig();
+    phase_ = Phase::Data;
+    return send_hip_check();
   }
   if (!info_.get("connection-type").equals("tunnel")) {
     Line warn;
@@ -1434,10 +1464,9 @@ bool GlobalProtectTunnel::handle_getconfig() {
 bool GlobalProtectTunnel::send_hip_check() {
   if (!hip_token(session_, hip_md5_)) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   String body(alloc_);
-  char a4[48], a6[48];
-  bool ok = body.append("client-role=global-protect-full") && session_.append_to(&body);
-  if (config_.has_ipv4) ok = ok && append_form(&body, "client-ip", StringView(a4, address_text(IpAddress(config_.addresses.ipv4), a4)));
-  if (config_.has_ipv6) ok = ok && append_form(&body, "client-ipv6", StringView(a6, address_text(IpAddress(config_.addresses.ipv6), a6)));
+  bool has4 = false, has6 = false;
+  IpAddress a4, a6;
+  bool ok = body.append("client-role=global-protect-full") && session_.append_to(&body) && append_client_addresses(&body, &has4, &a4, &has6, &a6);
   ok = ok && append_form(&body, "md5", StringView(hip_md5_, 32));
   if (!ok) [[unlikely]] {
     body.wipe();
@@ -1450,17 +1479,23 @@ bool GlobalProtectTunnel::send_hip_check() {
 
 bool GlobalProtectTunnel::handle_hip_check() {
   hip_due_ms_ = now() + uint64_t{hip_interval_ - 60} * 1000;
+  if (no_tunnel_ && (status_ == 512 || status_ == 401 || status_ == 403)) {
+    // (without a tunnel the HIP check is all that keeps the session: a gateway that no longer knows the authcookie has ended it)
+    Line line;
+    line << "the internal gateway no longer knows the session (" << static_cast<uint64_t>(status_) << " " << StringView(reason_) << "): signing in again";
+    return fail(TunnelError::Timeout, line.view());
+  }
   const int needed = status_ == 200 ? parse_hip_check(StringView(body_.view()), alloc_) : -1;
   if (needed < 0) {
     Line line;
     line << "the gateway's HIP check answer was not understood (" << static_cast<uint64_t>(status_) << "); going on without";
     log(line.view());
-    return begin_data();
+    return after_hip();
   }
-  if (needed == 0) return begin_data();
+  if (needed == 0) return after_hip();
   if (!hip_enabled_) {
     log("the gateway asks for a HIP report, which this profile does not send (hip_report = 0): the gateway may limit the connection");
-    return begin_data();
+    return after_hip();
   }
   // The report: this computer as it is
   HipHost host;
@@ -1480,15 +1515,14 @@ bool GlobalProtectTunnel::handle_hip_check() {
   host.os = kGlobalProtectSystemVersion;
   host.os_vendor = kGlobalProtectSystemName;
   host.client_version = app_version_.view();
-  if (config_.has_ipv4) host.ipv4 = IpAddress(config_.addresses.ipv4);
-  if (config_.has_ipv6) host.ipv6 = IpAddress(config_.addresses.ipv6);
   host.unix_time = env_.wall_seconds();
   String report(alloc_), body(alloc_);
-  char a4[48], a6[48];
-  bool ok = build_hip_report(host, &report) && body.append("client-role=global-protect-full") && session_.append_to(&body);
-  if (config_.has_ipv4) ok = ok && append_form(&body, "client-ip", StringView(a4, address_text(IpAddress(config_.addresses.ipv4), a4)));
-  if (config_.has_ipv6) ok = ok && append_form(&body, "client-ipv6", StringView(a6, address_text(IpAddress(config_.addresses.ipv6), a6)));
-  ok = ok && append_form(&body, "report", report.view());
+  bool has4 = false, has6 = false;
+  IpAddress a4, a6;
+  bool ok = body.append("client-role=global-protect-full") && session_.append_to(&body) && append_client_addresses(&body, &has4, &a4, &has6, &a6);
+  if (has4) host.ipv4 = a4;
+  if (has6) host.ipv6 = a6;
+  ok = ok && build_hip_report(host, &report) && append_form(&body, "report", report.view());
   if (!ok) [[unlikely]] return fail(TunnelError::Internal, "out of memory");
   log("the gateway asks for a HIP report; sending one (no security products installed)");
   const bool sent = send_request(Request::HipReport, "/ssl-vpn/hipreport.esp", body.view());
@@ -1503,7 +1537,64 @@ bool GlobalProtectTunnel::handle_hip_report() {
   if (status_ == 200 && answer.kind == AnswerKind::Document) line << "the HIP report was accepted";
   else line << "the gateway did not accept the HIP report (" << static_cast<uint64_t>(status_) << " " << answer.message.view() << "); going on";
   log(line.view());
-  return begin_data();
+  return after_hip();
+}
+
+// After the HIP check (and report): the data path, or, for a session without a tunnel, the inside state.
+bool GlobalProtectTunnel::after_hip() {
+  if (!no_tunnel_) return begin_data();
+  if (phase_ == Phase::Inside) return true;   // (a later check)
+  return enter_inside(true);
+}
+
+// No tunnel: inside the corporate network (TunnelState::Inside), with an internal gateway's session (HIP checks go on) or without one.
+bool GlobalProtectTunnel::enter_inside(bool with_session) {
+  no_tunnel_ = true;
+  addresses_ = TunnelAddresses();
+  phase_ = Phase::Inside;
+  state_ = TunnelState::Inside;
+  stats_.handshake_ms = now();
+  if (!with_session) {
+    session_.wipe();
+    hip_due_ms_ = 0;
+  }
+  // The credentials are not needed again (a session's authcookie stands for them)
+  wipe_secrets();
+  Line line;
+  line << "inside the corporate network";
+  if (with_session) line << "; signed in to the internal gateway " << internal_gateway_.view();
+  else line << "; no internal gateway";
+  const StringView v = line.view();
+  const uint64_t n = v.size() < sizeof description_ - 1 ? v.size() : sizeof description_ - 1;
+  (void)v.first(n).copy_to(ArrayView<char>(description_, sizeof description_));
+  description_[n] = 0;   // (a shorter description after a longer one)
+  log(with_session ? "no tunnel: the internal gateway's session is kept, its HIP check made again every hip-report-interval"
+                   : "no tunnel and no gateway session: nothing to keep up");
+  return true;
+}
+
+// client-ip and client-ipv6: with a tunnel, the addresses getconfig gave; without one, this end's physical addresses on the network that
+// reaches the gateway (the ones the gateway sees; Palo Alto: "the IP address of the physical network adapter on the endpoint is used").
+bool GlobalProtectTunnel::append_client_addresses(String* body, bool* has4, IpAddress* v4, bool* has6, IpAddress* v6) {
+  *has4 = *has6 = false;
+  if (!no_tunnel_ && phase_ != Phase::Auth) {
+    *has4 = config_.has_ipv4;
+    *has6 = config_.has_ipv6;
+    if (*has4) *v4 = IpAddress(config_.addresses.ipv4);
+    if (*has6) *v6 = IpAddress(config_.addresses.ipv6);
+  } else {
+    const IpConfiguration c = transport_->configuration();
+    const Ipv6Configuration c6 = transport_->configuration6();
+    *has4 = c.configured() && !c.address.is_unspecified();
+    *has6 = c6.global_ready && !c6.global.is_unspecified();
+    if (*has4) *v4 = IpAddress(c.address);
+    if (*has6) *v6 = IpAddress(c6.global);
+  }
+  char a4[48], a6[48];
+  bool ok = true;
+  if (*has4) ok = ok && append_form(body, "client-ip", StringView(a4, address_text(*v4, a4)));
+  if (*has6) ok = ok && append_form(body, "client-ipv6", StringView(a6, address_text(*v6, a6)));
+  return ok;
 }
 
 void GlobalProtectTunnel::apply_config() {
@@ -1855,8 +1946,15 @@ void GlobalProtectTunnel::serve_reconnect() {
 }
 
 void GlobalProtectTunnel::run_timers() {
-  if (phase_ != Phase::Up || request_ != Request::None) return;
+  if ((phase_ != Phase::Up && phase_ != Phase::Inside) || request_ != Request::None) return;
   const uint64_t t = now();
+  if (phase_ == Phase::Inside) {
+    if (hip_due_ms_ && t >= hip_due_ms_ && session_.has("authcookie")) {
+      hip_due_ms_ = 0;
+      (void)send_hip_check();
+    }
+    return;
+  }
   if (renew_due_ms_ && t >= renew_due_ms_) {
     renew_due_ms_ = 0;
     log("the keys are about to expire: asking the gateway for new ones");
@@ -1919,6 +2017,10 @@ void GlobalProtectTunnel::poll() {
       if (phase_ == Phase::Reconnect) serve_tunnel();
       if (phase_ == Phase::Reconnect) serve_reconnect();
       return;
+    case Phase::Inside:
+      serve_control();
+      if (phase_ == Phase::Inside) run_timers();
+      return;
     case Phase::Closing: {
       serve_control();
       if (phase_ == Phase::Closing && (now() >= logout_deadline_ms_ || request_ == Request::None)) {
@@ -1939,7 +2041,8 @@ void GlobalProtectTunnel::poll() {
 
 void GlobalProtectTunnel::stop() {
   if (tunnel_finished(state_) || phase_ == Phase::Closing) return;
-  const bool had_session = session_.has("authcookie") && (phase_ == Phase::Up || phase_ == Phase::Reconnect || phase_ == Phase::Data);
+  const bool had_session =
+      session_.has("authcookie") && (phase_ == Phase::Up || phase_ == Phase::Reconnect || phase_ == Phase::Data || phase_ == Phase::Inside);
   close_esp();
   close_link(tunnel_);
   path_ = Path::None;

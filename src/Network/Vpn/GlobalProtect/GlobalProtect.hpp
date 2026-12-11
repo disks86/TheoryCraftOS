@@ -40,8 +40,11 @@
 //      makes the gateway drop the ESP keys, so ESP is tried again only with new keys.)
 //   5. New keys before the key lifetime ends (getconfig again), getconfig again after the connection dropped, and logout.esp when stopped.
 //
-// Internal gateways: before choosing a gateway, the portal's <internal-host-detection> host name is looked up over the physical networks;
-// when it is the address given with it, this computer is inside and one of the portal's internal gateways is used (internal=yes).
+// Internal gateways: before choosing a gateway, the address in the portal's <internal-host-detection> is looked up in reverse (PTR) over
+// the physical networks; when its name is exactly the host given with it, this computer is inside and one of the portal's internal
+// gateways is used (internal=yes, the physical client-ip). Inside with no internal gateway, or with one in non-tunnel mode, the tunnel's
+// state is TunnelState::Inside: no tunnel; a non-tunnel gateway's session is kept by its HIP check every hip-report-interval, carrying
+// the physical addresses, and ended with logout.esp.
 //
 // SAML: the desktop's sign-in browser window runs the identity provider's pages (ISecretSource::web_sign_in_response) and hands back the
 // final response the provider posts to on the VPN server, whose headers or page carry saml-auth-status, saml-username and the
@@ -77,8 +80,8 @@ constexpr const char* kAppVersion = "app_version";
 // "0": do not send a HIP report when the gateway asks for one (it may then limit what the connection reaches). Default "1".
 constexpr const char* kHipReport = "hip_report";
 // "0": do not look for the internal network. Default "1": when the portal names an internal host (<internal-host-detection>: an address
-// and a host name), the host name is looked up over the physical networks; if it is that address, this computer is inside the company
-// network and one of the portal's internal gateways is used (internal=yes), else the external ones.
+// and a host name), the address is looked up in reverse over the physical networks; if its PTR record names that host, this computer is
+// inside the company network and one of the portal's internal gateways is used (internal=yes), else the external ones.
 constexpr const char* kInternalHostDetection = "internal_host_detection";
 // Accept the server's certificate only if it matches a pin (as OpenConnect's servercert): "pin-sha256:...", "sha256:...", "sha1:..." or
 // bare hex, one per line. "" (default): no pin.
