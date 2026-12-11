@@ -1944,6 +1944,31 @@ static void test_discard(uint32_t bs, uint32_t ag_shift, uint32_t groups, uint32
   CHECK(a.live == 0);
 }
 
+// BeFS keeps no Windows attributes (Haiku has no place for them): the volume says so, entries report them as unknown, and setting them is
+// refused rather than dropped.
+static void test_no_windows_attributes() {
+  Built v(1024, 13, 3, 1024, 600);
+  TestAllocator a;
+  {
+    MemDisk disk(v.image.img.data(), v.image.img.size(), 512, 0, true);
+    UniquePointer<IFileSystem> fs;
+    CHECK_STATUS(BefsFileSystem::mount(a, disk, 0, &fs), Status::Ok);
+    if (!fs) return;
+    CHECK(fs->info().windows_attributes == 0);
+    {
+      UniquePointer<IFile> f;
+      CHECK_STATUS(fs->open_file("/attr.txt", OpenMode::CreateOrOpen, &f), Status::Ok);
+    }
+    DirectoryEntry e;
+    CHECK_STATUS(fs->stat("/attr.txt", &e), Status::Ok);
+    CHECK(!e.windows_attributes_known);
+    MetadataChange change;
+    change.set_windows_attributes = true;
+    change.windows_attributes = windows_attribute::kHidden;
+    CHECK(fs->set_metadata("/attr.txt", change) != Status::Ok);
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc == 4 && strcmp(argv[1], "dump") == 0) return interop::run_dump(argv[2], argv[3]);
   if (argc == 5 && strcmp(argv[1], "real") == 0) return interop::run_real(argv[2], argv[3], argv[4]);
@@ -1968,6 +1993,7 @@ int main(int argc, char** argv) {
   test_small_nodes();
   test_discard(1024, 13, 3, 512);
   test_discard(2048, 12, 3, 2048);
+  test_no_windows_attributes();
   if (g_failed) { printf("%d check(s) failed\n", g_failed); return 1; }
   printf("befs tests passed\n");
   return 0;

@@ -65,6 +65,8 @@ class GraftFileSystem final : public IFileSystem {
   Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) override;
   Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
   bool reparse_points_used() const override { return base_.reparse_points_used() || graft_.reparse_points_used(); }
+  Status add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) override;
+  void remove_watch(uint64_t id) override { base_.remove_watch(id); }
 
  private:
   class ParentDirectory;

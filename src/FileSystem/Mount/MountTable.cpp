@@ -42,9 +42,11 @@ struct MountTable::Entry {
 };
 
 // An open file on a volume: keeps the mount entry (and so the volume) alive, and answers NoMedia once the volume is gone.
+// A writable one reports its writes and size changes to the table's watches, under the name it was opened by.
 class MountTable::MountedFile final : public IFile {
  public:
-  MountedFile(SharedPointer<Entry> entry, UniquePointer<IFile> inner) : entry_(util::move(entry)), inner_(util::move(inner)) {}
+  MountedFile(SharedPointer<Entry> entry, UniquePointer<IFile> inner, SharedPointer<ChangeWatchList> watches, String path)
+      : entry_(util::move(entry)), inner_(util::move(inner)), watches_(util::move(watches)), path_(util::move(path)) {}
   uint64_t size() const override { return inner_->size(); }
   Status read(uint64_t offset, ByteView buffer, uint64_t* transferred) override {
     if (!entry_->usable()) { *transferred = 0; return Status::NoMedia; }
@@ -52,14 +54,28 @@ class MountTable::MountedFile final : public IFile {
   }
   Status write(uint64_t offset, ConstByteView data, uint64_t* transferred) override {
     if (!entry_->usable()) { *transferred = 0; return Status::NoMedia; }
-    return inner_->write(offset, data, transferred);
+    const Status status = inner_->write(offset, data, transferred);
+    if (*transferred != 0) report();
+    return status;
   }
-  Status resize(uint64_t new_size) override { return entry_->usable() ? inner_->resize(new_size) : Status::NoMedia; }
+  Status resize(uint64_t new_size) override {
+    if (!entry_->usable()) return Status::NoMedia;
+    const uint64_t old_size = watches_ && !watches_->empty() ? inner_->size() : new_size;
+    const Status status = inner_->resize(new_size);
+    if (status == Status::Ok && old_size != new_size) report();
+    return status;
+  }
   Status flush() override { return entry_->usable() ? inner_->flush() : Status::NoMedia; }
 
  private:
+  void report() {
+    if (watches_ && !path_.empty()) watches_->notify(ChangeAction::Modified, path_.view(), false);
+  }
+
   SharedPointer<Entry> entry_;   // (declared first: destroyed last, after the handle that uses the volume)
   UniquePointer<IFile> inner_;
+  SharedPointer<ChangeWatchList> watches_;   // null for a read-only handle
+  String path_;
 };
 
 class MountTable::MountedDirectory final : public IDirectory {
@@ -109,6 +125,39 @@ class MountTable::RootDirectory final : public IDirectory {
   FixedString<kMaxName + 1> names_[kMaxMounts];
   uint32_t count_ = 0, index_ = 0;
 };
+
+bool MountTable::table_path(const Entry& entry, StringView rest, String* out) {
+  if (entry.root) return watch_path(rest, out);
+  String joined(out->allocator());
+  if (!joined.push_back('/') || !joined.append(entry.name.view()) || !joined.push_back('/') || !joined.append(rest)) [[unlikely]] return false;
+  return watch_path(joined.view(), out);
+}
+
+void MountTable::report(const Entry& entry, StringView rest, ChangeAction action, bool is_directory) {
+  if (!watched()) return;
+  String path(allocator_);
+  if (!table_path(entry, rest, &path)) [[unlikely]] return;      // (no memory to say what changed: the change stands, the watcher misses its report)
+  watches_->notify(action, path.view(), is_directory);
+}
+
+void MountTable::report_kind(const Entry& entry, StringView rest, ChangeAction action) {
+  if (!watched()) return;
+  DirectoryEntry node;
+  const bool directory = entry.volume->file_system().stat(rest, &node) == Status::Ok && node.type == NodeType::Directory;
+  report(entry, rest, action, directory);
+}
+
+Status MountTable::add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) {
+  if (!watches_) [[unlikely]] {
+    *id = 0;
+    return Status::OutOfMemory;
+  }
+  return watches_->add(directory, subtree, listener, id);
+}
+
+void MountTable::remove_watch(uint64_t id) {
+  if (watches_) watches_->remove(id);
+}
 
 MountTable::~MountTable() {
   kernel::ScopedMutex guard(mutex_);
@@ -278,6 +327,7 @@ FileSystemInfo MountTable::info() const {
   FileSystemInfo info;
   info.type_name.assign("mounts");
   info.read_only = !has_root();
+  info.watches = static_cast<bool>(watches_);
   return info;
 }
 
@@ -286,7 +336,9 @@ FileSystemInfo MountTable::info_at(StringView path) const {
   StringView rest;
   bool root = false;
   if (resolve(path, &entry, &rest, &root) != Status::Ok || root || !entry || !entry->usable()) return info();
-  return entry->volume->file_system().info_at(rest);
+  FileSystemInfo volume = entry->volume->file_system().info_at(rest);
+  volume.watches = static_cast<bool>(watches_);      // (the table reports what is changed through it, whatever the volume does)
+  return volume;
 }
 
 Status MountTable::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {
@@ -297,10 +349,22 @@ Status MountTable::open_file(StringView path, OpenMode mode, UniquePointer<IFile
   if (resolved != Status::Ok) return resolved;
   if (root || names_root(path)) [[unlikely]] return Status::IsADirectory;
   if (!entry->usable()) return Status::NoMedia;
+  const bool writable = mode != OpenMode::Read;
+  String opened_as(allocator_);      // a writable file keeps its name, for the writes it reports while somebody watches
+  if (writable && !table_path(*entry, rest, &opened_as)) [[unlikely]] return Status::OutOfMemory;
+  // Whether it is there already: only asked while somebody watches, to tell a file made (Added) from one emptied (Modified).
+  bool existed = true;
+  if ((mode == OpenMode::CreateOrOpen || mode == OpenMode::CreateTruncate) && watched()) {
+    DirectoryEntry before;
+    existed = entry->volume->file_system().stat(rest, &before) == Status::Ok;
+  }
   UniquePointer<IFile> inner;
   const Status status = entry->volume->file_system().open_file(rest, mode, &inner);
   if (status != Status::Ok) return status;
-  UniquePointer<IFile> wrapped = UniquePointer<IFile>::make_as<MountedFile>(allocator_, util::move(entry), util::move(inner));
+  if (!existed) report(*entry, rest, ChangeAction::Added, false);
+  else if (mode == OpenMode::CreateTruncate) report(*entry, rest, ChangeAction::Modified, false);
+  UniquePointer<IFile> wrapped = UniquePointer<IFile>::make_as<MountedFile>(allocator_, util::move(entry), util::move(inner),
+                                                                             writable ? watches_ : SharedPointer<ChangeWatchList>(), util::move(opened_as));
   if (!wrapped) [[unlikely]] return Status::OutOfMemory;
   *file = util::move(wrapped);
   return Status::Ok;
@@ -366,7 +430,9 @@ Status MountTable::create_directory(StringView path) {
   if (root) return Status::AlreadyExists;
   if (!entry->usable()) return Status::NoMedia;
   if (rest.equals("/")) return Status::AlreadyExists;
-  return entry->volume->file_system().create_directory(rest);
+  const Status status = entry->volume->file_system().create_directory(rest);
+  if (status == Status::Ok) report(*entry, rest, ChangeAction::Added, true);
+  return status;
 }
 
 Status MountTable::remove(StringView path) {
@@ -377,7 +443,14 @@ Status MountTable::remove(StringView path) {
   if (resolved != Status::Ok) return resolved;
   if (root || rest.equals("/")) [[unlikely]] return Status::Unsupported;   // volumes are not removed, they are ejected
   if (!entry->usable()) return Status::NoMedia;
-  return entry->volume->file_system().remove(rest);
+  bool directory = false;
+  if (watched()) {      // (what it was, asked only while somebody watches: it is gone afterwards)
+    DirectoryEntry before;
+    directory = entry->volume->file_system().stat(rest, &before) == Status::Ok && before.type == NodeType::Directory && !before.is_symlink;
+  }
+  const Status status = entry->volume->file_system().remove(rest);
+  if (status == Status::Ok) report(*entry, rest, ChangeAction::Removed, directory);
+  return status;
 }
 
 Status MountTable::set_metadata(StringView path, const MetadataChange& change) {
@@ -388,7 +461,9 @@ Status MountTable::set_metadata(StringView path, const MetadataChange& change) {
   if (resolved != Status::Ok) return resolved;
   if (root) [[unlikely]] return Status::Unsupported;
   if (!entry->usable()) return Status::NoMedia;
-  return entry->volume->file_system().set_metadata(rest, change);
+  const Status status = entry->volume->file_system().set_metadata(rest, change);
+  if (status == Status::Ok) report_kind(*entry, rest, ChangeAction::Modified);
+  return status;
 }
 
 Status MountTable::get_node_attribute(StringView path, NodeAttribute which, ByteBuffer* out) {
@@ -411,7 +486,9 @@ Status MountTable::set_node_attribute(StringView path, NodeAttribute which, Cons
   if (resolved != Status::Ok) return resolved;
   if (root) [[unlikely]] return Status::Unsupported;
   if (!entry->usable()) return Status::NoMedia;
-  return entry->volume->file_system().set_node_attribute(rest, which, data);
+  const Status status = entry->volume->file_system().set_node_attribute(rest, which, data);
+  if (status == Status::Ok) report_kind(*entry, rest, ChangeAction::Modified);
+  return status;
 }
 
 Status MountTable::find_object_id(StringView within, ConstByteView object_id, String* found) {
@@ -449,7 +526,9 @@ Status MountTable::create_special(StringView path, SpecialNode kind) {
   if (resolved != Status::Ok) return resolved;
   if (root || rest.equals("/")) return Status::AlreadyExists;      // (a volume's own root)
   if (!entry->usable()) return Status::NoMedia;
-  return entry->volume->file_system().create_special(rest, kind);
+  const Status status = entry->volume->file_system().create_special(rest, kind);
+  if (status == Status::Ok) report(*entry, rest, ChangeAction::Added, false);
+  return status;
 }
 
 Status MountTable::rename(StringView from, StringView to) {
@@ -463,7 +542,15 @@ Status MountTable::rename(StringView from, StringView to) {
   if (root_a || root_b || !b || rest_a.equals("/") || rest_b.equals("/")) [[unlikely]] return Status::Unsupported;
   if (a.get() != b.get()) [[unlikely]] return Status::Unsupported;   // between volumes is a copy, not a rename
   if (!a->usable()) return Status::NoMedia;
-  return a->volume->file_system().rename(rest_a, rest_b);
+  const Status renamed = a->volume->file_system().rename(rest_a, rest_b);
+  if (renamed == Status::Ok && watched()) {
+    DirectoryEntry after;
+    const bool directory = a->volume->file_system().stat(rest_b, &after) == Status::Ok && after.type == NodeType::Directory && !after.is_symlink;
+    String old_name(allocator_), new_name(allocator_);
+    if (!table_path(*a, rest_a, &old_name) || !table_path(*a, rest_b, &new_name)) [[unlikely]] return renamed;      // (the rename stands; its report is lost)
+    watches_->notify_rename(old_name.view(), new_name.view(), directory);
+  }
+  return renamed;
 }
 
 Status MountTable::send_discards() {

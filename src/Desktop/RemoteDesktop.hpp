@@ -164,6 +164,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void toggle_microphone();
   void toggle_desktop_folder();
   void toggle_printers();
+  void toggle_ports();
   // The remote screen at its actual size (scroll bars when it is larger than the window), or scaled to the window. Remembered in the settings.
   void show_actual_size();
   void scale_to_window();
@@ -206,6 +207,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   bool microphone_used() const { return use_microphone_; }
   bool desktop_shared() const { return share_desktop_; }
   bool printers_shared() const { return share_printers_; }
+  bool ports_shared() const { return share_ports_; }
 
   bool on_key(const gui::KeyArgs& args) override;
   void layout() override;
@@ -270,7 +272,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   CredentialsDialog credentials_;
   ServerIdentityDialog identity_;
   gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *reconnect_item_ = nullptr, *clipboard_item_ = nullptr, *view_only_item_ = nullptr,
-                *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr,
+                *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr, *ports_item_ = nullptr,
                 *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr, *actual_size_item_ = nullptr,
                 *scale_item_ = nullptr, *clear_recent_item_ = nullptr;
   // The settings, and the recent connections' items on the File menu (each runs on_recent() with its slot).
@@ -292,7 +294,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   network::remote::SessionState shown_state_ = network::remote::SessionState::Idle;
   uint64_t shown_generation_ = 0;
   bool share_clipboard_ = true, view_only_ = false, was_connected_ = false;
-  bool play_sound_ = true, use_microphone_ = false, share_desktop_ = false, share_printers_ = true;
+  bool play_sound_ = true, use_microphone_ = false, share_desktop_ = false, share_printers_ = true, share_ports_ = false;
   uint32_t asked_width_ = 0, asked_height_ = 0;   // the remote desktop size last asked for (follow_view_size())
   uint64_t clipboard_sequence_ = 0;   // the local clipboard as last passed on (or set from the server)
 

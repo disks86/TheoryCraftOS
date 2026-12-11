@@ -27,6 +27,8 @@
 
 namespace filesystem {
 
+class IChangeListener;   // FileSystem/ChangeWatch.hpp
+
 // A mounted filesystem: a tree of directories and files addressed by path.
 // Implementations live in subfolders by kind (Ram/, Fat/). Every call is safe
 // from any thread; calls complete before they return.
@@ -127,6 +129,16 @@ class IFileSystem {
     found->clear();
     return Status::Unsupported;
   }
+  // Tells `listener` of every change under `directory` (with `subtree`, anywhere below it; otherwise its own entries) made through this file
+  // system, as it happens (ChangeWatch.hpp); *id is what remove_watch() takes. Unsupported by a file system that does not report changes
+  // (FileSystemInfo::watches): the caller then looks for changes itself.
+  virtual Status add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) {
+    (void)directory; (void)subtree; (void)listener;
+    *id = 0;
+    return Status::Unsupported;
+  }
+  // Ends a watch: once this returns its listener is never called again.
+  virtual void remove_watch(uint64_t id) { (void)id; }
   // Whether any node of this file system may have a reparse point: a caller that follows them along every path it opens can skip the walk when none does.
   virtual bool reparse_points_used() const { return false; }
 

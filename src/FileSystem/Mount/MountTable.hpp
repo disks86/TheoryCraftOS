@@ -18,6 +18,7 @@
 
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "FileSystem/ChangeWatch.hpp"
 #include "FileSystem/IFileSystem.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
@@ -49,12 +50,18 @@ class IVolume {
 // (a volume's folder hides an entry of the same name in the root volume), and everything outside those folders lives on the root
 // volume - so there files and folders can be created, removed and renamed at the top. Without a root volume the root and the volume folders
 // cannot be created, removed or renamed through this filesystem. Safe from any thread.
+// Changes made through the table are reported to its watches (add_watch), with paths of the table (a volume's under its folder, spelled as
+// watch_path() does): create_directory, create_special and a file created by open_file are Added; remove is Removed; rename is
+// notify_rename's pair (or Removed/Added); a file emptied by open_file (CreateTruncate), every write and size change through a file opened here
+// (reported under the name it was opened by), set_metadata and set_node_attribute are Modified. Changes made to a volume directly, not through
+// the table, are not seen.
 class MountTable final : public IFileSystem {
  public:
   static constexpr uint32_t kMaxMounts = 32;
   static constexpr uint32_t kMaxName = 63;
 
-  explicit MountTable(allocators::IAllocator& allocator) : allocator_(allocator), entries_(allocator) {}
+  explicit MountTable(allocators::IAllocator& allocator)
+      : allocator_(allocator), entries_(allocator), watches_(SharedPointer<ChangeWatchList>::make(allocator, allocator)) {}
   ~MountTable();
 
   // `owner` is whatever the caller wants to unmount by later (a storage device's id). The name actually used goes to *assigned.
@@ -92,6 +99,8 @@ class MountTable final : public IFileSystem {
   Status set_node_attribute(StringView path, NodeAttribute which, ConstByteView data) override;
   Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
   bool reparse_points_used() const override;
+  Status add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) override;
+  void remove_watch(uint64_t id) override;
   Status flush() override;
   Status send_discards() override;
   Status trim(StringView path, uint64_t* discarded_bytes) override;
@@ -111,11 +120,19 @@ class MountTable final : public IFileSystem {
   SharedPointer<Entry> find_folder(StringView name) const;   // (locked) a volume other than the root volume
   SharedPointer<Entry> root_entry() const;                   // (locked)
   void changed() { __atomic_add_fetch(&changes_, 1, __ATOMIC_ACQ_REL); }
+  // The path of the table that `rest` within the volume of `entry` is (watch_path() form). False when memory ran out.
+  static bool table_path(const Entry& entry, StringView rest, String* out);
+  // Tells the watches of a change to `rest` on the volume of `entry` (nothing to do when nobody watches).
+  void report(const Entry& entry, StringView rest, ChangeAction action, bool is_directory);
+  // The same for a node that is still there, asking the volume whether it is a folder.
+  void report_kind(const Entry& entry, StringView rest, ChangeAction action);
+  bool watched() const { return watches_ && !watches_->empty(); }
 
   allocators::IAllocator& allocator_;
   mutable kernel::Mutex mutex_;
   List<SharedPointer<Entry>> entries_;
   uint32_t changes_ = 0;
+  SharedPointer<ChangeWatchList> watches_;   // (shared with the files opened here, which report their writes; null if there was no memory)
 };
 
 }  // namespace filesystem

@@ -26,12 +26,14 @@
 //     requests), only when the user turned that on;
 //   * this computer's printers (SessionEnvironment::printers), each with the class driver of the language it reads (PostScript: "Microsoft
 //     PS Class Driver"; PCL: "Microsoft PCL6 Class Driver"; a printer that reads neither is not offered). The server prints to it with the
-//     driver: a create starts a job, writes add to it, and the close submits it to the printer (hardware::IPrinter::submit).
+//     driver: a create starts a job, writes add to it, and the close submits it to the printer (hardware::IPrinter::submit);
+//   * with set_ports(), this computer's serial ports as COM1, COM2, ... and parallel ports as LPT1, ... (RdpSerial.hpp has their requests).
 //
-// Not offered: smart cards (there is no smart-card reader layer), serial and parallel ports, and printing in XPS.
+// Not offered: printing in XPS (nothing here renders XPS to what a printer reads).
 #pragma once
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSerial.hpp"
 #include "Utility/SharedPointer.hpp"
 
 namespace network::remote {
@@ -56,7 +58,7 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   static constexpr uint16_t kVersionMinor = 0x000C;
   static constexpr uint32_t kMaxPrinters = 16;
   static constexpr uint32_t kMaxJob = 128u << 20;
-  static constexpr uint32_t kDriveDeviceId = 1, kFirstPrinterId = 2;
+  static constexpr uint32_t kDriveDeviceId = 1, kFirstPrinterId = 2, kFirstPortId = 0x40;
 
   // `files` (may be null: no drive) holds the folder `share_root`; `printers` (may be null) the printers to offer.
   RdpDevices(allocators::IAllocator& allocator, IChannelHost& host, filesystem::IFileSystem* files, StringView share_root, IRedirectedPrinters* printers,
@@ -65,16 +67,21 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   RdpDevices(const RdpDevices&) = delete;
   RdpDevices& operator=(const RdpDevices&) = delete;
 
+  // The serial and parallel ports to offer (may be null: none); before initialize().
+  void set_ports(IRedirectedPorts* ports) { ports_source_ = ports; }
   [[nodiscard]] bool initialize();
   // Change notifications of the drive. False ends the session.
   bool poll(uint64_t now_ms);
-  bool has_devices() const { return drive_ || printer_count_ > 0; }
+  bool has_devices() const { return drive_ || printer_count_ > 0 || (ports_ && ports_->count() > 0); }
+  // Requests of the ports wait for time or the line: poll() soon (RedirectedPorts::kPollMs).
+  bool ports_busy() const { return ports_ && ports_->busy(); }
 
   // For the tests and the status.
   bool announced() const { return announced_; }
   uint32_t printer_count() const { return printer_count_; }
   uint16_t server_minor() const { return server_minor_; }
   RedirectedDrive* drive() { return drive_.get(); }
+  RedirectedPorts* ports() { return ports_.get(); }
   uint64_t jobs_submitted() const { return jobs_submitted_; }
 
   // IStaticChannel
@@ -112,6 +119,8 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   UniquePointer<Printer> printers_[kMaxPrinters];
   uint32_t printer_count_ = 0;
   uint64_t jobs_submitted_ = 0;
+  IRedirectedPorts* ports_source_ = nullptr;
+  UniquePointer<RedirectedPorts> ports_;
 };
 
 }  // namespace network::remote::rdp

@@ -13,7 +13,7 @@ if [ ! -f "$work/build/build.ninja" ]; then
 fi
 ninja -C "$work/build" windows_dlls > /dev/null
 cp "$work"/build/windows/*.dll "$work/sys32/"
-g++ -std=c++20 -O2 -pthread -I src -w tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp -o "$work/emurun"
+g++ -std=c++20 -O2 -pthread -I src -w tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp -o "$work/emurun"
 programs=("$@")
 [ ${#programs[@]} -gt 0 ] || programs=(tests/windows/emuthreads.c tests/windows/sehtest.c tests/windows/threadtest.c tests/windows/crttest.c tests/windows/cxxtest.cpp)
 fail=0

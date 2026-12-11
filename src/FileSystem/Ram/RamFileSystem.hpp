@@ -19,6 +19,7 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "FileSystem/ChangeWatch.hpp"
 #include "FileSystem/IFileSystem.hpp"
 #include "Kernel/Sync.hpp"
 #include "Utility/SharedPointer.hpp"
@@ -61,6 +62,9 @@ class RamFileSystem final : public IFileSystem {
   Status find_object_id(StringView within, ConstByteView object_id, String* found) override;
   bool reparse_points_used() const override { return __atomic_load_n(&reparse_used_, __ATOMIC_ACQUIRE); }
   Status flush() override { return Status::Ok; }
+  // Every change made through this file system is reported (paths as watch_path() spells them); a file's writes under the name it was opened by.
+  Status add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) override;
+  void remove_watch(uint64_t id) override { watches_.remove(id); }
 
  private:
   struct NodeAttributes;
@@ -91,6 +95,8 @@ class RamFileSystem final : public IFileSystem {
   Status set_size(Content& content, uint64_t new_size);
   static uint64_t find_child(const Node& directory, StringView name);
   static void describe(const Node& node, DirectoryEntry* entry);
+  // Tells the watches of a change to `path` (nothing to do, and no allocation, when there are none).
+  void report(ChangeAction action, StringView path, bool is_directory);
 
   allocators::IAllocator& allocator_;
   const uint64_t limit_;
@@ -98,6 +104,7 @@ class RamFileSystem final : public IFileSystem {
   bool reparse_used_ = false;            // a reparse point was ever set on a node (reparse_points_used)
   mutable kernel::RecursiveMutex mutex_;
   UniquePointer<Node> root_;
+  ChangeWatchList watches_;
 };
 
 }  // namespace filesystem

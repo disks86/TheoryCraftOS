@@ -496,6 +496,7 @@ void RemoteDesktop::build_menus() {
     microphone_item_ = options->add_item("Use Microphone", {&call<&RemoteDesktop::toggle_microphone>, this});
     desktop_item_ = options->add_item("Share Desktop Folder", {&call<&RemoteDesktop::toggle_desktop_folder>, this});
     printers_item_ = options->add_item("Share Printers", {&call<&RemoteDesktop::toggle_printers>, this});
+    ports_item_ = options->add_item("Share Serial Ports", {&call<&RemoteDesktop::toggle_ports>, this});
   }
   if (Menu* help = menu_.add_menu("Help")) help->add_item("About Remote Desktop", {&call<&RemoteDesktop::about>, this});
 }
@@ -562,6 +563,7 @@ bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView u
   settings.microphone = use_microphone_;
   settings.share_desktop = share_desktop_;
   settings.printers = share_printers_;
+  settings.ports = share_ports_;
   // The desktop size asked of an RDP server: what the window shows without scrolling (whole multiples of 4 wide). A VNC server's desktop is
   // shared with whoever sits at it, so its size is left as it is (0).
   const bool rdp = protocol == Protocol::Rdp;
@@ -665,6 +667,13 @@ void RemoteDesktop::toggle_printers() {
   share_printers_ = !share_printers_;
   say(share_printers_ ? StringView("This computer's printers are offered with the next connection.")
                       : StringView("This computer's printers are not offered with the next connection."));
+  update_commands();
+}
+
+void RemoteDesktop::toggle_ports() {
+  share_ports_ = !share_ports_;
+  say(share_ports_ ? StringView("This computer's serial and parallel ports are offered with the next connection.")
+                   : StringView("This computer's serial and parallel ports are not offered with the next connection."));
   update_commands();
 }
 
@@ -892,6 +901,7 @@ void RemoteDesktop::update_commands() {
   if (microphone_item_) microphone_item_->set_checked(use_microphone_);
   if (desktop_item_) desktop_item_->set_checked(share_desktop_);
   if (printers_item_) printers_item_->set_checked(share_printers_);
+  if (ports_item_) ports_item_->set_checked(share_ports_);
   if (refresh_item_) refresh_item_->set_enabled(running);
   if (actual_size_item_) actual_size_item_->set_checked(!screen_.scaled());
   if (scale_item_) scale_item_->set_checked(screen_.scaled());

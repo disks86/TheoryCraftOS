@@ -48,6 +48,7 @@ static int g_failed = 0;
 #define CHECK(cond) do { if (!(cond)) { printf("FAILED line %d: %s\n", __LINE__, #cond); ++g_failed; } } while (0)
 #define CHECK_STATUS(expr, want) do { Status got_ = (expr); if (got_ != (want)) { printf("FAILED line %d: %s -> %s, want %s\n", __LINE__, #expr, status_name(got_), status_name(want)); ++g_failed; } } while (0)
 #include "FileTimes.hpp"
+#include "WindowsAttributesCheck.hpp"
 
 struct MemDisk : hardware::IStorageDevice {
   MemDisk(const uint8_t* image, uint64_t length, uint32_t block, uint64_t lead_blocks = 0, bool writable = false) : block_size(block), can_write(writable) {
@@ -2053,6 +2054,78 @@ static void test_discard(uint32_t bps, uint32_t spc, uint32_t device_block, uint
   if (m.fs) CHECK(discard_test::check_all(*m.fs, files, "after a remount"));
 }
 
+// The Windows attributes (hidden, system, archive): kept in $STANDARD_INFORMATION, copied into the $FILE_NAME attributes and the folder
+// index entries (the check compares those two), kept across a remount; a read-only volume reports them and refuses changes.
+static uint32_t file_name_flags(const MemDisk& disk, uint64_t clusters, const char* name) {
+  Fsck f(disk.data, clusters);
+  f.run(false);
+  const U16 wanted = u16(name);
+  for (uint64_t n = 0; (n + 1) * f.rs <= f.mft_size; ++n) {
+    Fsck::R r;
+    if (!f.rec(n, &r) || !(r.flags & 1)) continue;
+    for (const Fsck::A& a : r.attrs) {
+      if (a.type != 0x30 || a.nonres || a.value.size() < 0x42) continue;
+      U16 got;
+      for (uint32_t i = 0; i < a.value[0x40]; ++i) got += static_cast<char16_t>(g16(&a.value[0x42 + 2 * i]));
+      if (got == wanted) return g32(&a.value[0x38]);
+    }
+  }
+  return 0xFFFFFFFFu;
+}
+
+static void test_windows_attributes() {
+  Opts o;
+  Standard s = make_standard(o, 5);
+  Mounted m;
+  CHECK_STATUS(m.mount(s.image, 512, true), Status::Ok);
+  if (!m.fs) return;
+  bool known = false;
+  windows_attributes_check::attributes_of(*m.fs, "/", &known);
+  CHECK(known);
+  windows_attributes_check::check(*m.fs, "ntfs", true);
+  CHECK_STATUS(m.fs->flush(), Status::Ok);
+  EXPECT_CLEAN(*m.disk, o.clusters);
+  CHECK((file_name_flags(*m.disk, o.clusters, "moved.txt") & 0xFFFF) == (windows_attribute::kHidden | windows_attribute::kArchive));
+  CHECK(file_name_flags(*m.disk, o.clusters, "wad") == (0x10000000u | windows_attribute::kHidden | windows_attribute::kSystem));
+  // The times and read-only flag through set_metadata too; Unix permission bits are not NTFS's.
+  MetadataChange times;
+  times.set_modified = true;
+  times.modified = 1700000000;
+  times.set_created = true;
+  times.created = 1600000000;
+  CHECK_STATUS(m.fs->set_metadata("/wad/moved.txt", times), Status::Ok);
+  DirectoryEntry e;
+  CHECK_STATUS(m.fs->stat("/wad/moved.txt", &e), Status::Ok);
+  CHECK(e.modified == 1700000000 && e.created == 1600000000 && e.windows_attributes == (windows_attribute::kHidden | windows_attribute::kArchive));
+  MetadataChange mode;
+  mode.set_unix_mode = true;
+  mode.unix_mode = 0644;
+  CHECK_STATUS(m.fs->set_metadata("/wad/moved.txt", mode), Status::Unsupported);
+  // The root folder's own attributes.
+  CHECK_STATUS(windows_attributes_check::set_attributes(*m.fs, "/", windows_attribute::kHidden | windows_attribute::kSystem), Status::Ok);
+  CHECK(windows_attributes_check::attributes_of(*m.fs, "/") == (windows_attribute::kHidden | windows_attribute::kSystem));
+  CHECK_STATUS(m.fs->flush(), Status::Ok);
+  EXPECT_CLEAN(*m.disk, o.clusters);
+  Bytes copy(m.disk->data, m.disk->data + m.disk->blocks * m.disk->block_size);
+  {
+    Mounted again;
+    CHECK_STATUS(again.mount(copy, 512, true), Status::Ok);
+    if (again.fs) {
+      windows_attributes_check::check_kept(*again.fs);
+      CHECK(windows_attributes_check::attributes_of(*again.fs, "/") == (windows_attribute::kHidden | windows_attribute::kSystem));
+    }
+  }
+  {
+    Mounted read_only;
+    CHECK_STATUS(read_only.mount(copy, 512, false), Status::Ok);
+    if (read_only.fs) {
+      CHECK(read_only.fs->info().read_only && read_only.fs->info().windows_attributes == windows_attribute::kStorable);
+      windows_attributes_check::check_kept(*read_only.fs);
+      CHECK_STATUS(windows_attributes_check::set_attributes(*read_only.fs, "/wad", 0), Status::ReadOnly);
+    }
+  }
+}
+
 int main(int argc, char** argv) {
   if (argc == 4 && strcmp(argv[1], "dump") == 0) return run_dump(argv[2], argv[3]);
   if (argc == 5 && strcmp(argv[1], "real") == 0) return run_real(argv[2], argv[3], argv[4]);
@@ -2068,6 +2141,7 @@ int main(int argc, char** argv) {
   if (want("mount")) test_mount_rules();
   if (want("files")) test_write_files();
   if (want("times")) test_times();
+  if (want("attributes")) test_windows_attributes();
   if (want("dirty")) test_dirty_flag();
   if (want("handles")) test_handles();
   if (want("blocks")) test_blocks_and_partitions();

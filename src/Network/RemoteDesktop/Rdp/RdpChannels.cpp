@@ -62,9 +62,11 @@ bool RdpChannelSet::initialize() {
   const bool microphone = settings_.microphone && environment_.capture;
   filesystem::IFileSystem* drive = settings_.share_desktop ? environment_.files : nullptr;
   IRedirectedPrinters* printers = settings_.printers ? environment_.printers : nullptr;
+  IRedirectedPorts* ports = settings_.ports ? environment_.ports : nullptr;
   // rdpdr first: Windows sends sound only to a client with device redirection.
-  if (drive || printers || sound) {
+  if (drive || printers || ports || sound) {
     devices_ = UniquePointer<RdpDevices>::make(allocator_, allocator_, self, drive, StringView(filesystem::layout::kDesktop), printers, settings_.client_name);
+    if (devices_) devices_->set_ports(ports);
     if (!devices_ || !devices_->initialize() || !add_static(devices_.get())) [[unlikely]] return false;
   }
   if (sound) {
@@ -184,7 +186,8 @@ uint32_t RdpChannelSet::poll_interval_ms() const {
   auto sooner = [&](uint32_t ms) { interval = interval == 0 || ms < interval ? ms : interval; };
   if (microphone_ && microphone_->recording()) sooner(RdpAudioInput::kPollMs);
   if (display_ && display_->pending()) sooner(100);
-  if (devices_ && devices_->drive() && devices_->drive()->watching()) sooner(RedirectedDrive::kNotifyPollMs);
+  if (devices_ && devices_->drive() && devices_->drive()->watching()) sooner(devices_->drive()->notify_poll_ms());
+  if (devices_ && devices_->ports_busy()) sooner(RedirectedPorts::kPollMs);
   return interval;
 }
 

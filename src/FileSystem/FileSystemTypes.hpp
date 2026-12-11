@@ -117,7 +117,10 @@ struct DirectoryEntry {
   uint64_t accessed = 0;                 // the same for the last access; 0 when unknown (no file system here keeps it: the layer above adds it)
   // The times in 100 ns units since 1601 (a FILETIME), when the layer above knows them better than the seconds above; 0 when it does not.
   uint64_t exact_created = 0, exact_modified = 0, exact_accessed = 0;
-  // The Windows attributes the layer above keeps for the file that no file system here does (FILE_ATTRIBUTE_HIDDEN, _SYSTEM, _ARCHIVE, ...), when it keeps any.
+  // The Windows attributes of the file (FILE_ATTRIBUTE_HIDDEN, _SYSTEM, _ARCHIVE: windows_attribute::kStorable), when known: from a volume that
+  // keeps them (FileSystemInfo::windows_attributes: FAT in its directory entries' attribute byte, NTFS in $STANDARD_INFORMATION and the
+  // copies in $FILE_NAME and the folder indexes, ext in Samba's extended attribute user.DOSATTRIB, RAM in memory), or from the layer above for
+  // one that does not (BeFS, ISO 9660, SquashFS, DwarFS, the network file systems: the Windows object manager keeps them while the system runs).
   uint32_t windows_attributes = 0;
   bool windows_attributes_known = false;
   // The identity of the file behind the name, when the file system knows one: every hard link to the same data reports the same id, and link_count says how many names it has.
@@ -148,7 +151,17 @@ struct MetadataChange {
   uint64_t created = 0;
   bool set_unix_mode = false;            // the Unix permission bits (DirectoryEntry::unix_mode); Unsupported where the file system keeps none
   uint16_t unix_mode = 0;
+  // The Windows attributes a volume may keep (windows_attribute::kStorable: hidden, system, archive; other bits are ignored). Unsupported
+  // when a bit asked to be set is one the volume cannot keep (FileSystemInfo::windows_attributes); clearing such a bit is not an error.
+  bool set_windows_attributes = false;
+  uint32_t windows_attributes = 0;
 };
+
+// The FILE_ATTRIBUTE_* bits a file system may keep besides read-only (which DirectoryEntry::read_only carries).
+namespace windows_attribute {
+constexpr uint32_t kReadOnly = 0x01, kHidden = 0x02, kSystem = 0x04, kArchive = 0x20;
+constexpr uint32_t kStorable = kHidden | kSystem | kArchive;
+}  // namespace windows_attribute
 
 struct FileSystemInfo {
   FixedString<16> type_name;  // "ramfs", "FAT32", ...
@@ -157,6 +170,8 @@ struct FileSystemInfo {
   uint64_t free_bytes = 0;    // 0 when unknown (read-only filesystems do not count)
   bool read_only = false;
   bool node_attributes = false;  // the volume keeps reparse points and object identifiers (IFileSystem::set_node_attribute)
+  uint32_t windows_attributes = 0;  // which of windows_attribute::kStorable the volume keeps (MetadataChange::set_windows_attributes); 0: none
+  bool watches = false;             // the file system reports changes to watches (IFileSystem::add_watch)
 };
 
 }  // namespace filesystem

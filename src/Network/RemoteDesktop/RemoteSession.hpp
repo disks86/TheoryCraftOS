@@ -56,6 +56,8 @@ class IFileSystem;
 
 namespace hardware {
 class IPrinter;
+class ISerialPort;
+class IParallelPort;
 }
 
 namespace network {
@@ -159,6 +161,19 @@ class IRedirectedPrinters {
   ~IRedirectedPrinters() = default;
 };
 
+// The serial and parallel ports a session may offer the remote computer (RDP's port redirection). Called on the session's thread.
+class IRedirectedPorts {
+ public:
+  virtual uint32_t serial_port_count() = 0;
+  // The index'th port (null past the end), kept alive for as long as the caller holds it.
+  virtual SharedPointer<hardware::ISerialPort> serial_port(uint32_t index) = 0;
+  virtual uint32_t parallel_port_count() = 0;
+  virtual SharedPointer<hardware::IParallelPort> parallel_port(uint32_t index) = 0;
+
+ protected:
+  ~IRedirectedPorts() = default;
+};
+
 // What every session is given; everything must outlive the sessions.
 struct SessionEnvironment {
   IServerNetwork* network = nullptr;            // required: how servers are reached
@@ -173,6 +188,7 @@ struct SessionEnvironment {
   audio::AudioCaptureHub* capture = nullptr;     // the microphone the remote computer may record from
   filesystem::IFileSystem* files = nullptr;      // the system's files, for the folder shared as a drive
   IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
+  IRedirectedPorts* ports = nullptr;             // the serial and parallel ports offered to the remote computer
 };
 
 // What a session is started with. Strings are copied by start().
@@ -192,6 +208,7 @@ struct SessionSettings {
   bool microphone = false;             // let the remote computer record from this computer's microphone (the capture hub)
   bool share_desktop = false;          // share the /Desktop folder as a drive, read and write (the files)
   bool printers = true;                // offer this computer's printers (the printers)
+  bool ports = false;                  // offer this computer's serial ports as COMn and parallel ports as LPTn (the ports)
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.

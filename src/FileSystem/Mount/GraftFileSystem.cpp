@@ -192,7 +192,27 @@ FileSystemInfo GraftFileSystem::info_at(StringView path) const {
   String storage(allocator_);
   StringView routed, rest;
   if (route(path, true, &storage, &routed) != Status::Ok) return base_.info();
-  return where(routed, &rest) == Where::Graft ? graft_.info_at(rest) : base_.info_at(routed);
+  const Where side = where(routed, &rest);
+  if (side == Where::Graft) {
+    FileSystemInfo info = graft_.info_at(rest);
+    info.watches = false;      // (add_watch below: the graft's own paths are not this view's)
+    return info;
+  }
+  FileSystemInfo info = base_.info_at(routed);
+  if (side == Where::MountPoint) info.watches = false;
+  return info;
+}
+
+// A folder of the base is watched by the base, whose paths are this view's: it sees what is changed through this view or anywhere else that
+// goes through the base. The graft and the mount point cannot be watched (Unsupported): their paths would not be this view's.
+Status GraftFileSystem::add_watch(StringView directory, bool subtree, IChangeListener& listener, uint64_t* id) {
+  *id = 0;
+  String storage(allocator_);
+  StringView routed, rest;
+  const Status routed_status = route(directory, true, &storage, &routed);
+  if (routed_status != Status::Ok) return routed_status;
+  if (where(routed, &rest) != Where::Base) return Status::Unsupported;
+  return base_.add_watch(routed, subtree, listener, id);
 }
 
 Status GraftFileSystem::open_file(StringView path, OpenMode mode, UniquePointer<IFile>* file) {

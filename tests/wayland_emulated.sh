@@ -9,7 +9,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=${TMPDIR:-/tmp}/tcos-waylandemu
 mkdir -p "$work/obj"
-sources=(tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp
+sources=(tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp
          src/Kernel/Sync.cpp src/Kernel/Clipboard.cpp tests/KernelStubs.cpp src/Wayland/*.cpp src/Math/FloatMath.cpp src/Graphics/Graphics2D/Software/SoftwareRenderer2D.cpp
          src/Hardware/GraphicsProcessingUnit/Font8x16.cpp)
 flags="-std=c++20 -O1 -pthread -I src -w -DTCOS_EMU_WAYLAND"

@@ -224,6 +224,8 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
   src/Network/RemoteDesktop/Rdp/RdpDevices.cpp
   src/Network/RemoteDesktop/Rdp/RdpDrive.cpp
+  src/Network/RemoteDesktop/Rdp/RdpShortNames.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSerial.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
   src/Network/Smb/SmbConnection.cpp
@@ -407,6 +409,7 @@ add_executable(BOOTX64
   src/Stream/File/FileStream.cpp
   src/Stream/Tcp/TcpStream.cpp
   src/FileSystem/FileSystemTypes.cpp
+  src/FileSystem/ChangeWatch.cpp
   src/FileSystem/Ram/RamFileSystem.cpp
   src/FileSystem/Mount/MountTable.cpp
   src/FileSystem/Mount/GraftFileSystem.cpp
@@ -423,6 +426,7 @@ add_executable(BOOTX64
   src/FileSystem/Ext/ExtWrite.cpp
   src/FileSystem/Ext/ExtJournal.cpp
   src/FileSystem/Ext/ExtExtent.cpp
+  src/FileSystem/Ext/ExtXattr.cpp
   src/ConcurrentDemo.cpp
   src/Hardware/NeuralProcessingUnit/Software/SoftwareNeuralProcessingUnit.cpp
   src/Hardware/NeuralProcessingUnit/SystemNeuralProcessingUnit.cpp
@@ -971,6 +975,8 @@ add_executable(BOOTX64
   src/Hardware/SerialPort/SystemSerialPorts.cpp
   src/Hardware/SerialPort/Usb/UsbCdcAcm.cpp
   src/Hardware/SerialPort/Usb/UsbSerialPorts.cpp
+  src/Hardware/ParallelPort/PcParallelPort.cpp
+  src/Hardware/ParallelPort/SystemParallelPorts.cpp
   src/Hardware/Firmware/Smbios.cpp
   src/Hardware/Platform/Framework/FrameworkPlatform.cpp
   src/Hardware/Platform/Framework/LedMatrix.cpp

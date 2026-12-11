@@ -144,6 +144,8 @@
 #include "Audio/AudioRouter.hpp"
 #include "Hardware/AudioDevice/SystemAudioDevices.hpp"
 #include "Hardware/Camera/SystemCameras.hpp"
+#include "Hardware/ParallelPort/KernelParallelPortTiming.hpp"
+#include "Hardware/ParallelPort/SystemParallelPorts.hpp"
 #include "Hardware/SerialPort/SystemSerialPorts.hpp"
 #include "Hardware/SerialPort/Usb/UsbSerialPorts.hpp"
 #include "Hardware/Firmware/Smbios.hpp"
@@ -1733,6 +1735,27 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   if (serial_ports.count() == 0 && usb_serial_count == 0) Entry(Level::Info, "Serial").text("no serial port yet");
   if (!serial_ports.start_service()) Entry(Level::Warning, "Serial").text("could not start the serial service; ports do not move bytes");
   if (!usb_serial.start_service()) Entry(Level::Warning, "Serial").text("could not watch for USB serial ports plugged in later");
+  // Parallel ports: the legacy LPT ports that answer (SPP: compatibility mode out, IEEE 1284 nibble mode in). The service hands queued bytes
+  // to the peripherals.
+  hardware::KernelParallelPortTiming parallel_timing;
+  hardware::SystemParallelPorts parallel_ports(serial_io, parallel_timing, shared_allocator);
+  parallel_ports.initialize();
+  for (uint32_t i = 0; i < parallel_ports.count(); ++i) Entry(Level::Ok, "Parallel").text(parallel_ports.at(i)->name());
+  if (parallel_ports.count() == 0) Entry(Level::Info, "Parallel").text("no parallel port");
+  if (!parallel_ports.start_service()) Entry(Level::Warning, "Parallel").text("could not start the parallel service; ports do not move bytes");
+#ifdef TCOS_SELFTESTS
+  // Self-check: a line through LPT1 (QEMU's -parallel file:<path> backend shows what arrived), moved by the service.
+  if (SharedPointer<hardware::IParallelPort> lpt = parallel_ports.share(0); lpt && lpt->open()) {
+    static constexpr char kLine[] = "TheoryCraftOS parallel port self-check\r\n";
+    const uint32_t queued = lpt->write(text_bytes(kLine));
+    for (uint32_t waited = 0; lpt->transmit_pending() && waited < 500; ++waited) kernel::sleep_ms(1);
+    const hardware::ParallelStatistics stats = lpt->statistics();
+    const bool sent = queued == sizeof(kLine) - 1 && !lpt->transmit_pending();
+    Entry(sent ? Level::Ok : Level::Warning, "Parallel").text(sent ? "self-check sent " : "self-check incomplete: sent ").dec(stats.bytes_sent)
+        .text(" bytes, ").dec(stats.timeouts).text(" timeouts, status ").hex(lpt->status());
+    lpt->close();
+  }
+#endif
 #ifdef TCOS_SELFTESTS
   UniquePointer<NetworkStackDemo> stack_demo;
   if (clock_ok && !run_async_demo(clock, shared_allocator)) console::puts("  async self-check incomplete\n");
@@ -2792,6 +2815,17 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       SharedPointer<hardware::IPrinter> printer(uint32_t index) override { return printers.share(index); }
       hardware::SystemPrinters& printers;
     } remote_printers(printers);
+    // The serial and parallel ports, offered as COMn and LPTn when the window's "Share Serial Ports" is on.
+    struct RemotePorts final : network::remote::IRedirectedPorts {
+      RemotePorts(hardware::SystemSerialPorts& serial, hardware::SystemParallelPorts& parallel) : serial(serial), parallel(parallel) {}
+      uint32_t serial_port_count() override { return serial.count(); }
+      SharedPointer<hardware::ISerialPort> serial_port(uint32_t index) override { return serial.share(index); }
+      uint32_t parallel_port_count() override { return parallel.count(); }
+      SharedPointer<hardware::IParallelPort> parallel_port(uint32_t index) override { return parallel.share(index); }
+      hardware::SystemSerialPorts& serial;
+      hardware::SystemParallelPorts& parallel;
+    } remote_ports(serial_ports, parallel_ports);
+    remote_environment.ports = &remote_ports;
     remote_environment.mixer = mixer.get();
     remote_environment.capture = capture_hub.get();
     remote_environment.files = &explorer_files.file_system();
@@ -4519,6 +4553,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   cameras.stop_service();
   usb_serial.stop_service();      // (before the ports it adds to stop)
   serial_ports.stop_service();
+  parallel_ports.stop_service();
   guest.stop_service();
   hyperv.stop_service();
   vmware_tools.stop();
@@ -4551,6 +4586,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   audio.shutdown();
   cameras.shutdown();
   serial_ports.shutdown();
+  parallel_ports.shutdown();
 #ifdef TCOS_AMD_VEGAM
   if (hardware::AmdGpu* display = system_gpu.amd_gpu()) display->set_native_display(nullptr);   // (gives the firmware's framebuffer back before the card is stopped)
   vega_m = UniquePointer<hardware::AmdVegaM>();

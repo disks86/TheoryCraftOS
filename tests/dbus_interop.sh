@@ -17,7 +17,7 @@ mkdir -p "$work/obj"
 cleanup() { kill "${session_pid:-}" "${system_pid:-}" "${act_pid:-}" 2>/dev/null || true; rm -rf "$sock"; }
 trap cleanup EXIT
 sources=(tests/dbus/DBusHostServer.cpp src/DBus/Activation.cpp src/DBus/Auth.cpp src/DBus/Bus.cpp src/DBus/BusDriver.cpp src/DBus/Match.cpp src/DBus/Message.cpp src/DBus/Notifications.cpp
-         src/DBus/Wire.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp)
+         src/DBus/Wire.cpp src/Kernel/Sync.cpp tests/KernelStubs.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp)
 printf '%s\n' "${sources[@]}" | xargs -P "$(nproc)" -I{} sh -c 'g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -w -c "{}" -o "'"$work"'/obj/$(echo "{}" | tr / _).o"'
 g++ -fsanitize=address,undefined "$work"/obj/*.o -o "$work/dbushost"
 gcc -O1 -g -Wall tests/dbus/fdclient.c $(pkg-config --cflags --libs dbus-1) -o "$work/fdclient"

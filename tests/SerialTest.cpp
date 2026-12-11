@@ -62,6 +62,7 @@ struct FakeUart final : ISerialPortIo {
   bool present = true, fifo = true, scratch_ok = true, gone = false;
   uint8_t ier = 0, lcr = 0, mcr = 0, scratch = 0, fcr = 0, dll = 0, dlm = 0, msr_inputs = 0;
   uint8_t pending_lsr_errors = 0;
+  uint8_t msr_deltas = 0;    // the modem status register's delta bits, cleared when it is read
   std::deque<uint8_t> rx;
   Bytes wire;               // what was transmitted
   size_t tx_fifo = 0;       // bytes waiting to leave
@@ -91,7 +92,9 @@ struct FakeUart final : ISerialPortIo {
       }
       case 6: {
         if (mcr & 0x10) return static_cast<uint8_t>(((mcr & 2) ? 0x10 : 0) | ((mcr & 1) ? 0x20 : 0));   // loopback: RTS->CTS, DTR->DSR
-        return msr_inputs;
+        const uint8_t v = static_cast<uint8_t>(msr_inputs | msr_deltas);
+        msr_deltas = 0;
+        return v;
       }
       case 7: return scratch_ok ? scratch : 0xFF;
     }
@@ -378,6 +381,218 @@ static void test_system() {
   CHECK(a.live == 0);
 }
 
+// What serial.sys does beyond the framing: flow control, the special characters, events, errors, the immediate character, the registers.
+static void test_options() {
+  TestAllocator a;
+  {
+    // XON / XOFF received stop and start the sending, and are not put in the queue.
+    FakeUart f(Uart16550::kCom1);
+    Uart16550 u(a, f, Uart16550::kCom1);
+    CHECK(u.initialize() && u.open(SerialConfig()));
+    SerialOptions o;
+    o.xon_xoff_transmit = true;
+    CHECK(u.set_options(o));
+    f.rx.push_back(0x13);
+    u.poll();
+    CHECK(u.bytes_readable() == 0 && (u.hold_reasons() & SerialHold::kXon));
+    CHECK(u.write(text_bytes("ab")) == 2 && f.wire.empty());
+    f.rx.push_back(0x11);
+    u.poll();
+    CHECK(f.wire.size() == 2 && !(u.hold_reasons() & SerialHold::kXon) && u.bytes_readable() == 0);
+    // SET_XOFF / SET_XON do the same by hand.
+    u.set_transmit_hold(true);
+    f.drained();
+    CHECK(u.write(text_bytes("c")) == 1 && f.wire.size() == 2 && u.bytes_queued_for_send() == 1);
+    // The immediate character goes even so, ahead of the queue; a second waits for the first.
+    CHECK(u.write_immediate('!') && f.wire.size() == 3 && f.wire[2] == '!');
+    u.set_transmit_hold(false);
+    CHECK(f.wire.size() == 4 && f.wire[3] == 'c');
+    // Equal XON and XOFF characters cannot be.
+    o.xoff_char = o.xon_char;
+    CHECK(!u.set_options(o));
+  }
+  {
+    // Receive flow control: XOFF when fewer than xoff_limit bytes are free, XON when no more than xon_limit are held; RTS handshake too.
+    FakeUart f(Uart16550::kCom1);
+    Uart16550 u(a, f, Uart16550::kCom1);
+    CHECK(u.initialize() && u.open(SerialConfig()));
+    SerialOptions o;
+    o.xon_xoff_receive = true;
+    o.rts = SerialLineControl::Handshake;
+    o.xoff_limit = 100;
+    o.xon_limit = 10;
+    CHECK(u.set_options(o) && (f.mcr & 2));
+    for (uint32_t i = 0; i < Uart16550::kQueueBytes - 99; ++i) f.rx.push_back('x');
+    for (int i = 0; i < 20; ++i) u.poll();
+    CHECK(u.bytes_readable() == Uart16550::kQueueBytes - 99 && !f.wire.empty() && f.wire.back() == 0x13 && !(f.mcr & 2));
+    CHECK(u.hold_reasons() & SerialHold::kXoffSent);
+    f.drained();
+    CHECK(u.write(text_bytes("z")) == 1 && f.wire.back() == 0x13);   // (held: this end sent XOFF and xoff_continue is off)
+    Bytes sink(Uart16550::kQueueBytes);
+    CHECK(u.read(ByteView(sink.data(), Uart16550::kQueueBytes - 99 - 10)) == Uart16550::kQueueBytes - 99 - 10);
+    u.poll();
+    CHECK((f.mcr & 2) && !(u.hold_reasons() & SerialHold::kXoffSent));
+    CHECK(f.wire.size() >= 3 && f.wire[f.wire.size() - 2] == 0x11 && f.wire.back() == 'z');
+    // A limit larger than the queue is refused.
+    o.xoff_limit = Uart16550::kQueueBytes + 1;
+    CHECK(!u.set_options(o));
+    // A larger queue keeps what it holds.
+    CHECK(u.set_receive_queue_size(8192) && u.receive_queue_size() == 8192 && u.bytes_readable() == 10);
+    CHECK(!u.set_receive_queue_size(Uart16550::kMaxQueueBytes + 1));
+  }
+  {
+    // Output handshakes and DSR sensitivity.
+    FakeUart f(Uart16550::kCom1);
+    Uart16550 u(a, f, Uart16550::kCom1);
+    CHECK(u.initialize() && u.open(SerialConfig()));
+    SerialOptions o;
+    o.dsr_handshake = true;
+    o.carrier_handshake = true;
+    o.dsr_sensitivity = true;
+    CHECK(u.set_options(o));
+    f.rx.push_back('q');
+    CHECK(u.write(text_bytes("w")) == 1 && f.wire.empty());
+    CHECK((u.hold_reasons() & (SerialHold::kDsr | SerialHold::kCarrier | SerialHold::kDsrForReceive)) ==
+          (SerialHold::kDsr | SerialHold::kCarrier | SerialHold::kDsrForReceive));
+    CHECK(u.bytes_readable() == 0);   // (DSR low: dropped)
+    f.msr_inputs = 0x20 | 0x80;
+    f.rx.push_back('r');
+    u.poll();
+    CHECK(f.wire.size() == 1 && u.bytes_readable() == 1 && u.hold_reasons() == 0);
+    // DTR off, RTS toggled while sending.
+    o = SerialOptions();
+    o.dtr = SerialLineControl::Off;
+    o.rts = SerialLineControl::Toggle;
+    f.drained();
+    u.poll();
+    CHECK(u.set_options(o) && !(f.mcr & 1) && !(f.mcr & 2));
+    CHECK(u.write(text_bytes("t")) == 1 && (f.mcr & 2));
+    f.drained();
+    u.poll();
+    CHECK(!(f.mcr & 2));
+  }
+  {
+    // The receive path's characters: null stripping, the error and break characters, the event character, the data bits mask.
+    FakeUart f(Uart16550::kCom1);
+    Uart16550 u(a, f, Uart16550::kCom1);
+    SerialConfig c;
+    c.data_bits = 7;
+    CHECK(u.initialize() && u.open(c));
+    SerialOptions o;
+    o.null_stripping = true;
+    o.error_char_enabled = true;
+    o.error_char = '?';
+    o.break_char_enabled = true;
+    o.break_char = '#';
+    o.event_char = '\n';
+    CHECK(u.set_options(o));
+    f.rx.push_back(0);
+    f.rx.push_back(0xC1);   // 'A' with the eighth bit set
+    u.poll();
+    uint8_t out[16];
+    CHECK(u.read(ByteView(out, 16)) == 1 && out[0] == 'A');
+    CHECK(u.take_events() == SerialEvent::kRxChar);
+    f.rx.push_back('p');
+    f.pending_lsr_errors = 0x04;   // a parity error with the byte
+    u.poll();
+    f.pending_lsr_errors = 0x10;   // a break
+    u.poll();
+    f.rx.push_back('\n');
+    u.poll();
+    CHECK(u.read(ByteView(out, 16)) == 3 && out[0] == '?' && out[1] == '#' && out[2] == '\n');
+    const uint32_t events = u.take_events();
+    CHECK(events == (SerialEvent::kRxChar | SerialEvent::kRxFlag | SerialEvent::kError | SerialEvent::kBreak) && u.take_events() == 0);
+    CHECK(u.take_errors() == (SerialError::kParity | SerialError::kBreak) && u.take_errors() == 0);
+    // The status inserted with an escape: the escape itself, a line status with its byte, one without, and a modem status change.
+    o = SerialOptions();
+    o.status_escape = 0xFF & 0x7F;
+    CHECK(u.set_options(o));
+    f.rx.push_back(0x7F);
+    u.poll();
+    f.rx.push_back('d');
+    f.pending_lsr_errors = 0x08;
+    u.poll();
+    f.pending_lsr_errors = 0x02;
+    u.poll();
+    f.msr_inputs = 0x10;
+    f.msr_deltas = 0x01;
+    u.poll();
+    const uint8_t expected[] = {0x7F, 0, 0x7F, 1, 0x08 | 0x01 | 0x20 | 0x40, 'd', 0x7F, 2, 0x02 | 0x20 | 0x40, 0x7F, 3, 0x11};
+    uint8_t got[32];
+    const uint32_t n = u.read(ByteView(got, 32));
+    CHECK(n == sizeof expected && memcmp(got, expected, sizeof expected) == 0);
+    CHECK((u.take_events() & SerialEvent::kCts) && u.take_errors() == (SerialError::kFraming | SerialError::kOverrun));
+  }
+  {
+    // Events of the modem lines (the delta bits), the transmitter going empty, the queue 80 % full; the registers; the counters.
+    FakeUart f(Uart16550::kCom1);
+    Uart16550 u(a, f, Uart16550::kCom1);
+    CHECK(u.initialize() && u.open(SerialConfig()) && u.reports_events());
+    f.msr_deltas = 0x02 | 0x04 | 0x08;
+    CHECK(u.take_events() == (SerialEvent::kDsr | SerialEvent::kRing | SerialEvent::kCarrier));
+    f.msr_deltas = 0x01;
+    (void)u.lines();   // (reading the register in between keeps the delta)
+    CHECK(u.take_events() == SerialEvent::kCts);
+    CHECK(u.write(text_bytes("e")) == 1 && u.take_events() == 0);
+    f.drained();
+    CHECK(u.take_events() == SerialEvent::kTxEmpty);
+    for (uint32_t i = 0; i < Uart16550::kQueueBytes / 10 * 8; ++i) f.rx.push_back('y');
+    for (int i = 0; i < 20; ++i) u.poll();
+    CHECK(u.take_events() == (SerialEvent::kRxChar | SerialEvent::kRx80Full));
+    uint8_t mcr = 0;
+    CHECK(u.modem_control(&mcr) && mcr == (0x08 | 0x02 | 0x01));
+    CHECK(u.set_modem_control(0x01) && f.mcr == 0x01 && (u.lines() & SerialLines::kDtr) && !(u.lines() & SerialLines::kRts));
+    CHECK(u.set_fifo_control(0x87) && f.fcr == 0x87);
+    CHECK(u.statistics().bytes_received != 0);
+    u.clear_statistics();
+    CHECK(u.statistics().bytes_received == 0 && u.statistics().bytes_sent == 0);
+    // A new framing keeps the queues.
+    SerialConfig c;
+    c.baud = 9600;
+    CHECK(u.configure(c) && f.divisor() == 12 && u.bytes_readable() == Uart16550::kQueueBytes / 10 * 8);
+    c.baud = 0;
+    CHECK(!u.configure(c));
+    // Purging the output: the queue and the FIFO.
+    u.set_transmit_hold(true);
+    CHECK(u.write(text_bytes("purge")) == 5 && u.bytes_queued_for_send() == 5);
+    u.discard_output();
+    CHECK(u.bytes_queued_for_send() == 0 && (f.fcr & 0x04));
+    // A queue that is full: the queue overrun is counted apart.
+    u.discard_input();
+    for (uint32_t i = 0; i < Uart16550::kQueueBytes + 3; ++i) f.rx.push_back('o');
+    for (int i = 0; i < 40; ++i) u.poll();
+    CHECK(u.statistics().queue_overruns == 3 && (u.take_errors() & SerialError::kQueueOverrun));
+    u.close();
+    CHECK(!u.write_immediate('x') && !u.configure(SerialConfig()));
+  }
+  {
+    // A driver without the extras takes only plain options.
+    struct Plain final : ISerialPort {
+      SerialConfig c;
+      const char* name() const override { return "plain"; }
+      bool initialize() override { return true; }
+      void shutdown() override {}
+      bool open(const SerialConfig& config) override { c = config; return true; }
+      void close() override {}
+      SerialState state() const override { return SerialState::Open; }
+      const SerialConfig& config() const override { return c; }
+      uint32_t write(ConstByteView d) override { return static_cast<uint32_t>(d.size()); }
+      uint32_t read(ByteView) override { return 0; }
+      uint32_t bytes_readable() const override { return 0; }
+      uint32_t bytes_writable() const override { return 1; }
+      bool transmit_pending() const override { return false; }
+      void discard_input() override {}
+      void poll() override {}
+      SerialStatistics statistics() const override { return SerialStatistics(); }
+    } plain;
+    SerialOptions o;
+    CHECK(plain.set_options(o) && !plain.reports_events());
+    o.xon_xoff_transmit = true;
+    CHECK(!plain.set_options(o) && !plain.write_immediate(1));
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_ring();
   test_detection();
@@ -385,6 +600,7 @@ int main() {
   test_transmit();
   test_receive();
   test_lines_and_vanish();
+  test_options();
   test_system();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

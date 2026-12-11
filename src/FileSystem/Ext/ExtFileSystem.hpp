@@ -31,6 +31,10 @@
 
 namespace filesystem {
 
+namespace ext {
+struct XattrSet;   // ExtXattr.hpp
+}
+
 // The Linux filesystems ext2, ext3 and ext4 (what mke2fs makes), all through this one class.
 //
 // ext2: block groups with bitmaps and inode tables, files mapped by the classic 12 direct / indirect / double / triple indirect block
@@ -39,7 +43,8 @@ namespace filesystem {
 // inodes of 128 bytes and more, sparse superblock backups, large files, the filetype and extended attribute features.
 // Regular files and directories are read and written; a symbolic link reads as a file holding its target; devices, sockets and pipes
 // are not listed. Names are the bytes stored (UTF-8 in practice) and differ by case. Owners, permissions, links to other owners and
-// extended attributes are left as they are; only the immutable flag makes a file ReadOnly.
+// extended attributes are left as they are, except Samba's user.DOSATTRIB, which keeps the Windows attributes (set_metadata); only the immutable
+// flag makes a file ReadOnly.
 //
 // ext3: the journal is a hidden file. A volume that was not unmounted cleanly (the needs_recovery feature) has its journal replayed when
 // it is mounted on a device that can be written, as e2fsck or the kernel would do: committed transactions are copied to their places,
@@ -91,6 +96,9 @@ class ExtFileSystem final : public IFileSystem {
   Status flush() override;
   Status send_discards() override;
   Status trim(StringView path, uint64_t* discarded_bytes) override;
+  // The modification and creation times, the Unix permission bits, the immutable flag (what makes a file read only here) and the Windows
+  // attributes: hidden, system and archive, kept as Samba keeps them, in the extended attribute "user.DOSATTRIB" (ExtXattr.hpp).
+  Status set_metadata(StringView path, const MetadataChange& change) override;
 
  private:
   class File;
@@ -263,6 +271,21 @@ class ExtFileSystem final : public IFileSystem {
   Status alloc_inode(bool directory, uint32_t parent, uint32_t* number);
   Status free_inode(uint32_t number, bool directory);
   Status release_xattr_block(uint64_t block);
+
+  // Extended attributes (ExtXattr.cpp).
+  bool inode_xattr_area(Inode& inode, ByteView* area) const;   // the inode's space for them (from its magic on); false if it has none
+  uint64_t xattr_block_of(const Inode& inode) const;           // i_file_acl: 0 when none
+  Status load_xattr_block(uint64_t block, ByteBuffer* data, ext::XattrSet* set);
+  Status store_xattr_block(uint64_t block, ByteView data, uint32_t hash);   // the header and checksum filled in
+  Status replace_xattr_block(Inode* inode, uint64_t block, ConstByteView old_data, const ext::XattrSet& set);
+  void note_xattrs();                                          // sets the ext_attr feature
+  // Whether extended attributes can be added: not on a revision 0 volume, which has no feature flags to say so (the kernel would first
+  // convert it to revision 1; this leaves the volume as it is).
+  bool xattrs_storable() const { return sb32(ext::kSbRevLevel) != 0 || (compat_ & ext::kCompatExtAttr); }
+  // The Windows attributes kept in user.DOSATTRIB (windows_attribute::kStorable; none when it is absent). *known is false for a value that
+  // cannot be read (a damaged list or value): the file is still there.
+  Status dos_attributes(const Inode& inode, uint32_t* attributes, bool* known);
+  Status store_dos_attributes(Inode* inode, uint32_t attributes);
 
   // Directories.
   Status dir_parse(ConstByteView block, uint32_t offset, DirEntry* entry) const;

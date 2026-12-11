@@ -32,6 +32,8 @@ class SerialRing {
   // A queue of `capacity` bytes; false when out of memory.
   bool allocate(allocators::IAllocator& allocator, uint32_t capacity);
   void release(allocators::IAllocator& allocator);
+  // A larger queue that keeps what this one holds, in order; false (nothing changed) when out of memory.
+  bool grow(allocators::IAllocator& allocator, uint32_t capacity);
 
   uint32_t capacity() const { return static_cast<uint32_t>(memory_.size()); }
   uint32_t size() const { return size_; }
