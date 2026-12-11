@@ -34,6 +34,7 @@ class SystemPrintService final : public desktop::IPrintService {
   bool print_text(uint32_t printer, StringView text, StringView job_name, const desktop::PrintOptions& options, String* error) override;
   bool print_picture(uint32_t printer, const graphics::Surface& picture, StringView job_name, const desktop::PrintOptions& options, String* error) override;
   bool print_pages(uint32_t printer, desktop::IPrintPages& pages, StringView job_name, const desktop::PrintOptions& options, String* error) override;
+  bool print_xps(uint32_t printer, ConstByteView document, StringView job_name, const desktop::PrintOptions& options, String* error) override;
 
  private:
   // The settings of a job on `info` for these options, or false (with the reason in `*error`) if the printer cannot do them.

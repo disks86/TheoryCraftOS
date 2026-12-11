@@ -34,6 +34,28 @@ enum class Fit : uint8_t { Contain, Stretch };
 // centred, or stretched to fill) and halftoned. Every dot of the page is written; what the picture does not cover is white.
 bool render_surface(const graphics::Surface& source, PageBitmap* page, Fit fit, Halftone method, allocators::IAllocator& allocator);
 
+// Halftones a page one row at a time, for pages drawn in bands (the rows must come in order from the top; the error that
+// Floyd-Steinberg carries down is kept between calls).
+class RowHalftoner {
+ public:
+  explicit RowHalftoner(allocators::IAllocator& allocator) : allocator_(allocator) {}
+  ~RowHalftoner() { release_view(allocator_, errors_); }
+  RowHalftoner(const RowHalftoner&) = delete;
+  RowHalftoner& operator=(const RowHalftoner&) = delete;
+
+  [[nodiscard]] bool init(uint32_t width, Halftone method);
+  // `gray` is width levels (255 = white) of row `y` of the page; `bits` gets (width + 7) / 8 bytes, 1 = toner, most significant bit
+  // first. False if the sizes are wrong.
+  [[nodiscard]] bool row(ConstByteView gray, uint32_t y, ByteView bits);
+
+ private:
+  allocators::IAllocator& allocator_;
+  ArrayView<int16_t> errors_;   // two rows of width + 2 (one guard each side)
+  uint32_t width_ = 0;
+  bool flip_ = false;
+  Halftone method_ = Halftone::ErrorDiffusion;
+};
+
 // TIFF PackBits compression of `count` bytes into `out` (which needs room for count + count / 128 + 1 bytes); returns the
 // compressed size. PCL raster graphics "compression mode 2" is this.
 uint32_t packbits(const uint8_t* data, uint32_t count, uint8_t* out);
