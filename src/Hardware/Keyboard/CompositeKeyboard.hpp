@@ -23,7 +23,9 @@
 namespace hardware {
 
 // Presents several keyboards as one: poll() returns events from whichever has
-// them, and modifiers() is the union. Children are not owned. Keyboards may be
+// them, and modifiers() is the union. The lock keys are the system's, not each keyboard's: a press of Caps Lock, Num Lock or Scroll Lock on
+// any of them toggles the one state (locks()), which every keyboard is given (IKeyboard::set_locks) so their LEDs agree; one that is added
+// takes it on at once. Children are not owned. Keyboards may be
 // added and removed while other threads poll (USB hot-plug); a removed
 // keyboard's remaining events are still delivered, and nothing calls into it
 // once remove() has returned.
@@ -47,6 +49,8 @@ class CompositeKeyboard final : public IKeyboard {
 
   bool poll(KeyEvent* out) override;
   uint8_t modifiers() const override;
+  uint8_t locks() const override { return __atomic_load_n(&locks_, __ATOMIC_ACQUIRE); }
+  void set_locks(uint8_t locks) override;
 
  private:
   static constexpr uint32_t kOrphans = 64;
@@ -57,6 +61,11 @@ class CompositeKeyboard final : public IKeyboard {
   IKeyboard* keyboards_[kMaxKeyboards] = {};
   uint32_t count_ = 0;
   uint32_t next_ = 0;  // round-robin start, so one chatty device cannot starve the rest
+  uint8_t locks_ = lock_key::kInitial;   // (written under mutex_)
+  uint8_t locks_held_ = 0;               // lock keys held down, as delivered (a repeat toggles nothing)
+  // With mutex_ held: what `event` does to the lock state, given to every keyboard when it changed.
+  void track_locks(const KeyEvent& event);
+  void give_locks();
 };
 
 }  // namespace hardware

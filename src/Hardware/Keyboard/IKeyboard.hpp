@@ -19,6 +19,7 @@
 #pragma once
 #include <stdint.h>
 #include "Hardware/IHardware.hpp"
+#include "Hardware/Keyboard/KeyCodes.hpp"
 
 namespace hardware {
 
@@ -35,6 +36,12 @@ class IKeyboard : public IHardware {
   virtual bool poll(KeyEvent* out) = 0;
   // Modifier keys currently held (modifier:: bits).
   virtual uint8_t modifiers() const = 0;
+  // The lock keys' state (lock_key:: bits): toggled by the presses this keyboard delivered and by set_locks(). A keyboard that keeps no state
+  // of its own reports what the system starts with (lock_key::kInitial).
+  virtual uint8_t locks() const { return lock_key::kInitial; }
+  // Makes the state `locks` (another keyboard's lock key was pressed, or the system set it) and shows it on the keyboard's LEDs where it
+  // has them.
+  virtual void set_locks(uint8_t locks) { (void)locks; }
 
  protected:
   constexpr IKeyboard() = default;

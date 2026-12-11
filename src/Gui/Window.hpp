@@ -29,6 +29,7 @@
 // (declare it first), and render() / the RenderLoop are the only users of the renderer.
 #pragma once
 #include "Gui/Control.hpp"
+#include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Kernel/Clipboard.hpp"
 #include "Utility/String.hpp"
 
@@ -183,6 +184,16 @@ class Window final : public Control {
   void set_held_modifiers(uint8_t modifiers) { __atomic_store_n(&held_modifiers_, modifiers, __ATOMIC_RELEASE); }
   uint8_t held_modifiers() const { return __atomic_load_n(&held_modifiers_, __ATOMIC_ACQUIRE); }
 
+  // --- The lock keys (hardware::lock_key:: bits: Num Lock, Caps Lock, Scroll Lock) as the keyboards have them, as of the last key event: what
+  // the keyboard's LEDs show. A control that hands the keyboard on as it is (a remote desktop) tells the other end; the input pump also types
+  // capitals and keypad digits by it. Whoever feeds the window its input keeps it up to date (InputPump: from the keyboard drivers). Safe from
+  // any thread.
+  void set_lock_keys(uint8_t locks) { __atomic_store_n(&lock_keys_, static_cast<uint8_t>(locks & hardware::lock_key::kAll), __ATOMIC_RELEASE); }
+  uint8_t lock_keys() const { return __atomic_load_n(&lock_keys_, __ATOMIC_ACQUIRE); }
+  bool caps_lock() const { return (lock_keys() & hardware::lock_key::kCapsLock) != 0; }
+  bool num_lock() const { return (lock_keys() & hardware::lock_key::kNumLock) != 0; }
+  bool scroll_lock() const { return (lock_keys() & hardware::lock_key::kScrollLock) != 0; }
+
   // --- Drag and drop between controls (also in different windows of the manager). A control that sees the mouse move far enough
   // with the button held calls begin_drag() with what it carries (`text`, e.g. a file's full path); the pointer then shows the last
   // part of the text. When the button is released the controls under the pointer are asked accept_drop() (the nearest first) and the
@@ -269,6 +280,7 @@ class Window final : public Control {
   KeyFilter key_filter_ = nullptr;
   void* key_filter_context_ = nullptr;
   uint8_t held_modifiers_ = 0;                  // (atomic: set by the input pump, read by controls)
+  uint8_t lock_keys_ = hardware::lock_key::kInitial;   // (atomic: set by the input pump, read by controls)
   Control* drag_source_ = nullptr;
   String drag_text_, drag_label_;
   Control* drop_target_ = nullptr;   // the drop waiting for the handler thread

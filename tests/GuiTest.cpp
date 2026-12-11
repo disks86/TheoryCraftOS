@@ -47,12 +47,16 @@
 #include "Gui/Windows/Frame.hpp"
 #include "Gui/Windows/WindowManager.hpp"
 #include "Gui/Windows/WindowSwitcher.hpp"
+#include "Hardware/Keyboard/CompositeKeyboard.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
+#include "Hardware/Keyboard/KeyboardBase.hpp"
+#include "Desktop/RemoteScreenScaler.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "X11/X11Server.hpp"
 
 using namespace gui;
 namespace key = hardware::key;
+namespace modifier = hardware::modifier;
 
 struct TestAllocator final : allocators::IAllocator {
   int live = 0;
@@ -2893,7 +2897,249 @@ static void test_frame_tap() {
   CHECK(tap.asked == 2);
 }
 
+// A keyboard driver of the test: the events it is given come out of fetch(), and what its LEDs were set to is recorded.
+struct LedKeyboard final : hardware::KeyboardBase {
+  std::vector<hardware::KeyEvent> waiting;
+  std::vector<uint8_t> leds;   // every write_leds()
+  const char* name() const override { return "LED keyboard"; }
+  bool initialize() override { set_locks(locks()); return true; }
+  void shutdown() override {}
+  void fetch() override {
+    for (const hardware::KeyEvent& e : waiting) push(e.usage, e.pressed);
+    waiting.clear();
+  }
+  bool write_leds(uint8_t locks) override { leds.push_back(locks); return true; }
+  void key(uint8_t usage, bool pressed) { waiting.push_back({usage, pressed}); }
+  void drain() { hardware::KeyEvent e; while (poll(&e)) {} }
+};
+
+// The lock keys: the drivers' state (a press toggles, a repeat does not, the LEDs follow), several keyboards as one, the window's state, and
+// what typing does with it (capitals with Caps Lock, the keypad's navigation keys without Num Lock).
+static void test_lock_keys() {
+  using hardware::lock_key::kCapsLock;
+  using hardware::lock_key::kNumLock;
+  using hardware::lock_key::kScrollLock;
+  // The characters.
+  CHECK(hardware::key_to_ascii(key::kA, 0, kCapsLock) == 'A' && hardware::key_to_ascii(key::kA, modifier::kLeftShift, kCapsLock) == 'a');
+  CHECK(hardware::key_to_ascii(key::kA, 0, 0) == 'a' && hardware::key_to_ascii(key::kA, modifier::kRightShift, 0) == 'A');
+  CHECK(hardware::key_to_ascii(key::k1, 0, kCapsLock) == '1' && hardware::key_to_ascii(key::k1, modifier::kLeftShift, kCapsLock) == '!');   // (letters only)
+  CHECK(hardware::key_to_ascii(0x59, 0, kNumLock) == '1' && hardware::key_to_ascii(0x59, 0, 0) == 0 && hardware::key_to_ascii(0x63, 0, 0) == 0);
+  CHECK(hardware::key_to_ascii(0x54, 0, 0) == '/');   // (keypad / and the like do not depend on Num Lock)
+  CHECK(hardware::keypad_navigation(0x59) == 0x4D && hardware::keypad_navigation(0x60) == 0x52 && hardware::keypad_navigation(0x5D) == 0 &&
+        hardware::keypad_navigation(0x62) == 0x49 && hardware::keypad_navigation(0x63) == key::kDelete && hardware::keypad_navigation(key::kA) == key::kA);
+  CHECK(hardware::lock_of_key(key::kCapsLock) == kCapsLock && hardware::lock_of_key(key::kNumLock) == kNumLock &&
+        hardware::lock_of_key(key::kScrollLock) == kScrollLock && hardware::lock_of_key(key::kA) == 0);
+
+  // One keyboard: Num Lock is on at the start, and the LEDs say so from the start.
+  LedKeyboard one;
+  CHECK(one.initialize() && one.locks() == kNumLock && one.leds.size() == 1 && one.leds[0] == kNumLock);
+  one.key(key::kCapsLock, true);
+  one.key(key::kCapsLock, true);    // (auto-repeat: no second toggle)
+  one.key(key::kCapsLock, false);
+  one.drain();
+  CHECK(one.locks() == (kNumLock | kCapsLock) && one.leds.size() == 2 && one.leds[1] == (kNumLock | kCapsLock));
+  one.key(key::kCapsLock, true);
+  one.key(key::kCapsLock, false);
+  one.key(key::kNumLock, true);
+  one.key(key::kNumLock, false);
+  one.key(key::kScrollLock, true);
+  one.drain();
+  CHECK(one.locks() == kScrollLock && one.leds.back() == kScrollLock && one.leds.size() == 3);   // (one LED write for the events of one fetch)
+  one.set_locks(kScrollLock);
+  CHECK(one.leds.size() == 3);   // (nothing changed: the LEDs are not set again)
+
+  // Several keyboards are one: a lock key on one is the lock of all of them, and their LEDs agree; one that comes later takes it on.
+  LedKeyboard left, right, late;
+  CHECK(left.initialize() && right.initialize() && late.initialize());
+  hardware::CompositeKeyboard all;
+  CHECK(all.add(&left) && all.add(&right) && all.locks() == kNumLock);
+  left.key(key::kCapsLock, true);
+  left.key(key::kCapsLock, false);
+  hardware::KeyEvent e;
+  int events = 0;
+  while (all.poll(&e)) ++events;
+  CHECK(events == 2 && all.locks() == (kNumLock | kCapsLock) && left.locks() == all.locks() && right.locks() == all.locks());
+  CHECK(right.leds.back() == (kNumLock | kCapsLock) && left.leds.back() == (kNumLock | kCapsLock));
+  right.key(key::kCapsLock, true);
+  right.key(key::kCapsLock, false);
+  while (all.poll(&e)) {}
+  CHECK(all.locks() == kNumLock && left.locks() == kNumLock && left.leds.back() == kNumLock);
+  all.set_locks(kNumLock | kScrollLock);
+  CHECK(left.locks() == (kNumLock | kScrollLock) && right.leds.back() == (kNumLock | kScrollLock));
+  CHECK(all.add(&late) && late.locks() == (kNumLock | kScrollLock) && late.leds.back() == (kNumLock | kScrollLock));
+  all.set_locks(kNumLock);
+
+  // The window: what the pump delivers, and what it types.
+  TestAllocator a;
+  Theme theme;
+  {
+    Screen screen(a, 300, 100);
+    Window w(a, screen.renderer, theme, {300, 100});
+    CHECK(w.lock_keys() == hardware::lock_key::kInitial && w.num_lock() && !w.caps_lock() && !w.scroll_lock());
+    TextBox box(a);
+    box.set_dock(DockStyle::Top);
+    w.add(&box);
+    w.layout();
+    w.set_focus(&box);
+    InputPump pump(w, &all, nullptr);
+    left.key(key::kA, true);
+    left.key(key::kA, false);
+    left.key(key::kCapsLock, true);
+    left.key(key::kCapsLock, false);
+    left.key(static_cast<uint8_t>(key::kA + 1), true);
+    left.key(static_cast<uint8_t>(key::kA + 1), false);
+    pump.pump();
+    CHECK(box.text().equals("aB") && w.caps_lock() && w.num_lock());
+    // Without Num Lock the keypad's 4 is Left: the caret moves instead of a digit being typed. With it, the digit.
+    right.key(key::kNumLock, true);
+    right.key(key::kNumLock, false);
+    right.key(0x5C, true);   // (keypad 4)
+    right.key(0x5C, false);
+    pump.pump();
+    CHECK(!w.num_lock() && box.text().equals("aB") && box.caret() == 1);
+    right.key(key::kNumLock, true);
+    right.key(key::kNumLock, false);
+    right.key(0x5C, true);
+    right.key(0x5C, false);
+    pump.pump();
+    CHECK(w.num_lock() && box.text().equals("a4B") && w.lock_keys() == (kNumLock | kCapsLock));
+    w.set_lock_keys(0xFF);   // (only the three lock bits are kept)
+    CHECK(w.lock_keys() == hardware::lock_key::kAll);
+  }
+  CHECK(a.live == 0);
+}
+
+// A menu's numbered items (a list of recent things) take their digit as the access key: pressing it in the open menu runs the item.
+static void test_menu_digit_access_keys() {
+  TestAllocator a;
+  Theme theme;
+  {
+    Screen screen(a, 400, 300);
+    Window w(a, screen.renderer, theme, {400, 300});
+    MenuBar bar(a);
+    bar.set_dock(DockStyle::Top);
+    Menu* file = bar.add_menu("File");
+    Counter first, second, tenth, clear;
+    MenuItem* one = file->add_item("1 alpha.test", first.handler());
+    MenuItem* two = file->add_item("2 beta.test", second.handler());
+    MenuItem* ten = file->add_item("10 kappa.test", tenth.handler());
+    file->add_item("Clear Recent", clear.handler());
+    one->access_key = '1';
+    two->access_key = '2';
+    ten->access_key = '0';
+    w.add(&bar);
+    w.layout();
+    file->assign_access_keys();
+    CHECK(one->access_index == 0 && two->access_index == 0 && ten->access_index == 1 && AccessKeys::key_of(ten->text.view(), ten->access_index) == '0');
+    MenuItem* c = file->item(3);
+    CHECK(AccessKeys::key_of(c->text.view(), c->access_index) == 'c');   // (digits are never handed out by themselves)
+    CHECK(AccessKeys::index_of('a') == 0 && AccessKeys::index_of('Z') == 25 && AccessKeys::index_of('0') == 26 && AccessKeys::index_of('9') == 35 &&
+          AccessKeys::index_of('-') == -1);
+    click(w, 12, 10);
+    press(w, static_cast<uint8_t>(key::k1 + 1));   // '2'
+    CHECK(second.count == 1 && first.count == 0 && w.popup() == nullptr);
+    click(w, 12, 10);
+    press(w, static_cast<uint8_t>(key::k1 + 9));   // '0': the tenth
+    CHECK(tenth.count == 1 && w.popup() == nullptr);
+    click(w, 12, 10);
+    press(w, key::k1);
+    CHECK(first.count == 1);
+  }
+  CHECK(a.live == 0);
+}
+
+// Remote Desktop's scaling (desktop::RemoteScreenScaler): the shape kept, area averaging smaller, bilinear larger, exact values, the part a
+// change reaches, and the mapping of shown pixels back to the remote screen's.
+static void test_remote_scaler() {
+  using desktop::RemoteScreenScaler;
+  TestAllocator a;
+  {
+    uint32_t w = 0, h = 0;
+    RemoteScreenScaler::fit(64, 48, 200, 100, &w, &h);
+    CHECK(w == 133 && h == 100);
+    RemoteScreenScaler::fit(1920, 1080, 800, 800, &w, &h);
+    CHECK(w == 800 && h == 450);
+    RemoteScreenScaler::fit(4, 2, 3, 3, &w, &h);
+    CHECK(w == 3 && h == 2);
+    RemoteScreenScaler::fit(10000, 1, 50, 50, &w, &h);
+    CHECK(w == 50 && h == 1);   // (at least a pixel)
+    RemoteScreenScaler::fit(0, 10, 50, 50, &w, &h);
+    CHECK(w == 0 && h == 0);
+
+    RemoteScreenScaler scaler(a);
+    CHECK(!scaler.configure(0, 1, 1, 1) && scaler.width() == 0);
+    // Averaging: 4 x 2 to 2 x 1 is the mean of each 2 x 2 block, per channel.
+    std::vector<uint32_t> src = {0xFF000010, 0xFF000020, 0xFF100030, 0xFF000040, 0xFF000050, 0xFF000060, 0xFF300070, 0xFF000080};
+    std::vector<uint32_t> out(2, 0);
+    CHECK(scaler.configure(4, 2, 2, 1) && scaler.averaging());
+    CHECK(scaler.scale(ArrayView<const uint32_t>(src.data(), src.size()), 4, ArrayView<uint32_t>(out.data(), out.size()), {0, 0, 2, 1}));
+    CHECK(out[0] == 0xFF000038 && out[1] == 0xFF100058);   // blue (0x10 + 0x20 + 0x50 + 0x60) / 4; red (0x10 + 0x30) / 4
+    // Bilinear: 2 x 1 (0 and 255 blue) to 4 x 1.
+    std::vector<uint32_t> ramp = {0xFF000000, 0xFF0000FF};
+    std::vector<uint32_t> wide(4, 0);
+    CHECK(scaler.configure(2, 1, 4, 1) && !scaler.averaging());
+    CHECK(scaler.scale(ArrayView<const uint32_t>(ramp.data(), 2), 2, ArrayView<uint32_t>(wide.data(), 4), {0, 0, 4, 1}));
+    CHECK(wide[0] == 0xFF000000 && wide[1] == 0xFF000040 && wide[2] == 0xFF0000BF && wide[3] == 0xFF0000FF);
+    // Too short a source or destination: nothing.
+    CHECK(!scaler.scale(ArrayView<const uint32_t>(ramp.data(), 1), 2, ArrayView<uint32_t>(wide.data(), 4), {0, 0, 4, 1}));
+    CHECK(!scaler.scale(ArrayView<const uint32_t>(ramp.data(), 2), 2, ArrayView<uint32_t>(wide.data(), 3), {0, 0, 4, 1}));
+
+    // A change scaled again only where affected() says gives what scaling all of it gives, smaller and larger, at awkward ratios.
+    struct Size { uint32_t sw, sh, dw, dh; };
+    const Size sizes[] = {{97, 61, 40, 25}, {64, 48, 133, 100}, {31, 17, 31, 17}, {50, 40, 7, 5}, {13, 9, 100, 31}};
+    uint32_t seed = 12345;
+    auto next = [&seed] { seed = seed * 1103515245u + 12345u; return seed >> 8; };
+    for (const Size& s : sizes) {
+      std::vector<uint32_t> image(s.sw * s.sh);
+      for (uint32_t& p : image) p = 0xFF000000u | (next() & 0xFFFFFF);
+      CHECK(scaler.configure(s.sw, s.sh, s.dw, s.dh));
+      std::vector<uint32_t> before(s.dw * s.dh), partial, full(s.dw * s.dh);
+      CHECK(scaler.scale(ArrayView<const uint32_t>(image.data(), image.size()), s.sw, ArrayView<uint32_t>(before.data(), before.size()), {0, 0, s.dw, s.dh}));
+      for (int round = 0; round < 20; ++round) {
+        const Rect2D change{static_cast<int32_t>(next() % s.sw), static_cast<int32_t>(next() % s.sh), 1 + next() % 5, 1 + next() % 4};
+        for (uint32_t y = static_cast<uint32_t>(change.y); y < change.y + change.height && y < s.sh; ++y)
+          for (uint32_t x = static_cast<uint32_t>(change.x); x < change.x + change.width && x < s.sw; ++x) image[y * s.sw + x] = 0xFF000000u | (next() & 0xFFFFFF);
+        const Rect2D reach = scaler.affected(change);
+        partial = before;
+        CHECK(scaler.scale(ArrayView<const uint32_t>(image.data(), image.size()), s.sw, ArrayView<uint32_t>(partial.data(), partial.size()), reach));
+        CHECK(scaler.scale(ArrayView<const uint32_t>(image.data(), image.size()), s.sw, ArrayView<uint32_t>(full.data(), full.size()), {0, 0, s.dw, s.dh}));
+        bool same = partial == full;
+        if (!same) printf("  scaling %ux%u to %ux%u: a change at %d,%d %ux%u reaches beyond %d,%d %ux%u\n", s.sw, s.sh, s.dw, s.dh, change.x, change.y,
+                          change.width, change.height, reach.x, reach.y, reach.width, reach.height);
+        CHECK(same);
+        before = full;
+      }
+      // The same size is a copy.
+      if (s.sw == s.dw && s.sh == s.dh) CHECK(full == image);
+      // Every shown pixel maps back to the remote pixel at its centre, inside the remote screen; enlarged, the corners to the corners.
+      int32_t rx = -1, ry = -1;
+      const int32_t last_x = static_cast<int32_t>(((2 * uint64_t{s.dw} - 1) * s.sw) / (2 * uint64_t{s.dw}));
+      const int32_t last_y = static_cast<int32_t>(((2 * uint64_t{s.dh} - 1) * s.sh) / (2 * uint64_t{s.dh}));
+      scaler.source_pixel(0, 0, &rx, &ry);
+      CHECK(rx == static_cast<int32_t>(s.sw / (2 * s.dw)) && ry == static_cast<int32_t>(s.sh / (2 * s.dh)));
+      scaler.source_pixel(static_cast<int32_t>(s.dw) - 1, static_cast<int32_t>(s.dh) - 1, &rx, &ry);
+      CHECK(rx == last_x && ry == last_y && rx < static_cast<int32_t>(s.sw) && ry < static_cast<int32_t>(s.sh));
+      if (!scaler.averaging()) CHECK(rx == static_cast<int32_t>(s.sw) - 1 && ry == static_cast<int32_t>(s.sh) - 1);
+      scaler.source_pixel(-5, 100000, &rx, &ry);
+      CHECK(rx == static_cast<int32_t>(s.sw / (2 * s.dw)) && ry == last_y);   // (clamped)
+    }
+    // Enlarged, the centre of every source pixel's block of shown pixels maps back to that pixel.
+    CHECK(scaler.configure(64, 48, 133, 100));
+    bool exact = true;
+    for (uint32_t x = 0; x < 64; ++x) {
+      int32_t rx = 0, ry = 0;
+      scaler.source_pixel(static_cast<int32_t>((2 * x + 1) * 133 / 128), 0, &rx, &ry);
+      exact &= rx == static_cast<int32_t>(x);
+    }
+    CHECK(exact);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
+  test_lock_keys();
+  test_menu_digit_access_keys();
+  test_remote_scaler();
   test_frame_tap();
   test_dock_layout();
   test_uniform_panel();

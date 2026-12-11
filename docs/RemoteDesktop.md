@@ -20,6 +20,24 @@ before trusting a certificate it cannot check.
 | `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
+| `src/Desktop/RemoteScreenScaler.hpp` | Scale to Window: area averaging when smaller, bilinear when larger, rescaling only what changed; the mapping of the mouse back. |
+| `src/Desktop/RemoteDesktopSettings.hpp` | The settings file, `/AppStore/RemoteDesktop/settings.txt`: the recent connections and the view. |
+
+## Viewing
+
+**View > Actual Size** (`Ctrl+Alt+Page Up`) shows the remote screen pixel for pixel, with scroll bars when it is larger than the window.
+**View > Scale to Window** (`Ctrl+Alt+Page Down`) fits it to the window with its shape kept, centred, the rest in the theme's backdrop; no
+scroll bars. Smaller is area averaging, larger is bilinear filtering, and only the part of the picture a remote update reached is scaled
+again. A click maps back to the remote pixel shown under the pointer; clicks and the wheel in the bars beside the picture go nowhere. When
+the remote desktop changes size the picture takes the new shape. The choice is remembered.
+
+## Recent connections
+
+After a connection is made, its protocol, computer and user name (never a password) go to the top of the list on the **File** menu,
+numbered `1` to `9` and `0` as their access keys, at most ten. Choosing one fills in the connection row and connects. **File > Clear
+Recent Connections** asks first (Cancel is the default) and empties the list. The list is kept in `/AppStore/RemoteDesktop/settings.txt`
+(a text file: a header line, then `view` and `recent` lines of tab-separated fields; damaged lines are left out, and the file is written
+to `settings.txt.new` and renamed, so a save cut short leaves the old or the new list).
 
 New protocols plug in by deriving from `RemoteSession` (implementing `protocol_main()`, `send_input()` and `send_clipboard()`) and adding
 a case to `make_session()`.
@@ -152,7 +170,13 @@ While the remote screen has the keyboard focus every key goes to the remote comp
 Windows key and the modifier keys themselves. The desktop's own shortcuts still work. `Ctrl+Alt+Home` (**Keyboard > Release Keyboard**)
 gives the keyboard back to this computer; clicking the screen or **View > Remote Screen** sends it there again. `Ctrl+Alt+Del` cannot be
 typed (this computer takes it), so it is on the Keyboard menu. Keys held down when the focus leaves the screen are released on the remote
-computer.
+computer. `Ctrl+Alt+Page Up` and `Ctrl+Alt+Page Down` (Actual Size, Scale to Window) also work while the screen has the keyboard, and are
+not sent.
+
+When the screen gets the keyboard, and when a connection is made while it has it, the remote computer's Caps Lock, Num Lock and Scroll
+Lock are brought in line with this keyboard's (RDP's synchronize event; VNC through QEMU's LED state, see below). The keyboard drivers
+keep the lock state (`IKeyboard::locks()`), light the LEDs (PS/2 `0xED`, USB HID output report) and share it among all keyboards; the
+toolkit has it as `Window::lock_keys()`, `caps_lock()`, `num_lock()` and `scroll_lock()`.
 
 ## Open gaps
 
@@ -176,8 +200,7 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
   buttons only reach servers with the ExtendedMouseButtons extension; TigerVNC's Fence and ContinuousUpdates extensions are not offered (the
   viewer asks for each update, which every server supports); the Extended Clipboard carries text only (RTF, HTML and pictures are declined).
-- The window shows the remote screen at its actual size with scroll bars; there is no scaling to the window yet. The lock-key state of
-  this keyboard is not known to the toolkit, so it is not sent when the screen gets the focus.
+- The virtio and Bluetooth keyboards keep the lock state but do not light their LEDs: neither driver has an output path for them yet.
 - The RDP client was checked against a server written from the specifications in the host tests (`tests/RdpTest.cpp`), not against a
   Windows or FreeRDP server: none was available where it was written. Likewise the Kerberos client was checked against a KDC and an
   acceptor written from the RFCs in the host tests, not against Active Directory or an MIT or Heimdal KDC.
@@ -234,8 +257,12 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
   connection row, the device options (sound, microphone, Desktop folder, printers) and the settings they give the next connection, the
   password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
-  disconnecting, and the messages when something goes wrong.
+  disconnecting, and the messages when something goes wrong; Scale to Window (the picture, the letterbox, the mouse mapped back, a remote
+  resize), the recent connections (saved, chosen by the keyboard, cleared after the question), the lock keys sent on focus; and the
+  settings file cut short and bit-flipped.
+- `tests/GuiTest.cpp`: the scaler's values and partial rescaling, the lock-key state of the drivers, the composite keyboard and the
+  window, and digit access keys in menus.
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
   QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
-Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest GuiTest`.

@@ -23,7 +23,15 @@ namespace hardware {
 bool Ps2Keyboard::initialize() {
   extended_ = false;
   skip_ = 0;
-  return controller_.send_keyboard(0xF4);  // enable scanning
+  if (!controller_.send_keyboard(0xF4)) return false;  // enable scanning
+  set_locks(locks());   // the LEDs show the system's lock state from the start
+  return true;
+}
+
+bool Ps2Keyboard::write_leds(uint8_t locks) {
+  // Set LEDs (0xED), then the LED byte: bit 0 Scroll Lock, bit 1 Num Lock, bit 2 Caps Lock. The keyboard acknowledges both.
+  const uint8_t leds = static_cast<uint8_t>(((locks & lock_key::kScrollLock) ? 1 : 0) | ((locks & lock_key::kNumLock) ? 2 : 0) | ((locks & lock_key::kCapsLock) ? 4 : 0));
+  return controller_.send_keyboard(0xED) && controller_.send_keyboard(leds);
 }
 
 void Ps2Keyboard::fetch() {

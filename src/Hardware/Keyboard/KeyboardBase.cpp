@@ -26,6 +26,11 @@ void KeyboardBase::push(uint8_t usage, bool pressed) {
     const uint8_t bit = 1u << (usage - key::kLeftControl);
     modifiers_ = pressed ? (modifiers_ | bit) : (modifiers_ & ~bit);
   }
+  if (const uint8_t lock = lock_of_key(usage)) {
+    const bool toggle = pressed && !(locks_held_ & lock);
+    locks_held_ = pressed ? (locks_held_ | lock) : (locks_held_ & ~lock);
+    if (toggle) __atomic_store_n(&locks_, static_cast<uint8_t>(locks_ ^ lock), __ATOMIC_RELEASE);
+  }
   if (count_ == kCapacity) return;  // drop on overflow
   ArrayView<KeyEvent>{queue_}[(head_ + count_) % kCapacity] = KeyEvent{usage, pressed};
   ++count_;
@@ -36,9 +41,24 @@ void KeyboardBase::release_all() {
   on_release_all();
 }
 
+void KeyboardBase::update_leds() {
+  if (leds_shown_ == locks_) return;
+  leds_shown_ = locks_;   // (also when the device refused: a keyboard that takes no LED commands is not asked again on every poll)
+  (void)write_leds(locks_);
+}
+
+void KeyboardBase::set_locks(uint8_t locks) {
+  kernel::ScopedMutex guard(mutex_);
+  __atomic_store_n(&locks_, static_cast<uint8_t>(locks & lock_key::kAll), __ATOMIC_RELEASE);
+  update_leds();
+}
+
 bool KeyboardBase::poll(KeyEvent* out) {
   kernel::ScopedMutex guard(mutex_);
-  if (count_ == 0) fetch();
+  if (count_ == 0) {
+    fetch();
+    update_leds();   // (a lock key among what came: its LED, after the device has been read)
+  }
   if (count_ == 0 || !out) return false;
   *out = ArrayView<KeyEvent>(queue_)[head_];
   head_ = (head_ + 1) % kCapacity;

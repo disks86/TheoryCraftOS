@@ -159,13 +159,13 @@ struct Screen {
     titles |= 1u << (k - 'a');
     Menu* menu = bar.menu(m);
     menu->assign_access_keys();
-    uint32_t items = 0;
+    uint64_t items = 0;   // (letters and digits: AccessKeys::index_of)
     for (uint32_t i = 0; i < menu->item_count(); ++i) {
       const MenuItem* item = menu->item(i);
       if (item->separator) continue;
       const char ik = AccessKeys::key_of(item->text.view(), item->access_index);
-      if (!ik || (items & (1u << (ik - 'a')))) { printf("  menu item without a key of its own: %.*s\n", static_cast<int>(item->text.size()), item->text.data()); return false; }
-      items |= 1u << (ik - 'a');
+      if (!ik || (items & (uint64_t{1} << AccessKeys::index_of(ik)))) { printf("  menu item without a key of its own: %.*s\n", static_cast<int>(item->text.size()), item->text.data()); return false; }
+      items |= uint64_t{1} << AccessKeys::index_of(ik);
     }
   }
   return true;

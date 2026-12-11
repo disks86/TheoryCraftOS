@@ -32,6 +32,10 @@ constexpr uint8_t kBackspace = 0x2A;
 constexpr uint8_t kTab = 0x2B;
 constexpr uint8_t kSpace = 0x2C;
 constexpr uint8_t kCapsLock = 0x39;
+constexpr uint8_t kScrollLock = 0x47;
+constexpr uint8_t kPageUp = 0x4B;
+constexpr uint8_t kPageDown = 0x4E;
+constexpr uint8_t kNumLock = 0x53;
 constexpr uint8_t kDelete = 0x4C;
 constexpr uint8_t kKeypadEnter = 0x58;
 constexpr uint8_t kF1 = 0x3A;         // ... kF12 = 0x45
@@ -74,9 +78,31 @@ constexpr uint8_t kShift = kLeftShift | kRightShift;
 constexpr uint8_t kControl = kLeftControl | kRightControl;
 }  // namespace modifier
 
+// The lock keys' states, in the order of the USB HID boot keyboard's LED output report (Num Lock, Caps Lock, Scroll Lock). A lock is toggled by
+// a press of its key (not by its auto-repeat); the keyboards show the state on their LEDs.
+namespace lock_key {
+constexpr uint8_t kNumLock = 1 << 0;
+constexpr uint8_t kCapsLock = 1 << 1;
+constexpr uint8_t kScrollLock = 1 << 2;
+constexpr uint8_t kAll = kNumLock | kCapsLock | kScrollLock;
+// What the system starts with, and sets on every keyboard it finds: Num Lock on (the keypad types digits), the others off.
+constexpr uint8_t kInitial = kNumLock;
+}  // namespace lock_key
+
+// The lock bit a key toggles (lock_key::), 0 for any other key.
+constexpr uint8_t lock_of_key(uint8_t usage) {
+  return usage == key::kCapsLock ? lock_key::kCapsLock : usage == key::kNumLock ? lock_key::kNumLock : usage == key::kScrollLock ? lock_key::kScrollLock : 0;
+}
+
 // US layout translation: the character a key produces with these modifiers, or
-// 0 for keys that produce none (arrows, function keys, modifiers, ...).
+// 0 for keys that produce none (arrows, function keys, modifiers, ...). The keypad types its digits.
 char key_to_ascii(uint8_t usage, uint8_t modifiers);
+// The same with the lock keys as they are (lock_key:: bits): Caps Lock turns letters to capitals (and Shift back to small letters); without
+// Num Lock the keypad's digit and decimal point keys type nothing (they are the navigation keys: keypad_navigation()).
+char key_to_ascii(uint8_t usage, uint8_t modifiers, uint8_t locks);
+// What a keypad digit or decimal point key is without Num Lock: the navigation key printed on it (1 End, 2 Down, 3 Page Down, 4 Left, 6 Right,
+// 7 Home, 8 Up, 9 Page Up, 0 Insert, . Delete; 5 is nothing, 0). Any other key is returned as it is.
+uint8_t keypad_navigation(uint8_t usage);
 
 // Native code -> usage translation (0 = no such key).
 // Scan code set 1: `code` is the make code without the release bit; `extended`

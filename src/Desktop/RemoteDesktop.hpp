@@ -22,11 +22,16 @@
 // The row under the menu picks the protocol, the computer ("host", "host:port", "[IPv6]:port") and the user name; Connect starts a session
 // (network::remote::RemoteSession) on a thread of its own, which asks this window for a password or about an unknown certificate when it
 // needs to (the questions are dialogs; the session's thread waits for the answers). The screen fills the rest of the window, at its actual
-// size, with scroll bars when it is larger. While the screen has the keyboard focus every key goes to the remote computer - presses and
-// releases, Tab, Escape and the Windows key included - except the desktop's own shortcuts, and Ctrl+Alt+Home, which gives the keyboard back
-// (the focus goes to the Computer box). Clipboard text goes both ways while the session runs (Options > Share Clipboard).
+// size with scroll bars when it is larger (View > Actual Size, Ctrl+Alt+Page Up), or scaled to the window keeping its shape (View > Scale to
+// Window, Ctrl+Alt+Page Down). While the screen has the keyboard focus every key goes to the remote computer - presses and releases, Tab,
+// Escape and the Windows key included - except the desktop's own shortcuts, those two, and Ctrl+Alt+Home, which gives the keyboard back
+// (the focus goes to the Computer box); when it gets the focus the remote computer's Caps Lock, Num Lock and Scroll Lock are brought in line
+// with this keyboard's. Clipboard text goes both ways while the session runs (Options > Share Clipboard). The computers connected to last are
+// on the File menu (RemoteDesktopSettings, kept in /AppStore/RemoteDesktop with the view chosen).
 #pragma once
 #include "Desktop/CredentialsDialog.hpp"
+#include "Desktop/RemoteDesktopSettings.hpp"
+#include "Desktop/RemoteScreenScaler.hpp"
 #include "Desktop/TransferDialogs.hpp"
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/DropDown.hpp"
@@ -35,6 +40,7 @@
 #include "Gui/Controls/Panel.hpp"
 #include "Gui/Controls/ScrollBar.hpp"
 #include "Gui/Controls/TextBox.hpp"
+#include "Gui/MessageDialog.hpp"
 #include "Gui/NoticeDialog.hpp"
 #include "Gui/Windows/Frame.hpp"
 #include "Kernel/Sync.hpp"
@@ -60,6 +66,21 @@ class RemoteScreenView : public gui::Control {
   void update_cursor();
   // Sends a release for every key held down (the focus is leaving, or the session ends).
   void release_keys();
+  // Tells the remote computer the state of this keyboard's lock keys (Window::lock_keys()), so its Caps Lock, Num Lock and Scroll Lock agree:
+  // when the screen gets the focus and when the connection is made. Nothing while not connected or view only.
+  void send_lock_keys();
+
+  // --- Scaling. Scaled, the remote screen is shown as large as the view lets it be with its shape kept, centred, the rest of the view (the
+  // letterbox) in the theme's backdrop; the mouse is mapped back to the remote screen's pixels and clicks in the letterbox go nowhere.
+  void set_scaled(bool scaled);
+  bool scaled() const { return scaled_; }
+  // Part of the remote screen changed (framebuffer pixels, from RemoteFramebuffer::take_damage()): only that is scaled again.
+  void add_damage(const graphics::Rect2D& damage);
+  // Where the scaled picture was last shown in the view (0 x 0: not shown scaled).
+  graphics::Rect2D picture_rect() const { return picture_; }
+  // The remote screen pixel at (x, y) of the view. Scaled: false if that is in the letterbox (or nothing was shown yet), with the nearest
+  // pixel of the picture in the outputs. At the actual size it is the pixel under (x, y) scrolled, whatever it is.
+  bool to_remote(int32_t x, int32_t y, int32_t* remote_x, int32_t* remote_y) const;
 
   bool focusable() const override { return true; }
   bool wants_raw_keys() const override;
@@ -77,6 +98,9 @@ class RemoteScreenView : public gui::Control {
  private:
   void send_pointer(int32_t x, int32_t y);
   static uint8_t button_bit(gui::MouseButton button);
+  // The scaled picture (with the framebuffer's mutex held): sized for the remote screen in the view, what changed scaled again. False if
+  // there is none to show.
+  bool update_scaled(network::remote::RemoteFramebuffer& fb);
 
   RemoteDesktop& owner_;
   network::remote::RemoteSession* session_ = nullptr;
@@ -90,6 +114,14 @@ class RemoteScreenView : public gui::Control {
   gui::Point cursor_hot_{0, 0};
   bool cursor_custom_ = false, cursor_hidden_ = false;
   uint64_t cursor_serial_ = 0;
+  // Scaling (on the interface's thread, under the UI lock).
+  bool scaled_ = false;
+  RemoteScreenScaler scaler_;
+  List<uint32_t> scaled_pixels_;         // the picture as shown: scaler_.width() x scaler_.height()
+  graphics::Rect2D picture_{};           // where it was shown in the view
+  uint64_t scaled_generation_ = 0;       // the framebuffer's generation it was made from
+  graphics::Rect2D pending_{};           // framebuffer pixels changed since it was made (empty: none)
+  bool pending_all_ = true;              // all of it must be made again
 };
 
 class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
@@ -104,6 +136,11 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void set_system_clipboard(kernel::Clipboard* clipboard) { system_clipboard_ = clipboard; }
   // Where About and other notices are shown (nullptr: a dialog of their own).
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; }
+  // Where the settings are kept (the recent connections and the view; filesystem::layout::kRemoteDesktopSettings). Null: nowhere (they last
+  // as long as the window). They are read from there now, and again whenever a menu opens (another Remote Desktop window may have changed
+  // them).
+  void set_file_system(filesystem::IFileSystem* files);
+  const RemoteDesktopSettings& settings() const { return settings_; }
 
   // --- The connection
   // Connects to `computer` ("host", "host:port", "[address]:port") with `protocol`, signing in as `user` (may be empty). Leaves the session
@@ -127,6 +164,15 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void toggle_microphone();
   void toggle_desktop_folder();
   void toggle_printers();
+  // The remote screen at its actual size (scroll bars when it is larger than the window), or scaled to the window. Remembered in the settings.
+  void show_actual_size();
+  void scale_to_window();
+  bool scaled() const { return screen_.scaled(); }
+  // Connects to the recent connection `index` (0: the most recent): fills the row under the menu with it and connects.
+  bool connect_recent(uint32_t index);
+  // Asks whether to clear the list of recent connections (a question whose default leaves it as it is); clear_recent_now() does it.
+  void clear_recent();
+  void clear_recent_now();
   // Gives the keyboard back to this computer: the focus goes to the Computer box.
   void release_keyboard();
   // Puts the keyboard focus on the remote screen.
@@ -151,6 +197,9 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   RemoteScreenView& screen() { return screen_; }
   CredentialsDialog& credentials_dialog() { return credentials_; }
   ServerIdentityDialog& identity_dialog() { return identity_; }
+  gui::MessageDialog& clear_recent_question() { return clear_question_; }
+  gui::ScrollBar& horizontal_scroll_bar() { return hscroll_; }
+  gui::ScrollBar& vertical_scroll_bar() { return vscroll_; }
   bool clipboard_shared() const { return share_clipboard_; }
   bool view_only() const { return view_only_; }
   bool sound_played() const { return play_sound_; }
@@ -175,6 +224,18 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   bool ask_identity(const network::remote::IdentityQuestion& question) override;
 
   void build_menus();
+  void menus_opening();
+  // The recent connections on the File menu, after Reconnect (made again each time a menu opens).
+  void rebuild_recent_items();
+  void load_settings();
+  void save_settings();
+  // A connection was made: it goes to the front of the recent ones.
+  void remember_connection();
+  void set_scaled(bool scaled);
+  static void on_recent(void* slot, gui::Control&);
+  static void on_clear_answered(void* self, gui::Control&);
+  // The shortcuts that work also while the remote screen has the keyboard (RemoteScreenView::on_raw_key): true if `args` was one.
+  bool window_shortcut(const gui::KeyArgs& args);
   void wake();
   static void on_events(void* self, gui::Control&);
   static void on_credentials_done(void* self, gui::Control&);
@@ -210,7 +271,20 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   ServerIdentityDialog identity_;
   gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *reconnect_item_ = nullptr, *clipboard_item_ = nullptr, *view_only_item_ = nullptr,
                 *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr,
-                *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr;
+                *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr, *actual_size_item_ = nullptr,
+                *scale_item_ = nullptr, *clear_recent_item_ = nullptr;
+  // The settings, and the recent connections' items on the File menu (each runs on_recent() with its slot).
+  filesystem::IFileSystem* files_ = nullptr;
+  RemoteDesktopSettings settings_;
+  struct RecentSlot {
+    RemoteDesktop* owner;
+    uint32_t index;
+  };
+  RecentSlot recent_slots_[RemoteDesktopSettings::kMaxRecent] = {};
+  gui::MenuItem* recent_items_[RemoteDesktopSettings::kMaxRecent] = {};
+  gui::MenuItem* recent_separator_ = nullptr;
+  uint32_t recent_shown_ = 0;
+  gui::MessageDialog clear_question_;
 
   // The last connection (for Reconnect) and what is shown.
   network::remote::Protocol last_protocol_ = network::remote::Protocol::Rdp;

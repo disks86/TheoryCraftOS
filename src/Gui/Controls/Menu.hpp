@@ -55,7 +55,8 @@ class MenuItem {
   String shortcut;  // display only, e.g. "Ctrl+O"
   Handler on_click;
   bool separator = false;
-  char access_key = 0;        // the letter the item asks for as its access key (0: the automatic one)
+  bool radio = false;         // one of a set of choices (View > Actual Size / Scale to Window): checked shows a bullet, not a check mark
+  char access_key = 0;        // the letter (or digit) the item asks for as its access key (0: the automatic one)
   int32_t access_index = -1;  // where in `text` the underlined letter is (-1: none); set when the menu opens
 
   // Thread-safe: may be changed from any thread while the menu is in use.

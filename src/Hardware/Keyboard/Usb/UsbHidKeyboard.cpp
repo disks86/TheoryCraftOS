@@ -21,6 +21,8 @@
 namespace hardware {
 
 namespace {
+constexpr uint8_t kRequestSetReport = 0x09;
+constexpr uint8_t kReportTypeOutput = 0x02;
 constexpr uint8_t kRequestSetIdle = 0x0A;
 constexpr uint8_t kRequestSetProtocol = 0x0B;
 constexpr uint8_t kClassInterfaceOut = 0x21;  // host-to-device, class, interface
@@ -37,8 +39,16 @@ bool UsbHidKeyboard::initialize() {
   // Boot protocol (a fixed report layout) and "report only on change".
   if (!host_.control_out(port_, kClassInterfaceOut, kRequestSetProtocol, 0, interface_.number)) return false;
   host_.control_out(port_, kClassInterfaceOut, kRequestSetIdle, 0, interface_.number);  // optional
-  return host_.start_interrupt_in(port_, interface_.endpoint_address, interface_.max_packet,
-                                  interface_.interval);
+  if (!host_.start_interrupt_in(port_, interface_.endpoint_address, interface_.max_packet, interface_.interval)) return false;
+  set_locks(locks());   // the LEDs show the system's lock state from the start
+  return true;
+}
+
+bool UsbHidKeyboard::write_leds(uint8_t locks) {
+  // The boot keyboard's output report (HID 1.11, appendix B.1): one byte, bit 0 Num Lock, bit 1 Caps Lock, bit 2 Scroll Lock - the order of
+  // lock_key's bits. SET_REPORT (output, report ID 0) on the control pipe, which every boot keyboard takes.
+  const uint8_t report[1] = {static_cast<uint8_t>(locks & lock_key::kAll)};
+  return host_.control_out_data(port_, kClassInterfaceOut, kRequestSetReport, static_cast<uint16_t>(kReportTypeOutput << 8), interface_.number, ConstByteView(report));
 }
 
 void UsbHidKeyboard::on_release_all() {
