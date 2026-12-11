@@ -617,6 +617,7 @@ bool RemoteSession::pump_input() {
     String text(allocator_);
     if (take_outgoing_clipboard(&text)) ok = send_clipboard(text.view());
   }
+  if (ok) ok = protocol_poll();
   pumping_ = false;
   return ok;
 }
@@ -650,7 +651,8 @@ void RemoteSession::wait_for_network() {
   if (!stack_) return;
   const uint64_t seen = stack_->progress();
   stack_->poll();
-  if (stack_->serviced() && stack_->wait_for_progress(seen, 4000)) return;
+  const uint32_t wait = poll_interval_ms_ && poll_interval_ms_ < 4000 ? poll_interval_ms_ : 4000;
+  if (stack_->serviced() && stack_->wait_for_progress(seen, wait)) return;
   kernel::sleep_us(1000);
 }
 

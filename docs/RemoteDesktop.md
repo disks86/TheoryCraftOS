@@ -41,6 +41,29 @@ a case to `make_session()`.
 - **Input**: scancodes (Pause as its `E1` sequence), the mouse with the wheel both ways and the back and forward buttons, Unicode
   characters, the lock keys, Ctrl+Alt+Del; over the fast path when the server offers it. Refresh Rect and Suppress Output.
 - **Clipboard**: text both ways over the `cliprdr` channel (MS-RDPECLIP), Unicode, with Windows line ends converted.
+- **Dynamic virtual channels** (MS-RDPEDYC, `Rdp/RdpDynamicChannels.*`) over `drdynvc`: capabilities versions 1 to 3, channels opened by
+  name for a listener (`IDynamicChannelListener`: `dvc_opened`, `dvc_message`, `dvc_closed`, added with `DynamicChannels::add_listener`) and
+  refused with `STATUS_UNSUCCESSFUL` otherwise, messages in one PDU or reassembled from Data First and Data PDUs, the compressed variants
+  (RDP 8.0 Lite, `Rdp/Rdp8Bulk.*`, which also decompresses the RDP 8.0 segmented form the graphics pipeline uses), close from either end,
+  Soft-Sync (answered with no tunnels: there is no UDP transport). The static channels are reassembled from their chunks, and what the
+  client sends while the server has suspended them waits for the resume.
+- **Resizing** (MS-RDPEDISP, `Rdp/RdpDisplayControl.*`): when the server opens the display control channel, the remote desktop follows
+  the window. A size is sent once it has settled for half a second, within the server's limits (200 to 8192, an even width, the largest
+  area), one at a time: the next goes after the server reactivated at the new size (Deactivate All and Demand Active), or kept its size.
+- **Sound** (MS-RDPEA, `Rdp/RdpSound.*`) over `rdpsnd` or `AUDIO_PLAYBACK_DVC`/`AUDIO_PLAYBACK_LOSSY_DVC`: PCM at 8 and 16 bits, A-law,
+  mu-law, IMA and Microsoft ADPCM, at any rate, into the system's mixer as a stream called "Remote Desktop" (it shows in the volume
+  controls); training, Wave Info and Wave, Wave2, the Wave Confirm with the time the sound will have been heard, volume and pan, Quality
+  Mode. With **Options > Play Remote Sound** off, the server is told not to send sound.
+- **Microphone** (MS-RDPEAI, `Rdp/RdpAudioInput.*`, `AUDIO_INPUT`), only with **Options > Use Microphone** (off by default): PCM formats
+  from the system's capture hub, Open and Format Change, the recorded sound in packets of the size the server asks for.
+- **Drive and printer redirection** (MS-RDPEFS, `Rdp/RdpDevices.*`, `Rdp/RdpDrive.*`) over `rdpdr`. With **Options > Share Desktop
+  Folder** (off by default: the remote computer can then read and change the files) `/Desktop` is the drive "Desktop", read and write:
+  create with every disposition, option, access right and sharing mode, read, write, flush, close with delete-on-close, query and set
+  information (basic, standard, attribute tag, end of file, allocation, disposition, rename), volume information, directory queries in the
+  four classes Windows uses with its wildcards (`*`, `?`, `<`, `>`, `"`), change notifications (the folder is compared every second),
+  byte-range locks (waiting ones granted when the range is freed) and the file system controls Windows asks of a redirected drive. With
+  **Options > Share Printers** (on) each of the system's printers is offered with the PostScript or PCL class driver, and a print job
+  goes to the printer when the remote computer closes it.
 - **Ending**: the server's error info is shown in the status bar ("Another user connected to the session."); signing out or disconnecting
   on the remote computer ends the session normally.
 
@@ -65,8 +88,15 @@ computer.
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
 - RDP: Standard RDP Security; drawing orders, RemoteFX/GFX surface commands and bulk compression are not offered (the server then sends
-  bitmaps, which every server supports); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
-  or printer redirection); server redirection (load-balanced farms); auto-reconnect cookies; smart-card and Kerberos sign-in.
+  bitmaps, which every server supports); the graphics pipeline (MS-RDPEGFX) is not a dynamic channel listener yet; server redirection
+  (load-balanced farms); auto-reconnect cookies; smart-card and Kerberos sign-in.
+- RDP channels: no UDP transport (MS-RDPEMT), so Soft-Sync never moves a channel and the sound's UDP and encrypted waves are not offered;
+  smart-card, serial and parallel ports are not redirected (there is no reader layer: they are not announced); printers get PostScript or
+  PCL, not XPS. On the redirected drive the Windows attributes other than read-only (hidden, system, archive) cannot be kept by the file
+  systems underneath (setting them answers `STATUS_NOT_SUPPORTED`), there are no 8.3 short names, byte-range locks hold only between the
+  handles of the session, and change notifications come from comparing the folder each second rather than from the file system.
+  Printers are called from the session's thread; that the printer drivers take a job from another thread than the print spooler's has
+  not been checked on hardware.
 - VNC: the anonymous-Diffie-Hellman VeNCrypt types (TLSNone, TLSVnc, TLSPlain), which need cipher suites the TLS stack does not have; the
   back and forward mouse buttons (the core protocol has no bits for them); the lock keys are brought in line only with QEMU's LED extension.
 - The window shows the remote screen at its actual size with scroll bars; there is no scaling to the window yet. The lock-key state of
@@ -77,14 +107,21 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 ## Tests
 
 - `tests/RdpTest.cpp`: the RDP client against a server written from the specifications, from negotiation to sign-out, with NLA, full
-  licensing, the clipboard and every kind of input; then every server message cut short or damaged.
+  licensing, the clipboard, every kind of input and a resize through display control; then every server message cut short or damaged.
+- `tests/RdpChannelsTest.cpp`: the channels against server ends written from the specifications: RDP 8.0 bulk decompression against a
+  compressor written from MS-RDPEGFX 3.1.9.1 (every literal and match class, far distances in the 2.5 MB history, single and multipart
+  segments); dynamic channels (create, refuse, fragments, compression, close both ways, Soft-Sync, the client's fragmentation); the chunks
+  and suspend/resume of static channels; display control's settling and limits; sound into a mixer over a fake device (formats, training,
+  Wave Info/Wave, Wave2, confirms, volume); the microphone from a capture hub; device redirection with every drive request against a
+  folder of the host, byte for byte, and a print job; every parser cut short and with bits flipped.
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
 - `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
-  connection row, the password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
+  connection row, the device options (sound, microphone, Desktop folder, printers) and the settings they give the next connection, the
+  password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
   disconnecting, and the messages when something goes wrong.
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server.
 
-Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest RdpChannelsTest CredSspTest RdpCodecsTest VncTest RemoteDesktopTest`.

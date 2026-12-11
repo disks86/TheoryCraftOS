@@ -197,6 +197,14 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp
   src/Network/RemoteDesktop/Rdp/RdpLicensing.cpp
   src/Network/RemoteDesktop/Rdp/CredSsp.cpp
+  src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp
+  src/Network/RemoteDesktop/Rdp/RdpChannels.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDisplayControl.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSound.cpp
+  src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDevices.cpp
+  src/Network/RemoteDesktop/Rdp/RdpDrive.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
   src/Network/Smb/SmbConnection.cpp

@@ -37,11 +37,25 @@
 #include "Network/Tcp/ITcpSocket.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace kernel {
 struct Thread;
+}
+
+namespace audio {
+class AudioMixer;
+class AudioCaptureHub;
+}  // namespace audio
+
+namespace filesystem {
+class IFileSystem;
+}
+
+namespace hardware {
+class IPrinter;
 }
 
 namespace network {
@@ -130,6 +144,18 @@ class ISessionHost {
   ~ISessionHost() = default;
 };
 
+// The printers a session may offer the remote computer (RDP's printer redirection): a list that may change while it runs. Called on the
+// session's thread.
+class IRedirectedPrinters {
+ public:
+  virtual uint32_t printer_count() = 0;
+  // The index'th printer (null past the end), kept alive for as long as the caller holds it.
+  virtual SharedPointer<hardware::IPrinter> printer(uint32_t index) = 0;
+
+ protected:
+  ~IRedirectedPrinters() = default;
+};
+
 // What every session is given; everything must outlive the sessions.
 struct SessionEnvironment {
   IServerNetwork* network = nullptr;            // required: how servers are reached
@@ -139,6 +165,11 @@ struct SessionEnvironment {
   HostTrust* trust = nullptr;                   // the certificates accepted for servers so far (null: every unchecked certificate is asked about)
   uint64_t (*unix_seconds)(void* context) = nullptr;   // the time for certificate validity, and RDP's time zone and NTLM's time (null: none)
   void* clock_context = nullptr;
+  // RDP's channels (each null: that channel is not offered).
+  audio::AudioMixer* mixer = nullptr;            // where the remote computer's sound plays
+  audio::AudioCaptureHub* capture = nullptr;     // the microphone the remote computer may record from
+  filesystem::IFileSystem* files = nullptr;      // the system's files, for the folder shared as a drive
+  IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
 };
 
 // What a session is started with. Strings are copied by start().
@@ -153,6 +184,11 @@ struct SessionSettings {
   bool clipboard = true;               // exchange clipboard text with the server
   uint32_t keyboard_layout = 0x409;    // RDP: the Windows keyboard layout identifier (0x409: US English)
   StringView client_name;              // RDP: the computer name the server is told (empty: "TheoryCraftOS")
+  // RDP's redirection (each needs what SessionEnvironment gives for it):
+  bool sound = true;                   // play the remote computer's sound here (the mixer)
+  bool microphone = false;             // let the remote computer record from this computer's microphone (the capture hub)
+  bool share_desktop = false;          // share the /Desktop folder as a drive, read and write (the files)
+  bool printers = true;                // offer this computer's printers (the printers)
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.
@@ -307,6 +343,11 @@ class RemoteSession {
   // Tells the server this end's clipboard has new text.
   virtual bool send_clipboard(StringView text) = 0;
   virtual bool protocol_can_resize() const { return false; }
+  // Called by the session's thread after it sent the queued input, while it waits for the server: the protocol's timers. False if the
+  // session failed.
+  virtual bool protocol_poll() { return true; }
+  // The longest the session's thread waits for the network before it calls protocol_poll() again (0: a few seconds).
+  void set_poll_interval(uint32_t ms) { poll_interval_ms_ = ms; }
 
   // --- Helpers for the protocols
   allocators::IAllocator& allocator() const { return allocator_; }
@@ -431,6 +472,7 @@ class RemoteSession {
   uint8_t rx_[16384];
   uint32_t rx_start_ = 0, rx_end_ = 0;
   bool pumping_ = false;             // (no input is sent from inside send_input())
+  uint32_t poll_interval_ms_ = 0;
 };
 
 // A session of the protocol (RDP or VNC). Null if memory ran out.

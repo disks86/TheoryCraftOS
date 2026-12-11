@@ -30,15 +30,21 @@
 // orders, bitmap caches or surface codecs are offered, so the server sends nothing else. Pointers: the system pointers, colour, new
 // (1 to 32 bits) and large pointers and the pointer cache. The clipboard: text both ways over the cliprdr channel (MS-RDPECLIP).
 //
+// The other channels (Rdp/RdpChannels.hpp, one RdpChannelSet): dynamic virtual channels over "drdynvc" (MS-RDPEDYC, with RDP 8.0 bulk
+// compression: Rdp/Rdp8Bulk.hpp), and on them display control (MS-RDPEDISP: the remote desktop follows the window's size, through a
+// Deactivate All and a new capability exchange), sound over "rdpsnd" or its dynamic channels (MS-RDPEA), the microphone (MS-RDPEAI, when
+// turned on), and device redirection over "rdpdr" (MS-RDPEFS: the /Desktop folder as a drive when turned on, and the printers).
+//
 // Not done (the server is not offered them, so it does not use them): Standard RDP Security (servers that allow nothing but it are refused
-// with Unsupported), drawing orders, surface commands and the RemoteFX/NSCodec/GFX codecs, dynamic virtual channels (and so display
-// resizing while connected), sound, drive and printer redirection, auto-reconnect and server redirection.
+// with Unsupported), drawing orders, surface commands and the RemoteFX/NSCodec/GFX codecs, smart-card, serial and parallel port
+// redirection, the UDP transport, auto-reconnect and server redirection.
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 
 namespace network::remote::rdp {
 
 class RdpLicensing;
+class RdpChannelSet;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -64,11 +70,14 @@ class RdpSession final : public RemoteSession {
   void protocol_main() override;
   bool send_input(const InputEvent& event) override;
   bool send_clipboard(StringView text) override;
+  bool protocol_can_resize() const override;
+  bool protocol_poll() override;
 
  private:
   struct Capabilities;
   struct PointerCache;
   struct Clipboard;
+  struct ChannelHost;   // the session as the channels' IChannelHost
   enum class Step : uint8_t { Retry, Failed, Done };
 
   // --- connection
@@ -128,6 +137,8 @@ class RdpSession final : public RemoteSession {
   UniquePointer<PointerCache> pointers_;
   UniquePointer<Clipboard> clipboard_;
   UniquePointer<RdpLicensing> license_;
+  UniquePointer<ChannelHost> channel_host_;
+  UniquePointer<RdpChannelSet> channels_;
   ByteBuffer pdu_buffer_;          // the PDU being read
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded
   ByteBuffer fragments_;           // a fast-path update in fragments
@@ -143,6 +154,7 @@ class RdpSession final : public RemoteSession {
   uint32_t palette_[256] = {};
   bool activated_ = false, deactivated_ = false;
   bool suppressed_ = false;
+  bool resizable_ = false;         // display control is open (atomic: the window asks)
 };
 
 UniquePointer<RemoteSession> make_rdp_session(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host);

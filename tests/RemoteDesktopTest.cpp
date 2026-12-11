@@ -252,6 +252,19 @@ static void ui_guide_remote() {
     press(w, key::kEnter);
     CHECK(!notices.showing());
 
+    // The devices the remote computer may use: its sound plays here and the printers are offered; the microphone and the Desktop folder only
+    // when asked for (privacy). A change applies at the next connection, and the status bar says so.
+    CHECK(bar.find_item("Options", "Play Remote Sound")->checked() && bar.find_item("Options", "Share Printers")->checked());
+    CHECK(!bar.find_item("Options", "Use Microphone")->checked() && !bar.find_item("Options", "Share Desktop Folder")->checked());
+    CHECK(c.sound_played() && c.printers_shared() && !c.microphone_used() && !c.desktop_shared());
+    CHECK(choose(w, bar, "Options", "Share Desktop Folder") && c.desktop_shared() && bar.find_item("Options", "Share Desktop Folder")->checked());
+    CHECK(c.status_label().text().contains("Desktop folder") && c.status_label().text().contains("next connection"));
+    CHECK(choose(w, bar, "Options", "Use Microphone") && c.microphone_used() && c.status_label().text().contains("microphone"));
+    CHECK(choose(w, bar, "Options", "Play Remote Sound") && !c.sound_played() && !bar.find_item("Options", "Play Remote Sound")->checked());
+    CHECK(c.status_label().text().contains("does not play") && c.status_label().text().contains("next connection"));
+    CHECK(choose(w, bar, "Options", "Share Printers") && !c.printers_shared() && c.status_label().text().contains("not offered"));
+    CHECK(choose(w, bar, "Options", "Play Remote Sound") && c.sound_played());
+
     // The labels of the connection row carry access keys (Alt+C: the Computer box). Enter there with nothing typed says what is missing; so
     // does a port that cannot be (an error message, and the status bar).
     alt(w, 'c');
@@ -300,6 +313,8 @@ static void ui_guide_remote() {
     click_center(w, ask.ok_button());
     CHECK(remote_wait(c, [&] { return c.session() && c.session()->state() == SessionState::Connected && c.status_label().text().equals("Connected to vnc.test."); }));
     CHECK(c.title().equals("vnc.test - Remote Desktop"));
+    // (the options chosen above are kept for the connections that follow)
+    CHECK(c.sound_played() && c.microphone_used() && c.desktop_shared() && !c.printers_shared());
     CHECK(w.focus() == &c.screen());   // (the keyboard goes to the remote computer at once)
     CHECK(c.security_label().text().contains("Security:"));
     bar.open_menu(0);
