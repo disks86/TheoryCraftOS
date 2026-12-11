@@ -18,6 +18,7 @@
 
 #include "Network/Vpn/VpnManager.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
+#include "Network/Vpn/EndpointInfo.hpp"
 #include "Network/Vpn/Ppp/LogLine.hpp"
 #include "Utility/Move.hpp"
 
@@ -31,6 +32,12 @@ void copy_text(char (&to)[N], StringView text) {
   const uint64_t n = text.size() < N - 1 ? text.size() : N - 1;
   for (uint64_t i = 0; i < n; ++i) to[i] = text[i];
   to[n] = 0;
+}
+
+// The first of names kept one after another, each ended by a zero byte.
+StringView until_nul(StringView names) {
+  const uint64_t end = names.find('\0');
+  return end == StringView::npos ? names : names.substr(0, end);
 }
 
 // Errors after which trying again cannot help: the user must change something first.
@@ -67,7 +74,14 @@ bool same_addresses(const TunnelAddresses& a, const TunnelAddresses& b) {
 class VpnManager::Sink final : public ITunnelSink {
  public:
   explicit Sink(VpnManager& manager) : manager_(manager) {}
-  void deliver(ConstByteView packet) override { manager_.nic_->deliver(packet); }
+  void deliver(ConstByteView packet) override {
+    // (the answer to the DHCPINFORM is the manager's, not the network stack's)
+    if (manager_.dhcp_inform_.take(packet)) {
+      if (!manager_.dhcp_inform_.rejected().empty()) manager_.add_log_parts("A DHCP answer was left out: ", manager_.dhcp_inform_.rejected());
+      return;
+    }
+    manager_.nic_->deliver(packet);
+  }
   void log(StringView line) override { manager_.add_log(line); }
 
  private:
@@ -309,13 +323,17 @@ void VpnManager::step() {
       was_up_ = true;
       was_tunnel_ = true;
       retry_delay_ms_ = 0;
+      start_dhcp_inform();
       apply_up();
     } else if (!same_addresses(tunnel_->addresses(), applied_)) {
       // (The tunnel connected again by itself, to the server it was redirected to or after reauthentication, and was given other
-      // addresses, or its MTU changed: the interface and the routes follow.)
+      // addresses, or its MTU changed: the interface and the routes follow. Another IPv4 address asks the DHCP server again.)
       add_log("The connection's addresses changed.");
+      if (tunnel_->addresses().ipv4 != applied_.ipv4) start_dhcp_inform();
       apply_up();
     }
+    poll_dhcp_inform();
+    if (!tunnel_ || tunnel_->state() != TunnelState::Up) return;
     uint8_t packet[hardware::kEthernetMaxFrame];
     uint32_t length = 0;
     for (uint32_t n = 0; n < 256 && nic_->take_outbound(ByteView(packet), &length); ++n) (void)tunnel_->send_packet(ConstByteView(packet, length));
@@ -519,6 +537,8 @@ void VpnManager::end_tunnel(bool tell_server) {
     status_.statistics = tunnel_->statistics();
   }
   tunnel_.reset();
+  dhcp_inform_.stop();
+  dhcp_answered_ = false;
   transport_ = nullptr;
   if (tunnel_up_) {
     tunnel_up_ = false;
@@ -531,9 +551,11 @@ void VpnManager::end_tunnel(bool tell_server) {
   }
 }
 
-void VpnManager::apply_up() {
+void VpnManager::apply_up(bool refresh) {
   applied_ = tunnel_->addresses();
   TunnelAddresses a = applied_;
+  merge_dhcp(&a);
+  effective_ = a;
   const VpnSettings& s = profile_->settings;
   // The profile's DNS servers replace the server's; ignore_server_dns drops the server's.
   const StringView own_dns = s.get(keys::kDns);
@@ -618,7 +640,7 @@ void VpnManager::apply_up() {
   {
     kernel::ScopedMutex lock(status_lock_);
     status_.addresses = a;
-    status_.connected_ms = now_ms();
+    if (!refresh) status_.connected_ms = now_ms();
     status_.attempt = 0;
     status_.retry_in_ms = 0;
     status_.error = TunnelError::None;
@@ -632,8 +654,108 @@ void VpnManager::apply_up() {
     status_.full_tunnel = routing->all_traffic;
     status_.kill_switch_blocking = false;
   }
+  if (refresh) return;
   add_log_parts("Connected. ", tunnel_->description());
   set_state(VpnState::Connected);
+}
+
+bool VpnManager::dhcp_inform_wanted() const {
+  if (!profile_ || !profile_->settings.get_bool(keys::kDhcpInform, true)) return false;
+  // (the protocols of Windows' own VPN client, which servers made for it answer: RRAS, strongSwan set up for Windows clients)
+  const VpnProtocol p = profile_->protocol;
+  return p == VpnProtocol::Ikev2 || p == VpnProtocol::Sstp || p == VpnProtocol::Pptp || p == VpnProtocol::L2tpIpsec;
+}
+
+void VpnManager::start_dhcp_inform() {
+  dhcp_inform_.stop();
+  dhcp_answered_ = false;
+  dhcp_send_failed_ = false;
+  if (!tunnel_ || !dhcp_inform_wanted()) return;
+  const Ipv4Address address = tunnel_->addresses().ipv4;
+  if (address.is_unspecified()) return;   // (no IPv4 through the tunnel: nothing to ask from)
+  // (option 12: the computer's name, as the endpoint checks give it)
+  dhcp_inform_.start(address, endpoint_ ? endpoint_->host_name() : StringView(kEndpointHostName), random_, now_ms());
+}
+
+void VpnManager::poll_dhcp_inform() {
+  if (!tunnel_ || tunnel_->state() != TunnelState::Up) return;
+  if (dhcp_inform_.state() == DhcpInformClient::State::Waiting) {
+    uint8_t packet[DhcpInformClient::kMaxPacket];
+    const uint32_t length = dhcp_inform_.poll(now_ms(), ByteView(packet));
+    if (length) {
+      if (dhcp_inform_.transmissions() == 1) add_log("Asking the server for routes and the DNS suffix (DHCPINFORM).");
+      if (!tunnel_->send_packet(ConstByteView(packet, length)) && !dhcp_send_failed_) {
+        dhcp_send_failed_ = true;
+        add_log("The DHCPINFORM could not be sent through the tunnel (the server's traffic selectors may leave out the broadcast address).");
+      }
+    }
+  }
+  if (dhcp_inform_.state() == DhcpInformClient::State::NoAnswer) {
+    // (Never made up: the connection goes on with what the tunnel itself was given.)
+    add_log("No answer to the DHCPINFORM: the connection keeps the routes and DNS settings the server gave when it connected.");
+    dhcp_inform_.stop();
+    return;
+  }
+  if (dhcp_inform_.state() != DhcpInformClient::State::Answered || dhcp_answered_) return;
+  dhcp_answered_ = true;
+  const DhcpInformResult& r = dhcp_inform_.result();
+  ppp::LogLine line("DHCPINFORM answered by ");
+  line.ip(IpAddress(r.server)).s(": ");
+  const char* source = r.route_source == DhcpInformResult::RouteSource::Classless249 ? " (option 249)"
+                       : r.route_source == DhcpInformResult::RouteSource::Classless121 ? " (option 121)"
+                       : r.route_source == DhcpInformResult::RouteSource::Classful33   ? " (option 33)"
+                                                                                       : "";
+  line.u(r.route_count).s(r.route_count == 1 ? " route" : " routes").s(source);
+  if (r.routes_dropped) line.s(", ").u(r.routes_dropped).s(" left out");
+  if (r.dns_count) line.s(", ").u(r.dns_count).s(r.dns_count == 1 ? " DNS server" : " DNS servers");
+  if (r.domain[0]) line.s(", DNS suffix ").s(r.domain_view());
+  if (r.search_bytes) line.s(", a search list");
+  line.s(".");
+  add_log(line.view());
+  apply_up(true);
+}
+
+void VpnManager::merge_dhcp(TunnelAddresses* a) const {
+  if (!dhcp_answered_) return;
+  const DhcpInformResult& r = dhcp_inform_.result();
+  // Routes: through the tunnel whatever their router (inside a tunnel every next hop is the server); a route of length 0 is all traffic.
+  for (uint32_t i = 0; i < r.route_count && i < DhcpInformResult::kMaxRoutes; ++i) {
+    if (r.routes[i].destination.length == 0) a->default_route = true;
+    else (void)a->add_route(r.routes[i].destination);   // (a full table keeps the tunnel's own routes first)
+  }
+  // DNS servers: DHCPINFORM's replace the IPv4 ones IPCP or IKEv2 gave (Microsoft KB 232703); IPv6 ones stay.
+  if (r.dns_count) {
+    IpAddress kept[TunnelAddresses::kMaxDns];
+    uint32_t kept_count = 0;
+    for (uint32_t i = 0; i < a->dns_count && i < TunnelAddresses::kMaxDns; ++i)
+      if (a->dns[i].v6) kept[kept_count++] = a->dns[i];
+    a->dns_count = 0;
+    for (uint32_t i = 0; i < r.dns_count; ++i) (void)a->add_dns(IpAddress(r.dns[i]));
+    for (uint32_t i = 0; i < kept_count; ++i) (void)a->add_dns(kept[i]);
+  }
+  // Names: option 15 becomes the connection's DNS suffix (the first domain), the tunnel's own follow, then option 119's search list.
+  if (r.domain[0] || r.search_bytes) {
+    char domain[TunnelAddresses::kMaxDomainBytes];
+    char more[TunnelAddresses::kMaxDomainBytes];
+    const uint32_t more_bytes = a->more_domain_bytes <= sizeof more ? a->more_domain_bytes : 0;
+    for (uint32_t i = 0; i < sizeof domain; ++i) domain[i] = a->domain[i];
+    domain[sizeof domain - 1] = 0;
+    for (uint32_t i = 0; i < more_bytes; ++i) more[i] = a->more_domains[i];
+    a->domain[0] = 0;
+    a->more_domain_bytes = 0;
+    if (r.domain[0]) (void)a->add_domain(r.domain_view());
+    if (domain[0]) (void)a->add_domain(StringView(domain));
+    for (uint32_t at = 0; at < more_bytes;) {
+      const StringView name = until_nul(StringView(more + at, more_bytes - at));
+      (void)a->add_domain(name);
+      at += static_cast<uint32_t>(name.size()) + 1;
+    }
+    for (uint32_t at = 0; at < r.search_bytes;) {
+      const StringView name = until_nul(StringView(r.search + at, r.search_bytes - at));
+      (void)a->add_domain(name);
+      at += static_cast<uint32_t>(name.size()) + 1;
+    }
+  }
 }
 
 void VpnManager::apply_down(bool keep_kill_switch) {
@@ -660,7 +782,7 @@ void VpnManager::apply_down(bool keep_kill_switch) {
 bool VpnManager::build_routing(TunnelRouting* routing, bool up) const {
   *routing = TunnelRouting{};
   const VpnSettings& s = profile_->settings;
-  const TunnelAddresses* a = up && tunnel_ ? &tunnel_->addresses() : nullptr;
+  const TunnelAddresses* a = up && tunnel_ ? &effective_ : nullptr;
   const bool server_routes = a && !s.get_bool(keys::kIgnoreServerRoutes, false);
   // A full tunnel unless the profile says otherwise, or (when the profile does not say) the server pushed routes of its own and no default.
   bool full = s.get_bool(keys::kFullTunnel, true);

@@ -19,6 +19,7 @@
 #include "Network/Tcp/TcpCoalescer.hpp"
 #include <random>
 #include "Network/Checksum.hpp"
+#include "Network/Dhcp/DhcpMessage.hpp"
 #include "Network/Dns/DnsMessage.hpp"
 #include "Network/NetworkStack.hpp"
 #include "Network/NetworkStackSet.hpp"
@@ -268,8 +269,145 @@ static void test_coalescer() {
   TcpCoalescer none; assert(!offer(none, tcp_frame(TcpFrameSpec{})));
 }
 
+
+// ---- DHCP messages (src/Network/Dhcp/DhcpMessage): the routes of options 121/249 (RFC 3442) and 33, option 119's names (RFC 3397), option
+// 15, RFC 3396 long options, option overload; every reader against cut and bit-flipped input.
+static void test_dhcp_message() {
+  using namespace network::dhcp;
+  // RFC 3442's examples: 0 -> default; 8 bits "10"; 24 bits "10.17.0"; 32 bits a host; 25 bits (two significant... four octets).
+  const uint8_t routes[] = {0, 10, 0, 0, 1,                  // 0.0.0.0/0 via 10.0.0.1
+                            8, 10, 0, 0, 0, 0,               // 10.0.0.0/8 on the link
+                            24, 10, 17, 0, 10, 0, 0, 2,       // 10.17.0.0/24 via 10.0.0.2
+                            32, 192, 0, 2, 7, 10, 0, 0, 3,    // 192.0.2.7/32 via 10.0.0.3
+                            25, 10, 229, 0, 128, 10, 0, 0, 4, // 10.229.0.128/25
+                            9, 129, 255, 10, 0, 0, 5};        // 9 bits: 129.128/9, the bits past the width cleared
+  StaticRoute out[8];
+  uint32_t count = 0, dropped = 0;
+  assert(parse_classless_routes(ConstByteView(routes), ArrayView<StaticRoute>(out), &count, &dropped) && count == 6 && dropped == 0);
+  assert(out[0].destination.length == 0 && out[0].router == Ipv4Address::make(10, 0, 0, 1));
+  assert(out[1].destination.address.ipv4 == Ipv4Address::make(10, 0, 0, 0) && out[1].destination.length == 8 && out[1].router.is_unspecified());
+  assert(out[2].destination.address.ipv4 == Ipv4Address::make(10, 17, 0, 0) && out[2].destination.length == 24);
+  assert(out[3].destination.address.ipv4 == Ipv4Address::make(192, 0, 2, 7) && out[3].destination.length == 32 && out[3].router == Ipv4Address::make(10, 0, 0, 3));
+  assert(out[4].destination.address.ipv4 == Ipv4Address::make(10, 229, 0, 128) && out[4].destination.length == 25);
+  assert(out[5].destination.address.ipv4 == Ipv4Address::make(129, 128, 0, 0) && out[5].destination.length == 9);
+  // more routes than room: counted
+  assert(parse_classless_routes(ConstByteView(routes), ArrayView<StaticRoute>(out, 2), &count, &dropped) && count == 2 && dropped == 4);
+  // round trip through the writer
+  uint8_t written[64];
+  ByteWriter w{ByteView(written)};
+  assert(write_classless_routes(ArrayView<const StaticRoute>(out, 2), w) && w.written().equals(ConstByteView(routes).first(11)));
+  // every cut is refused (the descriptor or the router ends early), except at a route's end
+  const uint32_t ends[] = {5, 11, 19, 28, 37, 44};
+  for (uint32_t n = 0; n < sizeof routes; ++n) {
+    bool at_end = false;
+    for (uint32_t e : ends) at_end |= e == n;
+    assert(parse_classless_routes(ConstByteView(routes).first(n), ArrayView<StaticRoute>(out), &count, &dropped) == (at_end && n > 0));
+  }
+  // a width over 32 is invalid
+  const uint8_t wide[] = {33, 10, 0, 0, 0, 0, 1, 2, 3, 4};
+  assert(!parse_classless_routes(ConstByteView(wide), ArrayView<StaticRoute>(out), &count, &dropped));
+  // bit flips: never a fault; whatever parses has widths of at most 32
+  std::mt19937 rng(3442);
+  for (int round = 0; round < 4000; ++round) {
+    uint8_t copy[sizeof routes];
+    memcpy(copy, routes, sizeof routes);
+    copy[rng() % sizeof copy] ^= static_cast<uint8_t>(1u << (rng() % 8));
+    if (round & 1) copy[rng() % sizeof copy] ^= static_cast<uint8_t>(rng());
+    if (parse_classless_routes(ConstByteView(copy).first(rng() % (sizeof copy + 1)), ArrayView<StaticRoute>(out), &count, &dropped))
+      for (uint32_t i = 0; i < count; ++i) assert(out[i].destination.length <= 32);
+  }
+
+  // Option 33: classful masks; a host route where host bits are set; 0.0.0.0 and class D left out; not a multiple of 8 refused.
+  const uint8_t classful[] = {10, 0, 0, 0, 192, 168, 1, 1,  172, 16, 0, 0, 192, 168, 1, 1,  192, 168, 50, 0, 192, 168, 1, 1,
+                              10, 1, 2, 3, 192, 168, 1, 1,  0, 0, 0, 0, 192, 168, 1, 1,     224, 0, 0, 0, 192, 168, 1, 1};
+  assert(parse_static_routes(ConstByteView(classful), ArrayView<StaticRoute>(out), &count, &dropped) && count == 4 && dropped == 2);
+  assert(out[0].destination.length == 8 && out[1].destination.length == 16 && out[2].destination.length == 24 && out[3].destination.length == 32);
+  for (uint32_t n = 0; n <= sizeof classful; ++n)
+    assert(parse_static_routes(ConstByteView(classful).first(n), ArrayView<StaticRoute>(out), &count, &dropped) == (n > 0 && n % 8 == 0));
+
+  // Option 119: RFC 3397's example ("eng.apple.com" and "marketing.apple.com" with a pointer to "apple.com").
+  const uint8_t search[] = {3, 'e', 'n', 'g', 5, 'a', 'p', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 9, 'm', 'a', 'r', 'k', 'e', 't', 'i', 'n', 'g', 0xC0, 4};
+  char names[128];
+  uint32_t used = 0;
+  assert(parse_domain_search(ConstByteView(search), ArrayView<char>(names, sizeof names), &used));
+  assert(used == 14 + 20 && strcmp(names, "eng.apple.com") == 0 && strcmp(names + 14, "marketing.apple.com") == 0);
+  for (uint32_t n = 0; n < sizeof search; ++n) {   // a cut name is refused (only the cut after the first name is a whole list)
+    const bool whole = n == 15;
+    assert(parse_domain_search(ConstByteView(search).first(n), ArrayView<char>(names, sizeof names), &used) == whole);
+  }
+  const uint8_t loop[] = {3, 'a', 'b', 'c', 0xC0, 0};        // a pointer to the name it is in: refused
+  const uint8_t forward[] = {0xC0, 2, 1, 'x', 0};            // a pointer forward: refused
+  const uint8_t reserved[] = {0x40, 'x', 0};
+  assert(!parse_domain_search(ConstByteView(loop), ArrayView<char>(names, sizeof names), &used));
+  assert(!parse_domain_search(ConstByteView(forward), ArrayView<char>(names, sizeof names), &used));
+  assert(!parse_domain_search(ConstByteView(reserved), ArrayView<char>(names, sizeof names), &used));
+  assert(!parse_domain_search(ConstByteView(search), ArrayView<char>(names, 20), &used));   // no room
+  for (int round = 0; round < 4000; ++round) {
+    uint8_t copy[sizeof search];
+    memcpy(copy, search, sizeof search);
+    copy[rng() % sizeof copy] ^= static_cast<uint8_t>(1u << (rng() % 8));
+    if (parse_domain_search(ConstByteView(copy), ArrayView<char>(names, sizeof names), &used)) assert(used <= sizeof names && (used == 0 || names[used - 1] == 0));
+  }
+  const StringView list[] = {"corp.example", "lab.corp.example"};
+  ByteWriter sw{ByteView(written)};
+  assert(write_domain_search(ArrayView<const StringView>(list, 2), sw));
+  assert(parse_domain_search(sw.written(), ArrayView<char>(names, sizeof names), &used) && strcmp(names, "corp.example") == 0 && strcmp(names + 13, "lab.corp.example") == 0);
+
+  // Option 15: a trailing NUL (Windows' DHCP server) is dropped; inner NULs, spaces and empty names are refused.
+  StringView name;
+  const uint8_t with_nul[] = {'c', 'o', 'r', 'p', '.', 'x', 0};
+  const uint8_t inner_nul[] = {'c', 0, 'p'};
+  const uint8_t spaced[] = {'a', ' ', 'b'};
+  const uint8_t only_nul[] = {0, 0};
+  assert(parse_domain_name(ConstByteView(with_nul), &name) && name == "corp.x");
+  assert(!parse_domain_name(ConstByteView(inner_nul), &name) && !parse_domain_name(ConstByteView(spaced), &name) && !parse_domain_name(ConstByteView(only_nul), &name));
+
+  // A whole message: header, options split in pieces (RFC 3396), option overload into `file`, and gather_option's ordering.
+  uint8_t message[600];
+  ByteWriter mw{ByteView(message)};
+  const uint8_t mac[6] = {2, 0, 0, 0, 0, 9};
+  RequestHeader header;
+  header.xid = 0x11223344;
+  header.ciaddr = Ipv4Address::make(10, 99, 0, 2);
+  header.htype = 8;
+  header.chaddr = ConstByteView(mac);
+  assert(write_request_header(mw, header) && mw.position() == kFixedSize);
+  uint8_t long_value[300];
+  for (uint32_t i = 0; i < sizeof long_value; ++i) long_value[i] = static_cast<uint8_t>(i);
+  write_option(mw, 77, ConstByteView(long_value));   // two pieces: 255 + 45
+  const uint8_t overload[] = {1};
+  write_option(mw, kOptionOverload, ConstByteView(overload));
+  finish_message(mw);
+  assert(mw.ok() && mw.position() >= kMinimumMessage);
+  // options in `file`: 15 "x.example" and End
+  const uint8_t in_file[] = {kOptionDomainName, 9, 'x', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e', kOptionEnd};
+  memcpy(message + kFileOffset, in_file, sizeof in_file);
+  message[0] = kBootReply;   // (read as a reply)
+  ReplyHeader reply;
+  assert(read_reply_header(ConstByteView(message, mw.position()), &reply) && reply.xid == 0x11223344 && reply.htype == 8 && reply.chaddr_is(ConstByteView(mac)));
+  assert(reply.ciaddr == Ipv4Address::make(10, 99, 0, 2));
+  uint8_t value[400];
+  uint32_t length = 0, order = 0;
+  bool present = false;
+  assert(gather_option(ConstByteView(message, mw.position()), 77, ByteView(value), &length, &present, &order) && present && length == 300 &&
+         ConstByteView(value).first(300).equals(ConstByteView(long_value)) && order == 1);
+  uint32_t name_order = 0;
+  assert(gather_option(ConstByteView(message, mw.position()), kOptionDomainName, ByteView(value), &length, &present, &name_order) && present && length == 9 && name_order == 3);
+  assert(gather_option(ConstByteView(message, mw.position()), 99, ByteView(value), &length, &present, &order) && !present);
+  assert(!gather_option(ConstByteView(message, mw.position()), 77, ByteView(value, 100), &length, &present, &order));   // no room
+  // truncated messages: below the fixed part nothing reads; a cut inside an option is malformed, a cut between options is not
+  for (uint32_t n = 0; n < kFixedSize; ++n) assert(!read_reply_header(ConstByteView(message, n), &reply));
+  assert(!gather_option(ConstByteView(message, kFixedSize + 100), 77, ByteView(value), &length, &present, &order));
+  assert(gather_option(ConstByteView(message, kFixedSize + 257), 77, ByteView(value), &length, &present, &order) && length == 255);
+  // a broken cookie
+  message[236] ^= 1;
+  assert(!read_reply_header(ConstByteView(message, mw.position()), &reply));
+  std::puts("dhcp message: ok");
+}
+
 int main() {
   test_coalescer();
+  test_dhcp_message();
   { // ---- checksum sanity (RFC 1071 example) and byte helpers
     const uint8_t data[] = {0x00, 0x01, 0xf2, 0x03, 0xf4, 0xf5, 0xf6, 0xf7};
     assert(checksum_finish(checksum_add(0, ConstByteView(data, 8))) == 0x220d);

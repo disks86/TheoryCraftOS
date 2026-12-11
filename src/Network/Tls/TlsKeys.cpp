@@ -43,6 +43,17 @@ const CipherSuite kSuites[] = {
     {0xc014, "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Rsa, HashKind::Sha1},
     {0xc009, "TLS_ECDHE_ECDSA_WITH_AES_128_CBC_SHA", AeadKind::Aes128Cbc, HashKind::Sha256, false, SuiteAuth::Ecdsa, HashKind::Sha1},
     {0xc00a, "TLS_ECDHE_ECDSA_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Ecdsa, HashKind::Sha1},
+    // Anonymous Diffie-Hellman, no certificate (RFC 5246 A.5, RFC 5288, RFC 5246's SHA-256 ones, RFC 4492 2.5): what GnuTLS's ANON-DH and ANON-ECDH
+    // negotiate with the NORMAL ciphers and MACs (VNC servers' VeNCrypt TLSNone/TLSVnc/TLSPlain and the old "TLS" type). Offered only with
+    // TlsConfig::anonymous.
+    {0x00a7, "TLS_DH_anon_WITH_AES_256_GCM_SHA384", AeadKind::Aes256Gcm, HashKind::Sha384, false, SuiteAuth::Anon, HashKind::Sha256, SuiteKx::Dhe},
+    {0x00a6, "TLS_DH_anon_WITH_AES_128_GCM_SHA256", AeadKind::Aes128Gcm, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha256, SuiteKx::Dhe},
+    {0x006d, "TLS_DH_anon_WITH_AES_256_CBC_SHA256", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha256, SuiteKx::Dhe},
+    {0x006c, "TLS_DH_anon_WITH_AES_128_CBC_SHA256", AeadKind::Aes128Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha256, SuiteKx::Dhe},
+    {0x003a, "TLS_DH_anon_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha1, SuiteKx::Dhe},
+    {0x0034, "TLS_DH_anon_WITH_AES_128_CBC_SHA", AeadKind::Aes128Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha1, SuiteKx::Dhe},
+    {0xc019, "TLS_ECDH_anon_WITH_AES_256_CBC_SHA", AeadKind::Aes256Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha1, SuiteKx::Ecdhe},
+    {0xc018, "TLS_ECDH_anon_WITH_AES_128_CBC_SHA", AeadKind::Aes128Cbc, HashKind::Sha256, false, SuiteAuth::Anon, HashKind::Sha1, SuiteKx::Ecdhe},
 };
 
 // HMAC over the concatenation of three pieces (a record's pseudo-header and its data, which are not next to each other in memory).

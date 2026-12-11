@@ -662,6 +662,7 @@ void RemoteDesktop::update_status() {
     case SessionState::Securing: ok = text.assign("Checking the identity of ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Authenticating: ok = text.assign("Signing in to ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Starting: ok = text.assign("Starting the session on ") && text.append(host_text_.view()) && text.append("..."); break;
+    case SessionState::Reconnecting: ok = text.assign("The connection to ") && text.append(host_text_.view()) && text.append(" was lost. Reconnecting..."); break;
     case SessionState::Connected: was_connected_ = true; ok = text.assign("Connected to ") && text.append(host_text_.view()) && text.append(s.view_only() ? ", view only." : "."); break;
     case SessionState::Disconnected: {
       const SessionError error = s.error();
@@ -757,6 +758,7 @@ bool RemoteDesktop::ask_identity(const IdentityQuestion& question) {
     answer_ = Answer::Waiting;
     question_shown_ = false;
     question_changed_ = question.changed;
+    question_key_only_ = question.key_only;
     for (int i = 0; i < 32; ++i) question_fingerprint_[i] = question.fingerprint[i];
     if (!question_user_.assign(question.host)) [[unlikely]] {
       question_ = Question::None;
@@ -794,7 +796,7 @@ void RemoteDesktop::show_question() {
     const CredentialsDialog::Style style = question_fields_ == CredentialFields::Password ? CredentialsDialog::Style::PasswordOnly : CredentialsDialog::Style::Login;
     if (!credentials_.show(*wm, host_text_.view(), note, question_user_.view(), {&RemoteDesktop::on_credentials_done, this}, style)) answer_ = Answer::No;
   } else {
-    if (!identity_.show(*wm, host_text_.view(), question_fingerprint_, false, question_changed_, {&RemoteDesktop::on_identity_done, this})) answer_ = Answer::No;
+    if (!identity_.show(*wm, host_text_.view(), question_fingerprint_, question_key_only_, question_changed_, {&RemoteDesktop::on_identity_done, this})) answer_ = Answer::No;
   }
 }
 

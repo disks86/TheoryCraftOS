@@ -17,6 +17,7 @@
  */
 
 #include "Network/Dhcp/DhcpClient.hpp"
+#include "Network/Dhcp/DhcpMessage.hpp"
 
 namespace network {
 
@@ -33,17 +34,7 @@ const char* dhcp_state_name(DhcpState state) {
 }
 
 namespace {
-constexpr uint8_t kBootRequest = 1, kBootReply = 2;
-constexpr uint32_t kMagicCookie = 0x63825363;
-constexpr uint32_t kFixedSize = 240;  // BOOTP header plus the magic cookie
-
-constexpr uint8_t kMessageDiscover = 1, kMessageOffer = 2, kMessageRequest = 3, kMessageAck = 5, kMessageNak = 6;
-enum Option : uint8_t {
-  kOptionSubnetMask = 1, kOptionRouter = 3, kOptionDns = 6, kOptionRequestedAddress = 50, kOptionLeaseTime = 51,
-  kOptionMessageType = 53, kOptionServerId = 54, kOptionParameterRequest = 55, kOptionRenewalTime = 58,
-  kOptionClientId = 61, kOptionEnd = 255, kOptionPad = 0,
-};
-
+using namespace dhcp;
 constexpr uint32_t kMaxAttempts = 6;
 constexpr uint32_t kMinimumLeaseSeconds = 60;
 }  // namespace
@@ -67,34 +58,29 @@ void DhcpClient::begin_discovery() {
   send_discover();
 }
 
-// Fills in the fixed part and returns the offset where options start.
+// The fixed part (dhcp::write_request_header) and the options every message of this client carries.
 void DhcpClient::build(ByteWriter& out, uint8_t type, bool broadcast_reply) const {
-  out.u8(kBootRequest);
-  out.u8(1);  // hardware type: Ethernet
-  out.u8(6);  // hardware address length
-  out.u8(0);  // hops
-  out.be32(xid_);
-  out.be16(0);  // seconds elapsed
+  RequestHeader header;
+  header.xid = xid_;
   // Ask the server to answer by broadcast while we cannot receive unicast to an address we do not have yet.
-  out.be16(broadcast_reply ? 0x8000 : 0);
-  out.zeros(16);  // ciaddr, yiaddr, siaddr, giaddr
-  mac_.write(out);
-  out.zeros(10 + 64 + 128);  // the rest of chaddr, then sname and file
-  out.be32(kMagicCookie);
-  out.u8(kOptionMessageType); out.u8(1); out.u8(type);
-  out.u8(kOptionClientId); out.u8(7); out.u8(1);
-  mac_.write(out);
-  out.u8(kOptionParameterRequest); out.u8(5);
-  out.u8(kOptionSubnetMask); out.u8(kOptionRouter); out.u8(kOptionDns); out.u8(kOptionLeaseTime);
-  out.u8(kOptionRenewalTime);
+  header.flags = broadcast_reply ? 0x8000 : 0;
+  header.htype = 1;  // Ethernet
+  header.chaddr = ConstByteView(mac_.bytes);
+  (void)write_request_header(out, header);   // (the 576-byte buffer always has room: out.ok() is checked before sending)
+  const uint8_t message_type[] = {type};
+  write_option(out, kOptionMessageType, ConstByteView(message_type));
+  uint8_t client_id[7] = {1};
+  (void)ByteView(client_id).subview(1).copy_from(ConstByteView(mac_.bytes));
+  write_option(out, kOptionClientId, ConstByteView(client_id));
+  const uint8_t wanted[] = {kOptionSubnetMask, kOptionRouter, kOptionDns, kOptionLeaseTime, kOptionRenewalTime};
+  write_option(out, kOptionParameterRequest, ConstByteView(wanted));
 }
 
 void DhcpClient::send_discover() {
   uint8_t message[576];
   ByteWriter out{ByteView(message)};
-  build(out, kMessageDiscover, true);
-  out.u8(kOptionEnd);
-  if (out.position() < 300) out.zeros(300 - out.position());  // BOOTP servers expect at least 300 bytes
+  build(out, kDiscover, true);
+  finish_message(out);  // (BOOTP servers expect at least 300 bytes)
   if (out.ok()) socket_->send_from(kAnyAddress, kBroadcastAddress, kServerPort, out.written(), true);
   schedule_retry();
 }
@@ -102,7 +88,7 @@ void DhcpClient::send_discover() {
 void DhcpClient::send_request(bool renewing) {
   uint8_t message[576];
   ByteWriter out{ByteView(message)};
-  build(out, kMessageRequest, !renewing);
+  build(out, kRequest, !renewing);
   if (renewing) {
     out.patch_bytes(12, ConstByteView(lease_.address.octets));  // ciaddr: the address we are renewing
   } else {
@@ -111,8 +97,7 @@ void DhcpClient::send_request(bool renewing) {
     out.u8(kOptionServerId); out.u8(4);
     server_.write(out);
   }
-  out.u8(kOptionEnd);
-  if (out.position() < 300) out.zeros(300 - out.position());
+  finish_message(out);
   if (out.ok()) {
     if (renewing) socket_->send_from(lease_.address, server_, kServerPort, out.written(), false);
     else socket_->send_from(kAnyAddress, kBroadcastAddress, kServerPort, out.written(), true);
@@ -140,33 +125,20 @@ void DhcpClient::bind(const IpConfiguration& configuration, uint32_t lease_secon
 }
 
 void DhcpClient::handle(ConstByteView message) {
-  if (message.size() < kFixedSize + 4) return;
-  ByteReader in(message);
-  const uint8_t op = in.u8();
-  in.skip(3);  // hardware type and length, hops
-  const uint32_t transaction = in.be32();
-  in.skip(8);  // seconds, flags, ciaddr
-  const Ipv4Address yiaddr = Ipv4Address::read(in);
-  in.skip(8);  // siaddr, giaddr
-  const hardware::MacAddress client = hardware::MacAddress::read(in);
-  in.skip(10 + 64 + 128);  // rest of chaddr, sname, file
-  const uint32_t cookie = in.be32();
-  if (!in.ok() || op != kBootReply || transaction != xid_ || cookie != kMagicCookie) return;
-  if (!(client == mac_)) return;  // meant for another client
+  ReplyHeader header;
+  if (message.size() < kFixedSize + 4 || !read_reply_header(message, &header)) return;
+  if (header.op != kBootReply || header.xid != xid_) return;
+  if (!header.chaddr_is(ConstByteView(mac_.bytes))) return;  // meant for another client
+  const Ipv4Address yiaddr = header.yiaddr;
 
   uint8_t type = 0;
   Ipv4Address mask = kAnyAddress, router = kAnyAddress, dns = kAnyAddress, server = kAnyAddress;
   uint32_t lease = 0, renewal = 0;
-  ByteReader options(in.rest());
-  while (options.ok() && !options.at_end()) {
-    const uint8_t code = options.u8();
-    if (code == kOptionEnd) break;
-    if (code == kOptionPad) continue;
-    const uint8_t size = options.u8();
-    const ConstByteView value = options.take(size);
-    if (!options.ok()) break;  // an option that runs past the end of the packet ends the scan
-    ByteReader field(value);
-    switch (code) {
+  // (an option that runs past the end of the packet ends the scan: what came before it is used)
+  (void)for_each_option(message, [&](const OptionRef& option) {
+    const uint64_t size = option.value.size();
+    ByteReader field(option.value);
+    switch (option.code) {
       case kOptionMessageType:  if (size >= 1) type = field.u8(); break;
       case kOptionSubnetMask:   if (size >= 4) mask = Ipv4Address::read(field); break;
       case kOptionRouter:       if (size >= 4) router = Ipv4Address::read(field); break;  // the first one
@@ -176,9 +148,10 @@ void DhcpClient::handle(ConstByteView message) {
       case kOptionRenewalTime:  if (size >= 4) renewal = field.be32(); break;
       default: break;
     }
-  }
+    return true;
+  });
 
-  if (state_ == DhcpState::Selecting && type == kMessageOffer) {
+  if (state_ == DhcpState::Selecting && type == kOffer) {
     offered_.address = yiaddr;
     offered_.netmask = mask;
     offered_.gateway = router;
@@ -189,14 +162,14 @@ void DhcpClient::handle(ConstByteView message) {
     state_ = DhcpState::Requesting;
     attempts_ = 0;
     send_request(false);
-  } else if ((state_ == DhcpState::Requesting || state_ == DhcpState::Renewing) && type == kMessageAck) {
+  } else if ((state_ == DhcpState::Requesting || state_ == DhcpState::Renewing) && type == kAck) {
     IpConfiguration granted = (state_ == DhcpState::Renewing) ? lease_ : offered_;
     if (state_ == DhcpState::Requesting || !yiaddr.is_unspecified()) granted.address = yiaddr;
     if (!mask.is_unspecified()) granted.netmask = mask;
     if (!router.is_unspecified()) granted.gateway = router;
     if (!dns.is_unspecified()) granted.dns = dns;
     bind(granted, lease ? lease : offered_lease_seconds_, renewal ? renewal : offered_t1_seconds_);
-  } else if (type == kMessageNak && (state_ == DhcpState::Requesting || state_ == DhcpState::Renewing)) {
+  } else if (type == kNak && (state_ == DhcpState::Requesting || state_ == DhcpState::Renewing)) {
     if (state_ == DhcpState::Renewing) listener_.on_lease_lost();
     lease_ = IpConfiguration{};
     begin_discovery();  // the server no longer honours this address: start over

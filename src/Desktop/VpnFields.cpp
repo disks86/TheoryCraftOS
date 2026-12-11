@@ -71,6 +71,7 @@ constexpr VpnField kNetwork[] = {
     {keys::kAllowLan, "Allow access to the local network", VpnFieldKind::Check, kAllVpnProtocols, "1"},
     {keys::kKillSwitch, "Block all traffic while the VPN reconnects (kill switch)", VpnFieldKind::Check, kAllVpnProtocols, "0"},
     {keys::kIgnoreServerRoutes, "Ignore the networks the server sends", VpnFieldKind::Check, kAllVpnProtocols, "0"},
+    {keys::kDhcpInform, "Ask the server for networks and the DNS suffix over DHCP (as Windows does)", VpnFieldKind::Check, kIkev2 | kL2tp | kSstp | kPptp, "1"},
     {keys::kDns, "DNS servers:", VpnFieldKind::Lines, kAllVpnProtocols, "", "", 4 * 1024},
     {keys::kDnsDomains, "DNS domains:", VpnFieldKind::Lines, kAllVpnProtocols, "", "", 4 * 1024},
     {keys::kIgnoreServerDns, "Ignore the DNS servers the server sends", VpnFieldKind::Check, kAllVpnProtocols, "0"},

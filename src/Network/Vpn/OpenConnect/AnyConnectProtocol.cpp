@@ -544,7 +544,7 @@ bool build_init_request(const ClientIdentity& client, StringView group_access, S
   return x.ok;
 }
 
-bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, StringView group_select, String* out) {
+bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, StringView group_select, String* out, StringView host_scan_token) {
   out->clear();
   XmlOut x{out};
   open_config_auth(x, "auth-reply");
@@ -568,6 +568,7 @@ bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, Str
   }
   x.raw("</auth>\n");
   if (!group.empty()) x.element("group-select", group);
+  if (!host_scan_token.empty()) x.element("host-scan-token", host_scan_token);
   x.raw("</config-auth>\n");
   return x.ok;
 }

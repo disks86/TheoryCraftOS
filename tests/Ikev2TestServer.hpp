@@ -23,8 +23,9 @@
 // INFORMATIONAL liveness checks and DELETE, EAP-TLS (RFC 5216 over the TLS 1.2 test server of OpenConnectTestTls.hpp, RFC 9190 over the
 // TLS 1.3 one of VpnTlsServer.hpp, fragmented both ways), and MOBIKE (RFC 4555: the client's address is believed only from
 // UPDATE_SA_ADDRESSES, whose NAT detection and COOKIE2 are answered; return routability checks of its own), redirects (RFC 5685: in
-// IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE or LZS (RFC 3173, RFC 2394, RFC 2395; LZS
-// here is a separate brute-force coder written from the RFC grammar, so that the client's is checked against another). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
+// IKE_SA_INIT, in IKE_AUTH, or an INFORMATIONAL while connected) and IPComp with DEFLATE, LZS or LZJH (RFC 3173, RFC 2394, RFC 2395,
+// RFC 3051; LZS and LZJH here are separate brute-force coders written from the RFC grammar and from ITU-T V.44, so that the client's
+// are checked against others). The server's own algorithms: AES-GCM-16 or AES-CBC with HMAC-SHA-256-128 for IKE, PRF
 // HMAC-SHA-256, groups 14, 19, 20 or 31, and AES-GCM-16, ChaCha20-Poly1305 or AES-CBC for ESP. Additional key exchanges (RFC 9370:
 // ML-KEM, which this end encapsulates to, or a group) run in IKE_INTERMEDIATE exchanges (RFC 9242) whose IntAuth chain the AUTH
 // payloads cover; it can also answer without IKE_INTERMEDIATE, leave the choices out, or tamper with them.
@@ -33,6 +34,7 @@
 #include "OpenConnectTestTls.hpp"
 #include "VpnInnerEapTls.hpp"
 #include "VpnTlsServer.hpp"
+#include "VpnDhcpServer.hpp"
 #include "Network/Vpn/StreamPipe.hpp"
 #include "Network/Vpn/Ipsec/IpsecIdentity.hpp"
 #include "Network/Vpn/MsChapV2.hpp"
@@ -213,8 +215,8 @@ struct Ikev2ServerConfig {
   bool redirect_bad_nonce = false;     // IKE_SA_INIT: a nonce that is not the client's
   // IPComp
   bool ipcomp = false;                 // accept IPCOMP_SUPPORTED
-  std::vector<uint8_t> ipcomp_transforms = {2, 3};   // what this end takes, best first (2 DEFLATE, 3 LZS)
-  bool ipcomp_answer_unoffered = false;              // answer with transform 4 (LZJH), whatever was offered
+  std::vector<uint8_t> ipcomp_transforms = {2, 3};   // what this end takes, best first (2 DEFLATE, 3 LZS, 4 LZJH)
+  bool ipcomp_answer_unoffered = false;              // answer with transform 1 (OUI), whatever was offered
   bool ipcomp_compress = true;         // compress what goes to the client (else only decompress)
   // Additional key exchanges (RFC 9370) in IKE_INTERMEDIATE (RFC 9242)
   std::vector<uint16_t> addke;         // what this end wants for ADDKE1, ADDKE2, ...: 35..37 ML-KEM, a group, 0 NONE (a type it does not name: NONE)
@@ -261,6 +263,7 @@ class Ikev2Server {
   // IKE over TCP: connections accepted, messages and packets over them, a connection that did not start with "IKETCP", UDP messages
   // that came while UDP was blocked, keepalives seen over TCP.
   int tcp_connections = 0, tcp_ike_in = 0, tcp_esp_in = 0, udp_blocked = 0;
+  vpntest::DhcpInformServer* dhcp = nullptr;   // answers the client's DHCPINFORM (null: it goes to the network behind, unanswered)
   bool tcp_bad_prefix = false;
   size_t sa_init_bytes = 0;   // the size of the last IKE_SA_INIT request answered
   std::vector<uint16_t> sa_init_groups;   // the groups (transform type 4) the last IKE_SA_INIT offered
@@ -467,6 +470,8 @@ class Ikev2Server {
       Bytes compressed;
       if (current_->transform == 3) {
         compressed = lzs_encode(bytes(packet));
+      } else if (current_->transform == 4) {
+        compressed = lzjh_encode(bytes(packet));
       } else {
         ByteBuffer z(bed_.lan.alloc);
         if (media::deflate(packet, &z, 6, bed_.lan.alloc, true)) compressed.assign(z.view().data(), z.view().data() + z.size());
@@ -795,7 +800,7 @@ class Ikev2Server {
   Bytes ipcomp_notify(uint16_t cpi, uint8_t transform) const {
     Bytes n{0, 0, 0x40, 0x03};
     w16(n, cpi);
-    n.push_back(cfg_.ipcomp_answer_unoffered ? 4 : transform);
+    n.push_back(cfg_.ipcomp_answer_unoffered ? 1 : transform);
     return n;
   }
 
@@ -887,6 +892,193 @@ class Ikev2Server {
       for (size_t k = 0; k < length; ++k) out->push_back((*out)[out->size() - offset]);
     }
     return false;
+  }
+
+  // ---- LZJH (RFC 3051: ITU-T V.44 in its packet method, Annex B.1: 1525 codewords, strings of at most 255), written separately from the
+  // client's: the encoder keeps only the decoder's string collection (6.2.2) and at each position takes, by brute force, the longest
+  // string of it that matches (instead of walking the encoder's node tree of 6.2.1); the decoder follows the rules of 6.4.1 and Table 2
+  // one by one, reading bit by bit. Both make the strings in the same order, which is all the two ends must agree on.
+  struct LzjhString {
+    size_t end, length;   // the last character's position in the history, the length
+  };
+  static Bytes lzjh_encode(const Bytes& in) {
+    Bytes out;
+    size_t bit_count = 0;
+    auto put = [&](uint32_t v, int k) {   // least significant bit first (6.6)
+      for (int i = 0; i < k; ++i, ++bit_count) {
+        if (bit_count % 8 == 0) out.push_back(0);
+        out.back() |= static_cast<uint8_t>(((v >> i) & 1) << (bit_count % 8));
+      }
+    };
+    std::vector<LzjhString> strings(4);   // codewords 0-3 are the control codes
+    int c2 = 6, c5 = 7;
+    bool after_codeword = false;
+    auto control = [&](uint32_t code) {
+      put(1, 1);
+      put(code, c2);
+      after_codeword = false;
+    };
+    // The previous code: 0 none, 1 an ordinal or a codeword of string `prev` (the next ordinal or codeword makes it one longer), 2 an
+    // extension.
+    int prev_kind = 0;
+    LzjhString prev{0, 0};
+    for (size_t i = 0; i < in.size();) {
+      // The string the code at i makes (Table 2), made now: the encoder may use it at once (the decoder then sees codeword C1).
+      if (prev_kind == 1 && prev.length < 255 && strings.size() < 1525) strings.push_back({i, prev.length + 1});
+      size_t best = 0, best_length = 0;
+      for (size_t w = 4; w < strings.size(); ++w) {
+        const LzjhString& s = strings[w];
+        if (s.length <= best_length || s.length > in.size() - i) continue;
+        size_t k = 0;
+        while (k < s.length && in[s.end + 1 - s.length + k] == in[i + k]) ++k;
+        if (k == s.length) best = w, best_length = k;
+      }
+      if (!best) {
+        if (in[i] > 127 && c5 == 7) control(2), c5 = 8;   // STEPUP (7.11.1)
+        put(0, after_codeword ? 2 : 1);
+        put(in[i], c5);
+        after_codeword = false;
+        prev_kind = 1;
+        prev = {i, 1};
+        ++i;
+        continue;
+      }
+      while (best >= (size_t{1} << c2)) control(2), ++c2;   // STEPUP (7.11.2)
+      put(1, 1);
+      put(static_cast<uint32_t>(best), c2);
+      after_codeword = true;
+      const LzjhString s = strings[best];
+      i += s.length;
+      // Extension: what followed the string where it was made, while it matches, up to a string of 255.
+      size_t k = 0;
+      while (s.length + k < 255 && i + k < in.size() && in[s.end + 1 + k] == in[i + k]) ++k;
+      if (k == 0) {
+        prev_kind = 1;
+        prev = s;
+        continue;
+      }
+      put(0, 1);
+      put(1, 1);
+      if (k == 1) {
+        put(1, 1);
+      } else if (k <= 4) {
+        put(0, 1), put(static_cast<uint32_t>(k - 1), 2);
+      } else if (k <= 12) {
+        put(0, 1), put(0, 2), put(0, 1), put(static_cast<uint32_t>(k - 5), 3);
+      } else {
+        put(0, 1), put(0, 2), put(1, 1), put(static_cast<uint32_t>(k - 13), 8);
+      }
+      after_codeword = false;
+      if (strings.size() < 1525) strings.push_back({i + k - 1, s.length + k});
+      prev_kind = 2;
+      i += k;
+    }
+    control(1);   // FLUSH, then zero bits to the octet (the last byte's unused bits are 0 already)
+    return out;
+  }
+  static bool lzjh_decode(const Bytes& in, Bytes* out) {
+    out->clear();
+    size_t at = 0;
+    bool ok = true;
+    auto get = [&](int k) {
+      uint32_t v = 0;
+      for (int i = 0; i < k; ++i, ++at) {
+        if (at >= in.size() * 8) {
+          ok = false;
+          return 0u;
+        }
+        v |= ((in[at / 8] >> (at % 8)) & 1u) << i;
+      }
+      return v;
+    };
+    std::vector<LzjhString> strings(4);
+    int c2 = 6, c5 = 7;
+    enum { kNone, kOrdinal, kCodeword, kExtension } prev_kind = kNone;
+    LzjhString prev{0, 0};   // the previous ordinal's or codeword's string
+    bool after_codeword = false;
+    for (bool first = true;; first = false) {
+      // A STEPUP applies to whichever code follows it (7.11.1, 7.11.2).
+      bool stepup = false;
+      int prefix;
+      for (;;) {
+        prefix = static_cast<int>(get(1));
+        if (!ok) return false;
+        if (stepup) {
+          if (prefix == 1) {
+            if (++c2 > 11) return false;
+          } else {
+            if (c5 == 8) return false;
+            c5 = 8;
+          }
+          stepup = false;
+        }
+        if (prefix == 0) break;
+        const uint32_t value = get(c2);
+        const bool was_first = first;
+        first = false;
+        if (!ok) return false;
+        if (value == 2) {
+          stepup = true;
+          after_codeword = false;
+          continue;
+        }
+        if (value == 1) return true;   // FLUSH: the rest is padding (RFC 3051 2.3)
+        if (value == 0) {              // ETM: in the first byte only, the original data follows (Annex B)
+          if (!was_first) return false;
+          out->assign(in.begin() + static_cast<long>((at + 7) / 8), in.end());
+          return true;
+        }
+        if (value == 3) {              // REINIT
+          strings.resize(4);
+          c2 = 6, c5 = 7;
+          prev_kind = kNone;
+          after_codeword = false;
+          continue;
+        }
+        // A codeword (6.4.1 rules 2 to 4, 6).
+        const size_t c1 = strings.size();
+        if (value > c1) return false;
+        const bool appends = (prev_kind == kOrdinal || prev_kind == kCodeword) && prev.length < 255 && c1 < 1525;
+        if (value == c1) {
+          if (!appends) return false;
+          const size_t start = out->size(), from = prev.end + 1 - prev.length;
+          for (size_t k = 0; k < prev.length; ++k) out->push_back((*out)[from + k]);
+          out->push_back((*out)[from]);
+          strings.push_back({start, prev.length + 1});
+          prev = strings[value];
+        } else {
+          const LzjhString s = strings[value];
+          if (appends) strings.push_back({out->size(), prev.length + 1});
+          for (size_t k = 0; k < s.length; ++k) out->push_back((*out)[s.end + 1 - s.length + k]);
+          prev = s;
+        }
+        prev_kind = kCodeword;
+        after_codeword = true;
+      }
+      if (after_codeword && get(1) == 1) {
+        // A string extension (6.4.1 rule 5) of the previous codeword's string.
+        size_t n;
+        if (get(1) == 1) n = 1;
+        else if (const uint32_t two = get(2); two != 0) n = two + 1;
+        else if (get(1) == 0) n = get(3) + 5;
+        else n = get(8) + 13;
+        if (!ok || prev.length + n > 255) return false;
+        for (size_t k = 0; k < n; ++k) out->push_back((*out)[prev.end + 1 + k]);
+        if (strings.size() < 1525) strings.push_back({out->size() - 1, prev.length + n});
+        prev_kind = kExtension;
+        after_codeword = false;
+        continue;
+      }
+      // An ordinal (6.4.1 rule 1).
+      const uint32_t ordinal = get(c5);
+      if (!ok) return false;
+      if ((prev_kind == kOrdinal || prev_kind == kCodeword) && prev.length < 255 && strings.size() < 1525)
+        strings.push_back({out->size(), prev.length + 1});
+      out->push_back(static_cast<uint8_t>(ordinal));
+      prev_kind = kOrdinal;
+      prev = {out->size() - 1, 1};
+      after_codeword = false;
+    }
   }
 
  private:
@@ -2836,6 +3028,8 @@ class Ikev2Server {
         bool ok = c->cpi_in && payload.size() >= 4 && r16(&payload[2]) == c->cpi_in;
         if (ok && c->transform == 3) {
           ok = lzs_decode(Bytes(payload.begin() + 4, payload.end()), &plain);
+        } else if (ok && c->transform == 4) {
+          ok = lzjh_decode(Bytes(payload.begin() + 4, payload.end()), &plain);
         } else if (ok) {
           ByteBuffer out(bed_.lan.alloc);
           ok = media::inflate(ConstByteView(payload.data() + 4, payload.size() - 4), &out, 65535, true);
@@ -2848,6 +3042,13 @@ class Ikev2Server {
         ++ipcomp_in;
         next = payload[0];
         payload = plain;
+      }
+      if (next == 4 && dhcp) {   // (RRAS's DHCP Relay Agent: a DHCPINFORM from the client is answered through the tunnel)
+        std::vector<uint8_t> answer;
+        if (dhcp->handle(payload.data(), payload.size(), &answer)) {
+          if (!answer.empty()) send_packet(ConstByteView(answer.data(), answer.size()));
+          return;
+        }
       }
       if (next == 4 || next == 41) bed_.tunnel_b.deliver(view(payload));
       return;

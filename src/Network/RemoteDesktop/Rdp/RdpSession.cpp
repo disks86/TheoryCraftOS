@@ -19,8 +19,13 @@
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
 #include "Network/RemoteDesktop/RemoteKeys.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRedirection.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Utf16.hpp"
@@ -38,8 +43,14 @@ constexpr uint8_t kMcsErectDomainRequest = 1, kMcsDisconnectUltimatum = 8, kMcsA
                   kMcsChannelJoinRequest = 14, kMcsChannelJoinConfirm = 15, kMcsSendDataRequest = 25, kMcsSendDataIndication = 26;
 constexpr uint16_t kMcsUserBase = 1001;
 
-// Security header flags (2.2.8.1.1.2.1).
-constexpr uint16_t kSecInfoPacket = 0x0040, kSecLicensePacket = 0x0080, kSecEncrypt = 0x0008, kSecRedirection = 0x0400;
+// Negotiation failure codes (2.2.1.2.2).
+constexpr uint32_t kSslRequiredByServer = 1, kSslNotAllowedByServer = 2, kSslCertNotOnServer = 3, kHybridRequiredByServer = 5, kSslWithUserAuthRequired = 6;
+
+// Client Cluster Data flags (2.2.1.3.5): redirection supported, version 6, and the redirected session's identifier.
+constexpr uint32_t kRedirectionSupported = 0x00000001, kRedirectedSessionIdValid = 0x00000002, kRedirectionVersion6 = 0x05 << 2;
+
+// The pauses before the attempts of an automatic reconnection.
+constexpr uint32_t kReconnectDelaysMs[RdpSession::kMaxReconnectAttempts] = {0, 1000, 2000, 4000, 8000};
 
 // Share control PDU types (2.2.8.1.1.1.1), with TS_PROTOCOL_VERSION in the high bits.
 constexpr uint16_t kPduDemandActive = 1, kPduConfirmActive = 3, kPduDeactivateAll = 6, kPduData = 7, kPduServerRedirect = 10, kProtocolVersion = 0x10;
@@ -53,7 +64,7 @@ constexpr uint8_t kPdu2Update = 2, kPdu2Control = 20, kPdu2Pointer = 27, kPdu2In
 // Capability set types (2.2.1.13.1.1.1).
 constexpr uint16_t kCapGeneral = 1, kCapBitmap = 2, kCapOrder = 3, kCapBitmapCache = 4, kCapControl = 5, kCapActivation = 7, kCapPointer = 8, kCapShare = 9,
                    kCapColorCache = 10, kCapSound = 12, kCapInput = 13, kCapFont = 14, kCapBrush = 15, kCapGlyphCache = 16, kCapOffscreenCache = 17,
-                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27;
+                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27, kCapSurfaceCommands = 28, kCapBitmapCodecs = 29;
 
 // General capability extraFlags, input flags.
 constexpr uint16_t kFastPathOutput = 0x0001, kLongCredentials = 0x0004, kEncSaltedChecksum = 0x0010, kNoBitmapCompressionHeader = 0x0400;
@@ -79,7 +90,7 @@ constexpr uint16_t kSlowInputSync = 0, kSlowInputScancode = 4, kSlowInputUnicode
 constexpr uint16_t kKbdExtended = 0x0100, kKbdExtended1 = 0x0200, kKbdRelease = 0x8000;
 
 // Virtual channels.
-constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10, kChannelCompressed = 0x00200000;
+constexpr uint32_t kChannelFirst = 0x01, kChannelLast = 0x02, kChannelShowProtocol = 0x10;
 constexpr uint32_t kChannelChunk = 1600;
 constexpr uint32_t kClipChannelOptions = 0x80000000u | 0x40000000u | 0x00800000u | 0x00200000u;   // INITIALIZED | ENCRYPT_RDP | COMPRESS_RDP | SHOW_PROTOCOL
 
@@ -178,6 +189,18 @@ bool capability(ByteBuffer* out, uint16_t type, uint32_t* count, Body&& body) {
   return patch_le16(out, at + 2, static_cast<uint32_t>(out->size() - at));
 }
 
+// The security text of Standard RDP Security.
+const char* standard_security_text(uint32_t method, uint32_t level) {
+  if (method == kEncryptionNone) return "Standard RDP Security, not encrypted";
+  const bool low = level == kLevelLow;
+  switch (method) {
+    case kEncryption40Bit: return low ? "Standard RDP Security (RC4 40-bit, only what this computer sends)" : "Standard RDP Security (RC4 40-bit)";
+    case kEncryption56Bit: return low ? "Standard RDP Security (RC4 56-bit, only what this computer sends)" : "Standard RDP Security (RC4 56-bit)";
+    case kEncryption128Bit: return low ? "Standard RDP Security (RC4 128-bit, only what this computer sends)" : "Standard RDP Security (RC4 128-bit)";
+    default: return low ? "Standard RDP Security (FIPS: Triple DES, only what this computer sends)" : "Standard RDP Security (FIPS: Triple DES)";
+  }
+}
+
 uint64_t unix_to_filetime(void* context) {
   const auto* env = static_cast<const SessionEnvironment*>(context);
   const uint64_t seconds = env->unix_seconds ? env->unix_seconds(env->clock_context) : 0;
@@ -219,8 +242,46 @@ struct RdpSession::Clipboard {
   uint32_t asked_format = 0;
 };
 
+// Standard RDP Security of one connection (MS-RDPBCGR 5.3).
+struct RdpSession::StandardSecurity {
+  explicit StandardSecurity(allocators::IAllocator& allocator) : certificate(allocator) {}
+  uint32_t method = kEncryptionNone, level = kLevelNone;
+  uint8_t client_random[kRandomBytes] = {}, server_random[kRandomBytes] = {};
+  ByteBuffer certificate;     // as the server sent it
+  ServerKey key;
+  RdpSecurity crypto;
+  bool header = false;        // every slow-path PDU has a security header (encryption is on)
+  bool salted = false;        // this end signs with the salted MAC (both ends support it)
+  bool license_encrypt = false;   // the server takes encrypted licensing PDUs (SEC_LICENSE_ENCRYPT_CS)
+  void reset() {
+    method = kEncryptionNone;
+    level = kLevelNone;
+    for (uint8_t& b : client_random) b = 0;
+    for (uint8_t& b : server_random) b = 0;
+    certificate.clear();
+    crypto.wipe();
+    header = salted = license_encrypt = false;
+  }
+};
+
+// What carries over from one connection to the next: the redirection being followed, the auto-reconnect cookie.
+struct RdpSession::Links {
+  explicit Links(allocators::IAllocator& allocator) : pending(allocator), active(allocator), targets(allocator), sent_token(allocator) {}
+  Redirection pending;        // the Server Redirection PDU just received
+  Redirection active;         // the one this connection follows (its routing token, session, credentials)
+  bool redirected = false;    // `active` is in use
+  List<String> targets;       // the servers to try for it, in order, and the one being tried
+  uint64_t target_index = 0;
+  AutoReconnectCookie cookie;
+  bool reconnecting = false;  // this connection is an attempt of an automatic reconnection
+  ByteBuffer sent_token;      // the routing token this connection's X.224 Connection Request carried
+};
+
 RdpSession::RdpSession(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host)
-    : RemoteSession(allocator, Protocol::Rdp, environment, host), pdu_buffer_(allocator), bitmap_(allocator), fragments_(allocator) {}
+    : RemoteSession(allocator, Protocol::Rdp, environment, host), pdu_buffer_(allocator), decrypted_(allocator), bitmap_(allocator), fragments_(allocator) {}
+
+uint32_t RdpSession::encryption_method() const { return standard_ ? standard_->method : 0; }
+uint32_t RdpSession::encryption_level() const { return standard_ ? standard_->level : 0; }
 
 RdpSession::~RdpSession() {
   disconnect();
@@ -270,7 +331,12 @@ void RdpSession::protocol_main() {
   caps_ = UniquePointer<Capabilities>::make(allocator());
   pointers_ = UniquePointer<PointerCache>::make(allocator(), allocator());
   clipboard_ = UniquePointer<Clipboard>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_) [[unlikely]] {
+  bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  channel_bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
+  surface_ = UniquePointer<SurfaceCommands>::make(allocator(), allocator());
+  standard_ = UniquePointer<StandardSecurity>::make(allocator(), allocator());
+  links_ = UniquePointer<Links>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_ || !standard_ || !links_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -279,45 +345,206 @@ void RdpSession::protocol_main() {
       fail(SessionError::OutOfMemory);
       return;
     }
+  uint32_t redirections = 0, attempts = 0;
+  for (;;) {
+    const Outcome outcome = connect_and_run();
+    if (outcome == Outcome::Redirect) {
+      // MS-RDPBCGR 2.2.13: the session is on another server (or the same one, reached with the routing token).
+      if (ever_activated_) redirections = 0;   // (a session was reached in between: not a loop)
+      if (++redirections > kMaxRedirections) [[unlikely]] {
+        fail(SessionError::ServerDenied, "The computer sent the session on to another computer too many times.");
+        return;
+      }
+      ++redirection_count_;
+      if (!clear_failure() || !apply_redirection()) return;
+      attempts = 0;
+      continue;
+    }
+    if (outcome == Outcome::Lost && attempts < kMaxReconnectAttempts) {
+      // MS-RDPBCGR 5.5: the connection broke; the session is still on the server, and the cookie gets this end back into it.
+      if (ever_activated_) attempts = 0;   // (it was up again after the last attempt: a new series)
+      links_->reconnecting = true;
+      set_reconnecting(true);
+      set_state(SessionState::Reconnecting);
+      if (!clear_failure()) return;
+      if (!pause_ms(kReconnectDelaysMs[attempts++])) {
+        fail(SessionError::Cancelled);
+        return;
+      }
+      ++reconnection_count_;
+      continue;
+    }
+    set_reconnecting(false);
+    return;
+  }
+}
+
+void RdpSession::reset_connection() {
+  selected_protocol_ = 0;
+  server_version_ = 0;
+  error_info_ = 0;
+  user_channel_ = 0;
+  io_channel_ = 1003;
+  message_channel_ = 0;
+  clip_channel_ = 0;
+  server_channel_ = 0x03EA;
+  share_id_ = 0;
+  buttons_ = 0;
+  activated_ = deactivated_ = suppressed_ = false;
+  ever_activated_ = ultimatum_ = redirect_ = lost_ = false;
+  in_fragments_ = false;
+  fragments_.clear();
+  license_ = UniquePointer<RdpLicensing>();
+  standard_->reset();
+  bulk_->reset();
+  channel_bulk_->reset();
+  surface_->reset();
+  *caps_ = Capabilities();
+  for (auto& e : pointers_->entries) e.valid = false;
+  Clipboard& c = *clipboard_;
+  c.incoming.clear();
+  c.ready = c.long_names = c.asked = false;
+}
+
+bool RdpSession::network_failure() const {
+  const SessionError error = pending_error();
+  return error == SessionError::ConnectionLost || error == SessionError::ServerClosed || error == SessionError::Unreachable;
+}
+
+RdpSession::Outcome RdpSession::connect_and_run() {
+  reset_connection();
   // A password refused by CredSSP is asked for again and the connection made anew (CredSSP has no second try on one connection).
   for (uint32_t attempt = 0;; ++attempt) {
     const Step step = connect_secure();
     if (step == Step::Done) break;
-    if (step == Step::Failed || attempt >= 4) return;
-    if (!ask_credentials(CredentialFields::DomainUserAndPassword, true) || !clear_failure()) return;
+    if (step == Step::Downgrade) {   // (the server allows only Standard RDP Security: a new connection that offers only it)
+      if (!clear_failure()) return Outcome::Ended;
+      reset_connection();
+      continue;
+    }
+    if (step == Step::Failed) {
+      // A target of a redirection that cannot be reached: the next of its addresses.
+      Links& l = *links_;
+      if (pending_error() == SessionError::Unreachable && l.redirected && l.target_index + 1 < l.targets.count() && !cancelled()) {
+        ++l.target_index;
+        if (!clear_failure() || !set_target(l.targets[l.target_index].view(), target_port())) [[unlikely]] return Outcome::Ended;
+        reset_connection();
+        continue;
+      }
+      return l.reconnecting && network_failure() && !cancelled() && l.cookie.valid ? Outcome::Lost : Outcome::Ended;
+    }
+    if (attempt >= 4) return Outcome::Ended;
+    if (!ask_credentials(CredentialFields::DomainUserAndPassword, true) || !clear_failure()) return Outcome::Ended;
+    links_->active.flags &= ~(kLbPassword | kLbPasswordIsPkEncrypted);   // (the user's password now, not the one a redirection gave)
+    reset_connection();
   }
-  if (!mcs_connect() || !attach_and_join() || !send_client_info() || !licensing()) return;
-  set_state(SessionState::Starting);
-  if (!run()) return;
+  const bool ok = mcs_connect() && attach_and_join() && security_exchange() && send_client_info() && licensing();
+  if (ok) {
+    set_state(SessionState::Starting);
+    (void)run();
+  }
+  if (redirect_ && !cancelled()) return Outcome::Redirect;
+  if (lost_ && !cancelled()) return Outcome::Lost;
+  // (an attempt of a reconnection that broke before the session was reached: another attempt)
+  if (!ok && links_->reconnecting && network_failure() && !cancelled() && links_->cookie.valid) return Outcome::Lost;
+  return Outcome::Ended;
 }
 
 RdpSession::Step RdpSession::connect_secure() {
   if (!open_connection()) return Step::Failed;
-  if (!negotiate()) return Step::Failed;
+  bool downgrade = false;
+  if (!negotiate(&downgrade)) return downgrade ? Step::Downgrade : Step::Failed;
+  if (selected_protocol_ == kProtocolRdp) return Step::Done;   // (Standard RDP Security: the security exchange follows the channel joins)
   if (!start_tls("rdp")) return Step::Failed;
   if (selected_protocol_ == kProtocolHybrid || selected_protocol_ == kProtocolHybridEx) return authenticate_nla();
+  if (selected_protocol_ == kProtocolRdstls) return authenticate_rdstls();
   String security(allocator());
   if (security.assign(tls() && tls()->protocol_version() == 0x0304 ? "TLS 1.3" : "TLS 1.2")) set_security(security.view());
   return Step::Done;
 }
 
-bool RdpSession::negotiate() {
-  // X.224 Connection Request (2.2.1.1): the cookie with the user name, as mstsc sends it, and the RDP Negotiation Request.
-  ByteBuffer cr(allocator());
-  StringView cookie_user = settings().user;
-  const uint64_t slash = cookie_user.rfind('\\');
-  if (slash != StringView::npos) cookie_user = cookie_user.substr(slash + 1);
-  bool ok = cr.put8(0) /* LI, patched */ && cr.put8(0xE0) && cr.put16(0) && cr.put16(0) && cr.put8(0);
-  if (!cookie_user.empty()) {
-    ok = ok && cr.append(text_bytes("Cookie: mstshash="));
-    uint32_t n = 0;
-    for (char c : cookie_user) {   // (printable ASCII only: the cookie ends at CR LF)
-      if (n++ >= 9) break;
-      ok = ok && cr.put8(static_cast<uint8_t>(c > 0x20 && c < 0x7F ? c : '_'));
-    }
-    ok = ok && cr.put8('\r') && cr.put8('\n');
+RdpSession::Step RdpSession::authenticate_rdstls() {
+  // MS-RDPBCGR 5.4.5.3: the server's capabilities, the credentials the broker gave, the server's answer.
+  set_state(SessionState::Authenticating);
+  uint8_t capabilities[kRdstlsCapabilitiesSize];
+  if (!read(ByteView(capabilities, sizeof capabilities))) return Step::Failed;
+  if (!rdstls_parse_capabilities(ConstByteView(capabilities, sizeof capabilities))) [[unlikely]] {
+    fail(SessionError::Protocol, "the RDSTLS capabilities are not valid");
+    return Step::Failed;
   }
-  ok = ok && cr.put8(kNegRequest) && cr.put8(0) && cr.put16(8) && cr.put32(kProtocolSsl | kProtocolHybrid | kProtocolHybridEx);
+  const Redirection& r = links_->active;
+  StringView user = (r.flags & kLbUserName) ? r.user.view() : credentials().user.view();
+  StringView domain = (r.flags & kLbDomain) ? r.domain.view() : credentials().domain.view();
+  const uint64_t slash = user.find('\\');
+  if (domain.empty() && slash != StringView::npos) {
+    domain = user.first(slash);
+    user = user.substr(slash + 1);
+  }
+  ByteBuffer request(allocator());
+  if (!rdstls_write_password_request(r, user, domain, &request)) [[unlikely]] {
+    fail(SessionError::OutOfMemory);
+    return Step::Failed;
+  }
+  if (!write(request.view())) return Step::Failed;
+  uint8_t response[kRdstlsResponseSize];
+  if (!read(ByteView(response, sizeof response))) return Step::Failed;
+  uint32_t result = 0;
+  if (!rdstls_parse_response(ConstByteView(response, sizeof response), &result)) [[unlikely]] {
+    fail(SessionError::Protocol, "the RDSTLS answer is not valid");
+    return Step::Failed;
+  }
+  if (result != kRdstlsSuccess) {
+    switch (result) {
+      case kRdstlsLogonFailure: fail(SessionError::AuthenticationFailed, "The computer the session was sent to did not accept the sign-in it was given."); break;
+      case kRdstlsAccessDenied: fail(SessionError::ServerDenied, "The user is not allowed to connect to the computer the session was sent to."); break;
+      case kRdstlsInvalidLogonHours: fail(SessionError::ServerDenied, "The user may not sign in at this time."); break;
+      case kRdstlsPasswordExpired:
+      case kRdstlsPasswordMustChange: fail(SessionError::ServerDenied, "The user's password has expired and must be changed."); break;
+      case kRdstlsAccountDisabled: fail(SessionError::ServerDenied, "The user's account is disabled."); break;
+      case kRdstlsAccountLockedOut: fail(SessionError::ServerDenied, "The user's account is locked."); break;
+      default: fail(SessionError::ServerDenied, "The computer the session was sent to refused the sign-in."); break;
+    }
+    return Step::Failed;
+  }
+  String security(allocator());
+  if (security.assign(tls() && tls()->protocol_version() == 0x0304 ? "TLS 1.3, RDSTLS" : "TLS 1.2, RDSTLS")) set_security(security.view());
+  return Step::Done;
+}
+
+bool RdpSession::negotiate(bool* downgrade) {
+  *downgrade = false;
+  // X.224 Connection Request (2.2.1.1): the routing token a redirection gave, or the cookie with the user name as mstsc sends it; then the
+  // RDP Negotiation Request.
+  const Links& l = *links_;
+  ByteBuffer cr(allocator());
+  bool ok = cr.put8(0) /* LI, patched */ && cr.put8(0xE0) && cr.put16(0) && cr.put16(0) && cr.put8(0);
+  links_->sent_token.clear();
+  if (l.redirected && (l.active.flags & kLbLoadBalanceInfo) && l.active.load_balance_info.size()) {
+    const ConstByteView token = l.active.load_balance_info.view();
+    ok = ok && cr.append(token);
+    const bool terminated = token.size() >= 2 && token[token.size() - 2] == '\r' && token[token.size() - 1] == '\n';
+    if (!terminated) ok = ok && cr.put8('\r') && cr.put8('\n');
+    ok = ok && links_->sent_token.append(terminated ? token.first(token.size() - 2) : token);
+  } else {
+    StringView cookie_user = credentials().user.view();
+    const uint64_t slash = cookie_user.rfind('\\');
+    if (slash != StringView::npos) cookie_user = cookie_user.substr(slash + 1);
+    if (!cookie_user.empty()) {
+      ok = ok && cr.append(text_bytes("Cookie: mstshash="));
+      uint32_t n = 0;
+      for (char c : cookie_user) {   // (printable ASCII only: the cookie ends at CR LF)
+        if (n++ >= 9) break;
+        ok = ok && cr.put8(static_cast<uint8_t>(c > 0x20 && c < 0x7F ? c : '_'));
+      }
+      ok = ok && cr.put8('\r') && cr.put8('\n');
+    }
+  }
+  // TLS, CredSSP and CredSSP with the early authorization result; RDSTLS for the encrypted password of a redirection; nothing more (Standard
+  // RDP Security) for a server that allows only that. Standard RDP Security is never offered next to the others: a server that can do TLS
+  // should not be able to pick the weaker protocol.
+  const bool rdstls = l.redirected && (l.active.flags & kLbPassword) && (l.active.flags & kLbPasswordIsPkEncrypted);
+  const uint32_t requested = rdp_only_ ? kProtocolRdp : kProtocolSsl | kProtocolHybrid | kProtocolHybridEx | (rdstls ? kProtocolRdstls : 0);
+  ok = ok && cr.put8(kNegRequest) && cr.put8(0) && cr.put16(8) && cr.put32(requested);
   if (!ok || cr.size() > 254 || !cr.patch8(0, static_cast<uint8_t>(cr.size() - 1))) [[unlikely]] return fail(SessionError::OutOfMemory);
   ByteBuffer tpkt(allocator());
   if (!tpkt.put8(3) || !tpkt.put8(0) || !put_be16(&tpkt, static_cast<uint32_t>(cr.size() + 4)) || !tpkt.append(cr.view())) [[unlikely]]
@@ -336,8 +563,10 @@ bool RdpSession::negotiate() {
   const uint8_t code = r.u8();
   if (!r.ok() || (code & 0xF0) != 0xD0 || li + 1u > pdu_buffer_.size()) [[unlikely]] return fail(SessionError::Protocol, "not an RDP server");
   if (!r.seek(7) || r.remaining() < 8) {
-    // No negotiation data: the server knows only Standard RDP Security.
-    return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
+    // No negotiation data: a server of RDP 4 or 5, which knows only Standard RDP Security (2.2.1.2: "the server MUST NOT send" a response it
+    // did not get a request for, and these ignore the request).
+    selected_protocol_ = kProtocolRdp;
+    return true;
   }
   const uint8_t type = r.u8();
   const uint8_t flags = r.u8();
@@ -347,21 +576,25 @@ bool RdpSession::negotiate() {
   if (!r.ok() || neg_length != 8) [[unlikely]] return fail(SessionError::Protocol, "the negotiation response is not valid");
   if (type == kNegFailure) {
     switch (value) {
-      case 1: return fail(SessionError::Unsupported, "The computer requires TLS, which it then refused.");
-      case 2: return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
-      case 3: return fail(SessionError::Unsupported, "The computer has no certificate for TLS.");
-      case 5: return fail(SessionError::Unsupported, "The computer requires Network Level Authentication, which it then refused.");
-      case 6: return fail(SessionError::Unsupported, "The computer requires TLS with a client certificate, which this program does not support.");
+      case kSslRequiredByServer: return fail(SessionError::Unsupported, "The computer requires TLS, which it then refused.");
+      case kSslNotAllowedByServer:
+        // The server allows only Standard RDP Security: connect again offering only it (2.2.1.2.2, 3.1.5.1.1).
+        if (!rdp_only_) {
+          rdp_only_ = true;
+          *downgrade = true;
+          return fail(SessionError::Unsupported, "The computer allows only Standard RDP Security.");
+        }
+        return fail(SessionError::Protocol, "the computer refused Standard RDP Security, which it asked for");
+      case kSslCertNotOnServer: return fail(SessionError::Unsupported, "The computer has no certificate for TLS.");
+      case kHybridRequiredByServer: return fail(SessionError::Unsupported, "The computer requires Network Level Authentication, which it then refused.");
+      case kSslWithUserAuthRequired: return fail(SessionError::Unsupported, "The computer requires TLS with a client certificate, which this program does not support.");
       default: return fail(SessionError::Unsupported, "The computer refused every security protocol offered.");
     }
   }
   if (type != kNegResponse) [[unlikely]] return fail(SessionError::Protocol, "the negotiation response is not valid");
-  if (value != kProtocolSsl && value != kProtocolHybrid && value != kProtocolHybridEx) {
-    if (value == kProtocolRdp)
-      return fail(SessionError::Unsupported, "The computer only offers the old Standard RDP Security, which this program does not support. Turn on TLS or Network Level Authentication on the computer.");
-    return fail(SessionError::Protocol, "the computer chose a security protocol that was not offered");
-  }
-  selected_protocol_ = value;
+  const bool offered = value == kProtocolRdp ? true : (value & requested) == value && (value == kProtocolSsl || value == kProtocolHybrid || value == kProtocolHybridEx || value == kProtocolRdstls);
+  if (!offered) [[unlikely]] return fail(SessionError::Protocol, "the computer chose a security protocol that was not offered");
+  selected_protocol_ = value;   // (PROTOCOL_RDP: the server picked Standard RDP Security over what was offered)
   return true;
 }
 
@@ -501,9 +734,13 @@ bool RdpSession::mcs_connect() {
          blocks.put_zeros(64) /* clientDigProductId */ && blocks.put8(6) /* CONNECTION_TYPE_LAN */ && blocks.put8(0) && blocks.put32(selected_protocol_);
     ok = ok && patch_le16(&blocks, at + 2, static_cast<uint32_t>(blocks.size() - at));
   }
-  // TS_UD_CS_CLUSTER: no redirection (it is not supported); TS_UD_CS_SEC: no Standard RDP Security methods (TLS protects the connection).
-  ok = ok && blocks.put16(0xC004) && blocks.put16(12) && blocks.put32(0) && blocks.put32(0);
-  ok = ok && blocks.put16(0xC002) && blocks.put16(12) && blocks.put32(0) && blocks.put32(0);
+  // TS_UD_CS_CLUSTER: redirection supported (version 6), and the session a redirection named; TS_UD_CS_SEC: the Standard RDP Security methods
+  // when the server picked it (with TLS none: TLS protects the connection).
+  const Links& l = *links_;
+  const bool session = l.redirected && l.active.session_id != 0;
+  ok = ok && blocks.put16(0xC004) && blocks.put16(12) && blocks.put32(kRedirectionSupported | kRedirectionVersion6 | (session ? kRedirectedSessionIdValid : 0)) &&
+       blocks.put32(session ? l.active.session_id : 0);
+  ok = ok && blocks.put16(0xC002) && blocks.put16(12) && blocks.put32(selected_protocol_ == kProtocolRdp ? kEncryptionAll : 0) && blocks.put32(0);
   if (s.clipboard && !s.view_only) {   // TS_UD_CS_NET: the clipboard's static channel
     ok = ok && blocks.put16(0xC003) && blocks.put16(20) && blocks.put32(1) && blocks.append(text_bytes("cliprdr")) && blocks.put8(0) && blocks.put32(kClipChannelOptions);
   }
@@ -563,9 +800,28 @@ bool RdpSession::parse_connect_response(ConstByteView data) {
   return parse_server_data(gcc.take(n));
 }
 
+bool RdpSession::parse_server_security(ByteReader& b, uint32_t method, uint32_t level) {
+  StandardSecurity& s = *standard_;
+  const bool known = method == kEncryptionNone || method == kEncryption40Bit || method == kEncryption56Bit || method == kEncryption128Bit || method == kEncryptionFips;
+  if (!known || level > kLevelFips || (method == kEncryptionNone) != (level == kLevelNone) || (level == kLevelFips && method != kEncryptionFips)) [[unlikely]]
+    return fail(SessionError::Protocol, "the computer chose a Standard RDP Security encryption that was not offered");
+  s.method = method;
+  s.level = level;
+  if (method == kEncryptionNone) return true;   // (no random and no certificate follow)
+  const uint32_t random_length = b.le32(), certificate_length = b.le32();
+  if (!b.ok() || random_length != kRandomBytes || certificate_length == 0) [[unlikely]] return fail(SessionError::Protocol, "the server security data is not valid");
+  const bool got_random = b.read_into(ByteView(s.server_random, kRandomBytes));
+  const ConstByteView certificate = b.take(certificate_length);
+  if (!got_random || !b.ok()) [[unlikely]] return fail(SessionError::Protocol, "the server security data is not valid");
+  s.certificate.clear();
+  if (!s.certificate.append(certificate)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!parse_server_certificate(s.certificate.view(), &s.key)) [[unlikely]] return fail(SessionError::Protocol, "the computer's Standard RDP Security certificate is not valid");
+  return true;
+}
+
 bool RdpSession::parse_server_data(ConstByteView blocks) {
   ByteReader r(blocks);
-  bool core = false, net = false;
+  bool core = false, net = false, security = false;
   while (r.remaining() >= 4) {
     const uint16_t type = r.le16();
     const uint16_t length = r.le16();
@@ -576,11 +832,16 @@ bool RdpSession::parse_server_data(ConstByteView blocks) {
         server_version_ = b.le32();
         core = b.ok();
         break;
-      case 0x0C02: {   // SC_SECURITY: with TLS there is no Standard RDP Security
+      case 0x0C02: {   // SC_SECURITY (2.2.1.4.3)
         const uint32_t method = b.le32();
         const uint32_t level = b.le32();
-        if (b.ok() && (method != 0 || level != 0)) [[unlikely]]
-          return fail(SessionError::Unsupported, "The computer wants Standard RDP Security encryption on top of TLS, which this program does not support.");
+        if (!b.ok()) [[unlikely]] return fail(SessionError::Protocol, "the server security data is not valid");
+        if (selected_protocol_ != kProtocolRdp) {   // (with TLS there is no Standard RDP Security)
+          if (method != 0 || level != 0) [[unlikely]] return fail(SessionError::Protocol, "the computer wants Standard RDP Security encryption on top of TLS");
+          break;
+        }
+        if (!parse_server_security(b, method, level)) return false;
+        security = true;
         break;
       }
       case 0x0C03: {   // SC_NET: the I/O channel and the static channels' numbers, in the order they were asked for
@@ -601,7 +862,35 @@ bool RdpSession::parse_server_data(ConstByteView blocks) {
         break;
     }
   }
-  if (!core || !net) [[unlikely]] return fail(SessionError::Protocol, "the server data is incomplete");
+  if (!core || !net || (selected_protocol_ == kProtocolRdp && !security)) [[unlikely]] return fail(SessionError::Protocol, "the server data is incomplete");
+  return true;
+}
+
+bool RdpSession::security_exchange() {
+  // MS-RDPBCGR 5.3.4: the client random, encrypted with the server's key, and then the session keys from both randoms.
+  if (selected_protocol_ != kProtocolRdp) return true;
+  StandardSecurity& s = *standard_;
+  if (s.method == kEncryptionNone) {   // (the server encrypts nothing and sent no key: nothing to exchange)
+    set_security(standard_security_text(s.method, s.level));
+    return true;
+  }
+  // Nothing vouches for the key: the user is asked, as for a certificate nobody vouches for, unless it is known.
+  uint8_t fingerprint[32];
+  server_key_fingerprint(s.key, fingerprint);
+  // (remembered apart from the TLS certificate of the same server: the two are different keys, and one is not a change of the other)
+  if (!confirm_server_key("rdp-rsa", s.certificate.view(), fingerprint)) return false;
+  if (!environment().random->fill(ByteView(s.client_random, kRandomBytes))) [[unlikely]] return fail(SessionError::OutOfMemory, "no random numbers");
+  ByteBuffer secret(allocator());
+  if (!rsa_encrypt_little_endian(s.key, ConstByteView(s.client_random, kRandomBytes), *environment().random, &secret) || secret.size() > 0xFFFF) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  ByteBuffer pdu(allocator());
+  if (!pdu.put16(kSecExchangePacket | kSecLicenseEncrypt) || !pdu.put16(0) || !pdu.put32(static_cast<uint32_t>(secret.size())) || !pdu.append(secret.view())) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  if (!send_mcs_raw(io_channel_, pdu.view())) return false;
+  if (!s.crypto.establish(s.method, ConstByteView(s.client_random, kRandomBytes), ConstByteView(s.server_random, kRandomBytes))) [[unlikely]]
+    return fail(SessionError::Protocol, "the Standard RDP Security keys could not be made");
+  s.header = true;
+  set_security(standard_security_text(s.method, s.level));
   return true;
 }
 
@@ -647,7 +936,71 @@ bool RdpSession::join_channel(uint16_t channel) {
   return true;
 }
 
-bool RdpSession::send_mcs(uint16_t channel, ConstByteView payload) {
+bool RdpSession::send_mcs(uint16_t channel, ConstByteView payload, uint16_t flags) {
+  StandardSecurity& s = *standard_;
+  // A licensing PDU is encrypted only when the server said it takes them so (SEC_LICENSE_ENCRYPT_CS).
+  const bool encrypt = s.header && (flags != kSecLicensePacket || s.license_encrypt);
+  if (!encrypt) {
+    if (!flags) return send_mcs_raw(channel, payload);   // (no security header: TLS, or Standard RDP Security without encryption)
+    ByteBuffer pdu(allocator());
+    if (!pdu.put16(flags) || !pdu.put16(0) || !pdu.append(payload)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    return send_mcs_raw(channel, pdu.view());
+  }
+  // The non-FIPS (2.2.8.1.1.2.2) or FIPS (2.2.8.1.1.2.3) security header, then the data encrypted.
+  const bool salted = s.salted && !s.crypto.fips();
+  ByteBuffer pdu(allocator());
+  bool ok = pdu.put16(flags | kSecEncrypt | (salted ? kSecSecureChecksum : 0)) && pdu.put16(0);
+  if (s.crypto.fips()) ok = ok && pdu.put16(0x10) && pdu.put8(1) && pdu.put8(0);
+  const uint64_t signature_at = pdu.size();
+  ok = ok && pdu.put_zeros(RdpSecurity::kSignatureBytes) && pdu.append(payload);
+  uint8_t signature[RdpSecurity::kSignatureBytes];
+  uint8_t padding = 0;
+  if (!ok || !s.crypto.encrypt(&pdu, signature_at + RdpSecurity::kSignatureBytes, salted, signature, &padding)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  for (uint32_t i = 0; i < RdpSecurity::kSignatureBytes; ++i) ok = ok && pdu.patch8(signature_at + i, signature[i]);
+  if (s.crypto.fips()) ok = ok && pdu.patch8(7, padding);
+  const bool sent = ok && send_mcs_raw(channel, pdu.view());
+  pdu.writable_view().fill(0);
+  return sent || (!ok && fail(SessionError::OutOfMemory));
+}
+
+bool RdpSession::read_security_trailer(ByteReader& r, uint8_t signature[8], uint8_t* padding) {
+  *padding = 0;
+  if (standard_->crypto.fips()) {   // TS_FIPS_SECURITY_HEADER: length 0x10, version 1, the padding
+    const uint16_t length = r.le16();
+    const uint8_t version = r.u8();
+    *padding = r.u8();
+    if (!r.ok() || length != 0x10 || version != 1 || *padding > 7) [[unlikely]] return fail(SessionError::Protocol, "a FIPS security header that is not valid");
+  }
+  if (!r.read_into(ByteView(signature, RdpSecurity::kSignatureBytes))) [[unlikely]] return fail(SessionError::Protocol, "a security header that is too short");
+  return true;
+}
+
+bool RdpSession::decrypt_rest(ByteReader& r, const uint8_t signature[8], uint8_t padding, bool salted, ConstByteView* out) {
+  decrypted_.clear();
+  if (!decrypted_.append(r.rest())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  uint64_t length = 0;
+  if (!standard_->crypto.decrypt(decrypted_.writable_view(), signature, padding, salted, &length)) [[unlikely]]
+    return fail(SessionError::Protocol, "the data from the computer does not match its signature: it was changed on the way, or the keys do not match");
+  *out = decrypted_.view().first(length);
+  return true;
+}
+
+bool RdpSession::unwrap_security(ConstByteView* data, uint16_t* flags) {
+  ByteReader r(*data);
+  *flags = r.le16();
+  r.le16();   // flagsHi
+  if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a security header that is too short");
+  if (!(*flags & (kSecEncrypt | kSecRedirectionPacket))) {   // (a basic security header: ENCRYPTION_LEVEL_LOW, or a PDU the server sent in the clear)
+    *data = r.rest();
+    return true;
+  }
+  uint8_t signature[RdpSecurity::kSignatureBytes];
+  uint8_t padding = 0;
+  if (!read_security_trailer(r, signature, &padding)) return false;
+  return decrypt_rest(r, signature, padding, (*flags & kSecSecureChecksum) != 0, data);
+}
+
+bool RdpSession::send_mcs_raw(uint16_t channel, ConstByteView payload) {
   ByteBuffer pdu(allocator());
   if (!pdu.put8(kMcsSendDataRequest << 2) || !put_be16(&pdu, user_channel_ - kMcsUserBase) || !put_be16(&pdu, channel) || !pdu.put8(0x70) ||
       !per_length(&pdu, payload.size()) || !pdu.append(payload)) [[unlikely]]
@@ -656,7 +1009,7 @@ bool RdpSession::send_mcs(uint16_t channel, ConstByteView payload) {
 }
 
 bool RdpSession::send_client_info() {
-  // TS_INFO_PACKET (2.2.1.11.1.1) behind a basic security header that says SEC_INFO_PKT.
+  // TS_INFO_PACKET (2.2.1.11.1.1) behind a security header that says SEC_INFO_PKT (encrypted with Standard RDP Security).
   const Credentials& c = credentials();
   StringView user = c.user.view(), domain = c.domain.view();
   const uint64_t slash = user.find('\\');
@@ -664,19 +1017,28 @@ bool RdpSession::send_client_info() {
     domain = user.first(slash);
     user = user.substr(slash + 1);
   }
-  const bool autologon = !c.password.empty();
-  ByteBuffer strings(allocator());
+  // A redirection's password (LB_PASSWORD) goes back as the broker sent it: the password, or a cookie only the target can read.
+  const Links& l = *links_;
+  const bool cookie = l.redirected && (l.active.flags & kLbPassword) && l.active.password.size() >= 2;
+  const bool autologon = cookie || !c.password.empty();
   uint64_t domain_length = 0, user_length = 0, password_length = 0, shell_length = 0, dir_length = 0;
   ByteBuffer d(allocator()), u(allocator()), p(allocator()), sh(allocator()), wd(allocator());
-  if (!utf16_with_null(&d, domain, &domain_length) || !utf16_with_null(&u, user, &user_length) || !utf16_with_null(&p, autologon ? c.password.view() : StringView(), &password_length) ||
+  bool strings_ok = true;
+  if (cookie) {
+    const ConstByteView blob = l.active.password.view();
+    password_length = blob.size() - 2;
+    strings_ok = p.append(blob.first(password_length)) && p.put16(0);
+  }
+  if (!strings_ok || !utf16_with_null(&d, domain, &domain_length) || !utf16_with_null(&u, user, &user_length) ||
+      (!cookie && !utf16_with_null(&p, autologon ? c.password.view() : StringView(), &password_length)) ||
       !utf16_with_null(&sh, StringView(), &shell_length) || !utf16_with_null(&wd, StringView(), &dir_length)) [[unlikely]]
     return fail(SessionError::OutOfMemory);
   if (domain_length > 510 || user_length > 510 || password_length > 510) [[unlikely]] return fail(SessionError::Unsupported, "the user name, domain or password is too long");
   const uint32_t flags = 0x00000001 /* INFO_MOUSE */ | 0x00000002 /* DISABLECTRLALTDEL */ | (autologon ? 0x00000008u : 0u) /* AUTOLOGON */ | 0x00000010 /* UNICODE */ |
                          0x00000020 /* MAXIMIZESHELL */ | 0x00000040 /* LOGONNOTIFY */ | 0x00000100 /* ENABLEWINDOWSKEY */ | 0x00020000 /* MOUSE_HAS_WHEEL */ |
-                         0x00080000 /* NOAUDIOPLAYBACK */;
+                         0x00080000 /* NOAUDIOPLAYBACK */ | 0x00000080 /* COMPRESSION */ | (bulk::kTypeRdp61 << 9) /* PACKET_COMPR_TYPE_RDP61 */;
   ByteBuffer pdu(allocator());
-  bool ok = pdu.put16(kSecInfoPacket) && pdu.put16(0) && pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
+  bool ok = pdu.put32(0) /* CodePage */ && pdu.put32(flags) && pdu.put16(static_cast<uint32_t>(domain_length)) &&
             pdu.put16(static_cast<uint32_t>(user_length)) && pdu.put16(static_cast<uint32_t>(password_length)) && pdu.put16(0) && pdu.put16(0) && pdu.append(d.view()) &&
             pdu.append(u.view()) && pdu.append(p.view()) && pdu.append(sh.view()) && pdu.append(wd.view());
   // TS_EXTENDED_INFO_PACKET: the client's address and directory, the time zone (UTC), the performance flags.
@@ -689,11 +1051,19 @@ bool RdpSession::send_client_info() {
        put_utf16_field(&pdu, "Coordinated Universal Time", 64) && pdu.put_zeros(16) && pdu.put32(0);
   ok = ok && pdu.put32(0) /* clientSessionId */ &&
        pdu.put32(0x00000001 /* DISABLE_WALLPAPER */ | 0x00000002 /* DISABLE_FULLWINDOWDRAG */ | 0x00000004 /* DISABLE_MENUANIMATIONS */ |
-                 0x00000080 /* ENABLE_FONT_SMOOTHING */) &&
-       pdu.put16(0) /* cbAutoReconnectCookie */;
+                 0x00000080 /* ENABLE_FONT_SMOOTHING */);
+  // The auto-reconnect cookie's answer (ARC_CS_PRIVATE_PACKET) on an automatic reconnection: keyed with the cookie, over this connection's
+  // client random (zeros when there is none: TLS).
+  if (l.reconnecting && l.cookie.valid) {
+    static const uint8_t kNoRandom[kRandomBytes] = {};
+    const ConstByteView random = standard_->header ? ConstByteView(standard_->client_random, kRandomBytes) : ConstByteView(kNoRandom, kRandomBytes);
+    ok = ok && pdu.put16(kArcPacketBytes) && write_arc_client_packet(l.cookie, random, &pdu);
+  } else {
+    ok = ok && pdu.put16(0) /* cbAutoReconnectCookie */;
+  }
   p.writable_view().fill(0);
   if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
-  const bool sent = send_mcs(io_channel_, pdu.view());
+  const bool sent = send_mcs(io_channel_, pdu.view(), kSecInfoPacket);
   pdu.writable_view().fill(0);   // (the password)
   return sent;
 }
@@ -763,31 +1133,41 @@ bool RdpSession::handle_slow_path(const Pdu& pdu) {
   r.u8();     // dataPriority, segmentation
   uint32_t length = 0;
   if (!read_per_length(r, &length) || length > r.remaining()) [[unlikely]] return fail(SessionError::Protocol, "an MCS PDU that is too short");
-  const ConstByteView data = r.take(length);
-  if (channel == io_channel_) {
-    if (license_) {
-      ByteReader s(data);
-      const uint16_t flags = s.le16();
-      s.le16();
-      if (s.ok() && (flags & kSecLicensePacket)) {
-        if (flags & kSecEncrypt) [[unlikely]] return fail(SessionError::Unsupported, "encrypted licensing");
-        ByteBuffer reply(allocator());
-        const RdpLicensing::Result result = license_->receive(s.rest(), &reply);
-        if (result == RdpLicensing::Result::Failed) return fail(SessionError::Licensing, license_->error());
-        if (reply.size()) {
-          ByteBuffer pdu_out(allocator());
-          if (!pdu_out.put16(kSecLicensePacket) || !pdu_out.put16(0) || !pdu_out.append(reply.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
-          if (!send_mcs(io_channel_, pdu_out.view())) return false;
-        }
-        if (result == RdpLicensing::Result::Done) license_ = UniquePointer<RdpLicensing>();
-        return true;
-      }
-      license_ = UniquePointer<RdpLicensing>();   // (the server went on without licensing)
+  ConstByteView data = r.take(length);
+  // Standard RDP Security: every PDU on every channel has a security header, and the encrypted ones must all be decrypted, in order, for the
+  // cipher to stay in step.
+  uint16_t sec = 0;
+  if (standard_->header) {
+    if (!unwrap_security(&data, &sec)) return false;
+  } else if (channel == io_channel_ && license_) {   // (otherwise only licensing PDUs have one, the basic security header)
+    ByteReader s(data);
+    const uint16_t f = s.le16();
+    s.le16();
+    if (s.ok() && (f & kSecLicensePacket)) {
+      if (f & kSecEncrypt) [[unlikely]] return fail(SessionError::Protocol, "an encrypted licensing PDU without Standard RDP Security");
+      sec = f;
+      data = s.rest();
     }
+  }
+  if (channel == io_channel_) {
+    if (sec & kSecRedirectionPacket) return handle_redirection(data);   // (2.2.13.2.1: the standard security form)
+    if (sec & kSecLicensePacket) return handle_license(sec, data);
+    if (license_) license_ = UniquePointer<RdpLicensing>();   // (the server went on without licensing)
     return handle_share_control(data);
   }
   if (channel == clip_channel_ && clip_channel_) return handle_virtual_channel(channel, data);
   return true;   // (the message channel carries auto-detect and heartbeat PDUs, which were not asked for)
+}
+
+bool RdpSession::handle_license(uint16_t flags, ConstByteView message) {
+  if (!license_) return true;   // (licensing is over: a late PDU says nothing more)
+  standard_->license_encrypt = (flags & kSecLicenseEncrypt) != 0;
+  ByteBuffer reply(allocator());
+  const RdpLicensing::Result result = license_->receive(message, &reply);
+  if (result == RdpLicensing::Result::Failed) return fail(SessionError::Licensing, license_->error());
+  if (reply.size() && !send_mcs(io_channel_, reply.view(), kSecLicensePacket)) return false;
+  if (result == RdpLicensing::Result::Done) license_ = UniquePointer<RdpLicensing>();
+  return true;
 }
 
 bool RdpSession::handle_share_control(ConstByteView data) {
@@ -823,14 +1203,20 @@ bool RdpSession::handle_share_control(ConstByteView data) {
         p.le16();   // uncompressedLength
         const uint8_t type2 = p.u8();
         const uint8_t compressed = p.u8();
-        p.le16();
+        const uint16_t compressed_length = p.le16();   // (with the 18 bytes of the share data header)
         if (!p.ok()) [[unlikely]] return fail(SessionError::Protocol, "a share data PDU that is too short");
-        if (compressed & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-        if (!handle_data_pdu(type2, p.rest())) return false;
+        ConstByteView body = p.rest();
+        if (compressed & bulk::kCompressed) {
+          if (compressed_length < 18 || compressed_length - 18u > body.size()) [[unlikely]] return fail(SessionError::Protocol, "a compressed share data PDU of the wrong length");
+          body = body.first(compressed_length - 18u);
+        }
+        if (!decompress(*bulk_, compressed, &body) || !handle_data_pdu(type2, body)) return false;
         break;
       }
-      case kPduServerRedirect:
-        return fail(SessionError::Unsupported, "The computer wants to send the session to another computer (server redirection), which this program does not support.");
+      case kPduServerRedirect:   // 2.2.13.3.1: the enhanced security form, two pad bytes and the packet
+        p.le16();
+        if (!p.ok()) [[unlikely]] return fail(SessionError::Protocol, "a Server Redirection PDU that is too short");
+        return handle_redirection(p.rest());
       default:
         break;
     }
@@ -855,8 +1241,7 @@ bool RdpSession::handle_data_pdu(uint8_t type, ConstByteView body) {
       return handle_pointer(message, r.rest());
     }
     case kPdu2FontMap:   // the last PDU of the server's finalization (2.2.1.22)
-      activated_ = true;
-      set_state(SessionState::Connected);
+      on_activated();
       return true;
     case kPdu2PlaySound:
       ring_bell();
@@ -864,18 +1249,108 @@ bool RdpSession::handle_data_pdu(uint8_t type, ConstByteView body) {
     case kPdu2SetErrorInfo:
       error_info_ = r.le32();
       return true;
+    case kPdu2SaveSessionInfo:
+      return handle_save_session_info(body);
+    case kPdu2ArcStatus:   // 2.2.4.1.1: the server did not take the cookie; its sign-in goes on as usual
+      links_->cookie.wipe();
+      return true;
     case kPdu2Synchronize:
     case kPdu2Control:
-    case kPdu2SaveSessionInfo:
     case kPdu2ShutdownDenied:
     case kPdu2SetKeyboardIndicators:
     case kPdu2SetKeyboardImeStatus:
-    case kPdu2ArcStatus:
     case kPdu2StatusInfo:
     case kPdu2MonitorLayout:
     default:
       return true;
   }
+}
+
+// --- server redirection, the session's information -----------------------------------------------------------------------------
+
+bool RdpSession::handle_redirection(ConstByteView packet) {
+  Links& l = *links_;
+  const RedirectionParse parsed = parse_redirection_packet(packet, &l.pending);
+  if (parsed == RedirectionParse::OutOfMemory) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (parsed != RedirectionParse::Ok) [[unlikely]] return fail(SessionError::Protocol, "the Server Redirection PDU is not valid");
+  const Redirection& r = l.pending;
+  if (r.flags & kLbSmartcardLogon)
+    return fail(SessionError::Unsupported, "The computer sends the session on to a computer that wants a smart card to sign in, which this program does not support.");
+  if (r.flags & kLbClientTsvUrl) {
+    // 2.2.13.1: the TsvUrl must be the one this end sent in its routing token; another is a server that should not be followed.
+    String sent(allocator());
+    for (uint8_t b : l.sent_token.view())
+      if (!sent.push_back(static_cast<char>(b))) [[unlikely]] return fail(SessionError::OutOfMemory);
+    if (l.sent_token.size() == 0 || !sent.view().equals(r.tsv_url.view())) [[unlikely]]
+      return fail(SessionError::Protocol, "the computer sent the session on with a TsvUrl that is not the one this program gave");
+  }
+  if (r.session_id) session_id_ = r.session_id;
+  if (r.flags & kLbNoRedirect) {
+    // The session is already on the right server: what the packet says (the routing token, the session) is for later connections.
+    if (!l.active.assign(r)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    l.redirected = true;
+    l.targets.clear();
+    String here(allocator());
+    if (!here.assign(target_host()) || !l.targets.push_back(util::move(here))) [[unlikely]] return fail(SessionError::OutOfMemory);
+    l.target_index = 0;
+    return true;
+  }
+  redirect_ = true;
+  return false;   // (the connection ends here; protocol_main makes the next one)
+}
+
+bool RdpSession::apply_redirection() {
+  Links& l = *links_;
+  const bool was_tls = selected_protocol_ != kProtocolRdp;
+  if (!l.active.assign(l.pending)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  l.redirected = true;
+  const Redirection& r = l.active;
+  // Where to: the address, each of the addresses, the names, or (a routing token alone) the same server; each tried until one answers.
+  l.targets.clear();
+  l.target_index = 0;
+  bool ok = true;
+  auto add = [&](StringView host) {
+    if (host.empty()) return;
+    for (const String& t : l.targets.view())
+      if (t.view().equals(host)) return;
+    String copy(allocator());
+    ok = ok && copy.assign(host) && l.targets.push_back(util::move(copy));
+  };
+  if (r.flags & kLbTargetNetAddress) add(r.target_address.view());
+  if (r.flags & kLbTargetNetAddresses)
+    for (const String& a : r.target_addresses.view()) add(a.view());
+  if (r.flags & kLbTargetFqdn) add(r.target_fqdn.view());
+  if (r.flags & kLbTargetNetbiosName) add(r.target_netbios.view());
+  if (l.targets.count() == 0) add(target_host());
+  if (!ok || l.targets.count() == 0 || !set_target(l.targets[0].view(), target_port())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  // The target's certificate as the broker named it: accepted without a question, but only from a broker whose own identity TLS checked.
+  pin_certificate(was_tls && (r.flags & kLbTargetCertificate) ? r.target_certificate.view() : ConstByteView());
+  // The credentials the broker gave.
+  Credentials& c = credentials();
+  if ((r.flags & kLbUserName) && !c.user.assign(r.user.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if ((r.flags & kLbDomain) && !c.domain.assign(r.domain.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if ((r.flags & kLbPassword) && !(r.flags & kLbPasswordIsPkEncrypted)) {
+    // A password in the clear (UTF-16 with its zero) is the password for CredSSP too; anything else is a cookie for the Client Info PDU only.
+    const ConstByteView p = r.password.view();
+    if (p.size() >= 2 && p.size() % 2 == 0 && p[p.size() - 1] == 0 && p[p.size() - 2] == 0) {
+      c.password.wipe();
+      if (!util::append_utf8_from_utf16le(&c.password, p.first(p.size() - 2))) [[unlikely]] return fail(SessionError::OutOfMemory);
+    }
+  }
+  rdp_only_ = false;   // (another server: its own negotiation)
+  return true;
+}
+
+bool RdpSession::handle_save_session_info(ConstByteView body) {
+  // 2.2.10.1: the user signed in. The session's identifier, and the cookie for an automatic reconnection.
+  LogonInfo info(allocator());
+  const LogonInfoParse parsed = parse_save_session_info(body, &info);
+  if (parsed == LogonInfoParse::OutOfMemory) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (parsed != LogonInfoParse::Ok) [[unlikely]] return fail(SessionError::Protocol, "the Save Session Info PDU is not valid");
+  if (info.has_session_id) session_id_ = info.session_id;
+  if (info.has_cookie) links_->cookie = info.cookie;
+  info.cookie.wipe();
+  return true;
 }
 
 // --- the capability exchange and the finalization ----------------------------------------------------------------------------
@@ -897,10 +1372,13 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
     if (length < 4 || length - 4u > c.remaining()) [[unlikely]] return fail(SessionError::Protocol, "a capability set of the wrong length");
     ByteReader set(c.take(length - 4u));
     switch (type) {
-      case kCapGeneral:
+      case kCapGeneral: {
         set.skip(10);
-        caps_->fast_path_output = (set.le16() & kFastPathOutput) != 0 && set.ok();
+        const uint16_t extra = set.le16();
+        caps_->fast_path_output = (extra & kFastPathOutput) != 0 && set.ok();
+        standard_->salted = (extra & kEncSaltedChecksum) != 0 && set.ok();   // (this end offers it too: both sign with the salted MAC)
         break;
+      }
       case kCapBitmap:
         caps_->server_bpp = set.le16();
         set.skip(6);
@@ -928,6 +1406,7 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
   }
   notify();
   deactivated_ = false;
+  surface_->reset();   // (RemoteFX's header messages come again after a new activation)
   return send_confirm_active() && send_finalization();
 }
 
@@ -962,7 +1441,7 @@ bool RdpSession::send_confirm_active() {
       capability(&caps, kCapBrush, &count, [&](ByteBuffer* b) { return b->put32(0); }) &&
       capability(&caps, kCapGlyphCache, &count, [&](ByteBuffer* b) { return b->put_zeros(40) && b->put32(0) && b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapOffscreenCache, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put16(0) && b->put16(0); }) &&
-      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0) && b->put32(kChannelChunk); }) &&
+      capability(&caps, kCapVirtualChannel, &count, [&](ByteBuffer* b) { return b->put32(0x01) /* VCCAPS_COMPR_SC */ && b->put32(kChannelChunk); }) &&
       capability(&caps, kCapSound, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* SOUND_BEEPS_FLAG */ && b->put16(0); }) &&
       capability(&caps, kCapShare, &count, [&](ByteBuffer* b) { return b->put16(0) && b->put16(0); }) &&
       capability(&caps, kCapFont, &count, [&](ByteBuffer* b) { return b->put16(0x0001) && b->put16(0); }) &&
@@ -973,7 +1452,9 @@ bool RdpSession::send_confirm_active() {
         const uint64_t frame = uint64_t{caps_->width} * caps_->height * 4 + 0x10000;
         return b->put32(static_cast<uint32_t>(frame > 0x200000 ? frame : 0x200000));
       }) &&
-      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; });
+      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; }) &&
+      capability(&caps, kCapSurfaceCommands, &count, [&](ByteBuffer* b) { return b->put32(SurfaceCommands::kCommandFlags) && b->put32(0); }) &&
+      capability(&caps, kCapBitmapCodecs, &count, [&](ByteBuffer* b) { return SurfaceCommands::write_bitmap_codecs(b); });
   static const char kSource[] = "MSTSC";
   ByteBuffer pdu(allocator());
   ok = ok && pdu.put16(0) && pdu.put16(kPduConfirmActive | kProtocolVersion) && pdu.put16(user_channel_) && pdu.put32(share_id_) && pdu.put16(0x03EA) &&
@@ -1007,6 +1488,10 @@ bool RdpSession::run() {
   for (;;) {
     Pdu pdu;
     if (!read_pdu(&pdu, true)) {
+      if (can_reconnect()) {   // (the connection broke: it is made again, back into the same session)
+        lost_ = true;
+        return false;
+      }
       // A server that closes the connection after its error info (a sign-out, another user taking the session) ended the session on purpose.
       if (!cancelled() && pending_error() == SessionError::ServerClosed && (error_info_ != 0 || activated_) && clear_failure()) end_with_error_info();
       if (cancelled()) {
@@ -1016,11 +1501,27 @@ bool RdpSession::run() {
       return false;
     }
     const bool ok = pdu.fast_path ? handle_fast_path(pdu) : handle_slow_path(pdu);
+    if (!ok && !redirect_ && can_reconnect()) lost_ = true;
     if (!ok || ended()) return false;
   }
 }
 
+bool RdpSession::can_reconnect() const {
+  // 5.5: only a connection that broke - not one the user ended, nor one the server ended with error info or an ultimatum - and only with the
+  // server's cookie for a session this end reached.
+  return links_->cookie.valid && ever_activated_ && error_info_ == 0 && !ultimatum_ && !cancelled() && network_failure();
+}
+
+void RdpSession::on_activated() {
+  activated_ = true;
+  ever_activated_ = true;
+  links_->reconnecting = false;
+  set_reconnecting(false);
+  set_state(SessionState::Connected);
+}
+
 bool RdpSession::disconnect_ultimatum(uint8_t) {
+  ultimatum_ = true;
   end_with_error_info();
   return false;
 }
@@ -1047,18 +1548,23 @@ void RdpSession::end_with_error_info() {
 // --- updates -----------------------------------------------------------------------------------------------------------------------
 
 bool RdpSession::handle_fast_path(const Pdu& pdu) {
-  if (pdu.header & 0xC0) [[unlikely]] return fail(SessionError::Protocol, "encrypted fast-path data that was not asked for");
-  ByteReader r(pdu.data);
+  ConstByteView updates = pdu.data;
+  if (pdu.header & kFastPathEncrypted) {   // (2.2.9.1.2: the FIPS information, the signature, then the updates encrypted)
+    if (!standard_->header) [[unlikely]] return fail(SessionError::Protocol, "encrypted fast-path data that was not asked for");
+    ByteReader h(pdu.data);
+    uint8_t signature[RdpSecurity::kSignatureBytes];
+    uint8_t padding = 0;
+    if (!read_security_trailer(h, signature, &padding) || !decrypt_rest(h, signature, padding, (pdu.header & kFastPathSecureChecksum) != 0, &updates)) return false;
+  }
+  ByteReader r(updates);
   while (!r.at_end()) {
     const uint8_t header = r.u8();
     const uint8_t code = header & 0x0F, fragmentation = (header >> 4) & 0x03, compression = header >> 6;
-    if (compression & 0x02) {
-      const uint8_t flags = r.u8();
-      if (flags & 0x20) [[unlikely]] return fail(SessionError::Protocol, "compressed data that was not asked for");
-    }
+    const uint8_t flags = (compression & 0x02) ? r.u8() : 0;   // FASTPATH_OUTPUT_COMPRESSION_USED: compressionFlags
     const uint16_t size = r.le16();
-    const ConstByteView data = r.take(size);
+    ConstByteView data = r.take(size);
     if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update that is too short");
+    if (!decompress(*bulk_, flags, &data)) return false;   // (each fragment is compressed on its own)
     switch (fragmentation) {
       case kFragmentSingle:
         if (in_fragments_) [[unlikely]] return fail(SessionError::Protocol, "a fast-path update inside another's fragments");
@@ -1096,9 +1602,20 @@ bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
     case kFpUpdateCachedPointer: return handle_pointer(kPointerCached, data);
     case kFpUpdatePointer: return handle_pointer(kPointerNew, data);
     case kFpUpdateLargePointer: return handle_pointer(kPointerLarge, data);
+    case kFpUpdateSurfaceCommands:
+      switch (surface_->handle(data, framebuffer(), palette_)) {
+        case SurfaceCommands::Status::Ok:
+          if (!activated_) {   // (as for a bitmap update: a server that draws before its Font Map)
+            activated_ = true;
+            set_state(SessionState::Connected);
+          }
+          notify();
+          return true;
+        case SurfaceCommands::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+        default: return fail(SessionError::Protocol, "a surface command from the computer could not be decoded");
+      }
     case kFpUpdateOrders:            // (not offered)
     case kFpUpdateSynchronize:
-    case kFpUpdateSurfaceCommands:   // (not offered)
     case kFpUpdatePointerPosition:   // (this end's pointer is the user's: it is not moved by the server)
     default:
       return true;
@@ -1229,19 +1746,30 @@ bool RdpSession::handle_virtual_channel(uint16_t, ConstByteView data) {
   const uint32_t total = r.le32();
   const uint32_t flags = r.le32();
   if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a virtual channel PDU that is too short");
-  if (flags & kChannelCompressed) return true;   // (compression was not offered)
+  ConstByteView chunk = r.rest();
+  if (!decompress(*channel_bulk_, static_cast<uint8_t>(flags >> 16), &chunk)) return false;   // (CHANNEL_PACKET_* and the type: bits 16 to 23)
   Clipboard& c = *clipboard_;
   if (flags & kChannelFirst) c.incoming.clear();
-  if (total > (16u << 20) || r.remaining() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
+  if (total > (16u << 20) || chunk.size() > total - c.incoming.size()) {   // (too large, or more than it said: dropped)
     c.incoming.clear();
     return true;
   }
-  if (!c.incoming.append(r.rest())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!c.incoming.append(chunk)) [[unlikely]] return fail(SessionError::OutOfMemory);
   if (!(flags & kChannelLast)) return true;
   ByteBuffer message(allocator());
   if (!message.append(c.incoming.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
   c.incoming.clear();
   return handle_clipboard_pdu(message.view());
+}
+
+bool RdpSession::decompress(BulkDecompressor& context, uint8_t flags, ConstByteView* data) {
+  if (!(flags & (bulk::kCompressed | bulk::kAtFront | bulk::kFlushed))) return true;
+  switch (context.decompress(flags, *data, data)) {
+    case BulkDecompressor::Status::Ok: return true;
+    case BulkDecompressor::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+    case BulkDecompressor::Status::Corrupt:
+    default: return fail(SessionError::Protocol, "compressed data that does not decompress");
+  }
 }
 
 bool RdpSession::send_virtual_channel(uint16_t channel, ConstByteView data) {
@@ -1408,14 +1936,28 @@ bool RdpSession::handle_clipboard_pdu(ConstByteView data) {
 bool RdpSession::fast_path_input() const { return (caps_->input_flags & (kInputFastPath | kInputFastPath2)) != 0; }
 
 bool RdpSession::send_fast_path_events(ConstByteView events, uint32_t count) {
-  ByteBuffer pdu(allocator());
-  const uint64_t body = events.size() + (count >= 16 ? 1 : 0);
-  const uint64_t total = body + (body + 2 < 0x80 ? 2 : 3);
+  // TS_FP_INPUT_PDU (2.2.8.1.2): the header, the length, with Standard RDP Security the FIPS information and the signature, then numEvents
+  // (when it does not fit the header) and the events, encrypted.
+  StandardSecurity& s = *standard_;
+  const bool encrypt = s.header;
+  const bool salted = encrypt && s.salted && !s.crypto.fips();
+  ByteBuffer body(allocator());
+  bool ok = (count < 16 || body.put8(static_cast<uint8_t>(count))) && body.append(events);
+  uint8_t signature[RdpSecurity::kSignatureBytes] = {};
+  uint8_t padding = 0;
+  if (ok && encrypt) ok = s.crypto.encrypt(&body, 0, salted, signature, &padding);
+  if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
+  const uint64_t security = encrypt ? (s.crypto.fips() ? 4 : 0) + RdpSecurity::kSignatureBytes : 0;
+  const uint64_t rest = security + body.size();
+  const uint64_t total = rest + (rest + 2 < 0x80 ? 2 : 3);
   if (total > 0x7FFF) [[unlikely]] return fail(SessionError::OutOfMemory);
-  bool ok = pdu.put8(static_cast<uint8_t>(count < 16 ? count << 2 : 0));
+  ByteBuffer pdu(allocator());
+  const uint8_t flags = encrypt ? static_cast<uint8_t>(kFastPathEncrypted | (salted ? kFastPathSecureChecksum : 0)) : 0;
+  ok = pdu.put8(static_cast<uint8_t>(flags | (count < 16 ? count << 2 : 0)));
   ok = ok && (total < 0x80 ? pdu.put8(static_cast<uint8_t>(total)) : pdu.put8(static_cast<uint8_t>(0x80 | (total >> 8))) && pdu.put8(static_cast<uint8_t>(total)));
-  if (count >= 16) ok = ok && pdu.put8(static_cast<uint8_t>(count));
-  ok = ok && pdu.append(events);
+  if (encrypt && s.crypto.fips()) ok = ok && pdu.put16(0x10) && pdu.put8(1) && pdu.put8(padding);
+  if (encrypt) ok = ok && pdu.append(ConstByteView(signature, sizeof signature));
+  ok = ok && pdu.append(body.view());
   if (!ok) [[unlikely]] return fail(SessionError::OutOfMemory);
   return write(pdu.view());
 }

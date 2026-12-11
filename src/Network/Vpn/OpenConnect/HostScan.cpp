@@ -17,6 +17,47 @@
  */
 
 // The CSD host scan's documents and report (see HostScan.hpp).
+//
+// Where each part of the format comes from:
+//
+//   [csd-post]  openconnect, trojans/csd-post.sh (gitlab.com/openconnect/openconnect), the reference reimplementation of the scan's
+//               HTTP side. Only its format is followed: its values are fixed answers, these are this computer's.
+//   [oc]        openconnect, auth.c (parse_host_scan_node, parse_auth_node, run_csd_script, cstp_obtain_cookie, check_response_type,
+//               xmlpost_append_form_opts) and http.c (do_https_request).
+//   [dap]       Cisco ASA Series VPN ASDM Configuration Guide, "Dynamic Access Policies", the table of endpoint attributes (the 7.2 and
+//               7.17 editions), and Cisco Defense Orchestrator's "Add a registry endpoint attribute to a DAP record" (exists or not).
+//   [list]      openconnect-devel, "help with upgraded Cisco AnyConnect VPN" (2015): a log of an ASA's host scan exchange (scan.xml's
+//               TOKEN_SUCCESS; the wait page answering Location: / with Set-Cookie: sdesktop=...).
+//   [sing]      SagerNet/sing-openconnect pull request 2 (2026): an ASAv's answers (TOKEN_SUCCESS, then an empty 200 from the wait
+//               page), the client tested against openconnect 9.21.
+//
+//   data.xml: <data><hostscan><field value="'Type','ID','Value'"/>, one quoted triple per field             [csd-post]
+//   token.xml?ticket=<ticket>&stub=0 answered <hostscan><token>                                             [csd-post], stub 0 [oc]
+//   POST scan.xml?reusebrowser=1, Content-Type: text/xml, Cookie: sdesktop=<token.xml's token>              [csd-post]
+//   each line endpoint.<name>="<value>"; and endpoint.<group>["<id>"]={}; before an entry's fields          [csd-post]
+//   endpoint.os.version, .os.architecture, .policy.location ("Default"), .device.protection ("none"),
+//     .device.hostname, in that order                                                                       [csd-post], [dap]
+//   endpoint.device.MAC["XXXX.XXXX.XXXX"]="true";                                                          [csd-post], [dap] format
+//   file: {} path name exists; when it exists also lastmodified (seconds since the change), timestamp (the
+//     change, seconds since 1970) and crc32 ("0x" and the hex digits) when known; a missing file has
+//     exists="false" and nothing after it                                                                   [csd-post], [dap]
+//   process: {} name exists                                                                                 [csd-post], [dap]
+//   registry: exists, type ("dword" or "string"), value                                                     [dap]
+//   scan.xml's answer <hostscan><status>TOKEN_SUCCESS</status></hostscan>                                    [list], [sing]
+//   the wait page: refresh page / XML / redirect / empty; Cookie: sdesktop=<the sign-in's token>            [oc], [list], [sing]
+//
+// With no public source, chosen here and said so:
+//   - a registry entry's {} line, the order of its lines and the formatting of its value: csd-post.sh skips registry checks, and no
+//     published trace shows Cisco's own lines for one. The {} line is written as for files and processes; a dword in decimal
+//     (ASDM asks for the value to compare without saying its base), a REG_QWORD as a dword, an expandable string as a string; a
+//     value of another type (binary, multi-string) or a key gets exists alone.
+//   - crc32's digits: csd-post.sh writes "0x" and whatever its crc32 tool prints (Archive::Zip's prints eight lower-case digits); the
+//     same eight digits are written here.
+//   - statuses of scan.xml other than TOKEN_SUCCESS: none is published (a reply in [list]'s thread is said to report
+//     TOKEN_SUCCESS whatever the report holds); any other is taken as a refusal of the report.
+//   - an empty 200 from the wait page: openconnect's http.c calls an empty body an error, while [sing] reports an ASAv sending it once
+//     the report is weighed and openconnect 9.21 going on to the sign-in; it is taken as the end of the wait, as [sing] does.
+//   - endpoint.os.servicepack is left out: csd-post.sh writes uname -r there, and this kernel has no release number to give.
 #include "Network/Vpn/OpenConnect/HostScan.hpp"
 #include "Presentation/Xml.hpp"
 
@@ -219,11 +260,10 @@ int parse_host_scan_status(StringView document, String* status) {
   return -1;
 }
 
-bool host_scan_wait_page(StringView body) {
-  const StringView start = body.trimmed();
-  if (start.starts_with("<?xml")) return false;
-  return contains_ignore_case(body, "http-equiv=\"refresh\"") || contains_ignore_case(body, "http-equiv='refresh'") ||
-         contains_ignore_case(body, "http-equiv=refresh");
+HostScanWait host_scan_wait_answer(StringView body) {
+  if (body.starts_with("<?xml")) return HostScanWait::Done;   // (openconnect compares the first five bytes, without skipping blanks)
+  if (contains_ignore_case(body, "http-equiv=\"refresh\"")) return HostScanWait::Refresh;
+  return body.trimmed().empty() ? HostScanWait::Done : HostScanWait::Unknown;
 }
 
 bool build_host_scan_report(IEndpointInfo& endpoint, const HostScanData& data, const HostScanReportOptions& options, String* out,
@@ -313,7 +353,6 @@ bool build_host_scan_report(IEndpointInfo& endpoint, const HostScanData& data, c
         const bool exists = registry.kind != EndpointRegistry::Kind::Missing;
         stats->present += exists;
         x.entry("registry", id, "", "");
-        x.entry("registry", id, "path", value);
         x.entry("registry", id, "exists", exists ? "true" : "false");
         if (registry.kind == EndpointRegistry::Kind::Number) {
           String number(a);

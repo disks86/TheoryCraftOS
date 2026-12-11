@@ -133,8 +133,10 @@ struct ClientIdentity {
 [[nodiscard]] bool build_init_request(const ClientIdentity& client, StringView group_access, StringView group_select, bool cert_fail,
                                       String* out);
 // <config-auth type="auth-reply"> answering `form` with each field's value (a select called group_list goes in <group-select>, the
-// single sign-on token in the sso field's element, <sso-token>). Skipped fields, buttons and fields of unknown types are left out.
-[[nodiscard]] bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, StringView group_select, String* out);
+// single sign-on token in the sso field's element, <sso-token>). Skipped fields, buttons and fields of unknown types are left out. A
+// `host_scan_token` (the sign-in's host-scan-token) goes last, in <host-scan-token>, as openconnect's xmlpost_append_form_opts writes it.
+[[nodiscard]] bool build_auth_reply(const ClientIdentity& client, const AuthMessage& form, StringView group_select, String* out,
+                                    StringView host_scan_token = StringView());
 // The legacy reply: the same fields as application/x-www-form-urlencoded (name=value&..., group_list among them).
 [[nodiscard]] bool build_form_post(const AuthMessage& form, StringView group_select, String* out);
 // Percent-encodes `text` as a form value (RFC 3986 unreserved characters stay, space becomes '+').

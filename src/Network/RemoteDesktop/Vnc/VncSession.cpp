@@ -32,6 +32,10 @@ namespace {
 constexpr uint32_t kMaxReason = 65536;                 // a failure reason or desktop name longer than this is cut
 constexpr uint32_t kMaxName = 1u << 20;
 constexpr uint32_t kMaxCutText = 16u << 20;
+// The Extended Clipboard: the most a message may carry (compressed), and the most its data may inflate to (the text this end takes, kMaxCutText,
+// and the sizes and NULs around it).
+constexpr uint32_t kMaxExtendedCutText = kMaxCutText + (1u << 20);
+constexpr uint64_t kMaxClipboardInflated = uint64_t{kMaxCutText} + 4096;
 constexpr uint32_t kMaxCursorSide = 1024;
 constexpr uint32_t kMaxAuthTries = 3;
 constexpr uint32_t kWheelClicksLimit = 64;
@@ -46,10 +50,23 @@ constexpr uint8_t kFramebufferUpdate = 0, kSetColourMapEntries = 1, kBell = 2, k
 uint8_t vnc_buttons(uint8_t buttons) {
   return static_cast<uint8_t>(((buttons & button::kLeft) ? 1 : 0) | ((buttons & button::kMiddle) ? 2 : 0) | ((buttons & button::kRight) ? 4 : 0));
 }
+// The back and forward buttons as the ExtendedMouseButtons pseudo-encoding's extended-buttons-mask has them (bit 0 back, bit 1 forward).
+uint8_t vnc_extended_buttons(uint8_t buttons) {
+  return static_cast<uint8_t>(((buttons & button::kBack) ? 1 : 0) | ((buttons & button::kForward) ? 2 : 0));
+}
+
+// The TLS of the anonymous types (VeNCrypt TLSNone, TLSVnc, TLSPlain and the old "TLS" type): anonymous Diffie-Hellman, no certificate.
+void configure_anonymous(TlsConfig& config, void*) {
+  config.anonymous = true;
+}
+bool vencrypt_anonymous(uint32_t subtype) { return subtype == kVencryptTlsNone || subtype == kVencryptTlsVnc || subtype == kVencryptTlsPlain; }
 
 const char* vencrypt_name(uint32_t subtype) {
   switch (subtype) {
     case kVencryptPlain: return "VeNCrypt Plain";
+    case kVencryptTlsNone: return "VeNCrypt TLSNone";
+    case kVencryptTlsVnc: return "VeNCrypt TLSVnc";
+    case kVencryptTlsPlain: return "VeNCrypt TLSPlain";
     case kVencryptX509None: return "VeNCrypt X509None";
     case kVencryptX509Vnc: return "VeNCrypt X509Vnc";
     case kVencryptX509Plain: return "VeNCrypt X509Plain";
@@ -59,7 +76,7 @@ const char* vencrypt_name(uint32_t subtype) {
 
 // The default encodings, best first, then the pseudo-encodings.
 constexpr int32_t kDefaultEncodings[] = {kTight, kZrle, kHextile, kZlib, kRre, kCopyRect, kRaw, kCursor, kDesktopSize, kExtendedDesktopSize, kLastRect,
-                                         kQemuExtendedKey, kQemuLedState, kCompressLevel0 + 6, kQualityLevel0 + 8};
+                                         kQemuExtendedKey, kQemuLedState, kExtendedMouseButtons, kExtendedClipboard, kCompressLevel0 + 6, kQualityLevel0 + 8};
 
 }  // namespace
 
@@ -85,7 +102,8 @@ VncSession::VncSession(allocators::IAllocator& allocator, const SessionEnvironme
       tight_streams_{vnc::ZlibStream(allocator), vnc::ZlibStream(allocator), vnc::ZlibStream(allocator), vnc::ZlibStream(allocator)},
       scratch_(allocator),
       pixels_(allocator),
-      screens_(allocator) {}
+      screens_(allocator),
+      local_clipboard_(allocator) {}
 
 VncSession::~VncSession() {
   disconnect();
@@ -160,9 +178,13 @@ VncSession::Outcome VncSession::handshake() {
   // What the status bar says about the connection.
   String text(allocator());
   const uint32_t type = security_type();
+  const char* name = type == kSecurityTls ? (inner_security_type() == kSecurityVnc ? "VNC authentication" : "no authentication") : vencrypt_name(type);
   bool built = true;
-  if (tls()) {
-    built = text.assign(tls()->protocol_version() == 0x0304 ? "TLS 1.3, " : "TLS 1.2, ") && text.append(vencrypt_name(type));
+  if (tls() && tls()->anonymous()) {
+    // Encrypted, but with nobody vouching for the other end: an active attacker in between would not be noticed.
+    built = text.assign("Anonymous TLS 1.2 (identity not verified), ") && text.append(name);
+  } else if (tls()) {
+    built = text.assign(tls()->protocol_version() == 0x0304 ? "TLS 1.3, " : "TLS 1.2, ") && text.append(name);
   } else {
     built = text.assign(type == kSecurityNone ? "No authentication" : type == kSecurityVnc ? "VNC authentication" : vencrypt_name(type)) &&
             text.append(", not encrypted");
@@ -214,17 +236,19 @@ VncSession::Outcome VncSession::security_list() {
   }
   uint8_t types[255];
   if (!read(ByteView(types, count))) return Outcome::Fail;
-  bool none = false, vnc = false, vencrypt_offered = false;
+  bool none = false, vnc = false, vencrypt_offered = false, tls_offered = false;
   for (uint32_t i = 0; i < count; ++i) {
     none |= types[i] == kSecurityNone;
     vnc |= types[i] == kSecurityVnc;
+    tls_offered |= types[i] == kSecurityTls;
     vencrypt_offered |= types[i] == kSecurityVencrypt;
   }
-  offered_ = static_cast<uint8_t>((none ? 1 : 0) | (vnc ? 2 : 0));
-  // VeNCrypt first (its TLS protects the session), then no authentication, then VNC authentication.
-  uint8_t choice = vencrypt_offered && !avoid_vencrypt_ ? kSecurityVencrypt : none ? kSecurityNone : vnc ? kSecurityVnc : 0;
+  offered_ = static_cast<uint8_t>((none ? 1 : 0) | (vnc ? 2 : 0) | (tls_offered ? 4 : 0));
+  // VeNCrypt first (its TLS protects the session, with a certificate where the server has one), then the old anonymous TLS type, then no
+  // authentication, then VNC authentication.
+  const uint8_t choice = vencrypt_offered && !avoid_vencrypt_ ? kSecurityVencrypt : tls_offered ? kSecurityTls : none ? kSecurityNone : vnc ? kSecurityVnc : 0;
   if (choice == 0) {
-    fail(SessionError::Unsupported, avoid_vencrypt_ ? "the VNC server's VeNCrypt offers only anonymous TLS, which this viewer does not have"
+    fail(SessionError::Unsupported, avoid_vencrypt_ ? "the VNC server's VeNCrypt offers only Plain, which would send the password unencrypted"
                                                     : "the VNC server asks for a kind of security this viewer does not have");
     return Outcome::Fail;
   }
@@ -235,7 +259,40 @@ VncSession::Outcome VncSession::security_list() {
     const Outcome o = vnc_authentication();
     return o == Outcome::Ok ? security_result(false) : o;
   }
+  if (choice == kSecurityTls) return anonymous_tls();
   return vencrypt();
+}
+
+// The old "TLS" type (18) of Vino and gtk-vnc: anonymous TLS at once, then inside it the list of types again (a count and the types, as 3.7
+// and 3.8 send it), of which None and VNC authentication are taken.
+VncSession::Outcome VncSession::anonymous_tls() {
+  if (!start_tls("vnc", configure_anonymous)) return Outcome::Fail;
+  set_state(SessionState::Authenticating);
+  uint8_t count = 0;
+  if (!read_u8(&count)) return Outcome::Fail;
+  if (count == 0) {
+    String reason(allocator());
+    if (!read_reason(&reason)) return Outcome::Fail;
+    fail(SessionError::ServerDenied, reason.view());
+    return Outcome::Fail;
+  }
+  uint8_t types[255];
+  if (!read(ByteView(types, count))) return Outcome::Fail;
+  bool none = false, vnc = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    none |= types[i] == kSecurityNone;
+    vnc |= types[i] == kSecurityVnc;
+  }
+  const uint8_t choice = none ? kSecurityNone : vnc ? kSecurityVnc : 0;
+  if (choice == 0) [[unlikely]] {
+    fail(SessionError::Unsupported, "the VNC server asks for a kind of security inside TLS that this viewer does not have");
+    return Outcome::Fail;
+  }
+  if (!write(ConstByteView(&choice, 1))) return Outcome::Fail;
+  __atomic_store_n(&inner_security_, uint32_t{choice}, __ATOMIC_RELEASE);
+  if (choice == kSecurityNone) return security_result(true);
+  const Outcome o = vnc_authentication();
+  return o == Outcome::Ok ? security_result(false) : o;
 }
 
 VncSession::Outcome VncSession::vnc_authentication() {
@@ -290,17 +347,19 @@ VncSession::Outcome VncSession::vencrypt() {
     if (!read_be32(&subtype)) return Outcome::Fail;
     if (subtype >= kVencryptPlain && subtype <= kVencryptX509Plain) have[subtype - kVencryptPlain] = true;
   }
-  // X.509 first (the identity can be checked), then Plain, which sends the password in the clear: taken only when the server's own list
-  // has nothing else (VNC authentication at least does not show the password to an eavesdropper).
+  // X.509 first (the identity can be checked), then anonymous TLS (encrypted, but nobody vouches for the server), then Plain, which sends the
+  // password in the clear: taken only when the server's own list has nothing else (VNC authentication at least does not show the password
+  // to an eavesdropper).
   uint32_t choice = have[4] ? kVencryptX509None : have[5] ? kVencryptX509Vnc : have[6] ? kVencryptX509Plain : 0;
+  if (choice == 0) choice = have[1] ? kVencryptTlsNone : have[2] ? kVencryptTlsVnc : have[3] ? kVencryptTlsPlain : 0;
   if (choice == 0 && have[0] && offered_ == 0) choice = kVencryptPlain;
   if (choice == 0) {
-    if (offered_ != 0) {   // the server's list had None or VNC authentication too: a new connection takes one of those
+    if (offered_ != 0 && have[0]) {   // the server's list had other types too: a new connection takes one of those
       avoid_vencrypt_ = true;
-      fail(SessionError::Unsupported, "the VNC server's VeNCrypt offers only anonymous TLS");
+      fail(SessionError::Unsupported, "the VNC server's VeNCrypt offers only Plain");
       return Outcome::Retry;
     }
-    fail(SessionError::Unsupported, "the VNC server offers only anonymous TLS (VeNCrypt TLSNone, TLSVnc or TLSPlain), which this viewer does not have");
+    fail(SessionError::Unsupported, "the VNC server's VeNCrypt offers no kind of security this viewer has");
     return Outcome::Fail;
   }
   uint8_t chosen[4] = {static_cast<uint8_t>(choice >> 24), static_cast<uint8_t>(choice >> 16), static_cast<uint8_t>(choice >> 8), static_cast<uint8_t>(choice)};
@@ -313,12 +372,12 @@ VncSession::Outcome VncSession::vencrypt() {
       fail(SessionError::Tls, "the VNC server could not start TLS");
       return Outcome::Fail;
     }
-    if (!start_tls("vnc")) return Outcome::Fail;
+    if (!start_tls("vnc", vencrypt_anonymous(choice) ? configure_anonymous : nullptr)) return Outcome::Fail;
     set_state(SessionState::Authenticating);
   }
   Outcome o = Outcome::Ok;
-  if (choice == kVencryptX509Vnc) o = vnc_authentication();
-  else if (choice == kVencryptX509Plain || choice == kVencryptPlain) o = plain_authentication();
+  if (choice == kVencryptX509Vnc || choice == kVencryptTlsVnc) o = vnc_authentication();
+  else if (choice == kVencryptX509Plain || choice == kVencryptTlsPlain || choice == kVencryptPlain) o = plain_authentication();
   return o == Outcome::Ok ? security_result(false) : o;
 }
 
@@ -330,7 +389,8 @@ VncSession::Outcome VncSession::security_result(bool after_none) {
   String reason(allocator());
   if (minor_version() >= 8 && !read_reason(&reason)) return Outcome::Fail;
   const uint32_t type = security_type();
-  const bool password = type == kSecurityVnc || type == kVencryptX509Vnc || type == kVencryptX509Plain || type == kVencryptPlain;
+  const bool password = type == kSecurityVnc || type == kVencryptX509Vnc || type == kVencryptX509Plain || type == kVencryptPlain || type == kVencryptTlsVnc ||
+                        type == kVencryptTlsPlain || (type == kSecurityTls && inner_security_type() == kSecurityVnc);
   if (result == 1 && password) {
     auth_failed_ = true;
     fail(SessionError::AuthenticationFailed, reason.view());
@@ -379,9 +439,13 @@ bool VncSession::send_setup() {
   w.u8(0);
   w.be16(0);   // (the count, below)
   uint32_t sent = 0;
+  asked_extended_buttons_ = asked_extended_clipboard_ = false;
   for (uint32_t i = 0; i < count; ++i) {
-    // JPEG (the quality level) only where the pixels are 24-bit true colour.
+    // JPEG (the quality level) only where the pixels are 24-bit true colour; the extended clipboard only when the clipboard is shared.
     if (list[i] >= kQualityLevel0 && list[i] <= kQualityLevel0 + 9 && !format_.tight_rgb()) continue;
+    if (list[i] == kExtendedClipboard && !settings().clipboard) continue;
+    asked_extended_buttons_ |= list[i] == kExtendedMouseButtons;
+    asked_extended_clipboard_ |= list[i] == kExtendedClipboard;
     w.be32(static_cast<uint32_t>(list[i]));
     ++sent;
   }
@@ -503,6 +567,10 @@ bool VncSession::rectangle(int32_t encoding, uint32_t x, uint32_t y, uint32_t w,
     case kExtendedDesktopSize: return extended_desktop_size(x, y, w, h);
     case kLastRect: *last = true; return true;
     case kQemuExtendedKey: qemu_keys_ = true; return true;
+    case kExtendedMouseButtons:   // (the server's empty rectangle: the extended PointerEvent may be sent from now on)
+      if (!asked_extended_buttons_) [[unlikely]] return fail(SessionError::Protocol, "the VNC server used an encoding this viewer did not ask for");
+      __atomic_store_n(&extended_buttons_, true, __ATOMIC_RELEASE);
+      return true;
     case kQemuLedState: {
       uint8_t state = 0;
       if (!read_u8(&state)) return false;
@@ -810,7 +878,8 @@ bool VncSession::cut_text() {
   uint8_t head[7];
   if (!read(ByteView(head, 7))) return false;
   const uint32_t length = (uint32_t{head[3]} << 24) | (uint32_t{head[4]} << 16) | (uint32_t{head[5]} << 8) | head[6];
-  if (length > kMaxCutText) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's clipboard text is too long");   // (also the extended clipboard's negative lengths, which were not asked for)
+  if ((length & 0x80000000u) && asked_extended_clipboard_) return extended_cut_text(0u - length);   // (the extended form: minus its length)
+  if (length > kMaxCutText) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's clipboard text is too long");   // (also a negative length not asked for)
   scratch_.clear();
   if (!read_append(&scratch_, length)) return false;
   if (!settings().clipboard) return true;
@@ -818,6 +887,72 @@ bool VncSession::cut_text() {
   if (!latin1_to_utf8(scratch_.view(), &utf8)) [[unlikely]] return fail(SessionError::OutOfMemory);
   clipboard_from_server(StringView(reinterpret_cast<const char*>(utf8.view().data()), utf8.size()));
   return true;
+}
+
+// The Extended Clipboard's messages from the server (rfbproto: Extended Clipboard Pseudo-Encoding): its caps, which this end answers with its
+// own (text only); a Notify of what it has, answered with a Request for the text; the text itself (Provide); a Request or a Peek for ours.
+bool VncSession::extended_cut_text(uint32_t length) {
+  if (length < 4 || length > kMaxExtendedCutText) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's clipboard message is not valid");
+  ByteBuffer message(allocator());
+  if (!read_append(&message, length)) return false;
+  ByteReader r(message.view());
+  const uint32_t flags = r.be32();
+  const ConstByteView data = r.rest();
+  if (flags & clip::kCaps) {
+    vnc::ClipboardCaps caps;
+    if (!parse_clipboard_caps(data, flags, &caps)) [[unlikely]] return fail(SessionError::Protocol, "the VNC server's clipboard caps are cut short");
+    server_clipboard_ = caps;
+    __atomic_store_n(&extended_clipboard_, true, __ATOMIC_RELEASE);
+    return send_clipboard_caps();
+  }
+  if (!extended_clipboard()) [[unlikely]] return fail(SessionError::Protocol, "the VNC server used the extended clipboard before saying it has it");
+  if (flags & clip::kProvide) {
+    ByteBuffer text(allocator());
+    bool has_text = false;
+    if (!decode_clipboard_provide(data, flags, kMaxClipboardInflated, allocator(), &text, &has_text)) [[unlikely]]
+      return fail(SessionError::Protocol, "the VNC server's clipboard data is damaged");
+    if (has_text && settings().clipboard) clipboard_from_server(StringView(reinterpret_cast<const char*>(text.view().data()), text.size()));
+    return true;
+  }
+  if (flags & clip::kNotify) {   // the server's clipboard changed: ask for its text, if it has any and takes a Request
+    if ((flags & clip::kText) && (server_clipboard_.flags & clip::kRequest) && settings().clipboard) return send_clipboard_action(clip::kRequest | clip::kText);
+    return true;
+  }
+  if (flags & clip::kRequest) {   // the text (if it was asked for and this end has some), and nothing for formats this end does not have
+    if (!(server_clipboard_.flags & clip::kProvide)) return true;
+    return send_clipboard_provide_for(flags);
+  }
+  if (flags & clip::kPeek) {   // what this end has: text, or nothing
+    if (!(server_clipboard_.flags & clip::kNotify)) return true;
+    return send_clipboard_action(clip::kNotify | (have_local_clipboard_ ? clip::kText : 0));
+  }
+  return true;   // (actions of later versions of the extension)
+}
+
+// Our caps: text only, as UTF-8, the actions Request, Peek, Notify and Provide, and the text sent unasked up to kMaxCutText bytes.
+bool VncSession::send_clipboard_caps() {
+  uint8_t sizes[4];
+  ByteWriter w{ByteView(sizes, 4)};
+  w.be32(kMaxCutText);
+  ByteBuffer message(allocator());
+  if (!encode_clipboard_message(clip::kCaps | clip::kRequest | clip::kPeek | clip::kNotify | clip::kProvide | clip::kText, w.written(), &message)) [[unlikely]]
+    return fail(SessionError::OutOfMemory);
+  return write(message.view());
+}
+
+bool VncSession::send_clipboard_action(uint32_t flags) {
+  ByteBuffer message(allocator());
+  if (!encode_clipboard_message(flags, ConstByteView(), &message)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return write(message.view());
+}
+
+// A Provide for a Request of `requested` formats: the text when it was asked for and this end has some, otherwise a Provide of no format (the
+// server learns this end has none of those).
+bool VncSession::send_clipboard_provide_for(uint32_t requested) {
+  const bool text = (requested & clip::kText) && have_local_clipboard_;
+  ByteBuffer message(allocator());
+  if (!encode_clipboard_provide(local_clipboard_.view(), text, allocator(), &message)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  return write(message.view());
 }
 
 // --- input ---------------------------------------------------------------------------------------------------------------------------------
@@ -843,7 +978,9 @@ bool VncSession::send_key(uint32_t keysym, uint32_t qemu_keycode, bool down) {
   return write(w.written());
 }
 
-bool VncSession::send_pointer(int32_t x, int32_t y, uint8_t mask) {
+// A PointerEvent; with back or forward held (`extended`) and the server's ExtendedMouseButtons answer, the extended one: bit 7 of the mask
+// marks it, and a byte with those buttons follows. (Without that answer they are not sent: bit 7 must stay 0.)
+bool VncSession::send_pointer(int32_t x, int32_t y, uint8_t mask, uint8_t extended) {
   uint32_t fw, fh;
   {
     kernel::ScopedMutex lock(framebuffer().mutex());
@@ -853,12 +990,14 @@ bool VncSession::send_pointer(int32_t x, int32_t y, uint8_t mask) {
   const int32_t max_x = fw ? static_cast<int32_t>(fw) - 1 : 0, max_y = fh ? static_cast<int32_t>(fh) - 1 : 0;
   x = x < 0 ? 0 : x > max_x ? max_x : x;
   y = y < 0 ? 0 : y > max_y ? max_y : y;
-  uint8_t m[6];
-  ByteWriter w{ByteView(m, 6)};
+  const bool extended_form = extended != 0 && extended_mouse_buttons();
+  uint8_t m[7];
+  ByteWriter w{ByteView(m, 7)};
   w.u8(kPointerEvent);
-  w.u8(mask);
+  w.u8(static_cast<uint8_t>((mask & 0x7F) | (extended_form ? 0x80 : 0)));
   w.be16(static_cast<uint16_t>(x));
   w.be16(static_cast<uint16_t>(y));
+  if (extended_form) w.u8(extended);
   return write(w.written());
 }
 
@@ -899,14 +1038,14 @@ bool VncSession::send_input(const InputEvent& event) {
     }
     case InputEvent::Kind::Pointer:
       buttons_ = vnc_buttons(event.buttons);
-      return send_pointer(event.x, event.y, buttons_);
+      return send_pointer(event.x, event.y, buttons_, vnc_extended_buttons(event.buttons));
     case InputEvent::Kind::Wheel: {
-      const uint8_t held = vnc_buttons(event.buttons);
+      const uint8_t held = vnc_buttons(event.buttons), held_extended = vnc_extended_buttons(event.buttons);
       auto clicks = [&](int32_t n, uint8_t bit) {
         uint32_t count = static_cast<uint32_t>(n < 0 ? -static_cast<int64_t>(n) : n);
         count = count > kWheelClicksLimit ? kWheelClicksLimit : count;
         for (uint32_t i = 0; i < count; ++i)
-          if (!send_pointer(event.x, event.y, static_cast<uint8_t>(held | bit)) || !send_pointer(event.x, event.y, held)) return false;
+          if (!send_pointer(event.x, event.y, static_cast<uint8_t>(held | bit), held_extended) || !send_pointer(event.x, event.y, held, held_extended)) return false;
         return true;
       };
       return clicks(event.vertical, event.vertical > 0 ? 8 : 16) && clicks(event.horizontal, event.horizontal > 0 ? 64 : 32);
@@ -924,11 +1063,14 @@ bool VncSession::send_input(const InputEvent& event) {
       return send_key(0xFFE3, 0x1D, true) && send_key(0xFFE9, 0x38, true) && send_key(0xFFFF, 0xD3, true) && send_key(0xFFFF, 0xD3, false) &&
              send_key(0xFFE9, 0x38, false) && send_key(0xFFE3, 0x1D, false);
     case InputEvent::Kind::Locks: {
-      if (!led_known_) return true;   // (without QEMU's LED state there is no knowing what the server's locks are)
+      // Without QEMU's LED state there is no knowing what the server's locks are: nothing is pressed (a press could as well turn one off).
+      if (!led_known_) return true;
       const bool want_caps = event.value & 1, want_num = event.value & 2, want_scroll = event.value & 4;
       if (want_caps != ((leds_ & 4) != 0) && !(send_key(0xFFE5, 0x3A, true) && send_key(0xFFE5, 0x3A, false))) return false;
       if (want_num != ((leds_ & 2) != 0) && !(send_key(0xFF7F, 0x45, true) && send_key(0xFF7F, 0x45, false))) return false;
       if (want_scroll != ((leds_ & 1) != 0) && !(send_key(0xFF14, 0x46, true) && send_key(0xFF14, 0x46, false))) return false;
+      // What the presses made of them, until the server's next LED state says otherwise: a second sync before that does not press them again.
+      leds_ = static_cast<uint8_t>((want_caps ? 4 : 0) | (want_num ? 2 : 0) | (want_scroll ? 1 : 0));
       return true;
     }
     case InputEvent::Kind::Resize: return protocol_can_resize() ? send_desktop_size(event.value, event.value2) : true;
@@ -945,8 +1087,22 @@ bool VncSession::send_input(const InputEvent& event) {
 }
 
 bool VncSession::send_clipboard(StringView text) {
+  const ConstByteView utf8(reinterpret_cast<const uint8_t*>(text.data()), text.size());
+  if (extended_clipboard() && (server_clipboard_.flags & clip::kText)) {
+    // The Extended Clipboard: kept for a Request, then the text itself if the server takes it unasked at this size, else a Notify that there is
+    // text (the server asks for it when it wants it).
+    local_clipboard_.clear();
+    if (!local_clipboard_.append(utf8)) [[unlikely]] return fail(SessionError::OutOfMemory);
+    have_local_clipboard_ = true;
+    uint64_t lines = 0;
+    for (const uint8_t c : utf8) lines += c == '\n';
+    const uint64_t size = utf8.size() + lines + 1;   // (as it is sent: CR LF line ends and a NUL)
+    if ((server_clipboard_.flags & clip::kProvide) && size <= server_clipboard_.max_size(0)) return send_clipboard_provide_for(clip::kText);
+    if (server_clipboard_.flags & clip::kNotify) return send_clipboard_action(clip::kNotify | clip::kText);
+    // (a server that takes neither: the Latin-1 message below)
+  }
   ByteBuffer latin1(allocator());
-  if (!utf8_to_latin1(ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()), &latin1)) [[unlikely]] return fail(SessionError::OutOfMemory);
+  if (!utf8_to_latin1(utf8, &latin1)) [[unlikely]] return fail(SessionError::OutOfMemory);
   if (latin1.size() > kMaxCutText) return true;   // (too long to send: the server keeps what it had)
   uint8_t head[8];
   ByteWriter w{ByteView(head, 8)};

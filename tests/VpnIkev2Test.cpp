@@ -28,6 +28,7 @@
 #include <memory>
 #include "Ikev1TestServer.hpp"
 #include "Ikev2TestServer.hpp"
+#include "VpnManagerBed.hpp"
 #include "Network/Tls/TlsSession.hpp"
 #include "Network/Vpn/Ipsec/Ikev2Eap.hpp"
 #include "Network/Vpn/Ipsec/Esp.hpp"
@@ -38,6 +39,7 @@
 #include "Network/Vpn/Ipsec/IpsecSettings.hpp"
 #include "Network/Vpn/Ipsec/L2tpIpsecChannel.hpp"
 #include "Network/Vpn/VpnSettings.hpp"
+#include "Media/Lzjh.hpp"
 #include "Media/Lzs.hpp"
 #include "Media/Zlib.hpp"
 
@@ -2451,7 +2453,7 @@ static void test_ikev2_ipcomp_lzs() {
     V2 v(cfg);
     v.set(ipsec::keys::kIpcomp, "1");
     CHECK_UP(v);
-    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{2, 3}));
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{2, 3, 4}));
     CHECK(v.server->ipcomp_transform() == 3 && v.logged("IPComp LZS"));
     CHECK(v.bed->echo(30000));
     CHECK(v.bed->udp_round_trip(1200));
@@ -2492,7 +2494,7 @@ static void test_ikev2_ipcomp_lzs() {
     CHECK(v.server->client_cpi() == 0);
   }
   {
-    // A server that answers with a transform that was not offered (LZJH): Protocol.
+    // A server that answers with a transform that was not offered (OUI): Protocol.
     Ikev2ServerConfig cfg = ipcomp_config();
     cfg.ipcomp_answer_unoffered = true;
     V2 v(cfg);
@@ -2504,7 +2506,247 @@ static void test_ikev2_ipcomp_lzs() {
     // A method this client does not have: refused before anything is sent.
     V2 v(ipcomp_config());
     v.set(ipsec::keys::kIpcomp, "1");
-    v.set(ipsec::keys::kIpcompTransforms, "deflate,lzjh");
+    v.set(ipsec::keys::kIpcompTransforms, "deflate,oui");
+    CHECK(!v.connect(1000));
+    CHECK(v.tunnel->error() == TunnelError::Configuration && v.server->sa_inits == 0);
+  }
+}
+
+// ---- LZJH (RFC 3051: ITU-T V.44, packet method)
+
+// Bits least significant first (V.44 6.6), for messages made by hand.
+struct LzjhBits {
+  Bytes bytes;
+  size_t count = 0;
+  LzjhBits& put(uint32_t v, int k) {
+    for (int i = 0; i < k; ++i, ++count) {
+      if (count % 8 == 0) bytes.push_back(0);
+      bytes.back() |= static_cast<uint8_t>(((v >> i) & 1) << (count % 8));
+    }
+    return *this;
+  }
+};
+
+static uint32_t next32(TestRandom& r) {
+  uint8_t b[4];
+  (void)r.fill(ByteView(b, 4));
+  return uint32_t{b[0]} | uint32_t{b[1]} << 8 | uint32_t{b[2]} << 16 | uint32_t{b[3]} << 24;
+}
+
+static void test_lzjh() {
+  VpnBed bed;
+  allocators::IAllocator& alloc = bed.lan.alloc;
+  media::LzjhDecompressor decompressor;
+  auto decode = [&](const Bytes& in, Bytes* out, uint64_t limit = 65535) {
+    ByteBuffer b(alloc);
+    if (!decompressor.decompress(view(in), &b, limit)) return false;
+    out->assign(b.view().data(), b.view().data() + b.size());
+    return true;
+  };
+  media::LzjhCompressor compressor;
+  auto encode = [&](const Bytes& in) {
+    ByteBuffer b(alloc);
+    CHECK(compressor.compress(view(in), &b));
+    return Bytes(b.view().data(), b.view().data() + b.size());
+  };
+  auto text_of = [](const char* t) { return Bytes(t, t + strlen(t)); };
+  Bytes out;
+  // V.44 Appendix II.1: "ABCDEXABCDEYABCDE", FFH, "AC", then a flush; the octets are those of Table II.1 (ordinals A B C D E X,
+  // codeword 4, extension 3, ordinal Y, codeword 10, STEPUP, ordinal FFH in 8 bits, ordinals A C, FLUSH, padding).
+  Bytes example = text_of("ABCDEXABCDEYABCDE");
+  example.push_back(0xFF);
+  append(example, text_of("AC"));
+  const Bytes table_ii1{0x82, 0x84, 0x86, 0x88, 0x8A, 0xB0, 0x09, 0x29, 0x5B, 0x29, 0xF8, 0x17, 0x64, 0x68, 0x00};
+  CHECK(encode(example) == table_ii1);
+  CHECK(Ikev2Server::lzjh_encode(example) == table_ii1);
+  CHECK(decode(table_ii1, &out) && out == example);
+  CHECK(Ikev2Server::lzjh_decode(table_ii1, &out) && out == example);
+  // V.44 Appendix II.2: ten Cs and an X: ordinal C, codeword 4 (the one the decoder has yet to make: 6.4.1 rule 4), extension 7,
+  // ordinal X, FLUSH:  0 1100001 | 1 001000 | 01 0 00 0 010 | 0 0001101 | 1 100000, then a 0 (each code least significant bit first).
+  const Bytes cx = text_of("CCCCCCCCCCX");
+  const Bytes cx_lzjh{0x86, 0x09, 0x41, 0xB0, 0x03};
+  CHECK(encode(cx) == cx_lzjh && Ikev2Server::lzjh_encode(cx) == cx_lzjh);
+  CHECK(decode(cx_lzjh, &out) && out == cx);
+  CHECK(Ikev2Server::lzjh_decode(cx_lzjh, &out) && out == cx);
+  // The empty message is a FLUSH alone (1 100000 0); an ETM in the first octet carries the data as it is (Annex B).
+  CHECK(encode(Bytes()) == (Bytes{0x03}));
+  CHECK(decode(Bytes{0x03}, &out) && out.empty());
+  CHECK(decode(Bytes{0x01, 'h', 'i'}, &out) && out == text_of("hi"));
+  CHECK(Ikev2Server::lzjh_decode(Bytes{0x01, 'h', 'i'}, &out) && out == text_of("hi"));
+  // What follows the FLUSH is padding.
+  CHECK(decode(Bytes{0x86, 0x09, 0x41, 0xB0, 0x03, 0xFF, 0x12}, &out) && out == cx);
+  // Round trips both ways against the server's separate coder. Codewords past 63 need STEPUPs (7.11.2), long extensions the 8-bit form
+  // (Table 4), and the varied words fill the dictionary (1521 codewords), after which matching goes on with what is there (B.1.1).
+  Bytes text;
+  for (int i = 0; i < 1400; ++i) text.push_back(static_cast<uint8_t>("an IPComp test packet, LZJH: "[i % 29]));
+  Bytes noise(1400);
+  TestRandom r(5);
+  r.fill(ByteView(noise.data(), noise.size()));
+  Bytes runs;
+  for (int i = 0; i < 3000; ++i) runs.push_back(static_cast<uint8_t>(i / 300));
+  Bytes mixed = text;
+  append(mixed, noise);
+  append(mixed, text);
+  Bytes words;
+  {
+    static const char* const kWords[] = {"tunnel ", "packet ", "gateway ", "address ", "route ", "server ", "client ", "key ",
+                                         "proposal ", "child ", "notify ", "payload ", "header ", "cookie ", "nonce ", "lifetime "};
+    TestRandom pick(9);
+    while (words.size() < 20000) {
+      append(words, text_of(kWords[next32(pick) % 16]));
+      if (next32(pick) % 7 == 0) words.push_back(static_cast<uint8_t>(next32(pick)));
+    }
+  }
+  Bytes high;   // ordinals above 127 only from the middle on
+  for (int i = 0; i < 500; ++i) high.push_back(static_cast<uint8_t>(i < 250 ? 'a' + i % 7 : 0x80 + i % 50));
+  const Bytes one{'x'}, two{0xEE, 0xEE};
+  for (const Bytes* in : std::initializer_list<const Bytes*>{&text, &noise, &runs, &mixed, &words, &high, &example, &cx, &one, &two}) {
+    const Bytes ours = encode(*in);
+    CHECK(decode(ours, &out) && out == *in);
+    CHECK(Ikev2Server::lzjh_decode(ours, &out) && out == *in);
+    const Bytes theirs = Ikev2Server::lzjh_encode(*in);
+    CHECK(decode(theirs, &out) && out == *in);
+  }
+  CHECK(encode(text).size() < text.size() / 8);
+  CHECK(encode(runs).size() < 100);
+  CHECK(encode(words).size() < words.size() / 2);
+  CHECK(encode(noise).size() > noise.size());   // (incompressible: IPComp sends such a packet as it is)
+  // The largest input; one byte more is refused.
+  {
+    Bytes biggest(media::LzjhCompressor::kMaxInput);
+    for (size_t i = 0; i < biggest.size(); ++i) biggest[i] = static_cast<uint8_t>(i * 7 / 13);
+    CHECK(decode(encode(biggest), &out) && out == biggest);
+    ByteBuffer b(alloc);
+    const Bytes too_big(media::LzjhCompressor::kMaxInput + 1);
+    CHECK(!compressor.compress(view(too_big), &b));
+  }
+  // The output bound: exactly enough passes; one byte less fails and leaves the buffer as it was.
+  {
+    const Bytes z = encode(text);
+    CHECK(decode(z, &out, text.size()) && out == text);
+    CHECK(!decode(z, &out, text.size() - 1));
+    ByteBuffer b(alloc);
+    CHECK(b.put8(0x55));
+    CHECK(!decompressor.decompress(view(z), &b, 100) && b.size() == 1 && b.view()[0] == 0x55);
+    CHECK(decompressor.decompress(view(z), &b, text.size()) && b.size() == text.size() + 1 && b.view()[0] == 0x55);
+    CHECK(!decode(Bytes{0x01, 'h', 'i'}, &out, 1));   // (data after ETM counts too)
+  }
+  // Malformed messages. Cut short anywhere before the FLUSH:
+  const Bytes good = encode(text);
+  for (size_t n = 0; n + 1 < good.size(); ++n) CHECK(!decode(Bytes(good.begin(), good.begin() + n), &out));
+  auto both_refuse = [&](const LzjhBits& m) { return !decode(m.bytes, &out) && !Ikev2Server::lzjh_decode(m.bytes, &out); };
+  auto both_give = [&](const LzjhBits& m, const Bytes& want) {
+    Bytes theirs;
+    return decode(m.bytes, &out) && out == want && Ikev2Server::lzjh_decode(m.bytes, &theirs) && theirs == want;
+  };
+  //   a codeword the decoder has not made: 4 first (C1 is 4, but no string is being made), 5 after one ordinal (C1 is 4)
+  CHECK(both_refuse(LzjhBits().put(1, 1).put(4, 6).put(1, 1).put(1, 6)));
+  CHECK(both_refuse(LzjhBits().put(0, 1).put('A', 7).put(1, 1).put(5, 6).put(1, 1).put(1, 6)));
+  //   4 (C1) after an ordinal is "AA" (rule 4); after an extension C1 names nothing being made
+  CHECK(both_give(LzjhBits().put(0, 1).put('A', 7).put(1, 1).put(4, 6).put(1, 1).put(1, 6), text_of("AAA")));
+  CHECK(both_refuse(LzjhBits().put(0, 1).put('A', 7).put(1, 1).put(4, 6).put(0b10, 2).put(1, 1).put(1, 1).put(6, 6).put(1, 1).put(1, 6)));
+  //   ETM after the first code
+  CHECK(both_refuse(LzjhBits().put(0, 1).put('A', 7).put(1, 1).put(0, 6).put(0, 1).put('B', 8)));
+  //   a second STEPUP for ordinals (8 bits already)
+  CHECK(both_refuse(LzjhBits().put(1, 1).put(2, 6).put(0, 1).put(0xC8, 8).put(1, 1).put(2, 6).put(0, 1).put(0x41, 8).put(1, 1).put(1, 6)));
+  {
+    //   codewords widened past 11 bits (six STEPUPs); five are allowed
+    LzjhBits m;
+    for (int w = 6; w < 12; ++w) m.put(1, 1).put(2, w);
+    m.put(1, 1).put(1, 12);
+    CHECK(both_refuse(m));
+    LzjhBits ok;
+    ok.put(0, 1).put('a', 7);
+    for (int w = 6; w < 11; ++w) ok.put(1, 1).put(2, w);
+    ok.put(1, 1).put(1, 11);
+    CHECK(both_give(ok, text_of("a")));
+  }
+  //   extensions: 'x', codeword 4 ("xx"), extension 253 makes 255 (allowed: "x" and 255 more); then codeword 5 (255 long) and any extension is too long;
+  //   an extension of 254 never fits
+  CHECK(both_give(LzjhBits().put(0, 1).put('x', 7).put(1, 1).put(4, 6).put(0b10, 2).put(0b1000, 4).put(253 - 13, 8).put(1, 1).put(1, 6),
+                  Bytes(256, 'x')));
+  CHECK(both_refuse(LzjhBits()
+                        .put(0, 1).put('x', 7).put(1, 1).put(4, 6).put(0b10, 2).put(0b1000, 4).put(253 - 13, 8)
+                        .put(1, 1).put(5, 6).put(0b10, 2).put(1, 1).put(1, 1).put(1, 6)));
+  CHECK(both_refuse(LzjhBits().put(0, 1).put('x', 7).put(1, 1).put(4, 6).put(0b10, 2).put(0b1000, 4).put(254 - 13, 8).put(1, 1).put(1, 6)));
+  //   REINIT empties the dictionary: 'a' 'b' (string 4 "ab"), REINIT, then 4 is unknown again; ordinals go on
+  CHECK(both_refuse(LzjhBits().put(0, 1).put('a', 7).put(0, 1).put('b', 7).put(1, 1).put(3, 6).put(1, 1).put(4, 6).put(1, 1).put(1, 6)));
+  CHECK(both_give(LzjhBits().put(0, 1).put('a', 7).put(0, 1).put('b', 7).put(1, 1).put(3, 6).put(0, 1).put('c', 7).put(1, 1).put(1, 6),
+                  text_of("abc")));
+  // Every single-bit flip of good messages: decoded or refused, never past the bound, and both decoders agree.
+  for (const Bytes* in : std::initializer_list<const Bytes*>{&text, &mixed, &words}) {
+    const Bytes z = encode(*in);
+    const size_t step = in == &text ? 1 : 5;
+    for (size_t bit = 0; bit < z.size() * 8; bit += step) {
+      Bytes bad = z;
+      bad[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+      Bytes theirs;
+      const bool ours_ok = decode(bad, &out, 30000);
+      const bool theirs_ok = Ikev2Server::lzjh_decode(bad, &theirs) && theirs.size() <= 30000;
+      CHECK(ours_ok == theirs_ok);
+      if (ours_ok && theirs_ok) CHECK(out == theirs && out.size() <= 30000);
+    }
+  }
+  // Random junk: never past the bound, and the buffer untouched when refused.
+  for (int i = 0; i < 3000; ++i) {
+    Bytes junk(1 + next32(r) % 64);
+    r.fill(ByteView(junk.data(), junk.size()));
+    ByteBuffer b(alloc);
+    if (decompressor.decompress(view(junk), &b, 512)) CHECK(b.size() <= 512);
+    else CHECK(b.size() == 0);
+  }
+}
+
+static void test_ikev2_ipcomp_lzjh() {
+  {
+    // A server that takes only LZJH: agreed, both ways, against the server's own coder.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {4};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{2, 3, 4}));
+    CHECK(v.server->ipcomp_transform() == 4 && v.logged("IPComp LZJH"));
+    CHECK(v.tunnel->description().contains(StringView("IPComp LZJH")));
+    CHECK(v.bed->echo(30000));
+    CHECK(v.bed->udp_round_trip(1200));
+    CHECK(v.server->ipcomp_in > 0 && v.server->ipcomp_out > 0 && v.server->ipcomp_bad == 0);
+    // Damaged LZJH from the server is dropped: no FLUSH; a codeword the decoder has not made.
+    for (const Bytes& data : {Bytes{0x82, 0x84}, LzjhBits().put(0, 1).put('A', 7).put(1, 1).put(5, 6).put(1, 1).put(1, 6).bytes}) {
+      const uint64_t lost = v.tunnel->statistics().packets_dropped;
+      Bytes p{4, 0};
+      w16(p, v.server->client_cpi());
+      append(p, data);
+      v.server->send_raw_esp(108, p);
+      CHECK(v.bed->run_until([&] { return v.tunnel->statistics().packets_dropped > lost; }, 2000));
+    }
+    CHECK(v.tunnel->state() == TunnelState::Up);
+    const int in = v.server->ipcomp_in, out = v.server->ipcomp_out;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out && v.server->ipcomp_bad == 0);
+  }
+  {
+    // Only LZJH offered (any case), taken by a server that has all three; a rekey the server starts keeps it.
+    Ikev2ServerConfig cfg = ipcomp_config();
+    cfg.ipcomp_transforms = {2, 3, 4};
+    V2 v(cfg);
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "LZJH");
+    CHECK_UP(v);
+    CHECK((v.server->client_ipcomp_offers == std::vector<uint8_t>{4}));
+    CHECK(v.server->ipcomp_transform() == 4);
+    v.server->start_child_rekey();
+    CHECK(v.bed->run_until([&] { return v.server->server_rekeys == 1 && v.server->child_rekeys >= 1; }, 10000));
+    CHECK(v.server->ipcomp_transform() == 4);
+    const int in = v.server->ipcomp_in, out = v.server->ipcomp_out;
+    CHECK(v.bed->echo(20000));
+    CHECK(v.server->ipcomp_in > in && v.server->ipcomp_out > out && v.server->ipcomp_bad == 0);
+  }
+  {
+    // Listed twice: refused before anything is sent.
+    V2 v(ipcomp_config());
+    v.set(ipsec::keys::kIpcomp, "1");
+    v.set(ipsec::keys::kIpcompTransforms, "lzjh,deflate,lzjh");
     CHECK(!v.connect(1000));
     CHECK(v.tunnel->error() == TunnelError::Configuration && v.server->sa_inits == 0);
   }
@@ -3665,6 +3907,69 @@ static void test_ikev2_addke_responder_parsers() {
   });
 }
 
+
+// ---------------------------------------------------------------- DHCPINFORM through the tunnel, run by the manager (Windows RRAS)
+
+// The IKEv2 tunnel under VpnManager against a server whose DHCP relay answers the DHCPINFORM through the tunnel (as RRAS does): the
+// routes of option 249, the DNS server and suffix are added while the connection is up and traffic to them goes into the tunnel. With
+// traffic selectors that leave out the broadcast address (a narrowed TSr), the DHCPINFORM cannot go and the log says so.
+static void test_ikev2_dhcp_inform() {
+  for (const bool narrowed : {false, true}) {
+    VpnBed bed;
+    Ikev2ServerConfig cfg;
+    cfg.auth = Ikev2ServerConfig::Auth::Psk;
+    cfg.split = narrowed;
+    Ikev2Server server(bed, cfg, false);
+    vpntest::DhcpInformServer dhcp;
+    dhcp.routes = {{198, 18, 0, 0, 15}, {172, 20, 0, 0, 16, 10, 99, 0, 1}};
+    dhcp.dns = {{10, 99, 0, 54}};
+    dhcp.domain = "ad.corp.example";
+    server.dhcp = &dhcp;
+    bed.server_poll = [&] { server.poll(); };
+    bed.server_send = [&](ConstByteView p) { return server.send_packet(p); };
+    VpnManagerBed m(bed, [](const TunnelEnvironment& e) { return make_ikev2_tunnel(e); });
+    m.prompter.password = cfg.psk;
+    VpnProfile p(m.a);
+    p.protocol = VpnProtocol::Ikev2;
+    CHECK(p.name.assign("RRAS IKEv2") && p.server.assign("203.0.113.5"));
+    CHECK(p.settings.set(vpn::keys::kAuth, "psk") && p.settings.set(vpn::keys::kFullTunnel, "0"));
+    m.manager.connect(m.add(p));
+    const bool up = m.run_until([&] { return m.state() == VpnState::Connected; }, 30000);
+    CHECK(up);
+    if (!up) {
+      m.dump();
+      return;
+    }
+    NetworkStack* vpn = m.vpn();
+    NetworkStack* phys = m.stacks.at(0);
+    if (narrowed) {
+      CHECK(m.run_until([&] { return m.logged("could not be sent through the tunnel"); }, 3000));
+      CHECK(dhcp.informs == 0 && m.manager.status().addresses.dns_count >= 1 && m.state() == VpnState::Connected);
+      CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 18, 0, 5))) == phys);
+      continue;
+    }
+    CHECK(m.run_until([&] { return m.logged("DHCPINFORM answered"); }, 3000));
+    CHECK(dhcp.informs == 1 && dhcp.last_ciaddr[0] == 10 && dhcp.last_ciaddr[1] == 99 && dhcp.last_ciaddr[3] == 2);
+    // the DHCPINFORM as Windows sends it: htype 8, the RAS adapter's address, "MSFT 5.0"
+    CHECK(!dhcp.messages.empty() && dhcp.messages[0][1] == 8 && dhcp.messages[0][29] == 0x53 && dhcp.messages[0][30] == 0x45);
+    const VpnStatus s = m.manager.status();
+    CHECK(s.state == VpnState::Connected && !s.full_tunnel);
+    CHECK(s.addresses.dns_count >= 1 && s.addresses.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 54)));
+    CHECK(s.addresses.domain_at(0) == "ad.corp.example");
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 19, 7, 7))) == vpn && m.stacks.route(IpAddress(Ipv4Address::make(172, 20, 0, 9))) == vpn);
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(93, 184, 216, 34))) == phys && m.stacks.dns_stack("dc.ad.corp.example") == vpn);
+    // traffic to a DHCP route goes through the tunnel: the server sees ESP carrying it
+    const int before = server.esp_in;
+    auto socket = vpn->udp_open(0);
+    const uint8_t hello[16] = {1, 2, 3};
+    CHECK(socket && socket->send_to(Ipv4Address::make(198, 18, 0, 5), 9, ConstByteView(hello)));
+    CHECK(m.run_until([&] { return server.esp_in > before; }, 2000));
+    m.manager.disconnect();
+    CHECK(m.run_until([&] { return m.state() == VpnState::Disconnected; }, 5000));
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(198, 18, 0, 5))) == phys);
+  }
+}
+
 int main(int argc, char** argv) {
   static const struct {
     const char* name;
@@ -3680,6 +3985,7 @@ int main(int argc, char** argv) {
       {"test_identities", test_identities},
       {"test_ikev2_eap_full_tunnel", test_ikev2_eap_full_tunnel},
       {"test_ikev2_split_dns", test_ikev2_split_dns},
+      {"test_ikev2_dhcp_inform", test_ikev2_dhcp_inform},
       {"test_ikev2_eap_password_change", test_ikev2_eap_password_change},
       {"test_ikev2_psk_split", test_ikev2_psk_split},
       {"test_ikev2_cbc_natt_fragmented_cert", test_ikev2_cbc_natt_fragmented_cert},
@@ -3715,6 +4021,8 @@ int main(int argc, char** argv) {
       {"test_ikev2_ipcomp_not_agreed", test_ikev2_ipcomp_not_agreed},
       {"test_lzs", test_lzs},
       {"test_ikev2_ipcomp_lzs", test_ikev2_ipcomp_lzs},
+      {"test_lzjh", test_lzjh},
+      {"test_ikev2_ipcomp_lzjh", test_ikev2_ipcomp_lzjh},
       {"test_ikev2_addke_parsers", test_ikev2_addke_parsers},
       {"test_ikev2_mlkem768", test_ikev2_mlkem768},
       {"test_ikev2_mlkem768_1024", test_ikev2_mlkem768_1024},

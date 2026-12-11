@@ -215,7 +215,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   Answer answer_ = Answer::Waiting;
   bool question_shown_ = false, abandon_questions_ = false;
   network::remote::CredentialFields question_fields_ = network::remote::CredentialFields::Password;
-  bool question_failed_ = false, question_changed_ = false;
+  bool question_failed_ = false, question_changed_ = false, question_key_only_ = false;
   String question_user_, answer_user_, answer_password_;
   uint8_t question_fingerprint_[32] = {};
   // Waking the interface's thread.

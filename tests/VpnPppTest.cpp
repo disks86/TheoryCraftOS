@@ -850,6 +850,7 @@ static void test_ppp_fuzz() {
 #include "VpnTlsServer.hpp"
 #include "VpnSstpServer.hpp"
 #include "VpnL2tpServer.hpp"
+#include "VpnManagerBed.hpp"
 
 // ---------------------------------------------------------------- EAP-TLS and PEAP (Eap/EapTlsPeer, through the engine and the tunnels)
 
@@ -1500,6 +1501,121 @@ static void test_eap_tunnels() {
   }
 }
 
+
+// ---------------------------------------------------------------- DHCPINFORM over PPP, run by the manager (Windows RRAS)
+
+// SSTP, PPTP and L2TP under VpnManager: after IPCP the client sends a DHCPINFORM over the PPP link, the server's DHCP relay answers, and its
+// routes (option 121 here, 249 there), DNS server and suffix are added while the connection is up. The PPTP server's relay is left out
+// next (RRAS without the DHCP Relay Agent discards the DHCPINFORM): the connection keeps IPCP's settings, and dhcp_inform 0 sends none.
+static void test_ppp_dhcp_inform() {
+  const auto check_applied = [](VpnManagerBed& m, vpntest::DhcpInformServer& dhcp, const char* what) {
+    const bool answered = m.run_until([&] { return m.logged("DHCPINFORM answered"); }, 5000);
+    CHECK(answered);
+    if (!answered) {
+      std::fprintf(stderr, "  (%s)\n", what);
+      m.dump();
+      return;
+    }
+    CHECK(dhcp.informs == 1);
+    const VpnStatus s = m.manager.status();
+    CHECK(s.state == VpnState::Connected && !s.full_tunnel && str(s.addresses.domain_at(0)) == "ras.corp.example");
+    CHECK(s.addresses.dns_count >= 1 && s.addresses.dns[0] == IpAddress(Ipv4Address::make(10, 99, 0, 54)));
+    CHECK(m.stacks.route(IpAddress(Ipv4Address::make(10, 50, 1, 1))) == m.vpn() && m.stacks.route(IpAddress(Ipv4Address::make(93, 184, 216, 34))) == m.stacks.at(0));
+    CHECK(m.stacks.dns_stack("fs.ras.corp.example") == m.vpn());
+  };
+  const auto profile_for = [](VpnProfile& p, std::initializer_list<std::pair<const char*, const char*>> extra) {
+    CHECK(p.settings.set(keys::kFullTunnel, "0"));
+    for (auto& kv : extra) CHECK(p.settings.set(kv.first, kv.second));
+  };
+  {   // SSTP (option 249)
+    SstpRun r;
+    vpntest::DhcpInformServer dhcp;
+    dhcp.routes = {{10, 50, 0, 0, 16}};
+    dhcp.dns = {{10, 99, 0, 54}};
+    dhcp.domain = "ras.corp.example";
+    r.server->peer.dhcp = &dhcp;
+    VpnManagerBed m(r.bed, [](const TunnelEnvironment& e) { return make_sstp_tunnel(e); });
+    m.prompter.password = "correct horse";
+    VpnProfile p(m.a);
+    sstp_profile(p);
+    CHECK(p.server.assign("203.0.113.5"));   // (the manager resolves no names here; the tunnel is told the server is vpn.example.test)
+    CHECK(p.settings.set(keys::kCaCertificate, StringView(r.pki.ca_pem.c_str(), r.pki.ca_pem.size())));
+    profile_for(p, {});
+    m.manager.connect(m.add(p));
+    CHECK(m.run_until([&] { return m.state() == VpnState::Connected; }, 90000));
+    check_applied(m, dhcp, "sstp");
+  }
+  {   // PPTP (option 121, and a search list)
+    PptpRun r;
+    vpntest::DhcpInformServer dhcp;
+    dhcp.routes = {{10, 50, 0, 0, 16}};
+    dhcp.send_249 = false;
+    dhcp.send_121 = true;
+    dhcp.dns = {{10, 99, 0, 54}};
+    dhcp.domain = "ras.corp.example";
+    dhcp.search = {"lab.example"};
+    r.server.peer.dhcp = &dhcp;
+    VpnManagerBed m(r.bed, [](const TunnelEnvironment& e) { return make_pptp_tunnel(e); });
+    m.prompter.password = "correct horse";
+    VpnProfile p(m.a);
+    pptp_profile(p);
+    profile_for(p, {});
+    m.manager.connect(m.add(p));
+    CHECK(m.run_until([&] { return m.state() == VpnState::Connected; }, 60000));
+    check_applied(m, dhcp, "pptp");
+    CHECK(m.logged("(option 121)") && m.stacks.dns_stack("x.lab.example") == m.vpn());
+  }
+  {   // L2TP (over plain UDP, as the L2TP tests run it)
+    L2tpRun r;
+    vpntest::DhcpInformServer dhcp;
+    dhcp.routes = {{10, 50, 0, 0, 16}};
+    dhcp.dns = {{10, 99, 0, 54}};
+    dhcp.domain = "ras.corp.example";
+    r.server.peer.dhcp = &dhcp;
+    VpnManagerBed m(r.bed, [&r](const TunnelEnvironment& e) {
+      auto c = UniquePointer<UdpChannel>::make(r.bed.lan.alloc, r.bed.lan.a, Ipv4Address::make(10, 0, 0, 2));
+      return make_l2tp_tunnel_over(e, UniquePointer<IDatagramChannel>(util::move(c)));
+    });
+    m.prompter.password = "correct horse";
+    VpnProfile p(m.a);
+    l2tp_profile(p);
+    profile_for(p, {});
+    m.manager.connect(m.add(p));
+    CHECK(m.run_until([&] { return m.state() == VpnState::Connected; }, 90000));
+    check_applied(m, dhcp, "l2tp");
+  }
+  {   // No relay agent: the DHCPINFORMs go unanswered; the connection keeps what IPCP gave and logs it.
+    PptpRun r;
+    vpntest::DhcpInformServer dhcp;
+    dhcp.answer = false;
+    r.server.peer.dhcp = &dhcp;
+    VpnManagerBed m(r.bed, [](const TunnelEnvironment& e) { return make_pptp_tunnel(e); });
+    m.prompter.password = "correct horse";
+    VpnProfile p(m.a);
+    pptp_profile(p);
+    m.manager.connect(m.add(p));
+    CHECK(m.run_until([&] { return m.state() == VpnState::Connected; }, 60000));
+    const TunnelAddresses before = m.manager.status().addresses;
+    CHECK(m.run_until([&] { return m.logged("No answer to the DHCPINFORM"); }, 130000));
+    CHECK(dhcp.informs == 5 && m.state() == VpnState::Connected);
+    const TunnelAddresses after = m.manager.status().addresses;
+    CHECK(after.route_count == before.route_count && after.dns_count == before.dns_count && after.domain_view() == before.domain_view());
+  }
+  {   // dhcp_inform 0: nothing is sent.
+    PptpRun r;
+    vpntest::DhcpInformServer dhcp;
+    r.server.peer.dhcp = &dhcp;
+    VpnManagerBed m(r.bed, [](const TunnelEnvironment& e) { return make_pptp_tunnel(e); });
+    m.prompter.password = "correct horse";
+    VpnProfile p(m.a);
+    pptp_profile(p);
+    CHECK(p.settings.set(keys::kDhcpInform, "0"));
+    m.manager.connect(m.add(p));
+    CHECK(m.run_until([&] { return m.state() == VpnState::Connected; }, 60000));
+    CHECK(m.run_until([] { return false; }, 10000) == false && dhcp.informs == 0 && !m.logged("DHCPINFORM"));
+  }
+}
+
 int main() {
   test_rc4();
   test_mppe();
@@ -1515,6 +1631,7 @@ int main() {
   test_ppp_peap();
   test_ppp_eap_fuzz();
   test_eap_tunnels();
+  test_ppp_dhcp_inform();
   if (g_failures) {
     std::fprintf(stderr, "VpnPppTest: %d failure(s)\n", g_failures);
     return 1;

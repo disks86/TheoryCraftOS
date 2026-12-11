@@ -39,12 +39,17 @@
 // A tunnel that finds this computer inside the corporate network (TunnelState::Inside: GlobalProtect's internal host detection) brings no
 // interface up and changes no route; the state is VpnState::Inside, and when the network that reaches the server changes the connection
 // starts again from the beginning, which looks again where this computer is.
+// IKEv2, SSTP, PPTP and L2TP connections then ask the server, as Windows does, for split routes, DNS servers and the DNS suffix with a
+// DHCPINFORM through the tunnel (DhcpInform.hpp; keys::kDhcpInform turns it off). When the DHCPACK comes, its routes and names join the
+// tunnel's own and the interface, the resolver and the routing are updated while the connection stays up; with no answer the connection
+// keeps what the tunnel gave, and the log says so.
 #pragma once
 #include "Kernel/Sync.hpp"
 #include "Kernel/Thread.hpp"
 #include "Network/HostTrust.hpp"
 #include "Network/NetworkStackSet.hpp"
 #include "Network/Tls/TlsSession.hpp"
+#include "Network/Vpn/DhcpInform.hpp"
 #include "Network/Vpn/IVpnTunnel.hpp"
 #include "Network/Vpn/TunnelInterface.hpp"
 #include "Network/Vpn/VpnControl.hpp"
@@ -123,13 +128,21 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   static void wake(void* self);
   void begin_attempt();
   void end_tunnel(bool tell_server);
-  void apply_up();                           // the tunnel came up: addresses, routing
+  // The tunnel came up: addresses, routing. `refresh`: it was up already and only what it is given changed (a DHCPINFORM's answer): the
+  // connection's time and state stay as they are.
+  void apply_up(bool refresh = false);
   void apply_down(bool keep_kill_switch);    // routing back to the physical networks (or blocked)
   void fail(TunnelError error, StringView text);
   void set_state(VpnState state);
   void add_log(StringView line);
   void add_log_parts(StringView a, StringView b);
   bool build_routing(TunnelRouting* routing, bool up) const;
+  // DHCPINFORM through the tunnel (DhcpInform.hpp), on the VPN thread: started when the tunnel comes up (or its address changes), polled
+  // every step while it is up, its answer merged into what the tunnel gave.
+  bool dhcp_inform_wanted() const;
+  void start_dhcp_inform();
+  void poll_dhcp_inform();
+  void merge_dhcp(TunnelAddresses* a) const;
   bool resolve_server(IpAddress* out);
   bool resolve_host(StringView host, IpAddress* out);
   void serve_inside();
@@ -182,6 +195,10 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   TunnelRouting routing_scratch_;            // (large: kept off the thread's stack)
   DnsServerRules dns_rules_scratch_;         // (the same)
   TunnelAddresses applied_;                  // what the tunnel gave when apply_up() last ran (a change while up is applied again)
+  TunnelAddresses effective_;                // applied_ with the DHCPINFORM's answer merged in: what routing is built from
+  DhcpInformClient dhcp_inform_;
+  bool dhcp_answered_ = false;               // dhcp_inform_'s answer is merged into effective_
+  bool dhcp_send_failed_ = false;            // (logged once per connection)
 
   // What status() reports (under status_lock_).
   mutable kernel::Mutex status_lock_;
