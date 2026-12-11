@@ -129,24 +129,99 @@ Size MenuPopup::default_size() const {
     if (s > shortcut) shortcut = s;
   }
   if (searchable_) height += kSearchHeight;
+  // Too tall for the room it has: as much as fits, with the arrows (at least three rows, whatever the room).
+  const int32_t least = 4 + 2 * kArrowHeight + 3 * kRowHeight + (searchable_ ? kSearchHeight : 0);
+  if (max_height_ > 0 && height > max_height_) height = max_height_ > least ? max_height_ : least;
   int32_t width = 26 + text + (shortcut ? 24 + shortcut : 0) + 14;
   if (width < min_width_) width = min_width_;
   return {width, height};
 }
 
+int32_t MenuPopup::content_height() const {
+  int32_t height = 0;
+  for (uint32_t i = 0; menu_ && i < menu_->item_count(); ++i)
+    if (visible(i)) height += row_height(i);
+  return height;
+}
+
+bool MenuPopup::overflows() const {
+  return content_height() > static_cast<int32_t>(bounds_.height) - 4 - (searchable_ ? kSearchHeight : 0);
+}
+
+int32_t MenuPopup::list_top() const { return 2 + (overflows() ? kArrowHeight : 0); }
+
+int32_t MenuPopup::list_bottom() const {
+  return static_cast<int32_t>(bounds_.height) - 2 - (searchable_ ? kSearchHeight : 0) - (overflows() ? kArrowHeight : 0);
+}
+
+void MenuPopup::scroll(int32_t rows) {
+  if (!menu_) return;
+  const uint32_t n = menu_->item_count();
+  // The last first item: the one from which the rest of the shown items fill the band.
+  uint32_t last_first = n;
+  int32_t room = list_bottom() - list_top();
+  while (last_first > 0) {
+    if (visible(last_first - 1)) {
+      const int32_t h = row_height(last_first - 1);
+      if (h > room) break;
+      room -= h;
+    }
+    --last_first;
+  }
+  uint32_t first = first_;
+  for (; rows < 0 && first > 0; ++rows) {
+    do --first;
+    while (first > 0 && !visible(first));
+  }
+  for (; rows > 0 && first < last_first; --rows) {
+    do ++first;
+    while (first < last_first && !visible(first));
+  }
+  if (first > last_first) first = last_first;
+  if (first != first_) {
+    first_ = first;
+    invalidate();
+  }
+}
+
+void MenuPopup::scroll_into_view(int32_t index) {
+  if (index < 0 || !overflows()) return;
+  const uint32_t target = static_cast<uint32_t>(index);
+  if (target < first_) {
+    first_ = target;
+    invalidate();
+    return;
+  }
+  // Down until the item's row ends inside the band.
+  while (first_ < target) {
+    int32_t bottom = list_top();
+    for (uint32_t i = first_; i <= target; ++i)
+      if (visible(i)) bottom += row_height(i);
+    if (bottom <= list_bottom()) break;
+    ++first_;
+    invalidate();
+  }
+}
+
+void MenuPopup::on_mouse_wheel(const MouseArgs& args) {
+  if (args.wheel) scroll(args.wheel > 0 ? -3 : 3);   // (up shows the items above)
+}
+
 int32_t MenuPopup::row_top(int32_t index) const {
-  int32_t y = 2;
-  for (int32_t i = 0; i < index; ++i)
+  int32_t y = list_top();
+  for (int32_t i = static_cast<int32_t>(first_); i < index; ++i)
     if (visible(static_cast<uint32_t>(i))) y += row_height(static_cast<uint32_t>(i));
   return y;
 }
 
 int32_t MenuPopup::item_at(int32_t y) const {
   if (!menu_) return -1;
-  int32_t top = 2;
-  for (uint32_t i = 0; i < menu_->item_count(); ++i) {
+  int32_t top = list_top();
+  const int32_t bottom = list_bottom();
+  for (uint32_t i = first_; i < menu_->item_count(); ++i) {
     if (!visible(i)) continue;
     const int32_t h = row_height(i);
+    if (top + h > bottom) break;   // (not shown: scrolled out below)
     if (y >= top && y < top + h) return static_cast<int32_t>(i);
     top += h;
   }
@@ -159,10 +234,30 @@ void MenuPopup::paint(Painter& painter) {
   const Rect2D all{0, 0, bounds_.width, bounds_.height};
   painter.fill(all, t.face);
   painter.bevel(all, false);
-  for (uint32_t i = 0; i < menu_->item_count(); ++i) {
+  const int32_t bottom = list_bottom();
+  if (overflows()) {   // the arrow strips: a triangle pointing up and one pointing down, grey where there is nothing more that way
+    const int32_t cx = static_cast<int32_t>(bounds_.width) / 2;
+    const bool more_above = first_ > 0;
+    bool more_below = false;
+    int32_t y = list_top();
+    for (uint32_t i = first_; i < menu_->item_count(); ++i) {
+      if (!visible(i)) continue;
+      y += row_height(i);
+      if (y > bottom) {
+        more_below = true;
+        break;
+      }
+    }
+    for (int32_t r = 0; r < 4; ++r) {
+      painter.line(cx - r, 2 + 5 + r, cx + r, 2 + 5 + r, more_above ? t.text : t.disabled_text);
+      painter.line(cx - r, bottom + kArrowHeight - 5 - r, cx + r, bottom + kArrowHeight - 5 - r, more_below ? t.text : t.disabled_text);
+    }
+  }
+  for (uint32_t i = first_; i < menu_->item_count(); ++i) {
     if (!visible(i)) continue;
     const MenuItem* it = menu_->item(i);
     const int32_t top = row_top(static_cast<int32_t>(i)), w = static_cast<int32_t>(bounds_.width);
+    if (top + row_height(i) > bottom) break;   // (the rest is scrolled out below)
     if (it->separator) {
       painter.line(4, top + kSeparatorHeight / 2 - 1, w - 5, top + kSeparatorHeight / 2 - 1, t.shadow);
       painter.line(4, top + kSeparatorHeight / 2, w - 5, top + kSeparatorHeight / 2, t.highlight);
@@ -223,6 +318,11 @@ void MenuPopup::run(int32_t index) {
 }
 
 void MenuPopup::on_mouse_up(const MouseArgs& args) {
+  if (overflows() && args.x >= 0 && args.x < static_cast<int32_t>(bounds_.width)) {   // a click on an arrow scrolls by a row
+    if (args.y >= 2 && args.y < list_top()) return scroll(-1);
+    const int32_t bottom = list_bottom();
+    if (args.y >= bottom && args.y < bottom + kArrowHeight) return scroll(1);
+  }
   if (armed_) run(item_at(args.y));
 }
 
@@ -235,6 +335,7 @@ void MenuPopup::step(int32_t direction, int32_t from) {
     const MenuItem* it = menu_->item(static_cast<uint32_t>(i));
     if (visible(static_cast<uint32_t>(i)) && !it->separator && it->enabled()) {
       highlighted_ = i;
+      scroll_into_view(i);
       invalidate();
       return;
     }
@@ -249,6 +350,7 @@ void MenuPopup::edit_query(bool erase, char c) {
     return;
   }
   highlighted_ = -1;
+  first_ = 0;   // (the matches from the top)
   step(1, -1);  // the first match is the one Enter runs
   invalidate();
 }

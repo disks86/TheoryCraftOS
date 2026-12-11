@@ -41,6 +41,9 @@ void MenuButton::open_menu() {
   if (open_ || menu_.item_count() == 0) return;
   popup_.show(&menu_);
   const Point o = window_origin();
+  // The room on the side it opens to: a menu taller than that scrolls.
+  const int32_t below = static_cast<int32_t>(w->bounds().height) - (o.y + static_cast<int32_t>(bounds_.height));
+  popup_.set_max_height(direction_ == Direction::Up ? o.y : below);
   const int32_t y = direction_ == Direction::Up ? o.y - popup_.preferred_size().height : o.y + static_cast<int32_t>(bounds_.height);
   if (w->open_popup(&popup_, this, o.x, y)) open_ = true;  // after open_popup: it closes any previous popup
   invalidate();

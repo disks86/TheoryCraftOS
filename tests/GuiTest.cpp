@@ -1479,6 +1479,8 @@ static void test_desktop() {
     CHECK(start.open() && w.popup() != nullptr);
     const Rect2D menu = w.popup()->bounds();
     CHECK(menu.y + static_cast<int32_t>(menu.height) <= o.y && menu.x == o.x && menu.width >= 180);
+    // More programs than the 480-pixel screen has room for above the taskbar: the menu fits the room and scrolls, from the top.
+    CHECK(menu.y >= 0 && start.popup().first_shown() == 0 && static_cast<int32_t>(start.menu().item_count()) * gui::MenuPopup::kRowHeight > o.y);
     // It ends with Shut Down: clicking elsewhere first just closes the menu.
     mouse.at(20000, 10000, hardware::mouse_button::kLeft);
     mouse.at(20000, 10000, 0);
@@ -1496,6 +1498,8 @@ static void test_desktop() {
     d.step(5500000);
     kb.push(key::kUp, true); kb.push(key::kUp, false);       // back to File Explorer
     kb.push(key::kUp, true); kb.push(key::kUp, false);       // the selection wraps past the top to the last item, Shut Down... (whatever programs are listed between)
+    d.step(5700000);
+    CHECK(start.open() && start.popup().first_shown() > 0);   // (scrolled down to show it)
     kb.push(key::kEnter, true); kb.push(key::kEnter, false);
     d.step(6000000);
     // A modal confirmation opens first; nothing is shut down yet.

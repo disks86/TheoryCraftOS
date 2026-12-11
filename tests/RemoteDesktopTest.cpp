@@ -189,6 +189,8 @@ struct RemoteVncPeer final : fakenet::IPeer {
           used = 8;
           const uint32_t keysym = (uint32_t{in[4]} << 24) | (uint32_t{in[5]} << 16) | (uint32_t{in[6]} << 8) | in[7];
           log.keys.push_back(keysym | (in[1] ? 0x80000000u : 0));
+          // As QEMU does: a press of a lock key toggles that lock (and its LED, reported with the next full update).
+          if (in[1]) log.leds ^= keysym == 0xFFE5u ? 4 : keysym == 0xFF7Fu ? 2 : keysym == 0xFF14u ? 1 : 0;
         } else if (type == 5) {   // PointerEvent
           if (in.size() < 6) break;
           used = 6;
@@ -225,6 +227,11 @@ bool remote_wait(desktop::RemoteDesktop& c, Done done) {
   }
   c.tick();
   return done();
+}
+
+uint8_t remote_leds(RemoteLog& log) {
+  std::lock_guard<std::mutex> hold(log.m);
+  return log.leds;
 }
 
 bool remote_has_key(RemoteLog& log, uint32_t value) {
@@ -603,13 +610,14 @@ static void ui_guide_remote() {
       CHECK(other.scaled() && other.settings().recent_count() == 1);
     }
 
-    // The lock keys: when the screen gets the keyboard, the remote computer's are brought in line with this keyboard's (the server said by
-    // QEMU's LED state that all of its locks are off; here Caps Lock and Num Lock are on).
+    // The lock keys: when the screen gets the keyboard, the remote computer's are brought in line with this keyboard's (QEMU's LED state
+    // tells the client what the server's locks are; here Caps Lock and Num Lock are on, so Caps Lock at least is pressed: Num Lock may
+    // already be on from the sync when the connection was made).
     w.set_lock_keys(hardware::lock_key::kCapsLock | hardware::lock_key::kNumLock);
     CHECK(raw(0x4A, true, ctrl_alt) && w.focus() == &c.computer_box());   // (Ctrl+Alt+Home: the keyboard back)
     log.clear();
     CHECK(choose(w, bar, "View", "Remote Screen") && w.focus() == &c.screen());
-    CHECK(remote_wait(c, [&] { return remote_has_key(log, 0xFFE5u | 0x80000000u) && remote_has_key(log, 0xFFE5u) && remote_has_key(log, 0xFF7Fu | 0x80000000u); }));
+    CHECK(remote_wait(c, [&] { return remote_has_key(log, 0xFFE5u | 0x80000000u) && remote_has_key(log, 0xFFE5u) && remote_leds(log) == (4 | 2); }));
     CHECK(!remote_has_key(log, 0xFF14u | 0x80000000u));   // (Scroll Lock is off on both)
     w.set_lock_keys(hardware::lock_key::kInitial);
 

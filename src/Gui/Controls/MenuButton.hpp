@@ -31,6 +31,7 @@ class MenuButton : public Control, public MenuHost {
 
   void set_text(StringView text) { UiGuard lock(this); text_.assign(text); invalidate(); }
   Menu& menu() { return menu_; }
+  const MenuPopup& popup() const { return popup_; }
   void set_direction(Direction d) { UiGuard lock(this); direction_ = d; }
   void set_menu_min_width(int32_t width) { UiGuard lock(this); popup_.set_min_width(width); }
   // Adds a search box to the bottom of the menu that filters its items as you type (see MenuPopup::set_searchable).

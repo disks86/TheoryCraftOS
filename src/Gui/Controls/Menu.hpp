@@ -114,15 +114,22 @@ class Menu {
 // The drop-down part of a menu (a popup).
 class MenuPopup final : public Control {
  public:
-  static constexpr int32_t kRowHeight = 20, kSeparatorHeight = 8, kSearchHeight = 28;
+  static constexpr int32_t kRowHeight = 20, kSeparatorHeight = 8, kSearchHeight = 28, kArrowHeight = 14;
 
   MenuPopup(allocators::IAllocator& allocator, MenuHost& host) : Control(allocator), host_(host), query_(allocator) {}
   void set_min_width(int32_t width) { min_width_ = width; }
+  // The most height the popup may take (the room the screen has for it; 0: no limit). A menu taller than that shows a part of its items,
+  // with an arrow strip at the top and bottom to scroll it by clicking; the mouse wheel scrolls it too, and the keys keep the highlighted
+  // item in view.
+  void set_max_height(int32_t height) { max_height_ = height; }
+  // The first item shown (0 unless the menu is scrolled).
+  uint32_t first_shown() const { return first_; }
   // `armed_`: a menu opened by a mouse press ignores the release of that press until the pointer has moved, so a click that opens it at
   // the pointer cannot also choose an item.
   void show(Menu* menu) {
     menu_ = menu;
     highlighted_ = -1;
+    first_ = 0;
     armed_ = false;
     query_.clear();
     if (menu_ && !searchable_) menu_->assign_access_keys();   // (in a searchable menu the letters are what is searched for)
@@ -139,6 +146,7 @@ class MenuPopup final : public Control {
   void paint(Painter& painter) override;
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs& args) override;
+  void on_mouse_wheel(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
   bool shows_caret() const override { return searchable_; }
   void highlight_first() { step(1, -1); }
@@ -154,9 +162,19 @@ class MenuPopup final : public Control {
   int32_t row_top(int32_t index) const;
   void step(int32_t direction, int32_t from);
   void run(int32_t index);
+  // Scrolling: the height of the items shown (all that match), whether they need more room than there is, the band the items are drawn
+  // in (below the top arrow, above the bottom one and the search box), and moving `first_`.
+  int32_t content_height() const;
+  bool overflows() const;
+  int32_t list_top() const;
+  int32_t list_bottom() const;
+  void scroll(int32_t rows);
+  void scroll_into_view(int32_t index);
 
   MenuHost& host_;
   int32_t min_width_ = 100;
+  int32_t max_height_ = 0;
+  uint32_t first_ = 0;   // the first item drawn when the menu is scrolled
   Menu* menu_ = nullptr;
   int32_t highlighted_ = -1;
   bool armed_ = false;

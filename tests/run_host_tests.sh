@@ -870,7 +870,7 @@ for t in "${WANTED[@]}"; do
                 src/Desktop/RemoteDesktop.cpp src/Desktop/RemoteDesktopSettings.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Desktop/CredentialsDialog.cpp src/Desktop/TransferDialogs.cpp src/Gui/*.cpp $(ls src/Gui/Controls/*.cpp | grep -vE "DocumentView|PageRasterizer|SlideView|SlideList") src/Gui/Windows/*.cpp \
                 src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Math/FloatMath.cpp src/Hardware/Keyboard/KeyCodes.cpp $remote_src src/Crypto/*.cpp \
                 src/Network/Tls/TlsKeys.cpp src/Network/Dns/AddressText.cpp src/Media/Zlib.cpp src/Hardware/VideoCodec/Software/Jpeg*.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp \
-                src/Hardware/VideoCodec/VideoTypes.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/FileSystem/FileSystemTypes.cpp $rdp_channel_deps ;;
+                src/Hardware/VideoCodec/VideoTypes.cpp src/Hardware/VideoCodec/ColorConvert.cpp $rdp_channel_deps ;;
     VncTest) build_and_run VncTest tests/VncTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/FileSystemTypes.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/RemoteDesktop/Vnc/*.cpp \
                 src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Crypto/*.cpp src/Media/Zlib.cpp \
                 src/Hardware/VideoCodec/Software/Jpeg*.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/Keyboard/KeyCodes.cpp \
