@@ -34,6 +34,53 @@ int gray_of(uint32_t p) {
 
 }  // namespace
 
+bool RowHalftoner::init(uint32_t width, Halftone method) {
+  release_view(allocator_, errors_);
+  errors_ = ArrayView<int16_t>();
+  width_ = width;
+  method_ = method;
+  flip_ = false;
+  if (width == 0) [[unlikely]] return false;
+  if (method != Halftone::ErrorDiffusion) return true;
+  errors_ = allocate_view<int16_t>(allocator_, (uint64_t{width} + 2) * 2);
+  if (errors_.empty()) [[unlikely]] return false;
+  errors_.fill(0);
+  return true;
+}
+
+bool RowHalftoner::row(ConstByteView gray, uint32_t y, ByteView bits) {
+  if (gray.size() != width_ || bits.size() != (uint64_t{width_} + 7) / 8) [[unlikely]] return false;
+  bits.fill(0);
+  if (method_ == Halftone::Threshold) {
+    for (uint32_t x = 0; x < width_; ++x) bits[x >> 3] = static_cast<uint8_t>(bits[x >> 3] | uint32_t(gray[x] < 128) << (7 - (x & 7)));
+    return true;
+  }
+  if (method_ == Halftone::Ordered) {
+    const uint8_t* matrix = kBayer8 + (y & 7) * 8;
+    for (uint32_t x = 0; x < width_; ++x) {
+      const uint32_t black = (((255 - gray[x]) * 64 + 255) >> 8) > matrix[x & 7];
+      bits[x >> 3] = static_cast<uint8_t>(bits[x >> 3] | black << (7 - (x & 7)));
+    }
+    return true;
+  }
+  // Floyd-Steinberg: this row's errors in one half, the next row's in the other (each with a guard element on both sides).
+  const uint64_t stride = uint64_t{width_} + 2;
+  ArrayView<int16_t> cur = errors_.subview(flip_ ? stride : 0, stride), next = errors_.subview(flip_ ? 0 : stride, stride);
+  for (uint32_t x = 0; x < width_; ++x) {
+    const int v = gray[x] + cur[x + 1];
+    const bool black = v < 128;
+    const int e = v - (black ? 0 : 255);
+    cur[x + 2] = static_cast<int16_t>(cur[x + 2] + e * 7 / 16);
+    next[x] = static_cast<int16_t>(next[x] + e * 3 / 16);
+    next[x + 1] = static_cast<int16_t>(next[x + 1] + e * 5 / 16);
+    next[x + 2] = static_cast<int16_t>(next[x + 2] + e / 16);
+    bits[x >> 3] = static_cast<uint8_t>(bits[x >> 3] | uint32_t(black) << (7 - (x & 7)));
+  }
+  cur.fill(0);   // it becomes the row after next
+  flip_ = !flip_;
+  return true;
+}
+
 uint32_t packbits(const uint8_t* d, uint32_t n, uint8_t* out) {
   uint32_t o = 0, i = 0;
   while (i < n) {

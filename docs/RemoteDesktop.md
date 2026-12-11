@@ -331,8 +331,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
   ends of the tests, written from the specifications, not against a Windows server.
-- RDP channels: printers get PostScript or PCL, not XPS (nothing on
-  this system renders XPS to what a printer reads). On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
+- RDP channels: printers get PostScript or PCL, not XPS. The XPS renderer and XPS printing exist ([Xps.md](Xps.md)), but Easy Print also
+  needs the client end of MS-RDPEXPS (the TSVCTKT and XPSRD dynamic channels: print capabilities, print ticket and DEVMODE conversion),
+  which is not written, so RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT is not announced and DR_PRN_USING_XPS is ignored. On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
   volumes and the read-only file systems (setting them, or creating a file with them, answers `STATUS_NOT_SUPPORTED`); short names are the
   session's, not written to the volume (another program on this computer does not see them, and a FAT volume's own short names are not
   read); byte-range locks hold only between the handles of the session; the file systems report one kind of modification, so a request

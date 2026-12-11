@@ -579,6 +579,14 @@ add_executable(BOOTX64
   src/Presentation/SlidePainter.cpp
   src/Presentation/Xml.cpp
   src/Presentation/Pptx.cpp
+  src/Document/Xps/XpsColor.cpp
+  src/Document/Xps/XpsImage.cpp
+  src/Document/Xps/XpsPackage.cpp
+  src/Document/Xps/XpsPrint.cpp
+  src/Document/Xps/XpsPrintTicket.cpp
+  src/Document/Xps/XpsRaster.cpp
+  src/Document/Xps/XpsRenderer.cpp
+  src/Document/Xps/XpsXml.cpp
   src/Proofing/English/EnglishUsWords.cpp
   src/Proofing/English/EnglishLexicon.cpp
   src/Proofing/English/EnglishSpellChecker.cpp
