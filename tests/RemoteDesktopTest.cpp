@@ -453,6 +453,9 @@ static void ui_guide_remote() {
     CHECK(choose(w, bar, "Options", "Play Remote Sound") && !c.sound_played() && !bar.find_item("Options", "Play Remote Sound")->checked());
     CHECK(c.status_label().text().contains("does not play") && c.status_label().text().contains("next connection"));
     CHECK(choose(w, bar, "Options", "Share Printers") && !c.printers_shared() && c.status_label().text().contains("not offered"));
+    CHECK(bar.find_item("Options", "Share Smart Cards")->checked() && c.smart_cards_shared());
+    CHECK(choose(w, bar, "Options", "Share Smart Cards") && !c.smart_cards_shared() && !bar.find_item("Options", "Share Smart Cards")->checked());
+    CHECK(choose(w, bar, "Options", "Share Smart Cards") && c.smart_cards_shared());
     CHECK(choose(w, bar, "Options", "Play Remote Sound") && c.sound_played());
 
     // The labels of the connection row carry access keys (Alt+C: the Computer box). Enter there with nothing typed says what is missing; so

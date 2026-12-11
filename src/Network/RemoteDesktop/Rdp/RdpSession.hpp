@@ -64,8 +64,9 @@
 // The message channel (auto-detection, heartbeats) and the UDP multitransport with Soft-Sync: Rdp/RdpMultitransport.hpp.
 //
 // Not done (the server is not offered them, so it does not use them): the persistent bitmap cache (the Persistent Key List sent is empty),
-// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache, smart-card,
-// serial and parallel port redirection, static channels over UDP (TRANSPORTTYPE_UDP_PREFERRED). A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
+// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache,
+// serial and parallel port redirection, static channels over UDP (TRANSPORTTYPE_UDP_PREFERRED). A redirection to a smart-card sign-in (LB_SMARTCARD_LOGON) goes on when this computer's
+// smart-card readers are offered (SessionSettings::smart_cards, through rdpdr: Rdp/RdpSmartCard.hpp) and fails with Unsupported when they are not.
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"

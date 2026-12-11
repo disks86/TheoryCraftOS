@@ -58,6 +58,10 @@ namespace hardware {
 class IPrinter;
 }
 
+namespace smartcard {
+class SmartCardManager;
+}
+
 namespace network {
 class TlsSocket;
 struct TlsConfig;
@@ -173,6 +177,7 @@ struct SessionEnvironment {
   audio::AudioCaptureHub* capture = nullptr;     // the microphone the remote computer may record from
   filesystem::IFileSystem* files = nullptr;      // the system's files, for the folder shared as a drive
   IRedirectedPrinters* printers = nullptr;       // the printers offered to the remote computer
+  smartcard::SmartCardManager* smart_cards = nullptr;   // the smart-card readers offered to the remote computer (and for smart-card sign-in)
 };
 
 // What a session is started with. Strings are copied by start().
@@ -192,6 +197,7 @@ struct SessionSettings {
   bool microphone = false;             // let the remote computer record from this computer's microphone (the capture hub)
   bool share_desktop = false;          // share the /Desktop folder as a drive, read and write (the files)
   bool printers = true;                // offer this computer's printers (the printers)
+  bool smart_cards = true;             // offer this computer's smart-card readers (the smart cards)
 };
 
 // One pointer picture: 0xAARRGGBB pixels, `width` x `height`, with the point that is the pointer's position.

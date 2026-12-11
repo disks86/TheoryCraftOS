@@ -73,7 +73,8 @@ a case to `make_session()`.
   the Client Info PDU as it came). A password encrypted for the target (`LB_PASSWORD_IS_PK_ENCRYPTED`) is sent with the redirection GUID
   over RDSTLS. The target's certificate in the packet (`LB_TARGET_CERTIFICATE`) is accepted without a question when the broker's own
   identity was checked by TLS. `LB_NOREDIRECT` keeps the information for later connections; a TsvUrl that is not the one this end sent
-  ends the session; `LB_SMARTCARD_LOGON` is refused with the reason. Five redirections in a row without a session in between are a loop.
+  ends the session; `LB_SMARTCARD_LOGON` goes on when smart cards are shared (the target's sign-in screen uses the redirected card)
+  and is refused with the reason when they are not. Five redirections in a row without a session in between are a loop.
 - **Automatic reconnection** (5.5): the auto-reconnect cookie of the Save Session Info PDU is kept, with the session's identifier from
   the logon notifications. When the connection breaks (not when the user disconnects, nor when the server ends the session with error info
   or a Disconnect Provider Ultimatum) it is made again up to five times, after pauses of 0, 1, 2, 4 and 8 seconds, the status bar saying
@@ -165,6 +166,13 @@ a case to `make_session()`.
   byte-range locks (waiting ones granted when the range is freed) and the file system controls Windows asks of a redirected drive. With
   **Options > Share Printers** (on) each of the system's printers is offered with the PostScript or PCL class driver, and a print job
   goes to the printer when the remote computer closes it.
+- **Smart-card redirection** (MS-RDPESC, `Rdp/RdpSmartCard.*`) over `rdpdr`. With **Options > Share Smart Cards** (on) this computer's
+  smart-card readers are announced as the device `SCARD` (type 0x20, with the smart-card capability set and `SpecialTypeDeviceCap` 1),
+  and every `SCARD_IOCTL_*` the remote computer's winscard sends goes to the resource manager: the call's structure is decoded from the
+  RPC type serialization (NDR) with every count, pointer and string checked, and the return structure is encoded back. Calls that wait
+  (GetStatusChange with a time-out, BeginTransaction on a card another handle holds) are kept and answered from the channel's poll;
+  Cancel and ReleaseContext end them. The remote computer reaches only the contexts it established and the cards it connected; the session
+  ending releases them. See [SmartCards.md](SmartCards.md).
 - **Ending**: the server's error info is shown in the status bar ("Another user connected to the session."); signing out or disconnecting
   on the remote computer ends the session normally.
 
@@ -234,7 +242,8 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   sent (it is optional), Map Surface To Window, Map Surface To Scaled Output and Map Surface To Scaled Window end the session as
   unsupported (10.7 asks the server not to send the scaled ones; the window ones are for RemoteApp), and AVC pictures are always converted
   with BT.709 full range rather than the matrix the stream's VUI names; the Frame Acknowledge capability of surface commands is not offered
-  (frame markers are taken and need no acknowledgement); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
+  (frame markers are taken and need no acknowledgement); smart-card sign-in to the network level authentication itself (PKINIT and CredSSP's TSSmartCardCreds: the card can be used on the
+  remote sign-in screen through the redirection, but not to authenticate before the session); Kerberos armoring (FAST),
   which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
   delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
   changed from the window (kpasswd).
@@ -242,7 +251,7 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
   ends of the tests, written from the specifications, not against a Windows server.
-- RDP channels: smart-card, serial and parallel ports are not redirected (there is no reader layer: they are not announced); printers get PostScript or
+- RDP channels: serial and parallel ports are not redirected (they are not announced); printers get PostScript or
   PCL, not XPS. On the redirected drive the Windows attributes other than read-only (hidden, system, archive) cannot be kept by the file
   systems underneath (setting them answers `STATUS_NOT_SUPPORTED`), there are no 8.3 short names, byte-range locks hold only between the
   handles of the session, and change notifications come from comparing the folder each second rather than from the file system.
@@ -264,7 +273,7 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   side written from the specification (not with `RdpSecurity`): the client random decrypted with the server's private key, every MAC
   checked, the key updates after more than 4096 packets each way, each method and level, the proprietary certificate and the X.509 chain,
   licensing encrypted and not; server redirection in both forms (unreachable first address, routing token, cluster data, credentials,
-  the pinned certificate, RDSTLS, `LB_NOREDIRECT`, the TsvUrl, the loop limit, smart cards); automatic reconnection (TLS and Standard RDP
+  the pinned certificate, RDSTLS, `LB_NOREDIRECT`, the TsvUrl, the loop limit, smart-card sign-in with and without shared readers); automatic reconnection (TLS and Standard RDP
   Security, a failed attempt, the Auto-Reconnect Status PDU, no reconnection after a sign-out, every attempt failing); the new parsers
   truncated and with bits flipped.
 - `tests/RdpUdpTest.cpp`: RDP-UDP against a server end written from MS-RDPEUDP: the specification's FEC example (coefficients, the FEC

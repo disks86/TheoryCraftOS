@@ -216,4 +216,6 @@ void set_thread_io_priority(Thread*, uint8_t, uint16_t) {}
 namespace hardware {
 uint64_t read_tsc() { return now_us(); }   // (a counter running at 1 MHz)
 uint64_t tsc_ticks_per_us() { return 1; }
+// The monotonic clock (weak: a test may run its own).
+__attribute__((weak)) uint64_t uptime_us() { return now_us(); }
 }  // namespace hardware

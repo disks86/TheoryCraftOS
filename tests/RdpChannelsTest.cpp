@@ -55,10 +55,20 @@
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSmartCard.hpp"
+#include "FakeSmartCard.hpp"
 
 using namespace network::remote;
 using namespace network::remote::rdp;
 using Bytes = std::vector<uint8_t>;
+
+// A clock the smart-card tests move (time-outs of waiting calls).
+namespace hardware_clock {
+uint64_t now_us = 1000000;
+}
+namespace hardware {
+uint64_t uptime_us() { return hardware_clock::now_us; }
+}  // namespace hardware
 
 namespace {
 
@@ -1856,6 +1866,567 @@ void test_devices(const std::string& tmp) {
   CHECK(a.live == 0);
 }
 
+
+// --- smart-card redirection (MS-RDPESC) ---------------------------------------------------------------------------------------------------
+
+// NDR as the server's winscard writes it: referent ids for embedded pointers, the referents after the structure in field order.
+struct Ndr {
+  Bytes b;
+  uint32_t ref = 0x00020000;
+  void pad() { while (b.size() % 4) b.push_back(0); }
+  Ndr& u32(uint32_t v) { pad(), le32(b, v); return *this; }
+  Ndr& ptr(bool present = true) {
+    u32(present ? ref : 0);
+    ref += present ? 4 : 0;
+    return *this;
+  }
+  Ndr& array(const Bytes& v) { u32(uint32_t(v.size())), add(b, v), pad(); return *this; }
+  Ndr& fixed(const Bytes& v) { add(b, v); return *this; }
+  Ndr& str(const std::string& s, bool wide) {
+    const uint32_t n = uint32_t(s.size() + 1);
+    u32(n), u32(0), u32(n);
+    if (wide) add(b, utf16(s, true));
+    else add(b, text(s)), b.push_back(0);
+    pad();
+    return *this;
+  }
+  // REDIR_SCARDCONTEXT and REDIR_SCARDHANDLE: the fixed parts; id() is a referent.
+  Ndr& context_fixed() { return u32(4).ptr(); }
+  Ndr& handle_fixed() { return u32(4).ptr().u32(4).ptr(); }
+  Ndr& id(uint32_t v) {
+    Bytes x;
+    le32(x, v);
+    return array(x);
+  }
+};
+Bytes multi(const std::vector<std::string>& names, bool wide) {
+  Bytes m;
+  for (const std::string& n : names) {
+    if (wide) add(m, utf16(n, true));
+    else add(m, text(n)), m.push_back(0);
+  }
+  if (wide) m.push_back(0);
+  m.push_back(0);
+  return m;
+}
+// The type serialization headers around the NDR.
+Bytes serialized(const Bytes& ndr) {
+  Bytes m = {1, 0x10, 8, 0, 0xCC, 0xCC, 0xCC, 0xCC};
+  Bytes body = ndr;
+  while (body.size() % 8) body.push_back(0);
+  le32(m, uint32_t(body.size())), le32(m, 0);
+  add(m, body);
+  return m;
+}
+struct Out {
+  Bytes d;
+  size_t p = 0;
+  bool ok = true;
+  uint32_t u32() {
+    while (p % 4) ++p;
+    if (p + 4 > d.size()) return ok = false, 0;
+    const uint32_t v = get32(&d[p]);
+    p += 4;
+    return v;
+  }
+  Bytes take(size_t n) {
+    if (p + n > d.size()) return ok = false, Bytes();
+    Bytes v(d.begin() + long(p), d.begin() + long(p + n));
+    p += n;
+    return v;
+  }
+  Bytes array() { return take(u32()); }
+};
+
+struct SmartCardRig {
+  TestAllocator& a;
+  FakeHost host;
+  smartcard::SmartCardManager manager;
+  fakecard::FakeReader r1, r2;
+  UniquePointer<RdpDevices> devices;
+  uint32_t next_completion = 1;
+  std::vector<Bytes> requests;   // (every DR_CONTROL_REQ made, for the damaged runs)
+
+  explicit SmartCardRig(TestAllocator& alloc) : a(alloc), host(alloc), manager(alloc) {
+    r2.card = false;
+    CHECK(manager.add_reader(&r1) && manager.add_reader(&r2));
+    (void)manager.poll();
+    devices = UniquePointer<RdpDevices>::make(a, a, host, nullptr, StringView(), nullptr, StringView("PC-7"));
+    devices->set_smart_cards(&manager);
+    CHECK(devices->initialize());
+    devices->channel_joined(1004);
+    start();
+  }
+  ~SmartCardRig() {
+    devices = UniquePointer<RdpDevices>();
+    manager.remove_reader(&r1);
+    manager.remove_reader(&r2);
+  }
+  bool message(const Bytes& m) { return devices->channel_message(view(m)); }
+  void start() {
+    Bytes announce;
+    le16(announce, 1), le16(announce, 0x000D), le32(announce, 0x2A);
+    CHECK(message(DeviceRig::core(0x496E, announce)));
+    Bytes caps;
+    le16(caps, 1), le16(caps, 0), le16(caps, 1), le16(caps, 44), le32(caps, 2), add(caps, Bytes(36, 0));
+    CHECK(message(DeviceRig::core(0x5350, caps)));
+    Bytes confirm;
+    le16(confirm, 1), le16(confirm, 0x000C), le32(confirm, 0x2A);
+    CHECK(message(DeviceRig::core(0x4343, confirm)));
+    CHECK(message(DeviceRig::core(0x554C, {})));
+    Bytes reply;
+    le32(reply, 0x20), le32(reply, 0);
+    CHECK(message(DeviceRig::core(0x6472, reply)));
+  }
+  // The DR_CONTROL_REQ of an IOCTL with this NDR.
+  static Bytes control_request(uint32_t code, const Bytes& ndr, uint32_t output = 65536) {
+    const Bytes input = serialized(ndr);
+    Bytes b;
+    le32(b, output), le32(b, uint32_t(input.size())), le32(b, code), add(b, Bytes(20, 0)), add(b, input);
+    return b;
+  }
+  // One request of the device; its completion if one came now.
+  Completion irp(uint32_t major, const Bytes& body) {
+    const size_t before = host.sent.size();
+    Bytes m;
+    le32(m, 0x20), le32(m, 1), le32(m, next_completion), le32(m, major), le32(m, 0);
+    add(m, body);
+    const uint32_t id = next_completion++;
+    CHECK(message(DeviceRig::core(0x4952, m)));
+    if (host.sent.size() == before) return Completion();
+    return DeviceRig::parse(host.sent.back().second, id);
+  }
+  Completion ioctl(uint32_t code, const Ndr& ndr, uint32_t output = 65536) {
+    const Bytes body = control_request(code, ndr.b, output);
+    requests.push_back(body);
+    return irp(0x0E, body);
+  }
+  // The return structure of a completion (after OutputBufferLength and the 16 header bytes).
+  static Out result(const Completion& c) {
+    Out o;
+    o.ok = c.valid && c.status == 0 && c.body.size() >= 20 && get32(&c.body[0]) == c.body.size() - 4 && c.body[4] == 1 && c.body[5] == 0x10 &&
+           get32(&c.body[8]) == 0xCCCCCCCC && get32(&c.body[12]) == c.body.size() - 20 && (c.body.size() - 20) % 8 == 0;
+    if (o.ok) o.d.assign(c.body.begin() + 20, c.body.end());
+    return o;
+  }
+  // The last completion sent (a call answered by poll()).
+  Completion last(uint32_t id) { return host.sent.empty() ? Completion() : DeviceRig::parse(host.sent.back().second, id); }
+
+  uint32_t establish(uint32_t scope = 0) {
+    Out o = result(ioctl(scard_ioctl::kEstablishContext, Ndr().u32(scope)));
+    const uint32_t rc = o.u32(), length = o.u32(), present = o.u32();
+    const Bytes id = o.array();
+    CHECK(o.ok && rc == 0 && length == 4 && present && id.size() == 4);
+    return id.size() == 4 ? get32(id.data()) : 0;
+  }
+  uint32_t simple(uint32_t code, uint32_t context) {
+    Out o = result(ioctl(code, Ndr().context_fixed().id(context)));
+    const uint32_t rc = o.u32();
+    return o.ok ? rc : 0xDEAD;
+  }
+  uint32_t connect(uint32_t context, const std::string& reader, bool wide, uint32_t share, uint32_t* card, uint32_t* protocol) {
+    Ndr n;
+    n.ptr().context_fixed().u32(share).u32(3).str(reader, wide).id(context);
+    Out o = result(ioctl(wide ? scard_ioctl::kConnectW : scard_ioctl::kConnectA, n));
+    const uint32_t rc = o.u32();
+    o.u32(), o.u32(), o.u32(), o.u32();
+    *protocol = o.u32();
+    if (rc == 0) {
+      const Bytes c = o.array(), h = o.array();
+      CHECK(c.size() == 4 && h.size() == 4 && get32(c.data()) == context);
+      *card = h.size() == 4 ? get32(h.data()) : 0;
+    }
+    return o.ok ? rc : 0xDEAD;
+  }
+  // HCardAndDisposition_Call; 0xFFFF: no answer yet.
+  uint32_t card_call(uint32_t code, uint32_t context, uint32_t card, uint32_t disposition) {
+    Ndr n;
+    n.handle_fixed().u32(disposition).id(context).id(card);
+    const Completion c = ioctl(code, n);
+    if (!c.valid) return 0xFFFF;
+    Out o = result(c);
+    const uint32_t rc = o.u32();
+    return o.ok ? rc : 0xDEAD;
+  }
+  uint32_t transmit(uint32_t context, uint32_t card, const Bytes& apdu, Bytes* response, uint32_t capacity = 1024, bool recv_pci = true) {
+    Ndr n;
+    n.handle_fixed().u32(2).u32(0).ptr(false).u32(uint32_t(apdu.size())).ptr().ptr(recv_pci).u32(0).u32(capacity);
+    n.id(context).id(card).array(apdu);
+    if (recv_pci) n.u32(2).u32(0).ptr(false);
+    Out o = result(ioctl(scard_ioctl::kTransmit, n));
+    const uint32_t rc = o.u32();
+    const uint32_t pci = o.u32();
+    const uint32_t length = o.u32();
+    const uint32_t data = o.u32();
+    if (pci) CHECK(o.u32() == 2 && o.u32() == 0 && o.u32() == 0);
+    response->clear();
+    if (data) *response = o.array();
+    CHECK(!data || response->size() == length);
+    CHECK(rc != 0 || bool(pci) == recv_pci);
+    return o.ok ? rc : 0xDEAD;
+  }
+  // GetStatusChange for two readers.
+  Completion status_change(uint32_t context, uint32_t timeout, const uint32_t current[2], bool wide = true, const std::string& second = "Fake Reader 1") {
+    Ndr n;
+    n.context_fixed().u32(timeout).u32(2).ptr().id(context).u32(2);
+    n.ptr().u32(current[0]).u32(0).u32(0).fixed(Bytes(36, 0));
+    n.ptr().u32(current[1]).u32(0).u32(0).fixed(Bytes(36, 0));
+    n.str("Fake Reader 0", wide).str(second, wide);
+    return ioctl(wide ? scard_ioctl::kGetStatusChangeW : scard_ioctl::kGetStatusChangeA, n);
+  }
+  struct States {
+    uint32_t rc = 0xDEAD, count = 0, current[2] = {}, event[2] = {}, atr_length[2] = {};
+    Bytes atr[2];
+  };
+  static States states(const Completion& c) {
+    States s;
+    Out o = result(c);
+    s.rc = o.u32();
+    s.count = o.u32();
+    if (o.u32()) {
+      CHECK(o.u32() == s.count);
+      for (uint32_t i = 0; i < s.count && i < 2; ++i) {
+        s.current[i] = o.u32(), s.event[i] = o.u32(), s.atr_length[i] = o.u32();
+        s.atr[i] = o.take(36);
+      }
+    }
+    if (!o.ok) s.rc = 0xDEAD;
+    return s;
+  }
+};
+
+std::string from_multi(const Bytes& m, bool wide) {
+  std::string out;
+  if (wide) {
+    for (size_t i = 0; i + 1 < m.size(); i += 2) out.push_back(m[i] ? char(m[i]) : '|');
+  } else {
+    for (uint8_t c : m) out.push_back(c ? char(c) : '|');
+  }
+  return out;
+}
+
+void test_smart_cards() {
+  using namespace smartcard;
+  TestAllocator a;
+  {
+    SmartCardRig rig(a);
+    auto& sent = rig.host.sent;
+    // The capabilities have the smart-card set and SpecialTypeDeviceCap 1; the device list has "SCARD" (type 0x20).
+    CHECK(sent.size() == 4);
+    if (sent.size() == 4) {
+      const Bytes& caps = sent[2].second;
+      const uint8_t* g = &caps[8];
+      CHECK(get16(&caps[4]) == 2 && get32(g + 40) == 1 && get16(g + 44) == 5 && get16(g + 46) == 8 && get32(g + 48) == 1 && caps.size() == 8 + 44 + 8);
+      const Bytes& list = sent[3].second;
+      CHECK(get16(&list[2]) == 0x4441 && get32(&list[4]) == 1 && get32(&list[8]) == 0x20 && get32(&list[12]) == 0x20 &&
+            std::string(reinterpret_cast<const char*>(&list[16]), 8) == std::string("SCARD\0\0\0", 8) && get32(&list[24]) == 0 && list.size() == 28);
+    }
+    // The device opens and closes.
+    Completion c = rig.irp(0, Bytes(32, 0));
+    CHECK(c.valid && c.status == 0 && c.body.size() == 5);
+    c = rig.irp(2, Bytes(32, 0));
+    CHECK(c.valid && c.status == 0);
+
+    // Contexts.
+    const uint32_t ctx = rig.establish(kScopeUser);
+    CHECK(rig.devices->smart_card()->context_count() == 1);
+    CHECK(rig.simple(scard_ioctl::kIsValidContext, ctx) == 0 && rig.simple(scard_ioctl::kIsValidContext, ctx + 77) == scard::kInvalidHandle);
+    {
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kEstablishContext, Ndr().u32(9)));
+      CHECK(o.u32() == scard::kInvalidValue && o.u32() == 0 && o.u32() == 0 && o.ok);
+    }
+    // A context of this computer (not the remote one's) is out of reach.
+    uint32_t local = 0;
+    CHECK(rig.manager.establish_context(kScopeUser, &local) == scard::kSuccess);
+    CHECK(rig.simple(scard_ioctl::kIsValidContext, local) == scard::kInvalidHandle);
+
+    // ListReaders and ListReaderGroups, A and W, with each kind of buffer.
+    for (int wide = 0; wide < 2; ++wide) {
+      const uint32_t code = wide ? scard_ioctl::kListReadersW : scard_ioctl::kListReadersA;
+      Out o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().u32(0).ptr(false).u32(0).u32(0xFFFFFFFF).id(ctx)));
+      uint32_t rc = o.u32(), length = o.u32(), present = o.u32();
+      Bytes m = o.array();
+      CHECK(o.ok && rc == 0 && present && length == m.size() && from_multi(m, wide) == "Fake Reader 0|Fake Reader 1||");
+      o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().u32(0).ptr(false).u32(1).u32(0).id(ctx)));   // (a null buffer: the length)
+      rc = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == 0 && length == (wide ? 58u : 29u) && !present);
+      o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().u32(0).ptr(false).u32(0).u32(10).id(ctx)));
+      rc = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == scard::kInsufficientBuffer && length == (wide ? 58u : 29u) && !present);
+      const Bytes groups = multi({"SCard$DefaultReaders"}, wide);
+      o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().u32(uint32_t(groups.size())).ptr().u32(0).u32(0xFFFFFFFF).id(ctx).array(groups)));
+      rc = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == 0 && from_multi(o.array(), wide) == "Fake Reader 0|Fake Reader 1||");
+      const Bytes none = multi({"Nobody's"}, wide);
+      o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().u32(uint32_t(none.size())).ptr().u32(0).u32(0xFFFFFFFF).id(ctx).array(none)));
+      CHECK(o.u32() == scard::kNoReadersAvailable && o.ok);
+      o = SmartCardRig::result(rig.ioctl(wide ? scard_ioctl::kListReaderGroupsW : scard_ioctl::kListReaderGroupsA, Ndr().context_fixed().u32(0).u32(0xFFFFFFFF).id(ctx)));
+      rc = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == 0 && from_multi(o.array(), wide) == "SCard$DefaultReaders|SCard$AllReaders||");
+    }
+    // The reader and group database.
+    auto one = [&](uint32_t code, const std::string& s, bool wide) {
+      Out o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().ptr().id(ctx).str(s, wide)));
+      const uint32_t rc = o.u32();
+      return o.ok ? rc : 0xDEAD;
+    };
+    auto two = [&](uint32_t code, const std::string& s1, const std::string& s2, bool wide) {
+      Out o = SmartCardRig::result(rig.ioctl(code, Ndr().context_fixed().ptr().ptr().id(ctx).str(s1, wide).str(s2, wide)));
+      const uint32_t rc = o.u32();
+      return o.ok ? rc : 0xDEAD;
+    };
+    CHECK(one(scard_ioctl::kIntroduceReaderGroupA, "Desk", false) == 0 && one(scard_ioctl::kIntroduceReaderGroupW, "Lab", true) == 0);
+    CHECK(two(scard_ioctl::kAddReaderToGroupA, "Fake Reader 0", "Desk", false) == 0 && two(scard_ioctl::kAddReaderToGroupW, "Fake Reader 1", "Lab", true) == 0);
+    {
+      const Bytes desk = multi({"Desk"}, true);
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kListReadersW, Ndr().context_fixed().u32(uint32_t(desk.size())).ptr().u32(0).u32(0xFFFFFFFF).id(ctx).array(desk)));
+      o.u32(), o.u32(), o.u32();
+      CHECK(from_multi(o.array(), true) == "Fake Reader 0||" && o.ok);
+    }
+    CHECK(two(scard_ioctl::kRemoveReaderFromGroupA, "Fake Reader 0", "Desk", false) == 0 && two(scard_ioctl::kRemoveReaderFromGroupW, "Fake Reader 1", "Lab", true) == 0);
+    CHECK(one(scard_ioctl::kForgetReaderGroupA, "Desk", false) == 0 && one(scard_ioctl::kForgetReaderGroupW, "Lab", true) == 0);
+    CHECK(two(scard_ioctl::kIntroduceReaderW, "Front", "Fake Reader 0", true) == 0 && two(scard_ioctl::kIntroduceReaderA, "Front", "Fake Reader 1", false) == scard::kDuplicateReader);
+    {
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetDeviceTypeId, Ndr().context_fixed().ptr().id(ctx).str("Front", true)));
+      CHECK(o.u32() == 0 && o.u32() == kReaderTypeUsb && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetReaderIcon, Ndr().context_fixed().ptr().id(ctx).str("Front", true)));
+      CHECK(o.u32() == scard::kFileNotFound && o.u32() == 0 && o.u32() == 0 && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetDeviceTypeId, Ndr().context_fixed().ptr().id(ctx).str("Nobody", true)));
+      CHECK(o.u32() == scard::kUnknownReader && o.ok);
+    }
+    CHECK(one(scard_ioctl::kForgetReaderA, "Front", false) == 0 && one(scard_ioctl::kForgetReaderW, "Front", true) == scard::kUnknownReader);
+    {
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kAccessStartedEvent, Ndr().u32(0)));
+      CHECK(o.u32() == 0 && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kReleaseStartedEvent, Ndr().u32(0)));
+      CHECK(o.u32() == 0 && o.ok);
+    }
+
+    // GetStatusChange: an unaware caller is answered at once, A and W.
+    const uint32_t unaware[2] = {0, 0};
+    for (int wide = 0; wide < 2; ++wide) {
+      SmartCardRig::States s = SmartCardRig::states(rig.status_change(ctx, 0, unaware, wide));
+      CHECK(s.rc == 0 && s.count == 2 && (s.event[0] & (kStatePresent | kStateChanged)) == (kStatePresent | kStateChanged) && (s.event[1] & kStateEmpty) &&
+            s.atr_length[0] == rig.r1.atr.size() && Bytes(s.atr[0].begin(), s.atr[0].begin() + long(rig.r1.atr.size())) == rig.r1.atr);
+    }
+    SmartCardRig::States s = SmartCardRig::states(rig.status_change(ctx, 0, unaware));
+    uint32_t known[2] = {s.event[0] & ~kStateChanged, s.event[1] & ~kStateChanged};
+    // Nothing changes: a time-out of 0 is answered at once; one of 200 ms waits, and is answered when its time is up.
+    CHECK(SmartCardRig::states(rig.status_change(ctx, 0, known)).rc == scard::kTimeout);
+    c = rig.status_change(ctx, 200, known);
+    CHECK(!c.valid && rig.devices->smart_card()->waiting());
+    const uint32_t waiting_id = rig.next_completion - 1;
+    hardware_clock::now_us += 100000;
+    CHECK(rig.devices->poll(0) && rig.devices->smart_card()->wait_count() == 1);
+    hardware_clock::now_us += 150000;
+    CHECK(rig.devices->poll(0) && rig.devices->smart_card()->wait_count() == 0);
+    s = SmartCardRig::states(rig.last(waiting_id));
+    CHECK(s.rc == scard::kTimeout && s.count == 2 && s.current[0] == known[0]);
+    // A card comes into the second reader while a call waits without end.
+    c = rig.status_change(ctx, kInfinite, known);
+    CHECK(!c.valid);
+    const uint32_t insert_id = rig.next_completion - 1;
+    CHECK(rig.devices->poll(0) && rig.devices->smart_card()->waiting());
+    rig.r2.insert_card();
+    (void)rig.manager.poll();
+    CHECK(rig.devices->poll(0) && !rig.devices->smart_card()->waiting());
+    s = SmartCardRig::states(rig.last(insert_id));
+    CHECK(s.rc == 0 && (s.event[1] & kStateChanged) && (s.event[1] & kStatePresent));
+    known[1] = s.event[1] & ~kStateChanged;
+    // Cancel ends the wait.
+    c = rig.status_change(ctx, kInfinite, known);
+    const uint32_t cancelled_id = rig.next_completion - 1;
+    CHECK(!c.valid && rig.devices->smart_card()->waiting());
+    const size_t before_cancel = sent.size();
+    CHECK(rig.simple(scard_ioctl::kCancel, ctx) == 0);
+    CHECK(sent.size() == before_cancel + 2 && !rig.devices->smart_card()->waiting());
+    if (sent.size() == before_cancel + 2) CHECK(SmartCardRig::states(DeviceRig::parse(sent[before_cancel].second, cancelled_id)).rc == scard::kCancelled);
+    // An unknown reader is SCARD_STATE_UNKNOWN; more states than the IDL's range is a call that does not decode.
+    s = SmartCardRig::states(rig.status_change(ctx, 0, unaware, true, "Nobody"));
+    CHECK(s.rc == 0 && (s.event[1] & kStateUnknownBit));
+    {
+      Ndr n;
+      n.context_fixed().u32(0).u32(12).ptr().id(ctx);
+      c = rig.ioctl(scard_ioctl::kGetStatusChangeW, n);
+      CHECK(c.valid && c.status == 0xC000000D && c.body.size() == 4);
+    }
+
+    // LocateCards (once the card type is known) and LocateCardsByATR.
+    const uint8_t provider[16] = {};
+    CHECK(rig.manager.introduce_card_type(local, "YubiKey", provider, view(rig.r1.atr), view(Bytes(rig.r1.atr.size(), 0xFF))) == scard::kSuccess);
+    for (int wide = 0; wide < 2; ++wide) {
+      const Bytes cards = multi({"YubiKey"}, wide);
+      Ndr n;
+      n.context_fixed().u32(uint32_t(cards.size())).ptr().u32(1).ptr().id(ctx).array(cards).u32(1).ptr().u32(0).u32(0).u32(0).fixed(Bytes(36, 0)).str("Fake Reader 0", wide);
+      s = SmartCardRig::states(rig.ioctl(wide ? scard_ioctl::kLocateCardsW : scard_ioctl::kLocateCardsA, n));
+      CHECK(s.rc == 0 && s.count == 1 && (s.event[0] & kStateAtrMatch));
+      Bytes atr(36, 0), mask(36, 0);
+      for (size_t i = 0; i < rig.r1.atr.size(); ++i) atr[i] = rig.r1.atr[i], mask[i] = i < 2 ? 0xFF : 0;
+      Ndr m;
+      m.context_fixed().u32(1).ptr().u32(1).ptr().id(ctx).u32(1).u32(uint32_t(rig.r1.atr.size())).fixed(atr).fixed(mask).u32(1).ptr().u32(0).u32(0).u32(0).fixed(Bytes(36, 0)).str("Fake Reader 0", wide);
+      s = SmartCardRig::states(rig.ioctl(wide ? scard_ioctl::kLocateCardsByAtrW : scard_ioctl::kLocateCardsByAtrA, m));
+      CHECK(s.rc == 0 && s.count == 1 && (s.event[0] & kStateAtrMatch));
+    }
+
+    // Connect, Status, State, Transmit, Control, attributes.
+    uint32_t card = 0, protocol = 0;
+    CHECK(rig.connect(ctx, "Fake Reader 0", true, kShareShared, &card, &protocol) == 0 && card && protocol == kProtocolT1);
+    uint32_t card2 = 0;
+    CHECK(rig.connect(ctx, "Nobody", false, kShareShared, &card2, &protocol) == scard::kUnknownReader);
+    CHECK(rig.connect(ctx, "Fake Reader 1", false, kShareShared, &card2, &protocol) == 0 && protocol == kProtocolT1);
+    for (int wide = 0; wide < 2; ++wide) {
+      Out o = SmartCardRig::result(rig.ioctl(wide ? scard_ioctl::kStatusW : scard_ioctl::kStatusA, Ndr().handle_fixed().u32(0).u32(0xFFFFFFFF).u32(32).id(ctx).id(card)));
+      const uint32_t rc = o.u32(), length = o.u32(), present = o.u32(), state = o.u32(), proto = o.u32();
+      const Bytes atr = o.take(32);
+      const uint32_t atr_length = o.u32();
+      const Bytes names = present ? o.array() : Bytes();
+      CHECK(o.ok && rc == 0 && state == kSpecific && proto == kProtocolT1 && atr_length == rig.r1.atr.size() && length == names.size() &&
+            from_multi(names, wide) == "Fake Reader 0||" && Bytes(atr.begin(), atr.begin() + long(atr_length)) == rig.r1.atr);
+    }
+    {
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kState, Ndr().handle_fixed().u32(0).u32(36).id(ctx).id(card)));
+      const uint32_t rc = o.u32(), state = o.u32(), proto = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == 0 && state == kSpecific && proto == kProtocolT1 && length == rig.r1.atr.size() && present && o.array() == rig.r1.atr);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kState, Ndr().handle_fixed().u32(0).u32(4).id(ctx).id(card)));
+      CHECK(o.u32() == scard::kInsufficientBuffer && o.ok);
+    }
+    Bytes response;
+    CHECK(rig.transmit(ctx, card, {0x80, 0x10, 0, 0, 3, 7, 8, 9}, &response) == 0 && response == Bytes({7, 8, 9, 0x90, 0x00}));
+    CHECK(rig.transmit(ctx, card, {0x80, 0x10, 0, 0, 3, 7, 8, 9}, &response, 1024, false) == 0 && response == Bytes({7, 8, 9, 0x90, 0x00}));
+    CHECK(rig.transmit(ctx, card, {0x80, 0x10, 0, 0, 3, 7, 8, 9}, &response, 2) == scard::kInsufficientBuffer && response.empty());
+    CHECK(rig.transmit(ctx, card + 1000, {0x80, 0x14, 0, 0, 2}, &response) == scard::kInvalidHandle);
+    {
+      // A card handle of a context of this computer is out of reach.
+      uint32_t local_card = 0, p = 0;
+      CHECK(rig.manager.connect(local, "Fake Reader 0", kShareShared, kProtocolT1, &local_card, &p) == scard::kSuccess);
+      CHECK(rig.transmit(local, local_card, {0x80, 0x14, 0, 0, 2}, &response) == scard::kInvalidHandle);
+      CHECK(rig.manager.disconnect(local_card, kLeaveCard) == scard::kSuccess);
+    }
+    {
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kControl, Ndr().handle_fixed().u32(ioctl::kCcidEscape).u32(2).ptr().u32(0).u32(64).id(ctx).id(card).array({5, 6})));
+      const uint32_t rc = o.u32(), length = o.u32(), present = o.u32();
+      CHECK(o.ok && rc == 0 && length == 2 && present && o.array() == Bytes({5, 6}));
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kControl, Ndr().handle_fixed().u32(ioctl::kCcidEscape).u32(2).ptr().u32(0).u32(1).id(ctx).id(card).array({5, 6})));
+      CHECK(o.u32() == scard::kInsufficientBuffer && o.u32() == 2 && o.u32() == 0 && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetAttrib, Ndr().handle_fixed().u32(attr::kAtrString).u32(0).u32(0xFFFFFFFF).id(ctx).id(card)));
+      CHECK(o.u32() == 0 && o.u32() == rig.r1.atr.size() && o.u32() && o.array() == rig.r1.atr && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetAttrib, Ndr().handle_fixed().u32(attr::kAtrString).u32(1).u32(0).id(ctx).id(card)));
+      CHECK(o.u32() == 0 && o.u32() == rig.r1.atr.size() && o.u32() == 0 && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetAttrib, Ndr().handle_fixed().u32(attr::kAtrString).u32(0).u32(3).id(ctx).id(card)));
+      CHECK(o.u32() == scard::kInsufficientBuffer && o.ok);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kSetAttrib, Ndr().handle_fixed().u32(attr::kSupressT1IfsRequest).u32(4).ptr().id(ctx).id(card).array({1, 0, 0, 0})));
+      CHECK(o.u32() == 0 && o.ok && rig.r1.suppress);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kGetTransmitCount, Ndr().handle_fixed().id(ctx).id(card)));
+      CHECK(o.u32() == 0 && o.u32() == 3 && o.ok);
+    }
+    // Transactions: the second handle's BeginTransaction waits for the first's EndTransaction.
+    CHECK(rig.card_call(scard_ioctl::kBeginTransaction, ctx, card, 0) == 0);
+    {
+      const uint32_t ctx2 = rig.establish();
+      uint32_t other = 0;
+      CHECK(rig.connect(ctx2, "Fake Reader 0", false, kShareShared, &other, &protocol) == 0);
+      CHECK(rig.card_call(scard_ioctl::kBeginTransaction, ctx2, other, 0) == 0xFFFF && rig.devices->smart_card()->waiting());
+      const uint32_t begin_id = rig.next_completion - 1;
+      CHECK(rig.devices->poll(0) && rig.devices->smart_card()->waiting());
+      CHECK(rig.card_call(scard_ioctl::kEndTransaction, ctx, card, kLeaveCard) == 0);
+      CHECK(rig.devices->poll(0) && !rig.devices->smart_card()->waiting());
+      Out o = SmartCardRig::result(rig.last(begin_id));
+      CHECK(o.u32() == 0 && o.ok);
+      CHECK(rig.card_call(scard_ioctl::kEndTransaction, ctx2, other, kLeaveCard) == 0 && rig.card_call(scard_ioctl::kEndTransaction, ctx2, other, kLeaveCard) == scard::kNotTransacted);
+      // A reset through one handle: SCARD_W_RESET_CARD through the other until it reconnects.
+      CHECK(rig.card_call(scard_ioctl::kBeginTransaction, ctx2, other, 0) == 0 && rig.card_call(scard_ioctl::kEndTransaction, ctx2, other, kResetCard) == 0);
+      CHECK(rig.transmit(ctx, card, {0x80, 0x14, 0, 0, 2}, &response) == scard::kResetCard);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kReconnect, Ndr().handle_fixed().u32(kShareShared).u32(kProtocolT1).u32(kLeaveCard).id(ctx).id(card)));
+      CHECK(o.u32() == 0 && o.u32() == kProtocolT1 && o.ok);
+      CHECK(rig.transmit(ctx, card, {0x80, 0x14, 0, 0, 2}, &response) == 0);
+      // A transaction that waits ends when its context is released.
+      CHECK(rig.card_call(scard_ioctl::kBeginTransaction, ctx, card, 0) == 0);
+      CHECK(rig.card_call(scard_ioctl::kBeginTransaction, ctx2, other, 0) == 0xFFFF);
+      const uint32_t released_id = rig.next_completion - 1;
+      const size_t before = sent.size();
+      CHECK(rig.simple(scard_ioctl::kReleaseContext, ctx2) == 0 && sent.size() == before + 2);
+      if (sent.size() == before + 2) {
+        Out w = SmartCardRig::result(DeviceRig::parse(sent[before].second, released_id));
+        CHECK(w.u32() == scard::kCancelled && w.ok);
+      }
+      CHECK(rig.card_call(scard_ioctl::kEndTransaction, ctx, card, kLeaveCard) == 0);
+    }
+    // Removal: SCARD_W_REMOVED_CARD.
+    rig.r2.remove_card();
+    (void)rig.manager.poll();
+    CHECK(rig.transmit(ctx, card2, {0x80, 0x14, 0, 0, 2}, &response) == scard::kRemovedCard);
+    CHECK(rig.card_call(scard_ioctl::kDisconnect, ctx, card2, kLeaveCard) == 0);
+
+    // The card cache.
+    {
+      const Bytes uuid = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+      Ndr w;
+      w.ptr().context_fixed().ptr().u32(1).u32(3).ptr().str("cardid", false).id(ctx).fixed(uuid).array({7, 7, 7});
+      Out o = SmartCardRig::result(rig.ioctl(scard_ioctl::kWriteCacheA, w));
+      CHECK(o.u32() == 0 && o.ok);
+      Ndr r;
+      r.ptr().context_fixed().ptr().u32(1).u32(0).u32(0xFFFFFFFF).str("cardid", true).id(ctx).fixed(uuid);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kReadCacheW, r));
+      CHECK(o.u32() == 0 && o.u32() == 3 && o.u32() && o.array() == Bytes({7, 7, 7}) && o.ok);
+      Ndr stale;
+      stale.ptr().context_fixed().ptr().u32(2).u32(0).u32(0xFFFFFFFF).str("cardid", false).id(ctx).fixed(uuid);
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kReadCacheA, stale));
+      CHECK(o.u32() == scard::kCacheItemStale && o.ok);
+      Ndr w2;
+      w2.ptr().context_fixed().ptr().u32(1).u32(1).ptr().str("other", true).id(ctx).fixed(uuid).array({1});
+      o = SmartCardRig::result(rig.ioctl(scard_ioctl::kWriteCacheW, w2));
+      CHECK(o.u32() == 0 && o.ok);
+    }
+    // An answer longer than the server's output buffer: STATUS_BUFFER_TOO_SMALL; an IOCTL that is not MS-RDPESC's: STATUS_NOT_SUPPORTED.
+    c = rig.ioctl(scard_ioctl::kListReadersW, Ndr().context_fixed().u32(0).ptr(false).u32(0).u32(0xFFFFFFFF).id(ctx), 24);
+    CHECK(c.valid && c.status == 0xC0000023);
+    c = rig.ioctl(0x00090300, Ndr().u32(0));
+    CHECK(c.valid && c.status == 0xC00000BB);
+    {
+      // Headers that are not the type serialization's.
+      Bytes body = SmartCardRig::control_request(scard_ioctl::kIsValidContext, Ndr().context_fixed().id(ctx).b);
+      body[32 + 4] = 0xCD;
+      c = rig.irp(0x0E, body);
+      CHECK(c.valid && c.status == 0xC000000D);
+    }
+    CHECK(rig.card_call(scard_ioctl::kDisconnect, ctx, card, kLeaveCard) == 0);
+    CHECK(rig.simple(scard_ioctl::kReleaseContext, ctx) == 0 && rig.devices->smart_card()->context_count() == 0);
+    CHECK(rig.simple(scard_ioctl::kIsValidContext, ctx) == scard::kInvalidHandle);
+    // The channel going away releases what the remote computer left open.
+    const uint32_t left = rig.establish();
+    uint32_t left_card = 0;
+    CHECK(rig.connect(left, "Fake Reader 0", true, kShareExclusive, &left_card, &protocol) == 0);
+    std::vector<Bytes> requests = rig.requests;
+    rig.devices = UniquePointer<RdpDevices>();
+    uint32_t again = 0;
+    CHECK(rig.manager.connect(local, "Fake Reader 0", kShareExclusive, kProtocolT1, &again, &protocol) == scard::kSuccess);
+    CHECK(rig.manager.forget_card_type(local, "YubiKey") == scard::kSuccess && rig.manager.release_context(local) == scard::kSuccess);
+
+    // Damaged calls: cut short, bits flipped, and each 4-byte field made huge. Each goes to a session that has a context and a card.
+    uint64_t seed = 900;
+    uint32_t runs = 0;
+    for (const Bytes& r : requests) {
+      auto feed = [&](const Bytes& m) {
+        SmartCardRig fuzz(a);
+        const uint32_t fctx = fuzz.establish();
+        uint32_t fcard = 0, fp = 0;
+        (void)fuzz.connect(fctx, "Fake Reader 0", true, kShareShared, &fcard, &fp);
+        (void)fuzz.irp(0x0E, m);
+        (void)fuzz.devices->poll(0);
+        ++runs;
+      };
+      damage(r, 40, seed++, feed);
+      for (size_t at = 32 + 16; at + 4 <= r.size(); at += 4) {
+        Bytes huge = r;
+        huge[at] = huge[at + 1] = huge[at + 2] = 0xFF, huge[at + 3] = 0x7F;
+        feed(huge);
+      }
+    }
+    CHECK(runs > 1000);
+  }
+  CHECK(a.live == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1883,6 +2454,8 @@ int main() {
   test_audio_input();
   printf("device redirection\n");
   test_devices(tmp);
+  printf("smart-card redirection\n");
+  test_smart_cards();
   const std::string cleanup = "rm -rf '" + tmp + "'";
   if (system(cleanup.c_str()) != 0) printf("  (the temporary folder was not removed)\n");
   if (g_failed) {
