@@ -26,13 +26,16 @@
 // fast-path and slow-path updates and this end's fast-path (or slow-path) input. A Deactivate All starts the capability exchange over
 // (a server that changes the desktop size, a reconnection).
 //
-// Pictures: bitmap updates, uncompressed or compressed with interleaved RLE (8 to 24 bits per pixel) or the planar codec (32): no drawing
-// orders, bitmap caches or surface codecs are offered, so the server sends nothing else. Pointers: the system pointers, colour, new
-// (1 to 32 bits) and large pointers and the pointer cache. The clipboard: text both ways over the cliprdr channel (MS-RDPECLIP).
+// Pictures: bitmap updates, uncompressed or compressed with interleaved RLE (8 to 24 bits per pixel) or the planar codec (32), and surface
+// commands (Rdp/RdpSurfaceCommands.hpp) with RemoteFX (Rdp/RdpRfx.hpp), NSCodec (Rdp/RdpNsc.hpp) or uncompressed pictures. Bulk compression
+// (Rdp/RdpBulk.hpp: RDP 4.0, 5.0, 6.0 and 6.1, offered as 6.1) of the slow-path and fast-path updates (one context) and of the static
+// virtual channels (another). Pointers: the system pointers, colour, new (1 to 32 bits) and large pointers and the pointer cache. The
+// clipboard: text both ways over the cliprdr channel (MS-RDPECLIP).
 //
 // Not done (the server is not offered them, so it does not use them): Standard RDP Security (servers that allow nothing but it are refused
-// with Unsupported), drawing orders, surface commands and the RemoteFX/NSCodec/GFX codecs, dynamic virtual channels (and so display
-// resizing while connected), sound, drive and printer redirection, auto-reconnect and server redirection.
+// with Unsupported), drawing orders and the caches that go with them (glyph, brush, offscreen, bitmap cache revision 2, persistent keys),
+// the graphics pipeline (GFX) and RemoteFX Progressive, dynamic virtual channels (and so display resizing while connected), sound, drive and
+// printer redirection, auto-reconnect and server redirection.
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 
@@ -40,6 +43,7 @@ namespace network::remote::rdp {
 
 class RdpLicensing;
 class BulkDecompressor;
+class SurfaceCommands;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -133,6 +137,7 @@ class RdpSession final : public RemoteSession {
   UniquePointer<RdpLicensing> license_;
   UniquePointer<BulkDecompressor> bulk_;           // the updates' compression context (slow and fast path share it)
   UniquePointer<BulkDecompressor> channel_bulk_;   // the static virtual channels'
+  UniquePointer<SurfaceCommands> surface_;         // Set/Stream Surface Bits and Frame Marker (RemoteFX, NSCodec)
   ByteBuffer pdu_buffer_;          // the PDU being read
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded
   ByteBuffer fragments_;           // a fast-path update in fragments

@@ -23,6 +23,7 @@
 // the clipboard both ways, every kind of input (fast path) and the slow-path Refresh Rect and Suppress Output, and the server's error info
 // at the end. Then the server's messages truncated and with bits flipped, one at a time: the client must end the session cleanly.
 #include "RdpBulkReference.hpp"
+#include "RdpRfxReference.hpp"
 #include <algorithm>
 #include <memory>
 #include <stdio.h>
@@ -815,7 +816,7 @@ struct RdpServer final : fakenet::IPeer {
     const uint32_t sets = get16(&d[at]);
     at += 4;
     uint32_t seen = 0;
-    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false;
+    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false;
     for (uint32_t i = 0; i < sets; ++i) {
       if (at + 4 > d.size()) return error("a Confirm Active with too few capability sets");
       const uint32_t type = get16(&d[at]), n = get16(&d[at + 2]);
@@ -825,14 +826,24 @@ struct RdpServer final : fakenet::IPeer {
       if (type == 2) bitmap_ok = n == 28 && get16(&d[at + 12]) == expected_width() && get16(&d[at + 14]) == expected_height();
       if (type == 3) order_ok = n == 88 && std::all_of(d.begin() + long(at) + 36, d.begin() + long(at) + 68, [](uint8_t b) { return b == 0; });
       if (type == 13) input_ok = n == 88 && (get16(&d[at + 4]) & 0x0001);
+      if (type == 28) surface_ok = n == 12 && get32(&d[at + 4]) == (0x02 | 0x10 | 0x40);
+      if (type == 29) codecs_ok = n == 4 + 1 + 2 * 19 + 3 + 49 && d[at + 4] == 2 && d[at + 4 + 17] == 1 && d[at + 4 + 1 + 19 + 3 + 16] == 3;
       if (type == 20) results.channel_compression = n >= 8 && (get32(&d[at + 4]) & 0x01);
       at += n;
     }
     if (at != d.size()) return error("bytes after the capability sets");
     const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 20);
-    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok;
-    if (!results.confirm_ok) printf("  confirm active: sets %x general %d bitmap %d input %d order %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok);
+    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok;
+    if (!results.confirm_ok)
+      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok, surface_ok,
+             codecs_ok);
     ++results.confirm_actives;
+  }
+  static std::vector<uint32_t> surface_picture(uint32_t w, uint32_t h) {
+    std::vector<uint32_t> v(size_t(w) * h);
+    for (uint32_t y = 0; y < h; ++y)
+      for (uint32_t x = 0; x < w; ++x) v[size_t(y) * w + x] = 0xFF000000u | ((x * 2) & 0xFF) << 16 | ((y * 3) & 0xFF) << 8 | 0x80;
+    return v;
   }
   uint16_t expected_width() const { return activations == 0 ? 800 : 1024; }
   uint16_t expected_height() const { return activations == 0 ? 600 : 768; }
@@ -880,6 +891,28 @@ struct RdpServer final : fakenet::IPeer {
     fast_path(5, {});
     fast_path(10, {0, 0});
     share_data(34, {0xE8, 3, 0, 0, 0xC8, 0, 0, 0});   // Play Sound
+    // Surface commands: a frame of RemoteFX (100 x 70 at (200, 100), image mode, RLGR3), NSCodec (40 x 30 at (320, 100), bottom-up, colour
+    // loss 2 and subsampling) and an uncompressed picture (4 x 2 at (380, 100), bottom-up), between frame markers.
+    {
+      Bytes cmds;
+      le16(cmds, 4), le16(cmds, 0), le32(cmds, 77);   // Frame Marker: begin frame 77
+      auto bits = [&](uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t codec, const Bytes& data) {
+        le16(cmds, 1), le16(cmds, x), le16(cmds, y), le16(cmds, x + w), le16(cmds, y + h);
+        cmds.push_back(32), cmds.push_back(0), cmds.push_back(0), cmds.push_back(codec);
+        le16(cmds, w), le16(cmds, h), le32(cmds, uint32_t(data.size()));
+        add(cmds, data);
+      };
+      bits(200, 100, 100, 70, 3, rfxref::encode_picture(surface_picture(100, 70), 100, 70, {{0, 0, 100, 70}}, true, true));
+      std::vector<uint32_t> nsc = surface_picture(40, 30), flipped(nsc.size());
+      for (uint32_t y = 0; y < 30; ++y) std::copy(nsc.begin() + (29 - y) * 40, nsc.begin() + (30 - y) * 40, flipped.begin() + y * 40);
+      bits(320, 100, 40, 30, 1, rfxref::nsc_encode(flipped, 40, 30, 2, true));
+      Bytes raw;
+      for (int y = 1; y >= 0; --y)
+        for (int x = 0; x < 4; ++x) add(raw, {uint8_t(0x20 * x), uint8_t(0x70 * y), 0x33, 0xFF});
+      bits(380, 100, 4, 2, 0, raw);
+      le16(cmds, 4), le16(cmds, 1), le32(cmds, 77);   // end frame 77
+      fast_path(4, cmds);
+    }
     if (clip) {
       clipboard(7, 0, {1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x02 | 0x04 | 0x08, 0, 0, 0});   // capabilities: version 2, long format names (and more)
       clipboard(1, 0, {});                                                                    // Monitor Ready
@@ -1149,6 +1182,24 @@ void test_full_session(int compression) {
   CHECK(pixel(run, 14, 20) == 0xFF000000 && pixel(run, 9, 20) == 0xFF000000);
   CHECK((pixel(run, 100, 50) & 0xFFF8FFFF) == 0xFFF80000 && (pixel(run, 103, 51) & 0xFFF8FFFF) == 0xFFF80000);
   CHECK(pixel(run, 104, 50) == 0xFF000000);
+  // The surface commands' pictures.
+  {
+    const std::vector<uint32_t> rfx = RdpServer::surface_picture(100, 70), nsc = RdpServer::surface_picture(40, 30);
+    int rfx_worst = 0, nsc_worst = 0;
+    auto diff = [](uint32_t a, uint32_t b) {
+      int w = 0;
+      for (int s = 0; s < 24; s += 8) w = std::max(w, abs(int((a >> s) & 0xFF) - int((b >> s) & 0xFF)));
+      return w;
+    };
+    for (uint32_t y = 0; y < 70; ++y)
+      for (uint32_t x = 0; x < 100; ++x) rfx_worst = std::max(rfx_worst, diff(pixel(run, 200 + x, 100 + y), rfx[y * 100 + x]));
+    for (uint32_t y = 0; y < 30; ++y)
+      for (uint32_t x = 0; x < 40; ++x) nsc_worst = std::max(nsc_worst, diff(pixel(run, 320 + x, 100 + y), nsc[y * 40 + x]));
+    if (rfx_worst > 24 || nsc_worst > 12) printf("  surface bits: RemoteFX differs by %d, NSCodec by %d\n", rfx_worst, nsc_worst);
+    CHECK(rfx_worst <= 24 && nsc_worst <= 12);
+    CHECK(pixel(run, 300, 100) == 0xFF000000 && pixel(run, 200, 170) == 0xFF000000);
+    CHECK(pixel(run, 380, 100) == 0xFF330000 && pixel(run, 383, 100) == 0xFF330060 && pixel(run, 380, 101) == 0xFF337000);
+  }
   CHECK(run.have_cursor && !run.cursor_hidden && run.cursor_w == 2 && run.cursor_h == 2 && run.cursor_hot == 101);
   CHECK(run.bell);
   // The clipboard both ways.

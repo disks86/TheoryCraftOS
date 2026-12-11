@@ -16,7 +16,7 @@ before trusting a certificate it cannot check.
 | --- | --- |
 | `src/Network/RemoteDesktop/RemoteSession.hpp` | The session every protocol shares: the connection on a thread of its own, the framebuffer, the pointer, the input queue, the clipboard, TLS with certificate checks, and the questions to the user (`ISessionHost`). |
 | `src/Network/RemoteDesktop/RemoteKeys.hpp` | USB HID usages to PC scancodes (RDP), QEMU key codes and X keysyms (VNC). |
-| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with NTLM), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers). |
+| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with NTLM), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions for a later RemoteFX Progressive / GFX decoder), `RdpNsc` (NSCodec). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
 
@@ -38,6 +38,15 @@ a case to `make_session()`.
   finalization, and Deactivate All followed by a new Demand Active (a server that changes its desktop size).
 - **Pictures**: bitmap updates over the fast path and the slow path, uncompressed and compressed (interleaved RLE at 8, 15, 16 and 24 bits
   per pixel, planar at 32), fragmented fast-path updates, palettes; pointers (colour, new, large, cached, the system's, hidden).
+  Surface commands (Set Surface Bits, Stream Surface Bits, Frame Marker) with the codecs of the Bitmap Codecs capability: RemoteFX
+  (MS-RDPRFX: RLGR1 and RLGR3, dequantization, the three-level inverse wavelet transform, YCbCr to RGB, regions and tilesets, image and video
+  mode), NSCodec (MS-RDPNSC: run-length planes, colour loss, chroma subsampling, YCoCg) and uncompressed pictures. The uncompressed and
+  NSCodec pictures of a surface command are bottom-up, as Windows' and FreeRDP's clients take them.
+- **Bulk compression** (MS-RDPBCGR 3.1.8): the client offers RDP 6.1 and takes whatever type the server sends, RDP 4.0 (8 KB MPPC), 5.0
+  (64 KB MPPC), 6.0 (NCRUSH) and 6.1 (XCRUSH, with its level-2 RDP 5.0 pass), on slow-path share data PDUs, fast-path updates (each fragment
+  on its own) and static virtual channel chunks (`VCCAPS_COMPR_SC`). The updates (slow and fast path together) share one context; the
+  static virtual channels share a second one, kept apart from the updates' (the specification does not say whether each channel has its
+  own; Windows compresses channel data with RDP 5.0 in one context for the connection).
 - **Input**: scancodes (Pause as its `E1` sequence), the mouse with the wheel both ways and the back and forward buttons, Unicode
   characters, the lock keys, Ctrl+Alt+Del; over the fast path when the server offers it. Refresh Rect and Suppress Output.
 - **Clipboard**: text both ways over the `cliprdr` channel (MS-RDPECLIP), Unicode, with Windows line ends converted.
@@ -64,8 +73,11 @@ computer.
 
 These are not done yet; each fails cleanly with the reason in the status bar instead of half-working:
 
-- RDP: Standard RDP Security; drawing orders, RemoteFX/GFX surface commands and bulk compression are not offered (the server then sends
-  bitmaps, which every server supports); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
+- RDP: Standard RDP Security; drawing orders (MS-RDPEGDI primary, secondary and alternate secondary orders, the glyph, brush, offscreen and
+  revision 2 bitmap caches, and so the Persistent Key List PDU) are not offered: the Order capability's support array is all zero, so the
+  server draws with bitmap updates and surface commands instead; the graphics pipeline (MS-RDPEGFX, which needs dynamic virtual
+  channels) and RemoteFX Progressive are not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
+  need no acknowledgement); dynamic virtual channels (so no resizing of the remote desktop while connected, no audio, no drive
   or printer redirection); server redirection (load-balanced farms); auto-reconnect cookies; smart-card and Kerberos sign-in.
 - VNC: the anonymous-Diffie-Hellman VeNCrypt types (TLSNone, TLSVnc, TLSPlain), which need cipher suites the TLS stack does not have; the
   back and forward mouse buttons (the core protocol has no bits for them); the lock keys are brought in line only with QEMU's LED extension.
@@ -81,10 +93,18 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
+- `tests/RdpBulkTest.cpp` (with the reference compressors of `tests/RdpBulkReference.hpp`): the RDP 6.0 tables as a complete prefix code,
+  the RDP 6.0 walkthrough example, a hand-made RDP 4.0 packet, streams of every type through the decompressor (AT_FRONT and FLUSHED
+  included), then cut short and with bits flipped.
+- `tests/RdpRfxTest.cpp` (with the reference encoders of `tests/RdpRfxReference.hpp`): RLGR1 and RLGR3 exactly, the wavelet transform and
+  whole tiles within a tolerance, RemoteFX message streams with clipping regions in image and video mode, NSCodec's run-length coding and
+  pictures at every colour loss level with and without subsampling, and damaged streams.
+- `tests/RdpTest.cpp` also runs the whole session with each bulk compression type (the updates and the clipboard channel compressed) and
+  checks the pictures of RemoteFX, NSCodec and uncompressed surface commands; its damage runs cover compressed messages.
 - `tests/VncTest.cpp`: the VNC client against a fake RFB server, every security type and encoding, and damaged messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
   connection row, the password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
   disconnecting, and the messages when something goes wrong.
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server.
 
-Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest CredSspTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.

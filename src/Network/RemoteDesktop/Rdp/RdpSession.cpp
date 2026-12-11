@@ -22,6 +22,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSurfaceCommands.hpp"
 #include "Network/Tls/TlsSocket.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Utf16.hpp"
@@ -54,7 +55,7 @@ constexpr uint8_t kPdu2Update = 2, kPdu2Control = 20, kPdu2Pointer = 27, kPdu2In
 // Capability set types (2.2.1.13.1.1.1).
 constexpr uint16_t kCapGeneral = 1, kCapBitmap = 2, kCapOrder = 3, kCapBitmapCache = 4, kCapControl = 5, kCapActivation = 7, kCapPointer = 8, kCapShare = 9,
                    kCapColorCache = 10, kCapSound = 12, kCapInput = 13, kCapFont = 14, kCapBrush = 15, kCapGlyphCache = 16, kCapOffscreenCache = 17,
-                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27;
+                   kCapVirtualChannel = 20, kCapMultifragment = 26, kCapLargePointer = 27, kCapSurfaceCommands = 28, kCapBitmapCodecs = 29;
 
 // General capability extraFlags, input flags.
 constexpr uint16_t kFastPathOutput = 0x0001, kLongCredentials = 0x0004, kEncSaltedChecksum = 0x0010, kNoBitmapCompressionHeader = 0x0400;
@@ -273,7 +274,8 @@ void RdpSession::protocol_main() {
   clipboard_ = UniquePointer<Clipboard>::make(allocator(), allocator());
   bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
   channel_bulk_ = UniquePointer<BulkDecompressor>::make(allocator(), allocator());
-  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_) [[unlikely]] {
+  surface_ = UniquePointer<SurfaceCommands>::make(allocator(), allocator());
+  if (!caps_ || !pointers_ || !clipboard_ || !bulk_ || !channel_bulk_ || !surface_) [[unlikely]] {
     fail(SessionError::OutOfMemory);
     return;
   }
@@ -935,6 +937,7 @@ bool RdpSession::process_demand_active(ConstByteView pdu) {
   }
   notify();
   deactivated_ = false;
+  surface_->reset();   // (RemoteFX's header messages come again after a new activation)
   return send_confirm_active() && send_finalization();
 }
 
@@ -980,7 +983,9 @@ bool RdpSession::send_confirm_active() {
         const uint64_t frame = uint64_t{caps_->width} * caps_->height * 4 + 0x10000;
         return b->put32(static_cast<uint32_t>(frame > 0x200000 ? frame : 0x200000));
       }) &&
-      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; });
+      capability(&caps, kCapLargePointer, &count, [&](ByteBuffer* b) { return b->put16(0x0001) /* 96 x 96 */; }) &&
+      capability(&caps, kCapSurfaceCommands, &count, [&](ByteBuffer* b) { return b->put32(SurfaceCommands::kCommandFlags) && b->put32(0); }) &&
+      capability(&caps, kCapBitmapCodecs, &count, [&](ByteBuffer* b) { return SurfaceCommands::write_bitmap_codecs(b); });
   static const char kSource[] = "MSTSC";
   ByteBuffer pdu(allocator());
   ok = ok && pdu.put16(0) && pdu.put16(kPduConfirmActive | kProtocolVersion) && pdu.put16(user_channel_) && pdu.put32(share_id_) && pdu.put16(0x03EA) &&
@@ -1101,9 +1106,20 @@ bool RdpSession::handle_fast_path_update(uint8_t code, ConstByteView data) {
     case kFpUpdateCachedPointer: return handle_pointer(kPointerCached, data);
     case kFpUpdatePointer: return handle_pointer(kPointerNew, data);
     case kFpUpdateLargePointer: return handle_pointer(kPointerLarge, data);
+    case kFpUpdateSurfaceCommands:
+      switch (surface_->handle(data, framebuffer(), palette_)) {
+        case SurfaceCommands::Status::Ok:
+          if (!activated_) {   // (as for a bitmap update: a server that draws before its Font Map)
+            activated_ = true;
+            set_state(SessionState::Connected);
+          }
+          notify();
+          return true;
+        case SurfaceCommands::Status::OutOfMemory: return fail(SessionError::OutOfMemory);
+        default: return fail(SessionError::Protocol, "a surface command from the computer could not be decoded");
+      }
     case kFpUpdateOrders:            // (not offered)
     case kFpUpdateSynchronize:
-    case kFpUpdateSurfaceCommands:   // (not offered)
     case kFpUpdatePointerPosition:   // (this end's pointer is the user's: it is not moved by the server)
     default:
       return true;
