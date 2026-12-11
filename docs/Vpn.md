@@ -35,7 +35,7 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 | --- | --- | --- | --- |
 | WireGuard | UDP 51820 | key pair, optional preshared key | `.conf` import |
 | OpenVPN 2.4–2.6 | UDP or TCP 1194, through an HTTP (Basic, Digest, NTLM) or SOCKS 5 proxy | certificate or PKCS #12 bundle, user and password, challenge/response, auth-token | `.ovpn` import with the files it names; `<connection>` failover; tls-auth, tls-crypt, tls-crypt-v2; peer-fingerprint, verify-hash, crl-verify; LZ4 / LZO, fragment, static key, dev tap |
-| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 and PEAPv1 (MSCHAPv2, GTC or EAP-TLS inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem) and as additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096 |
+| IKEv2/IPsec | UDP 500/4500, or TCP 4500 (RFC 9329) always or as a fallback | certificate, EAP-MSCHAPv2 (with password change), EAP-TLS (TLS 1.2 and 1.3, session resumption), PEAPv0 and PEAPv1 (MSCHAPv2, GTC or EAP-TLS inside, crypto binding, fast reconnect), EAP-TTLS (PAP or MSCHAPv2, with password change), EAP-GTC, EAP-MD5 (only when named), pre-shared key | NAT traversal, rekeying, fragmentation, MOBIKE (with the server's additional addresses), redirects, IPComp, split DNS (RFC 8598), ML-KEM as the main key exchange (draft-ietf-ipsecme-ikev2-mlkem) and as additional key exchanges in IKE_INTERMEDIATE and in rekeys (IKE_FOLLOWUP_KE; RFC 9242, RFC 9370), childless initiation (RFC 6023), MODP-3072/4096, Curve25519 and Curve448 (RFC 8031) |
 | L2TP/IPsec | UDP 1701 in IPsec (IKEv1) | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS; pre-shared key or certificate for IPsec | |
 | SSTP | TLS 443 | user and password over PPP (MS-CHAPv2, PEAP), EAP-TLS (TLS 1.2 and 1.3) | crypto binding keyed by the sign-in |
 | AnyConnect / OpenConnect | TLS 443 and DTLS | user and password, client certificate, one-time codes, SAML single sign-on, legacy forms, HTTP Basic | DTLS PSK-NEGOTIATE or the legacy DTLS; LZ4, LZS, deflate; a truthful CSD host scan report |
@@ -63,9 +63,12 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   the profile's cipher (and cannot go with `tun-mtu`); `tun-mtu-extra` (32 for dev tap) bounds the packets taken from the server.
   `tls-cipher` is read as OpenSSL 3 reads a cipher string (keywords such as `HIGH`, `ECDHE`, `AESGCM`, `CHACHA20`, `!`/`-`/`+` rules,
   `@STRENGTH`, `@SECLEVEL=n`, OpenVPN's IANA names), for the suites the TLS has; the security level (1 by default, OpenVPN's legacy
-  profile) also filters TLS 1.3 suites and groups. `tls-groups` narrows and orders the groups offered (X25519, P-256, P-384, P-521,
-  OpenSSL names, `?` for optional ones), with a key share for the first; X448, finite-field and brainpool groups are not in the TLS and
-  are left out with a note. `ecdh-curve` is a server option and is left out. In static-key mode the tunnel is up at once, so only
+  profile) also filters TLS 1.3 suites and groups. `tls-groups` narrows and orders the groups offered (OpenSSL names, `?` for optional ones):
+  X25519 and X448 (RFC 7748), P-256, P-384, P-521, ffdhe2048 to ffdhe8192 (RFC 7919: TLS 1.3 key shares, and in TLS 1.2 the groups a
+  DHE suite may use) and the Brainpool curves (`brainpoolP256r1`/`384r1`/`512r1` are RFC 7027's TLS 1.2 code points,
+  `brainpoolP256r1tls13`/... RFC 8734's TLS 1.3 ones), with a key share for the first that TLS 1.3 can use; the default is OpenSSL 3's
+  list (X25519, P-256, X448, P-521, P-384, ffdhe2048 to ffdhe8192). Groups OpenSSL has and the TLS does not (secp224r1, the binary
+  curves, ML-KEM and its hybrids) are left out with a note. `ecdh-curve` is a server option and is left out. In static-key mode the tunnel is up at once, so only
   `ping-restart` moves it to the next server. Scripts (`up`, `down`, ...), `local`/`lport` and unknown options are left out with a
   note. WEB_AUTH/OPEN_URL sign-ins are logged and waited for. TLS 1.0 and 1.1 are not spoken.
   What is spoken as OpenVPN 2.6 does: `compress lz4`/`lz4-v2`/`lzo`/`stub`/`stub-v2` and `comp-lzo` (with adaptive) under 2.6's
@@ -112,7 +115,7 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   subnet's mask there), not as a route. Windows RRAS's split-tunnel routes and DNS suffix come by DHCPINFORM through the tunnel (see
   "Routes and the DNS suffix by DHCPINFORM" below); with traffic selectors that leave out 255.255.255.255 (a narrowed TSr) the
   DHCPINFORM cannot be sent, which is logged, and only the selectors and INTERNAL_IP4_SUBNET give routes, as for a Windows client.
-- **L2TP/IPsec:** Curve25519 is refused (Configuration: RFC 8031 defines it for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
+- **L2TP/IPsec:** Curve25519 and Curve448 are refused (Configuration: RFC 8031 defines them for IKEv2 only), and so is ChaCha20-Poly1305 (no IKEv1
   transform); phase 1 is AES-CBC or 3DES only, as IKEv1 defines no AEAD for it. ESP takes AES-GCM with 16, 12 or 8-byte ICVs (RFC 4106,
   offered first by default). Main Modes and Quick Modes the server starts to renew the SAs are answered; the server deletes the old IKE
   SA. A RESPONDER-LIFETIME notify shortens the SA it names. Aggressive Mode, XAUTH and Mode Config are not spoken (L2TP/IPsec servers

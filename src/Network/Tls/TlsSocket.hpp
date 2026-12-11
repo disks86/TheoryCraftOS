@@ -77,9 +77,11 @@ struct TlsConfig {
   ArrayView<const uint16_t> suites;
   // Offer `suites` in the order given (a client's preference, as an OpenSSL cipher string sets it) instead of this TLS's own order.
   bool suites_in_order = false;
-  // The key exchange groups to offer (TLS NamedGroup numbers: X25519 0x001d, P-256 0x0017, P-384 0x0018, P-521 0x0019), best first; TLS 1.3
-  // sends a key share for the first of them, and a server that picks another is given one after its HelloRetryRequest. Groups this TLS does
-  // not have are left out. Empty: X25519, P-256 and P-384, with key shares for X25519 and P-256. Must outlive the socket.
+  // The key exchange groups to offer (TLS NamedGroup numbers: X25519 0x001d, X448 0x001e, P-256 0x0017, P-384 0x0018, P-521 0x0019, the
+  // Brainpool curves 0x001a-0x001c for TLS 1.2 and 0x001f-0x0021 for TLS 1.3, ffdhe2048-ffdhe8192 0x0100-0x0104), best first; TLS 1.3 sends
+  // a key share for the first of them it can use, and a server that picks another is given one after its HelloRetryRequest. An FFDHE group
+  // also has the TLS 1.2 DHE_RSA suites offered (RFC 7919). Groups this TLS does not have are left out (at most 16 are kept). Empty: X25519,
+  // P-256 and P-384, with key shares for X25519 and P-256. Must outlive the socket.
   ArrayView<const uint16_t> groups;
   uint32_t min_rsa_bits = 2048;
   bool allow_sha1_certificates = false;
@@ -100,7 +102,8 @@ struct TlsConfig {
 // A TLS client connection that looks like a TCP socket: everything that takes an ITcpSocket (the print transports, HTTP, ...) can be given a
 // TlsSocket instead. Over an inner TCP connection, polled like it: the handshake and the record layer advance whenever one of the calls below
 // is made while the network stack is being polled. is_connected() (and state() == Established) only turn true once the handshake is done and
-// the server's certificate was accepted; send() before that returns 0. TLS 1.2 and 1.3 with ECDHE (X25519, P-256, P-384) and AEAD suites
+// the server's certificate was accepted; send() before that returns 0. TLS 1.2 and 1.3 with ECDHE (X25519, P-256, P-384 by default; X448, P-521,
+// Brainpool and the RFC 7919 FFDHE groups with TlsConfig::groups) and AEAD suites
 // (AES-GCM, ChaCha20-Poly1305, and AES-CBC with HMAC for TLS 1.2 servers that have nothing better); a client certificate (TlsConfig::client_identity) when the
 // server asks for one, the keying material exporter (RFC 5705, RFC 8446 7.5), and session resumption with TlsConfig::sessions (TLS 1.3 tickets, TLS 1.2
 // session IDs and RFC 5077 tickets); with TlsConfig::anonymous only, anonymous (EC)DH for protocols without server identities. 0-RTT,
@@ -144,8 +147,12 @@ class TlsSocket final : public ITcpSocket {
   const char* cipher_suite_name() const { return suite_ ? suite_->name : ""; }
   // The suite agreed is an anonymous one (TlsConfig::anonymous): the server's identity was not checked, there is no certificate.
   bool anonymous() const { return suite_ && suite_->anonymous(); }
-  // Anonymous finite-field Diffie-Hellman: the size of the server's prime in bits (0 for elliptic curves); for the status of a connection.
+  // Finite-field Diffie-Hellman (TLS 1.2 DH_anon and DHE_RSA): the size of the server's prime in bits (0 for elliptic curves); for the
+  // status of a connection.
   uint32_t dh_bits() const { return dh_bits_; }
+  // The NamedGroup the key exchange used (RFC 8446 4.2.7: x25519 0x001d, x448 0x001e, an ECDHE curve, ffdhe2048 0x0100, ...), once the server
+  // chose it; 0 before that, and for a TLS 1.2 DHE group of the server's own (dh_bits() tells its size).
+  uint16_t key_exchange_group() const { return key_exchange_group_; }
   const char* alpn_selected() const { return alpn_selected_; }
   // The handshake was a resumption (a TLS 1.3 ticket, or a TLS 1.2 session ID or ticket): the certificate was not sent again
   // (server_certificate() is empty; it was checked when the session was made).
@@ -192,9 +199,12 @@ class TlsSocket final : public ITcpSocket {
   bool derive_handshake_keys_13(ConstByteView shared);
   bool on_encrypted_extensions(ConstByteView body);
   bool suite_allowed(uint16_t id) const;
-  // The groups offered (TlsConfig::groups, or the default ones): how many, into out[0..4).
-  uint32_t offered_groups(uint16_t (&out)[4]) const;
+  // The groups offered (TlsConfig::groups, or the default ones): how many, into out.
+  static constexpr uint32_t kMaxOfferedGroups = 16;
+  uint32_t offered_groups(uint16_t (&out)[kMaxOfferedGroups]) const;
   bool group_offered(uint16_t group) const;
+  bool offers_ffdhe() const;               // an FFDHE group is offered (then so are the DHE_RSA suites)
+  bool suite_offered(uint16_t id) const;   // the ClientHello had it
   bool on_certificate(ConstByteView body, bool tls13);
   bool on_certificate_verify(ConstByteView body);
   bool on_finished_13(ConstByteView body, ConstByteView whole);
@@ -243,6 +253,7 @@ class TlsSocket final : public ITcpSocket {
   const tls::CipherSuite* suite_ = nullptr;
   bool tls13_ = false, ems_ = false, etm_ = false;
   uint32_t dh_bits_ = 0;
+  uint16_t key_exchange_group_ = 0;
   char alpn_selected_[32] = {};
   tls::RecordProtection read_, write_;
   // after the handshake (TLS 1.3 key updates)

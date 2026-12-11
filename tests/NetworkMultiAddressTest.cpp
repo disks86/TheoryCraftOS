@@ -19,7 +19,7 @@
 // Several addresses on one interface (NetworkStack::add_address, as Linux's `ip addr add`): packets to each are received, ARP and neighbor
 // discovery answer for each, source address selection (IPv4: the address on the next hop's subnet; IPv6: RFC 6724), UDP and TCP sockets bound
 // to one address, a TCP connection answering from the address it was reached on, an unbound UDP socket answering from the address the
-// question came to, and the routing helpers that see the secondary subnets. Two stacks on a fake wire (NetworkHarness.hpp).
+// question came to, raw sockets bound to one address, and the routing helpers that see the secondary subnets. Two stacks on a fake wire (NetworkHarness.hpp).
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -394,6 +394,152 @@ static void test_ipv6() {
   if (g_failures == 0) std::printf("multi-address IPv6: ok\n");
 }
 
+// Raw sockets bound to one address (Linux's raw_v4_match / raw_v6_match, and what raw_sendmsg sends from): a bound socket hears only packets sent
+// to its address and sends from it, an unbound one hears packets to every address and sends from the route's, a connected one hears only its
+// peer; a whole IPv4 packet (IP_HDRINCL) keeps the source address its header names, and a zero one becomes the bound address.
+constexpr uint8_t kTestProtocol = 253;      // (RFC 3692's experimental protocol: nothing in the stack answers it)
+
+// Takes every packet waiting at `socket`: the senders and the addresses they were sent to.
+static std::vector<std::pair<IpAddress, IpAddress>> drain(IRawSocket& socket) {
+  std::vector<std::pair<IpAddress, IpAddress>> got;
+  uint8_t buffer[256];
+  IpAddress from, to;
+  uint16_t port = 0;
+  uint32_t length = 0;
+  while (socket.receive_from_to(ByteView(buffer, sizeof buffer), &from, &port, &to, &length)) got.emplace_back(from, to);
+  return got;
+}
+
+static void test_raw_ipv4() {
+  Lan lan;
+  lan.configure_static();
+  CHECK(lan.a.add_address(InterfaceAddress{IpAddress(v4(10, 0, 0, 11)), 24}));
+  CHECK(lan.b.add_address(InterfaceAddress{IpAddress(v4(10, 0, 0, 12)), 24}));
+  std::vector<Seen> frames;
+  lan.wire.tap = [&](const std::vector<uint8_t>& f, int from) { frames.push_back(parse_frame(f, from)); };
+  SharedPointer<IRawSocket> bound = lan.a.raw_open(false, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> unbound = lan.a.raw_open(false, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> connected = lan.a.raw_open(false, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> peer = lan.b.raw_open(false, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> peer_secondary = lan.b.raw_open(false, kTestProtocol, RawKind::Packets, 0);
+  CHECK(bound && unbound && connected && peer && peer_secondary);
+  if (!bound || !unbound || !connected || !peer || !peer_secondary) return;
+  bound->set_local(IpAddress(v4(10, 0, 0, 11)), true);
+  connected->set_peer(IpAddress(v4(10, 0, 0, 2)));
+  peer_secondary->set_local(IpAddress(v4(10, 0, 0, 12)), true);
+  CHECK(bound->local_ip() == IpAddress(v4(10, 0, 0, 11)) && unbound->local_ip().is_unspecified());
+
+  // --- receiving: B sends to the primary address and to the secondary one, from its primary one and from its secondary one
+  const uint8_t message[] = {1, 2, 3, 4};
+  CHECK(peer->send_to_ip(IpAddress(v4(10, 0, 0, 1)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  CHECK(peer->send_to_ip(IpAddress(v4(10, 0, 0, 11)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  CHECK(peer_secondary->send_to_ip(IpAddress(v4(10, 0, 0, 11)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  const auto at_bound = drain(*bound), at_unbound = drain(*unbound), at_connected = drain(*connected);
+  CHECK(at_bound.size() == 2);      // (both sent to 10.0.0.11; the one to 10.0.0.1 is not for it)
+  for (const auto& [from, to] : at_bound) CHECK(to == IpAddress(v4(10, 0, 0, 11)));
+  CHECK(at_bound.size() == 2 && at_bound[0].first == IpAddress(v4(10, 0, 0, 2)) && at_bound[1].first == IpAddress(v4(10, 0, 0, 12)));
+  CHECK(at_unbound.size() == 3);    // (an unbound one hears all of them)
+  CHECK(at_unbound.size() == 3 && at_unbound[0].second == IpAddress(v4(10, 0, 0, 1)) && at_unbound[1].second == IpAddress(v4(10, 0, 0, 11)));
+  CHECK(at_connected.size() == 2);  // (connected to 10.0.0.2: not the one from 10.0.0.12)
+  for (const auto& [from, to] : at_connected) CHECK(from == IpAddress(v4(10, 0, 0, 2)));
+
+  // --- sending: the bound one from its address, the unbound one from the route's
+  frames.clear();
+  CHECK(bound->send_to_ip(IpAddress(v4(10, 0, 0, 2)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  CHECK(unbound->send_to_ip(IpAddress(v4(10, 0, 0, 2)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  std::vector<Ipv4Address> sources;
+  for (const Seen& s : frames)
+    if (s.from == 0 && s.ether_type == kEtherTypeIpv4 && s.protocol == kTestProtocol) sources.push_back(s.source);
+  CHECK(sources.size() == 2 && sources[0] == v4(10, 0, 0, 11) && sources[1] == v4(10, 0, 0, 1));
+  const auto at_peer = drain(*peer);
+  CHECK(at_peer.size() == 2 && at_peer[0].first == IpAddress(v4(10, 0, 0, 11)) && at_peer[1].first == IpAddress(v4(10, 0, 0, 1)));
+  CHECK(drain(*peer_secondary).empty());      // (bound to 10.0.0.12: neither was sent there)
+
+  // --- a source named for one packet comes first (sendmsg's IP_PKTINFO)
+  frames.clear();
+  CHECK(bound->send_from_to(IpAddress(v4(10, 0, 0, 1)), IpAddress(v4(10, 0, 0, 2)), ConstByteView(message, 4)));
+  lan.step(20);
+  sources.clear();
+  for (const Seen& s : frames)
+    if (s.from == 0 && s.ether_type == kEtherTypeIpv4 && s.protocol == kTestProtocol) sources.push_back(s.source);
+  CHECK(sources.size() == 1 && sources[0] == v4(10, 0, 0, 1));
+  (void)drain(*peer);
+
+  // --- IP_HDRINCL: the header's source address is sent; a zero one becomes the bound address
+  bound->set_header_included(true);
+  uint8_t packet[24] = {0x45, 0, 0, 24, 0, 0, 0, 0, 64, kTestProtocol, 0, 0, 0, 0, 0, 0, 10, 0, 0, 2, 9, 8, 7, 6};
+  frames.clear();
+  CHECK(bound->send_to_ip(IpAddress(v4(10, 0, 0, 2)), 0, ConstByteView(packet, sizeof packet)));      // (source 0.0.0.0)
+  lan.step(20);
+  packet[12] = 10, packet[13] = 0, packet[14] = 0, packet[15] = 1;
+  CHECK(bound->send_to_ip(IpAddress(v4(10, 0, 0, 2)), 0, ConstByteView(packet, sizeof packet)));      // (source 10.0.0.1)
+  lan.step(20);
+  sources.clear();
+  for (const Seen& s : frames)
+    if (s.from == 0 && s.ether_type == kEtherTypeIpv4 && s.protocol == kTestProtocol) sources.push_back(s.source);
+  CHECK(sources.size() == 2 && sources[0] == v4(10, 0, 0, 11) && sources[1] == v4(10, 0, 0, 1));
+  bound->set_header_included(false);
+
+  // --- bound again to nothing: it hears every address once more
+  bound->set_local(IpAddress(), false);
+  CHECK(peer->send_to_ip(IpAddress(v4(10, 0, 0, 1)), 0, ConstByteView(message, 4)));
+  lan.step(20);
+  CHECK(drain(*bound).size() == 1);
+  if (g_failures == 0) std::printf("multi-address raw IPv4: ok\n");
+}
+
+static void test_raw_ipv6() {
+  Lan lan;
+  lan.configure_static();
+  lan.a.set_manual_ipv6(true);
+  lan.b.set_manual_ipv6(true);
+  lan.a.configure6(v6("2001:db8:1::1"), 64, kIpv6Any, kIpv6Any);
+  lan.b.configure6(v6("2001:db8:1::2"), 64, kIpv6Any, kIpv6Any);
+  CHECK(lan.a.add_address(InterfaceAddress{IpAddress(v6("2001:db8:1::11")), 64}));
+  std::vector<Seen> frames;
+  lan.wire.tap = [&](const std::vector<uint8_t>& f, int from) { frames.push_back(parse_frame(f, from)); };
+  SharedPointer<IRawSocket> bound = lan.a.raw_open(true, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> unbound = lan.a.raw_open(true, kTestProtocol, RawKind::Packets, 0);
+  SharedPointer<IRawSocket> peer = lan.b.raw_open(true, kTestProtocol, RawKind::Packets, 0);
+  CHECK(bound && unbound && peer);
+  if (!bound || !unbound || !peer) return;
+  bound->set_local(IpAddress(v6("2001:db8:1::11")), true);
+  lan.step(50);   // (neighbor discovery settles)
+
+  const uint8_t message[] = {5, 6, 7, 8};
+  CHECK(peer->send_to_ip(IpAddress(v6("2001:db8:1::1")), 0, ConstByteView(message, 4)));
+  lan.step(50);
+  CHECK(peer->send_to_ip(IpAddress(v6("2001:db8:1::11")), 0, ConstByteView(message, 4)));
+  lan.step(50);
+  CHECK(peer->send_to_ip(IpAddress(v6("ff02::1")), 0, ConstByteView(message, 4)));      // (all nodes: a group address)
+  lan.step(50);
+  const auto at_bound = drain(*bound), at_unbound = drain(*unbound);
+  // (to the bound address, and to the group: rawv6's inet6_mc_check passes a group the socket has no membership list for, mc_all being on)
+  CHECK(at_bound.size() == 2 && at_bound[0].second == IpAddress(v6("2001:db8:1::11")) && at_bound[1].second == IpAddress(v6("ff02::1")));
+  CHECK(at_unbound.size() == 3 && at_unbound[0].second == IpAddress(v6("2001:db8:1::1")));
+
+  frames.clear();
+  CHECK(bound->send_to_ip(IpAddress(v6("2001:db8:1::2")), 0, ConstByteView(message, 4)));
+  lan.step(50);
+  CHECK(unbound->send_to_ip(IpAddress(v6("2001:db8:1::2")), 0, ConstByteView(message, 4)));
+  lan.step(50);
+  CHECK(bound->send_from_to(IpAddress(v6("2001:db8:1::1")), IpAddress(v6("2001:db8:1::2")), ConstByteView(message, 4)));      // (IPV6_PKTINFO's)
+  lan.step(50);
+  std::vector<Ipv6Address> sources;
+  for (const Seen& s : frames)
+    if (s.from == 0 && s.ether_type == kEtherTypeIpv6 && s.protocol == kTestProtocol) sources.push_back(s.source6);
+  CHECK(sources.size() == 3 && sources[0] == v6("2001:db8:1::11") && sources[1] == v6("2001:db8:1::1") && sources[2] == v6("2001:db8:1::1"));
+  const auto at_peer = drain(*peer);
+  CHECK(at_peer.size() == 3 && at_peer[0].first == IpAddress(v6("2001:db8:1::11")));
+  CHECK(!bound->send_from_to(IpAddress(v4(10, 0, 0, 1)), IpAddress(v6("2001:db8:1::2")), ConstByteView(message, 4)));      // (no IPv4 source)
+  if (g_failures == 0) std::printf("multi-address raw IPv6: ok\n");
+}
+
 // The routing helpers see the secondary subnets (a stack set with one interface is enough).
 static void test_routing() {
   Lan lan;
@@ -411,6 +557,8 @@ static void test_routing() {
 int main() {
   test_ipv4();
   test_ipv6();
+  test_raw_ipv4();
+  test_raw_ipv6();
   test_routing();
   if (g_failures) {
     std::printf("NetworkMultiAddressTest: %d failed\n", g_failures);

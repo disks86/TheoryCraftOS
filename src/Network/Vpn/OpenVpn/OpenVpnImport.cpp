@@ -524,7 +524,7 @@ bool take_option(Importer& in, Connection* ce, bool in_block, StringView* w, int
     if (n != 2) [[unlikely]] return fail(why, "tls-groups needs one list");
     if (!parse_tls_groups(w[1], &check, &reason)) [[unlikely]] return fail(why, reason);
     ok = in.tls_groups.assign(w[1]);
-    if (ok && check.left_out) ok = note(in, "tls-groups names groups this system does not have (X448, finite-field, brainpool or other curves): they are not offered");
+    if (ok && check.left_out) ok = note(in, "tls-groups names groups this system does not have (secp224r1, binary curves, ML-KEM or hybrids): they are not offered");
   } else if (name == "link-mtu" || name == "tun-mtu-extra") {
     if (n != 2 || !number(w[1], &v) || (name == "link-mtu" && v == 0)) [[unlikely]] return fail(why, "link-mtu / tun-mtu-extra needs a size");
     if (v > 65535) [[unlikely]] return fail(why, "link-mtu / tun-mtu-extra is too large");

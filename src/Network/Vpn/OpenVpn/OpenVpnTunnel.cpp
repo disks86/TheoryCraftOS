@@ -484,7 +484,7 @@ class OpenVpnTunnel final : public IVpnTunnel, public IEthernetTunnel, public ID
   String crl_revoked_;
   uint16_t suites_[2 * kMaxTlsSuites] = {};
   uint32_t suite_count_ = 0;
-  uint16_t groups_[4] = {};   // tls-groups (none: the TLS's own)
+  uint16_t groups_[kMaxTlsGroups] = {};   // tls-groups (none: the TLS's own)
   uint32_t group_count_ = 0;
   uint32_t min_rsa_bits_ = 2048;
   bool sha1_signatures_ = false;
@@ -1078,21 +1078,21 @@ bool OpenVpnTunnel::read_tls_options() {
     log("TLS 1.2 is not offered: openvpn_tls_cipher leaves none of the cipher suites this TLS has");
   }
   if (!allow_tls12_ && !allow_tls13_) return bad("openvpn_tls_cipher and openvpn_tls_ciphersuites leave no cipher suite for the TLS versions allowed");
-  // the groups: tls-groups, or OpenSSL 3's default list (X25519, P-256, then X448, which is not spoken, P-521 and P-384)
+  // the groups: tls-groups, or OpenSSL 3's default list (X25519, P-256, X448, P-521, P-384, then ffdhe2048 to ffdhe8192)
   TlsGroupChoice groups;
   const StringView named = s.get(openvpn::keys::kTlsGroups).trimmed();
   if (named.empty()) {
-    static constexpr uint16_t kDefault[] = {0x001d, 0x0017, 0x0019, 0x0018};
+    static constexpr uint16_t kDefault[] = {0x001d, 0x0017, 0x001e, 0x0019, 0x0018, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104};
     for (uint16_t g : kDefault) groups.groups[groups.count++] = g;
   } else if (!parse_tls_groups(named, &groups, &why)) {
     return bad(why);
   } else if (groups.left_out) {
-    log("openvpn_tls_groups names groups this TLS does not have (X448, finite-field, brainpool or other curves): they are not offered");
+    log("openvpn_tls_groups names groups this TLS does not have (secp224r1, binary curves, ML-KEM or hybrids): they are not offered");
   }
   group_count_ = 0;
   for (uint32_t i = 0; i < groups.count; ++i)
     if (tls_group_allowed_at(groups.groups[i], level)) groups_[group_count_++] = groups.groups[i];
-  if (group_count_ == 0) return bad("openvpn_tls_groups leaves no key exchange group this TLS has (X25519, P-256, P-384, P-521) at the security level");
+  if (group_count_ == 0) return bad("openvpn_tls_groups leaves no key exchange group this TLS has (X25519, X448, the NIST and Brainpool curves, ffdhe2048-8192) at the security level");
   return true;
 }
 

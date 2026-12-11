@@ -360,10 +360,11 @@ bool L2tpIpsecChannel::configure() {
   }
   for (uint32_t i = 0; i < esp_proposals_.count && pfs_group_ == DhGroup::None; ++i)
     if (esp_proposals_.items[i].group_count) pfs_group_ = esp_proposals_.items[i].groups[0];
-  // (IKEv1's groups: MODP-1024/1536/2048/3072/4096 and ECP-256/384/521. Curve25519 has no IKEv1 group description: RFC 8031 defines it
-  // for IKEv2 only.)
-  if (pfs_group_ == DhGroup::Curve25519) {
-    fail(TunnelError::Configuration, "Curve25519 is not defined for IKEv1 (RFC 8031 is IKEv2 only); choose ECP or MODP for PFS");
+  // (IKEv1's groups: MODP-1024/1536/2048/3072/4096 and ECP-256/384/521. Curve25519 and Curve448 have no IKEv1 group description: RFC 8031
+  // defines them for IKEv2 only.)
+  if (pfs_group_ == DhGroup::Curve25519 || pfs_group_ == DhGroup::Curve448) {
+    fail(TunnelError::Configuration, pfs_group_ == DhGroup::Curve25519 ? "Curve25519 is not defined for IKEv1 (RFC 8031 is IKEv2 only); choose ECP or MODP for PFS"
+                                                                         : "Curve448 is not defined for IKEv1 (RFC 8031 is IKEv2 only); choose ECP or MODP for PFS");
     return false;
   }
   const StringView local = s.get(ipsec::keys::kLocalId).trimmed(), remote = s.get(vpn::keys::kRemoteId).trimmed();
@@ -598,7 +599,7 @@ bool L2tpIpsecChannel::begin_main_mode() {
   sa->cookie_i = (uint64_t{get32(c)} << 32) | get32(c + 4);
   if (!sa->cookie_i) sa->cookie_i = 1;
   if (!build_phase1_sa(ike_proposals_, auth_method(), ike_life_s_, &sa->sai)) {
-    fail(TunnelError::Configuration, "the IKE proposals have nothing IKEv1 can offer (AES-CBC or 3DES, SHA-1/2, MODP or ECP groups; Curve25519 is not defined for IKEv1)");
+    fail(TunnelError::Configuration, "the IKE proposals have nothing IKEv1 can offer (AES-CBC or 3DES, SHA-1/2, MODP or ECP groups; Curve25519 and Curve448 are not defined for IKEv1)");
     return false;
   }
   build_.clear();
@@ -1390,7 +1391,7 @@ void L2tpIpsecChannel::quick_request(Isakmp& sa, const Header& h, const Payloads
       const Transform& t = pr.transforms[k];
       const bool udp = t.encapsulation == kEncapUdpTransport || t.encapsulation == kEncapUdpTransportDraft;
       if (!phase2_acceptable(esp_proposals_, t) || (t.encapsulation != kEncapTransport && !udp) || udp != transport_.encapsulated()) continue;
-      if (t.group != DhGroup::None && (!ke || t.group == DhGroup::Curve25519)) continue;
+      if (t.group != DhGroup::None && (!ke || t.group == DhGroup::Curve25519 || t.group == DhGroup::Curve448)) continue;
       chosen_proposal = &pr;
       chosen = &t;
     }

@@ -31,6 +31,7 @@
 #include "Crypto/Ecc.hpp"
 #include "Crypto/Rsa.hpp"
 #include "Crypto/X509.hpp"
+#include "Crypto/X448.hpp"
 #include "VpnHarness.hpp"
 
 namespace ipsectest {
@@ -130,7 +131,7 @@ inline Bytes modexp(const Bytes& prime, const Bytes& base, const Bytes& exponent
   return out;
 }
 
-// One side's key for group 2, 14, 19 or 31 (the KE payload's value: MODP big-endian; ECP x | y; X25519 u).
+// One side's key for group 2, 14, 19, 31 or 32 (the KE payload's value: MODP big-endian; ECP x | y; X25519 and X448 u).
 struct ServerDh {
   uint16_t group = 0;
   Bytes priv, pub;
@@ -159,6 +160,13 @@ struct ServerDh {
       crypto::x25519_public_key(priv.data(), pub.data());
       return true;
     }
+    if (g == 32) {   // Curve448 (RFC 8031)
+      priv.assign(56, 0);
+      random.fill(ByteView(priv.data(), priv.size()));
+      pub.assign(56, 0);
+      crypto::x448_public_key(priv.data(), pub.data());
+      return true;
+    }
     return false;
   }
   Bytes shared(const Bytes& peer) const {
@@ -174,6 +182,11 @@ struct ServerDh {
     if (group == 31 && peer.size() == 32) {
       Bytes out(32);
       if (!crypto::x25519_shared_secret(priv.data(), peer.data(), out.data())) return Bytes();
+      return out;
+    }
+    if (group == 32 && peer.size() == 56) {
+      Bytes out(56);
+      if (!crypto::x448_shared_secret(priv.data(), peer.data(), out.data())) return Bytes();
       return out;
     }
     return Bytes();

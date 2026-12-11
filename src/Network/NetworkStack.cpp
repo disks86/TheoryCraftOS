@@ -584,7 +584,7 @@ void NetworkStack::handle_ipv4(ConstByteView packet, bool looped, const hardware
   if (!looped && (!accepted || destination.is_loopback())) return;  // (127/8 never arrives from a wire)
 
   ConstByteView payload = packet.subview(header, total - header);
-  raw_.deliver(false, protocol, IpAddress(source), packet.first(total), header);      // (raw sockets see every packet that is for this machine)
+  raw_.deliver(false, protocol, IpAddress(source), IpAddress(destination), packet.first(total), header);      // (raw sockets see every packet that is for this machine)
   if (protocol == kProtocolUdp) {
     udp_.handle(source, destination, payload, checks.transport_checksum_good);
   } else if (protocol == kProtocolTcp) {
@@ -799,15 +799,16 @@ bool NetworkStack::send_ip_from_to(const IpAddress& source, const IpAddress& des
   return sent;
 }
 
-bool NetworkStack::send_raw(const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
+bool NetworkStack::send_raw(const IpAddress& from, const IpAddress& destination, uint8_t protocol, ConstByteView payload, uint8_t hop_limit) {
   kernel::ScopedRecursiveMutex guard(ip_lock_);
+  if (!from.is_unspecified() && from.v6 != destination.v6) [[unlikely]] return false;
   if (!destination.v6) {
     outgoing_ttl_ = hop_limit;
-    const bool sent = send_ip(destination.ipv4, protocol, payload);
+    const bool sent = from.is_unspecified() ? send_ip(destination.ipv4, protocol, payload) : send_ip_from(from.ipv4, destination.ipv4, protocol, payload, false);
     outgoing_ttl_ = 0;
     return sent;
   }
-  const Ipv6Address source = source_for6(destination.ipv6);
+  const Ipv6Address source = from.is_unspecified() ? source_for6(destination.ipv6) : from.ipv6;
   if (source.is_unspecified()) return false;
   const uint8_t hops = hop_limit != 0 ? hop_limit : 64;
   if (protocol == kProtocolIcmpv6) return send_icmpv6(source, destination.ipv6, payload, hops);

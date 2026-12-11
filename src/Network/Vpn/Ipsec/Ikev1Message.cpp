@@ -213,8 +213,8 @@ uint8_t esp_transform_id(Encryption e) {
   }
   return 0;
 }
-// (RFC 2409 6 and the IANA "IPSEC Attributes" group descriptions: every known group but Curve25519, which is not defined for IKEv1.)
-bool group_v1(DhGroup g) { return dh_group_known(g) && g != DhGroup::Curve25519; }
+// (RFC 2409 6 and the IANA "IPSEC Attributes" group descriptions: every known group but Curve25519 and Curve448, which are not defined for IKEv1.)
+bool group_v1(DhGroup g) { return dh_group_known(g) && g != DhGroup::Curve25519 && g != DhGroup::Curve448; }
 
 bool parse_transform(ConstByteView body, bool phase1, Transform* t) {
   ByteReader in(body);

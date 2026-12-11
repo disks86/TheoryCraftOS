@@ -213,7 +213,9 @@ bool scatter(Process& p, uint64_t vectors, uint64_t count, ConstByteView data) {
 allocators::IAllocator* call_memory(Process& p);
 
 // Sends `data`: all of it over TCP unless the call does not wait (then what there is room for), one datagram over UDP. The count sent, or -errno.
-int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags, const network::IpAddress* to, const uint16_t* to_port) {
+// `source`: a raw socket's source address from sendmsg's pktinfo (null or unspecified: none).
+int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags, const network::IpAddress* to, const uint16_t* to_port,
+                   const network::IpAddress* source = nullptr) {
   SocketManager::Options* options = s.sockets->options(s.id);
   if (!options) [[unlikely]] return -kEbadf;
   if (options->shut_write) return -kEpipe;
@@ -234,7 +236,7 @@ int64_t send_bytes(Process& p, const Inet& s, ConstByteView data, uint64_t flags
       return -kEmsgsize;
     }
     uint32_t status = 0, sent = 0;
-    if (const int64_t r = wait_for(p, s, dont_wait, timeout, &status, [&](bool* would_block) { return s.sockets->send(s.id, data, to, to_port, &sent, would_block); }); r < 0) return r;
+    if (const int64_t r = wait_for(p, s, dont_wait, timeout, &status, [&](bool* would_block) { return s.sockets->send(s.id, data, to, to_port, &sent, would_block, source); }); r < 0) return r;
     return status != 0 ? -errno_of(status) : int64_t(sent);
   }
   if (to && s.sockets->state(s.id) == SocketManager::State::Connected) to = nullptr;      // (an address given to a connected stream socket is not looked at)
@@ -382,7 +384,8 @@ uint64_t inet_bind(Process& p, uint64_t fd, uint64_t address, uint64_t length) {
   network::IpAddress local;
   uint16_t port = 0;
   if (const int64_t r = read_address(p, address, length, s.sockets->is_ipv6(s.id), &local, &port); r < 0) [[unlikely]] return error(-r);
-  if (s.sockets->is_bound(s.id)) [[unlikely]] return error(kEinval);      // (bound already)
+  // (bound already; a raw socket may be bound again, as raw_bind and rawv6_bind allow, an echo one may not)
+  if (s.sockets->is_bound(s.id) && !(s.sockets->is_raw(s.id) && !s.sockets->is_echo(s.id))) [[unlikely]] return error(kEinval);
   const uint32_t status = s.sockets->bind(s.id, local, port);
   if (status != 0) [[unlikely]] return error(errno_of(status));
   SocketManager::Options* options = s.sockets->options(s.id);
@@ -402,7 +405,12 @@ uint64_t inet_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length
   if (length >= 2) {
     uint8_t family[2];
     if (!p.read_user(address, ByteView(family, sizeof(family)))) [[unlikely]] return error(kEfault);
-    if (family[0] == 0 && family[1] == 0) return s.sockets->disconnect(s.id) ? 0 : error(kEafnosupport);
+    if (family[0] == 0 && family[1] == 0) {
+      if (!s.sockets->disconnect(s.id)) return error(kEafnosupport);
+      // (a raw socket's bound address goes with its peer: __udp_disconnect resets it, since raw_bind takes no SOCK_BINDADDR_LOCK)
+      if (s.sockets->is_raw(s.id) && !s.sockets->is_echo(s.id)) s.sockets->options(s.id)->has_bound_address = false;
+      return 0;
+    }
   }
   if (const int64_t r = read_address(p, address, length, s.sockets->is_ipv6(s.id), &to, &port); r < 0) return error(-r);
   SocketManager::Options* options = s.sockets->options(s.id);
@@ -421,6 +429,7 @@ uint64_t inet_connect(Process& p, uint64_t fd, uint64_t address, uint64_t length
   if (r == -kEagain) return error(s.sockets->is_non_blocking(s.id) ? kEinprogress : kEtimedout);
   if (r < 0) return error(-r);
   if (status != 0) [[unlikely]] return error(errno_of(status));
+  if (s.sockets->is_raw(s.id) && !s.sockets->is_echo(s.id)) s.sockets->raw_take_route_source(s.id);      // (ip4_datagram_connect's inet_rcv_saddr)
   return 0;
 }
 
@@ -620,8 +629,10 @@ bool build_control(Process& p, const Inet& s, const network::IpAddress& from, ui
 
 // The control messages a program passes to sendmsg(), judged as Linux judges them: each has to be whole; one of the socket's own family or of the socket
 // level has to be one that is known, of the right size and with a value in range; one of another level is passed over. What they ask for (a source
-// address, a hop count for this one datagram) is not acted on: the datagram goes out the usual way. 0, or -errno.
-int64_t check_control(Process& p, const Inet& s, uint64_t control, uint64_t length, allocators::IAllocator& allocator) {
+// address, a hop count for this one datagram) is not acted on, but for a raw socket's source address: IP_PKTINFO's ipi_spec_dst (ip_cmsg_send's
+// ipc->addr) or IPV6_PKTINFO's ipi6_addr goes to *source (left unspecified otherwise). 0, or -errno.
+int64_t check_control(Process& p, const Inet& s, uint64_t control, uint64_t length, allocators::IAllocator& allocator, network::IpAddress* source) {
+  *source = network::IpAddress();
   if (control == 0 || length == 0) return 0;
   if (length > 20480) return -kEnobufs;      // (more than a socket may be handed at once)
   ByteBuffer raw(allocator);
@@ -651,13 +662,25 @@ int64_t check_control(Process& p, const Inet& s, uint64_t control, uint64_t leng
       else if (type == 61) { if (data.size() != 8) [[unlikely]] return -kEinval; }
       else return -kEinval;
     } else if (level == kLevelIp && !ipv6) {
-      if (type == kIpPktInfo) { if (data.size() != 12) [[unlikely]] return -kEinval; }
+      if (type == kIpPktInfo) {      // struct in_pktinfo: ipi_ifindex, ipi_spec_dst, ipi_addr
+        if (data.size() != 12) [[unlikely]] return -kEinval;
+        if (s.sockets->is_raw(s.id)) {
+          ByteReader info{data.subview(4, 4)};
+          *source = network::IpAddress(network::Ipv4Address::read(info));
+        }
+      }
       else if (type == kIpTtl) { if (!number(data, &value) || value < 1 || value > 255) [[unlikely]] return -kEinval; }
       else if (type == kIpTos) { if (data.size() != 1 && (!number(data, &value) || value < 0 || value > 255)) [[unlikely]] return -kEinval; }
       else if (type == 7 /* IP_RETOPTS */) { if (data.size() > 40) [[unlikely]] return -kEinval; }
       else return -kEinval;
     } else if (level == kLevelIpv6 && ipv6) {
-      if (type == kIpv6PktInfo) { if (data.size() < 20) [[unlikely]] return -kEinval; }
+      if (type == kIpv6PktInfo) {      // struct in6_pktinfo: ipi6_addr, ipi6_ifindex
+        if (data.size() < 20) [[unlikely]] return -kEinval;
+        if (s.sockets->is_raw(s.id)) {
+          ByteReader info{data.first(16)};
+          *source = network::IpAddress(network::Ipv6Address::read(info));
+        }
+      }
       else if (type == kIpv6HopLimit || type == kIpv6Tclass) { if (!number(data, &value) || value < -1 || value > 255) [[unlikely]] return -kEinval; }
       else if (type == 62 /* IPV6_DONTFRAG */) { if (!number(data, &value)) [[unlikely]] return -kEinval; }
       else return -kEinval;
@@ -691,10 +714,11 @@ uint64_t inet_sendmsg(Process& p, uint64_t fd, uint64_t message, uint64_t flags)
   if (const int64_t r = destination_of(p, s, name, name_length, &to, &port, &has); r < 0) return error(-r);
   allocators::IAllocator* allocator = call_memory(p);
   if (!allocator) [[unlikely]] return error(kEnomem);
-  if (const int64_t r = check_control(p, s, control, control_length, *allocator); r < 0) return error(-r);
+  network::IpAddress source;
+  if (const int64_t r = check_control(p, s, control, control_length, *allocator, &source); r < 0) return error(-r);
   ByteBuffer data(*allocator);
   if (const int64_t r = gather(p, vectors, count, s.sockets->is_tcp(s.id) ? uint64_t{1} << 24 : kLargestDatagram, &data); r < 0) return error(-r);
-  const int64_t sent = send_bytes(p, s, data.view(), flags, has ? &to : nullptr, has ? &port : nullptr);
+  const int64_t sent = send_bytes(p, s, data.view(), flags, has ? &to : nullptr, has ? &port : nullptr, &source);
   return sent < 0 ? error(-sent) : uint64_t(sent);
 }
 

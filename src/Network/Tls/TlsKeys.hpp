@@ -20,7 +20,10 @@
 #include <stdint.h>
 #include "Crypto/Aead.hpp"
 #include "Crypto/Crypto.hpp"
+#include "Crypto/Ecc.hpp"
+#include "Crypto/Ffdh.hpp"
 #include "Crypto/Random.hpp"
+#include "Allocators/IAllocator.hpp"
 #include "Utility/StringView.hpp"
 
 namespace network::tls {
@@ -35,7 +38,7 @@ enum class AeadKind : uint8_t { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, Aes128Cb
 // TlsSocket offers only with TlsConfig::anonymous).
 enum class SuiteAuth : uint8_t { Any, Rsa, Ecdsa, Anon };
 // The key exchange of a TLS 1.2 suite: elliptic-curve Diffie-Hellman (the ECDHE and ECDH_anon suites), or finite-field Diffie-Hellman with the group the
-// server sends (DH_anon).
+// server sends (DH_anon and DHE_RSA; RFC 7919's named groups when the server takes one the client offered).
 enum class SuiteKx : uint8_t { Ecdhe, Dhe };
 
 struct CipherSuite {
@@ -113,5 +116,59 @@ bool derive_secret(crypto::HashKind hash, ConstByteView secret, const char* labe
 [[nodiscard]] bool tls12_export(crypto::HashKind prf_hash, ConstByteView master_secret, ConstByteView client_random, ConstByteView server_random, StringView label,
                                 ConstByteView context, bool use_context, ByteView out);
 [[nodiscard]] bool tls13_export(crypto::HashKind hash, ConstByteView exporter_master_secret, StringView label, ConstByteView context, ByteView out);
+
+// ---- key exchange groups
+
+// The NamedGroups (RFC 8446 4.2.7) this TLS speaks: X25519 and X448 (RFC 7748), the NIST curves, the Brainpool curves (RFC 7027 code points
+// 26-28 for TLS 1.2, RFC 8734's 31-33 for TLS 1.3) and the finite-field groups of RFC 7919 (key shares in TLS 1.3; in TLS 1.2 a DHE suite's
+// ServerKeyExchange carries the group's prime itself).
+enum class GroupKind : uint8_t { X25519, X448, Ecdhe, Ffdhe };
+struct GroupInfo {
+  uint16_t id;
+  GroupKind kind;
+  crypto::EcCurve curve;     // Ecdhe
+  crypto::FfdhGroup ffdh;    // Ffdhe
+  bool tls12_ecdhe;          // may be the named curve of a TLS 1.2 ECDHE ServerKeyExchange (RFC 8422 5.4)
+  bool tls13;                // may be a TLS 1.3 key share
+  const char* name;          // the IANA / OpenSSL name ("x25519", "brainpoolP256r1tls13", "ffdhe2048")
+};
+// The group with this NamedGroup number; null for one this TLS does not have.
+const GroupInfo* find_group(uint16_t id);
+// The NamedGroup of an RFC 7919 group; null for the MODP groups, which TLS does not name.
+const GroupInfo* find_ffdhe_group(crypto::FfdhGroup group);
+// The bytes of a key share / ServerKeyExchange public value (X25519 32, X448 56, a curve's uncompressed point, an FFDHE prime's size) and of
+// the shared secret in TLS 1.3's form (RFC 8446 7.4: the X coordinate; FFDHE left padded to the prime's size).
+uint32_t group_share_bytes(const GroupInfo& group);
+uint32_t group_secret_bytes(const GroupInfo& group);
+constexpr uint32_t kMaxShareBytes = crypto::kMaxFfdhBytes, kMaxGroupSecretBytes = crypto::kMaxFfdhBytes;
+
+// One end's ephemeral key in a group: the private key and the value sent (a TLS 1.3 key share, or the public value of a TLS 1.2 ECDHE
+// ClientKeyExchange). Wiped when it goes away or is made again.
+class KeyShare {
+ public:
+  KeyShare() = default;
+  ~KeyShare();
+  KeyShare(const KeyShare&) = delete;
+  KeyShare& operator=(const KeyShare&) = delete;
+  // A fresh key in `group` (find_group). False for an unknown group, a failed random source or no memory (FFDHE's arithmetic is allocated).
+  [[nodiscard]] bool generate(uint16_t group, crypto::IRandom& random, allocators::IAllocator& allocator);
+  bool ready() const { return info_ != nullptr; }
+  uint16_t group() const { return info_ ? info_->id : 0; }
+  const GroupInfo* info() const { return info_; }
+  // group_share_bytes() bytes: X25519 / X448 u-coordinate, 04 | X | Y, or Y left padded to the prime's size (RFC 8446 4.2.8.1).
+  ConstByteView public_value() const;
+  // The shared secret with the peer's value into `out` (at least group_secret_bytes), its length into *length. False if the peer's value
+  // has the wrong size or fails its group's check - X25519 / X448 an all-zero result (RFC 7748 6), a curve point not on the curve, FFDHE
+  // 1 < Y < p - 1 (RFC 7919 5.1, RFC 8446 4.2.8.1) - or memory ran out; `out` is wiped then.
+  [[nodiscard]] bool shared_secret(ConstByteView peer, allocators::IAllocator& allocator, ByteView out, uint32_t* length) const;
+  void wipe();
+
+ private:
+  const GroupInfo* info_ = nullptr;
+  uint8_t private_[crypto::kMaxEcField] = {};
+  uint8_t public_[crypto::kMaxEcPoint] = {};
+  uint32_t public_length_ = 0;
+  crypto::FfdhKey ffdh_;
+};
 
 }  // namespace network::tls
