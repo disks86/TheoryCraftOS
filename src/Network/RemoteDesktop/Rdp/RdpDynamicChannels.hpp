@@ -23,7 +23,10 @@
 // listener told; any other name is refused (Create Response with CreationStatus 0xC0000001, as Windows' client answers). Messages come in
 // one Data PDU, or as a Data First PDU with the total length and Data PDUs after it (reassembled up to kMaxMessage); version 3 may compress
 // them (Data First Compressed, Data Compressed: RDP 8.0 Lite bulk compression with one history for the connection, Rdp/Rdp8Bulk.hpp) and
-// sends Soft-Sync Requests (answered with no tunnels to switch to: this client has no UDP transport, so every channel stays on TCP). Either
+// sends Soft-Sync Requests (2.2.5.1): the tunnels it lists that are ready (IDvcTunnels, the UDP multitransport of Rdp/RdpMultitransport.hpp)
+// are switched to in the Soft-Sync Response, and the channels listed for them then send there (in PDUs of at most the tunnel's size) and
+// take their PDUs from there (tunnel_message()); a tunnel that goes away sends its channels back to TCP. On the lossy tunnel a message
+// whose pieces were lost is dropped, not taken for an error. Either
 // end may close a channel (Close; the other answers with Close). This end's messages go out in Data PDUs of at most kMaxPdu bytes, with a
 // Data First PDU before them when one is not enough; they are not compressed.
 //
@@ -36,6 +39,7 @@
 namespace network::remote::rdp {
 
 class DynamicChannels;
+class IDvcTunnels;
 
 // The code on one kind of dynamic channel.
 class IDynamicChannelListener {
@@ -102,6 +106,15 @@ class DynamicChannels final : public IStaticChannel {
   // Every channel is closed (the connection is ending): the listeners are told.
   void close_all();
 
+  // The UDP tunnels channels may move to with Soft-Sync (null: none; must outlive this).
+  void set_tunnels(IDvcTunnels* tunnels) { tunnels_ = tunnels; }
+  // A DVC PDU that came on the tunnel of `tunnel_type` (1 UDPFECR, 3 UDPFECL). False only if the session failed.
+  bool tunnel_message(uint32_t tunnel_type, ConstByteView pdu);
+  // The tunnel is gone: its channels send on TCP again.
+  void tunnel_closed(uint32_t tunnel_type);
+  // The tunnel a channel sends on (0: TCP).
+  uint32_t tunnel_of(uint32_t channel_id) const;
+
   // IStaticChannel ("drdynvc")
   const char* channel_name() const override { return "drdynvc"; }
   uint32_t channel_options() const override { return kChannelOptionInitialized | kChannelOptionEncryptRdp; }
@@ -119,6 +132,7 @@ class DynamicChannels final : public IStaticChannel {
     uint32_t id = 0;
     uint32_t listener = 0;   // index into listeners_
     uint8_t priority = 0;
+    uint8_t tunnel = 0;      // the Soft-Sync tunnel type it moved to (0: TCP)
     bool in_message = false;
     bool closed = false;     // closed while its message was being delivered: forgotten once the listener returns
     uint64_t expected = 0;   // the length the Data First PDU gave
@@ -131,7 +145,7 @@ class DynamicChannels final : public IStaticChannel {
   bool handle_close(uint8_t header, ConstByteView pdu);
   bool handle_soft_sync(ConstByteView pdu);
   bool deliver(Channel& channel, ConstByteView message);
-  bool send_pdu(ConstByteView pdu);
+  bool send_pdu(ConstByteView pdu, uint8_t tunnel = 0);
   Channel* find(uint32_t id);
   const Channel* find(uint32_t id) const;
   void drop(uint32_t id);   // forgets the channel (after its listener was told)
@@ -145,6 +159,8 @@ class DynamicChannels final : public IStaticChannel {
   List<UniquePointer<Channel>> channels_;
   ByteBuffer scratch_;   // a decompressed PDU's data
   Channel* delivering_ = nullptr;   // the channel whose message a listener has now
+  IDvcTunnels* tunnels_ = nullptr;
+  bool lossy_input_ = false;   // the PDU being handled came on the lossy tunnel
   uint16_t static_id_ = 0;
   uint16_t version_ = 0;
   uint16_t charges_[4] = {};

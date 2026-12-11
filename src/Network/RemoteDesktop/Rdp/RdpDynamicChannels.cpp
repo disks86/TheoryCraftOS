@@ -17,6 +17,7 @@
  */
 
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace network::remote::rdp {
@@ -124,9 +125,27 @@ void DynamicChannels::close_all() {
 
 bool DynamicChannels::protocol_error(const char* why) { return host_.channel_fail(SessionError::Protocol, why); }
 
-bool DynamicChannels::send_pdu(ConstByteView pdu) {
+bool DynamicChannels::send_pdu(ConstByteView pdu, uint8_t tunnel) {
+  if (tunnel && tunnels_ && tunnels_->dvc_tunnel_ready(tunnel)) return tunnels_->dvc_tunnel_send(tunnel, pdu);
   if (!static_id_) return true;   // (the server refused drdynvc: nothing goes out)
   return host_.send_channel(static_id_, pdu);
+}
+
+bool DynamicChannels::tunnel_message(uint32_t tunnel_type, ConstByteView pdu) {
+  lossy_input_ = tunnel_type == kTunnelUdpFecL;
+  const bool ok = channel_message(pdu);
+  lossy_input_ = false;
+  return ok;
+}
+
+void DynamicChannels::tunnel_closed(uint32_t tunnel_type) {
+  for (UniquePointer<Channel>& c : channels_)
+    if (c->tunnel == tunnel_type) c->tunnel = 0;
+}
+
+uint32_t DynamicChannels::tunnel_of(uint32_t channel_id) const {
+  const Channel* c = find(channel_id);
+  return c ? c->tunnel : 0;
 }
 
 bool DynamicChannels::channel_message(ConstByteView message) {
@@ -228,6 +247,7 @@ bool DynamicChannels::handle_data(uint8_t command, uint8_t header, ConstByteView
   Channel* channel = find(id);
   if (!channel) return true;   // (a channel this end closed, whose data was on its way: dropped)
   if (first) {
+    if (channel->in_message && lossy_input_) channel->in_message = false;   // (the rest of the last one was lost on the lossy tunnel)
     if (channel->in_message) [[unlikely]] return protocol_error("a dynamic channel message inside another");
     if (length > kMaxMessage) [[unlikely]] return protocol_error("a dynamic channel message that is too large");
     if (data.size() > length) [[unlikely]] return protocol_error("a dynamic channel message longer than it said");
@@ -239,6 +259,11 @@ bool DynamicChannels::handle_data(uint8_t command, uint8_t header, ConstByteView
     return true;
   }
   if (!channel->in_message) return deliver(*channel, data);   // a whole message in one PDU
+  if (data.size() > channel->expected - channel->incoming.size() && lossy_input_) {   // (pieces of two messages: some were lost)
+    channel->in_message = false;
+    channel->incoming.clear();
+    return true;
+  }
   if (data.size() > channel->expected - channel->incoming.size()) [[unlikely]] return protocol_error("a dynamic channel message longer than it said");
   if (!channel->incoming.append(data)) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
   if (channel->incoming.size() < channel->expected) return true;
@@ -303,22 +328,37 @@ bool DynamicChannels::handle_soft_sync(ConstByteView pdu) {
   const uint16_t flags = r.le16();
   const uint16_t tunnels = r.le16();
   if (!r.ok() || length != pdu.size() || !(flags & kSoftSyncTcpFlushed)) [[unlikely]] return protocol_error("a Soft-Sync Request that is not valid");
+  // The tunnels listed that are ready are switched to (each once), and their channels with them.
+  uint32_t switched[2] = {};
+  uint32_t switched_count = 0;
   if (flags & kSoftSyncChannelListPresent) {
     for (uint16_t t = 0; t < tunnels; ++t) {
       const uint32_t type = r.le32();
       const uint16_t count = r.le16();
-      if (!r.ok() || (type != kTunnelUdpFecR && type != kTunnelUdpFecL) || !r.skip(uint64_t{count} * 4)) [[unlikely]]
-        return protocol_error("a Soft-Sync Request that is not valid");
+      const ConstByteView ids = r.take(uint64_t{count} * 4);
+      if (!r.ok() || (type != kTunnelUdpFecR && type != kTunnelUdpFecL)) [[unlikely]] return protocol_error("a Soft-Sync Request that is not valid");
+      if (!tunnels_ || !tunnels_->dvc_tunnel_ready(type)) continue;
+      bool listed = false;
+      for (uint32_t i = 0; i < switched_count; ++i) listed |= switched[i] == type;
+      if (!listed && switched_count < 2) switched[switched_count++] = type;
+      ByteReader id_reader(ids);
+      while (!id_reader.at_end()) {
+        if (Channel* c = find(id_reader.le32())) c->tunnel = static_cast<uint8_t>(type);
+      }
     }
   } else if (tunnels != 0) [[unlikely]] {
     return protocol_error("a Soft-Sync Request that is not valid");
   }
   if (!r.at_end()) [[unlikely]] return protocol_error("a Soft-Sync Request that is not valid");
-  // DYNVC_SOFT_SYNC_RESPONSE (2.2.5.2): no tunnels to switch to. This client has no UDP transport (no multitransport is offered), so every
-  // channel stays on the TCP connection.
+  // DYNVC_SOFT_SYNC_RESPONSE (2.2.5.2): the tunnels switched to; after it the channels' data goes there (3.1.5.1.2), and what came on them
+  // may be read.
   ByteBuffer reply(allocator_);
-  if (!reply.put8(header_byte(kSoftSyncResponse, 0, 0)) || !reply.put8(0) || !reply.put32(0)) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
-  return send_pdu(reply.view());
+  bool ok = reply.put8(header_byte(kSoftSyncResponse, 0, 0)) && reply.put8(0) && reply.put32(switched_count);
+  for (uint32_t i = 0; i < switched_count; ++i) ok = ok && reply.put32(switched[i]);
+  if (!ok) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
+  if (!send_pdu(reply.view())) return false;
+  for (uint32_t i = 0; i < switched_count; ++i) tunnels_->dvc_tunnel_switched(switched[i]);
+  return true;
 }
 
 bool DynamicChannels::send(uint32_t channel_id, ConstByteView message) {
@@ -326,28 +366,36 @@ bool DynamicChannels::send(uint32_t channel_id, ConstByteView message) {
   if (message.size() > kMaxMessage) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
   const uint8_t id_code = size_code(channel_id);
   const uint32_t id_bytes = id_code == 0 ? 1 : id_code == 1 ? 2 : 4;
+  const Channel* channel = find(channel_id);
+  uint8_t tunnel = channel->tunnel && tunnels_ && tunnels_->dvc_tunnel_ready(channel->tunnel) ? channel->tunnel : 0;
+  uint32_t max_pdu = kMaxPdu;
+  if (tunnel) {   // (a tunnel too small for a PDU with a few bytes of data is not used)
+    const uint32_t room = tunnels_->dvc_tunnel_max_pdu(tunnel);
+    if (room < 1 + id_bytes + 4 + 16) tunnel = 0;
+    else if (room < kMaxPdu) max_pdu = room;
+  }
   ByteBuffer pdu(allocator_);
   // One Data PDU if it fits, else a Data First PDU with the length and as much as fits, then Data PDUs.
-  if (1 + id_bytes + message.size() <= kMaxPdu) {
+  if (1 + id_bytes + message.size() <= max_pdu) {
     if (!pdu.put8(header_byte(kData, 0, id_code)) || !put_sized(&pdu, id_code, channel_id) || !pdu.append(message)) [[unlikely]]
       return host_.channel_fail(SessionError::OutOfMemory, StringView());
-    return send_pdu(pdu.view());
+    return send_pdu(pdu.view(), tunnel);
   }
   const uint32_t total = static_cast<uint32_t>(message.size());
   const uint8_t length_code = size_code(total);
   const uint32_t length_bytes = length_code == 0 ? 1 : length_code == 1 ? 2 : 4;
-  uint64_t done = kMaxPdu - 1 - id_bytes - length_bytes;
+  uint64_t done = max_pdu - 1 - id_bytes - length_bytes;
   if (!pdu.put8(header_byte(kDataFirst, length_code, id_code)) || !put_sized(&pdu, id_code, channel_id) || !put_sized(&pdu, length_code, total) ||
       !pdu.append(message.first(done))) [[unlikely]]
     return host_.channel_fail(SessionError::OutOfMemory, StringView());
-  if (!send_pdu(pdu.view())) return false;
+  if (!send_pdu(pdu.view(), tunnel)) return false;
   while (done < message.size()) {
-    const uint64_t room = kMaxPdu - 1 - id_bytes;
+    const uint64_t room = max_pdu - 1 - id_bytes;
     const uint64_t n = message.size() - done < room ? message.size() - done : room;
     pdu.clear();
     if (!pdu.put8(header_byte(kData, 0, id_code)) || !put_sized(&pdu, id_code, channel_id) || !pdu.append(message.subview(done, n))) [[unlikely]]
       return host_.channel_fail(SessionError::OutOfMemory, StringView());
-    if (!send_pdu(pdu.view())) return false;
+    if (!send_pdu(pdu.view(), tunnel)) return false;
     done += n;
   }
   return true;

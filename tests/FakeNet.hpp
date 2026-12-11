@@ -54,7 +54,8 @@ struct FakeStack final : INetworkStack {
   bool resolve(StringView, uint32_t, Ipv4Address*) override { return false; }
   IDnsResolver& dns() override { abort(); }
   bool ping(Ipv4Address, uint32_t, uint32_t*) override { return false; }
-  SharedPointer<IUdpSocket> udp_open(uint16_t) override { return SharedPointer<IUdpSocket>(); }
+  std::function<SharedPointer<IUdpSocket>()> udp_factory;   // what udp_open() gives (none: no UDP)
+  SharedPointer<IUdpSocket> udp_open(uint16_t) override { return udp_factory ? udp_factory() : SharedPointer<IUdpSocket>(); }
   SharedPointer<ITcpSocket> tcp_open() override { return SharedPointer<ITcpSocket>(); }
 };
 

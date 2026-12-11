@@ -423,6 +423,7 @@ bool RdpSession::reset_connection() {
   c.incoming.clear();
   c.ready = c.long_names = c.asked = false;
   // The channels belong to one connection (their ids, the dynamic channels the server opened, the sound being played): new ones for each.
+  multitransport_ = UniquePointer<Multitransport>();   // (before the channels, which it is the tunnels of)
   channels_ = UniquePointer<RdpChannelSet>();
   channels_ = UniquePointer<RdpChannelSet>::make(allocator(), allocator(), *channel_host_, environment(), settings(), channel_host_.get());
   if (!channels_ || !channels_->initialize()) [[unlikely]] {
@@ -596,7 +597,7 @@ bool RdpSession::negotiate(bool* downgrade) {
   }
   const uint8_t type = r.u8();
   const uint8_t flags = r.u8();
-  (void)flags;
+  extended_client_data_ = (flags & 0x01) != 0;   // EXTENDED_CLIENT_DATA_SUPPORTED: TS_UD_CS_MCS_MSGCHANNEL and TS_UD_CS_MULTITRANSPORT may be sent
   const uint16_t neg_length = r.le16();
   const uint32_t value = r.le32();
   if (!r.ok() || neg_length != 8) [[unlikely]] return fail(SessionError::Protocol, "the negotiation response is not valid");
@@ -764,6 +765,20 @@ bool RdpSession::mcs_connect() {
   const uint8_t depth = s.color_depth;
   const uint16_t high_color = depth >= 24 ? 24 : depth == 16 ? 16 : depth == 15 ? 15 : depth == 8 ? 8 : 24;
 
+  // Auto-detection and the UDP tunnels, for this connection (the server's flags come in its data).
+  multitransport_ = UniquePointer<Multitransport>();
+  if (extended_client_data_) {
+    MultitransportConfig mc;
+    mc.stack = network_stack();
+    mc.server = peer_address();
+    mc.port = peer_port();
+    mc.random = environment().random;
+    multitransport_ = UniquePointer<Multitransport>::make(allocator(), allocator(), static_cast<IMultitransportHost&>(*this), mc);
+    if (!multitransport_) [[unlikely]] return fail(SessionError::OutOfMemory);
+    if (DynamicChannels* dynamic = channels_->dynamic()) dynamic->set_tunnels(multitransport_.get());
+  }
+  heartbeat_period_ = heartbeat_missed_ = 0;
+
   // The client data blocks (2.2.1.3).
   ByteBuffer blocks(allocator());
   bool ok = true;
@@ -775,8 +790,9 @@ bool RdpSession::mcs_connect() {
          blocks.put_zeros(64) /* imeFileName */ && blocks.put16(0xCA01) && blocks.put16(1) /* clientProductId */ && blocks.put32(0) && blocks.put16(high_color) &&
          blocks.put16(0x000F) /* 24, 16, 15 and 32 bits per pixel */ &&
          blocks.put16(0x0001 /* SUPPORT_ERRINFO_PDU */ | (depth == 32 ? 0x0002 /* WANT_32BPP_SESSION */ : 0) | 0x0020 /* VALID_CONNECTION_TYPE */ |
-                      (channels_->offers_graphics() ? 0x0100 /* SUPPORT_DYNVC_GFX_PROTOCOL */ : 0)) &&
-         blocks.put_zeros(64) /* clientDigProductId */ && blocks.put8(6) /* CONNECTION_TYPE_LAN */ && blocks.put8(0) && blocks.put32(selected_protocol_);
+                      0x0080 /* SUPPORT_NETCHAR_AUTODETECT */ | (channels_->offers_graphics() ? 0x0100 /* SUPPORT_DYNVC_GFX_PROTOCOL */ : 0) |
+                      0x0400 /* SUPPORT_HEARTBEAT_PDU */) &&
+         blocks.put_zeros(64) /* clientDigProductId */ && blocks.put8(7) /* CONNECTION_TYPE_AUTODETECT */ && blocks.put8(0) && blocks.put32(selected_protocol_);
     ok = ok && patch_le16(&blocks, at + 2, static_cast<uint32_t>(blocks.size() - at));
   }
   // TS_UD_CS_CLUSTER: redirection supported (version 6), and the session a redirection named; TS_UD_CS_SEC: the Standard RDP Security methods
@@ -799,6 +815,13 @@ bool RdpSession::mcs_connect() {
         ok = ok && blocks.append(ConstByteView(name, sizeof name)) && blocks.put32(channels_->static_options(i));
       }
     }
+  }
+  // TS_UD_CS_MCS_MSGCHANNEL (the message channel: multitransport, auto-detection, heartbeats) and TS_UD_CS_MULTITRANSPORT (the UDP
+  // tunnels, with Soft-Sync; only over TLS, whose certificate the tunnels' must match), to a server that takes them.
+  if (extended_client_data_) {
+    ok = ok && blocks.put16(0xC006) && blocks.put16(8) && blocks.put32(0);
+    if (selected_protocol_ != kProtocolRdp && network_stack() && environment().random)
+      ok = ok && blocks.put16(0xC00A) && blocks.put16(8) && blocks.put32(Multitransport::kOfferedFlags);
   }
   // The GCC Conference Create Request (T.124) around them, as PER.
   ByteBuffer ccr(allocator());
@@ -916,7 +939,10 @@ bool RdpSession::parse_server_data(ConstByteView blocks) {
       case 0x0C04:   // SC_MCS_MSGCHANNEL
         message_channel_ = b.le16();
         break;
-      default:   // (SC_MULTITRANSPORT and later blocks: nothing to do)
+      case 0x0C08:   // SC_MULTITRANSPORT
+        if (multitransport_) multitransport_->set_server_flags(b.le32());
+        break;
+      default:   // (later blocks: nothing to do)
         break;
     }
   }
@@ -1213,6 +1239,17 @@ bool RdpSession::handle_slow_path(const Pdu& pdu) {
       sec = f;
       data = s.rest();
     }
+  }
+  if (multitransport_) multitransport_->auto_detect().count(AutoDetectPath::MessageChannel, data.size());
+  if (channel == message_channel_ && message_channel_) {
+    if (!standard_->header) {   // (the message channel's PDUs always have a basic security header, 2.2.15.1)
+      ByteReader s(data);
+      sec = s.le16();
+      s.le16();
+      if (!s.ok()) [[unlikely]] return fail(SessionError::Protocol, "a message channel PDU without its security header");
+      data = s.rest();
+    }
+    return handle_message_channel(sec, data);
   }
   if (channel == io_channel_) {
     if (sec & kSecRedirectionPacket) return handle_redirection(data);   // (2.2.13.2.1: the standard security form)
@@ -1611,9 +1648,55 @@ void RdpSession::on_activated() {
   set_state(SessionState::Connected);
 }
 
+bool RdpSession::handle_message_channel(uint16_t sec, ConstByteView data) {
+  constexpr uint16_t kSecTransportReq = 0x0002, kSecAutodetectReq = 0x1000, kSecAutodetectRsp = 0x2000, kSecHeartbeat = 0x4000;
+  if (sec & kSecHeartbeat) {   // Heartbeat PDU (2.2.16.1): reserved, period, count1 (warn), count2 (give up)
+    ByteReader r(data);
+    r.u8();
+    const uint8_t period = r.u8();
+    r.u8();
+    const uint8_t give_up = r.u8();
+    if (!r.ok()) [[unlikely]] return fail(SessionError::Protocol, "a heartbeat that is not valid");
+    heartbeat_period_ = period;
+    heartbeat_missed_ = give_up;
+    heartbeat_ms_ = now_ms();
+    return true;
+  }
+  if (!multitransport_) return true;
+  if (sec & kSecTransportReq) return multitransport_->handle_request(data, now_ms());
+  if (sec & kSecAutodetectReq) {   // (one that does not parse is not answered: the server measures without it)
+    ByteBuffer response(allocator());
+    if (!multitransport_->auto_detect().handle(data, AutoDetectPath::MessageChannel, now_ms(), &response) || response.size() == 0) return true;
+    return send_mcs(message_channel_, response.view(), kSecAutodetectRsp);
+  }
+  return true;   // (nothing else is for a client)
+}
+
+bool RdpSession::mt_send_message_channel(uint16_t flags, ConstByteView payload) {
+  return message_channel_ && send_mcs(message_channel_, payload, flags);
+}
+
+bool RdpSession::mt_dvc_pdu(uint32_t tunnel_type, ConstByteView pdu) {
+  DynamicChannels* dynamic = channels_ ? channels_->dynamic() : nullptr;
+  return !dynamic || dynamic->tunnel_message(tunnel_type, pdu);
+}
+
+void RdpSession::mt_tunnel_closed(uint32_t tunnel_type) {
+  if (DynamicChannels* dynamic = channels_ ? channels_->dynamic() : nullptr) dynamic->tunnel_closed(tunnel_type);
+}
+
 bool RdpSession::protocol_poll() {
   if (!channels_) return true;
-  set_poll_interval(channels_->poll_interval_ms());
+  uint32_t interval = channels_->poll_interval_ms();
+  if (multitransport_) {
+    if (!multitransport_->poll(now_ms())) return false;
+    const uint32_t mt = multitransport_->poll_interval_ms();
+    interval = mt && (!interval || mt < interval) ? mt : interval;
+  }
+  // The server's heartbeats stopped for count2 periods: the connection is taken to be gone (2.2.16.1).
+  if (heartbeat_period_ && heartbeat_missed_ && now_ms() - heartbeat_ms_ > uint64_t{heartbeat_period_} * heartbeat_missed_ * 1000) [[unlikely]]
+    return fail(SessionError::ConnectionLost, "the computer stopped sending heartbeats");
+  set_poll_interval(interval);
   const bool ok = channels_->poll(now_ms(), activated_, caps_->width, caps_->height);
   __atomic_store_n(&resizable_, channels_->can_resize(), __ATOMIC_RELEASE);
   return ok;

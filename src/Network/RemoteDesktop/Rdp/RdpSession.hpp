@@ -66,6 +66,7 @@
 // serial and parallel port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace network::kerberos {
@@ -80,7 +81,7 @@ class SurfaceCommands;
 class RdpChannelSet;
 class DrawingOrders;
 
-class RdpSession final : public RemoteSession {
+class RdpSession final : public RemoteSession, private IMultitransportHost {
  public:
   RdpSession(allocators::IAllocator& allocator, const SessionEnvironment& environment, ISessionHost& host);
   ~RdpSession();
@@ -169,6 +170,13 @@ class RdpSession final : public RemoteSession {
   bool send_data_pdu(uint8_t type, ConstByteView body);
   bool send_x224(ConstByteView payload);                     // TPKT + X.224 data header
   bool handle_slow_path(const Pdu& pdu);
+  // The MCS message channel (2.2.1.12.x): Initiate Multitransport Requests, Auto-Detect Requests, Heartbeats.
+  bool handle_message_channel(uint16_t sec, ConstByteView data);
+  // IMultitransportHost
+  bool mt_send_message_channel(uint16_t flags, ConstByteView payload) override;
+  ConstByteView mt_tcp_certificate() const override { return server_certificate(); }
+  bool mt_dvc_pdu(uint32_t tunnel_type, ConstByteView pdu) override;
+  void mt_tunnel_closed(uint32_t tunnel_type) override;
   bool handle_license(uint16_t flags, ConstByteView message);
   bool handle_redirection(ConstByteView packet);              // a Server Redirection Packet; false (redirect_ set) if the session moves
   bool apply_redirection();                                   // the next connection goes where the redirection said
@@ -216,6 +224,7 @@ class RdpSession final : public RemoteSession {
   UniquePointer<Links> links_;
   UniquePointer<ChannelHost> channel_host_;
   UniquePointer<RdpChannelSet> channels_;
+  UniquePointer<Multitransport> multitransport_;   // auto-detection and the UDP tunnels (MS-RDPEMT)
   UniquePointer<DrawingOrders> orders_;            // the drawing orders and their caches
   ByteBuffer pdu_buffer_;          // the PDU being read
   ByteBuffer decrypted_;           // the PDU being read, decrypted
@@ -224,6 +233,9 @@ class RdpSession final : public RemoteSession {
   uint8_t fragment_code_ = 0;
   bool in_fragments_ = false;
   uint32_t selected_protocol_ = 0;
+  bool extended_client_data_ = false;   // the negotiation response's EXTENDED_CLIENT_DATA_SUPPORTED
+  uint8_t heartbeat_period_ = 0, heartbeat_missed_ = 0;   // the server's Heartbeat PDU (2.2.16.1): seconds, and the periods to give up after
+  uint64_t heartbeat_ms_ = 0;
   UniquePointer<kerberos::TicketCache> kerberos_tickets_;   // the session's Kerberos tickets (in memory only), made at the first sign-in
   uint32_t server_version_ = 0;
   uint32_t error_info_ = 0;
