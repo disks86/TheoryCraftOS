@@ -414,7 +414,8 @@ bool Multitransport::poll_tunnel(Tunnel& tunnel, uint64_t now_ms) {
     }
     if (!tunnel.dtls->poll(now_ms) || tunnel.dtls->closed()) return refuse(tunnel);
     if (tunnel.state == Tunnel::State::Securing && tunnel.dtls->handshake_complete()) {
-      if (!on_secure(tunnel) || !find(type)) return true;
+      if (!on_secure(tunnel)) return false;   // (the session failed)
+      if (!find(type)) return true;
     }
     ByteBuffer record(allocator_);
     while (find(type) && tunnel.dtls->take(&record)) {
@@ -430,7 +431,8 @@ bool Multitransport::poll_tunnel(Tunnel& tunnel, uint64_t now_ms) {
   if (tunnel.tls->failed()) return refuse(tunnel);
   if (tunnel.state == Tunnel::State::Securing) {
     if (!tunnel.tls->handshake_complete()) return true;
-    if (!on_secure(tunnel) || !find(type)) return true;
+    if (!on_secure(tunnel)) return false;   // (the session failed)
+      if (!find(type)) return true;
   }
   for (;;) {
     const uint32_t got = tunnel.tls->receive(ByteView(buffer));

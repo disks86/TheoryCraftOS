@@ -27,7 +27,9 @@
 // stamp moved on by the time it took here and the sound queued ahead of it, so that the server paces itself to what is heard. Volume sets the
 // stream's volume and balance; Pitch is ignored, as MS-RDPEA 2.2.3.6 says a client must; Close lets the stream play out.
 //
-// Not used: the UDP transport (wDGramPort is 0), and with it the encrypted waves (SNDC_CRYPTKEY, SNDC_WAVEENCRYPT, SNDC_UDPWAVE).
+// AUDIO_PLAYBACK_LOSSY_DVC moves to the multitransport's lossy UDP tunnel when the server switches it there with Soft-Sync
+// (Rdp/RdpMultitransport.hpp); messages whose pieces were lost there are dropped by the dynamic channels before they reach this.
+// Not used: MS-RDPEA's own UDP transport (wDGramPort is 0), and with it the encrypted waves (SNDC_CRYPTKEY, SNDC_WAVEENCRYPT, SNDC_UDPWAVE).
 #pragma once
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Utility/ByteStream.hpp"
@@ -120,6 +122,7 @@ class RdpSound final : public IStaticChannel, public IDynamicChannelListener {
   DynamicChannels* dynamic_ = nullptr;
   uint32_t dynamic_id_ = 0;
   bool via_dynamic_ = false;
+  bool lossy_input_ = false;   // the message came on the lossy UDP tunnel: one that does not fit (a piece was lost) is dropped
   SoundFormat formats_[kMaxFormats];
   uint32_t format_count_ = 0;
   uint16_t server_version_ = 0;

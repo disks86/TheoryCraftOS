@@ -130,8 +130,24 @@ a case to `make_session()`.
   name for a listener (`IDynamicChannelListener`: `dvc_opened`, `dvc_message`, `dvc_closed`, added with `DynamicChannels::add_listener`) and
   refused with `STATUS_UNSUCCESSFUL` otherwise, messages in one PDU or reassembled from Data First and Data PDUs, the compressed variants
   (RDP 8.0 Lite, `Rdp/Rdp8Bulk.*`, which also decompresses the RDP 8.0 segmented form the graphics pipeline uses), close from either end,
-  Soft-Sync (answered with no tunnels: there is no UDP transport). The static channels are reassembled from their chunks, and what the
-  client sends while the server has suspended them waits for the resume.
+  Soft-Sync (the UDP tunnels that are ready are switched to, and the channels listed for them move there). The static channels are
+  reassembled from their chunks, and what the client sends while the server has suspended them waits for the resume.
+- **Auto-detection and heartbeats** (MS-RDPBCGR 2.2.14, 2.2.16, `Rdp/RdpMultitransport.*`): the client offers the MCS message channel,
+  `SUPPORT_NETCHAR_AUTODETECT`, `SUPPORT_HEARTBEAT_PDU` and `CONNECTION_TYPE_AUTODETECT`; RTT Measure Requests are answered, Bandwidth
+  Measure Start/Payload/Stop are counted and answered with the Results (connect-time, continuous, and in the reliable and lossy tunnels'
+  subheaders), Network Characteristics Results are kept, and a server whose heartbeats stop for their count2 periods ends the connection
+  as lost (so that it is made again).
+- **UDP transport** (MS-RDPEMT, MS-RDPEUDP; `Rdp/RdpMultitransport.*`, `Rdp/RdpUdp.*`, `Tls/DtlsClient.*`): over TLS the client offers
+  `TS_UD_CS_MULTITRANSPORT` with UDPFECR, UDPFECL and SOFTSYNC_TCP_TO_UDP. An Initiate Multitransport Request makes a tunnel: an RDP-UDP
+  connection to the server's address and TCP port (SYN with correlation ID and SYNEX, versions 1 and 2, MTU 1132 to 1232, ACK vectors,
+  acks of acks, retransmission with RTO backoff, NewReno-style congestion control with CN/CWR, FEC packets sent and single losses
+  recovered from them, keepalives, the 65 s peer timeout; RDP-UDP-R as an ordered stream, RDP-UDP-L as datagrams with a reorder timer),
+  TLS over the reliable stream or DTLS 1.2 (RFC 6347: cookies, epochs, the replay window, fragmented and retransmitted flights) over the
+  lossy datagrams, a server certificate that must be the TCP connection's, byte for byte, and the Tunnel Create Request and Response. Then
+  the Initiate Multitransport Response says S_OK, and Soft-Sync moves the channels (the graphics pipeline to the reliable tunnel,
+  `AUDIO_PLAYBACK_LOSSY_DVC` to the lossy one). Any failure before (no UDP, no answer in 10 s, a TLS failure, another certificate, a
+  refused tunnel, a server without Soft-Sync) is answered E_ABORT once, and the session stays on TCP; a tunnel lost later sends its
+  channels back to TCP.
 - **Resizing** (MS-RDPEDISP, `Rdp/RdpDisplayControl.*`): when the server opens the display control channel, the remote desktop follows
   the window. A size is sent once it has settled for half a second, within the server's limits (200 to 8192, an even width, the largest
   area), one at a time: the next goes after the server reactivated at the new size (Deactivate All and Demand Active), or kept its size.
@@ -205,8 +221,11 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
   delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
   changed from the window (kpasswd).
-- RDP channels: no UDP transport (MS-RDPEMT), so Soft-Sync never moves a channel and the sound's UDP and encrypted waves are not offered;
-  smart-card, serial and parallel ports are not redirected (there is no reader layer: they are not announced); printers get PostScript or
+- RDP UDP: TRANSPORTTYPE_UDP_PREFERRED (static channels over UDP) and MS-RDPEUDP2 (RDP-UDP version 3) are not offered; servers without
+  Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
+  the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
+  ends of the tests, written from the specifications, not against a Windows server.
+- RDP channels: smart-card, serial and parallel ports are not redirected (there is no reader layer: they are not announced); printers get PostScript or
   PCL, not XPS. On the redirected drive the Windows attributes other than read-only (hidden, system, archive) cannot be kept by the file
   systems underneath (setting them answers `STATUS_NOT_SUPPORTED`), there are no 8.3 short names, byte-range locks hold only between the
   handles of the session, and change notifications come from comparing the folder each second rather than from the file system.
@@ -230,9 +249,22 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   the pinned certificate, RDSTLS, `LB_NOREDIRECT`, the TsvUrl, the loop limit, smart cards); automatic reconnection (TLS and Standard RDP
   Security, a failed attempt, the Auto-Reconnect Status PDU, no reconnection after a sign-out, every attempt failing); the new parsers
   truncated and with bits flipped.
+- `tests/RdpUdpTest.cpp`: RDP-UDP against a server end written from MS-RDPEUDP: the specification's FEC example (coefficients, the FEC
+  payload, the recovered packet) and example datagrams, the SYN's layout, versions and MTUs, lost SYN+ACK ACKs, no answer, transfers both
+  ways with datagrams dropped, duplicated and reordered, CN and CWR, FEC recovery, the lossy mode's gaps, the retransmit limit and the
+  silent peer, and every datagram cut short and bit-flipped.
+- `tests/DtlsTest.cpp`: the DTLS 1.2 client against a DTLS server written from RFC 6347 (`tests/DtlsTestServer.hpp`): AES-GCM and
+  ChaCha20-Poly1305, the cookie, tiny fragments out of order, lost flights both ways, replayed and damaged records, close_notify, an
+  untrusted certificate, a wrong Finished, the retransmission limit, and every handshake datagram cut short and bit-flipped.
+- `tests/RdpMultitransportTest.cpp`: every Auto-Detect Request type on each path, tunnel PDUs, and reliable and lossy tunnels made end
+  to end against RDP-UDP, TLS and DTLS server ends (held PDUs before Soft-Sync, data both ways, auto-detection in a tunnel, a second
+  request, the silent server), and the fallbacks (UDP blocked, no answer, another certificate, a refused Tunnel Create, no Soft-Sync, a
+  request that is not valid); `tests/RdpTest.cpp` has the message channel in a whole session (RTT and bandwidth answered, the heartbeat,
+  multitransport refused with no UDP and the session going on over TCP).
 - `tests/RdpChannelsTest.cpp`: the channels against server ends written from the specifications: RDP 8.0 bulk decompression against a
   compressor written from MS-RDPEGFX 3.1.9.1 (every literal and match class, far distances in the 2.5 MB history, single and multipart
-  segments); dynamic channels (create, refuse, fragments, compression, close both ways, Soft-Sync, the client's fragmentation); the chunks
+  segments); dynamic channels (create, refuse, fragments, compression, close both ways, Soft-Sync with and without ready tunnels, the
+  channels' PDUs over a tunnel and back to TCP, the lossy tunnel's lost pieces, the client's fragmentation); the chunks
   and suspend/resume of static channels; display control's settling and limits; sound into a mixer over a fake device (formats, training,
   Wave Info/Wave, Wave2, confirms, volume); the microphone from a capture hub; device redirection with every drive request against a
   folder of the host, byte for byte, and a print job; every parser cut short and with bits flipped.

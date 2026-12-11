@@ -61,9 +61,11 @@
 // revisions 1 to 3, colour tables, glyphs, brushes), offscreen bitmaps and frame markers; the bitmap caches of revision 2 with an empty
 // Persistent Key List.
 //
+// The message channel (auto-detection, heartbeats) and the UDP multitransport with Soft-Sync: Rdp/RdpMultitransport.hpp.
+//
 // Not done (the server is not offered them, so it does not use them): the persistent bitmap cache (the Persistent Key List sent is empty),
 // the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache, smart-card,
-// serial and parallel port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
+// serial and parallel port redirection, static channels over UDP (TRANSPORTTYPE_UDP_PREFERRED). A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpMultitransport.hpp"
