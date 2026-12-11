@@ -99,9 +99,11 @@ build_one() {
         mmdevapi|xaudio2_9|xaudio2_8) imports="$imports ole32" ;;
         comdlg32) imports="$imports user32" ;;
         msxml3) imports="$imports oleaut32" ;;      # (BSTRs)
+        mfplat) imports="$imports ole32 advapi32" ;;      # (COM's allocator, PROPVARIANTs and class objects; the registry of transforms)
       esac
       local result=0
       [ "$1" = d3dcompiler_47 ] && result=0x80004001      # (E_NOTIMPL: no HLSL compiler here; see CMakeLists.txt)
+      [ "$1" = mfplat ] && result=0x80004001      # (E_NOTIMPL for the exports of Media Foundation that are not implemented; see CMakeLists.txt)
       if [ -f "$w/$1/$1.c" ]; then build "$1" 0x6a000000 $result "$w/$1/$1.c" $(lib $imports)
       else build "$1" 0x6a000000 $result
       fi ;;
