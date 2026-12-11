@@ -23,6 +23,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpDisplayControl.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGfx.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRail.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Move.hpp"
@@ -34,7 +35,7 @@ namespace {
 // CHANNEL_PDU_HEADER flags (MS-RDPBCGR 2.2.6.1.1).
 constexpr uint32_t kFlagFirst = 0x00000001, kFlagLast = 0x00000002, kFlagSuspend = 0x00000020, kFlagResume = 0x00000040;
 // The Client Info PDU's flags.
-constexpr uint32_t kInfoNoAudioPlayback = 0x00080000, kInfoAudioCapture = 0x00200000;
+constexpr uint32_t kInfoNoAudioPlayback = 0x00080000, kInfoAudioCapture = 0x00200000, kInfoMaximizeShell = 0x00000020;
 
 }  // namespace
 
@@ -86,6 +87,10 @@ bool RdpChannelSet::initialize() {
     microphone_ = UniquePointer<RdpAudioInput>::make(allocator_, allocator_, self, *environment_.capture);
     if (!microphone_ || !dynamic_->add_listener(RdpAudioInput::kName, *microphone_)) [[unlikely]] return false;
   }
+  if (settings_.remote_apps) {
+    rail_ = UniquePointer<RailChannel>::make(allocator_, self, *settings_.remote_apps);
+    if (!rail_ || !add_static(rail_.get())) [[unlikely]] return false;
+  }
   return true;
 }
 
@@ -122,6 +127,7 @@ void RdpChannelSet::joined(uint16_t id, bool joined) {
 
 uint32_t RdpChannelSet::info_flags(uint32_t flags) const {
   flags = sound_ ? flags & ~kInfoNoAudioPlayback : flags | kInfoNoAudioPlayback;
+  flags = rail_ ? (flags | rail::kInfoRail) & ~kInfoMaximizeShell : flags;
   return microphone_ ? flags | kInfoAudioCapture : flags & ~kInfoAudioCapture;
 }
 
@@ -178,6 +184,7 @@ bool RdpChannelSet::poll(uint64_t now_ms, bool activated, uint32_t width, uint32
   if (display_ && dynamic_ && !display_->poll(*dynamic_, now_ms, activated, width, height)) return false;
   if (microphone_ && !microphone_->poll(now_ms)) return false;
   if (devices_ && !devices_->poll(now_ms)) return false;
+  if (rail_ && !rail_->poll()) return false;
   return true;
 }
 
@@ -188,6 +195,7 @@ uint32_t RdpChannelSet::poll_interval_ms() const {
   if (display_ && display_->pending()) sooner(100);
   if (devices_ && devices_->drive() && devices_->drive()->watching()) sooner(RedirectedDrive::kNotifyPollMs);
   if (devices_ && devices_->smart_card() && devices_->smart_card()->waiting()) sooner(RdpSmartCard::kWaitPollMs);
+  if (rail_) sooner(RailChannel::kPollMs);   // (what the windows' frames ask - a move, a close - goes out this soon)
   return interval;
 }
 

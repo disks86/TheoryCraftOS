@@ -283,10 +283,15 @@ bool settings_sane(const desktop::RemoteDesktopSettings& settings) {
   for (uint32_t i = 0; i < settings.recent_count(); ++i) {
     const desktop::RemoteRecent* r = settings.recent(i);
     if (!r || r->computer.empty() || !RemoteDesktopSettings::storable(r->computer.view(), RemoteDesktopSettings::kMaxComputerBytes) ||
-        !RemoteDesktopSettings::storable(r->user.view(), RemoteDesktopSettings::kMaxUserBytes))
+        !RemoteDesktopSettings::storable(r->user.view(), RemoteDesktopSettings::kMaxUserBytes) ||
+        !RemoteDesktopSettings::storable(r->program.view(), RemoteDesktopSettings::kMaxProgramBytes) ||
+        !RemoteDesktopSettings::storable(r->arguments.view(), RemoteDesktopSettings::kMaxArgumentsBytes) || (r->program.empty() && !r->arguments.empty()) ||
+        (!r->program.empty() && r->protocol != network::remote::Protocol::Rdp))
       return false;
     for (uint32_t k = 0; k < i; ++k)
-      if (settings.recent(k)->protocol == r->protocol && settings.recent(k)->computer.view().equals_ignore_case(r->computer.view())) return false;
+      if (settings.recent(k)->protocol == r->protocol && settings.recent(k)->computer.view().equals_ignore_case(r->computer.view()) &&
+          settings.recent(k)->program.view().equals_ignore_case(r->program.view()))
+        return false;
   }
   return true;
 }
@@ -352,6 +357,53 @@ static void settings_file() {
     std::string many = "TheoryCraftOS Remote Desktop settings 1\n";
     for (int i = 0; i < 40; ++i) many += "recent\tVNC\tm" + std::to_string(i) + ".test\t\n";
     CHECK(back.decode(text_bytes(many)) && back.recent_count() == 10 && back.recent(9)->computer.equals("m9.test"));
+
+    // RemoteApp programs: an entry of their own for each program on a computer (the desktop of the same computer is another), RDP only, arguments
+    // only with a program; kept on a "program" line with five fields.
+    {
+      RemoteDesktopSettings p(a);
+      CHECK(p.add_recent(Protocol::Rdp, "apps.test", "alice") && p.add_recent(Protocol::Rdp, "apps.test", "alice", "||notepad", "C:\\notes.txt") &&
+            p.add_recent(Protocol::Rdp, "apps.test", "alice", "C:\\Windows\\System32\\calc.exe", ""));
+      CHECK(p.recent_count() == 3 && p.recent(0)->program.equals("C:\\Windows\\System32\\calc.exe") && p.recent(1)->arguments.equals("C:\\notes.txt") &&
+            p.recent(2)->program.empty());
+      CHECK(p.add_recent(Protocol::Rdp, "APPS.test", "bob", "||NOTEPAD", "") && p.recent_count() == 3 && p.recent(0)->user.equals("bob") &&
+            p.recent(0)->arguments.empty());   // (the same program again: to the front, with what was given now)
+      CHECK(!p.add_recent(Protocol::Vnc, "apps.test", "", "||notepad", "") && !p.add_recent(Protocol::Rdp, "apps.test", "", "", "args") &&
+            !p.add_recent(Protocol::Rdp, "apps.test", "", "tab\there", "") && !p.add_recent(Protocol::Rdp, "apps.test", "", "||notepad", "new\nline") &&
+            !p.add_recent(Protocol::Rdp, "apps.test", "", StringView(std::string(781, 'p').c_str()), "") && p.recent_count() == 3);
+      ByteBuffer program_text(a);
+      CHECK(p.encode(&program_text));
+      const std::string program_encoded(reinterpret_cast<const char*>(program_text.view().data()), program_text.size());
+      CHECK(program_encoded == "TheoryCraftOS Remote Desktop settings 1\nview\tactual\nprogram\tRDP\tAPPS.test\tbob\t||NOTEPAD\t\n"
+                              "program\tRDP\tapps.test\talice\tC:\\Windows\\System32\\calc.exe\t\nrecent\tRDP\tapps.test\talice\n");
+      RemoteDesktopSettings p2(a);
+      CHECK(p2.decode(program_text.view()) && p2.recent_count() == 3 && p2.recent(0)->program.equals("||NOTEPAD") && p2.recent(2)->program.empty());
+      const std::string damaged_programs = std::string("TheoryCraftOS Remote Desktop settings 1\n") +
+                                           "program\tVNC\tvnc.test\t\t||x\t\n"            // (not RDP)
+                                           "program\tRDP\tfew.test\talice\t||x\n"           // (four fields)
+                                           "program\tRDP\tempty.test\talice\t\targs\n"     // (no program)
+                                           "program\tRDP\tmany.test\talice\t||x\ta\tb\n"  // (six fields)
+                                           "program\tRDP\tgood.test\t\t||word\t/n\n";
+      CHECK(p2.decode(text_bytes(damaged_programs)) && p2.recent_count() == 1 && p2.recent(0)->computer.equals("good.test") && p2.recent(0)->program.equals("||word") &&
+            p2.recent(0)->arguments.equals("/n"));
+      bool program_sane = true;
+      for (size_t n = 0; n <= program_encoded.size(); ++n) {
+        RemoteDesktopSettings cut(a);
+        (void)cut.decode(text_bytes(program_encoded.substr(0, n)));
+        program_sane &= settings_sane(cut);
+      }
+      std::string flipped_programs = program_encoded;
+      for (size_t i = 0; i < flipped_programs.size(); ++i) {
+        for (int bit = 0; bit < 8; ++bit) {
+          flipped_programs[i] = static_cast<char>(program_encoded[i] ^ (1 << bit));
+          RemoteDesktopSettings damaged(a);
+          (void)damaged.decode(text_bytes(flipped_programs));
+          program_sane &= settings_sane(damaged);
+        }
+        flipped_programs[i] = program_encoded[i];
+      }
+      CHECK(program_sane);
+    }
 
     // Cut short anywhere, and every bit of it flipped: read without harm, and what is read is something that could have been saved.
     bool sane = true;
@@ -826,10 +878,123 @@ static void ui_guide_remote() {
   CHECK(a.live == 0);
 }
 
+// File > Start Remote Program... (RemoteApp): disabled where no desktop takes the program's windows; the dialog's Tab order, its checks (the computer,
+// then the program, each with the focus put in its box), Escape; a start hands the connection's model to the desktop, which gets it back when the
+// connection ends (here a computer that cannot be reached); a desktop with no room left refuses it with a message.
+struct FakeAppDesktop final : desktop::IRemoteAppDesktop {
+  int shown = 0, hidden = 0;
+  bool room = true;
+  network::remote::rdp::RemoteApps* apps = nullptr;
+  bool show_remote_apps(network::remote::rdp::RemoteApps& a) override {
+    if (!room) return false;
+    ++shown, apps = &a;
+    return true;
+  }
+  void hide_remote_apps(network::remote::rdp::RemoteApps& a) override {
+    if (&a == apps) ++hidden, apps = nullptr;
+  }
+  void remote_apps_area(uint32_t* width, uint32_t* height) override { *width = 1024, *height = 700; }
+};
+
+static void remote_program() {
+  using desktop::RemoteDesktop;
+  using network::remote::SessionState;
+  TestAllocator a;
+  {
+    fakenet::FakeNetwork net(a);   // (nothing listens: the computer cannot be reached)
+    RemoteRandom random;
+    network::remote::SessionEnvironment env;
+    env.network = &net;
+    env.random = &random;
+    env.unix_seconds = remote_test_clock;
+    Screen screen(a, 1200, 800);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1200, 800});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    filesystem::RamFileSystem files(a);
+    RemoteDesktop c(a);
+    c.set_notices(&notices);
+    c.set_environment(&env);
+    c.set_file_system(&files);
+    CHECK(mgr.add_window(&c));
+    w.layout();
+    w.render();
+    MenuBar& bar = c.menu_bar();
+    bar.open_menu(0);
+    w.close_popup();
+    CHECK(bar.find_item("File", "Start Remote Program...") && !bar.find_item("File", "Start Remote Program...")->enabled());
+    CHECK(!c.connect_program("apps.test", "alice", "||notepad", "", "") && notices.showing() && !c.session());
+    press(w, key::kEnter);
+
+    FakeAppDesktop fake;
+    c.set_remote_app_desktop(&fake);
+    bar.open_menu(0);
+    w.close_popup();
+    CHECK(bar.find_item("File", "Start Remote Program...")->enabled());
+    desktop::RemoteProgramDialog& d = c.program_dialog();
+    CHECK(choose(w, bar, "File", "Start Remote Program...") && d.showing() && w.focus() == &d.computer_box());
+    // Tab: computer, user, program, arguments, folder, Start, Cancel.
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.user_box());
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.program_box());
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.arguments_box());
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.folder_box());
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.start_button());
+    press(w, key::kTab);
+    CHECK(w.focus() == &d.cancel_button());
+    // Enter with nothing typed: what is missing is said, the focus in its box.
+    press(w, key::kEnter);   // (on Cancel: closes)
+    CHECK(!d.showing() && !c.session());
+    CHECK(choose(w, bar, "File", "Start Remote Program...") && d.showing());
+    press(w, key::kEnter);
+    CHECK(d.showing() && w.focus() == &d.computer_box() && d.note_label().text().contains("computer"));
+    d.computer_box().set_text("apps.test");
+    press(w, key::kEnter);
+    CHECK(d.showing() && w.focus() == &d.program_box() && d.note_label().text().contains("program"));
+    press(w, key::kEscape);
+    CHECK(!d.showing() && !c.session() && fake.shown == 0);
+    // Started: the model goes to the desktop while the connection lasts.
+    CHECK(choose(w, bar, "File", "Start Remote Program...") && d.showing());
+    d.computer_box().set_text("apps.test");
+    d.user_box().set_text("alice");
+    d.program_box().set_text("||notepad");
+    d.arguments_box().set_text("C:\\notes.txt");
+    w.set_focus(&d.program_box());
+    press(w, key::kEnter);
+    CHECK(!d.showing() && c.session() && c.running_program() && c.remote_apps() == fake.apps && fake.shown == 1);
+    CHECK(c.computer_box().text().equals("apps.test") && c.protocol_box().selected_index() == 0);
+    CHECK(remote_wait(c, [&] { return c.session()->state() == SessionState::Disconnected; }));
+    c.process_events();
+    CHECK(fake.hidden == 1 && !fake.apps && c.settings().recent_count() == 0);   // (never connected: not remembered)
+    CHECK(c.status_label().text().contains("Could not connect to apps.test"));
+    if (notices.showing()) press(w, key::kEnter);
+    // The dialog opens with what was used last.
+    CHECK(choose(w, bar, "File", "Start Remote Program...") && d.showing() && d.program().equals("||notepad") && d.arguments().equals("C:\\notes.txt") &&
+          d.computer().equals("apps.test") && w.focus() == &d.program_box());
+    press(w, key::kEscape);
+    // No room on the desktop: said, and nothing started.
+    fake.room = false;
+    CHECK(!c.connect_program("apps.test", "alice", "||notepad", "", "") && !c.session() && !c.running_program());
+    CHECK(c.status_label().text().contains("No more RemoteApp connections") && notices.showing());
+    press(w, key::kEnter);
+    CHECK(c.close_requested() && !c.session());
+    mgr.remove_window(&c);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   settings_file();
   ui_guide_remote();
+  remote_program();
   if (g_failed) {
     printf("RemoteDesktopTest: %d checks FAILED\n", g_failed);
     return 1;

@@ -28,9 +28,14 @@
 // (the focus goes to the Computer box); when it gets the focus the remote computer's Caps Lock, Num Lock and Scroll Lock are brought in line
 // with this keyboard's. Clipboard text goes both ways while the session runs (Options > Share Clipboard). The computers connected to last are
 // on the File menu (RemoteDesktopSettings, kept in /AppStore/RemoteDesktop with the view chosen).
+//
+// File > Start Remote Program... runs one program of an RDP server as windows of this desktop instead (RemoteApp, MS-RDPERP: see Desktop/RemoteApps.hpp):
+// the window keeps the connection's model and hands it to the desktop (IRemoteAppDesktop), which gives each of the program's windows a frame and a taskbar
+// button of its own; the window itself shows the connection's state, and an Execute Result that is not a success is said and ends the connection.
 #pragma once
 #include "Desktop/CredentialsDialog.hpp"
 #include "Desktop/RemoteDesktopSettings.hpp"
+#include "Desktop/RemoteProgramDialog.hpp"
 #include "Desktop/RemoteScreenScaler.hpp"
 #include "Desktop/TransferDialogs.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -46,9 +51,26 @@
 #include "Kernel/Sync.hpp"
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 
+namespace network::remote::rdp {
+class RemoteApps;
+}
+
 namespace desktop {
 
 class RemoteDesktop;
+
+// Where a RemoteApp connection's windows are shown (the desktop: Desktop/RemoteApps.hpp's RemoteAppHost). Called on the interface's thread.
+class IRemoteAppDesktop {
+ public:
+  // Shows the model's windows as the desktop's; false if no more can be shown now. The model stays until hide_remote_apps().
+  virtual bool show_remote_apps(network::remote::rdp::RemoteApps& apps) = 0;
+  virtual void hide_remote_apps(network::remote::rdp::RemoteApps& apps) = 0;
+  // The size of the area the windows go in: the remote desktop is made this size.
+  virtual void remote_apps_area(uint32_t* width, uint32_t* height) = 0;
+
+ protected:
+  ~IRemoteAppDesktop() = default;
+};
 
 // The remote computer's screen: paints the session's framebuffer, draws its pointer, and sends the mouse and the keys.
 class RemoteScreenView : public gui::Control {
@@ -136,6 +158,8 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   void set_system_clipboard(kernel::Clipboard* clipboard) { system_clipboard_ = clipboard; }
   // Where About and other notices are shown (nullptr: a dialog of their own).
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; }
+  // Where RemoteApp programs' windows go (nullptr: none can be started).
+  void set_remote_app_desktop(IRemoteAppDesktop* desktop) { remote_app_desktop_ = desktop; }
   // Where the settings are kept (the recent connections and the view; filesystem::layout::kRemoteDesktopSettings). Null: nowhere (they last
   // as long as the window). They are read from there now, and again whenever a menu opens (another Remote Desktop window may have changed
   // them).
@@ -148,6 +172,15 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   bool connect(network::remote::Protocol protocol, StringView computer, StringView user);
   // What the Connect button does: connects to what the row under the menu says.
   bool connect_now();
+  // Runs `program` (a path or a published program's alias, ||name) on the RDP server `computer` as windows of the desktop, with `arguments`, in
+  // `folder` (both may be empty). False, with the reason in the status bar, as connect().
+  bool connect_program(StringView computer, StringView user, StringView program, StringView arguments, StringView folder);
+  // File > Start Remote Program...: the dialog that asks for those.
+  void start_remote_program();
+  // The connection runs a RemoteApp program (its model while it does; null otherwise).
+  bool running_program() const { return program_mode_; }
+  network::remote::rdp::RemoteApps* remote_apps() { return program_mode_ ? apps_.get() : nullptr; }
+  RemoteProgramDialog& program_dialog() { return program_dialog_; }
   void disconnect();
   bool reconnect();
   bool connected() const;
@@ -247,6 +280,11 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   static void on_credentials_done(void* self, gui::Control&);
   static void on_identity_done(void* self, gui::Control&);
   void close_now();
+  bool start_session(network::remote::Protocol protocol, StringView computer, StringView user, bool program);
+  static void on_program_dialog_done(void* self, gui::Control&);
+  // RemoteApp: the Execute Result (said once), and the windows taken off the desktop when the connection ended.
+  void process_program();
+  void hide_program();
   void end_session();
   void update_commands();
   void update_status();
@@ -264,6 +302,12 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   kernel::Clipboard* system_clipboard_ = nullptr;
   gui::NoticeDialog* notices_ = nullptr;
   UniquePointer<network::remote::RemoteSession> session_;
+  // RemoteApp: where the windows go, the connection's model, what was started.
+  IRemoteAppDesktop* remote_app_desktop_ = nullptr;
+  UniquePointer<network::remote::rdp::RemoteApps> apps_;
+  RemoteProgramDialog program_dialog_;
+  String last_program_, last_arguments_, last_folder_;
+  bool program_mode_ = false, program_shown_ = false, exec_reported_ = false;
 
   gui::MenuBar menu_;
   gui::Panel connect_row_, status_bar_, screen_area_;
@@ -278,7 +322,7 @@ class RemoteDesktop : public gui::Frame, private network::remote::ISessionHost {
   gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *reconnect_item_ = nullptr, *clipboard_item_ = nullptr, *view_only_item_ = nullptr,
                 *sound_item_ = nullptr, *microphone_item_ = nullptr, *desktop_item_ = nullptr, *printers_item_ = nullptr, *smart_cards_item_ = nullptr,
                 *refresh_item_ = nullptr, *cad_item_ = nullptr, *release_item_ = nullptr, *focus_item_ = nullptr, *actual_size_item_ = nullptr,
-                *scale_item_ = nullptr, *clear_recent_item_ = nullptr;
+                *scale_item_ = nullptr, *clear_recent_item_ = nullptr, *program_item_ = nullptr;
   // The settings, and the recent connections' items on the File menu (each runs on_recent() with its slot).
   filesystem::IFileSystem* files_ = nullptr;
   RemoteDesktopSettings settings_;

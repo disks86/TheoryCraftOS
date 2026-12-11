@@ -71,6 +71,7 @@
 #include "Desktop/ProgramLauncher.hpp"
 #include "Desktop/Terminal.hpp"
 #include "Desktop/ComputerManager.hpp"
+#include "Desktop/RemoteApps.hpp"
 #include "Desktop/Win32Windows.hpp"
 #include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/Label.hpp"
@@ -320,6 +321,8 @@ class Desktop {
   // windows (Win32Windows speaks desktop::IWindowsSession, which the X server implements too), so both look and behave alike. Null: none.
   void set_x11_session(IWindowsSession* session) { x11_windows_.set_session(session, &windows_); }
   Win32Windows& x11_windows() { return x11_windows_; }
+  // RemoteApp programs' windows (started from Remote Desktop: File > Start Remote Program...).
+  RemoteAppDesktop& remote_apps() { return remote_apps_; }
   // The Wayland programs' windows and input (the kernel's compositor, src/Wayland/WaylandServer.hpp): the same frames and handling again. Null: none.
   void set_wayland_session(IWindowsSession* session) { wayland_windows_.set_session(session, &windows_); }
   // The touchscreens: touches go to the programs' windows that take them (Wayland clients), the others move the pointer (the first finger the left button).
@@ -485,6 +488,7 @@ class Desktop {
   static void on_notifications(void* self, gui::Control&);
   static void on_vpn_connections(void* self, gui::Control&);
   static void on_vpn_hint(void* self, gui::Control&);
+  static void on_remote_tray_hint(void* self, gui::Control& icons);
   int32_t tray_width() const;
   static void on_about_ok(void* self, gui::Control&);
   // The next step of a shutdown the user confirmed: asks the next window with unsaved changes, or requests the shutdown when there is none (see ask_shut_down).
@@ -581,6 +585,7 @@ class Desktop {
   void* gpu_foreground_context_ = nullptr;
   Win32Windows x11_windows_;      // (the X server's windows: see set_x11_session)
   Win32Windows wayland_windows_;  // (the Wayland compositor's windows: see set_wayland_session)
+  RemoteAppDesktop remote_apps_;  // (RemoteApp programs' windows: before the Remote Desktop windows, which hand theirs to it)
   Notepad notepad_;
   FileProperties file_properties_;
   Paint paint_;

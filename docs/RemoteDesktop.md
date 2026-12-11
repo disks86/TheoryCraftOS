@@ -21,7 +21,10 @@ before trusting a certificate it cannot check.
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
 | `src/Desktop/RemoteScreenScaler.hpp` | Scale to Window: area averaging when smaller, bilinear when larger, rescaling only what changed; the mapping of the mouse back. |
-| `src/Desktop/RemoteDesktopSettings.hpp` | The settings file, `/AppStore/RemoteDesktop/settings.txt`: the recent connections and the view. |
+| `src/Desktop/RemoteDesktopSettings.hpp` | The settings file, `/AppStore/RemoteDesktop/settings.txt`: the recent connections (RemoteApp programs too) and the view. |
+| `src/Network/RemoteDesktop/Rdp/RdpRail.hpp` | RemoteApp (MS-RDPERP): the `rail` channel's PDUs, the windowing orders, window and notification icons, and `RemoteApps`, the model of a connection's remote windows. |
+| `src/Desktop/RemoteApps.hpp` | RemoteApp on the desktop: `RemoteAppSession` (the model behind `IWindowsSession`, so `Win32Windows` gives each remote window a frame), `RemoteTrayIcons` (the notification icons in the taskbar), `RemoteAppHost` (one connection) and `RemoteAppDesktop` (the desktop's four). |
+| `src/Desktop/RemoteProgramDialog.hpp` | File > Start Remote Program...: the computer, the user, the program, its arguments and the folder it starts in. |
 
 ## Viewing
 
@@ -34,9 +37,10 @@ the remote desktop changes size the picture takes the new shape. The choice is r
 ## Recent connections
 
 After a connection is made, its protocol, computer and user name (never a password) go to the top of the list on the **File** menu,
-numbered `1` to `9` and `0` as their access keys, at most ten. Choosing one fills in the connection row and connects. **File > Clear
+numbered `1` to `9` and `0` as their access keys, at most ten. A RemoteApp program that was started is an entry of its own ("1 ||notepad on
+apps.example (RDP, alice)", with its arguments). Choosing one fills in the connection row and connects (or starts the program again). **File > Clear
 Recent Connections** asks first (Cancel is the default) and empties the list. The list is kept in `/AppStore/RemoteDesktop/settings.txt`
-(a text file: a header line, then `view` and `recent` lines of tab-separated fields; damaged lines are left out, and the file is written
+(a text file: a header line, then `view`, `recent` and `program` lines of tab-separated fields; damaged lines are left out, and the file is written
 to `settings.txt.new` and renamed, so a save cut short leaves the old or the new list).
 
 New protocols plug in by deriving from `RemoteSession` (implementing `protocol_main()`, `send_input()` and `send_clipboard()`) and adding
@@ -195,6 +199,39 @@ a case to `make_session()`.
 - **Ending**: the server's error info is shown in the status bar ("Another user connected to the session."); signing out or disconnecting
   on the remote computer ends the session normally.
 
+## RemoteApp
+
+**File > Start Remote Program...** runs one program of an RDP server (a Remote Desktop Session Host with RemoteApp programs published, or a
+Windows computer that allows unlisted programs) as windows of this desktop instead of showing the remote desktop in the window (MS-RDPERP).
+The dialog asks for the computer, the user name, the program (a path such as `C:\Windows\notepad.exe`, or a published program's alias such as
+`||notepad`), its arguments and the folder it starts in; the arguments and the folder may use the remote computer's `%VARIABLES%`, and paths
+of this computer's redirected drive are translated. The Remote Desktop window then shows the connection's state, and **Disconnect** ends it
+with all its windows.
+
+- **The connection**: the client info says `INFO_RAIL` (no `INFO_MAXIMIZESHELL`), the confirm active carries the Remote Programs capability
+  set (`TS_RAIL_LEVEL_SUPPORTED` with shell integration, language IME sync, server-to-client IME sync, hide minimized
+  windows, window cloaking and handshake ex; not the docked language bar, which the desktop has nowhere to dock) and the Window List capability set (`TS_WINDOW_LEVEL_SUPPORTED_EX`, three icon
+  caches of twelve entries); a server that answers without them, or that does not open the `rail` channel, ends the session with the reason.
+  The remote desktop is the size of the desktop's window area, so a remote window's place is where its frame goes.
+- **The rail channel** (`Rdp/RdpRail.*`): Handshake and HandshakeEx, Client Information, the System Parameters (the work area, the
+  keyboard cues and preferences, high contrast, the display and the taskbar), Client Execute and its Execute Result (a refusal is said in the
+  window and ends the connection; a reconnection does not start the program twice), Activate, System Command, System Menu, Notify Event,
+  Window Move with Min Max Info and Local Move/Size (a move or size the program starts from its own title bar or border is run with the
+  desktop's mouse), Snap Arrange, Get AppId and its response, Language Bar, Language/IME, Compartment, Z-Order Sync, Cloak, Power Display,
+  Text Scale, Caret Blink and Taskbar Info.
+- **The windowing orders** (alternate secondary order 0x0B): new and existing windows with every field, deletion, window icons at every depth
+  with the AND mask and the cached icons, notification icons (tooltips, balloons, icons), and the monitored and non-monitored desktop.
+- **The pictures**: with the graphics pipeline, Map Surface To Window and Map Surface To Scaled Window give each window its own surface;
+  without it, each window is cut from the session's framebuffer within the window's visible region.
+- **On the desktop** (`Desktop/RemoteApps.*`): each remote window is a frame of the window manager made by the same code as Windows, X11 and
+  Wayland programs' (`Win32Windows`): a taskbar button with the window's icon and title, Alt+Tab, the stacking; popups (menus, tooltips) and
+  owned windows have no taskbar button. Moving, sizing, minimizing, maximizing, restoring and closing a frame are asked of the server, which
+  answers with the window's new state; the keyboard and the mouse go to the session while a remote frame is active or under the pointer, in
+  the remote desktop's coordinates. The program's notification icons are in the taskbar's status area with their tooltips: a click, the
+  secondary click, and from the keyboard Space or Enter (NIN_KEYSELECT), Shift+F10 or the Menu key (WM_CONTEXTMENU) are told to the
+  program; Left, Right, Home and End move between icons. Balloons become the desktop's notifications (shown between 10 and 30 seconds; a
+  click on one is told to the program). Up to four RemoteApp connections are shown at once.
+
 ## VNC
 
 - **Versions** 3.3, 3.7 and 3.8 (and the variants servers announce).
@@ -258,8 +295,8 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - RDP: the persistent bitmap cache (bitmaps kept on disk between sessions: the revision 2 caches are offered without it, and the
   Persistent Key List is empty); the DrawNineGrid, MultiDrawNineGrid, Stream Bitmap and GDI+ orders (not offered, so servers draw those
   with other orders); in the graphics pipeline, the cache import offer is always empty (no persistent cache), QoE Frame Acknowledge is not
-  sent (it is optional), Map Surface To Window, Map Surface To Scaled Output and Map Surface To Scaled Window end the session as
-  unsupported (10.7 asks the server not to send the scaled ones; the window ones are for RemoteApp), and AVC pictures are always converted
+  sent (it is optional), Map Surface To Scaled Output ends the session as unsupported (10.7 asks the server not to send it; Map Surface
+  To Window and Map Surface To Scaled Window are RemoteApp's), and AVC pictures are always converted
   with BT.709 full range rather than the matrix the stream's VUI names; the Frame Acknowledge capability of surface commands is not offered
   (frame markers are taken and need no acknowledgement); smart-card sign-in to the network level authentication itself (PKINIT and CredSSP's
   TSSmartCardCreds: the card can be used on the remote sign-in screen through the redirection, but not to authenticate before the session);
@@ -306,6 +343,14 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   request, the silent server), and the fallbacks (UDP blocked, no answer, another certificate, a refused Tunnel Create, no Soft-Sync, a
   request that is not valid); `tests/RdpTest.cpp` has the message channel in a whole session (RTT and bandwidth answered, the heartbeat,
   multitransport refused with no UDP and the session going on over TCP).
+- `tests/RdpRailTest.cpp`: RemoteApp without a connection: every client PDU byte for byte with the limits of Client Execute, every windowing
+  order and icon depth, the model (z-order, visible parts, changes and repaints, icon caches, Min Max Info, Local Move/Size, window surfaces),
+  the channel's server PDUs and answers; every parser cut short at each byte and with each bit flipped. `tests/RdpTest.cpp` runs a RemoteApp
+  connection against its server end (the capability sets, `INFO_RAIL`, the handshake, Client Execute, windows, icons, a notification icon
+  and a balloon, activation, minimizing, moves limited by Min Max Info, keys and the pointer, closing; a refused program; a server without
+  RemoteApp). `tests/GuiTest.cpp` shows a model's windows on the desktop (a frame with a taskbar button and the window's picture, a popup
+  without one, the notification icon worked from the keyboard, activation and Close as RAIL PDUs, the frames gone with the windows and with
+  the connection); `tests/RemoteDesktopTest.cpp` keeps programs in the recent connections.
 - `tests/RdpChannelsTest.cpp`: the channels against server ends written from the specifications: RDP 8.0 bulk decompression against a
   compressor written from MS-RDPEGFX 3.1.9.1 (every literal and match class, far distances in the 2.5 MB history, single and multipart
   segments); dynamic channels (create, refuse, fragments, compression, close both ways, Soft-Sync with and without ready tunnels, the

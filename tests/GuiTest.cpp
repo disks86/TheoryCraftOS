@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <algorithm>
 #include <map>
 #include <vector>
 #include "Graphics/Graphics2D/ScaledRenderer2D.hpp"
@@ -53,6 +54,8 @@
 #include "Desktop/RemoteScreenScaler.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "X11/X11Server.hpp"
+#include "Desktop/RemoteApps.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRail.hpp"
 
 using namespace gui;
 namespace key = hardware::key;
@@ -2753,6 +2756,171 @@ static void x11_request(x11::Server& s, uint32_t client, std::vector<uint8_t> b)
   s.receive(client, ConstByteView(b.data(), b.size()));
 }
 
+// RemoteApp (Desktop/RemoteApps.cpp): a remote program's windows as the desktop's frames, from the windowing orders its model was given. The main window
+// gets a frame with a taskbar button, its title and the picture of its window surface; its popup (a menu: WS_POPUP, owned) a frame without one. What the user
+// does to the frames (activating, the taskbar button's Close) and to the notification icon in the taskbar's status area (from the keyboard) is queued
+// for the server as RAIL PDUs. When the connection ends, the frames and the icon go.
+namespace rail_orders {
+using Bytes = std::vector<uint8_t>;
+static void le16(Bytes& v, uint32_t x) { v.push_back(uint8_t(x)), v.push_back(uint8_t(x >> 8)); }
+static void le32(Bytes& v, uint32_t x) { le16(v, x & 0xFFFF), le16(v, x >> 16); }
+static void ustr(Bytes& v, const std::string& s) {
+  le16(v, uint32_t(s.size() * 2));
+  for (char c : s) le16(v, uint8_t(c));
+}
+static Bytes new_window(uint32_t id, int32_t x, int32_t y, uint32_t w, uint32_t h, const std::string& title, uint32_t owner, uint32_t style, uint32_t ex) {
+  using namespace network::remote::rdp::rail;
+  Bytes v;
+  le32(v, kTypeWindow | kStateNew | kFieldOwner | kFieldStyle | kFieldShow | kFieldTitle | kFieldWindowOffset | kFieldWindowSize | kFieldVisibility |
+              kFieldVisibleOffset);
+  le32(v, id), le32(v, owner), le32(v, style), le32(v, ex);
+  v.push_back(kShowNormal);
+  ustr(v, title);
+  le32(v, uint32_t(x)), le32(v, uint32_t(y));
+  le32(v, w), le32(v, h);
+  le32(v, uint32_t(x)), le32(v, uint32_t(y));   // visible offset
+  le16(v, 1), le16(v, 0), le16(v, 0), le16(v, w), le16(v, h);   // all of it visible
+  return v;
+}
+static Bytes deleted(uint32_t type, uint32_t id) {
+  Bytes v;
+  le32(v, type | network::remote::rdp::rail::kStateDeleted), le32(v, id);
+  return v;
+}
+// A version 4 notification icon with a tooltip and a 2 x 2 32-bit icon.
+static Bytes notify(uint32_t window, uint32_t id, const std::string& tip) {
+  using namespace network::remote::rdp::rail;
+  Bytes v;
+  le32(v, kTypeNotify | kStateNew | kFieldNotifyVersion | kFieldNotifyTip | kFieldNotifyState | kOrderIcon);
+  le32(v, window), le32(v, id), le32(v, 4);
+  ustr(v, tip);
+  le32(v, 0);
+  le16(v, 0xFFFF), v.push_back(0xFF), v.push_back(32), le16(v, 2), le16(v, 2);   // TS_ICON_INFO: no cache, 32 bits, 2 x 2
+  le16(v, 8), le16(v, 16);
+  for (int i = 0; i < 8; ++i) v.push_back(0);   // AND mask
+  for (int i = 0; i < 4; ++i) v.push_back(0x00), v.push_back(0xC0), v.push_back(0x00), v.push_back(0xFF);   // green
+  return v;
+}
+// The queued PDUs as text: "activate 10 1", "syscommand 10 F060", "notify 10 1 401".
+static std::vector<std::string> sent(network::remote::rdp::RemoteApps& apps, TestAllocator& a) {
+  using namespace network::remote::rdp::rail;
+  std::vector<std::string> out;
+  ByteBuffer b(a);
+  while (apps.take_outgoing(&b)) {
+    const uint8_t* p = b.view().data();
+    auto u16 = [&](uint64_t at) { return uint32_t(p[at] | p[at + 1] << 8); };
+    auto u32 = [&](uint64_t at) { return u16(at) | u16(at + 2) << 16; };
+    char text[64];
+    const uint32_t type = b.size() >= 4 ? u16(0) : 0;
+    if (type == kActivate && b.size() >= 9) snprintf(text, sizeof text, "activate %X %u", u32(4), p[8]);
+    else if (type == kSysCommand && b.size() >= 10) snprintf(text, sizeof text, "syscommand %X %X", u32(4), u16(8));
+    else if (type == kNotifyEvent && b.size() >= 16) snprintf(text, sizeof text, "notify %X %u %X", u32(4), u32(8), u32(12));
+    else if (type == kWindowMove && b.size() >= 16) snprintf(text, sizeof text, "move %X", u32(4));
+    else snprintf(text, sizeof text, "pdu %X", type);
+    out.push_back(text);
+  }
+  return out;
+}
+}  // namespace rail_orders
+
+static void test_remote_app_frames() {
+  using namespace network::remote::rdp;
+  TestAllocator a;
+  {
+    Screen screen(a, 800, 600);
+    FakeKeyboard kb;
+    FakeMouse mouse;
+    desktop::Desktop d(a, screen.renderer, &kb, &mouse);
+    gui::WindowManager& wm = d.windows();
+    d.step(0);
+    const Point mo = wm.window_origin();
+    desktop::RemoteAppDesktop& apps_desktop = d.remote_apps();
+    uint32_t area_w = 0, area_h = 0;
+    apps_desktop.remote_apps_area(&area_w, &area_h);
+    CHECK(area_w == wm.bounds().width && area_h == wm.bounds().height);   // (the remote desktop is made the size of the windows' area)
+    RemoteApps model(a);
+    model.handshake(9600, 0, false);   // (as the rail channel does when the server's Handshake comes: nothing is sent to the server before it)
+    CHECK(apps_desktop.show_remote_apps(model) && apps_desktop.show_remote_apps(model));   // (the same model again: still the one place)
+    // The program's main window and its menu, and its notification icon.
+    CHECK(model.window_order(ConstByteView(rail_orders::new_window(0x10, 100, 80, 300, 200, "Untitled - Notepad", 0, 0x16CF0000, 0x00040100).data(), 0)) !=
+          rail::ParseStatus::Ok);   // (an empty order is refused)
+    const auto main_window = rail_orders::new_window(0x10, 100, 80, 300, 200, "Untitled - Notepad", 0, 0x16CF0000, 0x00040100);
+    const auto menu = rail_orders::new_window(0x11, 120, 120, 90, 60, "", 0x10, 0x96000000, 0x00000188);
+    const auto icon = rail_orders::notify(0x10, 1, "Notepad helper");
+    CHECK(model.window_order(ConstByteView(main_window.data(), main_window.size())) == rail::ParseStatus::Ok);
+    CHECK(model.window_order(ConstByteView(menu.data(), menu.size())) == rail::ParseStatus::Ok);
+    CHECK(model.window_order(ConstByteView(icon.data(), icon.size())) == rail::ParseStatus::Ok);
+    // The main window's picture: its window surface (the graphics pipeline), red.
+    std::vector<uint32_t> red(300 * 200, 0xFFFF0000u);
+    CHECK(model.graphics_window_update(0x10, ArrayView<const uint32_t>(red.data(), red.size()), 300, 300, 200, 300, 200, rail::Rect{0, 0, 300, 200}));
+    d.step(1000);
+    d.step(2000);
+    desktop::RemoteAppHost* host = apps_desktop.host(0);
+    CHECK(host && host->windows().count() == 2);
+    desktop::Win32Window* main_frame = host ? host->windows().host(0x10) : nullptr;
+    desktop::Win32Window* menu_frame = host ? host->windows().host(0x11) : nullptr;
+    CHECK(main_frame && menu_frame && main_frame->manager() == &wm && menu_frame->manager() == &wm);
+    if (main_frame && menu_frame) {
+      CHECK(main_frame->title() == StringView("Untitled - Notepad") && main_frame->in_taskbar());
+      CHECK(!menu_frame->in_taskbar());   // a popup: no taskbar button
+      CHECK(main_frame->bounds().x == 100 && main_frame->bounds().y == 80 && main_frame->bounds().width == 300 && main_frame->bounds().height == 200);
+      CHECK(screen.px(mo.x + 250, mo.y + 250) == 0xFFFF0000u);   // the window's surface, drawn by the desktop where the window is
+    }
+    // The notification icon, in the taskbar's status area, with its tooltip; from the keyboard: Space selects it (NIN_KEYSELECT), the Menu key opens
+    // its menu (WM_CONTEXTMENU).
+    desktop::RemoteTrayIcons* tray = host ? &host->tray() : nullptr;
+    CHECK(tray && tray->count() == 1 && tray->visible() && tray->focusable() && tray->bounds().width == desktop::RemoteTrayIcons::kSlot);
+    (void)rail_orders::sent(model, a);   // (what was queued so far: the frames' first activation and the like)
+    if (tray) {
+      gui::UiGuard lock(&wm);
+      d.window().set_focus(tray);
+      CHECK(tray->hint() == StringView("Notepad helper"));
+      gui::KeyArgs space;
+      space.usage = hardware::key::kSpace;
+      CHECK(tray->on_key(space));
+      gui::KeyArgs menu_key;
+      menu_key.usage = 0x65;
+      CHECK(tray->on_key(menu_key));
+    }
+    // The frames: activating the main one tells the server; the taskbar button's Close asks the program (SC_CLOSE).
+    if (main_frame) {
+      {
+        gui::UiGuard lock(&wm);
+        wm.activate(main_frame);
+      }
+      d.step(3000);
+      main_frame->close();
+      d.step(4000);
+    }
+    const std::vector<std::string> pdus = rail_orders::sent(model, a);
+    auto has = [&](const char* what) { return std::find(pdus.begin(), pdus.end(), std::string(what)) != pdus.end(); };
+    if (!has("notify 10 1 401") || !has("notify 10 1 7B") || !has("syscommand 10 F060"))
+      for (const std::string& p : pdus) printf("  rail: %s\n", p.c_str());
+    CHECK(has("notify 10 1 401") && has("notify 10 1 7B") && has("syscommand 10 F060"));
+    CHECK(host && host->windows().host(0x10) != nullptr);   // (the frame stays until the server says the window is gone)
+    // The program closes: its windows and its icon go.
+    const auto gone_icon = rail_orders::deleted(rail::kTypeNotify, 0x10);
+    std::vector<uint8_t> gone_icon_full = gone_icon;
+    rail_orders::le32(gone_icon_full, 1);
+    CHECK(model.window_order(ConstByteView(gone_icon_full.data(), gone_icon_full.size())) == rail::ParseStatus::Ok);
+    const auto gone_menu = rail_orders::deleted(rail::kTypeWindow, 0x11), gone_main = rail_orders::deleted(rail::kTypeWindow, 0x10);
+    CHECK(model.window_order(ConstByteView(gone_menu.data(), gone_menu.size())) == rail::ParseStatus::Ok);
+    CHECK(model.window_order(ConstByteView(gone_main.data(), gone_main.size())) == rail::ParseStatus::Ok);
+    d.step(5000);
+    d.step(6000);
+    CHECK(host && host->windows().count() == 0 && tray && tray->count() == 0 && !tray->visible());
+    // A second program's window, then the connection ends: its frame goes with it.
+    CHECK(model.window_order(ConstByteView(main_window.data(), main_window.size())) == rail::ParseStatus::Ok);
+    d.step(7000);
+    CHECK(host && host->windows().count() == 1);
+    apps_desktop.hide_remote_apps(model);
+    d.step(8000);
+    d.step(9000);
+    CHECK(host && host->windows().count() == 0 && !host->in_use());
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_x11_frames() {
   TestAllocator a;
   {
@@ -3174,6 +3342,7 @@ int main() {
   test_windows_mixed_scales();
   test_windows_touch();
   test_x11_frames();
+  test_remote_app_frames();
   test_windows_more();
   test_font_unicode();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }

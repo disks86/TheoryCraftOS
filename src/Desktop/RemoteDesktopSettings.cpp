@@ -73,15 +73,19 @@ bool protocol_of(StringView word, Protocol* out) {
 
 bool RemoteDesktopSettings::storable(StringView text, uint64_t limit) { return text.size() <= limit && plain_utf8(text); }
 
-bool RemoteDesktopSettings::add_recent(Protocol protocol, StringView computer, StringView user) {
+bool RemoteDesktopSettings::add_recent(Protocol protocol, StringView computer, StringView user, StringView program, StringView arguments) {
   if (computer.empty() || !storable(computer, kMaxComputerBytes) || !storable(user, kMaxUserBytes)) [[unlikely]] return false;
+  if (!storable(program, kMaxProgramBytes) || !storable(arguments, kMaxArgumentsBytes) || (program.empty() && !arguments.empty()) ||
+      (!program.empty() && protocol != Protocol::Rdp)) [[unlikely]]
+    return false;
   RemoteRecent entry(allocator_);
   entry.protocol = protocol;
-  if (!entry.computer.assign(computer) || !entry.user.assign(user)) [[unlikely]] return false;
+  if (!entry.computer.assign(computer) || !entry.user.assign(user) || !entry.program.assign(program) || !entry.arguments.assign(arguments)) [[unlikely]]
+    return false;
   // (The new entry is made before anything is taken out, so running out of memory changes nothing.)
   if (!recent_.reserve(recent_.count() + 1)) [[unlikely]] return false;
   for (uint64_t i = 0; i < recent_.count(); ++i) {
-    if (recent_[i].protocol == protocol && recent_[i].computer.view().equals_ignore_case(computer)) {
+    if (recent_[i].protocol == protocol && recent_[i].computer.view().equals_ignore_case(computer) && recent_[i].program.view().equals_ignore_case(program)) {
       (void)recent_.remove_at(i);
       break;
     }
@@ -95,8 +99,12 @@ bool RemoteDesktopSettings::encode(ByteBuffer* out) const {
   out->clear();
   auto put = [out](StringView text) { return out->append(text.bytes()); };
   bool ok = put(kHeader) && put("\nview\t") && put(scaled_ ? "scaled" : "actual") && put("\n");
-  for (const RemoteRecent& r : recent_.view())
-    ok = ok && put("recent\t") && put(protocol_word(r.protocol)) && put("\t") && put(r.computer.view()) && put("\t") && put(r.user.view()) && put("\n");
+  for (const RemoteRecent& r : recent_.view()) {
+    ok = ok && put(r.program.empty() ? "recent\t" : "program\t") && put(protocol_word(r.protocol)) && put("\t") && put(r.computer.view()) && put("\t") &&
+         put(r.user.view());
+    if (!r.program.empty()) ok = ok && put("\t") && put(r.program.view()) && put("\t") && put(r.arguments.view());
+    ok = ok && put("\n");
+  }
   if (!ok) [[unlikely]] out->clear();
   return ok;
 }
@@ -111,18 +119,24 @@ void RemoteDesktopSettings::decode_line(StringView line) {
     else if (line.equals("actual")) scaled_ = false;
     return;
   }
-  if (!key.equals("recent") || recent_.count() >= kMaxRecent) return;
+  const bool program_line = key.equals("program");
+  if ((!key.equals("recent") && !program_line) || recent_.count() >= kMaxRecent) return;
   // recent <protocol> <computer> <user>: exactly three fields (the user may be empty, so the last one is what follows the second tab).
-  StringView word, computer, user;
+  // program <protocol> <computer> <user> <program> <arguments>: five (the arguments may be empty); RDP only.
+  StringView word, computer, user, program, arguments;
   if (!line.split_once('\t', &word, &line) || !line.split_once('\t', &computer, &user)) [[unlikely]] return;
+  if (program_line && (!user.split_once('\t', &user, &program) || !program.split_once('\t', &program, &arguments) || program.empty())) [[unlikely]] return;
   Protocol protocol;
-  if (!protocol_of(word, &protocol) || computer.empty() || user.contains('\t')) [[unlikely]] return;
-  if (!storable(computer, kMaxComputerBytes) || !storable(user, kMaxUserBytes)) [[unlikely]] return;
-  for (const RemoteRecent& r : recent_.view())
-    if (r.protocol == protocol && r.computer.view().equals_ignore_case(computer)) return;   // (a second of the same: the first counts)
+  if (!protocol_of(word, &protocol) || computer.empty() || user.contains('\t') || arguments.contains('\t') || (program_line && protocol != Protocol::Rdp)) [[unlikely]]
+    return;
+  if (!storable(computer, kMaxComputerBytes) || !storable(user, kMaxUserBytes) || !storable(program, kMaxProgramBytes) || !storable(arguments, kMaxArgumentsBytes))
+      [[unlikely]]
+    return;
+  for (const RemoteRecent& r : recent_.view())   // (a second of the same: the first counts)
+    if (r.protocol == protocol && r.computer.view().equals_ignore_case(computer) && r.program.view().equals_ignore_case(program)) return;
   RemoteRecent entry(allocator_);
   entry.protocol = protocol;
-  if (!entry.computer.assign(computer) || !entry.user.assign(user)) [[unlikely]] return;
+  if (!entry.computer.assign(computer) || !entry.user.assign(user) || !entry.program.assign(program) || !entry.arguments.assign(arguments)) [[unlikely]] return;
   (void)recent_.push_back(util::move(entry));
 }
 

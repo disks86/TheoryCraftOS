@@ -53,6 +53,7 @@ using namespace network;   // (VpnTlsServer.hpp names ITcpSocket unqualified)
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRail.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpRedirection.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
@@ -467,6 +468,12 @@ struct Config {
   // Start / Stop, and an Initiate Multitransport Request for a reliable tunnel (which, with no UDP in the test's network, the client must
   // refuse with E_ABORT and go on over TCP).
   bool multitransport = false;
+  // RemoteApp (MS-RDPERP) after the first finalization: the Handshake on "rail", the client's start sequence checked, the Execute Result, then
+  // windows (a main window with its icon, an owned popup), a notification icon with a balloon, the desktop's z-order and Min Max Info as orders
+  // and PDUs; the client's Activate, System Command, Window Move and Notify Event are recorded, and its SC_CLOSE deletes the windows and ends.
+  bool rail = false;
+  bool rail_caps = true;           // the Demand Active has the Remote Programs and Window List capabilities
+  uint16_t exec_result = 0;        // what the Execute Result says
 };
 
 struct Results {
@@ -510,6 +517,15 @@ struct Results {
   uint32_t gfx_create_status = 0xFFFFFFFF, gfx_ack_frame = 0, gfx_ack_total = 0;
   int gfx_acks = 0;
   int persistent_key_lists = 0;     // empty Persistent Key List PDUs (the revision 2 bitmap caches, nothing kept on disk)
+  // RemoteApp.
+  uint32_t info_flags = 0;
+  bool rail_caps_ok = false;        // the Confirm Active's Remote Programs and Window List capabilities as this client offers them
+  std::vector<uint16_t> rail_pdus;  // the client's rail PDUs, by type, in order
+  bool rail_start_ok = false;       // Handshake, Client Information and the system parameters before the Client Execute
+  std::string rail_exe, rail_dir, rail_args;
+  uint16_t rail_exec_flags = 0;
+  uint32_t rail_work_right = 0, rail_work_bottom = 0;
+  std::vector<std::string> rail_commands;   // "activate 10 1", "syscommand 10 F020", "move 10 120,60-520,360", "notify 10 1 400"
 };
 
 struct RsaKey {
@@ -584,7 +600,7 @@ struct RdpServer final : fakenet::IPeer {
   bool secure = false, closing = false, nla = false, nla_finished = false;
   std::unique_ptr<credssp_test::CredSspTestServer> credssp;
   Bytes plain, stream;   // the bytes before TLS; the application data being taken apart
-  uint16_t user_id = 7, io = 1003, clip = 0, dynvc_id = 0;
+  uint16_t user_id = 7, io = 1003, clip = 0, dynvc_id = 0, rail_id = 0;
   uint16_t demanded_width = 800, demanded_height = 600;
   int activations = 0;
   bool exercised = false, clip_data_asked = false, info_seen = false, in_licensing = false;
@@ -1004,6 +1020,7 @@ struct RdpServer final : fakenet::IPeer {
         if (clip && channel == clip) return clipboard_data(data);
         if (dynvc_id && channel == dynvc_id) return dynvc_data(data);
         if (config.multitransport && channel == kMessageChannel) return message_channel_data(data);
+        if (rail_id && channel == rail_id) return rail_data(data);
         if (channel >= 1004 && channel < 1004 + results.channel_names.size()) return;   // (the other channels: not this test's)
         return error("data on an unknown channel");
       }
@@ -1147,6 +1164,7 @@ struct RdpServer final : fakenet::IPeer {
     for (size_t i = 0; i < results.channel_names.size(); ++i) {
       if (results.channel_names[i] == "cliprdr") clip = uint16_t(1004 + i);
       if (results.channel_names[i] == "drdynvc") dynvc_id = uint16_t(1004 + i);
+      if (results.channel_names[i] == "rail") rail_id = uint16_t(1004 + i);
     }
     // Server data: SC_CORE, SC_SECURITY (with Standard RDP Security: the method, the level, the server random and the certificate), SC_NET.
     Bytes blocks;
@@ -1238,6 +1256,7 @@ struct RdpServer final : fakenet::IPeer {
   void client_info(const Bytes& d) {
     if (d.size() < 26) return error("a short Client Info PDU");
     const uint32_t flags = get32(&d[8]);
+    results.info_flags = flags;
     const uint32_t cb_domain = get16(&d[12]), cb_user = get16(&d[14]), cb_password = get16(&d[16]), cb_shell = get16(&d[18]), cb_dir = get16(&d[20]);
     size_t at = 22;
     if (at + cb_domain + 2 + cb_user + 2 + cb_password + 2 + cb_shell + 2 + cb_dir + 2 > d.size()) return error("a Client Info PDU with the wrong lengths");
@@ -1418,6 +1437,10 @@ struct RdpServer final : fakenet::IPeer {
     le16(large, 1);
     cap(27, large);
     cap(18, {1, 0, 0, 0});   // Bitmap Cache Host Support: TS_BITMAPCACHE_REV2
+    if (config.rail && config.rail_caps) {
+      cap(23, {0x81, 0, 0, 0});           // TS_RAIL_LEVEL_SUPPORTED | HANDSHAKE_EX_SUPPORTED
+      cap(24, {2, 0, 0, 0, 3, 12, 0});    // TS_WINDOW_LEVEL_SUPPORTED_EX, 3 icon caches of 12
+    }
     Bytes m;
     le32(m, 0x000103EA);
     le16(m, 4);
@@ -1462,6 +1485,8 @@ struct RdpServer final : fakenet::IPeer {
       if (type == 28) surface_ok = n == 12 && get32(&d[at + 4]) == (0x02 | 0x10 | 0x40);
       if (type == 29) codecs_ok = n == 4 + 1 + 2 * 19 + 3 + 49 && d[at + 4] == 2 && d[at + 4 + 17] == 1 && d[at + 4 + 1 + 19 + 3 + 16] == 3;
       if (type == 20) results.channel_compression = n >= 8 && (get32(&d[at + 4]) & 0x01);
+      if (type == 23) results.rail_caps_ok = n == 8 && get32(&d[at + 4]) == rail::kRailLevelOffered;
+      if (type == 24) results.rail_caps_ok &= n == 11 && get32(&d[at + 4]) == 2 && d[at + 8] == 3 && get16(&d[at + 9]) == 12;
       at += n;
     }
     if (at != d.size()) return error("bytes after the capability sets");
@@ -1527,6 +1552,7 @@ struct RdpServer final : fakenet::IPeer {
       return demand_active(1024, 768);
     }
     if (config.graphics && activations == 1) return graphics();
+    if (config.rail && activations == 1) return rail_handshake();
     if (config.display) {
       if (activations == 1) return display_control();
       return finish();   // (the reactivation at the layout's size)
@@ -1868,6 +1894,181 @@ struct RdpServer final : fakenet::IPeer {
     if (shown && clip_data_asked && !results.clipboard_from_client.empty()) finish();
   }
 
+  // --- RemoteApp
+  void rail_send(uint16_t type, const Bytes& body) {
+    Bytes m;
+    le16(m, type), le16(m, uint32_t(body.size() + 4));
+    add(m, body);
+    channel(rail_id, m);
+  }
+  void rail_handshake() {
+    if (!rail_id) return error("no rail channel");
+    Bytes b;
+    le32(b, 9600), le32(b, rail::kHandshakeExSnapArrange);
+    rail_send(rail::kHandshakeEx, b);
+  }
+  // Windowing orders, in one fast-path orders update.
+  void window_orders(const std::vector<Bytes>& bodies) {
+    Bytes u;
+    le16(u, uint32_t(bodies.size()));
+    for (const Bytes& body : bodies) {
+      u.push_back(uint8_t(0x02 | (rail::kAltSecWindow << 2)));   // TS_SECONDARY (alternate) of type TS_ALTSEC_WINDOW
+      le16(u, uint32_t(body.size() + 3));
+      add(u, body);
+    }
+    fast_path(0, u);
+  }
+  static void rail_text(Bytes& v, const std::string& s) {
+    le16(v, uint32_t(s.size() * 2));
+    for (char c : s) le16(v, uint8_t(c));
+  }
+  static Bytes rail_window(uint32_t id, uint32_t owner, uint32_t style, uint32_t ex_style, const std::string& title, int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    using namespace rail;
+    Bytes v;
+    le32(v, kTypeWindow | kStateNew | kFieldOwner | kFieldStyle | kFieldShow | kFieldTitle | kFieldWindowOffset | kFieldWindowSize | kFieldVisibleOffset |
+                kFieldVisibility);
+    le32(v, id), le32(v, owner), le32(v, style), le32(v, ex_style);
+    v.push_back(kShowNormal);
+    rail_text(v, title);
+    le32(v, uint32_t(x)), le32(v, uint32_t(y)), le32(v, w), le32(v, h);
+    le32(v, uint32_t(x)), le32(v, uint32_t(y));
+    le16(v, 1), le16(v, 0), le16(v, 0), le16(v, w), le16(v, h);
+    return v;
+  }
+  void rail_windows() {
+    using namespace rail;
+    std::vector<Bytes> orders;
+    orders.push_back(rail_window(0x10, 0, 0x16CF0000, 0x00040100, "Untitled - Notepad", 100, 50, 400, 300));
+    // Its icon: 2 x 2 at 32 bits per pixel with alpha (bottom-up), cached in cache 0, entry 1.
+    Bytes icon;
+    le32(icon, kTypeWindow | kOrderIcon);
+    le32(icon, 0x10);
+    le16(icon, 1), icon.push_back(0), icon.push_back(32), le16(icon, 2), le16(icon, 2), le16(icon, 8), le16(icon, 16);
+    add(icon, Bytes(8, 0));
+    add(icon, {0, 0, 0xFF, 0xFF, 0, 0xFF, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF});
+    orders.push_back(icon);
+    // The same picture as the big icon, from the cache.
+    Bytes cached;
+    le32(cached, kTypeWindow | kOrderCachedIcon | kFieldIconBig);
+    le32(cached, 0x10);
+    le16(cached, 1), cached.push_back(0);
+    orders.push_back(cached);
+    // A menu: a popup tool window owned by the main one.
+    orders.push_back(rail_window(0x11, 0x10, 0x96000000, 0x00000188, "", 110, 80, 150, 120));
+    // A notification icon with a tooltip and a balloon.
+    Bytes tray;
+    le32(tray, kTypeNotify | kStateNew | kFieldNotifyVersion | kFieldNotifyTip | kFieldNotifyInfoTip | kFieldNotifyState | kOrderIcon);
+    le32(tray, 0x10), le32(tray, 1), le32(tray, 4);
+    rail_text(tray, "Notepad helper");
+    le32(tray, 5000), le32(tray, kBalloonInfo);
+    rail_text(tray, "Saved");
+    rail_text(tray, "Notepad");
+    le32(tray, 0);
+    le16(tray, 0xFFFF), tray.push_back(0xFF), tray.push_back(24), le16(tray, 1), le16(tray, 1), le16(tray, 2), le16(tray, 4);
+    add(tray, {0, 0}), add(tray, {0x10, 0x20, 0x30, 0});
+    orders.push_back(tray);
+    // The desktop: the main window active, the popup on top of it.
+    Bytes desk;
+    le32(desk, kTypeDesktop | kFieldDesktopHooked | kFieldDesktopActiveWindow | kFieldDesktopZOrder);
+    le32(desk, 0x10);
+    desk.push_back(2), le32(desk, 0x11), le32(desk, 0x10);
+    orders.push_back(desk);
+    window_orders(orders);
+    // What the main window may be sized to.
+    Bytes mm;
+    le32(mm, 0x10);
+    for (int v : {1280, 720, 0, 0, 120, 90, 1000, 700}) le16(mm, uint32_t(v));
+    rail_send(kMinMaxInfo, mm);
+  }
+  void rail_data(const Bytes& d) {
+    using namespace rail;
+    if (d.size() < 8) return error("a short channel PDU");
+    const uint32_t total = get32(&d[0]), flags = get32(&d[4]);
+    if ((flags & 3) != 3 || total != d.size() - 8) return error("a rail message in pieces");
+    for (size_t at = 8; at < d.size();) {
+      if (at + 4 > d.size()) return error("a short rail header");
+      const uint16_t type = uint16_t(get16(&d[at])), length = uint16_t(get16(&d[at + 2]));
+      if (length < 4 || at + length > d.size()) return error("a rail PDU of the wrong length");
+      const Bytes b(d.begin() + long(at) + 4, d.begin() + long(at) + length);
+      at += length;
+      results.rail_pdus.push_back(type);
+      char text[96];
+      switch (type) {
+        case kExec: {
+          if (b.size() < 8) return error("a short Client Execute");
+          const size_t e = get16(&b[2]), w = get16(&b[4]), g = get16(&b[6]);
+          if (8 + e + w + g != b.size()) return error("a Client Execute of the wrong lengths");
+          results.rail_exec_flags = uint16_t(get16(&b[0]));
+          results.rail_exe = from_utf16(&b[8], e);
+          results.rail_dir = from_utf16(&b[8 + e], w);
+          results.rail_args = from_utf16(&b[8 + e + w], g);
+          // Before it: Handshake, Client Information, the system parameters (high contrast, 4 flags, work area, taskbar, display), Language/IME.
+          const std::vector<uint16_t> start = {kHandshake, kClientStatus, kSysParam, kSysParam, kSysParam, kSysParam, kSysParam, kSysParam, kSysParam,
+                                               kSysParam, kLanguageImeInfo, kExec};
+          results.rail_start_ok = results.rail_pdus == start;
+          Bytes r;
+          le16(r, results.rail_exec_flags), le16(r, config.exec_result), le32(r, config.exec_result ? 0x80070002 : 0), le16(r, 0);
+          rail_text(r, results.rail_exe);
+          rail_send(kExecResult, r);
+          if (config.exec_result == 0) rail_windows();
+          break;
+        }
+        case kSysParam:
+          if (b.size() >= 12 && get32(&b[0]) == kSpiSetWorkArea) results.rail_work_right = get16(&b[8]), results.rail_work_bottom = get16(&b[10]);
+          break;
+        case kActivate:
+          if (b.size() != 5) return error("an Activate of the wrong length");
+          snprintf(text, sizeof text, "activate %X %u", get32(&b[0]), b[4]);
+          results.rail_commands.push_back(text);
+          break;
+        case kSysCommand:
+          if (b.size() != 6) return error("a System Command of the wrong length");
+          snprintf(text, sizeof text, "syscommand %X %X", get32(&b[0]), get16(&b[4]));
+          results.rail_commands.push_back(text);
+          if (get16(&b[4]) == kScClose) {   // the program closes: its windows and its icon go, and the session ends
+            std::vector<Bytes> orders;
+            Bytes gone;
+            le32(gone, kTypeNotify | kStateDeleted), le32(gone, 0x10), le32(gone, 1);
+            orders.push_back(gone);
+            for (uint32_t id : {0x11u, 0x10u}) {
+              gone.clear();
+              le32(gone, kTypeWindow | kStateDeleted), le32(gone, id);
+              orders.push_back(gone);
+            }
+            window_orders(orders);
+            return finish();
+          }
+          break;
+        case kWindowMove: {
+          if (b.size() != 12) return error("a Window Move of the wrong length");
+          const int l = int16_t(get16(&b[4])), t = int16_t(get16(&b[6])), r = int16_t(get16(&b[8])), bt = int16_t(get16(&b[10]));
+          snprintf(text, sizeof text, "move %X %d,%d-%d,%d", get32(&b[0]), l, t, r, bt);
+          results.rail_commands.push_back(text);
+          // The server moves it, and says so.
+          Bytes moved;
+          le32(moved, kTypeWindow | kFieldWindowOffset | kFieldWindowSize);
+          le32(moved, get32(&b[0]));
+          le32(moved, uint32_t(l)), le32(moved, uint32_t(t)), le32(moved, uint32_t(r - l)), le32(moved, uint32_t(bt - t));
+          window_orders({moved});
+          break;
+        }
+        case kNotifyEvent:
+          if (b.size() != 12) return error("a Notify Event of the wrong length");
+          snprintf(text, sizeof text, "notify %X %u %X", get32(&b[0]), get32(&b[4]), get32(&b[8]));
+          results.rail_commands.push_back(text);
+          break;
+        case kHandshake:
+        case kClientStatus:
+        case kLanguageImeInfo:
+          break;
+        default:
+          snprintf(text, sizeof text, "rail %X", type);
+          results.rail_commands.push_back(text);
+          break;
+      }
+    }
+  }
+
   void finish() {
     record();
     if (config.final_error) {
@@ -1957,6 +2158,17 @@ struct Run {
   krb_test::TestDomain* domain = nullptr;   // the domain's KDC at test:88 and its password service at test:464 (the realm of rdp.test)
   std::vector<std::string> connects;
   uint32_t session_id = 0, redirections = 0, reconnections = 0, method = 0, level = 0;
+  // RemoteApp: what the interface's side saw of the windows (the model's), and what it was left with.
+  struct Rail {
+    bool exec_answered = false, windows_seen = false, moved = false;
+    RemoteExecResult exec;
+    std::string exec_exe, title, tip, balloon_title, balloon_text, app_failure;
+    uint32_t popup_owner = 0, popup_style = 0, active = 0, server_build = 0, handshake_flags = 0, icon_w = 0, big_w = 0, tray_icon_w = 0;
+    uint32_t small_pixel = 0;
+    std::vector<uint32_t> order;   // bottom first
+    uint32_t windows_left = 99;
+    uint64_t tray_left = 99;
+  } rail;
 };
 
 RsaKey* g_rsa = nullptr;
@@ -2005,7 +2217,18 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
       }
     }
     run.host.session = session.get();
+    // RemoteApp: the model, as the Remote Desktop window keeps it (it outlives the session).
+    std::unique_ptr<RemoteApps> apps;
+    if (config.rail) {
+      apps = std::make_unique<RemoteApps>(run.a);
+      CHECK(apps->set_program("||notepad", "%HOMEDRIVE%%HOMEPATH%", "C:\\notes.txt", false));
+      RemoteApps::Parameters p = apps->parameters();
+      p.display = rail::Rect{0, 0, 1280, 720}, p.work = rail::Rect{0, 0, 1280, 680}, p.taskbar = rail::Rect{0, 680, 1280, 720};
+      apps->set_parameters(p);
+      apps->attach(session.get(), &session->framebuffer(), nullptr, nullptr);   // (input goes through the model to the session, as from the frames)
+    }
     SessionSettings settings;
+    settings.remote_apps = apps.get();
     settings.host = "rdp.test";
     settings.user = user;
     settings.password = password;
@@ -2041,6 +2264,68 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
           std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
       });
+    std::thread railer;
+    if (config.rail)
+      railer = std::thread([&] {
+        // As the desktop does: waits for the windows, reads them, then works them through the model.
+        RemoteApps& model = *apps;
+        Run::Rail& out = run.rail;
+        auto done = [&] {
+          std::lock_guard<std::mutex> lock(m);
+          return over;
+        };
+        auto wait_for = [&](auto&& ready) {
+          for (int i = 0; i < 2000 && !done(); ++i) {
+            if (ready()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+          }
+          return false;
+        };
+        RemoteWindowInfo info;
+        if (!wait_for([&] { return model.exec_answered(&out.exec, nullptr); })) return;
+        out.exec_answered = true;
+        String text(run.a);
+        (void)model.exec_answered(&out.exec, &text);
+        out.exec_exe.assign(text.view().data(), text.size());
+        out.server_build = model.server_build();
+        out.handshake_flags = model.handshake_flags();
+        if (out.exec.result != 0) {   // (the window tells the user and ends the session)
+          session->disconnect();
+          return;
+        }
+        if (!wait_for([&] { return model.window_count() == 2 && model.window(0x10, &info, nullptr) && info.has_min_max; })) return;
+        out.windows_seen = true;
+        (void)model.window(0x10, &info, &text);
+        out.title.assign(text.view().data(), text.size());
+        RemoteWindowInfo popup;
+        (void)model.window(0x11, &popup, nullptr);
+        out.popup_owner = popup.owner, out.popup_style = popup.style;
+        out.active = model.active_window();
+        List<uint32_t> ids(run.a);
+        model.windows(&ids);
+        for (uint32_t id : ids) out.order.push_back(id);
+        List<uint32_t> px(run.a);
+        uint32_t w = 0, h = 0;
+        if (model.icon(0x10, false, &px, &w, &h)) out.icon_w = w, out.small_pixel = px[0];
+        if (model.icon(0x10, true, &px, &w, &h)) out.big_w = w;
+        String tip(run.a), title(run.a), body(run.a);
+        if (model.notify_icon(0x10, 1, &tip, &px, &w, &h)) out.tip.assign(tip.view().data(), tip.size()), out.tray_icon_w = w;
+        uint32_t bw = 0, bi = 0, timeout = 0, flags = 0;
+        if (model.take_balloon(&bw, &bi, &title, &body, &timeout, &flags))
+          out.balloon_title.assign(title.view().data(), title.size()), out.balloon_text.assign(body.view().data(), body.size());
+        // The frame's buttons and drags: activate, minimize, a move, a move smaller than the window may be (limited by Min Max Info), a click on
+        // the notification icon, then close.
+        // (the keyboard and the mouse of an active frame go to the session in the remote desktop's coordinates)
+        model.key(0x04, true, 0);
+        model.key(0x04, false, 0);
+        model.pointer(130, 70, 0);
+        bool ok = model.activate(0x10, true) && model.system_command(0x10, rail::kScMinimize) && model.move_window(0x10, rail::Rect{120, 60, 520, 360});
+        ok = ok && wait_for([&] { return model.window(0x10, &info, nullptr) && info.x == 120; });
+        out.moved = ok;
+        ok = ok && model.move_window(0x10, rail::Rect{120, 60, 170, 80}) && model.notify_event(0x10, 1, rail::kNinSelect) &&
+             model.system_command(0x10, rail::kScClose);
+        if (!ok) out.app_failure = "a request could not be queued";
+      });
     (void)session->run(settings);
     {
       std::lock_guard<std::mutex> lock(m);
@@ -2049,6 +2334,14 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
     cv.notify_all();
     watchdog.join();
     if (resizer.joinable()) resizer.join();
+    if (railer.joinable()) railer.join();
+    if (apps) {
+      apps->detach();
+      run.rail.windows_left = apps->window_count();
+      List<RemoteNotifyIcon> tray(run.a);
+      apps->notify_icons(&tray);
+      run.rail.tray_left = tray.count();
+    }
     CHECK(!timed_out);
     if (timed_out) printf("  the session hung (damage index %d)\n", config.damage_index);
     run.state = session->state();
@@ -2229,6 +2522,79 @@ void test_graphics() {
   CHECK(at(100, 50) == 0x336699 && at(163, 81) == 0x336699 && at(108, 54) == 0x336699 && at(99, 50) != 0x336699 && at(164, 81) != 0x336699);
   CHECK(run.error == SessionError::None);
   CHECK(run.a.live == 0);
+}
+
+// RemoteApp end to end: the capabilities, INFO_RAIL, the channel, the start sequence and the Client Execute, the windows, icons and the tray
+// icon in the model, and the frame's requests on the wire.
+void test_remote_app() {
+  {
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config config;
+    config.reactivate = false;
+    config.exercise = false;
+    config.rail = true;
+    run_session(run, config);
+    const Results& r = run.results;
+    if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+    CHECK(r.error.empty());
+    CHECK(r.channel_names == std::vector<std::string>({"cliprdr", "drdynvc", "rail"}));
+    CHECK((r.info_flags & rail::kInfoRail) && !(r.info_flags & 0x20));   // INFO_RAIL, and no INFO_MAXIMIZESHELL
+    CHECK(r.rail_caps_ok && r.confirm_ok);
+    CHECK(r.rail_start_ok);
+    CHECK(r.rail_exe == "||notepad" && r.rail_dir == "%HOMEDRIVE%%HOMEPATH%" && r.rail_args == "C:\\notes.txt");
+    CHECK(r.rail_exec_flags == (rail::kExecExpandWorkingDir | rail::kExecExpandArguments | rail::kExecTranslateFiles));
+    CHECK(r.rail_work_right == 1280 && r.rail_work_bottom == 680);
+    const Run::Rail& x = run.rail;
+    CHECK(x.exec_answered && x.exec.result == 0 && x.exec_exe == "||notepad" && x.server_build == 9600 && x.handshake_flags == rail::kHandshakeExSnapArrange);
+    CHECK(x.windows_seen && x.title == "Untitled - Notepad" && x.popup_owner == 0x10 && x.popup_style == 0x96000000 && x.active == 0x10);
+    CHECK(x.order == std::vector<uint32_t>({0x10, 0x11}));
+    CHECK(x.icon_w == 2 && x.big_w == 2 && x.small_pixel == 0xFF0000FFu);
+    CHECK(x.tip == "Notepad helper" && x.tray_icon_w == 1 && x.balloon_title == "Notepad" && x.balloon_text == "Saved");
+    CHECK(x.moved && x.app_failure.empty());
+    const std::vector<std::string> expected = {"activate 10 1", "syscommand 10 F020", "move 10 120,60-520,360", "move 10 120,60-240,150", "notify 10 1 400",
+                                               "syscommand 10 F060"};
+    if (r.rail_commands != expected)
+      for (const std::string& c : r.rail_commands) printf("  rail: %s\n", c.c_str());
+    CHECK(r.rail_commands == expected);
+    auto sent = [&](const char* what) { return std::find(r.input.begin(), r.input.end(), std::string(what)) != r.input.end(); };
+    if (!sent("key 1E down") || !sent("key 1E up") || !sent("mouse 0800 130,70"))
+      for (const std::string& c : r.input) printf("  input: %s\n", c.c_str());
+    CHECK(sent("key 1E down") && sent("key 1E up") && sent("mouse 0800 130,70"));
+    CHECK(x.windows_left == 0 && x.tray_left == 0);
+    CHECK(run.error == SessionError::None);
+    CHECK(run.a.live == 0);
+  }
+  // The program is refused: the result reaches the interface, which ends the session.
+  {
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config config;
+    config.reactivate = false;
+    config.exercise = false;
+    config.rail = true;
+    config.exec_result = rail::kExecNotInAllowList;
+    config.final_error = 0;
+    run_session(run, config);
+    CHECK(run.results.error.empty());
+    CHECK(run.rail.exec_answered && run.rail.exec.result == rail::kExecNotInAllowList && run.rail.exec.raw == 0x80070002);
+    CHECK(!run.rail.windows_seen && run.error == SessionError::Cancelled);
+    CHECK(run.a.live == 0);
+  }
+  // A server without RemoteApp: the session ends as unsupported, saying why.
+  {
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config config;
+    config.reactivate = false;
+    config.exercise = false;
+    config.rail = true;
+    config.rail_caps = false;
+    run_session(run, config);
+    CHECK(run.error == SessionError::Unsupported && run.detail.find("RemoteApp") != std::string::npos);
+    CHECK(!run.rail.exec_answered);
+    CHECK(run.a.live == 0);
+  }
 }
 
 void test_nla() {
@@ -3117,6 +3483,8 @@ int main() {
   printf("display control\n");
   test_display_control();
   test_graphics();
+  printf("remote app\n");
+  test_remote_app();
   printf("network level authentication\n");
   test_nla();
   test_expired_password();

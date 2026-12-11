@@ -202,6 +202,7 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpNsc.cpp
   src/Network/RemoteDesktop/Rdp/RdpRfx.cpp
   src/Network/RemoteDesktop/Rdp/RdpGfx.cpp
+  src/Network/RemoteDesktop/Rdp/RdpRail.cpp
   src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp
   src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp
   src/Network/RemoteDesktop/Rdp/RdpAvc.cpp
@@ -807,6 +808,8 @@ add_executable(BOOTX64
   src/Desktop/Todo.cpp
   src/Desktop/TransferClient.cpp
   src/Desktop/RemoteDesktop.cpp
+  src/Desktop/RemoteApps.cpp
+  src/Desktop/RemoteProgramDialog.cpp
   src/Desktop/RemoteDesktopSettings.cpp
   src/Desktop/RemoteScreenScaler.cpp
   src/Desktop/TransferDialogs.cpp
