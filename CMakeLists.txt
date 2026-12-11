@@ -196,6 +196,9 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSession.cpp
   src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp
   src/Network/RemoteDesktop/Rdp/RdpLicensing.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSecurity.cpp
+  src/Network/RemoteDesktop/Rdp/RdpRedirection.cpp
+  src/Network/RemoteDesktop/Rdp/RdpAutoReconnect.cpp
   src/Network/RemoteDesktop/Rdp/CredSsp.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp

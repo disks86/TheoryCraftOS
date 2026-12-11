@@ -22,6 +22,13 @@
 // reactivation at a new size, fast-path and slow-path bitmap updates (uncompressed and interleaved), pointers and the pointer cache, the bell,
 // the clipboard both ways, every kind of input (fast path) and the slow-path Refresh Rect and Suppress Output, and the server's error info
 // at the end. Then the server's messages truncated and with bits flipped, one at a time: the client must end the session cleanly.
+//
+// Standard RDP Security (MS-RDPBCGR 5.3) the way the server sees it, written here from the specification and not with RdpSecurity: the
+// server's proprietary certificate or X.509 chain, the client random decrypted with the server's private key, the session keys of 40, 56
+// and 128-bit RC4 and of FIPS, every client PDU's MAC checked (the salted MAC once the capabilities say so), the key updates after 4096
+// packets both ways, the fast path encrypted both ways. Server redirection (2.2.13) in both forms with the routing token, the cluster data,
+// the credentials, the target's certificate, RDSTLS, LB_NOREDIRECT and the TsvUrl, and the loop limit. Automatic reconnection (5.5): the
+// cookie, the client's answer to it checked with HMAC-MD5, the backoff, the Auto-Reconnect Status PDU.
 #include <algorithm>
 #include <memory>
 #include <stdio.h>
@@ -42,7 +49,10 @@ using namespace network;   // (VpnTlsServer.hpp names ITcpSocket unqualified)
 #include "Crypto/Rsa.hpp"
 #include "Crypto/X509.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRedirection.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSecurity.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
 
 using namespace network;
@@ -128,7 +138,254 @@ std::string from_utf16(const uint8_t* p, size_t bytes) {
   return s;
 }
 
+Bytes digest(crypto::HashKind kind, const Bytes& v) {
+  uint8_t out[64];
+  crypto::hash(kind, ConstByteView(v.data(), v.size()), out);
+  return Bytes(out, out + (kind == crypto::HashKind::Md5 ? 16 : kind == crypto::HashKind::Sha1 ? 20 : 32));
+}
+Bytes repeat(uint8_t b, size_t n) { return Bytes(n, b); }
+Bytes cat(const Bytes& a, const Bytes& b) {
+  Bytes v = a;
+  add(v, b);
+  return v;
+}
+std::string base64(const Bytes& v) {
+  static const char k[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string s;
+  for (size_t i = 0; i < v.size(); i += 3) {
+    const uint32_t n = (uint32_t(v[i]) << 16) | (i + 1 < v.size() ? uint32_t(v[i + 1]) << 8 : 0) | (i + 2 < v.size() ? v[i + 2] : 0);
+    s += k[n >> 18], s += k[(n >> 12) & 63];
+    s += i + 1 < v.size() ? k[(n >> 6) & 63] : '=';
+    s += i + 2 < v.size() ? k[n & 63] : '=';
+  }
+  return s;
+}
+// DER, for the X.509 certificate of the server's key.
+Bytes der(uint8_t tag, const Bytes& content) {
+  Bytes v = {tag};
+  ber_length(v, content.size());
+  add(v, content);
+  return v;
+}
+Bytes der_unsigned(ConstByteView big_endian) {
+  Bytes c;
+  if (big_endian.size() && (big_endian[0] & 0x80)) c.push_back(0);
+  c.insert(c.end(), big_endian.data(), big_endian.data() + big_endian.size());
+  return der(0x02, c);
+}
+
+// --- Standard RDP Security, the server's end, from MS-RDPBCGR 5.3.5 - 5.3.7 ---------------------------------------------------------------
+struct ServerSecurity {
+  uint32_t method = 0;
+  size_t n = 0;   // key bytes: 8 (40 and 56 bits) or 16
+  Bytes mac_key, enc_key, dec_key, enc_initial, dec_initial;
+  crypto::Rc4 enc, dec;
+  uint32_t enc_uses = 0, dec_uses = 0, enc_total = 0, dec_total = 0;
+  int enc_updates = 0, dec_updates = 0;
+  // FIPS
+  crypto::TripleDes enc_des, dec_des;
+  uint8_t enc_iv[8], dec_iv[8];
+  Bytes hmac_key;
+
+  bool fips() const { return method == 0x10; }
+  static Bytes salted_hash(const Bytes& s, const std::string& i, const Bytes& cr, const Bytes& sr) {
+    Bytes inner(i.begin(), i.end());
+    add(inner, s), add(inner, cr), add(inner, sr);
+    return digest(crypto::HashKind::Md5, cat(s, digest(crypto::HashKind::Sha1, inner)));
+  }
+  static void salt(Bytes& k, uint32_t method) {
+    if (method == 0x01) k[0] = 0xD1, k[1] = 0x26, k[2] = 0x9E;   // 40 bits: 0xD1269E + the last 40 bits of the first 64
+    if (method == 0x08) k[0] = 0xD1;                             // 56 bits
+  }
+  // 5.3.5.2: the 168 bits as 24 groups of 7, each the top bits of a byte (in the bit order of the bytes reversed), with odd parity.
+  static Bytes fips_expand(const Bytes& in) {
+    auto reverse = [](uint8_t b) {
+      uint8_t r = 0;
+      for (int i = 0; i < 8; ++i) r = uint8_t(r | (((b >> i) & 1) << (7 - i)));
+      return r;
+    };
+    std::vector<int> bits;
+    for (uint8_t b : in) {
+      const uint8_t r = reverse(b);
+      for (int i = 7; i >= 0; --i) bits.push_back((r >> i) & 1);
+    }
+    Bytes out;
+    for (int i = 0; i < 24; ++i) {
+      uint8_t v = 0;
+      for (int j = 0; j < 7; ++j) v = uint8_t(v | (bits[size_t(i * 7 + j)] << (7 - j)));
+      v = reverse(v);
+      int ones = 0;
+      for (int j = 1; j < 8; ++j) ones += (v >> j) & 1;
+      out.push_back(uint8_t((v & 0xFE) | (ones % 2 == 0 ? 1 : 0)));
+    }
+    return out;
+  }
+  void setup(uint32_t m, const Bytes& cr, const Bytes& sr) {
+    method = m;
+    if (fips()) {
+      Bytes et = digest(crypto::HashKind::Sha1, cat(Bytes(cr.end() - 16, cr.end()), Bytes(sr.end() - 16, sr.end())));
+      Bytes dt = digest(crypto::HashKind::Sha1, cat(Bytes(cr.begin(), cr.begin() + 16), Bytes(sr.begin(), sr.begin() + 16)));
+      hmac_key = digest(crypto::HashKind::Sha1, cat(dt, et));
+      et.push_back(et[0]), dt.push_back(dt[0]);
+      const Bytes client_encrypt = fips_expand(et), client_decrypt = fips_expand(dt);
+      (void)enc_des.set_key(ConstByteView(client_decrypt.data(), 24));   // (what the client decrypts with, the server encrypts with)
+      (void)dec_des.set_key(ConstByteView(client_encrypt.data(), 24));
+      static const uint8_t kIv[8] = {0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF};
+      memcpy(enc_iv, kIv, 8), memcpy(dec_iv, kIv, 8);
+      return;
+    }
+    const Bytes pre = cat(Bytes(cr.begin(), cr.begin() + 24), Bytes(sr.begin(), sr.begin() + 24));
+    Bytes master, blob;
+    for (const char* l : {"A", "BB", "CCC"}) add(master, salted_hash(pre, l, cr, sr));
+    for (const char* l : {"X", "YY", "ZZZ"}) add(blob, salted_hash(master, l, cr, sr));
+    auto final_hash = [&](size_t at) { return digest(crypto::HashKind::Md5, cat(cat(Bytes(blob.begin() + long(at), blob.begin() + long(at) + 16), cr), sr)); };
+    n = m == 0x02 ? 16 : 8;
+    const Bytes client_decrypt = final_hash(16), client_encrypt = final_hash(32);
+    mac_key.assign(blob.begin(), blob.begin() + long(n));
+    enc_key.assign(client_decrypt.begin(), client_decrypt.begin() + long(n));
+    dec_key.assign(client_encrypt.begin(), client_encrypt.begin() + long(n));
+    salt(mac_key, m), salt(enc_key, m), salt(dec_key, m);
+    enc_initial = enc_key, dec_initial = dec_key;
+    (void)enc.set_key(ConstByteView(enc_key.data(), n));
+    (void)dec.set_key(ConstByteView(dec_key.data(), n));
+  }
+  // 5.3.6.1 and 5.3.6.1.1.
+  static Bytes mac(const Bytes& key, const Bytes& data, const uint32_t* count) {
+    Bytes inner = cat(key, repeat(0x36, 40));
+    le32(inner, uint32_t(data.size()));
+    add(inner, data);
+    if (count) le32(inner, *count);
+    const Bytes md5 = digest(crypto::HashKind::Md5, cat(cat(key, repeat(0x5C, 48)), digest(crypto::HashKind::Sha1, inner)));
+    return Bytes(md5.begin(), md5.begin() + 8);
+  }
+  // 5.3.7.
+  static void update(Bytes& key, const Bytes& initial, uint32_t method) {
+    const Bytes sha = digest(crypto::HashKind::Sha1, cat(cat(initial, repeat(0x36, 40)), key));
+    Bytes temp = digest(crypto::HashKind::Md5, cat(cat(initial, repeat(0x5C, 48)), sha));
+    temp.resize(key.size());
+    crypto::Rc4 rc4;
+    (void)rc4.set_key(ConstByteView(temp.data(), temp.size()));
+    Bytes fresh = temp;
+    rc4.apply(ByteView(fresh.data(), fresh.size()));
+    salt(fresh, method);
+    key = fresh;
+  }
+  Bytes fips_signature(const Bytes& data, uint32_t count) const {
+    Bytes d = data;
+    le32(d, count);
+    uint8_t out[20];
+    crypto::hmac(crypto::HashKind::Sha1, ConstByteView(hmac_key.data(), hmac_key.size()), ConstByteView(d.data(), d.size()), out);
+    return Bytes(out, out + 8);
+  }
+  // Encrypts `data` in place; the signature, and (FIPS) the padding.
+  Bytes encrypt(Bytes& data, bool salted, uint8_t* padding) {
+    *padding = 0;
+    if (fips()) {
+      const Bytes signature = fips_signature(data, enc_total++);
+      *padding = uint8_t((8 - data.size() % 8) % 8);
+      data.resize(data.size() + *padding, 0);
+      for (size_t at = 0; at < data.size(); at += 8) {
+        uint8_t x[8];
+        for (int i = 0; i < 8; ++i) x[i] = data[at + size_t(i)] ^ enc_iv[i];
+        enc_des.encrypt_block(x, &data[at]);
+        memcpy(enc_iv, &data[at], 8);
+      }
+      return signature;
+    }
+    if (enc_uses == 4096) {
+      update(enc_key, enc_initial, method);
+      (void)enc.set_key(ConstByteView(enc_key.data(), n));
+      enc_uses = 0;
+      ++enc_updates;
+    }
+    const Bytes signature = mac(mac_key, data, salted ? &enc_total : nullptr);
+    enc.apply(ByteView(data.data(), data.size()));
+    ++enc_uses, ++enc_total;
+    return signature;
+  }
+  // Decrypts `data` in place (FIPS: cuts the padding off) and checks the signature.
+  bool decrypt(Bytes& data, const uint8_t* signature, uint8_t padding, bool salted) {
+    if (fips()) {
+      if (data.size() % 8 || padding > 7 || padding > data.size()) return false;
+      for (size_t at = 0; at < data.size(); at += 8) {
+        uint8_t c[8], p[8];
+        memcpy(c, &data[at], 8);
+        dec_des.decrypt_block(c, p);
+        for (int i = 0; i < 8; ++i) data[at + size_t(i)] = p[i] ^ dec_iv[i];
+        memcpy(dec_iv, c, 8);
+      }
+      data.resize(data.size() - padding);
+      return fips_signature(data, dec_total++) == Bytes(signature, signature + 8);
+    }
+    if (dec_uses == 4096) {
+      update(dec_key, dec_initial, method);
+      (void)dec.set_key(ConstByteView(dec_key.data(), n));
+      dec_uses = 0;
+      ++dec_updates;
+    }
+    dec.apply(ByteView(data.data(), data.size()));
+    const Bytes want = mac(mac_key, data, salted ? &dec_total : nullptr);
+    ++dec_uses, ++dec_total;
+    return want == Bytes(signature, signature + 8);
+  }
+};
+
+struct RsaKey;
+Bytes proprietary_certificate(const RsaKey& key);
+Bytes x509_chain(const RsaKey& key);
+
 // --- the server ----------------------------------------------------------------------------------------------------------------------------
+
+struct RedirectSpec {
+  bool enabled = false, after_activation = false, standard_form = false;
+  uint32_t flags = 0, session_id = 0;
+  std::string address, fqdn, netbios, tsv_url, user, domain;
+  std::vector<std::string> addresses;
+  Bytes lb_info, password, guid;
+};
+
+// RDP_SERVER_REDIRECTION_PACKET (2.2.13.1), the fields in their order; `certificate` (DER) for LB_TARGET_CERTIFICATE.
+Bytes redirection_packet(const RedirectSpec& r, const Bytes& certificate) {
+  auto counted = [](const Bytes& b) {
+    Bytes v;
+    le32(v, uint32_t(b.size()));
+    add(v, b);
+    return v;
+  };
+  auto counted_text = [&](const std::string& s) {
+    Bytes u = utf16(s);
+    le16(u, 0);
+    return counted(u);
+  };
+  Bytes p;
+  le16(p, 0x0400), le16(p, 0), le32(p, r.session_id), le32(p, r.flags);
+  if (r.flags & 0x0001) add(p, counted_text(r.address));
+  if (r.flags & 0x0002) add(p, counted(r.lb_info));
+  if (r.flags & 0x0004) add(p, counted_text(r.user));
+  if (r.flags & 0x0008) add(p, counted_text(r.domain));
+  if (r.flags & 0x0010) add(p, counted(r.password));
+  if (r.flags & 0x0100) add(p, counted_text(r.fqdn));
+  if (r.flags & 0x0200) add(p, counted_text(r.netbios));
+  if (r.flags & 0x1000) add(p, counted_text(r.tsv_url));
+  if (r.flags & 0x8000) add(p, counted(r.guid));
+  if (r.flags & 0x10000) {   // a Target Certificate Container with the certificate, in base64, as UTF-16
+    Bytes container;
+    le32(container, 32), le32(container, 1), le32(container, uint32_t(certificate.size()));
+    add(container, certificate);
+    Bytes text = utf16(base64(container));
+    le16(text, 0);
+    add(p, counted(text));
+  }
+  if (r.flags & 0x0800) {
+    Bytes a;
+    le32(a, uint32_t(r.addresses.size()));
+    for (const std::string& s : r.addresses) add(a, counted_text(s));
+    add(p, counted(a));
+  }
+  add(p, Bytes(8, 0));   // Pad
+  p[2] = uint8_t(p.size()), p[3] = uint8_t(p.size() >> 8);
+  return p;
+}
 
 // The server's end of the connection: what the TLS server sends goes to the reply being made.
 struct ServerEnd final : ITcpSocket {
@@ -180,6 +437,22 @@ struct Config {
   int damage_index = -1;
   enum class Damage { Truncate, FlipBit, Garbage } damage = Damage::Truncate;
   uint32_t damage_seed = 0;
+  // Standard RDP Security (select 0, or no_negotiation, or negotiation_failure 2 and then select 0): the method and level the server picks.
+  uint32_t method = 0x02, level = 2;
+  bool x509 = false;               // the server's key in an X.509 chain (else a proprietary certificate)
+  bool license_encrypt = false;    // licensing PDUs encrypted both ways (SEC_LICENSE_ENCRYPT_CS)
+  bool server_salted = true;       // the server signs with the salted MAC
+  bool flood = false;              // more than 4096 packets each way, so that the keys are updated
+  // Automatic reconnection.
+  bool arc = false;                // the logon notifications and the auto-reconnect cookie after the activation
+  uint32_t session_id = 0x1234;
+  bool arc_reject = false;         // a reconnection gets the Auto-Reconnect Status PDU (and no new cookie)
+  int drop_connections = 0;        // the first n connections are dropped after the activation
+  std::vector<int> fail_connections;   // these connections are closed at once
+  // Redirection.
+  using Redirect = RedirectSpec;
+  Redirect redirect;
+  uint32_t rdstls_result = 0;
 };
 
 struct Results {
@@ -193,12 +466,78 @@ struct Results {
   bool closed_by_server = false;
   std::string error;   // what the server found wrong with the client
   int messages_sent = 0;
+  // Standard RDP Security, redirection, automatic reconnection (of the last connection, but `connections`).
+  int connections = 0;
+  std::string routing_token;
+  uint32_t client_methods = 0xFFFFFFFF, cluster_flags = 0, cluster_session = 0;
+  bool exchange_ok = false, client_salted = false;
+  Bytes info_password_raw;
+  int arc_seen = 0, arc_ok = 0;
+  uint32_t enc_total = 0, dec_total = 0;
+  int enc_updates = 0, dec_updates = 0;
+  bool rdstls_done = false;
+  std::string rdstls_user, rdstls_domain;
+  Bytes rdstls_guid, rdstls_password;
+  int flood_keys = 0;
 };
 
 struct RsaKey {
   Bytes blob;
   crypto::RsaKeyParts parts;
 };
+
+// A proprietary certificate with the RSA key (2.2.1.4.3.1).
+Bytes proprietary_certificate(const RsaKey& rsa) {
+  const ConstByteView n = rsa.parts.modulus, e = rsa.parts.exponent;
+  Bytes key;
+  le32(key, 0x31415352);
+  le32(key, uint32_t(n.size() + 8));
+  le32(key, uint32_t(n.size() * 8));
+  le32(key, uint32_t(n.size() - 1));
+  uint32_t exponent = 0;
+  for (uint8_t b : e) exponent = (exponent << 8) | b;
+  le32(key, exponent);
+  for (size_t i = 0; i < n.size(); ++i) key.push_back(n[n.size() - 1 - i]);
+  add(key, Bytes(8, 0));
+  Bytes cert;
+  le32(cert, 0x80000001);   // version 1, temporary (as a server that made its own key says)
+  le32(cert, 1), le32(cert, 1);
+  le16(cert, 6), le16(cert, uint32_t(key.size()));
+  add(cert, key);
+  le16(cert, 8), le16(cert, 72);
+  add(cert, Bytes(72, 0x5A));   // (the signature with Microsoft's published key: the client does not check it)
+  return cert;
+}
+
+// An X.509 certificate for the key (made here: subject and issuer "TS", signature not valid, which nobody checks).
+Bytes rsa_certificate(const RsaKey& rsa) {
+  const Bytes rsa_oid = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01};
+  const Bytes sha256_rsa = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B};
+  const Bytes null = {0x05, 0x00};
+  const Bytes algorithm = der(0x30, cat(rsa_oid, null)), signature_algorithm = der(0x30, cat(sha256_rsa, null));
+  const Bytes name = der(0x30, der(0x31, der(0x30, cat({0x06, 0x03, 0x55, 0x04, 0x03}, der(0x0C, {'T', 'S'})))));
+  const std::string from = "250101000000Z", to = "350101000000Z";
+  const Bytes validity = der(0x30, cat(der(0x17, Bytes(from.begin(), from.end())), der(0x17, Bytes(to.begin(), to.end()))));
+  Bytes bits = {0};
+  add(bits, der(0x30, cat(der_unsigned(rsa.parts.modulus), der_unsigned(rsa.parts.exponent))));
+  const Bytes spki = der(0x30, cat(algorithm, der(0x03, bits)));
+  Bytes tbs_content = der(0xA0, der(0x02, {2}));
+  add(tbs_content, der(0x02, {0x01}));
+  add(tbs_content, signature_algorithm), add(tbs_content, name), add(tbs_content, validity), add(tbs_content, name), add(tbs_content, spki);
+  Bytes signature = {0};
+  add(signature, Bytes(64, 0x33));
+  return der(0x30, cat(cat(der(0x30, tbs_content), signature_algorithm), der(0x03, signature)));
+}
+
+// An X.509 chain (dwVersion 2): a certificate for the issuer, then the server's (the last one has the key).
+Bytes x509_chain(const RsaKey& rsa) {
+  const Bytes leaf = rsa_certificate(rsa);
+  Bytes chain;
+  le32(chain, 0x80000002), le32(chain, 2);
+  le32(chain, uint32_t(leaf.size())), add(chain, leaf);
+  le32(chain, uint32_t(leaf.size())), add(chain, leaf);
+  return chain;
+}
 
 struct RdpServer final : fakenet::IPeer {
   TestAllocator& a;
@@ -217,6 +556,13 @@ struct RdpServer final : fakenet::IPeer {
   uint16_t user_id = 7, io = 1003, clip = 0;
   int activations = 0;
   bool exercised = false, clip_data_asked = false, info_seen = false, in_licensing = false;
+  // Standard RDP Security, RDSTLS, the connection's number
+  bool rdp = false, exchanged = false, caps_sent = false;
+  uint32_t selected = 0;
+  int index = 0;
+  Bytes sec_client_random = Bytes(32, 0), sec_server_random = Bytes(32, 0);
+  ServerSecurity sec;
+  bool rdstls = false, rdstls_caps = false, rdstls_done = false;
   // Licensing
   uint8_t server_random[32], client_random[32], mac_salt[16], licensing_key[16];
   Bytes challenge = {'T', 'E', 'S', 'T', 0};
@@ -264,7 +610,32 @@ struct RdpServer final : fakenet::IPeer {
     add(v, x224_payload);
     return v;
   }
-  void mcs(uint16_t channel, const Bytes& payload) {
+  bool encrypting() const { return rdp && config.method != 0; }
+  bool server_encrypts() const { return encrypting() && config.level >= 2; }
+  bool salted_out() const { return config.server_salted && !sec.fips(); }
+  // The security header the PDU needs and the data encrypted: none with TLS (but the basic header of a licensing PDU), the basic header with
+  // ENCRYPTION_LEVEL_LOW, the non-FIPS or FIPS header otherwise.
+  Bytes protect(const Bytes& payload, uint16_t flags) {
+    const bool licensing = (flags & 0x0080) != 0;
+    if (!server_encrypts() || !exchanged || (licensing && !config.license_encrypt)) {
+      if (!flags && !(encrypting() && exchanged)) return payload;
+      Bytes v;
+      le16(v, flags), le16(v, 0);
+      add(v, payload);
+      return v;
+    }
+    Bytes data = payload;
+    uint8_t padding = 0;
+    const Bytes signature = sec.encrypt(data, salted_out(), &padding);
+    Bytes v;
+    le16(v, flags | 0x0008 | (salted_out() ? 0x0800 : 0)), le16(v, 0);
+    if (sec.fips()) le16(v, 0x10), v.push_back(1), v.push_back(padding);
+    add(v, signature);
+    add(v, data);
+    return v;
+  }
+  void mcs(uint16_t channel, const Bytes& payload, uint16_t flags = 0) { mcs_raw(channel, protect(payload, flags)); }
+  void mcs_raw(uint16_t channel, const Bytes& payload) {
     Bytes m = {26 << 2};
     be16(m, 1);   // initiator: the server's MCS user
     be16(m, channel);
@@ -297,6 +668,18 @@ struct RdpServer final : fakenet::IPeer {
     Bytes update = {code};
     le16(update, uint32_t(data.size()));
     add(update, data);
+    if (server_encrypts()) {   // (the FIPS information, the signature, the updates encrypted)
+      uint8_t padding = 0;
+      const Bytes signature = sec.encrypt(update, salted_out(), &padding);
+      Bytes tail;
+      if (sec.fips()) le16(tail, 0x10), tail.push_back(1), tail.push_back(padding);
+      add(tail, signature);
+      add(tail, update);
+      Bytes m = {uint8_t(0x80 | (salted_out() ? 0x40 : 0))};
+      be16(m, 0x8000 | uint32_t(tail.size() + 3));
+      add(m, tail);
+      return emit(m);
+    }
     Bytes m = {0x00};
     be16(m, 0x8000 | uint32_t(update.size() + 3));
     add(m, update);
@@ -324,7 +707,10 @@ struct RdpServer final : fakenet::IPeer {
 
   bool on_data(const Bytes& data, Bytes& out) override {
     end->out = &out;
-    if (!secure) {
+    if (rdp) {   // (Standard RDP Security: no TLS)
+      add(stream, data);
+      take_apart();
+    } else if (!secure) {
       add(plain, data);
       if (plain.size() >= 4 && plain.size() >= size_t((plain[2] << 8) | plain[3])) {
         connection_request(plain);
@@ -335,6 +721,12 @@ struct RdpServer final : fakenet::IPeer {
       tls.poll();
       if (tls.state == vpntest::TlsServer::State::Failed) error("TLS: " + tls.failure);
       if (tls.state == vpntest::TlsServer::State::Open) results.tls_done = true;
+      if (rdstls && !rdstls_caps && tls.state == vpntest::TlsServer::State::Open) {   // RDSTLS Capabilities (2.2.17.1)
+        Bytes caps;
+        le16(caps, 1), le16(caps, 1), le16(caps, 1), le16(caps, 1);
+        tls.send(caps.data(), caps.size());
+        rdstls_caps = true;
+      }
       add(stream, tls.app_in);
       tls.app_in.clear();
       take_apart();
@@ -346,28 +738,48 @@ struct RdpServer final : fakenet::IPeer {
 
   void connection_request(const Bytes& m) {
     // TPKT, X.224 CR (LI, E0, dst, src, class), the cookie line, the RDP_NEG_REQ.
+    index = results.connections++;
+    if (std::find(config.fail_connections.begin(), config.fail_connections.end(), index) != config.fail_connections.end()) {
+      closing = true;
+      return;
+    }
     if (m.size() < 11 || m[5] != 0xE0) return error("no X.224 Connection Request");
     std::string text(m.begin() + 11, m.end());
     const size_t crlf = text.find("\r\n");
+    results.cookie.clear();
+    results.routing_token.clear();
     if (text.rfind("Cookie: mstshash=", 0) == 0 && crlf != std::string::npos) results.cookie = text.substr(17, crlf - 17);
-    if (m.size() >= 8 && m[m.size() - 8] == 1) results.requested_protocols = get32(&m[m.size() - 4]);
+    else if (crlf != std::string::npos && crlf + 2 + 8 == text.size()) results.routing_token = text.substr(0, crlf);   // (a routing token, 2.2.1.1)
+    const bool asked = m.size() >= 8 && m[m.size() - 8] == 1;
+    const uint32_t requested = asked ? get32(&m[m.size() - 4]) : 0;
+    if (asked) results.requested_protocols = requested;
+    // SSL_NOT_ALLOWED_BY_SERVER, until the client asks for Standard RDP Security alone.
+    const bool refuse = config.negotiation_failure && !(config.negotiation_failure == 2 && asked && requested == 0);
+    selected = config.negotiation_failure == 2 || config.no_negotiation ? 0 : config.select;
     Bytes cc = {0x00, 0xD0, 0, 0, 0x12, 0x34, 0};
-    if (config.negotiation_failure) {
+    if (refuse) {
       add(cc, {3, 0, 8, 0});
       le32(cc, uint32_t(config.negotiation_failure));
     } else if (!config.no_negotiation) {
+      if (selected && !(requested & selected)) return error("the client did not offer the protocol the server picks");
       add(cc, {2, 0x1F, 8, 0});
-      le32(cc, config.select);
+      le32(cc, selected);
     }
     cc[0] = uint8_t(cc.size() - 1);
     Bytes v = {3, 0};
     be16(v, uint32_t(cc.size() + 4));
     add(v, cc);
     add(*end->out, v);
-    if (config.negotiation_failure || config.no_negotiation) {
+    if (refuse) {
       closing = true;
       return;
     }
+    if (selected == 0) {   // Standard RDP Security
+      if (config.negotiation_failure == 2 && requested != 0) return error("the client offered more than Standard RDP Security after the server refused TLS");
+      rdp = true;
+      return;
+    }
+    rdstls = selected == 4;
     secure = true;
     nla = config.select == 2 || config.select == 8;
     if (nla) {
@@ -378,6 +790,30 @@ struct RdpServer final : fakenet::IPeer {
 
   void take_apart() {
     while (!closing && !stream.empty()) {
+      if (rdstls && !rdstls_done) {   // the Authentication Request with Password Credentials (2.2.17.2)
+        size_t at = 6;
+        Bytes fields[4];
+        for (Bytes& field : fields) {
+          if (stream.size() < at + 2) return;
+          const size_t n = get16(&stream[at]);
+          if (stream.size() < at + 2 + n) return;
+          field.assign(stream.begin() + long(at) + 2, stream.begin() + long(at + 2 + n));
+          at += 2 + n;
+        }
+        if (get16(&stream[0]) != 1 || get16(&stream[2]) != 2 || get16(&stream[4]) != 1) return error("not an RDSTLS Authentication Request");
+        stream.erase(stream.begin(), stream.begin() + long(at));
+        results.rdstls_guid = fields[0];
+        results.rdstls_user = from_utf16(fields[1].data(), fields[1].size());
+        results.rdstls_domain = from_utf16(fields[2].data(), fields[2].size());
+        results.rdstls_password = fields[3];
+        if (fields[1].size() < 2 || fields[1][fields[1].size() - 1] != 0 || fields[1][fields[1].size() - 2] != 0) return error("an RDSTLS user name without its zero");
+        Bytes response;
+        le16(response, 1), le16(response, 4), le16(response, 1), le32(response, config.rdstls_result);
+        tls.send(response.data(), response.size());
+        rdstls_done = results.rdstls_done = true;
+        if (config.rdstls_result) closing = true;
+        continue;
+      }
       if (nla && !nla_finished) {
         // One TSRequest (DER SEQUENCE).
         if (stream.size() < 2) return;
@@ -433,6 +869,27 @@ struct RdpServer final : fakenet::IPeer {
         if (stream.size() < length) return;
         Bytes pdu(stream.begin(), stream.begin() + length);
         stream.erase(stream.begin(), stream.begin() + length);
+        if (encrypting() && exchanged) {   // (the FIPS information, the signature, then numEvents and the events encrypted)
+          if (!(pdu[0] & 0x80)) return error("fast-path input that is not encrypted");
+          size_t at = header;
+          uint8_t padding = 0;
+          if (sec.fips()) {
+            if (pdu.size() < at + 4 || get16(&pdu[at]) != 0x10 || pdu[at + 2] != 1) return error("a fast-path input FIPS header that is not valid");
+            padding = pdu[at + 3];
+            at += 4;
+          }
+          if (pdu.size() < at + 8) return error("a short fast-path input PDU");
+          const Bytes signature(pdu.begin() + long(at), pdu.begin() + long(at) + 8);
+          Bytes data(pdu.begin() + long(at) + 8, pdu.end());
+          const bool salted = (pdu[0] & 0x40) != 0;
+          if (salted && !caps_sent) return error("the salted MAC before the capabilities said so");
+          results.client_salted |= salted;
+          if (!sec.decrypt(data, signature.data(), padding, salted)) return error("a fast-path input PDU whose MAC is wrong");
+          Bytes p(pdu.begin(), pdu.begin() + long(header));
+          add(p, data);
+          fast_path_input(p, header);
+          continue;
+        }
         fast_path_input(pdu, header);
       }
     }
@@ -466,7 +923,13 @@ struct RdpServer final : fakenet::IPeer {
         if (length & 0x80) length = ((length & 0x7F) << 8) | p[7], at = 8;
         else at = 7;
         if (p.size() != at + length) return error("an MCS length that does not match");
-        const Bytes data(p.begin() + at, p.end());
+        const Bytes raw(p.begin() + long(at), p.end());
+        if (encrypting() && !exchanged) {
+          if (channel != io) return error("data before the Security Exchange PDU");
+          return security_exchange(raw);
+        }
+        Bytes data;
+        if (!unwrap(raw, &data)) return;
         if (channel == io) return io_data(data);
         if (clip && channel == clip) return clipboard_data(data);
         return error("data on an unknown channel");
@@ -477,6 +940,100 @@ struct RdpServer final : fakenet::IPeer {
       default:
         return error("an unexpected MCS PDU");
     }
+  }
+
+  // A client PDU with Standard RDP Security: decrypted and its MAC checked. The Client Info and licensing PDUs keep a basic header in front.
+  bool unwrap(const Bytes& d, Bytes* out) {
+    if (!encrypting()) {
+      *out = d;
+      return true;
+    }
+    if (d.size() < 4) return error("a PDU without its security header"), false;
+    const uint32_t flags = get16(&d[0]);
+    if (!(flags & 0x0008)) {
+      if ((flags & 0x0080) && !config.license_encrypt) {   // (a licensing PDU in the clear, as the server did not ask for them encrypted)
+        *out = d;
+        return true;
+      }
+      return error("a client PDU that is not encrypted"), false;
+    }
+    if ((flags & 0x0080) && !config.license_encrypt) return error("an encrypted licensing PDU the server did not ask for"), false;
+    size_t at = 4;
+    uint8_t padding = 0;
+    if (sec.fips()) {
+      if (d.size() < 8 || get16(&d[4]) != 0x10 || d[6] != 1) return error("a FIPS security header that is not valid"), false;
+      padding = d[7];
+      at = 8;
+    }
+    if (d.size() < at + 8) return error("a short security header"), false;
+    const bool salted = (flags & 0x0800) != 0;
+    if (salted && !caps_sent) return error("the salted MAC before the capabilities said so"), false;
+    results.client_salted |= salted;
+    Bytes data(d.begin() + long(at) + 8, d.end());
+    if (!sec.decrypt(data, &d[at], padding, salted)) return error("a client PDU whose MAC is wrong"), false;
+    out->clear();
+    if (flags & (0x0040 | 0x0080)) le16(*out, flags & ~0x0808u), le16(*out, 0);
+    add(*out, data);
+    return true;
+  }
+
+  // The Security Exchange PDU (2.2.1.10): the client random, little-endian, encrypted with the server's key and followed by 8 zero bytes.
+  void security_exchange(const Bytes& d) {
+    if (d.size() < 8 || get16(&d[0]) != (0x0001 | 0x0200) || get16(&d[2]) != 0) return error("no Security Exchange PDU");
+    const size_t k = license_key->parts.modulus.size();
+    if (get32(&d[4]) != k + 8 || d.size() != 8 + k + 8) return error("a Security Exchange PDU of the wrong length");
+    if (!std::all_of(d.end() - 8, d.end(), [](uint8_t b) { return b == 0; })) return error("the Security Exchange PDU's padding is not zero");
+    Bytes ciphertext(k), plaintext(k);
+    for (size_t i = 0; i < k; ++i) ciphertext[i] = d[8 + k - 1 - i];
+    const int64_t got = crypto::rsa_decrypt(crypto::RsaEncryption::None, crypto::HashKind::Sha1, ConstByteView(), license_key->parts,
+                                            ConstByteView(ciphertext.data(), k), ByteView(plaintext.data(), k));
+    if (got != int64_t(k)) return error("the client random does not decrypt");
+    for (size_t i = 0; i + 32 < k; ++i)
+      if (plaintext[i]) return error("the client random is not 32 bytes");
+    for (size_t i = 0; i < 32; ++i) sec_client_random[i] = plaintext[k - 1 - i];
+    sec.setup(config.method, sec_client_random, sec_server_random);
+    exchanged = results.exchange_ok = true;
+  }
+
+  void record() {
+    results.enc_total = sec.enc_total, results.dec_total = sec.dec_total;
+    results.enc_updates = sec.enc_updates, results.dec_updates = sec.dec_updates;
+  }
+
+  void send_redirect() {
+    const Config::Redirect& r = config.redirect;
+    const Bytes p = redirection_packet(r, pki.server_der);
+    if (r.standard_form) return mcs(io, p, 0x0400);   // (2.2.13.2.1: behind the security header, encrypted)
+    Bytes b = {0, 0};
+    add(b, p);
+    share_control(10, b);                            // (2.2.13.3.1)
+  }
+
+  void after_licensing() {
+    if (config.arc_reject && index > 0) share_data(50, {0, 0, 0, 0});   // the Auto-Reconnect Status PDU: the cookie was not taken
+    if (config.redirect.enabled && !config.redirect.after_activation) {
+      send_redirect();
+      closing = true;
+      return;
+    }
+    demand_active(800, 600);
+  }
+
+  void logon_notifications() {
+    // TS_LOGON_INFO_VERSION_2 (the session's identifier), then TS_LOGON_INFO_EXTENDED with the auto-reconnect cookie.
+    Bytes v2;
+    le32(v2, 1), le16(v2, 1), le32(v2, 18), le32(v2, config.session_id);
+    const Bytes domain = cat(utf16("CORP"), {0, 0}), user = cat(utf16("alice"), {0, 0});
+    le32(v2, uint32_t(domain.size())), le32(v2, uint32_t(user.size()));
+    add(v2, Bytes(558, 0)), add(v2, domain), add(v2, user);
+    share_data(38, v2);
+    if (config.arc_reject && index > 0) return;
+    Bytes ex;
+    le32(ex, 3), le16(ex, 38), le32(ex, 1), le32(ex, 28);
+    le32(ex, 28), le32(ex, 1), le32(ex, config.session_id);
+    for (int i = 0; i < 16; ++i) ex.push_back(uint8_t(0xA0 + i));   // ArcRandomBits
+    add(ex, Bytes(570, 0));
+    share_data(38, ex);
   }
 
   void connect_initial(const Bytes& p) {
@@ -494,8 +1051,10 @@ struct RdpServer final : fakenet::IPeer {
       const uint32_t type = get16(&p[b]), n = get16(&p[b + 2]);
       if (n < 4 || b + n > p.size()) return error("a client data block of the wrong length");
       if (type == 0xC001) {
-        core = get16(&p[b + 8]) >= 200 && get16(&p[b + 10]) >= 200 && n >= 216 && get32(&p[b + 212]) == config.select;
+        core = get16(&p[b + 8]) >= 200 && get16(&p[b + 10]) >= 200 && n >= 216 && get32(&p[b + 212]) == selected;
       }
+      if (type == 0xC002 && n >= 12) results.client_methods = get32(&p[b + 4]);
+      if (type == 0xC004 && n >= 12) results.cluster_flags = get32(&p[b + 4]), results.cluster_session = get32(&p[b + 8]);
       if (type == 0xC003) {
         channels = int(get32(&p[b + 4]));
         if (channels != 1 || std::string(p.begin() + long(b) + 8, p.begin() + long(b) + 15) != "cliprdr") return error("not the clipboard channel");
@@ -503,11 +1062,21 @@ struct RdpServer final : fakenet::IPeer {
       b += n;
     }
     if (!core) return error("no valid client core data");
+    if (results.client_methods != (rdp ? 0x1Bu : 0u)) return error("the wrong encryption methods in the client security data");
     clip = channels ? 1004 : 0;
-    // Server data: SC_CORE, SC_SECURITY (no encryption), SC_NET.
+    // Server data: SC_CORE, SC_SECURITY (with Standard RDP Security: the method, the level, the server random and the certificate), SC_NET.
     Bytes blocks;
-    le16(blocks, 0x0C01), le16(blocks, 16), le32(blocks, 0x00080004), le32(blocks, config.select), le32(blocks, 0);
-    le16(blocks, 0x0C02), le16(blocks, 12), le32(blocks, 0), le32(blocks, 0);
+    le16(blocks, 0x0C01), le16(blocks, 16), le32(blocks, 0x00080004), le32(blocks, selected), le32(blocks, 0);
+    if (encrypting()) {
+      random.fill(ByteView(sec_server_random.data(), 32));
+      const Bytes cert = config.x509 ? x509_chain(*license_key) : proprietary_certificate(*license_key);
+      Bytes s;
+      le32(s, config.method), le32(s, config.level), le32(s, 32), le32(s, uint32_t(cert.size()));
+      add(s, sec_server_random), add(s, cert);
+      le16(blocks, 0x0C02), le16(blocks, uint32_t(s.size() + 4)), add(blocks, s);
+    } else {
+      le16(blocks, 0x0C02), le16(blocks, 12), le32(blocks, rdp ? config.method : 0), le32(blocks, rdp ? config.level : 0);
+    }
     le16(blocks, 0x0C03), le16(blocks, uint32_t(8 + 2 * channels + (channels & 1 ? 2 : 0))), le16(blocks, io), le16(blocks, uint32_t(channels));
     if (channels) le16(blocks, clip), le16(blocks, 0);
     Bytes ccr = {0x14, 0x76, 0x0A, 0x01, 0x01, 0x00, 0x01, 0xC0, 0x00, 'M', 'c', 'D', 'n'};
@@ -575,58 +1144,56 @@ struct RdpServer final : fakenet::IPeer {
   void client_info(const Bytes& d) {
     if (d.size() < 26) return error("a short Client Info PDU");
     const uint32_t flags = get32(&d[8]);
-    const uint32_t cb_domain = get16(&d[12]), cb_user = get16(&d[14]), cb_password = get16(&d[16]);
+    const uint32_t cb_domain = get16(&d[12]), cb_user = get16(&d[14]), cb_password = get16(&d[16]), cb_shell = get16(&d[18]), cb_dir = get16(&d[20]);
     size_t at = 22;
-    if (at + cb_domain + 2 + cb_user + 2 + cb_password + 2 > d.size()) return error("a Client Info PDU with the wrong lengths");
+    if (at + cb_domain + 2 + cb_user + 2 + cb_password + 2 + cb_shell + 2 + cb_dir + 2 > d.size()) return error("a Client Info PDU with the wrong lengths");
     results.info_domain = from_utf16(&d[at], cb_domain);
     at += cb_domain + 2;
     results.info_user = from_utf16(&d[at], cb_user);
     at += cb_user + 2;
     results.info_password = from_utf16(&d[at], cb_password);
+    results.info_password_raw.assign(d.begin() + long(at), d.begin() + long(at + cb_password));
+    at += cb_password + 2 + cb_shell + 2 + cb_dir + 2;
     results.info_ok = (flags & 0x10) && (flags & 0x00020000);
+    // TS_EXTENDED_INFO_PACKET: the address, the directory, the time zone, the session, the performance flags, the auto-reconnect cookie.
+    if (at + 4 > d.size()) return error("a Client Info PDU without the extended information");
+    at += 4 + get16(&d[at + 2]);
+    if (at + 2 > d.size()) return error("a short extended information");
+    at += 2 + get16(&d[at]);
+    at += 172 + 8;
+    if (at + 2 > d.size()) return error("a short extended information");
+    const uint32_t cb_cookie = get16(&d[at]);
+    at += 2;
+    if (at + cb_cookie != d.size()) return error("the extended information's length does not match");
+    if (cb_cookie) {
+      ++results.arc_seen;
+      // ARC_CS_PRIVATE_PACKET (2.2.4.3): HMAC-MD5 over the client random (zeros with TLS), keyed with ArcRandomBits.
+      uint8_t arc_random[16], verifier[16];
+      for (int i = 0; i < 16; ++i) arc_random[i] = uint8_t(0xA0 + i);
+      const Bytes cr = encrypting() ? sec_client_random : Bytes(32, 0);
+      crypto::hmac(crypto::HashKind::Md5, ConstByteView(arc_random, 16), ConstByteView(cr.data(), 32), verifier);
+      if (cb_cookie == 28 && get32(&d[at]) == 28 && get32(&d[at + 4]) == 1 && get32(&d[at + 8]) == config.session_id && memcmp(&d[at + 12], verifier, 16) == 0)
+        ++results.arc_ok;
+    }
     // Licensing.
-    if (config.licensing == Licensing::Skip) return demand_active(800, 600);
+    if (config.licensing == Licensing::Skip) return after_licensing();
     if (config.licensing == Licensing::ValidClient) {
       Bytes alert = {0xFF, 0x83, 16, 0};
       le32(alert, 7);   // STATUS_VALID_CLIENT
       le32(alert, 2);   // ST_NO_TRANSITION
       le16(alert, 4), le16(alert, 0);
       license(alert);
-      return demand_active(800, 600);
+      return after_licensing();
     }
     in_licensing = true;
     license_request();
   }
 
-  void license(const Bytes& message) {
-    Bytes m;
-    le16(m, 0x0080);
-    le16(m, 0);
-    add(m, message);
-    mcs(io, m);
-  }
+  void license(const Bytes& message) { mcs(io, message, uint16_t(0x0080 | (encrypting() && config.license_encrypt ? 0x0200 : 0))); }
 
   void license_request() {
     random.fill(ByteView(server_random, 32));
-    // A proprietary certificate with the RSA key (2.2.1.4.3.1).
-    const ConstByteView n = license_key->parts.modulus, e = license_key->parts.exponent;
-    Bytes key;
-    le32(key, 0x31415352);
-    le32(key, uint32_t(n.size() + 8));
-    le32(key, uint32_t(n.size() * 8));
-    le32(key, uint32_t(n.size() - 1));
-    uint32_t exponent = 0;
-    for (uint8_t b : e) exponent = (exponent << 8) | b;
-    le32(key, exponent);
-    for (size_t i = 0; i < n.size(); ++i) key.push_back(n[n.size() - 1 - i]);
-    add(key, Bytes(8, 0));
-    Bytes cert;
-    le32(cert, 0x80000001);   // version 1, temporary (as a server that made its own key says)
-    le32(cert, 1), le32(cert, 1);
-    le16(cert, 6), le16(cert, uint32_t(key.size()));
-    add(cert, key);
-    le16(cert, 8), le16(cert, 72);
-    add(cert, Bytes(72, 0x5A));   // (the signature with Microsoft's published key: the client does not check it)
+    const Bytes cert = proprietary_certificate(*license_key);
     Bytes m = {0x01, 0x83, 0, 0};
     add(m, Bytes(server_random, server_random + 32));
     le32(m, 0x00060000);   // ProductInfo
@@ -724,7 +1291,7 @@ struct RdpServer final : fakenet::IPeer {
       license(l);
       results.license_done = true;
       in_licensing = false;
-      return demand_active(800, 600);
+      return after_licensing();
     }
     error("an unexpected licensing PDU");
   }
@@ -763,6 +1330,7 @@ struct RdpServer final : fakenet::IPeer {
     add(m, caps);
     le32(m, 0);   // sessionId
     share_control(1, m);
+    caps_sent = true;
   }
 
   void confirm_active(const Bytes& d) {
@@ -806,6 +1374,13 @@ struct RdpServer final : fakenet::IPeer {
     share_data(20, granted);
     share_data(40, {0, 0, 0, 0, 3, 0, 4, 0});
     ++activations;
+    if (config.arc && activations == 1) logon_notifications();
+    if (config.redirect.enabled && config.redirect.after_activation && activations == 1) send_redirect();
+    if (index < config.drop_connections) {   // (the connection breaks: no error info, no ultimatum)
+      record();
+      closing = true;
+      return;
+    }
     if (config.reactivate && activations == 1) {
       share_control(6, {0, 0, 0, 0, 1, 0, 0});   // Deactivate All (shareId, lengthSourceDescriptor, source)
       return demand_active(1024, 768);
@@ -863,7 +1438,7 @@ struct RdpServer final : fakenet::IPeer {
           clipboard(4, 0, {13, 0, 0, 0});
           return;
         }
-        if (!exercised) exercise();
+        if (!exercised) config.flood ? flood() : exercise();
         return;
       case 3:   // Format List Response
         if (msg_flags != 1) return error("the client refused the format list");
@@ -913,6 +1488,21 @@ struct RdpServer final : fakenet::IPeer {
     session->set_visible(true);
   }
 
+  // More than 4096 packets each way: the keys are updated in both directions.
+  void flood() {
+    exercised = true;
+    for (int i = 0; i < 4200; ++i) fast_path(3, {});   // (Synchronize updates)
+    Bytes bitmap;   // one pixel at 200,100 after the update
+    le16(bitmap, 1), le16(bitmap, 1);
+    le16(bitmap, 200), le16(bitmap, 100), le16(bitmap, 200), le16(bitmap, 100), le16(bitmap, 1), le16(bitmap, 1), le16(bitmap, 32), le16(bitmap, 0), le16(bitmap, 4);
+    add(bitmap, {0x11, 0x22, 0x33, 0});
+    fast_path(1, bitmap);
+    flood_keys();
+  }
+  void flood_keys() {
+    for (int i = 0; i < 2000; ++i) session->key(0x04, true, 0), session->key(0x04, false, 0);
+  }
+
   void fast_path_input(const Bytes& p, size_t header) {
     uint32_t count = (p[0] >> 2) & 0x0F;
     size_t at = header;
@@ -925,6 +1515,12 @@ struct RdpServer final : fakenet::IPeer {
         case 0:   // scancode
           snprintf(b, sizeof b, "key %02X%s%s%s", p[at], flags & 1 ? " up" : " down", flags & 2 ? " ext" : "", flags & 4 ? " ext1" : "");
           at += 1;
+          if (config.flood) {
+            const int keys = ++results.flood_keys;
+            if (keys == 4000) flood_keys();
+            if (keys == 8000) finish();
+            continue;
+          }
           break;
         case 1:
         case 2:
@@ -955,6 +1551,7 @@ struct RdpServer final : fakenet::IPeer {
   }
 
   void finish() {
+    record();
     if (config.final_error) {
       Bytes e;
       le32(e, config.final_error);
@@ -968,7 +1565,13 @@ struct Host final : ISessionHost {
   std::vector<std::pair<std::string, std::string>> answers;   // (user, password) for each question
   int asked = 0, identity_asked = 0, changes = 0;
   bool asked_failed = false;
-  void session_changed() override { ++changes; }
+  bool accept_identity = false, key_only = false, saw_reconnecting = false;
+  std::vector<std::string> identity_hosts;
+  RemoteSession* session = nullptr;
+  void session_changed() override {
+    ++changes;
+    if (session && session->state() == SessionState::Reconnecting) saw_reconnecting = true;
+  }
   bool ask_credentials(CredentialFields, bool failed, Credentials* credentials) override {
     asked_failed |= failed;
     if (size_t(asked) >= answers.size()) {
@@ -978,9 +1581,11 @@ struct Host final : ISessionHost {
     const auto& a = answers[size_t(asked++)];
     return credentials->user.assign(StringView(a.first.data(), a.first.size())) && credentials->password.assign(StringView(a.second.data(), a.second.size()));
   }
-  bool ask_identity(const IdentityQuestion&) override {
+  bool ask_identity(const IdentityQuestion& q) override {
     ++identity_asked;
-    return false;
+    key_only |= q.key_only;
+    identity_hosts.emplace_back(q.host.data(), q.host.size());
+    return accept_identity;
   }
 };
 
@@ -999,6 +1604,9 @@ struct Run {
   RemoteCursor* cursor = nullptr;
   uint32_t cursor_w = 0, cursor_h = 0, cursor_hot = 0;
   bool cursor_hidden = true, have_cursor = false, bell = false;
+  std::vector<std::pair<std::string, Config>> extra;   // more servers: "host:port" and how they behave
+  std::vector<std::string> connects;
+  uint32_t session_id = 0, redirections = 0, reconnections = 0, method = 0, level = 0;
 };
 
 RsaKey* g_rsa = nullptr;
@@ -1021,6 +1629,16 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
       server->license_key = g_rsa;
       return std::unique_ptr<fakenet::IPeer>(std::move(server));
     });
+    for (const auto& e : run.extra) {
+      const Config* c = &e.second;
+      net.serve(e.first, [&run, &session, c]() {
+        auto server = std::make_unique<RdpServer>(run.a, run.pki, *c, run.results);
+        server->session = session.get();
+        server->license_key = g_rsa;
+        return std::unique_ptr<fakenet::IPeer>(std::move(server));
+      });
+    }
+    run.host.session = session.get();
     SessionSettings settings;
     settings.host = "rdp.test";
     settings.user = user;
@@ -1071,10 +1689,32 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
     run.cursor_h = cursor.height;
     run.cursor_hidden = cursor.hidden;
     run.cursor_hot = cursor.hot_x * 100 + cursor.hot_y;
+    const RdpSession* rdp = static_cast<const RdpSession*>(session.get());
+    run.session_id = rdp->session_id();
+    run.redirections = rdp->redirection_count();
+    run.reconnections = rdp->reconnection_count();
+    run.method = rdp->encryption_method();
+    run.level = rdp->encryption_level();
+    run.connects = net.connects;
+    run.host.session = nullptr;
   }
 }
 
 uint32_t pixel(const Run& r, uint32_t x, uint32_t y) { return x < r.width && y < r.height ? r.pixels[size_t(y) * r.width + x] : 0xDEADBEEF; }
+
+// The input of the exercise, in order.
+bool input_as_expected(const Results& r) {
+  const std::vector<std::string> expected = {
+      "key 1E down", "key 1E up", "key 1D down ext1", "key 45 down", "key 4B down ext", "mouse 0800 5,6", "mouse 9000 5,6", "mouse 1000 5,6",
+      "mousex 8001 1023,0", "mouse 0388 5,6", "unicode D83D down", "unicode D83D up", "unicode DE00 down", "unicode DE00 up",
+      "key 1D down", "key 38 down", "key 53 down ext", "key 53 up ext", "key 38 up", "key 1D up", "sync 5", "refresh 0,0-1023,767", "hide", "show"};
+  std::vector<std::string> got;
+  for (const auto& e : r.input)
+    if (e.rfind("slow input", 0) != 0) got.push_back(e);
+  if (got != expected)
+    for (size_t i = 0; i < got.size(); ++i) printf("  input %zu: %s\n", i, got[i].c_str());
+  return got == expected;
+}
 
 void test_full_session() {
   Run run;
@@ -1106,17 +1746,7 @@ void test_full_session() {
   // The clipboard both ways.
   CHECK(run.clipboard == "h\xC3\xA9llo\nworld");
   CHECK(r.clipboard_from_client == "local\r\ntext");
-  // The input, in order.
-  const std::vector<std::string> expected = {
-      "key 1E down", "key 1E up", "key 1D down ext1", "key 45 down", "key 4B down ext", "mouse 0800 5,6", "mouse 9000 5,6", "mouse 1000 5,6",
-      "mousex 8001 1023,0", "mouse 0388 5,6", "unicode D83D down", "unicode D83D up", "unicode DE00 down", "unicode DE00 up",
-      "key 1D down", "key 38 down", "key 53 down ext", "key 53 up ext", "key 38 up", "key 1D up", "sync 5", "refresh 0,0-1023,767", "hide", "show"};
-  std::vector<std::string> got;
-  for (const auto& e : r.input)
-    if (e.rfind("slow input", 0) != 0) got.push_back(e);
-  CHECK(got == expected);
-  if (got != expected)
-    for (size_t i = 0; i < got.size(); ++i) printf("  input %zu: %s\n", i, got[i].c_str());
+  CHECK(input_as_expected(r));
   CHECK(run.a.live == 0);
 }
 
@@ -1263,13 +1893,14 @@ void test_refusals() {
     run_session(run, config);
     CHECK(run.error == SessionError::Unsupported && run.detail.find("Network Level Authentication") != std::string::npos);
   }
-  {
+  {   // A server of Standard RDP Security whose key the user does not accept.
     Run run;
     run.pki.make("rdp.test", run.random);
     Config config;
     config.no_negotiation = true;
     run_session(run, config);
-    CHECK(run.error == SessionError::Unsupported && run.detail.find("Standard RDP Security") != std::string::npos);
+    CHECK(run.host.identity_asked == 1 && run.host.key_only && run.error == SessionError::IdentityRejected);
+    CHECK(!run.results.exchange_ok && run.a.live == 0);
   }
   {   // An error info the user did not cause ends the session as a refusal, with the server's reason.
     Run run;
@@ -1317,6 +1948,609 @@ void test_damage() {
   printf("  %d damaged sessions over %d messages\n", runs, messages);
 }
 
+// --- Standard RDP Security ----------------------------------------------------------------------------------------------------------
+
+Bytes bytes_of(const std::string& s) { return Bytes(s.begin(), s.end()); }
+ConstByteView view(const Bytes& v) { return ConstByteView(v.data(), v.size()); }
+
+// A whole session with Standard RDP Security, the key accepted by the user.
+void check_standard(Run& run, Config config, const char* security, bool exercise = true) {
+  run.pki.make("rdp.test", run.random);
+  run.host.accept_identity = true;
+  config.exercise = exercise;
+  config.reactivate = exercise;
+  run_session(run, config);
+  const Results& r = run.results;
+  if (!r.error.empty()) printf("  server (method %x): %s\n", config.method, r.error.c_str());
+  CHECK(r.error.empty());
+  CHECK(!r.tls_done && r.exchange_ok == (config.method != 0));
+  CHECK(run.security == security);
+  if (run.security != security) printf("  security: %s (%s)\n", run.security.c_str(), run.detail.c_str());
+  CHECK(run.host.identity_asked == (config.method ? 1 : 0) && run.host.key_only == (config.method != 0));
+  CHECK(config.method == 0 || run.host.identity_hosts == std::vector<std::string>{"rdp.test"});
+  CHECK(run.method == config.method && run.level == config.level);
+  CHECK(r.client_methods == 0x1B);
+  CHECK(r.info_ok && r.info_user == "alice" && r.info_domain == "CORP" && r.info_password == "S3cret!");
+  CHECK(run.error == SessionError::None && run.detail == "The user signed out.");
+  if (exercise) {
+    CHECK(r.confirm_actives == 2 && r.finalizations == 2 && r.confirm_ok);
+    CHECK(input_as_expected(r));
+    CHECK(run.clipboard == "h\xC3\xA9llo\nworld" && r.clipboard_from_client == "local\r\ntext");
+    CHECK(run.width == 1024 && run.height == 768);
+    CHECK(pixel(run, 10, 20) == 0xFF800000 && pixel(run, 13, 21) == 0xFF804030);
+    CHECK((pixel(run, 100, 50) & 0xFFF8FFFF) == 0xFFF80000);
+    CHECK(run.bell && run.have_cursor);
+    CHECK(r.client_salted == (config.method != 0 && config.method != 0x10));   // (the salted MAC once the capabilities said both ends do it)
+  }
+  CHECK(run.a.live == 0);
+}
+
+void test_standard_security() {
+  {   // A server of RDP 4 or 5: no negotiation response; RC4 40-bit
+    Run run;
+    Config c;
+    c.no_negotiation = true;
+    c.method = 0x01;
+    check_standard(run, c, "Standard RDP Security (RC4 40-bit)");
+  }
+  {   // SSL_NOT_ALLOWED_BY_SERVER: a second connection offers Standard RDP Security alone; RC4 56-bit
+    Run run;
+    Config c;
+    c.negotiation_failure = 2;
+    c.method = 0x08;
+    check_standard(run, c, "Standard RDP Security (RC4 56-bit)");
+    CHECK(run.results.connections == 2 && run.connects.size() == 2 && run.results.requested_protocols == 0);
+  }
+  {   // The server picks PROTOCOL_RDP from what was offered; RC4 128-bit
+    Run run;
+    Config c;
+    c.select = 0;
+    c.method = 0x02;
+    check_standard(run, c, "Standard RDP Security (RC4 128-bit)");
+    CHECK(run.results.requested_protocols == (1 | 2 | 8));
+  }
+  {   // FIPS (Triple DES, HMAC-SHA-1), the key in an X.509 chain
+    Run run;
+    Config c;
+    c.select = 0;
+    c.method = 0x10;
+    c.level = 4;
+    c.x509 = true;
+    check_standard(run, c, "Standard RDP Security (FIPS: Triple DES)");
+  }
+  {   // ENCRYPTION_LEVEL_LOW: only the client's PDUs are encrypted
+    Run run;
+    Config c;
+    c.select = 0;
+    c.level = 1;
+    check_standard(run, c, "Standard RDP Security (RC4 128-bit, only what this computer sends)");
+  }
+  {   // ENCRYPTION_METHOD_NONE: nothing is encrypted and there is no key to ask about
+    Run run;
+    Config c;
+    c.select = 0;
+    c.method = 0;
+    c.level = 0;
+    check_standard(run, c, "Standard RDP Security, not encrypted");
+  }
+  {   // The whole licensing exchange, its PDUs encrypted too (SEC_LICENSE_ENCRYPT_CS)
+    Run run;
+    Config c;
+    c.select = 0;
+    c.licensing = Licensing::Full;
+    c.license_encrypt = true;
+    check_standard(run, c, "Standard RDP Security (RC4 128-bit)", false);
+    CHECK(run.results.license_done && run.results.license_user == "alice");
+  }
+  {   // ...and in the clear with FIPS (the server did not say it takes them encrypted)
+    Run run;
+    Config c;
+    c.select = 0;
+    c.method = 0x10;
+    c.level = 3;
+    c.licensing = Licensing::Full;
+    check_standard(run, c, "Standard RDP Security (FIPS: Triple DES)", false);
+    CHECK(run.results.license_done);
+  }
+  {   // The user does not accept the key: nothing is sent with it
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c;
+    c.select = 0;
+    run_session(run, c);   // (the user refuses the key)
+    CHECK(run.host.identity_asked == 1 && run.error == SessionError::IdentityRejected && !run.results.exchange_ok);
+  }
+}
+
+// More than 4096 packets each way: both ends update their keys (5.3.7) and the session goes on.
+void test_key_updates() {
+  for (uint32_t method : {0x02u, 0x01u}) {
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.accept_identity = true;
+    Config c;
+    c.select = 0;
+    c.method = method;
+    c.flood = true;
+    c.reactivate = false;
+    run_session(run, c);
+    const Results& r = run.results;
+    if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+    CHECK(r.error.empty() && run.error == SessionError::None);
+    CHECK(r.flood_keys == 8000);
+    CHECK(r.enc_total > 4200 && r.dec_total > 8000 && r.enc_updates >= 1 && r.dec_updates >= 1);
+    CHECK(pixel(run, 200, 100) == 0xFF332211);
+    CHECK(run.a.live == 0);
+  }
+}
+
+// RdpSecurity's pieces against the ones written here from the specification, then both ends talking.
+void test_security_pieces() {
+  CounterRandom random;
+  auto fill = [&](Bytes& v) { random.fill(ByteView(v.data(), v.size())); };
+  for (int round = 0; round < 40; ++round) {
+    Bytes key(round % 2 ? 16 : 8), data(size_t(round * 13));
+    fill(key), fill(data);
+    uint8_t got[8];
+    RdpSecurity::mac(view(key), view(data), nullptr, got);
+    CHECK(Bytes(got, got + 8) == ServerSecurity::mac(key, data, nullptr));
+    const uint32_t count = uint32_t(round) * 1000;
+    RdpSecurity::mac(view(key), view(data), &count, got);
+    CHECK(Bytes(got, got + 8) == ServerSecurity::mac(key, data, &count));
+    for (uint32_t method : {0x01u, 0x08u, 0x02u}) {
+      Bytes initial(method == 0x02 ? 16 : 8), current(initial.size());
+      fill(initial), fill(current);
+      ServerSecurity::salt(initial, method), ServerSecurity::salt(current, method);
+      Bytes a = current, b = current;
+      ServerSecurity::update(a, initial, method);
+      RdpSecurity::update_key(view(initial), ByteView(b.data(), b.size()), method);
+      CHECK(a == b && a != current);
+    }
+    Bytes in(21);
+    fill(in);
+    uint8_t out[24];
+    RdpSecurity::fips_expand_key(in.data(), out);
+    CHECK(Bytes(out, out + 24) == ServerSecurity::fips_expand(in));
+  }
+  TestAllocator a;
+  for (uint32_t method : {0x01u, 0x08u, 0x02u, 0x10u}) {
+    Bytes cr(32), sr(32);
+    fill(cr), fill(sr);
+    RdpSecurity client;
+    CHECK(client.establish(method, view(cr), view(sr)));
+    ServerSecurity server;
+    server.setup(method, cr, sr);
+    bool ok = true;
+    for (uint32_t i = 0; i < 9000 && ok; ++i) {
+      const bool salted = method != 0x10 && (i & 1);
+      Bytes plain(i % 41);
+      fill(plain);
+      {   // client to server
+        ByteBuffer b(a);
+        uint8_t signature[8], padding = 0;
+        ok = ok && b.append(view(plain)) && client.encrypt(&b, 0, salted, signature, &padding);
+        Bytes wire(b.view().data(), b.view().data() + b.size());
+        ok = ok && wire.size() % (method == 0x10 ? 8 : 1) == 0 && server.decrypt(wire, signature, padding, salted) && wire == plain;
+      }
+      {   // server to client
+        Bytes data = plain;
+        uint8_t padding = 0;
+        const Bytes signature = server.encrypt(data, salted, &padding);
+        ByteBuffer b(a);
+        uint64_t length = 0;
+        ok = ok && b.append(view(data)) && client.decrypt(b.writable_view(), signature.data(), padding, salted, &length) && length == plain.size() &&
+             Bytes(b.view().data(), b.view().data() + length) == plain;
+      }
+    }
+    CHECK(ok);
+    CHECK(client.encrypted_count() == 9000 && client.decrypted_count() == 9000);
+    CHECK(method == 0x10 || (server.enc_updates == 2 && server.dec_updates == 2));
+    {   // A changed byte: the signature does not match
+      ByteBuffer b(a);
+      uint8_t signature[8], padding = 0;
+      CHECK(b.append(text_bytes("sixteen bytes!!!")) && client.encrypt(&b, 0, false, signature, &padding));
+      Bytes wire(b.view().data(), b.view().data() + b.size());
+      wire[3] ^= 0x20;
+      CHECK(!server.decrypt(wire, signature, padding, false));
+      Bytes data = bytes_of("from the server");
+      const Bytes good = server.encrypt(data, false, &padding);
+      Bytes bad = good;
+      bad[0] ^= 1;
+      ByteBuffer c(a);
+      uint64_t length = 0;
+      CHECK(c.append(view(data)) && !client.decrypt(c.writable_view(), bad.data(), padding, false, &length));
+    }
+  }
+  CHECK(!RdpSecurity().establish(0x04, view(Bytes(32)), view(Bytes(32))));   // (not a method)
+  CHECK(a.live == 0);
+}
+
+// The parsers of the new PDUs: what they find, and truncated or with a bit flipped, they fail (or take it) without reading past the end.
+void test_parsers() {
+  TestAllocator a;
+  for (const Bytes& cert : {proprietary_certificate(*g_rsa), x509_chain(*g_rsa)}) {
+    ServerKey key;
+    CHECK(parse_server_certificate(view(cert), &key));
+    const ConstByteView n = g_rsa->parts.modulus;
+    CHECK(key.modulus_bytes == n.size() && memcmp(key.modulus, n.data(), n.size()) == 0 && key.exponent[1] == 0x01 && key.exponent[3] == 0x01);
+    CHECK(key.x509 == (cert[0] == 0x02));
+    for (size_t size = 0; size < cert.size(); ++size) {
+      ServerKey k;
+      CHECK(!parse_server_certificate(view(cert).first(size), &k));
+    }
+    for (size_t bit = 0; bit < cert.size() * 8; ++bit) {
+      Bytes damaged = cert;
+      damaged[bit / 8] ^= uint8_t(1u << (bit % 8));
+      ServerKey k;
+      (void)parse_server_certificate(view(damaged), &k);
+    }
+  }
+  {   // A Server Redirection Packet with every field.
+    RedirectSpec r;
+    r.flags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000;
+    r.session_id = 0x01020304;
+    r.address = "10.0.0.9", r.fqdn = "target.farm.test", r.netbios = "TARGET", r.tsv_url = "tsv://x", r.user = "bob", r.domain = "FARM";
+    r.addresses = {"10.0.0.9", "fe80::1"};
+    r.lb_info = bytes_of("Cookie: msts=1\r\n"), r.password = Bytes(40, 0x5A), r.guid = cat(utf16("ez5n2WaJ0kGtMY8ku8Bngg=="), {0, 0});
+    const Bytes der_cert = rsa_certificate(*g_rsa);
+    const Bytes p = redirection_packet(r, der_cert);
+    Redirection got(a);
+    CHECK(parse_redirection_packet(view(p), &got) == RedirectionParse::Ok);
+    CHECK(got.session_id == 0x01020304 && got.flags == r.flags);
+    CHECK(got.target_address.view().equals("10.0.0.9") && got.target_fqdn.view().equals("target.farm.test") && got.target_netbios.view().equals("TARGET"));
+    CHECK(got.tsv_url.view().equals("tsv://x") && got.user.view().equals("bob") && got.domain.view().equals("FARM"));
+    CHECK(got.target_addresses.count() == 2 && got.target_addresses[1].view().equals("fe80::1"));
+    CHECK(Bytes(got.load_balance_info.view().data(), got.load_balance_info.view().data() + got.load_balance_info.size()) == r.lb_info);
+    CHECK(Bytes(got.password.view().data(), got.password.view().data() + got.password.size()) == r.password);
+    CHECK(Bytes(got.guid.view().data(), got.guid.view().data() + got.guid.size()) == r.guid);
+    CHECK(Bytes(got.target_certificate.view().data(), got.target_certificate.view().data() + got.target_certificate.size()) == der_cert);
+    for (size_t size = 0; size < p.size(); ++size) {
+      Redirection t(a);
+      const RedirectionParse result = parse_redirection_packet(view(p).first(size), &t);
+      CHECK(size >= p.size() - 8 ? result == RedirectionParse::Ok : result == RedirectionParse::Malformed);   // (the Pad may be missing)
+    }
+    for (size_t bit = 0; bit < p.size() * 8; bit += 3) {
+      Bytes damaged = p;
+      damaged[bit / 8] ^= uint8_t(1u << (bit % 8));
+      Redirection t(a);
+      (void)parse_redirection_packet(view(damaged), &t);
+    }
+    Redirection copy(a);
+    CHECK(copy.assign(got) && copy.target_addresses.count() == 2 && copy.password.size() == 40);
+    // RDSTLS: the request from it, and the server's PDUs.
+    ByteBuffer request(a);
+    CHECK(rdstls_write_password_request(got, "bob", "FARM", &request));
+    Bytes want;
+    le16(want, 1), le16(want, 2), le16(want, 1), le16(want, uint32_t(r.guid.size())), add(want, r.guid);
+    const Bytes user = cat(utf16("bob"), {0, 0}), domain = cat(utf16("FARM"), {0, 0});
+    le16(want, uint32_t(user.size())), add(want, user), le16(want, uint32_t(domain.size())), add(want, domain), le16(want, 40), add(want, r.password);
+    CHECK(Bytes(request.view().data(), request.view().data() + request.size()) == want);
+  }
+  {
+    const Bytes caps = {1, 0, 1, 0, 1, 0, 1, 0}, response = {1, 0, 4, 0, 1, 0, 0x2E, 0x05, 0, 0};
+    uint32_t result = 0;
+    CHECK(rdstls_parse_capabilities(view(caps)) && rdstls_parse_response(view(response), &result) && result == 0x52E);
+    for (size_t size = 0; size < caps.size(); ++size) CHECK(!rdstls_parse_capabilities(view(caps).first(size)));
+    for (size_t size = 0; size < response.size(); ++size) CHECK(!rdstls_parse_response(view(response).first(size), &result));
+    Bytes other = caps;
+    other[2] = 2;
+    CHECK(!rdstls_parse_capabilities(view(other)));
+  }
+  {   // Save Session Info in its four forms.
+    Bytes logon;
+    le32(logon, 0), le32(logon, 10);
+    Bytes domain = cat(utf16("CORP"), {0, 0});
+    domain.resize(52, 0);
+    add(logon, domain), le32(logon, 12);
+    Bytes user = cat(utf16("alice"), {0, 0});
+    user.resize(512, 0);
+    add(logon, user), le32(logon, 0x1234);
+    Bytes v2;
+    le32(v2, 1), le16(v2, 1), le32(v2, 18), le32(v2, 0x5678), le32(v2, 10), le32(v2, 12), add(v2, Bytes(558, 0)), add(v2, cat(utf16("CORP"), {0, 0})),
+        add(v2, cat(utf16("alice"), {0, 0}));
+    Bytes plain;
+    le32(plain, 2), add(plain, Bytes(576, 0));
+    Bytes ex;
+    le32(ex, 3), le16(ex, 50), le32(ex, 3), le32(ex, 28), le32(ex, 28), le32(ex, 1), le32(ex, 0x9ABC);
+    for (int i = 0; i < 16; ++i) ex.push_back(uint8_t(i));
+    le32(ex, 8), le32(ex, 0xFFFFFFFE), le32(ex, 0x9ABC);   // LOGON_MSG_SESSION_CONTINUE and the session
+    const size_t ex_fields = ex.size();
+    add(ex, Bytes(570, 0));
+    const Bytes* forms[] = {&logon, &v2, &plain, &ex};
+    for (const Bytes* form : forms) {
+      LogonInfo info(a);
+      CHECK(parse_save_session_info(view(*form), &info) == LogonInfoParse::Ok);
+      if (form == &logon) CHECK(info.has_session_id && info.session_id == 0x1234 && info.user.view().equals("alice") && info.domain.view().equals("CORP"));
+      if (form == &v2) CHECK(info.has_session_id && info.session_id == 0x5678 && info.user.view().equals("alice") && info.domain.view().equals("CORP"));
+      if (form == &plain) CHECK(!info.has_session_id && !info.has_cookie);
+      if (form == &ex) {
+        CHECK(info.has_cookie && info.cookie.valid && info.cookie.logon_id == 0x9ABC && info.cookie.random[15] == 15);
+        CHECK(info.has_errors && info.error_type == 0xFFFFFFFE && info.has_session_id && info.session_id == 0x9ABC);
+        ByteBuffer packet(a);
+        const Bytes zeros(32, 0);
+        CHECK(write_arc_client_packet(info.cookie, view(zeros), &packet) && packet.size() == 28);
+        uint8_t verifier[16];
+        crypto::hmac(crypto::HashKind::Md5, ConstByteView(info.cookie.random, 16), view(zeros), verifier);
+        CHECK(memcmp(packet.view().data() + 12, verifier, 16) == 0 && get32(packet.view().data()) == 28 && get32(packet.view().data() + 8) == 0x9ABC);
+      }
+      const size_t needed = form == &plain ? 4 : form == &ex ? ex_fields : form->size();
+      for (size_t size = 0; size < form->size(); ++size) {
+        LogonInfo t(a);
+        const LogonInfoParse result = parse_save_session_info(view(*form).first(size), &t);
+        CHECK(size >= needed ? result == LogonInfoParse::Ok : result == LogonInfoParse::Malformed);
+      }
+      for (size_t bit = 0; bit < form->size() * 8; bit += 5) {
+        Bytes damaged = *form;
+        damaged[bit / 8] ^= uint8_t(1u << (bit % 8));
+        LogonInfo t(a);
+        (void)parse_save_session_info(view(damaged), &t);
+      }
+    }
+    Bytes other = plain;
+    other[0] = 4;
+    LogonInfo t(a);
+    CHECK(parse_save_session_info(view(other), &t) == LogonInfoParse::Malformed);
+  }
+  CHECK(a.live == 0);
+}
+
+// --- server redirection ---------------------------------------------------------------------------------------------------------------
+
+Config quiet() {
+  Config c;
+  c.reactivate = false;
+  c.exercise = false;
+  return c;
+}
+
+void test_redirection() {
+  const Bytes password = cat(utf16("pw2"), {0, 0});
+  {   // A broker (TLS, the enhanced form) sends the session to a target: its first address does not answer, the next does.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config broker = quiet();
+    RedirectSpec& r = broker.redirect;
+    r.enabled = true;
+    r.flags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x100 | 0x800 | 0x10000;
+    r.session_id = 42;
+    r.address = "nowhere.test", r.addresses = {"nowhere.test", "target.test"}, r.fqdn = "target.test";
+    r.lb_info = bytes_of("Cookie: msts=3640205228.15629.0000\r\n");
+    r.user = "bob", r.domain = "FARM", r.password = password;
+    run.extra = {{"target.test:3389", quiet()}};
+    run_session(run, broker);
+    const Results& s = run.results;
+    if (!s.error.empty()) printf("  server: %s\n", s.error.c_str());
+    CHECK(s.error.empty() && run.error == SessionError::None && run.detail == "The user signed out.");
+    CHECK(run.redirections == 1 && s.connections == 2);
+    CHECK(run.connects == (std::vector<std::string>{"rdp.test:3389", "nowhere.test:3389", "target.test:3389"}));
+    CHECK(s.routing_token == "Cookie: msts=3640205228.15629.0000" && s.cookie.empty());
+    CHECK(s.cluster_flags == (0x15u | 0x02u) && s.cluster_session == 42);
+    CHECK(s.info_user == "bob" && s.info_domain == "FARM" && s.info_password == "pw2");
+    CHECK(run.host.identity_asked == 0);   // (the target's certificate, for another name, is the one the broker named)
+    CHECK(run.session_id == 42 && run.security == "TLS 1.3");
+    CHECK(run.a.live == 0);
+  }
+  {   // Without the certificate in the packet the target's is a question (refused here).
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config broker = quiet();
+    broker.redirect.enabled = true;
+    broker.redirect.flags = 0x1;
+    broker.redirect.address = "target.test";
+    run.extra = {{"target.test:3389", quiet()}};
+    run_session(run, broker);
+    CHECK(run.host.identity_asked == 1 && run.host.identity_hosts == std::vector<std::string>{"target.test"} && run.error == SessionError::IdentityRejected);
+    CHECK(run.results.cluster_flags == 0x15u);   // (no session named)
+  }
+  for (uint32_t result : {0u, 0x52Eu}) {   // An encrypted password for the target: RDSTLS, and the password cookie in the Client Info PDU
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.accept_identity = true;
+    Config broker = quiet();
+    RedirectSpec& r = broker.redirect;
+    r.enabled = true;
+    r.flags = 0x1 | 0x4 | 0x8 | 0x10 | 0x4000 | 0x8000;
+    r.address = "target.test", r.user = "bob", r.domain = "FARM";
+    r.password = Bytes(62, 0);
+    for (size_t i = 0; i < 62; ++i) r.password[i] = uint8_t(i * 37 + 1);
+    add(r.password, {0, 0});
+    r.guid = cat(utf16("ez5n2WaJ0kGtMY8ku8Bngg=="), {0, 0});
+    Config target = quiet();
+    target.select = 4;
+    target.rdstls_result = result;
+    run.extra = {{"target.test:3389", target}};
+    run_session(run, broker);
+    const Results& s = run.results;
+    CHECK((s.requested_protocols & 4) && s.rdstls_done);
+    CHECK(s.rdstls_user == "bob" && s.rdstls_domain == "FARM" && s.rdstls_guid == r.guid && s.rdstls_password == r.password);
+    if (result == 0) {
+      if (!s.error.empty()) printf("  server: %s\n", s.error.c_str());
+      CHECK(s.error.empty() && run.error == SessionError::None && run.security == "TLS 1.3, RDSTLS");
+      CHECK(s.info_password_raw == Bytes(r.password.begin(), r.password.end() - 2));
+    } else {
+      CHECK(run.error == SessionError::AuthenticationFailed);
+    }
+    CHECK(run.a.live == 0);
+  }
+  {   // LB_NOREDIRECT: the session is where it should be and goes on.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.redirect.enabled = true;
+    c.redirect.after_activation = true;
+    c.redirect.flags = 0x80 | 0x2;
+    c.redirect.session_id = 7;
+    c.redirect.lb_info = bytes_of("token");
+    run_session(run, c);
+    CHECK(run.results.connections == 1 && run.redirections == 0 && run.session_id == 7 && run.error == SessionError::None);
+  }
+  {   // A broker that sends the session back to itself, again and again: a loop, ended after kMaxRedirections.
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.redirect.enabled = true;
+    c.redirect.flags = 0x2;
+    c.redirect.lb_info = bytes_of("again\r\n");
+    run_session(run, c);
+    CHECK(run.results.connections == int(RdpSession::kMaxRedirections) + 1 && run.redirections == RdpSession::kMaxRedirections);
+    CHECK(run.error == SessionError::ServerDenied && run.results.routing_token == "again");
+  }
+  {   // A target that wants a smart card: the real error
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.redirect.enabled = true;
+    c.redirect.flags = 0x1 | 0x40;
+    c.redirect.address = "target.test";
+    run_session(run, c);
+    CHECK(run.error == SessionError::Unsupported && run.detail.find("smart card") != std::string::npos && run.results.connections == 1);
+  }
+  {   // The standard security form: a broker of Standard RDP Security to a target of FIPS
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.accept_identity = true;
+    Config broker = quiet();
+    broker.select = 0;
+    broker.redirect.enabled = true;
+    broker.redirect.standard_form = true;
+    broker.redirect.flags = 0x1 | 0x4;
+    broker.redirect.address = "target.test";
+    broker.redirect.user = "bob";
+    Config target = quiet();
+    target.select = 0;
+    target.method = 0x10;
+    target.level = 4;
+    run.extra = {{"target.test:3389", target}};
+    run_session(run, broker);
+    if (!run.results.error.empty()) printf("  server: %s\n", run.results.error.c_str());
+    CHECK(run.results.error.empty() && run.error == SessionError::None && run.results.connections == 2);
+    CHECK(run.host.identity_hosts == (std::vector<std::string>{"rdp.test", "target.test"}) && run.host.key_only);
+    CHECK(run.results.info_user == "bob" && run.security == "Standard RDP Security (FIPS: Triple DES)");
+  }
+  for (bool same : {true, false}) {   // A TsvUrl in the routing token: the target confirms it, or names another and is not followed
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.accept_identity = true;
+    Config broker = quiet();
+    broker.redirect.enabled = true;
+    broker.redirect.flags = 0x1 | 0x2;
+    broker.redirect.address = "target.test";
+    broker.redirect.lb_info = bytes_of("tsv://MS Terminal Services Plugin.1.Farm1");
+    Config target = quiet();
+    target.redirect.enabled = true;
+    target.redirect.after_activation = true;
+    target.redirect.flags = 0x80 | 0x1000;
+    target.redirect.tsv_url = same ? "tsv://MS Terminal Services Plugin.1.Farm1" : "tsv://MS Terminal Services Plugin.1.Other";
+    run.extra = {{"target.test:3389", target}};
+    run_session(run, broker);
+    CHECK(run.results.routing_token == "tsv://MS Terminal Services Plugin.1.Farm1");
+    CHECK(same ? run.error == SessionError::None : run.error == SessionError::Protocol);
+  }
+}
+
+// --- automatic reconnection -------------------------------------------------------------------------------------------------------------
+
+void test_auto_reconnect() {
+  for (bool standard : {false, true}) {   // Dropped after the activation: reconnected, the cookie answered (over zeros with TLS)
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    run.host.accept_identity = true;
+    Config c = quiet();
+    c.arc = true;
+    c.drop_connections = 1;
+    if (standard) c.select = 0;
+    run_session(run, c);
+    const Results& r = run.results;
+    if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+    CHECK(r.error.empty() && run.error == SessionError::None && run.detail == "The user signed out.");
+    CHECK(r.connections == 2 && r.arc_seen == 1 && r.arc_ok == 1 && run.reconnections == 1);
+    CHECK(run.host.saw_reconnecting && run.session_id == 0x1234);
+    CHECK(run.host.identity_asked == (standard ? 1 : 0));   // (the key accepted once is accepted again in the session)
+    CHECK(run.a.live == 0);
+  }
+  {   // The first attempt fails; the next one, after a pause, works. (The host tests' kernel::sleep_us does not wait: the pauses are not timed here.)
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.arc = true;
+    c.drop_connections = 1;
+    c.fail_connections = {1};
+    run_session(run, c);
+    CHECK(run.error == SessionError::None && run.results.connections == 3 && run.results.arc_ok == 1 && run.reconnections == 2);
+  }
+  {   // The server does not take the cookie: the Auto-Reconnect Status PDU, the usual sign-in, and no reconnection when it drops again
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.arc = true;
+    c.arc_reject = true;
+    c.drop_connections = 2;
+    run_session(run, c);
+    CHECK(run.results.connections == 2 && run.results.arc_seen == 1 && run.reconnections == 1 && run.error == SessionError::None);
+  }
+  {   // The user signed out (error info): the session is over, not reconnected
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.arc = true;
+    run_session(run, c);
+    CHECK(run.results.connections == 1 && run.reconnections == 0 && run.detail == "The user signed out.");
+  }
+  {   // No cookie: a dropped connection ends the session
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.drop_connections = 1;
+    run_session(run, c);
+    CHECK(run.results.connections == 1 && run.reconnections == 0);
+  }
+  {   // Every attempt fails: the session ends after kMaxReconnectAttempts with the failure
+    Run run;
+    run.pki.make("rdp.test", run.random);
+    Config c = quiet();
+    c.arc = true;
+    c.drop_connections = 1;
+    c.fail_connections = {1, 2, 3, 4, 5};
+    run_session(run, c);
+    CHECK(run.results.connections == 1 + int(RdpSession::kMaxReconnectAttempts) && run.error == SessionError::ServerClosed);
+    CHECK(run.state == SessionState::Disconnected && run.a.live == 0);
+  }
+}
+
+// The damage runs again with Standard RDP Security (fewer of them): every damaged message is a MAC that does not match, or a PDU that
+// does not parse.
+void test_standard_damage() {
+  for (uint32_t method : {0x02u, 0x10u}) {
+    Run clean;
+    clean.pki.make("rdp.test", clean.random);
+    clean.host.accept_identity = true;
+    Config base;
+    base.select = 0;
+    base.method = method;
+    base.level = method == 0x10 ? 4 : 2;
+    run_session(clean, base);
+    const int messages = clean.results.messages_sent;
+    CHECK(messages > 20 && clean.error == SessionError::None);
+    int runs = 0;
+    for (int index = 0; index < messages; ++index)
+      for (int kind = 0; kind < 3; ++kind) {
+        if (method == 0x10 && kind != 1) continue;
+        Run run;
+        run.pki.make("rdp.test", run.random);
+        run.host.accept_identity = true;
+        Config config = base;
+        config.damage_index = index;
+        config.damage = Config::Damage(kind);
+        config.damage_seed = 7 + uint32_t(index);
+        run_session(run, config);
+        CHECK(run.state == SessionState::Disconnected);
+        CHECK(run.a.live == 0);
+        ++runs;
+      }
+    printf("  %d damaged sessions over %d messages (method %x)\n", runs, messages, method);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1337,6 +2571,20 @@ int main() {
   test_refusals();
   printf("damage\n");
   test_damage();
+  printf("security pieces\n");
+  test_security_pieces();
+  printf("parsers\n");
+  test_parsers();
+  printf("standard rdp security\n");
+  test_standard_security();
+  printf("key updates\n");
+  test_key_updates();
+  printf("redirection\n");
+  test_redirection();
+  printf("automatic reconnection\n");
+  test_auto_reconnect();
+  printf("standard rdp security damage\n");
+  test_standard_damage();
   if (g_failed) {
     printf("RdpTest: %d checks FAILED\n", g_failed);
     return 1;

@@ -208,6 +208,8 @@ RemoteSession::RemoteSession(allocators::IAllocator& allocator, Protocol protoco
       domain_(allocator),
       password_(allocator),
       client_name_(allocator),
+      target_host_(allocator),
+      accepted_(allocator),
       credentials_(allocator),
       framebuffer_(allocator),
       detail_(allocator),
@@ -467,6 +469,7 @@ void RemoteSession::set_visible(bool visible) {
 uint64_t RemoteSession::now_ms() const { return stack_ ? stack_->now_ms() : 0; }
 
 void RemoteSession::set_state(SessionState state) {
+  if (reconnecting_ && state != SessionState::Connected && state != SessionState::Disconnected) state = SessionState::Reconnecting;
   {
     kernel::ScopedMutex lock(mutex_);
     if (state_ == state || state_ == SessionState::Disconnected) return;
@@ -628,7 +631,7 @@ bool RemoteSession::open_connection() {
   if (!env_.network) [[unlikely]] return fail(SessionError::Unreachable, "no network");
   SharedPointer<ITcpSocket> socket;
   INetworkStack* stack = nullptr;
-  const filesystem::Status status = env_.network->connect(host_.view(), port_, kConnectTimeoutMs, &socket, &stack);
+  const filesystem::Status status = env_.network->connect(target_host(), target_port(), kConnectTimeoutMs, &socket, &stack);
   if (cancelled()) return fail(SessionError::Cancelled);
   if (status != filesystem::Status::Ok || !socket || !stack) return fail(status == filesystem::Status::OutOfMemory ? SessionError::OutOfMemory : SessionError::Unreachable);
   tcp_ = util::move(socket);
@@ -779,12 +782,14 @@ bool RemoteSession::start_tls(StringView scheme, void (*configure)(TlsConfig& co
   // The host as the certificate must name it: a name (also sent as SNI), or an address (RFC 6066 forbids SNI for those).
   Ipv4Address v4;
   Ipv6Address v6{};
-  const bool is_v4 = parse_ipv4(host_.view(), &v4);
-  StringView bare = host_.view();   // (an IPv6 address may come in brackets)
+  String host(allocator_);
+  if (!host.assign(target_host())) [[unlikely]] return fail(SessionError::OutOfMemory);
+  const bool is_v4 = parse_ipv4(host.view(), &v4);
+  StringView bare = host.view();   // (an IPv6 address may come in brackets)
   if (bare.size() >= 2 && bare[0] == '[' && bare[bare.size() - 1] == ']') bare = bare.substr(1, bare.size() - 2);
   const bool is_v6 = !is_v4 && parse_ipv6(bare, &v6);
   TlsConfig config;
-  config.server_name = is_v4 || is_v6 ? nullptr : host_.c_str();
+  config.server_name = is_v4 || is_v6 ? nullptr : host.c_str();
   config.verify_certificates = false;   // (checked below, where a certificate the roots do not vouch for can be put to the user)
   config.skip_hostname_check = true;
   config.trust = env_.roots;
@@ -819,17 +824,25 @@ bool RemoteSession::start_tls(StringView scheme, void (*configure)(TlsConfig& co
   crypto::CertStatus status = crypto::CertStatus::UntrustedRoot;
   if (env_.roots) status = crypto::verify_chain(certs, count, *env_.roots, options);
   if (status == crypto::CertStatus::Ok) return true;
-  // ...or the certificate accepted for this server before, or the user's word.
+  // ...or the certificate a trusted server named for this one...
   IdentityQuestion question;
-  question.host = host_.view();
-  question.port = port_;
-  question.protocol = protocol_;
+  crypto::hash(crypto::HashKind::Sha256, certs[0], question.fingerprint);
+  if (has_pin_ && crypto::equal_constant_time(pinned_, question.fingerprint, 32)) return true;
+  // ...or the certificate accepted for this server before, or the user's word.
   question.certificate = certs[0];
   question.status = status;
-  crypto::hash(crypto::HashKind::Sha256, certs[0], question.fingerprint);
+  return confirm_identity(scheme, question);
+}
+
+bool RemoteSession::confirm_identity(StringView scheme, IdentityQuestion& question) {
+  question.host = target_host();
+  question.port = target_port();
+  question.protocol = protocol_;
   String key(allocator_);
-  if (!key.assign(scheme) || !key.push_back(':') || !key.append(host_.view()) || !key.push_back(':') || !key.append_uint(port_)) [[unlikely]]
+  if (!key.assign(scheme) || !key.push_back(':') || !key.append(target_host()) || !key.push_back(':') || !key.append_uint(target_port())) [[unlikely]]
     return fail(SessionError::OutOfMemory);
+  for (const Accepted& a : accepted_.view())   // (asked and accepted in this session already: a reconnection, a redirection back)
+    if (a.key.view().equals(key.view()) && crypto::equal_constant_time(a.fingerprint, question.fingerprint, 32)) return true;
   if (env_.trust) {
     if (!env_.trust->ask_first(key.view())) [[unlikely]] return fail(SessionError::OutOfMemory);
     const HostTrust::Result result = env_.trust->check(key.view(), question.fingerprint);
@@ -839,7 +852,45 @@ bool RemoteSession::start_tls(StringView scheme, void (*configure)(TlsConfig& co
   }
   if (!host_iface_.ask_identity(question) || cancelled()) return fail(SessionError::IdentityRejected);
   if (env_.trust) (void)env_.trust->confirm(key.view());
+  Accepted accepted(allocator_);
+  if (accepted.key.assign(key.view())) {
+    for (int i = 0; i < 32; ++i) accepted.fingerprint[i] = question.fingerprint[i];
+    (void)accepted_.push_back(util::move(accepted));   // (if memory ran out the user is only asked again next time)
+  }
   return true;
+}
+
+bool RemoteSession::confirm_server_key(StringView scheme, ConstByteView material, const uint8_t fingerprint[32]) {
+  set_state(SessionState::Securing);
+  IdentityQuestion question;
+  question.certificate = material;
+  question.status = crypto::CertStatus::UntrustedRoot;
+  question.key_only = true;
+  for (int i = 0; i < 32; ++i) question.fingerprint[i] = fingerprint[i];
+  return confirm_identity(scheme, question);
+}
+
+bool RemoteSession::set_target(StringView host, uint16_t port) {
+  if (!target_host_.assign(host)) [[unlikely]] return false;
+  target_port_ = host.empty() ? 0 : port;
+  return true;
+}
+
+void RemoteSession::pin_certificate(ConstByteView certificate) {
+  has_pin_ = !certificate.empty();
+  if (has_pin_) crypto::hash(crypto::HashKind::Sha256, certificate, pinned_);
+  else
+    for (uint8_t& b : pinned_) b = 0;
+}
+
+void RemoteSession::set_reconnecting(bool on) { reconnecting_ = on; }
+
+bool RemoteSession::pause_ms(uint32_t ms) {
+  for (uint32_t waited = 0; waited < ms; waited += 10) {
+    if (cancelled()) return false;
+    kernel::sleep_us(10000);
+  }
+  return !cancelled();
 }
 
 ConstByteView RemoteSession::server_certificate() const { return tls_ ? tls_->server_certificate() : ConstByteView(); }
