@@ -491,6 +491,7 @@ struct Results {
   uint32_t dvc_version = 0;                 // the client's DYNVC_CAPS_RSP
   uint32_t dvc_create_status = 0xFFFFFFFF;  // its Create Response for display control
   uint32_t layout_width = 0, layout_height = 0, layouts = 0, layout_flags = 0;
+  int persistent_key_lists = 0;     // empty Persistent Key List PDUs (the revision 2 bitmap caches, nothing kept on disk)
 };
 
 struct RsaKey {
@@ -1186,6 +1187,11 @@ struct RdpServer final : fakenet::IPeer {
       case 31: return;                       // Synchronize
       case 20: return;                       // Control (cooperate, request control)
       case 39: return font_list();
+      case 43:                               // Persistent Key List: no keys, one PDU (PERSIST_FIRST_PDU | PERSIST_LAST_PDU)
+        if (body.size() != 24 || !std::all_of(body.begin(), body.begin() + 20, [](uint8_t b) { return b == 0; }) || body[20] != 0x03)
+          return error("a Persistent Key List that is not empty");
+        ++results.persistent_key_lists;
+        return;
       case 28: return slow_path_input(body);
       case 33: {                             // Refresh Rect
         char b[64];
@@ -1384,6 +1390,7 @@ struct RdpServer final : fakenet::IPeer {
     Bytes large;
     le16(large, 1);
     cap(27, large);
+    cap(18, {1, 0, 0, 0});   // Bitmap Cache Host Support: TS_BITMAPCACHE_REV2
     Bytes m;
     le32(m, 0x000103EA);
     le16(m, 4);
@@ -1405,7 +1412,7 @@ struct RdpServer final : fakenet::IPeer {
     const uint32_t sets = get16(&d[at]);
     at += 4;
     uint32_t seen = 0;
-    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false;
+    bool bitmap_ok = false, input_ok = false, general_ok = false, order_ok = false, surface_ok = false, codecs_ok = false, caches_ok = true;
     for (uint32_t i = 0; i < sets; ++i) {
       if (at + 4 > d.size()) return error("a Confirm Active with too few capability sets");
       const uint32_t type = get16(&d[at]), n = get16(&d[at + 2]);
@@ -1413,7 +1420,17 @@ struct RdpServer final : fakenet::IPeer {
       seen |= 1u << (type & 31);
       if (type == 1) general_ok = n == 24 && (get16(&d[at + 14]) & 0x0001);
       if (type == 2) bitmap_ok = n == 28 && get16(&d[at + 12]) == expected_width() && get16(&d[at + 14]) == expected_height();
-      if (type == 3) order_ok = n == 88 && std::all_of(d.begin() + long(at) + 36, d.begin() + long(at) + 68, [](uint8_t b) { return b == 0; });
+      if (type == 3) {   // orderFlags, the orderSupport array (every primary order but DrawNineGrid and MultiDrawNineGrid), orderSupportExFlags
+        static const uint8_t kSupport[32] = {1, 1, 1, 1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1};
+        order_ok = n == 88 && get16(&d[at + 34]) == (0x02 | 0x08 | 0x20 | 0x80) && std::equal(kSupport, kSupport + 32, d.begin() + long(at) + 36) &&
+                   get16(&d[at + 70]) == (0x02 | 0x04) && get32(&d[at + 76]) == 480 * 480;
+      }
+      if (type == 4) caches_ok = false;   // (revision 1: the server asked for revision 2)
+      if (type == 19) caches_ok &= n == 40 && get16(&d[at + 4]) == 0 && d[at + 7] == 3 && get32(&d[at + 8]) == 600 && get32(&d[at + 16]) == 1024;
+      if (type == 15) caches_ok &= n == 8 && get32(&d[at + 4]) == 2;                       // BRUSH_COLOR_FULL
+      if (type == 16) caches_ok &= n == 52 && get16(&d[at + 48]) == 3;                     // GLYPH_SUPPORT_ENCODE
+      if (type == 17) caches_ok &= n == 12 && get32(&d[at + 4]) == 1 && get16(&d[at + 10]) == 500;   // offscreen bitmaps
+      if (type == 10) caches_ok &= n == 8 && get16(&d[at + 4]) == 6;                       // six colour tables
       if (type == 13) input_ok = n == 88 && (get16(&d[at + 4]) & 0x0001);
       if (type == 28) surface_ok = n == 12 && get32(&d[at + 4]) == (0x02 | 0x10 | 0x40);
       if (type == 29) codecs_ok = n == 4 + 1 + 2 * 19 + 3 + 49 && d[at + 4] == 2 && d[at + 4 + 17] == 1 && d[at + 4 + 1 + 19 + 3 + 16] == 3;
@@ -1421,11 +1438,12 @@ struct RdpServer final : fakenet::IPeer {
       at += n;
     }
     if (at != d.size()) return error("bytes after the capability sets");
-    const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 20);
-    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok;
+    const uint32_t wanted = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 10) | (1u << 13) | (1u << 15) | (1u << 16) | (1u << 17) | (1u << 19) |
+                            (1u << 20);
+    results.confirm_ok = (seen & wanted) == wanted && general_ok && bitmap_ok && input_ok && order_ok && surface_ok && codecs_ok && caches_ok;
     if (!results.confirm_ok)
-      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok, surface_ok,
-             codecs_ok);
+      printf("  confirm active: sets %x general %d bitmap %d input %d order %d surface %d codecs %d caches %d\n", seen, general_ok, bitmap_ok, input_ok, order_ok,
+             surface_ok, codecs_ok, caches_ok);
     ++results.confirm_actives;
   }
   static std::vector<uint32_t> surface_picture(uint32_t w, uint32_t h) {
@@ -1512,6 +1530,32 @@ struct RdpServer final : fakenet::IPeer {
       bits(380, 100, 4, 2, 0, raw);
       le16(cmds, 4), le16(cmds, 1), le32(cmds, 77);   // end frame 77
       fast_path(4, cmds);
+    }
+    // Drawing orders, fast-path: an OpaqueRect, a revision 2 Cache Bitmap and its MemBlt, a revision 2 Cache Glyph and a GlyphIndex.
+    {
+      Bytes o;
+      le16(o, 5);
+      o.push_back(0x09), o.push_back(0x0A), o.push_back(0x7F);   // TS_STANDARD | TS_TYPE_CHANGE, OpaqueRect, all seven fields
+      le16(o, 500), le16(o, 300), le16(o, 40), le16(o, 20), add(o, {0x11, 0x22, 0x33});
+      Bytes bmp;   // 2 x 2 at 32 bits, bottom row first: blue, white; red, green
+      bmp.push_back(2), bmp.push_back(2), bmp.push_back(16), bmp.push_back(5);
+      add(bmp, {0xFF, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0xFF, 0, 0, 0xFF, 0, 0});
+      o.push_back(0x03), le16(o, uint32_t(bmp.size() - 7)), le16(o, 0 | 6 << 3), o.push_back(4), add(o, bmp);   // cache 0, CBR2_32BPP
+      o.push_back(0x09), o.push_back(0x0D), le16(o, 0x01FF);    // MemBlt, all nine fields
+      le16(o, 0), le16(o, 550), le16(o, 300), le16(o, 2), le16(o, 2), o.push_back(0xCC), le16(o, 0), le16(o, 0), le16(o, 5);
+      const Bytes glyph = {1, 0, 0, 8, 2, 0xFF, 0x81, 0, 0};    // index 1 at (0, 0), 8 x 2
+      o.push_back(0x03), le16(o, uint32_t(glyph.size() - 7)), le16(o, 3 | 1 << 8), o.push_back(3), add(o, glyph);   // cache 3, one glyph
+      // GlyphIndex: cacheId, BackColor (the text), the background rectangle (inclusive), X, Y, the glyph with its offset.
+      o.push_back(0x09), o.push_back(0x1B), o.push_back(0xD1), o.push_back(0x03), o.push_back(0x38);
+      o.push_back(3), add(o, {0xFF, 0xFF, 0xFF}), le16(o, 560), le16(o, 300), le16(o, 567), le16(o, 301), le16(o, 560), le16(o, 300);
+      add(o, {2, 1, 0});
+      fast_path(0, o);
+      // Slow-path: a LineTo (R2_COPYPEN, red).
+      Bytes slow;
+      le16(slow, 0), le16(slow, 0), le16(slow, 1), le16(slow, 0);
+      slow.push_back(0x09), slow.push_back(0x09), le16(slow, 0x035E);
+      le16(slow, 500), le16(slow, 330), le16(slow, 520), le16(slow, 330), slow.push_back(13), slow.push_back(1), add(slow, {0xFF, 0, 0});
+      share_data(2, slow);
     }
     if (clip) {
       clipboard(7, 0, {1, 0, 0, 0, 1, 0, 12, 0, 2, 0, 0, 0, 0x02 | 0x04 | 0x08, 0, 0, 0});   // capabilities: version 2, long format names (and more)
@@ -1931,6 +1975,13 @@ void test_full_session(int compression) {
     CHECK(pixel(run, 300, 100) == 0xFF000000 && pixel(run, 200, 170) == 0xFF000000);
     CHECK(pixel(run, 380, 100) == 0xFF330000 && pixel(run, 383, 100) == 0xFF330060 && pixel(run, 380, 101) == 0xFF337000);
   }
+  // The drawing orders' pictures, and the empty Persistent Key List of each activation.
+  CHECK(r.persistent_key_lists == 2);
+  CHECK(pixel(run, 500, 300) == 0xFF112233 && pixel(run, 539, 319) == 0xFF112233 && pixel(run, 540, 300) == 0xFF000000 && pixel(run, 500, 320) == 0xFF000000);
+  CHECK(pixel(run, 550, 300) == 0xFFFF0000 && pixel(run, 551, 300) == 0xFF00FF00 && pixel(run, 550, 301) == 0xFF0000FF && pixel(run, 551, 301) == 0xFFFFFFFF);
+  CHECK(pixel(run, 560, 300) == 0xFFFFFFFF && pixel(run, 567, 300) == 0xFFFFFFFF && pixel(run, 560, 301) == 0xFFFFFFFF && pixel(run, 567, 301) == 0xFFFFFFFF);
+  CHECK(pixel(run, 561, 301) == 0xFF000000 && pixel(run, 566, 301) == 0xFF000000 && pixel(run, 568, 300) == 0xFF000000);
+  CHECK(pixel(run, 500, 330) == 0xFFFF0000 && pixel(run, 519, 330) == 0xFFFF0000 && pixel(run, 520, 330) == 0xFF000000 && pixel(run, 500, 331) == 0xFF000000);
   CHECK(run.have_cursor && !run.cursor_hidden && run.cursor_w == 2 && run.cursor_h == 2 && run.cursor_hot == 101);
   CHECK(run.bell);
   // The clipboard both ways.

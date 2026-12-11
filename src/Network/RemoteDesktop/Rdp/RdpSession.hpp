@@ -43,7 +43,9 @@
 // drops the cookie and the server's sign-in goes on as usual. The logon notifications give the session's identifier.
 //
 // Pictures: bitmap updates, uncompressed or compressed with interleaved RLE (8 to 24 bits per pixel) or the planar codec (32), and surface
-// commands (Rdp/RdpSurfaceCommands.hpp) with RemoteFX (Rdp/RdpRfx.hpp), NSCodec (Rdp/RdpNsc.hpp) or uncompressed pictures. Bulk compression
+// commands (Rdp/RdpSurfaceCommands.hpp) with RemoteFX (Rdp/RdpRfx.hpp), NSCodec (Rdp/RdpNsc.hpp) or uncompressed pictures, and drawing
+// orders (Rdp/RdpOrders.hpp, MS-RDPEGDI: every primary order but DrawNineGrid and MultiDrawNineGrid, the bitmap (revision 1, 2 and 3), colour
+// table, glyph, fragment, brush and offscreen caches, Switch Surface and Frame Marker; drawn by Rdp/RdpGdi.hpp). Bulk compression
 // (Rdp/RdpBulk.hpp: RDP 4.0, 5.0, 6.0 and 6.1, offered as 6.1) of the slow-path and fast-path updates (one context) and of the static
 // virtual channels (another). Pointers: the system pointers, colour, new (1 to 32 bits) and large pointers and the pointer cache. The
 // clipboard: text both ways over the cliprdr channel (MS-RDPECLIP).
@@ -53,10 +55,13 @@
 // Deactivate All and a new capability exchange), sound over "rdpsnd" or its dynamic channels (MS-RDPEA), the microphone (MS-RDPEAI, when
 // turned on), and device redirection over "rdpdr" (MS-RDPEFS: the /Desktop folder as a drive when turned on, and the printers).
 //
-// Not done (the server is not offered them, so it does not use them): drawing orders and the caches that go with them (glyph, brush,
-// offscreen, bitmap cache revision 2, persistent keys), the graphics pipeline (GFX) and RemoteFX Progressive, smart-card, serial and
-// parallel port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card
-// reader layer).
+// Drawing orders (Rdp/RdpOrders.hpp, drawn by Rdp/RdpGdi.hpp): the primary orders but DrawNineGrid, the secondary orders (bitmap caches
+// revisions 1 to 3, colour tables, glyphs, brushes), offscreen bitmaps and frame markers; the bitmap caches of revision 2 with an empty
+// Persistent Key List.
+//
+// Not done (the server is not offered them, so it does not use them): the persistent bitmap cache (the Persistent Key List sent is empty),
+// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline (GFX) and RemoteFX Progressive, smart-card, serial and parallel
+// port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Utility/ByteStream.hpp"
@@ -71,6 +76,7 @@ class RdpLicensing;
 class BulkDecompressor;
 class SurfaceCommands;
 class RdpChannelSet;
+class DrawingOrders;
 
 class RdpSession final : public RemoteSession {
  public:
@@ -172,6 +178,7 @@ class RdpSession final : public RemoteSession {
   bool handle_fast_path(const Pdu& pdu);
   bool handle_fast_path_update(uint8_t code, ConstByteView data);
   bool handle_bitmap_update(ConstByteView data);
+  bool handle_orders(ConstByteView orders, uint32_t count);   // the drawing orders of one update (Rdp/RdpOrders.hpp)
   bool handle_palette(ConstByteView data);
   bool handle_pointer(uint16_t type, ConstByteView data);   // a TS_PTRMSGTYPE_* message
   bool decode_pointer_shape(uint32_t xor_bpp, ConstByteView data, bool large, bool with_bpp);
@@ -207,6 +214,7 @@ class RdpSession final : public RemoteSession {
   UniquePointer<Links> links_;
   UniquePointer<ChannelHost> channel_host_;
   UniquePointer<RdpChannelSet> channels_;
+  UniquePointer<DrawingOrders> orders_;            // the drawing orders and their caches
   ByteBuffer pdu_buffer_;          // the PDU being read
   ByteBuffer decrypted_;           // the PDU being read, decrypted
   List<uint32_t> bitmap_;          // a bitmap update's picture being decoded
