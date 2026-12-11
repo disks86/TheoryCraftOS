@@ -53,12 +53,24 @@ struct DnsResolver::Query final : IDnsQuery {
     kernel::ScopedRecursiveMutex guard(*mutex);
     return ttl_;
   }
+  bool no_such_name() const override {
+    kernel::ScopedRecursiveMutex guard(*mutex);
+    return status_ == DnsStatus::NotFound && no_such_name_;
+  }
+  uint32_t host_name(ArrayView<char> out) const override {
+    kernel::ScopedRecursiveMutex guard(*mutex);
+    if (status_ != DnsStatus::Resolved || type != dns::kTypePtr) return 0;
+    const StringView host(host_);
+    return host.copy_to(out) ? static_cast<uint32_t>(host.size()) : 0;
+  }
 
   kernel::RecursiveMutex* mutex = nullptr;
 
   DnsStatus status_ = DnsStatus::Pending;
   IpAddress address_;
   uint32_t ttl_ = 0;
+  char host_[dns::kMaxTextName + 2] = {};  // PTR: the answer's host name
+  bool no_such_name_ = false;              // NotFound: NXDOMAIN (else NODATA)
   uint16_t type = dns::kTypeA;
   // The servers of the split-DNS rule that covers the name (none: the configuration's server), and the rules' generation then.
   IpAddress servers[DnsServerRules::kMaxServers];
@@ -117,7 +129,7 @@ const DnsResolver::CacheEntry* DnsResolver::lookup(StringView name, uint16_t typ
   return nullptr;
 }
 
-void DnsResolver::remember(const Query& q, bool found, const IpAddress& address, uint32_t ttl_seconds) {
+void DnsResolver::remember(const Query& q, bool found, const IpAddress& address, StringView host, uint32_t ttl_seconds) {
   StringView name(q.name);
   const uint16_t type = q.type;
   if (ttl_seconds == 0 || q.generation != cache_generation_ || q.generation != domain_servers_.generation()) return;  // "do not cache", or asked under rules no longer in force
@@ -125,8 +137,10 @@ void DnsResolver::remember(const Query& q, bool found, const IpAddress& address,
   CacheEntry entry{};
   if (name.ends_with('.')) name = name.without_suffix(1);
   if (name.empty() || !name.copy_to(ArrayView<char>(entry.name))) return;  // names too long for the cache are simply not cached
+  if (!host.copy_to(ArrayView<char>(entry.host))) [[unlikely]] return;
   entry.type = type;
   entry.found = found;
+  entry.no_such_name = !found && q.no_such_name_;
   entry.address = address;
   entry.expires_ms = stack_.now_ms() + uint64_t{ttl_seconds} * 1000;
 
@@ -147,6 +161,35 @@ void DnsResolver::remember(const Query& q, bool found, const IpAddress& address,
 
 SharedPointer<IDnsQuery> DnsResolver::query(StringView name) { return start(name, dns::kTypeA); }
 SharedPointer<IDnsQuery> DnsResolver::query_aaaa(StringView name) { return start(name, dns::kTypeAaaa); }
+SharedPointer<IDnsQuery> DnsResolver::query_ptr(const IpAddress& address) {
+  char name[80];
+  const uint32_t n = reverse_lookup_name(address, ArrayView<char>(name));
+  if (n == 0) [[unlikely]] return SharedPointer<IDnsQuery>();
+  return start(StringView(name, n), dns::kTypePtr);
+}
+
+// A negative answer (NXDOMAIN when `no_such_name`, else NODATA): the query's result, and the cache's for kNegativeTtlSeconds.
+void DnsResolver::missing(Query& q, bool no_such_name) {
+  q.no_such_name_ = no_such_name;
+  remember(q, false, IpAddress(), StringView(), kNegativeTtlSeconds);
+  finish(q, DnsStatus::NotFound);
+}
+
+// A positive answer: the query's result, and the cache's.
+void DnsResolver::resolved(Query& q, const dns::Answer& answer) {
+  q.address_ = answer.address;
+  q.ttl_ = answer.ttl;
+  StringView host;
+  if (q.type == dns::kTypePtr) {
+    host = StringView(answer.host);
+    if (!host.copy_to(ArrayView<char>(q.host_))) [[unlikely]] {   // (parse_response never gives a longer one)
+      finish(q, DnsStatus::Failed);
+      return;
+    }
+  }
+  remember(q, true, answer.address, host, answer.ttl);
+  finish(q, DnsStatus::Resolved);
+}
 
 // The server: the IPv4 one the configuration names, else the IPv6 one from the router advertisements.
 bool DnsResolver::server(IpAddress* address) const {
@@ -168,7 +211,7 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   uint8_t scratch[dns::kMaxName + 1];
   Ipv4Address literal4;
   Ipv6Address literal6;
-  const bool is_v4 = parse_ipv4(name, &literal4), is_v6 = !is_v4 && parse_ipv6(name, &literal6);
+  const bool is_v4 = type != dns::kTypePtr && parse_ipv4(name, &literal4), is_v6 = type != dns::kTypePtr && !is_v4 && parse_ipv6(name, &literal6);
   if (!is_v4 && !is_v6 && !dns::encode_name(name, ByteView(scratch))) [[unlikely]] return SharedPointer<IDnsQuery>();  // not a valid host name
 
   SharedPointer<Query> q = SharedPointer<Query>::make(allocator_);
@@ -190,7 +233,9 @@ SharedPointer<IDnsQuery> DnsResolver::start(StringView name, uint16_t type) {
   }
   if (const CacheEntry* cached = lookup(name, type)) {
     q->status_ = cached->found ? DnsStatus::Resolved : DnsStatus::NotFound;
+    q->no_such_name_ = cached->no_such_name;
     q->address_ = cached->address;
+    if (!StringView(cached->host).copy_to(ArrayView<char>(q->host_))) [[unlikely]] return SharedPointer<IDnsQuery>();
     q->ttl_ = static_cast<uint32_t>((cached->expires_ms - stack_.now_ms() + 999) / 1000);  // what is left of it, rounded up
     return SharedPointer<IDnsQuery>(q);
   }
@@ -244,17 +289,14 @@ void DnsResolver::step(Query& q) {
       for (uint32_t k = 0; k < q.server_count && k < DnsServerRules::kMaxServers; ++k) ours |= from == q.servers[k];
       if (!ours || from_port != 53 || length > sizeof(reply)) continue;  // not from our server
       dns::Answer answer;
-      switch (dns::parse_response(ConstByteView(reply).first(length), q.id, StringView(q.name), &answer, q.type)) {
+      const dns::ParseResult result = dns::parse_response(ConstByteView(reply).first(length), q.id, StringView(q.name), &answer, q.type);
+      switch (result) {
         case dns::ParseResult::Answer:
-          q.address_ = answer.address;
-          q.ttl_ = answer.ttl;
-          remember(q, true, answer.address, answer.ttl);
-          finish(q, DnsStatus::Resolved);
+          resolved(q, answer);
           return;
         case dns::ParseResult::NoSuchName:
         case dns::ParseResult::NoAddress:
-          remember(q, false, IpAddress(), kNegativeTtlSeconds);
-          finish(q, DnsStatus::NotFound);
+          missing(q, result == dns::ParseResult::NoSuchName);
           return;
         case dns::ParseResult::ServerError:
           finish(q, DnsStatus::Failed);
@@ -308,17 +350,14 @@ void DnsResolver::step(Query& q) {
         finish(q, DnsStatus::Failed);
       } else if (q.tcp_received >= expected + 2) {
         dns::Answer answer;
-        switch (dns::parse_response(ConstByteView(q.tcp_buffer).subview(2, expected), q.id, StringView(q.name), &answer, q.type)) {
+        const dns::ParseResult result = dns::parse_response(ConstByteView(q.tcp_buffer).subview(2, expected), q.id, StringView(q.name), &answer, q.type);
+        switch (result) {
           case dns::ParseResult::Answer:
-            q.address_ = answer.address;
-            q.ttl_ = answer.ttl;
-            remember(q, true, answer.address, answer.ttl);
-            finish(q, DnsStatus::Resolved);
+            resolved(q, answer);
             break;
           case dns::ParseResult::NoSuchName:
           case dns::ParseResult::NoAddress:
-            remember(q, false, IpAddress(), kNegativeTtlSeconds);
-            finish(q, DnsStatus::NotFound);
+            missing(q, result == dns::ParseResult::NoSuchName);
             break;
           default:
             finish(q, DnsStatus::Failed);

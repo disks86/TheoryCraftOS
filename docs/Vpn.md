@@ -6,7 +6,9 @@ saved connections are a kernel service (`network::vpn`), and the desktop shows a
 ## Using it
 
 - **The padlock next to the clock** shows the state at a glance: closed while a VPN connection is up, open while none is, three dots
-  while one is connecting or reconnecting, and a bar while the kill switch holds traffic back. Its tooltip says which connection.
+  while one is connecting or reconnecting, a bar while the kill switch holds traffic back, and a house while a GlobalProtect connection
+  found this computer inside the corporate network, where no tunnel is needed ("Inside the corporate network"). Its tooltip says which
+  connection.
   - A click (or Space and Enter when it has the keyboard focus) opens **VPN Connections**.
   - A secondary click opens its menu: every saved connection (the one in use is checked; choosing one connects to it, ending the one
     in use), **Disconnect**, **New VPN Connection...** and **VPN Connections**.
@@ -186,13 +188,20 @@ dialog shows the common ones on the protocol's tab; the rest go under Advanced.
   is the form PAN-OS's own login page uses (the GlobalProtect client's wire exchange for it is not published, and openconnect does not
   implement it: it only reports `password-expiration-days`); a server that signals expiry some other way ends the sign-in with its message.
   Internal host detection (`internal_host_detection`, on by default): when the portal's `<internal-host-detection>` names an address and a
-  host (IPv4, and IPv6 as `ipv6-address`/`ipv6-host` or an `-v6` block), the host name is looked up over the physical networks and, if it
-  is that address, the computer is inside and one of the portal's `<internal>` gateways is used, with `internal=yes` in the login and
-  getconfig; otherwise the external list. Palo Alto's client decides by a reverse (PTR) lookup of the address instead; the system's DNS
-  resolver has no PTR queries yet, so the forward lookup stands in for it. Inside with no internal gateways, or with an internal gateway
-  that gives no tunnel (`non-tunnel`), the connection ends saying no VPN is needed there (the real client then keeps only a session for
-  the gateway's user identification and HIP checks, which is not kept here). The HIP report describes this computer as it is, with no
-  security products; with `hip_report` 0 none is sent and the gateway may limit the connection.
+  host (IPv4, and IPv6 as `ipv6-address`/`ipv6-host` or an `-v6` block), the address is looked up in reverse (a PTR query for
+  `d.c.b.a.in-addr.arpa` or the `ip6.arpa` nibble name, over the physical networks only, with split DNS applied to the reverse name), as
+  Palo Alto's client does. When the PTR record names exactly that host (case-sensitive, as Palo Alto's knowledge base says; one trailing
+  dot is ignored; a case-only difference is logged), the computer is inside and one of the portal's `<internal>` gateways is used, with
+  `internal=yes` and this end's physical `client-ip` in the login and `internal=yes` in getconfig; otherwise the external list.
+  Inside without a tunnel, the connection's state is **Inside the corporate network** (`VpnState::Inside`, `TunnelState::Inside`): no
+  interface, address, route or kill switch, and the padlock is a house. With no internal gateways nothing more is done. With an internal
+  gateway that gives no tunnel (a connection type other than `tunnel`), the session is kept as the real client keeps it, for the
+  gateway's user identification and HIP checks: no getconfig; `hipreportcheck.esp` (and `hipreport.esp` when asked) carry the physical
+  `client-ip` and `client-ipv6`; the check is made again every `hip-report-interval` (a minute early; a lost request is retried after a
+  minute). A gateway that no longer knows the session (512, 401 or 403) ends it with a timeout, so the manager signs in again;
+  disconnecting sends `logout.esp`. When the network that reaches the portal changes, the connection starts again and looks again where
+  the computer is. A kill switch is not held after an inside session ends, since nothing went through a VPN. The HIP report describes
+  this computer as it is, with no security products; with `hip_report` 0 none is sent and the gateway may limit the connection.
 - **PPP (PPTP, SSTP, L2TP):** an expired MS-CHAPv2 password (E=648 with R=1) is changed in place (RFC 2759 7, also inside
   EAP-MSCHAPv2): the user is asked for the new one twice, and a saved password is replaced in the vault once the server takes it; a
   server that says R=0 ends the attempt with the error. MPPC compression (RFC 2118, `mppc`, off by default) runs only together with
@@ -245,6 +254,13 @@ then goes to the servers of the longest domain it is, or is under ("a.lab.corp.e
 of "corp.example"), tried in turn, one per attempt, with an answer from any of them taken; a name no rule covers goes to the tunnel's
 own server, or, in a split tunnel, to the local network's. Cached answers are dropped when the rules change. `ignore_server_dns`
 drops the rules with the rest of the server's DNS; the profile's `dns` replaces only the tunnel's own servers.
+
+Reverse lookups (PTR, `IDnsResolver::query_ptr`, `NetworkStackSet::resolve_address`) are routed the same way by their reverse name
+(`d.c.b.a.in-addr.arpa` or the 32-nibble `ip6.arpa` name, `dns::reverse_lookup_name`; a v4-mapped IPv6 address is looked up as IPv4):
+a rule for `16.172.in-addr.arpa` sends the reverse lookups of 172.16.0.0/16 to its servers. The answer follows CNAMEs (RFC 2317
+classless delegation) and is cached for the smallest TTL along the chain; NXDOMAIN and NODATA are cached too and told apart, so that
+Windows' `getnameinfo`/`GetNameInfoW`/`gethostbyaddr` (ws2_32, through NtSocketControl 20) return `WSAHOST_NOT_FOUND` or
+`WSANO_DATA` as Windows does. A PTR target that cannot be a host name (an empty label, a space, a control or non-ASCII byte) is passed over.
 
 ## How it is built
 

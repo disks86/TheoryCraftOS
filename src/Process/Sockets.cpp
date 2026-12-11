@@ -615,6 +615,48 @@ SocketManager::LookupResult SocketManager::lookup_result(const NameLookup& looku
   return pending ? LookupResult::Pending : LookupResult::NotFound;
 }
 
+bool SocketManager::start_reverse_lookup(const network::IpAddress& address, NameLookup* lookup) const {
+  *lookup = NameLookup();
+  char reverse[80];
+  if (network::reverse_lookup_name(address, ArrayView<char>(reverse)) == 0) [[unlikely]] return false;
+  for (uint32_t i = 0; i < stacks_.count() && lookup->count < NameLookup::kMaxQueries; ++i) {
+    network::INetworkStack* stack = stacks_.at(i);
+    if (!stack) continue;
+    const network::IpConfiguration c = stack->configuration();
+    const network::Ipv6Configuration c6 = stack->configuration6();
+    const bool has_server = (c.configured() && !c.dns.is_unspecified()) || (c6.configured() && !c6.dns.is_unspecified()) ||
+                            stack->dns().has_domain_server(StringView(reverse));
+    if (!has_server) continue;
+    SharedPointer<network::IDnsQuery> query = stack->dns().query_ptr(address);
+    if (!query) [[unlikely]] return false;
+    lookup->queries[lookup->count++] = util::move(query);
+  }
+  return lookup->count != 0;
+}
+
+SocketManager::LookupResult SocketManager::reverse_lookup_result(const NameLookup& lookup, ArrayView<char> name, uint32_t* length) const {
+  bool pending = false, no_name = false, no_record = false;
+  for (uint32_t i = 0; i < lookup.count; ++i) {
+    const network::DnsStatus status = lookup.queries[i]->status();
+    if (status == network::DnsStatus::Resolved) {
+      const uint32_t n = lookup.queries[i]->host_name(name);
+      if (n != 0) {
+        *length = n;
+        return LookupResult::Found;
+      }
+    }
+    pending |= status == network::DnsStatus::Pending;
+    if (status == network::DnsStatus::NotFound) {
+      const bool nxdomain = lookup.queries[i]->no_such_name();
+      no_name |= nxdomain;
+      no_record |= !nxdomain;
+    }
+  }
+  if (pending) return LookupResult::Pending;
+  if (no_record) return LookupResult::NoRecord;      // (some network knows the name: it has no PTR record)
+  return no_name ? LookupResult::NotFound : LookupResult::Failed;
+}
+
 bool SocketManager::peer_name(uint32_t id, IpAddress* address, uint16_t* port) {
   const Socket* s = at(id);
   if (!s) return false;

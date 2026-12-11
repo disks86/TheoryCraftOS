@@ -141,6 +141,10 @@ enum class TunnelState : uint8_t {
   Closing,       // stop() was called and the goodbye is on its way
   Closed,        // ended in good order (stop(), or the server said goodbye)
   Failed,        // ended by an error: error() says which
+  // Signed in without a tunnel: this computer is inside the corporate network and reaches it directly (GlobalProtect's internal host
+  // detection found it inside, and the internal gateway gives no tunnel, or there is none). No packets, no addresses; the session (if any)
+  // is kept for the gateway's user identification and HIP reports. stop() ends it (Closing, Closed) as it ends a tunnel.
+  Inside,
 };
 inline bool tunnel_finished(TunnelState s) { return s == TunnelState::Closed || s == TunnelState::Failed; }
 
@@ -177,8 +181,9 @@ struct TunnelStatistics {
   uint64_t handshake_ms = 0;                     // (the tunnel's clock) when the current keys were agreed; 0: not yet
 };
 
-// How the whole VPN connection is doing, for the windows and the taskbar.
-enum class VpnState : uint8_t { Disconnected, Connecting, Connected, Reconnecting, Disconnecting, Failed };
+// How the whole VPN connection is doing, for the windows and the taskbar. Inside: the connection found this computer inside the corporate
+// network and keeps a session without a tunnel (TunnelState::Inside): nothing goes through a VPN, so nothing is locked.
+enum class VpnState : uint8_t { Disconnected, Connecting, Connected, Reconnecting, Disconnecting, Failed, Inside };
 const char* vpn_state_name(VpnState state);
 
 }  // namespace network::vpn

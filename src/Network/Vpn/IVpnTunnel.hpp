@@ -119,11 +119,19 @@ class ISecretSource {
   ~ISecretSource() = default;
 };
 
-// Where the server is, for a tunnel the server sends elsewhere (IKEv2 redirects, RFC 5685). Answered by VpnManager on its own thread.
+// Where the server is, for a tunnel the server sends elsewhere (IKEv2 redirects, RFC 5685), and names looked up over the physical networks
+// (GlobalProtect's internal host detection). Answered by VpnManager on its own thread.
 class IServerLocator {
  public:
   // Resolves a host name over the physical networks (never through the tunnel). False if it was not found. May block for a DNS lookup.
   virtual bool resolve(StringView name, IpAddress* out) = 0;
+  // A reverse lookup over the physical networks (never through the tunnel): the host name the PTR record of `address` names (dotted, no
+  // trailing dot) in *name. False if there is none, or no server answered. May block for a DNS lookup. The default has no way to look.
+  virtual bool resolve_address(const IpAddress& address, String* name) {
+    (void)address;
+    (void)name;
+    return false;
+  }
   // From now on the tunnel talks to `server` instead of the server it was given: it is kept out of the tunnel's routes as the first one
   // was. Returns the physical stack that reaches it (it outlives the tunnel), or null if none does.
   virtual INetworkStack* move_server(const IpAddress& server) = 0;

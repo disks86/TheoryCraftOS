@@ -35,6 +35,10 @@
 // is reachable from then on until the VPN is up again or the user disconnects. Once a second, the manager checks which physical network
 // reaches the server: when another one does now, the tunnel is told (IVpnTunnel::network_changed), and one that cannot move with it is
 // connected again from the start at once.
+//
+// A tunnel that finds this computer inside the corporate network (TunnelState::Inside: GlobalProtect's internal host detection) brings no
+// interface up and changes no route; the state is VpnState::Inside, and when the network that reaches the server changes the connection
+// starts again from the beginning, which looks again where this computer is.
 #pragma once
 #include "Kernel/Sync.hpp"
 #include "Kernel/Thread.hpp"
@@ -108,6 +112,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   bool update_secret(StringView name, StringView value) override;
   // IServerLocator (a tunnel the server redirects; on the VPN thread).
   bool resolve(StringView name, IpAddress* out) override;
+  bool resolve_address(const IpAddress& address, String* name) override;
   INetworkStack* move_server(const IpAddress& server) override;
 
  private:
@@ -127,6 +132,7 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   bool build_routing(TunnelRouting* routing, bool up) const;
   bool resolve_server(IpAddress* out);
   bool resolve_host(StringView host, IpAddress* out);
+  void serve_inside();
   uint64_t now_ms() const;
 
   allocators::IAllocator& allocator_;
@@ -166,7 +172,9 @@ class VpnManager final : public ISecretSource, public IServerLocator {
   INetworkStack* clock_ = nullptr;           // the last transport, for status() on other threads (stacks are never removed)
   IpAddress server_address_;
   bool was_up_ = false;                      // the tunnel was up since connect(): a drop reconnects
+  bool was_tunnel_ = false;                  // ... and carried traffic (TunnelState::Up, not only Inside): the kill switch holds after a drop
   bool tunnel_up_ = false;
+  bool tunnel_inside_ = false;               // the tunnel is TunnelState::Inside (no tunnel: inside the corporate network)
   uint64_t retry_at_ms_ = 0;
   uint32_t retry_delay_ms_ = 0;
   uint64_t route_check_ms_ = 0;               // when to see again which physical network reaches the server

@@ -114,9 +114,17 @@ class SocketManager {
     SharedPointer<network::IDnsQuery> queries[kMaxQueries];
     uint32_t count = 0;
   };
-  enum class LookupResult : uint8_t { Pending, Found, NotFound };
+  // (NoRecord and Failed only from reverse_lookup_result(): the name exists but has no PTR record (NODATA); no server gave an answer either way, a
+  // temporary failure.)
+  enum class LookupResult : uint8_t { Pending, Found, NotFound, NoRecord, Failed };
   bool start_lookup(StringView name, bool ipv6, NameLookup* lookup) const;   // false: not a name DNS can look up, or no interface has a DNS server
   LookupResult lookup_result(const NameLookup& lookup, network::IpAddress* address) const;
+  // A reverse lookup (the PTR record of `address`, IDnsResolver::query_ptr) on every interface whose resolver can answer it (a DNS server, or a
+  // split-DNS rule for the reverse name), all at once. False: no interface can, or out of memory.
+  [[nodiscard]] bool start_reverse_lookup(const network::IpAddress& address, NameLookup* lookup) const;
+  // Found (the host name in `name`, NUL-terminated, its length in *length), NotFound (a server said there is no such name), NoRecord (the name
+  // exists without a PTR record), Failed (none answered, or the servers failed), or Pending.
+  LookupResult reverse_lookup_result(const NameLookup& lookup, ArrayView<char> name, uint32_t* length) const;
   // True if some interface has a global IPv6 address and a router (getaddrinfo asks for AAAA records only then, like Windows' AI_ADDRCONFIG default).
   bool has_ipv6_route() const;
   // How many bytes (TCP) or whole datagrams (UDP) are waiting; for select()'s read set and FIONREAD.

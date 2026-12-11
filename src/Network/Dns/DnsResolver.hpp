@@ -18,6 +18,7 @@
 
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Network/Dns/DnsMessage.hpp"
 #include "Network/Dns/DnsServerRules.hpp"
 #include "Network/Dns/IDnsResolver.hpp"
 #include "Network/INetworkStack.hpp"
@@ -41,6 +42,7 @@ class DnsResolver final : public IDnsResolver {
 
   SharedPointer<IDnsQuery> query(StringView name) override;
   SharedPointer<IDnsQuery> query_aaaa(StringView name) override;
+  SharedPointer<IDnsQuery> query_ptr(const IpAddress& address) override;
   void clear_cache() override;
   uint32_t cache_size() const override;
   bool has_domain_server(StringView name) const override { return domain_servers_.covers(name); }
@@ -56,17 +58,21 @@ class DnsResolver final : public IDnsResolver {
  private:
   struct Query;
   struct CacheEntry {
-    char name[64];  // names longer than this are simply not cached
-    uint16_t type;  // A or AAAA
-    bool found;     // false: a cached "no such name"
-    IpAddress address;
     uint64_t expires_ms;
+    IpAddress address;  // A, AAAA
+    uint16_t type;      // A, AAAA or PTR
+    bool found;         // false: a cached "no such name" or "no such record"
+    bool no_such_name;  // (not found: NXDOMAIN rather than NODATA)
+    char name[dns::kMaxTextName + 1];  // the name asked for (an ip6.arpa name is 72 characters)
+    char host[dns::kMaxTextName + 1];  // PTR: the host name of the answer
   };
 
   void step(Query& query);
   void finish(Query& query, DnsStatus status);
   SharedPointer<IDnsQuery> start(StringView name, uint16_t type);
-  void remember(const Query& query, bool found, const IpAddress& address, uint32_t ttl_seconds);
+  void remember(const Query& query, bool found, const IpAddress& address, StringView host, uint32_t ttl_seconds);
+  void resolved(Query& query, const dns::Answer& answer);
+  void missing(Query& query, bool no_such_name);
   const CacheEntry* lookup(StringView name, uint16_t type);
   bool server(IpAddress* address) const;
   uint32_t random();

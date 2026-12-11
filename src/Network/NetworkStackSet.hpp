@@ -170,6 +170,12 @@ class NetworkStackSet final : public IStackProvider {
   // which interfaces are asked (see TunnelRouting: a full tunnel's DNS servers answer every name, a split tunnel's those under its domains),
   // so that names do not leak to the local network's servers; `physical_only` asks only the real interfaces (the VPN finding its server).
   bool resolve(StringView name, uint32_t timeout_ms, Ipv4Address* address, uint32_t* interface_index = nullptr, bool physical_only = false);
+  // The same for a reverse lookup: the host name the PTR record of `address` names (IDnsResolver::query_ptr), into `name` with a terminating
+  // zero, its length in *length. The interfaces are chosen as for resolve(), by the reverse name (in-addr.arpa, ip6.arpa). NotFound when a
+  // server said there is no such name or record, Failed when none answered in time (or none can be asked).
+  enum class ReverseResult : uint8_t { Found, NotFound, Failed };
+  [[nodiscard]] ReverseResult resolve_address(const IpAddress& address, uint32_t timeout_ms, ArrayView<char> name, uint32_t* length,
+                                              bool physical_only = false);
 
   uint64_t progress() const override { return __atomic_load_n(&progress_, __ATOMIC_ACQUIRE); }
   bool wait_for_progress(uint64_t seen, uint64_t timeout_us) override;

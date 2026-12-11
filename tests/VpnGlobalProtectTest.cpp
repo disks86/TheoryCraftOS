@@ -164,6 +164,10 @@ struct GpServer {
   bool refuse_first_new = false;   // the first new password is not good enough: the form again
   bool internal_policy = false;    // the portal names an internal host and lists internal gateways
   std::string internal_type = "tunnel";   // the connection type an internal gateway gives
+  bool internal_list = true;       // (with internal_policy) the portal lists the internal gateway
+  std::string hip_interval = "600"; // the portal's hip-report-interval
+  std::string hip_client_ip = "10.99.0.2";   // the client-ip the HIP check must carry (the tunnel's; the physical one without a tunnel)
+  bool expire_session = false;     // the HIP check is answered 512: the gateway forgot the authcookie
   bool v6_esp = false;             // getconfig names gw-address-v6 (2001:db8::2) as well: the probe is ICMPv6 and ESP goes over IPv6
   // what happened
   std::vector<std::string> requests;   // "POST /path host"
@@ -172,7 +176,7 @@ struct GpServer {
   int portal_logins = 0, gateway_logins = 0, getconfigs = 0, hip_checks = 0, hip_reports = 0, logouts = 0, tunnels = 0;
   int probes = 0, esp_in = 0, gpst_in = 0, keepalives = 0, challenges = 0, prelogins = 0;
   std::string gateway_user_seen, prelogin_cookie_seen, portal_cookie_seen;
-  std::string gateway_passwd_seen, login_internal_seen, getconfig_internal_seen, hmac_offered;
+  std::string gateway_passwd_seen, login_internal_seen, getconfig_internal_seen, hmac_offered, login_client_ip_seen, hip_client_ip_seen;
   int change_forms = 0, password_changes = 0, probes6 = 0;
   Bytes client_cert_seen;
 
@@ -278,10 +282,10 @@ struct GpServer {
            + std::string(internal_policy ? "<internal-host-detection><ip-address>10.0.0.53</ip-address><host>dc1.corp.example</host>"
                                            "<ipv6-address></ipv6-address><ipv6-host></ipv6-host></internal-host-detection>" : "") +
            "<gateways><cutoff-time>5</cutoff-time>" +
-           std::string(internal_policy ? "<internal><list><entry name=\"gwi.example.test\"><priority-rule><entry name=\"Any\"><priority>1</priority>"
-                                         "</entry></priority-rule><description>Inside</description></entry></list></internal>" : "") +
+           std::string(internal_policy && internal_list ? "<internal><list><entry name=\"gwi.example.test\"><priority-rule><entry name=\"Any\"><priority>1</priority>"
+                                                          "</entry></priority-rule><description>Inside</description></entry></list></internal>" : "") +
            "<external><list>" + gw + "</list></external></gateways>"
-           "<hip-collection><max-wait-time>20</max-wait-time><hip-report-interval>600</hip-report-interval></hip-collection>"
+           "<hip-collection><max-wait-time>20</max-wait-time><hip-report-interval>" + hip_interval + "</hip-report-interval></hip-collection>"
            "<portal-userauthcookie>PUAC-1</portal-userauthcookie><portal-prelogonuserauthcookie>empty</portal-prelogonuserauthcookie>"
            "</policy>\n";
   }
@@ -459,6 +463,7 @@ struct GpServer {
       gateway_user_seen = get("user");
       gateway_passwd_seen = get("passwd");
       login_internal_seen = get("internal");
+      login_client_ip_seen = get("client-ip");
       portal_cookie_seen = get("portal-userauthcookie");
       prelogin_cookie_seen = get("prelogin-cookie");
       for (auto& k : conns)
@@ -513,7 +518,12 @@ struct GpServer {
       return;
     }
     if (p == "/ssl-vpn/hipreportcheck.esp") {
-      if (!session_ok(f) || get("client-role") != "global-protect-full" || get("client-ip") != "10.99.0.2") {
+      hip_client_ip_seen = get("client-ip");
+      if (expire_session) {
+        respond(c, "512 Custom error", "");
+        return;
+      }
+      if (!session_ok(f) || get("client-role") != "global-protect-full" || get("client-ip") != hip_client_ip) {
         respond(c, "200 OK", "<response status=\"error\"><error>Invalid authentication cookie</error></response>");
         return;
       }
@@ -741,6 +751,14 @@ struct TestLocator final : IServerLocator {
   std::map<std::string, IpAddress> names;
   std::vector<IpAddress> moves;
   std::vector<std::string> resolved;
+  std::vector<std::pair<IpAddress, std::string>> ptr;   // reverse lookups: an address's PTR name
+  std::vector<IpAddress> reversed;
+  bool resolve_address(const IpAddress& address, String* name) override {
+    reversed.push_back(address);
+    for (auto& [a, n] : ptr)
+      if (a == address) return name->assign(StringView(n.data(), n.size()));
+    return false;
+  }
   bool resolve(StringView name, IpAddress* out) override {
     resolved.push_back(str(name));
     auto it = names.find(str(name));
@@ -791,6 +809,18 @@ struct Fixture {
     if (!up || client->state() != TunnelState::Up) return false;
     bed.bring_up(client->addresses());
     return true;
+  }
+  // Up to the point where the tunnel says this computer is inside (no tunnel).
+  bool connect_inside(int max_ms = 20000) {
+    TunnelEnvironment env = bed.environment(profile, server_address);
+    if (use_locator) env.locator = &locator;
+    client = make_tunnel(env);
+    bed.client = client.get();
+    bed.server_poll = [this] { server.poll(); };
+    bed.server_send = [this](ConstByteView p) { return server.send_packet(p); };
+    if (!client || !client->start()) return false;
+    bed.run_until([&] { return client->state() == TunnelState::Inside || tunnel_finished(client->state()); }, max_ms);
+    return client->state() == TunnelState::Inside;
   }
   bool on(const char* what, int max_ms = 15000) {
     return bed.run_until([&] { return str(client->description()).find(what) != std::string::npos; }, max_ms);
@@ -1358,40 +1388,92 @@ static void test_password_change() {
 // ---------------------------------------------------------------- internal host detection and internal gateways
 
 static void test_internal_gateways() {
-  {  // the internal host's name is its address here: inside, the internal gateway, internal=yes
+  const IpAddress dc = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+  auto reversed_dc = [&](const Fixture& f) { return std::find(f.locator.reversed.begin(), f.locator.reversed.end(), dc) != f.locator.reversed.end(); };
+  for (const char* name : {"dc1.corp.example", "dc1.corp.example."}) {  // the PTR record of the address names the host: inside, internal=yes
     Fixture f;
     f.server.internal_policy = true;
-    f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+    f.locator.ptr.push_back({dc, name});
+    f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(198, 51, 100, 7));   // (a forward lookup would say otherwise: not asked)
     CHECK(f.connect());
     CHECK(f.server.count("POST /ssl-vpn/login.esp gwi.example.test") >= 1 && f.server.count("gw2.example.test") == 0);
     CHECK(f.server.login_internal_seen == "yes" && f.server.getconfig_internal_seen == "yes");
-    CHECK(std::find(f.locator.resolved.begin(), f.locator.resolved.end(), "dc1.corp.example") != f.locator.resolved.end());
+    CHECK(f.server.login_client_ip_seen == "10.0.0.1");   // (an internal gateway is told the physical address)
+    CHECK(reversed_dc(f));
+    CHECK(std::find(f.locator.resolved.begin(), f.locator.resolved.end(), "dc1.corp.example") == f.locator.resolved.end());
     CHECK(has_log(f.bed.logs, "inside the company network") && has_log(f.bed.logs, "internal gateway gwi.example.test"));
     CHECK(f.bed.echo(5000));
     f.finish();
   }
-  for (int variant = 0; variant < 3; ++variant) {  // another address, not found, detection off: outside, the external gateways
+  for (int variant = 0; variant < 4; ++variant) {  // another name, the case differs, no name, detection off: outside, the external gateways
     Fixture f;
     f.server.internal_policy = true;
-    if (variant == 0) f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(198, 51, 100, 7));
-    if (variant == 2) {
-      f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
+    if (variant == 0) f.locator.ptr.push_back({dc, "dc2.corp.example"});
+    if (variant == 1) f.locator.ptr.push_back({dc, "DC1.Corp.Example"});
+    if (variant == 3) {
+      f.locator.ptr.push_back({dc, "dc1.corp.example"});
       (void)f.profile.settings.set(globalprotect_keys::kInternalHostDetection, "0");
     }
     CHECK(f.connect());
     CHECK(f.server.count("POST /ssl-vpn/login.esp gw2.example.test") >= 1 && f.server.count("gwi.example.test") == 0);
-    CHECK(f.server.login_internal_seen == "no" && f.server.getconfig_internal_seen == "no");
-    const bool looked = std::find(f.locator.resolved.begin(), f.locator.resolved.end(), "dc1.corp.example") != f.locator.resolved.end();
-    CHECK(looked == (variant != 2));
+    CHECK(f.server.login_internal_seen == "no" && f.server.getconfig_internal_seen == "no" && f.server.login_client_ip_seen.empty());
+    CHECK(reversed_dc(f) == (variant != 3));
+    if (variant == 0) CHECK(has_log(f.bed.logs, "names dc2.corp.example, not dc1.corp.example"));
+    if (variant == 1) CHECK(has_log(f.bed.logs, "the case differs"));
+    if (variant == 2) CHECK(has_log(f.bed.logs, "found no name"));
     f.finish();
   }
-  {  // inside, and the internal gateway gives no tunnel: nothing to connect, said so
+  {  // inside, and the internal gateway gives no tunnel: signed in for user identification and HIP, no getconfig, the physical address
     Fixture f;
     f.server.internal_policy = true;
-    f.server.internal_type = "non-tunnel";
-    f.locator.names["dc1.corp.example"] = IpAddress(Ipv4Address::make(10, 0, 0, 53));
-    CHECK(!f.connect());
-    CHECK(f.client->error() == TunnelError::Configuration && str(f.client->error_text()).find("no VPN connection is needed") != std::string::npos);
+    f.server.internal_type = "notunnel";
+    f.server.hip_interval = "120";            // (the next check a minute before: after 60 s)
+    f.server.hip_client_ip = "10.0.0.1";
+    f.locator.ptr.push_back({dc, "dc1.corp.example"});
+    CHECK(f.connect_inside());
+    CHECK(f.client->state() == TunnelState::Inside && f.client->error() == TunnelError::None);
+    CHECK(f.server.count("POST /ssl-vpn/login.esp gwi.example.test") >= 1 && f.server.login_internal_seen == "yes" &&
+          f.server.login_client_ip_seen == "10.0.0.1");
+    CHECK(f.server.getconfigs == 0 && f.server.tunnels == 0 && f.server.probes == 0);
+    CHECK(f.server.hip_checks == 1 && f.server.hip_reports == 1 && f.server.hip_client_ip_seen == "10.0.0.1");
+    CHECK(f.server.last_report.find("10.0.0.1") != std::string::npos && f.server.last_report.find("10.99.0.2") == std::string::npos);
+    CHECK(f.client->addresses().ipv4.is_unspecified() && f.client->addresses().route_count == 0);
+    CHECK(str(f.client->description()).find("inside the corporate network") != std::string::npos &&
+          str(f.client->description()).find("gwi.example.test") != std::string::npos);
+    uint8_t packet[40] = {0x45};
+    CHECK(!f.client->send_packet(ConstByteView(packet, sizeof packet)));   // (nothing to carry)
+    // the HIP check again after the interval (less a minute); the report is not wanted twice
+    f.bed.run_until([&] { return f.server.hip_checks >= 2; }, 70000);
+    CHECK(f.server.hip_checks == 2 && f.server.hip_reports == 1 && f.client->state() == TunnelState::Inside);
+    // stop: logout.esp ends the session
+    f.finish();
+    CHECK(f.client->state() == TunnelState::Closed && f.server.logouts == 1);
+  }
+  {  // the same, and the gateway forgets the session: the next HIP check ends it (the manager signs in again)
+    Fixture f;
+    f.server.internal_policy = true;
+    f.server.internal_type = "notunnel";
+    f.server.hip_interval = "120";
+    f.server.hip_client_ip = "10.0.0.1";
+    f.locator.ptr.push_back({dc, "dc1.corp.example"});
+    CHECK(f.connect_inside());
+    f.server.expire_session = true;
+    f.bed.run_until([&] { return tunnel_finished(f.client->state()); }, 70000);
+    CHECK(f.client->state() == TunnelState::Failed && f.client->error() == TunnelError::Timeout &&
+          str(f.client->error_text()).find("no longer knows the session") != std::string::npos);
+  }
+  {  // inside, and the portal lists no internal gateways: inside, signed in nowhere, nothing to log out of
+    Fixture f;
+    f.server.internal_policy = true;
+    f.server.internal_list = false;
+    f.locator.ptr.push_back({dc, "dc1.corp.example"});
+    CHECK(f.connect_inside());
+    CHECK(f.server.gateway_logins == 0 && f.server.count("/ssl-vpn/") == 0 && f.server.portal_logins == 1);
+    CHECK(str(f.client->description()).find("no internal gateway") != std::string::npos);
+    f.bed.run_until([] { return false; }, 2000);
+    CHECK(f.client->state() == TunnelState::Inside && f.server.hip_checks == 0);
+    f.finish();
+    CHECK(f.client->state() == TunnelState::Closed && f.server.logouts == 0);
   }
 }
 

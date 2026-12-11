@@ -286,6 +286,53 @@ bool NetworkStackSet::resolve(StringView name, uint32_t timeout_ms, Ipv4Address*
   }
 }
 
+NetworkStackSet::ReverseResult NetworkStackSet::resolve_address(const IpAddress& address, uint32_t timeout_ms, ArrayView<char> name, uint32_t* length,
+                                                                bool physical_only) {
+  char reverse_storage[80];
+  const uint32_t reverse_length = reverse_lookup_name(address, ArrayView<char>(reverse_storage));
+  if (reverse_length == 0) [[unlikely]] return ReverseResult::Failed;
+  const StringView reverse(reverse_storage, reverse_length);
+  // Which interfaces may be asked: as for resolve(), by the reverse name.
+  int32_t only = -1;
+  bool skip_tunnels = physical_only, blocked = false;
+  if (!physical_only && __atomic_load_n(&routing_active_, __ATOMIC_ACQUIRE)) {
+    kernel::ScopedMutex guard(routing_mutex_);
+    if (routing_.stack >= 0 && (routing_.all_traffic || routing_.covers_name(reverse))) only = routing_.stack;
+    else skip_tunnels = true;
+    blocked = routing_.block_outside && only < 0;
+  }
+  if (blocked) return ReverseResult::Failed;
+  List<SharedPointer<IDnsQuery>> queries(allocator_);
+  const uint32_t n = count();
+  for (uint32_t i = 0; i < n; ++i) {
+    if (only >= 0 && i != static_cast<uint32_t>(only)) continue;
+    if (only < 0 && skip_tunnels && kind(i) == StackKind::Tunnel) continue;
+    NetworkStack& stack = *at(i);
+    if (!stack.configuration().configured() || (stack.configuration().dns.is_unspecified() && !stack.dns().has_domain_server(reverse))) continue;
+    SharedPointer<IDnsQuery> query = stack.dns().query_ptr(address);
+    if (!query || !queries.push_back(query)) [[unlikely]] return ReverseResult::Failed;
+  }
+  const uint64_t deadline = clock_.now_ms() + timeout_ms;
+  for (;;) {
+    bool pending = false, missing = false;
+    for (const SharedPointer<IDnsQuery>& query : queries) {
+      const DnsStatus status = query->status();
+      if (status == DnsStatus::Resolved) {
+        const uint32_t got = query->host_name(name);
+        if (got != 0) {
+          *length = got;
+          return ReverseResult::Found;
+        }
+      }
+      pending |= status == DnsStatus::Pending;
+      missing |= status == DnsStatus::NotFound;
+    }
+    if (!pending) return missing ? ReverseResult::NotFound : ReverseResult::Failed;
+    if (clock_.now_ms() >= deadline) return ReverseResult::Failed;
+    poll();
+    kernel::sleep_us(200);
+  }
+}
 
 // --- routing
 

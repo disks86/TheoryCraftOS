@@ -220,6 +220,7 @@ struct ScriptTunnel final : IVpnTunnel {
   bool* redirect = nullptr;   // set by the test: the server sends the tunnel to 198.51.100.7 (by name), which gives another address
   INetworkStack* redirected_over = nullptr;
   bool retries = false;   // retries_by_itself(), as OpenVPN's tunnel (connect-retry-max) does
+  bool inside = false;    // the handshake finds this computer inside the corporate network: TunnelState::Inside, no tunnel
   explicit ScriptTunnel(const TunnelEnvironment& e) : env(e), sent(nullptr), drop(nullptr) {}
   bool retries_by_itself() const override { return retries; }
   bool network_changed(INetworkStack& transport) override {
@@ -265,7 +266,11 @@ struct ScriptTunnel final : IVpnTunnel {
         return;
       }
       env.sink->log("handshake done");
-      state_ = TunnelState::Up;
+      state_ = inside ? TunnelState::Inside : TunnelState::Up;
+    } else if (state_ == TunnelState::Inside && drop && *drop) {
+      state_ = TunnelState::Failed;
+      error_ = TunnelError::Timeout;
+      error_text_ = "The internal gateway ended the session.";
     } else if (state_ == TunnelState::Up && grow && *grow) {
       *grow = false;
       (void)given.add_address(IpAddress(Ipv4Address::make(172, 31, 9, 2)), 24);
@@ -300,7 +305,7 @@ struct ScriptTunnel final : IVpnTunnel {
   StringView error_text() const override { return StringView(error_text_.data(), error_text_.size()); }
   const TunnelAddresses& addresses() const override { return given; }
   TunnelStatistics statistics() const override { return TunnelStatistics{}; }
-  StringView description() const override { return "Script cipher"; }
+  StringView description() const override { return inside ? "inside the corporate network" : "Script cipher"; }
 };
 
 struct Prompter final : IVpnPrompter {
@@ -362,6 +367,7 @@ struct Bed {
   bool grow = false;
   bool split_dns_rule = false;   // the server sends "lab.example" (and a name under it) to a server of its own, 10.99.0.77
   bool movable = false;
+  bool inside = false;
   int tunnels_made = 0;
   std::vector<INetworkStack*> moves, transports;
 
@@ -396,6 +402,7 @@ struct Bed {
     t->grow = &bed.grow;
     t->movable = bed.movable;
     t->retries = bed.self_retrying;
+    t->inside = bed.inside;
     t->moves = &bed.moves;
     bed.transports.push_back(env.transport);
     t->need_password = bed.need_password;
@@ -484,6 +491,43 @@ static void test_connect_and_route() {
   bed.manager.connect(id);
   CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }));
   CHECK(bed.stacks.count() == 2 && bed.manager.tunnel_stack_index() == 1);
+}
+
+// Inside the corporate network (TunnelState::Inside): no interface, no route, no kill switch; the state says so; a session the gateway
+// ends is made again, and finds the computer outside this time.
+static void test_inside() {
+  Bed bed;
+  bed.inside = true;
+  const uint32_t id = bed.add("Office", {{keys::kKillSwitch, "1"}});
+  bed.manager.connect(id);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Inside; }));
+  VpnStatus s = bed.manager.status();
+  CHECK(s.profile_id == id && std::string(s.description) == "inside the corporate network" && s.error == TunnelError::None);
+  CHECK(s.addresses.ipv4.is_unspecified() && !s.full_tunnel && !s.kill_switch_blocking && s.connected_ms != 0);
+  NetworkStack* phys = bed.stacks.at(0);
+  CHECK(bed.stacks.route(kInternet) == phys && bed.stacks.default_stack() == phys && bed.stacks.dns_stack("example.com") == phys);
+  CHECK(bed.stacks.route(IpAddress(Ipv4Address::make(10, 99, 0, 7))) == phys);
+  CHECK(std::string(vpn_state_name(VpnState::Inside)) == "Inside the corporate network");
+  bed.run_until([] { return false; }, 3000);
+  CHECK(bed.state() == VpnState::Inside);
+  // The internal gateway ends the session: connected again from the start; now outside, a tunnel.
+  const int made = bed.tunnels_made;
+  bed.inside = false;
+  bed.drop = true;
+  CHECK(bed.run_until([&] { return bed.tunnels_made > made; }, 5000));
+  CHECK(!bed.manager.status().kill_switch_blocking && bed.stacks.route(kInternet) == phys);   // (nothing went through a VPN: nothing to hold back)
+  bed.drop = false;
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Connected; }, 5000));
+  CHECK(bed.stacks.route(kInternet) != phys);
+  bed.manager.disconnect();
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+  // Inside, then disconnected by the user: nothing left behind.
+  bed.inside = true;
+  bed.manager.connect(id);
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Inside; }));
+  bed.manager.disconnect();
+  CHECK(bed.run_until([&] { return bed.state() == VpnState::Disconnected; }));
+  CHECK(bed.stacks.route(kInternet) == phys && !bed.manager.status().kill_switch_blocking);
 }
 
 static void test_split_tunnel() {
@@ -898,6 +942,7 @@ int main() {
   test_store();
   test_vault_binding();
   test_connect_and_route();
+  test_inside();
   test_split_tunnel();
   test_several_addresses();
   test_split_dns_rules();

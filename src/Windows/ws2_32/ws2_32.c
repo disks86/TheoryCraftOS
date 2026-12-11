@@ -395,6 +395,7 @@ IMPORT void *WINAPI GetProcessHeap(void);
 IMPORT void *WINAPI HeapAlloc(void *heap, DWORD flags, size_t_ bytes);
 IMPORT BOOL WINAPI HeapFree(void *heap, DWORD flags, void *memory);
 static DWORD g_ntoa_slot = 0xFFFFFFFFu;
+static DWORD g_host_slot = 0xFFFFFFFFu;      /* (gethostbyaddr's: see there) */
 static char g_ntoa_fallback[16];      /* (if the slot or the memory could not be had) */
 static char *ntoa_buffer(void) {
   if (g_ntoa_slot == 0xFFFFFFFFu) return g_ntoa_fallback;
@@ -404,11 +405,22 @@ static char *ntoa_buffer(void) {
 }
 EXPORT BOOL WINAPI DllMain(HANDLE module, DWORD reason, PVOID reserved) {
   (void)module; (void)reserved;
-  if (reason == 1 /* DLL_PROCESS_ATTACH */) g_ntoa_slot = TlsAlloc();
-  else if (reason == 3 /* DLL_THREAD_DETACH */ && g_ntoa_slot != 0xFFFFFFFFu) {
-    char *buffer = TlsGetValue(g_ntoa_slot);
-    if (buffer) { HeapFree(GetProcessHeap(), 0, buffer); TlsSetValue(g_ntoa_slot, NULL); }
-  } else if (reason == 0 /* DLL_PROCESS_DETACH */ && g_ntoa_slot != 0xFFFFFFFFu) TlsFree(g_ntoa_slot);
+  if (reason == 1 /* DLL_PROCESS_ATTACH */) {
+    g_ntoa_slot = TlsAlloc();
+    g_host_slot = TlsAlloc();
+  } else if (reason == 3 /* DLL_THREAD_DETACH */) {
+    if (g_ntoa_slot != 0xFFFFFFFFu) {
+      char *buffer = TlsGetValue(g_ntoa_slot);
+      if (buffer) { HeapFree(GetProcessHeap(), 0, buffer); TlsSetValue(g_ntoa_slot, NULL); }
+    }
+    if (g_host_slot != 0xFFFFFFFFu) {
+      void *block = TlsGetValue(g_host_slot);
+      if (block) { HeapFree(GetProcessHeap(), 0, block); TlsSetValue(g_host_slot, NULL); }
+    }
+  } else if (reason == 0 /* DLL_PROCESS_DETACH */) {
+    if (g_ntoa_slot != 0xFFFFFFFFu) TlsFree(g_ntoa_slot);
+    if (g_host_slot != 0xFFFFFFFFu) TlsFree(g_host_slot);
+  }
   return TRUE;
 }
 
@@ -632,11 +644,16 @@ static BOOL is_own_name(const char *node) {
   return GetComputerNameA(computer, &length) && same_name(node, computer);
 }
 
+/* The well-known services (what the system's services file, drivers\etc\services, lists for them): the name, the port, and the protocols (1 tcp, 2 udp), in the
+ * file's order, so that a lookup by port finds the name Windows gives first. */
+#define SERVICE_TCP_ 1
+#define SERVICE_UDP_ 2
+static const struct { const char *name; USHORT port; UCHAR protocols; } kServices[] = {
+    {"echo", 7, 3}, {"ftp-data", 20, 1}, {"ftp", 21, 1}, {"ssh", 22, 1}, {"telnet", 23, 1}, {"smtp", 25, 1}, {"domain", 53, 3}, {"http", 80, 1}, {"www", 80, 1},
+    {"pop3", 110, 1}, {"ntp", 123, 2}, {"imap", 143, 1}, {"snmp", 161, 2}, {"ldap", 389, 3}, {"https", 443, 3}, {"imaps", 993, 1}, {"pop3s", 995, 1}};
+
 /* A service: a port number, or one of the well-known names. */
 static BOOL parse_service(const char *service, int socktype, USHORT *port) {
-  static const struct { const char *name; USHORT port; } kServices[] = {
-      {"echo", 7}, {"ftp-data", 20}, {"ftp", 21}, {"ssh", 22}, {"telnet", 23}, {"smtp", 25}, {"domain", 53}, {"http", 80}, {"www", 80}, {"pop3", 110}, {"ntp", 123},
-      {"imap", 143}, {"snmp", 161}, {"ldap", 389}, {"https", 443}, {"imaps", 993}, {"pop3s", 995}};
   (void)socktype;
   *port = 0;
   if (!service || !*service) return TRUE;      /* (no service, or an empty one: port 0) */
@@ -830,57 +847,216 @@ EXPORT int WSAAPI GetAddrInfoW(const WCHAR *node, const WCHAR *service, const AD
 }
 EXPORT void WSAAPI FreeAddrInfoW(ADDRINFOW_ *ai) { free_entries((ADDRINFOA_ *)ai); }
 
-/* getnameinfo: numeric text for the address (a name only for the loopback, "localhost"; NI_NAMEREQD fails otherwise) and the port. */
-EXPORT int WSAAPI getnameinfo(const SOCKADDR *address, int length, char *host, DWORD host_size, char *service, DWORD service_size, int flags) {
-  char text[INET6_TEXT_];
-  USHORT port = 0;
-  if (!address || length < (int)sizeof(SOCKADDR_IN)) { set_wsa_error(WSAEFAULT_); return WSAEFAULT_; }
-  if (address->sa_family == AF_INET_) {
-    const SOCKADDR_IN *in = (const SOCKADDR_IN *)address;
-    format_ipv4((const UCHAR *)&in->sin_addr, text);
-    port = ntohs(in->sin_port);
-    if (!(flags & NI_NUMERICHOST_) && ((const UCHAR *)&in->sin_addr)[0] == 127) memcpy(text, "localhost", 10);
-    else if (flags & NI_NAMEREQD_) { set_wsa_error(WSAHOST_NOT_FOUND_); return WSAHOST_NOT_FOUND_; }
-  } else if (address->sa_family == AF_INET6_ && length >= (int)sizeof(SOCKADDR_IN6_)) {
-    const SOCKADDR_IN6_ *in6 = (const SOCKADDR_IN6_ *)address;
-    format_ipv6(in6->sin6_addr, text);
-    port = ntohs(in6->sin6_port);
-    if (flags & NI_NAMEREQD_) { set_wsa_error(WSAHOST_NOT_FOUND_); return WSAHOST_NOT_FOUND_; }
-  } else {
-    set_wsa_error(WSAEAFNOSUPPORT_);
-    return WSAEAFNOSUPPORT_;
+/* ---- reverse lookups: getnameinfo, GetNameInfoW, gethostbyaddr ------------------------------------------------------------------------------------------------------
+ * An address's name: the loopback addresses and this machine's own are its computer name (as Windows' DNS client answers them from the machine's own records); any
+ * other address goes to the kernel's resolver (NtSocketControl ReverseLookup: the PTR record under in-addr.arpa or ip6.arpa, split DNS by the reverse name as for
+ * forward lookups; an IPv4-mapped IPv6 address is looked up as its IPv4 address). The errors are those of gethostbyaddr: WSAHOST_NOT_FOUND (no such name),
+ * WSANO_DATA (the name has no PTR record), WSATRY_AGAIN (no server answered either way), WSANO_RECOVERY. getnameinfo then works as Windows' own reference version
+ * of it does (WspiapiLegacyGetNameInfo in <wspiapi.h>), for IPv6 as well as IPv4. */
+#define WSATRY_AGAIN_ 11002
+#define WSANO_RECOVERY_ 11003
+#define WSANO_DATA_ 11004
+#define NI_NOFQDN_ 0x1
+#define NI_MAXHOST_ 1025
+
+/* Whether `address` (of `family`) is a loopback address or one of this machine's: then its name is the computer's. */
+static BOOL is_own_address(int family, const UCHAR *address) {
+  static const UCHAR kLoop6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+  if (family == AF_INET_) {
+    if (address[0] == 127) return TRUE;
+    UCHAR own[4];
+    own_address(own);
+    return memcmp(own, address, 4) == 0;
   }
-  if (host && host_size) {
+  if (memcmp(address, kLoop6, 16) == 0) return TRUE;
+  UCHAR own6[16];
+  return own_address6(own6) && memcmp(own6, address, 16) == 0;
+}
+
+/* The name of `address` into `out` (`size` bytes, NUL-terminated). 0, or the WSA error that gethostbyaddr gives. */
+static int name_of_address(int family, const UCHAR *address, char *out, DWORD size) {
+  if (is_own_address(family, address)) {
+    DWORD length = size;
+    if (GetComputerNameA(out, &length)) return 0;
+    if (size < 10) return WSAEFAULT_;
+    memcpy(out, "localhost", 10);
+    return 0;
+  }
+  UCHAR in[4 + 16];
+  const ULONG f = (ULONG)family;
+  const ULONG address_size = family == AF_INET6_ ? 16 : 4;
+  memcpy(in, &f, 4);
+  memcpy(in + 4, address, address_size);
+  HANDLE probe = NULL;
+  if (NtCreateSocket(AF_INET_, SOCK_DGRAM_, IPPROTO_UDP_, &probe) < 0) return WSANO_RECOVERY_;
+  const NTSTATUS status = NtSocketControl(probe, 20 /* ReverseLookup */, in, 4 + address_size, out, size);
+  NtClose(probe);
+  switch ((ULONG)status) {
+    case 0: return 0;
+    case 0xC0000225u: return WSAHOST_NOT_FOUND_;      /* STATUS_NOT_FOUND: no such name (or no DNS server to ask) */
+    case 0xC0000272u: return WSANO_DATA_;             /* STATUS_NO_MATCH: the name has no PTR record */
+    case 0xC00000B5u: return WSATRY_AGAIN_;           /* STATUS_IO_TIMEOUT: no server answered */
+    case 0xC0000023u: return WSAEFAULT_;              /* STATUS_BUFFER_TOO_SMALL */
+    case 0xC0000017u: return WSA_NOT_ENOUGH_MEMORY_;  /* STATUS_NO_MEMORY */
+    default: return WSANO_RECOVERY_;
+  }
+}
+
+/* The service name of `port` (NI_DGRAM: UDP's only; else either protocol's, the first the services list has), or its number (NI_NUMERICSERV, or none known). */
+static void service_text(USHORT port, int flags, char *out) {
+  if (!(flags & NI_NUMERICSERV_)) {
+    const UCHAR wanted = (flags & NI_DGRAM_) ? SERVICE_UDP_ : (SERVICE_TCP_ | SERVICE_UDP_);
+    for (size_t_ i = 0; i < sizeof kServices / sizeof kServices[0]; ++i) {
+      if (kServices[i].port == port && (kServices[i].protocols & wanted)) {
+        memcpy(out, kServices[i].name, text_length(kServices[i].name) + 1);
+        return;
+      }
+    }
+  }
+  char reversed[8];
+  int r = 0, o = 0;
+  do { reversed[r++] = (char)('0' + port % 10); port = (USHORT)(port / 10); } while (port);
+  while (r) out[o++] = reversed[--r];
+  out[o] = 0;
+}
+
+/* The numeric form of an address, with an IPv6 scope as "%<id>" when it has one (as RtlIpv6AddressToStringEx writes it). */
+static void numeric_host(int family, const UCHAR *address, ULONG scope, char *out) {
+  if (family == AF_INET_) { format_ipv4(address, out); return; }
+  int o = format_ipv6(address, out);
+  if (scope) {
+    char reversed[10];
+    int r = 0;
+    out[o++] = '%';
+    do { reversed[r++] = (char)('0' + scope % 10); scope /= 10; } while (scope);
+    while (r) out[o++] = reversed[--r];
+    out[o] = 0;
+  }
+}
+
+static int name_info(const SOCKADDR *address, int length, char *host, DWORD host_size, char *service, DWORD service_size, int flags) {
+  if (!address || length < (int)sizeof(USHORT)) return WSAEFAULT_;
+  int family;
+  const UCHAR *bytes;
+  USHORT port;
+  ULONG scope = 0;
+  if (address->sa_family == AF_INET_) {
+    if (length < (int)sizeof(SOCKADDR_IN)) return WSAEFAULT_;
+    const SOCKADDR_IN *in = (const SOCKADDR_IN *)address;
+    family = AF_INET_;
+    bytes = (const UCHAR *)&in->sin_addr;
+    port = ntohs(in->sin_port);
+  } else if (address->sa_family == AF_INET6_) {
+    if (length < (int)sizeof(SOCKADDR_IN6_)) return WSAEFAULT_;
+    const SOCKADDR_IN6_ *in6 = (const SOCKADDR_IN6_ *)address;
+    family = AF_INET6_;
+    bytes = in6->sin6_addr;
+    port = ntohs(in6->sin6_port);
+    scope = in6->sin6_scope_id;
+  } else {
+    return WSAEAFNOSUPPORT_;      /* EAI_FAMILY */
+  }
+  if (!host && !service) return WSAHOST_NOT_FOUND_;      /* (EAI_NONAME: nothing asked for) */
+  if ((host && !host_size) || (service && !service_size)) return WSAEINVAL_;      /* (EAI_BADFLAGS: a buffer with no room) */
+  if ((flags & NI_NUMERICHOST_) && (flags & NI_NAMEREQD_)) return WSAEINVAL_;     /* (EAI_BADFLAGS: a name required, but only the number wanted) */
+  if (service) {
+    char text[16];
+    service_text(port, flags, text);
     const size_t_ n = text_length(text);
-    if (host_size <= n) { set_wsa_error(WSAEFAULT_); return WSAEFAULT_; }
+    if (service_size <= n) return WSAEFAULT_;
+    memcpy(service, text, n + 1);
+  }
+  if (host) {
+    char text[NI_MAXHOST_];
+    BOOL named = FALSE;
+    if (!(flags & NI_NUMERICHOST_)) {
+      const int error = name_of_address(family, bytes, text, sizeof text);
+      if (error == 0) {
+        named = TRUE;
+        if (flags & NI_NOFQDN_) {      /* only the host's own label */
+          for (char *c = text; *c; ++c) if (*c == '.') { *c = 0; break; }
+        }
+      } else if (flags & NI_NAMEREQD_) {
+        if (error == WSATRY_AGAIN_) return WSATRY_AGAIN_;      /* EAI_AGAIN */
+        if (error == WSANO_RECOVERY_) return WSANO_RECOVERY_;  /* EAI_FAIL */
+        if (error == WSA_NOT_ENOUGH_MEMORY_) return WSA_NOT_ENOUGH_MEMORY_;   /* EAI_MEMORY */
+        return WSAHOST_NOT_FOUND_;                             /* EAI_NONAME (no such name, or no PTR record) */
+      }
+    }
+    if (!named) numeric_host(family, bytes, scope, text);
+    const size_t_ n = text_length(text);
+    if (host_size <= n) return WSAEFAULT_;
     memcpy(host, text, n + 1);
   }
-  if (service && service_size) {
-    char digits[8];
-    int o = 0;
-    char reversed[8];
-    int r = 0;
-    do { reversed[r++] = (char)('0' + port % 10); port = (USHORT)(port / 10); } while (port);
-    while (r) digits[o++] = reversed[--r];
-    digits[o] = 0;
-    if (service_size <= (DWORD)o) { set_wsa_error(WSAEFAULT_); return WSAEFAULT_; }
-    memcpy(service, digits, (size_t_)o + 1);
-  }
-  (void)NI_NUMERICSERV_; (void)NI_DGRAM_;      /* (services are always numeric here) */
-  set_wsa_error(0);
   return 0;
 }
+
+EXPORT int WSAAPI getnameinfo(const SOCKADDR *address, int length, char *host, DWORD host_size, char *service, DWORD service_size, int flags) {
+  const int error = name_info(address, length, host, host_size, service, service_size, flags);
+  set_wsa_error(error);
+  return error;
+}
+/* The W form: the names come back as UTF-16 (a host name the resolver gives is ASCII; a computer name may not be, hence UTF-8 in between). The buffer sizes count
+ * characters. */
 EXPORT int WSAAPI GetNameInfoW(const SOCKADDR *address, int length, WCHAR *host, DWORD host_size, WCHAR *service, DWORD service_size, int flags) {
-  char narrow_host[INET6_TEXT_ + 16], narrow_service[8];
-  const int error = getnameinfo(address, length, host ? narrow_host : NULL, host ? sizeof narrow_host : 0, service ? narrow_service : NULL, service ? sizeof narrow_service : 0, flags);
-  if (error) return error;
-  if (host && host_size) {
-    if (MultiByteToWideChar(CP_UTF8, 0, narrow_host, -1, host, (int)host_size) <= 0) { set_wsa_error(WSAEFAULT_); return WSAEFAULT_; }
+  char narrow_host[NI_MAXHOST_], narrow_service[16];
+  int error = name_info(address, length, host ? narrow_host : NULL, host && host_size ? sizeof narrow_host : 0, service ? narrow_service : NULL,
+                        service && service_size ? sizeof narrow_service : 0, flags);
+  if (!error && host) {
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, narrow_host, -1, NULL, 0);
+    if (needed <= 0 || (DWORD)needed > host_size) error = WSAEFAULT_;
+    else MultiByteToWideChar(CP_UTF8, 0, narrow_host, -1, host, (int)host_size);
   }
-  if (service && service_size) {
-    if (MultiByteToWideChar(CP_UTF8, 0, narrow_service, -1, service, (int)service_size) <= 0) { set_wsa_error(WSAEFAULT_); return WSAEFAULT_; }
+  if (!error && service) {
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, narrow_service, -1, NULL, 0);
+    if (needed <= 0 || (DWORD)needed > service_size) error = WSAEFAULT_;
+    else MultiByteToWideChar(CP_UTF8, 0, narrow_service, -1, service, (int)service_size);
   }
-  return 0;
+  set_wsa_error(error);
+  return error;
+}
+
+/* gethostbyaddr's answer is the calling thread's (one HOSTENT per thread, which the next call on that thread replaces, as on Windows): a TLS slot, filled on first
+ * use, freed at thread detach. */
+typedef struct hostent_ { char *h_name; char **h_aliases; short h_addrtype; short h_length; char **h_addr_list; } HOSTENT_;
+typedef struct {
+  HOSTENT_ entry;
+  char *aliases[1];
+  char *addresses[2];
+  UCHAR address[16];
+  char name[NI_MAXHOST_];
+} HOST_BLOCK_;
+static HOST_BLOCK_ *host_block(void) {
+  if (g_host_slot == 0xFFFFFFFFu) return NULL;
+  HOST_BLOCK_ *block = TlsGetValue(g_host_slot);
+  if (!block && (block = HeapAlloc(GetProcessHeap(), 0, sizeof *block)) != NULL && !TlsSetValue(g_host_slot, block)) { HeapFree(GetProcessHeap(), 0, block); block = NULL; }
+  return block;
+}
+
+/* The name of an address: h_name the host name, no aliases, h_addr_list the address given. */
+EXPORT HOSTENT_ *WSAAPI gethostbyaddr(const char *address, int length, int type) {
+  if (!require_started()) return NULL;
+  if (type != AF_INET_ && type != AF_INET6_) { set_wsa_error(WSAEAFNOSUPPORT_); return NULL; }
+  const int size = type == AF_INET6_ ? 16 : 4;
+  if (!address || length < size) { set_wsa_error(WSAEFAULT_); return NULL; }
+  HOST_BLOCK_ *block = host_block();
+  if (!block) { set_wsa_error(WSA_NOT_ENOUGH_MEMORY_); return NULL; }
+  char name[NI_MAXHOST_];
+  const int error = name_of_address(type, (const UCHAR *)address, name, sizeof name);
+  if (error) { set_wsa_error(error); return NULL; }
+  memset(block, 0, sizeof *block);
+  memcpy(block->name, name, text_length(name) + 1);
+  memcpy(block->address, address, (size_t_)size);
+  block->aliases[0] = NULL;
+  block->addresses[0] = (char *)block->address;
+  block->addresses[1] = NULL;
+  block->entry.h_name = block->name;
+  block->entry.h_aliases = block->aliases;
+  block->entry.h_addrtype = (short)type;
+  block->entry.h_length = (short)size;
+  block->entry.h_addr_list = block->addresses;
+  set_wsa_error(0);
+  return &block->entry;
 }
 
 /* The name-space lookups (WSALookupService*). The one name space answered is NS_NLA (network location awareness): one entry for each configured interface that has

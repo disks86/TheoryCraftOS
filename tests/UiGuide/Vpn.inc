@@ -235,6 +235,13 @@ static void ui_guide_vpn() {
     vpn.set_state(nv::VpnState::Reconnecting, office);
     vc.tick();
     CHECK(padlock.look() == desktop::VpnTrayIcon::Look::Connecting);
+    // Inside the corporate network without a tunnel: a house, not a lock; the tooltip and a toast say so.
+    const uint32_t toasts_inside = d.toasts().count();
+    vpn.set_state(nv::VpnState::Inside, office);
+    vc.tick();
+    CHECK(padlock.look() == desktop::VpnTrayIcon::Look::Inside);
+    CHECK(padlock.hint().equals("VPN: inside the corporate network (Office). No tunnel is needed."));
+    CHECK(d.toasts().count() == toasts_inside + 1);
     vpn.set_state(nv::VpnState::Disconnected, 0);
     vc.tick();
     CHECK(padlock.look() == desktop::VpnTrayIcon::Look::Unlocked);
