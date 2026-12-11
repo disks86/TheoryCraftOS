@@ -182,6 +182,20 @@ a case to `make_session()`.
   "Anonymous TLS 1.2 (identity not verified), VeNCrypt TLSVnc"; no certificate question is asked.
 - **Encodings**: Raw, CopyRect, RRE, Hextile, Zlib, ZRLE and Tight (with JPEG), the cursor, desktop size and extended desktop size
   pseudo-encodings (resizing the remote desktop where the server allows it), LastRect, QEMU's extended key events and LED state.
+- **Fence** (TigerVNC, pseudo-encoding -312, message 248 both ways): a server's fence is answered with the flags this end knows
+  (BlockBefore, BlockAfter, SyncNext; Request cleared) and the same payload of up to 64 bytes. The client takes the server's messages in
+  order, so what was asked to be finished before or after the fence is. The client sends fences of its own (Request and BlockBefore,
+  payload "TCOS" and a sequence number, one at a time) after input: the answer gives the round trip and confirms the input before it.
+  While more than 2 KiB of input is unconfirmed, pointer moves that change no button are held, the latest only, and sent with the next
+  other input or when the answer comes; keys and buttons are never held.
+- **ContinuousUpdates** (pseudo-encoding -313): the server's first EndOfContinuousUpdates says it has them; after the first update the
+  client sends EnableContinuousUpdates for the whole framebuffer and stops asking for incremental updates (TigerVNC's viewer does the same).
+  A new framebuffer size (SetDesktopSize, a server-side resize) is asked for once in full and the region enabled again at the new size.
+  When the window is hidden or minimised the updates are turned off, and on again when it is shown. A server that ends them unasked
+  gets incremental requests again. TigerVNC's server offers them only to a client that asked for Fence too, which this one does.
+- **Sound**: QEMU's audio extension (pseudo-encoding -259, QEMU client message 255 subtype 1), asked for only when **Play Remote Sound**
+  is on (the same option as RDP's) and the system has a mixer: once the server acknowledges it, the client sets S16 stereo 48 kHz and
+  turns the stream on; the server's begin, data (a multiple of 4 bytes, up to 1 MiB) and end messages play through a mixer stream.
 - **Mouse**: the back and forward buttons with the ExtendedMouseButtons pseudo-encoding (-316): once the server has answered with its empty
   rectangle, a PointerEvent with bit 7 of the mask set and a second mask byte (bit 0 back, bit 1 forward); before that, or with a server
   that does not have it, they are not sent (bit 7 stays 0, as rfbproto asks).
@@ -204,8 +218,11 @@ not sent.
 
 When the screen gets the keyboard, and when a connection is made while it has it, the remote computer's Caps Lock, Num Lock and Scroll
 Lock are brought in line with this keyboard's (RDP's synchronize event; VNC through QEMU's LED state, see below). The keyboard drivers
-keep the lock state (`IKeyboard::locks()`), light the LEDs (PS/2 `0xED`, USB HID output report) and share it among all keyboards; the
-toolkit has it as `Window::lock_keys()`, `caps_lock()`, `num_lock()` and `scroll_lock()`.
+keep the lock state (`IKeyboard::locks()`), light the LEDs and share it among all keyboards: PS/2 with `0xED`, USB HID with the boot
+output report, virtio-input with EV_LED events on its status queue (queue 1, for a device that reports EV_LED codes), and Bluetooth with
+the keyboard's LED output report from its report map (HIDP: DATA|Output on the interrupt channel, with the report id when the device
+numbers its reports; HID over GATT: a write of the Report characteristic whose Report Reference names that output report, or of the Boot
+Keyboard Output Report in boot mode). The toolkit has it as `Window::lock_keys()`, `caps_lock()`, `num_lock()` and `scroll_lock()`.
 
 ## Open gaps
 
@@ -232,9 +249,10 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Printers are called from the session's thread; that the printer drivers take a job from another thread than the print spooler's has
   not been checked on hardware.
 - VNC: the lock keys are brought in line only with QEMU's LED extension (no other server says what its locks are); the back and forward
-  buttons only reach servers with the ExtendedMouseButtons extension; TigerVNC's Fence and ContinuousUpdates extensions are not offered (the
-  viewer asks for each update, which every server supports); the Extended Clipboard carries text only (RTF, HTML and pictures are declined).
-- The virtio and Bluetooth keyboards keep the lock state but do not light their LEDs: neither driver has an output path for them yet.
+  buttons only reach servers with the ExtendedMouseButtons extension; the Extended Clipboard carries text only: RTF, HTML and pictures
+  are declined because the system clipboard (`kernel::Clipboard`) holds only text or an image, with no formats beside them to put RTF
+  or HTML in. Fence and ContinuousUpdates are tested against the fake server only: QEMU's VNC server has neither, and no TigerVNC server
+  is available here.
 - The RDP client was checked against a server written from the specifications in the host tests (`tests/RdpTest.cpp`), not against a
   Windows or FreeRDP server: none was available where it was written. Likewise the Kerberos client was checked against a KDC and an
   acceptor written from the RFCs in the host tests, not against Active Directory or an MIT or Heimdal KDC.
@@ -308,7 +326,10 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   of 1024 and 2048 bits, the type 18 handshake, and the groups, public values and messages that must be refused (small, huge or even primes,
   0, 1, p - 1 and p as the public value, a generator of 1, a certificate request, a wrong Finished, every truncation and many bit flips of the
   key exchange), and that a certificate connection never offers or takes an anonymous suite. The extended mouse buttons, the Extended
-  Clipboard both ways (caps, notify, request, peek, provide in both zlib styles) with truncated and damaged messages.
+  Clipboard both ways (caps, notify, request, peek, provide in both zlib styles) with truncated and damaged messages. Fences (every flag
+  combination echoed with its payload, the block semantics, the client's own round trips, the held pointer moves), ContinuousUpdates
+  (enabling, a server without them, a resize, the window hidden and shown, the server ending them) and QEMU audio, each with truncated and
+  bit-flipped messages.
 - `tests/RemoteDesktopTest.cpp`: the window against docs/UserInterfaceGuidelines.md, working a VNC server of the test as a user does: the
   connection row, the device options (sound, microphone, Desktop folder, printers) and the settings they give the next connection, the
   password question, the picture, keys, the mouse, the clipboard both ways, Ctrl+Alt+Del, Release Keyboard,
@@ -318,6 +339,10 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/GuiTest.cpp`: the scaler's values and partial rescaling, the lock-key state of the drivers, the composite keyboard and the
   window, and digit access keys in menus.
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
-  QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
+  QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits), its Extended Clipboard caps, that it offers neither Fence nor
+  ContinuousUpdates (the client keeps asking for updates), and its audio extension with an audiodev (`-audiodev none`).
+- The keyboard LEDs: `tests/InputHotplugTest.cpp` (the virtio-input status queue against a device made of the queue's rings),
+  `tests/ClassicHidTest.cpp` (HIDP output report on the interrupt channel), `tests/BluetoothStackTest.cpp` (the LED report found in report
+  maps and built, cut and bit-flipped maps, HID over GATT writes).
 
-Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest RdpGfxTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest GuiTest`.
+Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest RdpGfxTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest GuiTest InputHotplugTest ClassicHidTest BluetoothStackTest`.

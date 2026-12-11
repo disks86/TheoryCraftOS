@@ -22,7 +22,8 @@
 
 namespace hardware {
 
-// QEMU's virtio-keyboard-pci (and any virtio-input device that reports keys).
+// QEMU's virtio-keyboard-pci (and any virtio-input device that reports keys). The lock state shows on its LEDs (EV_LED on the status queue)
+// where the device has them.
 class VirtioKeyboard final : public KeyboardBase {
  public:
   VirtioKeyboard(const IPciBus& pci, const PciDeviceInfo& device, allocators::IAllocator& allocator,
@@ -30,11 +31,12 @@ class VirtioKeyboard final : public KeyboardBase {
       : device_(pci, device, allocator, st) {}
 
   const char* name() const override { return "virtio keyboard"; }
-  bool initialize() override { return device_.initialize() && device_.kind() == VirtioInputKind::Keyboard; }
+  bool initialize() override;
   void shutdown() override { device_.shutdown(); }
 
  private:
   void fetch() override;
+  bool write_leds(uint8_t locks) override;
 
   VirtioInputDevice device_;
 };

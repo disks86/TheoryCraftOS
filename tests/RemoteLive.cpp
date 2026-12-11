@@ -20,8 +20,9 @@
 // picture to settle, types keys, asks for another desktop size, writes the picture as a PPM file and says what happened.
 //
 // Usage: RemoteLive vnc HOST PORT [--password P] [--user U] [--depth 32|16|8] [--encodings raw,copyrect,rre,hextile,zlib,zrle,tight,jpeg]
-//                                 [--ca FILE.pem] [--accept-identity] [--keys TEXT] [--resize WxH] [--ppm FILE] [--settle MS]
-// In --keys, {ctrl-alt-N} presses Ctrl+Alt+N and \n is Enter.
+//                                 [--ca FILE.pem] [--accept-identity] [--keys TEXT] [--resize WxH] [--ppm FILE] [--settle MS] [--sound]
+// In --keys, {ctrl-alt-N} presses Ctrl+Alt+N and \n is Enter. --sound plays the server's QEMU audio into a mixer over a device that counts
+// what it is given.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "Audio/AudioMixer.hpp"
 #include "PosixNetwork.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Network/RemoteDesktop/Vnc/VncSession.hpp"
@@ -51,6 +53,24 @@ struct OsRandom final : crypto::IRandom {
     fclose(f);
     return ok;
   }
+};
+
+struct CountingAudioDevice final : hardware::IAudioDevice {
+  std::atomic<uint64_t> written{0};
+  const char* name() const override { return "counting"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  uint32_t write(ConstByteView pcm) override {
+    written += pcm.size();
+    return uint32_t(pcm.size());
+  }
+  uint32_t queued_bytes() override { return 0; }
+  uint32_t free_bytes() override { return 1 << 20; }
+  void set_volume(uint8_t) override {}
+  uint8_t volume() const override { return 100; }
+  void set_muted(bool) override {}
+  bool muted() const override { return false; }
+  hardware::AudioStatistics statistics() override { return {}; }
 };
 
 static uint64_t now_ms() {
@@ -166,6 +186,9 @@ int main(int argc, char** argv) {
   settings.port = uint16_t(atoi(argv[3]));
   settings.width = settings.height = 0;
   std::string keys, ppm, encodings_list, ca_text;
+  CountingAudioDevice audio_device;
+  audio::AudioMixer mixer(audio_device, a);
+  settings.sound = false;
   uint32_t resize_w = 0, resize_h = 0, settle = 800;
   for (int i = 4; i < argc; ++i) {
     const std::string o = argv[i];
@@ -178,6 +201,11 @@ int main(int argc, char** argv) {
     else if (o == "--ppm") ppm = v, ++i;
     else if (o == "--settle") settle = uint32_t(atoi(v)), ++i;
     else if (o == "--accept-identity") host.accept_identity = true;
+    else if (o == "--sound") {
+      if (!mixer.initialize()) return 2;
+      env.mixer = &mixer;
+      settings.sound = true;
+    }
     else if (o == "--resize") {
       if (sscanf(v, "%ux%u", &resize_w, &resize_h) != 2) return 2;
       ++i;
@@ -261,11 +289,15 @@ int main(int argc, char** argv) {
     const VncSession::Statistics st = vnc.statistics();
     printf("updates %llu rectangles %llu encodings", (unsigned long long)st.updates, (unsigned long long)st.rectangles);
     static const char* names[] = {"raw", "copyrect", "rre", "hextile", "zlib", "tight", "zrle", "cursor", "desktopsize", "extdesktopsize", "lastrect", "qemukeys", "qemuleds",
-                                  "extmouse"};
+                                  "extmouse", "qemuaudio"};
     for (uint32_t i = 0; i < sizeof names / sizeof names[0]; ++i)
       if (st.encodings_seen & (1u << i)) printf(" %s", names[i]);
     printf("\n");
-    printf("extensions:%s%s\n", vnc.extended_clipboard() ? " extclipboard" : "", vnc.extended_mouse_buttons() ? " extmouse" : "");
+    printf("extensions:%s%s%s%s%s%s\n", vnc.extended_clipboard() ? " extclipboard" : "", vnc.extended_mouse_buttons() ? " extmouse" : "",
+           vnc.fence_supported() ? " fence" : "", vnc.continuous_updates_supported() ? " continuousupdates" : "", vnc.continuous_updates() ? " (on)" : "",
+           vnc.audio_enabled() ? " audio" : "");
+    printf("fences answered %llu, round trips %llu (last %u ms), audio streams %u, audio bytes %llu\n", (unsigned long long)st.fences_answered,
+           (unsigned long long)st.fence_round_trips, st.round_trip_ms, st.audio_streams, (unsigned long long)st.audio_bytes);
     if (!ppm.empty()) printf("picture %s\n", write_ppm(*session, ppm.c_str()) ? "written" : "NOT written");
     session->disconnect();
   });

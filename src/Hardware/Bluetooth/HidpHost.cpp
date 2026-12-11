@@ -333,6 +333,8 @@ bool HidpHost::plan_input(Device& d) {
     r.used = true;
     copy_text(r.label, sizeof r.label, d.name[0] ? d.name : "Bluetooth device");
     if (keyboard || consumer) r.keyboard = UniquePointer<BluetoothHidKeyboard>::make(allocator_);
+    // (its LEDs, where the map has an LED output report: the id goes in front of it when the device numbers its reports)
+    if (r.keyboard && keyboard && d.map->leds.present) r.keyboard->set_led_report(d.map->leds, d.numbered);
     if (pointer) {
       r.mouse = UniquePointer<BluetoothHidMouse>::make(allocator_);
       for (uint32_t k = 0; k < d.route_count && r.mouse; ++k)
@@ -507,6 +509,19 @@ void HidpHost::service(IBluetoothRemote& remote) {
   for (uint32_t i = 0; i < HidpReportLink::kQueue && d.link->take_output(ByteView(packet).subview(1), &length); ++i) {
     packet[0] = static_cast<uint8_t>(hidp::kData | hidp::kReportOutput);
     if (channel_open(d.interrupt, d.acl, d.interrupt_cid)) (void)l2.send(*d.interrupt, ConstByteView(packet).first(1 + length));
+  }
+  // The keyboard's LEDs: its LED output report, as DATA|Output on the interrupt channel too (HID Profile 1.1: output reports go there; a
+  // keyboard takes them there as the boot protocol does).
+  {
+    bool have = false;
+    {
+      kernel::ScopedMutex lock(mutex_);
+      if (d.record >= 0 && records_[d.record].keyboard) have = records_[d.record].keyboard->take_led_report(ByteView(packet).subview(1), &length);
+    }
+    if (have && channel_open(d.interrupt, d.acl, d.interrupt_cid)) {
+      packet[0] = static_cast<uint8_t>(hidp::kData | hidp::kReportOutput);
+      if (l2.send(*d.interrupt, ConstByteView(packet).first(1 + length)) == HciResult::Ok) ++led_reports_;
+    }
   }
   // One control transaction at a time, given up after kControlTicks.
   if (d.link->control_in_flight()) {
