@@ -63,7 +63,7 @@ MFCreateSequencerSource @62
 MFCreateSequencerSourceRemoteStream @63
 MFCreateSimpleTypeHandler @64
 MFCreateSoundEventSchemePlugin @65
-MFCreateSourceResolver @66
+MFCreateSourceResolver = mfplat.MFCreateSourceResolver @66
 MFCreateStandardQualityManager @67
 MFCreateTopoLoader @68
 MFCreateTopology @69
@@ -81,8 +81,8 @@ MFEnumDeviceSources @80
 MFGetLocalId @81
 MFGetMultipleServiceProviders @82
 MFGetService @83
-MFGetSupportedMimeTypes @84
-MFGetSupportedSchemes @85
+MFGetSupportedMimeTypes = mfplat.MFGetSupportedMimeTypes @84
+MFGetSupportedSchemes = mfplat.MFGetSupportedSchemes @85
 MFGetSystemId @86
 MFGetTopoNodeCurrentType @87
 MFLoadSignedLibrary @88
