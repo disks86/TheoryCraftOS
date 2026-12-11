@@ -48,6 +48,12 @@ remote_src="src/SmartCard/Atr.cpp src/SmartCard/T1.cpp src/SmartCard/SmartCardMa
             src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Tls/DtlsClient.cpp"
 # What the RDP channels play into and record from (rdpsnd, AUDIO_INPUT: the sound server, and the ADPCM decoders of src/Media/Audio/Wav.cpp). Not in
 # $remote_src: the desktop tests have them through $gui_audio already.
+# The XPS renderer and printer driver Easy Print prints with (src/Document/Xps/XpsEasyPrint.cpp), for the RDP channel tests (which have
+# VideoTypes.cpp and VideoFrameBuffer.cpp through $h264_dec).
+xps_print_deps="src/Document/Xps/*.cpp src/Math/FloatMath.cpp src/Hardware/Printer/PrintJob.cpp src/Hardware/Printer/Halftone.cpp src/Hardware/Printer/PrinterTypes.cpp \
+            src/Hardware/Printer/TextLayout.cpp src/Presentation/Xml.cpp src/Font/TrueType.cpp src/Font/WoffDecode.cpp src/Font/FontDataSans.cpp src/Media/Zip.cpp src/Media/Zlib.cpp \
+            src/Media/Image.cpp src/Media/ImageCodecs.cpp src/Media/Image/*.cpp src/Hardware/VideoCodec/Software/JpegDecoder.cpp src/Hardware/VideoCodec/Software/JpegEncoder.cpp \
+            src/Hardware/VideoCodec/ColorConvert.cpp"
 smartcard_deps="src/SmartCard/Atr.cpp src/SmartCard/T1.cpp src/SmartCard/SmartCardManager.cpp"
 rdp_channel_deps="src/Audio/Resampler.cpp src/Audio/AudioStream.cpp src/Audio/AudioMixer.cpp src/Audio/AudioCaptureHub.cpp src/Audio/CaptureStream.cpp \
             src/Hardware/AudioDevice/CaptureRing.cpp src/Media/Audio/Wav.cpp src/Media/Audio/Pcm.cpp src/Media/AudioData.cpp"
@@ -881,7 +887,7 @@ for t in "${WANTED[@]}"; do
     RdpOrdersTest) build_and_run RdpOrdersTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpOrdersTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpOrders.cpp src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Network/RemoteDesktop/Rdp/RdpGdi.cpp src/Network/RemoteDesktop/Rdp/RdpGdiPlus.cpp $metafile_deps $metafile_video src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Kernel/Sync.cpp ;;
     MetafileTest) build_and_run MetafileTest tests/MetafileTest.cpp tests/KernelStubs.cpp $metafile_deps $metafile_video src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/FileSystem/FileSystemTypes.cpp src/Kernel/Sync.cpp ;;
     RdpBulkTest) build_and_run RdpBulkTest tests/RdpBulkTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpBulk.cpp ;;
-    RdpTest) build_and_run RdpTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/ChangeWatch.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/Smb/Ntlm.cpp src/Crypto/*.cpp \
+    RdpTest) build_and_run RdpTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/ChangeWatch.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/RemoteDesktop/EasyPrint.cpp src/Network/Smb/Ntlm.cpp src/Crypto/*.cpp \
                 src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Tls/DtlsClient.cpp \
                 src/Network/Dns/AddressText.cpp src/Network/PhysicalRoute.cpp src/Hardware/Keyboard/KeyCodes.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp $rdp_channel_deps $h264_dec $metafile_deps -lpthread ;;
     # The RDP channels (dynamic channels, display control, sound, the microphone, drive and printer redirection) against server ends of the test.
@@ -891,6 +897,7 @@ for t in "${WANTED[@]}"; do
                 src/Network/RemoteDesktop/Rdp/RdpShortNames.cpp src/Network/RemoteDesktop/Rdp/RdpSerial.cpp src/FileSystem/ChangeWatch.cpp src/FileSystem/Ram/*.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp src/Desktop/RemoteScreenScaler.cpp src/Network/RemoteDesktop/Rdp/RdpRail.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpAvc.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp \
+                src/Network/RemoteDesktop/Rdp/RdpXps.cpp src/Network/RemoteDesktop/EasyPrint.cpp $xps_print_deps \
                 $remote_session_deps src/FileSystem/FileSystemTypes.cpp src/Network/PhysicalRoute.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $rdp_channel_deps $h264_dec -lpthread ;;
     # The RDP UDP transport (MS-RDPEUDP) against a server end written from the specification: handshake, ACK vectors, loss, FEC.
     RdpUdpTest) build_and_run RdpUdpTest tests/RdpUdpTest.cpp src/Network/RemoteDesktop/Rdp/RdpUdp.cpp tests/KernelStubs.cpp ;;
@@ -912,7 +919,7 @@ for t in "${WANTED[@]}"; do
     # The Remote Desktop window working a VNC server of the test, on real threads (tests/HostThreads.cpp): the session runs on one of its own.
     # (Not the document and slide controls: what UBSan records of their types needs the word processor.)
     RemoteDesktopTest) build_and_run RemoteDesktopTest -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RemoteDesktopTest.cpp tests/HostThreads.cpp src/Kernel/Clipboard.cpp \
-                src/Desktop/RemoteDesktop.cpp src/Desktop/RemoteProgramDialog.cpp src/Desktop/RemoteDesktopSettings.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Desktop/CredentialsDialog.cpp src/Desktop/TransferDialogs.cpp src/Gui/*.cpp $(ls src/Gui/Controls/*.cpp | grep -vE "DocumentView|PageRasterizer|SlideView|SlideList") src/Gui/Windows/*.cpp \
+                src/Desktop/RemoteDesktop.cpp src/Desktop/RemotePrintDialog.cpp src/Hardware/Printer/PrinterTypes.cpp src/Desktop/RemoteProgramDialog.cpp src/Desktop/RemoteDesktopSettings.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Desktop/CredentialsDialog.cpp src/Desktop/TransferDialogs.cpp src/Gui/*.cpp $(ls src/Gui/Controls/*.cpp | grep -vE "DocumentView|PageRasterizer|SlideView|SlideList") src/Gui/Windows/*.cpp \
                 src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Math/FloatMath.cpp src/Hardware/Keyboard/KeyCodes.cpp $remote_src src/Crypto/*.cpp \
                 src/Network/Tls/TlsKeys.cpp src/Network/Dns/AddressText.cpp src/Media/Zlib.cpp src/Hardware/VideoCodec/Software/Jpeg*.cpp \
                 src/Hardware/VideoCodec/ColorConvert.cpp src/Font/*.cpp src/Media/Image.cpp src/Media/ImageCodecs.cpp src/Media/Image/*.cpp $rdp_channel_deps $h264_dec ;;

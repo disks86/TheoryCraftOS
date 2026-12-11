@@ -165,6 +165,11 @@ Status read_print_ticket(allocators::IAllocator& allocator, ConstByteView xml, P
       else if (choice.equals("Manual")) out->bin = TicketBin::Manual;
       else if (choice.equals("Cassette") || choice.equals("Upper")) out->bin = TicketBin::Tray1;
       else if (choice.equals("Lower")) out->bin = TicketBin::Tray2;
+    } else if ((feature.equals("JobInputBin") || feature.equals("DocumentInputBin") || feature.equals("PageInputBin")) && !named) {
+      // The driver's own name for the second tray.
+      StringView value, uri, local;
+      if (tree.attribute(option, "name", &value) && tree.resolve_qname(option, value, &uri, &local) && uri.equals(kNsDriverKeywords) && local.equals("Tray2"))
+        out->bin = TicketBin::Tray2;
     } else if (feature.equals("PageOutputQuality") && named) {
       out->draft_set = true;
       out->draft = choice.equals("Draft");

@@ -70,6 +70,7 @@ bool RdpChannelSet::initialize() {
     devices_ = UniquePointer<RdpDevices>::make(allocator_, allocator_, self, drive, StringView(filesystem::layout::kDesktop), printers, settings_.client_name);
     if (devices_) devices_->set_smart_cards(smart_cards);
     if (devices_) devices_->set_ports(ports);
+    if (devices_ && printers) devices_->set_easy_print(environment_.easy_print);
     if (!devices_ || !devices_->initialize() || !add_static(devices_.get())) [[unlikely]] return false;
   }
   if (sound) {
@@ -88,6 +89,11 @@ bool RdpChannelSet::initialize() {
   if (microphone) {
     microphone_ = UniquePointer<RdpAudioInput>::make(allocator_, allocator_, self, *environment_.capture);
     if (!microphone_ || !dynamic_->add_listener(RdpAudioInput::kName, *microphone_)) [[unlikely]] return false;
+  }
+  if (devices_ && devices_->offers_xps()) {
+    // Easy Print: the printers are announced for XPS only with both of its channels listened for.
+    xps_ = UniquePointer<XpsPrinting>::make(allocator_, allocator_, self, *devices_, *environment_.easy_print, settings_.print_prompts);
+    if (!xps_ || !dynamic_->add_listener(XpsPrinting::kTicketName, *xps_) || !dynamic_->add_listener(XpsPrinting::kDriverName, *xps_)) [[unlikely]] return false;
   }
   if (settings_.remote_apps) {
     rail_ = UniquePointer<RailChannel>::make(allocator_, self, *settings_.remote_apps);
@@ -187,6 +193,7 @@ bool RdpChannelSet::poll(uint64_t now_ms, bool activated, uint32_t width, uint32
   if (microphone_ && !microphone_->poll(now_ms)) return false;
   if (devices_ && !devices_->poll(now_ms)) return false;
   if (rail_ && !rail_->poll()) return false;
+  if (xps_ && dynamic_ && !xps_->poll(*dynamic_, now_ms)) return false;
   return true;
 }
 
@@ -199,6 +206,7 @@ uint32_t RdpChannelSet::poll_interval_ms() const {
   if (devices_ && devices_->ports_busy()) sooner(RedirectedPorts::kPollMs);
   if (devices_ && devices_->smart_card() && devices_->smart_card()->waiting()) sooner(RdpSmartCard::kWaitPollMs);
   if (rail_) sooner(RailChannel::kPollMs);   // (what the windows' frames ask - a move, a close - goes out this soon)
+  if (xps_ && xps_->busy()) sooner(100);     // (a dialog's answer goes out this soon)
   return interval;
 }
 

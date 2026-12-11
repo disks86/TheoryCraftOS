@@ -26,18 +26,22 @@
 //     requests), only when the user turned that on;
 //   * this computer's printers (SessionEnvironment::printers), each with the class driver of the language it reads (PostScript: "Microsoft
 //     PS Class Driver"; PCL: "Microsoft PCL6 Class Driver"; a printer that reads neither is not offered). The server prints to it with the
-//     driver: a create starts a job, writes add to it, and the close submits it to the printer (hardware::IPrinter::submit);
+//     driver: a create starts a job, writes add to it, and the close submits it to the printer (hardware::IPrinter::submit). With an Easy
+//     Print driver (set_easy_print(), EasyPrint.hpp) each printer is announced with RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT too: the server may
+//     then print through its own XPS driver, which asks this computer's driver over MS-RDPEXPS (Rdp/RdpXps.hpp), and says so with
+//     DR_PRN_USING_XPS; from then on the printer's jobs are XPS documents, rendered on close to what the printer reads, with the settings
+//     their print tickets give (IEasyPrintDriver::print_xps). A job that cannot be rendered fails its close with the NTSTATUS that says why;
 //   * with set_ports(), this computer's serial ports as COM1, COM2, ... and parallel ports as LPT1, ... (RdpSerial.hpp has their requests).
 //
 //   * this computer's smart-card readers (SessionEnvironment::smart_cards, set with set_smart_cards()), as the device "SCARD": the calls of
 //     the remote computer's winscard go to the resource manager (MS-RDPESC, Rdp/RdpSmartCard.hpp).
 //
-// Not offered: printing in XPS (nothing here renders XPS to what a printer reads).
 #pragma once
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSerial.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSmartCard.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpXps.hpp"
 #include "Utility/SharedPointer.hpp"
 
 namespace network::remote {
@@ -50,7 +54,7 @@ class IPrinter;
 
 namespace network::remote::rdp {
 
-class RdpDevices final : public IStaticChannel, private IIoCompletions {
+class RdpDevices final : public IStaticChannel, public IXpsPrinters, private IIoCompletions {
  public:
   static constexpr uint16_t kComponentCore = 0x4472, kComponentPrinter = 0x5052;
   enum : uint16_t {
@@ -75,6 +79,9 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   void set_smart_cards(smartcard::SmartCardManager* manager) { smart_card_manager_ = manager; }
   // The serial and parallel ports to offer (may be null: none); before initialize().
   void set_ports(IRedirectedPorts* ports) { ports_source_ = ports; }
+  // The driver that renders XPS jobs (null: none, and no printer is announced for XPS); before initialize().
+  void set_easy_print(IEasyPrintDriver* driver) { easy_print_ = driver; }
+  bool offers_xps() const { return easy_print_ != nullptr && printer_count_ > 0; }
   [[nodiscard]] bool initialize();
   // Change notifications of the drive. False ends the session.
   bool poll(uint64_t now_ms);
@@ -90,6 +97,11 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   RedirectedDrive* drive() { return drive_.get(); }
   RedirectedPorts* ports() { return ports_.get(); }
   uint64_t jobs_submitted() const { return jobs_submitted_; }
+  // The printer `device_id` is in XPS mode (the server sent DR_PRN_USING_XPS).
+  bool xps_mode(uint32_t device_id) const;
+
+  // IXpsPrinters: a printer announced for XPS.
+  hardware::IPrinter* xps_printer(uint32_t client_printer_id) override;
 
   // IStaticChannel
   const char* channel_name() const override { return "rdpdr"; }
@@ -108,6 +120,8 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   bool send_device_list();
   bool handle_io(ConstByteView body);
   bool printer_io(Printer& printer, const DeviceIoRequest& request);
+  // The NTSTATUS of closing a job: submitted as it is, or (XPS mode) rendered first.
+  uint32_t print_job(Printer& printer, ConstByteView data);
   // IIoCompletions
   bool complete(uint32_t device_id, uint32_t completion_id, uint32_t status, ConstByteView body) override;
 
@@ -129,6 +143,7 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   UniquePointer<RdpSmartCard> smart_card_;
   uint64_t jobs_submitted_ = 0;
   IRedirectedPorts* ports_source_ = nullptr;
+  IEasyPrintDriver* easy_print_ = nullptr;
   UniquePointer<RedirectedPorts> ports_;
 };
 

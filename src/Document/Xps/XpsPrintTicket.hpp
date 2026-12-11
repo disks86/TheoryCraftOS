@@ -39,6 +39,9 @@ namespace document::xps {
 
 inline constexpr StringView kNsPrintSchemaKeywords = "http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords";
 inline constexpr StringView kNsPrintSchemaFramework = "http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework";
+// The private namespace of this system's printer driver (XpsPrintDriver.hpp): the options the Print Schema Keywords have no name for (the
+// second tray, the resolutions). Read here too, so a ticket the driver wrote prints as it says.
+inline constexpr StringView kNsDriverKeywords = "http://schemas.theorycraftos.org/printing/2026/driver";
 
 enum class TicketPaper : uint8_t { Unset, A4, Letter, Legal, Executive, A5, B5, A6, Monarch, Other };
 enum class TicketOrientation : uint8_t { Unset, Portrait, Landscape, ReversePortrait, ReverseLandscape };

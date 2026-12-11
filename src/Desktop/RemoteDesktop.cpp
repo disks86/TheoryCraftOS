@@ -382,7 +382,7 @@ RemoteDesktop::RemoteDesktop(allocators::IAllocator& allocator)
     : Frame(allocator), menu_(allocator), connect_row_(allocator), status_bar_(allocator), screen_area_(allocator), protocol_label_(allocator), computer_label_(allocator),
       user_label_(allocator), status_(allocator), security_(allocator), protocol_(allocator), computer_(allocator), user_(allocator), connect_(allocator),
       disconnect_(allocator), screen_(allocator, *this), hscroll_(allocator, Orientation::Horizontal), vscroll_(allocator, Orientation::Vertical), credentials_(allocator),
-      identity_(allocator), settings_(allocator), clear_question_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator),
+      identity_(allocator), print_dialog_(allocator), settings_(allocator), clear_question_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator),
       title_text_(allocator), program_dialog_(allocator), last_program_(allocator), last_arguments_(allocator), last_folder_(allocator),
       question_user_(allocator), question_note_(allocator), answer_user_(allocator), answer_password_(allocator) {
   set_title("Remote Desktop");
@@ -391,6 +391,7 @@ RemoteDesktop::RemoteDesktop(allocators::IAllocator& allocator)
   set_minimize_enabled(true);
 
   for (uint32_t i = 0; i < RemoteDesktopSettings::kMaxRecent; ++i) recent_slots_[i] = {this, i};
+  print_prompts_.set_notify(&RemoteDesktop::on_print_prompts, this);
   build_menus();
 
   // The row that connects: the protocol, the computer, who signs in.
@@ -622,6 +623,7 @@ bool RemoteDesktop::start_session(Protocol protocol, StringView computer, String
   settings.printers = share_printers_;
   settings.smart_cards = share_smart_cards_;
   settings.ports = share_ports_;
+  settings.print_prompts = &print_prompts_;
   // The desktop size asked of an RDP server: what the window shows without scrolling (whole multiples of 4 wide). A VNC server's desktop is
   // shared with whoever sits at it, so its size is left as it is (0).
   const bool rdp = protocol == Protocol::Rdp;
@@ -701,6 +703,9 @@ void RemoteDesktop::end_session() {
   program_mode_ = false;
   if (credentials_.showing()) credentials_.close();
   if (identity_.showing()) identity_.close();
+  // Easy Print's questions go with the session: one shown is withdrawn (its dialog closes, and its answer frees it).
+  print_prompts_.clear();
+  process_print_prompts();
 }
 
 void RemoteDesktop::close_now() { close(); }
@@ -1056,6 +1061,7 @@ void RemoteDesktop::ring_bell() {
 void RemoteDesktop::process_events() {
   __atomic_store_n(&events_, false, __ATOMIC_SEQ_CST);
   if (!session_) {
+    process_print_prompts();   // (a session that ended withdrew its questions: their dialog closes)
     update_commands();
     return;
   }
@@ -1096,6 +1102,7 @@ void RemoteDesktop::process_events() {
   update_status();
   process_program();
   show_question();
+  process_print_prompts();
   update_commands();
 }
 
@@ -1303,6 +1310,34 @@ bool RemoteDesktop::ask_new_password(const PasswordChangeQuestion& question, Str
       return yes;
     }
   }
+}
+
+void RemoteDesktop::on_print_prompts(void* self) { static_cast<RemoteDesktop*>(self)->session_changed(); }
+
+void RemoteDesktop::process_print_prompts() {
+  if (print_dialog_.showing()) {
+    bool withdrawn = false, moved = false;
+    int32_t x = 0, y = 0;
+    if (!print_prompts_.take_change(print_dialog_.prompt_id(), &withdrawn, &moved, &x, &y)) return;
+    if (withdrawn) {
+      print_dialog_.close();   // (on_print_dialog_done answers it, which the session no longer waits for)
+      return;
+    }
+    if (moved) print_dialog_.move_to(x, y);
+    return;
+  }
+  WindowManager* wm = manager();
+  if (!wm) return;   // (shown once the window is on the screen)
+  network::remote::PrintPrompts::Prompt prompt;
+  if (!print_prompts_.take_shown(&prompt)) return;
+  if (!print_dialog_.show(*wm, prompt, host_text_.view(), {&RemoteDesktop::on_print_dialog_done, this})) [[unlikely]]
+    print_prompts_.answer(prompt.id, false, prompt.settings);
+}
+
+void RemoteDesktop::on_print_dialog_done(void* self, Control&) {
+  auto* d = static_cast<RemoteDesktop*>(self);
+  d->print_prompts_.answer(d->print_dialog_.prompt_id(), d->print_dialog_.accepted(), d->print_dialog_.settings());
+  d->process_print_prompts();   // the next question, if one waits
 }
 
 void RemoteDesktop::show_question() {
