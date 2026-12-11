@@ -542,27 +542,10 @@ EXPORT HRESULT WINAPI MFCreateAttributes(IMFAttributes **attributes, UINT32 size
   return S_OK;
 }
 
-/* ---- The blob ----
- * A header (a signature and the number of items), then an entry for each item - its key, its kind and either the value itself (UINT32, UINT64, double) or the
- * size and the offset, from the start of the blob, of its data (GUID, string with its terminator, blob) - and the data of those items after the entries, the
- * first item's last. An IUnknown item has an entry and no data: an object cannot be written, and reading the blob back leaves the key out. */
-#define BLOB_MAGIC 0x494d4641u      /* "AFMI" in the file: "IMFA" as a number */
-typedef struct BlobHeader {
-  UINT32 magic;
-  UINT32 count;
-} BlobHeader;
-typedef struct BlobEntry {
-  GUID key;
-  UINT64 type;
-  union {
-    double number;
-    UINT32 u32;
-    UINT64 u64;
-    struct { UINT64 size, offset; } data;
-  } u;
-} BlobEntry;
-_Static_assert(sizeof(BlobHeader) == 8, "the blob header is 8 bytes");
-_Static_assert(sizeof(BlobEntry) == 40, "a blob entry is 40 bytes");
+/* ---- The blob: its layout and its reader are in blob.inc ---- */
+_Static_assert(BLOB_KIND_UINT32 == (int)MF_ATTRIBUTE_UINT32 && BLOB_KIND_UINT64 == (int)MF_ATTRIBUTE_UINT64 && BLOB_KIND_DOUBLE == (int)MF_ATTRIBUTE_DOUBLE &&
+               BLOB_KIND_GUID == (int)MF_ATTRIBUTE_GUID && BLOB_KIND_STRING == (int)MF_ATTRIBUTE_STRING && BLOB_KIND_BLOB == (int)MF_ATTRIBUTE_BLOB &&
+               BLOB_KIND_IUNKNOWN == (int)MF_ATTRIBUTE_IUNKNOWN, "the blob's kinds are MF_ATTRIBUTE_TYPE's");
 
 /* The bytes of an item's data in the blob (0 for the kinds kept in the entry), or an error for a string that cannot be measured. */
 static HRESULT blob_data_size(IMFAttributes *attributes, const GUID *key, MF_ATTRIBUTE_TYPE type, UINT32 *bytes) {
@@ -658,49 +641,37 @@ EXPORT HRESULT WINAPI MFGetAttributesAsBlob(IMFAttributes *attributes, UINT8 *bu
 
 /* The store gets the blob's items in place of its own; a blob that is not one, or is cut short, changes nothing. */
 EXPORT HRESULT WINAPI MFInitAttributesFromBlob(IMFAttributes *dest, const UINT8 *buffer, UINT size) {
-  BlobHeader header;
+  static const HRESULT results[] = {S_OK, E_INVALIDARG, E_UNEXPECTED};      /* (BLOB_OK, BLOB_INVALID, BLOB_UNEXPECTED) */
   IMFAttributes *loaded = NULL;
+  UINT32 count = 0;
   HRESULT hr;
   if (!dest || !buffer) return E_INVALIDARG;
-  if (size < sizeof header) return E_INVALIDARG;
-  memcpy(&header, buffer, sizeof header);
-  if (header.magic != BLOB_MAGIC) return E_UNEXPECTED;
-  if (header.count > (size - sizeof header) / sizeof(BlobEntry)) return E_INVALIDARG;
-  if (FAILED(hr = MFCreateAttributes(&loaded, header.count))) return hr;
-  for (UINT32 i = 0; i < header.count && SUCCEEDED(hr); ++i) {
-    BlobEntry entry;
-    memcpy(&entry, buffer + sizeof header + (SIZE_T)i * sizeof entry, sizeof entry);
-    const BOOL has_data = entry.type == MF_ATTRIBUTE_GUID || entry.type == MF_ATTRIBUTE_STRING || entry.type == MF_ATTRIBUTE_BLOB;
-    if (has_data && (entry.u.data.offset > size || entry.u.data.size > size - entry.u.data.offset)) { hr = E_INVALIDARG; break; }
-    const UINT8 *data = has_data ? buffer + (SIZE_T)entry.u.data.offset : NULL;
-    const SIZE_T bytes = has_data ? (SIZE_T)entry.u.data.size : 0;
-    switch (entry.type) {
-      case MF_ATTRIBUTE_UINT32: hr = IMFAttributes_SetUINT32(loaded, &entry.key, entry.u.u32); break;
-      case MF_ATTRIBUTE_UINT64: hr = IMFAttributes_SetUINT64(loaded, &entry.key, entry.u.u64); break;
-      case MF_ATTRIBUTE_DOUBLE: hr = IMFAttributes_SetDouble(loaded, &entry.key, entry.u.number); break;
+  if (FAILED(hr = results[blob_parse_header(buffer, size, &count)])) return hr;
+  if (FAILED(hr = MFCreateAttributes(&loaded, count))) return hr;
+  for (UINT32 i = 0; i < count && SUCCEEDED(hr); ++i) {
+    BlobItem item;
+    if (FAILED(hr = results[blob_parse_entry(buffer, size, i, &item)])) break;
+    switch (item.kind) {
+      case MF_ATTRIBUTE_UINT32: hr = IMFAttributes_SetUINT32(loaded, &item.key, item.u.u32); break;
+      case MF_ATTRIBUTE_UINT64: hr = IMFAttributes_SetUINT64(loaded, &item.key, item.u.u64); break;
+      case MF_ATTRIBUTE_DOUBLE: hr = IMFAttributes_SetDouble(loaded, &item.key, item.u.number); break;
       case MF_ATTRIBUTE_GUID: {
         GUID value;
-        if (bytes != sizeof value) { hr = E_UNEXPECTED; break; }
-        memcpy(&value, data, sizeof value);
-        hr = IMFAttributes_SetGUID(loaded, &entry.key, &value);
+        memcpy(&value, item.data, sizeof value);
+        hr = IMFAttributes_SetGUID(loaded, &item.key, &value);
         break;
       }
       case MF_ATTRIBUTE_STRING: {
-        /* (a whole number of characters, the last of them the terminator; copied out, since the blob need not be aligned for WCHARs) */
-        WCHAR *text;
-        if (bytes < sizeof(WCHAR) || bytes % sizeof(WCHAR) || data[bytes - 1] || data[bytes - 2]) { hr = E_UNEXPECTED; break; }
-        if (!(text = mf_alloc(bytes))) { hr = E_OUTOFMEMORY; break; }
-        memcpy(text, data, bytes);
-        hr = IMFAttributes_SetString(loaded, &entry.key, text);
+        /* (copied out, since the blob need not be aligned for WCHARs) */
+        WCHAR *text = mf_alloc(item.bytes);
+        if (!text) { hr = E_OUTOFMEMORY; break; }
+        memcpy(text, item.data, item.bytes);
+        hr = IMFAttributes_SetString(loaded, &item.key, text);
         mf_free(text);
         break;
       }
-      case MF_ATTRIBUTE_BLOB:
-        if (bytes > 0xffffffffu) { hr = E_INVALIDARG; break; }
-        hr = IMFAttributes_SetBlob(loaded, &entry.key, data, (UINT32)bytes);
-        break;
-      case MF_ATTRIBUTE_IUNKNOWN: break;      /* (no object in a blob) */
-      default: hr = E_UNEXPECTED; break;
+      case MF_ATTRIBUTE_BLOB: hr = IMFAttributes_SetBlob(loaded, &item.key, item.data, (UINT32)item.bytes); break;
+      default: break;      /* (MF_ATTRIBUTE_IUNKNOWN: no object in a blob) */
     }
   }
   if (SUCCEEDED(hr)) hr = IMFAttributes_CopyAllItems(loaded, dest);

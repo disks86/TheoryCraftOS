@@ -34,14 +34,20 @@
  *  - dxgi.inc: MFCreateDXGIDeviceManager (IMFDXGIDeviceManager) and the shared one (MFLockDXGIDeviceManager);
  *  - transform.inc: the registry of transforms (MFTRegister / MFTUnregister under HKCR\MediaFoundation\Transforms, the process's local registrations), their
  *    enumeration (MFTEnum, MFTEnumEx, MFTEnum2 with IMFActivate objects, MFTGetInfo). No transform comes with the system: an enumeration of what nobody
- *    registered has no results.
+ *    registered has no results;
+ *  - blob.inc: the readers of serialized data (the attribute blob, the cursor a serialized presentation is read with), which a host test runs too;
+ *  - bytestream.inc: byte streams over files (MFCreateFile, MFCreateTempFile, MFBeginCreateFile) and over IStreams, their wrapper, and IStreams over them;
+ *  - descriptor.inc: stream and presentation descriptors and the serialized presentation;
+ *  - clock.inc: the system time source;
+ *  - plugin.inc: the plug-in control (preferred and disabled classes);
+ *  - resolver.inc: the source resolver, the scheme and byte stream handlers of the process and of the registry, MFGetSupportedSchemes / MimeTypes. The file:
+ *    scheme is built in; no media source comes with this library, so a media source is made only by a handler somebody registered;
+ *  - misc.inc: MFInitVideoFormat, MFGetMFTMerit, MFJoinWorkQueue / MFUnjoinWorkQueue (a file's I/O completions on a work queue).
  *
- * What is not here: byte streams and files (MFCreateFile, MFCreateMFByteStreamOnStream ...), the source resolver and scheme / byte stream handlers, presentation
- * and stream descriptors, the system time source, the plug-in control, sockets and name resolution, content protection, sensors, WIC bitmap buffers, shared
- * memory buffers, media extensions, the multiplexer helpers, MFSerializeEvent / MFDeserializeEvent, MFCombineSamples / MFSplitSample (Windows does not document
- * how a combined sample holds its parts), MFJoinWorkQueue (I/O completion on a work queue), MFGetMFTMerit (a hardware transform's signed merit), MFInitVideoFormat (the table of standard
- * video formats), the undocumented MFGetPlatformVersion / MFGetPlatformFlags / MFAppendCollection. Each fails with
- * E_NOTIMPL and its out-parameters cleared (the documented ones below in unimplemented.inc; the rest are the build's stubs, which answer E_NOTIMPL too).
+ * What is not here: sockets and name resolution, content protection, sensors, shared memory buffers, media extensions, MFSerializeEvent /
+ * MFDeserializeEvent, the undocumented MFGetPlatformVersion / MFGetPlatformFlags / MFAppendCollection (the build's stubs, which answer E_NOTIMPL), and what
+ * unimplemented.inc lists with its reasons: WIC bitmap buffers (no windowscodecs.dll), MFCombineSamples / MFSplitSample and the multiplexed-stream helpers
+ * (Windows does not document what those objects hold). Each of these fails with E_NOTIMPL and its out-parameters cleared.
  *
  * Built freestanding over kernel32.dll, ntdll.dll, ole32.dll (the task allocator, PROPVARIANTs, CoCreateInstance, marshalling) and advapi32.dll (the registry);
  * avrt.dll and user32.dll are loaded when a work queue needs them. */
@@ -144,7 +150,9 @@ EXPORT HRESULT WINAPI MFGetAttributesAsBlobSize(IMFAttributes *attributes, UINT3
 EXPORT HRESULT WINAPI MFGetAttributesAsBlob(IMFAttributes *attributes, UINT8 *buffer, UINT size);
 EXPORT HRESULT WINAPI MFInitAttributesFromBlob(IMFAttributes *attributes, const UINT8 *buffer, UINT size);
 EXPORT LONGLONG WINAPI MFGetSystemTime(void);
+static BOOL plugin_disabled(DWORD type, const CLSID *clsid);
 
+#include "blob.inc"
 #include "attributes.inc"
 #include "mediatype.inc"
 #include "buffer.inc"
@@ -153,6 +161,12 @@ EXPORT LONGLONG WINAPI MFGetSystemTime(void);
 #include "queue.inc"
 #include "dxgi.inc"
 #include "transform.inc"
+#include "bytestream.inc"
+#include "descriptor.inc"
+#include "clock.inc"
+#include "plugin.inc"
+#include "resolver.inc"
+#include "misc.inc"
 #include "unimplemented.inc"
 
 /* ---- The platform's lifetime ----
@@ -262,6 +276,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     queues_module_init();
     dxgi_module_init();
     transforms_module_init();
+    plugins_module_init();
+    handlers_module_init();
+    io_module_init();
   }
   return TRUE;
 }
