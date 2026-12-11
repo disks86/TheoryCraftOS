@@ -127,4 +127,25 @@ char key_to_ascii(uint8_t usage, uint8_t modifiers) {
   return ArrayView<const char>(shift ? kShifted : kPlain)[usage - kFirst];  // checked: usage is in range, the tables hold kFirst..kLast
 }
 
+namespace {
+// Keypad 1..9, 0, . (usages 0x59..0x63) without Num Lock.
+constexpr uint8_t kKeypadDigitFirst = 0x59;
+constexpr uint8_t kKeypadNavigation[] = {0x4D, 0x51, 0x4E, 0x50, 0x00, 0x4F, 0x4A, 0x52, 0x4B, 0x49, 0x4C};
+static_assert(sizeof(kKeypadNavigation) == kKeypadLast - kKeypadDigitFirst + 1, "one key per keypad digit usage");
+}  // namespace
+
+uint8_t keypad_navigation(uint8_t usage) {
+  if (uint32_t(usage - kKeypadDigitFirst) > uint32_t(kKeypadLast - kKeypadDigitFirst)) return usage;
+  return ArrayView<const uint8_t>(kKeypadNavigation)[usage - kKeypadDigitFirst];
+}
+
+char key_to_ascii(uint8_t usage, uint8_t modifiers, uint8_t locks) {
+  if (uint32_t(usage - kKeypadDigitFirst) <= uint32_t(kKeypadLast - kKeypadDigitFirst) && !(locks & lock_key::kNumLock)) return 0;
+  // Caps Lock acts on the letters only (as Shift does for them, and Shift with Caps Lock gives small letters again).
+  const bool letter = uint32_t(usage - key::kA) < 26;
+  const uint8_t caps = (letter & ((locks & lock_key::kCapsLock) != 0)) ? modifier::kLeftShift : 0;
+  const uint8_t shift = (modifiers & modifier::kShift) ? modifier::kLeftShift : 0;
+  return key_to_ascii(usage, static_cast<uint8_t>((modifiers & ~modifier::kShift) | (shift ^ caps)));
+}
+
 }  // namespace hardware

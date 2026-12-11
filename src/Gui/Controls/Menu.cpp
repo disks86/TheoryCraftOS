@@ -90,7 +90,7 @@ void Menu::assign_access_keys() {
 }
 
 MenuItem* Menu::item_for_access_key(char letter) const {
-  const char wanted = AccessKeys::fold(letter);
+  const char wanted = AccessKeys::fold_key(letter);
   if (!wanted) return nullptr;
   for (MenuItem* item : items_.view())
     if (!item->separator && item->enabled() && AccessKeys::key_of(item->text.view(), item->access_index) == wanted) return item;
@@ -172,7 +172,10 @@ void MenuPopup::paint(Painter& painter) {
     if (hot) painter.fill({3, top, bounds_.width - 6, static_cast<uint32_t>(kRowHeight)}, t.selection);
     const uint32_t color = !it->enabled() ? t.disabled_text : hot ? t.selection_text : t.text;
     const int32_t ty = top + (kRowHeight - Painter::kGlyphHeight) / 2;
-    if (it->checked()) {  // a check mark
+    if (it->checked() && it->radio) {  // a bullet: the chosen one of a set
+      painter.fill({10, top + 7, 4, 6}, color);
+      painter.fill({9, top + 8, 6, 4}, color);
+    } else if (it->checked()) {  // a check mark
       painter.line(8, top + 9, 10, top + 11, color);
       painter.line(10, top + 11, 15, top + 5, color);
       painter.line(8, top + 10, 10, top + 12, color);
@@ -286,8 +289,13 @@ bool MenuPopup::on_key(const KeyArgs& args) {
       break;
     default:
       // the access key of an item runs it
-      if (!searchable_ && menu_ && !(args.modifiers & modifier::kControl) && args.usage >= key::kA && args.usage < key::kA + 26)
+      if (!searchable_ && menu_ && !(args.modifiers & modifier::kControl) && args.usage >= key::kA && args.usage < key::kA + 26) {
         if (MenuItem* item = menu_->item_for_access_key(static_cast<char>('a' + (args.usage - key::kA)))) host_.activate(item);
+      } else if (!searchable_ && menu_ && !(args.modifiers & modifier::kControl) && args.usage >= key::k1 && args.usage <= key::k1 + 9) {
+        // a digit (the numbered items of a list of recent things); the top row's 1..9 then 0
+        const char digit = args.usage == key::k1 + 9 ? '0' : static_cast<char>('1' + (args.usage - key::k1));
+        if (MenuItem* item = menu_->item_for_access_key(digit)) host_.activate(item);
+      }
       break;
   }
   return true;

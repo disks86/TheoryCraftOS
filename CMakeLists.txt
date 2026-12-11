@@ -770,6 +770,8 @@ add_executable(BOOTX64
   src/Desktop/Todo.cpp
   src/Desktop/TransferClient.cpp
   src/Desktop/RemoteDesktop.cpp
+  src/Desktop/RemoteDesktopSettings.cpp
+  src/Desktop/RemoteScreenScaler.cpp
   src/Desktop/TransferDialogs.cpp
   src/Desktop/TransferEngine.cpp
   src/Desktop/TransferSites.cpp

@@ -27,6 +27,8 @@
 #include "UiGuide/Harness.hpp"
 #include "Crypto/Crypto.hpp"
 #include "Desktop/RemoteDesktop.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
+#include "FileSystem/SystemLayout.hpp"
 
 namespace {
 
@@ -52,21 +54,35 @@ struct RemoteLog {
   std::string to_send;              // what the server says at the client's next message (ServerCutText, Bell)
   int connections = 0, refused = 0;
   std::string password = "secret";
+  uint32_t width = 64, height = 48;   // the server's screen (a DesktopSize update in to_send changes it)
+  uint8_t leds = 0;                   // QEMU's LED state, sent with every full update when the client takes it (1 scroll, 2 num, 4 caps)
   void clear() {
     std::lock_guard<std::mutex> hold(m);
     keys.clear();
     pointer.clear();
     cut.clear();
   }
+  // The server's desktop becomes `w` x `h`: a DesktopSize update at the client's next message (the client then asks for all of it again).
+  void resize(uint32_t w, uint32_t h) {
+    std::lock_guard<std::mutex> hold(m);
+    width = w;
+    height = h;
+    const int32_t desktop_size = -223;
+    const uint32_t e = static_cast<uint32_t>(desktop_size);
+    to_send = {0, 0, 0, 1, 0, 0, 0, 0, static_cast<char>(w >> 8), static_cast<char>(w), static_cast<char>(h >> 8), static_cast<char>(h),
+               static_cast<char>(e >> 24), static_cast<char>(e >> 16), static_cast<char>(e >> 8), static_cast<char>(e)};
+  }
 };
 
 constexpr uint32_t kRemoteWidth = 64, kRemoteHeight = 48, kRemoteColor = 0x3366CC;
+constexpr int32_t kLedEncoding = -261;
 
 // An RFB 3.8 server with VNC authentication and a screen of one colour.
 struct RemoteVncPeer final : fakenet::IPeer {
   RemoteLog& log;
   std::vector<uint8_t> in;
   int phase = 0;   // 0 version, 1 security type, 2 response, 3 ClientInit, 4 messages
+  bool led_offered = false;   // the client's SetEncodings has QEMU's LED state
   uint8_t challenge[16];
   explicit RemoteVncPeer(RemoteLog& l) : log(l) {
     for (int i = 0; i < 16; ++i) challenge[i] = static_cast<uint8_t>(i * 29 + 7);
@@ -124,8 +140,8 @@ struct RemoteVncPeer final : fakenet::IPeer {
       } else if (phase == 3) {
         if (in.empty()) break;
         used = 1;
-        be16(out, kRemoteWidth);
-        be16(out, kRemoteHeight);
+        be16(out, log.width);
+        be16(out, log.height);
         out.insert(out.end(), {32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0});
         const char* name = "test desktop";
         be32(out, static_cast<uint32_t>(strlen(name)));
@@ -142,18 +158,30 @@ struct RemoteVncPeer final : fakenet::IPeer {
           const size_t n = (size_t{in[2]} << 8) | in[3];
           if (in.size() < 4 + 4 * n) break;
           used = 4 + 4 * n;
+          for (size_t i = 0; i < n; ++i) {
+            const uint32_t e = (uint32_t{in[4 + 4 * i]} << 24) | (uint32_t{in[5 + 4 * i]} << 16) | (uint32_t{in[6 + 4 * i]} << 8) | in[7 + 4 * i];
+            led_offered = led_offered || static_cast<int32_t>(e) == kLedEncoding;
+          }
         } else if (type == 3) {   // FramebufferUpdateRequest: the whole screen when not incremental
           if (in.size() < 10) break;
           used = 10;
           if (!in[1]) {
             out.insert(out.end(), {0, 0});
-            be16(out, 1);
+            be16(out, led_offered ? 2 : 1);
+            if (led_offered) {   // QEMU's LED state: a pseudo-rectangle and one byte
+              be16(out, 0);
+              be16(out, 0);
+              be16(out, 0);
+              be16(out, 0);
+              be32(out, static_cast<uint32_t>(kLedEncoding));
+              out.push_back(log.leds);
+            }
             be16(out, 0);
             be16(out, 0);
-            be16(out, kRemoteWidth);
-            be16(out, kRemoteHeight);
+            be16(out, log.width);
+            be16(out, log.height);
             be32(out, 0);   // Raw
-            for (uint32_t i = 0; i < kRemoteWidth * kRemoteHeight; ++i)
+            for (uint32_t i = 0; i < log.width * log.height; ++i)
               out.insert(out.end(), {uint8_t(kRemoteColor), uint8_t(kRemoteColor >> 8), uint8_t(kRemoteColor >> 16), 0});
           }
         } else if (type == 4) {   // KeyEvent
@@ -206,7 +234,157 @@ bool remote_has_key(RemoteLog& log, uint32_t value) {
   return false;
 }
 
+bool remote_pressed(RemoteLog& log, uint32_t value) {
+  std::lock_guard<std::mutex> hold(log.m);
+  for (uint32_t p : log.pointer)
+    if (p == value) return true;
+  return false;
+}
+
+// A pointer event with a button held: something was clicked.
+bool remote_any_button(RemoteLog& log) {
+  std::lock_guard<std::mutex> hold(log.m);
+  for (uint32_t p : log.pointer)
+    if (p >> 24) return true;
+  return false;
+}
+
+std::string read_text(filesystem::IFileSystem& fs, const char* path) {
+  UniquePointer<filesystem::IFile> file;
+  if (fs.open_file(StringView(path), filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || !file) return std::string();
+  std::string out(static_cast<size_t>(file->size()), '\0');
+  uint64_t got = 0;
+  if (!out.empty() && file->read(0, ByteView(reinterpret_cast<uint8_t*>(&out[0]), out.size()), &got) != filesystem::Status::Ok) return std::string();
+  out.resize(static_cast<size_t>(got));
+  return out;
+}
+
+bool write_text(filesystem::IFileSystem& fs, const char* path, const std::string& text) {
+  UniquePointer<filesystem::IFile> file;
+  uint64_t put = 0;
+  return fs.open_file(StringView(path), filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok &&
+         file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()), &put) == filesystem::Status::Ok && put == text.size();
+}
+
+ConstByteView text_bytes(const std::string& text) { return ConstByteView(reinterpret_cast<const uint8_t*>(text.data()), text.size()); }
+
+// What every decoded entry must be, whatever the file held.
+bool settings_sane(const desktop::RemoteDesktopSettings& settings) {
+  using desktop::RemoteDesktopSettings;
+  if (settings.recent_count() > RemoteDesktopSettings::kMaxRecent) return false;
+  for (uint32_t i = 0; i < settings.recent_count(); ++i) {
+    const desktop::RemoteRecent* r = settings.recent(i);
+    if (!r || r->computer.empty() || !RemoteDesktopSettings::storable(r->computer.view(), RemoteDesktopSettings::kMaxComputerBytes) ||
+        !RemoteDesktopSettings::storable(r->user.view(), RemoteDesktopSettings::kMaxUserBytes))
+      return false;
+    for (uint32_t k = 0; k < i; ++k)
+      if (settings.recent(k)->protocol == r->protocol && settings.recent(k)->computer.view().equals_ignore_case(r->computer.view())) return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+// The settings file (desktop::RemoteDesktopSettings): what is kept and in what order, the texts that are refused, the file read back, a save
+// cut short, and every truncation and bit flip of a file read without harm.
+static void settings_file() {
+  using desktop::RemoteDesktopSettings;
+  using network::remote::Protocol;
+  TestAllocator a;
+  {
+    RemoteDesktopSettings s(a);
+    CHECK(s.recent_count() == 0 && !s.scaled());
+    CHECK(s.add_recent(Protocol::Rdp, "server.test:3390", "CORP\\alice") && s.add_recent(Protocol::Vnc, "[::1]:5901", "") &&
+          s.add_recent(Protocol::Rdp, "\xC3\xBCnic\xC3\xB6" "de.test", "bob"));
+    CHECK(s.recent_count() == 3 && s.recent(0)->computer.equals("\xC3\xBCnic\xC3\xB6" "de.test") && s.recent(2)->computer.equals("server.test:3390") && !s.recent(3));
+    // The same computer again (whatever the case) moves to the front with what was given now; another protocol is another entry.
+    CHECK(s.add_recent(Protocol::Rdp, "SERVER.test:3390", "carol") && s.recent_count() == 3 && s.recent(0)->computer.equals("SERVER.test:3390") &&
+          s.recent(0)->user.equals("carol"));
+    CHECK(s.add_recent(Protocol::Vnc, "server.test:3390", "") && s.recent_count() == 4);
+    // What cannot be kept: nothing changes.
+    const char* bad[] = {"", "tab\there", "new\nline", "bell\x07", "over\xC0\x80long", "surrogate\xED\xA0\x80", "cut\xE2\x82", "c1\xC2\x85", "past\xF4\x90\x80\x80"};
+    for (const char* text : bad) CHECK(!s.add_recent(Protocol::Vnc, text, ""));
+    CHECK(!s.add_recent(Protocol::Vnc, "fine.test", "user\tname"));
+    CHECK(!s.add_recent(Protocol::Vnc, StringView(std::string(301, 'x').c_str()), "") && s.add_recent(Protocol::Vnc, StringView(std::string(300, 'x').c_str()), ""));
+    CHECK(s.recent_count() == 5);
+    // At most ten, the oldest dropped.
+    for (int i = 0; i < 12; ++i) CHECK(s.add_recent(Protocol::Vnc, StringView(("host" + std::to_string(i) + ".test").c_str()), ""));
+    CHECK(s.recent_count() == RemoteDesktopSettings::kMaxRecent && s.recent(0)->computer.equals("host11.test") && s.recent(9)->computer.equals("host2.test"));
+    s.set_scaled(true);
+
+    // Round trip.
+    ByteBuffer text(a);
+    CHECK(s.encode(&text));
+    const std::string encoded(reinterpret_cast<const char*>(text.view().data()), text.size());
+    CHECK(encoded.rfind("TheoryCraftOS Remote Desktop settings 1\nview\tscaled\nrecent\tVNC\thost11.test\t\n", 0) == 0);
+    RemoteDesktopSettings back(a);
+    CHECK(back.decode(text.view()) && back.scaled() && back.recent_count() == 10);
+    for (uint32_t i = 0; i < 10; ++i)
+      CHECK(back.recent(i)->protocol == s.recent(i)->protocol && back.recent(i)->computer.equals(s.recent(i)->computer.view()) &&
+            back.recent(i)->user.equals(s.recent(i)->user.view()));
+
+    // Lines that are damaged are left out; the others count. Unknown keys are ignored, and so is a header that is not this one.
+    const std::string mixed = std::string("TheoryCraftOS Remote Desktop settings 1\r\n") +
+                              "recent\tRDP\tgood.test\talice\r\n"
+                              "recent\tSSH\tbad-protocol.test\t\n"
+                              "recent\tVNC\t\tempty-computer\n"
+                              "recent\tVNC\ttoo.many\tfields\there\n"
+                              "recent\tVNC\ttoo-few.test\n"
+                              "recent\tVNC\tbad\x01" "char.test\t\n"
+                              "recent\tRDP\tGOOD.test\tsecond\n"
+                              "colour\tblue\n"
+                              "view\tsideways\n"
+                              "recent\tVNC\tvnc.test\t\n"
+                              "view\tactual\n" +
+                              std::string(700, 'z') + "\n";
+    CHECK(back.decode(text_bytes(mixed)) && !back.scaled() && back.recent_count() == 2 && back.recent(0)->computer.equals("good.test") &&
+          back.recent(0)->user.equals("alice") && back.recent(1)->computer.equals("vnc.test"));
+    CHECK(!back.decode(text_bytes("TheoryCraftOS Remote Desktop settings 2\nrecent\tVNC\tvnc.test\t\n")) && back.recent_count() == 0);
+    CHECK(!back.decode(text_bytes("")) && !back.decode(text_bytes(std::string(RemoteDesktopSettings::kMaxFileBytes + 1, '\n'))));
+    std::string many = "TheoryCraftOS Remote Desktop settings 1\n";
+    for (int i = 0; i < 40; ++i) many += "recent\tVNC\tm" + std::to_string(i) + ".test\t\n";
+    CHECK(back.decode(text_bytes(many)) && back.recent_count() == 10 && back.recent(9)->computer.equals("m9.test"));
+
+    // Cut short anywhere, and every bit of it flipped: read without harm, and what is read is something that could have been saved.
+    bool sane = true;
+    for (size_t n = 0; n <= encoded.size(); ++n) {
+      RemoteDesktopSettings cut(a);
+      (void)cut.decode(text_bytes(encoded.substr(0, n)));
+      sane &= settings_sane(cut);
+    }
+    CHECK(sane);
+    std::string flipped = encoded;
+    for (size_t i = 0; i < flipped.size(); ++i) {
+      for (int bit = 0; bit < 8; ++bit) {
+        flipped[i] = static_cast<char>(encoded[i] ^ (1 << bit));
+        RemoteDesktopSettings damaged(a);
+        (void)damaged.decode(text_bytes(flipped));
+        sane &= settings_sane(damaged);
+      }
+      flipped[i] = encoded[i];
+    }
+    CHECK(sane);
+
+    // The file: saved and read back; saved again over it; a save cut short before the new file took the old one's place is read from the
+    // new one; nothing there is no settings.
+    filesystem::RamFileSystem files(a);
+    RemoteDesktopSettings loaded(a);
+    CHECK(!loaded.load(files) && loaded.recent_count() == 0);
+    CHECK(s.save(files) && loaded.load(files) && loaded.recent_count() == 10 && loaded.scaled());
+    s.clear_recent();
+    s.set_scaled(false);
+    CHECK(s.add_recent(Protocol::Rdp, "only.test", "") && s.save(files) && loaded.load(files) && loaded.recent_count() == 1 && !loaded.scaled());
+    CHECK(read_text(files, filesystem::layout::kRemoteDesktopSettings) == "TheoryCraftOS Remote Desktop settings 1\nview\tactual\nrecent\tRDP\tonly.test\t\n");
+    CHECK(read_text(files, filesystem::layout::kRemoteDesktopSettingsNew).empty());
+    CHECK(files.remove(filesystem::layout::kRemoteDesktopSettings) == filesystem::Status::Ok);
+    CHECK(write_text(files, filesystem::layout::kRemoteDesktopSettingsNew, "TheoryCraftOS Remote Desktop settings 1\nrecent\tVNC\tleft.test\tme\n"));
+    CHECK(loaded.load(files) && loaded.recent_count() == 1 && loaded.recent(0)->computer.equals("left.test"));
+    CHECK(s.save(files) && loaded.load(files) && loaded.recent(0)->computer.equals("only.test"));   // (the leftover is replaced)
+    CHECK(write_text(files, filesystem::layout::kRemoteDesktopSettings, std::string("TheoryCraftOS Remote Desktop settings 1\n") + std::string(RemoteDesktopSettings::kMaxFileBytes, ' ')));
+    CHECK(!loaded.load(files) && loaded.recent_count() == 0);   // (too large: not read)
+  }
+  CHECK(a.live == 0);
+}
 
 static void ui_guide_remote() {
   using desktop::RemoteDesktop;
@@ -230,10 +408,12 @@ static void ui_guide_remote() {
     w.add(&mgr);
     NoticeDialog notices(a);
     kernel::Clipboard clipboard(a);
+    filesystem::RamFileSystem files(a);
     RemoteDesktop c(a);
     c.set_notices(&notices);
     c.set_system_clipboard(&clipboard);
     c.set_environment(&env);
+    c.set_file_system(&files);   // (nothing saved yet: no recent connections, the actual size)
     CHECK(mgr.add_window(&c));
     w.layout();
     w.render();
@@ -248,6 +428,9 @@ static void ui_guide_remote() {
     CHECK(!bar.find_item("Keyboard", "Send Ctrl+Alt+Del")->enabled() && !bar.find_item("Keyboard", "Release Keyboard")->enabled() &&
           !bar.find_item("View", "Refresh Screen")->enabled());
     CHECK(bar.find_item("Options", "Share Clipboard")->checked() && !bar.find_item("Options", "View Only")->checked());
+    CHECK(!bar.find_item("File", "Clear Recent Connections")->enabled() && bar.find_item("View", "Actual Size")->checked() &&
+          bar.find_item("View", "Actual Size")->radio && !bar.find_item("View", "Scale to Window")->checked() && !c.scaled());
+    CHECK(c.horizontal_scroll_bar().visible() && c.vertical_scroll_bar().visible());
     CHECK(choose(w, bar, "Help", "About Remote Desktop") && notices.showing());
     press(w, key::kEnter);
     CHECK(!notices.showing());
@@ -300,6 +483,13 @@ static void ui_guide_remote() {
     click_center(w, ask.ok_button());
     CHECK(remote_wait(c, [&] { return c.session() && c.session()->state() == SessionState::Connected && c.status_label().text().equals("Connected to vnc.test."); }));
     CHECK(c.title().equals("vnc.test - Remote Desktop"));
+    // The connection is remembered (the protocol, the computer, the user name - never the password).
+    CHECK(c.settings().recent_count() == 1 && c.settings().recent(0)->computer.equals("vnc.test") &&
+          c.settings().recent(0)->protocol == network::remote::Protocol::Vnc && c.settings().recent(0)->user.empty());
+    {
+      const std::string saved = read_text(files, filesystem::layout::kRemoteDesktopSettings);
+      CHECK(saved.find("recent\tVNC\tvnc.test\t\n") != std::string::npos && saved.find("secret") == std::string::npos);
+    }
     CHECK(w.focus() == &c.screen());   // (the keyboard goes to the remote computer at once)
     CHECK(c.security_label().text().contains("Security:"));
     bar.open_menu(0);
@@ -344,6 +534,107 @@ static void ui_guide_remote() {
         return down && up;
       }));
     }
+
+    // Scale to Window, by its shortcut while the screen has the keyboard (the key is not sent): the picture as large as fits with its shape
+    // kept, centred, the letterbox in the theme's backdrop, no scroll bars.
+    log.clear();
+    const uint8_t ctrl_alt = modifier::kLeftControl | modifier::kLeftAlt;
+    CHECK(raw(key::kPageDown, true, ctrl_alt) && raw(key::kPageDown, false, ctrl_alt));
+    CHECK(c.scaled() && !c.horizontal_scroll_bar().visible() && !c.vertical_scroll_bar().visible());
+    CHECK(!remote_has_key(log, 0xFF56u | 0x80000000u) && !remote_has_key(log, 0xFF56u));
+    bar.open_menu(1);
+    w.close_popup();
+    CHECK(bar.find_item("View", "Scale to Window")->checked() && !bar.find_item("View", "Actual Size")->checked());
+    w.render();
+    const Rect2D view = c.screen().bounds();
+    Rect2D pic = c.screen().picture_rect();
+    const Point so = c.screen().window_origin();
+    CHECK(pic.width > kRemoteWidth && pic.height > kRemoteHeight && (pic.width == view.width || pic.height == view.height));
+    CHECK(pic.width * kRemoteHeight <= (pic.height + 1) * kRemoteWidth && pic.height * kRemoteWidth <= (pic.width + 1) * kRemoteHeight);   // (4:3)
+    CHECK(pic.x == static_cast<int32_t>(view.width - pic.width) / 2 && pic.y == static_cast<int32_t>(view.height - pic.height) / 2);
+    CHECK((screen.px(so.x + pic.x + static_cast<int32_t>(pic.width) / 2, so.y + pic.y + static_cast<int32_t>(pic.height) / 2) & 0xFFFFFF) == kRemoteColor);
+    // (corners inside the focus frame drawn around the screen)
+    CHECK((screen.px(so.x + pic.x + 4, so.y + pic.y + 4) & 0xFFFFFF) == kRemoteColor &&
+          (screen.px(so.x + pic.x + static_cast<int32_t>(pic.width) - 5, so.y + pic.y + 4) & 0xFFFFFF) == kRemoteColor);
+    CHECK(pic.x > 2);   // (a 4:3 screen in this wider view: bars left and right)
+    CHECK((screen.px(so.x + pic.x / 2, so.y + pic.y + static_cast<int32_t>(pic.height) / 2) & 0xFFFFFF) == (theme.shadow & 0xFFFFFF));
+    // The mouse maps back to the remote screen's pixels: a click on what shows remote pixel (10, 7) is a click at (10, 7).
+    {
+      const int32_t vx = pic.x + static_cast<int32_t>((2 * 10 + 1) * pic.width / (2 * kRemoteWidth));
+      const int32_t vy = pic.y + static_cast<int32_t>((2 * 7 + 1) * pic.height / (2 * kRemoteHeight));
+      int32_t rx = -1, ry = -1;
+      CHECK(c.screen().to_remote(vx, vy, &rx, &ry) && rx == 10 && ry == 7);
+      CHECK(c.screen().to_remote(pic.x + static_cast<int32_t>(pic.width) - 1, pic.y + static_cast<int32_t>(pic.height) - 1, &rx, &ry) &&
+            rx == static_cast<int32_t>(kRemoteWidth) - 1 && ry == static_cast<int32_t>(kRemoteHeight) - 1);
+      CHECK(!c.screen().to_remote(pic.x - 1, vy, &rx, &ry) && rx == 0 && ry == 7);   // (the letterbox: the nearest edge)
+      click(w, so.x + vx, so.y + vy);
+      CHECK(remote_wait(c, [&] { return remote_pressed(log, (1u << 24) | (10u << 12) | 7u) && remote_pressed(log, (10u << 12) | 7u); }));
+      // A click in the letterbox goes nowhere.
+      for (int i = 0; i < 20; ++i) c.tick();
+      log.clear();
+      click(w, so.x + 1, so.y + vy);
+      w.mouse_wheel(so.x + 1, so.y + vy, 1);
+      for (int i = 0; i < 50; ++i) {
+        c.tick();
+        usleep(1000);
+      }
+      CHECK(!remote_any_button(log));
+    }
+    // The view is remembered: another window (or the next run) starts scaled.
+    CHECK(read_text(files, filesystem::layout::kRemoteDesktopSettings).find("view\tscaled\n") != std::string::npos);
+    {
+      RemoteDesktop other(a);
+      other.set_file_system(&files);
+      CHECK(other.scaled() && other.settings().recent_count() == 1);
+    }
+
+    // The lock keys: when the screen gets the keyboard, the remote computer's are brought in line with this keyboard's (the server said by
+    // QEMU's LED state that all of its locks are off; here Caps Lock and Num Lock are on).
+    w.set_lock_keys(hardware::lock_key::kCapsLock | hardware::lock_key::kNumLock);
+    CHECK(raw(0x4A, true, ctrl_alt) && w.focus() == &c.computer_box());   // (Ctrl+Alt+Home: the keyboard back)
+    log.clear();
+    CHECK(choose(w, bar, "View", "Remote Screen") && w.focus() == &c.screen());
+    CHECK(remote_wait(c, [&] { return remote_has_key(log, 0xFFE5u | 0x80000000u) && remote_has_key(log, 0xFFE5u) && remote_has_key(log, 0xFF7Fu | 0x80000000u); }));
+    CHECK(!remote_has_key(log, 0xFF14u | 0x80000000u));   // (Scroll Lock is off on both)
+    w.set_lock_keys(hardware::lock_key::kInitial);
+
+    // By the keyboard alone through the View menu (from the Computer box): Alt+V, then A (Actual Size) or S (Scale to Window); and the
+    // shortcuts from there too.
+    CHECK(raw(0x4A, true, ctrl_alt) && w.focus() == &c.computer_box());
+    alt(w, 'v');
+    CHECK(bar.open_menu_index() == 1);
+    press(w, key::kA);
+    CHECK(!c.scaled() && c.horizontal_scroll_bar().visible() && w.popup() == nullptr);
+    alt(w, 'v');
+    press(w, static_cast<uint8_t>(key::kA + ('s' - 'a')));
+    CHECK(c.scaled() && !c.horizontal_scroll_bar().visible());
+    press(w, key::kPageUp, ctrl_alt);
+    CHECK(!c.scaled());
+    press(w, key::kPageDown, ctrl_alt);
+    CHECK(c.scaled() && w.focus() == &c.computer_box());
+    CHECK(choose(w, bar, "View", "Remote Screen") && w.focus() == &c.screen());
+
+    // The remote desktop changes its size while scaled: the picture takes the new shape (128 x 48, wider than the view's).
+    log.resize(128, 48);
+    w.mouse_move(so.x + pic.x + 5, so.y + pic.y + 5);   // (the server answers when the client says something)
+    CHECK(remote_wait(c, [&] {
+      w.render();
+      const Rect2D p = c.screen().picture_rect();
+      network::remote::RemoteFramebuffer& fb = c.session()->framebuffer();
+      uint32_t fw = 0;
+      {
+        kernel::ScopedMutex hold(fb.mutex());
+        fw = fb.width();
+      }
+      return fw == 128 && p.width == view.width && p.height < view.height && p.y > 0 &&
+             (screen.px(so.x + p.x + static_cast<int32_t>(p.width) / 2, so.y + p.y + static_cast<int32_t>(p.height) / 2) & 0xFFFFFF) == kRemoteColor;
+    }));
+    pic = c.screen().picture_rect();
+    CHECK(pic.height * 128 <= (pic.width + 1) * 48 && pic.width * 48 <= (pic.height + 1) * 128 && pic.x == 0);
+    CHECK((screen.px(so.x + 5, so.y + pic.y / 2) & 0xFFFFFF) == (theme.shadow & 0xFFFFFF));   // (now the bars are above and below)
+    // Back to the actual size, by the shortcut.
+    CHECK(raw(key::kPageUp, true, ctrl_alt) && !c.scaled() && c.vertical_scroll_bar().visible());
+    CHECK(read_text(files, filesystem::layout::kRemoteDesktopSettings).find("view\tactual\n") != std::string::npos);
 
     // Ctrl+Alt+Del from the Keyboard menu.
     log.clear();
@@ -404,6 +695,43 @@ static void ui_guide_remote() {
     for (int i = 0; i < 5; ++i) c.tick();
     CHECK(!notices.showing());
 
+    // The recent connections on the File menu, numbered: its digit (by the keyboard alone: Alt+F, 1) fills the row and connects.
+    bar.open_menu(0);
+    w.close_popup();
+    CHECK(bar.find_item("File", "1 vnc.test (VNC)") && bar.find_item("File", "Clear Recent Connections")->enabled());
+    CHECK(menus_have_access_keys(c, bar));
+    {
+      const int connections = log.connections;
+      c.computer_box().set_text("elsewhere.test");
+      c.protocol_box().set_selected_index(0);
+      w.set_focus(&c.computer_box());
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::k1);
+      CHECK(remote_wait(c, [&] { return ask.showing(); }));
+      CHECK(log.connections == connections + 1 && c.computer_box().text().equals("vnc.test") && c.protocol_box().selected_index() == 1);
+      ask.password_box().set_text("secret");
+      click_center(w, ask.ok_button());
+      CHECK(remote_wait(c, [&] { return c.session() && c.session()->state() == SessionState::Connected; }));
+      CHECK(c.settings().recent_count() == 1);   // (the same computer: still one)
+      click_center(w, c.disconnect_button());
+      CHECK(remote_wait(c, [&] { return c.session()->state() == SessionState::Disconnected; }));
+    }
+    // Clear Recent Connections asks first, and its default (Enter) keeps them; Clear empties the list (and the file).
+    {
+      MessageDialog& q = c.clear_recent_question();
+      CHECK(choose(w, bar, "File", "Clear Recent Connections") && q.showing() && q.default_choice() == MessageDialog::Choice::Decline);
+      press(w, key::kEnter);
+      CHECK(!q.showing() && c.settings().recent_count() == 1);
+      CHECK(choose(w, bar, "File", "Clear Recent Connections") && q.showing());
+      click_center(w, q.accept_button());
+      CHECK(!q.showing() && c.settings().recent_count() == 0);
+      bar.open_menu(0);
+      w.close_popup();
+      CHECK(!bar.find_item("File", "1 vnc.test (VNC)") && !bar.find_item("File", "Clear Recent Connections")->enabled());
+      CHECK(read_text(files, filesystem::layout::kRemoteDesktopSettings).find("recent") == std::string::npos);
+    }
+
     // A computer that cannot be reached: an error message that says what happened and what to do.
     c.computer_box().set_text("nowhere.test");
     w.set_focus(&c.computer_box());
@@ -421,6 +749,7 @@ static void ui_guide_remote() {
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  settings_file();
   ui_guide_remote();
   if (g_failed) {
     printf("RemoteDesktopTest: %d checks FAILED\n", g_failed);

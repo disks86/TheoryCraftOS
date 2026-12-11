@@ -22,6 +22,8 @@
 // Nobody writes them by hand: a scope (one frame, one menu) hands out the letters, so they are unique in it. For each label, in the order the labels
 // appear, the first letter is taken if it is free, else the first free consonant, else the first free vowel. A label can ask for a letter of its own
 // (Control::set_access_key, MenuItem::access_key), which is served before the automatic ones. A label with no free letter gets none.
+// A label can also ask for a digit (the numbered items of a menu's list of recent files or connections: "1 server"); digits are never handed
+// out automatically.
 #pragma once
 #include <stdint.h>
 #include "Utility/StringView.hpp"
@@ -37,18 +39,25 @@ class AccessKeys {
     if (c >= 'A' && c <= 'Z') return static_cast<char>(c + ('a' - 'A'));
     return c >= 'a' && c <= 'z' ? c : 0;
   }
+  // A key that may be asked for: a letter (lower case) or a digit; 0 for anything else.
+  static constexpr char fold_key(char c) { return uint32_t(c - '0') < 10 ? c : fold(c); }
+  // Where a key (a letter or a digit) is counted in a set of keys: 0..25 for the letters, 26..35 for the digits, -1 for anything else.
+  static constexpr int32_t index_of(char key) {
+    const char k = fold_key(key);
+    return !k ? -1 : uint32_t(k - '0') < 10 ? 26 + (k - '0') : k - 'a';
+  }
   // The access key a label shows for the index it was given (0: none).
   static char key_of(StringView label, int32_t index) {
-    return index >= 0 && static_cast<uint64_t>(index) < label.size() ? fold(label[static_cast<uint64_t>(index)]) : 0;
+    return index >= 0 && static_cast<uint64_t>(index) < label.size() ? fold_key(label[static_cast<uint64_t>(index)]) : 0;
   }
 
-  bool taken(char key) const { return fold(key) && (taken_ & bit(key)) != 0; }
-  // Where `key` is in the label, taken for it; kNone if the label has no such letter or the letter is in use.
+  bool taken(char key) const { return fold_key(key) && (taken_ & bit(key)) != 0; }
+  // Where `key` is in the label, taken for it; kNone if the label has no such letter (or digit) or it is in use.
   int32_t claim(StringView label, char key) {
-    const char wanted = fold(key);
+    const char wanted = fold_key(key);
     if (!wanted || taken(wanted)) return kNone;
     for (uint64_t i = 0; i < label.size(); ++i) {
-      if (fold(label[i]) != wanted) continue;
+      if (fold_key(label[i]) != wanted) continue;
       taken_ |= bit(wanted);
       return static_cast<int32_t>(i);
     }
@@ -80,13 +89,13 @@ class AccessKeys {
 
  private:
   static constexpr bool is_vowel(char c) { return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u'; }
-  static constexpr uint32_t bit(char key) { return uint32_t{1} << (fold(key) - 'a'); }
+  static constexpr uint64_t bit(char key) { return index_of(key) < 0 ? 0 : uint64_t{1} << index_of(key); }
   int32_t take(StringView label, uint64_t index) {
     taken_ |= bit(label[index]);
     return static_cast<int32_t>(index);
   }
 
-  uint32_t taken_ = 0;  // one bit per letter
+  uint64_t taken_ = 0;  // one bit per letter, then per digit (index_of)
 };
 
 }  // namespace gui

@@ -69,6 +69,12 @@ inline constexpr const char* kFileTransferDatabase = "/AppStore/FileTransfer/sit
 inline constexpr const char* kFileTransferFolder = "/AppStore/FileTransfer";
 inline constexpr const char* kFileTransferEdits = "/AppStore/FileTransfer/Edit";
 
+// Remote Desktop's settings: the recent connections (protocol, computer, user name; never a password) and the view (actual size or scaled to the
+// window). The "RemoteDesktop" application's folder in the AppStore; desktop::RemoteDesktopSettings.
+inline constexpr const char* kRemoteDesktopFolder = "/AppStore/RemoteDesktop";
+inline constexpr const char* kRemoteDesktopSettings = "/AppStore/RemoteDesktop/settings.txt";
+inline constexpr const char* kRemoteDesktopSettingsNew = "/AppStore/RemoteDesktop/settings.txt.new";   // (written first, then put in its place)
+
 // The VPN connections the user set up, their secrets (encrypted under the user's master password) and the VPN servers whose identity was
 // accepted (the "Vpn" application's folder in the AppStore; network::vpn::VpnProfiles).
 inline constexpr const char* kVpnDatabase = "/AppStore/Vpn/profiles.db";

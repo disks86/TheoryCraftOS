@@ -85,7 +85,7 @@ bool split_computer(StringView text, StringView* host, uint16_t* port) {
 // --- the screen ------------------------------------------------------------------------------------------------------------------------
 
 RemoteScreenView::RemoteScreenView(allocators::IAllocator& allocator, RemoteDesktop& owner)
-    : Control(allocator), owner_(owner), message_(allocator), cursor_pixels_(allocator) {}
+    : Control(allocator), owner_(owner), message_(allocator), cursor_pixels_(allocator), scaler_(allocator), scaled_pixels_(allocator) {}
 
 void RemoteScreenView::set_session(RemoteSession* session) {
   UiGuard lock(this);
@@ -95,6 +95,9 @@ void RemoteScreenView::set_session(RemoteSession* session) {
   cursor_custom_ = cursor_hidden_ = false;
   cursor_serial_ = 0;
   scroll_x_ = scroll_y_ = 0;
+  pending_all_ = true;
+  pending_ = {};
+  picture_ = {};
   invalidate();
 }
 
@@ -138,6 +141,7 @@ bool RemoteScreenView::wants_raw_keys() const {
 
 void RemoteScreenView::on_raw_key(const KeyArgs& args, bool pressed) {
   if (!session_) return;
+  if (pressed && owner_.window_shortcut(args)) return;   // Ctrl+Alt+Page Up / Page Down: the view (the keys are not sent)
   if (pressed && args.usage == kHomeKey && (args.modifiers & kCtrl) && (args.modifiers & kAlt)) {   // Ctrl+Alt+Home: the keyboard back
     owner_.release_keyboard();
     return;
@@ -168,7 +172,87 @@ void RemoteScreenView::release_keys() {
 
 void RemoteScreenView::on_focus_changed(bool focused) {
   if (!focused) release_keys();
+  else send_lock_keys();
   invalidate();
+}
+
+void RemoteScreenView::send_lock_keys() {
+  UiGuard lock(this);
+  const Window* w = window();
+  if (!w || !session_ || session_->state() != SessionState::Connected || session_->view_only()) return;
+  session_->sync_locks(w->caps_lock(), w->num_lock(), w->scroll_lock());
+}
+
+// --- scaling
+
+void RemoteScreenView::set_scaled(bool scaled) {
+  UiGuard lock(this);
+  if (scaled == scaled_) return;
+  scaled_ = scaled;
+  pending_all_ = true;
+  pending_ = {};
+  picture_ = {};
+  if (!scaled) scaled_pixels_.clear();
+  invalidate();
+}
+
+void RemoteScreenView::add_damage(const Rect2D& damage) {
+  UiGuard lock(this);
+  if (!damage.width || !damage.height) return;
+  if (!pending_.width || !pending_.height) {
+    pending_ = damage;
+    return;
+  }
+  const int64_t left = damage.x < pending_.x ? damage.x : pending_.x, top = damage.y < pending_.y ? damage.y : pending_.y;
+  const int64_t right_a = int64_t{damage.x} + damage.width, right_b = int64_t{pending_.x} + pending_.width;
+  const int64_t bottom_a = int64_t{damage.y} + damage.height, bottom_b = int64_t{pending_.y} + pending_.height;
+  const int64_t right = right_a > right_b ? right_a : right_b, bottom = bottom_a > bottom_b ? bottom_a : bottom_b;
+  pending_ = {static_cast<int32_t>(left), static_cast<int32_t>(top), static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top)};
+}
+
+bool RemoteScreenView::update_scaled(network::remote::RemoteFramebuffer& fb) {
+  uint32_t width = 0, height = 0;
+  RemoteScreenScaler::fit(fb.width(), fb.height(), bounds().width, bounds().height, &width, &height);
+  if (!width || !height) {
+    picture_ = {};
+    return false;
+  }
+  // A new size of the remote screen or of the view: new tables, and all of the picture made again.
+  if (!scaler_.configured_for(fb.width(), fb.height(), width, height) || fb.generation() != scaled_generation_) {
+    if (!scaler_.configure(fb.width(), fb.height(), width, height) || !scaled_pixels_.resize(uint64_t{width} * height)) [[unlikely]] {
+      picture_ = {};
+      return false;
+    }
+    scaled_generation_ = fb.generation();
+    pending_all_ = true;
+  }
+  const Rect2D area = pending_all_ ? Rect2D{0, 0, width, height} : scaler_.affected(pending_);
+  const graphics::Surface surface = fb.surface();
+  if (!scaler_.scale(surface.pixels, surface.pitch, scaled_pixels_.view(), area)) [[unlikely]] {
+    picture_ = {};
+    return false;
+  }
+  pending_all_ = false;
+  pending_ = {};
+  picture_ = {static_cast<int32_t>((bounds().width - width) / 2), static_cast<int32_t>((bounds().height - height) / 2), width, height};
+  return true;
+}
+
+bool RemoteScreenView::to_remote(int32_t x, int32_t y, int32_t* remote_x, int32_t* remote_y) const {
+  if (!scaled_) {   // (at the actual size: the pixel under the pointer, scrolled)
+    *remote_x = x + scroll_x_;
+    *remote_y = y + scroll_y_;
+    return true;
+  }
+  const Rect2D p = picture_;
+  if (!p.width || !p.height) {
+    *remote_x = *remote_y = 0;
+    return false;
+  }
+  const int32_t lx = x - p.x, ly = y - p.y;
+  const bool inside = static_cast<uint32_t>(lx) < p.width && static_cast<uint32_t>(ly) < p.height;
+  scaler_.source_pixel(lx, ly, remote_x, remote_y);   // (clamped: a pointer in the letterbox is at the picture's edge)
+  return inside;
 }
 
 void RemoteScreenView::paint(Painter& painter) {
@@ -183,21 +267,48 @@ void RemoteScreenView::paint(Painter& painter) {
   }
   network::remote::RemoteFramebuffer& fb = session_->framebuffer();
   int32_t width = 0, height = 0;
-  {
-    kernel::ScopedMutex lock(fb.mutex());
-    width = static_cast<int32_t>(fb.width());
-    height = static_cast<int32_t>(fb.height());
-    if (width && height) {
-      const graphics::Surface surface = fb.surface();
-      const int32_t sx = scroll_x_ < width ? scroll_x_ : 0, sy = scroll_y_ < height ? scroll_y_ : 0;
-      const int32_t w = width - sx < aw ? width - sx : aw, h = height - sy < ah ? height - sy : ah;
-      painter.image(surface, rect(sx, sy, w, h), 0, 0);
+  if (scaled_) {
+    // Scaled: what changed is scaled into the picture (with the framebuffer locked), which is then copied as it is; the letterbox around it.
+    bool shown = false;
+    {
+      kernel::ScopedMutex lock(fb.mutex());
+      width = static_cast<int32_t>(fb.width());
+      height = static_cast<int32_t>(fb.height());
+      shown = width && height && update_scaled(fb);
     }
+    const Rect2D p = shown ? picture_ : Rect2D{};
+    if (shown) {
+      graphics::Surface picture;
+      picture.pixels = scaled_pixels_.view();
+      picture.width = picture.pitch = p.width;
+      picture.height = p.height;
+      painter.image(picture, {0, 0, p.width, p.height}, p.x, p.y);
+      const int32_t pw = static_cast<int32_t>(p.width), ph = static_cast<int32_t>(p.height);
+      painter.fill(rect(0, 0, p.x, ah), theme.shadow);
+      painter.fill(rect(p.x + pw, 0, aw - p.x - pw, ah), theme.shadow);
+      painter.fill(rect(p.x, 0, pw, p.y), theme.shadow);
+      painter.fill(rect(p.x, p.y + ph, pw, ah - p.y - ph), theme.shadow);
+    } else {
+      painter.fill(area, theme.shadow);
+    }
+  } else {
+    {
+      kernel::ScopedMutex lock(fb.mutex());
+      width = static_cast<int32_t>(fb.width());
+      height = static_cast<int32_t>(fb.height());
+      if (width && height) {
+        const graphics::Surface surface = fb.surface();
+        const int32_t sx = scroll_x_ < width ? scroll_x_ : 0, sy = scroll_y_ < height ? scroll_y_ : 0;
+        const int32_t w = width - sx < aw ? width - sx : aw, h = height - sy < ah ? height - sy : ah;
+        painter.image(surface, rect(sx, sy, w, h), 0, 0);
+      }
+    }
+    // Outside the remote screen.
+    const int32_t shown_w = width - scroll_x_ > 0 ? width - scroll_x_ : 0, shown_h = height - scroll_y_ > 0 ? height - scroll_y_ : 0;
+    if (shown_w < aw) painter.fill(rect(shown_w, 0, aw - shown_w, ah), theme.shadow);
+    if (shown_h < ah) painter.fill(rect(0, shown_h, aw, ah - shown_h), theme.shadow);
   }
-  // Outside the remote screen, and the message while there is no picture yet.
-  const int32_t shown_w = width - scroll_x_ > 0 ? width - scroll_x_ : 0, shown_h = height - scroll_y_ > 0 ? height - scroll_y_ : 0;
-  if (shown_w < aw) painter.fill(rect(shown_w, 0, aw - shown_w, ah), theme.shadow);
-  if (shown_h < ah) painter.fill(rect(0, shown_h, aw, ah - shown_h), theme.shadow);
+  // The message while there is no picture yet.
   if ((!width || !height || session_->state() != SessionState::Connected) && !message_.empty()) {
     const int32_t text_w = Painter::text_width(message_.view()) + 24;
     const Rect2D box = rect((aw - text_w) / 2, ah / 2 - 14, text_w, 28);
@@ -209,8 +320,7 @@ void RemoteScreenView::paint(Painter& painter) {
 }
 
 void RemoteScreenView::send_pointer(int32_t x, int32_t y) {
-  last_x_ = x + scroll_x_;
-  last_y_ = y + scroll_y_;
+  (void)to_remote(x, y, &last_x_, &last_y_);   // (in the letterbox: the nearest edge of the picture)
   if (session_ && !session_->view_only()) session_->pointer(last_x_, last_y_, buttons_);
 }
 
@@ -228,18 +338,24 @@ void RemoteScreenView::on_mouse_move(const MouseArgs& args) { send_pointer(args.
 
 void RemoteScreenView::on_mouse_down(const MouseArgs& args) {
   if (Window* w = window()) w->set_focus(this);
+  int32_t x = 0, y = 0;
+  if (!to_remote(args.x, args.y, &x, &y)) return;   // (a click in the letterbox goes nowhere)
   buttons_ = static_cast<uint8_t>(buttons_ | button_bit(args.button));
   send_pointer(args.x, args.y);
 }
 
 void RemoteScreenView::on_mouse_up(const MouseArgs& args) {
-  buttons_ = static_cast<uint8_t>(buttons_ & ~button_bit(args.button));
+  const uint8_t bit = button_bit(args.button);
+  if (scaled_ && !(buttons_ & bit)) return;   // (its press was in the letterbox)
+  buttons_ = static_cast<uint8_t>(buttons_ & ~bit);
   send_pointer(args.x, args.y);
 }
 
 void RemoteScreenView::on_mouse_wheel(const MouseArgs& args) {
   if (!session_ || session_->view_only() || !args.wheel) return;
-  session_->wheel(args.x + scroll_x_, args.y + scroll_y_, buttons_, args.wheel, 0);
+  int32_t x = 0, y = 0;
+  if (!to_remote(args.x, args.y, &x, &y)) return;
+  session_->wheel(x, y, buttons_, args.wheel, 0);
 }
 
 CursorShape RemoteScreenView::cursor_shape(int32_t, int32_t) const {
@@ -264,13 +380,14 @@ RemoteDesktop::RemoteDesktop(allocators::IAllocator& allocator)
     : Frame(allocator), menu_(allocator), connect_row_(allocator), status_bar_(allocator), screen_area_(allocator), protocol_label_(allocator), computer_label_(allocator),
       user_label_(allocator), status_(allocator), security_(allocator), protocol_(allocator), computer_(allocator), user_(allocator), connect_(allocator),
       disconnect_(allocator), screen_(allocator, *this), hscroll_(allocator, Orientation::Horizontal), vscroll_(allocator, Orientation::Vertical), credentials_(allocator),
-      identity_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator), title_text_(allocator), question_user_(allocator),
-      answer_user_(allocator), answer_password_(allocator) {
+      identity_(allocator), settings_(allocator), clear_question_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator),
+      title_text_(allocator), question_user_(allocator), answer_user_(allocator), answer_password_(allocator) {
   set_title("Remote Desktop");
   set_bounds({60, 40, 1060, 820});
   set_padding(Insets::all(4));
   set_minimize_enabled(true);
 
+  for (uint32_t i = 0; i < RemoteDesktopSettings::kMaxRecent; ++i) recent_slots_[i] = {this, i};
   build_menus();
 
   // The row that connects: the protocol, the computer, who signs in.
@@ -345,16 +462,27 @@ RemoteDesktop::~RemoteDesktop() { end_session(); }
 void RemoteDesktop::build_menus() {
   menu_.set_dock(DockStyle::Top);
   menu_.set_size(0, Painter::kGlyphHeight + 6);
-  menu_.on_opening(Handler::immediate(&call<&RemoteDesktop::update_commands>, this));
+  menu_.on_opening(Handler::immediate(&call<&RemoteDesktop::menus_opening>, this));
   if (Menu* file = menu_.add_menu("File")) {
     connect_item_ = file->add_item("Connect", {&call_bool<&RemoteDesktop::connect_now>, this});
     disconnect_item_ = file->add_item("Disconnect", {&call<&RemoteDesktop::disconnect>, this});
     reconnect_item_ = file->add_item("Reconnect", {&call_bool<&RemoteDesktop::reconnect>, this});
+    // The recent connections go after this separator, numbered (rebuild_recent_items()).
+    recent_separator_ = file->add_separator();
+    clear_recent_item_ = file->add_item("Clear Recent Connections", {&call<&RemoteDesktop::clear_recent>, this});
     file->add_separator();
     file->add_item("Close", {&call<&RemoteDesktop::close_now>, this});
   }
   if (Menu* view = menu_.add_menu("View")) {
     focus_item_ = view->add_item("Remote Screen", {&call<&RemoteDesktop::focus_screen>, this});
+    view->add_separator();
+    // (Ctrl+Alt with a navigation key: no keyboard layout types with it, and it works while the remote screen has the keyboard, as
+    // Ctrl+Alt+Home does.)
+    actual_size_item_ = view->add_item("Actual Size", {&call<&RemoteDesktop::show_actual_size>, this}, "Ctrl+Alt+Page Up");
+    scale_item_ = view->add_item("Scale to Window", {&call<&RemoteDesktop::scale_to_window>, this}, "Ctrl+Alt+Page Down");
+    if (actual_size_item_) actual_size_item_->radio = true;
+    if (scale_item_) scale_item_->radio = true;
+    view->add_separator();
     refresh_item_ = view->add_item("Refresh Screen", {&call<&RemoteDesktop::refresh_screen>, this});
   }
   if (Menu* keys = menu_.add_menu("Keyboard")) {
@@ -521,7 +649,150 @@ void RemoteDesktop::focus_screen() {
   if (Window* w = window()) w->set_focus(&screen_);
 }
 
+// --- the view and the recent connections ------------------------------------------------------------------------------------------
+
+void RemoteDesktop::set_scaled(bool scaled) {
+  screen_.set_scaled(scaled);
+  // Scroll bars only at the actual size (scaled, all of the remote screen is in view).
+  hscroll_.set_visible(!scaled);
+  vscroll_.set_visible(!scaled);
+  layout();
+}
+
+void RemoteDesktop::show_actual_size() {
+  const bool changed = screen_.scaled();
+  set_scaled(false);
+  update_commands();
+  if (!changed) return;
+  save_settings();
+  say("The remote screen is shown at its actual size. Scroll to see the parts that do not fit.");
+}
+
+void RemoteDesktop::scale_to_window() {
+  const bool changed = !screen_.scaled();
+  set_scaled(true);
+  update_commands();
+  if (!changed) return;
+  save_settings();
+  say("The remote screen is scaled to fit the window.");
+}
+
+void RemoteDesktop::set_file_system(filesystem::IFileSystem* files) {
+  files_ = files;
+  load_settings();
+  if (files_) set_scaled(settings_.scaled());   // (the view chosen last time)
+  update_commands();
+}
+
+void RemoteDesktop::load_settings() {
+  if (files_) (void)settings_.load(*files_);   // (none, or not readable: no recent connections)
+}
+
+void RemoteDesktop::save_settings() {
+  settings_.set_scaled(screen_.scaled());
+  if (files_) (void)settings_.save(*files_);   // (not writable: they last as long as the window)
+}
+
+void RemoteDesktop::menus_opening() {
+  load_settings();   // (another Remote Desktop window may have connected somewhere meanwhile)
+  rebuild_recent_items();
+  update_commands();
+}
+
+void RemoteDesktop::rebuild_recent_items() {
+  Menu* file = menu_.menu(0);
+  if (!file || !recent_separator_) return;
+  for (uint32_t i = 0; i < recent_shown_; ++i) {
+    if (recent_items_[i]) (void)file->remove_item(recent_items_[i]);
+    recent_items_[i] = nullptr;
+  }
+  recent_shown_ = 0;
+  const int32_t separator = file->index_of(recent_separator_);
+  if (separator < 0) [[unlikely]] return;
+  // "1 computer (VNC, user)": numbered from 1, the number's last digit the access key (the tenth is 10, with 0).
+  String text(allocator());
+  for (uint32_t i = 0; i < settings_.recent_count() && i < RemoteDesktopSettings::kMaxRecent; ++i) {
+    const RemoteRecent* recent = settings_.recent(i);
+    if (!recent) break;
+    const bool ok = text.assign("") && text.append_uint(i + 1) && text.append(" ") && text.append(recent->computer.view()) && text.append(" (") &&
+                    text.append(network::remote::protocol_name(recent->protocol)) && (recent->user.empty() || (text.append(", ") && text.append(recent->user.view()))) &&
+                    text.append(")");
+    if (!ok) [[unlikely]] break;
+    MenuItem* item = file->insert_item(static_cast<uint32_t>(separator) + 1 + i, text.view(), {&RemoteDesktop::on_recent, &recent_slots_[i]});
+    if (!item) [[unlikely]] break;
+    item->access_key = static_cast<char>('0' + (i + 1) % 10);
+    recent_items_[i] = item;
+    recent_shown_ = i + 1;
+  }
+}
+
+void RemoteDesktop::on_recent(void* slot, Control&) {
+  const RecentSlot* s = static_cast<const RecentSlot*>(slot);
+  (void)s->owner->connect_recent(s->index);
+}
+
+bool RemoteDesktop::connect_recent(uint32_t index) {
+  const RemoteRecent* recent = settings_.recent(index);
+  if (!recent) return false;
+  String computer(allocator()), user(allocator());
+  if (!computer.assign(recent->computer.view()) || !user.assign(recent->user.view())) [[unlikely]] return false;
+  const Protocol protocol = recent->protocol;
+  // The row shows where it goes, as if it had been typed there.
+  protocol_.set_selected_index(protocol == Protocol::Vnc ? 1 : 0);
+  computer_.set_text(computer.view());
+  user_.set_text(user.view());
+  return connect(protocol, computer.view(), user.view());
+}
+
+void RemoteDesktop::remember_connection() {
+  StringView computer = last_computer_.view();
+  while (!computer.empty() && computer[0] == ' ') computer = computer.substr(1);
+  while (!computer.empty() && computer[computer.size() - 1] == ' ') computer = computer.first(computer.size() - 1);
+  load_settings();   // (what another window saved meanwhile stays)
+  if (!settings_.add_recent(last_protocol_, computer, last_user_.view())) return;   // (a name that cannot be kept: not remembered)
+  save_settings();
+}
+
+void RemoteDesktop::clear_recent() {
+  WindowManager* wm = manager();
+  if (settings_.recent_count() == 0 || !wm || clear_question_.showing()) return;
+  // Not undoable, so asked; the default (Enter) keeps the list.
+  clear_question_.set_texts("Remote Desktop", "Clear the list of recent connections?", "The computers are taken off the File menu. This cannot be undone.",
+                            "Clear", "Cancel");
+  clear_question_.set_default_choice(MessageDialog::Choice::Decline);
+  clear_question_.on_result({&RemoteDesktop::on_clear_answered, this});
+  (void)clear_question_.show(*wm);
+}
+
+void RemoteDesktop::on_clear_answered(void* self, Control&) {
+  auto* d = static_cast<RemoteDesktop*>(self);
+  if (d->clear_question_.accepted()) d->clear_recent_now();
+}
+
+void RemoteDesktop::clear_recent_now() {
+  load_settings();
+  settings_.clear_recent();
+  save_settings();
+  rebuild_recent_items();
+  update_commands();
+  say("The list of recent connections was cleared.");
+}
+
+bool RemoteDesktop::window_shortcut(const KeyArgs& args) {
+  if (!(args.modifiers & kCtrl) || !(args.modifiers & kAlt) || (args.modifiers & hardware::modifier::kShift)) return false;
+  if (args.usage == hardware::key::kPageUp) {
+    show_actual_size();
+    return true;
+  }
+  if (args.usage == hardware::key::kPageDown) {
+    scale_to_window();
+    return true;
+  }
+  return false;
+}
+
 bool RemoteDesktop::on_key(const KeyArgs& args) {
+  if (window_shortcut(args)) return true;
   if (args.usage == hardware::key::kEnter && !args.modifiers) {
     Window* w = window();
     Control* focus = w ? w->focus() : nullptr;
@@ -564,6 +835,9 @@ void RemoteDesktop::update_commands() {
   if (clipboard_item_) clipboard_item_->set_checked(share_clipboard_);
   if (view_only_item_) view_only_item_->set_checked(view_only_);
   if (refresh_item_) refresh_item_->set_enabled(running);
+  if (actual_size_item_) actual_size_item_->set_checked(!screen_.scaled());
+  if (scale_item_) scale_item_->set_checked(screen_.scaled());
+  if (clear_recent_item_) clear_recent_item_->set_enabled(settings_.recent_count() > 0);
   if (focus_item_) focus_item_->set_enabled(running);
   if (cad_item_) cad_item_->set_enabled(input);
   if (release_item_) release_item_->set_enabled(input);
@@ -617,13 +891,14 @@ void RemoteDesktop::process_events() {
   {
     network::remote::RemoteFramebuffer& fb = s.framebuffer();
     bool resized = false, damaged = false;
+    graphics::Rect2D damage;
     {
       kernel::ScopedMutex lock(fb.mutex());
       resized = fb.generation() != shown_generation_;
       shown_generation_ = fb.generation();
-      graphics::Rect2D damage;
       damaged = fb.take_damage(&damage);
     }
+    if (damaged) screen_.add_damage(damage);   // (scaled, only that part is scaled again)
     if (resized) {
       hscroll_.set_value(0);
       vscroll_.set_value(0);
@@ -685,8 +960,13 @@ void RemoteDesktop::update_status() {
     screen_.set_message(state == SessionState::Connected ? StringView() : text.view());
     if (title_text_.assign(host_text_.view()) && title_text_.append(" - Remote Desktop")) set_title(title_text_.view());
     if (state == SessionState::Connected && changed) {
+      // The keyboard goes to the remote computer, which is told this keyboard's lock keys (by the focus coming, or here if it was there).
+      const Window* w = window();
+      const bool had_focus = w && w->focus() == &screen_;
       focus_screen();
+      if (had_focus) screen_.send_lock_keys();
       update_scroll();
+      remember_connection();
     }
     if (state == SessionState::Disconnected) {
       const SessionError error = s.error();

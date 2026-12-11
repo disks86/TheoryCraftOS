@@ -452,6 +452,8 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     for (auto& q : extra_queries_) q->set_file_system(fs);
     for (auto& b : extra_browsers_) b->set_file_system(fs);
     for (auto& t : extra_terminals_) t->set_file_system(fs);
+    remote_.set_file_system(fs);
+    for (auto& r : extra_remotes_) r->set_file_system(fs);
     // The calendar's appointments live on this filesystem (/AppStore/Calendar). The windows are pointed at the new store first, so none is left with the old one.
     UniquePointer<CalendarStore> store = UniquePointer<CalendarStore>::make(allocator_, allocator_, fs);
     if (store) {
@@ -806,6 +808,7 @@ void Desktop::setup_remote_desktop(RemoteDesktop& remote) {
   remote.set_app_kind(kAppRemote);
   remote.set_environment(remote_environment_);
   remote.set_notices(&notice_dialog_);
+  remote.set_file_system(fs_);      // (its recent connections and view, in /AppStore/RemoteDesktop)
 }
 
 void Desktop::set_remote_environment(const network::remote::SessionEnvironment* environment) {

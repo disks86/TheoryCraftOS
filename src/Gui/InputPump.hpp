@@ -22,6 +22,8 @@
 // mouse moves a cursor position kept here (clamped to the window); an absolute one (tablet) is scaled
 // to the window. Touches (set_touch) go to the touch tap first; a contact it does not take moves the pointer as a mouse would (the first such finger
 // down is the left button where it is, until it lifts), so the desktop's own windows and programs that know nothing of touches work with fingers.
+// The keyboard's lock keys go to the window (Window::lock_keys) with every event: Caps Lock gives capital letters, and without Num Lock the
+// keypad's digit keys are its navigation keys (arrows, Home, End, Page Up and Down, Insert, Delete), as on a PC.
 #pragma once
 #include "Gui/Window.hpp"
 #include "Hardware/Keyboard/IKeyboard.hpp"

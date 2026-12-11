@@ -24,7 +24,28 @@ bool CompositeKeyboard::add(IKeyboard* keyboard) {
   kernel::ScopedMutex guard(mutex_);
   if (!keyboard || count_ == kMaxKeyboards) return false;
   keyboards_[count_++] = keyboard;
+  keyboard->set_locks(locks_);
   return true;
+}
+
+void CompositeKeyboard::give_locks() {
+  for (uint32_t i = 0; i < count_; ++i) keyboards_[i]->set_locks(locks_);
+}
+
+void CompositeKeyboard::track_locks(const KeyEvent& event) {
+  const uint8_t lock = lock_of_key(event.usage);
+  if (!lock) return;
+  const bool toggle = event.pressed && !(locks_held_ & lock);
+  locks_held_ = event.pressed ? (locks_held_ | lock) : (locks_held_ & ~lock);
+  if (!toggle) return;
+  __atomic_store_n(&locks_, static_cast<uint8_t>(locks_ ^ lock), __ATOMIC_RELEASE);
+  give_locks();   // (the keyboard it came from toggled its own already: it is told the same, which changes nothing there)
+}
+
+void CompositeKeyboard::set_locks(uint8_t locks) {
+  kernel::ScopedMutex guard(mutex_);
+  __atomic_store_n(&locks_, static_cast<uint8_t>(locks & lock_key::kAll), __ATOMIC_RELEASE);
+  give_locks();
 }
 
 bool CompositeKeyboard::remove(IKeyboard* keyboard) {
@@ -62,12 +83,14 @@ bool CompositeKeyboard::poll(KeyEvent* out) {
     *out = orphans_[orphan_head_];
     orphan_head_ = (orphan_head_ + 1) % kOrphans;
     --orphan_count_;
+    track_locks(*out);
     return true;
   }
   for (uint32_t i = 0; i < count_; ++i) {
     IKeyboard* k = keyboards_[(next_ + i) % count_];
     if (k->poll(out)) {
       next_ = (next_ + i + 1) % count_;
+      if (out) track_locks(*out);
       return true;
     }
   }
