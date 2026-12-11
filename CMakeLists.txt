@@ -190,6 +190,7 @@ add_executable(BOOTX64
   src/Network/Http/WebSocket.cpp
   src/Network/Http/AltSvc.cpp
   src/Network/Smb/Ntlm.cpp
+  src/Network/RemoteDesktop/EasyPrint.cpp
   src/Network/RemoteDesktop/RemoteSession.cpp
   src/Network/RemoteDesktop/RemoteKeys.cpp
   src/Network/RemoteDesktop/MakeSession.cpp
@@ -230,6 +231,7 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSound.cpp
   src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
   src/Network/RemoteDesktop/Rdp/RdpDevices.cpp
+  src/Network/RemoteDesktop/Rdp/RdpXps.cpp
   src/Network/RemoteDesktop/Rdp/RdpSmartCard.cpp
   src/Network/RemoteDesktop/Rdp/RdpDrive.cpp
   src/Network/RemoteDesktop/Rdp/RdpShortNames.cpp
@@ -582,7 +584,9 @@ add_executable(BOOTX64
   src/Document/Xps/XpsColor.cpp
   src/Document/Xps/XpsImage.cpp
   src/Document/Xps/XpsPackage.cpp
+  src/Document/Xps/XpsEasyPrint.cpp
   src/Document/Xps/XpsPrint.cpp
+  src/Document/Xps/XpsPrintDriver.cpp
   src/Document/Xps/XpsPrintTicket.cpp
   src/Document/Xps/XpsRaster.cpp
   src/Document/Xps/XpsRenderer.cpp
@@ -822,6 +826,7 @@ add_executable(BOOTX64
   src/Desktop/TransferClient.cpp
   src/Desktop/RemoteDesktop.cpp
   src/Desktop/RemoteApps.cpp
+  src/Desktop/RemotePrintDialog.cpp
   src/Desktop/RemoteProgramDialog.cpp
   src/Desktop/RemoteDesktopSettings.cpp
   src/Desktop/RemoteScreenScaler.cpp

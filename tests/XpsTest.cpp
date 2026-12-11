@@ -33,6 +33,8 @@
 
 #include "Document/Xps/XpsImage.hpp"
 #include "Document/Xps/XpsPrint.hpp"
+#include "Document/Xps/XpsPrintDriver.hpp"
+#include "Document/Xps/XpsXml.hpp"
 #include "Hardware/Printer/PrintJob.hpp"
 #include "Document/Xps/XpsRenderer.hpp"
 #include "Font/BundledFonts.hpp"
@@ -941,6 +943,7 @@ void test_bands() {
 }  // namespace
 
 void run_print_tests();   // (below, after the printer pieces)
+void run_driver_tests();
 
 int main() {
   test_package();
@@ -959,6 +962,7 @@ int main() {
   test_bands();
   test_damage();
   run_print_tests();
+  run_driver_tests();
   if (g_alloc.live != 0) {
     printf("FAILED: %lld allocations not freed\n", static_cast<long long>(g_alloc.live));
     ++g_failed;
@@ -1288,6 +1292,215 @@ void run_print_tests() {
       XpsPrintRequest request;
       request.last_page = 1;
       (void)build_xps_job(g_alloc, laser(true, false, false, false), bv(bad), request, &job);
+    }
+  }
+}
+
+// ---- The printer driver (XpsPrintDriver.hpp): DEVMODEW, DeviceCapabilities, Print Schema -------------------------------------------
+
+namespace {
+
+uint32_t dm16(ConstByteView b, size_t at) { return at + 2 <= b.size() ? b[at] | (b[at + 1] << 8) : 0xDEAD; }
+uint32_t dm32(ConstByteView b, size_t at) { return dm16(b, at) | (dm16(b, at + 2) << 16); }
+
+// Is `xml` well formed, with the root `root` in the Print Schema framework's namespace?
+bool schema_document(const std::string& xml, const char* root) {
+  XmlTree tree(g_alloc);
+  if (tree.parse(sv(xml)) != Status::Ok) return false;
+  return tree.is(tree.root(), root) && tree.namespace_of(tree.root()).equals(kNsPrintSchemaFramework);
+}
+
+std::string utf16_of(const std::string& s, bool big_endian) {
+  std::string out = big_endian ? std::string("\xFE\xFF", 2) : std::string("\xFF\xFE", 2);
+  for (char c : s) {
+    if (big_endian) out += '\0', out += c;
+    else out += c, out += '\0';
+  }
+  return out;
+}
+
+}  // namespace
+
+void run_driver_tests() {
+  hardware::PrinterInfo info = laser(true, true, true, true);
+  info.max_dpi = 1200;
+  info.native_dpi = 600;
+  info.pages_per_minute = 30;
+  PrintDriver driver(g_alloc, info, "Office Laser");
+  const DriverSettings defaults = driver.defaults();
+  CHECK(defaults.paper == hardware::PaperSize::A4 && defaults.color && defaults.copies == 1 && defaults.dpi == 600 && defaults.duplex == hardware::Duplex::OneSided);
+  {   // A North American printer's first paper is Letter.
+    hardware::PrinterInfo us = info;
+    us.paper_sizes = (1u << uint8_t(hardware::PaperSize::Letter)) | (1u << uint8_t(hardware::PaperSize::Legal));
+    CHECK(PrintDriver(g_alloc, us, "").defaults().paper == hardware::PaperSize::Letter);
+  }
+  {   // constrain(): within the printer.
+    DriverSettings s = defaults;
+    s.paper = hardware::PaperSize::A6;
+    s.copies = 5000;
+    s.dpi = 900;
+    CHECK(driver.constrain(&s) && s.paper == hardware::PaperSize::A4 && s.copies == 999 && s.dpi == 600);
+    CHECK(!driver.constrain(&s));
+    DriverSettings c = defaults;
+    c.color = true;
+    c.duplex = hardware::Duplex::ShortEdge;
+    CHECK(PrintDriver(g_alloc, laser(true, false, false, false), "").constrain(&c) && !c.color && c.duplex == hardware::Duplex::OneSided);
+  }
+  ByteBuffer dm(g_alloc);
+  DriverSettings s = defaults;
+  s.paper = hardware::PaperSize::Letter;
+  s.landscape = true;
+  s.reverse = true;
+  s.copies = 12;
+  s.duplex = hardware::Duplex::ShortEdge;
+  s.color = false;
+  s.monochrome = true;
+  s.dpi = 1200;
+  s.source = hardware::PaperSource::Tray2;
+  s.draft = true;
+  CHECK(driver.write_devmode(s, &dm) && dm.size() == 228);
+  {   // The DEVMODEW's members at their offsets.
+    const ConstByteView d = dm.view();
+    CHECK(dm16(d, 0) == 'O' && dm16(d, 22) == 'r' && dm16(d, 24) == 0);   // "Office Laser"
+    CHECK(dm16(d, 64) == 0x0401 && dm16(d, 66) == devmode::kDriverVersion && dm16(d, 68) == 220 && dm16(d, 70) == 8);
+    CHECK(dm32(d, 72) == driver.devmode_fields() && (dm32(d, 72) & (devmode::kColor | devmode::kDuplex)) == (devmode::kColor | devmode::kDuplex));
+    CHECK(dm16(d, 76) == 2 && dm16(d, 78) == 1 && dm16(d, 80) == 2794 && dm16(d, 82) == 2159 && dm16(d, 84) == 100 && dm16(d, 86) == 12);
+    CHECK(dm16(d, 88) == 2 && dm16(d, 90) == 1200 && dm16(d, 92) == 1 && dm16(d, 94) == 3 && dm16(d, 96) == 1200 && dm16(d, 98) == 1 && dm16(d, 100) == 0);
+    CHECK(dm16(d, 102) == 'L' && dm16(d, 112) == 'r' && dm16(d, 114) == 0);
+    CHECK(dm32(d, 220) == devmode::kPrivateSignature && dm16(d, 224) == 1 && dm16(d, 226) == 7);
+    DriverSettings back = defaults;
+    CHECK(driver.read_devmode(d, &back) && back == s);
+  }
+  {   // Read back: what dmFields does not name is left; values that are none are passed over; a size in tenths of a millimetre names a paper.
+    ByteBuffer copy(g_alloc);
+    CHECK(copy.append(dm.view()));
+    ByteView w = copy.writable_view();
+    w[72] = 0, w[73] = uint8_t(devmode::kCopies >> 8), w[74] = 0, w[75] = 0;   // only dmCopies
+    DriverSettings back = defaults;
+    CHECK(driver.read_devmode(copy.view(), &back) && back.copies == 12 && back.paper == hardware::PaperSize::A4 && !back.landscape && back.draft);
+    w[72] = 0xFF, w[73] = 0xFF, w[74] = 0x01, w[75] = 0;
+    w[76] = 9, w[77] = 0;   // an orientation that is none
+    w[78] = 70, w[79] = 0;  // A6: not this printer's
+    w[80] = 0, w[81] = 0;   // no length
+    back = defaults;
+    CHECK(driver.read_devmode(copy.view(), &back) && !back.landscape && back.paper == hardware::PaperSize::Letter);   // (dmFormName: Letter)
+    w[80] = 0xA2, w[81] = 0x0B, w[82] = 0x34, w[83] = 0x08;   // 2978 x 2100: A4 within 2 mm
+    w[102] = 'X';
+    CHECK(driver.read_devmode(copy.view(), &back) && back.paper == hardware::PaperSize::A4);
+    // dmSize short of the members: only those it reaches.
+    w[68] = 88, w[69] = 0;
+    w[70] = 0;
+    back = defaults;
+    CHECK(driver.read_devmode(copy.view(), &back) && back.copies == 12 && back.source == hardware::PaperSource::Auto && !back.draft);
+    // Not a DEVMODE.
+    w[68] = 60;
+    back = defaults;
+    CHECK(!driver.read_devmode(copy.view(), &back) && back == defaults);
+    w[68] = 220, w[70] = 9;   // the private part past the end
+    CHECK(!driver.read_devmode(copy.view(), &back));
+    CHECK(!driver.read_devmode(dm.view().first(75), &back));
+  }
+  {   // DrvConvertDevMode's modes.
+    uint32_t error = 1;
+    ByteBuffer out(g_alloc);
+    CHECK(driver.convert_devmode(devmode::kDriverDefault, ConstByteView(), ConstByteView(), &out, &error) && error == 0 && out.size() == 228);
+    DriverSettings back = s;
+    CHECK(driver.read_devmode(out.view(), &back) && back == defaults);
+    out.clear();
+    CHECK(driver.convert_devmode(devmode::kConvert351, dm.view(), ConstByteView(), &out, &error) && out.size() == 188 && dm16(out.view(), 64) == 0x0320 &&
+          dm16(out.view(), 68) == 188 && dm16(out.view(), 70) == 0);
+    back = defaults;
+    CHECK(driver.read_devmode(out.view(), &back) && back.copies == 12 && back.paper == hardware::PaperSize::Letter && !back.draft);   // (no private part)
+    out.clear();
+    CHECK(!driver.convert_devmode(devmode::kConvert, ConstByteView(dm.view().data(), 40), ConstByteView(), &out, &error) && error == win32::kInvalidParameter);
+    CHECK(!driver.convert_devmode(3, ConstByteView(), ConstByteView(), &out, &error) && error == win32::kInvalidParameter && out.size() == 0);
+  }
+  {   // DeviceCapabilities.
+    ByteBuffer out(g_alloc);
+    CHECK(driver.device_capability(devcap::kPapers, s, nullptr) == 2);
+    CHECK(driver.device_capability(devcap::kPapers, s, &out) == 2 && out.size() == 4 && dm16(out.view(), 0) == 9 && dm16(out.view(), 2) == 1);
+    out.clear();
+    CHECK(driver.device_capability(devcap::kEnumResolutions, s, &out) == 3 && out.size() == 24 && dm32(out.view(), 0) == 300 && dm32(out.view(), 20) == 1200);
+    out.clear();
+    CHECK(driver.device_capability(devcap::kPersonality, s, &out) == 2 && out.size() == 128 && dm16(out.view(), 0) == 'P' && dm16(out.view(), 64) == 'P');
+    CHECK(driver.device_capability(devcap::kColorDevice, s, nullptr) == 1 && driver.device_capability(devcap::kDuplex, s, nullptr) == 1);
+    CHECK(driver.device_capability(devcap::kPrintRatePpm, s, nullptr) == 30 && driver.device_capability(devcap::kPrintRateUnit, s, nullptr) == 1);
+    CHECK(driver.device_capability(devcap::kManufacturer, s, nullptr) == -1 && driver.device_capability(99, s, nullptr) == -1);
+    CHECK(driver.device_capability(devcap::kFields, s, nullptr) == int32_t(driver.devmode_fields()));
+  }
+  {   // Print tickets: written, well formed, read back to the same settings; UTF-16 in either order; conflicts.
+    ByteBuffer t(g_alloc);
+    CHECK(driver.write_print_ticket(s, &t));
+    const std::string xml = str_of(t);
+    CHECK(schema_document(xml, "PrintTicket"));
+    CHECK(xml.find("psk:ReverseLandscape") != std::string::npos && xml.find("tcos:Tray2") != std::string::npos && xml.find("psk:TwoSidedShortEdge") != std::string::npos);
+    DriverSettings back = defaults;
+    bool conflict = true;
+    CHECK(driver.read_print_ticket(t.view(), &back, &conflict) == hresult::kOk && !conflict && back == s);
+    for (const bool be : {false, true}) {
+      const std::string wide = utf16_of(xml, be);
+      back = defaults;
+      CHECK(driver.read_print_ticket(bv(wide), &back, &conflict) == hresult::kOk && back == s);
+    }
+    // The ticket's settings as build_xps_job prints them.
+    PrintTicket pt;
+    CHECK(read_print_ticket(g_alloc, t.view(), &pt) == Status::Ok && pt.bin == TicketBin::Tray2 && pt.copies == 12 && pt.draft_set && pt.draft &&
+          pt.duplex == TicketDuplex::ShortEdge && pt.dpi_x == 1200);
+    const std::string a6 = ticket("<psf:Feature name=\"psk:PageMediaSize\"><psf:Option name=\"psk:ISOA6\"/></psf:Feature>"
+                                  "<psf:ParameterInit name=\"psk:JobCopiesAllDocuments\"><psf:Value xsi:type=\"xsd:integer\">2000</psf:Value></psf:ParameterInit>");
+    back = defaults;
+    CHECK(driver.read_print_ticket(bv(a6), &back, &conflict) == hresult::kOk && conflict && back.paper == hardware::PaperSize::A4 && back.copies == 999);
+    CHECK(driver.read_print_ticket(bv("<nope/>"), &back, &conflict) == hresult::kPrintTicketFormat);
+    CHECK(driver.read_print_ticket(bv(""), &back, &conflict) == hresult::kPrintTicketFormat);
+  }
+  {   // PrintCapabilities: well formed; the papers, the imageable area of the selected one.
+    ByteBuffer c(g_alloc);
+    CHECK(driver.write_print_capabilities(defaults, &c));
+    const std::string xml = str_of(c);
+    CHECK(schema_document(xml, "PrintCapabilities"));
+    CHECK(xml.find("psk:ISOA4") != std::string::npos && xml.find("psk:NorthAmericaLetter") != std::string::npos && xml.find("psk:ISOA5") == std::string::npos);
+    CHECK(xml.find("psk:Color\"") != std::string::npos && xml.find("tcos:Resolution1200") != std::string::npos);
+    CHECK(xml.find("ImageableSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">210000<") != std::string::npos);
+    CHECK(xml.find("ExtentWidth\"><psf:Value xsi:type=\"xsd:integer\">201600<") != std::string::npos);   // 210 - 2 x 4.2 mm
+  }
+  {   // Damage: every truncation and flipped bits of a DEVMODE and of a ticket, under the sanitizers.
+    uint32_t seed = 99;
+    for (size_t n = 0; n <= dm.size(); ++n) {
+      DriverSettings back = defaults;
+      (void)driver.read_devmode(dm.view().first(n), &back);
+      CHECK(!driver.constrain(&back));   // (whatever it read is within the printer)
+    }
+    for (int i = 0; i < 600; ++i) {
+      ByteBuffer bad(g_alloc);
+      CHECK(bad.append(dm.view()));
+      seed = seed * 1103515245 + 12345;
+      bad.writable_view()[(seed >> 8) % bad.size()] ^= uint8_t(1u << ((seed >> 4) % 8));
+      DriverSettings back = defaults;
+      (void)driver.read_devmode(bad.view(), &back);
+      CHECK(!driver.constrain(&back));
+      ByteBuffer out(g_alloc);
+      uint32_t error = 0;
+      (void)driver.convert_devmode(devmode::kConvert, bad.view(), bad.view(), &out, &error);
+    }
+    ByteBuffer t(g_alloc);
+    CHECK(driver.write_print_ticket(s, &t));
+    const std::string xml = str_of(t);
+    const std::string wide = utf16_of(xml, false);
+    for (const std::string* doc : {&xml, &wide}) {
+      for (size_t n = 0; n < doc->size(); n += 7) {
+        DriverSettings back = defaults;
+        bool conflict = false;
+        (void)driver.read_print_ticket(bv(doc->substr(0, n)), &back, &conflict);
+      }
+      for (int i = 0; i < 300; ++i) {
+        std::string bad = *doc;
+        seed = seed * 1103515245 + 12345;
+        bad[(seed >> 8) % bad.size()] ^= char(1u << ((seed >> 4) % 8));
+        DriverSettings back = defaults;
+        bool conflict = false;
+        (void)driver.read_print_ticket(bv(bad), &back, &conflict);
+        CHECK(!driver.constrain(&back));
+      }
     }
   }
 }

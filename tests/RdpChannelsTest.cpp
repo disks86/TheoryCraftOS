@@ -41,14 +41,18 @@
 #include <utility>
 #include <atomic>
 #include <map>
+#include <thread>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include "Audio/AudioCaptureHub.hpp"
+#include "Document/Xps/XpsEasyPrint.hpp"
 #include "Audio/AudioMixer.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Hardware/Printer/IPrinter.hpp"
+#include "Media/Zip.hpp"
+#include "Network/RemoteDesktop/EasyPrint.hpp"
 #include "Network/RemoteDesktop/Rdp/Rdp8Bulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpAudioInput.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
@@ -61,6 +65,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpShortNames.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSmartCard.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpXps.hpp"
 #include "FakeSmartCard.hpp"
 
 using namespace network::remote;
@@ -87,7 +92,8 @@ struct TestAllocator final : allocators::IAllocator {
   void* allocate_aligned(uint64_t size, uint64_t alignment) override {
     if (!size) return nullptr;
     ++live;
-    return aligned_alloc(alignment < 16 ? 16 : alignment, (size + alignment - 1) / alignment * alignment);
+    const uint64_t align = alignment < 16 ? 16 : alignment;   // (aligned_alloc wants a size that is a multiple of the alignment)
+    return aligned_alloc(align, (size + align - 1) / align * align);
   }
   void deallocate(void* p) override {
     if (p) {
@@ -3563,6 +3569,985 @@ void test_drive_ram() {
   CHECK(a.live == 0);
 }
 
+// --- Easy Print: MS-RDPEXPS on "TSVCTKT" and "XPSRD", and XPS jobs on rdpdr (MS-RDPEPC) ------------------------------------------------
+
+// What the client sent on the dynamic channel `id` since host.sent[from]: its messages (reassembled) and whether it closed the channel.
+struct DvcOut {
+  std::vector<Bytes> messages;
+  bool closed = false;
+};
+DvcOut dvc_out(const FakeHost& host, size_t from, uint32_t id) {
+  DvcOut o;
+  Bytes partial;
+  uint32_t total = 0;
+  bool in_message = false;
+  for (size_t i = from; i < host.sent.size(); ++i) {
+    const Bytes& p = host.sent[i].second;
+    if (p.empty()) continue;
+    const uint8_t cmd = p[0] >> 4, sp = (p[0] >> 2) & 3, cb = p[0] & 3;
+    size_t at = 1;
+    bool bad = false;
+    auto field = [&](uint8_t code) -> uint32_t {
+      const size_t n = code == 0 ? 1 : code == 1 ? 2 : 4;
+      if (at + n > p.size()) {
+        bad = true;
+        return 0;
+      }
+      uint32_t v = 0;
+      for (size_t k = 0; k < n; ++k) v |= uint32_t(p[at + k]) << (8 * k);
+      at += n;
+      return v;
+    };
+    if (cmd != 2 && cmd != 3 && cmd != 4) continue;
+    if (field(cb) != id || bad) continue;
+    if (cmd == 4) {
+      o.closed = true;
+      continue;
+    }
+    if (cmd == 2) {
+      total = field(sp);
+      partial.assign(p.begin() + long(at), p.end());
+      in_message = partial.size() < total;
+      if (!in_message) o.messages.push_back(partial);
+      continue;
+    }
+    if (in_message) {
+      partial.insert(partial.end(), p.begin() + long(at), p.end());
+      if (partial.size() >= total) o.messages.push_back(partial), in_message = false;
+      continue;
+    }
+    o.messages.emplace_back(p.begin() + long(at), p.end());
+  }
+  return o;
+}
+
+Bytes exps_header(uint32_t interface_id, uint32_t message_id, uint32_t function) {
+  Bytes m;
+  le32(m, interface_id), le32(m, message_id), le32(m, function);
+  return m;
+}
+Bytes xml_doc(const std::string& xml) {
+  Bytes m;
+  le32(m, uint32_t(xml.size()));
+  add(m, text(xml));
+  return m;
+}
+Bytes blob(const Bytes& b) {
+  Bytes m;
+  le32(m, uint32_t(b.size()));
+  add(m, b);
+  return m;
+}
+
+std::string ps_ticket(const std::string& body) {
+  return "<psf:PrintTicket xmlns:psf=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemaframework\" "
+         "xmlns:psk=\"http://schemas.microsoft.com/windows/2003/08/printing/printschemakeywords\" "
+         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" version=\"1\">" +
+         body + "</psf:PrintTicket>";
+}
+const std::string kLetterLandscapeThree = ps_ticket(
+    "<psf:Feature name=\"psk:PageMediaSize\"><psf:Option name=\"psk:NorthAmericaLetter\"/></psf:Feature>"
+    "<psf:Feature name=\"psk:PageOrientation\"><psf:Option name=\"psk:Landscape\"/></psf:Feature>"
+    "<psf:ParameterInit name=\"psk:JobCopiesAllDocuments\"><psf:Value xsi:type=\"xsd:integer\">3</psf:Value></psf:ParameterInit>");
+
+std::string as_text(const Bytes& b, size_t from = 0) { return from <= b.size() ? std::string(b.begin() + long(from), b.end()) : std::string(); }
+
+// An XPS package of one Letter page with a black square, and the job ticket `ticket_xml` (the package helpers of tests/XpsTest.cpp, in short).
+std::string xps_package(TestAllocator& a, const std::string& ticket_xml) {
+  const std::string ns = "http://schemas.microsoft.com/xps/2005/06";
+  std::map<std::string, std::string> parts;
+  parts["[Content_Types].xml"] =
+      "<?xml version=\"1.0\" encoding=\"utf-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+      "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+      "<Default Extension=\"fdseq\" ContentType=\"application/vnd.ms-package.xps-fixeddocumentsequence+xml\"/>"
+      "<Default Extension=\"fdoc\" ContentType=\"application/vnd.ms-package.xps-fixeddocument+xml\"/>"
+      "<Default Extension=\"fpage\" ContentType=\"application/vnd.ms-package.xps-fixedpage+xml\"/>"
+      "<Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>";
+  parts["_rels/.rels"] = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"R0\" Type=\"" +
+                         ns + "/fixedrepresentation\" Target=\"/FixedDocumentSequence.fdseq\"/></Relationships>";
+  parts["FixedDocumentSequence.fdseq"] = "<FixedDocumentSequence xmlns=\"" + ns + "\"><DocumentReference Source=\"Documents/1/FixedDocument.fdoc\"/></FixedDocumentSequence>";
+  parts["Documents/1/FixedDocument.fdoc"] = "<FixedDocument xmlns=\"" + ns + "\"><PageContent Source=\"Pages/1.fpage\" Width=\"816\" Height=\"1056\"/></FixedDocument>";
+  parts["Documents/1/Pages/1.fpage"] = "<FixedPage xmlns=\"" + ns + "\" Width=\"816\" Height=\"1056\"><Path Data=\"M 96,96 L 192,96 192,192 96,192 Z\" Fill=\"#000000\"/></FixedPage>";
+  if (!ticket_xml.empty()) {
+    parts["JobTicket.xml"] = ticket_xml;
+    parts["_rels/FixedDocumentSequence.fdseq.rels"] = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"J\" Type=\"" +
+                                                      ns + "/printticket\" Target=\"/JobTicket.xml\"/></Relationships>";
+  }
+  ByteBuffer out(a);
+  {
+    media::ZipWriter zip(a, &out, 6);
+    for (auto& [name, data] : parts) CHECK(zip.add(StringView(name.data(), name.size()), ConstByteView(reinterpret_cast<const uint8_t*>(data.data()), data.size())));
+    CHECK(zip.finish());
+  }
+  return std::string(reinterpret_cast<const char*>(out.view().data()), out.size());
+}
+
+// rdpdr with one printer offered for XPS, and the dynamic channels with Easy Print listening.
+struct EasyRig {
+  TestAllocator& a;
+  FakeHost host;
+  Printers printers;
+  FakePrinter* printer = nullptr;
+  document::xps::EasyPrintDriver driver;
+  PrintPrompts prompts;
+  UniquePointer<RdpDevices> devices;
+  UniquePointer<DynamicChannels> dvc;
+  UniquePointer<XpsPrinting> xps;
+  uint32_t next_completion = 1;
+
+  explicit EasyRig(TestAllocator& alloc, bool with_prompts = true, bool pcl = false, bool easy = true) : a(alloc), host(alloc), driver(alloc) {
+    SharedPointer<FakePrinter> p = SharedPointer<FakePrinter>::make(a);
+    printer = p.get();
+    printer->printer_info.languages = uint8_t(1u << uint8_t(pcl ? hardware::PrinterLanguage::Pcl : hardware::PrinterLanguage::PostScript));
+    printer->printer_info.duplex = true;
+    printer->printer_info.max_dpi = 1200;
+    printer->printer_info.paper_sizes = (1u << uint8_t(hardware::PaperSize::A4)) | (1u << uint8_t(hardware::PaperSize::Letter));
+    printers.the_printer = SharedPointer<hardware::IPrinter>(p);
+    devices = UniquePointer<RdpDevices>::make(a, a, host, nullptr, StringView("/Desktop"), &printers, StringView("PC-7"));
+    if (easy) devices->set_easy_print(&driver);
+    CHECK(devices->initialize());
+    devices->channel_joined(1004);
+    dvc = UniquePointer<DynamicChannels>::make(a, a, host);
+    CHECK(dvc->initialize());
+    if (easy) {
+      xps = UniquePointer<XpsPrinting>::make(a, a, host, *devices, driver, with_prompts ? &prompts : nullptr);
+      CHECK(dvc->add_listener(XpsPrinting::kTicketName, *xps) && dvc->add_listener(XpsPrinting::kDriverName, *xps));
+    }
+    dvc->channel_joined(1005);
+    CHECK(dvc->channel_message(view(caps_pdu(3))));
+  }
+  ~EasyRig() {
+    dvc = UniquePointer<DynamicChannels>();   // (first: closing its channels tells the listener)
+    xps = UniquePointer<XpsPrinting>();
+    devices = UniquePointer<RdpDevices>();
+  }
+  bool open(uint32_t id, const char* name) {
+    const size_t before = host.sent.size();
+    if (!dvc->channel_message(view(create_pdu(id, name)))) return false;
+    return host.sent.size() == before + 1 && host.sent.back().second == Bytes({0x10, uint8_t(id), 0, 0, 0, 0});
+  }
+  // One message from the server; what the client sent back on the channel.
+  DvcOut ask(uint32_t id, const Bytes& m) {
+    const size_t before = host.sent.size();
+    CHECK(dvc->channel_message(view(data_pdu(3, id, m))));
+    return dvc_out(host, before, id);
+  }
+  Bytes one(uint32_t id, const Bytes& m) {
+    DvcOut o = ask(id, m);
+    CHECK(o.messages.size() == 1 && !o.closed);
+    return o.messages.empty() ? Bytes() : o.messages[0];
+  }
+  bool rdpdr(uint16_t component, uint16_t packet, const Bytes& body) {
+    Bytes m;
+    le16(m, component), le16(m, packet);
+    add(m, body);
+    return devices->channel_message(view(m));
+  }
+  // The announce sequence; the device list announced.
+  Bytes start() {
+    Bytes announce;
+    le16(announce, 1), le16(announce, 0x000D), le32(announce, 0x2A);
+    CHECK(rdpdr(0x4472, 0x496E, announce));
+    Bytes caps;
+    le16(caps, 1), le16(caps, 0);
+    le16(caps, 1), le16(caps, 44), le32(caps, 2), add(caps, Bytes(36, 0));
+    CHECK(rdpdr(0x4472, 0x5350, caps));
+    Bytes confirm;
+    le16(confirm, 1), le16(confirm, 0x000C), le32(confirm, 0x2A);
+    CHECK(rdpdr(0x4472, 0x4343, confirm));
+    const size_t before = host.sent.size();
+    CHECK(rdpdr(0x4472, 0x554C, {}));
+    Bytes list;
+    for (size_t i = before; i < host.sent.size(); ++i)
+      if (host.sent[i].first == 1004 && host.sent[i].second.size() >= 4 && get16(&host.sent[i].second[2]) == 0x4441) list = host.sent[i].second;
+    Bytes reply;
+    le32(reply, 2), le32(reply, 0);
+    CHECK(rdpdr(0x4472, 0x6472, reply));
+    return list;
+  }
+  Completion irp(uint32_t file, uint32_t major, const Bytes& body) {
+    const size_t before = host.sent.size();
+    Bytes m;
+    le32(m, 2), le32(m, file), le32(m, next_completion), le32(m, major), le32(m, 0);
+    add(m, body);
+    const uint32_t id = next_completion++;
+    CHECK(rdpdr(0x4472, 0x4952, m));
+    if (host.sent.size() == before) return Completion();
+    return DeviceRig::parse(host.sent.back().second, id);
+  }
+  // A whole job: create, writes of at most 1600 bytes, close; the close's status.
+  uint32_t job(const std::string& data) {
+    const Completion c = irp(0, 0, Bytes(32, 0));
+    CHECK(c.valid && c.status == 0);
+    const uint32_t file = DeviceRig::file_of(c);
+    for (size_t at = 0; at < data.size(); at += 1600) {
+      const std::string piece = data.substr(at, 1600);
+      Bytes b;
+      le32(b, uint32_t(piece.size())), le64(b, at), add(b, Bytes(20, 0)), add(b, text(piece));
+      const Completion w = irp(file, 4, b);
+      CHECK(w.valid && w.status == 0);
+    }
+    return irp(file, 2, Bytes(32, 0)).status;
+  }
+  Bytes using_xps(uint32_t printer_id) {
+    Bytes b;
+    le32(b, printer_id), le32(b, 0);
+    return b;
+  }
+};
+
+uint32_t field32(const Bytes& m, size_t at) { return at + 4 <= m.size() ? get32(&m[at]) : 0xDEADBEEF; }
+uint32_t field16(const Bytes& m, size_t at) { return at + 2 <= m.size() ? get16(&m[at]) : 0xDEAD; }
+
+// The DEVMODE a Print Ticket to Devmode answer carries.
+Bytes devmode_of_ticket(EasyRig& rig, uint32_t channel, const std::string& ticket_xml, const Bytes& devmode_in = {}) {
+  Bytes m = exps_header(0, 40, exps::kTicketToDevmode);
+  add(m, xml_doc(ticket_xml));
+  add(m, blob(devmode_in));
+  const Bytes r = rig.one(channel, m);
+  const uint32_t size = field32(r, 8);
+  if (size > r.size() || 12 + size + 4 != r.size()) return {};
+  return Bytes(r.begin() + 12, r.begin() + 12 + long(size));
+}
+
+void test_easy_print_announce(TestAllocator& a) {
+  {
+    EasyRig rig(a);
+    const Bytes list = rig.start();
+    // DR_DEVICELIST_ANNOUNCE: count, then DeviceType 4, DeviceId 2, "PRN1", DeviceDataLength, and the printer's Flags first.
+    CHECK(field32(list, 4) == 1 && field32(list, 8) == 4 && field32(list, 12) == 2 && std::string(list.begin() + 16, list.begin() + 20) == "PRN1");
+    CHECK(field32(list, 28) == (0x02 | 0x10));   // RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER | XPSFORMAT
+    CHECK(rig.devices->offers_xps() && !rig.devices->xps_mode(2));
+    CHECK(rig.devices->xps_printer(2) == rig.printer && rig.devices->xps_printer(3) == nullptr);
+  }
+  {
+    EasyRig rig(a, true, false, false);   // no Easy Print driver: a PostScript printer only
+    const Bytes list = rig.start();
+    CHECK(field32(list, 28) == 0x02 && !rig.devices->offers_xps() && rig.devices->xps_printer(2) == nullptr);
+    // DR_PRN_USING_XPS is passed over: jobs stay what the printer reads.
+    CHECK(rig.rdpdr(0x5052, 0x5543, rig.using_xps(2)) && !rig.devices->xps_mode(2));
+    CHECK(rig.job("%!PS-Adobe-3.0\nshowpage\n") == 0 && rig.printer->jobs.size() == 1 && as_text(rig.printer->jobs[0]) == "%!PS-Adobe-3.0\nshowpage\n");
+  }
+  {   // The channel set: Easy Print's listeners and the XPS flag only with a driver in the environment and printers shared.
+    document::xps::EasyPrintDriver driver(a);
+    Printers printers;
+    SharedPointer<FakePrinter> p = SharedPointer<FakePrinter>::make(a);
+    printers.the_printer = SharedPointer<hardware::IPrinter>(p);
+    for (int with_driver = 0; with_driver < 2; ++with_driver) {
+      FakeHost host(a);
+      SessionEnvironment env;
+      env.printers = &printers;
+      env.easy_print = with_driver ? &driver : nullptr;
+      SessionSettings settings;
+      settings.printers = true;
+      RdpChannelSet set(a, host, env, settings);
+      CHECK(set.initialize());
+      CHECK((set.xps() != nullptr) == bool(with_driver) && set.devices() && set.devices()->offers_xps() == bool(with_driver));
+    }
+  }
+}
+
+void test_easy_print_ticket(TestAllocator& a) {
+  EasyRig rig(a);
+  rig.start();
+  CHECK(rig.open(20, XpsPrinting::kTicketName));
+  CHECK(rig.xps->channel_count() == 1);
+  const Bytes ns = utf16("http://schemas.theorycraftos.org/printing/2026/driver", true);
+  {   // GET_SUPPORTED_VERSIONS_REQ: version 1; an unknown printer: none.
+    Bytes m = exps_header(0, 7, exps::kGetSupportedVersions);
+    le32(m, 2);
+    Bytes want;
+    le32(want, 0), le32(want, 7), le32(want, 1), le32(want, 1), le32(want, 0);
+    CHECK(rig.one(20, m) == want);
+    Bytes m2 = exps_header(0, 8, exps::kGetSupportedVersions);
+    le32(m2, 99);
+    Bytes want2;
+    le32(want2, 0), le32(want2, 8), le32(want2, 0), le32(want2, 0x80070709);
+    CHECK(rig.one(20, m2) == want2);
+  }
+  {   // Before the bind: no printer.
+    Bytes want;
+    le32(want, 0), le32(want, 9), want.push_back(1), le32(want, 0x80070006);
+    CHECK(rig.one(20, exps_header(0, 9, exps::kQueryDeviceNamespace)) == want);
+    Bytes caps = rig.one(20, exps_header(0, 10, exps::kPrintCaps));
+    CHECK(caps.size() == 13 && caps[8] == 1 && field32(caps, 9) == 0x80070006);
+  }
+  {   // BIND_PRINTER_REQ: a version that is not 1, then version 1: NOSNAPSHOT, no DEVMODE flags, the driver's namespace.
+    Bytes m = exps_header(0, 11, exps::kBindPrinter);
+    le32(m, 2), le32(m, 2);
+    Bytes want;
+    le32(want, 0), le32(want, 11), le32(want, 0), le32(want, 0), le32(want, 0), le32(want, 0x80040001);
+    CHECK(rig.one(20, m) == want);
+    Bytes m2 = exps_header(0, 12, exps::kBindPrinter);
+    le32(m2, 2), le32(m2, 1);
+    Bytes want2;
+    le32(want2, 0), le32(want2, 12), le32(want2, 1), le32(want2, 0), le32(want2, 1), add(want2, ns), le32(want2, 0);
+    CHECK(rig.one(20, m2) == want2);
+  }
+  {   // QUERY_DEV_NS_REQ.
+    Bytes want;
+    le32(want, 0), le32(want, 13), want.push_back(0), add(want, ns), le32(want, 0);
+    CHECK(rig.one(20, exps_header(0, 13, exps::kQueryDeviceNamespace)) == want);
+  }
+  {   // PRINT_CAPS_REQ: the printer's papers, two-sided printing, its resolutions, the copies; the XML_DOCUMENT's size is the document's.
+    const Bytes r = rig.one(20, exps_header(0, 14, exps::kPrintCaps));
+    CHECK(r.size() > 17 && r[8] == 0 && field32(r, 9) == r.size() - 17 && field32(r, r.size() - 4) == 0);
+    const std::string xml = as_text(Bytes(r.begin() + 13, r.end() - 4));
+    CHECK(xml.find("<psf:PrintCapabilities") != std::string::npos && xml.find("</psf:PrintCapabilities>") != std::string::npos);
+    CHECK(xml.find("psk:ISOA4") != std::string::npos && xml.find("psk:NorthAmericaLetter") != std::string::npos && xml.find("psk:ISOA5") == std::string::npos);
+    CHECK(xml.find("psk:JobDuplexAllDocumentsContiguously") != std::string::npos && xml.find("psk:TwoSidedShortEdge") != std::string::npos);
+    CHECK(xml.find("tcos:Resolution1200") != std::string::npos && xml.find("psk:Color\"") == std::string::npos);
+    CHECK(xml.find("psk:JobCopiesAllDocuments") != std::string::npos && xml.find(">999<") != std::string::npos);
+    CHECK(xml.find("<psf:Value xsi:type=\"xsd:integer\">210000</psf:Value>") != std::string::npos);   // A4's width, in micrometres
+  }
+  {   // PRINT_CAPS_FROM_PRINT_TKT_REQ: the imageable area of landscape Letter.
+    Bytes m = exps_header(0, 15, exps::kPrintCapsFromTicket);
+    add(m, xml_doc(kLetterLandscapeThree));
+    const Bytes r = rig.one(20, m);
+    const std::string xml = as_text(r);
+    CHECK(r.size() > 17 && r[8] == 0 && xml.find("psk:ImageableSizeWidth\"><psf:Value xsi:type=\"xsd:integer\">279400<") != std::string::npos);
+  }
+  {   // VALIDATE_PRINT_TKT_REQ: colour on a printer without it is resolved; what the printer can do is no conflict; a document that is not a ticket.
+    Bytes m = exps_header(0, 16, exps::kValidateTicket);
+    add(m, xml_doc(ps_ticket("<psf:Feature name=\"psk:PageOutputColor\"><psf:Option name=\"psk:Color\"/></psf:Feature>")));
+    Bytes r = rig.one(20, m);
+    CHECK(r.size() > 17 && r[8] == 0 && field32(r, r.size() - 4) == 0x00040002 && as_text(r).find("psk:Grayscale") != std::string::npos);
+    Bytes m2 = exps_header(0, 17, exps::kValidateTicket);
+    add(m2, xml_doc(kLetterLandscapeThree));
+    r = rig.one(20, m2);
+    const std::string xml = as_text(r);
+    CHECK(r.size() > 17 && field32(r, r.size() - 4) == 0x00040001 && xml.find("psk:NorthAmericaLetter") != std::string::npos &&
+          xml.find("psk:Landscape") != std::string::npos && xml.find("JobCopiesAllDocuments\"><psf:Value xsi:type=\"xsd:integer\">3<") != std::string::npos);
+    Bytes m3 = exps_header(0, 18, exps::kValidateTicket);
+    add(m3, xml_doc("not a ticket"));
+    Bytes want;
+    le32(want, 0), le32(want, 18), want.push_back(1), le32(want, 0x80040003);
+    CHECK(rig.one(20, m3) == want);
+    // In UTF-16 with its byte order mark.
+    Bytes wide = {0xFF, 0xFE};
+    add(wide, utf16(kLetterLandscapeThree));
+    Bytes m4 = exps_header(0, 19, exps::kValidateTicket);
+    add(m4, blob(wide));
+    r = rig.one(20, m4);
+    CHECK(r.size() > 17 && field32(r, r.size() - 4) == 0x00040001 && as_text(r).find("psk:NorthAmericaLetter") != std::string::npos);
+  }
+  Bytes devmode;
+  {   // PRINT_TKT_TO_DEVMODE_REQ: a DEVMODEW of 220 bytes with this driver's 8 after it.
+    devmode = devmode_of_ticket(rig, 20, kLetterLandscapeThree);
+    CHECK(devmode.size() == 228);
+    if (devmode.size() == 228) {
+      CHECK(from_utf16(&devmode[0], 64) == "Office Laser");
+      CHECK(field16(devmode, 64) == 0x0401 && field16(devmode, 68) == 220 && field16(devmode, 70) == 8);
+      const uint32_t fields = field32(devmode, 72);
+      CHECK((fields & 0x1) && (fields & 0x2) && (fields & 0x100) && (fields & 0x1000) && (fields & 0x10000) && (fields & 0x2000) && !(fields & 0x800));
+      CHECK(field16(devmode, 76) == 2 && field16(devmode, 78) == 1 && field16(devmode, 80) == 2794 && field16(devmode, 82) == 2159);
+      CHECK(field16(devmode, 86) == 3 && field16(devmode, 88) == 7 && field16(devmode, 94) == 1 && field16(devmode, 92) == 1);
+      CHECK(from_utf16(&devmode[102], 64) == "Letter" && field32(devmode, 220) == 0x50584354);
+    }
+  }
+  {   // DEVMODE_TO_PRINT_TKT_REQ: the DEVMODE back to a ticket; with copies changed in the DEVMODE.
+    Bytes changed = devmode;
+    if (changed.size() > 87) changed[86] = 9, changed[87] = 0;
+    Bytes m = exps_header(0, 20, exps::kDevmodeToTicket);
+    add(m, blob(changed));
+    add(m, xml_doc(""));
+    const Bytes r = rig.one(20, m);
+    const std::string xml = as_text(r);
+    CHECK(r.size() > 17 && r[8] == 0 && field32(r, r.size() - 4) == 0 && xml.find("psk:NorthAmericaLetter") != std::string::npos &&
+          xml.find("psk:Landscape") != std::string::npos && xml.find("JobCopiesAllDocuments\"><psf:Value xsi:type=\"xsd:integer\">9<") != std::string::npos);
+    // A DEVMODE that is not one.
+    Bytes m2 = exps_header(0, 21, exps::kDevmodeToTicket);
+    add(m2, blob(Bytes(40, 0)));
+    add(m2, xml_doc(""));
+    Bytes want;
+    le32(want, 0), le32(want, 21), want.push_back(1), le32(want, 0x80070057);
+    CHECK(rig.one(20, m2) == want);
+  }
+  {   // The ticket over the DEVMODE given: the DEVMODE's settings stay where the ticket says nothing.
+    const Bytes again = devmode_of_ticket(rig, 20, ps_ticket("<psf:Feature name=\"psk:PageMediaSize\"><psf:Option name=\"psk:ISOA4\"/></psf:Feature>"), devmode);
+    CHECK(again.size() == 228 && field16(again, 78) == 9 && field16(again, 76) == 2 && field16(again, 86) == 3);
+  }
+  {   // A function of a later version: the header alone. A Query Interface: the failure QI_RSP.
+    Bytes want;
+    le32(want, 0), le32(want, 22);
+    CHECK(rig.one(20, exps_header(0, 22, 0x1FF)) == want);
+    Bytes qi = exps_header(0, 23, exps::kQueryInterface);
+    add(qi, Bytes(16, 0xAB));
+    Bytes want2;
+    le32(want2, 0), le32(want2, 23);
+    CHECK(rig.one(20, qi) == want2);
+  }
+  {   // A message on an interface the server never gave: the channel is closed.
+    DvcOut o = rig.ask(20, exps_header(5, 24, exps::kPrintCaps));
+    CHECK(o.messages.empty() && o.closed && rig.xps->channel_count() == 0);
+  }
+  {   // The main interface released: no reply; anything after it closes the channel.
+    CHECK(rig.open(25, XpsPrinting::kTicketName));
+    DvcOut o = rig.ask(25, exps_header(0, 1, exps::kRelease));
+    CHECK(o.messages.empty() && !o.closed);
+    o = rig.ask(25, exps_header(0, 2, exps::kPrintCaps));
+    CHECK(o.messages.empty() && o.closed);
+  }
+  {   // A payload that does not parse closes the channel.
+    CHECK(rig.open(26, XpsPrinting::kTicketName));
+    Bytes m = exps_header(0, 3, exps::kValidateTicket);
+    le32(m, 1000);
+    add(m, text("<short"));
+    DvcOut o = rig.ask(26, m);
+    CHECK(o.messages.empty() && o.closed);
+  }
+}
+
+// The DOC_PROPERTIES-style requests.
+Bytes doc_properties(uint32_t message, uint32_t mode, const Bytes& devmode, uint32_t out_size, uint32_t function = exps::kDocProperties, uint32_t callback = 0) {
+  Bytes m = exps_header(0, message, function);
+  le32(m, mode), le64(m, 0x701FA);
+  add(m, blob(devmode));
+  le32(m, out_size);
+  if (function == exps::kAsyncDocProperties) le32(m, 1), le32(m, callback);
+  return m;
+}
+Bytes printer_properties(uint32_t message, uint32_t flags, uint32_t callback) {
+  Bytes m = exps_header(0, message, exps::kAsyncPrinterProperties);
+  le32(m, flags), le64(m, 0x210116), le32(m, 1), le32(m, callback);
+  return m;
+}
+
+void test_easy_print_driver(TestAllocator& a) {
+  EasyRig rig(a);
+  rig.start();
+  {   // Anything before INIT_PRINTER_REQ is ignored and the channel closed.
+    CHECK(rig.open(30, XpsPrinting::kDriverName));
+    DvcOut o = rig.ask(30, exps_header(0, 1, exps::kGetAllDevCaps));
+    CHECK(o.messages.empty() && o.closed);
+  }
+  CHECK(rig.open(31, XpsPrinting::kDriverName));
+  {   // INIT_PRINTER_REQ: an unknown printer, then printer 2.
+    Bytes m = exps_header(0, 1, exps::kInitPrinter);
+    le32(m, 77);
+    Bytes want;
+    le32(want, 0), le32(want, 1), le32(want, 0x80070709);
+    CHECK(rig.one(31, m) == want);
+    DvcOut o = rig.ask(31, exps_header(0, 2, exps::kGetAllDevCaps));   // (still not opened)
+    CHECK(o.closed);
+    CHECK(rig.open(31, XpsPrinting::kDriverName));
+    Bytes m2 = exps_header(0, 3, exps::kInitPrinter);
+    le32(m2, 2);
+    Bytes want2;
+    le32(want2, 0), le32(want2, 3), le32(want2, 0);
+    CHECK(rig.one(31, m2) == want2);
+  }
+  {   // GET_ALL_DEV_CAPS_RSP: indices 0 to 35, each with numBytes twice.
+    const Bytes r = rig.one(31, exps_header(0, 4, exps::kGetAllDevCaps));
+    CHECK(field32(r, 8) == 36);
+    size_t at = 12;
+    std::vector<uint32_t> values;
+    std::vector<Bytes> data;
+    for (uint32_t i = 0; i < 36 && at + 12 <= r.size(); ++i) {
+      values.push_back(field32(r, at));
+      CHECK(field32(r, at + 4) == 0);
+      const uint32_t n = field16(r, at + 8);
+      CHECK(at + 10 + n + 2 <= r.size());
+      data.emplace_back(r.begin() + long(at + 10), r.begin() + long(std::min(r.size(), at + 10 + n)));
+      CHECK(field16(r, at + 10 + n) == n);
+      at += 12 + n;
+    }
+    CHECK(values.size() == 36 && at + 4 == r.size() && field32(r, at) == 0);
+    if (values.size() == 36) {
+      CHECK(values[0] == 0xFFFFFFFF);
+      CHECK((values[1] & 0x1F0F) == 0x170F && !(values[1] & 0x800));                            // DC_FIELDS (duplex, no colour)
+      CHECK(values[2] == 2 && data[2] == Bytes({9, 0, 1, 0}));                                    // DC_PAPERS: A4, Letter
+      CHECK(values[3] == 2 && field32(data[3], 0) == 2100 && field32(data[3], 4) == 2970);        // DC_PAPERSIZE, tenths of a millimetre
+      CHECK(values[4] == ((2794u << 16) | 2100) && values[5] == ((2970u << 16) | 2159));         // DC_MINEXTENT, DC_MAXEXTENT
+      CHECK(values[6] == 4 && data[6].size() == 8 && field16(data[6], 0) == 7);                   // DC_BINS: auto first
+      CHECK(values[7] == 1 && values[8] == 220 && values[9] == 8 && values[10] == 0x401);        // DC_DUPLEX, DC_SIZE, DC_EXTRA, DC_VERSION
+      CHECK(values[12] == 4 && data[12].size() == 4 * 48 && from_utf16(data[12].data(), 48) == "Automatically Select");
+      CHECK(values[13] == 3 && field32(data[13], 16) == 1200);                                   // DC_ENUMRESOLUTIONS: 300, 600, 1200
+      CHECK(values[14] == 0 && values[15] == 1 && values[17] == 90 && values[18] == 999);
+      CHECK(values[16] == 2 && data[16].size() == 256 && from_utf16(&data[16][128], 128) == "Letter");   // DC_PAPERNAMES
+      CHECK(values[19] == 0xFFFFFFFF && values[20] == 0xFFFFFFFF && values[21] == 0xFFFFFFFF && values[23] == 0xFFFFFFFF && values[24] == 0xFFFFFFFF);
+      CHECK(values[22] == 0 && values[25] == 1 && from_utf16(data[25].data(), 64) == "PostScript");
+      CHECK(values[30] == 0 && values[32] == 0 && values[33] == 1 && data[33] == Bytes({1, 0, 0, 0}) && values[34] == 0 && values[35] == 0);
+    }
+  }
+  {   // GET_DEVICE_CAP_REQ: the count alone, the papers, a buffer too small.
+    auto cap = [&](uint16_t index, uint32_t size) {
+      Bytes m = exps_header(0, 5, exps::kGetDeviceCap);
+      add(m, blob({}));
+      le16(m, index), le32(m, size);
+      return rig.one(31, m);
+    };
+    Bytes want;
+    le32(want, 0), le32(want, 5), le32(want, 2), le32(want, 0), le32(want, 0);
+    CHECK(cap(2, 0) == want);
+    Bytes want2;
+    le32(want2, 0), le32(want2, 5), le32(want2, 2), le32(want2, 4), add(want2, {9, 0, 1, 0}), le32(want2, 0);
+    CHECK(cap(2, 100) == want2);
+    Bytes want3;
+    le32(want3, 0), le32(want3, 5), le32(want3, 0xFFFFFFFF), le32(want3, 0), le32(want3, 0x8007007A);
+    CHECK(cap(2, 2) == want3);
+    const Bytes names = cap(16, 1000);
+    CHECK(field32(names, 8) == 2 && field32(names, 12) == 256 && from_utf16(&names[16], 64) == "A4");
+  }
+  {   // CONVERT_DEVMODE_REQ: CDM_DRIVER_DEFAULT without room (as 4: the example), then with; CDM_CONVERT351; a mode that is none.
+    auto convert = [&](uint32_t mode, const Bytes& in, const Bytes& out_format, uint32_t provided) {
+      Bytes m = exps_header(0, 6, exps::kConvertDevmode);
+      le32(m, mode);
+      add(m, blob(in));
+      add(m, blob(out_format));
+      le32(m, provided);
+      return rig.one(31, m);
+    };
+    Bytes want;
+    le32(want, 0), le32(want, 6), le32(want, 0), le32(want, 228), le32(want, 0), le32(want, 0x7A), le32(want, 0);
+    CHECK(convert(4, {}, {}, 0) == want);
+    Bytes r = convert(4, {}, {}, 4096);
+    CHECK(field32(r, 8) == 228 && r.size() == 12 + 228 + 16 && field32(r, 240) == 228 && field32(r, 244) == 1 && field32(r, 248) == 0 && field32(r, 252) == 0);
+    const Bytes defaults(r.begin() + 12, r.begin() + 240);
+    CHECK(field16(defaults, 78) == 9 && field16(defaults, 86) == 1 && field16(defaults, 90) == 600);   // A4, one copy, the native resolution
+    r = convert(2, defaults, {}, 4096);
+    CHECK(field32(r, 8) == 188 && field16(r, 12 + 64) == 0x320 && field16(r, 12 + 68) == 188 && field16(r, 12 + 70) == 0);
+    Bytes fmt = defaults;   // CDM_CONVERT to a 0x400 DEVMODE without a private part
+    fmt[64] = 0x00, fmt[65] = 0x04, fmt[68] = 212, fmt[69] = 0, fmt[70] = 0;
+    r = convert(1, defaults, fmt, 4096);
+    CHECK(field32(r, 8) == 212 && field16(r, 12 + 64) == 0x400 && field16(r, 12 + 68) == 212);
+    r = convert(9, {}, {}, 4096);
+    CHECK(field32(r, 8) == 0 && field32(r, 12) == 0 && field32(r, 16) == 0 && field32(r, 20) == 87 && field32(r, 24) == 0);
+  }
+  Bytes four_copies;
+  {   // DOC_PROPERTIES_REQ: fMode 0 gives the size; DM_IN_BUFFER | DM_OUT_BUFFER merges the DEVMODE given; too little room.
+    Bytes want;
+    le32(want, 0), le32(want, 7), le32(want, 228), le32(want, 0x7A), le32(want, 0), le32(want, 0);
+    CHECK(rig.one(31, doc_properties(7, 0, {}, 0)) == want);
+    Bytes want_fit;
+    le32(want_fit, 0), le32(want_fit, 7), le32(want_fit, 228), le32(want_fit, 0), le32(want_fit, 0), le32(want_fit, 0);
+    CHECK(rig.one(31, doc_properties(7, 0, {}, 228)) == want_fit);
+    // A foreign DEVMODE: the public members it names (dmFields: copies, duplex vertical), nothing of its private part.
+    Bytes foreign(220 + 16, 0);
+    foreign[64] = 0x01, foreign[65] = 0x04, foreign[66] = 0x34, foreign[68] = 220, foreign[70] = 16;
+    foreign[72] = 0x00, foreign[73] = 0x11;   // DM_COPIES | DM_DUPLEX
+    foreign[86] = 4, foreign[94] = 2;
+    const Bytes r = rig.one(31, doc_properties(8, 2 | 8, foreign, 4096));
+    CHECK(field32(r, 8) == 1 && field32(r, 12) == 0 && field32(r, 16) == 228 && r.size() == 20 + 228 + 4 && field32(r, r.size() - 4) == 0);
+    four_copies.assign(r.begin() + 20, r.begin() + 248);
+    CHECK(field16(four_copies, 86) == 4 && field16(four_copies, 94) == 2 && field16(four_copies, 78) == 9);
+    Bytes small;
+    le32(small, 0), le32(small, 9), le32(small, 0xFFFFFFFF), le32(small, 0x7A), le32(small, 0), le32(small, 0);
+    CHECK(rig.one(31, doc_properties(9, 2 | 8, foreign, 100)) == small);
+    // Not a DEVMODE: -1 with ERROR_INVALID_PARAMETER.
+    Bytes bad;
+    le32(bad, 0), le32(bad, 10), le32(bad, 0xFFFFFFFF), le32(bad, 87), le32(bad, 0), le32(bad, 0);
+    CHECK(rig.one(31, doc_properties(10, 2 | 8, Bytes(30, 1), 4096)) == bad);
+  }
+  {   // ASYNC_DOC_PROPS_REQ (fMode 0x4E, as 4: the example): S_OK, the dialog shows the DEVMODE's settings, OK with 7 copies goes back in
+      // DOC_PROPS_CALLBACK_REQ on the callback interface; the server's answer, then this end releases the interface.
+    Bytes ok;
+    le32(ok, 0), le32(ok, 11), le32(ok, 0);
+    CHECK(rig.one(31, doc_properties(11, 0x4E, four_copies, 0x100000, exps::kAsyncDocProperties, 1)) == ok);
+    PrintPrompts::Prompt p;
+    CHECK(rig.prompts.take_shown(&p) && p.kind == PrintPrompts::Kind::Document && p.settings.copies == 4 && p.settings.duplex == hardware::Duplex::LongEdge &&
+          std::string(p.printer_name) == "Office Laser" && p.window == 0x701FA);
+    CHECK(!rig.prompts.take_shown(&p));
+    // A second document dialog while this one is open: busy, and its callback released.
+    DvcOut busy = rig.ask(31, doc_properties(12, 0x4E, four_copies, 0x100000, exps::kAsyncDocProperties, 2));
+    CHECK(busy.messages.size() == 2 && field32(busy.messages[0], 8) == 0x800700AA && busy.messages[1] == exps_header(2, 0, exps::kRelease));
+    // MOVE_DOC_PROPERTIES_REQ: the dialog moves.
+    Bytes move = exps_header(0, 13, exps::kMoveDocProperties);
+    le32(move, 100), le32(move, 200);
+    Bytes moved;
+    le32(moved, 0), le32(moved, 13), le32(moved, 0);
+    CHECK(rig.one(31, move) == moved);
+    bool withdrawn = false, was_moved = false;
+    int32_t x = 0, y = 0;
+    CHECK(rig.prompts.take_change(p.id, &withdrawn, &was_moved, &x, &y) && !withdrawn && was_moved && x == 100 && y == 200);
+    document::xps::DriverSettings answer = p.settings;
+    answer.copies = 7;
+    rig.prompts.answer(p.id, true, answer);
+    size_t before = rig.host.sent.size();
+    CHECK(rig.xps->poll(*rig.dvc, rig.host.now));
+    DvcOut o = dvc_out(rig.host, before, 31);
+    CHECK(o.messages.size() == 1);
+    if (o.messages.size() == 1) {
+      const Bytes& c = o.messages[0];
+      CHECK(field32(c, 0) == 1 && field32(c, 8) == 0x100 && field32(c, 12) == 1 && field32(c, 16) == 0 && field32(c, 20) == 228 && c.size() == 24 + 228);
+      CHECK(field16(c, 24 + 86) == 7);
+      Bytes reply;
+      le32(reply, 1), le32(reply, field32(c, 4)), le32(reply, 0);
+      o = rig.ask(31, reply);
+      CHECK(o.messages.size() == 1 && o.messages[0] == exps_header(1, 0, exps::kRelease));
+    }
+    CHECK(rig.xps->ui_count() == 0 && rig.prompts.open_count() == 0);
+    // The released callback is no interface any more.
+    Bytes stray;
+    le32(stray, 1), le32(stray, 0), le32(stray, 0);
+    o = rig.ask(31, stray);
+    CHECK(o.closed);
+    CHECK(rig.open(31, XpsPrinting::kDriverName));
+    Bytes init = exps_header(0, 1, exps::kInitPrinter);
+    le32(init, 2);
+    (void)rig.one(31, init);
+  }
+  {   // Cancelled by the server (4: the cancelled sequence): the callback with IDCANCEL, its answer, the cancel's answer, the release.
+    CHECK(field32(rig.one(31, doc_properties(14, 0x4E, four_copies, 0x100000, exps::kAsyncDocProperties, 1)), 8) == 0);
+    PrintPrompts::Prompt p;
+    CHECK(rig.prompts.take_shown(&p));
+    DvcOut o = rig.ask(31, exps_header(0, 15, exps::kCancelAsyncDocProperties));
+    CHECK(o.messages.size() == 1 && field32(o.messages[0], 0) == 1 && field32(o.messages[0], 8) == 0x100 && field32(o.messages[0], 12) == 2);
+    bool withdrawn = false, moved = false;
+    int32_t x = 0, y = 0;
+    CHECK(rig.prompts.take_change(p.id, &withdrawn, &moved, &x, &y) && withdrawn);
+    rig.prompts.answer(p.id, true, p.settings);   // (the interface closes it; the answer counts as cancelled)
+    Bytes reply;
+    le32(reply, 1), le32(reply, o.messages.empty() ? 0 : field32(o.messages[0], 4)), le32(reply, 0);
+    o = rig.ask(31, reply);
+    Bytes cancelled;
+    le32(cancelled, 0), le32(cancelled, 15), le32(cancelled, 0);
+    CHECK(o.messages.size() == 2 && o.messages[0] == cancelled && o.messages[1] == exps_header(1, 0, exps::kRelease));
+    CHECK(rig.xps->ui_count() == 0);
+    rig.prompts.clear();
+    CHECK(rig.prompts.open_count() == 0);
+    // Nothing open: the cancel is answered at once.
+    CHECK(rig.one(31, exps_header(0, 16, exps::kCancelAsyncPrinterProperties)) == ([] {
+            Bytes b;
+            le32(b, 0), le32(b, 16), le32(b, 0);
+            return b;
+          }()));
+  }
+  {   // ASYNC_PRINTER_PROPS_REQ: the printer's properties, without permission (read only); closed: PRINTER_PROPS_CALLBACK_REQ, TRUE.
+    Bytes ok;
+    le32(ok, 0), le32(ok, 17), le32(ok, 0);
+    CHECK(rig.one(31, printer_properties(17, 1, 3)) == ok);
+    PrintPrompts::Prompt p;
+    CHECK(rig.prompts.take_shown(&p) && p.kind == PrintPrompts::Kind::Printer && p.read_only);
+    rig.prompts.answer(p.id, true, p.settings);
+    const size_t before = rig.host.sent.size();
+    CHECK(rig.xps->poll(*rig.dvc, rig.host.now));
+    DvcOut o = dvc_out(rig.host, before, 31);
+    CHECK(o.messages.size() == 1 && o.messages[0].size() == 20 && field32(o.messages[0], 0) == 3 && field32(o.messages[0], 8) == 0x100 &&
+          field32(o.messages[0], 12) == 1 && field32(o.messages[0], 16) == 0);
+    // A reply with a MessageId of no request of this end is taken as the server's request on that interface: not supported.
+    Bytes wrong;
+    le32(wrong, 3), le32(wrong, 999), le32(wrong, 0);
+    Bytes header_only;
+    le32(header_only, 3), le32(header_only, 999);
+    CHECK(rig.one(31, wrong) == header_only);
+    Bytes reply;
+    le32(reply, 3), le32(reply, o.messages.empty() ? 0 : field32(o.messages[0], 4)), le32(reply, 0);
+    o = rig.ask(31, reply);
+    CHECK(o.messages.size() == 1 && o.messages[0] == exps_header(3, 0, exps::kRelease));
+  }
+  {   // The server releases the callback while the dialog is open: the dialog is withdrawn and nothing calls back.
+    CHECK(field32(rig.one(31, printer_properties(18, 0, 4)), 8) == 0);
+    PrintPrompts::Prompt p;
+    CHECK(rig.prompts.take_shown(&p) && !p.read_only);
+    DvcOut o = rig.ask(31, exps_header(4, 0, exps::kRelease));
+    CHECK(o.messages.empty() && !o.closed && rig.xps->ui_count() == 0);
+    bool withdrawn = false, moved = false;
+    int32_t x = 0, y = 0;
+    CHECK(rig.prompts.take_change(p.id, &withdrawn, &moved, &x, &y) && withdrawn);
+    rig.prompts.answer(p.id, false, p.settings);
+    rig.prompts.clear();
+  }
+  {   // Async without DM_IN_PROMPT: no dialog, the callback at once.
+    DvcOut o = rig.ask(31, doc_properties(19, 2 | 8, four_copies, 4096, exps::kAsyncDocProperties, 5));
+    CHECK(o.messages.size() == 2 && field32(o.messages[0], 8) == 0 && field32(o.messages[1], 0) == 5 && field32(o.messages[1], 12) == 1 &&
+          field32(o.messages[1], 20) == 228);
+    Bytes reply;
+    le32(reply, 5), le32(reply, o.messages.size() == 2 ? field32(o.messages[1], 4) : 0), le32(reply, 0);
+    o = rig.ask(31, reply);
+    CHECK(o.messages.size() == 1 && o.messages[0] == exps_header(5, 0, exps::kRelease));
+  }
+  {   // DOC_PROPERTIES_REQ with DM_IN_PROMPT: answered when the user is done (cancelled here: IDCANCEL).
+    DvcOut o = rig.ask(31, doc_properties(20, 2 | 4 | 8, four_copies, 4096));
+    CHECK(o.messages.empty() && !o.closed);
+    PrintPrompts::Prompt p;
+    CHECK(rig.prompts.take_shown(&p));
+    rig.prompts.answer(p.id, false, p.settings);
+    const size_t before = rig.host.sent.size();
+    CHECK(rig.xps->poll(*rig.dvc, rig.host.now));
+    o = dvc_out(rig.host, before, 31);
+    CHECK(o.messages.size() == 1 && field32(o.messages[0], 4) == 20 && field32(o.messages[0], 8) == 2 && field32(o.messages[0], 16) == 228);
+  }
+  {   // MXDC_GETPDEV_ADJUSTMENT_REQ: every property checked, no adjustment asked for.
+    Bytes m = exps_header(0, 21, exps::kGetPdevAdjustment);
+    add(m, blob(four_copies));
+    add(m, blob({1, 2, 3}));
+    le32(m, 2);
+    const Bytes name = utf16("Resolution");
+    le32(m, exps::kPropertyInt32), le32(m, uint32_t(name.size())), add(m, name), le32(m, 4), le32(m, 600);
+    le32(m, exps::kPropertyBuffer), le32(m, uint32_t(name.size())), add(m, name), le32(m, 3), add(m, {7, 8, 9});
+    Bytes want;
+    le32(want, 0), le32(want, 21), le32(want, 0), le32(want, 0);
+    CHECK(rig.one(31, m) == want);
+    Bytes bad = exps_header(0, 22, exps::kGetPdevAdjustment);
+    add(bad, blob({}));
+    add(bad, blob({}));
+    le32(bad, 1), le32(bad, exps::kPropertyInt64), le32(bad, 0), le32(bad, 4), le32(bad, 1);   // a 64-bit integer of 4 bytes
+    DvcOut o = rig.ask(31, bad);
+    CHECK(o.messages.empty() && o.closed);
+  }
+  CHECK(rig.open(32, XpsPrinting::kDriverName));
+  {   // 3.1.2: a callback unanswered for 60 seconds fails and the channel is disconnected.
+    Bytes init = exps_header(0, 1, exps::kInitPrinter);
+    le32(init, 2);
+    (void)rig.one(32, init);
+    DvcOut o = rig.ask(32, doc_properties(2, 2 | 8, {}, 4096, exps::kAsyncDocProperties, 1));
+    CHECK(o.messages.size() == 2);
+    CHECK(rig.xps->busy());
+    size_t before = rig.host.sent.size();
+    CHECK(rig.xps->poll(*rig.dvc, rig.host.now + 59999));
+    CHECK(!dvc_out(rig.host, before, 32).closed);
+    CHECK(rig.xps->poll(*rig.dvc, rig.host.now + 60000));
+    CHECK(dvc_out(rig.host, before, 32).closed && !rig.xps->busy());
+  }
+  CHECK(rig.host.error == SessionError::None);
+}
+
+void test_easy_print_no_interface(TestAllocator& a) {
+  EasyRig rig(a, false);   // no PrintPrompts: the dialogs cannot be shown
+  rig.start();
+  CHECK(rig.open(40, XpsPrinting::kDriverName));
+  Bytes init = exps_header(0, 1, exps::kInitPrinter);
+  le32(init, 2);
+  (void)rig.one(40, init);
+  DvcOut o = rig.ask(40, doc_properties(2, 0x4E, {}, 0x100000, exps::kAsyncDocProperties, 1));
+  CHECK(o.messages.size() == 2 && field32(o.messages[0], 8) == 0x80070032 && o.messages[1] == exps_header(1, 0, exps::kRelease));
+  o = rig.ask(40, printer_properties(3, 0, 2));
+  CHECK(o.messages.size() == 2 && field32(o.messages[0], 8) == 0x80070032);
+  Bytes want;
+  le32(want, 0), le32(want, 4), le32(want, 0xFFFFFFFF), le32(want, 50), le32(want, 0), le32(want, 0);
+  CHECK(rig.one(40, doc_properties(4, 2 | 4 | 8, {}, 4096)) == want);
+  CHECK(rig.xps->ui_count() == 0);
+}
+
+void test_easy_print_jobs(TestAllocator& a) {
+  const std::string ticket = ps_ticket(
+      "<psf:Feature name=\"psk:PageMediaSize\"><psf:Option name=\"psk:NorthAmericaLetter\"/></psf:Feature>"
+      "<psf:Feature name=\"psk:JobDuplexAllDocumentsContiguously\"><psf:Option name=\"psk:TwoSidedLongEdge\"/></psf:Feature>"
+      "<psf:ParameterInit name=\"psk:JobCopiesAllDocuments\"><psf:Value xsi:type=\"xsd:integer\">3</psf:Value></psf:ParameterInit>");
+  const std::string package = xps_package(a, ticket);
+  {   // PostScript: DR_PRN_USING_XPS, then the XPS document rendered with the ticket's copies, two sides and paper.
+    EasyRig rig(a);
+    rig.start();
+    CHECK(rig.rdpdr(0x5052, 0x5543, rig.using_xps(2)) && rig.devices->xps_mode(2));
+    CHECK(rig.job(package) == 0);
+    CHECK(rig.printer->jobs.size() == 1 && rig.devices->jobs_submitted() == 1);
+    if (rig.printer->jobs.size() == 1) {
+      const std::string job = as_text(rig.printer->jobs[0]);
+      CHECK(job.find("@PJL ENTER LANGUAGE=POSTSCRIPT") != std::string::npos);
+      CHECK(job.find("/PageSize [612 792] /NumCopies 3 /Duplex true /Tumble false") != std::string::npos);
+    }
+    // What is not an XPS document fails the close: STATUS_FILE_CORRUPT_ERROR; a printer that takes no job: STATUS_PRINT_QUEUE_FULL.
+    CHECK(rig.job("%!PS-Adobe-3.0\nshowpage\n") == 0xC0000102 && rig.printer->jobs.size() == 1);
+    rig.printer->full = true;
+    CHECK(rig.job(package) == 0xC00000C6);
+    rig.printer->full = false;
+    // An empty job prints nothing.
+    const Completion c = rig.irp(0, 0, Bytes(32, 0));
+    CHECK(rig.irp(DeviceRig::file_of(c), 2, Bytes(32, 0)).status == 0 && rig.printer->jobs.size() == 1);
+    // A printer id that is not there, and a PDU too short.
+    CHECK(rig.rdpdr(0x5052, 0x5543, rig.using_xps(9)));
+    CHECK(!rig.rdpdr(0x5052, 0x5543, {1, 2, 3}) && rig.host.error == SessionError::Protocol);
+  }
+  {   // PCL.
+    EasyRig rig(a, true, true);
+    rig.start();
+    CHECK(rig.rdpdr(0x5052, 0x5543, rig.using_xps(2)));
+    CHECK(rig.job(package) == 0 && rig.printer->jobs.size() == 1);
+    if (rig.printer->jobs.size() == 1) {
+      const std::string job = as_text(rig.printer->jobs[0]);
+      CHECK(job.find("@PJL SET DUPLEX=ON") != std::string::npos && job.find("@PJL SET BINDING=LONGEDGE") != std::string::npos);
+      CHECK(job.find("\x1b&l3X") != std::string::npos && job.find("\x1b&l2A") != std::string::npos);   // three copies, Letter
+    }
+  }
+  {   // Not in XPS mode (the server chose the class driver): the job is the printer's already.
+    EasyRig rig(a);
+    rig.start();
+    CHECK(rig.job("%!PS-Adobe-3.0\nshowpage\n") == 0 && rig.printer->jobs.size() == 1 && as_text(rig.printer->jobs[0]) == "%!PS-Adobe-3.0\nshowpage\n");
+  }
+}
+
+void test_easy_print_damage(TestAllocator& a) {
+  Bytes devmode;
+  {
+    EasyRig rig(a);
+    rig.start();
+    CHECK(rig.open(20, XpsPrinting::kTicketName));
+    Bytes bind = exps_header(0, 1, exps::kBindPrinter);
+    le32(bind, 2), le32(bind, 1);
+    (void)rig.one(20, bind);
+    devmode = devmode_of_ticket(rig, 20, kLetterLandscapeThree);
+  }
+  Bytes bind = exps_header(0, 1, exps::kBindPrinter);
+  le32(bind, 2), le32(bind, 1);
+  Bytes init = exps_header(0, 1, exps::kInitPrinter);
+  le32(init, 2);
+  Bytes versions = exps_header(0, 2, exps::kGetSupportedVersions);
+  le32(versions, 2);
+  Bytes t2d = exps_header(0, 3, exps::kTicketToDevmode);
+  add(t2d, xml_doc(kLetterLandscapeThree)), add(t2d, blob(devmode));
+  Bytes d2t = exps_header(0, 4, exps::kDevmodeToTicket);
+  add(d2t, blob(devmode)), add(d2t, xml_doc(kLetterLandscapeThree));
+  Bytes caps_from = exps_header(0, 5, exps::kPrintCapsFromTicket);
+  add(caps_from, xml_doc(kLetterLandscapeThree));
+  Bytes validate = exps_header(0, 6, exps::kValidateTicket);
+  add(validate, xml_doc(kLetterLandscapeThree));
+  Bytes qi = exps_header(0, 7, exps::kQueryInterface);
+  add(qi, Bytes(16, 1));
+  const std::vector<Bytes> ticket_messages = {bind, versions, exps_header(0, 8, exps::kQueryDeviceNamespace), t2d, d2t, exps_header(0, 9, exps::kPrintCaps),
+                                              caps_from, validate, qi, exps_header(0, 10, exps::kRelease)};
+  Bytes convert = exps_header(0, 2, exps::kConvertDevmode);
+  le32(convert, 1), add(convert, blob(devmode)), add(convert, blob(devmode)), le32(convert, 4096);
+  Bytes cap = exps_header(0, 3, exps::kGetDeviceCap);
+  add(cap, blob(devmode)), le16(cap, 16), le32(cap, 4096);
+  Bytes move = exps_header(0, 4, exps::kMoveDocProperties);
+  le32(move, 1), le32(move, 2);
+  Bytes adjust = exps_header(0, 5, exps::kGetPdevAdjustment);
+  add(adjust, blob(devmode)), add(adjust, blob({1, 2})), le32(adjust, 1), le32(adjust, exps::kPropertyByte), le32(adjust, 2), add(adjust, {65, 0}), le32(adjust, 1),
+      adjust.push_back(5);
+  const std::vector<Bytes> driver_messages = {init,
+                                              exps_header(0, 6, exps::kGetAllDevCaps),
+                                              convert,
+                                              cap,
+                                              doc_properties(7, 2 | 8, devmode, 4096),
+                                              doc_properties(8, 2 | 4 | 8, devmode, 4096),
+                                              doc_properties(9, 0x4E, devmode, 4096, exps::kAsyncDocProperties, 1),
+                                              printer_properties(10, 1, 1),
+                                              exps_header(0, 11, exps::kCancelAsyncDocProperties),
+                                              exps_header(0, 12, exps::kCancelAsyncPrinterProperties),
+                                              move,
+                                              adjust};
+  uint64_t seed = 900;
+  for (int driver = 0; driver < 2; ++driver) {
+    const std::vector<Bytes>& messages = driver ? driver_messages : ticket_messages;
+    for (const Bytes& m : messages)
+      damage(m, 120, seed++, [&](const Bytes& d) {
+        EasyRig rig(a);
+        rig.start();
+        const uint32_t id = driver ? 31 : 20;
+        if (!rig.open(id, driver ? XpsPrinting::kDriverName : XpsPrinting::kTicketName)) return;
+        (void)rig.dvc->channel_message(view(data_pdu(3, id, driver ? init : bind)));
+        // With a dialog open, so that cancels, moves and callbacks find one.
+        (void)rig.dvc->channel_message(view(data_pdu(3, id, doc_properties(30, 0x4E, devmode, 4096, exps::kAsyncDocProperties, 1))));
+        (void)rig.dvc->channel_message(view(data_pdu(3, id, d)));
+        PrintPrompts::Prompt p;
+        while (rig.prompts.take_shown(&p)) rig.prompts.answer(p.id, true, p.settings);
+        (void)rig.xps->poll(*rig.dvc, rig.host.now);
+        (void)rig.dvc->channel_message(view(data_pdu(3, id, d)));   // (and again, on whatever state that left)
+        (void)rig.xps->poll(*rig.dvc, rig.host.now + 70000);
+        CHECK(rig.host.error == SessionError::None);
+      });
+  }
+  // The callback's reply, damaged.
+  damage(exps_header(1, 0, 0), 60, seed++, [&](const Bytes& d) {
+    EasyRig rig(a);
+    rig.start();
+    if (!rig.open(31, XpsPrinting::kDriverName)) return;
+    (void)rig.dvc->channel_message(view(data_pdu(3, 31, init)));
+    (void)rig.dvc->channel_message(view(data_pdu(3, 31, doc_properties(2, 2 | 8, devmode, 4096, exps::kAsyncDocProperties, 1))));
+    (void)rig.dvc->channel_message(view(data_pdu(3, 31, d)));
+    CHECK(rig.host.error == SessionError::None);
+  });
+  // DR_PRN_USING_XPS, damaged.
+  Bytes using_xps;
+  le16(using_xps, 0x5052), le16(using_xps, 0x5543), le32(using_xps, 2), le32(using_xps, 0);
+  damage(using_xps, 60, seed++, [&](const Bytes& d) {
+    EasyRig rig(a);
+    rig.start();
+    (void)rig.devices->channel_message(view(d));
+  });
+  // An XPS job, damaged: every close answers, nothing crashes.
+  const std::string package = xps_package(a, kLetterLandscapeThree);
+  Xorshift r(seed++);
+  EasyRig rig(a);
+  rig.start();
+  CHECK(rig.rdpdr(0x5052, 0x5543, rig.using_xps(2)));
+  for (int i = 0; i < 40; ++i) {
+    std::string bad = package;
+    if (i < 20) bad.resize(r.next() % package.size());
+    else for (int k = 0; k < 4; ++k) bad[r.next() % bad.size()] ^= char(1u << (r.next() % 8));
+    const uint32_t status = rig.job(bad);
+    CHECK(status == 0 || status == 0xC0000102 || status == 0xC000009A || status == 0xC00000BB);
+  }
+}
+
+// PrintPrompts between a session thread and an interface thread.
+void test_print_prompts_threads() {
+  PrintPrompts prompts;
+  std::atomic<int> notified{0};
+  prompts.set_notify([](void* c) { ++*static_cast<std::atomic<int>*>(c); }, &notified);
+  constexpr int kQuestions = 400;
+  std::atomic<bool> done{false};
+  std::thread ui([&] {
+    std::vector<uint32_t> open;
+    while (!done.load()) {
+      PrintPrompts::Prompt p;
+      while (prompts.take_shown(&p)) open.push_back(p.id), (void)p;
+      for (size_t i = 0; i < open.size();) {
+        bool withdrawn = false, moved = false;
+        int32_t x = 0, y = 0;
+        (void)prompts.take_change(open[i], &withdrawn, &moved, &x, &y);
+        document::xps::DriverSettings s;
+        s.copies = uint16_t(open[i] % 999 + 1);
+        prompts.answer(open[i], !withdrawn, s);
+        open.erase(open.begin() + long(i));
+      }
+      std::this_thread::yield();
+    }
+  });
+  int asked = 0, answered = 0, accepted = 0;
+  std::vector<uint32_t> waiting;
+  while (answered < kQuestions) {
+    while (asked < kQuestions && waiting.size() < PrintPrompts::kMaxPrompts) {
+      PrintPrompts::Prompt p;
+      const uint32_t id = prompts.ask(p);
+      if (!id) break;
+      if (asked % 7 == 3) prompts.withdraw(id);
+      if (asked % 5 == 1) prompts.move(id, asked, -asked);
+      waiting.push_back(id);
+      ++asked;
+    }
+    for (size_t i = 0; i < waiting.size();) {
+      bool ok = false;
+      document::xps::DriverSettings s;
+      if (prompts.take_answer(waiting[i], &ok, &s)) {
+        ++answered;
+        accepted += ok;
+        CHECK(!ok || s.copies == waiting[i] % 999 + 1);
+        waiting.erase(waiting.begin() + long(i));
+      } else {
+        ++i;
+      }
+    }
+    std::this_thread::yield();
+  }
+  done = true;
+  ui.join();
+  CHECK(answered == kQuestions && accepted > 0 && accepted < kQuestions && prompts.open_count() == 0 && notified.load() > 0);
+  // The session ends with questions shown: they are withdrawn, and the interface's answers free them.
+  PrintPrompts::Prompt p;
+  const uint32_t id = prompts.ask(p);
+  CHECK(id && prompts.take_shown(&p) && p.id == id);
+  prompts.clear();
+  bool withdrawn = false, moved = false;
+  int32_t x = 0, y = 0;
+  CHECK(prompts.take_change(id, &withdrawn, &moved, &x, &y) && withdrawn && prompts.open_count() == 1);
+  prompts.answer(id, true, p.settings);
+  CHECK(prompts.open_count() == 0);
+}
+
+void test_easy_print() {
+  TestAllocator a;
+  test_easy_print_announce(a);
+  test_easy_print_ticket(a);
+  test_easy_print_driver(a);
+  test_easy_print_no_interface(a);
+  test_easy_print_jobs(a);
+  test_easy_print_damage(a);
+  test_print_prompts_threads();
+  CHECK(a.live == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -3604,6 +4589,8 @@ int main() {
   test_short_names();
   printf("drive on a file system with attributes and watches\n");
   test_drive_ram();
+  printf("easy print\n");
+  test_easy_print();
   const std::string cleanup = "rm -rf '" + tmp + "'";
   if (system(cleanup.c_str()) != 0) printf("  (the temporary folder was not removed)\n");
   if (g_failed) {

@@ -208,7 +208,24 @@ a case to `make_session()`.
   notifications come from the file system's watches (`IFileSystem::add_watch`) as the change happens, with the old and new names of a
   rename, and changes between two requests wait for the next one as on NTFS; a file system without watches is compared every second. With
   **Options > Share Printers** (on) each of the system's printers is offered with the PostScript or PCL class driver, and a print job
-  goes to the printer when the remote computer closes it.
+  goes to the printer when the remote computer closes it. With the Easy Print driver in the environment (`SessionEnvironment::easy_print`,
+  set by `main.cpp`) the printers are also announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`; a server that uses Easy Print sends
+  `DR_PRN_USING_XPS` (MS-RDPEPC) for the printer, and from then on its jobs are XPS documents, rendered on close through
+  `document::xps::build_xps_job` with the job's print ticket (paper, orientation, copies, two sides, colour, resolution, tray, draft) as
+  PostScript or PCL for the printer. A job that is not XPS fails the close with `STATUS_FILE_CORRUPT_ERROR`, one the renderer cannot print
+  with `STATUS_NOT_SUPPORTED`, a printer that takes no job with `STATUS_PRINT_QUEUE_FULL`, too large with `STATUS_INSUFFICIENT_RESOURCES`.
+- **Easy Print** (MS-RDPEXPS, `Rdp/RdpXps.*`, `EasyPrint.*`, `Document/Xps/XpsPrintDriver.*`, `Document/Xps/XpsEasyPrint.*`) on the
+  dynamic channels `TSVCTKT` (the Print Ticket interface: supported versions, bind, the device namespace, print ticket to DEVMODE and
+  back, print capabilities, capabilities from a ticket, validation) and `XPSRD` (the printer driver interface: init, all device
+  capabilities, DEVMODE conversion, one device capability, document properties, the asynchronous document and printer properties with
+  their callback interfaces, cancel, move, the MXDC PDEV adjustment). Query Interface is answered with the failure QI_RSP, Release
+  without a reply; an unknown function gets the header alone; a message on an interface the server was never given, or one that does not
+  parse, closes the channel; on the driver interface nothing is served before INIT_PRINTER_REQ. Every answer comes from the real printer
+  (`hardware::PrinterInfo`): Print Schema PrintCapabilities and PrintTicket XML (UTF-8 or UTF-16 in, UTF-8 out), and this driver's
+  DEVMODEW (220 public bytes, `dmSpecVersion` 0x401, and 8 private ones signed `TCXP`; foreign DEVMODEs give their public members, as
+  `dmFields` and `dmSize` allow). The printing preferences and printer properties a remote program opens come up here as a dialog
+  (`Desktop/RemotePrintDialog.*`, one at a time, through `PrintPrompts`); the server can move it and withdraw it, and a callback the
+  server does not answer within 60 seconds closes the channel (3.1.2).
 - **Smart-card redirection** (MS-RDPESC, `Rdp/RdpSmartCard.*`) over `rdpdr`. With **Options > Share Smart Cards** (on) this computer's
   smart-card readers are announced as the device `SCARD` (type 0x20, with the smart-card capability set and `SpecialTypeDeviceCap` 1),
   and every `SCARD_IOCTL_*` the remote computer's winscard sends goes to the resource manager: the call's structure is decoded from the
@@ -331,9 +348,9 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   Soft-Sync (RDP 8.0) are refused (E_ABORT, the session stays on TCP); DTLS 1.0 and the CBC suites are not offered over the lossy tunnel;
   the sound's own UDP and encrypted waves (MS-RDPEA wDGramPort) are not offered. The UDP client has been tested only against the server
   ends of the tests, written from the specifications, not against a Windows server.
-- RDP channels: printers get PostScript or PCL, not XPS. The XPS renderer and XPS printing exist ([Xps.md](Xps.md)), but Easy Print also
-  needs the client end of MS-RDPEXPS (the TSVCTKT and XPSRD dynamic channels: print capabilities, print ticket and DEVMODE conversion),
-  which is not written, so RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT is not announced and DR_PRN_USING_XPS is ignored. On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
+- Easy Print: MXDC_GETPDEV_ADJUSTMENT_REQ is checked and answered with no adjustments (this driver needs none); an XPS job is rendered on
+  the session's thread when it is closed, so a long job holds the session up while it renders; it has been tested only against the
+  server end of `tests/RdpChannelsTest.cpp`, written from MS-RDPEXPS and MS-RDPEPC, not against a Windows server. On the redirected drive hidden and system cannot be kept on BeFS, revision 0 ext
   volumes and the read-only file systems (setting them, or creating a file with them, answers `STATUS_NOT_SUPPORTED`); short names are the
   session's, not written to the volume (another program on this computer does not see them, and a FAT volume's own short names are not
   read); byte-range locks hold only between the handles of the session; the file systems report one kind of modification, so a request
@@ -395,7 +412,13 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   collisions, stability, 2000 names alike); a serial port against a fake driver (every IOCTL_SERIAL_* code and its errors, each timeout
   mode, writes, flushes, immediate characters, XOFF_COUNTER's three endings, wait masks with reported and worked-out events, purge,
   ERROR_ABORT, close and drain) and a parallel port against a fake peripheral, both through the channel (announce, CAP_PORT_TYPE,
-  routing, a refused device); every parser cut short and with bits flipped.
+  routing, a refused device); Easy Print: the XPS announce flag (and its absence without a driver), every TSVCTKT and XPSRD exchange byte
+  for byte against MS-RDPEXPS's layouts (the DEVMODE's members, the 36 device capabilities, the Print Schema documents), the dialogs'
+  callbacks with OK, cancel by the server, move, release by the server, the 60-second limit and no interface to ask, XPS jobs through
+  `DR_PRN_USING_XPS` reaching a fake PostScript and PCL printer with the ticket's copies and two sides, the close's errors, every message
+  and a job cut short and with bits flipped, and `PrintPrompts` between two threads; every parser cut short and with bits flipped.
+- `tests/RemoteDesktopTest.cpp` also checks the Easy Print dialog: the printer's settings shown, OK, Escape, moved and withdrawn by the
+  server, and the read-only printer properties.
 - `tests/CredSspTest.cpp`, `tests/CredSspTestServer.hpp`: NTLM sealing against MS-NLMP 4.2.4's vectors and CredSSP against a server that
   checks what Windows checks.
 - `tests/CredSspTest.cpp` also runs CredSSP with SPNEGO and Kerberos against that server with a Kerberos acceptor (it opens the AP-REQ with

@@ -995,11 +995,97 @@ static void remote_program() {
   CHECK(a.live == 0);
 }
 
+
+// Easy Print (MS-RDPEXPS): a remote program's printing preferences come up here as a dialog on the local printer, and the answer goes back.
+static void remote_print_prompts() {
+  using desktop::RemoteDesktop;
+  using network::remote::PrintPrompts;
+  TestAllocator a;
+  {
+    Screen screen(a, 1200, 800);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1200, 800});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    RemoteDesktop c(a);
+    CHECK(mgr.add_window(&c));
+    w.layout();
+    w.render();
+    PrintPrompts& prompts = c.print_prompts();
+    desktop::RemotePrintDialog& d = c.print_dialog();
+
+    PrintPrompts::Prompt p;
+    p.kind = PrintPrompts::Kind::Document;
+    p.printer.color = false;
+    p.printer.duplex = true;
+    p.printer.max_dpi = 1200;
+    p.printer.paper_sizes = (1u << uint8_t(hardware::PaperSize::A4)) | (1u << uint8_t(hardware::PaperSize::Letter));
+    const char name[] = "Office Laser";
+    for (size_t i = 0; i < sizeof(name); ++i) p.printer_name[i] = name[i];
+    p.settings.paper = hardware::PaperSize::Letter;
+    p.settings.copies = 2;
+    p.settings.duplex = hardware::Duplex::LongEdge;
+    p.settings.dpi = 600;
+    const uint32_t first = prompts.ask(p);
+    const uint32_t second = prompts.ask(p);
+    CHECK(first && second);
+    c.process_events();
+    w.render();
+    // The dialog (11.1, 11.5): its title names the printer; it shows the settings asked about; what the printer cannot do is unavailable.
+    CHECK(d.showing() && d.prompt_id() == first && d.title().equals("Office Laser Printing Preferences"));
+    CHECK(d.paper_box().item_count() == 2 && d.paper_box().selected_index() == 1 && d.copies_box().value() == 2 && d.portrait_button().checked());
+    CHECK(d.sides_box().item_count() == 3 && d.sides_box().selected_index() == 1 && !d.color_box().enabled() && d.quality_box().item_count() == 3 &&
+          d.quality_box().selected_index() == 1);
+    CHECK(d.ok_button().is_default() && d.ok_button().enabled() && d.cancel_button().visible());
+    // OK with five copies, landscape: the answer; the second question comes up next.
+    d.copies_box().set_value(5);
+    d.landscape_button().set_checked(true);
+    press(w, key::kEnter);
+    c.process_events();
+    bool accepted = false;
+    document::xps::DriverSettings answer;
+    CHECK(prompts.take_answer(first, &accepted, &answer) && accepted && answer.copies == 5 && answer.landscape && answer.paper == hardware::PaperSize::Letter &&
+          answer.duplex == hardware::Duplex::LongEdge);
+    CHECK(d.showing() && d.prompt_id() == second);
+    // Escape cancels (11.2).
+    press(w, key::kEscape);
+    c.process_events();
+    CHECK(!d.showing() && prompts.take_answer(second, &accepted, &answer) && !accepted);
+    // The server moves it, then withdraws it: the dialog follows, then closes.
+    const uint32_t third = prompts.ask(p);
+    c.process_events();
+    CHECK(d.showing() && d.prompt_id() == third);
+    prompts.move(third, 300, 200);
+    c.process_events();
+    CHECK(d.bounds().x == 300 && d.bounds().y == 200);
+    prompts.move(third, 5000, 5000);   // (kept on the screen)
+    c.process_events();
+    CHECK(d.bounds().x + int32_t(d.bounds().width) <= 1200 && d.bounds().y + int32_t(d.bounds().height) <= 800);
+    prompts.withdraw(third);
+    c.process_events();
+    CHECK(!d.showing() && prompts.take_answer(third, &accepted, &answer) && !accepted && prompts.open_count() == 0);
+    // A printer's properties without permission to change it: everything unavailable, Close alone.
+    p.kind = PrintPrompts::Kind::Printer;
+    p.read_only = true;
+    const uint32_t fourth = prompts.ask(p);
+    c.process_events();
+    CHECK(d.showing() && d.title().equals("Office Laser Properties") && !d.paper_box().enabled() && !d.copies_box().enabled() &&
+          !d.cancel_button().visible() && d.ok_button().text().equals("Close"));
+    press(w, key::kEnter);
+    c.process_events();
+    CHECK(!d.showing() && prompts.take_answer(fourth, &accepted, &answer) && accepted && prompts.open_count() == 0);
+    mgr.close_window(&c);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   settings_file();
   ui_guide_remote();
   remote_program();
+  remote_print_prompts();
   if (g_failed) {
     printf("RemoteDesktopTest: %d checks FAILED\n", g_failed);
     return 1;

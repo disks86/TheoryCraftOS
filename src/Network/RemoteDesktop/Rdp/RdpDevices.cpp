@@ -31,7 +31,7 @@ constexpr uint16_t kCapGeneral = 1, kCapPrinter = 2, kCapPort = 3, kCapDrive = 4
 constexpr uint32_t kGeneralVersion2 = 2, kPrinterVersion1 = 1, kPortVersion1 = 1, kDriveVersion2 = 2, kSmartCardVersion1 = 1;
 constexpr uint32_t kExtendedDeviceRemove = 0x01, kExtendedUserLoggedOn = 0x04;
 constexpr uint32_t kEnableAsyncIo = 0x01;
-constexpr uint32_t kPrinterDefault = 0x02, kPrinterNetwork = 0x04;
+constexpr uint32_t kPrinterDefault = 0x02, kPrinterNetwork = 0x04, kPrinterXpsFormat = 0x10;
 
 bool header(ByteBuffer* out, uint16_t component, uint16_t packet) { return out->put16(component) && out->put16(packet); }
 
@@ -52,6 +52,7 @@ struct RdpDevices::Printer {
   uint32_t device_id = 0;
   SharedPointer<hardware::IPrinter> printer;
   bool accepted = true;
+  bool xps = false;   // DR_PRN_USING_XPS came: jobs are XPS documents
   List<UniquePointer<Job>> jobs;
   uint32_t next_file = 1;
 };
@@ -109,8 +110,18 @@ bool RdpDevices::channel_message(ConstByteView message) {
   const uint16_t packet = r.le16();
   if (!r.ok()) [[unlikely]] return fail("a device redirection PDU that is too short");
   if (component == kComponentPrinter) {
-    // The cached printer configuration (this end keeps none: no CachedFieldsLen was announced) and the XPS mode (not announced): nothing to do.
-    if (packet == kPrinterCacheData || packet == kPrinterUsingXps) return true;
+    // The cached printer configuration: this end keeps none (no CachedFieldsLen was announced), so there is nothing to update.
+    if (packet == kPrinterCacheData) return true;
+    if (packet == kPrinterUsingXps) {
+      // DR_PRN_USING_XPS (MS-RDPEPC 2.2.2.2): PrinterId, Flags (unused). Only a printer announced with the XPS flag goes into XPS mode; one
+      // that is not there any more is passed over.
+      const uint32_t printer = r.le32();
+      r.le32();
+      if (!r.ok()) [[unlikely]] return fail("a printer XPS mode PDU that is too short");
+      for (uint32_t i = 0; i < printer_count_; ++i)
+        if (printers_[i]->device_id == printer && easy_print_) printers_[i]->xps = true;
+      return true;
+    }
     return fail("an unknown printer redirection PDU");
   }
   if (component != kComponentCore) [[unlikely]] return fail("a device redirection PDU of an unknown component");
@@ -215,7 +226,8 @@ bool RdpDevices::send_device_list() {
     // DR_PRN_DEVICE_ANNOUNCE (2.2.2.1 of MS-RDPEPC): Flags, CodePage, PnPNameLen, DriverNameLen, PrintNameLen, CachedFieldsLen, the names.
     ByteBuffer driver(allocator_), name(allocator_), data(allocator_);
     const bool postscript = p.printer->info().supports(hardware::PrinterLanguage::PostScript);
-    const uint32_t flags = (i == 0 ? kPrinterDefault : 0) | (p.printer->ipv4_address() ? kPrinterNetwork : 0);
+    // (the class driver is still named for a server whose policy prefers a matching driver to Easy Print, MS-RDPEPC 2.2.2.1)
+    const uint32_t flags = (i == 0 ? kPrinterDefault : 0) | (p.printer->ipv4_address() ? kPrinterNetwork : 0) | (easy_print_ ? kPrinterXpsFormat : 0);
     ok = ok && utf16z(&driver, postscript ? StringView("Microsoft PS Class Driver") : StringView("Microsoft PCL6 Class Driver")) && utf16z(&name, p.printer->name()) &&
          data.put32(flags) && data.put32(0) && data.put32(0) && data.put32(static_cast<uint32_t>(driver.size())) && data.put32(static_cast<uint32_t>(name.size())) &&
          data.put32(0) && data.append(driver.view()) && data.append(name.view());
@@ -256,6 +268,41 @@ bool RdpDevices::handle_io(ConstByteView body) {
   // A device that is not there (or not any more): STATUS_NO_SUCH_DEVICE.
   const uint8_t zeros[5] = {};
   return complete(request.device_id, request.completion_id, 0xC000000E, ConstByteView(zeros, sizeof zeros));
+}
+
+bool RdpDevices::xps_mode(uint32_t device_id) const {
+  for (uint32_t i = 0; i < printer_count_; ++i)
+    if (printers_[i]->device_id == device_id) return printers_[i]->xps;
+  return false;
+}
+
+hardware::IPrinter* RdpDevices::xps_printer(uint32_t client_printer_id) {
+  if (!easy_print_) return nullptr;
+  for (uint32_t i = 0; i < printer_count_; ++i)
+    if (printers_[i]->device_id == client_printer_id) return printers_[i]->printer.get();
+  return nullptr;
+}
+
+uint32_t RdpDevices::print_job(Printer& printer, ConstByteView data) {
+  if (!printer.xps || !easy_print_) {
+    // A PRN file of the server's driver: what the printer reads already.
+    if (!printer.printer->submit(data, "Remote Desktop")) return ntstatus::kPrintQueueFull;
+    ++jobs_submitted_;
+    return ntstatus::kSuccess;
+  }
+  // An XPS document (MS-RDPEPC 3.2.5.1.2), rendered here. (On the session's thread: a long document holds the session for as long as it renders.)
+  uint32_t pages = 0;
+  switch (easy_print_->print_xps(*printer.printer, data, "Remote Desktop", &pages)) {
+    case EasyPrintResult::Printed: ++jobs_submitted_; return ntstatus::kSuccess;
+    case EasyPrintResult::Empty: return ntstatus::kSuccess;   // (a document of no pages prints nothing, as on Windows)
+    case EasyPrintResult::NotXps:
+    case EasyPrintResult::Damaged: return ntstatus::kFileCorrupt;
+    case EasyPrintResult::TooLarge: return ntstatus::kInsufficientResources;
+    case EasyPrintResult::Unsupported: return ntstatus::kNotSupported;
+    case EasyPrintResult::OutOfMemory: return ntstatus::kNoMemory;
+    case EasyPrintResult::QueueFull: return ntstatus::kPrintQueueFull;
+  }
+  return ntstatus::kNotSupported;
 }
 
 bool RdpDevices::printer_io(Printer& printer, const DeviceIoRequest& request) {
@@ -303,10 +350,7 @@ bool RdpDevices::printer_io(Printer& printer, const DeviceIoRequest& request) {
         Job& job = *printer.jobs[i];
         status = ntstatus::kSuccess;
         if (job.overflow) status = ntstatus::kDiskFull;
-        else if (job.data.size() > 0) {
-          if (!printer.printer->submit(job.data.view(), "Remote Desktop")) status = ntstatus::kPrintQueueFull;
-          else ++jobs_submitted_;
-        }
+        else if (job.data.size() > 0) status = print_job(printer, job.data.view());
         (void)printer.jobs.remove_at(i);
         break;
       }
