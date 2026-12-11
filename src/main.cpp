@@ -73,6 +73,7 @@
 #include "Hardware/Bus/SystemPciBus.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
 #include "Hardware/SecurityKey/UsbSecurityKey.hpp"
+#include "SmartCard/SmartCardService.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuPool.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuFunctionPower.hpp"
@@ -1904,6 +1905,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // USB security keys (FIDO2 / U2F): what signs for the "sk-" SSH keys. Touched when a login asks.
   static hardware::UsbSecurityKeys security_keys(shared_allocator, usb, [](uint32_t milliseconds) { kernel::sleep_ms(milliseconds); });
   network::set_security_key_device(&security_keys);
+  // Smart cards: the USB CCID readers (those plugged in later too) under the PC/SC resource manager, which the Remote Desktop
+  // redirection offers to remote computers (docs/SmartCards.md).
+  static smartcard::SmartCardManager smart_cards(shared_allocator);
+  static smartcard::SmartCardService smart_card_service(shared_allocator, &usb, smart_cards);
+  if (const uint32_t readers = smart_card_service.initialize()) Entry(Level::Ok, "Smart card").dec(readers).text(" CCID reader(s)");
+  smartcard::set_system_smart_cards(&smart_cards);
+  if (!smart_card_service.start_service()) Entry(Level::Warning, "Smart card").text("could not start the smart-card service; cards and readers are not seen");
 #ifdef TCOS_BLUETOOTH
   hardware::HidOverGatt bluetooth_hid(shared_allocator);      // Bluetooth keyboards and mice: a profile for the Bluetooth manager and a source of input devices for SystemInput (it outlives both)
   bluetooth_hid.set_game_controllers(&game_controllers);      // (LE game controllers go to the player slots instead)
@@ -2796,6 +2804,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     remote_environment.capture = capture_hub.get();
     remote_environment.files = &explorer_files.file_system();
     remote_environment.printers = &remote_printers;
+    remote_environment.smart_cards = smartcard::system_smart_cards();
     desktop.set_remote_environment(&remote_environment);
 
     database::local::LocalDriver system_driver(shared_allocator);

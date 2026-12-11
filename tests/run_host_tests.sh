@@ -44,10 +44,11 @@ spirv_host() {
 kerberos_src="src/Network/Kerberos/Der.cpp src/Network/Kerberos/Gss.cpp src/Network/Kerberos/KerberosClient.cpp src/Network/Kerberos/KerberosCrypto.cpp src/Network/Kerberos/KerberosMessages.cpp"
 # Remote Desktop (src/Desktop/RemoteDesktop.cpp, in src/Desktop/*.cpp): the RDP and VNC sessions and the TLS client they stand on (the codecs and
 # src/Crypto come with $media).
-remote_src="src/Network/RemoteDesktop/*.cpp src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp src/Network/RemoteDesktop/Vnc/*.cpp src/Network/Smb/Ntlm.cpp src/Network/PhysicalRoute.cpp \
+remote_src="src/SmartCard/Atr.cpp src/SmartCard/T1.cpp src/SmartCard/SmartCardManager.cpp src/Network/RemoteDesktop/*.cpp src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp src/Network/RemoteDesktop/Vnc/*.cpp src/Network/Smb/Ntlm.cpp src/Network/PhysicalRoute.cpp \
             src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp"
 # What the RDP channels play into and record from (rdpsnd, AUDIO_INPUT: the sound server, and the ADPCM decoders of src/Media/Audio/Wav.cpp). Not in
 # $remote_src: the desktop tests have them through $gui_audio already.
+smartcard_deps="src/SmartCard/Atr.cpp src/SmartCard/T1.cpp src/SmartCard/SmartCardManager.cpp"
 rdp_channel_deps="src/Audio/Resampler.cpp src/Audio/AudioStream.cpp src/Audio/AudioMixer.cpp src/Audio/AudioCaptureHub.cpp src/Audio/CaptureStream.cpp \
             src/Hardware/AudioDevice/CaptureRing.cpp src/Media/Audio/Wav.cpp src/Media/Audio/Pcm.cpp src/Media/AudioData.cpp"
 # What src/Network/RemoteDesktop/RemoteSession.cpp (the framebuffer the graphics pipeline draws to) links: the TLS client and src/Crypto.
@@ -871,13 +872,13 @@ for t in "${WANTED[@]}"; do
     RdpRfxTest) build_and_run RdpRfxTest tests/RdpRfxTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp ;;
     RdpOrdersTest) build_and_run RdpOrdersTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpOrdersTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpOrders.cpp src/Network/RemoteDesktop/Rdp/RdpGdi.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Kernel/Sync.cpp ;;
     RdpBulkTest) build_and_run RdpBulkTest tests/RdpBulkTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpBulk.cpp ;;
-    RdpTest) build_and_run RdpTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpTest.cpp src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/Smb/Ntlm.cpp src/Crypto/*.cpp \
+    RdpTest) build_and_run RdpTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/Smb/Ntlm.cpp src/Crypto/*.cpp \
                 src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp \
                 src/Network/Dns/AddressText.cpp src/Network/PhysicalRoute.cpp src/Hardware/Keyboard/KeyCodes.cpp $rdp_channel_deps $h264_dec -lpthread ;;
     # The RDP channels (dynamic channels, display control, sound, the microphone, drive and printer redirection) against server ends of the test.
-    RdpChannelsTest) build_and_run RdpChannelsTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpChannelsTest.cpp src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp src/Network/RemoteDesktop/Rdp/RdpChannels.cpp \
+    RdpChannelsTest) build_and_run RdpChannelsTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpChannelsTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp src/Network/RemoteDesktop/Rdp/RdpChannels.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp src/Network/RemoteDesktop/Rdp/RdpDisplayControl.cpp src/Network/RemoteDesktop/Rdp/RdpSound.cpp \
-                src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp src/Network/RemoteDesktop/Rdp/RdpDevices.cpp src/Network/RemoteDesktop/Rdp/RdpDrive.cpp \
+                src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp src/Network/RemoteDesktop/Rdp/RdpDevices.cpp src/Network/RemoteDesktop/Rdp/RdpDrive.cpp src/Network/RemoteDesktop/Rdp/RdpSmartCard.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpAvc.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp \
                 $remote_session_deps src/FileSystem/FileSystemTypes.cpp src/Network/PhysicalRoute.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $rdp_channel_deps $h264_dec -lpthread ;;

@@ -1355,8 +1355,10 @@ bool RdpSession::handle_redirection(ConstByteView packet) {
   if (parsed == RedirectionParse::OutOfMemory) [[unlikely]] return fail(SessionError::OutOfMemory);
   if (parsed != RedirectionParse::Ok) [[unlikely]] return fail(SessionError::Protocol, "the Server Redirection PDU is not valid");
   const Redirection& r = l.pending;
-  if (r.flags & kLbSmartcardLogon)
-    return fail(SessionError::Unsupported, "The computer sends the session on to a computer that wants a smart card to sign in, which this program does not support.");
+  // A target that wants a smart card to sign in: the sign-in screen there uses the card through the redirected readers (rdpdr's "SCARD"),
+  // so the redirection goes on when this computer's readers are offered.
+  if ((r.flags & kLbSmartcardLogon) && !(settings().smart_cards && environment().smart_cards))
+    return fail(SessionError::Unsupported, "The computer sends the session on to a computer that wants a smart card to sign in; turn on Share Smart Cards to use one.");
   if (r.flags & kLbClientTsvUrl) {
     // 2.2.13.1: the TsvUrl must be the one this end sent in its routing token; another is a server that should not be followed.
     String sent(allocator());

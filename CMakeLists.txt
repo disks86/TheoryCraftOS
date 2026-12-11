@@ -223,6 +223,7 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSound.cpp
   src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp
   src/Network/RemoteDesktop/Rdp/RdpDevices.cpp
+  src/Network/RemoteDesktop/Rdp/RdpSmartCard.cpp
   src/Network/RemoteDesktop/Rdp/RdpDrive.cpp
   src/Network/RemoteDesktop/Vnc/VncSession.cpp
   src/Network/RemoteDesktop/Vnc/VncDecoders.cpp
@@ -994,6 +995,11 @@ add_executable(BOOTX64
   src/Hardware/GameController/Valve/SteamProtocol.cpp
   src/Hardware/GameController/Valve/UsbSteamController.cpp
   src/Hardware/SecurityKey/UsbSecurityKey.cpp
+  src/SmartCard/Atr.cpp
+  src/SmartCard/T1.cpp
+  src/SmartCard/Ccid.cpp
+  src/SmartCard/SmartCardManager.cpp
+  src/SmartCard/SmartCardService.cpp
   src/Hardware/VirtualReality/VrDeviceService.cpp
   src/Hardware/VirtualReality/Valve/LighthouseProtocol.cpp
   src/Hardware/VirtualReality/Valve/UsbLighthouse.cpp

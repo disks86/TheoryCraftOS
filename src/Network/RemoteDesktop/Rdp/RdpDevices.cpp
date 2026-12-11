@@ -27,8 +27,8 @@ namespace network::remote::rdp {
 
 namespace {
 
-constexpr uint16_t kCapGeneral = 1, kCapPrinter = 2, kCapDrive = 4;
-constexpr uint32_t kGeneralVersion2 = 2, kPrinterVersion1 = 1, kDriveVersion2 = 2;
+constexpr uint16_t kCapGeneral = 1, kCapPrinter = 2, kCapDrive = 4, kCapSmartCard = 5;
+constexpr uint32_t kGeneralVersion2 = 2, kPrinterVersion1 = 1, kDriveVersion2 = 2, kSmartCardVersion1 = 1;
 constexpr uint32_t kExtendedDeviceRemove = 0x01, kExtendedUserLoggedOn = 0x04;
 constexpr uint32_t kEnableAsyncIo = 0x01;
 constexpr uint32_t kPrinterDefault = 0x02, kPrinterNetwork = 0x04;
@@ -84,6 +84,11 @@ bool RdpDevices::initialize() {
       p->printer = util::move(printer);
       printers_[printer_count_++] = util::move(p);
     }
+  }
+  if (smart_card_manager_) {
+    IIoCompletions& completions = *this;
+    smart_card_ = UniquePointer<RdpSmartCard>::make(allocator_, allocator_, *smart_card_manager_, kSmartCardDeviceId, completions);
+    if (!smart_card_) [[unlikely]] return false;
   }
   return true;
 }
@@ -161,15 +166,16 @@ bool RdpDevices::send_client_name() {
 bool RdpDevices::send_capabilities() {
   // DR_CORE_CAPABILITY_RSP (2.2.2.8): numCapabilities, Padding, then CAPABILITY_HEADER (CapabilityType, CapabilityLength, Version) and the body.
   ByteBuffer pdu(allocator_);
-  const uint16_t count = 1 + (printer_count_ > 0) + (drive_ ? 1 : 0);
+  const uint16_t count = 1 + (printer_count_ > 0) + (drive_ ? 1 : 0) + (smart_card_ ? 1 : 0);
   bool ok = header(&pdu, kComponentCore, kClientCapability) && pdu.put16(count) && pdu.put16(0);
   // GENERAL_CAPS_SET (2.2.2.7.1): osType, osVersion (both ignored), the protocol version, ioCode1 (every request kind), ioCode2, extendedPDU,
-  // extraFlags1 (asynchronous I/O: notifications and locks wait), extraFlags2, SpecialTypeDeviceCap (no smart cards: 0).
+  // extraFlags1 (asynchronous I/O: notifications and locks wait), extraFlags2, SpecialTypeDeviceCap (the smart-card devices: 1 or 0).
   ok = ok && pdu.put16(kCapGeneral) && pdu.put16(44) && pdu.put32(kGeneralVersion2) && pdu.put32(0) && pdu.put32(0) && pdu.put16(1) && pdu.put16(server_minor_) &&
        pdu.put32(0x0000FFFF) && pdu.put32(0) && pdu.put32(kExtendedDeviceRemove | kExtendedUserLoggedOn) && pdu.put32(kEnableAsyncIo) && pdu.put32(0) &&
-       pdu.put32(0);
+       pdu.put32(smart_card_ ? 1 : 0);
   if (printer_count_ > 0) ok = ok && pdu.put16(kCapPrinter) && pdu.put16(8) && pdu.put32(kPrinterVersion1);
   if (drive_) ok = ok && pdu.put16(kCapDrive) && pdu.put16(8) && pdu.put32(kDriveVersion2);
+  if (smart_card_) ok = ok && pdu.put16(kCapSmartCard) && pdu.put16(8) && pdu.put32(kSmartCardVersion1);
   if (!ok) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
   return send(pdu.view());
 }
@@ -180,7 +186,7 @@ bool RdpDevices::send_device_list() {
   // DR_CORE_DEVICELIST_ANNOUNCE_REQ (2.2.2.9): DeviceCount, then DEVICE_ANNOUNCE (2.2.1.3): DeviceType, DeviceId, PreferredDosName (8 bytes of
   // ASCII, zero-padded), DeviceDataLength, DeviceData.
   ByteBuffer pdu(allocator_);
-  bool ok = header(&pdu, kComponentCore, kDeviceListAnnounce) && pdu.put32((drive_ ? 1 : 0) + printer_count_);
+  bool ok = header(&pdu, kComponentCore, kDeviceListAnnounce) && pdu.put32((drive_ ? 1 : 0) + printer_count_ + (smart_card_ ? 1 : 0));
   auto dos_name = [&](StringView name) {
     uint8_t bytes[8] = {};
     uint32_t n = 0;
@@ -209,6 +215,7 @@ bool RdpDevices::send_device_list() {
     if (i >= 9) dos[3] = '1', dos[4] = static_cast<char>('0' + (i + 1) % 10), dos[5] = 0;
     ok = ok && pdu.put32(kDevicePrint) && pdu.put32(p.device_id) && dos_name(StringView(dos)) && pdu.put32(static_cast<uint32_t>(data.size())) && pdu.append(data.view());
   }
+  if (smart_card_) ok = ok && pdu.put32(RdpSmartCard::kDeviceType) && pdu.put32(kSmartCardDeviceId) && dos_name(StringView("SCARD")) && pdu.put32(0);
   if (!ok) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
   return send(pdu.view());
 }
@@ -233,6 +240,7 @@ bool RdpDevices::handle_io(ConstByteView body) {
   if (!r.ok()) [[unlikely]] return fail("a device I/O request that is too short");
   request.body = r.rest();
   if (drive_ && request.device_id == kDriveDeviceId) return drive_->handle(request);
+  if (smart_card_ && request.device_id == kSmartCardDeviceId) return smart_card_->handle(request);
   for (uint32_t i = 0; i < printer_count_; ++i)
     if (printers_[i]->device_id == request.device_id) return printer_io(*printers_[i], request);
   // A device that is not there (or not any more): STATUS_NO_SUCH_DEVICE.
@@ -301,6 +309,6 @@ bool RdpDevices::printer_io(Printer& printer, const DeviceIoRequest& request) {
   }
 }
 
-bool RdpDevices::poll(uint64_t now_ms) { return drive_ ? drive_->poll(now_ms) : true; }
+bool RdpDevices::poll(uint64_t now_ms) { return (drive_ ? drive_->poll(now_ms) : true) && (smart_card_ ? smart_card_->poll(now_ms) : true); }
 
 }  // namespace network::remote::rdp

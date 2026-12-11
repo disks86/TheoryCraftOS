@@ -1,3 +1,20 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
 // The block transmission protocol T=1 (ISO/IEC 7816-3:2006, section 11), for readers that leave it to the host (CCID "TPDU level"):
 // blocks of NAD, PCB, LEN, up to 254 bytes of INF and an LRC or CRC; information blocks numbered N(S) 0/1 and chained with the M bit up
 // to the card's IFSC; receive-ready blocks acknowledging a chained block or asking for one again; supervisory blocks: RESYNCH, IFS (the

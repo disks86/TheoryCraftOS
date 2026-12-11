@@ -1,6 +1,23 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
 // The values of the PC/SC interface as Windows defines them (winscard.h, winsmcrd.h, scarderr.h): the return codes, the protocols, the
 // share modes and dispositions, the card states of SCardStatus, the reader state bits of SCardGetStatusChange and the attribute ids of
-// SCardGetAttrib. The resource manager (SmartCardManager.hpp), winscard.dll and the Remote Desktop smart-card redirection (MS-RDPESC) all
+// SCardGetAttrib. The resource manager (SmartCardManager.hpp) and the Remote Desktop smart-card redirection (MS-RDPESC) both
 // speak in them, so a code passes from one to the other unchanged.
 #pragma once
 #include <stdint.h>

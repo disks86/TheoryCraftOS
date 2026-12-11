@@ -1,3 +1,20 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
 // A smart card for the host tests, written from ISO/IEC 7816-3 and 7816-4: an application that answers APDUs (FakeApplet), the card side of
 // the T=1 block protocol with faults on request (FakeT1Card), and a reader that holds such a card (FakeReader: an ISmartCardReader for the
 // resource manager without USB). SmartCardTest drives a USB CCID reader with these behind a fake host controller; RdpChannelsTest puts a

@@ -28,10 +28,14 @@
 //     PS Class Driver"; PCL: "Microsoft PCL6 Class Driver"; a printer that reads neither is not offered). The server prints to it with the
 //     driver: a create starts a job, writes add to it, and the close submits it to the printer (hardware::IPrinter::submit).
 //
-// Not offered: smart cards (there is no smart-card reader layer), serial and parallel ports, and printing in XPS.
+//   * this computer's smart-card readers (SessionEnvironment::smart_cards, set with set_smart_cards()), as the device "SCARD": the calls of
+//     the remote computer's winscard go to the resource manager (MS-RDPESC, Rdp/RdpSmartCard.hpp).
+//
+// Not offered: serial and parallel ports, and printing in XPS.
 #pragma once
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDrive.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpSmartCard.hpp"
 #include "Utility/SharedPointer.hpp"
 
 namespace network::remote {
@@ -56,7 +60,7 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   static constexpr uint16_t kVersionMinor = 0x000C;
   static constexpr uint32_t kMaxPrinters = 16;
   static constexpr uint32_t kMaxJob = 128u << 20;
-  static constexpr uint32_t kDriveDeviceId = 1, kFirstPrinterId = 2;
+  static constexpr uint32_t kDriveDeviceId = 1, kFirstPrinterId = 2, kSmartCardDeviceId = 0x20;
 
   // `files` (may be null: no drive) holds the folder `share_root`; `printers` (may be null) the printers to offer.
   RdpDevices(allocators::IAllocator& allocator, IChannelHost& host, filesystem::IFileSystem* files, StringView share_root, IRedirectedPrinters* printers,
@@ -65,10 +69,13 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   RdpDevices(const RdpDevices&) = delete;
   RdpDevices& operator=(const RdpDevices&) = delete;
 
+  // The smart-card readers to offer (null: none). Before initialize().
+  void set_smart_cards(smartcard::SmartCardManager* manager) { smart_card_manager_ = manager; }
   [[nodiscard]] bool initialize();
   // Change notifications of the drive. False ends the session.
   bool poll(uint64_t now_ms);
-  bool has_devices() const { return drive_ || printer_count_ > 0; }
+  bool has_devices() const { return drive_ || printer_count_ > 0 || smart_card_; }
+  RdpSmartCard* smart_card() { return smart_card_.get(); }
 
   // For the tests and the status.
   bool announced() const { return announced_; }
@@ -111,6 +118,8 @@ class RdpDevices final : public IStaticChannel, private IIoCompletions {
   UniquePointer<RedirectedDrive> drive_;
   UniquePointer<Printer> printers_[kMaxPrinters];
   uint32_t printer_count_ = 0;
+  smartcard::SmartCardManager* smart_card_manager_ = nullptr;
+  UniquePointer<RdpSmartCard> smart_card_;
   uint64_t jobs_submitted_ = 0;
 };
 

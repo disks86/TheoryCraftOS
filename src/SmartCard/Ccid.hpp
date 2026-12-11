@@ -1,3 +1,20 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
 // USB smart-card readers of the Chip/Smart Card Interface Devices class (CCID, USB device class specification revision 1.1): the
 // interface of class 0x0B (or a vendor-specific one carrying the CCID class descriptor, as some early readers have), its bulk OUT and
 // bulk IN endpoints that carry the commands and their answers, and its optional interrupt IN endpoint that reports card insertions and

@@ -62,8 +62,9 @@
 // Persistent Key List.
 //
 // Not done (the server is not offered them, so it does not use them): the persistent bitmap cache (the Persistent Key List sent is empty),
-// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache, smart-card,
-// serial and parallel port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
+// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache,
+// serial and parallel port redirection, the UDP transport. A redirection to a smart-card sign-in (LB_SMARTCARD_LOGON) goes on when this computer's
+// smart-card readers are offered (SessionSettings::smart_cards, through rdpdr: Rdp/RdpSmartCard.hpp) and fails with Unsupported when they are not.
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Utility/ByteStream.hpp"
