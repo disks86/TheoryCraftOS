@@ -40,8 +40,9 @@ namespace network::remote::rdp {
 [[nodiscard]] bool decode_interleaved(ConstByteView src, uint32_t width, uint32_t height, uint32_t bpp, const uint32_t* palette, ArrayView<uint32_t> out,
                                       allocators::IAllocator& scratch);
 // The planar codec (the bitmap's bpp is 24 or 32: what the header's flags say is used, the alpha plane only where it is sent). False if the
-// data is not valid.
-[[nodiscard]] bool decode_planar(ConstByteView src, uint32_t width, uint32_t height, ArrayView<uint32_t> out, allocators::IAllocator& scratch);
+// data is not valid. `top_down`: the planes' first line is the picture's top one (the graphics pipeline's planar pictures), not its bottom one.
+[[nodiscard]] bool decode_planar(ConstByteView src, uint32_t width, uint32_t height, ArrayView<uint32_t> out, allocators::IAllocator& scratch,
+                                 bool top_down = false);
 
 // A pointer shape into `out` (width * height pixels of 0xAARRGGBB). Where the AND bit is 1 and the XOR colour is not black the screen's
 // colour is inverted, which a picture cannot show: those pixels become black with a white outline (as Windows draws an inverting pointer on a

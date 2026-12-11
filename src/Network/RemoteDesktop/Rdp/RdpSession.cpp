@@ -23,6 +23,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpGfx.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpAutoReconnect.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpLicensing.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpOrders.hpp"
@@ -281,8 +282,10 @@ struct RdpSession::Links {
   ByteBuffer sent_token;      // the routing token this connection's X.224 Connection Request carried
 };
 
-struct RdpSession::ChannelHost final : rdp::IChannelHost {
+struct RdpSession::ChannelHost final : rdp::IChannelHost, rdp::IGraphicsOutput {
   explicit ChannelHost(RdpSession& session) : session(session) {}
+  RemoteFramebuffer& graphics_framebuffer() override { return session.framebuffer(); }
+  void graphics_changed() override { session.notify(); }
   allocators::IAllocator& channel_allocator() override { return session.allocator(); }
   bool send_channel(uint16_t channel_id, ConstByteView message) override { return session.send_virtual_channel(channel_id, message); }
   uint64_t channel_now_ms() override { return session.now_ms(); }
@@ -421,7 +424,7 @@ bool RdpSession::reset_connection() {
   c.ready = c.long_names = c.asked = false;
   // The channels belong to one connection (their ids, the dynamic channels the server opened, the sound being played): new ones for each.
   channels_ = UniquePointer<RdpChannelSet>();
-  channels_ = UniquePointer<RdpChannelSet>::make(allocator(), allocator(), *channel_host_, environment(), settings());
+  channels_ = UniquePointer<RdpChannelSet>::make(allocator(), allocator(), *channel_host_, environment(), settings(), channel_host_.get());
   if (!channels_ || !channels_->initialize()) [[unlikely]] {
     channels_ = UniquePointer<RdpChannelSet>();
     return fail(SessionError::OutOfMemory);
@@ -771,7 +774,8 @@ bool RdpSession::mcs_connect() {
          put_utf16_field(&blocks, s.client_name, 32) && blocks.put32(4) /* IBM enhanced (101- or 102-key) */ && blocks.put32(0) && blocks.put32(12) &&
          blocks.put_zeros(64) /* imeFileName */ && blocks.put16(0xCA01) && blocks.put16(1) /* clientProductId */ && blocks.put32(0) && blocks.put16(high_color) &&
          blocks.put16(0x000F) /* 24, 16, 15 and 32 bits per pixel */ &&
-         blocks.put16(0x0001 /* SUPPORT_ERRINFO_PDU */ | (depth == 32 ? 0x0002 /* WANT_32BPP_SESSION */ : 0) | 0x0020 /* VALID_CONNECTION_TYPE */) &&
+         blocks.put16(0x0001 /* SUPPORT_ERRINFO_PDU */ | (depth == 32 ? 0x0002 /* WANT_32BPP_SESSION */ : 0) | 0x0020 /* VALID_CONNECTION_TYPE */ |
+                      (channels_->offers_graphics() ? 0x0100 /* SUPPORT_DYNVC_GFX_PROTOCOL */ : 0)) &&
          blocks.put_zeros(64) /* clientDigProductId */ && blocks.put8(6) /* CONNECTION_TYPE_LAN */ && blocks.put8(0) && blocks.put32(selected_protocol_);
     ok = ok && patch_le16(&blocks, at + 2, static_cast<uint32_t>(blocks.size() - at));
   }

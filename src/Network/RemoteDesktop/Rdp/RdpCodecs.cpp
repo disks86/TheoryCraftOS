@@ -331,7 +331,7 @@ bool decode_interleaved(ConstByteView src, uint32_t width, uint32_t height, uint
   return ok && decoder.written() == count;
 }
 
-bool decode_planar(ConstByteView src, uint32_t width, uint32_t height, ArrayView<uint32_t> out, allocators::IAllocator& scratch) {
+bool decode_planar(ConstByteView src, uint32_t width, uint32_t height, ArrayView<uint32_t> out, allocators::IAllocator& scratch, bool top_down) {
   if (width == 0 || height == 0 || src.empty()) [[unlikely]] return false;
   const uint64_t count = uint64_t{width} * height;
   if (count > out.size() || count > (uint64_t{1} << 26)) [[unlikely]] return false;
@@ -355,10 +355,10 @@ bool decode_planar(ConstByteView src, uint32_t width, uint32_t height, ArrayView
   if (!read_plane(in, rle, width, height, p1) || !read_plane(in, rle, cw, ch, p2) || !read_plane(in, rle, cw, ch, p3)) return false;
   // (raw planes are followed by a pad byte, which is not needed to decode them)
 
-  // The planes' first line is the picture's bottom one (bitmap updates carry bottom-up pictures).
+  // The planes' first line is the picture's bottom one (bitmap updates carry bottom-up pictures), or its top one (`top_down`).
   const uint32_t shift = cll ? cll - 1 : 0;
   for (uint32_t y = 0; y < height; ++y) {
-    const uint32_t py = height - 1 - y;
+    const uint32_t py = top_down ? y : height - 1 - y;
     ArrayView<uint32_t> line = out.subview(uint64_t{y} * width, width);
     for (uint32_t x = 0; x < width; ++x) {
       const uint64_t i = uint64_t{py} * width + x;

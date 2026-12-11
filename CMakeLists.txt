@@ -200,6 +200,10 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpOrders.cpp
   src/Network/RemoteDesktop/Rdp/RdpNsc.cpp
   src/Network/RemoteDesktop/Rdp/RdpRfx.cpp
+  src/Network/RemoteDesktop/Rdp/RdpGfx.cpp
+  src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp
+  src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp
+  src/Network/RemoteDesktop/Rdp/RdpAvc.cpp
   src/Network/RemoteDesktop/Rdp/RdpBulk.cpp
   src/Network/RemoteDesktop/Rdp/RdpLicensing.cpp
   src/Network/RemoteDesktop/Rdp/RdpSecurity.cpp

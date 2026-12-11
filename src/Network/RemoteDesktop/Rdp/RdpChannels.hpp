@@ -18,9 +18,10 @@
 
 // The RDP client's virtual channels beyond the clipboard: the static channels (MS-RDPBCGR 2.2.6) "drdynvc" (dynamic virtual channels,
 // MS-RDPEDYC: Rdp/RdpDynamicChannels.hpp), "rdpsnd" (sound, MS-RDPEA: Rdp/RdpSound.hpp) and "rdpdr" (drives and printers, MS-RDPEFS:
-// Rdp/RdpDevices.hpp), and on the dynamic ones display control (MS-RDPEDISP: Rdp/RdpDisplayControl.hpp), sound and the microphone
-// (MS-RDPEAI: Rdp/RdpAudioInput.hpp). RdpSession owns one RdpChannelSet, which it asks for the channels to put in the Client Network
-// Data, gives the channels' ids and messages to, and lets look at the time between messages (poll()).
+// Rdp/RdpDevices.hpp), and on the dynamic ones display control (MS-RDPEDISP: Rdp/RdpDisplayControl.hpp), the graphics pipeline
+// (MS-RDPEGFX: Rdp/RdpGfx.hpp), sound and the microphone (MS-RDPEAI: Rdp/RdpAudioInput.hpp). RdpSession owns one RdpChannelSet, which it
+// asks for the channels to put in the Client Network Data, gives the channels' ids and messages to, and lets look at the time between
+// messages (poll()).
 //
 // Everything here runs on the session's thread.
 #pragma once
@@ -33,6 +34,8 @@ class DisplayControl;
 class RdpSound;
 class RdpAudioInput;
 class RdpDevices;
+class GraphicsPipeline;
+class IGraphicsOutput;
 
 // What a channel's code needs of the session.
 class IChannelHost {
@@ -72,14 +75,17 @@ class RdpChannelSet final : private IChannelHost {
   static constexpr uint32_t kMaxStatic = 4;
   static constexpr uint64_t kMaxMessage = 16u << 20;   // a static channel message, reassembled
 
-  RdpChannelSet(allocators::IAllocator& allocator, IChannelHost& host, const SessionEnvironment& environment, const SessionSettings& settings);
+  // `graphics`: where the graphics pipeline (MS-RDPEGFX, Rdp/RdpGfx.hpp) draws; null (or a session that is not 32 bits per pixel) offers none.
+  RdpChannelSet(allocators::IAllocator& allocator, IChannelHost& host, const SessionEnvironment& environment, const SessionSettings& settings,
+                IGraphicsOutput* graphics = nullptr);
   ~RdpChannelSet();
   RdpChannelSet(const RdpChannelSet&) = delete;
   RdpChannelSet& operator=(const RdpChannelSet&) = delete;
 
-  // Makes the channels the settings and the environment allow: drdynvc with display control always; sound when settings.sound and there is a
-  // mixer; the microphone when settings.microphone and there is a capture hub; rdpdr when there is something for it (the shared folder, a
-  // printer, or sound, which Windows sends only to a client that has rdpdr). False if memory ran out.
+  // Makes the channels the settings and the environment allow: drdynvc with display control always, and the graphics pipeline when it is
+  // offered; sound when settings.sound and there is a mixer; the microphone when settings.microphone and there is a capture hub; rdpdr
+  // when there is something for it (the shared folder, a printer, or sound, which Windows sends only to a client that has rdpdr). False if
+  // memory ran out.
   [[nodiscard]] bool initialize();
 
   // --- for the connection sequence
@@ -111,11 +117,15 @@ class RdpChannelSet final : private IChannelHost {
   bool request_resize(uint32_t width, uint32_t height);
   // Display control is open: the remote desktop can be resized (from any thread).
   bool can_resize() const;
+  // The graphics pipeline is offered (the Client Core Data says so: RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL), and in use (the server opened it).
+  bool offers_graphics() const { return graphics_ != nullptr; }
+  bool graphics_active() const;
 
   DynamicChannels* dynamic() { return dynamic_.get(); }
   RdpSound* sound() { return sound_.get(); }
   RdpDevices* devices() { return devices_.get(); }
   DisplayControl* display() { return display_.get(); }
+  GraphicsPipeline* graphics() { return graphics_.get(); }
 
  private:
   struct Static {
@@ -149,6 +159,8 @@ class RdpChannelSet final : private IChannelHost {
   List<Held> held_;   // messages sent while suspended
   UniquePointer<DynamicChannels> dynamic_;
   UniquePointer<DisplayControl> display_;
+  IGraphicsOutput* graphics_output_ = nullptr;
+  UniquePointer<GraphicsPipeline> graphics_;
   UniquePointer<RdpSound> sound_;
   UniquePointer<RdpAudioInput> microphone_;
   UniquePointer<RdpDevices> devices_;

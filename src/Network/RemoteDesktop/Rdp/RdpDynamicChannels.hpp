@@ -28,7 +28,7 @@
 // Data First PDU before them when one is not enough; they are not compressed.
 //
 // A listener plugs in with add_listener(name, listener) before the server opens its channel; the graphics pipeline
-// ("Microsoft::Windows::RDS::Graphics", MS-RDPEGFX) is meant to be one. Listener calls come on the session's thread.
+// ("Microsoft::Windows::RDS::Graphics", MS-RDPEGFX: Rdp/RdpGfx.hpp) is one. Listener calls come on the session's thread.
 #pragma once
 #include "Network/RemoteDesktop/Rdp/Rdp8Bulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpChannels.hpp"
@@ -43,6 +43,12 @@ class IDynamicChannelListener {
   // The server opens a channel with the listener's name, as `channel_id`. False refuses it (the server is told the creation failed). The
   // Create Response has not gone yet: nothing may be sent on the channel from here (send it after the first message, or from a poll).
   virtual bool dvc_opened(DynamicChannels& channels, uint32_t channel_id) = 0;
+  // The Create Response of a channel the listener took has gone: the channel may be used (a protocol where the client speaks first, such as
+  // the graphics pipeline's capabilities, sends from here). False ends the session.
+  virtual bool dvc_created(DynamicChannels& channels, uint32_t channel_id) {
+    (void)channels, (void)channel_id;
+    return true;
+  }
   // One whole message on the channel (reassembled and decompressed). False ends the session (the listener has called the host's
   // channel_fail() to say why).
   virtual bool dvc_message(DynamicChannels& channels, uint32_t channel_id, ConstByteView message) = 0;
