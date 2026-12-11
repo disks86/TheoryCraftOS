@@ -1194,6 +1194,53 @@ static HRESULT video_info_from_media_type(IMFMediaType *type, const GUID *subtyp
   return S_OK;
 }
 
+static const GUID FORMAT_MPEG2Video_ = {0xe06d80e3, 0xdb46, 0x11cf, {0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea}};
+
+/* The format block of an MPEG-1 or MPEG-2 video type: the VIDEOINFOHEADER or VIDEOINFOHEADER2 of the type (without the user data, which these structures
+ * have no place for), the time code of the first picture, for MPEG-2 the profile, level and flags, and the sequence header. From the task allocator; never
+ * smaller than the structure, so that a caller may read all of its fields. */
+static HRESULT mpeg_info_from_media_type(IMFMediaType *type, const GUID *subtype, BOOL mpeg2, const LONG *stride, BYTE **block, ULONG *block_bytes) {
+  BYTE *header = NULL;
+  ULONG header_block_bytes = 0;
+  UINT32 sequence_bytes = 0;
+  HRESULT hr;
+  *block = NULL;
+  *block_bytes = 0;
+  if (FAILED(IMFMediaType_GetBlobSize(type, &MF_MT_MPEG_SEQUENCE_HEADER, &sequence_bytes))) sequence_bytes = 0;
+  const SIZE_T header_bytes = mpeg2 ? sizeof(VIDEOINFOHEADER2) : sizeof(VIDEOINFOHEADER);
+  const SIZE_T sequence_at = mpeg2 ? FIELD_OFFSET(MPEG2VIDEOINFO, dwSequenceHeader) : FIELD_OFFSET(MPEG1VIDEOINFO, bSequenceHeader);
+  const SIZE_T whole = mpeg2 ? sizeof(MPEG2VIDEOINFO) : sizeof(MPEG1VIDEOINFO);
+  if (sequence_bytes > 0x7fffffffu - sequence_at) return E_INVALIDARG;
+  const SIZE_T bytes = sequence_at + sequence_bytes > whole ? sequence_at + sequence_bytes : whole;
+  if (FAILED(hr = video_info_from_media_type(type, subtype, mpeg2, stride, &header, &header_block_bytes))) return hr;
+  BYTE *out = CoTaskMemAlloc(bytes);
+  if (!out) {
+    CoTaskMemFree(header);
+    return E_OUTOFMEMORY;
+  }
+  memset(out, 0, bytes);
+  memcpy(out, header, header_bytes);
+  CoTaskMemFree(header);
+  if (mpeg2) {
+    MPEG2VIDEOINFO *info = (MPEG2VIDEOINFO *)out;
+    info->hdr.bmiHeader.biClrUsed = 0;
+    info->dwStartTimeCode = type_u32(type, &MF_MT_MPEG_START_TIME_CODE, 0);
+    info->cbSequenceHeader = sequence_bytes;
+    info->dwProfile = type_u32(type, &MF_MT_MPEG2_PROFILE, 0);
+    info->dwLevel = type_u32(type, &MF_MT_MPEG2_LEVEL, 0);
+    info->dwFlags = type_u32(type, &MF_MT_MPEG2_FLAGS, 0);
+  } else {
+    MPEG1VIDEOINFO *info = (MPEG1VIDEOINFO *)out;
+    info->hdr.bmiHeader.biClrUsed = 0;
+    info->dwStartTimeCode = type_u32(type, &MF_MT_MPEG_START_TIME_CODE, 0);
+    info->cbSequenceHeader = sequence_bytes;
+  }
+  if (sequence_bytes) IMFMediaType_GetBlob(type, &MF_MT_MPEG_SEQUENCE_HEADER, out + sequence_at, sequence_bytes, NULL);
+  *block = out;
+  *block_bytes = (ULONG)bytes;
+  return S_OK;
+}
+
 /* Fills an AM_MEDIA_TYPE for the type with a format block of the kind asked for (GUID_NULL or AM_MEDIA_TYPE_REPRESENTATION: the usual one of the major type). */
 static HRESULT am_type_from_media_type(IMFMediaType *type, const GUID *format_type, const LONG *stride, AM_MEDIA_TYPE *am) {
   GUID wanted = *format_type;
@@ -1216,6 +1263,8 @@ static HRESULT am_type_from_media_type(IMFMediaType *type, const GUID *format_ty
       am->cbFormat = bytes;
     } else if (guid_equal(&wanted, &FORMAT_VideoInfo) || guid_equal(&wanted, &FORMAT_VideoInfo2)) {
       if (FAILED(hr = video_info_from_media_type(type, &am->subtype, guid_equal(&wanted, &FORMAT_VideoInfo2), stride, &am->pbFormat, &am->cbFormat))) return hr;
+    } else if (guid_equal(&wanted, &FORMAT_MPEGVideo) || guid_equal(&wanted, &FORMAT_MPEG2Video_)) {
+      if (FAILED(hr = mpeg_info_from_media_type(type, &am->subtype, guid_equal(&wanted, &FORMAT_MPEG2Video_), stride, &am->pbFormat, &am->cbFormat))) return hr;
     } else return MF_E_UNSUPPORTED_REPRESENTATION;
     /* (DirectShow has its own identifiers for the RGB formats) */
     if (subtype_is_fourcc_family(&am->subtype))
@@ -1247,10 +1296,6 @@ EXPORT HRESULT WINAPI MFCreateAMMediaTypeFromMFMediaType(IMFMediaType *type, GUI
   *am = out;
   return S_OK;
 }
-
-#ifndef FORMAT_MPEG2Video_DEFINED_
-static const GUID FORMAT_MPEG2Video_ = {0xe06d80e3, 0xdb46, 0x11cf, {0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea}};
-#endif
 
 EXPORT HRESULT WINAPI MFInitMediaTypeFromAMMediaType(IMFMediaType *type, const AM_MEDIA_TYPE *am) {
   HRESULT hr;

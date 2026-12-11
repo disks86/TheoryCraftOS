@@ -1,92 +1,12 @@
-/* mfplat.dll: documented functions outside the platform core that are not implemented. Included by mfplat.c.
+/* mfplat.dll: documented functions that cannot be implemented in this system. Included by mfplat.c.
  *
  * Each fails with E_NOTIMPL and leaves its out-parameters empty, so that a program that checks the result takes its error path and one that does not finds a
- * null pointer rather than whatever was on its stack. They need parts of Media Foundation this library does not have yet: byte streams and the file and
- * network layer under them, the source resolver and its scheme and byte-stream handlers, presentation and stream descriptors, the presentation clock's time
- * source, the plug-in control list, WIC bitmaps, and the multiplexed-stream helpers. The exports that are not listed here either (undocumented or internal
- * ones, content protection, sockets, tracing) come from the generated stubs, which fail with E_NOTIMPL as well. */
+ * null pointer rather than whatever was on its stack. The exports that are not listed here either (undocumented or internal ones, content protection,
+ * sockets, tracing) come from the generated stubs, which fail with E_NOTIMPL as well. */
 
 #define CLEAR_OUT(p) do { if (p) *(p) = NULL; } while (0)
 
-EXPORT HRESULT WINAPI MFCreatePresentationDescriptor(DWORD count, IMFStreamDescriptor **streams, IMFPresentationDescriptor **descriptor) {
-  CLEAR_OUT(descriptor);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateStreamDescriptor(DWORD id, DWORD count, IMFMediaType **types, IMFStreamDescriptor **descriptor) {
-  CLEAR_OUT(descriptor);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFSerializePresentationDescriptor(IMFPresentationDescriptor *descriptor, DWORD *size, BYTE **data) {
-  if (size) *size = 0;
-  CLEAR_OUT(data);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFDeserializePresentationDescriptor(DWORD size, BYTE *data, IMFPresentationDescriptor **descriptor) {
-  CLEAR_OUT(descriptor);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateSourceResolver(IMFSourceResolver **resolver) {
-  CLEAR_OUT(resolver);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateSystemTimeSource(IMFPresentationTimeSource **source) {
-  CLEAR_OUT(source);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFGetPluginControl(IMFPluginControl **control) {
-  CLEAR_OUT(control);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFGetSupportedMimeTypes(PROPVARIANT *types) {
-  if (types) PropVariantInit(types);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFGetSupportedSchemes(PROPVARIANT *schemes) {
-  if (schemes) PropVariantInit(schemes);
-  return E_NOTIMPL;
-}
-
-/* Byte streams */
-EXPORT HRESULT WINAPI MFCreateFile(MF_FILE_ACCESSMODE access, MF_FILE_OPENMODE open, MF_FILE_FLAGS flags, LPCWSTR url, IMFByteStream **stream) {
-  CLEAR_OUT(stream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateTempFile(MF_FILE_ACCESSMODE access, MF_FILE_OPENMODE open, MF_FILE_FLAGS flags, IMFByteStream **stream) {
-  CLEAR_OUT(stream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFBeginCreateFile(MF_FILE_ACCESSMODE access, MF_FILE_OPENMODE open, MF_FILE_FLAGS flags, LPCWSTR url, IMFAsyncCallback *callback, IUnknown *state,
-                                        IUnknown **cancel) {
-  CLEAR_OUT(cancel);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFEndCreateFile(IMFAsyncResult *result, IMFByteStream **stream) {
-  CLEAR_OUT(stream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCancelCreateFile(IUnknown *cancel) { return E_NOTIMPL; }
-EXPORT HRESULT WINAPI MFCreateMFByteStreamOnStream(IStream *stream, IMFByteStream **bytestream) {
-  CLEAR_OUT(bytestream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateMFByteStreamOnStreamEx(IUnknown *stream, IMFByteStream **bytestream) {
-  CLEAR_OUT(bytestream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateStreamOnMFByteStream(IMFByteStream *bytestream, IStream **stream) {
-  CLEAR_OUT(stream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateStreamOnMFByteStreamEx(IMFByteStream *bytestream, REFIID riid, void **stream) {
-  CLEAR_OUT(stream);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFCreateMFByteStreamWrapper(IMFByteStream *bytestream, IMFByteStream **wrapper) {
-  CLEAR_OUT(wrapper);
-  return E_NOTIMPL;
-}
-
-/* Buffers over objects of other libraries */
+/* A buffer over a Windows Imaging Component bitmap: there is no windowscodecs.dll in this system, so no program can have an IWICBitmap to give. */
 EXPORT HRESULT WINAPI MFCreateWICBitmapBuffer(REFGUID riid, IUnknown *bitmap, IMFMediaBuffer **buffer) {
   CLEAR_OUT(buffer);
   return E_NOTIMPL;
@@ -102,7 +22,10 @@ EXPORT HRESULT WINAPI MFSplitSample(IMFSample *sample, IMFSample **samples, DWOR
   return E_NOTIMPL;
 }
 
-/* Multiplexed streams */
+/* Multiplexed streams: an attribute store, a media type and a sample that stand for those of several substreams. Windows documents the manager interfaces
+ * they answer for (IMFMuxStreamAttributesManager, IMFMuxStreamMediaTypeManager, IMFMuxStreamSampleManager) but not what the objects themselves hold - the
+ * attributes of the combined store and type, the buffers and times of the combined sample, which stream masks a type accepts, the errors of a bad index -
+ * and a multiplexed source's consumers read exactly those. Rather than guess them, the three fail. */
 EXPORT HRESULT WINAPI MFCreateMuxStreamAttributes(IMFCollection *attributes, IMFAttributes **mux) {
   CLEAR_OUT(mux);
   return E_NOTIMPL;
@@ -115,17 +38,3 @@ EXPORT HRESULT WINAPI MFCreateMuxStreamSample(IMFCollection *samples, IMFSample 
   CLEAR_OUT(mux);
   return E_NOTIMPL;
 }
-
-/* MFInitVideoFormat fills a structure for one of the named standard formats (MFStandardVideoFormat: NTSC, PAL, the DVD and ATSC ones): their table is not here. */
-EXPORT HRESULT WINAPI MFInitVideoFormat(MFVIDEOFORMAT *format, MFStandardVideoFormat type) { return E_NOTIMPL; }
-/* The merit of a hardware transform comes from its signed certificate, which nothing here can check. */
-EXPORT HRESULT WINAPI MFGetMFTMerit(IUnknown *transform, UINT32 verifier_size, const BYTE *verifier, DWORD *merit) {
-  if (merit) *merit = 0;
-  return E_NOTIMPL;
-}
-/* Work queues bound to a file's I/O completion port. */
-EXPORT HRESULT WINAPI MFJoinWorkQueue(DWORD queue, HANDLE file, HANDLE *cookie) {
-  CLEAR_OUT(cookie);
-  return E_NOTIMPL;
-}
-EXPORT HRESULT WINAPI MFUnjoinWorkQueue(DWORD queue, HANDLE cookie) { return E_NOTIMPL; }

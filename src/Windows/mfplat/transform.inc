@@ -539,6 +539,11 @@ static HRESULT transforms_find(const GUID *category, UINT32 flags, const MFT_REG
       if (enumerated == ERROR_MORE_DATA) continue;
       if (enumerated != ERROR_SUCCESS) break;
       if (!guid_from_text(text, &clsid) || FAILED(registry_read(&clsid, &r))) continue;      /* (a category entry with nothing behind it) */
+      /* (filtering leaves out the classes the plug-in control has disabled) */
+      if ((flags & MFT_ENUM_FLAG_SORTANDFILTER) && plugin_disabled(MF_Plugin_Type_MFT, &clsid)) {
+        registration_free(r);
+        continue;
+      }
       r->category = *category;
       if (registration_matches(r, category, flags, input, output)) hr = found_add(list, r);
       registration_free(r);

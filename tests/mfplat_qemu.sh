@@ -31,7 +31,7 @@ bits=${BITS:-64}
 program=mfplattest
 mkdir -p "$work"
 if [ "$bits" = 32 ]; then cc=i686-w64-mingw32-gcc; else cc=x86_64-w64-mingw32-gcc; fi
-$cc -O1 -Wall -Wextra -Wno-unused-parameter -o "$work/$program.exe" "tests/windows/$program.c" -lmfplat -lmfuuid -ld3d11 -lole32 -luuid -ldxguid -lstrmiids
+$cc -O1 -Wall -Wextra -Wno-unused-parameter -o "$work/$program.exe" "tests/windows/$program.c" -lmfplat -lmfuuid -ld3d11 -ld3d9 -lole32 -luuid -ldxguid -lstrmiids
 cmake -S . -B "$build" -G Ninja "-DTCOS_AUTORUN=/Windows/$program.exe" "-DTCOS_AUTORUN_ARGUMENTS=" "-DTCOS_AUTORUN_ELEVATED=${ELEVATED:-OFF}" "-DTCOS_TRACE_SERVICE_FAILURES=${TRACE:-OFF}" \
   "-DTCOS_GPU_BACKEND=AUTO" >/dev/null
 cmake --build "$build" -j "${JOBS:-8}" >"$work/build.log" 2>&1 || { tail -30 "$work/build.log"; exit 1; }
