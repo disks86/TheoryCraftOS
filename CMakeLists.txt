@@ -199,6 +199,7 @@ add_executable(BOOTX64
   src/Network/RemoteDesktop/Rdp/RdpSurfaceCommands.cpp
   src/Network/RemoteDesktop/Rdp/RdpGdi.cpp
   src/Network/RemoteDesktop/Rdp/RdpOrders.cpp
+  src/Network/RemoteDesktop/Rdp/RdpGdiPlus.cpp
   src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp
   src/Network/RemoteDesktop/Rdp/RdpNsc.cpp
   src/Network/RemoteDesktop/Rdp/RdpRfx.cpp
@@ -614,6 +615,17 @@ add_executable(BOOTX64
   src/Browser/HttpPageLoader.cpp
   src/Network/Tls/CaBundle.cpp
   src/Network/Tls/CaBundle.S
+  src/Graphics/Metafile/Canvas.cpp
+  src/Graphics/Metafile/Effects.cpp
+  src/Graphics/Metafile/Emf.cpp
+  src/Graphics/Metafile/EmfPlusObjects.cpp
+  src/Graphics/Metafile/EmfPlusPlayer.cpp
+  src/Graphics/Metafile/Gdi.cpp
+  src/Graphics/Metafile/Paint.cpp
+  src/Graphics/Metafile/Raster.cpp
+  src/Graphics/Metafile/Stroke.cpp
+  src/Graphics/Metafile/Text.cpp
+  src/Graphics/Metafile/Wmf.cpp
   src/Graphics/Logo/Logo.cpp
   src/Graphics/Logo/LogoData.cpp
   src/Graphics/Logo/Logo.S
