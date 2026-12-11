@@ -1,0 +1,852 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// The Kerberos tests' other end, written from RFC 4120, RFC 4121, RFC 4757 and RFC 6806 with its own DER on std::vector (it shares only the
+// RFC 3961 cryptography with the client, which tests/KerberosTest.cpp checks against the RFCs' vectors):
+//   FakeKdc        a KDC of one realm: the AS exchange with PA-ENC-TIMESTAMP pre-authentication (KDC_ERR_PREAUTH_REQUIRED with ETYPE-INFO2),
+//                  the TGS exchange (the PA-TGS-REQ authenticator and its checksum of the request body checked), referrals to other realms
+//                  (cross-realm TGTs, KDC_ERR_WRONG_REALM for enterprise names of another realm), clock skew, KRB_ERR_RESPONSE_TOO_BIG
+//                  over UDP and the errors Windows sends (with the NTSTATUS in KERB-ERROR-DATA).
+//   FakeTransport  the DNS SRV records and the KDCs on their hosts and ports, TCP framing checked.
+//   TestAcceptor   the GSS-API Kerberos acceptor (RFC 4121): the AP-REQ decrypted with the service key, the 0x8003 checksum and its flags checked,
+//                  an AP-REP with an acceptor subkey, and Wrap/MIC tokens (CFX, with Windows' EC and RRC, or RFC 4757's for rc4-hmac).
+#pragma once
+#include <stdlib.h>
+#include <string.h>
+#include <functional>
+#include <initializer_list>
+#include <map>
+#include <string>
+#include <vector>
+#include "Crypto/Crypto.hpp"
+#include "Crypto/Random.hpp"
+#include "Crypto/Rc4.hpp"
+#include "Network/Kerberos/KerberosClient.hpp"
+#include "Network/Kerberos/KerberosCrypto.hpp"
+#include "Utility/ByteBuffer.hpp"
+
+namespace krb_test {
+using Bytes = std::vector<uint8_t>;
+using network::kerberos::Key;
+
+struct MallocAllocator final : allocators::IAllocator {
+  void* allocate(uint64_t size) override { return size ? malloc(size) : nullptr; }
+  void* allocate_aligned(uint64_t size, uint64_t) override { return allocate(size); }
+  void deallocate(void* p) override { free(p); }
+};
+inline ConstByteView view(const Bytes& v) { return ConstByteView(v.data(), v.size()); }
+inline Bytes bytes(const ByteBuffer& b) { return Bytes(b.view().data(), b.view().data() + b.size()); }
+inline Bytes bytes(ConstByteView b) { return Bytes(b.data(), b.data() + b.size()); }
+inline Bytes cat(std::initializer_list<Bytes> parts) {
+  Bytes o;
+  for (const Bytes& p : parts) o.insert(o.end(), p.begin(), p.end());
+  return o;
+}
+inline Bytes unhex(const char* s) {
+  Bytes v;
+  auto nib = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+  for (size_t i = 0; s[i];) {
+    if (s[i] == ' ') {
+      ++i;
+      continue;
+    }
+    if (!s[i + 1]) break;
+    v.push_back(static_cast<uint8_t>(nib(s[i]) * 16 + nib(s[i + 1])));
+    i += 2;
+  }
+  return v;
+}
+inline StringView sv(const std::string& s) { return StringView(s.data(), s.size()); }
+
+struct ScriptRandom final : crypto::IRandom {
+  std::vector<Bytes> script;
+  size_t next = 0;
+  uint8_t counter = 0x40;
+  bool fill(ByteView out) override {
+    if (next < script.size() && script[next].size() == out.size()) {
+      memcpy(out.data(), script[next].data(), out.size());
+      ++next;
+      return true;
+    }
+    for (uint8_t& b : out) b = counter++;
+    return true;
+  }
+};
+
+// --- DER, the test's own ---
+
+inline Bytes tlv(uint8_t tag, const Bytes& content) {
+  Bytes o{tag};
+  const size_t n = content.size();
+  if (n < 0x80) {
+    o.push_back(uint8_t(n));
+  } else {
+    Bytes len;
+    for (size_t v = n; v; v >>= 8) len.insert(len.begin(), uint8_t(v));
+    o.push_back(uint8_t(0x80 | len.size()));
+    o.insert(o.end(), len.begin(), len.end());
+  }
+  o.insert(o.end(), content.begin(), content.end());
+  return o;
+}
+inline Bytes seq(std::initializer_list<Bytes> parts) { return tlv(0x30, cat(parts)); }
+inline Bytes ctx(int n, const Bytes& inner) { return tlv(uint8_t(0xA0 | n), inner); }
+inline Bytes app(int n, const Bytes& inner) { return tlv(uint8_t(0x60 | n), inner); }
+inline Bytes der_int(int64_t v) {
+  Bytes o;
+  for (int i = 7; i >= 0; --i) o.push_back(uint8_t(uint64_t(v) >> (8 * i)));
+  while (o.size() > 1 && ((o[0] == 0 && !(o[1] & 0x80)) || (o[0] == 0xFF && (o[1] & 0x80)))) o.erase(o.begin());
+  return tlv(0x02, o);
+}
+inline Bytes der_str(const std::string& s) { return tlv(0x1B, Bytes(s.begin(), s.end())); }
+inline Bytes der_oct(const Bytes& b) { return tlv(0x04, b); }
+inline Bytes der_bits32(uint32_t v) { return tlv(0x03, Bytes{0, uint8_t(v >> 24), uint8_t(v >> 16), uint8_t(v >> 8), uint8_t(v)}); }
+inline int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int64_t era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = unsigned(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  return era * 146097 + int64_t(yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468;
+}
+inline Bytes der_time(int64_t unix) {
+  int64_t z = unix / 86400 + 719468;
+  const int64_t secs = unix % 86400;
+  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const unsigned doe = unsigned(z - era * 146097);
+  const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const unsigned mp = (5 * doy + 2) / 153;
+  const unsigned d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+  const int64_t y = int64_t(yoe) + era * 400 + (m <= 2);
+  char text[32];
+  snprintf(text, sizeof text, "%04d%02u%02u%02d%02d%02dZ", int(y), m, d, int(secs / 3600), int(secs / 60 % 60), int(secs % 60));
+  return tlv(0x18, Bytes(text, text + 15));
+}
+inline Bytes principal(int type, std::initializer_list<std::string> parts) {
+  Bytes names;
+  for (const std::string& p : parts) names = cat({names, der_str(p)});
+  return seq({ctx(0, der_int(type)), ctx(1, tlv(0x30, names))});
+}
+inline Bytes principal(int type, const std::vector<std::string>& parts) {
+  Bytes names;
+  for (const std::string& p : parts) names = cat({names, der_str(p)});
+  return seq({ctx(0, der_int(type)), ctx(1, tlv(0x30, names))});
+}
+inline Bytes encrypted(int32_t etype, const Bytes& cipher) { return seq({ctx(0, der_int(etype)), ctx(2, der_oct(cipher))}); }
+
+// A parsed TLV with its children (for constructed ones), and the bytes it came from.
+struct Node {
+  uint8_t tag = 0;
+  Bytes value, raw;
+  std::vector<Node> sub;
+  // The value inside the explicit tag [n] among the children (null if absent).
+  const Node* get(int n) const {
+    for (const Node& s : sub)
+      if (s.tag == uint8_t(0xA0 | n)) return s.sub.size() == 1 ? &s.sub[0] : nullptr;
+    return nullptr;
+  }
+  int64_t integer() const {
+    if (tag != 0x02 || value.empty() || value.size() > 8) return INT64_MIN;
+    int64_t v = (value[0] & 0x80) ? -1 : 0;
+    for (uint8_t b : value) v = int64_t(uint64_t(v) << 8 | b);
+    return v;
+  }
+  std::string text() const { return std::string(value.begin(), value.end()); }
+  int64_t time() const {   // GeneralizedTime YYYYMMDDHHMMSSZ
+    if (tag != 0x18 || value.size() < 15) return -1;
+    auto num = [&](size_t at, size_t n) {
+      int64_t v = 0;
+      for (size_t i = at; i < at + n; ++i) v = v * 10 + (value[i] - '0');
+      return v;
+    };
+    return days_from_civil(num(0, 4), unsigned(num(4, 2)), unsigned(num(6, 2))) * 86400 + num(8, 2) * 3600 + num(10, 2) * 60 + num(12, 2);
+  }
+  uint32_t bits32() const {
+    if (tag != 0x03 || value.size() < 2) return 0;
+    uint32_t v = 0;
+    for (size_t i = 1; i < 5; ++i) v = v << 8 | (i < value.size() ? value[i] : 0);
+    return v;
+  }
+};
+
+inline bool parse_tlvs(const uint8_t* p, size_t n, std::vector<Node>* out, int depth = 0) {
+  size_t at = 0;
+  while (at < n) {
+    if (n - at < 2 || depth > 20) return false;
+    Node node;
+    const size_t start = at;
+    node.tag = p[at++];
+    size_t len = p[at++];
+    if (len & 0x80) {
+      const size_t k = len & 0x7F;
+      if (k == 0 || k > 4 || n - at < k) return false;
+      len = 0;
+      for (size_t i = 0; i < k; ++i) len = len << 8 | p[at++];
+    }
+    if (len > n - at) return false;
+    node.value.assign(p + at, p + at + len);
+    node.raw.assign(p + start, p + at + len);
+    if ((node.tag & 0x20) && !parse_tlvs(p + at, len, &node.sub, depth + 1)) return false;
+    at += len;
+    out->push_back(std::move(node));
+  }
+  return true;
+}
+inline bool parse(const Bytes& in, Node* out) {
+  std::vector<Node> all;
+  if (!parse_tlvs(in.data(), in.size(), &all) || all.size() != 1) return false;
+  *out = std::move(all[0]);
+  return true;
+}
+inline std::vector<std::string> names_of(const Node* p) {
+  std::vector<std::string> v;
+  const Node* list = p ? p->get(1) : nullptr;
+  if (list)
+    for (const Node& s : list->sub) v.push_back(s.text());
+  return v;
+}
+inline std::string joined(const std::vector<std::string>& v) {
+  std::string s;
+  for (size_t i = 0; i < v.size(); ++i) s += (i ? "/" : "") + v[i];
+  return s;
+}
+inline std::string upper(std::string s) {
+  for (char& c : s) c = char(toupper(uint8_t(c)));
+  return s;
+}
+
+// The RFC 3961 operations on the test's types.
+inline Bytes seal(const Key& key, uint32_t usage, const Bytes& plain, crypto::IRandom& random) {
+  MallocAllocator a;
+  ByteBuffer out(a);
+  if (!network::kerberos::encrypt(a, key, usage, view(plain), random, &out)) return {};
+  return bytes(out);
+}
+inline bool open_sealed(const Key& key, uint32_t usage, const Bytes& cipher, Bytes* plain) {
+  MallocAllocator a;
+  ByteBuffer out(a);
+  if (!network::kerberos::decrypt(a, key, usage, view(cipher), &out)) return false;
+  *plain = bytes(out);
+  return true;
+}
+inline Key password_key(int32_t etype, const std::string& password, const std::string& salt, const Bytes& params = {}) {
+  MallocAllocator a;
+  Key k;
+  if (!network::kerberos::string_to_key(a, etype, sv(password), sv(salt), view(params), &k)) abort();
+  return k;
+}
+inline Key make_key(int32_t etype, crypto::IRandom& random) {
+  Key k;
+  if (!network::kerberos::random_key(etype, random, &k)) abort();
+  return k;
+}
+inline Bytes key_der(const Key& k) { return seq({ctx(0, der_int(k.etype)), ctx(1, der_oct(bytes(k.view())))}); }
+inline bool key_from(const Node* n, Key* out) {
+  const Node* t = n ? n->get(0) : nullptr;
+  const Node* v = n ? n->get(1) : nullptr;
+  return t && v && v->tag == 0x04 && out->set(int32_t(t->integer()), view(v->value));
+}
+
+// --- The KDC ---
+
+namespace kerr {
+constexpr int kCPrincipalUnknown = 6, kSPrincipalUnknown = 7, kEtypeNoSupp = 14, kClientRevoked = 18, kPreauthFailed = 24, kPreauthRequired = 25,
+              kBadIntegrity = 31, kSkew = 37, kModified = 41, kResponseTooBig = 52, kGeneric = 60, kWrongRealm = 68;
+}
+
+struct FakeKdc {
+  struct User {
+    std::string name, password, salt;   // salt: empty for the default (realm and name)
+    int32_t etype = 18;
+    Bytes s2kparams;
+    int error = 0;          // an error to refuse with after pre-authentication (KDC_ERR_CLIENT_REVOKED...)
+    uint32_t ntstatus = 0;  // and the NTSTATUS to put in its e-data
+  };
+  std::string realm;
+  Key krbtgt;
+  std::map<std::string, User> users;                    // by name ("alice")
+  std::map<std::string, std::string> upns;              // "alice@corp.example.com" -> "alice"
+  std::map<std::string, std::string> upn_realms;        // a UPN suffix of another realm -> that realm (KDC_ERR_WRONG_REALM)
+  std::map<std::string, Key> services;                  // "TERMSRV/rdp.corp.example.com" -> its key
+  std::map<std::string, std::pair<std::string, Key>> referral_suffixes;   // host suffix -> the realm and the cross-realm key krbtgt/THAT@THIS
+  std::map<std::string, Key> trusted;                   // realm -> the key of krbtgt/THIS@realm (cross-realm TGTs from it)
+  bool require_preauth = true, preauth_ntstatus = true, always_skew = false;
+  int64_t now = 1700000000, skew = 300;
+  size_t udp_limit = 1400;
+  ScriptRandom random;
+  // What was seen.
+  int as_requests = 0, tgs_requests = 0, preauth_accepted = 0;
+  bool saw_pac_request = false;
+  uint32_t last_options = 0;
+  std::vector<int64_t> last_etypes;
+  int last_error = 0;
+  std::string last_service;
+
+  Bytes error(int code, const std::string& crealm = "", const Bytes& edata = {}, const std::string& e_realm = "") {
+    last_error = code;
+    Bytes body = cat({ctx(0, der_int(5)), ctx(1, der_int(30)), ctx(4, der_time(now)), ctx(5, der_int(0)), ctx(6, der_int(code))});
+    if (!crealm.empty()) body = cat({body, ctx(7, der_str(crealm))});
+    body = cat({body, ctx(9, der_str(e_realm.empty() ? realm : e_realm)), ctx(10, principal(2, {"krbtgt", realm}))});
+    if (!edata.empty()) body = cat({body, ctx(12, der_oct(edata))});
+    return app(30, tlv(0x30, body));
+  }
+  // KERB-ERROR-DATA { data-type 3 (KERB_ERR_TYPE_EXTENDED), data-value: NTSTATUS, reserved, flags (little-endian) }
+  static Bytes ntstatus_edata(uint32_t status) {
+    Bytes v{uint8_t(status), uint8_t(status >> 8), uint8_t(status >> 16), uint8_t(status >> 24), 0, 0, 0, 0, 1, 0, 0, 0};
+    return seq({ctx(1, der_int(3)), ctx(2, der_oct(v))});
+  }
+  // The realm as asked for: its name, or (as Active Directory takes it) its NetBIOS name, the first label.
+  bool is_realm(const std::string& asked) const {
+    const std::string u = upper(asked);
+    return u == realm || u == realm.substr(0, realm.find('.'));
+  }
+  std::string salt_of(const User& u) const { return u.salt.empty() ? realm + u.name : u.salt; }
+  Key key_of(const User& u) const { return password_key(u.etype, u.password, salt_of(u), u.s2kparams); }
+
+  Bytes ticket(const std::vector<std::string>& sname, const Key& server_key, const Key& session, const std::string& crealm, const std::string& cname) {
+    const Bytes part = app(3, seq({ctx(0, der_bits32(0x40e10000)), ctx(1, key_der(session)), ctx(2, der_str(crealm)), ctx(3, principal(1, {cname})),
+                                   ctx(4, seq({ctx(0, der_int(1)), ctx(1, der_oct({}))})), ctx(5, der_time(now)), ctx(7, der_time(now + 36000))}));
+    return app(1, seq({ctx(0, der_int(5)), ctx(1, der_str(realm)), ctx(2, principal(2, sname)),
+                       ctx(3, seq({ctx(0, der_int(server_key.etype)), ctx(1, der_int(2)), ctx(2, der_oct(seal(server_key, 2, part, random)))}))}));
+  }
+  Bytes enc_rep_part(int application, const Key& session, int64_t nonce, const std::vector<std::string>& sname, const std::string& srealm) {
+    return app(application, seq({ctx(0, key_der(session)), ctx(1, seq({seq({ctx(0, der_int(0)), ctx(1, der_time(now))})})), ctx(2, der_int(nonce)),
+                                 ctx(4, der_bits32(0x40e10000)), ctx(5, der_time(now)), ctx(6, der_time(now)), ctx(7, der_time(now + 36000)), ctx(9, der_str(srealm)),
+                                 ctx(10, principal(2, sname))}));
+  }
+
+  Bytes handle(const Bytes& request) {
+    Node msg;
+    if (!parse(request, &msg) || msg.sub.size() != 1) return error(kerr::kGeneric);
+    const Node& body = msg.sub[0];
+    const Node* pvno = body.get(1);
+    const Node* type = body.get(2);
+    const Node* req = body.get(4);
+    if (!pvno || pvno->integer() != 5 || !type || !req || req->tag != 0x30) return error(kerr::kGeneric);
+    if (msg.tag == 0x6A && type->integer() == 10) return as(body, *req);
+    if (msg.tag == 0x6C && type->integer() == 12) return tgs(body, *req);
+    return error(kerr::kGeneric);
+  }
+
+  const Node* padata(const Node& body, int type) {
+    const Node* list = body.get(3);
+    if (!list) return nullptr;
+    for (const Node& p : list->sub) {
+      const Node* t = p.get(1);
+      if (t && t->integer() == type) return p.get(2);
+    }
+    return nullptr;
+  }
+
+  Bytes as(const Node& body, const Node& req) {
+    ++as_requests;
+    const Node* options = req.get(0);
+    const Node* cname = req.get(1);
+    const Node* rrealm = req.get(2);
+    const Node* sname = req.get(3);
+    const Node* till = req.get(5);
+    const Node* nonce = req.get(7);
+    const Node* etypes = req.get(8);
+    if (!options || !cname || !rrealm || !sname || !till || !nonce || !etypes) return error(kerr::kGeneric);
+    last_options = options->bits32();
+    last_etypes.clear();
+    for (const Node& e : etypes->sub) last_etypes.push_back(e.integer());
+    saw_pac_request = false;
+    if (const Node* pac = padata(body, 128)) {
+      Node p;
+      saw_pac_request = parse(pac->value, &p) && p.get(0) && p.get(0)->tag == 0x01 && p.get(0)->value == Bytes{0xFF};
+    }
+    if (!is_realm(rrealm->text())) return error(kerr::kWrongRealm, realm);
+    const std::vector<std::string> sn = names_of(sname);
+    if (sn.size() != 2 || sn[0] != "krbtgt" || !is_realm(sn[1])) return error(kerr::kSPrincipalUnknown);
+    // The client: a principal name, or an enterprise name (RFC 6806 5) the KDC canonicalizes.
+    const Node* ntype = cname->get(0);
+    const std::vector<std::string> cn = names_of(cname);
+    if (!ntype || cn.size() != 1) return error(kerr::kCPrincipalUnknown);
+    std::string name = cn[0];
+    if (ntype->integer() == 10) {
+      const size_t at = name.rfind('@');
+      auto u = upns.find(name);
+      if (u == upns.end()) {
+        auto other = at == std::string::npos ? upn_realms.end() : upn_realms.find(name.substr(at + 1));
+        if (other != upn_realms.end()) return error(kerr::kWrongRealm, other->second);
+        return error(kerr::kCPrincipalUnknown);
+      }
+      name = u->second;
+    } else if (ntype->integer() != 1) {
+      return error(kerr::kCPrincipalUnknown);
+    }
+    auto found = users.find(name);
+    if (found == users.end()) return error(kerr::kCPrincipalUnknown, "", preauth_ntstatus ? ntstatus_edata(0xC0000064) : Bytes{});
+    const User& user = found->second;
+    bool offered = false;
+    for (int64_t e : last_etypes) offered |= e == user.etype;
+    if (!offered) return error(kerr::kEtypeNoSupp);
+    const Key key = key_of(user);
+    // Pre-authentication (RFC 4120 5.2.7.2): PA-ENC-TIMESTAMP, its key named by ETYPE-INFO2.
+    const Node* ts = padata(body, 2);
+    if (always_skew) return error(kerr::kSkew);
+    if (!ts) {
+      if (require_preauth) {
+        Bytes info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user)))});
+        if (!user.s2kparams.empty()) info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user))), ctx(2, der_oct(user.s2kparams))});
+        const Bytes method = seq({seq({ctx(1, der_int(19)), ctx(2, der_oct(seq({info})))}), seq({ctx(1, der_int(2)), ctx(2, der_oct({}))}),
+                                  seq({ctx(1, der_int(16)), ctx(2, der_oct({}))})});
+        return error(kerr::kPreauthRequired, "", method);
+      }
+    } else {
+      Node ed, tsenc;
+      Bytes plain;
+      if (!parse(ts->value, &ed) || !ed.get(0) || !ed.get(2) || ed.get(0)->integer() != user.etype) return error(kerr::kEtypeNoSupp);
+      if (!open_sealed(key, 1, ed.get(2)->value, &plain)) return error(kerr::kPreauthFailed, "", preauth_ntstatus ? ntstatus_edata(0xC000006A) : Bytes{});
+      if (!parse(plain, &tsenc) || !tsenc.get(0)) return error(kerr::kGeneric);
+      const int64_t t = tsenc.get(0)->time();
+      if (t < now - skew || t > now + skew) return error(kerr::kSkew);
+      ++preauth_accepted;
+    }
+    if (user.error) return error(user.error, "", user.ntstatus ? ntstatus_edata(user.ntstatus) : Bytes{});
+    const Key session = make_key(int32_t(last_etypes[0]), random);
+    const std::vector<std::string> tgs_name{"krbtgt", realm};
+    const Bytes t = ticket(tgs_name, krbtgt, session, realm, user.name);
+    const Bytes part = enc_rep_part(25, session, nonce->integer(), tgs_name, realm);
+    const Bytes info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user)))});
+    return app(11, seq({ctx(0, der_int(5)), ctx(1, der_int(11)), ctx(2, seq({seq({ctx(1, der_int(19)), ctx(2, der_oct(seq({info})))})})), ctx(3, der_str(realm)),
+                        ctx(4, principal(1, {user.name})), ctx(5, t), ctx(6, encrypted(key.etype, seal(key, 3, part, random)))}));
+  }
+
+  Bytes tgs(const Node& body, const Node& req) {
+    ++tgs_requests;
+    const Node* ap = padata(body, 1);
+    const Node* sname = req.get(3);
+    const Node* nonce = req.get(7);
+    const Node* rrealm = req.get(2);
+    if (!ap || !sname || !nonce || !rrealm) return error(kerr::kGeneric);
+    last_options = req.get(0) ? req.get(0)->bits32() : 0;
+    if (!is_realm(rrealm->text())) return error(kerr::kWrongRealm, realm);
+    // PA-TGS-REQ: AP-REQ [APPLICATION 14] { pvno, msg-type 14, ap-options, ticket, authenticator }
+    Node apreq;
+    if (!parse(ap->value, &apreq) || apreq.tag != 0x6E || apreq.sub.size() != 1) return error(kerr::kGeneric);
+    const Node& a = apreq.sub[0];
+    const Node* tk = a.get(3);
+    const Node* auth = a.get(4);
+    if (!tk || tk->tag != 0x61 || tk->sub.size() != 1 || !auth) return error(kerr::kGeneric);
+    const Node& t = tk->sub[0];
+    const std::vector<std::string> tsn = names_of(t.get(2));
+    const Node* tenc = t.get(3);
+    if (tsn.size() != 2 || tsn[0] != "krbtgt" || upper(tsn[1]) != realm || !tenc || !tenc->get(2)) return error(kerr::kSPrincipalUnknown);
+    const std::string issuer = upper(t.get(1) ? t.get(1)->text() : "");
+    Key tkey = krbtgt;
+    if (issuer != realm) {
+      auto tr = trusted.find(issuer);
+      if (tr == trusted.end()) return error(kerr::kGeneric);
+      tkey = tr->second;
+    }
+    Bytes plain;
+    Node etp;
+    if (!open_sealed(tkey, 2, tenc->get(2)->value, &plain) || !parse(plain, &etp) || etp.tag != 0x63 || etp.sub.size() != 1) return error(kerr::kBadIntegrity);
+    Key session;
+    if (!key_from(etp.sub[0].get(1), &session)) return error(kerr::kGeneric);
+    const std::string crealm = etp.sub[0].get(2) ? etp.sub[0].get(2)->text() : "";
+    const std::vector<std::string> cname = names_of(etp.sub[0].get(3));
+    // The authenticator (usage 7) names the same client and carries the checksum of the request body (usage 6).
+    Node aed, au;
+    if (!parse(auth->raw, &aed) || !aed.get(2) || !open_sealed(session, 7, aed.get(2)->value, &plain) || !parse(plain, &au) || au.tag != 0x62 || au.sub.size() != 1)
+      return error(kerr::kBadIntegrity);
+    const Node& af = au.sub[0];
+    if (!af.get(1) || af.get(1)->text() != crealm || names_of(af.get(2)) != cname) return error(kerr::kBadIntegrity);
+    const Node* ck = af.get(3);
+    MallocAllocator alloc;
+    if (!ck || !ck->get(0) || !ck->get(1) ||
+        !network::kerberos::verify_checksum(alloc, session, int32_t(ck->get(0)->integer()), 6, view(req.raw), view(ck->get(1)->value)))
+      return error(kerr::kModified);
+    const int64_t ctime = af.get(5) ? af.get(5)->time() : -1;
+    if (ctime < now - skew || ctime > now + skew) return error(kerr::kSkew);
+    // A subkey in the authenticator would encrypt the reply (usage 9); else the session key (usage 8).
+    Key reply_key = session;
+    uint32_t reply_usage = 8;
+    if (af.get(6) && key_from(af.get(6), &reply_key)) reply_usage = 9;
+    const std::vector<std::string> sn = names_of(sname);
+    last_service = joined(sn);
+    std::vector<std::string> issued = sn;
+    Key server_key, new_session = make_key(session.etype, random);
+    auto svc = services.find(last_service);
+    if (svc != services.end()) {
+      server_key = svc->second;
+    } else {
+      // Another realm's host: a referral TGT (RFC 6806 8), krbtgt/THAT@THIS.
+      bool referred = false;
+      const std::string host = sn.size() == 2 ? sn[1] : "";
+      for (auto& r : referral_suffixes)
+        if (host.size() > r.first.size() && host.compare(host.size() - r.first.size(), r.first.size(), r.first) == 0) {
+          issued = {"krbtgt", r.second.first};
+          server_key = r.second.second;
+          referred = true;
+          break;
+        }
+      if (!referred) return error(kerr::kSPrincipalUnknown, "", preauth_ntstatus ? ntstatus_edata(0xC000018B) : Bytes{});
+    }
+    const Bytes nt = ticket(issued, server_key, new_session, crealm, cname.empty() ? "" : cname[0]);
+    const Bytes part = enc_rep_part(26, new_session, nonce->integer(), issued, realm);
+    return app(13, seq({ctx(0, der_int(5)), ctx(1, der_int(13)), ctx(3, der_str(crealm)), ctx(4, principal(1, cname)), ctx(5, nt),
+                        ctx(6, encrypted(reply_key.etype, seal(reply_key, reply_usage, part, random)))}));
+  }
+};
+
+// The DNS records and the KDCs on their hosts. Every exchange is logged ("tcp host:port", "udp host:port", "srv name").
+struct FakeTransport final : network::kerberos::IKdcTransport {
+  struct Target {
+    std::string host;
+    uint16_t port;
+  };
+  std::map<std::string, std::vector<Target>> srv;
+  std::map<std::string, FakeKdc*> kdcs;   // "host:port" -> its KDC (TCP and UDP)
+  std::vector<std::string> log;
+  std::function<void(Bytes&)> mangle;     // damages the replies, for the parsers' tests
+  uint32_t lookup_service(StringView name, ArrayView<network::SrvRecord> out) override {
+    const std::string n(name.data(), name.size());
+    log.push_back("srv " + n);
+    auto it = srv.find(n);
+    if (it == srv.end()) return 0;
+    uint32_t count = 0;
+    for (const Target& t : it->second) {
+      if (count >= out.size()) break;
+      network::SrvRecord& r = out[count++];
+      r = network::SrvRecord();
+      r.port = t.port;
+      memcpy(r.target, t.host.data(), t.host.size() < 253 ? t.host.size() : 253);
+      r.target[t.host.size() < 253 ? t.host.size() : 253] = 0;
+    }
+    return count;
+  }
+  bool exchange(StringView host, uint16_t port, bool tcp, ConstByteView request, ByteBuffer* reply) override {
+    const std::string where = std::string(host.data(), host.size()) + ":" + std::to_string(port);
+    log.push_back((tcp ? "tcp " : "udp ") + where);
+    auto it = kdcs.find(where);
+    if (it == kdcs.end()) return false;
+    Bytes req = bytes(request);
+    if (tcp) {
+      // RFC 4120 7.2.2: four bytes of length, the top bit clear.
+      if (req.size() < 4) return false;
+      const size_t n = size_t(req[0]) << 24 | size_t(req[1]) << 16 | size_t(req[2]) << 8 | req[3];
+      if ((req[0] & 0x80) || n != req.size() - 4) return false;
+      req.erase(req.begin(), req.begin() + 4);
+    }
+    Bytes answer = it->second->handle(req);
+    if (!tcp && answer.size() > it->second->udp_limit) answer = it->second->error(kerr::kResponseTooBig);
+    if (mangle) mangle(answer);
+    if (tcp) {
+      const size_t n = answer.size();
+      answer.insert(answer.begin(), {uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)});
+    }
+    return reply->append(view(answer));
+  }
+  bool logged(const std::string& entry) const {
+    for (const std::string& l : log)
+      if (l == entry) return true;
+    return false;
+  }
+};
+
+// --- The GSS-API acceptor (RFC 4121, RFC 4757 7) ---
+
+struct TestAcceptor {
+  Key service_key;
+  ScriptRandom random;
+  // How it answers.
+  bool send_subkey = true;         // an acceptor subkey in the AP-REP (as Windows sends)
+  uint16_t ec = 0;                 // the EC of its sealed Wrap tokens
+  bool windows_rotation = false;   // rotates them by RRC + EC, as Windows does (MS-KILE 3.4.5.4.1)
+  int error_code = 0;              // answers the AP-REQ with this KRB-ERROR instead
+  int64_t now = 1700000000;
+  // What it found.
+  std::string why;                 // why accept() failed
+  uint32_t checksum_flags = 0, ap_options = 0;
+  std::string client, client_realm;
+  Key session, initiator_subkey, context_key;
+  bool acceptor_subkey = false, rc4 = false;
+  uint64_t send_seq = 0, recv_seq = 0;
+
+  static Bytes frame(const Bytes& inner) {
+    static const uint8_t krb5[] = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02};
+    return tlv(0x60, cat({Bytes(krb5, krb5 + 11), inner}));
+  }
+  static bool unframe(const Bytes& token, Bytes* inner) {
+    static const uint8_t krb5[] = {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02};
+    std::vector<Node> top;
+    // (the inner token is not DER: parse only the outer tag and the OID)
+    if (token.size() < 2 || token[0] != 0x60) return false;
+    size_t at = 1, len = token[at++];
+    if (len & 0x80) {
+      const size_t k = len & 0x7F;
+      if (k == 0 || k > 4 || token.size() - at < k) return false;
+      len = 0;
+      for (size_t i = 0; i < k; ++i) len = len << 8 | token[at++];
+    }
+    if (len != token.size() - at || len < 11 || memcmp(token.data() + at, krb5, 11) != 0) return false;
+    inner->assign(token.begin() + at + 11, token.end());
+    return true;
+  }
+
+  // The initiator's InitialContextToken; the AP-REP (or KRB-ERROR) token into `reply`.
+  bool accept(const Bytes& token, Bytes* reply) {
+    Bytes inner;
+    if (!unframe(token, &inner) || inner.size() < 2 || inner[0] != 0x01 || inner[1] != 0x00) return fail("not an InitialContextToken");
+    inner.erase(inner.begin(), inner.begin() + 2);
+    Node apreq;
+    if (!parse(inner, &apreq) || apreq.tag != 0x6E || apreq.sub.size() != 1) return fail("not an AP-REQ");
+    const Node& a = apreq.sub[0];
+    if (!a.get(0) || a.get(0)->integer() != 5 || !a.get(1) || a.get(1)->integer() != 14 || !a.get(2)) return fail("AP-REQ header");
+    ap_options = a.get(2)->bits32();
+    const Node* tk = a.get(3);
+    const Node* auth = a.get(4);
+    if (!tk || tk->tag != 0x61 || tk->sub.size() != 1 || !auth || !auth->get(2)) return fail("AP-REQ fields");
+    const Node* tenc = tk->sub[0].get(3);
+    Bytes plain;
+    Node etp;
+    if (!tenc || !tenc->get(2) || !open_sealed(service_key, 2, tenc->get(2)->value, &plain) || !parse(plain, &etp) || etp.tag != 0x63) return fail("ticket");
+    if (!key_from(etp.sub[0].get(1), &session)) return fail("ticket key");
+    client_realm = etp.sub[0].get(2) ? etp.sub[0].get(2)->text() : "";
+    client = joined(names_of(etp.sub[0].get(3)));
+    if (error_code) {
+      // KRB-ERROR [APPLICATION 30], as a GSS token 03 00.
+      const Bytes e = app(30, seq({ctx(0, der_int(5)), ctx(1, der_int(30)), ctx(4, der_time(now)), ctx(5, der_int(0)), ctx(6, der_int(error_code)),
+                                   ctx(9, der_str(client_realm)), ctx(10, principal(2, {"TERMSRV", "x"}))}));
+      *reply = frame(cat({Bytes{0x03, 0x00}, e}));
+      return true;
+    }
+    Node au;
+    if (auth->get(0)->integer() != session.etype || !open_sealed(session, 11, auth->get(2)->value, &plain) || !parse(plain, &au) || au.tag != 0x62) return fail("authenticator");
+    const Node& f = au.sub[0];
+    if (!f.get(1) || f.get(1)->text() != client_realm || joined(names_of(f.get(2))) != client) return fail("authenticator client");
+    // RFC 4121 4.1.1: cksumtype 0x8003, Lgth 16, Bnd, Flags.
+    const Node* ck = f.get(3);
+    if (!ck || !ck->get(0) || ck->get(0)->integer() != 0x8003 || !ck->get(1)) return fail("no GSS checksum");
+    const Bytes& c = ck->get(1)->value;
+    if (c.size() < 24 || c[0] != 16 || c[1] || c[2] || c[3]) return fail("GSS checksum length");
+    for (int i = 4; i < 20; ++i)
+      if (c[i]) return fail("channel bindings");
+    checksum_flags = uint32_t(c[20]) | uint32_t(c[21]) << 8 | uint32_t(c[22]) << 16 | uint32_t(c[23]) << 24;
+    if (checksum_flags & 1) return fail("delegation asked for");
+    if (c.size() != 24) return fail("GSS checksum extensions");
+    const int64_t ctime = f.get(5) ? f.get(5)->time() : -1;
+    const int64_t cusec = f.get(4) ? f.get(4)->integer() : -1;
+    if (ctime < now - 300 || ctime > now + 300) return fail("authenticator time");
+    if (!key_from(f.get(6), &initiator_subkey)) return fail("no initiator subkey");
+    if (!f.get(7)) return fail("no sequence number");
+    recv_seq = uint64_t(f.get(7)->integer());
+    rc4 = session.etype == 23;
+    // The AP-REP: EncAPRepPart [APPLICATION 27] { ctime, cusec, subkey, seq-number } with the session key (usage 12).
+    send_seq = 0x12345678 & 0x7FFFFFFF;
+    acceptor_subkey = send_subkey;
+    context_key = send_subkey ? make_key(session.etype, random) : initiator_subkey;
+    Bytes part = cat({ctx(0, der_time(ctime)), ctx(1, der_int(cusec))});
+    if (send_subkey) part = cat({part, ctx(2, key_der(context_key))});
+    part = app(27, tlv(0x30, cat({part, ctx(3, der_int(int64_t(send_seq)))})));
+    const Bytes rep = app(15, seq({ctx(0, der_int(5)), ctx(1, der_int(15)), ctx(2, encrypted(session.etype, seal(session, 12, part, random)))}));
+    *reply = frame(cat({Bytes{0x02, 0x00}, rep}));
+    return true;
+  }
+  bool fail(const char* reason) {
+    why = reason;
+    return false;
+  }
+
+  // CFX (RFC 4121 4.2.6).
+  static void be64(Bytes& b, size_t at, uint64_t v) {
+    for (int i = 0; i < 8; ++i) b[at + i] = uint8_t(v >> (56 - 8 * i));
+  }
+  static uint64_t get64(const Bytes& b, size_t at) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v = v << 8 | b[at + i];
+    return v;
+  }
+  static void rotate_right(Bytes& b, size_t at, size_t count) {
+    const size_t n = b.size() - at;
+    if (!n) return;
+    count %= n;
+    Bytes copy(b.begin() + at, b.end());
+    for (size_t i = 0; i < n; ++i) b[at + (i + count) % n] = copy[i];
+  }
+  uint8_t flags(bool sealed) const { return uint8_t(1 | (sealed ? 2 : 0) | (acceptor_subkey ? 4 : 0)); }
+  int32_t cksum() const { return network::kerberos::checksum_type_for(context_key.etype); }
+
+  Bytes wrap(const Bytes& message) {
+    if (rc4) return wrap_rc4(message);
+    Bytes header{0x05, 0x04, flags(true), 0xFF, uint8_t(ec >> 8), uint8_t(ec), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    be64(header, 8, send_seq++);
+    const Bytes plain = cat({message, Bytes(ec, 0xEE), header});
+    const Bytes e = seal(context_key, 22, plain, random);
+    const uint16_t rrc = 28;
+    header[6] = 0;
+    header[7] = rrc;
+    Bytes token = cat({header, e});
+    rotate_right(token, 16, windows_rotation ? rrc + ec : rrc);
+    return token;
+  }
+  bool unwrap(const Bytes& token, Bytes* message) {
+    if (rc4) return unwrap_rc4(token, message);
+    if (token.size() < 16 || token[0] != 0x05 || token[1] != 0x04 || token[3] != 0xFF) return fail("not a Wrap token");
+    const uint8_t want = uint8_t(2 | (acceptor_subkey ? 4 : 0));
+    if (token[2] != want) return fail("Wrap flags");
+    const size_t ec_in = size_t(token[4]) << 8 | token[5], rrc = size_t(token[6]) << 8 | token[7];
+    Bytes body(token.begin() + 16, token.end());
+    // left by RRC
+    if (!body.empty()) {
+      Bytes copy = body;
+      for (size_t i = 0; i < body.size(); ++i) body[i] = copy[(i + rrc) % body.size()];
+    }
+    Bytes plain;
+    if (!open_sealed(context_key, 24, body, &plain) || plain.size() < 16 + ec_in) return fail("Wrap decryption");
+    Bytes copy(plain.end() - 16, plain.end()), header(token.begin(), token.begin() + 16);
+    header[6] = header[7] = 0;
+    if (copy != header) return fail("Wrap header copy");
+    if (get64(token, 8) != recv_seq) return fail("Wrap sequence");
+    ++recv_seq;
+    message->assign(plain.begin(), plain.end() - 16 - ec_in);
+    return true;
+  }
+  Bytes mic(const Bytes& message) {
+    if (rc4) return mic_rc4(message);
+    Bytes header{0x04, 0x04, uint8_t(1 | (acceptor_subkey ? 4 : 0)), 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0};
+    be64(header, 8, send_seq++);
+    MallocAllocator a;
+    uint8_t sum[24];
+    if (!network::kerberos::make_checksum(a, context_key, cksum(), 23, view(cat({message, header})), sum)) return {};
+    return cat({header, Bytes(sum, sum + network::kerberos::checksum_size(cksum()))});
+  }
+  bool verify_mic(const Bytes& message, const Bytes& token) {
+    if (rc4) return verify_mic_rc4(message, token);
+    if (token.size() < 16 || token[0] != 0x04 || token[1] != 0x04 || token[2] != uint8_t(acceptor_subkey ? 4 : 0)) return fail("MIC header");
+    MallocAllocator a;
+    const Bytes header(token.begin(), token.begin() + 16), sum(token.begin() + 16, token.end());
+    if (!network::kerberos::verify_checksum(a, context_key, cksum(), 25, view(cat({message, header})), view(sum))) return fail("MIC checksum");
+    if (get64(token, 8) != recv_seq) return fail("MIC sequence");
+    ++recv_seq;
+    return true;
+  }
+
+  // RFC 4757 7.2 and 7.3 (the rc4-hmac GSS tokens). The context key is the session key or a subkey of the same type.
+  static void hmac_md5(const Bytes& key, const Bytes& data, uint8_t out[16]) { crypto::hmac(crypto::HashKind::Md5, view(key), view(data), out); }
+  Bytes rc4_cksum(uint32_t usage, const Bytes& header8, const Bytes& rest) const {
+    uint8_t ksign[16], md5[16], mac[16];
+    static const char kSig[] = "signaturekey";
+    hmac_md5(bytes(context_key.view()), Bytes(kSig, kSig + 13), ksign);
+    crypto::Hasher h(crypto::HashKind::Md5);
+    const Bytes all = cat({Bytes{uint8_t(usage), 0, 0, 0}, header8, rest});
+    h.update(view(all));
+    h.finish(md5);
+    hmac_md5(Bytes(ksign, ksign + 16), Bytes(md5, md5 + 16), mac);
+    return Bytes(mac, mac + 8);
+  }
+  static Bytes rc4_apply(const Bytes& key, const Bytes& data) {
+    crypto::Rc4 r;
+    Bytes out = data;
+    if (!r.set_key(view(key))) abort();
+    r.apply(ByteView(out.data(), out.size()));
+    return out;
+  }
+  Bytes derive(const Bytes& key, const Bytes& data) const {
+    uint8_t t[16], o[16];
+    hmac_md5(key, Bytes{0, 0, 0, 0}, t);
+    hmac_md5(Bytes(t, t + 16), data, o);
+    return Bytes(o, o + 16);
+  }
+  Bytes seq_plain(uint64_t n, bool from_acceptor) const {
+    const uint8_t d = from_acceptor ? 0xFF : 0x00;
+    return Bytes{uint8_t(n >> 24), uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n), d, d, d, d};
+  }
+  Bytes klocal() const {
+    Bytes k = bytes(context_key.view());
+    for (uint8_t& b : k) b ^= 0xF0;
+    return k;
+  }
+  Bytes wrap_rc4(const Bytes& message) {
+    const Bytes header{0x02, 0x01, 0x11, 0x00, 0x10, 0x00, 0xFF, 0xFF};
+    const Bytes conf{1, 2, 3, 4, 5, 6, 7, 8}, data = cat({message, Bytes{1}});
+    const Bytes sum = rc4_cksum(13, header, cat({conf, data}));
+    const Bytes sp = seq_plain(send_seq++, true);
+    const Bytes kcrypt = derive(klocal(), Bytes(sp.begin(), sp.begin() + 4));
+    const Bytes sealed = rc4_apply(kcrypt, cat({conf, data}));
+    const Bytes snd = rc4_apply(derive(bytes(context_key.view()), sum), sp);
+    return frame(cat({header, snd, sum, sealed}));
+  }
+  bool unwrap_rc4(const Bytes& token, Bytes* message) {
+    Bytes inner;
+    if (!unframe(token, &inner) || inner.size() < 33) return fail("rc4 Wrap framing");
+    const Bytes header(inner.begin(), inner.begin() + 8), snd(inner.begin() + 8, inner.begin() + 16), sum(inner.begin() + 16, inner.begin() + 24);
+    if (header != Bytes{0x02, 0x01, 0x11, 0x00, 0x10, 0x00, 0xFF, 0xFF}) return fail("rc4 Wrap header");
+    const Bytes sp = rc4_apply(derive(bytes(context_key.view()), sum), snd);
+    if (sp != seq_plain(recv_seq, false)) return fail("rc4 Wrap sequence");
+    const Bytes kcrypt = derive(klocal(), Bytes(sp.begin(), sp.begin() + 4));
+    const Bytes plain = rc4_apply(kcrypt, Bytes(inner.begin() + 24, inner.end()));
+    if (rc4_cksum(13, header, plain) != sum) return fail("rc4 Wrap checksum");
+    const uint8_t pad = plain.back();
+    if (pad < 1 || pad > 8 || plain.size() < 8 + size_t(pad)) return fail("rc4 Wrap padding");
+    ++recv_seq;
+    message->assign(plain.begin() + 8, plain.end() - pad);
+    return true;
+  }
+  Bytes mic_rc4(const Bytes& message) {
+    const Bytes header{0x01, 0x01, 0x11, 0x00, 0xFF, 0xFF, 0xFF, 0xFF};
+    const Bytes sum = rc4_cksum(15, header, message);
+    const Bytes snd = rc4_apply(derive(bytes(context_key.view()), sum), seq_plain(send_seq++, true));
+    return frame(cat({header, snd, sum}));
+  }
+  bool verify_mic_rc4(const Bytes& message, const Bytes& token) {
+    Bytes inner;
+    if (!unframe(token, &inner) || inner.size() != 24) return fail("rc4 MIC framing");
+    const Bytes header(inner.begin(), inner.begin() + 8), snd(inner.begin() + 8, inner.begin() + 16), sum(inner.begin() + 16, inner.end());
+    if (header != Bytes{0x01, 0x01, 0x11, 0x00, 0xFF, 0xFF, 0xFF, 0xFF} || rc4_cksum(15, header, message) != sum) return fail("rc4 MIC checksum");
+    if (rc4_apply(derive(bytes(context_key.view()), sum), snd) != seq_plain(recv_seq, false)) return fail("rc4 MIC sequence");
+    ++recv_seq;
+    return true;
+  }
+};
+
+// A domain for the tests: CORP.EXAMPLE.COM (its KDC dc1.corp.example.com, by SRV over TCP) with the users alice (aes256), carol (aes128 with
+// a salt and 4096 iterations), dave (rc4-hmac), erin (aes256-sha384) and the server TERMSRV/rdp.corp.example.com.
+struct TestDomain {
+  FakeKdc kdc;
+  FakeTransport transport;
+  ScriptRandom random;
+  Key termsrv;
+  explicit TestDomain(int32_t service_etype = 18) {
+    kdc.realm = "CORP.EXAMPLE.COM";
+    kdc.krbtgt = make_key(18, kdc.random);
+    auto add = [&](const std::string& name, const std::string& password, int32_t etype, const std::string& salt = "", Bytes params = {}) {
+      FakeKdc::User u;
+      u.name = name;
+      u.password = password;
+      u.etype = etype;
+      u.salt = salt;
+      u.s2kparams = params;
+      kdc.users[name] = u;
+      kdc.upns[name + "@corp.example.com"] = name;
+    };
+    add("alice", "S3cret!", 18);
+    add("carol", "pässwörd", 17, "CORP.EXAMPLE.COMhostcarol", {0, 0, 0x10, 0});
+    add("dave", "rc4 password", 23);
+    add("erin", "sha2 password", 20);
+    termsrv = make_key(service_etype, kdc.random);
+    kdc.services["TERMSRV/rdp.corp.example.com"] = termsrv;
+    transport.srv["_kerberos._tcp.corp.example.com"] = {{"dc1.corp.example.com", 88}};
+    transport.kdcs["dc1.corp.example.com:88"] = &kdc;
+  }
+};
+
+}  // namespace krb_test
