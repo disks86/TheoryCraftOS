@@ -84,6 +84,17 @@ struct Key {
 // Checks a checksum in constant time.
 [[nodiscard]] bool verify_checksum(allocators::IAllocator& allocator, const Key& key, int32_t type, uint32_t usage, ConstByteView data, ConstByteView checksum);
 
+// The RFC 3961 pseudo-random function of a key: prf_size(etype) bytes of `input` into `out` (room for 48). aes-sha1: AES of the first block of
+// SHA-1(input) under DK(key, "prf") (RFC 3962 6); aes-sha2: KDF-HMAC-SHA2(key, "prf", input) (RFC 8009 5); rc4-hmac: HMAC-SHA1(key, input),
+// as MIT and Windows compute it (RFC 4757 defines none).
+uint32_t prf_size(int32_t etype);
+[[nodiscard]] bool prf(const Key& key, ConstByteView input, uint8_t out[48]);
+// PRF+ (RFC 6113 5.1): prf(key, 1 | input) | prf(key, 2 | input) | ... cut to out.size() bytes (at most 255 rounds).
+[[nodiscard]] bool prf_plus(const Key& key, ConstByteView input, ByteView out);
+// KRB-FX-CF2 (RFC 6113 5.1): random-to-key(PRF+(k1, pepper1) ^ PRF+(k2, pepper2)), a key of k1's type. FAST makes its armor key, the challenge
+// keys of encrypted challenge and the strengthened reply key with it.
+[[nodiscard]] bool fx_cf2(const Key& k1, const Key& k2, StringView pepper1, StringView pepper2, Key* out);
+
 // --- Pieces, public for the tests
 // n-fold (RFC 3961 5.1) of `in` to out.size() bytes.
 void nfold(ConstByteView in, ByteView out);

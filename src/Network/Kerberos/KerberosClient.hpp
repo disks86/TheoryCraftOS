@@ -24,13 +24,25 @@
 // length) or UDP, and a UDP answer that would not fit (KRB_ERR_RESPONSE_TOO_BIG) is asked for again over TCP. Tickets are kept in a
 // TicketCache in memory, never in files.
 //
+// Armoring (FAST, RFC 6113): a KDC that offers PA-FX-FAST is asked inside the armor when a ticket-granting ticket of its realm is there to
+// armor with (FX_FAST_ARMOR_AP_REQUEST: the IArmorSource's - a machine's TGT, or later the anonymous one of PKINIT, RFC 8062 - else one in the
+// cache); the pre-authentication inside is encrypted challenge (PA-ENCRYPTED-CHALLENGE, RFC 6113 5.4.6, with the KDC's own challenge checked)
+// or PA-ENC-TIMESTAMP, the cookie (PA-FX-COOKIE) goes back unchanged, errors come in PA-FX-ERROR, the reply key is strengthened as the
+// KrbFastResponse says and its finished checksum over the ticket is checked. TGS requests with a TGT from a KDC that does FAST are armored by
+// the TGT itself (an authenticator subkey, RFC 6113 5.4.1.1). Windows' PA-PAC-OPTIONS (claims) goes with armored requests. A KDC that will
+// only take armored requests and no armor at hand: ArmorRequired. Without FAST, PA-ENC-TIMESTAMP as before.
+//
+// Changing a password (change_password()): a ticket for kadmin/changepw from an AS exchange with the old password (which a KDC gives for an
+// expired one), then the kpasswd request (Kpasswd.hpp: version 1, and RFC 3244's 0xFF80 when the server does not know version 1) to the
+// _kpasswd._tcp / _kpasswd._udp SRV records' servers (else the domain's name) on port 464, the AP-REP checked and the result decoded.
+//
 //   TicketCache cache(allocator);
 //   KerberosClient client(allocator, transport, random, cache, clock, context);
 //   Credential ticket(allocator);
 //   KrbStatus s = client.get_ticket({"alice@corp.example.com", "", password, "rdp.corp.example.com"}, "TERMSRV/rdp.corp.example.com", &ticket);
 #pragma once
 #include "Network/Dns/IDnsResolver.hpp"
-#include "Network/Kerberos/KerberosMessages.hpp"
+#include "Network/Kerberos/Kpasswd.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
 
@@ -45,6 +57,11 @@ class IKdcTransport {
   // `request` already has its four-byte length in front; the answer is read until tcp_message_size() says it is whole. False if the KDC
   // could not be reached or did not answer in time.
   virtual bool exchange(StringView host, uint16_t port, bool tcp, ConstByteView request, ByteBuffer* reply) = 0;
+  // For a request that names this machine's address (kpasswd's KRB-PRIV, RFC 4120 5.7.1): `build` makes the request (framed as exchange()
+  // takes it) once the address the request leaves from is known (4 bytes for IPv4, 16 for IPv6, empty if it is not known), then it is sent as
+  // exchange() sends it. This default knows no address.
+  using BuildRequest = bool (*)(void* context, ConstByteView local_address, ByteBuffer* request);
+  virtual bool exchange_built(StringView host, uint16_t port, bool tcp, BuildRequest build, void* context, ByteBuffer* reply);
 
  protected:
   ~IKdcTransport() = default;
@@ -70,7 +87,19 @@ struct Credential {
   String server_realm;
   uint64_t endtime = 0;
   uint32_t flags = 0;
+  bool fast = false;             // a TGT from a KDC that does FAST: TGS requests with it are armored
   [[nodiscard]] bool assign(const Credential& other);
+};
+
+// Where armor tickets come from (RFC 6113 5.4.1.1): a ticket-granting ticket of the realm that is not the user's own - the machine's, when it
+// is joined to the domain, or an anonymous one from PKINIT (RFC 8062). Called on the thread that signs in.
+class IArmorSource {
+ public:
+  // A TGT of `realm` into `out` (with its session key); false if there is none.
+  virtual bool armor_ticket(StringView realm, Credential* out) = 0;
+
+ protected:
+  ~IArmorSource() = default;
 };
 
 // The tickets of one session, in memory. Not thread-safe: one session's thread uses it.
@@ -86,6 +115,8 @@ class TicketCache {
   const Credential* find(StringView identity, StringView server, StringView server_realm, uint64_t now) const;
   // The identity's ticket-granting ticket for its own realm.
   const Credential* find_tgt(StringView identity, uint64_t now) const;
+  // Any identity's TGT for `realm` (its own realm's), to armor another's request with.
+  const Credential* find_realm_tgt(StringView realm, uint64_t now) const;
   [[nodiscard]] bool store(StringView identity, const Credential& credential);
   // Forgets the tickets of `identity` (its password was refused, or changed).
   void forget(StringView identity);
@@ -121,6 +152,20 @@ enum class KrbStatus : uint8_t {
   KdcError,           // another KRB-ERROR (error_code())
   Malformed,          // the KDC's answer is not a valid message
   OutOfMemory,
+  ArmorRequired,      // the KDC takes only armored (FAST) requests and there is no ticket to armor with (no machine TGT, no PKINIT)
+  PasswordRejected,   // change_password(): the password service refused the new password (the outcome says why)
+  NoPasswordService,  // change_password(): no password service (kpasswd) of the realm answered
+};
+
+// What a password change came to.
+struct PasswordChangeOutcome {
+  explicit PasswordChangeOutcome(allocators::IAllocator& allocator) : message(allocator) {}
+  bool answered = false;   // the password service answered (code and message are its)
+  uint16_t code = 0;       // kpasswd::kSuccess, kSoftError...
+  uint16_t version = 0;    // the protocol version that was answered
+  bool has_policy = false;
+  PasswordPolicy policy;
+  String message;          // describe_kpasswd_result()'s words
 };
 const char* krb_status_name(KrbStatus status);
 
@@ -140,6 +185,12 @@ class KerberosClient {
 
   // A ticket for `service` (e.g. "TERMSRV/rdp.corp.example.com") for the identity, copied into `out`.
   KrbStatus get_ticket(const KerberosIdentity& identity, StringView service, Credential* out);
+  // Changes the identity's password (identity.password the old one) to `new_password` through the realm's password service. Ok when it was
+  // changed (the identity's cached tickets are forgotten: sign in again with the new password); PasswordRejected with the server's reasons
+  // in `outcome`; NoPasswordService when none answered; the AS exchange's errors (WrongPassword for a wrong old password...).
+  KrbStatus change_password(const KerberosIdentity& identity, StringView new_password, PasswordChangeOutcome* outcome);
+  // Where armor tickets come from besides the cache (null: none). Must outlive the client.
+  void set_armor_source(IArmorSource* source) { armor_source_ = source; }
 
   // The last KRB-ERROR's code and the NTSTATUS Windows put in it (0 if none).
   int32_t error_code() const { return error_code_; }
@@ -161,13 +212,21 @@ class KerberosClient {
   static bool kdc_domain(StringView realm, StringView host, String* out);
 
  private:
-  KrbStatus as_exchange(String& realm, const PrincipalName& cname, StringView password, StringView host, Credential* tgt);
+  struct FastArmor;
+  struct KpasswdRequest;
+  // The AS exchange for `service` ("kadmin/changepw"; empty: krbtgt/REALM) with the password.
+  KrbStatus as_exchange(String& realm, const PrincipalName& cname, StringView password, StringView host, StringView service, Credential* out);
   KrbStatus tgs_exchange(const Credential& tgt, const PrincipalName& sname, StringView host, Credential* out, bool* referral);
+  // An armor of `realm` for an AS-REQ: an AP-REQ with an armor TGT and a fresh subkey, and the armor key from both. False if there is no TGT.
+  bool make_armor(StringView realm, FastArmor* out);
   // Sends a request to a KDC of `realm`; the answer (unframed) into `reply`. NoKdc if none answered.
   KrbStatus send(StringView realm, StringView host, ConstByteView request, ByteBuffer* reply);
   bool try_kdc(StringView target, uint16_t port, bool tcp, ConstByteView request, ByteBuffer* reply);
+  // One kpasswd exchange with the realm's password service (each server in turn); the answer (unframed) into `reply`.
+  KrbStatus send_kpasswd(StringView realm, StringView host, KpasswdRequest& request, ByteBuffer* reply);
   KrbStatus from_error(const KrbError& error);
   uint32_t nonce();
+  uint32_t usec();
 
   allocators::IAllocator& allocator_;
   IKdcTransport& transport_;
@@ -175,6 +234,7 @@ class KerberosClient {
   TicketCache& cache_;
   uint64_t (*unix_now_)(void*);
   void* context_;
+  IArmorSource* armor_source_ = nullptr;
   int32_t error_code_ = 0;
   uint32_t ntstatus_ = 0;
 };

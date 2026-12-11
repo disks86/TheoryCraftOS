@@ -41,7 +41,7 @@ spirv_host() {
   fi
 }
 # The Kerberos library without its way onto the machine's network (ServerKdcTransport, which the RDP tests link).
-kerberos_src="src/Network/Kerberos/Der.cpp src/Network/Kerberos/Gss.cpp src/Network/Kerberos/KerberosClient.cpp src/Network/Kerberos/KerberosCrypto.cpp src/Network/Kerberos/KerberosMessages.cpp"
+kerberos_src="src/Network/Kerberos/Der.cpp src/Network/Kerberos/Gss.cpp src/Network/Kerberos/KerberosClient.cpp src/Network/Kerberos/KerberosCrypto.cpp src/Network/Kerberos/KerberosMessages.cpp src/Network/Kerberos/KerberosFast.cpp src/Network/Kerberos/Kpasswd.cpp"
 # Remote Desktop (src/Desktop/RemoteDesktop.cpp, in src/Desktop/*.cpp): the RDP and VNC sessions and the TLS client they stand on (the codecs and
 # src/Crypto come with $media).
 remote_src="src/Network/RemoteDesktop/*.cpp src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp src/Network/RemoteDesktop/Vnc/*.cpp src/Network/Smb/Ntlm.cpp src/Network/PhysicalRoute.cpp \

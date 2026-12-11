@@ -215,6 +215,8 @@ add_executable(BOOTX64
   src/Network/Kerberos/KerberosClient.cpp
   src/Network/Kerberos/KerberosCrypto.cpp
   src/Network/Kerberos/KerberosMessages.cpp
+  src/Network/Kerberos/KerberosFast.cpp
+  src/Network/Kerberos/Kpasswd.cpp
   src/Network/Kerberos/ServerKdcTransport.cpp
   src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp
   src/Network/RemoteDesktop/Rdp/RdpChannels.cpp

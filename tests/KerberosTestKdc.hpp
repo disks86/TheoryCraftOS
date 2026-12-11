@@ -28,6 +28,7 @@
 #pragma once
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <functional>
 #include <initializer_list>
 #include <map>
@@ -265,8 +266,33 @@ inline bool key_from(const Node* n, Key* out) {
 // --- The KDC ---
 
 namespace kerr {
-constexpr int kCPrincipalUnknown = 6, kSPrincipalUnknown = 7, kEtypeNoSupp = 14, kClientRevoked = 18, kPreauthFailed = 24, kPreauthRequired = 25,
-              kBadIntegrity = 31, kSkew = 37, kModified = 41, kResponseTooBig = 52, kGeneric = 60, kWrongRealm = 68;
+constexpr int kCPrincipalUnknown = 6, kSPrincipalUnknown = 7, kPolicy = 12, kEtypeNoSupp = 14, kClientRevoked = 18, kKeyExpired = 23, kPreauthFailed = 24,
+              kPreauthRequired = 25, kBadIntegrity = 31, kSkew = 37, kModified = 41, kResponseTooBig = 52, kGeneric = 60, kWrongRealm = 68,
+              kPreauthExpired = 90, kMorePreauthDataRequired = 91;
+}
+namespace kpa {   // PA-DATA types
+constexpr int kTgsReq = 1, kEncTimestamp = 2, kPkAsReq = 16, kEtypeInfo2 = 19, kPacRequest = 128, kFxCookie = 133, kFxFast = 136, kFxError = 137,
+              kEncryptedChallenge = 138, kPacOptions = 167;
+}
+
+inline Key cf2(const Key& a, const Key& b, const char* p1, const char* p2) {
+  Key k;
+  if (!network::kerberos::fx_cf2(a, b, p1, p2, &k)) abort();
+  return k;
+}
+inline Bytes pa_item(int type, const Bytes& value) { return seq({ctx(1, der_int(type)), ctx(2, der_oct(value))}); }
+inline Bytes pa_list(const std::vector<Bytes>& items) {
+  Bytes all;
+  for (const Bytes& i : items) all = cat({all, i});
+  return tlv(0x30, all);
+}
+inline Bytes checksum_der(int32_t type, const Bytes& value) { return seq({ctx(0, der_int(type)), ctx(1, der_oct(value))}); }
+inline Bytes make_sum(const Key& key, uint32_t usage, const Bytes& data) {
+  MallocAllocator a;
+  uint8_t sum[24];
+  const int32_t type = network::kerberos::checksum_type_for(key.etype);
+  if (!network::kerberos::make_checksum(a, key, type, usage, view(data), sum)) abort();
+  return Bytes(sum, sum + network::kerberos::checksum_size(type));
 }
 
 struct FakeKdc {
@@ -282,28 +308,76 @@ struct FakeKdc {
   std::map<std::string, User> users;                    // by name ("alice")
   std::map<std::string, std::string> upns;              // "alice@corp.example.com" -> "alice"
   std::map<std::string, std::string> upn_realms;        // a UPN suffix of another realm -> that realm (KDC_ERR_WRONG_REALM)
-  std::map<std::string, Key> services;                  // "TERMSRV/rdp.corp.example.com" -> its key
+  std::map<std::string, Key> services;                  // "TERMSRV/rdp.corp.example.com" -> its key ("kadmin/changepw" for the password service)
   std::map<std::string, std::pair<std::string, Key>> referral_suffixes;   // host suffix -> the realm and the cross-realm key krbtgt/THAT@THIS
   std::map<std::string, Key> trusted;                   // realm -> the key of krbtgt/THIS@realm (cross-realm TGTs from it)
   bool require_preauth = true, preauth_ntstatus = true, always_skew = false;
   int64_t now = 1700000000, skew = 300;
   size_t udp_limit = 1400;
   ScriptRandom random;
+  // FAST (RFC 6113).
+  bool fast = false;              // offers PA-FX-FAST and answers armored requests
+  bool require_fast = false;      // refuses unarmored AS requests (PREAUTH_REQUIRED offering only PA-FX-FAST)
+  bool policy_unarmored = false;  // ... with KDC_ERR_POLICY instead
+  bool fast_challenge = true;     // inside the armor: PA-ENCRYPTED-CHALLENGE (else PA-ENC-TIMESTAMP)
+  bool send_cookie = true;        // PA-FX-COOKIE with PREAUTH_REQUIRED inside the armor
+  bool strengthen = true;         // a strengthen key with the AS-REP (always with a TGS-REP and with encrypted challenge)
+  int expire_cookie = 0;          // answer this many armored pre-authenticated requests with KDC_ERR_PREAUTH_EXPIRED
+  int fast_damage = 0;            // 1 finished checksum wrong, 2 nonce wrong, 3 no KDC challenge, 4 KDC challenge wrong, 5 no strengthen key,
+                                  // 6 errors outside the armor, 7 the KDC challenge's time an hour off
   // What was seen.
   int as_requests = 0, tgs_requests = 0, preauth_accepted = 0;
-  bool saw_pac_request = false;
+  int fast_as = 0, fast_tgs = 0, challenges = 0, cookies_returned = 0;
+  bool saw_pac_request = false, saw_pac_options = false;
+  std::string armor_client;       // the client of the last armor ticket
   uint32_t last_options = 0;
   std::vector<int64_t> last_etypes;
   int last_error = 0;
   std::string last_service;
 
+  // The armor of the request being answered (errors and replies go back inside it).
+  struct Fast {
+    bool active = false;
+    Key armor_key;
+    int64_t nonce = 0;
+  };
+  Fast cur;
+  std::string issued_cookie;
+  int cookie_serial = 0;
+
+  // The error, wrapped in the armor when the request was armored (RFC 6113 5.4.4): PA-FX-ERROR with the error (no e-data) and the METHOD-DATA
+  // items in the KrbFastResponse; the outer error the same, its e-data only PA-FX-FAST.
   Bytes error(int code, const std::string& crealm = "", const Bytes& edata = {}, const std::string& e_realm = "") {
     last_error = code;
+    if (cur.active && fast_damage != 6) {
+      std::vector<Bytes> items{pa_item(kpa::kFxError, plain_error(code, crealm, {}, e_realm))};
+      Node md;
+      if (!edata.empty() && parse(edata, &md) && md.tag == 0x30 && !md.sub.empty() && md.sub[0].tag == 0x30 && md.sub[0].get(1))
+        for (const Node& item : md.sub) items.push_back(item.raw);
+      return plain_error(code, crealm, pa_list({pa_item(kpa::kFxFast, fast_reply(items, {}, false, {}))}), e_realm);
+    }
+    return plain_error(code, crealm, edata, e_realm);
+  }
+  Bytes plain_error(int code, const std::string& crealm, const Bytes& edata, const std::string& e_realm) {
     Bytes body = cat({ctx(0, der_int(5)), ctx(1, der_int(30)), ctx(4, der_time(now)), ctx(5, der_int(0)), ctx(6, der_int(code))});
     if (!crealm.empty()) body = cat({body, ctx(7, der_str(crealm))});
     body = cat({body, ctx(9, der_str(e_realm.empty() ? realm : e_realm)), ctx(10, principal(2, {"krbtgt", realm}))});
     if (!edata.empty()) body = cat({body, ctx(12, der_oct(edata))});
     return app(30, tlv(0x30, body));
+  }
+  // PA-FX-FAST-REPLY: [0] KrbFastArmoredRep { [0] EncryptedData of KrbFastResponse { padata, strengthen-key, finished, nonce } (usage 52) }.
+  Bytes fast_reply(const std::vector<Bytes>& padata, const Bytes& strengthen_key, bool with_finished, const Bytes& finished) {
+    Bytes response = ctx(0, pa_list(padata));
+    if (!strengthen_key.empty()) response = cat({response, ctx(1, strengthen_key)});
+    if (with_finished) response = cat({response, ctx(2, finished)});
+    response = tlv(0x30, cat({response, ctx(3, der_int(cur.nonce + (fast_damage == 2 ? 1 : 0)))}));
+    return ctx(0, seq({ctx(0, encrypted(cur.armor_key.etype, seal(cur.armor_key, 52, response, random)))}));
+  }
+  // KrbFastFinished { timestamp, usec, crealm, cname, ticket-checksum (armor key, usage 53) }.
+  Bytes finished(const std::string& crealm, const Bytes& cname, const Bytes& ticket_der) {
+    Bytes sum = make_sum(cur.armor_key, 53, ticket_der);
+    if (fast_damage == 1) sum[0] ^= 1;
+    return seq({ctx(0, der_time(now)), ctx(1, der_int(0)), ctx(2, der_str(crealm)), ctx(3, cname), ctx(4, checksum_der(network::kerberos::checksum_type_for(cur.armor_key.etype), sum))});
   }
   // KERB-ERROR-DATA { data-type 3 (KERB_ERR_TYPE_EXTENDED), data-value: NTSTATUS, reserved, flags (little-endian) }
   static Bytes ntstatus_edata(uint32_t status) {
@@ -331,6 +405,12 @@ struct FakeKdc {
   }
 
   Bytes handle(const Bytes& request) {
+    cur = Fast();
+    Bytes answer = dispatch(request);
+    cur = Fast();
+    return answer;
+  }
+  Bytes dispatch(const Bytes& request) {
     Node msg;
     if (!parse(request, &msg) || msg.sub.size() != 1) return error(kerr::kGeneric);
     const Node& body = msg.sub[0];
@@ -343,8 +423,7 @@ struct FakeKdc {
     return error(kerr::kGeneric);
   }
 
-  const Node* padata(const Node& body, int type) {
-    const Node* list = body.get(3);
+  static const Node* pa_in(const Node* list, int type) {
     if (!list) return nullptr;
     for (const Node& p : list->sub) {
       const Node* t = p.get(1);
@@ -352,9 +431,113 @@ struct FakeKdc {
     }
     return nullptr;
   }
+  const Node* padata(const Node& body, int type) { return pa_in(body.get(3), type); }
 
-  Bytes as(const Node& body, const Node& req) {
+  // An AP-REQ (armor or PA-TGS-REQ): the ticket opened with krbtgt (or a trusted realm's key), the authenticator with its session key.
+  struct ApReq {
+    Key session, subkey;
+    bool has_subkey = false;
+    std::string crealm, client;
+    std::vector<std::string> cname;
+    Node authenticator;   // the Authenticator's SEQUENCE
+    int64_t ctime = -1;
+  };
+  bool open_ap_req(const Bytes& der, uint32_t usage, ApReq* out, int* code) {
+    Node apreq;
+    *code = kerr::kGeneric;
+    if (!parse(der, &apreq) || apreq.tag != 0x6E || apreq.sub.size() != 1) return false;
+    const Node& a = apreq.sub[0];
+    const Node* tk = a.get(3);
+    const Node* auth = a.get(4);
+    if (!tk || tk->tag != 0x61 || tk->sub.size() != 1 || !auth) return false;
+    const Node& t = tk->sub[0];
+    const std::vector<std::string> tsn = names_of(t.get(2));
+    const Node* tenc = t.get(3);
+    *code = kerr::kSPrincipalUnknown;
+    if (tsn.size() != 2 || tsn[0] != "krbtgt" || upper(tsn[1]) != realm || !tenc || !tenc->get(2)) return false;
+    const std::string issuer = upper(t.get(1) ? t.get(1)->text() : "");
+    Key tkey = krbtgt;
+    if (issuer != realm) {
+      auto tr = trusted.find(issuer);
+      *code = kerr::kGeneric;
+      if (tr == trusted.end()) return false;
+      tkey = tr->second;
+    }
+    Bytes plain;
+    Node etp;
+    *code = kerr::kBadIntegrity;
+    if (!open_sealed(tkey, 2, tenc->get(2)->value, &plain) || !parse(plain, &etp) || etp.tag != 0x63 || etp.sub.size() != 1) return false;
+    if (!key_from(etp.sub[0].get(1), &out->session)) return false;
+    out->crealm = etp.sub[0].get(2) ? etp.sub[0].get(2)->text() : "";
+    out->cname = names_of(etp.sub[0].get(3));
+    out->client = joined(out->cname);
+    Node aed, au;
+    if (!parse(auth->raw, &aed) || !aed.get(2) || !open_sealed(out->session, usage, aed.get(2)->value, &plain) || !parse(plain, &au) || au.tag != 0x62 ||
+        au.sub.size() != 1)
+      return false;
+    out->authenticator = au.sub[0];
+    const Node& af = out->authenticator;
+    if (!af.get(1) || af.get(1)->text() != out->crealm || names_of(af.get(2)) != out->cname) return false;
+    out->has_subkey = af.get(6) && key_from(af.get(6), &out->subkey);
+    out->ctime = af.get(5) ? af.get(5)->time() : -1;
+    *code = kerr::kSkew;
+    if (out->ctime < now - skew || out->ctime > now + skew) return false;
+    return true;
+  }
+
+  // PA-FX-FAST-REQUEST [0] KrbFastArmoredReq { armor [0] OPTIONAL, req-checksum [1], enc-fast-req [2] }: checks the checksum of `checksummed`
+  // (usage 50) and opens the KrbFastReq (usage 51) into `inner`. `armor_key` set already for a TGS-REQ; from the AP-REQ armor for an AS-REQ.
+  bool open_fast(const Node& fx, const Bytes& checksummed, bool tgs, Node* inner, int* code) {
+    Node outer;
+    *code = kerr::kGeneric;
+    if (!parse(fx.value, &outer) || outer.tag != 0xA0 || outer.sub.size() != 1) return false;
+    const Node& armored = outer.sub[0];
+    const Node* armor = armored.get(0);
+    const Node* ck = armored.get(1);
+    const Node* enc = armored.get(2);
+    if (!ck || !enc || !enc->get(2)) return false;
+    if (tgs) {
+      if (armor) return false;   // (the PA-TGS-REQ is the armor)
+    } else {
+      // FX_FAST_ARMOR_AP_REQUEST: armor key = KRB-FX-CF2(subkey, ticket session key, "subkeyarmor", "ticketarmor").
+      if (!armor || !armor->get(0) || armor->get(0)->integer() != 1 || !armor->get(1)) return false;
+      ApReq ap;
+      if (!open_ap_req(armor->get(1)->value, 11, &ap, code) || !ap.has_subkey) return false;
+      armor_client = ap.client;
+      cur.armor_key = cf2(ap.subkey, ap.session, "subkeyarmor", "ticketarmor");
+    }
+    MallocAllocator alloc;
+    *code = kerr::kModified;
+    if (!ck->get(0) || !ck->get(1) ||
+        !network::kerberos::verify_checksum(alloc, cur.armor_key, int32_t(ck->get(0)->integer()), 50, view(checksummed), view(ck->get(1)->value)))
+      return false;
+    Bytes plain;
+    *code = kerr::kBadIntegrity;
+    if (!open_sealed(cur.armor_key, 51, enc->get(2)->value, &plain) || !parse(plain, inner) || inner->tag != 0x30 || !inner->get(1) || !inner->get(2)) return false;
+    return true;
+  }
+
+  Bytes as(const Node& outer_body, const Node& outer_req) {
     ++as_requests;
+    // Armored: the KrbFastReq's padata and body are the request.
+    Node fast_req;
+    const Node* list = outer_body.get(3);
+    const Node* reqp = &outer_req;
+    if (const Node* fx = padata(outer_body, kpa::kFxFast)) {
+      if (!fast) return error(kerr::kGeneric);
+      int code;
+      if (!open_fast(*fx, outer_req.raw, false, &fast_req, &code)) return error(code);
+      cur.active = true;
+      ++fast_as;
+      list = fast_req.get(1);
+      reqp = fast_req.get(2);
+      if (const Node* c = pa_in(list, kpa::kFxCookie); c && !issued_cookie.empty() && c->text() == issued_cookie) ++cookies_returned;
+      if (const Node* po = pa_in(list, kpa::kPacOptions)) {
+        Node p;
+        saw_pac_options = parse(po->value, &p) && p.get(0) && (p.get(0)->bits32() & 0x80000000u);
+      }
+    }
+    const Node& req = *reqp;
     const Node* options = req.get(0);
     const Node* cname = req.get(1);
     const Node* rrealm = req.get(2);
@@ -363,17 +546,20 @@ struct FakeKdc {
     const Node* nonce = req.get(7);
     const Node* etypes = req.get(8);
     if (!options || !cname || !rrealm || !sname || !till || !nonce || !etypes) return error(kerr::kGeneric);
+    cur.nonce = nonce->integer();
     last_options = options->bits32();
     last_etypes.clear();
     for (const Node& e : etypes->sub) last_etypes.push_back(e.integer());
     saw_pac_request = false;
-    if (const Node* pac = padata(body, 128)) {
+    if (const Node* pac = pa_in(list, kpa::kPacRequest)) {
       Node p;
       saw_pac_request = parse(pac->value, &p) && p.get(0) && p.get(0)->tag == 0x01 && p.get(0)->value == Bytes{0xFF};
     }
     if (!is_realm(rrealm->text())) return error(kerr::kWrongRealm, realm);
     const std::vector<std::string> sn = names_of(sname);
-    if (sn.size() != 2 || sn[0] != "krbtgt" || !is_realm(sn[1])) return error(kerr::kSPrincipalUnknown);
+    const bool changepw = sn == std::vector<std::string>{"kadmin", "changepw"};
+    if (!changepw && (sn.size() != 2 || sn[0] != "krbtgt" || !is_realm(sn[1]))) return error(kerr::kSPrincipalUnknown);
+    if (changepw && !services.count("kadmin/changepw")) return error(kerr::kSPrincipalUnknown);
     // The client: a principal name, or an enterprise name (RFC 6806 5) the KDC canonicalizes.
     const Node* ntype = cname->get(0);
     const std::vector<std::string> cn = names_of(cname);
@@ -398,92 +584,137 @@ struct FakeKdc {
     for (int64_t e : last_etypes) offered |= e == user.etype;
     if (!offered) return error(kerr::kEtypeNoSupp);
     const Key key = key_of(user);
-    // Pre-authentication (RFC 4120 5.2.7.2): PA-ENC-TIMESTAMP, its key named by ETYPE-INFO2.
-    const Node* ts = padata(body, 2);
     if (always_skew) return error(kerr::kSkew);
-    if (!ts) {
-      if (require_preauth) {
+    if (!cur.active && require_fast && policy_unarmored) return error(kerr::kPolicy);
+    // Pre-authentication (RFC 4120 5.2.7.2): PA-ENC-TIMESTAMP, its key named by ETYPE-INFO2; inside the armor PA-ENCRYPTED-CHALLENGE (RFC 6113 5.4.6).
+    const Node* ts = pa_in(list, kpa::kEncTimestamp);
+    const Node* challenge = cur.active ? pa_in(list, kpa::kEncryptedChallenge) : nullptr;
+    if (!cur.active && require_fast) ts = nullptr;   // (only armored requests count)
+    bool challenged = false;
+    if (!ts && !challenge) {
+      if (require_preauth || (cur.active && fast_challenge)) {
         Bytes info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user)))});
         if (!user.s2kparams.empty()) info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user))), ctx(2, der_oct(user.s2kparams))});
-        const Bytes method = seq({seq({ctx(1, der_int(19)), ctx(2, der_oct(seq({info})))}), seq({ctx(1, der_int(2)), ctx(2, der_oct({}))}),
-                                  seq({ctx(1, der_int(16)), ctx(2, der_oct({}))})});
-        return error(kerr::kPreauthRequired, "", method);
+        std::vector<Bytes> methods{pa_item(kpa::kEtypeInfo2, seq({info}))};
+        if (cur.active) {
+          methods.push_back(pa_item(fast_challenge ? kpa::kEncryptedChallenge : kpa::kEncTimestamp, {}));
+          if (send_cookie) {
+            issued_cookie = "cookie-" + std::to_string(++cookie_serial);
+            methods.push_back(pa_item(kpa::kFxCookie, Bytes(issued_cookie.begin(), issued_cookie.end())));
+          }
+        } else {
+          if (!require_fast) methods.push_back(pa_item(kpa::kEncTimestamp, {}));
+          methods.push_back(pa_item(kpa::kPkAsReq, {}));
+          if (fast) methods.push_back(pa_item(kpa::kFxFast, {}));
+        }
+        return error(kerr::kPreauthRequired, "", pa_list(methods));
       }
     } else {
+      if (cur.active && expire_cookie > 0) {
+        --expire_cookie;
+        return error(kerr::kPreauthExpired);
+      }
+      const Node* pa = challenge ? challenge : ts;
+      Key with = key;
+      uint32_t usage = 1;
+      if (challenge) {
+        with = cf2(cur.armor_key, key, "clientchallengearmor", "challengelongterm");
+        usage = 54;
+      }
       Node ed, tsenc;
       Bytes plain;
-      if (!parse(ts->value, &ed) || !ed.get(0) || !ed.get(2) || ed.get(0)->integer() != user.etype) return error(kerr::kEtypeNoSupp);
-      if (!open_sealed(key, 1, ed.get(2)->value, &plain)) return error(kerr::kPreauthFailed, "", preauth_ntstatus ? ntstatus_edata(0xC000006A) : Bytes{});
+      if (!parse(pa->value, &ed) || !ed.get(0) || !ed.get(2) || ed.get(0)->integer() != with.etype) return error(kerr::kEtypeNoSupp);
+      if (!open_sealed(with, usage, ed.get(2)->value, &plain)) return error(kerr::kPreauthFailed, "", preauth_ntstatus ? ntstatus_edata(0xC000006A) : Bytes{});
       if (!parse(plain, &tsenc) || !tsenc.get(0)) return error(kerr::kGeneric);
       const int64_t t = tsenc.get(0)->time();
       if (t < now - skew || t > now + skew) return error(kerr::kSkew);
       ++preauth_accepted;
+      if (challenge) {
+        ++challenges;
+        challenged = true;
+      }
     }
-    if (user.error) return error(user.error, "", user.ntstatus ? ntstatus_edata(user.ntstatus) : Bytes{});
+    if (user.error && !(changepw && user.error == kerr::kKeyExpired)) return error(user.error, "", user.ntstatus ? ntstatus_edata(user.ntstatus) : Bytes{});
     const Key session = make_key(int32_t(last_etypes[0]), random);
-    const std::vector<std::string> tgs_name{"krbtgt", realm};
-    const Bytes t = ticket(tgs_name, krbtgt, session, realm, user.name);
-    const Bytes part = enc_rep_part(25, session, nonce->integer(), tgs_name, realm);
+    const std::vector<std::string> server_name = changepw ? std::vector<std::string>{"kadmin", "changepw"} : std::vector<std::string>{"krbtgt", realm};
+    const Bytes t = ticket(server_name, changepw ? services["kadmin/changepw"] : krbtgt, session, realm, user.name);
+    const Bytes part = enc_rep_part(25, session, nonce->integer(), server_name, realm);
     const Bytes info = seq({ctx(0, der_int(user.etype)), ctx(1, der_str(salt_of(user)))});
-    return app(11, seq({ctx(0, der_int(5)), ctx(1, der_int(11)), ctx(2, seq({seq({ctx(1, der_int(19)), ctx(2, der_oct(seq({info})))})})), ctx(3, der_str(realm)),
-                        ctx(4, principal(1, {user.name})), ctx(5, t), ctx(6, encrypted(key.etype, seal(key, 3, part, random)))}));
+    const Bytes etype_info = pa_item(kpa::kEtypeInfo2, seq({info}));
+    if (!cur.active)
+      return app(11, seq({ctx(0, der_int(5)), ctx(1, der_int(11)), ctx(2, tlv(0x30, etype_info)), ctx(3, der_str(realm)), ctx(4, principal(1, {user.name})),
+                          ctx(5, t), ctx(6, encrypted(key.etype, seal(key, 3, part, random)))}));
+    // Armored: the reply key strengthened (KRB-FX-CF2(strengthen-key, reply key, "strengthenkey", "replykey")), the KDC's challenge, finished.
+    std::vector<Bytes> fast_padata{etype_info};
+    if (challenged && fast_damage != 3) {
+      const Key kdc_key = cf2(cur.armor_key, key, "kdcchallengearmor", "challengelongterm");
+      const Bytes ts_plain = seq({ctx(0, der_time(now + (fast_damage == 7 ? 3600 : 0))), ctx(1, der_int(0))});
+      Bytes sealed = seal(kdc_key, 55, ts_plain, random);
+      if (fast_damage == 4) sealed[sealed.size() / 2] ^= 1;
+      fast_padata.push_back(pa_item(kpa::kEncryptedChallenge, encrypted(kdc_key.etype, sealed)));
+    }
+    Key reply_key = key;
+    Bytes strengthen_der;
+    if ((strengthen || challenged) && fast_damage != 5) {
+      const Key sk = make_key(key.etype, random);
+      strengthen_der = key_der(sk);
+      reply_key = cf2(sk, key, "strengthenkey", "replykey");
+    }
+    const Bytes client = principal(1, {user.name});
+    const Bytes fx = fast_reply(fast_padata, strengthen_der, true, finished(realm, client, t));
+    return app(11, seq({ctx(0, der_int(5)), ctx(1, der_int(11)), ctx(2, tlv(0x30, pa_item(kpa::kFxFast, fx))), ctx(3, der_str(realm)), ctx(4, client), ctx(5, t),
+                        ctx(6, encrypted(reply_key.etype, seal(reply_key, 3, part, random)))}));
   }
 
-  Bytes tgs(const Node& body, const Node& req) {
+  Bytes tgs(const Node& body, const Node& outer_req) {
     ++tgs_requests;
-    const Node* ap = padata(body, 1);
-    const Node* sname = req.get(3);
-    const Node* nonce = req.get(7);
-    const Node* rrealm = req.get(2);
-    if (!ap || !sname || !nonce || !rrealm) return error(kerr::kGeneric);
-    last_options = req.get(0) ? req.get(0)->bits32() : 0;
-    if (!is_realm(rrealm->text())) return error(kerr::kWrongRealm, realm);
+    const Node* ap = padata(body, kpa::kTgsReq);
+    if (!ap) return error(kerr::kGeneric);
+    last_options = outer_req.get(0) ? outer_req.get(0)->bits32() : 0;
     // PA-TGS-REQ: AP-REQ [APPLICATION 14] { pvno, msg-type 14, ap-options, ticket, authenticator }
-    Node apreq;
-    if (!parse(ap->value, &apreq) || apreq.tag != 0x6E || apreq.sub.size() != 1) return error(kerr::kGeneric);
-    const Node& a = apreq.sub[0];
-    const Node* tk = a.get(3);
-    const Node* auth = a.get(4);
-    if (!tk || tk->tag != 0x61 || tk->sub.size() != 1 || !auth) return error(kerr::kGeneric);
-    const Node& t = tk->sub[0];
-    const std::vector<std::string> tsn = names_of(t.get(2));
-    const Node* tenc = t.get(3);
-    if (tsn.size() != 2 || tsn[0] != "krbtgt" || upper(tsn[1]) != realm || !tenc || !tenc->get(2)) return error(kerr::kSPrincipalUnknown);
-    const std::string issuer = upper(t.get(1) ? t.get(1)->text() : "");
-    Key tkey = krbtgt;
-    if (issuer != realm) {
-      auto tr = trusted.find(issuer);
-      if (tr == trusted.end()) return error(kerr::kGeneric);
-      tkey = tr->second;
-    }
-    Bytes plain;
-    Node etp;
-    if (!open_sealed(tkey, 2, tenc->get(2)->value, &plain) || !parse(plain, &etp) || etp.tag != 0x63 || etp.sub.size() != 1) return error(kerr::kBadIntegrity);
-    Key session;
-    if (!key_from(etp.sub[0].get(1), &session)) return error(kerr::kGeneric);
-    const std::string crealm = etp.sub[0].get(2) ? etp.sub[0].get(2)->text() : "";
-    const std::vector<std::string> cname = names_of(etp.sub[0].get(3));
-    // The authenticator (usage 7) names the same client and carries the checksum of the request body (usage 6).
-    Node aed, au;
-    if (!parse(auth->raw, &aed) || !aed.get(2) || !open_sealed(session, 7, aed.get(2)->value, &plain) || !parse(plain, &au) || au.tag != 0x62 || au.sub.size() != 1)
-      return error(kerr::kBadIntegrity);
-    const Node& af = au.sub[0];
-    if (!af.get(1) || af.get(1)->text() != crealm || names_of(af.get(2)) != cname) return error(kerr::kBadIntegrity);
+    ApReq a;
+    int code;
+    if (!open_ap_req(ap->value, 7, &a, &code)) return error(code);
+    const Node& af = a.authenticator;
+    // The authenticator (usage 7) carries the checksum of the request body (usage 6).
     const Node* ck = af.get(3);
     MallocAllocator alloc;
     if (!ck || !ck->get(0) || !ck->get(1) ||
-        !network::kerberos::verify_checksum(alloc, session, int32_t(ck->get(0)->integer()), 6, view(req.raw), view(ck->get(1)->value)))
+        !network::kerberos::verify_checksum(alloc, a.session, int32_t(ck->get(0)->integer()), 6, view(outer_req.raw), view(ck->get(1)->value)))
       return error(kerr::kModified);
-    const int64_t ctime = af.get(5) ? af.get(5)->time() : -1;
-    if (ctime < now - skew || ctime > now + skew) return error(kerr::kSkew);
-    // A subkey in the authenticator would encrypt the reply (usage 9); else the session key (usage 8).
-    Key reply_key = session;
+    // Armored by the TGT (RFC 6113 5.4.1.1): armor key = KRB-FX-CF2(authenticator subkey, TGT session key, ...); the checksum covers the AP-REQ.
+    Node fast_req;
+    const Node* reqp = &outer_req;
+    if (const Node* fx = padata(body, kpa::kFxFast)) {
+      if (!fast || !a.has_subkey) return error(kerr::kGeneric);
+      cur.armor_key = cf2(a.subkey, a.session, "subkeyarmor", "ticketarmor");
+      if (!open_fast(*fx, ap->value, true, &fast_req, &code)) return error(code);
+      cur.active = true;
+      ++fast_tgs;
+      reqp = fast_req.get(2);
+      if (const Node* po = pa_in(fast_req.get(1), kpa::kPacOptions)) {
+        Node p;
+        saw_pac_options = parse(po->value, &p) && p.get(0) && (p.get(0)->bits32() & 0x80000000u);
+      }
+    }
+    const Node& req = *reqp;
+    const Node* sname = req.get(3);
+    const Node* nonce = req.get(7);
+    const Node* rrealm = req.get(2);
+    if (!sname || !nonce || !rrealm) return error(kerr::kGeneric);
+    cur.nonce = nonce->integer();
+    if (!is_realm(rrealm->text())) return error(kerr::kWrongRealm, realm);
+    // A subkey in the authenticator encrypts the reply (usage 9); else the session key (usage 8).
+    Key reply_key = a.session;
     uint32_t reply_usage = 8;
-    if (af.get(6) && key_from(af.get(6), &reply_key)) reply_usage = 9;
+    if (a.has_subkey) {
+      reply_key = a.subkey;
+      reply_usage = 9;
+    }
     const std::vector<std::string> sn = names_of(sname);
     last_service = joined(sn);
     std::vector<std::string> issued = sn;
-    Key server_key, new_session = make_key(session.etype, random);
+    Key server_key, new_session = make_key(a.session.etype, random);
     auto svc = services.find(last_service);
     if (svc != services.end()) {
       server_key = svc->second;
@@ -500,10 +731,177 @@ struct FakeKdc {
         }
       if (!referred) return error(kerr::kSPrincipalUnknown, "", preauth_ntstatus ? ntstatus_edata(0xC000018B) : Bytes{});
     }
-    const Bytes nt = ticket(issued, server_key, new_session, crealm, cname.empty() ? "" : cname[0]);
+    const Bytes nt = ticket(issued, server_key, new_session, a.crealm, a.cname.empty() ? "" : a.cname[0]);
     const Bytes part = enc_rep_part(26, new_session, nonce->integer(), issued, realm);
-    return app(13, seq({ctx(0, der_int(5)), ctx(1, der_int(13)), ctx(3, der_str(crealm)), ctx(4, principal(1, cname)), ctx(5, nt),
+    const Bytes client = principal(1, a.cname);
+    Bytes padata_field;
+    if (cur.active) {
+      const Key sk = make_key(reply_key.etype, random);
+      reply_key = cf2(sk, reply_key, "strengthenkey", "replykey");
+      padata_field = ctx(2, tlv(0x30, pa_item(kpa::kFxFast, fast_reply({}, fast_damage == 5 ? Bytes{} : key_der(sk), true, finished(a.crealm, client, nt)))));
+    }
+    return app(13, seq({ctx(0, der_int(5)), ctx(1, der_int(13)), padata_field, ctx(3, der_str(a.crealm)), ctx(4, client), ctx(5, nt),
                         ctx(6, encrypted(reply_key.etype, seal(reply_key, reply_usage, part, random)))}));
+  }
+};
+
+// The password service (kpasswd, port 464) of a FakeKdc's realm: version 1 and RFC 3244's 0xFF80, the AP-REQ for kadmin/changepw checked (its
+// subkey seals the KRB-PRIV), the sender's address checked, Active Directory's password policy (length, complexity, history) answered with
+// KRB5_KPASSWD_SOFTERROR and the 30-byte policy, and the result in a KRB-PRIV under the subkey (or a KRB-ERROR).
+struct FakeKpasswd {
+  FakeKdc* kdc = nullptr;
+  ScriptRandom random;
+  bool accept_v1 = true, accept_v2 = true;   // 1 and 0xFF80
+  uint32_t min_length = 0, history = 0;      // policy
+  bool complex = false;
+  uint64_t min_age = 0;                      // (100 ns units; only reported)
+  bool ad_policy = true;                     // a refusal carries the 30-byte policy (else text)
+  int force_code = -1;                       // answer every request with this result code and force_text
+  std::string force_text;
+  bool error_reply = false;                  // answer with a KRB-ERROR (AP-REP length 0) whose e-data holds the result
+  bool reply_subkey = false;                 // an AP-REP subkey (then the reply KRB-PRIV is sealed with it)
+  int skew_ap = 0;                           // 1: the AP-REP's ctime is wrong
+  Bytes want_address;                        // the s-address the KRB-PRIV must name (type 2 for 4 bytes, 24 for 16)
+  int want_type = 0;                         // 0: not checked
+  std::map<std::string, std::vector<std::string>> used;   // passwords each user had
+  // What was seen.
+  int requests = 0;
+  uint16_t last_version = 0;
+  std::string last_user, last_password, why;
+  int last_addr_type = -1;
+  Bytes last_addr;
+
+  static Bytes be16(uint32_t v) { return {uint8_t(v >> 8), uint8_t(v)}; }
+  static Bytes result(int code, const Bytes& text) { return cat({be16(uint32_t(code)), text}); }
+  static Bytes policy_blob(uint32_t len, uint32_t hist, uint32_t props, uint64_t max_age, uint64_t min_age) {
+    Bytes b{0, 0};
+    for (uint32_t v : {len, hist, props})
+      for (int i = 3; i >= 0; --i) b.push_back(uint8_t(v >> (8 * i)));
+    for (uint64_t v : {max_age, min_age})
+      for (int i = 7; i >= 0; --i) b.push_back(uint8_t(v >> (8 * i)));
+    return b;
+  }
+  static bool complex_enough(const std::string& p) {
+    int kinds = 0;
+    bool upper_ = false, lower_ = false, digit = false, other = false;
+    for (char c : p) {
+      upper_ |= isupper(uint8_t(c)) != 0;
+      lower_ |= islower(uint8_t(c)) != 0;
+      digit |= isdigit(uint8_t(c)) != 0;
+      other |= !isalnum(uint8_t(c));
+    }
+    kinds = int(upper_) + int(lower_) + int(digit) + int(other);
+    return kinds >= 3;
+  }
+
+  Bytes fail_message(int error_code, int code) {
+    const Bytes e = kdc->plain_error(error_code, "", result(code, Bytes()), "");
+    return cat({be16(uint32_t(6 + e.size())), be16(1), be16(0), e});
+  }
+
+  Bytes handle(const Bytes& m) {
+    ++requests;
+    if (m.size() < 6) return fail_message(kerr::kGeneric, 1);
+    const size_t length = size_t(m[0]) << 8 | m[1], version = size_t(m[2]) << 8 | m[3], ap_len = size_t(m[4]) << 8 | m[5];
+    if (length != m.size() || ap_len > m.size() - 6) return fail_message(kerr::kGeneric, 1);
+    last_version = uint16_t(version);
+    const Bytes ap_req(m.begin() + 6, m.begin() + 6 + long(ap_len)), priv(m.begin() + 6 + long(ap_len), m.end());
+    // The AP-REQ: the ticket for kadmin/changepw, the authenticator with a subkey and a sequence number.
+    Node apreq;
+    if (!parse(ap_req, &apreq) || apreq.tag != 0x6E || apreq.sub.size() != 1 || !apreq.sub[0].get(3) || !apreq.sub[0].get(4)) return fail_message(kerr::kGeneric, 1);
+    const Node& tk = *apreq.sub[0].get(3);
+    if (tk.tag != 0x61 || tk.sub.size() != 1 || names_of(tk.sub[0].get(2)) != std::vector<std::string>{"kadmin", "changepw"} || !tk.sub[0].get(3)) {
+      why = "not a changepw ticket";
+      return fail_message(kerr::kGeneric, 3);
+    }
+    Bytes plain;
+    Node etp, aed, au;
+    if (!open_sealed(kdc->services["kadmin/changepw"], 2, tk.sub[0].get(3)->get(2)->value, &plain) || !parse(plain, &etp) || etp.tag != 0x63) {
+      why = "ticket";
+      return fail_message(kerr::kModified, 3);
+    }
+    Key session, subkey;
+    if (!key_from(etp.sub[0].get(1), &session)) return fail_message(kerr::kGeneric, 3);
+    const std::string client = joined(names_of(etp.sub[0].get(3)));
+    if (!parse(apreq.sub[0].get(4)->raw, &aed) || !aed.get(2) || !open_sealed(session, 11, aed.get(2)->value, &plain) || !parse(plain, &au) || au.tag != 0x62) {
+      why = "authenticator";
+      return fail_message(kerr::kModified, 3);
+    }
+    const Node& af = au.sub[0];
+    if (!af.get(6) || !key_from(af.get(6), &subkey) || !af.get(7) || !af.get(5) || !af.get(4)) {
+      why = "no subkey or sequence number";
+      return fail_message(kerr::kGeneric, 1);
+    }
+    const Bytes ctime = af.get(5)->raw, cusec = af.get(4)->raw;
+    // The KRB-PRIV: [APPLICATION 21] { pvno, msg-type 21, enc-part (the subkey, usage 13) }.
+    Node pm, part;
+    if (!parse(priv, &pm) || pm.tag != 0x75 || pm.sub.size() != 1 || !pm.sub[0].get(1) || pm.sub[0].get(1)->integer() != 21 || !pm.sub[0].get(3) ||
+        !pm.sub[0].get(3)->get(2) || !open_sealed(subkey, 13, pm.sub[0].get(3)->get(2)->value, &plain) || !parse(plain, &part) || part.tag != 0x7C) {
+      why = "KRB-PRIV";
+      return fail_message(kerr::kModified, 1);
+    }
+    const Node& pf = part.sub[0];
+    const Node* addr = pf.get(4);
+    if (!pf.get(0) || !addr || !addr->get(0) || !addr->get(1) || !pf.get(3) || pf.get(3)->integer() != af.get(7)->integer()) {
+      why = "KRB-PRIV fields";
+      return fail_message(kerr::kGeneric, 1);
+    }
+    last_addr_type = int(addr->get(0)->integer());
+    last_addr = addr->get(1)->value;
+    std::string password;
+    int code = 0;
+    Bytes text;
+    if (want_type && (last_addr_type != want_type || last_addr != want_address)) {
+      why = "s-address";
+      code = 1;
+    } else if (version == 1 && accept_v1) {
+      password.assign(pf.get(0)->value.begin(), pf.get(0)->value.end());
+    } else if (version == 0xFF80 && accept_v2) {
+      Node cd;
+      if (!parse(pf.get(0)->value, &cd) || cd.tag != 0x30 || !cd.get(0) || cd.get(1) || cd.get(2)) {
+        code = 1;
+      } else {
+        password.assign(cd.get(0)->value.begin(), cd.get(0)->value.end());
+      }
+    } else {
+      code = 6;   // KRB5_KPASSWD_BAD_VERSION
+    }
+    last_user = client;
+    if (code == 0) {
+      last_password = password;
+      FakeKdc::User& user = kdc->users[client];
+      std::vector<std::string>& old = used[client];
+      bool reused = password == user.password;
+      for (size_t i = 0; i < old.size() && i + 1 < history; ++i) reused |= old[old.size() - 1 - i] == password;
+      if (force_code >= 0) {
+        code = force_code;
+        text.assign(force_text.begin(), force_text.end());
+      } else if (password.size() < min_length || (complex && !complex_enough(password)) || (history && reused)) {
+        code = 4;
+        text = ad_policy ? policy_blob(min_length, history, complex ? 1 : 0, 0, min_age) : Bytes{'P', 'o', 'l', 'i', 'c', 'y'};
+      } else {
+        old.push_back(user.password);
+        user.password = password;
+        if (user.error == kerr::kKeyExpired) user.error = 0;
+      }
+    }
+    if (error_reply) {
+      const Bytes e = kdc->plain_error(kerr::kGeneric, "", result(code, text), "");
+      return cat({be16(uint32_t(6 + e.size())), be16(1), be16(0), e});
+    }
+    // AP-REP { EncAPRepPart (usage 12): ctime, cusec, subkey?, seq }, and the KRB-PRIV with the result under the reply key (usage 13).
+    Key reply_key = subkey;
+    Bytes rep_body = cat({ctx(0, skew_ap ? der_time(1) : ctime), ctx(1, cusec)});
+    if (reply_subkey) {
+      reply_key = make_key(subkey.etype, random);
+      rep_body = cat({rep_body, ctx(2, key_der(reply_key))});
+    }
+    rep_body = cat({rep_body, ctx(3, der_int(4242))});
+    const Bytes ap_rep = app(15, seq({ctx(0, der_int(5)), ctx(1, der_int(15)), ctx(2, encrypted(session.etype, seal(session, 12, app(27, tlv(0x30, rep_body)), random)))}));
+    const Bytes enc_part = app(28, seq({ctx(0, der_oct(result(code, text))), ctx(1, der_time(kdc->now)), ctx(3, der_int(4242)),
+                                        ctx(4, seq({ctx(0, der_int(2)), ctx(1, der_oct({10, 0, 0, 1}))}))}));
+    const Bytes krb_priv = app(21, seq({ctx(0, der_int(5)), ctx(1, der_int(21)), ctx(3, encrypted(reply_key.etype, seal(reply_key, 13, enc_part, random)))}));
+    return cat({be16(uint32_t(6 + ap_rep.size() + krb_priv.size())), be16(1), be16(uint32_t(ap_rep.size())), ap_rep, krb_priv});
   }
 };
 
@@ -515,8 +913,16 @@ struct FakeTransport final : network::kerberos::IKdcTransport {
   };
   std::map<std::string, std::vector<Target>> srv;
   std::map<std::string, FakeKdc*> kdcs;   // "host:port" -> its KDC (TCP and UDP)
+  std::map<std::string, FakeKpasswd*> kpasswds;   // "host:464" -> its password service (TCP and UDP)
+  Bytes local_tcp{10, 0, 0, 9};          // the address TCP requests leave from (exchange_built); UDP's is not known
   std::vector<std::string> log;
   std::function<void(Bytes&)> mangle;     // damages the replies, for the parsers' tests
+  bool exchange_built(StringView host, uint16_t port, bool tcp, BuildRequest build, void* context, ByteBuffer* reply) override {
+    MallocAllocator a;
+    ByteBuffer request(a);
+    if (!build(context, tcp ? view(local_tcp) : ConstByteView(), &request)) return false;
+    return exchange(host, port, tcp, request.view(), reply);
+  }
   uint32_t lookup_service(StringView name, ArrayView<network::SrvRecord> out) override {
     const std::string n(name.data(), name.size());
     log.push_back("srv " + n);
@@ -537,7 +943,8 @@ struct FakeTransport final : network::kerberos::IKdcTransport {
     const std::string where = std::string(host.data(), host.size()) + ":" + std::to_string(port);
     log.push_back((tcp ? "tcp " : "udp ") + where);
     auto it = kdcs.find(where);
-    if (it == kdcs.end()) return false;
+    auto pw = kpasswds.find(where);
+    if (it == kdcs.end() && pw == kpasswds.end()) return false;
     Bytes req = bytes(request);
     if (tcp) {
       // RFC 4120 7.2.2: four bytes of length, the top bit clear.
@@ -546,8 +953,13 @@ struct FakeTransport final : network::kerberos::IKdcTransport {
       if ((req[0] & 0x80) || n != req.size() - 4) return false;
       req.erase(req.begin(), req.begin() + 4);
     }
-    Bytes answer = it->second->handle(req);
-    if (!tcp && answer.size() > it->second->udp_limit) answer = it->second->error(kerr::kResponseTooBig);
+    Bytes answer;
+    if (pw != kpasswds.end()) {
+      answer = pw->second->handle(req);
+    } else {
+      answer = it->second->handle(req);
+      if (!tcp && answer.size() > it->second->udp_limit) answer = it->second->error(kerr::kResponseTooBig);
+    }
     if (mangle) mangle(answer);
     if (tcp) {
       const size_t n = answer.size();
@@ -822,6 +1234,7 @@ struct TestAcceptor {
 // a salt and 4096 iterations), dave (rc4-hmac), erin (aes256-sha384) and the server TERMSRV/rdp.corp.example.com.
 struct TestDomain {
   FakeKdc kdc;
+  FakeKpasswd kpasswd;
   FakeTransport transport;
   ScriptRandom random;
   Key termsrv;
@@ -846,6 +1259,11 @@ struct TestDomain {
     kdc.services["TERMSRV/rdp.corp.example.com"] = termsrv;
     transport.srv["_kerberos._tcp.corp.example.com"] = {{"dc1.corp.example.com", 88}};
     transport.kdcs["dc1.corp.example.com:88"] = &kdc;
+    // The password service: kadmin/changepw, on the domain controller by SRV over TCP.
+    kdc.services["kadmin/changepw"] = make_key(18, kdc.random);
+    kpasswd.kdc = &kdc;
+    transport.srv["_kpasswd._tcp.corp.example.com"] = {{"dc1.corp.example.com", 464}};
+    transport.kpasswds["dc1.corp.example.com:464"] = &kpasswd;
   }
 };
 
