@@ -1,0 +1,6 @@
+LIBRARY mfsrcsnk.dll
+EXPORTS
+; (by name: the ordinals Windows gives these exports are not known here - scripts/sync-ordinals.py sets them from a Windows copy of the library)
+DllCanUnloadNow
+DllGetClassObject
+MFCreateWAVEMediaSink
