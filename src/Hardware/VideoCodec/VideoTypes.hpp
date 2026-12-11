@@ -70,6 +70,10 @@ struct VideoFrame {
   // YUV pictures: false = full range (Y, U, V all 0..255, as JPEG), true = limited range (Y 16..235, U and V
   // 16..240, as most video). The matrix is always BT.601. Ignored for Bgra8888.
   bool limited_range = false;
+  // What the stream's own header said of its colours, for a caller that follows it (H.264: the VUI's video_signal_type_present_flag and
+  // matrix_coefficients, ITU-T H.264 Table E-5; 2 is "unspecified"). Decoders that do not report it leave the defaults.
+  bool video_signal_type = false;
+  uint8_t matrix_coefficients = 2;
 };
 
 // One compressed picture (an access unit) as stored in a file or sent to a decoder, or produced by an encoder.

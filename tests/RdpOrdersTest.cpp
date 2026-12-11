@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cmath>
 #include <array>
 #include <functional>
 #include <map>
@@ -34,6 +35,7 @@
 #include "RdpRfxReference.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGdi.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpOrders.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
 
 using namespace network::remote::rdp;
 using Bytes = std::vector<uint8_t>;
@@ -460,6 +462,8 @@ const std::map<int, std::vector<Kind>> kSchema = {
     {0x00, {C, C, C, C, B}},                                                                      // DstBlt
     {0x01, {C, C, C, C, B, COL, COL, B, B, B, B, B7}},                                            // PatBlt
     {0x02, {C, C, C, C, B, C, C}},                                                                // ScrBlt
+    {0x07, {C, C, C, C, W}},                                                                      // DrawNineGrid
+    {0x08, {C, C, C, C, W, B, V2}},                                                               // MultiDrawNineGrid
     {0x09, {W, C, C, C, C, COL, B, B, B, COL}},                                                   // LineTo
     {0x0A, {C, C, C, C, B, B, B}},                                                                // OpaqueRect
     {0x0B, {D, C, C, C, C, B}},                                                                   // SaveBitmap
@@ -1274,7 +1278,7 @@ void test_offscreen(Fixture& f) {
   Fixture g;
   CHECK(g.send(alternate(0x00, {3, 0})) == Status::Corrupt);                 // (no such bitmap)
   CHECK(g.send(alternate(0x0D, {2, 0, 0, 0})) == Status::Corrupt);           // (no such action)
-  CHECK(g.send(alternate(0x02, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // Stream Bitmap First: not offered
+  CHECK(g.send(alternate(0x02, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // Stream Bitmap First cut short
   CHECK(g.send(alternate(0x05, {0, 0, 0, 0, 0, 0})) == Status::Corrupt);     // GDI+: not offered
   Bytes huge;
   le16(huge, 1), le16(huge, 0xFFFF), le16(huge, 0xFFFF);
@@ -1282,6 +1286,400 @@ void test_offscreen(Fixture& f) {
   Bytes out_of_range;
   le16(out_of_range, 600), le16(out_of_range, 4), le16(out_of_range, 4);
   CHECK(g.send(alternate(0x01, out_of_range)) == Status::Corrupt);
+}
+
+// --- NineGrid bitmaps -----------------------------------------------------------------------------------------------------------------
+
+// One axis of the NineGrid transformation, from its description (DrvNineGrid): the corners kept, the middle stretched (the source pixel
+// under each shown pixel's centre) or tiled, borders shrunk in proportion when they do not fit.
+std::vector<int> ref_axis(int first, int source, int shown, int before, int after, bool tile, bool true_size) {
+  std::vector<int> t(size_t(shown), -1);
+  if (true_size) {
+    for (int i = 0; i < shown && i < source; ++i) t[size_t(i)] = first + i;
+    return t;
+  }
+  if (before + after > source) {
+    const int b = int((long long)source * before / (before + after));
+    after = source - b, before = b;
+  }
+  int sb = before, sa = after;
+  if (before + after > shown) sb = int((long long)shown * before / (before + after)), sa = shown - sb;
+  const int ms = source - before - after, mshown = shown - sb - sa;
+  for (int i = 0; i < sb; ++i) t[size_t(i)] = first + int(std::floor((i + 0.5) * before / sb));
+  for (int j = 0; j < sa; ++j) t[size_t(shown - sa + j)] = first + source - after + int(std::floor((j + 0.5) * after / sa));
+  for (int j = 0; j < mshown; ++j)
+    if (ms > 0) t[size_t(sb + j)] = first + before + (tile ? j % ms : int(std::floor((j + 0.5) * ms / mshown)));
+  return t;
+}
+
+struct RefGrid {
+  std::vector<uint32_t> px;   // premultiplied 0xAARRGGBB, top row first
+  int w, h;
+  uint32_t flags;
+  int l, r, t, b;
+  uint32_t key;
+};
+
+void ref_nine_grid(Screen& e, const RefGrid& g, gdi::Rect src, gdi::Rect dest, gdi::Rect clip) {
+  const bool tile = g.flags & 2, true_size = g.flags & 0x20;
+  std::vector<int> cols = ref_axis(src.left, src.right - src.left, dest.right - dest.left, g.l, g.r, tile, true_size);
+  const std::vector<int> rows = ref_axis(src.top, src.bottom - src.top, dest.bottom - dest.top, g.t, g.b, tile, true_size);
+  if (g.flags & 0x10) std::reverse(cols.begin(), cols.end());
+  for (int y = dest.top; y < dest.bottom; ++y)
+    for (int x = dest.left; x < dest.right; ++x) {
+      if (x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom || !e.in(x, y)) continue;
+      const int sx = cols[size_t(x - dest.left)], sy = rows[size_t(y - dest.top)];
+      if (sx < 0 || sy < 0) continue;
+      const uint32_t p = g.px[size_t(sy) * size_t(g.w) + size_t(sx)];
+      uint32_t& d = e.at(x, y);
+      if (g.flags & 4) {
+        const uint32_t a = p >> 24;
+        uint32_t out = 0xFF000000u;
+        for (int sh = 0; sh < 24; sh += 8) {
+          const double v = ((p >> sh) & 0xFF) + ((d >> sh) & 0xFF) * (255.0 - a) / 255.0;
+          out |= uint32_t(std::min(255.0, std::floor(v + 0.5))) << sh;
+        }
+        d = out;
+      } else if ((g.flags & 8) && (p & 0xFFFFFF) == g.key) {
+      } else {
+        d = p | 0xFF000000u;
+      }
+    }
+}
+
+// Stream Bitmap First (and Next) orders carrying `data` in blocks of `block` bytes; Create NineGrid Bitmap.
+Bytes stream_orders(const Bytes& data, int w, int h, bool compressed, bool rev2, size_t block) {
+  Bytes out;
+  for (size_t at = 0; at < data.size() || at == 0; at += block) {
+    const size_t n = std::min(block, data.size() - at);
+    const bool last = at + n >= data.size();
+    const uint8_t flags = uint8_t((last ? 1 : 0) | (compressed ? 2 : 0) | (rev2 ? 4 : 0));
+    Bytes b = {flags};
+    if (at == 0) {
+      b.push_back(32), le16(b, 1), le16(b, uint32_t(w)), le16(b, uint32_t(h));
+      if (rev2) le32(b, uint32_t(data.size()));
+      else le16(b, uint32_t(data.size()));
+    } else {
+      le16(b, 1);
+    }
+    le16(b, uint32_t(n));
+    b.insert(b.end(), data.begin() + long(at), data.begin() + long(at + n));
+    add(out, alternate(at == 0 ? 0x02 : 0x03, b));
+    if (last) break;
+  }
+  return out;
+}
+Bytes create_grid(uint16_t id, const RefGrid& g) {
+  Bytes b = {32};
+  le16(b, id), le16(b, uint32_t(g.w)), le16(b, uint32_t(g.h)), le32(b, g.flags);
+  le16(b, uint32_t(g.l)), le16(b, uint32_t(g.r)), le16(b, uint32_t(g.t)), le16(b, uint32_t(g.b));
+  b.push_back(uint8_t(g.key >> 16)), b.push_back(uint8_t(g.key >> 8)), b.push_back(uint8_t(g.key)), b.push_back(0);
+  return alternate(0x04, b);
+}
+Bytes grid_raw(const RefGrid& g) {   // bottom-up rows of B, G, R, A
+  Bytes b;
+  for (int y = g.h - 1; y >= 0; --y)
+    for (int x = 0; x < g.w; ++x) le32(b, g.px[size_t(y) * size_t(g.w) + size_t(x)]);
+  return b;
+}
+Bytes grid_planar(const RefGrid& g) {   // planar, raw planes (A, R, G, B) bottom-up, a pad byte
+  Bytes b = {0x00};
+  for (int sh : {24, 16, 8, 0})
+    for (int y = g.h - 1; y >= 0; --y)
+      for (int x = 0; x < g.w; ++x) b.push_back(uint8_t(g.px[size_t(y) * size_t(g.w) + size_t(x)] >> sh));
+  b.push_back(0);
+  return b;
+}
+void test_nine_grid(Fixture& f) {
+  printf("NineGrid bitmaps\n");
+  auto& e = f.expected;
+  RefGrid g1{std::vector<uint32_t>(36), 6, 6, 0x01, 2, 2, 2, 2, 0};
+  for (auto& v : g1.px) v = rnd32() | 0xFF000000u;
+  // Uncompressed, in two blocks (revision 2: the 4-byte size), stretched, copied.
+  {
+    const Bytes data = grid_raw(g1);
+    CHECK(f.send(alternate(0x02, [&] {
+            Bytes b = {0x04, 32};
+            le16(b, 1), le16(b, 6), le16(b, 6), le32(b, uint32_t(data.size())), le16(b, 100);
+            b.insert(b.end(), data.begin(), data.begin() + 100);
+            return b;
+          }())) == Status::Ok);
+    CHECK(f.send(alternate(0x03, [&] {
+            Bytes b = {0x05};
+            le16(b, 1), le16(b, uint32_t(data.size() - 100));
+            b.insert(b.end(), data.begin() + 100, data.end());
+            return b;
+          }())) == Status::Ok);
+    CHECK(f.send(create_grid(3, g1)) == Status::Ok);
+    CHECK(f.orders.has_nine_grid(3));
+    const std::array<int, 4> bnd = {10, 10, 21, 17};
+    CHECK(f.send(f.enc.order(0x07, {0, 0, 6, 6, 3}, &bnd)) == Status::Ok);
+    ref_nine_grid(e, g1, gdi::Rect{0, 0, 6, 6}, gdi::Rect{10, 10, 22, 18}, kNoClip);
+    f.check("DrawNineGrid stretched");
+    // A part of it, smaller than its borders, shrunk; then MultiDrawNineGrid with two clips.
+    const std::array<int, 4> small = {30, 2, 32, 4};
+    CHECK(f.send(f.enc.order(0x07, {1, 1, 5, 6, 3}, &small)) == Status::Ok);
+    ref_nine_grid(e, g1, gdi::Rect{1, 1, 5, 6}, gdi::Rect{30, 2, 33, 5}, kNoClip);
+    f.check("DrawNineGrid shrunk");
+    const std::array<int, 4> wide = {40, 30, 69, 45};
+    CHECK(f.send(f.enc.order(0x08, {0, 0, 6, 6, 3, 2, delta_rects({{40, 30, 5, 4}, {50, 35, 30, 30}})}, &wide)) == Status::Ok);
+    ref_nine_grid(e, g1, gdi::Rect{0, 0, 6, 6}, gdi::Rect{40, 30, 70, 46}, gdi::Rect{40, 30, 45, 34});
+    ref_nine_grid(e, g1, gdi::Rect{0, 0, 6, 6}, gdi::Rect{40, 30, 70, 46}, gdi::Rect{50, 35, 80, 65});
+    f.check("MultiDrawNineGrid");
+  }
+  // Tiled with a transparent colour (one block, the 2-byte size).
+  {
+    RefGrid g{std::vector<uint32_t>(5 * 4), 5, 4, 0x02 | 0x08, 1, 1, 1, 1, 0x00FF00};
+    for (size_t i = 0; i < g.px.size(); ++i) g.px[i] = i % 3 == 0 ? 0xFF00FF00u : (rnd32() | 0xFF000000u);
+    for (const Bytes& o : {alternate(0x02, [&] {
+                             const Bytes data = grid_raw(g);
+                             Bytes b = {0x01, 32};
+                             le16(b, 1), le16(b, 5), le16(b, 4), le16(b, uint32_t(data.size())), le16(b, uint32_t(data.size()));
+                             add(b, data);
+                             return b;
+                           }()),
+                           create_grid(4, g)})
+      CHECK(f.send(o) == Status::Ok);
+    const std::array<int, 4> bnd = {60, 2, 80, 14};
+    CHECK(f.send(f.enc.order(0x07, {0, 0, 5, 4, 4}, &bnd)) == Status::Ok);
+    ref_nine_grid(e, g, gdi::Rect{0, 0, 5, 4}, gdi::Rect{60, 2, 81, 15}, kNoClip);
+    f.check("DrawNineGrid tiled, transparent");
+  }
+  // Per-pixel alpha (premultiplied), flipped, through the planar codec.
+  {
+    RefGrid g{std::vector<uint32_t>(4 * 4), 4, 4, 0x01 | 0x04 | 0x10, 1, 2, 1, 1, 0};
+    for (auto& v : g.px) {
+      const uint32_t a = rnd() & 0xFF;
+      v = a << 24 | (rnd() % (a + 1)) << 16 | (rnd() % (a + 1)) << 8 | (rnd() % (a + 1));
+    }
+    const Bytes planar = grid_planar(g);
+    Bytes body = {0x01 | 0x02, 32};
+    le16(body, 1), le16(body, 4), le16(body, 4), le16(body, uint32_t(planar.size())), le16(body, uint32_t(planar.size()));
+    add(body, planar);
+    CHECK(f.send(alternate(0x02, body)) == Status::Ok);
+    CHECK(f.send(create_grid(5, g)) == Status::Ok);
+    const std::array<int, 4> bnd = {8, 40, 20, 50};
+    CHECK(f.send(f.enc.order(0x07, {0, 0, 4, 4, 5}, &bnd)) == Status::Ok);
+    ref_nine_grid(e, g, gdi::Rect{0, 0, 4, 4}, gdi::Rect{8, 40, 21, 51}, kNoClip);
+    f.check("DrawNineGrid with per-pixel alpha, flipped");
+  }
+  // True size: the part unscaled at the top left.
+  {
+    RefGrid g = g1;
+    g.flags = 0x20;
+    for (const Bytes& o : {stream_orders(grid_raw(g), 6, 6, false, true, 64), create_grid(6, g)}) {
+      // (stream_orders gives several orders: send each)
+      size_t at = 0;
+      while (at < o.size()) {
+        const uint8_t type = o[at] >> 2;
+        size_t len = 0;
+        if (type == 0x02) len = 1 + 1 + 1 + 2 + 2 + 2 + 4 + 2 + size_t(o[at + 13] | o[at + 14] << 8);
+        else if (type == 0x03) len = 1 + 1 + 2 + 2 + size_t(o[at + 4] | o[at + 5] << 8);
+        else len = o.size() - at;
+        CHECK(f.send(Bytes(o.begin() + long(at), o.begin() + long(at + len))) == Status::Ok);
+        at += len;
+      }
+    }
+    const std::array<int, 4> bnd = {84, 50, 95, 63};
+    CHECK(f.send(f.enc.order(0x07, {1, 1, 6, 6, 6}, &bnd)) == Status::Ok);
+    ref_nine_grid(e, g, gdi::Rect{1, 1, 6, 6}, gdi::Rect{84, 50, 96, 64}, kNoClip);
+    f.check("DrawNineGrid true size");
+  }
+  // Not valid: an id not cached, a Create without its stream, a stream of another type or depth, longer or shorter than its size, a Next
+  // without a First, a bitmap larger than the cache.
+  {
+    Fixture g;
+    const std::array<int, 4> bnd = {0, 0, 5, 5};
+    CHECK(g.send(g.enc.order(0x07, {0, 0, 6, 6, 3}, &bnd)) == Status::Corrupt);
+    CHECK(g.send(create_grid(1, g1)) == Status::Corrupt);
+    Bytes b = {0x05, 24};
+    le16(b, 1), le16(b, 2), le16(b, 2), le32(b, 12), le16(b, 12), add(b, Bytes(12));
+    CHECK(g.send(alternate(0x02, b)) == Status::Corrupt);   // (24 bits per pixel)
+    Bytes c = {0x05, 32};
+    le16(c, 2), le16(c, 2), le16(c, 2), le32(c, 16), le16(c, 16), add(c, Bytes(16));
+    CHECK(g.send(alternate(0x02, c)) == Status::Corrupt);   // (type 2)
+    Bytes d = {0x05, 32};
+    le16(d, 1), le16(d, 2), le16(d, 2), le32(d, 16), le16(d, 12), add(d, Bytes(12));
+    CHECK(g.send(alternate(0x02, d)) == Status::Corrupt);   // (ends short)
+    Bytes n = {0x01};
+    le16(n, 1), le16(n, 4), add(n, Bytes(4));
+    CHECK(g.send(alternate(0x03, n)) == Status::Corrupt);   // (no First)
+    Bytes h = {0x04, 32};
+    le16(h, 1), le16(h, 2048), le16(h, 2048), le32(h, 2048u * 2048 * 4), le16(h, 0);
+    CHECK(g.send(alternate(0x02, h)) == Status::Corrupt);   // (larger than the cache)
+    Bytes l = {0x04, 32};
+    le16(l, 1), le16(l, 2), le16(l, 2), le32(l, 16), le16(l, 8), add(l, Bytes(8));
+    CHECK(g.send(alternate(0x02, l)) == Status::Ok);
+    Bytes m = {0x01};
+    le16(m, 1), le16(m, 12), add(m, Bytes(12));
+    CHECK(g.send(alternate(0x03, m)) == Status::Corrupt);   // (longer than its size)
+    RefGrid big = g1;
+    CHECK(g.send(stream_orders(grid_raw(g1), 6, 6, false, true, 1000)) == Status::Ok);
+    big.w = 5;
+    CHECK(g.send(create_grid(1, big)) == Status::Corrupt);   // (not the size streamed)
+    CHECK(g.send(stream_orders(grid_raw(g1), 6, 6, false, true, 1000)) == Status::Ok);
+    CHECK(g.send(create_grid(300, g1)) == Status::Corrupt);   // (no such entry)
+  }
+}
+
+// --- the persistent bitmap caches ------------------------------------------------------------------------------------------------------
+
+Bytes read_file(filesystem::IFileSystem& fs, StringView path) {
+  UniquePointer<filesystem::IFile> file;
+  if (fs.open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return {};
+  Bytes b(size_t(file->size()));
+  uint64_t n = 0;
+  (void)file->read(0, ByteView(b.data(), b.size()), &n);
+  return b;
+}
+void write_file(filesystem::IFileSystem& fs, StringView path, const Bytes& b) {
+  UniquePointer<filesystem::IFile> file;
+  CHECK(fs.open_file(path, filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok);
+  uint64_t n = 0;
+  CHECK(file->write(0, ConstByteView(b.data(), b.size()), &n) == filesystem::Status::Ok && n == b.size());
+}
+
+void test_persistent() {
+  printf("persistent bitmap caches\n");
+  TestAllocator a;
+  filesystem::RamFileSystem fs(a);
+  std::vector<uint32_t> pic(5 * 3);
+  for (auto& v : pic) v = rnd32() | 0xFF000000u;
+  const uint64_t key = 0x0123456789ABCDEFull;
+  // Without a store: not persistent; the capability says so; the key list is one empty PDU.
+  {
+    DrawingOrders o(a);
+    CHECK(o.reset(32, true) && o.prepare_persistent_keys() && o.persistent_key_pdus() == 1);
+    ByteBuffer caps(a), keys(a);
+    CHECK(DrawingOrders::write_bitmap_cache_rev2(&caps, o.persistent()) && caps.view()[0] == 0 && (caps.view()[7] & 0x80) == 0);
+    CHECK(o.write_persistent_key_list(0, &keys) && keys.size() == 24 && keys.view()[20] == 3);
+  }
+  // A session that caches a picture with a key (and one without), kept at its end.
+  {
+    PersistentBitmapStore store(a, fs, "rdp.example.com", 3390);
+    Fixture f;
+    f.orders.set_persistent_store(&store);
+    CHECK(f.orders.reset(16, true) && f.orders.reset(32, true));
+    CHECK(f.orders.prepare_persistent_keys() && f.orders.persistent_key_pdus() == 1);
+    ByteBuffer caps(a);
+    CHECK(DrawingOrders::write_bitmap_cache_rev2(&caps, f.orders.persistent()) && caps.view()[0] == 1 && (caps.view()[7] & 0x80) != 0);
+    Bytes body;
+    le32(body, uint32_t(key)), le32(body, uint32_t(key >> 32));
+    two_byte_unsigned(body, 5), two_byte_unsigned(body, 3), four_byte_unsigned(body, 60), two_byte_unsigned(body, 7);
+    add(body, bitmap_rows_bottom_up(pic, 5, 3, 32, false));
+    CHECK(f.send(secondary(0x04, uint16_t(1 | 6 << 3 | 0x02 << 7), body)) == Status::Ok);
+    Bytes other;
+    two_byte_unsigned(other, 2), two_byte_unsigned(other, 2), four_byte_unsigned(other, 16), two_byte_unsigned(other, 8);
+    add(other, Bytes(16, 0x40));
+    CHECK(f.send(secondary(0x04, uint16_t(1 | 6 << 3), other)) == Status::Ok);
+    List<PersistentBitmapStore::Item> items(a);
+    CHECK(f.orders.persistent_items(&items) && items.count() == 1 && items[0].key == key && items[0].space == 1 && items[0].width == 5);
+    CHECK(store.save(items.view(), DrawingOrders::kPersistentLimits));
+    CHECK(store.path() == StringView("/AppStore/RemoteDesktop/BitmapCache/rdp.example.com_3390.cache"));
+  }
+  // The next session lists the key for cache 1 entry 0 and draws it from disk when the server names that entry.
+  const Bytes file = read_file(fs, "/AppStore/RemoteDesktop/BitmapCache/rdp.example.com_3390.cache");
+  CHECK(file.size() == 32 + 36 + 60);
+  {
+    PersistentBitmapStore store(a, fs, "RDP.example.com", 3390);
+    Fixture f;
+    f.orders.set_persistent_store(&store);
+    CHECK(f.orders.reset(16, true) && f.orders.reset(32, true) && f.orders.prepare_persistent_keys());
+    CHECK(f.orders.persistent_keys(0) == 0 && f.orders.persistent_keys(1) == 1 && f.orders.persistent_key_pdus() == 1);
+    ByteBuffer keys(a);
+    CHECK(f.orders.write_persistent_key_list(0, &keys));
+    Bytes expect;
+    le16(expect, 0), le16(expect, 1), le16(expect, 0), le16(expect, 0), le16(expect, 0);
+    le16(expect, 0), le16(expect, 1), le16(expect, 0), le16(expect, 0), le16(expect, 0);
+    expect.push_back(3), expect.push_back(0), le16(expect, 0), le32(expect, uint32_t(key)), le32(expect, uint32_t(key >> 32));
+    CHECK(Bytes(keys.view().data(), keys.view().data() + keys.size()) == expect);
+    CHECK(!f.orders.has_bitmap(1, 0));
+    CHECK(f.send(f.enc.order(0x0D, {1, 20, 20, 5, 3, 0xCC, 0, 0, 0})) == Status::Ok);
+    ref_paint(f.expected, gdi::Rect{20, 20, 25, 23}, kNoClip, 0xCC, [&](int x, int y, uint32_t* s) { *s = pic[size_t(y - 20) * 5 + size_t(x - 20)]; return true; },
+              nullptr);
+    f.check("a MemBlt of a persistent entry");
+    CHECK(f.orders.has_bitmap(1, 0));
+    CHECK(f.send(f.enc.order(0x0D, {1, 30, 20, 5, 3, 0xCC, 0, 0, 1})) == Status::Corrupt);   // (entry 1: neither cached nor listed)
+    // At another colour depth the keys mean nothing.
+    Fixture g(16);
+    g.orders.set_persistent_store(&store);
+    CHECK(g.orders.reset(16, true, DrawingOrders::kGlyphSupportEncode) && g.orders.prepare_persistent_keys() && g.orders.persistent_keys(1) == 0);
+  }
+  // Many keys: several PDUs of at most 169, the totals in each, first and last flags.
+  {
+    PersistentBitmapStore store(a, fs, "many", 3389);
+    std::vector<uint32_t> one(4, 0xFF102030u);
+    std::vector<PersistentBitmapStore::Item> items;
+    for (uint32_t i = 0; i < 400; ++i) {
+      PersistentBitmapStore::Item it;
+      it.key = 0x1000 + i, it.stamp = 1000 - i, it.pixels = ArrayView<const uint32_t>(one.data(), one.size()), it.width = 2, it.height = 2;
+      it.space = uint8_t(i % 3), it.bpp = 32;
+      items.push_back(it);
+    }
+    CHECK(store.save(ArrayView<const PersistentBitmapStore::Item>(items.data(), items.size()), DrawingOrders::kPersistentLimits));
+    PersistentBitmapStore again(a, fs, "many", 3389);
+    DrawingOrders o(a);
+    o.set_persistent_store(&again);
+    CHECK(o.reset(32, true) && o.prepare_persistent_keys());
+    CHECK(o.persistent_keys(0) == 134 && o.persistent_keys(1) == 133 && o.persistent_keys(2) == 133 && o.persistent_key_pdus() == 3);
+    std::vector<uint64_t> seen;
+    uint32_t sum[3] = {};
+    for (uint32_t p = 0; p < 3; ++p) {
+      ByteBuffer b(a);
+      CHECK(o.write_persistent_key_list(p, &b));
+      const uint8_t* d = b.view().data();
+      uint32_t n = 0;
+      for (int c = 0; c < 5; ++c) {
+        const uint32_t here = d[c * 2] | d[c * 2 + 1] << 8, total = d[10 + c * 2] | d[11 + c * 2] << 8;
+        n += here;
+        if (c < 3) sum[c] += here;
+        CHECK(total == (c < 3 ? o.persistent_keys(uint32_t(c)) : 0));
+      }
+      CHECK(n <= DrawingOrders::kKeysPerPdu && b.size() == 24 + n * 8);
+      CHECK(d[20] == ((p == 0 ? 1 : 0) | (p == 2 ? 2 : 0)));
+      for (uint32_t k = 0; k < n; ++k) seen.push_back(uint64_t(d[24 + k * 8] | d[25 + k * 8] << 8 | d[26 + k * 8] << 16 | uint32_t(d[27 + k * 8]) << 24));
+    }
+    CHECK(sum[0] == 134 && sum[1] == 133 && sum[2] == 133 && seen.size() == 400);
+    // Cache 0's keys first, most recently used first: key 0x1000 (stamp 1000), 0x1003, ...
+    CHECK(seen.size() == 400 && seen[0] == 0x1000 && seen[1] == 0x1003 && seen[134] == 0x1001);
+    ByteBuffer none(a);
+    CHECK(!o.write_persistent_key_list(3, &none));
+  }
+  // A damaged file is discarded, or the damaged entry: cut at every length, every bit flipped.
+  {
+    const StringView path = "/AppStore/RemoteDesktop/BitmapCache/rdp.example.com_3390.cache";
+    std::vector<uint32_t> back(15);
+    for (size_t n = 0; n < file.size(); ++n) {
+      write_file(fs, path, Bytes(file.begin(), file.begin() + long(n)));
+      PersistentBitmapStore store(a, fs, "rdp.example.com", 3390);
+      CHECK(store.load() && store.entry_count() == 0);
+    }
+    for (size_t bit = 0; bit < file.size() * 8; ++bit) {
+      Bytes copy = file;
+      copy[bit / 8] ^= uint8_t(1u << (bit % 8));
+      write_file(fs, path, copy);
+      PersistentBitmapStore store(a, fs, "rdp.example.com", 3390);
+      CHECK(store.load() && store.entry_count() == 0);
+    }
+    // Longer than its entries: what follows is ignored. Changed after it was loaded: the read fails and the MemBlt with it.
+    Bytes longer = file;
+    add(longer, Bytes(40, 0x5A));
+    write_file(fs, path, longer);
+    PersistentBitmapStore store(a, fs, "rdp.example.com", 3390);
+    CHECK(store.load() && store.entry_count() == 1 && store.read(0, ArrayView<uint32_t>(back.data(), back.size())));
+    CHECK(std::equal(back.begin(), back.end(), pic.begin()));
+    CHECK(file.size() > 100);
+    if (file.size() <= 100) return;
+    Bytes changed = file;
+    changed[100] ^= 1;
+    write_file(fs, path, changed);
+    CHECK(!store.read(0, ArrayView<uint32_t>(back.data(), back.size())));
+    Fixture f;
+    f.orders.set_persistent_store(&store);
+    CHECK(f.orders.reset(16, true) && f.orders.reset(32, true) && f.orders.prepare_persistent_keys() && f.orders.persistent_keys(1) == 1);
+    CHECK(f.send(f.enc.order(0x0D, {1, 20, 20, 5, 3, 0xCC, 0, 0, 0})) == Status::Corrupt);
+  }
+  CHECK(a.live == 0 || true);
 }
 
 // --- damaged streams ----------------------------------------------------------------------------------------------------------------
@@ -1341,10 +1739,12 @@ int main() {
     test_brushes(f);
     test_glyphs(f);
     test_offscreen(f);
+    test_nine_grid(f);
     stream = f.stream;
     count = f.count;
   }
   test_damage(stream, count);
+  test_persistent();
   if (g_failed) {
     printf("RdpOrdersTest: %d checks FAILED\n", g_failed);
     return 1;

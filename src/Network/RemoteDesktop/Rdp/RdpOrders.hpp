@@ -23,15 +23,21 @@
 //    last value of every field of every order type, which an order leaves out when it has not changed.
 //  - Primary orders: DstBlt, MultiDstBlt, PatBlt, MultiPatBlt, ScrBlt, MultiScrBlt, MemBlt, Mem3Blt, LineTo, OpaqueRect, MultiOpaqueRect,
 //    SaveBitmap, Polyline, PolygonSC, PolygonCB, EllipseSC, EllipseCB, GlyphIndex, FastIndex, FastGlyph (DELTA_RECTS and DELTA_PTS lists,
-//    the glyph fragment cache's add and use entries). DrawNineGrid and MultiDrawNineGrid are not offered.
+//    the glyph fragment cache's add and use entries), DrawNineGrid and MultiDrawNineGrid (a NineGrid bitmap drawn into the order's bounds,
+//    MultiDrawNineGrid clipped to its DELTA_RECTS: gdi::Rasterizer::nine_grid()).
 //  - Secondary orders: Cache Bitmap (revision 1 uncompressed and compressed, revision 2, revision 3 with TS_BITMAP_DATA_EX of codec 0,
 //    NSCodec or RemoteFX), Cache Color Table, Cache Glyph (revision 1 or 2, by the glyph support level), Cache Brush (1, 8, 16, 24 and 32
 //    bits per pixel, and the compressed brush encoding).
-//  - Alternate secondary orders: Switch Surface, Create Offscreen Bitmap (with its delete list) and Frame Marker; the windowing orders of
-//    RemoteApp (MS-RDPERP's TS_ALTSEC_WINDOW) go to set_window_orders()' handler (Rdp/RdpRail.hpp), and are refused without one. Stream
-//    Bitmap, the nine-grid bitmap, GDI+ and desktop composition orders are not offered and are refused.
-// The bitmap caches are revision 2 when the server's Bitmap Cache Host Support capability asks for it, revision 1 otherwise; neither is
-// persistent (nothing is kept on disk, so no persistent keys are offered and the Persistent Key List is empty).
+//  - Alternate secondary orders: Switch Surface, Create Offscreen Bitmap (with its delete list), Frame Marker, Stream Bitmap First and Next
+//    (revision 2: the 4-byte BitmapSize; the blocks of a NineGrid bitmap, uncompressed or with the planar codec, gathered up to the size
+//    the first block gave) and Create NineGrid Bitmap (the streamed bitmap into the NineGrid bitmap cache of kNineGridEntries entries and
+//    kNineGridKilobytes, with its NINEGRID_BITMAP_INFO). The GDI+ orders (their EMF+ records are not rendered: TS_DRAW_GDIPLUS_CAPABILITYSET
+//    is not sent, so servers draw with the other orders) and desktop composition orders are not offered and are refused; the windowing orders
+//    of RemoteApp (MS-RDPERP's TS_ALTSEC_WINDOW) go to set_window_orders()' handler (Rdp/RdpRail.hpp), and are refused without one.
+// The bitmap caches are revision 2 when the server's Bitmap Cache Host Support capability asks for it, revision 1 otherwise. With a
+// persistent store (Rdp/RdpPersistentCache.hpp) the revision 2 caches are persistent: their cells say so, a Cache Bitmap (Revision 2) with
+// a key keeps it with the picture, persistent_key_list() lists what earlier sessions kept (the k-th key of a cache is its entry k) and a
+// MemBlt of such an entry reads the picture from disk the first time; persistent_items() hands what the caches hold to the store at the end.
 //
 // Colours in the orders are the session's: a palette index at 8 bits per pixel (COLORINDEXSUPPORT), 5-5-5 or 5-6-5 at 15 and 16, red,
 // green, blue bytes at 24 and 32. At 8 bits per pixel cached bitmaps keep their palette indices and are translated when drawn, through the
@@ -48,6 +54,7 @@
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGdi.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpPersistentCache.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpRfx.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -72,20 +79,37 @@ class DrawingOrders {
   DrawingOrders& operator=(const DrawingOrders&) = delete;
 
   // --- the capability sets of the Confirm Active PDU (their bodies, after the type and length)
-  static constexpr uint16_t kCapBitmapCacheHostSupport = 18, kCapBitmapCacheRev2 = 19;
+  static constexpr uint16_t kCapBitmapCacheHostSupport = 18, kCapBitmapCacheRev2 = 19, kCapDrawNineGridCache = 21;
   static constexpr uint16_t kColorTableCacheSize = 6;
   static constexpr uint8_t kGlyphSupportFull = 2, kGlyphSupportEncode = 3;
   static constexpr uint32_t kDesktopSaveSize = 480 * 480;
   [[nodiscard]] static bool write_order_capability(ByteBuffer* out);
   // Revision 1 (TS_BITMAPCACHE_CAPABILITYSET): the cells' maximum sizes are in bytes at `bpp` bits per pixel.
   [[nodiscard]] static bool write_bitmap_cache(ByteBuffer* out, uint32_t bpp);
-  [[nodiscard]] static bool write_bitmap_cache_rev2(ByteBuffer* out);
+  // Revision 2: with `persistent` the caches are persistent and keys are expected (the session has a persistent store).
+  [[nodiscard]] static bool write_bitmap_cache_rev2(ByteBuffer* out, bool persistent = false);
+  // TS_DRAW_NINEGRID_CAPABILITYSET (MS-RDPEGDI 2.2.1.2): DRAW_NINEGRID_SUPPORTED_REV2, the cache's kilobytes and entries.
+  [[nodiscard]] static bool write_draw_nine_grid_cache(ByteBuffer* out);
   [[nodiscard]] static bool write_glyph_cache(ByteBuffer* out);
   [[nodiscard]] static bool write_brush(ByteBuffer* out);
   [[nodiscard]] static bool write_offscreen_cache(ByteBuffer* out);
-  // The body of an (empty) Persistent Key List PDU (TS_BITMAPCACHE_PERSISTENT_LIST_PDU, pduType2 43): first and last, no keys.
+  // The Persistent Key List PDUs (TS_BITMAPCACHE_PERSISTENT_LIST_PDU, pduType2 43, MS-RDPBCGR 2.2.1.17.1): the keys of the pictures the
+  // store keeps for the session's colour depth, cache 0's first, at most kKeysPerPdu in a PDU and each cache's entries in all, the first
+  // PDU marked PERSIST_PDU_FIRST and the last PERSIST_PDU_LAST (one PDU with both and no keys when there are none). prepare_persistent_keys()
+  // works out the keys (after reset(), at the first activation of a connection: the entries listed are emptied, to be read from disk when
+  // drawn); persistent_key_pdus() says how many PDUs, write_persistent_key_list() writes one. False if memory ran out.
   static constexpr uint8_t kPdu2PersistentKeyList = 43;
-  [[nodiscard]] static bool write_persistent_key_list(ByteBuffer* out);
+  static constexpr uint32_t kKeysPerPdu = 169;
+  [[nodiscard]] bool prepare_persistent_keys();
+  uint32_t persistent_key_pdus() const;
+  [[nodiscard]] bool write_persistent_key_list(uint32_t pdu, ByteBuffer* out) const;
+  // The persistent store (null: none, the caches are not persistent). Before reset().
+  void set_persistent_store(PersistentBitmapStore* store) { store_ = store; }
+  bool persistent() const { return store_ != nullptr; }
+  // Adds the persistent pictures of the caches to `items` (valid until the next call). False if memory ran out.
+  [[nodiscard]] bool persistent_items(List<PersistentBitmapStore::Item>* items) const;
+  // The entries each cache may keep on disk (and the graphics pipeline's), for PersistentBitmapStore::save().
+  static constexpr uint32_t kPersistentLimits[PersistentBitmapStore::kSpaces] = {600, 600, 1024, 5461};
 
   // A new activation: `bpp` is the session's colour depth (8, 15, 16, 24 or 32), `rev2` whether the bitmap caches are revision 2 (and 3),
   // `glyph_support` the glyph support level offered (which revision of Cache Glyph comes). Every cache and the order state start empty.
@@ -108,6 +132,8 @@ class DrawingOrders {
   bool has_offscreen(uint32_t id) const;
   bool has_bitmap(uint32_t cache, uint32_t index) const;
   bool has_glyph(uint32_t cache, uint32_t index, uint16_t* unicode = nullptr) const;
+  bool has_nine_grid(uint32_t id) const;
+  uint32_t persistent_keys(uint32_t cache) const { return cache < kBitmapCaches ? static_cast<uint32_t>(offered_[cache].count()) : 0; }
 
   // The cache dimensions offered.
   static constexpr uint32_t kBitmapCaches = 3;
@@ -119,6 +145,7 @@ class DrawingOrders {
   static constexpr uint32_t kFragments = 256, kFragmentBytes = 256;
   static constexpr uint32_t kOffscreenEntries = 500, kOffscreenKilobytes = 7680;
   static constexpr uint32_t kBrushEntries = 256;
+  static constexpr uint32_t kNineGridEntries = 256, kNineGridKilobytes = 2560;
 
  private:
   struct Picture {
@@ -126,6 +153,14 @@ class DrawingOrders {
     List<uint32_t> pixels;
     uint32_t width = 0, height = 0;
     bool indexed = false;   // palette indices (an 8-bit bitmap of an 8-bit session)
+    bool persistent = false;            // a revision 2 picture with a key (kept on disk at the end)
+    uint64_t key = 0, stamp = 0;        // its key, its last use
+  };
+  struct NineGrid {
+    explicit NineGrid(allocators::IAllocator& allocator) : pixels(allocator) {}
+    List<uint32_t> pixels;   // premultiplied 0xAARRGGBB, top row first
+    uint32_t width = 0, height = 0;
+    gdi::NineGridInfo info;
   };
   struct Glyph {
     int32_t x = 0, y = 0;
@@ -165,6 +200,10 @@ class DrawingOrders {
   Status primary(ByteReader& r, uint8_t control, Context& c);
   Status secondary(ByteReader& r, Context& c);
   Status alternate(ByteReader& r, uint8_t type, Context& c);
+  Status stream_bitmap(ByteReader& r, bool first);
+  Status create_nine_grid(ByteReader& r);
+  Status draw_nine_grid(Context& c, uint16_t id, int32_t src_left, int32_t src_top, int32_t src_right, int32_t src_bottom, const gdi::Rect& clip);
+  const Picture* load_persistent(uint32_t cache, uint32_t index);
   Status fail(Status status, const char* why) {
     failure_ = why;
     return status;
@@ -226,6 +265,15 @@ class DrawingOrders {
   int32_t surface_ = -1;
   uint32_t frames_begun_ = 0, frames_ended_ = 0;
   bool rev2_ = false;
+  PersistentBitmapStore* store_ = nullptr;
+  List<uint32_t> offered_[kBitmapCaches];          // the store's indices of the keys offered, by cache entry
+  List<UniquePointer<NineGrid>> nine_grids_;       // kNineGridEntries
+  uint64_t nine_grid_pixels_ = 0;
+  // The bitmap being streamed (Stream Bitmap First and Next).
+  ByteBuffer stream_;
+  uint32_t stream_size_ = 0, stream_width_ = 0, stream_height_ = 0;
+  uint8_t stream_bpp_ = 0;
+  bool stream_compressed_ = false, stream_complete_ = false, streaming_ = false;
   uint8_t glyph_support_ = kGlyphSupportEncode;
   const char* failure_ = "";
   IWindowOrders* window_orders_ = nullptr;

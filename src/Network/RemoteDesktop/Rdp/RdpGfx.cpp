@@ -19,6 +19,7 @@
 // The graphics pipeline (MS-RDPEGFX). See Rdp/RdpGfx.hpp.
 
 #include "Network/RemoteDesktop/Rdp/RdpGfx.hpp"
+#include "Desktop/RemoteScreenScaler.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Move.hpp"
@@ -34,7 +35,7 @@ struct CapabilitySet {
   uint32_t version, flags;
 };
 constexpr CapabilitySet kAdvertised[] = {
-    {GraphicsPipeline::kVersion107, GraphicsPipeline::kFlagSmallCache | GraphicsPipeline::kFlagScaledMapDisable},
+    {GraphicsPipeline::kVersion107, GraphicsPipeline::kFlagSmallCache},
     {GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache},
     {GraphicsPipeline::kVersion105, GraphicsPipeline::kFlagSmallCache},
     {GraphicsPipeline::kVersion104, GraphicsPipeline::kFlagSmallCache},
@@ -68,12 +69,17 @@ struct GraphicsPipeline::Surface {
   uint8_t format = kFormatXrgb;
   uint32_t width = 0, height = 0;
   List<uint32_t> pixels;
-  bool mapped = false;
+  enum class Mapping : uint8_t { None, Output, ScaledOutput, Window };
+  Mapping mapping = Mapping::None;
   uint32_t origin_x = 0, origin_y = 0;
-  // RemoteApp: mapped to a remote window instead (its mapped part, shown at the target size)
-  bool to_window = false;
-  uint64_t window = 0;
-  uint32_t mapped_width = 0, mapped_height = 0, target_width = 0, target_height = 0;
+  // MapSurfaceToScaledOutput: the size on the output, the scaler and the scaled picture (target_width x target_height).
+  uint32_t target_width = 0, target_height = 0;
+  UniquePointer<desktop::RemoteScreenScaler> scaler;
+  UniquePointer<List<uint32_t>> scaled;
+  // MapSurfaceToWindow and MapSurfaceToScaledWindow: the window, its part of the surface (mapped_*) and its size on the desktop (target_*).
+  uint64_t window_id = 0;
+  uint32_t mapped_width = 0, mapped_height = 0;
+  bool on_output() const { return mapping == Mapping::Output || mapping == Mapping::ScaledOutput; }
   gfx::Rect dirty;   // changed since the last present (empty when left == right)
   UniquePointer<gfx::AvcDecoder> avc;
   List<UniquePointer<Context>> contexts;
@@ -84,10 +90,11 @@ struct GraphicsPipeline::CacheEntry {
   explicit CacheEntry(allocators::IAllocator& allocator) : pixels(allocator) {}
   uint32_t width = 0, height = 0;
   List<uint32_t> pixels;
+  uint64_t key = 0, stamp = 0;   // the server's cacheKey; the last use (for the persistent store)
 };
 
 GraphicsPipeline::GraphicsPipeline(allocators::IAllocator& allocator, IChannelHost& host, IGraphicsOutput& output)
-    : allocator_(allocator), host_(host), output_(output), decompressor_(allocator), message_(allocator), surfaces_(allocator), cache_(allocator),
+    : allocator_(allocator), host_(host), output_(output), offered_(allocator), decompressor_(allocator), message_(allocator), surfaces_(allocator), cache_(allocator),
       clear_(allocator), rfx_(allocator), scratch_(allocator) {}
 
 GraphicsPipeline::~GraphicsPipeline() = default;
@@ -120,9 +127,9 @@ const GraphicsPipeline::Surface* GraphicsPipeline::find(uint16_t id) const {
 }
 
 void GraphicsPipeline::forget() {
-  for (UniquePointer<Surface>& s : surfaces_)
-    if (s->to_window) output_.graphics_window_unmapped(s->window);
+  for (UniquePointer<Surface>& s : surfaces_) unmap(*s);
   surfaces_.clear();
+  offered_.clear();
   surface_pixels_ = 0;
   cache_.clear();
   cache_used_ = 0;
@@ -261,14 +268,15 @@ bool GraphicsPipeline::handle(uint16_t command, ConstByteView body) {
     case kCacheImportReply:
       ok = cache_import_reply(r);
       break;
+    case kMapSurfaceToScaledOutput:
+      ok = map_scaled_output(r);
+      break;
     case kMapSurfaceToWindow:
     case kMapSurfaceToScaledWindow:
       if (!output_.graphics_windows()) [[unlikely]]
         return unsupported("the server mapped a graphics surface to a RemoteApp window, which this client does not offer");
-      ok = map_surface_to_window(r, command == kMapSurfaceToScaledWindow);
+      ok = map_window(r, command == kMapSurfaceToScaledWindow);
       break;
-    case kMapSurfaceToScaledOutput:
-      return unsupported("the server mapped a graphics surface with scaling, which this client said it does not take");
     default:
       return fail("a graphics pipeline PDU of an unknown or client-only kind");
   }
@@ -292,9 +300,33 @@ bool GraphicsPipeline::caps_confirm(ByteReader& r) {
   cache_.clear();
   cache_used_ = 0;
   if (!cache_.resize(cache_slots_)) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
-  // RDPGFX_CACHE_IMPORT_OFFER_PDU (2.2.2.16) with no entries: there is no persistent cache to offer.
-  const uint8_t none[2] = {0, 0};
-  return send_pdu(kCacheImportOffer, ConstByteView(none, 2));
+  return send_import_offer();
+}
+
+// RDPGFX_CACHE_IMPORT_OFFER_PDU (2.2.2.16): cacheEntriesCount, then an RDPGFX_CACHE_ENTRY_METADATA (cacheKey, bitmapLength) for each entry of
+// the persistent store (3.3.5.16), the most recently used first: fewer than 5,462 of them, no more than the cache has slots, and no more bytes
+// than it holds.
+bool GraphicsPipeline::send_import_offer() {
+  offered_.clear();
+  List<uint32_t> kept(allocator_);
+  if (store_ && (!store_->load() || !store_->list(PersistentBitmapStore::kGraphicsSpace, 32, &kept))) [[unlikely]]
+    return host_.channel_fail(SessionError::OutOfMemory, StringView());
+  ByteBuffer body(allocator_);
+  uint64_t bytes = 0;
+  const uint32_t most = cache_slots_ < kMaxImportEntries ? cache_slots_ : kMaxImportEntries;
+  bool ok = body.put16(0);
+  for (uint32_t index : kept) {
+    if (offered_.count() >= most) break;
+    const PersistentBitmapStore::Entry& e = store_->entry(index);
+    const uint64_t size = uint64_t{e.width} * e.height * 4;
+    if (e.width > kMaxSide || e.height > kMaxSide || size > cache_limit_ - bytes) continue;
+    bytes += size;
+    ok = ok && body.put32(static_cast<uint32_t>(e.key)) && body.put32(static_cast<uint32_t>(e.key >> 32)) && body.put32(static_cast<uint32_t>(size)) &&
+         offered_.push_back(index);
+  }
+  const uint32_t count = static_cast<uint32_t>(offered_.count());
+  if (!ok || !body.patch8(0, static_cast<uint8_t>(count)) || !body.patch8(1, static_cast<uint8_t>(count >> 8))) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
+  return send_pdu(kCacheImportOffer, body.view());
 }
 
 // RDPGFX_RESET_GRAPHICS_PDU (2.2.2.14): width, height, monitorCount, the monitors (left, top, right, bottom, flags), padded to 340 bytes.
@@ -318,7 +350,7 @@ bool GraphicsPipeline::reset_graphics(ByteReader& r) {
   }
   // (the output is new: what the mapped surfaces hold goes on it again)
   for (UniquePointer<Surface>& s : surfaces_)
-    if (s->mapped) touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
+    if (s->on_output()) touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
   clear_.reset();
   output_.graphics_changed();
   return true;
@@ -348,8 +380,8 @@ bool GraphicsPipeline::delete_surface(ByteReader& r) {
   if (!r.ok()) [[unlikely]] return fail("a graphics Delete Surface that is not valid");
   for (uint64_t i = 0; i < surfaces_.count(); ++i) {
     if (surfaces_[i]->id != id) continue;
+    unmap(*surfaces_[i]);
     surface_pixels_ -= uint64_t{surfaces_[i]->width} * surfaces_[i]->height;
-    if (surfaces_[i]->to_window) output_.graphics_window_unmapped(surfaces_[i]->window);
     (void)surfaces_.remove_at(i);
     return true;
   }
@@ -363,32 +395,64 @@ bool GraphicsPipeline::map_surface(ByteReader& r) {
   const uint32_t x = r.le32(), y = r.le32();
   Surface* s = find(id);
   if (!r.ok() || !s || x > kMaxSide || y > kMaxSide) [[unlikely]] return fail("a graphics Map Surface To Output that is not valid");
-  if (s->to_window) output_.graphics_window_unmapped(s->window);
-  s->to_window = false;
-  s->mapped = true;
+  unmap(*s);
+  s->mapping = Surface::Mapping::Output;
   s->origin_x = x, s->origin_y = y;
   touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
   return true;
 }
 
-// RDPGFX_MAP_SURFACE_TO_WINDOW_PDU (2.2.2.20): surfaceId, windowId (64 bits), mappedWidth, mappedHeight; RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU
-// (2.2.2.23) adds targetWidth and targetHeight. The surface's top left mappedWidth x mappedHeight is the window's picture.
-bool GraphicsPipeline::map_surface_to_window(ByteReader& r, bool scaled) {
+// RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU (2.2.2.22): surfaceId, reserved, outputOriginX, outputOriginY, targetWidth, targetHeight. The whole
+// surface shows at the origin, scaled to the target size (3.3.5.22). The scaled picture counts against the surfaces' memory.
+bool GraphicsPipeline::map_scaled_output(ByteReader& r) {
   const uint16_t id = r.le16();
-  const uint64_t window = r.le64();
-  const uint32_t width = r.le32(), height = r.le32();
-  const uint32_t target_width = scaled ? r.le32() : width, target_height = scaled ? r.le32() : height;
+  (void)r.le16();
+  const uint32_t x = r.le32(), y = r.le32(), w = r.le32(), h = r.le32();
   Surface* s = find(id);
-  if (!r.ok() || !r.at_end() || !s || width == 0 || height == 0 || width > s->width || height > s->height || target_width == 0 || target_height == 0 ||
-      target_width > kMaxSide || target_height > kMaxSide) [[unlikely]]
-    return fail("a graphics Map Surface To Window that is not valid");
-  if (s->to_window && s->window != window) output_.graphics_window_unmapped(s->window);
-  s->mapped = false;
-  s->to_window = true;
-  s->window = window;
-  s->mapped_width = width, s->mapped_height = height, s->target_width = target_width, s->target_height = target_height;
+  if (!r.ok() || !r.at_end() || !s || x > kMaxSide || y > kMaxSide || w == 0 || h == 0 || w > kMaxSide || h > kMaxSide) [[unlikely]]
+    return fail("a graphics Map Surface To Scaled Output that is not valid");
+  unmap(*s);
+  const uint64_t pixels = uint64_t{w} * h;
+  if (pixels > kMaxSurfacePixels - surface_pixels_) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, "the graphics surfaces are too large");
+  s->scaler = UniquePointer<desktop::RemoteScreenScaler>::make(allocator_, allocator_);
+  s->scaled = UniquePointer<List<uint32_t>>::make(allocator_, allocator_);
+  if (!s->scaler || !s->scaled || !s->scaler->configure(s->width, s->height, w, h) || !s->scaled->resize(pixels)) [[unlikely]] {
+    s->scaler = UniquePointer<desktop::RemoteScreenScaler>();
+    s->scaled = UniquePointer<List<uint32_t>>();
+    return host_.channel_fail(SessionError::OutOfMemory, StringView());
+  }
+  surface_pixels_ += pixels;
+  s->mapping = Surface::Mapping::ScaledOutput;
+  s->origin_x = x, s->origin_y = y, s->target_width = w, s->target_height = h;
   touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(s->width), static_cast<int32_t>(s->height)});
   return true;
+}
+
+// RDPGFX_MAP_SURFACE_TO_WINDOW_PDU (2.2.2.20): surfaceId, windowId (u64), mappedWidth, mappedHeight; RDPGFX_MAP_SURFACE_TO_SCALED_WINDOW_PDU
+// (2.2.2.23) adds targetWidth and targetHeight. The mapped part lies within the surface.
+bool GraphicsPipeline::map_window(ByteReader& r, bool scaled) {
+  const uint16_t id = r.le16();
+  const uint64_t window = r.le64();
+  const uint32_t w = r.le32(), h = r.le32();
+  const uint32_t tw = scaled ? r.le32() : w, th = scaled ? r.le32() : h;   // (unscaled: shown at the mapped size)
+  Surface* s = find(id);
+  if (!r.ok() || !r.at_end() || !s || w == 0 || h == 0 || w > s->width || h > s->height || tw == 0 || th == 0 || tw > kMaxSide || th > kMaxSide)
+      [[unlikely]]
+    return fail("a graphics Map Surface To Window that is not valid");
+  unmap(*s);
+  s->mapping = Surface::Mapping::Window;
+  s->window_id = window, s->mapped_width = w, s->mapped_height = h, s->target_width = tw, s->target_height = th;
+  touch(*s, gfx::Rect{0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h)});
+  return true;
+}
+
+// The surface shows nowhere any longer (what it showed on the output stays there).
+void GraphicsPipeline::unmap(Surface& s) {
+  if (s.mapping == Surface::Mapping::Window) output_.graphics_window_unmapped(s.window_id);
+  if (s.scaled) surface_pixels_ -= s.scaled->count();
+  s.scaler = UniquePointer<desktop::RemoteScreenScaler>();
+  s.scaled = UniquePointer<List<uint32_t>>();
+  s.mapping = Surface::Mapping::None;
 }
 
 // RDPGFX_END_FRAME_PDU (2.2.2.12): frameId. The frame is shown and acknowledged (RDPGFX_FRAME_ACKNOWLEDGE_PDU, 2.2.2.13: queueDepth,
@@ -422,13 +486,16 @@ void GraphicsPipeline::touch(Surface& surface, const gfx::Rect& rect) {
 
 void GraphicsPipeline::present() {
   bool any = false;
-  // The surfaces of RemoteApp windows: their changed parts to the windows.
+  // The surfaces of RemoteApp windows: their changed parts (within the mapped part) to the windows, before the output's lock is taken.
   for (UniquePointer<Surface>& sp : surfaces_) {
     Surface& s = *sp;
-    if (!s.to_window || s.dirty.left >= s.dirty.right) continue;
-    const gfx::Rect d = s.dirty;
+    if (s.mapping != Surface::Mapping::Window || s.dirty.left >= s.dirty.right) continue;
+    gfx::Rect d = s.dirty;
     s.dirty = gfx::Rect();
-    if (!output_.graphics_window_update(s.window, s.pixels.view(), s.width, s.mapped_width, s.mapped_height, s.target_width, s.target_height, d)) [[unlikely]] {
+    d.right = d.right < int32_t(s.mapped_width) ? d.right : int32_t(s.mapped_width);
+    d.bottom = d.bottom < int32_t(s.mapped_height) ? d.bottom : int32_t(s.mapped_height);
+    if (d.left >= d.right || d.top >= d.bottom) continue;
+    if (!output_.graphics_window_update(s.window_id, s.pixels.view(), s.width, s.mapped_width, s.mapped_height, s.target_width, s.target_height, d)) [[unlikely]] {
       (void)host_.channel_fail(SessionError::OutOfMemory, StringView());
       return;
     }
@@ -441,7 +508,11 @@ void GraphicsPipeline::present() {
       Surface& s = *sp;
       const gfx::Rect d = s.dirty;
       s.dirty = gfx::Rect();
-      if (!s.mapped || d.left >= d.right) continue;
+      if (s.mapping == Surface::Mapping::None || s.mapping == Surface::Mapping::Window || d.left >= d.right) continue;
+      if (s.mapping == Surface::Mapping::ScaledOutput) {
+        any |= present_scaled(s, fb, d);
+        continue;
+      }
       // The changed part, clipped to the output; the output is opaque.
       const int64_t left = int64_t{s.origin_x} + d.left, top = int64_t{s.origin_y} + d.top;
       const int64_t right = (int64_t{s.origin_x} + d.right) < int64_t{fb.width()} ? int64_t{s.origin_x} + d.right : int64_t{fb.width()};
@@ -459,6 +530,27 @@ void GraphicsPipeline::present() {
     }
   }
   if (any) output_.graphics_changed();
+}
+
+// The shown pixels a changed part of a scaled surface reaches, scaled again and put on the output (clipped to it, opaque).
+bool GraphicsPipeline::present_scaled(Surface& s, RemoteFramebuffer& fb, const gfx::Rect& d) {
+  const graphics::Rect2D area = s.scaler->affected(graphics::Rect2D{d.left, d.top, uint32_t(d.right - d.left), uint32_t(d.bottom - d.top)});
+  if (area.width == 0 || area.height == 0) return false;
+  ArrayView<uint32_t> scaled = s.scaled->view();
+  if (!s.scaler->scale(s.pixels.view(), s.width, scaled, area)) [[unlikely]] return false;
+  const int64_t left = int64_t{s.origin_x} + area.x, top = int64_t{s.origin_y} + area.y;
+  const int64_t right_end = left + area.width, bottom_end = top + area.height;
+  const int64_t right = right_end < int64_t{fb.width()} ? right_end : int64_t{fb.width()};
+  const int64_t bottom = bottom_end < int64_t{fb.height()} ? bottom_end : int64_t{fb.height()};
+  if (left >= right || top >= bottom) return false;
+  const uint32_t n = static_cast<uint32_t>(right - left);
+  for (int64_t y = top; y < bottom; ++y) {
+    ArrayView<uint32_t> out = fb.span(static_cast<uint32_t>(left), static_cast<uint32_t>(y), n);
+    ArrayView<const uint32_t> in = scaled.subview(static_cast<uint64_t>(y - s.origin_y) * s.target_width + uint32_t(area.x), n);
+    for (uint32_t i = 0; i < n; ++i) out[i] = in[i] | 0xFF000000u;
+  }
+  fb.damage(static_cast<int32_t>(left), static_cast<int32_t>(top), n, static_cast<uint32_t>(bottom - top));
+  return true;
 }
 
 // --- pictures ------------------------------------------------------------------------------------------------------------------------------------
@@ -625,7 +717,7 @@ bool GraphicsPipeline::surface_to_surface(ByteReader& r) {
 // RDPGFX_SURFACE_TO_CACHE_PDU (2.2.2.6): surfaceId, cacheKey, cacheSlot (1 to the slots), rectSrc.
 bool GraphicsPipeline::surface_to_cache(ByteReader& r) {
   const uint16_t id = r.le16();
-  (void)r.le64();   // cacheKey (for a persistent cache, which there is not)
+  const uint64_t key = r.le64();
   const uint16_t slot = r.le16();
   const gfx::Rect source = read_rect16(r);
   Surface* s = find(id);
@@ -639,6 +731,8 @@ bool GraphicsPipeline::surface_to_cache(ByteReader& r) {
   UniquePointer<CacheEntry> fresh = UniquePointer<CacheEntry>::make(allocator_, allocator_);
   if (!fresh || !fresh->pixels.resize(uint64_t{w} * h)) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
   fresh->width = w, fresh->height = h;
+  fresh->key = key;
+  fresh->stamp = store_ ? store_->next_stamp() : 0;
   (void)gfx::get_pixels(s->target(), source.left, source.top, w, h, fresh->pixels.view());
   entry = util::move(fresh);
   cache_used_ = cache_used_ - freed + bytes;
@@ -651,8 +745,9 @@ bool GraphicsPipeline::cache_to_surface(ByteReader& r) {
   Surface* s = find(id);
   if (!r.ok() || !s || slot == 0 || slot > cache_slots_ || r.remaining() != uint64_t{count} * 4) [[unlikely]]
     return fail("a graphics Cache To Surface that is not valid");
-  const CacheEntry* entry = cache_.view()[slot - 1u].get();
+  CacheEntry* entry = cache_.view()[slot - 1u].get();
   if (!entry) [[unlikely]] return fail("a graphics Cache To Surface of an empty cache slot");
+  if (store_) entry->stamp = store_->next_stamp();
   gfx::Target target = s->target();
   for (uint32_t i = 0; i < count; ++i) {
     const int32_t x = r.le16(), y = r.le16();
@@ -674,10 +769,42 @@ bool GraphicsPipeline::evict_cache_entry(ByteReader& r) {
   return true;
 }
 
-// RDPGFX_CACHE_IMPORT_REPLY_PDU (2.2.2.17): importedEntriesCount and a slot for each entry offered. The offer was empty, so is the reply.
+// RDPGFX_CACHE_IMPORT_REPLY_PDU (2.2.2.17): importedEntriesCount (N: the first N entries offered were imported) and their cacheSlots. The
+// pictures go from the store into those slots (3.3.5.17). A picture that no longer reads back from disk (the file changed since it was
+// checked) leaves its slot empty: a Cache To Surface of it then ends the session rather than draw something else.
 bool GraphicsPipeline::cache_import_reply(ByteReader& r) {
   const uint16_t count = r.le16();
-  if (!r.ok() || count != 0 || !r.at_end()) [[unlikely]] return fail("a graphics Cache Import Reply for entries that were not offered");
+  if (!r.ok() || count > offered_.count() || r.remaining() != uint64_t{count} * 2) [[unlikely]]
+    return fail("a graphics Cache Import Reply for entries that were not offered");
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint16_t slot = r.le16();
+    if (slot == 0 || slot > cache_slots_) [[unlikely]] return fail("a graphics Cache Import Reply with a cache slot that is not valid");
+    const PersistentBitmapStore::Entry& e = store_->entry(offered_[i]);
+    const uint64_t bytes = uint64_t{e.width} * e.height * 4;
+    UniquePointer<CacheEntry>& entry = cache_.view()[slot - 1u];
+    const uint64_t freed = entry ? uint64_t{entry->width} * entry->height * 4 : 0;
+    if (bytes > cache_limit_ - (cache_used_ - freed)) [[unlikely]] return fail("the server put more into the graphics cache than it holds");
+    UniquePointer<CacheEntry> fresh = UniquePointer<CacheEntry>::make(allocator_, allocator_);
+    if (!fresh || !fresh->pixels.resize(uint64_t{e.width} * e.height)) [[unlikely]] return host_.channel_fail(SessionError::OutOfMemory, StringView());
+    fresh->width = e.width, fresh->height = e.height, fresh->key = e.key, fresh->stamp = e.stamp;
+    cache_used_ -= freed;
+    entry = UniquePointer<CacheEntry>();
+    if (!store_->read(offered_[i], fresh->pixels.view())) [[unlikely]] continue;
+    entry = util::move(fresh);
+    cache_used_ += bytes;
+  }
+  offered_.clear();
+  return true;
+}
+
+bool GraphicsPipeline::persistent_items(List<PersistentBitmapStore::Item>* items) const {
+  for (const UniquePointer<CacheEntry>& e : cache_) {
+    if (!e || e->width == 0 || e->height == 0) continue;
+    PersistentBitmapStore::Item item;
+    item.key = e->key, item.stamp = e->stamp, item.pixels = e->pixels.view(), item.width = e->width, item.height = e->height;
+    item.space = PersistentBitmapStore::kGraphicsSpace, item.bpp = 32;
+    if (!items->push_back(item)) [[unlikely]] return false;
+  }
   return true;
 }
 

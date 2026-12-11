@@ -32,7 +32,8 @@
 //  - AVC420, AVC444 and AVC444v2 (2.2.4.4 to 2.2.4.6, AvcDecoder, one per surface): the metablocks (region rectangles with their
 //    quantization and quality), H.264 through the software decoder (hardware::H264Decoder), the YUV 4:4:4 reconstruction of 3.3.8.3 (the
 //    luma frame's chroma upsampled, the chroma frame's samples placed as version 1 or version 2 lays them out, the remaining quarter
-//    reconstructed from the 4:2:0 average where it differs by more than 30) and the conversion to RGB with the BT.709 full-range matrix.
+//    reconstructed from the 4:2:0 average where it differs by more than 30) and the conversion to RGB with the matrix and range the stream's VUI
+//    signals (BT.709 full range, 3.3.8.3's, when it signals none).
 //  - Alpha (2.2.4.3, decode_alpha): the alpha channel of a rectangle, raw or run-length coded.
 //  - Uncompressed (decode_gfx_uncompressed): 32-bit pixels, XRGB or ARGB.
 // Planar (MS-RDPEGDI 2.2.2.5.1, Rdp/RdpCodecs.hpp, top-down here) and RemoteFX (Rdp/RdpRfx.hpp) are the older decoders.
@@ -156,8 +157,20 @@ class AvcDecoder {
   // An RFX_AVC444_BITMAP_STREAM (version 1) or RFX_AVC444V2_BITMAP_STREAM (`v2`).
   [[nodiscard]] Status decode_444(ConstByteView stream, bool v2, Target& surface, Rect* drawn);
 
-  // The YUV to RGB conversion the codec uses: BT.709 with full-range samples (MS-RDPEGFX 3.3.8.3), to 0xFFRRGGBB.
-  static uint32_t yuv_to_rgb(int32_t y, int32_t u, int32_t v);
+  // The YUV to RGB conversion of a picture, to 0xFFRRGGBB: the matrix and range the H.264 stream's VUI signals (video_signal_type_present_flag,
+  // video_full_range_flag and matrix_coefficients of ITU-T H.264 Table E-5: 1 BT.709, 4 FCC, 5 and 6 BT.601, 7 SMPTE 240M, 9 and 10 BT.2020
+  // (10, the constant-luminance form, is converted as the non-constant one), 0 GBR, 8 YCgCo, 2 and the reserved values BT.709); a stream
+  // that signals nothing is MS-RDPEGFX 3.3.8.3's BT.709 with full-range samples. Coefficients in 16.16 fixed point.
+  struct ColorMatrix {
+    enum Layout : uint8_t { kYcbcr, kGbr, kYcgco };
+    int32_t y_scale = 65536, y_offset = 0, c_scale = 65536;   // Y' = (Y - y_offset) * y_scale; C' = (C - 128) * c_scale (both 16.16)
+    int32_t rv = 0, gu = 0, gv = 0, bu = 0;                     // R = Y' + rv V', G = Y' - gu U' - gv V', B = Y' + bu U' (16.16)
+    Layout layout = kYcbcr;
+  };
+  static ColorMatrix color_matrix(bool signalled, uint8_t matrix_coefficients, bool full_range);
+  static uint32_t yuv_to_rgb(const ColorMatrix& m, int32_t y, int32_t u, int32_t v);
+  // The matrix of the last picture decoded (for the tests).
+  const ColorMatrix& matrix() const { return matrix_; }
 
   struct Metablock {
     explicit Metablock(allocators::IAllocator& allocator) : rects(allocator), quality(allocator) {}
@@ -178,6 +191,7 @@ class AvcDecoder {
   Metablock meta_, meta2_;
   List<uint8_t> y444_, u444_, v444_;   // AVC444's picture, kept between frames (a luma or chroma frame alone updates part of it)
   uint32_t plane_width_ = 0, plane_height_ = 0;
+  ColorMatrix matrix_ = color_matrix(false, 2, true);
 };
 
 // --- Alpha and uncompressed ------------------------------------------------------------------------------------------------------------------

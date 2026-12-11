@@ -67,11 +67,56 @@ void grow(Rect* box, const Rect& r) {
 
 }  // namespace
 
-uint32_t AvcDecoder::yuv_to_rgb(int32_t y, int32_t u, int32_t v) {
-  // BT.709, full range, in 8.8 fixed point: R = Y + 1.5748 V, G = Y - 0.1873 U - 0.4681 V, B = Y + 1.8556 U (U and V less 128).
-  const int32_t c = 256 * y, d = u - 128, e = v - 128;
-  const uint32_t r = clip8((c + 403 * e) >> 8), g = clip8((c - 48 * d - 120 * e) >> 8), b = clip8((c + 475 * d) >> 8);
-  return 0xFF000000u | (r << 16) | (g << 8) | b;
+AvcDecoder::ColorMatrix AvcDecoder::color_matrix(bool signalled, uint8_t matrix_coefficients, bool full_range) {
+  // Kr and Kb of each matrix (ITU-T H.264 Table E-5) in millionths; Kg = 1 - Kr - Kb.
+  ColorMatrix m;
+  if (!signalled) full_range = true, matrix_coefficients = 1;   // (MS-RDPEGFX 3.3.8.3: BT.709, full range)
+  int64_t kr = 212600, kb = 72200;                               // BT.709 (1), and unspecified (2) or reserved
+  switch (matrix_coefficients) {
+    case 0: m.layout = ColorMatrix::kGbr; break;
+    case 4: kr = 300000, kb = 110000; break;                     // FCC
+    case 5:
+    case 6: kr = 299000, kb = 114000; break;                     // BT.601 (BT.470 B/G, SMPTE 170M)
+    case 7: kr = 212000, kb = 87000; break;                      // SMPTE 240M
+    case 8: m.layout = ColorMatrix::kYcgco; break;
+    case 9:
+    case 10: kr = 262700, kb = 59300; break;                     // BT.2020
+    default: break;
+  }
+  constexpr int64_t kOne = 1000000;
+  auto fixed = [](int64_t num, int64_t den) { return static_cast<int32_t>((num * 65536 + den / 2) / den); };
+  // Limited range: Y 16..235 and chroma 16..240 stretched to 0..255 (GBR: every component has the luma's range).
+  m.y_offset = full_range ? 0 : 16;
+  m.y_scale = full_range ? 65536 : fixed(255, 219);
+  m.c_scale = full_range ? 65536 : fixed(255, m.layout == ColorMatrix::kGbr ? 219 : 224);
+  const int64_t kg = kOne - kr - kb;
+  m.rv = fixed(2 * (kOne - kr), kOne);
+  m.bu = fixed(2 * (kOne - kb), kOne);
+  m.gu = fixed(2 * kb * (kOne - kb), kg * kOne);
+  m.gv = fixed(2 * kr * (kOne - kr), kg * kOne);
+  return m;
+}
+
+uint32_t AvcDecoder::yuv_to_rgb(const ColorMatrix& m, int32_t y, int32_t u, int32_t v) {
+  const int64_t yy = int64_t{y - m.y_offset} * m.y_scale;   // 16.16
+  int64_t r, g, b;
+  switch (m.layout) {
+    case ColorMatrix::kGbr:   // (Y is G, Cb is B, Cr is R, each with the luma's offset)
+      g = yy, b = int64_t{u - m.y_offset} * m.c_scale, r = int64_t{v - m.y_offset} * m.c_scale;
+      break;
+    case ColorMatrix::kYcgco: {
+      const int64_t cg = int64_t{u - 128} * m.c_scale, co = int64_t{v - 128} * m.c_scale, t = yy - cg;
+      g = yy + cg, b = t - co, r = t + co;
+      break;
+    }
+    default: {
+      const int64_t d = int64_t{u - 128} * m.c_scale, e = int64_t{v - 128} * m.c_scale;   // (16.16: the coefficients' products are 32.32)
+      r = yy + ((m.rv * e) >> 16), g = yy - ((m.gu * d + m.gv * e) >> 16), b = yy + ((m.bu * d) >> 16);
+      break;
+    }
+  }
+  auto out = [](int64_t x) { return clip8(static_cast<int32_t>((x + 32768) >> 16)); };
+  return 0xFF000000u | (out(r) << 16) | (out(g) << 8) | out(b);
 }
 
 struct AvcDecoder::Frame {
@@ -121,6 +166,7 @@ Status AvcDecoder::decode_frame(ConstByteView bitstream, Frame* out) {
   hardware::VideoFrame frame;
   if (!decoder_->receive(&frame) || frame.format.width == 0 || frame.format.height == 0 || !frame.plane[0] || !frame.plane[1] || !frame.plane[2]) [[unlikely]]
     return Status::Corrupt;
+  matrix_ = color_matrix(frame.video_signal_type, frame.matrix_coefficients, !frame.limited_range);
   out->width = frame.format.width;
   out->height = frame.format.height;
   out->y_stride = frame.stride[0];
@@ -138,6 +184,7 @@ Status AvcDecoder::decode_420(ConstByteView stream, Target& surface, Rect* drawn
   Frame f;
   if (const Status s = decode_frame(meta_.bitstream, &f); s != Status::Ok) [[unlikely]] return s;
   const uint32_t w = f.width < surface.width ? f.width : surface.width, h = f.height < surface.height ? f.height : surface.height;
+  const ColorMatrix m = matrix_;
   for (const Rect& region : meta_.rects) {
     Rect rect;
     if (!clip_to(region, w, h, false, &rect)) continue;
@@ -148,7 +195,7 @@ Status AvcDecoder::decode_420(ConstByteView stream, Target& surface, Rect* drawn
       ArrayView<uint32_t> out = surface.pixels.subview(uint64_t(y) * surface.width + uint32_t(rect.left), n);
       for (uint32_t i = 0; i < n; ++i) {
         const uint32_t x = uint32_t(rect.left) + i;
-        out[i] = yuv_to_rgb(ys[i], us[x / 2], vs[x / 2]);
+        out[i] = yuv_to_rgb(m, ys[i], us[x / 2], vs[x / 2]);
       }
     }
     grow(drawn, rect);
@@ -279,6 +326,7 @@ Status AvcDecoder::decode_444(ConstByteView stream, bool v2, Target& surface, Re
   // The 4:4:4 picture to RGB where either picture changed it.
   const uint32_t w = plane_width_ < surface.width ? plane_width_ : surface.width, h = plane_height_ < surface.height ? plane_height_ : surface.height;
   ArrayView<const uint8_t> y444 = y444_.view(), u444 = u444_.view(), v444 = v444_.view();
+  const ColorMatrix m = matrix_;
   const List<Rect>* sets[2] = {&meta_.rects, &meta2_.rects};
   for (const List<Rect>* rects : sets) {
     for (const Rect& region : *rects) {
@@ -289,7 +337,7 @@ Status AvcDecoder::decode_444(ConstByteView stream, bool v2, Target& surface, Re
         const uint64_t row = uint64_t(y) * plane_width_ + uint32_t(rect.left);
         ArrayView<const uint8_t> ys = y444.subview(row, n), us = u444.subview(row, n), vs = v444.subview(row, n);
         ArrayView<uint32_t> out = surface.pixels.subview(uint64_t(y) * surface.width + uint32_t(rect.left), n);
-        for (uint32_t i = 0; i < n; ++i) out[i] = yuv_to_rgb(ys[i], us[i], vs[i]);
+        for (uint32_t i = 0; i < n; ++i) out[i] = yuv_to_rgb(m, ys[i], us[i], vs[i]);
       }
       grow(drawn, rect);
     }

@@ -175,6 +175,8 @@ struct Sps {
   bool frame_mbs_only = true, mbaff = false, direct_8x8_inference = false;
   int crop_l = 0, crop_r = 0, crop_t = 0, crop_b = 0;  // in luma samples
   bool full_range = false;
+  bool video_signal_type = false;    // the VUI's video_signal_type_present_flag (full_range and matrix_coefficients were sent)
+  uint8_t matrix_coefficients = 2;   // the VUI's matrix_coefficients (2: unspecified)
   int num_reorder_frames = -1, max_dec_frame_buffering = -1;
   int dpb_frames = 1;  // how many frames the level allows
 };

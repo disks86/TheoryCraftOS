@@ -871,17 +871,17 @@ for t in "${WANTED[@]}"; do
     KerberosTest) build_and_run KerberosTest tests/KerberosTest.cpp tests/KernelStubs.cpp $kerberos_src src/Crypto/*.cpp src/Kernel/Sync.cpp ;;
     RdpCodecsTest) build_and_run RdpCodecsTest tests/RdpCodecsTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp src/Kernel/Sync.cpp ;;
     RdpRfxTest) build_and_run RdpRfxTest tests/RdpRfxTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp ;;
-    RdpOrdersTest) build_and_run RdpOrdersTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpOrdersTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpOrders.cpp src/Network/RemoteDesktop/Rdp/RdpGdi.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Kernel/Sync.cpp ;;
+    RdpOrdersTest) build_and_run RdpOrdersTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpOrdersTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpOrders.cpp src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Network/RemoteDesktop/Rdp/RdpGdi.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Kernel/Sync.cpp ;;
     RdpBulkTest) build_and_run RdpBulkTest tests/RdpBulkTest.cpp tests/KernelStubs.cpp src/Network/RemoteDesktop/Rdp/RdpBulk.cpp ;;
     RdpTest) build_and_run RdpTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/FileSystem/ChangeWatch.cpp src/Network/RemoteDesktop/RemoteSession.cpp src/Network/RemoteDesktop/RemoteKeys.cpp src/Network/Smb/Ntlm.cpp src/Crypto/*.cpp \
                 src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Tls/DtlsClient.cpp \
-                src/Network/Dns/AddressText.cpp src/Network/PhysicalRoute.cpp src/Hardware/Keyboard/KeyCodes.cpp $rdp_channel_deps $h264_dec -lpthread ;;
+                src/Network/Dns/AddressText.cpp src/Network/PhysicalRoute.cpp src/Hardware/Keyboard/KeyCodes.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp $rdp_channel_deps $h264_dec -lpthread ;;
     # The RDP channels (dynamic channels, display control, sound, the microphone, drive and printer redirection) against server ends of the test.
     RdpChannelsTest) build_and_run RdpChannelsTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpChannelsTest.cpp $smartcard_deps src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp src/Network/RemoteDesktop/Rdp/RdpChannels.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp src/Network/RemoteDesktop/Rdp/RdpDisplayControl.cpp src/Network/RemoteDesktop/Rdp/RdpSound.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpAudioInput.cpp src/Network/RemoteDesktop/Rdp/RdpDevices.cpp src/Network/RemoteDesktop/Rdp/RdpDrive.cpp src/Network/RemoteDesktop/Rdp/RdpSmartCard.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpShortNames.cpp src/Network/RemoteDesktop/Rdp/RdpSerial.cpp src/FileSystem/ChangeWatch.cpp src/FileSystem/Ram/*.cpp \
-                src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpRail.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp \
+                src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp src/Desktop/RemoteScreenScaler.cpp src/Network/RemoteDesktop/Rdp/RdpRail.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpAvc.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp \
                 $remote_session_deps src/FileSystem/FileSystemTypes.cpp src/Network/PhysicalRoute.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $rdp_channel_deps $h264_dec -lpthread ;;
     # The RDP UDP transport (MS-RDPEUDP) against a server end written from the specification: handshake, ACK vectors, loss, FEC.
@@ -898,7 +898,7 @@ for t in "${WANTED[@]}"; do
                 $remote_session_deps src/Network/PhysicalRoute.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp -lpthread ;;
     # The graphics pipeline (MS-RDPEGFX) and its codecs against a server end and reference encoders of the test.
     RdpGfxTest) build_and_run RdpGfxTest -ffunction-sections -fdata-sections -Wl,--gc-sections tests/RdpGfxTest.cpp src/Network/RemoteDesktop/Rdp/Rdp8Bulk.cpp \
-                src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp \
+                src/Network/RemoteDesktop/Rdp/RdpDynamicChannels.cpp src/Network/RemoteDesktop/Rdp/RdpGfx.cpp src/Network/RemoteDesktop/Rdp/RdpPersistentCache.cpp src/Desktop/RemoteScreenScaler.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/Network/RemoteDesktop/Rdp/RdpClearCodec.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpProgressive.cpp src/Network/RemoteDesktop/Rdp/RdpAvc.cpp src/Network/RemoteDesktop/Rdp/RdpRfx.cpp src/Network/RemoteDesktop/Rdp/RdpNsc.cpp \
                 src/Network/RemoteDesktop/Rdp/RdpCodecs.cpp $remote_session_deps src/Network/PhysicalRoute.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $h264_dec $h264_enc -lpthread ;;
     # The Remote Desktop window working a VNC server of the test, on real threads (tests/HostThreads.cpp): the session runs on one of its own.

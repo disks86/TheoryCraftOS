@@ -36,6 +36,7 @@
 #include "Hardware/VideoCodec/Software/H264Encoder.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGfx.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpNsc.hpp"
 #include "RdpRfxReference.hpp"
 
@@ -135,6 +136,23 @@ struct Output final : IGraphicsOutput {
   RemoteFramebuffer& graphics_framebuffer() override { return fb; }
   void graphics_changed() override { ++changes; }
   uint32_t at(uint32_t x, uint32_t y) const { return fb.span(x, y, 1)[0]; }
+  // RemoteApp's windows (graphics_window_update(), as Rdp/RdpRail.hpp's model takes them): off unless a test turns them on.
+  struct WindowUpdate {
+    uint64_t window;
+    uint32_t w, h, tw, th;
+    std::array<int32_t, 4> dirty;
+    uint32_t first;   // the first changed pixel
+  };
+  bool windows = false;
+  std::vector<WindowUpdate> window_updates;
+  std::vector<uint64_t> unmapped;
+  bool graphics_windows() override { return windows; }
+  bool graphics_window_update(uint64_t window, ArrayView<const uint32_t> pixels, uint32_t pitch, uint32_t w, uint32_t h, uint32_t tw, uint32_t th,
+                              const gfx::Rect& d) override {
+    window_updates.push_back({window, w, h, tw, th, {d.left, d.top, d.right, d.bottom}, pixels[uint64_t(d.top) * pitch + uint32_t(d.left)]});
+    return true;
+  }
+  void graphics_window_unmapped(uint64_t window) override { unmapped.push_back(window); }
 };
 
 Bytes pdu(uint16_t command, const Bytes& body) {
@@ -311,7 +329,7 @@ void test_flow() {
       CHECK(sets.size() == 10);
       CHECK(sets[GraphicsPipeline::kVersion8] == GraphicsPipeline::kFlagSmallCache);
       CHECK(sets[GraphicsPipeline::kVersion81] == (GraphicsPipeline::kFlagSmallCache | GraphicsPipeline::kFlagAvc420Enabled));
-      CHECK(sets[GraphicsPipeline::kVersion107] == (GraphicsPipeline::kFlagSmallCache | GraphicsPipeline::kFlagScaledMapDisable));
+      CHECK(sets[GraphicsPipeline::kVersion107] == GraphicsPipeline::kFlagSmallCache);   // (scaled mapping is offered: no SCALEDMAP_DISABLE)
       for (auto& [version, flags] : sets) CHECK(flags == 0xFFFFFFFF || !(flags & GraphicsPipeline::kFlagAvcDisabled));
     }
     // A PDU before the confirmation, then a confirmation of a version not offered, end it.
@@ -416,11 +434,12 @@ void test_flow() {
     CHECK(!rig.send(end_frame(2)));
   }
   {
+    // A surface mapped to a window with no RemoteApp windows to put it in.
     Rig rig(a);
     Bytes b;
-    le16(b, 1), le16(b, 0), le32(b, 0), le32(b, 0), le32(b, 100), le32(b, 100);
+    le16(b, 1), le64(b, 42), le32(b, 8), le32(b, 8);
     CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 8, 8)));
-    CHECK(!rig.send(pdu(GraphicsPipeline::kMapSurfaceToScaledOutput, b)) && rig.host.error == SessionError::Unsupported);
+    CHECK(!rig.send(pdu(GraphicsPipeline::kMapSurfaceToWindow, b)) && rig.host.error == SessionError::Unsupported);
   }
   {
     Rig rig(a);
@@ -1089,10 +1108,59 @@ void test_progressive() {
 // --- AVC420 / AVC444 ---------------------------------------------------------------------------------------------------------------------------------
 
 uint32_t ref_rgb(int y, int u, int v) {
-  // BT.709 full range (MS-RDPEGFX 3.3.8.3), in 8.8 fixed point.
-  auto clip = [](int x) { return uint32_t(x < 0 ? 0 : x > 255 ? 255 : x); };
-  const int c = 256 * y, d = u - 128, e = v - 128;
-  return 0xFF000000u | clip((c + 403 * e) >> 8) << 16 | clip((c - 48 * d - 120 * e) >> 8) << 8 | clip((c + 475 * d) >> 8);
+  // BT.709 full range (MS-RDPEGFX 3.3.8.3: what a stream without a colour description means), in 16.16 fixed point: R = Y + 1.5748 Cr,
+  // G = Y - 0.18733 Cb - 0.46812 Cr, B = Y + 1.8556 Cb.
+  auto clip = [](long long x) { return uint32_t(x < 0 ? 0 : x > 255 ? 255 : x); };
+  const long long c = 65536ll * y, d = u - 128, e = v - 128;
+  return 0xFF000000u | clip((c + 103206 * e + 32768) >> 16) << 16 | clip((c - ((12277 * d * 65536 + 30679 * e * 65536) >> 16) + 32768) >> 16) << 8 |
+         clip((c + 121609 * d + 32768) >> 16);
+}
+
+// Each matrix of ITU-T H.264 Table E-5 and both ranges against the floating-point definition (Rec. ITU-T H.273 8.3): within one step.
+void test_color_matrices() {
+  struct M {
+    uint8_t code;
+    double kr, kb;
+  };
+  const M ms[] = {{1, 0.2126, 0.0722}, {2, 0.2126, 0.0722}, {4, 0.30, 0.11}, {5, 0.299, 0.114}, {6, 0.299, 0.114}, {7, 0.212, 0.087},
+                  {9, 0.2627, 0.0593}, {10, 0.2627, 0.0593}, {0, 0, 0}, {8, 0, 0}};
+  Xorshift r(77);
+  for (const M& m : ms) {
+    for (int full = 0; full < 2; ++full) {
+      const gfx::AvcDecoder::ColorMatrix cm = gfx::AvcDecoder::color_matrix(true, m.code, full != 0);
+      int worst = 0;
+      for (int i = 0; i < 4000; ++i) {
+        const int y = int(r.next() & 0xFF), u = int(r.next() & 0xFF), v = int(r.next() & 0xFF);
+        double R, G, B;
+        const double ys = full ? 1.0 : 255.0 / 219.0, cs = full ? 1.0 : (m.code == 0 ? 255.0 / 219.0 : 255.0 / 224.0), yo = full ? 0 : 16;
+        const double Y = (y - yo) * ys;
+        if (m.code == 0) {
+          G = Y, B = (u - yo) * cs, R = (v - yo) * cs;
+        } else if (m.code == 8) {
+          const double cg = (u - 128) * cs, co = (v - 128) * cs, t = Y - cg;
+          G = Y + cg, B = t - co, R = t + co;
+        } else {
+          const double cb = (u - 128) * cs, cr = (v - 128) * cs, kg = 1 - m.kr - m.kb;
+          R = Y + 2 * (1 - m.kr) * cr;
+          B = Y + 2 * (1 - m.kb) * cb;
+          G = Y - (2 * m.kb * (1 - m.kb) * cb + 2 * m.kr * (1 - m.kr) * cr) / kg;
+        }
+        auto q = [](double x) { return x < 0 ? 0 : x > 255 ? 255 : int(x + 0.5); };
+        const uint32_t got = gfx::AvcDecoder::yuv_to_rgb(cm, y, u, v);
+        const int dr = abs(int((got >> 16) & 0xFF) - q(R)), dg = abs(int((got >> 8) & 0xFF) - q(G)), db = abs(int(got & 0xFF) - q(B));
+        worst = std::max(worst, std::max(dr, std::max(dg, db)));
+      }
+      if (worst > 1) printf("  matrix %u %s range: off by %d\n", m.code, full ? "full" : "limited", worst);
+      CHECK(worst <= 1);
+    }
+  }
+  // No colour description: BT.709, full range, whatever the range flag says.
+  const gfx::AvcDecoder::ColorMatrix none = gfx::AvcDecoder::color_matrix(false, 5, false);
+  CHECK(gfx::AvcDecoder::yuv_to_rgb(none, 16, 128, 128) == 0xFF101010u && gfx::AvcDecoder::yuv_to_rgb(none, 100, 90, 200) == ref_rgb(100, 90, 200));
+  for (int i = 0; i < 1000; ++i) {
+    const int y = int(r.next() & 0xFF), u = int(r.next() & 0xFF), v = int(r.next() & 0xFF);
+    CHECK(gfx::AvcDecoder::yuv_to_rgb(none, y, u, v) == ref_rgb(y, u, v));
+  }
 }
 
 struct Yuv {
@@ -1354,6 +1422,196 @@ void test_damage() {
 
 }  // namespace
 
+// --- scaled output, windows, the persistent cache ---------------------------------------------------------------------------------------------
+
+Bytes scaled_output(uint16_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+  Bytes b;
+  le16(b, id), le16(b, 0), le32(b, x), le32(b, y), le32(b, w), le32(b, h);
+  return pdu(GraphicsPipeline::kMapSurfaceToScaledOutput, b);
+}
+Bytes join(Bytes a, const Bytes& b) {
+  add(a, b);
+  return a;
+}
+Bytes frame(const Bytes& body, uint32_t id = 1) {
+  Bytes m = start_frame(id);
+  add(m, body);
+  add(m, end_frame(id));
+  return m;
+}
+
+void test_mappings() {
+  TestAllocator a;
+  {
+    // Scaled to its own size: the surface as it is.
+    Rig rig(a);
+    const Pixels p = pattern(8, 6, 3);
+    CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 8, 6)) && rig.send(scaled_output(1, 10, 20, 8, 6)));
+    CHECK(rig.send(frame(wire1(1, GraphicsPipeline::kCodecUncompressed, {0, 0, 8, 6}, raw_pixels(p)))));
+    bool same = true;
+    for (uint32_t y = 0; y < 6; ++y)
+      for (uint32_t x = 0; x < 8; ++x) same = same && rig.out.at(10 + x, 20 + y) == (p[y * 8 + x] | 0xFF000000u);
+    CHECK(same);
+    CHECK(rig.out.at(9, 20) == rig.out.at(0, 0) && rig.out.at(18, 20) == rig.out.at(0, 0));
+  }
+  {
+    // Scaled up and down: a solid surface stays solid over the whole target, and nothing beyond it changes; a later change to a part shows.
+    Rig rig(a);
+    CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 8, 8)) && rig.send(create_surface(2, 16, 16)));
+    CHECK(rig.send(scaled_output(1, 4, 4, 20, 12)) && rig.send(scaled_output(2, 40, 40, 5, 7)));
+    CHECK(rig.send(frame(join(solid_fill(1, 0xFF336699, {{0, 0, 8, 8}}), solid_fill(2, 0xFFAA5500, {{0, 0, 16, 16}})))));
+    bool solid = true;
+    for (uint32_t y = 4; y < 16; ++y)
+      for (uint32_t x = 4; x < 24; ++x) solid = solid && rig.out.at(x, y) == 0xFF336699u;
+    for (uint32_t y = 40; y < 47; ++y)
+      for (uint32_t x = 40; x < 45; ++x) solid = solid && rig.out.at(x, y) == 0xFFAA5500u;
+    CHECK(solid);
+    CHECK(rig.out.at(24, 4) != 0xFF336699u && rig.out.at(4, 16) != 0xFF336699u && rig.out.at(45, 40) != 0xFFAA5500u);
+    CHECK(rig.send(frame(solid_fill(1, 0xFF00FF00, {{0, 0, 8, 8}}), 2)));
+    CHECK(rig.out.at(4, 4) == 0xFF00FF00u && rig.out.at(23, 15) == 0xFF00FF00u);
+    // Mapped again unscaled; deleted.
+    CHECK(rig.send(map_surface(1, 0, 0)) && rig.send(frame(solid_fill(1, 0xFF0000FF, {{0, 0, 8, 8}}), 3)));
+    CHECK(rig.out.at(0, 0) == 0xFF0000FFu && rig.out.at(23, 15) == 0xFF00FF00u);
+    CHECK(rig.send(delete_surface(1)) && rig.send(delete_surface(2)));
+  }
+  {
+    // Not valid: no surface, a zero target, too large, cut short or too long.
+    TestAllocator b;
+    for (int k = 0; k < 5; ++k) {
+      Rig rig(b);
+      CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 8, 8)));
+      Bytes m = k == 0 ? scaled_output(2, 0, 0, 8, 8) : k == 1 ? scaled_output(1, 0, 0, 0, 8) : k == 2 ? scaled_output(1, 0, 0, 100000, 8) : scaled_output(1, 0, 0, 8, 8);
+      if (k == 3) m.pop_back(), m[4] = uint8_t(m.size());
+      if (k == 4) m.push_back(0), m[4] = uint8_t(m.size());
+      CHECK(!rig.send(m) && rig.host.error == SessionError::Protocol);
+    }
+  }
+  {
+    // RemoteApp's windows: what changes inside the mapped part goes to the window (not to the output), and the end of the mapping is told.
+    Rig rig(a);
+    rig.out.windows = true;
+    std::vector<Output::WindowUpdate>& u = rig.out.window_updates;
+    CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 16, 16)));
+    Bytes b;
+    le16(b, 1), le64(b, 0x123456789Aull), le32(b, 10), le32(b, 12);
+    CHECK(rig.send(pdu(GraphicsPipeline::kMapSurfaceToWindow, b)));
+    CHECK(rig.send(frame(Bytes())) && u.size() == 1 && u[0].window == 0x123456789Aull && u[0].w == 10 && u[0].h == 12 && u[0].tw == 10 && u[0].th == 12 &&
+          u[0].dirty == (std::array<int32_t, 4>{0, 0, 10, 12}));   // (all of it at first; unscaled: shown at the mapped size)
+    const int changes = rig.out.changes;
+    CHECK(rig.send(frame(solid_fill(1, 0xFF112233, {{4, 4, 16, 16}}), 2)));
+    if (u.size() != 2) printf("  %zu window updates\n", u.size());
+    CHECK(u.size() == 2 && u[1].dirty == (std::array<int32_t, 4>{4, 4, 10, 12}) && (u[1].first | 0xFF000000u) == 0xFF112233u);
+    CHECK(rig.out.at(4, 4) != 0xFF112233u);   // (not drawn on the output)
+    CHECK(rig.send(frame(solid_fill(1, 0xFF112233, {{12, 0, 16, 16}}), 3)) && u.size() == 2);   // (outside the mapped part)
+    CHECK(rig.out.changes >= changes);
+    Bytes sb;
+    le16(sb, 1), le64(sb, 7), le32(sb, 16), le32(sb, 16), le32(sb, 32), le32(sb, 32);
+    CHECK(rig.send(pdu(GraphicsPipeline::kMapSurfaceToScaledWindow, sb)));
+    CHECK(rig.out.unmapped.size() == 1 && rig.out.unmapped[0] == 0x123456789Aull);
+    CHECK(rig.send(frame(Bytes(), 4)) && u.size() == 3 && u[2].window == 7 && u[2].tw == 32 && u[2].th == 32);
+    CHECK(rig.send(delete_surface(1)) && rig.out.unmapped.size() == 2 && rig.out.unmapped[1] == 7);
+    // A mapped part larger than the surface; a scaled window of no size.
+    CHECK(rig.send(create_surface(2, 8, 8)));
+    Bytes d;
+    le16(d, 2), le64(d, 9), le32(d, 9), le32(d, 8);
+    CHECK(!rig.send(pdu(GraphicsPipeline::kMapSurfaceToWindow, d)) && rig.host.error == SessionError::Protocol);
+    Rig rig2(a);
+    rig2.out.windows = true;
+    CHECK(rig2.send(create_surface(2, 8, 8)));
+    Bytes z;
+    le16(z, 2), le64(z, 9), le32(z, 8), le32(z, 8), le32(z, 0), le32(z, 8);
+    CHECK(!rig2.send(pdu(GraphicsPipeline::kMapSurfaceToScaledWindow, z)) && rig2.host.error == SessionError::Protocol);
+    // Without RemoteApp a mapping to a window is not taken.
+    Rig rig3(a);
+    CHECK(rig3.send(create_surface(2, 8, 8)));
+    Bytes c;
+    le16(c, 2), le64(c, 9), le32(c, 8), le32(c, 8);
+    CHECK(!rig3.send(pdu(GraphicsPipeline::kMapSurfaceToWindow, c)) && rig3.host.error == SessionError::Unsupported);
+  }
+}
+
+Bytes import_reply(const std::vector<uint16_t>& slots) {
+  Bytes b;
+  le16(b, uint32_t(slots.size()));
+  for (uint16_t s : slots) le16(b, s);
+  return pdu(GraphicsPipeline::kCacheImportReply, b);
+}
+
+void test_persistent() {
+  TestAllocator a;
+  filesystem::RamFileSystem fs(a);
+  const Pixels p1 = pattern(4, 4, 11), p2 = pattern(6, 2, 12);
+  {
+    // A session that caches two pictures; they are kept at its end.
+    PersistentBitmapStore store(a, fs, "Server.Example", 3389);
+    CHECK(store.load() && store.entry_count() == 0);
+    Rig rig(a, false);
+    rig.gfx.set_persistent_store(&store);
+    CHECK(rig.send(caps_confirm(GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache)));
+    const auto sent = rig.sent();
+    CHECK(!sent.empty() && sent.back().first == GraphicsPipeline::kCacheImportOffer && sent.back().second == Bytes({0, 0}));   // (nothing kept yet)
+    CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 16, 16)));
+    CHECK(rig.send(wire1(1, GraphicsPipeline::kCodecUncompressed, {0, 0, 4, 4}, raw_pixels(p1))));
+    CHECK(rig.send(wire1(1, GraphicsPipeline::kCodecUncompressed, {4, 0, 10, 2}, raw_pixels(p2))));
+    Bytes b;
+    le16(b, 1), le64(b, 0xAAAA0000BBBB1111ull), le16(b, 3), rect16(b, {0, 0, 4, 4});
+    CHECK(rig.send(pdu(GraphicsPipeline::kSurfaceToCache, b)));
+    b.clear();
+    le16(b, 1), le64(b, 0xCCCC0000DDDD2222ull), le16(b, 9), rect16(b, {4, 0, 10, 2});
+    CHECK(rig.send(pdu(GraphicsPipeline::kSurfaceToCache, b)));
+    CHECK(rig.send(cache_to_surface(3, 1, {{8, 8}})));   // (slot 3 used last)
+    List<PersistentBitmapStore::Item> items(a);
+    CHECK(rig.gfx.persistent_items(&items) && items.count() == 2);
+    const uint32_t limits[PersistentBitmapStore::kSpaces] = {600, 600, 1024, 5461};
+    CHECK(store.save(items.view(), limits));
+  }
+  {
+    // The next session offers both, most recently used first; the server imports the first into slot 5 and draws with it.
+    PersistentBitmapStore store(a, fs, "server.example", 3389);
+    CHECK(store.load() && store.entry_count() == 2);
+    Rig rig(a, false);
+    rig.gfx.set_persistent_store(&store);
+    CHECK(rig.send(caps_confirm(GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache)));
+    const auto sent = rig.sent();
+    Bytes offer;
+    le16(offer, 2), le64(offer, 0xAAAA0000BBBB1111ull), le32(offer, 64), le64(offer, 0xCCCC0000DDDD2222ull), le32(offer, 48);
+    CHECK(!sent.empty() && sent.back().first == GraphicsPipeline::kCacheImportOffer && sent.back().second == offer);
+    CHECK(rig.gfx.offered_entries() == 2);
+    CHECK(rig.send(import_reply({5})));
+    CHECK(rig.send(reset_graphics(64, 64)) && rig.send(create_surface(1, 16, 16)) && rig.send(cache_to_surface(5, 1, {{2, 3}})));
+    CHECK(rig.surface_is(1, 2, 3, 4, 4, p1));
+    CHECK(!rig.send(cache_to_surface(6, 1, {{0, 0}})));   // (the second was not imported)
+  }
+  {
+    // Replies that do not fit the offer.
+    PersistentBitmapStore store(a, fs, "server.example", 3389);
+    const std::vector<std::vector<uint16_t>> bad = {{1, 2, 3}, {0}, {5000}};
+    for (const auto& slots : bad) {
+      Rig rig(a, false);
+      rig.gfx.set_persistent_store(&store);
+      CHECK(rig.send(caps_confirm(GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache)));
+      CHECK(!rig.send(import_reply(slots)) && rig.host.error == SessionError::Protocol);
+    }
+    Rig rig(a, false);
+    rig.gfx.set_persistent_store(&store);
+    CHECK(rig.send(caps_confirm(GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache)));
+    const Bytes good = import_reply({1, 2});
+    damage(good, 64, 99, [&](const Bytes& m, bool) {
+      Rig r2(a, false);
+      r2.gfx.set_persistent_store(&store);
+      (void)r2.send(caps_confirm(GraphicsPipeline::kVersion106, GraphicsPipeline::kFlagSmallCache));
+      (void)r2.send(m);
+      (void)r2.send(cache_to_surface(1, 1, {{0, 0}}));
+    });
+    CHECK(rig.send(good));
+  }
+  {
+    // Without a store nothing is offered, and a reply is refused.
+    Rig rig(a);
+    CHECK(rig.gfx.offered_entries() == 0 && !rig.send(import_reply({1})));
+  }
+}
+
 int main() {
   printf("flow\n");
   test_flow();
@@ -1365,6 +1623,12 @@ int main() {
   test_progressive();
   printf("AVC420, AVC444\n");
   test_avc();
+  printf("colour matrices\n");
+  test_color_matrices();
+  printf("scaled output and windows\n");
+  test_mappings();
+  printf("persistent cache\n");
+  test_persistent();
   printf("damage\n");
   test_damage();
   if (g_failed) {

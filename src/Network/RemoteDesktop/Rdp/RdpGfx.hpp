@@ -21,26 +21,33 @@
 // The client says it has it in the Client Core Data (RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL, with a 32-bit session); a server that uses it
 // opens the channel and from then on sends its pictures here instead of as bitmap updates, surface commands or drawing orders. Once the
 // channel is open this end advertises its capability sets (versions 8.0, 8.1, 10.0 to 10.7: the small cache where the version has the flag,
-// AVC420 and AVC444 enabled, scaled mapping disabled); the server confirms one, then sends:
+// AVC420 and AVC444 enabled, scaled mapping taken); the server confirms one, then sends:
 //  - ResetGraphics (the desktop's size and monitors: the session's framebuffer, the "output", takes the size);
-//  - CreateSurface / DeleteSurface (surfaces of XRGB_8888 or ARGB_8888 pixels, kept here) and MapSurfaceToOutput (where a surface shows);
+//  - CreateSurface / DeleteSurface (surfaces of XRGB_8888 or ARGB_8888 pixels, kept here), MapSurfaceToOutput (where a surface shows) and
+//    MapSurfaceToScaledOutput (where, and at what size: the surface is scaled onto the output by desktop::RemoteScreenScaler, averaging the
+//    pixels it covers when it is made smaller, bilinear when larger, and only the part that changed is scaled again);
 //  - StartFrame / EndFrame around the drawing: at EndFrame the surfaces' changed parts are copied to the output, the window is told, and a
 //    Frame Acknowledge goes back (the total of frames decoded, the queue depth unknown: frames are decoded as they come);
 //  - WireToSurface1 (Uncompressed, RemoteFX, ClearCodec, Planar, AVC420, AVC444, AVC444v2, Alpha) and WireToSurface2 (RemoteFX Progressive
 //    with its encoding contexts, and DeleteEncodingContext): Rdp/RdpGfxCodecs.hpp;
 //  - SolidFill, SurfaceToSurface, SurfaceToCache, CacheToSurface, EvictCacheEntry: the bitmap cache (4,096 slots in 100 MB, or 1,024 in
-//    16 MB with the small cache), which this end offers nothing to import into (an empty Cache Import Offer: there is no persistent cache).
+//    16 MB with the small cache), each entry tagged with the server's cacheKey;
+//  - CacheImportReply: with a persistent store (Rdp/RdpPersistentCache.hpp) the Cache Import Offer sent after the Caps Confirm lists the
+//    entries kept from earlier sessions (most recently used first, fewer than 5,462, within the cache's slots and bytes); the reply's slots get
+//    those pictures, read back from disk. Without a store the offer is empty. At the end of the session (persistent_items()) what the cache
+//    holds goes to the store.
 // The server's PDUs come in RDP_SEGMENTED_DATA (RDP 8.0 bulk compression: Rdp/Rdp8Bulk.hpp, one history for the channel); this end's are
 // sent as they are. MapSurfaceToWindow and MapSurfaceToScaledWindow (RemoteApp, Rdp/RdpRail.hpp) give a surface to a remote window: its changed
-// parts go to IGraphicsOutput::graphics_window_update() at each End Frame instead of to the output (an output without RemoteApp ends the session
-// as unsupported). MapSurfaceToScaledOutput (refused by RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE) ends the session as unsupported; anything else that
-// is not valid ends it as a protocol error.
+// parts (within the mapped part) go to IGraphicsOutput::graphics_window_update() at each End Frame instead of to the output (an output
+// without RemoteApp ends the session as unsupported). MapSurfaceToScaledOutput shows the whole surface scaled at its origin. Anything else
+// that is not valid ends the session as a protocol error.
 //
 // Everything runs on the session's thread; the framebuffer's mutex is taken only while the output is written.
 #pragma once
 #include "Network/RemoteDesktop/Rdp/Rdp8Bulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpGfxCodecs.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpPersistentCache.hpp"
 
 namespace network::remote::rdp {
 
@@ -93,11 +100,20 @@ class GraphicsPipeline final : public IDynamicChannelListener {
   static constexpr uint32_t kMaxMonitors = 16;
   static constexpr uint32_t kCacheSlots = 4096, kSmallCacheSlots = 1024;
   static constexpr uint64_t kCacheBytes = 100ull << 20, kSmallCacheBytes = 16ull << 20;
+  static constexpr uint32_t kMaxImportEntries = 5461;            // a Cache Import Offer's entries (fewer than 5,462)
 
   GraphicsPipeline(allocators::IAllocator& allocator, IChannelHost& host, IGraphicsOutput& output);
   ~GraphicsPipeline();
   GraphicsPipeline(const GraphicsPipeline&) = delete;
   GraphicsPipeline& operator=(const GraphicsPipeline&) = delete;
+
+  // The persistent store of the cache (null: none, the import offer is empty).
+  void set_persistent_store(PersistentBitmapStore* store) { store_ = store; }
+  // Adds the cache's entries to `items`, for the store at the end of the session (their pixels are valid until the next call into the
+  // pipeline). False if memory ran out.
+  [[nodiscard]] bool persistent_items(List<PersistentBitmapStore::Item>* items) const;
+  // For the tests: the entries offered in the last Cache Import Offer.
+  uint32_t offered_entries() const { return static_cast<uint32_t>(offered_.count()); }
 
   // The server confirmed a capability set: the pictures come here.
   bool active() const { return open_ && confirmed_version_ != 0; }
@@ -133,7 +149,10 @@ class GraphicsPipeline final : public IDynamicChannelListener {
   bool create_surface(ByteReader& r);
   bool delete_surface(ByteReader& r);
   bool map_surface(ByteReader& r);
-  bool map_surface_to_window(ByteReader& r, bool scaled);
+  bool map_scaled_output(ByteReader& r);
+  bool map_window(ByteReader& r, bool scaled);
+  void unmap(Surface& surface);
+  bool present_scaled(Surface& surface, RemoteFramebuffer& fb, const gfx::Rect& dirty);
   bool end_frame(ByteReader& r);
   bool wire_to_surface1(ByteReader& r);
   bool wire_to_surface2(ByteReader& r);
@@ -145,6 +164,7 @@ class GraphicsPipeline final : public IDynamicChannelListener {
   bool evict_cache_entry(ByteReader& r);
   bool cache_import_reply(ByteReader& r);
   bool send_pdu(uint16_t command, ConstByteView body);
+  bool send_import_offer();
   Surface* find(uint16_t id);
   const Surface* find(uint16_t id) const;
   void touch(Surface& surface, const gfx::Rect& rect);   // marks a rectangle of the surface changed
@@ -154,6 +174,8 @@ class GraphicsPipeline final : public IDynamicChannelListener {
   allocators::IAllocator& allocator_;
   IChannelHost& host_;
   IGraphicsOutput& output_;
+  PersistentBitmapStore* store_ = nullptr;
+  List<uint32_t> offered_;   // the store's indices of the entries in the last Cache Import Offer
   DynamicChannels* channels_ = nullptr;
   uint32_t channel_ = 0;
   bool open_ = false;
