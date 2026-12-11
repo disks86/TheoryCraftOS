@@ -18,6 +18,7 @@
 
 #include "Network/RemoteDesktop/Rdp/RdpSession.hpp"
 #include "Network/RemoteDesktop/RemoteKeys.hpp"
+#include "Network/Kerberos/ServerKdcTransport.hpp"
 #include "Network/RemoteDesktop/Rdp/CredSsp.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpBulk.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpCodecs.hpp"
@@ -598,18 +599,25 @@ bool RdpSession::negotiate(bool* downgrade) {
   return true;
 }
 
+namespace {
+
+// What a refused sign-in's NTSTATUS means, for the status bar.
+const char* logon_status_text(uint32_t status) {
+  return status == 0xC0000071 || status == 0xC0000224 ? "The user's password has expired and must be changed."
+         : status == 0xC0000234                        ? "The user's account is locked."
+         : status == 0xC0000072                        ? "The user's account is disabled."
+         : status == 0xC000006F || status == 0xC0000070 ? "The user may not sign in at this time or from this computer."
+         : status == 0xC0000193                        ? "The user's account has expired."
+                                                       : "The computer refused the sign-in.";
+}
+
+}  // namespace
+
 RdpSession::Step RdpSession::authenticate_nla() {
   set_state(SessionState::Authenticating);
   // NLA needs the password before anything else happens.
   if (credentials().user.empty() || credentials().password.empty()) {
     if (!ask_credentials(CredentialFields::DomainUserAndPassword, false)) return Step::Failed;
-  }
-  // "DOMAIN\user" names the domain in the user name; "user@domain" is a user principal name NTLM takes as it is.
-  StringView user = credentials().user.view(), domain = credentials().domain.view();
-  const uint64_t slash = user.find('\\');
-  if (domain.empty() && slash != StringView::npos) {
-    domain = user.first(slash);
-    user = user.substr(slash + 1);
   }
   const ConstByteView key = CredSspClient::subject_public_key(server_certificate());
   if (key.empty()) [[unlikely]] {
@@ -617,9 +625,24 @@ RdpSession::Step RdpSession::authenticate_nla() {
     return Step::Failed;
   }
   CredSspClient credssp(allocator(), *environment().random, &unix_to_filetime, const_cast<SessionEnvironment*>(&environment()));
-  NtlmCredentials ntlm{user, domain, credentials().password.view()};
+  // Kerberos first where the domain's KDCs can be reached (the tickets are kept for the session's later connections), else NTLM.
+  if (!kerberos_tickets_) kerberos_tickets_ = UniquePointer<kerberos::TicketCache>::make(allocator(), allocator());
+  kerberos::ServerKdcTransport kdc(*environment().network, [](void* self) { return static_cast<RdpSession*>(self)->cancelled(); }, this);
+  if (kerberos_tickets_ && environment().unix_seconds)
+    credssp.set_kerberos(&kdc, kerberos_tickets_.get(), settings().host, environment().unix_seconds, environment().clock_context);
+  // The user and domain as typed: CredSSP reads "DOMAIN\user" and "user@domain" for Kerberos and for NTLM each their own way.
+  NtlmCredentials typed{credentials().user.view(), credentials().domain.view(), credentials().password.view()};
   ByteBuffer out(allocator()), in(allocator());
-  if (!credssp.start(ntlm, settings().client_name, key, &out)) [[unlikely]] {
+  if (!credssp.start(typed, settings().client_name, key, &out)) [[unlikely]] {
+    if (credssp.error() == CredSspError::LogonFailed) {   // the domain's KDC refused the password
+      kerberos_tickets_->clear();
+      fail(SessionError::AuthenticationFailed);
+      return Step::Retry;
+    }
+    if (credssp.error() == CredSspError::ServerError) {
+      fail(SessionError::ServerDenied, logon_status_text(credssp.status()));
+      return Step::Failed;
+    }
     fail(SessionError::OutOfMemory);
     return Step::Failed;
   }
@@ -644,6 +667,7 @@ RdpSession::Step RdpSession::authenticate_nla() {
     if (result == CredSspResult::Failed) {
       switch (credssp.error()) {
         case CredSspError::LogonFailed:
+          if (kerberos_tickets_) kerberos_tickets_->clear();
           fail(SessionError::AuthenticationFailed);
           return Step::Retry;
         case CredSspError::BadServerKey:
@@ -652,17 +676,12 @@ RdpSession::Step RdpSession::authenticate_nla() {
         case CredSspError::OutOfMemory:
           fail(SessionError::OutOfMemory);
           return Step::Failed;
-        case CredSspError::ServerError: {
-          const uint32_t status = credssp.status();
-          const char* why = status == 0xC0000071 || status == 0xC0000224 ? "The user's password has expired and must be changed."
-                            : status == 0xC0000234                        ? "The user's account is locked."
-                            : status == 0xC0000072                        ? "The user's account is disabled."
-                            : status == 0xC000006F || status == 0xC0000070 ? "The user may not sign in at this time or from this computer."
-                            : status == 0xC0000193                        ? "The user's account has expired."
-                                                                          : "The computer refused the sign-in.";
-          fail(SessionError::ServerDenied, why);
+        case CredSspError::ServerError:
+          fail(SessionError::ServerDenied, logon_status_text(credssp.status()));
           return Step::Failed;
-        }
+        case CredSspError::Kerberos:
+          fail(SessionError::Protocol, "the computer did not accept the Kerberos sign-in");
+          return Step::Failed;
         default:
           fail(SessionError::Protocol, "the Network Level Authentication messages are not valid");
           return Step::Failed;
