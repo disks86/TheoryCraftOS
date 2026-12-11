@@ -459,6 +459,9 @@ struct Config {
   // Display control (MS-RDPEDISP over MS-RDPEDYC) after the first finalization: the client is asked for a size, sends the monitor layout,
   // and the server reactivates at that size.
   bool display = false;
+  // The graphics pipeline (MS-RDPEGFX) after the first finalization: capabilities, Reset Graphics, a surface with a fill in a frame, and the
+  // session ends once that frame is acknowledged.
+  bool graphics = false;
 };
 
 struct Results {
@@ -491,6 +494,11 @@ struct Results {
   uint32_t dvc_version = 0;                 // the client's DYNVC_CAPS_RSP
   uint32_t dvc_create_status = 0xFFFFFFFF;  // its Create Response for display control
   uint32_t layout_width = 0, layout_height = 0, layouts = 0, layout_flags = 0;
+  uint32_t early_flags = 0, high_color_depth = 0;   // the client core data's earlyCapabilityFlags and highColorDepth
+  int gfx_cap_sets = 0;                             // RDPGFX_CAPS_ADVERTISE: the capability sets
+  bool gfx_has_106 = false, gfx_import_offer = false;
+  uint32_t gfx_create_status = 0xFFFFFFFF, gfx_ack_frame = 0, gfx_ack_total = 0;
+  int gfx_acks = 0;
   int persistent_key_lists = 0;     // empty Persistent Key List PDUs (the revision 2 bitmap caches, nothing kept on disk)
 };
 
@@ -1106,6 +1114,7 @@ struct RdpServer final : fakenet::IPeer {
       if (n < 4 || b + n > p.size()) return error("a client data block of the wrong length");
       if (type == 0xC001) {
         core = get16(&p[b + 8]) >= 200 && get16(&p[b + 10]) >= 200 && n >= 216 && get32(&p[b + 212]) == selected;
+        if (n >= 146) results.high_color_depth = get16(&p[b + 140]), results.early_flags = get16(&p[b + 144]);
       }
       if (type == 0xC002 && n >= 12) results.client_methods = get32(&p[b + 4]);
       if (type == 0xC004 && n >= 12) results.cluster_flags = get32(&p[b + 4]), results.cluster_session = get32(&p[b + 8]);
@@ -1477,6 +1486,7 @@ struct RdpServer final : fakenet::IPeer {
       share_control(6, {0, 0, 0, 0, 1, 0, 0});   // Deactivate All (shareId, lengthSourceDescriptor, source)
       return demand_active(1024, 768);
     }
+    if (config.graphics && activations == 1) return graphics();
     if (config.display) {
       if (activations == 1) return display_control();
       return finish();   // (the reactivation at the layout's size)
@@ -1574,6 +1584,78 @@ struct RdpServer final : fakenet::IPeer {
     create.push_back(0);
     dynvc(create);
   }
+  // The graphics pipeline on dynamic channel 4.
+  void graphics() {
+    if (!dynvc_id) return error("no drdynvc channel");
+    dynvc({0x50, 0x00, 0x03, 0x00, 0, 0, 0, 0, 0, 0, 0, 0});
+    Bytes create = {0x10, 4};
+    const std::string name = "Microsoft::Windows::RDS::Graphics";
+    create.insert(create.end(), name.begin(), name.end());
+    create.push_back(0);
+    dynvc(create);
+  }
+  static void gfx_pdu(Bytes& out, uint16_t command, const Bytes& body) {
+    le16(out, command), le16(out, 0), le32(out, uint32_t(8 + body.size()));
+    add(out, body);
+  }
+  void graphics_data(const Bytes& m) {
+    // The client's PDUs, not compressed (one each here).
+    if (m.size() < 8 || get32(&m[4]) != m.size()) return error("a graphics PDU of the wrong length");
+    const uint16_t command = uint16_t(get16(&m[0]));
+    const Bytes body(m.begin() + 8, m.end());
+    if (command == 0x12) {   // RDPGFX_CAPS_ADVERTISE
+      if (body.size() < 2) return error("a short caps advertise");
+      results.gfx_cap_sets = int(get16(&body[0]));
+      for (size_t at = 2; at + 8 <= body.size();) {
+        results.gfx_has_106 |= get32(&body[at]) == 0x000A0600;
+        at += 8 + get32(&body[at + 4]);
+      }
+      // Caps Confirm (10.6, the small cache), Reset Graphics to 640 x 480, a 64 x 32 surface at (100, 50) filled in frame 9, as one
+      // RDP_SEGMENTED_DATA of one segment, not compressed.
+      Bytes pdus, b;
+      le32(b, 0x000A0600), le32(b, 4), le32(b, 0x02);
+      gfx_pdu(pdus, 0x13, b);
+      b.clear();
+      le32(b, 640), le32(b, 480), le32(b, 1), le32(b, 0), le32(b, 0), le32(b, 639), le32(b, 479), le32(b, 1);
+      b.resize(332, 0);
+      gfx_pdu(pdus, 0x0E, b);
+      Bytes msg = {0x30, 4, 0xE0, 0x04};
+      add(msg, pdus);
+      dynvc(msg);
+      pdus.clear(), b.clear();
+      le16(b, 1), le16(b, 64), le16(b, 32), b.push_back(0x20);   // Create Surface, XRGB
+      gfx_pdu(pdus, 0x09, b);
+      b.clear();
+      le16(b, 1), le16(b, 0), le32(b, 100), le32(b, 50);         // Map Surface To Output
+      gfx_pdu(pdus, 0x0F, b);
+      b.clear();
+      le32(b, 0), le32(b, 9);                                     // Start Frame
+      gfx_pdu(pdus, 0x0B, b);
+      b.clear();
+      le16(b, 1), le32(b, 0x00336699), le16(b, 2);                // Solid Fill: the surface, then a square inside it
+      le16(b, 0), le16(b, 0), le16(b, 64), le16(b, 32);
+      le16(b, 8), le16(b, 4), le16(b, 16), le16(b, 12);
+      gfx_pdu(pdus, 0x04, b);
+      b.clear();
+      le32(b, 9);                                                 // End Frame
+      gfx_pdu(pdus, 0x0C, b);
+      msg = {0x30, 4, 0xE0, 0x04};
+      add(msg, pdus);
+      return dynvc(msg);
+    }
+    if (command == 0x10) {   // RDPGFX_CACHE_IMPORT_OFFER: empty
+      if (body.size() != 2 || get16(&body[0]) != 0) return error("a cache import offer that is not empty");
+      results.gfx_import_offer = true;
+      return;
+    }
+    if (command == 0x0D) {   // RDPGFX_FRAME_ACKNOWLEDGE
+      if (body.size() != 12) return error("a frame acknowledge of the wrong size");
+      ++results.gfx_acks;
+      results.gfx_ack_frame = get32(&body[4]), results.gfx_ack_total = get32(&body[8]);
+      return finish();
+    }
+    error("an unexpected graphics PDU");
+  }
   void dynvc_data(const Bytes& d) {
     if (d.size() < 9) return error("a short drdynvc chunk");
     const uint32_t total = get32(&d[0]), flags = get32(&d[4]);
@@ -1585,6 +1667,11 @@ struct RdpServer final : fakenet::IPeer {
       results.dvc_version = get16(&m[2]);
       return;
     }
+    if (command == 1 && m.size() == 6 && m[1] == 4) {   // the graphics pipeline's DYNVC_CREATE_RSP
+      results.gfx_create_status = get32(&m[2]);
+      return;
+    }
+    if (command == 3 && m.size() >= 2 && m[1] == 4) return graphics_data(Bytes(m.begin() + 2, m.end()));
     if (command == 1) {   // DYNVC_CREATE_RSP
       if (m.size() != 6 || m[1] != 3) return error("a DYNVC_CREATE_RSP of the wrong size");
       results.dvc_create_status = get32(&m[2]);
@@ -2011,6 +2098,28 @@ void test_display_control() {
   CHECK(r.layout_width == 1280 && r.layout_height == 801);
   CHECK(r.confirm_actives == 2 && r.confirm_ok && r.finalizations == 2);
   CHECK(run.width == 1280 && run.height == 801);
+  CHECK(run.error == SessionError::None);
+  CHECK(run.a.live == 0);
+}
+
+// The graphics pipeline: offered in the core data (32 bits per pixel), the channel opened, a frame drawn into the framebuffer and acknowledged.
+void test_graphics() {
+  Run run;
+  run.pki.make("rdp.test", run.random);
+  Config config;
+  config.reactivate = false;
+  config.exercise = false;
+  config.graphics = true;
+  run_session(run, config);
+  const Results& r = run.results;
+  if (!r.error.empty()) printf("  server: %s\n", r.error.c_str());
+  CHECK(r.error.empty());
+  CHECK((r.early_flags & 0x0102) == 0x0102 && r.high_color_depth == 24);   // (GFX, and a 32-bit session: highColorDepth stays 24)
+  CHECK(r.gfx_create_status == 0 && r.gfx_cap_sets == 10 && r.gfx_has_106 && r.gfx_import_offer);
+  CHECK(r.gfx_acks == 1 && r.gfx_ack_frame == 9 && r.gfx_ack_total == 1);
+  CHECK(run.width == 640 && run.height == 480);
+  auto at = [&](uint32_t x, uint32_t y) { return run.pixels.size() == size_t(run.width) * run.height ? run.pixels[size_t(y) * run.width + x] & 0xFFFFFF : 0xFFFFFFFFu; };
+  CHECK(at(100, 50) == 0x336699 && at(163, 81) == 0x336699 && at(108, 54) == 0x336699 && at(99, 50) != 0x336699 && at(164, 81) != 0x336699);
   CHECK(run.error == SessionError::None);
   CHECK(run.a.live == 0);
 }
@@ -2830,6 +2939,7 @@ int main() {
   for (int compression = -1; compression <= 3; ++compression) test_full_session(compression);
   printf("display control\n");
   test_display_control();
+  test_graphics();
   printf("network level authentication\n");
   test_nla();
   printf("licensing\n");

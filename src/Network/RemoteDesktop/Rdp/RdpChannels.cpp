@@ -22,6 +22,7 @@
 #include "Network/RemoteDesktop/Rdp/RdpDevices.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDisplayControl.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpDynamicChannels.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpGfx.hpp"
 #include "Network/RemoteDesktop/Rdp/RdpSound.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/Move.hpp"
@@ -37,8 +38,10 @@ constexpr uint32_t kInfoNoAudioPlayback = 0x00080000, kInfoAudioCapture = 0x0020
 
 }  // namespace
 
-RdpChannelSet::RdpChannelSet(allocators::IAllocator& allocator, IChannelHost& host, const SessionEnvironment& environment, const SessionSettings& settings)
-    : allocator_(allocator), host_(host), environment_(environment), settings_(settings), held_(allocator) {}
+RdpChannelSet::RdpChannelSet(allocators::IAllocator& allocator, IChannelHost& host, const SessionEnvironment& environment, const SessionSettings& settings,
+                             IGraphicsOutput* graphics)
+    : allocator_(allocator), host_(host), environment_(environment), settings_(settings), held_(allocator),
+      graphics_output_(settings.color_depth == 32 ? graphics : nullptr) {}
 
 RdpChannelSet::~RdpChannelSet() {
   // The dynamic channels first: their listeners hear that they closed while they still exist.
@@ -72,6 +75,10 @@ bool RdpChannelSet::initialize() {
   display_ = UniquePointer<DisplayControl>::make(allocator_, self);
   if (!dynamic_ || !display_ || !dynamic_->initialize() || !add_static(dynamic_.get()) || !dynamic_->add_listener(DisplayControl::kName, *display_)) [[unlikely]]
     return false;
+  if (graphics_output_) {
+    graphics_ = UniquePointer<GraphicsPipeline>::make(allocator_, allocator_, self, *graphics_output_);
+    if (!graphics_ || !dynamic_->add_listener(GraphicsPipeline::kName, *graphics_)) [[unlikely]] return false;
+  }
   if (sound_ && (!dynamic_->add_listener(RdpSound::kDvcName, *sound_) || !dynamic_->add_listener(RdpSound::kLossyDvcName, *sound_))) [[unlikely]] return false;
   if (microphone) {
     microphone_ = UniquePointer<RdpAudioInput>::make(allocator_, allocator_, self, *environment_.capture);
@@ -162,6 +169,10 @@ bool RdpChannelSet::receive(uint16_t id, uint32_t total, uint32_t flags, ConstBy
 }
 
 bool RdpChannelSet::poll(uint64_t now_ms, bool activated, uint32_t width, uint32_t height) {
+  if (graphics_active()) {   // (with the graphics pipeline the desktop's size is the one Reset Graphics gave)
+    width = graphics_->output_width();
+    height = graphics_->output_height();
+  }
   if (display_ && dynamic_ && !display_->poll(*dynamic_, now_ms, activated, width, height)) return false;
   if (microphone_ && !microphone_->poll(now_ms)) return false;
   if (devices_ && !devices_->poll(now_ms)) return false;
@@ -180,5 +191,7 @@ uint32_t RdpChannelSet::poll_interval_ms() const {
 bool RdpChannelSet::request_resize(uint32_t width, uint32_t height) { return display_ && display_->request(width, height, host_.channel_now_ms()); }
 
 bool RdpChannelSet::can_resize() const { return display_ && display_->available(); }
+
+bool RdpChannelSet::graphics_active() const { return graphics_ && graphics_->active(); }
 
 }  // namespace network::remote::rdp

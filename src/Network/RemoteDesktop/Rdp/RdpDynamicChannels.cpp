@@ -200,7 +200,8 @@ bool DynamicChannels::handle_create(uint8_t header, ConstByteView body) {
   ByteBuffer reply(allocator_);
   if (!reply.put8(header_byte(kCreate, 0, code)) || !put_sized(&reply, code, id) || !reply.put32(status)) [[unlikely]]
     return host_.channel_fail(SessionError::OutOfMemory, StringView());
-  return send_pdu(reply.view());
+  if (!send_pdu(reply.view())) return false;
+  return status != 0 || listeners_[listener].listener->dvc_created(*this, id);
 }
 
 bool DynamicChannels::handle_data(uint8_t command, uint8_t header, ConstByteView body) {

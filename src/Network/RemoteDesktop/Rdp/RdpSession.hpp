@@ -53,15 +53,17 @@
 // The other channels (Rdp/RdpChannels.hpp, one RdpChannelSet): dynamic virtual channels over "drdynvc" (MS-RDPEDYC, with RDP 8.0 bulk
 // compression: Rdp/Rdp8Bulk.hpp), and on them display control (MS-RDPEDISP: the remote desktop follows the window's size, through a
 // Deactivate All and a new capability exchange), sound over "rdpsnd" or its dynamic channels (MS-RDPEA), the microphone (MS-RDPEAI, when
-// turned on), and device redirection over "rdpdr" (MS-RDPEFS: the /Desktop folder as a drive when turned on, and the printers).
+// turned on), device redirection over "rdpdr" (MS-RDPEFS: the /Desktop folder as a drive when turned on, and the printers), and the
+// graphics pipeline (MS-RDPEGFX, Rdp/RdpGfx.hpp: offered at 32 bits per pixel; its surfaces are composited onto the framebuffer at each
+// End Frame, with ClearCodec, RemoteFX Progressive, AVC420/AVC444, planar, alpha, RemoteFX and uncompressed pictures).
 //
 // Drawing orders (Rdp/RdpOrders.hpp, drawn by Rdp/RdpGdi.hpp): the primary orders but DrawNineGrid, the secondary orders (bitmap caches
 // revisions 1 to 3, colour tables, glyphs, brushes), offscreen bitmaps and frame markers; the bitmap caches of revision 2 with an empty
 // Persistent Key List.
 //
 // Not done (the server is not offered them, so it does not use them): the persistent bitmap cache (the Persistent Key List sent is empty),
-// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline (GFX) and RemoteFX Progressive, smart-card, serial and parallel
-// port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
+// the DrawNineGrid, Stream Bitmap and GDI+ orders, the graphics pipeline's window and scaled mappings and its persistent cache, smart-card,
+// serial and parallel port redirection, the UDP transport. A redirection to a smart-card sign-in fails with Unsupported (there is no smart-card reader layer).
 #pragma once
 #include "Network/RemoteDesktop/RemoteSession.hpp"
 #include "Utility/ByteStream.hpp"

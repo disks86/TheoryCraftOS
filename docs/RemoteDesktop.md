@@ -16,7 +16,7 @@ before trusting a certificate it cannot check.
 | --- | --- |
 | `src/Network/RemoteDesktop/RemoteSession.hpp` | The session every protocol shares: the connection on a thread of its own, the framebuffer, the pointer, the input queue, the clipboard, TLS with certificate checks, and the questions to the user (`ISessionHost`). |
 | `src/Network/RemoteDesktop/RemoteKeys.hpp` | USB HID usages to PC scancodes (RDP), QEMU key codes and X keysyms (VNC). |
-| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with Kerberos or NTLM), `RdpSecurity` (Standard RDP Security: the server's key, the session keys, RC4 and FIPS encryption, the MACs), `RdpRedirection` (server redirection and RDSTLS), `RdpAutoReconnect` (the logon notifications and the auto-reconnect cookie), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions for a later RemoteFX Progressive / GFX decoder), `RdpNsc` (NSCodec). |
+| `src/Network/RemoteDesktop/Rdp/` | The RDP client: `RdpSession` (the connection sequence, updates, input, the clipboard channel), `CredSsp` (Network Level Authentication with Kerberos or NTLM), `RdpSecurity` (Standard RDP Security: the server's key, the session keys, RC4 and FIPS encryption, the MACs), `RdpRedirection` (server redirection and RDSTLS), `RdpAutoReconnect` (the logon notifications and the auto-reconnect cookie), `RdpLicensing` (MS-RDPELE), `RdpCodecs` (interleaved RLE, planar, pointers), `RdpBulk` (bulk decompression), `RdpSurfaceCommands` (surface commands), `RdpRfx` (RemoteFX, with the tile decode as free functions that RemoteFX Progressive uses too), `RdpNsc` (NSCodec), `RdpGfx` (the graphics pipeline) with its codecs `RdpClearCodec`, `RdpProgressive` and `RdpAvc`. |
 | `src/Network/Kerberos/` | The Kerberos 5 client (RFC 4120) NLA signs in with: DER, the encryption types (`KerberosCrypto`: aes256/aes128-cts-hmac-sha1-96, aes128-cts-hmac-sha256-128, aes256-cts-hmac-sha384-192, rc4-hmac), the messages, `KerberosClient` (the AS and TGS exchanges, KDCs found through DNS SRV, referrals, the in-memory `TicketCache`), `Gss` (the GSS-API Kerberos mechanism of RFC 4121 and RFC 4757, and SPNEGO) and `ServerKdcTransport` (TCP and UDP to the KDCs over the machine's network). |
 | `src/Network/RemoteDesktop/Vnc/` | The VNC client: `VncSession` and its decoders. |
 | `src/Desktop/RemoteDesktop.hpp` | The window: the connection row, the remote screen (`RemoteScreenView`), menus, the status bar and the dialogs. |
@@ -74,6 +74,19 @@ a case to `make_session()`.
   (MS-RDPRFX: RLGR1 and RLGR3, dequantization, the three-level inverse wavelet transform, YCbCr to RGB, regions and tilesets, image and video
   mode), NSCodec (MS-RDPNSC: run-length planes, colour loss, chroma subsampling, YCoCg) and uncompressed pictures. The uncompressed and
   NSCodec pictures of a surface command are bottom-up, as Windows' and FreeRDP's clients take them.
+- **Graphics pipeline** (MS-RDPEGFX, `Rdp/RdpGfx.*`), on the dynamic channel `Microsoft::Windows::RDS::Graphics`, offered when the
+  session asks for 32 bits per pixel (earlyCapabilityFlags `RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL`); a server that does not open it keeps
+  using the bitmap updates, surface commands and orders above. The capability sets of versions 8.0 to 10.7 (the small cache; AVC420 in
+  8.1; scaled mappings disabled in 10.7), Caps Confirm, the RDP 8.0 segmented and compressed messages, Reset Graphics (the framebuffer
+  takes the size, up to 16 monitors), surfaces in XRGB and ARGB created, deleted and mapped to the output, Start and End Frame with a Frame
+  Acknowledge for each (the surfaces are composited onto the framebuffer at the end of a frame and the damage reported), Solid Fill,
+  Surface to Surface, Surface to Cache, Cache to Surface and Evict Cache Entry with the slot and byte limits of the confirmed cache (1024
+  slots and 16 MB, or 4096 and 100 MB), an empty Cache Import Offer and its reply, and Delete Encoding Context. Codecs
+  (`Rdp/RdpGfxCodecs.hpp`): uncompressed, planar (top-down), RemoteFX, ClearCodec (`Rdp/RdpClearCodec.cpp`: residual, bands with the
+  V-bar and short V-bar caches, the uncompressed, RLEX and NSCodec subcodecs, the glyph cache), RemoteFX Progressive in Wire To Surface 2
+  (`Rdp/RdpProgressive.cpp`: encoding contexts, simple, first and upgrade tiles through the SRL and RAW streams, coefficient differences,
+  both band layouts and the reduce-extrapolate transform), AVC420 and AVC444 versions 1 and 2 (`Rdp/RdpAvc.cpp`: the metablocks' regions
+  over the software H.264 decoder, the two 4:2:0 pictures merged back into 4:4:4 as 3.3.8.3 describes, BT.709 full range) and alpha.
 - **Drawing orders** (MS-RDPEGDI, `Rdp/RdpOrders.*`), over the fast path and the slow path, with the whole field encoding (field flags, zero
   field bytes, coordinate deltas, bounds and their deltas, DELTA_RECTS and DELTA_PTS):
   - primary: DstBlt, PatBlt, ScrBlt, MemBlt, Mem3Blt, their Multi forms, OpaqueRect and MultiOpaqueRect, LineTo, Polyline, PolygonSC and
@@ -160,9 +173,11 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 
 - RDP: the persistent bitmap cache (bitmaps kept on disk between sessions: the revision 2 caches are offered without it, and the
   Persistent Key List is empty); the DrawNineGrid, MultiDrawNineGrid, Stream Bitmap and GDI+ orders (not offered, so servers draw those
-  with other orders); the graphics pipeline (MS-RDPEGFX) is not a dynamic channel listener
-  yet and RemoteFX Progressive is not offered; the Frame Acknowledge capability is not offered (frame markers are taken and
-  need no acknowledgement); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
+  with other orders); in the graphics pipeline, the cache import offer is always empty (no persistent cache), QoE Frame Acknowledge is not
+  sent (it is optional), Map Surface To Window, Map Surface To Scaled Output and Map Surface To Scaled Window end the session as
+  unsupported (10.7 asks the server not to send the scaled ones; the window ones are for RemoteApp), and AVC pictures are always converted
+  with BT.709 full range rather than the matrix the stream's VUI names; the Frame Acknowledge capability of surface commands is not offered
+  (frame markers are taken and need no acknowledgement); smart-card sign-in (PKINIT; also when a redirection asks for it: there is no smart-card reader layer); Kerberos armoring (FAST),
   which some domains require: a KDC that offers only FAST or PKINIT pre-authentication is reported and NTLM is used; Kerberos credential
   delegation (CredSSP hands over the password instead, as Windows does by default); a password that the KDC says has expired cannot be
   changed from the window (kpasswd).
@@ -209,6 +224,14 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
   SRV and the fallbacks, TCP and UDP with KRB_ERR_RESPONSE_TOO_BIG, pre-authentication, salts and iteration counts, every encryption type,
   enterprise names, KDC_ERR_WRONG_REALM, referrals and their loops, clock skew, wrong passwords, unknown and locked accounts, the cache),
   every KDC reply and message cut short and damaged, and the GSS-API tokens and SPNEGO against an acceptor written from RFC 4121 and RFC 4757.
+- `tests/RdpGfxTest.cpp`: the graphics pipeline against a server end written from MS-RDPEGFX: the capability sets, the PDU flow (surfaces,
+  frames and their acknowledgements, fills, surface and cache copies, eviction, Reset Graphics, deletion, the refused mappings) checked on the
+  framebuffer; each codec through a reference encoder written from the specification: ClearCodec (residual, bands with mirrored V-bar and
+  short V-bar caches, every subcodec, glyphs, cache resets), RemoteFX Progressive (first passes, upgrades through SRL and RAW, differences,
+  regions, both transforms, the reduce-extrapolate one against a reference written from the lifting equations), AVC420 and AVC444 versions
+  1 and 2 (pictures coded by the software H.264 encoder, the expected pictures made from its reconstructions), planar, alpha, uncompressed
+  and RemoteFX; then every PDU and codec stream cut short and with bits flipped. `tests/RdpTest.cpp` opens the pipeline from its server and
+  checks a frame on the session's framebuffer.
 - `tests/RdpCodecsTest.cpp`: the bitmap and pointer decoders against reference encoders.
 - `tests/RdpOrdersTest.cpp`: the drawing orders through a reference encoder written from MS-RDPEGDI (every primary order, field deltas,
   zero field bytes, bounds with deltas, DELTA_RECTS and DELTA_PTS, the secondary and alternate secondary orders), drawn and compared pixel by
@@ -238,4 +261,4 @@ These are not done yet; each fails cleanly with the reason in the status bar ins
 - `tests/vnc_live.sh` (with `tests/RemoteLive.cpp`): the VNC client against QEMU's VNC server, including VeNCrypt TLSNone and TLSVnc over
   QEMU's GnuTLS anonymous credentials (groups of 2048 and 1024 bits) and its Extended Clipboard caps.
 
-Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
+Run them with `tests/run_host_tests.sh RdpTest RdpOrdersTest RdpChannelsTest RdpGfxTest CredSspTest KerberosTest RdpCodecsTest RdpBulkTest RdpRfxTest VncTest RemoteDesktopTest`.
