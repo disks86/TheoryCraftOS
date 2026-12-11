@@ -63,7 +63,7 @@ static UINT dev_ms_levels_for(Dev *d, DXGI_FORMAT format, UINT samples, UINT bin
   return q.NumQualityLevels;
 }
 static UINT dev_ms_levels(Dev *d, DXGI_FORMAT format, UINT samples) { return dev_ms_levels_for(d, format, samples, 0); }
-/* Whether Direct3D 12 below moves the samples of a pixel (ID3D12GraphicsCommandList1::SetSamplePositions): what D3D11_CENTER_MULTISAMPLE_PATTERN is drawn with. */
+/* Whether Direct3D 12 below places the samples of a pixel (ProgrammableSamplePositionsTier): the adapters whose resources may be of the centre pattern. */
 static BOOL dev_sample_positions(Dev *d) {
   D3D12_FEATURE_DATA_D3D12_OPTIONS2 o;
   memset(&o, 0, sizeof o);

@@ -30,7 +30,9 @@
  * (CopyResource, Map) or, for Direct3D 12, into a readback buffer with a command list on the swap chain's queue and a fence wait, and shows the pixels the same way. A
  * proxy's wrapper (ReShade) that forwards ITcosPresenter is the first kind; one that does not, the second. The buffer index of a swap chain of Direct3D 12 moves on at each
  * Present (FLIP_SEQUENTIAL, FLIP_DISCARD: the only effects Direct3D 12 takes); one of Direct3D 10 or 11 always draws into buffer 0 and shows buffer 0, whatever the effect,
- * as Windows renames its buffers. There is no compositor, no tearing and no exclusive full screen (SetFullscreenState(TRUE) is refused with
+ * as Windows renames its buffers. A multisampled swap chain (Direct3D 10 and 11, the
+ * bit-block transfer effects) has multisampled textures of the device's as buffers, resolved at Present into a buffer of one sample that is shown.
+ * There is no compositor, no tearing and no exclusive full screen (SetFullscreenState(TRUE) is refused with
  * DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, as on a system whose display cannot be taken over).
  *
  * Not here: output duplication, gamma control (it reports one control point and no ramp), HDR (everything is sRGB, 8 bits), overlays, frame statistics, stereo, IDXGIDevice and the
@@ -157,6 +159,10 @@ typedef struct SwapChain {
   DXGI_SWAP_CHAIN_DESC1 desc;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen;
   IUnknown *buffers[MAX_BUFFERS];
+  /* A multisampled swap chain (SampleDesc.Count > 1: Direct3D 10 and 11, the bit-block transfer effects): its buffers are multisampled textures of the device's, made with
+   * CreateTexture2D whatever the kind, and Present resolves buffer 0 into `resolved`, a buffer of one sample the pixels are shown from as any swap chain's are (the
+   * presenter's back buffer, or a texture of the fallback's). d11 / ctx11 or d10 are then the device's, for a presenter's swap chain too. */
+  IUnknown *resolved;
   UINT current;
   UINT present_count;
   UINT latency;
@@ -575,6 +581,7 @@ static void release_buffers(SwapChain *s) {
   for (UINT i = 0; i < MAX_BUFFERS; ++i)
     if (s->buffers[i]) { s->buffers[i]->lpVtbl->Release(s->buffers[i]); s->buffers[i] = NULL; }
   /* (what the fallback copies through has the buffers' size and format: made again with them) */
+  if (s->resolved) { s->resolved->lpVtbl->Release(s->resolved); s->resolved = NULL; }
   if (s->staging11) { ID3D11Texture2D_Release(s->staging11); s->staging11 = NULL; }
   if (s->staging10) { ID3D10Texture2D_Release(s->staging10); s->staging10 = NULL; }
   if (s->readback12) { ID3D12Resource_Release(s->readback12); s->readback12 = NULL; }
@@ -613,19 +620,49 @@ static UINT back_buffer_binds(UINT usage) {
   if (usage & DXGI_USAGE_UNORDERED_ACCESS) bind |= D3D11_BIND_UNORDERED_ACCESS;
   return bind;
 }
+/* ---- multisampled swap chains ---- */
+static BOOL multisampled(const DXGI_SWAP_CHAIN_DESC1 *d) { return d->SampleDesc.Count > 1; }
+/* The buffers of a multisampled swap chain: textures of its sample count and quality that the device makes (a count or quality it has not got, a usage a multisampled
+ * texture cannot have - GDI compatible, read by shaders on an adapter that does not read samples -: its CreateTexture2D refuses, and so does the swap chain). */
+static HRESULT multisampled_buffers(SwapChain *s) {
+  const DXGI_SWAP_CHAIN_DESC1 *d = &s->desc;
+  HRESULT hr = S_OK;
+  if (s->d11) {
+    const D3D11_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, d->SampleDesc, D3D11_USAGE_DEFAULT, back_buffer_binds(d->BufferUsage), 0,
+                                     (d->Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? (UINT)D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u};
+    for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D11Device_CreateTexture2D(s->d11, &td, NULL, (ID3D11Texture2D **)&s->buffers[i]);
+  } else if (s->d10) {
+    const D3D10_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, d->SampleDesc, D3D10_USAGE_DEFAULT, back_buffer_binds(d->BufferUsage), 0,
+                                     (d->Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? (UINT)D3D10_RESOURCE_MISC_GDI_COMPATIBLE : 0u};
+    for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D10Device_CreateTexture2D(s->d10, &td, NULL, (ID3D10Texture2D **)&s->buffers[i]);
+  } else {
+    hr = DXGI_ERROR_INVALID_CALL;
+  }
+  return hr == E_INVALIDARG ? DXGI_ERROR_INVALID_CALL : hr;
+}
+/* Buffer 0 of a multisampled swap chain resolved into the buffer its pixels are shown from. */
+static void multisampled_resolve(SwapChain *s, IUnknown *buffer) {
+  if (s->ctx11) ID3D11DeviceContext_ResolveSubresource(s->ctx11, (ID3D11Resource *)s->resolved, 0, (ID3D11Resource *)buffer, 0, s->desc.Format);
+  else if (s->d10) ID3D10Device_ResolveSubresource(s->d10, (ID3D10Resource *)s->resolved, 0, (ID3D10Resource *)buffer, 0, s->desc.Format);
+}
 static HRESULT fallback_buffers(SwapChain *s) {
   const DXGI_SWAP_CHAIN_DESC1 *d = &s->desc;
   HRESULT hr = S_OK;
   if (s->kind == SC_D3D11) {
-    const D3D11_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D11_USAGE_DEFAULT, back_buffer_binds(d->BufferUsage), 0,
+    hr = multisampled(d) ? multisampled_buffers(s) : S_OK;
+    const D3D11_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D11_USAGE_DEFAULT, multisampled(d) ? (UINT)D3D11_BIND_RENDER_TARGET : back_buffer_binds(d->BufferUsage), 0,
                                      (d->Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? (UINT)D3D11_RESOURCE_MISC_GDI_COMPATIBLE : 0u};
-    for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D11Device_CreateTexture2D(s->d11, &td, NULL, (ID3D11Texture2D **)&s->buffers[i]);
+    /* (multisampled: the one texture Present resolves into, which the staging texture is copied from) */
+    if (multisampled(d)) { if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(s->d11, &td, NULL, (ID3D11Texture2D **)&s->resolved); }
+    else for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D11Device_CreateTexture2D(s->d11, &td, NULL, (ID3D11Texture2D **)&s->buffers[i]);
     const D3D11_TEXTURE2D_DESC sd = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ, 0};
     if (SUCCEEDED(hr)) hr = ID3D11Device_CreateTexture2D(s->d11, &sd, NULL, &s->staging11);
   } else if (s->kind == SC_D3D10) {
-    const D3D10_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D10_USAGE_DEFAULT, back_buffer_binds(d->BufferUsage), 0,
+    hr = multisampled(d) ? multisampled_buffers(s) : S_OK;
+    const D3D10_TEXTURE2D_DESC td = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D10_USAGE_DEFAULT, multisampled(d) ? (UINT)D3D10_BIND_RENDER_TARGET : back_buffer_binds(d->BufferUsage), 0,
                                      (d->Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE) ? (UINT)D3D10_RESOURCE_MISC_GDI_COMPATIBLE : 0u};
-    for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D10Device_CreateTexture2D(s->d10, &td, NULL, (ID3D10Texture2D **)&s->buffers[i]);
+    if (multisampled(d)) { if (SUCCEEDED(hr)) hr = ID3D10Device_CreateTexture2D(s->d10, &td, NULL, (ID3D10Texture2D **)&s->resolved); }
+    else for (UINT i = 0; i < d->BufferCount && SUCCEEDED(hr); ++i) hr = ID3D10Device_CreateTexture2D(s->d10, &td, NULL, (ID3D10Texture2D **)&s->buffers[i]);
     const D3D10_TEXTURE2D_DESC sd = {d->Width, d->Height, 1, 1, d->Format, {1, 0}, D3D10_USAGE_STAGING, 0, D3D10_CPU_ACCESS_READ, 0};
     if (SUCCEEDED(hr)) hr = ID3D10Device_CreateTexture2D(s->d10, &sd, NULL, &s->staging10);
   } else {
@@ -801,9 +838,16 @@ static HRESULT fallback_start(SwapChain *s, IUnknown *device) {
 static HRESULT make_buffers(SwapChain *s) {
   if (s->kind == SC_D3D12) fallback12_wait(s);      /* (a copy of a buffer that goes may still run) */
   release_buffers(s);
-  const HRESULT hr = s->kind == SC_PRESENTER ? s->presenter->lpVtbl->CreateBackBuffers(s->presenter, s->desc.BufferCount, s->desc.Width, s->desc.Height, s->desc.Format,
-                                                                                       s->desc.BufferUsage, s->buffers)
-                                             : fallback_buffers(s);
+  HRESULT hr;
+  if (s->kind == SC_PRESENTER && multisampled(&s->desc)) {
+    /* (the multisampled buffers, and one of the presenter's back buffers to resolve into and show) */
+    hr = multisampled_buffers(s);
+    if (SUCCEEDED(hr)) hr = s->presenter->lpVtbl->CreateBackBuffers(s->presenter, 1, s->desc.Width, s->desc.Height, s->desc.Format, DXGI_USAGE_RENDER_TARGET_OUTPUT, &s->resolved);
+  } else {
+    hr = s->kind == SC_PRESENTER ? s->presenter->lpVtbl->CreateBackBuffers(s->presenter, s->desc.BufferCount, s->desc.Width, s->desc.Height, s->desc.Format,
+                                                                           s->desc.BufferUsage, s->buffers)
+                                 : fallback_buffers(s);
+  }
   if (FAILED(hr)) release_buffers(s);
   s->current = 0;
   return hr;
@@ -819,13 +863,18 @@ static HRESULT swap_chain_create(Factory *f, IUnknown *device, HWND window, cons
     if (d.Height == 0) d.Height = 8;
   }
   if (d.BufferCount == 0) d.BufferCount = 1;
-  if (d.BufferCount > MAX_BUFFERS || d.Width > 16384 || d.Height > 16384 || !is_swap_format(d.Format) || d.SampleDesc.Count > 1 || d.Stereo) return DXGI_ERROR_INVALID_CALL;
+  if (d.BufferCount > MAX_BUFFERS || d.Width > 16384 || d.Height > 16384 || !is_swap_format(d.Format) || d.Stereo) return DXGI_ERROR_INVALID_CALL;
+  /* (the quality of buffers of one sample: 0, or one of the two patterns - DXGI_STANDARD_ / DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN -, which are the same for one sample) */
+  if (d.SampleDesc.Count <= 1 && d.SampleDesc.Quality != 0 && d.SampleDesc.Quality < 0xFFFFFFFEu) return DXGI_ERROR_INVALID_CALL;
   ID3D12CommandQueue *q = NULL;      /* (a Direct3D 12 swap chain: the index of its buffer moves on) */
   const BOOL on_queue = SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_ID3D12CommandQueue, (void **)&q)) && q;
   if (q) ID3D12CommandQueue_Release(q);
   /* (Direct3D 12 presents with the flip effects only; a flip effect needs two buffers at least - Windows' answers, Wine's test_swapchain_backbuffer_index) */
   const BOOL flip = d.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || d.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
   if ((on_queue && !flip) || (flip && d.BufferCount < 2)) return DXGI_ERROR_INVALID_CALL;
+  /* (multisampled buffers: the bit-block transfer effects alone - a flip model swap chain, and so every one of Direct3D 12, has buffers of one sample -, of a count the
+   * device has for the format) */
+  if (multisampled(&d) && (flip || on_queue)) return DXGI_ERROR_INVALID_CALL;
   SwapChain *s = mem_alloc(sizeof *s);
   if (!s) return E_OUTOFMEMORY;
   dx_init(OBJ(s), &sc_vtbl, g_swapchain_iids, swap_chain_destroy);
@@ -846,6 +895,17 @@ static HRESULT swap_chain_create(Factory *f, IUnknown *device, HWND window, cons
   if (fullscreen) s->fullscreen = *fullscreen;
   else s->fullscreen.Windowed = TRUE;
   s->latency = 3;
+  if (SUCCEEDED(hr) && multisampled(&d)) {
+    /* (the device that makes and resolves the buffers: a presenter's swap chain has not asked for it yet) */
+    if (!s->d11 && !s->d10) {
+      if (SUCCEEDED(device->lpVtbl->QueryInterface(device, &IID_ID3D11Device, (void **)&s->d11)) && s->d11) ID3D11Device_GetImmediateContext(s->d11, &s->ctx11);
+      else if (FAILED(device->lpVtbl->QueryInterface(device, &IID_ID3D10Device, (void **)&s->d10))) s->d10 = NULL;
+    }
+    UINT levels = 0;
+    if (s->d11 && s->ctx11) ID3D11Device_CheckMultisampleQualityLevels(s->d11, d.Format, d.SampleDesc.Count, &levels);
+    else if (s->d10) ID3D10Device_CheckMultisampleQualityLevels(s->d10, d.Format, d.SampleDesc.Count, &levels);
+    if (!levels) hr = DXGI_ERROR_INVALID_CALL;
+  }
   if (SUCCEEDED(hr)) hr = make_buffers(s);
   if (FAILED(hr)) { dx_Release(OBJ(s)); return hr; }
   *out = (IDXGISwapChain1 *)s;
@@ -900,6 +960,10 @@ static HRESULT STDMETHODCALLTYPE sc_Present(SwapChain *This, UINT interval, UINT
   const BOOL rotate = This->on_queue && flip_model(This);
   IUnknown *front = This->buffers[rotate ? This->current : 0];
   if (!front) return DXGI_ERROR_INVALID_CALL;
+  if (This->resolved) {      /* (a multisampled swap chain: its samples resolved into the buffer that is shown) */
+    multisampled_resolve(This, front);
+    front = This->resolved;
+  }
   const HRESULT hr = show(This, front);
   if (FAILED(hr)) return hr;
   This->present_count++;

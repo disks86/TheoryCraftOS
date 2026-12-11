@@ -112,6 +112,7 @@ class Allocation {
   bool is_constant_buffer() const { return (desc_.flags & kAllocConstantBuffer) != 0; }
   // Direct3D 12 resource states (kAllocTrackState): the state the last stream that ran the allocation's barriers left it in.
   bool state_tracked() const { return state_tracked_; }
+  bool centre_samples() const { return centre_samples_; }   // made with kAllocCentreSamples
   uint32_t state() const { return state_; }
   void set_state(uint32_t state) { state_ = state; }
   bool is_query_result() const { return (desc_.flags & kAllocQueryResult) != 0; }
@@ -207,6 +208,7 @@ class Allocation {
   };
   List<TileBinding> tiles_;            // a reserved buffer or texture: where each of its tiles is (a null heap: nowhere), in ReservedLayout's order for a texture
   bool reserved_ = false;
+  bool centre_samples_ = false;   // kAllocCentreSamples: a multisampled image with every sample at the pixel's centre
   bool state_tracked_ = false;
   mutable uint32_t slot_hint_ = 0;
   uint32_t state_ = 0;

@@ -427,6 +427,15 @@ class TgsiEmitter {
     add(t, "].xxxx");
     return t;
   }
+  // Which images have every sample at the pixel's centre (the same row's second component: bit u the texture of unit u, bit kRasterizerCentreBit the pass).
+  String raster_centred() {
+    raster_used_ = true;
+    String t = str();
+    add(t, "CONST[");
+    add_uint(t, graphics::kRasterizerRegister);
+    add(t, "].yyyy");
+    return t;
+  }
   // A sample's number between Direct3D's and the host's (an involution: the same both ways) - the host's sample 1 is Direct3D's sample 3 of four and the other way round, unless the
   // device numbers them as Direct3D does (DeviceInfo::d3d_sample_order). `index` (.x) is turned in place when `count` (.xxxx) is 4.
   void host_sample_index(const String& index_x, const String& index_xxxx, const String& count_xxxx) {
@@ -1970,6 +1979,13 @@ bool TgsiEmitter::instruction_body(const Instr& ins) {
       line("MOV", &index, &which);
       const String at = temp(kWork2, ".xy"), rest = temp(kWork2, ".zw"), none = zero();
       sample_position(at, index_yyyy, count_xxxx);
+      {
+        // (an image of the centre pattern - the device says which in the rasterizer's row, bit by unit and one for the pass -: every sample at (0, 0))
+        const String centred = raster_centred(), bit = uimm(1u << (ins.control == 1 ? graphics::kRasterizerCentreBit : ins.src[1].number));
+        const String test = temp(kMs2, ".x"), test_x = temp(kMs2, ".xxxx"), at_xyxy = temp(kWork2, ".xyxy");
+        line("AND", &test, &centred, &bit);
+        line("UCMP", &at, &test_x, &none, &at_xyxy);
+      }
       line("MOV", &rest, &none);
       const String w = temp(kWork);
       String picked = temp(kWork2, ".");

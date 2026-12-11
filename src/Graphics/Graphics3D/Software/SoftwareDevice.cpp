@@ -183,6 +183,7 @@ class SoftwareImage final : public IImage {
   bool valid() const { return (!color_.empty() || !hdr_.empty() || !depth_.empty()) && (!desc_.stencil || !stencil_.empty()); }
   uint32_t mip_levels() const override { return desc_.mip_levels; }
   uint32_t samples() const { return desc_.samples; }
+  bool centre_samples() const { return desc_.centre_samples; }   // (ImageDesc::centre_samples: every sample at the pixel's centre)
   // (the values of level 0: every sample of every pixel of its layers)
   ArrayView<uint32_t> all_samples() const { return color_.empty() ? color_ : color_.first(level_pixels(0) * level_layers(0)); }
   uint32_t layer_count() const override { return image_layer_count(desc_.kind, desc_.layers); }
@@ -711,6 +712,11 @@ class TextureSet final : public ITextureSet {
   uint32_t sample_count(uint32_t unit) const override {
     const Bound* b = bound_for(unit);
     return b ? b->image->samples() : 0;
+  }
+  const SamplePosition* sample_positions(uint32_t unit) const override {
+    const Bound* b = bound_for(unit);
+    if (!b) return nullptr;
+    return b->image->centre_samples() ? kCentreSamples : standard_sample_positions(b->image->samples());
   }
   bool size_volume(uint32_t unit, uint32_t level, uint32_t* width, uint32_t* height, uint32_t* depth, uint32_t* levels) const override {
     if (!size(unit, level, width, height, levels)) return false;
@@ -1324,6 +1330,7 @@ struct DrawState {
   uint8_t constants_storage[kMaxPushConstantBytes] = {};
   uint32_t primitive_id = 0;   // the primitive of the draw being rasterized (SV_PrimitiveID)
   uint32_t sample_count = 1;   // samples per pixel of the pass's images
+  bool centre_samples = false;   // ... which are all at the pixel's centre (the colour image's ImageDesc::centre_samples) unless positions were set for the count
   // The rasterizer state of set_depth_bounds, set_sample_positions, set_view_instance and set_shading_rate (kept across passes; a submit starts with the defaults).
   bool depth_bounds = false;
   float depth_min = 0.0f, depth_max = 1.0f;
@@ -1595,9 +1602,9 @@ inline const SamplePosition* sample_positions(uint32_t count) {
   return standard ? standard : kStandardSamples16;
 }
 // The positions of the samples of pixel (x, y) in a pass: those set with set_sample_positions (for each pixel of a 2 x 2 quad, or one pattern for all) when they are for the pass's
-// sample count, else the standard ones.
+// sample count, else the images' own: the standard ones, or the centre for images made with ImageDesc::centre_samples.
 inline const SamplePosition* pixel_sample_positions(const DrawState& s, int32_t x, int32_t y) {
-  if (s.custom_pixels == 0 || s.custom_samples != s.sample_count) return sample_positions(s.sample_count);
+  if (s.custom_pixels == 0 || s.custom_samples != s.sample_count) return s.centre_samples ? kCentreSamples : sample_positions(s.sample_count);
   if (s.custom_pixels == 1) return s.custom_positions;
   return s.custom_positions + (static_cast<uint32_t>(y & 1) * 2 + static_cast<uint32_t>(x & 1)) * s.custom_samples;
 }
@@ -2909,6 +2916,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         if (s.depth && s.depth->format() != Format::D32Float) return false;
         s.sample_count = s.color->samples();
         if (s.depth && s.depth->samples() != s.sample_count) return false;
+        s.centre_samples = s.color->centre_samples() || (s.depth && s.depth->centre_samples());   // (a pass with a depth buffer alone has a colour image made for it)
         // (every target's level is of one size: the pass's)
         for (uint32_t n = 0; n <= kMaxColorTargets; ++n) s.level[n] = cmd.pass.level[n];
         if (s.level[0] >= s.color->mip_levels() || (s.depth && s.level[kMaxColorTargets] >= s.depth->mip_levels())) return false;

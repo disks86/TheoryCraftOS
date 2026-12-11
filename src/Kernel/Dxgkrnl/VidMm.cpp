@@ -67,7 +67,7 @@ bool storage_view_format(Format allocation, Format view, graphics::Format* out) 
 namespace {
 
 constexpr uint64_t kMaxQueryResultBytes = 1 << 24;   // (131072 Direct3D 12 pipeline statistics queries of 112 bytes fit)
-constexpr uint32_t kKnownFlags = kAllocVertexBuffer | kAllocIndexBuffer | kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent | kAllocStaging | kAllocShared | kAllocQueryResult | kAllocUnorderedAccess | kAllocStreamOutput | kAllocConstantBuffer | kAllocTrackState | kAllocHeap | kAllocReserved | kAllocStorageImage;
+constexpr uint32_t kKnownFlags = kAllocVertexBuffer | kAllocIndexBuffer | kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent | kAllocStaging | kAllocShared | kAllocQueryResult | kAllocUnorderedAccess | kAllocStreamOutput | kAllocConstantBuffer | kAllocTrackState | kAllocHeap | kAllocReserved | kAllocCentreSamples | kAllocStorageImage;
 
 // The bytes of all levels and layers of an image of the description (pixels, or blocks of a compressed format; a volume's levels have fewer slices). (The width and height are at most
 // kMaxTextureDimension, the layers at most kMaxTextureLayers, so nothing overflows.)
@@ -400,6 +400,11 @@ NtStatus VidMm::create(const AllocationDesc& requested, SharedPointer<Allocation
   desc.flags &= ~kAllocTrackState;
   const bool reserved = (desc.flags & kAllocReserved) != 0;
   desc.flags &= ~kAllocReserved;
+  // The centre pattern: a multisampled target (checked as any below) on a device that places samples (kFeature2SamplePositions: its images take ImageDesc::centre_samples).
+  const bool centre_samples = (desc.flags & kAllocCentreSamples) != 0;
+  desc.flags &= ~kAllocCentreSamples;
+  if (centre_samples && (desc.samples < 2 || reserved)) [[unlikely]] return status::kInvalidParameter;
+  if (centre_samples && !(device_.info().features2 & graphics::kFeature2SamplePositions)) [[unlikely]] return status::kNotSupported;
   // A reserved resource is a buffer of whole tiles, or a sampled texture of colour pixels or blocks of one sample - of any kind and levels, also drawn into or a storage image -
   // (its tiles of tile_shape(), numbered as ReservedLayout says), whose texels in the heaps may be narrower than its pixels (tile_narrow). The rest of its description is checked as
   // any texture's below.
@@ -592,6 +597,7 @@ sized:
     for (uint64_t i = 0, count = reserved_texture ? tiles.total : desc.size / kTileBytes; i < count; ++i)
       if (!a->tiles_.push_back(Allocation::TileBinding())) [[unlikely]] return status::kNoMemory;
   a->reserved_ = reserved;
+  a->centre_samples_ = centre_samples;
   a->state_tracked_ = track_state;
   a->state_ = track_state ? requested.initial_state : 0;
   a->device_bytes_ = device_bytes;
@@ -687,6 +693,7 @@ bool VidMm::create_device_object(Allocation& a) {
   id.kind = d.kind;
   id.layers = d.layers;
   id.samples = d.samples;
+  id.centre_samples = a.centre_samples_;
   if (a.is_depth()) {
     id.format = graphics::Format::D32Float;
     id.usage = graphics::kImageDepthAttachment | ((d.flags & kAllocTexture) ? graphics::kImageSampled : 0u);   // (read by shaders too)

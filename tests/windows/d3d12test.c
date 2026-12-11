@@ -2468,6 +2468,39 @@ static void test_multisample(Scene *c) {
   td.SampleDesc.Count = 3;      /* (a count no adapter has) */
   ID3D12Resource *odd = NULL;
   CHECK(FAILED(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&odd)) && odd == NULL);
+  {
+    /* The quality: a level (below NumQualityLevels) or one of DXGI's two patterns, which are not counted among the levels - the standard one always, the centre one
+     * where the adapter places samples; anything else is E_INVALIDARG. */
+    D3D12_FEATURE_DATA_D3D12_OPTIONS2 o2;
+    memset(&o2, 0, sizeof o2);
+    ID3D12Device_CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS2, &o2, sizeof o2);
+    ID3D12Resource *q = NULL;
+    td.SampleDesc.Count = 4;
+    td.SampleDesc.Quality = levels.NumQualityLevels;
+    CHECK(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&q) == E_INVALIDARG && q == NULL);
+    td.SampleDesc.Quality = 0xFFFFFFFFu;      /* (DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN) */
+    CHECK_HR(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&q));
+    if (q) {
+      const D3D12_RESOURCE_DESC got = ID3D12Resource_GetDesc(q);
+      CHECK(got.SampleDesc.Count == 4 && got.SampleDesc.Quality == 0xFFFFFFFFu);
+      ID3D12Resource_Release(q);
+      q = NULL;
+    }
+    td.SampleDesc.Quality = 0xFFFFFFFEu;      /* (DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN) */
+    const HRESULT centre = ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&q);
+    if (o2.ProgrammableSamplePositionsTier == D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED) CHECK(centre == E_INVALIDARG && q == NULL);
+    else CHECK(centre == S_OK && q != NULL);
+    if (q) ID3D12Resource_Release(q);
+    q = NULL;
+    td.SampleDesc.Count = 1;                  /* (one sample: quality 0, or either pattern) */
+    CHECK_HR(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&q));
+    if (q) ID3D12Resource_Release(q);
+    q = NULL;
+    td.SampleDesc.Quality = 1;
+    CHECK(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&q) == E_INVALIDARG && q == NULL);
+    td.SampleDesc.Count = 4;
+    td.SampleDesc.Quality = 0;
+  }
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
   ID3D12DescriptorHeap *rtv_heap = NULL;
   CHECK_HR(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&rtv_heap));
@@ -11251,11 +11284,29 @@ static void test_sample_positions(Scene *c, const D3D12_FEATURE_DATA_D3D12_OPTIO
     ID3D12Resource_Unmap(vb, 0, NULL);
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rtv_heap);
     ID3D12Device_CreateRenderTargetView(dev, target, NULL, rtv);
+    ID3D12Resource *const standard_target = target;
     D3D12_SAMPLE_POSITION quad[16], one[4];
     for (int k = 0; k < 16; ++k) quad[k].X = (INT8)((k / 4) % 2 == 0 ? -8 : 7), quad[k].Y = 0;      /* (upper left, upper right, lower left, lower right: even, odd, even, odd columns) */
     for (int k = 0; k < 4; ++k) one[k].X = -8, one[k].Y = 0;
-    /* (mode 0: standard; 1: the quad's patterns; 2: one pattern; 3: one pattern, then the standard ones again; 4: positions of 2 samples on a pass of 4, which a draw does not take) */
-    for (int mode = 0; mode < 5; ++mode) {
+    /* A second target, of the centre pattern (DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN): every sample at the pixel's centre, unless positions are set. */
+    D3D12_RESOURCE_DESC cd = td;
+    cd.SampleDesc.Quality = 0xFFFFFFFEu;
+    ID3D12Resource *centre = NULL;
+    ID3D12DescriptorHeap *centre_heap = NULL;
+    CHECK_HR(ID3D12Device_CreateCommittedResource(dev, &defaults, D3D12_HEAP_FLAG_NONE, &cd, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL, &IID_ID3D12Resource, (void **)&centre));
+    CHECK_HR(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&centre_heap));
+    const D3D12_CPU_DESCRIPTOR_HANDLE standard_rtv = rtv;
+    D3D12_CPU_DESCRIPTOR_HANDLE centre_rtv = rtv;
+    if (centre && centre_heap) {
+      centre_rtv = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(centre_heap);
+      ID3D12Device_CreateRenderTargetView(dev, centre, NULL, centre_rtv);
+    }
+    /* (mode 0: standard; 1: the quad's patterns; 2: one pattern; 3: one pattern, then the standard ones again; 4: positions of 2 samples on a pass of 4, which a draw does not take;
+     * 5: the centre pattern target; 6: the centre pattern target with the quad's patterns set) */
+    for (int mode = 0; mode < 7; ++mode) {
+      if (mode >= 5 && !(centre && centre_heap)) break;
+      ID3D12Resource *const target = mode >= 5 ? centre : standard_target;
+      const D3D12_CPU_DESCRIPTOR_HANDLE rtv = mode >= 5 ? centre_rtv : standard_rtv;
       ID3D12GraphicsCommandList *list = NULL;
       CHECK_HR(ID3D12CommandAllocator_Reset(c->allocator));
       CHECK_HR(ID3D12Device_CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, c->allocator, pso, &IID_ID3D12GraphicsCommandList, (void **)&list));
@@ -11266,7 +11317,7 @@ static void test_sample_positions(Scene *c, const D3D12_FEATURE_DATA_D3D12_OPTIO
       D3D12_RECT sc = {0, 0, 64, 64};
       D3D12_VERTEX_BUFFER_VIEW vbv = {ID3D12Resource_GetGPUVirtualAddress(vb), 256, 28};
       if (l1) {
-        if (mode == 1) ID3D12GraphicsCommandList1_SetSamplePositions(l1, 4, 4, quad);
+        if (mode == 1 || mode == 6) ID3D12GraphicsCommandList1_SetSamplePositions(l1, 4, 4, quad);
         if (mode == 2 || mode == 3) ID3D12GraphicsCommandList1_SetSamplePositions(l1, 4, 1, one);
         if (mode == 3) ID3D12GraphicsCommandList1_SetSamplePositions(l1, 0, 0, NULL);
         if (mode == 4) ID3D12GraphicsCommandList1_SetSamplePositions(l1, 2, 1, one);
@@ -11287,10 +11338,12 @@ static void test_sample_positions(Scene *c, const D3D12_FEATURE_DATA_D3D12_OPTIO
       scene_run(c, list);
       const UINT p2 = scene_pixel(c, 2, 32) & 0xFF, p3 = scene_pixel(c, 3, 32) & 0xFF, p4 = scene_pixel(c, 4, 32) & 0xFF;
       if (mode == 0 || mode == 3 || mode == 4) CHECK(p2 == 255 && p3 >= 0xBE && p3 <= 0xC0 && p4 == 0);
-      if (mode == 1) CHECK(p2 == 255 && p3 == 0 && p4 == 0);
-      if (mode == 2) CHECK(p2 == 255 && p3 == 255 && p4 == 0);
+      if (mode == 1 || mode == 6) CHECK(p2 == 255 && p3 == 0 && p4 == 0);
+      if (mode == 2 || mode == 5) CHECK(p2 == 255 && p3 == 255 && p4 == 0);      /* (5: pixel 3's centre, 3.5, is inside the edge at 3.75: all four samples) */
       ID3D12GraphicsCommandList_Release(list);
     }
+    if (centre_heap) ID3D12DescriptorHeap_Release(centre_heap);
+    if (centre) ID3D12Resource_Release(centre);
     /* DECOMPRESS (ResolveSubresourceRegion): columns 0 .. 7 of the drawing (the standard positions) into columns 8 .. 15 of a second target of 4 samples, cleared green - every
      * sample as it is, so pixel 11 of it resolves to what pixel 3 did, three samples of four; in place it changes nothing. */
     ID3D12Resource *other = NULL;

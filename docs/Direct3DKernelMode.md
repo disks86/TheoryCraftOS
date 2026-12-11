@@ -1255,6 +1255,13 @@ given to the device's command buffer before the next draw, `apply_raster`); a st
   `D3D12_RESOLVE_MODE_DECOMPRESS` is a copy of every sample of the region (colour, depth and stencil) into another resource of the format and sample count (`ResolveRegion` of
   mode `kResolveCopySamples` 16 and six words of region, `kFeature2SampleCopies`; one sample: an ordinary copy); in place it does nothing. Centroid interpolation is not done,
   so the positions' order (the centroid priority) has no effect.
+- **The centre pattern** (`kAllocCentreSamples`, Direct3D's `DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN` / `D3D11_CENTER_MULTISAMPLE_PATTERN`): a multisampled target
+  made with every sample at the pixel's centre (`graphics::ImageDesc::centre_samples`), on a device that places samples (`kFeature2SamplePositions`; `kNotSupported` on the
+  others, `kInvalidParameter` for one sample or a reserved image). A pass into it covers and shades there unless positions were set for its count, and `GetSamplePosition`
+  of it (texture or rasterizer) gives (0, 0): the CPU renderer reads the image's flag (`ITextureSet::sample_positions`), the Venus device sets the sample locations and
+  tells the translated shaders in the rasterizer's constant row (`kRasterizerRegister`'s second component, `kRasterizerCentreBit`). `d3d12.dll` checks
+  `SampleDesc.Quality` (a level, or one of the two patterns; else `E_INVALIDARG`) and passes the centre pattern down; a multisampled swap chain of `dxgi.dll` (Direct3D 10
+  and 11, the bit-block transfer effects) has such textures as buffers and resolves buffer 0 into a buffer of one sample at `Present`.
 - **View instancing** (`VIEW_INSTANCING` subobject, `SetViewInstanceMask`, `SV_ViewID`; tier 2): draw-call looping in d3d12.dll (`draw_views`): each draw is made once for each
   view of the PSO - with `ENABLE_VIEW_INSTANCE_MASKING` those of the list's mask (0 when reset; a bundle starts with 0 and its last mask carries back) -, each after a
   `SetViewInstance` of the view and its location; the kernel's device gives the view to every stage (`VertexContext` / `GeometryInputData` / `HullInputData` / `HullOutputData` /

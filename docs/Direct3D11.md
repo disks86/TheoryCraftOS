@@ -115,8 +115,10 @@ renderer does; virgl as large as the host's `max_texture_2d_size`).
   `SV_Coverage` in and out; `SV_InnerCoverage` on the CPU renderer. `SampleDesc.Quality`: the levels `CheckMultisampleQualityLevels` counts (one), and the two patterns
   Direct3D 10.1 names, for 1, 2, 4, 8 or 16 samples: `D3D11_STANDARD_MULTISAMPLE_PATTERN` is what quality 0 is here (ANGLE makes every multisampled texture with it:
   refused, Chrome's WebGL contexts were lost and its GPU process restarted, the renderers printing `Creation of StagingBuffer's SharedImage failed` meanwhile), and
-  `D3D11_CENTER_MULTISAMPLE_PATTERN` is drawn with Direct3D 12's programmable sample positions (every sample at 0, 0, set with the targets), so it is made only where
-  the adapter has them (`E_INVALIDARG` elsewhere); `GetSamplePosition` on a centre-pattern texture is not checked. `GetDesc` gives the quality back as it was asked. Not done: `ForcedSampleCount` (11_1), unordered access to multisampled textures, the CPU's access to their
+  `D3D11_CENTER_MULTISAMPLE_PATTERN` makes the Direct3D 12 resource below with `DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN`, which the kernel's image is made of
+  (`kAllocCentreSamples`, `graphics::ImageDesc::centre_samples`): draws into it cover and shade every sample at the pixel's centre and `GetSamplePosition` gives 0, 0. It is
+  made only where the adapter places samples (`kFeature2SamplePositions`: the CPU renderer and Venus; `E_INVALIDARG` elsewhere, and from Direct3D 12 too, which also refuses
+  any other quality that is no level). `GetDesc` gives the quality back as it was asked. Not done: `ForcedSampleCount` (11_1), unordered access to multisampled textures, the CPU's access to their
   samples, multisampled textures of 16-bit and wider formats.
 - Below `d3d11.dll`, in the kernel: a depth texture read while it is the bound (read-only) depth buffer, the CPU's access to
   the samples of a multisampled depth texture (it is copied whole, texture to texture); on virgl `SV_RenderTargetArrayIndex` and `SV_ViewportArrayIndex` from a vertex or domain shader

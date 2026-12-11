@@ -780,6 +780,8 @@ class VenusCommands final : public ICommandBuffer, private VenusEncoding {
   // sample positions, view instancing, coarse shading
   bool set_sample_positions_now(uint32_t samples, uint32_t pixels, ArrayView<const SamplePosition> positions);
   bool custom_locations() const;
+  bool positions_set() const;
+  bool centre_pass() const;
   void set_sample_locations();
   bool set_shading_rate_image_now(VenusImage* image);
   bool prepare_rate_attachment();
@@ -1080,7 +1082,11 @@ uint32_t VenusCommands::constants_offset(bool* ok, uint32_t rows) {
     (void)block.subview(uint64_t{kSamplerCompareRegister + u} * 16, 16).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(row), 16));   // (four floats' bytes)
   }
   const uint32_t samples = in_pass_ && targets_[0] ? targets_[0]->desc().samples : 1u;
-  const uint32_t raster_row[4] = {samples, 0, 0, 0};
+  // (and which samples are at the pixel's centre, for GetSamplePosition: bit u the texture of unit u, bit kRasterizerCentreBit the pass's - images made with
+  // ImageDesc::centre_samples, the pass's unless positions were set for its count)
+  uint32_t centred = centre_pass() && !positions_set() ? 1u << kRasterizerCentreBit : 0u;
+  for (uint32_t u = 0; u < kMaxTextureUnits; ++u) centred |= uint32_t{textures_[u].image && textures_[u].image->desc().centre_samples} << u;
+  const uint32_t raster_row[4] = {samples, centred, 0, 0};
   (void)block.subview(uint64_t{kRasterizerRegister} * 16, 16).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(raster_row), 16));   // (an unsigned integer's bits)
   // (the system row: the view of view instancing - SV_ViewID - and what is added to the primitives' viewport and layer, as 32-bit unsigned numbers)
   ByteWriter system(block.subview(uint64_t{kVenusSystemRow} * 16, 16));
@@ -1922,6 +1928,7 @@ void VenusCommands::stream_output_results() {
 // The positions (kFeature2SamplePositions): `samples` samples of `pixels` pixels (1, or 4 for a 2 x 2 quad; 0: the standard ones again).
 bool VenusCommands::set_sample_positions_now(uint32_t samples, uint32_t pixels, ArrayView<const SamplePosition> positions) {
   if (!(features2_ & kFeature2SamplePositions)) return VENUS_SUBMIT_FAILED;
+  constants_dirty_ = true;   // (the rasterizer's row says whether a centre pattern pass still has its samples at the centre)
   if (pixels == 0) {
     positions_samples_ = positions_pixels_ = 0;
     return true;
@@ -1937,21 +1944,34 @@ bool VenusCommands::set_sample_positions_now(uint32_t samples, uint32_t pixels, 
 
 // Whether the draws of the pass take the positions set: those of the pass's sample count, for a pipeline that multisamples (one that does not puts every sample at
 // the pixel's centre) or a pass of one sample.
+// A target of the centre pattern (ImageDesc::centre_samples) has its samples at the pixel's centre where no positions of its count are set: the same state, with
+// those locations (set_sample_locations).
 bool VenusCommands::custom_locations() const {
-  if (!positions_pixels_ || !in_pass_ || !pipeline_ || target_count_ == 0) return false;
+  if (!in_pass_ || !pipeline_ || target_count_ == 0) return false;
   const uint32_t samples = targets_[0]->desc().samples;
-  return positions_samples_ == samples && (samples == 1 || pipeline_->desc().multisample);
+  if (samples > 1 && !pipeline_->desc().multisample) return false;
+  return positions_set() || centre_pass();
+}
+// Whether positions were set for the pass's sample count.
+bool VenusCommands::positions_set() const {
+  return positions_pixels_ != 0 && target_count_ != 0 && positions_samples_ == targets_[0]->desc().samples;
+}
+// Whether the pass's targets are of the centre pattern.
+bool VenusCommands::centre_pass() const {
+  return in_pass_ && target_count_ != 0 && targets_[0] && (targets_[0]->desc().centre_samples || (depth_ && depth_->desc().centre_samples));
 }
 
 void VenusCommands::set_sample_locations() {
   // (Direct3D's sixteenths of a pixel from its centre, -8 .. 7, +y down, are Vulkan's 0 .. 15/16 from its top left corner; a quad's patterns are a 2 x 2 grid in
   // Direct3D's order - upper left, upper right, lower left, lower right -, which is Vulkan's: pixel (x, y) of the grid at (x + y * 2) * samples)
   VkSampleLocationEXT at[kMaxSamplePositions];
-  const uint32_t n = positions_samples_ * positions_pixels_;
-  for (uint32_t i = 0; i < n && i < kMaxSamplePositions; ++i) at[i] = {(positions_[i].x + 8) / 16.0f, (positions_[i].y + 8) / 16.0f};
+  const bool set = positions_set();   // (else a centre pattern pass: every sample of its count at the centre)
+  const uint32_t samples = set ? positions_samples_ : targets_[0]->desc().samples, pixels = set ? positions_pixels_ : 1u;
+  const uint32_t n = samples * pixels;
+  for (uint32_t i = 0; i < n && i < kMaxSamplePositions; ++i) at[i] = set ? VkSampleLocationEXT{(positions_[i].x + 8) / 16.0f, (positions_[i].y + 8) / 16.0f} : VkSampleLocationEXT{0.5f, 0.5f};
   VkSampleLocationsInfoEXT info = vk_struct<VkSampleLocationsInfoEXT>(VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT);
-  info.sampleLocationsPerPixel = static_cast<VkSampleCountFlagBits>(positions_samples_);
-  info.sampleLocationGridSize = positions_pixels_ == 4 ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
+  info.sampleLocationsPerPixel = static_cast<VkSampleCountFlagBits>(samples);
+  info.sampleLocationGridSize = pixels == 4 ? VkExtent2D{2, 2} : VkExtent2D{1, 1};
   info.sampleLocationsCount = n;
   info.pSampleLocations = at;
   vk_.CmdSetSampleLocationsEXT(cb_, &info);

@@ -828,6 +828,9 @@ static UINT64 texture_kernel_bytes(const D3D12_RESOURCE_DESC *d) {
   }
   return total * layers;
 }
+/* DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN and DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN (dxgicommon.h; D3D11_STANDARD_ / _CENTER_MULTISAMPLE_PATTERN are the same numbers). */
+#define QUALITY_PATTERN_STANDARD 0xFFFFFFFFu
+#define QUALITY_PATTERN_CENTRE 0xFFFFFFFEu
 static HRESULT resource_make_from(Dev *dev, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS hflags, const D3D12_RESOURCE_DESC *desc, HeapObj *heap, UINT64 heap_offset,
                                   int mode, const ResourceSource *source, Resource **out);
 static HRESULT resource_make(Dev *dev, const D3D12_HEAP_PROPERTIES *props, D3D12_HEAP_FLAGS hflags, const D3D12_RESOURCE_DESC *desc, HeapObj *heap, UINT64 heap_offset, int mode,
@@ -863,6 +866,16 @@ static HRESULT resource_make_from(Dev *dev, const D3D12_HEAP_PROPERTIES *props, 
     return samples < 32 && ((dev->caps.sample_counts >> samples) & 1) ? E_INVALIDARG : DXGI_ERROR_UNSUPPORTED;
   if (samples > 1 && desc->DepthOrArraySize > 1 && !(dev->caps.features3 & DEV_FEATURE3_MULTISAMPLE_ARRAYS)) return DXGI_ERROR_UNSUPPORTED;
   ad.samples = samples;
+  /* (the quality: below the levels of the count - one, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS -, or one of DXGI's two patterns, which are not among the levels and are
+   * defined for 1, 2, 4, 8 and 16 samples: DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN, the standard positions - what quality 0 is here -, and
+   * DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN, every sample at the pixel's centre: the kernel's image is made so (KA_CENTRE_SAMPLES: draws into it cover and shade there, and
+   * GetSamplePosition says so) on an adapter that places samples (DEV_FEATURE2_SAMPLE_POSITIONS), and is refused on the others, as a quality the hardware has not got is) */
+  const UINT quality = desc->SampleDesc.Quality;
+  const int pattern_count = samples <= 16 && (samples & (samples - 1)) == 0;
+  const int centre = quality == QUALITY_PATTERN_CENTRE && samples > 1;
+  if (quality != 0 && !(pattern_count && desc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                        (quality == QUALITY_PATTERN_STANDARD || (quality == QUALITY_PATTERN_CENTRE && (samples == 1 || (dev->caps.features2 & DEV_FEATURE2_SAMPLE_POSITIONS))))))
+    return E_INVALIDARG;
   /* (mode: 0 an ordinary resource, 2 a reserved one, which has the 64 KiB layouts) */
   const int reserved = mode == 2;
   /* (the 64 KiB layouts: UNDEFINED_SWIZZLE is a reserved resource's; STANDARD_SWIZZLE a 2D or 3D texture of one sample, not a depth buffer, a video format or R32G32B32, of
@@ -1007,6 +1020,7 @@ static HRESULT resource_make_from(Dev *dev, const D3D12_HEAP_PROPERTIES *props, 
         (samples == 1 || (dev->caps.features3 & DEV_FEATURE3_MULTISAMPLE_DEPTH_LOADS)))
       ad.flags |= KA_TEXTURE;
     if (uav && !r->planes && !fi->narrow) ad.flags |= KA_STORAGE_IMAGE;
+    if (centre) ad.flags |= KA_CENTRE_SAMPLES;
     if (reserved) {
       /* (the kernel's reserved textures (VidMm ReservedLayout, tile_layout): of the formats tiling is a support of (format_tiled: not the video formats, whose tiles Direct3D
        * does not define, nor depth ones), in a 64 KiB layout (64KB_UNDEFINED_SWIZZLE: tiles of rows of elements; 64KB_STANDARD_SWIZZLE: Direct3D's swizzle in the tiles); 2D textures, arrays and cubes, volumes from tier 3 (no 1D

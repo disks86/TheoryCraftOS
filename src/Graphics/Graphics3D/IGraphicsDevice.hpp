@@ -211,6 +211,10 @@ struct ImageDesc {
   // Samples per pixel of a multisampled attachment (kFeatureMultisample; DeviceInfo::sample_counts says which counts): a colour or depth attachment alone, one mip level, not sampled, not
   // presented, not read or written by pixels - it is drawn into and then resolved (ICommandBuffer::resolve_image). All the attachments of a pass have the same count.
   uint32_t samples = 1;
+  // A multisampled attachment whose samples are all at the pixel's centre (Direct3D's centre pattern, D3D10_CENTER_MULTISAMPLE_PATTERN) instead of at the standard
+  // positions: a pass into it covers and shades its samples there unless set_sample_positions gave positions for its count, and a shader reading it is told those
+  // positions (ITextureSet::sample_positions). A device with kFeature2SamplePositions makes such images; the others refuse one.
+  bool centre_samples = false;
 };
 
 // Which parts of a tiled image are backed by memory (the memory manager's reserved textures, Direct3D's tiled resources; IImage::set_residency, kFeature2TileResidency): the image is
@@ -411,6 +415,8 @@ constexpr uint32_t kSamplerCompareRegister = kMaxPushConstantBytes / 16;
 // ... and after those, the pass's samples per pixel (x, an unsigned integer's bits) for a text that reads the rasterizer's sample count (Direct3D's GetRenderTargetSampleCount /
 // GetRenderTargetSamplePosition): the device fills it with the others (ShaderModuleDesc::sampler_constants).
 constexpr uint32_t kRasterizerRegister = kSamplerCompareRegister + kMaxTextureUnits;
+// Its second component: the images whose samples are all at the pixel's centre (ImageDesc::centre_samples), bit u for the texture of unit u and this bit for the pass.
+constexpr uint32_t kRasterizerCentreBit = kMaxTextureUnits;
 constexpr uint32_t kDeviceConstantRegisters = kRasterizerRegister + 1;   // (the registers of the block the device fills, from 0)
 // The values of that register for a sampler (see ShaderModuleDesc::sampler_constants).
 inline void sampler_compare_constant(CompareOp op, bool linear, float out[4]) {
@@ -467,6 +473,7 @@ inline Vec4 sampler_border_value(const SamplerDesc& s) { return s.custom_border 
 // The bound textures as a fragment shader sees them: sample(unit, u, v) gives the colour (0..1 per component, straight alpha) of the image bound to `unit` with the sampler
 // it was bound with. A unit with nothing bound gives opaque black (a draw that uses a pipeline's textures without binding them is refused at submit, so a shader only
 // sees this for a unit beyond the pipeline's texture_count).
+struct SamplePosition;
 class ITextureSet {
  public:
   virtual Vec4 sample(uint32_t unit, float u, float v) const = 0;
@@ -520,6 +527,9 @@ class ITextureSet {
     (void)unit;
     return 0;
   }
+  // Where the samples of the image bound to `unit` are in a pixel, sample_count(unit) of them in sixteenths of a pixel from its centre: the standard pattern of its count,
+  // or the centre for every sample of an image made with ImageDesc::centre_samples. nullptr for a count without a standard pattern, or nothing bound.
+  virtual const SamplePosition* sample_positions(uint32_t unit) const;
   // --- kFeatureTexelAccess (DeviceInfo::features); a device without it leaves these at their defaults.
   // The lookup at an explicit level of detail (lambda: 0 is the base level), as sample() takes it from the derivatives.
   virtual Vec4 sample_lod(uint32_t unit, float u, float v, float lod) const {
@@ -676,6 +686,9 @@ constexpr SamplePosition kStandardSamples16[16] = {{1, 1}, {-1, -3}, {-3, 2}, {4
 constexpr const SamplePosition* standard_sample_positions(uint32_t count) {
   return count == 1 ? kStandardSamples1 : count == 2 ? kStandardSamples2 : count == 4 ? kStandardSamples4 : count == 8 ? kStandardSamples8 : count == 16 ? kStandardSamples16 : nullptr;
 }
+// The centre pattern (ImageDesc::centre_samples): every sample, of any count up to 16, at the pixel's centre.
+constexpr SamplePosition kCentreSamples[16] = {};
+inline const SamplePosition* ITextureSet::sample_positions(uint32_t unit) const { return standard_sample_positions(sample_count(unit)); }
 
 // How a fragment shader's input is interpolated (ShaderModuleDesc::interpolation, kFeature3InterpolationModes): the kind (bits 0-1) and where in the pixel (bits 2-3). Direct3D's modes:
 // linear is Perspective, linear noperspective NoPerspective, constant (nointerpolation) Flat - the value of the primitive's first vertex -, and each of the first two may be at the centroid

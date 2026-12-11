@@ -31,6 +31,7 @@ typedef struct Pso Pso;
 enum {
   KA_VERTEX = 1u << 0, KA_INDEX = 1u << 1, KA_TEXTURE = 1u << 2, KA_RENDER_TARGET = 1u << 3, KA_DEPTH = 1u << 4, KA_PRESENT = 1u << 5, KA_STAGING = 1u << 6, KA_QUERY = 1u << 8, KA_UAV = 1u << 9, KA_STREAM_OUTPUT = 1u << 10,
   KA_HEAP = 1u << 13, KA_RESERVED = 1u << 14, KA_STORAGE_IMAGE = 1u << 15,
+  KA_CENTRE_SAMPLES = 1u << 16,      /* a multisampled target with every sample at the pixel's centre (kAllocCentreSamples: SampleDesc.Quality DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN) */
 };
 enum {
   KF_UNKNOWN, KF_A8R8G8B8, KF_X8R8G8B8, KF_A8B8G8R8, KF_X8B8G8R8, KF_D32F, KF_D24S8, KF_RGBA16F, KF_RGBA32F, KF_BGRA8_SRGB, KF_RGBA8_SRGB, KF_RGBA16, KF_RGBA32UINT, KF_RGBA32SINT,

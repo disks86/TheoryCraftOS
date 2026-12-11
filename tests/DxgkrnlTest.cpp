@@ -12856,6 +12856,43 @@ void test_sample_positions_kernel() {
     CHECK(e.render(w, {single, vb}) == status::kSuccess);
     CHECK(e.pixel(single, 2, 4) == 0xFFFFFFFFu && e.pixel(single, 3, 4) == 0xFF000000u);
   }
+  {
+    // The centre pattern (kAllocCentreSamples, Direct3D's D3D10_CENTER_MULTISAMPLE_PATTERN): a target of 4 samples that are all at the pixel's centre. Pixel 3 (centre 3.5,
+    // inside the rectangle that ends at 3.75) is covered wholly; positions set for its count are used instead (at 3.9375: not covered); without them the centre again.
+    AllocationDesc cd = d;
+    cd.flags |= kAllocCentreSamples;
+    Handle centre = 0;
+    CHECK(e.kernel.create_allocation(kPid, e.dev, cd, &centre) == status::kSuccess);
+    auto draw_centre = [&](const graphics::SamplePosition* position) {
+      CommandWriter w(e.allocator);
+      const graphics::SamplePosition four[4] = {position ? *position : graphics::SamplePosition{}, position ? *position : graphics::SamplePosition{},
+                                                position ? *position : graphics::SamplePosition{}, position ? *position : graphics::SamplePosition{}};
+      if (position) w.set_sample_positions(4, 1, ArrayView<const graphics::SamplePosition>(four, 4));
+      else w.set_sample_positions(0, 0, ArrayView<const graphics::SamplePosition>());
+      w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      w.bind_pipeline(pipe);
+      w.bind_vertex_buffer(2);
+      w.push_constants(floats(kIdentity, 16));
+      w.draw(6);
+      w.end_pass();
+      w.resolve_region(1, 0);
+      return e.render(w, {centre, resolved, vb});
+    };
+    CHECK(draw_centre(nullptr) == status::kSuccess);
+    CHECK(red(2) == 0xFF && red(3) == 0xFF && red(4) == 0);
+    CHECK(draw_centre(&r) == status::kSuccess);
+    CHECK(red(2) == 0xFF && red(3) == 0 && red(4) == 0);
+    CHECK(draw_centre(nullptr) == status::kSuccess);
+    CHECK(red(3) == 0xFF && red(4) == 0);
+    // (of one sample, or of nothing drawn into: not a centre pattern image)
+    AllocationDesc bad = cd;
+    bad.samples = 1;
+    Handle none = 0;
+    CHECK(e.kernel.create_allocation(kPid, e.dev, bad, &none) == status::kInvalidParameter);
+    bad = cd;
+    bad.flags = kAllocTexture | kAllocCentreSamples;
+    CHECK(e.kernel.create_allocation(kPid, e.dev, bad, &none) != status::kSuccess);
+  }
   // Refused: 3 samples, 2 pixels, 4 pixels of 8 samples, a position past 7, words missing, and 16 samples (a count the device has not).
   auto refused = [&](uint32_t samples, uint32_t pixels, std::initializer_list<graphics::SamplePosition> positions) {
     CommandWriter w(e.allocator);

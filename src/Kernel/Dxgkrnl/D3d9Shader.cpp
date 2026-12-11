@@ -1177,7 +1177,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
         break;
       }
       case kSamplePos: {
-        // samplepos: where sample `index` is in the pixel, in pixels from its centre - of the texture's standard pattern, or of the pass's (its own positions, when set) -, 0 past the count
+        // samplepos: where sample `index` is in the pixel, in pixels from its centre - of the texture's pattern (the standard one, or the centre), or of the pass's (its own positions, when set) -, 0 past the count
         const uint32_t index = bits_of(a.f[0]);
         uint32_t count = 0;
         const graphics::SamplePosition* positions = nullptr;
@@ -1185,7 +1185,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
           if (s.fragment) count = s.fragment->sample_count, positions = s.fragment->sample_positions;
         } else if (s.textures) {
           count = s.textures->sample_count(ins.src[1].number);
-          positions = graphics::standard_sample_positions(count);
+          positions = s.textures->sample_positions(ins.src[1].number);   // (the standard pattern, or the centre of an image made with it)
         }
         float values[4] = {0, 0, 0, 0};
         if (positions && index < count) values[0] = static_cast<float>(positions[index].x) * (1.0f / 16.0f), values[1] = static_cast<float>(positions[index].y) * (1.0f / 16.0f);

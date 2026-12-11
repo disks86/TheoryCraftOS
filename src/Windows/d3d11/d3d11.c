@@ -476,7 +476,6 @@ struct Dev {
   ID3D12CommandAllocator *allocator;
   ID3D12GraphicsCommandList *list;
   ID3D12RootSignature *root;
-  BOOL centre_positions;                   /* the list has every sample at the pixel's centre (draw_prepare: targets made D3D11_CENTER_MULTISAMPLE_PATTERN) */
   ID3D12RootSignature *bound_root;         /* the graphics root signature the list has now (draw_prepare: the narrow or the wide one) */
   ID3D12RootSignature *root_wide;          /* the same with a table of SRV_SLOTS shader resources: for the draws and dispatches whose shaders declare one above t7 */
   ID3D12RootSignature *root_mid[2];        /* the same with a table of MID_SLOTS shader resources (which most draws of many textures need: a table of SRV_SLOTS is 128 descriptors to write
@@ -1612,9 +1611,10 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
   }
   /* (a sample count the adapter has, and a quality below the levels it has for it - or one of the two patterns Direct3D 10.1 names, which are not among the levels
    * CheckMultisampleQualityLevels counts: D3D11_STANDARD_MULTISAMPLE_PATTERN, the standard positions of 1, 2, 4, 8 or 16 samples - what quality 0 is here, the adapters
-   * below having that one pattern -, and D3D11_CENTER_MULTISAMPLE_PATTERN, every sample at the pixel's centre, which is drawn with Direct3D 12's programmable sample
-   * positions (draw_prepare) and so made only where the adapter has them: without them it is E_INVALIDARG, as a quality the hardware has not got is on Windows.
-   * ANGLE makes every multisampled texture with the standard pattern) */
+   * below having that one pattern -, and D3D11_CENTER_MULTISAMPLE_PATTERN, every sample at the pixel's centre, which the Direct3D 12 resource below is made with
+   * (DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN: the kernel draws into it and answers GetSamplePosition so) where the adapter places samples: without that it is
+   * E_INVALIDARG, as a quality the hardware has not got is on Windows. ANGLE makes every multisampled texture with the standard pattern) */
+  BOOL centre_samples = FALSE;
   if (!res && (desc.SampleDesc.Count > 1 || desc.SampleDesc.Quality)) {
     const UINT levels = dev_ms_levels_for(d, desc.Format, desc.SampleDesc.Count, desc.BindFlags);
     const UINT count = desc.SampleDesc.Count;
@@ -1622,6 +1622,7 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
     const BOOL standard = desc.SampleDesc.Quality == (UINT)D3D11_STANDARD_MULTISAMPLE_PATTERN && pattern_count;
     const BOOL centre = desc.SampleDesc.Quality == (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN && pattern_count && (count == 1 || dev_sample_positions(d));
     if (!levels || (desc.SampleDesc.Quality >= levels && !standard && !centre)) return E_INVALIDARG;
+    centre_samples = centre && count > 1;
   }
   UINT full = 1;
   UINT largest = desc.Width > desc.Height ? desc.Width : desc.Height;
@@ -1679,7 +1680,7 @@ static HRESULT tex_make(Dev *d, const D3D11_TEXTURE2D_DESC *in, UINT slices, ID3
   } else {
     D3D12_HEAP_PROPERTIES props = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
     D3D12_RESOURCE_DESC rd = {slices ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, desc.Width, desc.Height,
-                              (UINT16)(slices ? slices : stored_slices), (UINT16)t->kmips, t->stored, {desc.SampleDesc.Count, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+                              (UINT16)(slices ? slices : stored_slices), (UINT16)t->kmips, t->stored, {desc.SampleDesc.Count, centre_samples ? (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN : 0u}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
     if ((desc.BindFlags & D3D11_BIND_RENDER_TARGET) && !shadowed) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if (t->depth) rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     if (t->depth && !(desc.BindFlags & D3D11_BIND_SHADER_RESOURCE)) rd.Flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;      /* (not read by shaders: kept as a depth buffer alone) */

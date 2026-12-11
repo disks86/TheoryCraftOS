@@ -214,6 +214,9 @@ enum AllocationFlags : uint32_t {
   // A texture shaders read and write texel by texel (Direct3D's unordered access views of textures: BindUavImage, the D3D12 descriptor DescriptorKind::UavTexture; the adapter's
   // kFeature2StorageImages): with kAllocTexture (and kAllocRenderTarget, kAllocShared), a colour format that is not sRGB or block-compressed, one sample, not a cube. An image, not a buffer.
   kAllocStorageImage = 1u << 15,
+  // A multisampled render target or depth buffer (samples > 1) whose samples are all at the pixel's centre: Direct3D's centre pattern (a SampleDesc.Quality of
+  // D3D11_CENTER_MULTISAMPLE_PATTERN / DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN), graphics::ImageDesc::centre_samples. The adapter's kFeature2SamplePositions.
+  kAllocCentreSamples = 1u << 16,
 };
 
 constexpr uint32_t kTileTexels = 128;   // ... a reserved texture of 4-byte texels has tiles of kTileTexels x kTileTexels (so 64 KiB; the rows of a tile follow one another in the heap)

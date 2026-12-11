@@ -892,6 +892,98 @@ static void test_swap_chain(void) {
   DestroyWindow(window);
 }
 
+/* A multisampled swap chain (the bit-block transfer effects): its back buffer is a multisampled texture, Present shows it resolved. A flip effect, a count the adapter
+ * has not got and a quality that is no level are refused. */
+static void test_swap_chain_multisampled(void) {
+  UINT levels = 0;
+  ID3D11Device_CheckMultisampleQualityLevels(g_device, DXGI_FORMAT_B8G8R8A8_UNORM, 4, &levels);
+  const HWND window = CreateWindowExW(0, L"d3d11test", L"d3d11test msaa", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40, 160, 120, NULL, NULL, GetModuleHandleW(NULL), NULL);
+  check(window != NULL, "a window for the multisampled swap chain");
+  if (!window) return;
+  DXGI_SWAP_CHAIN_DESC desc;
+  memset(&desc, 0, sizeof desc);
+  desc.BufferDesc.Width = 96;
+  desc.BufferDesc.Height = 64;
+  desc.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 4;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.BufferCount = 1;
+  desc.OutputWindow = window;
+  desc.Windowed = TRUE;
+  IDXGISwapChain *chain = NULL;
+  ID3D11Device *device = NULL;
+  ID3D11DeviceContext *context = NULL;
+  HRESULT made = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &desc, &chain, &device, NULL, &context);
+  if (levels == 0) {
+    check(FAILED(made) && !chain, "an adapter without 4x refuses the multisampled swap chain");
+  } else {
+    check(made == S_OK && chain && device && context, "a swap chain of 4 samples");
+  }
+  if (made == S_OK && chain && device && context) {
+    DXGI_SWAP_CHAIN_DESC got;
+    memset(&got, 0, sizeof got);
+    check(IDXGISwapChain_GetDesc(chain, &got) == S_OK && got.SampleDesc.Count == 4 && got.SampleDesc.Quality == 0, "... whose description says 4 samples");
+    ID3D11Texture2D *back = NULL;
+    ID3D11RenderTargetView *view = NULL;
+    D3D11_TEXTURE2D_DESC back_desc;
+    memset(&back_desc, 0, sizeof back_desc);
+    HRESULT hr = IDXGISwapChain_GetBuffer(chain, 0, &IID_ID3D11Texture2D, (void **)&back);
+    if (SUCCEEDED(hr) && back) ID3D11Texture2D_GetDesc(back, &back_desc);
+    check(SUCCEEDED(hr) && back && back_desc.Width == 96 && back_desc.Height == 64 && back_desc.SampleDesc.Count == 4 && (back_desc.BindFlags & D3D11_BIND_RENDER_TARGET),
+          "... and whose back buffer is a texture of 4 samples");
+    if (SUCCEEDED(hr) && back) hr = ID3D11Device_CreateRenderTargetView(device, (ID3D11Resource *)back, NULL, &view);
+    check(SUCCEEDED(hr) && view, "a render target view of the multisampled back buffer");
+    if (SUCCEEDED(hr) && view) {
+      const float blue_colour[4] = {0, 0, 1, 1}, red_colour[4] = {1, 0, 0, 1};
+      ID3D11DeviceContext_ClearRenderTargetView(context, view, blue_colour);
+      check(IDXGISwapChain_Present(chain, 0, 0) == S_OK, "Present of the multisampled swap chain");
+      HDC dc = GetDC(window);
+      check(dc != NULL && GetPixel(dc, 5, 5) == RGB(0, 0, 255) && GetPixel(dc, 90, 60) == RGB(0, 0, 255), "... the window shows the samples resolved");
+      if (dc) ReleaseDC(window, dc);
+      ID3D11DeviceContext_ClearRenderTargetView(context, view, red_colour);
+      check(IDXGISwapChain_Present(chain, 1, 0) == S_OK, "a second Present of it");
+      dc = GetDC(window);
+      check(dc != NULL && GetPixel(dc, 5, 5) == RGB(255, 0, 0), "... which the window shows in its turn");
+      if (dc) ReleaseDC(window, dc);
+    }
+    if (view) ID3D11RenderTargetView_Release(view);
+    if (back) ID3D11Texture2D_Release(back);
+    ID3D11DeviceContext_ClearState(context);
+    /* (ResizeBuffers keeps the sample count) */
+    hr = IDXGISwapChain_ResizeBuffers(chain, 1, 48, 32, DXGI_FORMAT_UNKNOWN, 0);
+    back = NULL;
+    memset(&back_desc, 0, sizeof back_desc);
+    if (SUCCEEDED(hr) && SUCCEEDED(IDXGISwapChain_GetBuffer(chain, 0, &IID_ID3D11Texture2D, (void **)&back)) && back) ID3D11Texture2D_GetDesc(back, &back_desc);
+    check(SUCCEEDED(hr) && back_desc.Width == 48 && back_desc.Height == 32 && back_desc.SampleDesc.Count == 4, "ResizeBuffers of the multisampled swap chain");
+    check(IDXGISwapChain_Present(chain, 0, 0) == S_OK, "... and its Present");
+    if (back) ID3D11Texture2D_Release(back);
+    /* (what the factory refuses, on the same device) */
+    IDXGIFactory *factory = NULL;
+    if (SUCCEEDED(IDXGISwapChain_GetParent(chain, &IID_IDXGIFactory, (void **)&factory)) && factory) {
+      IDXGISwapChain *other = NULL;
+      DXGI_SWAP_CHAIN_DESC bad = desc;
+      bad.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+      bad.BufferCount = 2;
+      check(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &bad, &other) == DXGI_ERROR_INVALID_CALL && !other, "a flip model swap chain cannot be multisampled");
+      bad = desc;
+      bad.SampleDesc.Count = 3;
+      check(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &bad, &other) == DXGI_ERROR_INVALID_CALL && !other, "a swap chain of 3 samples is refused");
+      bad = desc;
+      bad.SampleDesc.Quality = levels;
+      check(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &bad, &other) == DXGI_ERROR_INVALID_CALL && !other, "a quality that is no level is refused");
+      bad = desc;
+      bad.SampleDesc.Count = 1;
+      bad.SampleDesc.Quality = 1;
+      check(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)device, &bad, &other) == DXGI_ERROR_INVALID_CALL && !other, "... and so is quality 1 of one sample");
+      IDXGIFactory_Release(factory);
+    }
+  }
+  if (chain) IDXGISwapChain_Release(chain);
+  if (context) ID3D11DeviceContext_Release(context);
+  if (device) ID3D11Device_Release(device);
+  DestroyWindow(window);
+}
+
 /* Multisampling, as Skia (Chrome's compositor) wants it of an OpenGL ES 3 context: a 4x render target drawn into and resolved into an ordinary texture.
  * An adapter without 4x says so and refuses the texture. */
 static void test_multisample(void) {
@@ -7323,6 +7415,39 @@ static void test_msaa_shaders(void) {
     check(ok, "msaa shaders: GetDimensions (16 x 16, 4 samples) and the standard sample positions");
   }
   {
+    /* The same of a texture made D3D11_CENTER_MULTISAMPLE_PATTERN (where the adapter places samples): every sample at the pixel's centre, to the rasterizer and to GetSamplePosition. */
+    D3D11_TEXTURE2D_DESC cd = desc;
+    cd.SampleDesc.Quality = (UINT)D3D11_CENTER_MULTISAMPLE_PATTERN;
+    ID3D11Texture2D *centre = NULL;
+    ID3D11RenderTargetView *centre_rtv = NULL;
+    ID3D11ShaderResourceView *centre_srv = NULL;
+    if (SUCCEEDED(ID3D11Device_CreateTexture2D(g_device, &cd, NULL, &centre)) && centre) {
+      check(SUCCEEDED(ID3D11Device_CreateRenderTargetView(g_device, (ID3D11Resource *)centre, NULL, &centre_rtv)) &&
+            SUCCEEDED(ID3D11Device_CreateShaderResourceView(g_device, (ID3D11Resource *)centre, NULL, &centre_srv)), "msaa shaders: views of a centre pattern texture");
+      if (centre_rtv && centre_srv) {
+        VertexF v[6];
+        ms_quad(v, 4.3f, 0, 12.6f, 16, 1, 0, 0, 0.5f);
+        ms_draw11(layout, vs, flat, centre_rtv, NULL, NULL, v, 6);
+        int right = 0;
+        check(ms_read11(centre_srv, load), "msaa shaders: the samples of the centre pattern texture read back");
+        for (int x = 0; x < 16; ++x)
+          for (int k = 0; k < 4; ++k) right += ms_px(x, 7, k) == ((float)x + 0.5f >= 4.3f && (float)x + 0.5f < 12.6f ? 0xFFFF0000u : 0xFF000000u);
+        printf("d3d11test: (msaa shaders: centre pattern: %d of 64 samples as drawn)\n", right);
+        check(right == 64, "msaa shaders: the centre pattern covers all the samples of a pixel or none, by its centre");
+        check(ms_read11(centre_srv, info), "msaa shaders: GetSamplePosition of the centre pattern texture drawn");
+        int ok = 1;
+        for (int k = 0; k < 4; ++k) {
+          const UINT32 p = g_pixels[3 * SIZE + k];
+          ok &= red(p) == 16 && green(p) == 16 && blue(p) == 64 + 8 && (int)(p >> 24) == 8;
+        }
+        check(ok, "msaa shaders: GetSamplePosition of a centre pattern texture is (0, 0) for every sample");
+      }
+      if (centre_srv) ID3D11ShaderResourceView_Release(centre_srv);
+      if (centre_rtv) ID3D11RenderTargetView_Release(centre_rtv);
+      ID3D11Texture2D_Release(centre);
+    }
+  }
+  {
     VertexF v[6];
     ms_quad(v, 0, 0, 16, 16, 1, 1, 1, 0.5f);
     ms_draw11(layout, vs, sample_index, rtv, NULL, NULL, v, 6);
@@ -7531,6 +7656,7 @@ int main(void) {
     ID3D11DeviceContext_ClearState(g_context);
     ID3D11DeviceContext_Flush(g_context);
     test_swap_chain();
+    test_swap_chain_multisampled();
     test_feature_level_upgrade();
   }
   if (g_failed == 0) printf("d3d11test: all %d checks passed\n", g_passed);
