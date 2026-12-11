@@ -45,7 +45,7 @@ kerberos_src="src/Network/Kerberos/Der.cpp src/Network/Kerberos/Gss.cpp src/Netw
 # Remote Desktop (src/Desktop/RemoteDesktop.cpp, in src/Desktop/*.cpp): the RDP and VNC sessions and the TLS client they stand on (the codecs and
 # src/Crypto come with $media).
 remote_src="src/Network/RemoteDesktop/*.cpp src/Network/RemoteDesktop/Rdp/*.cpp src/Network/Kerberos/*.cpp src/Network/RemoteDesktop/Vnc/*.cpp src/Network/Smb/Ntlm.cpp src/Network/PhysicalRoute.cpp \
-            src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp"
+            src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsClientKey.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Tls/DtlsClient.cpp"
 # What the RDP channels play into and record from (rdpsnd, AUDIO_INPUT: the sound server, and the ADPCM decoders of src/Media/Audio/Wav.cpp). Not in
 # $remote_src: the desktop tests have them through $gui_audio already.
 rdp_channel_deps="src/Audio/Resampler.cpp src/Audio/AudioStream.cpp src/Audio/AudioMixer.cpp src/Audio/AudioCaptureHub.cpp src/Audio/CaptureStream.cpp \
