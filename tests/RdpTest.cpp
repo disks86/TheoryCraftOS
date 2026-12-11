@@ -2137,6 +2137,7 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
       RemoteApps::Parameters p = apps->parameters();
       p.display = rail::Rect{0, 0, 1280, 720}, p.work = rail::Rect{0, 0, 1280, 680}, p.taskbar = rail::Rect{0, 680, 1280, 720};
       apps->set_parameters(p);
+      apps->attach(session.get(), &session->framebuffer(), nullptr, nullptr);   // (input goes through the model to the session, as from the frames)
     }
     SessionSettings settings;
     settings.remote_apps = apps.get();
@@ -2226,6 +2227,10 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
           out.balloon_title.assign(title.view().data(), title.size()), out.balloon_text.assign(body.view().data(), body.size());
         // The frame's buttons and drags: activate, minimize, a move, a move smaller than the window may be (limited by Min Max Info), a click on
         // the notification icon, then close.
+        // (the keyboard and the mouse of an active frame go to the session in the remote desktop's coordinates)
+        model.key(0x04, true, 0);
+        model.key(0x04, false, 0);
+        model.pointer(130, 70, 0);
         bool ok = model.activate(0x10, true) && model.system_command(0x10, rail::kScMinimize) && model.move_window(0x10, rail::Rect{120, 60, 520, 360});
         ok = ok && wait_for([&] { return model.window(0x10, &info, nullptr) && info.x == 120; });
         out.moved = ok;
@@ -2243,6 +2248,7 @@ void run_session(Run& run, const Config& config, const char* user = "CORP\\alice
     if (resizer.joinable()) resizer.join();
     if (railer.joinable()) railer.join();
     if (apps) {
+      apps->detach();
       run.rail.windows_left = apps->window_count();
       List<RemoteNotifyIcon> tray(run.a);
       apps->notify_icons(&tray);
@@ -2444,6 +2450,10 @@ void test_remote_app() {
     if (r.rail_commands != expected)
       for (const std::string& c : r.rail_commands) printf("  rail: %s\n", c.c_str());
     CHECK(r.rail_commands == expected);
+    auto sent = [&](const char* what) { return std::find(r.input.begin(), r.input.end(), std::string(what)) != r.input.end(); };
+    if (!sent("key 1E down") || !sent("key 1E up") || !sent("mouse 0800 130,70"))
+      for (const std::string& c : r.input) printf("  input: %s\n", c.c_str());
+    CHECK(sent("key 1E down") && sent("key 1E up") && sent("mouse 0800 130,70"));
     CHECK(x.windows_left == 0 && x.tray_left == 0);
     CHECK(run.error == SessionError::None);
     CHECK(run.a.live == 0);

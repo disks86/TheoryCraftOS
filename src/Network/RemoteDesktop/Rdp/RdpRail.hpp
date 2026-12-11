@@ -329,12 +329,16 @@ class RemoteApps {
   uint32_t take_move_size(uint32_t* edge);
   uint32_t moving() const { return __atomic_load_n(&moving_, __ATOMIC_ACQUIRE); }
   // A picture of the window drawn by the graphics pipeline: `use(pixels, width, height, target_width, target_height)` is called with it under the
-  // model's lock. False if the window has none.
+  // model's lock (the pixels are the model's: writable only so that they can be drawn from as a graphics::Surface, which nothing writes). False if
+  // the window has none.
   template <typename F>
-  bool with_graphics(uint32_t id, F&& use) const;
+  bool with_graphics(uint32_t id, F&& use);
   // The framebuffer of the attached session, used under the attachment's lock. False if no session is attached.
   template <typename F>
   bool with_framebuffer(F&& use);
+  // The attached session, used under the attachment's lock (its pointer picture). False if none is attached.
+  template <typename F>
+  bool with_session(F&& use);
 
   void notify_icons(List<RemoteNotifyIcon>* out) const;
   bool notify_icon(uint32_t window, uint32_t id, String* tip, List<uint32_t>* argb, uint32_t* width, uint32_t* height) const;
@@ -486,9 +490,9 @@ struct RemoteApps::Window {
 };
 
 template <typename F>
-bool RemoteApps::with_graphics(uint32_t id, F&& use) const {
+bool RemoteApps::with_graphics(uint32_t id, F&& use) {
   kernel::ScopedMutex lock(mutex_);
-  const Window* w = find(id);
+  Window* w = find(id);
   if (!w || !w->info.graphics || w->pixels_w == 0) return false;
   use(w->pixels.view(), w->pixels_w, w->pixels_h, w->target_w, w->target_h);
   return true;
@@ -499,6 +503,14 @@ bool RemoteApps::with_framebuffer(F&& use) {
   kernel::ScopedMutex lock(attach_mutex_);
   if (!framebuffer_) return false;
   use(*framebuffer_);
+  return true;
+}
+
+template <typename F>
+bool RemoteApps::with_session(F&& use) {
+  kernel::ScopedMutex lock(attach_mutex_);
+  if (!session_) return false;
+  use(*session_);
   return true;
 }
 

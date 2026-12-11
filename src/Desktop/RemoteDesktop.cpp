@@ -23,6 +23,7 @@
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Kernel/Clipboard.hpp"
 #include "Kernel/Thread.hpp"
+#include "Network/RemoteDesktop/Rdp/RdpRail.hpp"
 
 namespace desktop {
 
@@ -381,7 +382,8 @@ RemoteDesktop::RemoteDesktop(allocators::IAllocator& allocator)
       user_label_(allocator), status_(allocator), security_(allocator), protocol_(allocator), computer_(allocator), user_(allocator), connect_(allocator),
       disconnect_(allocator), screen_(allocator, *this), hscroll_(allocator, Orientation::Horizontal), vscroll_(allocator, Orientation::Vertical), credentials_(allocator),
       identity_(allocator), settings_(allocator), clear_question_(allocator), last_computer_(allocator), last_user_(allocator), host_text_(allocator),
-      title_text_(allocator), question_user_(allocator), answer_user_(allocator), answer_password_(allocator) {
+      title_text_(allocator), program_dialog_(allocator), last_program_(allocator), last_arguments_(allocator), last_folder_(allocator),
+      question_user_(allocator), answer_user_(allocator), answer_password_(allocator) {
   set_title("Remote Desktop");
   set_bounds({60, 40, 1060, 820});
   set_padding(Insets::all(4));
@@ -467,6 +469,7 @@ void RemoteDesktop::build_menus() {
     connect_item_ = file->add_item("Connect", {&call_bool<&RemoteDesktop::connect_now>, this});
     disconnect_item_ = file->add_item("Disconnect", {&call<&RemoteDesktop::disconnect>, this});
     reconnect_item_ = file->add_item("Reconnect", {&call_bool<&RemoteDesktop::reconnect>, this});
+    program_item_ = file->add_item("Start Remote Program...", {&call<&RemoteDesktop::start_remote_program>, this});
     // The recent connections go after this separator, numbered (rebuild_recent_items()).
     recent_separator_ = file->add_separator();
     clear_recent_item_ = file->add_item("Clear Recent Connections", {&call<&RemoteDesktop::clear_recent>, this});
@@ -519,7 +522,47 @@ kernel::Clipboard* RemoteDesktop::clipboard_to_use() {
 
 void RemoteDesktop::say(StringView text) { status_.set_text(text); }
 
-bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView user) {
+bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView user) { return start_session(protocol, computer, user, false); }
+
+bool RemoteDesktop::connect_program(StringView computer, StringView user, StringView program, StringView arguments, StringView folder) {
+  if (program.empty()) [[unlikely]] {
+    say("Type the program to start on the remote computer.");
+    return false;
+  }
+  if (!remote_app_desktop_) {   // (before anything is kept: nothing was started)
+    say("RemoteApp programs can only be started from the desktop's Remote Desktop.");
+    notify(NoticeKind::Error, "RemoteApp programs can only be started from the desktop's Remote Desktop, whose programs' windows go on the desktop.");
+    return false;
+  }
+  if (!last_program_.assign(program) || !last_arguments_.assign(arguments) || !last_folder_.assign(folder)) [[unlikely]] {
+    say("Out of memory.");
+    return false;
+  }
+  return start_session(Protocol::Rdp, computer, user, true);
+}
+
+void RemoteDesktop::start_remote_program() {
+  WindowManager* wm = manager();
+  if (!wm || program_dialog_.showing()) return;
+  (void)program_dialog_.show(*wm, last_computer_.empty() ? computer_.text() : last_computer_.view(), last_computer_.empty() ? user_.text() : last_user_.view(),
+                             last_program_.view(), last_arguments_.view(), last_folder_.view(), {&RemoteDesktop::on_program_dialog_done, this});
+}
+
+void RemoteDesktop::on_program_dialog_done(void* self, Control&) {
+  auto* r = static_cast<RemoteDesktop*>(self);
+  RemoteProgramDialog& d = r->program_dialog_;
+  if (!d.accepted()) return;
+  String computer(r->allocator()), user(r->allocator()), program(r->allocator()), arguments(r->allocator()), folder(r->allocator());
+  if (!computer.assign(d.computer()) || !user.assign(d.user()) || !program.assign(d.program()) || !arguments.assign(d.arguments()) || !folder.assign(d.folder()))
+      [[unlikely]]
+    return;
+  r->protocol_.set_selected_index(0);
+  r->computer_.set_text(computer.view());
+  r->user_.set_text(user.view());
+  (void)r->connect_program(computer.view(), user.view(), program.view(), arguments.view(), folder.view());
+}
+
+bool RemoteDesktop::start_session(Protocol protocol, StringView computer, StringView user, bool program) {
   StringView host;
   uint16_t port = 0;
   if (!split_computer(computer, &host, &port)) {
@@ -535,12 +578,24 @@ bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView u
     notify(NoticeKind::Error, "Remote Desktop cannot connect because the network is not available. Check the network settings and try again.");
     return false;
   }
+  if (program && !remote_app_desktop_) [[unlikely]] return false;   // (connect_program() said why)
   end_session();
   if (!last_computer_.assign(computer) || !last_user_.assign(user) || !host_text_.assign(host)) [[unlikely]] {
     say("Out of memory.");
     return false;
   }
   last_protocol_ = protocol;
+  program_mode_ = program;
+  exec_reported_ = false;
+  if (program) {   // a new model for each connection: its windows and its Execute Result are this one's
+    apps_ = UniquePointer<network::remote::rdp::RemoteApps>::make(allocator(), allocator());
+    if (!apps_ || !apps_->set_program(last_program_.view(), last_folder_.view(), last_arguments_.view(), false)) [[unlikely]] {
+      apps_ = UniquePointer<network::remote::rdp::RemoteApps>();
+      program_mode_ = false;
+      say("Out of memory.");
+      return false;
+    }
+  }
   {
     kernel::ScopedMutex lock(question_mutex_);
     abandon_questions_ = false;
@@ -567,7 +622,26 @@ bool RemoteDesktop::connect(Protocol protocol, StringView computer, StringView u
   const bool rdp = protocol == Protocol::Rdp;
   settings.width = !rdp ? 0 : screen_.bounds().width > 200 ? static_cast<uint32_t>(screen_.bounds().width) & ~3u : 1024;
   settings.height = !rdp ? 0 : screen_.bounds().height > 200 ? static_cast<uint32_t>(screen_.bounds().height) : 768;
-  screen_.set_session(session_.get());
+  if (program) {
+    // The remote desktop is the desktop's window area, whose coordinates the program's windows then have; the desktop tells the server its work area.
+    uint32_t width = 0, height = 0;
+    remote_app_desktop_->remote_apps_area(&width, &height);
+    settings.width = width >= 200 ? width & ~3u : 1024;
+    settings.height = height >= 200 ? height : 768;
+    settings.remote_apps = apps_.get();
+    apps_->attach(session_.get(), &session_->framebuffer(), nullptr, nullptr);
+    if (!remote_app_desktop_->show_remote_apps(*apps_)) {
+      apps_->detach();
+      session_ = UniquePointer<RemoteSession>();
+      apps_ = UniquePointer<network::remote::rdp::RemoteApps>();
+      program_mode_ = false;
+      say("No more RemoteApp connections can be shown: end one of them first.");
+      notify(NoticeKind::Error, "No more RemoteApp connections can be shown at the same time. End one of them first.");
+      return false;
+    }
+    program_shown_ = true;
+  }
+  screen_.set_session(program ? nullptr : session_.get());   // (a program's picture is in its windows on the desktop)
   shown_state_ = SessionState::Idle;
   shown_generation_ = 0;
   was_connected_ = false;
@@ -614,7 +688,12 @@ void RemoteDesktop::end_session() {
   session_->disconnect();
   session_->wait();
   screen_.set_session(nullptr);
+  // RemoteApp: the model lets go of the session before it goes; its windows leave the desktop.
+  hide_program();
+  if (apps_) apps_->detach();
   session_ = UniquePointer<RemoteSession>();
+  apps_ = UniquePointer<network::remote::rdp::RemoteApps>();
+  program_mode_ = false;
   if (credentials_.showing()) credentials_.close();
   if (identity_.showing()) identity_.close();
 }
@@ -750,7 +829,9 @@ void RemoteDesktop::rebuild_recent_items() {
   for (uint32_t i = 0; i < settings_.recent_count() && i < RemoteDesktopSettings::kMaxRecent; ++i) {
     const RemoteRecent* recent = settings_.recent(i);
     if (!recent) break;
-    const bool ok = text.assign("") && text.append_uint(i + 1) && text.append(" ") && text.append(recent->computer.view()) && text.append(" (") &&
+    // ("1 ||notepad on computer (RDP, user)" for a RemoteApp program)
+    const bool ok = text.assign("") && text.append_uint(i + 1) && text.append(" ") &&
+                    (recent->program.empty() || (text.append(recent->program.view()) && text.append(" on "))) && text.append(recent->computer.view()) && text.append(" (") &&
                     text.append(network::remote::protocol_name(recent->protocol)) && (recent->user.empty() || (text.append(", ") && text.append(recent->user.view()))) &&
                     text.append(")");
     if (!ok) [[unlikely]] break;
@@ -770,9 +851,18 @@ void RemoteDesktop::on_recent(void* slot, Control&) {
 bool RemoteDesktop::connect_recent(uint32_t index) {
   const RemoteRecent* recent = settings_.recent(index);
   if (!recent) return false;
-  String computer(allocator()), user(allocator());
-  if (!computer.assign(recent->computer.view()) || !user.assign(recent->user.view())) [[unlikely]] return false;
+  String computer(allocator()), user(allocator()), program(allocator()), arguments(allocator());
+  if (!computer.assign(recent->computer.view()) || !user.assign(recent->user.view()) || !program.assign(recent->program.view()) ||
+      !arguments.assign(recent->arguments.view())) [[unlikely]]
+    return false;
   const Protocol protocol = recent->protocol;
+  if (!program.empty()) {   // a RemoteApp program: started again (in the folder it was given last, if it is the same program)
+    protocol_.set_selected_index(0);
+    computer_.set_text(computer.view());
+    user_.set_text(user.view());
+    if (!last_program_.view().equals_ignore_case(program.view())) last_folder_.clear();
+    return connect_program(computer.view(), user.view(), program.view(), arguments.view(), last_folder_.view());
+  }
   // The row shows where it goes, as if it had been typed there.
   protocol_.set_selected_index(protocol == Protocol::Vnc ? 1 : 0);
   computer_.set_text(computer.view());
@@ -785,7 +875,9 @@ void RemoteDesktop::remember_connection() {
   while (!computer.empty() && computer[0] == ' ') computer = computer.substr(1);
   while (!computer.empty() && computer[computer.size() - 1] == ' ') computer = computer.first(computer.size() - 1);
   load_settings();   // (what another window saved meanwhile stays)
-  if (!settings_.add_recent(last_protocol_, computer, last_user_.view())) return;   // (a name that cannot be kept: not remembered)
+  const bool ok = program_mode_ ? settings_.add_recent(last_protocol_, computer, last_user_.view(), last_program_.view(), last_arguments_.view())
+                                : settings_.add_recent(last_protocol_, computer, last_user_.view());
+  if (!ok) return;   // (a name that cannot be kept: not remembered)
   save_settings();
 }
 
@@ -849,7 +941,7 @@ void RemoteDesktop::layout() {
 void RemoteDesktop::follow_view_size() {
   // The remote desktop follows the view's size, where the server can change it (an RDP server with display control); the session waits
   // for the size to settle before it asks the server.
-  if (!session_ || !session_->can_resize()) {
+  if (!session_ || !session_->can_resize() || program_mode_) {   // (a RemoteApp program's desktop is the desktop's area, which the desktop keeps)
     asked_width_ = asked_height_ = 0;
     return;
   }
@@ -896,9 +988,11 @@ void RemoteDesktop::update_commands() {
   if (actual_size_item_) actual_size_item_->set_checked(!screen_.scaled());
   if (scale_item_) scale_item_->set_checked(screen_.scaled());
   if (clear_recent_item_) clear_recent_item_->set_enabled(settings_.recent_count() > 0);
-  if (focus_item_) focus_item_->set_enabled(running);
+  if (program_item_) program_item_->set_enabled(remote_app_desktop_ != nullptr);   // (only where a desktop takes the program's windows)
+  // (a RemoteApp program's keyboard goes with its windows on the desktop: the window's screen has none to take or give back)
+  if (focus_item_) focus_item_->set_enabled(running && !program_mode_);
   if (cad_item_) cad_item_->set_enabled(input);
-  if (release_item_) release_item_->set_enabled(input);
+  if (release_item_) release_item_->set_enabled(input && !program_mode_);
 }
 
 // --- what the session reports -----------------------------------------------------------------------------------------------------
@@ -956,6 +1050,11 @@ void RemoteDesktop::process_events() {
       shown_generation_ = fb.generation();
       damaged = fb.take_damage(&damage);
     }
+    if (damaged && program_mode_ && apps_) {   // RemoteApp: the windows under the damage are painted again
+      const int32_t right = damage.x + static_cast<int32_t>(damage.width), bottom = damage.y + static_cast<int32_t>(damage.height);
+      apps_->framebuffer_damage(network::remote::rdp::rail::Rect{damage.x, damage.y, right, bottom});
+      damaged = false;
+    }
     if (damaged) screen_.add_damage(damage);   // (scaled, only that part is scaled again)
     if (resized) {
       hscroll_.set_value(0);
@@ -974,8 +1073,41 @@ void RemoteDesktop::process_events() {
   }
   if (s.take_bell()) ring_bell();
   update_status();
+  process_program();
   show_question();
   update_commands();
+}
+
+void RemoteDesktop::process_program() {
+  if (!program_mode_ || !apps_ || !session_) return;
+  if (session_->state() == SessionState::Disconnected) {   // its windows go with the connection
+    hide_program();
+    return;
+  }
+  network::remote::rdp::RemoteExecResult result;
+  String exe(allocator());
+  if (exec_reported_ || !apps_->exec_answered(&result, &exe)) return;
+  exec_reported_ = true;
+  if (result.result == network::remote::rdp::rail::kExecOk) return;
+  // The program could not be started: said, and the connection (which shows nothing without it) ended.
+  String text(allocator());
+  if (text.assign(last_program_.view()) && text.append(" could not be started on ") && text.append(host_text_.view()) && text.append(": ") &&
+      text.append(network::remote::rdp::rail::exec_result_text(result.result))) {
+    say(text.view());
+    notify(NoticeKind::Error, text.view());
+  }
+  hide_program();
+  {
+    kernel::ScopedMutex lock(question_mutex_);
+    abandon_questions_ = true;
+  }
+  session_->disconnect();
+}
+
+void RemoteDesktop::hide_program() {
+  if (!program_shown_) return;
+  program_shown_ = false;
+  if (apps_ && remote_app_desktop_) remote_app_desktop_->hide_remote_apps(*apps_);
 }
 
 void RemoteDesktop::update_status() {
@@ -996,7 +1128,12 @@ void RemoteDesktop::update_status() {
     case SessionState::Authenticating: ok = text.assign("Signing in to ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Starting: ok = text.assign("Starting the session on ") && text.append(host_text_.view()) && text.append("..."); break;
     case SessionState::Reconnecting: ok = text.assign("The connection to ") && text.append(host_text_.view()) && text.append(" was lost. Reconnecting..."); break;
-    case SessionState::Connected: was_connected_ = true; ok = text.assign("Connected to ") && text.append(host_text_.view()) && text.append(s.view_only() ? ", view only." : "."); break;
+    case SessionState::Connected:
+      was_connected_ = true;
+      ok = program_mode_ ? text.assign("Running ") && text.append(last_program_.view()) && text.append(" on ") && text.append(host_text_.view()) &&
+                               text.append(". Its windows are on the desktop.")
+                         : text.assign("Connected to ") && text.append(host_text_.view()) && text.append(s.view_only() ? ", view only." : ".");
+      break;
     case SessionState::Disconnected: {
       const SessionError error = s.error();
       if (error == SessionError::None) {
@@ -1016,14 +1153,15 @@ void RemoteDesktop::update_status() {
   if (changed || state == SessionState::Disconnected) say(text.view());
   if (changed) {
     // The message on the screen while there is no picture, and the title: the computer the window shows.
-    screen_.set_message(state == SessionState::Connected ? StringView() : text.view());
+    screen_.set_message(state == SessionState::Connected && !program_mode_ ? StringView() : text.view());
     if (title_text_.assign(host_text_.view()) && title_text_.append(" - Remote Desktop")) set_title(title_text_.view());
     if (state == SessionState::Connected && changed) {
       // The keyboard goes to the remote computer, which is told this keyboard's lock keys (by the focus coming, or here if it was there).
+      // (A RemoteApp program's windows take the keyboard as the desktop's frames do; the window's screen shows nothing then.)
       const Window* w = window();
       const bool had_focus = w && w->focus() == &screen_;
-      focus_screen();
-      if (had_focus) screen_.send_lock_keys();
+      if (!program_mode_) focus_screen();
+      if (had_focus && !program_mode_) screen_.send_lock_keys();
       update_scroll();
       remember_connection();
     }

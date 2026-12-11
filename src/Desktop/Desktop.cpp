@@ -54,6 +54,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       win32_windows_(allocator),
       x11_windows_(allocator),
       wayland_windows_(allocator),
+      remote_apps_(allocator),
       notepad_(allocator),
       paint_(allocator),
       spreadsheet_(allocator),
@@ -177,6 +178,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   padlock.set_visible(false);
   padlock.on_hint_changed(Handler::immediate(&Desktop::on_vpn_hint, this));
   tray_.add(&padlock);
+  // RemoteApp programs' notification icons, left of the padlock (each connection's hidden while it has none).
+  remote_apps_.add_to_tray(tray_, Handler::immediate(&Desktop::on_remote_tray_hint, this));
   tray_.add(&clock_);   // Fill goes last
 
   switcher_.set_dock(DockStyle::Fill);
@@ -194,6 +197,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   surface_.add(&toasts_);   // over the windows
   surface_.add(&tray_tip_);   // over everything
   vpn_connections_.set_window_manager(&windows_);
+  remote_apps_.set_manager(&windows_, &toasts_);
   vpn_connections_.set_notices(&notice_dialog_);
   vpn_connections_.set_toasts(&toasts_);
   vpn_connections_.set_sign_in_browser(&Desktop::setup_sign_in_browser, &Desktop::unix_ms, this);
@@ -808,6 +812,7 @@ void Desktop::setup_remote_desktop(RemoteDesktop& remote) {
   remote.set_app_kind(kAppRemote);
   remote.set_environment(remote_environment_);
   remote.set_notices(&notice_dialog_);
+  remote.set_remote_app_desktop(&remote_apps_);
   remote.set_file_system(fs_);      // (its recent connections and view, in /AppStore/RemoteDesktop)
 }
 
@@ -1035,12 +1040,14 @@ void Desktop::tap_key(void* self, const hardware::KeyEvent& event, uint8_t modif
   Desktop& d = *static_cast<Desktop*>(self);
   d.win32_windows_.tap_key(event, modifiers);
   d.x11_windows_.tap_key(event, modifiers);
+  d.remote_apps_.tap_key(event, modifiers);
   d.wayland_windows_.tap_key(event, modifiers);
 }
 void Desktop::tap_mouse(void* self, const hardware::MouseEvent& event, int32_t* x, int32_t* y) {
   Desktop& d = *static_cast<Desktop*>(self);
   d.win32_windows_.tap_mouse(event, x, y);
   d.x11_windows_.tap_mouse(event, x, y);
+  d.remote_apps_.tap_mouse(event, x, y);
   d.wayland_windows_.tap_mouse(event, x, y);
 }
 // A touch goes to the programs' windows that take touches (Wayland clients with wl_touch); else the input pump moves the pointer with it.
@@ -1510,6 +1517,7 @@ void Desktop::monitors_changed() {
     if (!several) {
       win32_windows_.set_monitors({}, {});
       x11_windows_.set_monitors({}, {});
+      remote_apps_.set_monitors({}, {});
       wayland_windows_.set_monitors({}, {});
       toasts_.clear_area();
       display_settings_.refresh();
@@ -1543,6 +1551,7 @@ void Desktop::monitors_changed() {
     windows_.set_areas(areas, count);
     win32_windows_.set_monitors(ArrayView<const gui::Rect2D>(regions, count), ArrayView<const gui::Rect2D>(areas, count));
     x11_windows_.set_monitors(ArrayView<const gui::Rect2D>(regions, count), ArrayView<const gui::Rect2D>(areas, count));
+    remote_apps_.set_monitors(ArrayView<const gui::Rect2D>(regions, count), ArrayView<const gui::Rect2D>(areas, count));
     wayland_windows_.set_monitors(ArrayView<const gui::Rect2D>(regions, count), ArrayView<const gui::Rect2D>(areas, count));
     if (count) toasts_.set_area(areas[0]);   // the primary monitor above its taskbar
     display_settings_.refresh();
@@ -1593,7 +1602,9 @@ void Desktop::open_notifications() {
 }
 void Desktop::on_notifications(void* self, Control&) { static_cast<Desktop*>(self)->open_notifications(); }
 
-int32_t Desktop::tray_width() const { return 180 + notify_width_ + (vpn_connections_.vpn() ? VpnTrayIcon::kWidth : 0); }
+int32_t Desktop::tray_width() const {
+  return 180 + notify_width_ + (vpn_connections_.vpn() ? VpnTrayIcon::kWidth : 0) + remote_apps_.tray_width();
+}
 
 void Desktop::set_vpn(network::vpn::IVpnControl* vpn) {
   window_.locked([&] {
@@ -1618,6 +1629,18 @@ void Desktop::on_vpn_hint(void* self, Control&) {
   }
   // (the surface is above the taskbar: a point at its bottom edge puts the tip above the padlock)
   const int32_t x = d->taskbar_.bounds().x + d->tray_.bounds().x + padlock.bounds().x - d->surface_.bounds().x;
+  d->tray_tip_.show_at(x, static_cast<int32_t>(d->surface_.bounds().height));
+}
+
+// A RemoteApp notification icon's tooltip, above the icon under the pointer or with the keyboard.
+void Desktop::on_remote_tray_hint(void* self, Control& control) {
+  auto* d = static_cast<Desktop*>(self);
+  auto& icons = static_cast<RemoteTrayIcons&>(control);
+  if (!icons.wants_hint() || !icons.visible() || icons.hint().empty() || !d->tray_tip_.set_text(icons.hint())) {
+    d->tray_tip_.hide();
+    return;
+  }
+  const int32_t x = d->taskbar_.bounds().x + d->tray_.bounds().x + icons.bounds().x + icons.hint_x() - d->surface_.bounds().x;
   d->tray_tip_.show_at(x, static_cast<int32_t>(d->surface_.bounds().height));
 }
 
@@ -1819,6 +1842,7 @@ Desktop::~Desktop() {
   vpn_connections_.set_vpn(nullptr);   // (the VPN's questions go unanswered from here on)
   // (they are members that go before the panels holding them)
   static_cast<void>(tray_.remove(&vpn_connections_.tray_icon()));
+  remote_apps_.remove_from_tray(tray_);
   static_cast<void>(surface_.remove(&tray_tip_));
 }
 
@@ -1892,6 +1916,12 @@ void Desktop::pump(uint64_t uptime_us) {
   win32_windows_.pump(windows_);
   x11_windows_.pump(windows_);
   wayland_windows_.pump(windows_);
+  if (remote_apps_.pump()) {   // (a RemoteApp program's notification icons came or went)
+    window_.locked([&] {
+      tray_.set_size(tray_width(), 0);
+      window_.layout();
+    });
+  }
   {
     // The program the user is working with gets a larger share of the GPU (docs/GpuScheduling.md): the process of the active window, if it is a program's.
     uint64_t foreground = win32_windows_.foreground_process();
