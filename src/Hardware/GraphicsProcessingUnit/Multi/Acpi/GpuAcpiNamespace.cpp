@@ -183,6 +183,7 @@ bool AcpiDsm::call(acpi::AmlInterpreter& aml, acpi::Node* dsm, const AcpiDsmUuid
   uint8_t argument_bytes[4];
   for (uint32_t i = 0; i < 4; ++i) argument_bytes[i] = static_cast<uint8_t>(argument >> (8 * i));
   acpi::Value args[4];
+  acpi::Value element;                           // (the one element of an IntegerPackage)
   args[0].kind = acpi::ValueKind::Buffer;
   args[0].length = sizeof(uuid_copy);
   args[0].bytes = uuid_copy;
@@ -204,6 +205,13 @@ bool AcpiDsm::call(acpi::AmlInterpreter& aml, acpi::Node* dsm, const AcpiDsmUuid
       args[3].kind = acpi::ValueKind::Buffer;
       args[3].length = sizeof(argument_bytes);
       args[3].bytes = argument_bytes;
+      break;
+    case DsmArgument::IntegerPackage:
+      element.kind = acpi::ValueKind::Integer;
+      element.integer = argument;
+      args[3].kind = acpi::ValueKind::Package;
+      args[3].length = 1;
+      args[3].elements = &element;
       break;
   }
   acpi::Value ignored;

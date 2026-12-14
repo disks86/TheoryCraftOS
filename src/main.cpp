@@ -227,7 +227,7 @@
 #include "Hardware/Acpi/SystemAcpiHost.hpp"
 #include "Hardware/Acpi/SystemAcpiPorts.hpp"
 #include "Hardware/Acpi/AcpiEvents.hpp"
-#include "Hardware/Acpi/DellWmiHotkeys.hpp"
+#include "Hardware/Platform/Laptop/LaptopHotkeys.hpp"
 #include "Hardware/UsbTypeC/AcpiUcsiTransport.hpp"
 #include "Hardware/UsbTypeC/KernelUcsiClock.hpp"
 #include "Hardware/UsbTypeC/UsbTypeCSystem.hpp"
@@ -3956,7 +3956,29 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     UniquePointer<hardware::AcpiBacklight> acpi_backlight;
     UniquePointer<hardware::AcpiVideoKeys> acpi_video_keys;
     UniquePointer<hardware::IntelPchBacklight> pch_backlight;
-    UniquePointer<hardware::DellWmiHotkeys> dell_hotkeys;
+#ifdef TCOS_ACPI_EVENTS
+    // The laptop makers' hotkeys (Dell, HP, Lenovo, ASUS and Intel's HID event filter and virtual buttons): their keys become a keyboard of
+    // the system's, so they reach the desktop and programs as a USB keyboard's would; the power and sleep keys count as the ACPI buttons, and
+    // the microphone mute key mutes the recording side.
+    struct LaptopHotkeyTargets {
+      hardware::LaptopKeyboard keyboard;
+      AcpiButtonSink* buttons = nullptr;
+      audio::AudioCaptureHub* capture = nullptr;
+    };
+    LaptopHotkeyTargets laptop_targets;
+    laptop_targets.buttons = &acpi_buttons;
+    laptop_targets.capture = capture_hub.get();
+    struct LaptopKeyboardMembership {   // (taken out of the merged keyboard again before it goes away)
+      hardware::CompositeKeyboard& keyboards;
+      hardware::LaptopKeyboard* joined = nullptr;
+      ~LaptopKeyboardMembership() {
+        if (!joined) return;
+        joined->release_all();
+        (void)keyboards.remove(joined);
+      }
+    } laptop_keyboard_membership{input.keyboards()};
+    UniquePointer<hardware::LaptopHotkeys> laptop_hotkeys;
+#endif
 #ifdef TCOS_ACPI_EVENTS
     if (acpi_events) {
       acpi::Node* panels[4];
@@ -3973,11 +3995,26 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         if (acpi_video_keys) acpi_events->add_listener(acpi_video_keys.get());
         Entry(Level::Ok, "Display").text("backlight: ACPI, ").dec(acpi_backlight->steps()).text(" levels");
       }
-      // Dell's hotkeys (ACPI-WMI): mute and, when the video extensions do not report the brightness keys themselves, brightness.
-      dell_hotkeys = UniquePointer<hardware::DellWmiHotkeys>::make(shared_allocator, acpi_events->interpreter(),
-          [](void* d, uint8_t key) { if (key != hardware::kDellMicMute) static_cast<desktop::Desktop*>(d)->handle_media_key(key); }, &desktop, !acpi_backlight_ptr);
-      if (dell_hotkeys && dell_hotkeys->scan() != 0 && acpi_events->add_listener(dell_hotkeys.get()))
-        Entry(Level::Ok, "Keyboard").text("Dell hotkeys through ACPI-WMI (").dec(dell_hotkeys->device_count()).text(" device)");
+      laptop_hotkeys = UniquePointer<hardware::LaptopHotkeys>::make(shared_allocator, acpi_events->interpreter(),
+          [](void* c, uint8_t key, bool pressed) {
+            LaptopHotkeyTargets* t = static_cast<LaptopHotkeyTargets*>(c);
+            switch (key) {
+              case hardware::platform_key::kPower: if (pressed) t->buttons->on_button(hardware::AcpiButton::Power, false); return;
+              case hardware::platform_key::kSleep: if (pressed) t->buttons->on_button(hardware::AcpiButton::Sleep, false); return;
+              case hardware::platform_key::kMicMute: if (pressed && t->capture) t->capture->set_master_muted(!t->capture->master_muted()); return;
+              default: (void)t->keyboard.post(key, pressed); return;
+            }
+          },
+          &laptop_targets, !acpi_backlight_ptr, [](uint32_t us) { kernel::sleep_us(us); });
+      if (laptop_hotkeys && laptop_hotkeys->initialize() != 0 && acpi_events->add_listener(laptop_hotkeys.get())) {
+        if (input.keyboards().add(&laptop_targets.keyboard)) laptop_keyboard_membership.joined = &laptop_targets.keyboard;
+        Entry e(Level::Ok, "Keyboard");
+        e.text("laptop hotkeys:");
+        for (uint32_t bit = 0; bit < hardware::LaptopHotkeys::kDriverCount; ++bit)
+          if (laptop_hotkeys->drivers() & (1u << bit)) e.text(" ").text(hardware::LaptopHotkeys::driver_name(static_cast<hardware::LaptopHotkeys::Driver>(1u << bit)));
+      } else {
+        laptop_hotkeys = UniquePointer<hardware::LaptopHotkeys>();
+      }
     }
 #endif
 #ifdef TCOS_ACPI_EVENTS

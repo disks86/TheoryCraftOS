@@ -22,36 +22,33 @@
 // Only the keys that mean something to the system are taken: mute, brightness down / up, and the mic mute (which the firmware has done already, so it only becomes a notice).
 #pragma once
 #include "Hardware/Acpi/AcpiEvents.hpp"
+#include "Hardware/Platform/Laptop/AcpiWmi.hpp"
+#include "Hardware/Platform/Laptop/PlatformHotkeys.hpp"
 
 namespace hardware {
 
-// One decoded hotkey: a key code of KeyCodes.hpp, or kMicMute for the key that has no code.
-constexpr uint8_t kDellMicMute = 0xFF;
+// One decoded hotkey: a key code of KeyCodes.hpp, or the microphone mute (which has no code on the keyboard page).
+constexpr uint8_t kDellMicMute = platform_key::kMicMute;
 // The keys in a _WED buffer (at most `capacity`); returns how many. Nothing outside the buffer is read.
 uint32_t dell_wmi_decode(ConstByteView buffer, uint8_t* keys, uint32_t capacity);
 
 class DellWmiHotkeys final : public IAcpiNotifyListener {
  public:
   static constexpr uint32_t kMaxDevices = 4;
-  using Sink = void (*)(void* context, uint8_t key);
-  // `brightness`: whether the brightness keys are passed on (not when the video extensions' notifications do the same).
-  DellWmiHotkeys(acpi::AmlInterpreter& vm, Sink sink, void* context, bool brightness) : vm_(vm), sink_(sink), context_(context), brightness_(brightness) {}
+  // `brightness`: whether the brightness keys are passed on (not when the video extensions' notifications do the same). `wmi` has been scanned.
+  DellWmiHotkeys(AcpiWmi& wmi, PlatformKeySink sink, void* context, bool brightness) : wmi_(wmi), sink_(sink), context_(context), brightness_(brightness) {}
 
-  // Finds the WMI devices that have the Dell event block. Returns how many.
+  // Finds the WMI devices that have the Dell event block (and enables the event). Returns how many.
   uint32_t scan();
   uint32_t device_count() const { return count_; }
   void on_notify(acpi::Node* device, uint32_t value) override;
 
  private:
-  struct Device {
-    acpi::Node* node = nullptr;
-    uint8_t notify_id = 0;
-  };
-  acpi::AmlInterpreter& vm_;
-  Sink sink_;
+  AcpiWmi& wmi_;
+  PlatformKeySink sink_;
   void* context_;
   bool brightness_;
-  Device devices_[kMaxDevices];
+  const WmiBlock* devices_[kMaxDevices] = {};
   uint32_t count_ = 0;
 };
 

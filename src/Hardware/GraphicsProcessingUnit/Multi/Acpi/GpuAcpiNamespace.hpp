@@ -82,6 +82,7 @@ enum class DsmArgument : uint8_t {
   EmptyPackage,   // Package () {}: what acpi_evaluate_dsm() passes for "no arguments"
   Integer,        // the value as an integer
   Buffer32,       // the value as a 4-byte little endian buffer (NVIDIA's Optimus and JT methods)
+  IntegerPackage, // Package () { value }: one integer argument the way acpi_evaluate_dsm() passes it (Intel's HID event filter)
 };
 
 class AcpiDsm {
