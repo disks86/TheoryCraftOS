@@ -202,7 +202,7 @@ bool ZipWriter::put_header(const Member& member, StringView name, bool central) 
   return ok && out_.append(name.bytes());
 }
 
-bool ZipWriter::add(StringView name, ConstByteView data) {
+bool ZipWriter::add(StringView name, ConstByteView data, bool store) {
   if (finished_ || name.empty() || name.size() > kMaxNameBytes || name[0] == '/') [[unlikely]] return false;
   bool ascii = true;
   for (const char c : name) {
@@ -223,7 +223,7 @@ bool ZipWriter::add(StringView name, ConstByteView data) {
   member.header_offset = static_cast<uint32_t>(start);
   member.flags = ascii ? 0 : kFlagUtf8;
   ByteBuffer packed(allocator_);
-  if (level_ != 0 && !data.empty()) {
+  if (level_ != 0 && !store && !data.empty()) {
     if (!deflate(data, &packed, level_, allocator_, true)) [[unlikely]] return false;
     if (packed.size() < data.size()) member.method = 8;
   }

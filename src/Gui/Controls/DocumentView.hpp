@@ -42,6 +42,7 @@
 #include "WordProcessor/Document.hpp"
 #include "WordProcessor/DocumentLayout.hpp"
 #include "WordProcessor/FontMeasurer.hpp"
+#include "WordProcessor/Formats.hpp"
 #include "WordProcessor/PagePainter.hpp"
 
 namespace gui {
@@ -64,12 +65,11 @@ class DocumentView : public Control {
 
   // --- The document
   const wordprocessor::Document& document() const { return document_; }
-  // An empty document; a file's content. On failure the document is empty.
+  // An empty document; a file's content read as `format` (WordProcessor/Formats.hpp). On failure the document is empty.
   [[nodiscard]] Status new_document();
-  [[nodiscard]] Status load_rtf(ConstByteView data);
-  [[nodiscard]] Status load_text(ConstByteView data);
-  [[nodiscard]] Status save_rtf(String* out) const;
-  [[nodiscard]] Status save_text(String* out) const;
+  [[nodiscard]] Status load(ConstByteView data, wordprocessor::FileFormat format);
+  // The document written as `format` into `*out` (emptied first).
+  [[nodiscard]] Status save(wordprocessor::FileFormat format, ByteBuffer* out) const;
   bool modified() const { return document_.modified(); }
   void mark_saved();
   // What the last change that could not be made failed with (the handler given to on_failed is fired then).
