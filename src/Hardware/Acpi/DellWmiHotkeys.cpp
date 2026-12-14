@@ -22,11 +22,6 @@
 namespace hardware {
 
 namespace {
-// 9DBB5994-A997-11DA-B012-B622A1EF5492 as it lies in a _WDG entry (the first three fields little endian).
-constexpr uint8_t kDellEventGuid[16] = {0x94, 0x59, 0xBB, 0x9D, 0x97, 0xA9, 0xDA, 0x11, 0xB0, 0x12, 0xB6, 0x22, 0xA1, 0xEF, 0x54, 0x92};
-constexpr uint8_t kWdgFlagEvent = 0x08;
-constexpr uint32_t kWdgEntryBytes = 20;
-
 // The key for (type, code); 0 for the events that are not keys. Brightness is marked with kBrightnessUp / Down so that the caller can drop them.
 uint8_t key_for(uint16_t type, uint16_t code) {
   if (type == 0x0000) {
@@ -86,37 +81,12 @@ uint32_t dell_wmi_decode(ConstByteView buffer, uint8_t* keys, uint32_t capacity)
 
 uint32_t DellWmiHotkeys::scan() {
   count_ = 0;
-  // the devices: anywhere below the root, PNP0C14
-  acpi::Node* stack[32];
-  uint32_t depth = 0;
-  stack[depth++] = vm_.root();
-  uint32_t visited = 0;
-  while (depth != 0 && visited < 4096) {
-    acpi::Node* parent = stack[--depth];
-    for (acpi::Node* c = vm_.first_child(parent); c; c = vm_.next_sibling(c)) {
-      ++visited;
-      if (vm_.is_device(c) && vm_.device_has_id(c, "PNP0C14") && count_ < kMaxDevices) {
-        acpi::Value wdg;
-        uint8_t table[kWdgEntryBytes * 16];
-        uint32_t size = 0;
-        if (acpi::Node* node = vm_.find("_WDG", c); node && vm_.parent(node) == c && vm_.evaluate(node, nullptr, 0, &wdg) &&
-            wdg.kind == acpi::ValueKind::Buffer && wdg.bytes) {
-          size = wdg.length < sizeof table ? wdg.length : sizeof table;
-          for (uint32_t i = 0; i < size; ++i) table[i] = wdg.bytes[i];
-        }
-        for (uint32_t at = 0; at + kWdgEntryBytes <= size; at += kWdgEntryBytes) {
-          bool same = true;
-          for (uint32_t i = 0; i < 16; ++i) same = same && table[at + i] == kDellEventGuid[i];
-          if (same && (table[at + 19] & kWdgFlagEvent)) {
-            devices_[count_].node = c;
-            devices_[count_].notify_id = table[at + 16];
-            ++count_;
-            break;
-          }
-        }
-      }
-      if (depth < 32) stack[depth++] = c;
-    }
+  constexpr WmiGuid kEvent = wmi_guid("9DBB5994-A997-11DA-B012-B622A1EF5492");
+  for (uint32_t i = 0; i < wmi_.block_count() && count_ < kMaxDevices; ++i) {
+    const WmiBlock& b = wmi_.block(i);
+    if (!(b.guid == kEvent) || !(b.flags & WmiBlock::kEvent)) continue;
+    (void)wmi_.enable_event(b);
+    devices_[count_++] = &b;
   }
   return count_;
 }
@@ -126,26 +96,23 @@ void DellWmiHotkeys::on_notify(acpi::Node* device, uint32_t value) {
   uint8_t keys[8];
   uint32_t n = 0;
   {
-    kernel::ScopedRecursiveMutex guard(vm_.mutex());     // _WED's buffer is copied before anything else can evaluate
-    for (uint32_t d = 0; d < count_ && n == 0; ++d) {
-      if (devices_[d].node != device || devices_[d].notify_id != value) continue;
-      acpi::Node* wed = vm_.find("_WED", device);
-      if (!wed || vm_.parent(wed) != device) return;
-      acpi::Value argument;
-      argument.kind = acpi::ValueKind::Integer;
-      argument.integer = value;
+    acpi::AmlInterpreter& vm = wmi_.interpreter();
+    kernel::ScopedRecursiveMutex guard(vm.mutex());     // _WED's buffer is copied before anything else can evaluate
+    for (uint32_t d = 0; d < count_; ++d) {
+      if (!AcpiWmi::is_event(*devices_[d], device, value)) continue;
       acpi::Value result;
       uint8_t copy[128];
-      if (!vm_.evaluate(wed, &argument, 1, &result) || result.kind != acpi::ValueKind::Buffer || !result.bytes) return;
+      if (!wmi_.event_data(*devices_[d], &result) || result.kind != acpi::ValueKind::Buffer || !result.bytes) return;
       const uint32_t size = result.length < sizeof copy ? result.length : sizeof copy;
-      for (uint32_t i = 0; i < size; ++i) copy[i] = result.bytes[i];
+      (void)ByteView(copy, size).copy_from(ConstByteView(result.bytes, size));
       n = dell_wmi_decode(ConstByteView(copy, size), keys, 8);
       break;
     }
   }
   for (uint32_t i = 0; i < n; ++i) {                      // (the keys are acted on without the interpreter held: they post notices and change the brightness)
     if (!brightness_ && (keys[i] == key::kBrightnessUp || keys[i] == key::kBrightnessDown)) continue;
-    sink_(context_, keys[i]);
+    if (keys[i] == kDellMicMute) continue;               // (the firmware has muted the microphone already)
+    platform_key_tap(sink_, context_, keys[i]);
   }
 }
 
