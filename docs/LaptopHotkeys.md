@@ -41,16 +41,32 @@ Each driver follows Linux in what it drops:
 Acer has no driver. The keys of `acer-wmi.c` that mean something here (volume, media and brightness) are the ones Linux marks
 `KE_IGNORE`, because the keyboard controller sends them too.
 
+## Battery charge limits
+
+`LaptopChargeLimit` (`src/Hardware/Platform/Laptop/LaptopChargeLimit.hpp`) stops charging before the battery is full, as Linux's
+`thinkpad_acpi.c`, `ideapad-laptop.c` and `asus-wmi.c` do. The limit is kept in the system settings ("power" / "battery_charge_limit",
+the same setting as the Framework EC's). It is given to the firmware again at every start, because some firmware forgets it on a power
+cycle. The boot log shows the control that was found and what it is set to.
+
+| Machines | How | Limit |
+|---|---|---|
+| ThinkPad (HKEY) | `BCSG` / `BCSS` stop threshold per battery (1 primary, 2 secondary when `BCTG` bit 9 says the batteries are addressed one by one). The value is read back, and read again after 500 ms if needed. A start threshold (`BCTG` / `BCCS`) at or above the new stop is set back to 0. | 20-100 % |
+| IdeaPad, Yoga, Legion (VPC2004) | `GBMD` bit 5 reads conservation mode, `SBMC(3)` / `SBMC(5)` turn it on and off. Rapid charge (`SBMC(8)`) is turned off first, because the two cannot be on together. | On below 100 %. The firmware chooses the level (60-80 %). |
+| ASUS (management WMI) | `DEVS(0x00120057, percent)` must answer 1. It is used only when `DSTS` (`DCTS` where the WMI `_UID` is "ASUSWMI") of RSOC has the presence bit. | 20-100 %. The firmware cannot be read back, so the last value set is reported. |
+
+The 20 % floor is the system's own, the same as the Framework EC's.
+
 ## Not done
 
 - **Hardware.** No driver has run on a real machine. Each one is checked only against firmware tables in `LaptopHotkeysTest`, which are
   written to behave as Linux expects the vendor's firmware to behave.
 - **Unused keys.** The keys listed above as having no use are not reported. They need a component that acts on them, such as a radio
   kill switch, a touchpad toggle, a keyboard-backlight control or a tablet mode.
-- **Other vendor features.** Vendor features other than hotkeys are not implemented. These include battery charge limits (ThinkPad
-  BCCS / BCSS, IdeaPad conservation mode, ASUS `DEVID_RSOC`), fan and performance profiles, keyboard backlight, and the IdeaPad WMI key
-  GUIDs.
+- **Other vendor features.** Fan and performance profiles, keyboard backlight, ThinkPad force-discharge / inhibit-charge, IdeaPad rapid
+  charge as a setting of its own, and the IdeaPad WMI key GUIDs are not implemented.
+- **Charge limit setting.** No settings window changes the limit yet. It is kept in, and restored from, the system settings, as the
+  Framework one is.
 - **Sleep.** Wakeup mode (the power button waking the machine from S0ix) does not apply, because these devices are not armed for sleep.
 
-Tests: `LaptopHotkeysTest` covers each driver against a DSDT that acts like the vendor's firmware, `_WDG` parsing with every cut and every
+Tests: `LaptopHotkeysTest` covers each driver and each charge limit against a DSDT that acts like the vendor's firmware, `_WDG` parsing with every cut and every
 bit flipped, and the keyboard. `AcpiEventsTest` covers the Dell decoder.

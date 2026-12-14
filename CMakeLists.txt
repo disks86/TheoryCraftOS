@@ -1022,6 +1022,7 @@ add_executable(BOOTX64
   src/Hardware/Platform/Laptop/AsusWmi.cpp
   src/Hardware/Platform/Laptop/HpWmi.cpp
   src/Hardware/Platform/Laptop/IntelHid.cpp
+  src/Hardware/Platform/Laptop/LaptopChargeLimit.cpp
   src/Hardware/Platform/Laptop/LaptopHotkeys.cpp
   src/Hardware/Platform/Laptop/LenovoHotkeys.cpp
   src/Hardware/Platform/Laptop/PlatformHotkeys.cpp
