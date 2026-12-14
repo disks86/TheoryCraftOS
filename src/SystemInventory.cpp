@@ -139,6 +139,14 @@ void SystemInventory::collect(desktop::HardwareList* list) {
         add(list, HardwareGroup::Bluetooth, a->name(), i, false, true);
       }
   }
+  // The battery: one entry (the firmware reports the batteries together), its charge as the detail.
+  if (desktop::IBatterySettings* battery = this->battery()) {
+    const desktop::TaskBattery status = battery->status();
+    if (status.present) {
+      if (!desktop::battery_charge_text(status, &scratch_) || scratch_.empty()) scratch_.assign("charge not known");
+      add(list, HardwareGroup::Batteries, "Battery", 0);
+    }
+  }
   if (audio_) {
     for (uint32_t i = 0; i < audio_->count(); ++i)
       if (hardware::IAudioDevice* d = audio_->at(i)) {

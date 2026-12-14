@@ -854,6 +854,9 @@ add_executable(BOOTX64
   src/Desktop/TransferSites.cpp
   src/Desktop/SiteManager.cpp
   src/Desktop/VpnTrayIcon.cpp
+  src/Desktop/BatteryStatus.cpp
+  src/Desktop/BatteryTrayIcon.cpp
+  src/Desktop/BatterySettings.cpp
   src/Desktop/VpnFields.cpp
   src/Desktop/VpnProfileDialog.cpp
   src/Desktop/VpnConnections.cpp
@@ -907,6 +910,7 @@ add_executable(BOOTX64
   src/Desktop/CubeSpirvTranslator.c
   src/Desktop/GlCubeRenderer.cpp
   src/SystemMonitor.cpp
+  src/SystemBattery.cpp
   src/SystemInventory.cpp
   src/SystemDeviceDetails.cpp
   src/SystemNetworkDetails.cpp
@@ -1031,6 +1035,7 @@ add_executable(BOOTX64
   src/Hardware/Platform/Laptop/HpWmi.cpp
   src/Hardware/Platform/Laptop/IntelHid.cpp
   src/Hardware/Platform/Laptop/LaptopChargeLimit.cpp
+  src/Hardware/Battery/ChargeLimitControls.cpp
   src/Hardware/Platform/Laptop/LaptopHotkeys.cpp
   src/Hardware/Platform/Laptop/LenovoHotkeys.cpp
   src/Hardware/Platform/Laptop/PlatformHotkeys.cpp

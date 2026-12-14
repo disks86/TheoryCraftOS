@@ -20,6 +20,7 @@
 // network, audio, MIDI, input, USB, printer and camera devices, and every device found on the PCI bus. Each source is optional (nullptr: that group
 // is left out). refresh() looks at them all again - hot-plugged devices appear and go - and says whether the list changed. The sources must outlive it.
 #pragma once
+#include "Desktop/BatteryStatus.hpp"
 #include "Desktop/DeviceDetails.hpp"
 #include "Desktop/HardwareInventory.hpp"
 #include "Utility/String.hpp"
@@ -65,6 +66,8 @@ class SystemInventory final : public desktop::IHardwareInventory, public desktop
   void set_cameras(hardware::SystemCameras* cameras) { cameras_ = cameras; }
   void set_pci(hardware::IPciBus* pci) { pci_ = pci; }
   void set_bluetooth(hardware::IBluetoothManager* bluetooth) { bluetooth_ = bluetooth; }
+  // The battery and its charge limit (SystemBattery), listed under Batteries while one is present.
+  void set_battery(desktop::IBatterySettings* battery) { __atomic_store_n(&battery_, battery, __ATOMIC_RELEASE); }
   // (set later than the others, when the ACPI devices are known, while the desktop may already be listing: stored atomically)
   void set_usb_type_c(hardware::IUsbTypeC* type_c) { __atomic_store_n(&usb_type_c_, type_c, __ATOMIC_RELEASE); }
 
@@ -95,5 +98,7 @@ class SystemInventory final : public desktop::IHardwareInventory, public desktop
   hardware::IPciBus* pci_ = nullptr;
   hardware::IBluetoothManager* bluetooth_ = nullptr;
   hardware::IUsbTypeC* usb_type_c_ = nullptr;
+  desktop::IBatterySettings* battery_ = nullptr;
+  desktop::IBatterySettings* battery() const { return __atomic_load_n(&battery_, __ATOMIC_ACQUIRE); }
   hardware::IUsbTypeC* usb_type_c() const { return __atomic_load_n(&usb_type_c_, __ATOMIC_ACQUIRE); }
 };
