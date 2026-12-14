@@ -308,7 +308,7 @@ static void ui_guide_transfer() {
       c.set_access(&access);
       c.set_file_system(&fs);
       CHECK(mgr.add_window(&c));
-      w.layout();
+      layout_checked(w);
       w.render();
       MenuBar& bar = c.menu_bar();
       String cell(a);

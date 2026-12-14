@@ -24,7 +24,7 @@
 namespace gui {
 
 namespace {
-constexpr int32_t kIconSize = 32, kLineHeight = 22, kButtonHeight = 28, kFrameOverhead = 56 + 10;
+constexpr int32_t kBadgeSize = 32, kLineHeight = 22, kCommandHeight = Painter::kControlHeight, kFrameOverhead = 56 + 10;
 }
 
 void NoticeIcon::paint(Painter& painter) {
@@ -36,8 +36,8 @@ void NoticeIcon::paint(Painter& painter) {
     case NoticeKind::Warning: fill = t.warning; ink = t.warning_text; glyph = "!"; break;
     default: fill = t.information; ink = t.information_text; glyph = "i"; break;
   }
-  const int32_t x = (static_cast<int32_t>(bounds_.width) - kIconSize) / 2, y = 0;
-  const Rect2D badge{x, y, static_cast<uint32_t>(kIconSize), static_cast<uint32_t>(kIconSize)};
+  const int32_t x = (static_cast<int32_t>(bounds_.width) - kBadgeSize) / 2, y = 0;
+  const Rect2D badge{x, y, static_cast<uint32_t>(kBadgeSize), static_cast<uint32_t>(kBadgeSize)};
   painter.fill(badge, fill);
   painter.outline(badge, painter.theme().text);
   painter.text_centered(badge, glyph, ink);
@@ -56,7 +56,7 @@ NoticeDialog::NoticeDialog(allocators::IAllocator& allocator)
   top_.set_style(PanelStyle::Transparent);
   top_.set_dock(DockStyle::Top);
   icon_.set_dock(DockStyle::Left);
-  icon_.set_size(kIconSize + 12, 0);
+  icon_.set_size(kBadgeSize + 12, 0);
   for (Label& line : lines_) {
     line.set_dock(DockStyle::Top);
     line.set_size(0, kLineHeight);
@@ -66,7 +66,7 @@ NoticeDialog::NoticeDialog(allocators::IAllocator& allocator)
 
   buttons_.set_style(PanelStyle::Transparent);
   buttons_.set_dock(DockStyle::Bottom);
-  buttons_.set_size(0, kButtonHeight);
+  buttons_.set_size(0, kCommandHeight);
   gap_.set_style(PanelStyle::Transparent);
   gap_.set_dock(DockStyle::Fill);
   ok_.set_dock(DockStyle::Right);
@@ -228,9 +228,9 @@ void NoticeDialog::arrange(WindowManager& manager) {
   copy_bar_.set_visible(open);
   top_.set_size(0, shown_lines_ * kLineHeight);
   buttons_.set_dock(has_details_ ? DockStyle::Top : DockStyle::Bottom);
-  copy_bar_.set_size(0, open ? kButtonHeight + 6 : 0);
-  int32_t h = kFrameOverhead + shown_lines_ * kLineHeight + kButtonHeight + 8;
-  if (open) h += kDetailsHeight + kButtonHeight + 12;
+  copy_bar_.set_size(0, open ? kCommandHeight + 6 : 0);
+  int32_t h = kFrameOverhead + shown_lines_ * kLineHeight + kCommandHeight + 8;
+  if (open) h += kDetailsHeight + kCommandHeight + 12;
   else if (has_details_) h += 6;
   const int32_t w = has_details_ ? kWideWidth : kWidth;
   const int32_t area_w = static_cast<int32_t>(manager.dialog_area().width), area_h = static_cast<int32_t>(manager.dialog_area().height);

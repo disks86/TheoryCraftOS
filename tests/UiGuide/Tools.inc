@@ -142,7 +142,7 @@ static void ui_guide_tools() {
     w.add(&mgr);
     desktop::Calculator c(a);
     CHECK(mgr.add_window(&c));
-    w.layout();
+    layout_checked(w);
     w.render();
     CHECK(c.title().equals("Calculator"));
     CHECK(standard_menu_order(c.menu_bar()) && menus_have_access_keys(c, c.menu_bar()) && help_menu_ends_in_about(c.menu_bar(), "Calculator"));
@@ -221,7 +221,7 @@ static void ui_guide_tools() {
     desktop::Todo t(a);
     t.set_store(&store);
     CHECK(mgr.add_window(&t));
-    w.layout();
+    layout_checked(w);
     w.render();
     // Nothing to add, save, complete or delete yet: the buttons are disabled (not left to answer with a message).
     CHECK(!t.add_button().enabled() && !t.save_button().enabled() && !t.done_button().enabled() && !t.delete_button().enabled() && !t.clear_button().enabled());
@@ -296,7 +296,7 @@ static void ui_guide_tools() {
     desktop::Calendar c(a);
     c.set_store(&store);
     CHECK(mgr.add_window(&c));
-    w.layout();
+    layout_checked(w);
     c.select_date({2026, 11, 14});   // a Saturday
     w.render();
     // The month from the keyboard: arrows by day and week, Home and End to the ends of the week, Page Up / Down by month.
@@ -379,7 +379,7 @@ static void ui_guide_tools() {
     t.set_file_system(&fs);
     t.set_notices(&notices);
     CHECK(mgr.add_window(&t));
-    w.layout();
+    layout_checked(w);
     w.render();
     MenuBar& bar = t.menu_bar();
     CHECK(standard_menu_order(bar) && menus_have_access_keys(t, bar) && help_menu_ends_in_about(bar, "Terminal"));
@@ -426,7 +426,7 @@ static void ui_guide_tools() {
     desktop::Terminal second(a);
     second.set_file_system(&fs);
     CHECK(mgr.add_window(&second));
-    w.layout();
+    layout_checked(w);
     CHECK(choose(w, second.menu_bar(), "File", "Exit") && !second.manager() && !second.question().showing());
   }
   CHECK(a.live == 0);
@@ -450,7 +450,7 @@ static void ui_guide_tools() {
       mp.set_services(&mixer, nullptr, nullptr);
       mp.set_file_system(&fs);
       CHECK(mgr.add_window(&mp));
-      w.layout();
+      layout_checked(w);
       w.render();
       MenuBar& bar = mp.menu_bar();
       CHECK(mp.title().equals("Media Player"));
@@ -503,7 +503,7 @@ static void ui_guide_tools() {
       tools_look_through(w, bar);
       CHECK(bar.find_item("Playback", "Play") && !bar.find_item("Playback", "Pause"));
       CHECK(choose(w, bar, "Playback", "Play") && mp.playing());
-      w.layout();   // (the player's bar came with the file)
+      layout_checked(w);   // (the player's bar came with the file)
       const Point at = center(mp.audio_control()->position_label());
       right_click(w, at.x, at.y);
       CHECK(w.popup() && click_popup_item(w, &mp.playback_menu().menu(), "Pause") && !mp.playing());
@@ -538,7 +538,7 @@ static void ui_guide_tools() {
     desktop::VideoViewer v(a);
     v.set_sources(&sources);
     CHECK(mgr.add_window(&v));
-    w.layout();
+    layout_checked(w);
     w.render();
     // With no source the line says so in a sentence, and what to do; the title is the program's name.
     v.update(1);
@@ -569,7 +569,7 @@ static void ui_guide_tools() {
     w.add(&mgr);
     desktop::PictureInPictureWindow pip(a);
     CHECK(pip.open(mgr, nullptr, 0, 320, 180));
-    w.layout();
+    layout_checked(w);
     w.render();
     // A palette: a title, only a Close button, no entry on the task bar.
     CHECK(pip.title().equals("Picture-in-Picture") && !pip.minimize_enabled() && !pip.maximize_enabled() && pip.close_enabled() && !pip.in_taskbar());
@@ -592,7 +592,7 @@ static void ui_guide_tools() {
     w.add(&mgr);
     desktop::Graphics3DTest test(a);
     CHECK(mgr.add_window(&test));
-    w.layout();
+    layout_checked(w);
     w.render();
     CHECK(test.title().equals("3D Test"));
     // With nothing to draw with, the view says so in the interface's colours: none of the old fixed ones (red text on the scene's dark blue).

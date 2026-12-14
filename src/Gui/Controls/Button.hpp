@@ -42,6 +42,16 @@ class Button : public Control {
   bool is_default() const { return default_; }
 
   bool focusable() const override { return true; }
+  // The label, with room for the bevel and the focus frame around it.
+  Size minimum_size() const override { return minimum_size_for(text_.view()); }
+  static Size minimum_size_for(StringView text) { return {Painter::text_width(text) + 2 * (Painter::kFocusInset + 1), Painter::kTextControlMinHeight}; }
+  // The size a layout should give a button with this label: the standard control height, and the label with a margin each side.
+  static Size standard_size_for(StringView text) {
+    const int32_t wide = Painter::text_width(text) + 2 * 3 * Painter::kGlyphWidth / 2;
+    return {wide > kStandardWidth ? wide : kStandardWidth, Painter::kControlHeight};
+  }
+  // The least width of a command button (37.5 units, as wide as "Cancel" with its margins).
+  static constexpr int32_t kStandardWidth = 75;
   void paint(Painter& painter) override;
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_move(const MouseArgs& args) override;
@@ -51,7 +61,7 @@ class Button : public Control {
   void access_activate(uint32_t label) override;
 
  protected:
-  Size default_size() const override { return {Painter::text_width(text_.view()) + 24, 24}; }
+  Size default_size() const override { return standard_size_for(text_.view()); }
   StringView access_text() const override {
     return text_.view().equals("OK") || text_.view().equals("Cancel") ? StringView() : text_.view();
   }

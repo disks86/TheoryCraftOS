@@ -309,7 +309,7 @@ static void ui_guide_shell() {
       desktop::DesktopSurface surface(a);
       surface.set_dock(DockStyle::Fill);
       w.add(&surface);
-      w.layout();
+      layout_checked(w);
       w.render();
       uint32_t marks = 0, others = 0;
       for (int32_t y = 0; y < 200; ++y)

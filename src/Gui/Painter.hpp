@@ -30,6 +30,14 @@ namespace gui {
 class Painter {
  public:
   static constexpr int32_t kGlyphWidth = 8, kGlyphHeight = 16;
+  // Layout units (docs/UserInterfaceGuidelines.md section 12): a quarter of the character width across, an eighth of the line height down.
+  static constexpr int32_t kUnitX = kGlyphWidth / 4, kUnitY = kGlyphHeight / 8;
+  // The height of a single-line control (button, text box, drop-down): 14 units.
+  static constexpr int32_t kControlHeight = 14 * kUnitY;
+  // The least height of a bevelled control with a line of text and a focus frame inside. On each side of the text: the 2-pixel bevel, a
+  // pixel, the dotted focus frame (kFocusInset pixels in) and a pixel between that frame and the text.
+  static constexpr int32_t kFocusInset = 3;
+  static constexpr int32_t kTextControlMinHeight = kGlyphHeight + 2 * (kFocusInset + 1);
 
   Painter(graphics::IRenderer2D& renderer, const Theme& theme);
 

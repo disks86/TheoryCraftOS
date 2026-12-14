@@ -38,9 +38,11 @@ class ProgressBar : public Control {
   // 0..100
   uint32_t percent() const { return maximum_ ? static_cast<uint32_t>(value_ * 100 / maximum_) : 0; }
   void paint(Painter& painter) override;
+  // Room inside the sunken edge for the widest label, "100%".
+  Size minimum_size() const override { return {Painter::text_width("100%") + 4, Painter::kGlyphHeight + 4}; }
 
  protected:
-  Size default_size() const override { return {120, 20}; }
+  Size default_size() const override { return {120, Painter::kGlyphHeight + 8}; }
 
  private:
   void clamp() { if (value_ > maximum_) value_ = maximum_; }
