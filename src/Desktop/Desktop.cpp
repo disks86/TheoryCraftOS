@@ -96,6 +96,10 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       notification_log_(allocator),
       vpn_connections_(allocator),
       tray_tip_(allocator),
+      battery_icon_(allocator),
+      battery_menu_(allocator),
+      battery_settings_(allocator),
+      battery_confirm_dialog_(allocator),
       database_url_(allocator),
       extra_explorers_(allocator),
       extra_notepads_(allocator),
@@ -178,6 +182,17 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   padlock.set_visible(false);
   padlock.on_hint_changed(Handler::immediate(&Desktop::on_vpn_hint, this));
   tray_.add(&padlock);
+  // The battery, right of the padlock (hidden until there is one: set_battery()). Its menu is the battery's menu in the computer manager.
+  battery_icon_.set_dock(DockStyle::Left);
+  battery_icon_.set_size(BatteryTrayIcon::kWidth, 0);
+  battery_icon_.set_visible(false);
+  battery_icon_.on_hint_changed(Handler::immediate(&Desktop::on_battery_hint, this));
+  battery_icon_.on_click({&Desktop::on_battery_settings, this});
+  battery_menu_.add_item("Battery Settings", {&Desktop::on_battery_settings, this});
+  battery_menu_.add_separator();
+  battery_menu_.add_item("Properties", {&Desktop::on_battery_properties, this});
+  battery_icon_.set_context_menu(&battery_menu_);
+  tray_.add(&battery_icon_);
   // RemoteApp programs' notification icons, left of the padlock (each connection's hidden while it has none).
   remote_apps_.add_to_tray(tray_, Handler::immediate(&Desktop::on_remote_tray_hint, this));
   tray_.add(&clock_);   // Fill goes last
@@ -276,6 +291,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   computer_manager_.on_open_wireless_properties({&Desktop::on_wireless_properties, this});
   computer_manager_.on_open_device_properties({&Desktop::on_device_properties, this});
   computer_manager_.on_open_bluetooth_properties({&Desktop::on_bluetooth_properties, this});
+  computer_manager_.on_open_battery_settings({&Desktop::on_battery_settings, this});
+  battery_settings_.set_confirm_dialog(&battery_confirm_dialog_);
   computer_manager_.set_notices(&notice_dialog_);   // (About Computer Manager)
   app_manager_.set_notices(&notice_dialog_);        // (About App Manager, and a job that failed)
   // Properties in the print dialog: the property sheet of the printer chosen there. The print dialog is modal, so the sheet is shown modal on top of
@@ -1603,7 +1620,7 @@ void Desktop::open_notifications() {
 void Desktop::on_notifications(void* self, Control&) { static_cast<Desktop*>(self)->open_notifications(); }
 
 int32_t Desktop::tray_width() const {
-  return 180 + notify_width_ + (vpn_connections_.vpn() ? VpnTrayIcon::kWidth : 0) + remote_apps_.tray_width();
+  return 180 + notify_width_ + (vpn_connections_.vpn() ? VpnTrayIcon::kWidth : 0) + (battery_shown_ ? BatteryTrayIcon::kWidth : 0) + remote_apps_.tray_width();
 }
 
 void Desktop::set_vpn(network::vpn::IVpnControl* vpn) {
@@ -1612,6 +1629,59 @@ void Desktop::set_vpn(network::vpn::IVpnControl* vpn) {
     tray_.set_size(tray_width(), 0);
     window_.layout();
   });
+}
+
+void Desktop::set_battery(IBatterySettings* battery) {
+  battery_settings_.set_battery(battery);   // (reads the firmware: not under the window's lock)
+  battery_ = battery;
+  battery_limit_second_ = polled_battery_second_ = ~0ull;
+  poll_battery();
+}
+
+// The icon follows the battery: shown while one is present, filled as far as it is charged. The charge limit (for the tooltip) is read
+// less often, and at once while Battery Settings is open (it may just have been changed there).
+void Desktop::poll_battery() {
+  IBatterySettings* battery = battery_;
+  const TaskBattery status = battery ? battery->status() : TaskBattery();
+  const uint64_t second = polled_battery_second_ == ~0ull ? 0 : polled_battery_second_;
+  const bool settings_open = battery_settings_.manager() != nullptr;
+  if (battery && (battery_limit_second_ == ~0ull || settings_open || battery_settings_were_open_ || second - battery_limit_second_ >= 60)) {
+    battery_limit_ = battery->charge_limit();   // (once more after the window closed: OK may have just applied a limit)
+    battery_limit_second_ = second;
+  }
+  battery_settings_were_open_ = settings_open;
+  if (!battery) battery_limit_ = BatteryChargeLimit();
+  battery_icon_.set_status(status, battery_limit_);
+  if (status.present == battery_shown_) return;
+  window_.locked([&] {
+    battery_shown_ = status.present;
+    battery_icon_.set_visible(status.present);
+    if (!status.present) tray_tip_.hide();
+    tray_.set_size(tray_width(), 0);
+    window_.layout();
+  });
+}
+
+void Desktop::open_battery_settings() {
+  if (!battery_settings_.manager()) battery_settings_.reload();   // (one that is open keeps what was chosen in it)
+  window_.locked([&] {
+    if (battery_settings_.manager()) battery_settings_.activate();
+    else windows_.add_window(&battery_settings_);
+  });
+}
+void Desktop::on_battery_settings(void* self, Control&) { static_cast<Desktop*>(self)->open_battery_settings(); }
+void Desktop::on_battery_properties(void* self, Control&) { static_cast<Desktop*>(self)->open_device_properties(HardwareGroup::Batteries, 0); }
+
+// The battery's tooltip: above its icon while the pointer is on it or it has the keyboard, following what it says.
+void Desktop::on_battery_hint(void* self, Control&) {
+  auto* d = static_cast<Desktop*>(self);
+  BatteryTrayIcon& icon = d->battery_icon_;
+  if (!icon.wants_hint() || !icon.visible() || icon.hint().empty() || !d->tray_tip_.set_text(icon.hint())) {
+    d->tray_tip_.hide();
+    return;
+  }
+  const int32_t x = d->taskbar_.bounds().x + d->tray_.bounds().x + icon.bounds().x - d->surface_.bounds().x;
+  d->tray_tip_.show_at(x, static_cast<int32_t>(d->surface_.bounds().height));
 }
 
 void Desktop::open_vpn_connections() {
@@ -1842,6 +1912,7 @@ Desktop::~Desktop() {
   vpn_connections_.set_vpn(nullptr);   // (the VPN's questions go unanswered from here on)
   // (they are members that go before the panels holding them)
   static_cast<void>(tray_.remove(&vpn_connections_.tray_icon()));
+  static_cast<void>(tray_.remove(&battery_icon_));
   remote_apps_.remove_from_tray(tray_);
   static_cast<void>(surface_.remove(&tray_tip_));
 }
@@ -1986,6 +2057,11 @@ void Desktop::pump(uint64_t uptime_us) {
     if (network_properties_.manager()) network_properties_.update();
     if (wireless_properties_.manager()) wireless_properties_.update();
     if (device_properties_.manager()) device_properties_.update();
+    if (battery_settings_.manager()) battery_settings_.update();
+    if (battery_ && (polled_battery_second_ == ~0ull || second - polled_battery_second_ >= 5)) {   // (a few reads of the embedded controller)
+      polled_battery_second_ = second;
+      poll_battery();
+    }
     display_settings_.tick();
     if (computer_manager_.manager()) computer_manager_.update(uptime_us);
     DateTime now;

@@ -96,6 +96,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
       device_menu_(allocator),
       monitor_menu_(allocator),
       bluetooth_menu_(allocator),
+      battery_menu_(allocator),
       hardware_info_(allocator),
       cpu_meter_(allocator),
       memory_meter_(allocator),
@@ -137,6 +138,7 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
     menu_display_item_ = device->add_item("Display Settings", {&ComputerManager::on_display_settings_item, this});
     menu_wireless_item_ = device->add_item("Wi-Fi Networks", {&ComputerManager::on_wireless_item, this});
     menu_bluetooth_item_ = device->add_item("Bluetooth Devices", {&ComputerManager::on_bluetooth_item, this});
+    menu_battery_item_ = device->add_item("Battery Settings", {&ComputerManager::on_battery_item, this});
     device->add_separator();
     menu_properties_item_ = device->add_item("Properties", {&ComputerManager::on_any_properties, this}, "Alt+Enter");
   }
@@ -243,6 +245,9 @@ ComputerManager::ComputerManager(allocators::IAllocator& allocator)
   bluetooth_settings_item_ = bluetooth_menu_.add_item("Bluetooth Devices", {&ComputerManager::on_bluetooth_item, this});
   bluetooth_menu_.add_separator();
   bluetooth_properties_item_ = bluetooth_menu_.add_item("Properties", {&ComputerManager::on_device_item, this});
+  battery_settings_item_ = battery_menu_.add_item("Battery Settings", {&ComputerManager::on_battery_item, this});
+  battery_menu_.add_separator();
+  battery_properties_item_ = battery_menu_.add_item("Properties", {&ComputerManager::on_device_item, this});
   hardware_page_.add(&hardware_info_);
   hardware_page_.add(&tree_);
 
@@ -289,6 +294,7 @@ void ComputerManager::update_commands() {
   if (menu_display_item_) menu_display_item_->set_enabled(displays_group || (device && e.group == HardwareGroup::Displays));
   if (menu_wireless_item_) menu_wireless_item_->set_enabled(device && e.group == HardwareGroup::Network && e.wireless);
   if (menu_bluetooth_item_) menu_bluetooth_item_->set_enabled(device && e.group == HardwareGroup::Bluetooth && e.bluetooth);
+  if (menu_battery_item_) menu_battery_item_->set_enabled(device && e.group == HardwareGroup::Batteries);
   if (menu_properties_item_) menu_properties_item_->set_enabled(device);
 }
 
@@ -387,6 +393,14 @@ void ComputerManager::on_bluetooth_item(void* self, Control&) {
   if (!t->selected_adapter(&t->properties_adapter_)) return;
   t->fire(t->open_bluetooth_properties_);
 }
+void ComputerManager::on_battery_item(void* self, Control&) {
+  auto* t = static_cast<ComputerManager*>(self);
+  HardwareEntry e;
+  if (!t->selected_entry(&e) || e.group != HardwareGroup::Batteries) return;
+  t->device_group_ = e.group;
+  t->properties_adapter_ = e.id;
+  t->fire(t->open_battery_settings_);
+}
 void ComputerManager::on_copy_row(void* self, Control&) { static_cast<ComputerManager*>(self)->grid_.copy_selected_row(); }
 void ComputerManager::on_grid_menu_opening(void* self, Control&) {
   auto* t = static_cast<ComputerManager*>(self);
@@ -447,10 +461,11 @@ void ComputerManager::rebuild_hardware() {
       }
       const int32_t device = tree_.add_node(node, e.name, i, g == static_cast<uint32_t>(HardwareGroup::Storage) ? ItemIcon::Drive : ItemIcon::File);
       if (device < 0) continue;
-      // Every device has Properties. A network adapter's is its own window (and a Wi-Fi adapter has Wi-Fi Properties too); a Bluetooth adapter also has Bluetooth Settings; a display also leads
+      // Every device has Properties. A network adapter's is its own window (and a Wi-Fi adapter has Wi-Fi Properties too); a Bluetooth adapter also has Bluetooth Settings; a battery Battery Settings; a display also leads
       // to Display Settings; all the others share the generic one, whatever their driver.
       if (g == static_cast<uint32_t>(HardwareGroup::Network)) tree_.set_node_menu(device, e.wireless ? &wireless_menu_ : &adapter_menu_);
       else if (g == static_cast<uint32_t>(HardwareGroup::Bluetooth) && e.bluetooth) tree_.set_node_menu(device, &bluetooth_menu_);
+      else if (g == static_cast<uint32_t>(HardwareGroup::Batteries)) tree_.set_node_menu(device, &battery_menu_);
       else tree_.set_node_menu(device, g == static_cast<uint32_t>(HardwareGroup::Displays) ? &monitor_menu_ : &device_menu_);
     }
     if (node < 0) continue;
@@ -681,14 +696,7 @@ void ComputerManager::update(uint64_t now_us) {
   } else {
     const int32_t percent = battery.percent > 100 ? 100 : battery.percent;
     battery_row_.meter.set_level(percent);
-    String level(allocator());
-    level.append_uint(static_cast<uint64_t>(percent));
-    const char* pattern = battery.state == ChargeState::Charging      ? "%1% - Charging"
-                          : battery.state == ChargeState::Discharging ? "%1% - Discharging"
-                          : battery.state == ChargeState::Full        ? "%1% - Full"
-                          : battery.state == ChargeState::NotCharging ? "%1% - Not charging"
-                                                                      : "%1%";
-    format_message(&text, pattern, level.view());
+    (void)battery_charge_text(battery, &text);
     battery_row_.value.set_text(text.view());
   }
 

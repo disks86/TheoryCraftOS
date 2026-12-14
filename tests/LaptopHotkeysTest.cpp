@@ -21,6 +21,7 @@
 #include <utility>
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Hardware/Platform/Laptop/LaptopChargeLimit.hpp"
+#include "SystemBattery.hpp"
 #include "Hardware/Platform/Laptop/LaptopHotkeys.hpp"
 
 #include "AcpiTestSupport.hpp"
@@ -599,6 +600,63 @@ static void test_laptop_charge_limit() {
   CHECK(!nothing.initialize() && !nothing.control());
 }
 
+// The desktop's battery: the charge from the reader, the limit from the firmware, and the store keeps what the firmware took.
+struct MemoryStore final : IChargeLimitStore {
+  Optional<uint8_t> kept;
+  int stores = 0;
+  Optional<uint8_t> load() override { return kept; }
+  bool store(uint8_t percent) override { ++stores; kept = percent; return true; }
+};
+
+static void test_system_battery() {
+  MemoryStore store;
+  SystemBattery none(store);
+  CHECK(!none.status().present && !none.charge_limit().available && !none.set_charge_limit(80) && !none.restore());
+
+  Machine m(thinkpad_battery(false, false));
+  ThinkPadChargeLimit tp(m.vm(), nullptr);
+  CHECK(tp.initialize());
+  SystemBattery battery(store);
+  static desktop::TaskBattery reading;
+  reading.present = true;
+  reading.percent = 64;
+  reading.state = desktop::ChargeState::Discharging;
+  battery.set_status_reader([](void*) { return reading; }, nullptr);
+  battery.set_control(&tp);
+  CHECK(battery.status().present && battery.status().percent == 64);
+  desktop::BatteryChargeLimit l = battery.charge_limit();
+  CHECK(l.available && l.takes_percent && l.known && !l.limited && l.percent == 100 && l.minimum == 20 && strcmp(l.source, "ThinkPad") == 0);
+  CHECK(!battery.restore());                                                  // (nothing kept yet)
+  CHECK(battery.set_charge_limit(70) && m.value("\\_SB.HKEY.STOP") == 70 && store.kept && *store.kept == 70);
+  l = battery.charge_limit();
+  CHECK(l.known && l.limited && l.percent == 70);
+  CHECK(!battery.set_charge_limit(10) && !battery.set_charge_limit(101) && store.stores == 1);
+  // A firmware that forgot it (a power cycle): restore() gives it back.
+  CHECK(battery.set_charge_limit(100) && m.value("\\_SB.HKEY.STOP") == 0 && *store.kept == 100);
+  store.kept = static_cast<uint8_t>(60);
+  CHECK(battery.restore() && m.value("\\_SB.HKEY.STOP") == 60);
+
+  // A firmware that cannot be asked (ASUS): the last value set is what it reports.
+  Machine asus(asus_battery("ATK", 0x53545344, 0x00010000));
+  AcpiWmi wmi(asus.vm());
+  (void)wmi.scan();
+  AsusChargeLimit asus_limit(wmi);
+  CHECK(asus_limit.initialize());
+  SystemBattery asus_battery(store);
+  asus_battery.set_control(&asus_limit);
+  CHECK(!asus_battery.charge_limit().known);
+  CHECK(asus_battery.set_charge_limit(55) && asus_battery.charge_limit().known && asus_battery.charge_limit().percent == 55);
+
+  // A firmware that refuses: nothing is kept.
+  Machine lazy(thinkpad_battery(false, true));
+  ThinkPadChargeLimit lazy_tp(lazy.vm(), nullptr);
+  CHECK(lazy_tp.initialize());
+  SystemBattery refused(store);
+  refused.set_control(&lazy_tp);
+  const int before = store.stores;
+  CHECK(!refused.set_charge_limit(70) && store.stores == before);
+}
+
 int main() {
   test_wmi_parse();
   test_dell();
@@ -614,6 +672,7 @@ int main() {
   test_ideapad_charge_limit();
   test_asus_charge_limit();
   test_laptop_charge_limit();
+  test_system_battery();
   if (g_failed) {
     printf("LaptopHotkeysTest: %d FAILED\n", g_failed);
     return 1;

@@ -35,6 +35,7 @@ const char* hardware_group_name(HardwareGroup group) {
     case HardwareGroup::Printers: return "Printers";
     case HardwareGroup::Cameras: return "Cameras";
     case HardwareGroup::Bluetooth: return "Bluetooth";
+    case HardwareGroup::Batteries: return "Batteries";
     default: return "System devices";
   }
 }
