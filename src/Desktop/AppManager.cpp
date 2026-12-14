@@ -38,7 +38,9 @@ void move_list(List<T>& to, List<T>& from) {
   from.clear();
 }
 
-constexpr int32_t kGap = 6, kRowHeight = 24, kLabelHeight = 22, kButtonHeight = 26, kMenuHeight = 22;
+// The rows of controls are the standard control height, so the text inside them shows whole (docs/UserInterfaceGuidelines.md section 12).
+constexpr int32_t kGap = 6, kRowHeight = gui::Painter::kControlHeight, kLabelHeight = 22, kCommandHeight = gui::Painter::kControlHeight,
+                  kMenuHeight = 22;
 
 Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) {
   return {x, y, static_cast<uint32_t>(width > 0 ? width : 0), static_cast<uint32_t>(height > 0 ? height : 0)};
@@ -751,7 +753,9 @@ void AppManager::layout() {
   menu_.layout();
   y += kMenuHeight + kGap;
   // Search: [..........]  Show: [list]  [Refresh List]
-  const int32_t search_label = 64, show_label = 48, show_list = 150, refresh = 116;
+  // (the drop-down is as wide as its longest entry, "All applications", with the field's edges and its arrow button)
+  const int32_t search_label = 64, show_label = 48, show_list = gui::Painter::text_width("All applications") + 32,
+                refresh = gui::Button::standard_size_for(refresh_.text()).width;
   const int32_t search = width - search_label - show_label - show_list - refresh - 3 * kGap;
   int32_t x = left;
   place(search_label_, rect(x, y, search_label, kRowHeight));
@@ -764,18 +768,28 @@ void AppManager::layout() {
   x += show_list + kGap;
   place(refresh_, rect(x, y, refresh, kRowHeight));
   y += kRowHeight + kGap;
-  const int32_t below = kLabelHeight + kGap + kButtonHeight + kGap + kLabelHeight + kGap;
+  const int32_t below = kLabelHeight + kGap + kCommandHeight + kGap + kLabelHeight + kGap;
   const int32_t list_height = height - (y - top) - below;      // (the buttons below are as wide as each other)
   place(list_, rect(left, y, width, list_height > 80 ? list_height : 80));
   y += (list_height > 80 ? list_height : 80) + kGap;
   place(details_, rect(left, y, width, kLabelHeight));
   y += kLabelHeight + kGap;
-  place(install_, rect(left, y, 80, kButtonHeight));
-  place(update_, rect(left + 86, y, 80, kButtonHeight));
-  place(remove_, rect(left + 172, y, 80, kButtonHeight));
-  place(cancel_, rect(left + 258, y, 80, kButtonHeight));
-  place(progress_, rect(left + 350, y + 4, width - 350, kButtonHeight - 8));
-  y += kButtonHeight + kGap;
+  // The command buttons are as wide as each other: as wide as the widest label needs. The progress bar takes the rest of the row, as tall
+  // as the buttons.
+  gui::Button* const buttons[] = {&install_, &update_, &remove_, &cancel_};
+  int32_t button = 0;
+  for (const gui::Button* b : buttons) {
+    const int32_t wide = gui::Button::standard_size_for(b->text()).width;
+    button = wide > button ? wide : button;
+  }
+  x = left;
+  for (gui::Button* b : buttons) {
+    place(*b, rect(x, y, button, kCommandHeight));
+    x += button + kGap;
+  }
+  x += kGap;
+  place(progress_, rect(x, y, left + width - x, kCommandHeight));
+  y += kCommandHeight + kGap;
   place(status_, rect(left, y, width, kLabelHeight));
 }
 

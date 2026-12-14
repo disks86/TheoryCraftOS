@@ -50,12 +50,15 @@ class MenuButton : public Control, public MenuHost {
   void on_popup_closed(Control*) override;
   bool on_key(const KeyArgs& args) override;
 
+  // The label, with room for the bevel and the focus frame around it.
+  Size minimum_size() const override { return {Painter::text_width(text_.view()) + 2 * (Painter::kFocusInset + 1), Painter::kTextControlMinHeight}; }
+
   void switch_menu(int32_t) override {}
   void activate(MenuItem* item) override;
   void close_menu() override;
 
  protected:
-  Size default_size() const override { return {Painter::text_width(text_.view()) + 24, 24}; }
+  Size default_size() const override { return {Painter::text_width(text_.view()) + 24, Painter::kControlHeight}; }
 
  private:
   void open_menu();

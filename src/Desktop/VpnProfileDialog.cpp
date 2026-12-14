@@ -33,7 +33,8 @@ using network::vpn::VpnProfile;
 
 namespace {
 
-constexpr int32_t kPad = 12, kGap = 6, kLine = 24, kNote = 18, kLinesHeight = 58, kLabelWidth = 200, kButtonWidth = 86, kButtonHeight = 26;
+constexpr int32_t kPad = 12, kGap = 6, kLine = 24, kNote = 18, kLinesHeight = 58, kLabelWidth = 200, kCommandWidth = 86,
+                  kCommandHeight = kLine;   // (the buttons beside a field are as tall as it)
 constexpr uint32_t kMaxFileBytes = 64 * 1024;
 
 uint32_t protocol_count() { return network::vpn::kVpnProtocolCount; }
@@ -185,13 +186,13 @@ void VpnFieldPage::layout() {
     Row& r = *rows_[i];
     const VpnFieldKind kind = r.field->kind;
     const bool buttons = r.browse.visible() || r.clear.visible();
-    const int32_t buttons_width = (r.browse.visible() ? kButtonWidth + kGap : 0) + (r.clear.visible() ? kButtonWidth + kGap : 0);
+    const int32_t buttons_width = (r.browse.visible() ? kCommandWidth + kGap : 0) + (r.clear.visible() ? kCommandWidth + kGap : 0);
     const int32_t main_height = kind == VpnFieldKind::Lines || kind == VpnFieldKind::Pem ? kLinesHeight : kLine;
     r.label.set_bounds({kPad, y + 4, static_cast<uint32_t>(kLabelWidth - kGap), static_cast<uint32_t>(kNote)});
     if (kind == VpnFieldKind::SecretFile) {
       // No box: the buttons stand where the box would, and the note says what is kept.
-      r.browse.set_bounds({x, y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
-      r.clear.set_bounds({x + kButtonWidth + kGap, y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
+      r.browse.set_bounds({x, y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
+      r.clear.set_bounds({x + kCommandWidth + kGap, y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
     } else {
       int32_t main_width = right - x - (buttons ? buttons_width : 0);
       if (kind == VpnFieldKind::Number) main_width = main_width < 90 ? main_width : 90;
@@ -199,10 +200,10 @@ void VpnFieldPage::layout() {
       if (r.main) r.main->set_bounds({x, y, static_cast<uint32_t>(main_width), static_cast<uint32_t>(main_height)});
       int32_t bx = x + main_width + kGap;
       if (r.browse.visible()) {
-        r.browse.set_bounds({bx, y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
-        bx += kButtonWidth + kGap;
+        r.browse.set_bounds({bx, y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
+        bx += kCommandWidth + kGap;
       }
-      if (r.clear.visible()) r.clear.set_bounds({bx, y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
+      if (r.clear.visible()) r.clear.set_bounds({bx, y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
     }
     r.note.set_bounds({x, y + main_height + 1, static_cast<uint32_t>(right - x > 0 ? right - x : 0), static_cast<uint32_t>(kNote - 2)});
     y += r.height + kGap;
@@ -828,12 +829,12 @@ bool VpnProfileDialog::on_key(const KeyArgs& args) {
 void VpnProfileDialog::layout() {
   const Rect2D client = client_rect();
   const int32_t width = static_cast<int32_t>(client.width), height = static_cast<int32_t>(client.height);
-  const int32_t buttons_y = client.y + height - kButtonHeight;
-  tabs_.set_bounds({client.x, client.y, static_cast<uint32_t>(width), static_cast<uint32_t>(height - kButtonHeight - kGap - kNote - kGap > 0 ? height - kButtonHeight - kGap - kNote - kGap : 0)});
+  const int32_t buttons_y = client.y + height - kCommandHeight;
+  tabs_.set_bounds({client.x, client.y, static_cast<uint32_t>(width), static_cast<uint32_t>(height - kCommandHeight - kGap - kNote - kGap > 0 ? height - kCommandHeight - kGap - kNote - kGap : 0)});
   message_.set_bounds({client.x, buttons_y - kGap - kNote, static_cast<uint32_t>(width), static_cast<uint32_t>(kNote)});
   // OK, then Cancel, at the bottom right, the same width.
-  cancel_.set_bounds({client.x + width - kButtonWidth, buttons_y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
-  ok_.set_bounds({client.x + width - 2 * kButtonWidth - kGap, buttons_y, static_cast<uint32_t>(kButtonWidth), static_cast<uint32_t>(kButtonHeight)});
+  cancel_.set_bounds({client.x + width - kCommandWidth, buttons_y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
+  ok_.set_bounds({client.x + width - 2 * kCommandWidth - kGap, buttons_y, static_cast<uint32_t>(kCommandWidth), static_cast<uint32_t>(kCommandHeight)});
   const Rect2D page = tabs_.page_rect();
   advanced_.set_bounds({kPad, kPad + kNote + 4, static_cast<uint32_t>(page.width > 2 * kPad ? page.width - 2 * kPad : 0),
                         static_cast<uint32_t>(page.height > 2 * kPad + kNote + 4 ? page.height - 2 * kPad - kNote - 4 : 0)});

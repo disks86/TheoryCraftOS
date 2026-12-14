@@ -31,8 +31,8 @@ void Button::paint(Painter& painter) {
   const int32_t nudge = pressed_ ? 1 : 0;
   painter.text_centered({nudge, nudge, bounds_.width, bounds_.height}, text_.view(),
                         enabled() ? t.text : t.disabled_text, access_index(0));
-  if (focused() && bounds_.width > 8 && bounds_.height > 8)
-    painter.focus_frame({4, 4, bounds_.width - 8, bounds_.height - 8});
+  if (focused() && bounds_.width > 2 * Painter::kFocusInset && bounds_.height > 2 * Painter::kFocusInset)
+    painter.focus_frame({Painter::kFocusInset, Painter::kFocusInset, bounds_.width - 2 * Painter::kFocusInset, bounds_.height - 2 * Painter::kFocusInset});
 }
 
 void Button::on_mouse_down(const MouseArgs& args) {

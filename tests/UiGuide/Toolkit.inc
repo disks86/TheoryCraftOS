@@ -96,7 +96,7 @@ static void ui_guide_toolkit() {
     frame.add(&cancel);
     frame.add(&status);
     CHECK(mgr.add_window(&frame));
-    w.layout();
+    layout_checked(w);
     w.render();     // (painting hands out the letters)
 
     // Unique in the frame, in the order the labels appear: File, fOrmat (F is taken), file Name (F taken, then the first free consonant),
@@ -194,14 +194,14 @@ static void ui_guide_toolkit() {
           ask.decline_button().text().equals("Cancel") && ask.alternate_button().visible());
     CHECK(ask.accept_button().is_default() && !ask.alternate_button().is_default() && !ask.decline_button().is_default());
     CHECK(ask.show(mgr) && w.focus() == &ask.accept_button());
-    w.layout();
+    layout_checked(w);
     // left to right: Save, Don't Save, Cancel
     CHECK(ask.accept_button().window_origin().x < ask.alternate_button().window_origin().x &&
           ask.alternate_button().window_origin().x < ask.decline_button().window_origin().x);
     press(w, key::kEnter);
     CHECK(!ask.showing() && ask.choice() == MessageDialog::Choice::Accept && ask.accepted());
     CHECK(ask.show(mgr));
-    w.layout();
+    layout_checked(w);
     alt(w, 'd');      // Don't Save has an access key; Cancel has none (Escape is its key)
     CHECK(!ask.showing() && ask.choice() == MessageDialog::Choice::Alternate && !ask.accepted());
     CHECK(ask.show(mgr));
@@ -217,7 +217,7 @@ static void ui_guide_toolkit() {
     press(w, key::kEnter);
     CHECK(!ask.showing() && ask.choice() == MessageDialog::Choice::Decline);
     CHECK(ask.show(mgr));
-    w.layout();
+    layout_checked(w);
     alt(w, 'e');      // the action itself is still one key away
     CHECK(!ask.showing() && ask.choice() == MessageDialog::Choice::Accept);
     ask.set_texts("Trash", "Empty the trash?", "", "Empty", "Cancel");
@@ -248,7 +248,7 @@ static void ui_guide_toolkit() {
     TextEditor e(a);
     e.set_bounds({0, 0, 400, 300});
     w.add(&e);
-    w.layout();
+    layout_checked(w);
     w.set_focus(&e);
     CHECK(!e.can_undo() && !e.can_redo() && !e.undo() && !e.redo());
     type_text(w, "hello");

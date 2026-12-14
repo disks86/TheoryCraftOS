@@ -29,7 +29,7 @@ using namespace gui;
 
 namespace {
 
-constexpr int32_t kPad = 12, kLine = 24, kRow = 30, kButtonHeight = 26, kGap = 8, kListWidth = 200, kLabelWidth = 110;
+constexpr int32_t kPad = 12, kLine = 24, kRow = 30, kCommandHeight = gui::Painter::kControlHeight, kGap = 8, kListWidth = 200, kLabelWidth = 110;
 
 Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) {
   return {x, y, static_cast<uint32_t>(width > 0 ? width : 0), static_cast<uint32_t>(height > 0 ? height : 0)};
@@ -605,11 +605,11 @@ void SiteManager::layout() {
   Frame::layout();
   const Rect2D area = client_rect();
   const int32_t bottom = area.y + static_cast<int32_t>(area.height), right = area.x + static_cast<int32_t>(area.width);
-  const int32_t list_bottom = bottom - 2 * (kButtonHeight + kGap);
+  const int32_t list_bottom = bottom - 2 * (kCommandHeight + kGap);
   place(list_, rect(area.x, area.y, kListWidth, list_bottom - area.y));
   const int32_t half = (kListWidth - kGap) / 2;
-  place(new_, rect(area.x, list_bottom + kGap, half, kButtonHeight));
-  place(delete_, rect(area.x + half + kGap, list_bottom + kGap, half, kButtonHeight));
+  place(new_, rect(area.x, list_bottom + kGap, half, kCommandHeight));
+  place(delete_, rect(area.x + half + kGap, list_bottom + kGap, half, kCommandHeight));
 
   const int32_t form_x = area.x + kListWidth + kPad, field_x = form_x + kLabelWidth, field_w = right - field_x;
   int32_t y = area.y;
@@ -656,10 +656,10 @@ void SiteManager::layout() {
   y += kRow;
   place(message_, rect(form_x, y, right - form_x, kLine));
 
-  const int32_t width = 96, by = bottom - kButtonHeight;
-  place(connect_button_, rect(right - 3 * width - 2 * kGap, by, width, kButtonHeight));
-  place(ok_, rect(right - 2 * width - kGap, by, width, kButtonHeight));
-  place(cancel_, rect(right - width, by, width, kButtonHeight));
+  const int32_t width = 96, by = bottom - kCommandHeight;
+  place(connect_button_, rect(right - 3 * width - 2 * kGap, by, width, kCommandHeight));
+  place(ok_, rect(right - 2 * width - kGap, by, width, kCommandHeight));
+  place(cancel_, rect(right - width, by, width, kCommandHeight));
 }
 
 }  // namespace desktop

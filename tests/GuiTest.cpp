@@ -233,7 +233,10 @@ static void test_button_and_focus() {
     ok.set_dock(DockStyle::Top); cancel.set_dock(DockStyle::Top); name.set_dock(DockStyle::Top);
     w.add(&ok); w.add(&cancel); w.add(&name);
     w.layout();
-    CHECK(ok.bounds().height == 24 && cancel.bounds().y == 24 && name.bounds().y == 48);
+    // A docked button is the standard control height (14 layout units) and as wide as its label with margins, at least the standard width.
+    CHECK(ok.bounds().height == Painter::kControlHeight && cancel.bounds().y == Painter::kControlHeight && name.bounds().y == 2 * Painter::kControlHeight);
+    CHECK(ok.preferred_size().width == Button::kStandardWidth && ok.minimum_size().height == Painter::kTextControlMinHeight &&
+          Button::standard_size_for("Forget All Saved Passwords...").width > Button::minimum_size_for("Forget All Saved Passwords...").width);
     Counter clicks;
     ok.on_click(clicks.handler());
     click_center(w, ok);

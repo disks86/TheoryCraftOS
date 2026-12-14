@@ -440,23 +440,25 @@ static void test_dell_wmi() {
   AcpiEvents events(host, ports, alloc);
   CHECK(events.initialize(tables, 1, ConstByteView(fadt.data(), fadt.size())) && events.enable_acpi_mode() && events.enable_embedded_controller());
   std::vector<uint8_t> got;
-  auto sink = [](void* c, uint8_t k) { static_cast<std::vector<uint8_t>*>(c)->push_back(k); };
-  DellWmiHotkeys hotkeys(events.interpreter(), sink, &got, true);
+  auto sink = [](void* c, uint8_t k, bool pressed) { if (pressed) static_cast<std::vector<uint8_t>*>(c)->push_back(k); };
+  AcpiWmi wmi_bus(events.interpreter());
+  CHECK(wmi_bus.scan() == 3);                                                                          // (both devices' blocks)
+  DellWmiHotkeys hotkeys(wmi_bus, sink, &got, true);
   CHECK(hotkeys.scan() == 1);                                                                       // (the second device has no event block of Dell's)
   CHECK(events.add_listener(&hotkeys));
   host.ec_events.push_back(0x70);
   ports.raise(0x23);
   events.poll();
-  CHECK(got.size() == 3 && got[0] == K::kBrightnessDown && got[1] == kDellMicMute && got[2] == K::kBrightnessUp);
+  CHECK(got.size() == 2 && got[0] == K::kBrightnessDown && got[1] == K::kBrightnessUp);   // (the mic mute: done by the firmware, dropped)
   got.clear();
   host.ec_events.push_back(0x71);                                                                   // (another notify id: not ours)
   ports.raise(0x23);
   events.poll();
   CHECK(got.empty());
-  DellWmiHotkeys no_brightness(events.interpreter(), sink, &got, false);
+  DellWmiHotkeys no_brightness(wmi_bus, sink, &got, false);
   CHECK(no_brightness.scan() == 1);
   no_brightness.on_notify(events.interpreter().find("\\_SB.WMI0"), 0xD0);
-  CHECK(got.size() == 1 && got[0] == kDellMicMute);
+  CHECK(got.empty());
   no_brightness.on_notify(nullptr, 0xD0);
 }
 

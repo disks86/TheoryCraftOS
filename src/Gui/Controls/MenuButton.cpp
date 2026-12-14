@@ -29,8 +29,8 @@ void MenuButton::paint(Painter& painter) {
   painter.bevel(all, open_);
   const int32_t nudge = open_ ? 1 : 0;
   painter.text_centered({nudge, nudge, bounds_.width, bounds_.height}, text_.view(), enabled() ? t.text : t.disabled_text);
-  if (focused() && !open_ && bounds_.width > 8 && bounds_.height > 8)
-    painter.focus_frame({4, 4, bounds_.width - 8, bounds_.height - 8});
+  if (focused() && !open_ && bounds_.width > 2 * Painter::kFocusInset && bounds_.height > 2 * Painter::kFocusInset)
+    painter.focus_frame({Painter::kFocusInset, Painter::kFocusInset, bounds_.width - 2 * Painter::kFocusInset, bounds_.height - 2 * Painter::kFocusInset});
 }
 
 void MenuButton::open_menu() {

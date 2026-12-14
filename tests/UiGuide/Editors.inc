@@ -65,7 +65,7 @@ static void ui_guide_word_processor() {
       desktop::WordProcessor wp(a);
       wp.set_notices(&notices);
       CHECK(mgr.add_window(&wp));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = wp.menu_bar();
       // The title names the document first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
       CHECK(editors_new_title(wp.title(), "Document", "Word Processor"));
@@ -168,7 +168,7 @@ static void ui_guide_presenter() {
       desktop::Presenter app(a);
       app.set_notices(&notices);
       CHECK(mgr.add_window(&app));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = app.menu_bar();
       const presentation::Deck& deck = app.deck();
       // The title names the presentation first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
@@ -283,7 +283,7 @@ static void ui_guide_editors() {
       desktop::Notepad np(a);
       np.set_notices(&notices);
       CHECK(mgr.add_window(&np));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = np.menu_bar();
       // The title names the document first; a new one is its type and a number. The menus are the standard ones in the standard order.
       CHECK(editors_new_title(np.title(), "Document", "Text Editor"));
@@ -372,7 +372,7 @@ static void ui_guide_editors() {
       CHECK(np.manager() == nullptr && np.editor().text().empty() && !np.editor().modified());
       // Save on closing: the file is written, then the frame closes.
       CHECK(mgr.add_window(&np));
-      w.layout();
+      layout_checked(w);
       w.set_focus(&np.editor());
       CHECK(np.open_file("/a.txt"));
       type_text(w, "!");
@@ -396,7 +396,7 @@ static void ui_guide_editors() {
       paint.set_file_system(&fs);
       paint.set_file_dialog(&dlg);
       CHECK(mgr.add_window(&paint));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = paint.menu_bar();
       DrawingCanvas& c = paint.canvas();
       CHECK(editors_new_title(paint.title(), "Picture", "Paint"));
@@ -452,7 +452,7 @@ static void ui_guide_editors() {
       sp.set_file_system(&fs);
       sp.set_file_dialog(&dlg);
       CHECK(mgr.add_window(&sp));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = sp.menu_bar();
       CHECK(editors_new_title(sp.title(), "Sheet", "Spreadsheet"));
       CHECK(standard_menu_order(bar) && menus_have_access_keys(sp, bar) && help_menu_ends_in_about(bar, "Spreadsheet") && bar.find_item("File", "Exit"));
@@ -504,7 +504,7 @@ static void ui_guide_editors() {
       q.set_file_system(&fs);
       q.set_file_dialog(&dlg);
       CHECK(mgr.add_window(&q));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = q.menu_bar();
       CHECK(editors_new_title(q.title(), "Query", "Database"));
       CHECK(standard_menu_order(bar) && menus_have_access_keys(q, bar) && help_menu_ends_in_about(bar, "Database") && bar.find_item("File", "Exit"));
