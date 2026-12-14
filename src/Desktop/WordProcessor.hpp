@@ -18,8 +18,9 @@
 
 // The word processor: documents with fonts, sizes, bold, italic, underline, strikethrough and colour, aligned, indented, bulleted and
 // numbered paragraphs, line spacing and page breaks, shown as the pages they print on (gui::DocumentView) and checked for spelling and
-// grammar as they are written. Documents are Rich Text Format files (.rtf), which every other word processor reads; plain text (.txt)
-// opens and saves too, without the formatting. See docs/WordProcessor.md.
+// grammar as they are written. Documents open and save in every common word processor format (WordProcessor/Formats.hpp): Word
+// (.docx, .docm, .dotx, .dotm), Word 97-2003 (.doc, .dot), OpenDocument (.odt, .ott, .fodt), Rich Text (.rtf), web pages (.html), Markdown
+// (.md) and plain text (.txt). A document is saved in the format it was opened in; a new one as a Word document. See docs/WordProcessor.md.
 //
 // Every command is in the menus, with its shortcut; the format bar under the menus repeats the common ones and shows the state of the
 // text at the caret. Edit > Find opens the find bar at the bottom (Escape closes it).
@@ -61,11 +62,14 @@ class WordProcessor : public DocumentFrame {
   void set_color_dialog(ColorDialog* dialog) { color_dialog_ = dialog; }
   void set_clock(const uint64_t* now_us) { view_.set_clock(now_us); }
 
-  // True for the names of the files this application is the one to open (.rtf).
+  // True for the names of the files this application is the one to open: Word, Word 97-2003, OpenDocument and Rich Text documents and
+  // templates. (Web pages, Markdown and plain text open here from File > Open; the desktop gives them to the browser and the editor.)
   static bool is_document_name(StringView path);
 
   bool new_document();
   bool open_file(StringView path);
+  // The format the document is saved in when its name says no other (WordProcessor/Formats.hpp).
+  wordprocessor::FileFormat format() const { return format_; }
   bool save_file(StringView path = StringView());
   void ask_open();
   void ask_save_as();
@@ -227,6 +231,7 @@ class WordProcessor : public DocumentFrame {
   gui::MenuItem *spelling_item_ = nullptr, *grammar_item_ = nullptr, *zoom_in_item_ = nullptr, *zoom_out_item_ = nullptr;
   filesystem::IFileSystem* fs_ = nullptr;
   FileDialog* dialog_ = nullptr;
+  wordprocessor::FileFormat format_ = wordprocessor::FileFormat::Docx;   // what the document was opened as, and is saved as
   PrintDialog* print_dialog_ = nullptr;
   ColorDialog* color_dialog_ = nullptr;
   gui::MenuItem* sans_item_ = nullptr;

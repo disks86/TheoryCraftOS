@@ -5256,25 +5256,68 @@ static void test_word_processor() {
       CHECK(!print.showing() && service.jobs == 1 && service.pages_printed == 2 && service.picture_w == view.page_size(desktop::WordProcessor::kPrintZoom).width);
       CHECK(label(writer.status_label()) == "Sent to the printer.");
 
-      // Save asks for a name the first time, and writes Rich Text.
+      // Save asks for a name the first time, and a new document is a Word document.
       press(w, key::kA + 18, modifier::kLeftControl);   // Ctrl+S
-      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.name_box().text().substr(dlg.name_box().text().size() - 4).equals(".rtf"));
-      dlg.name_box().set_text("letter.rtf");
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.name_box().text().substr(dlg.name_box().text().size() - 5).equals(".docx"));
+      dlg.name_box().set_text("letter.docx");
       dlg.ok_button().click();
-      CHECK(!dlg.showing() && writer.title().equals("letter.rtf - Word Processor") && !view.modified() && label(writer.status_label()) == "Saved \"letter.rtf\".");
+      CHECK(!dlg.showing() && writer.title().equals("letter.docx - Word Processor") && !view.modified() && label(writer.status_label()) == "Saved \"letter.docx\".");
       String path(a);
       path.assign(writer.path());
-      {
+      auto file_starts_with = [&](StringView file_path, StringView magic) {
         UniquePointer<filesystem::IFile> file;
-        uint8_t head[6] = {};
+        uint8_t head[16] = {};
         uint64_t got = 0;
-        CHECK(fs.open_file(path.view(), filesystem::OpenMode::Read, &file) == filesystem::Status::Ok && file->read(0, ArrayView<uint8_t>(head, 6), &got) == filesystem::Status::Ok && got == 6 && memcmp(head, "{\\rtf1", 6) == 0);
-      }
+        return magic.size() <= sizeof(head) && fs.open_file(file_path, filesystem::OpenMode::Read, &file) == filesystem::Status::Ok &&
+               file->read(0, ArrayView<uint8_t>(head, magic.size()), &got) == filesystem::Status::Ok && got == magic.size() && memcmp(head, magic.data(), magic.size()) == 0;
+      };
+      CHECK(file_starts_with(path.view(), StringView("PK\x03\x04", 4)) && writer.format() == wp::FileFormat::Docx);
+      auto letter_is_back = [&] {
+        return text_of(0) == "Hello world" && view.document().paragraph(0).style_at(0).bold() && view.document().paragraph(0).style_at(0).italic() &&
+               view.document().paragraph_count() == 3 && view.document().paragraph(1).style().alignment == wp::Alignment::Center &&
+               view.document().paragraph(1).style_at(0).size == 40 && view.document().paragraph(2).style().page_break_before && view.page_count() == 2 && !view.modified();
+      };
       // A new document, then the file again: the text and its formatting are back.
       CHECK(writer.new_document() && view.document().byte_count() == 0 && view.document().paragraph_count() == 1 && !view.can_undo());
-      CHECK(writer.open_file(path.view()) && text_of(0) == "Hello world" && view.document().paragraph(0).style_at(0).bold() && view.document().paragraph(0).style_at(0).italic());
-      CHECK(view.document().paragraph_count() == 3 && view.document().paragraph(1).style().alignment == wp::Alignment::Center && view.document().paragraph(1).style_at(0).size == 40 &&
-            view.document().paragraph(2).style().page_break_before && view.page_count() == 2 && !view.modified());
+      CHECK(writer.open_file(path.view()) && letter_is_back());
+      // Every format that keeps formatting gives the letter back; the name's extension says which one is written.
+      struct Kept {
+        const char* path;
+        wp::FileFormat format;
+        StringView magic;
+      };
+      const Kept kept[] = {
+          {"/letter.doc", wp::FileFormat::Doc, StringView("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)},
+          {"/letter.dot", wp::FileFormat::Dot, StringView("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)},
+          {"/letter.odt", wp::FileFormat::Odt, StringView("PK\x03\x04", 4)},
+          {"/letter.ott", wp::FileFormat::Ott, StringView("PK\x03\x04", 4)},
+          {"/letter.fodt", wp::FileFormat::Fodt, StringView("<?xml", 5)},
+          {"/letter.dotx", wp::FileFormat::Dotx, StringView("PK\x03\x04", 4)},
+          {"/letter.docm", wp::FileFormat::Docm, StringView("PK\x03\x04", 4)},
+          {"/letter.rtf", wp::FileFormat::Rtf, StringView("{\\rtf1", 6)},
+          {"/letter.html", wp::FileFormat::Html, StringView("<!DOCTYPE", 9)},
+      };
+      for (const Kept& k : kept) {
+        const bool opened = writer.open_file(path.view()), saved = opened && writer.save_file(k.path);
+        CHECK(opened && saved && writer.format() == k.format && file_starts_with(k.path, k.magic));
+        if (!saved || writer.format() != k.format) printf("  (%s: opened %d, saved %d, format %d, status \"%s\")\n", k.path, opened, saved, static_cast<int>(writer.format()), std::string(label(writer.status_label())).c_str());
+        CHECK(writer.new_document() && writer.open_file(k.path) && writer.format() == k.format && letter_is_back());
+        if (!letter_is_back()) printf("  (the letter did not come back from %s)\n", k.path);
+      }
+      // Markdown keeps the text and its emphasis, and says what it lost.
+      CHECK(writer.open_file(path.view()) && writer.save_file("/letter.md") && writer.format() == wp::FileFormat::Markdown);
+      CHECK(label(writer.status_label()) == "Saved \"letter.md\" as Markdown: its fonts, sizes, colours, alignment and spacing are not in the file.");
+      CHECK(writer.new_document() && writer.open_file("/letter.md") && text_of(0) == "Hello world" && view.document().paragraph(0).style_at(0).bold() &&
+            view.document().paragraph(0).style_at(0).italic());
+      // The content says what a file is, whatever its name: Rich Text called .doc (as some programs save it) opens as Rich Text.
+      make_file(fs, "/disguised.doc", "{\\rtf1\\ansi{\\b bold}\\par}");
+      CHECK(writer.open_file("/disguised.doc") && writer.format() == wp::FileFormat::Rtf && text_of(0) == "bold" && view.document().paragraph(0).style_at(0).bold());
+      // A damaged Word document is refused with a notice, not shown as text.
+      make_file(fs, "/damaged.docx", "PK\x03\x04 not really a zip archive");
+      CHECK(!writer.open_file("/damaged.docx") && notices.showing());
+      press(w, key::kEnter);
+      CHECK(!notices.showing());
+      CHECK(writer.open_file(path.view()) && letter_is_back());
       // A name that ends in .txt gets the text alone, and the status bar says so.
       CHECK(writer.save_file("/plain.txt") && label(writer.status_label()) == "Saved \"plain.txt\" as plain text: its formatting is not in the file.");
       // A file that is not Rich Text opens as text; a damaged Rich Text file opens with what could be read.

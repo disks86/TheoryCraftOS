@@ -18,6 +18,8 @@
 
 #include "WordProcessor/Rtf.hpp"
 
+#include "WordProcessor/FormatCommon.hpp"
+
 namespace wordprocessor {
 
 namespace {
@@ -233,15 +235,7 @@ void Reader::finish_font() {
   if (!font_named_ && name_.empty()) return;
   if (!font_family_given_) {
     // By name: "Courier New" and its kind are fixed-pitch, "Times New Roman" and its kind have serifs.
-    constexpr StringView mono[] = {"courier", "mono", "consol", "typewriter", "fixed", "terminal", "menlo"};
-    constexpr StringView serif[] = {"times", "georgia", "garamond", "cambria", "book", "palatino", "roman", "minion", "century", "baskerville", "didot", "serif"};
-    String lower(out_.allocator());
-    for (char c : name_.view()) (void)lower.push_back(static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c));
-    font_.family = FontFamily::Sans;
-    for (const StringView& word : serif)
-      if (lower.view().contains(word) && !lower.view().contains("sans")) font_.family = FontFamily::Serif;
-    for (const StringView& word : mono)
-      if (lower.view().contains(word)) font_.family = FontFamily::Mono;
+    font_.family = family_for_font_name(name_.view());
   }
   bool known = false;
   for (Font& font : fonts_.view()) {
@@ -671,7 +665,7 @@ Status write_rtf(const Document& document, String* out) {
   for (uint32_t p = 0; ok && p < document.paragraph_count(); ++p) {
     const Paragraph& para = document.paragraph(p);
     const ParagraphStyle& style = para.style();
-    ok = ok && out->append("\\pard");
+    ok = ok && out->append("\\pard\\plain");
     if (style.page_break_before) ok = ok && out->append("\\pagebb");
     constexpr StringView alignments[] = {"\\ql", "\\qc", "\\qr", "\\qj"};
     ok = ok && out->append(alignments[static_cast<uint32_t>(style.alignment) & 3]);
@@ -694,13 +688,17 @@ Status write_rtf(const Document& document, String* out) {
       uint32_t color = 1;
       for (uint32_t i = 0; i < colors.count(); ++i)
         if (colors[i] == run.style.color) color = i + 1;
-      ok = ok && out->append("\\plain") && put_number(out, "\\f", static_cast<uint32_t>(run.style.family) % 3) && put_number(out, "\\fs", run.style.size) &&
+      // Each run of text is a group of its own (rather than \plain and the run's words), which every reader takes the same way: AbiWord, for
+      // one, carries the run before a \plain inside a paragraph over into the text after it. An empty paragraph's style is set where its
+      // paragraph mark is, outside any group (the paragraph began with \plain, so nothing of the one before it is left).
+      const bool empty = para.size() == 0;
+      ok = ok && (empty || out->push_back('{')) && put_number(out, "\\f", static_cast<uint32_t>(run.style.family) % 3) && put_number(out, "\\fs", run.style.size) &&
            put_number(out, "\\cf", color);
       if (run.style.bold()) ok = ok && out->append("\\b");
       if (run.style.italic()) ok = ok && out->append("\\i");
       if (run.style.underline()) ok = ok && out->append("\\ul");
       if (run.style.strike()) ok = ok && out->append("\\strike");
-      ok = ok && out->push_back(' ') && put_text(out, para.text().substr(start, run.end - start));
+      ok = ok && out->push_back(' ') && put_text(out, para.text().substr(start, run.end - start)) && (empty || out->push_back('}'));
       start = run.end;
     }
     ok = ok && out->append("\\par\r\n");

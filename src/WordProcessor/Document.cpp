@@ -856,10 +856,21 @@ Status Document::set_paragraph_style(Range range, uint32_t mask, const Paragraph
 
 Status Document::reset(const TextStyle& style, const ParagraphStyle& paragraph) {
   forget_history();
-  paragraphs_.clear();
   bytes_ = 0;
   state_ = saved_state_ = ++next_state_;
   UP first = make_paragraph(style, paragraph);
+  if (!first && paragraphs_.count() != 0) [[unlikely]] {
+    // No memory for a new paragraph: the first one there is emptied instead (which needs none), so that the document still has its one
+    // paragraph - every reader resets the document when it fails, and memory having run out is the usual reason.
+    while (paragraphs_.count() > 1) (void)paragraphs_.remove_at(paragraphs_.count() - 1);
+    Paragraph& kept = *paragraphs_[0];
+    kept.erase(0, kept.size());
+    kept.runs_[0].style = style;
+    kept.style_ = paragraph;
+    touch(kept);
+    return Status::OutOfMemory;
+  }
+  paragraphs_.clear();
   if (!first || !paragraphs_.push_back(static_cast<UP&&>(first))) [[unlikely]] return Status::OutOfMemory;
   return Status::Ok;
 }

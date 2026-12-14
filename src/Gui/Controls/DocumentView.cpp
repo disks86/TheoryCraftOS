@@ -21,7 +21,6 @@
 #include "Gui/ClipboardText.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Proofing/ProofingService.hpp"
-#include "WordProcessor/Rtf.hpp"
 
 namespace gui {
 
@@ -114,28 +113,16 @@ DocumentView::Status DocumentView::new_document() {
   return status;
 }
 
-DocumentView::Status DocumentView::load_rtf(ConstByteView data) {
+DocumentView::Status DocumentView::load(ConstByteView data, wordprocessor::FileFormat format) {
   UiGuard lock(this);
-  const Status status = wordprocessor::read_rtf(data, &document_);
+  const Status status = wordprocessor::read_document(data, format, &document_);
   loaded();
   return status;
 }
 
-DocumentView::Status DocumentView::load_text(ConstByteView data) {
+DocumentView::Status DocumentView::save(wordprocessor::FileFormat format, ByteBuffer* out) const {
   UiGuard lock(this);
-  const Status status = wordprocessor::read_plain_text(data, &document_);
-  loaded();
-  return status;
-}
-
-DocumentView::Status DocumentView::save_rtf(String* out) const {
-  UiGuard lock(this);
-  return wordprocessor::write_rtf(document_, out);
-}
-
-DocumentView::Status DocumentView::save_text(String* out) const {
-  UiGuard lock(this);
-  return wordprocessor::write_plain_text(document_, out);
+  return wordprocessor::write_document(document_, format, out);
 }
 
 void DocumentView::mark_saved() {

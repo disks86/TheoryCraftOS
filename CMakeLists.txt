@@ -575,6 +575,13 @@ add_executable(BOOTX64
   src/Proofing/ProofingService.cpp
   src/WordProcessor/Document.cpp
   src/WordProcessor/Rtf.cpp
+  src/WordProcessor/FormatCommon.cpp
+  src/WordProcessor/Formats.cpp
+  src/WordProcessor/Docx.cpp
+  src/WordProcessor/Doc.cpp
+  src/WordProcessor/Odt.cpp
+  src/WordProcessor/Html.cpp
+  src/WordProcessor/Markdown.cpp
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
@@ -970,6 +977,7 @@ add_executable(BOOTX64
   src/Media/Zlib.cpp
   src/Media/Zip.cpp
   src/Media/CompoundFile.cpp
+  src/Media/CompoundFileWriter.cpp
   src/Media/Cabinet.cpp
   src/Media/CabinetService.cpp
   src/Media/Lzx.cpp

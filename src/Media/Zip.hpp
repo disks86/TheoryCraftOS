@@ -115,7 +115,10 @@ class ZipWriter {
   // Adds a member. False (the archive is as it was before the call) if the name is not one a member may have (empty, starting with '/', holding a
   // NUL or a backslash, too long), the member or the archive would need ZIP64, finish() was called already, or memory ran out. Names are not compared:
   // adding one twice makes two members.
-  [[nodiscard]] bool add(StringView name, ConstByteView data);
+  [[nodiscard]] bool add(StringView name, ConstByteView data) { return add(name, data, false); }
+  // The same, but with `store` the member is stored whatever the level (an OpenDocument package's "mimetype", which must stand uncompressed at
+  // the start of the archive).
+  [[nodiscard]] bool add(StringView name, ConstByteView data, bool store);
   // Writes the central directory and the end record: the archive is complete. False if memory ran out (the archive is then cut off after its
   // members, and finish() may be called again).
   [[nodiscard]] bool finish();

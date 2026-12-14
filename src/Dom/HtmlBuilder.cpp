@@ -138,7 +138,7 @@ class TreeBuilder {
 
   TreeBuilder(Document& doc, IScriptRunner* scripts, Node* fragment, Node* context, bool allow_shadow_roots = true)
       : doc_(doc), scripts_(scripts), fragment_(fragment), context_(context), allow_shadow_roots_(allow_shadow_roots), a_(doc.allocator()), open_(a_), afe_(a_), tmpl_modes_(a_), input_(a_), chars_(a_), temp_(a_),
-        last_start_(a_), attr_name_(a_), attr_value_(a_), tok_a_(a_), tok_b_(a_), tok_c_(a_), pending_text_(a_), table_text_(a_), written_(a_) {}
+        last_start_(a_), attr_name_(a_), attr_value_(a_), tok_a_(a_), tok_b_(a_), tok_c_(a_), pending_text_(a_), table_text_(a_), written_(a_), spare_attr_(a_) {}
 
   bool run(StringView html) {
     normalize_input(html);
@@ -194,7 +194,7 @@ class TreeBuilder {
   void new_attr() {
     // the previous attribute is complete: a name already used is dropped
     attrs_check();
-    tb_->attrs.push_back(Attr(a_));
+    if (!tb_->attrs.push_back(Attr(a_))) [[unlikely]] failed_ = true;
   }
   void attrs_check() {
     if (tb_->attrs.count() == 0) return;
@@ -202,7 +202,13 @@ class TreeBuilder {
     for (uint64_t i = 0; i + 1 < tb_->attrs.count(); ++i)
       if (!tb_->attrs[i].dropped && tb_->attrs[i].name.view().equals(last.name.view())) last.dropped = true;
   }
-  Attr& cur_attr() { return tb_->attrs[tb_->attrs.count() - 1]; }
+  Attr& cur_attr() {
+    if (tb_->attrs.count() == 0) [[unlikely]] {
+      failed_ = true;   // (no memory was left for it)
+      return spare_attr_;
+    }
+    return tb_->attrs[tb_->attrs.count() - 1];
+  }
   // The token is complete: it is handed out after the characters before it.
   void finish_token() {
     if (tb_->type == Token::StartTag || tb_->type == Token::EndTag) {
@@ -2823,6 +2829,7 @@ class TreeBuilder {
   Token* tb_ = nullptr;
   Token* held_ = nullptr;
   String pending_text_, table_text_, written_;
+  Attr spare_attr_;   // written into when no memory was left for the tag's attribute (the parse has failed then)
   bool table_text_non_space_ = false;
   Node *head_ = nullptr, *form_ = nullptr, *root_ = nullptr;
   bool ready_ = false, eof_next_ = false, skip_lf_ = false, frameset_ok_ = true, foster_ = false, scripting_ = false, failed_ = false, stopped_ = false;

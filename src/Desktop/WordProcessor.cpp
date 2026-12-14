@@ -25,7 +25,7 @@
 #include "Kernel/Clipboard.hpp"
 #include "Proofing/ProofingService.hpp"
 #include "Utility/AllocatedView.hpp"
-#include "WordProcessor/Rtf.hpp"
+#include "WordProcessor/Formats.hpp"
 
 namespace desktop {
 
@@ -53,17 +53,32 @@ bool normalize(StringView in, String* out) {
   return out->append(in.substr(from, to - from));
 }
 
-bool has_extension(StringView path, StringView extension) {
-  if (path.size() <= extension.size()) return false;
-  const StringView tail = path.substr(path.size() - extension.size());
-  for (uint64_t i = 0; i < extension.size(); ++i) {
-    const char c = tail[i];
-    if ((c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c) != extension[i]) return false;
-  }
-  return true;
-}
+using wordprocessor::FileFormat;
 
-const FileDialog::Filter kFilters[] = {{"Rich Text Documents", "rtf"}, {"Text Documents", "txt"}, {"All Files", "*"}};
+// The Open dialog's kinds of file, every document first; the Save As dialog's, one for each format a document is saved in (the first is
+// what a new document is). FileDialog adds a kind's first extension to a name that has none. (FileDialog::kMaxFilters each.)
+const FileDialog::Filter kOpenFilters[] = {
+    {"All Documents", "docx;docm;dotx;dotm;doc;dot;odt;ott;fodt;rtf;html;htm;xhtml;md;markdown;txt"},
+    {"Word Documents", "docx;docm;dotx;dotm;doc;dot"},
+    {"OpenDocument Text", "odt;ott;fodt"},
+    {"Rich Text Documents", "rtf"},
+    {"Web Pages", "html;htm;xhtml"},
+    {"Markdown", "md;markdown"},
+    {"Text Documents", "txt"},
+    {"All Files", "*"},
+};
+const FileDialog::Filter kSaveFilters[] = {
+    {"Word Document", "docx"},
+    {"Word 97-2003 Document", "doc"},
+    {"OpenDocument Text", "odt"},
+    {"Rich Text Document", "rtf"},
+    {"Web Page", "html;htm"},
+    {"Markdown", "md"},
+    {"Text Document", "txt"},
+    {"Word Template", "dotx"},
+};
+static_assert(sizeof(kOpenFilters) / sizeof(kOpenFilters[0]) <= FileDialog::kMaxFilters);
+static_assert(sizeof(kSaveFilters) / sizeof(kSaveFilters[0]) <= FileDialog::kMaxFilters);
 
 // The families and sizes the format bar offers, in the order of wordprocessor::FontFamily and of the points.
 constexpr StringView kFamilies[] = {"Sans Serif", "Serif", "Monospace"};
@@ -75,7 +90,11 @@ uint32_t g_documents = 0;   // numbers the new documents: "Document 1", "Documen
 
 }  // namespace
 
-bool WordProcessor::is_document_name(StringView path) { return has_extension(path, ".rtf"); }
+bool WordProcessor::is_document_name(StringView path) {
+  FileFormat format;
+  if (!wordprocessor::format_for_name(path, &format)) return false;
+  return format != FileFormat::Html && format != FileFormat::Markdown && format != FileFormat::Text;
+}
 
 WordProcessor::WordProcessor(allocators::IAllocator& allocator)
     : DocumentFrame(allocator, "Word Processor", "Document", &g_documents),
@@ -759,6 +778,7 @@ void WordProcessor::carry_out(Next next, StringView path) {
 }
 
 void WordProcessor::start_new() {
+  format_ = FileFormat::Docx;
   if (view_.new_document() != wordprocessor::Status::Ok) say("There is not enough memory for a new document.");
   else say("New document.");
   name_new_document();
@@ -779,8 +799,8 @@ void WordProcessor::ask_open() {
 
 void WordProcessor::show_open_dialog() {
   String start(allocator());
-  dialog_start(fs_, filesystem::layout::kDocuments, ".rtf", false, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kFilters, 3, start.view(), {&WordProcessor::on_open_picked, this}))
+  dialog_start(fs_, filesystem::layout::kDocuments, "", false, &start);
+  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kOpenFilters, sizeof(kOpenFilters) / sizeof(kOpenFilters[0]), start.view(), {&WordProcessor::on_open_picked, this}))
     say("The Open dialog is already open for another window.");
 }
 
@@ -790,8 +810,12 @@ void WordProcessor::ask_save_as() {
     return;
   }
   String start(allocator());
-  dialog_start(fs_, filesystem::layout::kDocuments, ".rtf", true, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kFilters, 3, start.view(), {&WordProcessor::on_save_picked, this})) {
+  // (a new document's name gets the extension of the format it is in, which picks that kind in the dialog)
+  String extension(allocator());
+  if (!extension.push_back('.') || !extension.append(wordprocessor::format_info(format_).extension)) [[unlikely]] extension.clear();
+  dialog_start(fs_, filesystem::layout::kDocuments, "", true, &start);
+  if (path().empty() && !start.append(extension.view())) [[unlikely]] start.clear();
+  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kSaveFilters, sizeof(kSaveFilters) / sizeof(kSaveFilters[0]), start.view(), {&WordProcessor::on_save_picked, this})) {
     save_abandoned();
     say("The Save As dialog is already open for another window.");
   }
@@ -842,10 +866,13 @@ bool WordProcessor::read_document(StringView path) {
     notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(status, false));
     return false;
   }
-  // A file is what its content says it is: RTF if it starts as RTF does, text otherwise.
+  // A file is what its content says it is; its name only decides between the formats that have no mark of their own (Markdown and text)
+  // and between a document and a template.
   const ConstByteView data = bytes.first(got);
-  const bool rtf = wordprocessor::looks_like_rtf(data);
-  const wordprocessor::Status read = rtf ? view_.load_rtf(data) : view_.load_text(data);
+  FileFormat named = FileFormat::Text;
+  (void)wordprocessor::format_for_name(path, &named);
+  const FileFormat format = wordprocessor::detect_format(data, named);
+  const wordprocessor::Status read = view_.load(data, format);
   release_view(allocator(), bytes);
   if (read != wordprocessor::Status::Ok) {
     // (the view holds an empty document now: the frame goes with it)
@@ -854,11 +881,15 @@ bool WordProcessor::read_document(StringView path) {
     moved();
     if (read == wordprocessor::Status::TooLarge) {
       notify(NoticeKind::Error, "\"%1\" has more text than Word Processor can hold. Open it with another program.", name);
+    } else if (read == wordprocessor::Status::InvalidData) {
+      notify(NoticeKind::Error, "\"%1\" could not be opened: it is damaged, protected with a password, or not of the kind \"%2\".", name,
+             wordprocessor::format_info(format).name);
     } else {
       notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(FileStatus::OutOfMemory, false));
     }
     return false;
   }
+  format_ = format;
   name_document(path);
   edited();
   moved();
@@ -884,18 +915,24 @@ bool WordProcessor::write_document(StringView path) {
     say("There is no disk to save files on.");
     return false;
   }
-  // A name that ends in .txt gets the text alone; every other one a Rich Text document.
-  const bool plain = has_extension(path, ".txt");
-  String content(allocator());
-  if ((plain ? view_.save_text(&content) : view_.save_rtf(&content)) != wordprocessor::Status::Ok) {
+  // The name's extension says the format; a name without one this application knows keeps the document's format.
+  FileFormat format = format_;
+  (void)wordprocessor::format_for_name(path, &format);
+  ByteBuffer content(allocator());
+  const wordprocessor::Status saved_as = view_.save(format, &content);
+  if (saved_as != wordprocessor::Status::Ok) {
     save_abandoned();
-    notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name_of(path), file_advice(FileStatus::OutOfMemory, true));
+    if (saved_as == wordprocessor::Status::TooLarge) {
+      notify(NoticeKind::Error, "\"%1\" could not be saved: the document is too large for a %2.", name_of(path), wordprocessor::format_info(format).name);
+    } else {
+      notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name_of(path), file_advice(FileStatus::OutOfMemory, true));
+    }
     return false;
   }
   UniquePointer<IFile> file;
   FileStatus status = fs_->open_file(path, OpenMode::CreateTruncate, &file);
   uint64_t written = 0;
-  if (status == FileStatus::Ok && !content.empty()) status = file->write(0, content.view().bytes(), &written);
+  if (status == FileStatus::Ok && content.size() != 0) status = file->write(0, content.view(), &written);
   if (status == FileStatus::Ok) status = file->flush();
   file.reset();
   if (status != FileStatus::Ok) {
@@ -908,9 +945,13 @@ bool WordProcessor::write_document(StringView path) {
   saved.assign(path);   // (`path` may be the frame's own path, which name_document() replaces)
   name_document(saved.view());
   view_.mark_saved();
+  format_ = format;
   update_menus();
   String message(allocator());
-  format_message(&message, plain ? "Saved \"%1\" as plain text: its formatting is not in the file." : "Saved \"%1\".", document_name());
+  const char* text = format == FileFormat::Text       ? "Saved \"%1\" as plain text: its formatting is not in the file."
+                     : format == FileFormat::Markdown ? "Saved \"%1\" as Markdown: its fonts, sizes, colours, alignment and spacing are not in the file."
+                                                      : "Saved \"%1\".";
+  format_message(&message, text, document_name());
   say(message.view());
   document_saved();   // (what waited for the save - New, Open, closing - goes ahead)
   return true;
