@@ -37,6 +37,11 @@ namespace hardware {
 
 // The key of an event code; 0 for one that is not reported.
 uint8_t asus_wmi_key(uint32_t code);
+// The management method block (97845ED0-4E6D-11DE-8A39-0800200C9A66), or nullptr. `wmi` has been scanned.
+const WmiBlock* asus_wmi_management(AcpiWmi& wmi);
+// asus_wmi_evaluate_method3(): calls method `method_id` of the management block with three u32 arguments (in a 24-byte input) and gives
+// its integer result. False when there is no block, the method faulted, returned no integer, or returned 0xFFFFFFFE (unsupported).
+[[nodiscard]] bool asus_wmi_evaluate(AcpiWmi& wmi, const WmiBlock* management, uint32_t method_id, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t* result);
 
 class AsusWmiHotkeys final : public IAcpiNotifyListener {
  public:

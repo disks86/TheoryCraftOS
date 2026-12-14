@@ -45,25 +45,31 @@ uint8_t asus_wmi_key(uint32_t code) {
   }
 }
 
-bool AsusWmiHotkeys::evaluate(uint32_t method_id, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t* result) {
-  if (!management_) [[unlikely]] return false;
+bool asus_wmi_evaluate(AcpiWmi& wmi, const WmiBlock* management, uint32_t method_id, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t* result) {
+  if (!management) [[unlikely]] return false;
   uint8_t args[kArgumentBytes] = {};
   const uint32_t values[3] = {arg0, arg1, arg2};
   for (uint32_t i = 0; i < 3; ++i)
     for (uint32_t b = 0; b < 4; ++b) args[i * 4 + b] = static_cast<uint8_t>(values[i] >> (8 * b));
-  acpi::AmlInterpreter& vm = wmi_.interpreter();
+  acpi::AmlInterpreter& vm = wmi.interpreter();
   kernel::ScopedRecursiveMutex guard(vm.mutex());
   acpi::Value r;
-  if (!wmi_.call_method(*management_, 0, method_id, ConstByteView(args), &r) || r.kind != acpi::ValueKind::Integer) [[unlikely]] return false;
+  if (!wmi.call_method(*management, 0, method_id, ConstByteView(args), &r) || r.kind != acpi::ValueKind::Integer) [[unlikely]] return false;
   const uint32_t value = static_cast<uint32_t>(r.integer);
-  if (value == kUnsupported) [[unlikely]] return false;
+  if (value == AsusWmiHotkeys::kUnsupported) [[unlikely]] return false;
   *result = value;
   return true;
 }
 
+const WmiBlock* asus_wmi_management(AcpiWmi& wmi) { return wmi.find(kManagementGuid, WmiBlock::kMethod); }
+
+bool AsusWmiHotkeys::evaluate(uint32_t method_id, uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t* result) {
+  return asus_wmi_evaluate(wmi_, management_, method_id, arg0, arg1, arg2, result);
+}
+
 bool AsusWmiHotkeys::initialize() {
   event_ = wmi_.find(kEventGuid, WmiBlock::kEvent);
-  management_ = wmi_.find(kManagementGuid, WmiBlock::kMethod);
+  management_ = asus_wmi_management(wmi_);
   if (!event_) return false;
   uint32_t ignored = 0;
   (void)evaluate(kMethodInit, 0, 0, 0, &ignored);   // ("INIT enables hotkeys on some models")

@@ -227,6 +227,7 @@
 #include "Hardware/Acpi/SystemAcpiHost.hpp"
 #include "Hardware/Acpi/SystemAcpiPorts.hpp"
 #include "Hardware/Acpi/AcpiEvents.hpp"
+#include "Hardware/Platform/Laptop/LaptopChargeLimit.hpp"
 #include "Hardware/Platform/Laptop/LaptopHotkeys.hpp"
 #include "Hardware/UsbTypeC/AcpiUcsiTransport.hpp"
 #include "Hardware/UsbTypeC/KernelUcsiClock.hpp"
@@ -3978,6 +3979,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
     } laptop_keyboard_membership{input.keyboards()};
     UniquePointer<hardware::LaptopHotkeys> laptop_hotkeys;
+    UniquePointer<hardware::LaptopChargeLimit> laptop_charge_limit;
 #endif
 #ifdef TCOS_ACPI_EVENTS
     if (acpi_events) {
@@ -4014,6 +4016,24 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           if (laptop_hotkeys->drivers() & (1u << bit)) e.text(" ").text(hardware::LaptopHotkeys::driver_name(static_cast<hardware::LaptopHotkeys::Driver>(1u << bit)));
       } else {
         laptop_hotkeys = UniquePointer<hardware::LaptopHotkeys>();
+      }
+      // The battery charge limit of a ThinkPad, an IdeaPad / Yoga / Legion or an ASUS laptop: the one kept in the system settings (the same as
+      // the Framework EC's) is given to the firmware again, which may have forgotten it on a power cycle.
+      laptop_charge_limit = UniquePointer<hardware::LaptopChargeLimit>::make(shared_allocator, acpi_events->interpreter(), [](uint32_t ms) { kernel::sleep_ms(ms); });
+      if (hardware::ILaptopChargeLimit* limit = laptop_charge_limit ? laptop_charge_limit->initialize() : nullptr) {
+        Entry e(Level::Ok, "Battery");
+        e.text("charge limit: ").text(limit->name());
+        if (const Optional<uint8_t> saved = charge_limit_store.load()) {
+          if (limit->set_limit(*saved)) e.text(", restored ").dec(*saved).text("%");
+          else e.text(", the saved ").dec(*saved).text("% was refused");
+        }
+        if (const Optional<hardware::ChargeLimitState> now = limit->state()) {
+          if (!now->limited) e.text(", off");
+          else if (now->stop_percent) e.text(", stops at ").dec(*now->stop_percent).text("%");
+          else e.text(", on (the firmware's level)");
+        }
+      } else {
+        laptop_charge_limit = UniquePointer<hardware::LaptopChargeLimit>();
       }
     }
 #endif

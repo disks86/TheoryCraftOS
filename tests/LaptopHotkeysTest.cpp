@@ -20,6 +20,7 @@
 // firmware does (as Linux's drivers expect it), plus the ACPI-WMI _WDG parser with truncated and bit-flipped input.
 #include <utility>
 #include "Hardware/Keyboard/KeyCodes.hpp"
+#include "Hardware/Platform/Laptop/LaptopChargeLimit.hpp"
 #include "Hardware/Platform/Laptop/LaptopHotkeys.hpp"
 
 #include "AcpiTestSupport.hpp"
@@ -461,6 +462,143 @@ static void test_laptop_hotkeys() {
   CHECK(nothing.initialize() == 0);
 }
 
+// --- Battery charge limits
+
+static Bytes band(const Bytes& a, const Bytes& c) { return cat({b({0x7B}), a, c, b({0x00})}); }
+static Bytes bor(const Bytes& a, const Bytes& c) { return cat({b({0x7D}), a, c, b({0x00})}); }
+
+// HKEY with BCTG / BCSG (supported, individually addressed when `individual`) and BCCS / BCSS that keep the low byte; LCSS keeps the last
+// BCSS argument, NCSS counts the BCSS calls. With `lazy` BCSS never takes the value (a firmware that does not).
+static Bytes thinkpad_battery(bool individual, bool lazy, uint32_t stop_flags = 0x100) {
+  return device("HKEY", cat({name_def("_HID", str("LEN0068")), name_def("STRT", num(90)), name_def("STOP", num(0)), name_def("LCSS", num(0)), name_def("NCSS", num(0)),
+                             method("BCTG", 1, ret(bor(path("STRT"), num(individual ? 0x300 : 0x100)))),
+                             method("BCSG", 1, ret(bor(path("STOP"), num(stop_flags)))),
+                             method("BCCS", 1, cat({store(band(kArg0, num(0xFF)), path("STRT")), ret(num(0))})),
+                             method("BCSS", 1, cat({store(kArg0, path("LCSS")), increment(path("NCSS")), lazy ? Bytes() : store(band(kArg0, num(0xFF)), path("STOP")), ret(num(0))}))}));
+}
+
+static void test_thinkpad_charge_limit() {
+  static uint32_t delays;
+  delays = 0;
+  {
+    Machine m(thinkpad_battery(true, false));
+    ThinkPadChargeLimit tp(m.vm(), [](uint32_t) { ++delays; });
+    CHECK(tp.initialize() && tp.battery_count() == 2 && tp.takes_percent());
+    Optional<ChargeLimitState> s = tp.state();
+    CHECK(s && !s->limited && s->stop_percent && *s->stop_percent == 100);       // (0: the default, 100 %)
+    CHECK(tp.start_threshold(1) && *tp.start_threshold(1) == 90);
+    CHECK(tp.set_limit(80));
+    CHECK(m.value("\\_SB.HKEY.STOP") == 80 && m.value("\\_SB.HKEY.STRT") == 0);  // (the start threshold, 90, would have been above the stop)
+    CHECK(m.value("\\_SB.HKEY.LCSS") == ((2u << 8) | 80) && m.value("\\_SB.HKEY.NCSS") == 2);   // (both batteries, the id in bits 8-9)
+    s = tp.state();
+    CHECK(s && s->limited && *s->stop_percent == 80 && delays == 0);
+    CHECK(tp.set_limit(100) && m.value("\\_SB.HKEY.STOP") == 0);                 // (100 is written as 0)
+    CHECK(!tp.set_limit(19) && !tp.set_limit(101) && m.value("\\_SB.HKEY.NCSS") == 4);
+  }
+  {
+    Machine m(thinkpad_battery(false, true));                                    // one battery; a firmware that does not take the value
+    ThinkPadChargeLimit tp(m.vm(), [](uint32_t) { ++delays; });
+    CHECK(tp.initialize() && tp.battery_count() == 1);
+    CHECK(!tp.set_limit(60) && delays == 1);                                     // (read back, again after 500 ms, then refused)
+  }
+  {
+    Machine m(thinkpad_battery(false, false, 0x80000000));                       // BCSG flags an error
+    ThinkPadChargeLimit tp(m.vm(), nullptr);
+    CHECK(!tp.initialize());
+  }
+  {
+    Machine m(thinkpad_battery(false, false, 0));                                // no "supported" bit
+    ThinkPadChargeLimit tp(m.vm(), nullptr);
+    CHECK(!tp.initialize());
+  }
+}
+
+static void test_ideapad_charge_limit() {
+  // GBMD returns MODE (bit 17 rapid charge supported, bit 2 rapid on, bit 5 conservation on); SBMC changes it and logs each argument as a
+  // hex digit in LOG.
+  const Bytes sbmc = cat({store(add(multiply(path("LOG"), num(16), b({0x00})), kArg0, b({0x00})), path("LOG")),
+                          iff(lequal(kArg0, num(8)), store(band(path("MODE"), num(0xFFFFFFFB)), path("MODE"))),
+                          iff(lequal(kArg0, num(7)), store(bor(path("MODE"), num(0x4)), path("MODE"))),
+                          iff(lequal(kArg0, num(3)), store(bor(path("MODE"), num(0x20)), path("MODE"))),
+                          iff(lequal(kArg0, num(5)), store(band(path("MODE"), num(0xFFFFFFDF)), path("MODE")))});
+  Machine m(device("VPC0", cat({name_def("_HID", str("VPC2004")), name_def("MODE", num(0x20004)), name_def("LOG", num(0)),
+                                method("GBMD", 0, ret(path("MODE"))), method("SBMC", 1, sbmc)})));
+  IdeaPadChargeLimit ideapad(m.vm());
+  CHECK(ideapad.initialize() && ideapad.rapid_charge_supported() && !ideapad.takes_percent());
+  Optional<ChargeLimitState> s = ideapad.state();
+  CHECK(s && !s->limited && !s->stop_percent);
+  CHECK(ideapad.set_limit(80));
+  CHECK(m.value("\\_SB.VPC0.MODE") == 0x20020 && m.value("\\_SB.VPC0.LOG") == 0x83);   // (rapid charge off, then conservation on)
+  s = ideapad.state();
+  CHECK(s && s->limited);
+  CHECK(ideapad.set_limit(100) && m.value("\\_SB.VPC0.MODE") == 0x20000 && m.value("\\_SB.VPC0.LOG") == 0x835);
+  CHECK(!ideapad.set_limit(5));
+
+  Machine plain(device("VPC0", cat({name_def("_HID", str("VPC2004")), name_def("MODE", num(0)), name_def("LOG", num(0)), method("GBMD", 0, ret(path("MODE"))), method("SBMC", 1, sbmc)})));
+  IdeaPadChargeLimit older(plain.vm());
+  CHECK(older.initialize() && !older.rapid_charge_supported());
+  CHECK(older.set_limit(50) && plain.value("\\_SB.VPC0.LOG") == 0x3);              // (no rapid charge: only conservation on)
+
+  Machine none(device("VPC0", cat({name_def("_HID", str("VPC2004")), method("GBMD", 0, ret(num(0)))})));
+  IdeaPadChargeLimit absent(none.vm());
+  CHECK(!absent.initialize());                                                     // (no SBMC)
+}
+
+// An ASUS WMI device whose WMBD answers the status method `status_method` for RSOC with `status`, and DEVS by keeping the value in RSOC.
+static Bytes asus_battery(const char* uid, uint32_t status_method, uint32_t status) {
+  const Bytes wdg = wdg_entry(wmi_guid("97845ED0-4E6D-11DE-8A39-0800200C9A66"), 'B', 'D', 1, 2);
+  const Bytes wmbd = cat({create_dword(kArg2, 0, "IIA0"), create_dword(kArg2, 4, "IIA1"),
+                          iff(lequal(kArg1, num(status_method)), iff(lequal(path("IIA0"), num(0x00120057)), ret(num(status)))),
+                          iff(lequal(kArg1, num(0x53564544)), iff(lequal(path("IIA0"), num(0x00120057)), cat({store(path("IIA1"), path("RSOC")), ret(num(1))}))),
+                          ret(num(0xFFFFFFFE))});
+  return device("ATKD", cat({name_def("_HID", str("PNP0C14")), name_def("_UID", str(uid)), name_def("_WDG", buffer_obj(wdg)), name_def("RSOC", num(0)), method("WMBD", 3, wmbd)}));
+}
+
+static void test_asus_charge_limit() {
+  {
+    Machine m(asus_battery("ATK", 0x53545344, 0x00010000));
+    AcpiWmi wmi(m.vm());
+    (void)wmi.scan();
+    AsusChargeLimit asus(wmi);
+    CHECK(asus.initialize() && asus.status_method() == 0x53545344);
+    CHECK(!asus.state());                                                          // (the firmware cannot be asked)
+    CHECK(asus.set_limit(60) && m.value("\\_SB.ATKD.RSOC") == 60);
+    Optional<ChargeLimitState> s = asus.state();
+    CHECK(s && s->limited && *s->stop_percent == 60);
+    CHECK(asus.set_limit(100) && m.value("\\_SB.ATKD.RSOC") == 100 && !asus.state()->limited);
+    CHECK(!asus.set_limit(101) && !asus.set_limit(0));
+  }
+  {
+    Machine m(asus_battery("ASUSWMI", 0x53544344, 0x00010001));                    // ("ASUSWMI": DCTS)
+    AcpiWmi wmi(m.vm());
+    (void)wmi.scan();
+    AsusChargeLimit asus(wmi);
+    CHECK(asus.initialize() && asus.status_method() == 0x53544344 && asus.set_limit(80));
+  }
+  for (uint32_t status : {0x00000000u, 0x00000001u, 0xFFFFFFFFu}) {                // (no presence bit; ~0 means no device)
+    Machine m(asus_battery("ATK", 0x53545344, status));
+    AcpiWmi wmi(m.vm());
+    (void)wmi.scan();
+    AsusChargeLimit asus(wmi);
+    CHECK(!asus.initialize());
+  }
+}
+
+static void test_laptop_charge_limit() {
+  Machine m(thinkpad_battery(false, false));
+  LaptopChargeLimit limits(m.vm(), nullptr);
+  ILaptopChargeLimit* control = limits.initialize();
+  CHECK(control && strcmp(control->name(), "ThinkPad") == 0 && control->set_limit(75) && m.value("\\_SB.HKEY.STOP") == 75);
+
+  Machine asus(asus_battery("ATK", 0x53545344, 0x00010000));
+  LaptopChargeLimit asus_limits(asus.vm(), nullptr);
+  CHECK(asus_limits.initialize() && strcmp(asus_limits.control()->name(), "ASUS") == 0);
+
+  Machine none(device("DEV0", name_def("_HID", str("PNP0C0A"))));
+  LaptopChargeLimit nothing(none.vm(), nullptr);
+  CHECK(!nothing.initialize() && !nothing.control());
+}
+
 int main() {
   test_wmi_parse();
   test_dell();
@@ -472,6 +610,10 @@ int main() {
   test_asus();
   test_asus_brightness();
   test_laptop_hotkeys();
+  test_thinkpad_charge_limit();
+  test_ideapad_charge_limit();
+  test_asus_charge_limit();
+  test_laptop_charge_limit();
   if (g_failed) {
     printf("LaptopHotkeysTest: %d FAILED\n", g_failed);
     return 1;
