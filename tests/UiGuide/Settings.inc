@@ -227,11 +227,11 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     desktop::CredentialsDialog dlg(a);
     st::Counter done;
     CHECK(dlg.show(mgr, "srv", "", "", done.handler()));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.title().equals("Sign In") && dlg.heading_label().text().equals("Sign in to srv.") && dlg.ok_button().is_default() && !dlg.cancel_button().is_default());
     CHECK(w.focus() == &dlg.user_box());
     press(w, key::kTab);
@@ -269,7 +269,7 @@ static void ui_guide_settings() {
     // Change Password: both boxes hidden, the new one first; empty or different answers keep it open (both emptied when they differ); a
     // long refusal wraps over several lines and the dialog grows for them; Escape cancels and Cancel is not the default.
     CHECK(dlg.show(mgr, "rdp.corp", "", "CORP\\alice", done.handler(), desktop::CredentialsDialog::Style::NewPassword));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.title().equals("Change Password") && dlg.heading_label().text().equals("The password of CORP\\alice on rdp.corp has expired."));
     CHECK(dlg.user_box().password() && dlg.password_box().password() && dlg.user_box().text().empty() && w.focus() == &dlg.user_box());
     CHECK(dlg.ok_button().is_default() && !dlg.cancel_button().is_default() && dlg.note_lines() == 1 && dlg.bounds().height == 200);
@@ -294,7 +294,7 @@ static void ui_guide_settings() {
     const char* refusal = "The domain did not accept the new password. Use at least 8 characters. Do not use any of your last 24 passwords. "
                           "Mix three of: capital letters, small letters, digits, symbols; leave out your name.";
     CHECK(dlg.show(mgr, "rdp.corp", refusal, "CORP\\alice", done.handler(), desktop::CredentialsDialog::Style::NewPassword));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.note_lines() >= 3 && dlg.note_lines() <= uint32_t(desktop::CredentialsDialog::kNoteLines) && dlg.note().equals(refusal));
     CHECK(dlg.bounds().height == uint32_t(200 + (dlg.note_lines() - 1) * desktop::CredentialsDialog::kLineHeight));
     CHECK(gui::Painter::text_width(dlg.note_label().text()) <= desktop::CredentialsDialog::kWidth - 20 && dlg.note_label().text().starts_with("The domain"));
@@ -315,11 +315,11 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     desktop::ColorDialog dlg(a);
     st::Counter done;
     CHECK(dlg.show(mgr, "Primary Color", 0xFF336699, done.handler()));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.title().equals("Primary Color") && dlg.ok_button().is_default() && w.focus() == &dlg.spectrum());
     CHECK(dlg.preview_color() == 0xFF336699 && dlg.original_color() == 0xFF336699);      // the sample, beside what it replaces
     alt(w, 'c');
@@ -356,14 +356,14 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     st::PrintService service;
     desktop::PrintDialog dlg(a);
     dlg.set_print_service(&service);
     dlg.set_text("one\ntwo\n");
     st::Counter done, properties;
     CHECK(dlg.show(mgr, desktop::PrintDialog::Kind::Text, "Print", done.handler()));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.title().equals("Print") && dlg.print_button().is_default() && dlg.properties_button().text().equals("Properties"));
     CHECK(!dlg.properties_button().enabled());                    // (nobody to show the sheet: unavailable, not a button that does nothing)
     dlg.on_printer_properties(properties.handler());
@@ -415,7 +415,7 @@ static void ui_guide_settings() {
     st::Counter done;
     desktop::PrintDialog& dlg = d.print_dialog();
     CHECK(dlg.show(d.windows(), desktop::PrintDialog::Kind::Text, "Print", done.handler()));
-    w.layout();
+    layout_checked(w);
     CHECK(dlg.properties_button().enabled());
     click_center(w, dlg.properties_button());
     desktop::DeviceProperties& sheet = d.device_properties();
@@ -436,13 +436,13 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     st::DeviceDetails details;
     desktop::DeviceProperties props(a);
     props.set_details(&details);
     props.show_device(desktop::HardwareGroup::Audio, 2);
     CHECK(mgr.add_window(&props));
-    w.layout();
+    layout_checked(w);
     CHECK(props.title().equals("USB Headset Properties") && !props.minimize_enabled() && !props.maximize_enabled() && props.close_button().is_default());
     CHECK(w.focus() == &props.grid());
     press(w, key::kTab);
@@ -461,7 +461,7 @@ static void ui_guide_settings() {
     press(w, key::kEscape);
     CHECK(!props.manager());
     CHECK(mgr.add_window(&props));
-    w.layout();
+    layout_checked(w);
     w.set_focus(&props.grid());
     press(w, key::kEnter);                                        // the default button: Close
     CHECK(!props.manager());
@@ -471,7 +471,7 @@ static void ui_guide_settings() {
     adapter.set_details(&network);
     adapter.show_adapter(7);
     CHECK(mgr.add_window(&adapter));
-    w.layout();
+    layout_checked(w);
     CHECK(adapter.title().equals("Fake NIC Properties") && !adapter.maximize_enabled() && adapter.close_button().is_default());
     press(w, key::kEscape);
     CHECK(!adapter.manager());
@@ -487,13 +487,13 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     st::Wireless wifi;
     desktop::WirelessProperties props(a);
     props.set_details(&wifi);
     CHECK(mgr.add_window(&props));
     props.show_adapter(5);
-    w.layout();
+    layout_checked(w);
     CHECK(props.title().equals("Wi-Fi Networks - Fake Wi-Fi") && props.connect_button().is_default() && !props.connect_button().enabled());
     alt(w, 'n');
     CHECK(w.focus() == &props.grid());
@@ -525,13 +525,13 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     st::Bluetooth bt;
     desktop::BluetoothProperties props(a);
     props.set_details(&bt);
     CHECK(mgr.add_window(&props));
     props.show_adapter(0);
-    w.layout();
+    layout_checked(w);
     CHECK(props.title().equals("Bluetooth Devices - Fake Bluetooth") && !props.maximize_enabled());
     props.grid().select_row(0);
     CHECK(props.forget_button().enabled() && props.grid_menu().find_item("Forget")->enabled());
@@ -551,7 +551,7 @@ static void ui_guide_settings() {
     bt.question.kind = desktop::BluetoothPromptKind::EnterPasskey;
     st::put(bt.question.device, sizeof bt.question.device, "Keyboard");
     props.update();
-    w.layout();
+    layout_checked(w);
     CHECK(props.prompt_row().visible() && props.prompt_label().text().equals("Type the passkey Keyboard shows:"));
     w.set_focus(&props.grid());
     press(w, key::kEnter);                                        // Enter answers the question: nothing typed yet
@@ -560,7 +560,7 @@ static void ui_guide_settings() {
     CHECK(props.manager() && props.status_label().text().equals("Pairing cancelled."));
     bt.question.kind = desktop::BluetoothPromptKind::None;
     props.update();
-    w.layout();
+    layout_checked(w);
     w.set_focus(&props.grid());
     press(w, key::kEscape);
     CHECK(!props.manager());
@@ -584,13 +584,13 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     MessageDialog confirm(a);
     desktop::DisplaySettings ds(a);
     ds.set_monitors(&monitors);
     ds.set_confirm_dialog(&confirm);
     CHECK(mgr.add_window(&ds));
-    w.layout();
+    layout_checked(w);
     CHECK(ds.title().equals("Display Settings") && ds.ok_button().is_default() && !ds.minimize_enabled() && !ds.maximize_enabled());
     CHECK(!ds.pending() && !ds.apply_button().enabled() && !ds.restore_button().enabled());      // nothing to apply, nothing to take back
     const uint32_t first_width = ds.selected_monitor()->current_mode().width;
@@ -641,13 +641,13 @@ static void ui_guide_settings() {
     CHECK(!ds.manager() && ds.selected_monitor()->current_mode().width == first_width);
     // Cancel (Escape) drops what was not applied without asking; OK applies, asks to keep, and closes when kept.
     CHECK(mgr.add_window(&ds));
-    w.layout();
+    layout_checked(w);
     CHECK(!ds.pending());
     choose_other_resolution();
     press(w, key::kEscape);
     CHECK(!ds.manager() && !confirm.showing() && ds.selected_monitor()->current_mode().width == first_width);
     CHECK(mgr.add_window(&ds));
-    w.layout();
+    layout_checked(w);
     choose_other_resolution();
     click_center(w, ds.ok_button());
     CHECK(ds.asking() && ds.manager());
@@ -655,7 +655,7 @@ static void ui_guide_settings() {
     CHECK(!ds.asking() && !ds.manager() && ds.selected_monitor()->current_mode().width != first_width);
     // A monitor is moved without the pointer: Ctrl+arrow in the picture (and the same commands are in its context menu).
     CHECK(mgr.add_window(&ds));
-    w.layout();
+    layout_checked(w);
     w.set_focus(&ds.map());
     press(w, key::kRight);
     CHECK(ds.map().selected() == 1);
@@ -721,7 +721,7 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     MessageDialog confirm(a);
     NoticeDialog notices(a);
     FakeSwitch sw;
@@ -737,7 +737,7 @@ static void ui_guide_settings() {
     const uint32_t plain_height = ds.bounds().height;
     ds.set_graphics_switch(&sw);
     CHECK(mgr.add_window(&ds));
-    w.layout();
+    layout_checked(w);
     CHECK(ds.graphics_shown() && ds.bounds().height > plain_height);
     CHECK(ds.graphics_line().text().equals("The built-in screen is driven by UHD Graphics 630 (the integrated GPU)."));
     CHECK(ds.graphics_button().text().equals("Use GeForce GTX 1650 for the Built-in Screen") && ds.graphics_button().enabled() && !ds.graphics_button().is_default());
@@ -826,7 +826,7 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     st::Inventory inventory;
     NoticeDialog notices(a);
     desktop::ComputerManager cm(a);
@@ -839,7 +839,7 @@ static void ui_guide_settings() {
     cm.on_open_device_properties(device.handler());
     cm.on_open_bluetooth_properties(bluetooth.handler());
     CHECK(mgr.add_window(&cm));
-    w.layout();
+    layout_checked(w);
     MenuBar& bar = cm.menu_bar();
     CHECK(cm.title().equals("Computer Manager") && standard_menu_order(bar) && menus_have_access_keys(cm, bar) && help_menu_ends_in_about(bar, "Computer Manager"));
     CHECK(bar.menu(0)->item(bar.menu(0)->item_count() - 1)->text.view().equals("Exit"));
@@ -847,7 +847,7 @@ static void ui_guide_settings() {
     CHECK(!bar.find_item("Edit", "Copy Row")->enabled() && !bar.find_item("Device", "Properties")->enabled() && !bar.find_item("Device", "Display Settings")->enabled());
     CHECK(!choose(w, bar, "Device", "Properties") && device.count == 0 && network.count == 0);
     CHECK(bar.find_item("View", "Threads")->checked() && choose(w, bar, "View", "Hardware") && cm.tabs().selected_page() == 2 && bar.find_item("View", "Hardware")->checked());
-    w.layout();
+    layout_checked(w);
     TreeView& tree = cm.hardware_tree();
     // A wired adapter: Properties, by the menu and by Alt+Enter.
     tree.select(st::tree_node(tree, "Fake NIC"));
@@ -895,7 +895,7 @@ static void ui_guide_settings() {
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
-    w.layout();
+    layout_checked(w);
     filesystem::RamFileSystem fs(a);
     CHECK(fs.create_directory("/Linux") == filesystem::Status::Ok && fs.create_directory("/Linux/opt") == filesystem::Status::Ok &&
           fs.create_directory("/Linux/opt/notes") == filesystem::Status::Ok);
@@ -911,7 +911,7 @@ static void ui_guide_settings() {
       m.set_notices(&notices);
       CHECK(mgr.add_window(&m));
       m.set_services(&fs, &net);
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = m.menu_bar();
       CHECK(m.title().equals("App Manager") && standard_menu_order(bar) && menus_have_access_keys(m, bar) && help_menu_ends_in_about(bar, "App Manager"));
       CHECK(bar.menu(0)->item(bar.menu(0)->item_count() - 1)->text.view().equals("Exit"));

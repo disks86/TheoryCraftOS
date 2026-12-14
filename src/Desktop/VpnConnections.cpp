@@ -35,7 +35,7 @@ using vpn::VpnState;
 
 namespace {
 
-constexpr int32_t kPad = 12, kGap = 8, kLine = 22, kButtonWidth = 96, kButtonHeight = 26, kListWidth = 330, kLabelWidth = 96;
+constexpr int32_t kPad = 12, kGap = 8, kLine = 22, kCommandWidth = 104, kCommandHeight = gui::Painter::kControlHeight, kListWidth = 380, kLabelWidth = 96;
 constexpr uint64_t kWaitSliceUs = 200000;   // how often a waiting question looks whether the window is going away
 
 Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) {
@@ -1247,15 +1247,23 @@ bool VpnConnections::on_key(const KeyArgs& args) {
 void VpnConnections::layout() {
   const Rect2D c = client_rect();
   const int32_t width = static_cast<int32_t>(c.width), height = static_cast<int32_t>(c.height);
-  const int32_t bottom = c.y + height - kButtonHeight;
+  const int32_t bottom = c.y + height - kCommandHeight;
   // Left: the list and its buttons. Right: how the connection is doing, Connect and Disconnect. Below: the log. Bottom: the vault and Close.
   list_label_.set_bounds(rect(c.x, c.y, kListWidth, kLine - 4));
   const int32_t list_bottom = c.y + 250;
-  list_.set_bounds(rect(c.x, c.y + kLine, kListWidth, list_bottom - c.y - kLine - kButtonHeight - kGap));
-  const int32_t row_y = list_bottom - kButtonHeight;
-  const int32_t small = (kListWidth - 3 * kGap) / 4;
+  list_.set_bounds(rect(c.x, c.y + kLine, kListWidth, list_bottom - c.y - kLine - kCommandHeight - kGap));
+  const int32_t row_y = list_bottom - kCommandHeight;
+  // The buttons under the list are as wide as their labels need, and share out what is left of the list's width.
   Button* const row[] = {&new_, &import_, &edit_, &delete_};
-  for (int32_t i = 0; i < 4; ++i) row[i]->set_bounds(rect(c.x + i * (small + kGap), row_y, small, kButtonHeight));
+  int32_t needed = 3 * kGap;
+  for (const Button* b : row) needed += Button::standard_size_for(b->text()).width;
+  const int32_t extra = kListWidth > needed ? (kListWidth - needed) / 4 : 0;
+  int32_t bx = c.x;
+  for (Button* b : row) {
+    const int32_t bw = Button::standard_size_for(b->text()).width + extra;
+    b->set_bounds(rect(bx, row_y, bw, kCommandHeight));
+    bx += bw + kGap;
+  }
   const int32_t rx = c.x + kListWidth + 2 * kGap, rw = c.x + width - rx;
   Label* const labels[] = {&status_label_, &connection_label_, &server_label_, &address_label_, &dns_label_, &traffic_label_, &time_label_};
   Label* const values[] = {&status_value_, &connection_value_, &server_value_, &address_value_, &dns_value_, &traffic_value_, &time_value_};
@@ -1263,13 +1271,14 @@ void VpnConnections::layout() {
     labels[i]->set_bounds(rect(rx, c.y + kLine + i * kLine, kLabelWidth, kLine - 4));
     values[i]->set_bounds(rect(rx + kLabelWidth, c.y + kLine + i * kLine, rw - kLabelWidth, kLine - 4));
   }
-  connect_.set_bounds(rect(rx, row_y, kButtonWidth, kButtonHeight));
-  disconnect_.set_bounds(rect(rx + kButtonWidth + kGap, row_y, kButtonWidth, kButtonHeight));
+  connect_.set_bounds(rect(rx, row_y, kCommandWidth, kCommandHeight));
+  disconnect_.set_bounds(rect(rx + kCommandWidth + kGap, row_y, kCommandWidth, kCommandHeight));
   log_label_.set_bounds(rect(c.x, list_bottom + kGap, 200, kLine - 4));
   log_.set_bounds(rect(c.x, list_bottom + kGap + kLine, width, bottom - kGap - (list_bottom + kGap + kLine)));
-  master_.set_bounds(rect(c.x, bottom, 150, kButtonHeight));
-  import_again_.set_bounds(rect(c.x + 150 + kGap, bottom, 130, kButtonHeight));
-  close_.set_bounds(rect(c.x + width - kButtonWidth, bottom, kButtonWidth, kButtonHeight));
+  const int32_t master_width = Button::standard_size_for(master_.text()).width;
+  master_.set_bounds(rect(c.x, bottom, master_width, kCommandHeight));
+  import_again_.set_bounds(rect(c.x + master_width + kGap, bottom, Button::standard_size_for(import_again_.text()).width, kCommandHeight));
+  close_.set_bounds(rect(c.x + width - kCommandWidth, bottom, kCommandWidth, kCommandHeight));
   Frame::layout();
 }
 

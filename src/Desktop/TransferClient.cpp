@@ -128,7 +128,7 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
 
   // The row that connects: a host (or a whole address), who signs in, the port and how the connection is secured.
   connect_row_.set_dock(DockStyle::Top);
-  connect_row_.set_size(0, 30);
+  connect_row_.set_size(0, gui::Painter::kControlHeight + 6);
   connect_row_.set_padding(Insets::all(3));
   host_label_.set_text("Host:");
   user_label_.set_text("User name:");
@@ -150,8 +150,10 @@ TransferClient::TransferClient(allocators::IAllocator& allocator)
     Control* control;
     int32_t width;
   };
-  const Part row[] = {{&host_label_, 40},     {&host_, 200},    {&user_label_, 80}, {&user_, 110},    {&password_label_, 72}, {&password_box_, 110},
-                      {&port_label_, 40},     {&port_, 52},     {&protocol_label_, 66}, {&protocol_, 180}, {&connect_, 84},        {&disconnect_, 92}};
+  // (the whole row fits the window's width, 1100: the buttons are as wide as their labels need)
+  const Part row[] = {{&host_label_, 40},     {&host_, 160},    {&user_label_, 80}, {&user_, 110},    {&password_label_, 72}, {&password_box_, 110},
+                      {&port_label_, 40},     {&port_, 52},     {&protocol_label_, 66}, {&protocol_, 150},
+                      {&connect_, gui::Button::standard_size_for("Connect").width}, {&disconnect_, gui::Button::standard_size_for("Disconnect").width}};
   for (const Part& part : row) {
     part.control->set_dock(DockStyle::Left);
     part.control->set_size(part.width, 0);

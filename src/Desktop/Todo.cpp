@@ -26,7 +26,7 @@ namespace desktop {
 using namespace gui;
 
 namespace {
-constexpr int32_t kGap = 6, kRowHeight = 24, kLabelHeight = 22, kButtonHeight = 26, kLabelWidth = 88;
+constexpr int32_t kGap = 6, kRowHeight = 24, kLabelHeight = 22, kCommandHeight = gui::Painter::kControlHeight, kLabelWidth = 88;
 // The menu's "Move to" commands, one whole text per bucket (title capitalization, as menu items have it).
 const char* const kMoveCommands[kBucketCount] = {"Move to Today", "Move to Tomorrow", "Move to This Week", "Move to Next Week", "Move to Someday"};
 // The most of an item's text a question quotes (a line of the question holds about 45 characters).
@@ -386,7 +386,7 @@ void Todo::layout() {
   place(show_label_, rect(left, y, kLabelWidth, kRowHeight));
   place(show_, rect(left + kLabelWidth, y, 180, kRowHeight));
   y += kRowHeight + kGap;
-  const int32_t form_height = 2 * (kRowHeight + 4) + kButtonHeight + kGap + kLabelHeight;
+  const int32_t form_height = 2 * (kRowHeight + 4) + kCommandHeight + kGap + kLabelHeight;
   const int32_t list_height = height - (y - top) - form_height - kGap;
   place(list_, rect(left, y, width, list_height > 60 ? list_height : 60));
   y += (list_height > 60 ? list_height : 60) + kGap;
@@ -401,10 +401,10 @@ void Todo::layout() {
   Button* const row[] = {&add_, &save_, &done_, &delete_, &clear_};
   for (Button* button : row) {
     const int32_t w = button == &done_ ? 128 : button == &clear_ ? 144 : 64;
-    place(*button, rect(x, y, w, kButtonHeight));
+    place(*button, rect(x, y, w, kCommandHeight));
     x += w + kGap;
   }
-  y += kButtonHeight + kGap;
+  y += kCommandHeight + kGap;
   place(status_, rect(left, y, width, kLabelHeight));
 }
 

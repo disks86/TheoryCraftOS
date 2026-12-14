@@ -130,7 +130,7 @@ static void ui_guide_browser() {
     b.set_page_loader(&loader);
     b.set_notices(&notices);
     b.set_file_dialog(&files);
-    w.layout();
+    layout_checked(w);
     MenuBar& bar = b.menu_bar();
 
     // The title: the page first, then the program; a new tab has a name of its own; a file is named as the explorer names it (no path).
@@ -384,7 +384,7 @@ static void ui_guide_browser() {
     // File > Close closes the frame; so does Ctrl+W.
     CHECK(b.manager() && choose(w, bar, "File", "Close") && !b.manager());
     CHECK(mgr.add_window(&b));
-    w.layout();
+    layout_checked(w);
     w.set_focus(&b.address_box());
     ctrl(w, 'w');
     CHECK(!b.manager());
@@ -405,14 +405,14 @@ static void ui_guide_browser() {
     auto* host = static_cast<TabFrame*>(b->host());
     CHECK(host && host->as_tabs() && host->tab_count() == 1);
     host->set_bounds({20, 20, 800, 560});
-    w.layout();
+    layout_checked(w);
     CHECK(host->title().equals("New Tab - Web Browser"));
     refresh_menus(w, b->menu_bar());
     CHECK(item_enabled(b->menu_bar(), "File", "New Tab"));
     CHECK(choose(w, b->menu_bar(), "File", "New Tab") && host->tab_count() == 2);
     auto* second = static_cast<desktop::WebBrowser*>(host->tab_at(1));
     CHECK(second != b && host->selected() == second);
-    w.layout();
+    layout_checked(w);
     // Alt+A reaches the address box of the tab that is shown; Alt+Left / Alt+Right are still Back and Forward.
     w.set_focus(&second->page());
     alt(w, 'a');

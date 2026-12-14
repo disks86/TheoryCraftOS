@@ -28,7 +28,7 @@ using namespace gui;
 
 namespace {
 
-constexpr int32_t kPad = 12, kLine = 22, kButtonHeight = 26, kGap = 8;
+constexpr int32_t kPad = 12, kLine = 22, kCommandHeight = gui::Painter::kControlHeight, kGap = 8;
 
 Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) {
   return {x, y, static_cast<uint32_t>(width > 0 ? width : 0), static_cast<uint32_t>(height > 0 ? height : 0)};
@@ -55,9 +55,9 @@ void place_buttons(const Rect2D& area, Button& first, Button& second, void (*pla
   const int32_t a = first.preferred_size().width, b = second.preferred_size().width;
   int32_t width = a > b ? a : b;
   width = width < 96 ? 96 : width;
-  const int32_t right = area.x + static_cast<int32_t>(area.width), y = area.y + static_cast<int32_t>(area.height) - kButtonHeight;
-  place(first, rect(right - 2 * width - kGap, y, width, kButtonHeight));
-  place(second, rect(right - width, y, width, kButtonHeight));
+  const int32_t right = area.x + static_cast<int32_t>(area.width), y = area.y + static_cast<int32_t>(area.height) - kCommandHeight;
+  place(first, rect(right - 2 * width - kGap, y, width, kCommandHeight));
+  place(second, rect(right - width, y, width, kCommandHeight));
 }
 
 }  // namespace
@@ -354,7 +354,7 @@ bool FormDialog::show(WindowManager& manager, StringView title, StringView headi
   note2_.set_visible(has_note2_);
   extra_.set_visible(has_extra_);
   const int32_t height = 2 * kPad + 30 /* the title bar */ + kLine + (has_note_ ? kLine : 0) + (has_note2_ ? kLine : 0) + kGap + static_cast<int32_t>(count) * (kLine + kGap) + kLine + kGap +
-                         kButtonHeight;
+                         kCommandHeight;
   set_bounds(centered(manager, kWidth, height));
   if (!manager.add_window(this, /*modal=*/true)) return false;
   if (Window* win = window()) {
@@ -445,7 +445,7 @@ void FormDialog::layout() {
   place_buttons(area, ok_, cancel_, &Control::place);
   if (has_extra_) {
     const int32_t wanted = extra_.preferred_size().width;
-    place(extra_, rect(area.x, area.y + static_cast<int32_t>(area.height) - kButtonHeight, wanted < 96 ? 96 : wanted, kButtonHeight));
+    place(extra_, rect(area.x, area.y + static_cast<int32_t>(area.height) - kCommandHeight, wanted < 96 ? 96 : wanted, kCommandHeight));
   }
 }
 
@@ -727,16 +727,16 @@ void KeyAgentDialog::layout() {
   const Rect2D area = client_rect();
   const int32_t width = static_cast<int32_t>(area.width), height = static_cast<int32_t>(area.height), side = 130;
   place(heading_, rect(area.x, area.y, width, kLine));
-  const int32_t top = area.y + kLine + kGap, bottom = area.y + height - kButtonHeight - kGap - kLine - kGap;
+  const int32_t top = area.y + kLine + kGap, bottom = area.y + height - kCommandHeight - kGap - kLine - kGap;
   place(list_, rect(area.x, top, width - side - kGap, bottom - top));
   Button* const buttons[] = {&add_, &remove_, &remove_all_};
   int32_t y = top;
   for (Button* button : buttons) {
-    place(*button, rect(area.x + width - side, y, side, kButtonHeight));
-    y += kButtonHeight + kGap;
+    place(*button, rect(area.x + width - side, y, side, kCommandHeight));
+    y += kCommandHeight + kGap;
   }
   place(message_, rect(area.x, bottom + kGap, width, kLine));
-  place(close_, rect(area.x + width - 96, area.y + height - kButtonHeight, 96, kButtonHeight));
+  place(close_, rect(area.x + width - 96, area.y + height - kCommandHeight, 96, kCommandHeight));
 }
 
 }  // namespace desktop

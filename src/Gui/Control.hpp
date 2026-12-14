@@ -77,6 +77,8 @@ class Control {
   // The size a docked control asks for (height for Top/Bottom, width for Left/Right). 0 means "use
   // default_size()".
   void set_size(int32_t width, int32_t height) { UiGuard lock(this); size_ = {width, height}; invalidate(); }
+  // The smallest size at which the control still shows all of its text (0: no limit). Layouts must not place it smaller.
+  virtual Size minimum_size() const { return {0, 0}; }
   Size preferred_size() const {
     const Size d = default_size();
     return {size_.width > 0 ? size_.width : d.width, size_.height > 0 ? size_.height : d.height};

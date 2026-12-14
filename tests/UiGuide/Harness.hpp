@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <set>
+#include <typeinfo>
 #include "Desktop/Format.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -76,10 +78,48 @@ struct Screen {
   uint32_t px(int32_t x, int32_t y) const { return surface.row(y)[x]; }
 };
 
+// --- Every control that is shown is at least as large as its minimum_size(): a button's or progress bar's text is never cut off (sections
+// 12 and 13). A control not laid out yet (no area) is skipped; its turn comes at the next check after a layout.
+static int g_too_small = 0;
+static std::set<std::string> g_too_small_seen;   // each control reported once, by where it is and what it says
+static void check_text_fits(Control& c) {
+  if (!c.visible()) return;
+  const Rect2D& b = c.bounds();
+  const Size m = c.minimum_size();
+  // ...and inside its parent, so that none of it is cut off by the parent's edge.
+  const Control* parent = c.parent();
+  const bool outside = parent && (m.width > 0 || m.height > 0) &&
+                       (b.x < 0 || b.y < 0 || b.x + static_cast<int64_t>(b.width) > parent->bounds().width ||
+                        b.y + static_cast<int64_t>(b.height) > parent->bounds().height);
+  if (b.width > 0 && b.height > 0 && (outside || static_cast<int32_t>(b.width) < m.width || static_cast<int32_t>(b.height) < m.height)) {
+    ++g_too_small;
+    std::string what = typeid(c).name();
+    if (const Button* button = dynamic_cast<const Button*>(&c)) what += " \"" + std::string(button->text().data(), button->text().size()) + "\"";
+    for (const Control* up = c.parent(); up; up = up->parent()) what += std::string(" in ") + typeid(*up).name();
+    char size[64];
+    snprintf(size, sizeof(size), " is %ux%u at %d,%d, needs %dx%d%s", b.width, b.height, b.x, b.y, m.width, m.height, outside ? ", outside its parent" : "");
+    what += size;
+    if (g_too_small_seen.insert(what).second) printf("  too small for its text: %s\n", what.c_str());
+  }
+  for (uint32_t i = 0; i < c.child_count(); ++i) check_text_fits(*c.child(i));
+}
+[[maybe_unused]] static void check_text_fits(Window& w) {
+  const int before = g_too_small;
+  for (uint32_t i = 0; i < w.child_count(); ++i) check_text_fits(*w.child(i));
+  if (Control* popup = w.popup()) check_text_fits(*popup);
+  if (g_too_small != before) { printf("FAILED %s: controls too small for their text\n", __FILE__); ++g_failed; }
+}
+// Lays the window out and checks the sizes.
+[[maybe_unused]] static void layout_checked(Window& w) {
+  w.layout();
+  check_text_fits(w);
+}
+
 [[maybe_unused]] static void press(Window& w, uint8_t usage, uint8_t modifiers = 0) {
   KeyArgs k;
   k.usage = usage; k.modifiers = modifiers; k.character = hardware::key_to_ascii(usage, modifiers);
   w.key(k);
+  check_text_fits(w);
 }
 // Alt and a letter ('a'..'z'): the access key of a label in the active frame.
 [[maybe_unused]] static void alt(Window& w, char letter) { press(w, static_cast<uint8_t>(key::kA + (letter - 'a')), modifier::kLeftAlt); }
@@ -97,6 +137,7 @@ struct Screen {
   w.mouse_move(x, y);
   w.mouse_button(x, y, MouseButton::Left, true);
   w.mouse_button(x, y, MouseButton::Left, false);
+  check_text_fits(w);
 }
 [[maybe_unused]] static void right_click(Window& w, int32_t x, int32_t y) {
   w.mouse_move(x, y);

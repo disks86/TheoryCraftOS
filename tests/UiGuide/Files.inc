@@ -130,7 +130,7 @@ static void ui_guide_files() {
       ex.set_file_system(&fs);
       ex.set_bounds({0, 0, 600, 400});
       CHECK(mgr.add_window(&ex));
-      w.layout();
+      layout_checked(w);
       MenuBar& bar = ex.menu_bar();
 
       // Menus: the standard order, access keys, Help last ending in About; File ends in Close after a separator; Edit holds the transfer commands.
@@ -143,7 +143,7 @@ static void ui_guide_files() {
       // The title names the folder shown, without its path; the list of drives is just the application.
       CHECK(ex.title().equals("File Explorer"));
       CHECK(ex.open_folder("/work") && ex.title().equals("work - File Explorer"));
-      w.layout();
+      layout_checked(w);
       CHECK(ex.view().item_count() == 5);   // sub, a.txt, b.txt, c.txt, d.txt
 
       // With nothing selected the commands that need a selection are disabled, not left to fail (they are brought up to date as a menu opens).
@@ -275,7 +275,7 @@ static void ui_guide_files() {
       ctrl(w, 'x');
       CHECK(ex.status_label().text().equals("Cut \"a.txt\". It moves when you paste it.") && files_exists(fs, "/work/a.txt"));
       CHECK(ex.open_folder("/other"));
-      w.layout();
+      layout_checked(w);
       bar.open_menu(1);
       CHECK(files_enabled(bar, "Edit", "Paste"));
       w.close_popup();
@@ -293,7 +293,7 @@ static void ui_guide_files() {
       CHECK(!files_enabled(bar, "Edit", "Paste"));
       w.close_popup();
       CHECK(ex.open_folder("/other"));
-      w.layout();
+      layout_checked(w);
       // Text that names no file: one message that says what is the matter (no notice dialog here, so the status line carries it).
       CHECK(cb.set_text("just words") && !ex.paste());
       CHECK(ex.status_label().text().equals("The clipboard does not hold files or folders, so there is nothing to paste here."));
@@ -325,7 +325,7 @@ static void ui_guide_files() {
       // Dragging: Esc cancels and nothing moves; dropped on a folder the item moves into it.
       {
         CHECK(ex.open_folder("/work"));
-        w.layout();
+        layout_checked(w);
         const Point from = files_item_point(a, ex, "b.txt"), to = files_item_point(a, ex, "sub");
         w.mouse_move(from.x, from.y);
         w.mouse_button(from.x, from.y, MouseButton::Left, true);
@@ -478,7 +478,7 @@ static void ui_guide_files() {
       auto open = [&](const char* path) {
         const bool ok = props.show(path);
         if (!props.manager()) CHECK(mgr.add_window(&props));   // modeless: an ordinary frame, not a modal one
-        w.layout();
+        layout_checked(w);
         return ok;
       };
       auto type_name = [&](const char* name) {
