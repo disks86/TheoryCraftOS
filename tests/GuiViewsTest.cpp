@@ -5389,6 +5389,7 @@ static void test_word_processor() {
       refresh_menus();
       CHECK(!enabled("File", "Open...") && !enabled("File", "Save As...") && !enabled("File", "Print...") && !enabled("Edit", "Undo") && !enabled("Edit", "Cut") &&
             !enabled("Edit", "Find Next") && !enabled("Format", "Text Color...") && enabled("Tools", "Check Spelling") && checked("Tools", "Check Spelling") && checked("Tools", "Check Grammar"));
+      CHECK(!enabled("File", "Export as PDF..."));   // (as Save As: no disk and no dialog yet)
       writer.set_file_system(&fs);
       writer.set_file_dialog(&dlg);
       writer.set_print_dialog(&print);
@@ -5499,6 +5500,36 @@ static void test_word_processor() {
                file->read(0, ArrayView<uint8_t>(head, magic.size()), &got) == filesystem::Status::Ok && got == magic.size() && memcmp(head, magic.data(), magic.size()) == 0;
       };
       CHECK(file_starts_with(path.view(), StringView("PK\x03\x04", 4)) && writer.format() == wp::FileFormat::Docx);
+      // File > Export as PDF: the Save dialog for a PDF document, starting with the document's name; the PDF is written, and the document
+      // keeps its own file, name, format and saved state.
+      {
+        refresh_menus();
+        CHECK(enabled("File", "Export as PDF..."));
+        const std::string title_before(writer.title().data(), writer.title().size());
+        CHECK(choose(w, bar, "File", "Export as PDF...") && dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.name_box().text().equals("letter.pdf"));
+        dlg.ok_button().click();
+        CHECK(!dlg.showing() && label(writer.status_label()) == "Exported \"letter.pdf\".");
+        String pdf_path(a);   // (".../letter.docx" -> ".../letter.pdf")
+        CHECK(pdf_path.assign(path.view().first(path.size() - 5)) && pdf_path.append(".pdf"));
+        CHECK(file_starts_with(pdf_path.view(), "%PDF-1.7"));
+        CHECK(writer.path().equals(path.view()) && writer.title().equals(StringView(title_before.data(), title_before.size())) && writer.format() == wp::FileFormat::Docx &&
+              !view.modified());
+        // A changed document stays changed; Ctrl+Shift+E is the shortcut, and the dialog asks before replacing the file.
+        w.set_focus(&view);
+        type_char(w, '!');
+        CHECK(view.modified());
+        press(w, key::kA + 4, modifier::kLeftControl | modifier::kLeftShift);   // Ctrl+Shift+E
+        CHECK(dlg.showing() && dlg.name_box().text().equals("letter.pdf"));
+        dlg.ok_button().click();
+        CHECK(dlg.replace_dialog().showing());
+        dlg.replace_dialog().accept_button().click();   // Replace
+        CHECK(!dlg.showing() && label(writer.status_label()) == "Exported \"letter.pdf\".");
+        CHECK(writer.path().equals(path.view()) && writer.format() == wp::FileFormat::Docx && view.modified());
+        view.undo();
+        CHECK(!view.modified() && text_of(0) == "Hello world");
+        // The desktop does not give PDF files to the word processor.
+        CHECK(!desktop::WordProcessor::is_document_name("/letter.pdf"));
+      }
       auto letter_is_back = [&] {
         return text_of(0) == "Hello world" && view.document().paragraph(0).style_at(0).bold() && view.document().paragraph(0).style_at(0).italic() &&
                view.document().paragraph_count() == 3 && view.document().paragraph(1).style().alignment == wp::Alignment::Center &&

@@ -121,12 +121,12 @@ static void ui_guide_word_processor() {
       CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
       press(w, key::kEscape);
       CHECK(!ask.showing() && wp.view().modified());
-      // Save needs a name first: Save As offers the document's name as a Rich Text file.
+      // Save needs a name first: Save As offers the document's name as a Word document (the format of a new document).
       ctrl(w, 's');
-      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") && dlg.name_box().text().substr(dlg.name_box().text().size() - 4).equals(".rtf"));
-      dlg.name_box().set_text("memo.rtf");
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") && dlg.name_box().text().substr(dlg.name_box().text().size() - 5).equals(".docx"));
+      dlg.name_box().set_text("memo.docx");
       dlg.ok_button().click();
-      CHECK(wp.title().equals("memo.rtf - Word Processor") && wp.status_label().text().equals("Saved \"memo.rtf\".") && !wp.view().modified());
+      CHECK(wp.title().equals("memo.docx - Word Processor") && wp.status_label().text().equals("Saved \"memo.docx\".") && !wp.view().modified());
       // Messages are whole sentences that name the document and say what to do.
       CHECK(!wp.open_file("/gone.rtf") && notices.showing() && notices.kind() == NoticeKind::Error &&
             notices.message().equals("\"gone.rtf\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));

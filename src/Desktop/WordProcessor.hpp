@@ -20,7 +20,8 @@
 // numbered paragraphs, line spacing and page breaks, shown as the pages they print on (gui::DocumentView) and checked for spelling and
 // grammar as they are written. Documents open and save in every common word processor format (WordProcessor/Formats.hpp): Word
 // (.docx, .docm, .dotx, .dotm), Word 97-2003 (.doc, .dot), OpenDocument (.odt, .ott, .fodt), Works (.wps), Rich Text (.rtf), web pages (.html), Markdown
-// (.md) and plain text (.txt). A document is saved in the format it was opened in; a new one as a Word document. See docs/WordProcessor.md.
+// (.md) and plain text (.txt). A document is saved in the format it was opened in; a new one as a Word document. File > Export as PDF writes
+// its pages as a PDF file (WordProcessor/PdfExport.hpp). See docs/WordProcessor.md.
 //
 // Every command is in the menus, with its shortcut; the format bar under the menus repeats the common ones and shows the state of the
 // text at the caret. Edit > Find opens the find bar at the bottom (Escape closes it).
@@ -73,6 +74,10 @@ class WordProcessor : public DocumentFrame {
   bool save_file(StringView path = StringView());
   void ask_open();
   void ask_save_as();
+  // File > Export as PDF: the Save dialog for a PDF file, then the document written as PDF there. The document's own file, name, format and
+  // modified state stay as they are.
+  void ask_export_pdf();
+  bool export_pdf(StringView path);
   void ask_print();
   void show_find(bool replace);
   void hide_find();
@@ -133,6 +138,7 @@ class WordProcessor : public DocumentFrame {
   static void on_print_picked(void* self, gui::Control&);
   static void on_open_picked(void* self, gui::Control&);
   static void on_save_picked(void* self, gui::Control&);
+  static void on_export_picked(void* self, gui::Control&);
   static void on_color_picked(void* self, gui::Control&);
 
   void start_new();
@@ -222,7 +228,7 @@ class WordProcessor : public DocumentFrame {
   gui::CheckBox match_case_;
   font::FontSet fonts_;                  // the fonts the document is set in (the system's bundled ones, read when text is first shown)
   gui::DocumentView view_;
-  gui::MenuItem *open_item_ = nullptr, *save_item_ = nullptr, *save_as_item_ = nullptr, *print_item_ = nullptr;
+  gui::MenuItem *open_item_ = nullptr, *save_item_ = nullptr, *save_as_item_ = nullptr, *export_item_ = nullptr, *print_item_ = nullptr;
   gui::MenuItem *undo_item_ = nullptr, *redo_item_ = nullptr, *cut_item_ = nullptr, *copy_item_ = nullptr, *paste_item_ = nullptr, *delete_item_ = nullptr;
   gui::MenuItem *find_next_item_ = nullptr, *find_previous_item_ = nullptr;
   gui::MenuItem *bold_item_ = nullptr, *italic_item_ = nullptr, *underline_item_ = nullptr, *strike_item_ = nullptr, *color_item_ = nullptr;

@@ -2,7 +2,7 @@
 
 Word Processor is the kernel-mode application for formatted documents: letters, reports, lists. It is in the Start menu, opens Word,
 Word 97-2003, OpenDocument, Works and Rich Text documents from the file explorer, and opens and saves every common word processor format (see
-[Files](#files)). It checks spelling and grammar with the system's proofing service ([Proofing.md](Proofing.md)).
+[Files](#files)). It exports documents as PDF ([PDF](#pdf)). It checks spelling and grammar with the system's proofing service ([Proofing.md](Proofing.md)).
 
 ## Folders
 
@@ -20,13 +20,18 @@ Word 97-2003, OpenDocument, Works and Rich Text documents from the file explorer
 | `src/WordProcessor/FormatCommon.hpp` | What the formats share: font names to families, heading sizes, list indents, UTF-8 |
 | `src/WordProcessor/DocumentLayout.hpp` | Lines and pages: wrapping, alignment, indents, lists, spacing, page breaks, hit testing |
 | `src/WordProcessor/FontMeasurer.hpp` | Measures text with the system's fonts (`font::FontSet`) |
-| `src/WordProcessor/PagePainter.hpp` | Draws a page onto an `IRenderer2D` (screen and printer) |
+| `src/WordProcessor/PagePainter.hpp` | Draws a page: one walk over its lines into an `IPageSink`, an `IRenderer2D` (screen and printer) or a PDF page |
+| `src/WordProcessor/PdfExport.hpp` | The document as a PDF file |
+| `src/Document/Pdf/PdfWriter.hpp` | PDF 1.7 files for any application: objects, streams, the cross-reference table, pages, the information dictionary |
+| `src/Document/Pdf/TrueTypeSubset.hpp` | TrueType subsets for embedding, and the facts a font descriptor gives |
 | `src/Gui/Controls/DocumentView.hpp` | The control: pages on a desk, caret, selection, keys, mouse, clipboard, squiggles, context menu |
 | `src/Gui/Controls/ToolButton.hpp` | A small picture button for the format bar |
 | `src/Desktop/WordProcessor.hpp` | The application window: menus, format bar, find bar, status bar, files, printing |
 | `tests/WordProcessorTest.cpp` | Host test of the model, the Rich Text reader and writer, and the layout |
 | `tests/WordFormatsTest.cpp` | Host test of every format together: detection, a full document through each format and back, memory failures |
 | `tests/DocxTest.cpp`, `tests/DocTest.cpp`, `tests/OdtTest.cpp`, `tests/WorksTest.cpp`, `tests/HtmlMarkdownTest.cpp` | Host tests of each reader and writer, with files written by AbiWord in `tests/data/wordprocessor` |
+| `tests/PdfTest.cpp` | Host test of the PDF writer and the TrueType subsetter, with damaged fonts |
+| `tests/PdfExportTest.cpp` | Host test of PDF export, checked with poppler and Ghostscript where they are installed |
 | `tests/GuiViewsTest.cpp` (`test_word_processor`) | Host test of the control and the application |
 
 The model, the file format and the layout do not depend on the GUI, so another application (a mail client, a help viewer) can use
@@ -85,9 +90,33 @@ never fails on content, only on memory.
 
 The writer produces RTF that these programs read back, with the text in Unicode escapes.
 
+## PDF
+
+File > Export as PDF (Ctrl+Shift+E) writes the document's pages as a PDF 1.7 file. The Save dialog it opens starts beside the document's
+file (or in the documents folder for a new document) with the document's name and `.pdf`, and asks before replacing a file. The export
+leaves the document's own file, name, format and saved state alone. The desktop does not open PDF files in Word Processor.
+
+- Each page of the file is a page of the layout at 100%, the view's first zoom: the same lines and page breaks as on the screen, every
+  glyph where the view draws it. (A layout at a higher zoom is not the same layout: each line's height is rounded up to a whole pixel of
+  its zoom, which at 375% moved the lines up to eight pixels of 96 dpi from the view's by the foot of a page.) Horizontal positions keep
+  the layout's 1/64 pixel; vertical ones are whole pixels of 96 dpi (0.75 point), as on the screen.
+- The page walk is `PagePainter`'s, the one the screen and the printer use; the PDF is one more `IPageSink`.
+- Text is text: each face the document uses is embedded as a subset (Type 0 font, CIDFontType2, Identity-H, the font's own glyph
+  numbers), with a ToUnicode map from the characters the glyphs were shaped from, so the text can be searched and copied. Each line is
+  one TJ array per font and colour, with adjustments where the layout's pen and the reader's would part (justified blanks, tabs).
+  Underlines and strikethroughs are filled rectangles; bullets and numbers are text.
+- The box of a character no font has, the console font's glyphs and a font whose licence (OS/2 `fsType`) forbids embedding are drawn by
+  Type 3 fonts whose glyphs are their shapes (the box as a frame, the console font's pixels as squares, a TrueType glyph as its outline),
+  with their characters in a ToUnicode map too.
+- The file has no clock in it: the same document gives the same bytes, and its `/ID` is a hash of its content.
+
+The host test checks the files with poppler (`pdfinfo`, `pdffonts`, `pdftotext`, `pdftoppm`) and Ghostscript: no errors or warnings, the
+page count and size, the subset fonts with their Unicode maps, the text back in order, and every line of every page within two pixels
+of where `PagePainter` draws it at 96 dpi.
+
 ## The application
 
-- **File**: New, Open, Save, Save As (in any of the formats above), Print, Exit. Print sends every page (or the range chosen in the dialog) as pictures set at 192
+- **File**: New, Open, Save, Save As (in any of the formats above), Export as PDF, Print, Exit. Print sends every page (or the range chosen in the dialog) as pictures set at 192
   dots to the inch, through `IPrintService::print_pages`.
 - **Edit**: Undo, Redo, Cut, Copy, Paste, Delete, Select All, Find (Ctrl+F), Find Next and Previous (F3, Shift+F3), Replace (Ctrl+H).
   The find bar sits above the status bar; Esc puts it away. Replace All is one undo step.
@@ -115,8 +144,8 @@ Formatting survives cut, copy and paste inside one Word Processor window; the sy
 - One paper size (US Letter, one-inch margins), portrait. There is no page setup dialog.
 - Tables, pictures, headers and footers, footnotes, comments, tracked changes and style sheets are not in the model. Every reader keeps
   the text of tables (a paragraph per cell) and drops the rest, so saving such a file loses them; so are macros of .docm and .dotm files.
-- Apple Pages (.pages), WordPerfect (.wpd), Windows Write (.wri) and PDF are not read or written; nor are Works spreadsheets (.wks)
-  and databases (.wdb), which are not word processor documents.
+- Apple Pages (.pages), WordPerfect (.wpd) and Windows Write (.wri) are not read or written, and PDF is only written (Export as PDF);
+  nor are Works spreadsheets (.wks) and databases (.wdb) read, which are not word processor documents.
 - Word 6 and Word 95 binary files (an FIB before Word 97's) are refused as damaged: [MS-DOC] does not describe their FIB, style sheet or
   one-byte sprms, and there is no such file or program here to check a reader against. Encrypted (password-protected) documents of
   every format are refused.
@@ -130,3 +159,5 @@ Formatting survives cut, copy and paste inside one Word Processor window; the sy
   bundled fonts' coverage.
 - Text runs left to right; there is no bidirectional layout and no hyphenation.
 - Spelling and grammar are US English only, as the proofing service is.
+- PDF export writes plain PDF 1.7: no structure tree (tagged PDF for screen readers), no bookmarks, no PDF/A metadata. The console font's
+  Type 3 glyphs are drawn only when the bundled fonts are missing, which the host tests cannot arrange; that path is checked by review.

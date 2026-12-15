@@ -31,6 +31,7 @@ struct DbLoginFields {
   bool login = true;       // a user and a password
   bool user_required = true;
   bool tls = true;
+  bool tls_negotiated = true;   // the server says whether it does TLS; if not, TlsMode::Prefer means a plain connection
   const char* usual_user = "";   // what the user's name commonly is ("postgres", "root", "sa")
 };
 

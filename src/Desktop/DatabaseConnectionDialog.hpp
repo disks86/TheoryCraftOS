@@ -82,6 +82,7 @@ class DatabaseConnectionDialog final : public gui::Frame {
   void add_row(gui::Panel& row, gui::Label& label, StringView text, gui::Control& box);
   database::IDatabaseDriver* driver() const;
   void type_changed();
+  void encryption_changed();
   void browse_now();
   void file_picked();
   void test_now();

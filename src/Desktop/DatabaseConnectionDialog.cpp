@@ -76,6 +76,7 @@ DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& alloc
 
   for (const char* name : kTlsNames) tls_.add_item(name);
   type_.on_selection_changed(Handler::immediate(&call<&DatabaseConnectionDialog::type_changed>, this));
+  tls_.on_selection_changed(Handler::immediate(&call<&DatabaseConnectionDialog::encryption_changed>, this));
   password_.set_password(true);
   TextBox* const boxes[] = {&name_, &host_, &database_, &user_, &password_};
   for (TextBox* box : boxes) box->set_max_length(static_cast<uint32_t>(DatabaseSources::kMaxTextBytes));
@@ -185,7 +186,7 @@ bool DatabaseConnectionDialog::show(WindowManager& manager, database::DatabaseMa
   type_.set_selected_index(chosen);
   type_changed();
   if (id) user_.set_text(source.user.view());
-  set_message(password_kept_ ? "Leave the password empty to keep the one you typed before." : "");
+  if (password_kept_) set_message("Leave the password empty to keep the one you typed before.");
   const Rect2D area = manager.dialog_area();
   const int32_t left = (static_cast<int32_t>(area.width) - kWidth) / 2, top = (static_cast<int32_t>(area.height) - kHeight) / 3;
   set_bounds({area.x + (left > 0 ? left : 0), area.y + (top > 0 ? top : 0), static_cast<uint32_t>(kWidth), static_cast<uint32_t>(kHeight)});
@@ -211,7 +212,14 @@ void DatabaseConnectionDialog::type_changed() {
   password_.set_enabled(fields.login && !fields.file);
   tls_.set_enabled(fields.tls && !fields.file);
   if (id_ == 0) user_.set_text(fields.login && !fields.file ? StringView(fields.usual_user) : StringView());
-  set_message(StringView());
+  encryption_changed();
+}
+
+// Some servers cannot be asked whether they encrypt, so "when the server offers it" comes to no encryption: that is said, for the password goes that way.
+void DatabaseConnectionDialog::encryption_changed() {
+  const database::IDatabaseDriver* d = driver();
+  const bool plain = d && d->login_fields().tls && !d->login_fields().tls_negotiated && tls_.selected_index() >= 0 && kTlsModes[tls_.selected_index()] == TlsMode::Prefer;
+  set_message(plain ? StringView("This kind of server cannot say whether it encrypts: the connection will not be encrypted. Choose \"Always\" if the server is set up for it.") : StringView());
 }
 
 // The message under the boxes, broken between words into lines that fit; what is too long even for all of them ends in dots.

@@ -37,6 +37,7 @@ class MongoDriver final : public IDatabaseDriver {
   DbLoginFields login_fields() const override {
     DbLoginFields fields;
     fields.user_required = false;
+    fields.tls_negotiated = false;   // (a server for TLS takes nothing else, and one without it just hangs up)
     return fields;
   }
   bool handles_scheme(StringView scheme) const override { return scheme.equals("mongodb") || scheme.equals("mongo"); }
