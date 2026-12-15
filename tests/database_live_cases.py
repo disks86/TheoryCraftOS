@@ -125,3 +125,40 @@ def mongodb(r, pw):
     r.case('mongodb: objects', u(db='shop'), ['db.createView("bigview", "big", [{$match: {i: 5}}])', 'db.createCollection("ts", {timeseries: {timeField: "t"}})', 'db.getCollection("odd name").insertOne({a: 1})', 'db.big.createIndex({i: -1}, {name: "byi"})', '.tree'],
         ['^- Database shop', 'Collection big', 'Index byi', 'Collection odd name'], never=('AddressSanitizer', 'runtime error', '^! (?!.*not authorized on)'))   # (system.views is for nobody)
     r.case('mongodb: use', u(), ['use shop', '.scope', 'db.big.findOne()'], [r'^= shop\|', 'rows=1'])
+
+
+def sqlserver(r, pw):
+    u = lambda user='sa', db='', options='', **k: r.url('sqlserver', user, db, options, **k)
+    r.case('sqlserver: prefers TLS', u(), ['SELECT 1 AS one', 'CREATE DATABASE shop', f"CREATE LOGIN app WITH PASSWORD = '{pw}'", '.ping'], [r'connected sqlserver version=16\..* encrypted=1', '^: one$', '^= 1$', '# ok'])
+    r.case('sqlserver: plain', u(options='sslmode=disable'), ['SELECT 1'], ['encrypted=0', '^= 1$'])
+    r.case('sqlserver: another user', u('app'), ['SELECT SUSER_SNAME()', 'USE shop'], ['^= app$', r'^! server error \[.*916|^! server error'])
+    r.case('sqlserver: wrong password', u(password='wrong'), [], ['^! connect authentication failed .*Login failed'])
+    r.case('sqlserver: no such database', u(db='nope'), [], ['^! connect .*nope'])
+    tls_cases(r, 'sqlserver', 'sa', 'shop')
+    r.case('sqlserver: numbers and text', u(db='shop'), [
+        "SELECT CAST(1 AS bit), CAST(255 AS tinyint), CAST(-32768 AS smallint), -2147483648, CAST(-9223372036854775808 AS bigint), CAST(1.5 AS real), CAST(0.1 AS float), CAST('12345678901234567890.123456789' AS decimal(38,9)), CAST(-1.5 AS numeric(5,2)), CAST(-922337203685477.5808 AS money), CAST(1.23 AS smallmoney)",
+        "SELECT N'Grüße 你好 🙂', CAST('abc' AS char(5)), CAST(N'é' COLLATE Latin1_General_CI_AS AS varchar(5)), N'', NULL, CAST(N'x' AS ntext), CAST('y' AS text), CAST('<a b=\"1\"/>' AS xml), CAST(N'ü' COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar(9))",
+        "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), 100000) AS big, LEN(REPLICATE(CAST(N'x' AS nvarchar(max)), 100000))", ".hex SELECT CAST(0x00ff10 AS varbinary(max))", '.hex SELECT CAST(0x01 AS binary(3))'],
+        [r'^= (1|true)\|255\|-32768\|-2147483648\|-9223372036854775808\|1\.5\|0\.1\|12345678901234567890\.123456789\|-1\.50\|-922337203685477\.5808\|1\.2300$', r'^= Grüße 你好 🙂\|abc  \|é\|\|\\N\|x\|y\|<a b="1"/>\|ü$', r'x{1000}\|100000$', '^= 00ff10$', '^= 010000$'])
+    r.case('sqlserver: dates and the odd types', u(db='shop'), [
+        "SELECT CAST('2024-02-29' AS date), CAST('0001-01-01' AS date), CAST('23:59:59.1234567' AS time), CAST('01:02:03' AS time(0)), CAST('2024-01-02T03:04:05.997' AS datetime), CAST('1753-01-01' AS datetime), CAST('2024-01-02T03:04:00' AS smalldatetime), CAST('9999-12-31T23:59:59.9999999' AS datetime2), CAST('2024-01-02T03:04:05.678+02:00' AS datetimeoffset(3))",
+        "SELECT CAST('A1B2C3D4-0000-1111-2222-333344445555' AS uniqueidentifier), CAST(5 AS sql_variant), CAST(N'v' AS sql_variant), CAST(CAST('2024-02-29' AS date) AS sql_variant), CAST('/1/2/' AS hierarchyid).ToString(), geography::Point(47.6, -122.3, 4326).ToString()", 'SELECT geometry::Point(1, 2, 0), hierarchyid::GetRoot()', 'SELECT @@VERSION'],
+        [r'^= 2024-02-29\|0001-01-01\|23:59:59\.1234567\|01:02:03\|2024-01-02 03:04:05\.997\|1753-01-01 00:00:00(\.000)?\|2024-01-02 03:04:00\|9999-12-31 23:59:59\.9999999\|2024-01-02 03:04:05\.678 ?\+02:00$', r'^= A1B2C3D4-0000-1111-2222-333344445555\|5\|v\|2024-02-29\|/1/2/\|POINT', '^= ', '^= Microsoft SQL Server 2022'])
+    r.case('sqlserver: parameters', u(db='shop'), [".params i:42 r:2.5 t:it's b:00ff n y ;; SELECT ?, ?, ?, ?, ?, ?, '?' AS q", '.params i:7 ;; SELECT ? + 1', '.params t:abc ;; SELECT CAST(? AS int)', '.params t:Grüße ;; SELECT LEN(?)'],
+        [r"^= 42\|2\.5\|it's\|.*00ff\|\\N\|(1|true)\|\?$", '^= 8$', '^! server error', '^= 5$'])
+    r.case('sqlserver: transactions, errors, messages', u(db='shop'), [
+        'CREATE TABLE t (id int IDENTITY PRIMARY KEY, name varchar(5) UNIQUE)', '.begin', "INSERT INTO t(name) VALUES ('a'),('b')", '.rollback', 'SELECT COUNT(*) FROM t', '.begin', "INSERT INTO t(name) VALUES ('a')", '.scope', '.commit', 'SELECT COUNT(*) FROM t',
+        "INSERT INTO t(name) VALUES ('a')", 'SELECT 1; SELECT 2; SELECT nope FROM t', 'SELECT 3', "PRINT 'hello; there'", "RAISERROR('careful', 10, 1) WITH NOWAIT", "RAISERROR('stop', 16, 1); SELECT 4", 'SELEC 1 FROM', "SELECT 1/0", "THROW 50001, 'mine', 1",
+        'CREATE PROCEDURE two @n int OUTPUT AS BEGIN SELECT 10; UPDATE t SET name = name; SELECT 20; SET @n = 5; RETURN 3 END', 'DECLARE @x int; EXEC two @x OUTPUT; SELECT @x', 'EXEC two 1', 'SET NOCOUNT ON; SELECT 6', "SELECT name FROM t FOR XML PATH('')", 'SELECT name FROM t FOR JSON PATH', 'SELECT id, name FROM t COMPUTE SUM(id)'],
+        ['changed=2', '^= 0$', r'^= shop\|dbo\|1$', '^= 1$', r'^! server error .*UNIQUE', r'^! server error .*nope', '^= 3$', '^~ .*hello; there', '^~ .*careful', '^! server error .*stop', '^! server error', '^! server error .*[Dd]ivide', '^! server error .*mine', '^= 10$', '^= 20$', '^= 5$', '^= 10$', '^= 6$', '^= <name>a</name>', r'^= \[\{"name":"a"\}\]', '^! server error'])
+    r.case('sqlserver: cancelling, then going on', u(db='shop'), [".cancel 500 WAITFOR DELAY '00:00:20'", 'SELECT 5', '.cancel 400 SELECT COUNT_BIG(*) FROM sys.all_columns a, sys.all_columns b, sys.all_columns c', '.ping', '.cancel 300 SELECT a.* FROM sys.all_columns a, sys.all_columns b', 'SELECT 6'], ['^! cancelled', '^= 5$', '^! cancelled', '# ok', '^= 6$'])
+    r.case('sqlserver: an answer over the limit', u(db='shop', options='max_result_bytes=100000'), ['SELECT a.name FROM sys.all_columns a', 'SELECT 7'], ['^! answer too large', '^= 7$'])
+    r.case('sqlserver: a hundred thousand rows', u(db='shop'), ["SELECT TOP 100000 ROW_NUMBER() OVER (ORDER BY (SELECT 1)), CONCAT('row ', ROW_NUMBER() OVER (ORDER BY (SELECT 1))) FROM sys.all_columns a, sys.all_columns b"], [r'^= 1\|row 1$', 'rows=100000'])
+    r.case('sqlserver: a script longer than a packet', u(db='shop'), ['SELECT ' + "N'%s' AS long, 8" % ('z' * 30000)], [r'z{1000}\|8$'])
+    r.case('sqlserver: USE', u(), ['USE shop', '.scope', '.use master', '.scope', '.use nope', '.use shop', 'SELECT COUNT(*) FROM t'], [r'^= shop\|', r'^= master\|', '^! server error', '^= 1$'])
+    r.case('sqlserver: objects', u(db='shop'), [
+        'CREATE SCHEMA [Sales Dept]', 'CREATE TABLE [Sales Dept].[Order ]]x]]] (a int NOT NULL, b decimal(10,2) NOT NULL DEFAULT 1.5, c nvarchar(40), g AS (a * 2) PERSISTED, v varbinary(max), CONSTRAINT pk PRIMARY KEY NONCLUSTERED (a, b DESC), CHECK (a > 0))',
+        'CREATE TABLE child (id int IDENTITY(5,2), a int, b decimal(10,2), m datetime2(3) SPARSE, CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES [Sales Dept].[Order ]]x]]] ON DELETE CASCADE)', 'CREATE INDEX part ON child (a DESC) INCLUDE (b) WHERE a > 5',
+        'CREATE VIEW v AS SELECT a, COUNT(*) AS n FROM child GROUP BY a', 'CREATE SEQUENCE sq AS int START WITH 5', 'CREATE FUNCTION addy(@a int, @b int) RETURNS int AS BEGIN RETURN @a + @b END', 'CREATE TRIGGER trg ON child AFTER INSERT AS BEGIN SET NOCOUNT ON END',
+        'CREATE TYPE phone FROM varchar(20) NOT NULL', 'CREATE TYPE tt AS TABLE (x int PRIMARY KEY)', "EXEC sp_addextendedproperty 'MS_Description', 'a child', 'SCHEMA', 'dbo', 'TABLE', 'child'", 'CREATE TABLE temporal (id int PRIMARY KEY, f datetime2 GENERATED ALWAYS AS ROW START, u datetime2 GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (f, u)) WITH (SYSTEM_VERSIONING = ON)', '.tree shop'],
+        ['Table child', 'Foreign Key fk', 'Sales Dept/Table Order \\]x\\]'], never=('AddressSanitizer', 'runtime error', r'^! (?!.*([Ff]ull-text|dm_pal_|does not show the text))'))

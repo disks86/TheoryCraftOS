@@ -170,6 +170,7 @@ struct FakeSqlServer {
   std::vector<std::string> sql_log;
   std::vector<Parameter> parameters;
   std::string declarations;
+  bool interrupted_first = false, interrupted_rows = false;   // an attention gets two messages: how the statement ended (after some rows), and the acknowledgement
   int logins = 0, attentions = 0, prelogins = 0;
   uint8_t asked_encryption = 0xFF;
   std::string instance;
@@ -232,6 +233,7 @@ struct FakeSqlServer {
     if (type == 0x06) {
       ++attentions;
       if (!stream.empty()) complain("an attention with a body");
+      if (interrupted_first && !silent) say((interrupted_rows ? tds::table({"a"}, {{"1"}, {"2"}}, tds::kMore) : tds::Bytes()) + tds::done(tds::kFailed, 0xFD));
       if (!silent) say(tds::done(tds::kAttention));
       return;
     }
