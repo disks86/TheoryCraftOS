@@ -486,6 +486,12 @@ static void ui_guide_editors() {
       sp.grid().select(0, 0);
       sp.grid().select(0, 1, true);
       CHECK(sp.summary_label().text().equals("Count: 1   Sum: 5   Average: 5"));
+      // Save needs a name first: Save As offers the sheet's name as an Excel workbook; Esc saves nothing. With one sheet there is none to go to.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.title().equals("Save As") && dlg.name_box().text().ends_with(".xlsx"));
+      press(w, key::kEscape);
+      CHECK(!dlg.showing() && sp.modified());
+      CHECK(!bar.find_item("Sheet", "Previous Sheet")->enabled() && !bar.find_item("Sheet", "Next Sheet")->enabled());
       // Unsaved changes: New asks; Cancel keeps the sheet; closing asks; Don't Save closes.
       gui::MessageDialog& ask = sp.save_question();
       CHECK(choose(w, bar, "File", "New") && ask.showing());

@@ -20,36 +20,39 @@
 // Help: About Spreadsheet), a formula bar
 // (the active cell's address and the text of the cell, which is where cells are edited), the grid of cells and a status bar with the sums of the selected
 // numbers. Typing in the grid starts an edit in the formula bar (the text shows in the cell as well); Enter keeps it and moves down, Tab keeps it and moves
-// right, Escape drops it; so does nothing but clicking another cell keep it. Cells hold numbers, text and formulas (see spreadsheet::Sheet). Sheets are
-// saved and opened as CSV files. Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S do what the menu items do. The title is "Sheet name - Spreadsheet" (a new one is
+// right, Escape drops it; so does nothing but clicking another cell keep it. Cells hold numbers, text and formulas (see spreadsheet::Sheet). Workbooks are
+// opened and saved in the formats of spreadsheet::FileFormat (docs/Spreadsheet.md). One with several sheets has a list of them beside the formula bar, and
+// Ctrl+Page Up and Ctrl+Page Down go from sheet to sheet. Ctrl+N, Ctrl+O, Ctrl+S and Ctrl+Shift+S do what the menu items do. The title is "Sheet name - Spreadsheet" (a new one is
 // "Sheet 1", "Sheet 2"...), and New, Open and closing the window ask Save / Don't Save / Cancel first when there are unsaved changes (see DocumentFrame).
 // Copy puts the selected cells on the clipboard as tab separated text; pasting that into the sheet again moves the cell references of copied formulas along.
-// Every change to the cells (an entry, Delete, Cut, Paste) can be taken back with Undo (Ctrl+Z) and made again with Redo (Ctrl+Y): the sheet as it was is
+// Every change to the cells (an entry, Delete, Cut, Paste) can be taken back with Undo (Ctrl+Z) and made again with Redo (Ctrl+Y): the cells as they were are
 // remembered before each one, up to kMaxUndoSteps of them within kMaxUndoBytes. A right click on a cell (Shift+F10, the Menu key) opens the cells' menu.
 #pragma once
 #include "Desktop/DocumentFrame.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "FileSystem/IFileSystem.hpp"
 #include "Gui/Controls/ContextMenu.hpp"
+#include "Gui/Controls/DropDown.hpp"
 #include "Gui/Controls/Label.hpp"
 #include "Gui/Controls/Menu.hpp"
 #include "Gui/Controls/Panel.hpp"
 #include "Gui/Controls/SpreadsheetGrid.hpp"
 #include "Gui/Controls/TextBox.hpp"
 #include "ObjectContainer/List.hpp"
-#include "Spreadsheet/Sheet.hpp"
+#include "Spreadsheet/Formats.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace desktop {
 
 class Spreadsheet : public DocumentFrame {
  public:
-  static constexpr uint64_t kMaxFileBytes = 8u << 20;
+  static constexpr uint64_t kMaxFileBytes = 64u << 20;
   static constexpr uint32_t kMaxUndoSteps = 32;
   static constexpr uint64_t kMaxUndoBytes = 4u << 20;
 
   explicit Spreadsheet(allocators::IAllocator& allocator);
 
-  // Does the file name say it is a sheet (a .csv)?
+  // Does the file name say it is a spreadsheet? (Not for web pages, XML and plain text, which have programs of their own.)
   static bool is_sheet_name(StringView name);
 
   // The filesystem files are opened from and saved to (nullptr: none). It must outlive the window.
@@ -57,17 +60,25 @@ class Spreadsheet : public DocumentFrame {
   // The dialog that Open and Save As use (nullptr: none, the commands are then disabled). It must outlive the window.
   void set_file_dialog(FileDialog* dialog) { dialog_ = dialog; }
 
-  // Starts an empty, unnamed sheet. False (and nothing changes yet) while there are unsaved changes: the question about them is then on the screen
+  // Starts an empty, unnamed workbook. False (and nothing changes yet) while there are unsaved changes: the question about them is then on the screen
   // and the new sheet starts when the answer allows it.
   bool new_document();
-  // Loads the CSV file at `path`. False if it cannot be read (an error dialog says why) or unsaved changes are in the way.
+  // Loads the file at `path`, whatever its format. False if it cannot be read (an error dialog says why) or unsaved changes are in the way.
   bool open_file(StringView path);
-  // Writes the sheet to `path` (the file it came from when empty; with neither, the Save As dialog opens and this returns false).
+  // Writes the workbook to `path` (the file it came from when empty; with neither, the Save As dialog opens and this returns false). The name's extension
+  // says the format.
   bool save_file(StringView path = StringView());
   void ask_open();
   void ask_save_as();
 
-  spreadsheet::Sheet& sheet() { return sheet_; }
+  // The sheet that is shown, and the workbook it is in.
+  spreadsheet::Sheet& sheet();
+  uint32_t sheet_count() const { return book_ ? book_->sheet_count() : 0; }
+  uint32_t active_sheet() const { return book_ ? book_->active() : 0; }
+  void show_sheet(uint32_t index);
+  gui::DropDown& sheet_list() { return sheets_; }
+  spreadsheet::FileFormat format() const { return format_; }
+  bool modified() const { return (book_ && book_->modified()) || widths_changed_; }
   gui::SpreadsheetGrid& grid() { return grid_; }
   gui::TextBox& formula_bar() { return formula_; }
   gui::Label& name_label() { return name_box_; }
@@ -100,7 +111,7 @@ class Spreadsheet : public DocumentFrame {
   bool can_redo() const { return redo_.count() > 0; }
 
  protected:
-  bool document_modified() const override { return sheet_.modified() || restored_; }
+  bool document_modified() const override { return modified(); }
   bool save_document() override { return save_file(); }
   void carry_out(Next next, StringView path) override;
   void say(StringView text) override { status_.set_text(text); }
@@ -108,13 +119,16 @@ class Spreadsheet : public DocumentFrame {
  private:
   class View final : public gui::ISheetView {
    public:
-    explicit View(spreadsheet::Sheet& sheet) : sheet_(sheet) {}
-    uint32_t column_count() const override { return spreadsheet::kColumns; }
-    uint32_t row_count() const override { return spreadsheet::kRows; }
-    bool cell_text(uint32_t column, uint32_t row, String* out, bool* right) override { return sheet_.display(column, row, out, right); }
+    explicit View(Spreadsheet& owner) : owner_(owner) {}
+    uint32_t column_count() const override { return columns_; }
+    uint32_t row_count() const override { return rows_; }
+    bool cell_text(uint32_t column, uint32_t row, String* out, bool* right) override { return owner_.sheet().display(column, row, out, right); }
+    // The part of the sheet that can be reached: some way past the cells in use (the whole of it would leave the scroll bars nothing to show).
+    void measure();
 
    private:
-    spreadsheet::Sheet& sheet_;
+    Spreadsheet& owner_;
+    uint32_t columns_ = 52, rows_ = 1000;
   };
 
   // The grid, with the one thing a context menu needs: a right click on a cell outside the selection selects that cell first.
@@ -127,21 +141,58 @@ class Spreadsheet : public DocumentFrame {
       if (column < selection_left() || column > selection_right() || row < selection_top() || row > selection_bottom()) select(column, row);
     }
   };
-  // The sheet as it was before a change.
-  struct Snapshot {
-    explicit Snapshot(allocators::IAllocator& allocator) : csv(allocator) {}
-    String csv;
+  // One cell as it was before a change, and all that one command changed (a cell may be in it more than once: the first time counts).
+  struct OldCell {
+    explicit OldCell(allocators::IAllocator& allocator) : text(allocator) {}
     uint32_t column = 0, row = 0;
+    uint16_t format = 0;
+    String text;
+  };
+  struct Step {
+    explicit Step(allocators::IAllocator& allocator) : cells(allocator) {}
+    List<OldCell> cells;
+    uint32_t sheet = 0, column = 0, row = 0;   // what was shown, and the active cell
+    int32_t resized = -1;                      // the column whose width changed
+    uint32_t width = 0;
+    uint64_t bytes = 0;
+  };
+  using History = List<UniquePointer<Step>>;
+  // A cell that was copied, by its place in the copied block.
+  struct CopiedCell {
+    explicit CopiedCell(allocators::IAllocator& allocator) : text(allocator) {}
+    uint32_t column = 0, row = 0;
+    uint16_t format = 0;
+    String text;
   };
 
   static void on_undo(void* self, gui::Control&);
   static void on_redo(void* self, gui::Control&);
   static void on_about(void* self, gui::Control&);
   static void on_menu_opening(void* self, gui::Control&);
-  bool remember(List<Snapshot>* history);
-  void remember_for_undo();
-  bool swap_with(List<Snapshot>* from, List<Snapshot>* to);
+  static void on_previous_sheet(void* self, gui::Control&);
+  static void on_next_sheet(void* self, gui::Control&);
+  static void on_sheet_picked(void* self, gui::Control&);
+  static void on_column_resized(void* self, gui::Control&);
+  bool begin_step(History* history);
+  bool record(History* history, uint32_t column, uint32_t row);
+  void end_step(History* history);
+  void begin_change();
+  // Changes a cell inside begin_change() and end_change().
+  void put(uint32_t column, uint32_t row, StringView text);
+  void put(uint32_t column, uint32_t row, StringView text, uint16_t format);
+  void clear_cells(uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1);
+  void end_change();
+  bool swap_with(History* from, History* to);
   void forget_history();
+  // What is edited for a cell: its text, for a date the date and not its number; and keeps what was typed.
+  void text_to_edit(uint32_t column, uint32_t row, String* out);
+  void enter(uint32_t column, uint32_t row, StringView typed);
+  template <class Function>
+  void for_selected_cells(Function&& function);
+  // Another workbook takes the place of this one / another sheet is shown.
+  void take_book(UniquePointer<spreadsheet::Workbook> book);
+  void fill_sheet_list();
+  void sheet_shown();
   void start_new();
   void show_open_dialog();
   void update_menus();
@@ -163,23 +214,28 @@ class Spreadsheet : public DocumentFrame {
   static void on_edit_requested(void* self, gui::Control&);
   static void on_formula_changed(void* self, gui::Control&);
   void begin_edit(char first);
-  bool read_into_sheet(StringView path);
-  bool write_from_sheet(StringView path);
+  bool read_book(StringView path);
+  bool write_book(StringView path);
   void changed();                 // the sheet's cells changed: redraw, title, summary
   void show_active();             // the address and the text of the active cell
   void update_summary();
 
-  spreadsheet::Sheet sheet_;
+  UniquePointer<spreadsheet::Workbook> book_;
+  spreadsheet::Sheet none_;       // stands in when there was no memory for a workbook
+  spreadsheet::FileFormat format_ = spreadsheet::FileFormat::Xlsx;   // of the document's file
+  char separator_ = 0;            // of the text file it came from
+  bool widths_changed_ = false;   // (the sheets only know about their cells)
   View view_;
   gui::MenuBar menu_;
   gui::Panel formula_panel_, status_bar_;
   gui::Label name_box_, status_, summary_;
   gui::TextBox formula_;
+  gui::DropDown sheets_;
   Cells grid_;
   gui::ContextMenu cell_menu_;
   gui::MenuItem *open_item_ = nullptr, *save_item_ = nullptr, *save_as_item_ = nullptr, *undo_item_ = nullptr, *redo_item_ = nullptr, *paste_item_ = nullptr, *ctx_paste_ = nullptr;
-  List<Snapshot> undo_, redo_;
-  bool restored_ = false;   // an undo or redo put back cells that differ from the file (the sheet itself only knows about its own edits)
+  gui::MenuItem *previous_item_ = nullptr, *next_item_ = nullptr;
+  History undo_, redo_;
   filesystem::IFileSystem* fs_ = nullptr;
   FileDialog* dialog_ = nullptr;
   bool editing_ = false, updating_ = false;
@@ -187,6 +243,8 @@ class Spreadsheet : public DocumentFrame {
   // The cells last copied: where they came from, and the clipboard's count then (to know that what is on it is still ours).
   uint32_t copy_column_ = 0, copy_row_ = 0;
   uint64_t copy_sequence_ = 0;
+  uint32_t copy_columns_ = 0, copy_rows_ = 0;
+  List<CopiedCell> copied_;
 };
 
 }  // namespace desktop

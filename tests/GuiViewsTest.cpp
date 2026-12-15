@@ -7691,6 +7691,138 @@ static void test_spreadsheet_app() {
     press(w, key::kA + 14, modifier::kLeftControl);   // Ctrl+O without a dialog: Open is disabled, the key does nothing
     CHECK(!sp.menu_bar().find_item("File", "Open...")->enabled() && sp.status_label().text().first(10).equals("\"nope.csv\""));
     CHECK(desktop::Spreadsheet::is_sheet_name("/a/b.csv") && desktop::Spreadsheet::is_sheet_name("X.CSV") && !desktop::Spreadsheet::is_sheet_name("a.txt") && !desktop::Spreadsheet::is_sheet_name(".csv"));
+    CHECK(desktop::Spreadsheet::is_sheet_name("b.xlsx") && desktop::Spreadsheet::is_sheet_name("/d.ir/b.ODS") && desktop::Spreadsheet::is_sheet_name("b.xls") && !desktop::Spreadsheet::is_sheet_name("b.html") && !desktop::Spreadsheet::is_sheet_name("b.xml") && !desktop::Spreadsheet::is_sheet_name("b.docx"));
+    w.render();
+    mgr.remove_window(&sp);
+    w.set_clipboard(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
+// Workbooks: several sheets, the formats, what a format cannot hold, dates, and undo across all of it.
+static void test_spreadsheet_workbooks() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    make_file(fs, "/two.xml",
+              "<?xml version=\"1.0\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">"
+              "<Styles><Style ss:ID=\"d\"><NumberFormat ss:Format=\"dd/mm/yyyy\"/></Style></Styles>"
+              "<Worksheet ss:Name=\"First\"><Table><Column ss:Width=\"120\"/><Row><Cell><Data ss:Type=\"Number\">2</Data></Cell>"
+              "<Cell ss:StyleID=\"d\"><Data ss:Type=\"DateTime\">2024-05-01T00:00:00.000</Data></Cell><Cell ss:Formula=\"=Second!R1C1*2\"><Data ss:Type=\"Number\">42</Data></Cell></Row></Table></Worksheet>"
+              "<Worksheet ss:Name=\"Second\"><Table><Row><Cell><Data ss:Type=\"Number\">21</Data></Cell></Row><Row ss:Index=\"1500\"><Cell ss:Index=\"60\"><Data ss:Type=\"String\">far</Data></Cell></Row></Table></Worksheet></Workbook>");
+    make_file(fs, "/semi.csv", "a;b\r\n1;2\r\n");
+    make_file(fs, "/bad.xlsx", "PK\x03\x04 nothing that can be read");
+    Screen screen(a, 800, 600);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {800, 600});
+    kernel::Clipboard clipboard(a);
+    w.set_clipboard(&clipboard);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    desktop::Spreadsheet sp(a);
+    CHECK(mgr.add_window(&sp));
+    w.layout();
+    sp.set_file_system(&fs);
+    gui::SpreadsheetGrid& g = sp.grid();
+    w.set_focus(&g);
+    CHECK(sp.sheet_count() == 1 && !sp.sheet_list().visible() && sp.format() == spreadsheet::FileFormat::Xlsx && !sp.modified());
+
+    w.set_focus(&sp.formula_bar());
+    CHECK(sp.open_file("/two.xml") && sp.sheet_count() == 2 && sp.active_sheet() == 0 && sp.sheet_list().visible() && sp.sheet_list().selected_text().equals("First") && sp.format() == spreadsheet::FileFormat::ExcelXml);
+    CHECK(w.focus() == &g);
+    CHECK(g.column_width(0) == 160 && g.column_width(1) == gui::SpreadsheetGrid::kDefaultColumnWidth && shows(a, sp, 1, 0, "01/05/2024") && shows(a, sp, 2, 0, "42"));
+    w.layout();
+    CHECK(sp.sheet_list().bounds().width == 140 && sp.formula_bar().bounds().width > 100);
+
+    // A date is edited as a date.
+    g.select(1, 0);
+    CHECK(sp.formula_bar().text().equals("2024-05-01"));
+    press(w, key::kF1 + 1);
+    press(w, key::kEnter);
+    CHECK(!sp.modified() && !sp.can_undo() && sp.sheet().text(1, 0).equals("45413"));   // (kept as it was: no change)
+    g.select(1, 0);
+    type_text(w, "2025-01-31");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 1, 0, "31/01/2025") && sp.sheet().text(1, 0).equals("45688") && sp.modified());
+
+    // From sheet to sheet; the cells far out can be reached.
+    press(w, key::kPageDown, modifier::kLeftControl);
+    CHECK(sp.active_sheet() == 1 && sp.sheet_list().selected_text().equals("Second") && shows(a, sp, 0, 0, "21") && g.column_width(0) == gui::SpreadsheetGrid::kDefaultColumnWidth);
+    g.select(59, 1499);
+    CHECK(g.active_column() == 59 && g.active_row() == 1499 && sp.name_label().text().equals("BH1500") && sp.formula_bar().text().equals("far"));
+    String title(a);
+    gui::SpreadsheetGrid::column_title(701, &title);
+    CHECK(title.view().equals("ZZ"));
+    gui::SpreadsheetGrid::column_title(702, &title);
+    CHECK(title.view().equals("AAA"));
+    gui::SpreadsheetGrid::column_title(16383, &title);
+    CHECK(title.view().equals("XFD"));
+    press(w, key::kPageDown, modifier::kLeftControl);
+    CHECK(sp.active_sheet() == 1);   // (there is no further one)
+    g.select(0, 0);
+    type_text(w, "10");
+    sp.sheet_list().set_selected_index(0);   // another sheet is picked while typing: the text is kept
+    CHECK(sp.active_sheet() == 0 && !sp.editing() && shows(a, sp, 2, 0, "20"));
+    // Undo goes back to the sheet that was changed; then the change before it, on the first.
+    CHECK(sp.undo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "21") && sp.undo() && sp.active_sheet() == 0 && shows(a, sp, 1, 0, "01/05/2024") && shows(a, sp, 2, 0, "42") && !sp.undo());
+    CHECK(sp.redo() && shows(a, sp, 1, 0, "31/01/2025") && sp.redo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "10") && !sp.redo());
+
+    // Copied cells bring their formats along; a date is text for others.
+    sp.show_sheet(0);
+    g.select(0, 0);
+    g.select(2, 0, true);
+    sp.copy_selection();
+    String clip(a);
+    CHECK(clipboard.get_text(&clip) && clip.view().equals("2\t31/01/2025\t=Second!$A$1*2\n"));
+    g.select(0, 4);
+    sp.paste();
+    CHECK(shows(a, sp, 1, 4, "31/01/2025") && sp.sheet().text(2, 4).equals("=Second!$A$1*2") && g.selection_right() == 2 && g.selection_bottom() == 4);
+    CHECK(sp.undo() && sp.sheet().text(1, 4).empty() && sp.sheet().format(1, 4) == 0);
+
+    // A column that is dragged wider is a change like others.
+    const Rect2D first = g.cell_rect(0, 0);
+    const Point corner = g.window_origin();
+    const int32_t edge = corner.x + first.x + static_cast<int32_t>(first.width) - 1, top = corner.y + 8;
+    w.mouse_move(edge, top);
+    w.mouse_button(edge, top, MouseButton::Left, true);
+    w.mouse_move(edge + 40, top);
+    w.mouse_button(edge + 40, top, MouseButton::Left, false);
+    CHECK(g.column_width(0) == 200 && sp.sheet().column_width(0) == 200 && sp.undo() && g.column_width(0) == 160 && sp.redo() && g.column_width(0) == 200);
+
+    // Each format by its extension, and back.
+    static const char* const kNames[] = {"/o.xlsx", "/o.xls", "/o.xlsb", "/o.ods", "/o.xml"};
+    for (const char* name : kNames) {
+      CHECK(sp.save_file(StringView(name)) && !sp.modified() && sp.path().equals(StringView(name)));
+      CHECK(sp.new_document() && sp.sheet_count() == 1 && !sp.sheet_list().visible() && sp.open_file(StringView(name)));
+      CHECK(sp.sheet_count() == 2 && sp.active_sheet() == 0 && shows(a, sp, 1, 0, "31/01/2025") && shows(a, sp, 2, 0, "20") && sp.sheet().text(2, 0).equals("=Second!$A$1*2") && g.column_width(0) == 200);
+    }
+    // A format of one sheet: the others are not in the file, so the workbook still counts as changed.
+    g.select(5, 5);
+    type_text(w, "x");
+    press(w, key::kEnter);
+    CHECK(!sp.save_file("/one.csv") && sp.modified() && sp.status_label().text().first(29).equals("Only the sheet \"First\" was sa"));
+    CHECK(sp.save_file("/whole.xlsx") && !sp.modified() && sp.open_file("/one.csv") && sp.sheet_count() == 1 && shows(a, sp, 2, 0, "20") && sp.format() == spreadsheet::FileFormat::Csv);
+
+    // Text keeps the separator it had.
+    CHECK(sp.open_file("/semi.csv") && shows(a, sp, 1, 1, "2"));
+    g.select(1, 1);
+    type_text(w, "3");
+    press(w, key::kEnter);
+    CHECK(sp.save_file());
+    UniquePointer<filesystem::IFile> f;
+    char got[16] = {};
+    uint64_t n = 0;
+    CHECK(fs.open_file("/semi.csv", filesystem::OpenMode::Read, &f) == filesystem::Status::Ok && f->read(0, ByteView(reinterpret_cast<uint8_t*>(got), 15), &n) == filesystem::Status::Ok && !strcmp(got, "a;b\n1;3\n"));
+    f.reset();
+
+    // A file that cannot be read leaves what is open alone.
+    CHECK(!sp.open_file("/bad.xlsx") && sp.path().equals("/semi.csv") && shows(a, sp, 1, 1, "3") && sp.status_label().text().first(32).equals("\"bad.xlsx\" could not be opened: "));
+    CHECK(!sp.save_file("/x.sxc") && sp.path().equals("/semi.csv"));
+    g.select_all();
+    CHECK(sp.summary_label().text().first(8).equals("Count: 2"));
+    sp.copy_selection();
+    CHECK(clipboard.get_text(&clip) && clip.view().equals("a\tb\n1\t3\n"));   // (as far as the sheet is used)
     w.render();
     mgr.remove_window(&sp);
     w.set_clipboard(nullptr);
@@ -10092,6 +10224,7 @@ int main() {
   test_tabs();
   test_spreadsheet_grid();
   test_spreadsheet_app();
+  test_spreadsheet_workbooks();
   test_spreadsheet_tabs();
   test_web_browser();
   test_web_form();

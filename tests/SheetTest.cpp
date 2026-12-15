@@ -101,14 +101,14 @@ static void test_operators() {
   CHECK(formula_shows("=\"a\"\"b\"", "a\"b"));
   CHECK(formula_shows("=\"abc\"+1", "#VALUE!"));
   CHECK(formula_shows("=\"4\"+1", "5"));
-  CHECK(formula_shows("=1=1", "1"));
-  CHECK(formula_shows("=1<>1", "0"));
-  CHECK(formula_shows("=2>1", "1"));
-  CHECK(formula_shows("=2<=1", "0"));
-  CHECK(formula_shows("=\"a\"=\"A\"", "1"));
-  CHECK(formula_shows("=\"a\"<\"b\"", "1"));
-  CHECK(formula_shows("=1<\"a\"", "1"));
-  CHECK(formula_shows("=0.1+0.2=0.3", "1"));
+  CHECK(formula_shows("=1=1", "TRUE"));
+  CHECK(formula_shows("=1<>1", "FALSE"));
+  CHECK(formula_shows("=2>1", "TRUE"));
+  CHECK(formula_shows("=2<=1", "FALSE"));
+  CHECK(formula_shows("=\"a\"=\"A\"", "TRUE"));
+  CHECK(formula_shows("=\"a\"<\"b\"", "TRUE"));
+  CHECK(formula_shows("=1<\"a\"", "TRUE"));
+  CHECK(formula_shows("=0.1+0.2=0.3", "TRUE"));
   CHECK(formula_shows("=1+", "#ERR!"));
   CHECK(formula_shows("=(1", "#ERR!"));
   CHECK(formula_shows("=1 2", "#ERR!"));
@@ -134,16 +134,16 @@ static void test_functions() {
   CHECK(formula_shows("=POWER(2,10)", "1024"));
   CHECK(formula_shows("=POWER(2,0.5)", "1.414213562"));
   CHECK(formula_shows("=POWER(-8,3)", "-512"));
-  CHECK(formula_shows("=AND(1,1,1)", "1"));
-  CHECK(formula_shows("=AND(1,0)", "0"));
-  CHECK(formula_shows("=OR(0,0,1)", "1"));
-  CHECK(formula_shows("=OR(0,0)", "0"));
-  CHECK(formula_shows("=NOT(0)", "1"));
+  CHECK(formula_shows("=AND(1,1,1)", "TRUE"));
+  CHECK(formula_shows("=AND(1,0)", "FALSE"));
+  CHECK(formula_shows("=OR(0,0,1)", "TRUE"));
+  CHECK(formula_shows("=OR(0,0)", "FALSE"));
+  CHECK(formula_shows("=NOT(0)", "TRUE"));
   CHECK(formula_shows("=LEN(\"hello\")", "5"));
   CHECK(formula_shows("=LEN(12345)", "5"));
   CHECK(formula_shows("=IF(1>0,\"yes\",\"no\")", "yes"));
   CHECK(formula_shows("=IF(1<0,\"yes\",\"no\")", "no"));
-  CHECK(formula_shows("=IF(1<0,5)", "0"));
+  CHECK(formula_shows("=IF(1<0,5)", "FALSE"));
   CHECK(formula_shows("=IF(1,5,1/0)", "5"));      // the branch not taken is not worked out
   CHECK(formula_shows("=IF(0,1/0,6)", "6"));
   CHECK(formula_shows("=IF(1/0,1,2)", "#DIV/0!"));
@@ -209,21 +209,22 @@ static void test_cells() {
     s.set_text(1, 0, "5");                       // the cycle is broken
     CHECK(shows(s, 0, 0, "5") && shows(s, 1, 0, "5") && shows(s, 3, 0, "5"));
 
-    // A chain as long as the sheet: no recursion, so no stack trouble.
+    // A chain of many cells: no recursion, so no stack trouble.
+    constexpr uint32_t kChain = 100000;
     s.clear();
-    for (uint32_t r = 0; r + 1 < kRows; ++r) {
+    for (uint32_t r = 0; r + 1 < kChain; ++r) {
       char t[16];
       snprintf(t, sizeof t, "=A%u+1", r + 2);
       s.set_text(0, r, t);
     }
-    s.set_text(0, kRows - 1, "0");
-    CHECK(shows(s, 0, 0, "999"));
-    CHECK(shows(s, 0, 500, "499"));
+    s.set_text(0, kChain - 1, "0");
+    CHECK(shows(s, 0, 0, "99999"));
+    CHECK(shows(s, 0, 500, "99499"));
 
     // Outside the sheet.
     CHECK(!s.set_text(kColumns, 0, "x") && !s.set_text(0, kRows, "x"));
     s.clear();
-    s.set_text(0, 0, "=BA1");
+    s.set_text(0, 0, "=XFE1");
     CHECK(shows(s, 0, 0, "#NAME?"));
     s.set_text(0, 0, "=$B$2+B$2+$B2");
     CHECK(shows(s, 0, 0, "0"));
@@ -283,9 +284,9 @@ static void test_helpers() {
   CHECK(strcmp(name.c_str(), "AZ") == 0);
   uint32_t c, r;
   CHECK(Sheet::parse_reference("A1", &c, &r) && c == 0 && r == 0);
-  CHECK(Sheet::parse_reference("$AZ$1000", &c, &r) && c == 51 && r == 999);
+  CHECK(Sheet::parse_reference("$XFD$1048576", &c, &r) && c == 16383 && r == 1048575);
   CHECK(Sheet::parse_reference("b7", &c, &r) && c == 1 && r == 6);
-  CHECK(!Sheet::parse_reference("BA1", &c, &r) && !Sheet::parse_reference("A1001", &c, &r) && !Sheet::parse_reference("A0", &c, &r) && !Sheet::parse_reference("A", &c, &r) &&
+  CHECK(!Sheet::parse_reference("XFE1", &c, &r) && !Sheet::parse_reference("A1048577", &c, &r) && !Sheet::parse_reference("A0", &c, &r) && !Sheet::parse_reference("A", &c, &r) &&
         !Sheet::parse_reference("1A", &c, &r) && !Sheet::parse_reference("A1B", &c, &r) && !Sheet::parse_reference("", &c, &r));
 
   String out(a);
@@ -294,7 +295,7 @@ static void test_helpers() {
   CHECK(Sheet::shift_references("=A1+1", -1, 0, &out) && strcmp(out.c_str(), "=#REF!+1") == 0);
   CHECK(Sheet::shift_references("=\"A1\"&A1", 1, 0, &out) && strcmp(out.c_str(), "=\"A1\"&B1") == 0);
   CHECK(Sheet::shift_references("=LOG10(A1)", 0, 1, &out) && strcmp(out.c_str(), "=LOG10(A2)") == 0);
-  CHECK(Sheet::shift_references("=AZ1", 1, 0, &out) && strcmp(out.c_str(), "=#REF!") == 0);
+  CHECK(Sheet::shift_references("=XFD1", 1, 0, &out) && strcmp(out.c_str(), "=#REF!") == 0);
   CHECK(Sheet::shift_references("=Y1", 1, 0, &out) && strcmp(out.c_str(), "=Z1") == 0);
   CHECK(Sheet::shift_references("=Z1", 1, 0, &out) && strcmp(out.c_str(), "=AA1") == 0);
   Sheet s(a);
