@@ -775,6 +775,19 @@ static void test_procedures() {
   b.server.answers["CALL p()"] = p;
   CHECK(b.run_all("CALL p()") == DbStatus::Ok && b.all.count() == 3 && b.all[0]->row_count() == 0 && b.all[1]->row_count() == 40 && b.all[2]->row_count() == 80 && str(b.all[2]->text(79, 0)) == "row 79");
   CHECK(str(b.all[1]->column_name(0)) == "R1" && str(b.all[2]->command()) == "CALL 80" && b.db->messages().empty());
+  // A server that leaves the results open at their end: each is asked for no more than that, and closed.
+  for (Answer& r : p.results) r.stays_open = true;
+  b.server.answers["CALL open()"] = p;
+  (void)b.logged();
+  CHECK(b.run_all("CALL open()") == DbStatus::Ok && b.all.count() == 3 && b.all[0]->row_count() == 0 && b.all[1]->row_count() == 40 && b.all[2]->row_count() == 80 && str(b.all[2]->text(79, 0)) == "row 79");
+  {
+    const std::string log = b.logged();
+    size_t closed = 0;
+    for (size_t at = log.find("CLOSE"); at != std::string::npos; at = log.find("CLOSE", at + 1)) ++closed;
+    if (closed != 3) printf("   %s\n", log.c_str());
+    CHECK(closed == 3 && b.db->is_open() && b.run("CALL open()") == DbStatus::Ok);
+  }
+  for (Answer& r : p.results) r.stays_open = false;
   // With parameters that come back, one of them a large object behind everything else.
   Value large;
   large.bytes = hex("02") + be(5, 8), large.object = "large", large.external = true;

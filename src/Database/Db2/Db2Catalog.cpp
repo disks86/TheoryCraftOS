@@ -482,7 +482,7 @@ DbStatus Db2Connection::Catalog::list_parts(DbObjectKind kind, StringView table,
 DbStatus Db2Connection::Catalog::list_triggers(StringView table, DbObjectList* out) {
   String sql(a_);
   if (!sql.append("SELECT G.TRIGNAME, CASE G.TRIGTIME WHEN 'A' THEN 'AFTER' WHEN 'B' THEN 'BEFORE' ELSE 'INSTEAD OF' END || SUBSTR(CASE G.EVENTINSERT WHEN 'Y' THEN ', INSERT' ELSE '' END || "
-                  "CASE G.EVENTUPDATE WHEN 'Y' THEN ', UPDATE' ELSE '' END || CASE G.EVENTDELETE WHEN 'Y' THEN ', DELETE' ELSE '' END || '  ', 2) || CASE G.GRANULARITY WHEN 'R' THEN 'FOR EACH ROW' "
+                  "CASE G.EVENTUPDATE WHEN 'Y' THEN ', UPDATE' ELSE '' END || CASE G.EVENTDELETE WHEN 'Y' THEN ', DELETE' ELSE '' END || ' ', 2) || CASE G.GRANULARITY WHEN 'R' THEN 'FOR EACH ROW' "
                   "ELSE 'FOR EACH STATEMENT' END, G.REMARKS, CASE G.OWNERTYPE WHEN 'S' THEN 1 ELSE 0 END FROM SYSCAT.TRIGGERS G WHERE ") ||
       !sql.append(table.empty() ? "G.TRIGSCHEMA = ?" : "G.TABSCHEMA = ? AND G.TABNAME = ?") || !sql.append(" ORDER BY G.TRIGNAME")) [[unlikely]]
     return c_.no_memory();

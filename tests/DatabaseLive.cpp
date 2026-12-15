@@ -22,6 +22,7 @@
 // server, "! " a failure. A line is SQL (or what the database speaks), or
 //   .params V... ;; SQL     with parameters: i:42 r:1.5 t:text b:hex y (true) n (NULL)
 //   .tree [DATABASE]        everything list_objects() finds (in that one database), with definitions and rows of tables
+//   .schema NAME            the same for one schema of the current database
 //   .cancel MS SQL          stops the statement after MS milliseconds
 //   .begin .commit .rollback .ping .scope .use NAME .hex SQL (the first field's bytes)
 #include <pthread.h>
@@ -156,7 +157,7 @@ static void list(IConnection& db, DbObjectKind kind, const DbScope& scope, const
   }
 }
 
-static void tree_of(IConnection& db, const std::string& database) {
+static void tree_of(IConnection& db, const std::string& database, const std::string& only = "") {
   const DbCatalogShape shape = db.catalog_shape();
   DbScope scope;
   scope.database = view_of(database);
@@ -168,6 +169,7 @@ static void tree_of(IConnection& db, const std::string& database) {
   const DbStatus s = db.list_objects(DbObjectKind::Schema, scope, &schemas);
   if (s != DbStatus::Ok) return failed(db, s, database + " schemas: ");
   for (const DbObject& o : schemas) {
+    if (!only.empty() && text_of(o.name.view()) != only) continue;
     printf("- %s/Schema %s%s\n", database.c_str(), text_of(o.name.view()).c_str(), o.system ? " (system)" : "");
     scope.schema = o.name.view();
     for (DbObjectKind kind : shape.objects) list(db, kind, scope, shape, database + "/" + text_of(o.name.view()) + "/");
@@ -187,6 +189,13 @@ static void tree(IConnection& db, const std::string& only) {
     printf("- Database %s | %s%s\n", text_of(o.name.view()).c_str(), text_of(o.detail.view()).c_str(), o.system ? " (system)" : "");
     if (shape.cross_database || o.name.view().equals(current.view())) tree_of(db, text_of(o.name.view()));
   }
+}
+
+static void tree_of_schema(IConnection& db, const std::string& name) {
+  String current(g_alloc), schema(g_alloc);
+  const DbStatus c = db.current_scope(&current, &schema);
+  if (c != DbStatus::Ok) return failed(db, c, "scope: ");
+  tree_of(db, text_of(current.view()), name);
 }
 
 struct Canceller {
@@ -237,6 +246,7 @@ int main(int argc, char** argv) {
     printf("> %s\n", line.substr(0, 200).c_str());
     DbStatus r = DbStatus::Ok;
     if (line == ".tree") tree(*db, "");
+    else if (line.rfind(".schema ", 0) == 0) tree_of_schema(*db, line.substr(8));
     else if (line.rfind(".tree ", 0) == 0) tree(*db, line.substr(6));
     else if (line == ".begin") r = db->begin();
     else if (line == ".commit") r = db->commit();

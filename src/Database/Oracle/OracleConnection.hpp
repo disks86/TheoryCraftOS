@@ -97,7 +97,7 @@ class OracleConnection final : public IConnection {
   };
   static Account account_of(StringView user);
   // `redirect`: where the listener sends the client, "(ADDRESS...)", a zero and the new connect string; or nothing.
-  DbStatus greet(StringView connect_string, bool redirected, uint32_t timeout_ms, String* redirect);
+  DbStatus greet(IDatabaseTransport& transport, const Endpoint& endpoint, StringView connect_string, bool redirected, String* redirect);
   DbStatus login(const ConnectionOptions& options, crypto::IRandom& random);
   bool put_protocol(MessageWriter& out);
   bool put_data_types(MessageWriter& out, bool ends_marked);
