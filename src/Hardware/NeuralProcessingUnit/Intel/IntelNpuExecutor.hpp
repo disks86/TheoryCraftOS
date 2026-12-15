@@ -30,10 +30,9 @@ namespace hardware {
 // rule is kept: execute() (from any thread) and poll() (the desktop loop) take turns through a lock; the interrupt handler only counts (notify_interrupt()) and
 // never touches the device.
 //
-// What execute() runs is a command stream the NPU firmware understands: the neural network compiler's output (an Intel NPU does not do matrix products on request;
-// it runs compiled graphs). This class copies it into DMA memory, maps it in a context of its own, submits one job, services the device until the job is done, and
-// unmaps again. It does not read the stream. Without a compiler there is nothing to give it but test streams; the matrix primitives of INeuralProcessingUnit stay on
-// the CPU.
+// What it runs is a command stream the NPU firmware understands, which names compiled programs (Compiler/ makes such for matrix products). It does not read the stream.
+// execute() takes one by itself, copies it into memory of its own and forgets it afterwards. run() starts one that is already in a Buffer, where it can lead to
+// further Buffers: memory the NPU keeps seeing at the same address from one run to the next, until the context it is mapped in is lost to a fault.
 class IntelNpuExecutor {
  public:
   struct Config {
@@ -68,6 +67,26 @@ class IntelNpuExecutor {
   IntelNpuExecutor& operator=(const IntelNpuExecutor&) = delete;
 
   Result execute(ConstByteView commands);
+
+  // Where a buffer's address is to be.
+  enum class Space : uint8_t {
+    Programs,  // what the firmware's processors read: commands, task lists
+    Data,      // what only the copy engines reach
+  };
+  struct Buffer {
+    ArrayView<uint8_t> memory;  // whole pages
+    uint64_t address = 0;       // the NPU's
+    uint32_t context = 0;       // which of the executor's contexts it is mapped in, by number
+    bool empty() const { return memory.empty(); }
+  };
+  // Memory for the CPU and the NPU both, filled with zeros. The CPU's caches are not kept in step: flush() what was written before a run, and what the NPU writes
+  // before the run (so that nothing old lands on it later) and again before it is read. An empty buffer if there is no memory or address space.
+  [[nodiscard]] Buffer create_buffer(uint64_t bytes, Space space, bool writable);
+  // Not while a run() uses it.
+  void release_buffer(Buffer& buffer);
+  void flush(ArrayView<uint8_t> part) const;
+  // Runs the command stream at the start of `commands`. Rejected if the context the buffer is in is gone: create it, and all it leads to, anew.
+  Result run(const Buffer& commands);
   // For the interrupt handler: one more interrupt came. Touches nothing but a counter.
   void notify_interrupt() { __atomic_fetch_add(&interrupts_, 1, __ATOMIC_ACQ_REL); }
   // For the desktop loop: looks at the device when an interrupt came (or now and then, or always without interrupts) and recovers it when it asks for that.
@@ -86,6 +105,10 @@ class IntelNpuExecutor {
   void lock();
   void unlock() { __atomic_store_n(&lock_, 0, __ATOMIC_RELEASE); }
   bool ensure_queue();
+  Status start_and_wait(uint64_t address, Result* result);
+  template <class Work>
+  Result timed(Work work);
+  bool memory_is_free() const { return device_.state() == IntelNpuDeviceState::Running || device_.state() == IntelNpuDeviceState::Suspended; }
   void drop_context();
   void recover_device();
   uint64_t wall_us() const { return config_.wall_clock_us ? config_.wall_clock_us(config_.wall_context) : 0; }
@@ -96,6 +119,7 @@ class IntelNpuExecutor {
   uint32_t lock_ = 0;
   uint32_t interrupts_ = 0, interrupts_seen_ = 0, idle_ = 0;
   uint32_t ssid_ = 0, queue_ = 0;   // the context and queue jobs run in (0: none yet)
+  uint32_t context_ = 0;            // how many contexts there have been
   uint64_t busy_us_ = 0;
   uint32_t jobs_run_ = 0, jobs_failed_ = 0, recoveries_ = 0;
 };

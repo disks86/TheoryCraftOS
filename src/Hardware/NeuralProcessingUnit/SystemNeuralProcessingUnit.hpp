@@ -56,9 +56,10 @@ class SystemNeuralProcessingUnit {
   PciAddress intel_address() const { return intel_device_.address; }
   IntelNpuPlatform intel_platform() const { return intel_npu_platform(intel_device_.device_id); }
   // Brings the Intel NPU up with a firmware image (intel/vpu/vpu_*_v1.bin; the kernel does not carry one): powers the IP block, turns on the MMU, boots the
-  // firmware and waits for it. `firmware` must stay alive while the device is used. `system_time_us` is the wall clock. Returns None on success, and then npu()
-  // is the IntelNpuAccelerator (call it again after this: a reference taken before is the software NPU) and intel_executor() runs work on the device. Otherwise
-  // the device is left off and description() says why. Without the call nothing is powered up and work stays on the CPU.
+  // firmware and waits for it. `firmware` must stay alive while the device is used. `system_time_us` is the wall clock. Returns None on success, and then
+  // intel_executor() runs work on the device. On Meteor, Arrow and Lunar Lake matrices are multiplied next to see that the compiler's programs give the right
+  // results, and if they do, npu() is the IntelNpuAccelerator (call it again after this), which multiplies on the NPU; description() says so, or why not. On an
+  // error the device is left off and description() says why. Without the call nothing is powered up and work stays on the CPU.
   IntelNpuDeviceError start_intel_device(const IPciBus& pci, IRegisterMapper* mmio, allocators::IAllocator& allocator, ConstByteView firmware, uint64_t system_time_us,
                                          const IntelNpuExecutor::Config& executor_config);
   // The running device, or null. Once there is an executor, use that: the device is not thread safe.
@@ -81,13 +82,15 @@ class SystemNeuralProcessingUnit {
                                 const IClock* clock);
   AmdXdnaDevice* amd_device() { return amd_dev_.get(); }
   AmdXdnaAccelerator* amd_accelerator() { return amd_accel_.get(); }
-  // Ends the AMD NPU's work and powers it off, before the machine goes off or starts again; npu() is the CPU's work again. Nothing may be using npu().
-  void stop_amd_device();
+  IntelNpuAccelerator* intel_accelerator() { return intel_accel_.get(); }
+  // Ends the NPU's work and powers it off, before the machine goes off or starts again; npu() is the CPU's work again. Nothing may be using npu().
+  void stop_devices();
   // True when a hardware NPU is on the bus. Whether it does the work is npu().computes_in_hardware().
   bool hardware_present() const { return hardware_present_; }
 
  private:
   void probe_amd_registers(const IPciBus& pci, IRegisterMapper* mmio);
+  void append_status(uint32_t status);
   // Vendor classes add no data, so the software NPU's size covers them all.
   alignas(16) unsigned char storage_[sizeof(SoftwareNeuralProcessingUnit)];
   INeuralProcessingUnit* active_ = nullptr;

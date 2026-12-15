@@ -459,6 +459,11 @@ add_executable(BOOTX64
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuDevice.cpp
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuFirmwareFile.cpp
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuExecutor.cpp
+  src/Hardware/NeuralProcessingUnit/Intel/IntelNpuAccelerator.cpp
+  src/Hardware/NeuralProcessingUnit/Intel/Compiler/VpuMatmul.cpp
+  src/Hardware/NeuralProcessingUnit/Intel/Compiler/VpuProgram37xx.cpp
+  src/Hardware/NeuralProcessingUnit/Intel/Compiler/VpuProgram40xx.cpp
+  src/Hardware/NeuralProcessingUnit/KeptMatrixUnit.cpp
   src/Hardware/NeuralProcessingUnit/NpuFirmwareFile.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaHw.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaMailbox.cpp
@@ -2207,7 +2212,7 @@ option(TCOS_AMD_NPU "Start an AMD NPU (Ryzen AI) with the firmware from /Linux/l
 if(TCOS_AMD_NPU)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_AMD_NPU)
 endif()
-option(TCOS_INTEL_NPU "Start the Intel NPU (Meteor Lake and later) with the firmware from /Linux/lib/firmware/intel/vpu: power-up, MMU, firmware boot, interrupt by MSI, jobs through the executor; the tensor math stays on the CPU (this tree has no compiler for it); not yet run on a real NPU" OFF)
+option(TCOS_INTEL_NPU "Start the Intel NPU (Meteor Lake and later) with the firmware from /Linux/lib/firmware/intel/vpu: power-up, MMU, firmware boot, interrupt by MSI, and on Meteor, Arrow and Lunar Lake the assistant's matrices multiplied on it, if a test of the compiled programs gives right results; not yet run on a real NPU" OFF)
 if(TCOS_INTEL_NPU)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_INTEL_NPU)
 endif()

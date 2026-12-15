@@ -24,6 +24,7 @@ namespace hardware {
 
 namespace {
 constexpr uint64_t kPage = 4096;
+constexpr uint64_t whole_pages(uint64_t bytes) { return (bytes + kPage - 1) & ~(kPage - 1); }
 }
 
 IntelNpuExecutor::~IntelNpuExecutor() {
@@ -47,6 +48,7 @@ bool IntelNpuExecutor::ensure_queue() {
   if (ssid_ != 0 && device_.context_faulted(ssid_)) drop_context();
   if (ssid_ == 0) {
     if (device_.create_context(&ssid_) != IntelNpuDeviceError::None) { ssid_ = 0; return false; }
+    ++context_;
     if (device_.create_queue(ssid_, IntelNpuJsm::kBandNormal, &queue_) != IntelNpuDeviceError::None) { drop_context(); return false; }
   }
   return true;
@@ -57,78 +59,122 @@ void IntelNpuExecutor::recover_device() {
   device_.recover(wall_us());
 }
 
-IntelNpuExecutor::Result IntelNpuExecutor::execute(ConstByteView commands) {
+// Submits the commands at `address` and services the device until they are done. When the NPU does not answer it is reset, so that it uses no memory afterwards
+// (unless the device is Failed then: see memory_is_free()).
+IntelNpuExecutor::Status IntelNpuExecutor::start_and_wait(uint64_t address, Result* result) {
+  IntelNpuJob job;
+  job.batch_buffer = address;
+  uint32_t job_id = 0;
+  const uint64_t start = config_.clock ? config_.clock->now_us() : 0;
+  const IntelNpuDeviceError submitted = device_.submit(ssid_, queue_, job, &job_id);
+  if (submitted != IntelNpuDeviceError::None) [[unlikely]] return submitted == IntelNpuDeviceError::Faulted ? Status::Faulted : Status::Rejected;
+  IntelNpuJobResult done;
+  for (uint32_t i = 0; i < config_.wait_tries; ++i) {
+    const IntelNpuServiceResult s = device_.service();
+    if (device_.take_job_result(job_id, &done)) {
+      result->firmware_status = done.status;
+      if (done.outcome != IntelNpuJobOutcome::Completed) [[unlikely]] return done.outcome == IntelNpuJobOutcome::ContextFault ? Status::Faulted : Status::Aborted;
+      const uint64_t end = config_.clock ? config_.clock->now_us() : 0;
+      if (end > start) __atomic_fetch_add(&busy_us_, end - start, __ATOMIC_RELAXED);
+      return done.status == 0 ? Status::Ok : Status::Failed;
+    }
+    if (s.recovery_needed) [[unlikely]] {
+      recover_device();
+      device_.take_job_result(job_id, &done);
+      return Status::Aborted;
+    }
+  }
+  recover_device();
+  device_.take_job_result(job_id, &done);
+  return Status::Timeout;
+}
+
+// Does `work` with the device to itself, if that is running.
+template <class Work>
+IntelNpuExecutor::Result IntelNpuExecutor::timed(Work work) {
   Result result;
   lock();
   const uint64_t start = config_.clock ? config_.clock->now_us() : 0;
-  auto finish = [&](Status status) {
-    result.status = status;
-    if (config_.clock) {
-      const uint64_t end = config_.clock->now_us();
-      result.elapsed_us = end > start ? end - start : 0;
-    }
-    unlock();
-    return result;
-  };
-  if (device_.state() != IntelNpuDeviceState::Running) return finish(Status::NotRunning);
-  if (commands.empty() || commands.size() > config_.max_command_bytes) return finish(Status::Empty);
-  if (!ensure_queue()) return finish(Status::NoMemory);
+  if (device_.state() == IntelNpuDeviceState::Running) result.status = work(&result);
+  const uint64_t end = config_.clock ? config_.clock->now_us() : 0;
+  result.elapsed_us = end > start ? end - start : 0;
+  unlock();
+  return result;
+}
 
-  const uint64_t bytes = (commands.size() + kPage - 1) & ~(kPage - 1);
-  ArrayView<uint8_t> memory = allocate_dma_view<uint8_t>(allocator_, bytes, kPage);
-  if (memory.empty()) return finish(Status::NoMemory);
+IntelNpuExecutor::Result IntelNpuExecutor::execute(ConstByteView commands) {
+  return timed([&](Result* result) {
+    if (commands.empty() || commands.size() > config_.max_command_bytes) [[unlikely]] return Status::Empty;
+    if (!ensure_queue()) [[unlikely]] return Status::NoMemory;
+    const uint64_t bytes = whole_pages(commands.size());
+    ArrayView<uint8_t> memory = allocate_dma_view<uint8_t>(allocator_, bytes, kPage);
+    if (memory.empty()) [[unlikely]] return Status::NoMemory;
+    memory.fill(0);
+    memory.first(commands.size()).copy_from(commands);
+    flush(memory);
+    const IntelNpuDmaExtent extent[1] = {{intel_npu_bus_address(memory.data()), bytes}};
+    IntelNpuPageTable::MapFlags flags;
+    flags.read_only = true;
+    Status status = Status::NoMemory;
+    uint64_t va = 0;
+    if (device_.map_buffer(ssid_, extent, bytes, flags, &va) == IntelNpuDeviceError::None) {
+      status = start_and_wait(va, result);
+      if (memory_is_free()) device_.unmap_buffer(ssid_, va, extent);
+    }
+    if (memory_is_free()) release_view(allocator_, memory);  // else left to the NPU, which could not be reset
+    ++jobs_run_;
+    jobs_failed_ += status != Status::Ok;
+    return status;
+  });
+}
+
+IntelNpuExecutor::Buffer IntelNpuExecutor::create_buffer(uint64_t bytes, Space space, bool writable) {
+  Buffer buffer;
+  if (bytes == 0 || bytes > UINT64_MAX - kPage) [[unlikely]] return buffer;
+  bytes = whole_pages(bytes);
+  ArrayView<uint8_t> memory = allocate_view<uint8_t>(allocator_, bytes, kPage);
+  if (memory.empty()) [[unlikely]] return buffer;
   memory.fill(0);
-  memory.first(commands.size()).copy_from(commands);
-  if (!device_.snoop()) intel_npu_flush_cache(ConstByteView(memory.data(), memory.size()));
+  flush(memory);
   const IntelNpuDmaExtent extent[1] = {{intel_npu_bus_address(memory.data()), bytes}};
-
-  Status status = Status::NoMemory;
-  bool memory_is_free = true;   // false while the NPU might still read it
-  uint64_t va = 0;
   IntelNpuPageTable::MapFlags flags;
-  flags.read_only = true;
-  if (device_.map_buffer(ssid_, ArrayView<const IntelNpuDmaExtent>(extent), bytes, flags, &va) == IntelNpuDeviceError::None) {
-    IntelNpuJob job;
-    job.batch_buffer = va;
-    uint32_t job_id = 0;
-    const IntelNpuDeviceError submitted = device_.submit(ssid_, queue_, job, &job_id);
-    if (submitted != IntelNpuDeviceError::None) {
-      status = submitted == IntelNpuDeviceError::Faulted ? Status::Faulted : Status::Rejected;
-    } else {
-      status = Status::Timeout;
-      for (uint32_t i = 0; i < config_.wait_tries; ++i) {
-        const IntelNpuServiceResult s = device_.service();
-        IntelNpuJobResult done;
-        if (device_.take_job_result(job_id, &done)) {
-          result.firmware_status = done.status;
-          status = done.outcome == IntelNpuJobOutcome::Completed ? (done.status == 0 ? Status::Ok : Status::Failed)
-                 : done.outcome == IntelNpuJobOutcome::ContextFault ? Status::Faulted : Status::Aborted;
-          break;
-        }
-        if (s.recovery_needed) { recover_device(); status = Status::Aborted; device_.take_job_result(job_id, &done); break; }
-      }
-      if (status == Status::Timeout) {
-        // The job may still be running and reading its commands: reset the NPU before the memory is given back.
-        recover_device();
-        IntelNpuJobResult done;
-        device_.take_job_result(job_id, &done);
-      }
-    }
-    if (device_.state() == IntelNpuDeviceState::Running || device_.state() == IntelNpuDeviceState::Suspended) {
-      device_.unmap_buffer(ssid_, va, ArrayView<const IntelNpuDmaExtent>(extent));
-      memory_is_free = true;
-    } else {
-      memory_is_free = false;   // the device is Failed: the NPU could not be reset, so it may still use the memory
-    }
+  flags.read_only = !writable;
+  lock();
+  const bool mapped = device_.state() == IntelNpuDeviceState::Running && ensure_queue() &&
+                      device_.map_buffer(ssid_, extent, bytes, flags, &buffer.address, space == Space::Data) == IntelNpuDeviceError::None;
+  buffer.context = context_;
+  unlock();
+  if (mapped) buffer.memory = memory;
+  else release_view(allocator_, memory);
+  return buffer;
+}
+
+void IntelNpuExecutor::release_buffer(Buffer& buffer) {
+  if (buffer.empty()) return;
+  lock();
+  if (ssid_ != 0 && buffer.context == context_) {
+    const IntelNpuDmaExtent extent[1] = {{intel_npu_bus_address(buffer.memory.data()), buffer.memory.size()}};
+    device_.unmap_buffer(ssid_, buffer.address, extent);
   }
-  if (memory_is_free) release_view(allocator_, memory);   // else leaked on purpose
-  ++jobs_run_;
-  if (status != Status::Ok) ++jobs_failed_;
-  if (config_.clock && (status == Status::Ok || status == Status::Failed)) {
-    const uint64_t end = config_.clock->now_us();
-    if (end > start) __atomic_fetch_add(&busy_us_, end - start, __ATOMIC_RELAXED);
-  }
-  return finish(status);
+  const bool free = memory_is_free();
+  unlock();
+  if (free) release_view(allocator_, buffer.memory);  // else left to the NPU, which could not be reset
+  buffer = Buffer();
+}
+
+void IntelNpuExecutor::flush(ArrayView<uint8_t> part) const {
+  if (!device_.snoop()) intel_npu_flush_cache(part);
+}
+
+IntelNpuExecutor::Result IntelNpuExecutor::run(const Buffer& commands) {
+  return timed([&](Result* result) {
+    if (commands.empty()) [[unlikely]] return Status::Empty;
+    if (ssid_ == 0 || commands.context != context_ || device_.context_faulted(ssid_)) [[unlikely]] return Status::Rejected;
+    const Status status = start_and_wait(commands.address, result);
+    ++jobs_run_;
+    jobs_failed_ += status != Status::Ok;
+    return status;
+  });
 }
 
 IntelNpuServiceResult IntelNpuExecutor::poll() {

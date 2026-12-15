@@ -28,7 +28,7 @@ ArrayView<const int32_t> as_sums(ArrayView<uint8_t> bytes) { return ArrayView<co
 }  // namespace
 
 AmdXdnaAccelerator::AmdXdnaAccelerator(ICentralProcessingUnit& cpu, scheduling::ICPUScheduler& scheduler, AmdXdnaExecutor& executor, allocators::IAllocator& allocator)
-    : SoftwareNeuralProcessingUnit(cpu, scheduler), executor_(executor), allocator_(allocator), matrices_(allocator), instructions_(allocator) {
+    : KeptMatrixUnit(cpu, scheduler, allocator), executor_(executor), matrices_(allocator), instructions_(allocator) {
   static_assert(kStripColumns == aie::MatmulKernel::kDepth && kMostVectors == kKernels[kPrograms - 1].columns);
 }
 
@@ -62,47 +62,12 @@ bool AmdXdnaAccelerator::start() {
     return false;
   }
   works_ = true;
-  bool wrong = false;
-  if (self_test(&wrong)) return true;
-  if (works_) give_up(wrong ? AmdXdnaError::None : AmdXdnaError::NoMemory, wrong ? "wrong result" : "self-test");  // (a failed run has said why)
+  // Both programs with every lane in use and uneven sizes.
+  constexpr uint32_t kCounts[kPrograms] = {kKernels[0].columns - 1, kKernels[1].columns - 1};
+  const Check check = check_products(16 * 17 + 5, 2 * kStripColumns + 99, kCounts);
+  if (check == Check::Right) return true;
+  if (works_) give_up(check == Check::Wrong ? AmdXdnaError::None : AmdXdnaError::NoMemory, check == Check::Wrong ? "wrong result" : "self-test");  // (a failed run has said why)
   return false;
-}
-
-// Both programs with every lane in use, uneven sizes and extreme values, against sums made here. False with `wrong` set when a sum differs,
-// and without it when the test could not be done.
-bool AmdXdnaAccelerator::self_test(bool* wrong) {
-  constexpr uint32_t kTestRows = 16 * 17 + 5, kTestColumns = 2 * kStripColumns + 99;
-  ArrayView<int8_t> a = allocate_view<int8_t>(allocator_, uint64_t{kTestRows} * kTestColumns, 64), b = allocate_view<int8_t>(allocator_, uint64_t{kMostVectors} * kTestColumns, 64);
-  bool ok = !a.empty() && !b.empty();
-  uint32_t state = 1;
-  const auto next = [&] {
-    state = state * 1664525 + 1013904223;
-    const uint32_t v = state >> 24;
-    return static_cast<int8_t>((state >> 16 & 15) == 0 ? -128 : static_cast<int32_t>(v) - 128);
-  };
-  for (uint64_t i = 0; i < a.size(); ++i) a[i] = next();
-  for (uint64_t i = 0; i < b.size(); ++i) b[i] = next();
-  const MatrixId id = ok ? keep_matrix(a, kTestRows, kTestColumns) : 0;
-  ok = id != 0;
-  for (const aie::MatmulKernel& kernel : kKernels) {
-    const uint32_t count = kernel.columns - 1;
-    ok = ok && multiply_matrix(id, b.first(uint64_t{count} * kTestColumns), count);
-    for (uint32_t row = 0; ok && row < kTestRows; row += 3) {
-      int32_t sums[3 * kMostVectors];
-      ok = matrix_sums(row, ArrayView<int32_t>(sums).first(3 * count));
-      for (uint32_t t = 0; ok && t < count; ++t)
-        for (uint32_t s = 0; s < 3; ++s) {
-          int32_t sum = 0;
-          for (uint32_t k = s * kStripColumns; k < kTestColumns && k < (s + 1) * kStripColumns; ++k) sum += int32_t{a[uint64_t{row} * kTestColumns + k]} * b[uint64_t{t} * kTestColumns + k];
-          *wrong |= sum != sums[s * count + t];
-        }
-      ok = ok && !*wrong;
-    }
-  }
-  drop_matrix(id);
-  release_view(allocator_, a);
-  release_view(allocator_, b);
-  return ok;
 }
 
 AmdXdnaAccelerator::Matrix* AmdXdnaAccelerator::find(MatrixId matrix) {
@@ -200,33 +165,6 @@ bool AmdXdnaAccelerator::matrix_sums(uint32_t row, ArrayView<int32_t> out) const
     }
   }
   return true;
-}
-
-bool AmdXdnaAccelerator::matmul_i8(ArrayView<const int8_t> a, ArrayView<const int8_t> b, ArrayView<int32_t> c, uint32_t m, uint32_t n, uint32_t k) {
-  if (!works_ || uint64_t{m} * n < kSmallest / (k ? k : 1) || a.size() / (k ? k : 1) < m || b.size() / (k ? k : 1) < n || c.size() / (n ? n : 1) < m)
-    return SoftwareNeuralProcessingUnit::matmul_i8(a, b, c, m, n, k);  // (which refuses views that are too small)
-  const MatrixId id = keep_matrix(a, m, k);
-  const uint64_t strips = (uint64_t{k} + kStripColumns - 1) / kStripColumns;
-  ArrayView<int8_t> vectors = allocate_view<int8_t>(allocator_, uint64_t{kMostVectors} * k, 64);
-  ArrayView<int32_t> sums = allocate_view<int32_t>(allocator_, strips * kMostVectors, 64);
-  bool ok = id != 0 && !vectors.empty() && !sums.empty();
-  for (uint32_t from = 0; ok && from < n; from += kMostVectors) {
-    const uint32_t count = n - from < kMostVectors ? n - from : kMostVectors;
-    for (uint32_t row = 0; row < k; ++row)
-      for (uint32_t t = 0; t < count; ++t) vectors[uint64_t{t} * k + row] = b[uint64_t{row} * n + from + t];
-    ok = multiply_matrix(id, vectors, count);
-    for (uint32_t row = 0; ok && row < m; ++row) {
-      ok = matrix_sums(row, sums);
-      const ArrayView<int32_t> to = c.subview(uint64_t{row} * n + from, count);
-      to.fill(0);
-      for (uint64_t s = 0; s < strips; ++s)
-        for (uint32_t t = 0; t < count; ++t) to[t] = static_cast<int32_t>(static_cast<uint32_t>(to[t]) + static_cast<uint32_t>(sums[s * count + t]));
-    }
-  }
-  drop_matrix(id);
-  release_view(allocator_, vectors);
-  release_view(allocator_, sums);
-  return ok || SoftwareNeuralProcessingUnit::matmul_i8(a, b, c, m, n, k);
 }
 
 }  // namespace hardware
