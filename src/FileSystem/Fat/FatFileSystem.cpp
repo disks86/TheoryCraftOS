@@ -322,6 +322,14 @@ Status FatFileSystem::init() {
     if (le16(boot + 42) != 0) [[unlikely]] return Status::Unsupported;  // a newer FAT32 version
     root_cluster_ = le32(boot + 44);
     if (root_entries_ != 0 || root_cluster_ < 2 || root_cluster_ >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
+    // FSInfo: in the reserved area, with its three signatures (else the volume is used without it, as the specification allows).
+    const uint32_t fsinfo = le16(boot + 48);
+    if (fsinfo >= 1 && fsinfo < reserved) {
+      uint8_t info[512];
+      if (read_bytes(uint64_t{fsinfo} * bytes_per_sector_, ByteView(info)) == Status::Ok && le32(info) == 0x41615252u && le32(info + 484) == 0x61417272u &&
+          le32(info + 508) == 0xAA550000u)
+        fsinfo_offset_ = uint64_t{fsinfo} * bytes_per_sector_;
+    }
   } else if (root_entries_ == 0) [[unlikely]] {
     return Status::Corrupt;
   }
@@ -396,9 +404,32 @@ Status FatFileSystem::get_fat(uint32_t cluster, uint32_t* value) {
   return Status::Ok;
 }
 
+Status FatFileSystem::fsinfo_changing() {
+  if (fsinfo_offset_ == 0 || fsinfo_stale_) return Status::Ok;
+  const uint8_t unknown[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  const Status s = write_bytes(fsinfo_offset_ + 488, ConstByteView(unknown));
+  if (s != Status::Ok) [[unlikely]] return s;
+  fsinfo_stale_ = true;
+  return Status::Ok;
+}
+
+Status FatFileSystem::fsinfo_write_counts() {
+  if (!fsinfo_stale_ || !free_known_) return Status::Ok;   // (not known: "unknown" stays, which is true)
+  uint8_t counts[8];
+  for (int i = 0; i < 4; ++i) {
+    counts[i] = static_cast<uint8_t>(free_clusters_ >> (8 * i));
+    counts[4 + i] = static_cast<uint8_t>(alloc_hint_ >> (8 * i));
+  }
+  const Status s = write_bytes(fsinfo_offset_ + 488, ConstByteView(counts));
+  if (s != Status::Ok) [[unlikely]] return s;
+  fsinfo_stale_ = false;
+  return Status::Ok;
+}
+
 // Stores `value` as the entry for `cluster` in every copy of the FAT.
 Status FatFileSystem::set_fat(uint32_t cluster, uint32_t value) {
   if (cluster < 2 || cluster >= cluster_count_ + 2) [[unlikely]] return Status::Corrupt;
+  if (const Status info = fsinfo_changing(); info != Status::Ok) [[unlikely]] return info;
   for (uint32_t copy = 0; copy < fat_count_; ++copy) {
     const uint64_t fat = (uint64_t{fat_start_} + uint64_t{copy} * fat_sectors_) * bytes_per_sector_;
     uint8_t raw[4] = {};
@@ -731,6 +762,10 @@ constexpr uint8_t kDotDot11[11] = {'.', '.', ' ', ' ', ' ', ' ', ' ', ' ', ' ', 
 
 Status FatFileSystem::flush() {
   kernel::ScopedRecursiveMutex lock(mutex_);
+  if (!read_only_) {
+    const Status counted = fsinfo_write_counts();
+    if (counted != Status::Ok) [[unlikely]] return counted;
+  }
   const Status s = barrier();
   if (s != Status::Ok) [[unlikely]] return s;
   discard_.issue();   // (the FAT entries that freed them are on the medium now)

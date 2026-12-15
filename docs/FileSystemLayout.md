@@ -5,7 +5,7 @@ named in [`src/FileSystem/SystemLayout.hpp`](../src/FileSystem/SystemLayout.hpp)
 
 | Path | What it is |
 | --- | --- |
-| `/` | The root of the filesystem: the primary partition (the first writable, built-in, non-boot volume). |
+| `/` | The root of the filesystem: the primary partition (the first writable, non-boot volume on the disk the system started from, else the first built-in one). |
 | `/EFI` | A mount of the EFI system partition. It is always called `EFI`, whatever its label says. |
 | `/Desktop` | Everything that is on the user's desktop. |
 | `/Desktop/Downloads` | Default location for what the browser downloads from the internet. |
@@ -83,8 +83,14 @@ Other volumes (USB sticks, network shares) are folders of `/` named by their lab
 ## How it is built
 
 `SystemFileSystem` mounts every volume on the machine. A volume that has an `/EFI` folder is the boot partition and is mounted as
-`EFI`; the first writable built-in volume that is not a boot partition becomes the root volume, and the folders of the table (except
+`EFI`; the first writable volume that is not a boot partition becomes the root volume, and the folders of the table (except
 `/EFI`) are created on it when they are missing (`layout::create_folders()`). Existing folders and their contents are left alone.
+
+The disk the system started from is mounted first, so its volumes win: at start-up the kernel asks the firmware for the device path of the
+partition it was loaded from and keeps that partition's GPT GUID (`hardware::boot_partition()`, logged as "Boot: started from GPT partition
+N"). A volume on that disk may be the root even when the disk is removable, which is how a USB stick made by the installer runs as a whole
+system ([Installer.md](Installer.md)). Volumes on other removable disks never become the root. When the firmware names no GPT partition
+(an MBR disk, the build's QEMU folder drive), the first writable built-in volume is the root, as before.
 
 With no primary partition (a machine with only the EFI partition, or no usable storage) the root is read-only and lists the volumes. On a
 machine with no storage at all the in-memory fallback volume `Memory` holds the same folders itself (`/Memory/Desktop/...`); its contents

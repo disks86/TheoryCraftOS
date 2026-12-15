@@ -79,6 +79,8 @@ class MountTable final : public IFileSystem {
   bool in_use(uint32_t owner) const;
   // The owner a volume was mounted with; false if there is no volume of that name.
   bool owner_of(StringView name, uint32_t* owner) const;
+  // The owner of the root volume. False without one.
+  bool root_owner(uint32_t* owner) const;
 
   uint32_t count() const;
   bool name_at(uint32_t index, FixedString<kMaxName + 1>* name) const;

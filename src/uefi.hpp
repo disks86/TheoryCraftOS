@@ -33,6 +33,7 @@ using Char16 = char16_t;
 constexpr Status kSuccess = 0;
 constexpr Status kBufferTooSmall = 0x8000000000000005;  // EFI_BUFFER_TOO_SMALL
 constexpr Status kNotReady = 0x8000000000000006;        // EFI_NOT_READY
+constexpr Status kNotFound = 0x800000000000000E;        // EFI_NOT_FOUND
 
 using Uintn = uint64_t;
 
@@ -177,9 +178,9 @@ struct RuntimeServices {
   void* set_wakeup_time;
   void* set_virtual_address_map;
   void* convert_pointer;
-  void* get_variable;
+  Status (*get_variable)(const Char16* name, const Guid* vendor, uint32_t* attributes, Uintn* data_size, void* data);   // attributes may be null
   void* get_next_variable_name;
-  void* set_variable;
+  Status (*set_variable)(const Char16* name, const Guid* vendor, uint32_t attributes, Uintn data_size, const void* data);
   void* get_next_high_monotonic_count;
   void (*reset_system)(ResetType, Status, uint64_t size, void* data);
 };
@@ -215,6 +216,15 @@ struct LoadedImage {
 
 constexpr Guid kLoadedImageGuid = {
     0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+
+// EFI_DEVICE_PATH_PROTOCOL: the interface is the device path itself, a list of nodes ended by an End node.
+constexpr Guid kDevicePathGuid = {
+    0x09576E91, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+
+// EFI_GLOBAL_VARIABLE: the vendor of Boot####, BootOrder and the other architectural variables.
+constexpr Guid kGlobalVariableGuid = {
+    0x8BE4DF61, 0x93CA, 0x11D2, {0xAA, 0x0D, 0x00, 0xE0, 0x98, 0x03, 0x2B, 0x8C}};
+constexpr uint32_t kVariableNonVolatile = 0x1, kVariableBootServiceAccess = 0x2, kVariableRuntimeAccess = 0x4;
 
 // EFI_GRAPHICS_OUTPUT_PROTOCOL: the firmware's linear framebuffer.
 enum class PixelFormat : uint32_t {
