@@ -29,7 +29,7 @@ namespace hardware {
 // Reads an NPU's firmware image `folder`/`name` into `out`. False if it is not there, empty or implausibly large (the largest firmware is a few MiB).
 [[nodiscard]] bool npu_read_firmware_file(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, StringView folder, StringView name, ByteBuffer& out);
 
-// Reads an AMD NPU's firmware from /Linux/lib/firmware/amdnpu/<id>_<revision>, the first of the model's files that is there, and says which ("17f0_11/npu_7.sbin").
+// Reads an AMD NPU's firmware from /Linux/lib/firmware/amdnpu/<id>_<revision>, else from the boot volume's (the files the system comes with), the first of the model's files that is there, and says which ("17f0_11/npu_7.sbin").
 // `certificate` gets the second image of the parts that need one. False if something is missing.
 [[nodiscard]] bool amd_xdna_read_firmware(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, const AmdXdnaIdentity& identity, ByteBuffer& firmware,
                                           ByteBuffer& certificate, FixedString<48>* name_used);

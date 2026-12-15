@@ -17,7 +17,7 @@
  */
 
 #include "Hardware/WirelessInterface/WifiFirmwareSource.hpp"
-#include "Utility/String.hpp"
+#include "FileSystem/FirmwareFiles.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware {
@@ -42,10 +42,8 @@ bool wifi_firmware_name_valid(StringView name) {
 
 bool FileSystemFirmwareSource::read(const char* name, ByteBuffer& out) {
   if (!name || !wifi_firmware_name_valid(StringView(name))) return false;
-  String path(allocator_);
-  if (!path.assign("/firmware/") || !path.append(StringView(name))) [[unlikely]] return false;
   UniquePointer<filesystem::IFile> file;
-  if (file_system_.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || !file) return false;
+  if (filesystem::open_firmware(file_system_, allocator_, StringView(name), &file) != filesystem::Status::Ok) return false;
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxBytes) return false;
   out.clear();

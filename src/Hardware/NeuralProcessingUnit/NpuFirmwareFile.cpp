@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/NeuralProcessingUnit/NpuFirmwareFile.hpp"
+#include "FileSystem/FirmwareFiles.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -25,14 +26,14 @@ namespace hardware {
 
 namespace {
 constexpr uint64_t kMaxFirmwareBytes = 32ull << 20;
+// The user's files, then those the system came with.
+constexpr const char* kAmdFolders[] = {filesystem::layout::kLinuxFirmwareAmdNpu, filesystem::layout::kBootFirmwareAmdNpu};
 }
 
 bool npu_read_firmware_file(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, StringView folder, StringView name, ByteBuffer& out) {
-  String path(allocator);
-  out.clear();
-  if (!path.assign(folder) || !path.append("/") || !path.append(name)) [[unlikely]] return false;
   UniquePointer<filesystem::IFile> file;
-  if (file_system.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || !file) return false;
+  out.clear();
+  if (filesystem::open_firmware_in(file_system, allocator, folder, name, &file) != filesystem::Status::Ok) return false;
   const uint64_t size = file->size();
   if (size == 0 || size > kMaxFirmwareBytes || !out.put_zeros(size)) return false;
   uint64_t got = 0;
@@ -49,19 +50,23 @@ bool amd_xdna_read_firmware(filesystem::IFileSystem& file_system, allocators::IA
   // (the driver's path ends in a slash)
   StringView id = StringView(identity.firmware_dir).substr(kPrefix.size());
   if (!id.empty() && id[id.size() - 1] == '/') id = id.first(id.size() - 1);
-  String folder(allocator);
-  if (!folder.assign(filesystem::layout::kLinuxFirmwareAmdNpu) || !folder.append("/") || !folder.append(id)) [[unlikely]] return false;
   const AmdXdnaLayout& layout = amd_xdna_layout(identity.model);
-  if (layout.cert_firmware && !npu_read_firmware_file(file_system, allocator, folder.view(), StringView(layout.cert_firmware), certificate)) return false;
-  for (const char* name : layout.firmware_names) {
-    if (!name || !npu_read_firmware_file(file_system, allocator, folder.view(), StringView(name), firmware)) continue;
-    if (name_used) {
-      name_used->assign(id);
-      name_used->append("/");
-      name_used->append(name);
+  for (const char* base : kAmdFolders) {
+    String folder(allocator);
+    if (!folder.assign(base) || !folder.append("/") || !folder.append(id)) [[unlikely]] return false;
+    // (the two images of a part come from the same folder)
+    if (layout.cert_firmware && !npu_read_firmware_file(file_system, allocator, folder.view(), StringView(layout.cert_firmware), certificate)) continue;
+    for (const char* name : layout.firmware_names) {
+      if (!name || !npu_read_firmware_file(file_system, allocator, folder.view(), StringView(name), firmware)) continue;
+      if (name_used) {
+        name_used->assign(id);
+        name_used->append("/");
+        name_used->append(name);
+      }
+      return true;
     }
-    return true;
   }
+  certificate.clear();
   return false;
 }
 

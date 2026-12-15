@@ -20,6 +20,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdVegaM.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdPanelPower.hpp"
 #include "Hardware/VideoCodec/AMD/AmdGmc8Memory.hpp"
+#include "FileSystem/FirmwareFiles.hpp"
 #include "Utility/ByteBuffer.hpp"
 
 namespace hardware {
@@ -31,12 +32,10 @@ constexpr uint64_t kMaxFirmwareBytes = 4u << 20;
 
 enum class ReadResult : uint8_t { Ok, NotFound, TooLarge, Failed, NoMemory };
 
-// Reads "/firmware/<name>" whole.
+// Reads the firmware file `name` whole.
 ReadResult read_firmware(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, const char* name, ByteBuffer* out) {
-  String path(allocator);
-  if (!path.assign("/firmware/") || !path.append(StringView(name))) [[unlikely]] return ReadResult::NoMemory;
   UniquePointer<filesystem::IFile> file;
-  const filesystem::Status opened = file_system.open_file(StringView(path.c_str()), filesystem::OpenMode::Read, &file);
+  const filesystem::Status opened = filesystem::open_firmware(file_system, allocator, StringView(name), &file);
   if (opened == filesystem::Status::NotFound) return ReadResult::NotFound;
   if (opened != filesystem::Status::Ok || !file) [[unlikely]] return ReadResult::Failed;
   const uint64_t size = file->size();

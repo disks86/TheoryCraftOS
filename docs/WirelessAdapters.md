@@ -19,7 +19,7 @@ of this has run on real hardware.
 | `WifiAdapterProbe.*` | `find_wifi_adapters(pci, usb)` (reads IDs only), `WifiChipSlot` (maps the BAR or hands over the USB port, then starts the chip) |
 | `Intel/`, `Realtek/`, `MediaTek/`, `Qualcomm/`, `Broadcom/` | Each vendor's table, firmware parsers, register layers and chip classes |
 
-Firmware files go in `/firmware` under the relative names linux-firmware uses, so a copy of linux-firmware can be dropped in as it is. Examples:
+Firmware the system comes with (`firmware/README.md`) is found on the boot volume; other files go in `/firmware` under the relative names linux-firmware uses, so a copy of linux-firmware can be dropped in as it is. Examples:
 `rtw88/rtw8822c_fw.bin`, `mediatek/WIFI_RAM_CODE_MT7961_1.bin`, `ath10k/QCA6174/hw3.0/firmware-6.bin`, `brcm/brcmfmac43455-sdio.bin`, and Intel's
 `iwlwifi-*.ucode` at the top level.
 

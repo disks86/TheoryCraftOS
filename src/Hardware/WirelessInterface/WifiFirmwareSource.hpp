@@ -40,7 +40,7 @@ class IWifiFirmwareSource {
   ~IWifiFirmwareSource() = default;
 };
 
-// The system's: "/firmware/<name>" of a file system. A name that leaves the folder ("..", a leading '/') or is empty is refused.
+// The system's: "/firmware/<name>" of a file system, else the boot volume's (filesystem::open_firmware). A name that leaves the folder ("..", a leading '/') or is empty is refused.
 class FileSystemFirmwareSource final : public IWifiFirmwareSource {
  public:
   FileSystemFirmwareSource(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator) : file_system_(file_system), allocator_(allocator) {}

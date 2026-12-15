@@ -88,7 +88,7 @@ others say "no start sequence for this VCN generation yet" and their sessions ru
 
 Written from the Linux `drivers/accel/amdxdna` driver (register offsets, message layouts, sequences); tested only against a simulated NPU
 (`tests/AmdXdnaHwTest.cpp`), never on hardware. The linux-firmware NPU images are in `firmware/amdnpu/<id>_<rev>/` (`npu.sbin`, `npu_7.sbin`) and
-pass the PSP load path in the test. The boot loads them from `/Linux/lib/firmware/amdnpu`. linux-firmware has none for the AIE4 parts.
+pass the PSP load path in the test. The boot loads them from the boot volume, or from `/Linux/lib/firmware/amdnpu` if there are any. linux-firmware has none for the AIE4 parts.
 
 | File | What it does |
 | --- | --- |

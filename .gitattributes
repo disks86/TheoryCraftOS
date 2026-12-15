@@ -1,5 +1,6 @@
 tests/data/** filter=lfs diff=lfs merge=lfs -text
 firmware/*.bin filter=lfs diff=lfs merge=lfs -text
+firmware/intel/vpu/*.bin filter=lfs diff=lfs merge=lfs -text
 *.png filter=lfs diff=lfs merge=lfs -text
 *.PNG filter=lfs diff=lfs merge=lfs -text
 *.jpg filter=lfs diff=lfs merge=lfs -text

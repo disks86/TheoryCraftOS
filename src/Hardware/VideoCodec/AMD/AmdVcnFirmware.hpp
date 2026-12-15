@@ -63,12 +63,11 @@ const char* amd_firmware_status_name(AmdFirmwareStatus status);
 // A firmware file read from the OS file system and checked, ready to be put into the GPU's memory. Holds its own copy.
 class AmdVcnFirmware {
  public:
-  static constexpr const char* kFolder = "/firmware/";
   static constexpr uint64_t kMaxBytes = 4u << 20;   // far above any VCN image (about 360 KiB)
 
   explicit AmdVcnFirmware(allocators::IAllocator& allocator) : allocator_(allocator), image_(allocator) {}
 
-  // Reads "/firmware/<file_name>". On any failure nothing is kept.
+  // Reads "/firmware/<file_name>", else the boot volume's (filesystem::open_firmware). On any failure nothing is kept.
   AmdFirmwareStatus load(filesystem::IFileSystem& file_system, const char* file_name);
   // Takes an image already in memory (the same checks).
   AmdFirmwareStatus adopt(ConstByteView image);

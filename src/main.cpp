@@ -2339,13 +2339,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     } xbox_adapter_environment_guard;
     desktop::KernelProgramLauncher program_launcher(shared_allocator);      // what the terminals run programs with
 #ifdef TCOS_AMD_NPU
-    // The AMD NPU: its firmware from /Linux/lib/firmware/amdnpu is validated and started, and on an XDNA 2 the tile programs are compiled and tried; the assistant then
+    // The AMD NPU: its firmware (/Linux/lib/firmware/amdnpu, else the one on the boot volume) is validated and started, and on an XDNA 2 the tile programs are compiled and tried; the assistant then
     // multiplies on it. Polled, without an interrupt. None of it has run on a real NPU yet: the test decides (-DTCOS_AMD_NPU=OFF leaves it out).
     if (clock_ok && paging_ok && system_npu.amd_present()) {
       ByteBuffer amd_npu_firmware(shared_allocator), amd_npu_certificate(shared_allocator);   // (the device keeps copies)
       FixedString<48> amd_npu_firmware_name;
       if (!hardware::amd_xdna_read_firmware(explorer_files.file_system(), shared_allocator, system_npu.amd_identity(), amd_npu_firmware, amd_npu_certificate, &amd_npu_firmware_name)) {
-        Entry(Level::Info, "NPU").text("no firmware for it in /Linux/lib/firmware/amdnpu; the NPU stays off");
+        Entry(Level::Info, "NPU").text("no firmware for it in /Linux/lib/firmware/amdnpu or /EFI/firmware/amdnpu; the NPU stays off");
       } else {
         const hardware::AmdXdnaError amd_npu_error =
             system_npu.start_amd_device(pci, &register_mapper, shared_allocator, amd_npu_firmware.view(), amd_npu_certificate.view(), &clock);
@@ -2355,9 +2355,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #endif
 #ifdef TCOS_INTEL_NPU
-    // The Intel NPU: the firmware from /Linux/lib/firmware/intel/vpu is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
+    // The Intel NPU: the firmware (/Linux/lib/firmware/intel/vpu, else the one on the boot volume) is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
     // on the executor runs jobs on it and the desktop loop services it. On Meteor, Arrow and Lunar Lake a test multiplication is compiled and run, and if it is right the assistant
-    // multiplies on the NPU. None of it has run on a real NPU yet: the test decides (-DTCOS_INTEL_NPU=OFF leaves it out). There is no firmware file unless the user puts the linux-firmware one there.
+    // multiplies on the NPU. None of it has run on a real NPU yet: the test decides (-DTCOS_INTEL_NPU=OFF leaves it out).
     UniquePointer<hardware::PciMsi> npu_msi;
     int32_t npu_io_device = -1;
     bool npu_msi_working = false;
@@ -2365,7 +2365,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (clock_ok && paging_ok && system_npu.intel_present()) {
       FixedString<48> npu_firmware_name;
       if (!hardware::intel_npu_read_firmware(explorer_files.file_system(), shared_allocator, system_npu.intel_platform().ip, npu_firmware, &npu_firmware_name)) {
-        Entry(Level::Info, "NPU").text("no firmware in /Linux/lib/firmware/intel/vpu; the NPU stays off");
+        Entry(Level::Info, "NPU").text("no firmware in /Linux/lib/firmware/intel/vpu or /EFI/firmware/intel/vpu; the NPU stays off");
       } else {
         const hardware::PciAddress npu_address = system_npu.intel_address();
         const uint32_t npu_apic_id = kernel::running() ? kernel::apic::this_apic_id() : 0xFFFF;

@@ -212,9 +212,15 @@ inline constexpr const char* kUserUnitsFolder = "/Linux/usr/lib/systemd/user";
 // The machine's id (/etc/machine-id: 32 hex digits, made at the first start; D-Bus's Peer.GetMachineId, libdbus and sd-bus read it).
 inline constexpr const char* kLinuxMachineId = "/Linux/etc/machine-id";
 // Where device firmware is kept, as on Linux (/lib/firmware): the Intel NPU's is in intel/vpu, the AMD NPU's in amdnpu/<id>_<revision>.
+// The files the system itself comes with are on the boot volume (the build's esp/firmware), laid out as in the repository's firmware folder: intel/vpu,
+// amdnpu/<id>_<revision>, and the rest by name. Files in kFirmware, on the primary partition, come before them. See FileSystem/FirmwareFiles.hpp.
+inline constexpr const char* kBootFirmware = "/EFI/firmware";
+inline constexpr const char* kFirmware = "/firmware";
 inline constexpr const char* kLinuxFirmware = "/Linux/lib/firmware";
 inline constexpr const char* kLinuxFirmwareIntelVpu = "/Linux/lib/firmware/intel/vpu";
 inline constexpr const char* kLinuxFirmwareAmdNpu = "/Linux/lib/firmware/amdnpu";
+inline constexpr const char* kBootFirmwareIntelVpu = "/EFI/firmware/intel/vpu";
+inline constexpr const char* kBootFirmwareAmdNpu = "/EFI/firmware/amdnpu";
 
 // The folders under /Windows (what C:\ holds on a Windows installation), parents before children.
 inline constexpr const char* kWindowsFolders[] = {
