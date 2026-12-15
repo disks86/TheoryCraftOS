@@ -97,7 +97,7 @@ DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& alloc
   add_row(port_row_, port_label_, "Port:", port_);
   add_row(database_row_, database_label_, "Database:", database_);
   database_row_.add(&browse_);
-  add_row(login_row_, login_label_, "Sign in with:", login_);
+  add_row(login_row_, login_label_, "Login type:", login_);
   add_row(user_row_, user_label_, "User name:", user_);
   add_row(password_row_, password_label_, "Password:", password_);
   add_row(tls_row_, tls_label_, "Encryption:", tls_);
