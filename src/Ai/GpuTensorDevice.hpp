@@ -45,6 +45,7 @@ class GpuTensorDevice final : public ITensorDevice {
   DeviceKind kind() const override { return DeviceKind::Graphics; }
   StringView name() const override { return device_.info().name; }
   uint64_t memory_bytes() const override { return memory_; }
+  uint64_t used_bytes() const override;
   bool shares_memory() const override { return false; }
   uint64_t working_bytes(uint64_t scores_of_one, uint32_t batch) const override;
 
@@ -57,12 +58,13 @@ class GpuTensorDevice final : public ITensorDevice {
 
   void multiply(const Weights& w, Floats x, Floats y, uint32_t count) override;
   void normalize(Floats weight, Floats x, Floats y, uint32_t width, uint32_t count, float epsilon) override;
+  void center(Floats x, Floats y, uint32_t width, uint32_t count) override;
   void add(Floats a, float a_scale, Floats b, float b_scale, Floats y, uint32_t n) override;
   void add_to_each(Floats bias, Floats x, uint32_t width, uint32_t count) override;
   void gate(Activation activation, Floats gate, Floats up, Floats y, uint32_t n) override;
   void rotate(Floats x, Floats turns, uint32_t heads, uint32_t width, uint32_t count, bool neighbours) override;
   void store_keys(const AttentionLayout& a, Floats keys, Floats values, uint32_t past, uint32_t count) override;
-  void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale) override;
+  void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale, bool together) override;
   void gather(Floats x, Floats index, Floats y, uint32_t width, uint32_t count) override;
   void scatter_add(Floats x, Floats index, Floats scale, Floats y, uint32_t width, uint32_t count) override;
 
@@ -79,7 +81,7 @@ class GpuTensorDevice final : public ITensorDevice {
     bool tried = false;
   };
   // The shaders: Multiply for each weight type, for one input and for several; then the others.
-  static constexpr uint32_t kWeightTypes = 31, kPipelines = kWeightTypes * 2 + 16;
+  static constexpr uint32_t kWeightTypes = 31, kPipelines = kWeightTypes * 2 + static_cast<uint32_t>(GpuShader::kCount);
 
   Pipeline* pipeline(GpuShader shader, TensorType type = TensorType::F32, uint32_t tokens = 1);
   // Records one dispatch of `x` by `y` groups. The buffers are bound whole, in order; `constants` is a multiple of four numbers.
@@ -93,7 +95,7 @@ class GpuTensorDevice final : public ITensorDevice {
   allocators::IAllocator& allocator_;
   graphics::IGraphicsDevice& device_;
   graphics::ICommandBuffer* commands_ = nullptr;
-  kernel::Mutex lock_;      // of buffers_ and used_: the loader writes to buffers while another thread computes
+  mutable kernel::Mutex lock_;      // of buffers_ and used_: the loader writes to buffers while another thread computes
   List<Buffer> buffers_;
   Pipeline pipelines_[kPipelines];
   BufferId iq_steps_ = 0;      // the tables of the IQ1 .. IQ3 types, once there are such weights

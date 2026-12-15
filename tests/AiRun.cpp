@@ -20,6 +20,7 @@
 // runs by itself (it needs a model): tests/ai_run.sh builds and starts it.
 //   AiRun <model.gguf> [-n tokens] [-c context] [-d device MB] [-r RAM MB] [-b batch] [-t threads] [--cpu] [--raw] [--bench] "prompt"
 //   AiRun <model.gguf> --loss N ... "@file"   how well it foretells the last N tokens of a text (the mean of -ln of what it gave each), reading all before them
+//   --media <mmproj.gguf> <picture or recording>   which the prompt then is about
 //   A prompt "@file" is what is in that file.
 //   AiRun --check      compares the GPU with the CPU, operation by operation
 #include <fcntl.h>
@@ -30,8 +31,10 @@
 #include <unistd.h>
 #include <cmath>
 #include <string>
+#include <vector>
 #include "Ai/CpuTensorDevice.hpp"
 #include "Ai/Engine.hpp"
+#include "Ai/MediaInput.hpp"
 #include "Ai/Sampler.hpp"
 #include "AiHostGpu.hpp"
 
@@ -74,11 +77,13 @@ int main(int argc, char** argv) {
   bool cpu = false, check = false, raw = false, bench = false;
   unsigned loss = 0;
   std::string text_of_file;
+  const char *encoder_path = nullptr, *media_path = nullptr;
   ai::EngineOptions options;
   options.context = 2048;
   for (int i = 1; i < argc; ++i) {
     const auto number = [&] { return i + 1 < argc ? strtoull(argv[++i], nullptr, 10) : 0; };
     if (!strcmp(argv[i], "-n")) tokens = static_cast<unsigned>(number());
+    else if (!strcmp(argv[i], "--media")) encoder_path = i + 1 < argc ? argv[++i] : "", media_path = i + 1 < argc ? argv[++i] : "";
     else if (!strcmp(argv[i], "--loss")) loss = static_cast<unsigned>(number());
     else if (!strcmp(argv[i], "-c")) options.context = static_cast<uint32_t>(number());
     else if (!strcmp(argv[i], "-d")) options.device_memory = number() << 20;
@@ -116,6 +121,21 @@ int main(int argc, char** argv) {
   String error(allocator);
   double start = now();
   {
+    HostFile encoder_file(encoder_path ? encoder_path : "/dev/null");
+    ai::MediaEncoder encoder(allocator);
+    ai::MediaParts parts(allocator);
+    if (encoder_path) {
+      HostFile media(media_path);
+      std::vector<uint8_t> bytes(media.size());
+      if (!media.read(0, ByteView(bytes.data(), bytes.size())) || !encoder.open(encoder_file, &error)) return printf("%s: %s\n", encoder_path, error.c_str()), 1;
+      const bool ok = encoder.shape().pictures() ? ai::prepare_picture(ConstByteView(bytes.data(), bytes.size()), encoder.shape(), &parts, &error)
+                                                 : ai::prepare_sound(ConstByteView(bytes.data(), bytes.size()), encoder.shape(), &parts, &error);
+      if (!ok) return printf("%s: %s\n", media_path, error.c_str()), 1;
+      encoder.use(*device, uint64_t{4} << 30);
+      printf("[encoder: needs %llu MB; %llu parts of %u]\n", static_cast<unsigned long long>(encoder.memory_needed(*device) >> 20), static_cast<unsigned long long>(parts.count()), parts[0]->tokens);
+      options.batch = encoder.shape().kind == ai::MediaShape::Kind::Gemma3 ? encoder.shape().tokens() : options.batch;
+      start = now();
+    }
     ai::Engine engine(allocator, *device);
     if (!engine.load(file, options, ai::Engine::Loading{}, &error)) return printf("not loaded: %s\n", error.c_str()), 1;
     const ai::WeightStoreStatus s = engine.weights_status();
@@ -123,6 +143,25 @@ int main(int argc, char** argv) {
            static_cast<unsigned long long>(s.model_bytes >> 20), static_cast<unsigned long long>(s.device_bytes >> 20), s.pieces_kept, s.pieces, s.expert_slots, s.experts);
     List<ai::TokenId> input(allocator);
     String text(allocator);
+    if (encoder_path) {      // before: the prompt's start; then what there is to see or hear; `prompt` is the rest
+      const bool sound = encoder.shape().sounds(), gemma = encoder.shape().kind == ai::MediaShape::Kind::Gemma3;
+      const auto words = [&](StringView w) {
+        List<ai::TokenId> some(allocator);
+        return engine.tokenizer().encode(w, true, &some) && (some.count() == 0 || engine.read(some.view(), nullptr));
+      };
+      bool ok = words(sound ? "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n" : gemma ? "<bos><start_of_turn>user\n" : "<|im_start|>User:");
+      for (const UniquePointer<ai::MediaPart>& part : parts) {
+        std::vector<float> values(uint64_t{part->tokens} * encoder.shape().out_width);
+        const double before = now();
+        ok = ok && (sound ? encoder.encode_sound(part->bands(), part->frames, ArrayView<float>(values.data(), values.size()), nullptr)
+                          : encoder.encode_picture(part->pixels(), ArrayView<float>(values.data(), values.size()), nullptr));
+        printf("[part: %u, %.2f s; first values %.4f %.4f %.4f]\n", part->tokens, now() - before, values[0], values[1], values[2]);
+        ok = ok && words(part->before) && engine.read_values(ArrayView<const float>(values.data(), values.size()), gemma, nullptr) && words(part->after);
+      }
+      if (!ok) return printf("the picture or recording could not be read\n"), 1;
+      text_of_file = std::string(prompt) + (sound ? "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n" : gemma ? "<end_of_turn>\n<start_of_turn>model\n" : "<end_of_utterance>\nAssistant:");
+      prompt = text_of_file.c_str(), raw = true;
+    }
     const bool chatml = engine.tokenizer().find("<|im_start|>") != ai::kNoToken;
     if (raw || loss) (void)text.assign(prompt);
     else if (chatml) (void)(text.assign("<|im_start|>user\n") && text.append(prompt) && text.append("<|im_end|>\n<|im_start|>assistant\n"));

@@ -29,7 +29,7 @@
 
 namespace ai {
 
-enum class GpuShader : uint8_t { Multiply, Normalize, NormalizePlain, Add, AddToEach, GateSilu, GateGelu, Rotate, RotateNeighbours, StoreKeys, Scores, Softmax, Collect, Gather, ScatterAdd };
+enum class GpuShader : uint8_t { Multiply, Normalize, NormalizePlain, Center, Add, AddToEach, GateSilu, GateGelu, GateExactGelu, Rotate, RotateNeighbours, StoreKeys, Scores, Softmax, Collect, Gather, ScatterAdd, kCount };
 
 struct GpuShaderInfo {
   uint32_t group = 64;            // threads in a group (along x)

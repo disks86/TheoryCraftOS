@@ -199,7 +199,7 @@ void Engine::attention(uint32_t l, uint32_t count) {
   device_.rotate(q, turns, s.heads, s.head_width, count, s.rope_neighbours);
   device_.rotate(k, turns, s.kv_heads, s.head_width, count, s.rope_neighbours);
   device_.store_keys(cache, k, v, position_, count);
-  device_.attend(cache, q, scratch(kAttended), position_, count, everything ? 0 : s.window, s.attention_scale);
+  device_.attend(cache, q, scratch(kAttended), position_, count, everything ? 0 : s.window, s.attention_scale, together_);
   device_.multiply(store_.tensor(l, LayerTensor::Output), scratch(kAttended), scratch(kResult), count);
   if (store_.has(l, LayerTensor::OutputBias)) device_.add_to_each(store_.floats(l, LayerTensor::OutputBias), scratch(kResult), s.width, count);
   add_result(LayerTensor::PostAttentionNorm, l, count);
@@ -305,10 +305,9 @@ bool Engine::mixture(uint32_t l, uint32_t count) {
   return true;
 }
 
-bool Engine::read_batch(ArrayView<const TokenId> tokens, bool want_logits, const bool* cancel) {
+bool Engine::read_batch(uint32_t count, bool want_logits, const bool* cancel) {
   const ModelShape& s = shape_;
-  const uint32_t count = static_cast<uint32_t>(tokens.size());
-  if (!embed(tokens) || !set_turns(kTurns, count)) [[unlikely]] return false;
+  if (!set_turns(kTurns, count)) [[unlikely]] return false;
   if (s.window_period && s.window && !set_turns(kWindowTurns, count)) [[unlikely]] return false;
   device_.begin();
   const uint32_t pieces = s.layers + want_logits;
@@ -349,8 +348,24 @@ bool Engine::read(ArrayView<const TokenId> tokens, const bool* cancel) {
   while (!tokens.empty()) {
     const ArrayView<const TokenId> batch = tokens.at_most(batch_);
     tokens = tokens.dropped(batch.size());
-    if (!read_batch(batch, tokens.empty(), cancel)) return false;
+    if (!embed(batch) || !read_batch(static_cast<uint32_t>(batch.size()), tokens.empty(), cancel)) return false;
     position_ += static_cast<uint32_t>(batch.size());
+  }
+  return true;
+}
+
+bool Engine::read_values(ArrayView<const float> values, bool together, const bool* cancel) {
+  const uint64_t width = shape_.width, count = width ? values.size() / width : 0;
+  if (logits_.empty() || values.size() != count * width || count > context_ - position_ || (together && count > batch_)) return false;
+  while (!values.empty()) {
+    const ArrayView<const float> batch = values.at_most(batch_ * width);
+    values = values.dropped(batch.size());
+    const uint32_t some = static_cast<uint32_t>(batch.size() / width);
+    together_ = together;
+    const bool ok = device_.write(scratch_[kState], 0, batch.cast<const uint8_t>()) && read_batch(some, values.empty(), cancel);
+    together_ = false;
+    if (!ok) return false;
+    position_ += some;
   }
   return true;
 }

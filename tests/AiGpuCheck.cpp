@@ -120,11 +120,11 @@ int run_gpu_check(allocators::IAllocator& allocator, ai::WorkerPool& pool, ai::I
   const std::vector<float> a = numbers(width * count), b = numbers(width * count), c = numbers(width), keys = numbers(kv_heads * head * capacity), values = numbers(kv_heads * head * capacity);
   const uint32_t index[] = {4, 1, 5};
   const std::vector<uint32_t> indexes(index, index + 3);
-  std::vector<float> results[2][16];
+  std::vector<float> results[2][20];
   for (uint32_t d = 0; d < 2; ++d) {
     ITensorDevice& device = d ? static_cast<ITensorDevice&>(gpu) : cpu;
     const BufferId A = put(device, raw(a), 0), B = put(device, raw(b), 0), C = put(device, raw(c), 0), K = put(device, raw(keys), 0), V = put(device, raw(values), 0), I = put(device, raw(indexes), 0);
-    BufferId out[16];
+    BufferId out[20];
     for (BufferId& o : out) o = put(device, raw(a), 0);
     AttentionLayout layout{heads, kv_heads, head, capacity, device.create_buffer(keys.size() * 2, true), device.create_buffer(values.size() * 2, true)};
     device.begin();
@@ -143,10 +143,14 @@ int run_gpu_check(allocators::IAllocator& allocator, ai::WorkerPool& pool, ai::I
     device.scatter_add(f(B), f(I), f(C), f(out[n++]), width, 3);
     device.store_keys(layout, f(K), f(V), 0, 150);
     device.store_keys(layout, f(K).at(kv_heads * head * 150), f(V).at(kv_heads * head * 150), 150, 50);
-    device.attend(layout, f(A), f(out[n++]), 0, count, 0, 0.2f);
-    device.attend(layout, f(A), f(out[n++]), 150, count, 0, 0.2f);
-    device.attend(layout, f(A), f(out[n++]), 150, count, 20, 0.2f);
-    device.attend(layout, f(A).at(width), f(out[n++]), 194, 5, 0, 5.0f);
+    device.attend(layout, f(A), f(out[n++]), 0, count, 0, 0.2f, false);
+    device.attend(layout, f(A), f(out[n++]), 150, count, 0, 0.2f, false);
+    device.attend(layout, f(A), f(out[n++]), 150, count, 20, 0.2f, false);
+    device.attend(layout, f(A).at(width), f(out[n++]), 194, 5, 0, 5.0f, false);
+    device.attend(layout, f(A), f(out[n++]), 100, count, 0, 0.2f, true);
+    device.attend(layout, f(A), f(out[n++]), 150, count, 20, 0.2f, true);
+    device.center(f(A), f(out[n++]), width, count);
+    device.gate(Activation::ExactGelu, f(A), f(B), f(out[n++]), width * count);
     if (!device.finish()) printf("failed\n"), ++failures;
     for (uint32_t i = 0; i < n; ++i) results[d][i] = get(device, out[i], 0, a.size());
     results[d][n] = get(device, layout.keys, 0, keys.size() / 2);
@@ -155,8 +159,8 @@ int run_gpu_check(allocators::IAllocator& allocator, ai::WorkerPool& pool, ai::I
     for (const BufferId o : {A, B, C, K, V, I, layout.keys, layout.values}) device.destroy_buffer(o);
   }
   const char* const kNames[] = {"normalize", "normalize heads", "add", "scale", "add to each", "gate (silu)", "gate (gelu)", "rotate", "rotate neighbours", "gather", "scatter", "attend at 0", "attend at 150",
-                                "attend in a window", "attend sharply", "store keys"};
-  for (uint32_t i = 0; i < 16; ++i) compare(kNames[i], results[1][i], results[0][i], i == 15 ? 0 : 1e-4);
+                                "attend in a window", "attend sharply", "attend together", "together, window", "center", "gate (exact gelu)", "store keys"};
+  for (uint32_t i = 0; i < 20; ++i) compare(kNames[i], results[1][i], results[0][i], i == 19 ? 0 : 1e-4);
   printf(failures ? "%d FAILED\n" : "all right\n", failures);
   return failures != 0;
 }

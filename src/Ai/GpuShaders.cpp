@@ -593,6 +593,16 @@ void normalize(ShaderText& w, bool weighted) {
   w.code("STORE b2, a.z, x; UADD i.x, i.x, #64; ENDLOOP;");
 }
 
+// One group for each vector, less its mean.   b0 x, b1 y     c0: x, y, width
+void center(ShaderText& w) {
+  w.code("UMUL at.x, block.x, c0.z; UMAD at.xy, at.x, #4, c0.xyyy; USHR w.x, c0.z, #2; MOV acc.x, #0; MOV i.x, thread.x; BGNLOOP; USGE t.x, i.x, w.x; UIF t.x; BRK; ENDIF; UMAD a.x, i.x, #16, at.x;"
+         "LOAD x, b0, a.x; DP4 t.x, x, #$0; ADD acc.x, acc.x, t.x; UADD i.x, i.x, #64; ENDLOOP; SHL a.x, thread.x, #2; STORE shared.x, a.x, acc.x;",
+         real(1));
+  reduce(w, "ADD", 64);
+  w.code("U2F t.x, c0.z; RCP t.x, t.x; MUL f.x, tmp.x, t.x; MOV i.x, thread.x; BGNLOOP; USGE t.x, i.x, w.x; UIF t.x; BRK; ENDIF; UMAD a.xy, i.x, #16, at.xyyy; LOAD x, b0, a.x; ADD x, x, -f.x; STORE b1, a.y, x;"
+         "UADD i.x, i.x, #64; ENDLOOP;");
+}
+
 // b0 a, b1 b, b2 y     c0: a, b, y, n / 4     c1: the scales of a and b
 void add(ShaderText& w) {
   begin_if_below(w, "c0.w");
@@ -613,6 +623,17 @@ void gate(ShaderText& w, bool gelu) {
   else w.code("MUL u, x, #$0;", real(-kLog2E));
   w.code("MIN u, u, #$0; EX2 u.x, u.x; EX2 u.y, u.y; EX2 u.z, u.z; EX2 u.w, u.w; ADD u, u, #$1; RCP u.x, u.x; RCP u.y, u.y; RCP u.z, u.z; RCP u.w, u.w; MUL x, x, u; MUL x, x, v; STORE b2, a.z, x; ENDIF;",
          real(126), real(1));
+}
+
+// The same for the GELU with the error function, by the fit 7.1.26 in Abramowitz and Stegun: u = |x| / sqrt 2, k = 1 / (1 + p u), v = e^(-u^2).
+void gate_exact_gelu(ShaderText& w) {
+  begin_if_below(w, "c0.w");
+  w.code("SHL i.x, i.x, #4; UADD a, i.x, c0.xyzz; LOAD x, b0, a.x; AND u, x, #2147483647; MUL u, u, #$0; MAD k, u, #$1, #$2; RCP k.x, k.x; RCP k.y, k.y; RCP k.z, k.z; RCP k.w, k.w;", real(0.707106781f), real(0.3275911f),
+         real(1));
+  w.code("MUL v, u, -u; MUL v, v, #$0; MAX v, v, #$1; EX2 v.x, v.x; EX2 v.y, v.y; EX2 v.z, v.z; EX2 v.w, v.w; MUL v, v, #$2;", real(kLog2E), real(-120), real(0.5f));
+  w.code("MAD u, k, #$0, #$1; MAD u, u, k, #$2;", real(1.061405429f), real(-1.453152027f), real(1.421413741f));
+  w.code("MAD u, u, k, #$0; MAD u, u, k, #$1; MUL u, u, k; MUL u, u, v; ADD v, #$2, -u;", real(-0.284496736f), real(0.254829592f), real(1));
+  w.code("FSLT k, x, #0; UCMP u, k, u, v; MUL x, x, u; LOAD v, b1, a.y; MUL x, x, v; STORE b2, a.z, x; ENDIF;");
 }
 
 // Four pairs.   b0 x, b1 turns     c0: x, turns, heads, width     c1: how many fours of pairs there are
@@ -643,7 +664,7 @@ void store_keys(ShaderText& w) {
 //   c0: queries, heads, width, capacity     c1: query heads for each key head, the position of the first query, the factor, positions in a row     c2: the window, numbers in a row
 void scores(ShaderText& w) {
   w.code("UMAD i.x, block.x, #64, thread.x; USLT t.x, i.x, c1.w; UIF t.x; UDIV h.x, block.y, c0.y; UMOD h.y, block.y, c0.y; UDIV h.z, h.y, c1.x; UADD e.x, c1.y, h.x; UADD e.y, i.x, c2.x;"
-         "USLT t.x, e.x, i.x; USGE t.y, e.x, e.y; OR t.x, t.x, t.y; MOV acc.x, #$0; UIF t.x; NOP; ELSE; MOV acc.x, #0; UMUL a.x, block.y, c0.z; UMAD a.x, a.x, #4, c0.x; UMAD a.y, h.z, c0.w, i.x;"
+         "UADD e.z, c2.z, #4294967295; USEQ t.z, c2.z, #0; UCMP e.z, t.z, e.x, e.z; USLT t.x, e.z, i.x; USGE t.y, e.x, e.y; OR t.x, t.x, t.y; MOV acc.x, #$0; UIF t.x; NOP; ELSE; MOV acc.x, #0; UMUL a.x, block.y, c0.z; UMAD a.x, a.x, #4, c0.x; UMAD a.y, h.z, c0.w, i.x;"
          "UMUL a.y, a.y, c0.z; SHL a.y, a.y, #1; MOV n.x, #0; BGNLOOP; USGE t.x, n.x, c0.z; UIF t.x; BRK; ENDIF; LOAD k, b1, a.y; UADD a.z, a.x, #16; LOAD x, b0, a.x; LOAD v, b0, a.z; USHR l, k.xxyy, #(0,16,0,16);"
          "USHR k, k.zzww, #(0,16,0,16);",
          real(-3e38f));
@@ -711,10 +732,12 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
       info->shared_bytes = 256;
       normalize(w, shader == GpuShader::Normalize);
       break;
+    case GpuShader::Center: info->buffers = 2, info->constant_rows = 1, info->shared_bytes = 256, center(w); break;
     case GpuShader::Add: add(w); break;
     case GpuShader::AddToEach: info->buffers = 2, info->constant_rows = 1, add_to_each(w); break;
     case GpuShader::GateSilu:
     case GpuShader::GateGelu: info->constant_rows = 1, gate(w, shader == GpuShader::GateGelu); break;
+    case GpuShader::GateExactGelu: info->constant_rows = 1, gate_exact_gelu(w); break;
     case GpuShader::Rotate:
     case GpuShader::RotateNeighbours: info->buffers = 2, rotate(w, shader == GpuShader::RotateNeighbours); break;
     case GpuShader::StoreKeys: info->buffers = 2, store_keys(w); break;
@@ -723,6 +746,7 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
     case GpuShader::Collect: info->group = kCollectThreads, info->shared_bytes = kCollectThreads * 16, collect(w); break;
     case GpuShader::Gather: gather(w); break;
     case GpuShader::ScatterAdd: info->buffers = 4, scatter_add(w); break;
+    case GpuShader::kCount: return false;
   }
   return w.finish(*info, text);
 }

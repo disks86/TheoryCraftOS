@@ -32,8 +32,16 @@ inline float fast_exp(float x) {
   return p * __builtin_bit_cast(float, static_cast<uint32_t>((static_cast<int32_t>(n) + 127) << 23));
 }
 
+// Half of 1 + erf(x / sqrt 2), by the fit 7.1.26 in Abramowitz and Stegun (exact to 1e-7).
+inline float normal_share(float x) {
+  const float u = (x < 0 ? -x : x) * 0.707106781f, t = 1 / (1 + 0.3275911f * u);
+  const float tail = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f)))) * fast_exp(-u * u) * 0.5f;
+  return x < 0 ? tail : 1 - tail;
+}
+
 inline float activate(Activation activation, float x) {
   if (activation == Activation::Silu) return x / (1 + fast_exp(-x));
+  if (activation == Activation::ExactGelu) return x * normal_share(x);
   // 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))), and (1 + tanh u) / 2 = 1 / (1 + e^-2u)
   const float u = 0.797884560803f * (x + 0.044715f * x * x * x);
   return x / (1 + fast_exp(-2 * u));
@@ -180,6 +188,20 @@ void CpuTensorDevice::normalize(Floats weight, Floats x, Floats y, uint32_t widt
   });
 }
 
+void CpuTensorDevice::center(Floats x, Floats y, uint32_t width, uint32_t count) {
+  const ArrayView<const float> in = floats(x, uint64_t{width} * count);
+  const ArrayView<float> out = floats(y, uint64_t{width} * count);
+  if (failed_) [[unlikely]] return;
+  for (uint32_t t = 0; t < count; ++t) {
+    const ArrayView<const float> from = in.subview(uint64_t{t} * width, width);
+    const ArrayView<float> to = out.subview(uint64_t{t} * width, width);
+    float sum = 0;
+    for (const float f : from) sum += f;
+    const float mean = sum / static_cast<float>(width);
+    for (uint32_t i = 0; i < width; ++i) to[i] = from[i] - mean;
+  }
+}
+
 void CpuTensorDevice::add(Floats a, float a_scale, Floats b, float b_scale, Floats y, uint32_t n) {
   const ArrayView<const float> left = floats(a, n), right = b.buffer ? floats(b, n) : ArrayView<float>();
   const ArrayView<float> out = floats(y, n);
@@ -245,7 +267,7 @@ void CpuTensorDevice::store_keys(const AttentionLayout& a, Floats keys, Floats v
   });
 }
 
-void CpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale) {
+void CpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale, bool together) {
   const uint64_t width = uint64_t{a.heads} * a.head_width, total = uint64_t{a.kv_heads} * a.head_width * a.capacity;
   const ArrayView<const float> q = floats(queries, width * count);
   const ArrayView<float> out = floats(y, width * count);
@@ -257,7 +279,7 @@ void CpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y,
   const VectorMath& math = pool_.math();
   const uint32_t share = a.heads / a.kv_heads;
   pool_.run(count * a.heads, [&](uint32_t task) {
-    const uint32_t t = task / a.heads, h = task % a.heads, end = past + t + 1, begin = window && end > window ? end - window : 0, n = end - begin;
+    const uint32_t t = task / a.heads, h = task % a.heads, own = past + t + 1, begin = window && own > window ? own - window : 0, end = together ? past + count : own, n = end - begin;
     const ArrayView<const float> query = q.subview(uint64_t{task} * a.head_width, a.head_width);
     const ArrayView<float> result = out.subview(uint64_t{task} * a.head_width, a.head_width), score = scores_.subview(uint64_t{task} * (past + count), n);
     const uint64_t head = uint64_t{h / share} * a.capacity + begin;

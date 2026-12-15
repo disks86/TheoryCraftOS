@@ -53,6 +53,10 @@ class Engine {
   // Reads `tokens` behind those read so far. Afterwards logits() says what may come next. False if the context is full (position() + tokens > context()),
   // `cancel` was set, or the device failed: position() then is what has been read for good.
   [[nodiscard]] bool read(ArrayView<const TokenId> tokens, const bool* cancel);
+  // The same for what is no word: vectors of shape().width floats each (a MediaEncoder's), in place of tokens. `together`: they see each other, later ones too
+  // (Gemma's pictures); they are then read at once, so there may be at most batch() of them.
+  [[nodiscard]] bool read_values(ArrayView<const float> values, bool together, const bool* cancel);
+  uint32_t batch() const { return batch_; }
   ArrayView<const float> logits() const { return logits_; }
   uint32_t position() const { return position_; }
   uint32_t context() const { return context_; }
@@ -71,10 +75,10 @@ class Engine {
   enum Scratch : uint32_t { kState, kNormed, kQueries, kKeys, kValues, kAttended, kGates, kUps, kResult, kTurns, kWindowTurns, kLogits, kRouting, kIndex, kShares, kPicked, kScratchCount };
 
   bool make_buffers(const EngineOptions& options, uint64_t* left);
-  bool read_batch(ArrayView<const TokenId> tokens, bool want_logits, const bool* cancel);
+  bool read_batch(uint32_t count, bool want_logits, const bool* cancel);      // kState holds their vectors
   bool embed(ArrayView<const TokenId> tokens);
   bool set_turns(Scratch to, uint32_t count);
-  void attention(uint32_t layer, uint32_t count);
+  void attention(uint32_t layer, uint32_t count);      // (of kState, at the positions from position_ on)
   void feed_forward(uint32_t layer, uint32_t count);
   bool mixture(uint32_t layer, uint32_t count);
   bool run_experts(uint32_t layer, uint32_t count, ArrayView<const uint32_t> experts, ArrayView<const uint32_t> first, ArrayView<const uint32_t> uses);
@@ -96,7 +100,7 @@ class Engine {
   ArrayView<float> host_;              // values on their way to or from the device
   ArrayView<float> logits_;
   uint32_t position_ = 0, context_ = 0, batch_ = 0;
-  bool loaded_ = false;
+  bool loaded_ = false, together_ = false;
 };
 
 }  // namespace ai
