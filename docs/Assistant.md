@@ -82,6 +82,8 @@ at most 2 GiB (the primary volume is FAT32).
 - The GPU is used through the 3D devices that have storage buffers and compute shaders. With a device that has none (the CPU renderer, for
   one) the model runs on the CPU.
 - IQ1, IQ2 and IQ3 weights are refused by name. Contexts stretched with YaRN are limited to the length the model was trained with.
+- Checked with real models: `llama` (SmolLM2), `qwen3` and `granitemoe`. The other architectures are written from their descriptions and checked only with
+  small made-up models, and the GPU only with AMD's (on the host, and from the kernel through Venus).
 - Pictures and sound cannot be given to a model.
 
 ## Tests
@@ -89,4 +91,5 @@ at most 2 GiB (the primary volume is FAT32).
 - `tests/run_host_tests.sh AiEngineTest AiAssistantTest AiModelStoreTest AiTemplateTest UiGuideTest`: arithmetic, files (cut short and with bits
   flipped), streaming against a whole model, the neural unit's path, downloads, templates, the service with real threads (also ThreadSanitizer), the window.
 - `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU.
-- `tests/assistant_qemu.sh [model]`: the kernel fetches a model from the network, loads it and is asked questions.
+- `tests/assistant_qemu.sh [model]`: the kernel fetches a model from the network, loads it and is asked questions. `MEMORY=<MB>`
+  lets it take less of the device than it needs, so that it is streamed; `TARGET=run-std` has no GPU, so that it runs on the CPU.

@@ -1125,6 +1125,12 @@ bool VenusDevice::stage_bytes(ConstByteView bytes, StagedWrite w) {
 // The writes that wait, copied in by command buffer `cb`, which runs first in submit `serial`.
 void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
   kernel::ScopedMutex g(staged_lock_);
+  record_staged_locked(cb);
+  release_staged_locked(serial);
+}
+
+// The copies of every write that waits. With the lock of the writes held, as release_staged_locked() after it.
+void VenusDevice::record_staged_locked(VkCommandBuffer cb) {
   uint64_t taken = 0;
   for (const StagedWrite& w : staged_.view()) {
     StageBlock& b = stage_blocks_[w.block];
@@ -1140,17 +1146,12 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
     if (w.buffer) {
       const VkBufferCopy region = {w.from, w.to, w.size};
       vk().CmdCopyBuffer(cb, b.memory.buffer, w.buffer->buffer(), 1, &region);
-      w.buffer->used_by(serial);
-      w.buffer->add_staged_writes(-1);
     } else {
       vk().CmdCopyBufferToImage(cb, b.memory.buffer, w.image, VK_IMAGE_LAYOUT_GENERAL, 1, &w.region);
     }
-    b.serial = serial;
-    --b.waiting;
     ++taken;
   }
   if (taken == 0) return;
-  staged_.clear();
   // (what the copies wrote, before anything in the submit reads it)
   VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
   mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1160,21 +1161,35 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
   vk().CmdPipelineBarrier2(cb, &di);
 }
 
-// With the queue's lock held and nothing pending: every write that waits is copied in, and waited for.
-bool VenusDevice::flush_staged_locked() {
-  {
-    kernel::ScopedMutex g(staged_lock_);
-    if (staged_.count() == 0) return true;
+// The recorded writes wait no longer: their buffers and their staging memory are submit `serial`'s until it has run (0: it has).
+void VenusDevice::release_staged_locked(uint64_t serial) {
+  for (const StagedWrite& w : staged_.view()) {
+    StageBlock& b = stage_blocks_[w.block];
+    if (w.buffer) {
+      w.buffer->used_by(serial);
+      w.buffer->add_staged_writes(-1);
+    }
+    b.serial = serial;
+    --b.waiting;
   }
+  staged_.clear();
+}
+
+// With the queue's lock held and nothing pending: every write that waits is copied in, and waited for. The lock of the writes is held until the copies have
+// run: another thread would take their staging memory for free before that and write over it.
+bool VenusDevice::flush_staged_locked() {
+  kernel::ScopedMutex g(staged_lock_);
+  if (staged_.count() == 0) return true;
   const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
   if (vk().BeginCommandBuffer(once_, &bi) != VK_SUCCESS) [[unlikely]] return false;
-  copy_staged(once_, 0);   // (waited for here: the blocks and the buffers are free of it at once)
+  record_staged_locked(once_);
   bool ok = vk().EndCommandBuffer(once_) == VK_SUCCESS;
   if (ok) {
     VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1, si.pCommandBuffers = &once_;
     ok = vk().QueueSubmit(ctx_.queue(), 1, &si, fence_) == VK_SUCCESS && wait_fence(fence_);
   }
+  release_staged_locked(0);
   vk().ResetCommandBuffer(once_, 0);
   return ok;
 }

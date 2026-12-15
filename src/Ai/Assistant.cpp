@@ -666,13 +666,13 @@ bool Assistant::instructions(String* out) const {
 }
 
 // The conversation as tokens, without its first messages if it is too long.
-bool Assistant::fit_prompt(List<TokenId>* prompt, bool* thinking) {
+bool Assistant::fit_prompt(bool think, List<TokenId>* prompt, bool* thinking) {
   AssistantSettings s(allocator_);
   String system(allocator_), error(allocator_);
   if (!settings(&s) || !instructions(&system)) [[unlikely]] return set_error("There is not enough memory for this conversation."), false;
   PromptWriter::Request request;
   request.system = system;
-  request.think = s.think;
+  request.think = s.think && think;
   if (writer_->supports_tools()) request.tools = tools_.definitions(s.tools);
   if (host_.tools.now) (void)host_.tools.now(host_.tools.context, &request.now);
   const uint32_t context = engine_->context(), reserve = context / 4 < 1024 ? context / 4 : 1024;
@@ -701,11 +701,11 @@ bool Assistant::fit_prompt(List<TokenId>* prompt, bool* thinking) {
 }
 
 // Has the model write one message. False if it broke off (and the turn is over).
-bool Assistant::write_answer() {
+bool Assistant::write_answer(bool again) {
   List<TokenId> prompt(allocator_);
   bool thinking = false;
   set_activity(Activity::Reading);
-  if (!fit_prompt(&prompt, &thinking)) return false;
+  if (!fit_prompt(!again, &prompt, &thinking)) return false;
   // What the engine has read already and is still the same need not be read again (but the last token must, for its logits).
   uint64_t same = 0;
   while (same + 1 < prompt.count() && same < read_.count() && prompt[same] == read_[same]) ++same;
@@ -790,16 +790,18 @@ bool Assistant::write_answer() {
     }
   }
   const bool broke_off = cancelled() || !ok || full;
-  bool empty;
+  bool empty, retry;
   {
     kernel::ScopedMutex guard(lock_);
     ok = reader.finish() && ok;
     message.failed = broke_off;
     status_.weights = engine_->weights_status();
     empty = message.text.empty() && message.calls.count() == 0;
-    if (empty && message.thinking.empty() && broke_off) (void)messages_.remove_at(messages_.count() - 1);      // nothing to keep
+    retry = empty && !broke_off && !again;      // (small models do that now and then: they think, and forget to say it)
+    if (retry || (empty && message.thinking.empty())) (void)messages_.remove_at(messages_.count() - 1);      // nothing to keep
     ++status_.message_serial;
   }
+  if (retry) return write_answer(true);
   if (full) set_error("The answer was cut off: the conversation is as long as the model can remember.");
   else if (empty && !broke_off) set_error("The model gave an empty answer. Try again, or ask in another way.");
   tell();

@@ -169,8 +169,8 @@ class Assistant {
   bool load_on(DeviceKind first, const ModelRecord& record, uint32_t context, DeviceKind* used, String* error);
   void unload_model();
   void read_parameters(const ModelRecord& record);
-  bool write_answer();
-  bool fit_prompt(List<TokenId>* prompt, bool* thinking);
+  bool write_answer(bool again = false);      // again: the first try came to nothing; without thinking this time
+  bool fit_prompt(bool think, List<TokenId>* prompt, bool* thinking);
   bool run_tool(const ToolCall& call);
   const ToolCall* open_call() const;      // the first call of the last answer that has no result yet
   bool add_tool_message(StringView tool, StringView text, bool failed);

@@ -152,6 +152,13 @@ class AssistantWindow : public gui::Frame {
   void read_models();        // the folder of models, then the list
   void show_models();
   void show_settings();
+  // What the controls for settings say. They report every change, also those show_settings() makes, and (by the window's thread for that) later: a setting is the
+  // user's change only where they differ from how they were filled.
+  struct Choices {
+    int32_t model = -1, context = -1, memory = -1;
+    bool think = false, processor = false, files = false, applications = false, web = false;
+  };
+  Choices choices() const;
   void show_status();
   void update_controls();
   bool show_question();
@@ -210,8 +217,9 @@ class AssistantWindow : public gui::Frame {
   Input input_;
   gui::Button send_, stop_;
   // Models
-  gui::Label search_label_, download_status_;
+  gui::Label search_label_;
   gui::Paragraph details_;      // about the chosen model
+  gui::Label download_status_;
   gui::TextBox search_;
   gui::ListView model_list_;
   gui::ContextMenu model_menu_;
@@ -241,6 +249,7 @@ class AssistantWindow : public gui::Frame {
   List<String> model_names_;                             // of model_
   List<ai::ModelRecord> here_;
   List<ai::ModelStore::Unfinished> stopped_;
+  Choices filled_;      // how show_settings() left them, or the user's last change that was passed on
   bool first_ = true, filling_ = false, details_shown_ = false;
   HandlerThread worker_;                                 // refreshes
   UniquePointer<ai::Assistant> assistant_;

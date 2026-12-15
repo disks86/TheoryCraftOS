@@ -281,6 +281,8 @@ class VenusDevice final : public IGraphicsDevice {
   VenusSlot* make_slot_locked();   // (another slot, free; nullptr when there are kMaxSlots or the host refuses)
   void slot_done_locked(VenusSlot& slot);   // (the GPU is through with what the slot submitted: its command buffers reset, what it retired let go of)
   void copy_staged(VkCommandBuffer cb, uint64_t serial);
+  void record_staged_locked(VkCommandBuffer cb);
+  void release_staged_locked(uint64_t serial);
   // Which submits the host's GPU is through with, without asking the host. A question about a fence is a round trip through the host's ring, and a game's
   // few thousand submits a second each cost one. So every submit ends by writing its number into a word of memory the host and the kernel share
   // (feedback_, as Mesa's Venus driver does for its fences), and the kernel reads the word. `executed`: the submit's commands have run - what they wrote can

@@ -370,9 +370,18 @@ void AssistantWindow::show_models() {
   model_list_.select_item(select);
 }
 
+AssistantWindow::Choices AssistantWindow::choices() const {
+  Choices c;
+  c.model = model_.selected_index(), c.context = context_.selected_index(), c.memory = memory_.selected_index();
+  c.think = think_.checked(), c.processor = processor_.checked();
+  c.files = tool_files_.checked(), c.applications = tool_applications_.checked(), c.web = tool_web_.checked();
+  return c;
+}
+
 void AssistantWindow::show_settings() {
   ai::AssistantSettings s(allocator_);
   if (!assistant_->settings(&s)) [[unlikely]] return;
+  filling_ = true;      // (before there are threads the controls report at once, in the midst of this)
   // The models to choose from.
   model_.clear_items();
   model_names_.clear();
@@ -393,6 +402,8 @@ void AssistantWindow::show_settings() {
   tool_files_.set_checked(s.tools.files);
   tool_applications_.set_checked(s.tools.applications);
   tool_web_.set_checked(s.tools.web);
+  filled_ = choices();
+  filling_ = false;
   if (instructions_.text() != s.instructions.view() && !instructions_.modified()) (void)instructions_.set_text(s.instructions);
 }
 
@@ -627,13 +638,19 @@ void AssistantWindow::change_settings() {
   if (!assistant_ || !assistant_->settings(&old) || !s.copy_from(old)) return;
   {
     UiGuard lock(this);
-    const int32_t context = context_.selected_index(), memory = memory_.selected_index();
-    if (context >= 0) s.context = kContexts[context];
-    if (memory >= 0) s.device_memory = uint64_t{kMemories[memory]} << 30;
-    s.think = think_.checked(), s.only_processor = processor_.checked();
-    s.tools.files = tool_files_.checked(), s.tools.applications = tool_applications_.checked(), s.tools.web = tool_web_.checked();
+    if (filling_) return;
+    const Choices now = choices(), was = filled_;
+    filled_ = now;
+    filled_.model = was.model;      // (on_pick_model's)
+    if (now.context != was.context && now.context >= 0) s.context = kContexts[now.context];
+    if (now.memory != was.memory && now.memory >= 0) s.device_memory = uint64_t{kMemories[now.memory]} << 30;
+    if (now.think != was.think) s.think = now.think;
+    if (now.processor != was.processor) s.only_processor = now.processor;
+    if (now.files != was.files) s.tools.files = now.files;
+    if (now.applications != was.applications) s.tools.applications = now.applications;
+    if (now.web != was.web) s.tools.web = now.web;
   }
-  if (!same_settings(old, s)) (void)assistant_->change_settings(s);      // (also called when show_settings() has set the controls: nothing is new then)
+  if (!same_settings(old, s)) (void)assistant_->change_settings(s);
 }
 
 void AssistantWindow::apply_instructions() {
@@ -692,6 +709,8 @@ void AssistantWindow::on_pick_model(void* self, Control&) {
   {
     UiGuard lock(&w);
     const int32_t i = w.model_.selected_index();
+    if (w.filling_ || i == w.filled_.model) return;      // (not the user's doing)
+    w.filled_.model = i;
     if (i < 0 || static_cast<uint64_t>(i) >= w.model_names_.count() || !name.assign(w.model_names_[static_cast<uint64_t>(i)])) return;
   }
   if (w.assistant_ && w.assistant_->settings(&s) && s.model != name.view()) (void)w.assistant_->choose_model(name);

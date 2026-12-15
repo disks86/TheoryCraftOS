@@ -271,6 +271,13 @@ static void test_service() {
     CHECK(wait(a, idle));
     a.with_messages([](ConversationView all) { CHECK(!all.empty() && all[all.size() - 1]->failed && all[all.size() - 1]->role == ChatMessage::Role::Assistant); });
     CHECK(a.send("calc") && wait(a, idle) && last(a) == "The tool has answered.");
+    {      // a model that says nothing: an error in words, and nothing of it is left in the conversation
+      AssistantStatus e(g_pool);
+      uint32_t before = 0;
+      CHECK(a.status(&e));
+      before = e.messages;
+      CHECK(a.send("empty") && wait(a, idle) && a.status(&e) && !e.error.empty() && e.messages == before + 1 && a.send("Hello") && wait(a, idle) && a.status(&e) && e.error.empty());
+    }
     const auto asking = [](const AssistantStatus& s) { return s.activity == Activity::Asking; };
     CHECK(a.send("write") && wait(a, asking));
     a.answer_question(true), a.answer_question(false);      // (only the first counts)

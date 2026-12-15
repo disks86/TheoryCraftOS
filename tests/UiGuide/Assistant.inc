@@ -224,6 +224,17 @@ static void ui_guide_assistant() {
     battery_test::shot(screen, w, "assistant-settings");
     ai::AssistantSettings s(a);
     CHECK(!m.web_box().checked() && m.files_box().checked());
+    {      // filling the controls changes no setting, also none they cannot show exactly (a memory limit between two of the choices)
+      CHECK(m.assistant()->settings(&s) && s.think && s.tools.files && s.tools.applications && !s.tools.web);
+      const uint64_t memory = s.device_memory, serial = [&] { ai::AssistantStatus now(a); (void)m.assistant()->status(&now); return now.settings_serial; }();
+      s.device_memory = uint64_t{560} << 20, s.context = 16384, s.think = false;
+      CHECK(m.assistant()->change_settings(s));
+      ai::AssistantStatus now(a);
+      CHECK(m.assistant()->status(&now) && now.settings_serial == serial + 1);      // (that one change, and none of the window's own)
+      CHECK(m.assistant()->settings(&s) && s.device_memory == uint64_t{560} << 20 && s.context == 16384 && !s.think && s.tools.files);
+      s.device_memory = memory, s.context = 8192, s.think = true;
+      CHECK(m.assistant()->change_settings(s));
+    }
     click_center(w, m.web_box());
     CHECK(m.assistant()->settings(&s) && s.tools.web && m.web_box().checked());
     m.context_box().set_selected_index(1);
