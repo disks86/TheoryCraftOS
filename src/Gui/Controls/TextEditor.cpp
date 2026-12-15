@@ -485,6 +485,9 @@ bool TextEditor::on_key(const KeyArgs& args) {
   const uint32_t line = line_of(caret_);
   if (ctrl) {
     switch (args.usage) {
+      case key::kEnter:
+        if (enter_command_) return false;
+        break;
       case key::kA: select_all(); return true;
       case key::kA + 2:  // C
         copy_selection();

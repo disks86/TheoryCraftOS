@@ -26,8 +26,10 @@ namespace database {
 //   scheme://[user[:password]@]host[:port][/database][?option=value&...]
 //
 // User, password, database and option values may use %XX escapes. The options understood: sslmode (disable, allow/prefer, require, verify-ca and
-// verify-full count as require), connect_timeout (seconds), application_name, max_result_bytes; others are ignored. `postgresql` is another name
-// for the `postgres` scheme.
+// verify-full count as require, no-verify: encrypted or not at all but with any certificate), connect_timeout (seconds), application_name,
+// max_result_bytes; others are ignored. Schemes with more than one name get the driver's: `postgresql` is `postgres`, `mariadb` `mysql`, `mssql`
+// `sqlserver`, `sqlite3` `sqlite`, `valkey` `redis`, `mongo` `mongodb`. A database that is a file has no host: sqlite:///Desktop/Documents/app.db
+// (`database` is then the path with its first slash).
 struct ConnectionOptions {
   explicit ConnectionOptions(allocators::IAllocator& allocator) : allocator_(&allocator), driver(allocator), host(allocator), user(allocator), password(allocator), database(allocator), application_name(allocator) {}
   ConnectionOptions(ConnectionOptions&&) = default;

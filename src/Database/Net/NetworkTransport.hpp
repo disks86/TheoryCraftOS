@@ -26,7 +26,7 @@ namespace database {
 // Database connections over the OS's own network stacks: `network` finds the host (by name or address, on whichever interface can reach it) and
 // opens the TCP connection, which becomes a TLS socket when encryption is started, and the stream is a TcpStream, which polls the stack while it
 // waits. `tls` (may be nullptr) is the TLS configuration for encrypted connections - the trust store, random source and clock; without one a
-// connection can only be plain, and TlsMode::Require fails.
+// connection can only be plain, and TlsMode::Require fails. Certificates are checked for TlsMode::Require only.
 class NetworkTransport final : public IDatabaseTransport {
  public:
   NetworkTransport(network::IServerNetwork& network, allocators::IAllocator& allocator, const network::TlsConfig* tls = nullptr)
@@ -39,8 +39,13 @@ class NetworkTransport final : public IDatabaseTransport {
   }
 
   DbStatus open(const Endpoint& endpoint, const TlsProbe* probe, UniquePointer<stream::IStream>* stream, bool* encrypted, DbError* error) override;
+  DbStatus start_tls(const Endpoint& endpoint, TlsFraming framing, UniquePointer<stream::IStream>* stream, DbError* error) override;
+  bool can_encrypt() const override { return has_tls_; }
 
  private:
+  // TLS over `socket`; waits for the handshake. `*line` is then what to talk through.
+  DbStatus handshake(const Endpoint& endpoint, TlsFraming framing, network::INetworkStack& stack, const SharedPointer<network::ITcpSocket>& socket,
+                     SharedPointer<network::ITcpSocket>* line, DbError* error);
   static DbStatus fail(DbError* error, DbStatus status, const char* text);
 
   network::IServerNetwork& network_;

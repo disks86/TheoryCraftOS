@@ -30,5 +30,6 @@ double sqrt(double x);                     // x >= 0, else 0
 double sin(double x);                      // radians
 double cos(double x);
 double tan(double x);
+double atan(double x);                     // -pi/2 .. pi/2
 
 }  // namespace fmath

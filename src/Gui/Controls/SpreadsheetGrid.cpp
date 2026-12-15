@@ -484,6 +484,8 @@ bool SpreadsheetGrid::on_key(const KeyArgs& args) {
       case 0x4A: select(0, 0, shift); return true;                                  // Ctrl+Home
       case 0x4B:
       case 0x4E: return false;                                                      // Ctrl+Page Up, Ctrl+Page Down: the program's (another sheet)
+      case key::kEnter:
+      case key::kKeypadEnter: if (shift) return false; break;                       // Ctrl+Shift+Enter: the program's (an array formula)
       default: break;
     }
   }

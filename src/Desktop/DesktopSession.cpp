@@ -99,11 +99,25 @@ StringView tab_path(Frame* tab) {
     case Desktop::kAppSheet: path = static_cast<Spreadsheet*>(tab)->path(); break;
     case Desktop::kAppWriter: path = static_cast<WordProcessor*>(tab)->path(); break;
     case Desktop::kAppPresenter: path = static_cast<Presenter*>(tab)->path(); break;
-    case Desktop::kAppDatabase: path = static_cast<DatabaseQuery*>(tab)->path(); break;
     case Desktop::kAppBrowser: path = static_cast<WebBrowser*>(tab)->address(); break;
     default: break;   // the media player would start playing; a terminal has no file
   }
   return on_network_share(path) ? StringView() : path;
+}
+
+// The files the queries of a Database window show, one on a line, without those that are not worth remembering.
+bool database_paths(const DatabaseQuery& window, String* out) {
+  String all(out->allocator());
+  out->clear();
+  if (!window.open_paths(&all)) [[unlikely]] return false;
+  for (StringView rest = all.view(); !rest.empty();) {
+    const uint64_t end = rest.find('\n');
+    const StringView path = end == StringView::npos ? rest : rest.first(end);
+    rest = end == StringView::npos ? StringView() : rest.substr(end + 1);
+    if (on_network_share(path)) continue;
+    if (!((out->empty() || out->push_back('\n')) && out->append(path))) [[unlikely]] return false;
+  }
+  return true;
 }
 
 }  // namespace
@@ -141,7 +155,13 @@ uint32_t Desktop::save_session() {
       for (uint32_t t = 0; ok && tabs && t < tabs->tab_count(); ++t) {
         Frame* tab = tabs->tab_at(t);
         const char* name = kind_name(tab->app_kind());
-        if (name) ok = sessions_->add_tab(count, t, name, tab_path(tab));
+        if (!name) continue;
+        if (tab->app_kind() == kAppDatabase) {   // (it can show several files, and remembers them all)
+          String files(allocator_);
+          ok = database_paths(*static_cast<DatabaseQuery*>(tab), &files) && sessions_->add_tab(count, t, name, files.view());
+        } else {
+          ok = sessions_->add_tab(count, t, name, tab_path(tab));
+        }
       }
       ++count;
     }
@@ -301,7 +321,14 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     }
     case kAppDatabase: {
       DatabaseQuery* q = open_database_query(into);
-      if (q && is_file) q->open_file(path);
+      // One file on a line, the one in front first. (A file that is gone is left out without a word.)
+      for (StringView rest = path; q && !rest.empty();) {
+        const uint64_t end = rest.find('\n');
+        const StringView file = end == StringView::npos ? rest : rest.first(end);
+        rest = end == StringView::npos ? StringView() : rest.substr(end + 1);
+        if (fs_ && fs_->stat(file, &entry) == filesystem::Status::Ok && entry.type == filesystem::NodeType::File) q->open_file(file);
+      }
+      if (q) q->select_query(0);
       return q;
     }
     case kAppBrowser: {

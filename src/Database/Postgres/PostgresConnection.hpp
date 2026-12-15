@@ -30,6 +30,8 @@ namespace database::postgres {
 // 7.4: clear text, MD5 and SCRAM-SHA-256 (not the -PLUS variant with channel binding; Kerberos, GSSAPI, SSPI and client certificates are not
 // supported). A statement without parameters goes to the server as a simple query; one with parameters uses the extended protocol with the
 // values sent as text, so they never become part of the SQL. Answers come back as text (TextResultSet); `bytea` columns are read in their hex form.
+// request_cancel() is served the way PostgreSQL wants it: a second connection carries the cancel request, and the statement then ends with an error.
+// The objects of the database are read from its system catalogs (PostgresCatalog.cpp); other databases of the server take a connection of their own.
 // COPY is not supported. Statements are limited by the options' query timeout and results by their size limit; a timeout closes the connection
 // (the server may still be working on the statement).
 class PostgresConnection final : public IConnection {
@@ -39,7 +41,7 @@ class PostgresConnection final : public IConnection {
                           UniquePointer<IConnection>* connection, DbError* error);
   // Logs in over a stream that is already open (and TLS already started if `encrypted`).
   static DbStatus login(allocators::IAllocator& allocator, const ConnectionOptions& options, UniquePointer<stream::IStream> stream, bool encrypted,
-                        crypto::IRandom* random, UniquePointer<IConnection>* connection, DbError* error);
+                        crypto::IRandom* random, UniquePointer<IConnection>* connection, DbError* error, IDatabaseTransport* transport = nullptr);
 
   PostgresConnection(allocators::IAllocator& allocator, const ConnectionOptions& options, UniquePointer<stream::IStream> stream, bool encrypted);
   ~PostgresConnection();
@@ -60,11 +62,37 @@ class PostgresConnection final : public IConnection {
   const DbError& last_error() const override { return error_; }
   void close() override;
 
+  DbStatus execute_all(StringView sql, DbResultList* results) override;
+  StringView messages() const override { return messages_.view(); }
+  SqlDialect dialect() const override { return SqlDialect::Postgres; }
+  bool can_cancel() const override { return transport_ && has_key_; }
+  DbCatalogShape catalog_shape() const override;
+  DbStatus current_scope(String* database, String* schema) override;
+  DbStatus list_objects(DbObjectKind kind, const DbScope& scope, DbObjectList* out) override;
+  DbStatus object_definition(DbObjectKind kind, const DbScope& scope, String* out) override;
+
  private:
   DbStatus authenticate(const ConnectionOptions& options, crypto::IRandom* random);
   DbStatus startup(const ConnectionOptions& options, crypto::IRandom* random);
-  // Collects the server's answers up to ReadyForQuery.
-  DbStatus collect(UniquePointer<IResultSet>* result);
+  // Sends a statement (see execute()).
+  DbStatus send_statement(StringView sql, ArrayView<const DbParam> params);
+  // Collects the server's answers up to ReadyForQuery: all of them in `results`, in order (those before an error too).
+  DbStatus collect(DbResultList* results);
+  // Called while nothing arrives: sends the cancel request once when one was asked for.
+  bool waiting();
+  void send_cancel();
+  void note_key(ConstByteView body);
+  DbStatus table_definition(const DbScope& scope, String* out);
+  // 16 for "16.2 (Debian 16.2-1)"; 0 when the server did not say.
+  uint32_t major_version() const {
+    uint32_t n = 0;
+    for (const char c : version_.view()) {
+      const uint32_t digit = static_cast<uint32_t>(c - '0');
+      if (digit > 9 || n > 1000) break;
+      n = n * 10 + digit;
+    }
+    return n;
+  }
   DbStatus send_pending();
   DbStatus read_message(char* type);
   // Notes a failure of the conversation itself: the connection cannot be used any more.
@@ -73,6 +101,7 @@ class PostgresConnection final : public IConnection {
   DbStatus encode_parameter(const DbParam& param, String* text, bool* is_null);
 
   static constexpr uint64_t kMaxControlMessage = 1u << 20;
+  static constexpr uint64_t kMaxMessages = 64u << 10;   // of notices kept for one statement
 
   allocators::IAllocator& allocator_;
   UniquePointer<stream::IStream> stream_;
@@ -80,7 +109,15 @@ class PostgresConnection final : public IConnection {
   String version_;
   DbError error_;
   uint32_t query_timeout_ms_;
+  uint32_t read_timeout_ms_ = 0;   // for the answer that is waited for now
   uint64_t max_result_bytes_;
+  IDatabaseTransport* transport_ = nullptr;   // for the cancel request (nullptr: it cannot be sent)
+  String host_, messages_;
+  uint16_t port_ = 0;
+  TlsMode tls_ = TlsMode::Prefer;
+  uint32_t connect_timeout_ms_ = ConnectionOptions::kDefaultConnectTimeoutMs;
+  uint32_t key_process_ = 0, key_secret_ = 0;
+  bool has_key_ = false, cancel_sent_ = false;
   bool open_ = true;
   bool encrypted_;
   char tx_status_ = 'I';   // 'I' idle, 'T' in a transaction, 'E' in a failed transaction

@@ -190,7 +190,10 @@ class HtmlReader {
     } else content.kind = ValueKind::Text;
     if (content.kind == ValueKind::Text) content.text = shown;
     bool array;
-    if (dom::get_attribute(cell, "x:fmla", &value) && formula_of(value, &formula, &array)) content.formula = formula, content.array = array;
+    if (dom::get_attribute(cell, "x:fmla", &value) && formula_of(value, &formula, &array)) {
+      content.formula = formula, content.array = array;
+      if (array && dom::get_attribute(cell, "x:arrayrange", &value)) (void)read_range(value, &content.range);
+    }
     if (content.kind != ValueKind::Empty || !content.formula.empty()) (void)load_.put(sheet, column, row, content);
   }
 

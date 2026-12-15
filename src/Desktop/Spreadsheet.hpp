@@ -27,6 +27,8 @@
 // Copy puts the selected cells on the clipboard as tab separated text; pasting that into the sheet again moves the cell references of copied formulas along.
 // Every change to the cells (an entry, Delete, Cut, Paste) can be taken back with Undo (Ctrl+Z) and made again with Redo (Ctrl+Y): the cells as they were are
 // remembered before each one, up to kMaxUndoSteps of them within kMaxUndoBytes. A right click on a cell (Shift+F10, the Menu key) opens the cells' menu.
+// Ctrl+Shift+Enter (Edit > Enter Array Formula) keeps a formula as an array formula that fills the selected cells. Such cells change together only: typing
+// into one of them, and deleting, cutting or pasting over some of them, is refused with a message. Edit > Select Array selects them all.
 #pragma once
 #include "Desktop/DocumentFrame.hpp"
 #include "Desktop/FileDialog.hpp"
@@ -100,8 +102,14 @@ class Spreadsheet : public DocumentFrame {
   void cut_selection();
   void paste();
   void clear_selection();
-  // Keeps the text being typed in the active cell. Returns false when nothing was being edited.
+  // Keeps the text being typed in the active cell. Returns false when nothing was being edited, or the cell cannot be changed by itself (a message says so and
+  // the edit stays open).
   bool commit_edit();
+  // Enters the formula being typed (or the active cell's) as an array formula into the selected cells; into those it fills already when the active cell is one
+  // of them and no others are selected. False if that cannot be done (a message says why).
+  bool enter_array();
+  // Selects the cells of the array formula that the active cell belongs to.
+  void select_array();
   // Drops the text being typed.
   void cancel_edit();
   // Takes back the last change to the cells / makes it again. False when there is none.
@@ -146,6 +154,8 @@ class Spreadsheet : public DocumentFrame {
     explicit OldCell(allocators::IAllocator& allocator) : text(allocator) {}
     uint32_t column = 0, row = 0;
     uint16_t format = 0;
+    bool part = false;             // one of the other cells that an array formula fills, which begins in...
+    spreadsheet::CellRange array;  // ... the cell that has these cells (if they are several) and the formula
     String text;
   };
   struct Step {
@@ -162,6 +172,8 @@ class Spreadsheet : public DocumentFrame {
     explicit CopiedCell(allocators::IAllocator& allocator) : text(allocator) {}
     uint32_t column = 0, row = 0;
     uint16_t format = 0;
+    bool part = false;                   // of an array formula, which another of the copied cells has
+    uint32_t columns = 1, rows = 1;      // that the array formula in this one fills
     String text;
   };
 
@@ -173,22 +185,35 @@ class Spreadsheet : public DocumentFrame {
   static void on_next_sheet(void* self, gui::Control&);
   static void on_sheet_picked(void* self, gui::Control&);
   static void on_column_resized(void* self, gui::Control&);
+  static void on_enter_array(void* self, gui::Control&);
+  static void on_select_array(void* self, gui::Control&);
   bool begin_step(History* history);
   bool record(History* history, uint32_t column, uint32_t row);
   void end_step(History* history);
   void begin_change();
-  // Changes a cell inside begin_change() and end_change().
+  void remember(uint32_t column, uint32_t row);
+  // Changes a cell inside begin_change() and end_change(). If it is one of several with an array formula, they are all emptied first.
   void put(uint32_t column, uint32_t row, StringView text);
   void put(uint32_t column, uint32_t row, StringView text, uint16_t format);
+  void put_format(uint32_t column, uint32_t row, uint16_t format);
+  void put_array(const spreadsheet::CellRange& range, StringView text);
   void clear_cells(uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1);
   void end_change();
   bool swap_with(History* from, History* to);
   void forget_history();
   // What is edited for a cell: its text, for a date the date and not its number; and keeps what was typed.
   void text_to_edit(uint32_t column, uint32_t row, String* out);
-  void enter(uint32_t column, uint32_t row, StringView typed);
+  // False if the cell cannot be changed by itself.
+  [[nodiscard]] bool enter(uint32_t column, uint32_t row, StringView typed);
+  // Ends an edit, if there is one, before something else is done. False if what was typed cannot be kept: the edit then stays open.
+  [[nodiscard]] bool finish_edit() { return !editing_ || commit_edit(); }
+  spreadsheet::CellRange selection() const { return {grid_.selection_left(), grid_.selection_top(), grid_.selection_right(), grid_.selection_bottom()}; }
+  // Says that these cells cannot be changed because they are only a part of an array formula's, if so.
+  bool refuse_part(const spreadsheet::CellRange& range);
   template <class Function>
   void for_selected_cells(Function&& function);
+  template <class Function>
+  void pasted_cells(StringView text, uint32_t column, uint32_t row, Function&& function);
   // Another workbook takes the place of this one / another sheet is shown.
   void take_book(UniquePointer<spreadsheet::Workbook> book);
   void fill_sheet_list();
@@ -234,6 +259,7 @@ class Spreadsheet : public DocumentFrame {
   Cells grid_;
   gui::ContextMenu cell_menu_;
   gui::MenuItem *open_item_ = nullptr, *save_item_ = nullptr, *save_as_item_ = nullptr, *undo_item_ = nullptr, *redo_item_ = nullptr, *paste_item_ = nullptr, *ctx_paste_ = nullptr;
+  gui::MenuItem *cut_item_ = nullptr, *delete_item_ = nullptr, *enter_array_item_ = nullptr, *select_array_item_ = nullptr, *ctx_cut_ = nullptr, *ctx_delete_ = nullptr, *ctx_select_array_ = nullptr;
   gui::MenuItem *previous_item_ = nullptr, *next_item_ = nullptr;
   History undo_, redo_;
   filesystem::IFileSystem* fs_ = nullptr;

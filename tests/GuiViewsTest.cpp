@@ -84,6 +84,7 @@
 #include "Gui/Controls/ColorSpectrum.hpp"
 #include "Gui/Controls/ScrollBar.hpp"
 #include "Gui/Controls/SpinBox.hpp"
+#include "Gui/Controls/SplitView.hpp"
 #include "Gui/Controls/TabControl.hpp"
 #include "Gui/Controls/TextBox.hpp"
 #include "Gui/Controls/VideoPlayerControl.hpp"
@@ -1976,6 +1977,232 @@ static void test_tree_view() {
     press(w, 0x4B);   // Page Up
     CHECK(t.selected() < 39 && t.node_rect(t.selected(), &r));
     w.render();
+  }
+  CHECK(a.live == 0);
+}
+
+// Branches that are filled when they are opened, nodes that go away again, and nodes that stand for something to open.
+static void test_tree_view_lazy() {
+  TestAllocator a;
+  {
+    Screen screen(a, 400, 300);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {400, 300});
+    TreeView t(a);
+    uint64_t now = 1000000;
+    t.set_clock(&now);
+    t.set_dock(DockStyle::Fill);
+    w.add(&t);
+    w.layout();
+    Counter selected, opened, activated;
+    t.on_selection_changed(selected.handler());
+    t.on_opened(opened.handler());
+    t.on_activated(activated.handler());
+    const int32_t server = t.add_node(-1, "Server", 1, ItemIcon::Server), other = t.add_node(-1, "Other", 2, ItemIcon::Database);
+    Rect2D box;
+    CHECK(!t.box_rect(server, &box) && !t.has_children(server) && t.unfilled_node() == -1);
+    t.set_has_children(server, true);
+    CHECK(t.box_rect(server, &box) && t.has_children(server) && t.unfilled_node() == -1);
+    // Opening it asks for its children.
+    w.set_focus(&t);
+    t.select(server);
+    press(w, hardware::key::kRight);
+    CHECK(t.expanded(server) && opened.count == 1 && t.unfilled_node() == server && t.visible_count() == 2);
+    press(w, hardware::key::kRight);
+    CHECK(t.selected() == server);   // (nothing to go to yet)
+    t.begin_update();
+    const int32_t one = t.add_node(server, "One", 11, ItemIcon::Table), two = t.add_node(server, "Two", 12, ItemIcon::Table);
+    const int32_t part = t.add_node(one, "Part", 13, ItemIcon::Column);
+    CHECK(t.visible_count() == 2);
+    t.end_update();
+    CHECK(t.visible_count() == 4 && t.unfilled_node() == -1 && t.node_count() == 5);
+    t.set_node_note(part, "integer");
+    CHECK(t.node_note(part).equals("integer"));
+    w.render();
+    // Closing and opening again asks for nothing: they are there.
+    t.set_expanded(server, false);
+    t.set_expanded(server, true);
+    CHECK(opened.count == 1);
+    // A double click opens or closes; on a node that stands for something it activates it, as Enter does.
+    auto twice = [&](int32_t node) {
+      const Point p = node_point(t, node, 50 + (node == part ? 18 : 0));
+      now += 2000000;
+      click(w, p.x, p.y);
+      now += 200000;
+      click(w, p.x, p.y);
+    };
+    twice(one);
+    CHECK(t.expanded(one) && activated.count == 0);
+    t.set_activatable(one, true);
+    twice(one);
+    CHECK(t.expanded(one) && activated.count == 1 && t.selected() == one);
+    press(w, hardware::key::kEnter);
+    CHECK(activated.count == 2 && t.expanded(one));
+    press(w, hardware::key::kSpace);
+    CHECK(activated.count == 2 && !t.expanded(one));
+    CHECK(!t.on_key({hardware::key::kEnter, 0, hardware::modifier::kLeftControl}));   // (a shortcut of the program)
+    // Two slow clicks are no double click.
+    const Point at_one = node_point(t, one, 50);
+    now += 2000000;
+    click(w, at_one.x, at_one.y);
+    now += 900000;
+    click(w, at_one.x, at_one.y);
+    CHECK(activated.count == 2);
+    // Emptying a node takes the selection up to it, and its numbers are used again.
+    t.select(part);
+    const int before = selected.count;
+    t.remove_children(server);
+    CHECK(t.selected() == server && selected.count == before + 1 && t.node_count() == 2 && t.visible_count() == 2 && t.child_count(server) == 0 && t.expanded(server) && t.unfilled_node() == server);
+    CHECK(t.node_text(one).empty() && t.parent_of(two) == -1 && !t.box_rect(part, &box) && t.add_node(one, "x") == -1);
+    const int32_t again = t.add_node(server, "Again", 21);
+    CHECK((again == one || again == two || again == part) && t.node_tag(again) == 21 && t.node_note(again).empty() && t.visible_count() == 3);
+    // A node that turned out to have nothing in it has no box.
+    t.remove_children(server);
+    t.set_has_children(server, false);
+    CHECK(!t.box_rect(server, &box) && !t.expanded(server) && t.unfilled_node() == -1);
+    // Taking nodes out of the top level.
+    const int32_t last = t.add_node(-1, "Last", 3);
+    t.select(other);
+    t.remove_node(other);
+    CHECK(t.selected() == last && t.child_count(-1) == 2 && t.child_at(-1, 0) == server && t.child_at(-1, 1) == last);
+    t.remove_node(last);
+    CHECK(t.selected() == server && t.child_count(-1) == 1);
+    CHECK(t.child_at(-1, 1) == -1 && t.add_node(-1, "New last", 4) >= 0 && t.child_count(-1) == 2 && t.node_tag(t.child_at(-1, 1)) == 4);
+    t.remove_children(-1);
+    CHECK(t.selected() == -1 && t.node_count() == 0);
+    w.render();
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_split_view() {
+  TestAllocator a;
+  {
+    Screen screen(a, 400, 300);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {400, 300});
+    SplitView split(a, Orientation::Horizontal);
+    Panel left(a), right(a), extra(a);
+    split.set_dock(DockStyle::Fill);
+    w.add(&split);
+    CHECK(!split.set_panes(&left, nullptr) && !split.set_panes(&left, &left) && split.set_panes(&left, &right) && !split.set_panes(&extra, &right) && split.first() == &left);
+    split.set_position(120);
+    w.layout();
+    CHECK(left.bounds().width == 120 && right.bounds().x == 120 + SplitView::kBar && right.bounds().width == 400 - 120 - SplitView::kBar && right.bounds().height == 300);
+    Counter moved;
+    split.on_moved(moved.handler());
+    // The bar is dragged, and stops where a pane would become too small.
+    CHECK(split.cursor_shape(122, 50) == CursorShape::ResizeHorizontal && split.cursor_shape(50, 50) == CursorShape::Arrow);
+    w.mouse_button(122, 50, MouseButton::Left, true);
+    w.mouse_move(202, 60);
+    w.layout();
+    CHECK(left.bounds().width == 200 && moved.count == 0);
+    w.mouse_move(2, 60);
+    w.mouse_button(2, 60, MouseButton::Left, false);
+    w.layout();
+    CHECK(static_cast<int32_t>(left.bounds().width) == SplitView::kMinPane && moved.count == 1);
+    w.mouse_move(200, 60);   // (let go)
+    CHECK(split.position() == SplitView::kMinPane);
+    // With the keyboard.
+    w.set_focus(&split);
+    press(w, hardware::key::kRight);
+    CHECK(split.position() == SplitView::kMinPane + SplitView::kStep && moved.count == 2);
+    press(w, hardware::key::kLeft, hardware::modifier::kLeftShift);
+    CHECK(split.position() == SplitView::kMinPane + SplitView::kStep - 1);
+    press(w, 0x4D);   // End
+    CHECK(split.position() == 400 - SplitView::kBar - SplitView::kMinPane);
+    press(w, 0x4A);   // Home
+    CHECK(split.position() == SplitView::kMinPane);
+    // The first pane keeps its length; a proportional split keeps the share.
+    split.set_position(100);
+    split.set_dock(DockStyle::None);
+    split.set_bounds({0, 0, 400, 300});
+    w.layout();
+    split.set_bounds({0, 0, 200, 300});
+    w.layout();
+    CHECK(split.position() == 100);
+    split.set_bounds({0, 0, 400, 300});
+    split.set_proportional(true);
+    split.set_position(100);
+    split.set_bounds({0, 0, 800, 300});
+    CHECK(split.position() == 200);
+    // A hidden pane leaves its room to the other, and there is no bar.
+    right.set_visible(false);
+    w.layout();
+    CHECK(left.bounds().width == 800 && split.bar_rect().width == 0 && !split.focusable());
+    w.render();
+    right.set_visible(true);
+    w.layout();
+    CHECK(left.bounds().width == 200);
+    w.render();
+    // Far too little room: nothing is drawn outside.
+    split.set_bounds({0, 0, 20, 300});
+    w.layout();
+    CHECK(left.bounds().width <= 20 && right.bounds().x + static_cast<int32_t>(right.bounds().width) <= 20);
+  }
+  CHECK(a.live == 0);
+}
+
+static Control* g_closing = nullptr;
+static void note_closing(void*, Control& page) { g_closing = &page; }
+
+static void test_tab_control_closing() {
+  TestAllocator a;
+  {
+    Screen screen(a, 400, 300);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {400, 300});
+    TabControl tabs(a);
+    Panel one(a), two(a), three(a), four(a);
+    tabs.set_bounds({0, 0, 400, 200});
+    w.add(&tabs);
+    Counter changes;
+    tabs.on_selection_changed(changes.handler());
+    tabs.add_page("First", &one);
+    tabs.add_page("Second", &two);
+    tabs.add_page("Third", &three);
+    w.layout();
+    CHECK(tabs.close_rect(0).width == 0 && tabs.arrow_rect(true).width == 0);
+    tabs.set_closable(true);
+    tabs.on_close({&note_closing, nullptr, true});
+    // The cross asks for the page to be closed and selects nothing; so does the middle button.
+    Rect2D c = tabs.close_rect(1);
+    CHECK(contains(tabs.tab_rect(1), c.x, c.y));
+    g_closing = nullptr;
+    click(w, c.x + 5, c.y + 5);
+    CHECK(g_closing == &two && tabs.selected_page() == 0 && tabs.page_count() == 3);
+    g_closing = nullptr;
+    w.mouse_button(tabs.tab_rect(2).x + 10, 10, MouseButton::Middle, true);
+    w.mouse_button(tabs.tab_rect(2).x + 10, 10, MouseButton::Middle, false);
+    CHECK(g_closing == &three);
+    // Taking pages out.
+    CHECK(tabs.index_of(&three) == 2 && tabs.index_of(&four) == -1 && !tabs.remove_page(3));
+    tabs.select_page(1);
+    changes.count = 0;
+    CHECK(tabs.remove_page(0) && tabs.selected_page() == 0 && tabs.page(0) == &two && two.visible() && changes.count == 0 && !one.parent());
+    CHECK(tabs.remove_page(0) && tabs.selected_page() == 0 && three.visible() && changes.count == 1);
+    CHECK(tabs.remove_page(0) && tabs.selected_page() == -1 && tabs.page_count() == 0 && changes.count == 2);
+    w.render();
+    // More tabs than fit: the selected one is in view, the arrows and the wheel scroll the row.
+    CHECK(tabs.add_page("A rather long name one", &one) == 0 && one.visible() && tabs.add_page("A rather long name two", &two) == 1 && tabs.add_page("A rather long name three", &three) == 2 &&
+          tabs.add_page("A rather long name four", &four) == 3);
+    w.layout();
+    CHECK(tabs.arrow_rect(true).width > 0 && tabs.tab_rect(0).x >= 0);
+    tabs.select_page(3);
+    const Rect2D last = tabs.tab_rect(3);
+    CHECK(last.x > 0 && last.x + static_cast<int32_t>(last.width) <= tabs.arrow_rect(false).x + 4 && tabs.tab_rect(0).x < 0);
+    const Rect2D back = tabs.arrow_rect(false);
+    CHECK(tabs.tab_at(back.x + 4, back.y + 4) == -1);
+    for (int i = 0; i < 8; ++i) click(w, back.x + 4, back.y + 4);
+    CHECK(tabs.tab_rect(0).x == TabControl::kBorder && tabs.selected_page() == 3);
+    w.mouse_move(50, 10);
+    w.mouse_wheel(50, 10, -1);
+    CHECK(tabs.tab_rect(0).x < 0);
+    w.render();
+    tabs.remove_page(3);
+    tabs.remove_page(2);
+    tabs.remove_page(1);
+    CHECK(tabs.tab_rect(0).x == TabControl::kBorder - 2 && tabs.arrow_rect(false).width == 0);
   }
   CHECK(a.live == 0);
 }
@@ -7699,6 +7926,199 @@ static void test_spreadsheet_app() {
   CHECK(a.live == 0);
 }
 
+// Array formulas that fill the selected cells: entering them, what cannot be done to a part of one, the clipboard, files and undo.
+static void test_spreadsheet_arrays() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    Screen screen(a, 800, 600);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {800, 600});
+    kernel::Clipboard clipboard(a);
+    w.set_clipboard(&clipboard);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::Spreadsheet sp(a);
+    CHECK(mgr.add_window(&sp));
+    w.layout();
+    sp.set_file_system(&fs);
+    sp.set_notices(&notices);
+    gui::SpreadsheetGrid& g = sp.grid();
+    w.set_focus(&g);
+    constexpr uint8_t kControl = modifier::kLeftControl, kBoth = modifier::kLeftControl | modifier::kLeftShift;
+    auto range = [&](uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1) {
+      g.select(c0, r0);
+      g.select(c1, r1, true);
+    };
+    // Is the message up? It is put away.
+    auto refused = [&](const char* part) {
+      const bool up = notices.showing() && notices.kind() == NoticeKind::Error && notices.message().contains(StringView(part)) && !notices.has_details();
+      if (!up) printf("   message: %.*s\n", static_cast<int>(notices.message().size()), notices.message().data());
+      if (notices.showing()) notices.ok_button().click();
+      return up && !notices.showing();
+    };
+    auto item = [&](const char* name) {
+      sp.cell_menu().show(w, 10, 10);   // (opening a menu brings the items up to date)
+      sp.cell_menu().close_menu();
+      return sp.menu_bar().find_item("Edit", name);
+    };
+    for (uint32_t i = 0; i < 6; ++i) {
+      const char t[2] = {static_cast<char>('1' + i), 0};
+      sp.sheet().set_text(i % 2, i / 2, t);
+    }
+
+    // Ctrl+Shift+Enter puts the formula that is typed into every selected cell, and they follow what it reads.
+    range(3, 0, 5, 3);
+    CHECK(!item("Enter Array Formula")->enabled() && !item("Select Array")->enabled());
+    type_text(w, "=A1:B3*2");
+    press(w, key::kEnter, kBoth);
+    CHECK(!sp.editing() && !g.editing() && w.focus() == &g && sp.sheet().text(5, 3).equals("{=A1:B3*2}") && sp.formula_bar().text().equals("{=A1:B3*2}"));
+    CHECK(shows(a, sp, 3, 0, "2") && shows(a, sp, 4, 2, "12") && shows(a, sp, 5, 0, "#N/A") && shows(a, sp, 3, 3, "#N/A") && sp.status_label().text().equals("Entered the array formula in D1:F4."));
+    CHECK(g.selection_left() == 3 && g.selection_bottom() == 3);
+    sp.sheet().set_text(0, 0, "10");
+    CHECK(shows(a, sp, 3, 0, "20"));
+    // It is one change.
+    press(w, key::kA + 25, kControl);
+    CHECK(sp.sheet().text(3, 0).empty() && sp.sheet().text(4, 2).empty() && !sp.can_undo());
+    press(w, key::kA + 24, kControl);
+    CHECK(shows(a, sp, 4, 2, "12") && sp.sheet().set_text(1, 2, "7") && shows(a, sp, 4, 2, "14"));
+
+    // One cell of it cannot be changed: the edit stays open, with what was typed, until it goes into all the cells or is dropped.
+    g.select(4, 1);
+    type_text(w, "=A1:B3*3");
+    press(w, key::kEnter);
+    CHECK(refused("The cells D1:F4 hold one array formula") && sp.editing() && sp.formula_bar().text().equals("=A1:B3*3") && sp.sheet().text(4, 1).equals("{=A1:B3*2}"));
+    w.set_focus(&sp.formula_bar());
+    CHECK(!sp.save_file("/no.xlsx") && refused("D1:F4") && !sp.new_document() && refused("D1:F4") && sp.editing());
+    press(w, key::kEnter, kBoth);
+    CHECK(!sp.editing() && !notices.showing() && shows(a, sp, 3, 0, "30") && shows(a, sp, 4, 2, "21") && shows(a, sp, 5, 3, "#N/A") && sp.undo() && shows(a, sp, 4, 2, "14"));
+    g.select(4, 1);
+    type_text(w, "5");
+    press(w, key::kTab);
+    CHECK(refused("D1:F4") && sp.editing());
+    w.set_focus(&sp.formula_bar());
+    press(w, key::kEscape);
+    CHECK(!sp.editing() && sp.formula_bar().text().equals("{=A1:B3*2}"));
+    // Edited with its braces it is the array formula still, and Enter will do; as it was, nothing happens.
+    press(w, key::kF1 + 1);
+    press(w, key::kEnter);
+    CHECK(!notices.showing() && !sp.editing() && g.active_row() == 2);
+    g.select(4, 1);
+    type_text(w, "{=A1:B3*4}");
+    press(w, key::kEnter);
+    CHECK(!notices.showing() && shows(a, sp, 3, 0, "40") && shows(a, sp, 4, 2, "28") && sp.undo() && shows(a, sp, 3, 0, "20"));
+    // Another cell is clicked: what was typed is dropped, and a message says so.
+    g.select(4, 1);
+    type_text(w, "5");
+    g.select(0, 5);
+    CHECK(refused("was not kept") && !sp.editing() && g.active_row() == 5 && shows(a, sp, 4, 1, "8"));
+
+    // Deleting, cutting and pasting over a part of it is refused; Select Array selects it all.
+    w.set_focus(&g);
+    range(3, 0, 4, 3);
+    sp.copy_selection();
+    CHECK(!item("Delete")->enabled() && !item("Cut")->enabled() && item("Copy")->enabled() && item("Select Array")->enabled() && item("Enter Array Formula")->enabled());
+    press(w, key::kDelete);
+    CHECK(refused("Select Array") && shows(a, sp, 3, 0, "20"));
+    sp.cut_selection();
+    CHECK(refused("Select Array") && shows(a, sp, 3, 0, "20"));
+    g.select(5, 2);
+    sp.paste();
+    CHECK(refused("D1:F4") && shows(a, sp, 5, 2, "#N/A"));
+    CHECK(clipboard.set_text("x\n"));
+    sp.paste();
+    CHECK(refused("D1:F4"));
+    range(5, 2, 7, 2);
+    type_text(w, "=1");
+    press(w, key::kEnter, kBoth);
+    CHECK(refused("D1:F4") && sp.editing());
+    sp.cancel_edit();
+    w.set_focus(&g);
+    g.select(4, 1);
+    sp.select_array();
+    CHECK(g.selection_left() == 3 && g.selection_top() == 0 && g.selection_right() == 5 && g.selection_bottom() == 3 && item("Delete")->enabled() && item("Cut")->enabled());
+    const uint32_t steps = [&] {
+      uint32_t n = 0;
+      while (sp.undo()) ++n;
+      for (uint32_t i = 0; i < n; ++i) CHECK(sp.redo());
+      return n;
+    }();
+    CHECK(steps == 1);   // (nothing of what was refused)
+    sp.select_array();
+    press(w, key::kDelete);
+    CHECK(sp.sheet().text(3, 0).empty() && sp.sheet().text(5, 3).empty() && sp.undo() && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A"));
+
+    // Copied, it stays an array formula where it goes; other programs get its values. A part of it becomes one of its own.
+    range(3, 0, 5, 3);
+    sp.copy_selection();
+    String clip(a);
+    CHECK(clipboard.get_text(&clip) && clip.view().equals("20\t4\t#N/A\n6\t8\t#N/A\n10\t14\t#N/A\n#N/A\t#N/A\t#N/A\n"));
+    g.select(3, 6);
+    sp.paste();
+    spreadsheet::CellRange cells;
+    CHECK(sp.sheet().text(5, 9).equals("{=A7:B9*2}") && sp.sheet().array_at(5, 9, &cells) && cells == spreadsheet::CellRange{3, 6, 5, 9} && shows(a, sp, 4, 8, "0"));
+    g.select(3, 0);   // (over itself)
+    sp.paste();
+    CHECK(sp.sheet().text(5, 3).equals("{=A1:B3*2}") && shows(a, sp, 4, 2, "14") && sp.undo() && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A"));
+    CHECK(sp.undo() && sp.sheet().text(3, 6).empty() && sp.sheet().text(5, 9).empty() && sp.redo() && sp.sheet().array_at(4, 7, &cells) && sp.undo());
+    range(2, 1, 4, 2);
+    sp.copy_selection();
+    g.select(7, 1);
+    sp.paste();
+    CHECK(sp.sheet().text(7, 1).empty() && sp.sheet().text(8, 1).equals("{=F1:G3*2}") && sp.sheet().array_at(9, 2, &cells) && cells == spreadsheet::CellRange{8, 1, 9, 2} && sp.undo());
+    g.select(4, 1);
+    sp.copy_selection();
+    g.select(7, 1);
+    sp.paste();
+    CHECK(sp.sheet().text(7, 1).equals("{=D1:E3*2}") && !sp.sheet().array_at(7, 1, &cells) && sp.undo());
+    // Pasting over all of it replaces it, and undo brings it back.
+    CHECK(clipboard.set_text("1\t2\t3\n4\t5\t6\n7\t8\t9\n10\t11\t12\n"));
+    g.select(3, 0);
+    sp.paste();
+    CHECK(sp.sheet().text(5, 3).equals("12") && sp.sheet().text(3, 0).equals("1") && sp.undo() && sp.sheet().text(5, 3).equals("{=A1:B3*2}") && shows(a, sp, 4, 2, "14") && sp.redo() && sp.sheet().text(5, 3).equals("12") && sp.undo());
+
+    // A larger array takes the place of those inside it; entered into one cell it is that cell's. Undo goes back step by step.
+    range(2, 0, 5, 4);
+    type_text(w, "=ROW()");
+    press(w, key::kKeypadEnter, kBoth);
+    CHECK(shows(a, sp, 2, 4, "5") && shows(a, sp, 5, 3, "4") && sp.sheet().array_at(3, 0, &cells) && cells == spreadsheet::CellRange{2, 0, 5, 4});
+    CHECK(sp.undo() && sp.sheet().text(2, 4).empty() && sp.sheet().array_at(3, 0, &cells) && cells == spreadsheet::CellRange{3, 0, 5, 3} && shows(a, sp, 4, 2, "14") && sp.redo() && shows(a, sp, 2, 4, "5") && sp.undo());
+    g.select(8, 8);
+    type_text(w, "=SUM(A1:A3*B1:B3)");
+    CHECK(sp.enter_array() && shows(a, sp, 8, 8, "67") && sp.sheet().text(8, 8).equals("{=SUM(A1:A3*B1:B3)}") && g.active_row() == 8);
+    const uint32_t before = sp.sheet().generation();
+    w.set_focus(&g);
+    press(w, key::kEnter, kBoth);   // (the same again: no change)
+    CHECK(sp.sheet().generation() == before && g.active_row() == 8);
+    g.select(8, 9);
+    type_text(w, "plain");
+    press(w, key::kEnter, kBoth);   // (no formula: kept as it is)
+    CHECK(!sp.editing() && sp.sheet().text(8, 9).equals("plain"));
+    // Dates show as dates in all the cells.
+    range(10, 0, 10, 1);
+    type_text(w, "=DATE(2024,{1;2},1)");
+    press(w, key::kEnter, kBoth);
+    CHECK(shows(a, sp, 10, 0, "2024-01-01") && shows(a, sp, 10, 1, "2024-02-01") && sp.undo() && sp.sheet().format(10, 1) == 0 && sp.redo() && shows(a, sp, 10, 1, "2024-02-01"));
+
+    // Saved and opened again.
+    static const char* const kNames[] = {"/o.xlsx", "/o.xls", "/o.xlsb", "/o.ods", "/o.xml"};
+    for (const char* name : kNames) {
+      CHECK(sp.save_file(StringView(name)) && sp.new_document() && sp.open_file(StringView(name)) && !notices.showing());
+      CHECK(sp.sheet().array_at(4, 1, &cells) && cells == spreadsheet::CellRange{3, 0, 5, 3} && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A") && shows(a, sp, 10, 1, "2024-02-01"));
+    }
+    g.select(0, 0);
+    type_text(w, "1");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 3, 0, "2"));
+    w.render();
+    mgr.remove_window(&sp);
+    w.set_clipboard(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
 // Workbooks: several sheets, the formats, what a format cannot hold, dates, and undo across all of it.
 static void test_spreadsheet_workbooks() {
   TestAllocator a;
@@ -7767,6 +8187,21 @@ static void test_spreadsheet_workbooks() {
     // Undo goes back to the sheet that was changed; then the change before it, on the first.
     CHECK(sp.undo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "21") && sp.undo() && sp.active_sheet() == 0 && shows(a, sp, 1, 0, "01/05/2024") && shows(a, sp, 2, 0, "42") && !sp.undo());
     CHECK(sp.redo() && shows(a, sp, 1, 0, "31/01/2025") && sp.redo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "10") && !sp.redo());
+
+    // A formula that gives a date shows one, and undo takes the format back; a format the cell has already stays.
+    sp.show_sheet(0);
+    g.select(0, 8);
+    type_text(w, "=DATE(2024,2,30)");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 0, 8, "2024-03-01") && sp.sheet().format(0, 8) != 0 && sp.undo() && sp.sheet().format(0, 8) == 0 && sp.sheet().text(0, 8).empty());
+    g.select(1, 0);
+    type_text(w, "=DATE(2024,2,30)");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 1, 0, "01/03/2024") && sp.undo() && shows(a, sp, 1, 0, "31/01/2025"));
+    g.select(0, 8);
+    type_text(w, "=YEAR(DATE(2024,2,30))");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 0, 8, "2024") && sp.undo());
 
     // Copied cells bring their formats along; a date is text for others.
     sp.show_sheet(0);
@@ -8667,25 +9102,23 @@ static void test_spreadsheet_tabs() {
 
 // A database that answers a few statements, and a driver for it: enough to see what the window does with connections, answers and errors.
 struct FakeDbConnection final : database::IConnection {
-  explicit FakeDbConnection(TestAllocator& a) : alloc(a), error(a) {}
+  explicit FakeDbConnection(TestAllocator& a, std::vector<std::string>* shared, int* open_count) : alloc(a), error(a), log(shared), sessions(open_count) { ++*sessions; }
+  ~FakeDbConnection() { --*sessions; }
   TestAllocator& alloc;
   database::DbError error;
-  bool open = true, encrypted_flag = false;
-  std::vector<std::string> log;
-  const char* driver_name() const override { return "fake"; }
+  bool open = true, transaction = false;
+  std::vector<std::string>* log;
+  int* sessions;
+  const char* driver_name() const override { return "postgres"; }
   bool is_open() const override { return open; }
   StringView server_version() const override { return "fake-1.0"; }
-  bool encrypted() const override { return encrypted_flag; }
+  bool encrypted() const override { return false; }
   using IConnection::execute;
   database::DbStatus execute(StringView sql, ArrayView<const database::DbParam>, UniquePointer<database::IResultSet>* result) override {
-    log.emplace_back(sql.data(), sql.size());
+    log->emplace_back(sql.data(), sql.size());
     if (result) result->reset();
     error.clear();
-    if (!open) {
-      error.set(database::DbStatus::Closed, "the connection is closed");
-      return database::DbStatus::Closed;
-    }
-    if (sql.equals("SELECT id, name FROM t")) {
+    if (sql.equals("SELECT id, name FROM t") || sql.equals("SELECT * FROM \"public\".\"orders\" LIMIT 200") || sql.equals("SELECT * FROM public.orders LIMIT 200")) {
       UniquePointer<database::TextResultSet> rs = UniquePointer<database::TextResultSet>::make(alloc, alloc);
       rs->add_column("id", database::DbType::Integer);
       rs->add_column("name", database::DbType::Text);
@@ -8704,9 +9137,10 @@ struct FakeDbConnection final : database::IConnection {
     if (sql.equals("boom")) {
       error.set(database::DbStatus::Server, "syntax error at or near \"boom\"");
       error.sqlstate.assign("42601");
-      error.detail.assign("somewhere");
       return database::DbStatus::Server;
     }
+    if (sql.equals("BEGIN")) transaction = true;
+    if (sql.equals("COMMIT") || sql.equals("ROLLBACK")) transaction = false;
     UniquePointer<database::TextResultSet> rs = UniquePointer<database::TextResultSet>::make(alloc, alloc);
     rs->set_command("UPDATE 4", 4);
     if (result) *result = UniquePointer<database::IResultSet>(util::move(rs));
@@ -8715,34 +9149,120 @@ struct FakeDbConnection final : database::IConnection {
   database::DbStatus begin() override { return execute("BEGIN"); }
   database::DbStatus commit() override { return execute("COMMIT"); }
   database::DbStatus rollback() override { return execute("ROLLBACK"); }
-  bool in_transaction() const override { return false; }
+  bool in_transaction() const override { return transaction; }
   database::DbStatus ping() override { return database::DbStatus::Ok; }
   const database::DbError& last_error() const override { return error; }
   void close() override { open = false; }
+
+  database::DbCatalogShape catalog_shape() const override {
+    static const database::DbObjectKind kObjects[] = {database::DbObjectKind::Table, database::DbObjectKind::Function};
+    static const database::DbObjectKind kParts[] = {database::DbObjectKind::Column};
+    database::DbCatalogShape shape;
+    shape.schemas = true;
+    shape.objects = ArrayView<const database::DbObjectKind>(kObjects, 2);
+    shape.table_parts = ArrayView<const database::DbObjectKind>(kParts, 1);
+    return shape;
+  }
+  database::DbStatus list_objects(database::DbObjectKind kind, const database::DbScope& scope, database::DbObjectList* out) override {
+    out->clear();
+    error.clear();
+    auto put = [&](const char* name, const char* detail, bool system = false, bool primary = false) {
+      database::DbObject o(alloc);
+      o.kind = kind;
+      o.name.assign(name);
+      o.detail.assign(detail);
+      o.system = system;
+      o.primary_key = primary;
+      o.nullable = !primary;
+      out->push_back(util::move(o));
+    };
+    if (kind == database::DbObjectKind::Schema) {
+      put("pg_catalog", "", true);
+      put("public", "");
+      put("secret", "");
+    } else if (scope.schema.equals("secret")) {
+      error.set(database::DbStatus::Server, "permission denied");
+      return database::DbStatus::Server;
+    } else if (kind == database::DbObjectKind::Table) {
+      put("orders", "");
+    } else if (kind == database::DbObjectKind::Column && scope.object.equals("orders")) {
+      put("id", "integer", false, true);
+      put("name", "text");
+    }
+    return database::DbStatus::Ok;
+  }
+  database::DbStatus object_definition(database::DbObjectKind, const database::DbScope& scope, String* out) override {
+    out->assign("CREATE TABLE ");
+    out->append(scope.object);
+    return database::DbStatus::Ok;
+  }
 };
 
 struct FakeDbDriver final : database::IDatabaseDriver {
   explicit FakeDbDriver(TestAllocator& a) : alloc(a) {}
   TestAllocator& alloc;
-  std::string last_password, last_host, last_database;
-  int connects = 0;
+  std::string last_password, last_host, last_database, last_user;
+  int connects = 0, sessions = 0;
+  std::vector<std::string> log;
   FakeDbConnection* last = nullptr;
   const char* name() const override { return "postgres"; }
+  const char* display_name() const override { return "PostgreSQL"; }
+  database::DbLoginFields login_fields() const override {
+    database::DbLoginFields f;
+    f.usual_user = "postgres";
+    return f;
+  }
   bool handles_scheme(StringView scheme) const override { return scheme.equals("postgres"); }
   uint16_t default_port() const override { return 5432; }
   database::DbStatus connect(const database::ConnectionOptions& o, database::IDatabaseTransport&, UniquePointer<database::IConnection>* c, database::DbError* e) override {
     last_password.assign(o.password.c_str());
     last_host.assign(o.host.c_str());
     last_database.assign(o.database.c_str());
-    if (o.user.view().equals("bad")) {
+    last_user.assign(o.user.c_str());
+    if (last_host == "down.test") {
+      e->set(database::DbStatus::ConnectFailed, "connection refused");
+      return database::DbStatus::ConnectFailed;
+    }
+    if (last_password != "pw") {
       e->set(database::DbStatus::AuthFailed, "password authentication failed");
       e->sqlstate.assign("28P01");
       return database::DbStatus::AuthFailed;
     }
     ++connects;
-    UniquePointer<FakeDbConnection> fresh = UniquePointer<FakeDbConnection>::make(alloc, alloc);
+    UniquePointer<FakeDbConnection> fresh = UniquePointer<FakeDbConnection>::make(alloc, alloc, &log, &sessions);
     last = fresh.get();
     *c = UniquePointer<database::IConnection>(util::move(fresh));
+    return database::DbStatus::Ok;
+  }
+};
+
+// A kind of database that is a file.
+struct FakeFileDriver final : database::IDatabaseDriver {
+  explicit FakeFileDriver(filesystem::IFileSystem& f) : fs(f) {}
+  filesystem::IFileSystem& fs;
+  int created = 0;
+  const char* name() const override { return "sqlite"; }
+  const char* display_name() const override { return "SQLite"; }
+  database::DbLoginFields login_fields() const override {
+    database::DbLoginFields f;
+    f.file = true;
+    f.host = f.login = f.user_required = f.tls = false;
+    return f;
+  }
+  bool handles_scheme(StringView scheme) const override { return scheme.equals("sqlite"); }
+  uint16_t default_port() const override { return 0; }
+  bool needs_transport() const override { return false; }
+  database::DbStatus connect(const database::ConnectionOptions&, database::IDatabaseTransport&, UniquePointer<database::IConnection>*, database::DbError* e) override {
+    e->set(database::DbStatus::ConnectFailed, "not a database");
+    return database::DbStatus::ConnectFailed;
+  }
+  database::DbStatus create_database(StringView path, database::DbError* e) override {
+    UniquePointer<filesystem::IFile> f;
+    if (fs.open_file(path, filesystem::OpenMode::CreateTruncate, &f) != filesystem::Status::Ok) {
+      e->set(database::DbStatus::ConnectFailed, "no such folder");
+      return database::DbStatus::ConnectFailed;
+    }
+    ++created;
     return database::DbStatus::Ok;
   }
 };
@@ -8753,14 +9273,76 @@ struct NoTransport final : database::IDatabaseTransport {
   }
 };
 
+static uint32_t add_source(desktop::DatabaseSources& sources, TestAllocator& a, const char* name, const char* host, const char* user = "app") {
+  desktop::DatabaseSource s(a);
+  s.name.assign(name);
+  s.driver.assign("postgres");
+  s.host.assign(host);
+  s.database.assign("shop");
+  s.user.assign(user);
+  return sources.save(s);
+}
+
+static void test_database_sources() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    database::local::LocalDatabase db(a, &fs, "/AppStore/System/system.db");
+    db.open();
+    database::local::SystemSettings settings(a, db);
+    CHECK(settings.set_text("database-query", "url", "postgres://app@db.test:5433/shop"));
+    uint32_t second = 0;
+    {
+      desktop::DatabaseSources s(a, &db);
+      s.set_system_database("system://localhost/system");
+      s.take_over(settings);   // what an older version remembered becomes a connection
+      desktop::DatabaseSource one(a);
+      CHECK(s.count() == 2 && s.at(0, &one) && one.system && one.id == desktop::DatabaseSources::kSystemId);
+      CHECK(s.at(1, &one) && !one.system && one.name.view().equals("db.test/shop") && one.port == 5433 && one.user.view().equals("app"));
+      String url(a);
+      CHECK(!settings.get_text("database-query", "url", &url));
+      second = add_source(s, a, "It's \"mine\"; DROP TABLE x", "two.test");
+      CHECK(second && s.count() == 3);
+      const uint64_t version = s.version();
+      s.set_password(second, "hunter2");
+      CHECK(s.has_password(second) && s.version() == version);
+      database::ConnectionOptions o(a);
+      CHECK(s.options(second, "other", &o) && o.password.view().equals("hunter2") && o.database.view().equals("other") && s.options(second, "", &o) && o.database.view().equals("shop"));
+      CHECK(one.copy_from(one) && s.find(second, &one));
+      one.name.assign("Renamed");
+      CHECK(s.save(one) == second && s.version() != version && s.has_password(second));
+      one.name.clear();
+      CHECK(s.save(one) == 0);   // it has to be called something
+      one.name.assign("x");
+      one.id = 999;
+      CHECK(s.save(one) == 0 && !s.remove(desktop::DatabaseSources::kSystemId) && !s.remove(999));
+    }
+    {
+      desktop::DatabaseSources s(a, &db);   // after a restart: all but the password
+      desktop::DatabaseSource one(a);
+      CHECK(s.count() == 2 && s.find(second, &one) && one.name.view().equals("Renamed") && one.host.view().equals("two.test") && !s.has_password(second));
+      CHECK(s.remove(second) && s.count() == 1);
+    }
+    database::local::LocalConnection c(a, db);
+    UniquePointer<database::IResultSet> rows;
+    CHECK(c.execute("SELECT * FROM database_connections", &rows) == database::DbStatus::Ok && rows->row_count() == 1);
+    for (uint32_t i = 0; i < rows->column_count(); ++i) CHECK(!rows->text(0, i).contains("hunter2"));
+    CHECK(c.execute("INSERT INTO database_connections (connection_id, name, driver, port, tls) VALUES (50, 'odd', 'postgres', -5, 77)") == database::DbStatus::Ok);
+    desktop::DatabaseSources s(a, &db);
+    desktop::DatabaseSource one(a);
+    CHECK(s.count() == 2 && s.find(50, &one) && one.port == 0 && one.tls == database::TlsMode::Prefer);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_database_query() {
   TestAllocator a;
   {
     filesystem::RamFileSystem fs(a);
     make_file(fs, "/in.sql", "SELECT id, name FROM t");
-    Screen screen(a, 800, 600);
+    Screen screen(a, 1000, 700);
     Theme theme;
-    Window w(a, screen.renderer, theme, {800, 600});
+    Window w(a, screen.renderer, theme, {1000, 700});
     kernel::Clipboard clipboard(a);
     w.set_clipboard(&clipboard);
     WindowManager mgr(a);
@@ -8768,80 +9350,139 @@ static void test_database_query() {
     w.add(&mgr);
     gui::NoticeDialog notices(a);
     uint64_t clock = 0;
+    NoTransport transport;
+    database::DatabaseManager databases(a, &transport);
+    FakeDbDriver driver(a);
+    databases.add_driver(&driver);
+    desktop::DatabaseSources sources(a, nullptr);
     desktop::DatabaseQuery q(a);
     q.set_notices(&notices);
     q.set_clock(&clock);
     CHECK(mgr.add_window(&q));
     w.layout();
-    CHECK(q.title().first(6).equals("Query ") && q.title().find(StringView(" - Database")) != StringView::npos && q.connect_button().text().equals("Connect") && !q.connected());
+    CHECK(q.query_count() == 1 && q.title().first(6).equals("Query ") && q.title().find(StringView(" - Database")) != StringView::npos && !q.active().connected());
 
-    // Nothing to connect to: Connect is disabled.
-    q.url_box().set_text("postgres://app@db.test/shop");
-    CHECK(!q.connect() && !notices.showing() && !q.connect_button().enabled() && !q.menu_bar().find_item("Query", "Connect")->enabled());
-    CHECK(!q.run() && notices.showing() && notices.message().first(25).equals("No database is connected,"));
-    notices.close();
-
-    NoTransport transport;
-    database::DatabaseManager databases(a, &transport);
-    FakeDbDriver driver(a);
-    databases.add_driver(&driver);
+    // Nothing to connect to: the commands are disabled, and running says why.
+    CHECK(!q.menu_bar().find_item("Query", "Run Statement")->enabled() && !q.menu_bar().find_item("Connection", "New Connection...")->enabled() && !q.tool(0).enabled());
+    q.editor().set_text("SELECT 1");
+    CHECK(!q.run_script() && q.status_label().text().equals("Choose the connection to run this query on first."));
+    q.editor().set_text("");
+    q.editor().mark_saved();
+    const uint32_t shop = add_source(sources, a, "Shop", "db.test"), down = add_source(sources, a, "Down", "down.test");
     q.set_databases(&databases);
+    q.set_sources(&sources);
     q.set_file_system(&fs);
+    CHECK(q.navigator().tree().child_count(-1) == 2 && q.connection_box().item_count() == 2 && q.active().source() == shop && q.connection_box().selected_index() == 0);
 
-    // A bad URL, a refused login.
-    q.url_box().set_text("db.test/shop");
-    CHECK(!q.connect() && notices.showing() && notices.message().first(37).equals("The server's address cannot be used: ") && w.focus() == &q.url_box());   // (the focus goes to the entry at fault)
+    // --- The tree: opening a connection asks for the password, connects and lists what is there.
+    gui::TreeView& tree = q.navigator().tree();
+    const int32_t shop_node = q.navigator().node_of_source(shop), down_node = q.navigator().node_of_source(down);
+    tree.select(shop_node);
+    CHECK(!q.navigator().source_connected(shop) && q.source_menu().find_item("Connect")->enabled());
+    q.menu_bar().find_item("Connection", "Connect")->on_click(q);
+    CHECK(q.password_dialog().showing() && driver.connects == 0);
+    q.password_dialog().cancel_button().click();
+    CHECK(!q.password_dialog().showing() && !tree.expanded(shop_node) && driver.sessions == 0);
+    tree.set_expanded(shop_node, true);
+    CHECK(q.password_dialog().showing());
+    q.password_dialog().password_box().set_text("wrong");
+    q.password_dialog().ok_button().click();
+    CHECK(q.password_dialog().showing() && driver.connects == 0);   // (asked again)
+    q.password_dialog().password_box().set_text("pw");
+    q.password_dialog().ok_button().click();
+    CHECK(!q.password_dialog().showing() && driver.connects == 1 && driver.last_database == "shop" && q.navigator().source_connected(shop));
+    CHECK(tree.child_count(shop_node) == 2 && tree.node_text(tree.child_at(shop_node, 0)).equals("public") && tree.node_note(shop_node).equals("PostgreSQL fake-1.0"));
+    const int32_t schema = tree.child_at(shop_node, 0);
+    tree.set_expanded(schema, true);
+    CHECK(tree.child_count(schema) == 2 && tree.node_text(tree.child_at(schema, 0)).equals("Tables"));
+    const int32_t tables = tree.child_at(schema, 0);
+    tree.set_expanded(tables, true);
+    const int32_t orders = tree.child_at(tables, 0);
+    CHECK(tree.child_count(tables) == 1 && tree.node_text(orders).equals("orders"));
+    tree.set_expanded(orders, true);
+    const int32_t columns = tree.child_at(orders, 0);
+    tree.set_expanded(columns, true);
+    CHECK(tree.child_count(columns) == 2 && tree.node_text(tree.child_at(columns, 0)).equals("id") && tree.node_note(tree.child_at(columns, 0)).equals("integer, not null") && tree.node_note(tree.child_at(columns, 1)).equals("text"));
+    CHECK(driver.connects == 1);   // one session for the whole tree
+    const int32_t functions = tree.child_at(schema, 1);
+    tree.set_expanded(functions, true);
+    CHECK(tree.child_count(functions) == 0 && !tree.has_children(functions));   // an empty folder has nothing to open
+
+    // What the server refuses is said, and the branch closes so that it can be tried again.
+    const int32_t secret = tree.child_at(shop_node, 1);
+    tree.set_expanded(secret, true);
+    tree.set_expanded(tree.child_at(secret, 0), true);
+    CHECK(notices.showing() && notices.message().contains("permission denied") && !tree.expanded(tree.child_at(secret, 0)));
     notices.close();
-    q.url_box().set_text("postgres://bad@db.test/shop");
-    CHECK(!q.connect() && !q.connected() && notices.showing() && notices.message().equals("\"db.test/shop\" could not be connected. Check the address, the user name and the password. The answer was: password authentication failed (28P01)"));
+    tree.set_expanded(down_node, true);
+    CHECK(notices.showing() && notices.message().equals("\"Down\" could not be connected. Check the connection and try again. The answer was: connection refused") && !tree.expanded(down_node));
     notices.close();
 
-    // Connecting; the password box fills in the password the URL lacks.
-    q.url_box().set_text("postgres://app@db.test/shop");
-    q.password_box().set_text("pw");
-    CHECK(q.connect() && q.connected() && driver.last_password == "pw" && driver.last_host == "db.test" && driver.last_database == "shop");
-    CHECK(q.connect_button().text().equals("Disconnect") && q.title().first(6).equals("Query ") && q.status_label().text().equals("Connected to db.test/shop (server fake-1.0)."));
-    CHECK(q.url_box().text().equals("postgres://app@db.test/shop"));
-
-    // A statement with rows: the table, NULL as NULL, the status line.
-    q.editor().set_text("SELECT id, name FROM t");
-    clock = 1000000;
-    CHECK(q.run() && q.result() && q.result()->row_count() == 3 && q.grid().column_count() == 2 && q.grid().column_title(1).equals("name") && q.grid().row_count() == 3);
-    CHECK(q.status_label().text().equals("SELECT 3") && q.info_label().text().equals("Rows: 3   Time: 0 ms") && driver.last->log.back() == "SELECT id, name FROM t");
-    q.grid().select_row(1);
-    CHECK(q.grid().copy_selected_row());
+    // Enter on a table shows its rows: the empty query is used for that. The definition opens another one.
+    tree.select(orders);
+    CHECK(q.object_menu().find_item("View Rows")->enabled());
+    w.set_focus(&tree);
+    press(w, key::kEnter);
+    CHECK(q.query_count() == 1 && q.active().result_count() == 1 && q.active().shown_result() && q.active().shown_result()->grid().row_count() == 3 && !q.active().modified() && q.active().source() == shop);
+    CHECK(driver.connects == 2 && driver.sessions == 2);   // the query has a session of its own
+    q.navigator().view_definition();
+    CHECK(q.query_count() == 2 && q.editor().text().equals("CREATE TABLE orders") && !q.active().modified() && !q.active().shown_result());
+    q.menu_bar().find_item("Connection", "Copy Name")->on_click(q);
     String copied(a);
-    CHECK(clipboard.get_text(&copied) && copied.view().equals("2\tNULL"));
-    CHECK(q.copy_results() && clipboard.get_text(&copied) && copied.view().equals("id\tname\n1\talpha\n2\t\n3\tsay \"hi\", ok\n"));
+    CHECK(clipboard.get_text(&copied) && copied.view().equals("orders"));
 
-    // The selection runs alone; a statement without rows.
-    q.editor().set_text("  SELECT id, name FROM t;\nUPDATE t SET x = 1\n");
-    q.editor().set_caret(2);
-    q.editor().set_caret(24, true);
-    CHECK(q.editor().has_selection() && q.run() && driver.last->log.back() == "SELECT id, name FROM t;" == false);
-    q.editor().set_caret(0);
-    CHECK(q.run() && q.result() && q.result()->column_count() == 0 && q.grid().column_count() == 0 && q.info_label().text().equals("Rows changed: 4   Time: 0 ms") && q.status_label().text().equals("UPDATE 4"));
-    CHECK(driver.last->log.back().find("UPDATE t SET x = 1") != std::string::npos);
-    q.editor().set_text("   \n ");
-    CHECK(!q.run() && q.status_label().text().equals("There is no statement to run. Type one first."));
+    // System objects are shown on request.
+    q.menu_bar().find_item("View", "System Objects")->on_click(q);
+    CHECK(q.navigator().show_system() && tree.child_count(shop_node) == 3 && tree.node_text(tree.child_at(shop_node, 0)).equals("pg_catalog"));
+    q.menu_bar().find_item("View", "Connections")->on_click(q);
+    CHECK(!q.navigator().visible());
+    q.menu_bar().find_item("View", "Connections")->on_click(q);
+    CHECK(q.navigator().visible());
 
-    // F5 and Ctrl+R run it too (from the editor).
-    q.editor().set_text("SELECT id, name FROM t");
-    w.set_focus(&q.editor());
-    const size_t before = driver.last->log.size();
+    // --- Running. The statement at the caret with Ctrl+Enter, everything with F5.
+    tree.select(shop_node);
+    CHECK(q.new_document() && q.query_count() == 3 && q.active().source() == shop && q.editor().text().empty() && w.focus() == &q.editor());
+    q.editor().set_text("SELECT id, name FROM t;\nUPDATE t SET x = 1;\n");
+    q.editor().set_caret(30);
+    driver.log.clear();
+    press(w, key::kEnter, modifier::kLeftControl);
+    CHECK(driver.log.size() == 1 && driver.log[0] == "UPDATE t SET x = 1" && !q.active().shown_result() && q.active().connected());
+    driver.log.clear();
     press(w, key::kF1 + 4);
-    CHECK(driver.last->log.size() == before + 1 && q.result() && q.result()->row_count() == 3);
+    CHECK(driver.log.size() == 2 && driver.log[0] == "SELECT id, name FROM t" && q.active().result_count() == 1 && q.active().shown_result());
     press(w, key::kA + 17, modifier::kLeftControl);   // Ctrl+R
-    CHECK(driver.last->log.size() == before + 2);
+    CHECK(driver.log.size() == 4);
+    q.editor().set_caret(0);
+    q.editor().set_caret(22, true);
+    driver.log.clear();
+    CHECK(q.run_statement() && driver.log.size() == 1 && driver.log[0] == "SELECT id, name FROM t");   // the selection runs alone
+    CHECK(q.info_label().text().contains("3") && q.active().log().text().contains("> SELECT id, name FROM t"));
+    CHECK(q.copy_results() && clipboard.get_text(&copied) && copied.view().equals("id\tname\n1\talpha\n2\t\n3\tsay \"hi\", ok\n"));
+    q.editor().set_text("  \n ");
+    CHECK(!q.run_script() && q.status_label().text().equals("There is no statement to run. Type one first."));
 
-    // The server's error: shown with its code and detail; the table is cleared and the session goes on.
-    q.editor().set_text("boom");
-    CHECK(!q.run() && notices.showing() && notices.message().equals("The statement could not be run. Correct it and run it again. The server answered: syntax error at or near \"boom\" (42601): somewhere") && !q.result() && q.grid().column_count() == 0 && q.connected());
-    notices.close();
+    // Two tables give two tabs. An error stops the script; it is in the messages, what came before stays, and the session goes on.
+    q.editor().set_text("SELECT id, name FROM t; SELECT id, name FROM t; boom; UPDATE x");
+    driver.log.clear();
+    CHECK(q.run_script() && driver.log.size() == 3 && q.active().result_count() == 2 && q.active().connected() && !q.active().running());
+    CHECK(!q.editor().has_selection() && q.editor().caret() == 48);   // (at the statement at fault)
+    CHECK(q.active().log().text().contains("syntax error at or near \"boom\" (42601)") && !q.active().shown_result() && !notices.showing());   // (the messages are in front)
 
-    // Export and SQL files.
+    // Transactions.
+    q.editor().set_text("BEGIN");
+    CHECK(q.run_script() && q.active().in_transaction() && q.menu_bar().find_item("Query", "Commit")->enabled());
+    q.menu_bar().find_item("Query", "Roll Back")->on_click(q);
+    CHECK(!q.active().in_transaction() && driver.log.back() == "ROLLBACK" && !q.menu_bar().find_item("Query", "Commit")->enabled());
+
+    // A connection that dies: the next run makes a new one.
+    const int before = driver.connects;
+    q.editor().set_text("die");
+    CHECK(q.run_script() && !q.active().connected());
     q.editor().set_text("SELECT id, name FROM t");
-    CHECK(q.run() && q.export_csv("out.csv"));
+    CHECK(q.run_script() && q.active().connected() && driver.connects == before + 1);
+
+    // --- Export and SQL files.
+    CHECK(q.export_csv("out.csv"));
     UniquePointer<filesystem::IFile> f;
     CHECK(fs.open_file("/out.csv", filesystem::OpenMode::Read, &f) == filesystem::Status::Ok && f->size() == 38);
     char got[64] = {};
@@ -8851,40 +9492,144 @@ static void test_database_query() {
     CHECK(q.status_label().text().equals("Exported the results to \"out.csv\"."));
     w.set_focus(&q.editor());
     type_char(w, ' ');   // typing marks the text as changed
-    CHECK(q.editor().modified() && q.title().first(6).equals("Query "));
-    CHECK(q.save_file("/q.sql") && q.path().equals("/q.sql") && q.title().equals("q.sql - Database") && !q.editor().modified());
-    CHECK(q.new_document() && q.editor().text().empty() && q.path().empty());
-    CHECK(q.open_file("in.sql") && q.editor().text().equals("SELECT id, name FROM t") && q.path().equals("/in.sql"));
-    type_char(w, 'x');
-    CHECK(!q.open_file("/q.sql") && q.save_question().showing() && q.path().equals("/in.sql"));   // unsaved changes: Save / Don't Save / Cancel
-    q.save_question().alternate_button().click();   // Don't Save: the file opens
-    CHECK(q.path().equals("/q.sql") && !q.editor().modified());
+    CHECK(q.active().modified() && q.any_modified() && q.tabs().page_title(2).first(1).equals("*"));
+    CHECK(q.save_file("/q.sql") && q.active().path().equals("/q.sql") && q.title().equals("q.sql - Database") && !q.any_modified() && q.tabs().page_title(2).equals("q.sql"));
+    CHECK(q.open_file("in.sql") && q.query_count() == 4 && q.editor().text().equals("SELECT id, name FROM t") && q.active().path().equals("/in.sql"));
+    CHECK(q.open_file("/q.sql") && q.query_count() == 4 && q.active().path().equals("/q.sql"));   // (it is open: it comes to the front)
+    String paths(a);
+    CHECK(q.open_paths(&paths) && paths.view().equals("/q.sql\n/in.sql"));
     CHECK(desktop::DatabaseQuery::is_sql_name("/a/b.sql") && desktop::DatabaseQuery::is_sql_name("X.SQL") && !desktop::DatabaseQuery::is_sql_name("a.txt") && !desktop::DatabaseQuery::is_sql_name(".sql"));
 
-    // A connection that dies: the window notices.
-    q.editor().set_text("die");
-    CHECK(!q.run() && !q.connected() && q.connect_button().text().equals("Connect") && notices.showing());
-    notices.close();
-    CHECK(!q.run() && notices.showing() && notices.message().first(25).equals("No database is connected,"));
-    notices.close();
+    // Disconnecting the connection ends the sessions of the tree and of its queries.
+    tree.select(shop_node);
+    q.menu_bar().find_item("Connection", "Disconnect")->on_click(q);
+    CHECK(driver.sessions == 0 && !q.active().connected() && !tree.expanded(shop_node) && !q.navigator().source_connected(shop));
 
-    // Disconnecting with the button; closing the window ends the session.
-    CHECK(q.connect() && driver.connects == 2);
-    q.connect_button().click();
-    CHECK(!q.connected() && q.status_label().text().equals("Disconnected.") && q.connect_button().text().equals("Connect"));
-    CHECK(q.connect() && q.connected());
-    FakeDbConnection* session = driver.last;
-    (void)session;
-    q.close();
-    CHECK(!q.connected());
-    mgr.remove_window(&q);
+    // --- Closing queries: Ctrl+W, unsaved changes are asked about, and there is always one left.
+    w.set_focus(&q.editor());
+    type_char(w, 'x');
+    press(w, key::kA + 22, modifier::kLeftControl);
+    CHECK(q.save_question().showing() && q.query_count() == 4);
+    q.save_question().decline_button().click();   // Cancel
+    CHECK(q.query_count() == 4 && q.active().modified());
+    CHECK(!q.close_query());
+    q.save_question().alternate_button().click();   // Don't Save
+    CHECK(q.query_count() == 3 && q.query_of("/q.sql") < 0);
+    while (q.query_count() > 1) CHECK(q.close_query());
+    q.editor().set_text("last");
+    q.editor().mark_saved();
+    CHECK(q.close_query() && q.query_count() == 1 && q.editor().text().empty());
+
+    // Closing the window asks for each query with changes in turn; Cancel keeps all of them.
+    for (int i = 0; i < 3; ++i) {
+      if (i) q.new_document();
+      w.set_focus(&q.editor());
+      type_char(w, static_cast<char>('a' + i));
+    }
+    CHECK(q.query_count() == 3);
+    q.menu_bar().find_item("File", "Exit")->on_click(q);
+    CHECK(q.save_question().showing() && q.manager());
+    q.save_question().alternate_button().click();
+    CHECK(q.save_question().showing() && q.manager());
+    q.save_question().decline_button().click();
+    CHECK(!q.save_question().showing() && q.manager() && q.query_count() == 3 && q.query(0).modified() && q.query(1).modified() && q.query(2).modified());
+    q.menu_bar().find_item("File", "Exit")->on_click(q);
+    for (int i = 0; i < 3; ++i) {
+      CHECK(q.save_question().showing() && q.manager());
+      q.save_question().alternate_button().click();
+    }
+    CHECK(!q.manager() && q.query_count() == 1 && q.editor().text().empty() && !q.any_modified() && driver.sessions == 0 && q.idle());
     w.set_clipboard(nullptr);
   }
   CHECK(a.live == 0);
 }
 
-// A query window is a tab like the others: "+" opens another, tabs move between windows, and .sql files open in it.
-// The query window opens the system database like any other, and remembers where it was.
+static void test_database_connection_dialog() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    Screen screen(a, 1000, 700);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1000, 700});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoTransport transport;
+    database::DatabaseManager databases(a, &transport);
+    FakeDbDriver postgres(a);
+    FakeFileDriver sqlite(fs);
+    databases.add_driver(&postgres);
+    databases.add_driver(&sqlite);
+    desktop::DatabaseSources sources(a, nullptr);
+    desktop::DatabaseQuery q(a);
+    q.set_databases(&databases);
+    q.set_sources(&sources);
+    q.set_file_system(&fs);
+    CHECK(mgr.add_window(&q));
+    w.layout();
+    q.tool(0).click();   // New Connection
+    desktop::DatabaseConnectionDialog& d = q.connection_dialog();
+    CHECK(d.showing() && d.type_box().item_count() == 2 && d.host_box().enabled() && !d.browse_button().enabled() && d.user_box().text().equals("postgres"));
+    d.ok_button().click();
+    CHECK(d.showing() && d.message().equals("Type the name or the address of the server.") && w.focus() == &d.host_box() && sources.count() == 0);
+    d.host_box().set_text("db.test");
+    d.port_box().set_text("99999");
+    d.ok_button().click();
+    CHECK(d.showing() && w.focus() == &d.port_box());
+    d.port_box().set_text("");
+    d.password_box().set_text("no");
+    d.test_button().click();
+    CHECK(d.message().contains("password authentication failed") && d.test_button().enabled());
+    d.password_box().set_text("pw");
+    d.test_button().click();
+    CHECK(d.message().equals("The connection works (version fake-1.0).") && postgres.sessions == 0 && sources.count() == 0);
+    d.database_box().set_text("shop");
+    w.set_focus(&d.database_box());
+    press(w, key::kEnter);   // OK
+    desktop::DatabaseSource one(a);
+    CHECK(!d.showing() && d.accepted() && sources.count() == 1 && sources.at(0, &one) && one.name.view().equals("db.test/shop") && sources.has_password(one.id));
+    CHECK(q.navigator().source_connected(one.id) && q.navigator().selected() && q.navigator().selected()->source == one.id);   // (a new connection is opened right away)
+    CHECK(q.active().source() == one.id);
+
+    // Editing keeps the password that was typed before, and Cancel changes nothing.
+    q.menu_bar().find_item("Connection", "Edit Connection...")->on_click(q);
+    CHECK(d.showing() && d.host_box().text().equals("db.test") && d.password_box().text().empty() && d.database_box().text().equals("shop"));
+    d.name_box().set_text("Other");
+    d.cancel_button().click();
+    CHECK(!d.showing() && sources.at(0, &one) && one.name.view().equals("db.test/shop"));
+    q.menu_bar().find_item("Connection", "Edit Connection...")->on_click(q);
+    d.name_box().set_text("Shop");
+    d.ok_button().click();
+    CHECK(sources.at(0, &one) && one.name.view().equals("Shop") && sources.has_password(one.id) && q.navigator().tree().node_text(q.navigator().node_of_source(one.id)).equals("Shop") && postgres.sessions == 0);
+
+    // A database file: no host and no user; one that does not exist can be made.
+    q.tool(0).click();
+    d.type_box().set_selected_index(1);
+    CHECK(!d.host_box().enabled() && !d.user_box().enabled() && !d.password_box().enabled() && !d.encryption_box().enabled() && d.browse_button().enabled());
+    d.database_box().set_text("/new.db");
+    d.ok_button().click();
+    CHECK(d.create_question().showing() && d.showing());
+    d.create_question().decline_button().click();
+    CHECK(d.showing() && sqlite.created == 0);
+    d.ok_button().click();
+    d.create_question().accept_button().click();
+    CHECK(!d.showing() && sqlite.created == 1 && sources.count() == 2 && sources.at(1, &one) && one.name.view().equals("new.db") && one.database.view().equals("/new.db") && one.user.empty());
+
+    // Deleting asks first.
+    q.navigator().tree().select(q.navigator().node_of_source(one.id));
+    q.menu_bar().find_item("Connection", "Delete Connection...")->on_click(q);
+    CHECK(q.delete_question().showing() && sources.count() == 2);
+    q.delete_question().decline_button().click();
+    CHECK(sources.count() == 2);
+    q.menu_bar().find_item("Connection", "Delete Connection...")->on_click(q);
+    q.delete_question().accept_button().click();
+    CHECK(sources.count() == 1 && q.navigator().tree().child_count(-1) == 1 && q.connection_box().item_count() == 1);
+    mgr.remove_window(&q);
+  }
+  CHECK(a.live == 0);
+}
+
+// The window works with the system's own database like with any other, and remembers which connection was used last.
 static void test_database_query_system() {
   TestAllocator a;
   {
@@ -8896,55 +9641,40 @@ static void test_database_query_system() {
     driver.add_database("system", &system_db);
     database::DatabaseManager databases(a);   // no network
     databases.add_driver(&driver);
-    Screen screen(a, 800, 600);
+    desktop::DatabaseSources sources(a, &system_db);
+    sources.set_system_database("system://localhost/system");
+    Screen screen(a, 1000, 700);
     Theme theme;
-    Window w(a, screen.renderer, theme, {800, 600});
-    kernel::Clipboard clipboard(a);
-    w.set_clipboard(&clipboard);
+    Window w(a, screen.renderer, theme, {1000, 700});
     WindowManager mgr(a);
     mgr.set_dock(DockStyle::Fill);
     w.add(&mgr);
     gui::NoticeDialog notices(a);
     uint64_t clock = 0;
-    {
-      desktop::DatabaseQuery q(a);
-      q.set_notices(&notices);
-      q.set_clock(&clock);
-      q.set_databases(&databases);
-      q.set_settings(&settings, "system://localhost/system");
-      CHECK(mgr.add_window(&q));
-      w.layout();
-      CHECK(q.url_box().text().equals("system://localhost/system"));   // nothing remembered yet: the default
-      CHECK(q.connect() && q.connected() && q.title().first(6).equals("Query "));
-      q.editor().set_text("SELECT scope, name, value FROM settings WHERE scope = 'database-query'");
-      CHECK(q.run() && q.grid().row_count() == 1 && q.info_label().text().first(7).equals("Rows: 1"));
-      q.editor().set_text("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)");
-      CHECK(q.run() && q.status_label().text().equals("CREATE TABLE"));
-      q.editor().set_text("INSERT INTO notes VALUES (1, 'kept')");
-      CHECK(q.run() && q.status_label().text().equals("INSERT 0 1"));
-      q.editor().set_text("SELECT nope FROM notes");
-      CHECK(!q.run() && notices.showing() && notices.message().find(StringView("42703")) != StringView::npos);
-      notices.close();
-      CHECK(mgr.remove_window(&q));
-    }
-    String remembered(a);
-    CHECK(settings.get_text("database-query", "url", &remembered) && remembered.view().equals("system://localhost/system"));
-    {
-      desktop::DatabaseQuery q(a);   // a window opened later starts where the last one connected
-      q.set_notices(&notices);
-      q.set_databases(&databases);
-      q.set_settings(&settings, "postgres://elsewhere/db");
-      CHECK(q.url_box().text().equals("system://localhost/system"));
-    }
-    // A URL with a password is not remembered.
-    {
-      desktop::DatabaseQuery q(a);
-      q.set_notices(&notices);
-      q.set_databases(&databases);
-      q.set_settings(&settings);
-      q.url_box().set_text("system://me:secret@localhost/system");
-      CHECK(q.connect() && settings.get_text("database-query", "url", &remembered) && !remembered.view().contains("secret"));
-    }
+    desktop::DatabaseQuery q(a);
+    q.set_notices(&notices);
+    q.set_clock(&clock);
+    q.set_databases(&databases);
+    q.set_sources(&sources);
+    q.set_settings(&settings);
+    CHECK(mgr.add_window(&q));
+    w.layout();
+    CHECK(q.active().source() == desktop::DatabaseSources::kSystemId && !q.menu_bar().find_item("Connection", "Delete Connection...")->enabled());
+    q.editor().set_text("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);\nINSERT INTO notes VALUES (1, 'kept; or not');\nSELECT * FROM notes;");
+    CHECK(q.run_script() && q.active().shown_result() && q.active().shown_result()->grid().row_count() == 1 && q.info_label().text().contains("1"));
+    CHECK(settings.get_int("database-query", "connection", 0) == desktop::DatabaseSources::kSystemId);
+    q.editor().set_text("SELECT nope FROM notes");
+    CHECK(q.run_script() && q.active().log().text().contains("42703"));
+    q.navigator().connect_source();
+    gui::TreeView& tree = q.navigator().tree();
+    const int32_t top = tree.child_at(-1, 0);
+    bool found = false;
+    CHECK(tree.child_count(top) > 0);
+    tree.set_expanded(tree.child_at(top, 0), true);
+    for (uint32_t i = 0; i < tree.child_count(tree.child_at(top, 0)); ++i) found |= tree.node_text(tree.child_at(tree.child_at(top, 0), i)).equals("notes");
+    CHECK(found);
+    q.split().set_position(300);
+    mgr.remove_window(&q);
   }
   CHECK(a.live == 0);
 }
@@ -8959,6 +9689,7 @@ static void test_session_restore() {
     make_file(fs, "/b.txt", "beta");
     make_file(fs, "/gone.txt", "soon gone");
     make_file(fs, "/q.sql", "SELECT 1");
+    make_file(fs, "/r.sql", "SELECT 2");
     CHECK(fs.create_directory("/docs") == filesystem::Status::Ok);
     filesystem::RamFileSystem system_files(a);
     database::local::LocalDatabase system_db(a, &system_files, "/AppStore/System/system.db");
@@ -8985,7 +9716,7 @@ static void test_session_restore() {
       CHECK(ex->open_folder("/docs"));
       ex->host()->set_bounds(files_at);
       desktop::DatabaseQuery* q = d.open_database_query();
-      CHECK(q->open_file("/q.sql"));
+      CHECK(q->open_file("/r.sql") && q->open_file("/q.sql") && q->query_count() == 2);
       q->host()->set_bounds(query_at);
       q->host()->maximize();
       desktop::Terminal* t = d.open_terminal();
@@ -9012,7 +9743,7 @@ static void test_session_restore() {
       desktop::Notepad* b = static_cast<desktop::Notepad*>(notes->tab_at(2));
       CHECK(gone->path().empty() && gone->editor().text().empty() && b->path().equals("/b.txt") && b->editor().text().equals("beta"));
       CHECK(d.explorer().path().equals("/docs") && same(d.explorer().host()->bounds(), files_at));
-      CHECK(d.database_query().path().equals("/q.sql") && d.database_query().host()->state() == gui::Frame::State::Maximized && same(d.database_query().host()->normal_bounds(), query_at));
+      CHECK(d.database_query().active().path().equals("/q.sql") && d.database_query().query_count() == 2 && d.database_query().query_of("/r.sql") == 1 && d.database_query().host()->state() == gui::Frame::State::Maximized && same(d.database_query().host()->normal_bounds(), query_at));
       CHECK(d.terminal().host()->state() == gui::Frame::State::Minimized && same(d.terminal().host()->normal_bounds(), term_at));
       CHECK(same(d.computer_manager().bounds(), manager_at) && d.computer_manager().manager());
       CHECK(d.windows().stacking_index(d.explorer().host()) == d.windows().window_count() - 1);   // the one that was in front is in front
@@ -9067,8 +9798,6 @@ static void test_database_query_tabs() {
     CHECK(q1 == &d.database_query() && h1 && q1->embedded() && h1->tab_count() == 1 && d.database_query_count() == 1 && q1->app_kind() == desktop::Desktop::kAppDatabase);
     put(h1, {20, 20, 600, 420});
     w.layout();
-    CHECK(q1->connect() == false);   // (no driver for this URL: the dialog says so)
-    if (d.notice_dialog().showing()) d.notice_dialog().ok_button().click();
 
     // "+": another query tab, not another kind of program.
     const Rect2D plus = h1->new_tab_button_rect();
@@ -9105,10 +9834,11 @@ static void test_database_query_tabs() {
     w.mouse_button(strip.x, strip.y, MouseButton::Left, false);
     CHECK(h3->tab_count() == 2 && h3->tab_at(0) == q2 && q2->host() == h3 && q2->editor().text().equals("SELECT 2"));
 
-    // A .sql file opens in a query window: an empty one that is open, else a new one.
+    // A .sql file opens in the Database window that is open, in the empty query there is.
     CHECK(d.open_path("/a.sql"));
-    bool found = q1->path().equals("/a.sql") && q1->editor().text().equals("SELECT 1");
-    CHECK(found && d.text_editor_count() == 1 && d.database_query_count() == 2);   // (q1 was empty, so it took the file)
+    bool found = q1->active().path().equals("/a.sql") && q1->editor().text().equals("SELECT 1");
+    CHECK(found && d.text_editor_count() == 1 && d.database_query_count() == 2);
+    CHECK(q2->open_file("/a.sql") && d.open_path("/a.sql") && q1->query_count() == 1);
     d.step(1000000);
   }
   CHECK(a.live == 0);
@@ -10224,6 +10954,7 @@ int main() {
   test_tabs();
   test_spreadsheet_grid();
   test_spreadsheet_app();
+  test_spreadsheet_arrays();
   test_spreadsheet_workbooks();
   test_spreadsheet_tabs();
   test_web_browser();
@@ -10233,7 +10964,9 @@ int main() {
   test_web_fullscreen();
   test_web_browser_media();
   test_web_browser_tabs();
+  test_database_sources();
   test_database_query();
+  test_database_connection_dialog();
   test_database_query_tabs();
   test_database_query_system();
   test_session_restore();
@@ -10259,6 +10992,9 @@ int main() {
   test_explorer_sftp_ftps();
   test_computer_manager();
   test_tree_view();
+  test_tree_view_lazy();
+  test_split_view();
+  test_tab_control_closing();
   test_hardware_tab();
   test_network_properties();
   test_wireless_properties();

@@ -360,6 +360,8 @@ class XlsxReader {
         StringView kind;
         (void)in.attribute_local("t", &kind);
         content.array = kind.equals("array");
+        StringView cells;
+        if (content.array && in.attribute_local("ref", &cells)) (void)read_range(cells, &content.range);
         uint32_t id = 0;
         const bool is_shared = kind.equals("shared") && attribute_uint(in, "si", &id);
         if (kind.equals("dataTable")) continue;   // (its value stays)
@@ -458,6 +460,8 @@ class XlsxReader {
       for (uint32_t c = 0, r = 0; sheet.next_cell(&c, &r); ++c) {
         StringView formula;
         bool array = false, changed = false;
+        CellRange range;
+        if (sheet.array_at(c, r, &range) && !range.begins_at(c, r)) continue;
         if (!formula_of(sheet.text(c, r), &formula, &array) || formula.find('[') == StringView::npos) continue;
         names.column = c;
         names.row = r;
@@ -581,20 +585,25 @@ Status write_xlsx(Workbook& book, XlsxKind kind, ByteBuffer* out) {
       if (cell.format) (x << " s=\"").uint(cell.format) << "\"";
       const bool has_formula = !cell.formula.empty();
       // An error that may only mean that the formula is not understood here is left out, so that the next program works the cell out.
-      if (has_formula && !cell.from_file && cell.kind == ValueKind::Error && (cell.error == ErrorKind::Name || cell.error == ErrorKind::Value)) cell.kind = ValueKind::Empty;
-      const char* type = cell.kind == ValueKind::Boolean ? " t=\"b\">" : cell.kind == ValueKind::Error ? " t=\"e\">" : cell.kind == ValueKind::Text ? (has_formula ? " t=\"str\">" : " t=\"s\">") : ">";
+      const bool worked_out = has_formula || cell.array;   // (array: one of the other cells that an array formula fills, which have their value only)
+      if (worked_out && cell.unknown) cell.kind = ValueKind::Empty;
+      const char* type = cell.kind == ValueKind::Boolean ? " t=\"b\">" : cell.kind == ValueKind::Error ? " t=\"e\">" : cell.kind == ValueKind::Text ? (worked_out ? " t=\"str\">" : " t=\"s\">") : ">";
       x << type;
       if (has_formula) {
         formula.clear();
         if (!append_with_prefixes(&formula, cell.formula)) [[unlikely]] return Status::OutOfMemory;
-        if (cell.array) (x << "<f t=\"array\" ref=\"").cell(c, r) << "\">";
+        if (cell.array) {
+          (x << "<f t=\"array\" ref=\"").cell(c, r);
+          if (!cell.range.single()) (x << ":").cell(cell.range.c1, cell.range.r1);
+          x << "\">";
+        }
         else x << "<f>";
         x.escaped(formula.view(), false) << "</f>";
       }
       if (cell.kind == ValueKind::Number) (x << "<v>").number(cell.number) << "</v>";
       else if (cell.kind == ValueKind::Boolean) x << (cell.number != 0 ? "<v>1</v>" : "<v>0</v>");
       else if (cell.kind == ValueKind::Error) x << "<v>" << Sheet::error_text(cell.error) << "</v>";
-      else if (cell.kind == ValueKind::Text && has_formula) (x << "<v>").escaped(cell.text, false) << "</v>";
+      else if (cell.kind == ValueKind::Text && worked_out) (x << "<v>").escaped(cell.text, false) << "</v>";
       else if (cell.kind == ValueKind::Text) {
         (x << "<v>").uint(string_count++) << "</v>";
         (shared << "<si><t xml:space=\"preserve\">").escaped(cell.text, false) << "</t></si>";

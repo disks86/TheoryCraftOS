@@ -16,175 +16,273 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The database query application: a window to connect to a database server, type SQL and see what comes back. A bar at the top takes the server's
-// URL ("postgres://user@host/database", see database::parse_database_url) and the password; Connect (or Disconnect) opens (or ends) the session. Under it
-// is the SQL editor and under that the answer of the last statement in a table that sorts by column and shows NULLs as NULL; the status bar says what the
-// statement did and how long it took. F5 or Ctrl+R (and Query > Run) run the selected text, or all of it when nothing is selected; the statement
-// runs on the handler thread, so the desktop stays alive while the server thinks. Parameters are not offered here: what is typed is sent as it is.
+// The Database window: on the left a tree of the saved connections with what their servers hold (see DatabaseNavigator), on the right the open queries, a
+// tab for each, with the SQL on top and the answers in a panel at the bottom (see DatabaseQueryPage). The bars between them can be dragged.
 //
-// File: New, Open, Save, Save As (the SQL as plain text), Export Results (the table as a spreadsheet file), Exit. Edit: Undo, Redo, Cut, Copy, Paste,
-// Delete, Select All, and Copy Results (the table as tab separated text). Query: Run, Connect, Disconnect. Help: About Database. Commands that cannot
-// work right now (Run without a connection, Export without a table) are disabled. The title is "Query name - Database" (a new one is "Query 1",
-// "Query 2"...), and New, Open and closing the window ask Save / Don't Save / Cancel first when the SQL has unsaved changes (see DocumentFrame).
-// Which databases can be reached depends on the drivers in the DatabaseManager it is given.
+// A connection is made by opening it in the tree (or Connect) and by running a query on it. File > New Query opens a query on the connection the tree
+// shows as selected; the box in the tool bar says on which connection the query in front runs, and changes it. Ctrl+Enter (Run Statement) runs the
+// statement the caret is in, or the selected text; F5 or Ctrl+R (Run Script) runs all of it, statement by statement. Queries run on threads of their own,
+// so several can run at once while the window stays alive, and Stop ends the one in front. View Rows and View Definition show a table of the tree.
+//
+// File: New Query, Open, Save, Save As (the SQL as plain text), Export Results (the table in front as a spreadsheet file), Close Query, Exit. Edit:
+// Undo ... Select All, Copy Results. Query: Run Statement, Run Script, Stop, Commit, Roll Back, Disconnect. Connection: what can be done with what is
+// selected in the tree. View: the tree on or off, the servers' own objects. Commands that cannot work right now are disabled. The title is that of the
+// query in front ("Query 1 - Database"); a query with unsaved changes asks Save / Don't Save / Cancel before it goes, and closing the window asks
+// for each of them (see DocumentFrame). Which databases can be reached depends on the drivers in the DatabaseManager it is given.
 #pragma once
 #include "Database/DatabaseManager.hpp"
 #include "Database/Local/SystemSettings.hpp"
+#include "Desktop/CredentialsDialog.hpp"
+#include "Desktop/DatabaseConnectionDialog.hpp"
+#include "Desktop/DatabaseNavigator.hpp"
+#include "Desktop/DatabaseQueryPage.hpp"
 #include "Desktop/DocumentFrame.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "Desktop/StackPanel.hpp"
 #include "FileSystem/IFileSystem.hpp"
-#include "Gui/Controls/Button.hpp"
 #include "Gui/Controls/ContextMenu.hpp"
-#include "Gui/Controls/DataGrid.hpp"
+#include "Gui/Controls/DropDown.hpp"
 #include "Gui/Controls/Label.hpp"
 #include "Gui/Controls/Menu.hpp"
 #include "Gui/Controls/Panel.hpp"
-#include "Gui/Controls/TextBox.hpp"
-#include "Gui/Controls/TextEditor.hpp"
+#include "Gui/Controls/SplitView.hpp"
+#include "Gui/Controls/TabControl.hpp"
+#include "Gui/Controls/ToolButton.hpp"
 
 namespace desktop {
 
-class DatabaseQuery : public DocumentFrame {
+class DatabaseQuery final : public DocumentFrame, public IDatabaseWorkspace {
  public:
   static constexpr uint64_t kMaxFileBytes = gui::TextEditor::kDefaultMaxLength;
+  static constexpr uint32_t kMaxQueries = 64;
+  static constexpr uint32_t kToolCount = 8;
 
   explicit DatabaseQuery(allocators::IAllocator& allocator);
   ~DatabaseQuery();
 
-  // The databases that can be connected to (nullptr: none, Connect is then disabled). It must outlive the window.
-  void set_databases(database::DatabaseManager* databases) { databases_ = databases; update_connection_state(); }
-  // The system settings (may be nullptr): the URL of the last database connected to (never with a password) is kept there and shown the next time the
-  // window opens; with none kept yet the box starts with `default_url`.
-  void set_settings(database::local::SystemSettings* settings, StringView default_url = StringView());
+  // The databases that can be connected to (nullptr: none) and the saved connections. They must outlive the window.
+  void set_databases(database::DatabaseManager* databases);
+  void set_sources(DatabaseSources* sources);
+  // Where the window keeps its layout and the connection used last (may be nullptr).
+  void set_settings(database::local::SystemSettings* settings);
   // The filesystem SQL files are opened from and saved to (nullptr: none).
-  void set_file_system(filesystem::IFileSystem* fs) { fs_ = fs; }
+  void set_file_system(filesystem::IFileSystem* fs);
   void set_file_dialog(FileDialog* dialog) { dialog_ = dialog; }
-  // Statements are timed with this clock (microseconds of uptime); without one the status line shows no time.
-  void set_clock(const uint64_t* now_us) { clock_ = now_us; }
+  void set_notices(gui::NoticeDialog* notices);
+  // Statements are timed, and double clicks told from single ones, with this clock (microseconds of uptime).
+  void set_clock(const uint64_t* now_us);
 
   // Does the file name say it is SQL (a .sql)?
   static bool is_sql_name(StringView name);
 
-  // --- The connection
-  // Connects to the URL in the URL box (the password box fills in a password the URL does not have). False (and the status line or a dialog says
-  // why) when it fails. Any session that was open is ended first.
-  bool connect();
-  void disconnect();
-  bool connected() const { return connection_ && connection_->is_open(); }
-  database::IConnection* connection() { return connection_.get(); }
+  // --- The open queries (there is always at least one)
+  uint32_t query_count() const { return static_cast<uint32_t>(pages_.count()); }
+  DatabaseQueryPage& query(uint32_t index) { return *pages_[index]; }
+  DatabaseQueryPage& active() { return *pages_[active_index()]; }
+  void select_query(uint32_t index);
+  // Opens an empty query on the connection that is selected in the tree (else the one of the query in front).
+  bool new_document();
+  // Closes the query in front, after asking about unsaved changes. The window then has the next one, or a new empty one.
+  bool close_query();
+  // Whether any query has changes that are not saved, and the paths of the files that are open, one on a line, the one in front first.
+  bool any_modified() const;
+  [[nodiscard]] bool open_paths(String* out) const;
+  // The query that shows a file, or -1.
+  int32_t query_of(StringView path) const;
 
-  // --- Statements
-  // Runs the selected text, or all of the editor's text. False if there is nothing to run, no connection, or the statement failed.
-  bool run();
-  // The answer of the last statement (nullptr: none, or it failed).
-  database::IResultSet* result() { return result_.get(); }
+  // --- The query in front
+  gui::TextEditor& editor() { return active().editor(); }
+  bool run_statement();
+  bool run_script();
+  void stop() { active().stop(); }
 
   // --- SQL files
-  bool new_document();
+  // Shows the file in a query of its own (the one that has it already; an empty one is used).
   bool open_file(StringView path);
   bool save_file(StringView path = StringView());
   void ask_open();
   void ask_save_as();
   void ask_export();
-  // Writes the table as CSV (the column names first) to `path`.
+  // Writes the table in front as CSV (the column names first) to `path`.
   bool export_csv(StringView path);
-  // The table as tab separated text on the clipboard.
+  // The table in front as tab separated text on the clipboard.
   bool copy_results();
 
-  gui::TextEditor& editor() { return editor_; }
-  gui::DataGrid& grid() { return grid_; }
-  gui::TextBox& url_box() { return url_; }
-  gui::TextBox& password_box() { return password_; }
-  gui::Button& connect_button() { return connect_button_; }
+  // Nothing of it is at work: it can be destroyed without waiting for a server.
+  bool idle();
+
+  // --- The parts (for tests)
+  DatabaseNavigator& navigator() { return navigator_; }
+  gui::TabControl& tabs() { return tabs_; }
+  gui::SplitView& split() { return split_; }
+  gui::DropDown& connection_box() { return connection_; }
+  gui::ToolButton& tool(uint32_t index) { return tools_[index]; }
   gui::Label& status_label() { return status_; }
   gui::Label& info_label() { return info_; }
   gui::MenuBar& menu_bar() { return menu_; }
-  // The menu of the table of results: Copy Results, Export Results.
   gui::ContextMenu& results_menu() { return results_menu_; }
+  gui::ContextMenu& source_menu() { return source_menu_; }
+  gui::ContextMenu& place_menu() { return place_menu_; }
+  gui::ContextMenu& object_menu() { return object_menu_; }
+  DatabaseConnectionDialog& connection_dialog() { return connection_dialog_; }
+  CredentialsDialog& password_dialog() { return password_dialog_; }
+  gui::MessageDialog& delete_question() { return delete_ask_; }
 
   bool accepts_drop(StringView text, int32_t, int32_t, const gui::Control*) const override { return fs_ && !text.empty() && text[0] == '/'; }
   void on_drop(StringView text, int32_t, int32_t, const gui::Control*) override { open_file(text); }
   bool on_key(const gui::KeyArgs& args) override;
+  void on_descendant_pressed(gui::Control*) override { sync_sources(); }   // (another window may have changed the connections)
+  gui::Control* initial_focus() override { return &active().editor(); }
+
+  // --- IDatabaseWorkspace
+  database::DatabaseManager* databases() override { return databases_; }
+  DatabaseSources* sources() override { return sources_; }
+  uint64_t now_us() const override { return clock_ ? __atomic_load_n(clock_, __ATOMIC_RELAXED) : 0; }
+  void ask_password(uint32_t source, StringView note, IPasswordWaiter& waiter) override;
+  void open_query(uint32_t source, StringView database, StringView sql, bool run) override;
+  void query_changed() override;
+  void report(StringView text) override;
+  void report_problem(StringView text) override;
 
  protected:
-  void manager_changed() override;
-  bool document_modified() const override { return editor_.modified(); }
+  void window_closed(gui::Window* window) override;
+  bool document_modified() const override { return pages_.count() && pages_[active_index()]->modified(); }
   bool save_document() override { return save_file(); }
   void carry_out(Next next, StringView path) override;
   void say(StringView text) override { status_.set_text(text); }
+  bool several_documents() const override { return true; }
+  bool bring_up_unsaved() override;
+  void discard_changes() override { active().set_discarded(true); }
+  void closing_ended() override;
 
  private:
-  // The table's rows, read from the result when the grid asks.
-  class ResultModel final : public gui::IGridModel {
-   public:
-    void set(const database::IResultSet* result) { result_ = result; }
-    uint32_t row_count() const override;
-    bool cell_text(uint32_t row, uint32_t column, String* out) const override;
-
-   private:
-    const database::IResultSet* result_ = nullptr;
+  struct Waiting {
+    uint32_t source;
+    IPasswordWaiter* waiter;
   };
+  template <auto Method>
+  static void call(void* self, gui::Control&) { (static_cast<DatabaseQuery*>(self)->*Method)(); }
+  template <auto Method>
+  gui::Handler handler() { return {&call<Method>, this}; }
+  template <auto Method>
+  gui::Handler immediate() { return gui::Handler::immediate(&call<Method>, this); }
 
-  static void on_undo(void* self, gui::Control&);
-  static void on_redo(void* self, gui::Control&);
-  static void on_delete(void* self, gui::Control&);
-  static void on_about(void* self, gui::Control&);
-  static void on_menu_opening(void* self, gui::Control&);
-  void start_new();
-  void show_open_dialog();
-  bool load_file(StringView path);
-  void update_menus();
+  uint32_t active_index() const { const int32_t i = tabs_.selected_page(); return i > 0 ? static_cast<uint32_t>(i) : 0; }
+  DatabaseQueryPage* add_query(uint32_t source, StringView database);
+  void remove_active();
+  void retire(uint32_t index);
+  void sweep();
+  void drop_waiter(IPasswordWaiter* waiter);
+  void tab_chosen();
+  static void on_tab_close(void* self, gui::Control& page);
+
+  void build_menus();
+  void build_tools();
+  void update_state();
+  void tool_hint();
+  void sync_sources();
+  void connection_chosen();
+  // Where a new query goes: the selected place of the tree, else the query in front, else the connection used last.
+  void default_binding(uint32_t* source, String* database) const;
+
+  void new_query() { static_cast<void>(new_document()); }
+  void save_now() { static_cast<void>(save_file()); }
+  void close_query_now() { static_cast<void>(close_query()); }
+  void exit_now() { exit_requested(); }
+  void undo() { editor().undo(); }
+  void redo() { editor().redo(); }
+  void cut() { editor().cut_selection(); }
+  void copy() { editor().copy_selection(); }
+  void paste() { editor().paste(); }
+  void erase() { editor().delete_selection(); }
+  void select_all() { editor().select_all(); }
+  void copy_results_now() { static_cast<void>(copy_results()); }
+  void run_statement_now() { static_cast<void>(run_statement()); }
+  void run_script_now() { static_cast<void>(run_script()); }
+  void commit_now() { static_cast<void>(active().commit()); }
+  void roll_back_now() { static_cast<void>(active().roll_back()); }
+  void disconnect_query() { active().disconnect(); }
+  void about();
+
+  void new_connection();
+  void edit_connection();
+  void delete_connection();
+  void delete_answered();
+  void connection_saved();
+  void connect_now() { navigator_.connect_source(); }
+  void disconnect_now();
+  void refresh_now() { navigator_.refresh(); }
+  void view_rows_now() { navigator_.view_rows(); }
+  void view_definition_now() { navigator_.view_definition(); }
+  void copy_name();
+  void toggle_tree();
+  void toggle_system();
+  void remember_split();
+  void remember_connection();
+
+  void next_password();
+  void password_closed();
+
   bool can_open() const { return dialog_ && fs_; }
   bool can_save() const { return fs_ && (!path().empty() || dialog_); }
-  bool has_table() const { return result_ && result_->column_count() > 0; }
-  static void on_new(void* self, gui::Control&);
-  static void on_open(void* self, gui::Control&);
-  static void on_save(void* self, gui::Control&);
-  static void on_save_as(void* self, gui::Control&);
-  static void on_export(void* self, gui::Control&);
-  static void on_close(void* self, gui::Control&);
-  static void on_cut(void* self, gui::Control&);
-  static void on_copy(void* self, gui::Control&);
-  static void on_paste(void* self, gui::Control&);
-  static void on_select_all(void* self, gui::Control&);
-  static void on_copy_results(void* self, gui::Control&);
-  static void on_run(void* self, gui::Control&);
-  static void on_connect_clicked(void* self, gui::Control&);
-  static void on_open_picked(void* self, gui::Control&);
-  static void on_save_picked(void* self, gui::Control&);
-  static void on_export_picked(void* self, gui::Control&);
-  static void on_edited(void* self, gui::Control&);
+  void open_picked();
+  void save_picked();
+  void export_picked();
   bool read_text(StringView path, String* out);
   bool write_text(StringView path, StringView text);
-  void show_result();
-  void update_connection_state();
-  uint64_t now() const { return clock_ ? *clock_ : 0; }
 
   database::DatabaseManager* databases_ = nullptr;
+  DatabaseSources* sources_ = nullptr;
   database::local::SystemSettings* settings_ = nullptr;
   filesystem::IFileSystem* fs_ = nullptr;
   FileDialog* dialog_ = nullptr;
   const uint64_t* clock_ = nullptr;
-  UniquePointer<database::IConnection> connection_;
-  UniquePointer<database::IResultSet> result_;
-  ResultModel model_;
+  uint64_t sources_version_ = 0;
+
   gui::MenuBar menu_;
-  gui::ContextMenu results_menu_;
-  gui::MenuItem *connect_item_ = nullptr, *disconnect_item_ = nullptr, *run_item_ = nullptr;
-  gui::MenuItem *open_item_ = nullptr, *save_item_ = nullptr, *save_as_item_ = nullptr, *export_item_ = nullptr, *undo_item_ = nullptr, *redo_item_ = nullptr;
-  gui::MenuItem *cut_item_ = nullptr, *copy_item_ = nullptr, *paste_item_ = nullptr, *delete_item_ = nullptr, *copy_results_item_ = nullptr;
-  gui::MenuItem *ctx_copy_results_ = nullptr, *ctx_export_ = nullptr;
-  StackRow connection_bar_;   // (a row in reading order, so that Tab goes server, password, Connect)
+  gui::ContextMenu results_menu_, source_menu_, place_menu_, object_menu_;
+  // The menu items that are not always available. (The same command can be in the menu bar and in context menus.)
+  enum Command : uint8_t {
+    kOpen, kSave, kSaveAs, kExport, kUndo, kRedo, kCut, kCopy, kPaste, kDelete, kCopyResults, kRunStatement, kRunScript, kStop, kCommit, kRollBack, kDisconnectQuery,
+    kNewConnection, kEditConnection, kDeleteConnection, kConnect, kDisconnect, kRefresh, kViewRows, kViewDefinition, kCopyName, kShowTree, kShowSystem, kCommandCount
+  };
+  struct Entry {
+    Command command;
+    gui::MenuItem* item;
+  };
+  List<Entry> items_;
+  void note_item(Command command, gui::MenuItem* item);
+  void enable(Command command, bool enabled);
+  void check(Command command, bool checked);
+
+  StackRow tool_bar_;
+  gui::ToolButton tools_[kToolCount];
+  gui::Panel tool_gaps_[3];
+  gui::Label connection_label_, database_label_;
+  gui::DropDown connection_;
+  List<uint32_t> connection_ids_;   // what the entries of the box stand for
+  bool syncing_ = false;
+  String shown_status_;             // what the query in front last said here
+  const DatabaseQueryPage* shown_page_ = nullptr;
+  uint32_t last_used_ = 0;          // the connection the settings remember
+  bool hinting_ = false;            // the status bar says what a tool button does
+
   gui::Panel status_bar_;
-  gui::Label url_label_, password_label_, status_, info_;
-  gui::TextBox url_, password_;
-  gui::Button connect_button_;
-  gui::TextEditor editor_;
-  gui::DataGrid grid_;
-  String server_;   // "host/database" of the open session, for the messages
-  gui::Handler run_handler_;
-  bool running_ = false;
+  gui::Label status_, info_;
+  gui::SplitView split_;
+  DatabaseNavigator navigator_;
+  gui::TabControl tabs_;
+  List<UniquePointer<DatabaseQueryPage>> pages_;     // in the order of the tabs
+  List<UniquePointer<DatabaseQueryPage>> retired_;   // closed, and destroyed when what they run has ended
+
+  DatabaseConnectionDialog connection_dialog_;
+  CredentialsDialog password_dialog_;
+  gui::MessageDialog delete_ask_;
+  uint32_t deleting_ = 0;
+  uint32_t edited_ = 0;
+  List<Waiting> waiting_;           // for the password
+  String password_note_;
+  uint32_t asked_ = 0;              // the connection password_dialog_ is about
 };
 
 }  // namespace desktop

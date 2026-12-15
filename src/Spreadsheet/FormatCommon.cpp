@@ -33,7 +33,11 @@ bool Loader::put(Sheet& sheet, uint32_t column, uint32_t row, const CellContent&
     return true;
   }
   text_ += content.text.size() + content.formula.size();
-  if (++cells_ > kMaxCells || text_ > kMaxTextBytes) [[unlikely]] return fail(Status::TooLarge);
+  // (an array formula takes all its cells at once)
+  const CellRange& range = content.range;
+  const bool fills = content.array && !content.formula.empty() && range.begins_at(column, row) && range.c1 >= range.c0 && range.r1 >= range.r0;
+  cells_ += fills ? range.count() : 1;
+  if (cells_ > kMaxCells || text_ > kMaxTextBytes) [[unlikely]] return fail(Status::TooLarge);
   return need(sheet.load(column, row, content));
 }
 
@@ -74,6 +78,25 @@ bool cell_for_file(Sheet& sheet, uint32_t column, uint32_t row, String* scratch,
   }
   if (out->kind == ValueKind::Error && (out->error == ErrorKind::Cycle || out->error == ErrorKind::Syntax || out->error == ErrorKind::Pending || out->error == ErrorKind::None)) out->error = ErrorKind::Value;
   return true;
+}
+
+bool read_range(StringView text, CellRange* out) {
+  uint64_t at = 0;
+  Reference ref;
+  if (!read_reference(text, &at, &ref) || at != text.size() || !ref.sheet.empty()) return false;
+  ref.normalize();
+  *out = {ref.c0, ref.r0, ref.c1, ref.r1};
+  return true;
+}
+
+bool WrittenArrays::has(const CellRange& range) const {
+  uint64_t low = 0, high = places_.count();
+  while (low < high) {
+    const uint64_t mid = (low + high) / 2;
+    if (places_[mid] < place(range)) low = mid + 1;
+    else high = mid;
+  }
+  return low < places_.count() && places_[low] == place(range);
 }
 
 bool names_a_sheet(StringView formula) {

@@ -17,10 +17,14 @@
  */
 
 #pragma once
+#include "Database/Catalog.hpp"
 #include "Database/IResultSet.hpp"
+#include "Database/SqlScript.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace database {
+
+using DbResultList = List<UniquePointer<IResultSet>>;
 
 // One session with a database server. Calls wait for the server (a connection is used by one thread at a time) and return a DbStatus; on a
 // failure last_error() has the details. A connection whose conversation with the server broke (DbStatus::ConnectionLost or Protocol) is closed:
@@ -61,9 +65,71 @@ class IConnection {
   // Ends the session politely. Safe to call twice.
   virtual void close() = 0;
 
- protected:
+  // --- For programs that let a person work with the database
+  // Runs `sql` and collects every answer it gives (a batch or a stored procedure can give several), in order. When a statement in it fails, `results`
+  // keeps the answers that came before.
+  virtual DbStatus execute_all(StringView sql, DbResultList* results) {
+    UniquePointer<IResultSet> one;
+    const DbStatus status = execute(sql, &one);
+    if (status == DbStatus::Ok && one && !results->push_back(util::move(one))) [[unlikely]] return DbStatus::OutOfMemory;
+    return status;
+  }
+  // What the server said besides its answers while it ran the last statement (notices, warnings, what PRINT wrote), a line each; "" for nothing.
+  virtual StringView messages() const { return StringView(); }
+  virtual SqlDialect dialect() const { return SqlDialect::Standard; }
+
+  // Asks for the statement that is running to be stopped: the one call that may come from another thread than the one that uses the connection. It
+  // returns at once; execute() then returns DbStatus::Cancelled soon (or its answer, if that was faster). The connection stays usable where the
+  // database allows it. Does nothing when nothing is running, or when the driver cannot (can_cancel()).
+  void request_cancel() { __atomic_store_n(&cancel_requested_, true, __ATOMIC_RELEASE); }
+  virtual bool can_cancel() const { return false; }
+
+  // --- What there is in the database. Names are given and taken without quotes.
+  virtual DbCatalogShape catalog_shape() const { return DbCatalogShape(); }
+  // The database and schema that names without one refer to now ("" where there is no such thing).
+  virtual DbStatus current_scope(String* database, String* schema) {
+    database->clear();
+    schema->clear();
+    return DbStatus::Ok;
+  }
+  // Makes names without a database refer to `name` from now on. NotSupported where that takes another connection (DbCatalogShape::cross_database).
+  virtual DbStatus use_database(StringView name) {
+    (void)name;
+    return DbStatus::NotSupported;
+  }
+  // The objects of one kind in one place, in the order of their names (columns in the order of the table); `out` is replaced.
+  virtual DbStatus list_objects(DbObjectKind kind, const DbScope& scope, DbObjectList* out) {
+    (void)kind;
+    (void)scope;
+    out->clear();
+    return DbStatus::NotSupported;
+  }
+  // The statement that makes the object `scope.object` (CREATE TABLE ...), as the server has it or put together from what it says about the object.
+  virtual DbStatus object_definition(DbObjectKind kind, const DbScope& scope, String* out) {
+    (void)kind;
+    (void)scope;
+    out->clear();
+    return DbStatus::NotSupported;
+  }
+  // A statement that reads the first `limit` rows of a table, view or collection (or the value of a key). False if the kind has no rows.
+  virtual bool select_statement(DbObjectKind kind, const DbScope& scope, uint32_t limit, String* out) const {
+    if (kind != DbObjectKind::Table && kind != DbObjectKind::View && kind != DbObjectKind::MaterializedView) return false;
+    out->clear();
+    if (!out->append("SELECT * FROM ")) [[unlikely]] return false;
+    if (!scope.database.empty() && catalog_shape().cross_database && (!append_identifier(out, dialect(), scope.database) || !out->push_back('.'))) [[unlikely]] return false;
+    if (!scope.schema.empty() && (!append_identifier(out, dialect(), scope.schema) || !out->push_back('.'))) [[unlikely]] return false;
+    return append_identifier(out, dialect(), scope.object) && out->append(" LIMIT ") && out->append_uint(limit);
+  }
+
   constexpr IConnection() = default;
   ~IConnection() = default;
+
+  // For drivers: whether the running statement is to be stopped. A driver clears it when a statement starts and looks while it waits or works.
+  bool cancel_requested() const { return __atomic_load_n(&cancel_requested_, __ATOMIC_ACQUIRE); }
+  void clear_cancel() { __atomic_store_n(&cancel_requested_, false, __ATOMIC_RELEASE); }
+
+ private:
+  bool cancel_requested_ = false;   // (atomic)
 };
 
 }  // namespace database

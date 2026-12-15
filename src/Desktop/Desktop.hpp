@@ -58,6 +58,7 @@
 #include "Gui/Controls/Tooltip.hpp"
 #include "Database/DatabaseManager.hpp"
 #include "Desktop/DatabaseQuery.hpp"
+#include "Desktop/DatabaseSources.hpp"
 #include "Desktop/WebBrowser.hpp"
 #include "Desktop/WebAudio.hpp"
 #include "Desktop/WebNotifications.hpp"
@@ -231,8 +232,8 @@ class Desktop {
   // The databases programs may connect to (nullptr: none). It must outlive the desktop.
   void set_databases(database::DatabaseManager* databases);
   database::DatabaseManager* databases() const { return databases_; }
-  // The system settings, where programs keep what they should remember (nullptr: nothing is kept). `database_url` is what the database query
-  // window shows until a connection has been made. It must outlive the desktop.
+  // The system settings, where programs keep what they should remember (nullptr: nothing is kept). `database_url` is the
+  // system's own database, which the Database window offers besides the connections the user has saved. It must outlive the desktop.
   void set_settings(database::local::SystemSettings* settings, StringView database_url = StringView());
   database::local::SystemSettings* settings() const { return settings_; }
   // --- Session. save_session() records the windows that are open - their places and states, the tabs of the tabbed ones, the files and folders they
@@ -630,6 +631,7 @@ class Desktop {
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
+  UniquePointer<DatabaseSources> database_sources_;   // the saved database connections (declared before the windows that use it: it goes after them)
   DatabaseQuery database_query_;
   browser::CookieJar cookie_jar_;   // the web browser's cookies, shared by all its windows
   browser::StorageHub local_storage_;   // and its localStorage (of every origin),
@@ -698,7 +700,6 @@ class Desktop {
   const hardware::IClock* media_clock_ = nullptr;
   database::local::SystemSettings* settings_ = nullptr;
   bool monitor_layout_restored_ = false;      // (saving waits for it: the layout at start is the default one)
-  String database_url_;
   UniquePointer<SessionStore> sessions_;
   UniquePointer<BrowserStore> browser_store_;
   uint64_t saved_cookie_version_ = 0, saved_storage_version_ = 0, saved_cache_version_ = 0, saved_worker_version_ = 0, last_browser_save_us_ = 0;

@@ -65,7 +65,14 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
   if (scheme_end == StringView::npos || scheme_end == 0) [[unlikely]] return fail(error, "the URL needs a scheme (postgres://...)");
   String scheme(out->allocator());
   for (uint64_t i = 0; i < scheme_end; ++i) scheme.push_back(lower(url[i]));
-  out->driver.assign(scheme.view() == StringView("postgresql") ? StringView("postgres") : scheme.view());
+  struct Alias {
+    const char* scheme;
+    const char* driver;
+  };
+  static constexpr Alias kAliases[] = {{"postgresql", "postgres"}, {"mariadb", "mysql"}, {"mssql", "sqlserver"}, {"sqlite3", "sqlite"}, {"valkey", "redis"}, {"mongo", "mongodb"}};
+  out->driver.assign(scheme.view());
+  for (const Alias& alias : kAliases)
+    if (scheme.view() == StringView(alias.scheme)) out->driver.assign(alias.driver);
   StringView rest = url.substr(scheme_end + 3);
 
   StringView query;
@@ -99,9 +106,12 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
     if (!parse_int64(host_port.substr(colon + 1), &port) || port < 1 || port > 65535) [[unlikely]] return fail(error, "the port must be a number from 1 to 65535");
     out->port = static_cast<uint16_t>(port);
   }
-  if (host.empty()) [[unlikely]] return fail(error, "the URL needs a host");
+  const bool file = out->driver.view() == StringView("sqlite");
+  if (file ? !host.empty() || path.empty() : host.empty()) [[unlikely]]
+    return fail(error, file ? "the URL of a file needs three slashes and its path (sqlite:///Desktop/Documents/app.db)" : "the URL needs a host");
   out->host.assign(host);
   if (!unescape(path, &out->database)) [[unlikely]] return fail(error, "bad escape in the database name");
+  if (file && !out->database.insert(0, "/")) [[unlikely]] return fail(error, "out of memory");
 
   // Options.
   uint64_t at_option = 0;
@@ -119,8 +129,9 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
       const StringView v = value.view();
       if (equals_ignoring_case(v, "disable")) out->tls = TlsMode::Disable;
       else if (equals_ignoring_case(v, "allow") || equals_ignoring_case(v, "prefer")) out->tls = TlsMode::Prefer;
+      else if (equals_ignoring_case(v, "no-verify")) out->tls = TlsMode::RequireUnverified;
       else if (equals_ignoring_case(v, "require") || equals_ignoring_case(v, "verify-ca") || equals_ignoring_case(v, "verify-full")) out->tls = TlsMode::Require;
-      else return fail(error, "sslmode must be disable, allow, prefer, require, verify-ca or verify-full");
+      else return fail(error, "sslmode must be disable, allow, prefer, no-verify, require, verify-ca or verify-full");
     } else if (equals_ignoring_case(key, "connect_timeout")) {
       int64_t seconds;
       if (!parse_int64(value.view(), &seconds) || seconds < 0 || seconds > 3600) [[unlikely]] return fail(error, "connect_timeout is a number of seconds");

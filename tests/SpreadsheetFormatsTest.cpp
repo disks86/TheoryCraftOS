@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <initializer_list>
 #include "Spreadsheet/Formats.hpp"
 
 using namespace spreadsheet;
@@ -116,7 +117,7 @@ static void test_reference() {
     CHECK(shown(s, 1, 0).equals("Gr\xC3\xBC\xC3\x9F" "e \xE2\x82\xAC") && shown(s, 1, 1).equals("-1,234.50") && shown(s, 2, 1).equals("2024-05-01") && shown(s, 3, 1).equals("12.5%"));
     CHECK(s.text(2, 2).equals("'007") && shown(s, 2, 2).equals("007") && shown(s, 3, 2).equals("#N/A"));
     CHECK(s.text(0, 3).equals("=SUM(A2:A3)") && shown(s, 0, 3).equals("3.5") && s.text(3, 3).equals("='My sheet'!A4&\"-\"&Data!$A$1") && shown(s, 3, 3).equals("x-Name"));
-    CHECK(shown(s, 4, 4).equals("ab"));   // (a function that is not worked out here: the file's result)
+    CHECK(shown(s, 4, 4).equals("ab"));
     // The results follow a change.
     CHECK(s.set_text(0, 1, "10") && shown(s, 0, 3).equals("12"));
     CHECK(book.sheet(1).set_text(0, 3, "y") && shown(s, 3, 3).equals("y-Name"));
@@ -276,6 +277,101 @@ static void test_odd_contents() {
   CHECK(a.live == 0);
 }
 
+// Array formulas that fill several cells: their cells, formulas and values, after a change too.
+static void fill_arrays(Sheet& s) {
+  for (uint32_t i = 0; i < 6; ++i) CHECK(s.set_text(i % 2, i / 2, i == 0 ? "1" : i == 1 ? "2" : i == 2 ? "3" : i == 3 ? "4" : i == 4 ? "5" : "6"));
+  static const struct {
+    CellRange cells;
+    const char* formula;
+  } kArrays[] = {{{3, 0, 5, 3}, "=A1:B3*2"}, {{7, 0, 7, 2}, "=ROW()"}, {{8, 0, 9, 2}, "=COLUMN()"}, {{10, 0, 11, 2}, "=A1:A2"}, {{12, 0, 13, 1}, "=A1:B1&\"x\""}, {{0, 5, 2, 6}, "=TRANSPOSE(A1:B3)"},
+                 {{4, 5, 5, 6}, "=RAND()>2"}, {{7, 5, 8, 6}, "=A1:B3"}, {{10, 5, 11, 6}, "=7"}, {{13, 5, 14, 6}, "=Z1:Z2"}};
+  for (const auto& entry : kArrays) CHECK(s.set_array(entry.cells, entry.formula));
+}
+
+static void describe_arrays(Workbook& book, String* out) {
+  describe(book, out);
+  Sheet& s = book.sheet(0);
+  for (uint32_t c = 0, r = 0; s.next_cell(&c, &r); ++c) {
+    CellRange range;
+    if (!s.array_at(c, r, &range)) continue;
+    CHECK(out->append_uint(c) && out->push_back(',') && out->append_uint(r) && out->push_back(':'));
+    for (const uint32_t v : {range.c0, range.r0, range.c1, range.r1}) CHECK(out->push_back(' ') && out->append_uint(v));
+    CHECK(out->push_back('\n'));
+  }
+}
+
+static void test_arrays() {
+  TestAllocator a;
+  {
+    Workbook book(a);
+    Sheet& s = *book.add_sheet("Sheet1");
+    fill_arrays(s);
+    String want(g_pool), got(g_pool), changed(g_pool);
+    describe_arrays(book, &want);
+    Workbook other(a);
+    fill_arrays(*other.add_sheet("Sheet1"));
+    CHECK(other.sheet(0).set_text(0, 0, "100"));
+    describe_arrays(other, &changed);
+    auto equal = [&](const char* what, const String& expected) { return (StringView(what).equals("arrays.slk") && got.view().equals_ignore_case(expected.view())) || same(what, got.view(), expected.view()); };   // (Gnumeric writes "row()" there)
+    auto check = [&](const char* what, ConstByteView file, FileFormat format) {
+      Workbook back(a);
+      FileReport report;
+      CHECK(read_workbook(file, format, &back, &report) == Status::Ok && report.dropped == 0 && !back.modified());
+      describe_arrays(back, &got);
+      CHECK(equal(what, want));
+      CHECK(back.sheet(0).set_text(0, 0, "100"));
+      describe_arrays(back, &got);
+      CHECK(equal(what, changed));
+    };
+    for (const FileFormat format : {FileFormat::Xlsx, FileFormat::Xlsm, FileFormat::Xlsb, FileFormat::Xls, FileFormat::ExcelXml, FileFormat::Ods, FileFormat::Fods, FileFormat::Sylk}) {
+      ByteBuffer file(a);
+      FileReport report;
+      CHECK(write_workbook(book, format, &file, &report) == Status::Ok && report.dropped == 0);
+      check(format_info(format).name.data(), file.view(), format);
+    }
+    static const char* const kFiles[] = {"arrays.xlsx", "arrays.ods", "arrays97.xls", "arrays95.xls", "arrays.slk"};
+    for (const char* name : kFiles) {
+      FileFormat format = FileFormat::Csv;
+      CHECK(format_for_name(StringView(name), &format));
+      check(name, TestFile(name).view(), format);
+    }
+    // Where there is no place for an array formula, its values are.
+    for (const FileFormat format : {FileFormat::Csv, FileFormat::Dif, FileFormat::Html, FileFormat::Lotus}) {
+      ByteBuffer file(a);
+      Workbook back(a);
+      CHECK(write_workbook(book, format, &file) == Status::Ok && read_workbook(file.view(), format, &back) == Status::Ok);
+      Sheet& t = back.sheet(0);
+      CHECK(shown(t, 4, 2).equals("12") && shown(t, 0, 6).equals("2") && shown(t, 13, 1).equals("2x") && !t.is_formula(3, 0) && !t.is_formula(4, 2));
+    }
+    // Excel's web pages.
+    Workbook page(a);
+    CHECK(read_workbook(StringView("<html><body><table><tr><td>4</td><td x:num x:arrayrange=\"B1:B2\" x:fmla=\"{=A1*{1;2}}\">4</td></tr><tr><td></td><td x:num>8</td></tr></table></body></html>").bytes(), FileFormat::Html, &page) == Status::Ok);
+    CHECK(page.sheet(0).set_text(0, 0, "5") && shown(page.sheet(0), 1, 1).equals("10") && page.sheet(0).text(1, 1).equals("{=A1*{1;2}}"));
+
+    // An array that goes over the edge of the older format is cut there, and one whose formula the format cannot say leaves its values.
+    Workbook far(a);
+    Sheet& f = *far.add_sheet("Far");
+    CHECK(f.set_array({254, 0, 257, 1}, "=COLUMN()") && f.set_array({0, kRows - 2, 0, kRows - 1}, "=1") && f.set_array({0, 2, 1, 2}, "=[9]Gone!A1") && f.set_array({3, 2, 4, 2}, "=IFERROR(CUBEVALUE(1),2)"));
+    ByteBuffer file(a);
+    FileReport report;
+    Workbook back(a);
+    CellRange range;
+    CHECK(write_workbook(far, FileFormat::Xls, &file, &report) == Status::Ok && report.dropped == 6 && read_workbook(file.view(), FileFormat::Xls, &back) == Status::Ok);
+    CHECK(back.sheet(0).array_at(255, 1, &range) && range == CellRange{254, 0, 255, 1} && shown(back.sheet(0), 255, 1).equals("256") && !back.sheet(0).array_at(1, 2, &range));
+    for (const FileFormat format : {FileFormat::Xlsx, FileFormat::Xlsb, FileFormat::ExcelXml, FileFormat::Ods}) {
+      CHECK(write_workbook(far, format, &file) == Status::Ok && read_workbook(file.view(), format, &back) == Status::Ok);
+      CHECK(back.sheet(0).array_at(0, kRows - 1, &range) && range == CellRange{0, kRows - 2, 0, kRows - 1} && !back.sheet(0).array_at(1, 2, &range) && back.sheet(0).text(4, 2).equals("{=IFERROR(CUBEVALUE(1),2)}"));
+    }
+    // A name in an array formula stands for what it means to the first cell.
+    CHECK(read_workbook(StringView("<?xml version=\"1.0\"?><Workbook xmlns=\"urn:schemas-microsoft-com:office:spreadsheet\" xmlns:ss=\"urn:schemas-microsoft-com:office:spreadsheet\">"
+                                   "<Names><NamedRange ss:Name=\"Rates\" ss:RefersTo=\"=S!R1C1:R2C1\"/></Names><Worksheet ss:Name=\"S\"><Table><Row><Cell><Data ss:Type=\"Number\">3</Data></Cell>"
+                                   "<Cell ss:ArrayRange=\"RC:R[1]C\" ss:Formula=\"=Rates*RC[-1]\"><Data ss:Type=\"Number\">9</Data></Cell></Row><Row><Cell><Data ss:Type=\"Number\">4</Data></Cell>"
+                                   "<Cell><Data ss:Type=\"Number\">12</Data></Cell></Row></Table></Worksheet></Workbook>").bytes(), FileFormat::ExcelXml, &back) == Status::Ok);
+    CHECK(back.sheet(0).text(1, 1).equals("{=S!$A$1:$A$2*A1}") && shown(back.sheet(0), 1, 1).equals("12") && back.sheet(0).set_text(0, 0, "5") && shown(back.sheet(0), 1, 1).equals("20"));
+  }
+  CHECK(a.live == 0);
+}
+
 // A file that is cut short or has wrong bits is refused or read as far as it goes: never a crash, a leak or a read outside it (the sanitizers watch).
 static void test_damage() {
   TestAllocator a;
@@ -309,6 +405,13 @@ static void test_damage() {
       CHECK(write_workbook(book, format, &file) == Status::Ok);
       damage(file.view(), format);
     }
+    Workbook arrays(a);
+    fill_arrays(*arrays.add_sheet("Sheet1"));
+    for (const FileFormat format : {FileFormat::Xls, FileFormat::Fods, FileFormat::ExcelXml, FileFormat::Sylk}) {   // (those that are not packed: damage gets to the cells)
+      ByteBuffer file(a);
+      CHECK(write_workbook(arrays, format, &file) == Status::Ok);
+      damage(file.view(), format);
+    }
     damage(TestFile("gnumeric95.xls").view(), FileFormat::Xls);
     damage(TestFile("gnumeric97.xls").view(), FileFormat::Xls);
     damage(TestFile("gnumeric.ods").view(), FileFormat::Ods);
@@ -324,6 +427,7 @@ static void test_no_memory() {
     {
       Workbook book(a);
       load_reference(&book);
+      CHECK(book.sheet(0).set_array({6, 0, 7, 2}, "=A2:A3*{1,2}"));
       ByteBuffer file(a);
       CHECK(write_workbook(book, format, &file) == Status::Ok);
       uint32_t wrong = 0;
@@ -357,25 +461,50 @@ static void test_unknown_results() {
   {
     Workbook book(a);
     load_reference(&book);
-    CHECK(book.sheet(0).set_text(0, 1, "10") && shown(book.sheet(0), 0, 4).equals("#VALUE!"));   // (an array formula)
+    Sheet& s = book.sheet(0);
+    // A function that is not worked out here, with the result its file has.
+    CellContent content;
+    content.kind = ValueKind::Number;
+    content.number = 4321;
+    content.formula = "SUM(CUBEVALUE(A2),1)";
+    CHECK(s.load(6, 0, content) && book.finish_loading() && shown(s, 6, 0).equals("4321"));
+    CHECK(s.set_text(0, 1, "10") && shown(s, 6, 0).equals("#NAME?") && shown(s, 0, 4).equals("104"));   // (the other is an array formula: it follows)
     ByteBuffer file(a), part(a);
     CHECK(write_workbook(book, FileFormat::Xlsx, &file) == Status::Ok);
     media::MemoryZipSource source(file.view());
     media::ZipReader zip(a, source);
     CHECK(zip.open() && read_part(zip, "xl/worksheets/sheet1.xml", &part));
     const StringView xml(part.view());
-    CHECK(!xml.contains("#VALUE!") && !xml.contains("#NAME?") && xml.contains("<v>#DIV/0!</v>") && xml.contains("<v>#N/A</v>") && xml.contains("<v>ab</v>"));
+    CHECK(!xml.contains("#NAME?") && !xml.contains("4321") && xml.contains("CUBEVALUE") && xml.contains("<v>#DIV/0!</v>") && xml.contains("<v>#N/A</v>") && xml.contains("<v>ab</v>"));
     Workbook back(a);
     CHECK(read_workbook(file.view(), FileFormat::Xlsx, &back) == Status::Ok && back.sheet(0).text(0, 4).equals(book.sheet(0).text(0, 4)));
   }
   CHECK(a.live == 0);
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 3 && strcmp(argv[1], "--write-arrays") == 0) {   // writes the arrays in every format into a folder, for other programs to read
+    Workbook book(g_pool);
+    fill_arrays(*book.add_sheet("Sheet1"));
+    for (const FileFormat format : {FileFormat::Xlsx, FileFormat::Xlsb, FileFormat::Xls, FileFormat::ExcelXml, FileFormat::Ods, FileFormat::Fods, FileFormat::Sylk, FileFormat::Csv}) {
+      ByteBuffer file(g_pool);
+      CHECK(write_workbook(book, format, &file) == Status::Ok);
+      char path[512];
+      const StringView extension = format_info(format).extension;
+      snprintf(path, sizeof path, "%s/arrays.%.*s", argv[2], static_cast<int>(extension.size()), extension.data());
+      FILE* f = fopen(path, "wb");
+      CHECK(f != nullptr);
+      if (!f) continue;
+      CHECK(fwrite(file.view().data(), 1, file.size(), f) == file.size());
+      fclose(f);
+    }
+    return g_failed != 0;
+  }
   test_reference();
   test_round_trips();
   test_single_sheets();
   test_other_writer();
+  test_arrays();
   test_names();
   test_unknown_results();
   test_odd_contents();

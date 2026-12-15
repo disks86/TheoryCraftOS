@@ -18,34 +18,51 @@
 
 #pragma once
 #include "Database/DatabaseManager.hpp"
+#include "Database/Mongo/MongoDriver.hpp"
+#include "Database/MySql/MySqlDriver.hpp"
 #include "Database/Net/NetworkTransport.hpp"
 #include "Database/Postgres/PostgresDriver.hpp"
+#include "Database/Redis/RedisDriver.hpp"
+#include "Database/SqlServer/SqlServerDriver.hpp"
+#include "Database/Sqlite/SqliteDriver.hpp"
 
 namespace database {
 
-// The database access this system offers: the drivers it has (PostgreSQL) behind one DatabaseManager, reaching servers over the machine's network
-// interfaces. Programs are given the manager and ask it for connections by URL; they never see which driver answers.
+// The database access this system offers: the drivers it has (PostgreSQL, MySQL and MariaDB, SQL Server, SQLite files, MongoDB, Redis) behind one
+// DatabaseManager, reaching servers over the machine's network interfaces. Programs are given the manager and ask it for connections by URL; they never see which driver answers.
 //
 //   database::SystemDatabases databases(allocator, network, &random);
 //   databases.manager().connect("postgres://user:password@db.example.com/app", &connection, &error);
 //
-// `random` is where SCRAM logins get their nonce (it must be initialized); `tls` (may be nullptr) lets connections be encrypted - the trust store,
-// random source and clock for the handshake. Everything given must outlive this object.
+// `random` is where logins get their nonce (it must be initialized); `tls` (may be nullptr) lets connections be encrypted - the trust store,
+// random source and clock for the handshake. SQLite databases are files: they can be opened once set_file_system() was called. Everything given must outlive this object.
 class SystemDatabases {
  public:
   SystemDatabases(allocators::IAllocator& allocator, network::IServerNetwork& network, crypto::IRandom* random, const network::TlsConfig* tls = nullptr)
-      : transport_(network, allocator, tls), postgres_(allocator, random), manager_(allocator, &transport_) {
+      : transport_(network, allocator, tls), postgres_(allocator, random), mysql_(allocator, random), sql_server_(allocator), sqlite_(allocator, nullptr),
+        mongo_(allocator, random), redis_(allocator), manager_(allocator, &transport_) {
     manager_.add_driver(&postgres_);
+    manager_.add_driver(&mysql_);
+    manager_.add_driver(&sql_server_);
+    manager_.add_driver(&sqlite_);
+    manager_.add_driver(&mongo_);
+    manager_.add_driver(&redis_);
   }
   SystemDatabases(const SystemDatabases&) = delete;
   SystemDatabases& operator=(const SystemDatabases&) = delete;
 
   DatabaseManager& manager() { return manager_; }
   NetworkTransport& transport() { return transport_; }
+  void set_file_system(filesystem::IFileSystem* files) { sqlite_.set_file_system(files); }
 
  private:
   NetworkTransport transport_;
   postgres::PostgresDriver postgres_;
+  mysql::MySqlDriver mysql_;
+  sqlserver::SqlServerDriver sql_server_;
+  sqlite::SqliteDriver sqlite_;
+  mongo::MongoDriver mongo_;
+  redis::RedisDriver redis_;
   DatabaseManager manager_;
 };
 

@@ -129,10 +129,10 @@ class ExcelXmlReader {
   void read_cell(uint32_t column, uint32_t row, uint16_t row_format) {
     CellContent content;
     content.format = style_format(row_format);
-    String raw(allocator_), formula(allocator_), value(allocator_), type(allocator_);
-    StringView area;
+    String raw(allocator_), formula(allocator_), value(allocator_), type(allocator_), area(allocator_), cells(allocator_);
     if (attribute(in_, "Formula", &raw) && column < kColumns && row < kRows) {
-      content.array = in_.attribute_local("ArrayRange", &area);
+      content.array = attribute(in_, "ArrayRange", &area);
+      if (content.array && load_.need(append_from_r1c1(&cells, area.view(), column, row))) (void)read_range(cells.view(), &content.range);
       if (!load_.need(append_from_r1c1(&formula, raw.view().starts_with('=') ? raw.view().substr(1) : raw.view(), column, row))) return;
     }
     content.formula = formula.view();
@@ -208,7 +208,15 @@ Status write_excel_xml(Workbook& book, String* out) {
       if (!cell.formula.empty()) {
         formula.clear();
         if (!append_r1c1(&formula, cell.formula, c, r)) [[unlikely]] return Status::OutOfMemory;
-        if (cell.array) x << " ss:ArrayRange=\"RC\"";
+        if (cell.array) {
+          x << " ss:ArrayRange=\"RC";
+          const uint32_t down = cell.range.r1 - r, across = cell.range.c1 - c;
+          if (!cell.range.single()) x << ":R";
+          if (down) (x << "[").uint(down) << "]";
+          if (!cell.range.single()) x << "C";
+          if (across) (x << "[").uint(across) << "]";
+          x << "\"";
+        }
         (x << " ss:Formula=\"=").escaped(formula.view()) << "\"";
       }
       const FormatKind kind = format_kind(book.format(cell.format));

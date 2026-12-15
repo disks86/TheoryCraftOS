@@ -21,6 +21,7 @@
 // transactions, and ways of misbehaving (silent, dropping the connection, speaking nonsense).
 #pragma once
 #include <string.h>
+#include <functional>
 #include <string>
 #include <vector>
 #include "Crypto/Crypto.hpp"
@@ -89,6 +90,13 @@ struct FakeServer {
     out += message('E', body);
   }
 
+  // "SELECT slow" answers nothing until a cancel request with the right key comes in (on_wait runs whenever the client waits for it).
+  bool hanging = false;
+  int cancels = 0;
+  uint32_t waited_ms = 0;        // how long the client has waited for an answer that did not come
+  std::function<void()> on_wait;
+  std::function<bool(const std::string&, const std::vector<Cell>&, Reply*)> extra;   // answers a test adds
+
   // What a statement answers.
   Reply run(const std::string& sql, const std::vector<Cell>& params) {
     Reply r;
@@ -100,6 +108,18 @@ struct FakeServer {
       r.error = true;
       r.code = "25P02";
       r.text = "current transaction is aborted, commands ignored until end of transaction block";
+      return r;
+    }
+    if (extra && extra(sql, params, &r)) return r;
+    if (sql == "SELECT slow") {
+      hanging = true;
+      return r;
+    }
+    if (sql == "SELECT notice") {
+      out += message('N', Bytes("S") + cstr("NOTICE") + Bytes("C") + cstr("00000") + Bytes("M") + cstr("look here") + Bytes(1, '\0'));
+      r.columns = {{"x", 23}};
+      r.rows = {{{false, "7"}}};
+      r.tag = "SELECT 1";
       return r;
     }
     if (sql == "SELECT 1") {
@@ -169,7 +189,17 @@ struct FakeServer {
   }
 
   // --- Taking in what the client sends
+  bool copying = false;
   void feed(const uint8_t* data, size_t size) {
+    if (hanging) {   // (the one thing that can come now is a cancel request, on a connection of its own)
+      if (Bytes(reinterpret_cast<const char*>(data), size) == be32(16) + be32(80877102) + be32(1234) + be32(5678)) {
+        ++cancels;
+        hanging = false;
+        error("57014", "canceling statement due to user request");
+        ready();
+      }
+      return;
+    }
     in.append(reinterpret_cast<const char*>(data), size);
     for (;;) {
       if (state == State::Startup && !started) {
@@ -248,6 +278,13 @@ struct FakeServer {
       out += message('?', "what");
       return;
     }
+    if (copying) {
+      if (type != 'f') return;
+      copying = false;
+      error("57014", "COPY from stdin failed");
+      ready();
+      return;
+    }
     if (type == 'Q') {
       size_t at = 0;
       const std::string sql = take_cstring(body, &at);
@@ -263,7 +300,19 @@ struct FakeServer {
         std::string one = sql.substr(from, semicolon == std::string::npos ? std::string::npos : semicolon - from);
         while (!one.empty() && one[0] == ' ') one.erase(0, 1);
         if (one.empty() && semicolon == std::string::npos && from > 0) break;
+        if (one == "COPY t TO STDOUT") {
+          out += message('H', Bytes(1, '\0') + be16(1) + be16(0)) + message('d', "1\n") + message('d', "2\n") + message('c', "") + message('C', cstr("COPY 2"));
+          if (semicolon == std::string::npos) break;
+          from = semicolon + 1;
+          continue;
+        }
+        if (one == "COPY t FROM STDIN") {   // (waits for the data, or to hear that there is none)
+          out += message('G', Bytes(1, '\0') + be16(1) + be16(0));
+          copying = true;
+          return;
+        }
         const Reply r = run(one, {});
+        if (hanging) return;
         emit(r, false);
         if (r.error || semicolon == std::string::npos) break;
         from = semicolon + 1;

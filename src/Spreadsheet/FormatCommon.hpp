@@ -86,6 +86,23 @@ class Loader {
 // knows. The views are good until the next call with the same `scratch` or a change to the sheet. False if memory ran out.
 [[nodiscard]] bool cell_for_file(Sheet& sheet, uint32_t column, uint32_t row, String* scratch, CellContent* out);
 
+// Reads the cells an array formula fills ("A1:B3", "$A$1"). False (and *out stays) if it says something else.
+bool read_range(StringView text, CellRange* out);
+
+// The array formulas written so far, for the formats whose other cells of one refer to the first: that may have been left out.
+class WrittenArrays {
+ public:
+  explicit WrittenArrays(allocators::IAllocator& allocator) : places_(allocator) {}
+  void clear() { places_.clear(); }
+  // In the order of the cells. False if memory ran out.
+  [[nodiscard]] bool add(const CellRange& range) { return places_.push_back(place(range)); }
+  bool has(const CellRange& range) const;
+
+ private:
+  static uint64_t place(const CellRange& range) { return uint64_t{range.r0} << 32 | range.c0; }
+  List<uint64_t> places_;
+};
+
 // Does the formula name another sheet? (In a file of one sheet only its result can stand.)
 bool names_a_sheet(StringView formula);
 

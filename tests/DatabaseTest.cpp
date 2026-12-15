@@ -201,6 +201,8 @@ struct PairStream final : stream::StreamBase {
     if (closed_) return stream::StreamStatus::Closed;
     if (position >= server->out.size()) {
       if (server->dropped) return stream::StreamStatus::Ok;   // the end of the connection
+      server->waited_ms += read_timeout;
+      if (server->on_wait) server->on_wait();
       return stream::StreamStatus::TimedOut;
     }
     const size_t n = std::min<size_t>(buffer.size(), server->out.size() - position);
@@ -409,7 +411,7 @@ static void test_logins() {
       UniquePointer<IConnection> db;
       DbError error(a);
       PairStream* stream = nullptr;
-      CHECK(log_in(a, server, &db, &error, "secret", &stream) == DbStatus::Timeout && !db && error.status == DbStatus::Timeout && server.last_read_timeout == ConnectionOptions::kDefaultConnectTimeoutMs);
+      CHECK(log_in(a, server, &db, &error, "secret", &stream) == DbStatus::Timeout && !db && error.status == DbStatus::Timeout && server.waited_ms == ConnectionOptions::kDefaultConnectTimeoutMs);
     }
   }
   CHECK(a.live == 0);
@@ -427,7 +429,7 @@ static void test_queries() {
     // A simple query, the answer typed by the server's type numbers.
     UniquePointer<IResultSet> rows;
     CHECK(db->execute("SELECT id, name, data, ok, score FROM items", &rows) == DbStatus::Ok && rows);
-    CHECK(stream->read_timeout == ConnectionOptions::kDefaultQueryTimeoutMs && server.sql_log.back() == "SELECT id, name, data, ok, score FROM items");
+    CHECK(server.sql_log.back() == "SELECT id, name, data, ok, score FROM items");
     CHECK(rows->column_count() == 5 && rows->row_count() == 2 && rows->column_name(2).equals("data") && rows->column_type(0) == DbType::Integer && rows->column_type(1) == DbType::Text &&
           rows->column_type(2) == DbType::Bytes && rows->column_type(3) == DbType::Boolean && rows->column_type(4) == DbType::Real);
     int64_t id = 0;
@@ -544,11 +546,13 @@ static void test_broken_connections() {
       o.max_result_bytes = 2000;
       o.query_timeout_ms = 1234;
       UniquePointer<PairStream> s = UniquePointer<PairStream>::make(a, &server);
-      PairStream* stream = s.get();
       CHECK(postgres::PostgresConnection::login(a, o, UniquePointer<stream::IStream>(util::move(s)), false, &random, &db, &error) == DbStatus::Ok);
       UniquePointer<IResultSet> rows;
-      CHECK(db->execute("SELECT 1", &rows) == DbStatus::Ok && stream->read_timeout == 1234);
+      CHECK(db->execute("SELECT 1", &rows) == DbStatus::Ok);
       CHECK(db->execute("SELECT many", &rows) == DbStatus::TooLarge);
+      server.silent = true;
+      server.waited_ms = 0;
+      CHECK(db->execute("SELECT 1", &rows) == DbStatus::Timeout && server.waited_ms == 1300);   // (in steps of a tenth of a second)
     }
   }
   CHECK(a.live == 0);
@@ -599,6 +603,119 @@ static void test_manager() {
   CHECK(a.live == 0);
 }
 
+// What an application that lets a person work with a database uses: several answers, notices, stopping a statement, and the catalog.
+static void test_interactive() {
+  TestAllocator a;
+  {
+    FakeServer server;
+    FakeTransport transport(a);
+    transport.server = &server;
+    FixedRandom random;
+    postgres::PostgresDriver driver(a, &random);
+    DatabaseManager databases(a, &transport);
+    databases.add_driver(&driver);
+    UniquePointer<IConnection> db;
+    DbError error(a);
+    CHECK(databases.connect("postgres://app@db.test/shop", &db, &error) == DbStatus::Ok && db->can_cancel() && db->dialect() == SqlDialect::Postgres);
+
+    // All answers of a script, and those before an error.
+    DbResultList results(a);
+    CHECK(db->execute_all("SELECT 1; UPDATE t; SELECT notice", &results) == DbStatus::Ok && results.count() == 3 && results[0]->text(0, 0).equals("1") && results[1]->rows_affected() == 5 &&
+          results[2]->text(0, 0).equals("7") && db->messages().equals("NOTICE: look here\n"));
+    results.clear();
+    CHECK(db->execute_all("SELECT 1; SELECT nope; SELECT 1", &results) == DbStatus::Server && results.count() == 1 && db->last_error().sqlstate.view().equals("42703") && db->messages().empty());
+    results.clear();
+    CHECK(db->execute_all("SELECT 1; SELECT slow", &results) == DbStatus::Timeout);   // (nobody asks for it to stop)
+
+    // COPY over the connection is refused in both directions, and the session goes on.
+    db.reset();
+    server = FakeServer();
+    CHECK(databases.connect("postgres://app@db.test/shop", &db, &error) == DbStatus::Ok);
+    results.clear();
+    CHECK(db->execute_all("SELECT 1; COPY t TO STDOUT", &results) == DbStatus::NotSupported && results.count() >= 1 && db->is_open() && db->last_error().status == DbStatus::NotSupported);
+    CHECK(db->execute("COPY t FROM STDIN") == DbStatus::NotSupported && db->is_open() && !server.copying && db->execute("SELECT 1") == DbStatus::Ok);
+    results.clear();
+
+    // Stopped from outside while it runs; the session goes on.
+    db.reset();
+    server = FakeServer();
+    CHECK(databases.connect("postgres://app@db.test/shop", &db, &error) == DbStatus::Ok);
+    IConnection* c = db.get();
+    server.on_wait = [&] { c->request_cancel(); };
+    CHECK(db->execute("SELECT slow") == DbStatus::Cancelled && server.cancels == 1 && db->is_open() && db->last_error().status == DbStatus::Cancelled);
+    server.on_wait = nullptr;
+    UniquePointer<IResultSet> rows;
+    CHECK(db->execute("SELECT 1", &rows) == DbStatus::Ok && server.cancels == 1);
+
+    // The catalog: names go as parameters.
+    std::vector<Cell> seen;
+    server.extra = [&](const std::string& sql, const std::vector<Cell>& params, Reply* r) {
+      if (sql.find("pg_catalog.") == std::string::npos && sql.find("current_database") == std::string::npos) return false;
+      seen = params;
+      r->tag = "SELECT 2";
+      if (sql.find("current_database") != std::string::npos) {
+        r->columns = {{"d", 25}, {"s", 25}};
+        r->rows = {{{false, "shop"}, {false, "public"}}};
+      } else if (sql.find("to_jsonb(a)") != std::string::npos) {
+        r->columns = {{"n", 25}, {"t", 25}, {"nn", 16}, {"d", 25}, {"c", 25}, {"i", 25}, {"g", 25}};
+        r->rows = {{{false, "id"}, {false, "integer"}, {false, "t"}, {true, ""}, {true, ""}, {false, "d"}, {false, ""}},
+                   {{false, "\"full name\""}, {false, "text"}, {false, "f"}, {false, "'x'::text"}, {false, "\"C\""}, {false, ""}, {false, ""}},
+                   {{false, "twice"}, {false, "integer"}, {false, "f"}, {false, "id * 2"}, {true, ""}, {false, ""}, {false, "s"}}};
+      } else if (sql.find("position(k.contype") != std::string::npos) {
+        r->columns = {{"n", 25}, {"d", 25}};
+        r->rows = {{{false, "t_pkey"}, {false, "PRIMARY KEY (id)"}}};
+      } else if (sql.find("UNION ALL SELECT 2") != std::string::npos) {
+        r->columns = {{"o", 23}, {"n", 25}, {"d", 25}};
+        r->rows = {{{false, "1"}, {false, "i"}, {false, "CREATE INDEX i ON public.t USING btree (twice)"}}};
+      } else if (sql.find("pg_attribute a") != std::string::npos) {
+        r->columns = {{"n", 25}, {"d", 25}, {"c", 25}, {"pk", 16}, {"nl", 16}};
+        r->rows = {{{false, "id"}, {false, "integer"}, {true, ""}, {false, "t"}, {false, "f"}}, {{false, "name"}, {false, "character varying(40)"}, {false, "who"}, {false, "f"}, {false, "t"}}};
+      } else if (sql.find("nspname, ''") != std::string::npos) {
+        r->columns = {{"n", 25}, {"d", 25}, {"c", 25}, {"pk", 16}, {"nl", 16}, {"sys", 16}};
+        r->rows = {{{false, "public"}, {false, ""}, {true, ""}, {false, "f"}, {false, "t"}, {false, "f"}}, {{false, "pg_catalog"}, {false, ""}, {true, ""}, {false, "f"}, {false, "t"}, {false, "t"}}};
+      } else if (sql.find("pg_get_viewdef") != std::string::npos) {
+        r->columns = {{"a", 25}, {"b", 25}};
+        if (params[1].text == "v") r->rows = {{{false, "CREATE VIEW v AS\n"}, {false, " SELECT 1;"}}};
+      } else {
+        r->columns = {{"x", 25}};
+      }
+      return true;
+    };
+    const DbCatalogShape shape = db->catalog_shape();
+    CHECK(shape.databases && shape.schemas && !shape.cross_database && shape.objects.size() == 7 && shape.table_parts.size() == 5);
+    String database(a), schema(a), text(a);
+    CHECK(db->current_scope(&database, &schema) == DbStatus::Ok && database.view().equals("shop") && schema.view().equals("public"));
+    DbObjectList objects(a);
+    DbScope scope{"shop", "pub'lic", "t"};
+    CHECK(db->list_objects(DbObjectKind::Schema, scope, &objects) == DbStatus::Ok && objects.count() == 2 && !objects[0].system && objects[1].system && objects[0].kind == DbObjectKind::Schema);
+    CHECK(db->list_objects(DbObjectKind::Column, scope, &objects) == DbStatus::Ok && objects.count() == 2 && objects[0].primary_key && !objects[0].nullable && objects[1].nullable &&
+          objects[1].detail.view().equals("character varying(40)") && objects[1].comment.view().equals("who") && seen.size() == 2 && seen[0].text == "pub'lic" && seen[1].text == "t");
+    CHECK(db->list_objects(DbObjectKind::Collection, scope, &objects) == DbStatus::NotSupported && objects.count() == 0);
+    CHECK(db->list_objects(DbObjectKind::Table, scope, &objects) == DbStatus::Protocol);   // (an answer of another shape)
+    scope.schema = "public";
+    CHECK(db->object_definition(DbObjectKind::Table, scope, &text) == DbStatus::Ok &&
+          text.view().equals("CREATE TABLE \"public\".\"t\" (\n  id integer GENERATED BY DEFAULT AS IDENTITY NOT NULL,\n  \"full name\" text COLLATE \"C\" DEFAULT 'x'::text,\n"
+                             "  twice integer GENERATED ALWAYS AS (id * 2) STORED,\n  CONSTRAINT t_pkey PRIMARY KEY (id)\n);\nCREATE INDEX i ON public.t USING btree (twice);\n"));
+    scope.object = "v";
+    CHECK(db->object_definition(DbObjectKind::View, scope, &text) == DbStatus::Ok && text.view().equals("CREATE VIEW v AS\n SELECT 1;\n"));
+    scope.object = "gone";
+    CHECK(db->object_definition(DbObjectKind::View, scope, &text) == DbStatus::Server && db->object_definition(DbObjectKind::Column, scope, &text) == DbStatus::NotSupported);
+    scope.object = "a\"b";
+    CHECK(db->select_statement(DbObjectKind::Table, scope, 200, &text) && text.view().equals("SELECT * FROM \"public\".\"a\"\"b\" LIMIT 200") && !db->select_statement(DbObjectKind::Index, scope, 1, &text));
+  }
+  // URLs of the other kinds of database.
+  {
+    ConnectionOptions o(a);
+    CHECK(parse_database_url("sqlite:///Desktop/Documents/my%20app.db", &o) && o.driver.view().equals("sqlite") && o.host.empty() && o.database.view().equals("/Desktop/Documents/my app.db"));
+    CHECK(!parse_database_url("sqlite://", &o) && !parse_database_url("sqlite://host/x.db", &o));
+    ConnectionOptions m(a);
+    CHECK(parse_database_url("mariadb://root@h/db?sslmode=no-verify", &m) && m.driver.view().equals("mysql") && m.tls == TlsMode::RequireUnverified);
+    ConnectionOptions s(a);
+    CHECK(parse_database_url("mssql://sa@h", &s) && s.driver.view().equals("sqlserver"));
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_numbers();
   test_url();
@@ -609,6 +726,7 @@ int main() {
   test_queries();
   test_broken_connections();
   test_manager();
+  test_interactive();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

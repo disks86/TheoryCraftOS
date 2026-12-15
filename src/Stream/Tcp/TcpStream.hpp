@@ -94,6 +94,13 @@ class TcpStream final : public AsyncStreamBase {
   // Drops the connection with a reset instead of closing it gracefully.
   void abort();
   network::Ipv4Address remote_address() const { return socket_ ? socket_->remote_address() : network::Ipv4Address{}; }
+  // What the stream is made of, for a protocol that puts another layer (TLS) under a conversation that has begun. The stream keeps using the socket
+  // until it is released: release_socket() takes it out and leaves the stream closed, without closing the connection.
+  network::INetworkStack& stack() const { return stack_; }
+  SharedPointer<network::ITcpSocket> release_socket() {
+    closed_ = true;
+    return static_cast<SharedPointer<network::ITcpSocket>&&>(socket_);
+  }
   uint16_t remote_port() const { return socket_ ? socket_->remote_port() : 0; }
 
  protected:
