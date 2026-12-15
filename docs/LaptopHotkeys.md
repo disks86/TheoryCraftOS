@@ -56,6 +56,13 @@ cycle. The boot log shows the control that was found and what it is set to.
 
 The 20 % floor is the system's own, the same as the Framework EC's.
 
+The limit is changed in **Battery Settings**. It opens from the battery's icon in the taskbar (right of the VPN padlock, filled as far as
+the battery is charged) and from the battery under **Batteries** in the computer manager's hardware tree. Both have the same menu
+(Battery Settings, Properties), and the tree's Device menu has Battery Settings too. `SystemBattery` (`src/SystemBattery.hpp`) puts
+the battery's charge and whichever charge limit the machine has behind `desktop::IBatterySettings`: the ThinkPad, IdeaPad and ASUS
+ones above, the Framework EC's and the Steam Deck's (`src/Hardware/Battery/ChargeLimitControls.hpp`). The Steam Deck's kept limit is
+now given back at start-up too.
+
 ## Not done
 
 - **Hardware.** No driver has run on a real machine. Each one is checked only against firmware tables in `LaptopHotkeysTest`, which are
@@ -64,8 +71,7 @@ The 20 % floor is the system's own, the same as the Framework EC's.
   kill switch, a touchpad toggle, a keyboard-backlight control or a tablet mode.
 - **Other vendor features.** Fan and performance profiles, keyboard backlight, ThinkPad force-discharge / inhibit-charge, IdeaPad rapid
   charge as a setting of its own, and the IdeaPad WMI key GUIDs are not implemented.
-- **Charge limit setting.** No settings window changes the limit yet. It is kept in, and restored from, the system settings, as the
-  Framework one is.
+
 - **Sleep.** Wakeup mode (the power button waking the machine from S0ix) does not apply, because these devices are not armed for sleep.
 
 Tests: `LaptopHotkeysTest` covers each driver and each charge limit against a DSDT that acts like the vendor's firmware, `_WDG` parsing with every cut and every

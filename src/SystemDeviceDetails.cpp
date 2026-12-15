@@ -424,6 +424,35 @@ bool SystemInventory::describe(HardwareGroup group, uint32_t id, desktop::Device
       add_size(sink, "Data sent", stats.bytes_sent, allocator_);
       return true;
     }
+    case HardwareGroup::Batteries: {
+      desktop::IBatterySettings* battery = this->battery();
+      if (!battery || id != 0) return false;
+      const desktop::TaskBattery status = battery->status();
+      if (!status.present) return false;
+      set_title(out, "Battery");
+      sink.add("Type", "Battery");
+      if (!desktop::battery_charge_text(status, &text) || text.empty()) text.assign("Not known");
+      sink.add("Charge", text.view());
+      const desktop::BatteryChargeLimit limit = battery->charge_limit();
+      if (!limit.available) {
+        sink.add("Charge limit", "Not available");
+        return true;
+      }
+      if (!limit.known) {
+        text.assign("Not known");
+      } else if (!limit.limited) {
+        text.assign("Off");
+      } else if (limit.takes_percent) {
+        String level(allocator_);
+        level.append_uint(limit.percent);
+        desktop::format_message(&text, "Charging stops at %1%", level.view());
+      } else {
+        text.assign("On (the firmware chooses the level)");
+      }
+      sink.add("Charge limit", text.view());
+      sink.add_text("Charge limit kept by", limit.source);
+      return true;
+    }
     case HardwareGroup::Bluetooth: {
       hardware::IBluetoothAdapter* a = bluetooth_ && id < bluetooth_->adapter_count() ? bluetooth_->adapter(id) : nullptr;
       if (!a) return false;

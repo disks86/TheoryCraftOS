@@ -39,9 +39,10 @@ enum class HardwareGroup : uint8_t {
   Printers,
   Cameras,
   Bluetooth,
+  Batteries,
   System,   // everything else on the buses
 };
-constexpr uint32_t kHardwareGroupCount = 14;
+constexpr uint32_t kHardwareGroupCount = 15;
 
 // "Processors", "Display adapters", "Displays", "Disk drives", ...
 const char* hardware_group_name(HardwareGroup group);

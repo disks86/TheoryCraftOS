@@ -30,6 +30,8 @@
 #include "Desktop/DisplaySettings.hpp"
 #include "Desktop/DeviceProperties.hpp"
 #include "Desktop/NetworkProperties.hpp"
+#include "Desktop/BatterySettings.hpp"
+#include "Desktop/BatteryTrayIcon.hpp"
 #include "Desktop/BluetoothProperties.hpp"
 #include "Desktop/WirelessProperties.hpp"
 #include "Desktop/ColorDialog.hpp"
@@ -152,6 +154,18 @@ class Desktop {
   // Opens VPN Connections, or brings it forward.
   void open_vpn_connections();
   gui::Tooltip& tray_tooltip() { return tray_tip_; }
+  // The battery and its charge limit (nullptr: none). It must outlive the desktop, or be set back to null. While a battery is present its icon
+  // shows right of the padlock, filled as far as it is charged; clicking it opens Battery Settings, and its menu (Battery Settings, Properties)
+  // is the same as the battery's in the computer manager's hardware tree.
+  void set_battery(IBatterySettings* battery);
+  // Opens Battery Settings, or brings it forward (keeping what was chosen and not applied).
+  void open_battery_settings();
+  BatterySettings& battery_settings() { return battery_settings_; }
+  BatteryTrayIcon& battery_icon() { return battery_icon_; }
+  gui::ContextMenu& battery_menu() { return battery_menu_; }
+  gui::MessageDialog& battery_confirm_dialog() { return battery_confirm_dialog_; }
+  // Reads the battery again for its icon (the desktop's pump does so every few seconds).
+  void poll_battery();
   // The window that shows files being moved between volumes and remote shares.
   CopyProgressDialog& copy_progress() { return copy_progress_; }
   gui::Frame& about_window() { return about_; }
@@ -488,6 +502,9 @@ class Desktop {
   static void on_notifications(void* self, gui::Control&);
   static void on_vpn_connections(void* self, gui::Control&);
   static void on_vpn_hint(void* self, gui::Control&);
+  static void on_battery_hint(void* self, gui::Control&);
+  static void on_battery_settings(void* self, gui::Control&);
+  static void on_battery_properties(void* self, gui::Control&);
   static void on_remote_tray_hint(void* self, gui::Control& icons);
   int32_t tray_width() const;
   static void on_about_ok(void* self, gui::Control&);
@@ -632,6 +649,14 @@ class Desktop {
   NotificationLog notification_log_;
   VpnConnections vpn_connections_;   // (its padlock is in tray_)
   gui::Tooltip tray_tip_;            // what the padlock is, while the pointer or the keyboard is on it
+  BatteryTrayIcon battery_icon_;     // (in tray_, right of the padlock)
+  gui::ContextMenu battery_menu_;    // Battery Settings, Properties
+  BatterySettings battery_settings_;
+  gui::MessageDialog battery_confirm_dialog_;   // "apply the new charge limit?"
+  IBatterySettings* battery_ = nullptr;
+  BatteryChargeLimit battery_limit_;            // (read again now and then: the firmware calls are not free)
+  bool battery_shown_ = false, battery_settings_were_open_ = false;
+  uint64_t polled_battery_second_ = ~0ull, battery_limit_second_ = ~0ull;
   int32_t notify_width_ = 0;         // the notifications button's width while it shows
   uint32_t seen_missed_ = 0;        // ToastCenter::missed_serial() when the Notifications window was last opened
   uint32_t indicated_missed_ = 0;   // how many the button says

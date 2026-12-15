@@ -240,6 +240,8 @@
 #include "Hardware/EmbeddedController/ChromeEc/SettingsChargeLimitStore.hpp"
 #include "Hardware/EmbeddedController/ChromeEc/SystemChromeEc.hpp"
 #include "SystemMonitor.hpp"
+#include "SystemBattery.hpp"
+#include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "SystemPrintService.hpp"
 #include "uefi.hpp"
@@ -4276,6 +4278,27 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     uint64_t power_battery_ms = 0;
     bool thermal_warned = false;
 #endif
+    // The battery for the desktop (its icon in the taskbar, Battery Settings, the Batteries group of the computer manager): the charge as the
+    // hardware monitor reads it, and whichever charge limit the firmware has. The Steam Deck's limit is given the kept one here (the Framework
+    // EC's and the laptops' got theirs when they were found).
+    SystemBattery system_battery(charge_limit_store);
+    system_battery.set_status_reader([](void* m) { return static_cast<SystemMonitor*>(m)->battery(); }, &monitor);
+    UniquePointer<hardware::FrameworkChargeLimitControl> framework_charge_limit;
+    if (chrome_ec.stack().framework()) {
+      framework_charge_limit = UniquePointer<hardware::FrameworkChargeLimitControl>::make(shared_allocator, chrome_ec.stack());
+      system_battery.set_control(framework_charge_limit.get());
+    }
+#ifdef TCOS_ACPI_EVENTS
+    if (!system_battery.control() && laptop_charge_limit) system_battery.set_control(laptop_charge_limit->control());
+    UniquePointer<hardware::SteamDeckChargeLimitControl> steam_deck_charge_limit;
+    if (!system_battery.control() && steam_deck_acpi) {
+      steam_deck_charge_limit = UniquePointer<hardware::SteamDeckChargeLimitControl>::make(shared_allocator, *steam_deck_acpi);
+      system_battery.set_control(steam_deck_charge_limit.get());
+      if (steam_deck_charge_limit && system_battery.restore()) Entry(Level::Info, "Platform").text("Steam Deck: battery charge limit restored");
+    }
+#endif
+    desktop.set_battery(&system_battery);
+    inventory.set_battery(&system_battery);
     desktop.set_system_monitor(&monitor);
     desktop.set_clock_source(read_local_time, st);
     desktop.set_diagnostic_output(console::debug_puts);
@@ -4599,6 +4622,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     input.stop_service();  // (its notices touch the desktop)
     Entry(Level::Info, "Shutdown").text("input service stopped");
     desktop.stop();  // before anything else draws on the screen: the render thread is the renderer's only user
+    inventory.set_battery(nullptr);   // (the battery goes before the inventory)
     Entry(Level::Info, "Shutdown").text("desktop threads stopped");
 #ifdef TCOS_ACPI_EVENTS
     desktop.set_graphics_switch(nullptr);   // (the switch goes before the desktop)

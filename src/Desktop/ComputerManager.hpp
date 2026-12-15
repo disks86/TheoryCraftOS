@@ -27,7 +27,8 @@
 //
 // The menu bar is File (Exit), Edit (Copy Row), View (the tabs), Device and Help. The Device menu has every command of the context menus of the
 // hardware tree (nothing is only in a context menu): Display Settings, Wi-Fi Networks, Bluetooth Devices and, last, Properties (Alt+Enter); what
-// does not apply to the selected device is unavailable. A context menu holds the commands of its device, Properties last.
+// does not apply to the selected device is unavailable. A context menu holds the commands of its device, Properties last. A battery's menu
+// has Battery Settings (its charge and charge limit, see BatterySettings), the same menu as the battery's icon in the taskbar.
 #pragma once
 #include "Gui/NoticeDialog.hpp"
 #include "Gui/Controls/DataGrid.hpp"
@@ -37,6 +38,7 @@
 #include "Gui/Controls/LevelMeter.hpp"
 #include "Gui/Controls/Panel.hpp"
 #include "Gui/Controls/ScrollPanel.hpp"
+#include "Desktop/BatteryStatus.hpp"
 #include "Desktop/HardwareInventory.hpp"
 #include "Gui/Controls/TabControl.hpp"
 #include "Gui/Controls/TreeView.hpp"
@@ -92,13 +94,6 @@ struct TaskNpu {
   uint64_t busy_us = 0;
 };
 
-// The battery, if the machine has one.
-enum class ChargeState : uint8_t { Unknown, Charging, Discharging, Full, NotCharging };
-struct TaskBattery {
-  bool present = false;
-  int32_t percent = -1;                  // 0-100, -1 unknown
-  ChargeState state = ChargeState::Unknown;
-};
 
 // Where the computer manager gets its numbers (the kernel's, in the real system). All counters only grow.
 class ISystemMonitor {
@@ -153,6 +148,8 @@ class ComputerManager : public gui::Frame {
   uint32_t device_id() const { return properties_adapter_; }
   // Fired when Bluetooth Settings is chosen for a Bluetooth adapter; bluetooth_adapter() is the adapter's number (HardwareEntry::id).
   void on_open_bluetooth_properties(gui::Handler handler) { open_bluetooth_properties_ = handler; }
+  // Fired when Battery Settings is chosen for a battery.
+  void on_open_battery_settings(gui::Handler handler) { open_battery_settings_ = handler; }
   uint32_t bluetooth_adapter() const { return properties_adapter_; }
   // Where About Computer Manager is shown (nullptr: the command is unavailable). It must outlive the computer manager.
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; update_commands(); }
@@ -186,6 +183,8 @@ class ComputerManager : public gui::Frame {
   // The menu of a Wi-Fi adapter: Properties and Wi-Fi Properties.
   gui::ContextMenu& wireless_menu() { return wireless_menu_; }
   gui::ContextMenu& bluetooth_menu() { return bluetooth_menu_; }
+  // A battery's context menu: Battery Settings, Properties.
+  gui::ContextMenu& battery_menu() { return battery_menu_; }
   gui::Label& hardware_info() { return hardware_info_; }
   // The tree node of a group (-1 if no device of the group is listed).
   int32_t hardware_group_node(HardwareGroup group) const;
@@ -288,6 +287,7 @@ class ComputerManager : public gui::Frame {
   static void on_wireless_item(void* self, gui::Control&);
   static void on_device_item(void* self, gui::Control&);
   static void on_bluetooth_item(void* self, gui::Control&);
+  static void on_battery_item(void* self, gui::Control&);
   static void on_copy_process_row(void* self, gui::Control&);
   static void on_process_menu_opening(void* self, gui::Control&);
   static void on_edit_copy(void* self, gui::Control&);
@@ -312,18 +312,19 @@ class ComputerManager : public gui::Frame {
   gui::ContextMenu grid_menu_, process_grid_menu_;
   gui::MenuItem *copy_row_item_ = nullptr, *copy_process_row_item_ = nullptr;
   gui::MenuItem *edit_copy_item_ = nullptr, *about_item_ = nullptr;
-  gui::MenuItem *menu_display_item_ = nullptr, *menu_wireless_item_ = nullptr, *menu_bluetooth_item_ = nullptr, *menu_properties_item_ = nullptr;
+  gui::MenuItem *menu_display_item_ = nullptr, *menu_wireless_item_ = nullptr, *menu_bluetooth_item_ = nullptr, *menu_battery_item_ = nullptr, *menu_properties_item_ = nullptr;
   gui::MenuItem *processes_item_ = nullptr, *performance_item_ = nullptr, *hardware_item_ = nullptr, *usermode_item_ = nullptr;
   gui::TabControl tabs_;
   gui::ScrollPanel core_scroll_;
   gui::Panel processes_page_, performance_page_, hardware_page_, usermode_page_, cpu_row_, memory_row_;
   DeviceTree tree_;
-  gui::ContextMenu display_menu_, adapter_menu_, wireless_menu_, device_menu_, monitor_menu_, bluetooth_menu_;
+  gui::ContextMenu display_menu_, adapter_menu_, wireless_menu_, device_menu_, monitor_menu_, bluetooth_menu_, battery_menu_;
   gui::MenuItem *device_properties_item_ = nullptr, *monitor_properties_item_ = nullptr, *monitor_settings_item_ = nullptr, *bluetooth_properties_item_ = nullptr, *bluetooth_settings_item_ = nullptr;
+  gui::MenuItem *battery_settings_item_ = nullptr, *battery_properties_item_ = nullptr;
   gui::MenuItem *display_settings_item_ = nullptr, *properties_item_ = nullptr, *wireless_properties_item_ = nullptr, *wireless_adapter_item_ = nullptr;
   gui::Label hardware_info_;
   IHardwareInventory* inventory_ = nullptr;
-  gui::Handler open_display_settings_, open_network_properties_, open_wireless_properties_, open_device_properties_, open_bluetooth_properties_;
+  gui::Handler open_display_settings_, open_network_properties_, open_wireless_properties_, open_device_properties_, open_bluetooth_properties_, open_battery_settings_;
   HardwareGroup device_group_ = HardwareGroup::System;
   uint32_t properties_adapter_ = 0;
   int32_t group_nodes_[kHardwareGroupCount] = {};
