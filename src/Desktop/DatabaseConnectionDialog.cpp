@@ -26,15 +26,19 @@ namespace desktop {
 
 using namespace gui;
 using database::DbStatus;
+using database::LoginKind;
 using database::TlsMode;
 
 namespace {
 
 constexpr FileDialog::Filter kDatabaseFilters[] = {{"Databases", "db;sqlite;sqlite3;db3"}, {"All Files", "*"}};
 
-// The order of the encryption list.
-constexpr TlsMode kTlsModes[] = {TlsMode::Prefer, TlsMode::Require, TlsMode::RequireUnverified, TlsMode::Disable};
-constexpr const char* kTlsNames[] = {"When the server offers it", "Always, with a trusted certificate", "Always, with any certificate", "Never"};
+// The order of the encryption list. The last is there only for the kinds of server that have it.
+constexpr TlsMode kTlsModes[] = {TlsMode::Prefer, TlsMode::Require, TlsMode::RequireUnverified, TlsMode::Disable, TlsMode::Strict};
+constexpr const char* kTlsNames[] = {"When the server offers it", "Always, with a trusted certificate", "Always, with any certificate", "Never", "Strict, with a trusted certificate"};
+static_assert(sizeof(kTlsModes) / sizeof(kTlsModes[0]) == sizeof(kTlsNames) / sizeof(kTlsNames[0]) && kTlsModes[4] == TlsMode::Strict);
+// The order of the list of logins is that of LoginKind.
+constexpr const char* kLoginNames[] = {"Database login", "Windows account"};
 
 // A port as typed. False if it is none; 0 for an empty box.
 bool parse_port(StringView text, uint16_t* out) {
@@ -61,9 +65,9 @@ database::IDatabaseDriver* driver_at(database::DatabaseManager& databases, int32
 }  // namespace
 
 DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& allocator)
-    : Frame(allocator), type_row_(allocator), name_row_(allocator), host_row_(allocator), port_row_(allocator), user_row_(allocator), password_row_(allocator),
+    : Frame(allocator), type_row_(allocator), name_row_(allocator), host_row_(allocator), port_row_(allocator), login_row_(allocator), user_row_(allocator), password_row_(allocator),
       tls_row_(allocator), spacer_(allocator), gap_(allocator), filler_(allocator), type_label_(allocator), name_label_(allocator), host_label_(allocator), port_label_(allocator),
-      database_label_(allocator), user_label_(allocator), password_label_(allocator), tls_label_(allocator), note_(allocator), lines_{Label(allocator), Label(allocator), Label(allocator)}, message_(allocator), wrapped_(allocator), type_(allocator), tls_(allocator),
+      database_label_(allocator), login_label_(allocator), user_label_(allocator), password_label_(allocator), tls_label_(allocator), note_(allocator), lines_{Label(allocator), Label(allocator), Label(allocator)}, message_(allocator), wrapped_(allocator), type_(allocator), login_(allocator), tls_(allocator),
       name_(allocator), host_(allocator), port_(allocator), database_(allocator), user_(allocator), password_(allocator), browse_(allocator), test_(allocator), ok_(allocator),
       cancel_(allocator), column_(allocator), buttons_(allocator), database_row_(allocator), files_(allocator), ask_(allocator), worker_(allocator) {
   static_assert(sizeof(lines_) / sizeof(lines_[0]) == kMessageLines);
@@ -74,9 +78,10 @@ DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& alloc
   set_in_taskbar(false);
   set_padding(Insets::all(10));
 
-  for (const char* name : kTlsNames) tls_.add_item(name);
+  for (const char* name : kLoginNames) login_.add_item(name);
   type_.on_selection_changed(Handler::immediate(&call<&DatabaseConnectionDialog::type_changed>, this));
   tls_.on_selection_changed(Handler::immediate(&call<&DatabaseConnectionDialog::encryption_changed>, this));
+  login_.on_selection_changed(Handler::immediate(&call<&DatabaseConnectionDialog::login_changed>, this));
   password_.set_password(true);
   TextBox* const boxes[] = {&name_, &host_, &database_, &user_, &password_};
   for (TextBox* box : boxes) box->set_max_length(static_cast<uint32_t>(DatabaseSources::kMaxTextBytes));
@@ -92,6 +97,7 @@ DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& alloc
   add_row(port_row_, port_label_, "Port:", port_);
   add_row(database_row_, database_label_, "Database:", database_);
   database_row_.add(&browse_);
+  add_row(login_row_, login_label_, "Sign in with:", login_);
   add_row(user_row_, user_label_, "User name:", user_);
   add_row(password_row_, password_label_, "Password:", password_);
   add_row(tls_row_, tls_label_, "Encryption:", tls_);
@@ -177,14 +183,12 @@ bool DatabaseConnectionDialog::show(WindowManager& manager, database::DatabaseMa
   String port(allocator());
   if (source.port) port.append_uint(source.port);
   port_.set_text(port.view());
-  int32_t mode = 0;
-  for (uint32_t i = 0; i < sizeof(kTlsModes) / sizeof(kTlsModes[0]); ++i)
-    if (kTlsModes[i] == source.tls) mode = static_cast<int32_t>(i);
-  tls_.set_selected_index(mode);
-  user_.set_text(source.user.view());
+  login_.set_selected_index(static_cast<int32_t>(source.login));
   type_.set_selected_index(chosen);
   type_changed();
+  fill_encryption(source.tls);
   if (id) user_.set_text(source.user.view());
+  say_what_follows();
   if (password_kept_) set_message("Leave the password empty to keep the one you typed before.");
   const Rect2D area = manager.dialog_area();
   const int32_t left = (static_cast<int32_t>(area.width) - kWidth) / 2, top = (static_cast<int32_t>(area.height) - kHeight) / 3;
@@ -205,20 +209,61 @@ void DatabaseConnectionDialog::type_changed() {
   host_.set_enabled(fields.host && !fields.file);
   port_.set_enabled(fields.host && !fields.file);
   database_.set_enabled(fields.database || fields.file);
-  database_label_.set_text(fields.file ? "File:" : "Database:");
+  String label(allocator());
+  label.assign(fields.file ? "File" : fields.database_label);
+  label.push_back(':');
+  database_label_.set_text(label.view());
   browse_.set_enabled(fields.file && fs_);
+  login_.set_enabled(fields.windows_login && !fields.file);
+  if (!login_.enabled()) login_.set_selected_index(static_cast<int32_t>(LoginKind::Database));
   user_.set_enabled(fields.login && !fields.file);
   password_.set_enabled(fields.login && !fields.file);
   tls_.set_enabled(fields.tls && !fields.file);
   note_.set_text(password_.enabled() ? "The password is not saved, only kept until a restart." : "");
   if (id_ == 0) user_.set_text(fields.login && !fields.file ? StringView(fields.usual_user) : StringView());
-  encryption_changed();
+  fill_encryption(encryption());
+  say_what_follows();
 }
 
-// Some servers cannot be asked whether they encrypt, so "when the server offers it" comes to no encryption: that is said, for the password goes that way.
-void DatabaseConnectionDialog::encryption_changed() {
+// The list has the strict mode only where it is something of its own; what was chosen stays chosen, or becomes the next best.
+void DatabaseConnectionDialog::fill_encryption(TlsMode chosen) {
   const database::IDatabaseDriver* d = driver();
-  const bool plain = d && d->login_fields().tls && !d->login_fields().tls_negotiated && tls_.selected_index() >= 0 && kTlsModes[tls_.selected_index()] == TlsMode::Prefer;
+  const bool strict = d && d->login_fields().tls_strict;
+  if (chosen == TlsMode::Strict && !strict) chosen = TlsMode::Require;
+  tls_.clear_items();
+  int32_t index = 0;
+  for (uint32_t i = 0; i < sizeof(kTlsModes) / sizeof(kTlsModes[0]); ++i) {
+    if (kTlsModes[i] == TlsMode::Strict && !strict) continue;
+    tls_.add_item(kTlsNames[i]);
+    if (kTlsModes[i] == chosen) index = static_cast<int32_t>(i);
+  }
+  tls_.set_selected_index(index);
+}
+
+TlsMode DatabaseConnectionDialog::encryption() const {
+  const int32_t i = tls_.selected_index();
+  return i >= 0 && static_cast<uint32_t>(i) < sizeof(kTlsModes) / sizeof(kTlsModes[0]) ? kTlsModes[i] : TlsMode::Prefer;
+}
+
+void DatabaseConnectionDialog::encryption_changed() { say_what_follows(); }
+
+// The usual name ("sa") is none of Windows: it goes when a Windows account is chosen, and comes back for an empty box.
+void DatabaseConnectionDialog::login_changed() {
+  if (const database::IDatabaseDriver* d = driver()) {
+    const StringView usual(d->login_fields().usual_user);
+    const bool windows = login_.selected_index() == static_cast<int32_t>(LoginKind::Windows);
+    if (windows && user_.text().equals(usual)) user_.set_text(StringView());
+    else if (!windows && user_.text().empty() && user_.enabled()) user_.set_text(usual);
+  }
+  say_what_follows();
+}
+
+// What is worth knowing about what was chosen.
+// Some servers cannot be asked whether they encrypt, so "when the server offers it" comes to no encryption: that is said, for the password goes that way.
+void DatabaseConnectionDialog::say_what_follows() {
+  const database::IDatabaseDriver* d = driver();
+  const bool plain = d && d->login_fields().tls && !d->login_fields().tls_negotiated && encryption() == TlsMode::Prefer;
+  if (login_.selected_index() == static_cast<int32_t>(LoginKind::Windows)) return set_message("Type the user name as DOMAIN\\name or name@domain.");
   set_message(plain ? StringView("This kind of server cannot say whether it encrypts: the connection will not be encrypted. Choose \"Always\" if the server is set up for it.") : StringView());
 }
 
@@ -260,8 +305,8 @@ bool DatabaseConnectionDialog::collect(DatabaseSource* out) {
   if (server && !parse_port(port_.text(), &out->port)) return fault(port_, "The port is a number from 1 to 65535. Leave it empty for the usual one.");
   if (fields.file && (database.empty() || database[0] != '/')) return fault(database_, "Choose the file of the database.");
   if (fields.login && !fields.file && fields.user_required && user.empty()) return fault(user_, "Type the user name to sign in with.");
-  const int32_t mode = tls_.selected_index();
-  out->tls = fields.tls && mode >= 0 ? kTlsModes[mode] : TlsMode::Prefer;
+  out->tls = fields.tls ? encryption() : TlsMode::Prefer;
+  out->login = fields.windows_login && login_.selected_index() == static_cast<int32_t>(LoginKind::Windows) ? LoginKind::Windows : LoginKind::Database;
   bool ok = out->driver.assign(d->name()) && out->host.assign(server ? host : fields.file ? StringView() : StringView("localhost")) && out->database.assign(database) &&
             out->user.assign(fields.login && !fields.file ? user : StringView()) && out->name.assign(name);
   if (ok && name.empty()) {   // (the host and the database, or the name of the file, say enough)
@@ -301,6 +346,7 @@ void DatabaseConnectionDialog::test_now() {
   }
   options->port = source.port;
   options->tls = source.tls;
+  options->login = source.login;
   options->connect_timeout_ms = options->query_timeout_ms = kTestTimeoutMs;
   trial_ = util::move(options);
   test_.set_enabled(false);

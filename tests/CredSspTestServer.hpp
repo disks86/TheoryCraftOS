@@ -228,6 +228,7 @@ struct CredSspTestServer {
   Bytes mech_list_;                    // SPNEGO: the MechTypeList's DER
   Bytes client_mic_;
 
+ public:
   static Bytes oid_ntlm() { return {0x06, 0x0A, 0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x02, 0x0A}; }
   static Bytes oid_krb5() { return {0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x12, 0x01, 0x02, 0x02}; }
   static Bytes oid_ms_krb5() { return {0x06, 0x09, 0x2A, 0x86, 0x48, 0x82, 0xF7, 0x12, 0x01, 0x02, 0x02}; }
@@ -240,6 +241,8 @@ struct CredSspTestServer {
     if (!mic.empty()) b = cat({b, tlv(0xA3, tlv(0x04, mic))});
     return tlv(0xA1, tlv(0x30, b));
   }
+
+ private:
   // The client's NegTokenResp: its responseToken and mechListMIC.
   bool parse_resp(const Bytes& token, Bytes* response, Bytes* mic) {
     krb_test::Node n;

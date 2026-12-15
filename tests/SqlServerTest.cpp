@@ -35,6 +35,7 @@
 #include "Database/SqlServer/SqlServerDriver.hpp"
 #include "Stream/StreamBase.hpp"
 #include "FakeSqlServer.hpp"
+#include "FakeWindowsLogin.hpp"
 
 using namespace database;
 using database::sqlserver::SqlServerDriver;
@@ -111,6 +112,17 @@ struct FakeTransport final : IDatabaseTransport {
   std::string tls_host;
   TlsFraming framing = TlsFraming::None;
   DbStatus tls_status = DbStatus::Ok;
+  std::string alpn, unique;   // the protocol asked for, and the channel binding of its TLS
+  // The directory of instances: what is asked and answered.
+  std::vector<std::string> asked;
+  int lost = 0;               // datagrams that get no answer before one does
+  std::string directory;      // the answer, whole
+  DbStatus datagram(StringView host, uint16_t port, ConstByteView request, uint32_t, ByteBuffer* reply) override {
+    if (directory.empty()) return DbStatus::NotSupported;
+    asked.push_back(str(host) + ":" + std::to_string(port) + " " + std::string(reinterpret_cast<const char*>(request.data()), request.size()));
+    if (lost-- > 0) return DbStatus::Timeout;
+    return reply->append(ConstByteView(reinterpret_cast<const uint8_t*>(directory.data()), directory.size())) ? DbStatus::Ok : DbStatus::OutOfMemory;
+  }
   size_t piece = ~size_t{0};
   DbStatus open(const Endpoint& e, const TlsProbe* probe, UniquePointer<stream::IStream>* out, bool* encrypted, DbError* error) override {
     const std::string where = str(e.host) + ":" + std::to_string(e.port);
@@ -131,6 +143,8 @@ struct FakeTransport final : IDatabaseTransport {
     ++tls_starts;
     tls_host = str(e.host);
     framing = f;
+    alpn = e.alpn ? e.alpn : "";
+    if (e.tls_unique) CHECK(e.tls_unique->append(ConstByteView(reinterpret_cast<const uint8_t*>(unique.data()), unique.size())));
     if (tls_status != DbStatus::Ok) {
       (*stream)->close();
       if (error) error->set(tls_status, "the handshake failed");
@@ -332,7 +346,7 @@ static void test_login() {
     b.server.login_error = tds::done();
     CHECK(b.connect() == DbStatus::Protocol && !b.db);
     b.server.login_error = tds::hex("ED 0200 0000") + tds::done();
-    CHECK(b.connect() == DbStatus::NotSupported);
+    CHECK(b.connect() == DbStatus::Protocol);   // (a Windows login that nobody started)
     b.server.login_error.clear();
     b.server.protocol = 0x71000001;
     CHECK(b.connect() == DbStatus::NotSupported);
@@ -359,7 +373,8 @@ static void test_login() {
     CHECK(b.connect(o) == DbStatus::InvalidArgument && b.server.logins == 0);
     o = options(b.a);
     o.host.assign("db.test\\SQLEXPRESS");
-    CHECK(b.connect(o) == DbStatus::InvalidArgument);
+    const int before = b.server.prelogins;
+    CHECK(b.connect(o) == DbStatus::NotSupported && b.server.prelogins == before);   // (this transport has no datagrams)
     o.port = 1433;
     CHECK(b.connect(o) == DbStatus::Ok && b.server.instance == "SQLEXPRESS" && b.transport.opened.back() == "db.test:1433" && b.server.login["server"] == "db.test");
     o = options(b.a);
@@ -414,6 +429,253 @@ static void test_encryption() {
   b.server.encryption = 1;
   b.transport.tls_status = DbStatus::TlsFailed;
   CHECK(b.connect() == DbStatus::TlsFailed && b.server.logins == 0 && str(b.error.message.view()) == "the handshake failed");
+}
+
+static void test_strict() {
+  Bench b;
+  b.transport.tls = true;
+  b.server.encryption = 0;   // (whatever it says)
+  b.server.protocol = 0x08000000;
+  ConnectionOptions o = options(b.a);
+  o.tls = TlsMode::Strict;
+  CHECK(b.connect(o) == DbStatus::Ok && b.db->encrypted() && b.transport.tls_starts == 1 && b.transport.framing == TlsFraming::None && b.transport.alpn == "tds/8.0" && b.server.wanted_version == 0x08000000);
+  CHECK(b.db->ping() == DbStatus::Ok);
+  b.db.reset();
+  const int before = b.server.prelogins;
+  b.transport.tls_status = DbStatus::TlsFailed;
+  CHECK(b.connect(o) == DbStatus::TlsFailed && b.server.prelogins == before && str(b.error.message.view()) == "the handshake failed" && str(b.error.detail.view()).find("SQL Server 2022") != std::string::npos);
+  b.transport.tls = false;
+  CHECK(b.connect(o) == DbStatus::TlsFailed && b.server.prelogins == before);
+  ConnectionOptions with_instance(b.a), broken(b.a);
+  CHECK(parse_database_url("sqlserver://sa@db.test%5CSALES/shop", &with_instance) && str(with_instance.host.view()) == "db.test\\SALES" && with_instance.port == 0);
+  CHECK(!parse_database_url("sqlserver://sa@db%5/shop", &broken));
+  ConnectionOptions url(b.a);
+  CHECK(parse_database_url("sqlserver://h?sslmode=strict&login=windows", &url) && url.tls == TlsMode::Strict && url.login == LoginKind::Windows && !parse_database_url("sqlserver://h?login=maybe", &url));
+}
+
+static std::string directory_answer(const std::string& text) { return tds::u8(5) + tds::u16(uint32_t(text.size())) + text; }
+
+static void test_instances() {
+  const std::string sales = "ServerName;DB;InstanceName;SALES;IsClustered;No;Version;16.0.1000.6;np;\\\\DB\\pipe\\MSSQL$SALES\\sql\\query;tcp;49731;;";
+  {
+    Bench b;
+    b.transport.servers["db.test:49731"] = &b.server;
+    b.transport.directory = directory_answer(sales);
+    b.transport.lost = 2;
+    b.server.instance_answer = 0;
+    ConnectionOptions o = options(b.a);
+    o.host.assign("db.test\\Sales");
+    CHECK(b.connect(o) == DbStatus::Ok && b.server.instance == "Sales" && b.transport.opened == std::vector<std::string>({"db.test:49731"}));
+    CHECK(b.transport.asked.size() == 3 && b.transport.asked[0] == std::string("db.test:1434 \x04Sales\0", 20));
+    b.transport.lost = 3;
+    CHECK(b.connect(o) == DbStatus::ConnectFailed && b.transport.asked.size() == 6 && str(b.error.message.view()).find("SQL Server Browser") != std::string::npos);
+    b.transport.lost = 0;
+    b.server.instance_answer = 1;   // somebody else has the port now
+    CHECK(b.connect(o) == DbStatus::ConnectFailed && str(b.error.message.view()).find("another instance") == 0);
+    b.server.instance_answer = 0;
+    // The one without a name goes by a name too, and a port that is given needs nobody to be asked.
+    const size_t asked = b.transport.asked.size();
+    o.host.assign("db.test\\mssqlserver");
+    CHECK(b.connect(o) == DbStatus::Ok && b.server.instance.empty() && b.transport.opened.back() == "db.test:1433");
+    o.host.assign("db.test\\Sales");
+    o.port = 1433;
+    CHECK(b.connect(o) == DbStatus::Ok && b.transport.opened.back() == "db.test:1433" && b.transport.asked.size() == asked);
+    o.port = 0;
+    o.host.assign(("db.test\\" + std::string(33, 'x')).c_str());
+    CHECK(b.connect(o) == DbStatus::InvalidArgument);
+  }
+  const struct {
+    std::string answer;
+    DbStatus status;
+  } cases[] = {
+      {directory_answer("ServerName;DB;InstanceName;SALES;IsClustered;No;Version;16.0;np;x;;"), DbStatus::ConnectFailed},
+      {directory_answer("ServerName;DB;InstanceName;OTHER;tcp;1433;;"), DbStatus::Protocol},
+      {directory_answer("InstanceName;SALES;tcp;70000;;"), DbStatus::Protocol},
+      {directory_answer("InstanceName;SALES;tcp;x;;"), DbStatus::Protocol},
+      {directory_answer("InstanceName;SALES;;tcp;1433;;"), DbStatus::ConnectFailed},   // (of another instance)
+      {directory_answer(""), DbStatus::Protocol},
+      {"\x05", DbStatus::Protocol},
+      {"\x06" + directory_answer(sales).substr(1), DbStatus::Protocol},
+      {directory_answer(sales).substr(0, 40), DbStatus::Protocol},
+      {directory_answer("InstanceName;SALES;tcp;1433"), DbStatus::Ok},
+  };
+  for (const auto& c : cases) {
+    Bench b;
+    b.transport.directory = c.answer;
+    ConnectionOptions o = options(b.a);
+    o.host.assign("db.test\\SALES");
+    const DbStatus status = b.connect(o);
+    if (status != c.status) printf("   \"%s\": %s\n", c.answer.c_str(), db_status_name(status));
+    CHECK(status == c.status);
+  }
+  Bench b;
+  ConnectionOptions o = options(b.a);
+  o.host.assign("db.test\\SALES");
+  o.connect_timeout_ms = 1;
+  const std::string good = directory_answer(sales);
+  for (size_t i = 0; i < good.size(); ++i)
+    for (int bit = 0; bit < 8; bit += 3) {
+      b.transport.directory = good;
+      b.transport.directory[i] ^= char(1 << bit);
+      (void)b.connect(o);
+    }
+}
+
+static uint64_t domain_clock(void*) { return (1700000000ull + 11644473600ull) * 10000000ull; }
+
+// A domain, a SQL Server in it, and the driver with what Windows logins need.
+struct WindowsBench {
+  TestAllocator a;
+  krb_test::TestDomain domain;
+  krb_test::TestAcceptor acceptor;
+  krb_test::ScriptRandom random;
+  FakeWindowsLogin login;
+  FakeSqlServer server;
+  FakeTransport transport{a};
+  SqlServerDriver driver{a, sqlserver::WindowsServices{&random, &domain.transport, domain_clock, nullptr}};
+  UniquePointer<IConnection> db;
+  DbError error{a};
+  ConnectionOptions o{a};
+  explicit WindowsBench(const char* service = "MSSQLSvc/db.corp.example.com:1433") {
+    acceptor.service_key = krb_test::make_key(18, domain.kdc.random);
+    if (*service) domain.kdc.services[service] = acceptor.service_key;
+    login.kerberos = &acceptor;
+    server.windows = [this](const Bytes& token, Bytes* reply, bool* accepted) {
+      const FakeWindowsLogin::Ends e = login.take(token, reply);
+      *accepted = e == FakeWindowsLogin::Ends::Accepted;
+      return e == FakeWindowsLogin::Ends::Goes;
+    };
+    for (const char* host : {"db.corp.example.com", "db", "10.0.0.2"}) transport.servers[std::string(host) + ":1433"] = &server;
+    o.driver.assign("sqlserver");
+    o.host.assign("db.corp.example.com");
+    o.user.assign("CORP\\alice");
+    o.password.assign("S3cret!");
+  }
+  ~WindowsBench() {
+    for (const std::string& c : server.complaints) printf("FAILED: the server complains: %s\n", c.c_str()), ++g_failed;
+  }
+  DbStatus connect() {
+    const DbStatus status = driver.connect(o, transport, &db, &error);
+    if (!login.why.empty()) printf("   (the server: %s)\n", login.why.c_str());
+    return status;
+  }
+  std::string said() { return str(error.message.view()); }
+};
+
+static void test_windows_login() {
+  {   // Kerberos: the first token is the only one, and the proof comes with the end of the login
+    WindowsBench b;
+    CHECK(b.connect() == DbStatus::Ok && b.login.used_kerberos && b.login.tokens == 1 && b.server.sspi_messages == 0 && b.acceptor.client == "alice" && b.domain.kdc.last_service == "MSSQLSvc/db.corp.example.com:1433");
+    CHECK(b.db && b.db->ping() == DbStatus::Ok && b.server.login_raw.find(tds::wide("S3cret!")) == std::string::npos);
+  }
+  for (const char* user : {"alice@corp.example.com", "corp.example.com\\alice", "alice"}) {   // the other ways to write it; the last needs to be told
+    WindowsBench b;
+    b.o.user.assign(user);
+    b.o.login = LoginKind::Windows;
+    CHECK(b.connect() == DbStatus::Ok && b.login.used_kerberos);
+  }
+  {   // signatures of the list of mechanisms, when they are asked for or sent
+    WindowsBench b;
+    b.login.request_mic = true;
+    CHECK(b.connect() == DbStatus::Ok && b.login.client_mic && b.server.sspi_messages == 1);
+    WindowsBench c;
+    c.login.server_mic = true;
+    CHECK(c.connect() == DbStatus::Ok && c.login.client_mic);
+    WindowsBench d;
+    d.login.server_mic = d.login.damage_mic = true;
+    CHECK(d.connect() == DbStatus::AuthFailed && !d.db && d.said() == "the server could not prove that it is the right one");
+  }
+  {   // a short name, and a service that is registered without its port
+    WindowsBench b;
+    b.o.host.assign("db");
+    b.o.user.assign("alice@corp.example.com");
+    b.o.login = LoginKind::Windows;
+    CHECK(b.connect() == DbStatus::Ok && b.login.used_kerberos && b.domain.kdc.last_service == "MSSQLSvc/db.corp.example.com:1433");
+    WindowsBench c("MSSQLSvc/db.corp.example.com");
+    CHECK(c.connect() == DbStatus::Ok && c.login.used_kerberos && c.domain.kdc.last_service == "MSSQLSvc/db.corp.example.com");
+  }
+  {   // the domain refuses: the server is not even asked
+    WindowsBench b;
+    b.o.password.assign("wrong");
+    CHECK(b.connect() == DbStatus::AuthFailed && b.server.logins == 0 && b.said() == "the Windows domain refused the password");
+    b.o.user.assign("CORP\\nobody");
+    CHECK(b.connect() == DbStatus::AuthFailed && b.server.logins == 0 && b.said() == "the Windows domain does not know this user");
+    b.o.user.assign("CORP\\");
+    CHECK(b.connect() == DbStatus::InvalidArgument);
+  }
+  {   // the server cannot use the ticket
+    WindowsBench b;
+    b.acceptor.error_code = 41;
+    CHECK(b.connect() == DbStatus::AuthFailed && b.said().find("service principal name") != std::string::npos);
+  }
+  {   // NTLM: no service known to the domain, no KDC, an address, an account of the server's machine
+    WindowsBench b("");
+    CHECK(b.connect() == DbStatus::Ok && !b.login.used_kerberos && !b.login.used_spnego && b.login.tokens == 2 && b.server.sspi_messages == 1);
+    WindowsBench c;
+    c.domain.transport.kdcs.clear();
+    CHECK(c.connect() == DbStatus::Ok && !c.login.used_kerberos);
+    WindowsBench d;
+    d.o.host.assign("10.0.0.2");
+    d.login.service = "MSSQLSvc/10.0.0.2:1433";
+    CHECK(d.connect() == DbStatus::Ok && !d.login.used_kerberos && d.domain.transport.log.empty());
+    WindowsBench e;
+    e.o.user.assign("DB\\alice");
+    e.login.domain = "DB";
+    CHECK(e.connect() == DbStatus::Ok && !e.login.used_kerberos && e.domain.transport.log.empty());
+    WindowsBench f("");
+    f.login.no_time = true;   // an old server
+    CHECK(f.connect() == DbStatus::Ok);
+    WindowsBench g("");
+    g.login.password = "another";
+    CHECK(g.connect() == DbStatus::AuthFailed && !g.db && g.said().find("Login failed. The login is from an untrusted domain") == 0 && g.login.why == "the password");
+  }
+  {   // NTLM inside SPNEGO, when the server would have that
+    WindowsBench b;
+    b.login.pick_ntlm = true;
+    CHECK(b.connect() == DbStatus::Ok && b.login.used_spnego && !b.login.used_kerberos && b.login.client_mic && b.server.sspi_messages == 2);
+    WindowsBench c;
+    c.login.pick_ntlm = c.login.damage_mic = true;
+    CHECK(c.connect() == DbStatus::AuthFailed && !c.db && c.said() == "the server's part of the Windows login is not genuine");
+  }
+  for (const bool kerberos : {true, false}) {   // both are tied to the TLS connection
+    WindowsBench b(kerberos ? "MSSQLSvc/db.corp.example.com:1433" : "");
+    b.transport.tls = true;
+    b.transport.unique = "finished-12b";
+    b.server.encryption = 1;
+    b.login.tls_unique.assign(b.transport.unique.begin(), b.transport.unique.end());
+    CHECK(b.connect() == DbStatus::Ok && b.login.used_kerberos == kerberos);
+  }
+  {   // what the driver offers; without random numbers there are no such logins
+    TestAllocator a;
+    WindowsBench b;
+    CHECK(b.driver.login_fields().windows_login && b.driver.login_fields().tls_strict && !SqlServerDriver(a).login_fields().windows_login);
+    Bench plain;
+    ConnectionOptions o = options(plain.a);
+    o.user.assign("CORP\\alice");
+    CHECK(plain.connect(o) == DbStatus::NotSupported && plain.server.logins == 0);
+  }
+  // Damaged and cut tokens of the server, in all three kinds of login.
+  for (int kind = 0; kind < 3; ++kind)
+    for (int damaged = 0; damaged < 2; ++damaged)
+      for (size_t at = 0; at < 400; at += 3) {
+        WindowsBench b(kind == 1 ? "" : "MSSQLSvc/db.corp.example.com:1433");
+        b.login.pick_ntlm = kind == 2;
+        int number = 0;
+        bool reached = false;
+        b.server.windows = [&](const Bytes& token, Bytes* reply, bool* accepted) {
+          const FakeWindowsLogin::Ends e = b.login.take(token, reply);
+          if (number++ == damaged && at < reply->size()) {
+            reached = true;
+            if (at % 2) reply->resize(at);
+            else (*reply)[at] ^= char(1 << (at % 7));
+          }
+          *accepted = e == FakeWindowsLogin::Ends::Accepted;
+          return e == FakeWindowsLogin::Ends::Goes;
+        };
+        (void)b.driver.connect(b.o, b.transport, &b.db, &b.error);
+        b.server.complaints.clear();
+        if (!reached) break;
+      }
 }
 
 static void test_routing() {
@@ -1254,6 +1516,9 @@ int main() {
   test_floats();
   test_login();
   test_encryption();
+  test_strict();
+  test_instances();
+  test_windows_login();
   test_routing();
   test_types();
   test_batches();

@@ -109,7 +109,7 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
   const bool file = out->driver.view() == StringView("sqlite");
   if (file ? !host.empty() || path.empty() : host.empty()) [[unlikely]]
     return fail(error, file ? "the URL of a file needs three slashes and its path (sqlite:///Desktop/Documents/app.db)" : "the URL needs a host");
-  out->host.assign(host);
+  if (!unescape(host, &out->host)) [[unlikely]] return fail(error, "bad escape in the host");   // (server%5Cinstance)
   if (!unescape(path, &out->database)) [[unlikely]] return fail(error, "bad escape in the database name");
   if (file && !out->database.insert(0, "/")) [[unlikely]] return fail(error, "out of memory");
 

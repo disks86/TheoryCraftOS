@@ -28,7 +28,7 @@ namespace database::sqlserver {
 
 // What both sides know about a session. The server changes it in its answers.
 struct Session {
-  explicit Session(allocators::IAllocator& allocator) : database(allocator), version(allocator), route_host(allocator) {}
+  explicit Session(allocators::IAllocator& allocator) : database(allocator), version(allocator), route_host(allocator), sspi(allocator) {}
 
   bool logged_in = false;
   uint32_t protocol = 0;       // the version of TDS the server chose
@@ -39,6 +39,7 @@ struct Session {
   String database, version;
   String route_host;           // connect there instead (Azure)
   uint16_t route_port = 0;
+  ByteBuffer sspi;             // the server's part of a Windows login, to be answered
 };
 
 class AnswerReader {

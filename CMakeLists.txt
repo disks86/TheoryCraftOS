@@ -764,6 +764,7 @@ add_executable(BOOTX64
   src/Database/SqlServer/TdsChannel.cpp
   src/Database/SqlServer/TdsText.cpp
   src/Database/SqlServer/TdsTypes.cpp
+  src/Database/SqlServer/WindowsSignIn.cpp
   src/Math/Vector.hpp
   src/Math/Matrix.hpp
   src/Hardware/Bus/Pci/LegacyPciBus.cpp

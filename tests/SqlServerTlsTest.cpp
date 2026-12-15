@@ -24,6 +24,7 @@
 #include "Database/Net/NetworkTransport.hpp"
 #include "Database/SqlServer/SqlServerDriver.hpp"
 #include "FakeSqlServer.hpp"
+#include "FakeWindowsLogin.hpp"
 #include "NetworkHarness.hpp"
 #include "OpenConnectTestTls.hpp"
 
@@ -56,6 +57,7 @@ struct Front {
   std::unique_ptr<octest::TlsServer> tls;
   size_t packet = 4096;        // the size of the packets that carry its side of the handshake
   uint8_t packet_type = 0x12;
+  bool strict = false;         // TLS comes first (TDS 8)
   bool nonsense = false;       // answers the handshake with something else
   size_t fed = 0, taken = 0;
   std::string wire;            // still to be sent
@@ -92,7 +94,15 @@ struct Front {
     if (!server.conn) return;
     const std::string fresh = server.received.substr(fed);
     fed = server.received.size();
-    if (!fresh.empty() && fake.prelogins == 0) {
+    if (strict && !tls) tls = std::make_unique<octest::TlsServer>(random, certificate, key);
+    if (strict && !fresh.empty()) {
+      const bool before = tls->established();
+      tls->receive(ConstByteView(reinterpret_cast<const uint8_t*>(fresh.data()), fresh.size()));
+      if (!before) {
+        const octest::Bytes reply = tls->take_output();
+        wire.append(reinterpret_cast<const char*>(reply.data()), reply.size());
+      }
+    } else if (!fresh.empty() && fake.prelogins == 0) {
       fake.feed(reinterpret_cast<const uint8_t*>(fresh.data()), fresh.size());
       if (fake.prelogins && fake.encryption != 2) tls = std::make_unique<octest::TlsServer>(random, certificate, key);
     } else if (!fresh.empty() && !tls) {
@@ -220,6 +230,50 @@ int main() {
     CHECK(by_address == DbStatus::Ok && db && db->encrypted() && fake.logins == 1);
     db.reset();
     lan.step(50);
+    // Strict: TLS from the first byte, with a certificate that is checked.
+    front.strict = true;
+    o.tls = TlsMode::Strict;
+    front.renew();
+    fake.encryption = 0;
+    fake.protocol = 0x08000000;
+    const DbStatus strict = driver.connect(o, transport, &db, &error);
+    if (strict != DbStatus::Ok) printf("   strict: %s: %s\n", db_status_name(strict), error.message.c_str());
+    CHECK(strict == DbStatus::Ok && db && db->encrypted() && fake.logins == 1 && fake.wanted_version == 0x08000000 && uint8_t(server.received[0]) == 0x16 && db->ping() == DbStatus::Ok);
+    db.reset();
+    lan.step(50);
+    front.certificate = certificate;   // (for another host)
+    front.renew();
+    CHECK(driver.connect(o, transport, &db, &error) == DbStatus::TlsFailed && !db && fake.prelogins == 0);
+    lan.step(50);
+    // A Windows login is bound to the connection: the server compares it with the Finished message that it got.
+    front.certificate = with_address;
+    for (const bool first : {true, false}) {
+      front.strict = first;
+      fake.encryption = 1;
+      front.renew();
+      if (first) fake.protocol = 0x08000000;
+      FakeWindowsLogin login;
+      login.service = "MSSQLSvc/10.0.0.2:1433";
+      fake.windows = [&](const tds::Bytes& token, tds::Bytes* reply, bool* accepted) {
+        login.tls_unique = front.tls->client_finished;
+        const FakeWindowsLogin::Ends e = login.take(token, reply);
+        *accepted = e == FakeWindowsLogin::Ends::Accepted;
+        return e == FakeWindowsLogin::Ends::Goes;
+      };
+      sqlserver::SqlServerDriver windows(a, sqlserver::WindowsServices{&client_random, nullptr, nullptr, nullptr});
+      o.tls = first ? TlsMode::Strict : TlsMode::Require;
+      o.user.assign("CORP\\alice");
+      o.password.assign("S3cret!");
+      const DbStatus bound = windows.connect(o, transport, &db, &error);
+      if (bound != DbStatus::Ok) printf("   bound: %s: %s (%s)\n", db_status_name(bound), error.message.c_str(), login.why.c_str());
+      CHECK(bound == DbStatus::Ok && db && login.tls_unique.size() == 12 && login.tokens == 2 && fake.complaints.empty());
+      db.reset();
+      lan.step(50);
+      fake.windows = nullptr;
+    }
+    front.strict = false;
+    o.user.assign("sa");
+    o.password.assign("s3cr\xC3\xA9t");
     // No TLS after all; and a server that answers the handshake with something else.
     front.renew();
     o.tls = TlsMode::RequireUnverified;

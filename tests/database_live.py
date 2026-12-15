@@ -21,7 +21,7 @@ def build(work):
     tool = os.path.join(work, 'DatabaseLive')
     g = lambda p: sorted(glob.glob(os.path.join(ROOT, 'src', p)))
     sources = [os.path.join(ROOT, 'tests', f) for f in ('DatabaseLive.cpp', 'KernelStubs.cpp')]
-    for p in ('Kernel/Sync.cpp', 'Math/FloatMath.cpp', 'Database/*.cpp', 'Database/Postgres/*.cpp', 'Database/MySql/*.cpp', 'Database/SqlServer/*.cpp', 'Database/Redis/*.cpp',
+    for p in ('Kernel/Sync.cpp', 'Math/FloatMath.cpp', 'Database/*.cpp', 'Database/Postgres/*.cpp', 'Database/MySql/*.cpp', 'Database/SqlServer/*.cpp', 'Network/Kerberos/*.cpp', 'Network/Smb/Ntlm.cpp', 'Database/Redis/*.cpp',
               'Database/Mongo/*.cpp', 'Database/Sqlite/*.cpp', 'Database/Net/*.cpp', 'Dom/LegacyEncodings.cpp', 'Dom/Entities.cpp', 'Script/Number.cpp', 'Stream/StreamStatus.cpp',
               'Stream/Tcp/TcpStream.cpp', 'Async/Executor.cpp', 'FileSystem/FileSystemTypes.cpp', 'Network/ServerNetwork.cpp', 'Network/Checksum.cpp', 'Network/NetworkStack.cpp', 'Network/NetworkStackIpv6.cpp', 'Network/EgressQueue.cpp',
               'Network/NetworkStackSet.cpp', 'Network/PhysicalRoute.cpp', 'Network/Ip/*.cpp', 'Network/Link/*.cpp', 'Network/Udp/*.cpp', 'Network/Tcp/*.cpp', 'Network/Dhcp/*.cpp', 'Network/Dns/*.cpp', 'Network/Tls/TlsSocket.cpp', 'Network/Tls/TlsKeys.cpp',
@@ -107,7 +107,7 @@ def start_sqlserver(d, run):
     if not os.path.exists(m + '/opt/mssql/bin/sqlservr'): return None
     os.mkdir(run + '/mssql')
     for f in ('srv.pem', 'srv.key'): shutil.copy(f'{run}/{f}', run + '/mssql/' + f)
-    open(run + '/mssql/mssql.conf', 'w').write('[network]\ntlscert = /var/opt/mssql/srv.pem\ntlskey = /var/opt/mssql/srv.key\ntlsprotocols = 1.2\n[telemetry]\ncustomerfeedback = false\n')
+    open(run + '/mssql/mssql.conf', 'w').write('[network]\ntlscert = /var/opt/mssql/srv.pem\ntlskey = /var/opt/mssql/srv.key\ntlsprotocols = 1.2,1.3\n[telemetry]\ncustomerfeedback = false\n')
     # It wants to be in /opt and to write to /var/opt: it gets its own view of the file system, where it can write nothing else, and no name lookups (so no usage reports).
     env = dict(ACCEPT_EULA='Y', MSSQL_PID='Developer', MSSQL_SA_PASSWORD=PW, MSSQL_TCP_PORT=str(PORTS['sqlserver']), MSSQL_IP_ADDRESS='127.0.0.1', MSSQL_MEMORY_LIMIT_MB='3000', PATH='/usr/bin:/bin', HOME='/var/opt/mssql',
                LD_LIBRARY_PATH='/opt/mssql/lib:' + m + '/usr/lib/x86_64-linux-gnu')

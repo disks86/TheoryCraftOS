@@ -82,6 +82,7 @@ DbStatus AnswerReader::read(StringView sql, DbResultList* all, UniquePointer<IRe
     error_.set(DbStatus::Cancelled, "the statement was cancelled");
     return DbStatus::Cancelled;
   }
+  if (!done_ && !failed_ && !session_.logged_in && session_.sspi.size() != 0) return DbStatus::Ok;   // (a login that goes on)
   if (!done_) [[unlikely]] {
     broken_ = true;
     if (!failed_) error_.set(DbStatus::Protocol, "the server's answer has no end");
@@ -130,7 +131,10 @@ void AnswerReader::read_tokens() {
       case token::kReturnValue: read_return_value(); break;
       case token::kTableName: case token::kColumnInfo: case token::kOrder: in_.skip(in_.get16()); break;   // which tables the columns are from, and the order of the rows
       case token::kSessionState: case token::kFederatedInfo: in_.skip(in_.get32()); break;
-      case token::kSspi: in_.fail(DbStatus::NotSupported, "the server wants a Windows login, which is not supported"); break;
+      case token::kSspi:
+        session_.sspi.clear();
+        in_.append_to(&session_.sspi, in_.get16());
+        break;
       default: in_.fail_protocol("the server sent something that this driver does not know"); break;
     }
   }

@@ -21,12 +21,13 @@
 #include "Database/IDatabaseTransport.hpp"
 #include "Database/ConnectionOptions.hpp"
 #include "Database/SqlServer/TdsAnswer.hpp"
+#include "Database/SqlServer/WindowsSignIn.hpp"
 
 namespace database::sqlserver {
 
 // A session with Microsoft SQL Server or Azure SQL, over TDS 7.4 (older servers answer with 7.3, which is the same for what is used here). Logs in with a
-// user and password of SQL Server's own (Windows and Entra logins are not supported). When the connection is to be encrypted all of it is, from before
-// the login; what TLS cannot be had for is as TlsMode says. Azure may send a client on to another server, which is followed.
+// user and password of SQL Server's own or of Windows (Entra logins are not supported). When the connection is to be encrypted all of it is, from before
+// the login, and with TlsMode::Strict from the first byte (TDS 8); what TLS cannot be had for is as TlsMode says. Azure may send a client on to another server, which is followed.
 //
 // SQL without parameters goes to the server as a batch, SQL with parameters as a call of sp_executesql with the values as typed parameters (bigint, bit,
 // float, nvarchar, varbinary), so they never become part of the SQL. Two things follow from the latter: a temporary table it makes is gone when it ends,
@@ -39,8 +40,10 @@ class SqlServerConnection final : public IConnection {
   static constexpr uint32_t kMaxRoutes = 10;        // how often a login may be sent on to another server
   static constexpr uint32_t kMaxParameters = 2098;  // 2100 with the two that sp_executesql has itself
 
-  // Connects through `transport` and logs in.
-  static DbStatus connect(allocators::IAllocator& allocator, const ConnectionOptions& options, IDatabaseTransport& transport, UniquePointer<IConnection>* connection, DbError* error);
+  static constexpr uint32_t kBrowserTries = 3;      // how often the directory of instances is asked (a datagram can be lost)
+
+  // Connects through `transport` and logs in; with `windows` (which must outlive the call) the user is one of Windows.
+  static DbStatus connect(allocators::IAllocator& allocator, const ConnectionOptions& options, IDatabaseTransport& transport, const WindowsServices* windows, UniquePointer<IConnection>* connection, DbError* error);
 
   SqlServerConnection(allocators::IAllocator& allocator, const ConnectionOptions& options, UniquePointer<stream::IStream> stream);
   ~SqlServerConnection();
@@ -82,9 +85,11 @@ class SqlServerConnection final : public IConnection {
 
  private:
   // --- Logging in (SqlServerLogin.cpp)
-  DbStatus prelogin(const ConnectionOptions& options, StringView instance, bool can_encrypt, bool* start_tls);
-  DbStatus login(const ConnectionOptions& options, StringView host);
-  DbStatus start_tls(IDatabaseTransport& transport, const Endpoint& endpoint);
+  // `*other_instance`: the server is not the instance that was named.
+  DbStatus prelogin(const ConnectionOptions& options, StringView instance, bool can_encrypt, bool* start_tls, bool* other_instance);
+  DbStatus login(const ConnectionOptions& options, const Endpoint& endpoint, const WindowsServices* windows);
+  DbStatus read_login_answer(const ConnectionOptions& options);
+  DbStatus start_tls(IDatabaseTransport& transport, const Endpoint& endpoint, TlsFraming framing);
   void ask_edition();
 
   // Runs SQL and gives the last result to `last` or all to `all`.

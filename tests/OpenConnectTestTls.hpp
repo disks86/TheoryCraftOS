@@ -286,6 +286,8 @@ class TlsServer {
     memcpy(key_, private_key, 32);
   }
 
+  Bytes client_finished;              // the verify_data of the client's Finished ("tls-unique" of a full handshake, RFC 5929 3)
+
   // Bytes read from TCP. False once the connection has failed (failure() says why; the fatal alert is in take_output()).
   bool receive(ConstByteView bytes) {
     if (state_ == St::Failed) return false;
@@ -701,6 +703,7 @@ class TlsServer {
     const Bytes master(master_, master_ + 48);
     const Bytes expected = prf12(HashKind::Sha256, master, "client finished", digest(HashKind::Sha256, transcript_), 12);
     if (message.size() != 16 || !crypto::equal_constant_time(message.data() + 4, expected.data(), 12)) return fail(kAlertDecryptError, "client Finished does not verify");
+    client_finished.assign(message.begin() + 4, message.end());
     append(transcript_, message);
     if (resumed_) {   // (our Finished came first)
       state_ = St::Open;

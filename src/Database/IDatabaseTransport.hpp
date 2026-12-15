@@ -37,6 +37,7 @@ struct Endpoint {
   uint32_t timeout_ms = 10000;   // for connecting and for the TLS handshake
   TlsMode tls = TlsMode::Prefer;
   const char* alpn = nullptr;    // the application protocol to name in the TLS handshake ("tds/8.0"), for servers that want one
+  ByteBuffer* tls_unique = nullptr;   // gets the connection's "tls-unique" channel binding (RFC 5929) from start_tls(); stays empty when there is none (TLS 1.3)
 };
 
 // How a protocol asks for TLS before anything else is said: the bytes it sends in the clear, and the one byte of the answer that means "yes,

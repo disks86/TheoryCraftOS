@@ -138,6 +138,10 @@ DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framin
     kernel::sleep_us(200);
   }
   if (framed) framed->finish_handshake();
+  if (endpoint.tls_unique) {
+    endpoint.tls_unique->clear();
+    if (!endpoint.tls_unique->append(secure->tls_unique())) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  }
   *line = util::move(secure);
   return DbStatus::Ok;
 }

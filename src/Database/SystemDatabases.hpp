@@ -25,6 +25,7 @@
 #include "Database/Redis/RedisDriver.hpp"
 #include "Database/SqlServer/SqlServerDriver.hpp"
 #include "Database/Sqlite/SqliteDriver.hpp"
+#include "Network/Kerberos/ServerKdcTransport.hpp"
 
 namespace database {
 
@@ -39,7 +40,7 @@ namespace database {
 class SystemDatabases {
  public:
   SystemDatabases(allocators::IAllocator& allocator, network::IServerNetwork& network, crypto::IRandom* random, const network::TlsConfig* tls = nullptr)
-      : transport_(network, allocator, tls), postgres_(allocator, random), mysql_(allocator, random), sql_server_(allocator), sqlite_(allocator, nullptr),
+      : transport_(network, allocator, tls), postgres_(allocator, random), mysql_(allocator, random), kdc_(network), sql_server_(allocator, sqlserver::WindowsServices{random, &kdc_, nullptr, nullptr}), sqlite_(allocator, nullptr),
         mongo_(allocator, random), redis_(allocator), manager_(allocator, &transport_) {
     manager_.add_driver(&postgres_);
     manager_.add_driver(&mysql_);
@@ -53,12 +54,15 @@ class SystemDatabases {
 
   DatabaseManager& manager() { return manager_; }
   NetworkTransport& transport() { return transport_; }
+  // The time as a Windows FILETIME, for logins with Windows accounts.
+  void set_clock(uint64_t (*filetime)(void* context), void* context) { sql_server_.set_clock(filetime, context); }
   void set_file_system(filesystem::IFileSystem* files) { sqlite_.set_file_system(files); }
 
  private:
   NetworkTransport transport_;
   postgres::PostgresDriver postgres_;
   mysql::MySqlDriver mysql_;
+  network::kerberos::ServerKdcTransport kdc_;   // (for logins with Windows accounts)
   sqlserver::SqlServerDriver sql_server_;
   sqlite::SqliteDriver sqlite_;
   mongo::MongoDriver mongo_;

@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// A network stack for host tests that talks to the real network through the operating system's sockets (TCP only): lets the code that takes
+// A network stack for host tests that talks to the real network through the operating system's sockets (TCP, and UDP over IPv4): lets the code that takes
 // an INetworkStack run against real servers such as `openssl s_server`. Not used by the kernel.
 #pragma once
 #include <arpa/inet.h>
@@ -138,7 +138,48 @@ struct PosixResolver final : IDnsResolver {
   uint32_t cache_size() const override { return 0; }
 };
 
-// Only tcp_open(), dns() and now_ms() do anything.
+struct PosixUdpSocket final : IUdpSocket {
+  int fd = -1;
+  explicit PosixUdpSocket(uint16_t port) {
+    fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) close();
+  }
+  ~PosixUdpSocket() { close(); }
+  uint16_t local_port() const override {
+    sockaddr_in a{};
+    socklen_t l = sizeof a;
+    return fd >= 0 && getsockname(fd, reinterpret_cast<sockaddr*>(&a), &l) == 0 ? ntohs(a.sin_port) : 0;
+  }
+  bool send_to(Ipv4Address to, uint16_t port, ConstByteView data) override {
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons(port);
+    memcpy(&a.sin_addr, to.octets, 4);
+    return fd >= 0 && ::sendto(fd, data.data(), data.size(), 0, reinterpret_cast<sockaddr*>(&a), sizeof a) == static_cast<ssize_t>(data.size());
+  }
+  bool receive_from(ByteView buffer, Ipv4Address* from, uint16_t* from_port, uint32_t* length) override {
+    sockaddr_in a{};
+    socklen_t l = sizeof a;
+    const ssize_t n = fd < 0 ? -1 : ::recvfrom(fd, buffer.data(), buffer.size(), MSG_TRUNC, reinterpret_cast<sockaddr*>(&a), &l);
+    if (n < 0) return false;
+    if (from) memcpy(from->octets, &a.sin_addr, 4);
+    if (from_port) *from_port = ntohs(a.sin_port);
+    if (length) *length = static_cast<uint32_t>(n);
+    return true;
+  }
+  uint32_t pending() const override {
+    pollfd p{fd, POLLIN, 0};
+    return fd >= 0 && ::poll(&p, 1, 0) > 0;
+  }
+  void close() override { if (fd >= 0) ::close(fd); fd = -1; }
+};
+
+// Only tcp_open(), udp_open(), dns() and now_ms() do anything.
 struct PosixNetworkStack final : INetworkStack {
   kernel::RecursiveMutex m;
   allocators::IAllocator& allocator;
@@ -160,7 +201,10 @@ struct PosixNetworkStack final : INetworkStack {
   }
   IDnsResolver& dns() override { return resolver; }
   bool ping(Ipv4Address, uint32_t, uint32_t*) override { return false; }
-  SharedPointer<IUdpSocket> udp_open(uint16_t) override { return SharedPointer<IUdpSocket>(); }
+  SharedPointer<IUdpSocket> udp_open(uint16_t port) override {
+    SharedPointer<PosixUdpSocket> s = SharedPointer<PosixUdpSocket>::make(allocator, port);
+    return s && s->fd >= 0 ? SharedPointer<IUdpSocket>(s) : SharedPointer<IUdpSocket>();
+  }
   SharedPointer<ITcpSocket> tcp_open() override { return SharedPointer<ITcpSocket>::make_as<PosixTcpSocket>(allocator); }
 };
 
