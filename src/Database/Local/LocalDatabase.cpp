@@ -307,6 +307,104 @@ DbStatus LocalConnection::execute(StringView sql, ArrayView<const DbParam> param
   return DbStatus::Ok;
 }
 
+// --- What there is in the database
+
+DbCatalogShape LocalConnection::catalog_shape() const {
+  static constexpr DbObjectKind kObjects[] = {DbObjectKind::Table};
+  static constexpr DbObjectKind kParts[] = {DbObjectKind::Column};
+  DbCatalogShape shape;
+  shape.objects = ArrayView<const DbObjectKind>(kObjects, 1);
+  shape.table_parts = ArrayView<const DbObjectKind>(kParts, 1);
+  return shape;
+}
+
+DbStatus LocalConnection::describe(StringView table, UniquePointer<IResultSet>* rows) {
+  String sql(allocator_);
+  if (!sql.append("DESCRIBE ") || !append_identifier(&sql, SqlDialect::Standard, table)) [[unlikely]] return no_memory();
+  return execute(sql.view(), ArrayView<const DbParam>(), rows);
+}
+
+DbStatus LocalConnection::list_objects(DbObjectKind kind, const DbScope& scope, DbObjectList* out) {
+  out->clear();
+  UniquePointer<IResultSet> rows;
+  if (kind == DbObjectKind::Table) {
+    const DbStatus status = execute("SHOW TABLES", ArrayView<const DbParam>(), &rows);
+    if (status != DbStatus::Ok) [[unlikely]] return status;
+    for (uint64_t r = 0; r < rows->row_count(); ++r) {
+      const StringView name = rows->text(r, 0);
+      uint64_t at = out->count();
+      DbObject table(allocator_);
+      table.kind = kind;
+      int64_t total = 0;
+      rows->get_int(r, 2, &total);
+      if (!table.name.assign(name) || !table.detail.append_uint(static_cast<uint64_t>(total)) || !table.detail.append(total == 1 ? " row" : " rows") || !out->push_back(util::move(table))) [[unlikely]]
+        return no_memory();
+      for (; at > 0 && (*out)[at].name.view() < (*out)[at - 1].name.view(); --at) {   // (they come in the order they were made)
+        DbObject later(util::move((*out)[at - 1]));
+        (*out)[at - 1] = util::move((*out)[at]);
+        (*out)[at] = util::move(later);
+      }
+    }
+    return DbStatus::Ok;
+  }
+  if (kind == DbObjectKind::Column) {
+    const DbStatus status = describe(scope.object, &rows);
+    if (status != DbStatus::Ok) return status;
+    for (uint64_t r = 0; r < rows->row_count(); ++r) {
+      DbObject column(allocator_);
+      bool flag = false;
+      column.kind = kind;
+      column.nullable = !(rows->get_bool(r, 2, &flag) && flag);
+      column.primary_key = rows->get_bool(r, 3, &flag) && flag;
+      if (!column.name.assign(rows->text(r, 0)) || !column.detail.assign(rows->text(r, 1)) || !out->push_back(util::move(column))) [[unlikely]] return no_memory();
+    }
+    return DbStatus::Ok;
+  }
+  error_.set(DbStatus::NotSupported, "the system database has only tables and columns");
+  return DbStatus::NotSupported;
+}
+
+DbStatus LocalConnection::object_definition(DbObjectKind kind, const DbScope& scope, String* out) {
+  out->clear();
+  if (kind != DbObjectKind::Table) {
+    error_.set(DbStatus::NotSupported, "the system database has only tables and columns");
+    return DbStatus::NotSupported;
+  }
+  UniquePointer<IResultSet> rows;
+  const DbStatus status = describe(scope.object, &rows);
+  if (status != DbStatus::Ok) return status;
+  bool ok = out->append("CREATE TABLE ") && append_identifier(out, SqlDialect::Standard, scope.object) && out->append(" (");
+  uint64_t keys = 0;
+  bool flag = false;
+  for (uint64_t r = 0; r < rows->row_count(); ++r) keys += rows->get_bool(r, 3, &flag) && flag ? 1 : 0;
+  for (uint64_t r = 0; ok && r < rows->row_count(); ++r) {
+    const bool key = rows->get_bool(r, 3, &flag) && flag;
+    const bool required = rows->get_bool(r, 2, &flag) && flag;
+    const StringView type = rows->text(r, 1);
+    ok = out->append(r ? ",\n  " : "\n  ") && append_identifier(out, SqlDialect::Standard, rows->text(r, 0));
+    if (!type.equals("any")) ok = ok && out->push_back(' ') && out->append(type);
+    if (key && keys == 1) ok = ok && out->append(" PRIMARY KEY");
+    else if (required && !key) ok = ok && out->append(" NOT NULL");
+    if (!rows->is_null(r, 4)) {
+      const StringView value = rows->text(r, 4);
+      const bool bare = type.equals("integer") || type.equals("real") || type.equals("boolean");
+      ok = ok && out->append(" DEFAULT ") && (bare ? out->append(value) : append_literal(out, SqlDialect::Standard, value));
+    }
+  }
+  if (keys > 1) {   // (a key of several columns stands on a line of its own)
+    ok = ok && out->append(",\n  PRIMARY KEY (");
+    bool first = true;
+    for (uint64_t r = 0; ok && r < rows->row_count(); ++r) {
+      if (!rows->get_bool(r, 3, &flag) || !flag) continue;
+      ok = (first || out->append(", ")) && append_identifier(out, SqlDialect::Standard, rows->text(r, 0));
+      first = false;
+    }
+    ok = ok && out->push_back(')');
+  }
+  if (!ok || !out->append("\n);\n")) [[unlikely]] return no_memory();
+  return DbStatus::Ok;
+}
+
 bool LocalDriver::add_database(StringView name, LocalDatabase* database) {
   if (!database || name.empty() || find_database(name)) return false;
   Entry entry{String(allocator_), database};

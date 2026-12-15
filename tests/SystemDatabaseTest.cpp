@@ -290,11 +290,48 @@ static void test_driver_and_settings() {
   CHECK(a.live == 0);
 }
 
+// What the database browser asks: the tables, their columns and the statement that makes each of them again.
+static void test_catalog() {
+  TestAllocator a;
+  {
+    LocalDatabase database(a, nullptr, "/none.db");
+    database.open();
+    LocalConnection c(a, database);
+    CHECK(c.execute("CREATE TABLE zebra (a INTEGER, b TEXT, PRIMARY KEY (a, b))") == DbStatus::Ok);
+    CHECK(c.execute("CREATE TABLE \"odd name\" (id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT 'it''s', score REAL DEFAULT 1.5, done BOOLEAN DEFAULT FALSE)") == DbStatus::Ok);
+    CHECK(c.execute("INSERT INTO zebra VALUES (1, 'x')") == DbStatus::Ok);
+    const DbCatalogShape shape = c.catalog_shape();
+    CHECK(!shape.databases && !shape.schemas && shape.objects.size() == 1 && shape.table_parts.size() == 1);
+    DbObjectList list(a);
+    CHECK(c.list_objects(DbObjectKind::Table, DbScope(), &list) == DbStatus::Ok && list.count() == 2 && list[0].name.view().equals("odd name") && list[0].detail.view().equals("0 rows") &&
+          list[1].detail.view().equals("1 row"));
+    DbScope scope;
+    scope.object = "odd name";
+    CHECK(c.list_objects(DbObjectKind::Column, scope, &list) == DbStatus::Ok && list.count() == 4 && list[0].primary_key && !list[0].nullable && !list[1].nullable && !list[1].primary_key && list[2].nullable &&
+          list[1].detail.view().equals("text"));
+    String first(a), again(a), sql(a);
+    CHECK(c.object_definition(DbObjectKind::Table, scope, &first) == DbStatus::Ok);
+    CHECK(c.select_statement(DbObjectKind::Table, scope, 200, &sql) && c.execute(sql.view()) == DbStatus::Ok);
+    // The definition makes the same table again.
+    CHECK(c.execute("DROP TABLE \"odd name\"") == DbStatus::Ok && c.execute(first.view()) == DbStatus::Ok && c.object_definition(DbObjectKind::Table, scope, &again) == DbStatus::Ok && again.view().equals(first.view()));
+    scope.object = "zebra";
+    CHECK(c.object_definition(DbObjectKind::Table, scope, &first) == DbStatus::Ok && c.execute("DROP TABLE zebra") == DbStatus::Ok && c.execute(first.view()) == DbStatus::Ok &&
+          c.list_objects(DbObjectKind::Column, scope, &list) == DbStatus::Ok && list.count() == 2 && list[0].primary_key && list[1].primary_key);
+    scope.object = "gone";
+    CHECK(c.list_objects(DbObjectKind::Column, scope, &list) == DbStatus::Server && c.object_definition(DbObjectKind::Table, scope, &first) == DbStatus::Server);
+    CHECK(c.list_objects(DbObjectKind::View, scope, &list) == DbStatus::NotSupported);
+    c.close();
+    CHECK(c.list_objects(DbObjectKind::Table, scope, &list) == DbStatus::Closed);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_sql();
   test_file_and_transactions();
   test_driver_and_settings();
+  test_catalog();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;
