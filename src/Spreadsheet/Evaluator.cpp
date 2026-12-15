@@ -120,14 +120,16 @@ Scalar FormulaEvaluator::read(const Area& area, uint32_t column, uint32_t row) {
   Sheet& from = *area.sheet;
   Sheet::Cell* cell = from.cell(area.c0 + column, area.r0 + row);
   uint32_t newest = from.cleared_at_;
-  if (cell) {
-    newest = cell->changed_at > newest ? cell->changed_at : newest;
-    newest = cell->typed_at > newest ? cell->typed_at : newest;
+  const Sheet::Cell* owner = cell ? cell->owner() : nullptr;   // (what is known about a cell of an array formula is in the first)
+  if (owner) {
+    newest = owner->changed_at > newest ? owner->changed_at : newest;
+    newest = owner->typed_at > newest ? owner->typed_at : newest;
   }
   newest_ = newest > newest_ ? newest : newest_;
   const Scalar value = from.value_of(cell, pending_);
+  if (value.error() == ErrorKind::Pending && !owner->queued) [[unlikely]] memory_.set_failed();   // (there was no room on the list of cells to do)
   cycle_ |= value.error() == ErrorKind::Cycle;
-  reads_unknown_ |= cell && !cell->typed.empty() && cell->unknown;
+  reads_unknown_ |= owner && !owner->typed.empty() && owner->unknown;
   return value;
 }
 
@@ -220,14 +222,45 @@ Sheet* FormulaEvaluator::sheet_of(StringView written) const {
 // ----------------------------------------------------------------------------------------------------------------------------------------------------
 // The tree
 
+bool FormulaEvaluator::parse(StringView formula) {
+  if (tree_.parse(formula)) return true;
+  if (tree_.out_of_memory()) [[unlikely]] memory_.set_failed();
+  syntax_ = true;
+  return false;
+}
+
 Scalar FormulaEvaluator::run(StringView formula, bool array) {
-  if (!tree_.parse(formula)) {
-    if (tree_.out_of_memory()) [[unlikely]] memory_.set_failed();
-    syntax_ = true;
-    return error(ErrorKind::Syntax);
-  }
+  if (!parse(formula)) return error(ErrorKind::Syntax);
   array_ = array;
-  const Scalar result = single(evaluate(tree_.root_index()));
+  return settled(single(evaluate(tree_.root_index())));
+}
+
+Value FormulaEvaluator::run_array(StringView formula, uint32_t columns, uint32_t rows) {
+  if (!parse(formula)) return error(ErrorKind::Syntax);
+  array_ = true;
+  filled_columns_ = columns;
+  filled_rows_ = rows;
+  const Value result = evaluate(tree_.root_index());
+  if (!result.is_areas()) return result;
+  if (result.areas.size() != 1) return error(ErrorKind::Value);
+  // Cells: their values are taken now, all that are wanted, since any of them may still have to be worked out.
+  const Area& area = result.areas[0];
+  Matrix* made = matrix(area.columns() < columns ? area.columns() : columns, area.rows() < rows ? area.rows() : rows);
+  if (!made) [[unlikely]] return no_room();
+  for (uint32_t r = 0; r < made->rows && !stopped(); ++r)
+    for (uint32_t c = 0; c < made->columns; ++c) made->at(c, r) = read(area, c, r);
+  return array(made);
+}
+
+Scalar FormulaEvaluator::element(const Value& result, uint32_t column, uint32_t row) const {
+  if (!result.is_array()) return settled(result.one);
+  const Matrix& m = *result.array;
+  const uint32_t c = m.columns == 1 ? 0 : column, r = m.rows == 1 ? 0 : row;   // (one row or column repeats)
+  return settled(c < m.columns && r < m.rows ? m.at(c, r) : error(ErrorKind::NotAvailable));
+}
+
+// What a cell gets to show, once the formula has been worked out.
+Scalar FormulaEvaluator::settled(const Scalar& result) const {
   if (syntax_) [[unlikely]] return error(ErrorKind::Syntax);
   // Which cell of a circle is looked at first must not matter, so IFERROR and the like cannot hide one.
   if (cycle_) [[unlikely]] return error(ErrorKind::Cycle);

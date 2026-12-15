@@ -189,24 +189,25 @@ Status read_sylk(ConstByteView data, Workbook* book, FileReport* report) {
     } else if (kind.equals("C")) {
       CellContent content;
       bool has_key = false, has_expression = false, shared = false;
-      uint32_t from_row = row, from_column = column;
+      uint32_t from_row = row, from_column = column;   // what R and C say
+      bool has_row = false, has_column = false;
       while (fields.next(&letter)) {
         const StringView v = fields.value();
         if (letter == 'X') (void)place(v, kColumns, &column);
         else if (letter == 'Y') (void)place(v, kRows, &row);
         else if (letter == 'K') has_key = load.need(key.assign(v) && unescape(&key));
         else if (letter == 'E') has_expression = load.need(expression.assign(v) && unescape(&expression));
-        else if (letter == 'M') has_expression = content.array = load.need(expression.assign(v) && unescape(&expression));   // an array formula (its value: the last cell)
+        else if (letter == 'M') has_expression = content.array = load.need(expression.assign(v) && unescape(&expression));   // an array formula, from this cell to the one R and C give (which have ;I and their value)
         else if (letter == 'S') shared = true;
-        else if (letter == 'R') (void)place(v, kRows, &from_row);
-        else if (letter == 'C') (void)place(v, kColumns, &from_column);
+        else if (letter == 'R') has_row = place(v, kRows, &from_row);
+        else if (letter == 'C') has_column = place(v, kColumns, &from_column);
       }
       if (fields.failed()) (void)load.fail(Status::OutOfMemory);
       if (!load.ok()) break;
       if (has_key) value_of(key.view(), &content);
       formula.clear();
       if (has_expression) {
-        // "R1C1:R3C1" may come first for an array formula's cells: "5 7 =..." does not occur.
+        if (content.array && has_row && has_column && from_column >= column && from_row >= row) content.range = {column, row, from_column, from_row};
         (void)load.need(append_from_r1c1(&formula, expression.view(), column, row));
       } else if (shared) {
         StringView other;
@@ -227,6 +228,7 @@ Status write_sylk(Sheet& sheet, const Workbook& book, ByteBuffer* out) {
   allocators::IAllocator& allocator = book.allocator();
   String text(allocator), scratch(allocator), formula(allocator);
   TextOut x(&text);
+  WrittenArrays arrays(allocator);
   uint32_t columns = 0, rows = 0;
   sheet.used_extent(&columns, &rows);
   auto value = [&](StringView v) {
@@ -271,11 +273,12 @@ Status write_sylk(Sheet& sheet, const Workbook& book, ByteBuffer* out) {
       x << "\"";
     }
     if (!cell.formula.empty()) {
+      if (cell.array && !arrays.add(cell.range)) [[unlikely]] return Status::OutOfMemory;
       formula.clear();
       if (!append_r1c1(&formula, cell.formula, c, r)) [[unlikely]] return Status::OutOfMemory;
-      if (cell.array) (((((x << ";R").uint(r + 1) << ";C").uint(c + 1) << ";M"))), value(formula.view());
+      if (cell.array) ((x << ";R").uint(cell.range.r1 + 1) << ";C").uint(cell.range.c1 + 1) << ";M", value(formula.view());
       else x << ";E", value(formula.view());
-    }
+    } else if (cell.array && arrays.has(cell.range)) x << ";I";   // (one of the other cells of an array formula)
     x << "\r\n";
   }
   x << "E\r\n";

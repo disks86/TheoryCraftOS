@@ -419,20 +419,21 @@ class XlsbReader final : public IBiffNames {
         (void)in.skip(2);
         ConstByteView tokens, extra;
         written.clear();
-        if (formula(in, &tokens, &extra) && cell_formula(tokens, extra, column, row, &written, &content.array)) content.formula = written.view();
+        if (formula(in, &tokens, &extra) && cell_formula(tokens, extra, column, row, &written, &content)) content.formula = written.view();
       }
       if (content.kind == ValueKind::Text && content.text.empty() && content.formula.empty()) content.kind = ValueKind::Empty;
       if (content.kind != ValueKind::Empty || !content.formula.empty() || content.format != 0) (void)load_.put(sheet, column, row, content);
     }
   }
 
-  bool cell_formula(ConstByteView tokens, ConstByteView extra, uint32_t column, uint32_t row, String* out, bool* array) {
+  bool cell_formula(ConstByteView tokens, ConstByteView extra, uint32_t column, uint32_t row, String* out, CellContent* content) {
     if (tokens.size() != 5 || tokens[0] != 0x01) return read_biff_formula(Biff::V12, tokens, extra, column, row, *this, out);
     ByteReader where(tokens.subview(1)), more(extra);
     const Group* g = group_at(where.le32(), more.le32());
     if (!g || row < g->r0 || row > g->r1 || column < g->c0 || column > g->c1) return false;
-    if (g->array && (row != g->r0 || column != g->c0)) return false;   // (the array's other cells keep their values)
-    *array = g->array;
+    if (g->array && (row != g->r0 || column != g->c0)) return false;   // (the array's other cells have their values)
+    content->array = g->array;
+    content->range = {g->c0, g->r0, g->c1, g->r1};
     return read_biff_formula(Biff::V12, g->tokens, g->extra, column, row, *this, out);
   }
 
@@ -586,6 +587,7 @@ void write_formula(BytesOut& o, ConstByteView tokens, ConstByteView extra) {
   if (widths) w.mark(kColumnList + 1);
   w.mark(kSheetData);
   uint32_t open_row = kRows;
+  WrittenArrays arrays(scratch.allocator());
   for (uint32_t c = 0, r = 0; sheet.next_cell(&c, &r); ++c) {
     if (r != open_row) {
       open_row = r;
@@ -616,35 +618,39 @@ void write_formula(BytesOut& o, ConstByteView tokens, ConstByteView extra) {
     bool failed = false;
     const bool formula = !cell.formula.empty() && write_biff_formula(Biff::V12, cell.formula, cell.array, links, &tokens, &extra, &failed);
     if (failed || !links.ok) [[unlikely]] return false;
+    if (formula && cell.array && !arrays.add(cell.range)) [[unlikely]] return false;
+    const bool part = cell.array && cell.formula.empty() && arrays.has(cell.range);   // of an array formula that begins in another cell
     const ValueKind kind = cell.kind;
-    (void)w.begin(formula ? (kind == ValueKind::Number ? kFormulaNumber : kind == ValueKind::Boolean ? kFormulaBool : kind == ValueKind::Error ? kFormulaError : kFormulaText)
+    (void)w.begin(formula || part ? (kind == ValueKind::Number ? kFormulaNumber : kind == ValueKind::Boolean ? kFormulaBool : kind == ValueKind::Error ? kFormulaError : kFormulaText)
                           : kind == ValueKind::Number ? kReal : kind == ValueKind::Boolean ? kBool : kind == ValueKind::Error ? kError : kind == ValueKind::Text ? kShared : kBlank);
     o.u32(c);
     o.u32(cell.format);
     if (kind == ValueKind::Number) o.f64(cell.number);
     else if (kind == ValueKind::Boolean) o.u8(cell.number != 0);
     else if (kind == ValueKind::Error) o.u8(error_code(cell.error));
-    else if (formula) w.string(cell.text);
+    else if (formula || part) w.string(cell.text);
     else if (kind == ValueKind::Text) {
       strings.begin(kStringItem).u8(0);
       strings.string(cell.text);
       strings.end();
       o.u32((*string_count)++);
     }
+    if (formula || part) o.u16(0);
+    if (cell.array && (formula || part)) {   // where the formula is
+      o.u32(5);
+      o.u8(0x01);
+      o.u32(cell.range.r0);
+      o.u32(4);
+      o.u32(cell.range.c0);
+    }
     if (formula) {
-      o.u16(0);
       if (cell.array) {
-        o.u32(5);
-        o.u8(0x01);
-        o.u32(r);
-        o.u32(4);
-        o.u32(c);
         w.end();
         (void)w.begin(kArrayFormula);
-        o.u32(r);
-        o.u32(r);
-        o.u32(c);
-        o.u32(c);
+        o.u32(cell.range.r0);
+        o.u32(cell.range.r1);
+        o.u32(cell.range.c0);
+        o.u32(cell.range.c1);
         o.u8(0);
       }
       write_formula(o, tokens.view(), extra.view());
