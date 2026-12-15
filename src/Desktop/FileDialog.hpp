@@ -51,7 +51,7 @@ class FileDialog : public gui::Frame {
     const char* name;
     const char* extensions;
   };
-  static constexpr uint32_t kMaxFilters = 8;
+  static constexpr uint32_t kMaxFilters = 12;
   static constexpr int32_t kWidth = 520, kHeight = 380;
 
   explicit FileDialog(allocators::IAllocator& allocator);

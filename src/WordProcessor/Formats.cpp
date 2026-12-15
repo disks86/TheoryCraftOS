@@ -25,6 +25,7 @@
 #include "WordProcessor/Markdown.hpp"
 #include "WordProcessor/Odt.hpp"
 #include "WordProcessor/Rtf.hpp"
+#include "WordProcessor/Works.hpp"
 
 namespace wordprocessor {
 
@@ -39,6 +40,7 @@ constexpr FormatInfo kFormats[static_cast<uint32_t>(FileFormat::Count)] = {
     {"Word 97-2003 Template", "dot", "dot", true},
     {"OpenDocument Text", "odt", "odt", true},
     {"OpenDocument Text Template", "ott", "ott", true},
+    {"Works Document", "wps", "wps", true},
     {"Flat OpenDocument Text", "fodt", "fodt", true},
     {"Rich Text Format", "rtf", "rtf", true},
     {"Web Page", "html", "html;htm;xhtml", true},
@@ -101,6 +103,7 @@ bool format_for_name(StringView path, FileFormat* format) {
 FileFormat detect_format(ConstByteView data, FileFormat named) {
   if (looks_like_rtf(data)) return FileFormat::Rtf;
   if (looks_like_doc(data)) return named == FileFormat::Dot ? FileFormat::Dot : FileFormat::Doc;
+  if (looks_like_works(data)) return FileFormat::Wps;
   if (looks_like_docx(data)) {
     const bool word = named == FileFormat::Docm || named == FileFormat::Dotx || named == FileFormat::Dotm;
     return word ? named : FileFormat::Docx;
@@ -111,7 +114,8 @@ FileFormat detect_format(ConstByteView data, FileFormat named) {
   // refuses, rather than text to show.
   const StringView head(data);
   const bool container = head.starts_with(StringView("PK\x03\x04", 4)) || head.starts_with(StringView("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8));
-  if (container && static_cast<uint32_t>(named) <= static_cast<uint32_t>(FileFormat::Ott)) return named;
+  static_assert(static_cast<uint32_t>(FileFormat::Wps) == static_cast<uint32_t>(FileFormat::Ott) + 1, "the container formats come first");
+  if (container && static_cast<uint32_t>(named) <= static_cast<uint32_t>(FileFormat::Wps)) return named;
   // A web page says so at its start; a Markdown file may hold HTML too, so its name is believed when it says Markdown.
   if (named != FileFormat::Markdown && looks_like_html(data)) return FileFormat::Html;
   if (named == FileFormat::Html) return FileFormat::Html;
@@ -129,6 +133,7 @@ Status read_document(ConstByteView data, FileFormat format, Document* out) {
     case FileFormat::Odt:
     case FileFormat::Ott: return read_odt(data, out);
     case FileFormat::Fodt: return read_fodt(data, out);
+    case FileFormat::Wps: return read_works(data, out);
     case FileFormat::Rtf: return read_rtf(data, out);
     case FileFormat::Html: return read_html(data, out);
     case FileFormat::Markdown: return read_markdown(data, out);
@@ -150,6 +155,7 @@ Status write_document(const Document& document, FileFormat format, ByteBuffer* o
     case FileFormat::Dot: return write_doc(document, true, out);
     case FileFormat::Odt: return write_odt(document, false, out);
     case FileFormat::Ott: return write_odt(document, true, out);
+    case FileFormat::Wps: return write_works(document, out);
     case FileFormat::Fodt: return put_text(text, write_fodt(document, &text), out);
     case FileFormat::Rtf: return put_text(text, write_rtf(document, &text), out);
     case FileFormat::Html: return put_text(text, write_html(document, &text), out);

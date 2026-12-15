@@ -194,7 +194,7 @@ void test_names() {
   const Case cases[] = {
       {"/Desktop/Documents/Letter.DOCX", true, FileFormat::Docx}, {"a.docm", true, FileFormat::Docm}, {"a.dotx", true, FileFormat::Dotx},
       {"a.dotm", true, FileFormat::Dotm}, {"a.doc", true, FileFormat::Doc}, {"a.Dot", true, FileFormat::Dot}, {"a.odt", true, FileFormat::Odt},
-      {"a.ott", true, FileFormat::Ott}, {"a.fodt", true, FileFormat::Fodt}, {"a.rtf", true, FileFormat::Rtf}, {"a.htm", true, FileFormat::Html},
+      {"a.ott", true, FileFormat::Ott}, {"a.WPS", true, FileFormat::Wps}, {"a.fodt", true, FileFormat::Fodt}, {"a.rtf", true, FileFormat::Rtf}, {"a.htm", true, FileFormat::Html},
       {"a.html", true, FileFormat::Html}, {"a.xhtml", true, FileFormat::Html}, {"README.md", true, FileFormat::Markdown},
       {"a.markdown", true, FileFormat::Markdown}, {"a.txt", true, FileFormat::Text}, {"a.tar.gz", false, FileFormat::Text},
       {"noextension", false, FileFormat::Text}, {"/folder.docx/name", false, FileFormat::Text}, {"trailing.", false, FileFormat::Text}, {"", false, FileFormat::Text},
@@ -259,8 +259,9 @@ void test_detection(TestAllocator& a) {
   CHECK(detect_format(bytes_of("PK\x03\x04garbage"), FileFormat::Text) == FileFormat::Text);
   CHECK(detect_format(bytes_of("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1garbage"), FileFormat::Doc) == FileFormat::Doc);
   Document d(a);
-  for (FileFormat f : {FileFormat::Docx, FileFormat::Odt, FileFormat::Doc, FileFormat::Ott, FileFormat::Dotx}) {
-    const char* bad = f == FileFormat::Doc ? "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1garbage" : "PK\x03\x04garbage";
+  CHECK(detect_format(bytes_of("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1garbage"), FileFormat::Wps) == FileFormat::Wps);
+  for (FileFormat f : {FileFormat::Docx, FileFormat::Odt, FileFormat::Doc, FileFormat::Ott, FileFormat::Dotx, FileFormat::Wps}) {
+    const char* bad = f == FileFormat::Doc || f == FileFormat::Wps ? "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1garbage" : "PK\x03\x04garbage";
     CHECK(read_document(bytes_of(bad), f, &d) == Status::InvalidData && d.paragraph_count() == 1 && d.byte_count() == 0);
   }
   // One format's file read as another's: refused, or read as what it says (never a crash).

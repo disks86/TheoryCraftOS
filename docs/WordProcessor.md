@@ -1,7 +1,7 @@
 # Word Processor
 
 Word Processor is the kernel-mode application for formatted documents: letters, reports, lists. It is in the Start menu, opens Word,
-Word 97-2003, OpenDocument and Rich Text documents from the file explorer, and opens and saves every common word processor format (see
+Word 97-2003, OpenDocument, Works and Rich Text documents from the file explorer, and opens and saves every common word processor format (see
 [Files](#files)). It checks spelling and grammar with the system's proofing service ([Proofing.md](Proofing.md)).
 
 ## Folders
@@ -13,6 +13,7 @@ Word 97-2003, OpenDocument and Rich Text documents from the file explorer, and o
 | `src/WordProcessor/Docx.hpp` | Word documents and templates (.docx, .docm, .dotx, .dotm) |
 | `src/WordProcessor/Doc.hpp` | Word 97-2003 documents and templates (.doc, .dot); `src/Media/CompoundFileWriter.hpp` writes their container |
 | `src/WordProcessor/Odt.hpp` | OpenDocument text (.odt, .ott, .fodt) |
+| `src/WordProcessor/Works.hpp` | Microsoft Works documents (.wps): Works 2 to 4.5 and Works 5 to 9 |
 | `src/WordProcessor/Rtf.hpp` | Rich Text and plain text |
 | `src/WordProcessor/Html.hpp` | Web pages (.html, .htm), read with the browser's HTML parser |
 | `src/WordProcessor/Markdown.hpp` | Markdown (.md): CommonMark with strikethrough |
@@ -25,7 +26,7 @@ Word 97-2003, OpenDocument and Rich Text documents from the file explorer, and o
 | `src/Desktop/WordProcessor.hpp` | The application window: menus, format bar, find bar, status bar, files, printing |
 | `tests/WordProcessorTest.cpp` | Host test of the model, the Rich Text reader and writer, and the layout |
 | `tests/WordFormatsTest.cpp` | Host test of every format together: detection, a full document through each format and back, memory failures |
-| `tests/DocxTest.cpp`, `tests/DocTest.cpp`, `tests/OdtTest.cpp`, `tests/HtmlMarkdownTest.cpp` | Host tests of each reader and writer, with files written by AbiWord in `tests/data/wordprocessor` |
+| `tests/DocxTest.cpp`, `tests/DocTest.cpp`, `tests/OdtTest.cpp`, `tests/WorksTest.cpp`, `tests/HtmlMarkdownTest.cpp` | Host tests of each reader and writer, with files written by AbiWord in `tests/data/wordprocessor` |
 | `tests/GuiViewsTest.cpp` (`test_word_processor`) | Host test of the control and the application |
 
 The model, the file format and the layout do not depend on the GUI, so another application (a mail client, a help viewer) can use
@@ -50,6 +51,7 @@ Limits: 64 MiB per file, `Document::kMaxParagraphBytes` per paragraph.
 | Word Document | .docx, .docm, .dotx, .dotm | yes | yes | everything the model holds |
 | Word 97-2003 Document | .doc, .dot | yes (Word 97 and later) | yes | everything the model holds |
 | OpenDocument Text | .odt, .ott, .fodt | yes | yes | everything the model holds |
+| Works Document | .wps | yes (Works 2 to 9) | yes (Works 5 to 9 format) | everything the model holds |
 | Rich Text Format | .rtf | yes | yes | everything the model holds |
 | Web Page | .html, .htm, .xhtml | yes | yes | everything the model holds |
 | Markdown | .md, .markdown | yes | yes | text, bold, italic, underline, strikethrough, monospace, headings, lists, page breaks |
@@ -57,7 +59,7 @@ Limits: 64 MiB per file, `Document::kMaxParagraphBytes` per paragraph.
 
 A file is what its content says it is, whatever it is called: Rich Text that some program saved as `.doc` opens as Rich Text. The name
 decides only where the content has no mark of its own (Markdown and plain text) and between a document and its template. A zip archive
-or compound file named as a Word or OpenDocument file that holds no document is refused as damaged rather than shown as text.
+or compound file named as a Word, OpenDocument or Works file that holds no document is refused as damaged rather than shown as text.
 
 A document is saved in the format it was opened in, unless Save As gives a name with another format's extension; a new document is a
 Word document. The Save As dialog's "Save as type" list has each format; saving as Markdown or plain text says in the status bar what
@@ -113,7 +115,8 @@ Formatting survives cut, copy and paste inside one Word Processor window; the sy
 - One paper size (US Letter, one-inch margins), portrait. There is no page setup dialog.
 - Tables, pictures, headers and footers, footnotes, comments, tracked changes and style sheets are not in the model. Every reader keeps
   the text of tables (a paragraph per cell) and drops the rest, so saving such a file loses them; so are macros of .docm and .dotm files.
-- Apple Pages (.pages), WordPerfect (.wpd), Microsoft Works (.wps), Windows Write (.wri) and PDF are not read or written.
+- Apple Pages (.pages), WordPerfect (.wpd), Windows Write (.wri) and PDF are not read or written; nor are Works spreadsheets (.wks)
+  and databases (.wdb), which are not word processor documents.
 - Word 6 and Word 95 binary files (an FIB before Word 97's) are refused as damaged: [MS-DOC] does not describe their FIB, style sheet or
   one-byte sprms, and there is no such file or program here to check a reader against. Encrypted (password-protected) documents of
   every format are refused.
