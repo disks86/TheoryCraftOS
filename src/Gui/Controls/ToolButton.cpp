@@ -24,7 +24,8 @@ namespace gui {
 
 StringView ToolButton::name() const {
   static constexpr StringView kNames[] = {"Bold", "Italic", "Underline", "Strikethrough", "Align Left", "Center", "Align Right", "Justify", "Bulleted List", "Numbered List", "Decrease Indent", "Increase Indent",
-                                          "New Slide", "Text Box", "Rectangle", "Ellipse", "Line", "Start from Beginning"};
+                                          "New Slide", "Text Box", "Rectangle", "Ellipse", "Line", "Start from Beginning",
+                                          "New Connection", "New Query", "Open", "Save", "Run Statement", "Run Script", "Stop", "Refresh"};
   const uint32_t index = static_cast<uint32_t>(icon_);
   return index < sizeof(kNames) / sizeof(kNames[0]) ? kNames[index] : StringView();
 }
@@ -123,6 +124,56 @@ void ToolButton::paint(Painter& painter) {
       break;
     case ToolGlyph::Play:   // a triangle that points right
       for (int32_t i = 0; i < 6; ++i) bar(4 + i, 2 + i, 1, 12 - 2 * i);
+      break;
+    case ToolGlyph::NewConnection:   // a drum with a plus at its corner
+      painter.outline({x + 1, y + 4, 9, 11}, color);
+      bar(2, 7, 7);
+      bar(2, 10, 7);
+      bar(10, 3, 5);
+      bar(12, 1, 1, 5);
+      break;
+    case ToolGlyph::NewQuery:   // a page with a plus at its corner
+      painter.outline({x + 1, y + 3, 9, 12}, color);
+      bar(3, 7, 5);
+      bar(3, 9, 5);
+      bar(3, 11, 3);
+      bar(10, 3, 5);
+      bar(12, 1, 1, 5);
+      break;
+    case ToolGlyph::Open:   // a folder, open in front
+      painter.outline({x + 1, y + 4, 12, 9}, color);
+      bar(1, 2, 5, 2);
+      painter.line(x + 3, y + 8, x + 1, y + 12, color);
+      bar(3, 7, 12);
+      painter.line(x + 14, y + 7, x + 12, y + 12, color);
+      break;
+    case ToolGlyph::Save:   // a disk
+      painter.outline({x + 2, y + 2, 12, 12}, color);
+      bar(5, 3, 6, 3);
+      painter.outline({x + 4, y + 8, 8, 6}, color);
+      break;
+    case ToolGlyph::RunStatement:   // the triangle, before one line
+      for (int32_t i = 0; i < 5; ++i) bar(2 + i, 3 + i, 1, 10 - 2 * i);
+      bar(9, 7, 6, 2);
+      break;
+    case ToolGlyph::RunScript:   // the triangle, before a page of lines
+      for (int32_t i = 0; i < 5; ++i) bar(2 + i, 3 + i, 1, 10 - 2 * i);
+      for (int32_t row = 0; row < 4; ++row) bar(9, 3 + row * 3, 6);
+      break;
+    case ToolGlyph::Stop:
+      bar(3, 3, 10, 10);
+      break;
+    case ToolGlyph::Refresh:   // an arrow that goes round
+      bar(5, 3, 6);
+      bar(3, 5, 1, 6);
+      bar(4, 4, 1, 1);
+      bar(4, 11, 1, 1);
+      bar(5, 12, 6);
+      bar(11, 11, 1, 1);
+      bar(12, 8, 1, 3);
+      bar(11, 1, 1, 5);
+      bar(12, 2, 1, 3);
+      bar(13, 3, 1, 1);
       break;
   }
   if (focused() && bounds_.width > 6 && bounds_.height > 6) painter.focus_frame({3, 3, bounds_.width - 6, bounds_.height - 6});

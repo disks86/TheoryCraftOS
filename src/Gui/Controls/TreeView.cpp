@@ -22,7 +22,7 @@
 namespace gui {
 
 TreeView::TreeView(allocators::IAllocator& allocator)
-    : Control(allocator), nodes_(allocator), rows_(allocator), scroll_bar_(allocator, Orientation::Vertical) {
+    : Control(allocator), nodes_(allocator), free_(allocator), rows_(allocator), scroll_bar_(allocator, Orientation::Vertical) {
   scroll_bar_.on_value_changed(Handler::immediate(&TreeView::scroll_changed, this));
   scroll_bar_.set_visible(false);
   add(&scroll_bar_);
@@ -33,6 +33,8 @@ TreeView::TreeView(allocators::IAllocator& allocator)
 void TreeView::clear() {
   UiGuard lock(this);
   nodes_.clear();
+  free_.clear();
+  last_click_ = -1;
   first_root_ = last_root_ = -1;
   root_total_ = 0;
   rows_.clear();
@@ -51,8 +53,14 @@ int32_t TreeView::add_node(int32_t parent, StringView text, uint32_t tag, ItemIc
   node.tag = tag;
   node.icon = icon;
   node.depth = parent < 0 ? 0 : nodes_[static_cast<uint64_t>(parent)].depth + 1;
-  const int32_t index = static_cast<int32_t>(nodes_.count());
-  if (!nodes_.push_back(util::move(node))) [[unlikely]] return -1;
+  int32_t index = static_cast<int32_t>(nodes_.count());
+  if (!free_.empty()) {
+    index = free_[free_.count() - 1];
+    free_.remove_at(free_.count() - 1);
+    nodes_[static_cast<uint64_t>(index)] = util::move(node);
+  } else if (!nodes_.push_back(util::move(node))) [[unlikely]] {
+    return -1;
+  }
   // Linked in as the last of its brothers and sisters.
   int32_t& first = parent < 0 ? first_root_ : nodes_[static_cast<uint64_t>(parent)].first_child;
   int32_t& last = parent < 0 ? last_root_ : nodes_[static_cast<uint64_t>(parent)].last_child;
@@ -70,6 +78,97 @@ void TreeView::set_node_text(int32_t node, StringView text) {
   if (!valid(node)) return;
   nodes_[static_cast<uint64_t>(node)].text.assign(text);
   invalidate();
+}
+
+void TreeView::set_node_note(int32_t node, StringView note) {
+  UiGuard lock(this);
+  if (!valid(node)) return;
+  nodes_[static_cast<uint64_t>(node)].note.assign(note);
+  invalidate();
+}
+
+void TreeView::set_has_children(int32_t node, bool has) {
+  UiGuard lock(this);
+  if (!valid(node) || nodes_[static_cast<uint64_t>(node)].lazy == has) return;
+  Node& n = nodes_[static_cast<uint64_t>(node)];
+  n.lazy = has;
+  if (!openable(n)) n.expanded = false;
+  invalidate();
+}
+
+int32_t TreeView::unfilled_node() const {
+  for (const int32_t row : rows_) {
+    const Node& n = nodes_[static_cast<uint64_t>(row)];
+    if (n.used && n.expanded && n.lazy && n.child_total == 0) return row;
+  }
+  return -1;
+}
+
+// The numbers of everything below a node are free for new nodes.
+void TreeView::release_below(int32_t node) {
+  for (int32_t child = nodes_[static_cast<uint64_t>(node)].first_child; child >= 0;) {
+    release_below(child);
+    Node& gone = nodes_[static_cast<uint64_t>(child)];
+    const int32_t next = gone.next_sibling;
+    gone = Node(allocator());
+    gone.used = false;
+    static_cast<void>(free_.push_back(child));   // (without memory its number is not used again; nothing else is lost)
+    child = next;
+  }
+  Node& n = nodes_[static_cast<uint64_t>(node)];
+  n.first_child = n.last_child = -1;
+  n.child_total = 0;
+}
+
+void TreeView::remove_children(int32_t node) {
+  UiGuard lock(this);
+  if (node == -1) {
+    const bool had = selected_ >= 0;
+    clear();
+    if (had) fire(selection_changed_);
+    return;
+  }
+  if (!valid(node) || nodes_[static_cast<uint64_t>(node)].child_total == 0) return;
+  bool inside = false;   // is the selection in what goes?
+  for (int32_t up = selected_; up >= 0 && !inside; up = nodes_[static_cast<uint64_t>(up)].parent) inside = nodes_[static_cast<uint64_t>(up)].parent == node;
+  last_click_ = -1;
+  release_below(node);
+  if (!openable(nodes_[static_cast<uint64_t>(node)])) nodes_[static_cast<uint64_t>(node)].expanded = false;
+  rows_.clear();   // (they may name nodes that are gone)
+  if (inside) set_selected(node);
+  rebuild_rows();
+}
+
+void TreeView::remove_node(int32_t node) {
+  UiGuard lock(this);
+  if (!valid(node)) return;
+  const int32_t parent = nodes_[static_cast<uint64_t>(node)].parent;
+  int32_t& first = parent < 0 ? first_root_ : nodes_[static_cast<uint64_t>(parent)].first_child;
+  int32_t& last = parent < 0 ? last_root_ : nodes_[static_cast<uint64_t>(parent)].last_child;
+  uint32_t& total = parent < 0 ? root_total_ : nodes_[static_cast<uint64_t>(parent)].child_total;
+  int32_t before = -1;
+  for (int32_t at = first; at >= 0 && at != node; at = nodes_[static_cast<uint64_t>(at)].next_sibling) before = at;
+  const int32_t after = nodes_[static_cast<uint64_t>(node)].next_sibling;
+  bool inside = false;
+  for (int32_t up = selected_; up >= 0 && !inside; up = nodes_[static_cast<uint64_t>(up)].parent) inside = up == node;
+  if (before >= 0) nodes_[static_cast<uint64_t>(before)].next_sibling = after;
+  else first = after;
+  if (last == node) last = before;
+  --total;
+  release_below(node);
+  nodes_[static_cast<uint64_t>(node)] = Node(allocator());
+  nodes_[static_cast<uint64_t>(node)].used = false;
+  static_cast<void>(free_.push_back(node));   // (as above)
+  last_click_ = -1;
+  if (parent >= 0 && !openable(nodes_[static_cast<uint64_t>(parent)])) nodes_[static_cast<uint64_t>(parent)].expanded = false;
+  rows_.clear();
+  if (inside) set_selected(after >= 0 ? after : before >= 0 ? before : parent);
+  rebuild_rows();
+}
+
+void TreeView::end_update() {
+  UiGuard lock(this);
+  if (updating_ > 0 && --updating_ == 0) rebuild_rows();
 }
 
 uint32_t TreeView::child_count(int32_t node) const {
@@ -99,6 +198,7 @@ void TreeView::add_rows(int32_t node) {
 }
 
 void TreeView::rebuild_rows() {
+  if (updating_ > 0) return;
   rows_.clear();
   for (int32_t root = first_root_; root >= 0; root = nodes_[static_cast<uint64_t>(root)].next_sibling) add_rows(root);
   // A selected node that is no longer shown (a parent was closed) hands the selection to its nearest shown ancestor.
@@ -122,11 +222,12 @@ void TreeView::set_expanded(int32_t node, bool expanded) {
   if (!valid(node) || nodes_[static_cast<uint64_t>(node)].expanded == expanded) return;
   nodes_[static_cast<uint64_t>(node)].expanded = expanded;
   rebuild_rows();
+  if (expanded && nodes_[static_cast<uint64_t>(node)].lazy && nodes_[static_cast<uint64_t>(node)].child_total == 0) fire(opened_);
 }
 
 void TreeView::expand_all() {
   UiGuard lock(this);
-  for (uint64_t i = 0; i < nodes_.count(); ++i) nodes_[i].expanded = true;
+  for (uint64_t i = 0; i < nodes_.count(); ++i) nodes_[i].expanded = nodes_[i].used;
   rebuild_rows();
 }
 
@@ -208,7 +309,7 @@ bool TreeView::node_rect(int32_t node, Rect2D* out) const {
 
 bool TreeView::box_rect(int32_t node, Rect2D* out) const {
   Rect2D r;
-  if (!node_rect(node, &r) || nodes_[static_cast<uint64_t>(node)].child_total == 0) return false;
+  if (!node_rect(node, &r) || !openable(nodes_[static_cast<uint64_t>(node)])) return false;
   const int32_t x = r.x + 4 + nodes_[static_cast<uint64_t>(node)].depth * kIndent;
   *out = {x, r.y + (kRowHeight - kBox) / 2, static_cast<uint32_t>(kBox), static_cast<uint32_t>(kBox)};
   return true;
@@ -237,7 +338,7 @@ void TreeView::paint(Painter& painter) {
     const Node& n = nodes_[static_cast<uint64_t>(node)];
     const int32_t y = r * kRowHeight;
     const int32_t indent = 4 + n.depth * kIndent;
-    if (n.child_total) {   // the box
+    if (openable(n)) {   // the box
       const Rect2D box{indent, y + (kRowHeight - kBox) / 2, static_cast<uint32_t>(kBox), static_cast<uint32_t>(kBox)};
       painter.fill(box, t.field);
       painter.outline(box, t.shadow);
@@ -251,6 +352,7 @@ void TreeView::paint(Painter& painter) {
     if (selected) painter.fill({icon_x - 1, y, static_cast<uint32_t>(text_x - icon_x + text_w + 4), static_cast<uint32_t>(kRowHeight)}, focused() ? t.selection : t.shadow);
     draw_item_icon(painter, n.icon, icon_x, y + (kRowHeight - kIconSize) / 2, kIconSize);
     painter.text(text_x, y + (kRowHeight - Painter::kGlyphHeight) / 2, n.text.view(), selected ? t.selection_text : t.text);
+    if (!n.note.empty()) painter.text(text_x + text_w + 10, y + (kRowHeight - Painter::kGlyphHeight) / 2, n.note.view(), t.disabled_text);
   }
   painter.pop_frame();
 }
@@ -263,10 +365,21 @@ void TreeView::on_mouse_down(const MouseArgs& args) {
   if (node < 0) return;
   Rect2D box;
   if (box_rect(node, &box) && args.x >= box.x - 2 && args.x < box.x + static_cast<int32_t>(box.width) + 2) {
+    last_click_ = -1;
     set_expanded(node, !nodes_[static_cast<uint64_t>(node)].expanded);
     return;
   }
   select(node);
+  // The second click of a double click activates the node, or opens or closes it.
+  const uint64_t now = clock_ ? __atomic_load_n(clock_, __ATOMIC_RELAXED) : 0;
+  if (clock_ && node == last_click_ && now - last_click_us_ <= kDoubleClickUs) {
+    last_click_ = -1;
+    if (nodes_[static_cast<uint64_t>(node)].activatable) fire(activated_);
+    else if (openable(nodes_[static_cast<uint64_t>(node)])) set_expanded(node, !nodes_[static_cast<uint64_t>(node)].expanded);
+  } else {
+    last_click_ = node;
+    last_click_us_ = now;
+  }
 }
 
 void TreeView::on_mouse_wheel(const MouseArgs& args) {
@@ -295,6 +408,7 @@ void TreeView::prepare_context_menu(int32_t x, int32_t y) {
 bool TreeView::on_key(const KeyArgs& args) {
   using namespace hardware;
   UiGuard lock(this);
+  if (args.modifiers & (modifier::kControl | modifier::kLeftAlt | modifier::kRightAlt)) return false;   // (those are the program's shortcuts)
   const int32_t n = static_cast<int32_t>(rows_.count());
   const int32_t row = selected_ >= 0 ? row_of(selected_) : -1;
   auto go = [&](int32_t target) {
@@ -310,21 +424,26 @@ bool TreeView::on_key(const KeyArgs& args) {
     case 0x4E: go((row < 0 ? 0 : row) + page_rows() - 1); return true;   // Page Down
     case 0x4B: go((row < 0 ? 0 : row) - page_rows() + 1); return true;   // Page Up
     case key::kRight:
-      if (selected_ >= 0 && nodes_[static_cast<uint64_t>(selected_)].child_total) {
+      if (selected_ >= 0 && openable(nodes_[static_cast<uint64_t>(selected_)])) {
         if (!nodes_[static_cast<uint64_t>(selected_)].expanded) set_expanded(selected_, true);
-        else select(nodes_[static_cast<uint64_t>(selected_)].first_child);
+        else if (nodes_[static_cast<uint64_t>(selected_)].child_total) select(nodes_[static_cast<uint64_t>(selected_)].first_child);
       }
       return true;
     case key::kLeft:
       if (selected_ >= 0) {
         const Node& node = nodes_[static_cast<uint64_t>(selected_)];
-        if (node.child_total && node.expanded) set_expanded(selected_, false);
+        if (openable(node) && node.expanded) set_expanded(selected_, false);
         else if (node.parent >= 0) select(node.parent);
       }
       return true;
     case key::kEnter:
+      if (selected_ >= 0 && nodes_[static_cast<uint64_t>(selected_)].activatable) {
+        fire(activated_);
+        return true;
+      }
+      [[fallthrough]];
     case key::kSpace:
-      if (selected_ >= 0 && nodes_[static_cast<uint64_t>(selected_)].child_total) set_expanded(selected_, !nodes_[static_cast<uint64_t>(selected_)].expanded);
+      if (selected_ >= 0 && openable(nodes_[static_cast<uint64_t>(selected_)])) set_expanded(selected_, !nodes_[static_cast<uint64_t>(selected_)].expanded);
       return true;
     default:
       return false;

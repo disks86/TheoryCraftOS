@@ -52,6 +52,8 @@ class TextEditor : public Control {
   void mark_saved();
   void set_read_only(bool read_only) { UiGuard lock(this); read_only_ = read_only; }
   void set_max_length(uint32_t max) { UiGuard lock(this); max_length_ = max; }
+  // Ctrl+Enter is a command of the program (it goes to the parent) instead of a line break.
+  void set_enter_command(bool command) { UiGuard lock(this); enter_command_ = command; }
   // Fired when the text changes / when the caret or selection moves (also after a change).
   void on_changed(Handler handler) { UiGuard lock(this); changed_ = handler; }
   void on_caret_moved(Handler handler) { UiGuard lock(this); moved_ = handler; }
@@ -160,6 +162,7 @@ class TextEditor : public Control {
   uint32_t top_line_ = 0, left_column_ = 0;
   uint32_t max_length_ = kDefaultMaxLength;
   bool read_only_ = false, modified_ = false, dragging_ = false;
+  bool enter_command_ = false;
   bool show_v_ = false, show_h_ = false, syncing_ = false;
   ScrollBar vscroll_, hscroll_;
   Handler changed_, moved_;

@@ -34,7 +34,10 @@
 namespace gui {
 
 enum class ViewMode : uint8_t { List, Icons, Details };
-enum class ItemIcon : uint8_t { File, Folder, Drive };
+enum class ItemIcon : uint8_t {
+  File, Folder, Drive,
+  Server, Database, Schema, Table, View, Column, Key, Index, Function, Sequence,   // what a database browser shows
+};
 
 // Draws one of the item icons with its top left at (x, y), `size` pixels square (a multiple of 16 works best).
 void draw_item_icon(Painter& painter, ItemIcon icon, int32_t x, int32_t y, int32_t size);
