@@ -223,10 +223,32 @@ DbStatus PostgresConnection::object_definition(DbObjectKind kind, const DbScope&
       break;
     case DbObjectKind::Function:
     case DbObjectKind::Procedure:
-      sql = "SELECT '', pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+      // (the server has no text for an aggregate, so it is put together here; to_jsonb() gives NULL for what an older server does not have)
+      sql = "SELECT '', CASE WHEN a.aggfnoid IS NULL THEN pg_get_functiondef(p.oid) ELSE format(E'CREATE AGGREGATE %I.%I(%s) (\\n  SFUNC = %s,\\n  STYPE = %s', n.nspname, p.proname, "
+            "coalesce(nullif(pg_get_function_identity_arguments(p.oid), ''), '*'), a.aggtransfn, format_type(a.aggtranstype, NULL)) "
+            "|| CASE WHEN a.aggtransspace > 0 THEN E',\\n  SSPACE = ' || a.aggtransspace ELSE '' END "
+            "|| CASE WHEN a.aggfinalfn::oid <> 0 THEN E',\\n  FINALFUNC = ' || a.aggfinalfn || CASE WHEN a.aggfinalextra THEN E',\\n  FINALFUNC_EXTRA' ELSE '' END "
+            "|| coalesce(E',\\n  FINALFUNC_MODIFY = ' || CASE to_jsonb(a)->>'aggfinalmodify' WHEN 'r' THEN 'READ_ONLY' WHEN 's' THEN 'SHAREABLE' WHEN 'w' THEN 'READ_WRITE' END, '') ELSE '' END "
+            "|| coalesce(E',\\n  COMBINEFUNC = ' || nullif(to_jsonb(a)->>'aggcombinefn', '-'), '') || coalesce(E',\\n  SERIALFUNC = ' || nullif(to_jsonb(a)->>'aggserialfn', '-'), '') "
+            "|| coalesce(E',\\n  DESERIALFUNC = ' || nullif(to_jsonb(a)->>'aggdeserialfn', '-'), '') || coalesce(E',\\n  INITCOND = ' || quote_literal(a.agginitval), '') "
+            "|| CASE WHEN a.aggmtransfn::oid <> 0 THEN format(E',\\n  MSFUNC = %s,\\n  MINVFUNC = %s,\\n  MSTYPE = %s', a.aggmtransfn, a.aggminvtransfn, format_type(a.aggmtranstype, NULL)) "
+            "|| CASE WHEN a.aggmtransspace > 0 THEN E',\\n  MSSPACE = ' || a.aggmtransspace ELSE '' END "
+            "|| CASE WHEN a.aggmfinalfn::oid <> 0 THEN E',\\n  MFINALFUNC = ' || a.aggmfinalfn || CASE WHEN a.aggmfinalextra THEN E',\\n  MFINALFUNC_EXTRA' ELSE '' END "
+            "|| coalesce(E',\\n  MFINALFUNC_MODIFY = ' || CASE to_jsonb(a)->>'aggmfinalmodify' WHEN 'r' THEN 'READ_ONLY' WHEN 's' THEN 'SHAREABLE' WHEN 'w' THEN 'READ_WRITE' END, '') ELSE '' END "
+            "|| coalesce(E',\\n  MINITCOND = ' || quote_literal(a.aggminitval), '') ELSE '' END "
+            "|| coalesce((SELECT format(E',\\n  SORTOP = OPERATOR(%I.%s)', m.nspname, o.oprname) FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace m ON m.oid = o.oprnamespace WHERE o.oid = a.aggsortop), '') "
+            "|| CASE to_jsonb(p)->>'proparallel' WHEN 's' THEN E',\\n  PARALLEL = SAFE' WHEN 'r' THEN E',\\n  PARALLEL = RESTRICTED' ELSE '' END "
+            "|| CASE WHEN a.aggkind = 'h' THEN E',\\n  HYPOTHETICAL' ELSE '' END || E'\\n);' END "
+            "FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_aggregate a ON a.aggfnoid = p.oid JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
             "WHERE n.nspname = ? AND p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')' = ?";
       break;
     case DbObjectKind::Sequence:
+      // (the information schema leaves out the sequences of identity columns; the view that has them came with PostgreSQL 10)
+      if (major_version() >= 10) {
+        sql = "SELECT '', format('CREATE SEQUENCE %I.%I AS %s START WITH %s INCREMENT BY %s MINVALUE %s MAXVALUE %s%s%s;', schemaname, sequencename, data_type, start_value, increment_by, "
+              "min_value, max_value, CASE WHEN cache_size > 1 THEN ' CACHE ' || cache_size ELSE '' END, CASE WHEN cycle THEN ' CYCLE' ELSE '' END) FROM pg_catalog.pg_sequences WHERE schemaname = ? AND sequencename = ?";
+        break;
+      }
       sql = "SELECT '', format('CREATE SEQUENCE %I.%I AS %s START WITH %s INCREMENT BY %s MINVALUE %s MAXVALUE %s%s;', sequence_schema, sequence_name, data_type, start_value, increment, "
             "minimum_value, maximum_value, CASE cycle_option WHEN 'YES' THEN ' CYCLE' ELSE '' END) FROM information_schema.sequences WHERE sequence_schema = ? AND sequence_name = ?";
       break;

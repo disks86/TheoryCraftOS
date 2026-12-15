@@ -209,6 +209,7 @@ DbStatus PostgresConnection::collect(DbResultList* results) {
   uint64_t kept_bytes = 0;
   bool too_large = false;
   bool server_error = false;
+  bool copy = false;   // a COPY wanted to send or get data over the connection
   error_.clear();
   for (;;) {
     char type;
@@ -292,6 +293,10 @@ DbStatus PostgresConnection::collect(DbResultList* results) {
       }
       case 'Z':   // ReadyForQuery: the answer is complete
         tx_status_ = body_.size() ? static_cast<char>(body_.view()[0]) : 'I';
+        if (copy && (!server_error || error_.sqlstate.view().equals("57014")) && !cancel_sent_) {
+          error_.set(DbStatus::NotSupported, "COPY with the data going through the connection is not supported: use SELECT or INSERT, or COPY with a file of the server");
+          return DbStatus::NotSupported;
+        }
         if (server_error) {
           if (cancel_sent_ && error_.sqlstate.view().equals("57014")) error_.status = DbStatus::Cancelled;   // (query_canceled)
           return error_.status;
@@ -317,8 +322,25 @@ DbStatus PostgresConnection::collect(DbResultList* results) {
       }
       case '1': case '2': case '3': case 'n': case 't': case 's': case 'A': case 'K':
         break;   // ParseComplete, BindComplete, CloseComplete, NoData, ParameterDescription, PortalSuspended, notices, notifications, key data
-      case 'G': case 'H': case 'W':
-        return broken(DbStatus::NotSupported, "COPY is not supported");
+      case 'H':   // CopyOutResponse: the data goes by unread, and the session goes on
+        copy = true;
+        break;
+      case 'd': case 'c':   // CopyData, CopyDone
+        if (!copy) [[unlikely]] return broken(DbStatus::Protocol, "the server sent an unknown message");
+        break;
+      case 'G': {   // CopyInResponse: the server waits for data, and is told that none comes. (Only a statement without parameters gets here: COPY takes none.)
+        copy = true;
+        out_.clear();
+        MessageWriter w(out_);
+        w.begin('f');   // CopyFail
+        w.put_cstring("this program does not send data for COPY");
+        w.end();
+        const DbStatus sent = w.ok() ? send_pending() : broken(DbStatus::OutOfMemory, "out of memory");
+        if (sent != DbStatus::Ok) [[unlikely]] return sent;
+        break;
+      }
+      case 'W':   // (only for replication)
+        return broken(DbStatus::NotSupported, "COPY in both directions is not supported");
       default:
         return broken(DbStatus::Protocol, "the server sent an unknown message");
     }

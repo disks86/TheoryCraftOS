@@ -189,6 +189,7 @@ struct FakeServer {
   }
 
   // --- Taking in what the client sends
+  bool copying = false;
   void feed(const uint8_t* data, size_t size) {
     if (hanging) {   // (the one thing that can come now is a cancel request, on a connection of its own)
       if (Bytes(reinterpret_cast<const char*>(data), size) == be32(16) + be32(80877102) + be32(1234) + be32(5678)) {
@@ -277,6 +278,13 @@ struct FakeServer {
       out += message('?', "what");
       return;
     }
+    if (copying) {
+      if (type != 'f') return;
+      copying = false;
+      error("57014", "COPY from stdin failed");
+      ready();
+      return;
+    }
     if (type == 'Q') {
       size_t at = 0;
       const std::string sql = take_cstring(body, &at);
@@ -292,6 +300,17 @@ struct FakeServer {
         std::string one = sql.substr(from, semicolon == std::string::npos ? std::string::npos : semicolon - from);
         while (!one.empty() && one[0] == ' ') one.erase(0, 1);
         if (one.empty() && semicolon == std::string::npos && from > 0) break;
+        if (one == "COPY t TO STDOUT") {
+          out += message('H', Bytes(1, '\0') + be16(1) + be16(0)) + message('d', "1\n") + message('d', "2\n") + message('c', "") + message('C', cstr("COPY 2"));
+          if (semicolon == std::string::npos) break;
+          from = semicolon + 1;
+          continue;
+        }
+        if (one == "COPY t FROM STDIN") {   // (waits for the data, or to hear that there is none)
+          out += message('G', Bytes(1, '\0') + be16(1) + be16(0));
+          copying = true;
+          return;
+        }
         const Reply r = run(one, {});
         if (hanging) return;
         emit(r, false);

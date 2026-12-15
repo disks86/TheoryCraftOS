@@ -32,6 +32,19 @@ DbStatus NetworkTransport::fail(DbError* error, DbStatus status, const char* tex
   return status;
 }
 
+// Why the server's certificate was refused, for the person who has to decide what to do about it.
+static const char* certificate_problem(crypto::CertStatus status) {
+  switch (status) {
+    case crypto::CertStatus::UntrustedRoot: case crypto::CertStatus::NoCertificates: case crypto::CertStatus::BadSignature:
+      return "the server's certificate is not signed by anyone this system trusts";
+    case crypto::CertStatus::HostnameMismatch: return "the server's certificate is for another host";
+    case crypto::CertStatus::Expired: return "the server's certificate has expired";
+    case crypto::CertStatus::NotYetValid: return "the server's certificate is not valid yet (is the clock right?)";
+    case crypto::CertStatus::WeakKey: return "the key in the server's certificate is too short to be safe";
+    default: return "the server's certificate is not valid";
+  }
+}
+
 DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe, UniquePointer<stream::IStream>* stream, bool* encrypted, DbError* error) {
   *encrypted = false;
   SharedPointer<ITcpSocket> socket;
@@ -86,7 +99,18 @@ DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framin
   network::TlsConfig config = tls_;
   String name(allocator_);
   if (!name.assign(endpoint.host)) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
-  config.server_name = name.c_str();
+  // A certificate names an address in another way than a host, and an address is not a name to ask for (RFC 6066 3).
+  network::Ipv4Address ipv4;
+  network::Ipv6Address ipv6;
+  config.server_name = nullptr;
+  if (network::parse_ipv4(endpoint.host, &ipv4)) {
+    config.server_ipv4 = ipv4.value();
+  } else if (network::parse_ipv6_host(endpoint.host, &ipv6)) {
+    config.has_server_ipv6 = true;
+    config.server_ipv6 = ipv6;
+  } else {
+    config.server_name = name.c_str();
+  }
   config.handshake_timeout_ms = endpoint.timeout_ms;
   if (endpoint.tls != TlsMode::Require) {   // the user asked for encryption whoever the server is (see TlsMode)
     config.verify_certificates = false;
@@ -100,11 +124,14 @@ DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framin
     if (!framed) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
     below = framed;
   }
-  SharedPointer<ITcpSocket> secure = SharedPointer<ITcpSocket>::make_as<network::TlsSocket>(allocator_, stack, allocator_, config, below);
+  SharedPointer<network::TlsSocket> secure = SharedPointer<network::TlsSocket>::make(allocator_, stack, allocator_, config, below);
   if (!secure) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
   const uint64_t deadline = stack.now_ms() + endpoint.timeout_ms;
   while (!secure->is_connected() || (framed && !framed->pump())) {
-    if (secure->failed() || secure->state() == TcpState::Closed) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
+    if (secure->failed() || secure->state() == TcpState::Closed) [[unlikely]] {
+      if (secure->error() == network::TlsError::Certificate) return fail(error, DbStatus::TlsFailed, certificate_problem(secure->certificate_status()));
+      return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
+    }
     if (stack.now_ms() >= deadline) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server took too long");
     stack.poll();
     kernel::sleep_us(200);

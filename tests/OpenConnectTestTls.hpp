@@ -145,7 +145,8 @@ inline Bytes der_uint(const uint8_t* be, size_t n) {
 // ECDSA-Sig-Value from r | s (32 bytes each).
 inline Bytes der_ecdsa_signature(const uint8_t raw[64]) { return der(0x30, cat(der_uint(raw, 32), der_uint(raw + 32, 32))); }
 
-inline Bytes make_test_certificate(crypto::IRandom& random, const char* dns_name, uint8_t private_key_out[32]) {
+// `ipv4` (four bytes, may be empty) is an address the certificate is for as well.
+inline Bytes make_test_certificate(crypto::IRandom& random, const char* dns_name, uint8_t private_key_out[32], const Bytes& ipv4 = {}) {
   uint8_t point[65], serial[8];
   bool ok = crypto::ec_generate_private(crypto::EcCurve::P256, random, private_key_out) && crypto::ec_public_key(crypto::EcCurve::P256, private_key_out, point) &&
             random.fill(ByteView(serial, 8));
@@ -162,7 +163,7 @@ inline Bytes make_test_certificate(crypto::IRandom& random, const char* dns_name
   auto extension = [](const Bytes& oid, bool critical, const Bytes& value) {
     return der(0x30, cat(cat(der(0x06, oid), critical ? Bytes{0x01, 0x01, 0xFF} : Bytes{}), der(0x04, value)));
   };
-  Bytes extensions = extension({0x55, 0x1D, 0x11}, false, der(0x30, der(0x82, dns)));                    // subjectAltName dNSName
+  Bytes extensions = extension({0x55, 0x1D, 0x11}, false, der(0x30, cat(der(0x82, dns), ipv4.empty() ? Bytes{} : der(0x87, ipv4))));   // subjectAltName dNSName, iPAddress
   append(extensions, extension({0x55, 0x1D, 0x0F}, true, Bytes{0x03, 0x02, 0x07, 0x80}));               // keyUsage digitalSignature
   append(extensions, extension({0x55, 0x1D, 0x13}, false, Bytes{0x30, 0x00}));                          // basicConstraints CA:FALSE
   append(extensions, extension({0x55, 0x1D, 0x25}, false, der(0x30, der(0x06, Bytes{0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01}))));   // serverAuth

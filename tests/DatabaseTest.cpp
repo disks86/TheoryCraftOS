@@ -627,6 +627,15 @@ static void test_interactive() {
     results.clear();
     CHECK(db->execute_all("SELECT 1; SELECT slow", &results) == DbStatus::Timeout);   // (nobody asks for it to stop)
 
+    // COPY over the connection is refused in both directions, and the session goes on.
+    db.reset();
+    server = FakeServer();
+    CHECK(databases.connect("postgres://app@db.test/shop", &db, &error) == DbStatus::Ok);
+    results.clear();
+    CHECK(db->execute_all("SELECT 1; COPY t TO STDOUT", &results) == DbStatus::NotSupported && results.count() >= 1 && db->is_open() && db->last_error().status == DbStatus::NotSupported);
+    CHECK(db->execute("COPY t FROM STDIN") == DbStatus::NotSupported && db->is_open() && !server.copying && db->execute("SELECT 1") == DbStatus::Ok);
+    results.clear();
+
     // Stopped from outside while it runs; the session goes on.
     db.reset();
     server = FakeServer();
