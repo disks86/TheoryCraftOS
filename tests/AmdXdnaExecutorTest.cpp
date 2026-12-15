@@ -24,6 +24,7 @@
 #include <memory>
 #include "AieArraySimulator.hpp"
 #include "AmdXdnaSimulator.hpp"
+#include "NpuTestCpu.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Hardware/NeuralProcessingUnit/AMD/AmdXdnaAccelerator.hpp"
@@ -168,36 +169,6 @@ struct ContextFirmware final : aie_sim::HostMemory {
     resp = {0, 0, 0};
     return true;
   }
-};
-
-struct TestCpu final : ICentralProcessingUnit {
-  const char* name() const override { return "test CPU"; }
-  bool initialize() override { return true; }
-  void shutdown() override {}
-  const char* model() const override { return "test"; }
-  uint32_t core_count() const override { return 1; }
-  uint32_t current_core() const override { return 0; }
-  CoreKind core_kind(uint32_t) const override { return CoreKind::Performance; }
-  bool start_on_core(uint32_t, CoreFunction, void*) override { return false; }
-  bool core_busy(uint32_t) override { return false; }
-  void halt() const override {}
-  void pause() const override {}
-  void breakpoint() const override {}
-  void disable_interrupts() const override {}
-  void enable_interrupts() const override {}
-  uint64_t timestamp_counter() const override { return 0; }
-};
-struct TestScheduler final : scheduling::ICPUScheduler {
-  std::deque<std::pair<scheduling::TaskFunction, void*>> tasks;
-  bool submit(scheduling::TaskFunction fn, void* context, scheduling::TaskQueue, int32_t) override { return tasks.push_back({fn, context}), true; }
-  bool run_next() override {
-    if (tasks.empty()) return false;
-    const auto t = tasks.front();
-    tasks.pop_front();
-    return t.first(t.second), true;
-  }
-  void run() override { while (run_next()) {} }
-  uint64_t pending() const override { return tasks.size(); }
 };
 
 // A machine with a running NPU, and everything on top of it.

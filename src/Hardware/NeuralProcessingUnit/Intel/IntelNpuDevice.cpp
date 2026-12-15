@@ -390,12 +390,13 @@ IntelNpuDeviceError IntelNpuDevice::destroy_context(uint32_t ssid) {
 }
 
 IntelNpuDeviceError IntelNpuDevice::map_buffer(uint32_t ssid, ArrayView<const IntelNpuDmaExtent> extents, uint64_t size, IntelNpuPageTable::MapFlags flags,
-                                               uint64_t* vpu_addr) {
+                                               uint64_t* vpu_addr, bool copied_only) {
   UserContext* c = context(ssid);
   if (!c || !vpu_addr) [[unlikely]] return fail(IntelNpuDeviceError::NoSuchContext);
   if (c->faulted) [[unlikely]] return fail(IntelNpuDeviceError::Faulted);
   uint64_t addr = 0;
-  if (!c->mmu.address_space().allocate(map_.user.start, map_.user.end, size, &addr)) [[unlikely]] return fail(IntelNpuDeviceError::NoRoom);
+  const IntelNpuAddressRange& range = copied_only ? map_.dma : map_.user;
+  if (!c->mmu.address_space().allocate(range.start, range.end, size, &addr)) [[unlikely]] return fail(IntelNpuDeviceError::NoRoom);
   if (!c->mmu.map(addr, extents, size, flags)) [[unlikely]] {
     c->mmu.address_space().release(addr, size);
     return fail(IntelNpuDeviceError::Mmu);

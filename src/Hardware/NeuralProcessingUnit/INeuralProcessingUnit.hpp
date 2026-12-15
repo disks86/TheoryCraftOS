@@ -34,7 +34,7 @@ class INeuralProcessingUnit : public IHardware {
   virtual uint32_t compute_units() const = 0;  // independent execution units
   virtual uint64_t memory_bytes() const = 0;   // dedicated on-device memory (0 = shares system RAM)
   // Whether large multiplications of 8-bit matrices (matmul_i8 and the kept matrices below) run on a neural unit of the machine's own. False where the CPU's
-  // cores do them, because there is no such unit, its firmware is not running, or this tree has no compiler for it (Intel's): a caller that has a better way
+  // cores do them, because there is no such unit, its firmware is not running, or this tree has no compiler for it: a caller that has a better way
   // to use those (or a GPU) should take it. May become false when the unit fails. Where it is true the unit keeps matrices.
   virtual bool computes_in_hardware() const { return false; }
   // The clock the unit times its work with (nullptr: it does not). It must outlive the unit.

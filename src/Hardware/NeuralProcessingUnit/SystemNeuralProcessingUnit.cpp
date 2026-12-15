@@ -173,17 +173,37 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   }
   intel_dev_ = util::move(device);
   intel_exec_ = UniquePointer<IntelNpuExecutor>::make(allocator, *intel_dev_, allocator, executor_config);
-  if (intel_exec_) intel_accel_ = UniquePointer<IntelNpuAccelerator>::make(allocator, cpu_, scheduler_, *intel_exec_);
-  if (intel_accel_) {
-    intel_accel_->set_clock(executor_config.clock);
-    active_ = intel_accel_.get();
-  }
+  if (intel_exec_) intel_accel_ = UniquePointer<IntelNpuAccelerator>::make(allocator, cpu_, scheduler_, *intel_exec_, allocator);
   description_.append("; firmware running");
+  if (!intel_accel_) [[unlikely]] return IntelNpuDeviceError::None;
+  intel_accel_->set_clock(executor_config.clock);
+  if (intel_accel_->start()) {
+    active_ = intel_accel_.get();
+    description_.append("; test products right, matrices are multiplied on the NPU");
+    return IntelNpuDeviceError::None;
+  }
+  description_.append("; not used: ");
+  description_.append(intel_accel_->problem());
+  if (intel_accel_->failed_run().status != IntelNpuExecutor::Status::Ok) {
+    description_.append(", ");
+    description_.append(intel_npu_run_status_name(intel_accel_->failed_run().status));
+    append_status(intel_accel_->failed_run().firmware_status);
+  }
   return IntelNpuDeviceError::None;
 }
 
-void SystemNeuralProcessingUnit::stop_amd_device() {
-  if (amd_accel_ && active_ == amd_accel_.get()) active_ = resting_;
+// A firmware's status word, if it gave one.
+void SystemNeuralProcessingUnit::append_status(uint32_t status) {
+  if (status == 0) return;
+  description_.append(", firmware status 0x");
+  char digits[9] = {};
+  for (uint32_t i = 0; i < 8; ++i) digits[i] = "0123456789abcdef"[status >> (28 - 4 * i) & 15];
+  description_.append(digits);
+}
+
+void SystemNeuralProcessingUnit::stop_devices() {
+  active_ = resting_;
+  intel_accel_.reset(), intel_exec_.reset(), intel_dev_.reset();
   amd_accel_.reset(), amd_exec_.reset(), amd_dev_.reset();
 }
 
@@ -242,12 +262,7 @@ AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IR
       description_.append(", ");
       description_.append(amd_xdna_error_name(amd_accel_->error()));
     }
-    if (amd_exec_->last_status()) {
-      description_.append(", firmware status 0x");
-      char digits[9] = {};
-      for (uint32_t i = 0; i < 8; ++i) digits[i] = "0123456789abcdef"[amd_exec_->last_status() >> (28 - 4 * i) & 15];
-      description_.append(digits);
-    }
+    append_status(amd_exec_->last_status());
   }
   return AmdXdnaError::None;
 }

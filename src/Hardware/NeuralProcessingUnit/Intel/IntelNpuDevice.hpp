@@ -110,6 +110,7 @@ class IntelNpuDevice {
   IntelNpuIpcStatus ipc_status() const { return ipc_status_; }           // for Ipc errors
   IntelNpuFirmwareError firmware_error() const { return firmware_error_; }
   const IntelNpuInfo& info() const { return hw_.info(); }
+  const IntelNpuPlatform& platform() const { return platform_; }
   const IntelNpuFirmware& firmware() const { return firmware_; }
   uint32_t boot_count() const { return boot_count_; }
   bool snoop() const { return config_.snoop; }
@@ -134,8 +135,9 @@ class IntelNpuDevice {
   // Aborts the context's jobs, tells the firmware to release it, and frees its queues and mappings.
   IntelNpuDeviceError destroy_context(uint32_t ssid);
   bool context_faulted(uint32_t ssid) const;
-  // Maps host memory (`extents` add up to `size`) into the context at a free NPU address; the address comes back in `vpu_addr`.
-  IntelNpuDeviceError map_buffer(uint32_t ssid, ArrayView<const IntelNpuDmaExtent> extents, uint64_t size, IntelNpuPageTable::MapFlags flags, uint64_t* vpu_addr);
+  // Maps host memory (`extents` add up to `size`) into the context at a free NPU address; the address comes back in `vpu_addr`. `copied_only` memory may be where only
+  // the copy engines reach, which on Meteor Lake is the only range with room for much.
+  IntelNpuDeviceError map_buffer(uint32_t ssid, ArrayView<const IntelNpuDmaExtent> extents, uint64_t size, IntelNpuPageTable::MapFlags flags, uint64_t* vpu_addr, bool copied_only = false);
   IntelNpuDeviceError unmap_buffer(uint32_t ssid, uint64_t vpu_addr, ArrayView<const IntelNpuDmaExtent> extents);
 
   // Queues and jobs.

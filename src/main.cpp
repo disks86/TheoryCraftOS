@@ -2355,8 +2355,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #endif
 #ifdef TCOS_INTEL_NPU
     // The Intel NPU: the firmware from /Linux/lib/firmware/intel/vpu is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
-    // on the executor runs jobs on it and the desktop loop services it. The tensor math of the NPU interface stays on the CPU (the NPU runs compiled graphs). Opt-in
-    // (-DTCOS_INTEL_NPU=ON): none of it has run on a real NPU, and there is no firmware file unless the user puts the linux-firmware one there.
+    // on the executor runs jobs on it and the desktop loop services it. On Meteor, Arrow and Lunar Lake a test multiplication is compiled and run, and if it is right the assistant
+    // multiplies on the NPU. Opt-in (-DTCOS_INTEL_NPU=ON): none of it has run on a real NPU, and there is no firmware file unless the user puts the linux-firmware one there.
     UniquePointer<hardware::PciMsi> npu_msi;
     int32_t npu_io_device = -1;
     bool npu_msi_working = false;
@@ -2383,7 +2383,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         npu_config.interrupts = npu_msi_working;
         const hardware::IntelNpuDeviceError npu_error = system_npu.start_intel_device(pci, &register_mapper, shared_allocator, npu_firmware.view(), wall_clock_microseconds(nullptr), npu_config);
         if (npu_error == hardware::IntelNpuDeviceError::None) {
-          Entry(Level::Ok, "NPU").text("firmware ").text(npu_firmware_name.c_str()).text(" running, ").text(npu_msi_working ? "interrupts: MSI" : "interrupts: polled");
+          Entry(system_npu.npu().computes_in_hardware() ? Level::Ok : Level::Warning, "NPU")
+              .text("firmware ").text(npu_firmware_name.c_str()).text(npu_msi_working ? " (interrupts: MSI): " : " (interrupts: polled): ").text(system_npu.description());
         } else {
           Entry(Level::Warning, "NPU").text("could not start the firmware: ").text(hardware::intel_npu_device_error_name(npu_error));
           npu_msi = UniquePointer<hardware::PciMsi>();
@@ -4977,7 +4978,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   video_codecs.shutdown();
   network.shutdown();
   printers.shutdown();
-  system_npu.stop_amd_device();   // (it can reach memory while its firmware runs)
+  system_npu.stop_devices();   // (it can reach memory while its firmware runs)
   usb.shutdown();  // resets the USB controllers and returns them to the firmware
   Entry(Level::Ok, "Shutdown").text("USB and network released");
 
