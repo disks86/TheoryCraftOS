@@ -99,6 +99,7 @@ class String {
   }
 
   bool assign(StringView text) {
+    if (text.empty()) return clear(), true;      // (append() leaves the old text's terminator where it is)
     if (!reserve(text.size())) [[unlikely]] return false;
     size_ = 0;
     return append(text);

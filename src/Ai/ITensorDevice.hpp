@@ -58,7 +58,7 @@ struct Weights {
   }
 };
 
-enum class Activation : uint8_t { Silu, Gelu };      // (Gelu: the tanh form, as models are trained with)
+enum class Activation : uint8_t { Silu, Gelu, ExactGelu };      // (Gelu: the tanh form, which most models are trained with; ExactGelu: the error function's)
 
 // One layer's attention. The cache has, for each key/value head, `capacity` positions of `head_width` halves, for the keys at `keys` and for the values at `values`.
 struct AttentionLayout {
@@ -73,6 +73,8 @@ class ITensorDevice {
   virtual StringView name() const = 0;
   // The memory there is for buffers as a whole (an estimate: create_buffer() has the last word).
   virtual uint64_t memory_bytes() const = 0;
+  // How much of it the buffers take now.
+  virtual uint64_t used_bytes() const = 0;
   // Whether that memory is the machine's RAM, so that a second copy of the weights in RAM would be a waste.
   virtual bool shares_memory() const = 0;
   // The device memory attend() needs besides the buffers, for `batch` queries of which each has `scores_of_one` bytes of scores.
@@ -96,6 +98,8 @@ class ITensorDevice {
   virtual void multiply(const Weights& w, Floats x, Floats y, uint32_t count) = 0;
   // Each vector of `width` floats divided by its root mean square, times `weight` (width floats) if there is one. x and y may be the same.
   virtual void normalize(Floats weight, Floats x, Floats y, uint32_t width, uint32_t count, float epsilon) = 0;
+  // Each vector of `width` floats less its mean. x and y may be the same.
+  virtual void center(Floats x, Floats y, uint32_t width, uint32_t count) = 0;
   // y = a * a_scale + b * b_scale over n floats (b may be none: then y = a * a_scale). y may be a or b.
   virtual void add(Floats a, float a_scale, Floats b, float b_scale, Floats y, uint32_t n) = 0;
   // Adds the vector `bias` (width floats) to each of count vectors.
@@ -108,8 +112,9 @@ class ITensorDevice {
   // Puts the keys and values of `count` tokens (kv_heads * head_width floats each) into the cache from position `past` on.
   virtual void store_keys(const AttentionLayout& a, Floats keys, Floats values, uint32_t past, uint32_t count) = 0;
   // For `count` queries (heads * head_width floats each) at the positions from `past` on: each looks at the positions up to its own, at most the last `window` of them (0: all).
+  // `together`: they look at all positions up to the last of them, later ones included (the parts of a picture see each other).
   // `scale` is what the products are multiplied by before the softmax. y gets heads * head_width floats for each.
-  virtual void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale) = 0;
+  virtual void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale, bool together) = 0;
   // y[i] = x[index[i]] and y[index[i]] += x[i] * scale[i], vectors of `width` floats; `index` holds `count` 32-bit numbers (for scatter_add() all different).
   virtual void gather(Floats x, Floats index, Floats y, uint32_t width, uint32_t count) = 0;
   virtual void scatter_add(Floats x, Floats index, Floats scale, Floats y, uint32_t width, uint32_t count) = 0;

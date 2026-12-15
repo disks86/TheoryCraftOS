@@ -32,6 +32,7 @@
 #include "Ai/ModelDownload.hpp"
 #include "Ai/ModelName.hpp"
 #include "Ai/ModelStore.hpp"
+#include "AiTestModel.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
 
@@ -165,13 +166,13 @@ struct World {
     return "\"digest\":\"" + digest + "\",\"size\":" + std::to_string(bytes.size());
   }
   std::string publish(const std::string& host, const std::string& repo, const std::string& tag, const std::string& bytes, const std::string& family = "qwen3",
-                      const std::string& quantization = "Q4_K_M") {
+                      const std::string& quantization = "Q4_K_M", const std::string& media = "") {
     const std::string type = "application/vnd.ollama.image.";
     const std::string config = blob(host, repo, "{\"model_format\":\"gguf\",\"model_family\":\"" + family + "\",\"model_type\":\"4.0B\",\"file_type\":\"" + quantization + "\"}");
     const std::string manifest = "{\"schemaVersion\":2,\"config\":{" + config + "},\"layers\":[{\"mediaType\":\"" + type + "model\"," + blob(host, repo, bytes) + "},{\"mediaType\":\"" +
                                  type + "template\"," + blob(host, repo, "{{ .Prompt }}") + "},{\"mediaType\":\"" + type + "params\"," +
                                  blob(host, repo, "{\"stop\":[\"<|im_end|>\"],\"temperature\":0.6,\"top_k\":20}") + "},{\"mediaType\":\"" + type + "system\"," +
-                                 blob(host, repo, "You are helpful.") + "}]}";
+                                 blob(host, repo, "You are helpful.") + "}" + (media.empty() ? "" : ",{\"mediaType\":\"" + type + "projector\"," + blob(host, repo, media) + "}") + "]}";
     net.answers["https://" + host + "/v2/" + repo + "/manifests/" + tag] = {200, manifest};
     return manifest;
   }
@@ -507,7 +508,7 @@ void test_hugging_face() {
   w.net.answers[link] = {200, file};
   CHECK_RESULT(w.run(view(link), {}, &r), ModelResult::Ok);
   CHECK(r.family.empty() && r.quantization == "Q8_0" && w.stored(view(link)) == file && w.stored(r.name) == file && w.store.remove(r.name));
-  w.net.answers["https://huggingface.co/api/models/user/Repo-GGUF?expand%5B%5D=gguf"] = {200, "{\"gguf\":{\"total\":751632384,\"architecture\":\"qwen3\"}}"};
+  w.net.answers["https://huggingface.co/api/models/user/Repo-GGUF?expand%5B%5D=gguf&expand%5B%5D=siblings"] = {200, "{\"gguf\":{\"total\":751632384,\"architecture\":\"qwen3\"}}"};
   CHECK_RESULT(w.run(view(link), {}, &r), ModelResult::Ok);
   CHECK(r.family == "qwen3" && r.parameters == "751M");
   CHECK_RESULT(w.run("hf.co/user/Repo-GGUF/resolve/main/big/m-00001-of-00003.gguf"), ModelResult::SplitModel);
@@ -543,8 +544,6 @@ void test_import() {
   CHECK_RESULT(small.store.import_file("/Desktop/m.gguf", &c, nullptr), ModelResult::NotEnoughSpace);
 }
 
-// ---- damaged texts ----------------------------------------------------------------------------------------------------------------------------------
-
 // Every text cut short anywhere, and with every bit flipped, in memory of exactly its size. `use` may take it or not, but what it takes must be in order.
 void damage(const std::string& text, const std::function<bool(StringView)>& use) {
   CHECK(use(view(text)));
@@ -559,6 +558,142 @@ void damage(const std::string& text, const std::function<bool(StringView)>& use)
     (void)use(StringView(flipped.data(), flipped.size()));
   }
 }
+
+// ---- the part that sees or hears ---------------------------------------------------------------------------------------------------------------------
+
+std::string small_model(uint32_t seed = 1) {
+  ai_test::RandomShape s;
+  s.layers = 1, s.width = 32, s.heads = 2, s.kv_heads = 1, s.feed_forward = 32;
+  return ai_test::random_model(s, seed);
+}
+std::string small_media(const char* kind = "idefics3", uint32_t out = 32) {
+  ai_test::EncoderShape s;
+  s.kind = kind, s.layers = 1, s.side = 16, s.out = out;
+  return ai_test::encoder_model(s);
+}
+
+void test_media() {
+  const std::string model = small_model(), eyes = small_media(), ears = small_media("ultravox"), strange = small_media("idefics3", 64);
+  const char *host = "registry.ollama.ai", *repo = "library/qwen3";
+  const auto stored_media = [](World& w, const ModelRecord& r) {
+    const UniquePointer<SplitFileSource> s = w.store.open_media(r);
+    std::string bytes(s ? s->size() : 0, 0);
+    CHECK(!s || s->read(0, ByteView(reinterpret_cast<uint8_t*>(bytes.data()), bytes.size())));
+    return bytes;
+  };
+  for (const std::string& media : {eyes, ears}) {
+    World w;
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", media);
+    ModelRecord r(g_allocator), found(g_allocator);
+    CHECK_RESULT(w.run("qwen3:4b", {}, &r), ModelResult::Ok);
+    CHECK(w.store.find("qwen3:4b", &found) && w.stored() == model);
+    for (const ModelRecord* x : {&r, &found})
+      CHECK(x->media_bytes == media.size() && x->media_digest == view(sha(media)) && x->pictures == (media == eyes) && x->sounds == (media == ears) && x->media_problem.empty() && stored_media(w, *x) == media);
+    CHECK(w.progress.bytes_total() == model.size() + media.size() && w.progress.bytes_done() == w.progress.bytes_total() && w.unfinished() == 0);
+    CHECK_RESULT(w.run(), ModelResult::Ok);
+    CHECK(w.net.offsets.size() == 2);
+    // Its file went missing: only it is fetched again.
+    CHECK(w.files.remove(view(w.folder() + "/media.000")) == Status::Ok && !w.store.open_media(found));
+    CHECK_RESULT(w.run(), ModelResult::Ok);
+    CHECK(w.net.offsets.size() == 3 && w.stored() == model && stored_media(w, found) == media);
+    CHECK(w.store.remove("qwen3:4b") && !w.exists(w.folder()));
+  }
+  // Stopped in either file, and gone on with.
+  for (const uint64_t stop : {uint64_t{3000}, model.size() + 1000, model.size() + 5000}) {
+    World w;
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", eyes);
+    uint64_t sent_before = 0;
+    w.net.during = [&](uint64_t sent) {
+      if ((w.net.offsets.size() == 2 ? model.size() : 0) + sent >= stop) w.progress.request_cancel();
+      sent_before = sent;
+    };
+    CHECK_RESULT(w.run(), ModelResult::Cancelled);
+    uint64_t done = 0, total = 0;
+    CHECK(w.unfinished(&done, &total) == 1 && total == model.size() + eyes.size() && done >= stop && done < stop + 1000 && w.finished() == 0 && sent_before > 0);
+    w.net.during = nullptr;
+    w.progress.cancel = false;
+    ModelRecord r(g_allocator);
+    CHECK_RESULT(w.run("qwen3:4b", {}, &r), ModelResult::Ok);
+    CHECK(w.stored() == model && stored_media(w, r) == eyes && w.net.offsets[stop > model.size() ? 2 : 1] == (stop > model.size() ? done - model.size() : done) && w.net.offsets.size() == 3);
+  }
+  // A model from before its part was known about: only that is fetched.
+  {
+    World w;
+    w.publish(host, repo, "4b", model);
+    CHECK_RESULT(w.run(), ModelResult::Ok);
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", eyes);
+    ModelRecord r(g_allocator);
+    w.net.break_after = 2000, w.net.breaks = 2;
+    CHECK_RESULT(w.run("qwen3:4b", {}, &r), ModelResult::Ok);
+    CHECK(r.pictures && w.stored() == model && stored_media(w, r) == eyes && w.net.offsets.size() == 4 && w.net.offsets[1] == 0 && w.net.offsets[2] == 2000);
+  }
+  // One that does not belong to the model, or is of a kind nobody knows: the model works, and it is said why it does not see. It is not fetched again and again.
+  for (const std::string& media : {strange, small_media("from-the-future"), model_bytes(9000, 8)}) {
+    World w;
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", media);
+    ModelRecord r(g_allocator), found(g_allocator);
+    CHECK_RESULT(w.run("qwen3:4b", {}, &r), ModelResult::Ok);
+    CHECK(!r.pictures && !r.sounds && !r.media_bytes && !r.media_problem.empty() && w.stored() == model && !w.exists(w.folder() + "/media.000"));
+    CHECK(w.store.find("qwen3:4b", &found) && found.media_problem == r.media_problem);
+    CHECK_RESULT(w.run(), ModelResult::Ok);
+    CHECK(w.net.offsets.size() == 2);
+  }
+  // Other bytes than were promised.
+  {
+    World w;
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", eyes);
+    std::string& body = w.net.answers["https://" + std::string(host) + "/v2/" + repo + "/blobs/" + sha(eyes)].body;
+    body[300] ^= 1;
+    CHECK_RESULT(w.run(), ModelResult::Damaged);
+    CHECK(w.finished() == 0 && w.unfinished() == 0);
+  }
+  // Too little room for both is known before anything is fetched.
+  {
+    World w(model.size() + eyes.size() / 2);
+    w.publish(host, repo, "4b", model, "qwen3", "Q4_K_M", eyes);
+    CHECK_RESULT(w.run(), ModelResult::NotEnoughSpace);
+    CHECK(w.net.offsets.empty());
+  }
+  // A file of a repository, whose part is found in its list of files.
+  {
+    World w;
+    const std::string site = "https://huggingface.co/user/Repo-GGUF", link = site + "/resolve/main/big/m-Q8_0.gguf";
+    const auto file = [&](const std::string& name, const std::string& bytes) {
+      w.net.answers[site + "/raw/main/" + name] = {200, "version https://git-lfs.github.com/spec/v1\noid " + sha(bytes) + "\nsize " + std::to_string(bytes.size()) + "\n"};
+      w.net.answers[site + "/resolve/main/" + name] = {200, bytes};
+    };
+    file("big/m-Q8_0.gguf", model), file("big/mmproj-m-f16.gguf", eyes);
+    const std::string info = "{\"gguf\":{\"total\":7,\"architecture\":\"llama\"},\"siblings\":[{\"rfilename\":\"README.md\"},{\"rfilename\":\"mmproj-other-f16.gguf\"},{\"rfilename\":\"big/mmproj-m-Q8_0.gguf\"},"
+                             "{\"rfilename\":\"big/mmproj-m-f16.gguf\"},{\"rfilename\":\"big/mmproj-m-f32.gguf\"},{\"rfilename\":\"big/m-Q8_0.gguf\"},{\"rfilename\":\"big/x/mmproj.gguf\"}]}";
+    w.net.answers["https://huggingface.co/api/models/user/Repo-GGUF?expand%5B%5D=gguf&expand%5B%5D=siblings"] = {200, info};
+    ModelRecord r(g_allocator);
+    CHECK_RESULT(w.run(view(link), {}, &r), ModelResult::Ok);
+    CHECK(r.pictures && stored_media(w, r) == eyes);
+    damage(info, [](StringView text) {
+      const Value v = parse_json(g_allocator, text);
+      String out(g_allocator);
+      if (!v.is_object()) return false;
+      CHECK(choose_media_file(v, "big/m-Q8_0.gguf", &out) && (out.empty() || (out.view().starts_with("big/") && out.view().ends_with(".gguf"))));
+      return true;
+    });
+  }
+  // From a folder: the one that fits best lies beside it; alone it is no model.
+  {
+    World w;
+    w.write("/Desktop/Downloads/Small-Q8_0.gguf", model), w.write("/Desktop/Downloads/mmproj-Other.gguf", strange), w.write("/Desktop/Downloads/mmproj-ears.gguf", ears);
+    w.write("/Desktop/Downloads/mmproj-Small-f16.gguf", eyes), w.write("/Desktop/Downloads/mmproj-broken-Small.gguf", eyes.substr(0, 500));
+    ModelRecord r(g_allocator), alone(g_allocator), plain(g_allocator);
+    CHECK_RESULT(w.store.import_file("/Desktop/Downloads/Small-Q8_0.gguf", &r, &w.progress), ModelResult::Ok);
+    CHECK(r.pictures && !r.sounds && stored_media(w, r) == eyes && r.media_digest == view(sha(eyes)) && w.stored(r.name) == model && w.exists("/Desktop/Downloads/mmproj-Small-f16.gguf"));
+    CHECK_RESULT(w.store.import_file("/Desktop/Downloads/mmproj-Small-f16.gguf", &alone, nullptr), ModelResult::MediaPart);
+    w.write("/Desktop/Small-Q8_0.gguf", model);
+    CHECK(plain.name.assign("local/plain"));
+    CHECK_RESULT(w.store.import_file("/Desktop/Small-Q8_0.gguf", &plain, nullptr), ModelResult::Ok);
+    CHECK(!plain.media_bytes && !plain.pictures && plain.media_problem.empty());
+  }
+}
+
+// ---- damaged texts ----------------------------------------------------------------------------------------------------------------------------------
 
 void test_damaged_texts() {
   World w;
@@ -587,13 +722,26 @@ void test_damaged_texts() {
     CHECK(parse_model_name(r.name, &n) && n.folder == "qwen3=4b" && valid_digest(r.digest) && r.bytes && r.bytes <= kMaxModelBytes && r.params.is_object());
     return true;
   });
+  {
+    ModelRecord r(g_allocator);
+    String text(g_allocator);
+    r.bytes = 5, r.media_bytes = 70, r.pictures = true;
+    CHECK(r.name.assign("qwen3:4b") && r.digest.assign(view(sha("x"))) && r.media_digest.assign(view(sha("y"))) && r.media_problem.assign("why") && write_model_record(r, &text));
+    damage(str(text), [](StringView t) {
+      ModelRecord back(g_allocator);
+      if (!parse_model_record(t, "qwen3=4b", &back)) return false;
+      CHECK(back.media_bytes <= kMaxModelBytes && (back.media_bytes ? valid_digest(back.media_digest) : !back.pictures && !back.sounds));
+      return true;
+    });
+  }
   ModelStore::State state(g_allocator);
   String text(g_allocator);
-  state.total = 77;
-  CHECK(state.name.assign("qwen3:4b") && state.digest.assign(view(sha("x"))) && write_download_state(state, &text));
+  state.total = 77, state.media_total = 88;
+  CHECK(state.name.assign("qwen3:4b") && state.digest.assign(view(sha("x"))) && state.media_digest.assign(view(sha("y"))) && write_download_state(state, &text));
   damage(str(text), [](StringView t) {
     ModelStore::State s(g_allocator);
     if (!parse_download_state(t, "qwen3=4b", &s)) return false;
+    CHECK((s.media_total ? valid_digest(s.media_digest) : s.media_digest.empty()) && s.media_total <= kMaxModelBytes);
     CHECK((s.digest.empty() || valid_digest(s.digest)) && s.total && s.total <= kMaxModelBytes);
     return true;
   });
@@ -628,6 +776,7 @@ void test_catalog() {
   CHECK(search_models("", &found) && found.count() == model_catalog().size());
   CHECK(search_models("  QWEN3   4b ", &found) && found.count() == 1 && found[0]->name == "qwen3:4b");
   CHECK(search_models("experts ibm", &found) && found.count() == 1 && found[0]->family == "granitemoe");
+  CHECK(search_models("pictures", &found) && found.count() >= 2 && search_models("sound", &found) && found.count() >= 1);
   CHECK(search_models("nonsense", &found) && found.count() == 0);
 }
 
@@ -647,6 +796,7 @@ int main(int argc, char** argv) {
   test_space();
   test_hugging_face();
   test_import();
+  test_media();
   test_damaged_texts();
   test_catalog();
   CHECK(g_allocator.live == 0);

@@ -39,14 +39,29 @@ struct ToolCall {
   String raw;           // as the model wrote it, with its marks
 };
 
+// A picture or recording that is part of what the user said.
+struct Attachment {
+  enum class Kind : uint8_t { Picture, Sound };
+  explicit Attachment(allocators::IAllocator& a) : name(a), file(a), source(a) {}
+  Kind kind = Kind::Picture;
+  String name;             // as the user knows it: "cat.png"
+  String file;             // the copy in the assistant's folder (ChatStore::path_of_file); "": none yet
+  String source;           // where it is to be copied from; not kept
+  bool failed = false;     // it could not be read
+
+  // By the extension. False: neither a picture nor sound.
+  [[nodiscard]] static bool kind_of(StringView name, Kind* out);
+};
+
 struct ChatMessage {
   enum class Role : uint8_t { User, Assistant, Tool };
-  explicit ChatMessage(allocators::IAllocator& a) : text(a), thinking(a), calls(a), tool(a) {}
+  explicit ChatMessage(allocators::IAllocator& a) : text(a), thinking(a), calls(a), tool(a), attachments(a) {}
   Role role = Role::User;
   String text;
   String thinking;          // Assistant: what it thought first
   List<ToolCall> calls;     // Assistant: the tools it called then; the Tool messages that follow answer them in order
   String tool;              // Tool: whose answer this is
+  List<Attachment> attachments;      // User
   bool failed = false;      // Tool: it did not do what it was asked. Assistant: the answer was stopped or broke off
 };
 
@@ -72,6 +87,13 @@ class PromptWriter {
     Value tools;                                  // an array of tool definitions (ToolBox::definitions), or Undefined
     bool think = true;
     TemplateClock now;
+    // Attachments. What the model cannot take, or has failed, is only mentioned. `place` appends the tokens that stand for one it can take.
+    bool pictures = false, sounds = false;
+    StringView picture_word;                      // what the model's template writes in a picture's place ("<image>"); it is taken out again
+    bool (*place)(void* context, const Attachment& attachment, List<TokenId>* out) = nullptr;
+    void* context = nullptr;
+
+    bool takes(const Attachment& a) const { return place && !a.failed && (a.kind == Attachment::Kind::Picture ? pictures : sounds); }
   };
   // The tokens of the conversation, up to where the model's answer starts. *thinking: the answer starts in the middle of a thought.
   [[nodiscard]] bool write(const Request& request, const Tokenizer& tokenizer, List<TokenId>* out, bool* thinking, String* error) const;
@@ -82,6 +104,7 @@ class PromptWriter {
   ChatTemplate template_;
   String begin_, end_;
   bool supports_tools_ = false, supports_thinking_ = false, names_calls_ = false;
+  bool knows_pictures_ = false, wants_lists_ = false;      // the template has a place for pictures; a message's content must be a list of its parts
 };
 
 // Takes a model's answer apart while it is being written. The forms of tool calls it knows: <tool_call>{...}</tool_call> (Qwen, Hermes and many more),

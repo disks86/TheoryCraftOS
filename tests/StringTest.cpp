@@ -110,7 +110,7 @@ int main() {
     CHECK(s.append_uint(0) && s.append_uint(1234567890123ull) && s == "Jello, world!01234567890123");
     s.clear(); CHECK(s.empty() && s.c_str()[0] == 0 && s.capacity() > 0);
     CHECK(s.append_int(-42) && s == "-42" && s.append_int(0) && s == "-420");
-    CHECK(s.assign("") && s.empty());
+    CHECK(s.assign("") && s.empty() && s.c_str()[0] == 0);
     // growth keeps content, many appends
     String big(alloc);
     for (int i = 0; i < 1000; ++i) CHECK(big.push_back((char)('a' + i % 26)));
