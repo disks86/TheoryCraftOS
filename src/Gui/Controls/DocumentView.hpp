@@ -145,6 +145,9 @@ class DocumentView : public Control {
   PageSize page_size(uint32_t zoom_percent) const;
   // Draws a page onto `renderer` at (0, 0), paper included. False if memory ran out or there is no such page.
   [[nodiscard]] bool render_page(graphics::IRenderer2D& renderer, uint32_t page, uint32_t zoom_percent);
+  // The document as a PDF file into `*out` (WordProcessor/PdfExport.hpp): its pages on the sheet the view sets them on, titled `title`.
+  // The document is not changed. On failure `*out` is empty.
+  [[nodiscard]] Status export_pdf(StringView title, ByteBuffer* out);
 
   bool focusable() const override { return true; }
   bool shows_caret() const override { return focused() && enabled(); }

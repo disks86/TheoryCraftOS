@@ -582,6 +582,7 @@ StringView builtin_format(uint32_t id) { return id < 50 ? StringView(kBuiltin[id
 
 bool find_builtin_format(StringView code, uint32_t* id) {
   for (uint32_t i = 0; i < 50; ++i) {
+    if ((i >= 5 && i <= 8) || (i >= 41 && i <= 44)) continue;   // (money: what these show depends on the country, so files spell them out)
     if (!kBuiltin[i][0] || !code.equals(kBuiltin[i])) continue;
     *id = i;
     return true;
