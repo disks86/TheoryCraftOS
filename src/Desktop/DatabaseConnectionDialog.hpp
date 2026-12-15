@@ -38,7 +38,7 @@ namespace desktop {
 
 class DatabaseConnectionDialog final : public gui::Frame {
  public:
-  static constexpr int32_t kWidth = 480, kHeight = 412, kMessageLines = 3;
+  static constexpr int32_t kWidth = 480, kHeight = 441, kMessageLines = 3;
   static constexpr uint32_t kTestTimeoutMs = 10000;
 
   explicit DatabaseConnectionDialog(allocators::IAllocator& allocator);
@@ -66,6 +66,7 @@ class DatabaseConnectionDialog final : public gui::Frame {
   gui::TextBox& user_box() { return user_; }
   gui::TextBox& password_box() { return password_; }
   gui::DropDown& encryption_box() { return tls_; }
+  gui::DropDown& login_box() { return login_; }
   gui::Button& browse_button() { return browse_; }
   gui::Button& test_button() { return test_; }
   gui::Button& ok_button() { return ok_; }
@@ -83,6 +84,10 @@ class DatabaseConnectionDialog final : public gui::Frame {
   database::IDatabaseDriver* driver() const;
   void type_changed();
   void encryption_changed();
+  void login_changed();
+  void say_what_follows();
+  void fill_encryption(database::TlsMode chosen);
+  database::TlsMode encryption() const;
   void browse_now();
   void file_picked();
   void test_now();
@@ -102,11 +107,11 @@ class DatabaseConnectionDialog final : public gui::Frame {
   uint32_t id_ = 0;
   bool accepted_ = false;
   bool password_kept_ = false;   // the connection has a password that the box does not show
-  gui::Panel type_row_, name_row_, host_row_, port_row_, user_row_, password_row_, tls_row_, spacer_, gap_, filler_;
-  gui::Label type_label_, name_label_, host_label_, port_label_, database_label_, user_label_, password_label_, tls_label_, note_;
+  gui::Panel type_row_, name_row_, host_row_, port_row_, login_row_, user_row_, password_row_, tls_row_, spacer_, gap_, filler_;
+  gui::Label type_label_, name_label_, host_label_, port_label_, database_label_, login_label_, user_label_, password_label_, tls_label_, note_;
   gui::Label lines_[kMessageLines];   // the message, wrapped
   String message_, wrapped_;
-  gui::DropDown type_, tls_;
+  gui::DropDown type_, login_, tls_;
   gui::TextBox name_, host_, port_, database_, user_, password_;
   gui::Button browse_, test_, ok_, cancel_;
   StackColumn column_;

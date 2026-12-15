@@ -34,7 +34,7 @@ constexpr uint8_t kVersionField[8] = {6, 1, 0xB1, 0x1D, 0, 0, 0, 15};
 void secure_zero(uint8_t* p, uint64_t n) {
   for (uint64_t i = 0; i < n; ++i) __atomic_store_n(&p[i], uint8_t{0}, __ATOMIC_RELAXED);
 }
-constexpr uint32_t kAvEol = 0, kAvFlags = 6, kAvTimestamp = 7;
+constexpr uint32_t kAvEol = 0, kAvFlags = 6, kAvTimestamp = 7, kAvTargetName = 9, kAvChannelBindings = 10;
 
 uint32_t le32(const uint8_t* p) { return p[0] | (p[1] << 8) | (p[2] << 16) | (uint32_t{p[3]} << 24); }
 uint32_t le16(const uint8_t* p) { return static_cast<uint32_t>(p[0] | (p[1] << 8)); }
@@ -178,6 +178,15 @@ bool NtlmSecurity::verify(ConstByteView message, ConstByteView signature) {
 
 NtlmClient::~NtlmClient() { secure_zero(session_key_, 16); }
 
+bool channel_binding_hash(allocators::IAllocator& allocator, StringView type, ConstByteView data, uint8_t out[16]) {
+  ByteBuffer bindings(allocator);
+  if (!bindings.put_zeros(16) /* no addresses: each a type and a length */ || !bindings.put32(static_cast<uint32_t>(type.size() + 1 + data.size())) || !bindings.append(type.bytes()) ||
+      !bindings.put8(':') || !bindings.append(data)) [[unlikely]]
+    return false;
+  crypto::hash(crypto::HashKind::Md5, bindings.view(), out);
+  return true;
+}
+
 bool NtlmClient::negotiate(ByteBuffer* out) {
   negotiate_.clear();
   uint32_t flags = kUnicode | kRequestTarget | kSign | kNtlm | kAlwaysSign | kExtendedSecurity | kTargetInfo | k128 | k56;
@@ -261,6 +270,13 @@ bool NtlmClient::authenticate(ConstByteView challenge, const NtlmCredentials& cr
     at += 4 + length;
   }
   if (have_time && !flags_pair_seen && !credentials.anonymous() && (!pairs.put16(kAvFlags) || !pairs.put16(4) || !pairs.put32(2))) return false;
+  if (!target_info.empty() && !credentials.anonymous() && !service_.empty()) {
+    ByteBuffer name(allocator_);
+    if (!util::append_utf16le(&name, service_) || name.size() > 0xFFFF || !pairs.put16(kAvTargetName) || !pairs.put16(static_cast<uint16_t>(name.size())) || !pairs.append(name.view())) [[unlikely]]
+      return false;
+  }
+  if (!target_info.empty() && !credentials.anonymous() && channel_binding_.size() == 16 && (!pairs.put16(kAvChannelBindings) || !pairs.put16(16) || !pairs.append(channel_binding_))) [[unlikely]]
+    return false;
   if (!pairs.put_zeros(4)) [[unlikely]] return false;   // MsvAvEOL
 
   uint32_t wanted = kUnicode | kRequestTarget | kSign | kNtlm | kAlwaysSign | kExtendedSecurity | kTargetInfo | k128 | k56;

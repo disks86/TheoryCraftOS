@@ -79,6 +79,10 @@ class NtlmSecurity {
   bool key_exchange_ = false, active_ = false;
 };
 
+// The hash of a channel binding as NTLM and the GSS-API carry it (RFC 4121 4.1.1.2, MS-NLMP 2.2.2.1): MD5 of a gss_channel_bindings_struct with no addresses and
+// the application data "<type>:<data>", e.g. "tls-unique:" and the Finished message.
+[[nodiscard]] bool channel_binding_hash(allocators::IAllocator& allocator, StringView type, ConstByteView data, uint8_t out[16]);
+
 class NtlmClient {
  public:
   explicit NtlmClient(allocators::IAllocator& allocator) : allocator_(allocator), negotiate_(allocator) {}
@@ -88,6 +92,13 @@ class NtlmClient {
 
   // Ask for key exchange, signing, sealing and send the version field (call before negotiate()). Off by default.
   void set_confidentiality(bool on) { confidential_ = on; }
+  // What the login is for (MS-NLMP 3.1.5.1.2), so that nobody in between can use it for another service or over another connection: the service's
+  // principal name ("MSSQLSvc/db.example.com:1433") and the hash of the TLS channel binding (channel_binding_hash(); empty for none). Both must stay
+  // valid until authenticate(). Sent only to a server whose challenge has target information.
+  void set_binding(StringView service, ConstByteView channel_binding) {
+    service_ = service;
+    channel_binding_ = channel_binding;
+  }
   // The NEGOTIATE_MESSAGE to send first (appended to `out`).
   bool negotiate(ByteBuffer* out);
   // Given the server's CHALLENGE_MESSAGE, appends the AUTHENTICATE_MESSAGE to `out` and works out the session key. `now_filetime` is the time as a
@@ -115,6 +126,8 @@ class NtlmClient {
  private:
   allocators::IAllocator& allocator_;
   ByteBuffer negotiate_;
+  StringView service_;
+  ConstByteView channel_binding_;
   bool have_key_ = false, confidential_ = false;
   uint32_t flags_ = 0;
   uint8_t session_key_[16] = {};

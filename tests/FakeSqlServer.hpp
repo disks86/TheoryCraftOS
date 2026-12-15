@@ -162,6 +162,9 @@ struct FakeSqlServer {
   bool drop_after_login = false;
   std::function<Bytes(const std::string& sql, const std::vector<Parameter>& parameters)> answer;   // the tokens for a statement
   std::map<std::string, Bytes> answers;   // or here, by the SQL
+  // Takes the tokens of a Windows login: true when it goes on (with `reply`); `accepted` says how it ended.
+  std::function<bool(const Bytes& token, Bytes* reply, bool* accepted)> windows;
+  uint8_t instance_answer = 0xFF;  // the answer about the instance in PRELOGIN (1: it is another one); 0xFF: none
   std::function<void()> on_wait;   // the client waits and there is nothing
 
   // --- What it saw
@@ -171,6 +174,7 @@ struct FakeSqlServer {
   std::vector<Parameter> parameters;
   std::string declarations;
   bool interrupted_first = false, interrupted_rows = false;   // an attention gets two messages: how the statement ended (after some rows), and the acknowledgement
+  int sspi_messages = 0;
   int logins = 0, attentions = 0, prelogins = 0;
   uint8_t asked_encryption = 0xFF;
   std::string instance;
@@ -230,6 +234,11 @@ struct FakeSqlServer {
   void take(uint8_t type) {
     if (type == 0x12) return prelogin();
     if (type == 0x10) return log_in();
+    if (type == 0x11) {
+      ++sspi_messages;
+      if (!in_windows_login) complain("a token of a Windows login out of place");
+      return windows_step(stream);
+    }
     if (type == 0x06) {
       ++attentions;
       if (!stream.empty()) complain("an attention with a body");
@@ -332,6 +341,10 @@ struct FakeSqlServer {
       if (stream[at] == 2) instance = stream.c_str() + offset;
     }
     if (silent) return;
+    if (instance_answer != 0xFF) {
+      out += packets_of(tds::hex("00 0010 0006 01 0016 0001 02 0017 0001 FF") + tds::hex("100003E80000") + tds::u8(encryption) + tds::u8(instance_answer));
+      return;
+    }
     // VERSION and ENCRYPTION
     out += packets_of(tds::hex("00 000B 0006 01 0011 0001 FF") + tds::hex("100003E80000") + tds::u8(encryption));
   }
@@ -382,9 +395,35 @@ struct FakeSqlServer {
       const Bytes route = tds::u8(0) + tds::u16(route_port) + tds::us_varchar(route_host);
       return say(tds::login_ack(protocol, major) + tds::env(20, tds::u16(uint32_t(route.size())) + route + tds::u16(0)) + tds::done());
     }
+    if (uint8_t(stream[25]) & 0x80) {
+      entry = 78;
+      const size_t offset = get(&entry, 2);
+      size_t length = get(&entry, 2);
+      entry = 90;
+      const size_t large = get(&entry, 4);
+      if (length == 0xFFFF && large) length = large;
+      if (!login["user"].empty() || !login["password"].empty()) complain("a Windows login with a user or password in the open");
+      if (!windows || offset + length > stream.size()) return complain("a Windows login that cannot be");
+      in_windows_login = true;
+      return windows_step(stream.substr(offset, length));
+    }
     if (login["user"] != user || login["password"] != password) return say(tds::error(18456, "Login failed for user '" + login["user"] + "'.", 14) + tds::done(tds::kFailed));
+    welcome(Bytes());
+  }
+  bool in_windows_login = false;
+  void windows_step(const Bytes& token) {
+    Bytes reply;
+    bool accepted = false;
+    const bool more = windows(token, &reply, &accepted);
+    const Bytes said = reply.empty() ? Bytes() : tds::hex("ED") + tds::u16(uint32_t(reply.size())) + reply;
+    if (more) return say(said);
+    in_windows_login = false;
+    if (!accepted) return say(tds::error(18452, "Login failed. The login is from an untrusted domain and cannot be used with Integrated authentication.", 14) + tds::done(tds::kFailed));
+    welcome(said);
+  }
+  void welcome(const Bytes& last_token) {
     const std::string database = login["database"].empty() ? "master" : login["database"];
-    Bytes b = tds::env_text(1, database, "master") + tds::info(5701, "Changed database context to '" + database + "'.") + tds::env(7, tds::u8(5) + collation + tds::u8(0)) +
+    Bytes b = last_token + tds::env_text(1, database, "master") + tds::info(5701, "Changed database context to '" + database + "'.") + tds::env(7, tds::u8(5) + collation + tds::u8(0)) +
               tds::env_text(2, "us_english", "") + tds::info(5703, "Changed language setting to us_english.") + login_extra + tds::login_ack(protocol, major);
     if (packet_size) b += tds::env_text(4, std::to_string(packet_size), "4096");
     if (asked_utf8) b += tds::hex("AE 0A 01000000 01 FF");

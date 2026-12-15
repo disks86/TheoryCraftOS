@@ -169,6 +169,9 @@ class TlsSocket final : public ITcpSocket {
   bool client_certificate_sent() const { return client_certificate_sent_; }
   // Keying material for `label` (RFC 5705 for TLS 1.2, RFC 8446 7.5 for 1.3) into `out`, once the handshake is done. `use_context` false: no
   // context at all (TLS 1.2 tells that apart from an empty one). False before the handshake, or for a label or context out of range.
+  // The "tls-unique" channel binding (RFC 5929 3): the first Finished message of a TLS 1.2 handshake, which ties a login inside the connection to it.
+  // Empty before the handshake is done, and for TLS 1.3, which has none.
+  ConstByteView tls_unique() const { return handshake_complete() && !tls13_ ? ConstByteView(first_finished_).first(first_finished_length_) : ConstByteView(); }
   [[nodiscard]] bool export_keying_material(StringView label, ConstByteView context, bool use_context, ByteView out) const;
 
  private:
@@ -255,6 +258,8 @@ class TlsSocket final : public ITcpSocket {
   uint32_t dh_bits_ = 0;
   uint16_t key_exchange_group_ = 0;
   char alpn_selected_[32] = {};
+  uint8_t first_finished_[12] = {};   // TLS 1.2: see tls_unique()
+  uint32_t first_finished_length_ = 0;
   tls::RecordProtection read_, write_;
   // after the handshake (TLS 1.3 key updates)
   uint8_t client_traffic_secret_[48] = {}, server_traffic_secret_[48] = {};

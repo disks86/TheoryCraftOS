@@ -1,4 +1,7 @@
 """What database_live.py asks each server, and what must come back (regular expressions, in order)."""
+import re
+import socket
+import threading
 
 
 def tls_cases(r, kind, user, db):
@@ -135,6 +138,47 @@ def sqlserver(r, pw):
     r.case('sqlserver: wrong password', u(password='wrong'), [], ['^! connect authentication failed .*Login failed'])
     r.case('sqlserver: no such database', u(db='nope'), [], ['^! connect .*nope'])
     tls_cases(r, 'sqlserver', 'sa', 'shop')
+    # TDS 8: TLS before anything else, and always a certificate that is checked.
+    which = "SELECT CASE WHEN protocol_version = 0x08000000 THEN 'tds 8' ELSE 'older' END, encrypt_option FROM sys.dm_exec_connections WHERE session_id = @@SPID"
+    # SQL Server 2022 for Linux refuses every strict connection, whoever asks and whatever its certificate (its error 17821); 2025 takes them.
+    found = re.search(r'version=(\d+)', r.case('sqlserver: its version', u(), [], ['connected']))
+    if found and int(found.group(1)) >= 17:
+        r.case('sqlserver: strict encryption', u(options='sslmode=strict'), [which, "SELECT REPLICATE(CAST(N'x' AS nvarchar(max)), 50000) AS big", ".cancel 500 WAITFOR DELAY '00:01:00'", 'SELECT 2'],
+               ['encrypted=1', r'^= tds 8\|TRUE$', 'x{1000}', '^! cancelled', '^= 2$'], never=('AddressSanitizer', 'runtime error'))
+        r.case('sqlserver: strict, wrong password', u(options='sslmode=strict', password='wrong'), [], ['^! connect authentication failed .*Login failed'])
+    else:
+        print('skip sqlserver: strict encryption (this server does not take it)')
+        r.case('sqlserver: strict encryption refused', u(options='sslmode=strict'), [], ['^! connect TLS failed'])
+    r.case('sqlserver: encrypted, not strict', u(options='sslmode=verify-full'), [which], ['encrypted=1', r'^= older\|TRUE$'])
+    r.case('sqlserver: strict, certificate of somebody else', u(options='sslmode=strict'), [], ['^! connect TLS failed'], ca='other.pem')
+    # A Windows login: this server is in no domain, and says so after it has read the token.
+    r.case('sqlserver: Windows login without a domain', u('CORP%5Calice', options='sslmode=no-verify'), [], ['^! connect (authentication|connection) failed'])
+    # Named instances: SQL Server for Linux has no Browser service, so a stand-in answers for it.
+    port = int(u().rsplit(':', 1)[1].split('/')[0])
+    browser = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    browser.bind(('127.0.0.1', 1434))
+    asked = []
+
+    def answer():
+        while True:
+            request, peer = browser.recvfrom(512)
+            if request == b'stop': return
+            asked.append(request)
+            text = f'ServerName;HOST;InstanceName;MSSQLSERVER;IsClustered;No;Version;16.0.1000.6;tcp;{port};;'.encode() if request == b'\x04mssqlserver2\0' else b''
+            text = text.replace(b'InstanceName;MSSQLSERVER;', b'InstanceName;MSSQLSERVER2;')
+            if text: browser.sendto(b'\x05' + len(text).to_bytes(2, 'little') + text, peer)
+
+    thread = threading.Thread(target=answer)
+    thread.start()
+    try:
+        # The real server knows itself by another name: the port is found and the server reached, and its own word about the instance is heeded.
+        r.case('sqlserver: an instance that moved', f'sqlserver://sa:{pw}@localhost%5Cmssqlserver2/?sslmode=no-verify', [], ['^! connect connection failed .*another instance'])
+        r.case('sqlserver: an instance that nobody knows', f'sqlserver://sa:{pw}@localhost%5Cnobody/?sslmode=no-verify', [], ['^! connect connection failed .*SQL Server Browser'])
+    finally:
+        browser.sendto(b'stop', ('127.0.0.1', 1434))
+        thread.join()
+        browser.close()
+    if len(asked) < 2: raise SystemExit('the stand-in for SQL Server Browser was not asked')
     r.case('sqlserver: numbers and text', u(db='shop'), [
         "SELECT CAST(1 AS bit), CAST(255 AS tinyint), CAST(-32768 AS smallint), -2147483648, CAST(-9223372036854775808 AS bigint), CAST(1.5 AS real), CAST(0.1 AS float), CAST('12345678901234567890.123456789' AS decimal(38,9)), CAST(-1.5 AS numeric(5,2)), CAST(-922337203685477.5808 AS money), CAST(1.23 AS smallmoney)",
         "SELECT N'Grüße 你好 🙂', CAST('abc' AS char(5)), CAST(N'é' COLLATE Latin1_General_CI_AS AS varchar(5)), N'', NULL, CAST(N'x' AS ntext), CAST('y' AS text), CAST('<a b=\"1\"/>' AS xml), CAST(N'ü' COLLATE Latin1_General_100_CI_AS_SC_UTF8 AS varchar(9))",

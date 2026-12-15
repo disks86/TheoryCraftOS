@@ -2278,11 +2278,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     // Databases for the programs that want them, reached over the same interfaces. Encrypted connections and SQLite files need the root certificates and
     // the volumes, which are given once those are there (below).
     database::SystemDatabases databases(shared_allocator, smb_network, &smb_random);
+    databases.set_clock(smb_filetime, st);
     desktop.set_databases(&databases.manager());
     // Web pages for the browser, over the same interfaces. https:// is given its trust store once the volumes are mounted (below).
     browser::HttpPageLoader page_loader(stacks, shared_allocator);
     desktop.set_page_loader(&page_loader);
-    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" drivers: PostgreSQL, MySQL, SQL Server, SQLite, MongoDB, Redis");
+    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" drivers: PostgreSQL, MySQL, SQL Server, Oracle, Db2, SQLite, MongoDB, Redis");
     network::SmbEnvironment smb_environment;
     smb_environment.random = &smb_random;
     smb_environment.filetime = smb_filetime;

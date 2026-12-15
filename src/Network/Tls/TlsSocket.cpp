@@ -1440,6 +1440,8 @@ bool TlsSocket::finish_client_flight_12(uint16_t client_scheme) {
   uint8_t finished[4 + 12] = {kHsFinished, 0, 0, 12};
   tls12_prf(s->hash, ConstByteView(hs_->master_secret, 48), "client finished", ConstByteView(th, hl), ConstByteView(), ByteView(finished + 4, 12));
   if (!send_handshake(finished, 16)) { fail(TlsError::Internal, kAlertInternal); return false; }
+  ByteView(first_finished_).copy_from(ConstByteView(finished).subview(4));
+  first_finished_length_ = 12;
   state_ = St::ChangeCipherSpec12;
   flush();
   return true;
@@ -1473,6 +1475,8 @@ bool TlsSocket::on_finished_12(ConstByteView body, ConstByteView whole) {
   tls12_prf(suite_->hash, ConstByteView(hs_->master_secret, 48), "server finished", ConstByteView(th, hl), ConstByteView(), ByteView(expected, 12));
   if (body.size() != 12 || !equal_constant_time(expected, body.data(), 12)) { fail(TlsError::Protocol, kAlertDecrypt); return false; }
   if (hs_->abbreviated) {
+    ByteView(first_finished_).copy_from(body);
+    first_finished_length_ = 12;
     // RFC 5246 7.3: in a resumed handshake the server finishes first; our ChangeCipherSpec and Finished (over everything, its Finished too) answer
     transcript_add(whole);
     const uint8_t ccs = 1;

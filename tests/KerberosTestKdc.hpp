@@ -985,6 +985,7 @@ struct TestAcceptor {
   bool windows_rotation = false;   // rotates them by RRC + EC, as Windows does (MS-KILE 3.4.5.4.1)
   int error_code = 0;              // answers the AP-REQ with this KRB-ERROR instead
   int64_t now = 1700000000;
+  Bytes expected_binding;          // the hash of the channel binding that the checksum must have (empty: none)
   // What it found.
   std::string why;                 // why accept() failed
   uint32_t checksum_flags = 0, ap_options = 0;
@@ -1050,8 +1051,8 @@ struct TestAcceptor {
     if (!ck || !ck->get(0) || ck->get(0)->integer() != 0x8003 || !ck->get(1)) return fail("no GSS checksum");
     const Bytes& c = ck->get(1)->value;
     if (c.size() < 24 || c[0] != 16 || c[1] || c[2] || c[3]) return fail("GSS checksum length");
-    for (int i = 4; i < 20; ++i)
-      if (c[i]) return fail("channel bindings");
+    const Bytes bound = expected_binding.empty() ? Bytes(16, 0) : expected_binding;
+    if (Bytes(c.begin() + 4, c.begin() + 20) != bound) return fail("channel bindings");
     checksum_flags = uint32_t(c[20]) | uint32_t(c[21]) << 8 | uint32_t(c[22]) << 16 | uint32_t(c[23]) << 24;
     if (checksum_flags & 1) return fail("delegation asked for");
     if (c.size() != 24) return fail("GSS checksum extensions");

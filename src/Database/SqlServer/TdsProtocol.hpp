@@ -30,6 +30,13 @@ constexpr uint16_t kDefaultPort = 1433;
 constexpr uint32_t kTds72 = 0x72090002;   // SQL Server 2005: the oldest whose answers have this shape
 constexpr uint32_t kTds74 = 0x74000004;   // SQL Server 2012 and later
 
+constexpr uint32_t kTds80 = 0x08000000;   // the same inside TLS from the first byte ("strict"), SQL Server 2022 and later
+constexpr const char* kTds80Alpn = "tds/8.0";
+
+// SQL Server Browser: the service that knows the ports of a machine's instances, over UDP ([MC-SQLR]).
+constexpr uint16_t kBrowserPort = 1434;
+constexpr uint8_t kBrowserAskInstance = 0x04, kBrowserAnswer = 0x05;
+
 constexpr uint32_t kPacketHeader = 8;
 constexpr uint32_t kInitialPacketSize = 4096;   // until the server says otherwise
 constexpr uint32_t kWantedPacketSize = 8000;
@@ -37,7 +44,7 @@ constexpr uint32_t kMinPacketSize = 512, kMaxPacketSize = 32767;
 
 // The type byte of a packet.
 namespace packet {
-constexpr uint8_t kBatch = 0x01, kRpc = 0x03, kAnswer = 0x04, kAttention = 0x06, kLogin = 0x10, kPrelogin = 0x12;
+constexpr uint8_t kBatch = 0x01, kRpc = 0x03, kAnswer = 0x04, kAttention = 0x06, kLogin = 0x10, kPrelogin = 0x12, kSspiMessage = 0x11;
 constexpr uint8_t kEndOfMessage = 0x01;   // in the status byte
 }  // namespace packet
 
