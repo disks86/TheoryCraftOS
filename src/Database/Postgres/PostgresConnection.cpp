@@ -21,7 +21,7 @@
 #include "Database/Postgres/PostgresAuth.hpp"
 #include "Database/Postgres/PostgresProtocol.hpp"
 #include "Database/SqlText.hpp"
-#include "Stream/StreamHelpers.hpp"
+#include "Database/StreamIo.hpp"
 
 namespace database::postgres {
 
@@ -43,6 +43,8 @@ DbType db_type_for_oid(uint32_t oid) {
 }
 
 namespace {
+const uint8_t kSslRequest[8] = {0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F};   // length 8, code 80877103
+
 DbStatus from_stream(stream::StreamStatus s) {
   switch (s) {
     case stream::StreamStatus::Ok: return DbStatus::Ok;
@@ -71,7 +73,14 @@ PostgresConnection::PostgresConnection(allocators::IAllocator& allocator, const 
       error_(allocator),
       query_timeout_ms_(options.query_timeout_ms),
       max_result_bytes_(options.max_result_bytes),
-      encrypted_(encrypted) {}
+      host_(allocator),
+      messages_(allocator),
+      port_(options.port ? options.port : 5432),
+      tls_(options.tls),
+      connect_timeout_ms_(options.connect_timeout_ms),
+      encrypted_(encrypted) {
+  host_.assign(options.host.view());
+}
 
 PostgresConnection::~PostgresConnection() { close(); }
 
@@ -107,9 +116,48 @@ DbStatus PostgresConnection::send_pending() {
   return DbStatus::Ok;
 }
 
+void PostgresConnection::note_key(ConstByteView body) {
+  MessageReader r(body);
+  key_process_ = r.get32();
+  key_secret_ = r.get32();
+  has_key_ = r.ok();
+}
+
+bool PostgresConnection::waiting() {
+  if (cancel_requested() && !cancel_sent_ && can_cancel()) {
+    cancel_sent_ = true;
+    send_cancel();
+  }
+  return true;   // (the server answers a cancelled statement with an error: keep reading)
+}
+
+// A cancel request goes over a connection of its own, which the server closes without an answer. It may come too late, and that is fine.
+void PostgresConnection::send_cancel() {
+  Endpoint endpoint;
+  endpoint.host = host_.view();
+  endpoint.port = port_;
+  endpoint.timeout_ms = connect_timeout_ms_;
+  endpoint.tls = tls_;
+  const TlsProbe probe{ConstByteView(kSslRequest, sizeof kSslRequest), 'S'};
+  UniquePointer<stream::IStream> line;
+  bool encrypted = false;
+  if (transport_->open(endpoint, &probe, &line, &encrypted, nullptr) != DbStatus::Ok || !line) [[unlikely]] return;
+  ByteBuffer request(allocator_);
+  MessageWriter w(request);
+  w.begin(0);
+  w.put32(80877102);
+  w.put32(key_process_);
+  w.put32(key_secret_);
+  w.end();
+  if (!w.ok()) [[unlikely]] return;
+  line->set_write_timeout(connect_timeout_ms_);
+  if (line->write(request.view()) == stream::StreamStatus::Ok) line->flush();
+  line->close();
+}
+
 DbStatus PostgresConnection::read_message(char* type) {
   uint8_t header[5];
-  stream::StreamStatus s = stream::read_exactly(*stream_, ByteView(header, 5));
+  stream::StreamStatus s = read_exactly_polling(*stream_, ByteView(header, 5), read_timeout_ms_, [this] { return waiting(); });
   if (s != stream::StreamStatus::Ok) {
     return broken(s == stream::StreamStatus::TimedOut ? DbStatus::Timeout : DbStatus::ConnectionLost,
                   s == stream::StreamStatus::TimedOut ? "the server did not answer in time" : "the server closed the connection");
@@ -126,7 +174,7 @@ DbStatus PostgresConnection::read_message(char* type) {
     uint8_t chunk[1024];
     while (done < body) {
       const uint64_t want = body - done < sizeof chunk ? body - done : sizeof chunk;
-      s = stream::read_exactly(*stream_, ByteView(chunk, want));
+      s = read_exactly_polling(*stream_, ByteView(chunk, want), read_timeout_ms_, [this] { return waiting(); });
       if (s != stream::StreamStatus::Ok) {
         return broken(s == stream::StreamStatus::TimedOut ? DbStatus::Timeout : DbStatus::ConnectionLost, "the server stopped in the middle of a message");
       }
@@ -155,8 +203,10 @@ void PostgresConnection::read_error_fields(ConstByteView body) {
   if (error_.message.empty()) error_.message.assign("the server reported an error");
 }
 
-DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
-  UniquePointer<TextResultSet> current, finished;
+DbStatus PostgresConnection::collect(DbResultList* results) {
+  UniquePointer<TextResultSet> current;
+  const uint64_t before = results->count();
+  uint64_t kept_bytes = 0;
   bool too_large = false;
   bool server_error = false;
   error_.clear();
@@ -200,10 +250,10 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
           }
           if (!ok) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         }
-        if (current->bytes_used() > max_result_bytes_) {   // too much: keep reading (to stay in step with the server) and keep nothing
+        if (current->bytes_used() > max_result_bytes_ - kept_bytes) {   // too much: keep reading (to stay in step with the server) and keep nothing
           too_large = true;
           current.reset();
-          finished.reset();
+          while (results->count() > before) results->remove_at(results->count() - 1);
         }
         break;
       }
@@ -216,15 +266,16 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
             if (!current) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
           }
           current->set_command(tag, tag_count(tag));
-          finished = util::move(current);
+          kept_bytes += current->bytes_used();
+          if (!results->push_back(UniquePointer<IResultSet>(util::move(current)))) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         }
         current.reset();
         break;
       }
       case 'I': {   // EmptyQueryResponse
         if (!too_large && !server_error) {
-          finished = UniquePointer<TextResultSet>::make(allocator_, allocator_);
-          if (!finished) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
+          UniquePointer<TextResultSet> nothing = UniquePointer<TextResultSet>::make(allocator_, allocator_);
+          if (!nothing || !results->push_back(UniquePointer<IResultSet>(util::move(nothing)))) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
         }
         break;
       }
@@ -232,7 +283,6 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
         read_error_fields(body_.view());
         server_error = true;
         current.reset();
-        finished.reset();
         break;
       case 'S': {   // ParameterStatus
         const StringView name = r.get_cstring();
@@ -242,17 +292,30 @@ DbStatus PostgresConnection::collect(UniquePointer<IResultSet>* result) {
       }
       case 'Z':   // ReadyForQuery: the answer is complete
         tx_status_ = body_.size() ? static_cast<char>(body_.view()[0]) : 'I';
-        if (server_error) return DbStatus::Server;
+        if (server_error) {
+          if (cancel_sent_ && error_.sqlstate.view().equals("57014")) error_.status = DbStatus::Cancelled;   // (query_canceled)
+          return error_.status;
+        }
         if (too_large) [[unlikely]] {
           error_.set(DbStatus::TooLarge, "the answer is larger than the connection's limit");
           return DbStatus::TooLarge;
         }
-        if (result) {
-          if (finished) result->reset(), *result = UniquePointer<IResultSet>(util::move(finished));
-          else *result = UniquePointer<IResultSet>();
-        }
         return DbStatus::Ok;
-      case '1': case '2': case '3': case 'n': case 't': case 's': case 'N': case 'A': case 'K':
+      case 'N': {   // a notice: severity and message
+        StringView severity, text;
+        while (!r.at_end()) {
+          const uint8_t code = r.get8();
+          if (code == 0) break;
+          const StringView value = r.get_cstring();
+          if (!r.ok()) break;
+          if (code == 'S') severity = value;
+          else if (code == 'M') text = value;
+        }
+        if (messages_.size() < kMaxMessages && !text.empty() && !(messages_.append(severity) && messages_.append(": ") && messages_.append(text) && messages_.push_back('\n'))) [[unlikely]]
+          return broken(DbStatus::OutOfMemory, "out of memory");
+        break;
+      }
+      case '1': case '2': case '3': case 'n': case 't': case 's': case 'A': case 'K':
         break;   // ParseComplete, BindComplete, CloseComplete, NoData, ParameterDescription, PortalSuspended, notices, notifications, key data
       case 'G': case 'H': case 'W':
         return broken(DbStatus::NotSupported, "COPY is not supported");
@@ -287,6 +350,22 @@ DbStatus PostgresConnection::encode_parameter(const DbParam& p, String* text, bo
 
 DbStatus PostgresConnection::execute(StringView sql, ArrayView<const DbParam> params, UniquePointer<IResultSet>* result) {
   if (result) result->reset();
+  DbResultList results(allocator_);
+  DbStatus s = send_statement(sql, params);
+  if (s == DbStatus::Ok) s = collect(&results);
+  if (s == DbStatus::Ok && result && results.count()) *result = util::move(results[results.count() - 1]);
+  return s;
+}
+
+DbStatus PostgresConnection::execute_all(StringView sql, DbResultList* results) {
+  const DbStatus s = send_statement(sql, ArrayView<const DbParam>());
+  return s == DbStatus::Ok ? collect(results) : s;
+}
+
+DbStatus PostgresConnection::send_statement(StringView sql, ArrayView<const DbParam> params) {
+  clear_cancel();
+  cancel_sent_ = false;
+  messages_.clear();
   if (!open_) {
     error_.set(DbStatus::Closed, "the connection is closed");
     return DbStatus::Closed;
@@ -366,10 +445,8 @@ DbStatus PostgresConnection::execute(StringView sql, ArrayView<const DbParam> pa
     error_.set(DbStatus::OutOfMemory, "out of memory");
     return DbStatus::OutOfMemory;
   }
-  stream_->set_read_timeout(query_timeout_ms_);
-  DbStatus s = send_pending();
-  if (s != DbStatus::Ok) [[unlikely]] return s;
-  return collect(result);
+  read_timeout_ms_ = query_timeout_ms_;
+  return send_pending();
 }
 
 DbStatus PostgresConnection::startup(const ConnectionOptions& options, crypto::IRandom* random) {
@@ -389,7 +466,7 @@ DbStatus PostgresConnection::startup(const ConnectionOptions& options, crypto::I
   w.put8(0);
   w.end();
   if (!w.ok()) [[unlikely]] return broken(DbStatus::OutOfMemory, "out of memory");
-  stream_->set_read_timeout(options.connect_timeout_ms);
+  read_timeout_ms_ = options.connect_timeout_ms;
   DbStatus s = send_pending();
   if (s != DbStatus::Ok) [[unlikely]] return s;
   return authenticate(options, random);
@@ -418,7 +495,11 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
       if (r.ok() && name.equals("server_version")) version_.assign(value);
       continue;
     }
-    if (type == 'K' || type == 'N') continue;
+    if (type == 'K') {
+      note_key(body_.view());
+      continue;
+    }
+    if (type == 'N') continue;
     if (type == 'Z') {
       tx_status_ = body_.size() ? static_cast<char>(body_.view()[0]) : 'I';
       return DbStatus::Ok;
@@ -495,12 +576,13 @@ DbStatus PostgresConnection::authenticate(const ConnectionOptions& options, cryp
 }
 
 DbStatus PostgresConnection::login(allocators::IAllocator& allocator, const ConnectionOptions& options, UniquePointer<stream::IStream> stream, bool encrypted,
-                                   crypto::IRandom* random, UniquePointer<IConnection>* connection, DbError* error) {
+                                   crypto::IRandom* random, UniquePointer<IConnection>* connection, DbError* error, IDatabaseTransport* transport) {
   UniquePointer<PostgresConnection> c = UniquePointer<PostgresConnection>::make(allocator, allocator, options, util::move(stream), encrypted);
   if (!c) [[unlikely]] {
     if (error) error->set(DbStatus::OutOfMemory, "out of memory");
     return DbStatus::OutOfMemory;
   }
+  c->transport_ = transport;
   const DbStatus s = c->startup(options, random);
   if (s != DbStatus::Ok) [[unlikely]] {
     if (error) {
@@ -518,7 +600,6 @@ DbStatus PostgresConnection::login(allocators::IAllocator& allocator, const Conn
 
 DbStatus PostgresConnection::connect(allocators::IAllocator& allocator, const ConnectionOptions& options, IDatabaseTransport& transport, crypto::IRandom* random,
                                      UniquePointer<IConnection>* connection, DbError* error) {
-  static const uint8_t kSslRequest[8] = {0, 0, 0, 8, 0x04, 0xD2, 0x16, 0x2F};   // length 8, code 80877103
   Endpoint endpoint;
   endpoint.host = options.host.view();
   endpoint.port = options.port ? options.port : 5432;
@@ -529,7 +610,7 @@ DbStatus PostgresConnection::connect(allocators::IAllocator& allocator, const Co
   bool encrypted = false;
   const DbStatus s = transport.open(endpoint, &probe, &stream, &encrypted, error);
   if (s != DbStatus::Ok) return s;
-  return login(allocator, options, util::move(stream), encrypted, random, connection, error);
+  return login(allocator, options, util::move(stream), encrypted, random, connection, error, &transport);
 }
 
 }  // namespace database::postgres

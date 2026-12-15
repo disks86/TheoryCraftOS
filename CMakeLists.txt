@@ -666,6 +666,7 @@ add_executable(BOOTX64
   src/Database/Net/TdsHandshakeSocket.cpp
   src/Database/Postgres/PostgresAuth.cpp
   src/Database/Postgres/PostgresConnection.cpp
+  src/Database/Postgres/PostgresCatalog.cpp
   src/Database/Postgres/PostgresDriver.cpp
   src/Math/Vector.hpp
   src/Math/Matrix.hpp

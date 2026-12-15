@@ -32,6 +32,12 @@ class PostgresDriver final : public IDatabaseDriver {
   void set_random(crypto::IRandom* random) { random_ = random; }
 
   const char* name() const override { return "postgres"; }
+  const char* display_name() const override { return "PostgreSQL"; }
+  DbLoginFields login_fields() const override {
+    DbLoginFields fields;
+    fields.usual_user = "postgres";
+    return fields;
+  }
   bool handles_scheme(StringView scheme) const override { return scheme.equals("postgres") || scheme.equals("postgresql"); }
   uint16_t default_port() const override { return kDefaultPort; }
   DbStatus connect(const ConnectionOptions& options, IDatabaseTransport& transport, UniquePointer<IConnection>* connection, DbError* error) override;
