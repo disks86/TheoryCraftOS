@@ -20,7 +20,9 @@
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Clock/IClock.hpp"
+#include "Hardware/NeuralProcessingUnit/AMD/AmdXdnaAccelerator.hpp"
 #include "Hardware/NeuralProcessingUnit/AMD/AmdXdnaDevice.hpp"
+#include "Hardware/NeuralProcessingUnit/AMD/AmdXdnaExecutor.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpuAccelerator.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpuDevice.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpuExecutor.hpp"
@@ -41,7 +43,7 @@ class SystemNeuralProcessingUnit {
                              scheduling::ICPUScheduler& scheduler);
 
   INeuralProcessingUnit& npu() { return *active_; }
-  // One line for the boot log: which NPU hardware was found (vendor and platform) and that the computation still runs on the CPU, or that there is none.
+  // One line for the boot log: which NPU hardware was found (vendor and platform), what became of it, or that there is none.
   const char* description() const { return description_.c_str(); }
   // Looks at an Intel NPU's fuse and status registers, or an AMD NPU's PSP, SMU and firmware-alive registers (read only; nothing is powered up or
   // written), and adds what they say to description(). Needs the device's memory decoding to be on, as the firmware leaves it. Does nothing for other NPUs
@@ -71,13 +73,17 @@ class SystemNeuralProcessingUnit {
   const AmdXdnaProbe& amd_probe() const { return amd_probe_; }
   // Brings the AMD NPU up with its firmware (amdnpu/<id>_<rev>/npu.sbin or npu_7.sbin; AIE4 parts also cert.dev.sbin as `cert_firmware`; the kernel carries
   // none): turns on bus mastering, powers it through the SMU, has the PSP validate and start the firmware, opens the management mailbox and runs the
-  // driver's bring-up messages. The images are copied; `clock` (may be null: polls are counted instead) times the waits. Returns None on success, and then
-  // amd_device() talks to the firmware; work still runs on the CPU (no graph compiler for the AI Engine array exists). Otherwise the device is powered
-  // off again and description() says where it stopped. Not called at boot.
+  // driver's bring-up messages. The images are copied; `clock` (may be null: polls are counted instead) times the waits and must outlive this. Returns None on
+  // success, and then amd_device() talks to the firmware. On an XDNA 2 the programs for its tiles are compiled and checked next, and if their results are right,
+  // npu() is the AmdXdnaAccelerator (call it again after this), which multiplies matrices on the NPU; description() says so, or why not. On an error the
+  // device is powered off again and description() says where it stopped.
   AmdXdnaError start_amd_device(const IPciBus& pci, IRegisterMapper* mmio, allocators::IAllocator& allocator, ConstByteView firmware, ConstByteView cert_firmware,
                                 const IClock* clock);
   AmdXdnaDevice* amd_device() { return amd_dev_.get(); }
-  // True when a hardware NPU is on the bus (its work still runs on the CPU until a native driver exists).
+  AmdXdnaAccelerator* amd_accelerator() { return amd_accel_.get(); }
+  // Ends the AMD NPU's work and powers it off, before the machine goes off or starts again; npu() is the CPU's work again. Nothing may be using npu().
+  void stop_amd_device();
+  // True when a hardware NPU is on the bus. Whether it does the work is npu().computes_in_hardware().
   bool hardware_present() const { return hardware_present_; }
 
  private:
@@ -85,6 +91,7 @@ class SystemNeuralProcessingUnit {
   // Vendor classes add no data, so the software NPU's size covers them all.
   alignas(16) unsigned char storage_[sizeof(SoftwareNeuralProcessingUnit)];
   INeuralProcessingUnit* active_ = nullptr;
+  INeuralProcessingUnit* resting_ = nullptr;  // the one in storage_: what the machine has before a driver runs
   FixedString<256> description_;
   PciDeviceInfo intel_device_;
   IntelNpuInfo intel_info_;
@@ -99,6 +106,8 @@ class SystemNeuralProcessingUnit {
   AmdXdnaProbe amd_probe_;
   UniquePointer<MmioNpuRegisters> amd_regs_[6];
   UniquePointer<AmdXdnaDevice> amd_dev_;            // after the registers it reads through: it goes first
+  UniquePointer<AmdXdnaExecutor> amd_exec_;         // after the device, and the unit after it
+  UniquePointer<AmdXdnaAccelerator> amd_accel_;
   ICentralProcessingUnit& cpu_;
   scheduling::ICPUScheduler& scheduler_;
   bool hardware_present_ = false;

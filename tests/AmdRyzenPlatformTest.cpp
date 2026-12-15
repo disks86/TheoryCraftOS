@@ -121,8 +121,8 @@ static void test_identify() {
   CHECK(strix.soc == S::StrixPoint && strix.npu == AmdNpuGeneration::Xdna2 && strix.npu_device_id == 0x17F0 && strix.npu_revision == 0x10);
   CHECK(strix.graphics == AmdGpuArchitecture::Rdna3_5 && ip_is(strix.gc, 11, 5, 0) && strcmp(strix.video_engine().firmware, "vcn_4_0_5.bin") == 0);
   AmdRyzenSocInfo halo = amd_ryzen_identify(0x1A, 0x70);
-  CHECK(halo.soc == S::StrixHalo && halo.vcn_instances == 2 && strcmp(halo.video_engine().firmware, "vcn_4_0_6.bin") == 0 && halo.npu_revision == 0x20);
-  CHECK(amd_ryzen_identify(0x1A, 0x60).soc == S::KrackanPoint && amd_ryzen_identify(0x1A, 0x60).npu_revision == 0x11);
+  CHECK(halo.soc == S::StrixHalo && halo.vcn_instances == 2 && strcmp(halo.video_engine().firmware, "vcn_4_0_6.bin") == 0 && halo.npu_revision == 0x11);
+  CHECK(amd_ryzen_identify(0x1A, 0x60).soc == S::KrackanPoint && amd_ryzen_identify(0x1A, 0x60).npu_revision == 0x20);
   CHECK(amd_ryzen_identify(0x1A, 0x78).soc == S::Unknown && amd_ryzen_identify(0x1A, 0x78).core == AmdZenCore::Zen5);   // (0x78..0x7F: not Strix Halo)
 
   // Zen 6 is recognised by its core; an unknown family gives nothing.
@@ -133,7 +133,7 @@ static void test_identify() {
   // By GPU and by NPU.
   CHECK(amd_ryzen_soc_of_gpu(0x1586).soc == S::StrixHalo && amd_ryzen_soc_of_gpu(0x1902).soc == S::KrackanPoint && amd_ryzen_soc_of_gpu(0x1435).soc == S::VanGogh);
   CHECK(amd_ryzen_soc_of_gpu(0x744C).soc == S::Unknown && amd_ryzen_soc_of_gpu(0).soc == S::Unknown);
-  CHECK(amd_ryzen_soc_of_npu(0x17F0, 0x11).soc == S::KrackanPoint && amd_ryzen_soc_of_npu(0x17F0, 0x20).soc == S::StrixHalo && amd_ryzen_soc_of_npu(0x1502, 0).soc == S::Phoenix);
+  CHECK(amd_ryzen_soc_of_npu(0x17F0, 0x20).soc == S::KrackanPoint && amd_ryzen_soc_of_npu(0x17F0, 0x11).soc == S::StrixHalo && amd_ryzen_soc_of_npu(0x1502, 0).soc == S::Phoenix);
   CHECK(amd_ryzen_soc_of_npu(0x17F0, 0x30).soc == S::Unknown && amd_ryzen_soc_of_npu(0, 0).soc == S::Unknown);
   CHECK(strcmp(amd_ryzen_soc_name(S::StrixPoint), "Strix Point") == 0 && strcmp(amd_npu_generation_name(AmdNpuGeneration::Xdna2), "XDNA 2") == 0);
   CHECK(amd_ryzen_soc_at(amd_ryzen_soc_count()).soc == S::Unknown);
@@ -263,11 +263,11 @@ static void test_machine() {
     // Strix Halo: two video engines, the XDNA 2 NPU by its revision.
     FakePci pci;
     pci.add(0x1002, 0x1586, kPciClassDisplay);
-    pci.add(0x1022, 0x17F0, kAccelerator, 0x20);
+    pci.add(0x1022, 0x17F0, kAccelerator, 0x11);
     const AmdRyzenMachine m = amd_ryzen_identify_machine(0x1A, 0x70, pci);
     FixedString<256> text;
     amd_ryzen_describe(m, text);
-    CHECK(m.soc.soc == AmdRyzenSoc::StrixHalo && m.npu_revision == 0x20 && strstr(text.c_str(), "VCN 4.0.6 x2 (vcn_4_0_6.bin)") && strstr(text.c_str(), "XDNA 2 NPU rev 32"));
+    CHECK(m.soc.soc == AmdRyzenSoc::StrixHalo && m.npu_revision == 0x11 && strstr(text.c_str(), "VCN 4.0.6 x2 (vcn_4_0_6.bin)") && strstr(text.c_str(), "XDNA 2 NPU rev 17"));
     CHECK(strstr(text.c_str(), "GC 11.5.1") && strstr(text.c_str(), "DCN 3.5.1"));
   }
   {

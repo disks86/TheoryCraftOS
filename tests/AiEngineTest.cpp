@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <map>
+#include <vector>
 #include "Ai/Compute.hpp"
 #include "Ai/Engine.hpp"
 #include "Ai/Sampler.hpp"
@@ -75,15 +77,36 @@ struct TestNpu final : hardware::INeuralProcessingUnit {
   uint32_t compute_units() const override { return 1; }
   uint64_t memory_bytes() const override { return 0; }
   bool computes_in_hardware() const override { return true; }
-  bool matmul_i8(ArrayView<const int8_t> a, ArrayView<const int8_t> b, ArrayView<int32_t> c, uint32_t m, uint32_t n, uint32_t k) override {
-    if (!works || a.size() < uint64_t{m} * k || b.size() < uint64_t{k} * n || c.size() < uint64_t{m} * n) return false;
+  bool matmul_i8(ArrayView<const int8_t>, ArrayView<const int8_t>, ArrayView<int32_t>, uint32_t, uint32_t, uint32_t) override { return false; }
+  struct Matrix {
+    std::vector<int8_t> a;
+    uint32_t rows, columns;
+  };
+  std::map<MatrixId, Matrix> matrices;
+  MatrixId next = 1;
+  std::vector<int32_t> sums;   // [row][strip][vector]
+  size_t row_sums = 0;
+  MatrixId keep_matrix(ArrayView<const int8_t> a, uint32_t rows, uint32_t columns) override {
+    if (a.size() < uint64_t{rows} * columns) return 0;
+    matrices[next] = {std::vector<int8_t>(a.data(), a.data() + uint64_t{rows} * columns), rows, columns};
+    return next++;
+  }
+  void drop_matrix(MatrixId id) override { CHECK(matrices.erase(id) == 1); }
+  bool multiply_matrix(MatrixId id, ArrayView<const int8_t> v, uint32_t count) override {
+    const auto found = matrices.find(id);
+    if (!works || found == matrices.end() || count > kMostVectors || v.size() < uint64_t{count} * found->second.columns) return false;
     ++calls;
-    for (uint32_t i = 0; i < m; ++i)
-      for (uint32_t j = 0; j < n; ++j) {
-        int32_t sum = 0;
-        for (uint32_t x = 0; x < k; ++x) sum += a[uint64_t{i} * k + x] * b[uint64_t{x} * n + j];
-        c[uint64_t{i} * n + j] = sum;
-      }
+    const Matrix& m = found->second;
+    row_sums = size_t{(m.columns + kStripColumns - 1) / kStripColumns} * count;
+    sums.assign(m.rows * row_sums, 0);
+    for (uint32_t r = 0; r < m.rows; ++r)
+      for (uint32_t t = 0; t < count; ++t)
+        for (uint32_t k = 0; k < m.columns; ++k) sums[r * row_sums + k / kStripColumns * count + t] += m.a[uint64_t{r} * m.columns + k] * v[uint64_t{t} * m.columns + k];
+    return true;
+  }
+  bool matrix_sums(uint32_t row, ArrayView<int32_t> out) const override {
+    if ((row + 1) * row_sums > sums.size() || out.size() < row_sums) return false;
+    for (size_t i = 0; i < row_sums; ++i) out[i] = sums[row * row_sums + i];
     return true;
   }
   bool matmul_f32(ArrayView<const float>, ArrayView<const float>, ArrayView<float>, uint32_t, uint32_t, uint32_t) override { return false; }
@@ -254,7 +277,8 @@ static void test_models() {
       CHECK(r.ok && npu.calls > 0 && difference(whole, r) < 0.12f);
       if (less.ok) CHECK(difference(r, less) < 0.05f);      // (a buffer written anew is prepared anew)
       npu.works = false;
-      CHECK(!run(model, device, uint64_t{1} << 28).ok || true);      // (it must not crash; the CPU may step in)
+      const Run broken = run(model, device, uint64_t{1} << 28);      // (the CPU steps in)
+      CHECK(broken.ok && difference(whole, broken) < 1e-4f);
     }
   }
 }

@@ -107,9 +107,9 @@ constexpr Row kRows[] = {
     {S::GraniteRidge, "Granite Ridge / Fire Range", "Ryzen 9000, Ryzen 9000HX", {{0x1A, 0x40, 0x4F}}, A::Rdna2, "Radeon 610M (RDNA 2)", {10, 3, 6}, {3, 1, 5},
      {3, 1, 2}, 1, kGraniteRidgeGpu, N::None, 0, 0},
     {S::KrackanPoint, "Krackan Point", "Ryzen AI 5/7 300 (350, 340)", {{0x1A, 0x60, 0x6F}}, A::Rdna3_5, "Radeon 820M/840M/860M (RDNA 3.5)", {11, 5, 2},
-     {3, 5, 1}, {4, 0, 5}, 1, kKrackanGpu, N::Xdna2, 0x17F0, 0x11},
+     {3, 5, 1}, {4, 0, 5}, 1, kKrackanGpu, N::Xdna2, 0x17F0, 0x20},
     {S::StrixHalo, "Strix Halo", "Ryzen AI Max, Ryzen AI Max+", {{0x1A, 0x70, 0x77}}, A::Rdna3_5, "Radeon 8050S/8060S (RDNA 3.5)", {11, 5, 1}, {3, 5, 1},
-     {4, 0, 6}, 2, kStrixHaloGpu, N::Xdna2, 0x17F0, 0x20},
+     {4, 0, 6}, 2, kStrixHaloGpu, N::Xdna2, 0x17F0, 0x11},
     {S::Zen6Client, "Zen 6", "a Zen 6 processor", {{0x1A, 0x50, 0x5F}, {0x1A, 0x80, 0xAF}}, A::Unknown, nullptr, kNoIp, kNoIp, kNoIp, 0, kNoGpu, N::None, 0, 0},
 };
 
