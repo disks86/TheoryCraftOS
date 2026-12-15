@@ -44,10 +44,12 @@ class IThermalSource {
   ~IThermalSource() = default;
 };
 
-// The processor's sensor (Intel digital thermal sensor, AMD Tctl) with limits below the processor's own throttling point (TjMax 100 on the mobile parts).
+// The processor's sensor (Intel digital thermal sensor, AMD Tctl). It has no limits unless it is given some: the processor slows itself down at its own maximum and cuts the
+// power above it, and many laptops are built to run close to that maximum under load, so a limit guessed here would slow down or turn off a healthy machine. What the machine's
+// maker wants done earlier is in the ACPI thermal zones.
 class CpuThermalSource final : public IThermalSource {
  public:
-  explicit CpuThermalSource(const IPciBus* pci, int32_t passive_mc = 88000, int32_t critical_mc = 98000) : pci_(pci), limits_{passive_mc, critical_mc} {}
+  explicit CpuThermalSource(const IPciBus* pci, int32_t passive_mc = -1, int32_t critical_mc = -1) : pci_(pci), limits_{passive_mc, critical_mc} {}
   const char* name() const override { return "processor"; }
   bool read(int32_t* millicelsius) override;
   ThermalLimits limits() override { return limits_; }
@@ -85,13 +87,14 @@ class ThermalManager {
  public:
   static constexpr uint32_t kMaxSources = 8;
   static constexpr uint32_t kStepPercent = 10, kMinCeiling = 30, kMarginMc = 5000, kIntervalMs = 1000;
+  static constexpr uint32_t kCriticalReadings = 3;   // so many in a row: one wrong reading of an embedded controller does not turn the machine off
   explicit ThermalManager(IThermalActuator* actuator) : actuator_(actuator) {}
 
   bool add(IThermalSource* source);
   // Reads the sources (at most once per kIntervalMs) and moves the ceiling. Returns true if something changed.
   bool poll(uint64_t now_ms);
   uint32_t ceiling_percent() const { return ceiling_; }
-  // A source reached its critical point: the caller shuts the system down.
+  // A source was at its critical point for kCriticalReadings polls: the caller shuts the system down.
   bool critical() const { return critical_; }
   // The hottest reading of the last poll (-1 if none could be read) and which source it was.
   int32_t hottest_millicelsius() const { return hottest_; }
@@ -100,6 +103,7 @@ class ThermalManager {
  private:
   IThermalActuator* actuator_;
   IThermalSource* sources_[kMaxSources] = {};
+  uint32_t over_critical_[kMaxSources] = {};   // polls in a row
   uint32_t count_ = 0, ceiling_ = 100;
   uint64_t last_ms_ = 0;
   bool polled_ = false, critical_ = false;

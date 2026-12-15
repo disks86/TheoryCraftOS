@@ -27,10 +27,8 @@
 //     units) that starts with metadata (firmware version, the list of sensors) and has one block per sensor with IEEE-754 single-precision values.
 //     Commands use a different bit layout and are always answered in P2C_MSG0.
 //
-// Written from memory of the Linux amd_sfh driver (drivers/hid/amd-sfh-hid), not from AMD documentation, and not yet checked against real
-// hardware. EVERY VALUE IN namespace amd_sfh_layout BELOW IS UNCERTAIN; the comments say how sure. Everything else in the driver uses only these
-// names, so a correction is a change to this one table. The test's MP2 model decodes with the same table, so the host test checks the driver's
-// logic, not these numbers.
+// The values were compared one by one with Linux 6.12's amd_sfh driver (drivers/hid/amd-sfh-hid); none has been tried on real hardware yet. Everything
+// else in the driver uses only these names. The test's MP2 model has its own numbers.
 #pragma once
 #include <stdint.h>
 #include "Hardware/Mmio.hpp"
@@ -75,97 +73,95 @@ namespace amd_sfh_layout {
 
 // ---- PCI -------------------------------------------------------------------------------------------------------------------------------------
 constexpr uint16_t kVendorAmd = 0x1022;
-constexpr uint16_t kDeviceSfh10 = 0x15E4;          // fairly sure (PCI_DEVICE_ID_AMD_MP2)
-constexpr uint16_t kDeviceSfh11 = 0x164A;          // fairly sure (PCI_DEVICE_ID_AMD_MP2_1_1)
-constexpr uint8_t kRegisterBar = 2;                // fairly sure (Linux maps BIT(2))
-constexpr uint32_t kRegisterBytes = 0x20000;       // UNSURE: only what the registers below need; the BAR is believed to be 1 MiB
+constexpr uint16_t kDeviceSfh10 = 0x15E4;
+constexpr uint16_t kDeviceSfh11 = 0x164A;
+constexpr uint8_t kRegisterBar = 2;
+constexpr uint32_t kRegisterBytes = 0x20000;       // what the registers below need
 
 // ---- Mailbox registers -----------------------------------------------------------------------------------------------------------------------
-constexpr uint32_t c2p(uint32_t n) { return 0x10500 + n * 4; }   // fairly sure (AMD_C2P_MSG)
-constexpr uint32_t p2c(uint32_t n) { return 0x10680 + n * 4; }   // fairly sure (AMD_P2C_MSG)
-// Some later 1.1 parts move the mailbox (Linux "rver" 1: C2P at 0x10900, P2C at 0x10500). UNSURE; not used, kept here so it is not forgotten.
-constexpr uint32_t c2p_rver1(uint32_t n) { return 0x10900 + n * 4; }
-constexpr uint32_t p2c_rver1(uint32_t n) { return 0x10500 + n * 4; }
+// The 1.1 hub of Zen 5 processors (family 1Ah) has its mailbox elsewhere ("later").
+constexpr uint32_t kLaterMailboxFamily = 0x1A;
+constexpr uint32_t c2p(uint32_t n, bool later = false) { return (later ? 0x10900 : 0x10500) + n * 4; }
+constexpr uint32_t p2c(uint32_t n, bool later = false) { return (later ? 0x10500 : 0x10680) + n * 4; }
 
-constexpr uint32_t kCommandRegister = c2p(0);
-constexpr uint32_t kResponseRegister = p2c(0);
-constexpr uint32_t kV1ParameterRegister = c2p(1);      // 1.0 v1: buffer layout and length
-constexpr uint32_t kV1AddressRegister = c2p(2);        // 1.0 v1: DMA address (64-bit write)
-constexpr uint32_t kV2AddressRegister = c2p(1);        // 1.0 v2: DMA address (64-bit write)
-constexpr uint32_t kActiveStatusRegister = p2c(3);     // 1.0: interface version (bits 3:0) and sensor mask (from bit 4). Fairly sure.
-constexpr uint32_t kSharedMemoryRegister = c2p(22);    // 1.1: physical address of the shared memory >> 21. Fairly sure.
+constexpr uint32_t kCommand = 0;                       // C2P: writing it gives the command
+constexpr uint32_t kV1Parameter = 1, kV1Address = 2;   // C2P, 1.0 v1: buffer layout and length; DMA address (64 bits)
+constexpr uint32_t kV2Address = 1;                     // C2P, 1.0 v2 (and cleared by 1.1's disable): DMA address (64 bits)
+constexpr uint32_t kPresence = 4;                      // C2P: the presence sensor's value
+constexpr uint32_t kV2Light = 5;                       // C2P, 1.0 v2: the ambient light sensor's value, 15 bits
+constexpr uint32_t kV2LightMask = 0x7FFF;
+constexpr uint32_t kSharedMemory = 22;                 // C2P, 1.1: physical address of the shared memory >> 21
+constexpr uint32_t kResponse = 0;                      // P2C
+constexpr uint32_t kActiveStatus = 3;                  // P2C, 1.0: interface version (bits 3:0) and sensor mask (from bit 4)
 constexpr uint32_t kSharedMemoryShift = 21;
-constexpr uint32_t kSharedMemoryBytes = 128 * 1024;    // fairly sure
+constexpr uint32_t kSharedMemoryBytes = 128 * 1024;
 
 // ---- Commands ----------------------------------------------------------------------------------------------------------------------------------
-constexpr uint32_t kCmdEnable = 1, kCmdDisable = 2, kCmdStopAll = 8;   // fairly sure (ENABLE_SENSOR, DISABLE_SENSOR, STOP_ALL_SENSORS)
-constexpr uint32_t kStopAllSensorId = 0x1F;                            // UNSURE
-constexpr uint32_t kPeriodMs = 200;                                    // the period asked for (Linux polls every 200 ms too)
+constexpr uint32_t kCmdEnable = 1, kCmdDisable = 2, kCmdStopAll = 8;   // (stop all: 1.0 only)
+constexpr uint32_t kPeriodMs = 200;                                    // the period asked for
 
-// 1.0 v1 command (sfh_cmd_base.s): cmd_id 7:0, sensor_id 15:8, period 31:16. Fairly sure.
+// 1.0 v1 command: cmd_id 7:0, sensor_id 15:8, period 31:16.
 constexpr uint32_t v1_command(uint32_t cmd, uint32_t sensor, uint32_t period) { return (cmd & 0xFF) | ((sensor & 0xFF) << 8) | ((period & 0xFFFF) << 16); }
-// 1.0 v1 parameter (sfh_cmd_param.s): buf_layout 1:0, buf_length 7:2 (in 32-bit words?). UNSURE what length counts.
+// 1.0 v1 parameter: buf_layout 1:0, buf_length 7:2.
 constexpr uint32_t v1_parameter(uint32_t layout, uint32_t length) { return (layout & 3) | ((length & 0x3F) << 2); }
 
-// 1.0 v2 command (cmd_v2): rsvd 9:0, cmd_id 13:10, intr_disable 14, rsvd 15, length 22:16, mem_type 23, sensor_id 31:24. UNSURE of every position.
-constexpr uint32_t v2_command(uint32_t cmd, uint32_t sensor, uint32_t length, bool c2p_memory, bool interrupt_disable) {
-  return ((cmd & 0xF) << 10) | (interrupt_disable ? 1u << 14 : 0) | ((length & 0x7F) << 16) | (c2p_memory ? 1u << 23 : 0) | ((sensor & 0xFF) << 24);
+// 1.0 v2 command: cmd_id 3:0, intr_disable 4, length 14:8, mem_type 15 (1: the value comes in a C2P register), sensor_id 23:16, period 31:24.
+constexpr uint32_t v2_command(uint32_t cmd, uint32_t sensor, uint32_t length, bool c2p_memory, bool interrupt_disable, uint32_t period) {
+  return (cmd & 0xF) | (interrupt_disable ? 1u << 4 : 0) | ((length & 0x7F) << 8) | (c2p_memory ? 1u << 15 : 0) | ((sensor & 0xFF) << 16) | ((period & 0xFF) << 24);
 }
-// 1.0 v2 response (response_v2): status 3:0, out_in_c2p 4, response 11:8, sub_cmd 19:12, sensor_id 25:20. UNSURE.
-constexpr uint32_t v2_response_status(uint32_t r) { return r & 0xF; }
-constexpr uint32_t v2_response_code(uint32_t r) { return (r >> 8) & 0xF; }
-constexpr uint32_t v2_response_sensor(uint32_t r) { return (r >> 20) & 0x3F; }
-constexpr uint32_t kV2SensorEnabled = 4, kV2SensorDisabled = 5;   // UNSURE (SENSOR_ENABLED / SENSOR_DISABLED)
-constexpr uint32_t kV2InterfaceVersion = 2;                        // fairly sure (V2_STATUS in the low nibble of P2C_MSG3)
-constexpr uint32_t kV2BufferLength = 16;                           // fairly sure (cmd_v2.length = 16)
+// 1.0 v2 response: status 1:0, out_in_c2p 2, response 7:4, sub_cmd 15:8, sensor_id 21:16.
+constexpr uint32_t v2_response_status(uint32_t r) { return r & 3; }
+constexpr uint32_t v2_response_code(uint32_t r) { return (r >> 4) & 0xF; }
+constexpr uint32_t v2_response_sensor(uint32_t r) { return (r >> 16) & 0x3F; }
+constexpr uint32_t kV2SensorEnabled = 4, kV2SensorDisabled = 5;
+constexpr uint32_t kV2InterfaceVersion = 2;                        // in the low nibble of the active status
+constexpr uint32_t kV2BufferLength = 16;
 
-// 1.1 command (sfh_cmd_base.cmd): sensor_id 7:0, cmd_id 11:8, sub_cmd_id 19:12, sub_cmd_value 30:20, intr_disable 31. UNSURE (Linux's field
-// widths are remembered as 4/4/6/12/5/1, which cannot hold sensor id 19, so the widths here are a guess that can).
-constexpr uint32_t v11_command(uint32_t cmd, uint32_t sensor, uint32_t sub_value, bool interrupt_disable) {
-  return (sensor & 0xFF) | ((cmd & 0xF) << 8) | ((sub_value & 0x7FF) << 20) | (interrupt_disable ? 1u << 31 : 0);
-}
-// 1.1 response (sfh_cmd_response): response 7:0 (0 = done), sensor_id 15:8, cmd_id 19:16. UNSURE.
+// 1.1 command: sensor_id 3:0, cmd_id 7:4, sub_cmd_id 15:8, sub_cmd_value 27:16, intr_disable 31.
+constexpr uint32_t v11_command(uint32_t cmd, uint32_t sensor, uint32_t sub_value) { return (sensor & 0xF) | ((cmd & 0xF) << 4) | ((sub_value & 0xFFF) << 16); }
+// 1.1 response: response 7:0 (0 = done), sensor_id 11:8, cmd_id 15:12.
 constexpr uint32_t v11_response_code(uint32_t r) { return r & 0xFF; }
-constexpr uint32_t v11_response_sensor(uint32_t r) { return (r >> 8) & 0xFF; }
-constexpr uint32_t v11_response_command(uint32_t r) { return (r >> 16) & 0xF; }
+constexpr uint32_t v11_response_sensor(uint32_t r) { return (r >> 8) & 0xF; }
+constexpr uint32_t v11_response_command(uint32_t r) { return (r >> 12) & 0xF; }
 
-// Waiting for an answer: Linux polls every 500 us, for up to 1.6 s (1.0 v2) or 10 s (1.1). Here 1.6 s for both, and start-up gives up at the first
-// command that is not answered, so a dead MP2 costs one timeout, not one per sensor.
+// Waiting for an answer: Linux polls every 500 us for up to 10 s. Here 1.6 s, since the boot waits for it, and start-up gives up at the first command that is
+// not answered, so a dead MP2 costs one timeout, not one per sensor.
 constexpr uint32_t kResponsePollUs = 500, kResponseAttempts = 3200;
-// 1.1: Linux sleeps 5 s before it reads the metadata ("time for the firmware to process the configuration"). Here: until the metadata is filled
-// in, for at most 2 s. UNSURE whether filled-in metadata means ready.
+// 1.1: Linux sleeps 5 s before it reads the metadata. Here: until the metadata is filled in, for at most 2 s.
 constexpr uint32_t kFirmwarePollUs = 1000, kFirmwareAttempts = 2000;
 
 // ---- Sensors -----------------------------------------------------------------------------------------------------------------------------------
+// The scales are what Linux divides by, times the unit exponent of the HID descriptor it reports with (-2 for motion, -3 for the magnetometer, -1 for light).
 struct SensorEntry {
   AmdSfhSensorType type;
-  uint8_t id;              // the MP2's sensor index (in commands and, in 1.1, the data block number). Fairly sure: 0, 1, 2, 19, 5.
-  uint32_t v10_mask;       // the bit in (P2C_MSG3 >> 4) on 1.0. Fairly sure: ACEL_EN BIT(0), GYRO_EN BIT(1), MAGNO_EN BIT(2), HPD_EN BIT(16), ALS_EN BIT(19)
-  uint32_t v11_mask;       // the bit in the 1.1 sensor list. UNSURE: acc, gyro, mag, als, hpd as bits 0-4
+  uint8_t v10_id;          // the MP2's sensor number in commands on 1.0; also its bit in (active status >> 4)
+  uint8_t v11_id;          // the same on 1.1; also its bit in the sensor list, and the number of its data block
   uint8_t axes;
-  float v10_scale;         // 1.0: raw int32 * scale = the ISensor unit. UNSURE: Linux divides by 1000 and reports with the HID descriptor's unit exponent (-2 for motion)
-  float v11_scale;         // 1.1: float * scale. UNSURE: Linux divides accel by 100 and gyro by 1000 before the same exponent; magnetometer and lux as they are
+  float v10_scale;         // 1.0: raw int32 * scale = the ISensor unit
+  float v11_scale;         // 1.1: float * scale
 };
 constexpr SensorEntry kSensors[] = {
-    {AmdSfhSensorType::Accelerometer, 0, 1u << 0, 1u << 0, 3, 1e-5f, 1e-4f},     // g
-    {AmdSfhSensorType::Gyroscope, 1, 1u << 1, 1u << 1, 3, 1e-5f, 1e-5f},         // degrees per second
-    {AmdSfhSensorType::Magnetometer, 2, 1u << 2, 1u << 2, 3, 1e-5f, 1e-2f},      // gauss
-    {AmdSfhSensorType::AmbientLight, 19, 1u << 19, 1u << 3, 1, 1e-3f, 1.0f},     // lux
-    {AmdSfhSensorType::HumanPresence, 5, 1u << 16, 1u << 4, 1, 1.0f, 1.0f},      // non-zero = someone there (UNSURE of the encoding)
+    {AmdSfhSensorType::Accelerometer, 0, 0, 3, 1e-5f, 1e-4f},     // g
+    {AmdSfhSensorType::Gyroscope, 1, 1, 3, 1e-5f, 1e-5f},         // degrees per second
+    {AmdSfhSensorType::Magnetometer, 2, 2, 3, 1e-6f, 1e-5f},      // gauss
+    {AmdSfhSensorType::AmbientLight, 19, 4, 1, 1e-4f, 1e-1f},     // lux
+    {AmdSfhSensorType::HumanPresence, 16, 5, 1, 1.0f, 1.0f},      // non-zero = someone there
 };
 constexpr uint32_t kSensorCount = sizeof(kSensors) / sizeof(kSensors[0]);
+constexpr float kV2LightScale = 1e-1f;                             // 1.0 v2: the register's value * scale = lux
 
-// 1.0 DMA buffer per sensor: Linux allocates 8 ints; the values are words 0..2. Fairly sure.
+// The presence sensor's register: distance 15:0, probability 23:16, then whether someone is there (1.0: 27:24, 1.1: 25:24).
+constexpr uint32_t v10_presence(uint32_t r) { return (r >> 24) & 0xF; }
+constexpr uint32_t v11_presence(uint32_t r) { return (r >> 24) & 3; }
+
+// 1.0 DMA buffer per sensor: 8 words; the values are words 0..2.
 constexpr uint32_t kV10BufferWords = 8;
-// 1.0 v2: the ALS is enabled with mem_type "C2P register" (Linux does that for the ALS only). UNSURE what it changes; the driver still reads the
-// DMA buffer.
-constexpr bool kV2AlsUsesC2pMemory = true;
 
-// 1.1 shared memory: metadata at 0 (word 0 firmware version, word 1 sensor list), sensor block n at n * 256 + 96 (sizeof sfh_base_info, 24 words);
-// in a block: u64 timestamp, u32 interrupt count, u32 state, u32 reserved, then the values (float x, y, z, or float lux). UNSURE of the offsets.
-constexpr uint32_t kV11FirmwareVersion = 0, kV11SensorList = 4;
-constexpr uint32_t kV11BlockBytes = 256, kV11BlocksStart = 96;
-constexpr uint32_t kV11InterruptCount = 8, kV11Values = 20;
+// 1.1 shared memory: metadata at 0 (word 0 platform, word 1 firmware version, word 2 the sensors in its low half), sensor block n at 1024 + n * 256; in a block:
+// u64 timestamp, u32 interrupt count, u32 state, then the values (float x, y, z, or float lux).
+constexpr uint32_t kV11FirmwareVersion = 4, kV11SensorList = 8, kV11SensorListMask = 0xFFFF;
+constexpr uint32_t kV11BlockBytes = 256, kV11BlocksStart = 1024;
+constexpr uint32_t kV11InterruptCount = 8, kV11Values = 16;
 constexpr uint32_t v11_block(uint8_t sensor_id) { return kV11BlocksStart + uint32_t{sensor_id} * kV11BlockBytes; }
 
 }  // namespace amd_sfh_layout

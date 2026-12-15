@@ -36,7 +36,7 @@
 //     the upper half of BAR 0, as i915's ggtt_probe_common maps it; each entry is the gen8 format with GEN12_GGTT_PTE_LM set (gen8_ggtt_pte_encode).
 //   - The mode set (Engine::enable) on pipe A.
 //
-// Everything that writes to the card is built only with TCOS_INTEL_DGPU_NATIVE (off by default: none of it has run on a real card). Without it,
+// Everything that writes to the card is built only with TCOS_INTEL_DGPU_NATIVE (on by default; none of it has run on a real card yet). Without it,
 // initialize() fails before touching the GPU.
 //
 // Assumed: the bottom of local memory (from 16 MiB) is free for the OS - the card's firmware may have left its own framebuffer there, which nothing

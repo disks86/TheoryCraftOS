@@ -58,6 +58,8 @@ const char* wifi_standard_name(WifiStandard standard) {
   return "?";
 }
 
+bool wifi_driver_unverified(WifiDriverFamily family) { return family == WifiDriverFamily::Rtw88 || family == WifiDriverFamily::Mt7921; }
+
 const char* wifi_driver_family_name(WifiDriverFamily family) {
   switch (family) {
     case WifiDriverFamily::IwlDvm: return "iwlwifi (dvm)";

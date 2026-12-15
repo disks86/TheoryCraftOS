@@ -48,7 +48,7 @@ It prints the PCI ID, the NPU firmware's version, and one line per multiplicatio
 
 **Then this OS:**
 
-1. Configure with `-DTCOS_AMD_NPU=ON`.
+1. Build as usual: `TCOS_AMD_NPU` is on by default.
 2. Put the firmware, from the linux-firmware package and unpacked (`unzstd` or `unxz`), on the primary partition:
    `/Linux/lib/firmware/amdnpu/17f0_11/npu_7.sbin` or `npu.sbin` for a Ryzen AI Max (Strix Halo); `17f0_10` for Strix Point and `17f0_20` for Krackan Point.
 3. The boot log should have an `NPU` line that names the firmware file and ends with "test programs right, matrices are multiplied on the NPU". Otherwise it says

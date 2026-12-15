@@ -46,7 +46,7 @@ namespace hardware {
 // the engine is not up or failed a test, runs on the CPU through the software codecs. info().accelerated says false (the device as a whole is not accelerated);
 // info().accelerated_decode_codecs lists what the engine really does.
 //
-// The card's H.264 encoder (VCE 3.4, AmdVce3VideoEngine) is the opt-in part of the same device (enable_encode()): its microcode is loaded with the decoder's, its block of video
+// The card's H.264 encoder (VCE 3.4, AmdVce3VideoEngine) is an optional part of the same device (enable_encode()): its microcode is loaded with the decoder's, its block of video
 // memory is carved from the end of the decode work area (so the two never share memory), it is started after the decoders and serves H.264 encode sessions when its own
 // self-test passed. A VCE that does not come up leaves the decoders as they are and encoding on the CPU.
 //

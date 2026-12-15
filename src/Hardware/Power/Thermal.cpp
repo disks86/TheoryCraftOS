@@ -92,7 +92,8 @@ bool ThermalManager::poll(uint64_t now_ms) {
     if (!sources_[i]->read(&t)) continue;
     const ThermalLimits l = sources_[i]->limits();
     if (t > hottest_) { hottest_ = t; hottest_name_ = sources_[i]->name(); }
-    if (l.critical_mc >= 0 && t >= l.critical_mc) critical_ = true;
+    over_critical_[i] = l.critical_mc >= 0 && t >= l.critical_mc ? over_critical_[i] + 1 : 0;
+    if (over_critical_[i] >= kCriticalReadings) critical_ = true;
     if (l.passive_mc >= 0) {
       if (t > l.passive_mc) over = true;
       if (t > l.passive_mc - static_cast<int32_t>(kMarginMc)) warm = true;       // not cool enough to give speed back

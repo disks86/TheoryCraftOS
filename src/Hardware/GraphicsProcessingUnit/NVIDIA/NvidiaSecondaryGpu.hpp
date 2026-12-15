@@ -40,7 +40,7 @@
 //     BAR1 on Volta/Turing/GA10x is the GP100 page-table format (GA10x: the Turing BAR and TLB registers, as nouveau's tu102_bar/ga100_vmm),
 //     and GA10x's VRAM size is ga102_ram_new's (probe_vram_display).
 //
-// Everything that writes to the card is built only with TCOS_NVIDIA_NATIVE (off by default: none of it has run on a real card). Without it
+// Everything that writes to the card is built only with TCOS_NVIDIA_NATIVE (off by default: its registers are from memory and unchecked). Without it
 // initialize() fails before touching the GPU, so the GpuPool gives it the read-only probe instead.
 //
 // The head's VPLL is set in supervisor 2.1 through Nvkm/NvPll (NvVpllClock: the VBIOS's PLL limits table, gf100_devinit_pll_set).

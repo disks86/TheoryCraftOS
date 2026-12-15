@@ -16,9 +16,9 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The AMD Sensor Fusion Hub driver against a model of the MP2 that decodes commands with the driver's own layout table (AmdSfhRegisters.hpp), so
-// this checks the driver's logic - detection, start-up order, discovery, enabling, scaling, timeouts, untrusted values, suspend/stop, concurrent
-// reads - not the register numbers, which are unverified. Also the PCI path (command register, BAR 2) on plain memory. Real threads
+// The AMD Sensor Fusion Hub driver against a model of the MP2 with numbers of its own (from Linux 6.12's amd_sfh driver). This checks the
+// driver's logic - detection, start-up order, discovery, enabling, scaling, timeouts, untrusted values, suspend/stop, concurrent
+// reads - and the encodings. Also the PCI path (command register, BAR 2) on plain memory. Real threads
 // (tests/HostThreads.cpp), ASan and UBSan.
 #include <math.h>
 #include <stdio.h>
@@ -79,6 +79,7 @@ struct FakeMp2 final : IAmdSfhRegisters {
   uint32_t answer_after_reads = 0;                     // the answer appears only after this many reads of P2C_MSG0
   int32_t sensor_id_offset = 0;                        // garbage: answers name another sensor
   bool dead = false;                                   // every read is all ones
+  bool later = false;                                  // the mailbox of Zen 5
   std::map<uint32_t, uint32_t> reg;
   std::map<uint8_t, uint32_t*> buffers;                // sensor id -> the DMA buffer the host gave
   std::set<uint8_t> enabled;
@@ -92,11 +93,13 @@ struct FakeMp2 final : IAmdSfhRegisters {
 
   explicit FakeMp2(AmdSfhGeneration g) : generation(g) {}
 
+  uint32_t c2p(uint32_t n) const { return (later ? 0x10900 : 0x10500) + 4 * n; }
+  uint32_t p2c(uint32_t n) const { return (later ? 0x10500 : 0x10680) + 4 * n; }
   uint32_t read32(uint32_t offset) override {
     if (dead) return 0xFFFFFFFFu;
-    if (offset == L::kActiveStatusRegister && generation != AmdSfhGeneration::Sfh11) return interface_version | (mask << 4);
-    if (offset == L::kSharedMemoryRegister && generation == AmdSfhGeneration::Sfh11) return shared_base;
-    if (offset == L::kResponseRegister) {
+    if (offset == 0x1068C && generation != AmdSfhGeneration::Sfh11) return interface_version | (mask << 4);
+    if (offset == c2p(22) && generation == AmdSfhGeneration::Sfh11) return shared_base;
+    if (offset == p2c(0)) {
       ++response_reads;
       if (have_pending && reads_until_answer > 0) --reads_until_answer;
       else if (have_pending) { reg[offset] = pending_response; have_pending = false; }
@@ -111,7 +114,7 @@ struct FakeMp2 final : IAmdSfhRegisters {
   void write32(uint32_t offset, uint32_t value) override {
     writes.push_back(offset);
     reg[offset] = value;
-    if (offset == L::kCommandRegister) command(value);
+    if (offset == c2p(0)) command(value);
   }
   uint64_t reg64(uint32_t offset) { return reg[offset] | (uint64_t{reg[offset + 4]} << 32); }
 
@@ -120,14 +123,14 @@ struct FakeMp2 final : IAmdSfhRegisters {
     c.raw = v;
     uint32_t answer_value = 0;
     if (generation == AmdSfhGeneration::Sfh10V1) {
-      c.cmd = v & 0xFF; c.sensor = static_cast<uint8_t>(v >> 8); c.address = reg64(L::kV1AddressRegister);
+      c.cmd = v & 0xFF; c.sensor = static_cast<uint8_t>(v >> 8); c.address = reg64(c2p(2));
     } else if (generation == AmdSfhGeneration::Sfh10V2) {
-      c.cmd = (v >> 10) & 0xF; c.sensor = static_cast<uint8_t>(v >> 24); c.address = reg64(L::kV2AddressRegister);
-      const uint32_t code = c.cmd == L::kCmdEnable ? L::kV2SensorEnabled : L::kV2SensorDisabled;
-      answer_value = (code << 8) | ((static_cast<uint32_t>(c.sensor + sensor_id_offset) & 0x3F) << 20);
+      c.cmd = v & 0xF; c.sensor = static_cast<uint8_t>(v >> 16); c.address = reg64(c2p(1));
+      const uint32_t code = c.cmd == 1 ? 4 : 5;
+      answer_value = (code << 4) | ((static_cast<uint32_t>(c.sensor + sensor_id_offset) & 0x3F) << 16);
     } else {
-      c.sensor = static_cast<uint8_t>(v); c.cmd = (v >> 8) & 0xF;
-      answer_value = ((static_cast<uint32_t>(c.sensor + sensor_id_offset) & 0xFF) << 8) | (c.cmd << 16);
+      c.sensor = v & 0xF; c.cmd = (v >> 4) & 0xF;
+      answer_value = ((static_cast<uint32_t>(c.sensor + sensor_id_offset) & 0xF) << 8) | (c.cmd << 12);
     }
     log.push_back(c);
     if (c.cmd == L::kCmdEnable) {
@@ -150,13 +153,15 @@ struct FakeMp2 final : IAmdSfhRegisters {
     __atomic_store_n(&b[1], static_cast<uint32_t>(y), __ATOMIC_RELEASE);
     __atomic_store_n(&b[2], static_cast<uint32_t>(z), __ATOMIC_RELEASE);
   }
-  void metadata(uint32_t version, uint32_t list) { shared[L::kV11FirmwareVersion / 4] = version; shared[L::kV11SensorList / 4] = list; }
+  void light2(uint32_t tenths) { reg[c2p(5)] = tenths | 0x8000; }            // (1.0 v2; the top bit is not part of it)
+  void presence(uint32_t there) { reg[c2p(4)] = 0x00550123 | there << 24; }   // (with a distance and a probability)
+  void metadata(uint32_t version, uint32_t list) { shared[1] = version; shared[2] = list; }
   void set11_raw(uint8_t sensor, uint32_t x, uint32_t y = 0, uint32_t z = 0) {
-    const uint32_t block = L::v11_block(sensor) / 4;
-    shared[block + L::kV11Values / 4] = x;
-    shared[block + L::kV11Values / 4 + 1] = y;
-    shared[block + L::kV11Values / 4 + 2] = z;
-    ++shared[block + L::kV11InterruptCount / 4];
+    const uint32_t block = (1024 + 256 * sensor) / 4;
+    shared[block + 4] = x;
+    shared[block + 5] = y;
+    shared[block + 6] = z;
+    ++shared[block + 2];
   }
   void set11(uint8_t sensor, float x, float y = 0, float z = 0) { set11_raw(sensor, float_bits(x), float_bits(y), float_bits(z)); }
   uint32_t count_commands(uint32_t cmd) const { uint32_t n = 0; for (const Command& c : log) n += c.cmd == cmd; return n; }
@@ -192,7 +197,7 @@ struct FakePci final : IPciBus {
   uint16_t find_capability(PciAddress, uint8_t) const override { return 0; }
 };
 
-constexpr uint8_t kAccel = 0, kGyro = 1, kMag = 2, kPresence = 5, kAls = 19;
+constexpr uint8_t kAccel = 0, kGyro = 1, kMag = 2, kPresence = 16, kAls = 19, kPresence11 = 5, kAls11 = 4;
 constexpr uint32_t kMaskAll10 = (1u << 0) | (1u << 1) | (1u << 2) | (1u << 16) | (1u << 19);
 
 static bool near(float a, float b) { return fabsf(a - b) <= 1e-4f * (fabsf(b) > 1 ? fabsf(b) : 1); }
@@ -226,7 +231,7 @@ static void test_detection() {
     CHECK(drv.generation() == (version == 2 ? AmdSfhGeneration::Sfh10V2 : AmdSfhGeneration::Sfh10V1));
   }
   FakeMp2 mp2(AmdSfhGeneration::Sfh11);
-  mp2.metadata(0x1234, 1u << 3);
+  mp2.metadata(0x1234, 1u << 4);
   m.add_shared(mp2);
   AmdSfhDriver drv(a);
   CHECK(drv.start_registers(mp2, 0x164A, m, nullptr) == AmdSfhDriver::Outcome::Started);
@@ -238,17 +243,17 @@ static void test_detection() {
   FakePci pci;
   FakeMapper bar;
   std::vector<uint32_t> window(L::kRegisterBytes / 4);
-  window[L::kActiveStatusRegister / 4] = 1 | (1u << 4);
+  window[0x1068C / 4] = 1 | (1u << 4);
   bar.add(pci.bar2, window.data(), L::kRegisterBytes);
   SensorHub hub;
   AmdSfhDriver pdrv(a);
   CHECK(pdrv.start(pci, pci.info, bar, &hub) == AmdSfhDriver::Outcome::Started);
   CHECK((pci.command & 0x406) == 0x406);
   CHECK(bar.asked.size() == 1 && bar.asked[0].first == pci.bar2 && bar.asked[0].second == L::kRegisterBytes);
-  CHECK(window[L::kCommandRegister / 4] == L::v1_command(L::kCmdEnable, kAccel, L::kPeriodMs));
-  CHECK(window[L::kV1AddressRegister / 4] != 0 && hub.count() == 1);
+  CHECK(window[0x10500 / 4] == L::v1_command(L::kCmdEnable, kAccel, L::kPeriodMs));
+  CHECK(window[0x10508 / 4] != 0 && hub.count() == 1);
   pdrv.stop();
-  CHECK(window[L::kCommandRegister / 4] == L::v1_command(L::kCmdStopAll, 0, 0) && hub.count() == 0);
+  CHECK(window[0x10500 / 4] == L::v1_command(L::kCmdStopAll, 0, 0) && hub.count() == 0);
   pci.info.device_id = 0x15E5;
   CHECK(pdrv.start(pci, pci.info, bar, &hub) == AmdSfhDriver::Outcome::UnknownDevice);
   pci.info.device_id = 0x15E4;
@@ -268,8 +273,8 @@ static void test_startup_v1() {
   CHECK(drv.sensor_count() == 2 && hub.count() == 2);
   // address (64-bit) then parameter then command, per sensor
   CHECK(mp2.writes.size() == 6);
-  CHECK(mp2.writes[0] == L::kV1AddressRegister && mp2.writes[1] == L::kV1ParameterRegister && mp2.writes[2] == L::kCommandRegister);
-  CHECK(mp2.reg[L::kV1ParameterRegister] == L::v1_parameter(1, 16));
+  CHECK(mp2.writes[0] == 0x10508 && mp2.writes[1] == 0x10504 && mp2.writes[2] == 0x10500);
+  CHECK(mp2.reg[0x10504] == (1 | 16 << 2));
   CHECK(mp2.log.size() == 2 && mp2.log[0].sensor == kAccel && mp2.log[1].sensor == kAls);
   CHECK(mp2.log[0].cmd == L::kCmdEnable && (mp2.log[0].raw >> 16) == L::kPeriodMs);
   CHECK(mp2.log[0].address && mp2.log[0].address != mp2.log[1].address && (mp2.log[0].address & 63) == 0);
@@ -291,11 +296,10 @@ static void test_discovery_and_values_v2() {
   CHECK(mp2.log.size() == 5 && mp2.enabled.size() == 5);
   for (const FakeMp2::Command& c : mp2.log) {
     CHECK(c.cmd == L::kCmdEnable && c.address != 0);
-    CHECK(((c.raw >> 16) & 0x7F) == L::kV2BufferLength);
-    CHECK(((c.raw >> 23) & 1) == (c.sensor == kAls ? 1u : 0u));    // ALS: "C2P memory"
+    CHECK(c.raw == (1u | 1u << 4 | 16u << 8 | (c.sensor == kAls ? 1u << 15 : 0) | uint32_t{c.sensor} << 16 | 200u << 24));    // ALS: "C2P memory"
   }
   // address before command
-  CHECK(mp2.writes.size() == 10 && mp2.writes[0] == L::kV2AddressRegister && mp2.writes[1] == L::kCommandRegister);
+  CHECK(mp2.writes.size() == 10 && mp2.writes[0] == 0x10504 && mp2.writes[1] == 0x10500);
 
   // Nothing written yet: no sample for a few reads.
   SensorReading r;
@@ -303,9 +307,9 @@ static void test_discovery_and_values_v2() {
   CHECK(!accel->read(&r));
   mp2.set10(kAccel, 0, -50000, 100000);
   mp2.set10(kGyro, 500000, -250000, 1000);
-  mp2.set10(kMag, 25000, 0, -40000);
-  mp2.set10(kAls, 350000);
-  mp2.set10(kPresence, 1);
+  mp2.set10(kMag, 250000, 0, -400000);
+  mp2.light2(3500);
+  mp2.presence(1);
   CHECK(accel->read(&r) && r.kind == SensorKind::Accelerometer && near(r.x, 0) && near(r.y, -0.5f) && near(r.z, 1.0f));
   const uint32_t seq = r.sequence;
   CHECK(accel->read(&r) && r.sequence == seq);          // the same values: not a new sample
@@ -315,7 +319,7 @@ static void test_discovery_and_values_v2() {
   CHECK(hub.read(SensorKind::Magnetometer, &r) && near(r.x, 0.25f) && near(r.z, -0.4f));
   CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 350.0f) && r.y == 0 && r.z == 0);
   CHECK(hub.read(SensorKind::HumanPresence, &r) && r.x == 1.0f);
-  mp2.set10(kPresence, 0);
+  mp2.presence(0);
   CHECK(hub.read(SensorKind::HumanPresence, &r) && r.x == 0.0f);
   CHECK(drv.rejected_samples() == 0);
 
@@ -333,32 +337,44 @@ static void test_startup_and_values_v11() {
   TestAllocator a;
   FakeMapper m;
   FakeMp2 mp2(AmdSfhGeneration::Sfh11);
-  mp2.metadata(0x00410002, 0x1F | (1u << 10) | (1u << 31));        // all five + reserved bits
+  mp2.metadata(0x00410002, 0x37 | (1u << 10) | (1u << 31));        // all five + reserved bits
   m.add_shared(mp2);
   SensorHub hub;
   AmdSfhDriver drv(a);
   CHECK(drv.start_registers(mp2, 0x164A, m, &hub) == AmdSfhDriver::Outcome::Started);
   CHECK(m.asked.size() == 1 && m.asked[0].first == (uint64_t{0x123} << 21) && m.asked[0].second == L::kSharedMemoryBytes);
   CHECK(drv.sensor_count() == 5 && hub.count() == 5 && mp2.log.size() == 5);
-  const uint8_t order[] = {kAccel, kGyro, kMag, kAls, kPresence};
-  for (uint32_t i = 0; i < 5; ++i) CHECK(mp2.log[i].cmd == L::kCmdEnable && mp2.log[i].sensor == order[i] && ((mp2.log[i].raw >> 20) & 0x7FF) == 1);
+  const uint8_t order[] = {kAccel, kGyro, kMag, kAls11, kPresence11};
+  for (uint32_t i = 0; i < 5; ++i) CHECK(mp2.log[i].cmd == L::kCmdEnable && mp2.log[i].sensor == order[i] && mp2.log[i].raw == (order[i] | 1u << 4 | 1u << 16));
 
   SensorReading r;
   CHECK(!hub.read(SensorKind::AmbientLight, &r));       // no interrupt count yet, no values
-  mp2.set11(kAls, 412.5f);
+  mp2.set11(kAls11, 4125.0f);
   CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 412.5f));
   const uint32_t seq = r.sequence;
-  mp2.set11(kAls, 412.5f);                              // the same value, a new interrupt: a new sample
+  mp2.set11(kAls11, 4125.0f);                              // the same value, a new interrupt: a new sample
   CHECK(hub.read(SensorKind::AmbientLight, &r) && r.sequence == seq + 1);
   mp2.set11(kAccel, 0.0f, 5000.0f, -10000.0f);
   CHECK(hub.read(SensorKind::Accelerometer, &r) && near(r.y, 0.5f) && near(r.z, -1.0f));
   mp2.set11(kGyro, 100000.0f, 0.0f, 0.0f);
   CHECK(hub.read(SensorKind::Gyroscope, &r) && near(r.x, 1.0f));
-  mp2.set11(kMag, 30.0f, -12.0f, 0.0f);
+  mp2.set11(kMag, 30000.0f, -12000.0f, 0.0f);
   CHECK(hub.read(SensorKind::Magnetometer, &r) && near(r.x, 0.3f) && near(r.y, -0.12f));
-  mp2.set11(kPresence, 1.0f);
+  mp2.presence(1);
   CHECK(hub.read(SensorKind::HumanPresence, &r) && r.x == 1.0f);
   CHECK(drv.rejected_samples() == 0);
+
+  // Zen 5: the same with the mailbox elsewhere.
+  FakeMp2 zen5(AmdSfhGeneration::Sfh11);
+  zen5.later = true;
+  zen5.metadata(1, 1u << 4);
+  FakeMapper m5;
+  m5.add_shared(zen5);
+  AmdSfhDriver d5(a);
+  CHECK(d5.start_registers(zen5, 0x164A, m5, nullptr, true) == AmdSfhDriver::Outcome::Started && zen5.log.size() == 1);
+  CHECK(zen5.writes.size() == 2 && zen5.writes[0] == 0x10500 && zen5.writes[1] == 0x10900);      // (the old answer cleared, then the command)
+  zen5.set11(kAls11, 200.0f);
+  CHECK(d5.sensor(0)->read(&r) && near(r.x, 20.0f));
 }
 
 static void test_stuck_mp2() {
@@ -378,7 +394,7 @@ static void test_stuck_mp2() {
   {
     // 1.1 that never answers
     FakeMp2 mp2(AmdSfhGeneration::Sfh11);
-    mp2.metadata(1, 0x1F);
+    mp2.metadata(1, 0x37);
     mp2.answer = false;
     m.add_shared(mp2);
     AmdSfhDriver drv(a);
@@ -424,50 +440,51 @@ static void test_garbage() {
     AmdSfhDriver drv(a);
     CHECK(drv.start_registers(mp2, 0x15E4, m, nullptr) == AmdSfhDriver::Outcome::NoResponse);
     FakeMp2 m11(AmdSfhGeneration::Sfh11);
-    m11.metadata(1, 1u << 3);
-    m11.sensor_id_offset = 200;
+    m11.metadata(1, 1u << 4);
+    m11.sensor_id_offset = 7;
     m.add_shared(m11);
     CHECK(drv.start_registers(m11, 0x164A, m, nullptr) == AmdSfhDriver::Outcome::NoResponse);
   }
   {
     // impossible values are dropped (once each), the last good sample stays
-    FakeMp2 mp2(AmdSfhGeneration::Sfh10V2);
+    FakeMp2 mp2(AmdSfhGeneration::Sfh10V1);
+    mp2.interface_version = 1;
     mp2.mask = (1u << 0) | (1u << 19);
     SensorHub hub;
     AmdSfhDriver drv(a);
     CHECK(drv.start_registers(mp2, 0x15E4, m, &hub) == AmdSfhDriver::Outcome::Started);
     SensorReading r;
-    mp2.set10(kAls, 120000);
+    mp2.set10(kAls, 1200000);
     CHECK(sample(hub.find(SensorKind::AmbientLight), &r) && near(r.x, 120.0f));
     const uint32_t seq = r.sequence;
-    mp2.set10(kAls, -5000);                               // negative lux
+    mp2.set10(kAls, -50000);                               // negative lux
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 120.0f) && r.sequence == seq);
     CHECK(hub.read(SensorKind::AmbientLight, &r) && drv.rejected_samples() == 1);
-    mp2.set10(kAls, 2000000000);                          // 2 million lux
+    mp2.set10(kAls, 2100000000);                          // 210 000 lux
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 120.0f) && drv.rejected_samples() == 2);
     mp2.set10(kAccel, 2000000000, 0, 0);                  // 20000 g
     CHECK(!hub.read(SensorKind::Accelerometer, &r) && drv.rejected_samples() == 3);
     mp2.set10(kAccel, 0, 0, 100000);
     CHECK(hub.read(SensorKind::Accelerometer, &r) && near(r.z, 1.0f));
-    mp2.set10(kAls, 80000);
+    mp2.set10(kAls, 800000);
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 80.0f) && r.sequence == seq + 1);
   }
   {
     // 1.1: NaN, infinity, out of range floats
     FakeMp2 mp2(AmdSfhGeneration::Sfh11);
-    mp2.metadata(1, (1u << 0) | (1u << 3));
+    mp2.metadata(1, (1u << 0) | (1u << 4));
     m.add_shared(mp2);
     SensorHub hub;
     AmdSfhDriver drv(a);
     CHECK(drv.start_registers(mp2, 0x164A, m, &hub) == AmdSfhDriver::Outcome::Started);
     SensorReading r;
-    mp2.set11_raw(kAls, 0x7FC00000u);                     // NaN
+    mp2.set11_raw(kAls11, 0x7FC00000u);                     // NaN
     CHECK(!hub.read(SensorKind::AmbientLight, &r) && drv.rejected_samples() == 1);
-    mp2.set11_raw(kAls, 0x7F800000u);                     // +infinity
+    mp2.set11_raw(kAls11, 0x7F800000u);                     // +infinity
     CHECK(!hub.read(SensorKind::AmbientLight, &r) && drv.rejected_samples() == 2);
-    mp2.set11(kAls, 3.0e9f);
+    mp2.set11(kAls11, 3.0e9f);
     CHECK(!hub.read(SensorKind::AmbientLight, &r) && drv.rejected_samples() == 3);
-    mp2.set11(kAls, 55.0f);
+    mp2.set11(kAls11, 550.0f);
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 55.0f));
     mp2.set11_raw(kAccel, float_bits(0.0f), 0xFF800000u, 0);   // -infinity on one axis
     CHECK(!hub.read(SensorKind::Accelerometer, &r) && drv.rejected_samples() == 4);
@@ -487,7 +504,7 @@ static void test_suspend_stop() {
     AmdSfhDriver drv(a);
     CHECK(drv.start_registers(mp2, 0x15E4, m, &hub) == AmdSfhDriver::Outcome::Started);
     SensorReading r;
-    mp2.set10(kAls, 300000);
+    mp2.light2(3000);
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 300.0f));
     CHECK(drv.suspend() && drv.suspended());
     CHECK(mp2.count_commands(L::kCmdDisable) == 2 && mp2.enabled.empty());
@@ -495,7 +512,7 @@ static void test_suspend_stop() {
     drv.poll();
     CHECK(drv.resume() && !drv.suspended());
     CHECK(mp2.count_commands(L::kCmdEnable) == 4 && mp2.enabled.size() == 2);
-    mp2.set10(kAls, 500000);
+    mp2.light2(5000);
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 500.0f));
     // stop: each sensor disabled (and confirmed), out of the hub, buffers freed
     const size_t dma_buffers = a.dma.size();
@@ -522,14 +539,14 @@ static void test_suspend_stop() {
   {
     // 1.1: disable and enable again
     FakeMp2 mp2(AmdSfhGeneration::Sfh11);
-    mp2.metadata(1, 1u << 3);
+    mp2.metadata(1, 1u << 4);
     m.add_shared(mp2);
     SensorHub hub;
     AmdSfhDriver drv(a);
     CHECK(drv.start_registers(mp2, 0x164A, m, &hub) == AmdSfhDriver::Outcome::Started);
     CHECK(drv.suspend() && mp2.count_commands(L::kCmdDisable) == 1);
     CHECK(drv.resume() && mp2.count_commands(L::kCmdEnable) == 2);
-    mp2.set11(kAls, 10.0f);
+    mp2.set11(kAls11, 100.0f);
     SensorReading r;
     CHECK(hub.read(SensorKind::AmbientLight, &r) && near(r.x, 10.0f));
     drv.stop();

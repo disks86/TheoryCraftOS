@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Sensor/AmdSfh/AmdSfhDriver.hpp"
+#include "Hardware/CentralProcessingUnit/Cpuid.hpp"
 #include "Kernel/Delay.hpp"
 #include "Utility/AllocatedView.hpp"
 
@@ -54,7 +55,8 @@ bool finite(float v) { return v == v && v - v == 0.0f; }   // (NaN fails the fir
 // Turns raw words into the ISensor values; false if they are not something a real sensor says.
 bool convert(const L::SensorEntry& entry, AmdSfhGeneration generation, const uint32_t raw[3], float out[3]) {
   const bool floats = generation == AmdSfhGeneration::Sfh11;
-  const float scale = floats ? entry.v11_scale : entry.v10_scale;
+  const bool light_register = generation == AmdSfhGeneration::Sfh10V2 && entry.type == AmdSfhSensorType::AmbientLight;
+  const float scale = floats ? entry.v11_scale : light_register ? L::kV2LightScale : entry.v10_scale;
   for (uint32_t a = 0; a < 3; ++a) {
     out[a] = 0;
     if (a >= entry.axes) continue;
@@ -155,21 +157,22 @@ AmdSfhDriver::Outcome AmdSfhDriver::start(IPciBus& pci, const PciDeviceInfo& dev
   if (!base || !mapper.map_registers(base, L::kRegisterBytes, &region)) return outcome_ = Outcome::BarUnmapped;
   mmio_ = UniquePointer<MmioAmdSfhRegisters>::make(allocator_, region);
   if (!mmio_) return outcome_ = Outcome::OutOfMemory;
-  return start_registers(*mmio_, device.device_id, mapper, hub);
+  return start_registers(*mmio_, device.device_id, mapper, hub, device.device_id == L::kDeviceSfh11 && cpu_signature().family >= L::kLaterMailboxFamily);
 }
 
-AmdSfhDriver::Outcome AmdSfhDriver::start_registers(IAmdSfhRegisters& registers, uint16_t device_id, IRegisterMapper& mapper, SensorHub* hub) {
+AmdSfhDriver::Outcome AmdSfhDriver::start_registers(IAmdSfhRegisters& registers, uint16_t device_id, IRegisterMapper& mapper, SensorHub* hub, bool later_mailbox) {
   if (running_) stop();                                    // (start() has stopped already, so its mmio_ stays)
   kernel::ScopedMutex guard(mutex_);
   registers_ = &registers;
   hub_ = hub;
+  later_mailbox_ = later_mailbox;
   suspended_ = false;
   Outcome result;
   if (device_id == L::kDeviceSfh11) {
     generation_ = AmdSfhGeneration::Sfh11;
     result = start_v11(mapper);
   } else if (device_id == L::kDeviceSfh10) {
-    const uint32_t status = registers.read32(L::kActiveStatusRegister);
+    const uint32_t status = registers.read32(p2c(L::kActiveStatus));
     if (status == kAllOnes) return outcome_ = Outcome::NoResponse;
     generation_ = (status & 0xF) == L::kV2InterfaceVersion ? AmdSfhGeneration::Sfh10V2 : AmdSfhGeneration::Sfh10V1;
     result = start_v10(status);
@@ -178,7 +181,7 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_registers(IAmdSfhRegisters& registers,
   }
   if (result != Outcome::Started) {
     // Sensors enabled before the failure keep their buffers (the firmware writes them until told to stop; a v1 MP2 is told, the others may be dead).
-    if (generation_ == AmdSfhGeneration::Sfh10V1 && count_) registers.write32(L::kCommandRegister, L::v1_command(L::kCmdStopAll, 0, 0));
+    if (generation_ == AmdSfhGeneration::Sfh10V1 && count_) registers.write32(c2p(L::kCommand), L::v1_command(L::kCmdStopAll, 0, 0));
     release_buffers(false);
     for (uint32_t i = 0; i < count_; ++i) sensors_[i].reset();
     count_ = 0;
@@ -193,8 +196,8 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_registers(IAmdSfhRegisters& registers,
 AmdSfhDriver::Outcome AmdSfhDriver::start_v10(uint32_t active_status) {
   const uint32_t mask = active_status >> 4;
   for (const L::SensorEntry& entry : L::kSensors) {
-    if (!(mask & entry.v10_mask)) continue;             // (bits of sensors this driver does not know are ignored)
-    UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry);
+    if (!(mask & (1u << entry.v10_id))) continue;            // (bits of sensors this driver does not know are ignored)
+    UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry, entry.v10_id);
     if (!sensor) [[unlikely]] return Outcome::OutOfMemory;
     sensor->dma_ = allocate_dma_view<uint32_t>(allocator_, L::kV10BufferWords, 64);
     if (sensor->dma_.empty()) [[unlikely]] return Outcome::OutOfMemory;
@@ -206,7 +209,7 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v10(uint32_t active_status) {
 }
 
 AmdSfhDriver::Outcome AmdSfhDriver::start_v11(IRegisterMapper& mapper) {
-  const uint32_t base = registers_->read32(L::kSharedMemoryRegister);
+  const uint32_t base = registers_->read32(c2p(L::kSharedMemory));
   if (base == kAllOnes) return Outcome::NoResponse;
   if (base == 0) [[unlikely]] return Outcome::SharedMemoryUnmapped;
   const uint64_t physical = uint64_t{base} << L::kSharedMemoryShift;
@@ -217,14 +220,14 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v11(IRegisterMapper& mapper) {
   uint32_t list = 0;
   for (uint32_t attempt = 0; attempt < L::kFirmwareAttempts; ++attempt) {
     firmware_version_ = shared_.read32(L::kV11FirmwareVersion);
-    list = shared_.read32(L::kV11SensorList);
+    list = shared_.read32(L::kV11SensorList) & L::kV11SensorListMask;
     if (firmware_version_ != 0 && list != 0) break;
     delay_us(L::kFirmwarePollUs);
   }
   if (firmware_version_ == 0 || list == 0) return Outcome::FirmwareNotReady;
   for (const L::SensorEntry& entry : L::kSensors) {
-    if (!(list & entry.v11_mask)) continue;
-    UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry);
+    if (!(list & (1u << entry.v11_id))) continue;
+    UniquePointer<AmdSfhSensor> sensor = UniquePointer<AmdSfhSensor>::make(allocator_, *this, entry, entry.v11_id);
     if (!sensor) [[unlikely]] return Outcome::OutOfMemory;
     sensors_[count_++] = util::move(sensor);
     if (!enable(*sensors_[count_ - 1])) return Outcome::NoResponse;
@@ -234,7 +237,7 @@ AmdSfhDriver::Outcome AmdSfhDriver::start_v11(IRegisterMapper& mapper) {
 
 bool AmdSfhDriver::wait_v2(uint8_t sensor_id, uint32_t code) {
   for (uint32_t attempt = 0; attempt < L::kResponseAttempts; ++attempt) {
-    const uint32_t r = registers_->read32(L::kResponseRegister);
+    const uint32_t r = registers_->read32(p2c(L::kResponse));
     if (r != kAllOnes && L::v2_response_code(r) == code && L::v2_response_status(r) == 0 && (sensor_id == 0xFF || L::v2_response_sensor(r) == sensor_id)) return true;
     delay_us(L::kResponsePollUs);
   }
@@ -243,7 +246,7 @@ bool AmdSfhDriver::wait_v2(uint8_t sensor_id, uint32_t code) {
 
 bool AmdSfhDriver::wait_v11(uint8_t sensor_id, uint32_t command) {
   for (uint32_t attempt = 0; attempt < L::kResponseAttempts; ++attempt) {
-    const uint32_t r = registers_->read32(L::kResponseRegister);
+    const uint32_t r = registers_->read32(p2c(L::kResponse));
     if (r != kAllOnes && L::v11_response_code(r) == 0 && L::v11_response_command(r) == command && (sensor_id == 0xFF || L::v11_response_sensor(r) == sensor_id))
       return true;
     delay_us(L::kResponsePollUs);
@@ -252,25 +255,26 @@ bool AmdSfhDriver::wait_v11(uint8_t sensor_id, uint32_t command) {
 }
 
 bool AmdSfhDriver::enable(AmdSfhSensor& sensor) {
-  const uint8_t id = sensor.entry_.id;
+  const uint8_t id = sensor.id_;
   sensor.seen_ = false;
   sensor.zero_reads_ = 0;
   bool ok = true;
   switch (generation_) {
     case AmdSfhGeneration::Sfh10V1:
-      registers_->write64(L::kV1AddressRegister, dma_address(sensor.dma_));
-      registers_->write32(L::kV1ParameterRegister, L::v1_parameter(1, 16));
-      registers_->write32(L::kCommandRegister, L::v1_command(L::kCmdEnable, id, L::kPeriodMs));
+      registers_->write64(c2p(L::kV1Address), dma_address(sensor.dma_));
+      registers_->write32(c2p(L::kV1Parameter), L::v1_parameter(1, 16));
+      registers_->write32(c2p(L::kCommand), L::v1_command(L::kCmdEnable, id, L::kPeriodMs));
       break;                                                   // (v1 firmware does not answer: assumed enabled, as Linux does)
     case AmdSfhGeneration::Sfh10V2: {
-      const bool c2p_memory = L::kV2AlsUsesC2pMemory && sensor.entry_.type == AmdSfhSensorType::AmbientLight;
-      registers_->write64(L::kV2AddressRegister, dma_address(sensor.dma_));
-      registers_->write32(L::kCommandRegister, L::v2_command(L::kCmdEnable, id, L::kV2BufferLength, c2p_memory, false));
+      const bool c2p_memory = sensor.entry_.type == AmdSfhSensorType::AmbientLight;
+      registers_->write64(c2p(L::kV2Address), dma_address(sensor.dma_));
+      registers_->write32(c2p(L::kCommand), L::v2_command(L::kCmdEnable, id, L::kV2BufferLength, c2p_memory, true, L::kPeriodMs));
       ok = wait_v2(id, L::kV2SensorEnabled);
       break;
     }
     case AmdSfhGeneration::Sfh11:
-      registers_->write32(L::kCommandRegister, L::v11_command(L::kCmdEnable, id, 1, false));
+      registers_->write32(p2c(L::kResponse), 0);               // (so that an old answer is not taken for this one's)
+      registers_->write32(c2p(L::kCommand), L::v11_command(L::kCmdEnable, id, 1));
       ok = wait_v11(id, L::kCmdEnable);
       break;
     case AmdSfhGeneration::None: return false;
@@ -281,18 +285,21 @@ bool AmdSfhDriver::enable(AmdSfhSensor& sensor) {
 }
 
 bool AmdSfhDriver::disable(AmdSfhSensor& sensor) {
-  const uint8_t id = sensor.entry_.id;
+  const uint8_t id = sensor.id_;
   bool ok = true;
   switch (generation_) {
     case AmdSfhGeneration::Sfh10V1:
-      registers_->write32(L::kCommandRegister, L::v1_command(L::kCmdDisable, id, 0));
+      registers_->write64(c2p(L::kV1Address), 0);
+      registers_->write32(c2p(L::kCommand), L::v1_command(L::kCmdDisable, id, 0));
       break;
     case AmdSfhGeneration::Sfh10V2:
-      registers_->write32(L::kCommandRegister, L::v2_command(L::kCmdDisable, id, 0, false, false));
+      registers_->write64(c2p(L::kV2Address), 0);
+      registers_->write32(c2p(L::kCommand), L::v2_command(L::kCmdDisable, id, L::kV2BufferLength, false, true, 0));
       ok = wait_v2(id, L::kV2SensorDisabled);
       break;
     case AmdSfhGeneration::Sfh11:
-      registers_->write32(L::kCommandRegister, L::v11_command(L::kCmdDisable, id, 0, false));
+      registers_->write64(c2p(L::kV2Address), 0);
+      registers_->write32(c2p(L::kCommand), L::v11_command(L::kCmdDisable, id, 1));
       ok = wait_v11(id, L::kCmdDisable);
       break;
     case AmdSfhGeneration::None: return false;
@@ -321,7 +328,7 @@ void AmdSfhDriver::stop() {
         if (hub_) (void)hub_->remove(sensors_[i].get());
       bool all_confirmed = true;
       if (generation_ == AmdSfhGeneration::Sfh10V1) {
-        registers_->write32(L::kCommandRegister, L::v1_command(L::kCmdStopAll, 0, 0));
+        registers_->write32(c2p(L::kCommand), L::v1_command(L::kCmdStopAll, 0, 0));
         delay_us(2 * L::kPeriodMs * 1000);                     // (v1 says nothing: two periods for a write in flight)
       } else {
         for (uint32_t i = 0; i < count_; ++i)
@@ -375,13 +382,25 @@ AmdSfhSensor* AmdSfhDriver::find(SensorKind kind) {
   return nullptr;
 }
 
+bool AmdSfhDriver::in_register(const AmdSfhSensor& sensor) const {
+  return sensor.entry_.type == AmdSfhSensorType::HumanPresence || (generation_ == AmdSfhGeneration::Sfh10V2 && sensor.entry_.type == AmdSfhSensorType::AmbientLight);
+}
+
 // The raw words of a sensor (values, and on 1.1 the interrupt count as word 3), read twice: false if they changed in between.
 bool AmdSfhDriver::snapshot(AmdSfhSensor& sensor, uint32_t raw[4]) {
   const bool v11 = generation_ == AmdSfhGeneration::Sfh11;
+  if (in_register(sensor)) {                                  // (one word: never half written)
+    const bool presence = sensor.entry_.type == AmdSfhSensorType::HumanPresence;
+    const uint32_t r = registers_->read32(c2p(presence ? L::kPresence : L::kV2Light));
+    if (r == kAllOnes) return false;
+    raw[0] = !presence ? r & L::kV2LightMask : v11 ? L::v11_presence(r) : L::v10_presence(r);
+    raw[1] = raw[2] = raw[3] = 0;
+    return true;
+  }
   if (!v11 && sensor.dma_.empty()) return false;
   auto load = [&](uint32_t out[4]) {
     if (v11) {
-      const uint32_t block = L::v11_block(sensor.entry_.id);
+      const uint32_t block = L::v11_block(sensor.id_);
       for (uint32_t a = 0; a < 3; ++a) out[a] = a < sensor.entry_.axes ? shared_.read32(block + L::kV11Values + 4 * a) : 0;
       out[3] = shared_.read32(block + L::kV11InterruptCount);
     } else {
