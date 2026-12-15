@@ -126,7 +126,11 @@ bool is_portable_formula(allocators::IAllocator& allocator, StringView formula) 
 // The tree. Index 0 is a place holder, so that 0 means "none" - which is also what the parsing functions give back when they fail.
 
 uint32_t FormulaTree::add(const FormulaNode& node) {
-  if (nodes_.count() >= kMaxNodes || !nodes_.push_back(node)) [[unlikely]] return 0;
+  if (nodes_.count() >= kMaxNodes) [[unlikely]] return 0;
+  if (!nodes_.push_back(node)) [[unlikely]] {
+    out_of_memory_ = true;
+    return 0;
+  }
   return static_cast<uint32_t>(nodes_.count() - 1);
 }
 
@@ -145,6 +149,7 @@ bool FormulaTree::parse(StringView formula) {
   nodes_.clear();
   source_ = formula;
   at_ = 0;
+  out_of_memory_ = false;
   if (add(FormulaNode()) != 0 || nodes_.count() != 1) [[unlikely]] return false;
   advance();
   root_ = comparison(0);

@@ -468,10 +468,19 @@ add_executable(BOOTX64
   src/Spreadsheet/Dbf.cpp
   src/Spreadsheet/Delimited.cpp
   src/Spreadsheet/Dif.cpp
+  src/Spreadsheet/Evaluator.cpp
   src/Spreadsheet/ExcelXml.cpp
   src/Spreadsheet/FormatCommon.cpp
   src/Spreadsheet/Formats.cpp
   src/Spreadsheet/Formula.cpp
+  src/Spreadsheet/FunctionTable.cpp
+  src/Spreadsheet/FunctionsDate.cpp
+  src/Spreadsheet/FunctionsFinance.cpp
+  src/Spreadsheet/FunctionsLogic.cpp
+  src/Spreadsheet/FunctionsLookup.cpp
+  src/Spreadsheet/FunctionsMath.cpp
+  src/Spreadsheet/FunctionsStatistics.cpp
+  src/Spreadsheet/FunctionsText.cpp
   src/Spreadsheet/HtmlTable.cpp
   src/Spreadsheet/Lotus.cpp
   src/Spreadsheet/NumberFormat.cpp

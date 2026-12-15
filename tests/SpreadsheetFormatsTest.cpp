@@ -116,7 +116,7 @@ static void test_reference() {
     CHECK(shown(s, 1, 0).equals("Gr\xC3\xBC\xC3\x9F" "e \xE2\x82\xAC") && shown(s, 1, 1).equals("-1,234.50") && shown(s, 2, 1).equals("2024-05-01") && shown(s, 3, 1).equals("12.5%"));
     CHECK(s.text(2, 2).equals("'007") && shown(s, 2, 2).equals("007") && shown(s, 3, 2).equals("#N/A"));
     CHECK(s.text(0, 3).equals("=SUM(A2:A3)") && shown(s, 0, 3).equals("3.5") && s.text(3, 3).equals("='My sheet'!A4&\"-\"&Data!$A$1") && shown(s, 3, 3).equals("x-Name"));
-    CHECK(shown(s, 4, 4).equals("ab"));   // (a function that is not worked out here: the file's result)
+    CHECK(shown(s, 4, 4).equals("ab"));
     // The results follow a change.
     CHECK(s.set_text(0, 1, "10") && shown(s, 0, 3).equals("12"));
     CHECK(book.sheet(1).set_text(0, 3, "y") && shown(s, 3, 3).equals("y-Name"));
@@ -357,14 +357,21 @@ static void test_unknown_results() {
   {
     Workbook book(a);
     load_reference(&book);
-    CHECK(book.sheet(0).set_text(0, 1, "10") && shown(book.sheet(0), 0, 4).equals("#VALUE!"));   // (an array formula)
+    Sheet& s = book.sheet(0);
+    // A function that is not worked out here, with the result its file has.
+    CellContent content;
+    content.kind = ValueKind::Number;
+    content.number = 4321;
+    content.formula = "SUM(CUBEVALUE(A2),1)";
+    CHECK(s.load(6, 0, content) && book.finish_loading() && shown(s, 6, 0).equals("4321"));
+    CHECK(s.set_text(0, 1, "10") && shown(s, 6, 0).equals("#NAME?") && shown(s, 0, 4).equals("104"));   // (the other is an array formula: it follows)
     ByteBuffer file(a), part(a);
     CHECK(write_workbook(book, FileFormat::Xlsx, &file) == Status::Ok);
     media::MemoryZipSource source(file.view());
     media::ZipReader zip(a, source);
     CHECK(zip.open() && read_part(zip, "xl/worksheets/sheet1.xml", &part));
     const StringView xml(part.view());
-    CHECK(!xml.contains("#VALUE!") && !xml.contains("#NAME?") && xml.contains("<v>#DIV/0!</v>") && xml.contains("<v>#N/A</v>") && xml.contains("<v>ab</v>"));
+    CHECK(!xml.contains("#NAME?") && !xml.contains("4321") && xml.contains("CUBEVALUE") && xml.contains("<v>#DIV/0!</v>") && xml.contains("<v>#N/A</v>") && xml.contains("<v>ab</v>"));
     Workbook back(a);
     CHECK(read_workbook(file.view(), FileFormat::Xlsx, &back) == Status::Ok && back.sheet(0).text(0, 4).equals(book.sheet(0).text(0, 4)));
   }
