@@ -170,7 +170,7 @@ void load_core(void* argument) {
   uint64_t cr4;
   __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
   if (cr4 & (1u << 7)) __asm__ volatile("movq %0, %%cr4" ::"r"(cr4 & ~uint64_t{1u << 7}) : "memory");
-  // Interrupts save the x87/SSE state only; the AVX and AVX-512 registers (which the kernel never uses) go with their thread at each switch (see enable_extended_state),
+  // Interrupts save the x87/SSE state only; the AVX and AVX-512 registers (which the kernel uses only in threads of its own made for that, the assistant's src/Ai/WorkerPool) go with their thread at each switch (see enable_extended_state),
   // so programs may use them. Without XSAVE support user mode is told there is none (CPUID reports OSXSAVE clear).
   if (!enable_extended_state()) {
     __asm__ volatile("movq %%cr4, %0" : "=r"(cr4));
@@ -278,7 +278,7 @@ void context_to_frame(const process::X86Context& c, Frame* frame) {
   for (uint32_t i = 0; i < 512; ++i) frame->fpu[i] = c.fpu[i];
 }
 
-// The extended registers (AVX, AVX-512) of the calling thread, which are live on this core while it is in the kernel (the kernel never uses them), and the
+// The extended registers (AVX, AVX-512) of the calling thread, which are live on this core while it is in the kernel (the kernel uses them only in threads of its own: src/Ai/WorkerPool), and the
 // components of them that X86Context holds: they go into a CONTEXT's XSTATE and come back from one.
 constexpr uint32_t kExtendedAreaBytes = 3072;      // (an XSAVE area of AVX and AVX-512 in the standard layout is 2688 bytes)
 uint64_t extended_components() { return extended_state_mask() & process::xstate_layout().enabled; }

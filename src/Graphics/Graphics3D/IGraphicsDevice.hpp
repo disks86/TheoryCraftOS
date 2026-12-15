@@ -89,6 +89,9 @@ enum BufferUsage : uint32_t {
   kBufferIndex = 1u << 1,
   kBufferStorage = 1u << 2,   // kFeatureCompute: read and written by compute shaders (bind_storage_buffer)
   kBufferStreamOutput = 1u << 3,   // kFeatureStreamOutput: a geometry shader's stream output goes here (bind_stream_output); read back with IBuffer::read_back
+  // With kBufferStorage: only the GPU reads what is in it. It is written with IBuffer::write() alone; map() may be empty, and what it holds at first is undefined. A device whose GPU
+  // has memory of its own keeps such a buffer there, where the shaders read it many times as fast; the others ignore this.
+  kBufferGpuOnly = 1u << 4,
 };
 
 constexpr uint64_t kBufferTileBytes = 65536;   // a tile of a tiled buffer (IBuffer::set_residency): Direct3D's 64 KiB

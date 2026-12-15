@@ -246,6 +246,7 @@
 #include "SystemBattery.hpp"
 #include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "SystemAssistant.hpp"
 #include "SystemPrintService.hpp"
 #include "uefi.hpp"
 
@@ -3214,6 +3215,15 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop::appman::KernelSetupHost appman_setup(shared_allocator, explorer_files.file_system());      // runs the setup programs of Windows packages
     desktop.set_appman_setup_host(&appman_setup);
     desktop.set_appman_network(&appman_network);
+    SystemAssistant::Parts assistant_parts;      // the Assistant (docs/Assistant.md): models run on this machine's NPU, GPU or CPU
+    assistant_parts.cpu = &cpu;
+    assistant_parts.npu = &npu;
+    assistant_parts.graphics = &graphics_pool;
+    assistant_parts.memory = ram.total_bytes();
+    assistant_parts.tls = &web_tls;
+    assistant_parts.unix_seconds = wall_clock_seconds;
+    SystemAssistant system_assistant(allocator, assistant_parts);
+    desktop.set_assistant_host(system_assistant.host());
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -3545,6 +3555,101 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AppManSelfTest appman_selftest{&shared_allocator, &explorer_files.file_system(), &appman_network, &desktop};
     kernel::detach(kernel::spawn(&AppManSelfTest::main, &appman_selftest, "appman-selftest"));
+#endif
+#ifdef TCOS_ASSISTANT_SELFTEST
+    // The build asked for the Assistant's whole path to be tried (tests/assistant_qemu.sh): once the network is up, the model TCOS_ASSISTANT_SELFTEST is fetched
+    // (or found on the disk, from a run before), asked two questions in the Assistant's window, and what it said goes to the debug console.
+    struct AssistantSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;      // (shut down when an unattended run ends: end_unattended_run)
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("assistant-selftest: ");
+        for (StringView t : {a, b, c}) console::puts(t);
+        console::puts("\n");
+      }
+      // Waits until `done(status)`; says what is going on every few seconds. False after `seconds`.
+      bool wait(ai::Assistant& assistant, uint32_t seconds, bool (*done)(const ai::AssistantStatus&)) {
+        for (uint32_t i = 0; i < seconds * 5; ++i) {
+          ai::AssistantStatus s(*allocator);
+          if (!assistant.status(&s)) return false;
+          if (s.activity == ai::Activity::Asking) assistant.answer_question(true);
+          if (done(s)) return true;
+          if (i % 50 == 49) {
+            String line(*allocator);
+            (void)(line.append("... activity ") && line.append_uint(static_cast<uint32_t>(s.activity)) && line.append(", ") && line.append_uint(s.permille / 10) && line.append("%, ") && line.append_uint(s.done >> 20) && line.append(" of ") &&
+                   line.append_uint(s.total >> 20) && line.append(" MB"));
+            say(line);
+          }
+          kernel::sleep_ms(200);
+        }
+        return false;
+      }
+      bool ask(ai::Assistant& assistant, StringView question, StringView wanted) {
+        say("question: ", question);
+        if (!assistant.send(question)) return say("not taken"), false;
+        const bool ended = wait(assistant, 600, [](const ai::AssistantStatus& s) { return !s.busy; });
+        ai::AssistantStatus s(*allocator);
+        if (!ended || !assistant.status(&s)) return say("no answer in time"), false;
+        bool found = false;
+        assistant.with_messages([&](ai::ConversationView all) {
+          uint64_t first = all.size();
+          while (first > 0 && all[first - 1]->role != ai::ChatMessage::Role::User) --first;
+          for (const UniquePointer<ai::ChatMessage>& m : all.subview(first, all.size() - first)) {
+            for (const ai::ToolCall& call : m->calls.view()) say("tool call: ", call.name);
+            say(m->role == ai::ChatMessage::Role::Tool ? "tool result: " : "answer: ", m->text);
+            found |= m->text.view().contains(wanted);
+          }
+        });
+        String line(*allocator);
+        (void)(line.append("device ") && line.append(s.device) && line.append(", ") && line.append_uint(static_cast<uint64_t>(s.tokens_per_second * 10)) && line.append(" tokens in 10 s, context ") && line.append_uint(s.used) && line.append("/") &&
+               line.append_uint(s.context) && line.append(", on the device ") && line.append_uint(s.weights.device_bytes >> 20) && line.append(" of ") && line.append_uint(s.weights.model_bytes >> 20) && line.append(" MB, brought meanwhile ") && line.append_uint(s.weights.bytes_streamed >> 20) && line.append(" MB"));
+        say(line);
+        if (!s.error.empty()) say("error: ", s.error);
+        return found && s.error.empty();
+      }
+      bool run() {
+        shell->open_assistant();
+        ai::Assistant* assistant = shell->assistant().assistant();
+        if (!assistant) return say("no assistant"), false;
+        bool there = false;
+        for (uint32_t attempt = 0; attempt < 10 && !there; ++attempt) {      // (DHCP may take a while)
+          List<ai::ModelRecord> finished(*allocator);
+          List<ai::ModelStore::Unfinished> unfinished(*allocator);
+          if (!assistant->models(&finished, &unfinished)) return false;
+          for (const ai::ModelRecord& m : finished.view()) there |= m.name == StringView(TCOS_ASSISTANT_SELFTEST);
+          if (there) break;
+          kernel::sleep_ms(3000);
+          if (!assistant->download(TCOS_ASSISTANT_SELFTEST)) return say("the download was not taken"), false;
+          const bool ended = wait(*assistant, 1800, [](const ai::AssistantStatus& s) { return s.download.empty(); });
+          ai::AssistantStatus s(*allocator);
+          if (!ended || !assistant->status(&s)) return say("the download did not end"), false;
+          say("download: ", s.download_result);
+          there = !s.download_failed;
+        }
+        if (!there) return false;
+        if (!assistant->choose_model(TCOS_ASSISTANT_SELFTEST)) return say("the model cannot be chosen"), false;
+        (void)wait(*assistant, 600, [](const ai::AssistantStatus& s) { return !s.busy; });
+        ai::AssistantSettings settings(*allocator);
+        if (!assistant->settings(&settings)) return false;
+        settings.only_processor = TCOS_ASSISTANT_SELFTEST_CPU;
+        settings.device_memory = uint64_t{TCOS_ASSISTANT_SELFTEST_MEMORY} << 20;
+        (void)assistant->change_settings(settings);
+        (void)wait(*assistant, 600, [](const ai::AssistantStatus& s) { return !s.busy; });
+        bool passed = ask(*assistant, "What is the capital of France? Answer in one short sentence.", "Paris");
+        ai::AssistantStatus s(*allocator);
+        if (assistant->status(&s) && s.model_has_tools) passed = ask(*assistant, "Use the calculate tool: what is 1234 * 5678?", "7006652") && passed;
+        return passed;
+      }
+      static void main(void* argument) {
+        AssistantSelfTest& t = *static_cast<AssistantSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static AssistantSelfTest assistant_selftest{&shared_allocator, &desktop};
+    kernel::detach(kernel::spawn(&AssistantSelfTest::main, &assistant_selftest, "assistant-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's

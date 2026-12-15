@@ -33,6 +33,9 @@ class INeuralProcessingUnit : public IHardware {
  public:
   virtual uint32_t compute_units() const = 0;  // independent execution units
   virtual uint64_t memory_bytes() const = 0;   // dedicated on-device memory (0 = shares system RAM)
+  // Whether the calculations below run on a neural unit of the machine's own. False for the units of this tree so far: without the maker's compiler and
+  // firmware their matrix maths is done by the CPU's cores, and a caller that has a better way to use those (or a GPU) should take it.
+  virtual bool computes_in_hardware() const { return false; }
   // The clock the unit times its work with (nullptr: it does not). It must outlive the unit.
   virtual void set_clock(const IClock* /*clock*/) {}
   // Microseconds the unit has spent computing since it started (cumulative; 0 if it does not measure). The change over an interval, divided by the

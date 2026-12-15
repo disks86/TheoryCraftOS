@@ -81,6 +81,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       transfer_(allocator),
       remote_(allocator),
       app_manager_(allocator),
+      assistant_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
       graphics_test_(allocator),
@@ -148,6 +149,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Remote Desktop", {&Desktop::on_remote_desktop, this});
   start_.menu().add_item("VPN Connections", {&Desktop::on_vpn_connections, this});
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
+  start_.menu().add_item("Assistant", {&Desktop::on_assistant, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
   start_.menu().add_item("Video Viewer", {&Desktop::on_video_viewer, this});
@@ -245,6 +247,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_transfer_client(transfer_);
   setup_remote_desktop(remote_);
   app_manager_.set_app_kind(kAppAppManager);
+  assistant_.set_app_kind(kAppAssistant);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
   file_properties_.set_notices(&notice_dialog_);
@@ -297,6 +300,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   battery_settings_.set_confirm_dialog(&battery_confirm_dialog_);
   computer_manager_.set_notices(&notice_dialog_);   // (About Computer Manager)
   app_manager_.set_notices(&notice_dialog_);        // (About App Manager, and a job that failed)
+  assistant_.set_notices(&notice_dialog_);          // (About Assistant)
+  assistant_.set_file_dialog(&file_dialog_);        // (a model file of the user's own)
   // Properties in the print dialog: the property sheet of the printer chosen there. The print dialog is modal, so the sheet is shown modal on top of
   // it (a dialog may open one further dialog); a sheet that was open already is brought there.
   print_dialog_.on_printer_properties({[](void* self, Control&) {
@@ -506,6 +511,13 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
   transfer_.set_file_system(fs);
   for (auto& t : extra_transfers_) t->set_file_system(fs);
   app_manager_.set_services(fs, appman_network_, appman_setup_);      // (the programs it installs go in /Linux and /Windows of this file system)
+  if (fs) {
+    ai::AssistantHost host = assistant_host_;
+    host.files = host.tools.files = fs;
+    host.tools.open_application = &Desktop::open_by_name;
+    host.tools.open_context = this;
+    assistant_.set_host(host);
+  }
   request_app_scan();   // the installed applications of this filesystem, for the Start menu
 }
 
@@ -947,6 +959,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppTransfer: d->open_transfer_client(host); break;
     case kAppRemote: d->open_remote_desktop(host); break;
     case kAppAppManager: d->open_app_manager(host); break;
+    case kAppAssistant: d->open_assistant(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
   }
@@ -1140,6 +1153,44 @@ AppManager* Desktop::open_app_manager(TabFrame* into) {
 }
 
 void Desktop::on_app_manager(void* self, Control&) { static_cast<Desktop*>(self)->open_app_manager(); }
+
+AssistantWindow* Desktop::open_assistant(TabFrame* into) {
+  AssistantWindow* opened = nullptr;
+  window_.locked([&] {
+    if (assistant_.manager()) {
+      if (!into) assistant_.activate();
+      opened = &assistant_;
+      return;
+    }
+    if (place(&assistant_, into)) opened = &assistant_;
+  });
+  return opened;
+}
+
+void Desktop::on_assistant(void* self, Control&) { static_cast<Desktop*>(self)->open_assistant(); }
+
+bool Desktop::open_by_name(void* self, StringView name, String* result) {
+  Desktop& d = *static_cast<Desktop*>(self);
+  Handler open;
+  bool fine = false;
+  d.window_.locked([&] {
+    Menu& menu = d.start_.menu();
+    const StringView wanted = name.trimmed();
+    if (!result->assign("There is no application of that name. There are: ")) return;
+    bool first = true;
+    for (uint32_t i = 0; i < menu.item_count(); ++i) {
+      const MenuItem* item = menu.item(i);
+      if (!item || item->separator || !item->enabled() || item->text.view().ends_with("...")) continue;      // (what asks something first is for the user)
+      if (item->text.view().equals_ignore_case(wanted)) open = item->on_click;
+      if (!(first || result->append(", ")) || !result->append(item->text)) [[unlikely]] return;
+      first = false;
+    }
+    fine = true;
+  });
+  if (!fine || !open) return false;
+  open(d.start_);      // (not under the lock: as a click on it runs)
+  return true;
+}
 
 void Desktop::set_appman_network(appman::INetwork* network) {
   appman_network_ = network;
@@ -1917,6 +1968,7 @@ void Desktop::on_terminal_path(void* self, Control& sender) {
   static_cast<Desktop*>(self)->open_path(static_cast<Terminal&>(sender).opened_path());
 }
 Desktop::~Desktop() {
+  assistant_.shut_down();      // (its thread opens applications through this object)
   copy_progress_.cancel();
   copy_progress_.wait_until_idle(30000000);
   window_.wait_for_background(30000000);
