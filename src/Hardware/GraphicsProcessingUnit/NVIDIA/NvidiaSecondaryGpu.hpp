@@ -32,24 +32,29 @@
 //   - VRAM through BAR1 set up the way nouveau does it (Nvkm/NvBar: BAR1 and BAR2 instance blocks and page tables built through the PRAMIN
 //     window, 0x001704/0x001714 pointed at them): the first Bar1LinearVram::linear_bytes_for() bytes of BAR1 map VRAM 1:1, so every display
 //     object (scanout surface, push buffer, instance memory, notifier) is at BAR1 + its VRAM offset for the CPU. Not the legacy "BAR1 is
-//     linear while 0x001704 is invalid" state the boot display relies on: nothing proves a secondary GPU's BAR1 is in that state (its VBIOS or
+//     linear while 0x001704 is invalid" state the boot display's takeover uses after testing it: nothing says a secondary GPU's BAR1 is in that state (its VBIOS or
 //     a previous driver may have left the virtual BAR on), whereas the page tables say exactly what BAR1 shows.
 //   - The mode set (Nvkm/NvDisplayMode's NvModeSetter: head, SOR, raster, the supervisor polled) on the GF119..Pascal display (907d: the head
 //     pointed at the surface) and on Volta (c37d), Turing (c57d) and GA102..GA107 (c67d, which nouveau drives without GSP): the window
 //     channel of the head's first window shows the surface, its immediate channel places it; drawing through the CPU's view (FramebufferGpu).
 //     BAR1 on Volta/Turing/GA10x is the GP100 page-table format (GA10x: the Turing BAR and TLB registers, as nouveau's tu102_bar/ga100_vmm),
-//     and GA10x's VRAM size is ga102_ram_new's (probe_vram_display).
+//     and GA10x's VRAM size is ga102_fb_vidmem_size's (probe_vram_display).
 //
-// Everything that writes to the card is built only with TCOS_NVIDIA_NATIVE (off by default: its registers are from memory and unchecked). Without it
+// Everything that writes to the card is built only with TCOS_NVIDIA_NATIVE. Without it
 // initialize() fails before touching the GPU, so the GpuPool gives it the read-only probe instead.
 //
 // The head's VPLL is set in supervisor 2.1 through Nvkm/NvPll (NvVpllClock: the VBIOS's PLL limits table, gf100_devinit_pll_set).
 //
-// Not done: Tesla (NV50 display, no virtual BAR here), Ada and later (nouveau drives them only through GSP); the VBIOS IED scripts
-// and DP drive levels (placeholders); HDMI infoframes/audio; several heads at once (the panel and an external monitor together); hot plug
+// The order of the bring-up is nouveau's as of Linux 7.2 (nvkm_device_init): devinit (a GPU whose POST did not finish is left alone), every
+// engine on in PMC_ENABLE (nv50_mc_init, ga100_mc_init), the VRAM size, the frame buffer's MMU set-up (nvkm_fb_init: fb_init_mmu), the BARs
+// (nvkm_bar_init), the display. Added to it: the VRAM must hold what is written to it before page tables go there, and BAR1 must show it
+// after.
+//
+// Not done: Tesla (NV50 display, no virtual BAR here), Ada and later (nouveau drives them only through GSP); HDMI infoframes/audio; several heads at once (the panel and an external monitor together); Volta and later unless built with
+// TCOS_NVIDIA_NATIVE_VOLTA (no colour tables yet, see native_by_default); LVDS panels (the VBIOS's panel table says whether the link is dual and how deep, and is not
+// read: has_panel_output() leaves them out); hot plug
 // re-routing (a monitor plugged in later is not lit until the driver is built again); the panel's own power sequence delays from the VBIOS
-// and its LVDS link scripts (an LVDS panel is set up by the mode methods alone, which real boards likely need the scripts for); a panel
-// without an EDID (the VBIOS's LVDS mode table).
+// and its LVDS power scripts; a panel without an EDID (the VBIOS's LVDS mode table).
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -58,6 +63,8 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NvidiaNative.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvAux.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBar.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBiosDp.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBoardInitHooks.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplayMode.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvFb.hpp"
@@ -111,20 +118,23 @@ struct Bar1Locks {
 // NvBar with the first `linear` bytes of BAR1 mapped 1:1 to VRAM. allocate() hands out VRAM objects with their CPU view in that window.
 class Bar1LinearVram final : public INvMemory {
  public:
-  static constexpr uint64_t kBar1VirtualBytes = 256u << 20;   // the BAR1 address space set up (NvidiaNative::kBar1Visible: the least such a card has)
+  static constexpr uint64_t kBar1VirtualBytes = 256u << 20;   // the BAR1 address space set up (only the `window` part is mapped or touched)
   static constexpr uint64_t kBar2VirtualBytes = 32u << 20;    // BAR2's (nothing is mapped there; nouveau sets both up)
   static constexpr uint64_t kMaxLinear = 128u << 20;          // two surfaces of 4096x2160 and the display's objects
 
-  // `window`: the CPU's view of BAR1 from offset 0, at least linear_bytes_for(vram) long. `vram`: what probe_vram read. `locks` must be
+  // `window`: the CPU's view of BAR1 from offset 0, no longer than the BAR; what is mapped linearly is linear_bytes_for(vram, its size). `vram`: what probe_vram read. `locks` must be
   // complete and outlive this.
-  Bar1LinearVram(INvRegisters& registers, const Chip& chip, const VramInfo& vram, ByteView window, const Bar1Locks& locks, NvTimeouts timeouts = {});
+  Bar1LinearVram(INvRegisters& registers, const Chip& chip, const VramInfo& vram, ByteView window, const Bar1Locks& locks, allocators::IAllocator& allocator, NvTimeouts timeouts = {});
   ~Bar1LinearVram();
   Bar1LinearVram(const Bar1LinearVram&) = delete;
   Bar1LinearVram& operator=(const Bar1LinearVram&) = delete;
 
-  // How much of BAR1 is mapped linearly: kMaxLinear, less when the VRAM below the firmware's tail is smaller; 0 when there is too little VRAM.
-  static uint64_t linear_bytes_for(const VramInfo& vram);
-  // Builds the BARs (writes: the page tables through PRAMIN, 0x001714 and 0x001704) and flushes BAR1's TLB.
+  // How much of BAR1 is mapped linearly: kMaxLinear, less when the VRAM below the firmware's tail or the BAR (`bar1_bytes`) is smaller; 0
+  // when there is too little of either.
+  static uint64_t linear_bytes_for(const VramInfo& vram, uint64_t bar1_bytes);
+  // Checks that the VRAM holds what is written to it (through PRAMIN: memory no POST set up, or that the chip keeps locked, does not), sets
+  // the frame buffer's MMU up (fb_init_mmu), builds the BARs (writes: the page tables through PRAMIN, 0x001714 and 0x001704), flushes
+  // BAR1's TLB and checks that BAR1 then shows VRAM. On a failure the virtual BARs are off again.
   [[nodiscard]] BarStatus init();
   // Turns the virtual BARs off again (BAR1 back to the reset state). Objects still allocated stay allocated (and their CPU view stale).
   void fini();
@@ -145,6 +155,7 @@ class Bar1LinearVram final : public INvMemory {
 
  private:
   static VramInfo heap_info(const VramInfo& vram, uint64_t linear);
+  bool vram_holds_data(uint64_t address);
 
   INvRegisters& r_;
   Chip chip_;
@@ -155,6 +166,9 @@ class Bar1LinearVram final : public INvMemory {
   NvVramMemory tables_;
   NvTlb tlb_;
   NvBar bar_;
+  allocators::IAllocator& allocator_;
+  ByteView flush_page_;                      // system memory the GPU reads when it flushes writes to it (0x100c10)
+  GpuMemory fault_read_, fault_write_;       // GM20x on: where the MMU sends bad accesses (kept for as long as the registers name them)
   uint32_t table_allocations_ = 0;
 };
 
@@ -198,6 +212,25 @@ inline bool is_panel_connector(uint8_t dcb_type) { return dcb_type == 0x40 || dc
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // The display (testable without PCI: everything comes in through Inputs)
 // ---------------------------------------------------------------------------------------------------------------------------------------
+// What the mode setter needs of the video BIOS (NvOutputBios) with everything its scripts may use: the PLLs, I2C buses, AUX channels and
+// GPIOs of the board and the VGA ports. The image, the registers and the board tables must outlive it.
+class NvBoardScripts {
+ public:
+  NvBoardScripts(ConstByteView bios_image, const Chip& chip, INvRegisters& registers, const MmioRegion& bar0, const BoardInfo& board)
+      : bios_(bios_image), vga_(bar0), board_hooks_(registers, chip, board), plls_(bios_, chip, registers, &board_hooks_),
+        outputs_(bios_, chip, registers, &plls_, &vga_, &board) {}
+  NvBoardScripts(const NvBoardScripts&) = delete;
+  NvBoardScripts& operator=(const NvBoardScripts&) = delete;
+  INvOutputBios* outputs() { return &outputs_; }
+
+ private:
+  NvBios bios_;
+  MmioNvVgaIo vga_;
+  NvBoardInitHooks board_hooks_;
+  NvPllInitHooks plls_;
+  NvOutputBios outputs_;
+};
+
 class NvSecondaryDisplay {
  public:
   static constexpr uint32_t kMaxModes = 16;
@@ -209,9 +242,10 @@ class NvSecondaryDisplay {
     const BoardInfo* board = nullptr;
     ArrayView<const NvidiaNative::Connector> connectors;  // the board's connectors with their EDIDs (NvidiaNative::connectors())
     VramInfo vram;                                      // what probe_vram read
-    ByteView bar1;                                      // the CPU's view of BAR1 from offset 0 (at least Bar1LinearVram::linear_bytes_for(vram))
+    ByteView bar1;                                      // the CPU's view of BAR1 from offset 0 (no longer than the BAR is)
     allocators::IAllocator* allocator = nullptr;
     INvPixelClock* clock = nullptr;                     // the VPLL (null: left as the VBIOS set it)
+    INvOutputBios* bios = nullptr;                      // the VBIOS's drive levels and output scripts (null: no DisplayPort, no scripts)
     IDpcdAux* aux = nullptr;                            // a DisplayPort output's AUX channel (null: the connector's own, NvAuxChannel)
     DisplayTimeouts timeouts;
     NvTimeouts memory_timeouts;
@@ -371,6 +405,7 @@ class NvidiaSecondaryGpu final : public FramebufferGpu, public IMonitorSource, p
   GpuContext context_;
   UniquePointer<nv::NvidiaNative> native_;
   UniquePointer<nv::NvVpllClock> clock_;           // (after native_: its VBIOS view is native_'s image)
+  UniquePointer<nv::NvBoardScripts> scripts_;      // (likewise)
   UniquePointer<nv::NvSecondaryDisplay> display_;
   char name_[48] = {};
   uint8_t order_[16] = {};

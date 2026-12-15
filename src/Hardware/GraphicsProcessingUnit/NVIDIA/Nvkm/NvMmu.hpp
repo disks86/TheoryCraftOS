@@ -26,7 +26,7 @@
 //                       and a small page table at once.
 //   GP100 (Pascal..TU)  the "version 2" format, 5 levels, 49-bit VA: PD3 (2 bits), PD2 (9), PD1 (9), PD0 (8 bits, 16-byte dual entries:
 //                       big PT then small PT), PT (9 bits of 4 KiB or 5 bits of 64 KiB pages). GV100 and later add 64 subcontext PDBs.
-// The bit layouts are in NvMmu.cpp's table, with how sure each one is.
+// The bit layouts are in NvMmu.cpp's table, with the nouveau function each was checked against.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvChip.hpp"

@@ -192,6 +192,7 @@ struct Rig {
   TestAllocator allocator;
   Clock clock;
   Sink sink;
+  OutputBios bios;
   MutexLock locks[5];
   explicit Rig(DisplayClass cls = DisplayClass::Gf119) : card(cls) {
     connectors[0].dcb_type = 0x46;
@@ -221,6 +222,7 @@ struct Rig {
     in.allocator = &allocator;
     in.clock = &clock;
     in.aux = &sink;
+    in.bios = &bios;
     in.timeouts = kQuick;
     in.memory_timeouts.register_us = 50;
     in.locks = Bar1Locks{&locks[0], &locks[1], &locks[2], &locks[3], &locks[4]};
@@ -318,10 +320,13 @@ static void test_start_hdmi() {
   Bar1LinearVram* memory = display->memory();
   CHECK(memory && memory->ready() && memory->linear_bytes() == (31u << 20));
   const int bar2 = c.index_of(0x001714), bar1 = c.index_of(0x001704);
+  // Before that: the frame buffer's big page size (gf100_fb_init_page), then the tables flushed to VRAM (g84_bar_flush).
+  CHECK(c.index_of(0x100c80) >= 0 && c.index_of(0x100c80) < bar2 && c.index_of(0x070000) >= 0 && c.index_of(0x070000) < bar2);
   CHECK(bar2 >= 0 && bar1 > bar2);
   CHECK(c.last_write(0x001714) == (0x80000000u | static_cast<uint32_t>(memory->bar().bar2_instance().gpu_address >> 12)));
   CHECK(c.last_write(0x001704) == (0x80000000u | static_cast<uint32_t>(memory->bar().bar1_instance().gpu_address >> 12)));
   CHECK(c.index_of(0x100cbc) > bar1);                               // the TLB invalidated after the tables were written
+  CHECK(rig.allocator.dma.size() == 1 && c.last_write(0x100c10) == reinterpret_cast<uintptr_t>(rig.allocator.dma.begin()->first) >> 8);   // gf100_fb_sysmem_flush_page_init
   const uint64_t surface = display->surface().offset;
   for (const uint64_t va : {surface, surface + 0x123000, uint64_t{1u << 20}, uint64_t{(31u << 20) - 4096}}) {
     const Optional<NvVmm::Translation> tr = memory->bar().bar1().translate(va);
@@ -333,11 +338,11 @@ static void test_start_hdmi() {
 
   // The head and the SOR: SOR 1 owned by head 0 as TMDS link A, the 1080p raster at 148.5 MHz, 24 bits, the surface scanned out.
   CHECK(model.core.arm[0x0200 + 1 * 0x20] == (0x1u | 0x1u << 8));
-  CHECK(model.core.arm[0x0404] == 5u << 6);                         // positive syncs, 24 bits per pixel
+  CHECK(model.core.arm[0x0404] == 0);                               // positive syncs, no depth for TMDS (nv50_sor_atomic_enable)
   CHECK(model.core.arm[0x0414] == (1125u << 16 | 2200) && model.core.arm[0x0418] == (4u << 16 | 43));
   CHECK(model.core.arm[0x041c] == (40u << 16 | 191) && model.core.arm[0x0420] == (1120u << 16 | 2111));
   CHECK(model.core.arm[0x0450] == 148500000u && model.core.arm[0x04b8] == (1080u << 16 | 1920));
-  CHECK(model.core.arm[0x0468] == (1080u << 16 | 1920) && model.core.arm[0x046c] == (1u << 24 | 7680) && model.core.arm[0x0470] == 0xe6u << 8);
+  CHECK(model.core.arm[0x0468] == (1080u << 16 | 1920) && model.core.arm[0x046c] == (1u << 24 | 7680) && model.core.arm[0x0470] == 0xcfu << 8);
   CHECK(model.scanout[0] == surface);
   CHECK(rig.clock.calls.size() == 1 && rig.clock.calls[0].first == 0 && rig.clock.calls[0].second == 148500);
   CHECK(model.super_acks == 3 && (model.regs[0x6100ac] & 7) == 0);
@@ -447,6 +452,21 @@ static void test_refusals() {
     CHECK(small->start() == DisplayStatus::NoMemory && rig.card.writes.empty());
   }
   {
+    Rig rig;                                                           // VRAM that does not keep what is written (no POST, or locked): BARs never set up
+    rig.plug(1, monitor_edid(put_1080p, put_720p), EdidSource::Ddc);
+    NvSecondaryDisplay::Inputs in = rig.inputs(kKepler);
+    in.vram.bytes = 64u << 20;                                         // (the size register claims more than there is)
+    std::vector<uint8_t> window(64u << 20);
+    in.bar1 = ByteView(window.data(), window.size());
+    auto display = std::make_unique<NvSecondaryDisplay>(in);
+    CHECK(display->start() != DisplayStatus::Ok && rig.card.index_of(0x001704) < 0 && rig.card.index_of(0x001714) < 0 && rig.card.index_of(0x100c80) < 0);
+    in = rig.inputs(kKepler);                                          // and a BAR1 that shows something else: the virtual BARs go off again
+    in.bar1 = ByteView(window.data(), 32u << 20);
+    auto other = std::make_unique<NvSecondaryDisplay>(in);
+    CHECK(other->start() != DisplayStatus::Ok && rig.card.index_of(0x001704) >= 0);
+    CHECK((rig.card.last_write(0x001704) & 0x80000000u) == 0 && (rig.card.last_write(0x001714) & 0x80000000u) == 0 && rig.card.index_of(0x610490) < 0);
+  }
+  {
     Rig rig;                                                           // a DP sink that never trains: every mode is tried, then nothing is left lit
     rig.plug(0, monitor_edid(put_1080p, put_720p), EdidSource::Aux);
     rig.sink.broken[0x14] = rig.sink.broken[0x0a] = rig.sink.broken[0x06] = 0xf;
@@ -501,6 +521,11 @@ static void test_window_class_hdmi(const Chip& chip, DisplayClass cls) {
   Bar1LinearVram* memory = display->memory();
   CHECK(memory && memory->ready() && memory->linear_bytes() == (31u << 20));
   const int bar2 = c.index_of(0xb80f48), bar1 = c.index_of(0xb80f40);
+  // Before that, the pages the MMU sends bad accesses to (gm200_fb_init: 128 KiB each, in VRAM and not handed out again).
+  CHECK(c.index_of(0x100cc8) >= 0 && c.index_of(0x100cc8) < bar2 && c.index_of(0x100ccc) < bar2 && c.index_of(0x100c80) < 0);
+  const uint64_t bad_write = uint64_t{c.last_write(0x100cc8)} << 8, bad_read = uint64_t{c.last_write(0x100ccc)} << 8;
+  CHECK(bad_write % 0x20000 == 0 && bad_read % 0x20000 == 0 && bad_write != bad_read && bad_write >= (1u << 20) && bad_read + 0x20000 <= (31u << 20));
+  CHECK((c.last_write(0x100cc4) & 0x60000) == 0x40000 && c.index_of(0x1facc8) >= 0 && c.index_of(0x1faccc) >= 0);
   CHECK(bar2 >= 0 && bar1 > bar2 && c.index_of(0x001704) < 0 && c.index_of(0x001714) < 0);
   CHECK(c.last_write(0xb80f48) == (0x80000000u | static_cast<uint32_t>(memory->bar().bar2_instance().gpu_address >> 12)));
   CHECK(c.last_write(0xb80f40) == (0x80000000u | static_cast<uint32_t>(memory->bar().bar1_instance().gpu_address >> 12)));
@@ -517,20 +542,20 @@ static void test_window_class_hdmi(const Chip& chip, DisplayClass cls) {
   CHECK((c.px(inst + 0x200) & 0xc00) == 0xc00 && c.px(inst + 0x298) != 0);
 
   // The display engine: 8 KiB RAMHT, the core channel and window 0's channels (window slot 1, immediate slot 33)
-  CHECK(model.regs[0x610010] == 0x9 && (model.regs[0x610b00] & 0x30000) == 0x10000);
-  CHECK(model.regs[0x610b00 + 1 * 0x10] == 0x11 && model.regs[0x610b00 + 33 * 0x10] == 0x11);
+  CHECK(model.regs[0x610010] == 0x9 && model.regs[0x6104e0] == 0x13);
+  CHECK(model.regs[0x6104e0 + 1 * 4] == 0x13 && model.regs[0x6104e0 + 33 * 4] == 0x13);
   CHECK(model.regs[0x640008] == 0x21);                                        // tu102_disp_init's lock pins (also GA102)
   // The core: SOR 1 owned by head 0 as TMDS A, the windows' owners, the head at 0x2000.
   CHECK(model.core.arm[0x0300 + 1 * 0x20] == (0x1u | 0x1u << 8));
   CHECK(model.core.arm[0x1000] == 0 && model.core.arm[0x1000 + 0x80] == 0 && model.core.arm[0x1000 + 2 * 0x80] == 1);
   CHECK(model.core.arm[0x1004] == 0x0f && model.core.arm[0x1010] == 0x00117fff);   // corec57d's usage bounds
-  CHECK(model.core.arm[0x2004] == (1u | 4u << 4));                                  // positive syncs, 24 bpp
+  CHECK(model.core.arm[0x2004] == (0xfc000000u | 4u << 4));                         // positive syncs, 24 bpp (headc57d_or)
   CHECK(model.core.arm[0x2064] == (1125u << 16 | 2200) && model.core.arm[0x2068] == (4u << 16 | 43));
   CHECK(model.core.arm[0x206c] == (40u << 16 | 191) && model.core.arm[0x2070] == (1120u << 16 | 2111));
-  CHECK(model.core.arm[0x200c] == 148500000u && model.core.arm[0x2028] == 148500000u && model.core.arm[0x2030] == 0x1014);
+  CHECK(model.core.arm[0x200c] == 148500000u && model.core.arm[0x2028] == 148500000u && model.core.arm[0x2030] == 0x1114);
   CHECK(model.core.arm[0x204c] == (1080u << 16 | 1920));
   // The window: the surface pitch-linear X8R8G8B8, the VRAM context DMA, scanned out; placed at 0,0 by its immediate channel.
-  CHECK(model.win[0].arm[0x0224] == (1080u << 16 | 1920) && model.win[0].arm[0x0228] == 1u << 4 && model.win[0].arm[0x022c] == 0xe6);
+  CHECK(model.win[0].arm[0x0224] == (1080u << 16 | 1920) && model.win[0].arm[0x0228] == (cls == DisplayClass::Ga102 ? 0u : 1u << 4) && model.win[0].arm[0x022c] == 0xcf);
   CHECK(model.win[0].arm[0x0230] == 7680u / 64 && model.win[0].arm[0x0240] == 0xf0000001u && model.win[0].arm[0x0260] == surface >> 8);
   CHECK(model.window_scanout[0] == surface);
   CHECK(model.win[Model::kWimm].updates == 1 && Model::has_method(model.win[Model::kWimm], 0x0208, 0));
@@ -557,7 +582,7 @@ static void test_window_class_hdmi(const Chip& chip, DisplayClass cls) {
   const uint32_t acks = model.super_acks;
   display->shutdown();
   CHECK(model.win[0].arm[0x0240] == 0 && model.window_scanout[0] == 0 && model.core.arm[0x0300 + 0x20] == 0 && model.super_acks == acks + 3);
-  CHECK((model.regs[0x610b00] & 3) == 0 && (model.regs[0x610b10] & 3) == 0 && (model.regs[0x610b00 + 33 * 0x10] & 3) == 0);
+  CHECK((model.regs[0x6104e0] & 0x12) == 0 && (model.regs[0x6104e0 + 4] & 0x12) == 0 && (model.regs[0x6104e0 + 33 * 4] & 0x12) == 0);
   CHECK((c.last_write(0xb80f40) & 0x80000000u) == 0 && (c.last_write(0xb80f48) & 0x80000000u) == 0);
   CHECK(display->memory()->heap().allocation_count() == display->memory()->table_allocations() && display->memory()->heap().bad_releases() == 0);
   CHECK(display->start() == DisplayStatus::Ok && model.window_scanout[0] == display->surface().offset);   // and up again
@@ -748,14 +773,14 @@ static void test_panel_edp() {
   Model& model = p.rig.card.model;
   CHECK(model.errors == 0 && model.scanout[0] == display->surface().offset);
   CHECK(model.core.arm[0x0200 + 3 * 0x20] == (0x1u | 0x8u << 8));          // SOR 3 as DP link A on head 0
-  // Order: power line, T1+T3 (210 ms), then the first DPCD access, the mode set, T8 (50 ms), the PWM.
-  const int g1 = p.find('g', 1), up = p.find('d', 210000), aux = p.find('a', 0), t8 = p.find('d', 50000), bl = p.find_write(kPwmCtl3);
+  // Order: power line, T1+T3 (nvkm_dp_enable's 300 ms), then the first DPCD access, the mode set, T8 (50 ms), the PWM.
+  const int g1 = p.find('g', 1), up = p.find('d', 300000), aux = p.find('a', 0), t8 = p.find('d', 50000), bl = p.find_write(kPwmCtl3);
   CHECK(g1 >= 0 && up > g1 && aux > up && t8 > aux && bl > t8);
   CHECK(p.find_write(0x6101d0) > aux && p.find_write(0x6101d0) < t8);       // the supervisor ran between training and the backlight
   CHECK(p.sink.unpowered == 0 && p.edid.reads == 1 && p.edid.unpowered == 0);
   CHECK(model.regs[kPwmCtl3] == (0x0800u | 0xc0000000u));                  // the level the panel had, NEW | bit 30
   CHECK(display->panel_power()->powered() && display->panel_power()->switched_line() && display->panel_power()->backlight());
-  CHECK(display->panel_power()->waited_ms() == 260);
+  CHECK(display->panel_power()->waited_ms() == 350);
   // eDP 1.4: the fastest entry of the panel's table (5.4 Gbit/s, index 3) set by DP_LINK_RATE_SET with DP_LINK_BW_SET 0; the SOR at 0x14.
   CHECK(p.sink.dpcd[0x100] == 0 && p.sink.dpcd[0x115] == 3 && (p.sink.dpcd[0x101] & 0x1f) == 4);
   CHECK((model.regs[0x612300 + 3 * 0x800] & 0x007c0000) == 0x14u << 18);
@@ -810,7 +835,7 @@ static void test_panel_power_cases() {
     p.gpio.on = true;
     auto display = std::make_unique<NvSecondaryDisplay>(p.inputs());
     CHECK(display->start() == DisplayStatus::Ok && p.gpio.sets == 0 && !display->panel_power()->switched_line());
-    CHECK(display->panel_power()->has_line() && p.find('d', 210000) >= 0);   // the wait is made anyway (nouveau)
+    CHECK(display->panel_power()->has_line() && p.find('d', 300000) >= 0);   // the wait is made anyway (nouveau)
     display->shutdown();
     CHECK(p.gpio.on && p.gpio.sets == 0);                                  // not switched off: this did not switch it on
   }
@@ -826,7 +851,7 @@ static void test_panel_power_cases() {
     PanelRig p;                                                            // no power line on the board: only the waits
     p.gpio.present = false;
     auto display = std::make_unique<NvSecondaryDisplay>(p.inputs());
-    CHECK(display->start() == DisplayStatus::Ok && !display->panel_power()->has_line() && p.find('d', 210000) >= 0);
+    CHECK(display->start() == DisplayStatus::Ok && !display->panel_power()->has_line() && p.find('d', 300000) >= 0);
   }
   {
     PanelRig p;                                                            // the line will not switch: refused before anything is lit
@@ -843,7 +868,7 @@ static void test_panel_power_cases() {
   }
   // The timings themselves.
   const PanelPowerTimings e = PanelPowerTimings::edp(), l = PanelPowerTimings::lvds();
-  CHECK(e.power_up_ms == 210 && e.backlight_on_ms == 50 && e.backlight_off_ms == 50 && e.power_down_ms == 500 && e.power_cycle_ms == 510);
+  CHECK(e.power_up_ms == 300 && e.backlight_on_ms == 50 && e.backlight_off_ms == 50 && e.power_down_ms == 500 && e.power_cycle_ms == 510);
   CHECK(l.power_up_ms == 60 && l.backlight_on_ms == 200 && l.backlight_off_ms == 200 && l.power_down_ms == 50);
 }
 
@@ -907,7 +932,7 @@ static void test_panel_edp_turing() {
   Model& model = p.rig.card.model;
   CHECK(model.errors == 0 && model.window_scanout[0] == display->surface().offset);
   CHECK(model.core.arm[0x0300 + 3 * 0x20] == (0x1u | 0x8u << 8));          // SOR 3 as DP link A on head 0
-  const int g1 = p.find('g', 1), up = p.find('d', 210000), aux = p.find('a', 0), t8 = p.find('d', 50000), bl = p.find_write(kPwmCtl3);
+  const int g1 = p.find('g', 1), up = p.find('d', 300000), aux = p.find('a', 0), t8 = p.find('d', 50000), bl = p.find_write(kPwmCtl3);
   CHECK(g1 >= 0 && up > g1 && aux > up && t8 > aux && bl > t8);
   CHECK(p.find_write(0x6107a8) > aux && p.find_write(0x6107a8) < t8);       // the (Volta+) supervisor ran between training and the backlight
   CHECK(p.sink.dpcd[0x100] == 0 && p.sink.dpcd[0x115] == 3 && (p.sink.dpcd[0x101] & 0x1f) == 4);
@@ -960,6 +985,35 @@ static void test_vpll() {
   if (!ok) CHECK(vpll.last().writes == 0);
 }
 
+// The fake card's PCI function with a configuration space for BAR1: a 64-bit memory BAR of `bytes`, as the PCI specification describes sizing
+// (ones written to a BAR read back with its size's low bits 0). Everything else goes to the card.
+struct SizedBus final : IPciBus {
+  const FakeCard& card;
+  uint64_t bytes;
+  mutable uint32_t command = 0x00100007, bar[2];   // (status in the upper half)
+  mutable uint32_t sized_while_decoding = 0;
+  SizedBus(const FakeCard& c, uint64_t b) : card(c), bytes(b) {
+    bar[0] = static_cast<uint32_t>(c.bar1_address()) | 0xc;                        // 64-bit, prefetchable
+    bar[1] = static_cast<uint32_t>(c.bar1_address() >> 32);
+  }
+  bool as_found() const { return command == 7 && memory_bar({}, 1) == ((uint64_t{bar[1]} << 32) | (bar[0] & ~0xfu)); }
+  const char* name() const override { return "sized bus"; }
+  bool initialize() override { return true; }
+  void shutdown() override {}
+  uint32_t device_count() const override { return 1; }
+  bool pci_device(uint32_t, PciDeviceInfo*) const override { return false; }
+  uint32_t read32(PciAddress, uint16_t reg) const override { return reg == 0x04 ? command : reg == 0x14 ? bar[0] : reg == 0x18 ? bar[1] : 0; }
+  void write32(PciAddress, uint16_t reg, uint32_t v) const override {
+    if (reg == 0x04) command = v;
+    if (reg != 0x14 && reg != 0x18) return;
+    if (command & 2) ++sized_while_decoding;
+    const uint64_t mask = v == 0xffffffffu ? ~(bytes - 1) : ~uint64_t{0};          // (the address itself need not be aligned here: host memory)
+    bar[(reg - 0x14) / 4] = reg == 0x14 ? (v & static_cast<uint32_t>(mask) & ~0xfu) | 0xc : v & static_cast<uint32_t>(mask >> 32);
+  }
+  uint64_t memory_bar(PciAddress a, uint8_t index) const override { return card.memory_bar(a, index); }
+  uint16_t find_capability(PciAddress, uint8_t) const override { return 0; }
+};
+
 // NvidiaSecondaryGpu on the fake card (BAR0 and BAR1 as host memory, the Kepler VBIOS in the PROM window, no monitor answering).
 static void test_gpu() {
   TestAllocator a;
@@ -969,10 +1023,16 @@ static void test_gpu() {
     const Bytes image = kepler_image(false);
     memcpy(reinterpret_cast<uint8_t*>(card.bar0.data()) + 0x300000, image.data(), image.size());
     card.bar0[0x022438 / 4] = 1;                                     // one memory partition of 1 GiB
+    card.bar0[0x02243c / 4] = 1;
     card.bar0[0x11020c / 4] = 1024;
     card.bar0[0x022448 / 4] = 4;                                     // a display with four heads and four SORs
     card.bar0[0x612004 / 4] = 0x0f0f;
+    card.bar0[0x02240c / 4] = 2;                                     // (POSTed: gf100_devinit_preinit; Turing on: GFW_BOOT done)
+    card.bar0[0x118128 / 4] = 1;
+    card.bar0[0x118234 / 4] = 0xff;
     GpuContext context = context_for(card, a);
+    const SizedBus bus(card, 128u << 20);
+    context.pci = &bus;
     context.device.class_code = kPciClassDisplay;
     CHECK(NvidiaSecondaryGpu::supports(context.device));
     PciDeviceInfo other = context.device;
@@ -984,11 +1044,30 @@ static void test_gpu() {
 #ifdef TCOS_NVIDIA_NATIVE
     NvidiaSecondaryGpu gpu(context);
     CHECK(!gpu.initialize() && strstr(gpu.status(), "no monitor"));  // started, but nothing to show on (and no panel output: no standby)
+    CHECK(card.bar0[0x000200 / 4] == 0xffffffffu);                   // every engine on after the POST (nv50_mc_init)
     CHECK(!gpu.native() && !gpu.display() && gpu.mode_count() == 0 && gpu.connector_count() == 0 && gpu.width() == 0);
     IPanelOutput& panel = *gpu.panel_output();
     CHECK(!panel.has_panel_output() && !panel.can_light_panel() && !panel.panel_lit() && panel.light_panel() == PanelLightStatus::NoPanel);
     panel.release_panel();                                           // (nothing lit: nothing happens)
     gpu.shutdown();
+    // A card whose POST does not finish (this image's scripts do not on a model without PLLs): nothing is built in its VRAM.
+    {
+      FakeCard cold(1u << 20);
+      cold.bar0[0] = 0x0e4000a1;
+      memcpy(reinterpret_cast<uint8_t*>(cold.bar0.data()) + 0x300000, image.data(), image.size());
+      GpuContext c = context_for(cold, a);
+      c.device.class_code = kPciClassDisplay;
+      NvidiaSecondaryGpu unposted(c);
+      CHECK(!unposted.initialize() && strstr(unposted.status(), "not POSTed") && cold.bar0[0x000200 / 4] != 0xffffffffu && cold.bar0[0x001704 / 4] == 0 && cold.bar0[0x001714 / 4] == 0);
+    }
+    // BAR1's length unknown: not mapped.
+    {
+      GpuContext c = context;
+      c.pci = &card;
+      const uint32_t maps = card.maps;
+      NvidiaSecondaryGpu unsized(c);
+      CHECK(!unsized.initialize() && strstr(unsized.status(), "BAR1's length") && card.maps == maps + 1);   // (BAR0 only)
+    }
     // An Ada card: its display is the GSP's.
     card.bar0[0] = 0x194000a1;
     card.bar0[0xa00 / 4] = 0x19400000;
@@ -997,14 +1076,15 @@ static void test_gpu() {
     ada.shutdown();
     // A GA104 and a TU104: past the class and the VRAM size (GA10x: 0x1183a4) to the monitors, of which there are none.
     card.bar0[0x1183a4 / 4] = 1024;
-    card.bar0[0x02243c / 4] = 1;                                     // (Turing: one FBPA of 1 GiB, gp100's sizing)
-    card.bar0[0x90020c / 4] = 1024;
+    card.bar0[0x100ce0 / 4] = 1u << 4 | 10;                          // (Turing: 1 GiB, gp102_fb_vidmem_size)
     for (const uint32_t boot0 : {0x174000a1u, 0x164000a1u}) {
       card.bar0[0] = boot0;
       card.bar0[0xa00 / 4] = boot0 & 0xfff00000u;
       NvidiaSecondaryGpu gpu2(context);
       const bool ok = gpu2.initialize();
       CHECK(!ok && !strstr(gpu2.status(), "GSP") && !strstr(gpu2.status(), "VRAM"));
+      CHECK((card.bar0[0x000600 / 4] == 0xffffffffu) == (boot0 == 0x174000a1u));   // ga100_mc_init; not on Turing
+      card.bar0[0x000600 / 4] = 0;
       if (ok || strstr(gpu2.status(), "GSP") || strstr(gpu2.status(), "VRAM")) printf("  %08x: %s\n", boot0, gpu2.status());
       gpu2.shutdown();
     }

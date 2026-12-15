@@ -16,8 +16,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Chip identification as nouveau's nvkm/engine/device/base.c (nvkm_device_ctor) does it, with the chip list of its nvXX_chipset tables, and
-// BOOT_42 for Turing and later as NVIDIA's open-gpu-kernel-modules and the nova driver read it.
+// Chip identification as nouveau's nvkm/engine/device/base.c (nvkm_device_ctor) does it, with the chip list of its nvXX_chipset tables: both
+// checked against nouveau in Linux 7.2. BOOT_42, for Turing and later, is laid out as Linux's nova-core declares it (nouveau never reads it).
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvChip.hpp"
 
 namespace hardware {
@@ -38,7 +38,7 @@ struct KnownChip {
   uint8_t flags;
 };
 
-// Every chipset nouveau's device/base.c has a table for (nv04_chipset .. nv197_chipset), and the Hopper/Blackwell ones it runs through GSP-RM.
+// Every chipset nouveau's device/base.c has a table for (nv4_chipset .. nv1b7_chipset), with the names of those tables.
 constexpr KnownChip kChips[] = {
     // NV04 family (Riva TNT, TNT2)
     {0x004, "NV04", kNone}, {0x005, "NV05", kNone},
@@ -80,7 +80,7 @@ constexpr KnownChip kChips[] = {
     {0x180, "GH100", kNoDisplay},
     // Ada
     {0x192, "AD102", kNone}, {0x193, "AD103", kNone}, {0x194, "AD104", kNone}, {0x196, "AD106", kNone}, {0x197, "AD107", kNone},
-    // Blackwell. UNSURE: GB102's number (0x1a2) is from memory of nouveau's r570 GSP tables; GB100 and GB20x match NvidiaGpuGenerations.
+    // Blackwell (nv1a0 and nv1a2 have no display engine)
     {0x1a0, "GB100", kNoDisplay}, {0x1a2, "GB102", kNoDisplay},
     {0x1b2, "GB202", kNone}, {0x1b3, "GB203", kNone}, {0x1b5, "GB205", kNone}, {0x1b6, "GB206", kNone}, {0x1b7, "GB207", kNone},
 };
@@ -105,7 +105,7 @@ constexpr FamilyRange kFamilies[] = {
     {0x170, Family::Ampere, 0x170},
     {0x180, Family::Hopper, 0x180},
     {0x190, Family::Ada, 0x190},
-    {0x1a0, Family::Blackwell, 0x1a0}, {0x1b0, Family::Blackwell, 0x1a0},
+    {0x1a0, Family::Blackwell, 0x1a0}, {0x1b0, Family::Blackwell, 0x1b0},
 };
 
 const KnownChip* find_chip(uint32_t chipset) {
@@ -120,7 +120,7 @@ const FamilyRange* find_family(uint32_t chipset) {
   return nullptr;
 }
 
-// BOOT_42 (Turing and later; NV_PMC_BOOT_42 in open-gpu-kernel-modules' dev_boot.h): architecture 29:24, implementation 23:20, major revision
+// BOOT_42 (NV_PMC_BOOT_42 in nova-core's regs.rs): architecture 29:24, implementation 23:20, major revision
 // 19:16, minor revision 15:12. A register that reads 0 or all ones is not there.
 bool boot42_usable(uint32_t boot42) { return boot42 != 0 && boot42 != 0xFFFFFFFFu && ((boot42 >> 24) & 0x3f) != 0; }
 

@@ -48,6 +48,18 @@ struct TestAllocator final : allocators::IAllocator {
 
 #include "NvBiosImages.hpp"
 
+// The shared Kepler image with its GPIO 4.1 entries laid out as nouveau's dcb_gpio_parse reads them: the fifth byte holds the level for off
+// in bits 5:4 and for on in bits 7:6, and the parameter flag is bit 31 of the first word. Lines 8-10: off 0, on 1; the fan's line 16: off 2,
+// on 3 and the flag.
+static Bytes kepler_board(bool with_efi = true) {
+  Bytes v = kepler_image(with_efi);
+  for (int i = 0; i < 3; ++i) put8(v, 0x706 + i * 5 + 4, 0x40);
+  put8(v, 0x706 + 3 * 5 + 3, 0x80);
+  put8(v, 0x706 + 3 * 5 + 4, 0xe0);
+  fix_checksum(v, 0, 0x8000);
+  return v;
+}
+
 static const uint8_t kNv40Version[5] = {0x05, 0x40, 0x22, 0x01, 0x00};
 
 // An NV4x/early-Tesla-like board: DCB 3.0 (header 0x0c: no connector table), a CRT on DAC0, a TV on DAC1, a TMDS on SOR0. I2C 3.0 with
@@ -159,8 +171,14 @@ static void test_identify() {
       {0x172000a1, 0, 0x172, Family::Ampere, "GA102", 0x170, true, false, true},
       {0x180000a1, 0, 0x180, Family::Hopper, "GH100", 0x180, true, false, false},
       {0x194000a1, 0, 0x194, Family::Ada, "AD104", 0x190, true, false, true},
-      {0x1b2000a1, 0x1b200000, 0x1b2, Family::Blackwell, "GB202", 0x1a0, true, false, true},
+      {0x1b2000a1, 0x1b200000, 0x1b2, Family::Blackwell, "GB202", 0x1b0, true, false, true},
       {0x1a0000a1, 0, 0x1a0, Family::Blackwell, "GB100", 0x1a0, true, false, false},
+      {0x1a2000a1, 0, 0x1a2, Family::Blackwell, "GB102", 0x1a0, true, false, false},
+      {0x015000a1, 0, 0x15, Family::Nv10, "NV15", 0x10, false, false, true},
+      {0x01a000a1, 0, 0x1a, Family::Nv10, "nForce", 0x10, false, false, true},
+      {0x017000a1, 0, 0x17, Family::Nv10, "NV17", 0x11, false, false, true},
+      {0x106000a1, 0, 0x106, Family::Kepler, "GK208B", 0xe0, false, true, true},
+      {0x167000a1, 0, 0x167, Family::Turing, "TU117", 0x160, false, true, true},
   };
   for (const Case& c : cases) {
     const Chip chip = identify_chip(c.boot0, c.boot42);
@@ -200,8 +218,10 @@ static void test_identify() {
 
 // --- Parsing --------------------------------------------------------------------------------------------------------------------------------
 
+static void fuzz_image(const Bytes& image, const Chip& chip, uint32_t seed);
+
 static void test_kepler_parse() {
-  const Bytes image = kepler_image();
+  const Bytes image = kepler_board();
   const NvBios bios(view(image));
   BoardInfo board;
   const BoardParseResult r = parse_board(bios, chip_of(0x0e4000a2), &board);
@@ -226,13 +246,65 @@ static void test_kepler_parse() {
   CHECK(board.i2c[2].drive == 2 && board.i2c[3].type == I2cPortType::Unused);
   CHECK(board.gpio_count == 4);
   CHECK(board.gpio[0].line == 8 && board.gpio[0].function == 0x07 && board.gpio[0].log0 == 0 && board.gpio[0].log1 == 1 && !board.gpio[0].param);
+  CHECK(board.gpio[2].log0 == 0 && board.gpio[2].log1 == 1 && !board.gpio[2].param);
   CHECK(board.gpio[3].line == 16 && board.gpio[3].function == 0x09 && board.gpio[3].param);
+  CHECK(board.gpio[3].log0 == 2 && board.gpio[3].log1 == 3);
   CHECK(board.connector_count == 3);
   CHECK(board.connectors[0].type == 0x46 && board.connectors[0].hpd == 0x07 && board.connectors[0].hpd_mask == 1 && board.connectors[0].dp_mask == 1);
   CHECK(board.connectors[1].type == 0x61 && board.connectors[1].hpd == 0x08 && board.connectors[1].location == 1);
   CHECK(board.connectors[2].type == 0x30 && board.connectors[2].hpd == 0x51 && board.connectors[2].index == 2);
   BitEntry e;
   CHECK(bios.bit_entry('d', &e) && e.version == 1 && e.offset == 0x420 && !bios.bit_entry('Z', &e));
+  // The connectors' HPD lines 0-6 in order (nouveau's hpd[] in nvkm_conn_ctor).
+  static const uint8_t kFunctions[7] = {0x07, 0x08, 0x51, 0x52, 0x5e, 0x5f, 0x60};
+  for (uint32_t line = 0; line < 7; ++line) {
+    Bytes v = image;
+    put8(v, 0x805 + 1, (line < 2 ? 1u << line : 0u) << 4);
+    put8(v, 0x805 + 2, line == 2 || line == 3 ? 1u << (line - 2) : 0u);
+    put8(v, 0x805 + 3, line >= 4 ? 1u << (line - 4) : 0u);
+    (void)parse_board(NvBios(view(v)), chip_of(0x0e4000a2), &board);
+    CHECK(board.connectors[0].hpd == kFunctions[line]);
+  }
+  // The patch byte of a 4-byte BIT 'i' entry is read all the same; an entry shorter than that gives no version.
+  Bytes four = image;
+  put16(four, 0x100 + 12 + 6 + 2, 4);
+  (void)parse_board(NvBios(view(four)), chip_of(0x0e4000a2), &board);
+  CHECK(board.bios_version[0] == 0x80 && board.bios_version[4] == 0x09);
+  put16(four, 0x100 + 12 + 6 + 2, 3);
+  (void)parse_board(NvBios(view(four)), chip_of(0x0e4000a2), &board);
+  CHECK(board.bios_version[0] == 0 && board.bios_version[4] == 0);
+}
+
+// A ROM with a type 0xe0 image: offsets at or past the first image's end are relative to it (nvbios_addr).
+static void test_extended_image() {
+  Bytes v = kepler_image(false);                      // the first image: 0x8000 bytes, marked last
+  put8(v, 0x60 + 0x0a, 0x00);                         // (not any more)
+  rom_header(v, 0x8000, 0x10, 0x03, false, true);     // EFI, 0x2000 bytes
+  rom_header(v, 0xa000, 0x10, 0xe0, true, true);      // the extended image, 0x2000 bytes
+  for (uint32_t i = 0x200; i < 0x2000; ++i) v[0xa000 + i] = static_cast<uint8_t>(i * 7 + (i >> 8));
+  v[0x7ffe] = 0x11; v[0x7fff] = 0x22; v[0x8000] = 0x55; v[0x8001] = 0xaa;
+  const NvBios bios(view(v));
+  CHECK(bios.image0_size() == 0x8000 && bios.imaged_address() == 0xa000);
+  auto at = [&v](uint32_t i) { return uint32_t{v[i]}; };
+  uint8_t b = 0;
+  uint16_t h = 0;
+  uint32_t w = 0;
+  CHECK(bios.rd08(0x8300, &b) && b == v[0xa300]);
+  CHECK(bios.rd16(0x8301, &h) && h == (at(0xa301) | at(0xa302) << 8));
+  CHECK(bios.rd32(0x8302, &w) && w == (at(0xa302) | at(0xa303) << 8 | at(0xa304) << 16 | at(0xa305) << 24));
+  CHECK(bios.rd32(0x7ffe, &w) && w == 0xaa552211);    // a word that starts in the first image is read in place
+  CHECK(bios.rd32(0x9ffc, &w) && !bios.rd32(0x9ffd, &w) && !bios.rd08(0xa000, &b));   // the extended image's end
+  CHECK(bios.contains_words(0x8000, 0x2000) && !bios.contains_words(0x8000, 0x2001) && !bios.contains_words(0xa000, 1));
+  CHECK(bios.contains_words(0x7000, 0x3000) && !bios.contains_words(0x7000, 0x3001) && bios.contains_words(0x7ffe, 0x2000) && !bios.contains_words(0x7ffe, 0x2001));
+  CHECK(!bios.contains_words(0, UINT64_MAX) && !bios.contains_words(UINT64_MAX, 4) && !bios.rd08(UINT64_MAX, &b) && bios.contains_words(0xa000, 0));
+  // Without one (or with it cut off) the offsets are the image's own.
+  const Bytes plain = kepler_image();
+  const NvBios two(view(plain));
+  CHECK(two.image0_size() == 0x8000 && two.imaged_address() == 0 && two.rd16(0x8000, &h) && h == 0xaa55);
+  CHECK(two.contains_words(0x8000, 0x2000) && !two.contains_words(0x8000, 0x2004));
+  const Bytes cut(v.begin(), v.begin() + 0xa010);
+  CHECK(NvBios(view(cut)).imaged_address() == 0);
+  fuzz_image(v, chip_of(0x124000a1), 9);
 }
 
 static void test_dcb30_parse() {
@@ -265,6 +337,7 @@ static void test_dcb22_parse() {
   CHECK(board.i2c_count == 16 && board.i2c[0].type == I2cPortType::Nv04Bit && board.i2c[0].drive == 0x3f && board.i2c[1].sense == 0x36 &&
         board.i2c[2].type == I2cPortType::Unused);
   CHECK(board.gpio_count == 1 && board.gpio[0].line == 4 && board.gpio[0].function == 0x0c);
+  CHECK(board.i2c_default[0] == 2 && board.i2c_default[1] == 2);   // nvkm_i2c_bus_find: port 2 without a 3.0+ table
 }
 
 static void test_nv04_parse() {
@@ -276,6 +349,17 @@ static void test_nv04_parse() {
   // The same image on an NV10 reads the DCB pointer: 0x200 holds nothing valid.
   const BoardParseResult r2 = parse_board(NvBios(view(image)), chip_of(0x010000a1), &board);
   CHECK(!r2.has_dcb && r2.dcb_problem != nullptr);
+}
+
+// GPIO 4.0 (dcb_gpio_parse): line 4:0, function 15:8, off 28:27, on 30:29, flag 31.
+static void test_gpio40() {
+  Bytes v = kepler_image(false);
+  put8(v, 0x700, 0x40); put8(v, 0x701, 6); put8(v, 0x702, 1); put8(v, 0x703, 4);
+  put32(v, 0x706, 0x13u | 0x52u << 8 | 2u << 27 | 1u << 29 | 1u << 31);
+  BoardInfo board;
+  (void)parse_board(NvBios(view(v)), chip_of(0x0a3000a2), &board);
+  CHECK(board.gpio_count == 1 && board.gpio[0].line == 0x13 && board.gpio[0].function == 0x52 && board.gpio[0].log0 == 2 &&
+        board.gpio[0].log1 == 1 && board.gpio[0].param);
 }
 
 static void test_bad_tables() {
@@ -355,6 +439,7 @@ struct FakeBar0 final : INvRegisters {
   Bytes rom;         // what PROM shows
   uint32_t pci_mirror = 0x088000;
   uint32_t window_writes = 0;
+  uint32_t shadow_writes = 0, rom_reads = 0;
   uint32_t read32(uint32_t offset) override {
     if (offset >= 0x700000 && offset < 0x800000) {
       const uint64_t at = (uint64_t{regs[0x1700]} << 16) + (offset - 0x700000);
@@ -363,6 +448,7 @@ struct FakeBar0 final : INvRegisters {
       return v;
     }
     if (offset >= 0x300000 && offset < 0x400000) {
+      ++rom_reads;
       if (regs[pci_mirror + 0x50] & 1) return 0xFFFFFFFF;
       const uint64_t at = offset - 0x300000;
       uint32_t v = 0;
@@ -374,6 +460,7 @@ struct FakeBar0 final : INvRegisters {
   }
   void write32(uint32_t offset, uint32_t value) override {
     if (offset == 0x1700) ++window_writes;
+    if (offset == pci_mirror + 0x50) ++shadow_writes;
     regs[offset] = value;
   }
 };
@@ -536,8 +623,24 @@ static void test_fetch() {
     CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::None);   // (0x625f04 not set)
     gm.regs[0x625f04] = gm.regs[0x619f04];
     CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::Pramin);
-    s.chip = chip_of(0x170000a1);   // GA100: no display, no PRAMIN copy
-    CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::None);
+    // Ampere and Ada read the fuse at 0x820c04 (GA100 too: its fuse says that it has no display).
+    for (uint32_t boot0 : {0x170000a1u, 0x172000a1u, 0x194000a1u}) {
+      s.chip = chip_of(boot0);
+      gm.regs[0x820c04] = 1;
+      gm.regs[0x021c04] = 0;
+      CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::None && strstr(report.attempts[0].reason, "fused"));
+      gm.regs[0x820c04] = 0;
+      gm.regs[0x021c04] = 1;
+      CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::Pramin);
+    }
+    // Hopper and Blackwell: nothing is written or read through the windows.
+    gm.rom = good;
+    gm.window_writes = gm.shadow_writes = gm.rom_reads = 0;
+    for (uint32_t boot0 : {0x180000a1u, 0x1a0000a1u, 0x1b2000a1u}) {
+      s.chip = chip_of(boot0);
+      CHECK(NvBiosShadow::fetch(s, &out, &report) == BiosSource::None);
+    }
+    CHECK(gm.window_writes == 0 && gm.shadow_writes == 0 && gm.rom_reads == 0);
     FakeBar0 nv20;
     nv20.pci_mirror = 0x1800;
     nv20.rom = good;
@@ -611,6 +714,67 @@ static void test_fetch() {
   NvBiosSources none;
   CHECK(NvBiosShadow::fetch(none, &out, nullptr) == BiosSource::None);
   for (uint32_t i = 0; i <= kBiosSourceCount; ++i) CHECK(bios_source_name(static_cast<BiosSource>(i))[0] != 0);
+}
+
+// A ROM that starts with an IFR header (nvbios_prom_init): "NVGI", the version in bits 15:8 of +4. 1 and 2: the word after the fixed data
+// (bits 30:16 of +4 long, from +4) is the image's offset. 3: the word at (the total size, +8 bits 19:0) is the flash status offset; 0x1000
+// after it the directory "RFRD", whose word +8 is the image's offset.
+static void test_ifr() {
+  TestAllocator alloc;
+  const Bytes good = kepler_image();
+  ByteBuffer out(alloc);
+  NvBiosFetchReport report;
+  auto with_image = [&good](Bytes v, uint32_t at) {
+    v.resize(at, 0xff);
+    v.insert(v.end(), good.begin(), good.end());
+    return v;
+  };
+  auto ifr12 = [&](uint32_t version, uint32_t image) {
+    Bytes v;
+    put32(v, 0, 0x4947564e); put32(v, 4, 0x0040u << 16 | version << 8); put32(v, 0x44, image);
+    return with_image(v, 0x2000);
+  };
+  auto ifr3 = [&](uint32_t status, uint32_t signature, uint32_t image) {
+    Bytes v;
+    put32(v, 0, 0x4947564e); put32(v, 4, 3 << 8); put32(v, 8, 0xabc00200); put32(v, 0x200, status);
+    put32(v, 0x1400, signature); put32(v, 0x1408, image);
+    return with_image(v, 0x3000);
+  };
+  auto fetch = [&](const Bytes& rom) {
+    FakeBar0 bar0;
+    bar0.rom = rom;
+    bar0.regs[0x088050] = 1;
+    NvBiosSources s;
+    s.registers = &bar0;
+    s.chip = chip_of(0x134000a1);
+    s.allocator = &alloc;
+    const BiosSource got = NvBiosShadow::fetch(s, &out, &report);
+    CHECK(bar0.regs[0x088050] == 1 && bar0.shadow_writes == 2);   // the shadow back on, whatever happened
+    return got;
+  };
+  CHECK(fetch(ifr12(1, 0x2000)) == BiosSource::Prom && same(out, good));
+  CHECK(fetch(ifr12(2, 0x2000)) == BiosSource::Prom && same(out, good));
+  CHECK(fetch(ifr3(0x400, 0x44524652, 0x3000)) == BiosSource::Prom && same(out, good));
+  // What cannot be followed is refused.
+  CHECK(fetch(ifr12(0, 0x2000)) == BiosSource::None && fetch(ifr12(4, 0x2000)) == BiosSource::None);
+  CHECK(fetch(ifr12(1, 0x2200)) == BiosSource::None);        // no 0xaa55 there
+  CHECK(fetch(ifr12(1, 0x100000)) == BiosSource::None && fetch(ifr12(1, 0xfffffffc)) == BiosSource::None);
+  CHECK(fetch(ifr3(0x400, 0x12345678, 0x3000)) == BiosSource::None);
+  CHECK(fetch(ifr3(0xffffff00, 0x44524652, 0x3000)) == BiosSource::None && fetch(ifr3(0xfeffc, 0x44524652, 0x3000)) == BiosSource::None);
+  // An image right at the window's end: cut off there.
+  Bytes late;
+  put32(late, 0, 0x4947564e); put32(late, 4, 0x0040u << 16 | 1 << 8); put32(late, 0x44, 0xfc000);
+  CHECK(fetch(with_image(late, 0xfc000)) == BiosSource::None);
+  // Bit flips in the headers never leave the window (FakeBar0 answers 0 elsewhere; the image is found or refused).
+  uint32_t state = 5;
+  for (int round = 0; round < 300; ++round) {
+    Bytes v = round & 1 ? ifr12(1, 0x2000) : ifr3(0x400, 0x44524652, 0x3000);
+    state = state * 1103515245u + 12345u;
+    const uint32_t places[] = {4, 8, 0x44, 0x200, 0x1400, 0x1408};
+    v[places[(state >> 8) % 6] + (state >> 16) % 4] ^= static_cast<uint8_t>(1u << ((state >> 20) % 8));
+    const BiosSource got = fetch(v);
+    CHECK(got == BiosSource::None || got == BiosSource::Prom);
+  }
 }
 
 // --- The ACPI _ROM method through the AML interpreter (tables assembled byte by byte, as AmdVbiosTest does) -------------------------------
@@ -750,6 +914,8 @@ static void test_devinit() {
   CHECK(NvDevinit::detect(bar0, chip_of(0x092000a2)).state == PostState::Unknown);
   CHECK(NvDevinit::detect(bar0, chip_of(0x12b000a1)).state == PostState::Posted);   // Tegra
   CHECK(NvDevinit::detect(bar0, chip_of(0xFFFFFFFF)).state == PostState::Unknown);
+  CHECK(NvDevinit::detect(bar0, chip_of(0x180000a1)).state == PostState::Unknown);   // Hopper, Blackwell: the FSP's business
+  CHECK(NvDevinit::detect(bar0, chip_of(0x1b2000a1)).state == PostState::Unknown);
   bar0.regs[0x2240c] = 0xFFFFFFFF;
   CHECK(NvDevinit::detect(bar0, chip_of(0x0e4000a2)).state == PostState::Unknown);
   CHECK(strcmp(NvDevinit::state_name(PostState::Posted), "POSTed") == 0);
@@ -761,12 +927,15 @@ int main() {
   test_dcb30_parse();
   test_dcb22_parse();
   test_nv04_parse();
+  test_extended_image();
+  test_gpio40();
   test_bad_tables();
   fuzz_image(kepler_image(), chip_of(0x0e4000a2), 1);
   fuzz_image(dcb30_image(), chip_of(0x046000a1), 2);
   fuzz_image(dcb22_image(), chip_of(0x017000a1), 3);
   fuzz_image(nv04_image(), chip_of(0x20004000), 4);
   test_fetch();
+  test_ifr();
   test_aml_rom();
   fuzz_fetch(kepler_image());
   test_devinit();

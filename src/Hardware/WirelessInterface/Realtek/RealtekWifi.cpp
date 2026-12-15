@@ -30,21 +30,23 @@ using namespace rtw_reg;
 namespace {
 
 // eFuse sizes and MAC offsets: rtw88 from the chips' rtw_chip_info (physical/logical/protect sizes) and struct rtw88xx{e,u,s}_efuse; rtw89 from rtw89_chip_info and
-// struct rtw88xx_{e,u}_efuse. The rtw89 values, the 8812A/8821A ones and the rtw89 protect sizes are unverified.
+// struct rtw88xx_{e,u}_efuse. 8822B, 8822C, 8821C and 8723D are checked against Linux 7.2 (rtw*_hw_spec, rtw*_read_efuse); the rtw89 values and the 8812A/8821A ones are
+// not, and nothing is written with them: those chips are only identified.
 constexpr RtwChipInfo kChips[] = {
-    {RtwChipKind::Rtw8822B, 0x8822, false, false, 0x8822, 1024, 768, 96, 0x0D0, 0x107, 0x11A, &rtw8822b_power_on},
-    {RtwChipKind::Rtw8822C, 0x8822, false, false, 0x8822, 512, 512, 96, 0x120, 0x157, 0x16A, &rtw8822c_power_on},
-    {RtwChipKind::Rtw8821C, 0x8821, false, false, 0x8821, 512, 512, 96, 0x0D0, 0x107, 0x11A, &rtw8821c_power_on},
-    {RtwChipKind::Rtw8723D, 0x8723, false, true, 0x23D0, 512, 512, 96, 0x0D0, 0x107, 0x11A, &rtw8723d_power_on},
-    {RtwChipKind::Rtw8812A, 0x8812, false, true, 0x9500, 512, 512, 96, 0x0D0, 0x0D7, 0, nullptr},
-    {RtwChipKind::Rtw8821A, 0x8821, false, true, 0x2100, 512, 512, 96, 0x0D0, 0x107, 0, nullptr},
-    {RtwChipKind::Rtw8852A, 0x8852, true, false, 0, 1216, 1536, 4, 0x400, 0x438, 0, nullptr},
-    {RtwChipKind::Rtw8852B, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr},
-    {RtwChipKind::Rtw8852BT, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr},
-    {RtwChipKind::Rtw8852C, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr},
-    {RtwChipKind::Rtw8851B, 0x8851, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr},
-    {RtwChipKind::Rtw8922A, 0x8922, true, false, 0, 1216, 2048, 4, 0x400, 0, 0, nullptr},
+    {RtwChipKind::Rtw8822B, 0x8822, false, false, 0x8822, 1024, 768, 96, 0x0D0, 0x107, 0x11A, &rtw8822b_power_on, &rtw8822b_power_off, 0xDC},
+    {RtwChipKind::Rtw8822C, 0x8822, false, false, 0x8822, 512, 768, 124, 0x120, 0x157, 0x16A, &rtw8822c_power_on, &rtw8822c_power_off, 0xD8},
+    {RtwChipKind::Rtw8821C, 0x8821, false, false, 0x8821, 512, 512, 96, 0x0D0, 0x107, 0x11A, &rtw8821c_power_on, &rtw8821c_power_off, 0xD8},
+    {RtwChipKind::Rtw8723D, 0x8723, false, true, 0x23D0, 512, 512, 97, 0x0D0, 0x107, 0x11A, &rtw8723d_power_on, &rtw8723d_power_off, 0},
+    {RtwChipKind::Rtw8812A, 0x8812, false, true, 0x9500, 512, 512, 96, 0x0D0, 0x0D7, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8821A, 0x8821, false, true, 0x2100, 512, 512, 96, 0x0D0, 0x107, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8852A, 0x8852, true, false, 0, 1216, 1536, 4, 0x400, 0x438, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8852B, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8852BT, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8852C, 0x8852, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8851B, 0x8851, true, false, 0, 1216, 2048, 4, 0x400, 0x488, 0, nullptr, nullptr, 0},
+    {RtwChipKind::Rtw8922A, 0x8922, true, false, 0, 1216, 2048, 4, 0x400, 0, 0, nullptr, nullptr, 0},
 };
+
 
 struct ChipName {
   const char* prefix;
@@ -132,28 +134,84 @@ RtwPowerOptions RtwChip::power_options() const {
   return options;
 }
 
+// rtw_mac_pre_system_cfg: unlock the ISO/CLK/power control registers and choose the pins' functions.
+void RtwChip::pre_system_config() {
+  INicRegisters& r = *registers_;
+  r.write8(kRsvCtrl, 0);
+  if (info_->wcpu_8051) {
+    r.write8(kSysLdoCtrl, (r.read32(kSysCfg1) & kLdoMode) ? 0xC3 : 0x83);
+    return;
+  }
+  if (model_.bus == WifiBus::Pci) r.write32(kHciOptCtrl, r.read32(kHciOptCtrl) | kUsbSuspendDisable);
+  r.write32(kPadCtrl1, r.read32(kPadCtrl1) | 0x30000000u);
+  r.write32(kLedCfg, r.read32(kLedCfg) & ~0x06000000u);
+  r.write32(kGpioMuxCfg, r.read32(kGpioMuxCfg) | 0x4u);
+  r.write8(kSysFuncEn, static_cast<uint8_t>(r.read8(kSysFuncEn) & ~0x03));          // the baseband off
+  r.write8(kRfCtrl, static_cast<uint8_t>(r.read8(kRfCtrl) & ~0x07));                // the radio off
+  r.write32(kWlrf1, r.read32(kWlrf1) & ~0x07000000u);
+}
+
+// rtw_mac_power_switch(false)
+RtwPowerResult RtwChip::power_off() { return rtw_run_power_sequence(*registers_, info_->power_off(), power_options()); }
+
+// rtw_mac_init_system_cfg: the clocks and function blocks that the processor and the MAC need.
+void RtwChip::init_system_config() {
+  INicRegisters& r = *registers_;
+  if (info_->wcpu_8051) {
+    r.write8(kCr, 0xFF);
+    delay_us(2000);
+    r.write8(kHwSeqCtrl, 0x7F);
+    delay_us(2000);
+    r.write8(kSysClkr, static_cast<uint8_t>(r.read8(kSysClkr) | 0x08));             // BIT_WAKEPAD_EN
+    r.write16(kGpioMuxCfg, static_cast<uint16_t>(r.read16(kGpioMuxCfg) & ~0x1000)); // BIT_EN_SIC
+    r.write16(kCr, 0x02FF);
+    return;
+  }
+  r.write32(kCpuDmemCon, r.read32(kCpuDmemCon) | 0x00010100u);
+  r.write8(kSysFuncEn + 1, static_cast<uint8_t>(r.read8(kSysFuncEn + 1) | info_->system_function_enable));
+  r.write8(kCrExt + 3, static_cast<uint8_t>((r.read8(kCrExt + 3) & 0xF0) | 0x0C));
+  // The chip must not start from its flash: the driver gives it its firmware.
+  const uint32_t control = r.read32(kMcuFwCtrl);
+  if (control & kBootFromFlash) {
+    r.write32(kMcuFwCtrl, control & ~kBootFromFlash);
+    r.write32(kGpioMuxCfg, r.read32(kGpioMuxCfg) & ~0x00080000u);
+  }
+}
+
+// rtw_mac_power_on, with rtw_mac_power_switch(true) in it.
 WifiChipResult RtwChip::power_on() {
   INicRegisters& r = *registers_;
-  // rtw_mac_pre_system_cfg: unlock the ISO/CLK/power control registers.
-  r.write8(kRsvCtrl, 0);
-  // rtw_mac_power_switch: is the power on now?
+  pre_system_config();
+  // Firmware of an earlier system in power save: it is woken before anything else is asked of the chip.
+  if (!info_->wcpu_8051 && r.read16(kMcuFwCtrl) == kFirmwareRunning) {
+    const uint32_t wake = model_.bus == WifiBus::Usb ? kWakeUsb : kWakePci;
+    r.write8(wake, static_cast<uint8_t>(~r.read8(wake) & 0x80));
+  }
+  // Is the power on now?
   bool powered = r.read8(kCr) != kCrPowerOff;
   if (model_.bus == WifiBus::Usb && (r.read8(kSysStatus1 + 1) & 1)) powered = false;
-  const RtwPowerOptions options = power_options();
-  if (powered && rtw_run_power_sequence(r, rtw_power_off_mac(), options) != RtwPowerResult::Ok) return fail(WifiChipResult::Timeout, "the chip did not power off");
-  switch (rtw_run_power_sequence(r, info_->power_on(), options)) {
-    case RtwPowerResult::Ok: return WifiChipResult::Ok;
-    case RtwPowerResult::Timeout: return fail(WifiChipResult::Timeout, "the power-on sequence timed out");
-    case RtwPowerResult::BadCommand: break;
+  if (powered) {
+    if (power_off() != RtwPowerResult::Ok) [[unlikely]] return fail(WifiChipResult::Timeout, "the chip did not power off");
+    pre_system_config();
   }
-  return fail(WifiChipResult::UnknownRevision, "bad power sequence command");
+  switch (rtw_run_power_sequence(r, info_->power_on(), power_options())) {
+    case RtwPowerResult::Ok: break;
+    case RtwPowerResult::Timeout: return fail(WifiChipResult::Timeout, "the power-on sequence timed out");
+    case RtwPowerResult::BadCommand: return fail(WifiChipResult::UnknownRevision, "bad power sequence command");
+  }
+  if (model_.bus == WifiBus::Usb && !info_->wcpu_8051) r.write8(kSysStatus1 + 1, static_cast<uint8_t>(r.read8(kSysStatus1 + 1) & ~1));
+  init_system_config();
+  return WifiChipResult::Ok;
 }
 
 WifiChipResult RtwChip::read_efuse() {
   if (info_->efuse_physical > sizeof physical_efuse_ || info_->efuse_logical > sizeof logical_efuse_) [[unlikely]] return fail(WifiChipResult::UnknownRevision, "eFuse larger than expected");
   const ByteView physical = ByteView(physical_efuse_).first(info_->efuse_physical);
   const ByteView logical = ByteView(logical_efuse_).first(info_->efuse_logical);
-  if (!rtw88_read_physical_efuse(*registers_, physical)) return fail(WifiChipResult::Timeout, "eFuse read failed");
+  RtwEfuseAccess access;
+  access.grant = info_->kind == RtwChipKind::Rtw8723D;
+  if (info_->kind == RtwChipKind::Rtw8822C) access.ldo = kRtwLdo25Of8822c;
+  if (!rtw88_read_physical_efuse(*registers_, physical, access)) return fail(WifiChipResult::Timeout, "eFuse read failed");
   if (!rtw88_efuse_logical_map(physical, info_->efuse_protect, logical)) [[unlikely]] return fail(WifiChipResult::NoResponse, "the eFuse map is damaged");
   const uint16_t offset = model_.bus == WifiBus::Usb ? info_->mac_usb : model_.bus == WifiBus::Sdio ? info_->mac_sdio : info_->mac_pci;
   if (offset == 0 || !rtw_efuse_mac_address(logical, offset, &mac_)) [[unlikely]] {
@@ -192,6 +250,9 @@ WifiChipResult RtwChip::download_legacy() {
   if (!enabled) return fail(WifiChipResult::Timeout, "the firmware download did not get ready");
   r.write32(kMcuFwCtrl, r.read32(kMcuFwCtrl) & ~kRomDlEn);
 
+  // Clear the checksum report (written as one) so that it tells about this download.
+  r.write8(kMcuFwCtrl, static_cast<uint8_t>(r.read8(kMcuFwCtrl) | kFwDlChkRpt));
+
   // The body, a 4 KiB page at a time, 32-bit little-endian words into the window.
   const ConstByteView body = parsed_.body;
   for (uint64_t start = 0, page = 0; start < body.size(); start += kFwPageLegacy, ++page) {
@@ -215,7 +276,7 @@ WifiChipResult RtwChip::download_legacy() {
   bool reported = false;
   for (uint32_t tries = 0; tries < 1000 && !reported; ++tries) {
     reported = (r.read32(kMcuFwCtrl) & kFwDlChkRpt) != 0;
-    if (!reported) delay_us(1);
+    if (!reported) delay_us(10);
   }
   r.write8(kMcuFwCtrl, static_cast<uint8_t>(r.read8(kMcuFwCtrl) & ~kMcuFwDlEn));
   if (!reported) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the chip did not confirm the firmware download");
@@ -270,7 +331,7 @@ WifiChipResult RtwChip::start(IWifiFirmwareSource& firmware) {
 void RtwChip::stop() {
   if (registers_ && state_ != WifiChipState::Off && info_ && info_->power_on) {
     if (info_->wcpu_8051) wlan_cpu_enable(false);
-    (void)rtw_run_power_sequence(*registers_, rtw_power_off_mac(), power_options());
+    (void)power_off();
   }
   state_ = WifiChipState::Off;
   message_ = "stopped";

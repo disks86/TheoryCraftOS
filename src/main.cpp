@@ -2396,8 +2396,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #endif
     // The Wi-Fi adapters on the PCI and USB buses, by their IDs (WifiAdapterCatalog: Intel, Realtek, MediaTek, Qualcomm and Broadcom), listed in the boot log. Only IDs are
-    // read. Each one's chip driver is started too (identification, firmware from /firmware, as far as its family goes; nothing joins a network), except those whose values were never
-    // checked against anything (TCOS_WIFI_CHIPS_UNVERIFIED). None of them has run on a real adapter. The Intel 9000 series is left to its own driver (TCOS_INTEL_WIFI, below).
+    // read. Each one's chip driver is started too (identification, firmware from /firmware, as far as its family goes; nothing joins a network).
+    // None of them has run on a real adapter. The Intel 9000 series is left to its own driver (TCOS_INTEL_WIFI, below).
     hardware::DetectedWifiAdapter wifi_adapters[8];
     const uint32_t wifi_adapter_count = hardware::find_wifi_adapters(&pci, &usb, ArrayView<hardware::DetectedWifiAdapter>(wifi_adapters));
 #ifdef TCOS_WIFI_CHIPS
@@ -2411,12 +2411,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           .text(hardware::wifi_bus_name(m.bus)).text(" ").hex(m.vendor_id).text(":").hex(m.device_id).text(", driver family ").text(hardware::wifi_driver_family_name(m.family));
 #ifdef TCOS_WIFI_CHIPS
       if (m.family == hardware::WifiDriverFamily::IwlMvm9000 || !clock_ok || !paging_ok) continue;
-#ifndef TCOS_WIFI_CHIPS_UNVERIFIED
-      if (hardware::wifi_driver_unverified(m.family)) {
-        e.text("; not started: the driver's registers are unverified");
-        continue;
-      }
-#endif
       wifi_chips[i] = UniquePointer<hardware::WifiChipSlot>::make(shared_allocator, shared_allocator);
       if (!wifi_chips[i]) continue;
       hardware::WifiChipSlot::Inputs chip_inputs;

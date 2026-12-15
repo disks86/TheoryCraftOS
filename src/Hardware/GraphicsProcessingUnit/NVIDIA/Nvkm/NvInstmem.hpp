@@ -36,16 +36,21 @@ namespace nv {
 
 class PraminWindow final : public INvVramAccess {
  public:
-  // ---- Registers (confident: nv50_instmem_rd32_slow / wr32_slow) ----
+  // ---- Registers (checked against nouveau in Linux 7.2: nv50_instmem_set_bar0_window_addr, nv50_instobj_rd32_slow / wr32_slow, and
+  // g84_bar_flush, which nv50_instobj_release does after every batch of writes) ----
   static constexpr uint32_t kWindowBase = 0x001700;     // VRAM address >> 16 of the window's start (1 MiB aligned)
   static constexpr uint32_t kWindow = 0x700000;         // the window in BAR0
   static constexpr uint64_t kWindowBytes = 1u << 20;
+  static constexpr uint32_t kFlush = 0x070000;          // write 1, then bit 1 reads 1 while the write path drains (G84 on; G80's is 0x00330c, not driven here)
+  static constexpr uint32_t kFlushTimeoutUs = 2000000;
 
   PraminWindow(INvRegisters& regs, uint64_t vram_bytes, INvLock& lock) : regs_(regs), vram_bytes_(vram_bytes), lock_(lock) {}
 
   [[nodiscard]] bool read32(uint64_t vram_address, uint32_t* value) override;
   [[nodiscard]] bool write32(uint64_t vram_address, uint32_t value) override;
   [[nodiscard]] bool fill32(uint64_t vram_address, uint64_t bytes, uint32_t value) override;
+  // Waits until every write so far has reached VRAM; false on a timeout, or if the GPU no longer answers.
+  [[nodiscard]] bool flush_writes() override;
   // Someone else (the VBIOS, a resume) may have moved the window: program it again on the next access.
   void forget();
   uint32_t moves();

@@ -19,6 +19,8 @@
 // The NVIDIA card of the host tests that run the native driver's start (NvidiaNativeTest, NvidiaSecondaryGpuTest): an allocator that counts
 // what is live, BAR0 and BAR1 as host memory behind a fake PCI bus and register mapper, and the GPU context for it.
 #pragma once
+#include <sys/mman.h>
+#include <map>
 #include <stdint.h>
 #include <stdlib.h>
 #include <vector>
@@ -39,7 +41,24 @@ struct TestAllocator final : allocators::IAllocator {
     if (alignment < 64) alignment = 64;
     return aligned_alloc(alignment, (size + alignment - 1) / alignment * alignment);
   }
-  void deallocate(void* p) override { if (p) { --live; free(p); } }
+  // what the card reads by itself: in the low 2 GiB, like the kernel's DMA pool, so that the pointer is the bus address
+  std::map<void*, size_t> dma;
+  void* allocate_dma(uint64_t size, uint64_t) override {
+    const size_t rounded = (size + 4095) / 4096 * 4096;
+    void* p = mmap(nullptr, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED) return nullptr;
+    ++live;
+    dma[p] = rounded;
+    return p;
+  }
+  void deallocate(void* p) override {
+    if (!p) return;
+    --live;
+    const auto it = dma.find(p);
+    if (it == dma.end()) { free(p); return; }
+    munmap(p, it->second);
+    dma.erase(it);
+  }
 };
 
 // A card: BAR0 as host memory (writes counted by comparing with a copy), BAR1 as host memory.

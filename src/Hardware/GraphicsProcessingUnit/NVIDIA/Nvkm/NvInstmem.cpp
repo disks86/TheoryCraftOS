@@ -64,6 +64,18 @@ bool PraminWindow::fill32(uint64_t vram_address, uint64_t bytes, uint32_t value)
   return true;
 }
 
+bool PraminWindow::flush_writes() {
+  NvLockGuard guard(lock_);
+  regs_.write32(kFlush, 1);
+  for (uint32_t i = 0; i <= kFlushTimeoutUs; ++i) {
+    const uint32_t v = regs_.read32(kFlush);
+    if (v == 0xFFFFFFFFu) [[unlikely]] return false;
+    if (!(v & 2)) return true;
+    regs_.delay_us(1);
+  }
+  return false;
+}
+
 void PraminWindow::forget() {
   NvLockGuard guard(lock_);
   base_ = ~uint64_t{0};
@@ -150,7 +162,7 @@ bool NvInstmem::write32(uint64_t vram_address, uint32_t value) {
 
 bool NvInstmem::flush_writes() {
   NvLockGuard guard(lock_);
-  return bar_ ? bar_->flush_writes() : true;
+  return bar_ ? bar_->flush_writes() : pramin_.flush_writes();
 }
 
 bool NvInstmem::bar2_active() {

@@ -46,8 +46,9 @@ Firmware files go in `/firmware` under the relative names linux-firmware uses, s
 Every boot lists the adapters it finds in the boot log, then starts each one's chip driver and logs the outcome (`TCOS_WIFI_CHIPS`, on by default; none of
 these drivers has run on real hardware). The Intel 9000 series is left to `TCOS_INTEL_WIFI`.
 
-Realtek rtw88 and MediaTek MT7921/MT7922 are listed but not started (`wifi_driver_unverified`): their registers, and Realtek's power sequences, which switch
-supplies inside the chip, were written from memory of the Linux drivers and have not been compared with them. `-DTCOS_WIFI_CHIPS_UNVERIFIED=ON` starts them too.
+The register values of Realtek rtw88 (the power-on and power-off sequences, the eFuse's supply and access, the system setup before the firmware) and of MediaTek
+MT7921/MT7922 (address windows, WFDMA, MCU messages) were compared with the code and tables of the Linux 7.2 driver modules in December 2026 and corrected.
+`RealtekWifiTest` holds checksums of Linux's tables, and the chip model in `MediaTekWifiTest` is written with Linux's numbers instead of the driver's.
 
 ## Tests
 

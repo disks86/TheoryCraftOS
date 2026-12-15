@@ -16,14 +16,19 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Follows nouveau (MIT license): nvkm/subdev/devinit/gf100.c (gf100_devinit_preinit), tu102.c (tu102_devinit_wait), nv50.c and nv04.c
-// (the VGA CRTC heuristics: detect() does not do them, post() does), base.c (nvkm_devinit_preinit / _post), gm107.c (the display fuse),
-// gt215.c (its register filter), engine/disp/vga.c (nvkm_lockvgac), gm200.c (the PMU devinit: pmu_code/pmu_data/pmu_args/pmu_exec,
+// Follows nouveau (MIT license): nvkm/subdev/devinit/gf100.c (gf100_devinit_preinit), tu102.c (tu102_devinit_post), nv50.c and nv04.c
+// (the VGA CRTC heuristics: detect() does not do them, post() does), base.c (nvkm_devinit_preinit / _post), g84.c, g98.c, gt215.c and
+// mcp89.c (the display fuse of 0x00154c), gt215.c (its register filter), engine/disp/vga.c (nvkm_lockvgac), gm200.c (the PMU devinit: pmu_code/pmu_data/pmu_args/pmu_exec,
 // gm200_devinit_post/preos), bios/pmu.c (the BIT 'p' table), falcon/gm200.c and gp102.c (the falcon reset).
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDevinit.hpp"
 
 namespace hardware {
 namespace nv {
+
+namespace {
+// Hopper and Blackwell: nouveau's chipset tables (nv180, nv1a0 .. nv1b7) have no devinit, the FSP boots these.
+bool fsp_boot(const Chip& chip) { return chip.card_type == 0x180 || chip.card_type >= 0x1a0; }
+}  // namespace
 
 PostStatus NvDevinit::detect(INvRegisters& r, const Chip& chip) {
   PostStatus status;
@@ -34,6 +39,10 @@ PostStatus NvDevinit::detect(INvRegisters& r, const Chip& chip) {
   if (chip.tegra) {
     status.state = PostState::Posted;
     status.reason = "a Tegra GPU: the SoC's boot firmware brings it up";
+    return status;
+  }
+  if (fsp_boot(chip)) {
+    status.reason = "Hopper and Blackwell boot through their FSP: nouveau has no devinit for them";
     return status;
   }
   if (chip.card_type < 0xc0) {
@@ -49,8 +58,8 @@ PostStatus NvDevinit::detect(INvRegisters& r, const Chip& chip) {
   }
   status.state = (posted & kPostedBit) ? PostState::Posted : PostState::NotPosted;
   status.reason = status.state == PostState::Posted ? "devinit has run (0x2240c bit 1)"
-                                                    : "not POSTed (0x2240c bit 1 clear): no init-script interpreter yet, the GPU cannot be brought up";
-  if (chip.card_type >= 0x160) {
+                                                    : "not POSTed (0x2240c bit 1 clear)";
+  if (chip.card_type >= 0x160 && !fsp_boot(chip)) {
     status.devinit_complete_known = true;
     status.devinit_complete = (r.read32(kDevinitStatusTu102) & 1) && (r.read32(kDevinitDoneTu102) & 0xff) == 0xff;
   }
@@ -97,7 +106,7 @@ constexpr uint32_t kMailboxStart = 0x00005000, kMailboxDone = 0x00002000;
 constexpr uint32_t kScrubTimeoutUs = 10000;   // gm200_flcn_reset_wait_mem_scrubbing: 10 ms
 
 uint64_t round4(uint64_t n) { return (n + 3) & ~uint64_t{3}; }
-bool in_image(const NvBios& bios, uint64_t at, uint64_t len) { return at <= bios.data().size() && round4(len) <= bios.data().size() - at; }
+bool in_image(const NvBios& bios, uint64_t at, uint64_t len) { return bios.contains_words(at, len); }
 
 // The writes of the PMU path, traced like the interpreter's (NvInitAccess::Mmio) and counted.
 struct Falcon {
@@ -362,7 +371,7 @@ NvPmuAppStatus find_pmu_app(const NvBios& bios, uint8_t type, NvPmuApp* out) {
 
 namespace {
 
-// tu102_devinit_wait (nouveau) / wait_gfw_boot_completion (nova-core gfw.rs): nothing is written, FWSEC does the work.
+// tu102_devinit_post (nouveau) / wait_gfw_boot_completion (nova-core gfw.rs): nothing is written, FWSEC does the work.
 PostReport gfw_boot_wait(const PostInputs& in, PostReport& report) {
   INvRegisters& r = *in.registers;
   GfwBootReport& g = report.gfw;
@@ -432,6 +441,10 @@ PostReport NvDevinit::post(const PostInputs& in) {
     report.reason = "pre-Tesla devinit (VGA owner selection, nv04/nv10/nv20 memory init) is not implemented";
     return report;
   }
+  if (fsp_boot(chip)) {
+    report.reason = report.before.reason;
+    return report;
+  }
   if (chip.card_type >= 0x160) return gfw_boot_wait(in, report);
   if (report.before.state == PostState::Unknown && chip.card_type >= 0xc0) {
     // (0x2240c read all ones: the GPU is not answering)
@@ -474,26 +487,16 @@ PostReport NvDevinit::post(const PostInputs& in) {
     }
   }
 
-  // nvkm_devinit_preinit: unlock the extended VGA CRTC registers (nvkm_lockvgac(false); NV50+ use CR3f).
-  if (in.vga) {
-    trace_vga(in, 0x3f, 0x57);
-    if (!in.dry_run) in.vga->write_indexed(kCrtcIndex, 0x3f, 0x57);
-  }
-
-  // The preinit decision.
+  // The preinit decision (nvkm_devinit_preinit: before anything is written).
   bool needed = false;
   if (chip.card_type >= 0xc0) {
-    // gf100_devinit_preinit: 0x2240c bit 1 clear means not POSTed, unless the CRTC says the VBIOS did run (some miss the bit). Only with a
-    // display engine (gf100: 0x022500 bit 0, gm107: 0x021c04 bit 0 disables it).
+    // gf100_devinit_preinit: 0x2240c bit 1 clear means not POSTed. Nothing else is asked.
     needed = report.before.state == PostState::NotPosted;
-    if (needed && in.vga && !in.dry_run) {
-      const uint32_t fuse = r.read32(chip.chipset >= 0x110 ? 0x021c04 : 0x022500);
-      if (!(fuse & 1) && (read_crtc(*in.vga, 0x00) || read_crtc(*in.vga, 0x1a))) needed = false;
-    }
   } else {
-    // nv50_devinit_preinit: without a display engine, assume a secondary GPU that needs it; otherwise CR00 and CR1A both 0 mean the x86
-    // VBIOS never ran.
-    if (!chip.has_display) {
+    // nv50_devinit_preinit: without a display engine (never there, or fused off: the devinit's disable function, which G80's does not
+    // look for), assume a secondary GPU that needs it; otherwise CR00 and CR1A both 0 mean the x86 VBIOS never ran.
+    const bool fused_off = chip.chipset != 0x50 && !(r.read32(kUnitsG84) & kUnitsG84Display);
+    if (!chip.has_display || fused_off) {
       needed = true;
     } else if (in.vga && !in.dry_run) {
       needed = !read_crtc(*in.vga, 0x00) && !read_crtc(*in.vga, 0x1a);
@@ -505,6 +508,11 @@ PostReport NvDevinit::post(const PostInputs& in) {
     }
   }
   report.needed = needed;
+  // Then, POSTed or not, unlock the extended VGA CRTC registers (nvkm_lockvgac(false); NV50+ use CR3f).
+  if (in.vga) {
+    trace_vga(in, 0x3f, 0x57);
+    if (!in.dry_run) in.vga->write_indexed(kCrtcIndex, 0x3f, 0x57);
+  }
   if (!needed && !in.force) {
     report.outcome = PostOutcome::AlreadyPosted;
     report.reason = "the GPU was POSTed";

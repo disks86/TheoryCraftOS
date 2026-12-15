@@ -23,29 +23,34 @@ namespace nv {
 
 namespace {
 
-// ---- Entry layouts, from memory of nouveau's vmm*.c (no NVIDIA documentation at hand). ----
-// Aperture codes: VRAM 0, system coherent ("HOST") 2, system non-coherent ("NCOH") 3.
+// ---- Entry layouts, checked against nouveau in Linux 7.2 (the functions named). ----
+// Aperture codes: VRAM 0, system coherent ("HOST") 2, system non-coherent ("NCOH") 3 (gf100_vmm_aper).
 //
-// GP100 PTE   bit 0 valid, 2:1 aperture, 3 volatile, 5 privileged, 6 read-only, 63:56 kind, address >> 4 (bits 53:8 = PA >> 12)   confident
-// GP100 PDE   2:1 aperture (VRAM 1, HOST 2, NCOH 3; 0 = no table), 3 volatile (HOST), address >> 4                                  confident
-//             PD0 entries are 16 bytes: the big-page table first, the small-page table second                                         fairly sure
-// GF100 PTE   bit 0 valid, 1 privileged, 2 read-only, 32 volatile, 34:33 aperture, 43:36 kind, address >> 8                              confident
+// GP100 PTE   bit 0 valid, 2:1 aperture, 3 volatile, 5 privileged, 6 read-only, 63:56 kind, address >> 4 (gp100_vmm_valid)
+// GP100 PDE   2:1 aperture (VRAM 1, HOST 2, NCOH 3; 0 = no table), 3 volatile (HOST), address >> 4 (gp100_vmm_pd1_pde)
+//             PD0 entries are 16 bytes: the big-page table first, the small-page table second (gp100_vmm_pd0_pde)
+// GF100 PTE   bit 0 valid, 1 privileged, 2 read-only, 32 volatile, 34:33 aperture, 43:36 kind, address >> 8 (gf100_vmm_valid)
 // GF100 PDE   bits 1:0 big-PT target (VRAM 1, HOST 2, NCOH 3), 35 big volatile, 31:4 big-PT address >> 12;
-//             bits 33:32 small-PT target, 34 small volatile, 63:36 small-PT address >> 12 (pt->addr << 24)                              fairly sure (volatile bits unsure)
-// NV50 PTE    bit 0 valid, 3 read-only, 5:4 aperture, 6 privileged, 9:7 contiguous-block log2 (0 here), 46:40 kind, 39:12 address       fairly sure
-// NV50 PDE    bit 0 present, bit 1 small (4 KiB) pages, 3:2 target (VRAM 0, HOST 2, NCOH 3), 6:5 small-PT size (0 = full 1 MiB), 39:12   unsure
+//             bits 33:32 small-PT target, 34 small volatile, 63:36 small-PT address >> 12 (gf100_vmm_pgd_pde)
+// NV50 PTE    bit 0 valid, 3 read-only, 5:4 aperture, 6 privileged, 9:7 contiguous-block log2 (0 here), 46:40 kind, 39:12 address
+//             (nv50_vmm_valid)
+// NV50 PDE    bit 0 present, bit 1 small (4 KiB) pages, 3:2 target (VRAM 0, HOST 2, NCOH 3), 6:5 small-PT size (0 = full 1 MiB), 39:12
+//             (nv50_vmm_pgd_pde)
 // PDB         instance 0x200: bits 1:0 target (VRAM 0, HOST 2, NCOH 3), 2 volatile, 10 "version 2" (GP100+), 11 64 KiB big pages,
-//             63:12 address; 0x208 the VA limit - 1 (gf100_vmm_join_)                                                                fairly sure
-// GV100+      0x21c = 0, 0x298/0x29c subcontext valid mask, 0x2a0 + i * 0x10 the PDB of subcontext i (1 when unused), 0x2a8 + i*0x10 0   fairly sure
+//             63:12 address; 0x208 the VA limit - 1 (gf100_vmm_join_, gm200_vmm_join, gp100_vmm_join)
+// GV100+      0x21c = 0, 0x298/0x29c subcontext valid mask, 0x2a0 + i * 0x10 the PDB of subcontext i (1 when unused), 0x2a8 + i*0x10 0
+//             (gv100_vmm_join)
 //
 // ---- TLB invalidate (BAR0). ----
-// NV50        0x100c80 = engine << 16 | 1, wait for bit 0 to clear; engine 0 GR, 6 BAR (nv50_vmm_flush)                                unsure (engine ids)
+// NV50        0x100c80 = engine << 16 | 1, wait for bit 0 to clear; engine 0 GR, 6 BAR (nv50_vmm_flush)
 // GF100..GV100 wait 0x100c80 & 0x00ff0000 (free slots), 0x100cb8 = (PD >> 12) << 4 | target, (GP100+: 0x100cec = upper 32 bits),
-//             0x100cbc = 0x80000000 | type, wait 0x100c80 & 0x00008000. type: 1 PAGE_ALL, 4 HUB_ONLY, GP100+ (5 - depth) << 24     fairly sure
-// TU102, GA10x 0xb830a0 = PD >> 8, 0xb830a4 = upper bits, 0x100e68 = 0, 0xb830b0 = 0x80000000 | type, wait bit 31 to clear           fairly sure
+//             0x100cbc = 0x80000000 | type, wait 0x100c80 & 0x00008000. type: 1 for an engine's VMM, 5 for a BAR's (gf100_vmm_invalidate,
+//             gf100_vmm_flush, gp100_vmm_flush)
+// TU102, GA10x 0xb830a0 = PD >> 8, 0xb830a4 = 0, 0xb830b0 = 0x80000001, for a BAR 0x80000007, wait bit 31 to clear (tu102_vmm_flush). The
+//             upper half is 0 because the page directory is in VRAM, below 2^40.
 constexpr uint32_t kNv50Flush = 0x100c80;
 constexpr uint32_t kGfMmuCtrl = 0x100c80, kGfPdb = 0x100cb8, kGfTrigger = 0x100cbc, kGpPdbHi = 0x100cec;
-constexpr uint32_t kTuPdbLo = 0xb830a0, kTuPdbHi = 0xb830a4, kTuUnknown = 0x100e68, kTuTrigger = 0xb830b0;
+constexpr uint32_t kTuPdbLo = 0xb830a0, kTuPdbHi = 0xb830a4, kTuTrigger = 0xb830b0;
 
 uint64_t aperture(MemoryTarget t) {
   switch (t) {
@@ -180,20 +185,15 @@ bool NvTlb::invalidate(const GpuMemory& root, bool hub_only) {
       if (!poll(kGfMmuCtrl, 0x00FF0000, 0, false)) return false;
       const uint64_t addr = ((root.gpu_address >> 12) << 4) | target;
       regs_.write32(kGfPdb, static_cast<uint32_t>(addr));
-      uint32_t type = 1 | (hub_only ? 4 : 0);
-      if (chip_.family >= Family::Pascal) {
-        regs_.write32(kGpPdbHi, static_cast<uint32_t>(addr >> 32));
-        type |= 5u << 24;
-      }
-      regs_.write32(kGfTrigger, 0x80000000u | type);
+      if (chip_.family >= Family::Pascal) regs_.write32(kGpPdbHi, static_cast<uint32_t>(addr >> 32));
+      regs_.write32(kGfTrigger, hub_only ? 0x80000005u : 0x80000001u);
       return poll(kGfMmuCtrl, 0x00008000, 0, false);
     }
     case Family::Turing: case Family::Ampere: {   // (ga100_vmm.flush = tu102_vmm_flush)
       const uint64_t addr = root.gpu_address >> 8;
       regs_.write32(kTuPdbLo, static_cast<uint32_t>(addr));
       regs_.write32(kTuPdbHi, static_cast<uint32_t>(addr >> 32));
-      regs_.write32(kTuUnknown, 0);
-      regs_.write32(kTuTrigger, 0x80000000u | 5u << 24 | 1 | (hub_only ? 4 : 0));
+      regs_.write32(kTuTrigger, hub_only ? 0x80000007u : 0x80000001u);
       return poll(kTuTrigger, 0x80000000u, 0, true);
     }
     default: return false;

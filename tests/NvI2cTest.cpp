@@ -33,6 +33,7 @@
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvAux.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvClk.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBoardInitHooks.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvGpio.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvI2c.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvI2cEdid.hpp"
@@ -232,8 +233,7 @@ struct AuxEngine {
     }
     if (off == 0x28) {
       uint32_t v = status & ~0x10000000u;
-      const bool flag = gm200 ? sink_present : !sink_present;
-      return v | (flag ? 0x10000000u : 0u);
+      return v | (sink_present ? 0x10000000u : 0u);      // on every family (g94_i2c_aux_xfer, gm200_i2c_aux_xfer)
     }
     return other[(off / 4) & 15];
   }
@@ -402,7 +402,11 @@ static GpioEntry gpio_entry(uint8_t line, uint8_t function, uint8_t log0, uint8_
 static void test_gpio_variants() {
   CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0x50)) == NvGpio::Variant::Nv50);
   CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0x92)) == NvGpio::Variant::Nv50);
-  CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0xa0)) == NvGpio::Variant::Nv50);
+  CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0xa0)) == NvGpio::Variant::G94);   // (nouveau's nva0_chipset: g94_gpio with nv50_i2c)
+  CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0x94)) == NvGpio::Variant::G94);
+  CHECK(NvGpio::variant_for(chip_of(Family::Fermi, 0xd7)) == NvGpio::Variant::Gf119);
+  CHECK(NvGpio::variant_for(chip_of(Family::Ampere, 0x170)) == NvGpio::Variant::Gk104);
+  CHECK(NvGpio::variant_for(chip_of(Family::Ada, 0x192)) == NvGpio::Variant::None);   // the GSP's
   CHECK(NvGpio::variant_for(chip_of(Family::Tesla, 0x96)) == NvGpio::Variant::G94);
   CHECK(NvGpio::variant_for(chip_of(Family::Fermi, 0xc0)) == NvGpio::Variant::G94);
   CHECK(NvGpio::variant_for(chip_of(Family::Fermi, 0xd9)) == NvGpio::Variant::Gf119);
@@ -455,6 +459,17 @@ static void test_gpio_nv50() {
   // voltage ID: line 12 high, 13 low -> 1
   m.external[13] = false;
   CHECK(g.voltage_id().value() == 1);
+  {
+    // all eight tags of nouveau's volt/gpio.c; every line driven, the odd bits high
+    static const uint8_t kTags[8] = {0x04, 0x05, 0x06, 0x1a, 0x73, 0x74, 0x75, 0x76};
+    BoardInfo vb;
+    Model vm;
+    vm.nv50_gpio = true;
+    vm.regs[0x00e104] = 0x10101010;
+    for (uint8_t i = 0; i < 8; ++i) vb.gpio[vb.gpio_count++] = gpio_entry(i, kTags[i], 0, 1);
+    NvGpio vg(vm, chip_of(Family::Tesla, 0x84), vb);
+    CHECK(vg.voltage_id().value() == 0xaa);
+  }
   // interrupts: 0x00e050 enable, 0x00e054 status; bits 15:0 rising, 31:16 falling
   CHECK(g.watch(0x51));
   CHECK(m.get(0x00e050) == ((1u << 7) | (1u << 23)));
@@ -531,6 +546,78 @@ static void test_gpio_gf119_family(Family family, uint32_t chipset, bool ga102, 
   (void)en0;
 }
 
+static GpioEntry gpio_entry_raw(uint8_t line, uint8_t function, uint8_t log0, uint8_t log1, uint32_t rest) {
+  GpioEntry e = gpio_entry(line, function, log0, log1);
+  e.raw = line | uint32_t{function} << 8 | rest;
+  return e;
+}
+
+// nv50_gpio_reset, gf119_gpio_reset, ga102_gpio_reset of Linux 7.2: the numbers are theirs
+static void test_gpio_reset() {
+  {
+    Model m;
+    m.nv50_gpio = true;
+    // bit 24: the default state, bit 25 and 26: the two function select bits
+    BoardInfo b = board_with_gpio({gpio_entry_raw(5, 0x04, 0x2, 0x3, 1u << 24 | 1u << 25), gpio_entry_raw(19, 0x09, 0x2, 0x3, 1u << 26), gpio_entry_raw(7, 0xff, 2, 3, 1u << 24),
+                                   gpio_entry(6, 0x05, 2, 3)});
+    m.regs[0x00e100] = 0xffffffff;
+    NvGpio g(m, chip_of(Family::Tesla, 0x96), b);
+    CHECK(g.reset());
+    CHECK(((m.get(0x00e104) >> 20) & 3) == 1 && (m.get(0x00e104) & ~(0xfu << 20)) == 0);      // line 5 driven high, the unused line 7 and the one without raw data not touched
+    CHECK(m.get(0x00e100) == 0xffdfffffu);                                                    // bit 5 set, bit 21 clear
+    CHECK(((m.get(0x00e280) >> 12) & 3) == 0 && m.write_log.count(0x00e280) == 1 && m.get(0x00e28c) == 1u << 19);
+    Model one;
+    NvGpio h(one, chip_of(Family::Tesla, 0x96), b);
+    CHECK(h.reset(0x09) && one.write_log.count(0x00e104) == 0 && one.write_log.count(0x00e280) == 1);
+    CHECK(!h.reset(0x33));
+    Model small;                                // 16 lines only
+    NvGpio s16(small, chip_of(Family::Tesla, 0x84), b);
+    CHECK(!s16.reset(0x09) && small.writes_count == 0);
+  }
+  for (const bool ga102 : {false, true}) {
+    Model m;
+    m.gf119_gpio = true;
+    m.ga102 = ga102;
+    const uint32_t base = ga102 ? 0x021200 : 0x00d610;
+    // bit 7: the default state, bits 23:16 the function select, bits 28:24 the input select (one based)
+    BoardInfo b = board_with_gpio({gpio_entry_raw(3, 0x09, 0x2, 0x3, 1u << 7 | 0x5cu << 16), gpio_entry_raw(17, 0x3d, 0, 1, 0x40u << 16 | 5u << 24), gpio_entry_raw(40, 0x10, 2, 3, 1u << 7)});
+    m.regs[base + 12] = 0xabcd00ff;
+    m.regs[0x00d750] = 0x12345678;
+    NvGpio g(m, ga102 ? chip_of(Family::Ampere, 0x172) : chip_of(Family::Kepler, 0xe4), b);
+    CHECK(g.reset());
+    CHECK(m.get(base + 12) == 0xabcd105cu);
+    CHECK(m.get(base + 17 * 4) == 0x2040u && m.get(0x00d750) == 0x12345611u);
+    CHECK(m.write_log.count(base + 40 * 4) == 0);          // no such line
+  }
+  Model none;
+  BoardInfo b = board_with_gpio({gpio_entry_raw(3, 0x09, 2, 3, 0)});
+  CHECK(!NvGpio(none, chip_of(Family::Ada, 0x192), b).reset() && none.writes_count == 0);
+}
+
+static void test_board_init_hooks() {
+  Model m;
+  BoardInfo b = board_with_gpio({gpio_entry_raw(3, 0x09, 2, 3, 1u << 7)});
+  b.i2c_count = 3;
+  b.i2c[0].type = I2cPortType::NvioBit;
+  b.i2c[0].drive = 1;
+  b.i2c[1].type = I2cPortType::NvioAux;
+  b.i2c[1].aux = 2;
+  b.i2c[2].type = I2cPortType::NvioBit;
+  b.i2c[2].drive = 4;
+  b.i2c_default[0] = 2;
+  b.i2c_default[1] = 9;                                    // (a table that names a port it does not have)
+  NvBoardInitHooks hooks(m, chip_of(Family::Kepler, 0xe4), b);
+  II2cBus* bus = hooks.i2c_bus(0);
+  CHECK(bus && static_cast<NvI2cBus*>(bus)->bus_register() == 0x00d034);
+  bus = hooks.i2c_bus(kInitI2cPrimary);
+  CHECK(bus && static_cast<NvI2cBus*>(bus)->bus_register() == 0x00d094);
+  CHECK(!hooks.i2c_bus(kInitI2cSecondary) && !hooks.i2c_bus(1) && !hooks.i2c_bus(0x55));
+  CHECK(hooks.aux_channel(1) && !hooks.aux_channel(0) && !hooks.aux_channel(0xff));
+  CHECK(hooks.gpio_reset(kInitGpioAll) && (m.get(0x00d61c) & 0x1000) && !hooks.gpio_reset(0x33));
+  NvBoardInitHooks gf117(m, chip_of(Family::Fermi, 0xd7), b);
+  CHECK(gf117.i2c_bus(0) && !gf117.aux_channel(1));
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // I2C
 
@@ -544,9 +631,13 @@ static void test_i2c_registers() {
   CHECK(i2c_variant_for(chip_of(Family::Maxwell, 0x124)) == I2cVariant::Gm200);
   CHECK(i2c_variant_for(chip_of(Family::Ampere, 0x172)) == I2cVariant::Gm200);
   CHECK(i2c_variant_for(chip_of(Family::Nv40, 0x40)) == I2cVariant::None);
+  CHECK(i2c_variant_for(chip_of(Family::Tesla, 0xa0)) == I2cVariant::Nv50);
+  CHECK(i2c_variant_for(chip_of(Family::Maxwell, 0x120)) == I2cVariant::Gm200);
+  CHECK(i2c_variant_for(chip_of(Family::Ada, 0x192)) == I2cVariant::None);
   Model m;
-  CHECK(NvI2cBus(m, I2cVariant::Nv50, 0).bus_register() == 0x00e138);
-  CHECK(NvI2cBus(m, I2cVariant::Nv50, 3).bus_register() == 0x00e180);
+  // nv50_i2c_bus_new's table
+  static const uint32_t kBuses[10] = {0x00e138, 0x00e150, 0x00e168, 0x00e180, 0x00e254, 0x00e274, 0x00e764, 0x00e780, 0x00e79c, 0x00e7b8};
+  for (uint8_t i = 0; i < 10; ++i) CHECK(NvI2cBus(m, I2cVariant::Nv50, i).bus_register() == kBuses[i]);
   CHECK(NvI2cBus(m, I2cVariant::Nv50, 9).bus_register() == 0x00e7b8);
   CHECK(!NvI2cBus(m, I2cVariant::Nv50, 10).valid());
   CHECK(NvI2cBus(m, I2cVariant::Gf119, 2).bus_register() == 0x00d054);
@@ -565,7 +656,12 @@ static void test_i2c_registers() {
   CHECK(set_pad_mode(m, I2cVariant::Gm200, 2, PadMode::Off));
   CHECK((m.get(0x00d97c + 0xa0) & 1) == 1);
   CHECK(!set_pad_mode(m, I2cVariant::Nv50, 0, PadMode::I2c));
-  CHECK(!set_pad_mode(m, I2cVariant::Gm200, kMaxHybridPads, PadMode::I2c));
+  // no pad past the chip's AUX channels (4, or 8 from GM200 on): 0x00e500 + 10 * 0x50 is SPPLL1's control register
+  const uint64_t before = m.writes_count;
+  CHECK(!set_pad_mode(m, I2cVariant::Gm200, 8, PadMode::I2c));
+  CHECK(!set_pad_mode(m, I2cVariant::G94, 4, PadMode::I2c) && !set_pad_mode(m, I2cVariant::Gf119, 10, PadMode::I2c));
+  CHECK(m.writes_count == before);
+  CHECK(set_pad_mode(m, I2cVariant::Gm200, 7, PadMode::I2c) && set_pad_mode(m, I2cVariant::G94, 3, PadMode::I2c));
 }
 
 static void test_i2c_edid(I2cVariant variant, uint8_t drive, uint32_t reg, bool gf119, uint8_t pad) {
@@ -599,6 +695,7 @@ static void test_i2c_edid(I2cVariant variant, uint8_t drive, uint32_t reg, bool 
   if (pad != kNoPad) {
     const uint32_t mode = variant == I2cVariant::Gm200 ? 0x00d970 : 0x00e500;
     CHECK((m.get(mode + pad * 0x50) & 0xc003) == 0xc001);
+    CHECK((m.get(mode + 0xc + pad * 0x50) & 1) == 1);   // powered down when the transfer is over (nvkm_i2c_pad_release)
   }
 }
 
@@ -746,6 +843,7 @@ static void test_aux_basic(I2cVariant variant, uint8_t channel, uint32_t base, b
   // a DPCD that parses: DP 1.2, HBR2, 4 lanes, enhanced framing, TPS3
   a.dpcd[0] = 0x12; a.dpcd[1] = 0x14; a.dpcd[2] = 0xc4; a.dpcd[3] = 0x01; a.dpcd[4] = 0; a.dpcd[5] = 0; a.dpcd[6] = 0x01; a.dpcd[7] = 0;
   m.aux.push_back(&a);
+  m.regs[0] = 0x0f0000a1;           // PMC_BOOT_0 of a GK110: the first chip with the automatic DPCD polling (gk110_aux_autodpcd)
   NvAuxChannel aux(m, variant, channel);
   CHECK(aux.valid());
   // a native read of 20 bytes: two transactions (16 + 4)
@@ -760,7 +858,19 @@ static void test_aux_basic(I2cVariant variant, uint8_t channel, uint32_t base, b
   CHECK((a.ctrl & (gm200 ? 0x00700000u : 0x00300000u)) == 0);
   const uint32_t pad_mode = gm200 ? 0x00d970 : 0x00e500;
   CHECK((m.get(pad_mode + channel * 0x50) & 0xc003) == 0x0002);
-  if (variant != I2cVariant::G94) CHECK((a.read(base + 0x38) & 0x10000) == 0x10000);   // the automatic DPCD polling back on
+  // the automatic DPCD polling: back on where the chip has it (gk110_aux_autodpcd, gm200_aux_autodpcd), never touched on G94
+  CHECK((a.read(base + 0x38) & 0x10000) == (variant == I2cVariant::G94 ? 0u : 0x10000u));
+  if (variant == I2cVariant::Gf119) {
+    // nouveau's gf119_i2c, gf117_i2c and gk104_i2c have no autodpcd; gk110_i2c (GK110 to GM108) does
+    const struct { uint32_t boot0; bool has; } chips[] = {{0x0d9000a1, false}, {0x0e4000a1, false}, {0x0f0000a1, true}, {0x108000a1, true}, {0x117000a2, true}};
+    for (const auto& c : chips) {
+      m.regs[0x000000] = c.boot0;
+      a.other[(0x38 / 4) & 15] = 0;
+      NvAuxChannel of_chip(m, variant, channel);
+      CHECK(of_chip.dpcd_read(0x100, ByteView(buf, 1)) && (a.read(base + 0x38) & 0x10000) == (c.has ? 0x10000u : 0u));
+    }
+    a.requests.clear();
+  }
   // the shared DPCD parser
   Dpcd::Capabilities caps;
   CHECK(Dpcd::read_capabilities(aux, false, &caps));
@@ -789,6 +899,18 @@ static void test_aux_basic(I2cVariant variant, uint8_t channel, uint32_t base, b
   if (variant == I2cVariant::G94) CHECK(bare == 0);   // G94 cannot send address-only requests
   else CHECK(bare > 0);
   CHECK(segment == 1);
+}
+
+static void test_aux_no_autodpcd() {
+  Model m;
+  m.regs[0] = 0x0e4000a1;           // GK104: nouveau knows no such register there
+  AuxEngine a;
+  a.base = 0x00e4c0;
+  a.dpcd[0] = 0x12;
+  m.aux.push_back(&a);
+  NvAuxChannel aux(m, I2cVariant::Gf119, 0);
+  uint8_t byte = 0;
+  CHECK(aux.dpcd_read(0, ByteView(&byte, 1)) && byte == 0x12 && a.read(0x00e4f8) == 0);
 }
 
 static void test_aux_faults(I2cVariant variant, uint32_t base, bool gm200) {
@@ -967,6 +1089,15 @@ static void test_connector_edid() {
   CHECK(edid.size() == 128 && parse_edid(edid.view(), &info) && info.product_code == 0x5634);
   CHECK((m.get(0x00e500 + 0x50) & 0xc003) == 0xc001);   // the hybrid pad switched to I2C for the DDC read
   CHECK(read_connector_edid(m, chip, b, 3, &edid) == EdidSource::None);
+  // GF117: the buses of GF119, but no AUX channels and no hybrid pads
+  {
+    const uint32_t pad = m.get(0x00e550), power = m.get(0x00e55c);
+    m.regs[0x00e550] = 0x1234; m.regs[0x00e55c] = 0;
+    CHECK(read_connector_edid(m, chip_of(Family::Fermi, 0xd7), b, 2, &edid) == EdidSource::Ddc);
+    CHECK(read_connector_edid(m, chip_of(Family::Fermi, 0xd7), b, 1, &edid) == EdidSource::None);
+    CHECK(m.get(0x00e550) == 0x1234 && m.get(0x00e55c) == 0);
+    m.regs[0x00e550] = pad; m.regs[0x00e55c] = power;
+  }
   // nothing on connector 0's bus
   hdmi.present = false;
   CHECK(read_connector_edid(m, chip, b, 0, &edid) == EdidSource::None);
@@ -1057,11 +1188,11 @@ static void test_temperature_per_family() {
     CHECK((m.get(0x020010) & 0x40000000) == 0);
     CHECK(t.temperature_millicelsius().value() == 62000);
   }
-  // Pascal / Turing / Ampere: 0x020460
-  for (Family f : {Family::Pascal, Family::Turing, Family::Ampere}) {
+  // Pascal / Volta / Turing: 0x020460
+  for (const Chip& chip : {chip_of(Family::Pascal, 0x134), chip_of(Family::Volta, 0x140), chip_of(Family::Turing, 0x164)}) {
     Model m;
-    NvGpio g(m, chip_of(f, 0x134), b);
-    NvTherm t(m, chip_of(f, 0x134), g);
+    NvGpio g(m, chip, b);
+    NvTherm t(m, chip, g);
     m.regs[0x020460] = 0x20000000 | (55u << 8) | (8u << 3);
     CHECK(t.initialize());
     CHECK(t.temperature_millicelsius().value() == 55250);
@@ -1069,12 +1200,14 @@ static void test_temperature_per_family() {
     CHECK(!t.temperature_millicelsius().has_value());
     CHECK(!t.has_pwm());
   }
-  // a chip without a sensor here
-  {
+  // chips without a sensor here: NV40, and Ampere on (no therm in nouveau): nothing read as a temperature, nothing written
+  for (const Chip& chip : {chip_of(Family::Nv40, 0x40), chip_of(Family::Ampere, 0x172), chip_of(Family::Ada, 0x192)}) {
     Model m;
-    NvGpio g(m, chip_of(Family::Nv40, 0x40), b);
-    NvTherm t(m, chip_of(Family::Nv40, 0x40), g);
+    m.regs[0x020460] = 0x20000000 | (55u << 8);
+    NvGpio g(m, chip, b);
+    NvTherm t(m, chip, g);
     CHECK(!t.initialize());
+    CHECK(m.writes_count == 0);
     CHECK(!t.temperature_millicelsius().has_value());
   }
 }
@@ -1105,7 +1238,7 @@ static void test_fan_tach() {
     Model m;
     m.gf119_gpio = true;
     m.regs[0x101000] = 0x00400040;
-    BoardInfo b = board_with_gpio({gpio_entry(9, gpio_function::kFanSenseAlt, 0, 1)});
+    BoardInfo b = board_with_gpio({gpio_entry(9, 0x3d, 0, 1)});
     NvGpio g(m, chip_of(Family::Kepler, 0xe4), b);
     NvTherm t(m, chip_of(Family::Kepler, 0xe4), g);
     CHECK(t.initialize());
@@ -1135,6 +1268,16 @@ static void test_fan_tach() {
     m.timer_ns = 0;
     const Optional<uint32_t> stuck = t.fan_rpm();
     CHECK(!stuck.has_value() || stuck.value() == 0);
+  }
+  // MCP77/MCP79 (numbered above GT215, but G84's therm) and GM200 (gm200_therm) have no counter to start
+  for (const Chip& chip : {chip_of(Family::Tesla, 0xaa), chip_of(Family::Tesla, 0xac), chip_of(Family::Maxwell, 0x124)}) {
+    Model m;
+    BoardInfo b = board_with_gpio({gpio_entry(9, 0x3d, 0, 1), gpio_entry(4, 0x09, 0, 1)});
+    NvGpio g(m, chip, b);
+    NvTherm t(m, chip, g);
+    CHECK(t.initialize());
+    CHECK(m.write_log.count(0x00e720) == 0 && m.write_log.count(0x00e724) == 0 && m.write_log.count(0x00d79c) == 0);
+    if (chip.family == Family::Maxwell) CHECK(!t.has_pwm() && !t.set_pwm_duty(200));
   }
   // no fan sense on the board
   {
@@ -1173,7 +1316,9 @@ static void test_pwm() {
     m.regs[0x00e11c] = 200;
     m.regs[0x00e120] = 0x80000000 | 50;
     CHECK(t.initialize());
-    CHECK(t.has_pwm());
+    CHECK(t.has_pwm() && t.can_set_pwm());
+    CHECK(t.restore_firmware_pwm());   // nothing was set: nothing is written
+    CHECK(m.write_log.count(0x00e11c) == 0 && m.write_log.count(0x00e120) == 0 && m.write_log.count(0x00e100) == 0);
     PwmState s = t.pwm().value();
     CHECK(s.duty == 63 && s.mode == PwmMode::Automatic);
     CHECK(t.set_pwm_duty(255));
@@ -1213,38 +1358,34 @@ static void test_pwm() {
     m.regs[0x00e120] = 250;     // inverted: 75 % on
     CHECK(t.initialize());
     CHECK(t.pwm().value().duty == 191);
-    CHECK(t.set_pwm_duty(0));
-    CHECK(m.get(0x00e120) == (0x80000000u | 1000));
-    CHECK(t.restore_firmware_pwm());
-    CHECK(m.get(0x00e120) == (0x80000000u | 250));
-    // the PTHERM unit: 13-bit fields, the high bits of the divider kept, commit bit 30
+    // read only: the PMU firmware runs the fan from Fermi on (nvkm_pmu_fan_controlled)
+    CHECK(!t.can_set_pwm() && !t.set_pwm_duty(0) && t.restore_firmware_pwm());
+    CHECK(m.get(0x00e11c) == 1000 && m.get(0x00e120) == 250 && m.get(0x00d620) == (0x40 | 0x19));
+    // the PTHERM unit: 13-bit fields
     m.regs[0x00d610 + 16] = 0x1e;
     m.regs[0x0200d8] = 0xabc00000 | 0x800;
     m.regs[0x0200dc] = 0x400;
     CHECK(t.initialize());
     CHECK(t.pwm().value().duty == 127);
-    CHECK(t.set_pwm_duty(255));
-    CHECK(m.get(0x0200d8) == (0xabc00000u | 0x800) && m.get(0x0200dc) == 0x40000000u);
+    CHECK(!t.set_pwm_duty(255));
+    CHECK(m.get(0x0200d8) == (0xabc00000u | 0x800) && m.get(0x0200dc) == 0x400);
     m.regs[0x00d610 + 16] = 0x80 | 0x19;    // a mode nouveau does not know
     CHECK(!t.initialize() || !t.has_pwm());
     CHECK(!t.has_pwm());
   }
-  // GM107: 0x10eb10 + 4 * line, hardwired
+  // GM107: read at 0x10eb20/0x10eb24 whatever the line (gm107_fan_pwm_get), hardwired
   {
     Model m;
     m.gf119_gpio = true;
-    BoardInfo b = board_with_gpio({gpio_entry(4, gpio_function::kFan, 0, 1)});
+    BoardInfo b = board_with_gpio({gpio_entry(6, 0x09, 0, 1)});
     NvGpio g(m, chip_of(Family::Maxwell, 0x117), b);
     NvTherm t(m, chip_of(Family::Maxwell, 0x117), g);
     m.regs[0x10eb20] = 0xe000 | 0x100;
     m.regs[0x10eb24] = 0x80;
     CHECK(t.initialize());
     CHECK(t.pwm().value().duty == 127);
-    CHECK(t.set_pwm_duty(255));
-    CHECK(m.get(0x10eb20) == (0xe000u | 0x100) && m.get(0x10eb24) == (0x80000000u | 0x100));
-    // a divider of zero: no frequency to set a duty with (the saved one is used while there is one)
-    m.regs[0x10eb20] = 0;
-    CHECK(t.set_pwm_duty(10));
+    CHECK(!t.set_pwm_duty(255));
+    for (uint32_t r = 0x10eb10; r < 0x10eb30; r += 4) CHECK(m.write_log.count(r) == 0);
     m.regs[0x10eb20] = 0;
     CHECK(t.initialize());
     CHECK(!t.pwm().has_value());
@@ -1254,16 +1395,16 @@ static void test_pwm() {
 
 static void test_monitor() {
   Model m;
-  m.gf119_gpio = true;
+  m.nv50_gpio = true;
   m.regs[0x101000] = 0x00400000;
   BoardInfo b = board_with_gpio({gpio_entry(4, gpio_function::kFan, 0, 1), gpio_entry(9, gpio_function::kFanSense, 0, 1)});
-  const Chip chip = chip_of(Family::Kepler, 0xe7);
+  const Chip chip = chip_of(Family::Tesla, 0xa3);
   NvGpio g(m, chip, b);
   NvThermMonitor mon(m, chip, g);
   CHECK(mon.channel_count(MonitorChannel::Temperature) == 0);   // nothing before initialize()
-  m.regs[0x0212a8] = 1;
+  m.regs[0x0211a8] = 1;
   m.regs[0x020400] = 48;
-  m.regs[0x00d610 + 16] = 0x40 | 0x1c;   // unit 0
+  m.regs[0x00e100] = 1u << 4;   // line 4: unit 0, on
   m.regs[0x00e114] = 100;
   m.regs[0x00e118] = 40;
   CHECK(mon.initialize());
@@ -1291,6 +1432,19 @@ static void test_monitor() {
   CHECK(mon.set_pwm_duty(0, 10));
   mon.shutdown();
   CHECK(m.get(0x00e118) == (0x80000000u | 40));   // the firmware's setting back at shutdown
+  // Kepler: shown, never written
+  Model k;
+  k.gf119_gpio = true;
+  k.regs[0x00d620] = 0x40 | 0x1c;
+  k.regs[0x00e114] = 100;
+  k.regs[0x00e118] = 40;
+  const Chip kepler = chip_of(Family::Kepler, 0xe7);
+  NvGpio kg(k, kepler, b);
+  NvThermMonitor kmon(k, kepler, kg);
+  CHECK(kmon.initialize() && kmon.pwm(0).value().duty == 102);
+  CHECK(!kmon.set_pwm_duty(0, 200) && !kmon.set_pwm_mode(0, PwmMode::Manual) && kmon.set_pwm_mode(0, PwmMode::Automatic));
+  kmon.shutdown();
+  CHECK(k.write_log.count(0x00e114) == 0 && k.write_log.count(0x00e118) == 0 && k.write_log.count(0x00d620) == 0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -1349,6 +1503,16 @@ static void test_clocks() {
     m.regs[0x1373f0] = 0;
     m.regs[0x137300] = 0;   // the divider path from the crystal
     CHECK(clk.read_khz(ClockDomain::Memory).value() == 27000);
+    // gf100.c's read_div: the divider of SPPLL1 (source bit 8) is in bits 13:8, SPPLL0's in bits 5:0; and from the fourth divider of a block on,
+    // the source is not divided
+    m.regs[0x00e800] = 1; m.regs[0x00e804] = (40u << 8) | 1;                // 1080 MHz
+    m.regs[0x00e820] = 1; m.regs[0x00e824] = (20u << 8) | 1;                // 540 MHz
+    m.regs[0x137160] = 0x103; m.regs[0x1371d0] = 0x80000000 | (2u << 8) | 4;
+    CHECK(clk.read_khz(ClockDomain::Core).value() == 270000);
+    m.regs[0x137160] = 0x003;
+    CHECK(clk.read_khz(ClockDomain::Core).value() == 360000);
+    m.regs[0x13717c] = 0x003; m.regs[0x1371ec] = 0x80000000 | 4;
+    CHECK(clk.read_khz(ClockDomain::Hub06).value() == 1080000);
   }
   // no clock tree here
   {
@@ -1431,6 +1595,8 @@ static void test_threads() {
 
 int main() {
   test_gpio_variants();
+  test_gpio_reset();
+  test_board_init_hooks();
   test_gpio_nv50();
   test_gpio_g94_second_bank();
   test_gpio_gf119_family(Family::Fermi, 0xd9, false, 0x00e054, 0x00e050, 0x00e074, 0x00e070);
@@ -1442,6 +1608,7 @@ int main() {
   test_i2c_edid(I2cVariant::Gf119, 2, 0x00d054, true, 1);
   test_i2c_edid(I2cVariant::Gm200, 5, 0x00d0b4, true, 3);
   test_i2c_faults();
+  test_aux_no_autodpcd();
   test_aux_basic(I2cVariant::G94, 1, 0x00e4c0 + 0x50, false);
   test_aux_basic(I2cVariant::Gf119, 0, 0x00e4c0, false);
   test_aux_basic(I2cVariant::Gm200, 2, 0x00d930 + 0xa0, true);

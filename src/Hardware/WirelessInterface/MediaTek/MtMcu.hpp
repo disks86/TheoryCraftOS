@@ -29,7 +29,7 @@
 //   (mt7921_mcu_parse_response reads it at offset sizeof(rxd) - 4 = 32).
 //
 // Only the commands of the firmware download are here (PATCH_SEM_CONTROL, PATCH_START_REQ / TARGET_ADDRESS_LEN_REQ, FW_SCATTER, PATCH_FINISH_REQ, FW_START_REQ).
-// Unverified against a chip: the bit positions were transcribed from the Linux headers; no real MT7921 has been driven with them.
+// Checked against the code of Linux 7.2's mt76-connac-lib (mt76_connac2_mcu_fill_message and the senders) and mt7921-common; no real MT7921 has been driven with them.
 #pragma once
 #include <stdint.h>
 #include "Utility/ArrayView.hpp"
@@ -38,14 +38,14 @@ namespace hardware {
 
 namespace mt_mcu {
 // MCU_CMD_* (legacy command ids)
-constexpr uint8_t kTargetAddressLenReq = 0x01, kFwStartReq = 0x02, kPatchStartReq = 0x05, kPatchFinishReq = 0x07, kPatchSemControl = 0x10, kFwScatter = 0xEE,
+constexpr uint8_t kTargetAddressLenReq = 0x01, kFwStartReq = 0x02, kNicPowerControl = 0x04, kPatchStartReq = 0x05, kPatchFinishReq = 0x07, kPatchSemControl = 0x10, kFwScatter = 0xEE,
                   kRestartDlReq = 0xEF;
 constexpr uint32_t kTxdBytes = 32;              // txd[8]
 constexpr uint32_t kHeaderBytes = 64;           // struct mt76_connac2_mcu_txd, txd[8] included
 constexpr uint32_t kUniHeaderBytes = 48;        // struct mt76_connac2_mcu_uni_txd
 constexpr uint32_t kEventHeaderBytes = 36;      // struct mt76_connac2_mcu_rxd
 constexpr uint8_t kPacketId = 0xA0;             // MCU_PKT_ID
-constexpr uint8_t kQueryQuery = 0, kQuerySet = 1, kQueryNa = 2;      // MCU_Q_*
+constexpr uint8_t kQueryQuery = 0, kQuerySet = 1, kQueryNa = 3;      // MCU_Q_*
 constexpr uint8_t kS2dH2n = 0, kS2dC2n = 1, kS2dH2c = 2, kS2dH2cn = 3;  // MCU_S2D_*
 constexpr uint8_t kUniExtAck = 0x07;            // MCU_CMD_UNI_EXT_ACK = ACK | UNI | QUERY
 // txd[0] / txd[1] fields

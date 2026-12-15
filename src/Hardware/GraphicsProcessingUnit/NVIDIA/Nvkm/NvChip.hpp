@@ -17,7 +17,7 @@
  */
 
 // Which NVIDIA chip this is, for every generation nouveau knows (nvkm/engine/device/base.c: nv04 to Blackwell), from NV_PMC_BOOT_0 (and
-// NV_PMC_BOOT_42 from Turing on). The family decides which implementation of each subsystem runs, exactly as nouveau's per-chip function
+// NV_PMC_BOOT_42 from Turing on, as Linux's nova-core driver reads it; nouveau uses BOOT_0 alone). The family decides which implementation of each subsystem runs, exactly as nouveau's per-chip function
 // tables do; `chipset` is the number nouveau names chips by (0x50 = G80, 0xc0 = GF100, 0xe4 = GK104, 0x117 = GM107, 0x132 = GP102,
 // 0x162 = TU104, 0x172 = GA102, 0x192 = AD102, 0x1b2 = GB202).
 #pragma once
@@ -56,7 +56,7 @@ struct Chip {
   bool tegra = false;               // a Tegra GPU (GK20A, GM20B, GP10B): no PCI, no VBIOS, its display is the SoC's
   bool has_display = true;          // nouveau's table gives the chip a display engine (not GP100's sibling GA100, GH100, GB100, the Tegras)
   uint16_t card_type = 0;           // nouveau's card_type: 0x04, 0x10, 0x11 (NV11-style NV1x), 0x20, 0x30, 0x40, 0x50, 0xc0, 0xe0, 0x110, 0x130, 0x140,
-                                    // 0x160, 0x170, 0x180, 0x190, 0x1a0 (0 unknown). The shadow and DCB code branch on it as nouveau does.
+                                    // 0x160, 0x170, 0x180, 0x190, 0x1a0, 0x1b0 (0 unknown). The shadow and DCB code branch on it as nouveau does.
 };
 
 // Decodes NV_PMC_BOOT_0 (and, from Turing on, BOOT_42) into the chip. A powered-down GPU (all ones) or an unknown chipset gives Family::Unknown.

@@ -28,7 +28,7 @@
 //   - a step budget (opcodes executed, a backwards INIT_JUMP included) and a nesting limit (INIT_SUB, INIT_SUB_DIRECT, INIT_REPEAT nest
 //     nvbios_exec) end a looping or recursive script with an error;
 //   - an unknown opcode stops the run with an error naming it and its offset (as nouveau does);
-//   - every delay goes through INvRegisters::delay_us, each one capped and all of them together bounded;
+//   - every delay goes through INvRegisters::delay_us, in full, and all of them together are bounded;
 //   - registers outside BAR0's 16 MiB are neither read nor written.
 //
 // PLLs, I2C, DisplayPort AUX, GPIO resets and the NV04-era memory init are not done here: they go through INvInitHooks, whose defaults do
@@ -179,8 +179,10 @@ struct NvInitOutput {
 struct NvInitOptions {
   static constexpr uint32_t kDefaultStepBudget = 1000000;
   static constexpr uint32_t kDefaultMaxDepth = 16;
-  static constexpr uint32_t kDefaultMaxDelayUs = 100000;          // one delay (INIT_TIME, INIT_LTIME, a poll of INIT_CONDITION_TIME)
-  static constexpr uint64_t kDefaultTotalDelayUs = 10000000;      // all of them in one run
+  // One delay (INIT_TIME, INIT_LTIME, a poll of INIT_CONDITION_TIME): the longest a script can ask for (INIT_LTIME 65535 ms), so that none
+  // is cut short. A supply or PLL that is not given its time to settle hangs the card; nouveau waits in full.
+  static constexpr uint32_t kDefaultMaxDelayUs = 65535000;
+  static constexpr uint64_t kDefaultTotalDelayUs = 120000000;     // all of them in one run: a damaged script ends with an error
 
   bool dry_run = false;
   bool execute = true;               // nvbios_post's `execute`: false walks the scripts without executing anything (nouveau's parse mode)
@@ -205,7 +207,7 @@ enum class NvInitError : uint8_t {
   StepBudget,       // more opcodes than the budget: a loop
   TooDeep,          // nesting beyond max_depth: recursion
   DelayBudget,      // the delays of the run add up past total_delay_us
-  Unsupported,      // an opcode whose data this does not have (INIT_CONFIGURE_MEM/CLK on BIOS major <= 2: the BMP memory tables)
+  Unsupported,      // INIT_CONFIGURE_MEM/CLK on a BIOS of major version 2 or before without the BMP's memory tables
 };
 const char* init_error_name(NvInitError error);
 

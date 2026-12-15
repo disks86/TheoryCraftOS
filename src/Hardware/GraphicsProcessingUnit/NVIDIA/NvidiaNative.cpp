@@ -17,6 +17,9 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NvidiaNative.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBoardInitHooks.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBiosDp.hpp"
+#include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvInstmem.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvPll.hpp"
 
 namespace hardware {
@@ -31,6 +34,88 @@ uint64_t align_up(uint64_t value, uint64_t alignment) { return (value + alignmen
 // driver lives and the view is exactly as long as the mapping.
 ByteView mmio_bytes(const MmioRegion& region) {
   return ByteView(reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(region.address())), region.length());
+}
+
+uint64_t pci_memory_bar_bytes(const IPciBus& pci, PciAddress address, uint8_t index) {
+  constexpr uint16_t kCommand = 0x04, kBar0 = 0x10;
+  constexpr uint32_t kDecode = 0x3;                        // I/O and memory space enable
+  if (index > 5) [[unlikely]] return 0;
+  const uint16_t reg = static_cast<uint16_t>(kBar0 + 4 * index);
+  const uint32_t low = pci.read32(address, reg);
+  if (low == 0xFFFFFFFFu || (low & 1)) [[unlikely]] return 0;
+  const bool is64 = ((low >> 1) & 3) == 2;
+  if (is64 && index == 5) [[unlikely]] return 0;
+  const uint32_t high = is64 ? pci.read32(address, reg + 4) : 0;
+  const uint64_t base = (low & ~uint64_t{0xF}) | uint64_t{high} << 32;
+  if (base == 0 || base != pci.memory_bar(address, index)) [[unlikely]] return 0;
+  const uint32_t command = pci.read32(address, kCommand) & 0xFFFF;   // (the status half is write-1-to-clear: zeros are written there)
+  pci.write32(address, kCommand, command & ~kDecode);
+  pci.write32(address, reg, 0xFFFFFFFFu);
+  const uint32_t mask_low = pci.read32(address, reg);
+  uint32_t mask_high = 0xFFFFFFFFu;
+  if (is64) {
+    pci.write32(address, reg + 4, 0xFFFFFFFFu);
+    mask_high = pci.read32(address, reg + 4);
+    pci.write32(address, reg + 4, high);
+  }
+  pci.write32(address, reg, low);
+  pci.write32(address, kCommand, command);
+  const uint64_t bytes = ~((mask_low & ~uint64_t{0xF}) | uint64_t{mask_high} << 32) + 1;
+  if (bytes < 4096 || (bytes & (bytes - 1))) [[unlikely]] return 0;
+  return bytes;
+}
+
+bool bar1_is_physical(INvRegisters& r, const Chip& chip) {
+  if (chip.family < Family::Tesla || chip.family > Family::Ampere) [[unlikely]] return false;
+  const uint32_t reg = chip.family == Family::Tesla ? 0x001708 : chip.family >= Family::Turing ? 0xb80f40 : 0x001704;
+  return (r.read32(reg) & 0x80000000u) == 0;
+}
+
+namespace {
+// Keeps the compiler from moving plain accesses to the BAR1 view past the register accesses around them.
+void order_window_accesses() { __asm__ volatile("" ::: "memory"); }
+
+void put_word(ByteView word, uint32_t value) {
+  for (uint32_t i = 0; i < 4; ++i) word[i] = static_cast<uint8_t>(value >> (8 * i));
+  order_window_accesses();
+}
+uint32_t get_word(ByteView word) {
+  order_window_accesses();
+  return uint32_t(word[0]) | uint32_t(word[1]) << 8 | uint32_t(word[2]) << 16 | uint32_t(word[3]) << 24;
+}
+}  // namespace
+
+bool bar1_shows_vram(INvRegisters& r, const Chip& chip, ByteView window, uint64_t offset) {
+  constexpr uint32_t kPraminBase = PraminWindow::kWindowBase, kPramin = PraminWindow::kWindow;
+  constexpr uint64_t kPraminBytes = PraminWindow::kWindowBytes;
+  ByteView word;
+  if (offset % 4 || !window.try_subview(offset, 4, &word)) [[unlikely]] return false;
+  const uint32_t flush = chip.chipset == 0x50 ? 0x00330c : PraminWindow::kFlush;   // nv50_bar_flush, g84_bar_flush
+  const uint32_t was_base = r.read32(kPraminBase), was = get_word(word);
+  if (was_base == 0xFFFFFFFFu) [[unlikely]] return false;
+  r.write32(kPraminBase, static_cast<uint32_t>((offset & ~(kPraminBytes - 1)) >> 16));
+  const uint32_t pramin = kPramin + static_cast<uint32_t>(offset & (kPraminBytes - 1));
+  const auto settle = [&] {
+    (void)get_word(word);                                   // (posted writes reach the GPU before a read of the same BAR answers)
+    r.write32(flush, 1);
+    for (uint32_t i = 0; i < 2000000; ++i) {
+      const uint32_t v = r.read32(flush);
+      if (v == 0xFFFFFFFFu) return false;
+      if (!(v & 2)) return true;
+      r.delay_us(1);
+    }
+    return false;
+  };
+  bool same = true;
+  static constexpr uint32_t kPatterns[] = {0x5AA5C33Cu, ~0x5AA5C33Cu};
+  for (const uint32_t pattern : kPatterns) {
+    put_word(word, pattern);
+    same = same && settle() && r.read32(pramin) == pattern;
+  }
+  put_word(word, was);
+  (void)settle();
+  r.write32(kPraminBase, was_base);
+  return same;
 }
 
 bool Bar1VramMemory::init() {
@@ -82,9 +167,9 @@ bool NvidiaNative::start() {
   if (boot0 == 0xFFFFFFFFu || boot0 == 0) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   chip_ = identify_chip(boot0, regs_->read32(kPmcBoot42));
   if (chip_.family == Family::Unknown) [[unlikely]] return fail("a chip this driver does not know");
-  vram_ = probe_vram(*regs_, chip_);                       // (reads only)
   (void)read_bios();                                       // (without one: no board tables, no connectors; the rest works)
-  if (!boot_display_) (void)run_post();                     // (the boot display was POSTed by the firmware that shows it)
+  if (!boot_display_ && run_post()) enable_engines();   // (the boot display was POSTed by the firmware that shows it)
+  vram_ = probe_vram(*regs_, chip_);                       // (reads only; after the POST, which is what sets the memory up: nvkm_device_init)
   gpio_ = UniquePointer<NvGpio>::make(allocator_, *regs_, chip_, board_);
   if (gpio_) therm_ = UniquePointer<NvThermMonitor>::make(allocator_, *regs_, chip_, *gpio_);
   if (therm_ && !therm_->initialize()) therm_ = UniquePointer<NvThermMonitor>();
@@ -98,13 +183,24 @@ bool NvidiaNative::resume() {
   const uint32_t boot0 = regs_->read32(kPmcBoot0);
   if (boot0 == 0xFFFFFFFFu || boot0 == 0) [[unlikely]] return fail("the GPU does not answer (powered down?)");
   if (boot0 != chip_.boot0) [[unlikely]] return fail("a different chip answers after the power cycle");
-  if (!boot_display_) (void)run_post();                     // (after a power cut the GPU is as un-POSTed as a cold boot)
+  if (!boot_display_ && run_post()) enable_engines();   // (after a power cut the GPU is as un-POSTed as a cold boot)
   if (therm_) {
     therm_->shutdown();
     if (!therm_->initialize()) therm_ = UniquePointer<NvThermMonitor>();
   }
   status_ = "identified";
   return true;
+}
+
+void NvidiaNative::enable_engines() {
+  // Only after a POST that worked, on a card that shows nothing: nouveau does the same on every card, after devinit and before anything else.
+  if (post_.outcome != PostOutcome::Ran && post_.outcome != PostOutcome::AlreadyPosted) return;
+  if (chip_.tegra || chip_.family < Family::Tesla || chip_.family > Family::Ampere) return;   // (Hopper and Ada: the GSP's)
+  if (!native_enabled(chip_)) return;
+  constexpr uint32_t kPmcEnable = 0x000200, kPmcDeviceEnable = 0x000600;
+  regs_->write32(kPmcEnable, 0xFFFFFFFFu);                                                  // nv50_mc_init (Tesla .. Turing), ga100_mc_init
+  if (chip_.family == Family::Ampere) regs_->write32(kPmcDeviceEnable, 0xFFFFFFFFu);        // ga100_mc_init
+  (void)regs_->read32(kPmcEnable);                                                          // (posted writes have arrived)
 }
 
 bool NvidiaNative::run_post() {
@@ -121,16 +217,17 @@ bool NvidiaNative::run_post() {
   in.vga = &vga;
   in.chip = chip_;
   in.board = &board_;
-  NvPllInitHooks plls(bios, chip_, *regs_);                // (INIT_PLL* program the PLLs from the VBIOS's limits table; never called in a dry run)
+  NvBoardInitHooks board_hooks(*regs_, chip_, board_);     // (the scripts' I2C buses, AUX channels and GPIO resets)
+  NvPllInitHooks plls(bios, chip_, *regs_, &board_hooks);  // (INIT_PLL* program the PLLs from the VBIOS's limits table; never called in a dry run)
   in.hooks = &plls;
-#ifdef TCOS_NVIDIA_NATIVE
-  in.dry_run = false;
-#else
-  in.dry_run = true;                                        // (MMIO reads only: what would be written is counted, not written)
-#endif
+  in.dry_run = !native_enabled(chip_);                      // (a dry run only reads: what would be written is counted, not written)
   // Turing and later: post() only waits for the GPU's own firmware (GFW_BOOT) and writes nothing, so it waits for real either way.
   if (chip_.card_type >= 0x160) in.dry_run = false;
   post_ = NvDevinit::post(in);
+  if (post_.outcome == PostOutcome::Ran && post_.encoder_scripts_pending) {
+    NvOutputBios(bios, chip_, *regs_, &plls, &vga, &board_).run_encoder_scripts(board_);
+    post_.encoder_scripts_pending = false;
+  }
   return post_.outcome == PostOutcome::Ran || post_.outcome == PostOutcome::AlreadyPosted || post_.outcome == PostOutcome::DryRun;
 }
 
@@ -219,13 +316,23 @@ bool NvidiaNative::engage(const NvFirmwareFramebuffer& firmware, uint64_t firmwa
   if (display_ && display_->display_engaged()) return true;
   if (!memory_) {
     const uint64_t bar1 = context_.pci->memory_bar(context_.device.address, 1);
-    if (!bar1 || firmware_physical < bar1 || firmware_physical - bar1 >= kBar1Visible) [[unlikely]] return fail("the firmware's framebuffer is not in BAR1");
+    const uint64_t length = bar1 ? pci_memory_bar_bytes(*context_.pci, context_.device.address, 1) : 0;
+    if (!length) [[unlikely]] return fail("BAR1's length could not be read");
+    const uint64_t visible = length < kBar1Visible ? length : kBar1Visible;
+    if (firmware_physical < bar1 || firmware_physical - bar1 >= visible || firmware.pixels.size() > visible) [[unlikely]]
+      return fail("the firmware's framebuffer is not in BAR1");
     const uint64_t first = align_up(firmware_physical - bar1 + firmware.pixels.size(), kAlign);
     const uint64_t window = first + kWindowBytes;
-    if (window > kBar1Visible || (vram_.ok() && window > vram_.info.bytes)) [[unlikely]] return fail("no room in BAR1 after the firmware's framebuffer");
+    if (window > visible) [[unlikely]] return fail("no room in BAR1 after the firmware's framebuffer");
+    if (!vram_.ok()) [[unlikely]] return fail("the VRAM size could not be read");
+    if (window > vram_.info.bytes - vram_.info.reserved_tail) [[unlikely]] return fail("no room in VRAM after the firmware's framebuffer");
+    if (!bar1_is_physical(*regs_, chip_)) [[unlikely]] return fail("the firmware left BAR1 on page tables of its own, not showing VRAM linearly");
     MmioRegion bar1_region;
     if (!context_.registers->map_registers(bar1, window, &bar1_region)) [[unlikely]] return fail("BAR1 not mapped");
-    memory_ = UniquePointer<Bar1VramMemory>::make(allocator_, mmio_bytes(bar1_region), first, vram_.ok() ? vram_.info.bytes : window, memory_lock_);
+    const ByteView view = mmio_bytes(bar1_region);
+    if (view.size() < window || !bar1_shows_vram(*regs_, chip_, view, first) || !bar1_shows_vram(*regs_, chip_, view, window - 4)) [[unlikely]]
+      return fail("BAR1 does not show VRAM linearly");
+    memory_ = UniquePointer<Bar1VramMemory>::make(allocator_, view.first(window), first, vram_.info.bytes, memory_lock_);
     if (!memory_ || !memory_->init()) [[unlikely]] {
       memory_ = UniquePointer<Bar1VramMemory>();
       return fail("no VRAM for the takeover");

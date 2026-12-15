@@ -47,7 +47,19 @@ constexpr uint8_t kRtwEfuseAccessOn = 0x69, kRtwEfuseAccessOff = 0x00;
 // all zero, or multicast).
 [[nodiscard]] bool rtw_efuse_mac_address(ConstByteView logical, uint32_t offset, MacAddress* out);
 
+// What reading the eFuse needs apart from the chip's size.
+struct RtwEfuseLdo {
+  uint32_t address;        // the byte register with the enable bit of the 2.5 V supply that programs the eFuse: off while reading
+  uint8_t enable;
+};
+constexpr RtwEfuseLdo kRtwLdo25 = {kRtwRegLdoEfuseCtrl + 3, 1u << 7};      // rtw8822b_cfg_ldo25, rtw8821c_cfg_ldo25, __rtw8723x_cfg_ldo25
+constexpr RtwEfuseLdo kRtwLdo25Of8822c = {0x0029, 1u << 0};                // rtw8822c_cfg_ldo25 (REG_ANAPARLDO_POW_MAC)
+struct RtwEfuseAccess {
+  RtwEfuseLdo ldo = kRtwLdo25;
+  bool grant = false;      // the 8723D has to be asked for access, and its eFuse block and clocks switched on
+};
+
 // Reads the whole physical eFuse of an rtw88 chip into `physical` (its size is the chip's physical size). False if a byte never became ready.
-[[nodiscard]] bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical);
+[[nodiscard]] bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical, const RtwEfuseAccess& access);
 
 }  // namespace hardware

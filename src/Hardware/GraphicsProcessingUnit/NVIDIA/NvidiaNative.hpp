@@ -27,11 +27,12 @@
 //     DisplayPort AUX channel (Nvkm/NvI2cEdid): read at start and again when a connector's hot plug line changes (refresh_connectors()),
 //     so NvidiaGpu can list every monitor, not only the one the firmware shows.
 //   - engage() is the display takeover (Nvkm/NvDisplay: the firmware's mode stays, the head is pointed at a framebuffer of the OS's own in
-//     VRAM). It writes to the display engine, so NvidiaGpu only calls it with TCOS_NVIDIA_NATIVE (off by default: nothing of it has run on a
-//     real card). Its VRAM comes from a window of BAR1 right after the firmware's framebuffer: the firmware leaves BAR1 mapping VRAM
-//     linearly (that is how the GOP framebuffer is reached), so an object at VRAM offset X is at BAR1 + X for the CPU and needs no page
-//     tables. That assumption is checked as far as it can be (the GOP framebuffer must lie in BAR1's first 256 MiB) and is the first thing to
-//     verify on hardware.
+//     VRAM). It writes to the display engine, so NvidiaGpu only calls it with TCOS_NVIDIA_NATIVE. Its VRAM comes from a window of BAR1
+//     right after the firmware's framebuffer: while BAR1 is in its "physical" state it shows VRAM linearly, so an object at VRAM offset X is
+//     at BAR1 + X for the CPU and needs no page tables. nouveau never relies on that state (it always sets BAR1 up itself), so it is
+//     proven here before anything else is written: BAR1's length is read from the PCI function, the BAR1 instance register must say
+//     "off", and a word written through each end of the window must be found at the same VRAM address through the PRAMIN window (and is
+//     put back). Any of these failing leaves the firmware's display as it is.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -76,7 +77,7 @@ class Bar1VramMemory final : public INvMemory {
 class NvidiaNative {
  public:
   static constexpr uint64_t kWindowBytes = 64u << 20;    // VRAM the takeover may use after the firmware's framebuffer
-  static constexpr uint64_t kBar1Visible = 256u << 20;   // the least BAR1 any card with a native display has
+  static constexpr uint64_t kBar1Visible = 256u << 20;   // the most of BAR1 the takeover looks at (its length is checked: pci_memory_bar_bytes)
 
   NvidiaNative(const GpuContext& context, allocators::IAllocator& allocator) : context_(context), allocator_(allocator) {}
   NvidiaNative(const NvidiaNative&) = delete;
@@ -128,6 +129,7 @@ class NvidiaNative {
   const VramProbe& vram() const { return vram_; }
   // BAR0 (null before start() or after a failed one), for the drivers built on this one (NvidiaSecondaryGpu's display engine).
   INvRegisters* registers() { return regs_.get(); }
+  const MmioRegion& register_region() const { return bar0_; }   // BAR0 itself: for the VGA ports the VBIOS's scripts use (MmioNvVgaIo)
   int32_t temperature_millicelsius();
   NvThermMonitor* sensors() { return therm_.get(); }
 
@@ -161,6 +163,7 @@ class NvidiaNative {
   MmioRegion bar0_{};
   PostReport post_;
   bool run_post();
+  void enable_engines();
   INvAcpiRom* acpi_rom_ = nullptr;
   UniquePointer<Bar1VramMemory> memory_;
   UniquePointer<NvNativeDisplay> display_;
@@ -177,6 +180,33 @@ void connector_label(ConnectorType type, uint32_t ordinal, ArrayView<char> out);
 // What the monitor layer is told about connector `index` of a list in `order` (board indices, as order_connectors fills it): connected, its
 // kind, and its label numbered among the ones of the same kind before it. False if `index` is past the list.
 [[nodiscard]] bool describe_connector(ArrayView<const NvidiaNative::Connector> connectors, ArrayView<const uint8_t> order, uint32_t index, ConnectorInfo* out);
+
+// The length of memory BAR `index`, found the way the PCI specification says (decoding off for a moment, ones written, everything put back:
+// pci_read_bar in Bus/Pci/PciBar.hpp, for the const bus a GpuContext has). 0 when the BAR is missing, an I/O BAR, not where memory_bar()
+// says, or its answer is not a length.
+[[nodiscard]] uint64_t pci_memory_bar_bytes(const IPciBus& pci, PciAddress address, uint8_t index);
+// Whether BAR1 is in its physical (linear) state: the valid bit of its instance register is off (nouveau: nv50_bar_bar1_init 0x001708,
+// gf100_bar_bar1_init 0x001704, tu102_bar_bar1_init 0xb80f40). Reads only.
+[[nodiscard]] bool bar1_is_physical(INvRegisters& registers, const Chip& chip);
+// Whether the word at `offset` of `window` (the CPU's view of BAR1 from 0) is the VRAM word at that address: writes two patterns through
+// BAR1 and looks for them through the PRAMIN window; the word and the PRAMIN window's position are put back.
+[[nodiscard]] bool bar1_shows_vram(INvRegisters& registers, const Chip& chip, ByteView window, uint64_t offset);
+
+// Which chips the driver writes to when it is built with TCOS_NVIDIA_NATIVE: Tesla to Pascal, or to Ampere with TCOS_NVIDIA_NATIVE_VOLTA as well. From Volta on
+// nouveau always loads identity colour tables with a mode, which this driver does not, so the picture may be black or have wrong colours; and the takeover has
+// to start two display channels under the firmware's picture instead of one. Reads, and waiting for the card's own firmware, are not limited.
+constexpr bool native_by_default(const Chip& chip) { return chip.family >= Family::Tesla && chip.family <= Family::Pascal && !chip.tegra; }
+constexpr bool native_enabled(const Chip& chip) {
+#if !defined(TCOS_NVIDIA_NATIVE)
+  (void)chip;
+  return false;
+#elif defined(TCOS_NVIDIA_NATIVE_VOLTA)
+  (void)chip;
+  return true;
+#else
+  return native_by_default(chip);
+#endif
+}
 
 // A mapped BAR as bytes (the one place an MMIO window becomes a pointer; see NvidiaNative.cpp).
 ByteView mmio_bytes(const MmioRegion& region);

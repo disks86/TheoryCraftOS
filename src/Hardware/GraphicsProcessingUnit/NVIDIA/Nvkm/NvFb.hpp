@@ -58,11 +58,12 @@ struct VramInfo {
   uint64_t bytes = 0;               // all of the VRAM
   RamType type = RamType::Unknown;
   bool type_guessed = false;        // from the family (no BIOS hint, no strap register)
-  uint32_t partitions = 0;          // memory partitions (FBP/FBPA) that are enabled
-  uint64_t partition_bytes = 0;     // the smallest enabled partition
-  bool uneven = false;              // partitions of different sizes (nouveau's "mixed" configuration)
+  uint32_t partitions = 0;          // memory partitions (FBPAs) with memory (Fermi..GP100; 0: not asked)
+  uint64_t partition_bytes = 0;     // the smallest of them
+  bool uneven = false;              // L2 slices with different amounts of memory (nouveau's "mixed" configuration) ...
+  uint64_t nonlinear_tail = 0;      // ... and how much is therefore not at [0, bytes) (part of reserved_tail)
   uint64_t reserved_head = 0;       // bytes at the bottom the firmware keeps (VGA memory)
-  uint64_t reserved_tail = 0;       // bytes at the top the firmware keeps (VBIOS image, display/VGA workspace)
+  uint64_t reserved_tail = 0;       // bytes at the top not to use (VBIOS image, display/VGA workspace, what an uneven board does not map there)
   uint64_t usable_start() const { return reserved_head; }
   uint64_t usable_bytes() const { return bytes > reserved_head + reserved_tail ? bytes - reserved_head - reserved_tail : 0; }
 };
@@ -77,14 +78,22 @@ struct VramProbe {
 // strap/ramcfg gives (nouveau's nvkm_fb_bios_memtype), Unknown when it was not read.
 [[nodiscard]] VramProbe probe_vram(INvRegisters& regs, const Chip& chip, RamType bios_type = RamType::Unknown);
 // probe_vram for a driver of the display alone (NvidiaSecondaryGpu): the same, except that GA102..GA107, whose display nouveau drives without
-// GSP, get their size (0x1183a4, as ga102_ram_new) and reserved regions with FbError::None instead of NeedsGsp. The VRAM is then this
+// GSP, get their size (0x1183a4, as ga102_fb_vidmem_size) and reserved regions with FbError::None instead of NeedsGsp. The VRAM is then this
 // driver's only for the display's objects; nothing else of the chip is run.
 [[nodiscard]] VramProbe probe_vram_display(INvRegisters& regs, const Chip& chip, RamType bios_type = RamType::Unknown);
 
-// The frame buffer's MMU setup that has to happen before the first page table is used (gf100_fb_init / gm200_fb_init): the big page
-// size (Fermi..Maxwell: 16 or 17; Pascal on says it per page directory) and the system-memory flush page (`sysmem_flush_page`, a bus
-// address of a 4 KiB page the MMU reads on a flush, 0 to leave it). False for a family this does not set up.
-[[nodiscard]] bool fb_init_mmu(INvRegisters& regs, const Chip& chip, uint32_t big_page_shift, uint64_t sysmem_flush_page);
+// The pages the MMU setup below needs.
+struct FbInitPages {
+  uint64_t sysmem_flush = 0;        // bus address of a zeroed 4 KiB page the GPU reads on a system-memory flush (below 2^40); 0: left as it is
+  uint64_t fault_read = 0;          // VRAM pages (zeroed) that bad reads and writes are sent to: needed from GM20x on ...
+  uint64_t fault_write = 0;
+  uint64_t fault_bytes = 128 * 1024;   // ... of this size each (and aligned to it), nouveau's size
+};
+
+// The frame buffer's MMU setup that has to happen before the first page table is used (nvkm_fb_init: see NvFb.cpp's table): the big page
+// size (Fermi..GM107: 16 or 17; GM20x takes it from each instance block; Pascal on has one size) and `pages`. False, with nothing
+// written, for a family this does not set up or a bad argument.
+[[nodiscard]] bool fb_init_mmu(INvRegisters& regs, const Chip& chip, uint32_t big_page_shift, const FbInitPages& pages);
 
 using ::RangeAllocator;   // (Utility/RangeAllocator.hpp)
 

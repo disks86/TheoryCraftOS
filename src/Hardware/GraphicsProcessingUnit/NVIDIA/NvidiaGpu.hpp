@@ -27,8 +27,8 @@ namespace nv { class NvidiaNative; }
 // NVIDIA display controller (PCI vendor 0x10DE). Modes and the first framebuffer come from the firmware (UEFI GOP). On top of that the native
 // driver (NvidiaNative over Nvkm/, after nouveau) identifies the chip from its registers - every generation from NV04 to Blackwell, not only the
 // device IDs NvidiaGpuGenerations lists - reads the VRAM size and the temperature for the Computer Manager, and, built with
-// TCOS_NVIDIA_NATIVE, takes the display over (Tesla to Turing: the firmware's mode stays, the head shows a framebuffer of the OS's own in VRAM).
-// Ampere and later route their display through NVIDIA's GSP firmware, which is not run here: they stay on the firmware's framebuffer.
+// TCOS_NVIDIA_NATIVE, takes the display over (the families of nv::native_enabled, Tesla to Pascal by default: the firmware's mode stays, the head shows a framebuffer of the OS's own in VRAM).
+// The others stay on the firmware's framebuffer (Ampere and later route their display through NVIDIA's GSP firmware, which is not run here).
 //
 // The monitors: when the video BIOS was read and an EDID came over the GPU's own DDC buses or AUX channels, every connector of the board is
 // listed with what is plugged into it (the one the firmware shows first: its EDID is the firmware's). The screen is still one display, the

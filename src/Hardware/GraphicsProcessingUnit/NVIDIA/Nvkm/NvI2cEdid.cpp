@@ -22,7 +22,7 @@ namespace hardware {
 namespace nv {
 
 namespace {
-// dcb.h DCB_I2C_* (I2cPortType::NvioBit, NvioAux, Pmgr)
+// dcb.h DCB_I2C_* (I2cPortType::NvioBit, NvioAux, Pmgr), checked against dcb_i2c_parse and nvkm_i2c_new_ in Linux 7.2
 constexpr uint8_t kTypeNvioBit = 5, kTypeNvioAux = 6, kTypePmgr = 0x80;
 constexpr uint8_t kPmgrUnused = 0x1f;
 }  // namespace
@@ -70,8 +70,9 @@ ConnectorRoute connector_route(const BoardInfo& board, uint32_t connector) {
 }
 
 EdidSource read_connector_edid(INvRegisters& regs, const Chip& chip, const BoardInfo& board, uint32_t connector, ByteBuffer* out) {
-  const ConnectorRoute c = connector_route(board, connector);
+  ConnectorRoute c = connector_route(board, connector);
   if (!c.found) return EdidSource::None;
+  if (chip.chipset == 0xd7) c.route.pad = c.route.aux = 0xff;   // (gf117_i2c: GF119's buses, but no hybrid pads and no AUX channels)
   const I2cVariant variant = i2c_variant_for(chip);
   if (c.displayport && c.route.has_aux()) {
     NvAuxChannel aux(regs, variant, c.route.aux);

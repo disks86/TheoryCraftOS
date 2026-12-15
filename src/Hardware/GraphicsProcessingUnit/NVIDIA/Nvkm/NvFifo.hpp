@@ -22,7 +22,8 @@
 // USERD page (where the CPU writes GP_PUT and the host writes GP_GET back), a GPFIFO ring of 8-byte entries each pointing at a run
 // of push-buffer words, and a VMM the host and engines translate those addresses with. Channels run when they are bound (0x800000 +
 // id * 8), enabled and on their engine's runlist. Kepler..Pascal: the host sees GP_PUT through BAR1 (USERD mapped there, 0x002254);
-// Volta and Turing: GP_PUT is written to USERD and the usermode doorbell (0x810090) is rung, and every channel sits in a TSG.
+// Volta and Turing: GP_PUT is written to USERD and the usermode doorbell (0x810090; Turing 0xbb0090) is rung, and every channel sits in
+// a TSG.
 //
 // Ampere and later are recognized and refused: channels, runlists and engines are owned by the GSP firmware there (nouveau requires it).
 // Turing without GSP is what nouveau did before GSP; the copy engines work without firmware (GR would need NVIDIA's signed firmware).
@@ -114,7 +115,8 @@ class NvChannel {
   uint32_t id_ = 0;
   uint32_t runlist_ = 0;
   GpuMemory inst_, gpfifo_, push_;
-  uint64_t gpfifo_va_ = 0, push_va_ = 0;
+  GpuMemory ce_fault_;           // Volta+: where the copy engine saves its methods on a fault
+  uint64_t gpfifo_va_ = 0, push_va_ = 0, ce_fault_va_ = 0;
   uint32_t gp_put_ = 0;
   uint32_t push_put_ = 0;
   bool active_ = false;
@@ -151,6 +153,8 @@ class NvFifo {
  private:
   friend class NvChannel;
   bool poll_clear(uint32_t offset, uint32_t mask, uint32_t timeout_us);
+  bool init_pbdmas();
+  void ring_doorbell(const NvChannel& ch);
   FifoStatus write_ramfc(NvChannel& ch);
   FifoStatus update_runlist(uint32_t runlist);     // lock held
   FifoStatus preempt(NvChannel& ch);

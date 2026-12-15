@@ -23,12 +23,13 @@ namespace nv {
 
 namespace {
 
-// ---- Registers (BAR0), from memory of nouveau's bar/gf100.c, gm107.c, tu102.c and g84.c. ----
-//   Fermi..Volta   0x001704 BAR1 instance: bit 31 valid, bits 29:28 target (VRAM 0), 27:0 address >> 12            confident
-//                  0x001714 BAR2 instance, same layout (bit 30: "bar2_halve", not used)                              confident
-//                  0x001710 bind status: bits 1:0 BAR1 busy, 3:2 BAR2 busy (waited on from GM107)                    fairly sure
-//   Turing, GA10x  0xb80f40 BAR1 instance, 0xb80f48 BAR2 instance, 0xb80f50 bind status (same bits; ga102 = tu102_bar) fairly sure
-//   all (G84+)     0x070000 = 1 flushes the BAR write path; bit 1 reads 1 while it runs                                confident
+// ---- Registers (BAR0), checked against nouveau in Linux 7.2. ----
+//   Fermi..Volta   0x001704 BAR1 instance: bit 31 valid, bits 29:28 target (VRAM 0), 27:0 address >> 12 (gf100_bar_bar1_init)
+//                  0x001714 BAR2 instance, same layout (bit 30: "bar2_halve", not used) (gf100_bar_bar2_init)
+//                  0x001710 bind status: bits 1:0 BAR1 busy, 3:2 BAR2 busy (gm107_bar_bar1_wait, gm107_bar_bar2_wait: from GM107 on)
+//   Fermi, Kepler  no status: two write flushes after each bind instead (gf100_bar_bar1_wait)
+//   Turing, GA10x  0xb80f40 BAR1 instance, 0xb80f48 BAR2 instance, 0xb80f50 bind status (tu102_bar_*; every Ampere uses tu102_bar)
+//   all (G84+)     0x070000 = 1 flushes the BAR write path; bit 1 reads 1 while it runs, 2 s (g84_bar_flush)
 constexpr uint32_t kGfBar1Inst = 0x001704, kGfBar2Inst = 0x001714, kGfBarStatus = 0x001710;
 constexpr uint32_t kTuBar1Inst = 0xb80f40, kTuBar2Inst = 0xb80f48, kTuBarStatus = 0xb80f50;
 constexpr uint32_t kBarFlush = 0x070000;
@@ -36,7 +37,7 @@ constexpr uint32_t kBarFlush = 0x070000;
 }  // namespace
 
 NvBar::NvBar(INvRegisters& regs, const Chip& chip, INvMemory& tables, NvTlb& tlb, INvLock& bar1_lock, INvLock& bar2_lock, NvTimeouts timeouts)
-    : regs_(regs), chip_(chip), tables_(tables), timeouts_(timeouts), bar1_(tables, chip, bar1_lock, &tlb), bar2_(tables, chip, bar2_lock, &tlb) {}
+    : regs_(regs), chip_(chip), tables_(tables), flush_lock_(bar1_lock), timeouts_(timeouts), bar1_(tables, chip, bar1_lock, &tlb), bar2_(tables, chip, bar2_lock, &tlb) {}
 
 NvBar::~NvBar() {
   tables_.release(bar1_inst_);
@@ -70,28 +71,35 @@ BarStatus NvBar::init(uint64_t bar1_bytes, uint64_t bar2_bytes, uint64_t keep_li
     if (!bar1_.map(0, linear, 0, keep_linear_bytes)) [[unlikely]] return BarStatus::NoMemory;
   }
   if (!bar2_.join(bar2_inst_) || !bar1_.join(bar1_inst_)) [[unlikely]] return BarStatus::NoMemory;
-  tables_.flush(bar2_inst_);
+  if (!flush_writes()) [[unlikely]] return BarStatus::Timeout;   // (the tables must be in VRAM before the GPU is told where they are)
 
   const bool turing = chip_.family >= Family::Turing;
-  const bool wait = chip_.family >= Family::Maxwell;   // gm107_bar_bar*_wait
-  const uint32_t status = turing ? kTuBarStatus : kGfBarStatus;
-  regs_.write32(turing ? kTuBar2Inst : kGfBar2Inst, 0x80000000u | static_cast<uint32_t>(bar2_inst_.gpu_address >> 12));
-  if (wait && !poll_clear(status, 0x0000000C)) return BarStatus::Timeout;
-  regs_.write32(turing ? kTuBar1Inst : kGfBar1Inst, 0x80000000u | static_cast<uint32_t>(bar1_inst_.gpu_address >> 12));
-  if (wait && !poll_clear(status, 0x00000003)) return BarStatus::Timeout;
+  if (!bind(turing ? kTuBar2Inst : kGfBar2Inst, bar2_inst_, 0x0000000C) || !bind(turing ? kTuBar1Inst : kGfBar1Inst, bar1_inst_, 0x00000003)) [[unlikely]] {
+    fini();
+    return BarStatus::Timeout;
+  }
   ready_ = true;
   return BarStatus::Ok;
 }
 
+bool NvBar::bind(uint32_t instance_register, const GpuMemory& instance, uint32_t busy_mask) {
+  programmed_ = true;
+  regs_.write32(instance_register, 0x80000000u | static_cast<uint32_t>(instance.gpu_address >> 12));
+  if (chip_.family < Family::Maxwell) return flush_writes() && flush_writes();
+  return poll_clear(chip_.family >= Family::Turing ? kTuBarStatus : kGfBarStatus, busy_mask);
+}
+
 void NvBar::fini() {
-  if (!ready_) return;
+  if (!programmed_) return;
   const bool turing = chip_.family >= Family::Turing;
   regs_.mask(turing ? kTuBar1Inst : kGfBar1Inst, 0x80000000u, 0);
   regs_.mask(turing ? kTuBar2Inst : kGfBar2Inst, 0x80000000u, 0);
+  programmed_ = false;
   ready_ = false;
 }
 
 bool NvBar::flush_writes() {
+  NvLockGuard guard(flush_lock_);
   regs_.write32(kBarFlush, 1);
   return poll_clear(kBarFlush, 2);
 }

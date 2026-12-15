@@ -19,17 +19,21 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvAux.hpp"
 
 // After nouveau nvkm/subdev/i2c aux.c, auxg94.c, auxgf119.c, auxgm200.c (MIT license) and the DRM DisplayPort helper (drm_dp_helper.c, MIT
-// license), written from memory of them.
+// license). The registers, bits, order and waits of a transaction are checked against nouveau in Linux 7.2 (g94_i2c_aux_init, _fini, _xfer and the
+// gm200 ones, gk110_aux_autodpcd, gm200_aux_autodpcd); the retry rules of the DRM helper are written from memory of it.
 
 namespace hardware {
 namespace nv {
 
 namespace {
 
-// ---- The registers, all in one place (as remembered from nouveau; (?) marks the least certain). Offsets from the channel's base. ----
+// ---- The registers, all in one place (g94_i2c_aux_xfer, gm200_i2c_aux_xfer). Offsets from the channel's base. ----
 constexpr uint32_t kG94Base = 0x00e4c0, kGm200Base = 0x00d930, kChannelStride = 0x50;
 constexpr uint32_t kDataOut = 0x00, kDataIn = 0x10, kAddress = 0x20, kControl = 0x24, kStatus = 0x28;
-constexpr uint32_t kAutoDpcd = 0x38;          // (?) gf119 0x00e4f8, gm200 0x00d968: bit 16, the hardware's own DPCD polling, off during a transfer
+// Bit 16: the hardware's own DPCD polling, off during a transfer. 0x00e4f8 on GK110 and later Keplers and GM107/GM108 (gk110_aux_autodpcd),
+// 0x00d968 from GM200 on (gm200_aux_autodpcd); the older chips have no such register as far as nouveau knows, and it is not touched there.
+constexpr uint32_t kAutoDpcd = 0x38, kAutoDpcdOn = 0x00010000;
+constexpr uint32_t kFirstAutoDpcdChipset = 0xf0;
 // control register
 constexpr uint32_t kCtrlReset = 0x80000000, kCtrlGo = 0x00010000, kCtrlRequestMask = 0x0001f1ff, kCtrlAddressOnly = 0x00000100;
 constexpr uint32_t kCtrlTypeShift = 12;
@@ -38,7 +42,7 @@ constexpr uint32_t kG94Busy = 0x03010000, kG94ClaimField = 0x00300000, kG94Grant
 constexpr uint32_t kGm200Busy = 0x07010000, kGm200ClaimField = 0x00700000, kGm200Grant = 0x07000000, kGm200Release = 0x00710000;
 constexpr uint32_t kClaimRequest = 0x00100000, kClaimGranted = 0x01000000;
 // status register
-constexpr uint32_t kStatNoSinkBit = 0x10000000;   // (?) G94: set when no sink; GM200: set when a sink is there (the sense is inverted)
+constexpr uint32_t kStatSinkPresent = 0x10000000;   // on every family: clear means nothing answers (nouveau returns -ENXIO)
 constexpr uint32_t kStatReplyMask = 0x000f0000, kStatReplyShift = 16, kStatLengthMask = 0x0000001f;
 constexpr uint32_t kStatTimeout = 0x00000100, kStatErrors = 0x00000e00;
 
@@ -60,10 +64,12 @@ NvAuxChannel::NvAuxChannel(INvRegisters& regs, I2cVariant variant, uint8_t chann
     case I2cVariant::Gm200: base_ = kGm200Base + uint32_t{channel} * kChannelStride; break;
     default: break;   // (no AUX before G94)
   }
+  // (I2cVariant::Gf119 covers GF119 to GM108, of which only GK110 and later have the automatic polling: the chipset is in PMC_BOOT_0)
+  autodpcd_ = variant == I2cVariant::Gm200 || (variant == I2cVariant::Gf119 && ((regs.read32(0x000000) >> 20) & 0x1ff) >= kFirstAutoDpcdChipset);
 }
 
 void NvAuxChannel::set_autodpcd(bool enable) {
-  if (variant_ == I2cVariant::Gf119 || variant_ == I2cVariant::Gm200) regs_.mask(base_ + kAutoDpcd, 0x00010000, enable ? 0x00010000 : 0);
+  if (autodpcd_) regs_.mask(base_ + kAutoDpcd, kAutoDpcdOn, enable ? kAutoDpcdOn : 0);
 }
 
 // g94_i2c_aux_init / gm200_i2c_aux_init
@@ -102,9 +108,7 @@ AuxStatus NvAuxChannel::xfer_locked(uint8_t request, uint32_t address, ByteView 
   AuxStatus status = claim();
   if (status != AuxStatus::Ok) [[unlikely]] return status;
 
-  const uint32_t stat0 = regs_.read32(base_ + kStatus);
-  const bool sink = variant_ == I2cVariant::Gm200 ? (stat0 & kStatNoSinkBit) != 0 : (stat0 & kStatNoSinkBit) == 0;
-  if (!sink) {
+  if (!(regs_.read32(base_ + kStatus) & kStatSinkPresent)) {
     release();
     return AuxStatus::NoSink;
   }

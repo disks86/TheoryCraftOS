@@ -37,8 +37,11 @@
 // (the kernel takes none from the GPU yet; completion is polled). The firmware's surface is read back from the armed state BEFORE the
 // handshake, and only the surface methods are sent: the timings, the output resource and the clocks are left as the firmware armed them.
 //
-// Every register and method number is in NvDisplayHw.hpp, with how sure it is. Nothing here has run on real hardware: the host tests drive
-// it against a model of the display engine that decodes the push buffers (tests/NvDisplayTest.cpp).
+// Every register and method number is in NvDisplayHw.hpp, with the function of Linux 7.2's nouveau it was compared with. Nothing here has run
+// on real hardware: the host tests drive it against a model of the display engine that decodes the push buffers (tests/NvDisplayTest.cpp).
+// What nouveau can not confirm, because it never does it: keeping the firmware's mode. nouveau takes the display from the VBIOS with the same
+// steps, then sends a complete mode set. Here only the surface changes, so engage_display() checks first that an UPDATE would change nothing
+// else (takeover_blocker()), and that the CPU's view of video memory is what the display engine will read (vram_reaches(), pramin_read32()).
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvChip.hpp"
@@ -76,6 +79,8 @@ enum class DisplayStatus : uint8_t {
   UnsupportedSurface, // the head's surface is not linear 32-bit, or its geometry is out of range
   BadArgument,
   NotClaimed,         // a channel operation before claim()
+  VramNotLinear,      // what the CPU writes through BAR1 is not at the video memory address the display engine would read
+  NotScanning,        // the head's raster does not advance
   NotImplemented,     // a step this driver does not do for this generation
   LinkTraining,       // DisplayPort link training failed at every link configuration that carries the mode
   NoOutput,           // the DCB output cannot be routed (no OR or head it may use), or is of a type not driven here
@@ -164,6 +169,8 @@ class NvDisplayEngine {
   // Points `head` at `surface` (offset relative to VRAM, the context DMA is this driver's VRAM one): the surface methods, UPDATE, the
   // notifier, and a readback of the armed state. On a failure after the UPDATE the previous surface is sent again.
   [[nodiscard]] DisplayStatus set_surface(uint32_t head, const ScanoutSurface& surface);
+  // The same for all heads in `heads` (a bit per head) with one UPDATE. Volta+: one head only.
+  [[nodiscard]] DisplayStatus set_surfaces(uint32_t heads, const ScanoutSurface& surface);
 
   // Sends `methods` on the core channel followed by an UPDATE and waits for its notifier (for mode setting, NvDisplayMode).
   [[nodiscard]] DisplayStatus core_update(const MethodList& methods);
@@ -180,6 +187,21 @@ class NvDisplayEngine {
 
   // Stops the channels (nouveau's *_fini), leaving the armed state on the screen. Called by the destructor.
   void shutdown();
+
+  // --- Safeguards of the takeover of a live firmware display ---
+  // True if a word written through `memory`'s CPU view arrives at `memory.gpu_address` in VRAM, read back around the BAR through the PRAMIN
+  // window (the first and the last word; what was there is put back). System memory: always true.
+  [[nodiscard]] bool vram_reaches(const GpuMemory& memory);
+  // One word of VRAM through the PRAMIN window (4-aligned, below 1 TiB). The window's position is put back, so a PraminWindow keeps its
+  // place; nothing else may use this GPU's window at the same time.
+  uint32_t pramin_read32(uint64_t vram_address);
+  // After claim(), before the first UPDATE: nullptr if an UPDATE that only changes the surface of the heads in `heads` (Volta+: of the claimed
+  // window) leaves everything else as it is shown now; otherwise why not (a static string). Reads only.
+  const char* takeover_blocker(uint32_t heads);
+  // True if the raster line of `head` changes within about 50 ms.
+  [[nodiscard]] bool head_scanning(uint32_t head);
+  // The instance memory holds the context DMA of a surface that stays on the screen: it is never given back to the allocator.
+  void keep_instance() { keep_instance_ = true; }
 
   // The last failure, in words (a static string).
   const char* reason() const { return reason_; }
@@ -204,13 +226,22 @@ class NvDisplayEngine {
   DisplayStatus fail(DisplayStatus status, const char* why);
   DisplayStatus take_from_vbios();
   void write_capabilities();
-  DisplayStatus setup_instance();
-  [[nodiscard]] bool add_context_dma(uint32_t chid, uint32_t handle, uint64_t start, uint64_t limit);
+  [[nodiscard]] DisplayStatus allocate_memory();
+  [[nodiscard]] bool allocate_push(Channel& channel);
+  void release_memory();
+  bool shows(uint32_t head, const ScanoutSurface& surface);
+  void setup_instance();
+  [[nodiscard]] bool add_context_dma(uint32_t chid, uint32_t handle, uint64_t start, uint64_t limit, bool scanout);
   [[nodiscard]] bool ramht_insert(uint32_t chid, uint32_t handle, uint32_t object_offset);
   DisplayStatus start_core();
   DisplayStatus start_window(uint32_t window);
   DisplayStatus start_window_immediate();
+  DisplayStatus start_gv100_channel(Channel& channel, uint32_t chid, uint32_t user);
+  bool wait_gv100_idle(uint32_t chid);
   uint32_t ramht_bytes() const { return pre_volta() ? 0x1000u : 0x2000u; }
+  uint32_t usable_push_words() const;
+  void flush_vram(const GpuMemory& memory);
+  bool storage_linear(uint32_t storage, uint32_t context_dma) const;
   void stop_channel(Channel& channel);
   DisplayStatus submit(Channel& channel, const MethodList& methods);
   DisplayStatus update(Channel& channel, const MethodList& methods, bool window);
@@ -227,7 +258,7 @@ class NvDisplayEngine {
   DisplayTimeouts timeouts_;
   DisplayClass class_ = DisplayClass::None;
   uint32_t heads_ = 0, head_mask_ = 0, sor_mask_ = 0, sors_ = 0, window_mask_ = 0, windows_ = 0;
-  bool probed_ = false, claimed_ = false;
+  bool probed_ = false, claimed_ = false, keep_instance_ = false;
   GpuMemory instance_, notifier_;
   uint32_t instance_used_ = 0;      // bytes of the instance memory given out (the RAMHT first)
   Channel core_;
@@ -284,6 +315,8 @@ class NvNativeDisplay final : public INvNativeDisplay {
 
  private:
   bool fail(const char* why) { status_ = why; return false; }
+  [[nodiscard]] bool firmware_picture_at(const NvFirmwareFramebuffer& firmware, uint64_t bytes, uint64_t vram_offset);
+  [[nodiscard]] bool heads_show(uint32_t heads, uint64_t offset);
   void release_framebuffer();
 
   NvDisplayEngine engine_;

@@ -68,7 +68,8 @@ class NvBar {
   // the PCI BAR sizes (BAR1: resource 1, BAR2: resource 3). Fermi..Ampere (GA10x as Turing: nouveau's ga102 uses tu102_bar and the GP100
   // page table format); Tesla's DMA-object BARs and Ada and later are not done (Unsupported).
   [[nodiscard]] BarStatus init(uint64_t bar1_bytes, uint64_t bar2_bytes, uint64_t keep_linear_bytes = 0);
-  // Turns the virtual BARs off again (bit 31 of the instance registers); BAR1 goes back to the firmware's linear mapping.
+  // Turns the virtual BARs off again (bit 31 of the instance registers); BAR1 goes back to the firmware's linear mapping. After a failed
+  // init() this has been done already.
   void fini();
   // g84_bar_flush: makes CPU writes through the BARs visible to the GPU. False on a timeout.
   [[nodiscard]] bool flush_writes();
@@ -81,12 +82,15 @@ class NvBar {
 
  private:
   bool poll_clear(uint32_t offset, uint32_t mask);
+  bool bind(uint32_t instance_register, const GpuMemory& instance, uint32_t busy_mask);
   INvRegisters& regs_;
   Chip chip_;
   INvMemory& tables_;
+  INvLock& flush_lock_;             // (BAR1's: never held while a flush is asked for)
   NvTimeouts timeouts_;
   NvVmm bar1_, bar2_;
   GpuMemory bar1_inst_, bar2_inst_;
+  bool programmed_ = false;         // an instance register was written: fini() has something to undo
   bool ready_ = false;
 };
 

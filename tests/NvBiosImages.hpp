@@ -143,7 +143,8 @@ static inline Bytes kepler_image(bool with_efi = true) {
   const uint8_t gpio[4][2] = {{8, 0x07}, {9, 0x08}, {10, 0x51}, {16, 0x09}};
   for (int i = 0; i < 4; ++i) {
     put32(v, 0x706 + i * 5, gpio[i][0] | (uint32_t{gpio[i][1]} << 8));
-    put8(v, 0x706 + i * 5 + 4, i == 3 ? 0x80 | (1 << 5) : (1 << 5));   // log1 = 1; the fan's param bit
+    put8(v, 0x706 + i * 5 + 4, 1 << 6);                                 // log1 = 1
+    if (i == 3) put8(v, 0x706 + i * 5 + 3, 0x80);                       // the fan's param bit
   }
   // Connectors 4.0: header 5, 3 entries of 4 bytes: DP (HPD line 0), HDMI (line 1), DVI-I (line 2, in byte 2 bit 0)
   put8(v, 0x800, 0x40); put8(v, 0x801, 5); put8(v, 0x802, 3); put8(v, 0x803, 4);

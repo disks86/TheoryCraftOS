@@ -17,7 +17,9 @@
  */
 
 // Follows nouveau (MIT license): nvkm/subdev/bios/pll.c, nvkm/subdev/clk/pllnv04.c and pllgt215.c, nvkm/subdev/devinit/nv50.c, gt215.c,
-// gf100.c and gv100.c (the pll_set functions), base.c (bios version bytes).
+// gf100.c, gv100.c, tu102.c and ga100.c (the pll_set functions), base.c (bios version bytes). Checked against nouveau in Linux 7.2:
+// nvbios_pll_parse, pll_limits_table, the four *_pll_mapping tables, nv04_pll_calc, gt215_pll_calc, the six *_devinit_pll_set (registers, masks,
+// order; none of them waits or polls) and the device table. Not run on hardware.
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvPll.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvClk.hpp"
 

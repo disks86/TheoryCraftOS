@@ -66,6 +66,7 @@ struct GpioEntry {
   uint8_t log0 = 0, log1 = 0;       // the levels that mean off and on
   bool output = false;
   bool param = false;               // (added by NvBios) nouveau's dcb_gpio_func.param (the entry's top bit); `output` is not in the table nouveau parses: left false
+  uint32_t raw = 0;                 // the entry's first four bytes (tables of version 4.0 and later; else 0): NvGpio::reset reads the default state from them
 };
 
 struct ConnectorEntry {
@@ -88,7 +89,7 @@ struct BoardInfo {
   uint32_t output_count = 0;
   I2cPort i2c[kMaxI2c];
   uint32_t i2c_count = 0;
-  uint8_t i2c_default[2] = {0xff, 0xff};   // the default indices for DDC and the "other" bus
+  uint8_t i2c_default[2] = {2, 2};         // the primary and secondary default ports (nvkm_i2c_bus_find: 2 unless an I2C table of 3.0+ says)
   GpioEntry gpio[kMaxGpio];
   uint32_t gpio_count = 0;
   ConnectorEntry connectors[kMaxConnectors];

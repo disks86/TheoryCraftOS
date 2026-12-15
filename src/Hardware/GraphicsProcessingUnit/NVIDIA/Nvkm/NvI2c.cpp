@@ -18,25 +18,28 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvI2c.hpp"
 
-// After nouveau nvkm/subdev/i2c bit.c, busnv50.c, busgf119.c, padg94.c, padgf119.c, padgm200.c (MIT license), written from memory of them.
+// After nouveau nvkm/subdev/i2c bit.c, busnv50.c, busgf119.c, padg94.c, padgf119.c, padgm200.c (MIT license). The registers,
+// the bits, the pad sequences and the implementation of each chip were checked against nouveau in Linux 7.2 (nv50_i2c_bus_*, gf119_i2c_bus_*,
+// g94_i2c_pad_mode, gm200_i2c_pad_mode, nvkm_i2c_pad_release, the device table); the bit timing against the delays of bit.c (Linux 6.12: 7.2 as
+// it is usually built uses the kernel's i2c-algo-bit instead, with a half period of 5 us as here). None of it was run on hardware.
 
 namespace hardware {
 namespace nv {
 
 namespace {
 
-// ---- The registers, all in one place (as remembered from nouveau; (?) marks the least certain). ----
+// ---- The registers, all in one place. ----
 // busnv50.c: the bus registers by DCB "drive" number.
 constexpr uint32_t kNv50BusRegs[NvI2cBus::kNv50Buses] = {0x00e138, 0x00e150, 0x00e168, 0x00e180, 0x00e254,
                                                          0x00e274, 0x00e764, 0x00e780, 0x00e79c, 0x00e7b8};
-constexpr uint32_t kNv50Scl = 0x1, kNv50Sda = 0x2, kNv50Init = 0x7;   // bit 2: (?) nouveau writes 7 at init and keeps it set
+constexpr uint32_t kNv50Scl = 0x1, kNv50Sda = 0x2, kNv50Init = 0x7;   // bit 2: nouveau writes 7 at init and keeps it set
 // busgf119.c
 constexpr uint32_t kGf119BusBase = 0x00d014, kGf119BusStride = 0x20;
 constexpr uint32_t kGf119DriveScl = 0x1, kGf119DriveSda = 0x2, kGf119SenseScl = 0x10, kGf119SenseSda = 0x20, kGf119Init = 0x7;
 // padg94.c / padgf119.c (the same registers) and padgm200.c: the mode register (bits 15:14 and 1:0) and the power-down bit (bit 0)
 constexpr uint32_t kPadStride = 0x50;
 constexpr uint32_t kG94PadMode = 0x00e500, kG94PadPower = 0x00e50c;
-constexpr uint32_t kGm200PadMode = 0x00d970, kGm200PadPower = 0x00d97c;   // (?)
+constexpr uint32_t kGm200PadMode = 0x00d970, kGm200PadPower = 0x00d97c;
 constexpr uint32_t kPadModeMask = 0x0000c003, kPadModeI2c = 0x0000c001, kPadModeAux = 0x00000002, kPadOff = 0x1;
 
 }  // namespace
@@ -44,7 +47,7 @@ constexpr uint32_t kPadModeMask = 0x0000c003, kPadModeI2c = 0x0000c001, kPadMode
 I2cVariant i2c_variant_for(const Chip& chip) {
   switch (chip.family) {
     case Family::Tesla:
-      return chip.chipset < 0x94 || chip.chipset == 0xa0 ? I2cVariant::Nv50 : I2cVariant::G94;   // (GT200 is the least certain)
+      return chip.chipset < 0x94 || chip.chipset == 0xa0 ? I2cVariant::Nv50 : I2cVariant::G94;   // (GT200, 0xa0: nv50_i2c)
     case Family::Fermi:
       return chip.chipset >= 0xd0 ? I2cVariant::Gf119 : I2cVariant::G94;
     case Family::Kepler:
@@ -52,15 +55,14 @@ I2cVariant i2c_variant_for(const Chip& chip) {
     case Family::Maxwell:
       return chip.chipset < 0x120 ? I2cVariant::Gf119 : I2cVariant::Gm200;   // GM107/GM108 have gk110_i2c (gf119 pads)
     case Family::Pascal: case Family::Volta: case Family::Turing: case Family::Ampere:
-    case Family::Hopper: case Family::Ada: case Family::Blackwell:
-      return I2cVariant::Gm200;   // (Hopper and later: nouveau only through the GSP; assumed unchanged)
+      return I2cVariant::Gm200;
     default:
       return I2cVariant::None;
   }
 }
 
 bool set_pad_mode(INvRegisters& regs, I2cVariant variant, uint8_t pad, PadMode mode) {
-  if (pad >= kMaxHybridPads) [[unlikely]] return false;
+  if (pad >= hybrid_pad_count(variant)) [[unlikely]] return false;
   uint32_t mode_reg, power_reg;
   switch (variant) {
     case I2cVariant::G94: case I2cVariant::Gf119: mode_reg = kG94PadMode; power_reg = kG94PadPower; break;
@@ -227,6 +229,12 @@ bool NvI2cBus::transfer(ArrayView<Message> messages) {
     regs_.write32(reg_, variant_ == I2cVariant::Nv50 || variant_ == I2cVariant::G94 ? kNv50Init : kGf119Init);
     initialized_ = true;
   }
+  last_ = run(messages);
+  if (pad_ != kNoPad) (void)set_pad_mode(regs_, variant_, pad_, PadMode::Off);   // (nvkm_i2c_pad_release; the pad number was checked above)
+  return last_ == I2cStatus::Ok;
+}
+
+I2cStatus NvI2cBus::run(ArrayView<Message> messages) {
   I2cStatus status = I2cStatus::Ok;
   for (const Message& m : messages) {
     status = start();
@@ -245,8 +253,7 @@ bool NvI2cBus::transfer(ArrayView<Message> messages) {
     if (status != I2cStatus::Ok) break;
   }
   stop();
-  last_ = status;
-  return status == I2cStatus::Ok;
+  return status;
 }
 
 }  // namespace nv
