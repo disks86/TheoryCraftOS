@@ -60,8 +60,11 @@ void SpreadsheetGrid::on_scroll_changed() {
 
 void SpreadsheetGrid::column_title(uint32_t column, String* out) {
   out->clear();
-  if (column >= 26) out->push_back(static_cast<char>('A' + column / 26 - 1));
-  out->push_back(static_cast<char>('A' + column % 26));
+  // Digits A to Z that count from one (there is no zero): the last one first.
+  char letters[8];
+  uint32_t count = 0;
+  for (uint32_t n = column + 1; n != 0; n = (n - 1) / 26) letters[count++] = static_cast<char>('A' + (n - 1) % 26);
+  while (count > 0) out->push_back(letters[--count]);
 }
 
 void SpreadsheetGrid::set_model(ISheetView* model) {
@@ -142,6 +145,15 @@ void SpreadsheetGrid::set_column_width(uint32_t column, int32_t width) {
   while (widths_.count() <= column)
     if (!widths_.push_back(kDefaultColumnWidth)) return;
   widths_[column] = width;
+  update_scroll_bars();
+  invalidate();
+}
+
+void SpreadsheetGrid::set_column_widths(ArrayView<const uint16_t> widths) {
+  UiGuard lock(this);
+  widths_.clear();
+  for (const uint16_t width : widths)
+    if (!widths_.push_back(width == 0 ? kDefaultColumnWidth : width < kMinColumnWidth ? kMinColumnWidth : width)) [[unlikely]] break;
   update_scroll_bars();
   invalidate();
 }
@@ -443,7 +455,11 @@ void SpreadsheetGrid::on_mouse_move(const MouseArgs& args) {
   select(column, row, true);
 }
 
-void SpreadsheetGrid::on_mouse_up(const MouseArgs&) { drag_ = Drag::None; }
+void SpreadsheetGrid::on_mouse_up(const MouseArgs&) {
+  const bool resized = drag_ == Drag::Resize && column_width(resized_column()) != resize_origin_width_;
+  drag_ = Drag::None;
+  if (resized && column_resized_) fire(column_resized_);
+}
 
 void SpreadsheetGrid::on_mouse_wheel(const MouseArgs& args) {
   int64_t top = static_cast<int64_t>(first_row_) + (args.wheel > 0 ? -3 : args.wheel < 0 ? 3 : 0);
@@ -466,6 +482,8 @@ bool SpreadsheetGrid::on_key(const KeyArgs& args) {
       case key::kA + 23: if (cut_requested_) fire(cut_requested_); return true;     // X
       case key::kA + 21: if (paste_requested_) fire(paste_requested_); return true; // V
       case 0x4A: select(0, 0, shift); return true;                                  // Ctrl+Home
+      case 0x4B:
+      case 0x4E: return false;                                                      // Ctrl+Page Up, Ctrl+Page Down: the program's (another sheet)
       default: break;
     }
   }

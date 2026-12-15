@@ -17,17 +17,18 @@
  */
 
 #include "Spreadsheet/Sheet.hpp"
-#include "Math/FloatMath.hpp"
 #include <new>
+#include "Math/FloatMath.hpp"
+#include "Script/Number.hpp"
+#include "Spreadsheet/Formula.hpp"
+#include "Spreadsheet/NumberFormat.hpp"
+#include "Spreadsheet/Workbook.hpp"
 #include "Utility/AllocatedView.hpp"
+#include "Utility/Move.hpp"
 
 namespace spreadsheet {
 
 namespace {
-bool is_digit(char c) { return c >= '0' && c <= '9'; }
-bool is_letter(char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
-char upper(char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; }
-
 double power_of_ten(int32_t n) {
   static const double kTable[23] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
   const bool negative = n < 0;
@@ -70,49 +71,26 @@ bool Sheet::parse_number(StringView text, double* out) {
     negative = text[i] == '-';
     ++i;
   }
-  uint64_t mantissa = 0;
-  int32_t exponent = 0, digits = 0;
-  bool any = false;
-  for (; i < n && is_digit(text[i]); ++i) {
-    any = true;
-    if (digits < 19) {
-      mantissa = mantissa * 10 + static_cast<uint64_t>(text[i] - '0');
-      if (mantissa) ++digits;
-    } else {
-      ++exponent;   // more digits than a 64-bit integer holds: they only move the point
-    }
-  }
+  const uint64_t start = i;
+  bool any = false, dot_last = false;
+  while (i < n && is_digit(text[i])) ++i, any = true;
   if (i < n && text[i] == '.') {
-    ++i;
-    for (; i < n && is_digit(text[i]); ++i) {
-      any = true;
-      if (digits < 19) {
-        mantissa = mantissa * 10 + static_cast<uint64_t>(text[i] - '0');
-        if (mantissa) ++digits;
-        --exponent;
-      }
-    }
+    dot_last = true;
+    for (++i; i < n && is_digit(text[i]); ++i) any = true, dot_last = false;
   }
   if (!any) return false;
   if (i < n && (text[i] == 'e' || text[i] == 'E')) {
-    ++i;
-    bool exponent_negative = false;
-    if (i < n && (text[i] == '-' || text[i] == '+')) {
-      exponent_negative = text[i] == '-';
-      ++i;
-    }
-    if (i >= n || !is_digit(text[i])) return false;
-    int32_t e = 0;
-    for (; i < n && is_digit(text[i]); ++i)
-      if (e < 10000) e = e * 10 + (text[i] - '0');
-    exponent += exponent_negative ? -e : e;
+    uint64_t j = i + 1;
+    if (j < n && (text[j] == '-' || text[j] == '+')) ++j;
+    if (j >= n || !is_digit(text[j])) return false;
+    while (j < n && is_digit(text[j])) ++j;
+    if (dot_last) return false;
+    i = j;
   }
   if (i != n) return false;
-  double value = static_cast<double>(mantissa);
-  if (exponent > 308) value = value == 0 ? 0 : 1e308;
-  else if (exponent < -330) value = 0;
-  else if (exponent < 0 && exponent >= -22) value /= power_of_ten(-exponent);
-  else if (exponent != 0) value *= power_of_ten(exponent);
+  double value = 0;
+  if (!script::parse_decimal(text.substr(start, i - start - dot_last), &value)) return false;
+  if (value > 1e308) value = 1e308;   // (as large as a sheet's numbers get)
   *out = negative ? -value : value;
   return true;
 }
@@ -176,45 +154,39 @@ void Sheet::format_number(double v, String* out) {
   }
 }
 
+namespace {
+constexpr const char* kErrorTexts[] = {"", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#NULL!", "#CYCLE!", "#ERR!", "#ERR!"};
+}
+
 const char* Sheet::error_text(ErrorKind error) {
-  switch (error) {
-    case ErrorKind::DivideByZero: return "#DIV/0!";
-    case ErrorKind::Value: return "#VALUE!";
-    case ErrorKind::Reference: return "#REF!";
-    case ErrorKind::Name: return "#NAME?";
-    case ErrorKind::Number: return "#NUM!";
-    case ErrorKind::Cycle: return "#CYCLE!";
-    case ErrorKind::Syntax: return "#ERR!";
-    default: return "#ERR!";
+  return error == ErrorKind::None ? "#ERR!" : kErrorTexts[static_cast<uint32_t>(error)];
+}
+
+bool error_from_text(StringView text, ErrorKind* error) {
+  for (uint32_t i = 1; i <= static_cast<uint32_t>(ErrorKind::Syntax); ++i) {
+    if (!text.equals_ignore_case(kErrorTexts[i])) continue;
+    *error = static_cast<ErrorKind>(i);
+    return true;
   }
+  // Errors only newer programs have, as the older ones show them.
+  if (text.equals_ignore_case("#GETTING_DATA") || text.equals_ignore_case("#SPILL!") || text.equals_ignore_case("#CALC!")) {
+    *error = text[1] == 'G' || text[1] == 'g' ? ErrorKind::NotAvailable : ErrorKind::Value;
+    return true;
+  }
+  return false;
 }
 
 void Sheet::column_name(uint32_t column, String* out) {
   out->clear();
-  if (column >= 26) out->push_back(static_cast<char>('A' + column / 26 - 1));
-  out->push_back(static_cast<char>('A' + column % 26));
+  (void)append_column(out, column);
 }
 
 bool Sheet::parse_reference(StringView text, uint32_t* column, uint32_t* row) {
-  uint64_t i = 0;
-  if (i < text.size() && text[i] == '$') ++i;
-  uint32_t letters = 0, c = 0;
-  while (i < text.size() && is_letter(text[i]) && letters < 3) {
-    c = c * 26 + static_cast<uint32_t>(upper(text[i]) - 'A' + 1);
-    ++letters;
-    ++i;
-  }
-  if (letters == 0 || letters > 2) return false;
-  if (i < text.size() && text[i] == '$') ++i;
-  uint32_t r = 0, digits = 0;
-  while (i < text.size() && is_digit(text[i]) && digits < 6) {
-    r = r * 10 + static_cast<uint32_t>(text[i] - '0');
-    ++digits;
-    ++i;
-  }
-  if (digits == 0 || i != text.size() || r == 0 || r > kRows || c == 0 || c > kColumns) return false;
-  *column = c - 1;
-  *row = r - 1;
+  uint64_t at = 0;
+  Reference reference;
+  if (!read_reference(text, &at, &reference) || at != text.size() || reference.area || !reference.sheet.empty()) return false;
+  *column = reference.c0;
+  *row = reference.r0;
   return true;
 }
 
@@ -223,13 +195,23 @@ bool Sheet::parse_reference(StringView text, uint32_t* column, uint32_t* row) {
 
 class FormulaParser {
  public:
-  FormulaParser(Sheet& sheet, StringView source) : sheet_(sheet), a_(sheet.allocator_), src_(source) {}
+  FormulaParser(Sheet& sheet, StringView source, List<Sheet::Place>* pending) : sheet_(sheet), a_(sheet.allocator_), src_(source), pending_(pending) {}
+
+  // After parse_all(): was there something in the formula that cannot be worked out here, though another program may know it?
+  bool unknown() const { return unknown_ || syntax_; }
+  // Was every cell the formula depends on seen all the same?
+  bool sees_all() const { return !syntax_ && !hidden_; }
+  // When the cells it reads last changed.
+  uint32_t newest() const { return newest_; }
 
   Value parse_all() {
     Value v = expression();
     blanks();
     if (pos_ < src_.size() || syntax_) [[unlikely]] return error(ErrorKind::Syntax);
-    if (v.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
+    if (v.kind == ValueKind::Range) [[unlikely]] {
+      unknown_ = true;   // (what programs make of an area where one value belongs differs)
+      return error(ErrorKind::Value);
+    }
     return v;
   }
 
@@ -241,6 +223,11 @@ class FormulaParser {
     Value v(a_);
     v.kind = ValueKind::Number;
     v.number = d;
+    return v;
+  }
+  Value truth(bool b) {
+    Value v = number(b ? 1 : 0);
+    v.kind = ValueKind::Boolean;
     return v;
   }
   Value error(ErrorKind e) {
@@ -261,6 +248,7 @@ class FormulaParser {
     v.number = from.number;
     v.error = from.error;
     v.text.assign(from.text.view());
+    v.sheet = from.sheet;
     v.c0 = from.c0; v.r0 = from.r0; v.c1 = from.c1; v.r1 = from.r1;
     return v;
   }
@@ -281,7 +269,8 @@ class FormulaParser {
   // What a value is as a number: Number, an empty cell (0), text that reads as a number. Anything else is the error to give.
   ErrorKind as_number(const Value& v, double* out) {
     switch (v.kind) {
-      case ValueKind::Number: *out = v.number; return ErrorKind::None;
+      case ValueKind::Number:
+      case ValueKind::Boolean: *out = v.number; return ErrorKind::None;
       case ValueKind::Empty: *out = 0; return ErrorKind::None;
       case ValueKind::Text: return Sheet::parse_number(v.text.view(), out) ? ErrorKind::None : ErrorKind::Value;
       case ValueKind::Error: return v.error;
@@ -290,6 +279,7 @@ class FormulaParser {
   }
   void as_text(const Value& v, String* out) {
     if (v.kind == ValueKind::Number) Sheet::format_number(v.number, out);
+    else if (v.kind == ValueKind::Boolean) out->assign(v.number != 0 ? "TRUE" : "FALSE");
     else if (v.kind == ValueKind::Text) out->assign(v.text.view());
     else out->clear();
   }
@@ -326,7 +316,7 @@ class FormulaParser {
     if (skip_) return number(0);
     if (l.kind == ValueKind::Error) return copy(l);
     if (r.kind == ValueKind::Error) return copy(r);
-    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
+    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return area_error(l, r);
     int order;
     if (l.kind == ValueKind::Text && r.kind == ValueKind::Text) {
       order = 0;
@@ -338,12 +328,15 @@ class FormulaParser {
       if (order == 0) order = l.text.size() < r.text.size() ? -1 : l.text.size() > r.text.size() ? 1 : 0;
     } else if (l.kind == ValueKind::Text || r.kind == ValueKind::Text) {
       order = l.kind == ValueKind::Text ? 1 : -1;   // numbers sort before text
+      if (l.kind == ValueKind::Boolean || r.kind == ValueKind::Boolean) order = l.kind == ValueKind::Boolean ? 1 : -1;
       if (l.kind == ValueKind::Empty || r.kind == ValueKind::Empty) order = l.kind == ValueKind::Text ? (l.text.empty() ? 0 : 1) : (r.text.empty() ? 0 : -1);
     } else {
-      const double a = l.kind == ValueKind::Number ? l.number : 0, b = r.kind == ValueKind::Number ? r.number : 0;
+      const bool l_truth = l.kind == ValueKind::Boolean, r_truth = r.kind == ValueKind::Boolean;
+      const double a = l.kind == ValueKind::Empty ? 0 : l.number, b = r.kind == ValueKind::Empty ? 0 : r.number;
       const double scale = (a < 0 ? -a : a) > (b < 0 ? -b : b) ? (a < 0 ? -a : a) : (b < 0 ? -b : b);
       const double diff = a - b;
       order = (diff < 0 ? -diff : diff) <= scale * 1e-12 ? 0 : (a < b ? -1 : 1);
+      if (l_truth != r_truth && l.kind != ValueKind::Empty && r.kind != ValueKind::Empty) order = l_truth ? 1 : -1;   // truth values sort after everything
     }
     bool result = false;
     switch (op) {
@@ -354,7 +347,21 @@ class FormulaParser {
       case 5: result = order <= 0; break;
       default: result = order >= 0; break;
     }
-    return number(result ? 1 : 0);
+    return truth(result);
+  }
+
+  // An area in the place of one value: array formulas work with those.
+  Value area_error(const Value& l, const Value& r) {
+    see(l);
+    see(r);
+    unknown_ = true;
+    return error(ErrorKind::Value);
+  }
+  // Marks the cells of an area as read (and asks for those that are not worked out).
+  void see(const Value& v) {
+    if (v.kind != ValueKind::Range || skip_) return;
+    Totals ignored;
+    fold_argument(&ignored, v);
   }
 
   Value concatenation() {
@@ -365,7 +372,7 @@ class FormulaParser {
       if (skip_) { left = number(0); continue; }
       if (left.kind == ValueKind::Error) continue;
       if (right.kind == ValueKind::Error) { left = copy(right); continue; }
-      if (left.kind == ValueKind::Range || right.kind == ValueKind::Range) { left = error(ErrorKind::Value); continue; }
+      if (left.kind == ValueKind::Range || right.kind == ValueKind::Range) { left = area_error(left, right); continue; }
       String joined(a_), part(a_);
       as_text(left, &joined);
       as_text(right, &part);
@@ -378,6 +385,7 @@ class FormulaParser {
   Value arithmetic(char op, const Value& l, const Value& r) {
     if (skip_) return number(0);
     double a = 0, b = 0;
+    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return area_error(l, r);
     ErrorKind e = as_number(l, &a);
     if (e == ErrorKind::None) e = as_number(r, &b);
     if (e != ErrorKind::None) [[unlikely]] return error(e);
@@ -458,29 +466,38 @@ class FormulaParser {
       const ErrorKind e = as_number(v, &d);
       return e != ErrorKind::None ? error(e) : number(-d);
     }
-    return primary();
+    Value v = primary();
+    while (peek() == '%') {
+      ++pos_;
+      Value hundred = number(100);
+      v = arithmetic('/', v, hundred);
+    }
+    return v;
   }
 
   // A cell's value, or Pending when the sheet has to work it out first.
-  Value cell_value(uint32_t column, uint32_t row) {
+  Value cell_value(Sheet& from, uint32_t column, uint32_t row) {
     Value v(a_);
     if (skip_) {
       v.kind = ValueKind::Number;
       return v;
     }
-    sheet_.value_of(column, row, &v);
+    read_cell(from, from.cell(column, row), &v);
+    if (from.cleared_at_ > newest_) newest_ = from.cleared_at_;
     return v;
   }
+  void read_cell(Sheet& from, Sheet::Cell* cell, Value* v) {
+    if (cell && cell->changed_at > newest_) newest_ = cell->changed_at;
+    if (cell && cell->typed_at > newest_) newest_ = cell->typed_at;
+    from.value_of(cell, pending_, v);
+  }
 
-  bool reference_at(uint32_t* column, uint32_t* row, bool* ok) {
-    // The text from pos_ that looks like a cell reference: $? letters $? digits.
-    uint64_t i = pos_;
-    while (i < src_.size() && (src_[i] == '$' || is_letter(src_[i]) || is_digit(src_[i]) || src_[i] == '_')) ++i;
-    if (i == pos_) return false;
-    const StringView word = src_.substr(pos_, i - pos_);
-    *ok = Sheet::parse_reference(word, column, row);
-    pos_ = i;
-    return true;
+  // The sheet a reference names, or nullptr.
+  Sheet* sheet_of(StringView written) {
+    if (written.empty()) return &sheet_;
+    String name(a_);
+    if (!sheet_.book_ || !append_unquoted_sheet(&name, written)) return nullptr;
+    return sheet_.book_->find_sheet(name.view());
   }
 
   Value primary() {
@@ -516,6 +533,23 @@ class FormulaParser {
       }
       return text(s.view());
     }
+    uint64_t after = pos_;
+    Reference ref;
+    if (read_reference(src_, &after, &ref)) {
+      pos_ = after;
+      Sheet* from = sheet_of(ref.sheet);
+      if (!from) [[unlikely]] return error(ErrorKind::Reference);
+      if (!ref.area) return cell_value(*from, ref.c0, ref.r0);
+      ref.normalize();
+      Value range(a_);
+      range.kind = ValueKind::Range;
+      range.sheet = from;
+      range.c0 = ref.c0;
+      range.c1 = ref.c1;
+      range.r0 = ref.r0;
+      range.r1 = ref.r1;
+      return range;
+    }
     if (is_digit(c) || c == '.') {
       uint64_t i = pos_;
       while (i < src_.size() && (is_digit(src_[i]) || src_[i] == '.')) ++i;
@@ -535,47 +569,27 @@ class FormulaParser {
       pos_ = i;
       return number(d);
     }
-    if (is_letter(c) || c == '$' || c == '_') [[unlikely]] {
+    if (is_letter(c) || c == '$' || c == '_' || c == '\\' || static_cast<uint8_t>(c) >= 0x80) [[unlikely]] {
       const uint64_t start = pos_;
       uint64_t i = pos_;
-      while (i < src_.size() && (is_letter(src_[i]) || is_digit(src_[i]) || src_[i] == '$' || src_[i] == '_' || src_[i] == '.')) ++i;
+      while (i < src_.size() && (is_name_char(src_[i]) || src_[i] == '$')) ++i;
+      if (i == start) ++i;
       const StringView word = src_.substr(start, i - start);
       if (i < src_.size() && src_[i] == '(') {
         pos_ = i + 1;
         return function(word);
       }
-      uint32_t column, row;
-      if (Sheet::parse_reference(word, &column, &row)) {
-        pos_ = i;
-        if (peek() == ':') {
-          ++pos_;
-          blanks();
-          uint32_t c2, r2;
-          bool ok = false;
-          if (!reference_at(&c2, &r2, &ok)) [[unlikely]] {
-            syntax_ = true;
-            return error(ErrorKind::Syntax);
-          }
-          if (!ok) [[unlikely]] return error(ErrorKind::Reference);
-          Value range(a_);
-          range.kind = ValueKind::Range;
-          range.c0 = column < c2 ? column : c2;
-          range.c1 = column < c2 ? c2 : column;
-          range.r0 = row < r2 ? row : r2;
-          range.r1 = row < r2 ? r2 : row;
-          return range;
-        }
-        return cell_value(column, row);
-      }
       pos_ = i;
-      if (equal_text(word, "TRUE")) return number(1);
-      if (equal_text(word, "FALSE")) return number(0);
-      if (word.size() >= 2 && word[0] == '#') [[unlikely]] return error(ErrorKind::Syntax);
+      if (equal_text(word, "TRUE")) return truth(true);
+      if (equal_text(word, "FALSE")) return truth(false);
+      unknown_ = hidden_ = true;   // (a name: what it stands for is not known)
       return error(ErrorKind::Name);
     }
     if (c == '#') [[unlikely]] {   // an error typed or copied into a formula
-      pos_ = src_.size();
-      return error(ErrorKind::Reference);
+      const FormulaPiece piece = next_piece_of(src_, &pos_);
+      ErrorKind e = ErrorKind::Reference;
+      if (piece.kind != FormulaPiece::Error || !error_from_text(piece.text, &e)) pos_ = src_.size();
+      return error(e);
     }
     syntax_ = true;
     return error(ErrorKind::Syntax);
@@ -601,18 +615,17 @@ class FormulaParser {
     if (v.kind == ValueKind::Error) {
       t->error = v.error;
     } else if (v.kind == ValueKind::Range) {
-      for (uint32_t r = v.r0; r <= v.r1; ++r) {
-        for (uint32_t c = v.c0; c <= v.c1; ++c) {
-          Value cv(a_);
-          sheet_.value_of(c, r, &cv);   // (queues the cells that are not worked out; the value then says Pending)
-          if (cv.kind == ValueKind::Error) {
-            if (t->error == ErrorKind::None || cv.error == ErrorKind::Pending) t->error = cv.error;
-          } else if (cv.kind == ValueKind::Number) {
-            fold(t, cv.number);
-          }
+      if (v.sheet->cleared_at_ > newest_) newest_ = v.sheet->cleared_at_;
+      for (uint32_t c = v.c0, r = v.r0; v.sheet->next_slot(&c, &r, v.c0, v.c1, v.r1); ++c) {   // (only the cells that were ever used)
+        Value cv(a_);
+        read_cell(*v.sheet, v.sheet->cell(c, r), &cv);   // (queues the cells that are not worked out; the value then says Pending)
+        if (cv.kind == ValueKind::Error) {
+          if (t->error == ErrorKind::None || cv.error == ErrorKind::Pending) t->error = cv.error;
+        } else if (cv.kind == ValueKind::Number) {
+          fold(t, cv.number);
         }
       }
-    } else if (v.kind == ValueKind::Number) {
+    } else if (v.kind == ValueKind::Number || v.kind == ValueKind::Boolean) {
       fold(t, v.number);
     } else if (v.kind == ValueKind::Text) {
       double d;
@@ -622,7 +635,10 @@ class FormulaParser {
   }
 
   // Reads one argument; the sheet marks any cell it needs.
-  Value argument() { return expression(); }
+  Value argument() {
+    const char c = peek();
+    return c == ',' || c == ')' ? empty() : expression();   // (left out)
+  }
 
   bool close() {
     if (eat(')')) return true;
@@ -633,12 +649,13 @@ class FormulaParser {
   Value one_number_function(StringView name, const Value& arg) {
     if (skip_) return number(0);
     double d;
+    if (arg.kind == ValueKind::Range) [[unlikely]] return area_error(arg, arg);
     const ErrorKind e = as_number(arg, &d);
     if (e != ErrorKind::None) [[unlikely]] return error(e);
     if (equal_text(name, "ABS")) return number(d < 0 ? -d : d);
     if (equal_text(name, "INT")) return number(floor_of(d));
     if (equal_text(name, "SQRT")) return d < 0 ? error(ErrorKind::Number) : number(fmath::sqrt(d));
-    return number(d == 0 ? 1 : 0);   // NOT
+    return truth(d == 0);   // NOT
   }
 
   Value function(StringView name) {
@@ -676,7 +693,11 @@ class FormulaParser {
       double truth = 0;
       ErrorKind e = ErrorKind::None;
       if (!skip_) {
-        if (condition.kind == ValueKind::Number) truth = condition.number;
+        if (condition.kind == ValueKind::Number || condition.kind == ValueKind::Boolean) truth = condition.number;
+        else if (condition.kind == ValueKind::Range) {
+          (void)area_error(condition, condition);
+          e = ErrorKind::Value;
+        }
         else if (condition.kind == ValueKind::Empty) truth = 0;
         else e = condition.kind == ValueKind::Error ? condition.error : ErrorKind::Value;
       }
@@ -686,7 +707,7 @@ class FormulaParser {
       skip_ = outer_skip || e != ErrorKind::None || truth == 0;
       Value yes = argument();
       skip_ = outer_skip;
-      Value no = number(0);
+      Value no = this->truth(false);
       bool has_else = false;
       if (eat(',')) {
         has_else = true;
@@ -697,9 +718,9 @@ class FormulaParser {
       if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       if (e != ErrorKind::None) [[unlikely]] return error(e);
-      if (truth != 0) return yes.kind == ValueKind::Range ? error(ErrorKind::Value) : copy(yes);
-      if (!has_else) return number(0);   // (FALSE)
-      return no.kind == ValueKind::Range ? error(ErrorKind::Value) : copy(no);
+      if (truth != 0) return yes.kind == ValueKind::Range ? area_error(yes, yes) : copy(yes);
+      if (!has_else) return this->truth(false);
+      return no.kind == ValueKind::Range ? area_error(no, no) : copy(no);
     }
     if (equal_text(name, "ABS") || equal_text(name, "INT") || equal_text(name, "SQRT") || equal_text(name, "NOT")) {
       Value arg = argument();
@@ -711,7 +732,7 @@ class FormulaParser {
       if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       if (arg.kind == ValueKind::Error) return copy(arg);
-      if (arg.kind == ValueKind::Range) [[unlikely]] return error(ErrorKind::Value);
+      if (arg.kind == ValueKind::Range) [[unlikely]] return area_error(arg, arg);
       String s(a_);
       as_text(arg, &s);
       return number(static_cast<double>(s.size()));
@@ -724,6 +745,7 @@ class FormulaParser {
       if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
       double a, b;
+      if (x.kind == ValueKind::Range || y.kind == ValueKind::Range) [[unlikely]] return area_error(x, y);
       ErrorKind e = as_number(x, &a);
       if (e == ErrorKind::None) e = as_number(y, &b);
       if (e != ErrorKind::None) [[unlikely]] return error(e);
@@ -747,10 +769,21 @@ class FormulaParser {
         do {
           Value v = argument();
           if (skip_) continue;
+          if (v.kind == ValueKind::Range) {   // the numbers and truth values in it count, text does not
+            if (v.sheet->cleared_at_ > newest_) newest_ = v.sheet->cleared_at_;
+            for (uint32_t c = v.c0, r = v.r0; v.sheet->next_slot(&c, &r, v.c0, v.c1, v.r1); ++c) {
+              Value cv(a_);
+              read_cell(*v.sheet, v.sheet->cell(c, r), &cv);
+              if (cv.kind == ValueKind::Error && (e == ErrorKind::None || cv.error == ErrorKind::Pending)) e = cv.error;
+              if (cv.kind != ValueKind::Number && cv.kind != ValueKind::Boolean) continue;
+              result = is_and ? result && cv.number != 0 : result || cv.number != 0;
+            }
+            continue;
+          }
           double d;
-          const ErrorKind ve = v.kind == ValueKind::Range ? ErrorKind::Value : as_number(v, &d);
+          const ErrorKind ve = as_number(v, &d);
           if (ve != ErrorKind::None) {
-            if (e == ErrorKind::None) e = ve;
+            if (e == ErrorKind::None || ve == ErrorKind::Pending) e = ve;
           } else if (is_and) {
             result = result && d != 0;
           } else {
@@ -760,12 +793,25 @@ class FormulaParser {
       }
       if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
       if (skip_) return number(0);
-      return e != ErrorKind::None ? error(e) : number(result ? 1 : 0);
+      return e != ErrorKind::None ? error(e) : truth(result);
     }
-    // An unknown function: its arguments are read (to find the end) and ignored.
+    if (equal_text(name, "TRUE") || equal_text(name, "FALSE")) {
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
+      return truth(equal_text(name, "TRUE"));
+    }
+    if (equal_text(name, "NA")) {
+      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
+      return error(ErrorKind::NotAvailable);
+    }
+    // An unknown function: its arguments are read (to find the end, and the cells its value depends on).
+    if (!skip_) {
+      unknown_ = true;
+      // What these read is not in their arguments.
+      if (equal_text(name, "INDIRECT") || equal_text(name, "OFFSET") || equal_text(name, "CELL") || equal_text(name, "INFO")) hidden_ = true;
+    }
     if (peek() != ')') {
       do {
-        argument();
+        see(argument());
       } while (eat(','));
     }
     if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
@@ -775,6 +821,9 @@ class FormulaParser {
   Sheet& sheet_;
   allocators::IAllocator& a_;
   StringView src_;
+  List<Sheet::Place>* pending_;
+  uint32_t newest_ = 0;
+  bool unknown_ = false, hidden_ = false;
   uint64_t pos_ = 0;
   bool skip_ = false;
   bool syntax_ = false;
@@ -784,50 +833,106 @@ class FormulaParser {
 // ------------------------------------------------------------------------------------------------------------------------------------------------------
 // The sheet
 
-Sheet::Sheet(allocators::IAllocator& allocator) : allocator_(allocator), pending_(allocator) {
-  ArrayView<Cell*> view = allocate_view<Cell*>(allocator, kColumns * kRows);
-  cells_ = view.data();
-  for (uint64_t i = 0; i < view.size(); ++i) cells_[i] = nullptr;
+Sheet::Sheet(allocators::IAllocator& allocator, Workbook* book)
+    : allocator_(allocator), book_(book), clock_(book ? &book->clock() : &own_clock_), pages_(allocator), widths_(allocator) {}
+
+Sheet::~Sheet() { clear(); }
+
+const Sheet::Row* Sheet::row_at(uint32_t row) const {
+  const uint32_t page = row / kPageRows;
+  return page < pages_.count() && pages_[page] ? &pages_[page]->rows[row % kPageRows] : nullptr;
 }
 
-Sheet::~Sheet() {
-  if (cells_) {
-    for (uint32_t i = 0; i < kColumns * kRows; ++i) {
-      if (cells_[i]) {
-        cells_[i]->~Cell();
-        allocator_.deallocate(cells_[i]);
-      }
-    }
-    allocator_.deallocate(cells_);
+uint32_t Sheet::slot_of(const Row& row, uint32_t column) {
+  uint32_t low = 0, high = row.count;
+  if (high > 0 && row.slots[high - 1].column < column) return high;   // (files are read from left to right)
+  while (low < high) {
+    const uint32_t mid = (low + high) / 2;
+    if (row.slots[mid].column < column) low = mid + 1;
+    else high = mid;
   }
+  return low;
+}
+
+Sheet::Cell* Sheet::cell(uint32_t column, uint32_t row) const {
+  const Row* r = row_at(row);
+  if (!r) return nullptr;
+  const uint32_t at = slot_of(*r, column);
+  return at < r->count && r->slots[at].column == column ? r->slots[at].cell : nullptr;
 }
 
 Sheet::Cell* Sheet::make_cell(uint32_t column, uint32_t row) {
-  if (!cells_ || column >= kColumns || row >= kRows) return nullptr;
-  Cell*& slot = cells_[row * kColumns + column];
-  if (!slot) {
-    void* memory = allocator_.allocate(sizeof(Cell));
+  if (column >= kColumns || row >= kRows) return nullptr;
+  const uint32_t page = row / kPageRows;
+  if (page >= pages_.count() && !pages_.resize(page + 1)) [[unlikely]] return nullptr;
+  if (!pages_[page]) {
+    void* memory = allocator_.allocate(sizeof(Page));
     if (!memory) [[unlikely]] return nullptr;
-    slot = new (memory) Cell(allocator_);
+    pages_[page] = new (memory) Page;
   }
-  return slot;
+  Row& r = pages_[page]->rows[row % kPageRows];
+  const uint32_t at = slot_of(r, column);
+  if (at < r.count && r.slots[at].column == column) return r.slots[at].cell;
+  if (r.count == r.slots.size()) {
+    ArrayView<Slot> more = allocate_view<Slot>(allocator_, r.count ? uint64_t{r.count} * 2 : 4);
+    if (more.empty()) [[unlikely]] return nullptr;
+    if (r.count) more.first(r.count).copy_from(ArrayView<const Slot>(r.slots).first(r.count));
+    release_view(allocator_, r.slots);
+    r.slots = more;
+  }
+  void* memory = allocator_.allocate(sizeof(Cell));
+  if (!memory) [[unlikely]] return nullptr;
+  Cell* made = new (memory) Cell(allocator_);
+  for (uint32_t i = r.count; i > at; --i) r.slots[i] = r.slots[i - 1];
+  r.slots[at] = {column, made};
+  ++r.count;
+  return made;
+}
+
+bool Sheet::next_slot(uint32_t* column, uint32_t* row, uint32_t c0, uint32_t c1, uint32_t r1) const {
+  uint32_t c = *column, r = *row;
+  while (r <= r1) {
+    const uint32_t page = r / kPageRows;
+    if (page >= pages_.count()) return false;
+    if (!pages_[page]) {
+      r = (page + 1) * kPageRows;
+      c = c0;
+      continue;
+    }
+    const Row& here = pages_[page]->rows[r % kPageRows];
+    if (c <= c1 && here.count != 0) {
+      const uint32_t at = slot_of(here, c);
+      if (at < here.count && here.slots[at].column <= c1) {
+        *column = here.slots[at].column;
+        *row = r;
+        return true;
+      }
+    }
+    ++r;
+    c = c0;
+  }
+  return false;
+}
+
+bool Sheet::next_cell(uint32_t* column, uint32_t* row) const {
+  for (; next_slot(column, row, 0, kColumns - 1, kRows - 1); ++*column)
+    if (!cell(*column, *row)->typed.empty()) return true;
+  return false;
 }
 
 bool Sheet::set_text(uint32_t column, uint32_t row, StringView typed) {
-  if (column >= kColumns || row >= kRows || !cells_) return false;
+  if (column >= kColumns || row >= kRows) return false;
   Cell* c = cell(column, row);
   if (!c) {
     if (typed.empty()) return true;
     c = make_cell(column, row);
     if (!c) return false;
   }
-  if (c->typed.size() == typed.size()) {   // nothing changes: nothing is recalculated
-    bool same = true;
-    for (uint64_t i = 0; i < typed.size() && same; ++i) same = c->typed[i] == typed[i];
-    if (same) return true;
-  }
+  if (c->typed.equals(typed)) return true;   // nothing changes: nothing is recalculated
   if (!c->typed.assign(typed)) [[unlikely]] return false;
   changed();
+  c->typed_at = clock_->now;
+  c->from_file = false;
   return true;
 }
 
@@ -836,24 +941,39 @@ StringView Sheet::text(uint32_t column, uint32_t row) const {
   return c ? c->typed.view() : StringView();
 }
 
-bool Sheet::is_valid(uint32_t column, uint32_t row) const {
+bool Sheet::is_formula(uint32_t column, uint32_t row) const {
+  StringView formula;
+  bool array;
+  return formula_of(text(column, row), &formula, &array);
+}
+
+uint16_t Sheet::format(uint32_t column, uint32_t row) const {
   const Cell* c = cell(column, row);
-  return !c || c->typed.empty() || c->generation == generation_;
+  return c ? c->format : 0;
 }
 
-void Sheet::queue(uint32_t column, uint32_t row) {
-  const uint32_t index = row * kColumns + column;
-  for (uint64_t i = 0; i < pending_.count(); ++i)
-    if (pending_[i] == index) return;
-  pending_.push_back(index);
+bool Sheet::set_format(uint32_t column, uint32_t row, uint16_t format) {
+  Cell* c = cell(column, row);
+  if (!c && format == 0) return true;
+  if (!c) c = make_cell(column, row);
+  if (!c) return false;
+  modified_ = modified_ || c->format != format;
+  c->format = format;
+  return true;
 }
 
-void Sheet::value_of(uint32_t column, uint32_t row, Value* out) {
+bool Sheet::set_column_width(uint32_t column, uint32_t width) {
+  if (column >= kColumns || column_width(column) == width) return true;
+  if (column >= widths_.count() && !widths_.resize(column + 1)) [[unlikely]] return false;
+  widths_[column] = static_cast<uint16_t>(width > 4000 ? 4000 : width);
+  return true;
+}
+
+void Sheet::value_of(Cell* c, List<Place>* pending, Value* out) {
   out->kind = ValueKind::Empty;
   out->text.clear();
-  Cell* c = cell(column, row);
   if (!c || c->typed.empty()) return;
-  if (c->generation == generation_) {
+  if (c->generation == clock_->now) {
     out->kind = c->kind;
     out->number = c->number;
     out->error = c->error;
@@ -865,129 +985,204 @@ void Sheet::value_of(uint32_t column, uint32_t row, Value* out) {
     out->error = ErrorKind::Cycle;
     return;
   }
-  queue(column, row);
+  if (!c->queued) c->queued = pending->push_back({this, c});
   out->error = ErrorKind::Pending;
 }
 
 // One run of the formula in a cell. Returns false when it had to give up because a cell it reads is not worked out yet.
-bool Sheet::evaluate(Cell* c) {
+bool Sheet::evaluate(Cell* c, List<Place>* pending) {
   Value v(allocator_);
   const StringView typed = c->typed.view();
+  StringView formula;
+  bool array = false;
+  uint32_t changed_at = c->typed_at;
   if (typed.empty()) {
     v.kind = ValueKind::Empty;
-  } else if (typed[0] == '=' && typed.size() > 1) {
-    FormulaParser parser(*this, typed.substr(1));
+  } else if (formula_of(typed, &formula, &array)) {
+    FormulaParser parser(*this, formula, pending);
     v = parser.parse_all();
-    if (v.kind == ValueKind::Error && v.error == ErrorKind::Pending) return false;
+    if (pending->count() != 0) return false;
+    changed_at = parser.newest() > changed_at ? parser.newest() : changed_at;
+    if (c->from_file && v.kind == ValueKind::Error && parser.unknown() && (parser.sees_all() ? changed_at : clock_->now) <= clock_->loaded) {
+      c->changed_at = changed_at;   // (the result in the file stands)
+      return true;
+    }
     if (v.kind == ValueKind::Empty) {   // (a reference to an empty cell shows as 0)
       v.kind = ValueKind::Number;
       v.number = 0;
     }
+  } else if (parse_number(typed, &v.number)) {
+    v.kind = ValueKind::Number;
+  } else if (typed.equals_ignore_case("TRUE") || typed.equals_ignore_case("FALSE")) {
+    v.kind = ValueKind::Boolean;
+    v.number = typed.equals_ignore_case("TRUE");
+  } else if (typed[0] == '#' && error_from_text(typed, &v.error)) {
+    v.kind = ValueKind::Error;
   } else {
-    double d;
-    if (parse_number(typed, &d)) {
-      v.kind = ValueKind::Number;
-      v.number = d;
-    } else {
-      v.kind = ValueKind::Text;
-      v.text.assign(typed);
-    }
+    v.kind = ValueKind::Text;
+    if (!v.text.assign(typed[0] == '\'' ? typed.substr(1) : typed)) [[unlikely]] v.text.clear();
   }
+  c->changed_at = changed_at;
+  c->from_file = false;
   c->kind = v.kind;
   c->number = v.number;
   c->error = v.error;
-  c->text.assign(v.text.view());
+  c->text = util::move(v.text);
   return true;
 }
 
 // Works out a cell by keeping the cells to do on a list of our own, not by calling down into each cell a formula reads: a long chain of cells would
 // otherwise use as much stack as it is long.
-bool Sheet::make_valid(uint32_t column, uint32_t row) {
-  if (is_valid(column, row)) return true;
-  List<uint32_t> stack(allocator_);
-  auto begin = [&](uint32_t index) {
-    cells_[index]->evaluating = true;
-    return stack.push_back(index);
-  };
-  if (!begin(row * kColumns + column)) return false;
+bool Sheet::make_valid(Cell* wanted) {
+  const uint32_t now = clock_->now;
+  if (wanted->typed.empty() || wanted->generation == now) return true;
+  List<Place> stack(allocator_), pending(allocator_);
+  if (!stack.push_back({this, wanted})) [[unlikely]] return false;
+  wanted->evaluating = true;
   bool ok = true;
   while (stack.count() && ok) {
-    const uint32_t index = stack[stack.count() - 1];
-    Cell* c = cells_[index];
-    pending_.clear();
-    if (evaluate(c)) {
-      c->generation = generation_;
-      c->evaluating = false;
-      stack.remove_at(stack.count() - 1);
+    const Place top = stack[stack.count() - 1];
+    pending.clear();
+    if (top.sheet->evaluate(top.cell, &pending)) {
+      top.cell->generation = now;
+      top.cell->evaluating = false;
+      (void)stack.remove_at(stack.count() - 1);
       continue;
     }
-    // It waits for the cells in pending_: they go on top, and the formula runs again once they are done.
-    for (uint64_t i = 0; i < pending_.count() && ok; ++i) {
-      const uint32_t p = pending_[i];
-      if (cells_[p]->generation != generation_ && !cells_[p]->evaluating) ok = begin(p);
+    // It waits for the cells in `pending`: they go on top, and the formula runs again once they are done.
+    ok = pending.count() != 0 && stack.append(ArrayView<const Place>(pending.view()));
+    for (const Place& p : pending.view()) {
+      p.cell->queued = false;
+      p.cell->evaluating = ok;
     }
-    if (pending_.count() == 0) ok = false;   // (cannot happen: it said it was waiting)
   }
-  for (uint64_t i = 0; i < stack.count(); ++i) cells_[stack[i]]->evaluating = false;   // out of memory: leave nothing marked
-  pending_.clear();
+  for (const Place& p : stack.view()) p.cell->evaluating = false;   // out of memory: leave nothing marked
   return ok;
 }
 
 bool Sheet::display(uint32_t column, uint32_t row, String* out, bool* right) {
   out->clear();
   if (right) *right = false;
-  const Cell* c = cell(column, row);
+  Cell* c = cell(column, row);
   if (!c || c->typed.empty()) return true;
-  if (!make_valid(column, row)) return false;
+  if (!make_valid(c)) return false;
+  const StringView code = book_ ? book_->format(c->format) : StringView();
   switch (c->kind) {
     case ValueKind::Number:
-      format_number(c->number, out);
       if (right) *right = true;
+      if (!code.empty()) return append_formatted(out, code, c->number);
+      format_number(c->number, out);
       return true;
-    case ValueKind::Text: return out->assign(c->text.view());
+    case ValueKind::Boolean: return out->assign(c->number != 0 ? "TRUE" : "FALSE");
+    case ValueKind::Text: return code.empty() ? out->assign(c->text.view()) : append_formatted_text(out, code, c->text.view());
     case ValueKind::Error: return out->assign(error_text(c->error));
     default: return true;
   }
 }
 
 bool Sheet::number(uint32_t column, uint32_t row, double* out) {
-  const Cell* c = cell(column, row);
-  if (!c || c->typed.empty() || !make_valid(column, row)) return false;
+  Cell* c = cell(column, row);
+  if (!c || c->typed.empty() || !make_valid(c)) return false;
   if (c->kind != ValueKind::Number) return false;
   *out = c->number;
   return true;
 }
 
-void Sheet::clear() {
-  if (!cells_) return;
-  bool any = false;
-  for (uint32_t i = 0; i < kColumns * kRows; ++i) {
-    if (cells_[i]) {
-      cells_[i]->~Cell();
-      allocator_.deallocate(cells_[i]);
-      cells_[i] = nullptr;
-      any = true;
-    }
+bool Sheet::content(uint32_t column, uint32_t row, CellContent* out) {
+  *out = CellContent();
+  Cell* c = cell(column, row);
+  if (!c) return true;
+  out->format = c->format;
+  if (c->typed.empty()) return true;
+  if (!make_valid(c)) [[unlikely]] return false;
+  (void)formula_of(c->typed.view(), &out->formula, &out->array);
+  out->kind = c->kind;
+  out->number = c->number;
+  out->error = c->error;
+  out->text = c->text.view();
+  return true;
+}
+
+bool Sheet::load(uint32_t column, uint32_t row, const CellContent& content) {
+  Cell* c = make_cell(column, row);
+  if (!c) [[unlikely]] return false;
+  c->format = content.format;
+  c->typed.clear();
+  c->text.clear();
+  c->kind = content.kind;
+  c->number = content.number;
+  c->error = content.error;
+  if (content.kind == ValueKind::Number && !(content.number >= -1.7976931348623157e308 && content.number <= 1.7976931348623157e308)) {
+    c->kind = ValueKind::Error;
+    c->error = ErrorKind::Number;
   }
-  if (any) changed();
+  changed();
+  c->typed_at = clock_->now;
+  c->from_file = !content.formula.empty() && content.kind != ValueKind::Empty;
+  if (!content.formula.empty()) {
+    return c->text.assign(content.text) && c->typed.append(content.array ? "{=" : "=") && c->typed.append(content.formula) && (!content.array || c->typed.push_back('}'));
+  }
+  switch (c->kind) {
+    case ValueKind::Number: script::number_to_string(c->number, &c->typed); return !c->typed.empty();
+    case ValueKind::Boolean: return c->typed.assign(content.number != 0 ? "TRUE" : "FALSE");
+    case ValueKind::Error: return c->typed.assign(error_text(c->error));
+    case ValueKind::Text: {
+      // Text that would read as something else when typed gets its apostrophe.
+      const StringView t = content.text;
+      StringView formula;
+      double number;
+      bool array;
+      ErrorKind error;
+      const bool mark = !t.empty() && (t[0] == '\'' || parse_number(t, &number) || formula_of(t, &formula, &array) || t.equals_ignore_case("TRUE") || t.equals_ignore_case("FALSE") ||
+                                       (t[0] == '#' && error_from_text(t, &error)));
+      return (!mark || c->typed.push_back('\'')) && c->typed.append(t);
+    }
+    default: return true;
+  }
+}
+
+bool Sheet::replace_formula(uint32_t column, uint32_t row, StringView formula) {
+  Cell* c = cell(column, row);
+  if (!c) return false;
+  const bool array = c->typed.view().starts_with('{');
+  String next(allocator_);
+  if (!next.append(array ? "{=" : "=") || !next.append(formula) || (array && !next.push_back('}'))) [[unlikely]] return false;
+  c->typed = util::move(next);
+  changed();
+  c->typed_at = clock_->now;
+  return true;
+}
+
+void Sheet::clear() {
+  bool any = false;
+  for (Page* page : pages_.view()) {
+    if (!page) continue;
+    for (Row& row : page->rows) {
+      for (uint32_t i = 0; i < row.count; ++i) {
+        row.slots[i].cell->~Cell();
+        allocator_.deallocate(row.slots[i].cell);
+        any = true;
+      }
+      release_view(allocator_, row.slots);
+    }
+    allocator_.deallocate(page);
+  }
+  pages_.clear();
+  widths_.clear();
+  if (!any) return;
+  changed();
+  cleared_at_ = clock_->now;
 }
 
 void Sheet::clear_range(uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1) {
-  for (uint32_t r = r0; r <= r1 && r < kRows; ++r)
-    for (uint32_t c = c0; c <= c1 && c < kColumns; ++c)
-      if (cell(c, r)) set_text(c, r, StringView());
+  for (uint32_t c = c0, r = r0; next_slot(&c, &r, c0, c1, r1); ++c) set_text(c, r, StringView());
 }
 
 void Sheet::used_extent(uint32_t* columns, uint32_t* rows) const {
   uint32_t max_c = 0, max_r = 0;
-  for (uint32_t r = 0; r < kRows; ++r) {
-    for (uint32_t c = 0; c < kColumns; ++c) {
-      const Cell* cl = cells_ ? cells_[r * kColumns + c] : nullptr;
-      if (cl && !cl->typed.empty()) {
-        if (c + 1 > max_c) max_c = c + 1;
-        if (r + 1 > max_r) max_r = r + 1;
-      }
-    }
+  for (uint32_t c = 0, r = 0; next_cell(&c, &r); ++c) {
+    max_c = c + 1 > max_c ? c + 1 : max_c;
+    max_r = r + 1;
   }
   *columns = max_c;
   *rows = max_r;
@@ -996,7 +1191,7 @@ void Sheet::used_extent(uint32_t* columns, uint32_t* rows) const {
 // ------------------------------------------------------------------------------------------------------------------------------------------------------
 // CSV
 
-bool Sheet::load_csv(StringView t, uint32_t* dropped) {
+bool Sheet::load_csv(StringView t, uint32_t* dropped, char separator) {
   clear();
   uint32_t lost = 0;
   uint32_t column = 0, row = 0;
@@ -1028,7 +1223,7 @@ bool Sheet::load_csv(StringView t, uint32_t* dropped) {
     }
     if (ch == '"' && !field_started) {
       in_quotes = quoted = field_started = true;
-    } else if (ch == ',') {
+    } else if (ch == separator) {
       finish_field();
       ++column;
     } else if (ch == '\n' || ch == '\r') {
@@ -1048,31 +1243,61 @@ bool Sheet::load_csv(StringView t, uint32_t* dropped) {
   return ok;
 }
 
-bool Sheet::save_csv(String* out) const {
+// Is the cell's formula good in a text file, which has this sheet only and no results? Not one that reads other sheets, an array formula (nothing there
+// says it is one) or one whose result only its old file knows.
+bool Sheet::stands_alone(uint32_t column, uint32_t row) {
+  CellContent content;
+  const Cell* c = cell(column, row);
+  if (!c || !this->content(column, row, &content)) [[unlikely]] return true;
+  if (content.array || c->from_file) return false;
+  for (uint64_t at = 0;;) {
+    const FormulaPiece piece = next_piece_of(content.formula, &at);
+    if (piece.kind == FormulaPiece::End) return true;
+    if (piece.kind == FormulaPiece::Reference && !piece.reference.sheet.empty()) return false;
+  }
+}
+
+bool Sheet::save_csv(String* out, char separator) {
   out->clear();
   uint32_t columns, rows;
   used_extent(&columns, &rows);
+  const bool even = uint64_t{columns} * rows <= (16u << 20);   // every row as long as the longest, unless that would be mostly separators
+  String shown(allocator_);
+  uint32_t next_c = 0, next_r = 0;
+  bool more = next_cell(&next_c, &next_r);
   for (uint32_t r = 0; r < rows; ++r) {
-    for (uint32_t c = 0; c < columns; ++c) {
-      if (c > 0 && !out->push_back(',')) [[unlikely]] return false;
-      const StringView v = text(c, r);
-      bool quote = false;
-      for (uint64_t i = 0; i < v.size(); ++i) {
-        const char ch = v[i];
-        if (ch == ',' || ch == '"' || ch == '\n' || ch == '\r') quote = true;
+    uint32_t written = 0;   // separators in this row
+    while (more && next_r == r) {
+      for (; written < next_c; ++written)
+        if (!out->push_back(separator)) [[unlikely]] return false;
+      StringView v = text(next_c, r);
+      double d;
+      const StringView code = book_ ? book_->format(format(next_c, r)) : StringView();
+      if (is_date_kind(format_kind(code)) && parse_number(v, &d)) {
+        shown.clear();
+        if (!append_formatted(&shown, code, d)) [[unlikely]] return false;
+        v = shown.view().trimmed();
+      } else if (is_formula(next_c, r) && !stands_alone(next_c, r)) {
+        if (!display(next_c, r, &shown)) [[unlikely]] return false;
+        v = shown.view().trimmed();
+      } else if (v.starts_with('\'')) {
+        v = v.substr(1);
       }
-      if (!v.empty() && (v[0] == ' ' || v[v.size() - 1] == ' ')) quote = true;
+      ++next_c;
+      more = next_cell(&next_c, &next_r);
+      bool quote = !v.empty() && (v[0] == ' ' || v[v.size() - 1] == ' ');
+      for (const char ch : v) quote = quote || ch == separator || ch == '"' || ch == '\n' || ch == '\r';
       if (!quote) {
         if (!out->append(v)) [[unlikely]] return false;
         continue;
       }
       if (!out->push_back('"')) [[unlikely]] return false;
-      for (uint64_t i = 0; i < v.size(); ++i) {
-        if (v[i] == '"' && !out->push_back('"')) [[unlikely]] return false;
-        if (!out->push_back(v[i])) [[unlikely]] return false;
-      }
+      for (const char ch : v)
+        if ((ch == '"' && !out->push_back('"')) || !out->push_back(ch)) [[unlikely]] return false;
       if (!out->push_back('"')) [[unlikely]] return false;
     }
+    for (; even && written + 1 < columns; ++written)
+      if (!out->push_back(separator)) [[unlikely]] return false;
     if (!out->push_back('\n')) [[unlikely]] return false;
   }
   return true;
@@ -1083,58 +1308,24 @@ bool Sheet::save_csv(String* out) const {
 
 bool Sheet::shift_references(StringView f, int32_t dc, int32_t dr, String* out) {
   out->clear();
-  uint64_t i = 0;
-  while (i < f.size()) {
-    const char ch = f[i];
-    if (ch == '"') {   // text is copied as it is
-      uint64_t j = i + 1;
-      while (j < f.size()) {
-        if (f[j] == '"') {
-          if (j + 1 < f.size() && f[j + 1] == '"') {
-            j += 2;
-            continue;
-          }
-          ++j;
-          break;
-        }
-        ++j;
-      }
-      if (!out->append(f.substr(i, j - i))) [[unlikely]] return false;
-      i = j;
+  // (the braces of an array formula and the '=' are symbols like any other)
+  for (uint64_t at = 0;;) {
+    const FormulaPiece p = next_piece_of(f, &at);
+    if (p.kind == FormulaPiece::End) return true;
+    if (p.kind != FormulaPiece::Reference) {
+      if (!out->append(p.text)) [[unlikely]] return false;
       continue;
     }
-    if (is_letter(ch) || ch == '$' || ch == '_') {
-      uint64_t j = i;
-      while (j < f.size() && (is_letter(f[j]) || is_digit(f[j]) || f[j] == '$' || f[j] == '_' || f[j] == '.')) ++j;
-      const StringView word = f.substr(i, j - i);
-      uint32_t c, r;
-      if ((j >= f.size() || f[j] != '(') && parse_reference(word, &c, &r)) {
-        const bool column_fixed = word[0] == '$';
-        uint64_t k = column_fixed ? 1 : 0;
-        while (k < word.size() && is_letter(word[k])) ++k;
-        const bool row_fixed = k < word.size() && word[k] == '$';
-        const int64_t nc = column_fixed ? static_cast<int64_t>(c) : static_cast<int64_t>(c) + dc;
-        const int64_t nr = row_fixed ? static_cast<int64_t>(r) : static_cast<int64_t>(r) + dr;
-        if (nc < 0 || nc >= static_cast<int64_t>(kColumns) || nr < 0 || nr >= static_cast<int64_t>(kRows)) {
-          if (!out->append("#REF!")) [[unlikely]] return false;
-        } else {
-          if (column_fixed && !out->push_back('$')) [[unlikely]] return false;
-          if (nc >= 26 && !out->push_back(static_cast<char>('A' + nc / 26 - 1))) [[unlikely]] return false;
-          if (!out->push_back(static_cast<char>('A' + nc % 26))) [[unlikely]] return false;
-          if (row_fixed && !out->push_back('$')) [[unlikely]] return false;
-          if (!out->append_uint(static_cast<uint64_t>(nr + 1))) [[unlikely]] return false;
-        }
-        i = j;
-        continue;
-      }
-      if (!out->append(word)) [[unlikely]] return false;
-      i = j;
-      continue;
-    }
-    if (!out->push_back(ch)) [[unlikely]] return false;
-    ++i;
+    Reference ref = p.reference;
+    auto shift = [](uint32_t* value, bool fixed, int32_t by, uint32_t limit) {
+      const int64_t moved = static_cast<int64_t>(*value) + (fixed ? 0 : by);
+      if (moved < 0 || moved >= static_cast<int64_t>(limit)) return false;
+      *value = static_cast<uint32_t>(moved);
+      return true;
+    };
+    const bool inside = shift(&ref.c0, ref.c0_fixed, dc, kColumns) && shift(&ref.c1, ref.c1_fixed, dc, kColumns) && shift(&ref.r0, ref.r0_fixed, dr, kRows) && shift(&ref.r1, ref.r1_fixed, dr, kRows);
+    if (!(inside ? append_reference(out, ref) : out->append("#REF!"))) [[unlikely]] return false;
   }
-  return true;
 }
 
 }  // namespace spreadsheet
