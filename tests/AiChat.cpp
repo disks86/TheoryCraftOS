@@ -18,7 +18,7 @@
 
 // Talks to a model file on the development machine through the whole assistant (src/Ai/Assistant.hpp): chat template, tools, saved conversations. Needs a model;
 // tests/ai_run.sh --chat builds and starts it. Each argument that is no option is one message; questions are answered with yes (--no: with no).
-//   AiChat <model.gguf> [--cpu] [--no] [--web] [--nothink] [-c context] [-d device MB] "message" "message" ...
+//   AiChat <model.gguf> [--cpu] [--no] [--web] [--nothink] [--notools] [-c context] [-d device MB] [--media <mmproj.gguf>] "message" [--file <picture or recording>] "message about it" ...
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
   Host machine;
   filesystem::RamFileSystem files(allocator);
   const char* path = nullptr;
-  const char* messages[64];
+  const char *messages[64], *attached[64] = {}, *media = nullptr;      // attached: to the message of the same number
   int count = 0;
   bool cpu = false, yes = true;
   ai::AssistantSettings wanted(allocator);
@@ -61,8 +61,11 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--no")) yes = false;
     else if (!strcmp(argv[i], "--web")) wanted.tools.web = true;
     else if (!strcmp(argv[i], "--nothink")) wanted.think = false;
+    else if (!strcmp(argv[i], "--notools")) wanted.tools = ai::ToolChoice{false, false, false};
     else if (!strcmp(argv[i], "-c") && i + 1 < argc) wanted.context = static_cast<uint32_t>(atoi(argv[++i]));
     else if (!strcmp(argv[i], "-d") && i + 1 < argc) wanted.device_memory = strtoull(argv[++i], nullptr, 10) << 20;
+    else if (!strcmp(argv[i], "--media") && i + 1 < argc) media = argv[++i];
+    else if (!strcmp(argv[i], "--file") && i + 1 < argc && count < 64) attached[count] = argv[++i];
     else if (!path) path = argv[i];
     else if (count < 64) messages[count++] = argv[i];
   }
@@ -75,11 +78,16 @@ int main(int argc, char** argv) {
   };
   const char notes[] = "Shopping: 3 apples, 12 eggs, 1 bread.\nDentist on Friday at 14:30.\n";
   if (!put("/Desktop/Documents/notes.txt", notes, sizeof(notes) - 1)) return 1;
-  const int fd = open(path, O_RDONLY);
-  const uint64_t size = fd < 0 ? 0 : static_cast<uint64_t>(lseek(fd, 0, SEEK_END));
-  void* data = size ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
-  if (data == MAP_FAILED || !put("/Desktop/model.gguf", data, size)) return printf("cannot read %s\n", path), 1;
-  munmap(data, size);
+  const auto bring = [&](const char* from, const char* to) {
+    const int fd = open(from, O_RDONLY);
+    const uint64_t size = fd < 0 ? 0 : static_cast<uint64_t>(lseek(fd, 0, SEEK_END));
+    void* data = size ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    if (data == MAP_FAILED || !put(to, data, size)) return printf("cannot read %s\n", from), false;
+    munmap(data, size);
+    close(fd);
+    return true;
+  };
+  if (!bring(path, "/Desktop/model.gguf") || (media && !bring(media, "/Desktop/mmproj-model.gguf"))) return 1;
 
   if (!cpu) {
     machine.gpu = UniquePointer<HostGpu>::make(allocator, allocator);
@@ -116,11 +124,18 @@ int main(int argc, char** argv) {
   do usleep(20000);
   while (assistant.status(&s) && s.model.empty() && s.error.empty() && !s.download_failed);
   while (assistant.status(&s) && s.busy) usleep(20000);
-  (void)files.remove("/Desktop/model.gguf");
-  printf("[%s %s; %s on %s; tools %d, thinking %d, context %u]\n", s.download_result.c_str(), s.error.c_str(), s.model.c_str(), s.device.c_str(), s.model_has_tools, s.model_can_think, s.context);
+  (void)files.remove("/Desktop/model.gguf"), (void)files.remove("/Desktop/mmproj-model.gguf");
+  printf("[%s %s; %s on %s; tools %d, thinking %d, pictures %d, sounds %d, context %u]\n", s.download_result.c_str(), s.error.c_str(), s.model.c_str(), s.device.c_str(), s.model_has_tools, s.model_can_think,
+         s.model_takes_pictures, s.model_takes_sounds, s.context);
   uint64_t shown = 0;
   for (int i = 0; i < count; ++i) {
-    if (!assistant.send(messages[i])) return printf("refused\n"), 1;
+    List<String> with(allocator);
+    if (attached[i]) {
+      const char* slash = strrchr(attached[i], '/');
+      String to(allocator);
+      if (!to.assign("/Desktop/") || !to.append(slash ? slash + 1 : attached[i]) || !bring(attached[i], to.c_str()) || !with.push_back(util::move(to))) return 1;
+    }
+    if (!assistant.send(messages[i], with.view())) return printf("refused\n"), 1;
     while (assistant.status(&s) && s.busy) {
       if (s.activity == ai::Activity::Asking) {
         printf("  ? %s -> %s\n", s.question.c_str(), yes ? "yes" : "no");
@@ -134,6 +149,7 @@ int main(int argc, char** argv) {
         constexpr const char* kRoles[] = {"USER", "ASSISTANT", "TOOL"};
         printf("%s%s: ", kRoles[static_cast<int>(m.role)], m.failed ? " (failed)" : "");
         if (!m.thinking.empty()) printf("<thought %llu bytes> ", static_cast<unsigned long long>(m.thinking.size()));
+        for (const ai::Attachment& f : m.attachments.view()) printf("<%s> ", f.name.c_str());
         print(m.text), printf("\n");
         for (const ai::ToolCall& c : m.calls.view()) {
           String a(allocator);

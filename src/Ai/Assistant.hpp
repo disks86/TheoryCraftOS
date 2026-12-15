@@ -237,6 +237,7 @@ class Assistant {
   UniquePointer<MediaEncoder> encoder_;      // null: the model only reads
   List<UniquePointer<Seen>> seen_;
   TokenId next_id_ = 0;
+  bool uses_tools_ = false;      // of the loaded model
   UniquePointer<PromptWriter> writer_;
   String loaded_;                   // the model's name
   String loaded_folder_, loaded_system_;

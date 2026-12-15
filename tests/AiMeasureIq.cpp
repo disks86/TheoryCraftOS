@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
         e.pattern_own += pattern * pattern, e.pattern_both += pattern * (w - shift), e.shift_own += shift * shift, e.shift_both += shift * (w - pattern);
       }
     });
-    for (const auto& e : errors) 
+    for (const auto& e : errors)
       // (the scales were chosen to fit: the best factor for them is 1, if they were understood rightly)
       fprintf(stderr, "%s: %s is off by %.1f%%; best factor of the patterns %.3f, of the shifts %.3f\n", path, ai::tensor_type_info(e.first).name, 100 * sqrt(e.second.off / e.second.power),
               e.second.pattern_both / e.second.pattern_own, e.second.shift_own > 0 ? e.second.shift_both / e.second.shift_own : 1);

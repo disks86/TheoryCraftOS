@@ -723,7 +723,7 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
   *info = GpuShaderInfo{};
   info->buffers = 3, info->constant_rows = 2;
   switch (shader) {
-    case GpuShader::Multiply: 
+    case GpuShader::Multiply:
       info->buffers = is_iq_type(type) ? 4 : 3;
       MultiplyWriter(w, tokens == kTokensTogether ? kTokensTogether : 1).write(type);
       break;

@@ -30,7 +30,7 @@ constexpr CatalogModel kModels[] = {
     {"qwen3:0.6b", "Qwen3 0.6B", "Very small and quick, yet it can think and use tools. Good for trying things out.", "qwen3", "0.6B", 522640096, kTools, kThinks},
     {"gemma3:1b", "Gemma 3 1B", "A small model from Google that writes well in many languages.", "gemma3", "1B", 806058400},
     {"qwen2.5-coder:1.5b", "Qwen2.5 Coder 1.5B", "A small helper for programming: explains and completes code.", "qwen2", "1.5B", 986048576, kTools},
-    {"llama3.2:1b", "Llama 3.2 1B", "Meta's small model for summaries and short answers.", "llama", "1.2B", 1321082688, kTools},
+    {"llama3.2:1b", "Llama 3.2 1B", "Meta's small model for summaries and short answers.", "llama", "1.2B", 1321082688},
     {"qwen3:1.7b", "Qwen3 1.7B", "A good first choice for older computers: thinks and uses tools.", "qwen3", "1.7B", 1359279776, kTools, kThinks},
     {"granite3.3:2b", "Granite 3.3 2B", "IBM's small model for office work: summaries, questions about texts, sorting.", "granite", "2.5B", 1545303328, kTools, kThinks},
     {"smollm2:1.7b", "SmolLM2 1.7B", "A compact, fully open model from Hugging Face for everyday questions.", "llama", "1.7B", 1820414656, kTools},

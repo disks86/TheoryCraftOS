@@ -639,6 +639,9 @@ bool Assistant::load_model() {
     return false;
   }
   read_parameters(record);
+  // Llama 3.2 1B, and what is made from it (Ultravox): its template knows tools, but once there are any it calls them whatever it is asked, and never answers.
+  const ModelShape& shape = engine_->shape();
+  uses_tools_ = writer_->supports_tools() && !(shape.layers == 16 && shape.width == 2048 && shape.vocabulary == 128256);
   (void)(loaded_.assign(record.name) && loaded_folder_.assign(record.folder) && loaded_system_.assign(record.system));
   tools_.set_max_result(uint64_t{engine_->context()} * 3 / 4);      // (about a quarter of what it can remember)
   {
@@ -647,7 +650,7 @@ bool Assistant::load_model() {
     status_.device.clear();
     (void)(status_.device.append(device_kind_name(d.kind())) && (d.name() == device_kind_name(d.kind()) || d.name().empty() || (status_.device.append(" (") && status_.device.append(d.name()) && status_.device.append(")"))));
     status_.context = engine_->context();
-    status_.model_has_tools = writer_->supports_tools(), status_.model_can_think = writer_->supports_thinking();
+    status_.model_has_tools = uses_tools_, status_.model_can_think = writer_->supports_thinking();
     status_.model_takes_pictures = encoder_ && encoder_->shape().pictures(), status_.model_takes_sounds = encoder_ && encoder_->shape().sounds();
     status_.weights = engine_->weights_status();
   }
@@ -697,7 +700,7 @@ void Assistant::save_chat() {
 bool Assistant::instructions(String* out) const {
   AssistantSettings s(allocator_);
   if (!settings(&s)) [[unlikely]] return false;
-  bool ok = out->append(kInstructions) && (!writer_->supports_tools() || out->append(kToolInstructions));
+  bool ok = out->append(kInstructions) && (!uses_tools_ || out->append(kToolInstructions));
   TemplateClock t;
   if (host_.tools.now && host_.tools.now(host_.tools.context, &t))      // (the day only: it must not change with every message, or all would have to be read again)
     ok = ok && out->append(" Today is ") && out->append_int(t.year) && out->append(t.month < 10 ? "-0" : "-") && out->append_int(t.month) && out->append(t.day < 10 ? "-0" : "-") && out->append_int(t.day) && out->append(".");
@@ -848,7 +851,7 @@ bool Assistant::fit_prompt(bool think, List<TokenId>* prompt, bool* thinking) {
   PromptWriter::Request request;
   request.system = system;
   request.think = s.think && think;
-  if (writer_->supports_tools()) request.tools = tools_.definitions(s.tools);
+  if (uses_tools_) request.tools = tools_.definitions(s.tools);
   if (host_.tools.now) (void)host_.tools.now(host_.tools.context, &request.now);
   const uint32_t context = engine_->context(), reserve = context / 4 < 1024 ? context / 4 : 1024;
   uint32_t limit = context - reserve;
@@ -916,7 +919,7 @@ bool Assistant::write_answer(bool again) {
   }
   set_activity(Activity::Answering);
   const Tokenizer& tokenizer = engine_->tokenizer();
-  AnswerReader reader(allocator_, message, writer_->supports_tools(), thinking);
+  AnswerReader reader(allocator_, message, uses_tools_, thinking);
   const uint64_t start = host_.clock.now();
   Sampler sampler(allocator_, sampling_, start * 0x9E3779B97F4A7C15ull + read_.count());
   String piece(allocator_);

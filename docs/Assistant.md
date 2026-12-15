@@ -10,6 +10,8 @@ projects were read as references, and nothing was copied from them.
 - **Conversation** holds the conversations kept so far, the one that is open, and the line to say something in. Enter sends, Shift+Enter
   starts a new line, Esc stops the answer. What the model does with a tool is shown where it happens; *View > Thoughts and Tool Results*
   shows the details. The model is loaded with the first message and freed when the window closes (or with *Model > Free Memory*).
+  With a model that sees or hears, *Attach...* (Ctrl+O), a file dropped on the conversation, or a picture pasted (Ctrl+V) goes along with what is
+  said next. The files are copied, so a conversation keeps them when the original is moved, and they are deleted with it.
 - **Models** is where models come from: one list with those on this computer, downloads that stopped, and well-known ones to get. Typing
   narrows it; a name that is in no list can be downloaded as well:
 
@@ -20,7 +22,8 @@ projects were read as references, and nothing was copied from them.
   | `registry.example.com/space/model:tag` | another registry with the same protocol |
 
   Downloads are checked against their SHA-256, go on where they stopped (also after a restart), and wait for each other. *Import File...*
-  copies a `.gguf` file of the user's own. The first model that arrives is chosen by itself.
+  copies a `.gguf` file of the user's own. The part of a model that sees or hears (a second file, `mmproj...`) is fetched or copied with it; if it cannot
+  be used, the model is there all the same and the page says why it does not see. The first model that arrives is chosen by itself.
 - **Settings** has the user's own instructions, the length of conversations, how much memory a model may take, whether models that can
   should think first, *Use only the CPU*, and which tools the assistant may use.
 
@@ -39,7 +42,8 @@ page says is given to the model as a tool's answer, with the names of control to
 to be the user or the system; it can still mislead a model, which is why everything that changes something asks.
 
 Models write their calls in different ways; `AnswerReader` knows those of Qwen, Hermes, Granite, Phi, Mistral and Llama 3. A model whose
-template has no place for tools is told of none.
+template has no place for tools is told of none, and neither is Llama 3.2 1B (and what is made from it, such as Ultravox): once it knows of tools it calls
+them whatever it is asked, and never answers.
 
 ## What it runs on
 
@@ -64,16 +68,32 @@ template has no place for tools is told of none.
 
 How much of the model is in the device's memory is on the Settings page.
 
+## Pictures and sound
+
+`MediaInput` makes a file into what an encoder takes, and `MediaEncoder` makes that into vectors that the language model reads in place of words
+(`Engine::read_values`), on the same device as the model:
+
+| Kind (`clip.projector_type`) | Models | What it gets |
+| --- | --- | --- |
+| `idefics3` | SmolVLM, Idefics 3 | the picture in up to 4 x 4 squares, then as a whole |
+| `gemma3` | Gemma 3 from 4B | the picture as one square, whose parts see each other in the language model too |
+| `ultravox` | Ultravox | the loudness of 80 or 128 bands of pitch, 100 times a second, in pieces of 30 s; at most 30 minutes |
+
+Pictures: PNG, JPEG, WebP, GIF (its first frame), BMP, TIFF, QOI, TGA, PNM. Sound: WAV, MP3, Ogg Vorbis, Opus, FLAC, AAC, M4A, AIFF, AU. The encoder's layers
+take turns on the device like the model's if they do not all fit. Its results are kept while the model is loaded, so that going on with a conversation
+does not need them computed again. A model that does not see or hear is told the attachment's name and that it cannot perceive it.
+
 ## Formats
 
 GGUF versions 2 and 3; the architectures `llama` (also Mistral, SmolLM), `qwen2`, `qwen3`, `qwen2moe`, `qwen3moe`, `granite`, `granitemoe`,
-`olmoe`, `gemma3`, `phi3`; weights as F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL and IQ4_XS; byte-level
+`olmoe`, `gemma3`, `phi3`; weights as F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_0, Q5_1, Q4_K, Q4_0, Q4_1, Q3_K, Q2_K, IQ4_NL, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS,
+IQ2_XS, IQ2_S, IQ1_S and IQ1_M; contexts stretched by a factor, with YaRN, or with Phi 3's and Llama 3's factors; byte-level
 and sentence-piece vocabularies; chat templates in the Jinja language (`src/Ai/Template`).
 
 ## Files
 
-`/AppStore/Assistant`: `settings.json`, `Chats/<number>.json` with `index.json`, and `Models/<model>/` with `model.json` and the model in parts of
-at most 2 GiB (the primary volume is FAT32).
+`/AppStore/Assistant`: `settings.json`, `Chats/<number>.json` with `index.json`, `Attachments/<number>.<extension>`, and `Models/<model>/` with `model.json` and the
+model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) of at most 2 GiB (the primary volume is FAT32).
 
 ## Open gaps
 
@@ -81,15 +101,21 @@ at most 2 GiB (the primary volume is FAT32).
   maker's compiler and firmware. Such a machine uses its GPU. The neural unit's path is tested with a simulated one.
 - The GPU is used through the 3D devices that have storage buffers and compute shaders. With a device that has none (the CPU renderer, for
   one) the model runs on the CPU.
-- IQ1, IQ2 and IQ3 weights are refused by name. Contexts stretched with YaRN are limited to the length the model was trained with.
-- Checked with real models: `llama` (SmolLM2), `qwen3` and `granitemoe`. The other architectures are written from their descriptions and checked only with
-  small made-up models, and the GPU only with AMD's (on the host, and from the kernel through Venus).
-- Pictures and sound cannot be given to a model.
+- Checked with real models: `llama` (SmolLM2, Llama 3.2), `qwen3`, `granitemoe` and `gemma3`, and all three kinds of encoder. The other architectures are
+  written from their descriptions and checked only with small made-up models, and the GPU only with AMD's (on the host, and from the kernel through Venus).
+- IQ1 and the smallest IQ2 weights cost a small model its sense. Llama 3.2 1B's loss on a text is 2.39 with Q8_0, 2.49 with IQ3_S, 2.91 with IQ2_S, 3.71 with
+  IQ2_XXS, 4.84 with IQ1_M and 6.58 with IQ1_S. They are meant for very large models, with which they were not tried here.
+- Other encoders are refused in plain words: those of LLaVA, Qwen2-VL and Qwen2.5-VL (whose language model needs positions in three directions), Voxtral,
+  Pixtral and others. Files that hold the encoder and the language model in one (some of Ollama's own) are used for text only.
+- Ultravox was checked with speech of up to 11 seconds.
+- The conversation shows an attachment's name, not the picture.
 
 ## Tests
 
-- `tests/run_host_tests.sh AiEngineTest AiAssistantTest AiModelStoreTest AiTemplateTest UiGuideTest`: arithmetic, files (cut short and with bits
-  flipped), streaming against a whole model, the neural unit's path, downloads, templates, the service with real threads (also ThreadSanitizer), the window.
-- `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU.
-- `tests/assistant_qemu.sh [model]`: the kernel fetches a model from the network, loads it and is asked questions. `MEMORY=<MB>`
+- `tests/run_host_tests.sh AiEngineTest AiMediaTest AiAssistantTest AiModelStoreTest AiTemplateTest UiGuideTest`: arithmetic, files (cut short and with bits
+  flipped), streaming against a whole model, the neural unit's path, the encoders against the same calculation written down plainly, downloads, templates, the service with real threads (also ThreadSanitizer), the window.
+- `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU; `--chat <model.gguf> --media <mmproj.gguf> --file <picture or
+  recording> "..."` gives it something to see or hear. `--measure-iq` works out the tables of the IQ weight types (`src/Ai/IqTables.inc`) from a model
+  in two forms.
+- `tests/assistant_qemu.sh [model]`: the kernel fetches a model from the network, loads it and asks it questions, and shows a picture to one that sees. `MEMORY=<MB>`
   lets it take less of the device than it needs, so that it is streamed; `TARGET=run-std` has no GPU, so that it runs on the CPU.
