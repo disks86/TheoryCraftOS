@@ -668,6 +668,34 @@ add_executable(BOOTX64
   src/Database/Postgres/PostgresConnection.cpp
   src/Database/Postgres/PostgresCatalog.cpp
   src/Database/Postgres/PostgresDriver.cpp
+  src/Database/MySql/MySqlAuth.cpp
+  src/Database/MySql/MySqlCatalog.cpp
+  src/Database/MySql/MySqlConnection.cpp
+  src/Database/MySql/MySqlDriver.cpp
+  src/Database/MySql/MySqlEd25519.cpp
+  src/Database/MySql/MySqlText.cpp
+  src/Database/MySql/MySqlValue.cpp
+  src/Database/Redis/RedisConnection.cpp
+  src/Database/Redis/RedisDriver.cpp
+  src/Database/Redis/RedisProtocol.cpp
+  src/Database/Redis/RedisShape.cpp
+  src/Database/Redis/RedisText.cpp
+  src/Database/Mongo/Bson.cpp
+  src/Database/Mongo/MongoAuth.cpp
+  src/Database/Mongo/MongoCatalog.cpp
+  src/Database/Mongo/MongoCommands.cpp
+  src/Database/Mongo/MongoConnection.cpp
+  src/Database/Mongo/MongoDriver.cpp
+  src/Database/Mongo/MongoScript.cpp
+  src/Database/Mongo/MongoTable.cpp
+  src/Database/SqlServer/SqlServerCatalog.cpp
+  src/Database/SqlServer/SqlServerConnection.cpp
+  src/Database/SqlServer/SqlServerDriver.cpp
+  src/Database/SqlServer/SqlServerLogin.cpp
+  src/Database/SqlServer/TdsAnswer.cpp
+  src/Database/SqlServer/TdsChannel.cpp
+  src/Database/SqlServer/TdsText.cpp
+  src/Database/SqlServer/TdsTypes.cpp
   src/Math/Vector.hpp
   src/Math/Matrix.hpp
   src/Hardware/Bus/Pci/LegacyPciBus.cpp
@@ -903,7 +931,11 @@ add_executable(BOOTX64
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
   src/Desktop/Presenter.cpp
+  src/Desktop/DatabaseConnectionDialog.cpp
+  src/Desktop/DatabaseNavigator.cpp
   src/Desktop/DatabaseQuery.cpp
+  src/Desktop/DatabaseQueryPage.cpp
+  src/Desktop/DatabaseSources.cpp
   src/Desktop/WebBrowser.cpp
   src/Desktop/WebNotifications.cpp
   src/Desktop/ThunderboltPrompts.cpp
@@ -946,6 +978,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ProgressBar.cpp
   src/Gui/Controls/TerminalView.cpp
   src/Gui/Controls/TreeView.cpp
+  src/Gui/Controls/SplitView.cpp
   src/Gui/Controls/Button.cpp
   src/Gui/Controls/TextBox.cpp
   src/Gui/Controls/DropDown.cpp

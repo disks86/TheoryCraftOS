@@ -81,9 +81,9 @@ void ScrollBar::draw_arrow(Painter& painter, const Rect2D& button, bool toward_s
   const int32_t cy = button.y + static_cast<int32_t>(button.height) / 2 + (pressed ? 1 : 0);
   const uint32_t color = enabled() && total_ > page_ ? t.text : t.disabled_text;
   for (int32_t i = 0; i < 4; ++i) {  // a triangle, four lines thick, pointing the way
-    const int32_t d = toward_start ? i : 3 - i;
-    if (orientation_ == Orientation::Vertical) painter.line(cx - 3 + d, cy - 2 + i, cx + 3 - d, cy - 2 + i, color);
-    else painter.line(cx - 2 + i, cy - 3 + d, cx - 2 + i, cy + 3 - d, color);
+    const int32_t d = toward_start ? i : 3 - i;   // half the length of the line: it grows away from the tip
+    if (orientation_ == Orientation::Vertical) painter.line(cx - d, cy - 2 + i, cx + d, cy - 2 + i, color);
+    else painter.line(cx - 2 + i, cy - d, cx - 2 + i, cy + d, color);
   }
 }
 

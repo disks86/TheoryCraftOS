@@ -25,6 +25,8 @@
 //    dialog first), or at once for "Don't Save". "Cancel", a save that fails and a Save As that is cancelled leave everything as it was.
 //  - Warnings, information and errors go to the shared NoticeDialog (or the status line when there is none to show them in).
 //  - Help > About says what the application is.
+// A frame that holds several documents at once (the Database window has one for each open query) stands for the one in front: show_document() says which
+// that is, and bring_up_unsaved() finds the next one to ask about when the frame is to be closed, so each is asked about in turn.
 // An application derives from DocumentFrame, says whether its document is modified, how to save it and how to carry out a command once nothing
 // is in the way, and tells the frame when a save worked or did not.
 #pragma once
@@ -73,7 +75,7 @@ class DocumentFrame : public gui::Frame {
 
  protected:
   // What waits for the answer to the question.
-  enum class Next : uint8_t { None, New, Open, OpenFile, Close };
+  enum class Next : uint8_t { None, New, Open, OpenFile, CloseDocument, Close };
 
   // `application` and `type` are the names in the title ("Text Editor", "Document"); `counter` numbers the new documents of the application.
   DocumentFrame(allocators::IAllocator& allocator, const char* application, const char* type, uint32_t* counter)
@@ -89,6 +91,14 @@ class DocumentFrame : public gui::Frame {
   // Does what was asked for, now that no unsaved changes are in the way: New starts an empty document, Open shows the Open dialog and OpenFile
   // reads `path`. (Close is done here.)
   virtual void carry_out(Next next, StringView path) = 0;
+  // For a frame with several documents. The frame is to be closed: the next document with unsaved changes comes to the front (and is what
+  // document_modified() speaks of). False if there is none.
+  virtual bool several_documents() const { return false; }
+  virtual bool bring_up_unsaved() { return document_modified(); }
+  // "Don't Save" was chosen for the document in front while the frame is being closed: bring_up_unsaved() passes it over from now on...
+  virtual void discard_changes() {}
+  // ... until the frame is closed after all, or closing it was given up: the changes are then unsaved changes as before.
+  virtual void closing_ended() {}
   // One line in the status bar.
   virtual void say(StringView text) = 0;
 
@@ -114,8 +124,17 @@ class DocumentFrame : public gui::Frame {
   }
   // A save failed or the Save As dialog was cancelled: what waited for it is dropped.
   void save_abandoned() {
+    const bool closing = next_ == Next::Close;
     next_ = Next::None;
     saving_for_next_ = false;
+    if (closing) closing_ended();
+  }
+
+  // Another document of the frame is the one in front.
+  void show_document(StringView path, StringView name) {
+    path_.assign(path);
+    name_.assign(name);
+    update_title();
   }
 
   // The document is the file at `path` from now on / is a new one without a file.
@@ -169,7 +188,7 @@ class DocumentFrame : public gui::Frame {
     return (there ? out->push_back('/') : true) && out->append(name_.view()) && out->append(extension);
   }
   // File > Exit and the close button: the frame closes unless unsaved changes are in the way (then the question comes first).
-  bool close_requested() override { return closing_ || ready_for(Next::Close); }
+  bool close_requested() override { return closing_ || (!ask_.showing() && (!manager() || !bring_up_unsaved() || ready_for(Next::Close))); }
   // File > Exit. (Asked here as well as in close(): a frame that is a tab of a tabbed window must not lose its changes either.)
   void exit_requested() {
     if (close_requested()) close();
@@ -190,18 +209,24 @@ class DocumentFrame : public gui::Frame {
         break;
       default:
         f->next_ = Next::None;
+        if (next == Next::Close) f->closing_ended();
         break;
     }
   }
+  // Is there another document to ask about? (A frame with one document has been through that.)
+  bool more_to_ask() { return several_documents() && bring_up_unsaved(); }
   void go(Next next, bool discard) {
     if (next == Next::None) return;
     if (next != Next::Close) {
       carry_out(next, next_path_.view());
       return;
     }
+    if (discard) discard_changes();
+    if (more_to_ask() && !ready_for(Next::Close)) return;   // (the question is there again, for the next document)
     closing_ = true;
     close();
     closing_ = false;
+    closing_ended();
     if (discard) carry_out(Next::New, StringView());   // the frame may be opened again: it then starts with an empty document, not with what was thrown away
   }
 

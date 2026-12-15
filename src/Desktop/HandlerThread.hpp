@@ -74,6 +74,12 @@ class HandlerThread {
     drain_here();
   }
 
+  // Nothing is queued or running: stop() would return at once.
+  bool idle() {
+    kernel::ScopedMutex lock(mutex_);
+    return queue_.count() == 0 && !active_ && __atomic_load_n(&threads_, __ATOMIC_ACQUIRE) == 0;
+  }
+
   void stop() {
     {
       kernel::ScopedMutex lock(mutex_);

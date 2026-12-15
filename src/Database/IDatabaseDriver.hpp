@@ -50,6 +50,12 @@ class IDatabaseDriver {
   virtual bool needs_transport() const { return true; }
   // Connects, logs in and returns the open connection. The transport must stay valid for as long as the connection is used.
   virtual DbStatus connect(const ConnectionOptions& options, IDatabaseTransport& transport, UniquePointer<IConnection>* connection, DbError* error) = 0;
+  // For a kind of database that is a file (login_fields().file): makes a new, empty one at `path`, where there must be none.
+  virtual DbStatus create_database(StringView path, DbError* error) {
+    (void)path;
+    if (error) error->set(DbStatus::NotSupported, "this kind of database is not a file");
+    return DbStatus::NotSupported;
+  }
 
  protected:
   constexpr IDatabaseDriver() = default;

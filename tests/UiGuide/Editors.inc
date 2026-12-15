@@ -17,7 +17,7 @@
  */
 
 // (included by tests/UiGuideTest.cpp)
-// The document applications: the text editor, Paint, the spreadsheet and the database query window.
+// The document applications: the text editor, Paint, the spreadsheet and the Database window.
 #include "Desktop/DatabaseQuery.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "Desktop/Notepad.hpp"
@@ -497,7 +497,7 @@ static void ui_guide_editors() {
       CHECK(sp.manager() == nullptr && sp.sheet().text(0, 0).empty() && !sp.can_undo());
     }
 
-    // --- Database query ------------------------------------------------------------------------------------------------------------------------
+    // --- Database ------------------------------------------------------------------------------------------------------------------------------
     {
       desktop::DatabaseQuery q(a);
       q.set_notices(&notices);
@@ -508,36 +508,27 @@ static void ui_guide_editors() {
       MenuBar& bar = q.menu_bar();
       CHECK(editors_new_title(q.title(), "Query", "Database"));
       CHECK(standard_menu_order(bar) && menus_have_access_keys(q, bar) && help_menu_ends_in_about(bar, "Database") && bar.find_item("File", "Exit"));
-      CHECK(bar.find_item("Query", "Run")->shortcut.view().equals("F5") && bar.find_item("Edit", "Undo") && bar.find_item("File", "Export Results..."));
+      CHECK(bar.find_item("Query", "Run Script")->shortcut.view().equals("F5") && bar.find_item("Query", "Run Statement")->shortcut.view().equals("Ctrl+Enter"));
       // Nothing to connect to, no connection, no table: the commands are disabled.
-      CHECK(!q.connect_button().enabled() && !choose(w, bar, "Query", "Connect") && !choose(w, bar, "Query", "Run") && !choose(w, bar, "Query", "Disconnect"));
+      CHECK(!choose(w, bar, "Query", "Run Script") && !choose(w, bar, "Query", "Stop") && !choose(w, bar, "Query", "Commit") && !choose(w, bar, "Query", "Disconnect"));
+      CHECK(!choose(w, bar, "Connection", "New Connection...") && !choose(w, bar, "Connection", "Delete Connection...") && !choose(w, bar, "Connection", "View Rows"));
       CHECK(!choose(w, bar, "File", "Export Results...") && !choose(w, bar, "Edit", "Copy Results") && !notices.showing());
-      // The connection bar reads server, password, Connect, and Tab goes the same way; the labels' access keys reach the boxes.
-      CHECK(q.url_box().window_origin().x < q.password_box().window_origin().x && q.password_box().window_origin().x < q.connect_button().window_origin().x);
-      alt(w, 's');
-      CHECK(w.focus() == &q.url_box());
-      press(w, key::kTab);
-      CHECK(w.focus() == &q.password_box());
-      alt(w, 's');
-      alt(w, 'p');
-      CHECK(w.focus() == &q.password_box());
-      // F5 without a connection says what to do, as information.
-      press(w, key::kF1 + 4);
-      CHECK(notices.showing() && notices.kind() == NoticeKind::Information &&
-            notices.message().equals("No database is connected, so the statement was not run. Enter the server, choose Connect, and run it again."));
-      notices.ok_button().click();
-      // The table of results has a menu with its two commands.
-      CHECK(q.grid().context_menu() == &q.results_menu() && q.results_menu().find_item("Copy Results") && q.results_menu().find_item("Export Results..."));
-      // The SQL is a document like any other: Undo in the menu, the question before it is lost.
+      // The tree is left of the queries, and the results are below the SQL.
+      CHECK(q.navigator().window_origin().x < q.tabs().window_origin().x && q.editor().window_origin().y < q.active().results().window_origin().y);
+      // The pointer on a button of the tool bar says in the status bar what it does, with its keys.
+      const gui::Point run = q.tool(6).window_origin();
+      w.mouse_move(run.x + 5, run.y + 5);
+      CHECK(!q.tool(6).enabled() || q.status_label().text().equals("Run Script (F5)"));
+      // The two menus of the things in the tree, and that of the results, hold commands of the menu bar.
+      CHECK(q.results_menu().find_item("Copy Results") && q.results_menu().find_item("Export Results...") && q.object_menu().find_item("View Rows") && q.source_menu().find_item("Connect"));
+      // The SQL is a document like any other: Undo in the menu, the question before it is lost. A file opens in a query of its own.
       w.set_focus(&q.editor());
       type_text(w, "SELECT 1");
       CHECK(choose(w, bar, "Edit", "Undo") && q.editor().text().empty() && choose(w, bar, "Edit", "Redo") && q.editor().text().equals("SELECT 1"));
       gui::MessageDialog& ask = q.save_question();
-      CHECK(!q.open_file("/a.txt") && ask.showing() && q.editor().text().equals("SELECT 1"));
-      ask.alternate_button().click();   // Don't Save: the file that was asked for opens
+      CHECK(q.open_file("/a.txt") && !ask.showing() && q.query_count() == 2);
       CHECK(q.editor().text().equals("!abc") && q.title().equals("a.txt - Database") && q.status_label().text().equals("Opened \"a.txt\"."));
-      w.set_focus(&q.editor());
-      type_text(w, "d");
+      CHECK(choose(w, bar, "File", "Close Query") && !ask.showing() && q.query_count() == 1 && q.editor().text().equals("SELECT 1"));
       q.close();
       CHECK(q.manager() == &mgr && ask.showing());
       press(w, key::kEscape);
