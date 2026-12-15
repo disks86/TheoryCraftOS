@@ -56,7 +56,9 @@ constexpr FixedMap kFixedMap[] = {
     {0x81020000, 0xC0000, 0x10000},   // WF_TOP_MISC_ON
     {0x820C0000, 0x08000, 0x4000},    // WF_UMAC_TOP (PLE)
     {0x820C8000, 0x0C000, 0x2000},    // WF_UMAC_TOP (PSE)
-    {0x820CC000, 0x0E000, 0x2000},    // WF_UMAC_TOP (PP)
+    {0x820CC000, 0x0E000, 0x1000},    // WF_UMAC_TOP (PP)
+    {0x820CD000, 0x0F000, 0x1000},    // WF_MDP_TOP
+    {0x74030000, 0x10000, 0x10000},   // PCIe MAC
     {0x820CE000, 0x21C00, 0x0200},    // WF_LMAC_TOP (WF_SEC)
     {0x820CF000, 0x22000, 0x1000},    // WF_LMAC_TOP (WF_PF)
     {0x820E0000, 0x20000, 0x0400},    // WF_LMAC_TOP BN0 (WF_CFG)
@@ -104,26 +106,28 @@ Mt7921Window mt7921_window(uint32_t address) {
   if (mt7921_fixed_map(address, &unused)) return Mt7921Window::Fixed;
   if ((address >= 0x18000000 && address < 0x18C00000) || (address >= 0x70000000 && address < 0x78000000) || (address >= 0x7C000000 && address < 0x7C400000))
     return Mt7921Window::L1;
-  return Mt7921Window::L2;
+  return Mt7921Window::None;
 }
 
-uint32_t Mt7921Registers::map(uint32_t address) {
+bool Mt7921Registers::map(uint32_t address, uint32_t* bar_offset) {
+  if (mt7921_fixed_map(address, bar_offset)) return true;
+  if (mt7921_window(address) != Mt7921Window::L1) [[unlikely]] return false;
+  // mt7921_reg_map_l1: the 64 KiB page number in MT_HIF_REMAP_L1[15:0]; the read pushes the write out
+  bar_.write32(kHifRemapL1, (bar_.read32(kHifRemapL1) & ~kHifRemapL1Mask) | (address >> 16));
+  (void)bar_.read32(kHifRemapL1);
+  *bar_offset = kHifRemapBaseL1 + (address & 0xFFFF);
+  return true;
+}
+
+uint32_t Mt7921Registers::read(uint32_t address) {
   uint32_t offset;
-  if (mt7921_fixed_map(address, &offset)) return offset;
-  if (mt7921_window(address) == Mt7921Window::L1) {
-    // mt7921_reg_map_l1: the 64 KiB page in MT_HIF_REMAP_L1[31:16]; the read pushes the write out
-    bar_.write32(kHifRemapL1, (bar_.read32(kHifRemapL1) & ~kHifRemapL1Mask) | (address & 0xFFFF0000u));
-    (void)bar_.read32(kHifRemapL1);
-    return kHifRemapBaseL1 + (address & 0xFFFF);
-  }
-  // mt7921_reg_map_l2: the 4 KiB page number in MT_HIF_REMAP_L2[19:0]
-  bar_.write32(kHifRemapL2, (bar_.read32(kHifRemapL2) & ~kHifRemapL2Mask) | ((address >> 12) & kHifRemapL2Mask));
-  (void)bar_.read32(kHifRemapL2);
-  return kHifRemapBaseL2 + (address & 0xFFF);
+  if (!map(address, &offset)) [[unlikely]] return 0xFFFFFFFFu;
+  return bar_.read32(offset);
 }
-
-uint32_t Mt7921Registers::read(uint32_t address) { return bar_.read32(map(address)); }
-void Mt7921Registers::write(uint32_t address, uint32_t value) { bar_.write32(map(address), value); }
+void Mt7921Registers::write(uint32_t address, uint32_t value) {
+  uint32_t offset;
+  if (map(address, &offset)) bar_.write32(offset, value);
+}
 
 bool Mt7921Registers::poll(uint32_t address, uint32_t mask, uint32_t value, uint32_t tries, uint32_t step_us) {
   for (uint32_t i = 0; i < tries; ++i) {
@@ -135,8 +139,18 @@ bool Mt7921Registers::poll(uint32_t address, uint32_t mask, uint32_t value, uint
 
 Mt7921Status mt7921_firmware_own(Mt7921Registers& regs) {
   if (regs.read(kConnOnLpctl) == 0xFFFFFFFFu) return Mt7921Status::NoResponse;
-  regs.write(kConnOnLpctl, kLpcrHostSetOwn);
-  return regs.poll(kConnOnLpctl, kLpcrHostOwnSync, kLpcrHostOwnSync, 50, 1000) ? Mt7921Status::Ok : Mt7921Status::Timeout;
+  for (uint32_t i = 0; i < kDrvOwnRetries; ++i) {
+    regs.write(kConnOnLpctl, kLpcrHostSetOwn);
+    if (regs.poll(kConnOnLpctl, kLpcrHostOwnSync, kLpcrHostOwnSync, 50, 1000)) return Mt7921Status::Ok;
+  }
+  return Mt7921Status::Timeout;
+}
+
+Mt7921Status mt7921_mcu_driver_own(Mt7921Registers& regs) {
+  regs.write(kTopLpcrHostBand0, kTopLpcrDriverOwn);
+  if (!regs.poll(kTopLpcrHostBand0, kTopLpcrFirmwareOwnStatus, 0, 500, 1000)) return Mt7921Status::Timeout;
+  regs.set(kPcieMacPm, kPcieMacPmL0sDisable);
+  return Mt7921Status::Ok;
 }
 
 Mt7921Status mt7921_driver_own(Mt7921Registers& regs) {
@@ -180,7 +194,7 @@ void mt7921_dma_enable(Mt7921Registers& regs) {
   // reset the DMA indices, no delayed interrupts
   regs.write(kWfdma0RstDtxPtr, 0xFFFFFFFFu);
   regs.write(kWfdma0PriDlyIntCfg0, 0);
-  regs.set(kWfdma0GloCfg, kGloTxWbDdone | kGloFifoLittleEndian | kGloClkGatDis | kGloOmitTxInfo | kGloCsrDispBasePtrChainEn | kGloOmitRxInfoPfet2);
+  regs.set(kWfdma0GloCfg, kGloDmaSize3 | kGloTxWbDdone | kGloFifoDisableCheck | kGloFifoLittleEndian | kGloRxWbDdone | kGloClkGatDis | kGloOmitTxInfo | kGloCsrDispBasePtrChainEn | kGloOmitRxInfoPfet2);
   regs.set(kWfdma0GloCfg, kGloTxDmaEn | kGloRxDmaEn);
   regs.set(kWfdmaDummyCr, kWfdmaNeedReinit);
   // interrupts stay masked (MT_WFDMA0_HOST_INT_ENA 0): the download polls the rings

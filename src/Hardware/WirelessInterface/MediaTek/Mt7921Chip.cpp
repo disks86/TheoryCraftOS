@@ -18,6 +18,7 @@
 
 #include "Hardware/WirelessInterface/MediaTek/Mt7921Chip.hpp"
 #include "Kernel/Delay.hpp"
+#include "Utility/ByteStream.hpp"
 
 namespace hardware {
 
@@ -60,6 +61,11 @@ WifiChipResult Mt7921Chip::fail(WifiChipResult result, const char* message) {
 }
 
 void Mt7921Chip::release_rings() {
+  // The chip must not write into the rings' memory once it is given back.
+  if (bus_.registers && (fwdl_.valid() || wm_.valid() || event_.valid())) {
+    Mt7921Registers regs(*bus_.registers);
+    if (mt7921_dma_disable(regs, false) != Mt7921Status::Ok) (void)mt7921_wfsys_reset(regs, kWfsysSwReset);
+  }
   fwdl_.release();
   wm_.release();
   event_.release();
@@ -68,11 +74,10 @@ void Mt7921Chip::release_rings() {
 void Mt7921Chip::stop() {
   if (bus_.registers && (state_ != WifiChipState::Off || fwdl_.valid() || event_.valid())) {
     Mt7921Registers regs(*bus_.registers);
-    // stop the DMA engine before its rings go away, then hand the chip back to its firmware (which powers it down)
-    (void)mt7921_dma_disable(regs, false);
+    // stop the DMA engine and release its rings, then hand the chip back to its firmware (which powers it down)
+    release_rings();
     (void)mt7921_firmware_own(regs);
   }
-  release_rings();
   state_ = WifiChipState::Off;
 }
 
@@ -111,6 +116,7 @@ WifiChipResult Mt7921Chip::identify(Mt7921Registers& regs) {
   const uint32_t revision = regs.read(kHwRev);
   if (chip == 0xFFFFFFFFu) [[unlikely]] return fail(WifiChipResult::NoResponse, "the chip id reads all ones");
   identity_.chip_id = chip & 0xFFFF;
+  if (identity_.chip_id == 0x7961 && (regs.read(kHwBound) & kHwBoundMt7920)) identity_.chip_id = 0x7920;
   identity_.revision = revision & 0xFF;
   const char* patch = nullptr;
   const char* ram = nullptr;
@@ -141,6 +147,14 @@ WifiChipResult Mt7921Chip::init_dma(Mt7921Registers& regs) {
       !event_.create(allocator_, regs, kRxEventRingBase + kRingStride * kRxRingMcuWm, kRxMcuRingSize, kRxBufferBytes, true)) [[unlikely]]
     return fail(WifiChipResult::NoResponse, "no DMA memory below 4 GiB for the rings");
   mt7921_dma_enable(regs);
+  if (mt7921_mcu_driver_own(regs) != Mt7921Status::Ok) [[unlikely]] return fail(WifiChipResult::Timeout, "the driver could not take the MCU (own handshake)");
+  // mt76_connac_mcu_restart: the MCU back to its ROM, not answered. Linux goes on when the state does not show it, and so does this.
+  uint8_t payload[4];
+  ByteWriter writer{ByteView(payload)};
+  writer.le32(1);
+  const WifiChipResult result = command(regs, mt_mcu::kNicPowerControl, ConstByteView(payload), false, nullptr);
+  if (result != WifiChipResult::Ok) [[unlikely]] return result;
+  (void)regs.poll(kConnOnMisc, kTopMisc2FwState, kTopMisc2FwPowerOn, 1000, 1000);
   return WifiChipResult::Ok;
 }
 
@@ -188,22 +202,23 @@ WifiChipResult Mt7921Chip::download_patch(Mt7921Registers& regs) {
   WifiChipResult result = command(regs, mt_mcu::kPatchSemControl, ConstByteView(payload).first(mt_mcu_patch_sem_payload(true, ByteView(payload))), true, &status);
   if (result != WifiChipResult::Ok) [[unlikely]] return result;
   if (status == mt_mcu::kPatchIsDl) {
-    patch_was_present_ = true;          // "Patch is already loaded": the semaphore is released all the same
-  } else if (status != mt_mcu::kPatchNotDlSemSuccess) [[unlikely]] {
-    return fail(WifiChipResult::FirmwareRejected, "the chip did not give the patch semaphore");
-  } else {
-    for (uint32_t i = 0; i < patch_.section_count(); ++i) {
-      const MtPatchSection& section = patch_.section(i);
-      const uint32_t n = mt_mcu_init_download_payload(section.address, section.length, patch_.download_mode(i), ByteView(payload));
-      result = command(regs, mt_mcu_init_download_command(section.address, false), ConstByteView(payload).first(n), true, nullptr);
-      if (result != WifiChipResult::Ok) [[unlikely]] return result;
-      result = scatter(regs, section.data);
-      if (result != WifiChipResult::Ok) [[unlikely]] return result;
-    }
-    result = command(regs, mt_mcu::kPatchFinishReq, ConstByteView(payload).first(mt_mcu_patch_finish_payload(ByteView(payload))), true, &status);
-    if (result != WifiChipResult::Ok) [[unlikely]] return result;
-    if (status != 0) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the chip did not start the patch");
+    patch_was_present_ = true;
+    return WifiChipResult::Ok;          // the chip gives no semaphore then, and Linux releases none
   }
+  if (status != mt_mcu::kPatchNotDlSemSuccess) [[unlikely]] {
+    return fail(WifiChipResult::FirmwareRejected, "the chip did not give the patch semaphore");
+  }
+  for (uint32_t i = 0; i < patch_.section_count(); ++i) {
+    const MtPatchSection& section = patch_.section(i);
+    const uint32_t n = mt_mcu_init_download_payload(section.address, section.length, patch_.download_mode(i), ByteView(payload));
+    result = command(regs, mt_mcu_init_download_command(section.address, false), ConstByteView(payload).first(n), true, nullptr);
+    if (result != WifiChipResult::Ok) [[unlikely]] return result;
+    result = scatter(regs, section.data);
+    if (result != WifiChipResult::Ok) [[unlikely]] return result;
+  }
+  result = command(regs, mt_mcu::kPatchFinishReq, ConstByteView(payload).first(mt_mcu_patch_finish_payload(ByteView(payload))), true, &status);
+  if (result != WifiChipResult::Ok) [[unlikely]] return result;
+  if (status != 0) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the chip did not start the patch");
   result = command(regs, mt_mcu::kPatchSemControl, ConstByteView(payload).first(mt_mcu_patch_sem_payload(false, ByteView(payload))), true, &status);
   if (result != WifiChipResult::Ok) [[unlikely]] return result;
   if (status != mt_mcu::kPatchRelSemSuccess) [[unlikely]] return fail(WifiChipResult::FirmwareRejected, "the chip did not release the patch semaphore");

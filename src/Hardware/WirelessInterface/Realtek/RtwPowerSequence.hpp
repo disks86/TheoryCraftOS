@@ -22,8 +22,8 @@
 // byte equals the masked value, 50 us apart, at most 20000 times; on PCIe once more after toggling BIT_PFM_WOWL), DELAY (`offset` microseconds, or milliseconds
 // when `value` is 1), END. A chip's "power on" is a list of such programs run in order (card disabled -> card emulation -> active).
 //
-// The tables for 8822C, 8822B, 8821C and 8723D were written from memory of rtw8822c.c, rtw8822b.c, rtw8821c.c and rtw8723d.c (trans_carddis_to_cardemu_*,
-// trans_cardemu_to_act_*) and are NOT verified against the source or on hardware; 8822C is the one recalled with the most certainty.
+// The tables for 8822C, 8822B, 8821C and 8723D are the ones of Linux 7.2 (trans_* and card_{enable,disable}_flow_*), read out of its rtw88 modules; the host test compares
+// a hash of each with the one computed from those modules. None has run on a real chip here.
 #pragma once
 #include <stdint.h>
 #include "Hardware/NetworkInterface/NicDevice.hpp"
@@ -67,12 +67,14 @@ struct RtwPowerOptions {
 // Runs a list of programs in order; stops at the first that fails.
 [[nodiscard]] RtwPowerResult rtw_run_power_sequence(INicRegisters& registers, ArrayView<const ArrayView<const RtwPowerCommand>> sequence, const RtwPowerOptions& options);
 
-// The card-enable sequences (card disabled -> active). Empty for a chip without tables here.
+// The card-enable sequences (card disabled -> active) and the card-disable ones (active -> card disabled).
 ArrayView<const ArrayView<const RtwPowerCommand>> rtw8822c_power_on();
+ArrayView<const ArrayView<const RtwPowerCommand>> rtw8822c_power_off();
 ArrayView<const ArrayView<const RtwPowerCommand>> rtw8822b_power_on();
+ArrayView<const ArrayView<const RtwPowerCommand>> rtw8822b_power_off();
 ArrayView<const ArrayView<const RtwPowerCommand>> rtw8821c_power_on();
+ArrayView<const ArrayView<const RtwPowerCommand>> rtw8821c_power_off();
 ArrayView<const ArrayView<const RtwPowerCommand>> rtw8723d_power_on();
-// The common core of trans_act_to_cardemu_*: switch the MAC off (REG_APS_FSMCO bit 9, APFM_OFFMAC) and wait for the chip to clear it.
-ArrayView<const ArrayView<const RtwPowerCommand>> rtw_power_off_mac();
+ArrayView<const ArrayView<const RtwPowerCommand>> rtw8723d_power_off();
 
 }  // namespace hardware

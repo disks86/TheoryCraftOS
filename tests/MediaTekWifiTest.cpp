@@ -439,14 +439,17 @@ struct Mt7921Model final : INicRegisters {
   }
 
   uint32_t chip_read(uint32_t address) {
-    if (address == mt7921::kHwChipId) return chip_id;
-    if (address == mt7921::kHwRev) return revision;
-    if (address == mt7921::kWfsysSwReset) return reset | ((reset & mt7921::kWfsysSwRstB) && reset_ever_cleared ? mt7921::kWfsysSwInitDone : 0);
+    if (address == 0x70010200) return chip_id;
+    if (address == 0x70010204) return revision;
+    if (address == 0x18060010) return mcu_fw_owned ? 1 : 0;
+    if (address == 0x18000140) return reset | ((reset & mt7921::kWfsysSwRstB) && reset_ever_cleared ? mt7921::kWfsysSwInitDone : 0);
     auto it = chip.find(address);
     return it == chip.end() ? 0 : it->second;
   }
+  bool mcu_fw_owned = true;
   void chip_write(uint32_t address, uint32_t value) {
-    if (address == mt7921::kWfsysSwReset) {
+    if (address == 0x18060010) { if (value & 2) mcu_fw_owned = false; return; }
+    if (address == 0x18000140) {
       if (!(value & mt7921::kWfsysSwRstB)) reset_ever_cleared = true;
       reset = value & ~mt7921::kWfsysSwInitDone;
       return;
@@ -464,14 +467,13 @@ struct Mt7921Model final : INicRegisters {
     uint32_t ring, field;
     if (offset == 0xE0010) return fw_owned ? mt7921::kLpcrHostOwnSync : 0;                             // MT_CONN_ON_LPCTL
     if (offset == 0xE00F0) return bar[offset];                                                         // MT_CONN_ON_MISC
-    if (offset == mt7921::kWfdma0GloCfg) return glo;
-    if (offset >= mt7921::kHifRemapBaseL1 && offset < mt7921::kHifRemapBaseL1 + 0x10000) return chip_read((bar[mt7921::kHifRemapL1] & 0xFFFF0000u) | (offset - mt7921::kHifRemapBaseL1));
-    if (offset >= mt7921::kHifRemapBaseL2 && offset < mt7921::kHifRemapBaseL2 + 0x1000) return chip_read(((bar[mt7921::kHifRemapL2] & 0xFFFFF) << 12) | (offset - mt7921::kHifRemapBaseL2));
-    if (ring_register(offset, mt7921::kTxRingBase, 18, &ring, &field)) {
+    if (offset == 0xD4208) return glo;
+    if (offset >= 0x40000 && offset < 0x50000) return chip_read(bar[0xFE24C] << 16 | (offset - 0x40000));     // the window of Linux's mt7921_reg_map_l1
+    if (ring_register(offset, 0xD4300, 18, &ring, &field)) {
       const Ring& r = tx[ring];
       return field == 0 ? r.base : field == 4 ? r.size : field == 8 ? r.cpu : r.dma;
     }
-    if (ring_register(offset, mt7921::kRxEventRingBase, 2, &ring, &field)) {
+    if (ring_register(offset, 0xD4500, 2, &ring, &field)) {
       const Ring& r = rx[ring];
       return field == 0 ? r.base : field == 4 ? r.size : field == 8 ? r.cpu : r.dma;
     }
@@ -486,24 +488,23 @@ struct Mt7921Model final : INicRegisters {
       if (value & mt7921::kLpcrHostClrOwn) fw_owned = false;
       return;
     }
-    if (offset == mt7921::kWfdma0GloCfg) {
+    if (offset == 0xD4208) {
       glo = value;
       dma_enabled = (value & (mt7921::kGloTxDmaEn | mt7921::kGloRxDmaEn)) == (mt7921::kGloTxDmaEn | mt7921::kGloRxDmaEn);
       return;
     }
-    if (offset == mt7921::kWfdma0RstDtxPtr) {
+    if (offset == 0xD420C) {
       for (Ring& r : tx) if (value) r.dma = r.cpu = 0;
       return;
     }
-    if (offset >= mt7921::kHifRemapBaseL1 && offset < mt7921::kHifRemapBaseL1 + 0x10000) { chip_write((bar[mt7921::kHifRemapL1] & 0xFFFF0000u) | (offset - mt7921::kHifRemapBaseL1), value); return; }
-    if (offset >= mt7921::kHifRemapBaseL2 && offset < mt7921::kHifRemapBaseL2 + 0x1000) { chip_write(((bar[mt7921::kHifRemapL2] & 0xFFFFF) << 12) | (offset - mt7921::kHifRemapBaseL2), value); return; }
-    if (ring_register(offset, mt7921::kTxRingBase, 18, &ring, &field)) {
+    if (offset >= 0x40000 && offset < 0x50000) { chip_write(bar[0xFE24C] << 16 | (offset - 0x40000), value); return; }
+    if (ring_register(offset, 0xD4300, 18, &ring, &field)) {
       Ring& r = tx[ring];
       if (field == 0) r.base = value; else if (field == 4) r.size = value; else if (field == 0xC) r.dma = value;
       else { r.cpu = value; process_tx(ring); }
       return;
     }
-    if (ring_register(offset, mt7921::kRxEventRingBase, 2, &ring, &field)) {
+    if (ring_register(offset, 0xD4500, 2, &ring, &field)) {
       Ring& r = rx[ring];
       if (field == 0) r.base = value; else if (field == 4) r.size = value; else if (field == 8) r.cpu = value; else r.dma = value;
       return;
@@ -559,6 +560,9 @@ struct Mt7921Model final : INicRegisters {
     commands.push_back(c);
     const uint8_t* p = c.payload.data();
     switch (c.cid) {
+      case 0x04:                                   // the restart: never answered; the state goes to "power on"
+        bar[0xE00F0] = 1;
+        break;
       case mt_mcu::kPatchSemControl:
         respond(c.seq, c.payload.size() >= 4 && get32le(p) == 1 ? sem_get_status : sem_release_status);
         break;
@@ -595,20 +599,20 @@ static void test_remap() {
   CHECK(mt7921_fixed_map(0x00400010, &offset) && offset == 0x80010);
   CHECK(!mt7921_fixed_map(0x70010200, &offset) && mt7921_window(0x70010200) == Mt7921Window::L1);
   CHECK(!mt7921_fixed_map(0x18000140, &offset) && mt7921_window(0x18000140) == Mt7921Window::L1);
-  CHECK(mt7921_window(0x7C3FFFFC) == Mt7921Window::L1 && mt7921_window(0x7C400000) == Mt7921Window::L2 && mt7921_window(0x18C00000) == Mt7921Window::L2);
-  CHECK(mt7921_window(0x12345678) == Mt7921Window::L2 && mt7921_window(0x7C060010) == Mt7921Window::Fixed);
+  CHECK(mt7921_window(0x7C3FFFFC) == Mt7921Window::L1 && mt7921_window(0x7C400000) == Mt7921Window::None && mt7921_window(0x18C00000) == Mt7921Window::None);
+  CHECK(mt7921_window(0x12345678) == Mt7921Window::None && mt7921_window(0x7C060010) == Mt7921Window::Fixed);
   CHECK(mt7921_window(0x820ED800) != Mt7921Window::Fixed || (mt7921_fixed_map(0x820ED800, &offset) && offset != 0x25000));   // one past WF_MIB is not WF_MIB
   Mt7921Model model;
-  model.bar[mt7921::kHifRemapL1] = 0x0000ABCD;
+  model.bar[0xFE24C] = 0xABCD0000;
   Mt7921Registers regs(model);
-  CHECK(regs.read(mt7921::kHwChipId) == 0x7961 && regs.read(mt7921::kHwRev) == 0x8A);
-  CHECK(model.bar[mt7921::kHifRemapL1] == 0x7001ABCD);                         // the page in the top half, the rest kept
-  CHECK(regs.map(0x18000140) == 0x130140 && model.bar[mt7921::kHifRemapL1] == 0x1800ABCD);
-  model.bar[mt7921::kHifRemapL2] = 0xFFF00000u;
-  CHECK(regs.map(0x12345678) == mt7921::kHifRemapBaseL2 + 0x678 && model.bar[mt7921::kHifRemapL2] == 0xFFF12345u);
+  CHECK(regs.read(0x70010200) == 0x7961 && regs.read(0x70010204) == 0x8A);
+  CHECK(model.bar[0xFE24C] == 0xABCD7001);                         // the page in the low half, the rest kept
+  CHECK(regs.map(0x18000140, &offset) && offset == 0x40140 && model.bar[0xFE24C] == 0xABCD1800);
+  CHECK(mt7921_fixed_map(0x820CD010, &offset) && offset == 0x0F010 && mt7921_fixed_map(0x74030194, &offset) && offset == 0x10194);
+  CHECK(!regs.map(0x12345678, &offset) && regs.read(0x12345678) == 0xFFFFFFFFu);
   regs.write(0x12345678, 0xCAFE);
-  CHECK(model.chip[0x12345678] == 0xCAFE && regs.read(0x12345678) == 0xCAFE);
-  CHECK(regs.map(0x7C060010) == 0xE0010);
+  CHECK(model.chip.count(0x12345678) == 0 && model.bar[0xFE24C] == 0xABCD1800);
+  CHECK(regs.map(0x7C060010, &offset) && offset == 0xE0010);
 }
 
 // ---- Mt7921Chip ----------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -682,31 +686,32 @@ static void test_mt7921_chip() {
     // the commands, in order
     std::vector<uint8_t> cids;
     for (const auto& c : model.commands) cids.push_back(c.cid);
-    const std::vector<uint8_t> expected = {mt_mcu::kPatchSemControl, mt_mcu::kPatchStartReq, mt_mcu::kPatchFinishReq, mt_mcu::kPatchSemControl,
+    const std::vector<uint8_t> expected = {0x04, mt_mcu::kPatchSemControl, mt_mcu::kPatchStartReq, mt_mcu::kPatchFinishReq, mt_mcu::kPatchSemControl,
                                            mt_mcu::kTargetAddressLenReq, mt_mcu::kTargetAddressLenReq, mt_mcu::kFwStartReq};
     CHECK(cids == expected);
-    for (const auto& c : model.commands) CHECK(c.set_query == mt_mcu::kQueryNa && c.seq >= 1 && c.seq <= 15);
+    for (const auto& c : model.commands) CHECK(c.set_query == 3 && c.seq >= 1 && c.seq <= 15);
     // 10000 bytes in 4096-byte chunks (3), then 9000 (3) and 100 (1)
     CHECK(model.scatter_messages == 7);
     const Mt7921Chip& mt = static_cast<const Mt7921Chip&>(*chip);
     check_download(model, mt.patch(), mt.ram(), true);
     CHECK(model.start_option == 1 && model.start_address == 0x915000);
+    CHECK((model.glo & 0x5020B875) == 0x5020B875 && (model.bar[0x10194] & 0x100) && !model.mcu_fw_owned);    // mt792x_dma_enable, mt7921e_mcu_init
     chip->stop();
     CHECK(chip->state() == WifiChipState::Off && model.fw_owned && !model.dma_enabled);
     // and again after stop()
     model.commands.clear();
     model.downloads.clear();
-    CHECK(chip->start(firmware) == WifiChipResult::Unsupported && chip->state() == WifiChipState::FirmwareLoaded && model.commands.size() == 7);
+    CHECK(chip->start(firmware) == WifiChipResult::Unsupported && chip->state() == WifiChipState::FirmwareLoaded && model.commands.size() == 8);
   }
   {
-    // the patch is there already: no patch sections, the semaphore is still released
+    // the patch is there already: no patch sections, and no semaphore to release
     Mt7921Model model;
     model.sem_get_status = mt_mcu::kPatchIsDl;
     WifiChipBus bus;
     bus.registers = &model;
     Mt7921Chip chip(rz608, bus, alloc);
     CHECK(chip.start(firmware) == WifiChipResult::Unsupported && chip.patch_was_present());
-    CHECK(model.commands.size() == 5 && model.commands[1].cid == mt_mcu::kPatchSemControl && model.downloads.size() == 2);
+    CHECK(model.commands.size() == 5 && model.commands[2].cid == mt_mcu::kTargetAddressLenReq && model.downloads.size() == 2);
     check_download(model, chip.patch(), chip.ram(), false);
   }
   {
@@ -725,7 +730,7 @@ static void test_mt7921_chip() {
     bus.registers = &model;
     Mt7921Chip chip(rz608, bus, alloc);
     const WifiChipResult r = chip.start(fw);
-    CHECK(chip.state() == WifiChipState::Failed);
+    CHECK(chip.state() == WifiChipState::Failed && !model.dma_enabled);     // no DMA into memory that was given back
     CHECK(chip.message() && *chip.message());
     return r;
   };

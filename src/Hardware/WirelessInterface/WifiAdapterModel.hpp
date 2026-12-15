@@ -84,8 +84,6 @@ const char* wifi_vendor_name(WifiVendor vendor);
 const char* wifi_bus_name(WifiBus bus);
 const char* wifi_standard_name(WifiStandard standard);     // "Wi-Fi 6E (802.11ax)"
 const char* wifi_driver_family_name(WifiDriverFamily family);  // "rtw88", "mt7921", "ath10k", ...
-// The driver writes registers (Realtek's power sequences among them) that were written down from memory of Linux's driver and never compared with it.
-bool wifi_driver_unverified(WifiDriverFamily family);
 WifiMacSplit wifi_mac_split(WifiDriverFamily family);
 WifiVendor wifi_driver_family_vendor(WifiDriverFamily family);
 

@@ -698,7 +698,7 @@ struct ChipModel final : INicRegisters {
       set32(0x0030, (v & ~0xFFu) | efuse[address] | 0x80000000u);
       return;
     }
-    if (a >= 0x1000 && a < 0x2000) {                       // the 8051 download window
+    if (a >= 0x1000 && a < 0x2000 && (mem[0x0080] & 1)) {                       // the 8051 download window
       const uint32_t page = (get32(0x0080) >> 16) & 7;
       const size_t at = page * 4096 + (a - 0x1000);
       for (int i = 0; i < 4; ++i) firmware[at + i] = uint8_t(v >> (8 * i));
@@ -709,6 +709,43 @@ struct ChipModel final : INicRegisters {
     for (int i = 0; i < 4; ++i) store8(a + i, uint8_t(v >> (8 * i)));
   }
 };
+
+// Each table against Linux's: FNV-1a over the rows of the tables in the rtw88 modules of Linux 7.2.15 (offset low, offset high, cuts, interfaces, base, command, mask,
+// value), in the order of card_enable_flow_* and card_disable_flow_*.
+static void test_power_tables() {
+  const struct { const char* name; ArrayView<const ArrayView<const RtwPowerCommand>> flow; uint64_t hash; } tables[] = {
+      {"8822cOn", rtw8822c_power_on(), 0xe561867c67460c19ull},
+      {"8822cOff", rtw8822c_power_off(), 0x64d90fcfb97ef15eull},
+      {"8822bOn", rtw8822b_power_on(), 0xd29c2011ae0f9b11ull},
+      {"8822bOff", rtw8822b_power_off(), 0xe2eed70535fc4375ull},
+      {"8821cOn", rtw8821c_power_on(), 0xf08c94b1d5c8698bull},
+      {"8821cOff", rtw8821c_power_off(), 0x1f86dd226eabf168ull},
+      {"8723dOn", rtw8723d_power_on(), 0x9514dc1b70f6561cull},
+      {"8723dOff", rtw8723d_power_off(), 0xc2a355e1c34c3289ull},
+  };
+  for (const auto& table : tables) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const auto& program : table.flow)
+      for (const RtwPowerCommand& c : program)
+        for (uint8_t b : {uint8_t(c.offset), uint8_t(c.offset >> 8), c.cut_mask, c.interface_mask, c.base, c.command, c.mask, c.value}) h = (h ^ b) * 0x100000001b3ull;
+    CHECK(h == table.hash);
+    if (h != table.hash) printf("  the table %s differs from Linux\n", table.name);
+  }
+}
+
+// Everything around the tables, with Linux's own numbers: what the chip must look like after the start.
+static void check_8822c_setup(ChipModel& chip) {
+  CHECK((chip.get32(0x0064) & 0x30000000u) == 0x30000000u && (chip.mem[0x0040] & 4) && (chip.mem[0x0002] & 3) == 0);
+  CHECK((chip.get32(0x1080) & 0x10100) == 0x10100 && (chip.mem[0x0003] & 0xD8) == 0xD8 && (chip.mem[0x1103] & 0x0F) == 0x0C);
+  bool usb_suspend = false, ldo = false, other_ldo = false, grant = false;
+  for (auto& w : chip.writes) {
+    usb_suspend = usb_suspend || (w.first == 0x0074 && (w.second & 0x100));
+    ldo = ldo || (w.first == 0x0029 && !(w.second & 1));
+    other_ldo = other_ldo || w.first == 0x0037;
+    grant = grant || w.first == 0x00CF;
+  }
+  CHECK(usb_suspend && ldo && !other_ldo && !grant);
+}
 
 static void test_power_sequence() {
   ChipModel chip(0x08002000);
@@ -742,7 +779,7 @@ static void test_power_sequence() {
   int toggles = 0;
   for (auto& w : stuck.writes) if (w.first == 0x0004) ++toggles;
   CHECK(toggles == 2);
-  CHECK(stuck.polls_0006 == 2 * rtw_power::kPollCount);
+  CHECK(stuck.polls_0006 == 2 * 20001);
 
   // The other chips' tables run to completion on the model; the cut and SDIO masks are honoured.
   for (auto sequence : {rtw8822b_power_on(), rtw8821c_power_on(), rtw8723d_power_on()}) {
@@ -872,6 +909,7 @@ static void test_rtw88_chip() {
     CHECK(chip->mac_address() == MacAddress{{0x00, 0xE0, 0x4C, 0x12, 0x34, 0x56}});
     CHECK(strcmp(chip->firmware_name(), "rtw88/rtw8822c_fw.bin") == 0);
     CHECK(static_cast<RtwChip*>(chip.get())->two_streams());
+    check_8822c_setup(regs);
     printf("  8822CE: %s (%s)\n", wifi_chip_result_name(result), chip->message());
     // A damaged file.
     fw.files["rtw88/rtw8822c_fw.bin"][100] ^= 1;
@@ -1050,6 +1088,7 @@ int main() {
   test_real_rtw88();
   test_real_rtw89();
   test_efuse();
+  test_power_tables();
   test_power_sequence();
   test_usb_registers();
   test_rtw88_chip();

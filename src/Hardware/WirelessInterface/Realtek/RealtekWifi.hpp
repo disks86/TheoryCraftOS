@@ -52,7 +52,9 @@ struct RtwChipInfo {
   uint16_t firmware_signature;      // rtw88: what the firmware header's signature must be (see rtw88_parse_firmware)
   uint16_t efuse_physical, efuse_logical, efuse_protect;
   uint16_t mac_pci, mac_usb, mac_sdio;     // the MAC address's offset in the logical eFuse map, per host interface (0: unknown)
-  ArrayView<const ArrayView<const RtwPowerCommand>> (*power_on)();   // null: no power tables here
+  ArrayView<const ArrayView<const RtwPowerCommand>> (*power_on)();    // null: no power tables here
+  ArrayView<const ArrayView<const RtwPowerCommand>> (*power_off)();
+  uint8_t system_function_enable;   // REG_SYS_FUNC_EN + 1 after power-on (rtw_chip_info.sys_func_en)
 };
 
 // The chip of a catalogue entry, by its chip name ("RTL8822CE", "RTL8811CU", "RTL8832BU" ...).
@@ -60,7 +62,7 @@ RtwChipKind rtw_chip_kind(StringView chip);
 // Null for Unknown.
 const RtwChipInfo* rtw_chip_info(RtwChipKind kind);
 
-// rtw88 registers used here (rtw88/reg.h).
+// rtw88 registers used here (rtw88/reg.h), checked against the code of Linux 7.2's rtw88_core module.
 namespace rtw_reg {
 constexpr uint32_t kSysFuncEn = 0x0002, kRsvCtrl = 0x001C, kMcuFwCtrl = 0x0080, kSysCfg1 = 0x00F0, kSysStatus1 = 0x00F4, kCr = 0x0100;
 constexpr uint32_t kFwStartLegacy = 0x1000, kFwPageLegacy = 0x1000;
@@ -70,6 +72,13 @@ constexpr uint32_t kMcuFwDlEn = 1u << 0, kMcuFwDlRdy = 1u << 1, kFwDlChkRpt = 1u
 constexpr uint32_t kRomPageShift = 16, kRomPageMask = 7u << 16, kRomDlEn = 1u << 19;
 constexpr uint32_t kFwReadyLegacy = kMcuFwDlRdy | kFwDlChkRpt | kWintIniRdy | kRamDlSel;
 constexpr uint8_t kCrPowerOff = 0xEA;
+constexpr uint32_t kSysClkr = 0x0008, kRfCtrl = 0x001F, kGpioMuxCfg = 0x0040, kLedCfg = 0x004C, kPadCtrl1 = 0x0064, kHciOptCtrl = 0x0074, kSysLdoCtrl = 0x007C;
+constexpr uint32_t kWlrf1 = 0x00EC, kHwSeqCtrl = 0x0423, kCpuDmemCon = 0x1080, kCrExt = 0x1100;
+constexpr uint32_t kUsbSuspendDisable = 1u << 8;     // REG_HCI_OPT_CTRL: BIT_USB_SUS_DIS
+constexpr uint32_t kLdoMode = 1u << 24;              // REG_SYS_CFG1: BIT_LDO
+constexpr uint32_t kBootFromFlash = 1u << 20;        // REG_MCUFW_CTRL: BIT_BOOT_FSPI_EN
+constexpr uint16_t kFirmwareRunning = 0xC078;        // REG_MCUFW_CTRL of a running 11ac firmware
+constexpr uint32_t kWakePci = 0x03D9, kWakeUsb = 0xFE58;   // hci.rpwm_addr
 }  // namespace rtw_reg
 
 // What both chip drivers share: the bus, the state and what was learnt.
@@ -119,6 +128,9 @@ class RtwChip final : public RealtekChipBase {
   ConstByteView logical_efuse() const { return ConstByteView(logical_efuse_).first(info_ ? info_->efuse_logical : 0); }
 
  private:
+  void pre_system_config();
+  void init_system_config();
+  RtwPowerResult power_off();
   WifiChipResult power_on();
   WifiChipResult read_efuse();
   WifiChipResult download_legacy();

@@ -21,8 +21,9 @@
 // The chip's registers live in a 32 bit chip address space (0x7c060010 for the own register, 0x70010200 for the chip id, ...), of which BAR0 shows a part:
 // - addresses below 0x100000 are BAR offsets as they are;
 // - a fixed table (fixed_map of __mt7921_reg_addr) places the busy blocks (WFDMA, CONN_INFRA, the LMAC/UMAC tops, the MCU SYSRAM) at fixed BAR offsets;
-// - anything else goes through one of two movable windows: L1 (for 0x18000000-0x18bfffff, 0x70000000-0x77ffffff and 0x7c000000-0x7c3fffff, 64 KiB pages, the page
-//   written to MT_HIF_REMAP_L1, seen at BAR 0x130000) and L2 (all other addresses, 4 KiB pages, the page written to MT_HIF_REMAP_L2, seen at MT_HIF_REMAP_BASE_L2).
+// - 0x18000000-0x18bfffff, 0x70000000-0x77ffffff and 0x7c000000-0x7c3fffff go through a movable window (L1): the 64 KiB page number in the low half of
+//   MT_HIF_REMAP_L1, seen at BAR 0x40000;
+// - nothing else can be reached over PCIe: reads give all ones and writes are dropped.
 // Mt7921Registers does that translation on top of the BAR (an INicRegisters; a host test hands in a model).
 //
 // Then the steps of bring-up: the own handshake (MT_CONN_ON_LPCTL: the host sets HOST_SET_OWN to give the chip to the firmware, HOST_CLR_OWN to take it, and waits on
@@ -30,8 +31,8 @@
 // TX ring 17 for commands to the WM MCU, RX ring 0 for the MCU's events. A ring is a table of 16-byte descriptors (struct mt76_desc: buf0, ctrl with the length and
 // DMA_DONE, buf1, info) in memory below 4 GiB, and four registers (base, size, the CPU index the host advances, the DMA index the chip advances).
 //
-// Unverified: the register offsets were transcribed from the Linux sources from memory and have not been read off a real MT7921; especially MT_HIF_REMAP_L2 and
-// MT_HIF_REMAP_BASE_L2 and the edges of the fixed map. Linux's fixed-map test is "ofs > size" (one byte past a block still maps); this uses "ofs >= size".
+// Checked against the code and tables of Linux 7.2's mt7921e, mt792x-lib and mt76 modules; not run on a real MT7921. Linux's fixed-map test is "ofs > size" (one byte
+// past a block still maps); this uses "ofs >= size".
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -47,19 +48,22 @@ constexpr uint32_t kHwChipId = 0x70010200, kHwRev = 0x70010204;
 constexpr uint32_t kConnOnLpctl = 0x7C060010, kLpcrHostSetOwn = 1u << 0, kLpcrHostClrOwn = 1u << 1, kLpcrHostOwnSync = 1u << 2;
 constexpr uint32_t kDrvOwnRetries = 10;
 // firmware running
-constexpr uint32_t kConnOnMisc = 0x7C0600F0, kTopMisc2FwN9Ready = 3u << 0;
+constexpr uint32_t kConnOnMisc = 0x7C0600F0, kTopMisc2FwN9Ready = 3u << 0, kTopMisc2FwState = 7u << 0, kTopMisc2FwPowerOn = 1u << 0;
 // WFSYS reset (mt792x_wfsys_reset: 0x18000140 on MT7921/MT7922/MT7920, 0x7c000140 on MT7925)
 constexpr uint32_t kWfsysSwReset = 0x18000140, kWfsysSwResetMt7925 = 0x7C000140, kWfsysSwRstB = 1u << 0, kWfsysSwInitDone = 1u << 4;
-// remap windows
-constexpr uint32_t kHifRemapL1 = 0x155024, kHifRemapL1Mask = 0xFFFF0000u, kHifRemapBaseL1 = 0x130000;
-constexpr uint32_t kHifRemapL2 = 0x0120, kHifRemapL2Mask = 0x000FFFFFu, kHifRemapBaseL2 = 0x18500;
+// the remap window
+constexpr uint32_t kHifRemapL1 = 0xFE24C, kHifRemapL1Mask = 0x0000FFFFu, kHifRemapBaseL1 = 0x40000;
+// the same handshake seen by the MCU's own power domain (mt7921e_driver_own), and the PCIe MAC's power management (MT_PCIE_MAC_PM: no L0s while downloading)
+constexpr uint32_t kTopLpcrHostBand0 = 0x18060010, kTopLpcrDriverOwn = 1u << 1, kTopLpcrFirmwareOwnStatus = 1u << 0;
+constexpr uint32_t kPcieMacPm = 0x10194, kPcieMacPmL0sDisable = 1u << 8;
+constexpr uint32_t kHwBound = 0x70010020, kHwBoundMt7920 = 1u << 7;   // an MT7920 reports MT7921's chip id and this bit
 // WFDMA0 (host side DMA)
 constexpr uint32_t kWfdma0Base = 0xD4000;
 constexpr uint32_t wfdma0(uint32_t offset) { return kWfdma0Base + offset; }
 constexpr uint32_t kWfdma0Rst = wfdma0(0x100), kWfdma0RstLogic = 1u << 4, kWfdma0RstDmashdlAll = 1u << 5;
 constexpr uint32_t kWfdma0GloCfg = wfdma0(0x208);
-constexpr uint32_t kGloTxDmaEn = 1u << 0, kGloTxDmaBusy = 1u << 1, kGloRxDmaEn = 1u << 2, kGloRxDmaBusy = 1u << 3, kGloTxWbDdone = 1u << 6,
-                   kGloFifoLittleEndian = 1u << 12, kGloCsrDispBasePtrChainEn = 1u << 15, kGloOmitRxInfoPfet2 = 1u << 21, kGloOmitRxInfo = 1u << 27,
+constexpr uint32_t kGloTxDmaEn = 1u << 0, kGloTxDmaBusy = 1u << 1, kGloRxDmaEn = 1u << 2, kGloRxDmaBusy = 1u << 3, kGloDmaSize3 = 3u << 4, kGloTxWbDdone = 1u << 6, kGloFifoDisableCheck = 1u << 11,
+                   kGloFifoLittleEndian = 1u << 12, kGloRxWbDdone = 1u << 13, kGloCsrDispBasePtrChainEn = 1u << 15, kGloOmitRxInfoPfet2 = 1u << 21, kGloOmitRxInfo = 1u << 27,
                    kGloOmitTxInfo = 1u << 28, kGloClkGatDis = 1u << 30;
 constexpr uint32_t kWfdma0RstDtxPtr = wfdma0(0x20C), kWfdma0RstDrxPtr = wfdma0(0x280);
 constexpr uint32_t kWfdma0GloCfgExt0 = wfdma0(0x2B0), kWfdma0CsrTxDmashdlEnable = 1u << 6;
@@ -83,7 +87,7 @@ constexpr uint32_t kDmaCtlSdLen1Mask = 0x3FFF, kDmaCtlLastSec1 = 1u << 14, kDmaC
 // The fixed part of the translation: the BAR offset of chip address `address` if it is below 0x100000 or in the fixed map. False if it needs a window.
 [[nodiscard]] bool mt7921_fixed_map(uint32_t address, uint32_t* bar_offset);
 // Which window an address that is not fixed goes through.
-enum class Mt7921Window : uint8_t { Fixed, L1, L2 };
+enum class Mt7921Window : uint8_t { Fixed, L1, None };
 Mt7921Window mt7921_window(uint32_t address);
 
 // The chip's address space over BAR0.
@@ -99,8 +103,8 @@ class Mt7921Registers {
   [[nodiscard]] bool poll(uint32_t address, uint32_t mask, uint32_t value, uint32_t tries, uint32_t step_us);
   INicRegisters& bar() { return bar_; }
 
-  // The BAR offset where `address` can be reached now, moving a window when it has to (as __mt7921_reg_addr does).
-  uint32_t map(uint32_t address);
+  // The BAR offset where `address` can be reached now, moving the window when it has to (as __mt7921_reg_addr does). False if it cannot be reached.
+  [[nodiscard]] bool map(uint32_t address, uint32_t* bar_offset);
 
  private:
   INicRegisters& bar_;
@@ -114,6 +118,8 @@ enum class Mt7921Status : uint8_t { Ok, NoResponse, Timeout };
 [[nodiscard]] Mt7921Status mt7921_firmware_own(Mt7921Registers& regs);
 // __mt792xe_mcu_drv_pmctrl: takes it back for the driver (HOST_CLR_OWN until OWN_SYNC clears, up to ten times).
 [[nodiscard]] Mt7921Status mt7921_driver_own(Mt7921Registers& regs);
+// mt7921e_driver_own, right before the firmware download.
+[[nodiscard]] Mt7921Status mt7921_mcu_driver_own(Mt7921Registers& regs);
 // mt792x_wfsys_reset.
 [[nodiscard]] Mt7921Status mt7921_wfsys_reset(Mt7921Registers& regs, uint32_t reset_register);
 // mt792x_dma_disable (force: also pulse the logic and DMASHDL resets).

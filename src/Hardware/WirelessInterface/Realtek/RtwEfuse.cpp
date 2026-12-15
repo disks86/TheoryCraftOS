@@ -28,7 +28,8 @@ bool replay_words(ConstByteView physical, uint64_t limit, uint32_t block, uint8_
   for (uint32_t i = 0; i < 4; ++i) {
     if (word_enable & (1u << i)) continue;
     const uint64_t log = uint64_t{block} * 8 + i * 2;
-    if (*phy + 2 > limit || log + 2 > logical.size()) [[unlikely]] return false;
+    // (the second byte may be the first of the protected area: Linux allows that)
+    if (*phy + 1 > limit || *phy + 2 > physical.size() || log + 2 > logical.size()) [[unlikely]] return false;
     logical[log] = physical[*phy];
     logical[log + 1] = physical[*phy + 1];
     *phy += 2;
@@ -52,7 +53,6 @@ bool rtw88_efuse_logical_map(ConstByteView physical, uint32_t protect_size, Byte
     uint8_t word_enable;
     if ((hdr1 & 0x1F) == 0x0F) {
       if (hdr2 == 0xFF) break;
-      if (phy + 2 > limit) [[unlikely]] return false;
       block = static_cast<uint32_t>((hdr2 & 0xF0) >> 1 | (hdr1 >> 5 & 0x07));
       word_enable = hdr2 & 0x0F;
       phy += 2;
@@ -94,14 +94,17 @@ bool rtw_efuse_mac_address(ConstByteView logical, uint32_t offset, MacAddress* o
   return !all_ff && !all_zero && (bytes[0] & 1) == 0;
 }
 
-bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical) {
+bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical, const RtwEfuseAccess& access) {
   constexpr uint32_t kFlag = 1u << 31, kAddressMask = 0x3FF, kAddressShift = 8;
   constexpr uint32_t kBankSelect = 3u << 8;            // BIT_MASK_EFUSE_BANK_SEL in REG_LDO_EFUSE_CTRL: bank 0 is the Wi-Fi bank
-  constexpr uint8_t kLdo25Enable = 1u << 7;            // BIT_LDO25_EN in REG_LDO_EFUSE_CTRL + 3
   if (physical.size() > kAddressMask + 1) [[unlikely]] return false;
-  registers.write8(kRtwRegEfuseAccess, kRtwEfuseAccessOn);     // rtw_chip_efuse_grant_on
+  if (access.grant) {                                  // __rtw8723x_efuse_grant
+    registers.write8(kRtwRegEfuseAccess, kRtwEfuseAccessOn);
+    registers.write16(0x0002, static_cast<uint16_t>(registers.read16(0x0002) | 0x1000));
+    registers.write16(0x0008, static_cast<uint16_t>(registers.read16(0x0008) | 0x0022));
+  }
   registers.write32(kRtwRegLdoEfuseCtrl, registers.read32(kRtwRegLdoEfuseCtrl) & ~kBankSelect);
-  registers.write8(kRtwRegLdoEfuseCtrl + 3, static_cast<uint8_t>(registers.read8(kRtwRegLdoEfuseCtrl + 3) & ~kLdo25Enable));   // cfg_ldo25(false)
+  registers.write8(access.ldo.address, static_cast<uint8_t>(registers.read8(access.ldo.address) & ~access.ldo.enable));   // cfg_ldo25(false)
   uint32_t control = registers.read32(kRtwRegEfuseCtrl);
   bool ok = true;
   for (uint64_t address = 0; address < physical.size() && ok; ++address) {
@@ -109,14 +112,14 @@ bool rtw88_read_physical_efuse(INicRegisters& registers, ByteView physical) {
     control |= (static_cast<uint32_t>(address) & kAddressMask) << kAddressShift;
     registers.write32(kRtwRegEfuseCtrl, control & ~kFlag);
     ok = false;
-    for (uint32_t tries = 0; tries < 10000; ++tries) {
+    for (uint32_t tries = 0; tries < 1000000; ++tries) {
       delay_us(1);
       control = registers.read32(kRtwRegEfuseCtrl);
       if (control & kFlag) { ok = true; break; }
     }
     if (ok) physical[address] = static_cast<uint8_t>(control & 0xFF);
   }
-  registers.write8(kRtwRegEfuseAccess, kRtwEfuseAccessOff);
+  if (access.grant) registers.write8(kRtwRegEfuseAccess, kRtwEfuseAccessOff);
   return ok;
 }
 
