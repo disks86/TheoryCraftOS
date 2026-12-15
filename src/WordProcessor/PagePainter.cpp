@@ -24,42 +24,75 @@ namespace {
 
 constexpr int32_t floor_pixels(int64_t fixed) { return static_cast<int32_t>(fixed >= 0 ? fixed / 64 : -((-fixed + 63) / 64)); }
 
+
+// The sink of a renderer: a glyph's picture from the font set's cache, at the quarter pixel the pen stands on.
+class RendererSink final : public IPageSink {
+ public:
+  RendererSink(graphics::IRenderer2D& renderer, font::FontSet& fonts) : renderer_(renderer), fonts_(fonts) {}
+
+  void glyph(const PageGlyph& glyph) override {
+    const uint32_t subpixel = static_cast<uint32_t>(((glyph.x % 64) + 64) % 64) / 16;
+    const font::GlyphBitmap* bitmap = fonts_.glyph_bitmap(glyph.font, glyph.face, glyph.glyph, subpixel);
+    if (!bitmap || bitmap->empty()) return;
+    graphics::MaskView mask;
+    mask.coverage = bitmap->pixels();
+    mask.width = bitmap->width;
+    mask.height = bitmap->height;
+    mask.pitch = bitmap->pitch();
+    // (which font set, face, glyph, size and phase: a renderer may keep the picture under this name)
+    uint64_t id = fonts_.serial();
+    const uint64_t parts[4] = {glyph.face, glyph.glyph, static_cast<uint32_t>(glyph.font.size), subpixel};
+    for (const uint64_t part : parts) id = (id ^ part) * 1099511628211ull + 0x9E3779B97F4A7C15ull;
+    renderer_.draw_glyph(id, mask, floor_pixels(glyph.x) + bitmap->left, glyph.baseline - bitmap->top, glyph.color);
+  }
+  void fill_rect(const graphics::Rect2D& rect, uint32_t color) override { renderer_.fill_rect(rect, color); }
+
+ private:
+  graphics::IRenderer2D& renderer_;
+  font::FontSet& fonts_;
+};
+
 }  // namespace
 
-void PagePainter::draw_text(graphics::IRenderer2D& renderer, font::FontHandle font, StringView text, int64_t pen, int32_t baseline, uint32_t color,
-                            ArrayView<const int64_t> xs, uint32_t selected_from, uint32_t selected_to, uint32_t selected_color) {
+void PagePainter::draw_text(IPageSink& sink, font::FontHandle font, StringView text, int64_t pen, int32_t baseline, uint32_t color, ArrayView<const int64_t> xs,
+                            uint32_t selected_from, uint32_t selected_to, uint32_t selected_color) {
   font::FontSet& fonts = measurer_.fonts();
   if (!fonts.shape(font, text, FontMeasurer::shape_options(), &run_)) [[unlikely]] return;
+  const ArrayView<const font::ShapedGlyph> glyphs = run_.glyphs.view();
   uint32_t last_cluster = UINT32_MAX;
-  for (const font::ShapedGlyph& glyph : run_.glyphs.view()) {
+  for (uint64_t index = 0; index < glyphs.size(); ++index) {
+    const font::ShapedGlyph& glyph = glyphs[index];
     // (a character shaped into several glyphs: the first stands where the character does, the others follow it)
-    if (glyph.cluster != last_cluster && glyph.cluster < xs.size()) pen = xs[glyph.cluster];
+    const bool first_of_cluster = glyph.cluster != last_cluster;
+    if (first_of_cluster && glyph.cluster < xs.size()) pen = xs[glyph.cluster];
     last_cluster = glyph.cluster;
     const uint8_t first = glyph.cluster < text.size() ? static_cast<uint8_t>(text[glyph.cluster]) : 0;
     // Tabs and soft line breaks are places, not pictures.
     const bool blank = first == '\t' || (first == 0xE2 && text.size() - glyph.cluster >= 3 && text.substr(glyph.cluster, 3).equals(kLineBreak));
     if (!blank) {
-      const uint32_t subpixel = static_cast<uint32_t>(((pen % 64) + 64) % 64) / 16;
-      const font::GlyphBitmap* bitmap = fonts.glyph_bitmap(font, glyph.face, glyph.glyph, subpixel);
-      if (bitmap && !bitmap->empty()) {
-        graphics::MaskView mask;
-        mask.coverage = bitmap->pixels();
-        mask.width = bitmap->width;
-        mask.height = bitmap->height;
-        mask.pitch = bitmap->pitch();
-        // (which font set, face, glyph, size and phase: a renderer may keep the picture under this name)
-        uint64_t id = fonts.serial();
-        const uint64_t parts[4] = {glyph.face, glyph.glyph, static_cast<uint32_t>(font.size), subpixel};
-        for (const uint64_t part : parts) id = (id ^ part) * 1099511628211ull + 0x9E3779B97F4A7C15ull;
-        const bool selected = (glyph.cluster >= selected_from) & (glyph.cluster < selected_to);
-        renderer.draw_glyph(id, mask, floor_pixels(pen) + bitmap->left, baseline - bitmap->top, selected ? selected_color : color);
+      PageGlyph placed;
+      placed.font = font;
+      placed.face = glyph.face;
+      placed.glyph = glyph.glyph;
+      placed.x = pen;
+      placed.baseline = baseline;
+      const bool selected = (glyph.cluster >= selected_from) & (glyph.cluster < selected_to);
+      placed.color = selected ? selected_color : color;
+      if (first_of_cluster && glyph.cluster < text.size()) {
+        // (the cluster runs to where the next one starts)
+        uint64_t next = index + 1;
+        while (next < glyphs.size() && glyphs[next].cluster == glyph.cluster) ++next;
+        uint64_t end = next < glyphs.size() ? glyphs[next].cluster : text.size();
+        if (end <= glyph.cluster || end > text.size()) end = text.size();
+        placed.text = text.substr(glyph.cluster, end - glyph.cluster);
       }
+      sink.glyph(placed);
     }
     pen += glyph.advance;
   }
 }
 
-void PagePainter::paint_line(graphics::IRenderer2D& renderer, const Document& document, const DocumentLayout& layout, const PlacedLine& placed, int32_t left, int32_t top,
+void PagePainter::paint_line(IPageSink& sink, const Document& document, const DocumentLayout& layout, const PlacedLine& placed, int32_t left, int32_t top,
                              const Selection& selection) {
   const Paragraph& paragraph = document.paragraph(placed.paragraph);
   const Line& line = layout.line(placed);
@@ -93,7 +126,7 @@ void PagePainter::paint_line(graphics::IRenderer2D& renderer, const Document& do
     selected_past_end = line.end == paragraph.size() && start <= line_end && line_end < end;
     const int32_t from = floor_pixels(xs[selected_from]);
     const int32_t to = floor_pixels(xs[selected_to]) + (selected_past_end ? (line.height / 3 > 4 ? line.height / 3 : 4) : 0);
-    if (to > from) renderer.fill_rect(graphics::Rect2D{from, top, static_cast<uint32_t>(to - from), static_cast<uint32_t>(line.height)}, selection.color);
+    if (to > from) sink.fill_rect(graphics::Rect2D{from, top, static_cast<uint32_t>(to - from), static_cast<uint32_t>(line.height)}, selection.color);
   }
 
   // The bullet or the number of a list, before the paragraph's first line.
@@ -113,7 +146,7 @@ void PagePainter::paint_line(graphics::IRenderer2D& renderer, const Document& do
       label[label_length++] = '.';
     }
     const int64_t label_x = int64_t{left} * 64 + line.x - int64_t{layout.to_pixels(DocumentLayout::kListIndent)} * 64;
-    draw_text(renderer, measurer_.font(label_style, zoom), StringView(label, label_length), label_x, baseline, label_style.color, ArrayView<const int64_t>(), 0, 0, 0);
+    draw_text(sink, measurer_.font(label_style, zoom), StringView(label, label_length), label_x, baseline, label_style.color, ArrayView<const int64_t>(), 0, 0, 0);
   }
 
   // The text, run by run.
@@ -127,7 +160,7 @@ void PagePainter::paint_line(graphics::IRenderer2D& renderer, const Document& do
     const uint32_t first = from - line.start, count = to - from;
     const uint32_t part_selected_from = selected_from > first ? selected_from - first : 0;
     const uint32_t part_selected_to = selected_to > first ? selected_to - first : 0;
-    draw_text(renderer, font, text.substr(from, count), xs[first], baseline, style.color, xs.subview(first, uint64_t{count} + 1), part_selected_from, part_selected_to,
+    draw_text(sink, font, text.substr(from, count), xs[first], baseline, style.color, xs.subview(first, uint64_t{count} + 1), part_selected_from, part_selected_to,
               selection.text_color);
     if (style.flags & (TextStyle::kUnderline | TextStyle::kStrike)) {
       // The lines are as thick as the font is heavy: a fourteenth of its size, a pixel at least. (Blanks at the end of a line carry none.)
@@ -143,14 +176,20 @@ void PagePainter::paint_line(graphics::IRenderer2D& renderer, const Document& do
         if (x1 <= x0) continue;
         const uint32_t color = piece == 1 ? selection.text_color : style.color;
         const uint32_t width = static_cast<uint32_t>(x1 - x0);
-        if (style.underline()) renderer.fill_rect(graphics::Rect2D{x0, baseline + thickness, width, static_cast<uint32_t>(thickness)}, color);
-        if (style.strike()) renderer.fill_rect(graphics::Rect2D{x0, baseline - metrics.ascent * 3 / (64 * 10), width, static_cast<uint32_t>(thickness)}, color);
+        if (style.underline()) sink.fill_rect(graphics::Rect2D{x0, baseline + thickness, width, static_cast<uint32_t>(thickness)}, color);
+        if (style.strike()) sink.fill_rect(graphics::Rect2D{x0, baseline - metrics.ascent * 3 / (64 * 10), width, static_cast<uint32_t>(thickness)}, color);
       }
     }
   }
 }
 
 void PagePainter::paint(graphics::IRenderer2D& renderer, const Document& document, const DocumentLayout& layout, uint32_t page, int32_t x, int32_t y, int32_t clip_top,
+                        int32_t clip_bottom, const Selection& selection) {
+  RendererSink sink(renderer, measurer_.fonts());
+  paint(sink, document, layout, page, x, y, clip_top, clip_bottom, selection);
+}
+
+void PagePainter::paint(IPageSink& sink, const Document& document, const DocumentLayout& layout, uint32_t page, int32_t x, int32_t y, int32_t clip_top,
                         int32_t clip_bottom, const Selection& selection) {
   const int32_t left = x + layout.content_left(), top = y + layout.content_top();
   const uint32_t first = layout.first_line_of_page(page), end = layout.first_line_of_page(page + 1);
@@ -160,7 +199,7 @@ void PagePainter::paint(graphics::IRenderer2D& renderer, const Document& documen
     // (a glyph may reach a little outside its line's box: lines next to the clip are drawn too)
     const int32_t reach = layout.line(placed).height;
     if (line_top + 2 * reach <= clip_top || line_top - reach >= clip_bottom) continue;
-    paint_line(renderer, document, layout, placed, left, line_top, selection);
+    paint_line(sink, document, layout, placed, left, line_top, selection);
   }
 }
 

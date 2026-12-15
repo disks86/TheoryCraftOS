@@ -586,6 +586,9 @@ add_executable(BOOTX64
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
+  src/WordProcessor/PdfExport.cpp
+  src/Document/Pdf/PdfWriter.cpp
+  src/Document/Pdf/TrueTypeSubset.cpp
   src/Presentation/Deck.cpp
   src/Presentation/SlidePainter.cpp
   src/Presentation/Xml.cpp

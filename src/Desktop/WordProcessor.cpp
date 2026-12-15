@@ -79,6 +79,10 @@ const FileDialog::Filter kSaveFilters[] = {
     {"Text Document", "txt"},
     {"Word Template", "dotx"},
 };
+// File > Export as PDF's one kind of file.
+const FileDialog::Filter kPdfFilters[] = {
+    {"PDF Document", "pdf"},
+};
 static_assert(sizeof(kOpenFilters) / sizeof(kOpenFilters[0]) <= FileDialog::kMaxFilters);
 static_assert(sizeof(kSaveFilters) / sizeof(kSaveFilters[0]) <= FileDialog::kMaxFilters);
 
@@ -150,6 +154,7 @@ WordProcessor::WordProcessor(allocators::IAllocator& allocator)
     open_item_ = file->add_item("Open...", {&call<&WordProcessor::ask_open>, this}, "Ctrl+O");
     save_item_ = file->add_item("Save", {&call<&WordProcessor::save_now>, this}, "Ctrl+S");
     save_as_item_ = file->add_item("Save As...", {&call<&WordProcessor::ask_save_as>, this}, "Ctrl+Shift+S");
+    export_item_ = file->add_item("Export as PDF...", {&call<&WordProcessor::ask_export_pdf>, this}, "Ctrl+Shift+E");
     file->add_separator();
     print_item_ = file->add_item("Print...", {&call<&WordProcessor::ask_print>, this}, "Ctrl+P");
     file->add_separator();
@@ -337,6 +342,7 @@ void WordProcessor::update_menus() {
   if (open_item_) open_item_->set_enabled(can_open());
   if (save_item_) save_item_->set_enabled(can_save());
   if (save_as_item_) save_as_item_->set_enabled(can_open());
+  if (export_item_) export_item_->set_enabled(can_open());   // (as Save As: it needs the dialog and a disk)
   if (print_item_) print_item_->set_enabled(can_print());
   if (undo_item_) undo_item_->set_enabled(view_.can_undo());
   if (redo_item_) redo_item_->set_enabled(view_.can_redo());
@@ -823,6 +829,69 @@ void WordProcessor::ask_save_as() {
   }
 }
 
+void WordProcessor::ask_export_pdf() {
+  if (!can_open() || !manager()) return;   // (the menu item is disabled then)
+  // The dialog starts where the document is, with its name and ".pdf" (a new document: in the documents folder).
+  String start(allocator());
+  bool ok = dialog_start(fs_, filesystem::layout::kDocuments, ".pdf", true, &start);
+  if (ok && !path().empty()) {
+    const uint64_t slash = start.view().rfind('/');
+    const uint64_t dot = start.view().rfind('.');
+    if (dot != StringView::npos && (slash == StringView::npos || dot > slash + 1)) start.truncate(dot);
+    ok = start.append(".pdf");
+  }
+  if (!ok) [[unlikely]] start.clear();
+  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Export as PDF", kPdfFilters, sizeof(kPdfFilters) / sizeof(kPdfFilters[0]), start.view(),
+                     {&WordProcessor::on_export_picked, this}))
+    say("The Export as PDF dialog is already open for another window.");
+}
+
+void WordProcessor::on_export_picked(void* self, Control&) {
+  auto* w = static_cast<WordProcessor*>(self);
+  if (w->dialog_->accepted()) w->export_pdf(w->dialog_->selected_path());
+}
+
+bool WordProcessor::export_pdf(StringView requested) {
+  String path(allocator());
+  if (!normalize(requested, &path) || path.empty()) return false;
+  if (!fs_) {
+    say("There is no disk to save files on.");
+    return false;
+  }
+  const StringView name = name_of(path.view());
+  // The PDF's title is the document's name without its extension.
+  StringView title = document_name();
+  const uint64_t dot = title.rfind('.');
+  if (dot != StringView::npos && dot != 0) title = title.first(dot);
+  ByteBuffer content(allocator());
+  const wordprocessor::Status made = view_.export_pdf(title, &content);
+  if (made != wordprocessor::Status::Ok) {
+    if (made == wordprocessor::Status::TooLarge) {
+      notify(NoticeKind::Error, "\"%1\" could not be exported: the document is too large for a PDF file.", name);
+    } else if (made == wordprocessor::Status::InvalidData) {
+      notify(NoticeKind::Error, "\"%1\" could not be exported: a font the document uses is damaged.", name);
+    } else {
+      notify(NoticeKind::Error, "\"%1\" could not be exported. %2", name, file_advice(FileStatus::OutOfMemory, true));
+    }
+    return false;
+  }
+  UniquePointer<IFile> file;
+  FileStatus status = fs_->open_file(path.view(), OpenMode::CreateTruncate, &file);
+  uint64_t written = 0;
+  if (status == FileStatus::Ok) status = file->write(0, content.view(), &written);
+  if (status == FileStatus::Ok) status = file->flush();
+  file.reset();
+  if (status != FileStatus::Ok) {
+    notify(NoticeKind::Error, "\"%1\" could not be exported. %2", name, file_advice(status, true));
+    return false;
+  }
+  fs_->flush();
+  String message(allocator());
+  format_message(&message, "Exported \"%1\".", name);
+  say(message.view());
+  return true;
+}
+
 void WordProcessor::on_open_picked(void* self, Control&) {
   auto* w = static_cast<WordProcessor*>(self);
   if (w->dialog_->accepted()) w->read_document(w->dialog_->selected_path());   // (the unsaved changes were dealt with before the dialog opened)
@@ -964,7 +1033,10 @@ bool WordProcessor::on_key(const KeyArgs& args) {
   const bool shift = (args.modifiers & hardware::modifier::kShift) != 0;
   if (args.modifiers & hardware::modifier::kControl) {
     switch (args.usage) {
-      case key::kA + 4: align_center(); return true;       // E
+      case key::kA + 4:                                    // E (with Shift: Export as PDF)
+        if (shift) ask_export_pdf();
+        else align_center();
+        return true;
       case key::kA + 5: show_find(false); return true;     // F
       case key::kA + 7: show_find(true); return true;      // H
       case key::kA + 9: align_justify(); return true;      // J

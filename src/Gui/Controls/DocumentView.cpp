@@ -21,6 +21,7 @@
 #include "Gui/ClipboardText.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Proofing/ProofingService.hpp"
+#include "WordProcessor/PdfExport.hpp"
 
 namespace gui {
 
@@ -830,6 +831,11 @@ bool DocumentView::render_page(graphics::IRenderer2D& renderer, uint32_t page, u
   renderer.fill_rect(graphics::Rect2D{0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height)}, kPaper);
   painter_.paint(renderer, document_, print_layout_, page, 0, 0, 0, height, wordprocessor::PagePainter::Selection());
   return true;
+}
+
+DocumentView::Status DocumentView::export_pdf(StringView title, ByteBuffer* out) {
+  UiGuard lock(this);
+  return wordprocessor::export_pdf(document_, measurer_, layout_.page(), title, out);
 }
 
 // --- Input ------------------------------------------------------------------------------------------------------------------------------
