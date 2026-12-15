@@ -2838,7 +2838,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 24);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 25);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -7662,7 +7662,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 24);
+    CHECK(d.start_button().menu().item_count() == 25);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -9831,9 +9831,157 @@ static void test_app_manager() {
   CHECK(a.live == 0);
 }
 
+// "Install TheoryCraftOS" with a pretend machine: the pages in order, a disk too small to choose, the options a USB stick gets, Install that is
+// never the default button and waits for the box, the installation (run at once here: no threads), Stop once the disk was touched, and a failure
+// that goes back to the disks.
+struct FakeInstallHost final : desktop::IInstallHost {
+  bool firmware = true;
+  install::InstallStatus answer = install::InstallStatus::Ok;
+  bool stop_at_partitioning = false;          // the user presses Stop (and confirms) when the disk is first written
+  desktop::SystemInstaller* wizard = nullptr;
+  int installs = 0, restarts = 0;
+  uint32_t disk = 0;
+  desktop::InstallOptions options;
+  bool saw_stop_question = false, stop_was_default = true;
+  bool list_disks(List<desktop::InstallDisk>* out) override {
+    out->clear();
+    desktop::InstallDisk usb;
+    usb.id = 7;
+    (void)usb.name.append("SanDisk Ultra");
+    usb.bytes = 16ull << 30;
+    usb.removable = true;
+    (void)usb.contents.append("USB");
+    desktop::InstallDisk tiny;
+    tiny.id = 9;
+    (void)tiny.name.append("Old Card");
+    tiny.bytes = 1ull << 30;
+    tiny.removable = true;
+    return out->push_back(usb) && out->push_back(tiny);
+  }
+  bool can_write_boot_entries() override { return firmware; }
+  install::InstallStatus install(uint32_t d, const desktop::InstallOptions& o, install::IInstallObserver& observer, install::InstallResult* result,
+                                 desktop::InstallOutcome* outcome) override {
+    ++installs;
+    disk = d;
+    options = o;
+    observer.stage(install::Stage::Measuring);
+    observer.stage(install::Stage::Partitioning);
+    if (stop_at_partitioning && wizard) {
+      wizard->cancel_button().click();
+      saw_stop_question = wizard->stop_dialog().showing() && wizard->cancel_button().text().equals("Stop");
+      stop_was_default = wizard->stop_dialog().default_choice() == MessageDialog::Choice::Accept;
+      wizard->stop_dialog().accept_button().click();
+    }
+    observer.stage(install::Stage::Copying);
+    observer.file("/Windows/Windows/System32/kernel32.dll");
+    observer.bytes(50, 100);
+    if (observer.cancelled()) return result->status = install::InstallStatus::Cancelled;
+    observer.bytes(100, 100);
+    outcome->boot_entry_written = o.boot_entry;
+    return result->status = answer;
+  }
+  void restart() override { ++restarts; }
+};
+
+static void test_system_installer() {
+  TestAllocator a;
+  {
+    using Page = desktop::SystemInstaller::Page;
+    Screen screen(a, 1000, 700);
+    desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+    desktop::SystemInstaller& si = d.system_installer();
+
+    // Without a host the wizard says it cannot install, and the disk page cannot go on.
+    d.open_system_installer();
+    CHECK(si.manager() && si.page() == Page::Welcome && !si.back_button().enabled() && si.next_button().enabled());
+    si.next_button().click();
+    CHECK(si.page() == Page::Disk && si.disks().count() == 0 && !si.next_button().enabled() && si.disk_note().text().contains("cannot be installed"));
+    si.cancel_button().click();
+    CHECK(!si.manager());
+
+    FakeInstallHost host;
+    host.wizard = &si;
+    d.set_install_host(&host);
+    d.open_system_installer();
+    Window& w = d.window();
+    CHECK(si.manager() && si.page() == Page::Welcome);
+    press(w, hardware::key::kEnter);                                   // Next is the default button on the ordinary pages
+    CHECK(si.page() == Page::Disk && si.disks().count() == 2 && si.disk_list().item_count() == 2 && si.disk_list().selected_item() == 0);
+    CHECK(si.next_button().enabled() && si.back_button().enabled());
+    si.disk_list().select_item(1);                                 // 1 GB: too small
+    CHECK(!si.next_button().enabled() && si.disk_note().text().contains("too small"));
+    si.disk_list().select_item(0);
+    CHECK(si.next_button().enabled());
+    si.next_button().click();
+
+    // A USB stick: no boot entry by default (it is chosen in the boot menu), and the system only.
+    CHECK(si.page() == Page::Options && si.boot_box().enabled() && !si.boot_box().checked() && !si.copy_box().checked());
+    si.copy_box().set_checked(true);
+    si.next_button().click();
+
+    // Confirm: Install waits for the box and is not the default button; Enter goes back.
+    CHECK(si.page() == Page::Confirm && si.next_button().text().equals("Install") && !si.next_button().enabled());
+    CHECK(!si.next_button().is_default() && si.back_button().is_default() && !si.confirm_box().checked());
+    press(w, hardware::key::kEnter);
+    CHECK(si.page() == Page::Options && si.copy_box().checked());
+    si.next_button().click();
+    CHECK(si.page() == Page::Confirm && !si.next_button().enabled());
+    si.next_button().click();                                      // (disabled: nothing happens)
+    CHECK(si.page() == Page::Confirm && host.installs == 0);
+    si.confirm_box().set_checked(true);
+    CHECK(si.next_button().enabled());
+    si.next_button().click();
+    CHECK(host.installs == 1 && host.disk == 7 && host.options.copy_everything && !host.options.boot_entry);
+    CHECK(si.page() == Page::Finished && si.last_status() == install::InstallStatus::Ok && !si.busy());
+    CHECK(si.result_text().text().contains("SanDisk Ultra") && si.result_text().text().contains("boot menu"));
+    CHECK(si.restart_button().visible() && !si.back_button().enabled() && si.next_button().text().equals("Finish") && si.bar().percent() == 100);
+    si.restart_button().click();
+    CHECK(host.restarts == 1);
+    si.next_button().click();                                      // Finish
+    CHECK(!si.manager());
+
+    // Stopped once the disk was written: Stop asks first (Continue is the default), and the disk is left empty.
+    host.stop_at_partitioning = true;
+    d.open_system_installer();
+    si.next_button().click();
+    si.next_button().click();
+    si.next_button().click();
+    si.confirm_box().set_checked(true);
+    si.next_button().click();
+    CHECK(host.installs == 2 && host.saw_stop_question && !host.stop_was_default);
+    CHECK(si.page() == Page::Finished && si.last_status() == install::InstallStatus::Cancelled && si.result_text().text().contains("left empty"));
+    CHECK(!si.restart_button().visible() && si.back_button().enabled());
+
+    // A failure goes back to the disks to try again.
+    host.stop_at_partitioning = false;
+    host.answer = install::InstallStatus::DiskFailed;
+    si.back_button().click();
+    CHECK(si.page() == Page::Disk && si.disks().count() == 2);
+    si.next_button().click();
+    si.next_button().click();
+    si.confirm_box().set_checked(true);
+    si.next_button().click();
+    CHECK(host.installs == 3 && si.last_status() == install::InstallStatus::DiskFailed && si.result_text().text().contains("could not be written"));
+
+    // A built-in disk with firmware variables gets the boot entry by default; without them the box is off and disabled.
+    host.answer = install::InstallStatus::Ok;
+    si.close();
+    d.set_install_host(&host);
+    host.firmware = false;
+    d.open_system_installer();
+    si.next_button().click();
+    si.next_button().click();
+    CHECK(si.page() == Page::Options && !si.boot_box().enabled() && !si.boot_box().checked());
+    si.cancel_button().click();
+    CHECK(!si.manager());
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the report of the checks that failed before it
   test_scroll_bar();
+  test_system_installer();
   test_start_menu_installed_apps();
   test_video_viewer();
   test_data_grid();

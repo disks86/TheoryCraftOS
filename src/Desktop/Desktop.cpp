@@ -50,6 +50,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       print_dialog_(allocator),
       explorer_(allocator),
       computer_manager_(allocator),
+      system_installer_(allocator),
       video_viewer_(allocator),
       win32_windows_(allocator),
       x11_windows_(allocator),
@@ -148,6 +149,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Video Viewer", {&Desktop::on_video_viewer, this});
   start_.menu().add_item("3D Test", {&Desktop::on_graphics_test, this});
   system_item_ = start_.menu().add_item("Notifications", {&Desktop::on_notifications, this});   // (the installed applications go before it)
+  start_.menu().add_item("Install TheoryCraftOS...", {&Desktop::on_system_installer, this});
   start_.menu().add_item("About TheoryCraftOS", {&Desktop::on_about, this});   // (no ellipsis: it asks for nothing)
   start_.on_opening({&Desktop::on_start_opening, this});
   start_.on_closed({&Desktop::on_start_closed, this});
@@ -1014,6 +1016,16 @@ void Desktop::open_computer_manager() {
   }
 }
 
+void Desktop::open_system_installer() { system_installer_.open(windows_); }
+
+void Desktop::begin_restart() {
+  if (shutdown_pending() || shutdown_requested()) return;
+  __atomic_store_n(&restart_requested_, true, __ATOMIC_RELEASE);
+  window_.locked([&] { shutdown_asked_ = nullptr; });
+  __atomic_store_n(&shutdown_pending_, true, __ATOMIC_RELEASE);
+  continue_shutdown();   // (as a confirmed shutdown: windows with unsaved changes are asked first)
+}
+
 Notepad* Desktop::open_text_editor(TabFrame* into) { return open_instance(notepad_, extra_notepads_, &Desktop::setup_notepad, into); }
 
 Terminal* Desktop::open_terminal(TabFrame* into) { return open_instance(terminal_, extra_terminals_, &Desktop::setup_terminal, into); }
@@ -1733,6 +1745,7 @@ void Desktop::continue_shutdown() {
     }
     if (next == shutdown_asked_) {
       __atomic_store_n(&shutdown_pending_, false, __ATOMIC_RELEASE);
+      __atomic_store_n(&restart_requested_, false, __ATOMIC_RELEASE);   // (called off: a later shutdown is not a restart)
       shutdown_asked_ = nullptr;
       return;
     }
@@ -1856,9 +1869,12 @@ void Desktop::on_explorer(void* self, Control&) { static_cast<Desktop*>(self)->o
 void Desktop::on_about(void* self, Control&) { static_cast<Desktop*>(self)->open_about(); }
 void Desktop::on_shut_down(void* self, Control&) { static_cast<Desktop*>(self)->ask_shut_down(); }
 
+void Desktop::on_system_installer(void* self, Control&) { static_cast<Desktop*>(self)->open_system_installer(); }
+
 void Desktop::on_shutdown_answer(void* self, Control&) {
   auto* d = static_cast<Desktop*>(self);
   if (!d->shutdown_dialog_.accepted()) return;
+  __atomic_store_n(&d->restart_requested_, false, __ATOMIC_RELEASE);   // (Shut Down turns the machine off, whatever a restart asked for before)
   d->window_.locked([&] { d->shutdown_asked_ = nullptr; });
   __atomic_store_n(&d->shutdown_pending_, true, __ATOMIC_RELEASE);
   d->continue_shutdown();   // (with nothing unsaved and nothing else going on, this is the shutdown; otherwise pump() goes on with it)

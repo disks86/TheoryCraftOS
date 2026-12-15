@@ -284,6 +284,14 @@ bool MountTable::owner_of(StringView name, uint32_t* owner) const {
   return true;
 }
 
+bool MountTable::root_owner(uint32_t* owner) const {
+  kernel::ScopedMutex guard(mutex_);
+  SharedPointer<Entry> entry = root_entry();
+  if (!entry) return false;
+  *owner = entry->owner;
+  return true;
+}
+
 uint32_t MountTable::count() const {
   kernel::ScopedMutex guard(mutex_);
   return static_cast<uint32_t>(entries_.count());

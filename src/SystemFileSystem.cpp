@@ -22,6 +22,7 @@
 #include "FileSystem/Fat/FatFileSystem.hpp"
 #include "FileSystem/Ntfs/NtfsFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Hardware/StorageDevice/BootPartition.hpp"
 #include "Hardware/StorageDevice/Partition/PartitionScanner.hpp"
 #include "Kernel/Delay.hpp"
 #include "Kernel/Thread.hpp"
@@ -74,7 +75,13 @@ class MemoryVolume final : public IVolume {
 
 SystemFileSystem::SystemFileSystem(allocators::IAllocator& allocator, SystemStorageDevices& storage)
     : allocator_(allocator), storage_(storage), table_(allocator) {
-  for (uint32_t d = 0; d < storage.count(); ++d) mount_device(storage.id(d), storage.share(d));
+  // The boot disk first: it takes "/EFI" and "/" before any other disk can.
+  uint32_t boot = storage.count();
+  for (uint32_t d = 0; d < storage.count() && boot == storage.count(); ++d)
+    if (IStorageDevice* device = storage.at(d); device && is_boot_disk(*device)) boot = d;
+  if (boot < storage.count()) mount_device(storage.id(boot), storage.share(boot), true);
+  for (uint32_t d = 0; d < storage.count(); ++d)
+    if (d != boot) mount_device(storage.id(d), storage.share(d));
   from_storage_ = table_.count() > 0;
   if (!from_storage_) mount_fallback();
 }
@@ -90,7 +97,18 @@ void SystemFileSystem::notify(StringView text) {
   if (notifier_) notifier_(notifier_context_, text);
 }
 
-uint32_t SystemFileSystem::mount_device(uint32_t id, const SharedPointer<IStorageDevice>& device) {
+bool SystemFileSystem::is_boot_disk(IStorageDevice& device) {
+  Guid boot;
+  if (!boot_partition(&boot)) return false;
+  List<PartitionInfo> partitions(allocator_);
+  PartitionScheme scheme = PartitionScheme::None;
+  if (!scan_partitions(device, allocator_, &partitions, &scheme) || scheme != PartitionScheme::Gpt) return false;
+  for (const PartitionInfo& p : partitions)
+    if (p.unique_guid == boot) return true;
+  return false;
+}
+
+uint32_t SystemFileSystem::mount_device(uint32_t id, const SharedPointer<IStorageDevice>& device, bool boot_disk) {
   if (!device) return 0;
   List<PartitionInfo> partitions(allocator_);
   PartitionScheme scheme = PartitionScheme::None;
@@ -113,8 +131,9 @@ uint32_t SystemFileSystem::mount_device(uint32_t id, const SharedPointer<IStorag
     FixedString<MountTable::kMaxName + 1> assigned;
     if (table_.mount(name.view(), SharedPointer<IVolume>(volume), id, &assigned)) {
       ++mounted;
-      // The first writable volume that is built into the machine and is not a boot partition is what "/" shows; the others are folders in it.
-      if (!table_.has_root() && !boot_volume && !device->info().removable && !device->info().read_only && !info.read_only &&
+      // The first writable volume that is built into the machine (or on the disk the system started from, which may be a USB stick) and is not
+      // a boot partition is what "/" shows; the others are folders in it.
+      if (!table_.has_root() && !boot_volume && (boot_disk || !device->info().removable) && !device->info().read_only && !info.read_only &&
           table_.set_root(assigned.view()))
         layout::create_folders(volume->file_system());   // (the primary partition: Desktop, Windows, Linux, AppStore, ...)
     }
@@ -144,7 +163,7 @@ uint32_t SystemFileSystem::poll() {
     ++changes;
     String text(allocator_);
     if (event.kind == StorageEvent::Kind::Added) {
-      const uint32_t mounted = mount_device(event.id, event.device);
+      const uint32_t mounted = mount_device(event.id, event.device, is_boot_disk(*event.device));   // (a boot stick the firmware saw before the USB bus did)
       text.assign(event.device->name());
       text.append(mounted ? ": mounted" : ": no FAT volume to mount");
       if (mounted > 1) {
@@ -175,6 +194,31 @@ SystemFileSystem::EjectStatus SystemFileSystem::eject(StringView volume, bool fo
   if (result == EjectResult::Failed) [[unlikely]] return EjectStatus::Failed;
   table_.unmount_owner(owner);   // (the device's Removed event comes through poll() as usual)
   return result == EjectResult::NotSupported ? EjectStatus::NotEjectable : EjectStatus::Ok;   // (NotFound: it vanished meanwhile, as good as ejected)
+}
+
+bool SystemFileSystem::holds_system(uint32_t id) const {
+  kernel::ScopedMutex guard(changes_);
+  uint32_t owner = 0;
+  if (table_.root_owner(&owner) && owner == id) return true;
+  return table_.owner_of(layout::kEfiMountName, &owner) && owner == id;
+}
+
+SystemFileSystem::EjectStatus SystemFileSystem::release_device(uint32_t id, bool force) {
+  if (id == 0) [[unlikely]] return EjectStatus::NotEjectable;   // (the memory volume's owner)
+  if (holds_system(id)) [[unlikely]] return EjectStatus::NotEjectable;
+  kernel::ScopedMutex guard(changes_);
+  if (!force && table_.in_use(id)) return EjectStatus::InUse;
+  table_.flush();
+  table_.unmount_owner(id);
+  return EjectStatus::Ok;
+}
+
+uint32_t SystemFileSystem::remount_device(uint32_t id) {
+  kernel::ScopedMutex guard(changes_);
+  table_.unmount_owner(id);   // (none, normally: release_device took them)
+  for (uint32_t d = 0; d < storage_.count(); ++d)
+    if (storage_.id(d) == id) return mount_device(id, storage_.share(d));
+  return 0;
 }
 
 bool SystemFileSystem::start_service() {

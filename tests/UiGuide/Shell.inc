@@ -49,13 +49,14 @@ static void ui_guide_shell() {
       // About needs nothing more from the user: no ellipsis. Shut Down asks first: it has one, and it is last, after a separator.
       const int32_t about = shell_menu_index(menu, "About TheoryCraftOS");
       CHECK(about >= 0 && shell_menu_index(menu, "About TheoryCraftOS...") < 0);
-      CHECK(shell_menu_index(menu, "Notifications") == about - 1);
+      // The installer opens a wizard, which asks for more: it has the ellipsis.
+      CHECK(shell_menu_index(menu, "Install TheoryCraftOS...") == about - 1 && shell_menu_index(menu, "Notifications") == about - 2);
       CHECK(shell_menu_index(menu, "Shut Down...") == static_cast<int32_t>(menu.item_count()) - 1 && menu.item(menu.item_count() - 2)->separator);
       for (uint32_t i = 0; i < menu.item_count(); ++i) {   // title capitalization, and "..." nowhere else
         const StringView text = menu.item(i)->text.view();
         if (menu.item(i)->separator) continue;
         CHECK(text[0] >= '0' && text[0] <= 'Z');
-        CHECK(!text.ends_with("...") || text.equals("Shut Down..."));
+        CHECK(!text.ends_with("...") || text.equals("Shut Down...") || text.equals("Install TheoryCraftOS..."));
       }
       // Ctrl+Esc opens the launcher; the arrow keys and Enter run an item; Ctrl+Esc again closes it. No pointer is needed for any of it.
       press(w, key::kEscape, modifier::kLeftControl);

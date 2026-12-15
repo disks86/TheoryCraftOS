@@ -24,6 +24,10 @@
 // partition is mounted as "/EFI", and the folders Desktop, Windows, Linux and AppStore are created on the primary partition. The memory
 // fallback has no primary partition, so it holds the same folders itself (under "/Memory").
 //
+// The disk the system was started from (hardware::boot_partition) is mounted first: its EFI system partition is "/EFI" and its primary
+// partition "/" even when the disk is a USB stick, so that a system started from an installation stick runs from it. Without a known boot
+// partition the first built-in disk's volume is "/", as before.
+//
 // USB mass-storage devices come and go while the machine runs: poll() (or the service thread, start_service()) mounts the volumes of a
 // stick that was plugged in and unmounts those of one that was pulled out. Open files and folders on a volume that went away fail with
 // Status::NoMedia and the volume is freed when they are closed.
@@ -69,9 +73,21 @@ class SystemFileSystem {
   bool start_service();
   void stop_service();
 
+  // --- For the installer (src/Desktop/SystemInstaller.cpp): a disk is taken away from the file system while the system is written to it.
+  // Whether the device with this id holds a volume the running system depends on: "/" or "/EFI".
+  bool holds_system(uint32_t id) const;
+  // Unmounts every volume of the device (after writing out what they hold), so that nothing reads or writes it through a filesystem while it is
+  // repartitioned. Refused for a device that holds the system (NotEjectable), and while anything is open on it (InUse, unless `force`). The
+  // device itself stays as it is. Ok when it had no volumes.
+  EjectStatus release_device(uint32_t id, bool force);
+  // Mounts the volumes the device has now (after an installation, the new ones); returns how many.
+  uint32_t remount_device(uint32_t id);
+
  private:
-  // Mounts every FAT volume on the device; returns how many.
-  uint32_t mount_device(uint32_t id, const SharedPointer<hardware::IStorageDevice>& device);
+  // Mounts every FAT volume on the device; returns how many. `boot_disk`: the device holds the partition the system was started from.
+  uint32_t mount_device(uint32_t id, const SharedPointer<hardware::IStorageDevice>& device, bool boot_disk = false);
+  // Whether the device's partition table has the partition the system was started from.
+  bool is_boot_disk(hardware::IStorageDevice& device);
   void mount_fallback();
   void notify(StringView text);
   static void service_main(void* self);
@@ -80,7 +96,7 @@ class SystemFileSystem {
 
   allocators::IAllocator& allocator_;
   hardware::SystemStorageDevices& storage_;
-  kernel::Mutex changes_;   // mounting, unmounting and ejecting happen one at a time
+  mutable kernel::Mutex changes_;   // mounting, unmounting and ejecting happen one at a time
   filesystem::MountTable table_;
   bool from_storage_ = false;
   Notifier notifier_ = nullptr;

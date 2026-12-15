@@ -71,6 +71,7 @@
 #include "Desktop/ProgramLauncher.hpp"
 #include "Desktop/Terminal.hpp"
 #include "Desktop/ComputerManager.hpp"
+#include "Desktop/SystemInstaller.hpp"
 #include "Desktop/RemoteApps.hpp"
 #include "Desktop/Win32Windows.hpp"
 #include "Gui/Controls/Button.hpp"
@@ -307,6 +308,10 @@ class Desktop {
   // The to-do items, kept in /AppStore/Todo once set_file_system() has been called (before that, in memory only).
   TodoStore& todo_store() { return *todo_store_; }
   ComputerManager& computer_manager() { return computer_manager_; }
+  SystemInstaller& system_installer() { return system_installer_; }
+  // What "Install TheoryCraftOS..." installs with (src/SystemInstall.cpp); must outlive the desktop. Null: the wizard says it cannot install here.
+  void set_install_host(IInstallHost* host) { system_installer_.set_host(host); }
+  void open_system_installer();
   // The Windows programs' windows and input (the kernel's win32k, src/Process/Win32k/Win32kDesktopBridge.cpp): each of their windows is one of the desktop's
   // (Win32Windows.hpp). Null: none.
   void set_windows_session(IWindowsSession* session) { win32_windows_.set_session(session, &windows_); }
@@ -415,6 +420,10 @@ class Desktop {
   StringView clock_text() const { return clock_.text(); }
   bool shutdown_requested() const { return __atomic_load_n(&shutdown_requested_, __ATOMIC_ACQUIRE); }
   void request_shutdown() { __atomic_store_n(&shutdown_requested_, true, __ATOMIC_RELEASE); }
+  // A restart: the same steps as a confirmed shutdown (windows with unsaved changes are asked first), after which restart_requested() says the
+  // machine is to start again rather than turn off.
+  void begin_restart();
+  bool restart_requested() const { return __atomic_load_n(&restart_requested_, __ATOMIC_ACQUIRE); }
   // The clock shows "--/--/---- --:-- --" until a source is set (and while it fails).
   void set_clock_source(ClockSource source, void* context) { clock_source_ = source; clock_context_ = context; shown_ = ~0ull; }
 
@@ -468,6 +477,7 @@ class Desktop {
   static void on_copy_finished(void* self, gui::Control&);
   static void on_extra_closed(void* self, gui::Control&);
   static void on_computer_manager(void* self, gui::Control&);
+  static void on_system_installer(void* self, gui::Control&);
   static void on_video_viewer(void* self, gui::Control&);
   static void tap_key(void* self, const hardware::KeyEvent& event, uint8_t modifiers);
   static void tap_mouse(void* self, const hardware::MouseEvent& event, int32_t* x, int32_t* y);
@@ -578,6 +588,7 @@ class Desktop {
   PrintDialog print_dialog_;
   FileExplorer explorer_;
   ComputerManager computer_manager_;
+  SystemInstaller system_installer_;
   VideoViewer video_viewer_;
   Win32Windows win32_windows_;
   uint64_t gpu_foreground_ = 0;                                  // (the process last reported to gpu_foreground_hook_)
@@ -699,6 +710,7 @@ class Desktop {
   uint64_t shown_ = ~0ull;          // what the label shows, packed (see step())
   uint64_t now_us_ = 0;             // the latest uptime pump() was given (the explorer measures double clicks with it)
   bool shutdown_requested_ = false;
+  bool restart_requested_ = false;
 };
 
 }  // namespace desktop
