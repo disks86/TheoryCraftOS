@@ -7926,6 +7926,199 @@ static void test_spreadsheet_app() {
   CHECK(a.live == 0);
 }
 
+// Array formulas that fill the selected cells: entering them, what cannot be done to a part of one, the clipboard, files and undo.
+static void test_spreadsheet_arrays() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    Screen screen(a, 800, 600);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {800, 600});
+    kernel::Clipboard clipboard(a);
+    w.set_clipboard(&clipboard);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::Spreadsheet sp(a);
+    CHECK(mgr.add_window(&sp));
+    w.layout();
+    sp.set_file_system(&fs);
+    sp.set_notices(&notices);
+    gui::SpreadsheetGrid& g = sp.grid();
+    w.set_focus(&g);
+    constexpr uint8_t kControl = modifier::kLeftControl, kBoth = modifier::kLeftControl | modifier::kLeftShift;
+    auto range = [&](uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1) {
+      g.select(c0, r0);
+      g.select(c1, r1, true);
+    };
+    // Is the message up? It is put away.
+    auto refused = [&](const char* part) {
+      const bool up = notices.showing() && notices.kind() == NoticeKind::Error && notices.message().contains(StringView(part)) && !notices.has_details();
+      if (!up) printf("   message: %.*s\n", static_cast<int>(notices.message().size()), notices.message().data());
+      if (notices.showing()) notices.ok_button().click();
+      return up && !notices.showing();
+    };
+    auto item = [&](const char* name) {
+      sp.cell_menu().show(w, 10, 10);   // (opening a menu brings the items up to date)
+      sp.cell_menu().close_menu();
+      return sp.menu_bar().find_item("Edit", name);
+    };
+    for (uint32_t i = 0; i < 6; ++i) {
+      const char t[2] = {static_cast<char>('1' + i), 0};
+      sp.sheet().set_text(i % 2, i / 2, t);
+    }
+
+    // Ctrl+Shift+Enter puts the formula that is typed into every selected cell, and they follow what it reads.
+    range(3, 0, 5, 3);
+    CHECK(!item("Enter Array Formula")->enabled() && !item("Select Array")->enabled());
+    type_text(w, "=A1:B3*2");
+    press(w, key::kEnter, kBoth);
+    CHECK(!sp.editing() && !g.editing() && w.focus() == &g && sp.sheet().text(5, 3).equals("{=A1:B3*2}") && sp.formula_bar().text().equals("{=A1:B3*2}"));
+    CHECK(shows(a, sp, 3, 0, "2") && shows(a, sp, 4, 2, "12") && shows(a, sp, 5, 0, "#N/A") && shows(a, sp, 3, 3, "#N/A") && sp.status_label().text().equals("Entered the array formula in D1:F4."));
+    CHECK(g.selection_left() == 3 && g.selection_bottom() == 3);
+    sp.sheet().set_text(0, 0, "10");
+    CHECK(shows(a, sp, 3, 0, "20"));
+    // It is one change.
+    press(w, key::kA + 25, kControl);
+    CHECK(sp.sheet().text(3, 0).empty() && sp.sheet().text(4, 2).empty() && !sp.can_undo());
+    press(w, key::kA + 24, kControl);
+    CHECK(shows(a, sp, 4, 2, "12") && sp.sheet().set_text(1, 2, "7") && shows(a, sp, 4, 2, "14"));
+
+    // One cell of it cannot be changed: the edit stays open, with what was typed, until it goes into all the cells or is dropped.
+    g.select(4, 1);
+    type_text(w, "=A1:B3*3");
+    press(w, key::kEnter);
+    CHECK(refused("The cells D1:F4 hold one array formula") && sp.editing() && sp.formula_bar().text().equals("=A1:B3*3") && sp.sheet().text(4, 1).equals("{=A1:B3*2}"));
+    w.set_focus(&sp.formula_bar());
+    CHECK(!sp.save_file("/no.xlsx") && refused("D1:F4") && !sp.new_document() && refused("D1:F4") && sp.editing());
+    press(w, key::kEnter, kBoth);
+    CHECK(!sp.editing() && !notices.showing() && shows(a, sp, 3, 0, "30") && shows(a, sp, 4, 2, "21") && shows(a, sp, 5, 3, "#N/A") && sp.undo() && shows(a, sp, 4, 2, "14"));
+    g.select(4, 1);
+    type_text(w, "5");
+    press(w, key::kTab);
+    CHECK(refused("D1:F4") && sp.editing());
+    w.set_focus(&sp.formula_bar());
+    press(w, key::kEscape);
+    CHECK(!sp.editing() && sp.formula_bar().text().equals("{=A1:B3*2}"));
+    // Edited with its braces it is the array formula still, and Enter will do; as it was, nothing happens.
+    press(w, key::kF1 + 1);
+    press(w, key::kEnter);
+    CHECK(!notices.showing() && !sp.editing() && g.active_row() == 2);
+    g.select(4, 1);
+    type_text(w, "{=A1:B3*4}");
+    press(w, key::kEnter);
+    CHECK(!notices.showing() && shows(a, sp, 3, 0, "40") && shows(a, sp, 4, 2, "28") && sp.undo() && shows(a, sp, 3, 0, "20"));
+    // Another cell is clicked: what was typed is dropped, and a message says so.
+    g.select(4, 1);
+    type_text(w, "5");
+    g.select(0, 5);
+    CHECK(refused("was not kept") && !sp.editing() && g.active_row() == 5 && shows(a, sp, 4, 1, "8"));
+
+    // Deleting, cutting and pasting over a part of it is refused; Select Array selects it all.
+    w.set_focus(&g);
+    range(3, 0, 4, 3);
+    sp.copy_selection();
+    CHECK(!item("Delete")->enabled() && !item("Cut")->enabled() && item("Copy")->enabled() && item("Select Array")->enabled() && item("Enter Array Formula")->enabled());
+    press(w, key::kDelete);
+    CHECK(refused("Select Array") && shows(a, sp, 3, 0, "20"));
+    sp.cut_selection();
+    CHECK(refused("Select Array") && shows(a, sp, 3, 0, "20"));
+    g.select(5, 2);
+    sp.paste();
+    CHECK(refused("D1:F4") && shows(a, sp, 5, 2, "#N/A"));
+    CHECK(clipboard.set_text("x\n"));
+    sp.paste();
+    CHECK(refused("D1:F4"));
+    range(5, 2, 7, 2);
+    type_text(w, "=1");
+    press(w, key::kEnter, kBoth);
+    CHECK(refused("D1:F4") && sp.editing());
+    sp.cancel_edit();
+    w.set_focus(&g);
+    g.select(4, 1);
+    sp.select_array();
+    CHECK(g.selection_left() == 3 && g.selection_top() == 0 && g.selection_right() == 5 && g.selection_bottom() == 3 && item("Delete")->enabled() && item("Cut")->enabled());
+    const uint32_t steps = [&] {
+      uint32_t n = 0;
+      while (sp.undo()) ++n;
+      for (uint32_t i = 0; i < n; ++i) CHECK(sp.redo());
+      return n;
+    }();
+    CHECK(steps == 1);   // (nothing of what was refused)
+    sp.select_array();
+    press(w, key::kDelete);
+    CHECK(sp.sheet().text(3, 0).empty() && sp.sheet().text(5, 3).empty() && sp.undo() && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A"));
+
+    // Copied, it stays an array formula where it goes; other programs get its values. A part of it becomes one of its own.
+    range(3, 0, 5, 3);
+    sp.copy_selection();
+    String clip(a);
+    CHECK(clipboard.get_text(&clip) && clip.view().equals("20\t4\t#N/A\n6\t8\t#N/A\n10\t14\t#N/A\n#N/A\t#N/A\t#N/A\n"));
+    g.select(3, 6);
+    sp.paste();
+    spreadsheet::CellRange cells;
+    CHECK(sp.sheet().text(5, 9).equals("{=A7:B9*2}") && sp.sheet().array_at(5, 9, &cells) && cells == spreadsheet::CellRange{3, 6, 5, 9} && shows(a, sp, 4, 8, "0"));
+    g.select(3, 0);   // (over itself)
+    sp.paste();
+    CHECK(sp.sheet().text(5, 3).equals("{=A1:B3*2}") && shows(a, sp, 4, 2, "14") && sp.undo() && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A"));
+    CHECK(sp.undo() && sp.sheet().text(3, 6).empty() && sp.sheet().text(5, 9).empty() && sp.redo() && sp.sheet().array_at(4, 7, &cells) && sp.undo());
+    range(2, 1, 4, 2);
+    sp.copy_selection();
+    g.select(7, 1);
+    sp.paste();
+    CHECK(sp.sheet().text(7, 1).empty() && sp.sheet().text(8, 1).equals("{=F1:G3*2}") && sp.sheet().array_at(9, 2, &cells) && cells == spreadsheet::CellRange{8, 1, 9, 2} && sp.undo());
+    g.select(4, 1);
+    sp.copy_selection();
+    g.select(7, 1);
+    sp.paste();
+    CHECK(sp.sheet().text(7, 1).equals("{=D1:E3*2}") && !sp.sheet().array_at(7, 1, &cells) && sp.undo());
+    // Pasting over all of it replaces it, and undo brings it back.
+    CHECK(clipboard.set_text("1\t2\t3\n4\t5\t6\n7\t8\t9\n10\t11\t12\n"));
+    g.select(3, 0);
+    sp.paste();
+    CHECK(sp.sheet().text(5, 3).equals("12") && sp.sheet().text(3, 0).equals("1") && sp.undo() && sp.sheet().text(5, 3).equals("{=A1:B3*2}") && shows(a, sp, 4, 2, "14") && sp.redo() && sp.sheet().text(5, 3).equals("12") && sp.undo());
+
+    // A larger array takes the place of those inside it; entered into one cell it is that cell's. Undo goes back step by step.
+    range(2, 0, 5, 4);
+    type_text(w, "=ROW()");
+    press(w, key::kKeypadEnter, kBoth);
+    CHECK(shows(a, sp, 2, 4, "5") && shows(a, sp, 5, 3, "4") && sp.sheet().array_at(3, 0, &cells) && cells == spreadsheet::CellRange{2, 0, 5, 4});
+    CHECK(sp.undo() && sp.sheet().text(2, 4).empty() && sp.sheet().array_at(3, 0, &cells) && cells == spreadsheet::CellRange{3, 0, 5, 3} && shows(a, sp, 4, 2, "14") && sp.redo() && shows(a, sp, 2, 4, "5") && sp.undo());
+    g.select(8, 8);
+    type_text(w, "=SUM(A1:A3*B1:B3)");
+    CHECK(sp.enter_array() && shows(a, sp, 8, 8, "67") && sp.sheet().text(8, 8).equals("{=SUM(A1:A3*B1:B3)}") && g.active_row() == 8);
+    const uint32_t before = sp.sheet().generation();
+    w.set_focus(&g);
+    press(w, key::kEnter, kBoth);   // (the same again: no change)
+    CHECK(sp.sheet().generation() == before && g.active_row() == 8);
+    g.select(8, 9);
+    type_text(w, "plain");
+    press(w, key::kEnter, kBoth);   // (no formula: kept as it is)
+    CHECK(!sp.editing() && sp.sheet().text(8, 9).equals("plain"));
+    // Dates show as dates in all the cells.
+    range(10, 0, 10, 1);
+    type_text(w, "=DATE(2024,{1;2},1)");
+    press(w, key::kEnter, kBoth);
+    CHECK(shows(a, sp, 10, 0, "2024-01-01") && shows(a, sp, 10, 1, "2024-02-01") && sp.undo() && sp.sheet().format(10, 1) == 0 && sp.redo() && shows(a, sp, 10, 1, "2024-02-01"));
+
+    // Saved and opened again.
+    static const char* const kNames[] = {"/o.xlsx", "/o.xls", "/o.xlsb", "/o.ods", "/o.xml"};
+    for (const char* name : kNames) {
+      CHECK(sp.save_file(StringView(name)) && sp.new_document() && sp.open_file(StringView(name)) && !notices.showing());
+      CHECK(sp.sheet().array_at(4, 1, &cells) && cells == spreadsheet::CellRange{3, 0, 5, 3} && shows(a, sp, 4, 2, "14") && shows(a, sp, 5, 3, "#N/A") && shows(a, sp, 10, 1, "2024-02-01"));
+    }
+    g.select(0, 0);
+    type_text(w, "1");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 3, 0, "2"));
+    w.render();
+    mgr.remove_window(&sp);
+    w.set_clipboard(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
 // Workbooks: several sheets, the formats, what a format cannot hold, dates, and undo across all of it.
 static void test_spreadsheet_workbooks() {
   TestAllocator a;
@@ -10761,6 +10954,7 @@ int main() {
   test_tabs();
   test_spreadsheet_grid();
   test_spreadsheet_app();
+  test_spreadsheet_arrays();
   test_spreadsheet_workbooks();
   test_spreadsheet_tabs();
   test_web_browser();

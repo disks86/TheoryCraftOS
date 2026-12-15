@@ -26,6 +26,7 @@
 #include "Spreadsheet/Formula.hpp"
 #include "Spreadsheet/NumberFormat.hpp"
 #include "Utility/AllocatedView.hpp"
+#include <initializer_list>
 
 namespace desktop {
 
@@ -88,6 +89,20 @@ UniquePointer<spreadsheet::Workbook> new_book(allocators::IAllocator& allocator)
   auto book = UniquePointer<spreadsheet::Workbook>::make(allocator, allocator);
   if (book && !book->add_sheet(StringView())) [[unlikely]] book.reset();
   return book;
+}
+
+// "A1:B3" for cells.
+bool range_name(const spreadsheet::CellRange& range, String* out) {
+  spreadsheet::Reference ref;
+  ref.c0 = range.c0, ref.r0 = range.r0, ref.c1 = range.c1, ref.r1 = range.r1;
+  ref.area = !range.single();
+  out->clear();
+  return spreadsheet::append_reference(out, ref);
+}
+
+bool is_formula_text(StringView text, bool* array) {
+  StringView formula;
+  return spreadsheet::formula_of(text, &formula, array);
 }
 
 uint32_t g_sheets = 0;   // numbers the new sheets: "Sheet 1", "Sheet 2"...
@@ -153,12 +168,15 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
     undo_item_ = edit->add_item("Undo", {&Spreadsheet::on_undo, this}, "Ctrl+Z");
     redo_item_ = edit->add_item("Redo", {&Spreadsheet::on_redo, this}, "Ctrl+Y");
     edit->add_separator();
-    edit->add_item("Cut", {&Spreadsheet::on_cut, this}, "Ctrl+X");
+    cut_item_ = edit->add_item("Cut", {&Spreadsheet::on_cut, this}, "Ctrl+X");
     edit->add_item("Copy", {&Spreadsheet::on_copy, this}, "Ctrl+C");
     paste_item_ = edit->add_item("Paste", {&Spreadsheet::on_paste, this}, "Ctrl+V");
-    edit->add_item("Delete", {&Spreadsheet::on_delete, this}, "Del");
+    delete_item_ = edit->add_item("Delete", {&Spreadsheet::on_delete, this}, "Del");
     edit->add_separator();
     edit->add_item("Select All", {&Spreadsheet::on_select_all, this}, "Ctrl+A");
+    select_array_item_ = edit->add_item("Select Array", {&Spreadsheet::on_select_array, this});
+    edit->add_separator();
+    enter_array_item_ = edit->add_item("Enter Array Formula", {&Spreadsheet::on_enter_array, this}, "Ctrl+Shift+Enter");
   }
   if (Menu* sheet = menu_.add_menu("Sheet")) {
     previous_item_ = sheet->add_item("Previous Sheet", {&Spreadsheet::on_previous_sheet, this}, "Ctrl+PgUp");
@@ -202,12 +220,13 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
   grid_.on_column_resized(Handler::immediate(&Spreadsheet::on_column_resized, this));
 
   // The cells' own menu: the transfer commands, then the others (the same commands as in the Edit menu).
-  cell_menu_.add_item("Cut", {&Spreadsheet::on_cut, this});
+  ctx_cut_ = cell_menu_.add_item("Cut", {&Spreadsheet::on_cut, this});
   cell_menu_.add_item("Copy", {&Spreadsheet::on_copy, this});
   ctx_paste_ = cell_menu_.add_item("Paste", {&Spreadsheet::on_paste, this});
-  cell_menu_.add_item("Delete", {&Spreadsheet::on_delete, this});
+  ctx_delete_ = cell_menu_.add_item("Delete", {&Spreadsheet::on_delete, this});
   cell_menu_.add_separator();
   cell_menu_.add_item("Select All", {&Spreadsheet::on_select_all, this});
+  ctx_select_array_ = cell_menu_.add_item("Select Array", {&Spreadsheet::on_select_array, this});
   cell_menu_.on_opening(Handler::immediate(&Spreadsheet::on_menu_opening, this));
   grid_.set_context_menu(&cell_menu_);
 
@@ -232,6 +251,16 @@ void Spreadsheet::update_menus() {
   if (redo_item_) redo_item_->set_enabled(!editing_ && can_redo());
   if (paste_item_) paste_item_->set_enabled(can_paste);
   if (ctx_paste_) ctx_paste_->set_enabled(can_paste);
+  // (some of the cells of an array formula cannot be taken out of it; while a cell is being typed in, these are about the text)
+  spreadsheet::CellRange array;
+  bool braces = false;
+  const bool whole = editing_ || !sheet().cuts_array(selection());
+  const bool in_array = !editing_ && sheet().array_at(grid_.active_column(), grid_.active_row(), &array);
+  for (MenuItem* item : {cut_item_, delete_item_, ctx_cut_, ctx_delete_})
+    if (item) item->set_enabled(whole);
+  for (MenuItem* item : {select_array_item_, ctx_select_array_})
+    if (item) item->set_enabled(in_array);
+  if (enter_array_item_) enter_array_item_->set_enabled(is_formula_text(formula_.text(), &braces));
   if (previous_item_) previous_item_->set_enabled(active_sheet() > 0);
   if (next_item_) next_item_->set_enabled(active_sheet() + 1 < sheet_count());
 }
@@ -239,6 +268,8 @@ void Spreadsheet::update_menus() {
 void Spreadsheet::on_menu_opening(void* self, Control&) { static_cast<Spreadsheet*>(self)->update_menus(); }
 void Spreadsheet::on_undo(void* self, Control&) { static_cast<Spreadsheet*>(self)->undo(); }
 void Spreadsheet::on_redo(void* self, Control&) { static_cast<Spreadsheet*>(self)->redo(); }
+void Spreadsheet::on_enter_array(void* self, Control&) { (void)static_cast<Spreadsheet*>(self)->enter_array(); }
+void Spreadsheet::on_select_array(void* self, Control&) { static_cast<Spreadsheet*>(self)->select_array(); }
 void Spreadsheet::on_about(void* self, Control&) {
   static_cast<Spreadsheet*>(self)->show_about("Spreadsheet works with tables of numbers, text and formulas. It is part of TheoryCraftOS.");
 }
@@ -263,7 +294,8 @@ bool Spreadsheet::record(History* history, uint32_t column, uint32_t row) {
   cell.column = column;
   cell.row = row;
   cell.format = sheet().format(column, row);
-  if (!cell.text.assign(sheet().text(column, row))) [[unlikely]] return false;
+  cell.part = sheet().array_at(column, row, &cell.array) && !cell.array.begins_at(column, row);
+  if (!cell.part && !cell.text.assign(sheet().text(column, row))) [[unlikely]] return false;
   step.bytes += sizeof(OldCell) + cell.text.size();
   return step.cells.push_back(util::move(cell));
 }
@@ -286,10 +318,33 @@ void Spreadsheet::begin_change() {
 
 void Spreadsheet::put(uint32_t column, uint32_t row, StringView text) { put(column, row, text, sheet().format(column, row)); }
 
-void Spreadsheet::put(uint32_t column, uint32_t row, StringView text, uint16_t format) {
+void Spreadsheet::remember(uint32_t column, uint32_t row) {
   if (undo_.count() != 0 && !record(&undo_, column, row)) [[unlikely]] undo_.clear();
+}
+
+void Spreadsheet::put(uint32_t column, uint32_t row, StringView text, uint16_t format) {
+  spreadsheet::CellRange array;
+  if (sheet().array_at(column, row, &array)) {
+    for (uint32_t r = array.r0; r <= array.r1; ++r)
+      for (uint32_t c = array.c0; c <= array.c1; ++c) remember(c, r);
+    sheet().remove_array(column, row);
+  }
+  remember(column, row);
   if (sheet().format(column, row) != format) (void)sheet().set_format(column, row, format);
   if (!sheet().set_text(column, row, text)) [[unlikely]] say("There is not enough memory for that.");
+}
+
+void Spreadsheet::put_format(uint32_t column, uint32_t row, uint16_t format) {
+  if (sheet().format(column, row) == format) return;
+  remember(column, row);
+  (void)sheet().set_format(column, row, format);
+}
+
+// (the range must not cut another array formula)
+void Spreadsheet::put_array(const spreadsheet::CellRange& range, StringView text) {
+  for (uint32_t r = range.r0; r <= range.r1; ++r)
+    for (uint32_t c = range.c0; c <= range.c1; ++c) remember(c, r);
+  if (!sheet().set_array(range, text)) [[unlikely]] say("There is not enough memory for that.");
 }
 
 void Spreadsheet::clear_cells(uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1) {
@@ -321,13 +376,18 @@ bool Spreadsheet::swap_with(History* from, History* to) {
   const UniquePointer<Step> step = util::move((*from)[from->count() - 1]);
   (void)from->remove_at(from->count() - 1);
   show_sheet(step->sheet);
-  bool kept = begin_step(to);
+  bool kept = begin_step(to), put_back = true;
+  for (const OldCell& cell : step->cells.view()) kept = kept && record(to, cell.column, cell.row);
+  // (a step has all the cells of every array formula it changed)
+  for (const OldCell& cell : step->cells.view()) sheet().remove_array(cell.column, cell.row);
   for (uint64_t i = step->cells.count(); i > 0; --i) {   // (backwards: the first record of a cell is the one to end with)
     const OldCell& cell = step->cells[i - 1];
-    kept = kept && record(to, cell.column, cell.row);
+    sheet().remove_array(cell.column, cell.row);   // (that a later record has just put there)
     (void)sheet().set_format(cell.column, cell.row, cell.format);
-    if (!sheet().set_text(cell.column, cell.row, cell.text.view())) [[unlikely]] say("There is not enough memory for that.");
+    const bool several = !cell.part && !cell.array.single();
+    put_back = (several ? sheet().set_array(cell.array, cell.text.view()) : sheet().set_text(cell.column, cell.row, cell.text.view())) && put_back;
   }
+  if (!put_back) [[unlikely]] say("There is not enough memory for that.");
   if (step->resized >= 0) {
     const uint32_t column = static_cast<uint32_t>(step->resized);
     if (kept) {
@@ -413,7 +473,12 @@ void Spreadsheet::sheet_shown() {
 
 void Spreadsheet::show_sheet(uint32_t index) {
   if (index >= sheet_count() || index == active_sheet()) return;
-  commit_edit();
+  if (!finish_edit()) {
+    updating_ = true;
+    sheets_.set_selected_index(static_cast<int32_t>(active_sheet()));
+    updating_ = false;
+    return;
+  }
   book_->set_active(index);
   updating_ = true;
   sheets_.set_selected_index(static_cast<int32_t>(index));
@@ -469,11 +534,77 @@ void Spreadsheet::text_to_edit(uint32_t column, uint32_t row, String* out) {
   if (!spreadsheet::append_formatted(out, kind == FormatKind::Time ? "hh:mm:ss" : whole ? "yyyy-mm-dd" : "yyyy-mm-dd hh:mm:ss", value)) [[unlikely]] (void)out->assign(text);
 }
 
+// The cells of an array formula change together or not at all.
+bool Spreadsheet::refuse_part(const spreadsheet::CellRange& range) {
+  spreadsheet::CellRange array;
+  if (!sheet().cuts_array(range, &array)) return false;
+  String cells(allocator());
+  (void)range_name(array, &cells);
+  notify(NoticeKind::Error, "The cells %1 hold one array formula and can only be changed together. Choose Edit > Select Array first.", cells.view());
+  return true;
+}
+
+void Spreadsheet::select_array() {
+  spreadsheet::CellRange array;
+  if (editing_ || !sheet().array_at(grid_.active_column(), grid_.active_row(), &array)) return;
+  grid_.select(array.c0, array.r0);
+  grid_.select(array.c1, array.r1, true);
+}
+
+bool Spreadsheet::enter_array() {
+  const uint32_t column = editing_ ? edit_column_ : grid_.active_column(), row = editing_ ? edit_row_ : grid_.active_row();
+  String typed(allocator()), cells(allocator());
+  bool braces = false;
+  if (!typed.assign(formula_.text())) [[unlikely]] return false;
+  if (!is_formula_text(typed.view(), &braces)) return commit_edit();   // (a number or text is entered as always)
+  spreadsheet::CellRange range = selection(), array;
+  const bool in_array = sheet().array_at(column, row, &array);
+  if (in_array && array.contains(range)) range = array;
+  if (refuse_part(range)) return false;
+  if (range.count() > spreadsheet::Sheet::kMaxArrayCells) {
+    notify(NoticeKind::Error, "One array formula cannot fill that many cells. Select fewer of them and try again.");
+    return false;
+  }
+  editing_ = false;
+  grid_.stop_editing();
+  if (!braces && (!typed.assign("{") || !typed.append(formula_.text()) || !typed.push_back('}'))) [[unlikely]] {
+    say("There is not enough memory for that.");
+    show_active();
+    return false;
+  }
+  (void)range_name(range, &cells);
+  if (!(sheet().text(column, row).equals(typed.view()) && (in_array ? array == range : range.single()))) {
+    begin_change();
+    // (as for any formula: a date would show as a number in a cell without a format)
+    const uint16_t format = book_ ? book_->add_format(spreadsheet::format_of_result(allocator(), typed.view())) : uint16_t{0};
+    put_array(range, typed.view());
+    for (uint32_t r = range.r0; format != 0 && r <= range.r1; ++r)
+      for (uint32_t c = range.c0; c <= range.c1; ++c)
+        if (sheet().format(c, r) == 0) put_format(c, r, format);
+    end_step(&undo_);
+    String message(allocator());
+    format_message(&message, "Entered the array formula in %1.", cells.view());
+    say(message.view());
+  }
+  changed();
+  if (Window* w = window()) w->set_focus(&grid_);
+  return true;
+}
+
 // Keeps what was typed, if it is something else than what the cell holds.
-void Spreadsheet::enter(uint32_t column, uint32_t row, StringView typed) {
+bool Spreadsheet::enter(uint32_t column, uint32_t row, StringView typed) {
   String before(allocator());
   text_to_edit(column, row, &before);
-  if (before.view().equals(typed)) return;
+  if (before.view().equals(typed)) return true;
+  spreadsheet::CellRange array;
+  if (sheet().array_at(column, row, &array)) {
+    bool braces = false;
+    if (!is_formula_text(typed, &braces) || !braces) return false;
+    begin_change();   // (still an array formula, braces and all: it is the formula of all its cells)
+    put_array(array, typed);
+    end_step(&undo_);
+    return true;
+  }
   begin_change();
   double serial = 0;
   String number(allocator());
@@ -487,6 +618,7 @@ void Spreadsheet::enter(uint32_t column, uint32_t row, StringView typed) {
     put(column, row, typed, format);
   }
   end_step(&undo_);
+  return true;
 }
 
 void Spreadsheet::show_active() {
@@ -544,7 +676,8 @@ void Spreadsheet::on_selection(void* self, Control&) {
   if (s->editing_ && (s->grid_.active_column() != s->edit_column_ || s->grid_.active_row() != s->edit_row_)) {
     s->editing_ = false;
     s->grid_.stop_editing();
-    s->enter(s->edit_column_, s->edit_row_, s->formula_.text());
+    if (!s->enter(s->edit_column_, s->edit_row_, s->formula_.text()))
+      s->notify(NoticeKind::Error, "What you typed was not kept: the cell is part of an array formula. To change that, press Ctrl+Shift+Enter after typing it.");
     s->changed();
     return;
   }
@@ -598,9 +731,15 @@ void Spreadsheet::on_formula_changed(void* self, Control&) {
 
 bool Spreadsheet::commit_edit() {
   if (!editing_) return false;
+  if (!enter(edit_column_, edit_row_, formula_.text())) {
+    spreadsheet::CellRange array;
+    String cells(allocator());
+    if (sheet().array_at(edit_column_, edit_row_, &array)) (void)range_name(array, &cells);
+    notify(NoticeKind::Error, "The cells %1 hold one array formula and can only be changed together. Type a formula and press Ctrl+Shift+Enter, or press Esc.", cells.view());
+    return false;
+  }
   editing_ = false;
   grid_.stop_editing();
-  enter(edit_column_, edit_row_, formula_.text());
   changed();
   return true;
 }
@@ -654,11 +793,20 @@ void Spreadsheet::copy_selection() {
       const uint16_t format = sheet().format(c, r);
       if (cell.empty() && format == 0) continue;
       CopiedCell kept(allocator());
+      // Of an array formula, the copied part goes along as one of its own, in the first cell of that part. Elsewhere its cells are their values.
+      spreadsheet::CellRange array;
+      const bool in_array = sheet().array_at(c, r, &array);
+      if (in_array) {
+        const uint32_t c0 = array.c0 > left ? array.c0 : left, r0 = array.r0 > top ? array.r0 : top;
+        kept.part = c != c0 || r != r0;
+        kept.columns = (array.c1 < right ? array.c1 : right) - c0 + 1;
+        kept.rows = (array.r1 < bottom ? array.r1 : bottom) - r0 + 1;
+      }
       kept.column = c - left;
       kept.row = r - top;
       kept.format = format;
-      ok = ok && kept.text.assign(cell) && copied_.push_back(util::move(kept));
-      if (book_ && !sheet().is_formula(c, r) && spreadsheet::is_date_kind(spreadsheet::format_kind(book_->format(format)))) {
+      ok = ok && kept.text.assign(kept.part ? StringView() : cell) && copied_.push_back(util::move(kept));
+      if (in_array || (book_ && !sheet().is_formula(c, r) && spreadsheet::is_date_kind(spreadsheet::format_kind(book_->format(format))))) {
         ok = ok && sheet().display(c, r, &shown);
         cell = shown.view();
       }
@@ -686,6 +834,7 @@ void Spreadsheet::cut_selection() {
     formula_.cut_selection();
     return;
   }
+  if (refuse_part(selection())) return;
   copy_selection();
   clear_selection();
 }
@@ -695,9 +844,36 @@ void Spreadsheet::clear_selection() {
     cancel_edit();
     return;
   }
+  if (refuse_part(selection())) return;
   begin_change();
   clear_cells(grid_.selection_left(), grid_.selection_top(), grid_.selection_right(), grid_.selection_bottom());
   end_change();
+}
+
+// Calls f(column, row, text) for the cells of text with tabs between columns and line breaks between rows, the first at (column, row).
+template <class Function>
+void Spreadsheet::pasted_cells(StringView text, uint32_t column, uint32_t row, Function&& f) {
+  String cell(allocator());
+  uint32_t c = column;
+  auto put_next = [&] {
+    if (c < spreadsheet::kColumns && row < spreadsheet::kRows) f(c, row, cell.view());
+    cell.clear();
+  };
+  for (uint64_t i = 0; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (ch == '\t') {
+      put_next();
+      ++c;
+    } else if (ch == '\n' || ch == '\r') {
+      if (ch == '\r' && i + 1 < text.size() && text[i + 1] == '\n') ++i;
+      put_next();
+      c = column;
+      ++row;
+    } else if (!cell.push_back(ch)) [[unlikely]] {
+      return;
+    }
+  }
+  if (!cell.empty()) put_next();
 }
 
 void Spreadsheet::paste() {
@@ -708,58 +884,48 @@ void Spreadsheet::paste() {
   kernel::Clipboard* clip = clipboard();
   String text(allocator());
   if (!clip || !clip->get_text(&text) || text.empty()) return;   // (the menu item is disabled then)
-  begin_change();
   const bool ours = copy_sequence_ != 0 && clip->sequence() == copy_sequence_;   // still the cells copied here: formulas move along
   const int32_t dc = static_cast<int32_t>(grid_.active_column()) - static_cast<int32_t>(copy_column_);
   const int32_t dr = static_cast<int32_t>(grid_.active_row()) - static_cast<int32_t>(copy_row_);
-  uint32_t row = grid_.active_row(), column = grid_.active_column(), max_column = column, last_row = row;
-  String cell(allocator()), shifted(allocator());
-  uint64_t i = 0;
+  const uint32_t column = grid_.active_column(), row = grid_.active_row();
+  uint32_t max_column = column, last_row = row;
+  String shifted(allocator());
   bool any = false;
   if (ours) {   // the cells themselves, with their formats
     const uint32_t c1 = copy_columns_ < spreadsheet::kColumns - column ? column + copy_columns_ - 1 : spreadsheet::kColumns - 1;
     const uint32_t r1 = copy_rows_ < spreadsheet::kRows - row ? row + copy_rows_ - 1 : spreadsheet::kRows - 1;
+    if (refuse_part({column, row, c1, r1})) return;
+    begin_change();
     clear_cells(column, row, c1, r1);
     for (const CopiedCell& kept : copied_.view()) {
       if (kept.column > c1 - column || kept.row > r1 - row) continue;
+      const uint32_t to_column = column + kept.column, to_row = row + kept.row;
+      if (kept.part) {
+        if (kept.format != 0) put_format(to_column, to_row, kept.format);
+        continue;
+      }
       StringView value = kept.text.view();
       if ((value.starts_with('=') || value.starts_with("{=")) && value.size() > 1 && spreadsheet::Sheet::shift_references(value, dc, dr, &shifted)) value = shifted.view();
-      put(column + kept.column, row + kept.row, value, kept.format);
+      if (kept.columns == 1 && kept.rows == 1) {
+        put(to_column, to_row, value, kept.format);
+        continue;
+      }
+      put_format(to_column, to_row, kept.format);
+      put_array({to_column, to_row, kept.columns - 1 < c1 - to_column ? to_column + kept.columns - 1 : c1, kept.rows - 1 < r1 - to_row ? to_row + kept.rows - 1 : r1}, value);
     }
     max_column = c1;
     last_row = r1;
     any = true;
-  }
-  const uint64_t n = ours ? 0 : text.size();
-  auto put_next = [&]() {
-    if (column < spreadsheet::kColumns && row < spreadsheet::kRows) {
-      put(column, row, cell.view());
-      if (column > max_column) max_column = column;
-      last_row = row;
+  } else {   // text: first where it goes, then the cells
+    pasted_cells(text.view(), column, row, [&](uint32_t c, uint32_t r, StringView) {
+      max_column = c > max_column ? c : max_column;
+      last_row = r;
       any = true;
-    }
-    cell.clear();
-  };
-  while (i < n) {
-    const char ch = text[i];
-    if (ch == '\t') {
-      put_next();
-      ++column;
-    } else if (ch == '\n' || ch == '\r') {
-      if (ch == '\r' && i + 1 < n && text[i + 1] == '\n') ++i;
-      put_next();
-      column = grid_.active_column();
-      ++row;
-      if (i + 1 >= n) {
-        row = last_row + 1;   // (a final line break does not start another row)
-        break;
-      }
-    } else {
-      cell.push_back(ch);
-    }
-    ++i;
+    });
+    if (any && refuse_part({column, row, max_column, last_row})) return;
+    begin_change();
+    pasted_cells(text.view(), column, row, [&](uint32_t c, uint32_t r, StringView value) { put(c, r, value); });
   }
-  if (!cell.empty()) put_next();
   end_change();
   if (any) {
     grid_.select(grid_.active_column(), grid_.active_row(), false);
@@ -790,7 +956,7 @@ void Spreadsheet::start_new() {
 }
 
 bool Spreadsheet::new_document() {
-  commit_edit();
+  if (!finish_edit()) return false;
   if (!ready_for(Next::New)) return false;
   start_new();
   return true;
@@ -798,8 +964,7 @@ bool Spreadsheet::new_document() {
 
 void Spreadsheet::ask_open() {
   if (!can_open() || !manager()) return;   // (the menu item is disabled then)
-  commit_edit();
-  if (ready_for(Next::Open)) show_open_dialog();
+  if (finish_edit() && ready_for(Next::Open)) show_open_dialog();
 }
 
 void Spreadsheet::show_open_dialog() {
@@ -814,7 +979,10 @@ void Spreadsheet::ask_save_as() {
     save_abandoned();
     return;
   }
-  commit_edit();
+  if (!finish_edit()) {
+    save_abandoned();
+    return;
+  }
   String start(allocator());
   dialog_start(fs_, filesystem::layout::kDocuments, "", true, &start);
   // (a new workbook's name gets the extension of its format, which picks that kind in the dialog)
@@ -843,7 +1011,7 @@ bool Spreadsheet::open_file(StringView requested) {
     say("There is no disk to open files from.");
     return false;
   }
-  commit_edit();
+  if (!finish_edit()) return false;
   if (!ready_for(Next::OpenFile, path.view())) return false;
   return read_book(path.view());
 }
@@ -911,7 +1079,10 @@ bool Spreadsheet::read_book(StringView path) {
 }
 
 bool Spreadsheet::save_file(StringView requested) {
-  commit_edit();
+  if (!finish_edit()) {
+    save_abandoned();
+    return false;
+  }
   String path(allocator());
   if (!normalize(requested.empty() ? this->path() : requested, &path) || path.empty()) {
     ask_save_as();   // nowhere to save to yet: the same as Save As
@@ -1017,6 +1188,11 @@ bool Spreadsheet::on_key(const KeyArgs& args) {
         if (editing_) break;
         redo();
         return true;
+      case key::kEnter:
+      case key::kKeypadEnter:                          // Ctrl+Shift+Enter: an array formula
+        if (!(args.modifiers & hardware::modifier::kShift)) break;
+        (void)enter_array();
+        return true;
       default: break;
     }
   }
@@ -1026,7 +1202,7 @@ bool Spreadsheet::on_key(const KeyArgs& args) {
     if (args.usage == key::kEnter || args.usage == key::kTab) {
       const uint32_t column = editing_ ? edit_column_ : grid_.active_column(), row = editing_ ? edit_row_ : grid_.active_row();
       const bool shift = args.modifiers & hardware::modifier::kShift;
-      commit_edit();
+      if (!finish_edit()) return true;
       w->set_focus(&grid_);
       if (args.usage == key::kEnter) grid_.select(column, shift && row > 0 ? row - 1 : row + 1);
       else grid_.select(shift && column > 0 ? column - 1 : column + 1, row);

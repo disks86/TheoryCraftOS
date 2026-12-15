@@ -320,11 +320,14 @@ Value fn_address(Arguments& a) {
 // ROW (0), COLUMN (1).
 Value fn_row_column(Arguments& a) {
   const bool column = a.variant == 1;
-  if (!a.given(0)) return a.e.number((column ? a.e.column() : a.e.row()) + 1.0);
-  if (a[0].is_error()) return a[0];
-  if (!a[0].is_areas() || is_union(a[0])) return a.e.error(ErrorKind::Value);
-  const Area& area = a[0].areas[0];
-  const uint32_t from = (column ? area.c0 : area.r0) + 1, count = a.e.array_mode() ? (column ? area.columns() : area.rows()) : 1;
+  uint32_t from = (column ? a.e.column() : a.e.row()) + 1, count = column ? a.e.filled_columns() : a.e.filled_rows();   // (of the cells the formula is in)
+  if (a.given(0)) {
+    if (a[0].is_error()) return a[0];
+    if (!a[0].is_areas() || is_union(a[0])) return a.e.error(ErrorKind::Value);
+    const Area& area = a[0].areas[0];
+    from = (column ? area.c0 : area.r0) + 1;
+    count = a.e.array_mode() ? (column ? area.columns() : area.rows()) : 1;
+  }
   if (count == 1) return a.e.number(from);
   Matrix* made = a.e.matrix(column ? count : 1, column ? 1 : count);
   if (!made) [[unlikely]] return a.e.no_room();

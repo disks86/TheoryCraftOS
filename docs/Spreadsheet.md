@@ -26,7 +26,7 @@ CSV and other spreadsheets from the file explorer, and opens and saves the commo
 | `src/Desktop/Spreadsheet.hpp` | The application window |
 | `tests/SheetTest.cpp` | Host test of the model |
 | `tests/SpreadsheetFormatsTest.cpp` | Host test of every format: there and back, files written by Gnumeric (`tests/data/spreadsheet`), damaged files, memory failures |
-| `tests/GuiViewsTest.cpp` (`test_spreadsheet_app`, `test_spreadsheet_workbooks`) | Host test of the application |
+| `tests/GuiViewsTest.cpp` (`test_spreadsheet_app`, `test_spreadsheet_arrays`, `test_spreadsheet_workbooks`) | Host test of the application |
 
 ## Files
 
@@ -58,6 +58,9 @@ the file again keeps it.
 A workbook is saved in the format its file has, unless Save As gives a name with another format's extension; a new workbook is an
 Excel Workbook. When a format cannot hold all of the workbook (other sheets, cells outside its limits, characters or errors it has no
 place for) a warning says what is missing, and the workbook still counts as unsaved.
+
+Array formulas keep the range of cells they fill in all the Excel and OpenDocument formats and in SYLK. Web pages saved by Excel are read
+with theirs.
 
 Formulas with functions that Spreadsheet does not work out itself (see [Formulas](#formulas)) keep the result the file has until a cell
 they read changes; then they show an error here. The formula is written back either way, an .xlsx file leaves such a result out, and
@@ -103,8 +106,12 @@ result would be wrong. The same holds for `#CYCLE!`, which cells that depend on 
 - A formula typed as `{=SUM(A1:A3*B1:B3)}`, braces included, is an array formula: it goes through every cell of its ranges. In a plain
   formula a range where one value is wanted stands for its cell in the formula's own row or column, as in Excel before dynamic arrays;
   the arguments of SUMPRODUCT and the like always count whole.
-- An array formula shows the first value of its result. Array formulas that fill several cells are not held as such: the first cell keeps
-  the formula, and the others the values their file has.
+- An array formula can fill a range of cells, each of which shows its own element of the result. A result with a single row or column
+  repeats over the range; cells outside any other result show `#N/A`. In one cell it shows the first value. `ROW()` and `COLUMN()`
+  without an argument give the rows and columns of the range.
+- The cells of such a range have one formula between them, so it changes as a whole or not at all (see [The application](#the-application)).
+  `Sheet::set_array` enters one, `array_at` finds the one a cell belongs to, `cuts_array` says whether a range holds only part of one, and
+  `remove_array` empties one. Its first cell holds the formula (`Cell` in `Sheet.hpp`), the others point to it.
 - Dates count days from 1899-12-30, so day 61 is 1900-03-01 as in Excel. Excel takes 1900 for a leap year, so the days before that are
   one off from it.
 - A formula that gives a date or a time (its outermost function is DATE, TODAY, EDATE, NOW, TIME or the like) gives a cell without a
@@ -122,5 +129,12 @@ its table of results was checked against Gnumeric (`ssconvert --recalc`) and, wh
 - A workbook with several sheets shows a list of them at the right of the formula bar. Sheet > Previous Sheet and Next Sheet
   (`Ctrl+Page Up`, `Ctrl+Page Down`) go through them.
 - A date is edited as `2024-05-01`, `2024-05-01 12:30:00` or `12:30:00`, however the cell shows it.
+- `Ctrl+Shift+Enter` (Edit > Enter Array Formula) puts the formula being typed, or the one in the active cell, into all the selected cells
+  as one array formula. The formula bar shows it in braces in each of them.
+- Part of an array formula cannot be changed. Typing into one of its cells is refused with a message that names its cells, and the edit
+  stays open: `Ctrl+Shift+Enter` gives the whole array the new formula, Escape drops it. Clicking another cell drops it too, and a message
+  says so. Deleting, cutting and pasting over some of its cells are refused as well. Edit > Select Array, also in the cells' menu, selects
+  all of them.
+- Copied cells with a part of an array formula become an array formula of their own where they are pasted. Other programs get the values.
 - Undo takes back changes to cells and to column widths, on whichever sheet they were.
 - Cells pasted in the window they were copied in bring their number formats along; elsewhere they are text.

@@ -195,6 +195,12 @@ class FormulaEvaluator {
   // Works the formula out (it is without its '='). The text of the result is good as long as this object. The result means nothing if cells are pending or
   // memory ran out.
   Scalar run(StringView formula, bool array);
+  // The same for an array formula that fills this many cells, from the formula's own on. element() gives each its value.
+  Value run_array(StringView formula, uint32_t columns, uint32_t rows);
+  Scalar element(const Value& result, uint32_t column, uint32_t row) const;
+  // How many cells the formula fills.
+  uint32_t filled_columns() const { return filled_columns_; }
+  uint32_t filled_rows() const { return filled_rows_; }
 
   // After run(): was there something in the formula that cannot be worked out here, though another program may know it?
   bool unknown() const { return unknown_ || syntax_; }
@@ -288,11 +294,14 @@ class FormulaEvaluator {
   Value binary(char op, const Value& left, const Value& right);
   Value join_areas(char op, const Value& left, const Value& right);
   Scalar operate(char op, const Scalar& left, const Scalar& right);
+  bool parse(StringView formula);
+  Scalar settled(const Scalar& result) const;
   void see(const Value& value);
   void give_up();
 
   Sheet& sheet_;
   uint32_t column_, row_;
+  uint32_t filled_columns_ = 1, filled_rows_ = 1;
   List<Sheet::Place>* pending_;
   EvaluatorMemory memory_;
   FormulaTree tree_;

@@ -333,9 +333,10 @@ class OdsReader {
       else if (run < runs.count()) content.format = runs[run].format;
 
       formula.clear();
-      uint32_t spanned = 0;
+      uint32_t across = 1, down = 1;
       if (attribute(in, "formula", &raw) && !load_.need(append_from_open_formula(&formula, raw.view()))) return;
-      content.array = attribute_uint(in, "number-matrix-columns-spanned", &spanned);
+      content.array = attribute_uint(in, "number-matrix-columns-spanned", &across) | attribute_uint(in, "number-matrix-rows-spanned", &down);
+      if (content.array && across > 0 && down > 0 && column < kColumns && row < kRows && across <= kColumns - column && down <= kRows - row) content.range = {column, row, column + across - 1, row + down - 1};
       content.formula = formula.view();
 
       StringView type;
@@ -694,9 +695,11 @@ void write_text(TextOut& x, StringView text) {
 [[nodiscard]] bool write_body(TextOut& x, Workbook& book, String* scratch) {
   allocators::IAllocator& allocator = scratch->allocator();
   String formula(allocator), shown(allocator);
+  WrittenArrays arrays(allocator);
   x << "<office:body><office:spreadsheet>";
   for (uint32_t i = 0; i < book.sheet_count(); ++i) {
     Sheet& sheet = book.sheet(i);
+    arrays.clear();
     (x << "<table:table table:name=\"").escaped(book.sheet_name(i)) << "\">";
     uint32_t columns = 0, rows = 0;
     sheet.used_extent(&columns, &rows);
@@ -729,9 +732,10 @@ void write_text(TextOut& x, StringView text) {
       if (cell.format) (x << " table:style-name=\"ce").uint(cell.format) << "\"";
       if (!cell.formula.empty()) {
         formula.clear();
+        if (cell.array && !arrays.add(cell.range)) [[unlikely]] return false;
         if (!append_open_formula(&formula, cell.formula)) [[unlikely]] return false;
         (x << " table:formula=\"of:=").escaped(formula.view()) << "\"";
-        if (cell.array) x << " table:number-matrix-columns-spanned=\"1\" table:number-matrix-rows-spanned=\"1\"";
+        if (cell.array) ((x << " table:number-matrix-columns-spanned=\"").uint(cell.range.c1 - c + 1) << "\" table:number-matrix-rows-spanned=\"").uint(cell.range.r1 - r + 1) << "\"";
       }
       const FormatKind kind = format_kind(book.format(cell.format));
       shown.clear();
@@ -750,7 +754,7 @@ void write_text(TextOut& x, StringView text) {
         if (!shown.assign(cell.number != 0 ? "TRUE" : "FALSE")) [[unlikely]] return false;
       } else if (cell.kind == ValueKind::Error) {
         // (an error that is no formula's result is written as the formula that gives it)
-        if (cell.formula.empty()) x << " table:formula=\"of:=" << Sheet::error_text(cell.error) << "\"";
+        if (cell.formula.empty() && !(cell.array && arrays.has(cell.range))) x << " table:formula=\"of:=" << Sheet::error_text(cell.error) << "\"";
         x << " office:value-type=\"string\" office:string-value=\"\" calcext:value-type=\"error\">";
         if (!shown.assign(Sheet::error_text(cell.error))) [[unlikely]] return false;
       } else {

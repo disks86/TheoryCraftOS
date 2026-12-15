@@ -700,6 +700,139 @@ static void test_helpers() {
   CHECK(columns == 0 && rows == 0);
 }
 
+// Array formulas that fill several cells.
+static void test_filled_arrays() {
+  TestAllocator a;
+  {
+    Workbook book(a);
+    Sheet& s = *book.add_sheet("Sheet1");
+    for (uint32_t i = 0; i < 6; ++i) {
+      char t[2] = {static_cast<char>('1' + i), 0};
+      CHECK(s.set_text(i % 2, i / 2, t));
+    }
+    // (cells, formula, what they show in the order of the rows: as Gnumeric 1.12.57 works them out)
+    static const struct {
+      CellRange cells;
+      const char* formula;
+      const char* shown;
+    } kArrays[] = {
+        {{3, 0, 5, 3}, "=A1:B3*2", "2 4 #N/A 6 8 #N/A 10 12 #N/A #N/A #N/A #N/A "}, {{7, 0, 7, 2}, "=ROW()", "1 2 3 "}, {{8, 0, 9, 2}, "{=COLUMN()}", "9 10 9 10 9 10 "},
+        {{10, 0, 11, 2}, "=A1:A2", "1 1 3 3 #N/A #N/A "}, {{12, 0, 13, 1}, "=A1:B1&\"x\"", "1x 2x 1x 2x "}, {{0, 5, 2, 6}, "=TRANSPOSE(A1:B3)", "1 3 5 2 4 6 "},
+        {{4, 5, 5, 6}, "=RAND()>2", "FALSE FALSE FALSE FALSE "}, {{7, 5, 8, 6}, "=A1:B3", "1 2 3 4 "}, {{10, 5, 11, 6}, "=7", "7 7 7 7 "}, {{13, 5, 14, 6}, "=Z1:Z2", "0 0 0 0 "},
+        {{3, 8, 4, 9}, "=MMULT(A1:B2,A1:B2)", "7 10 15 22 "}, {{6, 8, 7, 9}, "=1/0", "#DIV/0! #DIV/0! #DIV/0! #DIV/0! "}, {{9, 8, 11, 8}, "={1,2}", "1 2 #N/A "},
+        {{13, 8, 13, 9}, "=(A1:A2,B1:B2)", "#VALUE! #VALUE! "}, {{15, 8, 16, 9}, "=SUM(A1:A3*B1:B3)", "44 44 44 44 "}};
+    for (const auto& entry : kArrays) CHECK(s.set_array(entry.cells, entry.formula));
+    String shown(a), cell(a);
+    for (const auto& entry : kArrays) {
+      shown.clear();
+      for (uint32_t r = entry.cells.r0; r <= entry.cells.r1; ++r)
+        for (uint32_t c = entry.cells.c0; c <= entry.cells.c1; ++c) CHECK(s.display(c, r, &cell) && shown.append(cell.view()) && shown.push_back(' ') && s.is_formula(c, r));
+      if (!shown.view().equals(entry.shown)) printf("   %s: got %s, expected %s\n", entry.formula, shown.c_str(), entry.shown);
+      CHECK(shown.view().equals(entry.shown));
+    }
+    CHECK(s.text(5, 3).equals("{=A1:B3*2}") && s.text(3, 0).equals("{=A1:B3*2}"));
+    // They follow what they read, and what reads them follows.
+    CHECK(s.set_text(17, 0, "=SUM(D1:E3)") && shows(s, 17, 0, "42") && s.set_text(1, 2, "60") && shows(s, 4, 2, "120") && shows(s, 17, 0, "150") && shows(s, 2, 6, "60"));
+    // One cell of them cannot be changed, all can; the format is each cell's own.
+    CellRange range;
+    CHECK(s.array_at(4, 1, &range) && range == CellRange{3, 0, 5, 3} && !s.array_at(0, 0, &range) && !s.array_at(17, 0, &range));
+    const uint32_t before = s.generation();
+    CHECK(!s.set_text(4, 1, "5") && !s.set_text(3, 0, "") && s.set_text(4, 1, "{=A1:B3*2}") && s.generation() == before);
+    CHECK(!s.set_array({4, 0, 6, 0}, "=1") && s.cuts_array({4, 0, 6, 0}) && !s.cuts_array({2, 0, 6, 4}) && !s.cuts_array({0, 0, 1, 2}) && s.generation() == before);
+    CHECK(!s.set_array({0, 0, 1, 1}, "no formula") && !s.set_array({0, 0, kColumns, 1}, "=1") && !s.set_array({1, 0, 0, 0}, "=1") && !s.set_array({0, 0, 99, kRows - 1}, "=1"));
+    CHECK(s.set_format(4, 1, 1) && s.format(4, 1) == 1 && s.format(3, 1) == 0);
+    s.clear_range(0, 0, 4, 3);                       // (the array goes on to column F: it stays)
+    CHECK(s.text(0, 0).empty() && shows(s, 4, 1, "0") && shows(s, 3, 3, "#N/A"));
+    s.clear_range(3, 0, 5, 3);
+    CHECK(s.text(3, 0).empty() && s.text(5, 3).empty() && shows(s, 4, 1, "") && shows(s, 17, 0, "0") && s.set_text(4, 1, "9") && shows(s, 17, 0, "9"));
+    s.remove_array(0, 0);
+    s.remove_array(14, 6);
+    CHECK(s.text(13, 5).empty() && !s.array_at(13, 5, &range));
+    // Another takes the place of those wholly inside it; over one cell it is like any formula.
+    CHECK(s.set_array({7, 0, 9, 2}, "=5") && shows(s, 9, 2, "5") && s.text(7, 0).equals("{=5}") && s.set_array({19, 0, 19, 0}, "=5") && s.text(19, 0).equals("{=5}") && !s.array_at(19, 0, &range) && s.set_text(19, 0, "x"));
+    // The cells in use go as far as the array.
+    uint32_t columns, rows;
+    s.clear();
+    CHECK(s.set_array({1, 1, 2, 4}, "=A1") && (s.used_extent(&columns, &rows), columns == 3 && rows == 5));
+    // In a circle: an array that reads its own cells, and two that read each other.
+    CHECK(s.set_array({0, 0, 0, 2}, "=A2:A4") && shows(s, 0, 0, "#CYCLE!") && shows(s, 0, 2, "#CYCLE!") && shows(s, 2, 4, "#CYCLE!"));
+    CHECK(s.set_array({0, 0, 0, 2}, "=E1:E3+1") && s.set_array({4, 0, 4, 2}, "=IFERROR(A1:A3,1)") && shows(s, 4, 1, "#CYCLE!") && shows(s, 0, 1, "#CYCLE!"));
+    s.remove_array(0, 1);
+    CHECK(s.set_text(0, 1, "8") && shows(s, 4, 0, "0") && shows(s, 4, 1, "8"));
+    // A chain of arrays, each reading the one before, is followed without recursion.
+    s.clear();
+    CHECK(s.set_text(0, 0, "1") && s.set_text(0, 1, "2"));
+    for (uint32_t i = 0; i < 4000; ++i) {
+      const CellRange from{i % 100, i / 100 * 2, i % 100, i / 100 * 2 + 1}, to{(i + 1) % 100, (i + 1) / 100 * 2, (i + 1) % 100, (i + 1) / 100 * 2 + 1};
+      String f(a);
+      Reference ref;
+      ref.c0 = ref.c1 = from.c0;
+      ref.r0 = from.r0, ref.r1 = from.r1, ref.area = true;
+      CHECK(f.push_back('=') && append_reference(&f, ref) && f.append("+1") && s.set_array(to, f.view()));
+    }
+    CHECK(shows(s, 0, 80, "4001") && shows(s, 0, 81, "4002"));
+    // In text files the results stand.
+    s.clear();
+    CHECK(s.set_text(0, 0, "3") && s.set_array({1, 0, 1, 1}, "=A1*{1;2}") && s.save_csv(&shown) && shown.view().equals("3,3\n,6\n"));
+    // The same formula written another way; a name in it is read once, for the first cell.
+    CHECK(s.replace_formula(1, 1, "nothing") && s.text(1, 1).equals("{=A1*{1;2}}") && s.replace_formula(1, 0, "A1*{2;3}") && shows(s, 1, 1, "9"));
+
+    // From a file: the cells' values come one by one, and count while the formula is not understood.
+    Workbook loaded(a);
+    Sheet& t = *loaded.add_sheet("Sheet1");
+    CellContent content;
+    content.kind = ValueKind::Number;
+    content.number = 11;
+    content.formula = "CUBEVALUE(A9)";
+    content.array = true;
+    content.range = {1, 1, 2, 2};
+    CHECK(t.load(1, 1, content));
+    content.formula = StringView();
+    content.array = false;
+    content.number = 12;
+    CHECK(t.load(2, 1, content));
+    content.kind = ValueKind::Text;
+    content.text = "t";
+    CHECK(t.load(1, 2, content) && loaded.finish_loading());
+    CHECK(shows(t, 1, 1, "11") && shows(t, 2, 1, "12") && shows(t, 1, 2, "t") && shows(t, 2, 2, "") && t.set_text(4, 4, "=SUM(B2:C3)") && shows(t, 4, 4, "23"));
+    CHECK(t.content(2, 1, &content) && content.array && content.formula.empty() && content.from_file && content.range == CellRange{1, 1, 2, 2} && content.number == 12);
+    CHECK(t.set_text(0, 8, "1") && shows(t, 2, 1, "#NAME?") && shows(t, 2, 2, "#NAME?") && t.content(2, 2, &content) && content.unknown && !content.from_file);
+    // Cells that cannot be right: the formula keeps to its own.
+    content = CellContent();
+    content.formula = "1+1";
+    content.array = true;
+    content.range = {2, 2, 6, 6};                    // (into the one above)
+    CHECK(t.load(6, 6, content) && !t.array_at(6, 6, &range) && shows(t, 6, 6, "2"));
+    content.range = {7, 7, 1, 1};
+    CHECK(t.load(7, 7, content) && !t.array_at(7, 7, &range));
+    content.range = {8, 8, kColumns, 9};
+    CHECK(t.load(8, 8, content) && !t.array_at(8, 8, &range));
+    content.range = {9, 9, 10, 9};
+    CHECK(t.load(9, 9, content) && t.array_at(10, 9, &range) && t.load(9, 9, content) && t.array_at(10, 9, &range) && shows(t, 10, 9, "2"));
+  }
+  CHECK(a.live == 0);
+  // Out of memory anywhere: the array is entered or nothing has changed.
+  for (int64_t n = 0;; ++n) {
+    TestAllocator b;
+    bool done = false;
+    {
+      Sheet s(b);
+      s.set_text(0, 0, "ab");
+      s.set_array({1, 0, 2, 0}, "=A1");
+      b.left = n;
+      done = s.set_array({1, 0, 2, 2}, "=A1&{1;2;3}");
+      String out(b);
+      const bool worked_out = s.display(2, 2, &out);
+      b.left = -1;
+      CHECK(s.text(1, 0).equals(done ? "{=A1&{1;2;3}}" : "{=A1}") && (worked_out || done));
+      CHECK(shows(s, 2, 0, done ? "ab1" : "ab") && shows(s, 2, 2, done ? "ab3" : ""));
+      done = done && worked_out;
+    }
+    CHECK(b.live == 0);
+    if (done) break;
+  }
+}
+
 int main() {
   test_numbers();
   test_operators();
@@ -709,6 +842,7 @@ int main() {
   test_arguments();
   test_dates();
   test_references();
+  test_filled_arrays();
   test_unknown();
   test_limits();
   test_damage();

@@ -191,6 +191,8 @@ bool Workbook::finish_loading() {
       for (uint32_t c = 0, r = 0; s.next_cell(&c, &r); ++c) {
         StringView formula;
         bool array = false, changed = false;
+        CellRange range;
+        if (s.array_at(c, r, &range) && !range.begins_at(c, r)) continue;
         if (!formula_of(s.text(c, r), &formula, &array)) continue;
         String next(allocator_);
         if (!append_renamed(&next, formula, renamer, &changed)) [[unlikely]] return false;

@@ -533,7 +533,7 @@ class XlsReader final : public IBiffNames {
             content.number = dated(double_of(bits.le64()), content.format);
           }
           formula.clear();
-          (void)cell_formula(tokens, in.rest(), column, row, &formula, &content.array);
+          (void)cell_formula(tokens, in.rest(), column, row, &formula, &content);
           content.formula = formula.view();
           if (!text_follows) {
             (void)load_.put(sheet, column, row, content);
@@ -574,15 +574,16 @@ class XlsReader final : public IBiffNames {
     return util::append_utf8_from_utf16le(out, units.view());
   }
 
-  bool cell_formula(ConstByteView tokens, ConstByteView extra, uint32_t column, uint32_t row, String* out, bool* array) {
+  bool cell_formula(ConstByteView tokens, ConstByteView extra, uint32_t column, uint32_t row, String* out, CellContent* content) {
     if (tokens.size() == 5 && tokens[0] == 0x01) {   // the formula of a group
       ByteReader in(tokens.subview(1));
       const uint32_t r = in.le16(), c = in.le16();
       const Group* g = group_at(r, c);
       if (!g || row < g->first_row || row > g->last_row || column < g->first_column || column > g->last_column) return false;
-      if (g->array && (row != g->first_row || column != g->first_column)) return false;   // (the array's other cells keep their values)
-      *array = g->array && read_biff_formula(version_, g->tokens, g->extra, column, row, *this, out);
-      const bool done = g->array ? *array : read_biff_formula(version_, g->tokens, g->extra, column, row, *this, out);
+      if (g->array && (row != g->first_row || column != g->first_column)) return false;   // (the array's other cells have their values)
+      const bool done = read_biff_formula(version_, g->tokens, g->extra, column, row, *this, out);
+      content->array = done && g->array;
+      content->range = {g->first_column, g->first_row, g->last_column, g->last_row};
       if (!done) out->clear();
       return done;
     }
@@ -765,12 +766,14 @@ Status write_xls(Workbook& book, ByteBuffer* out, FileReport* report) {
   ByteBuffer strings(allocator);
   List<uint64_t> string_ends(allocator);
   String scratch(allocator);
+  WrittenArrays arrays(allocator);
   RecordWriter w(&sheets);
   bool memory = true;
   for (uint32_t i = 0; i < book.sheet_count(); ++i) {
     Sheet& sheet = book.sheet(i);
     if (!offsets.push_back(sheets.size())) [[unlikely]] return Status::OutOfMemory;
     write_bof(w, 0x0010);
+    arrays.clear();
     for (uint32_t c = 0; c < sheet.width_count() && c < kXlsColumns; ++c) {
       const uint32_t width = sheet.column_width(c);
       if (width == 0) continue;
@@ -801,7 +804,8 @@ Status write_xls(Workbook& book, ByteBuffer* out, FileReport* report) {
       if (!cell_for_file(sheet, c, r, &scratch, &cell)) [[unlikely]] return Status::OutOfMemory;
       bool failed = false;
       const bool formula = !cell.formula.empty() && write_biff_formula(Biff::V8, cell.formula, cell.array, links, &tokens, &extra, &failed);
-      if (failed || !links.ok()) [[unlikely]] return Status::OutOfMemory;
+      if (failed || !links.ok() || (formula && cell.array && !arrays.add(cell.range))) [[unlikely]] return Status::OutOfMemory;
+      const bool part = cell.array && cell.formula.empty() && arrays.has(cell.range);   // of an array formula that begins in another cell
       auto head = [&](uint32_t id) -> BytesOut& {
         BytesOut& o = w.begin(id);
         o.u16(r);
@@ -809,7 +813,7 @@ Status write_xls(Workbook& book, ByteBuffer* out, FileReport* report) {
         o.u16(cell.format < 4000 ? kCellXf + cell.format : kCellXf);
         return o;
       };
-      if (formula) {
+      if (formula || part) {
         BytesOut& o = head(kFormula);
         if (cell.kind == ValueKind::Number) o.f64(cell.number);
         else {
@@ -820,23 +824,27 @@ Status write_xls(Workbook& book, ByteBuffer* out, FileReport* report) {
         }
         o.u16(0);
         o.u32(0);
-        if (cell.array) {
+        if (cell.array) {   // where the formula is; it follows the first of its cells (what lies outside the format's cells is left out)
           o.u16(5);
           o.u8(0x01);
-          o.u16(r);
-          o.u16(c);
+          o.u16(cell.range.r0);
+          o.u16(cell.range.c0);
+        }
+        if (cell.array && formula) {
           w.end();
           (void)w.begin(kArrayFormula);
-          o.u16(r);
-          o.u16(r);
-          o.u8(c);
-          o.u8(c);
+          o.u16(cell.range.r0);
+          o.u16(cell.range.r1 < kXlsRows ? cell.range.r1 : kXlsRows - 1);
+          o.u8(cell.range.c0);
+          o.u8(cell.range.c1 < kXlsColumns ? cell.range.c1 : kXlsColumns - 1);
           o.u16(0);
           o.u32(0);
         }
-        o.u16(static_cast<uint32_t>(tokens.size()));
-        o.bytes(tokens.view());
-        ConstByteView rest = extra.view();
+        if (formula) {
+          o.u16(static_cast<uint32_t>(tokens.size()));
+          o.bytes(tokens.view());
+        }
+        ConstByteView rest = formula ? extra.view() : ConstByteView();
         while (rest.size() > w.room()) {
           const uint64_t now = w.room();
           o.bytes(rest.first(now));

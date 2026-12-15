@@ -44,6 +44,7 @@ class ISheetView {
 //    letters can be dragged to change the column's width.
 //  - Arrow keys move the active cell (with Shift they stretch the selection), Tab and Shift+Tab move right and left, Enter and Shift+Enter down and up,
 //    Home goes to the first column (Ctrl+Home to A1), Page Up and Page Down move a page, Ctrl+A selects everything. The mouse wheel scrolls three rows.
+//    Ctrl+Page Up, Ctrl+Page Down and Ctrl+Shift+Enter are left to the program.
 //  - The grid does not edit. Typing a character or F2 fires on_edit_requested (edit_request_char() is the character, 0 for F2) and the program
 //    puts the text in whatever edits it; while that goes on set_edit_text() shows the text in the active cell. Delete and Backspace fire on_clear_requested
 //    and Ctrl+C, Ctrl+X and Ctrl+V fire on_copy_requested, on_cut_requested and on_paste_requested.
