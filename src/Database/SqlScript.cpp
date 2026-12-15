@@ -57,7 +57,7 @@ class Scanner {
       return Piece::Comment;
     }
     if (c == '/' && d == '*') {
-      const bool nested = dialect_ == SqlDialect::Postgres || dialect_ == SqlDialect::SqlServer;
+      const bool nested = dialect_ == SqlDialect::Postgres || dialect_ == SqlDialect::SqlServer || dialect_ == SqlDialect::Db2;
       uint32_t depth = 1;
       at_ += 2;
       while (at_ < n && depth) {
@@ -68,6 +68,17 @@ class Scanner {
       }
       // (/*! ... */ is text for a comment only to other databases: MySQL runs what is in it)
       return mysql && *begin + 2 < n && text_[*begin + 2] == '!' ? Piece::Quoted : Piece::Comment;
+    }
+    // Oracle: q'[it's]', with any character after the quote; brackets close with their partners. nq'...' is the same in the national character set.
+    if (dialect_ == SqlDialect::Oracle && (lower(c) == 'q' || (lower(c) == 'n' && lower(d) == 'q'))) {
+      const uint64_t quote = at_ + (lower(c) == 'q' ? 1 : 2);
+      if (quote + 1 < n && text_[quote] == '\'' && !is_blank(text_[quote + 1])) {
+        const char open = text_[quote + 1];
+        const char ending[2] = {open == '[' ? ']' : open == '(' ? ')' : open == '{' ? '}' : open == '<' ? '>' : open, '\''};
+        const uint64_t end = text_.find(StringView(ending, 2), quote + 2);
+        at_ = end == StringView::npos ? n : end + 2;
+        return Piece::Quoted;
+      }
     }
     // Quoted text and names.
     if (c == '\'' || c == '"' || (c == '`' && (mysql || dialect_ == SqlDialect::Sqlite))) {
@@ -240,6 +251,7 @@ class BodyTracker {
     after_end_ = false;
     if (index == 0) {
       create_ = w.equals_ignore_case("create") || w.equals_ignore_case("alter");
+      if (dialect_ == SqlDialect::Db2 && w.equals_ignore_case("begin")) create_ = routine_ = true, depth_ = 1;   // (a compound statement by itself)
       return;
     }
     if (!create_) return;
@@ -263,7 +275,8 @@ class BodyTracker {
     if (dialect_ != SqlDialect::Postgres && w.equals_ignore_case("begin")) ++depth_;
     if (!depth_) return;
     if (w.equals_ignore_case("case")) depth_ += !after_end;   // ("END CASE" closes one, it does not open another)
-    if (dialect_ != SqlDialect::MySql || after_end) return;
+    if ((dialect_ != SqlDialect::MySql && dialect_ != SqlDialect::Db2) || after_end) return;
+    if (dialect_ == SqlDialect::Db2 && statement_start_ && w.equals_ignore_case("for")) ++depth_;   // (not CURSOR FOR, FOR UPDATE, HANDLER FOR)
     if (w.equals_ignore_case("loop") || w.equals_ignore_case("while") || w.equals_ignore_case("repeat") || w.equals_ignore_case("if")) {
       // IF(a, b, c) and REPEAT('x', 3) are functions where a value is wanted; as a statement they come right after another statement or THEN, DO, ELSE, BEGIN.
       if (next != '(' || statement_start_) ++depth_;
@@ -285,6 +298,67 @@ char next_visible(StringView text, uint64_t at) {
 bool opens_statement(StringView word) {
   return word.equals_ignore_case("begin") || word.equals_ignore_case("then") || word.equals_ignore_case("else") || word.equals_ignore_case("do") || word.equals_ignore_case("loop") ||
          word.equals_ignore_case("repeat");
+}
+
+// Whether an Oracle statement is PL/SQL, whose semicolons do not end it, as far as its first words tell.
+class PlSqlStart {
+ public:
+  // Takes the statement's words in order. True once it is known to be PL/SQL.
+  bool word(StringView w) {
+    const bool first = !seen_;
+    seen_ = true;
+    if (decided_) return plsql_;
+    if (first) {
+      if (w.equals_ignore_case("begin") || w.equals_ignore_case("declare")) return decide(true);
+      create_ = w.equals_ignore_case("create");
+      with_ = w.equals_ignore_case("with");
+      return !create_ && !with_ ? decide(false) : false;
+    }
+    if (w.equals_ignore_case("function") || w.equals_ignore_case("procedure")) return decide(true);
+    if (with_) return decide(false);   // (WITH FUNCTION ... SELECT has a body, WITH name AS (...) has none)
+    constexpr const char* kSkipped[] = {"or", "replace", "editionable", "noneditionable", "and", "resolve", "compile", "noforce", "if", "not", "exists"};
+    for (const char* skipped : kSkipped)
+      if (w.equals_ignore_case(skipped)) return false;
+    return decide(w.equals_ignore_case("package") || w.equals_ignore_case("trigger") || w.equals_ignore_case("type") || w.equals_ignore_case("java") || w.equals_ignore_case("library"));
+  }
+
+ private:
+  bool decide(bool plsql) {
+    decided_ = true;
+    return plsql_ = plsql;
+  }
+  bool seen_ = false, create_ = false, with_ = false, decided_ = false, plsql_ = false;
+};
+
+// SQL ends at ';', PL/SQL at a line that holds only "/". Such a line after SQL has nothing to end (SQL*Plus would run the statement before it again).
+bool split_oracle(StringView script, List<SqlSpan>* out) {
+  Scanner scan(script, SqlDialect::Oracle);
+  PlSqlStart start;
+  bool plsql = false;
+  uint64_t first = StringView::npos, last = 0;
+  auto finish = [&]() {
+    const bool ok = first == StringView::npos || add_span(out, first, last);
+    first = StringView::npos;
+    start = PlSqlStart();
+    plsql = false;
+    return ok;
+  };
+  for (;;) {
+    uint64_t begin;
+    const Piece piece = scan.next(&begin);
+    if (piece == Piece::End) break;
+    if (piece == Piece::Blank || piece == Piece::Comment) continue;
+    const char c = script[begin];
+    const bool slash = piece == Piece::Other && c == '/' && at_line_start(script, begin) && script.substr(begin + 1, line_end(script, begin) - begin - 1).trimmed().empty();
+    if (slash || (piece == Piece::Other && c == ';' && !plsql)) {
+      if (!finish()) [[unlikely]] return false;
+      continue;
+    }
+    if (first == StringView::npos) first = begin;
+    last = scan.position();
+    if (piece == Piece::Word) plsql = start.word(script.substr(begin, last - begin));
+  }
+  return finish();
 }
 
 bool split_statements(StringView script, SqlDialect dialect, List<SqlSpan>* out) {
@@ -312,6 +386,14 @@ bool split_statements(StringView script, SqlDialect dialect, List<SqlSpan>* out)
     uint64_t begin;
     const Piece piece = scan.next(&begin);
     if (piece == Piece::End) break;
+    if (piece == Piece::Comment && dialect == SqlDialect::Db2) {   // "--#SET TERMINATOR @"
+      constexpr StringView kSet = "--#SET TERMINATOR";
+      const StringView comment = script.substr(begin, scan.position() - begin);
+      if (comment.first(kSet.size() < comment.size() ? kSet.size() : comment.size()).equals_ignore_case(kSet) && at_line_start(script, begin)) {
+        const StringView wanted = comment.substr(kSet.size()).trimmed();
+        if (!wanted.empty()) delimiter = wanted.first(1);
+      }
+    }
     if (piece == Piece::Blank || piece == Piece::Comment) continue;
     const StringView text = script.substr(begin, scan.position() - begin);
     if (dialect == SqlDialect::MySql && piece == Piece::Word && first == StringView::npos && text.equals_ignore_case("delimiter") && at_line_start(script, begin)) {
@@ -354,6 +436,7 @@ bool split_script(StringView script, SqlDialect dialect, List<SqlSpan>* out) {
     case SqlDialect::Redis: return split_lines(script, out);
     case SqlDialect::SqlServer: return split_batches(script, out);
     case SqlDialect::Mongo: return split_calls(script, out);
+    case SqlDialect::Oracle: return split_oracle(script, out);
     default: return split_statements(script, dialect, out);
   }
 }

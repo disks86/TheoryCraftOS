@@ -120,6 +120,17 @@ enum class TlsMode : uint8_t {
   Prefer,    // when the server offers it (and it is plain otherwise), whoever signed the server's certificate: this keeps eavesdroppers out, nobody else
   Require,   // or the connection fails, with a certificate that is valid for the host and signed by someone this system trusts
   RequireUnverified,   // or the connection fails, but any certificate will do (a server inside the house with one it made itself)
+  Strict,    // as Require, and TLS comes first: nothing is said in the clear, not even that there is to be TLS (SQL Server's TDS 8). Other drivers take it as Require
+};
+// The connection fails when it cannot be encrypted.
+constexpr bool tls_required(TlsMode mode) { return mode == TlsMode::Require || mode == TlsMode::RequireUnverified || mode == TlsMode::Strict; }
+// The server's certificate has to be valid for its host and signed by someone this system trusts.
+constexpr bool tls_verified(TlsMode mode) { return mode == TlsMode::Require || mode == TlsMode::Strict; }
+
+// What kind of account the user of a connection is.
+enum class LoginKind : uint8_t {
+  Database,   // one the database server keeps itself
+  Windows,    // one of a Windows domain, or of the Windows machine the server is on: DOMAIN\user or user@domain.example (Kerberos, else NTLM)
 };
 
 }  // namespace database

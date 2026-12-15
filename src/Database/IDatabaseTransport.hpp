@@ -19,6 +19,7 @@
 #pragma once
 #include "Database/DatabaseTypes.hpp"
 #include "Stream/IStream.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/UniquePointer.hpp"
 
 namespace database {
@@ -35,6 +36,7 @@ struct Endpoint {
   uint16_t port = 0;
   uint32_t timeout_ms = 10000;   // for connecting and for the TLS handshake
   TlsMode tls = TlsMode::Prefer;
+  const char* alpn = nullptr;    // the application protocol to name in the TLS handshake ("tds/8.0"), for servers that want one
 };
 
 // How a protocol asks for TLS before anything else is said: the bytes it sends in the clear, and the one byte of the answer that means "yes,
@@ -61,6 +63,16 @@ class IDatabaseTransport {
     (void)stream;
     if (error) error->set(DbStatus::TlsFailed, "this system has no TLS configuration");
     return DbStatus::TlsFailed;
+  }
+  // Sends one UDP datagram to `host` and appends the one that comes back within `timeout_ms` to `reply` (SQL Server's directory of instances). A
+  // datagram can be lost: ask again after a Timeout. NotSupported where there is no such thing.
+  virtual DbStatus datagram(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+    (void)host;
+    (void)port;
+    (void)request;
+    (void)timeout_ms;
+    (void)reply;
+    return DbStatus::NotSupported;
   }
   // Can start_tls() work at all? (With TlsMode::Prefer a driver stays with a plain connection when it cannot.)
   virtual bool can_encrypt() const { return false; }

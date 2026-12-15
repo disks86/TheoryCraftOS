@@ -69,7 +69,7 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
     const char* scheme;
     const char* driver;
   };
-  static constexpr Alias kAliases[] = {{"postgresql", "postgres"}, {"mariadb", "mysql"}, {"mssql", "sqlserver"}, {"sqlite3", "sqlite"}, {"valkey", "redis"}, {"mongo", "mongodb"}};
+  static constexpr Alias kAliases[] = {{"postgresql", "postgres"}, {"mariadb", "mysql"}, {"mssql", "sqlserver"}, {"sqlite3", "sqlite"}, {"valkey", "redis"}, {"mongo", "mongodb"}, {"ibmdb2", "db2"}};
   out->driver.assign(scheme.view());
   for (const Alias& alias : kAliases)
     if (scheme.view() == StringView(alias.scheme)) out->driver.assign(alias.driver);
@@ -131,7 +131,12 @@ bool parse_database_url(StringView url, ConnectionOptions* out, DbError* error) 
       else if (equals_ignoring_case(v, "allow") || equals_ignoring_case(v, "prefer")) out->tls = TlsMode::Prefer;
       else if (equals_ignoring_case(v, "no-verify")) out->tls = TlsMode::RequireUnverified;
       else if (equals_ignoring_case(v, "require") || equals_ignoring_case(v, "verify-ca") || equals_ignoring_case(v, "verify-full")) out->tls = TlsMode::Require;
-      else return fail(error, "sslmode must be disable, allow, prefer, no-verify, require, verify-ca or verify-full");
+      else if (equals_ignoring_case(v, "strict")) out->tls = TlsMode::Strict;
+      else return fail(error, "sslmode must be disable, allow, prefer, no-verify, require, verify-ca, verify-full or strict");
+    } else if (equals_ignoring_case(key, "login")) {
+      if (equals_ignoring_case(value.view(), "windows")) out->login = LoginKind::Windows;
+      else if (equals_ignoring_case(value.view(), "database")) out->login = LoginKind::Database;
+      else return fail(error, "login must be database or windows");
     } else if (equals_ignoring_case(key, "connect_timeout")) {
       int64_t seconds;
       if (!parse_int64(value.view(), &seconds) || seconds < 0 || seconds > 3600) [[unlikely]] return fail(error, "connect_timeout is a number of seconds");
