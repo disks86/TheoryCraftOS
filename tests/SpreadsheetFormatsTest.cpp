@@ -351,12 +351,33 @@ static void test_no_memory() {
   }
 }
 
+// A result that this program cannot work out any more is not written as an error: the next program works it out.
+static void test_unknown_results() {
+  TestAllocator a;
+  {
+    Workbook book(a);
+    load_reference(&book);
+    CHECK(book.sheet(0).set_text(0, 1, "10") && shown(book.sheet(0), 0, 4).equals("#VALUE!"));   // (an array formula)
+    ByteBuffer file(a), part(a);
+    CHECK(write_workbook(book, FileFormat::Xlsx, &file) == Status::Ok);
+    media::MemoryZipSource source(file.view());
+    media::ZipReader zip(a, source);
+    CHECK(zip.open() && read_part(zip, "xl/worksheets/sheet1.xml", &part));
+    const StringView xml(part.view());
+    CHECK(!xml.contains("#VALUE!") && !xml.contains("#NAME?") && xml.contains("<v>#DIV/0!</v>") && xml.contains("<v>#N/A</v>") && xml.contains("<v>ab</v>"));
+    Workbook back(a);
+    CHECK(read_workbook(file.view(), FileFormat::Xlsx, &back) == Status::Ok && back.sheet(0).text(0, 4).equals(book.sheet(0).text(0, 4)));
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_reference();
   test_round_trips();
   test_single_sheets();
   test_other_writer();
   test_names();
+  test_unknown_results();
   test_odd_contents();
   test_damage();
   test_no_memory();

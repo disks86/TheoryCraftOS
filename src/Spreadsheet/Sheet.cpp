@@ -1100,6 +1100,7 @@ bool Sheet::content(uint32_t column, uint32_t row, CellContent* out) {
   out->number = c->number;
   out->error = c->error;
   out->text = c->text.view();
+  out->from_file = c->from_file;
   return true;
 }
 

@@ -56,8 +56,8 @@ Excel Workbook. When a format cannot hold all of the workbook (other sheets, cel
 place for) a warning says what is missing, and the workbook still counts as unsaved.
 
 Formulas with functions that Spreadsheet does not work out itself keep the result the file has until a cell they read changes; then
-they show an error here. The formula is written back either way, and Excel works all formulas out again when it opens a workbook saved
-here. The functions Spreadsheet works out are SUM, AVERAGE, MIN, MAX, COUNT, IF, ABS, ROUND, INT, SQRT, MOD, POWER, AND, OR, NOT and LEN.
+they show an error here. The formula is written back either way, an .xlsx file leaves such a result out, and Excel works all
+formulas out again when it opens a workbook saved here. The functions Spreadsheet works out are SUM, AVERAGE, MIN, MAX, COUNT, IF, ABS, ROUND, INT, SQRT, MOD, POWER, AND, OR, NOT and LEN.
 
 Not supported: files protected with a password (a message says so), Excel 4 and earlier, 1-2-3 release 3 and later (.wk3, .wk4, .123),
 Quattro Pro, Apple Numbers and Gnumeric's own format.

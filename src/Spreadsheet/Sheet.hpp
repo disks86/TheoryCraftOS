@@ -63,6 +63,7 @@ struct CellContent {
   StringView text;
   StringView formula;                  // without the '=' ("": the cell holds no formula)
   bool array = false;                  // an array formula
+  bool from_file = false;              // the value is what a file says the formula gives (set by content())
   uint16_t format = 0;                 // its number format (see Workbook)
 };
 

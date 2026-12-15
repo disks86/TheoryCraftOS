@@ -580,6 +580,8 @@ Status write_xlsx(Workbook& book, XlsxKind kind, ByteBuffer* out) {
       (x << "<c r=\"").cell(c, r) << "\"";
       if (cell.format) (x << " s=\"").uint(cell.format) << "\"";
       const bool has_formula = !cell.formula.empty();
+      // An error that may only mean that the formula is not understood here is left out, so that the next program works the cell out.
+      if (has_formula && !cell.from_file && cell.kind == ValueKind::Error && (cell.error == ErrorKind::Name || cell.error == ErrorKind::Value)) cell.kind = ValueKind::Empty;
       const char* type = cell.kind == ValueKind::Boolean ? " t=\"b\">" : cell.kind == ValueKind::Error ? " t=\"e\">" : cell.kind == ValueKind::Text ? (has_formula ? " t=\"str\">" : " t=\"s\">") : ">";
       x << type;
       if (has_formula) {
