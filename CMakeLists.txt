@@ -464,7 +464,35 @@ add_executable(BOOTX64
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaMessages.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaDevice.cpp
   src/Math/FloatMath.cpp
+  src/Spreadsheet/BiffFormula.cpp
+  src/Spreadsheet/Dbf.cpp
+  src/Spreadsheet/Delimited.cpp
+  src/Spreadsheet/Dif.cpp
+  src/Spreadsheet/Evaluator.cpp
+  src/Spreadsheet/ExcelXml.cpp
+  src/Spreadsheet/FormatCommon.cpp
+  src/Spreadsheet/Formats.cpp
+  src/Spreadsheet/Formula.cpp
+  src/Spreadsheet/FunctionTable.cpp
+  src/Spreadsheet/FunctionsDate.cpp
+  src/Spreadsheet/FunctionsFinance.cpp
+  src/Spreadsheet/FunctionsLogic.cpp
+  src/Spreadsheet/FunctionsLookup.cpp
+  src/Spreadsheet/FunctionsMath.cpp
+  src/Spreadsheet/FunctionsStatistics.cpp
+  src/Spreadsheet/FunctionsText.cpp
+  src/Spreadsheet/HtmlTable.cpp
+  src/Spreadsheet/Lotus.cpp
+  src/Spreadsheet/NumberFormat.cpp
+  src/Spreadsheet/Ods.cpp
+  src/Spreadsheet/OfficePackage.cpp
+  src/Spreadsheet/Reference.cpp
   src/Spreadsheet/Sheet.cpp
+  src/Spreadsheet/Sylk.cpp
+  src/Spreadsheet/Workbook.cpp
+  src/Spreadsheet/Xls.cpp
+  src/Spreadsheet/Xlsb.cpp
+  src/Spreadsheet/Xlsx.cpp
   src/Database/DatabaseTypes.cpp
   src/Database/NumberText.cpp
   src/Database/TextResultSet.cpp

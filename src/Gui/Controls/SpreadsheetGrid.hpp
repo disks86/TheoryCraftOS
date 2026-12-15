@@ -86,6 +86,12 @@ class SpreadsheetGrid : public Control {
   // --- Columns
   int32_t column_width(uint32_t column) const { return column < widths_.count() ? widths_[column] : kDefaultColumnWidth; }
   void set_column_width(uint32_t column, int32_t width);
+  // Sets the widths of the first columns (0: the usual one); the others get the usual width.
+  void set_column_widths(ArrayView<const uint16_t> widths);
+  // Fires when the user has dragged the border of a column: resized_column() is which, resized_from() its width before.
+  void on_column_resized(Handler handler) { UiGuard lock(this); column_resized_ = handler; }
+  uint32_t resized_column() const { return static_cast<uint32_t>(resize_column_); }
+  int32_t resized_from() const { return resize_origin_width_; }
 
   // --- Scrolling and geometry (for painting and tests)
   uint32_t first_column() const { return first_column_; }
@@ -133,7 +139,7 @@ class SpreadsheetGrid : public Control {
   uint32_t first_column_ = 0, first_row_ = 0;
   ScrollBar vscroll_, hscroll_;
   bool show_v_ = false, show_h_ = false, syncing_ = false;
-  Handler selection_changed_, edit_requested_, clear_requested_, copy_requested_, cut_requested_, paste_requested_;
+  Handler selection_changed_, edit_requested_, clear_requested_, copy_requested_, cut_requested_, paste_requested_, column_resized_;
   char request_char_ = 0;
   String edit_text_, cell_text_;
   bool editing_ = false;

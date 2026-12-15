@@ -1331,7 +1331,7 @@ Spreadsheet* Desktop::spreadsheet_for(StringView path) {
       uint32_t columns, rows;
       s.sheet().used_extent(&columns, &rows);
       if (s.path().equals(path)) found = &s;
-      else if (!blank && s.path().empty() && !s.sheet().modified() && columns == 0) blank = &s;
+      else if (!blank && s.path().empty() && !s.modified() && columns == 0 && s.sheet_count() <= 1) blank = &s;
     };
     look(spreadsheet_);
     for (auto& e : extra_sheets_) look(*e);
@@ -1801,8 +1801,8 @@ Frame* Desktop::unsaved_frame() {
   for (auto& n : extra_notepads_) look(*n, n->editor().modified());
   look(paint_, paint_.canvas().modified());
   for (auto& p : extra_paints_) look(*p, p->canvas().modified());
-  look(spreadsheet_, spreadsheet_.sheet().modified());
-  for (auto& s : extra_sheets_) look(*s, s->sheet().modified());
+  look(spreadsheet_, spreadsheet_.modified());
+  for (auto& s : extra_sheets_) look(*s, s->modified());
   look(word_processor_, word_processor_.view().modified());
   for (auto& w : extra_writers_) look(*w, w->view().modified());
   look(presenter_, presenter_.modified());
@@ -1888,7 +1888,7 @@ void Desktop::open_file(StringView file) {
     if (DatabaseQuery* query = database_query_for(file)) query->open_file(file);
     return;
   }
-  if (Spreadsheet::is_sheet_name(file)) {   // CSV files open in the spreadsheet
+  if (Spreadsheet::is_sheet_name(file)) {   // Excel, OpenDocument, CSV and other sheets open in the spreadsheet
     if (Spreadsheet* sheet = spreadsheet_for(file)) sheet->open_file(file);
     return;
   }

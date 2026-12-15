@@ -65,7 +65,7 @@ bool describe_entry_type(const DirectoryEntry& entry, String* out) {
     const char* name;
   } kTypes[] = {{"txt;md;log", "Text Document"},
                 {"png;jpg;jpeg;gif;bmp;webp;tga;ico;qoi", "Picture"},
-                {"csv", "Spreadsheet"},
+                {"xlsx;xlsm;xltx;xltm;xlsb;xls;xlt;xlr;ods;ots;sxc;fods;csv;tsv;tab;slk;sylk;dif;dbf;wk1;wks", "Spreadsheet"},
                 {"sql", "Database Query"},
                 {"wav;mp3;ogg;flac;opus;aac", "Sound"},
                 {"mp4;webm;avi;mkv;mov;y4m", "Video"},

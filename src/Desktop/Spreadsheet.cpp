@@ -17,10 +17,14 @@
  */
 
 #include "Desktop/Spreadsheet.hpp"
+#include "Desktop/DirectoryListing.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Gui/Window.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Kernel/Clipboard.hpp"
+#include "Script/Number.hpp"
+#include "Spreadsheet/Formula.hpp"
+#include "Spreadsheet/NumberFormat.hpp"
 #include "Utility/AllocatedView.hpp"
 
 namespace desktop {
@@ -43,22 +47,80 @@ bool normalize(StringView in, String* out) {
   return out->append(in.substr(from, to - from));
 }
 
-const FileDialog::Filter kFilters[] = {{"Spreadsheets", "csv;txt;tsv"}, {"All Files", "*"}};
+using spreadsheet::FileFormat;
+using BookStatus = spreadsheet::Status;
+
+// The Open dialog's kinds of file, every spreadsheet first; the Save As dialog's, one for each format people save in (the first is what a new workbook is;
+// templates and macro-enabled workbooks keep their format, or get it from the extension that is typed).
+const FileDialog::Filter kOpenFilters[] = {
+    {"All Spreadsheets", "xlsx;xlsm;xltx;xltm;xlsb;xls;xlt;xlr;ods;ots;sxc;fods;xml;csv;tsv;tab;txt;slk;sylk;dif;html;htm;xhtml;dbf;wk1;wks"},
+    {"Excel Workbooks", "xlsx;xlsm;xltx;xltm;xlsb;xls;xlt;xlr"},
+    {"Excel 2003 XML Spreadsheets", "xml"},
+    {"OpenDocument Spreadsheets", "ods;ots;fods;sxc"},
+    {"Text with Separators", "csv;tsv;tab;txt"},
+    {"Web Pages", "html;htm;xhtml"},
+    {"SYLK and Data Interchange", "slk;sylk;dif"},
+    {"dBASE Tables", "dbf"},
+    {"Lotus 1-2-3 Worksheets", "wk1;wks"},
+    {"All Files", "*"},
+};
+const FileDialog::Filter kSaveFilters[] = {
+    {"Excel Workbook", "xlsx"},
+    {"Excel 97-2003 Workbook", "xls"},
+    {"Excel Binary Workbook", "xlsb"},
+    {"Excel 2003 XML Spreadsheet", "xml"},
+    {"OpenDocument Spreadsheet", "ods"},
+    {"Comma Separated Values", "csv"},
+    {"Tab Separated Values", "tsv"},
+    {"Web Page", "html;htm"},
+    {"SYLK", "slk"},
+    {"Data Interchange Format", "dif"},
+    {"dBASE Table", "dbf"},
+    {"Lotus 1-2-3 Worksheet", "wk1"},
+};
+static_assert(sizeof(kOpenFilters) / sizeof(kOpenFilters[0]) <= FileDialog::kMaxFilters);
+static_assert(sizeof(kSaveFilters) / sizeof(kSaveFilters[0]) <= FileDialog::kMaxFilters);
+
+bool is_text(FileFormat format) { return format == FileFormat::Csv || format == FileFormat::Tsv; }
+
+// A workbook with one empty sheet (empty when there is no memory for it).
+UniquePointer<spreadsheet::Workbook> new_book(allocators::IAllocator& allocator) {
+  auto book = UniquePointer<spreadsheet::Workbook>::make(allocator, allocator);
+  if (book && !book->add_sheet(StringView())) [[unlikely]] book.reset();
+  return book;
+}
 
 uint32_t g_sheets = 0;   // numbers the new sheets: "Sheet 1", "Sheet 2"...
 
 }  // namespace
 
-bool Spreadsheet::is_sheet_name(StringView name) {
-  if (name.size() < 5) return false;
-  const StringView ext = name.substr(name.size() - 4);
-  return ext[0] == '.' && (ext[1] | 0x20) == 'c' && (ext[2] | 0x20) == 's' && (ext[3] | 0x20) == 'v';
+bool Spreadsheet::is_sheet_name(StringView path) {
+  const StringView name = name_of(path);
+  FileFormat format;
+  if (name.empty() || name[0] == '.' || !spreadsheet::format_for_name(name, &format)) return false;
+  return format != FileFormat::Html && format != FileFormat::ExcelXml && !name_has_extension(name, "txt");
+}
+
+spreadsheet::Sheet& Spreadsheet::sheet() { return book_ && book_->sheet_count() ? book_->sheet(book_->active()) : none_; }
+
+void Spreadsheet::View::measure() {
+  constexpr uint32_t kMoreColumns = 26, kMoreRows = 100, kLeastColumns = 52, kLeastRows = 1000;
+  uint32_t columns, rows;
+  owner_.sheet().used_extent(&columns, &rows);
+  const uint32_t sized = owner_.sheet().width_count();
+  columns = (columns > sized ? columns : sized) + kMoreColumns;
+  rows += kMoreRows;
+  columns = columns < kLeastColumns ? kLeastColumns : columns;
+  rows = rows < kLeastRows ? kLeastRows : rows;
+  columns_ = columns < spreadsheet::kColumns ? columns : spreadsheet::kColumns;
+  rows_ = rows < spreadsheet::kRows ? rows : spreadsheet::kRows;
 }
 
 Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
     : DocumentFrame(allocator, "Spreadsheet", "Sheet", &g_sheets),
-      sheet_(allocator),
-      view_(sheet_),
+      book_(new_book(allocator)),
+      none_(allocator),
+      view_(*this),
       menu_(allocator),
       formula_panel_(allocator),
       status_bar_(allocator),
@@ -66,10 +128,12 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
       status_(allocator),
       summary_(allocator),
       formula_(allocator),
+      sheets_(allocator),
       grid_(allocator),
       cell_menu_(allocator),
       undo_(allocator),
-      redo_(allocator) {
+      redo_(allocator),
+      copied_(allocator) {
   set_bounds({100, 50, 640, 420});
   set_padding(Insets::all(4));
   set_minimize_enabled(true);
@@ -96,6 +160,10 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
     edit->add_separator();
     edit->add_item("Select All", {&Spreadsheet::on_select_all, this}, "Ctrl+A");
   }
+  if (Menu* sheet = menu_.add_menu("Sheet")) {
+    previous_item_ = sheet->add_item("Previous Sheet", {&Spreadsheet::on_previous_sheet, this}, "Ctrl+PgUp");
+    next_item_ = sheet->add_item("Next Sheet", {&Spreadsheet::on_next_sheet, this}, "Ctrl+PgDn");
+  }
   if (Menu* help = menu_.add_menu("Help")) help->add_item("About Spreadsheet", {&Spreadsheet::on_about, this});
 
   formula_panel_.set_style(PanelStyle::Transparent);
@@ -106,7 +174,12 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
   name_box_.set_size(64, 0);
   formula_.set_dock(DockStyle::Fill);
   formula_.on_changed(Handler::immediate(&Spreadsheet::on_formula_changed, this));
+  sheets_.set_dock(DockStyle::Right);
+  sheets_.set_size(140, 0);
+  sheets_.set_visible(false);   // (shown when there is more than one sheet)
+  sheets_.on_selection_changed(Handler::immediate(&Spreadsheet::on_sheet_picked, this));
   formula_panel_.add(&name_box_);
+  formula_panel_.add(&sheets_);
   formula_panel_.add(&formula_);
 
   status_bar_.set_style(PanelStyle::Sunken);
@@ -126,6 +199,7 @@ Spreadsheet::Spreadsheet(allocators::IAllocator& allocator)
   grid_.on_copy_requested(Handler::immediate(&Spreadsheet::on_copy, this));
   grid_.on_cut_requested(Handler::immediate(&Spreadsheet::on_cut, this));
   grid_.on_paste_requested(Handler::immediate(&Spreadsheet::on_paste, this));
+  grid_.on_column_resized(Handler::immediate(&Spreadsheet::on_column_resized, this));
 
   // The cells' own menu: the transfer commands, then the others (the same commands as in the Edit menu).
   cell_menu_.add_item("Cut", {&Spreadsheet::on_cut, this});
@@ -158,6 +232,8 @@ void Spreadsheet::update_menus() {
   if (redo_item_) redo_item_->set_enabled(!editing_ && can_redo());
   if (paste_item_) paste_item_->set_enabled(can_paste);
   if (ctx_paste_) ctx_paste_->set_enabled(can_paste);
+  if (previous_item_) previous_item_->set_enabled(active_sheet() > 0);
+  if (next_item_) next_item_->set_enabled(active_sheet() + 1 < sheet_count());
 }
 
 void Spreadsheet::on_menu_opening(void* self, Control&) { static_cast<Spreadsheet*>(self)->update_menus(); }
@@ -169,45 +245,119 @@ void Spreadsheet::on_about(void* self, Control&) {
 
 // --- Undo -----------------------------------------------------------------------------------------------------------------------------------------------
 
-// The sheet as it is now, onto the end of `history`. The oldest states are forgotten while there are too many or they hold too much; one is always kept.
-bool Spreadsheet::remember(List<Snapshot>* history) {
-  Snapshot now(allocator());
-  if (!sheet_.save_csv(&now.csv)) return false;
-  now.column = grid_.active_column();
-  now.row = grid_.active_row();
-  if (!history->push_back(util::move(now))) [[unlikely]] return false;
-  uint64_t bytes = 0;
-  for (const Snapshot& s : history->view()) bytes += s.csv.size();
-  while (history->count() > 1 && (history->count() > kMaxUndoSteps || bytes > kMaxUndoBytes)) {
-    bytes -= (*history)[0].csv.size();
-    history->remove_at(0);
-  }
-  return true;
+// Starts remembering a change at the end of `history`.
+bool Spreadsheet::begin_step(History* history) {
+  auto step = UniquePointer<Step>::make(allocator(), allocator());
+  if (!step) [[unlikely]] return false;
+  step->sheet = active_sheet();
+  step->column = grid_.active_column();
+  step->row = grid_.active_row();
+  return history->push_back(util::move(step));
 }
 
-// Called before every change to the cells: the change can then be taken back, and what was undone before it can no longer be made again.
-void Spreadsheet::remember_for_undo() {
-  remember(&undo_);
+// The cell is about to change: what is in it now goes into the last step.
+bool Spreadsheet::record(History* history, uint32_t column, uint32_t row) {
+  if (history->count() == 0) return false;
+  Step& step = *(*history)[history->count() - 1];
+  OldCell cell(allocator());
+  cell.column = column;
+  cell.row = row;
+  cell.format = sheet().format(column, row);
+  if (!cell.text.assign(sheet().text(column, row))) [[unlikely]] return false;
+  step.bytes += sizeof(OldCell) + cell.text.size();
+  return step.cells.push_back(util::move(cell));
+}
+
+// The oldest steps are forgotten while there are too many or they hold too much; one is always kept.
+void Spreadsheet::end_step(History* history) {
+  uint64_t bytes = 0;
+  for (const auto& step : history->view()) bytes += step->bytes;
+  while (history->count() > 1 && (history->count() > kMaxUndoSteps || bytes > kMaxUndoBytes)) {
+    bytes -= (*history)[0]->bytes;
+    (void)history->remove_at(0);
+  }
+}
+
+// Around every change to the cells: the change can then be taken back, and what was undone before it can no longer be made again.
+void Spreadsheet::begin_change() {
   redo_.clear();
+  if (!begin_step(&undo_)) [[unlikely]] undo_.clear();   // (half of the history would put back the wrong cells)
+}
+
+void Spreadsheet::put(uint32_t column, uint32_t row, StringView text) { put(column, row, text, sheet().format(column, row)); }
+
+void Spreadsheet::put(uint32_t column, uint32_t row, StringView text, uint16_t format) {
+  if (undo_.count() != 0 && !record(&undo_, column, row)) [[unlikely]] undo_.clear();
+  if (sheet().format(column, row) != format) (void)sheet().set_format(column, row, format);
+  if (!sheet().set_text(column, row, text)) [[unlikely]] say("There is not enough memory for that.");
+}
+
+void Spreadsheet::clear_cells(uint32_t c0, uint32_t r0, uint32_t c1, uint32_t r1) {
+  for (uint32_t c = c0, r = r0; sheet().next_cell(&c, &r) && r <= r1;) {
+    if (c > c1) {
+      c = c0;
+      ++r;
+    } else if (c < c0) {
+      c = c0;
+    } else {
+      put(c++, r, StringView());
+    }
+  }
+}
+
+void Spreadsheet::end_change() {
+  end_step(&undo_);
+  changed();
 }
 
 void Spreadsheet::forget_history() {
   undo_.clear();
   redo_.clear();
-  restored_ = false;
 }
 
-// Puts back the newest state of `from`, after remembering the present one in `to`.
-bool Spreadsheet::swap_with(List<Snapshot>* from, List<Snapshot>* to) {
-  if (from->count() == 0 || !remember(to)) return false;
-  const Snapshot& back = (*from)[from->count() - 1];
-  const uint32_t column = back.column, row = back.row;
-  const bool ok = sheet_.load_csv(back.csv.view());
-  from->remove_at(from->count() - 1);
-  restored_ = true;
-  grid_.select(column, row);
+// Puts back what the newest step of `from` holds, after remembering the same cells as they are now in `to`.
+bool Spreadsheet::swap_with(History* from, History* to) {
+  if (from->count() == 0) return false;
+  const UniquePointer<Step> step = util::move((*from)[from->count() - 1]);
+  (void)from->remove_at(from->count() - 1);
+  show_sheet(step->sheet);
+  bool kept = begin_step(to);
+  for (uint64_t i = step->cells.count(); i > 0; --i) {   // (backwards: the first record of a cell is the one to end with)
+    const OldCell& cell = step->cells[i - 1];
+    kept = kept && record(to, cell.column, cell.row);
+    (void)sheet().set_format(cell.column, cell.row, cell.format);
+    if (!sheet().set_text(cell.column, cell.row, cell.text.view())) [[unlikely]] say("There is not enough memory for that.");
+  }
+  if (step->resized >= 0) {
+    const uint32_t column = static_cast<uint32_t>(step->resized);
+    if (kept) {
+      Step& back = *(*to)[to->count() - 1];
+      back.resized = step->resized;
+      back.width = sheet().column_width(column);
+    }
+    (void)sheet().set_column_width(column, step->width);
+    widths_changed_ = true;
+    grid_.set_column_widths(sheet().column_widths());
+  }
+  if (!kept) [[unlikely]] to->clear();
+  end_step(to);
   changed();
-  return ok;
+  grid_.select(step->column, step->row);
+  return true;
+}
+
+void Spreadsheet::on_column_resized(void* self, Control&) {
+  auto* s = static_cast<Spreadsheet*>(self);
+  const uint32_t column = s->grid_.resized_column();
+  s->begin_change();
+  if (s->undo_.count() != 0) {
+    Step& step = *s->undo_[s->undo_.count() - 1];
+    step.resized = static_cast<int32_t>(column);
+    step.width = static_cast<uint32_t>(s->grid_.resized_from());
+  }
+  (void)s->sheet().set_column_width(column, static_cast<uint32_t>(s->grid_.column_width(column)));
+  s->widths_changed_ = true;
+  s->end_change();
 }
 
 bool Spreadsheet::undo() {
@@ -226,6 +376,119 @@ bool Spreadsheet::redo() {
   return true;
 }
 
+// --- Sheets ---------------------------------------------------------------------------------------------------------------------------------------------
+
+void Spreadsheet::take_book(UniquePointer<spreadsheet::Workbook> book) {
+  cancel_edit();
+  book_ = util::move(book);
+  widths_changed_ = false;
+  forget_history();
+  copied_.clear();
+  copy_sequence_ = 0;   // (formats and places of the workbook that is gone)
+  fill_sheet_list();
+  sheet_shown();
+  if (Window* w = window()) w->set_focus(&grid_);   // (typing goes into the cells, not onto the end of the first one's text)
+}
+
+void Spreadsheet::fill_sheet_list() {
+  updating_ = true;
+  sheets_.clear_items();
+  for (uint32_t i = 0; i < sheet_count(); ++i) (void)sheets_.add_item(book_->sheet_name(i));
+  sheets_.set_selected_index(static_cast<int32_t>(active_sheet()));
+  updating_ = false;
+  if (sheets_.visible() != (sheet_count() > 1)) {
+    sheets_.set_visible(sheet_count() > 1);
+    formula_panel_.layout();
+  }
+}
+
+// The grid shows another sheet from its start.
+void Spreadsheet::sheet_shown() {
+  grid_.set_column_widths(sheet().column_widths());
+  view_.measure();
+  grid_.model_changed();
+  grid_.select(0, 0);
+  changed();
+}
+
+void Spreadsheet::show_sheet(uint32_t index) {
+  if (index >= sheet_count() || index == active_sheet()) return;
+  commit_edit();
+  book_->set_active(index);
+  updating_ = true;
+  sheets_.set_selected_index(static_cast<int32_t>(index));
+  updating_ = false;
+  sheet_shown();
+}
+
+void Spreadsheet::on_sheet_picked(void* self, Control&) {
+  auto* s = static_cast<Spreadsheet*>(self);
+  if (!s->updating_ && s->sheets_.selected_index() >= 0) s->show_sheet(static_cast<uint32_t>(s->sheets_.selected_index()));
+}
+void Spreadsheet::on_previous_sheet(void* self, Control&) {
+  auto* s = static_cast<Spreadsheet*>(self);
+  if (s->active_sheet() > 0) s->show_sheet(s->active_sheet() - 1);
+}
+void Spreadsheet::on_next_sheet(void* self, Control&) {
+  auto* s = static_cast<Spreadsheet*>(self);
+  s->show_sheet(s->active_sheet() + 1);
+}
+
+// --- Cells ----------------------------------------------------------------------------------------------------------------------------------------------
+
+// Calls function(column, row) for the cells of the selection that hold something.
+template <class Function>
+void Spreadsheet::for_selected_cells(Function&& function) {
+  const uint32_t left = grid_.selection_left(), right = grid_.selection_right(), bottom = grid_.selection_bottom();
+  for (uint32_t c = left, r = grid_.selection_top(); sheet().next_cell(&c, &r) && r <= bottom;) {
+    if (c > right) {
+      c = left;
+      ++r;
+    } else if (c < left) {
+      c = left;
+    } else {
+      function(c++, r);
+    }
+  }
+}
+
+// A date is a number in a cell that shows it as one: it is edited as "2024-05-01", "2024-05-01 12:30:00" or "12:30:00".
+void Spreadsheet::text_to_edit(uint32_t column, uint32_t row, String* out) {
+  using spreadsheet::FormatKind;
+  const StringView text = sheet().text(column, row);
+  out->clear();
+  double value = 0;
+  spreadsheet::DateTime when;
+  const FormatKind kind = book_ ? spreadsheet::format_kind(book_->format(sheet().format(column, row))) : FormatKind::Number;
+  const bool date = kind == FormatKind::Date || kind == FormatKind::DateTime || kind == FormatKind::Time;
+  if (!date || !spreadsheet::Sheet::parse_number(text, &value) || value < 0 || !spreadsheet::date_of(value, &when) || (kind != FormatKind::Time && value < 1) || (kind == FormatKind::Time && value >= 1)) {
+    (void)out->assign(text);
+    return;
+  }
+  const bool whole = value == static_cast<double>(static_cast<uint64_t>(value));
+  if (!spreadsheet::append_formatted(out, kind == FormatKind::Time ? "hh:mm:ss" : whole ? "yyyy-mm-dd" : "yyyy-mm-dd hh:mm:ss", value)) [[unlikely]] (void)out->assign(text);
+}
+
+// Keeps what was typed, if it is something else than what the cell holds.
+void Spreadsheet::enter(uint32_t column, uint32_t row, StringView typed) {
+  String before(allocator());
+  text_to_edit(column, row, &before);
+  if (before.view().equals(typed)) return;
+  begin_change();
+  double serial = 0;
+  String number(allocator());
+  if (book_ && spreadsheet::is_date_kind(spreadsheet::format_kind(book_->format(sheet().format(column, row)))) && spreadsheet::parse_iso_date(typed, &serial)) {
+    script::number_to_string(serial, &number);
+    put(column, row, number.view());
+  } else {
+    // A date would show as the number of its day in a cell without a format.
+    uint16_t format = sheet().format(column, row);
+    if (book_ && format == 0) format = book_->add_format(spreadsheet::format_of_result(allocator(), typed));
+    put(column, row, typed, format);
+  }
+  end_step(&undo_);
+}
+
 void Spreadsheet::show_active() {
   String address(allocator());
   spreadsheet::Sheet::column_name(grid_.active_column(), &address);
@@ -233,7 +496,9 @@ void Spreadsheet::show_active() {
   name_box_.set_text(address.view());
   if (!editing_) {
     updating_ = true;
-    formula_.set_text(sheet_.text(grid_.active_column(), grid_.active_row()));
+    String text(allocator());
+    text_to_edit(grid_.active_column(), grid_.active_row(), &text);
+    formula_.set_text(text.view());
     updating_ = false;
   }
 }
@@ -246,15 +511,12 @@ void Spreadsheet::update_summary() {
   }
   double sum = 0;
   uint32_t count = 0;
-  for (uint32_t r = grid_.selection_top(); r <= grid_.selection_bottom(); ++r) {
-    for (uint32_t c = grid_.selection_left(); c <= grid_.selection_right(); ++c) {
-      double d;
-      if (sheet_.number(c, r, &d)) {
-        sum += d;
-        ++count;
-      }
-    }
-  }
+  for_selected_cells([&](uint32_t c, uint32_t r) {
+    double d;
+    if (!sheet().number(c, r, &d)) return;
+    sum += d;
+    ++count;
+  });
   String text(allocator()), counted(allocator()), total(allocator()), average(allocator());
   counted.append_uint(count);
   if (count) {
@@ -269,6 +531,7 @@ void Spreadsheet::update_summary() {
 
 // The cells changed: everything that shows them is brought up to date.
 void Spreadsheet::changed() {
+  view_.measure();
   grid_.model_changed();
   show_active();
   update_summary();
@@ -281,8 +544,7 @@ void Spreadsheet::on_selection(void* self, Control&) {
   if (s->editing_ && (s->grid_.active_column() != s->edit_column_ || s->grid_.active_row() != s->edit_row_)) {
     s->editing_ = false;
     s->grid_.stop_editing();
-    if (!s->sheet_.text(s->edit_column_, s->edit_row_).equals(s->formula_.text())) s->remember_for_undo();
-    s->sheet_.set_text(s->edit_column_, s->edit_row_, s->formula_.text());
+    s->enter(s->edit_column_, s->edit_row_, s->formula_.text());
     s->changed();
     return;
   }
@@ -308,8 +570,10 @@ void Spreadsheet::begin_edit(char first) {
   edit_row_ = grid_.active_row();
   editing_ = true;
   updating_ = true;
-  if (first) formula_.set_text(StringView(&first, 1));
-  else formula_.set_text(sheet_.text(edit_column_, edit_row_));
+  String text(allocator());
+  if (first) (void)text.push_back(first);
+  else text_to_edit(edit_column_, edit_row_, &text);
+  formula_.set_text(text.view());
   updating_ = false;
   grid_.set_edit_text(formula_.text());
   if (Window* w = window()) w->set_focus(&formula_);
@@ -336,8 +600,7 @@ bool Spreadsheet::commit_edit() {
   if (!editing_) return false;
   editing_ = false;
   grid_.stop_editing();
-  if (!sheet_.text(edit_column_, edit_row_).equals(formula_.text())) remember_for_undo();
-  sheet_.set_text(edit_column_, edit_row_, formula_.text());
+  enter(edit_column_, edit_row_, formula_.text());
   changed();
   return true;
 }
@@ -369,22 +632,50 @@ void Spreadsheet::copy_selection() {
   }
   kernel::Clipboard* clip = clipboard();
   if (!clip) return;
-  String text(allocator());
-  for (uint32_t r = grid_.selection_top(); r <= grid_.selection_bottom(); ++r) {
-    for (uint32_t c = grid_.selection_left(); c <= grid_.selection_right(); ++c) {
-      if (c > grid_.selection_left()) text.push_back('\t');
-      const StringView cell = sheet_.text(c, r);
-      for (uint64_t i = 0; i < cell.size(); ++i) text.push_back(cell[i] == '\t' || cell[i] == '\n' || cell[i] == '\r' ? ' ' : cell[i]);
-    }
-    text.push_back('\n');
-  }
-  if (grid_.single_cell_selected() && sheet_.text(grid_.active_column(), grid_.active_row()).empty()) {
+  if (grid_.single_cell_selected() && sheet().text(grid_.active_column(), grid_.active_row()).empty()) {
     say("The cell is empty, so nothing was copied.");
     return;
   }
+  // Whole columns and rows are copied as far as the sheet is used.
+  const uint32_t left = grid_.selection_left(), top = grid_.selection_top();
+  uint32_t right = grid_.selection_right(), bottom = grid_.selection_bottom(), columns, rows;
+  sheet().used_extent(&columns, &rows);
+  if (right + 1 >= view_.column_count()) right = columns > left ? columns - 1 : left;
+  if (bottom + 1 >= view_.row_count()) bottom = rows > top ? rows - 1 : top;
+  // On the clipboard goes the text of the cells (a date the way it shows); the cells themselves, with their formats, are kept for pasting them here.
+  String text(allocator()), shown(allocator());
+  copied_.clear();
+  copy_sequence_ = 0;
+  bool ok = true;
+  for (uint32_t r = top; r <= bottom && ok; ++r) {
+    for (uint32_t c = left; c <= right && ok; ++c) {
+      if (c > left) ok = text.push_back('\t');
+      StringView cell = sheet().text(c, r);
+      const uint16_t format = sheet().format(c, r);
+      if (cell.empty() && format == 0) continue;
+      CopiedCell kept(allocator());
+      kept.column = c - left;
+      kept.row = r - top;
+      kept.format = format;
+      ok = ok && kept.text.assign(cell) && copied_.push_back(util::move(kept));
+      if (book_ && !sheet().is_formula(c, r) && spreadsheet::is_date_kind(spreadsheet::format_kind(book_->format(format)))) {
+        ok = ok && sheet().display(c, r, &shown);
+        cell = shown.view();
+      }
+      for (const char ch : cell) ok = ok && text.push_back(ch == '\t' || ch == '\n' || ch == '\r' ? ' ' : ch);
+    }
+    ok = ok && text.push_back('\n');
+  }
+  if (!ok) [[unlikely]] {
+    copied_.clear();
+    say("There is not enough memory to copy that many cells.");
+    return;
+  }
   if (clip->set_text(text.view())) {
-    copy_column_ = grid_.selection_left();
-    copy_row_ = grid_.selection_top();
+    copy_column_ = left;
+    copy_row_ = top;
+    copy_columns_ = right - left + 1;
+    copy_rows_ = bottom - top + 1;
     copy_sequence_ = clip->sequence();
     say("Copied.");
   }
@@ -404,9 +695,9 @@ void Spreadsheet::clear_selection() {
     cancel_edit();
     return;
   }
-  remember_for_undo();
-  sheet_.clear_range(grid_.selection_left(), grid_.selection_top(), grid_.selection_right(), grid_.selection_bottom());
-  changed();
+  begin_change();
+  clear_cells(grid_.selection_left(), grid_.selection_top(), grid_.selection_right(), grid_.selection_bottom());
+  end_change();
 }
 
 void Spreadsheet::paste() {
@@ -417,20 +708,32 @@ void Spreadsheet::paste() {
   kernel::Clipboard* clip = clipboard();
   String text(allocator());
   if (!clip || !clip->get_text(&text) || text.empty()) return;   // (the menu item is disabled then)
-  remember_for_undo();
+  begin_change();
   const bool ours = copy_sequence_ != 0 && clip->sequence() == copy_sequence_;   // still the cells copied here: formulas move along
   const int32_t dc = static_cast<int32_t>(grid_.active_column()) - static_cast<int32_t>(copy_column_);
   const int32_t dr = static_cast<int32_t>(grid_.active_row()) - static_cast<int32_t>(copy_row_);
   uint32_t row = grid_.active_row(), column = grid_.active_column(), max_column = column, last_row = row;
   String cell(allocator()), shifted(allocator());
   uint64_t i = 0;
-  const uint64_t n = text.size();
   bool any = false;
-  auto put = [&]() {
+  if (ours) {   // the cells themselves, with their formats
+    const uint32_t c1 = copy_columns_ < spreadsheet::kColumns - column ? column + copy_columns_ - 1 : spreadsheet::kColumns - 1;
+    const uint32_t r1 = copy_rows_ < spreadsheet::kRows - row ? row + copy_rows_ - 1 : spreadsheet::kRows - 1;
+    clear_cells(column, row, c1, r1);
+    for (const CopiedCell& kept : copied_.view()) {
+      if (kept.column > c1 - column || kept.row > r1 - row) continue;
+      StringView value = kept.text.view();
+      if ((value.starts_with('=') || value.starts_with("{=")) && value.size() > 1 && spreadsheet::Sheet::shift_references(value, dc, dr, &shifted)) value = shifted.view();
+      put(column + kept.column, row + kept.row, value, kept.format);
+    }
+    max_column = c1;
+    last_row = r1;
+    any = true;
+  }
+  const uint64_t n = ours ? 0 : text.size();
+  auto put_next = [&]() {
     if (column < spreadsheet::kColumns && row < spreadsheet::kRows) {
-      StringView value = cell.view();
-      if (ours && value.size() > 1 && value[0] == '=' && spreadsheet::Sheet::shift_references(value, dc, dr, &shifted)) value = shifted.view();
-      sheet_.set_text(column, row, value);
+      put(column, row, cell.view());
       if (column > max_column) max_column = column;
       last_row = row;
       any = true;
@@ -440,11 +743,11 @@ void Spreadsheet::paste() {
   while (i < n) {
     const char ch = text[i];
     if (ch == '\t') {
-      put();
+      put_next();
       ++column;
     } else if (ch == '\n' || ch == '\r') {
       if (ch == '\r' && i + 1 < n && text[i + 1] == '\n') ++i;
-      put();
+      put_next();
       column = grid_.active_column();
       ++row;
       if (i + 1 >= n) {
@@ -456,8 +759,8 @@ void Spreadsheet::paste() {
     }
     ++i;
   }
-  if (!cell.empty()) put();
-  changed();
+  if (!cell.empty()) put_next();
+  end_change();
   if (any) {
     grid_.select(grid_.active_column(), grid_.active_row(), false);
     grid_.select(max_column, last_row, true);
@@ -470,17 +773,19 @@ void Spreadsheet::paste() {
 void Spreadsheet::carry_out(Next next, StringView path) {
   if (next == Next::New) start_new();
   else if (next == Next::Open) show_open_dialog();
-  else if (next == Next::OpenFile) read_into_sheet(path);
+  else if (next == Next::OpenFile) read_book(path);
 }
 
 void Spreadsheet::start_new() {
-  cancel_edit();
-  sheet_.clear();
-  sheet_.mark_saved();
-  forget_history();
+  UniquePointer<spreadsheet::Workbook> book = new_book(allocator());
+  if (!book) [[unlikely]] {
+    say("There is not enough memory for a new sheet.");
+    return;
+  }
+  take_book(util::move(book));
+  format_ = FileFormat::Xlsx;
+  separator_ = 0;
   name_new_document();
-  grid_.select(0, 0);
-  changed();
   say("New sheet.");
 }
 
@@ -499,8 +804,8 @@ void Spreadsheet::ask_open() {
 
 void Spreadsheet::show_open_dialog() {
   String start(allocator());
-  dialog_start(fs_, filesystem::layout::kDocuments, ".csv", false, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kFilters, 2, start.view(), {&Spreadsheet::on_open_picked, this}))
+  dialog_start(fs_, filesystem::layout::kDocuments, "", false, &start);
+  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kOpenFilters, sizeof(kOpenFilters) / sizeof(kOpenFilters[0]), start.view(), {&Spreadsheet::on_open_picked, this}))
     say("The Open dialog is already open for another window.");
 }
 
@@ -511,8 +816,10 @@ void Spreadsheet::ask_save_as() {
   }
   commit_edit();
   String start(allocator());
-  dialog_start(fs_, filesystem::layout::kDocuments, ".csv", true, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kFilters, 2, start.view(), {&Spreadsheet::on_save_picked, this})) {
+  dialog_start(fs_, filesystem::layout::kDocuments, "", true, &start);
+  // (a new workbook's name gets the extension of its format, which picks that kind in the dialog)
+  if (path().empty() && (!start.push_back('.') || !start.append(spreadsheet::format_info(format_).extension))) [[unlikely]] start.clear();
+  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kSaveFilters, sizeof(kSaveFilters) / sizeof(kSaveFilters[0]), start.view(), {&Spreadsheet::on_save_picked, this})) {
     save_abandoned();
     say("The Save As dialog is already open for another window.");
   }
@@ -520,12 +827,12 @@ void Spreadsheet::ask_save_as() {
 
 void Spreadsheet::on_open_picked(void* self, Control&) {
   auto* s = static_cast<Spreadsheet*>(self);
-  if (s->dialog_->accepted()) s->read_into_sheet(s->dialog_->selected_path());   // (the unsaved changes were dealt with before the dialog opened)
+  if (s->dialog_->accepted()) s->read_book(s->dialog_->selected_path());   // (the unsaved changes were dealt with before the dialog opened)
 }
 
 void Spreadsheet::on_save_picked(void* self, Control&) {
   auto* s = static_cast<Spreadsheet*>(self);
-  if (s->dialog_->accepted()) s->write_from_sheet(s->dialog_->selected_path());
+  if (s->dialog_->accepted()) s->write_book(s->dialog_->selected_path());
   else s->save_abandoned();
 }
 
@@ -538,10 +845,10 @@ bool Spreadsheet::open_file(StringView requested) {
   }
   commit_edit();
   if (!ready_for(Next::OpenFile, path.view())) return false;
-  return read_into_sheet(path.view());
+  return read_book(path.view());
 }
 
-bool Spreadsheet::read_into_sheet(StringView path) {
+bool Spreadsheet::read_book(StringView path) {
   if (!fs_) return false;
   const StringView name = name_of(path);
   UniquePointer<IFile> file;
@@ -552,36 +859,53 @@ bool Spreadsheet::read_into_sheet(StringView path) {
   }
   const uint64_t size = file->size();
   if (size > kMaxFileBytes) {
-    notify(NoticeKind::Error, "\"%1\" is too large for Spreadsheet, which opens files of up to 8 MB. Open it with another program.", name);
+    notify(NoticeKind::Error, "\"%1\" is too large for Spreadsheet, which opens files of up to 64 MB. Open it with another program.", name);
     return false;
   }
   ArrayView<uint8_t> bytes = allocate_view<uint8_t>(allocator(), size ? size : 1);
   uint64_t got = 0;
   status = bytes.empty() ? Status::OutOfMemory : size ? file->read(0, bytes.first(size), &got) : Status::Ok;
   file.reset();
-  String text(allocator());
-  bool ok = status == Status::Ok && text.reserve(got);
-  uint64_t start = 0;
-  if (ok && got >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) start = 3;   // a byte order mark from another program
-  for (uint64_t i = start; ok && i < got; ++i) ok = text.push_back(static_cast<char>(bytes[i]));
-  release_view(allocator(), bytes);
-  uint32_t dropped = 0;
-  if (!ok || !sheet_.load_csv(text.view(), &dropped)) {
-    notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(status == Status::Ok ? Status::OutOfMemory : status, false));
+  if (status != Status::Ok) {
+    release_view(allocator(), bytes);
+    notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(status, false));
     return false;
   }
-  cancel_edit();
-  forget_history();
+  // A file is what its content says it is; its name only decides between the formats that have no mark of their own (text with separators) and between a
+  // workbook and a template. What is open now stays until the file has been read.
+  const ConstByteView data = bytes.first(got);
+  FileFormat format = FileFormat::Csv;
+  (void)spreadsheet::format_for_name(path, &format);
+  format = spreadsheet::detect_format(allocator(), data, format);
+  spreadsheet::FileReport report;
+  auto book = UniquePointer<spreadsheet::Workbook>::make(allocator(), allocator());
+  const BookStatus read = book ? spreadsheet::read_workbook(data, format, book.get(), &report) : BookStatus::OutOfMemory;
+  release_view(allocator(), bytes);
+  if (read != BookStatus::Ok) {
+    if (read == BookStatus::Protected) {
+      notify(NoticeKind::Error, "\"%1\" is protected with a password, and Spreadsheet cannot open such files. Save it without a password in the program it comes from.", name);
+    } else if (read == BookStatus::TooLarge) {
+      notify(NoticeKind::Error, "\"%1\" holds more than Spreadsheet can open. Open it with another program.", name);
+    } else if (read == BookStatus::InvalidData) {
+      notify(NoticeKind::Error, "\"%1\" could not be opened: it is damaged, or not of the kind \"%2\".", name, spreadsheet::format_info(format).name);
+    } else {
+      notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(Status::OutOfMemory, false));
+    }
+    return false;
+  }
+  take_book(util::move(book));
+  format_ = format;
+  separator_ = report.separator;
   name_document(path);
-  grid_.select(0, 0);
-  changed();
   String message(allocator());
-  format_message(&message, "Opened \"%1\".", name);
+  format_message(&message, "Opened \"%1\".", document_name());
   say(message.view());
-  if (dropped) {
+  if (report.dropped) {
     String count(allocator());
-    count.append_uint(dropped);
-    notify(NoticeKind::Warning, "\"%1\" is larger than a sheet: %2 cells beyond column AZ or row 1000 were left out. Saving it under the same name would lose them.", name, count.view());
+    count.append_uint(report.dropped);
+    notify(NoticeKind::Warning, "\"%1\" is larger than a sheet can be: %2 cells were left out. Saving it under the same name would lose them.", document_name(), count.view());
+  } else if (report.extras) {
+    notify(NoticeKind::Warning, "\"%1\" has charts, pictures, comments or macros, which Spreadsheet does not show. Saving it under the same name would lose them.", document_name());
   }
   return true;
 }
@@ -593,25 +917,43 @@ bool Spreadsheet::save_file(StringView requested) {
     ask_save_as();   // nowhere to save to yet: the same as Save As
     return false;
   }
-  return write_from_sheet(path.view());
+  if (path.view().equals(this->path()) && !spreadsheet::format_info(format_).writable) {
+    say("Files of this kind can only be opened. Save it as another kind.");
+    ask_save_as();
+    return false;
+  }
+  return write_book(path.view());
 }
 
-bool Spreadsheet::write_from_sheet(StringView path) {
+bool Spreadsheet::write_book(StringView path) {
   if (!fs_) {
     save_abandoned();
     say("There is no disk to save files on.");
     return false;
   }
-  String csv(allocator());
-  if (!sheet_.save_csv(&csv)) {
+  // The name's extension says the format; a name without one this application knows keeps the workbook's, and so does text saved over itself.
+  FileFormat format = format_;
+  const bool same_file = path.equals(this->path());
+  if (!same_file || !is_text(format_)) (void)spreadsheet::format_for_name(path, &format);
+  const spreadsheet::FormatInfo& info = spreadsheet::format_info(format);
+  if (!info.writable) {
     save_abandoned();
-    notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name_of(path), file_advice(Status::OutOfMemory, true));
+    notify(NoticeKind::Error, "\"%1\" could not be saved: files of the kind \"%2\" can only be opened. Save it as another kind.", name_of(path), info.name);
+    return false;
+  }
+  ByteBuffer content(allocator());
+  spreadsheet::FileReport report;
+  const BookStatus made = book_ ? spreadsheet::write_workbook(*book_, format, &content, &report, same_file ? separator_ : '\0') : BookStatus::OutOfMemory;
+  if (made != BookStatus::Ok) {
+    save_abandoned();
+    if (made == BookStatus::TooLarge) notify(NoticeKind::Error, "\"%1\" could not be saved: the workbook is too large for the kind \"%2\".", name_of(path), info.name);
+    else notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name_of(path), file_advice(Status::OutOfMemory, true));
     return false;
   }
   UniquePointer<IFile> file;
   Status status = fs_->open_file(path, OpenMode::CreateTruncate, &file);
   uint64_t written = 0;
-  if (status == Status::Ok && !csv.empty()) status = file->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(csv.data()), csv.size()), &written);
+  if (status == Status::Ok && content.size() != 0) status = file->write(0, content.view(), &written);
   if (status == Status::Ok) status = file->flush();
   file.reset();
   if (status != Status::Ok) {
@@ -623,10 +965,30 @@ bool Spreadsheet::write_from_sheet(StringView path) {
   String saved(allocator());
   saved.assign(path);   // (`path` may be the frame's own path, which name_document() replaces)
   name_document(saved.view());
-  sheet_.mark_saved();
-  restored_ = false;
+  format_ = format;
+  if (!same_file) separator_ = 0;
+  // A file that lacks some of the cells does not count as the workbook saved: it stays open, with its changes, until it is saved whole or given up.
+  if (!info.many_sheets && sheet_count() > 1) {
+    save_abandoned();
+    String message(allocator());
+    format_message(&message, "Only the sheet \"%1\" was saved: a file of the kind \"%2\" holds one sheet.", book_->sheet_name(active_sheet()), info.name);
+    message.append(" To keep the other sheets too, save the workbook as an Excel Workbook.");
+    notify(NoticeKind::Warning, message.view());
+    return false;
+  }
+  if (report.dropped) {
+    save_abandoned();
+    String message(allocator()), count(allocator());
+    count.append_uint(report.dropped);
+    format_message(&message, "%1 cells could not be saved whole: files of the kind \"%2\" cannot hold them.", count.view(), info.name);
+    message.append(" To keep them, save the workbook as an Excel Workbook.");
+    notify(NoticeKind::Warning, message.view());
+    return false;
+  }
+  if (book_) book_->mark_saved();
+  widths_changed_ = false;
   String message(allocator());
-  format_message(&message, "Saved \"%1\".", document_name());
+  format_message(&message, info.keeps_formulas ? "Saved \"%1\"." : "Saved \"%1\". The file has the results of the formulas, not the formulas.", document_name());
   say(message.view());
   document_saved();   // (what waited for the save - New, Open, closing - goes ahead)
   return true;
@@ -644,6 +1006,8 @@ bool Spreadsheet::on_key(const KeyArgs& args) {
         if (args.modifiers & hardware::modifier::kShift) ask_save_as();
         else if (can_save()) save_file();
         return true;
+      case key::kPageUp: on_previous_sheet(this, *this); return true;
+      case key::kPageDown: on_next_sheet(this, *this); return true;
       case key::kA + 25:                               // Z (with Shift: the same as Y); while a cell is typed in the keys are the text box's
         if (editing_) break;
         if (args.modifiers & hardware::modifier::kShift) redo();
