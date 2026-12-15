@@ -48,7 +48,10 @@ class TdsHandshakeSocket final : public network::ITcpSocket {
   bool is_connected() const override { return inner_->is_connected(); }
   bool peer_closed() const override { return inner_->peer_closed(); }
   bool failed() const override { return bad_ || inner_->failed(); }
-  void close() override { inner_->close(); }
+  void close() override {
+    if (!raw_) (void)pump();   // (what TLS says when it gives up)
+    inner_->close();
+  }
   void abort() override { inner_->abort(); }
   uint16_t local_port() const override { return inner_->local_port(); }
   network::Ipv4Address remote_address() const override { return inner_->remote_address(); }
