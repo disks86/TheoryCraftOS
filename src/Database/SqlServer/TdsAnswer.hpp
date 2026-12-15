@@ -115,6 +115,7 @@ class AnswerReader {
   bool done_ = false;             // a statement's end was seen
   bool more_ = false;             // and another was to come after it
   bool after_alternative_ = false;   // current_ is the rest of rows that a computed row cut in two
+  bool interrupted_ = false;      // the last statement ended in the middle, because of the attention
   bool acknowledged_ = false;     // the server has stopped, as the attention asked
   bool too_large_ = false, failed_ = false, fatal_ = false, broken_ = false;
   uint32_t error_number_ = 0;

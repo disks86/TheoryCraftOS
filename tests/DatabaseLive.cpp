@@ -21,7 +21,7 @@
 // Each line of the script is run and what came back is printed: "= " a row (fields joined by '|', NULL as \N), "# " what a statement did, "~ " a message of the
 // server, "! " a failure. A line is SQL (or what the database speaks), or
 //   .params V... ;; SQL     with parameters: i:42 r:1.5 t:text b:hex y (true) n (NULL)
-//   .tree                   everything list_objects() finds, with definitions and rows of tables
+//   .tree [DATABASE]        everything list_objects() finds (in that one database), with definitions and rows of tables
 //   .cancel MS SQL          stops the statement after MS milliseconds
 //   .begin .commit .rollback .ping .scope .use NAME .hex SQL (the first field's bytes)
 #include <pthread.h>
@@ -174,12 +174,12 @@ static void tree_of(IConnection& db, const std::string& database) {
   }
 }
 
-static void tree(IConnection& db) {
+static void tree(IConnection& db, const std::string& only) {
   const DbCatalogShape shape = db.catalog_shape();
   String current(g_alloc), schema(g_alloc);
   const DbStatus c = db.current_scope(&current, &schema);
   if (c != DbStatus::Ok) return failed(db, c, "scope: ");
-  if (!shape.databases) return tree_of(db, text_of(current.view()));
+  if (!only.empty() || !shape.databases) return tree_of(db, only.empty() ? text_of(current.view()) : only);
   DbObjectList databases(g_alloc);
   const DbStatus s = db.list_objects(DbObjectKind::Database, DbScope(), &databases);
   if (s != DbStatus::Ok) return failed(db, s, "databases: ");
@@ -236,7 +236,8 @@ int main(int argc, char** argv) {
     for (size_t at; (at = line.find("\\n")) != std::string::npos;) line.replace(at, 2, "\n");
     printf("> %s\n", line.substr(0, 200).c_str());
     DbStatus r = DbStatus::Ok;
-    if (line == ".tree") tree(*db);
+    if (line == ".tree") tree(*db, "");
+    else if (line.rfind(".tree ", 0) == 0) tree(*db, line.substr(6));
     else if (line == ".begin") r = db->begin();
     else if (line == ".commit") r = db->commit();
     else if (line == ".rollback") r = db->rollback();

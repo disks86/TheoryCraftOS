@@ -4,13 +4,15 @@
   tests/database_live.py --servers DIR [--only NAME,...] [--keep] [--verbose]
 
 DIR has the servers, unpacked from what their makers publish (nothing is installed): pg/ (the PostgreSQL project's Debian packages), maria/ (MariaDB's
-linux-systemd tarball), redis/ (built in its source folder with `make BUILD_TLS=yes`), mongo/ (MongoDB's tarball). One that is missing is skipped. Data,
+linux-systemd tarball), redis/ (built in its source folder with `make BUILD_TLS=yes`), mongo/ (MongoDB's tarball), mssql/ (Microsoft's Ubuntu 22.04 package,
+with Ubuntu's libldap-2.5-0 and libsss-nss-idmap0 unpacked into the same folder; needs bwrap). SQL Server is started only with --accept-sql-server-licence, which says
+that you accept its licence terms: they are Microsoft's, for the Developer edition. One that is missing is skipped. Data,
 certificates and logs go to DIR/run, new each time. --keep leaves the servers running until Enter is pressed.
 Not part of run_host_tests.sh, since it needs those servers."""
 import argparse, glob, os, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORTS = {'postgres': 15432, 'mysql': 13306, 'redis': 16379, 'rediss': 16380, 'mongodb': 17017}
+PORTS = {'postgres': 15432, 'mysql': 13306, 'redis': 16379, 'rediss': 16380, 'mongodb': 17017, 'sqlserver': 11433}
 PW = 'p-' + secrets.token_hex(8)   # for this run's servers only
 passed = failed = 0
 
@@ -100,6 +102,24 @@ def start_mongo(d, run):
                   '--tlsCertificateKeyFile', run + '/both.pem', '--tlsCAFile', run + '/ca.pem', '--tlsAllowConnectionsWithoutCertificates'])
 
 
+def start_sqlserver(d, run):
+    m = d + '/mssql'
+    if not os.path.exists(m + '/opt/mssql/bin/sqlservr'): return None
+    os.mkdir(run + '/mssql')
+    for f in ('srv.pem', 'srv.key'): shutil.copy(f'{run}/{f}', run + '/mssql/' + f)
+    open(run + '/mssql/mssql.conf', 'w').write('[network]\ntlscert = /var/opt/mssql/srv.pem\ntlskey = /var/opt/mssql/srv.key\ntlsprotocols = 1.2\n[telemetry]\ncustomerfeedback = false\n')
+    # It wants to be in /opt and to write to /var/opt: it gets its own view of the file system, where it can write nothing else, and no name lookups (so no usage reports).
+    env = dict(ACCEPT_EULA='Y', MSSQL_PID='Developer', MSSQL_SA_PASSWORD=PW, MSSQL_TCP_PORT=str(PORTS['sqlserver']), MSSQL_IP_ADDRESS='127.0.0.1', MSSQL_MEMORY_LIMIT_MB='3000', PATH='/usr/bin:/bin', HOME='/var/opt/mssql',
+               LD_LIBRARY_PATH='/opt/mssql/lib:' + m + '/usr/lib/x86_64-linux-gnu')
+    server = Server(run, 'sqlserver', PORTS['sqlserver'], ['bwrap', '--die-with-parent', '--unshare-pid', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/opt', '--ro-bind', m + '/opt/mssql', '/opt/mssql',
+                    '--tmpfs', '/var/opt', '--bind', run + '/mssql', '/var/opt/mssql', '--tmpfs', '/tmp', '--ro-bind', '/dev/null', os.path.realpath('/etc/resolv.conf'), '/opt/mssql/bin/sqlservr'], env)
+    for _ in range(120):   # (it listens before it lets anyone in)
+        log = run + '/mssql/log/errorlog'
+        if os.path.exists(log) and 'Recovery is complete' in open(log, encoding='utf-8', errors='replace').read(): return server
+        time.sleep(1)
+    sys.exit('sqlserver does not get ready')
+
+
 class Runner:
     def __init__(self, tool, run, verbose): self.tool, self.run, self.verbose = tool, run, verbose
 
@@ -138,6 +158,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--servers', required=True)
     p.add_argument('--only', default='')
+    p.add_argument('--accept-sql-server-licence', action='store_true')
     p.add_argument('--keep', action='store_true')
     p.add_argument('--verbose', action='store_true')
     a = p.parse_args()
@@ -148,8 +169,12 @@ def main():
     tool = build(d)
     certificates(run)
     r = Runner(tool, run, a.verbose)
-    for name, start, test in (('postgres', start_postgres, cases.postgres), ('mysql', start_mysql, cases.mysql), ('redis', start_redis, cases.redis), ('mongodb', start_mongo, cases.mongodb)):
+    for name, start, test in (('postgres', start_postgres, cases.postgres), ('mysql', start_mysql, cases.mysql), ('redis', start_redis, cases.redis), ('mongodb', start_mongo, cases.mongodb),
+                              ('sqlserver', start_sqlserver, cases.sqlserver)):
         if a.only and name not in a.only.split(','): continue
+        if name == 'sqlserver' and not a.accept_sql_server_licence:
+            print('skip sqlserver (its licence terms: --accept-sql-server-licence)')
+            continue
         server = start(d, run)
         if not server:
             print('skip', name, '(not there)')

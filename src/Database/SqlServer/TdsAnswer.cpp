@@ -59,7 +59,7 @@ DbStatus AnswerReader::read(StringView sql, DbResultList* all, UniquePointer<IRe
   read_tokens();
   // The answer is over when the message is. But a server that was asked to stop says that it has, perhaps in a message of its own after an answer that was
   // finished already, and that has to be read before anything else can be sent.
-  const bool complete = in_.ok() && done_ && !more_ && !acknowledged_;
+  const bool complete = in_.ok() && done_ && !more_ && !acknowledged_ && !interrupted_;
   while (in_.attention_sent() && !acknowledged_ && (in_.ok() || in_.cut_short())) {
     current_.reset();
     in_.next_message();
@@ -274,6 +274,8 @@ void AnswerReader::read_done(uint8_t t) {
   done_ = true;
   more_ = (status & done::kMore) != 0;
   if (status & done::kAttention) acknowledged_ = true;
+  // A statement that the attention stopped ends like one that failed, but without an error that says why; the acknowledgement follows in a message of its own.
+  if ((status & done::kError) && !failed_ && in_.attention_sent()) interrupted_ = true;
   if (too_large_ || (status & (done::kError | done::kServerError))) {
     current_.reset();   // what there is of it is not an answer
     if ((status & done::kServerError) && !failed_) {

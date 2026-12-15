@@ -841,9 +841,19 @@ static void test_cancelling() {
     int waits = 0;
     b.server.on_wait = [&] { if (++waits == 3) b.db->request_cancel(); };
     CHECK(b.run("WAITFOR DELAY '1:00'") == DbStatus::Cancelled && b.server.attentions == 1 && b.db->is_open() && b.db->last_error().status == DbStatus::Cancelled && !b.rows);
+    // What SQL Server 2022 says: the stopped statement ends with the error bit and no error, and the acknowledgement is a message of its own.
+    for (const bool rows_before : {false, true}) {
+      b.server.interrupted_first = true;
+      b.server.interrupted_rows = rows_before;
+      waits = 0;
+      b.server.attentions = 0;
+      CHECK(b.run("WAITFOR DELAY '1:00'") == DbStatus::Cancelled && b.server.attentions == 1 && b.db->is_open() && b.db->last_error().status == DbStatus::Cancelled && !b.rows);
+    }
+    b.server.interrupted_first = false;
     b.server.on_wait = nullptr;
     b.server.answer = nullptr;
     CHECK(b.db->ping() == DbStatus::Ok);
+    b.server.attentions = 1;
     b.db->request_cancel();   // too late for that one, and it must not stop the next
     CHECK(b.db->ping() == DbStatus::Ok && b.server.attentions == 1);
   }
