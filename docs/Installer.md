@@ -9,8 +9,9 @@ running anywhere (a virtual machine, another computer), and the build can make a
 1. Make a USB stick:
    - from a running system: plug the stick in, open **Install TheoryCraftOS...**, choose the stick (listed as "USB stick or card") and
      install. Leave "Start this computer from the new disk" off: a stick is started from the computer's boot menu, not made its start-up disk.
-   - from the build: `cmake --build build --target usb-image` makes `build/tcos-usb.img` (4 GiB, `TCOS_USB_IMAGE_SIZE`), which is written to a stick
-     with `dd if=build/tcos-usb.img of=/dev/sdX bs=4M conv=fsync`. Its partitions are the size of the image, not of the stick; install from a
+   - from the build: `scripts/make-usb-image.sh` (configures and builds what it needs, then runs the `usb-image` target) makes
+     `build/tcos-usb.img`, 4 GiB unless `--size` says otherwise (`--output` puts it elsewhere), checks its partition table and prints the
+     `dd` command that writes it to a stick: `sudo dd if=build/tcos-usb.img of=/dev/sdX bs=4M conv=fsync status=progress`. Its partitions are the size of the image, not of the stick; install from a
      running system to use the whole stick.
 2. Start the computer from the stick (its boot menu: often F12, F10 or Esc at power-on). The system runs from the stick: the stick's primary
    partition is `/`, and anything saved goes to the stick.
