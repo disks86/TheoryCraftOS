@@ -42,6 +42,7 @@ enum class DbStatus : uint8_t {
   Closed,            // the connection was closed (by close() or after an error that left it unusable)
   TooLarge,          // an answer over the connection's limit
   NotSupported,      // the driver or the server cannot do this
+  Cancelled,         // the statement was stopped (IConnection::request_cancel)
   OutOfMemory,
 };
 const char* db_status_name(DbStatus status);
@@ -116,8 +117,9 @@ struct DbParam {
 // How a connection is asked to treat TLS.
 enum class TlsMode : uint8_t {
   Disable,   // never
-  Prefer,    // when the server offers it (and it is plain otherwise)
-  Require,   // or the connection fails
+  Prefer,    // when the server offers it (and it is plain otherwise), whoever signed the server's certificate: this keeps eavesdroppers out, nobody else
+  Require,   // or the connection fails, with a certificate that is valid for the host and signed by someone this system trusts
+  RequireUnverified,   // or the connection fails, but any certificate will do (a server inside the house with one it made itself)
 };
 
 }  // namespace database

@@ -470,6 +470,8 @@ add_executable(BOOTX64
   src/Database/TextResultSet.cpp
   src/Database/ConnectionOptions.cpp
   src/Database/DatabaseManager.cpp
+  src/Database/Catalog.cpp
+  src/Database/SqlScript.cpp
   src/Browser/HtmlDocument.cpp
   src/Browser/Css.cpp
   src/Browser/Media.cpp
@@ -661,6 +663,7 @@ add_executable(BOOTX64
   src/Database/Local/LocalDatabase.cpp
   src/Database/Local/SystemSettings.cpp
   src/Database/Net/NetworkTransport.cpp
+  src/Database/Net/TdsHandshakeSocket.cpp
   src/Database/Postgres/PostgresAuth.cpp
   src/Database/Postgres/PostgresConnection.cpp
   src/Database/Postgres/PostgresDriver.cpp

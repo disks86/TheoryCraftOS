@@ -17,6 +17,7 @@
  */
 
 #include "Database/Net/NetworkTransport.hpp"
+#include "Database/Net/TdsHandshakeSocket.hpp"
 #include "Kernel/Thread.hpp"
 #include "Stream/Tcp/TcpStream.hpp"
 
@@ -40,7 +41,8 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
   const uint64_t deadline = stack->now_ms() + endpoint.timeout_ms;
 
   SharedPointer<ITcpSocket> line = socket;   // what the stream will use: the socket itself, or TLS on top of it
-  const bool try_tls = probe && endpoint.tls != TlsMode::Disable && (has_tls_ || endpoint.tls == TlsMode::Require);
+  const bool required = endpoint.tls == TlsMode::Require || endpoint.tls == TlsMode::RequireUnverified;
+  const bool try_tls = probe && endpoint.tls != TlsMode::Disable && (has_tls_ || required);
   if (try_tls) {
     if (!has_tls_) [[unlikely]] {
       socket->abort();
@@ -66,27 +68,72 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
       kernel::sleep_us(200);
     }
     if (answer == probe->accept) {
-      network::TlsConfig config = tls_;
-      String name(allocator_);
-      name.assign(endpoint.host);
-      config.server_name = name.c_str();
-      config.handshake_timeout_ms = endpoint.timeout_ms;
-      line = SharedPointer<ITcpSocket>::make_as<network::TlsSocket>(allocator_, *stack, allocator_, config, socket);
-      if (!line) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
-      while (!line->is_connected()) {   // the handshake
-        if (line->failed() || line->state() == TcpState::Closed) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
-        if (stack->now_ms() >= deadline) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server took too long");
-        stack->poll();
-        kernel::sleep_us(200);
-      }
+      const DbStatus status = handshake(endpoint, TlsFraming::None, *stack, socket, &line, error);
+      if (status != DbStatus::Ok) [[unlikely]] return status;
       *encrypted = true;
-    } else if (endpoint.tls == TlsMode::Require) [[unlikely]] {
+    } else if (required) [[unlikely]] {
       socket->abort();
       return fail(error, DbStatus::TlsFailed, "the server does not do TLS and it is required");
     }
   }
   *stream = UniquePointer<stream::IStream>::make_as<stream::TcpStream>(allocator_, *stack, line);
   if (!*stream) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  return DbStatus::Ok;
+}
+
+DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framing, INetworkStack& stack, const SharedPointer<ITcpSocket>& socket, SharedPointer<ITcpSocket>* line,
+                                     DbError* error) {
+  network::TlsConfig config = tls_;
+  String name(allocator_);
+  if (!name.assign(endpoint.host)) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  config.server_name = name.c_str();
+  config.handshake_timeout_ms = endpoint.timeout_ms;
+  if (endpoint.tls != TlsMode::Require) {   // the user asked for encryption whoever the server is (see TlsMode)
+    config.verify_certificates = false;
+    config.skip_hostname_check = true;
+  }
+  SharedPointer<TdsHandshakeSocket> framed;
+  SharedPointer<ITcpSocket> below = socket;
+  if (framing == TlsFraming::TdsPrelogin) {
+    config.allow_tls13 = false;   // (TDS 7 has no place for what TLS 1.3 sends after the handshake)
+    framed = SharedPointer<TdsHandshakeSocket>::make(allocator_, allocator_, socket);
+    if (!framed) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+    below = framed;
+  }
+  SharedPointer<ITcpSocket> secure = SharedPointer<ITcpSocket>::make_as<network::TlsSocket>(allocator_, stack, allocator_, config, below);
+  if (!secure) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  const uint64_t deadline = stack.now_ms() + endpoint.timeout_ms;
+  while (!secure->is_connected() || (framed && !framed->pump())) {
+    if (secure->failed() || secure->state() == TcpState::Closed) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server failed");
+    if (stack.now_ms() >= deadline) [[unlikely]] return fail(error, DbStatus::TlsFailed, "the TLS handshake with the server took too long");
+    stack.poll();
+    kernel::sleep_us(200);
+  }
+  if (framed) framed->finish_handshake();
+  *line = util::move(secure);
+  return DbStatus::Ok;
+}
+
+DbStatus NetworkTransport::start_tls(const Endpoint& endpoint, TlsFraming framing, UniquePointer<stream::IStream>* stream, DbError* error) {
+  if (!*stream) [[unlikely]] return fail(error, DbStatus::InvalidArgument, "there is no connection to encrypt");
+  if (!has_tls_) [[unlikely]] {
+    (*stream)->close();
+    return fail(error, DbStatus::TlsFailed, "this system has no TLS configuration");
+  }
+  // Every stream this transport gives out is a TcpStream (see open()), and the interface says that only those may be handed in here.
+  stream::TcpStream& plain = static_cast<stream::TcpStream&>(**stream);
+  INetworkStack& stack = plain.stack();
+  SharedPointer<ITcpSocket> socket = plain.release_socket();
+  if (!socket) [[unlikely]] return fail(error, DbStatus::Closed, "the connection is closed");
+  SharedPointer<ITcpSocket> line;
+  const DbStatus status = handshake(endpoint, framing, stack, socket, &line, error);
+  if (status != DbStatus::Ok) [[unlikely]] {
+    socket->abort();
+    return status;
+  }
+  UniquePointer<stream::IStream> secure = UniquePointer<stream::IStream>::make_as<stream::TcpStream>(allocator_, stack, line);
+  if (!secure) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  *stream = util::move(secure);
   return DbStatus::Ok;
 }
 

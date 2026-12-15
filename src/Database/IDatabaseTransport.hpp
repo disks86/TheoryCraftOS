@@ -23,6 +23,12 @@
 
 namespace database {
 
+// How the bytes of a TLS handshake travel when a protocol does not simply put TLS records on the line.
+enum class TlsFraming : uint8_t {
+  None,          // TLS records, from the first byte (MySQL after its SSLRequest, and anything that starts with TLS)
+  TdsPrelogin,   // SQL Server: each flight of the handshake in TDS packets of type 0x12; plain TLS records once the handshake is done
+};
+
 // Where to connect.
 struct Endpoint {
   StringView host;
@@ -46,6 +52,18 @@ class IDatabaseTransport {
   // started on the same connection: `*encrypted` says whether it was. Require with a server that says no is TlsFailed. `error` (may be
   // nullptr) gets the details of a failure.
   virtual DbStatus open(const Endpoint& endpoint, const TlsProbe* probe, UniquePointer<stream::IStream>* stream, bool* encrypted, DbError* error) = 0;
+  // Starts TLS now on a stream that open() gave without it, for protocols that talk before they encrypt. On success `*stream` is the encrypted stream
+  // (the one it was is part of it); on a failure it is closed. `endpoint` is the one the stream was opened with: its host is checked against the
+  // certificate unless its TlsMode says any certificate will do (Prefer, RequireUnverified).
+  virtual DbStatus start_tls(const Endpoint& endpoint, TlsFraming framing, UniquePointer<stream::IStream>* stream, DbError* error) {
+    (void)endpoint;
+    (void)framing;
+    (void)stream;
+    if (error) error->set(DbStatus::TlsFailed, "this system has no TLS configuration");
+    return DbStatus::TlsFailed;
+  }
+  // Can start_tls() work at all? (With TlsMode::Prefer a driver stays with a plain connection when it cannot.)
+  virtual bool can_encrypt() const { return false; }
 
  protected:
   constexpr IDatabaseTransport() = default;

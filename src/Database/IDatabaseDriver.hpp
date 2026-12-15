@@ -23,11 +23,25 @@
 
 namespace database {
 
+// What a person is asked for to connect to a kind of database.
+struct DbLoginFields {
+  bool file = false;       // the database is a file: its path is the options' `database`, and nothing else is asked
+  bool host = true;        // and the port
+  bool database = true;    // the name of the database to start in (may be left empty)
+  bool login = true;       // a user and a password
+  bool user_required = true;
+  bool tls = true;
+  const char* usual_user = "";   // what the user's name commonly is ("postgres", "root", "sa")
+};
+
 // What it takes to talk to one kind of database. A driver is registered with the DatabaseManager and chosen by the scheme of the URL.
 class IDatabaseDriver {
  public:
   // "postgres"
   virtual const char* name() const = 0;
+  // What people call this kind of database: "PostgreSQL".
+  virtual const char* display_name() const { return name(); }
+  virtual DbLoginFields login_fields() const { return DbLoginFields(); }
   // Does a URL scheme ("postgres", "postgresql") belong to this driver?
   virtual bool handles_scheme(StringView scheme) const = 0;
   // The port used when the options have none.
