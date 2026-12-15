@@ -200,6 +200,26 @@ int main() {
     o.tls = TlsMode::Require;
     CHECK(driver.connect(o, transport, &db, &error) == DbStatus::TlsFailed && !db && fake.logins == 0 && fake.prelogins == 1);
     lan.step(50);
+    // One that is trusted has to be for this host; the host is an address here, which is checked as one.
+    crypto::TrustStore trusted(a);
+    CHECK(trusted.add(ConstByteView(certificate.data(), certificate.size())));
+    tls.trust = &trusted;
+    transport.set_tls(&tls);
+    front.renew();
+    CHECK(driver.connect(o, transport, &db, &error) == DbStatus::TlsFailed && !db && fake.logins == 0 && error.message.view().equals("the server's certificate is for another host"));
+    lan.step(50);
+    const octest::Bytes with_address = octest::make_test_certificate(server_random, "other.example.test", key, {10, 0, 0, 2});
+    front.certificate = with_address;
+    front.renew();
+    CHECK(driver.connect(o, transport, &db, &error) == DbStatus::TlsFailed && !db && fake.logins == 0 && error.message.view().equals("the server's certificate is not signed by anyone this system trusts"));
+    lan.step(50);
+    CHECK(trusted.add(ConstByteView(with_address.data(), with_address.size())));
+    front.renew();
+    const DbStatus by_address = driver.connect(o, transport, &db, &error);
+    if (by_address != DbStatus::Ok) printf("   by address: %s: %s\n", db_status_name(by_address), error.message.c_str());
+    CHECK(by_address == DbStatus::Ok && db && db->encrypted() && fake.logins == 1);
+    db.reset();
+    lan.step(50);
     // No TLS after all; and a server that answers the handshake with something else.
     front.renew();
     o.tls = TlsMode::RequireUnverified;

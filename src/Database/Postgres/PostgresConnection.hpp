@@ -83,6 +83,16 @@ class PostgresConnection final : public IConnection {
   void send_cancel();
   void note_key(ConstByteView body);
   DbStatus table_definition(const DbScope& scope, String* out);
+  // 16 for "16.2 (Debian 16.2-1)"; 0 when the server did not say.
+  uint32_t major_version() const {
+    uint32_t n = 0;
+    for (const char c : version_.view()) {
+      const uint32_t digit = static_cast<uint32_t>(c - '0');
+      if (digit > 9 || n > 1000) break;
+      n = n * 10 + digit;
+    }
+    return n;
+  }
   DbStatus send_pending();
   DbStatus read_message(char* type);
   // Notes a failure of the conversation itself: the connection cannot be used any more.
