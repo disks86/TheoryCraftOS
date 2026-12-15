@@ -56,9 +56,9 @@ class SystemVideoCodecs {
   // to keep every session on the CPU. That path has only been run against a simulated GPU, so a real GPU that does not answer as expected leaves the sessions on the CPU.
   void set_intel_hardware_decode(bool enable) { intel_hardware_ = enable; }
   // The UVD 6 video engine of the Radeon RX Vega M (Kaby Lake-G): with this on, the card gets an AmdUvd6VideoEngine that can be planned and started; off (the default),
-  // it is only named like any other Radeon. Opt-in because the start has never run on a real card (it does not power the engine itself).
+  // it is only named like any other Radeon. The caller turns it on; the start has never run on a real card (it does not power the engine itself).
   void set_amd_uvd6(bool enable) { amd_uvd6_ = enable; }
-  // The Vega M's H.264 encoder (VCE 3.4) along with its decoder; only with set_amd_uvd6(). Opt-in: it has not run on a real card.
+  // The Vega M's H.264 encoder (VCE 3.4) along with its decoder; only with set_amd_uvd6(). It has not run on a real card either; its self-test decides.
   void set_amd_vce3(bool enable) { amd_vce3_ = enable; }
   // The memory the engine driver takes buffers from; by default the OS allocator's DMA pool. (For tests, which have no memory at device addresses.)
   void set_intel_gpu_memory(intel_gt::IGpuMemory* memory) { gpu_memory_override_ = memory; }

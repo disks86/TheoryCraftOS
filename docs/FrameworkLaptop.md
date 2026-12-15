@@ -151,7 +151,7 @@ the desktop uses it yet.
 ## Sensors
 
 The AMD boards keep the ambient light sensor behind AMD's Sensor Fusion Hub; see [AmdSensorFusionHub.md](AmdSensorFusionHub.md)
-(opt-in, `-DTCOS_AMD_SFH=ON`). The Intel boards use the ISH (`-DTCOS_ISH=ON`).
+(`TCOS_AMD_SFH`). The Intel boards use the ISH (`TCOS_ISH`). Both are on by default.
 
 ## USB-C (UCSI)
 

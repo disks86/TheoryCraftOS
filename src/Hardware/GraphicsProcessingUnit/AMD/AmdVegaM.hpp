@@ -52,7 +52,7 @@ namespace hardware {
 // Brings the parts of a Radeon RX Vega M up together, in the order of the Linux amdgpu driver's hw_init of the VI generation: the memory controller and the GART (AmdGmc8),
 // the interrupt handler ring (AmdIh3), the engines' microcode through the SMC (AmdSmu7Ucode), the graphics engine with its compute queues (AmdGfx8, AmdGfx8Compute) and the
 // SDMA engines (AmdSdma3); afterwards the display surface can be taken over (amd_dce11::Display). Each piece is the one tested on its own; this is the glue that gives them
-// memory, firmware files and each other. It is opt-in (TCOS_AMD_VEGAM) because none of it has run on a real card: the pieces were written against simulated hardware, the
+// memory, firmware files and each other. TCOS_AMD_VEGAM (on by default) builds it in. None of it has run on a real card yet: the pieces were written against simulated hardware, the
 // start-up of a card that was left by the firmware but never driven by this OS may differ, and a wrong register on a real GPU can hang the machine.
 //
 // Memory: one block of video memory the CPU reaches through the memory BAR, at a fixed place in the visible part (kRegionOffset), clear of the firmware's framebuffer and of

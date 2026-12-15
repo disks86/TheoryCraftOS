@@ -72,7 +72,8 @@ CpuPowerCaps probe_cpu_power_caps() {
   const CpuidResult one = cpuid(1);
   caps.virtual_machine = one.ecx & (1u << 31);
   if (!caps.intel || vendor.eax < 6) return caps;
-  caps.eist = one.ecx & (1u << 7);
+  // (SpeedStep is driven through registers that came with Nehalem; reading them on a Core 2 or an early Atom is a fault. Those have no topology leaf.)
+  caps.eist = (one.ecx & (1u << 7)) && vendor.eax >= 0xB && cpuid(0xB).ebx != 0;
   caps.mwait = one.ecx & (1u << 3);
   const CpuidResult thermal = cpuid(6);
   caps.always_running_timer = thermal.eax & (1u << 2);
@@ -166,7 +167,7 @@ bool CpuPower::apply() {
     return msr_.write_every_core(kHwpRequest, request);
   }
   // SpeedStep: the ratio to run at, and the bias on every core
-  uint32_t ratio = profile_ == PowerProfile::Performance ? ceiling : profile_ == PowerProfile::Balanced ? (ceiling < max_ratio_ ? ceiling : max_ratio_) : (ceiling < min_ratio_ ? ceiling : min_ratio_);
+  uint32_t ratio = ceiling;
   if (profile_ == PowerProfile::PowerSaver && ceiling > min_ratio_) ratio = min_ratio_;
   if (ratio < min_ratio_) ratio = min_ratio_;
   bool ok = msr_.write_every_core(kPerfCtl, uint64_t{ratio} << 8);

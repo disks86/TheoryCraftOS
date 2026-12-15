@@ -67,7 +67,7 @@
 // The DCN display of Navi and later (DCN 2.0+) is not covered: it needs the display mode library (DML) for every mode, other register sets (HUBP, DPP, MPC, OPTC), and on
 // DCN 2.1 and later the DMCUB microcontroller's firmware.
 //
-// Everything that writes to the card is built only with TCOS_AMD_NATIVE (off by default: none of it has run on a real card). Without it,
+// Everything that writes to the card is built only with TCOS_AMD_NATIVE (on by default; none of it has run on a real card yet). Without it,
 // initialize() fails before touching the GPU, so the GpuPool gives the card the read-only probe (AmdGpuProbe) instead.
 //
 // Not done: the DCE clock (SetDCEClock: the display clock stays as the POST set it), the Polaris memory controller's microcode update

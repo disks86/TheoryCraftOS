@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The AMD Sensor Fusion Hub (see AmdSfhRegisters.hpp for the interface and how sure its numbers are): the PCI binding (memory decoding, bus
+// The AMD Sensor Fusion Hub (see AmdSfhRegisters.hpp for the interface): the PCI binding (memory decoding, bus
 // mastering, legacy interrupt off - the driver polls), the start-up of either generation, one ISensor per sensor the MP2 reports and the driver
 // could enable, added to a SensorHub next to the I2C, ISH and ACPI ones. The ambient light sensor gives lux, the motion sensors the units of
 // ISensor.hpp, a presence sensor 1 or 0.
@@ -44,13 +44,13 @@ class AmdSfhDriver;
 
 class AmdSfhSensor final : public ISensor {
  public:
-  AmdSfhSensor(AmdSfhDriver& driver, const amd_sfh_layout::SensorEntry& entry) : driver_(driver), entry_(entry) {}
+  AmdSfhSensor(AmdSfhDriver& driver, const amd_sfh_layout::SensorEntry& entry, uint8_t id) : driver_(driver), entry_(entry), id_(id) {}
   const char* name() const override;
   bool initialize() override { return true; }
   void shutdown() override {}
   SensorKind kind() const override;
   bool read(SensorReading* out) override;
-  uint8_t sensor_id() const { return entry_.id; }
+  uint8_t sensor_id() const { return id_; }
   AmdSfhSensorType type() const { return entry_.type; }
 
  private:
@@ -60,6 +60,7 @@ class AmdSfhSensor final : public ISensor {
 
   AmdSfhDriver& driver_;
   const amd_sfh_layout::SensorEntry& entry_;
+  const uint8_t id_;            // the MP2's number for it, which depends on the generation
   // The driver's (under its mutex): the 1.0 DMA buffer, and what the last accepted read saw.
   ArrayView<uint32_t> dma_;
   bool enabled_ = false;
@@ -92,7 +93,8 @@ class AmdSfhDriver {
 
   [[nodiscard]] Outcome start(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper, SensorHub* hub);
   // The part after the registers are reachable (tests bring their own). `mapper` maps the 1.1 shared memory.
-  [[nodiscard]] Outcome start_registers(IAmdSfhRegisters& registers, uint16_t device_id, IRegisterMapper& mapper, SensorHub* hub);
+  // `later_mailbox`: a 1.1 hub whose mailbox is where Zen 5 has it.
+  [[nodiscard]] Outcome start_registers(IAmdSfhRegisters& registers, uint16_t device_id, IRegisterMapper& mapper, SensorHub* hub, bool later_mailbox = false);
   // Disables every sensor, takes them out of the hub, frees what the firmware can no longer write to.
   void stop();
   // Disables the sensors (before the machine sleeps); reads fail until resume(). False if the firmware did not confirm all of it.
@@ -129,6 +131,10 @@ class AmdSfhDriver {
   void try_refresh(AmdSfhSensor& sensor);
   void reject() { __atomic_add_fetch(&rejected_, 1, __ATOMIC_RELAXED); }
   void release_buffers(bool firmware_quiet);
+  // Whether the value comes in a mailbox register and not in memory, and its meaning.
+  [[nodiscard]] bool in_register(const AmdSfhSensor& sensor) const;
+  uint32_t c2p(uint32_t n) const { return amd_sfh_layout::c2p(n, later_mailbox_); }
+  uint32_t p2c(uint32_t n) const { return amd_sfh_layout::p2c(n, later_mailbox_); }
 
   allocators::IAllocator& allocator_;
   kernel::Mutex mutex_;
@@ -141,6 +147,7 @@ class AmdSfhDriver {
   AmdSfhGeneration generation_ = AmdSfhGeneration::None;
   Outcome outcome_ = Outcome::NotStarted;
   bool running_ = false;
+  bool later_mailbox_ = false;
   bool suspended_ = false;
   uint32_t firmware_version_ = 0;
   uint32_t rejected_ = 0;

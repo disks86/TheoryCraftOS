@@ -1627,14 +1627,15 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // Video codecs: a device per GPU video engine found (not driven yet: its sessions run on the CPU) and the software codec.
   hardware::SystemVideoCodecs video_codecs(pci, shared_allocator);
 #ifdef TCOS_AMD_VEGAM
-  UniquePointer<hardware::AmdVegaM> vega_m;   // the Radeon RX Vega M's memory controller, engines and display (opt-in, below)
+  UniquePointer<hardware::AmdVegaM> vega_m;   // the Radeon RX Vega M's memory controller, engines and display (below)
   UniquePointer<hardware::PciMsi> vega_msi;   // its MSI, when the machine delivers it
   int32_t vega_io_device = -1;
   uint8_t vega_lit_crtc[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};   // the CRTC light_up() put each hot plug pin's output on (0xFF: none)
   bool vega_msi_working = false;              // the interrupt arrived in the self-test: the desktop loop looks at the ring only when one comes
 #endif
 #ifdef TCOS_AMD_UVD
-  video_codecs.set_amd_uvd6(true);   // the Radeon RX Vega M's UVD 6 engine (opt-in: it has not run on a real card)
+  video_codecs.set_amd_uvd6(true);   // the Radeon RX Vega M's UVD 6 engine, and its encoder: each is used only if its self-test passes (neither has run on a real card)
+  video_codecs.set_amd_vce3(true);
 #endif
   struct PciBarSizer final : hardware::IBarSizer {
     hardware::IPciBus& bus;
@@ -2339,7 +2340,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop::KernelProgramLauncher program_launcher(shared_allocator);      // what the terminals run programs with
 #ifdef TCOS_AMD_NPU
     // The AMD NPU: its firmware from /Linux/lib/firmware/amdnpu is validated and started, and on an XDNA 2 the tile programs are compiled and tried; the assistant then
-    // multiplies on it. Polled, without an interrupt. Opt-in (-DTCOS_AMD_NPU=ON): none of it has run on a real NPU.
+    // multiplies on it. Polled, without an interrupt. None of it has run on a real NPU yet: the test decides (-DTCOS_AMD_NPU=OFF leaves it out).
     if (clock_ok && paging_ok && system_npu.amd_present()) {
       ByteBuffer amd_npu_firmware(shared_allocator), amd_npu_certificate(shared_allocator);   // (the device keeps copies)
       FixedString<48> amd_npu_firmware_name;
@@ -2356,7 +2357,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_INTEL_NPU
     // The Intel NPU: the firmware from /Linux/lib/firmware/intel/vpu is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
     // on the executor runs jobs on it and the desktop loop services it. On Meteor, Arrow and Lunar Lake a test multiplication is compiled and run, and if it is right the assistant
-    // multiplies on the NPU. Opt-in (-DTCOS_INTEL_NPU=ON): none of it has run on a real NPU, and there is no firmware file unless the user puts the linux-firmware one there.
+    // multiplies on the NPU. None of it has run on a real NPU yet: the test decides (-DTCOS_INTEL_NPU=OFF leaves it out). There is no firmware file unless the user puts the linux-firmware one there.
     UniquePointer<hardware::PciMsi> npu_msi;
     int32_t npu_io_device = -1;
     bool npu_msi_working = false;
@@ -2395,8 +2396,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #endif
     // The Wi-Fi adapters on the PCI and USB buses, by their IDs (WifiAdapterCatalog: Intel, Realtek, MediaTek, Qualcomm and Broadcom), listed in the boot log. Only IDs are
-    // read. With -DTCOS_WIFI_CHIPS=ON each one's chip driver is started too (identification, firmware from /firmware, as far as its family goes; nothing joins a network):
-    // opt-in, as none of them has run on a real adapter. The Intel 9000 series is left to its own driver (TCOS_INTEL_WIFI, below).
+    // read. Each one's chip driver is started too (identification, firmware from /firmware, as far as its family goes; nothing joins a network), except those whose values were never
+    // checked against anything (TCOS_WIFI_CHIPS_UNVERIFIED). None of them has run on a real adapter. The Intel 9000 series is left to its own driver (TCOS_INTEL_WIFI, below).
     hardware::DetectedWifiAdapter wifi_adapters[8];
     const uint32_t wifi_adapter_count = hardware::find_wifi_adapters(&pci, &usb, ArrayView<hardware::DetectedWifiAdapter>(wifi_adapters));
 #ifdef TCOS_WIFI_CHIPS
@@ -2410,6 +2411,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           .text(hardware::wifi_bus_name(m.bus)).text(" ").hex(m.vendor_id).text(":").hex(m.device_id).text(", driver family ").text(hardware::wifi_driver_family_name(m.family));
 #ifdef TCOS_WIFI_CHIPS
       if (m.family == hardware::WifiDriverFamily::IwlMvm9000 || !clock_ok || !paging_ok) continue;
+#ifndef TCOS_WIFI_CHIPS_UNVERIFIED
+      if (hardware::wifi_driver_unverified(m.family)) {
+        e.text("; not started: the driver's registers are unverified");
+        continue;
+      }
+#endif
       wifi_chips[i] = UniquePointer<hardware::WifiChipSlot>::make(shared_allocator, shared_allocator);
       if (!wifi_chips[i]) continue;
       hardware::WifiChipSlot::Inputs chip_inputs;
@@ -2433,7 +2440,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #ifdef TCOS_INTEL_WIFI
     // The Intel Wireless-AC 9560 (and the rest of the 9000 series) as a network interface: the firmware from /firmware is started, and the card then scans and joins networks through the
-    // Wi-Fi window; its network stack gets an address (DHCP) whenever it is joined. Opt-in (-DTCOS_INTEL_WIFI=ON): none of it has run on a real card.
+    // Wi-Fi window; its network stack gets an address (DHCP) whenever it is joined. None of it has run on a real card yet.
     UniquePointer<hardware::PciMsi> wifi_msi;                       // the card's MSI, when the machine delivers it
     int32_t wifi_io_device = -1;
     if (clock_ok && paging_ok) {
@@ -2487,7 +2494,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #endif
 #ifdef TCOS_BLUETOOTH
     // The Bluetooth controllers on the USB ports (the Intel one on the Wireless-AC 9560 among them): its firmware, /firmware/ibt-*.sfi (the name without Linux's intel/ directory), is
-    // loaded and the controller brought up. Nothing is scanned, paired or connected. Opt-in (-DTCOS_BLUETOOTH=ON): none of it has run on a real controller.
+    // loaded and the controller brought up. Nothing is scanned, paired or connected. None of it has run on a real controller yet.
     struct BluetoothFirmwareFiles final : hardware::IBluetoothFirmwareSource {
       hardware::FileSystemFirmwareSource files;
       BluetoothFirmwareFiles(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator) : files(file_system, allocator) {}
@@ -2630,7 +2637,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_AMD_VEGAM
     // The Radeon RX Vega M of a Kaby Lake-G machine: the memory controller with its GART, the interrupt ring, the engines' microcode through the SMC, the graphics engine with
     // its compute queues and the SDMA engines (in the order of the Linux driver, before the video engine, which needs the memory controller), and, if the card drives the display
-    // the firmware set up, the OS's own framebuffer in its memory. Opt-in (-DTCOS_AMD_VEGAM=ON): none of it has run on a real card.
+    // the firmware set up, the OS's own framebuffer in its memory. None of it has run on a real card yet.
     if (clock_ok && paging_ok) {
       for (uint32_t i = 0; i < pci.device_count(); ++i) {
         hardware::PciDeviceInfo d;

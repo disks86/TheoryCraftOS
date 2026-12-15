@@ -131,7 +131,7 @@ static void test_speedstep() {
   caps.intel = caps.eist = caps.energy_bias = true;
   CpuPower cpu(msr);
   CHECK(cpu.initialize(caps) && !cpu.uses_hwp() && cpu.speed_control() && cpu.lowest_ratio() == 8 && cpu.highest_ratio() == 38);
-  CHECK(msr.regs[kPerfCtl] == (uint64_t{28} << 8) && msr.regs[kEnergyPerfBias] == 6);              // Balanced: the top of the normal range
+  CHECK(msr.regs[kPerfCtl] == (uint64_t{38} << 8) && msr.regs[kEnergyPerfBias] == 6);              // Balanced: turbo allowed, as with HWP
   CHECK(cpu.set_profile(PowerProfile::Performance) && msr.regs[kPerfCtl] == (uint64_t{38} << 8) && msr.regs[kEnergyPerfBias] == 0);
   CHECK(cpu.set_profile(PowerProfile::PowerSaver) && msr.regs[kPerfCtl] == (uint64_t{8} << 8) && msr.regs[kEnergyPerfBias] == 15);
   cpu.set_profile(PowerProfile::Balanced);
@@ -209,7 +209,17 @@ static void test_thermal() {
   CHECK(m.hottest_millicelsius() == 95000 && m.hottest_source()[0] == 'z' && !m.critical() && m.ceiling_percent() == 100);   // (no limits on this one)
   cpu.temperature = 100000;
   m.poll(42000);
+  m.poll(43000);
+  cpu.temperature = 60000;
+  m.poll(44000);
+  cpu.temperature = 100000;                                                 // (counted anew)
+  m.poll(45000);
+  m.poll(46000);
+  CHECK(!m.critical());
+  m.poll(47000);
   CHECK(m.critical());
+  const ThermalLimits own = CpuThermalSource(nullptr).limits();             // the processor looks after itself
+  CHECK(own.passive_mc == -1 && own.critical_mc == -1);
   // a source that cannot be read is skipped
   FakeActuator act2;
   ThermalManager m2(&act2);

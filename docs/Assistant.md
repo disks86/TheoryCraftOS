@@ -98,7 +98,7 @@ model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) o
 ## Open gaps
 
 - The neural unit: AMD's XDNA 2 (Ryzen AI 300 and Max, [AmdNpu.md](AmdNpu.md)) and Intel's of Meteor, Arrow and Lunar Lake ([IntelNpu.md](IntelNpu.md)) have
-  drivers and compilers, off by default (`TCOS_AMD_NPU`, `TCOS_INTEL_NPU`) because they have run only on simulated NPUs so far. AMD's first NPU and Intel's from
+  drivers and compilers, which have run only on simulated NPUs so far: a test multiplication at the start decides whether they are used. AMD's first NPU and Intel's from
   Panther Lake on are started and read out, but there is no compiler for them. There is no driver for a tensor unit. Such machines use their GPU.
 - The GPU is used through the 3D devices that have storage buffers and compute shaders. With a device that has none (the CPU renderer, for
   one) the model runs on the CPU.

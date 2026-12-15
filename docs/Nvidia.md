@@ -43,7 +43,7 @@ What a chip needs is flagged in `Chip`: `needs_gsp` (Ampere and later), `display
 - Writes in this part: the two registers above, put back, and the I2C/AUX/pad registers that an EDID read drives (as nouveau does when it probes connectors).
 - A GPU that reads all ones (powered down) or a chip nobody knows is left alone.
 
-**With `-DTCOS_NVIDIA_NATIVE=ON` (off by default):** `NvidiaGpu` takes the display over (`NvNativeDisplay`, Tesla to Turing).
+**With `-DTCOS_NVIDIA_NATIVE=ON` (off by default, unlike the other drivers: most registers it writes are from memory of nouveau and were never compared with it, so it is not safe to run unasked):** `NvidiaGpu` takes the display over (`NvNativeDisplay`, Tesla to Turing).
 - Its VRAM comes from `Bar1VramMemory`: the NvFb heap over a 64 MiB window of BAR1 right after the firmware's framebuffer, each object's CPU view a part of that window.
 - This relies on the firmware leaving BAR1 a linear view of VRAM, which is how the GOP framebuffer is reached, so no page tables are needed. Checked only as far as "the GOP framebuffer lies in BAR1's first 256 MiB". **The first thing to verify on a real card.**
 - A failed takeover leaves the firmware's framebuffer in use; `native()->status()` says why.
@@ -618,7 +618,7 @@ drives the HDMI and USB-C ports, or a second card). There is no firmware framebu
 scratch. The GpuPool builds it from the row in `Multi/GpuNativeDrivers.cpp` (vendor 0x10DE, PCI class 0x03) for any adapter that has no driver
 yet; the pool holds a power lease for it, so the GPU stays awake while it exists.
 
-**Off by default.** Everything that writes to the card is inside `#ifdef TCOS_NVIDIA_NATIVE`, as `NvidiaGpu::engage` is. Without the flag
+**Off by default, as not safe yet (registers from memory, unchecked).** Everything that writes to the card is inside `#ifdef TCOS_NVIDIA_NATIVE`, as `NvidiaGpu::engage` is. Without the flag
 `initialize()` fails before mapping or reading anything, the pool releases the GPU and `bind_probes` gives it the read-only probe as before.
 
 ### What it does (`initialize()` with the flag)

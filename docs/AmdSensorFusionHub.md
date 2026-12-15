@@ -18,11 +18,10 @@ shared memory (1.1) when a program reads the sensor, or by `poll()`:
 - a command the firmware does not answer times out after 1.6 s, and start-up stops at the first one;
 - `suspend()` / `resume()` disable and re-enable the sensors; `stop()` disables them and frees only the buffers the firmware can no longer write.
 
-Start-up is behind the CMake option `TCOS_AMD_SFH` (off by default, like the Intel ISH, because it has not run on a real machine yet).
+Start-up is behind the CMake option `TCOS_AMD_SFH`, on by default. It has not run on a real machine yet.
 
-**Not verified.** The register offsets, command and response bit layouts, the 1.1 shared memory layout and the scale factors were written from
-memory of the Linux `amd_sfh` driver, not from AMD documentation. They are all in one table (`namespace amd_sfh_layout`), each marked with how
-sure it is. The host test (`tests/run_host_tests.sh AmdSfhTest`) checks the driver's logic against a model that uses the same table, so it cannot
-catch a wrong number. Not done: interrupts (the driver polls and turns the legacy interrupt off), the 1.1 "rver 1" register placement of later
-parts, the 1.1 lid/tablet-mode (SRA) sensor, ALS colour temperature, and anything that uses the ambient light value (there is no automatic
+**Checked against Linux.** The register offsets, the command and response bits, the sensor numbers, the 1.1 shared memory layout and the scales were compared one
+by one with Linux 6.12's `amd_sfh` driver; they are in one table (`namespace amd_sfh_layout`). The host test (`tests/run_host_tests.sh AmdSfhTest`) has its own
+numbers. Processors of family 1Ah (Zen 5) have the 1.1 mailbox at other addresses. Not done: interrupts (the driver polls and turns the legacy interrupt off), the models whose firmware lists the wrong sensors (two HP Envy x360, corrected by name in Linux),
+the 1.1 lid/tablet-mode (SRA) sensor, ALS colour temperature, and anything that uses the ambient light value (there is no automatic
 brightness yet).

@@ -5,7 +5,7 @@ The UEFI GOP framebuffer is the fallback for every GPU. A vendor class can take 
 | GPU | Status |
 | --- | --- |
 | Intel integrated, Gen9.5 / Gen11 / Xe-LP (`IntelGpu`, `IntelDisplay`, `IntelScanout`) | Native, **not run on real hardware** (host tests against a simulated register file only). |
-| Intel Arc Alchemist (DG2) that is not the boot display (`IntelSecondaryGpu`, `IntelDg2Display`, `IntelSnpsPhy`) | From scratch with `-DTCOS_INTEL_DGPU_NATIVE=ON`, **not run on real hardware** (see below). |
+| Intel Arc Alchemist (DG2) that is not the boot display (`IntelSecondaryGpu`, `IntelDg2Display`, `IntelSnpsPhy`) | From scratch (`TCOS_INTEL_DGPU_NATIVE`, on by default), **not run on real hardware** (see below). |
 | Intel DG1 and Battlemage as a secondary GPU | Refused by `IntelSecondaryGpu` (the read-only probe stays). |
 | Intel DG1, Arc, Meteor Lake and later as the boot display | Firmware framebuffer: their display engine sits elsewhere or is laid out differently. |
 | AMD Raven family, 15D8 / 15DD (`AmdGpu`, `AmdDcn1`, `AmdScanout`) | **Own framebuffer only, not run on real hardware.** No resolution choice of its own: the firmware sets every mode (see below). |
@@ -57,7 +57,7 @@ display of the Polaris family: Polaris 10/11/12 (Radeon RX 460/470/480/5x0 and t
 0x1002, display class, when `amd_gpu_identify` says discrete Polaris, or discrete Vega 10, 12 or 20 (DCE 12, below). Navi and later (DCN 2+) are not covered (see "Why
 not DCN" below).
 
-Everything that writes to the card is behind `TCOS_AMD_NATIVE` (CMake option, off). Without it `initialize()` fails before touching the card and the pool keeps the
+Everything that writes to the card is behind `TCOS_AMD_NATIVE` (CMake option, on by default). Without it `initialize()` fails before touching the card and the pool keeps the
 read-only probe (`AmdGpuProbe`).
 
 | Step | Programmed from scratch | Reused |
@@ -126,7 +126,7 @@ Linux v6.12 (the files were fetched from git.kernel.org and read; nothing below 
 display class, when `IntelGpuProbe::platform_of` says DG1, DG2 or Battlemage; DG1 (display version 12: combo and Dekel PHYs, the DPLL manager) and Battlemage
 (display version 14: C10/C20 PHYs, `intel_cx0_phy.c`) are refused in `initialize()` before anything is touched, so the pool keeps the probe for them.
 
-Everything that writes to the card is behind `TCOS_INTEL_DGPU_NATIVE` (CMake option, off). Without it `initialize()` fails at once.
+Everything that writes to the card is behind `TCOS_INTEL_DGPU_NATIVE` (CMake option, on by default). Without it `initialize()` fails at once.
 
 | Step | Programmed | i915 source | Confidence |
 |---|---|---|---|

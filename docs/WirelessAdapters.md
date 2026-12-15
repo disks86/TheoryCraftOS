@@ -27,7 +27,7 @@ Firmware files go in `/firmware` under the relative names linux-firmware uses, s
 
 | Family | Chips | How far `start()` gets |
 | --- | --- | --- |
-| Intel 9000 (iwlwifi mvm) | 9260, 9461/9462, 9560 | Full driver (`IwlWirelessInterface`, `-DTCOS_INTEL_WIFI=ON`) |
+| Intel 9000 (iwlwifi mvm) | 9260, 9461/9462, 9560 | Full driver (`IwlWirelessInterface`, `TCOS_INTEL_WIFI`) |
 | Intel 7000/8000, 22000, AX210, BE200 | 7260–3168, 8260/8265, AX200/AX201, AX210/AX211/AX411, BE200/BE201 | Identified, firmware named (iwl-drv.c rules) and checked; boot not written |
 | Realtek rtw88 | 8822CE/BE, 8821CE, 8723DE (+USB) | Power-on sequence, eFuse and MAC address, firmware checked; 8723D downloads its firmware; H2C commands and the DDMA download not written |
 | Realtek rtw89 | 8852AE/BE/CE, 8851BE, 8922AE | Identified, multi-firmware file parsed and checked; power-on and download not written |
@@ -43,9 +43,11 @@ Firmware files go in `/firmware` under the relative names linux-firmware uses, s
 
 ## At boot
 
-Every boot lists the adapters it finds in the boot log. This reads IDs only. With `-DTCOS_WIFI_CHIPS=ON`, each listed adapter's chip driver is also started
-and the outcome is logged. That switch is off by default because none of these drivers has run on real hardware. The Intel 9000 series is left to
-`TCOS_INTEL_WIFI`.
+Every boot lists the adapters it finds in the boot log, then starts each one's chip driver and logs the outcome (`TCOS_WIFI_CHIPS`, on by default; none of
+these drivers has run on real hardware). The Intel 9000 series is left to `TCOS_INTEL_WIFI`.
+
+Realtek rtw88 and MediaTek MT7921/MT7922 are listed but not started (`wifi_driver_unverified`): their registers, and Realtek's power sequences, which switch
+supplies inside the chip, were written from memory of the Linux drivers and have not been compared with them. `-DTCOS_WIFI_CHIPS_UNVERIFIED=ON` starts them too.
 
 ## Tests
 
