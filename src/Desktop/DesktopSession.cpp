@@ -39,6 +39,7 @@ const KindName kKinds[] = {
     {Desktop::kAppCalendar, "calendar"},
     {Desktop::kAppTodo, "todo"},
     {Desktop::kAppAppManager, "appman"},
+    {Desktop::kAppAssistant, "assistant"},
     {Desktop::kAppWriter, "writer"},
     {Desktop::kAppPresenter, "presenter"},
     {Desktop::kAppTransfer, "transfer"},
@@ -343,6 +344,7 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     case kAppTransfer: return open_transfer_client(into);   // (not connected: a server is only reached when the user asks for it)
     case kAppRemote: return open_remote_desktop(into);      // (not connected either)
     case kAppAppManager: return open_app_manager(into);
+    case kAppAssistant: return open_assistant(into);
     case kAppMedia:   // (the file is not played again: the window just comes back)
       open_media_player(into);
       return &media_player_;

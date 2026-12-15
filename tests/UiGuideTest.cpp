@@ -31,6 +31,7 @@
 #include "UiGuide/Shell.inc"
 #include "UiGuide/Vpn.inc"
 #include "UiGuide/Battery.inc"
+#include "UiGuide/Assistant.inc"
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the report of the checks that failed before it
@@ -44,6 +45,7 @@ int main() {
   ui_guide_shell();
   ui_guide_vpn();
   ui_guide_battery();
+  ui_guide_assistant();
   if (g_failed) {
     printf("UiGuideTest: %d checks FAILED\n", g_failed);
     return 1;

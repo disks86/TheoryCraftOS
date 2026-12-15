@@ -47,6 +47,7 @@
 #include "Desktop/Calendar.hpp"
 #include "Desktop/CalendarStore.hpp"
 #include "Desktop/AppManager.hpp"
+#include "Desktop/AssistantWindow.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
 #include "Desktop/TransferClient.hpp"
@@ -115,7 +116,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -302,6 +303,12 @@ class Desktop {
   // Opens the App Manager (the AppImage package manager; one window: a second call shows the one that is open).
   AppManager* open_app_manager(gui::TabFrame* into = nullptr);
   AppManager& app_manager() { return app_manager_; }
+  // What the assistant computes with and reaches the network through (docs/Assistant.md); the desktop adds the file system and the applications it may open.
+  // Set it before the file system. Everything in it must outlive the desktop.
+  void set_assistant_host(const ai::AssistantHost& host) { assistant_host_ = host; }
+  // Opens the assistant (there is one: a model fills the memory of most machines), or brings it to the front.
+  AssistantWindow* open_assistant(gui::TabFrame* into = nullptr);
+  AssistantWindow& assistant() { return assistant_; }
   uint32_t todo_count() const;
   // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
   TransferClient* open_transfer_client(gui::TabFrame* into = nullptr);
@@ -482,6 +489,9 @@ class Desktop {
   static void on_transfer_client(void* self, gui::Control&);
   static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
+  static void on_assistant(void* self, gui::Control&);
+  // Runs the Start menu's entry of that name (any case), for the assistant. False: there is none; *result says which there are.
+  static bool open_by_name(void* self, StringView name, String* result);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -647,6 +657,8 @@ class Desktop {
   appman::INetwork* appman_network_ = nullptr;
   appman::ISetupHost* appman_setup_ = nullptr;
   AppManager app_manager_;
+  ai::AssistantHost assistant_host_;
+  AssistantWindow assistant_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;
   gui::MessageDialog display_confirm_dialog_;   // "keep these display settings?"

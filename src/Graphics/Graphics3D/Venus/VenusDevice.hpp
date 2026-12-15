@@ -72,6 +72,7 @@ struct VenusMemory {
 
 class VenusDevice final : public IGraphicsDevice {
  public:
+  static constexpr uint64_t kStageBlockBytes = 2u << 20;   // the most stage_write() takes at once
   // `screen` shows presented images (the virtio-gpu's own 2D screen); `account`, when given, is told of the memory the device's objects take and give back (the
   // virtio-gpu's video memory figure), with `account_context`.
   using MemoryAccount = void (*)(void* context, int64_t bytes);
@@ -131,7 +132,8 @@ class VenusDevice final : public IGraphicsDevice {
   VkDevice device() const { return ctx_.device(); }
   allocators::IAllocator& allocator() { return allocator_; }
   // Host-visible memory of `size` bytes as a buffer of `usage` (mapped; zeroed). False when the host is out of memory or the window is full.
-  [[nodiscard]] bool make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemory* out);
+  // `gpu_only`: the GPU's own memory, which is not mapped (kBufferGpuOnly; its contents are undefined); else memory of the host's, mapped and zeroed.
+  [[nodiscard]] bool make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemory* out, bool gpu_only = false);
   void free_memory(VenusMemory* m);
   // One-off work on the queue (copies to and from images): records with `record`, submits, waits. False if anything failed.
   template <class F>
@@ -279,6 +281,8 @@ class VenusDevice final : public IGraphicsDevice {
   VenusSlot* make_slot_locked();   // (another slot, free; nullptr when there are kMaxSlots or the host refuses)
   void slot_done_locked(VenusSlot& slot);   // (the GPU is through with what the slot submitted: its command buffers reset, what it retired let go of)
   void copy_staged(VkCommandBuffer cb, uint64_t serial);
+  void record_staged_locked(VkCommandBuffer cb);
+  void release_staged_locked(uint64_t serial);
   // Which submits the host's GPU is through with, without asking the host. A question about a fence is a round trip through the host's ring, and a game's
   // few thousand submits a second each cost one. So every submit ends by writing its number into a word of memory the host and the kernel share
   // (feedback_, as Mesa's Venus driver does for its fences), and the kernel reads the word. `executed`: the submit's commands have run - what they wrote can
@@ -369,7 +373,6 @@ class VenusDevice final : public IGraphicsDevice {
   // Buffer writes that wait to be copied in (stage_write), oldest first, and the staging memory their bytes are in: blocks filled from the start, a block
   // used again when no write in it waits and the last submit that copied from it has run.
   static constexpr uint32_t kStageBlocks = 16;
-  static constexpr uint64_t kStageBlockBytes = 2u << 20;
   struct StageBlock {
     VenusMemory memory;
     uint64_t filled = 0;

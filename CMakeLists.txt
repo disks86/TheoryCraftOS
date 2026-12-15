@@ -969,6 +969,35 @@ add_executable(BOOTX64
   src/Desktop/VpnProfileDialog.cpp
   src/Desktop/VpnConnections.cpp
   src/Desktop/AppManager.cpp
+  src/Desktop/AssistantWindow.cpp
+  src/Desktop/ChatView.cpp
+  src/SystemAssistant.cpp
+  src/Ai/Assistant.cpp
+  src/Ai/Chat.cpp
+  src/Ai/ChatStore.cpp
+  src/Ai/Compute.cpp
+  src/Ai/CpuTensorDevice.cpp
+  src/Ai/Engine.cpp
+  src/Ai/Gguf.cpp
+  src/Ai/GpuShaders.cpp
+  src/Ai/GpuTensorDevice.cpp
+  src/Ai/HttpModelNetwork.cpp
+  src/Ai/ModelCatalog.cpp
+  src/Ai/ModelDownload.cpp
+  src/Ai/ModelName.cpp
+  src/Ai/ModelShape.cpp
+  src/Ai/ModelStore.cpp
+  src/Ai/NpuTensorDevice.cpp
+  src/Ai/Sampler.cpp
+  src/Ai/Template.cpp
+  src/Ai/TensorType.cpp
+  src/Ai/Tokenizer.cpp
+  src/Ai/Tools.cpp
+  src/Ai/Value.cpp
+  src/Ai/VectorMath.cpp
+  src/Ai/VectorMathAvx2.cpp
+  src/Ai/WeightStore.cpp
+  src/Ai/WorkerPool.cpp
   src/Desktop/AppMan/AppManCatalog.cpp
   src/Desktop/AppMan/AppManInstaller.cpp
   src/Desktop/AppMan/InstallFiles.cpp
@@ -1725,6 +1754,15 @@ file(GLOB TCOS_CODEC_SOURCES CONFIGURE_DEPENDS
 set_source_files_properties(${TCOS_CODEC_SOURCES} PROPERTIES COMPILE_OPTIONS "${TCOS_CODEC_OPT_FLAG}")
 message(STATUS "Media codec optimization: ${TCOS_CODEC_OPT_FLAG}")
 
+# The assistant's arithmetic (docs/Assistant.md). Matrix products are nearly all the work a model is; the AVX2 version is called only on processors that
+# have it, by threads whose wide registers the kernel keeps. (Windows' calling convention does not keep the stack aligned to 32 bytes, and GCC would use
+# aligned moves there all the same: the assembler makes unaligned ones of them, which cost the same.)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/Ai/VectorMath.cpp ${CMAKE_SOURCE_DIR}/src/Ai/TensorType.cpp ${CMAKE_SOURCE_DIR}/src/Ai/CpuTensorDevice.cpp
+  ${CMAKE_SOURCE_DIR}/src/Ai/NpuTensorDevice.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+if(TCOS_ARCH STREQUAL "x86_64")
+  set_source_files_properties(${CMAKE_SOURCE_DIR}/src/Ai/VectorMathAvx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-Wa,-muse-unaligned-vector-move")
+endif()
+
 option(TCOS_USERMODE_DEMO "Run two small programs in ring 3 at boot (x86-64)" OFF)
 option(TCOS_USERMODE_DEMO_PAIR "With TCOS_USERMODE_DEMO_PROGRAM: also run it twice at the same time, as \"server\" and \"client\"" OFF)
 if(TCOS_USERMODE_DEMO)
@@ -2070,6 +2108,13 @@ endif()
 set(TCOS_APPMAN_SELFTEST "" CACHE STRING "An AppImage of AppMan's catalog for the kernel to install when it is up (tests/appman_qemu.sh)")
 if(TCOS_APPMAN_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_APPMAN_SELFTEST=\"${TCOS_APPMAN_SELFTEST}\"")
+endif()
+set(TCOS_ASSISTANT_SELFTEST "" CACHE STRING "A model (smollm2:135m) for the Assistant to fetch and ask two questions when the kernel is up (tests/assistant_qemu.sh)")
+option(TCOS_ASSISTANT_SELFTEST_CPU "With TCOS_ASSISTANT_SELFTEST: use only the processor" OFF)
+set(TCOS_ASSISTANT_SELFTEST_MEMORY 0 CACHE STRING "With TCOS_ASSISTANT_SELFTEST: how many MB of the device's memory the model may take (less than it has: it is streamed); 0: automatic")
+if(TCOS_ASSISTANT_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_ASSISTANT_SELFTEST=\"${TCOS_ASSISTANT_SELFTEST}\"" "TCOS_ASSISTANT_SELFTEST_MEMORY=${TCOS_ASSISTANT_SELFTEST_MEMORY}"
+    "TCOS_ASSISTANT_SELFTEST_CPU=$<BOOL:${TCOS_ASSISTANT_SELFTEST_CPU}>")
 endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)

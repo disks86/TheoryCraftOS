@@ -1,0 +1,388 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+// Host-side tests for the assistant's service (src/Ai/Assistant.hpp) with real threads, and for what it is made of: taking answers apart (AnswerReader), writing
+// prompts (PromptWriter), the tools and their limits (ToolBox), the files it keeps (ChatStore). The model is a scripted one (tests/AiTestModel.hpp). The window
+// on top of it is tested without threads in tests/UiGuide/Assistant.inc. Also run under ThreadSanitizer.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "Ai/Assistant.hpp"
+#include "AiTestModel.hpp"
+#include "FileSystem/Ram/RamFileSystem.hpp"
+#include "FileSystem/SystemLayout.hpp"
+
+using namespace ai;
+using filesystem::Status;
+
+static int g_failed = 0, g_checks = 0;
+#define CHECK(...) do { ++g_checks; if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
+
+struct TestAllocator final : allocators::IAllocator {
+  int64_t live = 0;
+  int64_t left = -1;      // allocations until they fail (-1: never)
+  void* allocate(uint64_t size) override { return allocate_aligned(size, 64); }
+  void* allocate_aligned(uint64_t size, uint64_t alignment) override {
+    if (left == 0) return nullptr;
+    if (left > 0) --left;
+    const uint64_t a = alignment < 64 ? 64 : alignment;
+    if (size > (uint64_t{1} << 32)) return nullptr;
+    void* p = aligned_alloc(a, (size + a - 1) & ~(a - 1));
+    if (p) __atomic_fetch_add(&live, 1, __ATOMIC_RELAXED);
+    return p;
+  }
+  void deallocate(void* p) override {
+    if (p) __atomic_fetch_sub(&live, 1, __ATOMIC_RELAXED);
+    free(p);
+  }
+};
+static TestAllocator g_pool;
+// (tests/HostThreads.cpp leaves the records of detached threads behind. What the code under test takes is counted in g_pool.)
+extern "C" const char* __lsan_default_suppressions() { return "leak:kernel::spawn"; }
+
+static void put(filesystem::IFileSystem& fs, const char* path, const std::string& bytes) {
+  UniquePointer<filesystem::IFile> f;
+  uint64_t done = 0;
+  CHECK(fs.open_file(path, filesystem::OpenMode::CreateTruncate, &f) == Status::Ok && f->write(0, ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()), &done) == Status::Ok &&
+        done == bytes.size());
+}
+static std::string get(filesystem::IFileSystem& fs, const char* path) {
+  UniquePointer<filesystem::IFile> f;
+  if (fs.open_file(path, filesystem::OpenMode::Read, &f) != Status::Ok) return "(none)";
+  std::string out(f->size(), 0);
+  uint64_t done = 0;
+  if (f->read(0, ByteView(reinterpret_cast<uint8_t*>(out.data()), out.size()), &done) != Status::Ok || done != out.size()) return "(unreadable)";
+  return out;
+}
+
+// --- AnswerReader -------------------------------------------------------------
+
+struct Answer {
+  std::string text, thinking, calls;
+};
+static Answer take(StringView answer, uint64_t step, bool tools = true, bool thinking = false) {
+  ChatMessage m(g_pool);
+  AnswerReader reader(g_pool, m, tools, thinking);
+  for (uint64_t at = 0; at < answer.size(); at += step) CHECK(reader.add(answer.substr(at, answer.size() - at < step ? answer.size() - at : step)));
+  CHECK(reader.finish());
+  Answer out{m.text.c_str(), m.thinking.c_str(), ""};
+  for (const ToolCall& c : m.calls.view()) {
+    String json(g_pool);
+    CHECK(write_json(c.arguments, JsonStyle{}, &json));
+    out.calls += std::string(c.name.c_str()) + json.c_str() + ";";
+  }
+  return out;
+}
+static void expect(int line, StringView answer, const char* text, const char* thinking, const char* calls, bool tools = true, bool in_thought = false) {
+  ++g_checks;
+  for (uint64_t step = 1; step <= answer.size() + 1; ++step) {      // (however the pieces fall)
+    const Answer a = take(answer, step, tools, in_thought);
+    if (a.text == text && a.thinking == thinking && a.calls == calls) continue;
+    printf("FAILED line %d, in pieces of %llu: text [%s] thinking [%s] calls [%s]\n", line, static_cast<unsigned long long>(step), a.text.c_str(), a.thinking.c_str(), a.calls.c_str());
+    ++g_failed;
+    return;
+  }
+}
+
+static void test_answers() {
+  expect(__LINE__, "Plain text. \xC3\xA9\xE2\x82\xAC", "Plain text. \xC3\xA9\xE2\x82\xAC", "", "");
+  expect(__LINE__, "a < b and <b>bold</b> <tool", "a < b and <b>bold</b> <tool", "", "");
+  expect(__LINE__, "<think>\nHm.\n</think>\n\nYes.", "Yes.", "Hm.", "");
+  expect(__LINE__, "Hm.</think>Yes.", "Yes.", "Hm.", "", true, true);
+  expect(__LINE__, "<think>never ends", "", "never ends", "");
+  expect(__LINE__, "<tool_call>\n{\"name\": \"f\", \"arguments\": {\"x\": 1}}\n</tool_call>\n<tool_call>{\"name\": \"g\", \"arguments\": {}}</tool_call>", "", "", "f{\"x\":1};g{};");
+  expect(__LINE__, "Wait. <tool_call>{\"name\": \"f\", \"arguments\": {\"s\": \"</tool\"}}</tool_call>", "Wait.", "", "f{\"s\":\"</tool\"};");
+  expect(__LINE__, "<|tool_call|>[{\"name\": \"f\", \"arguments\": {\"x\": [1, 2]}}]", "", "", "f{\"x\":[1,2]};");
+  expect(__LINE__, "[TOOL_CALLS][{\"name\": \"f\", \"arguments\": {}}, {\"name\": \"g\", \"arguments\": {\"y\": null}}]", "", "", "f{};g{\"y\":null};");
+  expect(__LINE__, "{\"name\": \"f\", \"parameters\": {\"x\": \"1\"}}", "", "", "f{\"x\":\"1\"};");
+  expect(__LINE__, "{\"name\": \"f\", \"parameters\": {}}", "{\"name\": \"f\", \"parameters\": {}}", "", "", false);      // (no tools were offered)
+  expect(__LINE__, "{\"a\": 1}", "{\"a\": 1}", "", "");
+  CHECK(AnswerReader::knows("<tool_call>") && AnswerReader::knows("<think>") && !AnswerReader::knows("<|im_end|>"));
+  // Anything at all: no crash, no text that is not UTF-8 where it was before, and the same whatever the pieces.
+  std::mt19937 random(3);
+  const char* parts[] = {"<tool_call>", "</tool_call>", "<think>", "</think>", "{\"name\":", "\"f\"", ",\"arguments\":", "{}", "}", "[", "]", "<|tool_call|>", "[TOOL_CALLS]", " x ", "\n", "<", "\xC3\xA9", "\\"};
+  for (int i = 0; i < 3000; ++i) {
+    std::string s;
+    for (uint32_t n = random() % 9; n > 0; --n) s += parts[random() % (sizeof(parts) / sizeof(parts[0]))];
+    const Answer whole = take(StringView(s.data(), s.size()), s.size() + 1), bytes = take(StringView(s.data(), s.size()), 1);
+    if (whole.text != bytes.text || whole.thinking != bytes.thinking || whole.calls != bytes.calls) {
+      printf("FAILED: pieces matter in [%s]: [%s] [%s]\n", s.c_str(), whole.text.c_str(), bytes.text.c_str());
+      ++g_failed;
+      break;
+    }
+  }
+}
+
+// --- Tools --------------------------------------------------------------------
+
+struct PageNetwork final : IModelNetwork {
+  std::string body = "<html><head><title>T</title><style>p{}</style></head><body><p>One &amp; two</p><script>bad()</script><p>three</p></body></html>";
+  uint32_t status = 200;
+  bool fetch(StringView, StringView, uint64_t, String* out, uint32_t* s) override { return *s = status, out->assign(StringView(body.data(), body.size())); }
+  bool download(StringView, uint64_t, uint64_t*, Sink, void*, const bool*) override { return false; }
+  StringView last_error() const override { return "gone"; }
+};
+
+static void test_tools() {
+  const auto value = [](const char* expression) {
+    double v = 0;
+    return calculate(expression, &v) ? v : NAN;
+  };
+  CHECK(value("1+2*3") == 7 && value("(1+2)*3") == 9 && value("2^3^2") == 512 && value("-2^2") == -4 && value("10 % 4") == 2 && value("1e3/4") == 250 && value("7-2-1") == 4);
+  CHECK(value("floor(-1.5)") == -2 && value("ceil(-1.5)") == -1 && value("ceil(1.2)") == 2 && value("round(2.5)") == 3 && value("floor(3)") == 3 && value("abs(-4)") == 4 && value("sqrt(2)^2") > 1.9999999 && value("sqrt(2)^2") < 2.0000001);
+  CHECK(fabs(value("sin(pi/6)") - 0.5) < 1e-9);
+  CHECK(fabs(value("ln(e)") - 1) < 1e-9);
+  CHECK( fabs(value("log(1000)") - 3) < 1e-9);
+  CHECK( value("floor(1e300)") == value("1e300"));
+  for (const char* bad : {"", "1+", "(1", "1)", "1/0", "sqrt(-1)", "foo(1)", "1 2", "system('x')", "--", "5 % 0"}) CHECK(isnan(value(bad)));
+  std::string deep(100000, '(');
+  double v;
+  CHECK(!calculate(StringView(deep.data(), deep.size()), &v));
+  String path(g_pool);
+  CHECK(clean_path("~/notes.txt", &path) && path == "/Desktop/notes.txt" && clean_path("/Desktop//a/./b", &path) && path == "/Desktop/a/b" && !clean_path("/Desktop/../AppStore", &path) && !clean_path("..", &path));
+  String text(g_pool);
+  const PageNetwork sample;
+  CHECK(page_text(StringView(sample.body.data(), sample.body.size()), 1000, &text) && text.view().contains("One & two") && text.view().contains("three") && !text.view().contains("bad") && !text.view().contains("p{}"));
+
+  filesystem::RamFileSystem fs(g_pool);
+  for (const char* f : {"/Desktop", "/Desktop/Documents", "/AppStore", "/Windows"}) CHECK(fs.create_directory(f) == Status::Ok);
+  put(fs, "/Desktop/Documents/notes.txt", "one\ntwo\nthree\n");
+  put(fs, "/AppStore/secret", "keys");
+  PageNetwork net;
+  ToolHost host;
+  host.files = &fs, host.network = &net;
+  ToolBox box(g_pool, host);
+  ToolChoice everything;
+  everything.web = true;
+  const Value all = box.definitions(everything), none = box.definitions(ToolChoice{false, false, false});
+  CHECK(all.is_array() && all.size() > none.size() && none.size() > 0);
+  bool clock = false;
+  for (uint64_t i = 0; i < all.size(); ++i) clock |= all.at(i).get("function").get("name").as_text() == "get_time";
+  CHECK(!clock);      // (there is no clock here, so the tool is not offered)
+  const auto ask = [&](const ToolChoice& c, const char* name, const char* arguments) {
+    String q(g_pool);
+    const ToolBox::Ask a = box.check(c, name, parse_json(g_pool, arguments), &q);
+    CHECK((a == ToolBox::Ask::No) == q.empty());
+    return a;
+  };
+  using Ask = ToolBox::Ask;
+  CHECK(ask(everything, "calculate", "{\"expression\": \"1\"}") == Ask::No && ask(everything, "read_file", "{\"path\": \"/Desktop/Documents/notes.txt\"}") == Ask::No);
+  CHECK(ask(everything, "write_file", "{\"path\": \"/Desktop/a\", \"content\": \"x\"}") == Ask::Yes && ask(everything, "read_web_page", "{\"url\": \"https://example.com\"}") == Ask::Yes);
+  CHECK(ask(ToolChoice{}, "read_web_page", "{\"url\": \"https://example.com\"}") == Ask::Refused && ask(everything, "no_such_tool", "{}") == Ask::Refused);
+  CHECK(ask(ToolChoice{false, true, true}, "read_file", "{\"path\": \"/Desktop/Documents/notes.txt\"}") == Ask::Refused);
+  // Outside the user's own folder it is never done without asking, and what would break the system or other applications is not done at all.
+  CHECK(ask(everything, "read_file", "{\"path\": \"/AppStore/secret\"}") != Ask::No && ask(everything, "write_file", "{\"path\": \"/Windows/x\", \"content\": \"x\"}") != Ask::No);
+  CHECK(ask(everything, "read_file", "{\"path\": \"/Desktop/../AppStore/secret\"}") == Ask::Refused && ask(everything, "read_file", "{}") == Ask::Refused && ask(everything, "read_file", "[1]") == Ask::Refused);
+  const auto run = [&](const char* name, const char* arguments, bool works = true) {
+    String r(g_pool);
+    CHECK(box.run(name, parse_json(g_pool, arguments), nullptr, &r) == works && !r.empty());
+    return std::string(r.c_str());
+  };
+  CHECK(run("read_file", "{\"path\": \"/Desktop/Documents/notes.txt\"}").find("one\ntwo\nthree") != std::string::npos);
+  CHECK(run("list_folder", "{\"path\": \"/Desktop/Documents\"}").find("notes.txt") != std::string::npos);
+  CHECK(run("find_files", "{\"folder\": \"/Desktop\", \"name\": \"NOTE\"}").find("/Desktop/Documents/notes.txt") != std::string::npos);
+  (void)run("write_file", "{\"path\": \"/Desktop/new.txt\", \"content\": \"abc\"}");
+  CHECK(get(fs, "/Desktop/new.txt") == "abc");
+  (void)run("read_file", "{\"path\": \"/Desktop/none\"}", false), (void)run("read_file", "{\"path\": \"/Desktop/Documents\"}", false), (void)run("calculate", "{\"expression\": \"1/0\"}", false);
+  CHECK(run("read_web_page", "{\"url\": \"https://example.com\"}").find("One & two") != std::string::npos);
+  net.status = 404;
+  (void)run("read_web_page", "{\"url\": \"https://example.com\"}", false);
+  // A long file does not push everything else out of what the model can remember.
+  put(fs, "/Desktop/long.txt", std::string(1 << 20, 'x'));
+  box.set_max_result(2000);
+  CHECK(run("read_file", "{\"path\": \"/Desktop/long.txt\"}").size() < 2400);
+}
+
+// --- The service ----------------------------------------------------------------
+
+struct Machine {
+  filesystem::RamFileSystem files{g_pool};
+  PageNetwork pages;
+  uint32_t changes = 0, released = 0;
+  static bool hardware(void*, ComputeHardware* out) {
+    out->processors = 3, out->free_memory = uint64_t{1} << 30;
+    return true;
+  }
+  AssistantHost host() {
+    AssistantHost h;
+    h.files = h.tools.files = &files;
+    h.tools.network = &pages;
+    h.context = h.changed_context = this;
+    h.hardware = &hardware;
+    h.release_hardware = [](void* self) { __atomic_fetch_add(&static_cast<Machine*>(self)->released, 1u, __ATOMIC_RELAXED); };
+    h.changed = [](void* self) { __atomic_fetch_add(&static_cast<Machine*>(self)->changes, 1u, __ATOMIC_RELAXED); };
+    h.seconds = [](void*) { return uint64_t{1797327000}; };
+    return h;
+  }
+};
+
+template <class F>
+static bool wait(Assistant& a, F&& done) {
+  for (int i = 0; i < 60000; ++i) {
+    AssistantStatus s(g_pool);
+    if (!a.status(&s)) return false;
+    if (done(s)) return true;
+    usleep(5000);
+  }
+  return false;
+}
+static bool idle(const AssistantStatus& s) { return !s.busy; }
+static std::string last(Assistant& a) {
+  std::string out;
+  a.with_messages([&](ConversationView all) {
+    if (!all.empty()) out = all[all.size() - 1]->text.c_str();
+  });
+  return out;
+}
+
+static void test_service() {
+  Machine machine;
+  for (const char* f : {"/Desktop", "/Desktop/Documents", "/AppStore"}) CHECK(machine.files.create_directory(f) == Status::Ok);
+  put(machine.files, "/Desktop/m.gguf", ai_test::scripted_model());
+  uint64_t first_chat = 0;
+  {
+    Assistant a(g_pool, machine.host());
+    a.start();
+    CHECK(!a.send("Hello") && !a.retry());      // (no model)
+    CHECK(a.import_file("/Desktop/m.gguf") && wait(a, [](const AssistantStatus& s) { return s.download.empty() && !s.busy && s.models_serial > 0 && !s.download_result.empty(); }));
+    CHECK(wait(a, [](const AssistantStatus& s) { return !s.busy && !s.model.empty(); }));
+    CHECK(a.send("Hello") && wait(a, idle) && last(a) == "Hello there, how are **you**?" && !a.send("") && __atomic_load_n(&machine.changes, __ATOMIC_RELAXED) > 3);
+    // An answer that would never end: stopped, marked as broken off, and the next one is fine.
+    CHECK(a.send("forever") && !a.send("now") && wait(a, [](const AssistantStatus& s) { return s.activity == Activity::Answering; }));
+    usleep(30000);
+    a.stop();
+    CHECK(wait(a, idle));
+    a.with_messages([](ConversationView all) { CHECK(!all.empty() && all[all.size() - 1]->failed && all[all.size() - 1]->role == ChatMessage::Role::Assistant); });
+    CHECK(a.send("calc") && wait(a, idle) && last(a) == "The tool has answered.");
+    {      // a model that says nothing: an error in words, and nothing of it is left in the conversation
+      AssistantStatus e(g_pool);
+      uint32_t before = 0;
+      CHECK(a.status(&e));
+      before = e.messages;
+      CHECK(a.send("empty") && wait(a, idle) && a.status(&e) && !e.error.empty() && e.messages == before + 1 && a.send("Hello") && wait(a, idle) && a.status(&e) && e.error.empty());
+    }
+    const auto asking = [](const AssistantStatus& s) { return s.activity == Activity::Asking; };
+    CHECK(a.send("write") && wait(a, asking));
+    a.answer_question(true), a.answer_question(false);      // (only the first counts)
+    CHECK(wait(a, idle) && get(machine.files, "/Desktop/Documents/made.txt") == "made by a model");
+    // The answer that does not end by itself ends where the model's memory does.
+    AssistantSettings s(g_pool);
+    CHECK(a.settings(&s));
+    s.context = 1024;
+    CHECK(a.change_settings(s) && wait(a, idle) && a.send("forever") && wait(a, idle));
+    AssistantStatus now(g_pool);
+    CHECK(a.status(&now) && now.context == 1024 && now.used <= 1024);
+    // A conversation longer than that: the beginning is forgotten, and it goes on.
+    const std::string lines(60, 'w');
+    for (int i = 0; i < 12; ++i) CHECK(a.send(StringView(lines.data(), lines.size())) && wait(a, idle));
+    CHECK(a.status(&now) && now.forgotten > 0 && now.error.empty());
+    CHECK(last(a) == "Hello there, how are **you**?");
+    first_chat = now.chat;
+    // A message that alone is too long is an error in words, not a crash.
+    const std::string huge(5000, 'w');
+    CHECK(a.send(StringView(huge.data(), huge.size())) && wait(a, idle) && a.status(&now) && !now.error.empty());
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    // Everything at once from here, while it answers.
+    CHECK(a.send("forever"));
+    a.open_chat(first_chat), a.unload(), a.delete_chat(first_chat + 100), a.stop();
+    CHECK(a.change_settings(s) && wait(a, [&](const AssistantStatus& t) { return !t.busy && t.chat == first_chat && t.model.empty(); }) && __atomic_load_n(&machine.released, __ATOMIC_RELAXED) > 0);
+    CHECK(a.send("Hello") && wait(a, idle) && last(a) == "Hello there, how are **you**?");      // (loads it again)
+    (void)a.send("forever");      // (and is ended in the middle of an answer)
+  }
+  CHECK(g_pool.live > 0);
+  {
+    // The next session: the settings, the model and the conversations are there.
+    Assistant a(g_pool, machine.host());
+    a.start();
+    AssistantSettings s(g_pool);
+    CHECK(a.settings(&s) && s.context == 1024 && s.model == "local/m");
+    bool found = false;
+    a.with_chats([&](const List<ChatSummary>& chats) {
+      for (const ChatSummary& c : chats.view()) found |= c.number == first_chat && c.title == "Hello";
+    });
+    CHECK(found);
+    a.open_chat(first_chat);
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages > 5; }) && a.send("calc") && wait(a, idle) && last(a) == "The tool has answered.");
+    a.delete_chat(first_chat), a.delete_model("local/m");
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    List<ModelRecord> models(g_pool);
+    List<ModelStore::Unfinished> unfinished(g_pool);
+    CHECK(a.models(&models, &unfinished) && models.count() == 0 && unfinished.count() == 0 && !a.send("Hello"));
+  }
+}
+
+// Files of an earlier session that were damaged: read as far as they make sense, never a crash.
+static void test_damaged_files() {
+  Machine machine;
+  CHECK(machine.files.create_directory("/Desktop") == Status::Ok && machine.files.create_directory("/AppStore") == Status::Ok);
+  put(machine.files, "/Desktop/m.gguf", ai_test::scripted_model());
+  uint64_t number = 0;
+  {
+    Assistant a(g_pool, machine.host());
+    a.start();
+    CHECK(a.import_file("/Desktop/m.gguf") && wait(a, [](const AssistantStatus& s) { return !s.busy && !s.model.empty(); }) && a.send("calc") && wait(a, idle));
+    AssistantStatus s(g_pool);
+    CHECK(a.status(&s));
+    number = s.chat;
+  }
+  // Every file it keeps besides the model.
+  std::vector<std::pair<std::string, std::string>> good = {{filesystem::layout::kAssistantSettings, get(machine.files, filesystem::layout::kAssistantSettings)}};
+  UniquePointer<filesystem::IDirectory> folder;
+  filesystem::DirectoryEntry entry;
+  CHECK(machine.files.open_directory(filesystem::layout::kAssistantChats, &folder) == Status::Ok);
+  while (folder && folder->next(&entry) == Status::Ok) {
+    const std::string path = std::string(filesystem::layout::kAssistantChats) + "/" + entry.name.c_str();
+    good.push_back({path, get(machine.files, path.c_str())});
+  }
+  folder.reset();
+  CHECK(good.size() >= 2 && number != 0);
+  std::mt19937 random(4);
+  uint32_t read_again = 0;
+  for (int i = 0; i < 400; ++i) {
+    for (const auto& file : good) {
+      std::string bytes = file.second;
+      CHECK(!bytes.empty());
+      const uint32_t how = random() % 3;
+      if (how == 0) bytes.resize(random() % bytes.size());
+      else if (how == 1)
+        for (int flips = 0; flips < 3; ++flips) bytes[random() % bytes.size()] ^= static_cast<char>(1u << (random() % 8));
+      put(machine.files, file.first.c_str(), bytes);
+    }
+    ChatStore store(g_pool, machine.files);
+    AssistantSettings settings(g_pool);
+    (void)store.load_settings(&settings);
+    CHECK(settings.context >= ChatStore::kMinContext && settings.context <= ChatStore::kMaxContext);
+    (void)store.load();
+    Conversation messages(g_pool);
+    read_again += store.read(number, &messages);
+  }
+  CHECK(read_again > 100 && read_again < 400);
+}
+
+int main() {
+  test_answers();
+  test_tools();
+  test_service();
+  test_damaged_files();
+  CHECK(g_pool.live == 0);
+  if (g_failed) return printf("AiAssistantTest: %d of %d checks FAILED\n", g_failed, g_checks), 1;
+  printf("AiAssistantTest: all %d checks passed\n", g_checks);
+}

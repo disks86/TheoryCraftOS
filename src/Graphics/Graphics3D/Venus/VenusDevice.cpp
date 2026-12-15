@@ -258,7 +258,7 @@ DeviceInfo VenusDevice::info() const {
 }
 
 // ---- memory ------------------------------------------------------------------------------------------------------------------------------------------
-bool VenusDevice::make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemory* out) {
+bool VenusDevice::make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemory* out, bool gpu_only) {
   *out = VenusMemory{};
   const uint64_t bytes = (size + 4095) & ~uint64_t{4095};
   VkBufferCreateInfo bi = vk_struct<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
@@ -271,7 +271,8 @@ bool VenusDevice::make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemo
   }
   VkMemoryRequirements req{};
   vk().GetBufferMemoryRequirements(device(), out->buffer, &req);
-  const int32_t type = ctx_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+  const int32_t type = gpu_only ? ctx_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)
+                                : ctx_.memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
   VkMemoryAllocateInfo mi = vk_struct<VkMemoryAllocateInfo>(VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
   mi.allocationSize = req.size;
   mi.memoryTypeIndex = static_cast<uint32_t>(type);
@@ -281,9 +282,13 @@ bool VenusDevice::make_memory(uint64_t size, VkBufferUsageFlags usage, VenusMemo
     free_memory(out);
     return false;
   }
-  if (vk().BindBufferMemory(device(), out->buffer, out->memory, 0) != VK_SUCCESS || vk().MapMemory(device(), out->memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map) {
+  if (vk().BindBufferMemory(device(), out->buffer, out->memory, 0) != VK_SUCCESS || (!gpu_only && (vk().MapMemory(device(), out->memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS || !map))) {
     free_memory(out);
     return false;
+  }
+  if (gpu_only) {
+    out->size = bytes;
+    return true;
   }
   out->map = static_cast<uint8_t*>(map);
   out->size = bytes;
@@ -978,7 +983,8 @@ IBuffer* VenusDevice::create_buffer(uint64_t size, uint32_t usage) {
   // (a stream output buffer has a word more than it shows: a binding to its very end is bound one byte longer, VenusCommands::begin_stream_output)
   const uint64_t room = (usage & kBufferStreamOutput) ? size + 4 : size;
   const uint64_t bytes = buffer_block_bytes(room);
-  if (!take_spare_buffer(bytes, &b->memory_) && !make_memory(bytes, u, &b->memory_)) {
+  const bool gpu_only = (usage & kBufferGpuOnly) != 0;
+  if (gpu_only ? !make_memory(room, u, &b->memory_, true) : !take_spare_buffer(bytes, &b->memory_) && !make_memory(bytes, u, &b->memory_)) {
     b->~VenusBuffer();
     allocator_.deallocate(memory);
     return nullptr;
@@ -992,7 +998,7 @@ void VenusDevice::destroy_buffer(IBuffer* buffer) {
   settle();   // (a submit still running may use it)
   VenusBuffer* b = static_cast<VenusBuffer*>(buffer);
   add_video_memory(-static_cast<int64_t>(b->size()));
-  if (!keep_spare_buffer(b->memory_)) free_memory(&b->memory_);   // (idle: settle() waited for every submit and for the staged copies)
+  if (!b->memory_.map || !keep_spare_buffer(b->memory_)) free_memory(&b->memory_);   // (idle: settle() waited for every submit and for the staged copies)
   b->~VenusBuffer();
   allocator_.deallocate(b);
 }
@@ -1031,12 +1037,25 @@ bool VenusDevice::keep_spare_buffer(const VenusMemory& m) {
 ByteView VenusBuffer::map() {
   if (staged_writes()) device_.settle();   // (bytes written to it that still wait to be copied in: with everything else)
   device_.settle_through(used_serial());   // (the CPU's view: after the last submit that reads or writes it - one still running that does not use it goes on)
-  return ByteView(memory_.map, size_);
+  return ByteView(memory_.map, memory_.map ? size_ : 0);
 }
 
 bool VenusBuffer::write(uint64_t offset, ConstByteView bytes, bool whole) {
   (void)whole;
   ByteView range;
+  if (!memory_.map) {
+    // (the GPU's own memory: always through the staging memory, copied in by the next submit - or at once, when the staging memory is full)
+    if (offset > size_ || bytes.size() > size_ - offset) [[unlikely]] return false;
+    while (!bytes.empty()) {
+      const ConstByteView part = bytes.at_most(VenusDevice::kStageBlockBytes);
+      if (!device_.stage_write(*this, offset, part)) {
+        device_.settle();
+        if (!device_.stage_write(*this, offset, part)) [[unlikely]] return false;
+      }
+      offset += part.size(), bytes = bytes.dropped(part.size());
+    }
+    return true;
+  }
   if (!ByteView(memory_.map, size_).try_subview(offset, bytes.size(), &range)) [[unlikely]] return false;
   if (bytes.size() == 0) return true;
   // (in place when nothing still to run uses it: no write of it waits and the last submit that used it has run. Otherwise behind them, without waiting; and
@@ -1106,6 +1125,12 @@ bool VenusDevice::stage_bytes(ConstByteView bytes, StagedWrite w) {
 // The writes that wait, copied in by command buffer `cb`, which runs first in submit `serial`.
 void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
   kernel::ScopedMutex g(staged_lock_);
+  record_staged_locked(cb);
+  release_staged_locked(serial);
+}
+
+// The copies of every write that waits. With the lock of the writes held, as release_staged_locked() after it.
+void VenusDevice::record_staged_locked(VkCommandBuffer cb) {
   uint64_t taken = 0;
   for (const StagedWrite& w : staged_.view()) {
     StageBlock& b = stage_blocks_[w.block];
@@ -1121,17 +1146,12 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
     if (w.buffer) {
       const VkBufferCopy region = {w.from, w.to, w.size};
       vk().CmdCopyBuffer(cb, b.memory.buffer, w.buffer->buffer(), 1, &region);
-      w.buffer->used_by(serial);
-      w.buffer->add_staged_writes(-1);
     } else {
       vk().CmdCopyBufferToImage(cb, b.memory.buffer, w.image, VK_IMAGE_LAYOUT_GENERAL, 1, &w.region);
     }
-    b.serial = serial;
-    --b.waiting;
     ++taken;
   }
   if (taken == 0) return;
-  staged_.clear();
   // (what the copies wrote, before anything in the submit reads it)
   VkMemoryBarrier2 mb = vk_struct<VkMemoryBarrier2>(VK_STRUCTURE_TYPE_MEMORY_BARRIER_2);
   mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT, mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
@@ -1141,21 +1161,35 @@ void VenusDevice::copy_staged(VkCommandBuffer cb, uint64_t serial) {
   vk().CmdPipelineBarrier2(cb, &di);
 }
 
-// With the queue's lock held and nothing pending: every write that waits is copied in, and waited for.
-bool VenusDevice::flush_staged_locked() {
-  {
-    kernel::ScopedMutex g(staged_lock_);
-    if (staged_.count() == 0) return true;
+// The recorded writes wait no longer: their buffers and their staging memory are submit `serial`'s until it has run (0: it has).
+void VenusDevice::release_staged_locked(uint64_t serial) {
+  for (const StagedWrite& w : staged_.view()) {
+    StageBlock& b = stage_blocks_[w.block];
+    if (w.buffer) {
+      w.buffer->used_by(serial);
+      w.buffer->add_staged_writes(-1);
+    }
+    b.serial = serial;
+    --b.waiting;
   }
+  staged_.clear();
+}
+
+// With the queue's lock held and nothing pending: every write that waits is copied in, and waited for. The lock of the writes is held until the copies have
+// run: another thread would take their staging memory for free before that and write over it.
+bool VenusDevice::flush_staged_locked() {
+  kernel::ScopedMutex g(staged_lock_);
+  if (staged_.count() == 0) return true;
   const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
   if (vk().BeginCommandBuffer(once_, &bi) != VK_SUCCESS) [[unlikely]] return false;
-  copy_staged(once_, 0);   // (waited for here: the blocks and the buffers are free of it at once)
+  record_staged_locked(once_);
   bool ok = vk().EndCommandBuffer(once_) == VK_SUCCESS;
   if (ok) {
     VkSubmitInfo si = vk_struct<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
     si.commandBufferCount = 1, si.pCommandBuffers = &once_;
     ok = vk().QueueSubmit(ctx_.queue(), 1, &si, fence_) == VK_SUCCESS && wait_fence(fence_);
   }
+  release_staged_locked(0);
   vk().ResetCommandBuffer(once_, 0);
   return ok;
 }

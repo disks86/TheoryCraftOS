@@ -121,6 +121,13 @@ inline constexpr const char* kStreamRestore = "/AppStore/PipeWire/stream-restore
 inline constexpr const char* kProofingFolder = "/AppStore/Proofing";
 inline constexpr const char* kUserDictionary = "/AppStore/Proofing/user-words.txt";
 
+// The local AI assistant (src/Ai; the "Assistant" application's folder): its settings, the conversations, and the language models it runs, each in a
+// folder of its own (Ai/ModelStore.hpp).
+inline constexpr const char* kAssistantFolder = "/AppStore/Assistant";
+inline constexpr const char* kAssistantSettings = "/AppStore/Assistant/settings.json";
+inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
+inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
+
 // The name the EFI system partition is mounted under (the folder "/EFI").
 inline constexpr const char* kEfiMountName = "EFI";
 
