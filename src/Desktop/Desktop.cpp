@@ -1864,7 +1864,7 @@ void Desktop::open_file(StringView file) {
     if (Spreadsheet* sheet = spreadsheet_for(file)) sheet->open_file(file);
     return;
   }
-  if (WordProcessor::is_document_name(file)) {   // Word, OpenDocument and Rich Text documents open in the word processor
+  if (WordProcessor::is_document_name(file)) {   // Word, OpenDocument, Works and Rich Text documents open in the word processor
     if (WordProcessor* writer = word_processor_for(file)) writer->open_file(file);
     return;
   }

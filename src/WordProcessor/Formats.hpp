@@ -38,6 +38,7 @@ enum class FileFormat : uint8_t {
   Dot,        // Word 97-2003 template (.dot)
   Odt,        // OpenDocument text (.odt)
   Ott,        // OpenDocument text template (.ott)
+  Wps,        // Microsoft Works document (.wps)
   Fodt,       // Flat OpenDocument text (.fodt)
   Rtf,        // Rich Text Format (.rtf)
   Html,       // Web page (.html, .htm)
@@ -61,9 +62,9 @@ bool format_for_name(StringView path, FileFormat* format);
 
 // What the bytes are, whatever the file is called: an RTF file, a compound file (Doc, or Dot if the name says so), a zip archive holding a
 // Word package (Docx; Docm, Dotx, Dotm if the name says so) or an OpenDocument one (Odt, or Ott if the name says so), a flat OpenDocument
-// file, or a web page. Content that has no mark of its own (Markdown, plain text) is what `named` says when that is Markdown, Text
+// file, a Works document, or a web page. Content that has no mark of its own (Markdown, plain text) is what `named` says when that is Markdown, Text
 // otherwise. A name that says one format for bytes of another loses: the content decides. A zip archive or compound file that holds no
-// document, named as a Word or OpenDocument file, is that format (its reader then says InvalidData) rather than text.
+// document, named as a Word, OpenDocument or Works file, is that format (its reader then says InvalidData) rather than text.
 FileFormat detect_format(ConstByteView data, FileFormat named);
 
 // Replaces `out` with the file's content read as `format`. The statuses are those of the format's reader. On failure `out` is an empty

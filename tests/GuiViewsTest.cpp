@@ -5291,6 +5291,7 @@ static void test_word_processor() {
           {"/letter.dot", wp::FileFormat::Dot, StringView("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)},
           {"/letter.odt", wp::FileFormat::Odt, StringView("PK\x03\x04", 4)},
           {"/letter.ott", wp::FileFormat::Ott, StringView("PK\x03\x04", 4)},
+          {"/letter.wps", wp::FileFormat::Wps, StringView("\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)},
           {"/letter.fodt", wp::FileFormat::Fodt, StringView("<?xml", 5)},
           {"/letter.dotx", wp::FileFormat::Dotx, StringView("PK\x03\x04", 4)},
           {"/letter.docm", wp::FileFormat::Docm, StringView("PK\x03\x04", 4)},

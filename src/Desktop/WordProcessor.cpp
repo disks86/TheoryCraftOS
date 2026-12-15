@@ -58,9 +58,10 @@ using wordprocessor::FileFormat;
 // The Open dialog's kinds of file, every document first; the Save As dialog's, one for each format a document is saved in (the first is
 // what a new document is). FileDialog adds a kind's first extension to a name that has none. (FileDialog::kMaxFilters each.)
 const FileDialog::Filter kOpenFilters[] = {
-    {"All Documents", "docx;docm;dotx;dotm;doc;dot;odt;ott;fodt;rtf;html;htm;xhtml;md;markdown;txt"},
+    {"All Documents", "docx;docm;dotx;dotm;doc;dot;odt;ott;fodt;wps;rtf;html;htm;xhtml;md;markdown;txt"},
     {"Word Documents", "docx;docm;dotx;dotm;doc;dot"},
     {"OpenDocument Text", "odt;ott;fodt"},
+    {"Works Documents", "wps"},
     {"Rich Text Documents", "rtf"},
     {"Web Pages", "html;htm;xhtml"},
     {"Markdown", "md;markdown"},
@@ -71,6 +72,7 @@ const FileDialog::Filter kSaveFilters[] = {
     {"Word Document", "docx"},
     {"Word 97-2003 Document", "doc"},
     {"OpenDocument Text", "odt"},
+    {"Works Document", "wps"},
     {"Rich Text Document", "rtf"},
     {"Web Page", "html;htm"},
     {"Markdown", "md"},

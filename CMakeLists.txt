@@ -582,6 +582,7 @@ add_executable(BOOTX64
   src/WordProcessor/Odt.cpp
   src/WordProcessor/Html.cpp
   src/WordProcessor/Markdown.cpp
+  src/WordProcessor/Works.cpp
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
