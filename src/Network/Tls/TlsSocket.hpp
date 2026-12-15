@@ -136,6 +136,10 @@ class TlsSocket final : public ITcpSocket {
   IpAddress remote_ip() const override { return inner_ ? inner_->remote_ip() : IpAddress(); }
   uint16_t remote_port() const override { return inner_ ? inner_->remote_port() : 0; }
 
+  // Ends TLS without a word to the server and gives the connection below back as it is, for a protocol that starts TLS anew on the same line. Records are read
+  // whole and never further, so nothing that comes behind them is lost. Empty when the handshake is not done or something is still to be sent.
+  [[nodiscard]] SharedPointer<ITcpSocket> release_inner();
+
   // TLS details
   bool handshake_complete() const { return state_ == St::Open || state_ == St::Closed; }
   // The TCP connection to the server was made (the handshake started): a failure before that is the network's, not TLS's.

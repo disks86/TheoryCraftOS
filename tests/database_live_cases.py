@@ -206,3 +206,100 @@ def sqlserver(r, pw):
         'CREATE VIEW v AS SELECT a, COUNT(*) AS n FROM child GROUP BY a', 'CREATE SEQUENCE sq AS int START WITH 5', 'CREATE FUNCTION addy(@a int, @b int) RETURNS int AS BEGIN RETURN @a + @b END', 'CREATE TRIGGER trg ON child AFTER INSERT AS BEGIN SET NOCOUNT ON END',
         'CREATE TYPE phone FROM varchar(20) NOT NULL', 'CREATE TYPE tt AS TABLE (x int PRIMARY KEY)', "EXEC sp_addextendedproperty 'MS_Description', 'a child', 'SCHEMA', 'dbo', 'TABLE', 'child'", 'CREATE TABLE temporal (id int PRIMARY KEY, f datetime2 GENERATED ALWAYS AS ROW START, u datetime2 GENERATED ALWAYS AS ROW END, PERIOD FOR SYSTEM_TIME (f, u)) WITH (SYSTEM_VERSIONING = ON)', '.tree shop'],
         ['Table child', 'Foreign Key fk', 'Sales Dept/Table Order \\]x\\]'], never=('AddressSanitizer', 'runtime error', r'^! (?!.*([Ff]ull-text|dm_pal_|does not show the text))'))
+
+
+def oracle(r, pw):
+    u = lambda user='shop', db='FREEPDB1', options='', **k: r.url('oracle', user, db, options, **k)
+    r.case('oracle: users and a place for tables', u('system'), [
+        "CREATE TABLESPACE users DATAFILE '/opt/oracle/oradata/FREE/FREEPDB1/users01.dbf' SIZE 50M AUTOEXTEND ON", f'CREATE USER shop IDENTIFIED BY "{pw}" DEFAULT TABLESPACE users QUOTA UNLIMITED ON users',
+        'GRANT CONNECT, RESOURCE, CREATE VIEW, CREATE MATERIALIZED VIEW TO shop'], [r'connected oracle version=2[36]\..* encrypted=0', '# CREATE TABLESPACE', '# CREATE USER', '# GRANT'])
+    r.case('oracle: only the older check of a password', u('older'), ['SELECT USER FROM dual'], ['^= OLDER$'])
+    r.case('oracle: only the newer check of a password', u('newer'), ['SELECT USER FROM dual'], ['^= NEWER$'])
+    r.case('oracle: wrong password', u(password='wrong'), [], [r'^! connect authentication failed \[28000\] ORA-01017'])
+    r.case('oracle: no such service', u(db='nope'), [], ['^! connect connection failed .*ORA-12514'])
+    r.case('oracle: an administrator', u('sys%20as%20sysdba', 'FREE'), ["SELECT USER, SYS_CONTEXT('USERENV','CON_NAME') FROM dual"], [r'^= SYS\|CDB\$ROOT$'])
+    tls = lambda mode, host='localhost': r.url('oracle', 'shop', 'FREEPDB1', 'sslmode=' + mode, host=host, port='oracle-tls')
+    r.case('oracle: TLS with any certificate', tls('no-verify'), ["SELECT SYS_CONTEXT('USERENV','NETWORK_PROTOCOL'), RPAD(TO_CLOB('x'), 200000, 'y') FROM dual", '.cancel 400 SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c', 'SELECT 2 FROM dual'],
+           ['encrypted=1', r'^= tcps\|xy{1000}', '^! cancelled', '^= 2$'])
+    r.case('oracle: TLS refuses a certificate for another host', tls('require'), [], ['^! connect TLS failed .*for another host'], ca='oracle.pem')
+    r.case('oracle: no TLS where only TLS is', tls('disable'), [], ['^! connect connection lost'])
+    r.case('oracle: numbers, text, dates', u(), [
+        'SELECT 1, -1, 0, 1.5, 0.000001, 1e125, -1e-130, 12345678901234567890123456789012345678, CAST(1.5 AS NUMBER(5,2)), 1/3 FROM dual',
+        'SELECT CAST(1.5 AS BINARY_FLOAT), CAST(0.1 AS BINARY_DOUBLE), BINARY_DOUBLE_INFINITY, BINARY_FLOAT_NAN, CAST(3.25 AS FLOAT), TRUE, CAST(NULL AS BOOLEAN) FROM dual',
+        "SELECT 'Grüße 你好 🙂', CAST('abc' AS CHAR(5)), N'né你', '', CAST('x' AS NCHAR(3)) FROM dual", ".hex SELECT HEXTORAW('00ff10') FROM dual",
+        "SELECT DATE '2024-02-29', DATE '-0044-03-15', TIMESTAMP '2024-01-02 03:04:05.123456789', TIMESTAMP '2024-01-02 03:04:05.5 +02:00', INTERVAL '1-2' YEAR TO MONTH, INTERVAL '-3 04:05:06.789' DAY TO SECOND FROM dual"],
+        [r'^= 1\|-1\|0\|1\.5\|0\.000001\|1E\+125\|-1E-130\|12345678901234567890123456789012345678\|1\.5\|0\.3{40}$', r'^= 1\.5\|0\.1\|Infinity\|NaN\|3\.25\|true\|\\N$', r'^= Grüße 你好 🙂\|abc  \|né你\|\\N\|x  $', '^= 00ff10$',
+         r'^= 2024-02-29 00:00:00\|-0044-03-15 00:00:00\|2024-01-02 03:04:05\.123456789\|2024-01-02 03:04:05\.500000000 \+02:00\|1-02\|-3 04:05:06\.789$'])
+    r.case('oracle: large and odd types', u(), [
+        "SELECT TO_CLOB('short'), RPAD(TO_CLOB('x'), 100000, 'y'), TO_NCLOB(N'né') FROM dual", """SELECT JSON('{"a":[1,2.5,"x",null,true],"b":{"c":"é"}}'), TO_VECTOR('[1.5, 2, -3]'), XMLTYPE('<a b="1">x</a>') FROM dual""",
+        'SELECT CURSOR(SELECT 17 FROM dual) FROM dual', "SELECT level AS n, RPAD('r', 500, 'z') AS pad FROM dual CONNECT BY level <= 1234"],
+        [r'^= short\|xy{1000,}\|né$', r'^= \{"a":\[1,2\.5,"x",null,true\],"b":\{"c":"é"\}\}\|\[1\.5,2,-3\]\|<a b="1">x</a>$', '^= 17$', 'rows=1234'])
+    r.case('oracle: parameters', u(), [".params i:42 r:2.5 t:it's b:00ff n ;; SELECT ?, ?, ?, ?, ?, '?' FROM dual", '.params i:7 ;; SELECT ? + 1 FROM dual', '.params t:abc ;; SELECT TO_NUMBER(?) FROM dual', '.params t:Grüße ;; SELECT LENGTH(?) FROM dual'],
+        [r"^= 42\|2\.5\|it's\|.*00ff\|\\N\|\?$", '^= 8$', r'^! server error \[22018\]', '^= 5$'])
+    r.case('oracle: transactions, errors, messages', u(), [
+        'CREATE TABLE t (id NUMBER GENERATED ALWAYS AS IDENTITY, name VARCHAR2(5) UNIQUE)', '.begin', "INSERT INTO t(name) VALUES ('a'), ('b')", '.rollback', 'SELECT COUNT(*) FROM t', '.begin', "INSERT INTO t(name) VALUES ('a')", '.commit', 'SELECT COUNT(*) FROM t',
+        "INSERT INTO t(name) VALUES ('a')", 'SELECT nope FROM dual', 'SELECT 1/0 FROM dual', 'SELEC 1', "BEGIN DBMS_OUTPUT.PUT_LINE('hello; there'); END;", 'CREATE PROCEDURE bad AS BEGIN nope; END;', 'SELECT 3 FROM dual',
+        "CREATE PROCEDURE res AS c SYS_REFCURSOR; BEGIN OPEN c FOR SELECT 10 AS x FROM dual; DBMS_SQL.RETURN_RESULT(c); OPEN c FOR SELECT 'b' AS y FROM dual; DBMS_SQL.RETURN_RESULT(c); END;", 'BEGIN res; END;'],
+        ['changed=2', '^= 0$', '^= 1$', r'^! server error \[23000\] ORA-00001', r'^! server error \[42S22\]', r'^! server error \[22012\]', '^! server error', '^~ .*hello; there', 'PLS-00201', '^= 3$', '^= 10$', '^= b$'])
+    r.case('oracle: cancelling, then going on', u('system'), ['.cancel 500 SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c', 'SELECT 5 FROM dual', '.cancel 500 DECLARE n NUMBER := 0; BEGIN LOOP n := n + 1; END LOOP; END;', 'SELECT 6 FROM dual'],
+           ['^! cancelled', '^= 5$', '^! cancelled', '^= 6$'])
+    r.case('oracle: an answer over the limit', u(options='max_result_bytes=100000'), ["SELECT RPAD('r', 500, 'z') FROM dual CONNECT BY level <= 5000", 'SELECT 7 FROM dual'], ['^! answer too large', '^= 7$'])
+    r.case('oracle: objects', u(), [
+        'CREATE TABLE "Order x]" (a NUMBER(10) NOT NULL, b NUMBER(10,2) DEFAULT 1.5 NOT NULL, c VARCHAR2(40 CHAR), d NUMBER DEFAULT ON NULL 3, g NUMBER GENERATED ALWAYS AS (a * 2) VIRTUAL, CONSTRAINT pk PRIMARY KEY (a, b), CONSTRAINT ck CHECK (a > 0))',
+        'CREATE TABLE child (id NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY, a NUMBER(10), b NUMBER(10,2), CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES "Order x]" ON DELETE CASCADE)', "COMMENT ON TABLE child IS 'a child''s table'",
+        'CREATE INDEX part ON child (a DESC, UPPER(TO_CHAR(b)))', 'CREATE VIEW v AS SELECT a, COUNT(*) AS n FROM child GROUP BY a', 'CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM child', 'CREATE SEQUENCE sq START WITH 5',
+        'CREATE FUNCTION addy(a NUMBER, b NUMBER) RETURN NUMBER AS BEGIN RETURN a + b; END;', 'CREATE TRIGGER trg BEFORE INSERT ON child FOR EACH ROW BEGIN NULL; END;', 'CREATE TYPE pt AS OBJECT (x NUMBER, y NUMBER)', 'SELECT addy(2, 3) FROM dual', '.schema SHOP'],
+        ['^= 5$', "Table CHILD .*a child's table", r'Foreign Key FK \| \(A, B\) -> .*ON DELETE CASCADE|Foreign Key FK \| ', 'definition of CHILD: CREATE TABLE', 'GENERATED BY DEFAULT ON NULL AS IDENTITY', 'Table Order x\\]', 'DEFAULT ON NULL 3'], never=('AddressSanitizer', 'runtime error', r'^! '))
+    # Another user's: put together by the driver, since the server's own way needs a right that this one does not have.
+    r.case('oracle: the tables of somebody else', u('system'), ['GRANT SELECT ON shop.child TO newer', 'GRANT SELECT ON shop.t TO newer', 'GRANT SELECT ON shop."Order x]" TO newer'], ['# GRANT', '# GRANT', '# GRANT'])
+    r.case('oracle: their definitions', u('newer'), ['.schema SHOP'], ['definition of CHILD: CREATE TABLE "SHOP"."CHILD"', '"ID" NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY', '"D" NUMBER DEFAULT ON NULL 3', '"ID" NUMBER GENERATED ALWAYS AS IDENTITY'],
+           never=('AddressSanitizer', 'runtime error', r'^! (?!.*TRG: .*you may not see it)'))   # (the trigger's text is not for them)
+
+
+def db2(r, pw):
+    u = lambda user='db2inst1', db='testdb', options='', **k: r.url('db2', user, db, options, **k)
+    tls = lambda mode, **k: u(options='sslmode=' + mode, port='db2-tls', **k)
+    r.case('db2: plain', u(), ['VALUES 1'], [r'connected db2 version=12\..* encrypted=0', '^= 1$'])
+    r.case('db2: wrong password', u(password='wrong'), [], ['^! connect authentication failed'])
+    r.case('db2: no such database', u(db='nope'), [], ['^! connect .*has no database "NOPE"'])
+    r.case('db2: TLS with a certificate that is checked', tls('require'), ["VALUES CLOB(REPEAT('x', 30000))", '.cancel 700 SELECT COUNT(*) FROM syscat.columns a, syscat.columns b, syscat.columns c WHERE a.colname || b.colname < c.colname', 'VALUES 2'], ['encrypted=1', 'x{1000}', '^! cancelled', '^= 2$'])
+    r.case('db2: TLS for an address', tls('require', host='127.0.0.1'), [], ['encrypted=1'])
+    r.case('db2: TLS refuses a certificate of somebody else', tls('require'), [], ['^! connect TLS failed .*not signed by anyone'], ca='other.pem')
+    r.case('db2: TLS with any certificate', tls('no-verify'), [], ['encrypted=1'], ca='other.pem')
+    r.case('db2: TLS where there is none', u(options='sslmode=require'), [], ['^! connect '])
+    r.case('db2: numbers, text, dates', u(), [
+        'VALUES (CAST(1 AS SMALLINT), -2147483648, CAST(-9223372036854775808 AS BIGINT), CAST(1.5 AS REAL), CAST(0.1 AS DOUBLE), CAST(12345678901234567890.123456789 AS DECIMAL(31,9)), CAST(-1.5 AS DECIMAL(5,2)), TRUE, CAST(NULL AS BOOLEAN))',
+        "VALUES (CAST('1.5' AS DECFLOAT(16)), CAST('-12345678901234567890123456789012.34' AS DECFLOAT(34)), CAST('NaN' AS DECFLOAT), CAST('-Infinity' AS DECFLOAT), CAST('1E+6000' AS DECFLOAT(34)), CAST('0.10' AS DECFLOAT(16)))",
+        "VALUES ('Grüße 你好 🙂', CAST('abc' AS CHAR(5)), CAST('né你' AS VARGRAPHIC(10)), CAST('x' AS GRAPHIC(3)), '')", ".hex VALUES CAST(X'00ff10' AS VARCHAR(3) FOR BIT DATA)", ".hex VALUES CAST(BX'01' AS BINARY(3))",
+        "VALUES (DATE '2024-02-29', TIME '23:59:59', TIMESTAMP '2024-01-02 03:04:05.123456', CAST('2024-01-02-03.04.05.123456789012' AS TIMESTAMP(12)), DATE '0001-01-01')"],
+        [r'^= 1\|-2147483648\|-9223372036854775808\|1\.5\|0\.1\|12345678901234567890\.123456789\|-1\.50\|true\|\\N$', r'^= 1\.5\|-12345678901234567890123456789012\.34\|NaN\|-Infinity\|1E\+6000\|0\.10$', r'^= Grüße 你好 🙂\|abc  \|né你\|x  \|$', '^= 00ff10$', '^= 010000$',
+         r'^= 2024-02-29\|23:59:59\|2024-01-02 03:04:05\.123456\|2024-01-02 03:04:05\.123456789012\|0001-01-01$'])
+    r.case('db2: large types and many rows', u(), [
+        "SELECT LENGTH(c), c FROM (SELECT CLOB(REPEAT('x', 30000)) || CLOB(REPEAT('y', 30000)) || CLOB(REPEAT('z', 30000)) AS c FROM sysibm.sysdummy1)", "VALUES XMLPARSE(DOCUMENT '<a b=\"1\">xé</a>')",
+        "WITH n(i) AS (VALUES 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3456) SELECT i, REPEAT('r', 300) AS pad FROM n"], [r'^= 90000\|x{30000}y{30000}z{30000}$', '^= <a b="1">xé</a>$', 'rows=3456'])
+    r.case('db2: parameters', u(), [".params i:42 r:2.5 t:it's b:00ff n y ;; VALUES (CAST(? AS INT), CAST(? AS DOUBLE), CAST(? AS VARCHAR(10)), CAST(? AS VARBINARY(10)), CAST(? AS INT), CAST(? AS BOOLEAN), '?')", '.params i:7 ;; VALUES ? + 1',
+        '.params t:abc ;; VALUES CAST(? AS INT)', '.params t:SYSDUMMY1 ;; SELECT name FROM sysibm.systables WHERE name = ?'], [r"^= 42\|2\.5\|it's\|.*00ff\|\\N\|true\|\?$", '^= 8$', r'^! server error \[22018\]', '^= SYSDUMMY1$'])
+    r.case('db2: transactions, errors, procedures', u(), [
+        'CREATE SCHEMA shop', 'CREATE TABLE shop.t (id INT NOT NULL GENERATED ALWAYS AS IDENTITY, name VARCHAR(5) NOT NULL UNIQUE)', '.begin', "INSERT INTO shop.t(name) VALUES ('a'), ('b')", '.rollback', 'SELECT COUNT(*) FROM shop.t', '.begin', "INSERT INTO shop.t(name) VALUES ('a')", '.commit',
+        'SELECT COUNT(*) FROM shop.t', "INSERT INTO shop.t(name) VALUES ('a')", 'SELECT nope FROM sysibm.sysdummy1', 'VALUES 1/0', 'SELEC 1', 'SELECT * FROM nowhere', 'VALUES 3',
+        "CREATE PROCEDURE shop.res() DYNAMIC RESULT SETS 2 LANGUAGE SQL BEGIN DECLARE c1 CURSOR WITH RETURN FOR SELECT colname FROM syscat.columns; DECLARE c2 CURSOR WITH RETURN FOR VALUES 'second'; OPEN c1; OPEN c2; END", 'CALL shop.res()',
+        "CREATE PROCEDURE shop.two(IN p INT, OUT q INT, INOUT r VARCHAR(10)) LANGUAGE SQL BEGIN SET q = p + 1; SET r = r || '!'; END", '.params i:4 n t:hey ;; CALL shop.two(?, ?, ?)'],
+        ['changed=2', '^= 0$', '^= 1$', r'^! server error \[23505\] SQL0803N', r'^! server error \[42703\] SQL0206N', r'^! server error \[22012\]', r'^! server error \[42601\]', r'^! server error \[42704\]', '^= 3$', r'rows=[0-9]{4,}', '^= second$', r'\|5\|hey!$'])
+    r.case('db2: cancelling, then going on', u(), ['.cancel 700 SELECT COUNT(*) FROM syscat.columns a, syscat.columns b, syscat.columns c WHERE a.colname || b.colname < c.colname', 'VALUES 5'], ['^! cancelled', '^= 5$'])
+    r.case('db2: an answer over the limit', u(options='max_result_bytes=100000'), ['SELECT colname, tabname FROM syscat.columns', 'VALUES 7'], ['^! answer too large', '^= 7$'])
+    r.case('db2: objects', u(), [
+        'CREATE TABLE shop."Order ""x""" (a INT NOT NULL, b DECIMAL(10,2) NOT NULL DEFAULT 1.5, c VARCHAR(40), g INT GENERATED ALWAYS AS (a * 2), x XML, CONSTRAINT pk PRIMARY KEY (a, b), CONSTRAINT ck CHECK (a > 0))',
+        'CREATE TABLE shop.child (id INT NOT NULL GENERATED ALWAYS AS IDENTITY (START WITH 5 INCREMENT BY 2), a INT, b DECIMAL(10,2), big BIGINT, CONSTRAINT fk FOREIGN KEY (a, b) REFERENCES shop."Order ""x""" ON DELETE CASCADE)', "COMMENT ON TABLE shop.child IS 'a child''s table'",
+        'CREATE INDEX shop.part ON shop.child (a DESC)', 'CREATE VIEW shop.v AS SELECT a, COUNT(*) AS n FROM shop.child GROUP BY a', 'CREATE SEQUENCE shop.sq AS INT START WITH 5', 'CREATE FUNCTION shop.addy(a INT, b INT) RETURNS INT RETURN a + b',
+        'CREATE TRIGGER shop.trg BEFORE INSERT ON shop.child REFERENCING NEW AS n FOR EACH ROW SET n.big = 7', 'VALUES shop.addy(2, 3)', '.schema SHOP'],
+        ['^= 5$', "Table CHILD .*a child's table", 'Trigger TRG .*BEFORE INSERT FOR EACH ROW', 'definition of CHILD: CREATE TABLE', 'Table Order "x"'], never=('AddressSanitizer', 'runtime error', r'^! '))
+    # The ways to sign in that a server can ask for. (Over TLS as well: it does not care.)
+    for way in ('SERVER_ENCRYPT', 'DATA_ENCRYPT'):
+        r.server.run(f'su - db2inst1 -c "db2 update dbm cfg using AUTHENTICATION {way}; db2 force applications all; db2stop force; db2start; db2 activate db testdb"')
+        if way == 'SERVER_ENCRYPT':
+            r.server.run('su - db2inst1 -c "db2 update dbm cfg using ALTERNATE_AUTH_ENC AES_ONLY; db2stop force; db2start; db2 activate db testdb"')
+            r.case('db2: only AES for the password', u(), ['VALUES 8'], ['^= 8$'])
+            r.case('db2: only AES, wrong password', u(password='wrong'), [], ['^! connect authentication failed'])
+            r.server.run('su - db2inst1 -c "db2 update dbm cfg using ALTERNATE_AUTH_ENC NOT_SPECIFIED; db2stop force; db2start; db2 activate db testdb"')
+        r.case(f'db2: {way}', u(), ['VALUES 9'], ['^= 9$'])
+        r.case(f'db2: {way} with TLS', tls('require'), ['VALUES 9'], ['encrypted=1', '^= 9$'])

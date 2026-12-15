@@ -103,7 +103,8 @@ struct FakeTransport final : IDatabaseTransport {
   allocators::IAllocator* allocator;
   std::map<std::string, FakeOracle*> servers;   // by "host:port"
   std::vector<std::string> opened;
-  int tls_starts = 0;
+  int tls_starts = 0, tls_restarts = 0;
+  DbStatus restart_status = DbStatus::Ok;
   TlsFraming framing = TlsFraming::TdsPrelogin;
   DbStatus tls_status = DbStatus::Ok;
   size_t piece = ~size_t{0};
@@ -131,6 +132,11 @@ struct FakeTransport final : IDatabaseTransport {
     framing = f;
     if (tls_status != DbStatus::Ok) error->set(tls_status, "the handshake failed");
     return tls_status;   // (the pretend server does not mind that it stays in the clear)
+  }
+  DbStatus restart_tls(const Endpoint&, UniquePointer<stream::IStream>*, DbError* error) override {
+    ++tls_restarts;
+    if (restart_status != DbStatus::Ok) error->set(restart_status, "the second handshake failed");
+    return restart_status;
   }
 };
 
@@ -474,8 +480,16 @@ static void test_listener() {
     CHECK(b.connect() == DbStatus::Ok);
     b.server.resends = 1000;
     CHECK(b.connect() == DbStatus::ConnectFailed);
+    // The listener hands the connection to another process: with TLS that one starts its own.
     b.server.resends = 1, b.server.resend_flags = 8;
-    CHECK(b.connect() == DbStatus::NotSupported);
+    CHECK(b.connect() == DbStatus::Ok && b.transport.tls_starts == 0);
+    b.server.resends = 1;
+    ConnectionOptions o = options(b.a);
+    o.tls = TlsMode::Require;
+    CHECK(b.connect(o) == DbStatus::Ok && b.transport.tls_starts == 1 && b.transport.tls_restarts == 1 && b.db->encrypted());
+    b.server.resends = 1;
+    b.transport.restart_status = DbStatus::TlsFailed;
+    CHECK(b.connect(o) == DbStatus::TlsFailed && b.transport.tls_restarts == 2 && str(b.error.message.view()) == "the second handshake failed");
   }
   {
     Bench b;
@@ -1033,16 +1047,16 @@ static void test_catalog() {
   }
   CHECK(b.db->list_objects(DbObjectKind::Event, scope, &list) == DbStatus::NotSupported && b.db->list_objects(DbObjectKind::Column, scope, &list) == DbStatus::InvalidArgument);
   scope.object = "EMP";
-  const Reply columns = {{"ALL_TAB_COLS"}, 14, {{"ID", "NUMBER", "~", "22", "0", "~", "10", "0", "N", "NO", "YES", "~", "1", "the number"},
-                                               {"NAME", "VARCHAR2", "~", "160", "40", "C", "~", "~", "N", "NO", "NO", "'it''s' ", "0", "~"},
-                                               {"PAY", "NUMBER", "~", "22", "0", "~", "10", "2", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"ANY", "NUMBER", "~", "22", "0", "~", "~", "~", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"WHOLE", "NUMBER", "~", "22", "0", "~", "~", "0", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"TWICE", "NUMBER", "~", "22", "0", "~", "~", "~", "Y", "YES", "NO", "\"PAY\"*2", "0", "~"},
-                                               {"PLACE", "SDO_GEOMETRY", "MDSYS", "1", "0", "~", "~", "~", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"DOC", "XMLTYPE", "SYS", "2000", "0", "~", "~", "~", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"AT", "TIMESTAMP(6) WITH TIME ZONE", "~", "13", "0", "~", "~", "6", "Y", "NO", "NO", "~", "0", "~"},
-                                               {"KEY", "RAW", "~", "16", "0", "~", "~", "~", "Y", "NO", "NO", "~", "0", "~"}}};
+  const Reply columns = {{"ALL_TAB_COLS"}, 15, {{"ID", "NUMBER", "~", "22", "0", "~", "10", "0", "N", "NO", "BY DEFAULT", "~", "1", "the number", "NO"},
+                                               {"NAME", "VARCHAR2", "~", "160", "40", "C", "~", "~", "N", "NO", "~", "'it''s' ", "0", "~", "NO"},
+                                               {"PAY", "NUMBER", "~", "22", "0", "~", "10", "2", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"ANY", "NUMBER", "~", "22", "0", "~", "~", "~", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"WHOLE", "NUMBER", "~", "22", "0", "~", "~", "0", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"TWICE", "NUMBER", "~", "22", "0", "~", "~", "~", "Y", "YES", "~", "\"PAY\"*2", "0", "~", "NO"},
+                                               {"PLACE", "SDO_GEOMETRY", "MDSYS", "1", "0", "~", "~", "~", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"DOC", "XMLTYPE", "SYS", "2000", "0", "~", "~", "~", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"AT", "TIMESTAMP(6) WITH TIME ZONE", "~", "13", "0", "~", "~", "6", "Y", "NO", "~", "~", "0", "~", "NO"},
+                                               {"KEY", "RAW", "~", "16", "0", "~", "~", "~", "Y", "NO", "~", "~", "0", "~", "NO"}}};
   const Reply keys = {{"'P', 'U', 'C'"}, 6, {{"PK_EMP", "P", "ID", "ENABLED", "USER NAME", "~"}, {"SYS_C1", "C", "NAME", "ENABLED", "GENERATED NAME", "\"NAME\" IS NOT NULL"}, {"CK_PAY", "C", "PAY", "DISABLED", "USER NAME", "pay > 0"},
                                             {"SYS_C2", "U", "NAME", "ENABLED", "GENERATED NAME", "~"}, {"SYS_C2", "U", "PAY", "ENABLED", "GENERATED NAME", "~"}}};
   const Reply foreign = {{"CONSTRAINT_TYPE = 'R'"}, 8, {{"FK_DEPT", "DEPT", "SCOTT", "DEPARTMENTS", "ID", "CASCADE", "ENABLED", "USER NAME"}, {"FK_DEPT", "SITE", "SCOTT", "DEPARTMENTS", "SITE", "CASCADE", "ENABLED", "USER NAME"}}};
@@ -1093,7 +1107,17 @@ static void test_catalog() {
     const DbStatus s = b.db->object_definition(kind, scope, &text);
     return s == DbStatus::Ok ? str(text.view()) : s == DbStatus::InvalidArgument ? "(none)" : "(" + b.message() + ")";
   };
-  CHECK(defined(DbObjectKind::View, "V", {{{"ALL_VIEWS"}, 2, {{"N", "select id from emp\n"}}}, {{"ALL_TAB_COLS"}, 14, {columns.rows[0]}}}) == "CREATE OR REPLACE VIEW \"SCOTT\".\"V\" (\"ID\") AS\nselect id from emp;\n");
+  CHECK(defined(DbObjectKind::View, "V", {{{"ALL_VIEWS"}, 2, {{"N", "select id from emp\n"}}}, {{"ALL_TAB_COLS"}, 15, {columns.rows[0]}}}) == "CREATE OR REPLACE VIEW \"SCOTT\".\"V\" (\"ID\") AS\nselect id from emp;\n");
+  // (the server gives an empty text to those who may not see it)
+  CHECK(defined(DbObjectKind::View, "V", {{{"ALL_VIEWS"}, 2, {{"N", "~"}}}}) == "(the server does not show the text of this object: you have no right to see it)");
+  CHECK(defined(DbObjectKind::MaterializedView, "M", {{{"v.QUERY"}, 3, {{"FORCE", "DEMAND", "~"}}}}) == "(the server does not show the text of this object: you have no right to see it)");
+  // Identities and defaults of each kind.
+  const Reply kinds = {{"ALL_TAB_COLS"}, 15, {{"A", "NUMBER", "~", "22", "0", "~", "~", "~", "N", "NO", "ALWAYS", "~", "0", "~", "NO"},
+                                             {"B", "NUMBER", "~", "22", "0", "~", "~", "~", "N", "NO", "BY DEFAULT", "~", "0", "~", "YES"},
+                                             {"C", "NUMBER", "~", "22", "0", "~", "~", "~", "N", "NO", "~", "3", "0", "~", "YES"}}};
+  CHECK(defined(DbObjectKind::Table, "T", {{{"ALL_TAB_COMMENTS", "IS NOT NULL"}, 1, {}}, {{"m.COLUMN_NAME, m.COMMENTS"}, 2, {}}, {{"t.DURATION"}, 3, {{"N", "~", "~"}}}, kinds, {{"'P', 'U', 'C'"}, 6, {}},
+                                           {{"CONSTRAINT_TYPE = 'R'"}, 8, {}}, {{"ALL_IND_COLUMNS"}, 10, {}}}) ==
+        "CREATE TABLE \"SCOTT\".\"T\" (\n    \"A\" NUMBER GENERATED ALWAYS AS IDENTITY NOT NULL,\n    \"B\" NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY NOT NULL,\n    \"C\" NUMBER DEFAULT ON NULL 3 NOT NULL\n);\n");
   CHECK(defined(DbObjectKind::MaterializedView, "M", {{{"v.QUERY"}, 3, {{"FORCE", "DEMAND", "select 1 from dual"}}}}) == "CREATE MATERIALIZED VIEW \"SCOTT\".\"M\" REFRESH FORCE ON DEMAND AS\nselect 1 from dual;\n");
   CHECK(defined(DbObjectKind::Sequence, "S", {{{"ALL_SEQUENCES"}, 7, {{"41", "1", "1", "9999", "N", "20", "N"}}}}) == "CREATE SEQUENCE \"SCOTT\".\"S\" START WITH 41 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9999 NOCYCLE CACHE 20 NOORDER;\n");
   CHECK(defined(DbObjectKind::Procedure, "PK", {{{"o.OBJECT_TYPE FROM"}, 1, {{"PACKAGE"}}}, {{"ALL_SOURCE"}, 2, {{"PACKAGE", "package pk as\n"}, {"PACKAGE", "end;"}, {"PACKAGE BODY", "package body pk as\n"}, {"PACKAGE BODY", "end;\n"}}}}) ==

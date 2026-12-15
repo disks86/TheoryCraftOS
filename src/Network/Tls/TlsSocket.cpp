@@ -291,6 +291,14 @@ void TlsSocket::close() {
   inner_->close();
 }
 
+SharedPointer<ITcpSocket> TlsSocket::release_inner() {
+  kernel::ScopedRecursiveMutex lock(lock_);
+  pump();
+  if (state_ != St::Open || out_.size() != 0 || rx_length_ != 0 || available() != 0) return SharedPointer<ITcpSocket>();
+  state_ = St::Closed;
+  return static_cast<SharedPointer<ITcpSocket>&&>(inner_);
+}
+
 void TlsSocket::abort() {
   kernel::ScopedRecursiveMutex lock(lock_);
   if (inner_) inner_->abort();

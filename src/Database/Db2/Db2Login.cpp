@@ -195,7 +195,7 @@ DbStatus Db2Connection::agree_on_security(StringView user, StringView password, 
     request_.clear();
     request_.command(cp::kAccSec);
     request_.number16(cp::kSecMec, w.mechanism);
-    if (!put_name(&database, database_.view(), 0)) [[unlikely]] return no_memory();
+    if (!put_name(&database, database_.view(), kNameWidth)) [[unlikely]] return no_memory();
     request_.bytes(cp::kRdbNam, database.view());
     if (encrypts(w.mechanism)) {
       if (!keys[way].start(w.encryption, random)) [[unlikely]] return broken(DbStatus::NotSupported, "there are no random numbers for the encryption of the password");
@@ -332,7 +332,7 @@ DbStatus Db2Connection::open_database(ConstByteView credentials, uint16_t mechan
   // The number this unit of work is known by, in lists of what runs on the server: a "network" and an "address" in EBCDIC, and a time, which is a random number here.
   uint8_t token[19] = {0xD5, 0xC6, 0xF0, 0xF0, 0xF0, 0xF0, 0xF0, 0xF1, 0x2E, 0xC3, 0xF0, 0xC1, 0xF5};
   if (!random.fill(ByteView(token).subview(13))) [[unlikely]] return broken(DbStatus::NotSupported, "there are no random numbers");
-  if (!put_name(&database, database_.view(), 0)) [[unlikely]] return no_memory();
+  if (!put_name(&database, database_.view(), kNameWidth)) [[unlikely]] return no_memory();
   request_.clear();
   request_.command(cp::kSecChk);
   request_.number16(cp::kSecMec, mechanism);

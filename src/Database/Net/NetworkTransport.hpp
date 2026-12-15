@@ -40,10 +40,14 @@ class NetworkTransport final : public IDatabaseTransport {
 
   DbStatus open(const Endpoint& endpoint, const TlsProbe* probe, UniquePointer<stream::IStream>* stream, bool* encrypted, DbError* error) override;
   DbStatus start_tls(const Endpoint& endpoint, TlsFraming framing, UniquePointer<stream::IStream>* stream, DbError* error) override;
+  DbStatus restart_tls(const Endpoint& endpoint, UniquePointer<stream::IStream>* stream, DbError* error) override;
   DbStatus datagram(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) override;
   bool can_encrypt() const override { return has_tls_; }
 
  private:
+  // Makes `*stream` one with TLS over `socket`.
+  DbStatus secure(const Endpoint& endpoint, TlsFraming framing, network::INetworkStack& stack, const SharedPointer<network::ITcpSocket>& socket,
+                  UniquePointer<stream::IStream>* stream, DbError* error);
   // TLS over `socket`; waits for the handshake. `*line` is then what to talk through.
   DbStatus handshake(const Endpoint& endpoint, TlsFraming framing, network::INetworkStack& stack, const SharedPointer<network::ITcpSocket>& socket,
                      SharedPointer<network::ITcpSocket>* line, DbError* error);

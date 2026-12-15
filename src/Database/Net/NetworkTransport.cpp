@@ -157,15 +157,34 @@ DbStatus NetworkTransport::start_tls(const Endpoint& endpoint, TlsFraming framin
   INetworkStack& stack = plain.stack();
   SharedPointer<ITcpSocket> socket = plain.release_socket();
   if (!socket) [[unlikely]] return fail(error, DbStatus::Closed, "the connection is closed");
+  return secure(endpoint, framing, stack, socket, stream, error);
+}
+
+DbStatus NetworkTransport::restart_tls(const Endpoint& endpoint, UniquePointer<stream::IStream>* stream, DbError* error) {
+  if (!*stream) [[unlikely]] return fail(error, DbStatus::InvalidArgument, "there is no connection to encrypt");
+  // As in start_tls(). What is below a stream with TLS is always a TlsSocket (see handshake()).
+  stream::TcpStream& old = static_cast<stream::TcpStream&>(**stream);
+  INetworkStack& stack = old.stack();
+  const SharedPointer<ITcpSocket> line = old.release_socket();
+  if (!line) [[unlikely]] return fail(error, DbStatus::Closed, "the connection is closed");
+  const SharedPointer<ITcpSocket> socket = static_cast<network::TlsSocket&>(*line).release_inner();
+  if (!socket) [[unlikely]] {
+    line->abort();
+    return fail(error, DbStatus::Protocol, "the server wants TLS to start anew in the middle of something");
+  }
+  return secure(endpoint, TlsFraming::None, stack, socket, stream, error);
+}
+
+DbStatus NetworkTransport::secure(const Endpoint& endpoint, TlsFraming framing, INetworkStack& stack, const SharedPointer<ITcpSocket>& socket, UniquePointer<stream::IStream>* stream, DbError* error) {
   SharedPointer<ITcpSocket> line;
   const DbStatus status = handshake(endpoint, framing, stack, socket, &line, error);
   if (status != DbStatus::Ok) [[unlikely]] {
     socket->abort();
     return status;
   }
-  UniquePointer<stream::IStream> secure = UniquePointer<stream::IStream>::make_as<stream::TcpStream>(allocator_, stack, line);
-  if (!secure) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
-  *stream = util::move(secure);
+  UniquePointer<stream::IStream> encrypted = UniquePointer<stream::IStream>::make_as<stream::TcpStream>(allocator_, stack, line);
+  if (!encrypted) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  *stream = util::move(encrypted);
   return DbStatus::Ok;
 }
 

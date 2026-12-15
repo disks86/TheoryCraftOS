@@ -6,13 +6,15 @@
 DIR has the servers, unpacked from what their makers publish (nothing is installed): pg/ (the PostgreSQL project's Debian packages), maria/ (MariaDB's
 linux-systemd tarball), redis/ (built in its source folder with `make BUILD_TLS=yes`), mongo/ (MongoDB's tarball), mssql/ (Microsoft's Ubuntu 22.04 package,
 with Ubuntu's libldap-2.5-0 and libsss-nss-idmap0 unpacked into the same folder; needs bwrap). SQL Server is started only with --accept-sql-server-licence, which says
-that you accept its licence terms: they are Microsoft's, for the Developer edition. One that is missing is skipped. Data,
+that you accept its licence terms: they are Microsoft's, for the Developer edition. oracle/ and db2/ have the makers' container images, fetched with
+database_vm.py: container-registry.oracle.com database/free latest-lite, and icr.io db2_community/db2 12.1.6.0; they run in a small virtual machine, and only with
+--accept-oracle-licence (Oracle Free Use Terms) and --accept-db2-licence (IBM's, for the Community Edition). One that is missing is skipped. Data,
 certificates and logs go to DIR/run, new each time. --keep leaves the servers running until Enter is pressed.
 Not part of run_host_tests.sh, since it needs those servers."""
-import argparse, glob, os, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, time
+import argparse, base64, glob, os, re, secrets, shutil, signal, socket, subprocess, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PORTS = {'postgres': 15432, 'mysql': 13306, 'redis': 16379, 'rediss': 16380, 'mongodb': 17017, 'sqlserver': 11433}
+PORTS = {'postgres': 15432, 'mysql': 13306, 'redis': 16379, 'rediss': 16380, 'mongodb': 17017, 'sqlserver': 11433, 'oracle': 11521, 'oracle-tls': 12484, 'db2': 15000, 'db2-tls': 15001}
 PW = 'p-' + secrets.token_hex(8)   # for this run's servers only
 passed = failed = 0
 
@@ -120,12 +122,68 @@ def start_sqlserver(d, run):
     sys.exit('sqlserver does not get ready')
 
 
+# The password of this run is set when the machine starts: the disk was made with another one, and nothing that is done to it stays.
+def start_oracle(d, run):
+    folder = d + '/oracle'
+    if not os.path.exists(folder + '/config.json'): return None
+    script = lambda pw: {'start.sh': f'. /vm/image.env\nexport HOME=/home/oracle ORACLE_PWD={pw}\nexec runuser -u oracle -- /bin/bash -c "$SCRIPT_BASE_DIR/$RUN_FILE"\n'}
+    ready = 'DATABASE IS READY TO USE!'
+    database_vm.prepare(folder, script('P-' + secrets.token_hex(8)), ready, '. /vm/image.env; runuser -u oracle -- bash -c "echo shutdown immediate | sqlplus -s / as sysdba; lsnrctl stop"')
+    m = database_vm.Machine(folder, run + '/oracle.log', script(PW), {PORTS['oracle']: 1521, PORTS['oracle-tls']: 2484})
+    m.wait_for(ready, 900)
+    # TLS with the certificate that the server made for itself (for "dbhost"). The listener hands such connections to another process, where TLS starts anew.
+    print(m.run(r'''. /vm/image.env; A=/opt/oracle/oradata/dbconfig/FREE
+sed -i 's/(ADDRESS = (PROTOCOL = IPC)/(ADDRESS = (PROTOCOL = TCPS)(HOST = 0.0.0.0)(PORT = 2484))\n      (ADDRESS = (PROTOCOL = IPC)/' $A/listener.ora
+for f in listener sqlnet; do echo 'SSL_CLIENT_AUTHENTICATION = FALSE
+WALLET_LOCATION = (SOURCE = (METHOD = FILE)(METHOD_DATA = (DIRECTORY = /opt/oracle/admin/FREE/xdb_wallet)))' >> $A/$f.ora; done
+runuser -u oracle -- bash -c "lsnrctl stop; lsnrctl start; echo 'alter system register;' | sqlplus -s / as sysdba" | grep -iE 'error|TNS-|ORA-'; sleep 3'''), end='')
+    shown = subprocess.run(['openssl', 's_client', '-connect', f'127.0.0.1:{PORTS["oracle-tls"]}'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30).stdout
+    certificate = re.search('-----BEGIN.*?END CERTIFICATE-----', shown, re.S)
+    if not certificate: m.stop(), sys.exit('oracle does not do TLS')
+    open(run + '/oracle.pem', 'w').write(certificate.group(0) + '\n')
+    # A user with only the older kind of password check, and one with only the newer.
+    print(m.run('''. /vm/image.env; runuser -u oracle -- bash -c "sqlplus -s / as sysdba" <<'S' | grep -E 'ORA-|SP2-'
+alter session set container=FREEPDB1;
+create user older identified by "PW";
+create user newer identified by "PW";
+grant create session to older, newer;
+declare s varchar2(1000);
+begin
+  select spare4 into s from sys.user$ where name='OLDER';
+  execute immediate 'alter user older identified by values '||chr(39)||regexp_substr(s,'S:[0-9A-F]+')||chr(39);
+  select spare4 into s from sys.user$ where name='NEWER';
+  execute immediate 'alter user newer identified by values '||chr(39)||regexp_substr(s,'T:[0-9A-F]+')||chr(39);
+end;
+/
+S'''.replace('PW', PW, 2)), end='')
+    return m
+
+
+def start_db2(d, run):
+    folder = d + '/db2'
+    if not os.path.exists(folder + '/config.json'): return None
+    script = lambda pw: {'start.sh': f'. /vm/image.env\nexport HOME=/root LICENSE=accept DB2INST1_PASSWORD={pw} DBNAME=testdb PERSISTENT_HOME=false\nexec /var/db2_setup/lib/setup_db2_instance.sh\n'}
+    ready = 'Setup has completed'
+    database_vm.prepare(folder, script('P-' + secrets.token_hex(8)), ready, 'sleep 5; su - db2inst1 -c "db2 force applications all; db2 terminate; db2stop force"')
+    m = database_vm.Machine(folder, run + '/db2.log', script(PW), {PORTS['db2']: 50000, PORTS['db2-tls']: 50001})
+    m.wait_for(ready, 900)
+    # Its key file is a PKCS #12 one, with the password beside it in a "stash" of its own kind.
+    subprocess.run(['openssl', 'pkcs12', '-export', '-in', run + '/srv.pem', '-inkey', run + '/srv.key', '-certfile', run + '/ca.pem', '-name', 'srv', '-passout', 'pass:' + PW, '-out', run + '/srv.p12'], check=True)
+    stash = bytes(b ^ 0xF5 for b in PW.encode() + b'\0' + bytes(1 + secrets.randbelow(255) for _ in range(128 - len(PW))))   # (a second NUL anywhere, and the file is refused)
+    files = ''.join(f"base64 -d > $S/{name} <<'Z'\n{base64.encodebytes(data).decode()}Z\n" for name, data in (('s.p12', open(run + '/srv.p12', 'rb').read()), ('s.sth', stash)))
+    m.run(f'''echo 'db2inst1:{PW}' | chpasswd
+S=/home/db2inst1/ssl; mkdir -p $S
+{files}chown -R db2inst1 $S; chmod 700 $S; chmod 600 $S/*
+su - db2inst1 -c "db2 update dbm cfg using SSL_SVR_KEYDB $S/s.p12 SSL_SVR_STASH $S/s.sth SSL_SVR_LABEL srv SSL_SVCENAME 50001 SSL_VERSIONS TLSV12,TLSV13; db2set DB2COMM=TCPIP,SSL; db2 force applications all; db2stop force; db2start; db2 activate db testdb"''')
+    return m
+
+
 class Runner:
     def __init__(self, tool, run, verbose): self.tool, self.run, self.verbose = tool, run, verbose
 
-    def url(self, kind, user='', db='', options='', password=None, host='localhost'):
+    def url(self, kind, user='', db='', options='', password=None, host='localhost', port=None):
         login = f'{user}:{PW if password is None else password}@' if user or password is not None else ''
-        return f'{kind}://{login}{host}:{PORTS[kind]}/{db}{"?" + options if options else ""}'
+        return f'{kind}://{login}{host}:{PORTS[port or kind]}/{db}{"?" + options if options else ""}'
 
     # Runs `script` and checks that every pattern of `expect` is found, in this order, and nothing of `never`.
     def case(self, name, url, script, expect, never=('AddressSanitizer', 'runtime error', r'^! (?!.*expected)'), ca='ca.pem'):
@@ -152,6 +210,7 @@ class Runner:
 
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import database_live_cases as cases   # noqa: E402
+import database_vm   # noqa: E402
 
 
 def main():
@@ -159,6 +218,8 @@ def main():
     p.add_argument('--servers', required=True)
     p.add_argument('--only', default='')
     p.add_argument('--accept-sql-server-licence', action='store_true')
+    p.add_argument('--accept-oracle-licence', action='store_true')
+    p.add_argument('--accept-db2-licence', action='store_true')
     p.add_argument('--keep', action='store_true')
     p.add_argument('--verbose', action='store_true')
     a = p.parse_args()
@@ -170,15 +231,17 @@ def main():
     certificates(run)
     r = Runner(tool, run, a.verbose)
     for name, start, test in (('postgres', start_postgres, cases.postgres), ('mysql', start_mysql, cases.mysql), ('redis', start_redis, cases.redis), ('mongodb', start_mongo, cases.mongodb),
-                              ('sqlserver', start_sqlserver, cases.sqlserver)):
+                              ('sqlserver', start_sqlserver, cases.sqlserver), ('oracle', start_oracle, cases.oracle), ('db2', start_db2, cases.db2)):
         if a.only and name not in a.only.split(','): continue
-        if name == 'sqlserver' and not a.accept_sql_server_licence:
-            print('skip sqlserver (its licence terms: --accept-sql-server-licence)')
+        flag = {'sqlserver': 'accept_sql_server_licence', 'oracle': 'accept_oracle_licence', 'db2': 'accept_db2_licence'}.get(name)
+        if flag and not getattr(a, flag):
+            print(f'skip {name} (its licence terms: --{flag.replace("_", "-")})')
             continue
         server = start(d, run)
         if not server:
             print('skip', name, '(not there)')
             continue
+        r.server = server
         try:
             test(r, PW)
             if a.keep:
