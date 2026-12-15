@@ -756,6 +756,16 @@ add_executable(BOOTX64
   src/Database/Sqlite/Token.cpp
   src/Database/Sqlite/Value.cpp
   src/Database/Sqlite/Window.cpp
+  src/Database/Oracle/OracleAnswer.cpp
+  src/Database/Oracle/OracleCatalog.cpp
+  src/Database/Oracle/OracleConnection.cpp
+  src/Database/Oracle/OracleDriver.cpp
+  src/Database/Oracle/OracleJson.cpp
+  src/Database/Oracle/OracleLob.cpp
+  src/Database/Oracle/OracleLogin.cpp
+  src/Database/Oracle/OracleText.cpp
+  src/Database/Oracle/OracleValues.cpp
+  src/Database/Oracle/TnsChannel.cpp
   src/Database/SqlServer/SqlServerCatalog.cpp
   src/Database/SqlServer/SqlServerConnection.cpp
   src/Database/SqlServer/SqlServerDriver.cpp

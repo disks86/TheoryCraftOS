@@ -21,6 +21,7 @@
 #include "Database/Mongo/MongoDriver.hpp"
 #include "Database/MySql/MySqlDriver.hpp"
 #include "Database/Net/NetworkTransport.hpp"
+#include "Database/Oracle/OracleDriver.hpp"
 #include "Database/Postgres/PostgresDriver.hpp"
 #include "Database/Redis/RedisDriver.hpp"
 #include "Database/SqlServer/SqlServerDriver.hpp"
@@ -29,7 +30,7 @@
 
 namespace database {
 
-// The database access this system offers: the drivers it has (PostgreSQL, MySQL and MariaDB, SQL Server, SQLite files, MongoDB, Redis) behind one
+// The database access this system offers: the drivers it has (PostgreSQL, MySQL and MariaDB, SQL Server, Oracle, SQLite files, MongoDB, Redis) behind one
 // DatabaseManager, reaching servers over the machine's network interfaces. Programs are given the manager and ask it for connections by URL; they never see which driver answers.
 //
 //   database::SystemDatabases databases(allocator, network, &random);
@@ -40,11 +41,12 @@ namespace database {
 class SystemDatabases {
  public:
   SystemDatabases(allocators::IAllocator& allocator, network::IServerNetwork& network, crypto::IRandom* random, const network::TlsConfig* tls = nullptr)
-      : transport_(network, allocator, tls), postgres_(allocator, random), mysql_(allocator, random), kdc_(network), sql_server_(allocator, sqlserver::WindowsServices{random, &kdc_, nullptr, nullptr}), sqlite_(allocator, nullptr),
+      : transport_(network, allocator, tls), postgres_(allocator, random), mysql_(allocator, random), kdc_(network), sql_server_(allocator, sqlserver::WindowsServices{random, &kdc_, nullptr, nullptr}), oracle_(allocator, random), sqlite_(allocator, nullptr),
         mongo_(allocator, random), redis_(allocator), manager_(allocator, &transport_) {
     manager_.add_driver(&postgres_);
     manager_.add_driver(&mysql_);
     manager_.add_driver(&sql_server_);
+    manager_.add_driver(&oracle_);
     manager_.add_driver(&sqlite_);
     manager_.add_driver(&mongo_);
     manager_.add_driver(&redis_);
@@ -64,6 +66,7 @@ class SystemDatabases {
   mysql::MySqlDriver mysql_;
   network::kerberos::ServerKdcTransport kdc_;   // (for logins with Windows accounts)
   sqlserver::SqlServerDriver sql_server_;
+  oracle::OracleDriver oracle_;
   sqlite::SqliteDriver sqlite_;
   mongo::MongoDriver mongo_;
   redis::RedisDriver redis_;
