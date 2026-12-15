@@ -221,7 +221,7 @@ DbStatus OracleConnection::connect(allocators::IAllocator& allocator, const Conn
     if (!session) [[unlikely]] return fail(DbStatus::OutOfMemory, "out of memory");
     session->encrypted_ = encrypted;
     redirect.clear();
-    status = session->greet(connect_string.view(), hops != 0, options.connect_timeout_ms, &redirect);
+    status = session->greet(transport, endpoint, connect_string.view(), hops != 0, &redirect);
     if (status == DbStatus::Ok && redirect.empty()) status = session->login(options, random);
     if (status != DbStatus::Ok) [[unlikely]] {
       session->close();
@@ -253,7 +253,8 @@ DbStatus OracleConnection::connect(allocators::IAllocator& allocator, const Conn
 // ------------------------------------------------------------------------------------------------------------------------------------------------------
 // The listener
 
-DbStatus OracleConnection::greet(StringView connect_string, bool redirected, uint32_t timeout_ms, String* redirect) {
+DbStatus OracleConnection::greet(IDatabaseTransport& transport, const Endpoint& endpoint, StringView connect_string, bool redirected, String* redirect) {
+  const uint32_t timeout_ms = endpoint.timeout_ms;
   if (connect_string.size() > 0xFFFF) [[unlikely]] return refuse(DbStatus::InvalidArgument, "the name of the service is too long");
   const bool apart = connect_string.size() > kShortConnectString;
   out_.clear();
@@ -274,8 +275,14 @@ DbStatus OracleConnection::greet(StringView connect_string, bool redirected, uin
     ByteReader in(channel_.packet_body());
     switch (channel_.packet_type()) {
       case packet::kResend:
-        if (channel_.packet_flags() & packet::kTlsRenegotiation) [[unlikely]]
-          return broken(DbStatus::NotSupported, "the listener hands the connection to another process and wants TLS to start anew, which this driver cannot do: let the listener send clients on (a shared server, or a port of its own)");
+        // The listener has given the connection to another process, which knows nothing of the TLS session and starts one of its own.
+        if (encrypted_ && (channel_.packet_flags() & packet::kTlsRenegotiation)) {
+          const DbStatus status = transport.restart_tls(endpoint, &channel_.stream(), &error_);
+          if (status != DbStatus::Ok) [[unlikely]] {
+            close();
+            return status;
+          }
+        }
         break;
       case packet::kAccept: {
         const uint32_t version = in.be16();

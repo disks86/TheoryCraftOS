@@ -227,6 +227,7 @@ struct Answer {
   Ca prepare, result;               // of the two steps; below zero: they fail
   Ca end;                           // what the last row is followed by: +100, or an error in the middle
   bool ends = true;                 // the server closes the query itself at the end
+  bool stays_open = false;          // says that there are no more rows, as often as it is asked, and waits to be closed (a real server does that for the results of a procedure)
   size_t block = 32000;             // how many bytes of rows come at a time
   int first_blocks = 1;             // how many of them with the OPNQRY
   bool waits = false;               // does not answer before it is interrupted
@@ -535,6 +536,10 @@ inline void Session::run() {
 
 inline bool Session::login(const Object& o) {
   const auto word = [&](const Bytes& t) { return server.unicode && step ? t : from_ebcdic(t); };
+  const auto padded_word = [&](const Bytes& t) {   // without the blanks at its end
+    const Bytes w = word(t);
+    return w.substr(0, w.find_last_not_of(' ') + 1);
+  };
   if (o.cp == 0x1041) {
     auto p = parameters(server, o.body, {0x115E, 0x116D, 0x115A, 0x1404, 0x1147}, "EXCSAT");
     server.expect(step == 0 && chain.size() == 1, "EXCSAT is not the first");
@@ -559,11 +564,12 @@ inline bool Session::login(const Object& o) {
   if (o.cp == 0x106D) {
     auto p = parameters(server, o.body, {0x11A2, 0x2110, 0x11DC, 0x1909}, "ACCSEC");
     server.expect(step == 1 && p[0x11A2].size() == 2, "ACCSEC is wrong");
+    server.expect(p[0x2110].size() >= 18, "the name of the database is not filled up to 18 characters");
     mechanism = uint16_t(read_be(p[0x11A2], 0, 2));
     aes = p.count(0x1909);
     if (aes) server.expect(p[0x1909] == be(2, 2), "ENCALG is not AES");
     server.tried.push_back(mechanism + (aes ? 100 : 0));
-    server.login["database"] = word(p[0x2110]);
+    server.login["database"] = padded_word(p[0x2110]);
     if (server.unknown_at_once) {
       reply(o.number, 0x2211, severity(8) + param(0x2110, p[0x2110]));
       return false;
@@ -600,7 +606,7 @@ inline bool Session::login(const Object& o) {
   if (o.cp == 0x106E) {
     auto p = parameters(server, o.body, {0x11A2, 0x2110, 0x11DC, 0xFFFF, 0x11A0, 0x11A1}, "SECCHK");
     server.expect(p[0x11A2] == be(mechanism, 2), "SECCHK is for another mechanism");
-    if (server.product.substr(0, 3) != "DSN") server.expect(word(p[0x2110]) == server.login["database"], "SECCHK names another database");
+    if (server.product.substr(0, 3) != "DSN") server.expect(padded_word(p[0x2110]) == server.login["database"], "SECCHK names another database");
     else server.expect(!p.count(0x2110), "SECCHK names the database, which Db2 for z/OS does not take");
     Bytes user, password;
     const Bytes& shared = server.login["shared"];
@@ -629,7 +635,7 @@ inline bool Session::login(const Object& o) {
     server.expect(p[0x210F] == be(0x2407, 2) && word(p[0x002F]) == "QTDSQLX86" && word(p[0x112E]).substr(0, 3) == "SQL" && word(p[0x112E]).size() == 8, "ACCRDB is wrong");
     server.expect(p[0x2135].size() == 19 && p[0x2135].substr(0, 13) == hex("d5c6f0f0f0f0f0f1 2e c3f0c1f5"), "the correlation token is wrong");
     server.expect(p[0x0035] == hex("0006119c04b8 0006119d04b0 0006119e04b8"), "the code pages are wrong");
-    server.login["database"] = word(p[0x2110]);
+    server.login["database"] = padded_word(p[0x2110]);
     if (!server.database_error.empty()) {
       data(o.number, 0x2408, server.database_error);
       return false;
@@ -835,6 +841,12 @@ inline void Session::write_rows(Open& q, uint16_t number, int blocks) {
       data(number, 0x146C, q.objects.front().second);
       q.objects.erase(q.objects.begin());
     }
+  }
+  if (q.at == q.rows.size() && a.stays_open) {
+    Ca none;
+    none.code = 100, none.state = "02000";
+    data(number, 0x241B, server.ca(none) + '\xFF');
+    return;
   }
   if (q.at < q.rows.size() || (!a.ends && a.end.code >= 0)) {
     q.waits = a.waits_later;

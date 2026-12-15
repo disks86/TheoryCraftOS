@@ -65,6 +65,11 @@ class IDatabaseTransport {
     if (error) error->set(DbStatus::TlsFailed, "this system has no TLS configuration");
     return DbStatus::TlsFailed;
   }
+  // Starts TLS once more, from the beginning, on a stream that has it already: the old session ends without a word, and the new one is made on the same
+  // connection (an Oracle listener that hands the connection to another process wants that). Otherwise like start_tls().
+  virtual DbStatus restart_tls(const Endpoint& endpoint, UniquePointer<stream::IStream>* stream, DbError* error) {
+    return start_tls(endpoint, TlsFraming::None, stream, error);   // (which fails, or is of a transport for tests)
+  }
   // Sends one UDP datagram to `host` and appends the one that comes back within `timeout_ms` to `reply` (SQL Server's directory of instances). A
   // datagram can be lost: ask again after a Timeout. NotSupported where there is no such thing.
   virtual DbStatus datagram(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {

@@ -149,6 +149,86 @@ struct Front {
   }
 };
 
+// TLS that starts once more on the same connection (NetworkTransport::restart_tls()), which Oracle's listener asks for when it hands a connection to another process.
+static void restart() {
+  Lan lan;
+  lan.configure_static();
+  TestAllocator& a = lan.alloc;
+  TestRandom server_random(7), client_random(8);
+  uint8_t key[32];
+  const octest::Bytes certificate = octest::make_test_certificate(server_random, "db.example.test", key);
+  Server server(lan, 2484);
+  std::unique_ptr<octest::TlsServer> tls;
+  size_t fed = 0;
+  int sessions = 0;
+  std::string wire, heard;
+  bool nonsense = false, half = false;
+  server.app = [&](Server&) {
+    if (!server.conn) return;
+    const std::string fresh = server.received.substr(fed);
+    fed = server.received.size();
+    if (!tls) tls = std::make_unique<octest::TlsServer>(server_random, certificate, key), ++sessions;
+    if (!fresh.empty()) tls->receive(ConstByteView(reinterpret_cast<const uint8_t*>(fresh.data()), fresh.size()));
+    const octest::Bytes clear = tls->take_application();
+    const std::string said(clear.begin(), clear.end());
+    heard += said;
+    if (!said.empty()) tls->send_application(ConstByteView(reinterpret_cast<const uint8_t*>("yes"), 3));
+    const octest::Bytes out = tls->take_output();
+    if (nonsense && sessions == 2 && !out.empty()) wire += "HTTP/1.1 400 Bad Request\r\n\r\n";
+    else wire.append(reinterpret_cast<const char*>(out.data()), out.size());
+    if (said == "again") {   // the next process knows nothing of this session
+      tls.reset();
+      if (half) wire += "\x17\x03\x03";   // (the start of a record that never ends)
+    }
+    while (!wire.empty()) {
+      const uint32_t k = server.conn->send(ConstByteView(reinterpret_cast<const uint8_t*>(wire.data()), wire.size()));
+      if (!k) break;
+      wire.erase(0, k);
+    }
+  };
+  network::TlsConfig config;
+  config.random = &client_random;
+  config.clock = fixed_clock;
+  network::SingleStackNetwork network(lan.a);
+  NetworkTransport transport(network, a, &config);
+  Endpoint endpoint;
+  endpoint.host = "10.0.0.2", endpoint.port = 2484, endpoint.timeout_ms = 3000, endpoint.tls = TlsMode::RequireUnverified;
+  const auto ask = [&](stream::IStream& stream, const char* text) {
+    uint8_t answer[8];
+    uint64_t got = 0;
+    return stream.write(StringView(text).bytes()) == stream::StreamStatus::Ok && stream.flush() == stream::StreamStatus::Ok && stream.read(ByteView(answer, sizeof answer), &got) == stream::StreamStatus::Ok && got == 3 && !memcmp(answer, "yes", 3);
+  };
+  enum { Works, Nonsense, HalfRecord, Plenty };
+  for (const int kind : {Works, Nonsense, HalfRecord, Plenty}) {
+    tls.reset();
+    fed = 0, sessions = 0;
+    wire.clear(), heard.clear();
+    nonsense = kind == Nonsense, half = kind == HalfRecord;
+    server.received.clear();
+    server.conn = SharedPointer<ITcpSocket>();
+    UniquePointer<stream::IStream> stream;
+    bool encrypted = false;
+    DbError error(a);
+    CHECK(transport.restart_tls(endpoint, &stream, &error) == DbStatus::InvalidArgument);
+    CHECK(transport.open(endpoint, nullptr, &stream, &encrypted, &error) == DbStatus::Ok && !encrypted && transport.start_tls(endpoint, TlsFraming::None, &stream, &error) == DbStatus::Ok);
+    if (!stream) continue;
+    CHECK(ask(*stream, "hello") && ask(*stream, "again"));
+    if (half) lan.step(50);
+    DbStatus status = transport.restart_tls(endpoint, &stream, &error);
+    if (kind == Nonsense) CHECK(status == DbStatus::TlsFailed);
+    else if (kind == HalfRecord) CHECK(status == DbStatus::Protocol && stream->is_closed());
+    else CHECK(status == DbStatus::Ok && sessions == 2 && ask(*stream, "new") && heard == "helloagainnew");
+    for (int i = 0; kind == Plenty && i < 5; ++i) {   // as often as it is asked for
+      CHECK(ask(*stream, "again"));
+      status = transport.restart_tls(endpoint, &stream, &error);
+      CHECK(status == DbStatus::Ok && sessions == 3 + i && ask(*stream, "more"));
+    }
+    if (stream) (void)stream->close();
+    stream.reset();
+    lan.step(50);
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   {
@@ -291,6 +371,7 @@ int main() {
     db.reset();
     lan.step(50);
   }
+  restart();
   CHECK(g_live == 0);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

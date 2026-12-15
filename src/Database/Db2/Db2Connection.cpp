@@ -120,6 +120,7 @@ struct Db2Connection::Cursor {
   uint16_t number = 1;           // of the command that opened it: those that go on with it have the same
   bool has_instance = false;
   bool ended = false;            // the server has closed it
+  bool at_end = false;           // there are no more rows (that of a procedure stays open then, until it is closed)
   bool described = false;
   bool of_procedure = false;
   ServerTypes types;
@@ -153,6 +154,7 @@ class Db2Connection::Execution {
   struct Row {
     Scan scan = Scan::Ok;
     bool has_values = false;
+    bool no_more = false;   // it says that there are no more
     uint32_t objects = 0;   // how many of them come by themselves
   };
   Row read_row(ServerReader& in, ArrayView<const RowColumn> columns, Values* values);
@@ -400,6 +402,7 @@ Db2Connection::Execution::Row Db2Connection::Execution::read_row(ServerReader& i
     return row;
   }
   row.has_values = indicator != 0xFF;
+  row.no_more = ca.present && ca.code == kNoMoreRows;
   for (const RowColumn& column : columns) {
     if (!row.has_values) break;
     RowValue value;
@@ -460,6 +463,7 @@ DbStatus Db2Connection::Execution::read_rows(Cursor& cursor) {
     if (row.scan == Scan::Malformed) [[unlikely]] return c_.broken(DbStatus::Protocol, "the server sent a row that cannot be read");
     if (row.scan == Scan::More || row.objects > cursor.extents.count() - cursor.next_object) break;   // (the rest comes with the next block)
     cursor.at += in.position();
+    cursor.at_end |= row.no_more;
     if (!row.has_values || cursor.columns.count() == 0) continue;
     if (!cursor.result->begin_row()) [[unlikely]] outcome_.no_memory = true;
     for (uint64_t i = 0; i < values.count() && !outcome_.stopped(); ++i) {
@@ -544,7 +548,7 @@ DbStatus Db2Connection::Execution::close_cursor(Cursor& cursor) {
 // Fetches the rest of a query.
 DbStatus Db2Connection::Execution::fetch(Cursor& cursor) {
   uint32_t idle = 0;
-  while (!cursor.ended && !outcome_.stopped()) {
+  while (!cursor.ended && !cursor.at_end && !outcome_.stopped()) {
     if (c_.cancel_requested()) {
       outcome_.cancelled = true;
       break;
@@ -558,15 +562,16 @@ DbStatus Db2Connection::Execution::fetch(Cursor& cursor) {
     r.flag(cp::kRtnExtDta, 2);   // with all the large objects
     if (cursor.of_procedure && c_.server_.sql_level >= 9) r.flag(cp::kFrePrvRef, kFalse);
     current_ = &cursor;
-    const uint64_t before = cursor.rows.size();
+    const uint64_t rows = cursor.result->row_count(), part = cursor.rows.size();
     const DbStatus status = c_.converse(outcome_, [this](const DrdaReply& reply) { return take(reply); });
     if (status != DbStatus::Ok) [[unlikely]] return status;
-    idle = cursor.rows.size() == before ? idle + 1 : 0;
-    if (idle > kMaxIdleBlocks && !cursor.ended) [[unlikely]] return c_.broken(DbStatus::Protocol, "the server does not go on with the query");
     const DbStatus read = read_rows(cursor);
     if (read != DbStatus::Ok) [[unlikely]] return read;
+    // (a row can be longer than a block: then more of it is progress)
+    idle = cursor.result->row_count() == rows && cursor.rows.size() <= part ? idle + 1 : 0;
+    if (idle > kMaxIdleBlocks && !cursor.ended && !cursor.at_end) [[unlikely]] return c_.broken(DbStatus::Protocol, "the server does not go on with the query");
   }
-  return DbStatus::Ok;
+  return cursor.at_end && !cursor.ended && !outcome_.stopped() ? close_cursor(cursor) : DbStatus::Ok;
 }
 
 // The output parameters of a procedure, as a row.

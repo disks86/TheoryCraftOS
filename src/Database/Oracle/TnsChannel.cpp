@@ -153,7 +153,11 @@ bool TnsChannel::read_stream(ByteView out) {
   waited_ms_ = 0;
   const stream::StreamStatus s = read_exactly_polling(*stream_, out, stream::kInfiniteTimeout, [this] { return waiting(); });   // (waiting() has the clock)
   if (s == stream::StreamStatus::Ok) return true;
-  if (s == stream::StreamStatus::Cancelled) fail(DbStatus::Timeout, "the server did not answer in time");
+  if (s == stream::StreamStatus::Cancelled) {
+    // (One that sleeps, or waits for a lock, only hears urgent data, which is not used here.)
+    if (asked_to_stop_) fail(out_of_time_ ? DbStatus::Timeout : DbStatus::Cancelled, "the server did not react when it was told to stop the statement, so the connection was closed");
+    else fail(DbStatus::Timeout, "the server did not answer in time");
+  }
   else if (s == stream::StreamStatus::EndOfStream) fail(DbStatus::ConnectionLost, "the server closed the connection");
   else fail(from_stream(s), "the connection to the server broke");
   return false;
