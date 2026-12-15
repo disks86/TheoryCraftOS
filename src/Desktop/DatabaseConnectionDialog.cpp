@@ -95,7 +95,6 @@ DatabaseConnectionDialog::DatabaseConnectionDialog(allocators::IAllocator& alloc
   add_row(user_row_, user_label_, "User name:", user_);
   add_row(password_row_, password_label_, "Password:", password_);
   add_row(tls_row_, tls_label_, "Encryption:", tls_);
-  note_.set_text("The password is not saved, only kept until a restart.");
   note_.set_size(0, 22);
   column_.add(&note_);
   for (Label& line : lines_) {
@@ -211,6 +210,7 @@ void DatabaseConnectionDialog::type_changed() {
   user_.set_enabled(fields.login && !fields.file);
   password_.set_enabled(fields.login && !fields.file);
   tls_.set_enabled(fields.tls && !fields.file);
+  note_.set_text(password_.enabled() ? "The password is not saved, only kept until a restart." : "");
   if (id_ == 0) user_.set_text(fields.login && !fields.file ? StringView(fields.usual_user) : StringView());
   encryption_changed();
 }
@@ -336,7 +336,7 @@ void DatabaseConnectionDialog::ok_now() {
     String question(allocator());
     const StringView path = source.database.view();
     format_message(&question, "\"%1\" does not exist.", path.substr(path.rfind('/') + 1));
-    ask_.set_texts("New Connection", question.view(), "Do you want to make a new, empty database there?", "Create", "Cancel");
+    ask_.set_texts("New Connection", question.view(), "Make a new, empty database there?", "Create", "Cancel");
     static_cast<void>(ask_.show(*manager()));
     return;
   }

@@ -115,7 +115,7 @@ void DropDown::set_selected_index(int32_t index) {
 void DropDown::paint(Painter& painter) {
   const Theme& t = painter.theme();
   const Rect2D all{0, 0, bounds_.width, bounds_.height};
-  painter.fill(all, t.field);
+  painter.fill(all, enabled() ? t.field : t.face);   // (a box that takes nothing looks like the window around it)
   painter.bevel(all, true);
   const int32_t w = static_cast<int32_t>(bounds_.width), h = static_cast<int32_t>(bounds_.height);
   const uint32_t text_color = enabled() ? t.text : t.disabled_text;

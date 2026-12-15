@@ -691,6 +691,43 @@ add_executable(BOOTX64
   src/Database/Mongo/MongoDriver.cpp
   src/Database/Mongo/MongoScript.cpp
   src/Database/Mongo/MongoTable.cpp
+  src/Database/Sqlite/Aggregate.cpp
+  src/Database/Sqlite/Alter.cpp
+  src/Database/Sqlite/BTree.cpp
+  src/Database/Sqlite/Change.cpp
+  src/Database/Sqlite/ChangePlan.cpp
+  src/Database/Sqlite/Check.cpp
+  src/Database/Sqlite/Common.cpp
+  src/Database/Sqlite/CoreFunctions.cpp
+  src/Database/Sqlite/Cursor.cpp
+  src/Database/Sqlite/DateFunctions.cpp
+  src/Database/Sqlite/Define.cpp
+  src/Database/Sqlite/Engine.cpp
+  src/Database/Sqlite/Eval.cpp
+  src/Database/Sqlite/ForeignKeys.cpp
+  src/Database/Sqlite/Format.cpp
+  src/Database/Sqlite/Json.cpp
+  src/Database/Sqlite/JsonFunctions.cpp
+  src/Database/Sqlite/Maintenance.cpp
+  src/Database/Sqlite/MathFunctions.cpp
+  src/Database/Sqlite/Numeric.cpp
+  src/Database/Sqlite/Pager.cpp
+  src/Database/Sqlite/Parser.cpp
+  src/Database/Sqlite/ParserStatements.cpp
+  src/Database/Sqlite/Planner.cpp
+  src/Database/Sqlite/Pragma.cpp
+  src/Database/Sqlite/Record.cpp
+  src/Database/Sqlite/Resolver.cpp
+  src/Database/Sqlite/RowStore.cpp
+  src/Database/Sqlite/Schema.cpp
+  src/Database/Sqlite/SelectRun.cpp
+  src/Database/Sqlite/SharedFile.cpp
+  src/Database/Sqlite/SqliteCatalog.cpp
+  src/Database/Sqlite/SqliteConnection.cpp
+  src/Database/Sqlite/SqliteDriver.cpp
+  src/Database/Sqlite/Token.cpp
+  src/Database/Sqlite/Value.cpp
+  src/Database/Sqlite/Window.cpp
   src/Database/SqlServer/SqlServerCatalog.cpp
   src/Database/SqlServer/SqlServerConnection.cpp
   src/Database/SqlServer/SqlServerDriver.cpp

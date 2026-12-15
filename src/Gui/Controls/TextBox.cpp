@@ -150,7 +150,7 @@ void TextBox::paste() {
 void TextBox::paint(Painter& painter) {
   const Theme& t = painter.theme();
   const Rect2D all{0, 0, bounds_.width, bounds_.height};
-  painter.fill(all, t.field);
+  painter.fill(all, enabled() ? t.field : t.face);   // (a box that takes nothing looks like the window around it)
   painter.bevel(all, true);
   painter.push_frame({2, 2, bounds_.width > 4 ? bounds_.width - 4 : 0, bounds_.height > 4 ? bounds_.height - 4 : 0});
   const int32_t y = (static_cast<int32_t>(bounds_.height) - Painter::kGlyphHeight) / 2 - 2;
