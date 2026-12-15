@@ -17,7 +17,8 @@
  */
 
 // Inference with a neural processing unit (INeuralProcessingUnit): it multiplies the matrices, in 8-bit integers, which is nearly all of the work; the CPU does
-// the rest. The weights are brought into 8 bits the first time each matrix is used, and kept. For units that compute in hardware only.
+// the rest. The weights are brought into 8 bits the first time each matrix is used, and kept by the unit. For units that compute in hardware only. If the unit
+// fails or has no room, the CPU does that work too.
 #pragma once
 #include "Ai/CpuTensorDevice.hpp"
 #include "Hardware/NeuralProcessingUnit/INeuralProcessingUnit.hpp"
@@ -41,12 +42,12 @@ class NpuTensorDevice final : public CpuTensorDevice {
   void multiply(const Weights& w, Floats x, Floats y, uint32_t count) override;
 
  private:
-  // A matrix in 8 bits: cut into strips of kStrip columns, each a matrix of its own (rows x kStrip) with a scale for each row.
-  static constexpr uint32_t kStrip = 256;
+  // A matrix in 8 bits, kept by the unit. It is cut into strips of kStrip columns, and each row has a scale for each strip: scales[row * strips + strip].
+  static constexpr uint32_t kStrip = hardware::INeuralProcessingUnit::kStripColumns;
   struct Prepared {
     Weights weights;
     uint32_t writes = 0;        // writes_[buffer - 1] when it was made
-    ArrayView<int8_t> numbers;
+    hardware::INeuralProcessingUnit::MatrixId matrix = 0;   // 0: the unit could not take it, and the CPU does this one
     ArrayView<float> scales;
   };
   const Prepared* prepare(const Weights& w);
@@ -59,7 +60,7 @@ class NpuTensorDevice final : public CpuTensorDevice {
   kernel::Mutex lock_;          // of writes_ (a loader writes while another thread computes)
   List<uint32_t> writes_;       // how often each buffer was written
   ArrayView<int8_t> inputs_;
-  ArrayView<float> input_scales_;
+  ArrayView<float> input_scales_;   // [vector * strips + strip]
   ArrayView<int32_t> products_;
 };
 

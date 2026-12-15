@@ -19,6 +19,7 @@
 #include "Ai/ChatStore.hpp"
 #include "Desktop/AppMan/InstallFiles.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Utility/Move.hpp"
 
 namespace ai {
@@ -30,6 +31,8 @@ using filesystem::Status;
 namespace {
 constexpr uint64_t kMaxSettings = 1 << 20, kMaxChat = 64 << 20;
 constexpr uint64_t kTitleLength = 60;
+
+constexpr uint64_t kCopyPiece = 1 << 20;
 
 // The number in "<number>.json"; 0: it is no conversation's name.
 uint64_t number_in(StringView name) {
@@ -180,11 +183,82 @@ bool ChatStore::write(uint64_t* number, ConversationView messages, uint64_t now)
   return chats_.insert(0, util::move(summary)) && write_index();
 }
 
+bool ChatStore::path_of_file(StringView file, String* out) const {
+  const uint64_t dot = file.find('.');
+  bool ok = dot != StringView::npos && dot > 0 && file.size() <= 32;      // (it comes from a conversation's file: it must not lead anywhere else)
+  for (uint64_t i = 0; i < file.size(); ++i) ok = ok && (static_cast<uint32_t>(file[i] - '0') < 10 || i == dot || (i > dot && static_cast<uint32_t>(file[i] - 'a') < 26));
+  return ok && out->assign(layout::kAssistantAttachments) && out->push_back('/') && out->append(file);
+}
+
+// A name no file has yet.
+bool ChatStore::fresh_file(StringView extension, String* file) {
+  if (!shared::make_folders(files_, layout::kAssistantAttachments)) [[unlikely]] return false;
+  kernel::ScopedMutex guard(files_lock_);
+  if (!last_file_) {
+    UniquePointer<filesystem::IDirectory> folder;
+    if (files_.open_directory(layout::kAssistantAttachments, &folder) != Status::Ok) [[unlikely]] return false;
+    for (filesystem::DirectoryEntry entry; folder->next(&entry) == Status::Ok;) {
+      uint64_t n = 0;
+      const StringView name = entry.name.view();
+      const uint64_t dot = name.find('.');
+      if (dot != StringView::npos && dot <= 18 && name.first(dot).parse_uint(&n) && n > last_file_) last_file_ = n;
+    }
+  }
+  file->clear();
+  if (!file->append_uint(++last_file_) || !file->push_back('.')) [[unlikely]] return false;
+  for (const char c : extension.first(extension.size() < 8 ? extension.size() : 8)) {
+    const char small = c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+    if ((static_cast<uint32_t>(small - 'a') < 26 || static_cast<uint32_t>(small - '0') < 10) && !file->push_back(small)) [[unlikely]] return false;
+  }
+  return true;
+}
+
+bool ChatStore::keep_file(StringView path, String* file) {
+  const uint64_t slash = path.rfind('/'), dot = path.rfind('.');
+  if (slash == StringView::npos || dot == StringView::npos || dot < slash) return false;
+  String to(allocator_);
+  UniquePointer<filesystem::IFile> from, copy;
+  if (files_.open_file(path, filesystem::OpenMode::Read, &from) != Status::Ok || from->size() == 0 || from->size() > kMaxFile) return false;
+  if (path.first(slash) == layout::kAssistantAttachments) return path_of_file(path.without_prefix(slash + 1), &to) && file->assign(path.without_prefix(slash + 1));
+  ByteBuffer piece(allocator_);
+  if (!piece.append_unwritten(kCopyPiece) || !fresh_file(path.without_prefix(dot + 1), file) || !path_of_file(*file, &to) || files_.open_file(to, filesystem::OpenMode::CreateTruncate, &copy) != Status::Ok) [[unlikely]] return false;
+  bool ok = true;
+  for (uint64_t at = 0; ok && at < from->size(); at += kCopyPiece) {
+    const ByteView part = piece.writable_view().at_most(from->size() - at);
+    uint64_t got = 0, done = 0;
+    ok = from->read(at, part, &got) == Status::Ok && got == part.size() && copy->write(at, part, &done) == Status::Ok && done == part.size();
+  }
+  ok = ok && copy->flush() == Status::Ok;
+  copy.reset();
+  if (!ok) (void)files_.remove(to);
+  return ok;
+}
+
+bool ChatStore::keep_bytes(ConstByteView bytes, StringView extension, String* path) {
+  String file(allocator_);
+  UniquePointer<filesystem::IFile> copy;
+  uint64_t done = 0;
+  if (bytes.empty() || bytes.size() > kMaxFile || !fresh_file(extension, &file) || !path_of_file(file, path) || files_.open_file(*path, filesystem::OpenMode::CreateTruncate, &copy) != Status::Ok) [[unlikely]] return false;
+  const bool ok = copy->write(0, bytes, &done) == Status::Ok && done == bytes.size() && copy->flush() == Status::Ok;
+  copy.reset();
+  if (!ok) (void)files_.remove(*path);
+  return ok;
+}
+
+void ChatStore::remove_file(StringView file) {
+  String path(allocator_);
+  if (path_of_file(file, &path)) (void)files_.remove(path);      // (one that is gone already is as good)
+}
+
 bool ChatStore::remove(uint64_t number) {
   String path(allocator_);
+  Conversation messages(allocator_);
+  (void)read(number, &messages);      // (for its files; a damaged one is deleted all the same)
   if (!path_of(number, &path)) [[unlikely]] return false;
   const Status s = files_.remove(path);
   if (s != Status::Ok && s != Status::NotFound) return false;
+  for (const UniquePointer<ChatMessage>& m : messages)
+    for (const Attachment& a : m->attachments.view()) remove_file(a.file);
   for (uint64_t i = chats_.count(); i-- > 0;)
     if (chats_[i].number == number) (void)chats_.remove_at(i);
   return write_index();
@@ -195,6 +269,7 @@ bool chat_title(ConversationView messages, String* out) {
   for (const UniquePointer<ChatMessage>& m : messages) {
     if (m->role != ChatMessage::Role::User) continue;
     StringView text = m->text.view().trimmed();
+    if (text.empty() && m->attachments.count()) text = m->attachments[0].name;
     const uint64_t line = text.find('\n');
     if (line != StringView::npos) text = text.first(line).trimmed();
     uint64_t n = text.size() < kTitleLength ? text.size() : kTitleLength;

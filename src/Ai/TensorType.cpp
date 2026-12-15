@@ -17,6 +17,7 @@
  */
 
 #include "Ai/TensorType.hpp"
+#include "Ai/IqBlocks.hpp"
 
 namespace ai {
 
@@ -25,8 +26,8 @@ namespace {
 constexpr TensorTypeInfo kTypes[31] = {
     {"F32", 1, 4},       {"F16", 1, 2},       {"Q4_0", 32, 18},    {"Q4_1", 32, 20}, {nullptr, 0, 0}, {nullptr, 0, 0},      {"Q5_0", 32, 22}, {"Q5_1", 32, 24},
     {"Q8_0", 32, 34},    {nullptr, 0, 0},     {"Q2_K", 256, 84},   {"Q3_K", 256, 110}, {"Q4_K", 256, 144}, {"Q5_K", 256, 176}, {"Q6_K", 256, 210}, {nullptr, 0, 0},
-    {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0}, {"IQ4_NL", 32, 18}, {nullptr, 0, 0},    {nullptr, 0, 0},  {"IQ4_XS", 256, 136},
-    {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0}, {nullptr, 0, 0}, {nullptr, 0, 0},       {"BF16", 1, 2},
+    {"IQ2_XXS", 256, 66}, {"IQ2_XS", 256, 74}, {"IQ3_XXS", 256, 98}, {"IQ1_S", 256, 50}, {"IQ4_NL", 32, 18}, {"IQ3_S", 256, 110}, {"IQ2_S", 256, 82}, {"IQ4_XS", 256, 136},
+    {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0},     {nullptr, 0, 0}, {nullptr, 0, 0}, {"IQ1_M", 256, 56},    {"BF16", 1, 2},
 };
 
 uint32_t load16(ConstByteView b, uint64_t at) { return b[at] | static_cast<uint32_t>(b[at + 1]) << 8; }
@@ -171,7 +172,8 @@ uint32_t unpack_weights(TensorType type, ConstByteView blocks, UnpackedWeights* 
     case TensorType::Q4_K: unpack_q45_k(b, false, out); break;
     case TensorType::Q5_K: unpack_q45_k(b, true, out); break;
     case TensorType::Q6_K: unpack_q6_k(b, out); break;
-    default: unpack_iq4_xs(b, out); break;
+    case TensorType::IQ4_XS: unpack_iq4_xs(b, out); break;
+    default: unpack_iq_block(type, b, out); break;
   }
   return 256;
 }

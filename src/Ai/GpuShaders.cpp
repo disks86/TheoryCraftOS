@@ -17,6 +17,7 @@
  */
 
 #include "Ai/GpuShaders.hpp"
+#include "Ai/IqBlocks.hpp"
 
 namespace ai {
 
@@ -232,7 +233,10 @@ class MultiplyWriter {
       case TensorType::Q3_K: k_2_3(type == TensorType::Q3_K); break;
       case TensorType::Q6_K: k_6(); break;
       case TensorType::IQ4_XS: iq4_xs(); break;
-      default: nibbles_32(type); break;
+      default:
+        if (is_iq_type(type)) iq(type);
+        else nibbles_32(type);
+        break;
     }
     const TensorTypeInfo& info = tensor_type_info(type);
     if (!is_float_type(type)) w_.code("UADD n.x, n.x, #$0; UADD p.x, p.x, #$1; UADD xa, xa, #$2;", Digits(info.block_weights), Digits(info.block_bytes), Digits(info.block_weights * 4));
@@ -456,6 +460,110 @@ class MultiplyWriter {
     }
   }
 
+  // The IQ1, IQ2 and IQ3 types (take_iq_block() in IqBlocks.cpp says where everything is in a block), 32 weights at a time. For them
+  //   h0 (and h1)  the numbers of their patterns     h2  the patterns' signs, 8 bits each     s0.xy  the scales of the first and the last 16     o0  the shifts
+  void iq(TensorType type) {
+    const bool one = type == TensorType::IQ1_S || type == TensorType::IQ1_M, aligned = type == TensorType::IQ1_M, three = type == TensorType::IQ3_XXS || type == TensorType::IQ3_S;
+    const uint32_t table = iq_table_offset(one                             ? IqTable::Iq1
+                                           : type == TensorType::IQ2_XXS ? IqTable::Iq2Xxs
+                                           : type == TensorType::IQ2_XS  ? IqTable::Iq2Xs
+                                           : type == TensorType::IQ2_S   ? IqTable::Iq2S
+                                           : type == TensorType::IQ3_XXS ? IqTable::Iq3Xxs
+                                                                         : IqTable::Iq3S);
+    if (aligned) {      // (the block's scale lies in the top bits of four others)
+      load_16("l2", 48, true);
+      w_.code("USHR v, l2.xxyy, #(12,28,12,28); AND v, v, #15; SHL v, v, #(0,4,8,12); OR v.xy, v.xzzz, v.ywww; OR v.x, v.x, v.y;");
+    } else {
+      load_4("v", 0, false);
+    }
+    halves(w_, "m", "v.x");
+    w_.code("MUL m.x, m.x, #$0;", real(type == TensorType::IQ3_S ? 1 : type == TensorType::IQ3_XXS ? 0.25f : 0.125f));
+    for (uint32_t g = 0; g < 8; ++g) {
+      const uint32_t half = g % 2 * 16, word = g % 4, byte = word * 8;
+      switch (type) {
+        case TensorType::IQ2_XXS:
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bits("h2", "l0", g % 2 * 2 + 1, {0, 7, 14, 21}, 7);
+          w_.code("USHR s0.xy, l0.$0, #28;", lane(g % 2 * 2 + 1));
+          break;
+        case TensorType::IQ2_XS:
+          if (g == 0) load_16("l2", 66, false);
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          w_.code(g % 2 ? "USHR v, l0.zzww, #(0,16,0,16); AND h0, v, #511; USHR h2, v, #9; AND h2, h2, #127;" : "USHR v, l0.xxyy, #(0,16,0,16); AND h0, v, #511; USHR h2, v, #9; AND h2, h2, #127;");
+          take_bits("s0", "l2", g / 4, {byte, byte + 4, byte, byte}, 4);
+          break;
+        case TensorType::IQ2_S:
+          if (g == 0) load_16("l2", 66, false);
+          if (word == 0) load_16("l0", 2 + g * 4, false), load_16("l1", 34 + g * 4, false);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l2", g / 4, {byte, byte + 2, byte + 4, byte + 6}, 2);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bytes("h2", "l1", word, 0, 8);
+          take_bits("s0", "l2", 2 + g / 4, {byte, byte + 4, byte, byte}, 4);
+          break;
+        case TensorType::IQ3_XXS:
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          if (word == 0) load_16("l1", 66 + g * 4, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bytes("h1", "l0", g % 2 * 2 + 1, 0, 8);
+          take_bits("h2", "l1", word, {0, 7, 14, 21}, 7);
+          w_.code("USHR s0.xy, l1.$0, #28;", lane(word));
+          break;
+        case TensorType::IQ3_S:
+          if (g == 0) load_16("l2", 66, false), load_4("l3", 106, false);
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          if (word == 0) load_16("l1", 74 + g * 4, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bits("v", "l2", g / 4, {byte, byte + 1, byte + 2, byte + 3}, 1);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bytes("h1", "l0", g % 2 * 2 + 1, 0, 8);
+          take_bits("v", "l2", g / 4, {byte + 4, byte + 5, byte + 6, byte + 7}, 1);
+          w_.code("SHL v, v, #8; OR h1, h1, v;");
+          take_bytes("h2", "l1", word, 0, 8);
+          take_bits("s0", "l3", 0, {g * 4, g * 4, g * 4, g * 4}, 4);
+          break;
+        case TensorType::IQ1_S:
+          if (g == 0) load_16("l1", 34, false);
+          if (word == 0) load_16("l0", 2 + g * 4, false);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l1", g / 2, {half, half + 3, half + 6, half + 9}, 3);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bits("s0", "l1", g / 2, {half + 12, half + 12, half + 12, half + 12}, 3);
+          take_bits("o0", "l1", g / 2, {half + 15, half + 15, half + 15, half + 15}, 1);
+          break;
+        default: {      // IQ1_M
+          const uint32_t at = g / 2 % 2 * 16 + g % 2 * 6;
+          if (g == 0) load_16("l1", 32, true);
+          if (word == 0) load_16("l0", g * 4, true);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l1", g / 2, {half, half + 4, half + 8, half + 12}, 3);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bits("s0", "l2", g / 4, {at, at + 3, at, at}, 3);
+          take_bits("o0", "l1", g / 2, {half + 3, half + 7, half + 11, half + 15}, 1);
+          break;
+        }
+      }
+      w_.code("SHL s0, s0, #1; UADD s0, s0, #1; U2F s0, s0; MUL s0, s0, m.x;");
+      if (one) w_.code("U2F o0, o0; MAD o0, o0, #$0, #$1;", real(-2), real(1));
+      if (type == TensorType::IQ2_XXS || type == TensorType::IQ2_XS || type == TensorType::IQ3_XXS)      // (the eighth sign makes their number even)
+        w_.code("USHR v, h2, #4; XOR v, v, h2; USHR nx, v, #2; XOR v, v, nx; USHR nx, v, #1; XOR v, v, nx; SHL v, v, #7; AND v, v, #128; OR h2, h2, v;");
+      w_.code(three ? "UMAD h0, h0, #4, #$0; UMAD h1, h1, #4, #$0;" : "UMAD h0, h0, #8, #$0;", Digits(table));
+      for (uint32_t p = 0; p < 4; ++p) {
+        if (p % 2 == 0) begin_group(false);
+        if (three) w_.code(p / 2 ? "LOAD r.x, b3, h1.$0; LOAD k.x, b3, h1.$1; MOV r.y, k.x;" : "LOAD r.x, b3, h0.$0; LOAD k.x, b3, h0.$1; MOV r.y, k.x;", lane(p * 2 % 4), lane(p * 2 % 4 + 1));
+        else w_.code("LOAD r.xy, b3, h0.$0;", lane(p));
+        for (uint32_t i = 0; i < 2; ++i) {
+          w_.code("SHL q, r.$0, #(24,16,8,0); ISHR q, q, #24; I2F q, q;", lane(i));
+          if (one) w_.code("ADD q, q, o0.$0;", lane(p));
+          else w_.code(i ? "SHL v, h2.$0, #(27,26,25,24); AND v, v, #2147483648; XOR q, q, v;" : "SHL v, h2.$0, #(31,30,29,28); AND v, v, #2147483648; XOR q, q, v;", lane(p));
+          four(g * 32 + p * 8 + i * 4, "acc", false);
+        }
+        if (p % 2) end_group("s0", p / 2);
+      }
+    }
+  }
+
   ShaderText& w_;
   uint32_t tokens_;
 };
@@ -485,6 +593,16 @@ void normalize(ShaderText& w, bool weighted) {
   w.code("STORE b2, a.z, x; UADD i.x, i.x, #64; ENDLOOP;");
 }
 
+// One group for each vector, less its mean.   b0 x, b1 y     c0: x, y, width
+void center(ShaderText& w) {
+  w.code("UMUL at.x, block.x, c0.z; UMAD at.xy, at.x, #4, c0.xyyy; USHR w.x, c0.z, #2; MOV acc.x, #0; MOV i.x, thread.x; BGNLOOP; USGE t.x, i.x, w.x; UIF t.x; BRK; ENDIF; UMAD a.x, i.x, #16, at.x;"
+         "LOAD x, b0, a.x; DP4 t.x, x, #$0; ADD acc.x, acc.x, t.x; UADD i.x, i.x, #64; ENDLOOP; SHL a.x, thread.x, #2; STORE shared.x, a.x, acc.x;",
+         real(1));
+  reduce(w, "ADD", 64);
+  w.code("U2F t.x, c0.z; RCP t.x, t.x; MUL f.x, tmp.x, t.x; MOV i.x, thread.x; BGNLOOP; USGE t.x, i.x, w.x; UIF t.x; BRK; ENDIF; UMAD a.xy, i.x, #16, at.xyyy; LOAD x, b0, a.x; ADD x, x, -f.x; STORE b1, a.y, x;"
+         "UADD i.x, i.x, #64; ENDLOOP;");
+}
+
 // b0 a, b1 b, b2 y     c0: a, b, y, n / 4     c1: the scales of a and b
 void add(ShaderText& w) {
   begin_if_below(w, "c0.w");
@@ -505,6 +623,17 @@ void gate(ShaderText& w, bool gelu) {
   else w.code("MUL u, x, #$0;", real(-kLog2E));
   w.code("MIN u, u, #$0; EX2 u.x, u.x; EX2 u.y, u.y; EX2 u.z, u.z; EX2 u.w, u.w; ADD u, u, #$1; RCP u.x, u.x; RCP u.y, u.y; RCP u.z, u.z; RCP u.w, u.w; MUL x, x, u; MUL x, x, v; STORE b2, a.z, x; ENDIF;",
          real(126), real(1));
+}
+
+// The same for the GELU with the error function, by the fit 7.1.26 in Abramowitz and Stegun: u = |x| / sqrt 2, k = 1 / (1 + p u), v = e^(-u^2).
+void gate_exact_gelu(ShaderText& w) {
+  begin_if_below(w, "c0.w");
+  w.code("SHL i.x, i.x, #4; UADD a, i.x, c0.xyzz; LOAD x, b0, a.x; AND u, x, #2147483647; MUL u, u, #$0; MAD k, u, #$1, #$2; RCP k.x, k.x; RCP k.y, k.y; RCP k.z, k.z; RCP k.w, k.w;", real(0.707106781f), real(0.3275911f),
+         real(1));
+  w.code("MUL v, u, -u; MUL v, v, #$0; MAX v, v, #$1; EX2 v.x, v.x; EX2 v.y, v.y; EX2 v.z, v.z; EX2 v.w, v.w; MUL v, v, #$2;", real(kLog2E), real(-120), real(0.5f));
+  w.code("MAD u, k, #$0, #$1; MAD u, u, k, #$2;", real(1.061405429f), real(-1.453152027f), real(1.421413741f));
+  w.code("MAD u, u, k, #$0; MAD u, u, k, #$1; MUL u, u, k; MUL u, u, v; ADD v, #$2, -u;", real(-0.284496736f), real(0.254829592f), real(1));
+  w.code("FSLT k, x, #0; UCMP u, k, u, v; MUL x, x, u; LOAD v, b1, a.y; MUL x, x, v; STORE b2, a.z, x; ENDIF;");
 }
 
 // Four pairs.   b0 x, b1 turns     c0: x, turns, heads, width     c1: how many fours of pairs there are
@@ -535,7 +664,7 @@ void store_keys(ShaderText& w) {
 //   c0: queries, heads, width, capacity     c1: query heads for each key head, the position of the first query, the factor, positions in a row     c2: the window, numbers in a row
 void scores(ShaderText& w) {
   w.code("UMAD i.x, block.x, #64, thread.x; USLT t.x, i.x, c1.w; UIF t.x; UDIV h.x, block.y, c0.y; UMOD h.y, block.y, c0.y; UDIV h.z, h.y, c1.x; UADD e.x, c1.y, h.x; UADD e.y, i.x, c2.x;"
-         "USLT t.x, e.x, i.x; USGE t.y, e.x, e.y; OR t.x, t.x, t.y; MOV acc.x, #$0; UIF t.x; NOP; ELSE; MOV acc.x, #0; UMUL a.x, block.y, c0.z; UMAD a.x, a.x, #4, c0.x; UMAD a.y, h.z, c0.w, i.x;"
+         "UADD e.z, c2.z, #4294967295; USEQ t.z, c2.z, #0; UCMP e.z, t.z, e.x, e.z; USLT t.x, e.z, i.x; USGE t.y, e.x, e.y; OR t.x, t.x, t.y; MOV acc.x, #$0; UIF t.x; NOP; ELSE; MOV acc.x, #0; UMUL a.x, block.y, c0.z; UMAD a.x, a.x, #4, c0.x; UMAD a.y, h.z, c0.w, i.x;"
          "UMUL a.y, a.y, c0.z; SHL a.y, a.y, #1; MOV n.x, #0; BGNLOOP; USGE t.x, n.x, c0.z; UIF t.x; BRK; ENDIF; LOAD k, b1, a.y; UADD a.z, a.x, #16; LOAD x, b0, a.x; LOAD v, b0, a.z; USHR l, k.xxyy, #(0,16,0,16);"
          "USHR k, k.zzww, #(0,16,0,16);",
          real(-3e38f));
@@ -594,16 +723,21 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
   *info = GpuShaderInfo{};
   info->buffers = 3, info->constant_rows = 2;
   switch (shader) {
-    case GpuShader::Multiply: MultiplyWriter(w, tokens == kTokensTogether ? kTokensTogether : 1).write(type); break;
+    case GpuShader::Multiply:
+      info->buffers = is_iq_type(type) ? 4 : 3;
+      MultiplyWriter(w, tokens == kTokensTogether ? kTokensTogether : 1).write(type);
+      break;
     case GpuShader::Normalize:
     case GpuShader::NormalizePlain:
       info->shared_bytes = 256;
       normalize(w, shader == GpuShader::Normalize);
       break;
+    case GpuShader::Center: info->buffers = 2, info->constant_rows = 1, info->shared_bytes = 256, center(w); break;
     case GpuShader::Add: add(w); break;
     case GpuShader::AddToEach: info->buffers = 2, info->constant_rows = 1, add_to_each(w); break;
     case GpuShader::GateSilu:
     case GpuShader::GateGelu: info->constant_rows = 1, gate(w, shader == GpuShader::GateGelu); break;
+    case GpuShader::GateExactGelu: info->constant_rows = 1, gate_exact_gelu(w); break;
     case GpuShader::Rotate:
     case GpuShader::RotateNeighbours: info->buffers = 2, rotate(w, shader == GpuShader::RotateNeighbours); break;
     case GpuShader::StoreKeys: info->buffers = 2, store_keys(w); break;
@@ -612,6 +746,7 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
     case GpuShader::Collect: info->group = kCollectThreads, info->shared_bytes = kCollectThreads * 16, collect(w); break;
     case GpuShader::Gather: gather(w); break;
     case GpuShader::ScatterAdd: info->buffers = 4, scatter_add(w); break;
+    case GpuShader::kCount: return false;
   }
   return w.finish(*info, text);
 }

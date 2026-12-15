@@ -37,6 +37,8 @@ struct CatalogModel {
   bool tools = false;          // can call tools
   bool thinking = false;       // reasons before it answers
   bool experts = false;        // a mixture of experts: large, but only a part of it works on each word, so it is fast for its size
+  bool pictures = false;       // can look at pictures
+  bool sounds = false;         // can listen
 
   // About how much memory it needs while in use: its weights, and room for the conversation and the calculations.
   constexpr uint64_t memory_bytes() const { return bytes + bytes / 8 + (uint64_t{512} << 20); }
@@ -44,7 +46,7 @@ struct CatalogModel {
 
 // All of them, smallest first.
 ArrayView<const CatalogModel> model_catalog();
-// Those in which every word of `text` occurs (in the name, title, description, family or size; "tools", "thinking" and "experts" find the models that can do
+// Those in which every word of `text` occurs (in the name, title, description, family or size; "tools", "thinking", "experts", "pictures" and "sound" find the models that can do
 // that), in any case. No words: all. False if memory ran out.
 [[nodiscard]] bool search_models(StringView text, List<const CatalogModel*>* out);
 

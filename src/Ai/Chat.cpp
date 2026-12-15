@@ -26,6 +26,9 @@ namespace {
 // been through the template. One that was in the text itself is dropped.
 constexpr char kCut[] = "\xEE\x80\x80";
 
+// U+E001: the place of an attachment, in the same way.
+constexpr char kPlace[] = "\xEE\x80\x81";
+
 constexpr char kPlainTemplate[] =
     "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
 
@@ -36,7 +39,7 @@ bool is_blank(char c) { return c == ' ' || c == '\n' || c == '\t' || c == '\r'; 
 // Appends `text` with every mark of the model's in it cut apart.
 bool append_guarded(const Tokenizer& tokenizer, StringView text, String* out) {
   while (!text.empty()) {
-    if (text.size() >= 3 && text.first(3) == StringView(kCut, 3)) {
+    if (text.size() >= 3 && (text.first(3) == StringView(kCut, 3) || text.first(3) == StringView(kPlace, 3))) {
       text = text.without_prefix(3);
       continue;
     }
@@ -71,6 +74,19 @@ constexpr StringView kOpenCalls[] = {"<|tool_call|>", "[TOOL_CALLS]", "<|python_
 
 }  // namespace
 
+bool Attachment::kind_of(StringView name, Kind* out) {
+  constexpr StringView kPictures[] = {"png", "jpg", "jpeg", "bmp", "gif", "qoi", "tga", "tif", "tiff", "webp", "ppm", "pnm", "ico"};
+  constexpr StringView kSounds[] = {"wav", "mp3", "ogg", "flac", "opus", "aac", "m4a", "aif", "aiff", "au", "oga"};
+  const uint64_t dot = name.rfind('.');
+  if (dot == kNowhere) return false;
+  const StringView extension = name.without_prefix(dot + 1);
+  bool picture = false, sound = false;
+  for (const StringView e : kPictures) picture |= e.equals_ignore_case(extension);
+  for (const StringView e : kSounds) sound |= e.equals_ignore_case(extension);
+  *out = sound ? Kind::Sound : Kind::Picture;
+  return picture || sound;
+}
+
 Value message_to_value(allocators::IAllocator& allocator, const ChatMessage& message) {
   Value v = Value::object(allocator);
   constexpr const char* kRoles[] = {"user", "assistant", "tool"};
@@ -78,6 +94,15 @@ Value message_to_value(allocators::IAllocator& allocator, const ChatMessage& mes
   if (!message.thinking.empty()) ok = ok && v.set_text("thinking", message.thinking);
   if (!message.tool.empty()) ok = ok && v.set_text("tool", message.tool);
   if (message.failed) ok = ok && v.set("failed", Value::boolean(true));
+  if (message.attachments.count()) {
+    Value files = Value::array(allocator);
+    for (const Attachment& a : message.attachments.view()) {
+      Value file = Value::object(allocator);
+      ok = ok && file.set_text("kind", a.kind == Attachment::Kind::Sound ? "sound" : "picture") && file.set_text("name", a.name) && file.set_text("file", a.file) && (!a.failed || file.set("failed", Value::boolean(true))) &&
+           files.push(file);
+    }
+    ok = ok && v.set("attachments", files);
+  }
   if (message.calls.count()) {
     Value calls = Value::array(allocator);
     for (const ToolCall& c : message.calls.view()) {
@@ -98,6 +123,15 @@ bool message_from_value(allocators::IAllocator& allocator, const Value& value, C
   else return false;
   out->failed = value.get("failed").as_bool();
   if (!out->text.assign(value.get("text").as_text()) || !out->thinking.assign(value.get("thinking").as_text()) || !out->tool.assign(value.get("tool").as_text())) [[unlikely]] return false;
+  const Value& files = value.get("attachments");
+  for (uint64_t i = 0; files.is_array() && i < files.size(); ++i) {
+    Attachment a(allocator);
+    const Value& file = files.at(i);
+    a.kind = file.get("kind").as_text() == "sound" ? Attachment::Kind::Sound : Attachment::Kind::Picture;
+    if (!a.name.assign(file.get("name").as_text()) || !a.file.assign(file.get("file").as_text())) [[unlikely]] return false;
+    a.failed = file.get("failed").as_bool() || a.file.empty();
+    if (!out->attachments.push_back(util::move(a))) [[unlikely]] return false;
+  }
   const Value& calls = value.get("calls");
   for (uint64_t i = 0; calls.is_array() && i < calls.size(); ++i) {
     ToolCall call(allocator);
@@ -122,7 +156,20 @@ bool PromptWriter::load(const GgufFile& file, const Tokenizer& tokenizer, String
   supports_tools_ = source.find("tools") != kNowhere;
   names_calls_ = source.find("tool_calls") != kNowhere;
   supports_thinking_ = source.find("enable_thinking") != kNowhere;
+  knows_pictures_ = source.find("'image'") != kNowhere || source.find("\"image\"") != kNowhere;
+  wants_lists_ = knows_pictures_ && source.find("is string") == kNowhere;
   return true;
+}
+
+// A message's words, or the list of its parts: a place for each of the `pictures` in it, and the words.
+static bool set_content(allocators::IAllocator& allocator, StringView text, uint32_t pictures, bool list, Value* message) {
+  if (!list) return message->set_text("content", text);
+  Value parts = Value::array(allocator), words = Value::object(allocator);
+  for (uint32_t i = 0; i < pictures; ++i) {
+    Value picture = Value::object(allocator);
+    if (!picture.set_text("type", "image") || !parts.push(picture)) [[unlikely]] return false;
+  }
+  return words.set_text("type", "text") && words.set_text("text", text) && parts.push(words) && message->set("content", parts);
 }
 
 bool PromptWriter::variables(const Request& request, const Tokenizer& tokenizer, bool system_apart, Value* out) const {
@@ -131,7 +178,7 @@ bool PromptWriter::variables(const Request& request, const Tokenizer& tokenizer,
   bool ok = append_guarded(tokenizer, request.system, &system);
   if (system_apart && !system.empty()) {
     Value m = Value::object(allocator_);
-    ok = ok && m.set_text("role", "system") && m.set_text("content", system) && messages.push(m);
+    ok = ok && m.set_text("role", "system") && set_content(allocator_, system, 0, wants_lists_, &m) && messages.push(m);
   }
   bool first = true;
   for (const UniquePointer<ChatMessage>& entry : request.messages) {
@@ -141,6 +188,16 @@ bool PromptWriter::variables(const Request& request, const Tokenizer& tokenizer,
     text.clear();
     if (first && !system_apart && !system.empty()) ok = text.append(system) && text.append("\n\n");
     first = false;
+    uint32_t pictures = 0;
+    for (const Attachment& a : message.attachments.view()) {      // (first what there is to see or hear, then what is said about it)
+      const bool picture = a.kind == Attachment::Kind::Picture;
+      if (request.takes(a)) {
+        pictures += picture;
+        ok = ok && text.append(StringView(kPlace, 3));
+      } else {
+        ok = ok && text.append(picture ? "[A picture, \"" : "[A recording, \"") && append_guarded(tokenizer, a.name, &text) && text.append(a.failed ? "\", which cannot be opened]\n" : "\", which you cannot perceive]\n");
+      }
+    }
     ok = ok && append_guarded(tokenizer, message.text, &text);
     switch (message.role) {
       case ChatMessage::Role::User: ok = ok && m.set_text("role", "user"); break;
@@ -165,7 +222,7 @@ bool PromptWriter::variables(const Request& request, const Tokenizer& tokenizer,
         break;
       }
     }
-    ok = ok && m.set_text("content", text) && messages.push(m);
+    ok = ok && set_content(allocator_, text, pictures, wants_lists_ || (knows_pictures_ && pictures), &m) && messages.push(m);
   }
   ok = ok && root.set("messages", messages) && root.set("add_generation_prompt", Value::boolean(true)) && root.set_text("bos_token", begin_) && root.set_text("eos_token", end_);
   if (supports_thinking_) ok = ok && root.set("enable_thinking", Value::boolean(request.think));
@@ -194,10 +251,23 @@ bool PromptWriter::write(const Request& request, const Tokenizer& tokenizer, Lis
   StringView rest = text;
   // (the begin token is put in front if the model wants one and its template does not write it)
   bool ok = !tokenizer.wants_begin_token() || tokenizer.begin_token() == kNoToken || (rest.size() >= begin_.size() && rest.first(begin_.size()) == begin_.view()) || out->push_back(tokenizer.begin_token());
+  // The attachments that have a place, in order.
+  List<const Attachment*> places(allocator_);
+  for (const UniquePointer<ChatMessage>& m : request.messages)
+    for (const Attachment& a : m->attachments.view()) ok = ok && (!request.takes(a) || places.push_back(&a));
+  uint64_t placed = 0;
   while (ok && !rest.empty()) {
-    const uint64_t cut = rest.find(StringView(kCut, 3));
-    ok = tokenizer.encode(cut == kNowhere ? rest : rest.first(cut), true, out);
-    rest = cut == kNowhere ? StringView() : rest.without_prefix(cut + 3);
+    uint64_t cut = 0;      // the next of the two characters that stand for something
+    while (cut < rest.size() && !rest.without_prefix(cut).starts_with(StringView(kCut, 3)) && !rest.without_prefix(cut).starts_with(StringView(kPlace, 3))) ++cut;
+    StringView piece = rest.first(cut);
+    rest = rest.without_prefix(cut);
+    uint64_t here = 0;
+    while (rest.starts_with(StringView(kPlace, 3))) ++here, rest = rest.without_prefix(3);
+    // (what the template wrote in the pictures' place goes: their tokens say that themselves)
+    for (uint64_t i = 0; i < here && !request.picture_word.empty() && piece.ends_with(request.picture_word); ++i) piece = piece.without_suffix(request.picture_word.size());
+    ok = tokenizer.encode(piece, true, out);
+    for (; ok && here; --here, ++placed) ok = placed < places.count() && request.place(request.context, *places[placed], out);
+    if (rest.starts_with(StringView(kCut, 3))) rest = rest.without_prefix(3);
   }
   if (!ok) [[unlikely]] {
     (void)error->assign("There is not enough memory for this conversation.");

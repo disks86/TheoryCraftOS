@@ -26,6 +26,7 @@
 #include "Ai/ChatStore.hpp"
 #include "Ai/Compute.hpp"
 #include "Ai/Engine.hpp"
+#include "Ai/MediaInput.hpp"
 #include "Ai/ModelDownload.hpp"
 #include "Ai/ModelStore.hpp"
 #include "Ai/Sampler.hpp"
@@ -53,6 +54,8 @@ enum class Activity : uint8_t {
   Idle,
   Loading,       // a model is brought to the device: AssistantStatus::permille
   Reading,       // the model reads what is new in the conversation: permille
+  Looking,       // a picture is made into what the model reads: permille
+  Listening,     // the same for a recording
   Answering,
   UsingTool,
   Asking,        // the user must say whether a tool may be used: AssistantStatus::question, answer_question()
@@ -70,6 +73,7 @@ struct AssistantStatus {
   uint32_t used = 0, context = 0;        // tokens of the conversation, and how many the model can remember
   uint32_t forgotten = 0;                // messages at the start of the conversation that no longer fit
   bool model_has_tools = false, model_can_think = false;
+  bool model_takes_pictures = false, model_takes_sounds = false;
   WeightStoreStatus weights;
   uint64_t chat = 0;                     // the conversation's number; 0: not saved yet
   uint32_t messages = 0;
@@ -90,6 +94,7 @@ class Assistant {
  public:
   static constexpr uint32_t kMaxRounds = 12;          // answers with tool calls in a row, after which the model is stopped
   static constexpr uint64_t kMaxMessage = 1 << 20;    // bytes of what the user says
+  static constexpr uint64_t kMaxAttachments = 8;      // to one message
 
   Assistant(allocators::IAllocator& allocator, const AssistantHost& host);
   ~Assistant();
@@ -112,8 +117,12 @@ class Assistant {
     use(chats_.chats());
   }
 
-  // Says something to the model (which is loaded first if need be). False if it is busy, no model is chosen, or the text is empty or too long.
-  bool send(StringView text);
+  // Says something to the model (which is loaded first if need be). False if it is busy, no model is chosen, or the text is too long, or empty with no files.
+  // `files`: the paths of pictures and recordings (Attachment::kind_of) that belong to it; they are copied.
+  bool send(StringView text, ArrayView<const String> files = {});
+  // Keeps a picture that is no file (from the clipboard), as PNG: *path is what send() takes; forget_file() if it is not sent after all.
+  [[nodiscard]] bool keep_picture(ConstByteView png, String* path);
+  void forget_file(StringView path);
   // Takes the last answer back and has it written anew.
   bool retry();
   void stop();
@@ -171,6 +180,26 @@ class Assistant {
   void read_parameters(const ModelRecord& record);
   bool write_answer(bool again = false);      // again: the first try came to nothing; without thinking this time
   bool fit_prompt(bool think, List<TokenId>* prompt, bool* thinking);
+  // Attachments, as what the model reads.
+  struct SeenPart {
+    UniquePointer<MediaPart> part;      // its data goes once there are values
+    UniquePointer<List<float>> values;  // null: not computed yet, or given up for others
+    TokenId id = 0;                     // what stands for each of its places in a prompt
+  };
+  struct Seen {
+    explicit Seen(allocators::IAllocator& a) : file(a), parts(a) {}
+    String file;
+    bool sound = false;
+    List<UniquePointer<SeenPart>> parts;
+  };
+  bool keep_attachments();
+  bool prepare_attachments(PromptWriter::Request* request);
+  Seen* seen(const Attachment& attachment);
+  bool prepare_file(Seen* to, String* error);
+  static bool place_attachment(void* self, const Attachment& attachment, List<TokenId>* out);
+  bool read_attachment(TokenId id);
+  void make_room(uint64_t floats, const Seen* keep);
+  void open_encoder(const ModelRecord& record);
   bool run_tool(const ToolCall& call);
   const ToolCall* open_call() const;      // the first call of the last answer that has no result yet
   bool add_tool_message(StringView tool, StringView text, bool failed);
@@ -203,8 +232,12 @@ class Assistant {
 
   // The worker's own.
   ComputeDevice compute_;
-  UniquePointer<SplitFileSource> source_;
+  UniquePointer<SplitFileSource> source_, media_source_;
   UniquePointer<Engine> engine_;
+  UniquePointer<MediaEncoder> encoder_;      // null: the model only reads
+  List<UniquePointer<Seen>> seen_;
+  TokenId next_id_ = 0;
+  bool uses_tools_ = false;      // of the loaded model
   UniquePointer<PromptWriter> writer_;
   String loaded_;                   // the model's name
   String loaded_folder_, loaded_system_;

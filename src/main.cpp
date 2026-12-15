@@ -99,6 +99,8 @@
 #include "Utility/AllocatedView.hpp"
 #include "Document/Xps/XpsEasyPrint.hpp"
 #include "Desktop/AppMan/HttpNetwork.hpp"
+#include "Media/Image.hpp"
+#include "Media/ImageCodecs.hpp"
 #include "Network/Vpn/EndpointInfo.hpp"
 #include "Network/Vpn/VpnService.hpp"
 #include "Process/ProgramEnvironment.hpp"
@@ -194,6 +196,9 @@
 #include "Hardware/WirelessInterface/Intel/IwlDriver.hpp"      // (FileSystemFirmwareSource reads /firmware)
 #endif
 #include "Hardware/WirelessInterface/WifiAdapterProbe.hpp"   // (and WifiFirmwareSource.hpp: FileSystemFirmwareSource)
+#ifdef TCOS_AMD_NPU
+#include "Hardware/NeuralProcessingUnit/NpuFirmwareFile.hpp"
+#endif
 #ifdef TCOS_INTEL_NPU
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Kernel/Apic.hpp"
@@ -2332,6 +2337,22 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       ~XboxAdapterEnvironmentGuard() { hardware::set_xbox_wireless_environment(nullptr); }   // (before the file system goes)
     } xbox_adapter_environment_guard;
     desktop::KernelProgramLauncher program_launcher(shared_allocator);      // what the terminals run programs with
+#ifdef TCOS_AMD_NPU
+    // The AMD NPU: its firmware from /Linux/lib/firmware/amdnpu is validated and started, and on an XDNA 2 the tile programs are compiled and tried; the assistant then
+    // multiplies on it. Polled, without an interrupt. Opt-in (-DTCOS_AMD_NPU=ON): none of it has run on a real NPU.
+    if (clock_ok && paging_ok && system_npu.amd_present()) {
+      ByteBuffer amd_npu_firmware(shared_allocator), amd_npu_certificate(shared_allocator);   // (the device keeps copies)
+      FixedString<48> amd_npu_firmware_name;
+      if (!hardware::amd_xdna_read_firmware(explorer_files.file_system(), shared_allocator, system_npu.amd_identity(), amd_npu_firmware, amd_npu_certificate, &amd_npu_firmware_name)) {
+        Entry(Level::Info, "NPU").text("no firmware for it in /Linux/lib/firmware/amdnpu; the NPU stays off");
+      } else {
+        const hardware::AmdXdnaError amd_npu_error =
+            system_npu.start_amd_device(pci, &register_mapper, shared_allocator, amd_npu_firmware.view(), amd_npu_certificate.view(), &clock);
+        Entry(amd_npu_error == hardware::AmdXdnaError::None && system_npu.npu().computes_in_hardware() ? Level::Ok : Level::Warning, "NPU")
+            .text("firmware ").text(amd_npu_firmware_name.c_str()).text(": ").text(system_npu.description());
+      }
+    }
+#endif
 #ifdef TCOS_INTEL_NPU
     // The Intel NPU: the firmware from /Linux/lib/firmware/intel/vpu is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
     // on the executor runs jobs on it and the desktop loop services it. The tensor math of the NPU interface stays on the CPU (the NPU runs compiled graphs). Opt-in
@@ -3220,7 +3241,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_appman_network(&appman_network);
     SystemAssistant::Parts assistant_parts;      // the Assistant (docs/Assistant.md): models run on this machine's NPU, GPU or CPU
     assistant_parts.cpu = &cpu;
-    assistant_parts.npu = &npu;
+    assistant_parts.npu = &system_npu.npu();   // (not `npu`: the NPU's firmware may have been started since)
     assistant_parts.graphics = &graphics_pool;
     assistant_parts.memory = ram.total_bytes();
     assistant_parts.tls = &web_tls;
@@ -3587,9 +3608,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         }
         return false;
       }
-      bool ask(ai::Assistant& assistant, StringView question, StringView wanted) {
+      bool ask(ai::Assistant& assistant, StringView question, StringView wanted, ArrayView<const String> files = {}) {
         say("question: ", question);
-        if (!assistant.send(question)) return say("not taken"), false;
+        if (!assistant.send(question, files)) return say("not taken"), false;
         const bool ended = wait(assistant, 600, [](const ai::AssistantStatus& s) { return !s.busy; });
         ai::AssistantStatus s(*allocator);
         if (!ended || !assistant.status(&s)) return say("no answer in time"), false;
@@ -3640,7 +3661,25 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         (void)wait(*assistant, 600, [](const ai::AssistantStatus& s) { return !s.busy; });
         bool passed = ask(*assistant, "What is the capital of France? Answer in one short sentence.", "Paris");
         ai::AssistantStatus s(*allocator);
-        if (assistant->status(&s) && s.model_has_tools) passed = ask(*assistant, "Use the calculate tool: what is 1234 * 5678?", "7006652") && passed;
+        if (!assistant->status(&s)) return false;
+        if (s.model_has_tools) passed = ask(*assistant, "Use the calculate tool: what is 1234 * 5678?", "7006652") && passed;
+        if (s.model_takes_pictures) {      // (a model that sees: a red circle beside a blue square)
+          media::Image picture(*allocator);
+          ByteBuffer png(*allocator);
+          List<String> files(*allocator);
+          String path(*allocator);
+          if (!picture.create(400, 300)) return false;
+          const ArrayView<uint32_t> pixels = picture.frame(0);
+          for (int32_t y = 0; y < 300; ++y)
+            for (int32_t x = 0; x < 400; ++x) {
+              const bool circle = (x - 110) * (x - 110) + (y - 150) * (y - 150) < 70 * 70, square = x >= 230 && x < 350 && y >= 90 && y < 210;
+              pixels[static_cast<uint64_t>(y) * 400 + static_cast<uint64_t>(x)] = circle ? 0xFFE02020 : square ? 0xFF2040E0 : 0xFFFFFFFF;
+            }
+          if (!media::encode_png(picture, 6, &png) || !assistant->keep_picture(png.view(), &path) || !files.push_back(util::move(path))) return say("the picture could not be made"), false;
+          assistant->new_chat();
+          (void)wait(*assistant, 60, [](const ai::AssistantStatus& t) { return !t.busy && t.messages == 0; });
+          passed = ask(*assistant, "What shapes and colors are in this picture?", "red", files.view()) && passed;
+        }
         return passed;
       }
       static void main(void* argument) {
@@ -4938,6 +4977,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   video_codecs.shutdown();
   network.shutdown();
   printers.shutdown();
+  system_npu.stop_amd_device();   // (it can reach memory while its firmware runs)
   usb.shutdown();  // resets the USB controllers and returns them to the firmware
   Entry(Level::Ok, "Shutdown").text("USB and network released");
 

@@ -24,7 +24,7 @@
 namespace hardware {
 
 // The Intel NPU as the system's INeuralProcessingUnit once its firmware runs. The matrix and activation primitives of the interface are still computed on the CPU:
-// the NPU executes compiled network graphs, not single matrix products, and there is no compiler here to produce them. What this class adds is the device itself:
+// the NPU executes compiled network graphs, not single matrix products, and this tree has a compiler for AMD's XDNA 2 only (AMD/Compiler). Intel's own compiler is open source too; a port of what it does is not here. What this class adds is the device itself:
 // executor() runs command streams on it, and busy_us() counts the time the NPU spent on them besides the CPU's own work, so the computer manager's meter shows both.
 class IntelNpuAccelerator final : public SoftwareNeuralProcessingUnit {
  public:

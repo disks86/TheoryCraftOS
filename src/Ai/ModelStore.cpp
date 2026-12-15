@@ -17,6 +17,7 @@
  */
 
 #include "Ai/ModelStore.hpp"
+#include "Ai/MediaEncoder.hpp"
 #include "Desktop/AppMan/InstallFiles.hpp"
 #include "FileSystem/SystemLayout.hpp"
 #include "Kernel/Delay.hpp"
@@ -35,10 +36,10 @@ constexpr StringView kRecordFile = "model.json", kNewRecordFile = "model.json.ne
 constexpr uint64_t kMaxSmallFile = 1u << 20, kWriteBuffer = 1u << 20, kFlushEvery = 64u << 20, kMaxParts = 1000;
 constexpr uint32_t kTellEveryMs = 200, kMeasureEveryMs = 1000;
 
-// "model.007" at the end of a path.
-bool append_part(uint64_t index, String* path) {
+// "model.007" or "media.007" at the end of a path.
+bool append_part(ModelFile file, uint64_t index, String* path) {
   const char digits[3] = {static_cast<char>('0' + index / 100 % 10), static_cast<char>('0' + index / 10 % 10), static_cast<char>('0' + index % 10)};
-  return path->append("/model.") && path->append(StringView(digits, 3));
+  return path->append(file == ModelFile::Media ? "/media." : "/model.") && path->append(StringView(digits, 3));
 }
 
 // The text member `key`, which must be there if `needed`.
@@ -74,6 +75,7 @@ StringView result_text(ModelResult result) {
                                          "Choose another model, or download the file in the browser and add it from there.";
     case ModelResult::ServerError: return "The server gave an answer that cannot be used. Try again in a few minutes.";
     case ModelResult::NotAModel: return "There is no model file here that can run on this computer (a GGUF file is needed). Choose another model.";
+    case ModelResult::MediaPart: return "This is only the part of a model that sees or hears. Choose the model's own file: this one is taken along if it lies beside it.";
     case ModelResult::SplitModel: return "This model is published in several files, which cannot be used. Choose another size or quantization of it.";
     case ModelResult::Unsupported: return "The assistant cannot run this kind of model yet. Choose another one, for example from the list.";
     case ModelResult::OtherVersion: return "A different version of this model is already on this computer. Delete it first, then download it again.";
@@ -170,7 +172,7 @@ Status PartWriter::write_buffer() {
       file_ = UniquePointer<filesystem::IFile>();
       String path(buffer_.allocator());
       if (part >= kMaxParts) [[unlikely]] return Status::InvalidArgument;
-      if (!path.assign(folder_) || !append_part(part, &path)) [[unlikely]] return Status::OutOfMemory;
+      if (!path.assign(folder_) || !append_part(which_, part, &path)) [[unlikely]] return Status::OutOfMemory;
       const Status s = files_.open_file(path, offset ? OpenMode::ReadWrite : OpenMode::CreateTruncate, &file_);      // (a stray part from before is emptied)
       if (s != Status::Ok) [[unlikely]] return s;
       open_part_ = part;
@@ -202,6 +204,9 @@ Status PartWriter::flush() {
 bool write_model_record(const ModelRecord& r, String* out) {
   allocators::IAllocator& a = out->allocator();
   Value v = Value::object(a);
+  const bool media = !r.media_bytes || (v.set("media_bytes", Value::integer(static_cast<int64_t>(r.media_bytes))) && v.set_text("media_digest", r.media_digest) && v.set("pictures", Value::boolean(r.pictures)) &&
+                                        v.set("sounds", Value::boolean(r.sounds)));
+  if (!media || (!r.media_problem.empty() && !v.set_text("media_problem", r.media_problem))) [[unlikely]] return false;
   return v.set("version", Value::integer(1)) && v.set_text("name", r.name) && v.set_text("family", r.family) && v.set_text("parameters", r.parameters) &&
          v.set_text("quantization", r.quantization) && v.set("bytes", Value::integer(static_cast<int64_t>(r.bytes))) && v.set_text("digest", r.digest) &&
          v.set_text("system", r.system) && (!r.params.is_object() || v.set("params", r.params)) && write_json(v, JsonStyle{2, false}, out);
@@ -213,8 +218,11 @@ bool parse_model_record(StringView text, StringView folder, ModelRecord* out) {
   ModelRecord r(a);
   if (v.get("version").as_int() != 1 || !take_text(v, "name", true, &r.name) || !take_text(v, "family", false, &r.family) ||
       !take_text(v, "parameters", false, &r.parameters) || !take_text(v, "quantization", false, &r.quantization) || !take_text(v, "system", false, &r.system) ||
-      !take_text(v, "digest", true, &r.digest) || !take_bytes(v, "bytes", &r.bytes))
+      !take_text(v, "digest", true, &r.digest) || !take_bytes(v, "bytes", &r.bytes) || !take_text(v, "media_digest", false, &r.media_digest) ||
+      !take_text(v, "media_problem", false, &r.media_problem))
     return false;
+  if (v.has("media_bytes") && (!take_bytes(v, "media_bytes", &r.media_bytes) || !valid_digest(r.media_digest))) return false;
+  r.pictures = r.media_bytes && v.get("pictures").as_bool(), r.sounds = r.media_bytes && v.get("sounds").as_bool();
   r.params = v.get("params").is_object() ? v.get("params") : Value::object(a);
   if (!valid_digest(r.digest) || !belongs_to(r.name, folder, a) || !r.folder.assign(folder)) return false;
   *out = util::move(r);
@@ -223,6 +231,7 @@ bool parse_model_record(StringView text, StringView folder, ModelRecord* out) {
 
 bool write_download_state(const ModelStore::State& state, String* out) {
   Value v = Value::object(out->allocator());
+  if (state.media_total && (!v.set_text("media_digest", state.media_digest) || !v.set("media_total", Value::integer(static_cast<int64_t>(state.media_total))))) [[unlikely]] return false;
   return v.set("version", Value::integer(1)) && v.set_text("name", state.name) && v.set_text("digest", state.digest) &&
          v.set("total", Value::integer(static_cast<int64_t>(state.total))) && write_json(v, JsonStyle{2, false}, out);
 }
@@ -231,7 +240,8 @@ bool parse_download_state(StringView text, StringView folder, ModelStore::State*
   allocators::IAllocator& a = out->name.allocator();
   const Value v = parse_json(a, text);
   ModelStore::State s(a);
-  if (v.get("version").as_int() != 1 || !take_text(v, "name", true, &s.name) || !take_text(v, "digest", false, &s.digest) || !take_bytes(v, "total", &s.total))
+  if (v.get("version").as_int() != 1 || !take_text(v, "name", true, &s.name) || !take_text(v, "digest", false, &s.digest) || !take_bytes(v, "total", &s.total) || !take_text(v, "media_digest", false, &s.media_digest) ||
+      (v.has("media_total") && !take_bytes(v, "media_total", &s.media_total)) || (s.media_total ? !valid_digest(s.media_digest) : !s.media_digest.empty()))
     return false;
   if ((!s.digest.empty() && !valid_digest(s.digest)) || !belongs_to(s.name, folder, a)) return false;      // (a copy has no digest yet)
   *out = util::move(s);
@@ -291,8 +301,8 @@ bool ModelStore::list_unfinished(List<Unfinished>* out) {
     if (!model_name_of_folder(folder, &name)) return true;      // (not one of ours)
     const bool known = read_state(folder, &state);
     item.name = util::move(known ? state.name : name.display);
-    item.done = bytes_there(folder);
-    item.total = state.total;
+    item.done = bytes_there(folder) + bytes_there(folder, ModelFile::Media);
+    item.total = state.total + state.media_total;
     item.resumable = known && name.source != ModelName::Source::Local;
     uint64_t at = 0;
     while (at < out->count() && (*out)[at].name.view() < item.name.view()) ++at;
@@ -305,12 +315,12 @@ bool ModelStore::find(StringView name, ModelRecord* out) {
   return parse_model_name(name, &parsed) && read_record(parsed.folder, out);
 }
 
-uint64_t ModelStore::bytes_there(StringView folder) {
+uint64_t ModelStore::bytes_there(StringView folder, ModelFile file) {
   uint64_t bytes = 0;
   for (uint64_t i = 0; i < kMaxParts; ++i) {
     String path(allocator_);
     filesystem::DirectoryEntry entry;
-    if (!path_of(folder, {}, &path) || !append_part(i, &path)) [[unlikely]] return bytes;
+    if (!path_of(folder, {}, &path) || !append_part(file, i, &path)) [[unlikely]] return bytes;
     if (files_.stat(path, &entry) != Status::Ok || entry.type != filesystem::NodeType::File || entry.size > part_bytes_) return bytes;
     bytes += entry.size;
     if (entry.size < part_bytes_) return bytes;
@@ -318,13 +328,13 @@ uint64_t ModelStore::bytes_there(StringView folder) {
   return bytes;
 }
 
-UniquePointer<SplitFileSource> ModelStore::open_parts(StringView folder, uint64_t bytes) {
+UniquePointer<SplitFileSource> ModelStore::open_parts(StringView folder, uint64_t bytes, ModelFile which) {
   UniquePointer<SplitFileSource> source = UniquePointer<SplitFileSource>::make(allocator_, allocator_);
   if (!source) [[unlikely]] return {};
   for (uint64_t i = 0; i < kMaxParts && source->size() < bytes; ++i) {
     String path(allocator_);
     UniquePointer<filesystem::IFile> file;
-    if (!path_of(folder, {}, &path) || !append_part(i, &path) || files_.open_file(path, OpenMode::Read, &file) != Status::Ok || file->size() == 0 ||
+    if (!path_of(folder, {}, &path) || !append_part(which, i, &path) || files_.open_file(path, OpenMode::Read, &file) != Status::Ok || file->size() == 0 ||
         !source->add(util::move(file)))
       return {};
   }
@@ -333,9 +343,11 @@ UniquePointer<SplitFileSource> ModelStore::open_parts(StringView folder, uint64_
 
 UniquePointer<SplitFileSource> ModelStore::open(const ModelRecord& model) { return open_parts(model.folder, model.bytes); }
 
+UniquePointer<SplitFileSource> ModelStore::open_media(const ModelRecord& model) { return open_parts(model.folder, model.media_bytes, ModelFile::Media); }
+
 bool ModelStore::remove_folder(StringView folder) {
   String first(allocator_), record(allocator_), path(allocator_);
-  if (folder.empty() || !path_of(folder, {}, &path) || !path_of(folder, kRecordFile, &record) || !path_of(folder, {}, &first) || !append_part(0, &first)) [[unlikely]]
+  if (folder.empty() || !path_of(folder, {}, &path) || !path_of(folder, kRecordFile, &record) || !path_of(folder, {}, &first) || !append_part(ModelFile::Weights, 0, &first)) [[unlikely]]
     return false;
   // The first part first: while the engine has the model open this is refused, and nothing is lost. Then what makes it a model.
   const Status s = files_.remove(first), r = s == Status::Ok || s == Status::NotFound ? files_.remove(record) : s;
@@ -372,46 +384,149 @@ ModelResult ModelStore::check_space(uint64_t bytes) {
   return free && free < bytes + bytes / 128 ? ModelResult::NotEnoughSpace : ModelResult::Ok;      // (a little more than the file, for the file system itself)
 }
 
+void ModelStore::remove_media(StringView folder) {
+  for (uint64_t i = 0; i < kMaxParts; ++i) {
+    String path(allocator_);
+    if (!path_of(folder, {}, &path) || !append_part(ModelFile::Media, i, &path) || files_.remove(path) != Status::Ok) return;
+  }
+}
+
+ModelResult ModelStore::check_media(ModelRecord* record) {
+  record->pictures = record->sounds = false;
+  if (!record->media_bytes) return ModelResult::Ok;
+  {
+    const UniquePointer<SplitFileSource> weights = open(*record), media = open_media(*record);
+    if (!weights || !media) [[unlikely]] return ModelResult::FileError;
+    MediaEncoder encoder(allocator_);
+    GgufFile model(allocator_);
+    String why(allocator_), key(allocator_);
+    bool ok = encoder.open(*media, &record->media_problem) && model.open(*weights, &why);
+    if (ok) {
+      if (!key.assign(model.text("general.architecture")) || !key.append(".embedding_length")) [[unlikely]] return ModelResult::OutOfMemory;
+      ok = model.integer(key, 0) == encoder.shape().out_width;
+      if (!ok && !record->media_problem.assign("The part for pictures or sound belongs to another model.")) [[unlikely]] return ModelResult::OutOfMemory;
+    }
+    if (ok) {
+      record->pictures = encoder.shape().pictures(), record->sounds = encoder.shape().sounds();
+      record->media_problem.clear();
+      return ModelResult::Ok;
+    }
+    if (record->media_problem.empty() && !record->media_problem.assign(why)) [[unlikely]] return ModelResult::OutOfMemory;
+  }
+  remove_media(record->folder);      // (hundreds of megabytes that are of no use)
+  record->media_bytes = 0;
+  record->media_digest.clear();
+  return ModelResult::Ok;
+}
+
+namespace {
+
+// How many of the words in a file's name, "gemma-3-4b-it-Q4_K_M.gguf", are in another's.
+uint32_t words_shared(StringView name, StringView other) {
+  uint32_t count = 0;
+  for (uint64_t at = 0; at < name.size();) {
+    uint64_t end = at;
+    while (end < name.size() && name[end] != '-' && name[end] != '_' && name[end] != '.') ++end;
+    count += end - at >= 2 && other.contains(name.substr(at, end - at));
+    at = end + 1;
+  }
+  return count;
+}
+
+}  // namespace
+
+// The file beside `path` that is the part of the same model that sees or hears. Its vectors must be as wide as the model's, and among several the one whose name
+// is most like the model's is taken. False: none.
+bool ModelStore::find_media(StringView path, StringView folder, String* media, uint64_t* bytes) {
+  const uint64_t slash = path.rfind('/');
+  if (slash == StringView::npos) return false;
+  const StringView place = slash ? path.first(slash) : StringView("/"), name = path.without_prefix(slash + 1);
+  String key(allocator_), error(allocator_);
+  uint64_t width = 0;
+  {
+    const UniquePointer<SplitFileSource> weights = open_parts(folder, bytes_there(folder));
+    GgufFile model(allocator_);
+    if (!weights || !model.open(*weights, &error) || !key.assign(model.text("general.architecture")) || !key.append(".embedding_length")) return false;
+    width = model.integer(key, 0);
+  }
+  UniquePointer<filesystem::IDirectory> listing;
+  if (files_.open_directory(place, &listing) != Status::Ok) return false;
+  uint32_t best = 0;
+  for (filesystem::DirectoryEntry entry; listing->next(&entry) == Status::Ok;) {
+    const StringView other = entry.name.view();
+    const uint32_t likeness = 1 + words_shared(name, other);
+    if (entry.type != filesystem::NodeType::File || !other.contains("mmproj") || !other.ends_with(".gguf") || likeness <= best || entry.size > kMaxModelBytes) continue;
+    String full(allocator_);
+    UniquePointer<filesystem::IFile> file;
+    SplitFileSource source(allocator_);
+    MediaEncoder encoder(allocator_);
+    if (!full.assign(path.first(slash + 1)) || !full.append(other) || files_.open_file(full, OpenMode::Read, &file) != Status::Ok || !source.add(util::move(file)) || !encoder.open(source, &error) ||
+        encoder.shape().out_width != width)
+      continue;
+    best = likeness, *bytes = source.size();
+    *media = util::move(full);
+  }
+  return best > 0;
+}
+
+// Copies a whole file into the model's folder. `before`: the bytes copied before it, for the progress.
+ModelResult ModelStore::copy_file(StringView path, StringView folder, ModelFile which, uint64_t bytes, uint64_t before, ProgressReporter& report, String* digest) {
+  String to(allocator_);
+  ByteBuffer buffer(allocator_);
+  UniquePointer<filesystem::IFile> source;
+  if (!buffer.put_zeros(kWriteBuffer) || !path_of(folder, {}, &to)) [[unlikely]] return ModelResult::OutOfMemory;
+  if (files_.open_file(path, OpenMode::Read, &source) != Status::Ok) return ModelResult::FileError;
+  crypto::Hasher hasher(crypto::HashKind::Sha256);
+  PartWriter writer(allocator_, files_, to, part_bytes_, 0, hasher, which);
+  while (writer.size() < bytes) {
+    const ByteView piece = buffer.writable_view().at_most(bytes - writer.size());
+    uint64_t got = 0;
+    if (report.cancelled()) return ModelResult::Cancelled;
+    if (source->read(writer.size(), piece, &got) != Status::Ok || got != piece.size()) [[unlikely]] return ModelResult::FileError;
+    if (const Status s = writer.append(piece); s != Status::Ok) [[unlikely]] return file_result(s);
+    report.advance(before + writer.size());
+  }
+  if (const Status s = writer.flush(); s != Status::Ok) [[unlikely]] return file_result(s);
+  return digest_text(hasher, digest) ? ModelResult::Ok : ModelResult::OutOfMemory;
+}
+
 ModelResult ModelStore::import_file(StringView path, ModelRecord* record, ModelProgress* progress) {
   ProgressReporter report(progress, clock_);
   ModelName name(allocator_);
   if (!(record->name.empty() ? local_model_name(path, &name) : parse_model_name(record->name, &name))) return ModelResult::BadName;
-  UniquePointer<filesystem::IFile> source;
-  if (files_.open_file(path, OpenMode::Read, &source) != Status::Ok) return ModelResult::FileError;
-  ByteBuffer buffer(allocator_);
-  if (!buffer.put_zeros(kWriteBuffer)) [[unlikely]] return ModelResult::OutOfMemory;
   State state(allocator_);
-  state.total = source->size();
-  uint64_t got = 0;
-  if (source->read(0, buffer.writable_view().first(4), &got) != Status::Ok) [[unlikely]] return ModelResult::FileError;
-  if (got != 4 || StringView(buffer.view().first(4)) != "GGUF" || state.total > kMaxModelBytes) return ModelResult::NotAModel;
+  {
+    UniquePointer<filesystem::IFile> source;
+    uint8_t start[4] = {};
+    uint64_t got = 0;
+    if (files_.open_file(path, OpenMode::Read, &source) != Status::Ok) return ModelResult::FileError;
+    state.total = source->size();
+    if (source->read(0, ByteView(start), &got) != Status::Ok) [[unlikely]] return ModelResult::FileError;
+    if (got != 4 || StringView(ConstByteView(start)) != "GGUF" || state.total > kMaxModelBytes) return ModelResult::NotAModel;
+    SplitFileSource whole(allocator_);
+    GgufFile head(allocator_);
+    String error(allocator_);
+    if (whole.add(util::move(source)) && head.open(whole, &error) && head.text("general.architecture") == "clip") return ModelResult::MediaPart;
+  }
   ModelRecord existing(allocator_);
   if (read_record(name.folder, &existing)) return ModelResult::OtherVersion;
   const ModelResult space = check_space(state.total);
   if (space != ModelResult::Ok) return space;
-  String folder(allocator_);
-  if (!state.name.assign(name.display) || !path_of(name.folder, {}, &folder)) [[unlikely]] return ModelResult::OutOfMemory;
+  if (!state.name.assign(name.display) || !record->name.assign(name.display) || !record->folder.assign(name.folder)) [[unlikely]] return ModelResult::OutOfMemory;
   ModelResult result = begin(name.folder, state);
   if (result != ModelResult::Ok) [[unlikely]] return result;
 
   report.phase(ModelPhase::Copying, 0, state.total);
-  crypto::Hasher hasher(crypto::HashKind::Sha256);
-  {
-    PartWriter writer(allocator_, files_, folder, part_bytes_, 0, hasher);
-    while (result == ModelResult::Ok && writer.size() < state.total) {
-      const ByteView piece = buffer.writable_view().at_most(state.total - writer.size());
-      if (report.cancelled()) result = ModelResult::Cancelled;
-      else if (source->read(writer.size(), piece, &got) != Status::Ok || got != piece.size()) [[unlikely]] result = ModelResult::FileError;
-      else if (const Status s = writer.append(piece); s != Status::Ok) [[unlikely]] result = file_result(s);
-      else report.advance(writer.size());
-    }
-    if (result == ModelResult::Ok)
-      if (const Status s = writer.flush(); s != Status::Ok) [[unlikely]] result = file_result(s);
+  record->bytes = state.total;
+  result = copy_file(path, name.folder, ModelFile::Weights, state.total, 0, report, &record->digest);
+  String media(allocator_);
+  if (result == ModelResult::Ok && find_media(path, name.folder, &media, &record->media_bytes)) {
+    report.phase(ModelPhase::Copying, state.total, state.total + record->media_bytes);
+    result = check_space(record->media_bytes);
+    if (result == ModelResult::Ok) result = copy_file(media, name.folder, ModelFile::Media, record->media_bytes, state.total, report, &record->media_digest);
+    if (result == ModelResult::Ok) result = check_media(record);
   }
-  if (result == ModelResult::Ok) {
-    record->bytes = state.total;
-    result = digest_text(hasher, &record->digest) && record->name.assign(name.display) && record->folder.assign(name.folder) ? finish(*record) : ModelResult::OutOfMemory;
-  }
+  if (result == ModelResult::Ok) result = finish(*record);
   if (result != ModelResult::Ok) (void)remove_folder(name.folder);
   return result;
 }

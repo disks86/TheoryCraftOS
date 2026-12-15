@@ -24,6 +24,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <map>
+#include <vector>
 #include "Ai/Compute.hpp"
 #include "Ai/Engine.hpp"
 #include "Ai/Sampler.hpp"
@@ -75,15 +77,36 @@ struct TestNpu final : hardware::INeuralProcessingUnit {
   uint32_t compute_units() const override { return 1; }
   uint64_t memory_bytes() const override { return 0; }
   bool computes_in_hardware() const override { return true; }
-  bool matmul_i8(ArrayView<const int8_t> a, ArrayView<const int8_t> b, ArrayView<int32_t> c, uint32_t m, uint32_t n, uint32_t k) override {
-    if (!works || a.size() < uint64_t{m} * k || b.size() < uint64_t{k} * n || c.size() < uint64_t{m} * n) return false;
+  bool matmul_i8(ArrayView<const int8_t>, ArrayView<const int8_t>, ArrayView<int32_t>, uint32_t, uint32_t, uint32_t) override { return false; }
+  struct Matrix {
+    std::vector<int8_t> a;
+    uint32_t rows, columns;
+  };
+  std::map<MatrixId, Matrix> matrices;
+  MatrixId next = 1;
+  std::vector<int32_t> sums;   // [row][strip][vector]
+  size_t row_sums = 0;
+  MatrixId keep_matrix(ArrayView<const int8_t> a, uint32_t rows, uint32_t columns) override {
+    if (a.size() < uint64_t{rows} * columns) return 0;
+    matrices[next] = {std::vector<int8_t>(a.data(), a.data() + uint64_t{rows} * columns), rows, columns};
+    return next++;
+  }
+  void drop_matrix(MatrixId id) override { CHECK(matrices.erase(id) == 1); }
+  bool multiply_matrix(MatrixId id, ArrayView<const int8_t> v, uint32_t count) override {
+    const auto found = matrices.find(id);
+    if (!works || found == matrices.end() || count > kMostVectors || v.size() < uint64_t{count} * found->second.columns) return false;
     ++calls;
-    for (uint32_t i = 0; i < m; ++i)
-      for (uint32_t j = 0; j < n; ++j) {
-        int32_t sum = 0;
-        for (uint32_t x = 0; x < k; ++x) sum += a[uint64_t{i} * k + x] * b[uint64_t{x} * n + j];
-        c[uint64_t{i} * n + j] = sum;
-      }
+    const Matrix& m = found->second;
+    row_sums = size_t{(m.columns + kStripColumns - 1) / kStripColumns} * count;
+    sums.assign(m.rows * row_sums, 0);
+    for (uint32_t r = 0; r < m.rows; ++r)
+      for (uint32_t t = 0; t < count; ++t)
+        for (uint32_t k = 0; k < m.columns; ++k) sums[r * row_sums + k / kStripColumns * count + t] += m.a[uint64_t{r} * m.columns + k] * v[uint64_t{t} * m.columns + k];
+    return true;
+  }
+  bool matrix_sums(uint32_t row, ArrayView<int32_t> out) const override {
+    if ((row + 1) * row_sums > sums.size() || out.size() < row_sums) return false;
+    for (size_t i = 0; i < row_sums; ++i) out[i] = sums[row * row_sums + i];
     return true;
   }
   bool matmul_f32(ArrayView<const float>, ArrayView<const float>, ArrayView<float>, uint32_t, uint32_t, uint32_t) override { return false; }
@@ -164,7 +187,7 @@ static void test_arithmetic() {
   // Rows of every quantized type, with arbitrary bytes: taking them apart (what products use) and expanding them (what the embedding uses) agree, and the fast
   // product agrees with the plain one.
   const VectorMath* maths[] = {&portable_math(), &vector_math(true)};
-  for (const uint32_t t : {2u, 3u, 6u, 7u, 8u, 10u, 11u, 12u, 13u, 14u, 20u, 23u}) {
+  for (const uint32_t t : {2u, 3u, 6u, 7u, 8u, 10u, 11u, 12u, 13u, 14u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 29u}) {
     const TensorType type = static_cast<TensorType>(t);
     const uint64_t bytes = tensor_row_bytes(type, 256);
     CHECK(bytes > 0 && tensor_row_bytes(type, 255) == 0);
@@ -206,7 +229,7 @@ static void test_arithmetic() {
       }
     }
   }
-  CHECK(!tensor_type_info(4u) && !tensor_type_info(16u) && !tensor_type_info(0xFFFFFFFFu));
+  CHECK(!tensor_type_info(4u) && !tensor_type_info(24u) && !tensor_type_info(0xFFFFFFFFu));
 }
 
 static void test_models() {
@@ -218,6 +241,7 @@ static void test_models() {
       {"qwen2", 3, 64, 4, 1, 16, 96, 0, 0, false, true, true},
       {"qwen3moe", 4, 64, 4, 2, 16, 64, 8, 2, true, false, true},
       {"granitemoe", 3, 64, 4, 4, 16, 64, 6, 3, false, false, false},
+      {"qwen3", 3, 64, 4, 2, 16, 96, 0, 0, true, false, true, 4},
   };
   for (const RandomShape& s : shapes) {
     const std::string model = ai_test::random_model(s);
@@ -253,7 +277,8 @@ static void test_models() {
       CHECK(r.ok && npu.calls > 0 && difference(whole, r) < 0.12f);
       if (less.ok) CHECK(difference(r, less) < 0.05f);      // (a buffer written anew is prepared anew)
       npu.works = false;
-      CHECK(!run(model, device, uint64_t{1} << 28).ok || true);      // (it must not crash; the CPU may step in)
+      const Run broken = run(model, device, uint64_t{1} << 28);      // (the CPU steps in)
+      CHECK(broken.ok && difference(whole, broken) < 1e-4f);
     }
   }
 }
@@ -344,10 +369,44 @@ static void test_sampler() {
 }
 
 // Files that are cut short or have bits flipped: refused or read, never a crash (the sanitizers watch), and never loaded with sizes that make no sense.
+// The speeds of a stretched model's pairs against the YaRN paper's formulas (arXiv 2309.00071, section 3.4), worked out with the C library.
+static void test_yarn() {
+  struct Case {
+    uint32_t width, context;
+    double base, factor;
+  };
+  for (const Case& c : {Case{128, 32768, 1e6, 4}, Case{128, 4096, 1e4, 16}, Case{64, 8192, 5e5, 8}, Case{16, 64, 1e4, 4}, Case{16, 64, 1e4, 1}}) {
+    ai_test::ModelWriter w;
+    uint32_t vocabulary = 0;
+    w.text("general.architecture", "qwen3");
+    w.integer("qwen3.block_count", 1), w.integer("qwen3.embedding_length", c.width), w.integer("qwen3.context_length", c.context), w.integer("qwen3.attention.head_count", 1), w.integer("qwen3.feed_forward_length", 8);
+    w.real("qwen3.rope.freq_base", static_cast<float>(c.base)), w.text("qwen3.rope.scaling.type", "yarn"), w.real("qwen3.rope.scaling.factor", static_cast<float>(c.factor));
+    w.integer("qwen3.rope.scaling.original_context_length", c.context);
+    ai_test::byte_vocabulary(w, {}, &vocabulary);
+    const std::string bytes = w.file();
+    MemorySource source(bytes);
+    GgufFile file(g_pool);
+    String error(g_pool);
+    ModelShape s;
+    CHECK(file.open(source, &error) && read_model_shape(file, &s, &error));
+    const auto pair_of = [&](double turns) { return c.width * log(c.context / (turns * 2 * M_PI)) / (2 * log(c.base)); };
+    const double low = fmax(floor(pair_of(32)), 0), high = fmin(ceil(pair_of(1)), c.width - 1);
+    bool kept = false, stretched = false;
+    for (uint32_t i = 0; i < c.width / 2; ++i) {
+      const double plain = 1 / pow(c.base, 2.0 * i / c.width), ramp = fmin(fmax((i - low) / (high - low), 0), 1), wanted = plain / c.factor * ramp + plain * (1 - ramp);
+      CHECK(fabs(s.turn_speed(i) - wanted) < 1e-9 * wanted);
+      kept |= s.turn_speed(i) == plain || fabs(s.turn_speed(i) / plain - 1) < 1e-12, stretched |= fabs(s.turn_speed(i) * c.factor / plain - 1) < 1e-9;
+    }
+    CHECK(kept && (stretched || c.context == 64) && s.turn_speed(c.width / 2) == 0);
+    CHECK(fabs(s.rope_magnitude - (0.1 * log(c.factor) + 1)) < 1e-9 && s.context == c.context * static_cast<uint32_t>(c.factor));
+  }
+}
+
 static void test_damaged() {
   WorkerPool pool(g_pool, 2, nullptr);
   CpuTensorDevice cpu(g_pool, pool, uint64_t{1} << 28);
   RandomShape small;
+  small.yarn = 2;
   small.layers = 1, small.width = 32, small.heads = 2, small.kv_heads = 1, small.feed_forward = 32;
   const std::string good = ai_test::random_model(small);
   const uint64_t head = good.find("blk.0.ffn_down.weight") + 100;
@@ -387,6 +446,7 @@ int main() {
   test_tokenizer();
   test_sampler();
   test_compute_order();
+  test_yarn();
   test_models();
   test_damaged();
   CHECK(g_pool.live == 0);

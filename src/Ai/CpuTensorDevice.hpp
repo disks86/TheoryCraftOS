@@ -36,6 +36,7 @@ class CpuTensorDevice : public ITensorDevice {
   DeviceKind kind() const override { return DeviceKind::Processor; }
   StringView name() const override { return "CPU"; }
   uint64_t memory_bytes() const override { return memory_; }
+  uint64_t used_bytes() const override { return used_; }
   bool shares_memory() const override { return true; }
 
   BufferId create_buffer(uint64_t bytes, bool readable) override;
@@ -47,12 +48,13 @@ class CpuTensorDevice : public ITensorDevice {
 
   void multiply(const Weights& w, Floats x, Floats y, uint32_t count) override;
   void normalize(Floats weight, Floats x, Floats y, uint32_t width, uint32_t count, float epsilon) override;
+  void center(Floats x, Floats y, uint32_t width, uint32_t count) override;
   void add(Floats a, float a_scale, Floats b, float b_scale, Floats y, uint32_t n) override;
   void add_to_each(Floats bias, Floats x, uint32_t width, uint32_t count) override;
   void gate(Activation activation, Floats gate, Floats up, Floats y, uint32_t n) override;
   void rotate(Floats x, Floats turns, uint32_t heads, uint32_t width, uint32_t count, bool neighbours) override;
   void store_keys(const AttentionLayout& a, Floats keys, Floats values, uint32_t past, uint32_t count) override;
-  void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale) override;
+  void attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale, bool together) override;
   void gather(Floats x, Floats index, Floats y, uint32_t width, uint32_t count) override;
   void scatter_add(Floats x, Floats index, Floats scale, Floats y, uint32_t width, uint32_t count) override;
 

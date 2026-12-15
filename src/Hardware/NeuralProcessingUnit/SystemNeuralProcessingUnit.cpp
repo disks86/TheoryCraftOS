@@ -64,10 +64,11 @@ SystemNeuralProcessingUnit::SystemNeuralProcessingUnit(const IPciBus& pci, ICent
     }
   }
   hardware_present_ = active_ != nullptr;
-  if (hardware_present_) description_.append(", computation on the CPU until a native driver exists");
+  if (hardware_present_) description_.append(", computation on the CPU until it is started");
   else description_.assign("no NPU hardware found, computation on the CPU");
   if (!active_) active_ = new (storage_) SoftwareNeuralProcessingUnit(cpu, scheduler);
   active_->initialize();
+  resting_ = active_;
 }
 
 namespace {
@@ -181,6 +182,11 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   return IntelNpuDeviceError::None;
 }
 
+void SystemNeuralProcessingUnit::stop_amd_device() {
+  if (amd_accel_ && active_ == amd_accel_.get()) active_ = resting_;
+  amd_accel_.reset(), amd_exec_.reset(), amd_dev_.reset();
+}
+
 AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IRegisterMapper* mmio, allocators::IAllocator& allocator, ConstByteView firmware,
                                                          ConstByteView cert_firmware, const IClock* clock) {
   constexpr uint16_t kPciCommand = 0x04;
@@ -220,6 +226,28 @@ AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IR
     description_.append(", ");
     description_.append_uint(amd_dev_->total_columns());
     description_.append(" AIE columns");
+  }
+  if (id.generation != AmdXdnaGeneration::Xdna2) return AmdXdnaError::None;  // the compiler makes programs for XDNA 2's tiles only
+  amd_exec_ = UniquePointer<AmdXdnaExecutor>::make(allocator, *amd_dev_, allocator, clock);
+  if (amd_exec_) amd_accel_ = UniquePointer<AmdXdnaAccelerator>::make(allocator, cpu_, scheduler_, *amd_exec_, allocator);
+  if (!amd_accel_) [[unlikely]] return AmdXdnaError::None;
+  amd_accel_->set_clock(clock);
+  if (amd_accel_->start()) {
+    active_ = amd_accel_.get();
+    description_.append("; test programs right, matrices are multiplied on the NPU");
+  } else {
+    description_.append("; not used: ");
+    description_.append(amd_accel_->problem());
+    if (amd_accel_->error() != AmdXdnaError::None) {
+      description_.append(", ");
+      description_.append(amd_xdna_error_name(amd_accel_->error()));
+    }
+    if (amd_exec_->last_status()) {
+      description_.append(", firmware status 0x");
+      char digits[9] = {};
+      for (uint32_t i = 0; i < 8; ++i) digits[i] = "0123456789abcdef"[amd_exec_->last_status() >> (28 - 4 * i) & 15];
+      description_.append(digits);
+    }
   }
   return AmdXdnaError::None;
 }

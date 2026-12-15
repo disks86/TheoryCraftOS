@@ -33,8 +33,9 @@ class INeuralProcessingUnit : public IHardware {
  public:
   virtual uint32_t compute_units() const = 0;  // independent execution units
   virtual uint64_t memory_bytes() const = 0;   // dedicated on-device memory (0 = shares system RAM)
-  // Whether the calculations below run on a neural unit of the machine's own. False for the units of this tree so far: without the maker's compiler and
-  // firmware their matrix maths is done by the CPU's cores, and a caller that has a better way to use those (or a GPU) should take it.
+  // Whether large multiplications of 8-bit matrices (matmul_i8 and the kept matrices below) run on a neural unit of the machine's own. False where the CPU's
+  // cores do them, because there is no such unit, its firmware is not running, or this tree has no compiler for it (Intel's): a caller that has a better way
+  // to use those (or a GPU) should take it. May become false when the unit fails. Where it is true the unit keeps matrices.
   virtual bool computes_in_hardware() const { return false; }
   // The clock the unit times its work with (nullptr: it does not). It must outlive the unit.
   virtual void set_clock(const IClock* /*clock*/) {}
@@ -51,6 +52,21 @@ class INeuralProcessingUnit : public IHardware {
   // The same in 32-bit floating point.
   virtual bool matmul_f32(ArrayView<const float> a, ArrayView<const float> b, ArrayView<float> c, uint32_t m,
                           uint32_t n, uint32_t k) = 0;
+
+  // A matrix the unit keeps in its own form, to multiply many vectors by, as a neural network does with its weights. It is cut into strips of
+  // kStripColumns columns (the last may be narrower), and the sums of each strip are given separately, so that each can have its own scale.
+  //
+  // keep_matrix() copies `a` [rows x columns] and returns its number, or 0 if the unit cannot keep it (the default): use matmul_i8 then.
+  using MatrixId = uint32_t;
+  static constexpr uint32_t kStripColumns = 256;
+  static constexpr uint32_t kMostVectors = 64;
+  virtual MatrixId keep_matrix(ArrayView<const int8_t> /*a*/, uint32_t /*rows*/, uint32_t /*columns*/) { return 0; }
+  virtual void drop_matrix(MatrixId /*matrix*/) {}
+  // Multiplies a kept matrix by `count` vectors (up to kMostVectors), one after another in `vectors` (count x columns). False if it failed; nothing is lost
+  // but the result. The sums are read with matrix_sums() until the next multiplication, also from several threads at once: for row `row`, `out` gets the sum
+  // of each strip for each vector, [strips x count].
+  virtual bool multiply_matrix(MatrixId /*matrix*/, ArrayView<const int8_t> /*vectors*/, uint32_t /*count*/) { return false; }
+  virtual bool matrix_sums(uint32_t /*row*/, ArrayView<int32_t> /*out*/) const { return false; }
 
   // Element-wise, in place, over the whole view.
   virtual bool activate(ArrayView<float> data, NpuActivation kind) = 0;

@@ -17,6 +17,7 @@
  */
 
 #include "Ai/GpuTensorDevice.hpp"
+#include "Ai/IqBlocks.hpp"
 #include "Math/FloatMath.hpp"
 
 namespace ai {
@@ -69,6 +70,11 @@ BufferId GpuTensorDevice::create_buffer(uint64_t bytes, bool readable) {
   buffers_[slot] = Buffer{buffer, bytes, readable};
   used_ += bytes;
   return slot + 1;
+}
+
+uint64_t GpuTensorDevice::used_bytes() const {
+  kernel::ScopedMutex guard(lock_);
+  return used_;
 }
 
 void GpuTensorDevice::destroy_buffer(BufferId buffer) {
@@ -173,13 +179,24 @@ void GpuTensorDevice::multiply(const Weights& w, Floats x, Floats y, uint32_t co
   if (!weights.buffer || row_bytes == 0 || w.columns % least || w.offset % alignment || w.offset > weights.bytes || w.rows > (weights.bytes - w.offset) / row_bytes ||
       !has(x, uint64_t{w.columns} * count) || !has(y, uint64_t{w.rows} * count)) [[unlikely]]
     return fail();
+  const bool iq = is_iq_type(w.type);
+  if (iq && !iq_steps_) {
+    iq_steps_ = create_buffer(kIqStepBytes, false);
+    if (!iq_steps_ || !write(iq_steps_, 0, iq_steps())) [[unlikely]] {
+      destroy_buffer(iq_steps_);
+      iq_steps_ = 0;
+      return fail();
+    }
+  }
   uint32_t done = 0;
   for (const uint32_t tokens : {kTokensTogether, 1u}) {
     const uint32_t n = (count - done) / tokens;
     if (n == 0) continue;
     Pipeline* p = pipeline(GpuShader::Multiply, w.type, tokens);
     work_ += row_bytes * w.rows * n;
-    run(p, {w.buffer, x.buffer, y.buffer}, {u32(w.offset), u32(row_bytes), u32(x.offset), u32(y.offset), w.columns, w.rows, done, 0}, groups(w.rows, 64), n);
+    const std::initializer_list<uint32_t> places = {u32(w.offset), u32(row_bytes), u32(x.offset), u32(y.offset), w.columns, w.rows, done, 0};
+    if (iq) run(p, {w.buffer, x.buffer, y.buffer, iq_steps_}, places, groups(w.rows, 64), n);
+    else run(p, {w.buffer, x.buffer, y.buffer}, places, groups(w.rows, 64), n);
     done += n * tokens;
   }
 }
@@ -189,6 +206,12 @@ void GpuTensorDevice::normalize(Floats weight, Floats x, Floats y, uint32_t widt
   if (width % 4 || !has(x, n) || !has(y, n) || (weight.buffer && !has(weight, width))) [[unlikely]] return fail();
   Pipeline* p = pipeline(weight.buffer ? GpuShader::Normalize : GpuShader::NormalizePlain);
   run(p, {weight.buffer ? weight.buffer : x.buffer, x.buffer, y.buffer}, {u32(weight.offset), u32(x.offset), u32(y.offset), 0, width, count, bits(epsilon), 0}, count);
+}
+
+void GpuTensorDevice::center(Floats x, Floats y, uint32_t width, uint32_t count) {
+  const uint64_t n = uint64_t{width} * count;
+  if (width % 4 || !has(x, n) || !has(y, n)) [[unlikely]] return fail();
+  run(pipeline(GpuShader::Center), {x.buffer, y.buffer}, {u32(x.offset), u32(y.offset), width, 0}, count);
 }
 
 void GpuTensorDevice::add(Floats a, float a_scale, Floats b, float b_scale, Floats y, uint32_t n) {
@@ -205,7 +228,7 @@ void GpuTensorDevice::add_to_each(Floats bias, Floats x, uint32_t width, uint32_
 
 void GpuTensorDevice::gate(Activation activation, Floats gate, Floats up, Floats y, uint32_t n) {
   if (n % 4 || !has(gate, n) || !has(up, n) || !has(y, n)) [[unlikely]] return fail();
-  Pipeline* p = pipeline(activation == Activation::Gelu ? GpuShader::GateGelu : GpuShader::GateSilu);
+  Pipeline* p = pipeline(activation == Activation::Gelu ? GpuShader::GateGelu : activation == Activation::ExactGelu ? GpuShader::GateExactGelu : GpuShader::GateSilu);
   run(p, {gate.buffer, up.buffer, y.buffer}, {u32(gate.offset), u32(up.offset), u32(y.offset), n / 4}, groups(n / 4, 64));
 }
 
@@ -235,7 +258,7 @@ bool GpuTensorDevice::ensure_scores(uint64_t bytes) {
   return scores_ != 0;
 }
 
-void GpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale) {
+void GpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y, uint32_t past, uint32_t count, uint32_t window, float scale, bool together) {
   const uint64_t width = uint64_t{a.heads} * a.head_width, all = uint64_t{a.kv_heads} * a.head_width * a.capacity / 2;
   if (width == 0 || a.kv_heads == 0 || a.heads % a.kv_heads || a.head_width % 8 || a.capacity % 4 || count == 0 || past > a.capacity || count > a.capacity - past || !has(queries, width * count) ||
       !has(y, width * count) || !has(Floats{a.keys, 0}, all) || !has(Floats{a.values, 0}, all)) [[unlikely]]
@@ -244,12 +267,12 @@ void GpuTensorDevice::attend(const AttentionLayout& a, Floats queries, Floats y,
   const uint32_t positions = (past + count + 3) & ~3u, row = positions + 4, share = a.heads / a.kv_heads;
   const uint64_t one = uint64_t{a.heads} * row * 4, room = working_bytes(one, count);
   if (!ensure_scores(room < working_bytes(uint64_t{a.heads} * (a.capacity + 4) * 4, count) ? working_bytes(uint64_t{a.heads} * (a.capacity + 4) * 4, count) : room)) [[unlikely]] return fail();
-  const uint32_t together = u32(scores_bytes_ / one);
+  const uint32_t at_once = u32(scores_bytes_ / one);
   for (uint32_t done = 0; done < count;) {
-    const uint32_t n = count - done < together ? count - done : together, rows = n * a.heads;
+    const uint32_t n = count - done < at_once ? count - done : at_once, rows = n * a.heads;
     const Floats q = queries.at(width * done), out = y.at(width * done);
     run(pipeline(GpuShader::Scores), {q.buffer, a.keys, scores_},
-        {u32(q.offset), a.heads, a.head_width, a.capacity, share, past + done, bits(scale), positions, window ? window : 0x40000000u, row, 0, 0}, groups(positions, 64), rows);
+        {u32(q.offset), a.heads, a.head_width, a.capacity, share, past + done, bits(scale), positions, window ? window : 0x40000000u, row, together ? past + count : 0, 0}, groups(positions, 64), rows);
     run(pipeline(GpuShader::Softmax), {scores_}, {positions, row, 0, 0}, rows);
     run(pipeline(GpuShader::Collect), {scores_, a.values, out.buffer}, {u32(out.offset), a.heads, a.head_width, a.capacity, share, positions, row, 0}, a.head_width / 4, rows);
     done += n;

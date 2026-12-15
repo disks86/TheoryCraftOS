@@ -66,7 +66,7 @@ bool write_count(uint64_t count, String* out) {
 struct Receiver {
   PartWriter& writer;
   ProgressReporter& report;
-  uint64_t total, start = 0;
+  uint64_t total, before, start = 0;
   uint64_t position = 0;      // within what this request brings
   Status status = Status::Ok;
   bool nonsense = false;      // it began behind what was asked for
@@ -86,7 +86,7 @@ bool receive(void* context, ConstByteView bytes) {
   const uint64_t known = have - at;
   if (known < wanted.size()) {
     r.status = r.writer.append(wanted.dropped(known));
-    r.report.advance(r.writer.size());
+    r.report.advance(r.before + r.writer.size());
   }
   return r.status == Status::Ok && wanted.size() == bytes.size();
 }
@@ -107,6 +107,8 @@ ModelResult parse_manifest(StringView text, ModelManifest* out) {
     if (type == "application/vnd.ollama.image.model") {
       if (!m.model.digest.empty()) return ModelResult::SplitModel;
       if (!take_blob(layer, kMaxModelBytes, &m.model)) return ModelResult::ServerError;
+    } else if (type == "application/vnd.ollama.image.projector") {
+      if (m.media.digest.empty() && !take_blob(layer, kMaxModelBytes, &m.media)) return ModelResult::ServerError;
     } else if (type == "application/vnd.ollama.image.adapter") {
       return ModelResult::Unsupported;
     } else if (type == "application/vnd.ollama.image.params" || type == "application/vnd.ollama.image.system") {
@@ -127,6 +129,25 @@ bool parse_model_config(StringView text, ModelRecord* out) {
   if (!v.get("model_format").as_text().equals("gguf") && v.has("model_format")) return false;
   return out->family.assign(family) && out->parameters.assign(v.get("model_type").as_text()) &&
          out->quantization.assign(type == "unknown" ? StringView() : type);      // (Hugging Face says "unknown" for most repositories)
+}
+
+bool choose_media_file(const Value& info, StringView file, String* out) {
+  const Value& files = info.get("siblings");
+  const uint64_t slash = file.rfind('/');
+  const StringView folder = slash == StringView::npos ? StringView() : file.first(slash + 1);
+  uint32_t best = 0;
+  out->clear();
+  for (uint64_t i = 0; files.is_array() && i < files.size(); ++i) {
+    const StringView name = files.at(i).get("rfilename").as_text();
+    if (!name.starts_with(folder) || !name.ends_with(".gguf")) continue;
+    const StringView own = name.without_prefix(folder.size());
+    if (!own.contains("mmproj") || own.find('/') != StringView::npos) continue;
+    const uint32_t liking = own.contains("f16") || own.contains("F16") ? 3 : own.contains("f32") || own.contains("F32") ? 1 : 2;
+    if (liking <= best) continue;
+    best = liking;
+    if (!out->assign(name)) [[unlikely]] return false;
+  }
+  return true;
 }
 
 bool parse_lfs_pointer(StringView text, ModelManifest::Blob* out) {
@@ -198,7 +219,7 @@ ModelResult ModelDownload::fetch_blob(const ModelName& name, const ModelManifest
   return ModelResult::ServerError;
 }
 
-ModelResult ModelDownload::ask_registry(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url) {
+ModelResult ModelDownload::ask_registry(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url) {
   String body(store_.allocator());
   const StringView manifest_url[] = {"https://", name.host, "/v2/", name.space, "/", name.repository, "/manifests/", name.tag};
   if (!join(url, manifest_url)) [[unlikely]] return ModelResult::OutOfMemory;
@@ -229,48 +250,65 @@ ModelResult ModelDownload::ask_registry(const ModelName& name, ProgressReporter&
   }
   record->bytes = manifest.model.bytes;
   record->digest = util::move(manifest.model.digest);
+  record->media_bytes = manifest.media.bytes;
+  record->media_digest = util::move(manifest.media.digest);
   const StringView blob_url[] = {"https://", name.host, "/v2/", name.space, "/", name.repository, "/blobs/", record->digest};
+  const StringView media_blob_url[] = {"https://", name.host, "/v2/", name.space, "/", name.repository, "/blobs/", record->media_digest};
+  if (record->media_bytes && !join(media_url, media_blob_url)) [[unlikely]] return ModelResult::OutOfMemory;
   return join(url, blob_url) ? ModelResult::Ok : ModelResult::OutOfMemory;
 }
 
-// A file no tag can name: its size and checksum are in what the repository has in its place, and the architecture in the site's description of the repository.
-ModelResult ModelDownload::ask_file(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url) {
+// What a repository has in the place of a large file: its size and checksum. *url is where the file itself is.
+ModelResult ModelDownload::ask_pointer(const ModelName& name, StringView file, ProgressReporter& report, ModelManifest::Blob* blob, String* url) {
   String body(store_.allocator());
-  const StringView pointer_url[] = {"https://", name.host, "/", name.space, "/", name.repository, "/raw/", name.revision, "/", name.path};
+  const StringView pointer_url[] = {"https://", name.host, "/", name.space, "/", name.repository, "/raw/", name.revision, "/", file};
   if (!join(url, pointer_url)) [[unlikely]] return ModelResult::OutOfMemory;
-  ModelResult r = fetch(*url, "*/*", kMaxPointer, report, &body);
+  const ModelResult r = fetch(*url, "*/*", kMaxPointer, report, &body);
   if (r != ModelResult::Ok) return r;
-  ModelManifest::Blob blob(store_.allocator());
-  if (!parse_lfs_pointer(body, &blob)) {
+  if (!parse_lfs_pointer(body, blob)) {
     explain(*url, "not a large file");
     return ModelResult::NotAModel;
   }
-  const StringView info_url[] = {"https://", name.host, "/api/models/", name.space, "/", name.repository, "?expand%5B%5D=gguf"};
-  if (!join(url, info_url)) [[unlikely]] return ModelResult::OutOfMemory;
-  r = fetch(*url, "application/json", kMaxRepositoryInfo, report, &body);
+  const StringView file_url[] = {"https://", name.host, "/", name.space, "/", name.repository, "/resolve/", name.revision, "/", file};
+  return join(url, file_url) ? ModelResult::Ok : ModelResult::OutOfMemory;
+}
+
+// A file no tag can name. The architecture is in the site's description of the repository, and what other files there are.
+ModelResult ModelDownload::ask_file(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url) {
+  String body(store_.allocator()), media(store_.allocator()), info_address(store_.allocator());
+  ModelManifest::Blob blob(store_.allocator());
+  if (name.path.view().contains("mmproj")) return ModelResult::MediaPart;
+  ModelResult r = ask_pointer(name, name.path, report, &blob, url);
+  if (r != ModelResult::Ok) return r;
+  const StringView info_url[] = {"https://", name.host, "/api/models/", name.space, "/", name.repository, "?expand%5B%5D=gguf&expand%5B%5D=siblings"};
+  if (!join(&info_address, info_url)) [[unlikely]] return ModelResult::OutOfMemory;
+  r = fetch(info_address, "application/json", kMaxRepositoryInfo, report, &body);
   if (r == ModelResult::Cancelled) return r;
   if (r == ModelResult::Ok) {      // (it is only a description: without it the download goes on)
     const Value info = parse_json(store_.allocator(), body);
     const Value& gguf = info.get("gguf");
     const int64_t count = gguf.get("total").as_int();
-    if (!record->family.assign(gguf.get("architecture").as_text()) || (count > 0 && !write_count(static_cast<uint64_t>(count), &record->parameters))) [[unlikely]]
+    if (!record->family.assign(gguf.get("architecture").as_text()) || (count > 0 && !write_count(static_cast<uint64_t>(count), &record->parameters)) || !choose_media_file(info, name.path, &media)) [[unlikely]]
       return ModelResult::OutOfMemory;
   }
   if (options_.supported && !options_.supported(options_.context, record->family)) return ModelResult::Unsupported;
   record->bytes = blob.bytes;
   record->digest = util::move(blob.digest);
-  const StringView file_url[] = {"https://", name.host, "/", name.space, "/", name.repository, "/resolve/", name.revision, "/", name.path};
-  return join(url, file_url) ? ModelResult::Ok : ModelResult::OutOfMemory;
+  if (media.empty()) return ModelResult::Ok;
+  r = ask_pointer(name, media, report, &blob, media_url);
+  record->media_bytes = blob.bytes;
+  record->media_digest = util::move(blob.digest);
+  return r;
 }
 
-ModelResult ModelDownload::ask(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url) {
+ModelResult ModelDownload::ask(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url) {
   if (name.source == ModelName::Source::Local) return ModelResult::NoSuchModel;      // (there is no server to get it from)
   const bool file = name.source == ModelName::Source::File;
   const StringView named = file ? name.path.view() : name.tag.view();
   if (is_split_part(named)) return ModelResult::SplitModel;
   record->params = Value::object(store_.allocator());
   if (!record->params.defined() || !record->name.assign(name.display) || !record->folder.assign(name.folder)) [[unlikely]] return ModelResult::OutOfMemory;
-  const ModelResult r = file ? ask_file(name, report, record, url) : ask_registry(name, report, record, url);
+  const ModelResult r = file ? ask_file(name, report, record, url, media_url) : ask_registry(name, report, record, url, media_url);
   if (r == ModelResult::Ok && record->quantization.empty() && !record->quantization.assign(quantization_in(named))) [[unlikely]] return ModelResult::OutOfMemory;
   return r;
 }
@@ -282,25 +320,36 @@ ModelResult ModelDownload::run(StringView name, ModelProgress* progress, ModelRe
   ProgressReporter report(progress, store_.clock());
   ModelName parsed(a);
   ModelRecord wanted(a), existing(a);
-  String url(a);
+  String url(a), media_url(a);
   detail_.clear();
   if (!parse_model_name(name, &parsed)) {
     explain(name);
     return ModelResult::BadName;
   }
   report.phase(ModelPhase::Asking, 0, 0);
-  ModelResult r = ask(parsed, report, &wanted, &url);
+  ModelResult r = ask(parsed, report, &wanted, &url, &media_url);
   if (r != ModelResult::Ok) return r;
 
-  if (store_.find(name, &existing) && store_.open(existing)) {      // (one whose parts are not all there any more is fetched again)
-    if (existing.digest != wanted.digest) return ModelResult::OtherVersion;
+  const bool here = store_.find(name, &existing) && store_.open(existing);      // (one whose parts are not all there any more is fetched again)
+  if (here && existing.digest != wanted.digest) return ModelResult::OtherVersion;
+  const bool has_media = here && existing.media_bytes && store_.open_media(existing);
+  if (here && (has_media || !wanted.media_bytes || !existing.media_problem.empty())) {
     if (record) *record = util::move(existing);
     return ModelResult::Ok;
   }
-  r = transfer(wanted, url, report);
+  const uint64_t all = wanted.bytes + wanted.media_bytes;
+  if (here) {      // (stored before its part that sees or hears was known about: only that is fetched)
+    r = store_.check_space(wanted.media_bytes);
+  } else {
+    r = prepare(wanted);
+    if (r == ModelResult::Ok) r = transfer(Piece{ModelFile::Weights, wanted.folder, wanted.digest, url, wanted.bytes, 0, all}, report);
+  }
+  if (r == ModelResult::Ok && wanted.media_bytes) r = transfer(Piece{ModelFile::Media, wanted.folder, wanted.media_digest, media_url, wanted.media_bytes, wanted.bytes, all}, report);
+  if (r == ModelResult::Ok) r = store_.check_media(&wanted);
   if (r == ModelResult::Ok) r = store_.finish(wanted);
   // A wrong file is of no use, and neither is a folder with nothing in it.
-  if (r == ModelResult::Damaged || (r != ModelResult::Ok && store_.bytes_there(wanted.folder) == 0)) (void)store_.remove_folder(wanted.folder);
+  if (here && r == ModelResult::Damaged) store_.remove_media(wanted.folder);
+  if (!here && (r == ModelResult::Damaged || (r != ModelResult::Ok && store_.bytes_there(wanted.folder) == 0))) (void)store_.remove_folder(wanted.folder);
   if (r == ModelResult::Ok) {
     detail_.clear();      // (of a connection that broke on the way)
     if (record) *record = util::move(wanted);
@@ -308,30 +357,33 @@ ModelResult ModelDownload::run(StringView name, ModelProgress* progress, ModelRe
   return r;
 }
 
-ModelResult ModelDownload::transfer(const ModelRecord& record, StringView url, ProgressReporter& report) {
+// Makes the model's folder ready: what an earlier try left counts only if it is of the same files.
+ModelResult ModelDownload::prepare(const ModelRecord& record) {
+  ModelStore::State state(store_.allocator());
+  const bool known = store_.read_state(record.folder, &state) && state.digest == record.digest && state.total == record.bytes && state.media_total == record.media_bytes && state.media_digest == record.media_digest;
+  const uint64_t have = known ? store_.bytes_there(record.folder) : 0, media = known ? store_.bytes_there(record.folder, ModelFile::Media) : 0;
+  const bool sound = have <= record.bytes && media <= record.media_bytes;
+  const ModelResult space = store_.check_space(record.bytes + record.media_bytes - (sound ? have + media : 0));
+  if (space != ModelResult::Ok || (sound && have + media)) return space;
+  state.total = record.bytes, state.media_total = record.media_bytes;
+  if (!state.name.assign(record.name) || !state.digest.assign(record.digest) || !state.media_digest.assign(record.media_digest)) [[unlikely]] return ModelResult::OutOfMemory;
+  return store_.begin(record.folder, state);
+}
+
+ModelResult ModelDownload::transfer(const Piece& p, ProgressReporter& report) {
   allocators::IAllocator& a = store_.allocator();
   String folder(a), digest(a);
-  ModelStore::State state(a);
-  if (!store_.path_of(record.folder, {}, &folder)) [[unlikely]] return ModelResult::OutOfMemory;
-
-  // What an earlier try left counts only if it is of the same file.
-  uint64_t have = 0;
-  const bool known = store_.read_state(record.folder, &state) && state.digest == record.digest && state.total == record.bytes;
-  if (known) have = store_.bytes_there(record.folder);
-  if (have > record.bytes) have = 0;
-  const ModelResult space = store_.check_space(record.bytes - have);
-  if (space != ModelResult::Ok) return space;
-  if (have == 0) {
-    state.total = record.bytes;
-    if (!state.name.assign(record.name) || !state.digest.assign(record.digest)) [[unlikely]] return ModelResult::OutOfMemory;
-    const ModelResult r = store_.begin(record.folder, state);
-    if (r != ModelResult::Ok) [[unlikely]] return r;
+  if (!store_.path_of(p.folder, {}, &folder)) [[unlikely]] return ModelResult::OutOfMemory;
+  uint64_t have = store_.bytes_there(p.folder, p.file);
+  if (have > p.bytes) [[unlikely]] {      // (only of a part for pictures or sound beside a finished model)
+    store_.remove_media(p.folder);
+    have = 0;
   }
 
   crypto::Hasher hasher(crypto::HashKind::Sha256);
   if (have) {
     report.phase(ModelPhase::Checking, 0, have);
-    const UniquePointer<SplitFileSource> parts = store_.open_parts(record.folder, have);
+    const UniquePointer<SplitFileSource> parts = store_.open_parts(p.folder, have, p.file);
     ByteBuffer buffer(a);
     if (!buffer.put_zeros(kHashPiece)) [[unlikely]] return ModelResult::OutOfMemory;
     if (!parts) [[unlikely]] return ModelResult::FileError;
@@ -345,20 +397,20 @@ ModelResult ModelDownload::transfer(const ModelRecord& record, StringView url, P
     }
   }
 
-  PartWriter writer(a, store_.files(), folder, store_.part_bytes(), have, hasher);
-  for (uint32_t attempt = 0; writer.size() < record.bytes; ++attempt) {
+  PartWriter writer(a, store_.files(), folder, store_.part_bytes(), have, hasher, p.file);
+  for (uint32_t attempt = 0; writer.size() < p.bytes; ++attempt) {
     const uint64_t before = writer.size();
-    report.phase(ModelPhase::Downloading, before, record.bytes);
-    Receiver receiver{writer, report, record.bytes};
-    (void)network_.download(url, before, &receiver.start, &receive, &receiver, report.cancel_flag());      // (what arrived counts, not how it ended)
+    report.phase(ModelPhase::Downloading, p.before + before, p.all);
+    Receiver receiver{writer, report, p.bytes, p.before};
+    (void)network_.download(p.url, before, &receiver.start, &receive, &receiver, report.cancel_flag());      // (what arrived counts, not how it ended)
     const Status flushed = receiver.status == Status::Ok ? writer.flush() : receiver.status;
     if (flushed != Status::Ok) [[unlikely]] {
       explain(folder, filesystem::status_name(flushed));
       return file_result(flushed);
     }
     if (report.cancelled()) return ModelResult::Cancelled;
-    if (writer.size() == record.bytes) break;
-    explain(url, receiver.nonsense ? StringView("the server sent something else than was asked for") : network_.last_error());
+    if (writer.size() == p.bytes) break;
+    explain(p.url, receiver.nonsense ? StringView("the server sent something else than was asked for") : network_.last_error());
     if (receiver.nonsense) return ModelResult::ServerError;
     if (writer.size() - before >= kRealProgress) attempt = 0;
     if (attempt >= options_.retries) return ModelResult::NoConnection;
@@ -367,8 +419,8 @@ ModelResult ModelDownload::transfer(const ModelRecord& record, StringView url, P
   const Status flushed = writer.flush();
   if (flushed != Status::Ok) [[unlikely]] return file_result(flushed);
   if (!digest_text(hasher, &digest)) [[unlikely]] return ModelResult::OutOfMemory;
-  if (digest == record.digest) return ModelResult::Ok;
-  explain(url, "the checksum is wrong");
+  if (digest == p.digest) return ModelResult::Ok;
+  explain(p.url, "the checksum is wrong");
   return ModelResult::Damaged;
 }
 

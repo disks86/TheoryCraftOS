@@ -51,9 +51,9 @@ constexpr AmdXdnaIdentity amd_xdna_identify(uint16_t device_id, uint8_t revision
       return {};
     case 0x17F0:
       if (revision == 0x10) return {AmdXdnaModel::Npu4, AmdXdnaGeneration::Xdna2, "npu4", "RyzenAI-npu4", "Strix Point (Ryzen AI 300)", "amdnpu/17f0_10/", false};
-      if (revision == 0x11) return {AmdXdnaModel::Npu5, AmdXdnaGeneration::Xdna2, "npu5", "RyzenAI-npu5", "Krackan Point (Ryzen AI 300)", "amdnpu/17f0_11/", false};
+      if (revision == 0x11) return {AmdXdnaModel::Npu5, AmdXdnaGeneration::Xdna2, "npu5", "RyzenAI-npu5", "Strix Halo (Ryzen AI Max)", "amdnpu/17f0_11/", false};
       // npu6_regs.c gives npu6 the npu4 directory ("amdnpu/17f0_10/"), not a 17f0_20 one: recorded as the driver has it.
-      if (revision == 0x20) return {AmdXdnaModel::Npu6, AmdXdnaGeneration::Xdna2, "npu6", "RyzenAI-npu6", "Strix Halo (Ryzen AI Max)", "amdnpu/17f0_10/", false};
+      if (revision == 0x20) return {AmdXdnaModel::Npu6, AmdXdnaGeneration::Xdna2, "npu6", "RyzenAI-npu6", "Krackan Point (Ryzen AI 300)", "amdnpu/17f0_10/", false};
       return {};
     // AIE4 parts: the driver builds the directory as "amdnpu/%04x_%02x/" from the device's own id and revision (aie4_request_firmware).
     case 0x17F2:

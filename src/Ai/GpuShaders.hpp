@@ -29,7 +29,7 @@
 
 namespace ai {
 
-enum class GpuShader : uint8_t { Multiply, Normalize, NormalizePlain, Add, AddToEach, GateSilu, GateGelu, Rotate, RotateNeighbours, StoreKeys, Scores, Softmax, Collect, Gather, ScatterAdd };
+enum class GpuShader : uint8_t { Multiply, Normalize, NormalizePlain, Center, Add, AddToEach, GateSilu, GateGelu, GateExactGelu, Rotate, RotateNeighbours, StoreKeys, Scores, Softmax, Collect, Gather, ScatterAdd, kCount };
 
 struct GpuShaderInfo {
   uint32_t group = 64;            // threads in a group (along x)
@@ -39,6 +39,8 @@ struct GpuShaderInfo {
 };
 
 constexpr uint32_t kTokensTogether = 4;      // the inputs the wide form of Multiply takes at once: the weights are taken apart once for all of them
+
+// Multiply by weights of an IQ1, IQ2 or IQ3 type looks their patterns up in a fourth buffer, which holds iq_steps() (IqBlocks.hpp).
 
 // The text of a shader. `type` and `tokens` (1 or kTokensTogether) are Multiply's. False: no memory.
 [[nodiscard]] bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String* text, GpuShaderInfo* info);
