@@ -154,11 +154,11 @@ bool Engine::embed(ArrayView<const TokenId> tokens) {
 }
 
 // The angles of the positions from position_ on, as cosines and sines. The pairs beyond rope_width do not turn.
-bool Engine::set_turns(Scratch to, double base, double scale, uint32_t count) {
+bool Engine::set_turns(Scratch to, uint32_t count) {
   const uint32_t width = shape_.head_width, pairs = shape_.rope_width / 2;
   for (uint32_t i = 0; i < width / 2; ++i) {
     const double factor = rope_factors_.count() && i < pairs ? static_cast<double>(rope_factors_[i]) : 1.0;
-    const double speed = i < pairs ? fmath::pow(base, -2.0 * i / shape_.rope_width) * scale / factor : 0;
+    const double speed = i >= pairs ? 0 : to == kWindowTurns ? fmath::pow(shape_.window_rope_base, -2.0 * i / shape_.rope_width) : shape_.turn_speed(i) / factor;
     const double magnitude = i < pairs ? shape_.rope_magnitude : 1;
     for (uint32_t t = 0; t < count; ++t) {
       const double angle = speed * (position_ + t);
@@ -308,8 +308,8 @@ bool Engine::mixture(uint32_t l, uint32_t count) {
 bool Engine::read_batch(ArrayView<const TokenId> tokens, bool want_logits, const bool* cancel) {
   const ModelShape& s = shape_;
   const uint32_t count = static_cast<uint32_t>(tokens.size());
-  if (!embed(tokens) || !set_turns(kTurns, s.rope_base, s.rope_scale, count)) [[unlikely]] return false;
-  if (s.window_period && s.window && !set_turns(kWindowTurns, s.window_rope_base, 1, count)) [[unlikely]] return false;
+  if (!embed(tokens) || !set_turns(kTurns, count)) [[unlikely]] return false;
+  if (s.window_period && s.window && !set_turns(kWindowTurns, count)) [[unlikely]] return false;
   device_.begin();
   const uint32_t pieces = s.layers + want_logits;
   for (uint32_t l = 0; l < pieces; ++l) {

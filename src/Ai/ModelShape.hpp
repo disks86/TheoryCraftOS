@@ -38,10 +38,16 @@ struct ModelShape {
   bool rope_neighbours = false;
   double rope_base = 10000, rope_scale = 1, rope_magnitude = 1;
   uint32_t original_context = 0;       // (Phi 3: beyond this context its long factors are used)
+  // YaRN: a model read on beyond the context it was trained with. Pairs that turn often within it keep their speed (their near neighbours tell enough), the
+  // slow ones turn stretch times slower, and those between, from yarn_first to yarn_last, are blended.
+  double yarn_stretch = 0;             // 0: not used
+  double yarn_first = 0, yarn_last = 0;
   // Gemma 3: most layers see only the last `window` tokens and turn by another base; each window_period-th sees everything.
   uint32_t window = 0, window_period = 0;
   double window_rope_base = 10000;
 
+  // How far pair i of a head turns from one position to the next, in radians (without the factors some models keep in a tensor).
+  double turn_speed(uint32_t pair) const;
   bool sees_everything(uint32_t layer) const { return window == 0 || (window_period && (layer + 1) % window_period == 0); }
 };
 

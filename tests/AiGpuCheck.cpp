@@ -65,7 +65,8 @@ int run_gpu_check(allocators::IAllocator& allocator, ai::WorkerPool& pool, ai::I
 
   // Weights of every type: random bytes, with scales of a sensible size.
   for (const TensorType type : {TensorType::F32, TensorType::F16, TensorType::BF16, TensorType::Q8_0, TensorType::Q4_0, TensorType::Q4_1, TensorType::Q5_0, TensorType::Q5_1, TensorType::Q2_K,
-                                TensorType::Q3_K, TensorType::Q4_K, TensorType::Q5_K, TensorType::Q6_K, TensorType::IQ4_NL, TensorType::IQ4_XS}) {
+                                TensorType::Q3_K, TensorType::Q4_K, TensorType::Q5_K, TensorType::Q6_K, TensorType::IQ4_NL, TensorType::IQ4_XS,
+                                TensorType::IQ1_S, TensorType::IQ1_M, TensorType::IQ2_XXS, TensorType::IQ2_XS, TensorType::IQ2_S, TensorType::IQ3_XXS, TensorType::IQ3_S}) {
     const uint32_t columns = 768, rows = 77, count = 7;
     const uint64_t row_bytes = tensor_row_bytes(type, columns), before = tensor_type_info(type).block_bytes % 4 || is_float_type(type) ? (is_float_type(type) ? 36 : 34) : 36;
     std::vector<uint8_t> bytes(row_bytes * rows);
@@ -85,7 +86,10 @@ int run_gpu_check(allocators::IAllocator& allocator, ai::WorkerPool& pool, ai::I
       } else if (type == TensorType::Q2_K) half_at(at + 80), half_at(at + 82);
       else if (type == TensorType::Q3_K) half_at(at + 108);
       else if (type == TensorType::Q6_K) half_at(at + 208);
-      else if (type == TensorType::F16) {
+      else if (type == TensorType::IQ1_M) {      // (its scale: the top four bits of four numbers)
+        const uint16_t h = float_to_half(normal(random) * 0.01f);
+        for (uint32_t i = 0; i < 4; ++i) bytes[at + 49 + i * 2] = static_cast<uint8_t>((bytes[at + 49 + i * 2] & 15) | (h >> (4 * i) & 15) << 4);
+      } else if (type == TensorType::F16) {
         const uint16_t h = float_to_half(normal(random) * (at % 64 == 0 ? 1e-6f : 1.0f));
         memcpy(&bytes[at], &h, 2);
       } else half_at(at);

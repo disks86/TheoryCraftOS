@@ -73,7 +73,7 @@ class Engine {
   bool make_buffers(const EngineOptions& options, uint64_t* left);
   bool read_batch(ArrayView<const TokenId> tokens, bool want_logits, const bool* cancel);
   bool embed(ArrayView<const TokenId> tokens);
-  bool set_turns(Scratch to, double base, double scale, uint32_t count);
+  bool set_turns(Scratch to, uint32_t count);
   void attention(uint32_t layer, uint32_t count);
   void feed_forward(uint32_t layer, uint32_t count);
   bool mixture(uint32_t layer, uint32_t count);

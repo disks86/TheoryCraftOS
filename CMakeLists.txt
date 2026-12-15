@@ -991,6 +991,7 @@ add_executable(BOOTX64
   src/Ai/Sampler.cpp
   src/Ai/Template.cpp
   src/Ai/TensorType.cpp
+  src/Ai/IqBlocks.cpp
   src/Ai/Tokenizer.cpp
   src/Ai/Tools.cpp
   src/Ai/Value.cpp
@@ -1757,7 +1758,7 @@ message(STATUS "Media codec optimization: ${TCOS_CODEC_OPT_FLAG}")
 # The assistant's arithmetic (docs/Assistant.md). Matrix products are nearly all the work a model is; the AVX2 version is called only on processors that
 # have it, by threads whose wide registers the kernel keeps. (Windows' calling convention does not keep the stack aligned to 32 bytes, and GCC would use
 # aligned moves there all the same: the assembler makes unaligned ones of them, which cost the same.)
-set_source_files_properties(${CMAKE_SOURCE_DIR}/src/Ai/VectorMath.cpp ${CMAKE_SOURCE_DIR}/src/Ai/TensorType.cpp ${CMAKE_SOURCE_DIR}/src/Ai/CpuTensorDevice.cpp
+set_source_files_properties(${CMAKE_SOURCE_DIR}/src/Ai/VectorMath.cpp ${CMAKE_SOURCE_DIR}/src/Ai/TensorType.cpp ${CMAKE_SOURCE_DIR}/src/Ai/IqBlocks.cpp ${CMAKE_SOURCE_DIR}/src/Ai/CpuTensorDevice.cpp
   ${CMAKE_SOURCE_DIR}/src/Ai/NpuTensorDevice.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 if(TCOS_ARCH STREQUAL "x86_64")
   set_source_files_properties(${CMAKE_SOURCE_DIR}/src/Ai/VectorMathAvx2.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mavx2;-mfma;-mf16c;-Wa,-muse-unaligned-vector-move")

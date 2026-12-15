@@ -17,6 +17,7 @@
  */
 
 #include "Ai/GpuShaders.hpp"
+#include "Ai/IqBlocks.hpp"
 
 namespace ai {
 
@@ -232,7 +233,10 @@ class MultiplyWriter {
       case TensorType::Q3_K: k_2_3(type == TensorType::Q3_K); break;
       case TensorType::Q6_K: k_6(); break;
       case TensorType::IQ4_XS: iq4_xs(); break;
-      default: nibbles_32(type); break;
+      default:
+        if (is_iq_type(type)) iq(type);
+        else nibbles_32(type);
+        break;
     }
     const TensorTypeInfo& info = tensor_type_info(type);
     if (!is_float_type(type)) w_.code("UADD n.x, n.x, #$0; UADD p.x, p.x, #$1; UADD xa, xa, #$2;", Digits(info.block_weights), Digits(info.block_bytes), Digits(info.block_weights * 4));
@@ -456,6 +460,110 @@ class MultiplyWriter {
     }
   }
 
+  // The IQ1, IQ2 and IQ3 types (take_iq_block() in IqBlocks.cpp says where everything is in a block), 32 weights at a time. For them
+  //   h0 (and h1)  the numbers of their patterns     h2  the patterns' signs, 8 bits each     s0.xy  the scales of the first and the last 16     o0  the shifts
+  void iq(TensorType type) {
+    const bool one = type == TensorType::IQ1_S || type == TensorType::IQ1_M, aligned = type == TensorType::IQ1_M, three = type == TensorType::IQ3_XXS || type == TensorType::IQ3_S;
+    const uint32_t table = iq_table_offset(one                             ? IqTable::Iq1
+                                           : type == TensorType::IQ2_XXS ? IqTable::Iq2Xxs
+                                           : type == TensorType::IQ2_XS  ? IqTable::Iq2Xs
+                                           : type == TensorType::IQ2_S   ? IqTable::Iq2S
+                                           : type == TensorType::IQ3_XXS ? IqTable::Iq3Xxs
+                                                                         : IqTable::Iq3S);
+    if (aligned) {      // (the block's scale lies in the top bits of four others)
+      load_16("l2", 48, true);
+      w_.code("USHR v, l2.xxyy, #(12,28,12,28); AND v, v, #15; SHL v, v, #(0,4,8,12); OR v.xy, v.xzzz, v.ywww; OR v.x, v.x, v.y;");
+    } else {
+      load_4("v", 0, false);
+    }
+    halves(w_, "m", "v.x");
+    w_.code("MUL m.x, m.x, #$0;", real(type == TensorType::IQ3_S ? 1 : type == TensorType::IQ3_XXS ? 0.25f : 0.125f));
+    for (uint32_t g = 0; g < 8; ++g) {
+      const uint32_t half = g % 2 * 16, word = g % 4, byte = word * 8;
+      switch (type) {
+        case TensorType::IQ2_XXS:
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bits("h2", "l0", g % 2 * 2 + 1, {0, 7, 14, 21}, 7);
+          w_.code("USHR s0.xy, l0.$0, #28;", lane(g % 2 * 2 + 1));
+          break;
+        case TensorType::IQ2_XS:
+          if (g == 0) load_16("l2", 66, false);
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          w_.code(g % 2 ? "USHR v, l0.zzww, #(0,16,0,16); AND h0, v, #511; USHR h2, v, #9; AND h2, h2, #127;" : "USHR v, l0.xxyy, #(0,16,0,16); AND h0, v, #511; USHR h2, v, #9; AND h2, h2, #127;");
+          take_bits("s0", "l2", g / 4, {byte, byte + 4, byte, byte}, 4);
+          break;
+        case TensorType::IQ2_S:
+          if (g == 0) load_16("l2", 66, false);
+          if (word == 0) load_16("l0", 2 + g * 4, false), load_16("l1", 34 + g * 4, false);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l2", g / 4, {byte, byte + 2, byte + 4, byte + 6}, 2);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bytes("h2", "l1", word, 0, 8);
+          take_bits("s0", "l2", 2 + g / 4, {byte, byte + 4, byte, byte}, 4);
+          break;
+        case TensorType::IQ3_XXS:
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          if (word == 0) load_16("l1", 66 + g * 4, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bytes("h1", "l0", g % 2 * 2 + 1, 0, 8);
+          take_bits("h2", "l1", word, {0, 7, 14, 21}, 7);
+          w_.code("USHR s0.xy, l1.$0, #28;", lane(word));
+          break;
+        case TensorType::IQ3_S:
+          if (g == 0) load_16("l2", 66, false), load_4("l3", 106, false);
+          if (g % 2 == 0) load_16("l0", 2 + g * 8, false);
+          if (word == 0) load_16("l1", 74 + g * 4, false);
+          take_bytes("h0", "l0", g % 2 * 2, 0, 8);
+          take_bits("v", "l2", g / 4, {byte, byte + 1, byte + 2, byte + 3}, 1);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bytes("h1", "l0", g % 2 * 2 + 1, 0, 8);
+          take_bits("v", "l2", g / 4, {byte + 4, byte + 5, byte + 6, byte + 7}, 1);
+          w_.code("SHL v, v, #8; OR h1, h1, v;");
+          take_bytes("h2", "l1", word, 0, 8);
+          take_bits("s0", "l3", 0, {g * 4, g * 4, g * 4, g * 4}, 4);
+          break;
+        case TensorType::IQ1_S:
+          if (g == 0) load_16("l1", 34, false);
+          if (word == 0) load_16("l0", 2 + g * 4, false);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l1", g / 2, {half, half + 3, half + 6, half + 9}, 3);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bits("s0", "l1", g / 2, {half + 12, half + 12, half + 12, half + 12}, 3);
+          take_bits("o0", "l1", g / 2, {half + 15, half + 15, half + 15, half + 15}, 1);
+          break;
+        default: {      // IQ1_M
+          const uint32_t at = g / 2 % 2 * 16 + g % 2 * 6;
+          if (g == 0) load_16("l1", 32, true);
+          if (word == 0) load_16("l0", g * 4, true);
+          take_bytes("h0", "l0", word, 0, 8);
+          take_bits("v", "l1", g / 2, {half, half + 4, half + 8, half + 12}, 3);
+          w_.code("SHL v, v, #8; OR h0, h0, v;");
+          take_bits("s0", "l2", g / 4, {at, at + 3, at, at}, 3);
+          take_bits("o0", "l1", g / 2, {half + 3, half + 7, half + 11, half + 15}, 1);
+          break;
+        }
+      }
+      w_.code("SHL s0, s0, #1; UADD s0, s0, #1; U2F s0, s0; MUL s0, s0, m.x;");
+      if (one) w_.code("U2F o0, o0; MAD o0, o0, #$0, #$1;", real(-2), real(1));
+      if (type == TensorType::IQ2_XXS || type == TensorType::IQ2_XS || type == TensorType::IQ3_XXS)      // (the eighth sign makes their number even)
+        w_.code("USHR v, h2, #4; XOR v, v, h2; USHR nx, v, #2; XOR v, v, nx; USHR nx, v, #1; XOR v, v, nx; SHL v, v, #7; AND v, v, #128; OR h2, h2, v;");
+      w_.code(three ? "UMAD h0, h0, #4, #$0; UMAD h1, h1, #4, #$0;" : "UMAD h0, h0, #8, #$0;", Digits(table));
+      for (uint32_t p = 0; p < 4; ++p) {
+        if (p % 2 == 0) begin_group(false);
+        if (three) w_.code(p / 2 ? "LOAD r.x, b3, h1.$0; LOAD k.x, b3, h1.$1; MOV r.y, k.x;" : "LOAD r.x, b3, h0.$0; LOAD k.x, b3, h0.$1; MOV r.y, k.x;", lane(p * 2 % 4), lane(p * 2 % 4 + 1));
+        else w_.code("LOAD r.xy, b3, h0.$0;", lane(p));
+        for (uint32_t i = 0; i < 2; ++i) {
+          w_.code("SHL q, r.$0, #(24,16,8,0); ISHR q, q, #24; I2F q, q;", lane(i));
+          if (one) w_.code("ADD q, q, o0.$0;", lane(p));
+          else w_.code(i ? "SHL v, h2.$0, #(27,26,25,24); AND v, v, #2147483648; XOR q, q, v;" : "SHL v, h2.$0, #(31,30,29,28); AND v, v, #2147483648; XOR q, q, v;", lane(p));
+          four(g * 32 + p * 8 + i * 4, "acc", false);
+        }
+        if (p % 2) end_group("s0", p / 2);
+      }
+    }
+  }
+
   ShaderText& w_;
   uint32_t tokens_;
 };
@@ -594,7 +702,10 @@ bool write_gpu_shader(GpuShader shader, TensorType type, uint32_t tokens, String
   *info = GpuShaderInfo{};
   info->buffers = 3, info->constant_rows = 2;
   switch (shader) {
-    case GpuShader::Multiply: MultiplyWriter(w, tokens == kTokensTogether ? kTokensTogether : 1).write(type); break;
+    case GpuShader::Multiply: 
+      info->buffers = is_iq_type(type) ? 4 : 3;
+      MultiplyWriter(w, tokens == kTokensTogether ? kTokensTogether : 1).write(type);
+      break;
     case GpuShader::Normalize:
     case GpuShader::NormalizePlain:
       info->shared_bytes = 256;

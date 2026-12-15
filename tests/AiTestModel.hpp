@@ -95,6 +95,7 @@ struct RandomShape {
   const char* architecture = "llama";
   uint32_t layers = 3, width = 64, heads = 4, kv_heads = 2, head_width = 16, feed_forward = 128, experts = 0, experts_used = 0;
   bool query_norms = false, biases = false, eight_bits = false;      // eight_bits: matrices as Q8_0, else as F32
+  float yarn = 0;      // stretched so many times, from a context of 64
 };
 
 inline std::string random_model(const RandomShape& s, uint32_t seed = 1) {
@@ -107,6 +108,7 @@ inline std::string random_model(const RandomShape& s, uint32_t seed = 1) {
   w.integer(a + ".block_count", s.layers), w.integer(a + ".embedding_length", s.width), w.integer(a + ".context_length", 512), w.integer(a + ".attention.head_count", s.heads);
   w.integer(a + ".attention.head_count_kv", s.kv_heads), w.integer(a + ".attention.key_length", s.head_width), w.integer(a + ".feed_forward_length", s.feed_forward);
   w.real(a + ".attention.layer_norm_rms_epsilon", 1e-5f);
+  if (s.yarn > 0) w.text(a + ".rope.scaling.type", "yarn"), w.real(a + ".rope.scaling.factor", s.yarn), w.integer(a + ".rope.scaling.original_context_length", 64);
   if (s.experts) w.integer(a + ".expert_count", s.experts), w.integer(a + ".expert_used_count", s.experts_used), w.integer(a + ".expert_feed_forward_length", s.feed_forward);
   byte_vocabulary(w, {{"</s>", 3}}, &vocabulary);
   const auto values = [&](uint64_t n, float scale) {

@@ -36,8 +36,8 @@ namespace {
 constexpr int32_t kGap = 6, kRow = Painter::kControlHeight, kLabel = 20, kMenuBar = 22, kChatsWidth = 200, kInputLines = 3;
 constexpr uint32_t kRefreshPauseUs = 30000;      // between two looks at the assistant while it is busy: an answer grows by hundreds of words a second
 
-constexpr uint32_t kContexts[] = {2048, 4096, 8192, 16384, 32768, 65536};
-constexpr const char* kContextTexts[] = {"Short (about 3 pages)", "Medium (about 6 pages)", "Long (about 12 pages)", "Very long (about 25 pages)", "Longest (about 50 pages)", "Book (about 100 pages)"};
+constexpr uint32_t kContexts[] = {2048, 4096, 8192, 16384, 32768, 65536, 131072};
+constexpr const char* kContextTexts[] = {"Short (about 3 pages)", "Medium (about 6 pages)", "Long (about 12 pages)", "Very long (about 25 pages)", "Longest (about 50 pages)", "Book (about 100 pages)", "Thick book (about 200 pages)"};
 constexpr uint32_t kMemories[] = {0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64};      // GB
 
 Rect2D rect(int32_t x, int32_t y, int32_t width, int32_t height) { return {x, y, static_cast<uint32_t>(width > 0 ? width : 0), static_cast<uint32_t>(height > 0 ? height : 0)}; }

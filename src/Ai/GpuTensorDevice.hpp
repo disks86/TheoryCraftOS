@@ -96,6 +96,7 @@ class GpuTensorDevice final : public ITensorDevice {
   kernel::Mutex lock_;      // of buffers_ and used_: the loader writes to buffers while another thread computes
   List<Buffer> buffers_;
   Pipeline pipelines_[kPipelines];
+  BufferId iq_steps_ = 0;      // the tables of the IQ1 .. IQ3 types, once there are such weights
   BufferId scores_ = 0;
   uint64_t scores_bytes_ = 0;
   uint64_t memory_, used_ = 0;

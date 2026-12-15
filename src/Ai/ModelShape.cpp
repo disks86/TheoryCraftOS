@@ -39,7 +39,22 @@ const Architecture* find_architecture(StringView name) {
   return nullptr;
 }
 
+// The greatest whole number not above x; for numbers beyond a billion, that bound.
+double whole_below(double x) {
+  const double bounded = x > -1e9 ? (x < 1e9 ? x : 1e9) : -1e9;
+  const double whole = static_cast<double>(static_cast<int64_t>(bounded));
+  return whole > bounded ? whole - 1 : whole;
+}
+
 }  // namespace
+
+double ModelShape::turn_speed(uint32_t pair) const {
+  if (pair >= rope_width / 2) return 0;
+  const double speed = fmath::pow(rope_base, -2.0 * pair / rope_width) * rope_scale;
+  if (yarn_stretch <= 0) return speed;
+  const double span = yarn_last - yarn_first, at = (pair - yarn_first) / (span > 0 ? span : 0.001), slowed = at < 0 ? 0 : at > 1 ? 1 : at;
+  return speed * (1 - slowed) + speed / yarn_stretch * slowed;
+}
 
 bool architecture_supported(StringView architecture) { return find_architecture(architecture) != nullptr; }
 
@@ -82,8 +97,24 @@ bool read_model_shape(const GgufFile& file, ModelShape* shape, String* error) {
   const StringView scaling = file.text(named("rope.scaling.type"));
   if (scaling == "linear" || (scaling.empty() && file.has(named("rope.scale_linear")))) s.rope_scale = 1 / number("rope.scaling.factor", number("rope.scale_linear", 1));
   s.original_context = integer("rope.scaling.original_context_length", 0);
-  // (YaRN stretches a model beyond the context it was trained with: not done here, so the model keeps to that)
-  if (scaling == "yarn" && s.original_context && s.original_context < s.context) s.context = s.original_context;
+  if (scaling == "yarn") {
+    const double stretch = number("rope.scaling.factor", 1), fast = number("rope.scaling.yarn_beta_fast", 32), slow = number("rope.scaling.yarn_beta_slow", 1);
+    s.original_context = s.original_context ? s.original_context : s.context;
+    if (!(stretch >= 1 && stretch <= 1024 && fast > slow && slow > 0 && s.rope_base > 1)) [[unlikely]] {
+      (void)error->assign("The model file is damaged: the way it stretches its context makes no sense.");
+      return false;
+    }
+    // The pair that makes `turns` full turns within the context the model was trained with.
+    const auto pair = [&](double turns) { return s.rope_width * fmath::ln(s.original_context / (turns * 6.283185307179586)) / (2 * fmath::ln(s.rope_base)); };
+    const double last = s.rope_width - 1.0;
+    s.yarn_stretch = stretch;
+    s.yarn_first = whole_below(pair(fast)), s.yarn_last = -whole_below(-pair(slow));
+    s.yarn_first = s.yarn_first > 0 ? s.yarn_first : 0, s.yarn_last = s.yarn_last < last ? s.yarn_last : last;
+    // (more to look back to makes attention blunter: the turned numbers are made a little greater. An attn_factor is the model's own correction to that)
+    s.rope_magnitude = (0.1 * fmath::ln(stretch) + 1) * number("rope.scaling.attn_factor", 1);
+    const double reach = s.original_context * stretch;      // (some files still give the trained context as the model's)
+    s.context = reach < 4294967295.0 && reach > s.context ? static_cast<uint32_t>(reach) : s.context;
+  }
   s.attention_scale = static_cast<float>(1 / fmath::sqrt(s.head_width));
   if (name == "granite" || name == "granitemoe") {
     s.embedding_scale = static_cast<float>(number("embedding_scale", 1));

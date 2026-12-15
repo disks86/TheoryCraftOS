@@ -83,7 +83,7 @@ gl_kernel="$(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApi
 appman_src="src/Msi/MsiDatabase.cpp src/Msi/MsiExpression.cpp src/Msi/MsiInstaller.cpp src/Desktop/AppMan/AppManCatalog.cpp src/Desktop/AppMan/AppManInstaller.cpp src/Desktop/AppMan/InstallFiles.cpp src/Desktop/AppMan/SqliteReader.cpp src/Desktop/AppMan/WingetCatalog.cpp src/Desktop/AppMan/WingetInstaller.cpp src/Desktop/AppMan/Yaml.cpp src/Program/AppRunScript.cpp src/Program/ShellTools.cpp src/Program/AppImageLaunch.cpp \
             src/FileSystem/Squash/*.cpp src/FileSystem/Dwarfs/*.cpp src/FileSystem/Iso/*.cpp src/FileSystem/Mount/GraftFileSystem.cpp src/Process/ProgramEnvironment.cpp"      # (the decoders come with $media)
 # The assistant (src/Ai; docs/Assistant.md): the engine, and everything around it. ai_avx2 compiles the file that needs other flags, once.
-ai_engine="src/Ai/TensorType.cpp src/Ai/Gguf.cpp src/Ai/VectorMath.cpp $out/AiVectorMathAvx2.o src/Ai/WorkerPool.cpp src/Ai/CpuTensorDevice.cpp src/Ai/NpuTensorDevice.cpp src/Ai/GpuTensorDevice.cpp \
+ai_engine="src/Ai/TensorType.cpp src/Ai/IqBlocks.cpp src/Ai/Gguf.cpp src/Ai/VectorMath.cpp $out/AiVectorMathAvx2.o src/Ai/WorkerPool.cpp src/Ai/CpuTensorDevice.cpp src/Ai/NpuTensorDevice.cpp src/Ai/GpuTensorDevice.cpp \
            src/Ai/GpuShaders.cpp src/Ai/Compute.cpp src/Ai/Tokenizer.cpp src/Ai/ModelShape.cpp src/Ai/WeightStore.cpp src/Ai/Engine.cpp src/Ai/Sampler.cpp"
 ai_spirv="src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/Venus/TgsiSpirv.cpp src/Graphics/Graphics3D/Venus/Spirv.cpp"
 ai_service="src/Ai/Chat.cpp src/Ai/ChatStore.cpp src/Ai/Template.cpp src/Ai/Tools.cpp src/Ai/Assistant.cpp src/Ai/ModelName.cpp src/Ai/ModelStore.cpp src/Ai/ModelDownload.cpp src/Ai/ModelCatalog.cpp \

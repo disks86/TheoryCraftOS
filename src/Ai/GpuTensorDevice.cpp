@@ -17,6 +17,7 @@
  */
 
 #include "Ai/GpuTensorDevice.hpp"
+#include "Ai/IqBlocks.hpp"
 #include "Math/FloatMath.hpp"
 
 namespace ai {
@@ -173,13 +174,24 @@ void GpuTensorDevice::multiply(const Weights& w, Floats x, Floats y, uint32_t co
   if (!weights.buffer || row_bytes == 0 || w.columns % least || w.offset % alignment || w.offset > weights.bytes || w.rows > (weights.bytes - w.offset) / row_bytes ||
       !has(x, uint64_t{w.columns} * count) || !has(y, uint64_t{w.rows} * count)) [[unlikely]]
     return fail();
+  const bool iq = is_iq_type(w.type);
+  if (iq && !iq_steps_) {
+    iq_steps_ = create_buffer(kIqStepBytes, false);
+    if (!iq_steps_ || !write(iq_steps_, 0, iq_steps())) [[unlikely]] {
+      destroy_buffer(iq_steps_);
+      iq_steps_ = 0;
+      return fail();
+    }
+  }
   uint32_t done = 0;
   for (const uint32_t tokens : {kTokensTogether, 1u}) {
     const uint32_t n = (count - done) / tokens;
     if (n == 0) continue;
     Pipeline* p = pipeline(GpuShader::Multiply, w.type, tokens);
     work_ += row_bytes * w.rows * n;
-    run(p, {w.buffer, x.buffer, y.buffer}, {u32(w.offset), u32(row_bytes), u32(x.offset), u32(y.offset), w.columns, w.rows, done, 0}, groups(w.rows, 64), n);
+    const std::initializer_list<uint32_t> places = {u32(w.offset), u32(row_bytes), u32(x.offset), u32(y.offset), w.columns, w.rows, done, 0};
+    if (iq) run(p, {w.buffer, x.buffer, y.buffer, iq_steps_}, places, groups(w.rows, 64), n);
+    else run(p, {w.buffer, x.buffer, y.buffer}, places, groups(w.rows, 64), n);
     done += n * tokens;
   }
 }
