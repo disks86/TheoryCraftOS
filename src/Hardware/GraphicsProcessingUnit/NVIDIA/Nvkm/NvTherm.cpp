@@ -19,19 +19,21 @@
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvTherm.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvClk.hpp"
 
-// After nouveau nvkm/subdev/therm and nvkm/subdev/fuse (MIT license), written from memory of them; nothing here was checked on hardware.
+// After nouveau nvkm/subdev/therm and nvkm/subdev/fuse (MIT license), checked against nouveau in Linux 7.2: nv50_therm_init,
+// nv50_temp_get, g84_sensor_setup, g84_temp_get, gp100_temp_get, {gt215,gf119}_therm_init, gt215_therm_fan_sense, nvkm_therm_fan_sense,
+// {nv50,gf119,gm107}_fan_pwm_*, nvkm_fanpwm_{get,set}, {nv50,gf100,gm107}_fuse_read and the device table. Nothing here was run on hardware.
 
 namespace hardware {
 namespace nv {
 
 namespace {
 
-// ---- The registers, all in one place ((?) marks the least certain). ----
+// ---- The registers, all in one place. ----
 // sensors
 constexpr uint32_t kNv50SensorRaw = 0x020014, kNv50SensorCtl = 0x020010;              // raw bits 13:0; ctl bit 30 cleared to run it
 constexpr uint32_t kG84Temp = 0x020400;                                                // whole degrees
-constexpr uint32_t kG84SensorCtl0 = 0x020008, kG84SensorCtl1 = 0x02000c;               // (?) g84_sensor_setup's "insane defaults" fix
-constexpr uint32_t kGp100Temp = 0x020460;                                              // bits 16:8 degrees, 7:3 1/32 degrees; bit 29 valid, 30 shadowed
+constexpr uint32_t kG84SensorCtl0 = 0x020008, kG84SensorCtl1 = 0x02000c;               // (g84_sensor_setup)
+constexpr uint32_t kGp100Temp = 0x020460;                                              // bits 16:8 degrees; bit 29 valid, 30 shadowed. (7:3 as 1/32 degrees: unconfirmed, nouveau ignores them)
 constexpr uint32_t kGp100Valid = 0x20000000, kGp100TempMask = 0x0001fff8;
 constexpr uint32_t kSensorFuse = 0x1a8;                                                // 1: the sensor is calibrated (G84 .. GM2xx)
 // fuses (nvkm/subdev/fuse): Tesla 0x021000 + offset with 0x001084 bit 11 set around it; Fermi/Kepler 0x021100 + offset with 0x022400 bit 11
@@ -40,13 +42,14 @@ constexpr uint32_t kFuseNv50Base = 0x021000, kFuseNv50Enable = 0x001084;
 constexpr uint32_t kFuseGf100Base = 0x021100, kFuseGf100Enable = 0x022400, kFuseGf100Unk = 0x021000;
 // tachometer (gt215.c / gf119.c)
 constexpr uint32_t kTachCtl = 0x00e720, kTachGate = 0x00e724, kTachCount = 0x00e728;   // ctl bit 0 counting, bit 1 reset; gt215: line in 20:16
-constexpr uint32_t kGf119TachLine = 0x00d79c;                                          // (?) gf119: the line routed to the counter, bits 7:0
+constexpr uint32_t kGf119TachLine = 0x00d79c;                                          // gf119: the line routed to the counter, bits 7:0
 // PWM
-constexpr uint32_t kNv50PwmCtl = 0x00e100, kNv50PwmCtl2 = 0x00e28c;                    // enable bit per line (bit 16+n: (?) cleared on enable)
+constexpr uint32_t kNv50PwmCtl = 0x00e100, kNv50PwmCtl2 = 0x00e28c;                    // enable bit per line (bit 16+n is cleared with it)
 constexpr uint32_t kGpioPwmDivs = 0x00e114, kGpioPwmDuty = 0x00e118, kGpioPwmStride = 8;
 constexpr uint32_t kGf119GpioBase = 0x00d610;                                          // the line's GPIO function: bits 7:6 mode, 4:0 function
-constexpr uint32_t kPthermPwmDivs = 0x0200d8, kPthermPwmDuty = 0x0200dc;               // gf119 "indx 2", 13 bits, commit bit 30
-constexpr uint32_t kGm107PwmDivs = 0x10eb10, kGm107PwmDuty = 0x10eb14;                 // (?) + 4 * line (nouveau reads 0x10eb20/24, the same for line 4)
+constexpr uint32_t kPthermPwmDivs = 0x0200d8, kPthermPwmDuty = 0x0200dc;               // gf119 "indx 2", 13 bits
+constexpr uint32_t kGm107PwmDivs = 0x10eb20, kGm107PwmDuty = 0x10eb24;                 // what is in force, 13 bits (0x10eb10/14 is where one would be set)
+constexpr uint32_t kPwmCommit = 0x80000000;                                            // ORed into a duty write
 
 int64_t div_trunc(int64_t a, int64_t b) { return b == 0 ? 0 : a / b; }
 
@@ -105,8 +108,7 @@ NvTherm::Sensor NvTherm::sensor_for(const Chip& chip) {
     case Family::Tesla: return chip.chipset == 0x50 ? Sensor::Nv50 : Sensor::G84;
     case Family::Fermi: case Family::Kepler: case Family::Maxwell: return Sensor::G84;
     case Family::Pascal: case Family::Volta: case Family::Turing: return Sensor::Gp100;
-    case Family::Ampere: case Family::Hopper: case Family::Ada: case Family::Blackwell: return Sensor::Gp100;   // (?) only through the GSP in nouveau
-    default: return Sensor::None;
+    default: return Sensor::None;   // (Ampere and later: no therm in nouveau, so what 0x020460 holds there is not known)
   }
 }
 
@@ -115,16 +117,18 @@ NvTherm::Pwm NvTherm::pwm_for(const Chip& chip) {
     case Family::Tesla: return Pwm::Nv50;
     case Family::Fermi: return chip.chipset >= 0xd0 ? Pwm::Gf119 : Pwm::Nv50;   // GF100..GF110 run gt215_therm
     case Family::Kepler: return Pwm::Gf119;
-    case Family::Maxwell: return Pwm::Gm107;
+    case Family::Maxwell: return chip.chipset < 0x120 ? Pwm::Gm107 : Pwm::None;   // (gm200_therm has no fan)
     default: return Pwm::None;
   }
 }
 
 NvTherm::Tach NvTherm::tach_for(const Chip& chip) {
   switch (chip.family) {
-    case Family::Tesla: return chip.chipset >= 0xa3 ? Tach::Gt215 : Tach::None;
+    case Family::Tesla:   // (MCP77/MCP79, 0xaa/0xac, have g84_therm)
+      return chip.chipset >= 0xa3 && chip.chipset != 0xaa && chip.chipset != 0xac ? Tach::Gt215 : Tach::None;
     case Family::Fermi: return chip.chipset >= 0xd0 ? Tach::Gf119 : Tach::Gt215;
-    case Family::Kepler: case Family::Maxwell: return Tach::Gf119;
+    case Family::Kepler: return Tach::Gf119;
+    case Family::Maxwell: return chip.chipset < 0x120 ? Tach::Gf119 : Tach::None;
     default: return Tach::None;
   }
 }
@@ -133,7 +137,6 @@ NvTherm::NvTherm(INvRegisters& regs, const Chip& chip, NvGpio& gpio, const Therm
     : regs_(regs), chip_(chip), gpio_(gpio), cal_(calibration), sensor_(sensor_for(chip)), pwm_kind_(pwm_for(chip)), tach_(tach_for(chip)) {
   fan_ = gpio_.find(gpio_function::kFan);
   fan_sense_ = gpio_.find(gpio_function::kFanSense);
-  if (!fan_sense_) fan_sense_ = gpio_.find(gpio_function::kFanSenseAlt);
 }
 
 uint32_t NvTherm::read_fuse(uint32_t offset) {
@@ -204,15 +207,14 @@ bool NvTherm::pwm_regs(PwmRegs* out, int32_t* unit_out) {
       } else {
         r.divs = kPthermPwmDivs;
         r.duty = kPthermPwmDuty;
-        r.commit = 0x40000000;
         r.field_mask = 0x1fff;
       }
       found_unit = unit;
       break;
     }
     case Pwm::Gm107:
-      r.divs = kGm107PwmDivs + line * 4;
-      r.duty = kGm107PwmDuty + line * 4;
+      r.divs = kGm107PwmDivs;
+      r.duty = kGm107PwmDuty;
       r.field_mask = 0x1fff;
       found_unit = 0;
       break;
@@ -346,15 +348,14 @@ Optional<PwmState> NvTherm::pwm() {
 
 bool NvTherm::set_pwm_duty(uint8_t duty255) {
   PwmRegs r;
-  if (!pwm_regs(&r)) return false;
+  if (!can_set_pwm() || !pwm_regs(&r)) return false;
   uint32_t divs = regs_.read32(r.divs) & r.field_mask & 0x7fffffff;
   if (divs == 0) divs = saved_divs_;
   if (divs == 0) return false;   // no PWM frequency known (it is in the video BIOS's fan table, which is not read here)
   const uint32_t duty = therm_decode::pwm_duty_register(divs, duty255, (fan_->log0 & 1) != 0);
-  if (r.field_mask != 0xffffffff) regs_.mask(r.divs, r.field_mask, divs);
-  else regs_.write32(r.divs, divs);
-  regs_.write32(r.duty, duty | r.commit);
-  if (r.route_mask) regs_.mask(r.route, r.route_mask, r.route_on);
+  regs_.write32(r.divs, divs);
+  regs_.write32(r.duty, duty | kPwmCommit);
+  regs_.mask(r.route, r.route_mask, r.route_on);
   manual_ = true;
   return true;
 }
@@ -362,10 +363,10 @@ bool NvTherm::set_pwm_duty(uint8_t duty255) {
 bool NvTherm::restore_firmware_pwm() {
   PwmRegs r;
   if (!saved_ || !pwm_regs(&r)) return false;
-  if (r.field_mask != 0xffffffff) regs_.mask(r.divs, r.field_mask, saved_divs_);
-  else regs_.write32(r.divs, saved_divs_);
-  regs_.write32(r.duty, saved_duty_ | r.commit);
-  if (r.route_mask) regs_.mask(r.route, r.route_mask, saved_route_);
+  if (!manual_) return true;   // (still the firmware's: a write could stop a controller that is changing it)
+  regs_.write32(r.divs, saved_divs_);
+  regs_.write32(r.duty, saved_duty_ | kPwmCommit);
+  regs_.mask(r.route, r.route_mask, saved_route_);
   manual_ = false;
   return true;
 }
@@ -381,7 +382,7 @@ bool NvThermMonitor::initialize() {
 
 void NvThermMonitor::shutdown() {
   kernel::ScopedMutex guard(mutex_);
-  if (__atomic_load_n(&initialized_, __ATOMIC_ACQUIRE) && therm_.has_pwm()) (void)therm_.restore_firmware_pwm();   // the firmware's fan setting back, whatever was set
+  if (__atomic_load_n(&initialized_, __ATOMIC_ACQUIRE) && therm_.has_pwm()) (void)therm_.restore_firmware_pwm();   // the firmware's fan setting back, if it was changed
 }
 
 uint32_t NvThermMonitor::channel_count(MonitorChannel kind) const {

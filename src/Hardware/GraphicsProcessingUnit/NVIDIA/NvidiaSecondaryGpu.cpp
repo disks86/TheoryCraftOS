@@ -20,6 +20,8 @@
 // (nouveau_conn_mode_valid: the TMDS clock limits), nvkm/subdev/bar/gf100.c (the BARs, through Nvkm/NvBar), dispnv50/disp.c (the atomic
 // enable and disable of a head, through Nvkm/NvDisplayMode).
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/NvidiaSecondaryGpu.hpp"
+#include "Hardware/NetworkInterface/NicDevice.hpp"
+#include "Utility/AllocatedView.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplayHw.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvI2cEdid.hpp"
 #include "Hardware/Monitor/Edid.hpp"
@@ -163,7 +165,7 @@ Optional<uint32_t> choose_mode(ArrayView<const EdidMode> modes, uint32_t max_clo
 // Bar1LinearVram
 // ---------------------------------------------------------------------------------------------------------------------------------------
 Bar1LinearVram::Bar1LinearVram(INvRegisters& registers, const Chip& chip, const VramInfo& vram, ByteView window, const Bar1Locks& locks,
-                               NvTimeouts timeouts)
+                               allocators::IAllocator& allocator, NvTimeouts timeouts)
     : r_(registers),
       chip_(chip),
       vram_(vram),
@@ -172,13 +174,18 @@ Bar1LinearVram::Bar1LinearVram(INvRegisters& registers, const Chip& chip, const 
       pramin_(registers, vram.bytes, *locks.pramin),
       tables_(fb_, pramin_),
       tlb_(registers, chip, *locks.tlb, timeouts),
-      bar_(registers, chip, tables_, tlb_, *locks.bar1, *locks.bar2, timeouts) {}
+      bar_(registers, chip, tables_, tlb_, *locks.bar1, *locks.bar2, timeouts),
+      allocator_(allocator) {}
 
-Bar1LinearVram::~Bar1LinearVram() { fini(); }
+Bar1LinearVram::~Bar1LinearVram() {
+  fini();
+  release_view(allocator_, flush_page_);
+}
 
-uint64_t Bar1LinearVram::linear_bytes_for(const VramInfo& vram) {
+uint64_t Bar1LinearVram::linear_bytes_for(const VramInfo& vram, uint64_t bar1_bytes) {
   const uint64_t top = vram.bytes > vram.reserved_tail ? vram.bytes - vram.reserved_tail : 0;
   uint64_t linear = top < kMaxLinear ? top : kMaxLinear;
+  if (bar1_bytes < linear) linear = bar1_bytes;
   linear &= ~uint64_t{0xffff};
   if (linear < vram.reserved_head || linear - vram.reserved_head < (8u << 20)) return 0;   // (not even one small surface)
   return linear;
@@ -191,15 +198,44 @@ VramInfo Bar1LinearVram::heap_info(const VramInfo& vram, uint64_t linear) {
   return info;
 }
 
+bool Bar1LinearVram::vram_holds_data(uint64_t address) {
+  static constexpr uint32_t kPatterns[] = {0xA5C3963Cu, ~0xA5C3963Cu};
+  for (const uint32_t pattern : kPatterns) {
+    uint32_t got = 0;
+    // (the word after it gets the inverse, so that a bus that only echoes the last value does not pass)
+    if (!pramin_.write32(address, pattern) || !pramin_.write32(address + 4, ~pattern) || !pramin_.flush_writes() || !pramin_.read32(address, &got) ||
+        got != pattern) [[unlikely]]
+      return false;
+  }
+  return true;
+}
+
 BarStatus Bar1LinearVram::init() {
   if (bar_.ready()) return BarStatus::Ok;
-  const uint64_t linear = linear_bytes_for(vram_);
-  if (!linear || window_.size() < linear) [[unlikely]] return BarStatus::BadSize;
+  const uint64_t linear = linear_bytes_for(vram_, window_.size());
+  if (!linear) [[unlikely]] return BarStatus::BadSize;
   window_ = window_.first(linear);
   if (!fb_.init(heap_info(vram_, linear))) [[unlikely]] return BarStatus::NoMemory;
+  const uint64_t first = align_up(vram_.reserved_head, 4096);
+  if (!vram_holds_data(first) || !vram_holds_data(linear - 8)) [[unlikely]] return BarStatus::NoMemory;
+  FbInitPages pages;
+  if (flush_page_.empty()) {
+    flush_page_ = allocate_dma_view<uint8_t>(allocator_, 4096, 4096);
+    if (flush_page_.empty()) [[unlikely]] return BarStatus::NoMemory;
+    flush_page_.fill(0);
+  }
+  pages.sysmem_flush = nic_dma_address(flush_page_);
+  if (chip_.chipset >= 0x120) {
+    fault_write_ = tables_.allocate(MemoryTarget::Vram, pages.fault_bytes, pages.fault_bytes);
+    fault_read_ = tables_.allocate(MemoryTarget::Vram, pages.fault_bytes, pages.fault_bytes);
+    if (!fault_write_.valid() || !fault_read_.valid()) [[unlikely]] return BarStatus::NoMemory;
+    pages.fault_write = fault_write_.gpu_address;
+    pages.fault_read = fault_read_.gpu_address;
+  }
+  if (!fb_init_mmu(r_, chip_, 17, pages)) [[unlikely]] return BarStatus::Unsupported;   // (17: NvVmm's default, nouveau's)
   const BarStatus s = bar_.init(kBar1VirtualBytes, kBar2VirtualBytes, linear);
   if (s != BarStatus::Ok) [[unlikely]] return s;
-  if (!bar_.bar2().flush() || !bar_.bar1().flush()) {
+  if (!bar_.bar2().flush() || !bar_.bar1().flush() || !bar1_shows_vram(r_, chip_, window_, linear - 4)) [[unlikely]] {
     bar_.fini();
     return BarStatus::Timeout;
   }
@@ -390,7 +426,7 @@ bool NvSecondaryDisplay::allocate_surface(const EdidMode& mode, Surface* out) {
   s.scanout.width = mode.timing.hdisplay;
   s.scanout.height = mode.timing.vdisplay;
   s.scanout.pitch_bytes = pitch;
-  s.scanout.format = disp_hw::kFormatX8R8G8B8;
+  s.scanout.format = disp_hw::kFormatA8R8G8B8;      // (nouveau's for XR24 too: the top byte is not used)
   s.scanout.pitch_linear = true;
   *out = s;
   return true;
@@ -404,7 +440,7 @@ void NvSecondaryDisplay::release_surface(Surface& surface) {
 DisplayStatus NvSecondaryDisplay::program(const EdidMode& mode, const Surface& surface) {
   OutputRoute route;
   if (!route_output(output_, engine_->sor_mask(), engine_->head_mask(), route_.head, mode.timing.clock_khz, &route)) return DisplayStatus::NoOutput;
-  NvModeSetter setter(*engine_, in_.clock, nullptr, aux_);
+  NvModeSetter setter(*engine_, in_.clock, nullptr, aux_, in_.bios);
   NvModeSetter::Request request;
   request.output = output_;
   request.edp = in_.panel && output_.type == DcbOutputType::Dp;
@@ -415,7 +451,7 @@ DisplayStatus NvSecondaryDisplay::program(const EdidMode& mode, const Surface& s
   request.depth_bpp = kDepthBpp;
   const DisplayStatus s = setter.set_mode(request);
   if (engine_->claimed()) mode_set_ = true;           // (from the first UPDATE on, the head may show something: shutdown blanks it)
-  if (s == DisplayStatus::Ok) route_ = route;
+  if (s == DisplayStatus::Ok) route_ = setter.route();   // (from GM200 on the SOR can be another than route_output's)
   return s;
 }
 
@@ -426,7 +462,7 @@ DisplayStatus NvSecondaryDisplay::start() {
   if (!in_.registers || !in_.board || !in_.allocator) [[unlikely]] return fail(DisplayStatus::BadArgument, "no registers, board tables or allocator");
   Bar1Locks locks = in_.locks;
   if (!locks.complete()) locks = Bar1Locks{&kernel_locks_[0], &kernel_locks_[1], &kernel_locks_[2], &kernel_locks_[3], &kernel_locks_[4]};
-  memory_ = UniquePointer<Bar1LinearVram>::make(*in_.allocator, *in_.registers, in_.chip, in_.vram, in_.bar1, locks, in_.memory_timeouts);
+  memory_ = UniquePointer<Bar1LinearVram>::make(*in_.allocator, *in_.registers, in_.chip, in_.vram, in_.bar1, locks, *in_.allocator, in_.memory_timeouts);
   if (!memory_) [[unlikely]] return fail(DisplayStatus::NoMemory, "out of memory");
   engine_ = UniquePointer<NvDisplayEngine>::make(*in_.allocator, *in_.registers, *memory_, in_.chip, in_.timeouts);
   if (!engine_) [[unlikely]] return fail(DisplayStatus::NoMemory, "out of memory");
@@ -447,8 +483,7 @@ DisplayStatus NvSecondaryDisplay::start() {
     return fail(DisplayStatus::NoOutput, in_.panel ? "no built-in panel output (eDP or LVDS on a SOR) on this board"
                                                    : "no monitor on an output this driver drives (HDMI, DVI or DisplayPort with an EDID)");
   }
-  const uint64_t linear = Bar1LinearVram::linear_bytes_for(in_.vram);
-  if (!linear || in_.bar1.size() < linear) [[unlikely]] {
+  if (!Bar1LinearVram::linear_bytes_for(in_.vram, in_.bar1.size())) [[unlikely]] {
     shutdown();
     return fail(DisplayStatus::NoMemory, "too little VRAM or BAR1 for a scanout surface");
   }
@@ -557,8 +592,8 @@ DisplayStatus NvSecondaryDisplay::set_mode(uint32_t index) {
 void NvSecondaryDisplay::shutdown() {
   if (panel_power_) panel_power_->backlight_off();   // (backlight first: T9 before the video stops)
   if (engine_ && mode_set_ && engine_->claimed()) {
-    NvModeSetter setter(*engine_, nullptr, nullptr, nullptr);
-    (void)setter.disable(route_.head, route_.sor);
+    NvModeSetter setter(*engine_, nullptr, nullptr, nullptr, in_.bios);
+    (void)setter.disable(route_.head, route_.sor, &output_);
   }
   mode_set_ = false;
   engine_ = UniquePointer<NvDisplayEngine>();         // stops the channels; its push buffer, instance memory and notifier go back to the heap
@@ -600,6 +635,7 @@ bool NvidiaSecondaryGpu::fail(const char* why) {
   status_ = why;
   display_ = UniquePointer<nv::NvSecondaryDisplay>();
   clock_ = UniquePointer<nv::NvVpllClock>();
+  scripts_ = UniquePointer<nv::NvBoardScripts>();
   native_ = UniquePointer<nv::NvidiaNative>();
   bar1_ = ByteView();
   ordered_ = 0;
@@ -626,20 +662,28 @@ bool NvidiaSecondaryGpu::initialize() {
     for (const char* p = part; p && *p && n + 1 < out.size(); ++p) out[n++] = *p;
   out[n] = 0;
   if (!nv::sets_modes(nv::display_class(chip))) return fail(nv::refusal(nv::display_class(chip)));
+  if (!nv::native_enabled(chip)) return fail("Volta and later are not driven: the display's colour tables are not set up yet (TCOS_NVIDIA_NATIVE_VOLTA)");
   if (!native_->registers()) return fail("the VRAM size could not be read");
-  // (GA10x: probe_vram says NeedsGsp for the chip as a whole; the display's own objects only need the size, ga102_ram_new's register)
+  // Without a finished POST the memory controller is not set up, and nothing may be built in VRAM.
+  const nv::PostOutcome posted = native_->post_report().outcome;
+  if (posted != nv::PostOutcome::Ran && posted != nv::PostOutcome::AlreadyPosted) return fail("the GPU was not POSTed (its VBIOS's init did not run to the end)");
+  // (GA10x: probe_vram says NeedsGsp for the chip as a whole; the display's own objects only need the size, ga102_fb_vidmem_size's register)
   const nv::VramProbe probe = nv::probe_vram_display(*native_->registers(), chip);
   if (!probe.ok()) return fail("the VRAM size could not be read");
   vram_ = probe.info;
   const nv::VramInfo& vram = vram_;
-  const uint64_t linear = nv::Bar1LinearVram::linear_bytes_for(vram);
   const uint64_t bar1 = context_.pci->memory_bar(context_.device.address, 1);
-  if (!linear || !bar1) return fail("no BAR1 or too little VRAM");
+  const uint64_t bar1_bytes = bar1 ? nv::pci_memory_bar_bytes(*context_.pci, context_.device.address, 1) : 0;
+  if (!bar1_bytes) return fail("BAR1's length could not be read");
+  const uint64_t linear = nv::Bar1LinearVram::linear_bytes_for(vram, bar1_bytes);
+  if (!linear) return fail("BAR1 or the VRAM is too small");
   MmioRegion bar1_region;
   if (!context_.registers->map_registers(bar1, linear, &bar1_region)) return fail("BAR1 not mapped");
   bar1_ = nv::mmio_bytes(bar1_region);
   if (!native_->bios_image().empty()) clock_ = UniquePointer<nv::NvVpllClock>::make(allocator, native_->bios_image(), chip, *native_->registers());
   if (!clock_) return fail("no video BIOS: the pixel clock's PLL limits are not known");
+  scripts_ = UniquePointer<nv::NvBoardScripts>::make(allocator, native_->bios_image(), chip, *native_->registers(), native_->register_region(), native_->board());
+  if (!scripts_) return fail("out of memory");
   set_video_memory_total(vram.bytes);
   display_ = UniquePointer<nv::NvSecondaryDisplay>::make(allocator, display_inputs(false));
   if (!display_) return fail("out of memory");
@@ -673,6 +717,7 @@ nv::NvSecondaryDisplay::Inputs NvidiaSecondaryGpu::display_inputs(bool panel) {
   in.bar1 = bar1_;
   in.allocator = context_.allocator;
   in.clock = clock_.get();
+  in.bios = scripts_ ? scripts_->outputs() : nullptr;
   in.panel = panel;
   in.panel_edid = this;
   return in;
@@ -680,7 +725,9 @@ nv::NvSecondaryDisplay::Inputs NvidiaSecondaryGpu::display_inputs(bool panel) {
 
 bool NvidiaSecondaryGpu::has_panel_output() const {
   DisplayGuard g(display_lock_);
-  return native_ && nv::find_panel_output(native_->board(), native_->connectors(), nullptr, nullptr);
+  nv::DcbOutput output;
+  // (LVDS: whether the link is dual and how many bits a colour has come from a VBIOS table that is not read, so only DisplayPort panels are lit)
+  return native_ && nv::find_panel_output(native_->board(), native_->connectors(), nullptr, &output) && output.type == nv::DcbOutputType::Dp;
 }
 
 bool NvidiaSecondaryGpu::panel_lit() const {
@@ -705,7 +752,7 @@ PanelLightStatus NvidiaSecondaryGpu::light_panel() {
 #else
   if (panel_lit()) return PanelLightStatus::Ok;
   if (!native_ || !has_panel_output()) {
-    panel_status_ = "the board's tables list no built-in panel output";
+    panel_status_ = "the board's tables list no built-in DisplayPort panel";
     return PanelLightStatus::NoPanel;
   }
   if (display_ && display_->running()) {
@@ -761,6 +808,7 @@ void NvidiaSecondaryGpu::shutdown() {
   if (display_) display_->shutdown();
   display_ = UniquePointer<nv::NvSecondaryDisplay>();
   clock_ = UniquePointer<nv::NvVpllClock>();
+  scripts_ = UniquePointer<nv::NvBoardScripts>();
   native_ = UniquePointer<nv::NvidiaNative>();
   bar1_ = ByteView();
   ordered_ = 0;

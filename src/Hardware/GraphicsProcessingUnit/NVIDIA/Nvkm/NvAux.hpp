@@ -106,6 +106,7 @@ class NvAuxChannel final : public II2cBus, public IDpcdAux {
   I2cVariant variant_;
   uint8_t channel_;
   uint32_t base_ = 0;
+  bool autodpcd_ = false;           // the chip has the automatic DPCD polling, to be held off during a transfer
   AuxStatus last_ = AuxStatus::Ok;
   kernel::Mutex mutex_;
 };

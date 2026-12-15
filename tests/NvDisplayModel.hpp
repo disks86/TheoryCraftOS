@@ -22,13 +22,15 @@
 // and writes notifiers where the context DMA points); on Volta+ (c37d/c57d/c67d) the window channels (chid 1 + w, user 0x690000 + w * 0x1000)
 // and their immediate channels (c37b: chid 33 + w, user 0x690000 + (32 + w) * 0x1000), the 8 KiB RAMHT and the supervisor at 0x611c30 /
 // 0x611860 / 0x6107ac / 0x6107a8; a pixel clock, a GPIO and a DisplayPort sink that record what they are asked. The
-// register and method numbers are typed in here separately from NvDisplayHw.hpp; both come from the same (remembered) nouveau sources, so
-// the model checks that the driver is consistent with itself and with nouveau's sequences, not that the numbers are right on hardware.
+// register and method numbers are typed in here separately from NvDisplayHw.hpp, as literals read out of the nouveau module of Linux 7.2 (for
+// the takeover's part: nv50/gf119/gp102/gv100/tu102_disp*, the dmaobj binds, dispnv50's core, window and immediate pushes). What the engine
+// does with them is this model's idea of it: nouveau says what is written, not how the hardware answers.
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <map>
+#include <string>
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplay.hpp"
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplayMode.hpp"
@@ -91,6 +93,14 @@ struct Model final : INvRegisters {
   static constexpr uint32_t kWimm = 32;
   // behaviour
   bool vbios_never_releases = false, never_start = false, never_fetch = false, never_notify = false, never_latch = false;
+  bool sor_power_stuck = false;           // a SOR never reports its power change done
+  bool raster_stopped = false;            // the heads' raster does not advance
+  bool raster_stops_after_update = false;
+  bool assembly_lost = false;             // starting the core (Volta+: a window) channel resets its assembly state
+  bool pascal_gp102 = false;              // GP102..GP108: the core channel's push registers are at 0x611494
+  uint64_t bar1_shift = 0;                // what the CPU writes at a VRAM address X lands at X + this as far as the engine is concerned
+  uint32_t raster = 0;
+  uint32_t ctxdma_word0 = 0;              // of the last context DMA an image was looked up through
   bool supervisor = true;                 // GF119: a mode set UPDATE goes through supervisor stages 1..3
   // results
   int errors = 0;
@@ -114,6 +124,7 @@ struct Model final : INvRegisters {
         regs[0x022448] = 4;
         regs[0x612004] = 0x0f | 0x10 | 0x0f00;   // four heads, a DAC, four SORs
         regs[0x6100ac] = 0x100;
+        regs[0x000000] = 0x0e4000a1;      // PMC_BOOT_0: GK104 (the SOR's registers depend on the chip; a test of another sets its own)
         regs[0x6194e8] = 0x3;
         break;
       default:
@@ -136,14 +147,25 @@ struct Model final : INvRegisters {
       case 0x086c: return 0x610b20;
       case 0x0870: return 0x610ac8;
       case 0x0874: return 0x610a38;
-      case 0x08c0: return 0x610a58;
+      case 0x08c0: return 0x610b28;
+      case 0x0840: return 0x610a24;
+      case 0x0880: return 0x610a58;
       case 0x0814: return 0x610af8;
       case 0x0804: return 0x610ad0;
       default: return 0;
     }
   }
 
+  uint64_t delayed_us = 0;
+  void delay_us(uint32_t us) override { delayed_us += us; }
+
   uint32_t read32(uint32_t off) override {
+    if (off >= 0x700000 && off < 0x800000) {   // PRAMIN
+      const uint64_t a = (uint64_t{regs[0x001700]} << 16) + (off - 0x700000) - bar1_shift;
+      return a + 4 <= mem.vram.size() ? mem.rd(a) : 0xffffffffu;
+    }
+    for (uint32_t h = 0; h < 4; ++h)
+      if (off == (pre() ? 0x616340u : 0x616330u) + h * 0x800) return 0x00050000 | (raster_stopped ? raster : (raster = (raster + 1) % 806));
     if (cls == DisplayClass::Nv50) {
       for (uint32_t h = 0; h < 2; ++h)
         for (uint32_t m = 0x0800; m < 0x0900; m += 4) {
@@ -196,17 +218,18 @@ struct Model final : INvRegisters {
     // channel control
     const uint32_t core_ctrl = cls == DisplayClass::Nv50 ? 0x610200 : 0x610490;
     if (pre() && off == core_ctrl) {
+      if ((v & 3) == 3 && assembly_lost) core.assy.clear();
       regs[off] = (v & 3) == 3 ? (never_start ? (v | 0x80000000) : (v & ~0x80000000u)) : v;
       return;
     }
-    if (!pre() && off == 0x610b00) {
-      regs[off] = (v & 1) && !never_start ? ((v & ~0x30000u) | 0x10000) : v;
-      return;
-    }
-    if (!pre() && off > 0x610b00 && off < 0x610b00 + 41 * 0x10 && (off & 0xf) == 0) {
+    // Volta+: the control words at 0x6104e0 + channel * 4; up with 0x13; idle in 0x610630 (the core) and 0x610660 + channel * 4
+    if (!pre() && off >= 0x6104e0 && off < 0x6104e0 + 41 * 4) {
+      const uint32_t c = (off - 0x6104e0) / 4;
+      if (regs[off] & 0x10 ? (v & 0x10) == 0 && (v & 2) == 0 : (v & 0x10) == 0 && (regs[off] & 2) && regs[0x610630 + (c ? 0x30 + c * 4 : 0)] == 0) ++errors;
       regs[off] = v;
-      const uint32_t w = (off - 0x610b00) / 0x10 - 1;
-      if (v == 0x11 && !never_start) regs[0x610664 + w * 4] = 0x40000;
+      const uint32_t status = c == 0 ? 0x610630 : 0x610660 + c * 4;
+      if (!never_start) regs[status] = c == 0 ? 0xb0000 : 0x40000;
+      if (v == 0x13 && assembly_lost && c != 0) win[c - 1].assy.clear();
       return;
     }
     // PUT
@@ -220,18 +243,24 @@ struct Model final : INvRegisters {
     }
     // (Volta+: PUT written while the channel is not enabled, as *_init does before starting it: the pointers start over, GET with PUT)
     if (!pre() && off == 0x680000) {
-      if (!(regs[0x610b00] & 1)) { core.put = core.get = v; return; }
+      if (!(regs[0x6104e0] & 2)) {
+        if (!(regs[0x6104e0] & 0x10)) ++errors;         // PUT is written with PUT enabled only
+        core.put = core.get = v; return; }
       core.put = v;
       process(core, push_address(0), false, 0);
       return;
     }
     if (!pre() && off >= 0x690000 && off < 0x690000 + 40 * 0x1000 && (off & 0xfff) == 0) {
       const uint32_t w = (off - 0x690000) / 0x1000;
-      if (!(regs[0x610b00 + (1 + w) * 0x10] & 1)) { win[w].put = win[w].get = v; return; }
+      if (!(regs[0x6104e0 + (1 + w) * 4] & 2)) {
+        if (!(regs[0x6104e0 + (1 + w) * 4] & 0x10)) ++errors;
+        win[w].put = win[w].get = v; return; }
       win[w].put = v;
       process(win[w], push_address(1 + w), true, w);
       return;
     }
+    // SOR power (nv50_sor_power: 0x61c004, bit 31 pending, then 0x61c030 bit 28 busy): at once, unless the test says never
+    if (off >= 0x61c004 && off < 0x61c004 + 8 * 0x800 && (off - 0x61c004) % 0x800 == 0) { regs[off] = sor_power_stuck ? v : v & ~0x80000000u; return; }
     // DP lane power: the change takes effect at once
     if (off >= 0x61c034 && off < 0x61c034 + 8 * 0x800 && (off - 0x61c034) % 0x800 == 0) { regs[off] = v & ~0x80000000u; return; }
     // Volta+: the supervisor's pending bits are cleared through 0x611860
@@ -259,7 +288,7 @@ struct Model final : INvRegisters {
   uint64_t push_address(uint32_t chid) {
     uint32_t v = 0;
     if (cls == DisplayClass::Nv50) v = regs[0x610204];
-    else if (cls == DisplayClass::Gf119) v = regs[0x610494];
+    else if (cls == DisplayClass::Gf119) v = regs[pascal_gp102 ? 0x611494 : 0x610494];
     else v = regs[0x610b24 + chid * 0x10];
     return uint64_t{v & ~3u} << 8;
   }
@@ -269,6 +298,8 @@ struct Model final : INvRegisters {
     uint32_t guard = 0;
     while (c.get != c.put && ++guard < 100000) {
       const uint32_t header = mem.rd(push + c.get);
+      // before Volta the last 12 words of the push buffer, and the word for the jump, are not to be used
+      if (c.get / 4 > (pre() ? 0x3f3u : 0x3ffu)) ++errors;
       if (header == 0x20000000) { c.get = 0; ++c.jumps; continue; }
       const uint32_t count = (header >> 18) & 0x7ff, method = header & 0xfffc;
       if (count == 0 || (header & 0xe0000000)) { ++errors; c.get = c.put; return; }
@@ -297,31 +328,42 @@ struct Model final : INvRegisters {
       else { c_chid = ctx >> 25; object = (ctx >> 9) & 0xffff; if (!(ctx & 0x40)) ++errors; }
       if (hd != handle || c_chid != chid) continue;
       const uint64_t o = inst + object;
-      if (pre()) {
-        const uint32_t w0 = mem.rd(o), w1 = mem.rd(o + 4), w2 = mem.rd(o + 8), w3 = mem.rd(o + 12);
-        const bool vram = cls == DisplayClass::Nv50 ? ((w0 >> 16) & 3) == 1 : (w0 & 0xf) == 9;
-        if (!vram) { ++errors; return false; }
+      // (the layouts: nv50_dmaobj_bind, gf119_dmaobj_bind, gv100_dmaobj_bind)
+      const uint32_t w0 = mem.rd(o), w1 = mem.rd(o + 4), w2 = mem.rd(o + 8), w3 = mem.rd(o + 12), w4 = mem.rd(o + 16);
+      ctxdma_word0 = w0;
+      if (cls == DisplayClass::Nv50) {
+        if (w0 != 0x0019003d && w0 != 0x0009003d) { ++errors; return false; }
+        if (mem.rd(o + 20) != ctxdma_word5(w0)) ++errors;
         *start = w2 | uint64_t{w3 & 0xff} << 32;
         *limit = w1 | uint64_t{w3 >> 24} << 32;
+      } else if (cls == DisplayClass::Gf119) {
+        if (w0 != 0x49 && w0 != 0x09) { ++errors; return false; }
+        *start = uint64_t{w1} << 8;
+        *limit = uint64_t{w2} << 8 | 0xff;
       } else {
-        if ((mem.rd(o) & 3) != 1) { ++errors; return false; }
-        *start = (mem.rd(o + 4) | uint64_t{mem.rd(o + 8)} << 32) << 8;
-        *limit = ((mem.rd(o + 12) | uint64_t{mem.rd(o + 16)} << 32) << 8) | 0xff;
+        if (w0 != 0x45 && w0 != 0x05) { ++errors; return false; }
+        *start = (w1 | uint64_t{w2} << 32) << 8;
+        *limit = ((w3 | uint64_t{w4} << 32) << 8) | 0xff;
       }
       return true;
     }
     return false;
   }
 
-  void notify_at(uint64_t address, bool c37) {
+  bool fermi = false;                     // GF100..GF110: Tesla's display with Fermi's DMA objects
+  uint32_t ctxdma_word5(uint32_t word0) const { return !fermi ? 0x00010000 : word0 & 0x00100000 ? 0x00020000 : 0; }
+
+  // EVO: bit 0. NVDisplay: FINISHED (2) for the core channel, BEGUN (1) for a window, whose image is only then on the screen.
+  void notify_at(uint64_t address, bool c37, bool window = false) {
     if (never_notify) return;
-    mem.wr(address, c37 ? 0x80000000u : 0x00000001u);
+    mem.wr(address, !c37 ? 0x00000001u : window ? 0x40000000u : 0x80000000u);
   }
 
   void commit(Chan& c, bool window, uint32_t w) {
     if (never_latch) return;
     c.arm = c.assy;
     ++c.updates;
+    if (raster_stops_after_update && c.updates == 1) raster_stopped = true;
     if (!window) {
       for (uint32_t h = 0; h < 4; ++h) {
         uint32_t off_m = 0, iso_m = 0;
@@ -367,7 +409,13 @@ struct Model final : INvRegisters {
         const bool clock = value(c.assy, clock_m + b) != value(c.arm, clock_m + b);
         if (raster || clock) { pending_masks[h] = 0x1000 | (clock ? 0x10000 : 0); modeset = true; }
       }
-      for (uint32_t s = 0; s < 4; ++s) modeset |= value(c.assy, sor_m + s * 0x20) != value(c.arm, sor_m + s * 0x20);
+      // (an OR that changes marks the heads it leaves and joins: nv50_disp_super_1_0 and _2_0 run the off scripts by these masks)
+      for (uint32_t s = 0; s < 4; ++s) {
+        const uint32_t now = value(c.arm, sor_m + s * 0x20), then = value(c.assy, sor_m + s * 0x20);
+        if (now == then) continue;
+        modeset = true;
+        for (uint32_t h = 0; h < 4; ++h) if (((now | then) >> h) & 1) pending_masks[h] |= 0x1000;
+      }
       if (modeset) {
         super_stage = 1;
         regs[pre() ? 0x6100ac : 0x611c30] |= 1;
@@ -378,7 +426,7 @@ struct Model final : INvRegisters {
       }
     }
     commit(c, window, w);
-    if (notify) notify_at(at, !pre());
+    if (notify) notify_at(at, !pre(), window);
   }
 
   // The firmware's picture on `head` (and on Volta+ through `window`)
@@ -399,7 +447,7 @@ struct Model final : INvRegisters {
       for (auto* m : {&core.arm, &core.assy}) (*m)[0x1000 + window * 0x80] = head;
       for (auto* m : {&win[window].arm, &win[window].assy}) {
         (*m)[0x224] = height << 16 | width;
-        (*m)[0x228] = 1u << 4;
+        (*m)[0x228] = cls == DisplayClass::Ga102 ? 0 : 1u << 4;
         (*m)[0x22c] = 0xcf;
         (*m)[0x230] = pitch / 64;
         (*m)[0x240] = 0x00000002;
@@ -440,17 +488,20 @@ struct Model final : INvRegisters {
 
 constexpr DisplayTimeouts kQuick{40, 1};
 
-// A firmware framebuffer of 1024x768 at VRAM 0 with a recognisable picture
+// A firmware framebuffer of 1024x768 with a recognisable picture, in the fake video memory at `offset`
 struct Firmware {
-  std::vector<uint8_t> pixels = std::vector<uint8_t>(4096 * 768, 0);
-  NvFirmwareFramebuffer fb() {
+  static constexpr size_t kBytes = 4096 * 768;
+  std::vector<uint8_t> pixels = std::vector<uint8_t>(kBytes, 0);
+  NvFirmwareFramebuffer fb(FakeMemory& mem, uint64_t offset = 0) const {
+    memcpy(mem.vram.data() + offset, pixels.data(), pixels.size());
     NvFirmwareFramebuffer f;
-    f.pixels = ByteView(pixels.data(), pixels.size());
+    f.pixels = ByteView(mem.vram.data() + offset, pixels.size());
     f.width = 1024;
     f.height = 768;
     f.pitch_bytes = 4096;
     return f;
   }
+  bool intact(const FakeMemory& mem, uint64_t offset = 0) const { return memcmp(mem.vram.data() + offset, pixels.data(), pixels.size()) == 0; }
   Firmware() { for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = static_cast<uint8_t>(i * 7); }
 };
 
@@ -463,7 +514,39 @@ struct Clock final : INvPixelClock {
 };
 struct Gpio final : INvGpio {
   std::vector<std::pair<uint8_t, bool>> calls;
-  bool set_function(uint8_t function, bool on) override { calls.push_back({function, on}); return true; }
+  bool on = false;                       // what the line reads
+  bool set_function(uint8_t function, bool value) override { calls.push_back({function, value}); on = value; return true; }
+  Optional<bool> get_function(uint8_t) override { return on; }
+};
+// The video BIOS's side of a mode set: drive levels that tell which level was asked for (current 0x10 * swing + pre-emphasis + 1, and so on) and
+// a record of the scripts.
+[[maybe_unused]] DpDriveTable test_drive_table() {
+  DpDriveTable t;
+  for (uint32_t s = 0; s < 4; ++s)
+    for (uint32_t p = 0; p + s < 4; ++p) {
+      t.level[s][p].drive_current = static_cast<uint8_t>(s * 0x10 + p + 1);
+      t.level[s][p].pre_emphasis = static_cast<uint8_t>(0x80 + s * 0x10 + p);
+      t.level[s][p].tx_pu = 0x52;
+    }
+  return t;
+}
+struct OutputBios final : INvOutputBios {
+  struct Call { bool dp; uint32_t script, head, sor, link, code_or_protocol, flags, khz; };
+  std::vector<Call> calls;
+  bool has_levels = true;
+  bool drive_table(const DcbOutput&, DpDriveTable* out) override { *out = test_drive_table(); return has_levels; }
+  void run_dp_script(DpScript script, const DcbOutput&, uint32_t sor, uint8_t link, uint8_t code) override {
+    calls.push_back({true, static_cast<uint32_t>(script), 0, sor, link, code, 0, 0});
+  }
+  void run_output_script(OutputScript script, const DcbOutput&, uint32_t head, uint32_t sor, uint8_t link, uint32_t protocol, uint8_t flags, uint32_t khz) override {
+    calls.push_back({false, static_cast<uint32_t>(script), head, sor, link, protocol, flags, khz});
+  }
+  // The scripts in order: 'S' spread on, 's' off, 'b' before, 'r' rate, 'a' after, 'd' disable; '1' '2' off scripts, '3' '4' on scripts.
+  std::string order() const {
+    std::string o;
+    for (const Call& c : calls) o += (c.dp ? "Ssbrad" : "1234")[c.script];
+    return o;
+  }
 };
 // A DisplayPort sink whose clock recovery fails on some lanes at some link rates.
 struct Sink final : IDpcdAux {

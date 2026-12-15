@@ -901,8 +901,10 @@ add_executable(BOOTX64
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvTherm.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvClk.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBios.cpp
+  src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBiosDp.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBiosShadow.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDevinit.cpp
+  src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBoardInitHooks.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvInitScript.cpp
   src/Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvPll.cpp
   src/Hardware/GraphicsProcessingUnit/Intel/IntelGpuGenerations.cpp
@@ -2133,9 +2135,13 @@ option(TCOS_AMD_NATIVE "AMD Polaris / Vega M (DCE 11.2) that is not the boot dis
 if(TCOS_AMD_NATIVE)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_AMD_NATIVE)
 endif()
-option(TCOS_NVIDIA_NATIVE "NVIDIA (Tesla to Turing): take the display over from the firmware - the firmware's mode stays, the screen shows a framebuffer of the OS's own in VRAM (Nvkm/NvDisplay). The read-only parts (chip, VRAM size, temperature) run without it. OFF because it is not safe yet: most of the registers it writes, clocks and video memory among them, were written down from memory of nouveau and never checked against it (docs/Nvidia.md)" OFF)
+option(TCOS_NVIDIA_NATIVE "NVIDIA, Tesla to Pascal: take the boot display over from the firmware (the mode stays, the screen shows a framebuffer of the OS's own in VRAM), POST the secondary cards the firmware left alone, and set modes on a secondary GF119 to Pascal card. The register values were compared with Linux 7.2's nouveau; not yet run on a real card. OFF: only the read-only parts (chip, VRAM size, temperature, connectors)" ON)
+option(TCOS_NVIDIA_NATIVE_VOLTA "With TCOS_NVIDIA_NATIVE: Volta, Turing and GA10x too. OFF because it is known to be incomplete: the display's colour tables are not set up, so the picture may be black or have wrong colours" OFF)
 if(TCOS_NVIDIA_NATIVE)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_NVIDIA_NATIVE)
+  if(TCOS_NVIDIA_NATIVE_VOLTA)
+    target_compile_definitions(BOOTX64 PRIVATE TCOS_NVIDIA_NATIVE_VOLTA)
+  endif()
 endif()
 option(TCOS_INTEL_DGPU_NATIVE "Intel Arc Alchemist (DG2, display version 13) that is not the boot display: power wells, CDCLK, the SNPS PHY's MPLLB, DDI, transcoder, pipe and plane programmed from scratch, the surface in local memory behind GGTT entries, DP link training or HDMI (IntelSecondaryGpu). DG1 and Battlemage are refused. The read-only probe (chip, VRAM size, temperature) runs without it. Not yet run on a real card" ON)
 if(TCOS_INTEL_DGPU_NATIVE)

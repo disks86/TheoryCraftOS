@@ -419,14 +419,14 @@ static void test_time() {
   script_at(v, kCode)
       .b(0x74).w(500)          // 500 us
       .b(0x74).w(60000)        // 60 ms (rounded as mdelay((us + 900) / 1000))
-      .b(0x57).w(65535)        // LTIME 65.5 s: capped to 100 ms
+      .b(0x57).w(65535)        // LTIME 65.5 s: in full (nouveau: mdelay(msec))
       .b(0x75).b(0).b(0x74).w(900).b(0x72)   // not executing: no delay
       .done();
   Run r;
   CHECK(r.run(v, kCode));
-  CHECK(r.regs.delayed == 500 + 60000 + 100000);
+  CHECK(r.regs.delayed == 500 + 60000 + 65535000);
   CHECK(r.regs.delays == 3);
-  CHECK(r.result.delay_us == 160500);
+  CHECK(r.result.delay_us == 65595500);
   CHECK(r.trace.count(NvInitAccess::Delay) == 3);
 
   // Past the run's total: an error, not a hang.
@@ -648,6 +648,81 @@ static void test_truncation_and_flips() {
   }
 }
 
+// Shift counts of 32 and more go modulo 32, as nouveau's do on x86.
+static void test_shift_counts() {
+  Bytes v = base_image();
+  script_at(v, kCode)
+      .b(0x5f).d(0x1234).b(0x24).d(0xff).d(0).d(0x1800).d(0)        // COPY_NV_REG: >> 0x24 = >> 4
+      .b(0x5f).d(0x1234).b(0xf8).d(0xffffffff).d(0).d(0x1804).d(0)  // << (0x100 - 0xf8) = << 8
+      .b(0x5f).d(0x1234).b(0x80).d(0xffffffff).d(0).d(0x1808).d(0)  // << 0x80 = << 0
+      .b(0x96).d(0x1234).b(0).b(0x0f).b(0).d(0x1900).d(0).b(0x28)   // XLAT: 0xa0 + (R & 0xf), << 0x28 = << 8
+      .done();
+  Run r;
+  r.regs.regs[0x1234] = 0x12345678;
+  CHECK(r.run(v, kCode));
+  CHECK(r.regs.get(0x1800) == 0x67 && r.regs.get(0x1804) == 0x34567800 && r.regs.get(0x1808) == 0x12345678);
+  CHECK(r.regs.get(0x1900) == 0xa800);
+}
+
+// INIT_CONFIGURE_PREINIT / MEM / CLK on an NV1x board's BMP (init_configure_mem, init_configure_clk): the strap chooses a 66-byte
+// configuration; its values go to the registers of the SDR or DDR sequence.
+static Bytes bmp_image() {
+  Bytes v;
+  rom_header(v, 0, 0x40, 0x00, true);
+  const uint8_t bmp[5] = {0xff, 0x7f, 'N', 'V', 0x00};
+  for (int i = 0; i < 5; ++i) put8(v, 0x80 + i, bmp[i]);
+  put8(v, 0x85, 5); put8(v, 0x86, 0x10);
+  put8(v, 0x80 + 13, 0x02);                                          // BIOS major 2
+  put16(v, 0x80 + 0x18, 0x400); put16(v, 0x80 + 0x1a, 0x600); put16(v, 0x80 + 0x1c, 0x640);
+  const uint32_t config = 0x400 + 3 * 66;                            // strap 3
+  put8(v, config, 0x01); put16(v, config + 2, 16650); put16(v, config + 4, 12000);   // DDR, 166.5 MHz, 120 MHz
+  put32(v, config + 6, 0xcafe0001); put32(v, config + 10, 0xffffffff); put32(v, config + 14, 0xcafe0003);
+  const uint32_t ddr[] = {0x100200, 0x10021c, 0x100204, 0x1002d0, 0x1002d4, 0x100208, 0xffffffff};
+  for (uint32_t i = 0; i < 7; ++i) put32(v, 0x640 + i * 4, ddr[i]);
+  put32(v, 0x600, 0x100300); put32(v, 0x604, 0xffffffff);            // SDR
+  script_at(v, 0x3000).b(0x68).b(0x66).b(0x67).zm_reg(0x9000, 1).done();
+  return v;
+}
+
+static void test_configure_mem() {
+  const Chip nv17 = chip_of(0x017000a1);
+  Bytes v = bmp_image();
+  Run r;
+  r.regs.regs[0x101000] = 0x0c;                                      // CR3c = (0x0c << 2) & 0xf0 = 0x30: strap 3
+  CHECK(r.run(v, 0x3000, nv17));
+  const std::vector<std::pair<uint32_t, uint32_t>> want = {{0x100200, 0xcafe0001}, {0x10021c, 1}, {0x1002d0, 1}, {0x1002d4, 1},
+                                                           {0x100208, 0xcafe0003}, {0x9000, 1}};   // (0x100204: skipped, 0xffffffff)
+  CHECK(r.regs.writes == want);
+  CHECK(r.vga.indexed[0x6013d4][0x3c] == 0x30 && (r.vga.indexed[0x0c03c4][0x01] & 0x20));
+  CHECK(r.hooks.plls.size() == 2 && r.hooks.plls[0] == std::make_pair(0x680500u, 120000u) &&
+        r.hooks.plls[1] == std::make_pair(0x680504u, 333000u));
+  put8(v, 0x400 + 3 * 66, 0x00);                                     // SDR
+  Run sdr;
+  sdr.regs.regs[0x101000] = 0x0c;
+  CHECK(sdr.run(v, 0x3000, nv17));
+  CHECK(sdr.regs.writes.size() == 2 && sdr.regs.writes[0] == std::make_pair(0x100300u, 0xcafe0001u));
+  CHECK(sdr.hooks.plls.size() == 2 && sdr.hooks.plls[1].second == 166500u);
+  // No table: an error, nothing written to the memory controller.
+  put16(v, 0x80 + 0x18, 0);
+  Run none;
+  CHECK(!none.run(v, 0x3000, nv17) && none.result.error == NvInitError::Unsupported && none.regs.writes.empty());
+  // Cut at every length, and a sequence without an end.
+  const Bytes full = bmp_image();
+  for (size_t n = 0x80; n < 0x3010; n += n < 0x700 ? 1 : 37) {
+    const Bytes cut(full.begin(), full.begin() + n);
+    Run c;
+    c.regs.regs[0x101000] = 0x0c;
+    (void)c.run(cut, 0x3000, nv17);
+  }
+  Bytes endless = full;
+  for (size_t i = 0x640; i < endless.size(); i += 4) put32(endless, i, 0x10021c);
+  script_at(endless, 0x3000).b(0x66).done();
+  Run e;
+  e.regs.regs[0x101000] = 0x0c;
+  e.vga.indexed[0x6013d4][0x3c] = 0x30;
+  CHECK(!e.run(endless, 0x3000, nv17) && e.result.error == NvInitError::Truncated);
+}
+
 static void test_devinit_post() {
   uint32_t end = 0;
   Bytes v = sample_image(&end);
@@ -666,14 +741,14 @@ static void test_devinit_post() {
     CHECK(rep.outcome == PostOutcome::Ran);
     CHECK(rep.needed);
     CHECK(rep.script.ok() && rep.script.scripts == 2);
-    CHECK(vga.cr(0x3f) == 0x57);   // the extended CRTC registers unlocked first
+    CHECK(vga.cr(0x3f) == 0x57);   // the extended CRTC registers unlocked
     CHECK(regs.get(0x1700) == 1);
     CHECK(rep.posted_after_known && !rep.posted_after);   // (the model does not set 0x2240c)
     CHECK(rep.encoder_scripts_pending);
   }
   {   // already POSTed: nothing (beyond the CRTC unlock) is written
     FakeRegs regs;
-    regs.regs[NvDevinit::kPostedGf100] = NvDevinit::kPostedBit;
+    regs.regs[0x02240c] = 0x2;
     FakeVga vga;
     PostInputs in;
     in.bios = &bios;
@@ -686,7 +761,7 @@ static void test_devinit_post() {
     in.force = true;
     CHECK(NvDevinit::post(in).outcome == PostOutcome::Ran);
   }
-  {   // the bit is clear but the CRTC shows the VBIOS ran (gf100_devinit_preinit's fallback)
+  {   // Fermi and later: the bit alone decides (gf100_devinit_preinit reads nothing else), whatever the CRTC says
     FakeRegs regs;
     FakeVga vga;
     vga.indexed[0x6013d4][0x00] = 0x5f;
@@ -695,10 +770,50 @@ static void test_devinit_post() {
     in.registers = &regs;
     in.vga = &vga;
     in.chip = kKepler;
-    CHECK(NvDevinit::post(in).outcome == PostOutcome::AlreadyPosted);
+    CHECK(NvDevinit::post(in).outcome == PostOutcome::Ran);
+    FakeRegs posted;
+    posted.regs[0x02240c] = 0x2;
+    FakeVga blank;
+    in.registers = &posted;
+    in.vga = &blank;
+    CHECK(NvDevinit::post(in).outcome == PostOutcome::AlreadyPosted && posted.writes.empty() && blank.cr(0x3f) == 0x57);
   }
-  {   // a Tesla board is judged by CR00/CR1A
+  {   // a Tesla board is judged by CR00/CR1A, read before the unlock; either one is enough
+    for (uint8_t index : {uint8_t{0x00}, uint8_t{0x1a}}) {
+      FakeRegs regs;
+      FakeVga vga;
+      regs.regs[0x00154c] = 0x4;
+      vga.indexed[0x6013d4][index] = 0x5f;
+      PostInputs in;
+      in.bios = &bios;
+      in.registers = &regs;
+      in.vga = &vga;
+      in.chip = chip_of(0x084000a2);
+      CHECK(NvDevinit::post(in).outcome == PostOutcome::AlreadyPosted && vga.cr(0x3f) == 0x57 && regs.writes.empty());
+      regs.regs[0x00154c] = 0;   // the display engine fused off (g84_devinit_disable): the CRTC says nothing, a POST is needed
+      CHECK(NvDevinit::post(in).outcome == PostOutcome::Ran);
+      FakeRegs g80;              // G80's disable function does not look at 0x154c
+      in.registers = &g80;
+      in.chip = chip_of(0x050000a2);
+      CHECK(NvDevinit::post(in).outcome == PostOutcome::AlreadyPosted);
+    }
+    // The unlock is the last thing of the preinit: CR00 and CR1A are read first.
+    struct OrderVga final : INvVgaIo {
+      std::vector<uint8_t> selected;
+      uint8_t read8(uint32_t) override { return 0; }
+      void write8(uint32_t offset, uint8_t value) override { if (offset == 0x6013d4) selected.push_back(value); }
+    } order;
+    FakeRegs order_regs;
+    order_regs.regs[0x00154c] = 0x4;
+    PostInputs o;
+    o.bios = &bios;
+    o.registers = &order_regs;
+    o.vga = &order;
+    o.chip = chip_of(0x0a3000a2);
+    (void)NvDevinit::post(o);
+    CHECK(order.selected.size() >= 3 && order.selected[0] == 0x00 && order.selected[1] == 0x1a && order.selected[2] == 0x3f);
     FakeRegs regs;
+    regs.regs[0x00154c] = 0x4;
     FakeVga vga;
     PostInputs in;
     in.bios = &bios;
@@ -708,6 +823,16 @@ static void test_devinit_post() {
     CHECK(NvDevinit::post(in).outcome == PostOutcome::Ran);
     in.vga = nullptr;
     CHECK(NvDevinit::post(in).outcome == PostOutcome::Refused);
+  }
+  {   // Hopper and Blackwell: refused, nothing written
+    for (uint32_t boot0 : {0x180000a1u, 0x1a0000a1u, 0x1b2000a1u}) {
+      FakeRegs regs;
+      PostInputs in;
+      in.bios = &bios;
+      in.registers = &regs;
+      in.chip = chip_of(boot0);
+      CHECK(NvDevinit::post(in).outcome == PostOutcome::Refused && regs.writes.empty());
+    }
   }
   {   // dry run
     FakeRegs regs;
@@ -865,8 +990,8 @@ static Bytes pmu_image() {
   put32(v, kPmuBit, kPmuTable);
   put8(v, kPmuTable, 0x10); put8(v, kPmuTable + 1, 4); put8(v, kPmuTable + 2, 6); put8(v, kPmuTable + 3, 3);
   put8(v, kPmuTable + 4, 0x02); put32(v, kPmuTable + 6, 0);
-  put8(v, kPmuTable + 10, kPmuAppPreOs); put32(v, kPmuTable + 12, kPreOsApp);
-  put8(v, kPmuTable + 16, kPmuAppDevinit); put32(v, kPmuTable + 18, kDevinitApp);
+  put8(v, kPmuTable + 10, 0x01); put32(v, kPmuTable + 12, kPreOsApp);
+  put8(v, kPmuTable + 16, 0x04); put32(v, kPmuTable + 18, kDevinitApp);
   // DEVINIT: boot 0x40 bytes at IMEM 0x100, code 0x80 bytes (at 0x140, secure), data 0x30 bytes at DMEM 0x800 holding the argument block:
   // [0x808] = 0x810, [0x818] = 0x1000 (the init tables' target), [0x820] = 0x1800 (the boot scripts').
   pmu_descriptor(v, kDevinitApp, 0x100, 0x800, 0x100, 0x140, 0x80, 0xc0, 0x800, 0x30);
@@ -1049,7 +1174,7 @@ static void test_pmu_post() {
   }
   {   // already POSTed (0x2240c bit 1): nothing done; forced: run
     PmuRun r(bios, kGm204);
-    r.regs.regs[NvDevinit::kPostedGf100] = NvDevinit::kPostedBit;
+    r.regs.regs[0x02240c] = 0x2;
     CHECK(r.run().outcome == PostOutcome::AlreadyPosted && r.regs.writes.empty());
     r.in.force = true;
     CHECK(r.run().outcome == PostOutcome::Ran);
@@ -1065,7 +1190,7 @@ static void test_pmu_post() {
     NvBios bx(view(x));
     PmuRun rx(bx, kGm204);
     CHECK(rx.run().outcome == PostOutcome::Refused && rx.regs.writes.empty() && rx.rep.pmu.devinit_status == NvPmuAppStatus::NotFound);
-    rx.regs.regs[NvDevinit::kPostedGf100] = NvDevinit::kPostedBit;   // (POSTed anyway: reported so)
+    rx.regs.regs[0x02240c] = 0x2;   // (POSTed anyway: reported so)
     CHECK(rx.run().outcome == PostOutcome::AlreadyPosted);
     Bytes y = pmu_image();
     put16(y, kInit + 0x18, 0x7ff8);
@@ -1080,6 +1205,38 @@ static void test_pmu_post() {
     const PostReport& rep = r.run();
     CHECK(rep.outcome == PostOutcome::Failed && !rep.pmu.used && rep.gfw.used && r.regs.writes.empty());
   }
+}
+
+// An image whose PMU application lies in a type 0xe0 image: the table's offsets count from the first image's end (nvbios_addr). The bytes
+// at those offsets of the file itself belong to the EFI image and must never reach the falcon.
+static void test_pmu_extended_image() {
+  Bytes v = pmu_image();
+  put8(v, 0x60 + 0x0a, 0x00);                        // the first image (0x8000 bytes) is not the last
+  rom_header(v, 0x8000, 0x10, 0x03, false, true);    // EFI
+  for (uint32_t i = 0x200; i < 0x2000; ++i) v[0x8000 + i] = 0xee;
+  rom_header(v, 0xa000, 0x10, 0xe0, true, true);
+  for (uint32_t i = 0; i < 0x400; ++i) put8(v, 0xa800 + i, v[kDevinitApp + i]);   // DEVINIT at 0x8800 of the mapped image
+  for (uint32_t i = 0; i < 0x400; ++i) v[kDevinitApp + i] = 0;
+  put32(v, kPmuTable + 18, 0x8800);
+  NvBios bios(view(v));
+  NvPmuApp app;
+  CHECK(find_pmu_app(bios, 0x04, &app) == NvPmuAppStatus::Found && app.descriptor == 0x8800 && app.boot_size == 0x40);
+  PmuRun r(bios, kGm204);
+  r.in.run_preos = false;
+  CHECK(r.run().outcome == PostOutcome::Ran);
+  bool ok = true;
+  for (uint32_t i = 0; i < 0x10; ++i) ok &= r.regs.imem[0x100 + i * 4] == boot_word(i);
+  for (uint32_t i = 0; i < 0x20; ++i) ok &= r.regs.imem[0x140 + i * 4] == code_word(i);
+  CHECK(ok && r.regs.dmem[0x808] == 0x810 && r.rep.pmu.init_table_dmem == 0x1000);
+  // Past the extended image's end: refused before anything is written.
+  put32(v, kPmuTable + 18, 0x9ff0);
+  NvBios late(view(v));
+  PmuRun r2(late, kGm204);
+  CHECK(r2.run().outcome == PostOutcome::Refused && r2.regs.writes.empty());
+  put32(v, 0xa800 + 0x20, 0x1800);                   // a code section that runs out of it
+  put32(v, kPmuTable + 18, 0x8800);
+  NvBios big(view(v));
+  CHECK(find_pmu_app(big, 0x04, &app) == NvPmuAppStatus::BadSections);
 }
 
 static void check_pmu_writes(const FakeFalcon& f, size_t image) {
@@ -1139,11 +1296,11 @@ struct GfwRegs final : INvRegisters {
   bool dead = false;
   uint32_t read32(uint32_t offset) override {
     if (dead) return 0xFFFFFFFFu;
-    if (offset == NvDevinit::kDevinitStatusTu102) {
+    if (offset == 0x118128) {
       ++level_reads;
       return unprotect_after >= 0 && level_reads > unprotect_after ? 0xfffffff1u /* other bits set too */ : 0xfffffff0u;
     }
-    if (offset == NvDevinit::kDevinitDoneTu102) {
+    if (offset == 0x118234) {
       if (!(unprotect_after >= 0 && level_reads > unprotect_after)) ++protected_reads;
       ++progress_reads;
       return done_after >= 0 && progress_reads > done_after ? 0x123400ffu : 0x12340080u;
@@ -1242,9 +1399,12 @@ int main() {
   test_hooks_and_ram();
   test_sample_and_dry_run();
   test_truncation_and_flips();
+  test_shift_counts();
+  test_configure_mem();
   test_devinit_post();
   test_pmu_table();
   test_pmu_post();
+  test_pmu_extended_image();
   test_pmu_hostile();
   test_gfw_boot();
   if (g_failed) {

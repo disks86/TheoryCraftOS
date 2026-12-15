@@ -16,19 +16,21 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The GPU's thermal sensor and fan (nouveau's nvkm/subdev/therm: nv50.c, g84.c, gt215.c, gf119.c, gm107.c, gp100.c, fan.c, fanpwm.c):
+// The GPU's thermal sensor and fan (nouveau's nvkm/subdev/therm: nv50.c, g84.c, gt215.c, gf119.c, gm107.c, gm200.c, gp100.c, fan.c, fanpwm.c):
 //   temperature  Nv50 (G80): the raw sensor at 0x020014, calibrated with the video BIOS's sensor constants (ThermSensorCalibration)
 //                G84 .. GM2xx: whole degrees at 0x020400, valid when the fuse at 0x1a8 says the sensor is calibrated
-//                GP100 and later: 0x020460, 1/32 degree steps in bits 16:3 with a valid bit (29)
-//   fan speed    GT215 .. GM2xx: the tachometer counter (0x00e720 control, 0x00e724 the gate in crystal ticks, 0x00e728 the count), which
+//                GP100 .. Turing: 0x020460, 1/32 degree steps in bits 16:3 with a valid bit (29); Ampere and later: none (nouveau has no sensor code for them)
+//   fan speed    GT21x, MCP89, GF100 .. GM10x: the tachometer counter (0x00e720 control, 0x00e724 the gate in crystal ticks, 0x00e728 the count), which
 //                counts the fan-sense line's pulses over one second; otherwise the fan-sense GPIO is timed (four changes per turn) on PTIMER
 //   fan PWM      Tesla .. GF110: the GPIO PWM units at 0x00e114/0x00e118 (divider, duty), enabled per line at 0x00e100/0x00e28c
 //                GF119 / Kepler: the same units chosen by the line's GPIO function (0x00d610 + 4 * line), or the PTHERM one at 0x0200d8/dc
-//                GM107 .. GM2xx: 0x10eb10/0x10eb14 + 4 * line, always routed
-//                Pascal and later: nouveau has no fan control (the PMU firmware owns it); none here either
+//                GM107 / GM108: 0x10eb20/0x10eb24 (read), always routed
+//                GM20x and later: nouveau has no fan control (the PMU firmware owns it); none here either
+//                Only Tesla's is ever written. From Fermi on the PMU firmware of the video BIOS runs the fan, and nouveau itself refuses to
+//                touch it while that firmware is in place (nvkm_pmu_fan_controlled); this driver does not replace it, so there the PWM is read only.
 //
-// "Automatic" restores the divider, duty and routing the firmware left when initialize() ran (the VBIOS's boot setting, or the hardware
-// PTHERM controller where that drives the fan): this driver has no fan curve of its own. Every register value is untrusted: a reading that
+// initialize() does not change the fan; only set_pwm_duty() does. "Automatic" restores the divider, duty and routing the firmware left when
+// initialize() ran (the video BIOS's boot setting), and shutdown() does so after a manual setting: this driver has no fan curve of its own. Every register value is untrusted: a reading that
 // is out of range or flagged invalid is an empty Optional.
 #pragma once
 #include <stdint.h>
@@ -80,6 +82,8 @@ class NvTherm {
   // firmware left it. True when there is a sensor, a fan sense or a fan PWM.
   [[nodiscard]] bool initialize();
 
+  // Whether set_pwm_duty() may write (Tesla only, see above).
+  bool can_set_pwm() const { return has_pwm() && pwm_kind_ == Pwm::Nv50 && chip_.chipset < 0xc0; }
   bool has_temperature() const { return sensor_ != Sensor::None; }
   bool has_fan_sense() const { return fan_sense_ != nullptr; }
   bool has_pwm() const { return pwm_unit_ >= 0; }
@@ -89,9 +93,10 @@ class NvTherm {
   [[nodiscard]] Optional<uint32_t> fan_rpm();
   // The duty (0..255) now, and whether this driver set it (Manual) or the firmware's setting is in force (Automatic).
   [[nodiscard]] Optional<PwmState> pwm();
-  // Manual mode at `duty255` with the divider (the PWM frequency) the firmware chose. False without a PWM or a known divider.
+  // Manual mode at `duty255` with the divider (the PWM frequency) the firmware chose. False without a PWM, without a known divider,
+  // and where the PMU firmware runs the fan. No lower limit is applied (nouveau's comes from the video BIOS's fan table, not read here).
   [[nodiscard]] bool set_pwm_duty(uint8_t duty255);
-  // Back to what initialize() found. False without a PWM or when nothing was saved.
+  // Back to what initialize() found; writes only if set_pwm_duty() changed something. False without a PWM or when nothing was saved.
   [[nodiscard]] bool restore_firmware_pwm();
 
   // The fuse at `offset` (nvkm_fuse_read); 0 on chips without the block.
@@ -101,7 +106,6 @@ class NvTherm {
   struct PwmRegs {
     uint32_t divs = 0, duty = 0;
     uint32_t route = 0, route_mask = 0, route_on = 0;   // the enable/routing bits (0 mask: hardwired)
-    uint32_t commit = 0x80000000;                       // ORed into a duty write
     uint32_t field_mask = 0xffffffff;                    // the bits of divs/duty that hold the value
   };
   bool pwm_regs(PwmRegs* out, int32_t* unit_out = nullptr);

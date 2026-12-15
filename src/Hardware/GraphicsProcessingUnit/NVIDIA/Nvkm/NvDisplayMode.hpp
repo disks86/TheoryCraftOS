@@ -27,11 +27,21 @@
 //   bounds); the surface on the head's first window (window 2 * head, as corec37d_wndw_owner assigns them) through the window channel
 //   (wndwc37e: present control, composition, image) after the core's UPDATE, and the window's position through its immediate channel
 //   (wimmc37b). The supervisor at 0x611c30 / 0x6107a8 (gv100_disp_super). The SOR's DP side as gv100 / tu102 / ga102 differ
-//   (SorVariant: lane order, the TX_PU field, Turing's "XXX" link enable, GA102's link rate index and its SOR clock at 0x00ec00).
+//   (SorVariant: lane order, the pattern register, the TX_PU field, Turing's link enable, GA102's link rate index and its SOR clock).
 //
-// Not done (and refused with NotImplemented): NV50 mode setting, the VBIOS IED scripts nouveau runs in supervisor 2.x (some boards need them
-// for TMDS/DP: the VBIOS parser does not expose them yet), HDMI infoframes/audio and HDMI 2.0 (TMDS is sent DVI-style on every class), MST,
-// DSC, a window interlocked with the core (the window follows the core's UPDATE), the cursor channel.
+// GM200 and later: the DCB entry's OR bit names an output macro, not a SOR. The SOR crossbar (0x612308) says which SOR drives a macro; the
+// SOR it names already is kept, else a free one is taken and the route written, as nvkm_outp_acquire / gm200_sor_route_set do.
+//
+// The video BIOS (INvOutputBios): the DisplayPort drive levels of the board, its scripts around DisplayPort training, and its output scripts
+// in supervisor 1.0, 2.0, 2.2 and 3.0. Without it a DisplayPort output is refused (there are no safe made-up drive levels), and a TMDS
+// output is set without scripts, as nouveau does when the board's tables do not name the output.
+//
+// The numbers and the order are checked against nouveau in Linux 7.2, read as machine code (the functions are named in NvDisplayHw.hpp and
+// at each step here). Nothing here has run on real hardware.
+//
+// Not done: NV50 mode setting (refused), HDMI infoframes/audio and HDMI 2.0 (TMDS is sent DVI-style on every class), MST, DSC, DisplayPort
+// post cursor 2 and training pattern 4, a window interlocked with the core (the window follows the core's UPDATE), the cursor channel, and
+// the identity input and output LUTs nouveau always loads on Turing and later.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/AMD/DpLinkTrain.hpp"
@@ -116,32 +126,60 @@ class INvGpio {
   ~INvGpio() = default;
 };
 
-// The transmitter's drive for a voltage swing / pre-emphasis level pair, as the VBIOS DP table gives it (gf119_sor_dp_drive's dc, pe, pu, pc).
+// The transmitter's drive for a voltage swing / pre-emphasis level pair, as the VBIOS DP table gives it (nvbios_dpcfg: dc, pe, tx_pu, pc).
 struct DpDriveLevel {
   uint8_t drive_current = 0, pre_emphasis = 0, tx_pu = 0, post_cursor = 0;
 };
 struct DpDriveTable {
-  DpDriveLevel level[4][4];         // [voltage swing][pre-emphasis]
+  DpDriveLevel level[4][4];         // [voltage swing][pre-emphasis]; only swing + pre-emphasis <= 3 is used
 };
-// Placeholder values in the shape of a VBIOS table, NOT taken from any VBIOS: the VBIOS parser should supply the board's own (BIT 'd' table).
-const DpDriveTable& placeholder_dp_drive_table();
+
+// The scripts of the video BIOS's DisplayPort output entry (nvbios_dpout.script[] and .lnkcmp).
+enum class DpScript : uint8_t {
+  SpreadOn,         // script[2]: the sink takes a downspread link clock
+  SpreadOff,        // script[3]: it does not
+  BeforeTraining,   // script[0] (not on Ampere, where that pointer is the link rate table)
+  LinkRate,         // the script the link rate table gives for the rate, before the SOR is set to it
+  AfterTraining,    // script[1], whether it trained or not
+  Disable,          // script[4]
+};
+// The scripts of its output table (nvbios_outp.script[] and nvbios_ocfg.clkcmp[]), by the supervisor stage that runs them.
+enum class OutputScript : uint8_t { Off1, Off2, On2, On3 };
+
+// What the mode setter needs from the video BIOS about one output (NvOutputBios, NvBiosDp.hpp).
+class INvOutputBios {
+ public:
+  // The board's drive levels for a DisplayPort output. False if the board does not give every level a sink may ask for.
+  [[nodiscard]] virtual bool drive_table(const DcbOutput& output, DpDriveTable* out) = 0;
+  // Runs a script if the board has it (nothing otherwise; a script that fails is not an error, as in nouveau). `link` 1 or 2.
+  virtual void run_dp_script(DpScript script, const DcbOutput& output, uint32_t sor, uint8_t link, uint8_t bandwidth_code) = 0;
+  // `protocol`, `flags` and `khz` pick the "on" scripts: the SOR protocol; bit 0 both links, bit 1 a 24-bit LVDS panel; the pixel clock.
+  virtual void run_output_script(OutputScript script, const DcbOutput& output, uint32_t head, uint32_t sor, uint8_t link, uint32_t protocol, uint8_t flags,
+                                 uint32_t khz) = 0;
+
+ protected:
+  INvOutputBios() = default;
+  ~INvOutputBios() = default;
+};
 
 // Which SOR the display has, for the DP and clock registers that moved:
-//   Gf119  GF119..Pascal: gf119_sor_dp_links, the lanes swizzled 2,1,0,3 (gf119_sor_dp), an 8-bit TX_PU, gf119_sor_clock
-//   Gv100  Volta: gf119_sor_dp_links, lanes 0..3 and a 4-bit TX_PU (gm200_sor_dp_drive), gf119_sor_clock
-//   Tu102  Turing: tu102_sor_dp_links (40 ms, then the link enables), otherwise as Gv100
+//   Gf119  GF119, Kepler: gf119_sor_dp (lanes 2,1,0,3, one pattern register, an 8-bit TX_PU), gf119_sor_clock
+//   Gm107  GM107, GM108: gm107_sor_dp (lanes 0..3, a pattern register per link), otherwise as Gf119
+//   Gm200  GM200..Volta: gm200_sor_dp / gv100_sor_dp (a 4-bit TX_PU), the SOR crossbar, otherwise as Gm107
+//   Tu102  Turing: tu102_sor_dp_links (40 ms, then the link enables), otherwise as Gm200
 //   Ga102  GA102..GA107: ga102_sor_dp_links (the rate as an index), ga102_sor_clock (0x00ec00), otherwise as Tu102
-enum class SorVariant : uint8_t { Gf119, Gv100, Tu102, Ga102 };
-SorVariant sor_variant(DisplayClass display_class);
+enum class SorVariant : uint8_t { Gf119, Gm107, Gm200, Tu102, Ga102 };
+// `chipset`: PMC_BOOT_0 bits 28:20 (0x0d9, 0x124 ...), which tells the SORs of the GF119 class apart. Empty for a chip that class does not have.
+Optional<SorVariant> sor_variant(DisplayClass display_class, uint32_t chipset);
 // GA102's link rate index for a DP bandwidth code (0x06 RBR .. 0x1e HBR3, and the eDP rates 0x08, 0x09, 0x0c, 0x10); empty for another.
 Optional<uint32_t> ga102_link_rate_index(uint8_t bandwidth_code);
 
-// The DisplayPort side of a SOR (gf119/tu102/ga102_sor_dp_links, gm107_sor_dp_pattern, gf119/gm200_sor_dp_drive, g94_sor_dp_power), as
+// The DisplayPort side of a SOR (gf119/tu102/ga102_sor_dp_links, gf119/gm107_sor_dp_pattern, gf119/gm200_sor_dp_drive, g94_sor_dp_power), as
 // DpLinkTrainer's source.
 class NvSorDp final : public IDpSource {
  public:
   NvSorDp(INvRegisters& registers, uint32_t sor, uint8_t link, const DpDriveTable& drive, const DisplayTimeouts& timeouts,
-          SorVariant variant = SorVariant::Gf119)
+          SorVariant variant)
       : r_(registers), sor_(sor), link_(link), drive_(drive), timeouts_(timeouts), variant_(variant) {}
   // The link rate (bandwidth code), lanes and framing on the SOR, and the lanes powered.
   [[nodiscard]] bool set_link(uint8_t bandwidth_code, uint32_t lanes, bool enhanced_framing);
@@ -150,6 +188,8 @@ class NvSorDp final : public IDpSource {
   bool complete_training() override { return set_pattern(0); }
   bool set_drive(uint8_t lane_set) override;
   void delay_us(uint32_t microseconds) override { r_.delay_us(microseconds); }
+  uint32_t sor() const { return sor_; }
+  uint8_t link() const { return link_; }
   uint32_t lanes() const { return lanes_; }
   uint8_t bandwidth_code() const { return bw_; }
   bool enhanced_framing() const { return enhanced_; }
@@ -181,17 +221,19 @@ struct DpTrainResult {
   uint8_t tried_lanes[kMaxAttempts] = {};
   DpLinkTrainer::Result last = DpLinkTrainer::Result::SinkPower;
 };
-// nouveau's nvkm_dp_train loop: the link rates from the fastest the sink and the DCB entry allow down, and for each the lanes from the most
-// down to one, skipping configurations that cannot carry `data_kBps` (the pixel clock times bytes per pixel); the first that trains is kept.
+// nouveau's loop (nouveau_dp_train): the lanes from the most the sink and the DCB entry allow down to one, and for each the link rates from the
+// fastest down, skipping configurations that cannot carry `data_kBps` (the pixel clock times bytes per pixel); the first that trains is kept.
+// Around each attempt the board's scripts run (nvkm_dp_train_init, nvkm_dp_train_links, nvkm_dp_train) when `bios` is given.
 // An eDP 1.4 panel with a rate table (Capabilities::edp_rates_khz) is trained on the table's rates instead (nouveau's dp->rate[] from
 // DPCD_SUPPORTED_LINK_RATES): fastest first, each set by its index (DP_LINK_RATE_SET, DP_LINK_BW_SET 0) and on the SOR as rate / 27 MHz;
 // rates that are not a whole multiple of 0.27 Gbit/s, or above the DCB's limit, are skipped.
-[[nodiscard]] DpTrainResult train_dp_link(IDpcdAux& aux, NvSorDp& sor, const Dpcd::Capabilities& caps, const DcbOutput& output, uint64_t data_kBps);
+[[nodiscard]] DpTrainResult train_dp_link(IDpcdAux& aux, NvSorDp& sor, const Dpcd::Capabilities& caps, const DcbOutput& output, uint64_t data_kBps,
+                                          INvOutputBios* bios = nullptr);
 
-// The DP transfer unit and the symbols left for audio in the blanking (nv50_disp_super_2_2_dp).
+// The watermark and the symbols left for audio in the blanking (nv50_disp_super_2_2). From GF119 on the hardware works out the transfer unit
+// itself (64 symbols): there is nothing else to program.
 struct DpTransferUnit {
   bool valid = false;
-  uint32_t tu = 0, vtu_a = 0, vtu_f = 0, vtu_i = 0;
   uint32_t watermark = 0;
   uint32_t hblank_symbols = 0, vblank_symbols = 0;
 };
@@ -210,14 +252,18 @@ class NvModeSetter final : public IDisplayPoller {
   };
 
   // `clock`, `gpio`, `aux` may be null when the output does not need them (aux for DP, gpio for panels; without `clock` the VPLL is left).
-  NvModeSetter(NvDisplayEngine& engine, INvPixelClock* clock, INvGpio* gpio, IDpcdAux* aux, const DpDriveTable* drive = nullptr)
-      : engine_(engine), clock_(clock), gpio_(gpio), aux_(aux), drive_(drive ? *drive : placeholder_dp_drive_table()) {}
+  // `bios`: the board's drive levels and scripts. Null: DisplayPort outputs are refused (NoOutput), the others are set without scripts.
+  NvModeSetter(NvDisplayEngine& engine, INvPixelClock* clock, INvGpio* gpio, IDpcdAux* aux, INvOutputBios* bios = nullptr)
+      : engine_(engine), clock_(clock), gpio_(gpio), aux_(aux), bios_(bios) {}
 
   [[nodiscard]] DisplayStatus set_mode(const Request& request);
   // Blanks `head` and lets go of `sor` (nouveau's atomic disable: sor907d_ctrl with no owner, head907d_core_clr taking the surface away; on
   // Volta+ the window's image cleared through the window channel first, then the SOR), an UPDATE through the supervisor (whose stages are
-  // acknowledged without touching clocks). The display must be claimed.
-  [[nodiscard]] DisplayStatus disable(uint32_t head, uint32_t sor);
+  // acknowledged without touching clocks). The display must be claimed. `sor` is the SOR set_mode() used (route().sor). With `output` (and a
+  // `bios`) the board's "off" scripts run in the supervisor, and a DisplayPort output's disable script after it.
+  [[nodiscard]] DisplayStatus disable(uint32_t head, uint32_t sor, const DcbOutput* output = nullptr);
+  // Where the last successful set_mode() put the output. From GM200 on route().sor can differ from what route_output() says.
+  const OutputRoute& route() const { return route_; }
   const DpTrainResult& dp_result() const { return dp_; }
   uint32_t supervisor_stages() const { return stages_; }   // the stages (bit 0 = 1, bit 1 = 2, bit 2 = 3) handled during the last set_mode
   const DpTransferUnit& transfer_unit() const { return tu_; }
@@ -226,16 +272,25 @@ class NvModeSetter final : public IDisplayPoller {
   void poll() override;
 
  private:
-  void supervisor_2(uint32_t head_mask_bits[NvDisplayEngine::kMaxHeads]);
+  void supervisor_2(const uint32_t head_mask_bits[NvDisplayEngine::kMaxHeads]);
+  void scripts_off(OutputScript script, const uint32_t head_mask_bits[NvDisplayEngine::kMaxHeads]);
+  void script_on(OutputScript script);
+  [[nodiscard]] bool acquire_sor(const DcbOutput& output, OutputRoute* route);
+  [[nodiscard]] bool power_up_sor(uint32_t sor);
+  uint32_t armed_sor_control(uint32_t sor) const;
   DisplayStatus set_mode_gv100(const Request& request, const HeadRaster& raster, const OutputRoute& route);
   DisplayStatus disable_gv100(uint32_t head, uint32_t sor);
+  DisplayStatus disable_gf119(uint32_t head, uint32_t sor);
   bool gv100() const { return engine_.volta_or_later(); }
 
   NvDisplayEngine& engine_;
   INvPixelClock* clock_;
   INvGpio* gpio_;
   IDpcdAux* aux_;
-  const DpDriveTable& drive_;
+  INvOutputBios* bios_;
+  SorVariant variant_ = SorVariant::Gf119;
+  DcbOutput output_;                // what the supervisor runs scripts for (while has_output_)
+  bool has_output_ = false;
   bool active_ = false;
   bool disabling_ = false;          // disable(): the supervisor's stages are only acknowledged
   OutputRoute route_;

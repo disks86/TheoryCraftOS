@@ -21,8 +21,12 @@
 namespace hardware {
 namespace nv {
 
-// Classes per chip (nouveau's engine/device/base.c ce entries and engine/ce/*.c):
-//   GK1xx a0b5; GM1xx/GM2xx b0b5; GP100 c0b5, GP10x c1b5; GV100 c3b5; TU1xx c5b5; GA100 c6b5; GA10x and AD10x c7b5.   confident
+// Classes per chip, checked against nouveau in Linux 7.2 (gk104_ce, gm107_ce, gm200_ce, gp100_ce, gp102_ce, gv100_ce, tu102_ce):
+//   GK1xx a0b5; GM1xx/GM2xx b0b5; GP100 c0b5, GP10x c1b5; GV100 c3b5; TU1xx c5b5. GA100 c6b5; GA10x and AD10x c7b5 (named only, not
+//   checked: refused here).
+// The copy's methods (0x0400.. in one go, then 0x0300) are nve0_bo_move_copy's. The fill's (0x0700, 0x0708, the remap bit) and the
+// semaphore's (0x0240..) are from NVIDIA's published class headers as remembered: nouveau's module of that kernel has no user of them
+// to compare with.
 uint32_t copy_engine_class(const Chip& chip) {
   switch (chip.family) {
     case Family::Kepler: return kKeplerDmaCopyA;

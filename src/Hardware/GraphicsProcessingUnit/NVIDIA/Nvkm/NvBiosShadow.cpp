@@ -17,8 +17,10 @@
  */
 
 // Follows nouveau (MIT license): nvkm/subdev/bios/shadow.c (nvbios_shadow, shadow_method, shadow_image, shadow_fetch), shadowramin.c,
-// shadowrom.c, shadowacpi.c, shadowpci.c, image.c, pcir.c, npde.c, and nvkm/subdev/pci (nvkm_pci_rom_shadow). Stricter than nouveau in one
-// place: the first x86 image's PCI data structure must name NVIDIA (0x10de), and the legacy shadow must name the card's device ID.
+// shadowrom.c, shadowacpi.c, shadowpci.c, image.c, pcir.c, npde.c, and nvkm/subdev/pci (nvkm_pci_rom_shadow). Checked against nouveau in
+// Linux 7.2: the order and skip values, the scores, the rw / require_checksum traits, and every register below. Different on purpose: the
+// first image's PCI data structure must name NVIDIA (0x10de), the legacy shadow must name the card's device ID, offsets from the ROM are
+// kept inside the window, and the ROM shadow bit goes back to what it was (nouveau always sets it).
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBios.hpp"
 #include "Kernel/Sync.hpp"
 
@@ -54,19 +56,23 @@ class Reader {
   ~Reader() = default;
 };
 
-// A window of BAR0 (PRAMIN at 0x700000, PROM at 0x300000) read 32 bits at a time, refused past the 1 MiB window.
+// A window of BAR0 (PRAMIN at 0x700000, PROM at 0x300000) read 32 bits at a time, refused past the 1 MiB window. `skip` is where the image
+// starts in the window (nvbios_prom_read's IFR offset; at most the window's size).
 class Bar0Reader final : public Reader {
  public:
-  Bar0Reader(INvRegisters& registers, uint32_t base) : registers_(registers), base_(base) {}
+  Bar0Reader(INvRegisters& registers, uint32_t base, uint32_t skip) : registers_(registers), base_(base), skip_(skip) {}
   uint32_t read(uint32_t offset, ByteView out) override {
-    if (uint64_t{offset} + out.size() > NvBiosShadow::kMaxImageBytes) return 0;
-    for (uint64_t i = 0; i < out.size(); i += 4) put_le32(out, i, registers_.read32(base_ + offset + static_cast<uint32_t>(i)));
-    return static_cast<uint32_t>(out.size());
+    const uint64_t room = NvBiosShadow::kMaxImageBytes - skip_;
+    // (nouveau refuses the whole 4 KiB piece when it crosses the window's end; what is left is read here, the caller checks the length)
+    if (offset >= room) return 0;
+    const uint64_t count = (out.size() < room - offset ? out.size() : room - offset) & ~uint64_t{3};
+    for (uint64_t i = 0; i < count; i += 4) put_le32(out, i, registers_.read32(base_ + skip_ + offset + static_cast<uint32_t>(i)));
+    return static_cast<uint32_t>(count);
   }
 
  private:
   INvRegisters& registers_;
-  uint32_t base_;
+  uint32_t base_, skip_;
 };
 
 // acpi_read_fast: one call for everything asked (the ACPI spec says 4 KiB at most, but this is much faster where it works, nouveau notes the
@@ -199,7 +205,7 @@ Score score_chain(Reader& reader, ByteBuffer& data, const SourceTraits& traits, 
 const char* pramin_init(INvRegisters& r, const Chip& chip, uint32_t* saved_window) {
   if (chip.card_type < 0x50) return "PRAMIN has no VBIOS copy before NV50";
   uint32_t addr = 0;
-  if (chip.card_type >= 0x170) addr = chip.chipset == 0x170 ? 1 : 0;   // nouveau: "XXX: find the fuse reg for this" (GA100 has no display)
+  if (chip.card_type >= 0x170) addr = r.read32(NvBiosShadow::kDispFuseGa100);
   else if (chip.card_type >= 0x110) addr = r.read32(NvBiosShadow::kDispFuseGm100);
   else if (chip.card_type >= 0xc0) addr = r.read32(NvBiosShadow::kDispFuseGf100);
   if (addr & 1) return "the display is disabled (fused off): no image in VRAM";
@@ -221,6 +227,38 @@ bool rom_shadow(INvRegisters& r, const Chip& chip, bool shadow) {
   return (r.mask(reg, 1, shadow ? 1 : 0) & 1) != 0;
 }
 
+// nvbios_prom_init, with the shadow off: where the image starts in the PROM window. A ROM may start with an IFR header ("NVGI"), whose
+// versions 1 and 2 hold the image's offset after their fixed data, and whose version 3 names a directory that does. Every offset comes from
+// the ROM: one outside the window is refused (nouveau reads whatever register it lands on).
+const char* prom_image_offset(INvRegisters& r, uint32_t* skip) {
+  constexpr uint32_t kWindow = NvBiosShadow::kMaxImageBytes;
+  *skip = 0;
+  const auto rom = [&r](uint32_t at) { return r.read32(NvBiosShadow::kPromBase + at); };
+  const auto word_inside = [](uint64_t at) { return at <= kWindow - 4 && (at & 3) == 0; };
+  if (rom(0) != NvBiosShadow::kIfrSignature) return nullptr;
+  const uint32_t fixed = rom(4);
+  const uint32_t version = (fixed >> 8) & 0xff;
+  uint32_t offset = 0;
+  if (version == 1 || version == 2) {
+    const uint32_t at = 4 + ((fixed >> 16) & 0x7fff);
+    if (!word_inside(at)) [[unlikely]] return "the ROM's IFR header is damaged";
+    offset = rom(at);
+  } else if (version == 3) {
+    const uint32_t total = rom(8) & 0x000fffff;
+    if (!word_inside(total)) [[unlikely]] return "the ROM's IFR header is damaged";
+    const uint64_t directory = uint64_t{rom(total)} + 0x1000;
+    if (!word_inside(directory) || !word_inside(directory + 8)) [[unlikely]] return "the ROM's IFR header points at no ROM directory";
+    if (rom(static_cast<uint32_t>(directory)) != NvBiosShadow::kRomDirectorySignature) [[unlikely]]
+      return "the ROM's IFR header points at no ROM directory";
+    offset = rom(static_cast<uint32_t>(directory) + 8);
+  } else {
+    return "the ROM has an IFR header of an unknown version";
+  }
+  if (!word_inside(offset) || (rom(offset) & 0xffff) != 0xaa55) [[unlikely]] return "the ROM's IFR header points at no image";
+  *skip = offset;
+  return nullptr;
+}
+
 // What the expansion ROM BAR gives: the window, switched on (pci_enable_rom + pci_map_rom). False and a reason if it cannot be.
 const char* pcirom_init(const NvBiosSources& s, uint32_t* original, MmioRegion* region) {
   if (!s.pci || !s.mapper) return "no PCI access";
@@ -238,6 +276,11 @@ const char* pcirom_init(const NvBiosSources& s, uint32_t* original, MmioRegion* 
   return nullptr;
 }
 
+// Hopper and Blackwell: nouveau's chipset tables (nv180, nv1a0 .. nv1b7) have no BIOS subdevice, GSP-RM reads the ROM itself. Their display
+// window, fuse and config mirror (gh100_pci: 0x092000) have moved or are unknown, so the BAR0 sources are left alone.
+constexpr const char* kNoBiosSubdev = "nouveau does not read the ROM of Hopper and Blackwell through BAR0";
+bool no_bios_subdev(const Chip& chip) { return chip.card_type == 0x180 || chip.card_type >= 0x1a0; }
+
 constexpr BiosSource kOrder[kBiosSourceCount] = {BiosSource::Pramin, BiosSource::Prom, BiosSource::AcpiFast, BiosSource::AcpiSlow,
                                                  BiosSource::PciRom, BiosSource::Platform};
 // nvbios_shadow's mthds[].skip: tried only while the best score is below it (0: always).
@@ -250,9 +293,10 @@ Score try_source(BiosSource source, const NvBiosSources& s, ByteBuffer& data) {
   switch (source) {
     case BiosSource::Pramin: {
       if (!s.registers) { none.reason = "no BAR0"; return none; }
+      if (no_bios_subdev(s.chip)) { none.reason = kNoBiosSubdev; return none; }
       uint32_t saved = 0;
       if (const char* why = pramin_init(*s.registers, s.chip, &saved)) { none.reason = why; return none; }
-      Bar0Reader reader(*s.registers, NvBiosShadow::kPraminBase);
+      Bar0Reader reader(*s.registers, NvBiosShadow::kPraminBase, 0);
       const Score score = score_chain(reader, data, SourceTraits{true, false}, 0);
       s.registers->write32(NvBiosShadow::kPraminWindow, saved);   // pramin_fini
       return score;
@@ -260,10 +304,17 @@ Score try_source(BiosSource source, const NvBiosSources& s, ByteBuffer& data) {
     case BiosSource::Prom: {
       if (!s.registers) { none.reason = "no BAR0"; return none; }
       if (s.chip.card_type == 0x40 && s.chip.chipset >= 0x4c) { none.reason = "the NV4x IGPs have no PROM"; return none; }
+      if (no_bios_subdev(s.chip)) { none.reason = kNoBiosSubdev; return none; }
       const bool was_shadowed = rom_shadow(*s.registers, s.chip, false);
-      Bar0Reader reader(*s.registers, NvBiosShadow::kPromBase);
-      const Score score = score_chain(reader, data, SourceTraits{false, false}, 0);
-      (void)rom_shadow(*s.registers, s.chip, was_shadowed);        // prom_fini: as the firmware left it
+      Score score = none;
+      uint32_t skip = 0;
+      if (const char* why = prom_image_offset(*s.registers, &skip)) {
+        score.reason = why;
+      } else {
+        Bar0Reader reader(*s.registers, NvBiosShadow::kPromBase, skip);
+        score = score_chain(reader, data, SourceTraits{false, false}, 0);
+      }
+      (void)rom_shadow(*s.registers, s.chip, was_shadowed);        // nvbios_prom_fini: as the firmware left it
       return score;
     }
     case BiosSource::AcpiFast:

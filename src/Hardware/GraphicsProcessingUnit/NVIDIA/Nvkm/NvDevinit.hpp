@@ -19,7 +19,7 @@
 // Was the GPU POSTed (did the video BIOS's x86 code, or the GPU's own firmware, run the devinit scripts that bring up its memory and
 // clocks)? nouveau's devinit preinit checks (detect). And, for a GPU that was not (a secondary card, or the discrete GPU of a hybrid laptop
 // after a D3cold power cycle), running the video BIOS's init scripts as nouveau's devinit post does (post, over NvInitScript; from GM20x on,
-// the VBIOS's devinit application on the PMU falcon instead).
+// the VBIOS's devinit application on the PMU falcon instead). Checked against nouveau in Linux 7.2: the functions named in NvDevinit.cpp.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBios.hpp"
@@ -35,7 +35,7 @@ enum class PostState : uint8_t { Unknown, Posted, NotPosted };
 struct PostStatus {
   PostState state = PostState::Unknown;
   const char* reason = "";
-  // Turing and later: the FWSEC/devinit completion flags (as tu102_devinit_wait polls them), read once.
+  // Turing and later: the FWSEC/devinit completion flags (as tu102_devinit_post polls them), read once.
   bool devinit_complete_known = false;
   bool devinit_complete = false;
 };
@@ -111,8 +111,8 @@ struct PostInputs {
   uint32_t pmu_timeout_us = 2000000;
   uint32_t pmu_poll_us = 10;
   bool run_preos = true;
-  // Turing and later (the GFW_BOOT wait): how long the GPU's own firmware may take to boot it after a reset (nova-core waits 4 s,
-  // nouveau about 2 s) and the poll interval (both: 1 ms).
+  // Turing to Ada (the GFW_BOOT wait): how long the GPU's own firmware may take to boot it after a reset (nova-core waits 4 s, nouveau's
+  // tu102_devinit_post about 2 s) and the poll interval.
   uint32_t gfw_timeout_us = 4000000;
   uint32_t gfw_poll_us = 1000;
 };
@@ -136,7 +136,7 @@ struct PostReport {
   bool posted_after_known = false;       // Fermi+: 0x2240c bit 1 read again afterwards
   bool posted_after = false;
   // nv50_devinit_init then runs the first script of every DCB output's display encoder table (nvbios_outp_match): not done here, the
-  // display code has to (it knows the outputs).
+  // caller has to (NvOutputBios::run_encoder_scripts).
   bool encoder_scripts_pending = false;
   PmuPostReport pmu;                     // GM20x .. GV100
   GfwBootReport gfw;                     // Turing and later
@@ -146,7 +146,9 @@ class NvDevinit {
  public:
   // gf100_devinit_preinit: bit 1 of 0x2240c is set by devinit and goes back to 0 on suspend.
   static constexpr uint32_t kPostedGf100 = 0x02240c, kPostedBit = 0x2;
-  // tu102_devinit_wait / nova-core's wait_gfw_boot_completion: NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK (0x118128) bit 0 is set
+  // g84/g98/gt215/mcp89_devinit_disable: bit 2 of 0x00154c is clear when the display engine is fused off.
+  static constexpr uint32_t kUnitsG84 = 0x00154c, kUnitsG84Display = 0x4;
+  // tu102_devinit_post / nova-core's wait_gfw_boot_completion: NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK (0x118128) bit 0 is set
   // once FWSEC has lowered the group's read protection, and NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0 (0x118234) bits 7:0 are the GFW boot
   // progress, 0xff when it has finished.
   static constexpr uint32_t kDevinitStatusTu102 = 0x118128, kDevinitDoneTu102 = 0x118234;
@@ -157,19 +159,18 @@ class NvDevinit {
   static constexpr uint32_t kPmuFalcon = 0x10a000;
   static constexpr uint32_t kPmcEnable = 0x000200, kPmcEnablePmu = 0x00002000;
 
-  // nvkm_devinit_preinit + nvkm_devinit_post for Tesla (G80) to Volta: unlock the extended VGA CRTC registers, decide (as
-  // nv50/gf100_devinit_preinit do) whether a POST is needed, and if so (or forced):
+  // nvkm_devinit_preinit + nvkm_devinit_post for Tesla (G80) to Volta: decide (as nv50/gf100_devinit_preinit do) whether a POST is needed,
+  // unlock the extended VGA CRTC registers, and if it is needed (or forced):
   //   - Tesla to Maxwell GM10x: run the init scripts in nvbios_post's order (the script table's entries, then the script at BIT 'I' +
   //     0x0e);
   //   - GM20x, Pascal and Volta (gm200_devinit_post): reset the PMU falcon, upload the VBIOS's DEVINIT application (BIT 'p' type 0x04),
   //     the init tables and boot scripts (BIT 'I' +0x14 .. +0x1a) into its DMEM where the application's argument block says, start it and
   //     wait (bounded) for it to report completion; then start the PRE_OS application (type 0x01) if the image has one.
-  //   - Turing and later (tu102_devinit_post): no scripts, the GPU boots itself from its ROM (FWSEC) after every reset; a bounded wait for
+  //   - Turing to Ada (tu102_devinit_post): no scripts, the GPU boots itself from its ROM (FWSEC) after every reset; a bounded wait for
   //     that to finish: the read protection lowered (0x118128 bit 0), then the progress byte (0x118234) at 0xff. AlreadyPosted when it was
   //     done at the first look, Ran when it finished while waiting, Failed when it did not in gfw_timeout_us (or the protection was never
-  //     lowered). Nothing is written; a dry run reads once (AlreadyPosted or DryRun). nouveau then starts the PRE_OS application on the
-  //     PMU (gm200_devinit_preos): not done here.
-  // Refused: pre-Tesla (VGA owner and memory init not done), Tegra (the SoC's firmware),
+  //     lowered). Nothing is written, by nouveau neither; a dry run reads once (AlreadyPosted or DryRun).
+  // Refused: pre-Tesla (VGA owner and memory init not done), Hopper and Blackwell (nouveau has no devinit for them: their FSP boots them),
   // and on the PMU path an image without BIT 'I' (version 1, 0x1c bytes) or a usable DEVINIT application (checked before anything is
   // written).
   [[nodiscard]] static PostReport post(const PostInputs& inputs);

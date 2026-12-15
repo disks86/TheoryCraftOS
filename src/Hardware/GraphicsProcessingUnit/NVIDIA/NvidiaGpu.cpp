@@ -57,7 +57,7 @@ bool NvidiaGpu::native_scanout() const { return native_ && native_->engaged(); }
 
 void NvidiaGpu::engage() {
 #ifdef TCOS_NVIDIA_NATIVE
-  if (!native_ || native_scanout()) return;
+  if (!native_ || native_scanout() || !nv::native_enabled(native_->chip())) return;
   uint64_t base = 0, bytes = 0;
   if (!UefiGopGpu::framebuffer_range(&base, &bytes) || pitch_bytes() % 4 != 0) return;
   nv::NvFirmwareFramebuffer fb;

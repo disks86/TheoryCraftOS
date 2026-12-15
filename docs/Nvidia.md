@@ -43,17 +43,27 @@ What a chip needs is flagged in `Chip`: `needs_gsp` (Ampere and later), `display
 - Writes in this part: the two registers above, put back, and the I2C/AUX/pad registers that an EDID read drives (as nouveau does when it probes connectors).
 - A GPU that reads all ones (powered down) or a chip nobody knows is left alone.
 
-**With `-DTCOS_NVIDIA_NATIVE=ON` (off by default, unlike the other drivers: most registers it writes are from memory of nouveau and were never compared with it, so it is not safe to run unasked):** `NvidiaGpu` takes the display over (`NvNativeDisplay`, Tesla to Turing).
+**Driving the card (`TCOS_NVIDIA_NATIVE`, on by default).** In December 2026 every register value, table layout and order of writes this uses was compared with the nouveau
+module of Linux 7.2 and corrected. None of it has run on a real card. What is driven, by family (`nv::native_enabled` in `NvidiaNative.hpp`):
+
+| Family | Boot display | Secondary card |
+|---|---|---|
+| Tesla, GF100..GF110 | taken over | POSTed when the firmware did not; no mode setting |
+| GF119, Kepler, Maxwell, Pascal | taken over | POST, HDMI/DVI/DisplayPort from the EDID, built-in DisplayPort panels |
+| Volta, Turing, GA10x | the firmware's, unless built with `TCOS_NVIDIA_NATIVE_VOLTA` (off: the display's colour tables are not set up, so the picture may be black or wrong) | likewise |
+| GA100, Hopper, Ada and later | never (needs the GSP firmware) | never |
+
+`NvidiaGpu` takes the display over with `NvNativeDisplay`:
 - Its VRAM comes from `Bar1VramMemory`: the NvFb heap over a 64 MiB window of BAR1 right after the firmware's framebuffer, each object's CPU view a part of that window.
-- This relies on the firmware leaving BAR1 a linear view of VRAM, which is how the GOP framebuffer is reached, so no page tables are needed. Checked only as far as "the GOP framebuffer lies in BAR1's first 256 MiB". **The first thing to verify on a real card.**
-- A failed takeover leaves the firmware's framebuffer in use; `native()->status()` says why.
+- This needs BAR1 to show VRAM linearly. Before any display register is written it is checked: BAR1's length is read, its instance register must be off, and words written through both
+  ends of the window must appear at the same VRAM address through PRAMIN (and are put back). The picture's raster must be advancing. After the display is claimed, the state the firmware
+  left is compared before the first update; a colour table, cursor or a second picture it does not expect makes the takeover give up.
+- A takeover that is refused leaves the firmware's framebuffer in use; `native()->status()` says why.
 - Mode changes and shutdown give the screen back to the firmware first, as AmdGpu does.
 
 **Not wired in yet:**
-- the VBIOS's DP drive-level table (BIT 'd'), so mode setting uses placeholder drive levels;
-- mode setting beyond the firmware's modes;
 - the memory/MMU/FIFO/copy-engine stack;
-- secondary NVIDIA GPUs (a laptop's dGPU) get `NvidiaSecondaryGpu` only with `TCOS_NVIDIA_NATIVE` (see "Secondary GPU display" below); otherwise the GpuPool's read-only probe.
+- without `TCOS_NVIDIA_NATIVE`, secondary NVIDIA GPUs only get the GpuPool's read-only probe (see "Secondary GPU display" below).
 
 `tests/run_host_tests.sh NvidiaNativeTest` covers:
 - the start: chip, BAR0 untouched without a VBIOS, powered down, unknown chip, no mapper, unmappable BAR0;
@@ -137,29 +147,24 @@ NvBiosTest cuts each test image at every length and flips thousands of bits unde
 
 `NvDevinit::detect` reports whether the devinit scripts have run: from Fermi on, 0x2240c bit 1 (set by devinit, cleared on suspend);
 from Turing on also the devinit completion flags (0x118128 bit 0, 0x118234 = 0xff). Before Fermi nouveau reads VGA CRTC registers through
-8-bit port accesses, which `INvRegisters` does not offer yet, so the state is reported as unknown. Tegra GPUs count as POSTed. **There is
-no init-script interpreter yet: a GPU that was not POSTed (normally a secondary card the firmware left alone) cannot be brought up, and the
-driver must not touch it beyond reading.**
+8-bit port accesses, which `INvRegisters` does not offer yet, so the state is reported as unknown. Tegra GPUs count as POSTed. A GPU that was not POSTed (normally a secondary card the firmware left alone) is
+brought up by `NvDevinit::post` (see "Init scripts" below).
 
 ### Not done / uncertain
 
-The layouts and registers written without the nouveau sources at hand are listed in one table, `kUncertain` at the end of
-`Nvkm/NvBios.cpp`. In short:
+The layouts were compared with Linux 7.2's nouveau in December 2026; `Nvkm/NvBios.cpp` ends with the deliberate differences. In short:
 
-- BOOT_42's revision fields; GB102's chipset number (0x1a2) and the Hopper/Blackwell entries.
-- The BAR0 PCI config mirror base used for the ROM shadow bit on each generation; nouveau's exact skip values and scores.
-- The I2C header's default-port byte (byte 4, low/high nibble); the GPIO 4.1 second byte at +4; `GpioEntry::output` is not parsed.
+- BOOT_42 is used from Turing on (nouveau never reads it).
 - DCB 2.x/3.x SOR links are left 0 (nvkm reads the second word only from 4.0; real Tesla boards carry DCB 4.0).
-- PROM on Turing and later (IFR header) is not handled; Open Firmware as a source is not done.
-- The DP info table (BIT 'd'), the init-script tables, and the other BIT tables are found (`bit_entry`) but not parsed.
+- Open Firmware as a source is not done; `GpioEntry::output` is not parsed.
+- The LVDS panel table is not parsed, so LVDS panels are not lit.
 - Nothing has been checked against a real VBIOS dump yet; the tests use synthesized images.
 
 ## Display engine
 
-Files: `Nvkm/NvDisplayHw.hpp` (the one table of every register, method number and field this code uses, each marked [S] sure, [R]
-remembered from one place, [?] uncertain), `Nvkm/NvDisplay.*` (the engine, its channels and the takeover), `Nvkm/NvDisplayMode.*`
-(mode setting and DP training), `tests/NvDisplayTest.cpp`. Everything is written from nouveau and NVIDIA's display class headers as
-remembered (no source was at hand) and has run only against the host test's model, never on hardware.
+Files: `Nvkm/NvDisplayHw.hpp` (the one table of every register, method number and field this code uses), `Nvkm/NvDisplay.*` (the engine, its channels and the takeover),
+`Nvkm/NvDisplayMode.*` (mode setting and DP training), `Nvkm/NvBiosDp.*` (the VBIOS's drive levels and output scripts), `tests/NvDisplayTest.cpp`. The
+numbers were compared with Linux 7.2's nouveau; it has run only against the host test's model, never on hardware.
 
 ### Generations (`display_class()`)
 
@@ -178,8 +183,7 @@ meaning "Tesla..Turing" (the boot-display takeover), GA102's class is probed reg
 **Ampere and Ada without GSP.** GA102..GA107: nouveau has driven their display without GSP-RM since GA102 support came in (Linux 5.11-ish,
 "display only"): `ga102_chipset` uses `ga102_disp` (= `tu102_disp_init`, gv100's channels and supervisor, `ga102_sor`), `ga100_devinit` (the
 VPLL; POST is the GFW_BOOT wait), `tu102_bar`, `ga100_mmu` (GP100 tables) and `ga102_ram` (the size at 0x1183a4); the display engine, PRAMIN,
-the BARs and the AUX channels are reached from the host directly. Confidence: high that this path exists and works in nouveau; medium for the
-register details below (from memory). AD10x (Ada): nouveau supports it only with GSP-RM (`ad102_chipset` has r535 entries only), so there is no
+the BARs and the AUX channels are reached from the host directly. AD10x (Ada): nouveau supports it only with GSP-RM (`ad102_chipset` has r535 entries only), so there is no
 reference for a GSP-less Ada display; this driver refuses it (`NeedsGsp`). Confidence: medium-high.
 
 ### How it works
@@ -226,13 +230,13 @@ holds the context DMA the armed state names). `display_status()` says why an eng
   pixel clock (Hz, CLK_CUSTOM, max), viewport, and the surface.
 - The UPDATE raises supervisor stages 1..3 (`0x6100ac` bits 2:0, head masks `0x6101d4`, ack `0x6101d0 = 0x80000000`), polled through
   `IDisplayPoller` while the notifier is waited for: 2.1 sets the VPLL through `INvPixelClock::set_vpll(head, kHz)` (to be implemented by
-  the clock code as nouveau's `nvkm_devinit_pll_set(PLL_VPLL0 + head)`), 2.2 the RG divider, the DP transfer unit / watermark / audio
+  the clock code as nouveau's `nvkm_devinit_pll_set(PLL_VPLL0 + head)`), 2.2 the RG divider, the DP watermark / audio
   symbols (`nv50_disp_super_2_2_dp`) and the SOR clock (`gf119_sor_clock`).
-- DisplayPort: `train_dp_link` tries the link rates from the fastest the sink and the DCB entry allow down, and for each the lanes from
-  the most down, skipping configurations that cannot carry the mode (nouveau's `nvkm_dp_train`). Each attempt programs the SOR
+- DisplayPort: `train_dp_link` tries the lanes from the most the sink and the DCB entry allow down, and for each the link rates from the fastest down,
+  skipping configurations that cannot carry the mode (nouveau's `nvkm_dp_train`). Each attempt programs the SOR
   (`NvSorDp`: `0x612300` link speed, `0x61c10c` lanes/enhanced framing, `0x61c130` lane power, `0x61c110`/`0x61c12c` pattern,
   `0x61c118`/`0x61c120`/`0x61c13c` drive) and runs the shared `DpLinkTrainer` over the AUX channel (`IDpcdAux`, from `NvAux`).
-  The drive levels come from a `DpDriveTable`; until the VBIOS DP table (BIT 'd') is parsed, a placeholder table is used.
+  The drive levels come from the VBIOS's DP table (`NvOutputBios`); without it DisplayPort is refused. The VBIOS's DP and output scripts run where nouveau runs them.
 - LVDS and eDP panels are powered first through `INvGpio::set_function(0x01 /* DCB_GPIO_PANEL_POWER */, true)`.
 
 **Volta, Turing, GA10x** (`gv100_mode_methods`, `gv100_window_methods`, `NvModeSetter::set_mode_gv100`): the display is claimed with the
@@ -272,35 +276,29 @@ surface addresses came with Blackwell's ca7d).
 
 ### Not done / uncertain
 
-- All register and method numbers are from memory; the [?] entries in `NvDisplayHw.hpp` most of all: GF119 SOR caps mirror
-  (`0x6301c4`), the context DMA words of NV50/GV100, the GV100 RAMHT context bits, the window channel's notifier methods
-  (`0x021c`/`0x0220`) and storage layout bit, `0x610664` window idle, the NV50 surface state registers, the DP watermark/active-symbol
-  registers. Check them against nouveau and the class headers before the first run on hardware.
-- The takeover assumes the firmware's ISO context DMA starts at VRAM 0 (its offsets are reused with this driver's VRAM context DMA); the
-  firmware's RAMHT is not read.
-- Not done: NV50 mode setting, the VBIOS IED scripts of supervisor 2.x and 3.0, DACs/PIORs, HDMI (infoframes, audio, 340 MHz+ high speed:
+- What cannot be compared, because nouveau always sets a mode of its own: keeping the firmware's mode in the takeover, and reading the supervisor's status with its
+  interrupts off.
+- Volta and later: nouveau loads identity input and output colour tables with every mode; this does not.
+- Not done: NV50 mode setting, DACs/PIORs, HDMI (infoframes, audio, 340 MHz+ high speed:
   TMDS is DVI-style on every class), DP MST and DSC, the cursor and overlay channels, interrupts (all polled), Volta+ heads other than the
   one claimed (one window channel), the window interlocked with the core, Ada and later (GSP only in nouveau), the takeover on GA10x.
-- Volta+ numbers marked [?]/[R] in `NvDisplayHw.hpp` that matter most on hardware: the head usage bounds values, the PROCAMP default, the
-  OUTPUT_RESOURCE field layout, the composition methods 0x02ec..0x02f8, the RAMHT size, GA102's rate index table and SOR clock block, and
-  whether 0x611c30 shows the supervisor's stages with its interrupt left disabled (the GF119 path assumes the same of 0x6100ac).
 
 ## I2C, AUX, GPIO, sensors and fans
 
 Step 3 of the plan, after nouveau's `nvkm/subdev/gpio`, `i2c`, `therm`, `fuse` and `clk` (read paths). Each part takes `INvRegisters`, a
 `Chip` and the `BoardInfo` the VBIOS parser fills, and is tested in `tests/NvI2cTest.cpp` against a register model (run it with
-`tests/run_host_tests.sh NvI2cTest`, ASan/UBSan). **Nothing here has run on hardware.** Every register was written from memory of nouveau;
-each file keeps them in one table at its top, with `(?)` on the least certain.
+`tests/run_host_tests.sh NvI2cTest`, ASan/UBSan). **Nothing here has run on hardware.** The registers were
+compared with Linux 7.2's nouveau in December 2026.
 
 ### GPIO (`Nvkm/NvGpio.cpp`)
 
 | Implementation | Chips | Lines | Interrupts (status / enable) |
 |---|---|---|---|
-| Nv50 | G80-G92, GT200 | 16; nibble per line at 0x00e104/e108/e280/e284 (bit 0 out, 1 not driven, 2 sense) | 0x00e054 / 0x00e050 |
-| G94 | G94-GT21x, GF100-GF110 | 32, same registers | + 0x00e074 / 0x00e070 for lines 16-31 |
+| Nv50 | G80-G92 | 16; nibble per line at 0x00e104/e108/e280/e284 (bit 0 out, 1 not driven, 2 sense) | 0x00e054 / 0x00e050 |
+| G94 | G94-GT21x (GT200 too), GF100-GF110 | 32, same registers | + 0x00e074 / 0x00e070 for lines 16-31 |
 | Gf119 | GF117/GF119 | 32; 0x00d610 + 4 * line (bit 12 out, 13 not driven, 14 sense), 0x00d604 bit 0 after a change | as G94 |
 | Gk104 | Kepler-Turing, GA100 | as Gf119 | 0x00dc00 / 0x00dc08, 0x00dc80 / 0x00dc88 |
-| Ga102 | GA102 and later | 0x021200 + 4 * line (?) | 0x021640 / 0x021648, 0x02164c / 0x021654 (?) |
+| Ga102 | GA102..GA107 (Hopper and later: none) | 0x021200 + 4 * line | 0x021640 / 0x021648, 0x02164c / 0x021654 |
 
 `get(function)` / `set(function, on)` work in the GPIO table's logical levels (nouveau's two-bit `log[]`: bit 0 level, bit 1 drive), so
 `hot_plug(ConnectorEntry::hpd)` says whether something is plugged in. `poll_interrupts()` returns the lines that rose and fell (bits 15:0 /
@@ -354,22 +352,16 @@ core (GPC), ROP, hubs, PMU, video and memory from the source selects (0x137100, 
 
 ### Not done / uncertain
 
-- Uncertain registers (marked `(?)` in the files): the Ga102 GPIO block and its interrupts (and whether it still needs the 0x00d604
-  write); the GM200 pad registers; the auto-DPCD register (0x00e4f8 / 0x00d968); the sink-detect bit's polarity per generation; the G84
-  sensor set-up writes (0x020008/0x02000c); the GF119 tachometer routing register 0x00d79c; GM107's PWM registers (nouveau reads
-  0x10eb20/24 but writes 0x10eb10/14 + 4 * line; here both use the line form); the fuse access dance per family; GT200's GPIO/I2C
-  implementation; Ampere and later's sensor (assumed GP100's). The clock tree is from memory of `gf100.c`/`gk104.c` only.
-- Fan sense: nouveau's DCB function is 0x3d; 0x29 (named in `NvBiosTables.hpp`) is also accepted.
-- Not done: pre-Tesla (NV04/NV4E CRTC-register I2C, NV40 sensors), the GPIO reset from the table (`nvkm_gpio_reset`'s unk0/unk1 routing),
-  AUX hot plug/IRQ registers, a driver fan curve and temperature alarms (nouveau's `therm` polling and thresholds), the VBIOS thermal and
+- Hopper and later have no registers here (nouveau leaves them to the GSP firmware), and Ampere and later report no temperature.
+- Fans are only read on Fermi and later: the card's own PMU firmware runs them. `set_pwm_duty` works on Tesla and nothing calls it; a lower limit has to come first.
+- Not done: pre-Tesla (NV04/NV4E CRTC-register I2C, NV40 sensors), AUX hot plug/IRQ registers, a driver fan curve and temperature alarms (nouveau's `therm` polling and thresholds), the VBIOS thermal and
   fan tables (sensor calibration, PWM frequency, fan limits), voltage reading/setting (`volt`), Tesla and GM20x+ clock reading,
   reclocking. Nothing is wired into `NvidiaGpu` yet: the coordinating code constructs `NvGpio`, `NvThermMonitor` and the buses.
 
 ## Memory, MMU, channels and the copy engine
 
-The counterpart of nouveau's `subdev/fb`, `subdev/instmem`, `subdev/mmu`, `subdev/bar`, `engine/fifo` and `engine/ce`, written from memory of
-nouveau and envytools (nothing downloaded). Each `.cpp` starts with one table of the registers and layouts it uses, each marked
-confident / fairly sure / unsure. The working path is Kepler..Turing (Turing without GSP, as nouveau ran it before GSP: the copy engines need
+The counterpart of nouveau's `subdev/fb`, `subdev/instmem`, `subdev/mmu`, `subdev/bar`, `engine/fifo` and `engine/ce`, compared with Linux 7.2's nouveau in
+December 2026. The working path is Kepler..Turing (Turing without GSP, as nouveau ran it before GSP: the copy engines need
 no firmware there, GR would need NVIDIA's signed firmware); Ampere and later are identified and refused with `NeedsGsp`, except for what the
 GA10x display needs: `probe_vram_display` (the size at 0x1183a4, `ga102_ram_new`), the GP100 page-table format (`ga100_vmm`), Turing's TLB flush
 and Turing's BAR registers (`tu102_bar`).
@@ -430,9 +422,7 @@ without touching a register.
 
 ### Not done / uncertain
 
-- Not validated on hardware. The registers marked unsure: the NV50 PDE bits (size field, target codes) and TLB flush engine ids; GF100
-  PDE volatile bits 34/35; the GM107 VRAM sizing (done the GM200 way); 0x625f04 (VGA workspace); 0x100c40 (Turing sysmem flush high bits);
-  the gv100 RAMFC words beyond nouveau's common ones; Volta's doorbell token; Turing's runlist target bits in 0x002b00.
+- Not validated on hardware. Not compared: the copy engine's fill and semaphore methods, Kepler's two CE reset bits and the GA10x/Ada copy classes (nothing uses them today).
 - Tesla: page tables and PRAMIN only; its BARs are DMA objects (0x001704/08/0c) and are not done; no NV50/GF100 FIFO (Fermi's channels
   differ: no runlists before Kepler). Fermi gets VRAM, MMU and BARs but no channels.
 - Ampere+: everything here is GSP-owned; only identification and the 0x1183a4 size.
@@ -492,8 +482,7 @@ reads look one byte past the opcode); I2C_LONG_IF does no transfer in a dry run.
 `PostInputs`: the image (`NvBios`), BAR0 (`INvRegisters`), the VGA byte access (`INvVgaIo`; `MmioNvVgaIo` over the BAR0 `MmioRegion` on
 hardware), the chip, the board tables (for GPIO_NE), hooks, trace, `dry_run`, `force` (nouveau's NvForcePost), the step budget.
 Order (nvkm_devinit_preinit + post): unlock the extended CRTC registers (CR3f = 0x57); decide whether a POST is needed (Fermi+:
-0x2240c bit 1 clear, unless the display engine is present (0x022500 / GM107 0x021c04 bit 0) and CR00 or CR1A is non-zero; Tesla: no
-display engine, or CR00 and CR1A both 0); run the script table's entries in order, then the script at 'I' + 0x0e; on Fermi+ read 0x2240c
+0x2240c bit 1 clear; Tesla: the display fused off, or CR00 and CR1A both 0); run the script table's entries in order, then the script at 'I' + 0x0e; on Fermi+ read 0x2240c
 again (`posted_after`). `PostOutcome`: Ran, DryRun, AlreadyPosted, Refused (nothing written), Failed (the script's error and offset).
 
 GM20x, Pascal and Volta take the PMU path instead of the scripts (see "GM20x to Volta" below). Refused: pre-Tesla (VGA owner and the
@@ -541,7 +530,7 @@ INIT_PLL, delegation, dry run); the image cut at every length and 400 images wit
    scripts) ranges inside the image, and a usable DEVINIT application (`find_pmu_app(bios, kPmuAppDevinit)`: BIT 'p' version 2's table,
    the first entry of type 0x04 with a descriptor; `nvbios_pmuRm`'s fields, every section checked to lie inside the image, rounded to
    words, without wrapping). A failure is `Refused` (or `AlreadyPosted` when 0x2240c says POSTed; nouveau fails the device instead).
-2. The preinit decision as on Fermi+ (0x2240c bit 1, the CRTC fallback).
+2. The preinit decision as on Fermi+ (0x2240c bit 1).
 3. Falcon reset (`nvkm_falcon_reset`): 0x10a048 &= ~3, 0x10a014 = ~0, then PMC_ENABLE bit 13 off/on (gm200_pmu: GM20x, GP100) or two
    pulses of 0x10a3c0 bit 0 (gp102_pmu: GP102 .. GV100), the memory scrub (0x10a10c bits 1-2, 10 ms), 0x10a084 = BOOT_0.
 4. Upload: boot code (non-secure) and code (secure) through the IMEM port (0x10a180 with auto-increment, a tag at 0x10a188 every 256
@@ -552,7 +541,7 @@ INIT_PLL, delegation, dry run); the image cut at every length and 400 images wit
    `pmu_poll_us`: a timeout is `Failed`.
 6. PRE_OS (type 0x01), if present and `run_preos`: reset, upload, start, not waited for (gm200_devinit_preos; failures ignored).
 
-Nouveau runs no host scripts after this; the per-output encoder scripts stay `encoder_scripts_pending`. `PostReport::pmu` records the
+After a POST that ran, the first script of every output runs (`NvOutputBios::run_encoder_scripts`, nv50_devinit_init). `PostReport::pmu` records the
 applications, the DMEM targets, the words written, started/completed/waited. Dry run: nothing written; the DMEM targets are resolved
 from the image's data section (which is what the falcon's DMEM would hold), the word counts and PRE_OS presence reported. nouveau's
 gp102/gv100 have no devinit of their own beyond gv100's pll_set, so there is no fuse or secure-boot check to make here.
@@ -602,14 +591,11 @@ script, an image without an init table; the Turing+ GFW_BOOT wait (`test_gfw_boo
 - Never run on hardware. The VGA access through `RegistersNvVgaIo` (32-bit read-modify-write) is right for a model only; on hardware
   `MmioNvVgaIo` (byte MMIO) is the one to use.
 - PLLs are programmed only when the caller passes `NvPllInitHooks` (otherwise the run counts `plls_unsupported`); see the PLL section's
-  limits (VPLLs only from GT215 on, as nouveau). No GPIO reset, no NV04-era memory init, INIT_CONFIGURE_MEM/CLK on BIOS major <= 2 stop
-  with `Unsupported`.
-- nv50_devinit_init's per-output encoder scripts (`PostReport::encoder_scripts_pending`) are left to the display code.
+  limits (VPLLs only from GT215 on, as nouveau). I2C, AUX and GPIO resets need `NvBoardInitHooks`, which `NvidiaNative` passes. No NV04-era memory init.
 - Turing+ GFW_BOOT wait: tested against a register model (done at once, after some polls, never, read-protected for good, dry run, a dead
   GPU, uneven poll intervals, TU104/GA102/AD104); PRE_OS is not started afterwards.
 - GM20x/Pascal/Volta PMU devinit: tested against a falcon model only (the register layout follows nouveau's gm200.c/falcon code; no
-  real VBIOS DEVINIT application has been run). `NvPllInitHooks` is not wired into `NvidiaNative`/`NvidiaGpu` yet (the coordinator's
-  part); `NvidiaNative::run_post` reaches the PMU path through `post()` (a dry run in the default build).
+  real VBIOS DEVINIT application has been run).
 
 ## Secondary GPU display
 
@@ -618,7 +604,7 @@ drives the HDMI and USB-C ports, or a second card). There is no firmware framebu
 scratch. The GpuPool builds it from the row in `Multi/GpuNativeDrivers.cpp` (vendor 0x10DE, PCI class 0x03) for any adapter that has no driver
 yet; the pool holds a power lease for it, so the GPU stays awake while it exists.
 
-**Off by default, as not safe yet (registers from memory, unchecked).** Everything that writes to the card is inside `#ifdef TCOS_NVIDIA_NATIVE`, as `NvidiaGpu::engage` is. Without the flag
+Everything that writes to the card is inside `#ifdef TCOS_NVIDIA_NATIVE`, as `NvidiaGpu::engage` is, and limited to the families in the table at the top. Without the flag
 `initialize()` fails before mapping or reading anything, the pool releases the GPU and `bind_probes` gives it the read-only probe as before.
 
 ### What it does (`initialize()` with the flag)
@@ -709,9 +695,7 @@ The **nouveau way, with page tables** (`Bar1LinearVram`), not the legacy linear 
   proves for that GPU. Nothing proves it for a secondary GPU: its VBIOS, a previous OS or a resume may have left the virtual BAR on with
   page tables of its own. Building the tables makes BAR1 show exactly what the driver says, whatever state it was in; `translate()` on the
   BAR1 VMM checks it in the host test.
-- Assumed, not checked: PCI BAR1 is at least `linear` (128 MiB) long (every card with a native display has 256 MiB or more; the BAR size is not
-  probed, because sizing writes the BAR in configuration space) and BAR2 at least 32 MiB of VA (nothing is mapped in BAR2; the CPU never
-  touches it).
+- PCI BAR1's length is read (standard BAR sizing, with decoding off for a moment). After the tables are in, a word written through BAR1 must be found through PRAMIN.
 - No write combining: the BAR1 mapping is uncached MMIO (as `Bar1VramMemory`), so drawing is slow; zeroing a surface writes bytes.
 
 ### Pool wiring
@@ -773,12 +757,9 @@ invalidate status on top of the model, so the page tables land in the model's VR
 
 ### Not done / unverified
 
-- **Nothing of it has run on a real card.** The register and method numbers are NvDisplayHw.hpp's (remembered from nouveau, marked by
-  confidence there); the display model is typed from the same memory. The Volta/Turing/GA10x path most of all: see "Display engine / Not
-  done" for the numbers to check first.
+- **Nothing of it has run on a real card.** The numbers were compared with nouveau; how the hardware answers is the model's guess.
 - `NvidiaSecondaryGpu::initialize()` end to end with a monitor is not tested (the fake card's buses answer nothing); its parts are.
-- VBIOS IED scripts (supervisor 2.x / 3.0) and the DP drive-level table: not run / placeholders; some boards need them for TMDS/DP.
+- LVDS panels are left out (see `has_panel_output`).
 - HDMI 2.0 (scrambling above 340 MHz), infoframes, audio; DP MST; DSC; deep colour; several heads at once; the internal panel's gaps above.
 - Hot plug: a monitor plugged in after the driver started is listed (`refresh_connectors`) but not lit; one unplugged keeps its head running.
 - The virtual BARs are not restored after a GPU power cycle (the pool never power-cycles a GPU with a display driver).
-- An `NvBar::init` that fails half-way can leave BAR2 pointing at tables that are then freed.

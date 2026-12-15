@@ -16,10 +16,11 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Follows nouveau (MIT license): nvkm/subdev/bios/base.c (finding BIT and BMP, the version), bit.c (bit_entry), dcb.c (dcb_table,
-// dcb_outp_parse, dcb_outp_foreach), i2c.c (dcb_i2c_table, dcb_i2c_parse), gpio.c (dcb_gpio_table, dcb_gpio_parse), conn.c (nvbios_connTe,
-// nvbios_connEp) and nvkm/engine/disp/conn.c (the HPD line to GPIO function map). Layouts nouveau's code does not pin down are listed in
-// kUncertain at the end, and docs/Nvidia.md repeats them.
+// Follows nouveau (MIT license): nvkm/subdev/bios/base.c (nvkm_bios_new: BIT and BMP, the version, the extended image; nvbios_addr), bit.c
+// (bit_entry), dcb.c (dcb_table, dcb_outp_parse, dcb_outp_foreach), i2c.c (dcb_i2c_table, dcb_i2c_parse), gpio.c (dcb_gpio_table,
+// dcb_gpio_parse), conn.c (nvbios_connTe, nvbios_connEp), nvkm/engine/disp/conn.c (the HPD line to GPIO function map) and
+// nvkm/subdev/i2c/base.c (nvkm_i2c_bus_find: the default ports). Every offset, mask and version test was checked against the compiled
+// nouveau of Linux 7.2. What differs on purpose is listed at the end.
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvBios.hpp"
 
 namespace hardware {
@@ -36,11 +37,16 @@ uint32_t find_string(ConstByteView haystack, ConstByteView needle) {
   return 0;
 }
 
-// Counts how many entries of a table at `start` with `count` entries of `length` bytes lie wholly inside the image.
-uint32_t entries_inside(ConstByteView data, uint64_t start, uint32_t count, uint32_t length) {
-  if (length == 0 || start >= data.size()) return 0;
-  const uint64_t room = (data.size() - start) / length;
-  return room < count ? static_cast<uint32_t>(room) : count;
+// Counts how many entries of a table at `start` with `count` entries of `length` bytes lie wholly inside the image. (`count` is a byte of
+// the table's header, so the walk is short; a table may run into the extended image, whose end is elsewhere.)
+uint32_t entries_inside(const NvBios& bios, uint64_t start, uint32_t count, uint32_t length) {
+  if (length == 0) return 0;
+  uint32_t inside = 0;
+  uint8_t last = 0;
+  while (inside < count && bios.rd08(start + uint64_t{inside} * length, &last) &&
+         bios.rd08(start + uint64_t{inside} * length + length - 1, &last))
+    ++inside;
+  return inside;
 }
 
 }  // namespace
@@ -48,6 +54,19 @@ uint32_t entries_inside(ConstByteView data, uint64_t start, uint32_t count, uint
 NvBios::NvBios(ConstByteView image) : data_(image) {
   static constexpr uint8_t kBit[5] = {0xff, 0xb8, 'B', 'I', 'T'};
   static constexpr uint8_t kBmp[5] = {0xff, 0x7f, 'N', 'V', 0x00};
+  // nvkm_bios_new: the first image's length, and the first later image of type 0xe0.
+  uint32_t base = 0;
+  for (uint32_t index = 0; index < NvBiosShadow::kMaxImages; ++index) {
+    NvBiosImageHeader header;
+    if (NvBiosShadow::parse_image_header(data_, base, &header)) break;   // (not an image: the chain ends here)
+    if (index == 0) image0_size_ = header.size;
+    else if (header.type == kImageTypeNvidiaExtended) {
+      imaged_address_ = header.base;
+      break;
+    }
+    if (header.last) break;
+    base = header.base + header.size;
+  }
   bit_offset_ = find_string(data_, ConstByteView(kBit, sizeof(kBit)));
   bmp_offset_ = find_string(data_, ConstByteView(kBmp, sizeof(kBmp)));
   if (bmp_offset_) {
@@ -56,18 +75,36 @@ NvBios::NvBios(ConstByteView image) : data_(image) {
   }
 }
 
-bool NvBios::rd08(uint64_t offset, uint8_t* out) const { return data_.try_get(offset, out); }
+// (nvbios_addr maps the first byte's offset; the rest of the word follows it.)
+bool NvBios::rd08(uint64_t offset, uint8_t* out) const { return data_.try_get(map(offset), out); }
 bool NvBios::rd16(uint64_t offset, uint16_t* out) const {
-  uint8_t a = 0, b = 0;
-  if (offset > UINT64_MAX - 1 || !rd08(offset, &a) || !rd08(offset + 1, &b)) return false;
-  *out = static_cast<uint16_t>(a | (b << 8));
+  ConstByteView b;
+  if (!data_.try_subview(map(offset), 2, &b)) return false;
+  *out = static_cast<uint16_t>(b[0] | (b[1] << 8));
   return true;
 }
 bool NvBios::rd32(uint64_t offset, uint32_t* out) const {
-  uint16_t lo = 0, hi = 0;
-  if (offset > UINT64_MAX - 3 || !rd16(offset, &lo) || !rd16(offset + 2, &hi)) return false;
-  *out = lo | (uint32_t{hi} << 16);
+  ConstByteView b;
+  if (!data_.try_subview(map(offset), 4, &b)) return false;
+  *out = b[0] | uint32_t{b[1]} << 8 | uint32_t{b[2]} << 16 | uint32_t{b[3]} << 24;
   return true;
+}
+
+bool NvBios::contains_words(uint64_t offset, uint64_t length) const {
+  const uint64_t size = data_.size();
+  if (length > UINT64_MAX - 3) return false;
+  uint64_t bytes = (length + 3) & ~uint64_t{3};
+  if (imaged_address_ != 0 && offset < image0_size_) {
+    // The words that start in the first image are read in place (the last one may run a few bytes past it), the others are mapped.
+    const uint64_t here = (image0_size_ - offset + 3) & ~uint64_t{3};
+    if (bytes > here) {
+      if (here > size - offset) return false;
+      offset += here;
+      bytes -= here;
+    }
+  }
+  const uint64_t at = map(offset);
+  return at <= size && bytes <= size - at;
 }
 
 bool NvBios::bit_entry(uint8_t id, BitEntry* out) const {
@@ -142,7 +179,7 @@ void parse_outputs(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board) {
     return;
   }
   const uint64_t first = uint64_t{dcb.at} + dcb.header;
-  const uint32_t inside = entries_inside(bios.data(), first, dcb.count, dcb.length);
+  const uint32_t inside = entries_inside(bios, first, dcb.count, dcb.length);
   if (inside < dcb.count) board->truncated = true;
   for (uint32_t i = 0; i < inside; ++i) {
     const uint64_t entry = first + uint64_t{i} * dcb.length;
@@ -220,7 +257,7 @@ void parse_connectors(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board
   }
   if ((version != 0x30 && version != 0x40) || length < 2) return;
   const uint64_t first = uint64_t{table} + header;
-  const uint32_t inside = entries_inside(bios.data(), first, count, length);
+  const uint32_t inside = entries_inside(bios, first, count, length);
   if (inside < count) board->truncated = true;
   for (uint32_t i = 0; i < inside; ++i) {
     if (board->connector_count >= BoardInfo::kMaxConnectors) {
@@ -255,6 +292,7 @@ void parse_connectors(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board
 }
 
 void parse_i2c(const NvBios& bios, const DcbHeader* dcb, BoardInfo* board) {
+  board->i2c_default[0] = board->i2c_default[1] = 2;   // nvkm_i2c_bus_find: without a 3.0+ table, both defaults are port 2
   uint16_t table = 0;
   uint8_t version = 0, header = 0, count = 0, length = 0;
   if (dcb) {
@@ -271,9 +309,9 @@ void parse_i2c(const NvBios& bios, const DcbHeader* dcb, BoardInfo* board) {
       board->truncated = true;
       return;
     }
-    // UNSURE (see kUncertain): byte 4 of a 3.x/4.x I2C header with room for it holds the default ports, primary in the low nibble.
+    // nvkm_i2c_bus_find: byte 4 of a table of version 3.0 or later holds the default ports, primary in the low nibble.
     uint8_t flags = 0;
-    if (header >= 5 && bios.rd08(uint64_t{table} + 4, &flags)) {
+    if (version >= 0x30 && bios.rd08(uint64_t{table} + 4, &flags)) {
       board->i2c_default[0] = flags & 0x0f;
       board->i2c_default[1] = flags >> 4;
     }
@@ -286,7 +324,7 @@ void parse_i2c(const NvBios& bios, const DcbHeader* dcb, BoardInfo* board) {
   if (table) {
     if (length < 4) return;   // (nouveau reads four bytes of every entry)
     const uint64_t first = uint64_t{table} + header;
-    const uint32_t inside = entries_inside(bios.data(), first, count, length);
+    const uint32_t inside = entries_inside(bios, first, count, length);
     if (inside < count) board->truncated = true;
     for (uint32_t i = 0; i < inside; ++i) {
       if (board->i2c_count >= BoardInfo::kMaxI2c) {
@@ -401,7 +439,7 @@ void parse_gpio(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board) {
   const uint32_t need = version < 0x40 ? 2 : version < 0x41 ? 4 : 5;
   if (length < need) return;
   const uint64_t first = uint64_t{table} + header;
-  const uint32_t inside = entries_inside(bios.data(), first, count, length);
+  const uint32_t inside = entries_inside(bios, first, count, length);
   if (inside < count) board->truncated = true;
   for (uint32_t i = 0; i < inside; ++i) {
     if (board->gpio_count >= BoardInfo::kMaxGpio) {
@@ -422,6 +460,7 @@ void parse_gpio(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board) {
     } else if (version < 0x41) {
       uint32_t info = 0;
       (void)bios.rd32(entry, &info);
+      g.raw = info;
       g.line = info & 0x1f;
       g.function = static_cast<uint8_t>((info & 0x0000ff00) >> 8);
       g.log0 = static_cast<uint8_t>((info & 0x18000000) >> 27);
@@ -432,11 +471,12 @@ void parse_gpio(const NvBios& bios, const DcbHeader& dcb, BoardInfo* board) {
       uint8_t info1 = 0;
       (void)bios.rd32(entry, &info);
       (void)bios.rd08(entry + 4, &info1);
+      g.raw = info;
       g.line = info & 0x3f;
       g.function = static_cast<uint8_t>((info & 0x0000ff00) >> 8);
-      g.log0 = (info1 & 0x18) >> 3;
-      g.log1 = (info1 & 0x60) >> 5;
-      g.param = (info1 & 0x80) != 0;
+      g.log0 = (info1 & 0x30) >> 4;
+      g.log1 = (info1 & 0xc0) >> 6;
+      g.param = (info & 0x80000000) != 0;
     }
   }
 }
@@ -447,7 +487,7 @@ void parse_version(const NvBios& bios, BoardInfo* board) {
     uint8_t v[5] = {};
     if (bios.rd08(uint64_t{info.offset} + 3, &v[0]) && bios.rd08(uint64_t{info.offset} + 2, &v[1]) &&
         bios.rd08(uint64_t{info.offset} + 1, &v[2]) && bios.rd08(info.offset, &v[3])) {
-      if (info.length >= 5) (void)bios.rd08(uint64_t{info.offset} + 4, &v[4]);
+      (void)bios.rd08(uint64_t{info.offset} + 4, &v[4]);   // (read whatever the length says, as nvkm_bios_new does)
       for (uint32_t i = 0; i < 5; ++i) board->bios_version[i] = v[i];
     } else {
       board->truncated = true;
@@ -486,35 +526,14 @@ BoardParseResult parse_board(const NvBios& bios, const Chip& chip, BoardInfo* bo
   return result;
 }
 
-// UNCERTAIN: everything in NvChip.cpp, NvBiosShadow.cpp, NvBios.cpp and NvDevinit.cpp that was written from memory of nouveau / envytools /
-// open-gpu-kernel-modules without a copy at hand and that nouveau's code does not fully pin down, kept in this one table (docs/Nvidia.md has
-// the same list). Check these first against the sources (or a real board) when something does not match.
-[[maybe_unused]] static constexpr const char* kUncertain[] = {
-    // NvChip.cpp
-    "BOOT_42 layout (architecture 29:24, implementation 23:20, revision major 19:16 / minor 15:12, as open-gpu-kernel-modules' dev_boot.h"
-    " and nova read it); used only when BOOT_0 says Turing or later and BOOT_42 is neither 0 nor all ones",
-    "GB102 = chipset 0x1a2 (and whether GB100/GB102 have a display engine: treated as not)",
-    "GH100/GB10x/GB20x are in the table as nouveau's GSP-RM (r570) path knows them; the older nvkm switch has no case for 0x180/0x1a0/0x1b0",
-    // NvBiosShadow.cpp
-    "The PCI config mirror in BAR0 used for the ROM shadow bit: 0x001800 + 0x50 before NV40, 0x088000 + 0x50 from NV40 on (nv04_pci vs"
-    " nv40_pci rd32/wr32), including Turing and later",
-    "nvbios_shadow's skip values {0, 0, 0, 4, 1, 1} for PRAMIN, PROM, ACPI fast, ACPI slow, PCIROM, PLATFORM and its shadow_image scores"
-    " (1 + 3 good checksum, 1 + 2 bad on an rw source, 1 + 1 bad on a read-only one, 0 when require_checksum)",
-    "Which sources nouveau marks rw (PRAMIN, PCIROM, PLATFORM here) and require_checksum (ACPI fast only)",
-    "PROM on Turing and later: the ROM may start with an IFR header nouveau does not skip; not handled",
-    // NvBios.cpp
-    "I2C table byte 4 (3.x/4.x header length >= 5): default DDC ports, primary in bits 3:0, secondary in 7:4 (from the old nouveau_bios.c"
-    " i2c_default_indices; current nvkm does not read it)",
-    "GPIO 4.1 entry: the second byte that holds log0/log1/param is read at +4 (nouveau: nvbios_rd32(bios, data + 4) truncated to u8)",
-    "GpioEntry::output: not parsed (nouveau passes direction at drive time)",
-    "DCB 2.x/3.x outputs: sorconf_link/extdev left 0 (nvkm reads the conf word only from DCB 4.0; old nouveau_bios.c derived dual link "
-    "from the OR mask)",
-    "DCB unused/EOL test on the type nibble (nouveau compares the whole low byte with 0x0f / 0x0e)",
-    "Connector entries are kept in table order including unused (type 0xff) ones so DcbOutput::connector indexes them",
-    "The BIT 'i' entry's patch byte (+4) is read only when the entry is at least 5 bytes long (nouveau reads it whenever length >= 4)",
-    // NvDevinit.cpp
-    "Turing+ devinit completion: 0x118128 bit 0 and 0x118234 bits 7:0 == 0xff (tu102_devinit_wait), read once here, not polled",
-};
+// Where NvChip.cpp, NvBiosShadow.cpp, NvBios.cpp and NvDevinit.cpp differ from nouveau (Linux 7.2) on purpose, or go past it:
+//   - BOOT_42: nvkm_device_ctor identifies every chip by BOOT_0 alone. The layout used here (architecture 29:24, implementation 23:20,
+//     revision 19:12) is the one Linux's nova-core driver declares; it is used only when BOOT_0 says Turing or later.
+//   - DCB outputs: the unused and end entries are told by the type nibble (dcb_outp_foreach compares the whole low byte with 0x0f and 0x0e).
+//   - DCB 2.x/3.x outputs: sorconf_link and extdev stay 0, as dcb_outp_parse leaves them.
+//   - GpioEntry::output is not parsed (nouveau passes the direction when it drives a line).
+//   - Connector entries are kept in table order, unused (type 0xff) ones included, so that DcbOutput::connector indexes them.
+//   - Reads outside the image fail and cut the table short (nouveau reads 0 and goes on).
 
 }  // namespace nv
 }  // namespace hardware

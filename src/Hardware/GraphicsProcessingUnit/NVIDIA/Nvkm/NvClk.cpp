@@ -18,8 +18,8 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvClk.hpp"
 
-// After nouveau nvkm/subdev/clk/gf100.c and gk104.c (MIT license), written from memory of them; every register below is uncertain to that
-// degree, and none was checked on hardware.
+// After nouveau nvkm/subdev/clk/gf100.c and gk104.c (MIT license), checked against nouveau in Linux 7.2 (gf100_clk_read, gk104_clk_read and
+// their read_pll, read_div and read_clk; nvkm_device_ctor for the crystal). Reads only; not compared with a real card.
 
 namespace hardware {
 namespace nv {
@@ -32,7 +32,7 @@ constexpr uint32_t kSpPll0 = 0x00e800, kSpPll1 = 0x00e820;                   // 
 constexpr uint32_t kMemPll = 0x132000, kMemPllSrc = 0x132020;               // the memory PLL and the PLL feeding it
 constexpr uint32_t kDomPll[4] = {0x137000, 0x137020, 0x137040, 0x1370e0};   // the per-domain PLLs (0x1370e0: the one shared by domains >= 7)
 // The dividers: a source select (bits 1:0: 0 crystal / 108 MHz, 2 the 100 MHz reference, 3 a VCO; bit 8 picks SPPLL1) and a control (bit 31
-// enables the divider, bits 5:0 its value, Fermi's/Kepler's second divider in bits 13:8)
+// enables the divider, bits 5:0 its value; on Fermi bits 13:8 hold the one for SPPLL1)
 constexpr uint32_t kDomSrc = 0x137160, kDomCtl = 0x1371d0;                  // per domain (index * 4)
 constexpr uint32_t kDomPllRefSrc = 0x137120, kDomPllRefCtl = 0x137140;      // what feeds the domain PLLs
 constexpr uint32_t kMemSrcRefSrc = 0x137320, kMemSrcRefCtl = 0x137330;      // what feeds the memory source PLL
@@ -103,7 +103,12 @@ uint32_t NvClk::read_div(uint32_t doff, uint32_t dsrc, uint32_t dctl, uint32_t d
       return kRefClockKhz;
     case 3: {
       const uint32_t vco = read_vco(dsrc + doff * 4, depth);
-      if (sctl & 0x80000000) return static_cast<uint32_t>(uint64_t{vco} * 2 / ((sctl & 0x3f) + 2));
+      // gf100.c: only the first three dividers of a block divide, and the divider for SPPLL1 is the one in bits 13:8
+      const bool fermi = variant_ == Variant::Gf100;
+      if ((sctl & 0x80000000) && (!fermi || doff <= 2)) {
+        const uint32_t divider = fermi && (ssrc & 0x00000100) ? sctl >> 8 : sctl;
+        return static_cast<uint32_t>(uint64_t{vco} * 2 / ((divider & 0x3f) + 2));
+      }
       return vco;
     }
     default:

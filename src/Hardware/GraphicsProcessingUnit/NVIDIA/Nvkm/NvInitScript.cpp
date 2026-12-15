@@ -18,7 +18,8 @@
 
 // Follows nouveau (MIT license): nvkm/subdev/bios/init.c (every opcode handler, nvbios_exec, nvbios_post), ramcfg.c and M0203.c (the RAM
 // configuration index of INIT_RAM_RESTRICT_*), engine/disp/vga.c (nvkm_rdport/wrport/rdvgai/wrvgai), devinit/gt215.c (the partition filter).
-// Where this differs from nouveau on purpose it says so at the place.
+// Checked handler by handler against the compiled nouveau of Linux 7.2 (the init_opcode table and all its functions). Where this differs from
+// nouveau on purpose it says so at the place.
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvInitScript.hpp"
 
 namespace hardware {
@@ -115,9 +116,10 @@ NvInitScript::NvInitScript(const NvBios& bios, const Chip& chip, INvRegisters& r
   tables_ = find_init_tables(bios);
   BitEntry info;
   uint8_t major = 0;
-  if (bios.bit_entry('i', &info)) {
+  // nvkm_bios_new: BIT 'i' when it is long enough, else the BMP
+  if (bios.bit_entry('i', &info) && info.length >= 4) {
     if (bios.rd08(uint64_t{info.offset} + 3, &major)) bios_major_ = major;
-  } else if (bios.bmp_offset() && bios.rd08(uint64_t{bios.bmp_offset()} + 13, &major)) {
+  } else if (bios.bmp_version() != 0 && bios.rd08(uint64_t{bios.bmp_offset()} + 13, &major)) {
     bios_major_ = major;
   }
 }
@@ -503,7 +505,7 @@ bool NvInitScript::io_flag_condition_met(uint8_t cond, bool* met) {
       !r8(at + 8, &value))
     return false;
   const uint32_t masked = rdvgai(port, index) & msk;
-  const uint32_t ioval = shift < 8 ? masked >> shift : 0;
+  const uint32_t ioval = uint32_t{masked} >> (shift & 31);
   uint8_t flag = 0;
   if (!r8(uint64_t{data} + ioval, &flag)) return false;
   *met = (flag & dmask) == value;
@@ -617,7 +619,7 @@ struct NvInitOps {
       return false;
     s.offset_ += 11;
     const uint32_t masked = s.rdvgai(port, index) & msk;
-    const uint32_t conf = shift < 8 ? masked >> shift : 0;
+    const uint32_t conf = uint32_t{masked} >> (shift & 31);
     for (uint32_t i = 0; i < count; ++i) {
       uint32_t data = 0;
       if (!s.r32(s.offset_, &data)) return false;
@@ -653,7 +655,7 @@ struct NvInitOps {
       return false;
     s.offset_ += 12;
     const uint32_t masked = s.rdvgai(port, index) & msk;
-    const uint32_t conf = shift < 8 ? masked >> shift : 0;
+    const uint32_t conf = uint32_t{masked} >> (shift & 31);
     for (uint32_t i = 0; i < count; ++i) {
       uint16_t f = 0;
       if (!s.r16(s.offset_, &f)) return false;
@@ -678,10 +680,10 @@ struct NvInitOps {
     return true;
   }
 
+  // init_shift. A count of 32 or more is taken modulo 32, as the x86 shift instructions nouveau compiles to do.
   static uint32_t shift_value(uint32_t data, uint8_t shift) {
-    if (shift < 0x80) return shift < 32 ? data >> shift : 0;
-    const uint32_t left = 0x100u - shift;
-    return left < 32 ? data << left : 0;
+    if (shift < 0x80) return data >> (shift & 31);
+    return data << ((0x100u - shift) & 31);
   }
 
   static bool copy(S& s) {
@@ -807,7 +809,7 @@ struct NvInitOps {
       return false;
     s.offset_ += 11;
     const uint32_t masked = s.rdvgai(port, index) & msk;
-    const uint32_t conf = shift < 8 ? masked >> shift : 0;
+    const uint32_t conf = uint32_t{masked} >> (shift & 31);
     for (uint32_t i = 0; i < count; ++i) {
       uint32_t freq = 0;
       if (!s.r32(s.offset_, &freq)) return false;
@@ -1105,14 +1107,61 @@ struct NvInitOps {
     return true;
   }
 
-  static bool configure_mem_clk(S& s, const char* what) {
+  // init_configure_mem_clk: the memory configuration the strap (saved in CR3c by INIT_CONFIGURE_PREINIT) selects in the BMP's table
+  // (bmp_mem_init_table: BMP 3.0+, +0x18, 66 bytes each). Without a table nouveau goes on with the bytes at the start of the image; that
+  // would program the memory controller with garbage, so it is an error here.
+  static bool mem_config(S& s, uint32_t* out) {
+    uint16_t table = 0;
+    if (s.bios_.bmp_version() < 0x0300) return s.fail(NvInitError::Unsupported, s.offset_ - 1, "no BMP memory init table (before BMP 3.0)");
+    if (!s.r16(uint64_t{s.bios_.bmp_offset()} + 0x18, &table)) return false;
+    if (!table) return s.fail(NvInitError::Unsupported, s.offset_ - 1, "no BMP memory init table");
+    *out = table + uint32_t{static_cast<uint8_t>(s.rdvgai(0x03d4, 0x3c) >> 4)} * 66u;
+    return true;
+  }
+
+  static bool configure_mem(S& s) {
     s.offset_ += 1;
     if (s.bios_major_ > 2) return done(s);
-    // The BMP's memory init / SDR / DDR sequence tables of NV04-era boards (bmp_mem_init_table ...) are not read here.
-    return s.fail(NvInitError::Unsupported, s.offset_ - 1, what);
+    s.exec_force(true);
+    uint32_t config = 0;
+    uint8_t flags = 0;
+    if (!mem_config(s, &config) || !s.r8(config, &flags)) return false;
+    // bmp_sdr_seq_table (+0x1a) or bmp_ddr_seq_table (+0x1c): the registers, up to 0xffffffff; their values follow the configuration's
+    // first six bytes.
+    uint16_t sequence = 0;
+    if (!s.r16(uint64_t{s.bios_.bmp_offset()} + ((flags & 1) ? 0x1c : 0x1a), &sequence)) return false;
+    if (!sequence) return s.fail(NvInitError::Unsupported, s.offset_ - 1, "no BMP memory sequence table");
+    uint64_t values = uint64_t{config} + 6;
+    s.wrvgai(0x03c4, 0x01, s.rdvgai(0x03c4, 0x01) | 0x20);   // (the screen off)
+    for (uint64_t at = sequence;; at += 4) {                  // (ends at the image's end at the latest)
+      uint32_t reg = 0, value = 1;
+      if (!s.r32(at, &reg)) return false;
+      if (reg == 0xffffffffu) break;
+      if (reg != 0x10021c && reg != 0x1002d0 && reg != 0x1002d4) {   // (commands: always 1)
+        if (!s.r32(values, &value)) return false;
+        values += 4;
+        if (value == 0xffffffffu) continue;
+      }
+      s.wr32(reg, value);
+    }
+    s.exec_force(false);
+    return true;
   }
-  static bool configure_mem(S& s) { return configure_mem_clk(s, "INIT_CONFIGURE_MEM on a BIOS before major 3 (BMP memory tables)"); }
-  static bool configure_clk(S& s) { return configure_mem_clk(s, "INIT_CONFIGURE_CLK on a BIOS before major 3 (BMP memory tables)"); }
+
+  static bool configure_clk(S& s) {
+    s.offset_ += 1;
+    if (s.bios_major_ > 2) return done(s);
+    s.exec_force(true);
+    uint32_t config = 0;
+    uint16_t nvclk = 0, mclk = 0;
+    uint8_t flags = 0;
+    if (!mem_config(s, &config) || !s.r16(uint64_t{config} + 4, &nvclk) || !s.r16(uint64_t{config} + 2, &mclk) || !s.r8(config, &flags)) return false;
+    // (in 10 kHz; nouveau cuts the product in kHz to 16 bits, which no memory clock fits in: not copied)
+    s.prog_pll(0x680500, uint32_t{nvclk} * 10);
+    s.prog_pll(0x680504, uint32_t{mclk} * ((flags & 1) ? 20u : 10u));
+    s.exec_force(false);
+    return true;
+  }
 
   static bool configure_preinit(S& s) {
     s.offset_ += 1;
@@ -1361,7 +1410,7 @@ struct NvInitOps {
     const uint32_t data = shift_value(s.rd32(saddr), sshift) & smask;
     uint8_t x = 0;
     if (!s.xlat(index, static_cast<uint8_t>(data), &x)) return false;
-    s.mask(daddr, ~dmask, shift < 32 ? uint32_t{x} << shift : 0);
+    s.mask(daddr, ~dmask, uint32_t{x} << (shift & 31));
     return true;
   }
 

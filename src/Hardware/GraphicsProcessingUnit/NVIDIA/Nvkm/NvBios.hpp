@@ -111,9 +111,11 @@ class NvBiosShadow {
   static constexpr uint16_t kNvidiaVendor = 0x10DE;
   // Registers (BAR0 offsets).
   static constexpr uint32_t kPraminWindow = 0x001700, kPraminBase = 0x700000, kPromBase = 0x300000;
-  static constexpr uint32_t kDispFuseGf100 = 0x022500, kDispFuseGm100 = 0x021c04;
+  static constexpr uint32_t kDispFuseGf100 = 0x022500, kDispFuseGm100 = 0x021c04, kDispFuseGa100 = 0x820c04;
   static constexpr uint32_t kVbiosWindowNv50 = 0x619f04, kVbiosWindowGv100 = 0x625f04;
   static constexpr uint32_t kPciMirrorNv04 = 0x001800, kPciMirrorNv40 = 0x088000, kPciRomShadow = 0x50;
+  // The IFR header a ROM may start with ("NVGI"), and the ROM directory of its version 3 ("RFRD").
+  static constexpr uint32_t kIfrSignature = 0x4947564e, kRomDirectorySignature = 0x44524652;
   // The PCI expansion ROM base register.
   static constexpr uint32_t kRomAddressRegister = 0x30, kRomEnable = 1, kRomAddressMask = 0xFFFFF800, kMaxRomWindowBytes = 16u << 20;
   static constexpr uint64_t kLegacyShadowBase = 0xC0000, kLegacyShadowBytes = 0x20000;
@@ -151,15 +153,30 @@ class NvBios {
   // bit_entry: the BIT table's entry for `id` ('i' info, 'I' init, 'd' DP, 'P' perf, 'M' memory, 'p' falcon ucode ...). False if there is none.
   [[nodiscard]] bool bit_entry(uint8_t id, BitEntry* out) const;
 
-  // Checked reads of the image (nvbios_rd08/16/32): false when the bytes are not all inside it.
+  // Checked reads of the image (nvbios_rd08/16/32): false when the bytes are not all inside it. As there, an offset at or past the end of
+  // the first image is relative to the first image of type 0xe0, when the ROM has one (nvbios_addr; newer boards keep the PMU's
+  // applications there), so the bytes are not always at data()[offset].
   [[nodiscard]] bool rd08(uint64_t offset, uint8_t* out) const;
   [[nodiscard]] bool rd16(uint64_t offset, uint16_t* out) const;
   [[nodiscard]] bool rd32(uint64_t offset, uint32_t* out) const;
 
+  // Whether every byte that word reads from `offset` on over `length` bytes (rounded up to whole words) touch is in the image.
+  [[nodiscard]] bool contains_words(uint64_t offset, uint64_t length) const;
+  // nvkm_bios.image0_size and .imaged_addr: the first image's length, and where the type 0xe0 image starts (0: there is none).
+  uint32_t image0_size() const { return image0_size_; }
+  uint32_t imaged_address() const { return imaged_address_; }
+
   static constexpr uint32_t kDcbSignature = 0x4edcbdcb;
+  static constexpr uint8_t kImageTypeNvidiaExtended = 0xe0;
 
  private:
+  // (An offset past 4 GiB, which no image has, stays as it is: the sum must not wrap back into the image.)
+  uint64_t map(uint64_t offset) const {
+    return imaged_address_ != 0 && offset >= image0_size_ && offset <= UINT32_MAX ? offset - image0_size_ + imaged_address_ : offset;
+  }
+
   ConstByteView data_;
+  uint32_t image0_size_ = 0, imaged_address_ = 0;
   uint32_t bit_offset_ = 0, bmp_offset_ = 0;
   uint16_t bmp_version_ = 0;
 };

@@ -115,6 +115,9 @@ struct FakeGpu final : INvRegisters {
   uint32_t pbdma_present = 0x7;
   bool hung = false;                                   // the host and copy engine do nothing, preempts never finish
   bool chan_enabled[64] = {};
+  uint32_t chan_runlist[64] = {};                      // Kepler: 0x800004 bits 19:16
+  bool bar_bind_stuck = false;                         // the BAR bind status stays busy
+  bool bar_flush_stuck = false;                        // 0x070000 bit 1 never clears
   std::map<uint32_t, std::set<uint32_t>> runlist_channels;   // runlist -> channel ids, as last committed
   uint32_t launches = 0, invalidates = 0, doorbells = 0, commits = 0;
   struct CeState {
@@ -229,7 +232,14 @@ struct FakeGpu final : INvRegisters {
     std::set<uint32_t>& chans = runlist_channels[rl];
     chans.clear();
     if (!volta_plus()) {
-      for (uint32_t i = 0; i < count; ++i) chans.insert(v32(addr + i * 8) & 0xFFF);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t id = v32(addr + i * 8) & 0xFFF, second = v32(addr + i * 8 + 4);
+        chans.insert(id);
+        // gk104_runl_insert_chan writes 0, gm107_runl_insert_chan the instance block's page
+        if (second != (chip.family >= Family::Maxwell ? reg(0x800000 + id * 8) & 0x0FFFFFFF : 0)) errors.push_back("runlist: wrong second word");
+        if (id < 64 && chip.family == Family::Kepler && chan_runlist[id] != rl) errors.push_back("runlist: the channel is bound to another one");
+        if (id < 64 && !chan_enabled[id]) errors.push_back("runlist: channel not enabled first");
+      }
       return;
     }
     for (uint32_t i = 0; i < count;) {
@@ -259,8 +269,12 @@ struct FakeGpu final : INvRegisters {
     const uint32_t bind = reg(0x800000 + id * 8);
     if (!(bind & 0x80000000u)) { errors.push_back("kick: channel not bound"); return; }
     if (!chan_enabled[id]) { errors.push_back("kick: channel not enabled"); return; }
-    if (!on_runlist(id)) { errors.push_back("kick: channel not on a runlist"); return; }
     const uint64_t inst = uint64_t(bind & 0x0FFFFFFF) << 12;
+    if (!on_runlist(id)) {
+      // tu102_chan_start rings once before the channel is on its runlist: there is nothing to fetch then.
+      if (v32(v64(inst + 0x08) + 0x8c) != v32(v64(inst + 0x08) + 0x88)) errors.push_back("kick: channel not on a runlist");
+      return;
+    }
     if (v32(inst + 0x10) != 0xface) errors.push_back("RAMFC: missing 0xface");
     if (v32(inst + 0xe8) != id) errors.push_back("RAMFC: wrong channel id");
     const uint64_t userd = v64(inst + 0x08);
@@ -299,30 +313,43 @@ struct FakeGpu final : INvRegisters {
     }
   }
 
+  // The copy classes and methods, by number: classes from nouveau's device tables, methods from nve0_bo_move_copy (0x0300, 0x0400..) and,
+  // for the remap and semaphore ones, NVIDIA's class headers.
+  uint32_t copy_class() const {
+    switch (chip.family) {
+      case Family::Kepler: return 0xa0b5;
+      case Family::Maxwell: return 0xb0b5;
+      case Family::Pascal: return chip.chipset == 0x130 ? 0xc0b5 : 0xc1b5;
+      case Family::Volta: return 0xc3b5;
+      case Family::Turing: return 0xc5b5;
+      default: return 0;
+    }
+  }
+
   void method(uint32_t id, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t v) {
     CeState& s = ce[id];
     if (mthd == 0) { s.cls[subc] = v; return; }
     if (mthd < 0x100) return;   // other host methods
-    if (s.cls[subc] != copy_engine_class(chip)) { errors.push_back("method on a subchannel without the copy class"); return; }
+    if (s.cls[subc] != copy_class()) { errors.push_back("method on a subchannel without the copy class"); return; }
     s.m[mthd] = v;
-    if (mthd == ce::kLaunchDma) launch(s, inst, v);
+    if (mthd == 0x0300) launch(s, inst, v);
   }
 
   void launch(CeState& s, uint64_t inst, uint32_t flags) {
     ++launches;
     if ((flags & 3) == 0) return;
-    if (!(flags & ce::kSrcPitch) || !(flags & ce::kDstPitch)) { errors.push_back("launch: block-linear layout"); return; }
-    if (flags & ce::kMultiLine) { errors.push_back("launch: multi-line not modelled"); return; }
-    const uint64_t src = uint64_t(s.m[ce::kOffsetInUpper] & 0x1FFFF) << 32 | s.m[ce::kOffsetInLower];
-    const uint64_t dst = uint64_t(s.m[ce::kOffsetOutUpper] & 0x1FFFF) << 32 | s.m[ce::kOffsetOutLower];
-    const uint32_t length = s.m[ce::kLineLengthIn];
-    if (flags & ce::kRemapEnable) {
-      const uint32_t comps = s.m[ce::kRemapComponents];
-      if ((comps & 7) != ce::kRemapDstXConstA || ((comps >> 16) & 3) != 3 || ((comps >> 24) & 3) != 0) {
+    if (!(flags & 0x080) || !(flags & 0x100)) { errors.push_back("launch: block-linear layout"); return; }
+    if (flags & 0x200) { errors.push_back("launch: multi-line not modelled"); return; }
+    const uint64_t src = uint64_t(s.m[0x0400] & 0x1FFFF) << 32 | s.m[0x0404];
+    const uint64_t dst = uint64_t(s.m[0x0408] & 0x1FFFF) << 32 | s.m[0x040c];
+    const uint32_t length = s.m[0x0418];
+    if (flags & 0x400) {
+      const uint32_t comps = s.m[0x0708];
+      if ((comps & 7) != 4 || ((comps >> 16) & 3) != 3 || ((comps >> 24) & 3) != 0) {
         errors.push_back("launch: remap not a 32-bit constant fill");
         return;
       }
-      uint32_t value = s.m[ce::kRemapConstA];
+      uint32_t value = s.m[0x0700];
       for (uint32_t i = 0; i < length; ++i)
         if (!virt32(inst, dst + i * 4ull, &value, true)) return;
     } else {
@@ -332,8 +359,8 @@ struct FakeGpu final : INvRegisters {
       }
     }
     if (((flags >> 3) & 3) == 1) {
-      uint32_t payload = s.m[ce::kSemaphorePayload];
-      const uint64_t sem = uint64_t(s.m[ce::kSemaphoreA] & 0x1FFFF) << 32 | s.m[ce::kSemaphoreB];
+      uint32_t payload = s.m[0x0248];
+      const uint64_t sem = uint64_t(s.m[0x0240] & 0x1FFFF) << 32 | s.m[0x0244];
       (void)virt32(inst, sem, &payload, true);
     }
   }
@@ -347,12 +374,13 @@ struct FakeGpu final : INvRegisters {
       (void)phys32(0, addr, &v, false);
       return v;
     }
-    if (off >= 0x800000 && off < 0x800000 + 64 * 8 && off % 8 == 4) return chan_enabled[(off - 0x800004) / 8] ? 1 : 0;
+    if (off >= 0x800000 && off < 0x800000 + 64 * 8 && off % 8 == 4)
+      return (chan_enabled[(off - 0x800004) / 8] ? 1 : 0) | chan_runlist[(off - 0x800004) / 8] << 16;
     switch (off) {
       case 0x100c80: return chip.family == Family::Tesla ? (reg(off) & ~1u) : (reg(off) | 0x00FF8000u);
       case 0xb830b0: return reg(off) & ~0x80000000u;
-      case 0x070000: return reg(off) & ~2u;
-      case 0x001710: case 0xb80f50: return 0;
+      case 0x070000: return bar_flush_stuck ? (reg(off) | 2u) : (reg(off) & ~2u);
+      case 0x001710: case 0xb80f50: return bar_bind_stuck ? 0xFu : 0;
       case 0x002634: return hung ? (reg(off) | 0x00100000u) : (reg(off) & ~0x00100000u);
       case 0x000204: return reg(off) & pbdma_present;
       default: break;
@@ -373,12 +401,19 @@ struct FakeGpu final : INvRegisters {
       const uint32_t id = (off - 0x800004) / 8;
       if (v & 0x400) chan_enabled[id] = true;
       if (v & 0x800) chan_enabled[id] = false;
+      chan_runlist[id] = (v >> 16) & 0xF;
       return;
     }
     regs[off] = v;
     if (off == 0x001700) window = v;
     if (off == 0x100cbc || off == 0xb830b0) ++invalidates;
-    if (off == 0x810090) { ++doorbells; if (volta_plus()) kick(v); else errors.push_back("doorbell before Volta"); }
+    if (off == 0x810090) { ++doorbells; if (chip.family == Family::Volta) kick(v); else errors.push_back("0x810090 is Volta's doorbell"); }
+    if (off == 0xbb0090) {   // tu102_vfn: 0xb80000 + 0x030000 + 0x90; runlist << 16 | channel
+      ++doorbells;
+      if (chip.family != Family::Turing) errors.push_back("0xbb0090 is Turing's doorbell");
+      else if (on_runlist(v & 0xFFFF) && !runlist_channels[v >> 16].count(v & 0xFFFF)) errors.push_back("doorbell: wrong runlist in the token");
+      else kick(v & 0xFFFF);
+    }
     if (off == 0x002274) commit_runlist((v >> 20) & 0xF, uint64_t(reg(0x002270) & 0x0FFFFFFF) << 12, v & 0xFFFF);
     if (off >= 0x002b00 && off < 0x002c00 && off % 0x10 == 8) {
       const uint32_t base = off - 8;
@@ -408,17 +443,26 @@ struct FakeAperture final : INvAperture {
 };
 
 // Board registers for a 64 MiB board of `family`, as each family reports it.
-static void set_vram_registers(FakeGpu& g, Family f) {
-  switch (f) {
+static void set_vram_registers(FakeGpu& g, const Chip& chip) {
+  switch (chip.family) {
     case Family::Tesla: g.set(0x10020c, 64 * kMiB); g.set(0x100714, 2); break;
     case Family::Fermi: case Family::Kepler:
-      g.set(0x022438, 2); g.set(0x022554, 0); g.set(0x11020c, 32); g.set(0x11120c, 32); break;
+      g.set(0x022438, 2); g.set(0x02243c, 2); g.set(0x022554, 0); g.set(0x11020c, 32); g.set(0x11120c, 32); break;
     case Family::Maxwell:
-      g.set(0x022438, 2); g.set(0x022458, 1); g.set(0x021d38, 0); g.set(0x021c14, 0); g.set(0x022450, 2);
-      g.set(0x11020c, 32); g.set(0x11120c, 32); break;
+      g.set(0x022438, 2); g.set(0x02243c, 2); g.set(0x021c14, 0); g.set(0x11020c, 32); g.set(0x11120c, 32);
+      if (chip.chipset >= 0x120) { g.set(0x022458, 1); g.set(0x021d38, 0); g.set(0x022450, 2); g.set(0x021d70, 0); g.set(0x021d74, 0); }
+      break;
     default:
-      g.set(0x02243c, 2); g.set(0x021c14, 0); g.set(0x90020c, 32); g.set(0x90420c, 32); g.set(0x1183a4, 64); break;
+      if (chip.chipset == 0x130) {
+        g.set(0x022438, 2); g.set(0x022450, 2); g.set(0x022458, 1); g.set(0x021d38, 0); g.set(0x021c14, 0); g.set(0x021d70, 0); g.set(0x021d74, 0);
+        g.set(0x90020c, 32); g.set(0x90420c, 32);
+      } else if (chip.family < Family::Ampere) {
+        g.set(0x100ce0, 4u << 4 | 4);   // 4 << (4 + 20)
+      }
+      if (chip.family >= Family::Turing) g.set(0x1183a4, 64);
+      break;
   }
+  if (chip.chipset >= 0x120) g.set(0x002004, 3);   // three PBDMAs (gm200_fifo_runq_nr)
 }
 
 // PTOP: GR on runlist 0, one copy engine on runlist 2 (CE0 before Pascal, LCE instance 0 from Pascal on).
@@ -459,7 +503,7 @@ struct Rig {
 
   Rig(const Chip& c, NvTimeouts t = {}) : chip(c), gpu(c, 64 * kMiB), timeouts(t) {
     gpu.sys = &sys;
-    set_vram_registers(gpu, c.family);
+    set_vram_registers(gpu, c);
     set_topology(gpu, c.family);
     probe = probe_vram_display(gpu, chip);    // (probe_vram's for every family but GA10x, whose display alone is driven)
     if (!probe.ok() || !fb.init(probe.info)) return;
@@ -478,7 +522,11 @@ struct Rig {
     if (instmem) instmem->disable_bar2();
   }
   bool bring_up() {
-    if (!fb_init_mmu(gpu, chip, 17, 0x200000)) return false;
+    FbInitPages pages;
+    pages.sysmem_flush = 0x200000;
+    pages.fault_read = 0x2000000;
+    pages.fault_write = 0x2020000;
+    if (!fb_init_mmu(gpu, chip, 17, pages)) return false;
     if (bar->init(256 * kMiB, 32 * kMiB, 1 * kMiB) != BarStatus::Ok) return false;
     if (!instmem->enable_bar2(*bar, *bar2ap, 4)) return false;
     return fifo->init() == FifoStatus::Ok;
@@ -488,19 +536,20 @@ struct Rig {
 // =================================================================================================================================
 static void test_vram_probe() {
   struct Case { Family f; uint32_t chipset; } cases[] = {
-      {Family::Tesla, 0x84}, {Family::Fermi, 0xc4}, {Family::Kepler, 0xe4}, {Family::Maxwell, 0x124},
-      {Family::Pascal, 0x134}, {Family::Volta, 0x140}, {Family::Turing, 0x164},
+      {Family::Tesla, 0x84}, {Family::Fermi, 0xc4}, {Family::Fermi, 0xc1}, {Family::Kepler, 0xe4}, {Family::Maxwell, 0x117}, {Family::Maxwell, 0x124},
+      {Family::Pascal, 0x130}, {Family::Pascal, 0x134}, {Family::Volta, 0x140}, {Family::Turing, 0x164},
   };
   for (const Case& c : cases) {
     const Chip chip = make_chip(c.f, c.chipset, "x");
     FakeGpu g(chip, 0);
-    set_vram_registers(g, c.f);
+    set_vram_registers(g, chip);
     const VramProbe p = probe_vram(g, chip);
     CHECK(p.ok());
     CHECK(p.info.bytes == 64 * kMiB);
     CHECK(p.info.reserved_head == 256 * 1024 && p.info.reserved_tail == kMiB);
     CHECK(p.info.usable_bytes() == 64 * kMiB - 256 * 1024 - kMiB);
-    if (c.f != Family::Tesla) CHECK(p.info.partitions == 2 && !p.info.uneven && p.info.partition_bytes == 32 * kMiB);
+    CHECK(!p.info.uneven && p.info.nonlinear_tail == 0);
+    if (c.f != Family::Tesla && c.chipset <= 0x130) CHECK(p.info.partitions == 2 && p.info.partition_bytes == 32 * kMiB);
   }
   // Tesla: the size register's low byte carries address bits 39:32; the type comes from 0x100714.
   {
@@ -515,19 +564,82 @@ static void test_vram_probe() {
   {
     const Chip chip = make_chip(Family::Kepler, 0xe4, "GK104");
     FakeGpu g(chip, 0);
-    g.set(0x022438, 4); g.set(0x022554, 0x2);
+    g.set(0x022438, 4); g.set(0x02243c, 4); g.set(0x022554, 0x2);
     g.set(0x11020c, 512); g.set(0x11120c, 0xFFFF); g.set(0x11220c, 512); g.set(0x11320c, 256);
     const VramProbe p = probe_vram(g, chip);
     CHECK(p.ok() && p.info.bytes == 1280 * kMiB && p.info.partitions == 3 && p.info.uneven && p.info.partition_bytes == 256 * kMiB);
+    // gf100_ram_ctor: the smallest partition times three is linear from 0; the other 512 MiB are elsewhere and must not be handed out.
+    CHECK(p.info.nonlinear_tail == 512 * kMiB && p.info.reserved_tail == 513 * kMiB);
     CHECK(p.info.type == RamType::Gddr5 && p.info.type_guessed);
     const VramProbe hinted = probe_vram(g, chip, RamType::Gddr3);
     CHECK(hinted.ok() && hinted.info.type == RamType::Gddr3 && !hinted.info.type_guessed);
+  }
+  // Kepler with two FBPAs per FBP (gf108_ram_probe_fbp_amount): the mask and the sizes go by FBPA.
+  {
+    const Chip chip = make_chip(Family::Kepler, 0xf0, "GK110");
+    FakeGpu g(chip, 0);
+    g.set(0x022438, 2); g.set(0x02243c, 4); g.set(0x022554, 0x8);
+    g.set(0x11020c, 512); g.set(0x11120c, 512); g.set(0x11220c, 1024); g.set(0x11320c, 0xFFFF);
+    const VramProbe p = probe_vram(g, chip);
+    CHECK(p.ok() && p.info.bytes == 2048 * kMiB && p.info.partitions == 3 && !p.info.uneven && p.info.reserved_tail == kMiB);
+  }
+  // GF100 reads no 0x02243c: one FBPA per FBP (gf100_ram_probe_fbp_amount).
+  {
+    const Chip chip = make_chip(Family::Fermi, 0xc0, "GF100");
+    FakeGpu g(chip, 0);
+    g.set(0x022438, 2); g.set(0x02243c, 6); g.set(0x11020c, 256); g.set(0x11120c, 256); g.set(0x11220c, 256);
+    CHECK(probe_vram(g, chip).info.bytes == 512 * kMiB);
+  }
+  // GM107: the mask is 0x021c14 (gm107_ram_probe_fbp), not Kepler's.
+  {
+    const Chip chip = make_chip(Family::Maxwell, 0x117, "GM107");
+    FakeGpu g(chip, 0);
+    g.set(0x022438, 2); g.set(0x02243c, 2); g.set(0x021c14, 0x2); g.set(0x022554, 0x1); g.set(0x11020c, 1024); g.set(0x11120c, 1024);
+    CHECK(probe_vram(g, chip).info.bytes == 1024 * kMiB);
+  }
+  // A GTX 970 in outline: one FBP lost an L2 slice but none of its memory (gm200_ram_probe_fbp_amount counts slices): 7/8 is linear.
+  {
+    const Chip chip = make_chip(Family::Maxwell, 0x124, "GM204");
+    FakeGpu g(chip, 0);
+    g.set(0x022438, 4); g.set(0x022450, 2); g.set(0x022458, 1); g.set(0x021d38, 0); g.set(0x021c14, 0); g.set(0x021d7c, 0x1);
+    for (uint32_t i = 0; i < 4; ++i) g.set(0x11020c + i * 0x1000, 1024);
+    const VramProbe p = probe_vram(g, chip);
+    CHECK(p.ok() && p.info.bytes == 4096 * kMiB && p.info.uneven && p.info.nonlinear_tail == 512 * kMiB && p.info.reserved_tail == 513 * kMiB);
+  }
+  // GP102 on (gp102_fb_vidmem_size): 11 GiB as 11 << 30, and ECC's sixteenth.
+  for (const uint32_t chipset : {0x132u, 0x138u, 0x140u}) {
+    const Chip chip = make_chip(chipset == 0x140 ? Family::Volta : Family::Pascal, chipset, "x");
+    FakeGpu g(chip, 0);
+    g.set(0x100ce0, 11u << 4 | 10);
+    CHECK(probe_vram(g, chip).info.bytes == 11ull << 30);
+    g.set(0x100ce0, 0x40000000u | 16u << 4 | 10);
+    CHECK(probe_vram(g, chip).info.bytes == 15ull << 30);
+    g.set(0x100ce0, 0xbadf1100);
+    CHECK(!probe_vram(g, chip).ok());
+  }
+  // The VGA workspace: 0x619f04 to Pascal, 0x625f04 from Volta (pramin_init), only when valid (bit 3) and in VRAM (bits 1:0 == 1).
+  for (const uint32_t chipset : {0x84u, 0xc4u, 0xe4u, 0x134u, 0x140u, 0x164u}) {
+    const Family f = chipset < 0xc0 ? Family::Tesla : chipset < 0xe0 ? Family::Fermi : chipset < 0x110 ? Family::Kepler : chipset < 0x140 ? Family::Pascal
+                   : chipset == 0x140 ? Family::Volta : Family::Turing;
+    const Chip chip = make_chip(f, chipset, "x");
+    const uint32_t right = chipset >= 0x140 ? 0x625f04 : 0x619f04, wrong = right ^ 0x619f04 ^ 0x625f04;
+    const uint32_t at = uint32_t((62 * kMiB) >> 8);
+    FakeGpu g(chip, 0);
+    set_vram_registers(g, chip);
+    g.set(wrong, at | 9);
+    CHECK(probe_vram(g, chip).info.reserved_tail == kMiB);
+    g.set(right, at | 8);
+    CHECK(probe_vram(g, chip).info.reserved_tail == kMiB);
+    g.set(right, at | 1);
+    CHECK(probe_vram(g, chip).info.reserved_tail == kMiB);
+    g.set(right, at | 9);
+    CHECK(probe_vram(g, chip).info.reserved_tail == 2 * kMiB);
   }
   // Maxwell: FBPAs per FBP, disabled FBPs and FBPAs.
   {
     const Chip chip = make_chip(Family::Maxwell, 0x124, "GM204");
     FakeGpu g(chip, 0);
-    g.set(0x022438, 4); g.set(0x022458, 2); g.set(0x021d38, 0x8); g.set(0x021c14, 0x2);
+    g.set(0x022438, 4); g.set(0x022450, 2); g.set(0x022458, 2); g.set(0x021d38, 0x8); g.set(0x021c14, 0x2);
     for (uint32_t i = 0; i < 8; ++i) g.set(0x11020c + i * 0x1000, 512);
     const VramProbe p = probe_vram(g, chip);   // FBPs 0..2 (FBP 3 off) = FBPAs 0..5, FBPA 1 off: 5 * 512 MiB
     CHECK(p.ok() && p.info.bytes == 2560 * kMiB && p.info.partitions == 5);
@@ -536,10 +648,9 @@ static void test_vram_probe() {
   {
     const Chip chip = make_chip(Family::Turing, 0x164, "TU104");
     FakeGpu g(chip, 0);
-    g.set(0x02243c, 8); g.set(0x021c14, 0);
-    for (uint32_t i = 0; i < 8; ++i) g.set(0x90020c + i * 0x4000, 1024);
+    g.set(0x100ce0, 8u << 4 | 10);   // 8 GiB
     g.set(0x1183a4, 8000);
-    g.set(0x625f04, uint32_t(((8000 * kMiB) - 3 * kMiB) >> 8) | 8);
+    g.set(0x625f04, uint32_t(((8000 * kMiB) - 3 * kMiB) >> 8) | 9);
     const VramProbe p = probe_vram(g, chip);
     CHECK(p.ok() && p.info.bytes == 8000 * kMiB && p.info.type == RamType::Gddr6);
     CHECK(p.info.reserved_tail == 3 * kMiB);
@@ -551,8 +662,8 @@ static void test_vram_probe() {
     g.set(0x1183a4, 24576);
     const VramProbe p = probe_vram(g, chip);
     CHECK(!p.ok() && p.error == FbError::NeedsGsp && p.info.bytes == 24ull << 30);
-    // for the display alone (ga102_ram_new): the size, the type from the family, the VGA and VBIOS regions
-    g.set(0x625f04, uint32_t(((24576 * kMiB) - 4 * kMiB) >> 8) | 8);
+    // for the display alone (ga102_fb_vidmem_size): the size, the type from the family, the VGA and VBIOS regions
+    g.set(0x625f04, uint32_t(((24576 * kMiB) - 4 * kMiB) >> 8) | 9);
     const VramProbe d = probe_vram_display(g, chip);
     CHECK(d.ok() && d.info.bytes == 24ull << 30 && d.info.type == RamType::Gddr6 && d.info.type_guessed);
     CHECK(d.info.reserved_head == 256 * 1024 && d.info.reserved_tail == 4 * kMiB);
@@ -597,7 +708,7 @@ static void test_vram_garbage() {
     std::mt19937 rng(1234 + int(f));
     for (int iter = 0; iter < 3000; ++iter) {
       FakeGpu g(chip, 0);
-      set_vram_registers(g, f);
+      set_vram_registers(g, chip);
       std::vector<uint32_t> keys;
       for (auto& kv : g.regs) keys.push_back(kv.first);
       std::sort(keys.begin(), keys.end());
@@ -614,7 +725,7 @@ static void test_vram_garbage() {
   FakeGpu g(kepler, 0);
   g.set(0x022438, 0x40); g.set(0x022554, 0);
   CHECK(probe_vram(g, kepler).error == FbError::Garbage);
-  g.set(0x022438, 1); g.set(0x11020c, 0x7FFFFFFF);
+  g.set(0x022438, 1); g.set(0x02243c, 1); g.set(0x11020c, 0x7FFFFFFF);
   CHECK(probe_vram(g, kepler).error == FbError::Garbage);
   g.set(0x11020c, 4);   // 4 MiB: below anything NVIDIA shipped
   CHECK(probe_vram(g, kepler).error == FbError::Garbage);
@@ -757,6 +868,21 @@ static void test_pramin() {
   w.forget();
   CHECK(w.read32(0x300000, &v) && v == 0xABCDEF01);
   CHECK(g.writes_to({0x001700}).size() == before + 1);
+}
+
+static void test_pramin_flush() {
+  const Chip chip = make_chip(Family::Kepler, 0xe4, "GK104");
+  FakeGpu g(chip, 2 * kMiB);
+  StdLock lock;
+  PraminWindow w(g, 2 * kMiB, lock);
+  CHECK(w.flush_writes());
+  const auto flushes = g.writes_to({0x070000});
+  CHECK(flushes.size() == 1 && flushes[0].second == 1);   // g84_bar_flush
+  g.bar_flush_stuck = true;
+  CHECK(!w.flush_writes());
+  struct Ones final : INvRegisters { uint32_t read32(uint32_t) override { return 0xFFFFFFFFu; } void write32(uint32_t, uint32_t) override {} } ones;
+  PraminWindow gone(ones, 2 * kMiB, lock);
+  CHECK(!gone.flush_writes());
 }
 
 // Threads that each work in their own MiB: without the lock, one thread's window move would redirect another's access.
@@ -976,7 +1102,7 @@ static void test_tlb_sequences() {
     NvTlb tlb(g, chip, l);
     CHECK(tlb.invalidate(root, false));
     const auto w = g.writes_to({0x100cb8, 0x100cbc, 0x100cec});
-    CHECK(w.size() == 3 && w[0].second == 0x1230 && w[1] == std::make_pair(0x100cecu, 0u) && w[2].second == 0x85000001u);
+    CHECK(w.size() == 3 && w[0].second == 0x1230 && w[1] == std::make_pair(0x100cecu, 0u) && w[2].second == 0x80000001u);
   }
   {
     const Chip chip = make_chip(Family::Turing, 0x164, "TU104");
@@ -985,7 +1111,9 @@ static void test_tlb_sequences() {
     NvTlb tlb(g, chip, l);
     CHECK(tlb.invalidate(root, true));
     const auto w = g.writes_to({0xb830a0, 0xb830a4, 0x100e68, 0xb830b0});
-    CHECK(w.size() == 4 && w[0].second == 0x1230 && w[1].second == 0 && w[2].second == 0 && w[3].second == 0x85000005u);
+    CHECK(w.size() == 3 && w[0] == std::make_pair(0xb830a0u, 0x1230u) && w[1] == std::make_pair(0xb830a4u, 0u) &&
+          w[2] == std::make_pair(0xb830b0u, 0x80000007u));   // tu102_vmm_flush: a BAR's VMM
+    CHECK(tlb.invalidate(root, false) && g.reg(0xb830b0) == 0x80000001u);
   }
   // An MMU that never reports progress: the invalidate gives up.
   {
@@ -1000,22 +1128,61 @@ static void test_tlb_sequences() {
 }
 
 static void test_fb_init_mmu() {
+  using Writes = std::vector<std::pair<uint32_t, uint32_t>>;
+  FbInitPages pages;
+  pages.sysmem_flush = 0x7654000;
+  pages.fault_write = 0x40000;
+  pages.fault_read = 0x60000;
+  // gf100_fb_init_page: bit 0 is 64 KiB big pages; the flush page is written to 0x100c10 and nowhere else.
   {
     const Chip chip = make_chip(Family::Kepler, 0xe4, "GK104");
     FakeGpu g(chip, 0);
     g.set(0x100c80, 0x1);
-    CHECK(fb_init_mmu(g, chip, 17, 0x7654000));
-    CHECK((g.reg(0x100c80) & 1) == 0 && g.reg(0x100c10) == 0x76540);
-    CHECK(!fb_init_mmu(g, chip, 15, 0));
-    CHECK(!fb_init_mmu(g, chip, 17, 0x1001));
+    CHECK(fb_init_mmu(g, chip, 17, pages));
+    CHECK(g.log.size() == 2 && g.log[0] == std::make_pair(0x100c10u, 0x76540u) && g.log[1].first == 0x100c80 && (g.log[1].second & 1) == 0);
+    CHECK(fb_init_mmu(g, chip, 16, pages) && (g.reg(0x100c80) & 1) == 1);
+    g.log.clear();
+    CHECK(!fb_init_mmu(g, chip, 15, pages));
+    FbInitPages bad;
+    bad.sysmem_flush = 0x1001;
+    CHECK(!fb_init_mmu(g, chip, 17, bad));
+    bad.sysmem_flush = 1ull << 40;   // (more than the register's 32 bits hold: the flush would read someone else's page)
+    CHECK(!fb_init_mmu(g, chip, 17, bad) && g.log.empty());
   }
+  // gm200_fb_init, gm200_fb_init_page.
   {
     const Chip chip = make_chip(Family::Maxwell, 0x124, "GM204");
     FakeGpu g(chip, 0);
-    CHECK(fb_init_mmu(g, chip, 16, 0));
-    CHECK((g.reg(0x100c80) & 0x1801) == 0x1001);
+    CHECK(fb_init_mmu(g, chip, 17, pages));
+    const Writes want = {{0x100c10, 0x76540}, {0x100cc8, 0x400}, {0x100ccc, 0x600}, {0x100cc4, 0x40000}, {0x100c80, 0x00FF9800}};
+    CHECK(g.log == want);
+    g.log.clear();
+    CHECK(!fb_init_mmu(g, chip, 17, FbInitPages{}) && g.log.empty());   // no pages for the faults
+    FbInitPages bad = pages;
+    bad.fault_read = 0x50000;                                           // not aligned to 128 KiB
+    CHECK(!fb_init_mmu(g, chip, 17, bad) && g.log.empty());
   }
-  CHECK(!fb_init_mmu(*std::make_unique<FakeGpu>(make_chip(Family::Ampere, 0x172, "GA102"), 0), make_chip(Family::Ampere, 0x172, "GA102"), 16, 0));
+  // gp102_fb: the remapper off; GP100, Volta, Turing and Ampere copy the four registers (gp100_fb_init_unkn), and Volta on leaves
+  // 0x100c80 alone.
+  {
+    const Chip chip = make_chip(Family::Pascal, 0x134, "GP104");
+    FakeGpu g(chip, 0);
+    g.set(0x100c14, 0xFFFFFFFF);
+    CHECK(fb_init_mmu(g, chip, 17, pages));
+    CHECK(g.reg(0x100c14) == 0xFFFBFFFF && (g.reg(0x100c80) & 0x1800) == 0x1800 && g.writes_to({0x1fac80, 0x1facc4, 0x1facc8, 0x1faccc}).empty());
+  }
+  const struct { Family f; uint32_t chipset; } copies[] = {
+      {Family::Pascal, 0x130}, {Family::Volta, 0x140}, {Family::Turing, 0x164}, {Family::Ampere, 0x172}};
+  for (const auto& c : copies) {
+    const Chip chip = make_chip(c.f, c.chipset, "x");
+    FakeGpu g(chip, 0);
+    CHECK(fb_init_mmu(g, chip, 17, pages));
+    CHECK(g.writes_to({0x100c80}).empty() == (c.f != Family::Pascal) && g.writes_to({0x100c14}).empty() == (c.f != Family::Pascal));
+    CHECK(g.writes_to({0x1fac80}).size() == 1 && g.reg(0x1facc4) == 0x40000 && g.reg(0x1facc8) == 0x400 && g.reg(0x1faccc) == 0x600);
+  }
+  const Chip tesla = make_chip(Family::Tesla, 0x84, "G84"), ada = make_chip(Family::Ada, 0x192, "AD102");
+  FakeGpu g(tesla, 0);
+  CHECK(!fb_init_mmu(g, tesla, 17, pages) && !fb_init_mmu(g, ada, 17, pages) && g.log.empty());
 }
 
 static void test_bar_setup() {
@@ -1050,13 +1217,32 @@ static void test_bar_setup() {
     CHECK(obj.valid() && va && r.bar->bar2().map(*va, obj, 0, 65536) && r.bar->bar2().flush());
     r.bar2ap->write32(*va + 0x44, 0xC0FFEE);
     CHECK(r.gpu.v32(obj.gpu_address + 0x44) == 0xC0FFEE);
+    // The tables are flushed before the first bind; without a status register each bind is followed by two flushes (gf100_bar_bar1_wait).
+    {
+      const auto seq = r.gpu.writes_to({c.bar1, c.bar2, 0x070000});
+      std::string order;
+      for (const auto& x : seq) order += x.first == 0x070000 ? 'f' : x.first == c.bar2 ? '2' : '1';
+      CHECK(order.find('2') > 0 && order.find(c.wait ? "f21" : "f2ff1ff") != std::string::npos);
+    }
+    const size_t flushes = r.gpu.writes_to({0x070000}).size();
     CHECK(r.bar->flush_writes());
-    CHECK(r.gpu.writes_to({0x070000}).size() == 1);
+    CHECK(r.gpu.writes_to({0x070000}).size() == flushes + 1);
     CHECK(r.gpu.invalidates >= 1);
     r.pmem->release(obj);
     r.bar->fini();
     CHECK((r.gpu.reg(c.bar1) & 0x80000000u) == 0 && (r.gpu.reg(c.bar2) & 0x80000000u) == 0);
     CHECK(r.gpu.clean());
+  }
+  // A write path that never drains: nothing is bound. A bind that never finishes: both BARs are off again.
+  {
+    const Chip chip = make_chip(Family::Pascal, 0x134, "GP104");
+    Rig r(chip);
+    r.gpu.bar_flush_stuck = true;
+    CHECK(r.bar->init(256 * kMiB, 32 * kMiB, kMiB) == BarStatus::Timeout && r.gpu.writes_to({0x001704, 0x001714}).empty());
+    Rig b(chip);
+    b.gpu.bar_bind_stuck = true;
+    CHECK(b.bar->init(256 * kMiB, 32 * kMiB, kMiB) == BarStatus::Timeout && !b.bar->ready());
+    CHECK((b.gpu.reg(0x001704) & 0x80000000u) == 0 && (b.gpu.reg(0x001714) & 0x80000000u) == 0 && !b.gpu.writes_to({0x001714}).empty());
   }
   // Tesla's BARs are DMA objects: not done here, refused.
   const Chip tesla = make_chip(Family::Tesla, 0x84, "G84");
@@ -1158,6 +1344,15 @@ static void test_channel_and_copy(Family family, uint32_t chipset, const char* n
   Rig r(chip);
   CHECK(r.probe.ok());
   CHECK(r.bring_up());
+  // The PBDMAs (gf100/gk104/gk208_runq_init, gk104/tu102_fifo_init_pbdmas); three of them in the model.
+  for (uint32_t i = 0; i < 3; ++i) {
+    const uint32_t q = 0x040000 + i * 0x2000;
+    CHECK(r.gpu.reg(q + 0x108) == 0xffffffff && r.gpu.reg(q + 0x10c) == 0xfffffeff && r.gpu.reg(q + 0x148) == 0xffffffff &&
+          r.gpu.reg(q + 0x14c) == 0xffffffff && r.gpu.reg(q + 0x12c) == (chipset >= 0x106 ? 0x000f4240u : 0u));
+  }
+  CHECK(r.gpu.writes_to({0x046108}).empty());
+  if (family == Family::Turing) CHECK((r.gpu.reg(0xb65000) & 0x80000000u) && r.gpu.writes_to({0x000204, 0x002a04}).empty());
+  else CHECK(r.gpu.reg(0x000204) == 7 && r.gpu.reg(0x002a04) == 0xbfffffff && r.gpu.writes_to({0xb65000}).empty());
   if (family < Family::Volta) CHECK(r.gpu.reg(0x002254) == (0x10000000u | uint32_t(kMiB >> 12)));   // USERD right after BAR1's linear MiB
   CHECK((r.gpu.reg(0x000200) & 0x100) != 0);
   const Optional<TopEngine> ce_engine = find_copy_engine(r.fifo->topology(), 0);
@@ -1181,6 +1376,11 @@ static void test_channel_and_copy(Family family, uint32_t chipset, const char* n
   CHECK(word(0x84) == 0x20400000 && word(0x94) == 0x30000001 && word(0xe8) == ch->id());
   if (family < Family::Volta) CHECK(word(0x9c) == 0x100 && word(0xac) == 0x1f && word(0xb8) == 0xf8000000 && word(0xfc) == 0x10000010);
   else CHECK(word(0xf4) == 0x1000 && word(0x2a0) == word(0x200) && word(0x298) == 1);
+  if (family >= Family::Volta) {   // gv100_ectx_ce_bind: the copy engine's fault buffer, mapped in the channel's VMM
+    const auto buffer = vmm.translate(uint64_t(word(0x220)) | uint64_t(word(0x224)) << 32);
+    CHECK((word(0xac) & 0x00020000) && buffer && buffer->target == MemoryTarget::Vram);
+  }
+  if (family == Family::Kepler) CHECK(r.gpu.chan_runlist[0] == 2);   // gk104_chan_bind
   CHECK((uint64_t(word(0x200)) & ~0xFFFull) == vmm.root().gpu_address);
   CHECK(r.gpu.reg(0x800000) == (0x80000000u | uint32_t(inst.gpu_address >> 12)) && r.gpu.chan_enabled[0]);
   CHECK(r.gpu.runlist_channels[2].count(0) == 1);
@@ -1204,7 +1404,7 @@ static void test_channel_and_copy(Family family, uint32_t chipset, const char* n
   CHECK(vmm.flush());
 
   NvCopyEngine ce(*ch, *r.mem, chip);
-  CHECK(ce.class_id() == copy_engine_class(chip));
+  CHECK(ce.class_id() == r.gpu.copy_class());
   CHECK(ce.copy(dst_va, src_va, 64, sem_va, 1) == CeStatus::BadArgument);   // not bound yet
   CHECK(ce.bind() == CeStatus::Ok);
   CHECK(ce.copy(dst_va, src_va, kBytes, sem_va, 0x1001) == CeStatus::Ok);
@@ -1230,7 +1430,8 @@ static void test_channel_and_copy(Family family, uint32_t chipset, const char* n
   CHECK(ce.wait(sem, 0, 0x2000 + 1499) == CeStatus::Ok);
   CHECK(ch->wait_idle() == FifoStatus::Ok && ch->gp_get() == ch->gp_put());
   CHECK(r.gpu.launches == 1503);
-  if (family >= Family::Volta) CHECK(r.gpu.doorbells == 1504);   // one per submission, bind included
+  // one per submission, bind included, and Turing's at the channel's start (tu102_chan_start)
+  if (family >= Family::Volta) CHECK(r.gpu.doorbells == (family == Family::Turing ? 1505u : 1504u));
   // A second channel shares the runlist.
   NvChannel* ch2 = nullptr;
   CHECK(r.fifo->create_channel(vmm, 2, &ch2) == FifoStatus::Ok && ch2 && ch2->id() == 1);
@@ -1331,6 +1532,7 @@ int main() {
   test_allocator();
   test_allocator_threads();
   test_pramin();
+  test_pramin_flush();
   test_pramin_threads();
   test_entry_encodings();
   test_vmm_gp100();

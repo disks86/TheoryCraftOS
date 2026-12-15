@@ -23,33 +23,50 @@ namespace nv {
 
 namespace {
 
-// ---- Registers (BAR0) and layouts, from memory of nouveau's fifo/gk104.c, gk110.c, gv100.c, tu102.c, top/gk104.c. ----
-//   0x000200            PMC_ENABLE: bit 8 PFIFO; Kepler CE0 bit 6, CE1 bit 7 (else the PTOP reset bit)        confident (bit 8), fairly sure (CE)
-//   0x000204            PBDMA enable mask (write all ones, read back which exist)                             confident
-//   0x002100 / 0x002140 PFIFO interrupt status (write 1s to ack) / enable (left 0: completion is polled)       confident
-//   0x002254            Kepler..Pascal: 0x10000000 | BAR1 offset of the USERD block >> 12                      confident
-//   0x002270 / 0x002274 runlist submit: (target << 28) | address >> 12, then runlist << 20 | entries          confident
-//   0x002284 + rl * 8   bit 20 set while the runlist update is pending                                         confident
-//   0x002b00 + rl*0x10  Turing: runlist address low / +4 high / +8 entries; +0xc bit 15 pending               fairly sure
-//   0x002634            preempt: channel id (Kepler..Pascal) or 0x01000000 | TSG id (Volta+); bit 20 pending   confident
-//   0x022700 + i * 4    PTOP, 64 entries (decoded in read_topology)                                            fairly sure
-//   0x800000 + id * 8   channel instance: 0x80000000 | instance >> 12 (target bits 29:28, VRAM 0)             confident
-//   0x800004 + id * 8   channel control: write bit 10 to enable, bit 11 to disable                            confident
-//   0x810090            Volta+: usermode doorbell, written with the channel's token (its id before Ampere)    confident (Turing), fairly sure (Volta)
-//   USERD + 0x88 / 0x8c GP_GET / GP_PUT                                                                       confident
-//   GPFIFO entry        word 0: address bits 31:2; word 1: address bits 39:32 | length in words << 10         confident
-//   runlist entry gk104 8 bytes: channel id, 0                                                                confident
-//   runlist gv100       TSG: (128 << 24) | (3 << 16) | 1, channel count, TSG id, 0;
-//                       channel: USERD low | runqueue << 1, USERD high, id | instance low, instance high     fairly sure
-//   RAMFC               the words in write_ramfc                                                              fairly sure (gk104), less sure (gv100)
+// ---- Registers (BAR0) and layouts, checked against nouveau in Linux 7.2 (the functions named). ----
+//   0x000200            PMC_ENABLE: bit 8 PFIFO (gk104_mc_reset); Kepler CE0 bit 6, CE1 bit 7 (else the PTOP reset bit). nouveau writes all
+//                       ones here at start (nv50_mc_init); this driver switches on only what it uses. The two Kepler CE bits are from memory:
+//                       nouveau takes them from PTOP, as this does when PTOP has them.
+//   0x000204            PBDMA enable mask (Kepler, GM107: write all ones, read back which exist: gf100_fifo_runq_nr)
+//   0x002004            GM20x on: bits 7:0 the number of PBDMAs (gm200_fifo_runq_nr)
+//   0x002a04            |= 0xbfffffff after the PBDMA mask (gk104_fifo_init_pbdmas, to Volta)
+//   0xb65000            |= 0x80000000 in place of both on Turing (tu102_fifo_init_pbdmas)
+//   0x040000 + n*0x2000 a PBDMA: +0x13c bits 28 and 8 off, +0x108 = all ones, +0x10c = 0xfffffeff (gf100_runq_init), +0x148 and +0x14c = all
+//                       ones (gk104_runq_init), from GK208 on +0x12c = 0x000f4240 (gk208_runq_init). +0x10c and +0x14c enable the PBDMA's
+//                       interrupts towards PFIFO, which passes none on (0x002140 = 0)
+//   0x002100 / 0x002140 PFIFO interrupt status (write 1s to ack) / enable (left 0: completion is polled; nouveau writes 0x7fffffff)
+//   0x002254            Kepler..Pascal: 0x10000000 | BAR1 offset of the USERD block >> 12 (gk104_fifo_init)
+//   0x002270 / 0x002274 runlist submit: (target << 28) | address >> 12, then runlist << 20 | entries (gk104_runl_commit)
+//   0x002284 + rl * 8   bit 20 set while the runlist update is pending (gk104_runl_pending)
+//   0x002b00 + rl*0x10  Turing: runlist address low / +4 high / +8 entries; +0xc bit 15 pending (tu102_runl_commit, tu102_runl_pending)
+//   0x002634            preempt: channel id (gf100_chan_preempt) or 0x01000000 | TSG id (Volta+: gk110_cgrp_preempt); bit 20 pending
+//   0x022700 + i * 4    PTOP, 64 entries (gk104_top_parse; decoded in read_topology)
+//   0x800000 + id * 8   channel instance: 0x80000000 | instance >> 12 (target bits 29:28, VRAM 0) (gk104_chan_bind_inst)
+//   0x800004 + id * 8   channel control: bit 10 to enable, bit 11 to disable (gk104_chan_start, _stop); Kepler: bits 19:16 the runlist the
+//                       channel is on, set before the instance (gk104_chan_bind)
+//   0x810090            Volta: usermode doorbell, written with the channel id (gv100_vfn: the usermode registers are at 0x810000)
+//   0xbb0090            Turing: the same at tu102_vfn's 0xbb0000, written with runlist << 16 | channel id (tu102_chan_doorbell_handle),
+//                       once more when the channel is enabled (tu102_chan_start)
+//   USERD + 0x88 / 0x8c GP_GET / GP_PUT (nvif_chan506f_gpfifo_read_get, _kick)
+//   GPFIFO entry        word 0: address bits 31:2; word 1: address bits 39:32 | length in words << 10 (nvif_chan506f_gpfifo_push)
+//   runlist entry       Kepler: channel id, 0 (gk104_runl_insert_chan); Maxwell, GP10x: channel id, instance >> 12 (gm107_runl_insert_chan,
+//                       gp100_runl_insert_chan; bits 15:14 the runqueue: 0)
+//   runlist gv100       TSG: (128 << 24) | (3 << 16) | 1, channel count, TSG id, 0 (gv100_runl_insert_cgrp);
+//                       channel: USERD low | runqueue << 1, USERD high, id | instance low, instance high (gv100_runl_insert_chan)
+//   RAMFC               the words in write_ramfc (gk104_chan_ramfc_write, gv100_chan_ramfc_write)
+//   Volta+ instance     0x220/0x224 the VA of a buffer the copy engine saves its methods in on a fault, 0x0ac bit 17 turns it on
+//                       (gv100_ectx_ce_bind); its size from 0x104028 (gv100_ce_cclass_bind)
 constexpr uint32_t kPmcEnableReg = 0x000200, kPbdmaEnable = 0x000204;
+constexpr uint32_t kPbdmaCount = 0x002004, kPbdmaUnknown = 0x002a04, kTuPbdmaEnable = 0xb65000;
+constexpr uint32_t kPbdma = 0x040000, kPbdmaStride = 0x2000, kMaxPbdmas = 32;
 constexpr uint32_t kFifoIntr = 0x002100, kFifoIntrEn = 0x002140, kUserdBar = 0x002254;
 constexpr uint32_t kRunlistBase = 0x002270, kRunlistSubmit = 0x002274, kRunlistPending = 0x002284;
 constexpr uint32_t kTuRunlist = 0x002b00;
 constexpr uint32_t kPreempt = 0x002634;
 constexpr uint32_t kTop = 0x022700;
 constexpr uint32_t kChanInst = 0x800000, kChanCtrl = 0x800004;
-constexpr uint32_t kDoorbell = 0x810090;
+constexpr uint32_t kGvDoorbell = 0x810090, kTuDoorbell = 0xbb0090;
+constexpr uint32_t kCePceMap = 0x104028;
 
 }  // namespace
 
@@ -168,10 +185,7 @@ FifoStatus NvFifo::init() {
     else if (chip_.family == Family::Kepler && ce->instance < 2) enable |= 1u << (6 + ce->instance);
   }
   regs_.mask(kPmcEnableReg, enable, enable);
-  regs_.write32(kPbdmaEnable, 0xFFFFFFFFu);
-  const uint32_t pbdmas = regs_.read32(kPbdmaEnable);
-  if (pbdmas == 0 || pbdmas == 0xFFFFFFFFu) return FifoStatus::NoEngine;
-  regs_.write32(kPbdmaEnable, pbdmas);
+  if (!init_pbdmas()) [[unlikely]] return FifoStatus::NoEngine;
   regs_.write32(kFifoIntr, 0xFFFFFFFFu);
   regs_.write32(kFifoIntrEn, 0);
 
@@ -189,6 +203,40 @@ FifoStatus NvFifo::init() {
   return FifoStatus::Ok;
 }
 
+bool NvFifo::init_pbdmas() {
+  uint32_t count;
+  if (chip_.chipset >= 0x120) {
+    const uint32_t raw = regs_.read32(kPbdmaCount);
+    if (raw == 0xFFFFFFFFu) [[unlikely]] return false;
+    count = raw & 0xFF;
+  } else {
+    const uint32_t before = regs_.read32(kPbdmaEnable);
+    regs_.write32(kPbdmaEnable, 0xFFFFFFFFu);
+    const uint32_t present = regs_.read32(kPbdmaEnable);
+    regs_.write32(kPbdmaEnable, before);
+    if (present == 0xFFFFFFFFu) [[unlikely]] return false;
+    count = static_cast<uint32_t>(__builtin_popcount(present));
+  }
+  if (count == 0 || count > kMaxPbdmas) [[unlikely]] return false;
+  if (chip_.family >= Family::Turing) {
+    regs_.mask(kTuPbdmaEnable, 0x80000000u, 0x80000000u);
+  } else {
+    regs_.write32(kPbdmaEnable, static_cast<uint32_t>((uint64_t{1} << count) - 1));
+    regs_.mask(kPbdmaUnknown, 0xBFFFFFFFu, 0xBFFFFFFFu);
+  }
+  const bool gk208 = chip_.chipset >= 0x106;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t base = kPbdma + i * kPbdmaStride;
+    regs_.mask(base + 0x13c, 0x10000100, 0);
+    regs_.write32(base + 0x108, 0xFFFFFFFFu);
+    regs_.write32(base + 0x10c, 0xFFFFFEFFu);
+    regs_.write32(base + 0x148, 0xFFFFFFFFu);
+    regs_.write32(base + 0x14c, 0xFFFFFFFFu);
+    if (gk208) regs_.write32(base + 0x12c, 0x000F4240);
+  }
+  return true;
+}
+
 FifoStatus NvFifo::write_ramfc(NvChannel& ch) {
   const uint64_t userd = ch.userd_address();
   const uint32_t limit2 = 9;  // log2(kGpfifoEntries)
@@ -197,7 +245,7 @@ FifoStatus NvFifo::write_ramfc(NvChannel& ch) {
   const uint32_t glo = static_cast<uint32_t>(ch.gpfifo_va_), ghi = static_cast<uint32_t>(ch.gpfifo_va_ >> 32) | limit2 << 16;
   const Word kepler[] = {
       {0x08, ulo}, {0x0c, uhi}, {0x10, 0x0000face}, {0x30, 0xfffff902}, {0x48, glo}, {0x4c, ghi}, {0x84, 0x20400000},
-      {0x94, 0x30000001}, {0x9c, 0x00000100}, {0xac, 0x0000001f}, {0xe8, ch.id_}, {0xb8, 0xf8000000}, {0xf8, 0x10003080},
+      {0x94, 0x30000001}, {0x9c, 0x00000100}, {0xac, 0x0000001f}, {0xe4, 0x00000000}, {0xe8, ch.id_}, {0xb8, 0xf8000000}, {0xf8, 0x10003080},
       {0xfc, 0x10000010},
   };
   const Word volta[] = {
@@ -207,6 +255,11 @@ FifoStatus NvFifo::write_ramfc(NvChannel& ch) {
   const ArrayView<const Word> words = uses_doorbell() ? ArrayView<const Word>(volta) : ArrayView<const Word>(kepler);
   for (const Word& w : words)
     if (!memory_.write32(ch.inst_, w.offset, w.value)) [[unlikely]] return FifoStatus::NoMemory;
+  if (ch.ce_fault_va_) {
+    if (!memory_.write32(ch.inst_, 0x220, static_cast<uint32_t>(ch.ce_fault_va_)) ||
+        !memory_.write32(ch.inst_, 0x224, static_cast<uint32_t>(ch.ce_fault_va_ >> 32)) || !memory_.write32(ch.inst_, 0x0ac, 0x00020000)) [[unlikely]]
+      return FifoStatus::NoMemory;
+  }
   return FifoStatus::Ok;
 }
 
@@ -233,7 +286,8 @@ FifoStatus NvFifo::update_runlist(uint32_t runlist) {
       offset += 32;
       count += 2;
     } else {
-      ok = memory_.write32(buffer, offset, ch.id_) && memory_.write32(buffer, offset + 4, 0);
+      const uint32_t inst = chip_.family >= Family::Maxwell ? static_cast<uint32_t>(ch.inst_.gpu_address >> 12) : 0;
+      ok = memory_.write32(buffer, offset, ch.id_) && memory_.write32(buffer, offset + 4, inst);
       offset += 8;
       count += 1;
     }
@@ -279,7 +333,9 @@ FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out)
     memory_.release(ch.inst_);
     memory_.release(ch.gpfifo_);
     memory_.release(ch.push_);
-    ch.gpfifo_va_ = ch.push_va_ = 0;
+    if (ch.ce_fault_va_) { (void)vmm.unmap(ch.ce_fault_va_, ch.ce_fault_.bytes); (void)vmm.free_va(ch.ce_fault_va_); }
+    memory_.release(ch.ce_fault_);
+    ch.gpfifo_va_ = ch.push_va_ = ch.ce_fault_va_ = 0;
     ch.vmm_ = nullptr;
     return status;
   };
@@ -294,6 +350,16 @@ FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out)
   if (!gva || !pva) [[unlikely]] return fail(FifoStatus::NoMemory);
   if (!vmm.map(ch.gpfifo_va_, ch.gpfifo_, 0, ch.gpfifo_.bytes) || !vmm.map(ch.push_va_, ch.push_, 0, ch.push_.bytes)) [[unlikely]]
     return fail(FifoStatus::NoMemory);
+  if (uses_tsg()) {
+    const uint32_t pces = regs_.read32(kCePceMap);
+    const uint64_t bytes = (uint64_t(__builtin_popcount(pces)) * 1755 + 270 + 0xFFF) & ~uint64_t{0xFFF};
+    ch.ce_fault_ = memory_.allocate(MemoryTarget::Vram, bytes, 0x1000);
+    if (!ch.ce_fault_.valid()) [[unlikely]] return fail(FifoStatus::NoMemory);
+    const Optional<uint64_t> va = vmm.allocate_va(ch.ce_fault_.bytes, 0x1000);
+    if (!va) [[unlikely]] return fail(FifoStatus::NoMemory);
+    ch.ce_fault_va_ = *va;
+    if (!vmm.map(*va, ch.ce_fault_, 0, ch.ce_fault_.bytes)) [[unlikely]] return fail(FifoStatus::NoMemory);
+  }
   if (!vmm.flush()) return fail(FifoStatus::Timeout);
   for (uint32_t off = 0; off < kUserdStride; off += 4)
     if (!memory_.write32(userd_, ch.id_ * kUserdStride + off, 0)) [[unlikely]] return fail(FifoStatus::NoMemory);
@@ -302,14 +368,19 @@ FifoStatus NvFifo::create_channel(NvVmm& vmm, uint32_t runlist, NvChannel** out)
   memory_.flush(ch.inst_);
   memory_.flush(userd_);
 
+  // nvkm_uchan_init's order: bind, enable, then onto the runlist.
+  if (chip_.family == Family::Kepler) regs_.mask(kChanCtrl + ch.id_ * 8, 0x000F0000, runlist << 16);
   regs_.write32(kChanInst + ch.id_ * 8, 0x80000000u | static_cast<uint32_t>(ch.inst_.gpu_address >> 12));
+  regs_.mask(kChanCtrl + ch.id_ * 8, 0x00000400, 0x00000400);
+  if (chip_.family == Family::Turing) ring_doorbell(ch);
   ch.active_ = true;
   if (const FifoStatus s = update_runlist(runlist); s != FifoStatus::Ok) [[unlikely]] {
+    regs_.mask(kChanCtrl + ch.id_ * 8, 0x00000800, 0x00000800);
     ch.active_ = false;
     regs_.write32(kChanInst + ch.id_ * 8, 0);
-    return fail(s);
+    // The host may have taken the runlist all the same and still read the channel's memory: keep it, as destroy_channel does.
+    return s == FifoStatus::Timeout ? s : fail(s);
   }
-  regs_.mask(kChanCtrl + ch.id_ * 8, 0x00000400, 0x00000400);
   *out = &ch;
   return FifoStatus::Ok;
 }
@@ -337,13 +408,23 @@ FifoStatus NvFifo::destroy_channel(NvChannel& ch) {
   (void)vmm.unmap(ch.push_va_, ch.push_.bytes);
   (void)vmm.free_va(ch.gpfifo_va_);
   (void)vmm.free_va(ch.push_va_);
+  if (ch.ce_fault_va_) {
+    (void)vmm.unmap(ch.ce_fault_va_, ch.ce_fault_.bytes);
+    (void)vmm.free_va(ch.ce_fault_va_);
+  }
   (void)vmm.flush();
   memory_.release(ch.inst_);
   memory_.release(ch.gpfifo_);
   memory_.release(ch.push_);
-  ch.gpfifo_va_ = ch.push_va_ = 0;
+  memory_.release(ch.ce_fault_);
+  ch.gpfifo_va_ = ch.push_va_ = ch.ce_fault_va_ = 0;
   ch.vmm_ = nullptr;
   return FifoStatus::Ok;
+}
+
+void NvFifo::ring_doorbell(const NvChannel& ch) {
+  if (chip_.family >= Family::Turing) regs_.write32(kTuDoorbell, ch.runlist_ << 16 | ch.id_);
+  else regs_.write32(kGvDoorbell, ch.id_);
 }
 
 bool NvFifo::write_gp_put(NvChannel& ch) {
@@ -354,7 +435,7 @@ bool NvFifo::write_gp_put(NvChannel& ch) {
   }
   if (!memory_.write32(userd_, off, ch.gp_put_)) return false;
   memory_.flush(userd_);
-  regs_.write32(kDoorbell, ch.id_);
+  ring_doorbell(ch);
   return true;
 }
 

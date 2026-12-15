@@ -18,23 +18,29 @@
 
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvGpio.hpp"
 
-// After nouveau nvkm/subdev/gpio (MIT license), written from memory of it: no register here was checked against the source or hardware.
+// After nouveau nvkm/subdev/gpio (MIT license). Registers, bits, order of the writes and the implementation of each chip were checked against
+// nouveau in Linux 7.2 ({nv50,g94,gf119,gk104,ga102}_gpio_{drive,sense,intr_stat,intr_mask}, {nv50,gf119,ga102}_gpio_reset, nvkm_gpio_{find,get,set} and the device table);
+// none of it was run on hardware.
 
 namespace hardware {
 namespace nv {
 
 namespace {
 
-// ---- The registers, all in one place. Every value is as remembered from nouveau; the ones marked (?) are the least certain. ----
+// ---- The registers, all in one place. ----
 // Nv50 / G94: four bits per line, eight lines per register: bit 0 the output level, bit 1 the "not driven" (input) bit, bit 2 the sensed level.
 constexpr uint32_t kNv50LineRegs[4] = {0x00e104, 0x00e108, 0x00e280, 0x00e284};
 constexpr uint32_t kNv50Sense = 0x4;
 // Gf119 / Gk104: one register per line; bit 12 the output level, bit 13 "not driven", bit 14 the sensed level.
 constexpr uint32_t kGf119LineBase = 0x00d610;
-constexpr uint32_t kGf119Update = 0x00d604;          // bit 0 written after a change ("update?" in nouveau too)
-// Ga102: the same layout as Gf119, moved (?), and nouveau still writes the Gf119 update register (?).
+constexpr uint32_t kGf119Update = 0x00d604;          // bit 0 set after a change
+// Ga102: the same layout as Gf119, moved; the update register is still Gf119's (ga102_gpio_drive).
 constexpr uint32_t kGa102LineBase = 0x021200;
 constexpr uint32_t kGf119Out = 1u << 12, kGf119Input = 1u << 13, kGf119SenseBit = 1u << 14;
+// The function selects (the reset functions). Nv50 / G94: for lines 0..15 and 16..31, two bits per line, at bit n and bit n + 16. Later: the low byte of the line's own
+// register, and for a line fed from outside the select of that input (SOR ports, fan sense, ...), which takes the line number in its low byte.
+constexpr uint32_t kNv50FunctionRegs[2] = {0x00e100, 0x00e28c};
+constexpr uint32_t kGf119InputSelectBase = 0x00d740;
 // The interrupt registers: status (write 1 to clear) and enable, for lines 0..15 (bits 15:0 high, 31:16 low) and 16..31.
 struct IntrRegs {
   uint32_t stat0, en0, stat1, en1;   // stat1 == 0: only the first pair (Nv50)
@@ -42,7 +48,7 @@ struct IntrRegs {
 constexpr IntrRegs kNv50Intr = {0x00e054, 0x00e050, 0, 0};
 constexpr IntrRegs kG94Intr = {0x00e054, 0x00e050, 0x00e074, 0x00e070};
 constexpr IntrRegs kGk104Intr = {0x00dc00, 0x00dc08, 0x00dc80, 0x00dc88};
-constexpr IntrRegs kGa102Intr = {0x021640, 0x021648, 0x02164c, 0x021654};   // (?)
+constexpr IntrRegs kGa102Intr = {0x021640, 0x021648, 0x02164c, 0x021654};
 
 const IntrRegs* intr_regs(NvGpio::Variant v) {
   switch (v) {
@@ -59,8 +65,7 @@ const IntrRegs* intr_regs(NvGpio::Variant v) {
 NvGpio::Variant NvGpio::variant_for(const Chip& chip) {
   switch (chip.family) {
     case Family::Tesla:
-      // nouveau: G80, G84, G86, G92 and GT200 (0xa0) have nv50_gpio, G94 and later g94_gpio (GT200's is the least certain)
-      return chip.chipset < 0x94 || chip.chipset == 0xa0 ? Variant::Nv50 : Variant::G94;
+      return chip.chipset < 0x94 ? Variant::Nv50 : Variant::G94;   // (GT200, 0xa0, has g94_gpio although its I2C is nv50's)
     case Family::Fermi:
       return chip.chipset >= 0xd0 ? Variant::Gf119 : Variant::G94;   // GF117/GF119 vs GF100..GF110
     case Family::Kepler: case Family::Maxwell: case Family::Pascal: case Family::Volta: case Family::Turing:
@@ -68,7 +73,7 @@ NvGpio::Variant NvGpio::variant_for(const Chip& chip) {
     case Family::Ampere:
       return chip.chipset == 0x170 ? Variant::Gk104 : Variant::Ga102;   // GA100 kept gk104_gpio
     case Family::Hopper: case Family::Ada: case Family::Blackwell:
-      return Variant::Ga102;   // (?) nouveau drives these through the GSP; the registers are assumed to be GA102's
+      return Variant::None;   // the GSP's: nouveau has no GPIO registers for them, and a guessed write could switch a power line
     default:
       return Variant::None;
   }
@@ -143,6 +148,31 @@ bool NvGpio::set(uint8_t function, bool on, uint8_t line) {
   if (!e) return false;
   const uint8_t log = on ? e->log1 : e->log0;
   return drive(e->line, (log & 2) != 0, (log & 1) != 0);
+}
+
+bool NvGpio::reset(uint8_t function) {
+  if (variant_ == Variant::None) return false;
+  const bool four_bits = variant_ == Variant::Nv50 || variant_ == Variant::G94;
+  const uint32_t line_base = variant_ == Variant::Ga102 ? kGa102LineBase : kGf119LineBase;
+  const uint32_t count = board_.gpio_count < BoardInfo::kMaxGpio ? board_.gpio_count : BoardInfo::kMaxGpio;
+  bool any = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    const GpioEntry& e = board_.gpio[i];
+    if (e.raw == 0 || e.function == gpio_function::kUnused || (function != 0xff && e.function != function)) continue;
+    const bool on = (e.raw >> (four_bits ? 24 : 7) & 1) != 0;
+    if (!set(e.function, on, e.line)) continue;                 // (a line the chip does not have)
+    any = true;
+    if (four_bits) {
+      const uint32_t shift = e.line & 0xf;
+      const uint32_t select = (e.raw >> 25 & 1) | (e.raw >> 26 & 1) << 16;
+      regs_.mask(kNv50FunctionRegs[e.line >> 4 & 1], 0x10001u << shift, select << shift);
+      continue;
+    }
+    regs_.mask(line_base + uint32_t{e.line} * 4, 0xff, e.raw >> 16 & 0xff);
+    const uint32_t input = e.raw >> 24 & 0x1f;                  // (one based, 0: none)
+    if (input) regs_.mask(kGf119InputSelectBase + (input - 1) * 4, 0xff, e.line);
+  }
+  return any;
 }
 
 NvGpio::Changes NvGpio::poll_interrupts() {

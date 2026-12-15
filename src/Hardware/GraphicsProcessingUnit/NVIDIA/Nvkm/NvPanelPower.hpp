@@ -24,15 +24,16 @@
 //     aux_pwr_pu). A board without the function has the panel's power on another path (the VBIOS's scripts, the embedded controller): the
 //     waits are made anyway, as nouveau does.
 //   - Waits: the panel's VBIOS table would give them; it is not read here, so the fallbacks are the upper limits of the specifications, as
-//     Linux's intel_pps.c uses them when the VBT has none: eDP (eDP 1.4 table "panel power sequence timing parameters") T1+T3 210 ms, T8
+//     Linux's intel_pps.c uses them when the VBT has none: eDP (eDP 1.4 table "panel power sequence timing parameters") T8
 //     50 ms, T9 50 ms, T10 500 ms, T11+T12 510 ms; LVDS (SPWG) T1+T2 60 ms, backlight 200 ms either way, T5 50 ms, the power cycle 510 ms.
-//     nouveau waits 300 ms after an eDP panel's power regardless ("some laptop panels having a significant resume delay").
+//     After an eDP panel's power (T1+T3, 210 ms at most) 300 ms are waited, always, as nouveau does (nvkm_dp_enable, checked in Linux 7.2:
+//     GPIO function 0x01, parameter 0xff, read first; msleep(300) whether it was on or not). nouveau has no waits for the other steps.
 //   - Power cycle: a panel switched off must stay off T11+T12 before it comes on again: with a clock (`now_us`) the rest of that time is
 //     waited, without one the whole of it whenever this object switched the panel off before.
 //   - Backlight: the SOR's PWM (nouveau_backlight.c, nva3_set_intensity: NV50_PDISP_SOR_PWM_DIV 0x61c080 and _CTL 0x61c084 + sor * 0x800,
 //     the level written with bit 31 (NEW) and bit 30): the level the panel had (or full, the divider, when it had none) on, 0 off. A divider
 //     reading 0 means the panel's backlight is not on the SOR's PWM (an eDP panel driven through DPCD, or the embedded controller): nothing is
-//     written. [S]: the register layout is nouveau's, not checked on hardware.
+//     written. Checked against nouveau in Linux 7.2: gt215_sor_bl_get / gt215_sor_bl_set, the functions of every SOR from GF119 to GA102.
 #pragma once
 #include <stdint.h>
 #include "Hardware/GraphicsProcessingUnit/NVIDIA/Nvkm/NvDisplayMode.hpp"
@@ -42,7 +43,7 @@ namespace hardware {
 namespace nv {
 
 struct PanelPowerTimings {
-  uint32_t power_up_ms = 210;       // eDP T1+T3 (LVDS T1+T2): power on until the panel answers on AUX / takes data
+  uint32_t power_up_ms = 300;       // eDP T1+T3 (210 ms at most) as nouveau waits it (LVDS T1+T2): power on until the panel answers on AUX / takes data
   uint32_t backlight_on_ms = 50;    // eDP T8 (LVDS T5): valid video until the backlight goes on
   uint32_t backlight_off_ms = 50;   // eDP T9 (LVDS T6): backlight off until the video stops
   uint32_t power_down_ms = 500;     // eDP T10 (LVDS T3): the video stopped until the power goes
@@ -51,9 +52,9 @@ struct PanelPowerTimings {
   static PanelPowerTimings lvds() { return PanelPowerTimings{60, 200, 200, 50, 510}; }
 };
 
-// SOR backlight PWM registers (nouveau nv50_display.h NV50_PDISP_SOR_PWM_*), + sor * kSorStride.
-constexpr uint32_t kSorPwmDiv = 0x61c080, kSorPwmCtl = 0x61c084;   // [S]
-constexpr uint32_t kSorPwmCtlNew = 0x80000000, kSorPwmCtlUnk = 0x40000000, kSorPwmCtlValue = 0x00ffffff;   // [S]
+// SOR backlight PWM registers, + sor * kSorStride (gt215_sor_bl_get, gt215_sor_bl_set).
+constexpr uint32_t kSorPwmDiv = 0x61c080, kSorPwmCtl = 0x61c084;
+constexpr uint32_t kSorPwmCtlNew = 0x80000000, kSorPwmCtlUnk = 0x40000000, kSorPwmCtlValue = 0x00ffffff;
 
 // INvGpio over the board's GPIO table (NvGpio: nvkm_gpio_set / nvkm_gpio_get by function).
 class NvBoardGpio final : public INvGpio {
