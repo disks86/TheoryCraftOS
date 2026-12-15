@@ -413,6 +413,12 @@ add_executable(BOOTX64
   src/Hardware/Bus/Rtsx/RtsxDriver.cpp
   src/FileSystemDemo.cpp
   src/SystemFileSystem.cpp
+  src/Hardware/StorageDevice/BootPartition.cpp
+  src/Install/DiskLayout.cpp
+  src/Install/Fat32Format.cpp
+  src/Install/DiskInstaller.cpp
+  src/Install/EfiBootOption.cpp
+  src/SystemInstall.cpp
   src/Hardware/StorageDevice/Partition/PartitionScanner.cpp
   src/AsyncDemo.cpp
   src/Async/Executor.cpp
@@ -842,6 +848,7 @@ add_executable(BOOTX64
   src/Desktop/Shell.cpp
   src/Desktop/Terminal.cpp
   src/Desktop/Calculator.cpp
+  src/Desktop/SystemInstaller.cpp
   src/Desktop/VideoViewer.cpp
   src/Desktop/Calendar.cpp
   src/Desktop/CalendarStore.cpp
@@ -934,6 +941,7 @@ add_executable(BOOTX64
   src/Gui/InputPump.cpp
   src/Gui/Controls/Panel.cpp
   src/Gui/Controls/Label.cpp
+  src/Gui/Controls/Paragraph.cpp
   src/Gui/Controls/ProgressBar.cpp
   src/Gui/Controls/TerminalView.cpp
   src/Gui/Controls/TreeView.cpp
@@ -1953,6 +1961,10 @@ if(TCOS_INTEL_DGPU_NATIVE)
 endif()
 # A program on the primary disk to start once the desktop is up (an OS path such as "/Windows/Program Files/Chromium/chrome.exe"), with its arguments (a ;-separated list):
 # what it prints goes to the debug console. For trying a big program in QEMU without driving the desktop (see scripts/run-program.sh).
+set(TCOS_INSTALLER_SELFTEST "" CACHE STRING "Install the system on the first disk the installer offers when the kernel is up: system or everything (tests/installer_qemu.sh)")
+if(TCOS_INSTALLER_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_INSTALLER_SELFTEST=\"${TCOS_INSTALLER_SELFTEST}\"")
+endif()
 set(TCOS_APPMAN_SELFTEST "" CACHE STRING "An AppImage of AppMan's catalog for the kernel to install when it is up (tests/appman_qemu.sh)")
 if(TCOS_APPMAN_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_APPMAN_SELFTEST=\"${TCOS_APPMAN_SELFTEST}\"")
@@ -2241,6 +2253,26 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
   if(TCOS_WOW64_CC)
     add_dependencies(primary windows_dlls32)
   endif()
+  # A USB stick to start computers from and install the system with (docs/Installer.md): `cmake --build build --target usb-image` makes
+  # tcos-usb.img, an installed system (GPT, EFI system partition, primary partition) made by the installer's own engine (tools/InstallImage.cpp)
+  # from the ESP folder and the primary image. Write it to a stick with dd.
+  set(TCOS_USB_IMAGE_SIZE 4G CACHE STRING "Size of the USB stick image (tcos-usb.img), at least 2G")
+  set(_install_tool ${CMAKE_BINARY_DIR}/tools/install_image)
+  file(GLOB _install_tool_sources ${CMAKE_SOURCE_DIR}/src/Install/*.cpp ${CMAKE_SOURCE_DIR}/src/FileSystem/Ram/*.cpp)
+  set(_install_tool_inputs ${CMAKE_SOURCE_DIR}/tools/InstallImage.cpp ${CMAKE_SOURCE_DIR}/tests/KernelStubs.cpp ${CMAKE_SOURCE_DIR}/src/Kernel/Sync.cpp
+      ${CMAKE_SOURCE_DIR}/src/Hardware/StorageDevice/Partition/PartitionScanner.cpp ${CMAKE_SOURCE_DIR}/src/FileSystem/FileSystemTypes.cpp
+      ${CMAKE_SOURCE_DIR}/src/FileSystem/ChangeWatch.cpp ${CMAKE_SOURCE_DIR}/src/FileSystem/DiscardBatch.cpp ${_install_tool_sources} ${_primary_tool_sources})
+  list(FILTER _install_tool_inputs EXCLUDE REGEX "\\.hpp$")
+  add_custom_command(OUTPUT ${_install_tool}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/tools
+    COMMAND ${TCOS_HOST_CXX} -std=c++20 -O1 -pthread -I ${CMAKE_SOURCE_DIR}/src -o ${_install_tool} ${_install_tool_inputs}
+    DEPENDS ${_install_tool_inputs}
+    COMMENT "Building the USB image tool")
+  add_custom_target(usb-image
+    COMMAND ${_install_tool} ${CMAKE_BINARY_DIR}/tcos-usb.img ${TCOS_USB_IMAGE_SIZE} ${ESP_DIR} ${TCOS_PRIMARY_IMAGE}
+    DEPENDS ${_install_tool}
+    COMMENT "Making the USB stick image tcos-usb.img")
+  add_dependencies(usb-image esp primary)
 elseif(TCOS_ARCH STREQUAL "x86_64")
   # The run targets attach this image as the root volume: without it the OS has nowhere to keep the registry, the system database or anything
   # else it writes, so a build that cannot make it is refused rather than booted with an empty disk.

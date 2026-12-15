@@ -98,6 +98,8 @@ def parse_arguments():
     p.add_argument("--qemu", help="the QEMU program (default: the build's, or qemu-system-x86_64)")
     p.add_argument("--wait-lock", type=float, default=0, help="seconds to wait for another run of this build directory to end (default 0)")
     p.add_argument("--screenshot", metavar="PNG", help="save the screen to this PNG file when the run is decided (before the machine is ended)")
+    p.add_argument("--no-disks", action="store_true",
+                   help="leave out the build's disks (the ESP folder and primary.img): the machine starts from the disks given after -- (tests/installer_qemu.sh)")
     p.add_argument("--dry-run", action="store_true", help="print the QEMU command and stop")
     p.add_argument("qemu_args", nargs="*", help="more QEMU arguments, after --")
     return p.parse_args()
@@ -124,6 +126,7 @@ def load_machine(args, build, log):
     qmp_dir = tempfile.mkdtemp(prefix="tcos-qmp-")      # (a short path: a UNIX socket path is limited to 107 bytes)
     qmp = os.path.join(qmp_dir, "qmp.sock")
     have_accel = False
+    dropped_drives = set()   # (--no-disks: the drives left out, whose devices go too)
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -150,6 +153,15 @@ def load_machine(args, build, log):
             continue
         if a == "-device" and value and args.gpu_device and value.startswith("virtio-gpu-gl-pci"):
             out += ["-device", args.gpu_device]
+            i += 2
+            continue
+        if args.no_disks and a == "-drive" and value and "if=pflash" not in value:
+            ident = re.search(r"(?:^|,)id=([^,]+)", value)
+            if ident:
+                dropped_drives.add(ident.group(1))
+            i += 2
+            continue
+        if args.no_disks and a == "-device" and value and any(re.search(rf"(?:^|,)drive={re.escape(d)}(?:,|$)", value) for d in dropped_drives):
             i += 2
             continue
         if a == "-chardev" and value and value.startswith("stdio,") and "id=dbg" in value:
@@ -499,7 +511,10 @@ def main():
                 for line in console.lines[-50:]:
                     if any(r.search(line) for r in until):
                         seen_until = line
-                if status in GUEST_EXIT_STATUS and not args.no_guest_exit:
+                if status in GUEST_EXIT_STATUS and not args.no_guest_exit and not console.lines:
+                    # (QEMU refusing its arguments also ends with status 1, the code of a guest's test-exit: a guest that said nothing did not run)
+                    outcome, reason = NOT_STARTED, f"QEMU stopped with status {status} before the guest said anything (see {stderr_path})"
+                elif status in GUEST_EXIT_STATUS and not args.no_guest_exit:
                     guest = GUEST_EXIT_STATUS[status]
                     if guest == FAILED:
                         outcome, reason = FAILED, "the guest's program failed (test-exit)"

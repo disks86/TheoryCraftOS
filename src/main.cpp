@@ -170,6 +170,8 @@
 #include "Media/CabinetService.hpp"
 #include "Media/MediaCodecs.hpp"
 #include "Hardware/Guest/QemuTestExit.hpp"
+#include "Hardware/StorageDevice/BootPartition.hpp"
+#include "Install/EfiBootOption.hpp"
 #include "Hardware/Guest/SystemGuestServices.hpp"
 #include "Hardware/HyperV/SystemHyperV.hpp"
 #include "Hardware/VMware/VmwareTools.hpp"
@@ -218,6 +220,7 @@
 #include "Program/EmulatedTask.hpp"
 #include "Program/ProgramRunner.hpp"
 #include "SystemFileSystem.hpp"
+#include "SystemInstall.hpp"
 #include "Browser/HttpPageLoader.hpp"
 #include "Browser/WebRandom.hpp"
 #include "Network/Tls/CaBundle.hpp"
@@ -862,6 +865,20 @@ uint64_t g_boot_stack = 0;   // its lowest address; 0 while the firmware's stack
 
 static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st);
 
+// The firmware's device path at `path` as bytes, its End node included: at most 4 KiB, and empty when no End node comes before that or a node
+// is shorter than its header. (An ABI boundary: the firmware hands a pointer and no length, so the nodes are walked to find it.)
+static ConstByteView firmware_device_path(const void* path) {
+  constexpr uint64_t kLimit = 4096;
+  const uint8_t* bytes = static_cast<const uint8_t*>(path);
+  for (uint64_t at = 0; at + 4 <= kLimit;) {
+    const uint16_t length = uint16_t(bytes[at + 2] | bytes[at + 3] << 8);
+    if (length < 4) [[unlikely]] return {};
+    if (bytes[at] == 0x7F && bytes[at + 1] == 0xFF) return ConstByteView(bytes, at + 4);
+    at += length;
+  }
+  return {};
+}
+
 extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
   uint64_t stack = 0xFFFFFFFFull;   // below 4 GiB: mapped by every firmware, before the kernel's own page tables add the rest
   if (st->boot_services->allocate_pages(efi::AllocateType::MaxAddress, efi::MemoryType::LoaderData, kBootStackBytes / kBootStackPage, &stack) != efi::kSuccess)
@@ -895,6 +912,20 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
   }
 
+  // The partition the firmware loaded this image from: the disk the system runs from (hardware::boot_partition, docs/Installer.md).
+  bool boot_partition_known = false;
+  install::HardDriveNode boot_hd;
+  if (li && li->device_handle) {
+    void* path = nullptr;
+    if (st->boot_services->handle_protocol(li->device_handle, &efi::kDevicePathGuid, &path) == efi::kSuccess && path) {
+      const ConstByteView bytes = firmware_device_path(path);
+      if (install::find_hard_drive_node(bytes, &boot_hd)) {
+        hardware::set_boot_partition(boot_hd.partition_guid);
+        boot_partition_known = true;
+      }
+    }
+  }
+
   // Line parsed by scripts/tcos.gdb to relocate symbols.
   console::puts("TCOS_IMAGE_BASE=");
   console::put_hex(g_image_base);
@@ -908,6 +939,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     hardware::delay_us(100000);
 #endif
 
+  if (boot_partition_known) {
+    FixedString<37> guid_text;
+    install::format_guid(boot_hd.partition_guid, &guid_text);
+    Entry(Level::Info, "Boot").text("started from GPT partition ").dec(boot_hd.partition_number).text(" (").text(guid_text.view()).text(")");
+  } else {
+    Entry(Level::Info, "Boot").text("the firmware did not name a GPT partition it started from");
+  }
   Entry(Level::Info, "Firmware").text("UEFI ").dec(st->hdr.revision >> 16).text(".").dec((st->hdr.revision & 0xFFFF) / 10);
 
   // Memory first: the PCI bus keeps its device list in it. (Nothing is lost by
@@ -1893,6 +1931,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hardware::VmwareTools vmware_tools;
   bool vmware_restart = false;
   bool program_restart = false;      // a Windows program called NtShutdownSystem(restart)
+  bool desktop_restart = false;      // the desktop asked for a restart (Restart Now after an installation)
   if (hardware::Backdoor::probe()) {
     Entry(Level::Ok, "VMware").text("backdoor, version ").dec(hardware::Backdoor::version()).text(", product ").dec(hardware::Backdoor::product());
     if (vmware_tools.start()) Entry(Level::Ok, "VMware").text("tools channel: power commands and window size");
@@ -3176,6 +3215,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_appman_setup_host(&appman_setup);
     desktop.set_appman_network(&appman_network);
     desktop.set_file_system(&explorer_files.file_system());
+    // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
+    // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
+    SystemInstallHost install_host(shared_allocator, storage, explorer_files, smb_entropy, st);
+    install_host.set_restart([](void* shell) { static_cast<desktop::Desktop*>(shell)->begin_restart(); }, &desktop);
+    desktop.set_install_host(&install_host);
     desktop.set_program_launcher(&program_launcher);
     // The VPN (docs/Vpn.md): its connections and their vault in /AppStore/Vpn, its thread, and the padlock next to the clock. A random
     // generator of its own (the others are not shared between threads); server certificates are checked against the web's roots.
@@ -3356,6 +3400,99 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AutoRun autorun{&shared_allocator, &explorer_files.file_system(), &desktop};
     kernel::detach(kernel::spawn(&AutoRun::main, &autorun, "autorun"));
+#endif
+#ifdef TCOS_INSTALLER_SELFTEST
+    // The build asked for the installer to be tried (tests/installer_qemu.sh): the system is installed, through the same host the wizard uses, on
+    // the first disk it offers ("system" copies the system only, "everything" the user's files too), and the new volumes are looked at once they
+    // are mounted again. The test then starts the machine from that disk alone.
+    struct InstallerSelfTest {
+      allocators::IAllocator* allocator;
+      SystemInstallHost* host;
+      filesystem::IFileSystem* files;
+      filesystem::MountTable* mounts;
+      hardware::SystemStorageDevices* storage;
+      desktop::Desktop* shell;
+      class Progress final : public install::IInstallObserver {
+       public:
+        void stage(install::Stage stage) override {
+          static const char* const kNames[] = {"measuring", "partitioning", "formatting the EFI system partition", "formatting the primary partition",
+                                               "copying", "finishing", "done"};
+          console::puts("installer-selftest: stage ");
+          console::puts(kNames[static_cast<uint8_t>(stage)]);
+          console::puts("\n");
+        }
+      };
+      static void main(void* argument) {
+        InstallerSelfTest& t = *static_cast<InstallerSelfTest*>(argument);
+        kernel::sleep_ms(3000);   // (the desktop and the volumes settle)
+        uint32_t root = 0;
+        if (t.mounts->root_owner(&root))
+          for (uint32_t i = 0; i < t.storage->count(); ++i)
+            if (t.storage->id(i) == root) {
+              console::puts("installer-selftest: the system runs from disk ");
+              console::put_dec(root);
+              console::puts(" ");
+              console::puts(t.storage->at(i)->name());
+              console::puts(t.storage->at(i)->info().removable ? " (removable)\n" : "\n");
+            }
+        List<desktop::InstallDisk> disks(*t.allocator);
+        bool passed = t.host->list_disks(&disks);
+        if (passed && disks.empty()) {
+          // (the last start of tests/installer_qemu.sh: the installed disk alone, nothing to install on)
+          console::puts("installer-selftest: no disk to install on\ninstaller-selftest: PASSED\n");
+          end_unattended_run(*t.shell, true);
+          return;
+        }
+        for (const desktop::InstallDisk& d : disks.view()) {
+          console::puts("installer-selftest: disk ");
+          console::put_dec(d.id);
+          console::puts(" ");
+          console::puts(d.name.view());
+          console::puts(", ");
+          console::put_dec(static_cast<int64_t>(d.bytes >> 20));
+          console::puts(d.removable ? " MiB, removable" : " MiB");
+          console::puts(d.contents.empty() ? "\n" : ", holds ");
+          if (!d.contents.empty()) {
+            console::puts(d.contents.view());
+            console::puts("\n");
+          }
+        }
+        if (passed) {
+          const desktop::InstallDisk target = disks[0];
+          desktop::InstallOptions options;
+          options.copy_everything = StringView(TCOS_INSTALLER_SELFTEST) == StringView("everything");
+          options.boot_entry = t.host->can_write_boot_entries();
+          Progress progress;
+          install::InstallResult result(*t.allocator);
+          desktop::InstallOutcome outcome;
+          const install::InstallStatus status = t.host->install(target.id, options, progress, &result, &outcome);
+          passed = status == install::InstallStatus::Ok && (!options.boot_entry || outcome.boot_entry_written);
+          // The disk was mounted again: its two new volumes hold the boot program and the system folders.
+          bool boot_program = false, system32 = false;
+          for (uint32_t m = 0; m < t.mounts->count(); ++m) {
+            FixedString<filesystem::MountTable::kMaxName + 1> name;
+            uint32_t owner = 0;
+            if (!t.mounts->name_at(m, &name) || !t.mounts->owner_of(name.view(), &owner) || owner != target.id) continue;
+            String path(*t.allocator);
+            filesystem::DirectoryEntry entry;
+            if (path.assign("/") && path.append(name.view()) && path.append("/EFI/BOOT/BOOTX64.EFI") && t.files->stat(path.view(), &entry) == filesystem::Status::Ok)
+              boot_program = true;
+            if (path.assign("/") && path.append(name.view()) && path.append(filesystem::layout::kWindowsSystem32) &&
+                t.files->stat(path.view(), &entry) == filesystem::Status::Ok)
+              system32 = true;
+          }
+          console::puts(boot_program ? "installer-selftest: the new EFI system partition holds the boot program\n"
+                                     : "installer-selftest: the boot program is missing on the new disk\n");
+          console::puts(system32 ? "installer-selftest: the new primary partition holds System32\n"
+                                 : "installer-selftest: System32 is missing on the new disk\n");
+          passed = passed && boot_program && system32;
+        }
+        console::puts(passed ? "installer-selftest: PASSED\n" : "installer-selftest: FAILED\n");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static InstallerSelfTest installer_selftest{&shared_allocator, &install_host, &explorer_files.file_system(), &explorer_files.mounts(), &storage, &desktop};
+    kernel::detach(kernel::spawn(&InstallerSelfTest::main, &installer_selftest, "installer-selftest"));
 #endif
 #ifdef TCOS_APPMAN_SELFTEST
     // The build asked for the App Manager's whole path to be tried (tests/appman_qemu.sh): once the network is up, AppMan's catalog and the application
@@ -4583,6 +4720,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
       hardware::delay_us(4000);
     }
+    desktop_restart = desktop.restart_requested();
 #ifdef TCOS_ACPI_EVENTS
     if (usb_type_c_thread) {                                         // (its waits are all bounded: it ends within a command timeout)
       usb_type_c->request_stop();
@@ -4703,6 +4841,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   Entry(Level::Ok, "Shutdown").text("powering off");
   (void)hardware::QemuTestExit::exit_pending();      // (an unattended run: QEMU ends with the program's result instead)
 
-  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
+  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart || desktop_restart) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
   for (;;) cpu.halt();
 }

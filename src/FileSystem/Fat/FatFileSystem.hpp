@@ -132,6 +132,8 @@ class FatFileSystem final : public IFileSystem {
   bool freed_recently(uint32_t cluster, uint32_t* run_end) const;   // and if so, the cluster after its run
   Status touch_directory(const Node& directory);  // its written time becomes now (a name was added or removed); the root has none
   uint32_t free_cluster_count();
+  Status fsinfo_changing();      // before the first FAT change after a flush: FSInfo's counts become "unknown"
+  Status fsinfo_write_counts();  // at a flush: the counts are written back when they are known
   Status find_slots(const Node& directory, uint32_t needed, uint64_t* offsets);
   bool alias_taken(const Node& directory, const uint8_t name11[11], uint64_t ignore_offset);
   Status make_entry(const Node& parent, StringView name, uint8_t attributes, uint32_t cluster, uint32_t size, uint64_t ignore_offset, Node* created);
@@ -153,6 +155,10 @@ class FatFileSystem final : public IFileSystem {
   uint32_t alloc_hint_ = 2;      // where the search for a free cluster starts
   uint32_t free_clusters_ = 0;
   bool free_known_ = false;
+  // FAT32's FSInfo sector (its byte offset in the volume, 0 when the volume has none or it is not valid). Its free cluster count and next-free
+  // hint must never be wrong on the medium: they are set to "unknown" (0xFFFFFFFF) before the FAT first changes and written again at a flush.
+  uint64_t fsinfo_offset_ = 0;
+  bool fsinfo_stale_ = false;    // FSInfo says "unknown" and the counts have changed since
   struct FreedRun {
     uint32_t first = 0, count = 0;
   };
