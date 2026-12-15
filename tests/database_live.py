@@ -21,7 +21,7 @@ def build(work):
     tool = os.path.join(work, 'DatabaseLive')
     g = lambda p: sorted(glob.glob(os.path.join(ROOT, 'src', p)))
     sources = [os.path.join(ROOT, 'tests', f) for f in ('DatabaseLive.cpp', 'KernelStubs.cpp')]
-    for p in ('Kernel/Sync.cpp', 'Math/FloatMath.cpp', 'Database/*.cpp', 'Database/Postgres/*.cpp', 'Database/MySql/*.cpp', 'Database/SqlServer/*.cpp', 'Database/Oracle/*.cpp', 'Network/Kerberos/*.cpp', 'Network/Smb/Ntlm.cpp', 'Database/Redis/*.cpp',
+    for p in ('Kernel/Sync.cpp', 'Math/FloatMath.cpp', 'Database/*.cpp', 'Database/Postgres/*.cpp', 'Database/MySql/*.cpp', 'Database/SqlServer/*.cpp', 'Database/Oracle/*.cpp', 'Database/Db2/*.cpp', 'Network/Kerberos/*.cpp', 'Network/Smb/Ntlm.cpp', 'Database/Redis/*.cpp',
               'Database/Mongo/*.cpp', 'Database/Sqlite/*.cpp', 'Database/Net/*.cpp', 'Dom/LegacyEncodings.cpp', 'Dom/Entities.cpp', 'Script/Number.cpp', 'Stream/StreamStatus.cpp',
               'Stream/Tcp/TcpStream.cpp', 'Async/Executor.cpp', 'FileSystem/FileSystemTypes.cpp', 'Network/ServerNetwork.cpp', 'Network/Checksum.cpp', 'Network/NetworkStack.cpp', 'Network/NetworkStackIpv6.cpp', 'Network/EgressQueue.cpp',
               'Network/NetworkStackSet.cpp', 'Network/PhysicalRoute.cpp', 'Network/Ip/*.cpp', 'Network/Link/*.cpp', 'Network/Udp/*.cpp', 'Network/Tcp/*.cpp', 'Network/Dhcp/*.cpp', 'Network/Dns/*.cpp', 'Network/Tls/TlsSocket.cpp', 'Network/Tls/TlsKeys.cpp',

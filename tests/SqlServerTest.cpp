@@ -46,7 +46,6 @@ using database::sqlserver::valid_utf8;
 using database::sqlserver::Collation;
 using database::sqlserver::code_page_of;
 using database::sqlserver::append_code_page_text;
-using database::sqlserver::append_shortest;
 using database::sqlserver::TdsType;
 using database::sqlserver::ValueForm;
 using database::sqlserver::append_value;

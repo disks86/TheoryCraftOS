@@ -493,6 +493,7 @@ add_executable(BOOTX64
   src/Spreadsheet/Xls.cpp
   src/Spreadsheet/Xlsb.cpp
   src/Spreadsheet/Xlsx.cpp
+  src/Database/FloatText.cpp
   src/Database/DatabaseTypes.cpp
   src/Database/NumberText.cpp
   src/Database/TextResultSet.cpp
@@ -766,6 +767,17 @@ add_executable(BOOTX64
   src/Database/Oracle/OracleText.cpp
   src/Database/Oracle/OracleValues.cpp
   src/Database/Oracle/TnsChannel.cpp
+  src/Database/Db2/Db2Catalog.cpp
+  src/Database/Db2/Db2Connection.cpp
+  src/Database/Db2/Db2Driver.cpp
+  src/Database/Db2/Db2Login.cpp
+  src/Database/Db2/Db2Messages.cpp
+  src/Database/Db2/DrdaAnswer.cpp
+  src/Database/Db2/DrdaChannel.cpp
+  src/Database/Db2/DrdaNumbers.cpp
+  src/Database/Db2/DrdaRows.cpp
+  src/Database/Db2/DrdaSecurity.cpp
+  src/Database/Db2/DrdaText.cpp
   src/Database/SqlServer/SqlServerCatalog.cpp
   src/Database/SqlServer/SqlServerConnection.cpp
   src/Database/SqlServer/SqlServerDriver.cpp

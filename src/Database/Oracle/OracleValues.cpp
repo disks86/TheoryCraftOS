@@ -180,7 +180,7 @@ bool read_binary_float(ConstByteView raw, uint64_t* bits) {
 Decoded append_binary_float(String* out, ConstByteView raw) {
   uint64_t bits;
   if (!read_binary_float(raw, &bits)) [[unlikely]] return Decoded::Malformed;
-  return decoded(sqlserver::append_shortest(out, bits, raw.size() == 4));
+  return decoded(append_shortest(out, bits, raw.size() == 4));
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------------

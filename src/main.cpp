@@ -2281,7 +2281,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     // Web pages for the browser, over the same interfaces. https:// is given its trust store once the volumes are mounted (below).
     browser::HttpPageLoader page_loader(stacks, shared_allocator);
     desktop.set_page_loader(&page_loader);
-    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" drivers: PostgreSQL, MySQL, SQL Server, Oracle, SQLite, MongoDB, Redis");
+    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" drivers: PostgreSQL, MySQL, SQL Server, Oracle, Db2, SQLite, MongoDB, Redis");
     network::SmbEnvironment smb_environment;
     smb_environment.random = &smb_random;
     smb_environment.filetime = smb_filetime;
