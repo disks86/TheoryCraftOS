@@ -30,15 +30,15 @@ bool grow(allocators::IAllocator& allocator, ArrayView<T>* view, uint64_t count)
   return !view->empty();
 }
 
-// `from` as integers -127 .. 127 times the scale that is returned, every `step`-th of `to`.
-float to_bytes(ArrayView<const float> from, ArrayView<int8_t> to, uint32_t step) {
+// `from` as integers -127 .. 127 times the scale that is returned.
+float to_bytes(ArrayView<const float> from, ArrayView<int8_t> to) {
   float most = 0;
   for (const float f : from) {
     const float size = f < 0 ? -f : f;
     most = size > most ? size : most;
   }
   const float scale = most / 127, inverse = most > 0 ? 127 / most : 0;
-  for (uint64_t i = 0; i < from.size(); ++i) to[i * step] = static_cast<int8_t>(__builtin_floorf(from[i] * inverse + 0.5f));
+  for (uint64_t i = 0; i < from.size(); ++i) to[i] = static_cast<int8_t>(__builtin_floorf(from[i] * inverse + 0.5f));
   return scale;
 }
 }  // namespace
@@ -51,7 +51,8 @@ NpuTensorDevice::~NpuTensorDevice() {
 }
 
 void NpuTensorDevice::forget(Prepared& p) {
-  release_view(allocator_, p.numbers);
+  if (p.matrix) npu_.drop_matrix(p.matrix);
+  p.matrix = 0;
   release_view(allocator_, p.scales);
 }
 
@@ -93,22 +94,23 @@ const NpuTensorDevice::Prepared* NpuTensorDevice::prepare(const Weights& w) {
   const ArrayView<const uint8_t> raw = view<uint8_t>(w.buffer, w.offset, row_bytes * w.rows);
   Prepared p;
   p.weights = w, p.writes = writes;
-  p.numbers = allocate_view<int8_t>(allocator_, strips * kStrip * w.rows, 64);
   p.scales = allocate_view<float>(allocator_, strips * w.rows, 64);
+  ArrayView<int8_t> numbers = allocate_view<int8_t>(allocator_, uint64_t{w.columns} * w.rows, 64);
   ArrayView<float> rows = allocate_view<float>(allocator_, uint64_t{w.columns} * w.rows, 64);
-  bool ok = !raw.empty() && !p.numbers.empty() && !p.scales.empty() && !rows.empty();
+  bool ok = !raw.empty() && !numbers.empty() && !p.scales.empty() && !rows.empty();
   if (ok) {
-    p.numbers.fill(0);
     bool failed = false;
     pool_.run(w.rows, [&](uint32_t r) {
       const ArrayView<float> row = rows.subview(uint64_t{r} * w.columns, w.columns);
+      const ArrayView<int8_t> to = numbers.subview(uint64_t{r} * w.columns, w.columns);
       if (!dequantize_row(w.type, raw.subview(r * row_bytes, row_bytes), row)) [[unlikely]] __atomic_store_n(&failed, true, __ATOMIC_RELAXED);
-      for (uint64_t s = 0; s < strips; ++s)
-        p.scales[s * w.rows + r] = to_bytes(row.dropped(s * kStrip).at_most(kStrip), p.numbers.subview((s * w.rows + r) * kStrip, kStrip), 1);
+      for (uint64_t s = 0; s < strips; ++s) p.scales[r * strips + s] = to_bytes(row.dropped(s * kStrip).at_most(kStrip), to.dropped(s * kStrip).at_most(kStrip));
     });
+    if (!failed) p.matrix = npu_.keep_matrix(numbers, w.rows, w.columns);
     ok = !failed && prepared_.push_back(p);
   }
   release_view(allocator_, rows);
+  release_view(allocator_, numbers);
   if (!ok) [[unlikely]] {
     forget(p);
     return nullptr;
@@ -117,26 +119,38 @@ const NpuTensorDevice::Prepared* NpuTensorDevice::prepare(const Weights& w) {
 }
 
 void NpuTensorDevice::multiply(const Weights& w, Floats x, Floats y, uint32_t count) {
-  const Prepared* p = w && tensor_row_bytes(w.type, w.columns) ? prepare(w) : nullptr;
   const uint64_t strips = (uint64_t{w.columns} + kStrip - 1) / kStrip;
-  const uint64_t inputs = uint64_t{kStrip} * count, results = uint64_t{w.rows} * count;
-  if (!p || !grow(allocator_, &inputs_, inputs) || !grow(allocator_, &input_scales_, count) || !grow(allocator_, &products_, results)) return CpuTensorDevice::multiply(w, x, y, count);
+  const uint32_t groups = w.rows < 64 ? w.rows : 64;  // pieces of work for the CPU's cores, each with room for the sums of one row
+  const uint64_t row_sums = strips * count;
+  const bool possible = npu_.computes_in_hardware() && w && tensor_row_bytes(w.type, w.columns) && count && count <= hardware::INeuralProcessingUnit::kMostVectors;
+  const Prepared* p = possible ? prepare(w) : nullptr;
+  if (!p || !p->matrix || !grow(allocator_, &inputs_, uint64_t{w.columns} * count) || !grow(allocator_, &input_scales_, row_sums) || !grow(allocator_, &products_, groups * row_sums))
+    return CpuTensorDevice::multiply(w, x, y, count);
   const ArrayView<const float> in = floats(x, uint64_t{w.columns} * count);
-  const ArrayView<float> out = floats(y, results);
+  const ArrayView<float> out = floats(y, uint64_t{w.rows} * count);
   if (failed_) [[unlikely]] return;
-  out.fill(0);
-  for (uint64_t s = 0; s < strips; ++s) {
-    const ArrayView<int8_t> strip = inputs_.first(inputs);
-    strip.fill(0);
-    for (uint32_t t = 0; t < count; ++t) input_scales_[t] = to_bytes(in.subview(uint64_t{t} * w.columns, w.columns).dropped(s * kStrip).at_most(kStrip), strip.dropped(t), count);
-    // (rows x strip) times (strip x inputs)
-    if (!npu_.matmul_i8(p->numbers.subview(s * w.rows * kStrip, uint64_t{w.rows} * kStrip), strip, products_.first(results), w.rows, count, kStrip)) [[unlikely]] {
-      failed_ = true;
-      return;
+  pool_.run(count, [&](uint32_t t) {
+    const ArrayView<const float> from = in.subview(uint64_t{t} * w.columns, w.columns);
+    const ArrayView<int8_t> to = inputs_.subview(uint64_t{t} * w.columns, w.columns);
+    for (uint64_t s = 0; s < strips; ++s) input_scales_[t * strips + s] = to_bytes(from.dropped(s * kStrip).at_most(kStrip), to.dropped(s * kStrip).at_most(kStrip));
+  });
+  if (!npu_.multiply_matrix(p->matrix, inputs_.first(uint64_t{w.columns} * count), count)) [[unlikely]] return CpuTensorDevice::multiply(w, x, y, count);
+  bool failed = false;
+  pool_.run(groups, [&](uint32_t g) {
+    const ArrayView<int32_t> sums = products_.subview(g * row_sums, row_sums);
+    const uint32_t end = static_cast<uint32_t>(uint64_t{g + 1} * w.rows / groups);
+    for (uint32_t r = static_cast<uint32_t>(uint64_t{g} * w.rows / groups); r < end; ++r) {
+      if (!npu_.matrix_sums(r, sums)) [[unlikely]] return __atomic_store_n(&failed, true, __ATOMIC_RELAXED);
+      const ArrayView<const float> scales = p->scales.subview(r * strips, strips);
+      for (uint32_t t = 0; t < count; ++t) {
+        const ArrayView<const float> input_scales = input_scales_.subview(t * strips, strips);
+        float sum = 0;
+        for (uint64_t s = 0; s < strips; ++s) sum += static_cast<float>(sums[s * count + t]) * scales[s] * input_scales[s];
+        out[uint64_t{t} * w.rows + r] = sum;
+      }
     }
-    for (uint32_t t = 0; t < count; ++t)
-      for (uint32_t r = 0; r < w.rows; ++r) out[uint64_t{t} * w.rows + r] += static_cast<float>(products_[uint64_t{r} * count + t]) * p->scales[s * w.rows + r] * input_scales_[t];
-  }
+  });
+  if (failed) [[unlikely]] CpuTensorDevice::multiply(w, x, y, count);
 }
 
 }  // namespace ai

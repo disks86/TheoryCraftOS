@@ -22,12 +22,15 @@
 
 namespace hardware {
 
-// Management message opcodes of AIE2 firmware (aie2_msg_priv.h: aie2_msg_opcode). Only the ones AmdXdnaMessages sends are listed with their purpose.
+// Management message opcodes of AIE2 firmware (aie2_msg_priv.h: aie2_msg_opcode). Only the ones this driver sends are listed with their purpose.
 enum class AmdXdnaOpcode : uint32_t {
   CreateContext = 0x2,
   DestroyContext = 0x3,
   QueryAieTileInfo = 0xE,
   QueryAieVersion = 0xF,
+  ConfigureUnits = 0x11,        // on a context's own channel, as the two below (AmdXdnaExecutor)
+  ExecuteList = 0x12,
+  ExecuteNpuList = 0x18,
   Suspend = 0x101,
   Resume = 0x102,
   AssignMgmtPasid = 0x103,

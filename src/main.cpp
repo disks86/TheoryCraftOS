@@ -196,6 +196,9 @@
 #include "Hardware/WirelessInterface/Intel/IwlDriver.hpp"      // (FileSystemFirmwareSource reads /firmware)
 #endif
 #include "Hardware/WirelessInterface/WifiAdapterProbe.hpp"   // (and WifiFirmwareSource.hpp: FileSystemFirmwareSource)
+#ifdef TCOS_AMD_NPU
+#include "Hardware/NeuralProcessingUnit/NpuFirmwareFile.hpp"
+#endif
 #ifdef TCOS_INTEL_NPU
 #include "Hardware/Bus/Pci/PciMsi.hpp"
 #include "Kernel/Apic.hpp"
@@ -2334,6 +2337,22 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       ~XboxAdapterEnvironmentGuard() { hardware::set_xbox_wireless_environment(nullptr); }   // (before the file system goes)
     } xbox_adapter_environment_guard;
     desktop::KernelProgramLauncher program_launcher(shared_allocator);      // what the terminals run programs with
+#ifdef TCOS_AMD_NPU
+    // The AMD NPU: its firmware from /Linux/lib/firmware/amdnpu is validated and started, and on an XDNA 2 the tile programs are compiled and tried; the assistant then
+    // multiplies on it. Polled, without an interrupt. Opt-in (-DTCOS_AMD_NPU=ON): none of it has run on a real NPU.
+    if (clock_ok && paging_ok && system_npu.amd_present()) {
+      ByteBuffer amd_npu_firmware(shared_allocator), amd_npu_certificate(shared_allocator);   // (the device keeps copies)
+      FixedString<48> amd_npu_firmware_name;
+      if (!hardware::amd_xdna_read_firmware(explorer_files.file_system(), shared_allocator, system_npu.amd_identity(), amd_npu_firmware, amd_npu_certificate, &amd_npu_firmware_name)) {
+        Entry(Level::Info, "NPU").text("no firmware for it in /Linux/lib/firmware/amdnpu; the NPU stays off");
+      } else {
+        const hardware::AmdXdnaError amd_npu_error =
+            system_npu.start_amd_device(pci, &register_mapper, shared_allocator, amd_npu_firmware.view(), amd_npu_certificate.view(), &clock);
+        Entry(amd_npu_error == hardware::AmdXdnaError::None && system_npu.npu().computes_in_hardware() ? Level::Ok : Level::Warning, "NPU")
+            .text("firmware ").text(amd_npu_firmware_name.c_str()).text(": ").text(system_npu.description());
+      }
+    }
+#endif
 #ifdef TCOS_INTEL_NPU
     // The Intel NPU: the firmware from /Linux/lib/firmware/intel/vpu is loaded and started (power-up, MMU, boot, ready message), its interrupt is an MSI to this core, and from then
     // on the executor runs jobs on it and the desktop loop services it. The tensor math of the NPU interface stays on the CPU (the NPU runs compiled graphs). Opt-in
@@ -3222,7 +3241,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_appman_network(&appman_network);
     SystemAssistant::Parts assistant_parts;      // the Assistant (docs/Assistant.md): models run on this machine's NPU, GPU or CPU
     assistant_parts.cpu = &cpu;
-    assistant_parts.npu = &npu;
+    assistant_parts.npu = &system_npu.npu();   // (not `npu`: the NPU's firmware may have been started since)
     assistant_parts.graphics = &graphics_pool;
     assistant_parts.memory = ram.total_bytes();
     assistant_parts.tls = &web_tls;
@@ -4958,6 +4977,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   video_codecs.shutdown();
   network.shutdown();
   printers.shutdown();
+  system_npu.stop_amd_device();   // (it can reach memory while its firmware runs)
   usb.shutdown();  // resets the USB controllers and returns them to the firmware
   Entry(Level::Ok, "Shutdown").text("USB and network released");
 

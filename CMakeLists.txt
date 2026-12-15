@@ -459,10 +459,18 @@ add_executable(BOOTX64
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuDevice.cpp
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuFirmwareFile.cpp
   src/Hardware/NeuralProcessingUnit/Intel/IntelNpuExecutor.cpp
+  src/Hardware/NeuralProcessingUnit/NpuFirmwareFile.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaHw.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaMailbox.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaMessages.cpp
   src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaDevice.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaExecutor.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/AmdXdnaAccelerator.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/Compiler/Aie2pIsa.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/Compiler/AieCodeBuilder.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/Compiler/AieConfiguration.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/Compiler/AieMatmulArray.cpp
+  src/Hardware/NeuralProcessingUnit/AMD/Compiler/AieMatmulKernel.cpp
   src/Math/FloatMath.cpp
   src/Spreadsheet/BiffFormula.cpp
   src/Spreadsheet/Dbf.cpp
@@ -2195,7 +2203,11 @@ option(TCOS_WIFI_CHIPS "Start the chip drivers of the Wi-Fi adapters found (Inte
 if(TCOS_WIFI_CHIPS)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_WIFI_CHIPS)
 endif()
-option(TCOS_INTEL_NPU "Start the Intel NPU (Meteor Lake and later) with the firmware from /Linux/lib/firmware/intel/vpu: power-up, MMU, firmware boot, interrupt by MSI, jobs through the executor; the tensor math stays on the CPU (it needs a graph compiler); not yet run on a real NPU" OFF)
+option(TCOS_AMD_NPU "Start an AMD NPU (Ryzen AI) with the firmware from /Linux/lib/firmware/amdnpu; on XDNA 2 (Ryzen AI 300 and Max) the assistant's matrices are then multiplied on it (docs/AmdNpu.md); not yet run on a real NPU" OFF)
+if(TCOS_AMD_NPU)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_AMD_NPU)
+endif()
+option(TCOS_INTEL_NPU "Start the Intel NPU (Meteor Lake and later) with the firmware from /Linux/lib/firmware/intel/vpu: power-up, MMU, firmware boot, interrupt by MSI, jobs through the executor; the tensor math stays on the CPU (this tree has no compiler for it); not yet run on a real NPU" OFF)
 if(TCOS_INTEL_NPU)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_INTEL_NPU)
 endif()

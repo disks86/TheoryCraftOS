@@ -22,9 +22,9 @@
 
 namespace hardware {
 
-// AMD's XDNA NPU in Ryzen AI processors (Phoenix, Hawk Point: XDNA; Strix, Krackan, Strix Halo: XDNA 2; the AIE4 parts the Linux driver calls npu3). This
-// class is the INeuralProcessingUnit for them: the computation still runs on the CPU, since nothing compiles a graph for the AI Engine array. The hardware
-// layer (AmdXdnaHw, AmdXdnaMailbox, AmdXdnaMessages, AmdXdnaDevice) can power the device up, start its firmware and talk to it.
+// AMD's XDNA NPU in Ryzen AI processors (Phoenix, Hawk Point: XDNA; Strix, Krackan, Strix Halo: XDNA 2; the AIE4 parts the Linux driver calls npu3), before
+// its firmware runs: this class names the device, and the CPU does the work. SystemNeuralProcessingUnit::start_amd_device() powers the device up, starts the
+// firmware and, on XDNA 2, puts AmdXdnaAccelerator in this one's place, which multiplies matrices on the NPU.
 class AmdXdnaNpu final : public SoftwareNeuralProcessingUnit {
  public:
   static constexpr uint16_t kPciVendor = 0x1022;

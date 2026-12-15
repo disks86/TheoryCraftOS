@@ -211,9 +211,10 @@ inline constexpr const char* kLocalUserUnitsFolder = "/Linux/etc/systemd/user";
 inline constexpr const char* kUserUnitsFolder = "/Linux/usr/lib/systemd/user";
 // The machine's id (/etc/machine-id: 32 hex digits, made at the first start; D-Bus's Peer.GetMachineId, libdbus and sd-bus read it).
 inline constexpr const char* kLinuxMachineId = "/Linux/etc/machine-id";
-// Where device firmware is kept, as on Linux (/lib/firmware): the Intel NPU's is in intel/vpu.
+// Where device firmware is kept, as on Linux (/lib/firmware): the Intel NPU's is in intel/vpu, the AMD NPU's in amdnpu/<id>_<revision>.
 inline constexpr const char* kLinuxFirmware = "/Linux/lib/firmware";
 inline constexpr const char* kLinuxFirmwareIntelVpu = "/Linux/lib/firmware/intel/vpu";
+inline constexpr const char* kLinuxFirmwareAmdNpu = "/Linux/lib/firmware/amdnpu";
 
 // The folders under /Windows (what C:\ holds on a Windows installation), parents before children.
 inline constexpr const char* kWindowsFolders[] = {
@@ -247,7 +248,7 @@ inline constexpr const char* kWindowsFolders[] = {
 // The folders under /Linux (the Filesystem Hierarchy Standard), parents before children. /dev, /proc and /sys are the places the kernel
 // presents devices and process information; here they start out empty.
 inline constexpr const char* kLinuxFolders[] = {
-    kLinuxBin, "/Linux/boot", "/Linux/dev", kLinuxEtc, "/Linux/etc/opt", kLinuxHome, "/Linux/lib", kLinuxFirmware, "/Linux/lib/firmware/intel", kLinuxFirmwareIntelVpu, "/Linux/lib64", "/Linux/media",
+    kLinuxBin, "/Linux/boot", "/Linux/dev", kLinuxEtc, "/Linux/etc/opt", kLinuxHome, "/Linux/lib", kLinuxFirmware, "/Linux/lib/firmware/intel", kLinuxFirmwareIntelVpu, kLinuxFirmwareAmdNpu, "/Linux/lib64", "/Linux/media",
     "/Linux/mnt", "/Linux/opt", "/Linux/proc", "/Linux/root", "/Linux/run", kSystemBusFolder, "/Linux/run/user", kRuntimeFolder, "/Linux/run/user/0/pulse", "/Linux/sbin", "/Linux/srv", "/Linux/sys", kLinuxTmp,
     "/Linux/usr", kLinuxUsrBin, "/Linux/usr/include", "/Linux/usr/lib", "/Linux/usr/lib64", "/Linux/usr/local", "/Linux/usr/local/bin",
     "/Linux/usr/local/lib", "/Linux/usr/sbin", "/Linux/usr/share", "/Linux/usr/share/dbus-1", kSessionServicesFolder, kSystemServicesFolder, "/Linux/var", "/Linux/var/cache", "/Linux/var/lib", "/Linux/var/log",

@@ -55,8 +55,8 @@ and the catalogue is what to expect before it is read. GPU IDs come from `amdgpu
 | Turin / Shimada Peak | 1Ah 00-1F | Zen 5 | - | | | | |
 | Strix Point | 1Ah 20-2F | Zen 5 | RDNA 3.5 (150E) | 11.5.0 | 3.5.0 | 4.0.5 | XDNA 2 (17F0 rev 10) |
 | Granite Ridge / Fire Range | 1Ah 40-4F | Zen 5 | RDNA 2 (13C0) | 10.3.6 | 3.1.5 | 3.1.2 | |
-| Krackan Point | 1Ah 60-6F | Zen 5 | RDNA 3.5 (1114, 1902) | 11.5.2 | 3.5.1 | 4.0.5 | XDNA 2 (17F0 rev 11) |
-| Strix Halo | 1Ah 70-77 | Zen 5 | RDNA 3.5 (1586) | 11.5.1 | 3.5.1 | 4.0.6 x2 | XDNA 2 (17F0 rev 20) |
+| Krackan Point | 1Ah 60-6F | Zen 5 | RDNA 3.5 (1114, 1902) | 11.5.2 | 3.5.1 | 4.0.5 | XDNA 2 (17F0 rev 20) |
+| Strix Halo | 1Ah 70-77 | Zen 5 | RDNA 3.5 (1586) | 11.5.1 | 3.5.1 | 4.0.6 x2 | XDNA 2 (17F0 rev 11) |
 | Zen 6 | 1Ah 50-5F, 80-AF | Zen 6 | (not known yet) | | | | |
 
 Phoenix and Hawk Point share their CPU models; the integrated GPU's PCI ID tells them apart (`amd_ryzen_identify(family, model, gpu_id)`). 15D8 is both
@@ -82,13 +82,13 @@ others say "no start sequence for this VCN generation yet" and their sessions ru
 | CPU | Zen ... Zen 6 classes from the Linux family/model table (CPU identity only; no per-generation tuning). |
 | Integrated graphics | Identified; boot display through UEFI GOP. Native display surface swap only on Raven (DCN 1.0, `AmdDcn1`). No GFX/compute submission on any Ryzen APU. |
 | Video engine | Identified with codec lists for every Ryzen APU. VCN 1.0 (Raven, Picasso, Dali) runs decode sessions once its self-test passes on the machine (tested in simulation only); VCN 2-4: firmware read and checked only, decode and encode run on the CPU. |
-| NPU | See `src/Hardware/NeuralProcessingUnit/AMD/` and the section below. Computation runs on the CPU (no graph compiler). |
+| NPU | See `src/Hardware/NeuralProcessingUnit/AMD/` and the section below. On XDNA 2, 8-bit matrix products run on it with `TCOS_AMD_NPU` ([AmdNpu.md](AmdNpu.md); simulation only so far); otherwise the CPU computes. |
 
 ## NPU
 
 Written from the Linux `drivers/accel/amdxdna` driver (register offsets, message layouts, sequences); tested only against a simulated NPU
 (`tests/AmdXdnaHwTest.cpp`), never on hardware. The linux-firmware NPU images are in `firmware/amdnpu/<id>_<rev>/` (`npu.sbin`, `npu_7.sbin`) and
-pass the PSP load path in the test; nothing loads them at boot yet. linux-firmware has none for the AIE4 parts.
+pass the PSP load path in the test. With `-DTCOS_AMD_NPU=ON` the boot loads them from `/Linux/lib/firmware/amdnpu`. linux-firmware has none for the AIE4 parts.
 
 | File | What it does |
 | --- | --- |
@@ -96,7 +96,8 @@ pass the PSP load path in the test; nothing loads them at boot yet. linux-firmwa
 | `AmdXdnaMailbox` | The management ring protocol (16-byte headers, tombstone wrap, 8 slots, matching by id), polled. Everything the device writes is bounds-checked; a corrupt ring breaks the channel and nothing outside the rings is read. |
 | `AmdXdnaMessages` | Management messages: suspend/resume, PASID, runtime config, firmware/AIE/tile/protocol queries, device revision, time quota, create/destroy context, map host buffer. |
 | `AmdXdnaDevice` | The bring-up of `aie2_hw_start` (SMU, PSP, alive word, channel, protocol check, runtime config, DPM, queries) with unwinding on failure, and stop. AIE4 comes up only as far as the channel (its message set is not ported). |
-| `AmdXdnaNpu` / `SystemNeuralProcessingUnit` | The boot line names the model by (device, revision); `probe_registers` reads the AMD NPU's status read-only; `start_amd_device` exists but `main.cpp` does not call it (no firmware). |
+| `AmdXdnaNpu` / `SystemNeuralProcessingUnit` | The boot line names the model by (device, revision); `probe_registers` reads the AMD NPU's status read-only; `start_amd_device` brings it up with a firmware image and puts `AmdXdnaAccelerator` in its place (`TCOS_AMD_NPU`). |
+| `AmdXdnaExecutor`, `AmdXdnaAccelerator`, `Compiler/` | A context on the whole array, matrix products on it, and the compiler for its programs: [AmdNpu.md](AmdNpu.md). XDNA 2 only. |
 
-Not done: interrupts/MSI-X, IOMMU/PASID setup beyond PASID 0, error-event buffers, command submission (execbuf, the column resolver), AIE4 messages,
-and any computation on the AI Engine array (no graph compiler): NPU work still runs on the CPU.
+Not done: interrupts/MSI-X, IOMMU/PASID setup beyond PASID 0, error-event buffers, sharing the array between contexts (the column resolver), AIE4
+messages, and programs for the first XDNA: there the CPU computes.

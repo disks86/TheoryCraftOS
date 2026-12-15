@@ -97,8 +97,9 @@ model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) o
 
 ## Open gaps
 
-- No neural or tensor unit computes yet: the drivers in the tree start an NPU and read it out, but running a network on one needs the
-  maker's compiler and firmware. Such a machine uses its GPU. The neural unit's path is tested with a simulated one.
+- The neural unit: AMD's XDNA 2 (Ryzen AI 300 and Max) has a driver and a compiler ([AmdNpu.md](AmdNpu.md)), off by default (`TCOS_AMD_NPU`) because they
+  have run only on a simulated NPU so far. Intel's and AMD's first NPUs are started and read out, but there is no compiler for them here (their makers' are
+  open source, so one could be written). There is no driver for a tensor unit. Such machines use their GPU.
 - The GPU is used through the 3D devices that have storage buffers and compute shaders. With a device that has none (the CPU renderer, for
   one) the model runs on the CPU.
 - Checked with real models: `llama` (SmolLM2, Llama 3.2), `qwen3`, `granitemoe` and `gemma3`, and all three kinds of encoder. The other architectures are

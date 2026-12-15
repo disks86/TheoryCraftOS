@@ -17,31 +17,20 @@
  */
 
 
-#include "Utility/CacheLine.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpuPageTable.hpp"
+#include "Hardware/NeuralProcessingUnit/NpuMemory.hpp"
 #include "Utility/AllocatedView.hpp"
 
 namespace hardware {
 
 namespace {
-// Host memory from IAllocator::allocate_dma is identity mapped and below 4 GiB, so a table's address is also its bus address; this is the only place that
-// turns one into the other. The pointer is to memory this file allocated and owns.
-uint64_t bus_address_of(const void* table) { return reinterpret_cast<uint64_t>(table); }
-
 constexpr uint32_t kUpperShifts[3] = {39, 30, 21};  // the index bits of the top three levels
 constexpr uint64_t index_at(uint64_t vpu_addr, uint32_t shift) { return (vpu_addr >> shift) & (IntelNpuPageTable::kEntries - 1); }
 }  // namespace
 
-uint64_t intel_npu_bus_address(const void* dma_memory) { return bus_address_of(dma_memory); }
+uint64_t intel_npu_bus_address(const void* dma_memory) { return npu_bus_address(dma_memory); }
 
-void intel_npu_flush_cache(ConstByteView bytes) {
-  constexpr uint64_t kLine = kCacheLineBytes;   // (CLFLUSH works on 64-byte lines on every x86-64 part)
-  if (bytes.empty()) return;
-  const uint64_t start = bus_address_of(bytes.data());
-  const uint64_t end = start + bytes.size();
-  for (uint64_t at = start & ~(kLine - 1); at < end; at += kLine) __builtin_ia32_clflush(bytes.data() + (at < start ? 0 : at - start));
-  __builtin_ia32_sfence();
-}
+void intel_npu_flush_cache(ConstByteView bytes) { npu_flush_cache(bytes); }
 
 IntelNpuPageTable::~IntelNpuPageTable() {
   for (auto& page : pages_) release_view(allocator_, page.value);
@@ -52,7 +41,7 @@ ArrayView<uint64_t> IntelNpuPageTable::new_table(uint64_t* bus) {
   ArrayView<uint64_t> table = allocate_dma_view<uint64_t>(allocator_, kEntries, kPageSize);
   if (table.empty()) return table;
   table.fill(0);
-  *bus = bus_address_of(table.data());
+  *bus = npu_bus_address(table.data());
   if (*bus >= kBusLimit || (*bus & (kPageSize - 1)) != 0) {  // unusable for the device
     release_view(allocator_, table);
     return table;
