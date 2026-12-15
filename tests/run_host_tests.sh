@@ -103,12 +103,12 @@ gamepad_src="$(ls src/Hardware/GameController/*.cpp | grep -v WindowsGamepadServ
 
 ai_avx2() { $cxx -std=c++20 -O2 -g -I src -Wall -Wextra -mavx2 -mfma -mf16c -c src/Ai/VectorMathAvx2.cpp -o "$out/AiVectorMathAvx2.o"; }
 
-build_and_run() {
-  local name=$1; shift
-  echo "== $name"
-  # A source or object named twice (a test's own list and a shared one like $word_processor both have it) is compiled once; flags are kept as
-  # they are.
-  local -A seen=(); local sources=() source
+# The arguments, for the compiler, into the array `sources`.
+# A source or object named twice (a test's own list and a shared one like $word_processor both have it) is compiled once; flags are kept as
+# they are.
+take_sources() {
+  local -A seen=(); local source
+  sources=()
   for source in "$@"; do
     case "$source" in
       *.cpp|*.c|*.cc|*.o|*.S)
@@ -117,6 +117,12 @@ build_and_run() {
     esac
     sources+=("$source")
   done
+}
+build_and_run() {
+  local name=$1; shift
+  echo "== $name"
+  local sources=()
+  take_sources "$@"
   set -- "${sources[@]}"
   case " $* " in *" $proofing_words "*) proofing_host ;; esac
   $cxx $flags "$@" -o "$out/$name"
@@ -1159,9 +1165,11 @@ for t in "${WANTED[@]}"; do
       echo "== GuiThreadTest"
       spirv_host thread
       ai_avx2
-      $cxx -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-misleading-indentation -Wno-delete-non-virtual-dtor \
-        -o "$out/GuiThreadTest" tests/GuiThreadTest.cpp tests/HostThreads.cpp src/Process/WindowsCabinet.cpp src/Graphics/Graphics2D/Device/*.cpp src/Graphics/Graphics2D/ScaledRenderer2D.cpp src/Graphics/Graphics2D/MultiScaleRenderer2D.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Kernel/Clipboard.cpp src/Math/FloatMath.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp \
+      proofing_host
+      take_sources tests/GuiThreadTest.cpp tests/HostThreads.cpp src/Process/WindowsCabinet.cpp src/Graphics/Graphics2D/Device/*.cpp src/Graphics/Graphics2D/ScaledRenderer2D.cpp src/Graphics/Graphics2D/MultiScaleRenderer2D.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/Kernel/Clipboard.cpp src/Math/FloatMath.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp \
         src/Hardware/Keyboard/KeyCodes.cpp src/Hardware/Pen/PenMouse.cpp src/Hardware/Pen/CompositePen.cpp src/Graphics/Graphics2D/Software/*.cpp src/Gui/*.cpp src/Gui/Controls/*.cpp src/Gui/Windows/*.cpp src/Desktop/*.cpp src/Network/Vpn/VpnSettings.cpp src/Network/Vpn/VpnTypes.cpp $appman_src $ai_src src/Rtc/*.cpp src/Network/Tls/TlsKeys.cpp src/Executable/*.cpp src/Spreadsheet/*.cpp src/Browser/HtmlDocument.cpp src/Browser/Renderer.cpp src/Browser/RendererBoxes.cpp src/Browser/Media.cpp src/Browser/Page.cpp src/Layout/*.cpp src/Paint/*.cpp src/Font/*.cpp src/Browser/Objects.cpp src/Browser/MseClip.cpp src/Browser/Svg.cpp src/Browser/Canvas.cpp src/Browser/DomBindings*.cpp src/Browser/WebGlPrelude.cpp src/Browser/WebGpuPrelude.cpp src/WebGl/*.cpp src/Wasm/*.cpp $jit_rt src/Dom/*.cpp src/Browser/Css.cpp src/Browser/PageLayout.cpp src/Browser/Url.cpp src/Browser/WebUrl.cpp src/Browser/CookieJar.cpp src/Browser/PublicSuffix.cpp src/Browser/Fetcher.cpp src/Browser/WebPrelude.cpp src/Browser/PageHub.cpp src/Browser/CacheStore.cpp src/Browser/ServiceWorker.cpp src/Browser/WebPush.cpp src/Browser/ServiceWorkerPrelude.cpp src/Browser/ResourcePrefetcher.cpp src/Browser/SessionHistory.cpp src/Network/Http/HttpUrl.cpp src/Network/Dns/AddressText.cpp src/Script/*.cpp src/Regex/Regex.cpp src/Database/*.cpp src/Database/Local/*.cpp src/Graphics/Graphics3D/BuiltinShaders.cpp tests/DesktopStubs.cpp $remote_src ${dxg_desktop/$spirv_object/$out/spirv_host_tsan.o} src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.cpp src/Hardware/Acpi/AmlInterpreter.cpp $gui_audio src/FileSystem/FileSystemTypes.cpp
+      $cxx -std=c++20 -O1 -g -fsanitize=thread -pthread -I src -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable -Wno-misleading-indentation -Wno-delete-non-virtual-dtor \
+        -o "$out/GuiThreadTest" "${sources[@]}"
       "$out/GuiThreadTest" ;;
     *) echo "unknown test $t"; exit 2 ;;
   esac
