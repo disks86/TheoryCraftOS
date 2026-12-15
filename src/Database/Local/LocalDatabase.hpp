@@ -117,8 +117,17 @@ class LocalConnection final : public IConnection {
     database_.end_session(this);
     open_ = false;
   }
+  // The tables and their columns; a table's definition is put together from its columns.
+  DbCatalogShape catalog_shape() const override;
+  DbStatus list_objects(DbObjectKind kind, const DbScope& scope, DbObjectList* out) override;
+  DbStatus object_definition(DbObjectKind kind, const DbScope& scope, String* out) override;
 
  private:
+  DbStatus describe(StringView table, UniquePointer<IResultSet>* rows);
+  DbStatus no_memory() {
+    error_.set(DbStatus::OutOfMemory, "out of memory");
+    return DbStatus::OutOfMemory;
+  }
   DbStatus closed() {
     error_.set(DbStatus::Closed, "the connection is closed");
     return DbStatus::Closed;
@@ -142,6 +151,12 @@ class LocalDriver final : public IDatabaseDriver {
   LocalDatabase* find_database(StringView name) const;
 
   const char* name() const override { return "system"; }
+  const char* display_name() const override { return "System database"; }
+  DbLoginFields login_fields() const override {
+    DbLoginFields fields;
+    fields.host = fields.login = fields.user_required = fields.tls = false;
+    return fields;
+  }
   bool handles_scheme(StringView scheme) const override { return scheme.equals_ignore_case("system"); }
   uint16_t default_port() const override { return 0; }
   bool needs_transport() const override { return false; }

@@ -26,6 +26,7 @@ namespace gui {
 namespace {
 constexpr uint32_t kFolderFill = 0xFFFFD866, kFolderEdge = 0xFF806000, kPageEdge = 0xFF404040, kPageLine = 0xFF8080A0;
 constexpr uint32_t kDriveFill = 0xFFD0D0D0, kLed = 0xFF00C000;
+constexpr uint32_t kStoreFill = 0xFF8FB8E0, kStoreTop = 0xFFC4DCF2, kStoreEdge = 0xFF204870, kTableHead = 0xFF4F81BD, kViewHead = 0xFF5F9F5F, kKeyFill = 0xFFE0B000, kKeyEdge = 0xFF806000;
 }  // namespace
 
 void draw_item_icon(Painter& painter, ItemIcon icon, int32_t x, int32_t y, int32_t size) {
@@ -46,6 +47,86 @@ void draw_item_icon(Painter& painter, ItemIcon icon, int32_t x, int32_t y, int32
       painter.outline(box(1, 5, 14, 7), kPageEdge);
       painter.line(x + 2 * s, y + 7 * s, x + 13 * s, y + 7 * s, painter.theme().shadow);
       painter.fill(box(11, 9, 2, 1), kLed);
+      break;
+    case ItemIcon::Server:   // two units of a rack, each with its light
+      for (int32_t unit = 0; unit < 2; ++unit) {
+        painter.fill(box(2, 2 + unit * 6, 12, 6), kDriveFill);
+        painter.outline(box(2, 2 + unit * 6, 12, 6), kPageEdge);
+        painter.fill(box(4, 4 + unit * 6, 5, 1), kPageEdge);
+        painter.fill(box(11, 4 + unit * 6, 2, 2), kLed);
+      }
+      break;
+    case ItemIcon::Database:   // a drum
+      painter.fill(box(3, 3, 10, 10), kStoreFill);
+      painter.fill(box(5, 13, 6, 1), kStoreFill);
+      painter.fill(box(4, 2, 8, 3), kStoreTop);
+      painter.fill(box(4, 1, 8, 1), kStoreEdge);
+      painter.fill(box(3, 2, 1, 1), kStoreEdge);
+      painter.fill(box(12, 2, 1, 1), kStoreEdge);
+      painter.fill(box(2, 3, 1, 10), kStoreEdge);
+      painter.fill(box(13, 3, 1, 10), kStoreEdge);
+      painter.fill(box(3, 13, 1, 1), kStoreEdge);
+      painter.fill(box(12, 13, 1, 1), kStoreEdge);
+      painter.fill(box(4, 14, 8, 1), kStoreEdge);
+      for (int32_t ring = 0; ring < 3; ++ring) painter.fill(box(4, 5 + ring * 3, 8, 1), kStoreEdge);
+      break;
+    case ItemIcon::Schema:   // a box that holds two smaller ones
+      painter.outline(box(1, 2, 14, 12), kPageEdge);
+      painter.fill(box(2, 3, 12, 2), kFolderFill);
+      painter.fill(box(3, 7, 4, 5), kStoreFill);
+      painter.outline(box(3, 7, 4, 5), kStoreEdge);
+      painter.fill(box(9, 7, 4, 5), kStoreFill);
+      painter.outline(box(9, 7, 4, 5), kStoreEdge);
+      break;
+    case ItemIcon::Table:   // a head over rows and columns; a view is the same with a green head and dotted lines
+    case ItemIcon::View: {
+      const bool table = icon == ItemIcon::Table;
+      painter.fill(box(1, 2, 14, 12), painter.theme().highlight);
+      painter.fill(box(1, 2, 14, 4), table ? kTableHead : kViewHead);
+      painter.outline(box(1, 2, 14, 12), kPageEdge);
+      for (int32_t row = 0; row < 2; ++row)
+        for (int32_t part = 0; part < 12; part += table ? 12 : 4) painter.fill(box(2 + part, 8 + row * 3, table ? 12 : 2, 1), kPageLine);
+      painter.fill(box(5, 6, 1, 7), kPageLine);
+      painter.fill(box(10, 6, 1, 7), kPageLine);
+      break;
+    }
+    case ItemIcon::Column:
+      painter.fill(box(5, 2, 6, 12), painter.theme().highlight);
+      painter.fill(box(5, 2, 6, 4), kTableHead);
+      painter.outline(box(5, 2, 6, 12), kPageEdge);
+      painter.fill(box(6, 8, 4, 1), kPageLine);
+      painter.fill(box(6, 11, 4, 1), kPageLine);
+      break;
+    case ItemIcon::Key:
+      painter.fill(box(1, 5, 6, 6), kKeyFill);
+      painter.outline(box(1, 5, 6, 6), kKeyEdge);
+      painter.fill(box(3, 7, 2, 2), painter.theme().highlight);
+      painter.fill(box(7, 7, 8, 2), kKeyEdge);
+      painter.fill(box(11, 9, 1, 2), kKeyEdge);
+      painter.fill(box(13, 9, 2, 3), kKeyEdge);
+      break;
+    case ItemIcon::Index:   // rows with a pointer at one of them
+      for (int32_t row = 0; row < 4; ++row) painter.fill(box(7, 3 + row * 3, 8, 1), kPageEdge);
+      for (int32_t i = 0; i < 3; ++i) painter.fill(box(2 + i, 4 + i, 1, 5 - 2 * i), kTableHead);
+      break;
+    case ItemIcon::Function: {   // "fx" in a frame
+      painter.fill(box(1, 1, 14, 14), painter.theme().highlight);
+      painter.outline(box(1, 1, 14, 14), kStoreEdge);
+      painter.fill(box(5, 3, 3, 1), kStoreEdge);
+      painter.fill(box(4, 4, 1, 9), kStoreEdge);
+      painter.fill(box(3, 7, 4, 1), kStoreEdge);
+      for (int32_t i = 0; i < 4; ++i) {
+        painter.fill(box(9 + i, 8 + i, 1, 1), kStoreEdge);
+        painter.fill(box(12 - i, 8 + i, 1, 1), kStoreEdge);
+      }
+      break;
+    }
+    case ItemIcon::Sequence:   // steps that go up
+      for (int32_t step = 0; step < 4; ++step) {
+        painter.fill(box(2 + step * 3, 11 - step * 3, 3, 3 + step * 3), kStoreFill);
+        painter.fill(box(2 + step * 3, 11 - step * 3, 3, 1), kStoreEdge);
+      }
+      painter.fill(box(2, 14, 12, 1), kStoreEdge);
       break;
     default:
       painter.fill(box(3, 1, 10, 14), painter.theme().highlight);

@@ -498,6 +498,8 @@ add_executable(BOOTX64
   src/Database/TextResultSet.cpp
   src/Database/ConnectionOptions.cpp
   src/Database/DatabaseManager.cpp
+  src/Database/Catalog.cpp
+  src/Database/SqlScript.cpp
   src/Browser/HtmlDocument.cpp
   src/Browser/Css.cpp
   src/Browser/Media.cpp
@@ -692,9 +694,76 @@ add_executable(BOOTX64
   src/Database/Local/LocalDatabase.cpp
   src/Database/Local/SystemSettings.cpp
   src/Database/Net/NetworkTransport.cpp
+  src/Database/Net/TdsHandshakeSocket.cpp
   src/Database/Postgres/PostgresAuth.cpp
   src/Database/Postgres/PostgresConnection.cpp
+  src/Database/Postgres/PostgresCatalog.cpp
   src/Database/Postgres/PostgresDriver.cpp
+  src/Database/MySql/MySqlAuth.cpp
+  src/Database/MySql/MySqlCatalog.cpp
+  src/Database/MySql/MySqlConnection.cpp
+  src/Database/MySql/MySqlDriver.cpp
+  src/Database/MySql/MySqlEd25519.cpp
+  src/Database/MySql/MySqlText.cpp
+  src/Database/MySql/MySqlValue.cpp
+  src/Database/Redis/RedisConnection.cpp
+  src/Database/Redis/RedisDriver.cpp
+  src/Database/Redis/RedisProtocol.cpp
+  src/Database/Redis/RedisShape.cpp
+  src/Database/Redis/RedisText.cpp
+  src/Database/Mongo/Bson.cpp
+  src/Database/Mongo/MongoAuth.cpp
+  src/Database/Mongo/MongoCatalog.cpp
+  src/Database/Mongo/MongoCommands.cpp
+  src/Database/Mongo/MongoConnection.cpp
+  src/Database/Mongo/MongoDriver.cpp
+  src/Database/Mongo/MongoScript.cpp
+  src/Database/Mongo/MongoTable.cpp
+  src/Database/Sqlite/Aggregate.cpp
+  src/Database/Sqlite/Alter.cpp
+  src/Database/Sqlite/BTree.cpp
+  src/Database/Sqlite/Change.cpp
+  src/Database/Sqlite/ChangePlan.cpp
+  src/Database/Sqlite/Check.cpp
+  src/Database/Sqlite/Common.cpp
+  src/Database/Sqlite/CoreFunctions.cpp
+  src/Database/Sqlite/Cursor.cpp
+  src/Database/Sqlite/DateFunctions.cpp
+  src/Database/Sqlite/Define.cpp
+  src/Database/Sqlite/Engine.cpp
+  src/Database/Sqlite/Eval.cpp
+  src/Database/Sqlite/ForeignKeys.cpp
+  src/Database/Sqlite/Format.cpp
+  src/Database/Sqlite/Json.cpp
+  src/Database/Sqlite/JsonFunctions.cpp
+  src/Database/Sqlite/Maintenance.cpp
+  src/Database/Sqlite/MathFunctions.cpp
+  src/Database/Sqlite/Numeric.cpp
+  src/Database/Sqlite/Pager.cpp
+  src/Database/Sqlite/Parser.cpp
+  src/Database/Sqlite/ParserStatements.cpp
+  src/Database/Sqlite/Planner.cpp
+  src/Database/Sqlite/Pragma.cpp
+  src/Database/Sqlite/Record.cpp
+  src/Database/Sqlite/Resolver.cpp
+  src/Database/Sqlite/RowStore.cpp
+  src/Database/Sqlite/Schema.cpp
+  src/Database/Sqlite/SelectRun.cpp
+  src/Database/Sqlite/SharedFile.cpp
+  src/Database/Sqlite/SqliteCatalog.cpp
+  src/Database/Sqlite/SqliteConnection.cpp
+  src/Database/Sqlite/SqliteDriver.cpp
+  src/Database/Sqlite/Token.cpp
+  src/Database/Sqlite/Value.cpp
+  src/Database/Sqlite/Window.cpp
+  src/Database/SqlServer/SqlServerCatalog.cpp
+  src/Database/SqlServer/SqlServerConnection.cpp
+  src/Database/SqlServer/SqlServerDriver.cpp
+  src/Database/SqlServer/SqlServerLogin.cpp
+  src/Database/SqlServer/TdsAnswer.cpp
+  src/Database/SqlServer/TdsChannel.cpp
+  src/Database/SqlServer/TdsText.cpp
+  src/Database/SqlServer/TdsTypes.cpp
   src/Math/Vector.hpp
   src/Math/Matrix.hpp
   src/Hardware/Bus/Pci/LegacyPciBus.cpp
@@ -930,7 +999,11 @@ add_executable(BOOTX64
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
   src/Desktop/Presenter.cpp
+  src/Desktop/DatabaseConnectionDialog.cpp
+  src/Desktop/DatabaseNavigator.cpp
   src/Desktop/DatabaseQuery.cpp
+  src/Desktop/DatabaseQueryPage.cpp
+  src/Desktop/DatabaseSources.cpp
   src/Desktop/WebBrowser.cpp
   src/Desktop/WebNotifications.cpp
   src/Desktop/ThunderboltPrompts.cpp
@@ -973,6 +1046,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ProgressBar.cpp
   src/Gui/Controls/TerminalView.cpp
   src/Gui/Controls/TreeView.cpp
+  src/Gui/Controls/SplitView.cpp
   src/Gui/Controls/Button.cpp
   src/Gui/Controls/TextBox.cpp
   src/Gui/Controls/DropDown.cpp

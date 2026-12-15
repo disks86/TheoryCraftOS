@@ -2272,14 +2272,14 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     crypto::DrbgRandom web_random(smb_entropy);   // crypto.getRandomValues() and the keys web pages make
     if (web_random.initialize(ConstByteView(tpm_seed, have_tpm_seed ? sizeof tpm_seed : 0))) browser::set_system_random(&web_random);   // (the TPM's bytes are added to the seed)
     network::StackSetNetwork smb_network(stacks);
-    // Databases (PostgreSQL) for the programs that want them, reached over the same interfaces. TLS needs a trust store, which this system does not ship:
-    // connections are plain until one is given (SystemDatabases::transport().set_tls()).
+    // Databases for the programs that want them, reached over the same interfaces. Encrypted connections and SQLite files need the root certificates and
+    // the volumes, which are given once those are there (below).
     database::SystemDatabases databases(shared_allocator, smb_network, &smb_random);
     desktop.set_databases(&databases.manager());
     // Web pages for the browser, over the same interfaces. https:// is given its trust store once the volumes are mounted (below).
     browser::HttpPageLoader page_loader(stacks, shared_allocator);
     desktop.set_page_loader(&page_loader);
-    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" driver(s): ").text(databases.manager().driver(0)->name());
+    Entry(Level::Info, "Database").dec(databases.manager().driver_count()).text(" drivers: PostgreSQL, MySQL, SQL Server, SQLite, MongoDB, Redis");
     network::SmbEnvironment smb_environment;
     smb_environment.random = &smb_random;
     smb_environment.filetime = smb_filetime;
@@ -2835,7 +2835,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         }
       }
     }
-    // The system database: one file on the root volume (/AppStore/System/system.db) where the OS and its programs keep their settings; the database query
+    // The system database: one file on the root volume (/AppStore/System/system.db) where the OS and its programs keep their settings; the Database
     // window can open it too (system://localhost/system). Without a writable root volume it lives in memory for this session.
     database::local::LocalDatabase system_database(shared_allocator, &explorer_files.file_system(), filesystem::layout::kSystemDatabase);
     system_database.open();
@@ -2848,6 +2848,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     web_tls.clock = unix_seconds;
     web_tls.clock_context = st;
     page_loader.set_tls(&web_tls);
+    databases.transport().set_tls(&web_tls);
+    databases.set_file_system(&explorer_files.file_system());
     Entry(Level::Info, "Web").dec(roots).text(" trusted root certificates");
     // Remote Desktop (RDP and VNC): the same interfaces, random numbers, root certificates and accepted identities as the other clients.
     if (!smb_random.ready()) smb_random.initialize();

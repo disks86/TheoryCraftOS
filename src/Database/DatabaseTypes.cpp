@@ -36,6 +36,7 @@ const char* db_status_name(DbStatus status) {
     case DbStatus::Closed: return "closed";
     case DbStatus::TooLarge: return "answer too large";
     case DbStatus::NotSupported: return "not supported";
+    case DbStatus::Cancelled: return "cancelled";
     case DbStatus::OutOfMemory: return "out of memory";
   }
   return "unknown";

@@ -101,7 +101,6 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       battery_menu_(allocator),
       battery_settings_(allocator),
       battery_confirm_dialog_(allocator),
-      database_url_(allocator),
       extra_explorers_(allocator),
       extra_notepads_(allocator),
       extra_paints_(allocator),
@@ -677,7 +676,8 @@ void Desktop::setup_database_query(DatabaseQuery& query) {
   query.set_file_dialog(&file_dialog_);
   query.set_file_system(fs_);
   query.set_databases(databases_);
-  query.set_settings(settings_, database_url_.view());
+  query.set_sources(database_sources_.get());
+  query.set_settings(settings_);
   query.set_clock(&now_us_);
 }
 
@@ -766,9 +766,19 @@ void Desktop::set_settings(database::local::SystemSettings* settings, StringView
     settings_ = settings;
     sessions_ = settings ? UniquePointer<SessionStore>::make(allocator_, allocator_, settings->database()) : UniquePointer<SessionStore>();
     browser_store_ = settings ? UniquePointer<BrowserStore>::make(allocator_, allocator_, settings->database()) : UniquePointer<BrowserStore>();
-    database_url_.assign(database_url);
-    database_query_.set_settings(settings, database_url_.view());
-    for (auto& q : extra_queries_) q->set_settings(settings, database_url_.view());
+    // The saved database connections: one list, shared by all Database windows. (The windows let go of the old one before it is gone.)
+    auto sources = UniquePointer<DatabaseSources>::make(allocator_, allocator_, settings ? &settings->database() : nullptr);
+    if (sources) {
+      if (!database_url.empty()) sources->set_system_database(database_url);
+      if (settings) sources->take_over(*settings);
+    }
+    database_query_.set_sources(sources.get());
+    database_query_.set_settings(settings);
+    for (auto& q : extra_queries_) {
+      q->set_sources(sources.get());
+      q->set_settings(settings);
+    }
+    database_sources_ = util::move(sources);
   });
 }
 
@@ -986,7 +996,12 @@ void Desktop::reap_closed() {
     sweep(extra_sheets_);
     sweep(extra_writers_);
     sweep(extra_presenters_);
-    sweep(extra_queries_);
+    // (a Database window may still wait for a server: it goes as soon as that has ended, so that nobody waits here)
+    for (uint64_t i = extra_queries_.count(); i > 0; --i) {
+      if (extra_queries_[i - 1]->manager()) continue;
+      if (extra_queries_[i - 1]->idle()) extra_queries_.remove_at(i - 1);
+      else __atomic_store_n(&reap_needed_, true, __ATOMIC_RELEASE);
+    }
     sweep(extra_browsers_);
     sweep(extra_terminals_);
     sweep(extra_calculators_);
@@ -1234,19 +1249,19 @@ uint32_t Desktop::database_query_count() const {
   return n;
 }
 
-// The query window to open a SQL file in: the one that already shows it, an open empty one, or a new one.
+// The Database window to open a SQL file in: the one that already shows it, any other that is open (it gets a tab there), or a new one.
 DatabaseQuery* Desktop::database_query_for(StringView path) {
   DatabaseQuery* found = nullptr;
   window_.locked([&] {
-    DatabaseQuery* blank = nullptr;
+    DatabaseQuery* open = nullptr;
     auto look = [&](DatabaseQuery& q) {
       if (!q.manager()) return;
-      if (q.path().equals(path)) found = &q;
-      else if (!blank && q.path().empty() && !q.editor().modified() && q.editor().text().empty()) blank = &q;
+      if (q.query_of(path) >= 0) found = &q;
+      else if (!open) open = &q;
     };
     look(database_query_);
     for (auto& e : extra_queries_) look(*e);
-    if (!found) found = blank ? blank : open_database_query();
+    if (!found) found = open ? open : open_database_query();
     if (found) found->activate();
   });
   return found;
@@ -1792,8 +1807,8 @@ Frame* Desktop::unsaved_frame() {
   for (auto& w : extra_writers_) look(*w, w->view().modified());
   look(presenter_, presenter_.modified());
   for (auto& p : extra_presenters_) look(*p, p->modified());
-  look(database_query_, database_query_.editor().modified());
-  for (auto& q : extra_queries_) look(*q, q->editor().modified());
+  look(database_query_, database_query_.any_modified());
+  for (auto& q : extra_queries_) look(*q, q->any_modified());
   return found;
 }
 

@@ -528,7 +528,8 @@ struct FakeMouse final : hardware::IMouse {
   void at(uint32_t x, uint32_t y, uint8_t buttons) { events[tail++] = {0, 0, 0, buttons, true, x, y, 32767, 32767}; }
 };
 
-static bool wait_until(desktop::Desktop& d, uint64_t timeout_us, bool (*condition)(desktop::Desktop&)) {
+template <typename Condition>
+static bool wait_until(desktop::Desktop& d, uint64_t timeout_us, Condition condition) {
   const uint64_t end = now_us() + timeout_us;
   uint64_t uptime = 0;
   while (now_us() < end) {
@@ -537,6 +538,156 @@ static bool wait_until(desktop::Desktop& d, uint64_t timeout_us, bool (*conditio
     sleep_ms(5);
   }
   return false;
+}
+
+// A database that takes its time: "slow" runs until it is stopped, and the list of tables waits for `gate`.
+struct SlowConnection final : database::IConnection {
+  SlowConnection(TestAllocator& a, int* sessions, int* running, int* gate) : alloc(a), error(a), sessions_(sessions), running_(running), gate_(gate) { __atomic_fetch_add(sessions_, 1, __ATOMIC_ACQ_REL); }
+  ~SlowConnection() { __atomic_fetch_sub(sessions_, 1, __ATOMIC_ACQ_REL); }
+  TestAllocator& alloc;
+  database::DbError error;
+  int *sessions_, *running_, *gate_;
+  const char* driver_name() const override { return "slow"; }
+  bool is_open() const override { return true; }
+  StringView server_version() const override { return "1"; }
+  bool encrypted() const override { return false; }
+  using IConnection::execute;
+  database::DbStatus execute(StringView sql, ArrayView<const database::DbParam>, UniquePointer<database::IResultSet>* result) override {
+    clear_cancel();
+    if (sql.equals("slow")) {
+      __atomic_fetch_add(running_, 1, __ATOMIC_ACQ_REL);
+      while (!cancel_requested()) sleep_ms(1);
+      __atomic_fetch_sub(running_, 1, __ATOMIC_ACQ_REL);
+      error.set(database::DbStatus::Cancelled, "stopped");
+      return database::DbStatus::Cancelled;
+    }
+    auto rs = UniquePointer<database::TextResultSet>::make(alloc, alloc);
+    rs->add_column("n", database::DbType::Integer);
+    rs->begin_row();
+    rs->add_cell("1");
+    rs->set_command("SELECT 1", 1);
+    if (result) *result = UniquePointer<database::IResultSet>(util::move(rs));
+    return database::DbStatus::Ok;
+  }
+  bool can_cancel() const override { return true; }
+  database::DbStatus begin() override { return database::DbStatus::Ok; }
+  database::DbStatus commit() override { return database::DbStatus::Ok; }
+  database::DbStatus rollback() override { return database::DbStatus::Ok; }
+  bool in_transaction() const override { return false; }
+  database::DbStatus ping() override { return database::DbStatus::Ok; }
+  const database::DbError& last_error() const override { return error; }
+  void close() override {}
+  database::DbCatalogShape catalog_shape() const override {
+    static const database::DbObjectKind kObjects[] = {database::DbObjectKind::Table};
+    database::DbCatalogShape shape;
+    shape.objects = ArrayView<const database::DbObjectKind>(kObjects, 1);
+    return shape;
+  }
+  database::DbStatus list_objects(database::DbObjectKind kind, const database::DbScope&, database::DbObjectList* out) override {
+    out->clear();
+    while (!__atomic_load_n(gate_, __ATOMIC_ACQUIRE) && !cancel_requested()) sleep_ms(1);
+    if (cancel_requested()) return database::DbStatus::Cancelled;
+    for (int i = 0; i < 50; ++i) {
+      database::DbObject o(alloc);
+      o.kind = kind;
+      o.name.assign("table");
+      out->push_back(util::move(o));
+    }
+    return database::DbStatus::Ok;
+  }
+};
+struct SlowDriver final : database::IDatabaseDriver {
+  explicit SlowDriver(TestAllocator& a) : alloc(a) {}
+  TestAllocator& alloc;
+  int sessions = 0, running = 0, gate = 0;
+  const char* name() const override { return "slow"; }
+  bool handles_scheme(StringView scheme) const override { return scheme.equals("slow"); }
+  uint16_t default_port() const override { return 1; }
+  bool needs_transport() const override { return false; }
+  database::DbStatus connect(const database::ConnectionOptions&, database::IDatabaseTransport&, UniquePointer<database::IConnection>* c, database::DbError*) override {
+    sleep_ms(5);
+    *c = UniquePointer<database::IConnection>(UniquePointer<SlowConnection>::make(alloc, alloc, &sessions, &running, &gate));
+    return database::DbStatus::Ok;
+  }
+};
+
+// The Database window with its worker threads: queries run side by side while the window answers, Stop ends one, and the window closes (and is taken down)
+// while servers are still at work.
+static void test_database_threads() {
+  TestAllocator a;
+  {
+    SlowDriver driver(a);
+    database::DatabaseManager databases(a);
+    databases.add_driver(&driver);
+    auto count = [](int& v) { return __atomic_load_n(&v, __ATOMIC_ACQUIRE); };
+    for (int round = 0; round < 3; ++round) {
+      Screen screen(a, 1024, 768);
+      desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
+      d.set_databases(&databases);
+      d.set_settings(nullptr, "slow://localhost/x");
+      CHECK(d.start());
+      __atomic_store_n(&driver.gate, 0, __ATOMIC_RELEASE);
+      desktop::DatabaseQuery* q = d.open_database_query();
+      desktop::DatabaseQuery* other = d.open_database_query();   // (one that is made and freed with its window)
+      d.window().locked([&] {
+        q->editor().set_text("slow");
+        CHECK(q->run_script());
+        q->new_document();
+        q->editor().set_text("slow");
+        CHECK(q->run_script() && !q->run_script());
+        other->editor().set_text("slow");
+        CHECK(other->run_script());
+        q->navigator().connect_source();
+      });
+      CHECK(wait_until(d, 5000000, [&](desktop::Desktop&) { return count(driver.running) == 3; }));
+      // Stop ends the query in front; the others go on, and the first one answers again.
+      d.window().locked([&] { q->stop(); });
+      CHECK(wait_until(d, 5000000, [&](desktop::Desktop&) { return count(driver.running) == 2 && !q->active().running(); }));
+      d.window().locked([&] {
+        q->editor().set_text("SELECT 1");
+        CHECK(q->run_script());
+      });
+      CHECK(wait_until(d, 5000000, [&](desktop::Desktop&) { return !q->active().running(); }));
+      d.window().locked([&] { CHECK(q->active().result_count() == 1 && q->query(0).running()); });
+      if (round == 0) {   // the tree fills once the server answers
+        const int32_t folder = [&] {
+          int32_t node = -1;
+          wait_until(d, 5000000, [&](desktop::Desktop&) {
+            bool there = false;
+            d.window().locked([&] {
+              gui::TreeView& tree = q->navigator().tree();
+              node = tree.child_count(tree.child_at(-1, 0)) ? tree.child_at(tree.child_at(-1, 0), 0) : -1;
+              there = node >= 0 && tree.node_text(node).equals("Tables");
+            });
+            return there;
+          });
+          return node;
+        }();
+        CHECK(folder >= 0);
+        d.window().locked([&] { q->navigator().tree().set_expanded(folder, true); });
+        __atomic_store_n(&driver.gate, 1, __ATOMIC_RELEASE);
+        CHECK(wait_until(d, 5000000, [&](desktop::Desktop&) { bool full = false; d.window().locked([&] { full = q->navigator().tree().child_count(folder) == 50; }); return full; }));
+      } else {
+        d.window().locked([&] {
+          gui::TreeView& tree = q->navigator().tree();
+          if (tree.child_count(tree.child_at(-1, 0))) tree.set_expanded(tree.child_at(tree.child_at(-1, 0), 0), true);
+        });
+      }
+      if (round < 2) {   // closed with queries that still run: their sessions end, and the second window is freed
+        d.window().locked([&] {
+          for (uint32_t i = 0; i < q->query_count(); ++i) q->query(i).editor().mark_saved();
+          other->editor().mark_saved();
+          q->close();
+          other->close();
+        });
+        CHECK(wait_until(d, 5000000, [&](desktop::Desktop&) { return count(driver.running) == 0 && count(driver.sessions) == 0; }));
+        CHECK(wait_until(d, 5000000, [&](desktop::Desktop& x) { return x.database_query().idle(); }));
+      }
+      d.stop();
+    }
+    CHECK(count(driver.running) == 0 && count(driver.sessions) == 0);
+  }
+  CHECK(a.live == 0);
 }
 
 static void test_desktop_threads() {
@@ -669,6 +820,7 @@ int main(int argc, char** argv) {
     test_destroying_controls();
   }
   test_desktop_threads();
+  test_database_threads();
   test_desktop_installed_apps_threads();
   if (g_failed) { printf("%d checks failed\n", g_failed.load()); return 1; }
   printf("gui threads: all checks passed\n");
