@@ -23,6 +23,7 @@
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Kernel/Clipboard.hpp"
 #include "Script/Number.hpp"
+#include "Spreadsheet/Formula.hpp"
 #include "Spreadsheet/NumberFormat.hpp"
 #include "Utility/AllocatedView.hpp"
 
@@ -480,7 +481,10 @@ void Spreadsheet::enter(uint32_t column, uint32_t row, StringView typed) {
     script::number_to_string(serial, &number);
     put(column, row, number.view());
   } else {
-    put(column, row, typed);
+    // A date would show as the number of its day in a cell without a format.
+    uint16_t format = sheet().format(column, row);
+    if (book_ && format == 0) format = book_->add_format(spreadsheet::format_of_result(allocator(), typed));
+    put(column, row, typed, format);
   }
   end_step(&undo_);
 }

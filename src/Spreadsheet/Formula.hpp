@@ -72,6 +72,9 @@ class FormulaTree {
   // deeply, or memory ran out. The views point into `formula`.
   [[nodiscard]] bool parse(StringView formula);
   const FormulaNode& root() const { return nodes_[root_]; }
+  uint32_t root_index() const { return root_; }
+  // Did parse() fail for lack of memory rather than for what the formula is?
+  bool out_of_memory() const { return out_of_memory_; }
   const FormulaNode& node(uint32_t index) const { return nodes_[index]; }
   // The nodes are 1 .. node_count() - 1, every one after its children and these in their order: going through them once gives the formula in
   // postfix order, and going backwards meets every node before its children. (A long sum is as deep as it is long: nothing here recurses.)
@@ -95,12 +98,15 @@ class FormulaTree {
   FormulaPiece piece_;
   bool space_before_ = false;
   uint32_t root_ = 0;
+  bool out_of_memory_ = false;
 };
 
 // The formula inside "=..." or "{=...}". False if the typed text is no formula.
 bool formula_of(StringView typed, StringView* formula, bool* array);
 // Can the typed formula be written into a file other programs read (see FormulaTree::parse)?
 bool is_portable_formula(allocators::IAllocator& allocator, StringView formula);
+// The number format that suits what the typed formula gives: one for dates or times when its outermost function gives those, else "".
+StringView format_of_result(allocators::IAllocator& allocator, StringView typed);
 
 // --- Functions
 struct FunctionInfo {

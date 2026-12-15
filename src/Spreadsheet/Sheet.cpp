@@ -18,9 +18,10 @@
 
 #include "Spreadsheet/Sheet.hpp"
 #include <new>
-#include "Math/FloatMath.hpp"
 #include "Script/Number.hpp"
+#include "Spreadsheet/Evaluator.hpp"
 #include "Spreadsheet/Formula.hpp"
+#include "Spreadsheet/Functions.hpp"
 #include "Spreadsheet/NumberFormat.hpp"
 #include "Spreadsheet/Workbook.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -41,20 +42,6 @@ double power_of_ten(int32_t n) {
   }
   result *= kTable[k > 22 ? 22 : k];
   return negative ? 1.0 / result : result;
-}
-
-double floor_of(double x) {
-  if (x >= 9e18 || x <= -9e18) return x;
-  int64_t t = static_cast<int64_t>(x);
-  if (static_cast<double>(t) > x) --t;
-  return static_cast<double>(t);
-}
-
-bool equal_text(StringView a, StringView b) {
-  if (a.size() != b.size()) return false;
-  for (uint64_t i = 0; i < a.size(); ++i)
-    if (upper(a[i]) != upper(b[i])) return false;
-  return true;
 }
 }  // namespace
 
@@ -95,7 +82,7 @@ bool Sheet::parse_number(StringView text, double* out) {
   return true;
 }
 
-void Sheet::format_number(double v, String* out) {
+void Sheet::format_number(double v, String* out, uint32_t digits_shown) {
   out->clear();
   if (v != v || v > 1e308 || v < -1e308) {
     out->assign("#NUM!");
@@ -115,9 +102,9 @@ void Sheet::format_number(double v, String* out) {
   while (m >= 10) { m /= 10; ++e; }
   while (m < 1e-15) { m *= 1e16; e -= 16; }
   while (m < 1) { m *= 10; --e; }
-  // Whole numbers show all their digits (up to 15), anything else ten significant digits: 1/3 reads 0.3333333333, and 0.1+0.2 reads 0.3.
+  // Whole numbers show all their digits (up to 15), anything else (usually) ten significant digits: 1/3 reads 0.3333333333, and 0.1+0.2 reads 0.3.
   const bool whole = v == floor_of(v) && v < 1e15;
-  const int32_t places = whole ? 15 : 10;
+  const int32_t places = whole || digits_shown > 15 ? 15 : static_cast<int32_t>(digits_shown);
   uint64_t d = static_cast<uint64_t>(m * power_of_ten(places - 1) + 0.5);
   if (d >= static_cast<uint64_t>(power_of_ten(places))) {
     d /= 10;
@@ -191,646 +178,6 @@ bool Sheet::parse_reference(StringView text, uint32_t* column, uint32_t* row) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------------
-// Formulas
-
-class FormulaParser {
- public:
-  FormulaParser(Sheet& sheet, StringView source, List<Sheet::Place>* pending) : sheet_(sheet), a_(sheet.allocator_), src_(source), pending_(pending) {}
-
-  // After parse_all(): was there something in the formula that cannot be worked out here, though another program may know it?
-  bool unknown() const { return unknown_ || syntax_; }
-  // Was every cell the formula depends on seen all the same?
-  bool sees_all() const { return !syntax_ && !hidden_; }
-  // When the cells it reads last changed.
-  uint32_t newest() const { return newest_; }
-
-  Value parse_all() {
-    Value v = expression();
-    blanks();
-    if (pos_ < src_.size() || syntax_) [[unlikely]] return error(ErrorKind::Syntax);
-    if (v.kind == ValueKind::Range) [[unlikely]] {
-      unknown_ = true;   // (what programs make of an area where one value belongs differs)
-      return error(ErrorKind::Value);
-    }
-    return v;
-  }
-
- private:
-  static constexpr uint32_t kMaxDepth = 40;
-
-  Value empty() { return Value(a_); }
-  Value number(double d) {
-    Value v(a_);
-    v.kind = ValueKind::Number;
-    v.number = d;
-    return v;
-  }
-  Value truth(bool b) {
-    Value v = number(b ? 1 : 0);
-    v.kind = ValueKind::Boolean;
-    return v;
-  }
-  Value error(ErrorKind e) {
-    Value v(a_);
-    v.kind = ValueKind::Error;
-    v.error = e;
-    return v;
-  }
-  Value text(StringView s) {
-    Value v(a_);
-    v.kind = ValueKind::Text;
-    v.text.assign(s);
-    return v;
-  }
-  Value copy(const Value& from) {
-    Value v(a_);
-    v.kind = from.kind;
-    v.number = from.number;
-    v.error = from.error;
-    v.text.assign(from.text.view());
-    v.sheet = from.sheet;
-    v.c0 = from.c0; v.r0 = from.r0; v.c1 = from.c1; v.r1 = from.r1;
-    return v;
-  }
-
-  void blanks() {
-    while (pos_ < src_.size() && src_[pos_] == ' ') ++pos_;
-  }
-  char peek() {
-    blanks();
-    return pos_ < src_.size() ? src_[pos_] : '\0';
-  }
-  bool eat(char c) {
-    if (peek() != c) return false;
-    ++pos_;
-    return true;
-  }
-
-  // What a value is as a number: Number, an empty cell (0), text that reads as a number. Anything else is the error to give.
-  ErrorKind as_number(const Value& v, double* out) {
-    switch (v.kind) {
-      case ValueKind::Number:
-      case ValueKind::Boolean: *out = v.number; return ErrorKind::None;
-      case ValueKind::Empty: *out = 0; return ErrorKind::None;
-      case ValueKind::Text: return Sheet::parse_number(v.text.view(), out) ? ErrorKind::None : ErrorKind::Value;
-      case ValueKind::Error: return v.error;
-      default: return ErrorKind::Value;
-    }
-  }
-  void as_text(const Value& v, String* out) {
-    if (v.kind == ValueKind::Number) Sheet::format_number(v.number, out);
-    else if (v.kind == ValueKind::Boolean) out->assign(v.number != 0 ? "TRUE" : "FALSE");
-    else if (v.kind == ValueKind::Text) out->assign(v.text.view());
-    else out->clear();
-  }
-
-  Value expression() {
-    if (++depth_ > kMaxDepth) [[unlikely]] {
-      syntax_ = true;
-      --depth_;
-      return error(ErrorKind::Syntax);
-    }
-    Value left = concatenation();
-    for (;;) {
-      blanks();
-      if (pos_ >= src_.size()) break;
-      const char c = src_[pos_];
-      int op = 0;   // 1 =, 2 <>, 3 <, 4 >, 5 <=, 6 >=
-      uint32_t length = 1;
-      if (c == '=') op = 1;
-      else if (c == '<' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '>') { op = 2; length = 2; }
-      else if (c == '<' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') { op = 5; length = 2; }
-      else if (c == '<') op = 3;
-      else if (c == '>' && pos_ + 1 < src_.size() && src_[pos_ + 1] == '=') { op = 6; length = 2; }
-      else if (c == '>') op = 4;
-      if (!op) break;
-      pos_ += length;
-      Value right = concatenation();
-      left = compare(op, left, right);
-    }
-    --depth_;
-    return left;
-  }
-
-  Value compare(int op, const Value& l, const Value& r) {
-    if (skip_) return number(0);
-    if (l.kind == ValueKind::Error) return copy(l);
-    if (r.kind == ValueKind::Error) return copy(r);
-    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return area_error(l, r);
-    int order;
-    if (l.kind == ValueKind::Text && r.kind == ValueKind::Text) {
-      order = 0;
-      const uint64_t n = l.text.size() < r.text.size() ? l.text.size() : r.text.size();
-      for (uint64_t i = 0; i < n && order == 0; ++i) {
-        const char a = upper(l.text[i]), b = upper(r.text[i]);
-        order = a < b ? -1 : a > b ? 1 : 0;
-      }
-      if (order == 0) order = l.text.size() < r.text.size() ? -1 : l.text.size() > r.text.size() ? 1 : 0;
-    } else if (l.kind == ValueKind::Text || r.kind == ValueKind::Text) {
-      order = l.kind == ValueKind::Text ? 1 : -1;   // numbers sort before text
-      if (l.kind == ValueKind::Boolean || r.kind == ValueKind::Boolean) order = l.kind == ValueKind::Boolean ? 1 : -1;
-      if (l.kind == ValueKind::Empty || r.kind == ValueKind::Empty) order = l.kind == ValueKind::Text ? (l.text.empty() ? 0 : 1) : (r.text.empty() ? 0 : -1);
-    } else {
-      const bool l_truth = l.kind == ValueKind::Boolean, r_truth = r.kind == ValueKind::Boolean;
-      const double a = l.kind == ValueKind::Empty ? 0 : l.number, b = r.kind == ValueKind::Empty ? 0 : r.number;
-      const double scale = (a < 0 ? -a : a) > (b < 0 ? -b : b) ? (a < 0 ? -a : a) : (b < 0 ? -b : b);
-      const double diff = a - b;
-      order = (diff < 0 ? -diff : diff) <= scale * 1e-12 ? 0 : (a < b ? -1 : 1);
-      if (l_truth != r_truth && l.kind != ValueKind::Empty && r.kind != ValueKind::Empty) order = l_truth ? 1 : -1;   // truth values sort after everything
-    }
-    bool result = false;
-    switch (op) {
-      case 1: result = order == 0; break;
-      case 2: result = order != 0; break;
-      case 3: result = order < 0; break;
-      case 4: result = order > 0; break;
-      case 5: result = order <= 0; break;
-      default: result = order >= 0; break;
-    }
-    return truth(result);
-  }
-
-  // An area in the place of one value: array formulas work with those.
-  Value area_error(const Value& l, const Value& r) {
-    see(l);
-    see(r);
-    unknown_ = true;
-    return error(ErrorKind::Value);
-  }
-  // Marks the cells of an area as read (and asks for those that are not worked out).
-  void see(const Value& v) {
-    if (v.kind != ValueKind::Range || skip_) return;
-    Totals ignored;
-    fold_argument(&ignored, v);
-  }
-
-  Value concatenation() {
-    Value left = additive();
-    while (peek() == '&') {
-      ++pos_;
-      Value right = additive();
-      if (skip_) { left = number(0); continue; }
-      if (left.kind == ValueKind::Error) continue;
-      if (right.kind == ValueKind::Error) { left = copy(right); continue; }
-      if (left.kind == ValueKind::Range || right.kind == ValueKind::Range) { left = area_error(left, right); continue; }
-      String joined(a_), part(a_);
-      as_text(left, &joined);
-      as_text(right, &part);
-      joined.append(part.view());
-      left = text(joined.view());
-    }
-    return left;
-  }
-
-  Value arithmetic(char op, const Value& l, const Value& r) {
-    if (skip_) return number(0);
-    double a = 0, b = 0;
-    if (l.kind == ValueKind::Range || r.kind == ValueKind::Range) [[unlikely]] return area_error(l, r);
-    ErrorKind e = as_number(l, &a);
-    if (e == ErrorKind::None) e = as_number(r, &b);
-    if (e != ErrorKind::None) [[unlikely]] return error(e);
-    switch (op) {
-      case '+': return number(a + b);
-      case '-': return number(a - b);
-      case '*': return number(a * b);
-      case '/': return b == 0 ? error(ErrorKind::DivideByZero) : number(a / b);
-      default: return raise(a, b);
-    }
-  }
-
-  Value raise(double a, double b) {
-    const bool integer = b == floor_of(b) && b >= -1000 && b <= 1000;
-    if (integer) {   // by repeated squaring: exact for the usual cases, and defined for a negative base
-      if (a == 0 && b < 0) [[unlikely]] return error(ErrorKind::DivideByZero);
-      uint32_t k = static_cast<uint32_t>(b < 0 ? -b : b);
-      double result = 1, base = a;
-      while (k) {
-        if (k & 1) result *= base;
-        base *= base;
-        k >>= 1;
-      }
-      return number(b < 0 ? 1.0 / result : result);
-    }
-    if (a < 0) [[unlikely]] return error(ErrorKind::Number);
-    if (a == 0) return number(b > 0 ? 0 : 1);
-    return number(fmath::pow(a, b));
-  }
-
-  Value additive() {
-    Value left = multiplicative();
-    for (;;) {
-      const char c = peek();
-      if (c != '+' && c != '-') break;
-      ++pos_;
-      Value right = multiplicative();
-      left = arithmetic(c, left, right);
-    }
-    return left;
-  }
-
-  Value multiplicative() {
-    Value left = power();
-    for (;;) {
-      const char c = peek();
-      if (c != '*' && c != '/') break;
-      ++pos_;
-      Value right = power();
-      left = arithmetic(c, left, right);
-    }
-    return left;
-  }
-
-  Value power() {
-    Value base = unary();
-    while (peek() == '^') {
-      ++pos_;
-      Value exponent = unary();
-      base = arithmetic('^', base, exponent);
-    }
-    return base;
-  }
-
-  Value unary() {
-    const char c = peek();
-    if (c == '-' || c == '+') {
-      ++pos_;
-      if (++depth_ > kMaxDepth) [[unlikely]] {
-        syntax_ = true;
-        --depth_;
-        return error(ErrorKind::Syntax);
-      }
-      Value v = unary();
-      --depth_;
-      if (c == '+' || skip_) return v;
-      double d = 0;
-      const ErrorKind e = as_number(v, &d);
-      return e != ErrorKind::None ? error(e) : number(-d);
-    }
-    Value v = primary();
-    while (peek() == '%') {
-      ++pos_;
-      Value hundred = number(100);
-      v = arithmetic('/', v, hundred);
-    }
-    return v;
-  }
-
-  // A cell's value, or Pending when the sheet has to work it out first.
-  Value cell_value(Sheet& from, uint32_t column, uint32_t row) {
-    Value v(a_);
-    if (skip_) {
-      v.kind = ValueKind::Number;
-      return v;
-    }
-    read_cell(from, from.cell(column, row), &v);
-    if (from.cleared_at_ > newest_) newest_ = from.cleared_at_;
-    return v;
-  }
-  void read_cell(Sheet& from, Sheet::Cell* cell, Value* v) {
-    if (cell && cell->changed_at > newest_) newest_ = cell->changed_at;
-    if (cell && cell->typed_at > newest_) newest_ = cell->typed_at;
-    from.value_of(cell, pending_, v);
-  }
-
-  // The sheet a reference names, or nullptr.
-  Sheet* sheet_of(StringView written) {
-    if (written.empty()) return &sheet_;
-    String name(a_);
-    if (!sheet_.book_ || !append_unquoted_sheet(&name, written)) return nullptr;
-    return sheet_.book_->find_sheet(name.view());
-  }
-
-  Value primary() {
-    const char c = peek();
-    if (c == '\0') [[unlikely]] {
-      syntax_ = true;
-      return error(ErrorKind::Syntax);
-    }
-    if (c == '(') {
-      ++pos_;
-      Value v = expression();
-      if (!eat(')')) syntax_ = true;
-      return v;
-    }
-    if (c == '"') {
-      ++pos_;
-      String s(a_);
-      for (;;) {
-        if (pos_ >= src_.size()) [[unlikely]] {
-          syntax_ = true;
-          return error(ErrorKind::Syntax);
-        }
-        const char ch = src_[pos_++];
-        if (ch == '"') {
-          if (pos_ < src_.size() && src_[pos_] == '"') {   // "" is a quote inside the text
-            s.push_back('"');
-            ++pos_;
-            continue;
-          }
-          break;
-        }
-        s.push_back(ch);
-      }
-      return text(s.view());
-    }
-    uint64_t after = pos_;
-    Reference ref;
-    if (read_reference(src_, &after, &ref)) {
-      pos_ = after;
-      Sheet* from = sheet_of(ref.sheet);
-      if (!from) [[unlikely]] return error(ErrorKind::Reference);
-      if (!ref.area) return cell_value(*from, ref.c0, ref.r0);
-      ref.normalize();
-      Value range(a_);
-      range.kind = ValueKind::Range;
-      range.sheet = from;
-      range.c0 = ref.c0;
-      range.c1 = ref.c1;
-      range.r0 = ref.r0;
-      range.r1 = ref.r1;
-      return range;
-    }
-    if (is_digit(c) || c == '.') {
-      uint64_t i = pos_;
-      while (i < src_.size() && (is_digit(src_[i]) || src_[i] == '.')) ++i;
-      if (i < src_.size() && (src_[i] == 'e' || src_[i] == 'E')) {
-        uint64_t j = i + 1;
-        if (j < src_.size() && (src_[j] == '+' || src_[j] == '-')) ++j;
-        if (j < src_.size() && is_digit(src_[j])) {
-          while (j < src_.size() && is_digit(src_[j])) ++j;
-          i = j;
-        }
-      }
-      double d;
-      if (!Sheet::parse_number(src_.substr(pos_, i - pos_), &d)) [[unlikely]] {
-        syntax_ = true;
-        return error(ErrorKind::Syntax);
-      }
-      pos_ = i;
-      return number(d);
-    }
-    if (is_letter(c) || c == '$' || c == '_' || c == '\\' || static_cast<uint8_t>(c) >= 0x80) [[unlikely]] {
-      const uint64_t start = pos_;
-      uint64_t i = pos_;
-      while (i < src_.size() && (is_name_char(src_[i]) || src_[i] == '$')) ++i;
-      if (i == start) ++i;
-      const StringView word = src_.substr(start, i - start);
-      if (i < src_.size() && src_[i] == '(') {
-        pos_ = i + 1;
-        return function(word);
-      }
-      pos_ = i;
-      if (equal_text(word, "TRUE")) return truth(true);
-      if (equal_text(word, "FALSE")) return truth(false);
-      unknown_ = hidden_ = true;   // (a name: what it stands for is not known)
-      return error(ErrorKind::Name);
-    }
-    if (c == '#') [[unlikely]] {   // an error typed or copied into a formula
-      const FormulaPiece piece = next_piece_of(src_, &pos_);
-      ErrorKind e = ErrorKind::Reference;
-      if (piece.kind != FormulaPiece::Error || !error_from_text(piece.text, &e)) pos_ = src_.size();
-      return error(e);
-    }
-    syntax_ = true;
-    return error(ErrorKind::Syntax);
-  }
-
-  // --- Functions. The name is read, the opening bracket is consumed.
-  // Folds the numbers of one argument (a range or a single value) into the totals; the first error wins.
-  struct Totals {
-    double sum = 0, min = 0, max = 0;
-    uint32_t count = 0;
-    ErrorKind error = ErrorKind::None;
-  };
-
-  void fold(Totals* t, double d) {
-    if (t->count == 0 || d < t->min) t->min = d;
-    if (t->count == 0 || d > t->max) t->max = d;
-    t->sum += d;
-    ++t->count;
-  }
-
-  void fold_argument(Totals* t, const Value& v) {
-    if (t->error != ErrorKind::None || skip_) return;
-    if (v.kind == ValueKind::Error) {
-      t->error = v.error;
-    } else if (v.kind == ValueKind::Range) {
-      if (v.sheet->cleared_at_ > newest_) newest_ = v.sheet->cleared_at_;
-      for (uint32_t c = v.c0, r = v.r0; v.sheet->next_slot(&c, &r, v.c0, v.c1, v.r1); ++c) {   // (only the cells that were ever used)
-        Value cv(a_);
-        read_cell(*v.sheet, v.sheet->cell(c, r), &cv);   // (queues the cells that are not worked out; the value then says Pending)
-        if (cv.kind == ValueKind::Error) {
-          if (t->error == ErrorKind::None || cv.error == ErrorKind::Pending) t->error = cv.error;
-        } else if (cv.kind == ValueKind::Number) {
-          fold(t, cv.number);
-        }
-      }
-    } else if (v.kind == ValueKind::Number || v.kind == ValueKind::Boolean) {
-      fold(t, v.number);
-    } else if (v.kind == ValueKind::Text) {
-      double d;
-      if (Sheet::parse_number(v.text.view(), &d)) fold(t, d);
-      else t->error = ErrorKind::Value;
-    }
-  }
-
-  // Reads one argument; the sheet marks any cell it needs.
-  Value argument() {
-    const char c = peek();
-    return c == ',' || c == ')' ? empty() : expression();   // (left out)
-  }
-
-  bool close() {
-    if (eat(')')) return true;
-    syntax_ = true;
-    return false;
-  }
-
-  Value one_number_function(StringView name, const Value& arg) {
-    if (skip_) return number(0);
-    double d;
-    if (arg.kind == ValueKind::Range) [[unlikely]] return area_error(arg, arg);
-    const ErrorKind e = as_number(arg, &d);
-    if (e != ErrorKind::None) [[unlikely]] return error(e);
-    if (equal_text(name, "ABS")) return number(d < 0 ? -d : d);
-    if (equal_text(name, "INT")) return number(floor_of(d));
-    if (equal_text(name, "SQRT")) return d < 0 ? error(ErrorKind::Number) : number(fmath::sqrt(d));
-    return truth(d == 0);   // NOT
-  }
-
-  Value function(StringView name) {
-    if (++depth_ > kMaxDepth) [[unlikely]] {
-      syntax_ = true;
-      --depth_;
-      return error(ErrorKind::Syntax);
-    }
-    Value result = function_body(name);
-    --depth_;
-    return result;
-  }
-
-  Value function_body(StringView name) {
-    const bool aggregate = equal_text(name, "SUM") || equal_text(name, "AVERAGE") || equal_text(name, "MIN") || equal_text(name, "MAX") || equal_text(name, "COUNT");
-    if (aggregate) {
-      Totals totals;
-      if (peek() != ')') {
-        do {
-          Value v = argument();
-          fold_argument(&totals, v);
-        } while (eat(','));
-      }
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      if (skip_) return number(0);
-      if (totals.error != ErrorKind::None) [[unlikely]] return error(totals.error);
-      if (equal_text(name, "SUM")) return number(totals.sum);
-      if (equal_text(name, "COUNT")) return number(totals.count);
-      if (equal_text(name, "AVERAGE")) return totals.count ? number(totals.sum / totals.count) : error(ErrorKind::DivideByZero);
-      if (equal_text(name, "MIN")) return number(totals.count ? totals.min : 0);
-      return number(totals.count ? totals.max : 0);
-    }
-    if (equal_text(name, "IF")) {
-      Value condition = argument();
-      double truth = 0;
-      ErrorKind e = ErrorKind::None;
-      if (!skip_) {
-        if (condition.kind == ValueKind::Number || condition.kind == ValueKind::Boolean) truth = condition.number;
-        else if (condition.kind == ValueKind::Range) {
-          (void)area_error(condition, condition);
-          e = ErrorKind::Value;
-        }
-        else if (condition.kind == ValueKind::Empty) truth = 0;
-        else e = condition.kind == ValueKind::Error ? condition.error : ErrorKind::Value;
-      }
-      const bool outer_skip = skip_;
-      Value chosen = empty();
-      if (!eat(',')) [[unlikely]] { syntax_ = true; return error(ErrorKind::Syntax); }
-      skip_ = outer_skip || e != ErrorKind::None || truth == 0;
-      Value yes = argument();
-      skip_ = outer_skip;
-      Value no = this->truth(false);
-      bool has_else = false;
-      if (eat(',')) {
-        has_else = true;
-        skip_ = outer_skip || e != ErrorKind::None || truth != 0;
-        no = argument();
-        skip_ = outer_skip;
-      }
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      if (skip_) return number(0);
-      if (e != ErrorKind::None) [[unlikely]] return error(e);
-      if (truth != 0) return yes.kind == ValueKind::Range ? area_error(yes, yes) : copy(yes);
-      if (!has_else) return this->truth(false);
-      return no.kind == ValueKind::Range ? area_error(no, no) : copy(no);
-    }
-    if (equal_text(name, "ABS") || equal_text(name, "INT") || equal_text(name, "SQRT") || equal_text(name, "NOT")) {
-      Value arg = argument();
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      return one_number_function(name, arg);
-    }
-    if (equal_text(name, "LEN")) {
-      Value arg = argument();
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      if (skip_) return number(0);
-      if (arg.kind == ValueKind::Error) return copy(arg);
-      if (arg.kind == ValueKind::Range) [[unlikely]] return area_error(arg, arg);
-      String s(a_);
-      as_text(arg, &s);
-      return number(static_cast<double>(s.size()));
-    }
-    if (equal_text(name, "ROUND") || equal_text(name, "MOD") || equal_text(name, "POWER")) {
-      Value x = argument();
-      Value y = empty();
-      if (eat(',')) y = argument();
-      else syntax_ = true;
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      if (skip_) return number(0);
-      double a, b;
-      if (x.kind == ValueKind::Range || y.kind == ValueKind::Range) [[unlikely]] return area_error(x, y);
-      ErrorKind e = as_number(x, &a);
-      if (e == ErrorKind::None) e = as_number(y, &b);
-      if (e != ErrorKind::None) [[unlikely]] return error(e);
-      if (equal_text(name, "POWER")) return raise(a, b);
-      if (equal_text(name, "MOD")) {
-        if (b == 0) [[unlikely]] return error(ErrorKind::DivideByZero);
-        return number(a - b * floor_of(a / b));
-      }
-      int32_t digits = static_cast<int32_t>(b < -15 ? -15 : b > 15 ? 15 : floor_of(b));
-      const double scale = power_of_ten(digits);
-      const double scaled = a * scale;
-      if (scaled >= 9e18 || scaled <= -9e18) return number(a);
-      const double rounded = scaled < 0 ? -floor_of(-scaled + 0.5) : floor_of(scaled + 0.5);
-      return number(rounded / scale);
-    }
-    if (equal_text(name, "AND") || equal_text(name, "OR")) {
-      const bool is_and = equal_text(name, "AND");
-      bool result = is_and;
-      ErrorKind e = ErrorKind::None;
-      if (peek() != ')') {
-        do {
-          Value v = argument();
-          if (skip_) continue;
-          if (v.kind == ValueKind::Range) {   // the numbers and truth values in it count, text does not
-            if (v.sheet->cleared_at_ > newest_) newest_ = v.sheet->cleared_at_;
-            for (uint32_t c = v.c0, r = v.r0; v.sheet->next_slot(&c, &r, v.c0, v.c1, v.r1); ++c) {
-              Value cv(a_);
-              read_cell(*v.sheet, v.sheet->cell(c, r), &cv);
-              if (cv.kind == ValueKind::Error && (e == ErrorKind::None || cv.error == ErrorKind::Pending)) e = cv.error;
-              if (cv.kind != ValueKind::Number && cv.kind != ValueKind::Boolean) continue;
-              result = is_and ? result && cv.number != 0 : result || cv.number != 0;
-            }
-            continue;
-          }
-          double d;
-          const ErrorKind ve = as_number(v, &d);
-          if (ve != ErrorKind::None) {
-            if (e == ErrorKind::None || ve == ErrorKind::Pending) e = ve;
-          } else if (is_and) {
-            result = result && d != 0;
-          } else {
-            result = result || d != 0;
-          }
-        } while (eat(','));
-      }
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      if (skip_) return number(0);
-      return e != ErrorKind::None ? error(e) : truth(result);
-    }
-    if (equal_text(name, "TRUE") || equal_text(name, "FALSE")) {
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      return truth(equal_text(name, "TRUE"));
-    }
-    if (equal_text(name, "NA")) {
-      if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-      return error(ErrorKind::NotAvailable);
-    }
-    // An unknown function: its arguments are read (to find the end, and the cells its value depends on).
-    if (!skip_) {
-      unknown_ = true;
-      // What these read is not in their arguments.
-      if (equal_text(name, "INDIRECT") || equal_text(name, "OFFSET") || equal_text(name, "CELL") || equal_text(name, "INFO")) hidden_ = true;
-    }
-    if (peek() != ')') {
-      do {
-        see(argument());
-      } while (eat(','));
-    }
-    if (!close()) [[unlikely]] return error(ErrorKind::Syntax);
-    return error(ErrorKind::Name);
-  }
-
-  Sheet& sheet_;
-  allocators::IAllocator& a_;
-  StringView src_;
-  List<Sheet::Place>* pending_;
-  uint32_t newest_ = 0;
-  bool unknown_ = false, hidden_ = false;
-  uint64_t pos_ = 0;
-  bool skip_ = false;
-  bool syntax_ = false;
-  uint32_t depth_ = 0;
-};
-
-// ------------------------------------------------------------------------------------------------------------------------------------------------------
 // The sheet
 
 Sheet::Sheet(allocators::IAllocator& allocator, Workbook* book)
@@ -883,6 +230,8 @@ Sheet::Cell* Sheet::make_cell(uint32_t column, uint32_t row) {
   void* memory = allocator_.allocate(sizeof(Cell));
   if (!memory) [[unlikely]] return nullptr;
   Cell* made = new (memory) Cell(allocator_);
+  made->column = column;
+  made->row = row;
   for (uint32_t i = r.count; i > at; --i) r.slots[i] = r.slots[i - 1];
   r.slots[at] = {column, made};
   ++r.count;
@@ -969,94 +318,125 @@ bool Sheet::set_column_width(uint32_t column, uint32_t width) {
   return true;
 }
 
-void Sheet::value_of(Cell* c, List<Place>* pending, Value* out) {
-  out->kind = ValueKind::Empty;
-  out->text.clear();
-  if (!c || c->typed.empty()) return;
+Scalar Sheet::value_of(Cell* c, List<Place>* pending) {
+  if (!c || c->typed.empty()) return Scalar();
   if (c->generation == clock_->now) {
-    out->kind = c->kind;
-    out->number = c->number;
-    out->error = c->error;
-    out->text.assign(c->text.view());
-    return;
+    switch (c->kind) {
+      case ValueKind::Number: return Scalar::of_number(c->number);
+      case ValueKind::Boolean: return Scalar::of_truth(c->number != 0);
+      case ValueKind::Text: return Scalar::of_text(c->text.view());
+      case ValueKind::Error: return Scalar::of_error(c->error);
+      default: return Scalar();
+    }
   }
-  out->kind = ValueKind::Error;
-  if (c->evaluating) {   // it is being worked out right now: this formula leads back to itself
-    out->error = ErrorKind::Cycle;
-    return;
-  }
+  if (c->evaluating) return Scalar::of_error(ErrorKind::Cycle);   // it is being worked out right now: this formula leads back to itself
   if (!c->queued) c->queued = pending->push_back({this, c});
-  out->error = ErrorKind::Pending;
+  return Scalar::of_error(ErrorKind::Pending);
 }
 
-// One run of the formula in a cell. Returns false when it had to give up because a cell it reads is not worked out yet.
-bool Sheet::evaluate(Cell* c, List<Place>* pending) {
-  Value v(allocator_);
+// One run of the formula in a cell.
+Sheet::Run Sheet::evaluate(Cell* c, List<Place>* pending) {
   const StringView typed = c->typed.view();
   StringView formula;
   bool array = false;
-  uint32_t changed_at = c->typed_at;
-  if (typed.empty()) {
-    v.kind = ValueKind::Empty;
-  } else if (formula_of(typed, &formula, &array)) {
-    FormulaParser parser(*this, formula, pending);
-    v = parser.parse_all();
-    if (pending->count() != 0) return false;
-    changed_at = parser.newest() > changed_at ? parser.newest() : changed_at;
-    if (c->from_file && v.kind == ValueKind::Error && parser.unknown() && (parser.sees_all() ? changed_at : clock_->now) <= clock_->loaded) {
-      c->changed_at = changed_at;   // (the result in the file stands)
-      return true;
-    }
-    if (v.kind == ValueKind::Empty) {   // (a reference to an empty cell shows as 0)
-      v.kind = ValueKind::Number;
-      v.number = 0;
-    }
-  } else if (parse_number(typed, &v.number)) {
-    v.kind = ValueKind::Number;
-  } else if (typed.equals_ignore_case("TRUE") || typed.equals_ignore_case("FALSE")) {
-    v.kind = ValueKind::Boolean;
-    v.number = typed.equals_ignore_case("TRUE");
-  } else if (typed[0] == '#' && error_from_text(typed, &v.error)) {
-    v.kind = ValueKind::Error;
-  } else {
-    v.kind = ValueKind::Text;
-    if (!v.text.assign(typed[0] == '\'' ? typed.substr(1) : typed)) [[unlikely]] v.text.clear();
+  double number = 0;
+  ErrorKind error = ErrorKind::None;
+  if (formula_of(typed, &formula, &array)) {
+    FormulaEvaluator evaluator(*this, c->column, c->row, pending);
+    const Scalar result = evaluator.run(formula, array);
+    if (evaluator.out_of_memory()) [[unlikely]] return Run::NoMemory;
+    if (pending->count() != 0) return Run::Waiting;
+    c->changed_at = evaluator.newest() > c->typed_at ? evaluator.newest() : c->typed_at;
+    const bool unknown = result.is_error() && evaluator.unknown();
+    if (c->from_file && unknown && (evaluator.sees_all() ? c->changed_at : clock_->now) <= clock_->loaded) return Run::Done;   // (the result in the file stands)
+    if (!c->text.assign(result.text())) [[unlikely]] return Run::NoMemory;
+    c->from_file = false;
+    c->unknown = unknown || evaluator.reads_unknown();
+    c->kind = result.is_empty() ? ValueKind::Number : result.kind();   // (a reference to an empty cell shows as 0)
+    c->number = result.number();
+    c->error = result.error();
+    return Run::Done;
   }
-  c->changed_at = changed_at;
-  c->from_file = false;
-  c->kind = v.kind;
-  c->number = v.number;
-  c->error = v.error;
-  c->text = util::move(v.text);
-  return true;
+  c->changed_at = c->typed_at;
+  c->from_file = c->unknown = false;
+  c->text.clear();
+  c->kind = ValueKind::Empty;
+  if (typed.empty()) return Run::Done;
+  if (parse_number(typed, &number)) {
+    c->kind = ValueKind::Number;
+  } else if (typed.equals_ignore_case("TRUE") || typed.equals_ignore_case("FALSE")) {
+    c->kind = ValueKind::Boolean;
+    number = typed.equals_ignore_case("TRUE");
+  } else if (typed[0] == '#' && error_from_text(typed, &error)) {
+    c->kind = ValueKind::Error;
+  } else {
+    c->kind = ValueKind::Text;
+    if (!c->text.assign(typed[0] == '\'' ? typed.substr(1) : typed)) [[unlikely]] return Run::NoMemory;
+  }
+  c->number = number;
+  c->error = error;
+  return Run::Done;
 }
 
 // Works out a cell by keeping the cells to do on a list of our own, not by calling down into each cell a formula reads: a long chain of cells would
-// otherwise use as much stack as it is long.
+// otherwise use as much stack as it is long. The list holds cells that have run and wait for those above them (`evaluating`: one that is read again leads
+// back to itself) and cells that have not run yet. One of the latter that is needed sooner moves to the top, and its old entry stays behind empty; those
+// are swept out before they outnumber the others, so the list stays within twice the number of cells.
 bool Sheet::make_valid(Cell* wanted) {
   const uint32_t now = clock_->now;
   if (wanted->typed.empty() || wanted->generation == now) return true;
   List<Place> stack(allocator_), pending(allocator_);
+  uint32_t empty = 0;
   if (!stack.push_back({this, wanted})) [[unlikely]] return false;
-  wanted->evaluating = true;
+  wanted->place = 1;
   bool ok = true;
   while (stack.count() && ok) {
     const Place top = stack[stack.count() - 1];
+    if (!top.cell) {
+      (void)stack.remove_at(stack.count() - 1);
+      --empty;
+      continue;
+    }
     pending.clear();
-    if (top.sheet->evaluate(top.cell, &pending)) {
+    const Run run = top.sheet->evaluate(top.cell, &pending);
+    if (run == Run::Done) {
       top.cell->generation = now;
       top.cell->evaluating = false;
+      top.cell->place = 0;
       (void)stack.remove_at(stack.count() - 1);
       continue;
     }
-    // It waits for the cells in `pending`: they go on top, and the formula runs again once they are done.
-    ok = pending.count() != 0 && stack.append(ArrayView<const Place>(pending.view()));
-    for (const Place& p : pending.view()) {
-      p.cell->queued = false;
-      p.cell->evaluating = ok;
+    // It waits for the cells in `pending`: they go on top, the one it reads first uppermost, and the formula runs again once they are done.
+    top.cell->evaluating = true;
+    for (const Place& p : pending.view()) p.cell->queued = false;
+    ok = run == Run::Waiting;
+    for (uint64_t i = pending.count(); i > 0 && ok; --i) {
+      const Place p = pending[i - 1];
+      if (p.cell->place) {
+        stack[p.cell->place - 1].cell = nullptr;
+        ++empty;
+        p.cell->place = 0;
+      }
+      ok = stack.push_back(p);
+      if (ok) p.cell->place = static_cast<uint32_t>(stack.count());
+    }
+    if (empty > 64 && empty > stack.count() / 2) {
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < stack.count(); ++i) {
+        if (!stack[i].cell) continue;
+        stack[kept] = stack[i];
+        stack[kept].cell->place = kept + 1;
+        ++kept;
+      }
+      while (stack.count() > kept) (void)stack.remove_at(stack.count() - 1);
+      empty = 0;
     }
   }
-  for (const Place& p : stack.view()) p.cell->evaluating = false;   // out of memory: leave nothing marked
+  for (const Place& p : stack.view()) {   // out of memory: leave nothing marked
+    if (!p.cell) continue;
+    p.cell->evaluating = false;
+    p.cell->place = 0;
+  }
   return ok;
 }
 
@@ -1101,6 +481,7 @@ bool Sheet::content(uint32_t column, uint32_t row, CellContent* out) {
   out->error = c->error;
   out->text = c->text.view();
   out->from_file = c->from_file;
+  out->unknown = c->unknown;
   return true;
 }
 

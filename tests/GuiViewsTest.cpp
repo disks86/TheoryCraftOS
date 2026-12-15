@@ -7768,6 +7768,21 @@ static void test_spreadsheet_workbooks() {
     CHECK(sp.undo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "21") && sp.undo() && sp.active_sheet() == 0 && shows(a, sp, 1, 0, "01/05/2024") && shows(a, sp, 2, 0, "42") && !sp.undo());
     CHECK(sp.redo() && shows(a, sp, 1, 0, "31/01/2025") && sp.redo() && sp.active_sheet() == 1 && shows(a, sp, 0, 0, "10") && !sp.redo());
 
+    // A formula that gives a date shows one, and undo takes the format back; a format the cell has already stays.
+    sp.show_sheet(0);
+    g.select(0, 8);
+    type_text(w, "=DATE(2024,2,30)");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 0, 8, "2024-03-01") && sp.sheet().format(0, 8) != 0 && sp.undo() && sp.sheet().format(0, 8) == 0 && sp.sheet().text(0, 8).empty());
+    g.select(1, 0);
+    type_text(w, "=DATE(2024,2,30)");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 1, 0, "01/03/2024") && sp.undo() && shows(a, sp, 1, 0, "31/01/2025"));
+    g.select(0, 8);
+    type_text(w, "=YEAR(DATE(2024,2,30))");
+    press(w, key::kEnter);
+    CHECK(shows(a, sp, 0, 8, "2024") && sp.undo());
+
     // Copied cells bring their formats along; a date is text for others.
     sp.show_sheet(0);
     g.select(0, 0);

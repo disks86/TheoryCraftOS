@@ -24,7 +24,7 @@ video_player="src/Hardware/VideoCodec/*.cpp src/Hardware/VideoCodec/Intel/*.cpp 
 proofing_words="$out/EnglishUsWords.o"
 proofing_host() { [ "$proofing_words" -nt src/Proofing/English/EnglishUsWords.cpp ] || $cxx -std=c++20 -O1 -I src -c src/Proofing/English/EnglishUsWords.cpp -o "$proofing_words"; }
 # The spreadsheet's model (src/Spreadsheet/Workbook.hpp) without its file formats.
-sheet_model="src/Spreadsheet/Sheet.cpp src/Spreadsheet/Workbook.cpp src/Spreadsheet/Reference.cpp src/Spreadsheet/Formula.cpp src/Spreadsheet/NumberFormat.cpp src/Script/Number.cpp src/Math/FloatMath.cpp"
+sheet_model="src/Spreadsheet/Evaluator.cpp src/Spreadsheet/Function*.cpp src/FileSystem/FileSystemTypes.cpp src/Spreadsheet/Sheet.cpp src/Spreadsheet/Workbook.cpp src/Spreadsheet/Reference.cpp src/Spreadsheet/Formula.cpp src/Spreadsheet/NumberFormat.cpp src/Script/Number.cpp src/Math/FloatMath.cpp"
 # The word processor's file formats (src/WordProcessor/Formats.hpp) read and write zip archives, compound files and XML, and read web pages with the
 # browser's HTML parser.
 word_formats="src/Document/Pdf/PdfWriter.cpp src/Document/Pdf/TrueTypeSubset.cpp src/Media/Zip.cpp src/Media/Zlib.cpp src/Media/CompoundFile.cpp src/Media/CompoundFileWriter.cpp src/Presentation/Xml.cpp src/Dom/Dom.cpp src/Dom/LiveRanges.cpp src/Dom/Entities.cpp src/Dom/LegacyEncodings.cpp src/Dom/HtmlBuilder.cpp"
@@ -335,7 +335,7 @@ for t in "${WANTED[@]}"; do
     ScriptTest) build_and_run ScriptTest tests/ScriptTest.cpp tests/KernelStubs.cpp src/Script/*.cpp $jit_rt src/Regex/Regex.cpp src/Math/FloatMath.cpp ;;
     ScriptThreadTest) ASAN_OPTIONS=detect_leaks=0 build_and_run ScriptThreadTest tests/ScriptThreadTest.cpp tests/HostThreads.cpp src/Script/*.cpp $jit_rt src/Regex/Regex.cpp src/Math/FloatMath.cpp -pthread ;;
     SheetTest) build_and_run SheetTest tests/SheetTest.cpp tests/KernelStubs.cpp $sheet_model ;;
-    SpreadsheetFormatsTest) build_and_run SpreadsheetFormatsTest tests/SpreadsheetFormatsTest.cpp tests/KernelStubs.cpp src/Spreadsheet/*.cpp $word_formats src/Script/Number.cpp src/Math/FloatMath.cpp ;;
+    SpreadsheetFormatsTest) build_and_run SpreadsheetFormatsTest tests/SpreadsheetFormatsTest.cpp tests/KernelStubs.cpp src/Spreadsheet/*.cpp src/FileSystem/FileSystemTypes.cpp $word_formats src/Script/Number.cpp src/Math/FloatMath.cpp ;;
     AmlTest) build_and_run AmlTest tests/AmlTest.cpp tests/KernelStubs.cpp src/Hardware/Acpi/AmlInterpreter.cpp src/Hardware/Acpi/EmbeddedController.cpp src/Hardware/Acpi/AcpiTables.cpp src/Hardware/Battery/AcpiBattery.cpp src/Kernel/Sync.cpp ;;
     IoApicTest) build_and_run IoApicTest tests/IoApicTest.cpp tests/KernelStubs.cpp src/Hardware/Acpi/IoApic.cpp ;;
     SratTest) build_and_run SratTest tests/SratTest.cpp src/Hardware/Acpi/Srat.cpp ;;

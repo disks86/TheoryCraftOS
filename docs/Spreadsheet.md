@@ -10,6 +10,10 @@ CSV and other spreadsheets from the file explorer, and opens and saves the commo
 | `src/Spreadsheet/Workbook.hpp` | The model: the sheets of a document, their names, the number formats |
 | `src/Spreadsheet/Sheet.hpp` | One sheet: cells, formulas and their results, column widths, CSV |
 | `src/Spreadsheet/Formula.hpp`, `Reference.hpp` | Formulas as text: their pieces, references, R1C1 and OpenDocument notation |
+| `src/Spreadsheet/Evaluator.hpp` | Works out a formula: values, arrays, references, operators, calls |
+| `src/Spreadsheet/FunctionTable.cpp` | The table of the functions, with the kinds of their arguments |
+| `src/Spreadsheet/FunctionsLogic.cpp`, `...Lookup`, `...Math`, `...Statistics`, `...Text`, `...Date`, `...Finance` | The functions themselves (`Functions.hpp` declares them) |
+| `src/Spreadsheet/CharacterText.hpp` | Characters of UTF-8 text, comparing without case, wildcards |
 | `src/Spreadsheet/NumberFormat.hpp` | Number formats (`#,##0.00`, `yyyy-mm-dd`), dates |
 | `src/Spreadsheet/Formats.hpp` | Every file format in one place: names, detection by content, reading and writing any of them |
 | `src/Spreadsheet/Xlsx.hpp`, `Xlsb.hpp`, `OfficePackage.hpp` | Excel workbooks and templates, the binary workbook, and the package they share |
@@ -55,15 +59,63 @@ A workbook is saved in the format its file has, unless Save As gives a name with
 Excel Workbook. When a format cannot hold all of the workbook (other sheets, cells outside its limits, characters or errors it has no
 place for) a warning says what is missing, and the workbook still counts as unsaved.
 
-Formulas with functions that Spreadsheet does not work out itself keep the result the file has until a cell they read changes; then
-they show an error here. The formula is written back either way, an .xlsx file leaves such a result out, and Excel works all
-formulas out again when it opens a workbook saved here. The functions Spreadsheet works out are SUM, AVERAGE, MIN, MAX, COUNT, IF, ABS, ROUND, INT, SQRT, MOD, POWER, AND, OR, NOT and LEN.
+Formulas with functions that Spreadsheet does not work out itself (see [Formulas](#formulas)) keep the result the file has until a cell
+they read changes; then they show an error here. The formula is written back either way, an .xlsx file leaves such a result out, and
+Excel works all formulas out again when it opens a workbook saved here.
 
 Not supported: files protected with a password (a message says so), Excel 4 and earlier, 1-2-3 release 3 and later (.wk3, .wk4, .123),
 Quattro Pro, Apple Numbers and Gnumeric's own format.
 
 Every reader treats its file as untrusted: sizes, counts and nesting are limited, a file cut short or damaged inside is refused or opens
 with what could be read, and the host tests run each with truncated and bit-flipped input under ASan and UBSan.
+
+## Formulas
+
+Formulas follow Excel: its operators, argument rules, error values and limits. The functions are:
+
+- **Logic:** AND, FALSE, IF, IFERROR, IFNA, IFS, NOT, OR, SWITCH, TRUE, XOR
+- **Information:** ERROR.TYPE, ISBLANK, ISERR, ISERROR, ISEVEN, ISLOGICAL, ISNA, ISNONTEXT, ISNUMBER, ISODD, ISREF, ISTEXT, N, NA, TYPE
+- **Conditional:** AVERAGEIF, AVERAGEIFS, COUNTIF, COUNTIFS, MAXIFS, MINIFS, SUMIF, SUMIFS
+- **Lookup:** ADDRESS, AREAS, CHOOSE, COLUMN, COLUMNS, HLOOKUP, HYPERLINK, INDEX, INDIRECT, LOOKUP, MATCH, OFFSET, ROW, ROWS, TRANSPOSE,
+  VLOOKUP, XLOOKUP, XMATCH
+- **Text:** CHAR, CLEAN, CODE, CONCAT, CONCATENATE, DOLLAR, EXACT, FIND, FIXED, LEFT, LEN, LOWER, MID, NUMBERVALUE, PROPER, REPLACE, REPT,
+  RIGHT, SEARCH, SUBSTITUTE, T, TEXT, TEXTJOIN, TRIM, UNICHAR, UNICODE, UPPER, VALUE
+- **Dates:** DATE, DATEDIF, DATEVALUE, DAY, DAYS, DAYS360, EDATE, EOMONTH, HOUR, ISOWEEKNUM, MINUTE, MONTH, NETWORKDAYS, NETWORKDAYS.INTL,
+  NOW, SECOND, TIME, TIMEVALUE, TODAY, WEEKDAY, WEEKNUM, WORKDAY, WORKDAY.INTL, YEAR, YEARFRAC
+- **Rounding:** CEILING, CEILING.MATH, CEILING.PRECISE, EVEN, FLOOR, FLOOR.MATH, FLOOR.PRECISE, INT, ISO.CEILING, MROUND, ODD, ROUND,
+  ROUNDDOWN, ROUNDUP, TRUNC
+- **Math:** ABS, ACOS, ACOSH, ASIN, ASINH, ATAN, ATAN2, ATANH, COMBIN, COMBINA, COS, COSH, DEGREES, EXP, FACT, FACTDOUBLE, GCD, LCM, LN, LOG,
+  LOG10, MDETERM, MINVERSE, MMULT, MOD, PERMUT, PERMUTATIONA, PI, POWER, PRODUCT, QUOTIENT, RADIANS, RAND, RANDBETWEEN, SIGN, SIN, SINH,
+  SQRT, SQRTPI, SUBTOTAL, SUM, SUMPRODUCT, SUMSQ, SUMX2MY2, SUMX2PY2, SUMXMY2, TAN, TANH
+- **Statistics:** AVEDEV, AVERAGE, AVERAGEA, CORREL, COUNT, COUNTA, COUNTBLANK, COVAR, COVARIANCE.P, COVARIANCE.S, DEVSQ, FORECAST,
+  FORECAST.LINEAR, FREQUENCY, GEOMEAN, HARMEAN, INTERCEPT, KURT, LARGE, MAX, MAXA, MEDIAN, MIN, MINA, MODE, MODE.SNGL, PEARSON, PERCENTILE,
+  PERCENTILE.EXC, PERCENTILE.INC, PERCENTRANK, PERCENTRANK.EXC, PERCENTRANK.INC, QUARTILE, QUARTILE.EXC, QUARTILE.INC, RANK, RANK.AVG,
+  RANK.EQ, RSQ, SKEW, SKEW.P, SLOPE, SMALL, STANDARDIZE, STDEV, STDEV.P, STDEV.S, STDEVA, STDEVP, STDEVPA, STEYX, TRIMMEAN, VAR, VAR.P,
+  VAR.S, VARA, VARP, VARPA
+- **Finance:** CUMIPMT, CUMPRINC, DB, DDB, EFFECT, FV, FVSCHEDULE, IPMT, IRR, ISPMT, MIRR, NOMINAL, NPER, NPV, PDURATION, PMT, PPMT, PV,
+  RATE, RRI, SLN, SYD, XIRR, XNPV
+
+Any other function, and any name that is not defined, gives `#NAME?`. Nothing in the formula hides that, not even IFERROR, because the
+result would be wrong. The same holds for `#CYCLE!`, which cells that depend on each other show.
+
+- An array constant is written `{1,2;3,4}` (commas between columns, semicolons between rows), a union `(A1:A3,C1)`, an intersection
+  `A1:C3 B2:B9`.
+- A formula typed as `{=SUM(A1:A3*B1:B3)}`, braces included, is an array formula: it goes through every cell of its ranges. In a plain
+  formula a range where one value is wanted stands for its cell in the formula's own row or column, as in Excel before dynamic arrays;
+  the arguments of SUMPRODUCT and the like always count whole.
+- An array formula shows the first value of its result. Array formulas that fill several cells are not held as such: the first cell keeps
+  the formula, and the others the values their file has.
+- Dates count days from 1899-12-30, so day 61 is 1900-03-01 as in Excel. Excel takes 1900 for a leap year, so the days before that are
+  one off from it.
+- A formula that gives a date or a time (its outermost function is DATE, TODAY, EDATE, NOW, TIME or the like) gives a cell without a
+  number format one when it is typed in.
+- TODAY, NOW, RAND and the like are worked out again after every change to the workbook, not as time passes.
+- Text a formula makes has at most 32,767 characters; a formula that needs arrays of more than 4 million values, or an enormous amount of
+  work, gives `#NUM!`.
+
+To add a function, declare it in `Functions.hpp`, write it in the file of its group and add a line to the table in `FunctionTable.cpp`;
+the table's letters say how its arguments are worked out (see `FunctionEntry` in `Evaluator.hpp`). Add cases to `tests/SheetTest.cpp`:
+its table of results was checked against Gnumeric (`ssconvert --recalc`) and, where that differs, Excel's documentation.
 
 ## The application
 

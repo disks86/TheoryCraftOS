@@ -138,4 +138,21 @@ double tan(double x) {
   return c == 0 ? 1e300 : sin(x) / c;
 }
 
+// |x| > 1 is turned into 1/x and the rest halved twice (atan x = 2 atan(x / (1 + sqrt(1 + x^2)))), which leaves at most 0.2 for the series.
+double atan(double x) {
+  const double size = x < 0 ? -x : x;
+  if (!(size < 1e300)) return x < 0 ? -1.57079632679489661923 : 1.57079632679489661923;
+  double t = size > 1 ? 1 / size : size;
+  t = t / (1 + sqrt(1 + t * t));
+  t = t / (1 + sqrt(1 + t * t));
+  const double t2 = t * t;
+  double term = t, sum = 0;
+  for (int k = 1; k < 30; k += 2) {  // t - t^3/3 + t^5/5 - ...
+    sum += term / k;
+    term *= -t2;
+  }
+  const double angle = size > 1 ? 1.57079632679489661923 - 4 * sum : 4 * sum;
+  return x < 0 ? -angle : angle;
+}
+
 }  // namespace fmath
