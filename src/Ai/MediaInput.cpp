@@ -17,10 +17,10 @@
  */
 
 #include "Ai/MediaInput.hpp"
+#include "Ai/Room.hpp"
 #include "Math/FloatMath.hpp"
 #include "Media/AudioCodecs.hpp"
 #include "Media/ImageCodecs.hpp"
-#include "Utility/AllocatedView.hpp"
 #include "Utility/Move.hpp"
 
 namespace ai {
@@ -29,21 +29,6 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr uint32_t kRate = 16000, kHop = 160, kWindow = 400, kTones = kWindow / 2 + 1;
-
-template <class T>
-class Room {
- public:
-  Room(allocators::IAllocator& allocator, uint64_t count) : allocator_(allocator), view_(allocate_view<T>(allocator, count, 64)) {}
-  ~Room() { release_view(allocator_, view_); }
-  Room(const Room&) = delete;
-  Room& operator=(const Room&) = delete;
-  explicit operator bool() const { return !view_.empty(); }
-  ArrayView<T> view() const { return view_; }
-
- private:
-  allocators::IAllocator& allocator_;
-  ArrayView<T> view_;
-};
 
 bool no_memory(String* error) {
   (void)error->assign("There is not enough memory for this picture or recording.");
@@ -102,8 +87,8 @@ bool read_picture(ConstByteView file, media::Image* out, String* error) {
 // The squares' rows and columns as Idefics 3 and SmolVLM are told about them.
 bool add_square(ArrayView<const uint32_t> picture, uint32_t width, uint32_t x, uint32_t y, const MediaShape& s, MediaPart* part) {
   part->tokens = s.tokens();
-  if (!part->data.append_unwritten(uint64_t{s.side} * s.side * 4)) [[unlikely]] return false;
-  const ArrayView<uint32_t> to = part->data.writable_view().cast<uint32_t>();
+  const ArrayView<uint32_t> to = part->make_data(uint64_t{s.side} * s.side * 4).cast<uint32_t>();
+  if (to.empty()) [[unlikely]] return false;
   for (uint32_t row = 0; row < s.side; ++row)
     if (!to.subview(uint64_t{row} * s.side, s.side).copy_from(picture.subview(uint64_t{y + row} * width + x, s.side))) [[unlikely]] return false;
   return true;
@@ -318,7 +303,7 @@ bool prepare_sound(ConstByteView file, const MediaShape& s, MediaParts* out, Str
     UniquePointer<MediaPart> part = UniquePointer<MediaPart>::make(a, a);
     if (!part) [[unlikely]] return no_memory(error);
     part->frames = static_cast<uint32_t>(some.size() / kHop), part->tokens = s.tokens(part->frames);
-    if (!part->data.append_unwritten(uint64_t{part->frames} * s.bands * 4) || !sound_bands(some, s.bands, part->data.writable_view().cast<float>(), a) || !out->push_back(util::move(part))) [[unlikely]]
+    if (!sound_bands(some, s.bands, part->make_data(uint64_t{part->frames} * s.bands * 4).cast<float>(), a) || !out->push_back(util::move(part))) [[unlikely]]
       return no_memory(error);
   }
   return true;

@@ -61,19 +61,22 @@ class IModelNetwork {
 
 // What a manifest lists, as far as it is of use here. Empty digest: not there.
 struct ModelManifest {
-  explicit ModelManifest(allocators::IAllocator& a) : model(a), config(a), params(a), system(a) {}
+  explicit ModelManifest(allocators::IAllocator& a) : model(a), media(a), config(a), params(a), system(a) {}
   struct Blob {
     explicit Blob(allocators::IAllocator& a) : digest(a) {}
     String digest;
     uint64_t bytes = 0;
   };
-  Blob model, config, params, system;
+  Blob model, media, config, params, system;      // media: its part that sees or hears
 };
 // Ok, ServerError (not a manifest), NotAModel (no GGUF file in it), SplitModel, Unsupported (an adapter for another model) or OutOfMemory.
 [[nodiscard]] ModelResult parse_manifest(StringView text, ModelManifest* out);
 // The config blob: family, parameters and quantization of *out. False if it is not one.
 [[nodiscard]] bool parse_model_config(StringView text, ModelRecord* out);
 // The few lines a Git repository keeps in place of a large file ("version https://git-lfs...", "oid sha256:...", "size ...").
+// Which of a repository's files ({"siblings": [{"rfilename": ...}]}) is the part that sees or hears of the model in `file`: one named "mmproj..." in the same folder, the one with
+// 16-bit numbers if there are several. "": none.
+[[nodiscard]] bool choose_media_file(const Value& info, StringView file, String* out);
 [[nodiscard]] bool parse_lfs_pointer(StringView text, ModelManifest::Blob* out);
 
 struct DownloadOptions {
@@ -95,12 +98,20 @@ class ModelDownload {
   StringView detail() const { return detail_; }
 
  private:
-  ModelResult ask(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url);
-  ModelResult ask_registry(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url);
-  ModelResult ask_file(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url);
+  ModelResult ask(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url);
+  ModelResult ask_registry(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url);
+  ModelResult ask_file(const ModelName& name, ProgressReporter& report, ModelRecord* record, String* url, String* media_url);
+  ModelResult ask_pointer(const ModelName& name, StringView file, ProgressReporter& report, ModelManifest::Blob* blob, String* url);
   ModelResult fetch(StringView url, StringView accept, uint64_t limit, ProgressReporter& report, String* body);
   ModelResult fetch_blob(const ModelName& name, const ModelManifest::Blob& blob, ProgressReporter& report, String* body);
-  ModelResult transfer(const ModelRecord& record, StringView url, ProgressReporter& report);
+  // One of the model's files: what is missing of it. `before`: the bytes of those before it.
+  struct Piece {
+    ModelFile file;
+    StringView folder, digest, url;
+    uint64_t bytes, before, all;
+  };
+  ModelResult prepare(const ModelRecord& record);
+  ModelResult transfer(const Piece& piece, ProgressReporter& report);
   bool pause(uint32_t attempt, ProgressReporter& report);
   void explain(StringView what, StringView why = {});
 

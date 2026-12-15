@@ -126,6 +126,7 @@ inline constexpr const char* kUserDictionary = "/AppStore/Proofing/user-words.tx
 inline constexpr const char* kAssistantFolder = "/AppStore/Assistant";
 inline constexpr const char* kAssistantSettings = "/AppStore/Assistant/settings.json";
 inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
+inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
 
 // The name the EFI system partition is mounted under (the folder "/EFI").

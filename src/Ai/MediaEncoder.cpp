@@ -17,8 +17,8 @@
  */
 
 #include "Ai/MediaEncoder.hpp"
+#include "Ai/Room.hpp"
 #include "Math/FloatMath.hpp"
-#include "Utility/AllocatedView.hpp"
 #include <initializer_list>
 
 namespace ai {
@@ -27,22 +27,6 @@ namespace {
 
 constexpr uint32_t kMlpAtOnce = 256;      // parts that go through the feed-forward network together: it is four times as wide as the rest
 constexpr uint64_t kPiece = 1 << 20, kAlign = 64;
-
-// An array that goes away by itself.
-template <class T>
-class Room {
- public:
-  Room(allocators::IAllocator& allocator, uint64_t count) : allocator_(allocator), view_(allocate_view<T>(allocator, count, 64)) {}
-  ~Room() { release_view(allocator_, view_); }
-  Room(const Room&) = delete;
-  Room& operator=(const Room&) = delete;
-  explicit operator bool() const { return !view_.empty(); }
-  ArrayView<T> view() const { return view_; }
-
- private:
-  allocators::IAllocator& allocator_;
-  ArrayView<T> view_;
-};
 
 template <class T>
 ByteView raw(ArrayView<T> v) { return v.template cast<uint8_t>(); }

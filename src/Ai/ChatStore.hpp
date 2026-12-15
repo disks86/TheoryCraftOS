@@ -17,11 +17,13 @@
  */
 
 // What the assistant keeps under /AppStore/Assistant besides its models: the settings, and the conversations (Chats/<number>.json each, and Chats/index.json,
-// a list of their titles so that they need not all be read; it is made again from them if it is gone or damaged).
+// a list of their titles so that they need not all be read; it is made again from them if it is gone or damaged). The pictures and recordings in them are
+// copied to Attachments/<number>.<extension>: what a conversation is about should not go when its file is moved or deleted. They go with the conversation.
 #pragma once
 #include "Ai/Chat.hpp"
 #include "Ai/Tools.hpp"
 #include "FileSystem/IFileSystem.hpp"
+#include "Kernel/Sync.hpp"
 
 namespace ai {
 
@@ -62,13 +64,24 @@ class ChatStore {
   [[nodiscard]] bool write(uint64_t* number, ConversationView messages, uint64_t now);
   [[nodiscard]] bool remove(uint64_t number);
 
+  static constexpr uint64_t kMaxFile = uint64_t{256} << 20;
+  // Copies a picture or recording: *file is what path_of_file() takes. One that is in the folder already is taken as it is.
+  [[nodiscard]] bool keep_file(StringView path, String* file);
+  // Keeps one that is in memory ("png"); *path is where it is now.
+  [[nodiscard]] bool keep_bytes(ConstByteView bytes, StringView extension, String* path);
+  [[nodiscard]] bool path_of_file(StringView file, String* out) const;
+  void remove_file(StringView file);
+
  private:
   [[nodiscard]] bool path_of(uint64_t number, String* out) const;
   [[nodiscard]] bool rebuild();
   [[nodiscard]] bool write_index();
+  [[nodiscard]] bool fresh_file(StringView extension, String* file);
   allocators::IAllocator& allocator_;
   filesystem::IFileSystem& files_;
   List<ChatSummary> chats_;
+  kernel::Mutex files_lock_;    // of last_file_
+  uint64_t last_file_ = 0;      // 0: not looked yet
 };
 
 // Writes a file so that either the old or the new one is there, whatever happens.

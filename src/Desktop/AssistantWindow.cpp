@@ -22,7 +22,9 @@
 #include "Gui/Window.hpp"
 #include "Gui/Windows/WindowManager.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
+#include "Kernel/Clipboard.hpp"
 #include "Kernel/Thread.hpp"
+#include "Media/ImageCodecs.hpp"
 #include "Utility/Move.hpp"
 
 namespace desktop {
@@ -54,11 +56,11 @@ bool same_settings(const ai::AssistantSettings& a, const ai::AssistantSettings& 
 AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
     : Frame(allocator), allocator_(allocator), menu_(allocator), tabs_(allocator), conversation_page_(allocator, *this, &AssistantWindow::arrange_conversation),
       models_page_(allocator, *this, &AssistantWindow::arrange_models), settings_page_(allocator, *this, &AssistantWindow::arrange_settings), status_(allocator), chats_label_(allocator), model_label_(allocator),
-      input_label_(allocator), chat_list_(allocator), chat_menu_(allocator), new_(allocator), delete_chat_(allocator), model_(allocator), chat_(allocator), question_text_(allocator), allow_(allocator), refuse_(allocator),
-      input_(allocator, *this), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
+      input_label_(allocator), attached_(allocator), chat_list_(allocator), chat_menu_(allocator), new_(allocator), delete_chat_(allocator), model_(allocator), chat_(allocator), question_text_(allocator), allow_(allocator), refuse_(allocator),
+      input_(allocator, *this), attach_(allocator), remove_(allocator), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
       use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
       device_(allocator), tools_label_(allocator), instructions_(allocator), apply_(allocator), context_(allocator), memory_(allocator), think_(allocator), processor_(allocator), tool_files_(allocator),
-      tool_applications_(allocator), tool_web_(allocator), privacy_(allocator), ask_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), model_names_(allocator),
+      tool_applications_(allocator), tool_web_(allocator), privacy_(allocator), ask_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
       here_(allocator), stopped_(allocator), worker_(allocator) {
   set_title("Assistant");
   set_bounds({90, 40, 820, 580});
@@ -69,10 +71,14 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
     new_item_ = file->add_item("New Conversation", {&AssistantWindow::on_new, this}, "Ctrl+N");
     delete_chat_item_ = file->add_item("Delete Conversation...", {&AssistantWindow::on_delete_chat, this});
     file->add_separator();
+    attach_item_ = file->add_item("Attach Picture or Recording...", {&AssistantWindow::on_attach, this}, "Ctrl+O");
+    remove_item_ = file->add_item("Remove Attachment", {&AssistantWindow::on_remove, this});
+    file->add_separator();
     file->add_item("Exit", {&AssistantWindow::on_exit, this});
   }
   if (Menu* edit = menu_.add_menu("Edit")) {
     copy_item_ = edit->add_item("Copy", {&AssistantWindow::on_copy, this}, "Ctrl+C");
+    edit->add_item("Paste", {&AssistantWindow::on_paste, this}, "Ctrl+V");
     edit->add_item("Select All", {&AssistantWindow::on_select_all, this}, "Ctrl+A");
   }
   if (Menu* view = menu_.add_menu("View")) details_item_ = view->add_item("Thoughts and Tool Results", {&AssistantWindow::on_details, this});
@@ -112,11 +118,16 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   input_label_.set_text("Say something:");
   input_.set_max_length(static_cast<uint32_t>(ai::Assistant::kMaxMessage));
   input_.on_changed({&AssistantWindow::on_input, this});
+  attach_.set_text("Attach...");
+  attach_.on_click({&AssistantWindow::on_attach, this});
+  remove_.set_text("Remove");
+  remove_.on_click({&AssistantWindow::on_remove, this});
+  remove_.set_visible(false);
   send_.set_text("Send");
   send_.on_click({&AssistantWindow::on_send, this});
   stop_.set_text("Stop");
   stop_.on_click({&AssistantWindow::on_stop, this});
-  Control* const conversation[] = {&chats_label_, &chat_list_, &new_, &delete_chat_, &model_label_, &model_, &chat_, &question_text_, &refuse_, &allow_, &input_label_, &input_, &send_, &stop_};
+  Control* const conversation[] = {&chats_label_, &chat_list_, &new_, &delete_chat_, &model_label_, &model_, &chat_, &question_text_, &refuse_, &allow_, &input_label_, &attached_, &remove_, &attach_, &input_, &send_, &stop_};
   for (Control* c : conversation) conversation_page_.add(c);      // (in reading order, which is the order Tab takes)
 
   // Models
@@ -236,7 +247,7 @@ void AssistantWindow::refresh() {
   const bool models = first || now.models_serial != shown_.models_serial, settings = first || now.settings_serial != shown_.settings_serial || models;
   const bool loaded = now.model != shown_.model.view() || now.download != shown_.download.view();
   shown_.activity = now.activity, shown_.permille = now.permille, shown_.tokens_per_second = now.tokens_per_second, shown_.used = now.used, shown_.context = now.context, shown_.forgotten = now.forgotten;
-  shown_.model_has_tools = now.model_has_tools, shown_.model_can_think = now.model_can_think, shown_.weights = now.weights, shown_.chat = now.chat, shown_.messages = now.messages;
+  shown_.model_has_tools = now.model_has_tools, shown_.model_can_think = now.model_can_think, shown_.model_takes_pictures = now.model_takes_pictures, shown_.model_takes_sounds = now.model_takes_sounds, shown_.weights = now.weights, shown_.chat = now.chat, shown_.messages = now.messages;
   shown_.downloads_waiting = now.downloads_waiting, shown_.copying = now.copying, shown_.phase = now.phase, shown_.done = now.done, shown_.total = now.total, shown_.speed = now.speed;
   shown_.download_failed = now.download_failed, shown_.busy = now.busy;
   shown_.message_serial = now.message_serial, shown_.chats_serial = now.chats_serial, shown_.models_serial = now.models_serial, shown_.settings_serial = now.settings_serial;
@@ -264,6 +275,12 @@ void AssistantWindow::show_conversation() {
         switch (m.role) {
           case ChatMessage::Role::User:
             chat_.add_heading("You");
+            for (const ai::Attachment& a : m.attachments.view()) {
+              String line(allocator_);
+              const bool sound = a.kind == ai::Attachment::Kind::Sound;
+              (void)format_message(&line, a.failed ? (sound ? "Recording: %1 (it could not be read)" : "Picture: %1 (it could not be read)") : (sound ? "Recording: %1" : "Picture: %1"), a.name);
+              chat_.add_note(line);
+            }
             chat_.add_text(m.text, false);
             break;
           case ChatMessage::Role::Assistant: {
@@ -355,7 +372,7 @@ void AssistantWindow::show_models() {
     for (const ai::CatalogModel& c : ai::model_catalog()) known = m.name == c.name ? &c : known;
     if (known) (void)about.assign(known->description);
     else (void)format_message(&about, "%1 %2 %3", m.family, m.parameters, m.quantization);
-    put(ModelRow::Kind::Here, m.name, m.bytes, about, shown_.model == m.name.view() ? "In use" : "Ready");
+    put(ModelRow::Kind::Here, m.name, m.bytes + m.media_bytes, about, shown_.model == m.name.view() ? "In use" : "Ready");
   }
   for (const ai::ModelStore::Unfinished& u : stopped_.view()) {
     if (!wanted.empty() && !u.name.view().contains(wanted)) continue;
@@ -418,6 +435,14 @@ void AssistantWindow::show_status() {
       if (s.permille) (void)(a.append_uint(s.permille / 10) && format_message(&text, "Reading the conversation (%1%)...", a));
       else (void)text.assign("Reading the conversation...");
       break;
+    case Activity::Looking:
+      if (s.permille) (void)(a.append_uint(s.permille / 10) && format_message(&text, "Looking at the picture (%1%)...", a));
+      else (void)text.assign("Looking at the picture...");
+      break;
+    case Activity::Listening:
+      if (s.permille) (void)(a.append_uint(s.permille / 10) && format_message(&text, "Listening to the recording (%1%)...", a));
+      else (void)text.assign("Listening to the recording...");
+      break;
     case Activity::Answering:
       (void)(a.append_uint(static_cast<uint64_t>(s.tokens_per_second + 0.5)) && format_message(&text, "Answering (%1 words or parts of words a second)...", a));
       break;
@@ -425,6 +450,7 @@ void AssistantWindow::show_status() {
     case Activity::Asking: (void)text.assign("Waiting for your answer."); break;
     case Activity::Idle:
       if (!assistant_) (void)text.assign("The assistant is not available.");
+      else if (here_.count() && !not_taken().empty()) (void)text.assign(not_taken());
       else if (here_.count() == 0) (void)text.assign("No model on this computer yet.");
       else if (s.model.empty()) (void)text.assign("Ready. The model is loaded when you say something.");
       else if (s.context) {
@@ -492,7 +518,13 @@ void AssistantWindow::update_controls() {
     if (i && i->enabled() != on) i->set_enabled(on);
   };
   const bool working = there && shown_.activity != Activity::Idle;
-  send_.set_enabled(idle && model_.selected_index() >= 0 && !input_.text().trimmed().empty());
+  show_attachments();
+  const bool all_taken = not_taken().empty();
+  if (blocked_ == all_taken) blocked_ = !all_taken, show_status();      // (which says why nothing can be sent)
+  const bool can_attach = there && (takes(ai::Attachment::Kind::Picture) || takes(ai::Attachment::Kind::Sound)) && attachments_.count() < ai::Assistant::kMaxAttachments;
+  both(attach_, attach_item_, can_attach && file_dialog_ != nullptr);
+  both(remove_, remove_item_, attachments_.count() > 0);
+  send_.set_enabled(idle && model_.selected_index() >= 0 && all_taken && (attachments_.count() > 0 || !input_.text().trimmed().empty()));
   both(stop_, stop_item_, working);
   item(retry_item_, idle && shown_.messages > 0 && model_.selected_index() >= 0);
   both(new_, new_item_, there && (shown_.messages > 0 || working));
@@ -512,7 +544,13 @@ void AssistantWindow::update_controls() {
   const bool by_name = rows_.count() == 0 && ai::parse_model_name(search_.text(), &typed);
   const bool on_its_way = row && shown_.download == row->name.view();
   const bool can_use = idle && row && row->kind == ModelRow::Kind::Here && shown_.model != row->name.view();
-  const bool can_download = there && (row ? row->kind != ModelRow::Kind::Here && !on_its_way : by_name);
+  const ai::CatalogModel* offered = nullptr;
+  const ai::ModelRecord* here = nullptr;
+  for (const ai::CatalogModel& c : ai::model_catalog()) offered = row && row->name == c.name ? &c : offered;
+  for (const ai::ModelRecord& m : here_.view()) here = row && row->kind == ModelRow::Kind::Here && m.name == row->name.view() ? &m : here;
+  // (a model that was fetched before its part for pictures could be used)
+  const bool incomplete = here && offered && (offered->pictures || offered->sounds) && !here->media_bytes && here->media_problem.empty();
+  const bool can_download = there && (row ? (row->kind != ModelRow::Kind::Here || incomplete) && !on_its_way : by_name);
   const bool can_delete = idle && row && row->kind != ModelRow::Kind::Offered && !on_its_way;
   both(use_, use_item_, can_use), item(list_use_item_, can_use);
   both(download_, download_item_, can_download), item(list_download_item_, can_download);
@@ -522,14 +560,18 @@ void AssistantWindow::update_controls() {
   String text(allocator_), size(allocator_);
   if (by_name) (void)format_message(&text, "Not in the list. Download gets \"%1\" by its name.", typed.display);
   else if (row && row->kind == ModelRow::Kind::Stopped) (void)text.assign("Download goes on where it stopped.");
+  else if (incomplete) (void)text.assign(offered->pictures ? "Download fetches what this model needs to look at pictures." : "Download fetches what this model needs to listen to recordings.");
   else if (row) {
-    for (const ai::CatalogModel& c : ai::model_catalog()) {
-      if (row->name != c.name || !format_size(c.memory_bytes(), &size)) continue;
+    if (offered && format_size(offered->memory_bytes(), &size)) {
+      const ai::CatalogModel& c = *offered;
       (void)(text.assign(c.description) && text.append(" "));
       String needs(allocator_);
-      (void)(format_message(&needs, "Runs best with %1 of free memory, and with less more slowly. %2%3", size, c.tools ? "It can use tools. " : "It cannot use tools. ", c.thinking ? "It can think before it answers." : "") &&
+      (void)(format_message(&needs, "Runs best with %1 of free memory, and with less more slowly. %2%3", size, c.tools ? "It can use tools. " : "It cannot use tools. ", c.thinking ? "It can think before it answers. " : "") &&
              text.append(needs));
     }
+    if (here && here->pictures) (void)text.append("Pictures can be attached to what you say.");
+    if (here && here->sounds) (void)text.append("Recordings can be attached to what you say.");
+    if (here && !here->media_problem.empty()) (void)(text.append("It only reads text. ") && text.append(here->media_problem));
   } else if (rows_.count() == 0) (void)text.assign("Nothing found. Type the name of a model, such as qwen3:4b or hf.co/<user>/<repository>.");
   else (void)text.assign("Choose a model. Any other can be fetched by its name, such as qwen3:4b or hf.co/<user>/<repository>.");
   details_.set_text(text);
@@ -539,15 +581,114 @@ void AssistantWindow::update_controls() {
 
 // --- Doing ------------------------------------------------------------------
 
+const ai::ModelRecord* AssistantWindow::chosen_model() const {
+  const int32_t i = model_.selected_index();
+  if (i < 0 || static_cast<uint64_t>(i) >= model_names_.count()) return nullptr;
+  for (const ai::ModelRecord& m : here_.view())
+    if (m.name == model_names_[static_cast<uint64_t>(i)].view()) return &m;
+  return nullptr;
+}
+
+bool AssistantWindow::takes(ai::Attachment::Kind kind) const {
+  const ai::ModelRecord* m = chosen_model();
+  return m && (kind == ai::Attachment::Kind::Picture ? m->pictures : m->sounds);
+}
+
+// Why what is attached cannot be sent (the model was changed meanwhile); "": it can.
+StringView AssistantWindow::not_taken() const {
+  for (const String& path : attachments_.view()) {
+    ai::Attachment::Kind kind = ai::Attachment::Kind::Picture;
+    (void)ai::Attachment::kind_of(path, &kind);
+    if (takes(kind)) continue;
+    return kind == ai::Attachment::Kind::Picture ? "This model cannot look at pictures. Remove what is attached, or choose another model."
+                                                 : "This model cannot listen to recordings. Remove what is attached, or choose another model.";
+  }
+  return StringView();
+}
+
+// The line above what is being written: what goes with it, or why nothing can.
+void AssistantWindow::show_attachments() {
+  String text(allocator_);
+  const bool pictures = takes(ai::Attachment::Kind::Picture), sounds = takes(ai::Attachment::Kind::Sound);
+  for (const String& path : attachments_.view())
+    (void)((text.empty() ? text.append("With: ") : text.append(", ")) && text.append(path.view().without_prefix(path.view().rfind('/') + 1)));
+  if (attachments_.count() == 0 && chosen_model() && !pictures && !sounds) (void)text.assign("This model only reads text.");
+  if (attached_.text() != text.view()) attached_.set_text(text);
+  if (remove_.visible() != (attachments_.count() > 0)) {
+    remove_.set_visible(attachments_.count() > 0);
+    if (conversation_page_.bounds().width) conversation_page_.layout();
+  }
+}
+
+bool AssistantWindow::attach_file(StringView path) {
+  ai::Attachment::Kind kind;
+  UiGuard lock(this);
+  String copy(allocator_);
+  if (!assistant_ || path.find('/') == StringView::npos || !ai::Attachment::kind_of(path, &kind) || !takes(kind) || attachments_.count() >= ai::Assistant::kMaxAttachments) return false;
+  if (!copy.assign(path) || !attachments_.push_back(util::move(copy))) [[unlikely]] return false;
+  update_controls();
+  return true;
+}
+
+bool AssistantWindow::attach() {
+  static constexpr StringView kPictures = "png;jpg;jpeg;bmp;gif;qoi;tga;tif;tiff;webp;ppm;pnm;ico", kSounds = "wav;mp3;ogg;oga;flac;opus;aac;m4a;aif;aiff;au";
+  static constexpr FileDialog::Filter kPictureFilters[] = {{"Pictures", kPictures.data()}}, kSoundFilters[] = {{"Recordings", kSounds.data()}};
+  bool pictures;
+  {
+    UiGuard lock(this);
+    if (!attach_.enabled()) return false;
+    pictures = takes(ai::Attachment::Kind::Picture);
+  }
+  return file_dialog_ && manager() && file_dialog_->show(*manager(), FileDialog::Mode::Open, pictures ? "Attach Picture" : "Attach Recording", pictures ? kPictureFilters : kSoundFilters, 1, StringView(), {&AssistantWindow::on_attach_chosen, this});
+}
+
+bool AssistantWindow::paste_picture() {
+  kernel::Clipboard* board = clipboard();
+  uint32_t width = 0, height = 0;
+  {
+    UiGuard lock(this);
+    if (!assistant_ || !takes(ai::Attachment::Kind::Picture) || attachments_.count() >= ai::Assistant::kMaxAttachments) return false;
+  }
+  if (!board || !board->image_size(&width, &height)) return false;
+  media::Image picture(allocator_);
+  ByteBuffer png(allocator_);
+  String path(allocator_);
+  if (!picture.create(width, height)) return false;
+  const ArrayView<uint32_t> pixels = picture.frame(0);
+  if (!board->get_image(pixels.data(), pixels.size()) || !media::encode_png(picture, 6, &png) || !assistant_->keep_picture(png.view(), &path)) return false;
+  if (attach_file(path)) return true;
+  assistant_->forget_file(path);
+  return false;
+}
+
+void AssistantWindow::remove_attachment() {
+  String path(allocator_);
+  {
+    UiGuard lock(this);
+    const uint64_t n = attachments_.count();
+    if (n == 0) return;
+    path = util::move(attachments_[n - 1]);
+    (void)attachments_.remove_at(n - 1);
+    update_controls();
+  }
+  if (assistant_) assistant_->forget_file(path);      // (only a pasted one)
+}
+
 bool AssistantWindow::send() {
   if (!assistant_) return false;
   String text(allocator_);
+  List<String> files(allocator_);
   {
     UiGuard lock(this);
-    if (!text.assign(input_.text())) [[unlikely]] return false;
+    if (!send_.enabled() || !text.assign(input_.text())) return false;
+    for (const String& path : attachments_.view()) {
+      String copy(allocator_);
+      if (!copy.assign(path) || !files.push_back(util::move(copy))) [[unlikely]] return false;
+    }
   }
-  if (!assistant_->send(text)) return false;
+  if (!assistant_->send(text, files.view())) return false;
   UiGuard lock(this);
+  attachments_.clear();
   (void)input_.set_text("");
   chat_.scroll_bar().set_value(chat_.scroll_bar().maximum_value());      // (who says something wants to see the answer)
   update_controls();
@@ -564,7 +705,7 @@ bool AssistantWindow::download_selected() {
   {
     UiGuard lock(this);
     const ModelRow* row = selected_row();
-    if (row && row->kind == ModelRow::Kind::Here) return false;
+    if (row && !download_.enabled()) return false;
     if (!name.assign(row ? row->name.view() : search_.text())) [[unlikely]] return false;
   }
   return assistant_->download(name);
@@ -681,6 +822,23 @@ void AssistantWindow::on_allow(void* self, Control&) {
 }
 void AssistantWindow::on_refuse(void* self, Control&) {
   if (window_of(self).assistant_) window_of(self).assistant_->answer_question(false);
+}
+void AssistantWindow::on_attach(void* self, Control&) { (void)window_of(self).attach(); }
+void AssistantWindow::on_attach_chosen(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  if (!w.file_dialog_->accepted()) return;
+  if (w.attach_file(w.file_dialog_->selected_path())) {
+    if (w.window()) w.window()->set_focus(&w.input_);      // (something is to be said about it)
+  } else {
+    (void)NoticeDialog::post(w.notices_, w.manager(), NoticeKind::Warning, "This model cannot take this kind of file.", "Attach");
+  }
+}
+void AssistantWindow::on_remove(void* self, Control&) { window_of(self).remove_attachment(); }
+void AssistantWindow::on_paste(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  if (w.tabs_.selected_page() == kSettings) w.instructions_.paste();
+  else if (w.tabs_.selected_page() == kConversation && w.clipboard() && w.clipboard()->has_image()) (void)w.paste_picture();
+  else if (w.tabs_.selected_page() == kConversation) w.input_.paste();
 }
 void AssistantWindow::on_new(void* self, Control&) {
   AssistantWindow& w = window_of(self);
@@ -801,6 +959,10 @@ bool AssistantWindow::Input::on_key(const KeyArgs& args) {
     plain.modifiers = 0;
     return TextEditor::on_key(plain);
   }
+  if ((args.modifiers & hardware::modifier::kControl) && args.usage == hardware::key::kA + ('v' - 'a') && clipboard() && clipboard()->has_image()) {
+    fire({&AssistantWindow::on_paste, &owner_});
+    return true;
+  }
   if (args.usage == hardware::key::kTab) return false;      // (it goes to the next control, as in a one-line field)
   return TextEditor::on_key(args);
 }
@@ -815,9 +977,26 @@ bool AssistantWindow::on_key(const KeyArgs& args) {
     if (new_.enabled()) fire({&AssistantWindow::on_new, this});
     return true;
   }
+  if ((args.modifiers & modifier::kControl) && args.usage == key::kA + ('o' - 'a')) {
+    if (attach_.enabled() && tabs_.selected_page() == kConversation) fire({&AssistantWindow::on_attach, this});
+    return true;
+  }
   if (args.usage == key::kDelete && model_list_.focused()) return (void)ask_delete_model(), true;
   if (args.usage == key::kDelete && chat_list_.focused()) return (void)ask_delete_chat(), true;
   return Frame::on_key(args);
+}
+
+bool AssistantWindow::accepts_drop(StringView text, int32_t, int32_t, const Control*) const {
+  bool any = false;
+  for (StringView line; text.next_token('\n', &line);) {
+    ai::Attachment::Kind kind;
+    any |= line.starts_with('/') && ai::Attachment::kind_of(line, &kind) && takes(kind);
+  }
+  return any && assistant_ && tabs_.selected_page() == kConversation;
+}
+
+void AssistantWindow::on_drop(StringView text, int32_t, int32_t, const Control*) {
+  for (StringView line; text.next_token('\n', &line);) (void)attach_file(line);      // (those it can take)
 }
 
 void AssistantWindow::window_closed(Window*) {
@@ -861,8 +1040,12 @@ void AssistantWindow::arrange_conversation(const Rect2D& all) {
   input_.layout();
   place(send_, rect(x + wide - buttons, y, buttons, kRow));
   place(stop_, rect(x + wide - buttons, bottom - kRow, buttons, kRow));
-  y -= kLabel;
-  place(input_label_, rect(x, y, wide, kLabel));
+  y -= kRow + 2;
+  const int32_t say = Painter::text_width(input_label_.text()) + kGap, attach = width_of(attach_), remove = remove_.visible() ? width_of(remove_) + kGap : 0;
+  place(input_label_, rect(x, y, say, kRow));
+  place(attached_, rect(x + say, y, wide - say - buttons - kGap - attach - remove - kGap, kRow));
+  if (remove_.visible()) place(remove_, rect(x + wide - buttons - kGap - attach - remove, y, remove - kGap, kRow));
+  place(attach_, rect(x + wide - buttons - kGap - attach, y, attach, kRow));
   y -= kGap;
   if (question_text_.visible()) {
     const int32_t answer = width_of(refuse_), tall = 2 * kRow + kGap;

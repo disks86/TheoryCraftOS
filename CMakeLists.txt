@@ -992,6 +992,8 @@ add_executable(BOOTX64
   src/Ai/Template.cpp
   src/Ai/TensorType.cpp
   src/Ai/IqBlocks.cpp
+  src/Ai/MediaEncoder.cpp
+  src/Ai/MediaInput.cpp
   src/Ai/Tokenizer.cpp
   src/Ai/Tools.cpp
   src/Ai/Value.cpp

@@ -19,12 +19,14 @@
 // Makes small model files for the tests of the assistant, in memory.
 //   ModelWriter         writes GGUF: named values and tensors, as the format's description has them (docs/gguf.md of the ggml project)
 //   random_model()      a transformer of any of the supported shapes with random weights: for comparing one way to compute with another
+//   encoder_model()     the part of a model that sees or hears, with random weights
 //   scripted_model()    one whose answers are known beforehand: every token is followed by a fixed next one (the weights are a table), and its chat template
 //                       picks the token the answer starts from by what the last message says. So a whole conversation with tools can be tried.
 #pragma once
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include <map>
 #include <random>
 #include <string>
 #include <utility>
@@ -154,6 +156,59 @@ inline std::string random_model(const RandomShape& s, uint32_t seed = 1) {
   }
   vector("output_norm.weight", s.width, 1, 0.1f);
   matrix("output.weight", s.width, vocabulary);
+  return w.file();
+}
+
+struct EncoderShape {
+  std::string kind = "idefics3";      // or "gemma3", "ultravox"
+  uint32_t layers = 3, width = 32, heads = 2, inner = 64, out = 96;
+  uint32_t side = 32, patch = 8, merge = 2;                  // pictures
+  uint32_t bands = 8, positions = 20, stack = 3, middle = 48;      // sound
+  bool sound() const { return kind == "ultravox"; }
+};
+
+// The file; `values` (may be null) gets the tensors' numbers by name.
+inline std::string encoder_model(const EncoderShape& s, uint32_t seed = 1, std::map<std::string, std::vector<float>>* values = nullptr) {
+  ModelWriter w;
+  std::mt19937 random(seed);
+  std::normal_distribution<float> normal(0, 1);
+  const std::string a = s.sound() ? "clip.audio." : "clip.vision.", t = s.sound() ? "a." : "v.";
+  const auto put = [&](const std::string& name, std::vector<uint64_t> dimensions, float middle, float spread) {
+    uint64_t n = 1;
+    for (const uint64_t d : dimensions) n *= d;
+    std::vector<float> v(n);
+    for (float& x : v) x = middle + normal(random) * spread;
+    w.tensor(name, dimensions, v);
+    if (values) (*values)[name] = v;
+  };
+  const auto matrix = [&](const std::string& name, uint32_t columns, uint32_t rows) { put(name, {columns, rows}, 0, 1 / sqrtf(static_cast<float>(columns))); };
+  w.text("general.architecture", "clip"), w.text("clip.projector_type", s.kind);
+  w.integer(a + "embedding_length", s.width), w.integer(a + "feed_forward_length", s.inner), w.integer(a + "block_count", s.layers), w.integer(a + "attention.head_count", s.heads);
+  w.real(a + "attention.layer_norm_epsilon", 1e-5f);
+  if (s.sound()) {
+    w.integer(a + "num_mel_bins", s.bands), w.integer(a + "projector.stack_factor", s.stack);
+    put("a.conv1d.1.weight", {3, s.bands, s.width}, 0, 0.2f), put("a.conv1d.1.bias", {1, s.width}, 0, 0.1f), put("a.conv1d.2.weight", {3, s.width, s.width}, 0, 0.1f), put("a.conv1d.2.bias", {1, s.width}, 0, 0.1f);
+    put("a.position_embd.weight", {s.width, s.positions}, 0, 0.3f);
+    put("mm.a.norm_pre.weight", {s.width * s.stack}, 1, 0.1f), put("mm.a.norm_mid.weight", {s.middle / 2}, 1, 0.1f);
+    matrix("mm.a.mlp.1.weight", s.width * s.stack, s.middle), matrix("mm.a.mlp.2.weight", s.middle / 2, s.out);
+  } else {
+    w.integer(a + "image_size", s.side), w.integer(a + "patch_size", s.patch), w.integer(a + "projector.scale_factor", s.merge);
+    w.numbers<float>(a + "image_mean", 6, {0.4f, 0.5f, 0.6f}), w.numbers<float>(a + "image_std", 6, {0.5f, 0.25f, 0.3f});
+    put("v.patch_embd.weight", {s.patch, s.patch, 3, s.width}, 0, 0.1f), put("v.patch_embd.bias", {s.width}, 0, 0.1f);
+    put("v.position_embd.weight", {s.width, (s.side / s.patch) * (s.side / s.patch)}, 0, 0.3f);
+    if (s.kind == "gemma3") put("mm.soft_emb_norm.weight", {s.width}, 1, 0.1f), matrix("mm.input_projection.weight", s.out, s.width);
+    else matrix("mm.model.fc.weight", s.width * s.merge * s.merge, s.out);
+  }
+  for (uint32_t l = 0; l < s.layers; ++l) {
+    const std::string b = t + "blk." + std::to_string(l) + ".", up = s.sound() ? "ffn_up" : "ffn_down", down = s.sound() ? "ffn_down" : "ffn_up";      // (the names as they are in real files)
+    for (const char* norm : {"ln1", "ln2"}) put(b + norm + ".weight", {s.width}, 1, 0.1f), put(b + norm + ".bias", {s.width}, 0, 0.1f);
+    for (const char* m : {"attn_q", "attn_k", "attn_v", "attn_out"}) {
+      matrix(b + m + ".weight", s.width, s.width);
+      if (!s.sound() || std::string(m) != "attn_k") put(b + m + ".bias", {s.width}, 0, 0.1f);
+    }
+    matrix(b + up + ".weight", s.width, s.inner), put(b + up + ".bias", {s.inner}, 0, 0.1f), matrix(b + down + ".weight", s.inner, s.width), put(b + down + ".bias", {s.width}, 0, 0.1f);
+  }
+  put(t + "post_ln.weight", {s.width}, 1, 0.1f), put(t + "post_ln.bias", {s.width}, 0, 0.1f);
   return w.file();
 }
 

@@ -19,6 +19,9 @@
 // The Assistant (src/Desktop/AssistantWindow), with a model whose answers are known beforehand (tests/AiTestModel.hpp) on the CPU: a whole conversation from the
 // keyboard, the permissions, the models page, the settings. No threads run here, so every answer is there when the key was pressed.
 #include "../AiTestModel.hpp"
+#include "Ai/Gguf.hpp"
+#include "Media/Image.hpp"
+#include "Media/ImageCodecs.hpp"
 
 namespace assistant_test {
 
@@ -61,6 +64,33 @@ void say(Window& w, desktop::AssistantWindow& m, const char* text) {
   type_text(w, text);
   CHECK(m.send_button().enabled());
   press(w, hardware::key::kEnter);
+}
+
+// A picture file, and the part of the scripted model that sees.
+std::string picture(allocators::IAllocator& a) {
+  media::Image image(a);
+  ByteBuffer file(a);
+  CHECK(image.create(40, 30));
+  for (uint32_t& p : image.frame(0)) p = 0xFF4080C0;
+  CHECK(media::encode_png(image, 1, &file));
+  return std::string(reinterpret_cast<const char*>(file.view().data()), file.size());
+}
+std::string eyes(allocators::IAllocator& a) {
+  struct Source final : ai::IModelSource {
+    std::string bytes = ai_test::scripted_model();
+    uint64_t size() const override { return bytes.size(); }
+    bool read(uint64_t offset, ByteView out) override {
+      const bool ok = offset <= bytes.size() && out.size() <= bytes.size() - offset;
+      if (ok) (void)out.copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()) + offset, out.size()));
+      return ok;
+    }
+  } model;
+  ai::GgufFile head(a);
+  String error(a);
+  CHECK(head.open(model, &error));
+  ai_test::EncoderShape s;
+  s.layers = 1, s.out = static_cast<uint32_t>(head.integer("llama.embedding_length", 0));
+  return ai_test::encoder_model(s);
 }
 
 }  // namespace assistant_test
@@ -271,6 +301,66 @@ static void ui_guide_assistant() {
     CHECK(choose(w, bar, "File", "Exit") && !m.manager());
     // Opened again it is where it was: the conversations were kept.
     CHECK(d.open_assistant() == &m && m.chat_list().item_count() == 2);
+
+    // Pictures. A model that only reads takes none, and the window says so.
+    m.show_page(desktop::AssistantWindow::kConversation);
+    layout_checked(w);
+    CHECK(fs.create_directory("/Desktop/Pictures") == filesystem::Status::Ok && fs.create_directory("/Desktop/Documents/seeing") == filesystem::Status::Ok);
+    at::put(fs, "/Desktop/Pictures/cat.png", at::picture(a)), at::put(fs, "/Desktop/Pictures/dog.png", at::picture(a)), at::put(fs, "/Desktop/Pictures/notes.txt", "x");
+    CHECK(m.assistant()->import_file("/Desktop/Scripted.gguf") && m.attached() == StringView("This model only reads text."));
+    CHECK(!m.attach_button().enabled() && !m.remove_button().visible() && !bar.find_item("File", "Attach Picture or Recording...")->enabled() && !bar.find_item("File", "Remove Attachment")->enabled());
+    const Point into = center(m.chat());
+    CHECK(!w.drop_at(into.x, into.y, "/Desktop/Pictures/cat.png") && m.attachments().count() == 0);
+    layout_checked(w);
+    // One that sees.
+    at::put(fs, "/Desktop/Documents/seeing/Seeing.gguf", ai_test::scripted_model()), at::put(fs, "/Desktop/Documents/seeing/mmproj-Seeing.gguf", at::eyes(a));
+    CHECK(m.assistant()->import_file("/Desktop/Documents/seeing/Seeing.gguf") && m.assistant()->choose_model("local/Seeing"));
+    layout_checked(w);
+    CHECK(m.attach_button().enabled() && m.attached().empty() && !m.remove_button().visible() && !m.send_button().enabled());
+    // From the keyboard: Ctrl+O, the name, Enter. What is attached is named, and can be sent without a word.
+    w.set_focus(&m.input());
+    press(w, key::kA + 14, modifier::kLeftControl);
+    CHECK(d.file_dialog().showing());
+    layout_checked(w);
+    CHECK(d.file_dialog().name_box().set_text("/Desktop/Pictures/cat.png"));
+    d.file_dialog().ok_button().click();
+    CHECK(!d.file_dialog().showing() && m.attachments().count() == 1 && m.attached().contains("cat.png") && m.remove_button().visible() && m.remove_button().enabled() && m.send_button().enabled());
+    layout_checked(w);
+    battery_test::shot(screen, w, "assistant-attached");
+    CHECK(menus_have_access_keys(m, bar));
+    // Dropped: the picture is taken, the text file is not.
+    CHECK(!w.drop_at(into.x, into.y, "/Desktop/Pictures/notes.txt") && w.drop_at(into.x, into.y, "/Desktop/Pictures/notes.txt\n/Desktop/Pictures/dog.png") && m.attachments().count() == 2 && m.attached().contains("dog.png"));
+    layout_checked(w);
+    click_center(w, m.remove_button());
+    CHECK(m.attachments().count() == 1 && !m.attached().contains("dog.png"));
+    // Pasted: a picture becomes an attachment, words go into the text as ever.
+    const uint32_t pixels[6] = {0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFF000000, 0xFFFFFFFF, 0xFF808080};
+    CHECK(clipboard.set_image(pixels, 3, 2));
+    w.set_focus(&m.input());
+    press(w, key::kA + 21, modifier::kLeftControl);
+    CHECK(m.attachments().count() == 2 && m.input().text().empty());
+    filesystem::DirectoryEntry pasted;
+    const std::string where = m.attachments().count() == 2 ? m.attachments()[1].c_str() : "";
+    CHECK(fs.stat(StringView(where.data(), where.size()), &pasted) == filesystem::Status::Ok);
+    CHECK(choose(w, bar, "File", "Remove Attachment") && m.attachments().count() == 1 && fs.stat(StringView(where.data(), where.size()), &pasted) == filesystem::Status::NotFound);
+    CHECK(clipboard.set_text("Who is this?"));
+    press(w, key::kA + 21, modifier::kLeftControl);
+    CHECK(m.input().text().equals("Who is this?") && m.attachments().count() == 1);
+    press(w, key::kEnter);
+    CHECK(at::last_message(*m.assistant()) == "Hello there, how are **you**?" && m.attachments().count() == 0 && m.attached().empty() && !m.remove_button().visible());
+    w.set_focus(&m.chat());
+    press(w, key::kA, modifier::kLeftControl);
+    press(w, key::kA + 2, modifier::kLeftControl);
+    CHECK(clipboard.get_text(&copied) && copied.view().contains("cat.png") && copied.view().contains("Who is this?"));
+    layout_checked(w);
+    battery_test::shot(screen, w, "assistant-picture");
+    // With a picture attached and then another model chosen that does not see: nothing is sent, and it is said why.
+    CHECK(m.attach_file("/Desktop/Pictures/dog.png") && m.assistant()->choose_model("local/Scripted"));
+    CHECK(!m.send_button().enabled() && m.attached().contains("dog.png") && m.status().contains("cannot look at pictures") && m.remove_button().enabled());
+    layout_checked(w);
+    battery_test::shot(screen, w, "assistant-no-eyes");
+    click_center(w, m.remove_button());
+    CHECK(m.attached() == StringView("This model only reads text.") && m.attachments().count() == 0 && m.status().starts_with("Ready."));
   }
   CHECK(a.live == 0);
 }

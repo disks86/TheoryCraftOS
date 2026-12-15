@@ -25,6 +25,9 @@
 #include <string.h>
 #include <unistd.h>
 #include "Ai/Assistant.hpp"
+#include "Ai/Gguf.hpp"
+#include "Media/Image.hpp"
+#include "Media/ImageCodecs.hpp"
 #include "AiTestModel.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -329,16 +332,180 @@ static void test_service() {
   }
 }
 
+// --- Pictures and recordings ----------------------------------------------------
+
+struct MemorySource final : IModelSource {
+  explicit MemorySource(const std::string& b) : bytes(b) {}
+  std::string bytes;
+  uint64_t size() const override { return bytes.size(); }
+  bool read(uint64_t offset, ByteView out) override {
+    if (offset > bytes.size() || out.size() > bytes.size() - offset) return false;
+    memcpy(out.data(), bytes.data() + offset, out.size());
+    return true;
+  }
+};
+
+// The part that sees or hears for the scripted model.
+static std::string media_part(const char* kind, uint32_t layers = 1) {
+  MemorySource model(ai_test::scripted_model());
+  GgufFile head(g_pool);
+  String error(g_pool);
+  CHECK(head.open(model, &error));
+  ai_test::EncoderShape s;
+  s.kind = kind, s.layers = layers, s.out = static_cast<uint32_t>(head.integer("llama.embedding_length", 0));
+  s.positions = 400;
+  return ai_test::encoder_model(s);
+}
+static std::string png(uint32_t width, uint32_t height) {
+  media::Image picture(g_pool);
+  ByteBuffer file(g_pool);
+  CHECK(picture.create(width, height));
+  for (uint32_t& p : picture.frame(0)) p = 0xFF2040A0;
+  CHECK(media::encode_png(picture, 1, &file));
+  return std::string(reinterpret_cast<const char*>(file.view().data()), file.size());
+}
+static std::string wav(uint32_t samples) {      // 16000 a second, 8 bits
+  std::string s = "RIFF....WAVEfmt ";
+  const auto number = [&](uint32_t n, int bytes) { for (int i = 0; i < bytes; ++i) s.push_back(static_cast<char>(n >> 8 * i)); };
+  number(16, 4), number(1, 2), number(1, 2), number(16000, 4), number(16000, 4), number(1, 2), number(8, 2), s += "data", number(samples, 4);
+  for (uint32_t i = 0; i < samples; ++i) s.push_back(static_cast<char>(128 + i * 7 % 50));
+  const uint32_t all = static_cast<uint32_t>(s.size()) - 8;
+  for (int i = 0; i < 4; ++i) s[4 + static_cast<size_t>(i)] = static_cast<char>(all >> 8 * i);
+  return s;
+}
+static bool send(Assistant& a, const char* text, std::initializer_list<const char*> files) {
+  List<String> paths(g_pool);
+  for (const char* f : files) {
+    String path(g_pool);
+    CHECK(path.assign(f) && paths.push_back(util::move(path)));
+  }
+  return a.send(text, paths.view());
+}
+static uint64_t kept(filesystem::IFileSystem& fs) {      // attachments in the assistant's folder
+  UniquePointer<filesystem::IDirectory> folder;
+  if (fs.open_directory(filesystem::layout::kAssistantAttachments, &folder) != Status::Ok) return 0;
+  uint64_t n = 0;
+  for (filesystem::DirectoryEntry e; folder->next(&e) == Status::Ok;) n += e.type == filesystem::NodeType::File;
+  return n;
+}
+static void import(Assistant& a) {
+  a.start();
+  CHECK(a.import_file("/Desktop/m.gguf") && wait(a, [](const AssistantStatus& s) { return !s.busy && !s.model.empty() && s.download.empty(); }));
+}
+
+static void test_attachments() {
+  Attachment::Kind kind;
+  CHECK(Attachment::kind_of("/a.b/Cat.PNG", &kind) && kind == Attachment::Kind::Picture && Attachment::kind_of("x.mp3", &kind) && kind == Attachment::Kind::Sound);
+  CHECK(!Attachment::kind_of("png", &kind) && !Attachment::kind_of("x.txt", &kind) && !Attachment::kind_of("", &kind) && !Attachment::kind_of("x.", &kind));
+
+  Machine machine;
+  auto& fs = machine.files;
+  for (const char* f : {"/Desktop", "/Desktop/Documents", "/AppStore"}) CHECK(fs.create_directory(f) == Status::Ok);
+  put(fs, "/Desktop/m.gguf", ai_test::scripted_model()), put(fs, "/Desktop/mmproj-m.gguf", media_part("idefics3"));
+  const std::string cat = png(60, 30);
+  put(fs, "/Desktop/cat.png", cat), put(fs, "/Desktop/dog.PNG", png(10, 10)), put(fs, "/Desktop/bad.png", cat.substr(0, 60)), put(fs, "/Desktop/talk.wav", wav(8000)), put(fs, "/Desktop/a.txt", "words");
+  uint64_t first = 0;
+  AssistantStatus s(g_pool);
+  {
+    Assistant a(g_pool, machine.host());
+    import(a);
+    CHECK(!send(a, "Hello", {"/Desktop/a.txt"}) && !send(a, "Hello", {"cat.png"}) && !a.send(""));
+    CHECK(!send(a, "x", {"/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png", "/Desktop/cat.png"}));
+    CHECK(a.send("Hello") && wait(a, idle) && a.status(&s) && s.model_takes_pictures && !s.model_takes_sounds);
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    // The same words with a picture and without: the model has read as much more as the picture has parts.
+    CHECK(a.send("Look") && wait(a, idle) && a.status(&s));
+    const uint32_t without = s.used;
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    CHECK(send(a, "Look", {"/Desktop/cat.png"}) && wait(a, idle) && a.status(&s) && s.error.empty() && last(a) == "Hello there, how are **you**?");
+    // (three squares of four places each, and what is written around them, a byte a token)
+    const std::string around = "<fake_token_around_image><row_1_col_1><fake_token_around_image><row_1_col_2>\n\n<fake_token_around_image><global-img><fake_token_around_image>";
+    CHECK(s.used == without + 12 + around.size());
+    first = s.chat;
+    CHECK(kept(fs) == 1 && get(fs, "/AppStore/Assistant/Attachments/1.png") == cat && get(fs, "/Desktop/cat.png") == cat);
+    // It is still there when the user's own file is gone, and two at once, with no words, are fine too.
+    CHECK(fs.remove("/Desktop/cat.png") == Status::Ok && a.send("And now?") && wait(a, idle) && a.status(&s) && s.error.empty());
+    CHECK(send(a, "", {"/Desktop/dog.PNG", "/AppStore/Assistant/Attachments/1.png"}) && wait(a, idle) && a.status(&s) && s.error.empty() && kept(fs) == 2);
+    // Sound is only mentioned to a model that does not hear.
+    CHECK(send(a, "Listen", {"/Desktop/talk.wav"}) && wait(a, idle) && a.status(&s) && s.error.empty() && kept(fs) == 3);
+    // A damaged one, and one that is not there: said in words, and Try Again goes on without it.
+    for (const char* f : {"/Desktop/bad.png", "/Desktop/none.png"}) {
+      CHECK(send(a, "What is it?", {f}) && wait(a, idle) && a.status(&s) && !s.error.empty() && s.error.view().contains(StringView(f).without_prefix(9)));
+      a.with_messages([](ConversationView all) { CHECK(all[all.size() - 1]->role == ChatMessage::Role::User && all[all.size() - 1]->attachments.count() == 1 && all[all.size() - 1]->attachments[0].failed); });
+      CHECK(a.retry() && wait(a, idle) && a.status(&s) && s.error.empty() && last(a) == "The tool has answered.");      // (the model reads that it "cannot be opened", and "open" is one of its words)
+    }
+    // One from the clipboard, sent or not.
+    String path(g_pool), other(g_pool);
+    const std::string clip = png(5, 5);
+    CHECK(a.keep_picture(StringView(clip.data(), clip.size()).bytes(), &path) && a.keep_picture(StringView(clip.data(), clip.size()).bytes(), &other) && !(path == other.view()) && get(fs, path.c_str()) == clip);
+    a.forget_file(other), a.forget_file("/Desktop/dog.PNG"), a.forget_file("/AppStore/Assistant/Attachments/../settings.json");
+    CHECK(get(fs, other.c_str()) == "(none)" && get(fs, "/Desktop/dog.PNG") != "(none)" && get(fs, filesystem::layout::kAssistantSettings) != "(none)");
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    CHECK(send(a, "", {path.c_str()}) && wait(a, idle) && a.status(&s) && s.error.empty() && s.chat != first);
+    bool titled = false;
+    a.with_chats([&](const List<ChatSummary>& chats) {
+      for (const ChatSummary& c : chats.view()) titled |= c.number == s.chat && c.title.view().ends_with(".png");
+    });
+    CHECK(titled);
+    a.delete_chat(s.chat);
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }) && get(fs, path.c_str()) == "(none)");
+  }
+  {      // The next session remembers them; deleted with the conversation.
+    Assistant a(g_pool, machine.host());
+    a.start();
+    a.open_chat(first);
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages > 5; }));
+    a.with_messages([](ConversationView all) {
+      CHECK(all[0]->attachments.count() == 1 && all[0]->attachments[0].name == "cat.png" && all[0]->attachments[0].file == "1.png" && !all[0]->attachments[0].failed && all[0]->attachments[0].kind == Attachment::Kind::Picture);
+    });
+    CHECK(kept(fs) >= 3 && a.send("Again?") && wait(a, idle) && a.status(&s) && s.error.empty());
+    // Stopped while it looks or just before or after: never stuck, and the next answer is right.
+    put(fs, "/Desktop/large.png", png(400, 400));
+    for (const uint32_t us : {0u, 500u, 3000u, 12000u, 40000u}) {
+      CHECK(send(a, "Look", {"/Desktop/large.png"}));
+      usleep(us);
+      a.stop();
+      CHECK(wait(a, idle));
+    }
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    bool looked = false;
+    CHECK(send(a, "Look", {"/Desktop/large.png"}) && wait(a, [&](const AssistantStatus& t) { return looked |= t.activity == Activity::Looking, !t.busy; }) && a.status(&s) && s.error.empty());
+    CHECK(last(a) == "Hello there, how are **you**?");
+    a.delete_chat(s.chat), a.delete_chat(first);
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+  }
+  CHECK(kept(fs) == 0);
+  {      // A model that hears.
+    Machine hearing;
+    for (const char* f : {"/Desktop", "/AppStore"}) CHECK(hearing.files.create_directory(f) == Status::Ok);
+    put(hearing.files, "/Desktop/m.gguf", ai_test::scripted_model()), put(hearing.files, "/Desktop/mmproj-m.gguf", media_part("ultravox"));
+    put(hearing.files, "/Desktop/talk.wav", wav(16000 * 3)), put(hearing.files, "/Desktop/dog.png", png(10, 10)), put(hearing.files, "/Desktop/bad.wav", "RIFF");
+    Assistant a(g_pool, hearing.host());
+    import(a);
+    CHECK(a.send("Listen") && wait(a, idle) && a.status(&s) && s.model_takes_sounds && !s.model_takes_pictures);
+    const uint32_t without = s.used;
+    a.new_chat();
+    CHECK(wait(a, [](const AssistantStatus& t) { return !t.busy && t.messages == 0; }));
+    CHECK(send(a, "Listen", {"/Desktop/talk.wav"}) && wait(a, idle) && a.status(&s) && s.error.empty() && s.used == without + 50);      // (300 steps, two to a part, three parts to a place)
+    CHECK(send(a, "See", {"/Desktop/dog.png"}) && wait(a, idle) && a.status(&s) && s.error.empty());
+    CHECK(send(a, "Hear", {"/Desktop/bad.wav"}) && wait(a, idle) && a.status(&s) && !s.error.empty());
+  }
+}
+
 // Files of an earlier session that were damaged: read as far as they make sense, never a crash.
 static void test_damaged_files() {
   Machine machine;
   CHECK(machine.files.create_directory("/Desktop") == Status::Ok && machine.files.create_directory("/AppStore") == Status::Ok);
-  put(machine.files, "/Desktop/m.gguf", ai_test::scripted_model());
+  put(machine.files, "/Desktop/m.gguf", ai_test::scripted_model()), put(machine.files, "/Desktop/cat.png", png(9, 9));
   uint64_t number = 0;
   {
     Assistant a(g_pool, machine.host());
     a.start();
-    CHECK(a.import_file("/Desktop/m.gguf") && wait(a, [](const AssistantStatus& s) { return !s.busy && !s.model.empty(); }) && a.send("calc") && wait(a, idle));
+    CHECK(a.import_file("/Desktop/m.gguf") && wait(a, [](const AssistantStatus& s) { return !s.busy && !s.model.empty(); }) && a.send("calc") && wait(a, idle) && send(a, "Hello", {"/Desktop/cat.png"}) && wait(a, idle));
     AssistantStatus s(g_pool);
     CHECK(a.status(&s));
     number = s.chat;
@@ -381,6 +548,7 @@ int main() {
   test_answers();
   test_tools();
   test_service();
+  test_attachments();
   test_damaged_files();
   CHECK(g_pool.live == 0);
   if (g_failed) return printf("AiAssistantTest: %d of %d checks FAILED\n", g_failed, g_checks), 1;

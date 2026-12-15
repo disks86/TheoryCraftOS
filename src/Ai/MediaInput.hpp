@@ -27,14 +27,22 @@
 namespace ai {
 
 struct MediaPart {
-  explicit MediaPart(allocators::IAllocator& a) : before(a), after(a), data(a) {}
+  explicit MediaPart(allocators::IAllocator& a) : before(a), after(a) {}
   String before, after;      // what the model reads in front of it and behind it; marks of its own in them are meant as such
-  ByteBuffer data;           // a picture: side * side pixels, 32 bits each (0xFFRRGGBB). Sound: frames * bands floats
+  UniquePointer<ByteBuffer> data;      // a picture: side * side pixels, 32 bits each (0xFFRRGGBB). Sound: frames * bands floats
   uint32_t frames = 0;       // of sound
   uint32_t tokens = 0;       // the places it takes
 
-  ArrayView<const uint32_t> pixels() const { return data.view().cast<const uint32_t>(); }
-  ArrayView<const float> bands() const { return data.view().cast<const float>(); }
+  ArrayView<const uint32_t> pixels() const { return view().cast<const uint32_t>(); }
+  ArrayView<const float> bands() const { return view().cast<const float>(); }
+  // Room for the data, not yet written. Empty if there is not enough memory.
+  ByteView make_data(uint64_t bytes) {
+    data = UniquePointer<ByteBuffer>::make(before.allocator(), before.allocator());
+    return data && data->append_unwritten(bytes) ? data->writable_view() : ByteView();
+  }
+
+ private:
+  ConstByteView view() const { return data ? data->view() : ConstByteView(); }
 };
 
 using MediaParts = List<UniquePointer<MediaPart>>;

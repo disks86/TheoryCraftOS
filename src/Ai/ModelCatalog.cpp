@@ -22,9 +22,10 @@ namespace ai {
 
 namespace {
 
-constexpr bool kTools = true, kThinks = true, kExperts = true;
+constexpr bool kTools = true, kThinks = true, kExperts = true, kPictures = true, kSounds = true;
 
 constexpr CatalogModel kModels[] = {
+    {"hf.co/ggml-org/SmolVLM-256M-Instruct-GGUF:Q8_0", "SmolVLM 256M", "The smallest model that can look at pictures: says in a few words what is on them.", "llama", "256M", 278824384, false, false, false, kPictures},
     {"gemma3:270m", "Gemma 3 270M", "Google's tiniest model: answers at once on any computer, for very simple questions.", "gemma3", "270M", 291545472},
     {"qwen3:0.6b", "Qwen3 0.6B", "Very small and quick, yet it can think and use tools. Good for trying things out.", "qwen3", "0.6B", 522640096, kTools, kThinks},
     {"gemma3:1b", "Gemma 3 1B", "A small model from Google that writes well in many languages.", "gemma3", "1B", 806058400},
@@ -36,9 +37,10 @@ constexpr CatalogModel kModels[] = {
     {"llama3.2:3b", "Llama 3.2 3B", "Meta's all-round model for computers with little memory.", "llama", "3.2B", 2019377376, kTools},
     {"granite3.1-moe:3b", "Granite 3.1 MoE 3B", "IBM's mixture of experts: very fast without a graphics card.", "granitemoe", "3.3B", 2035174048, kTools, false, kExperts},
     {"phi3.5:3.8b", "Phi-3.5 Mini", "Microsoft's small model, strong in reasoning over long texts.", "phi3", "3.8B", 2176177152},
+    {"hf.co/ggml-org/ultravox-v0_5-llama-3_2-1b-GGUF:Q4_K_M", "Ultravox 1B", "Listens to recordings: answers what is said in them, or writes it down.", "llama", "1.2B", 2178818080, false, false, false, false, kSounds},
     {"phi4-mini:3.8b", "Phi-4 Mini", "Microsoft's newer small model: good at mathematics and in many languages.", "phi3", "3.8B", 2491874624, kTools},
     {"qwen3:4b", "Qwen3 4B", "The best balance for most computers: thinks, uses tools, knows many languages.", "qwen3", "4B", 2497280480, kTools, kThinks},
-    {"gemma3:4b", "Gemma 3 4B", "Google's model for conversation and writing in more than 140 languages.", "gemma3", "4B", 2499012288},
+    {"gemma3:4b", "Gemma 3 4B", "Google's model for conversation and writing in more than 140 languages. It looks at pictures too.", "gemma3", "4B", 3350263392, false, false, false, kPictures},
     {"hf.co/allenai/OLMoE-1B-7B-0924-Instruct-GGUF:Q4_K_M", "OLMoE 7B", "A fully open mixture of experts from Ai2: the speed of a small model with the knowledge of a larger one.", "olmoe", "6.9B",
      4213512672, false, false, kExperts},
     {"mistral:7b", "Mistral 7B", "The well-known all-round model from Mistral AI.", "llama", "7.2B", 4372811712, kTools},
@@ -66,7 +68,8 @@ bool contains(StringView text, StringView word) {
 
 bool has_word(const CatalogModel& m, StringView word) {
   return contains(m.name, word) || contains(m.title, word) || contains(m.description, word) || contains(m.family, word) || contains(m.parameters, word) ||
-         (m.tools && contains("tools", word)) || (m.thinking && contains("thinking", word)) || (m.experts && contains("mixture of experts", word));
+         (m.tools && contains("tools", word)) || (m.thinking && contains("thinking", word)) || (m.experts && contains("mixture of experts", word)) ||
+         (m.pictures && contains("pictures images vision", word)) || (m.sounds && contains("sounds audio speech", word));
 }
 
 }  // namespace

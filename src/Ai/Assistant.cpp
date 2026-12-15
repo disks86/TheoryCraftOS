@@ -17,6 +17,7 @@
  */
 
 #include "Ai/Assistant.hpp"
+#include "FileSystem/SystemLayout.hpp"
 #include "Kernel/Thread.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/ByteStream.hpp"
@@ -28,6 +29,9 @@ constexpr uint32_t kReadAtOnce = 256;           // tokens between two looks at h
 constexpr uint32_t kLeastContext = 2048;        // tokens: less is not tried when memory is short
 constexpr StringView kUsageFile = "usage.bin";  // how often each expert was used, for the next time the model is loaded
 constexpr uint64_t kMaxExperts = 1 << 20;
+constexpr TokenId kMediaToken = 0x80000000u;    // the tokens that stand for parts of pictures and recordings (no model has that many words)
+constexpr uint64_t kMostSeen = 64u << 20;       // floats of them that are kept, so that going on with a conversation does not need them computed again
+constexpr uint64_t kMaxPreparedFile = ChatStore::kMaxFile;
 
 constexpr StringView kInstructions = "You are a helpful assistant on a TheoryCraftOS computer. Answer from what you know, clearly and briefly.";
 constexpr StringView kToolInstructions =
@@ -36,7 +40,7 @@ constexpr StringView kToolInstructions =
 
 Assistant::Assistant(allocators::IAllocator& allocator, const AssistantHost& host)
     : allocator_(allocator), host_(host), store_(allocator, *host.files, kModelPartBytes, host.clock), tools_(allocator, host.tools), status_(allocator), settings_(allocator), chats_(allocator, *host.files),
-      messages_(allocator), jobs_(allocator), fetches_(allocator), compute_(allocator), loaded_(allocator), loaded_folder_(allocator), loaded_system_(allocator), stops_(allocator), read_(allocator) {
+      messages_(allocator), jobs_(allocator), fetches_(allocator), compute_(allocator), seen_(allocator), loaded_(allocator), loaded_folder_(allocator), loaded_system_(allocator), stops_(allocator), read_(allocator) {
   progress_.context = this;
   progress_.changed = [](void* self, const ModelProgress& p) {
     Assistant& a = *static_cast<Assistant*>(self);
@@ -93,7 +97,7 @@ bool Assistant::status(AssistantStatus* out) const {
   kernel::ScopedMutex guard(lock_);
   const AssistantStatus& s = status_;
   out->activity = s.activity, out->permille = s.permille, out->tokens_per_second = s.tokens_per_second, out->used = s.used, out->context = s.context, out->forgotten = s.forgotten;
-  out->model_has_tools = s.model_has_tools, out->model_can_think = s.model_can_think, out->weights = s.weights, out->chat = s.chat, out->messages = static_cast<uint32_t>(messages_.count());
+  out->model_has_tools = s.model_has_tools, out->model_can_think = s.model_can_think, out->model_takes_pictures = s.model_takes_pictures, out->model_takes_sounds = s.model_takes_sounds, out->weights = s.weights, out->chat = s.chat, out->messages = static_cast<uint32_t>(messages_.count());
   out->copying = s.copying, out->phase = s.phase, out->done = s.done, out->total = s.total, out->speed = s.speed, out->download_failed = s.download_failed;
   out->message_serial = s.message_serial, out->chats_serial = s.chats_serial, out->models_serial = s.models_serial, out->settings_serial = s.settings_serial;
   const bool starting = s.download.empty() && fetches_.count() > 0;      // (asked for, and its thread has not looked yet)
@@ -257,11 +261,24 @@ void Assistant::carry_out(const Job& job) {
 
 // --- What the window calls --------------------------------------------------
 
-bool Assistant::send(StringView text) {
+bool Assistant::keep_picture(ConstByteView png, String* path) { return chats_.keep_bytes(png, "png", path); }
+
+void Assistant::forget_file(StringView path) {
+  const uint64_t slash = path.rfind('/');
+  if (slash != StringView::npos && path.first(slash) == filesystem::layout::kAssistantAttachments) chats_.remove_file(path.without_prefix(slash + 1));
+}
+
+bool Assistant::send(StringView text, ArrayView<const String> files) {
   text = text.trimmed();
-  if (text.empty() || text.size() > kMaxMessage) return false;
+  if ((text.empty() && files.empty()) || text.size() > kMaxMessage || files.size() > kMaxAttachments) return false;
   UniquePointer<ChatMessage> message = UniquePointer<ChatMessage>::make(allocator_, allocator_);
   if (!message || !message->text.assign(text)) [[unlikely]] return false;
+  for (const String& path : files) {
+    Attachment a(allocator_);
+    const uint64_t slash = path.view().rfind('/');
+    if (slash == StringView::npos || !Attachment::kind_of(path, &a.kind)) return false;
+    if (!a.name.assign(path.view().without_prefix(slash + 1)) || !a.source.assign(path) || !message->attachments.push_back(util::move(a))) [[unlikely]] return false;
+  }
   {
     kernel::ScopedMutex guard(lock_);
     if (working_ || jobs_.count() || status_.activity != Activity::Idle || settings_.model.empty()) return false;
@@ -475,6 +492,9 @@ void Assistant::unload_model() {
     if (ok && host_.files->open_file(path, filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok) (void)file->write(0, bytes.view(), &done);      // (only a hint: without it the cache starts cold)
   }
   writer_.reset();
+  encoder_.reset();      // (before the device goes)
+  media_source_.reset();
+  seen_.clear();
   engine_.reset();
   source_.reset();
   compute_.close();
@@ -487,7 +507,7 @@ void Assistant::unload_model() {
     status_.model.clear(), status_.device.clear();
     status_.weights = WeightStoreStatus{};
     status_.context = 0, status_.used = 0;
-    status_.model_has_tools = status_.model_can_think = false;
+    status_.model_has_tools = status_.model_can_think = status_.model_takes_pictures = status_.model_takes_sounds = false;
   }
 }
 
@@ -511,6 +531,17 @@ void Assistant::read_parameters(const ModelRecord& record) {
     String s(allocator_);
     if (!stops.at(i).as_text().empty() && s.assign(stops.at(i).as_text())) (void)stops_.push_back(util::move(s));
   }
+}
+
+// The part that sees or hears, if the model has one. Without it, it still talks.
+void Assistant::open_encoder(const ModelRecord& record) {
+  if (!record.media_bytes) return;
+  String why(allocator_);
+  media_source_ = store_.open_media(record);
+  encoder_ = UniquePointer<MediaEncoder>::make(allocator_, allocator_);
+  if (media_source_ && encoder_ && encoder_->open(*media_source_, &why)) return;
+  encoder_.reset();
+  media_source_.reset();
 }
 
 bool Assistant::load_on(DeviceKind first, const ModelRecord& record, uint32_t context, DeviceKind* used, String* error) {
@@ -549,6 +580,15 @@ bool Assistant::load_on(DeviceKind first, const ModelRecord& record, uint32_t co
   EngineOptions options;
   options.context = context;
   options.device_memory = loaded_memory_;
+  open_encoder(record);
+  if (encoder_) {
+    // What it needs while it works stays free; the rest is the model's. What that leaves is then the encoder's, to keep its weights there.
+    const ITensorDevice& device = *compute_.device();
+    const uint64_t most = device.memory_bytes() - device.memory_bytes() / 8, all = loaded_memory_ && loaded_memory_ < most ? loaded_memory_ : most, need = encoder_->memory_needed(device);
+    options.device_memory = all > 2 * need ? all - need : all / 2;
+    encoder_->use(*compute_.device(), all);
+    if (encoder_->shape().kind == MediaShape::Kind::Gemma3 && options.batch < encoder_->shape().tokens()) options.batch = encoder_->shape().tokens();      // (its pictures are read at once)
+  }
   options.host_memory = compute_.device()->shares_memory() ? 0 : compute_.host_memory();
   Engine::Loading loading;
   loading.expert_usage = usage.view();
@@ -583,7 +623,7 @@ bool Assistant::load_model() {
     // A model the best device cannot run is tried on the next one; where the memory is too small for the conversation's length, a shorter one is better than none.
     for (DeviceKind first = used;; first = static_cast<DeviceKind>(static_cast<uint32_t>(used) + 1)) {
       for (uint32_t context = s.context;; context /= 2) {
-        writer_.reset(), engine_.reset(), source_.reset();
+        encoder_.reset(), media_source_.reset(), writer_.reset(), engine_.reset(), source_.reset();
         ok = load_on(first, record, context, &used, &error);
         if (ok || cancelled() || !uses_hardware_ || context / 2 < kLeastContext) break;
         first = used;
@@ -608,6 +648,7 @@ bool Assistant::load_model() {
     (void)(status_.device.append(device_kind_name(d.kind())) && (d.name() == device_kind_name(d.kind()) || d.name().empty() || (status_.device.append(" (") && status_.device.append(d.name()) && status_.device.append(")"))));
     status_.context = engine_->context();
     status_.model_has_tools = writer_->supports_tools(), status_.model_can_think = writer_->supports_thinking();
+    status_.model_takes_pictures = encoder_ && encoder_->shape().pictures(), status_.model_takes_sounds = encoder_ && encoder_->shape().sounds();
     status_.weights = engine_->weights_status();
   }
   tell();
@@ -665,6 +706,140 @@ bool Assistant::instructions(String* out) const {
   return ok;
 }
 
+// --- Pictures and recordings ------------------------------------------------
+
+// Copies those that were just added. False (and the turn is over) if one cannot be read.
+bool Assistant::keep_attachments() {
+  bool all = true;
+  String name(allocator_);
+  for (UniquePointer<ChatMessage>& m : messages_)
+    for (Attachment& a : m->attachments.view()) {
+      if (a.source.empty()) continue;
+      String file(allocator_);
+      const bool ok = chats_.keep_file(a.source, &file);
+      kernel::ScopedMutex guard(lock_);
+      if (!ok) all = !name.assign(a.name);
+      a.failed = !ok;
+      a.file = util::move(file);
+      a.source.clear();
+    }
+  if (!all) set_error("This file could not be read, or is too large. What you said was kept: press Try Again to have it answered without the file.", name);
+  return all;
+}
+
+Assistant::Seen* Assistant::seen(const Attachment& attachment) {
+  for (UniquePointer<Seen>& s : seen_)
+    if (s->file == attachment.file.view()) return s.get();
+  return nullptr;
+}
+
+// Makes the file's parts, without what they mean to the model.
+bool Assistant::prepare_file(Seen* to, String* error) {
+  String path(allocator_);
+  UniquePointer<filesystem::IFile> file;
+  ByteBuffer bytes(allocator_);
+  MediaParts parts(allocator_);
+  uint64_t got = 0;
+  if (!chats_.path_of_file(to->file, &path) || host_.files->open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok || file->size() > kMaxPreparedFile || !bytes.append_unwritten(file->size()) ||
+      file->read(0, bytes.writable_view(), &got) != filesystem::Status::Ok || got != bytes.size()) {
+    (void)error->assign("The file could not be read.");
+    return false;
+  }
+  if (!(to->sound ? prepare_sound(bytes.view(), encoder_->shape(), &parts, error) : prepare_picture(bytes.view(), encoder_->shape(), &parts, error))) return false;
+  const bool again = to->parts.count() == parts.count();      // (its values were given up: the parts keep their names)
+  for (uint64_t i = 0; i < parts.count(); ++i) {
+    if (!again) {
+      UniquePointer<SeenPart> p = UniquePointer<SeenPart>::make(allocator_);
+      if (!p || !to->parts.push_back(util::move(p))) [[unlikely]] return (void)error->assign("There is not enough memory for this picture or recording."), false;
+      to->parts[i]->id = kMediaToken | (next_id_++ & (kMediaToken - 1));
+    }
+    if (!to->parts[i]->values) to->parts[i]->part = util::move(parts[i]);
+  }
+  return true;
+}
+
+// Gets what the request has to say about the conversation's attachments. False if one turned out to be damaged.
+bool Assistant::prepare_attachments(PromptWriter::Request* request) {
+  if (!encoder_) return true;
+  const MediaShape& shape = encoder_->shape();
+  request->pictures = shape.pictures(), request->sounds = shape.sounds();
+  request->picture_word = shape.kind == MediaShape::Kind::Gemma3 ? StringView("<start_of_image>") : shape.kind == MediaShape::Kind::Idefics3 ? StringView("<image>") : StringView();
+  request->place = &Assistant::place_attachment;
+  request->context = this;
+  for (const UniquePointer<ChatMessage>& m : request->messages)
+    for (Attachment& a : m->attachments.view()) {
+      if (!request->takes(a) || seen(a)) continue;
+      UniquePointer<Seen> fresh = UniquePointer<Seen>::make(allocator_, allocator_);
+      String error(allocator_);
+      if (!fresh || !fresh->file.assign(a.file)) [[unlikely]] return set_error("There is not enough memory for this conversation."), false;
+      fresh->sound = a.kind == Attachment::Kind::Sound;
+      if (cancelled()) return false;
+      if (!prepare_file(fresh.get(), &error)) {
+        {
+          kernel::ScopedMutex guard(lock_);
+          a.failed = true;
+        }
+        set_error(error, a.name);
+        return false;
+      }
+      if (!seen_.push_back(util::move(fresh))) [[unlikely]] return set_error("There is not enough memory for this conversation."), false;
+    }
+  return true;
+}
+
+bool Assistant::place_attachment(void* self, const Attachment& attachment, List<TokenId>* out) {
+  Assistant& a = *static_cast<Assistant*>(self);
+  const Seen* s = a.seen(attachment);
+  if (!s) [[unlikely]] return false;
+  const Tokenizer& tokenizer = a.engine_->tokenizer();
+  for (const UniquePointer<SeenPart>& p : s->parts) {
+    if (!tokenizer.encode(p->part->before, true, out)) [[unlikely]] return false;
+    for (uint32_t i = 0; i < p->part->tokens; ++i)
+      if (!out->push_back(p->id)) [[unlikely]] return false;
+    if (!tokenizer.encode(p->part->after, true, out)) [[unlikely]] return false;
+  }
+  return true;
+}
+
+// Gives up values of other attachments, the oldest first, so that `floats` more are not too many.
+void Assistant::make_room(uint64_t floats, const Seen* keep) {
+  uint64_t all = floats;
+  for (const UniquePointer<Seen>& s : seen_)
+    for (const UniquePointer<SeenPart>& p : s->parts) all += p->values ? p->values->count() : 0;
+  for (UniquePointer<Seen>& s : seen_) {
+    if (all <= kMostSeen) return;
+    if (s.get() == keep) continue;
+    for (UniquePointer<SeenPart>& p : s->parts) all -= p->values ? p->values->count() : 0, p->values.reset();
+  }
+}
+
+// The engine reads the part `id` stands for.
+bool Assistant::read_attachment(TokenId id) {
+  Seen* owner = nullptr;
+  SeenPart* part = nullptr;
+  uint64_t at = 0;
+  for (UniquePointer<Seen>& s : seen_)
+    for (uint64_t i = 0; i < s->parts.count(); ++i)
+      if (s->parts[i]->id == id) owner = s.get(), part = s->parts[i].get(), at = i;
+  if (!part || !encoder_) [[unlikely]] return false;
+  const MediaShape& shape = encoder_->shape();
+  if (!part->values) {
+    String error(allocator_);
+    set_activity(owner->sound ? Activity::Listening : Activity::Looking, static_cast<uint32_t>(at * 1000 / owner->parts.count()));
+    if (!part->part->data && !prepare_file(owner, &error)) return set_error(error), false;
+    const uint64_t floats = uint64_t{part->part->tokens} * shape.out_width;
+    make_room(floats, owner);
+    UniquePointer<List<float>> values = UniquePointer<List<float>>::make(allocator_, allocator_);
+    if (!values || !values->resize(floats)) [[unlikely]] return false;
+    const MediaPart& p = *part->part;
+    const bool ok = owner->sound ? encoder_->encode_sound(p.bands(), p.frames, values->view(), &cancel_) : encoder_->encode_picture(p.pixels(), values->view(), &cancel_);
+    if (!ok) return false;
+    part->values = util::move(values);
+    part->part->data.reset();
+  }
+  return engine_->read_values(part->values->view(), shape.kind == MediaShape::Kind::Gemma3, &cancel_);
+}
+
 // The conversation as tokens, without its first messages if it is too long.
 bool Assistant::fit_prompt(bool think, List<TokenId>* prompt, bool* thinking) {
   AssistantSettings s(allocator_);
@@ -679,6 +854,7 @@ bool Assistant::fit_prompt(bool think, List<TokenId>* prompt, bool* thinking) {
   uint32_t limit = context - reserve;
   while (true) {
     request.messages = messages_.view().dropped(first_);
+    if (!prepare_attachments(&request)) return false;
     if (!writer_->write(request, engine_->tokenizer(), prompt, thinking, &error)) return set_error(error), false;
     if (prompt->count() <= limit) break;
     // Forget from the start on, up to a question of the user's; then more than need be, so that it does not happen again at once (all must be read anew each time).
@@ -709,14 +885,18 @@ bool Assistant::write_answer(bool again) {
   // What the engine has read already and is still the same need not be read again (but the last token must, for its logits).
   uint64_t same = 0;
   while (same + 1 < prompt.count() && same < read_.count() && prompt[same] == read_[same]) ++same;
+  while (same > 0 && (prompt[same] & kMediaToken) && prompt[same] == prompt[same - 1]) --same;      // (a part of a picture is read whole)
   engine_->rewind(static_cast<uint32_t>(same));
   while (read_.count() > same) (void)read_.remove_at(read_.count() - 1);
   const ArrayView<const TokenId> fresh = prompt.view().dropped(same);
   for (uint64_t at = 0; at < fresh.size();) {
-    const ArrayView<const TokenId> part = fresh.dropped(at).at_most(kReadAtOnce);
-    if (!engine_->read(part, &cancel_)) {
+    const bool media = fresh[at] & kMediaToken;
+    uint64_t n = 1;      // up to where something else begins
+    while (at + n < fresh.size() && (media ? fresh[at + n] == fresh[at] : n < kReadAtOnce && !(fresh[at + n] & kMediaToken))) ++n;
+    const ArrayView<const TokenId> part = fresh.subview(at, n);
+    if (!(media ? read_attachment(part[0]) : engine_->read(part, &cancel_))) {
       engine_->rewind(static_cast<uint32_t>(read_.count()));
-      if (!cancelled()) set_error("The model stopped working while it read the conversation.");
+      if (!cancelled()) set_error(media ? "There is not enough memory for the model to take in this picture or recording. Try a smaller model, or a shorter conversation length in the settings." : "The model stopped working while it read the conversation.");
       return false;
     }
     for (const TokenId t : part)
@@ -836,7 +1016,7 @@ bool Assistant::run_tool(const ToolCall& call) {
 }
 
 void Assistant::answer() {
-  bool going = load_model();
+  bool going = keep_attachments() && load_model();
   while (going) {
     if (cancelled()) break;
     if (const ToolCall* call = open_call()) {
