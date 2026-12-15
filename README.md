@@ -13,7 +13,7 @@ kernel image and runs as kernel threads in one address space. That includes:
 - file systems and the storage stack
 - the network stack: IPv4, TCP, UDP, DHCP, DNS, TLS 1.3/1.2, HTTP/1.1, HTTP/3 over QUIC, WebSockets, SNMP, IPP
 - the sound server and the media codecs
-- the database layer, including a built-in SQL database and a PostgreSQL client
+- the database layer, including a built-in SQL database and clients for PostgreSQL, MySQL/MariaDB, SQL Server, SQLite, MongoDB and Redis
 - a JavaScript engine, an HTML/CSS/DOM web browser model (with a WebAssembly runtime, WebGL 1/2 and WebGPU drawn by the 3D hardware where there is an accelerated device (virgl) and by a software rasterizer for everything else, service workers and the Cache API) and a regular expression engine
 - the GUI toolkit and the desktop itself
 
