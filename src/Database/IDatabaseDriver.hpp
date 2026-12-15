@@ -32,6 +32,9 @@ struct DbLoginFields {
   bool user_required = true;
   bool tls = true;
   bool tls_negotiated = true;   // the server says whether it does TLS; if not, TlsMode::Prefer means a plain connection
+  bool tls_strict = false;      // TlsMode::Strict is something else than Require here
+  bool windows_login = false;   // the user can be one of Windows (LoginKind::Windows)
+  const char* database_label = "Database";   // what the name is the name of ("Service" for Oracle)
   const char* usual_user = "";   // what the user's name commonly is ("postgres", "root", "sa")
 };
 

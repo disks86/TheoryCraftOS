@@ -32,10 +32,15 @@ DbStatus SqlServerDriver::connect(const ConnectionOptions& options, IDatabaseTra
     return DbStatus::InvalidArgument;
   }
   if (options.user.empty()) [[unlikely]] {
-    e->set(DbStatus::InvalidArgument, "SQL Server needs a user name (Windows logins are not supported)");
+    e->set(DbStatus::InvalidArgument, "SQL Server needs a user name");
     return DbStatus::InvalidArgument;
   }
-  return SqlServerConnection::connect(allocator_, options, transport, connection, e);
+  const bool windows = options.login == LoginKind::Windows || options.user.view().contains('\\');
+  if (windows && !windows_.random) [[unlikely]] {
+    e->set(DbStatus::NotSupported, "this system has no source of random numbers, which a Windows login needs");
+    return DbStatus::NotSupported;
+  }
+  return SqlServerConnection::connect(allocator_, options, transport, windows ? &windows_ : nullptr, connection, e);
 }
 
 }  // namespace database::sqlserver

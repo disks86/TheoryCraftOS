@@ -30,6 +30,8 @@ enum class SqlDialect : uint8_t {
   MySql,       // also `name`, "text", backslash escapes, # comments, BEGIN ... END bodies in CREATE statements, and the DELIMITER command of its own client
   SqlServer,   // [name]; a script is cut into batches at lines that say GO (or GO and a count), not at ';'
   Sqlite,      // `name` and [name] as well; a CREATE TRIGGER ends at "END;"
+  Oracle,      // also q'[text]'; PL/SQL (BEGIN, DECLARE, CREATE FUNCTION, PACKAGE, TRIGGER, TYPE ...) goes on to a line that is only "/", with its last ';'
+  Db2,         // BEGIN ... END bodies, and "--#SET TERMINATOR @" lines as IBM's own client has them
   Redis,       // one command on each line; lines that start with # are comments
   Mongo,       // JavaScript-like calls: db.name.find({...}), ended by ';' or by the end of a line where all brackets are closed
 };

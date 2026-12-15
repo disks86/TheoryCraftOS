@@ -419,7 +419,7 @@ DbStatus MongoConnection::connect(allocators::IAllocator& allocator, const Conne
   bool encrypted = false;
   DbStatus s = transport.open(endpoint, nullptr, &stream, &encrypted, error);
   if (s != DbStatus::Ok) return s;
-  if (!encrypted && (endpoint.tls == TlsMode::Require || endpoint.tls == TlsMode::RequireUnverified)) {
+  if (!encrypted && tls_required(endpoint.tls)) {
     s = transport.start_tls(endpoint, TlsFraming::None, &stream, error);
     if (s != DbStatus::Ok) return s;
     encrypted = true;

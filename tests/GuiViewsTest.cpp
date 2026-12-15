@@ -9203,6 +9203,9 @@ struct FakeDbDriver final : database::IDatabaseDriver {
   TestAllocator& alloc;
   std::string last_password, last_host, last_database, last_user;
   int connects = 0, sessions = 0;
+  bool strict_and_windows = false;   // has these two as well
+  database::LoginKind last_login = database::LoginKind::Database;
+  database::TlsMode last_tls = database::TlsMode::Prefer;
   std::vector<std::string> log;
   FakeDbConnection* last = nullptr;
   const char* name() const override { return "postgres"; }
@@ -9210,6 +9213,8 @@ struct FakeDbDriver final : database::IDatabaseDriver {
   database::DbLoginFields login_fields() const override {
     database::DbLoginFields f;
     f.usual_user = "postgres";
+    f.windows_login = f.tls_strict = strict_and_windows;
+    if (strict_and_windows) f.database_label = "Service";
     return f;
   }
   bool handles_scheme(StringView scheme) const override { return scheme.equals("postgres"); }
@@ -9219,6 +9224,8 @@ struct FakeDbDriver final : database::IDatabaseDriver {
     last_host.assign(o.host.c_str());
     last_database.assign(o.database.c_str());
     last_user.assign(o.user.c_str());
+    last_login = o.login;
+    last_tls = o.tls;
     if (last_host == "down.test") {
       e->set(database::DbStatus::ConnectFailed, "connection refused");
       return database::DbStatus::ConnectFailed;
@@ -9330,7 +9337,27 @@ static void test_database_sources() {
     CHECK(c.execute("INSERT INTO database_connections (connection_id, name, driver, port, tls) VALUES (50, 'odd', 'postgres', -5, 77)") == database::DbStatus::Ok);
     desktop::DatabaseSources s(a, &db);
     desktop::DatabaseSource one(a);
-    CHECK(s.count() == 2 && s.find(50, &one) && one.port == 0 && one.tls == database::TlsMode::Prefer);
+    CHECK(s.count() == 2 && s.find(50, &one) && one.port == 0 && one.tls == database::TlsMode::Prefer && one.login == database::LoginKind::Database);
+    one.tls = database::TlsMode::Strict;
+    one.login = database::LoginKind::Windows;
+    CHECK(s.save(one) == 50);
+    desktop::DatabaseSources again(a, &db);
+    database::ConnectionOptions o(a);
+    CHECK(again.options(50, "", &o) && o.tls == database::TlsMode::Strict && o.login == database::LoginKind::Windows);
+  }
+  {   // the table of an earlier version, without the kind of login: its connections stay
+    filesystem::RamFileSystem fs(a);
+    database::local::LocalDatabase db(a, &fs, "/AppStore/System/system.db");
+    db.open();
+    database::local::LocalConnection c(a, db);
+    CHECK(c.execute("CREATE TABLE database_connections (connection_id INTEGER PRIMARY KEY, name TEXT NOT NULL, driver TEXT NOT NULL, host TEXT, port INTEGER, database_name TEXT, user_name TEXT, tls INTEGER)") == database::DbStatus::Ok);
+    CHECK(c.execute("INSERT INTO database_connections VALUES (3, 'old', 'postgres', 'db.test', 5433, 'shop', 'app', 2)") == database::DbStatus::Ok);
+    for (int start = 0; start < 2; ++start) {
+      desktop::DatabaseSources s(a, &db);
+      desktop::DatabaseSource one(a);
+      CHECK(s.count() == 1 + uint32_t(start) && s.find(3, &one) && one.name.view().equals("old") && one.port == 5433 && one.tls == database::TlsMode::Require && one.login == database::LoginKind::Database);
+      if (start == 0) CHECK(add_source(s, a, "new", "two.test") == 4);
+    }
   }
   CHECK(a.live == 0);
 }
@@ -9601,6 +9628,35 @@ static void test_database_connection_dialog() {
     d.name_box().set_text("Shop");
     d.ok_button().click();
     CHECK(sources.at(0, &one) && one.name.view().equals("Shop") && sources.has_password(one.id) && q.navigator().tree().node_text(q.navigator().node_of_source(one.id)).equals("Shop") && postgres.sessions == 0);
+
+    // A kind of server with strict encryption and Windows accounts: both can be chosen, are used and saved, and go with the kind.
+    CHECK(!d.login_box().enabled() && d.encryption_box().item_count() == 4);
+    postgres.strict_and_windows = true;
+    q.tool(0).click();
+    CHECK(d.login_box().enabled() && d.login_box().selected_index() == 0 && d.encryption_box().item_count() == 5 && d.user_box().text().equals("postgres"));
+    d.login_box().set_selected_index(1);
+    CHECK(d.user_box().text().empty() && d.message().contains("DOMAIN\\name"));
+    d.login_box().set_selected_index(0);
+    CHECK(d.user_box().text().equals("postgres") && d.message().empty());
+    d.login_box().set_selected_index(1);
+    d.encryption_box().set_selected_index(4);
+    d.host_box().set_text("win.test");
+    d.user_box().set_text("CORP\\alice");
+    d.password_box().set_text("pw");
+    d.test_button().click();
+    CHECK(postgres.last_login == database::LoginKind::Windows && postgres.last_tls == database::TlsMode::Strict && postgres.last_user == "CORP\\alice");
+    d.ok_button().click();
+    CHECK(sources.count() == 2 && sources.at(1, &one) && one.login == database::LoginKind::Windows && one.tls == database::TlsMode::Strict);
+    q.navigator().tree().select(q.navigator().node_of_source(one.id));
+    q.menu_bar().find_item("Connection", "Edit Connection...")->on_click(q);
+    CHECK(d.login_box().selected_index() == 1 && d.encryption_box().selected_index() == 4 && d.user_box().text().equals("CORP\\alice"));
+    d.type_box().set_selected_index(1);
+    CHECK(!d.login_box().enabled() && d.login_box().selected_index() == 0 && d.encryption_box().item_count() == 4 && d.encryption_box().selected_index() == 1);
+    d.cancel_button().click();
+    q.menu_bar().find_item("Connection", "Delete Connection...")->on_click(q);
+    q.delete_question().accept_button().click();
+    CHECK(sources.count() == 1);
+    postgres.strict_and_windows = false;
 
     // A database file: no host and no user; one that does not exist can be made.
     q.tool(0).click();

@@ -84,7 +84,8 @@ class GssKerberosInitiator {
 
   // The initial context token for `ticket` at time `now` (the KDC's time), with the context flags `flags` (gss_flag; delegation is never
   // asked for), appended to `out`.
-  [[nodiscard]] bool init(const Credential& ticket, uint64_t now, uint32_t flags, ByteBuffer* out);
+  // `channel_binding`: the hash that ties it to a TLS connection (network::channel_binding_hash(), 16 bytes), or empty.
+  [[nodiscard]] bool init(const Credential& ticket, uint64_t now, uint32_t flags, ByteBuffer* out, ConstByteView channel_binding = ConstByteView());
   // The acceptor's token: an AP-REP whose encrypted part repeats this end's time (Complete: security() is ready), or a KRB-ERROR (Failed,
   // error_code()), or anything else (Failed, error_code() 0).
   GssStatus step(ConstByteView token);

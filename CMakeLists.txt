@@ -493,6 +493,7 @@ add_executable(BOOTX64
   src/Spreadsheet/Xls.cpp
   src/Spreadsheet/Xlsb.cpp
   src/Spreadsheet/Xlsx.cpp
+  src/Database/FloatText.cpp
   src/Database/DatabaseTypes.cpp
   src/Database/NumberText.cpp
   src/Database/TextResultSet.cpp
@@ -756,6 +757,27 @@ add_executable(BOOTX64
   src/Database/Sqlite/Token.cpp
   src/Database/Sqlite/Value.cpp
   src/Database/Sqlite/Window.cpp
+  src/Database/Oracle/OracleAnswer.cpp
+  src/Database/Oracle/OracleCatalog.cpp
+  src/Database/Oracle/OracleConnection.cpp
+  src/Database/Oracle/OracleDriver.cpp
+  src/Database/Oracle/OracleJson.cpp
+  src/Database/Oracle/OracleLob.cpp
+  src/Database/Oracle/OracleLogin.cpp
+  src/Database/Oracle/OracleText.cpp
+  src/Database/Oracle/OracleValues.cpp
+  src/Database/Oracle/TnsChannel.cpp
+  src/Database/Db2/Db2Catalog.cpp
+  src/Database/Db2/Db2Connection.cpp
+  src/Database/Db2/Db2Driver.cpp
+  src/Database/Db2/Db2Login.cpp
+  src/Database/Db2/Db2Messages.cpp
+  src/Database/Db2/DrdaAnswer.cpp
+  src/Database/Db2/DrdaChannel.cpp
+  src/Database/Db2/DrdaNumbers.cpp
+  src/Database/Db2/DrdaRows.cpp
+  src/Database/Db2/DrdaSecurity.cpp
+  src/Database/Db2/DrdaText.cpp
   src/Database/SqlServer/SqlServerCatalog.cpp
   src/Database/SqlServer/SqlServerConnection.cpp
   src/Database/SqlServer/SqlServerDriver.cpp
@@ -764,6 +786,7 @@ add_executable(BOOTX64
   src/Database/SqlServer/TdsChannel.cpp
   src/Database/SqlServer/TdsText.cpp
   src/Database/SqlServer/TdsTypes.cpp
+  src/Database/SqlServer/WindowsSignIn.cpp
   src/Math/Vector.hpp
   src/Math/Matrix.hpp
   src/Hardware/Bus/Pci/LegacyPciBus.cpp

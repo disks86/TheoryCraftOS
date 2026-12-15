@@ -26,9 +26,9 @@ namespace database {
 //   scheme://[user[:password]@]host[:port][/database][?option=value&...]
 //
 // User, password, database and option values may use %XX escapes. The options understood: sslmode (disable, allow/prefer, require, verify-ca and
-// verify-full count as require, no-verify: encrypted or not at all but with any certificate), connect_timeout (seconds), application_name,
-// max_result_bytes; others are ignored. Schemes with more than one name get the driver's: `postgresql` is `postgres`, `mariadb` `mysql`, `mssql`
-// `sqlserver`, `sqlite3` `sqlite`, `valkey` `redis`, `mongo` `mongodb`. A database that is a file has no host: sqlite:///Desktop/Documents/app.db
+// verify-full count as require, no-verify: encrypted or not at all but with any certificate, strict: see TlsMode), login (database, windows: the kind of
+// account the user is), connect_timeout (seconds), application_name, max_result_bytes; others are ignored. Schemes with more than one name get the driver's: `postgresql` is `postgres`, `mariadb` `mysql`, `mssql`
+// `sqlserver`, `sqlite3` `sqlite`, `valkey` `redis`, `mongo` `mongodb`, `ibmdb2` `db2`. A database that is a file has no host: sqlite:///Desktop/Documents/app.db
 // (`database` is then the path with its first slash).
 struct ConnectionOptions {
   explicit ConnectionOptions(allocators::IAllocator& allocator) : allocator_(&allocator), driver(allocator), host(allocator), user(allocator), password(allocator), database(allocator), application_name(allocator) {}
@@ -48,6 +48,7 @@ struct ConnectionOptions {
   String user, password, database;
   String application_name;
   TlsMode tls = TlsMode::Prefer;
+  LoginKind login = LoginKind::Database;
   uint32_t connect_timeout_ms = kDefaultConnectTimeoutMs;
   uint32_t query_timeout_ms = kDefaultQueryTimeoutMs;   // how long to wait for the server's answer to a statement
   uint64_t max_result_bytes = kDefaultMaxResultBytes;

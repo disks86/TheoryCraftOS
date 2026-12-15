@@ -31,6 +31,7 @@
 //   xml, char, varchar, text, nchar, nvarchar, ntext: the text as it is (char with its blanks)
 //   sql_variant                 as the type that the value has; binary in it as 0x and digits
 #pragma once
+#include "Database/FloatText.hpp"
 #include "Database/DatabaseTypes.hpp"
 #include "Database/SqlServer/TdsChannel.hpp"
 #include "Database/SqlServer/TdsText.hpp"
@@ -71,8 +72,6 @@ enum class ValueText : uint8_t { Ok, Malformed, OutOfMemory };
 // Appends the text of a value that is not NULL.
 [[nodiscard]] ValueText append_value(const TdsType& type, ConstByteView raw, String* out);
 
-// Appends the shortest decimal number that reads back as `value`, which is a float (or, with `single`, a real). Exact: made of whole numbers only.
-[[nodiscard]] bool append_shortest(String* out, uint64_t bits, bool single);
 
 // --- Descriptions of types for people and for CREATE TABLE
 // Appends a type as it is written in SQL from what sys.types and sys.columns say: "nvarchar(40)", "decimal(10,2)", "datetime2(7)", "varbinary(max)".

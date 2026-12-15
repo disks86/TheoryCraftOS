@@ -19,7 +19,8 @@
 // The database connections the user has given names to: where each database is and who signs in. They are rows of the system database, so every Database
 // window shows the same ones and they are there again after a restart:
 //
-//   database_connections (connection_id INTEGER PRIMARY KEY, name TEXT, driver TEXT, host TEXT, port INTEGER, database_name TEXT, user_name TEXT, tls INTEGER)
+//   database_connections (connection_id INTEGER PRIMARY KEY, name TEXT, driver TEXT, host TEXT, port INTEGER, database_name TEXT, user_name TEXT, tls INTEGER,
+//                         login INTEGER)
 //
 // Passwords are never written: one that was typed is kept in memory until the system stops, and asked for again after that. The system database itself is
 // always in the list (kSystemId) and can be neither changed nor taken out. Every change is saved when the call returns. Safe to use from any thread.
@@ -46,6 +47,7 @@ struct DatabaseSource {
   String database;         // the database to start in ("": the server's choice), or the path of the file
   String user;
   database::TlsMode tls = database::TlsMode::Prefer;
+  database::LoginKind login = database::LoginKind::Database;
   bool system = false;     // the system database
 
   [[nodiscard]] bool copy_from(const DatabaseSource& other);
@@ -94,6 +96,7 @@ class DatabaseSources {
   };
 
   bool run(StringView sql, ArrayView<const database::DbParam> params);
+  [[nodiscard]] bool add_login_column();
   void load();
   Entry* entry(uint32_t id);
   const Entry* entry(uint32_t id) const;

@@ -54,7 +54,7 @@ DbStatus NetworkTransport::open(const Endpoint& endpoint, const TlsProbe* probe,
   const uint64_t deadline = stack->now_ms() + endpoint.timeout_ms;
 
   SharedPointer<ITcpSocket> line = socket;   // what the stream will use: the socket itself, or TLS on top of it
-  const bool required = endpoint.tls == TlsMode::Require || endpoint.tls == TlsMode::RequireUnverified;
+  const bool required = tls_required(endpoint.tls);
   const bool try_tls = probe && endpoint.tls != TlsMode::Disable && (has_tls_ || required);
   if (try_tls) {
     if (!has_tls_) [[unlikely]] {
@@ -112,7 +112,8 @@ DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framin
     config.server_name = name.c_str();
   }
   config.handshake_timeout_ms = endpoint.timeout_ms;
-  if (endpoint.tls != TlsMode::Require) {   // the user asked for encryption whoever the server is (see TlsMode)
+  config.alpn = endpoint.alpn;
+  if (!tls_verified(endpoint.tls)) {   // the user asked for encryption whoever the server is (see TlsMode)
     config.verify_certificates = false;
     config.skip_hostname_check = true;
   }
@@ -137,6 +138,10 @@ DbStatus NetworkTransport::handshake(const Endpoint& endpoint, TlsFraming framin
     kernel::sleep_us(200);
   }
   if (framed) framed->finish_handshake();
+  if (endpoint.tls_unique) {
+    endpoint.tls_unique->clear();
+    if (!endpoint.tls_unique->append(secure->tls_unique())) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
+  }
   *line = util::move(secure);
   return DbStatus::Ok;
 }
@@ -162,6 +167,16 @@ DbStatus NetworkTransport::start_tls(const Endpoint& endpoint, TlsFraming framin
   if (!secure) [[unlikely]] return fail(error, DbStatus::OutOfMemory, "out of memory");
   *stream = util::move(secure);
   return DbStatus::Ok;
+}
+
+DbStatus NetworkTransport::datagram(StringView host, uint16_t port, ConstByteView request, uint32_t timeout_ms, ByteBuffer* reply) {
+  switch (network_.udp_exchange(host, port, request, timeout_ms, reply)) {
+    case filesystem::Status::Ok: return DbStatus::Ok;
+    case filesystem::Status::InvalidArgument: return DbStatus::InvalidArgument;
+    case filesystem::Status::OutOfMemory: return DbStatus::OutOfMemory;
+    case filesystem::Status::Unsupported: return DbStatus::NotSupported;
+    default: return DbStatus::Timeout;   // (not found, not reached and no answer are the same to it)
+  }
 }
 
 }  // namespace database

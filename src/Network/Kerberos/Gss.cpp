@@ -397,7 +397,7 @@ bool GssKerberosSecurity::verify_mic_rc4(ConstByteView message, ConstByteView to
 
 // --- The initiator ---
 
-bool GssKerberosInitiator::init(const Credential& ticket, uint64_t now, uint32_t flags, ByteBuffer* out) {
+bool GssKerberosInitiator::init(const Credential& ticket, uint64_t now, uint32_t flags, ByteBuffer* out, ConstByteView channel_binding) {
   started_ = complete_ = false;
   error_code_ = 0;
   session_key_ = ticket.session_key;
@@ -409,6 +409,7 @@ bool GssKerberosInitiator::init(const Credential& ticket, uint64_t now, uint32_t
   // RFC 4121 4.1.1: Lgth 16, Bnd (MD5 of the channel bindings; none: zero), Flags (little-endian). No delegation, so nothing after.
   flags &= ~gss_flag::kDelegation;
   uint8_t checksum[24] = {16, 0, 0, 0};
+  if (channel_binding.size() == 16) ByteView(checksum).subview(4, 16).copy_from(channel_binding);
   checksum[20] = uint8_t(flags);
   checksum[21] = uint8_t(flags >> 8);
   checksum[22] = uint8_t(flags >> 16);
