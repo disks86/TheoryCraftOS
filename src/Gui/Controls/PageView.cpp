@@ -713,6 +713,7 @@ bool PageView::take_key(KeyArgs* out) {
 }
 
 bool PageView::scroll_key(const KeyArgs& args) {
+  if (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) return false;      // (a command of the window: Alt+Up, Alt+Home)
   {
     UiGuard lock(this);
     if (selection_key(args)) return true;

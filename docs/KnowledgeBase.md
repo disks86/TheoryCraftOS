@@ -7,6 +7,8 @@ here the program is part of the system (`src/Knowledge`, `src/Desktop/KnowledgeW
 archives of the [Kiwix](https://kiwix.org/) project; each has its own authors and licence. Works of reference do not take the place of a doctor, and the
 window says so where it offers medical ones.
 
+Everything that was downloaded is read without a network. Courses with videos and exercises are in [Education](Education.md).
+
 ## Using it
 
 **Library** lists what is here and what there is to get:

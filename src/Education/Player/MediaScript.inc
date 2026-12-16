@@ -83,6 +83,16 @@ R"PLAYER(
     if (state.place > 5 && state.place < media.duration - 5) media.currentTime = state.place;
   });
   media.addEventListener('error', () => { said.textContent = 'This cannot be played. The file may be damaged: delete it and download it again.'; });
+  // Space plays and pauses, the arrow keys go 10 seconds back and on.
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    const by = { ArrowRight: 10, ArrowLeft: -10 }[e.key];
+    if (by && Number.isFinite(media.duration)) media.currentTime = Math.max(0, Math.min(media.duration, media.currentTime + by));
+    else if (e.key !== ' ') return;
+    else if (media.paused) Promise.resolve(media.play()).catch(() => {});
+    else media.pause();
+    e.preventDefault();
+  });
   media.src = state.source;
   box.append(media);
 })();

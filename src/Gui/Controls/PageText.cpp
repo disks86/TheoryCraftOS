@@ -46,7 +46,7 @@ bool transformed(const paint::Affine& m, const IRect& r, IRect* out) {
 }
 
 constexpr bool is_space(uint32_t c) { return c == ' ' || (c >= '\t' && c <= '\r') || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x3000; }
-constexpr bool is_invisible(uint32_t c) { return c == 0xAD || (c >= 0x200B && c <= 0x200D) || c == 0x2060 || c == 0xFEFF; }
+constexpr bool is_invisible(uint32_t c) { return c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF; }
 constexpr bool in_word(uint32_t c) {
   if (c < 0x80) return c - '0' < 10 || (c | 0x20) - 'a' < 26 || c == '_';
   return !is_space(c) && c >= 0xAA && c != 0xAB && c != 0xBB && c != 0xB7 && c != 0xBF && !(c >= 0x2010 && c <= 0x206F) && !(c >= 0x3001 && c <= 0x3020);

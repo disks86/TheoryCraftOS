@@ -48,6 +48,7 @@
 #include "Desktop/CalendarStore.hpp"
 #include "Desktop/AppManager.hpp"
 #include "Desktop/AssistantWindow.hpp"
+#include "Desktop/EducationWindow.hpp"
 #include "Desktop/KnowledgeWindow.hpp"
 #include "Desktop/MapsWindow.hpp"
 #include "Desktop/BibleReader.hpp"
@@ -120,7 +121,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -214,6 +215,7 @@ class Desktop {
     web_browser_.set_media_services(mixer, codecs, clock);
     for (uint64_t i = 0; i < extra_browsers_.count(); ++i) extra_browsers_[i]->set_media_services(mixer, codecs, clock);
     knowledge_.reader().set_media_services(mixer, codecs, clock);
+    education_.reader().set_media_services(mixer, codecs, clock);
   }
   // The machine's MIDI output hardware for the media player to play MIDI files on (nullptr: none, they are synthesized in software).
   void set_midi_output(midi::IMidiOutput* output) { media_player_.set_midi_output(output); }
@@ -331,6 +333,11 @@ class Desktop {
   // Opens the Knowledge Base (there is one), or brings it to the front.
   KnowledgeWindow* open_knowledge(gui::TabFrame* into = nullptr);
   KnowledgeWindow& knowledge_base() { return knowledge_; }
+  // What Education fetches courses through and its clock (docs/Education.md); the desktop adds the file system. Set it before set_file_system().
+  void set_education_host(const education::EducationHost& host) { education_host_ = host; }
+  // Opens Education (there is one), or brings it to the front.
+  EducationWindow* open_education(gui::TabFrame* into = nullptr);
+  EducationWindow& education_window() { return education_; }
   AssistantApplications& assistant_applications() { return assistant_applications_; }      // (what its tools do with the other windows)
   uint32_t todo_count() const;
   // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
@@ -523,6 +530,8 @@ class Desktop {
   static void on_knowledge(void* self, gui::Control&);
   static void on_knowledge_file(void* self, gui::Control&);
   static void on_knowledge_web(void* self, gui::Control&);
+  static void on_education(void* self, gui::Control&);
+  static void on_education_web(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -699,6 +708,8 @@ class Desktop {
   BibleReader bible_;
   KnowledgeWindow knowledge_;
   knowledge::KnowledgeHost knowledge_host_;
+  EducationWindow education_;
+  education::EducationHost education_host_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;
   gui::MessageDialog display_confirm_dialog_;   // "keep these display settings?"

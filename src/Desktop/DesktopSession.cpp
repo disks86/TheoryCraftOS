@@ -43,6 +43,7 @@ const KindName kKinds[] = {
     {Desktop::kAppMaps, "maps"},
     {Desktop::kAppBible, "bible"},
     {Desktop::kAppKnowledge, "knowledge"},
+    {Desktop::kAppEducation, "education"},
     {Desktop::kAppWriter, "writer"},
     {Desktop::kAppPresenter, "presenter"},
     {Desktop::kAppPdf, "pdf"},
@@ -359,6 +360,7 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     case kAppMaps: return open_maps(into);
     case kAppBible: return open_bible(into);
     case kAppKnowledge: return open_knowledge(into);
+    case kAppEducation: return open_education(into);
     case kAppMedia:   // (the file is not played again: the window just comes back)
       open_media_player(into);
       return &media_player_;

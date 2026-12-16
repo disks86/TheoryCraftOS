@@ -86,6 +86,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       maps_(allocator),
       bible_(allocator),
       knowledge_(allocator),
+      education_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
       graphics_test_(allocator),
@@ -158,6 +159,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Maps", {&Desktop::on_maps, this});
   start_.menu().add_item("Bible", {&Desktop::on_bible, this});
   start_.menu().add_item("Knowledge Base", {&Desktop::on_knowledge, this});
+  start_.menu().add_item("Education", {&Desktop::on_education, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
   start_.menu().add_item("Video Viewer", {&Desktop::on_video_viewer, this});
@@ -277,6 +279,13 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   knowledge_.on_open_file({&Desktop::on_knowledge_file, this});
   knowledge_.on_open_web({&Desktop::on_knowledge_web, this});
   knowledge_.reader().set_clock(&Desktop::unix_ms, this);
+  education_.set_app_kind(kAppEducation);
+  education_.question().set_app_kind(kAppEducation);
+  education_.set_clock(&now_us_);
+  education_.set_notices(&notice_dialog_);
+  education_.set_file_dialog(&file_dialog_);
+  education_.on_open_web({&Desktop::on_education_web, this});
+  education_.reader().set_clock(&Desktop::unix_ms, this);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
   file_properties_.set_notices(&notice_dialog_);
@@ -556,6 +565,9 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     knowledge::KnowledgeHost knowledge_host = knowledge_host_;
     knowledge_host.files = fs;
     knowledge_.set_host(knowledge_host);
+    education::EducationHost education_host = education_host_;
+    education_host.files = fs;
+    education_.set_host(education_host);
   }
   request_app_scan();   // the installed applications of this filesystem, for the Start menu
 }
@@ -1027,6 +1039,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppMaps: d->open_maps(host); break;
     case kAppBible: d->open_bible(host); break;
     case kAppKnowledge: d->open_knowledge(host); break;
+    case kAppEducation: d->open_education(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
   }
@@ -1302,6 +1315,27 @@ void Desktop::on_knowledge_web(void* self, Control&) {
   auto* d = static_cast<Desktop*>(self);
   String address(d->allocator_);
   d->window_.locked([&] { (void)address.assign(d->knowledge_.address_to_open()); });
+  if (WebBrowser* web = address.empty() ? nullptr : d->open_web_browser()) (void)web->navigate(address);
+}
+
+EducationWindow* Desktop::open_education(TabFrame* into) {
+  EducationWindow* opened = nullptr;
+  window_.locked([&] {
+    if (education_.manager()) {
+      if (!into) education_.activate();
+      opened = &education_;
+      return;
+    }
+    if (place(&education_, into)) opened = &education_;
+  });
+  return opened;
+}
+
+void Desktop::on_education(void* self, Control&) { static_cast<Desktop*>(self)->open_education(); }
+void Desktop::on_education_web(void* self, Control&) {
+  auto* d = static_cast<Desktop*>(self);
+  String address(d->allocator_);
+  d->window_.locked([&] { (void)address.assign(d->education_.address_to_open()); });
   if (WebBrowser* web = address.empty() ? nullptr : d->open_web_browser()) (void)web->navigate(address);
 }
 
@@ -2151,6 +2185,7 @@ Desktop::~Desktop() {
   assistant_.shut_down();      // (its thread opens applications through this object)
   maps_.shut_down();
   knowledge_.shut_down();
+  education_.shut_down();
   pdf_viewer_.shut_down();
   for (const UniquePointer<PdfViewer>& viewer : extra_pdfs_) viewer->shut_down();
   copy_progress_.cancel();
@@ -2231,6 +2266,7 @@ void Desktop::stop() {
   web_browser_.stop_work();
   for (const UniquePointer<WebBrowser>& browser : extra_browsers_) browser->stop_work();
   knowledge_.shut_down();
+  education_.shut_down();
   pdf_viewer_.shut_down();
   for (const UniquePointer<PdfViewer>& viewer : extra_pdfs_) viewer->shut_down();
 }
@@ -2266,6 +2302,7 @@ void Desktop::pump(uint64_t uptime_us) {
   }
   web_browser_.tick(uptime_us);
   if (knowledge_.manager()) knowledge_.tick(uptime_us);
+  if (education_.manager()) education_.tick(uptime_us);
   toasts_.tick(uptime_us);
   window_.locked([&] { update_notifications_button(); });
   if (media_player_.manager()) window_.locked([&] { media_player_.pump(); });

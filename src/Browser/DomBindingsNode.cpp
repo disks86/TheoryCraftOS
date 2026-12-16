@@ -656,6 +656,14 @@ Value attributes_value(DomBindings::Impl& c, dom::Node* n) {
   vm.define_named(list, "item", item, kWritable);
   vm.define_named(list, "__owner", node_value(c, n), kWritable);   // (setNamedItem and removeNamedItem act on this element)
   set_interface(vm, list, "NamedNodeMap");
+  // attributes["href"]: they can be had by name too, unless the name is one of NamedNodeMap's own ("length", "item").
+  for (uint64_t i = 0; i < n->attrs.count(); ++i) {
+    const StringView name = n->attrs[i].name.view();
+    Value taken;
+    if (name.empty() || static_cast<uint8_t>(name[0] - '0') < 10) continue;
+    if (vm.get_named(Value::make_object(list), name, &taken) && !taken.is_undefined()) continue;
+    vm.define(list, vm.intern(name), list->items[i], 0);
+  }
   return Value::make_object(list);
 }
 

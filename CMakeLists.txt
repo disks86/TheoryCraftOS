@@ -1048,7 +1048,14 @@ add_executable(BOOTX64
   src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/Desktop/MapAreaDialog.cpp
+  src/Desktop/EducationWindow.cpp
   src/Desktop/KnowledgeWindow.cpp
+  src/Education/Catalog.cpp
+  src/Education/Channel.cpp
+  src/Education/CoursePages.cpp
+  src/Education/CourseService.cpp
+  src/Education/CourseStore.cpp
+  src/Education/Learners.cpp
   src/Knowledge/ArchivePages.cpp
   src/Knowledge/Book.cpp
   src/Knowledge/CompressedLength.cpp
@@ -2250,6 +2257,10 @@ endif()
 set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
 if(TCOS_KNOWLEDGE_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
+endif()
+set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
+if(TCOS_EDUCATION_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_EDUCATION_SELFTEST=\"${TCOS_EDUCATION_SELFTEST}\"")
 endif()
 option(TCOS_PDF_SELFTEST "Open every PDF file of the Documents folder in the PDF Viewer when the kernel is up, and look through it (tests/pdf_qemu.sh)" OFF)
 if(TCOS_PDF_SELFTEST)

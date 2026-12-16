@@ -851,7 +851,7 @@ The toolkit is in `src/Gui` and the built-in applications in `src/Desktop`. Befo
 | Undo in text | `gui::TextEditor::undo` / `redo` |
 | Frame, title bar, frame buttons, size borders | `gui::Frame` |
 | Several documents as tabs in one frame | `gui::TabFrame` |
-| A whole program inside a page of another one (the page view of the Knowledge Base is the web browser) | `gui::Frame::embed` |
+| A whole program inside a page of another one (the page view of the Knowledge Base and of Education is the web browser) | `gui::Frame::embed` |
 | Frame order, activation, modal dialogs, `Alt+Tab` | `gui::WindowManager`, `gui::WindowSwitcher` |
 | Warning with a decision | `gui::MessageDialog`: the default button comes first, `Enter` chooses it, `Esc` and the Close button decline |
 | Information, warning or error with one OK button | `gui::NoticeDialog` with `NoticeKind` |
