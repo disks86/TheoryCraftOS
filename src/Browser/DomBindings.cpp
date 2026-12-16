@@ -334,6 +334,9 @@ bool DomBindings::custom_validity(const dom::Node* control, String* message) {
   return false;
 }
 
+bool DomBindings::hears_keys() { return bind::hears_keys(*impl_); }
+void DomBindings::own_key_listeners() { impl_->own_keydown = bind::listener_count(*impl_, impl_->vm.global(), "keydown"); }
+
 void DomBindings::fire_error(StringView text) { bind::fire_error_event(*impl_, text); }
 
 uint32_t DomBindings::errors() const { return impl_->error_count; }

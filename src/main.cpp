@@ -3330,6 +3330,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (knowledge::kLabelOffer == TCOS_KNOWLEDGE_SELFTEST) knowledge_host.network = knowledge_host.lists = &pretended_labels;
 #endif
     desktop.set_knowledge_host(knowledge_host);
+    maps::HttpMapNetwork education_network(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");      // Education's downloads (docs/Education.md)
+    maps::HttpMapNetwork education_lists(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");        // and the list of courses, during one
+    education::EducationHost education_host;
+    education_host.network = &education_network;
+    education_host.lists = &education_lists;
+    education_host.today = wall_clock_seconds;
+    desktop.set_education_host(education_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -4014,6 +4021,112 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static KnowledgeSelfTest knowledge_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&KnowledgeSelfTest::main, &knowledge_selftest, "knowledge-selftest"));
+#endif
+#ifdef TCOS_EDUCATION_SELFTEST
+    // The build asked for the whole path of Education to be tried (tests/education_qemu.sh): once the network is up, the table of contents of the channel
+    // TCOS_EDUCATION_SELFTEST is fetched from Kolibri Studio (or found on the disk, from a run before), then the smallest lesson of each kind in it, and each is
+    // opened. The lines "shown" are for pictures.
+    struct EducationSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("education-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      desktop::EducationWindow& window() const { return shell->education_window(); }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) const {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          education::EducationStatus s(*allocator);
+          if (!window().service()->status(&s)) return false;
+          if (i >= 4 && s.job.empty() && !s.asking && (s.waiting == 0 || s.stopped)) return true;
+          if (i % 40 == 39) {
+            String done(*allocator);
+            (void)desktop::format_size(s.done, &done);
+            say("... ", s.job, done);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool lesson(const SharedPointer<education::Channel>& channel, education::Kind kind) const {
+        desktop::EducationWindow& w = window();
+        education::CourseService& service = *w.service();
+        const StringView name = education::kind_name(kind);
+        education::Lesson best;
+        uint64_t least = 0;
+        for (uint32_t i = 0; i < channel->nodes().size(); ++i) {
+          const education::Node& n = channel->node(i);
+          if (n.kind != kind || n.for_teachers || n.file_count == 0) continue;
+          const uint64_t bytes = service.amount(*channel, i).bytes;
+          if (best.channel && bytes >= least) continue;
+          best = {channel, i};
+          least = bytes;
+        }
+        if (!best.channel) return true;      // (none of that kind)
+        say(name, ": ", best.title());
+        if (!service.is_here(best) && (!service.download(*channel, best.index) || !wait(900) || !service.is_here(best))) return say(name, " did not arrive"), false;
+        if (!w.open_lesson(best)) return say(name, " was not opened"), false;
+        const uint64_t before = service.study(best).seconds;
+        bool good = false;
+        for (uint32_t i = 0; i < 120 && !good; ++i) {
+          kernel::sleep_ms(500);
+          good = w.document().visible() ? w.document().page_count() > 0 : !w.reader().loading() && !w.reader().page_title().empty();
+        }
+        kernel::sleep_ms(3000);      // (its scripts, and for a picture)
+        if (good && (kind == education::Kind::Video || kind == education::Kind::Audio)) {      // played as with the space bar, until the player has said that it was
+          {
+            gui::UiGuard lock(&w);
+            gui::KeyArgs press;
+            press.usage = hardware::key::kSpace;
+            press.character = ' ';
+            (void)w.reader().page().on_key(press);
+          }
+          good = false;
+          for (uint32_t i = 0; i < 80 && !good; ++i) {
+            kernel::sleep_ms(500);
+            good = service.study(best).seconds > before;
+          }
+          if (!good) say(name, " did not play");
+        }
+        if (w.reader().script_errors()) say("scripts: ", w.reader().script_log()), good = false;
+        say(good ? "shown: " : "not shown: ", name);
+        kernel::sleep_ms(1000);
+        return good;
+      }
+      bool run() const {
+        desktop::EducationWindow& w = window();
+        shell->open_education();
+        if (!w.service()) return say("no service"), false;
+        education::Id id;
+        if (!education::parse_id(TCOS_EDUCATION_SELFTEST, &id)) return say("that is no channel"), false;
+        (void)wait(60);
+        for (uint32_t attempt = 0; attempt < 10 && !w.service()->channel(id); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!w.service()->add_channel(id, "The channel") || !wait(900)) return say("the table of contents did not arrive"), false;
+          education::EducationStatus s(*allocator);
+          if (w.service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        const SharedPointer<education::Channel> channel = w.service()->channel(id);
+        if (!channel) return false;
+        String count(*allocator);
+        (void)count.append_uint(channel->nodes().size());
+        say("here: ", channel->name(), ", nodes: "), say(count);
+        bool passed = true;
+        for (const education::Kind kind : {education::Kind::Document, education::Kind::Exercise, education::Kind::App, education::Kind::Audio, education::Kind::Video}) passed = lesson(channel, kind) && passed;
+        return passed;
+      }
+      static void main(void* argument) {
+        EducationSelfTest& t = *static_cast<EducationSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static EducationSelfTest education_selftest{&shared_allocator, &desktop};
+    kernel::detach(kernel::spawn(&EducationSelfTest::main, &education_selftest, "education-selftest"));
 #endif
 #ifdef TCOS_PDF_SELFTEST
     // The build asked for the PDF Viewer to be tried with real files (tests/pdf_qemu.sh): every PDF of the Documents folder is opened as a double click in the

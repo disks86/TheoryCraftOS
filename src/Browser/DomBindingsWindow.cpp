@@ -1511,6 +1511,10 @@ void DomBindings::set_ready_state(StringView state) {
 
 void DomBindings::set_hidden(bool hidden) { impl_->page_hidden = hidden; }
 
+uint32_t DomBindings::pointer_capture() const { return impl_->pointer_capture; }
+void DomBindings::clear_pointer_capture() { impl_->pointer_capture = 0; }
+void DomBindings::set_pointer_buttons(int buttons) { impl_->pointer_buttons = buttons; }
+
 void DomBindings::set_scroll(int32_t y) {
   impl_->scroll_line = y < 0 ? 0 : y;
   bind::update_metrics(*impl_);

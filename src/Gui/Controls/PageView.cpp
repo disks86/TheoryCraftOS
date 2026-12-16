@@ -330,8 +330,66 @@ void PageView::set_pointer(uint32_t node, bool pressed) {
   if (pointer_handler_.function) fire(pointer_handler_);
 }
 
+void PageView::note_mouse(MouseInput::Kind kind, const MouseArgs& args) {
+  if (!mouse_handler_.function) return;
+  using Kind = MouseInput::Kind;
+  MouseInput m;
+  m.kind = kind;
+  m.button = args.button;
+  if (kind == Kind::Down || kind == Kind::Up) {
+    bool& held = args.button == MouseButton::Right ? right_ : args.button == MouseButton::Middle ? middle_ : left_;
+    held = kind == Kind::Down;
+  }
+  if (kind == Kind::Down) {
+    const uint64_t now = clock_ ? __atomic_load_n(clock_, __ATOMIC_ACQUIRE) : 0;
+    const bool again = clock_ && down_clicks_ && now - down_time_ < 500 && args.x - down_x_ < 5 && down_x_ - args.x < 5 && args.y - down_y_ < 5 && down_y_ - args.y < 5;
+    down_clicks_ = again ? static_cast<uint8_t>(down_clicks_ < 255 ? down_clicks_ + 1 : 255) : uint8_t{1};
+    down_time_ = now;
+    down_x_ = args.x, down_y_ = args.y;
+  }
+  m.left = left_, m.right = right_, m.middle = middle_;
+  m.clicks = down_clicks_ ? down_clicks_ : uint8_t{1};
+  if (Window* w = window()) m.modifiers = w->held_modifiers();
+  if (kind != Kind::Leave) {
+    const uint32_t zoom = picture_zoom();
+    m.node = node_at(args.x, args.y);
+    m.x = picture_mode_ ? to_css(args.x, zoom) : args.x - kMargin;
+    m.y = picture_mode_ ? to_css(args.y + scroll_y_, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
+  }
+  MouseInput* last = mouse_count_ ? &mouse_queue_[(mouse_first_ + mouse_count_ - 1) % kMouseQueue] : nullptr;
+  if (last && kind == Kind::Move && last->kind == Kind::Move) {
+    *last = m;
+    return;
+  }
+  if (mouse_count_ == kMouseQueue) {
+    // (the page does not answer: a press or a move is let go, but a release always arrives, in the place of what came last)
+    if (kind != Kind::Up) return;
+    *last = m;
+    return;
+  }
+  mouse_queue_[(mouse_first_ + mouse_count_++) % kMouseQueue] = m;
+  fire(mouse_handler_);
+}
+
+bool PageView::take_mouse(MouseInput* out) {
+  UiGuard lock(this);
+  if (mouse_count_ == 0) return false;
+  *out = mouse_queue_[mouse_first_];
+  mouse_first_ = (mouse_first_ + 1) % kMouseQueue;
+  --mouse_count_;
+  return true;
+}
+
+void PageView::drop_press() {
+  UiGuard lock(this);
+  if (!pressed_text_) return;
+  pressed_text_ = selecting_ = false;
+  clear_selection();
+}
+
 void PageView::on_mouse_down(const MouseArgs& args) {
   UiGuard lock(this);
+  note_mouse(MouseInput::Kind::Down, args);
   if (args.button == MouseButton::Left) set_pointer(pointer_node_ ? pointer_node_ : node_at(args.x, args.y), true);
   press_link_ = args.button == MouseButton::Left ? link_index_at(args.x, args.y) : -1;
   press_node_ = args.button == MouseButton::Left && node_handler_.function ? node_at(args.x, args.y) : 0;
@@ -359,6 +417,7 @@ void PageView::on_mouse_down(const MouseArgs& args) {
 
 void PageView::on_mouse_move(const MouseArgs& args) {
   UiGuard lock(this);
+  note_mouse(MouseInput::Kind::Move, args);
   if (picture_mode_) {
     paint::HitResult r;
     if (pressed_text_) drag_selection(args.x, args.y);
@@ -373,6 +432,7 @@ void PageView::on_mouse_move(const MouseArgs& args) {
 
 void PageView::on_mouse_up(const MouseArgs& args) {
   UiGuard lock(this);
+  note_mouse(MouseInput::Kind::Up, args);
   const int32_t pressed = press_link_;
   const uint32_t pressed_node = press_node_;
   set_pointer(pointer_node_, false);
@@ -416,6 +476,7 @@ void PageView::on_mouse_up(const MouseArgs& args) {
 
 void PageView::on_mouse_leave() {
   UiGuard lock(this);
+  note_mouse(MouseInput::Kind::Leave, MouseArgs());
   if (picture_mode_) set_hover_node(0);
   set_hover(-1);
   set_pointer(0, false);
@@ -632,7 +693,9 @@ bool PageView::on_key(const KeyArgs& args) {
     // (Control with A, C, V or X is the page's too: select all and the clipboard in a field)
     const bool edit_shortcut = (args.modifiers & hardware::modifier::kControl) && !(args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) &&
                                (args.usage == hardware::key::kA || args.usage == hardware::key::kA + 2 || args.usage == hardware::key::kA + 21 || args.usage == hardware::key::kA + 23);
-    const bool wanted = capture_ == kCaptureAll ? (!held || edit_shortcut) : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
+    // (F1, the menu key and such have no name for the page: they are commands of the window)
+    const bool function_key = uint32_t{args.usage} - uint32_t{hardware::key::kF1} < 12 || args.usage == 0x65;
+    const bool wanted = capture_ == kCaptureAll ? (!held && !function_key) || edit_shortcut : capture_ == kCaptureHeard ? !held && !function_key : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
     if (wanted && key_handler_.function && queued_ < 16) {
       queue_[queued_++] = args;
       fire(key_handler_);
@@ -652,6 +715,7 @@ bool PageView::take_key(KeyArgs* out) {
 }
 
 bool PageView::scroll_key(const KeyArgs& args) {
+  if (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) return false;      // (a command of the window: Alt+Up, Alt+Home)
   {
     UiGuard lock(this);
     if (selection_key(args)) return true;

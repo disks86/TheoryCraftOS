@@ -208,6 +208,10 @@ static void test_stacking() {
   // floats are above block backgrounds
   Shot e(page("<div style='width:100px;height:50px;background:#00f'><div style='float:left;width:30px;height:30px;background:#f00'></div></div>"));
   CHECK(e.rgb(10, 10) == 0xFF0000u && e.rgb(50, 10) == 0x0000FFu);
+  // a positioned inline-block (and a positioned box in one) is painted once: half transparent paint on it is not laid on twice
+  Shot f(page("<div><div style='display:inline-block;position:relative;width:40px;height:40px;background:rgba(255,0,0,.5)'>"
+              "<div style='position:absolute;left:0;top:50px;width:40px;height:40px;background:rgba(0,0,255,.5)'></div></div></div>"));
+  CHECK((f.rgb(10, 10) & 0xFF) > 120 && (f.rgb(10, 10) & 0xFF) < 135 && (f.rgb(10, 60) >> 16) > 120 && (f.rgb(10, 60) >> 16) < 135);
 }
 
 static void test_clip_and_opacity() {

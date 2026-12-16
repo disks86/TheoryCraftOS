@@ -248,7 +248,7 @@ void fill_event(DomBindings::Impl& c, JsObject* e, StringView type, const EventI
   vm.define_named(e, "srcElement", Value::make_null());
   vm.define_named(e, "bubbles", bool_value(init.bubbles));
   vm.define_named(e, "cancelable", bool_value(init.cancelable));
-  vm.define_named(e, "composed", bool_value(trusted));   // (events the browser makes cross the borders of shadow trees; the ones scripts make do not unless they say so)
+  vm.define_named(e, "composed", bool_value(trusted && init.composed));   // (events the browser makes cross the borders of shadow trees; the ones scripts make do not unless they say so)
   vm.define_named(e, "defaultPrevented", bool_value(false));
   vm.define_named(e, "eventPhase", num_value(0));
   vm.define_named(e, "isTrusted", bool_value(trusted));
@@ -259,14 +259,14 @@ void fill_event(DomBindings::Impl& c, JsObject* e, StringView type, const EventI
   vm.define_named(e, "clientX", num_value(init.client_x));
   vm.define_named(e, "clientY", num_value(init.client_y));
   vm.define_named(e, "pageX", num_value(init.client_x));
-  vm.define_named(e, "pageY", num_value(init.client_y));
+  vm.define_named(e, "pageY", num_value(init.client_y + init.scroll_y));
   vm.define_named(e, "screenX", num_value(init.client_x));
   vm.define_named(e, "screenY", num_value(init.client_y));
-  vm.define_named(e, "offsetX", num_value(init.client_x));
-  vm.define_named(e, "offsetY", num_value(init.client_y));
+  vm.define_named(e, "offsetX", num_value(init.has_offset ? init.offset_x : init.client_x));
+  vm.define_named(e, "offsetY", num_value(init.has_offset ? init.offset_y : init.client_y));
   vm.define_named(e, "button", num_value(init.button));
-  vm.define_named(e, "buttons", num_value(0));
-  vm.define_named(e, "which", num_value(init.button + 1));
+  vm.define_named(e, "buttons", num_value(init.buttons));
+  vm.define_named(e, "which", num_value(init.button + 1));   // (0: no button)
   vm.define_named(e, "ctrlKey", bool_value(init.ctrl));
   vm.define_named(e, "shiftKey", bool_value(init.shift));
   vm.define_named(e, "altKey", bool_value(init.alt));
@@ -516,11 +516,18 @@ Value make_event(DomBindings::Impl& c, StringView type, const EventInit& init, J
   fill_event(c, e, type, init, true);
   if (interface) {
     vm.define_named(e, "view", Value::make_object(vm.global()));
-    vm.define_named(e, "relatedTarget", Value::make_null());
+    vm.define_named(e, "relatedTarget", init.related ? node_value(c, init.related) : Value::make_null());
+    if (StringView(interface).equals("MouseEvent") || StringView(interface).equals("PointerEvent")) {
+      vm.define_named(e, "movementX", num_value(init.movement_x));
+      vm.define_named(e, "movementY", num_value(init.movement_y));
+    }
     if (StringView(interface).equals("PointerEvent")) {
       vm.define_named(e, "pointerId", num_value(1));
       vm.define_named(e, "pointerType", str_value(vm, "mouse"));
       vm.define_named(e, "isPrimary", bool_value(true));
+      vm.define_named(e, "width", num_value(1));
+      vm.define_named(e, "height", num_value(1));
+      vm.define_named(e, "pressure", num_value(init.buttons != 0 ? 0.5 : 0));
     }
   }
   return Value::make_object(e);
@@ -700,6 +707,47 @@ NATIVE(el_click) {
   return true;
 }
 
+// element.setPointerCapture(id), releasePointerCapture(id), hasPointerCapture(id). There is one pointer, the mouse, and its id is 1.
+static bool captured_pointer(Vm& vm, const Value& self, uint32_t argc, dom::Node** node) {
+  *node = node_of(self);
+  if (!*node || !(*node)->is_element()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  if (argc == 0) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "1 argument required, but only 0 present.");
+  return true;
+}
+
+NATIVE(el_set_pointer_capture) {
+  DomBindings::Impl& c = impl(vm);
+  dom::Node* node;
+  if (!captured_pointer(vm, self, argc, &node)) return false;
+  double id;
+  if (!vm.to_number(args[0], &id)) return false;
+  if (id != 1) [[unlikely]] return throw_dom(vm, "NotFoundError", "Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.");
+  if (!dom::is_connected(node)) [[unlikely]] return throw_dom(vm, "InvalidStateError", "Failed to execute 'setPointerCapture' on 'Element': The element is not in the document.");
+  if (c.pointer_buttons != 0) c.pointer_capture = node->serial;   // (without a button held there is nothing to capture)
+  return true;
+}
+
+NATIVE(el_release_pointer_capture) {
+  DomBindings::Impl& c = impl(vm);
+  dom::Node* node;
+  if (!captured_pointer(vm, self, argc, &node)) return false;
+  double id;
+  if (!vm.to_number(args[0], &id)) return false;
+  if (id != 1) [[unlikely]] return throw_dom(vm, "NotFoundError", "Failed to execute 'releasePointerCapture' on 'Element': No active pointer with the given id is found.");
+  if (c.pointer_capture == node->serial) c.pointer_capture = 0;
+  return true;
+}
+
+NATIVE(el_has_pointer_capture) {
+  DomBindings::Impl& c = impl(vm);
+  dom::Node* node;
+  if (!captured_pointer(vm, self, argc, &node)) return false;
+  double id;
+  if (!vm.to_number(args[0], &id)) return false;
+  *result = bool_value(id == 1 && c.pointer_capture == node->serial);
+  return true;
+}
+
 NATIVE(doc_create_event) {
   DomBindings::Impl& c = impl(vm);
   EventInit init;
@@ -720,6 +768,9 @@ bool install_events(DomBindings::Impl& c) {
   vm.define_native(tp, "removeEventListener", remove_event_listener, 2);
   vm.define_native(tp, "dispatchEvent", dispatch_event_native, 1);
   vm.define_native(c.element_proto, "click", el_click, 0);
+  vm.define_native(c.element_proto, "setPointerCapture", el_set_pointer_capture, 1);
+  vm.define_native(c.element_proto, "releasePointerCapture", el_release_pointer_capture, 1);
+  vm.define_native(c.element_proto, "hasPointerCapture", el_has_pointer_capture, 1);
   vm.define_native(c.document_proto, "createEvent", doc_create_event, 1);
   // The window is an event target too: it inherits these through Window.prototype. (The bare script engine gave the global stand-ins of its own: they go.)
   vm.delete_property(g, vm.intern("addEventListener"));
@@ -777,6 +828,29 @@ bool install_events(DomBindings::Impl& c) {
     vm.define_named(g, name, Value::make_object(f), kWritable);
   }
   return !vm.halted();
+}
+
+uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type) {
+  JsObject* l = listeners_of(c.vm, target, false);
+  Value v;
+  return l && c.vm.get_plain(l, c.vm.intern(type), &v) && v.is_object() ? v.as_object()->length : 0;
+}
+
+bool hears_keys(DomBindings::Impl& c) {
+  const auto waits = [&](dom::Node* node, JsObject* target, uint32_t own) {
+    Value v;
+    for (const char* type : {"keydown", "keypress", "keyup"}) {
+      if (listener_count(c, target, type) > own || inline_handler(c, node, target, type, &v)) return true;
+      own = 0;
+    }
+    return false;
+  };
+  if (waits(nullptr, c.vm.global(), c.own_keydown)) return true;
+  for (dom::Node* n : {c.doc.root(), c.doc.document_element(), c.doc.body()}) {
+    const Value wrapper = n ? node_value(c, n) : Value();
+    if (wrapper.is_object() && waits(n, wrapper.as_object(), 0)) return true;
+  }
+  return false;
 }
 
 }  // namespace bind

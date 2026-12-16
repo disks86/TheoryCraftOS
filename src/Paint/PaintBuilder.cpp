@@ -205,7 +205,7 @@ class Builder {
     const bool clipped = b.kind != BoxKind::Root && push_clip(b, ax, ay);
 
     List<Entry> contexts(allocator());
-    if (b.kind == BoxKind::Root || makes_context(b) || b.floated || b.kind == BoxKind::InlineBlock || b.kind == BoxKind::Replaced) gather(id, ax, ay, &contexts, ClipChain());   // (otherwise the context above paints them)
+    if (b.kind == BoxKind::Root || makes_context(b) || (!is_context(b) && (b.floated || b.kind == BoxKind::InlineBlock || b.kind == BoxKind::Replaced))) gather(id, ax, ay, &contexts, ClipChain());   // (otherwise the context above paints them)
     // order: z-index (stable, so tree order among equals)
     for (uint64_t i = 1; i < contexts.count(); ++i) {
       for (uint64_t j = i; j > 0 && contexts[j - 1].z > contexts[j].z; --j) {
@@ -1011,6 +1011,7 @@ class Builder {
         before = &f;
       } else if (fb.kind != BoxKind::Inline) {
         joint = joint == TextJoint::Same ? TextJoint::Space : joint;
+        if (is_context(fb)) continue;   // (painted by the context it is in, like every positioned box)
         paint_context(f.box, ax + f.x, ay + f.y);   // an atomic inline (its box already has its place in x, y: the fragment says the same)
       }
     }

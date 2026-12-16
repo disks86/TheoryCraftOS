@@ -2105,7 +2105,7 @@ bool DocumentRenderer::layout_grid(const dom::Node* container, const Style& s, u
     const Place align = it.style.align_self == Place::Auto ? (table_mode ? Place::Normal : s.align_items) : it.style.align_self;
     const uint32_t box_h = it.box.lines();
     const uint32_t outer_h = box_h + it.margin_top + it.margin_bottom;
-    if (table_mode && it.node->type == dom::NodeType::Element && it.style.vertical_align == 0 && outer_h < pl.h) {   // table cells stretch to the row
+    if (table_mode && it.node->type == dom::NodeType::Element && it.style.on_baseline() && outer_h < pl.h) {   // table cells stretch to the row
       const uint32_t target = pl.h - it.margin_top - it.margin_bottom;
       it.box.clear();
       if (!build_box(it.node, it.style, pl.w, it.main, target, &it.box)) return false;

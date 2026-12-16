@@ -1632,7 +1632,7 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pWordBreak: to->word_break = from.word_break; to->word_break_kind = from.word_break_kind; break;
     case pOverflowWrap: to->word_break = from.word_break; to->overflow_wrap_kind = from.overflow_wrap_kind; break;
     case pTextOverflow: to->text_ellipsis = from.text_ellipsis; break;
-    case pVerticalAlign: to->vertical_align = from.vertical_align; break;
+    case pVerticalAlign: to->vertical_align = from.vertical_align; to->vertical_shift = from.vertical_shift; break;
     case pListStyleType: to->list_type = from.list_type; to->list_none = from.list_none; break;
     case pListStylePosition: to->list_inside = from.list_inside; break;
     case pVisibility: to->hidden = from.hidden; to->visibility = from.visibility; break;
@@ -3661,7 +3661,13 @@ void CssApply::apply_value(Prop p, StringView value) {
     }
     case pTextOverflow: style->text_ellipsis = eq(value, "ellipsis") || value.starts_with("ellipsis ") || value.contains("ellipsis"); break;
     case pVerticalAlign:
-      style->vertical_align = eq(value, "top") || eq(value, "text-top") ? 1 : eq(value, "middle") ? 2 : eq(value, "bottom") || eq(value, "text-bottom") ? 3 : 0;
+      if (eq(value, "baseline")) style->vertical_align = 0;
+      else if (eq(value, "top") || eq(value, "text-top")) style->vertical_align = 1;
+      else if (eq(value, "middle")) style->vertical_align = 2;
+      else if (eq(value, "bottom") || eq(value, "text-bottom")) style->vertical_align = 3;
+      else if (eq(value, "sub")) style->vertical_align = 4;
+      else if (eq(value, "super")) style->vertical_align = 5;
+      else if (parse_length(value, false, &l) && (l.is_px() || l.has_percent())) { style->vertical_align = 6; style->vertical_shift = l; }
       break;
     case pListStyle: set_list_style(value, false); break;
     case pListStyleType: set_list_style(value, true); break;

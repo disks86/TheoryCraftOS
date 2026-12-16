@@ -146,6 +146,20 @@ inline constexpr const char* kKnowledgeSettings = "/AppStore/KnowledgeBase/setti
 inline constexpr const char* kKnowledgeSettingsNew = "/AppStore/KnowledgeBase/settings.json.new";      // (written first, then put in its place)
 inline constexpr const char* kKnowledgeOpened = "/AppStore/KnowledgeBase/Opened";
 
+// Education (src/Education, desktop::EducationWindow; the "Education" application's folder): courses from Kolibri's library. Content has them laid out the way
+// Kolibri does, so that its drives and folders can be read and made with it: databases/<channel>.sqlite3 are the tables of contents, storage/a/b/ab....mp4 the files,
+// named by their MD5. Beside it are the list of what can be downloaded, which files are here and were checked, what is still to be fetched, the settings, and
+// a file for every learner with what was learned.
+inline constexpr const char* kEducationFolder = "/AppStore/Education";
+inline constexpr const char* kEducationDatabases = "/AppStore/Education/content/databases";
+inline constexpr const char* kEducationStorage = "/AppStore/Education/content/storage";
+inline constexpr const char* kEducationDownloads = "/AppStore/Education/Downloads";      // what has not arrived whole yet
+inline constexpr const char* kEducationChannels = "/AppStore/Education/channels.json";
+inline constexpr const char* kEducationFiles = "/AppStore/Education/files.list";
+inline constexpr const char* kEducationQueue = "/AppStore/Education/queue.json";
+inline constexpr const char* kEducationSettings = "/AppStore/Education/settings.json";
+inline constexpr const char* kEducationLearners = "/AppStore/Education/Learners";
+
 // The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and
 // the study notes, which are an e-Sword commentary of their own.
 inline constexpr const char* kBibleFolder = "/AppStore/Bible";

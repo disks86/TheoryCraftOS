@@ -292,7 +292,15 @@ class IDomHost {
 struct EventInit {
   bool bubbles = true, cancelable = true;
   double detail = 0, client_x = 0, client_y = 0;
-  int button = 0;
+  int button = 0;                 // (-1: no button changed, as in a pointermove)
+  // Pointer and mouse events: the buttons held (1 left, 2 right, 4 middle), where in the page (clientX / clientY plus how far it is scrolled), how far the
+  // pointer moved since the last event, and the element it came from or goes to (relatedTarget of over, out, enter and leave).
+  int buttons = 0;
+  double scroll_y = 0, movement_x = 0, movement_y = 0;
+  dom::Node* related = nullptr;
+  double offset_x = 0, offset_y = 0;   // offsetX / offsetY: where in the target's box, when has_offset (else: as clientX / clientY)
+  bool has_offset = false;
+  bool composed = true;
   // Keyboard events: key ("a", "Enter", "Backspace" ...; empty for other events), keyCode, and the modifiers held.
   char key[16] = {0};
   double key_code = 0;
@@ -341,6 +349,11 @@ class DomBindings {
   // Fires an event of that type at a node (nullptr: the window); true unless a listener called preventDefault(). Listeners that throw are counted and
   // the first message kept (take_error()).
   bool dispatch(dom::Node* target, StringView type, const EventInit& init = EventInit());
+  // Pointer capture: the element that gets the events of the pointer wherever it is (setPointerCapture(); its serial, 0: none). A script can only take it while
+  // a button is held, which is what set_pointer_buttons() tells.
+  uint32_t pointer_capture() const;
+  void clear_pointer_capture();
+  void set_pointer_buttons(int buttons);
   // What a click on a node does when no listener stopped it: follows a link, toggles a check box. (Called by element.click() and by the browser after
   // dispatch(node, "click") returned true.)
   void activate(dom::Node* node);
@@ -348,6 +361,10 @@ class DomBindings {
   dom::Node* take_pre_activated();
   // What setCustomValidity() was given for a control ("" if nothing).
   bool custom_validity(const dom::Node* control, String* message);
+  // Does the page listen for keys wherever the focus is (on its window, document, root element or body)?
+  bool hears_keys();
+  // The window's listeners for keydown so far are the browser's own, which do not count for hears_keys(). After the library of the page has run.
+  void own_key_listeners();
   // The element whose script is running now (document.currentScript).
   void set_current_script(dom::Node* script);
   // document.readyState, and the window's numbers (innerWidth ...) from the media environment.

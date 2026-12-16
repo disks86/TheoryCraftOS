@@ -75,6 +75,8 @@ struct InlineCollector {
   List<Token>* tokens;
   bool last_space = true;   // the last thing emitted was a collapsible space, or nothing: another space collapses into it
   uint8_t valign = 0;
+  LayoutUnit raise;        // how far above the baseline of the line things are put (vertical-align of the inline boxes around)
+  int32_t parent_px = 16;  // the font size of the box around (what sub and super go by)
   bool ok = true;
 
   InlineCollector(LayoutContext& c, LayoutUnit avail, TokenMode m, List<Token>* out) : ctx(c), tree(c.tree_), available(avail), mode(m), tokens(out) {}
@@ -126,12 +128,16 @@ struct InlineCollector {
     Box& b = tree.box(id);
     ctx.resolve_edges(b, available);
     const uint8_t saved = valign;
-    if (b.style.vertical_align != 0) valign = b.style.vertical_align;
+    const LayoutUnit saved_raise = raise;
+    const int32_t saved_px = parent_px;
+    align(b);
+    parent_px = b.style.font_px;
     Token open;
     open.type = Token::Type::Open;
     open.box = id;
     open.width = b.margin.left + b.border.left + b.padding.left;
     open.vertical_align = valign;
+    open.raise = raise;
     push(open);
     for (uint64_t i = 0; i < b.children.count(); ++i) walk(b.children[i]);
     Token close;
@@ -139,8 +145,29 @@ struct InlineCollector {
     close.box = id;
     close.width = b.margin.right + b.border.right + b.padding.right;
     close.vertical_align = valign;
+    close.raise = raise;
     push(close);
     valign = saved;
+    raise = saved_raise;
+    parent_px = saved_px;
+  }
+
+  // vertical-align of an inline box or of something that sits in the line as a whole: top, middle and bottom take the place of what is around it, the others move
+  // it up or down from there. (sub and super: as far as browsers do.)
+  void align(const Box& b) {
+    const Style& s = b.style;
+    switch (s.vertical_align) {
+      case 0: break;
+      case 4: raise -= LayoutUnit::from_px100(parent_px * 100 / 5 + 100); break;
+      case 5: raise += LayoutUnit::from_px100(parent_px * 100 / 3 + 100); break;
+      case 6: {
+        LayoutUnit shift = LayoutUnit::from_px100(s.vertical_shift.px100);
+        if (s.vertical_shift.has_percent()) ctx.resolve_with(s.vertical_shift, s, ctx.line_height_of(s, ctx.measurer_.metrics(s)), true, &shift);
+        raise += shift;
+        break;
+      }
+      default: valign = s.vertical_align; break;
+    }
   }
 
   void atomic(BoxId id) {
@@ -148,7 +175,13 @@ struct InlineCollector {
     t.type = Token::Type::Atomic;
     t.box = id;
     t.width = mode == TokenMode::Layout ? ctx.layout_atomic(id, available) : ctx.atomic_outer_width(id, mode == TokenMode::MeasureMax);
-    t.vertical_align = tree.box(id).style.vertical_align != 0 ? tree.box(id).style.vertical_align : valign;
+    const uint8_t saved = valign;
+    const LayoutUnit saved_raise = raise;
+    align(tree.box(id));
+    t.vertical_align = valign;
+    t.raise = raise;
+    valign = saved;
+    raise = saved_raise;
     push(t);
     last_space = false;
   }
@@ -195,6 +228,7 @@ struct InlineCollector {
             t.width = ctx.space_width(s);
             t.no_break = !ws.wrap;
             t.vertical_align = valign;
+            t.raise = raise;
             push(t);
             last_space = true;
           }
@@ -209,6 +243,25 @@ struct InlineCollector {
         emit_word(id, out, at, spaces, ws.wrap, !ws.wrap);
         last_space = false;
         word_initial = true;
+        continue;
+      }
+      if (static_cast<uint8_t>(c) == 0xE2 && src.size() - i > 2 && static_cast<uint8_t>(src[i + 1]) == 0x80 && static_cast<uint8_t>(src[i + 2]) == 0x8B) {
+        // U+200B, a place where the line may end (<wbr> is one, too, and is so in text that does not wrap). It stays in the box's text, which may be read again.
+        flush_word(true);
+        Token t;
+        t.type = Token::Type::Word;
+        t.box = id;
+        t.offset = static_cast<uint32_t>(out.size());
+        t.length = 3;
+        t.unseen = true;
+        t.break_after = ws.wrap;
+        t.no_break = !ws.wrap;
+        t.vertical_align = valign;
+        t.raise = raise;
+        out.append(src.substr(i, 3));
+        push(t);
+        i += 2;
+        last_space = false;
         continue;
       }
       if (!in_word) {
@@ -249,6 +302,7 @@ struct InlineCollector {
         t.break_after = end < length || break_after;
         t.no_break = no_break;
         t.vertical_align = valign;
+        t.raise = raise;
         push(t);
         start = end;
       }
@@ -263,12 +317,14 @@ struct InlineCollector {
     t.break_after = break_after;
     t.no_break = no_break;
     t.vertical_align = valign;
+    t.raise = raise;
     push(t);
   }
 };
 
 bool LayoutContext::collect_tokens(BoxId container, LayoutUnit available, TokenMode mode, List<Token>* tokens) {
   InlineCollector collector(*this, available, mode, tokens);
+  collector.parent_px = tree_.box(container).style.font_px;
   const uint64_t count = tree_.box(container).children.count();
   for (uint64_t i = 0; i < count && collector.ok; ++i) collector.walk(tree_.box(container).children[i]);
   return collector.ok;
@@ -294,6 +350,8 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
   struct OpenBox {
     BoxId box;
     LayoutUnit start;
+    LayoutUnit raise;
+    uint8_t valign;
     bool starts;
   };
   struct Placed {
@@ -301,6 +359,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
     BoxId box;
     uint32_t offset, length;
     LayoutUnit x, width, above, below, lh_height;
+    LayoutUnit raise;   // how far above its usual place (below: negative)
     uint8_t valign;
     bool starts, ends;
   };
@@ -450,6 +509,8 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
           OpenBox o;
           o.box = t.box;
           o.start = x;
+          o.raise = t.raise;
+          o.valign = t.vertical_align;
           o.starts = true;
           failed_ |= !open.push_back(o);
           x += t.width;
@@ -467,6 +528,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
             p.starts = o.starts;
             p.ends = true;
             p.valign = t.vertical_align;
+            p.raise = t.raise;
             failed_ |= !placed.push_back(p);
           }
           x += t.width;
@@ -474,6 +536,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
         }
         case Token::Type::Word:
         case Token::Type::Space: {
+          if (t.unseen) break;
           if (placed.count() > 0) {
             Placed& last = placed[placed.count() - 1];
             if (last.kind == 0 && last.box == t.box && last.offset + last.length == t.offset) {
@@ -491,6 +554,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
           p.x = x;
           p.width = t.width;
           p.valign = t.vertical_align;
+          p.raise = t.raise;
           failed_ |= !placed.push_back(p);
           x += t.width;
           break;
@@ -502,6 +566,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
           p.x = x;
           p.width = t.width;
           p.valign = t.vertical_align;
+          p.raise = t.raise;
           failed_ |= !placed.push_back(p);
           x += t.width;
           break;
@@ -526,6 +591,8 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
         p.box = open[k].box;
         p.x = open[k].start;
         p.width = x - open[k].start;
+        p.raise = open[k].raise;
+        p.valign = open[k].valign;
         p.starts = open[k].starts;
         p.ends = false;
         failed_ |= !placed.push_back(p);
@@ -563,6 +630,8 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
           p.above = half + half_x;
           p.below = max(p.lh_height - p.above, LayoutUnit());
         }
+        p.above += p.raise;
+        p.below -= p.raise;
         baseline_pos = max(baseline_pos, p.above);
         below_max = max(below_max, p.below);
       }

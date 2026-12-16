@@ -104,6 +104,23 @@ class PageView : public Control {
   uint32_t pointer_node() const { return pointer_node_; }
   bool pointer_pressed() const { return pointer_pressed_; }
 
+  // --- What the mouse does, for the page's scripts
+  // Every move, press and release over the page, in order (a move that nobody has read yet is replaced by the next one). The handler is fired when one comes;
+  // take_mouse() reads them. (x, y) is a place in the page in CSS pixels, `node` the serial of what is there (0: nothing). A drag goes on outside the control.
+  struct MouseInput {
+    enum class Kind : uint8_t { Move, Down, Up, Leave };
+    Kind kind = Kind::Move;
+    MouseButton button = MouseButton::None;
+    bool left = false, right = false, middle = false;      // what is held after it
+    uint8_t modifiers = 0, clicks = 1;                     // modifier:: bits; the how manieth press in a row
+    uint32_t node = 0;
+    int32_t x = 0, y = 0;
+  };
+  void on_mouse_input(Handler handler) { UiGuard lock(this); mouse_handler_ = handler; }
+  bool take_mouse(MouseInput* out);
+  // The page took the press that is going on for itself (preventDefault() of mousedown): it selects no text.
+  void drop_press();
+
   // --- Clicks on the page itself
   // Fires when the pointer is pressed and released on the same piece of text that came from a node of the page (Run::node); clicked_node() is that node's
   // serial and clicked_x() / clicked_y() are where, in the page (columns * 8, lines * 16). With such a handler, links are followed by whoever handles it.
@@ -147,7 +164,8 @@ class PageView : public Control {
   // With a capture mode, keys go to the page (a control being typed in) before the view scrolls with them: kCaptureTab takes Tab only (it focuses the first
   // control), kCaptureAll takes every key but those held with Control or Alt. A taken key is queued and the handler fired; take_key() reads the queue, and
   // scroll_key() does what the view does with a key that the page did not want.
-  enum : uint8_t { kCaptureNone = 0, kCaptureTab = 1, kCaptureAll = 2 };
+  // kCaptureHeard is for a page that listens for keys while nothing in it has the focus: like kCaptureAll, but Ctrl+A and Ctrl+C stay the view's.
+  enum : uint8_t { kCaptureNone = 0, kCaptureTab = 1, kCaptureAll = 2, kCaptureHeard = 3 };
   void on_key_pressed(Handler handler) { UiGuard lock(this); key_handler_ = handler; }
   void set_capture_keys(uint8_t mode) { UiGuard lock(this); capture_ = mode; }
   bool take_key(KeyArgs* out);
@@ -269,6 +287,15 @@ class PageView : public Control {
   bool pointer_pressed_ = false;
   Handler pointer_handler_;
   void set_pointer(uint32_t node, bool pressed);
+  static constexpr uint32_t kMouseQueue = 32;
+  MouseInput mouse_queue_[kMouseQueue];
+  uint32_t mouse_first_ = 0, mouse_count_ = 0;
+  bool left_ = false, right_ = false, middle_ = false;      // the buttons held
+  uint64_t down_time_ = 0;                                  // the last press: when, where, and the how manieth in a row
+  int32_t down_x_ = 0, down_y_ = 0;
+  uint8_t down_clicks_ = 0;
+  Handler mouse_handler_;
+  void note_mouse(MouseInput::Kind kind, const MouseArgs& args);
   Handler link_handler_, hover_handler_, node_handler_, resize_handler_, key_handler_, scroll_handler_;
   uint8_t capture_ = kCaptureNone, queued_ = 0;
   KeyArgs queue_[16];

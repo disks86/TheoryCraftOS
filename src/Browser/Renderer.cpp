@@ -76,6 +76,8 @@ void ua_defaults(const dom::Node* n, Style* s) {
     s->own_background_color = 0xFFFF00;
     s->background_argb = 0xFFFFFF00;
   }
+  if (n->is_tag("sub")) s->vertical_align = 4;
+  if (n->is_tag("sup")) s->vertical_align = 5;
   if (tag_in(n, {"u", "ins"})) s->underline = true;
   if (tag_in(n, {"s", "strike", "del"})) s->strike = true;
   if (tag_in(n, {"center", "caption", "th", "button"})) s->align = 1;   // (a button centres its label, as the browsers' own style sheets say)
