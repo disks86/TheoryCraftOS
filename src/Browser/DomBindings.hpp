@@ -361,6 +361,10 @@ class DomBindings {
   dom::Node* take_pre_activated();
   // What setCustomValidity() was given for a control ("" if nothing).
   bool custom_validity(const dom::Node* control, String* message);
+  // Does the page listen for keys wherever the focus is (on its window, document, root element or body)?
+  bool hears_keys();
+  // The window's listeners for keydown so far are the browser's own, which do not count for hears_keys(). After the library of the page has run.
+  void own_key_listeners();
   // The element whose script is running now (document.currentScript).
   void set_current_script(dom::Node* script);
   // document.readyState, and the window's numbers (innerWidth ...) from the media environment.

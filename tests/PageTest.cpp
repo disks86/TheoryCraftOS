@@ -971,6 +971,8 @@ static void test_tree() {
 }
 
 static void test_attributes() {
+  // by name, as old versions of jQuery read them; the names of the list itself stay what they are
+  CHECK(js("<a id=a href=x length=9 item=8>l</a>", "var t = document.getElementById('a').attributes; console.log(t.href.value, t['id'].name, t.length, typeof t.item, t.none, Object.keys(t).join())", "x id 4 function undefined 0,1,2,3"));
   CHECK(js("<a id=a href='/x?y=1' class='c1 c2' data-foo-bar=7 title=T>l</a>", "var a = document.getElementById('a'); console.log(a.getAttribute('href'), a.href, a.className, a.title, a.hasAttribute('data-foo-bar'), a.getAttribute('nope'), a.attributes.length, a.attributes[0].name, a.attributes[0].value)", "/x?y=1 http://example.com/x?y=1 c1 c2 T true null 5 id a"));
   CHECK(js("<div id=d></div>", "var d = document.getElementById('d'); d.setAttribute('Data-X', '1'); d.setAttribute('title', 5); d.id = 'e'; d.className = 'k'; d.hidden = true; console.log(d.outerHTML, d.getAttributeNames().join()); d.removeAttribute('title'); d.hidden = false; d.toggleAttribute('open'); console.log(d.outerHTML)", "<div id=\"e\" data-x=\"1\" title=\"5\" class=\"k\" hidden=\"\"></div> id,data-x,title,class,hidden | <div id=\"e\" data-x=\"1\" class=\"k\" open=\"\"></div>"));
   CHECK(js("<input id=i type=checkbox checked value=v>", "var i = document.getElementById('i'); console.log(i.type, i.checked, i.value, i.disabled); i.checked = false; i.disabled = true; i.value = 'w'; console.log(i.outerHTML)", "checkbox true v false | <input id=\"i\" type=\"checkbox\" checked=\"\" value=\"w\" disabled=\"\">"));
@@ -3387,6 +3389,29 @@ static void test_details_and_dialog() {
     CHECK(page.focused() && page.focused()->serial == serial_of(page, "s"));
     page.key(Page::FormKey::Enter, 0, 0);
     CHECK(dom::has_attribute(page.document().element_by_id("d"), "open"));
+  }
+  CHECK(a.live == 0);
+  {   // keys without a focus: they go to a page that listens for them on its window, document or body, and what it does not take is the view's
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><input id=i><script>var f = function(e) { console.log(e.type + ' ' + e.key + ' ' + (e.target === document.body)); if (e.key === ' ') e.preventDefault(); if (e.key === '/') document.getElementById('i').focus() };"
+              "function on() { document.addEventListener('keydown', f) } function off() { document.removeEventListener('keydown', f) }</script><button id=on onclick='on()'>on</button><button id=off onclick='off()'>off</button></body></html>");
+    CHECK(!page.hears_keys() && !page.key(Page::FormKey::Character, ' ', 0) && page_log(page).empty());
+    page.click(serial_of(page, "on"), 0, 0);
+    page.set_focus(nullptr);
+    CHECK(page.hears_keys() && page.key(Page::FormKey::Character, ' ', 0) && !page.key(Page::FormKey::Down, 0, 0) && page_log(page) == "keydown   true | keydown ArrowDown true");
+    page.key(Page::FormKey::Character, '/', 0);      // (a listener that moves the focus: the key goes there)
+    CHECK(page.focused() && page.focused()->serial == serial_of(page, "i"));
+    page.click(serial_of(page, "off"), 0, 0);
+    CHECK(!page.hears_keys());
+  }
+  {
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><p>x</p><script>window.onkeydown = function(e) { console.log(e.key); return false }</script></body></html>");
+    CHECK(page.hears_keys() && page.key(Page::FormKey::Left, 0, 0) && page_log(page) == "ArrowLeft");
   }
   CHECK(a.live == 0);
   {   // dialog

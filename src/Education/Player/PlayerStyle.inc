@@ -161,7 +161,7 @@ figcaption{font-size:14px;color:#3c4043;margin-top:4px}
 .hint-text{flex:1 1 auto;min-width:0}
 .hint-text .p:last-child{margin-bottom:0}
 /* videos, recordings, slides */
-#media video{display:block;width:100%;max-height:76vh;background:#000}
+#media video{display:block;width:100%;max-height:calc(100vh - 130px);background:#000}
 #media audio{display:block;width:100%}
 #media img{display:block;max-width:100%;max-height:70vh;margin:0 auto}
 .slide-row{display:flex;align-items:center;justify-content:center;gap:16px;margin:12px 0}

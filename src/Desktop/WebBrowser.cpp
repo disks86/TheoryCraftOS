@@ -1602,7 +1602,7 @@ void WebBrowser::update_key_capture() {
     return;
   }
   __atomic_store_n(&caret_blinks_, live_->caret_blinks(), __ATOMIC_RELEASE);
-  const uint8_t mode = live_->has_focus() || live_->has_modal() ? PageView::kCaptureAll : live_->has_controls() ? PageView::kCaptureTab : PageView::kCaptureNone;
+  const uint8_t mode = live_->has_focus() || live_->has_modal() ? PageView::kCaptureAll : live_->hears_keys() ? PageView::kCaptureHeard : live_->has_controls() ? PageView::kCaptureTab : PageView::kCaptureNone;
   __atomic_store_n(&page_capture_, mode, __ATOMIC_RELEASE);   // (the Edit menu works on the page's field while one is typed in)
   page_.set_capture_keys(mode);
 }

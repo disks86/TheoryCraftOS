@@ -1327,6 +1327,7 @@ EducationWindow* Desktop::open_education(TabFrame* into) {
       return;
     }
     if (place(&education_, into)) opened = &education_;
+    if (opened) education_.refresh_soon();
   });
   return opened;
 }

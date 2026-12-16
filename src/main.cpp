@@ -4080,6 +4080,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             gui::UiGuard lock(&w);
             gui::KeyArgs press;
             press.usage = hardware::key::kSpace;
+            press.character = ' ';
             (void)w.reader().page().on_key(press);
           }
           good = false;

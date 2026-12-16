@@ -281,7 +281,7 @@ void EducationWindow::set_host(const EducationHost& host) {
   reader_.set_page_loader(pages_.get());
   if (small_item_) small_item_->set_checked(service.small_videos());
   if (teaching_item_) teaching_item_->set_checked(service.teaching());
-  refresh();
+  refresh_soon();
 }
 
 // --- Lessons ----------------------------------------------------------------
@@ -415,7 +415,10 @@ void EducationWindow::on_changed(void* self) {
 }
 
 void EducationWindow::run_refresh(void* self, Control&) {
-  static_cast<EducationWindow*>(self)->refresh();
+  // A window that is not open has no lock that would guard what is shown; opening it asks for a refresh.
+  EducationWindow& w = *static_cast<EducationWindow*>(self);
+  if (!w.window()) return;
+  w.refresh();
   if (kernel::running()) kernel::sleep_us(kRefreshPauseUs);      // (what changes meanwhile is shown all at once)
 }
 

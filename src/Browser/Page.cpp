@@ -199,6 +199,7 @@ bool Page::start_engine() {
         prelude_error.insert(0, "The WebGL script failed: ");
         env_.console(3, prelude_error.view());
       }
+      bindings_->own_key_listeners();
       prelude_error.clear();
       if (!worker_runtime_ && !engine_->run_library(webgpu_prelude(), &prelude_error)) {
         prelude_error.insert(0, "The WebGPU script failed: ");
@@ -2347,23 +2348,16 @@ bool Page::key(FormKey k, char character, uint8_t modifiers) {
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->has_focus()) return frames_[i]->page->key(k, character, modifiers);
   dom::Node* n = focused();
+  dom::Node* target = n;
   if (!n) {
-    if (k == FormKey::Character && (modifiers & 2) && !(modifiers & 4) && (character == 'a' || character == 'c' || character == 'x' || character == 'v' || character == 'A' || character == 'C' || character == 'X' || character == 'V')) {
-      page_clipboard_key(nullptr, character);
-      return true;
+    if (bindings_ && bindings_->hears_keys()) {
+      target = doc_.body() ? doc_.body() : doc_.document_element();
+    } else {
+      for (uint64_t i = 0; i < frames_.count(); ++i)
+        if (frames_[i]->page && frames_[i]->page->hears_keys()) return frames_[i]->page->key(k, character, modifiers);
     }
-    if (k == FormKey::Escape) {
-      if (dom::Node* modal = modal_dialog()) {
-        if (fire(modal, "cancel", false, true)) close_dialog_text(modal, StringView());
-        return true;
-      }
-      return false;
-    }
-    if (k != FormKey::Tab) return false;
-    move_focus((modifiers & 1) ? -1 : 1);
-    return true;
   }
-  if (bindings_) {
+  if (bindings_ && target) {
     static const struct {
       FormKey key;
       const char* name;
@@ -2388,20 +2382,39 @@ bool Page::key(FormKey k, char character, uint8_t modifiers) {
           init.key_code = e.code;
         }
     }
-    const bool go = bindings_->dispatch(n, "keydown", init);
+    const bool go = bindings_->dispatch(target, "keydown", init);
     flush_errors();
     if (!go) return true;
     if (k == FormKey::Character || k == FormKey::Enter) {
-      const bool press = bindings_->dispatch(n, "keypress", init);
+      const bool press = bindings_->dispatch(target, "keypress", init);
       flush_errors();
       if (!press) return true;
     }
-    const bool consumed = press_key(n, k, character, modifiers);
-    bindings_->dispatch(focused() ? focused() : n, "keyup", init);
+    n = focused();      // (a listener may have moved it)
+    const bool consumed = n ? press_key(n, k, character, modifiers) : key_without_focus(k, character, modifiers);
+    bindings_->dispatch(focused() ? focused() : target, "keyup", init);
     flush_errors();
     return consumed;
   }
-  return press_key(n, k, character, modifiers);
+  return n ? press_key(n, k, character, modifiers) : key_without_focus(k, character, modifiers);
+}
+
+// What a key does when nothing has the focus.
+bool Page::key_without_focus(FormKey k, char character, uint8_t modifiers) {
+  if (k == FormKey::Character && (modifiers & 2) && !(modifiers & 4) && (character == 'a' || character == 'c' || character == 'x' || character == 'v' || character == 'A' || character == 'C' || character == 'X' || character == 'V')) {
+    page_clipboard_key(nullptr, character);
+    return true;
+  }
+  if (k == FormKey::Escape) {
+    if (dom::Node* modal = modal_dialog()) {
+      if (fire(modal, "cancel", false, true)) close_dialog_text(modal, StringView());
+      return true;
+    }
+    return false;
+  }
+  if (k != FormKey::Tab) return false;
+  move_focus((modifiers & 1) ? -1 : 1);
+  return true;
 }
 
 bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
@@ -2664,6 +2677,13 @@ bool Page::has_focus() const {
   if (focus_ != 0) return true;
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->has_focus()) return true;
+  return false;
+}
+
+bool Page::hears_keys() {
+  if (bindings_ && bindings_->hears_keys()) return true;
+  for (uint64_t i = 0; i < frames_.count(); ++i)
+    if (frames_[i]->page && frames_[i]->page->hears_keys()) return true;
   return false;
 }
 

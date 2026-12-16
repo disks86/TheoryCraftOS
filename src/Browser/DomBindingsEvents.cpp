@@ -830,6 +830,29 @@ bool install_events(DomBindings::Impl& c) {
   return !vm.halted();
 }
 
+uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type) {
+  JsObject* l = listeners_of(c.vm, target, false);
+  Value v;
+  return l && c.vm.get_plain(l, c.vm.intern(type), &v) && v.is_object() ? v.as_object()->length : 0;
+}
+
+bool hears_keys(DomBindings::Impl& c) {
+  const auto waits = [&](dom::Node* node, JsObject* target, uint32_t own) {
+    Value v;
+    for (const char* type : {"keydown", "keypress", "keyup"}) {
+      if (listener_count(c, target, type) > own || inline_handler(c, node, target, type, &v)) return true;
+      own = 0;
+    }
+    return false;
+  };
+  if (waits(nullptr, c.vm.global(), c.own_keydown)) return true;
+  for (dom::Node* n : {c.doc.root(), c.doc.document_element(), c.doc.body()}) {
+    const Value wrapper = n ? node_value(c, n) : Value();
+    if (wrapper.is_object() && waits(n, wrapper.as_object(), 0)) return true;
+  }
+  return false;
+}
+
 }  // namespace bind
 
 // --- What the page offers -------------------------------------------------------------------------------------------------------

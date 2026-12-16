@@ -94,6 +94,7 @@ struct DomBindings::Impl {
   bool in_error_event = false;
   String first_error;
   List<CustomValidity> custom_validity;   // setCustomValidity() messages of controls
+  uint32_t own_keydown = 0;               // of the window's keydown listeners, how many are the browser's own
   int32_t scroll_line = 0;
   uint32_t pointer_capture = 0;   // the serial of the element that captured the pointer (0: none)
   int pointer_buttons = 0;        // the mouse buttons held
@@ -250,6 +251,8 @@ void css_name_from_js(StringView js, String* out);
 void js_name_from_css(StringView css, String* out);
 // Fires `error` on the window for an uncaught exception in an event handler, hook or timer (text: what the exception said).
 void fire_error_event(DomBindings::Impl& c, StringView text);
+bool hears_keys(DomBindings::Impl& c);
+uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type);
 }  // namespace bind
 
 }  // namespace browser

@@ -260,6 +260,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The blink phase of the caret of the focused field. The next changed()/render() reflect it.
   void set_caret_visible(bool visible);
   bool has_controls();
+  // Does the page, or one in a frame of it, listen for keys although nothing has the focus (a game, a player)?
+  bool hears_keys();
   // Is a modal <dialog> open (the rest of the page does not take clicks or keys)?
   bool has_modal() { return modal_dialog() != nullptr; }
   // Runs the timers that are due at `now_ms` (the host clock); true if any ran.
@@ -507,6 +509,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void toggle_list(dom::Node* select);
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
+  bool key_without_focus(FormKey key, char character, uint8_t modifiers);
   void flush_errors();
   void run_deferred_scripts();
   static bool custom_error(void* context, const dom::Node* control);

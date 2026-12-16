@@ -693,7 +693,9 @@ bool PageView::on_key(const KeyArgs& args) {
     // (Control with A, C, V or X is the page's too: select all and the clipboard in a field)
     const bool edit_shortcut = (args.modifiers & hardware::modifier::kControl) && !(args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) &&
                                (args.usage == hardware::key::kA || args.usage == hardware::key::kA + 2 || args.usage == hardware::key::kA + 21 || args.usage == hardware::key::kA + 23);
-    const bool wanted = capture_ == kCaptureAll ? (!held || edit_shortcut) : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
+    // (F1, the menu key and such have no name for the page: they are commands of the window)
+    const bool function_key = uint32_t{args.usage} - uint32_t{hardware::key::kF1} < 12 || args.usage == 0x65;
+    const bool wanted = capture_ == kCaptureAll ? (!held && !function_key) || edit_shortcut : capture_ == kCaptureHeard ? !held && !function_key : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
     if (wanted && key_handler_.function && queued_ < 16) {
       queue_[queued_++] = args;
       fire(key_handler_);

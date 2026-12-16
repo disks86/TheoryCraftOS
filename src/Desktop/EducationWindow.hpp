@@ -97,8 +97,10 @@ class EducationWindow : public gui::Frame {
   void show_page(Page page) { tabs_.select_page(page); }
 
   education::CourseService* service() { return service_.get(); }
-  // Shows what is new. The window does so by itself.
+  // Shows what is new. The window does so by itself while it is open.
   void refresh();
+  // The same on the window's own thread; when it has been opened.
+  void refresh_soon() { on_changed(this); }
 
   gui::TabControl& tabs() { return tabs_; }
   WebBrowser& reader() { return reader_; }
