@@ -17,7 +17,7 @@
  */
 
 // The filters of PDF streams that give bytes (ISO 32000-1, 7.4): ASCIIHexDecode, ASCII85Decode, RunLengthDecode, LZWDecode and FlateDecode with their
-// predictors. The filters that give pictures have files of their own (CcittFax.hpp, Jbig2.hpp, JpegTwoThousand.hpp, and the JPEG decoder of the video codecs).
+// predictors. The filters that give pictures are in ImageDecoders.hpp (and the JPEG decoder of the video codecs).
 //
 // A damaged stream gives what could be decoded before the damage: every function returns false only if memory ran out.
 #pragma once

@@ -27,8 +27,8 @@ first; the best page is opened, and the list at the left has the others with a f
 *Random Page*, *Back* and *Forward* (Alt+Left, Alt+Right), bookmarks (Ctrl+D, the list with Ctrl+B) and *Copy Text of Page* are in the menus too. *Dark Colors*
 works on pages that have a dark style.
 
-Links lead to pages of the same library. Tables, texts, sounds and other documents open in the program for them (as copies); what no program here can show, such
-as a PDF, can be saved to the Documents folder. A link to the Internet asks first and then opens in the web browser.
+Links lead to pages of the same library. Tables, texts, sounds, PDF files (in the [PDF Viewer](PdfViewer.md)) and other documents open in the program for
+them (as copies); what no program here can show can be saved to the Documents folder. A link to the Internet asks first and then opens in the web browser.
 
 ## Where things are
 
@@ -64,8 +64,8 @@ file names.
 
 ## Limits
 
-- There is no PDF viewer in the system yet. Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files: their lists
-  can be read and searched, the files themselves only saved.
+- Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files. The lists can be searched; the text of the files can be
+  searched only in the PDF Viewer, one file at a time.
 - N.O.M.A.D.'s openFDA drug data is not an archive but a database of its own, and is not offered.
 - Languages other than English are searched without word forms (the exact words, without regard to case and accents). There is no search for phrases.
 - A video or other file of more than 96 MB is not played inside a page.

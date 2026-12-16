@@ -97,6 +97,7 @@ def parse_arguments():
     p.add_argument("--no-kvm", action="store_true", help="emulate the CPU in software even where KVM is usable")
     p.add_argument("--qemu", help="the QEMU program (default: the build's, or qemu-system-x86_64)")
     p.add_argument("--wait-lock", type=float, default=0, help="seconds to wait for another run of this build directory to end (default 0)")
+    p.add_argument("--screenshot-at", metavar="REGEX", help="with --screenshot: also save the screen each time a line matches this, to <PNG without its ending>-1.png, -2.png, ...")
     p.add_argument("--screenshot", metavar="PNG", help="save the screen to this PNG file when the run is decided (before the machine is ended)")
     p.add_argument("--no-disks", action="store_true",
                    help="leave out the build's disks (the ESP folder and primary.img): the machine starts from the disks given after -- (tests/installer_qemu.sh)")
@@ -330,6 +331,18 @@ def vnc_screenshot(sock_path, png_path):
         s.close()
 
 
+def take_screenshot(qmp, qmp_path, png_path):
+    try:
+        reply = qmp.call("screendump", filename=os.path.abspath(png_path), format="png")
+        if "error" in reply:
+            vnc = os.path.join(os.path.dirname(qmp_path), "vnc.sock")
+            error = vnc_screenshot(vnc, png_path) if os.path.exists(vnc) else reply["error"].get("desc", reply["error"])
+            if error:
+                print(f"qemu-run: no screenshot: {error}")
+    except OSError as e:
+        print(f"qemu-run: no screenshot: {e}")
+
+
 def dump_cpus(qmp, path, log_text):
     """Where every CPU is: registers (twice, a second apart, to tell a loop from a stop) and each local APIC."""
     with open(path, "w") as out:
@@ -469,6 +482,8 @@ def main():
     seen_until = None
     panic_at = None
     shutdown_at = None
+    shot_at = re.compile(args.screenshot_at) if args.screenshot and args.screenshot_at else None
+    shots = 0
     try:
         qmp = Qmp(qmp_path, time.monotonic() + 15)
         if not qmp.sock and process.poll() is None:
@@ -477,6 +492,10 @@ def main():
             for line in console.read():
                 if args.echo:
                     print(line, flush=True)
+                if shot_at and shot_at.search(line) and qmp and qmp.sock and process.poll() is None:
+                    shots += 1
+                    base, ending = os.path.splitext(args.screenshot)
+                    take_screenshot(qmp, qmp_path, f"{base}-{shots}{ending}")
                 if panic_at is None and PANIC_LINE.search(line):
                     panic_at = time.monotonic()
                 if any(r.search(line) for r in fail):
@@ -547,15 +566,7 @@ def main():
         outcome, reason = FAILED, "interrupted"
     finally:
         if args.screenshot and qmp and qmp.sock and process.poll() is None:
-            try:
-                reply = qmp.call("screendump", filename=os.path.abspath(args.screenshot), format="png")
-                if "error" in reply:
-                    vnc = os.path.join(os.path.dirname(qmp_path), "vnc.sock")
-                    error = vnc_screenshot(vnc, args.screenshot) if os.path.exists(vnc) else reply["error"].get("desc", reply["error"])
-                    if error:
-                        print(f"qemu-run: no screenshot: {error}")
-            except OSError as e:
-                print(f"qemu-run: no screenshot: {e}")
+            take_screenshot(qmp, qmp_path, args.screenshot)
         end_qemu(process, qmp)
         if qmp and qmp.sock:
             qmp.sock.close()

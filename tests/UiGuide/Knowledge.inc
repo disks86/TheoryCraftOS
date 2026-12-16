@@ -149,6 +149,13 @@ static void ui_guide_knowledge() {
     CHECK(page.navigate(StringView((base + "nowhere").c_str())) && page.page_title().contains("not in the library"));
     // A picture is shown on a page of its own; a table is opened in the program for it; what no program shows can be saved.
     CHECK(page.navigate(StringView((base + "picture.png").c_str())) && page.page_title().contains("icture") && page.address().contains("view-"));
+    // (a PDF goes to the PDF Viewer; this one is no real one, which the viewer says)
+    CHECK(page.navigate(StringView((base + "sheet.pdf").c_str())) && !k.question().showing() && d.pdf_viewer().manager() && d.pdf_viewer().path().ends_with("sheet.pdf") && d.notice_dialog().showing());
+    while (d.notice_dialog().showing()) press(w, key::kEnter);
+    d.pdf_viewer().close();
+    k.activate();
+    layout_checked(w);
+    k.set_can_open([](StringView) { return false; });
     CHECK(page.navigate(StringView((base + "sheet.pdf").c_str())) && k.question().showing());
     layout_checked(w);
     battery_test::shot(screen, w, "knowledge-save");
@@ -157,6 +164,7 @@ static void ui_guide_knowledge() {
     filesystem::DirectoryEntry e;
     CHECK(fs.stat("/Desktop/Documents/sheet.pdf", &e) == filesystem::Status::Ok);
     while (d.notice_dialog().showing()) press(w, key::kEnter);
+    k.set_can_open(&desktop::Desktop::can_show);
     CHECK(page.navigate(StringView((base + "data.csv").c_str())) && d.spreadsheet().manager());
     k.activate();
     layout_checked(w);

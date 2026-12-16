@@ -3944,6 +3944,105 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     static KnowledgeSelfTest knowledge_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&KnowledgeSelfTest::main, &knowledge_selftest, "knowledge-selftest"));
 #endif
+#ifdef TCOS_PDF_SELFTEST
+    // The build asked for the PDF Viewer to be tried with real files (tests/pdf_qemu.sh): every PDF of the Documents folder is opened as a double click in the
+    // file explorer opens it; its first, middle and last pages are shown, a word of it is found, and text is copied. The lines "shown" are for pictures.
+    const auto pdf_wait = [](auto&& ready) {
+      for (uint32_t i = 0; i < 600; ++i) {
+        if (ready()) return true;
+        kernel::sleep_ms(50);
+      }
+      return false;
+    };
+    using PdfWait = decltype(pdf_wait);
+    struct PdfSelfTest {
+      PdfWait wait;
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      filesystem::IFileSystem* files;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("pdf-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      gui::PdfView& view() const { return shell->pdf_viewer().view(); }
+      // Until the page is on the screen as it is meant to be: no work is left, and there is a picture and the text of it.
+      bool shows(uint32_t page) const {
+        return wait([&] {
+          bool drawn = false;
+          view().pages().images(page, [&](const SharedPointer<document::pdf::PdfPages::Image>&) { drawn = true; });
+          return drawn && view().pages().contents(page) && view().pages().idle();
+        });
+      }
+      bool look_through(StringView path) const {
+        using State = document::pdf::PdfPages::State;
+        const uint64_t start = hardware::uptime_us();
+        if (!desktop::Desktop::can_show(path) || !shell->open_path(path)) return say("not opened: ", path), false;
+        if (!wait([&] { return shell->pdf_viewer().path() == path && view().pages().status().state != State::Reading; }) || view().pages().status().state != State::Ready)
+          return say("not read: ", path), false;
+        kernel::sleep_ms(200);      // (the window takes the new document in)
+        const uint32_t pages = view().page_count();
+        if (!shows(0)) return say("the first page is missing: ", path), false;
+        console::puts("  pages: "), console::put_dec(pages), console::puts(", milliseconds to the first: "), console::put_dec(static_cast<int64_t>((hardware::uptime_us() - start) / 1000)), console::puts("\n");
+        say("shown ", path);
+        kernel::sleep_ms(1500);
+        bool passed = true;
+        for (const uint32_t page : {pages / 2, pages - 1}) {
+          if (page == 0) continue;
+          shell->window().locked([&] { (void)view().go_to_page(page); });
+          kernel::sleep_ms(200);
+          if (!shows(page)) say("a page is missing: ", path), passed = false;
+          if (page != pages - 1) say("shown ", path, ", the middle"), kernel::sleep_ms(1500);
+        }
+        // A long word of the first page, found from the start.
+        shell->window().locked([&] { (void)view().go_to_page(0); });
+        kernel::sleep_ms(200);
+        if (!shows(0)) return false;
+        String word(*allocator);
+        const SharedPointer<const document::pdf::PdfPages::Contents> first = view().pages().contents(0);
+        for (uint64_t at = 0, end = 0; first && at < first->text.characters().size(); at = end + 1) {
+          uint64_t begin = 0;
+          first->text.word_at(at, &begin, &end);
+          const StringView here = first->text.between(begin, end);
+          if (here.size() > word.size() && here.size() < 24) (void)word.assign(here);
+          if (end < at) end = at;
+        }
+        if (word.size() < 3) return say("  (no text)"), passed;
+        bool asked = false;
+        shell->window().locked([&] { asked = view().find(word, false); });
+        const bool found = asked && wait([&] { return !view().found().running && view().has_selection(); });
+        const bool copied = found && view().copy() && wait([&] { return view().pages().idle(); });
+        kernel::sleep_ms(300);
+        say(found && copied ? "  found and copied: " : "  NOT found or copied: ", word);
+        return found && copied && passed;
+      }
+      bool run() const {
+        kernel::sleep_ms(2000);
+        uint32_t shown = 0;
+        bool passed = true;
+        UniquePointer<filesystem::IDirectory> folder;
+        if (files->open_directory(filesystem::layout::kDocuments, &folder) != filesystem::Status::Ok) return say("no Documents folder"), false;
+        for (filesystem::DirectoryEntry e; folder->next(&e) == filesystem::Status::Ok;) {
+          if (!desktop::PdfViewer::is_pdf_name(e.name)) continue;
+          String path(*allocator);
+          if (!path.assign(filesystem::layout::kDocuments) || !path.append("/") || !path.append(e.name)) return false;
+          passed = look_through(path) && passed;
+          shell->window().locked([&] { shell->pdf_viewer().close(); });      // (the next file gets this window again)
+          kernel::sleep_ms(300);
+          ++shown;
+        }
+        return passed && shown != 0;
+      }
+      static void main(void* argument) {
+        PdfSelfTest& t = *static_cast<PdfSelfTest*>(argument);
+        const bool passed = t.run();
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static PdfSelfTest pdf_selftest{pdf_wait, &shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&PdfSelfTest::main, &pdf_selftest, "pdf-selftest"));
+#endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's
     // host (TCOS_VPN_SELFTEST is its endpoint, e.g. 10.0.2.2:51820; tests/WireGuardTestServer.cpp with its published test keys) is imported
