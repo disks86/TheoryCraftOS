@@ -268,10 +268,33 @@ bool is_read_only(const Node* control) {
   return (is_text_field(t) || t == InputType::Color) && has_attribute(control, "readonly");
 }
 
+namespace {
+
+// The tabindex attribute: a whole number (what follows it does not count). False if there is none.
+bool tab_index(const Node* n, int32_t* out) {
+  StringView v;
+  if (!get_attribute(n, "tabindex", &v)) return false;
+  v = v.trimmed();
+  const bool negative = v.starts_with('-');
+  if (negative || v.starts_with('+')) v = v.substr(1);
+  int32_t value = 0;
+  uint64_t digits = 0;
+  for (; digits < v.size() && static_cast<uint8_t>(v[digits] - '0') < 10; ++digits) value = value > 32767 ? 32767 : value * 10 + (v[digits] - '0');
+  *out = negative ? -value : value;
+  return digits > 0;
+}
+
+}  // namespace
+
+int32_t tab_order(const Node* n) {
+  int32_t index;
+  if (!tab_index(n, &index)) return 0;
+  return index < 0 ? -1 : index > 32767 ? 32767 : index;
+}
+
 bool is_focusable(const Node* n) {
   if (!n->is_element()) return false;
-  if (n->is_tag("summary")) {   // the first summary of a <details> opens and closes it
-    if (!n->parent || !n->parent->is_tag("details")) return false;
+  if (n->is_tag("summary") && n->parent && n->parent->is_tag("details")) {   // the first summary of a <details> opens and closes it
     for (const Node* c = n->parent->first_child; c; c = c->next)
       if (c->is_tag("summary")) return c == n;
     return false;
@@ -280,7 +303,8 @@ bool is_focusable(const Node* n) {
     const InputType t = input_type(n);
     if (t == InputType::Hidden) return false;
   } else if (!(n->is_tag("button") || n->is_tag("select") || n->is_tag("textarea"))) {
-    return false;
+    int32_t index;
+    return ((n->is_tag("a") || n->is_tag("area")) && has_attribute(n, "href")) || tab_index(n, &index);
   }
   return !is_disabled(n);
 }
@@ -313,7 +337,7 @@ bool is_checked(const Node* n) {
 }
 
 void set_checked(Node* n, bool checked) {
-  n->form_state = static_cast<uint8_t>((n->form_state & ~kFormChecked) | kFormCheckedDirty | (checked ? kFormChecked : 0));
+  n->form_state = static_cast<uint16_t>((n->form_state & ~kFormChecked) | kFormCheckedDirty | (checked ? kFormChecked : 0));
   if (checked && type_is(n, InputType::Radio)) {
     const StringView name = attr(n, "name");
     if (!name.empty()) {
@@ -321,7 +345,7 @@ void set_checked(Node* n, bool checked) {
       const Node* root = owner ? owner : n->owner->root();
       for (Node* d = root->first_child; d; d = next_in_tree(d, root))
         if (d != n && type_is(d, InputType::Radio) && attr(d, "name").equals(name) && form_owner(d) == owner) {
-          d->form_state = static_cast<uint8_t>((d->form_state & ~kFormChecked) | kFormCheckedDirty);
+          d->form_state = static_cast<uint16_t>((d->form_state & ~kFormChecked) | kFormCheckedDirty);
         }
     }
   }
@@ -373,7 +397,7 @@ void set_selected_index(Node* select, int32_t index) {
   select_options(select, &options);
   for (uint64_t i = 0; i < options.count(); ++i) {
     Node* o = options[i];
-    o->form_state = static_cast<uint8_t>((o->form_state & ~kFormChecked) | kFormCheckedDirty | (static_cast<int32_t>(i) == index ? kFormChecked : 0));
+    o->form_state = static_cast<uint16_t>((o->form_state & ~kFormChecked) | kFormCheckedDirty | (static_cast<int32_t>(i) == index ? kFormChecked : 0));
   }
   select->form_state |= kFormValueDirty;
   select->owner->touch();
@@ -508,7 +532,7 @@ void default_value(const Node* n, String* out) {
 }
 
 void reset_control(Node* n) {
-  n->form_state &= static_cast<uint8_t>(kFormFocused);
+  n->form_state &= static_cast<uint16_t>(kFormFocused);
   n->data.clear();
   if (n->is_tag("select")) {
     List<Node*> options(n->owner->allocator());

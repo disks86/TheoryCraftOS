@@ -314,7 +314,7 @@ PageObjects::SvgSlot* PageObjects::find_svg(uint32_t serial) {
 }
 
 // An <svg> of the page: drawn again whenever the document has changed.
-void PageObjects::sync_svg(dom::Document& doc, dom::Node* n) {
+void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles) {
   for (const dom::Node* p = n->parent; p; p = p->parent)
     if (p->is_tag("svg")) return;   // (inside another svg: that one draws it)
   if (!dom::is_connected(n)) return;
@@ -332,7 +332,7 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n) {
   if (uint64_t{w} * h > 4u << 20) return;
   auto bitmap = UniquePointer<CanvasBitmap>::make(allocator_, allocator_, w, h);
   if (!bitmap || !bitmap->valid()) return;
-  draw_svg(n, bitmap.get());
+  draw_svg(n, bitmap.get(), styles);
   slot->bitmap = util::move(bitmap);
   slot->width = w;
   slot->height = h;
@@ -982,7 +982,7 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
 
 // --- The page's side -------------------------------------------------------------------------------------------------------------
 
-void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media) {
+void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles) {
   Lock lock(*this);
   for (uint64_t i = 0; i < images_.count(); ++i) images_[i]->seen = false;
   for (uint64_t i = 0; i < videos_.count(); ++i) videos_[i]->seen = false;
@@ -993,7 +993,7 @@ void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView b
     if (!n || !n->is_element()) continue;
     if (n->is_tag("img")) sync_image(n, env, base, media, nullptr);
     else if (n->is_tag("video") || n->is_tag("audio")) sync_video(n, env, base, media, &video_fetches);
-    else if (n->is_tag("svg")) sync_svg(doc, n);
+    else if (n->is_tag("svg")) sync_svg(doc, n, styles);
   }
   for (uint64_t i = svgs_.count(); i > 0; --i)
     if (!svgs_[i - 1]->seen) svgs_.remove_at(i - 1);

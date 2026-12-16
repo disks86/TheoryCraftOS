@@ -534,7 +534,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
       throw_dom(vm, "InvalidStateError", "This input element accepts a filename, which may only be programmatically set to the empty string.");
       return HostClass::Set::Threw;
     }
-    n->form_state &= static_cast<uint8_t>(~dom::kFormEdited);
+    n->form_state &= static_cast<uint16_t>(~dom::kFormEdited);
     if (n->is_tag("input") && dom::input_type(n) == dom::InputType::File) {
       dom::clear_files(n);
       return HostClass::Set::Handled;
@@ -562,7 +562,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   }
   if (IS("indeterminate")) {
     if (Vm::to_boolean(value)) n->form_state |= dom::kFormIndeterminate;
-    else n->form_state &= static_cast<uint8_t>(~dom::kFormIndeterminate);
+    else n->form_state &= static_cast<uint16_t>(~dom::kFormIndeterminate);
     n->owner->touch();
     return HostClass::Set::Handled;
   }

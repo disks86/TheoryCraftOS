@@ -155,7 +155,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
 
   // --- The page's side
   // Looks through the document for pictures, videos and canvases: fetches what has not been fetched (relative to `base`), opens videos, forgets what is gone.
-  void sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media);
+  void sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles = nullptr);
   struct Event {
     uint32_t serial = 0;
     const char* type = "";
@@ -366,7 +366,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   VideoSlot* ensure_video(uint32_t serial);   // (a script can set the volume or the rate of an element before the page has been drawn: the slot is made then)
   CanvasSlot* find_canvas(uint32_t serial);
   SvgSlot* find_svg(uint32_t serial);
-  void sync_svg(dom::Document& doc, dom::Node* n);
+  void sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles);
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
   int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed);

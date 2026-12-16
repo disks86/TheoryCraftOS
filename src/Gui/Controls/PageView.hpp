@@ -133,6 +133,13 @@ class PageView : public Control {
   // Fires when the page is scrolled (the wheel, the scroll bar, the keys or scroll_to_y()); scroll_y() is where it is now.
   void on_scrolled(Handler handler) { UiGuard lock(this); scroll_handler_ = handler; }
 
+  // --- Boxes on the page that scroll by themselves (PagePicture::scroll_areas)
+  // The wheel over one scrolls it as long as it can go that way (the page then), its scroll bars can be dragged and clicked, and the keys scroll the one that
+  // was clicked last (or the largest, on a page that does not scroll itself). The page has to be drawn again for that: the handler fires, and
+  // take_area_scroll() says which box goes where, in CSS pixels.
+  void on_area_scrolled(Handler handler) { UiGuard lock(this); area_handler_ = handler; }
+  bool take_area_scroll(uint32_t* node, int32_t* x, int32_t* y);
+
   // Who draws the pictures, videos and canvases (nullptr: they are left blank). The painter is asked while the view paints, so it must be taken away
   // (nullptr) before it goes. After a click on an object, clicked_object() is its kind and clicked_local_x() / _y() and clicked_width() / _height() say where
   // in its rectangle.
@@ -182,7 +189,7 @@ class PageView : public Control {
   bool focusable() const override { return true; }
   void layout() override;
   void paint(Painter& painter) override;
-  void on_mouse_wheel(const MouseArgs& args) override { scroll_by(args.wheel > 0 ? -3 : args.wheel < 0 ? 3 : 0); }
+  void on_mouse_wheel(const MouseArgs& args) override;
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs& args) override;
@@ -196,6 +203,16 @@ class PageView : public Control {
   Size default_size() const override { return {320, 200}; }
 
  private:
+  // Scroll areas, in pixels of the picture.
+  int32_t area_bar() const { return paint::kScrollBarThickness * static_cast<int32_t>(picture_zoom()) / 100; }
+  paint::ScrollArea* area_of(uint32_t node);
+  paint::ScrollArea* area_at(int32_t x, int32_t y, bool bar, bool* vertical);   // the innermost one (whose scroll bar is) at a place of the control
+  bool is_in_area(uint32_t node, uint32_t area) const;                            // is that element inside that one?
+  bool move_area(paint::ScrollArea* area, int32_t x, int32_t y);                  // false: it is there already
+  bool scroll_area_by(int32_t x, int32_t y, int32_t pixels);
+  bool area_key(const KeyArgs& args);
+  bool press_area_bar(int32_t x, int32_t y);
+  void drag_area_bar(int32_t x, int32_t y);
   static int32_t to_css(int32_t pixels, uint32_t zoom) { return zoom == 100 ? pixels : static_cast<int32_t>(int64_t{pixels} * 100 / zoom); }
   uint32_t picture_zoom() const { return picture_ ? picture_->zoom : zoom_; }
   int32_t from_css(int32_t y) const {      // (rounded up, so that scroll_y() gives the same again)
@@ -259,6 +276,17 @@ class PageView : public Control {
   uint64_t asked_version_ = 0;
   int32_t asked_scroll_ = 0;
   uint32_t asked_w_ = 0, asked_h_ = 0;
+  List<paint::ScrollArea> areas_;      // the picture's, with where the user has moved them since
+  struct AreaRequest {
+    uint32_t node = 0;
+    int32_t x = 0, y = 0;
+  };
+  List<AreaRequest> area_requests_;
+  Handler area_handler_;
+  uint32_t key_area_ = 0;              // the element whose box the keys scroll (0: none was clicked)
+  uint32_t drag_area_ = 0;             // the one whose scroll bar is held ...
+  bool drag_vertical_ = false;
+  int32_t drag_grab_ = 0;              // ... and how far into the thumb
   UniquePointer<font::FontSet> fonts_;   // the painter's fonts (made with the first picture): the page was measured with another set, on another thread
   bool picture_mode_ = false;
   uint32_t zoom_ = 100;

@@ -713,6 +713,7 @@ add_executable(BOOTX64
   src/Layout/TableFixup.cpp
   src/Layout/Multicol.cpp
   src/Paint/PaintBuilder.cpp
+  src/Paint/Scrolling.cpp
   src/Paint/DisplayPainter.cpp
   src/Paint/HitTest.cpp
   src/Paint/DisplayZoom.cpp

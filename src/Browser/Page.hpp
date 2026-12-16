@@ -158,7 +158,7 @@ class IPageEnvironment : public IObjectEnvironment {
   ~IPageEnvironment() = default;
 };
 
-class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes {
+class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles {
  public:
   static constexpr uint32_t kMaxExternalScripts = 96, kMaxStyleSheets = 32;
   static constexpr uint64_t kMaxScriptBytes = 16u << 20, kMaxStyleSheetBytes = 8u << 20;   // (a big site's script bundle is 10 MB, its style sheet 4: what a fetch may return is capped at 16 MiB by the loader)
@@ -279,6 +279,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void unload();
   // The page was scrolled (by the user or a script): window.scrollY follows, `scroll` fires and intersection observers look again. `y` is in CSS pixels.
   void set_scroll(int32_t y);
+  // The user scrolled a box on the page (PagePicture::scroll_areas) to (x, y), in CSS pixels.
+  void scroll_area_to(uint32_t node, int32_t x, int32_t y);
   // The page is shown to the user (true) or not - its tab is in the background, its window minimized: document.hidden / visibilityState follow, `visibilitychange` fires
   // when that changes, and requestAnimationFrame callbacks wait while it is hidden. Frames of the page follow. May be called before load().
   void set_visible(bool visible);
@@ -333,6 +335,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void close_window() override { env_.close_window(); }
   StringView referrer() override { return referrer_.view(); }
   void scroll_node_into_view(dom::Node* node) override;
+  bool scroll_box(dom::Node* node, ScrollBox* out) override;
+  void scroll_box_to(dom::Node* node, int32_t x, int32_t y) override;
   bool node_rect(dom::Node* node, double* rect8) override;
   int node_clips(dom::Node* node) override;
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
@@ -453,7 +457,15 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   };
 
   bool start_engine();
-  void resolve_scroll_target(const layout::BoxTree& tree);
+  // (ISvgStyles)
+  const StyleSheet& svg_sheet() override { return style_sheet(); }
+  bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
+  void find_scroll_target();
+  void resolve_scroll_target();
+  // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
+  // ran out.
+  bool settle_scrolling(layout::BoxTree& tree);
+  void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
   void fetch_css_images(const paint::DisplayList& list);
   // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if some were looked for: the page is laid out again.
@@ -554,6 +566,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   struct BoxRect {
     double x = 0, y = 0, width = 0, height = 0, content_width = 0, content_height = 0, padding_left = 0, padding_top = 0;
     bool clips = false;   // overflow other than visible
+    bool pieces = false;  // an inline box: what its pieces on the lines cover together
   };
   // The computed style of elements scripts asked for: getComputedStyle walks every ancestor, and each is a pass over all the rules. Kept while the style
   // sheet's rules, the media and the focus are as they were, and until a change could have altered it: an entry is good while its epoch is the document's,
@@ -580,8 +593,20 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void refresh_geometry(bool force = false);
   int32_t scroll_y_ = 0;
   void record_geometry(const layout::BoxTree& tree);
+  void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100);
   void mark_target(dom::Node* target);
   uint32_t target_node_ = 0;   // the element the fragment of the address names (:target)
+  // The boxes on the page that scroll: where each was scrolled to, what the last layout made of them, and the elements that are to hear of it (`scroll`).
+  paint::ScrollOffsets scroll_offsets_;
+  List<paint::ScrollArea> scroll_areas_;
+  List<uint32_t> scrolled_;
+  bool scroll_dirty_ = false;         // one was moved since the last picture ...
+  bool geometry_scrolled_ = false;    // ... and since geometry_ was recorded
+  uint32_t scroll_target_ = 0;        // what the picture being made is to show: the element scrollIntoView() or the fragment names
+  bool scroll_target_top_ = false;    // (the fragment means the top of the page)
+  bool keys_used_ = false;            // the last thing the user did was press a key, not the pointer: the focus is drawn (:focus-visible)
+  bool shows(const dom::Node* n);
+  uint32_t reveal_node_ = 0;          // the control the Tab key went to: shown, if it is not
   uint32_t scroll_node_ = 0;   // an element scrollIntoView() was called on: its place is worked out when the page is drawn
   uint32_t focus_ = 0, open_select_ = 0, invalid_node_ = 0;   // forms: the focused control, the open list, the control a submit stopped at
   struct Message {

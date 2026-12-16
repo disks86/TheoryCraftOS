@@ -5704,6 +5704,197 @@ static void test_page_fonts() {
   CHECK(a.live == 0);
 }
 
+// What a page printed since the last time, and a way to run a script in it later: through an element with id=run (kRunner).
+struct PageTalk {
+  Page& page;
+  size_t told = 0;
+  std::string said() {
+    const std::string all(page.log().data(), page.log().size());
+    const std::string fresh = all.substr(told);
+    told = all.size();
+    return fresh;
+  }
+  std::string run(const char* code) {
+    said();
+    for (uint32_t serial = 1; dom::Node* n = page.document().by_serial(serial); ++serial) {
+      StringView id;
+      if (!n->is_element() || !dom::get_attribute(n, "id", &id) || !id.equals("run")) continue;
+      dom::set_attribute(n, "data-code", code);
+      page.click(serial, 0, 0);
+      break;
+    }
+    return said();
+  }
+};
+static const char kRunner[] = "<i id=run onclick=\"new Function(this.getAttribute('data-code'))()\"></i>";
+
+// Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
+static void test_inner_scrolling_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  auto fill_at = [](const PagePicture& picture, uint32_t argb) {
+    for (uint64_t i = 0; i < picture.list.count(); ++i)
+      if (picture.list.op(i).kind == paint::OpKind::FillRect && picture.list.op(i).color == argb) return picture.list.op(i).rect;
+    return paint::IRect{-1, -1, 0, 0};
+  };
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string(kRunner) + "<style>body{margin:0} #o{height:100px;width:120px;overflow:auto;position:relative} #o div{height:60px} #abs{position:absolute;top:10px;left:0;width:5px;height:5px!important;background:#010203}"
+              "#fix{position:fixed;top:7px;left:200px;width:5px;height:5px!important;background:#040506} #b{background:#0a0b0c} #st{position:sticky;top:0;height:20px!important;background:#070809}"
+              "#h{overflow:hidden;width:50px;height:20px} #h p{margin:0;width:90px;height:20px}</style>"
+              "<div id=o><div id=a></div><div id=st></div><div id=b></div><div id=c></div><div id=abs></div><div id=fix></div></div><div id=h><p></p></div><div id=n>x</div>"
+              "<script>var o = document.getElementById('o'), h = document.getElementById('h'), b = document.getElementById('b');"
+              "o.addEventListener('scroll', function (e) { console.log('scroll', o.scrollTop, e.bubbles); }); document.addEventListener('scroll', function () { console.log('never'); });"
+              "function say() { console.log(o.scrollTop, o.scrollHeight, o.clientHeight, b.getBoundingClientRect().top); }</script>").c_str());
+    PagePicture first(a);
+    CHECK(page.render_picture(&first, fonts));
+    CHECK(first.scroll_areas.count() == 2);
+    const paint::ScrollArea& area = first.scroll_areas[0];
+    CHECK(area.max_y == 100 && area.max_x == 0 && area.has_bar_y() && !area.has_bar_x() && area.view.height == 100 && first.scroll_areas[1].max_x == 40 && !first.scroll_areas[1].has_bar_x());
+    CHECK(fill_at(first, 0xFF0A0B0Cu).y == 80 && fill_at(first, 0xFF010203u).y == 10 && fill_at(first, 0xFF040506u).y == 7);
+    CHECK(talk.run("say(); o.scrollTop = 70; say()") == "0 200 100 80\n70 200 100 10\n");
+    CHECK(page.changed());
+    PagePicture moved(a);
+    CHECK(page.render_picture(&moved, fonts));
+    CHECK(talk.said() == "scroll 70 false\n");
+    CHECK(moved.scroll_areas[0].y == 70 && fill_at(moved, 0xFF0A0B0Cu).y == 10 && fill_at(moved, 0xFF010203u).y == -60 && fill_at(moved, 0xFF040506u).y == 7 && fill_at(moved, 0xFF070809u).y == 0);
+    CHECK(page.render_picture(&moved, fonts) && !page.changed());
+    // past the end, below the start, not a number, objects and pairs, by a step; a box that only hides scrolls for scripts; one that does neither stays
+    CHECK(talk.run("o.scrollTop = 1e9; say(); o.scrollTop = -5; say(); o.scrollTo({top: 30}); say(); o.scrollBy(0, 12); say(); o.scroll(0, 5); say(); o.scrollTop = NaN; say();"
+                          "h.scrollLeft = 25; console.log(h.scrollLeft, h.scrollWidth); document.getElementById('n').scrollTop = 9; console.log(document.getElementById('n').scrollTop)") == "100 200 100 -20\n0 200 100 80\n30 200 100 50\n42 200 100 38\n5 200 100 75\n0 200 100 80\n25 90\n0\n");
+    // the user's: kept in range too; a box whose content became shorter follows it
+    page.scroll_area_to(first.scroll_areas[0].node, 0, 5000);
+    CHECK(talk.run("say(); document.getElementById('c').remove()") == "100 200 100 -20\n");
+    CHECK(page.render_picture(&moved, fonts) && talk.run("say()") == "40 140 100 40\n");
+    talk.run("o.scrollTop = 0; b.scrollIntoView()");
+    CHECK(page.render_picture(&moved, fonts) && moved.scroll_areas[0].y == 40);
+    page.scroll_area_to(999999, 1, 1);
+  }
+  {   // one inside another, and html { overflow } is the window's
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/#deep", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<style>html,body{margin:0;height:100%} html{overflow:auto} .o{height:80px;overflow:auto} .i{height:50px;overflow:scroll;margin-top:60px} p{margin:0;height:70px}</style>"
+              "<div style='height:300px'></div><div class=o><div class=i><p></p><p id=deep></p></div></div>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    CHECK(picture.scroll_areas.count() == 2 && picture.scroll_areas[0].y == 30 && picture.scroll_areas[1].y == 70 && picture.height() == 380);
+    CHECK(page.take_scroll_request() == 330);
+    picture.set_zoom(200);
+    CHECK(picture.scroll_areas[1].y == 140 && picture.scroll_areas[1].max_y == 180 && picture.scroll_areas[1].view.height == 100);
+    const paint::ScrollArea& inner = picture.scroll_areas[1];
+    const paint::IRect track = inner.track(true, 20), thumb = inner.thumb(true, 20);
+    CHECK(thumb.y > track.y && thumb.bottom() < track.bottom() && inner.offset_for_thumb(true, 20, track.y) == 0 && inner.offset_for_thumb(true, 20, track.bottom()) == inner.max_y);
+    const int32_t near = inner.offset_for_thumb(true, 20, thumb.y) - inner.y;
+    CHECK(near >= -8 && near <= 8);
+  }
+}
+static void test_inner_scrolling() {
+  TestAllocator a;
+  test_inner_scrolling_with(a);
+  CHECK(a.live == 0);
+}
+
+// The Tab key steps through links, controls and what has a tabindex; Enter follows a link; the ring is drawn for the keyboard only.
+static void test_keyboard_focus_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string(kRunner) + "<style>.g{display:none} .v{visibility:hidden} #own:focus{outline:none}</style><a id=l1 href=#x>one</a><a id=no>no link</a><div class=g><a id=gone href=#g>g</a></div>"
+            "<span id=hid class=v tabindex=0>v</span><div id=first tabindex=2>2</div><div id=own role=button tabindex=0>b</div><div id=minus tabindex=-1>m</div><button id=dis tabindex=0 disabled>d</button>"
+            "<div id=odd tabindex=x>o</div><button id=last>l</button><div style='height:900px'></div><a id=far href=#f>far</a>"
+            "<script>addEventListener('focusin', function (e) { console.log(e.target.id); }); document.getElementById('l1').addEventListener('click', function (e) { console.log('click'); });"
+            "document.getElementById('own').addEventListener('keydown', function (e) { console.log('key ' + e.key); })</script>").c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts));
+  auto rings = [&] {
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) n += picture.list.op(i).kind == paint::OpKind::Border;
+    return n;
+  };
+  CHECK(rings() == 0);
+  for (int i = 0; i < 2; ++i) CHECK(page.key(Page::FormKey::Tab, 0, 0));
+  CHECK(talk.said() == "first\nl1\n" && page.render_picture(&picture, fonts) && rings() == 1);
+  CHECK(page.key(Page::FormKey::Enter, 0, 0) && page.address().ends_with("#x"));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(page.key(Page::FormKey::Tab, 0, 0));
+    CHECK(page.render_picture(&picture, fonts) && rings() == (i == 0 ? 0u : 1u));
+    if (i == 0) CHECK(!page.key(Page::FormKey::Enter, 0, 0));
+  }
+  CHECK(talk.said() == "click\nown\nkey Enter\nkey Tab\nlast\nfar\n");
+  CHECK(page.take_scroll_request() > 700);
+  CHECK(talk.run("document.getElementById('minus').focus(); console.log(document.activeElement.id, document.getElementById('odd').tabIndex)") == "minus\nminus -1\n");
+  for (uint32_t serial = 1; page.document().by_serial(serial); ++serial) {   // (a press of the pointer on it: the focus, no ring)
+    StringView id;
+    const dom::Node* n = page.document().by_serial(serial);
+    if (n->is_element() && dom::get_attribute(n, "id", &id) && id.equals("first")) page.click(serial, 1, 1);
+  }
+  CHECK(page.render_picture(&picture, fonts) && rings() == 0 && page.has_focus());
+}
+static void test_keyboard_focus() {
+  TestAllocator a;
+  test_keyboard_focus_with(a);
+  CHECK(a.live == 0);
+}
+
+// Style sheets apply to drawings: the page's to those in it, the file's own to a file. Text in a colour with alpha keeps it.
+static void test_styled_svg() {
+  TestAllocator a;
+  MediaEnvironment media;
+  {
+    FakeEnvironment env(a);
+    env.blobs["http://example.com/dot.svg"] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><style type=\"text/css\"><![CDATA[ .st0{fill:#0000ff;} g .st0{fill:#00ff00} ]]></style>"
+                                              "<g><rect class=\"st0\" width=\"20\" height=\"20\"/></g></svg>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<style>:root{--c:#123456} .w{fill:#0000ff;color:#00ffff} .a{fill:#ff0000!important} .v{fill:var(--c)} .n{display:none} .i{fill:inherit} .s{stop-color:#00ff00}</style>"
+              "<div class=w><svg width=40 height=20 style='opacity:.5'><rect width=10 height=20 /><rect class=a style='fill:#00ff00' x=10 width=10 height=20 /><rect class=v fill=red x=20 width=10 height=20 />"
+              "<rect fill=currentColor x=30 width=10 height=20 /><rect class=n width=40 height=20 fill=red /></svg></div>"
+              "<svg width=40 height=20 fill=#ff00ff><rect width=10 height=20 /><g fill=red><rect class=i fill=blue x=10 width=10 height=20 /></g><defs><linearGradient id=g><stop class=s /></linearGradient></defs>"
+              "<rect fill='url(#g)' x=20 width=10 height=20 /></svg><img src=dot.svg>");
+    CHECK(svg_pixel(a, page, 40, 20, 5, 5, 0) == 0xFF0000FFu && svg_pixel(a, page, 40, 20, 15, 5, 0) == 0xFFFF0000u);
+    CHECK(svg_pixel(a, page, 40, 20, 25, 5, 0) == 0xFF123456u && svg_pixel(a, page, 40, 20, 35, 5, 0) == 0xFF00FFFFu);
+    CHECK(svg_pixel(a, page, 40, 20, 5, 5, 1) == 0xFFFF00FFu && svg_pixel(a, page, 40, 20, 15, 5, 1) == 0xFFFF0000u && svg_pixel(a, page, 40, 20, 25, 5, 1) == 0xFF00FF00u);
+    HtmlDocument doc(a);
+    page.render(&doc);
+    const Run* img = find_object(doc, ObjectKind::Image, 0);
+    CHECK(img);
+    Surface32 target(a, 22, 22);
+    graphics::SoftwareRenderer2D renderer(target.surface);
+    page.objects().paint_object(renderer, img->node, ObjectKind::Image, 0, 0, 20, 20, Rect2D{0, 0, 22, 22});
+    CHECK((target.surface.pixels[10 * 22 + 10] & 0xFFFFFF) == 0x00FF00);
+  }
+  {
+    FakeEnvironment env(a);
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, false);
+    page.load("<div style='color:#ff0000'><p style='color:transparent'>a</p><p style='color:rgba(0,0,0,.4)'>b<i style='color:currentcolor'>c</i></p><font color=blue>d</font></div>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    std::string colors;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      char text[16];
+      if (picture.list.op(i).kind != paint::OpKind::Text) continue;
+      snprintf(text, sizeof(text), "%08X ", picture.list.op(i).color);
+      colors += text;
+    }
+    CHECK(colors == "00000000 66000000 66000000 FF0000FF ");
+  }
+  CHECK(a.live == 0);
+}
+
 // A page drawn as pixels: a picture does not change the clip of what is drawn after it, and an svg that only has a shape is as wide as its container.
 static void test_picture_paint() {
   TestAllocator a;
@@ -7977,6 +8168,9 @@ int main(int argc, char** argv) {
   test_inserted_classic_scripts();
   test_images();
   test_page_fonts();
+  test_inner_scrolling();
+  test_keyboard_focus();
+  test_styled_svg();
   test_picture_paint();
   test_canvas_scripts();
   test_webgl();

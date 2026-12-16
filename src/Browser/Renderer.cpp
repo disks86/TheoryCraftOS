@@ -90,11 +90,21 @@ void ua_defaults(const dom::Node* n, Style* s) {
     else if (value.equals_ignore_case("left")) s->align = 0;
   }
   uint32_t color;
-  if (tag_in(n, {"font"}) && dom::get_attribute(n, "color", &value) && parse_css_color(value, &color) && color) s->color = color;
+  if (tag_in(n, {"font"}) && dom::get_attribute(n, "color", &value) && parse_css_color(value, &color) && color) {
+    s->color = s->color_argb = color;
+    s->color_argb_set = true;
+    s->color_text = TextRef();
+  }
   if (tag_in(n, {"body", "html", "table", "tr", "td", "th"}) && dom::get_attribute(n, "bgcolor", &value) && parse_css_color(value, &color)) {
     s->own_background = true;
     s->own_background_color = color;
     s->background_argb = color;
+  }
+  if (n->form_state & dom::kFormFocusRing) {   // (:focus-visible; a page that draws the focus its own way takes this away)
+    s->outline_style = BorderStyle::Solid;
+    s->outline_auto = true;
+    s->outline_width_px100 = 200;
+    s->outline_offset_px100 = 0;
   }
 }
 

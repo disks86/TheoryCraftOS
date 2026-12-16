@@ -471,6 +471,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   mouse_handler_ = {&WebBrowser::on_mouse, this};
   resize_handler_ = {&WebBrowser::on_view_resized, this};
   scroll_handler_ = {&WebBrowser::on_view_scrolled, this};
+  area_handler_ = {&WebBrowser::on_area_scrolled, this};
   timer_handler_ = {&WebBrowser::on_timers, this};
   caret_handler_ = {&WebBrowser::on_caret, this};
   visibility_handler_ = {&WebBrowser::on_visibility, this};
@@ -481,6 +482,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   page_.on_key_pressed(Handler::immediate(&WebBrowser::route_key, this));
   page_.on_resized(Handler::immediate(&WebBrowser::route_resize, this));
   page_.on_scrolled(Handler::immediate(&WebBrowser::route_scroll, this));
+  page_.on_area_scrolled(Handler::immediate(&WebBrowser::route_area_scroll, this));
   page_.on_selection_changed(Handler::immediate(&WebBrowser::on_selection, this));
   page_.set_clock(&uptime_ms_);
 
@@ -1821,6 +1823,16 @@ void WebBrowser::on_node_click(void* self, Control&) {
 
 // The window changed size (or the colour scheme was switched): the page is told the new viewport.
 void WebBrowser::on_view_resized(void* self, Control&) { static_cast<WebBrowser*>(self)->update_media(); }
+
+void WebBrowser::on_area_scrolled(void* self, Control&) {
+  auto* b = static_cast<WebBrowser*>(self);
+  uint32_t node;
+  int32_t x, y;
+  bool any = false;
+  while (b->page_.take_area_scroll(&node, &x, &y))
+    if (b->live_) b->live_->scroll_area_to(node, x, y), any = true;
+  if (any) b->settle();
+}
 
 void WebBrowser::on_view_scrolled(void* self, Control&) {
   auto* b = static_cast<WebBrowser*>(self);
