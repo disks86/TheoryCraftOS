@@ -805,14 +805,14 @@ bool Rasterizer::fill(const Polygons& polygons, bool nonzero, const IRect& clip,
       if (b.y <= clip.y0 || a.y >= clip.y1) continue;
       const double slope = (b.x - a.x) / (b.y - a.y);
       double top = a.y < clip.y0 ? clip.y0 : a.y;
-      int32_t row = static_cast<int32_t>(top) - clip.y0;
+      int32_t row = static_cast<int32_t>(top - clip.y0);   // (from the clip's top, so that what is cut off is never negative)
       if (row < 0) row = 0;
       if (row >= rows) continue;
       if (edges_.count() >= 0xFFFFFFF0u) [[unlikely]] return false;
       if (!edges_.push_back(Edge{a.x, a.y, slope, b.y, dir, buckets_[row]})) [[unlikely]] return false;
       buckets_[row] = static_cast<uint32_t>(edges_.count() - 1);
       min_row = row < min_row ? row : min_row;
-      int32_t last = static_cast<int32_t>(b.y + 1) - clip.y0;
+      int32_t last = static_cast<int32_t>(b.y + 1 - clip.y0);
       last = last >= rows ? rows - 1 : last;
       max_row = last > max_row ? last : max_row;
     }
