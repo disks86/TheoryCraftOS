@@ -645,7 +645,31 @@ add_executable(BOOTX64
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
   src/WordProcessor/PdfExport.cpp
+  src/Document/Pdf/PdfPages.cpp
   src/Document/Pdf/PdfWriter.cpp
+  src/Document/Pdf/Reader/CMap.cpp
+  src/Document/Pdf/Reader/CMapData.cpp
+  src/Document/Pdf/Reader/CffFont.cpp
+  src/Document/Pdf/Reader/FaxDecoder.cpp
+  src/Document/Pdf/Reader/FontNameData.cpp
+  src/Document/Pdf/Reader/FontNames.cpp
+  src/Document/Pdf/Reader/Jbig2Decoder.cpp
+  src/Document/Pdf/Reader/Jpeg2000Decoder.cpp
+  src/Document/Pdf/Reader/PageText.cpp
+  src/Document/Pdf/Reader/PdfCanvas.cpp
+  src/Document/Pdf/Reader/PdfColor.cpp
+  src/Document/Pdf/Reader/PdfContent.cpp
+  src/Document/Pdf/Reader/PdfCrypt.cpp
+  src/Document/Pdf/Reader/PdfDocument.cpp
+  src/Document/Pdf/Reader/PdfFile.cpp
+  src/Document/Pdf/Reader/PdfFilters.cpp
+  src/Document/Pdf/Reader/PdfFont.cpp
+  src/Document/Pdf/Reader/PdfFunction.cpp
+  src/Document/Pdf/Reader/PdfImage.cpp
+  src/Document/Pdf/Reader/PdfObject.cpp
+  src/Document/Pdf/Reader/PdfShading.cpp
+  src/Document/Pdf/Reader/PdfText.cpp
+  src/Document/Pdf/Reader/Type1Font.cpp
   src/Document/Pdf/TrueTypeSubset.cpp
   src/Presentation/Deck.cpp
   src/Presentation/SlidePainter.cpp
@@ -1109,6 +1133,7 @@ add_executable(BOOTX64
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
+  src/Desktop/PdfViewer.cpp
   src/Desktop/Presenter.cpp
   src/Desktop/DatabaseConnectionDialog.cpp
   src/Desktop/DatabaseNavigator.cpp
@@ -1198,6 +1223,7 @@ add_executable(BOOTX64
   src/Gui/Controls/SpreadsheetGrid.cpp
   src/Gui/Controls/PageView.cpp
   src/Gui/Controls/MapView.cpp
+  src/Gui/Controls/PdfView.cpp
   src/Gui/Controls/PageRasterizer.cpp
   src/Gui/Controls/TextEditor.cpp
   src/Gui/Controls/ImageView.cpp

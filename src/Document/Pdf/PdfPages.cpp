@@ -421,7 +421,7 @@ void PdfPages::opened(OpenResult result, bool password) {
         break;
       case OpenResult::NeedsPassword:
         status_.state = State::NeedsPassword;
-        status_.password_refused = password;
+        status_.refusals += password;
         break;
       default:
         status_.state = State::Failed;

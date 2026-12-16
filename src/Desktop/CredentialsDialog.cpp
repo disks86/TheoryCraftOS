@@ -112,9 +112,10 @@ bool CredentialsDialog::show(WindowManager& manager, StringView server, StringVi
   server_.assign(server);
   style_ = style;
   const bool ids = style == Style::UnixIds, change = style == Style::NewPassword;
-  set_title(change ? "Change Password" : "Sign In");
+  const bool document = style == Style::Document;
+  set_title(change ? "Change Password" : document ? "Password" : "Sign In");
   String heading(allocator());
-  format_message(&heading, ids ? "User and group IDs to use on %1." : change ? "The password of %2 on %1 has expired." : "Sign in to %1.", server, user);
+  format_message(&heading, ids ? "User and group IDs to use on %1." : change ? "The password of %2 on %1 has expired." : document ? "\"%1\" is protected by a password." : "Sign in to %1.", server, user);
   heading_.set_text(heading.view());
   set_note(note.empty() && change ? StringView("Type a new password twice.") : note);
   user_label_.set_text(ids ? "User ID:" : change ? "New password:" : "User name:");
@@ -126,7 +127,8 @@ bool CredentialsDialog::show(WindowManager& manager, StringView server, StringVi
   password_label_.set_size(label_w, 0);
   user_.set_password(change);
   password_.set_password(!ids);
-  const bool password_only = style == Style::PasswordOnly;
+  const bool password_only = style == Style::PasswordOnly || document;
+  user_row_.set_visible(!document);
   user_.set_text(change || password_only ? StringView() : ids && user.empty() ? StringView("65534") : user);
   user_.set_enabled(!password_only);
   user_label_.set_enabled(!password_only);

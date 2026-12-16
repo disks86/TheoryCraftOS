@@ -36,6 +36,7 @@
 #include "UiGuide/Maps.inc"
 #include "UiGuide/Bible.inc"
 #include "UiGuide/Knowledge.inc"
+#include "UiGuide/Pdf.inc"
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the report of the checks that failed before it
@@ -54,6 +55,7 @@ int main() {
   ui_guide_maps();
   ui_guide_bible();
   ui_guide_knowledge();
+  ui_guide_pdf();
   if (g_failed) {
     printf("UiGuideTest: %d checks FAILED\n", g_failed);
     return 1;

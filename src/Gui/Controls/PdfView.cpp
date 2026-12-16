@@ -374,10 +374,18 @@ uint32_t PdfView::page_named(StringView name) const {
   return name.parse_uint(&number) && number >= 1 && number <= page_count() ? static_cast<uint32_t>(number - 1) : kNone;
 }
 
+// What is at the top of the view; from the gap above a page, the page.
+PdfView::Spot PdfView::here() const {
+  Spot spot;
+  spot.page = page_at_row(scroll_y_ + kGap);
+  spot.y = static_cast<double>(scroll_y_ - page_top(spot.page)) / units();
+  return spot;
+}
+
 void PdfView::remember() {
   if (page_count() == 0) return;
   if (back_.count() >= kMaxHistory) back_.remove_at(0);
-  (void)back_.push_back(spot_at(kBorder, kBorder));
+  (void)back_.push_back(here());
   forward_.clear();
 }
 
@@ -417,7 +425,7 @@ bool PdfView::return_to(List<Spot>* from, List<Spot>* other) {
   if (from->count() == 0) return false;
   const Spot spot = (*from)[from->count() - 1];
   from->remove_at(from->count() - 1);
-  (void)other->push_back(spot_at(kBorder, kBorder));
+  (void)other->push_back(here());
   show_spot(spot);
   return true;
 }

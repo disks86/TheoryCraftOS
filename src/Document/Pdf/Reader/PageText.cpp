@@ -126,7 +126,7 @@ uint64_t PageText::match(StringView words, uint64_t at) const {
     if (have == kEnd) return 0;
     if (blank(want)) {
       if (!blank(have)) return 0;
-      while (w < words.size() && blank(font::decode_utf8(words, &w_next))) w = w_next;
+      while (w < words.size() && (w_next = w, blank(font::decode_utf8(words, &w_next)))) w = w_next;
       while (at < text.size() && (at_next = at, blank(font::decode_utf8(text, &at_next)))) at = at_next;
       continue;
     }

@@ -159,6 +159,7 @@ class PdfView : public Control {
   void apply_zoom(double percent, int32_t at_row);              // what is at that row of the body stays there
   void update_scroll_bars();
   void ask();                                                   // for the pages that are needed
+  Spot here() const;
   void remember();
   bool return_to(List<Spot>* from, List<Spot>* other);
   void show_spot(const Spot& spot);

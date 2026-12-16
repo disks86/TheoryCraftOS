@@ -488,6 +488,9 @@ bool PdfDocument::action_of(const Dictionary* d, Action* out) {
       Object name = file_.get(a, "F");
       if (name.is_dictionary()) name = file_.get(name.as_dictionary(), "UF", "F");
       out->kind = Action::Kind::File;
+      const Object there = file_.get(a, "D");      // (in the other file, so only its number says which page)
+      const Object page = file_.get(there.as_array(), 0);
+      if (page.is_number() && page.as_int() > 0 && page.as_int() < int64_t{UINT32_MAX}) out->destination.page = static_cast<uint32_t>(page.as_int());
       return append_text_string(name.bytes(), &out->address);
     }
     if (kind.is_name("Named")) {

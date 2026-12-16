@@ -31,12 +31,9 @@ uint64_t find(ConstByteView data, StringView word, uint64_t from) {
   const ConstByteView w = word.bytes();
   if (data.size() < w.size()) return UINT64_MAX;
   const uint64_t last = data.size() - w.size();
-  for (uint64_t i = from; i <= last; ++i) {
-    const void* hit = __builtin_memchr(data.data() + i, w[0], last + 1 - i);
-    if (!hit) return UINT64_MAX;
-    i = static_cast<uint64_t>(static_cast<const uint8_t*>(hit) - data.data());
-    if (data.subview(i, w.size()).equals(w)) return i;
-  }
+  const uint8_t first = w[0];
+  for (uint64_t i = from; i <= last; ++i)
+    if (data[i] == first && data.subview(i, w.size()).equals(w)) return i;
   return UINT64_MAX;
 }
 uint64_t find_last(ConstByteView data, StringView word) {

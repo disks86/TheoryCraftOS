@@ -72,6 +72,7 @@
 #include "Hardware/Monitor/MonitorLayoutStore.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/PdfViewer.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/InstalledApps.hpp"
@@ -119,7 +120,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -278,6 +279,10 @@ class Desktop {
   Presenter* open_presenter(gui::TabFrame* into = nullptr);
   Presenter& presenter() { return presenter_; }
   uint32_t presenter_count() const;
+  // Opens a PDF Viewer window: the first one is pdf_viewer() (when that is closed), further ones are made as needed and go away when closed.
+  PdfViewer* open_pdf_viewer(gui::TabFrame* into = nullptr);
+  PdfViewer& pdf_viewer() { return pdf_viewer_; }
+  uint32_t pdf_viewer_count() const;
   // Opens a terminal window: the first one is terminal() (when that is closed), further ones are made as needed and go away when closed.
   Terminal* open_terminal(gui::TabFrame* into = nullptr);
   Terminal& terminal() { return terminal_; }
@@ -386,6 +391,8 @@ class Desktop {
   void open_computer_manager();
   // Opens a file explorer window: the first one is explorer() (when that is closed), further ones are made as needed and go away when closed.
   FileExplorer* open_explorer(gui::TabFrame* into = nullptr);
+  // Whether open_file() has a program that shows files of that name as what they are.
+  static bool can_show(StringView name);
   // Opens what `path` names the way a double click in a file explorer would: a folder in a file explorer (an open one, else a new one), a
   // picture in Paint, a sound or video in the media player, anything else in a text editor. False if it does not exist.
   bool open_path(StringView path);
@@ -494,6 +501,9 @@ class Desktop {
   static void on_spreadsheet(void* self, gui::Control&);
   static void on_word_processor(void* self, gui::Control&);
   static void on_presenter(void* self, gui::Control&);
+  static void on_pdf_viewer(void* self, gui::Control&);
+  static void on_pdf_web(void* self, gui::Control& sender);
+  static void on_pdf_file(void* self, gui::Control& sender);
   static void on_database_query(void* self, gui::Control&);
   static void on_web_browser(void* self, gui::Control&);
   static bool on_shortcut(void* self, const gui::KeyArgs& args);
@@ -513,8 +523,6 @@ class Desktop {
   static void on_knowledge(void* self, gui::Control&);
   static void on_knowledge_file(void* self, gui::Control&);
   static void on_knowledge_web(void* self, gui::Control&);
-  // Whether open_file() has a program that shows files of that name as what they are.
-  static bool can_show(StringView name);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -593,6 +601,7 @@ class Desktop {
   void setup_spreadsheet(Spreadsheet& sheet);
   void setup_word_processor(WordProcessor& writer);
   void setup_presenter(Presenter& presenter);
+  void setup_pdf_viewer(PdfViewer& viewer);
   void setup_database_query(DatabaseQuery& query);
   void setup_web_browser(WebBrowser& web);
   static void setup_sign_in_browser(void* self, WebBrowser& web);
@@ -614,6 +623,7 @@ class Desktop {
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
   Presenter* presenter_for(StringView path);
+  PdfViewer* pdf_viewer_for(StringView path);
   DatabaseQuery* database_query_for(StringView path);
 
   allocators::IAllocator& allocator_;
@@ -654,6 +664,7 @@ class Desktop {
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
+  PdfViewer pdf_viewer_;
   UniquePointer<DatabaseSources> database_sources_;   // the saved database connections (declared before the windows that use it: it goes after them)
   DatabaseQuery database_query_;
   browser::CookieJar cookie_jar_;   // the web browser's cookies, shared by all its windows
@@ -740,6 +751,7 @@ class Desktop {
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
   List<UniquePointer<Presenter>> extra_presenters_;
+  List<UniquePointer<PdfViewer>> extra_pdfs_;
   List<UniquePointer<DatabaseQuery>> extra_queries_;
   List<UniquePointer<WebBrowser>> extra_browsers_;
   List<UniquePointer<Terminal>> extra_terminals_;

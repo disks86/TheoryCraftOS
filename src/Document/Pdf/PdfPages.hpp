@@ -59,7 +59,7 @@ class PdfPages {
     State state = State::Empty;
     Failure failure = Failure::None;
     filesystem::Status file = filesystem::Status::Ok;   // Failure::File: why
-    bool password_refused = false;                      // NeedsPassword: one was given
+    uint32_t refusals = 0;                              // NeedsPassword: how many were given that were not right
     uint32_t serial = 0;                                // another one for each document
     uint64_t read = 0, size = 0;                        // Reading: bytes
   };
