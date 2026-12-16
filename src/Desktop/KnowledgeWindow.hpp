@@ -211,6 +211,11 @@ class KnowledgeWindow : public gui::Frame {
   static void on_remove_bookmark(void* self, gui::Control&);
   static void on_copy_text(void* self, gui::Control&);
   static void on_dark(void* self, gui::Control&);
+  static void on_copy(void* self, gui::Control&);
+  static void on_find_on_page(void* self, gui::Control&);
+  static void on_zoom_in(void* self, gui::Control&);
+  static void on_zoom_out(void* self, gui::Control&);
+  static void on_zoom_reset(void* self, gui::Control&);
   static void on_find(void* self, gui::Control&);
   static void on_filter(void* self, gui::Control&);
   static void on_row(void* self, gui::Control&);
@@ -229,7 +234,7 @@ class KnowledgeWindow : public gui::Frame {
 
   allocators::IAllocator& allocator_;
   gui::MenuBar menu_;
-  gui::MenuItem *import_item_ = nullptr, *clear_item_ = nullptr, *copy_item_ = nullptr, *dark_item_ = nullptr, *back_item_ = nullptr, *forward_item_ = nullptr, *start_item_ = nullptr, *random_item_ = nullptr,
+  gui::MenuItem *import_item_ = nullptr, *clear_item_ = nullptr, *copy_item_ = nullptr, *copy_selection_item_ = nullptr, *find_on_page_item_ = nullptr, *zoom_in_item_ = nullptr, *zoom_out_item_ = nullptr, *zoom_reset_item_ = nullptr, *page_copy_selection_item_ = nullptr, *dark_item_ = nullptr, *back_item_ = nullptr, *forward_item_ = nullptr, *start_item_ = nullptr, *random_item_ = nullptr,
                 *bookmark_item_ = nullptr, *bookmarks_item_ = nullptr, *remove_item_ = nullptr, *open_item_ = nullptr, *download_item_ = nullptr, *set_item_ = nullptr, *stop_item_ = nullptr, *delete_item_ = nullptr,
                 *refresh_item_ = nullptr, *kiwix_item_ = nullptr, *list_open_item_ = nullptr, *list_download_item_ = nullptr, *list_set_item_ = nullptr, *list_delete_item_ = nullptr, *page_back_item_ = nullptr,
                 *page_forward_item_ = nullptr, *page_bookmark_item_ = nullptr, *page_copy_item_ = nullptr, *results_remove_item_ = nullptr;

@@ -39,6 +39,7 @@
 #include <string>
 #include <vector>
 #include "Allocators/Allocator.hpp"
+#include "Gui/Controls/PageText.hpp"
 #include "Browser/Page.hpp"
 #include "Dom/LegacyEncodings.hpp"
 #include "Browser/CacheStore.hpp"
@@ -599,7 +600,7 @@ struct FakeSocket final : IWebSocket {
   bool opened() const override { return !fail_to_open; }
 };
 
-struct FakeEnvironment final : IPageEnvironment {
+struct FakeEnvironment : IPageEnvironment {
   explicit FakeEnvironment(TestAllocator& a) : local_hub(a), session_hub(a), hub(a), jar(a), caches(a), workers(a) {
     allocator_for_clips = &a;
     workers.set_host(this);
@@ -2044,6 +2045,107 @@ static void test_canvas_scripts() {
   CHECK(canvas_script("ctx.reset(); ctx.fillStyle = 'red'; ctx.fillRect(0, 0, 5, 5); ctx.reset(); console.log(ctx.fillStyle, ctx.getImageData(1, 1, 1, 1).data[3], ctx.isContextLost())") == "#000000 0 false");
   // typed arrays on their own
   CHECK(canvas_script("var u = new Uint8ClampedArray([1, 2, 300, -4, 5.5]); var v = new Uint8Array(3); v[0] = 257; v[1] = -1; console.log(u.join(), v.join(), u.length, u.slice(1, 3).join(), u.indexOf(255)); u.fill(9, 1, 3); u.set([7, 8], 3); console.log(u.join()); var n = 0; u.forEach(function(x) { n += x }); console.log(n)") == "1,2,255,0,6 1,255,0 5 2,255 2 | 1,9,9,7,8 | 34");
+}
+
+// A video that is read while it plays: nothing is fetched whole, also in a frame.
+static void test_page_text();
+static void test_streamed_video() {
+  TestAllocator a;
+  {
+    struct Environment final : FakeEnvironment {
+      using FakeEnvironment::FakeEnvironment;
+      int sources = 0, videos = 0, sounds = 0;
+      UniquePointer<media::IByteSource> open_source(StringView address) override {
+        if (!address.contains("/big.")) return {};
+        ++sources;
+        return UniquePointer<media::MemoryByteSource>::make(*allocator_for_clips);
+      }
+      UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) override { return videos += static_cast<bool>(source), open_video({}); }
+      UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) override { return sounds += static_cast<bool>(source), open_audio({}); }
+    } env(a);
+    env.blobs["http://example.com/small.mp4"] = "movie";
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><video id=v src=big.mp4 width=80 height=60 autoplay></video><audio src=big.ogg controls></audio><video src=small.mp4></video></body></html>");
+    HtmlDocument doc(a);
+    page.render(&doc);
+    CHECK(env.sources == 2 && env.videos == 1 && env.sounds == 1 && env.opened_video == 2 && env.opened_audio == 1);
+    bool fetched_big = false, fetched_small = false;
+    for (const std::string& f : env.fetched) fetched_big = fetched_big || f.find("big") != std::string::npos, fetched_small = fetched_small || f.find("small") != std::string::npos;
+    CHECK(!fetched_big && fetched_small);
+  }
+  CHECK(a.live == 0);
+}
+
+// The text of a drawn page (PageText): how its runs are put together, finding in it, its places, and the same page drawn larger (DisplayList::zoom).
+static void test_page_text() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    media.width = 400, media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<body style='margin:0;font:16px sans-serif'><p>One <b>two</b> <i>three</i><br>four</p><ul><li>Item</li></ul><table><tr><td>A1</td><td>B1</td></tr><tr><td>A2</td><td>B2</td></tr></table>"
+              "<pre>x\n y</pre><p style='width:60px'>wrap these words over lines</p><p style='width:40px;overflow-wrap:break-word'>incomprehensibilities</p><p>Cr\xC3\xA8me <b>Br</b>\xC3\xBBl\xC3\xA9" "e</p>"
+              "<div style='width:50px;height:20px;overflow:hidden'><div style='margin-top:60px'>hidden</div></div><p style='text-shadow:1px 1px red'>Shade</p>"
+              "<div style='transform:translateX(50px);width:100px'>moved</div><p>one TWO</p></body>");
+    PagePicture picture(a), large(a);
+    CHECK(page.render_picture(&picture, fonts) && page.render_picture(&large, fonts));
+    large.set_zoom(200);
+    gui::PageText text(a), twice(a);
+    CHECK(text.build(picture.list) && twice.build(large.list));
+    const StringView wanted = "One two three\nfour\nItem\nA1\tB1\nA2\tB2\nx\n y\nwrap these words over lines\nincomprehensibilities\nCr\xC3\xA8me Br\xC3\xBBl\xC3\xA9" "e\nShade\none TWO\nmoved";      // (what is transformed is painted last)
+    if (text.text() != wanted) printf("%.*s\n", static_cast<int>(text.text().size()), text.text().data());
+    CHECK(text.text() == wanted && twice.text() == wanted);
+    CHECK(large.width() == picture.width() * 2 && large.height() == picture.height() * 2 && large.zoom == 200);
+
+    List<gui::TextRange> found(a);
+    const auto word = [&](uint64_t i) { return i < found.count() ? text.text().substr(found[i].from, found[i].to - found[i].from) : StringView(); };
+    CHECK(text.find("TWO", &found) && found.count() == 2 && word(0) == "two" && word(1) == "TWO");
+    CHECK(text.find("creme  BRULEE", &found) && found.count() == 1 && word(0) == "Cr\xC3\xA8me Br\xC3\xBBl\xC3\xA9" "e");
+    CHECK(text.find("words over", &found) && found.count() == 1 && text.find("a1 b1", &found) && found.count() == 1 && text.find("incomprehensibilities", &found) && found.count() == 1);
+    CHECK(text.find("hidden", &found) && found.empty() && text.find("", &found) && found.empty() && text.find("\xFF\xC3", &found) && text.find(" ", &found) && found.empty());
+
+    // Every character: from its place to the page and back, also in the large one, where everything is twice as far.
+    uint32_t checked = 0;
+    for (uint32_t at = 0; at < text.size();) {
+      const uint32_t next = text.step(at, true, false);
+      paint::IRect area, area2;
+      if (text.area_of(picture.list, fonts, {at, next}, &area) && text.text()[at] != ' ') {
+        uint32_t back = 0;
+        CHECK(text.position_at(picture.list, fonts, area.x + 1, area.y + area.height / 2, &back) && back == at);
+        CHECK(twice.area_of(large.list, fonts, {at, next}, &area2) && area2.x - 2 * area.x <= 3 && 2 * area.x - area2.x <= 3 && area2.width - 2 * area.width <= 3 && 2 * area.width - area2.width <= 3 && area2.y == 2 * area.y);
+        CHECK(twice.position_at(large.list, fonts, 2 * area.x + 3, 2 * area.y + area.height, &back) && back == at);
+        ++checked;
+      }
+      CHECK(next > at && text.step(next, false, false) == at);
+      at = next;
+    }
+    CHECK(checked > 80);
+    // The letters are as wide as the place that was made for them.
+    for (uint64_t i = 0; i < large.list.count(); ++i) {
+      const paint::Op& op = large.list.op(i);
+      if (op.kind != paint::OpKind::Text || op.node == 0) continue;
+      const paint::FontSpec& spec = large.list.font_spec(op.font);
+      font::FontQuery q;
+      q.families = spec.families.view(), q.weight = spec.weight, q.style = spec.style, q.stretch = spec.stretch, q.size = spec.size, q.default_generic = spec.default_generic;
+      const int32_t width = fonts.measure(fonts.match(q), large.list.text(op)) / 64;
+      CHECK(width - op.rect.width <= 3 && op.rect.width - width <= 3);
+    }
+    const gui::TextRange two = text.word_at(5);
+    CHECK(text.text().substr(two.from, two.to - two.from) == "two " && text.word_at(text.size()).to == text.size());
+    CHECK(text.step(0, true, true) == 4 && text.step(4, false, true) == 0 && text.step(0, false, true) == 0 && text.step(text.size(), true, true) == text.size());
+    uint32_t place = 0;
+    CHECK(text.position_at(picture.list, fonts, -1000, -1000, &place) && place == 0 && text.position_at(picture.list, fonts, 100000, 100000, &place) && text.text().substr(place - 3, 3) == "TWO");
+
+    // Nothing but pictures, and memory that runs out.
+    PagePicture blank(a);
+    gui::PageText none(a);
+    CHECK(none.build(blank.list) && none.text().empty() && !none.position_at(blank.list, fonts, 0, 0, &place) && none.word_at(3).empty() && none.find("x", &found) && found.empty());
+  }
+  CHECK(a.live == 0);
 }
 
 static void test_video() {
@@ -7697,6 +7799,8 @@ int main(int argc, char** argv) {
   test_webgl_pbo();
   test_webgl_compressed();
   test_webgl_bptc_astc();
+  test_page_text();
+  test_streamed_video();
   test_video();
   test_audio();
   test_media_api();

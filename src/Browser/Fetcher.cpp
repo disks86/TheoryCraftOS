@@ -294,6 +294,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     preflight.url = target_text.view();
     preflight.headers = headers.view();
     preflight.timeout_ms = opt.timeout_ms;
+    preflight.initiator = page_origin.view();
     NetResponse answer(allocator);
     if (!loader.exchange(preflight, &answer)) [[unlikely]] return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
     StringView allow_origin, allow_credentials, allow_methods, allow_headers;
@@ -386,6 +387,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     request.headers = headers.view();
     request.body = keep_body ? body : ConstByteView();
     request.timeout_ms = opt.timeout_ms;
+    if (!navigate) request.initiator = opt.initiator.empty() ? page_origin.view() : opt.initiator;
     NetResponse answer(allocator);
     if (!loader.exchange(request, &answer)) [[unlikely]] return fail(answer.error.empty() ? "Failed to fetch" : answer.error.c_str());
 

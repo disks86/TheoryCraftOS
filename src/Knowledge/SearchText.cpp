@@ -167,12 +167,6 @@ bool split_words(StringView folded, allocators::IAllocator& allocator, List<Stri
   return true;
 }
 
-bool is_english(StringView language) {
-  const uint64_t end = language.find(',');
-  const StringView first = (end == StringView::npos ? language : language.first(end)).trimmed();
-  return first.equals_ignore_case("en") || first.equals_ignore_case("eng") || first.equals_ignore_case("english") || (first.size() > 2 && first.first(2).equals_ignore_case("en") && (first[2] == '-' || first[2] == '_'));
-}
-
 // ---- Porter2 ----------------------------------------------------------------------------------------------------------------------------------------
 
 namespace {

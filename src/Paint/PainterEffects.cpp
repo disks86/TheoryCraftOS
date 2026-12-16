@@ -1053,6 +1053,10 @@ void DisplayPainter::draw_image_layer(graphics::IRenderer2D& r, const DisplayLis
   if (clip.empty() || origin.empty()) return;
   int32_t nw = 0, nh = 0;
   const bool known = objects_->background_image_size(url, &nw, &nh) && nw > 0 && nh > 0;
+  if (known && d.scale != 1.0f) {
+    nw = iround(static_cast<float>(nw) * d.scale), nh = iround(static_cast<float>(nh) * d.scale);
+    nw = nw < 1 ? 1 : nw, nh = nh < 1 ? 1 : nh;
+  }
   if (!known && !(d.size_mode == ImageLayerData::Explicit && d.size_w >= 0 && d.size_h >= 0)) return;
   // the size of one tile
   int32_t tw = nw, th = nh;

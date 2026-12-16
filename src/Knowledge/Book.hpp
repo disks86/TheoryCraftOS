@@ -18,6 +18,7 @@
 
 // One library that is open for reading: the archive, its search indexes and what it says about itself.
 #pragma once
+#include "Knowledge/SearchText.hpp"
 #include "Knowledge/XapianIndex.hpp"
 #include "Knowledge/ZimArchive.hpp"
 #include "ObjectContainer/List.hpp"
@@ -45,7 +46,8 @@ class Book {
   ZimArchive& archive() { return archive_; }
   XapianIndex* text_index() { return text_.get(); }        // null: it has none, or one this system cannot read
   XapianIndex* title_index() { return titles_.get(); }
-  bool english() const { return english_; }
+  // How the words of the text index were shortened. None: in a way that is not known here.
+  Stemming stemming() const { return stemming_; }
   // Words the text index leaves out because they are everywhere ("the").
   bool is_stop_word(StringView folded) const;
 
@@ -55,7 +57,7 @@ class Book {
 
   String name_, title_, description_, language_, date_, creator_, host_;
   List<String> stop_words_;      // sorted
-  bool english_ = false;
+  Stemming stemming_ = Stemming::None;
   ZimArchive archive_;
   UniquePointer<XapianIndex> text_, titles_;      // (read the archive: gone before it is)
 };

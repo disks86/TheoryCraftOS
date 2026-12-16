@@ -18,6 +18,7 @@
 
 #include "Knowledge/ArchivePages.hpp"
 #include "Browser/WebUrl.hpp"
+#include "Utility/Move.hpp"
 
 namespace knowledge {
 
@@ -61,6 +62,22 @@ bool answer(uint32_t status, StringView reason, browser::NetResponse* r) {
   r->body.clear();
   return r->reason.assign(reason);
 }
+
+// The content of an entry, read from the archive when it is asked for. It keeps the library open.
+class EntryByteSource final : public media::IByteSource {
+ public:
+  EntryByteSource(SharedPointer<Book> book, const ZimRange& place) : book_(util::move(book)), place_(place) {}
+  uint64_t size() const override { return place_.length; }
+  uint64_t read(uint64_t offset, ByteView out) override {
+    if (offset >= place_.length) return 0;
+    const ByteView wanted = out.at_most(place_.length - offset);
+    return book_->archive().read_file(place_.offset + offset, wanted) ? wanted.size() : 0;
+  }
+
+ private:
+  SharedPointer<Book> book_;
+  ZimRange place_;
+};
 
 }  // namespace
 
@@ -132,6 +149,25 @@ PageKind classify(IBookShelf& shelf, allocators::IAllocator& allocator, StringVi
   return type.starts_with("image/") ? PageKind::Picture : PageKind::Document;
 }
 
+bool ArchivePages::is_allowed(const browser::NetRequest& request, const ArchiveAddress& address) const {
+  if (request.initiator.empty()) return true;
+  ArchiveAddress page(allocator_);
+  return parse_address(request.initiator, &page) && page.host == address.host;
+}
+
+UniquePointer<media::IByteSource> ArchivePages::open_source(const browser::NetRequest& request) {
+  UniquePointer<media::IByteSource> none;
+  ArchiveAddress address(allocator_);
+  if (!parse_address(request.url, &address) || address.picture || !is_allowed(request, address)) return none;
+  SharedPointer<Book> book = shelf_.book_by_host(address.host);
+  if (!book) return none;
+  ZimEntry entry(allocator_);
+  ZimRange place;
+  // (What is compressed in the archive is small, and fetched whole.)
+  if (find_entry(*book, address, /*resolved=*/true, &entry) != ZimResult::Ok || book->archive().place_of(entry, &place) != ZimResult::Ok) return none;
+  return UniquePointer<EntryByteSource>::make(allocator_, util::move(book), place);
+}
+
 bool ArchivePages::exchange(const browser::NetRequest& request, browser::NetResponse* r) {
   ArchiveAddress address(allocator_);
   r->headers.clear();
@@ -143,6 +179,7 @@ bool ArchivePages::exchange(const browser::NetRequest& request, browser::NetResp
   }
   if (!request.method.equals("GET") && !request.method.equals("HEAD")) return answer(405, "Method Not Allowed", r) && r->headers.assign("Content-Type: text/plain\r\n");
   const SharedPointer<Book> book = shelf_.book_by_host(address.host);
+  if (!is_allowed(request, address)) return answer(403, "Forbidden", r) && r->headers.assign("Content-Type: text/plain\r\n");
   if (!book) return answer(410, "Gone", r) && message_page("The library is not here any more", "It was deleted or replaced by a newer version. Choose another library or search again.", r);
 
   ZimArchive& archive = book->archive();

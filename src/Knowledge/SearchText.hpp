@@ -39,7 +39,11 @@ constexpr uint64_t kMaxWordBytes = 64;      // longer ones are not in an index
 // (https://snowballstem.org/algorithms/english/stemmer.html). `word` is in small letters. Replaces *out. False if memory ran out.
 [[nodiscard]] bool stem_english(StringView word, String* out);
 
-// Whether the language of an archive ("en", "eng", "eng,fra", "en_US") is one that stem_english() is for.
-bool is_english(StringView language);
+// The languages whose words can be brought to their stems (Stemmers.cpp).
+enum class Stemming : uint8_t { None, English, French, German, Spanish, Portuguese, Italian, Dutch, Swedish, Norwegian, Danish, Russian };
+// The one for the language of an archive ("fr", "fra", "en_US"; of "eng,fra" the first).
+Stemming stemming_of(StringView language);
+// The stem of a folded word; None: the word itself. Replaces *out. False if memory ran out.
+[[nodiscard]] bool stem_word(Stemming language, StringView word, String* out);
 
 }  // namespace knowledge

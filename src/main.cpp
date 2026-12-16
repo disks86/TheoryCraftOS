@@ -3931,7 +3931,27 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         say("found: ", first), say("excerpt: ", w.excerpt()), say("status: ", w.status());
         passed = first.view().contains("aracetamol") && w.excerpt().contains("aracetamol") && shows("aracetamol") && w.reader().script_errors() == 0 && passed;
         if (w.reader().script_errors()) say("scripts: ", w.reader().script_log());
-        return passed;
+        // Words as they stand, and on the page: larger, with every place of a word marked.
+        (void)w.search_box().set_text("\"every 4 to 6 hours\"");
+        if (!w.search() || !wait(60)) return say("no phrase search"), false;
+        kernel::sleep_ms(2000);
+        if (!wait(60)) return say("the page with the phrase did not open"), false;
+        say("phrase: ", w.excerpt()), say("status: ", w.status());
+        passed = w.excerpt().contains("every 4 to 6 hours") && passed;
+        w.reader().set_zoom(150);
+        kernel::sleep_ms(3000);
+        String picked(*allocator), places(*allocator);
+        bool marked = false;
+        {
+          gui::UiGuard lock(&w.reader());
+          gui::PageView& page = w.reader().page();
+          w.reader().show_find();
+          (void)w.reader().find_bar().box().set_text("hours");
+          marked = page.find_count() > 0 && page.picture() && page.picture()->zoom == 150 && page.selected_text(&picked) && picked.view().equals_ignore_case("hours");
+          (void)places.append_uint(page.find_count());
+        }
+        say("on the page: ", places, marked ? " places" : " places, but not marked");
+        return passed && marked;
       }
       static void main(void* argument) {
         KnowledgeSelfTest& t = *static_cast<KnowledgeSelfTest*>(argument);

@@ -917,7 +917,12 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
     queue(n->serial, "error");
     return;
   }
-  auto bytes = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+  // A loader that can read from where the file is does so while it plays; else the file is fetched whole.
+  const bool inside = absolute.view().starts_with("data:") || absolute.view().starts_with("blob:");
+  UniquePointer<media::IByteSource> source = inside ? UniquePointer<media::IByteSource>() : env.open_source(absolute.view());
+  const bool streamed = static_cast<bool>(source);
+  if (streamed) slot->clip = slot->audio ? env.open_audio_source(util::move(source)) : env.open_video_source(util::move(source));
+  auto bytes = streamed ? UniquePointer<ByteBuffer>() : UniquePointer<ByteBuffer>::make(allocator_, allocator_);
   bool got = false;
   if (bytes) {
     if (absolute.view().starts_with("data:")) {
@@ -952,7 +957,7 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
     release_view(allocator_, slot->picture);
     slot->picture = allocate_view<uint32_t>(allocator_, uint64_t{slot->clip->width() ? slot->clip->width() : 1} * (slot->clip->height() ? slot->clip->height() : 1));
   }
-  // (the whole file is in memory: it is buffered from the start, and nothing is left to wait for)
+  // (the whole file is in memory, or on this machine: it is buffered from the start, and nothing is left to wait for)
   queue(n->serial, "loadstart");
   if (slot->clip->duration_us() > 0) queue(n->serial, "durationchange");
   queue(n->serial, "loadedmetadata");

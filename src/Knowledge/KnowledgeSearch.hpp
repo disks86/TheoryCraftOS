@@ -22,6 +22,9 @@
 // Pages whose title is what was asked for come first, then titles that begin with it, then titles with all the words (the last word may be unfinished); behind
 // them the pages with all the words in their text, the best first (BM25, with the numbers of all libraries taken together). When no page has all the words, the
 // ones with some of them are shown.
+//
+// Words in quotation marks have to be on the page as they are written, one behind the other. The indexes do not say where in a text a word is, so the pages that have
+// all the words are read, the best first and not more than kMaxPhrasePages of a library.
 #pragma once
 #include <stdint.h>
 #include "Knowledge/Book.hpp"
@@ -51,13 +54,19 @@ struct Stop {
 struct SearchOutcome {
   bool ended = true;             // false: stopped, or memory ran out; what was found so far is in the list
   bool some_words = false;       // no page has all the words: the ones from the texts have some of them
+  bool more_unread = false;      // there are more pages that may have the words in quotation marks
   uint64_t text_matches = 0;     // how many pages have the words in their text (more than are listed, perhaps)
 };
 
+constexpr uint32_t kMaxPhrasePages = 400;
 constexpr uint32_t kMaxTitleHits = 60, kMaxQueryWords = 16;
 
 // Replaces *hits with at most `limit` pages. `titles_only` is for completing what is being typed.
 SearchOutcome search(ArrayView<const SharedPointer<Book>> books, allocators::IAllocator& allocator, StringView query, uint32_t limit, bool titles_only, Stop stop, List<Hit>* hits);
+
+// The parts of a query in quotation marks, each as its words with a blank before and behind every one (" running water "; the last has none behind it when the quotation
+// is still open), and the query without the marks. False if memory ran out.
+[[nodiscard]] bool take_phrases(StringView query, allocators::IAllocator& allocator, List<String>* phrases, String* plain);
 
 // A few lines of a page around the first place that has words of the query, as plain text on one line; its beginning if no place has. Empty for what is no page.
 [[nodiscard]] bool make_excerpt(Book& book, uint32_t page, StringView query, uint32_t max_characters, String* out);

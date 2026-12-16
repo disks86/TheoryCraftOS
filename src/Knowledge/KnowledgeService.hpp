@@ -50,6 +50,7 @@ struct KnowledgeStatus {
   bool searching = false;                // for words in the libraries
   bool asking = false;                   // the Kiwix library
   bool some_words = false;               // no page has all the words that were looked for
+  bool more_unread = false;              // more pages may have the words in quotation marks than were read
   uint64_t text_matches = 0;             // how many pages have them
   // These go up with every change of the libraries here, the offers, the pages found, and the bookmarks.
   uint32_t books_serial = 0, offers_serial = 0, found_serial = 0, bookmarks_serial = 0;
@@ -148,6 +149,9 @@ class KnowledgeService final : public IBookShelf {
   // Dark pages, and the library that was chosen last.
   bool dark() const;
   void set_dark(bool dark);
+  // How large the pages are shown, in percent.
+  uint32_t zoom() const;
+  void set_zoom(uint32_t percent);
 
  private:
   struct Job {
@@ -203,6 +207,7 @@ class KnowledgeService final : public IBookShelf {
   FoundPages found_;
   Bookmarks bookmarks_;
   bool dark_ = false;
+  uint32_t zoom_ = 100;
   List<UniquePointer<Job>> jobs_;
   List<String> removals_;
   String wanted_, wanted_file_;     // to be looked for

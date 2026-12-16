@@ -714,6 +714,7 @@ add_executable(BOOTX64
   src/Paint/PaintBuilder.cpp
   src/Paint/DisplayPainter.cpp
   src/Paint/HitTest.cpp
+  src/Paint/DisplayZoom.cpp
   src/Paint/Raster.cpp
   src/Paint/PainterEffects.cpp
   src/Browser/Url.cpp
@@ -1057,6 +1058,7 @@ add_executable(BOOTX64
   src/Knowledge/KnowledgeService.cpp
   src/Knowledge/KnowledgeStore.cpp
   src/Knowledge/SearchText.cpp
+  src/Knowledge/Stemmers.cpp
   src/Knowledge/XapianIndex.cpp
   src/Knowledge/ZimArchive.cpp
   src/Desktop/MapsWindow.cpp
@@ -1141,6 +1143,7 @@ add_executable(BOOTX64
   src/Desktop/DatabaseQueryPage.cpp
   src/Desktop/DatabaseSources.cpp
   src/Desktop/WebBrowser.cpp
+  src/Desktop/PageFindBar.cpp
   src/Desktop/WebNotifications.cpp
   src/Desktop/ThunderboltPrompts.cpp
   src/Desktop/WebAudio.cpp
@@ -1222,6 +1225,7 @@ add_executable(BOOTX64
   src/Gui/Controls/BreadcrumbBar.cpp
   src/Gui/Controls/SpreadsheetGrid.cpp
   src/Gui/Controls/PageView.cpp
+  src/Gui/Controls/PageText.cpp
   src/Gui/Controls/MapView.cpp
   src/Gui/Controls/PdfView.cpp
   src/Gui/Controls/PageRasterizer.cpp

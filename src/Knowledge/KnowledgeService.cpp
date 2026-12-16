@@ -145,7 +145,7 @@ bool KnowledgeService::status(KnowledgeStatus* out) const {
   out->phase = progress_[0].current_phase(), out->done = progress_[0].bytes_done(), out->total = progress_[0].bytes_total(), out->speed = progress_[0].speed();
   out->waiting = 0;
   for (const UniquePointer<Job>& j : jobs_.view()) out->waiting += j->kind == Job::Kind::Book || j->kind == Job::Kind::Import;
-  out->failed = s.failed, out->searching = s.searching, out->asking = s.asking, out->some_words = s.some_words, out->text_matches = s.text_matches;
+  out->failed = s.failed, out->searching = s.searching, out->asking = s.asking, out->some_words = s.some_words, out->more_unread = s.more_unread, out->text_matches = s.text_matches;
   out->books_serial = s.books_serial, out->offers_serial = s.offers_serial, out->found_serial = s.found_serial, out->bookmarks_serial = s.bookmarks_serial;
   return out->job.assign(s.job) && out->job_file.assign(s.job_file) && out->result.assign(s.result) && out->detail.assign(s.detail);
 }
@@ -237,6 +237,8 @@ void KnowledgeService::load_settings() {
   const ai::Value& list = v.get("bookmarks");
   kernel::ScopedMutex guard(lock_);
   dark_ = v.get("dark").as_bool();
+  const int64_t zoom = v.get("zoom").as_int(100);
+  zoom_ = zoom >= 10 && zoom <= 1000 ? static_cast<uint32_t>(zoom) : 100;
   for (uint64_t i = 0; i < list.size() && list.is_array() && bookmarks_.count() < kMaxBookmarks; ++i) {
     const ai::Value& one = list.at(i);
     ArchiveAddress address(allocator_);
@@ -259,7 +261,7 @@ bool KnowledgeService::save_settings() const {
       ai::Value entry = ai::Value::object(allocator_);
       if (!entry.set_text("title", b->title) || !entry.set_text("library", b->library) || !entry.set_text("offer", b->offer) || !entry.set_text("address", b->address) || !list.push(entry)) [[unlikely]] return false;
     }
-    if (!v.set("dark", ai::Value::boolean(dark_))) [[unlikely]] return false;
+    if (!v.set("dark", ai::Value::boolean(dark_)) || !v.set("zoom", ai::Value::integer(zoom_))) [[unlikely]] return false;
   }
   filesystem::IFileSystem& files = *host_.files;
   if (!v.set("bookmarks", list) || !ai::write_json(v, ai::JsonStyle{2, false}, &text) || !shared::make_folders(files, layout::kKnowledgeFolder)) [[unlikely]] return false;
@@ -333,6 +335,20 @@ void KnowledgeService::set_dark(bool dark) {
     kernel::ScopedMutex guard(lock_);
     if (dark_ == dark) return;
     dark_ = dark;
+  }
+  (void)save_settings();
+}
+
+uint32_t KnowledgeService::zoom() const {
+  kernel::ScopedMutex guard(lock_);
+  return zoom_;
+}
+
+void KnowledgeService::set_zoom(uint32_t percent) {
+  {
+    kernel::ScopedMutex guard(lock_);
+    if (zoom_ == percent) return;
+    zoom_ = percent;
   }
   (void)save_settings();
 }
@@ -750,7 +766,7 @@ void KnowledgeService::search_now(StringView words, StringView file) {
     if (stopped(&stop_search_) && search_wanted_) return;      // (another one is wanted already)
     move_all(&found, &found_);
     status_.searching = search_wanted_;
-    status_.some_words = outcome.some_words, status_.text_matches = outcome.text_matches;
+    status_.some_words = outcome.some_words, status_.more_unread = outcome.more_unread, status_.text_matches = outcome.text_matches;
     ++status_.found_serial;
   }
   tell();

@@ -78,6 +78,13 @@ enum class LineStyle : uint8_t { None, Hidden, Dotted, Dashed, Solid, Double, Gr
 constexpr uint8_t kDecorationUnderline = 1, kDecorationStrike = 2, kDecorationOverline = 4;
 enum class DecorationStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
 
+// How a run of text follows the one before it (for reading the page as text).
+enum class TextJoint : uint8_t {
+  Break,       // on a line of its own, or in another block
+  Space,       // a space is between them: the line was full, or the space is not drawn
+  Same,        // nothing is
+};
+
 // A 2D affine matrix: (x, y) goes to (a x + c y + e, b x + d y + f).
 struct Affine {
   double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
@@ -161,6 +168,7 @@ struct ImageLayerData {
   float size_w = -1, size_h = -1;        // Explicit: pixels, negative for auto
   int32_t pos_x_percent_x100 = 0, pos_x_px100 = 0, pos_y_percent_x100 = 0, pos_y_px100 = 0;
   uint8_t repeat_x = 0, repeat_y = 0;    // 0 repeat, 1 space, 2 round, 3 no-repeat
+  float scale = 1;                       // the size of one pixel of the picture where its own size counts (DisplayList::zoom)
 };
 
 struct Op {
@@ -195,6 +203,8 @@ struct Op {
 
   // Object
   uint8_t object_kind = 0;               // browser::ObjectKind
+
+  TextJoint joint = TextJoint::Break;    // Text
 };
 
 // A gradient fill ready to draw: a line (linear), an ellipse (radial) or a sweep around a point (conic) in page coordinates, and the stops. Stop offsets
@@ -284,6 +294,9 @@ class DisplayList {
     height_ = height;
   }
   void set_background(uint32_t color) { background_ = color; }
+
+  // Makes everything `percent` / 100 times as large (100: nothing changes): the page is drawn with letters of that size, not as a blown up picture.
+  void zoom(uint32_t percent);
 
   uint64_t font_count() const { return fonts_.count(); }
   const FontSpec& font_spec(uint32_t index) const { return fonts_[index]; }
