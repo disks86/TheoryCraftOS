@@ -272,14 +272,20 @@ class Kvm:
         self.call("POST", "/hid/print", {"limit": 0}, body=text.encode(), headers={"Content-Type": "text/plain"}, timeout=120)
 
     def atx(self):
-        """The state of the power board; None if the KVM has none."""
-        try:
-            state = self.call("GET", "/atx")
-        except KvmError as e:
-            if e.status:
-                return None
-            raise
-        return state if state.get("enabled") else None
+        """The state of the power board; None if the KVM has none. GLKVM now and then says that of a board that is there (it was slow to answer), so a
+        "no" counts only when it is said several times."""
+        for attempt in range(4):
+            if attempt:
+                time.sleep(1)
+            try:
+                state = self.call("GET", "/atx")
+            except KvmError as e:
+                if e.status:
+                    return None
+                raise
+            if state.get("enabled"):
+                return state
+        return None
 
     @staticmethod
     def is_on(atx):
