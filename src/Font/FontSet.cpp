@@ -29,9 +29,11 @@ constexpr StringView kMonoName = "TCOS Mono";
 constexpr StringView kFallbackName = "TCOS Fallback";
 constexpr StringView kScriptureName = "TCOS Scripture";
 constexpr StringView kSymbolsName = "TCOS Symbols";
+constexpr StringView kArabicName = "TCOS Arabic";
 constexpr uint32_t kFallbackInstance = 0xFFFFFFFFu;
 constexpr uint32_t kSpecialFaceKey = 0x3FFFFE;  // glyph cache face ids of the console font (+1: the tofu box)
 constexpr uint32_t kMaxFamilies = 16;
+constexpr uint32_t kGsubTag = 0x47535542;  // "GSUB"
 
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
 
@@ -251,7 +253,8 @@ uint64_t g_next_serial = 0;   // (sets are made one at a time, at start-up of a 
 }
 
 FontSet::FontSet(allocators::IAllocator& allocator, GlyphCacheLimits cache_limits)
-    : serial_(++g_next_serial), allocator_(allocator), faces_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator) {}
+    : serial_(++g_next_serial), allocator_(allocator), faces_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator),
+      complex_(allocator) {}
 
 bool FontSet::add_face(UniquePointer<Face>&& face) {
   if (!face || faces_.count() >= kMaxFaces) return false;
@@ -283,6 +286,7 @@ bool FontSet::add_bundled_fonts() {
   add_bundled_family(bundled_fallback_faces());
   add_bundled_family(bundled_scripture_faces());
   add_bundled_family(bundled_symbols_faces());
+  add_bundled_family(bundled_arabic_faces());
   return faces_.count() != 0;
 }
 
@@ -293,6 +297,7 @@ bool FontSet::add_web_font(const WebFontDescriptor& d, ConstByteView data, uint3
   const uint64_t room = kMaxWebFontBytes - web_font_bytes_;
   if (!font_to_sfnt(data, &loaded->storage, room < kMaxSingleFontBytes ? room : kMaxSingleFontBytes)) return false;
   if (!loaded->font.parse(loaded->storage.view())) return false;
+  loaded->forms.parse(loaded->font.table(kGsubTag));
   UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
   if (!face || !face->family.assign(d.family)) [[unlikely]] return false;
   const FaceMetrics& fm = loaded->font.metrics();
@@ -319,6 +324,7 @@ TrueTypeFont* FontSet::load(uint32_t face_id) {
       f.broken = true;
       return nullptr;
     }
+    loaded->forms.parse(loaded->font.table(kGsubTag));
     f.loaded = static_cast<UniquePointer<LoadedFont>&&>(loaded);
   }
   return &f.loaded->font;
@@ -409,6 +415,7 @@ void FontSet::rebuild_groups(Instance& instance) {
   append_family_faces(instance, kFallbackName);
   append_family_faces(instance, kScriptureName);
   append_family_faces(instance, kSymbolsName);
+  append_family_faces(instance, kArabicName);
   instance.ascii_face.clear();
   instance.ascii_glyph.clear();
   for (uint32_t i = 0; i < 128; ++i) {

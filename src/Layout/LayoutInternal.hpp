@@ -44,15 +44,46 @@ struct MarginPair {
 struct Token {
   enum class Type : uint8_t { Word, Space, Open, Close, Atomic, Break, Float, Abs };
   Type type = Type::Word;
+  uint8_t vertical_align = 0;        // the vertical-align of the nearest inline box that sets one (0 baseline, 1 top, 2 middle, 3 bottom)
+  uint8_t level = 0, base_level = 0; // the level of the bidirectional algorithm, and that of the paragraph (odd: right to left; InlineBidi.cpp)
   BoxId box = kNoBox;
   uint32_t offset = 0, length = 0;   // Word and Space: the part of the box's (collapsed) text
   LayoutUnit width;                  // Word and Space: its advance; Open and Close: the left or right edge of the inline box; Atomic: the margin box (Float: 0)
-  bool break_after = false;          // Word: a line may end after it (after a hyphen, in text that may be broken anywhere)
-  bool unseen = false;               // Word: a zero width space: only a place to end the line at, nothing is drawn for it
-  bool hidden = false;               // a space that collapsed away at the start or end of a line
-  bool no_break = false;             // white-space nowrap or pre: a line may not end after it
-  uint8_t vertical_align = 0;        // the vertical-align of the nearest inline box that sets one (0 baseline, 1 top, 2 middle, 3 bottom)
   LayoutUnit raise;                  // how far above its place there it is put (sub, super and lengths; below: negative)
+  bool break_after : 1 = false;      // Word: a line may end after it (after a hyphen, in text that may be broken anywhere)
+  bool unseen : 1 = false;           // Word: a zero width space: only a place to end the line at, nothing is drawn for it
+  bool hidden : 1 = false;           // a space that collapsed away at the start or end of a line
+  bool no_break : 1 = false;         // white-space nowrap or pre: a line may not end after it
+  bool tab : 1 = false;              // Word: the spaces a preserved tab became
+  bool spaces : 1 = false;           // Word: nothing but preserved spaces
+  // Only in content with text that runs from right to left (InlineBidi.cpp):
+  bool glued : 1 = false;            // Word: the next token is the same word's
+  bool join_before : 1 = false;      // Word: its letters are joined to the text before it
+  bool join_after : 1 = false;       // ... and to the text after it
+  TextRun run() const { return {(level & 1) != 0, join_before, join_after}; }
+  bool blank() const { return type == Type::Space || unseen || tab || spaces || type == Type::Abs; }
+};
+
+static_assert(sizeof(Token) <= 32);   // (two to a cache line: a page has one for every word and every space)
+
+// An inline box that is open at the place of a line layout has come to.
+struct OpenBox {
+  BoxId box = kNoBox;
+  LayoutUnit start;
+  LayoutUnit raise;
+  uint8_t valign = 0;
+  bool starts = false;
+};
+// Something in a line whose place along the line is known.
+struct Placed {
+  uint8_t kind;   // 0 text, 1 inline box, 2 atomic, 3 a positioned box's place
+  BoxId box;
+  uint32_t offset, length;
+  LayoutUnit x, width, above, below, lh_height;
+  LayoutUnit raise;   // how far above its usual place (below: negative)
+  uint8_t valign;
+  bool starts, ends;
+  bool right_to_left, join_before, join_after;
 };
 
 struct ChildrenResult {
@@ -73,6 +104,7 @@ enum class TokenMode : uint8_t { Layout, MeasureMax, MeasureMin };
 struct PendingAbsolute {
   BoxId box = kNoBox, container = kNoBox, containing_block = kNoBox;
   LayoutUnit static_x, static_y;
+  bool from_right = false;   // static_x is where its right margin edge would have been
 };
 
 // Does the style let lines break at spaces (white-space normal, pre-wrap, pre-line, break-spaces)?
@@ -84,7 +116,7 @@ inline bool style_wraps(const browser::Style& style) {
 // Is there a place to end a line after token `i`? (After a space, around atomic inlines, after a hyphen; never in text that does not wrap.)
 inline bool break_after_token(const List<Token>& tokens, uint64_t i, bool container_wraps) {
   const Token& t = tokens[i];
-  if (t.no_break) return false;
+  if (t.no_break || t.glued) return false;
   if (t.type == Token::Type::Space) return true;
   if (t.type == Token::Type::Atomic) return container_wraps;
   if (t.type == Token::Type::Word && t.break_after) return true;
@@ -135,7 +167,7 @@ class LayoutContext {
   // Positioning (CSS 2.1 section 9.3): relative boxes move after they are placed; absolute and fixed boxes are laid out when their containing block
   // (the nearest positioned ancestor, or the viewport) is done.
   void apply_relative(Box& box);
-  void register_absolute(BoxId box, BoxId container, LayoutUnit static_x, LayoutUnit static_y);
+  void register_absolute(BoxId box, BoxId container, LayoutUnit static_x, LayoutUnit static_y, bool from_right = false);
   void layout_absolutes(BoxId containing_block);
   void layout_absolute(const PendingAbsolute& pending);
   LayoutUnit offset_in(BoxId from, BoxId ancestor, bool horizontal) const;
@@ -175,7 +207,14 @@ class LayoutContext {
   // Lays out an atomic inline (inline-block, replaced) shrink-to-fit in `available` and returns its margin box width.
   LayoutUnit layout_atomic(BoxId id, LayoutUnit available);
   // Makes the tokens of a container's inline content (Layout: atomic inlines are laid out now; Measure*: their intrinsic widths are used).
-  bool collect_tokens(BoxId container, LayoutUnit available, TokenMode mode, List<Token>* tokens);
+  // `ordered` gets whether it has text that runs from right to left (InlineBidi.cpp then gave the tokens their levels).
+  bool collect_tokens(BoxId container, LayoutUnit available, TokenMode mode, List<Token>* tokens, bool* ordered = nullptr);
+  // --- InlineBidi.cpp: text that runs from right to left
+  // Gives the tokens their levels and joins (and cuts words where the direction changes). False if memory ran out.
+  [[nodiscard]] bool order_tokens(BoxId container, List<Token>* tokens);
+  // Places the tokens [from, to) as one line from x = 0 in the order they are seen: `open` has the inline boxes that came from the line before, and then
+  // those that go on in the next. Text and atomic boxes are added to `placed` in reading order. False if memory ran out.
+  [[nodiscard]] bool place_ordered_line(const List<Token>& tokens, uint64_t from, uint64_t to, List<OpenBox>* open, List<Placed>* placed, LayoutUnit* width);
   LayoutUnit line_height_of(const browser::Style& style, const TextMetrics& metrics) const;
   // The width an atomic inline takes in a line without being laid out: its margin box at its max-content (or min-content) width (Intrinsic.cpp).
   LayoutUnit atomic_outer_width(BoxId id, bool max_content);

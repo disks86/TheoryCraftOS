@@ -487,6 +487,238 @@ static void test_real_fonts() {
   CHECK(x.at("a").width > LayoutUnit());
 }
 
+// --- text from right to left. Capitals stand for Hebrew letters in the markup and in what is expected (A is alef), so that the cases can be read here.
+static std::string hebrew(const char* text) {
+  std::string out;
+  bool tag = false;
+  for (const char* c = text; *c; ++c) {
+    if (*c == '<') tag = true;
+    if (!tag && *c >= 'A' && *c <= 'Z') {
+      out += '\xD7';
+      out += static_cast<char>(0x90 + (*c - 'A'));
+    } else {
+      out += *c;
+    }
+    if (*c == '>') tag = false;
+  }
+  return out;
+}
+// What line `n` of a block shows, from left to right, a character per 8px ('.': nothing there).
+static std::string shown(const Laid& p, const char* id, uint64_t n = 0) {
+  const Box& b = p.at(id);
+  std::string out(static_cast<size_t>(px(b.width) / 8), '.');
+  if (n >= b.lines.count()) return "no line";
+  const LineInfo& line = b.lines[n];
+  for (uint64_t i = line.first_fragment; i < line.first_fragment + line.fragment_count; ++i) {
+    const Fragment& f = b.fragments[i];
+    const Box& t = p.tree.box(f.box);
+    int x = px(f.x) / 8;
+    if (t.kind == BoxKind::Replaced || t.kind == BoxKind::InlineBlock) {
+      for (int k = 0; k < px(f.width) / 8; ++k) if (x + k >= 0 && x + k < static_cast<int>(out.size())) out[static_cast<size_t>(x + k)] = '#';
+    }
+    if (t.kind != BoxKind::Text) continue;
+    std::string letters;
+    for (uint64_t k = f.text_offset; k < f.text_offset + f.text_length; ++k) {
+      const uint8_t c = static_cast<uint8_t>(t.text.view()[k]);
+      if (c == 0xD7) letters += static_cast<char>('A' + static_cast<uint8_t>(t.text.view()[++k]) - 0x90);
+      else letters += static_cast<char>(c);
+    }
+    if (f.right_to_left) letters = std::string(letters.rbegin(), letters.rend());
+    for (const char c : letters) {
+      if (x >= 0 && x < static_cast<int>(out.size())) out[static_cast<size_t>(x)] = c;
+      ++x;
+    }
+  }
+  return out;
+}
+static bool shows(const char* markup, const char* expected, uint64_t line = 0, const char* css = "") {
+  Laid p(page(hebrew(markup).c_str(), (std::string("#a{width:160px}") + css).c_str()).c_str());
+  std::string want(expected), got = p.ok ? shown(p, "a", line) : "failed";
+  if (want.size() < 20) want += std::string(20 - want.size(), '.');
+  if (got == want) return true;
+  printf("%s\n  expected %s\n  got      %s\n", markup, want.c_str(), got.c_str());
+  return false;
+}
+
+static void test_right_to_left_lines() {
+  // the order of the words, and where the line stands
+  CHECK(shows("<div id=a>ABC DEF</div>", "FED CBA"));
+  CHECK(shows("<div id=a dir=rtl>ABC DEF</div>", ".............FED CBA"));
+  CHECK(shows("<div id=a dir=rtl>ABC def GHI</div>", ".........IHG def CBA"));
+  CHECK(shows("<div id=a>abc DEF GHI jkl</div>", "abc IHG FED jkl"));
+  CHECK(shows("<div id=a dir=rtl>abc, DEF!</div>", "...........!FED ,abc"));   // (what ends the sentence is at its left)
+  // numbers keep their order, with what belongs to them
+  CHECK(shows("<div id=a dir=rtl>ABC 123 DEF</div>", ".........FED 123 CBA"));
+  CHECK(shows("<div id=a dir=rtl>A 1,234.50 B</div>", "........B 1,234.50 A"));
+  CHECK(shows("<div id=a dir=rtl>A 10:30 B</div>", "...........B 10:30 A"));
+  CHECK(shows("<div id=a dir=rtl>12 A</div>", "................A 12"));
+  // brackets go with what is in them
+  CHECK(shows("<div id=a dir=rtl>A (bc) D</div>", "............D )bc( A"));   // (the glyphs are mirrored when they are drawn)
+  CHECK(shows("<div id=a>ab (CD) e</div>", "ab (DC) e"));
+  // lines are broken in reading order, then each is put in order; the space at a line's end takes no room
+  CHECK(shows("<div id=a dir=rtl>ABCDEFGH IJKLMNOP QRST</div>", "...PONMLKJI HGFEDCBA"));
+  CHECK(shows("<div id=a dir=rtl>ABCDEFGH IJKLMNOP QRST</div>", "................TSRQ", 1));
+  CHECK(shows("<div id=a dir=rtl>AB<br>cd<br>EF</div>", "..................cd", 1));
+  // text next to a block is in a box of its own, which has the unicode-bidi of the one around
+  Laid beside(page("<bdo id=a dir=rtl style='display:block'>abc<div id=b>def</div></bdo>").c_str());
+  uint32_t turned = 0, straight = 0;
+  for (uint64_t i = 0; i < beside.tree.count(); ++i) {
+    for (const Fragment& f : beside.tree.box(static_cast<BoxId>(i)).fragments) turned += f.right_to_left, straight += !f.right_to_left;
+  }
+  CHECK(turned == 1 && straight == 1);   // (the inner block's text is not overridden: unicode-bidi is not inherited)
+  // a word that is too wide sticks out at the left
+  Laid wide(page(hebrew("<div id=a dir=rtl style='width:24px'>ABCDE</div>").c_str()).c_str());
+  CHECK(px(wide.at("a").fragments[0].x) == -16 && px(wide.at("a").fragments[0].width) == 40);
+  // a word of both directions is in several pieces, but no line ends between them
+  CHECK(shows("<div id=a>abcDEFghi</div>", "abcFEDghi"));
+  Laid glued(page(hebrew("<div id=a style='width:40px'>x abcDEFghi</div>").c_str()).c_str());
+  CHECK(glued.at("a").lines.count() == 2);
+  // preserved space at the end of a line goes to the line's end, and a tab parts the text on its sides
+  CHECK(shows("<div id=a dir=rtl style='white-space:pre'>ab  </div>", "................  ab"));
+  Laid pre(page(hebrew("<div id=a style='white-space:pre'>A\tB</div>").c_str()).c_str());
+  CHECK(pre.at("a").fragments.count() == 3 && px(pre.at("a").fragments[0].x) == 0 && px(pre.at("a").fragments[2].x) == 56);   // (a tab counts bytes: six columns are left after a Hebrew letter)
+}
+
+static void test_direction_of_boxes() {
+  // dir=auto: the first strong letter, or that of the paragraph with unicode-bidi: plaintext
+  CHECK(shows("<div id=a dir=auto>12 ABC def</div>", "..........def CBA 12"));
+  CHECK(shows("<div id=a dir=auto>12 abc DEF</div>", "12 abc FED"));
+  CHECK(shows("<div id=a dir=auto><bdi>ABC</bdi> <script>x</script>def G</div>", "CBA def G"));   // (neither the <bdi> nor the script counts)
+  CHECK(shows("<div id=a dir=auto>...</div>", "..."));
+  CHECK(shows("<pre id=a dir=auto style='margin:0'>abc\nDEF g</pre>", "...............g FED", 1));
+  // text-align follows the direction, the sides by name do not
+  CHECK(shows("<div id=a dir=rtl style='text-align:end'>ABC</div>", "CBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-align:start'>ABC</div>", ".................CBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-align:left'>ABC</div>", "CBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-align:right'>ABC</div>", ".................CBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-align:center'>ABCD</div>", "........DCBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-align:justify'>ABCD</div>", "................DCBA"));
+  CHECK(shows("<div style='text-align:left' dir=ltr><div id=a dir=rtl>ABC</div></div>", "CBA"));
+  CHECK(shows("<div dir=rtl><div id=a dir=ltr style='text-align:match-parent'>abc</div></div>", ".................abc"));
+  CHECK(shows("<div dir=rtl><div id=a dir=ltr>abc</div></div>", "abc"));
+  CHECK(shows("<div id=a align=right dir=rtl>ABC</div>", ".................CBA"));
+  CHECK(shows("<div id=a dir=rtl style='text-indent:16px'>ABC</div>", "...............CBA"));
+  // embeddings, isolates and overrides of inline boxes
+  CHECK(shows("<div id=a>ab <span dir=rtl>CD 12</span>, ef</div>", "ab 12 DC, ef"));
+  CHECK(shows("<div id=a dir=rtl>AB <span dir=ltr>cd EF 1</span> GH</div>", ".......HG cd 1 FE BA"));
+  CHECK(shows("<div id=a><bdo dir=rtl>abc 12</bdo></div>", "21 cba"));
+  CHECK(shows("<div id=a><bdo dir=ltr>ABC</bdo> x</div>", "ABC x"));
+  CHECK(shows("<div id=a><bdi>AB</bdi>: 3 x</div>", "BA: 3 x"));
+  CHECK(shows("<div id=a><span>AB</span>: 3 x</div>", "3 :BA x"));
+  CHECK(shows("<div id=a style='direction:rtl;unicode-bidi:bidi-override'>abc</div>", ".................cba"));
+  CHECK(shows("<div id=a><span style='direction:rtl;unicode-bidi:embed'>a B</span></div>", "B a"));
+  CHECK(shows("<div id=a dir=rtl>AB<br><span dir=ltr>C 1<br>D 2</span></div>", ".................2 D", 2));   // (the span's direction starts again in each paragraph)
+  // controls in the text itself
+  CHECK(shows("<div id=a dir=rtl>AB <img style='width:24px;height:8px'> CD</div>", "...........DC ### BA"));
+  // the edges of inline boxes: a box's start is at the right when it runs from right to left
+  const char* css = "span{padding-left:8px;padding-right:24px}";
+  CHECK(shows("<div id=a dir=rtl>A<span>BC</span>D</div>", "............D.CB...A", 0, css));
+  Laid e(page(hebrew("<div id=a dir=rtl>A<span id=s>BC</span>D</div>").c_str(), (std::string("#a{width:160px}") + css).c_str()).c_str());
+  const Box& a = e.at("a");
+  CHECK(px(a.lines[0].width) == 64);
+  for (const Fragment& f : a.fragments)
+    if (e.tree.box(f.box).kind == BoxKind::Inline) CHECK(px(f.x) == 104 && px(f.width) == 48 && f.starts_box && f.ends_box);   // D 8, the span 8+16+24, A 8
+  // an inline box whose text is seen in two places comes in two pieces, with its left edge on the first and its right edge on the second
+  Laid two(page(hebrew("<div id=a>ab <span style='padding:0 8px'>cd EF</span> GH ij</div>").c_str()).c_str());
+  int pieces = 0;
+  for (const Fragment& f : two.at("a").fragments) {
+    if (two.tree.box(f.box).kind != BoxKind::Inline) continue;
+    ++pieces;
+    if (f.starts_box) CHECK(px(f.x) == 24 && px(f.width) == 32 && !f.ends_box);   // [ cd_
+    else CHECK(f.ends_box && px(f.x) == 80 && px(f.width) == 24);                 // HG_ then FE ]
+  }
+  CHECK(pieces == 2);
+}
+
+static void test_right_to_left_blocks() {
+  // a block narrower than its container stands at the right, floats and lists start there
+  Laid a(page(hebrew("<div dir=rtl id=o><div id=b style='width:100px;height:10px'></div><div id=l style='width:100px;height:10px;margin-left:auto;margin-right:0'></div>"
+              "<div id=f style='float:inline-start;width:50px;height:10px'></div><ul id=u><li id=i>ABC</li></ul></div>").c_str()).c_str());
+  CHECK(a.abs_x("b") == 700 && a.abs_x("l") == 700 && a.abs_x("f") == 750);
+  Laid u(hebrew("<body style='margin:0'><ul dir=rtl id=u><li id=i>ABC</li></ul><ol id=o style='direction:rtl'><li id=j>ABC</li></ol><blockquote dir=rtl id=q>A</blockquote>").c_str());
+  CHECK(u.abs_x("i") == 0 && px(u.at("i").width) > 700 && px(u.at("i").width) < 790);   // (the room for the marker is at the right)
+  CHECK(px(u.at("j").width) == px(u.at("i").width) && u.abs_x("j") == 0);
+  CHECK(u.abs_x("q") == 0 && px(u.at("q").width) < 790);
+  for (const char* id : {"i", "j"}) {
+    const Box& li = u.at(id);
+    bool found = false;
+    for (const BoxId c : li.children)
+      if (u.tree.box(c).kind == BoxKind::Marker) found = u.tree.box(c).x == li.width;
+    CHECK(found);
+  }
+  // the page as a whole runs as <html> does
+  Laid h(hebrew("<html dir=rtl><body style='margin:0;width:200px'><p id=p style='margin:0'>A</p>").c_str());
+  CHECK(h.abs_x("p") == 600);
+  // a positioned box without left or right stays where it would have been: its right edge at the line's start
+  Laid s(page("<div dir=rtl style='position:relative;width:400px'><div id=p style='position:absolute;width:50px;height:5px'></div></div>"
+              "<div dir=rtl style='position:relative;width:400px'><div id=q style='position:absolute;width:50px;height:5px;left:10px;right:20px'></div></div>").c_str());
+  CHECK(s.abs_x("p") == 350 && s.abs_x("q") == 330);
+  // flex and grid: a row starts at the right, so do the lines of a column; left and right stay what they are
+  Laid f(page("<div dir=rtl id=r style='display:flex'><div id=x style='width:50px;height:9px'></div><div id=y style='width:60px'></div></div>"
+              "<div dir=rtl style='display:flex;flex-direction:column;align-items:flex-start'><div id=z style='width:50px;height:9px'></div></div>"
+              "<div dir=rtl style='display:grid;grid-template-columns:100px 200px'><div id=g style='height:5px'></div><div id=k style='width:30px;justify-self:start'></div>"
+              "<div id=m style='width:30px;justify-self:left'></div></div>").c_str());
+  CHECK(f.abs_x("x") == 750 && f.abs_x("y") == 690 && f.abs_x("z") == 750);
+  CHECK(f.abs_x("g") == 700 && f.abs_x("k") == 670 && f.abs_x("m") == 700);
+}
+
+static void test_arabic_joins_in_lines() {
+  // (with the bundled fonts) letters join across tokens and boxes: a word is as wide in pieces as it is in one
+  const char* word = "\xD8\xA8\xD9\x8A\xD8\xAA";   // beh yeh teh
+  auto width = [](const std::string& body) {
+    Laid p(page(body.c_str()).c_str(), 800, true);
+    return p.at("a").width;
+  };
+  const std::string open = "<div id=a style='display:inline-block'>", w(word);
+  const LayoutUnit whole = width(open + w + "</div>");
+  CHECK(whole == width(open + w.substr(0, 2) + "<b style='font-weight:400'>" + w.substr(2, 2) + "</b>" + w.substr(4) + "</div>"));
+  CHECK(whole != width(open + w.substr(0, 2) + "<bdi>" + w.substr(2, 2) + "</bdi>" + w.substr(4) + "</div>"));   // (but not across an isolate)
+  // text that may be broken anywhere is not cut between a letter and its mark, nor in a lam-alef
+  const std::string marked = "\xD8\xA8\xD9\x8E\xD9\x84\xD8\xA7\xD8\xA8\xD9\x8E\xD9\x84\xD8\xA7";   // beh fatha lam alef, twice
+  Laid cut(page(("<div id=a style='width:6px;word-break:break-all'>" + marked + "</div>").c_str()).c_str(), 800, true);
+  CHECK(cut.at("a").lines.count() == 4);
+  for (const Fragment& f : cut.at("a").fragments) CHECK(f.text_length == 4 && f.right_to_left);
+  CHECK(cut.at("a").fragments.count() == 4 && cut.at("a").fragments[0].join_after && !cut.at("a").fragments[0].join_before && cut.at("a").fragments[1].join_before);
+}
+
+// Random content: every fragment stays inside its line, text is in reading order without a gap, and the pieces of a line do not overlap.
+static void test_random_directions() {
+  uint32_t seed = 12345;
+  auto next = [&](uint32_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 16) % n; };
+  const char* parts[] = {"A", "BC ", "d", "ef ", "12", "3.5", " ", "(", ")", "<span dir=rtl>", "<span dir=ltr>", "<bdi>", "<bdo dir=rtl>", "</span>", "</bdi>", "</bdo>", "<br>", "<b style='padding:0 8px'>", "</b>",
+                         "\xE2\x80\x8F", "\xE2\x81\xA7", "\xE2\x81\xA9", "\xD8", "\xF0\x90", "<img style='width:16px;height:8px'>", "<i style='position:absolute'>x</i>", "\xE2\x80\xAE", "\xE2\x80\xAC", "<b></b>"};
+  for (int round = 0; round < 1500; ++round) {
+    std::string body = next(2) ? "<div id=a dir=rtl style='width:80px'>" : next(3) ? "<div id=a style='width:80px'>" : "<div id=a dir=auto style='width:80px;white-space:pre-wrap;unicode-bidi:plaintext'>";
+    const uint32_t n = 1 + next(30);
+    for (uint32_t i = 0; i < n; ++i) body += parts[next(sizeof parts / sizeof *parts)];
+    Laid p(page(hebrew(body.c_str()).c_str()).c_str());
+    CHECK(p.ok);
+    if (!p.ok) break;
+    if (p.box("a") == kNoBox) continue;
+    const Box& b = p.at("a");
+    for (const LineInfo& line : b.lines) {
+      LayoutUnit sum;
+      int64_t boxes_left = 0;
+      for (uint64_t i = line.first_fragment; i < line.first_fragment + line.fragment_count; ++i) {
+        const Fragment& f = b.fragments[i];
+        const Box& t = p.tree.box(f.box);
+        CHECK(f.x >= line.x && f.x + f.width <= line.x + line.width);
+        CHECK(f.width >= LayoutUnit());
+        if (t.kind == BoxKind::Inline) { ++boxes_left; continue; }
+        sum += f.width;
+        for (uint64_t k = i + 1; k < line.first_fragment + line.fragment_count; ++k) {
+          const Fragment& g = b.fragments[k];
+          if (p.tree.box(g.box).kind == BoxKind::Inline) continue;
+          CHECK(f.width.is_zero() || g.width.is_zero() || f.x + f.width <= g.x || g.x + g.width <= f.x);
+          if (g.box == f.box) CHECK(g.text_offset >= f.text_offset + f.text_length);
+        }
+      }
+      CHECK(sum <= line.width);
+    }
+    if (g_failed) { printf("in: %s\n", body.c_str()); break; }
+  }
+}
+
 static void test_robustness() {
   // deep nesting and empty pages do not crash; a page with no body still lays out
   std::string deep;
@@ -516,6 +748,11 @@ int main() {
   test_positioning();
   test_percentages();
   test_real_fonts();
+  test_right_to_left_lines();
+  test_direction_of_boxes();
+  test_right_to_left_blocks();
+  test_arabic_joins_in_lines();
+  test_random_directions();
   test_robustness();
   g_fonts = nullptr;
   }

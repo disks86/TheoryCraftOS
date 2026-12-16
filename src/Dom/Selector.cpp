@@ -17,6 +17,7 @@
  */
 
 #include "Dom/Selector.hpp"
+#include "Dom/Directionality.hpp"
 #include "Dom/Form.hpp"
 
 namespace dom {
@@ -994,16 +995,7 @@ bool SelectorSet::match_test(const Test& t, const Node* node, const Node* scope)
     case TestKind::Always: return true;
     case TestKind::Required: return is_submittable(node) && has_attribute(node, "required");
     case TestKind::Optional: return is_submittable(node) && !has_attribute(node, "required");
-    case TestKind::Dir: {   // the dir attribute of the element or the nearest ancestor that has one (auto and nothing: left to right)
-      bool rtl = false;
-      for (const Node* e = node; e && e->is_element(); e = e->parent) {
-        StringView d;
-        if (!get_attribute(e, "dir", &d)) continue;
-        if (d.equals_ignore_case("rtl")) { rtl = true; break; }
-        if (d.equals_ignore_case("ltr")) break;
-      }
-      return rtl == (t.a == 1);
-    }
+    case TestKind::Dir: return is_right_to_left(node) == (t.a == 1);
     case TestKind::ReadOnly: return !(editing_host(node) || (node->is_tag("textarea") || node->is_tag("input")) && is_text_field(node->is_tag("input") ? input_type(node) : InputType::Text) &&
                                      !is_read_only(node) && !is_disabled(node));
     case TestKind::ReadWrite: return editing_host(node) || (node->is_tag("textarea") || node->is_tag("input")) && is_text_field(node->is_tag("input") ? input_type(node) : InputType::Text) && !is_read_only(node) && !is_disabled(node);

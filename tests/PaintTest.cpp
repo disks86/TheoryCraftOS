@@ -1067,12 +1067,49 @@ static void test_effects_golden() {
   CHECK(r.ok);
 }
 
+// Arabic and Hebrew: what is drawn is joined, stands where the layout put it, and the caret of a field goes with it.
+static void test_right_to_left_text() {
+  const std::string salam = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85", beh = "\xD8\xA8", zwnj = "\xE2\x80\x8C";
+  Shot right(page(("<p dir=rtl>" + salam + "</p>").c_str()), 200, 40), left(page(("<p>" + salam + "</p>").c_str()), 200, 40);
+  const int at_right = right.ink(120, 0, 200, 40), at_left = left.ink(0, 0, 80, 40);
+  CHECK(at_right > 40 && right.ink(0, 0, 120, 40) == 0 && left.ink(80, 0, 200, 40) == 0);
+  CHECK(at_left - at_right < at_right / 4 && at_right - at_left < at_right / 4);   // (the same word; it may start at another part of a pixel)
+  right.dump("arabic");
+  // a word in two boxes is drawn as it is in one
+  Shot one(page(("<p>" + salam + "</p>").c_str()), 100, 40), two(page(("<p>" + salam.substr(0, 2) + "<span>" + salam.substr(2) + "</span></p>").c_str()), 100, 40);
+  int different = 0;
+  for (uint32_t y = 0; y < 40; ++y)
+    for (uint32_t x = 0; x < 100; ++x) different += one.px(x, y) != two.px(x, y);
+  CHECK(different < 12);   // (each run starts at its own quarter of a pixel)
+  // two behs join, two with a non-joiner between them are the isolated ones, which are wider
+  Shot joined(page(("<p>" + beh + beh + "</p>").c_str()), 100, 40), apart(page(("<p>" + beh + zwnj + beh + "</p>").c_str()), 100, 40);
+  const auto extent = [](const Shot& s) {
+    uint32_t last = 0;
+    for (uint32_t x = 0; x < 100; ++x)
+      if (s.ink(x, 0, x + 1, 40)) last = x;
+    return last;
+  };
+  CHECK(extent(joined) > 5 && extent(apart) > extent(joined) + 2);
+  // the caret behind the last letter is at the left end of the text, and the text is at the right of the field
+  const std::string field = "<input dir=rtl style='width:150px' value='" + salam + "'>";
+  Shot off(page(field.c_str()), 200, 40), on(page(field.c_str()), 200, 40, nullptr, true);
+  uint32_t first_letter = 200, caret = 200;
+  for (uint32_t x = 8; x < 145; ++x) {
+    if (first_letter == 200 && off.ink(x, 8, x + 1, 14)) first_letter = x;
+    if (caret == 200)
+      for (uint32_t y = 0; y < 40; ++y)
+        if (on.px(x, y) != off.px(x, y)) caret = x;
+  }
+  CHECK(first_letter > 75 && first_letter < 200 && caret < 200 && caret <= first_letter && first_letter - caret < 6);
+}
+
 int main() {
   {
     font::FontSet fonts(g_alloc);
     fonts.add_bundled_fonts();
     g_fonts = &fonts;
     test_caret();
+    test_right_to_left_text();
     test_styled_field();
     test_boxes();
     test_stacking();

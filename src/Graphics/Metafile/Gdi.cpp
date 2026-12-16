@@ -1428,7 +1428,7 @@ PlayStatus Dc::text_out(PointF at, StringView utf8, ArrayView<const double> dx, 
   }
   double pen = shift, pen_y = 0;
   for (uint64_t i = 0; i < chars.count(); ++i) {
-    const PointF o = place(pen, drop + pen_y);
+    const PointF o = place(pen + chars[i].x_offset * em * sx, drop + pen_y - chars[i].y_offset * em);
     // The glyph's own axes: x along the baseline scaled by the width, y across.
     const Matrix glyph{em * sx * base_dir.x, em * sx * base_dir.y, -em * base_dir.y * ky, em * base_dir.x * ky, o.x, o.y};
     if (!text_->outline(chars[i].face, chars[i].glyph, multiply(glyph, to_canvas), kTolerance, &polys_)) [[unlikely]] return PlayStatus::OutOfMemory;

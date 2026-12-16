@@ -442,9 +442,10 @@ void LayoutContext::table_intrinsic_widths(BoxId id, LayoutUnit* min_content, La
 ChildrenResult TableLayouter::run(LayoutUnit content_width, bool height_known, LayoutUnit height) {
   ChildrenResult result;
   Box& table = tree.box(id);
+  const bool rtl = table.style.direction == browser::Direction::Rtl;   // (the first column is the rightmost)
   for (uint64_t i = 0; i < table.children.count(); ++i) {   // (a positioned box in a table is placed against its containing block like any other)
     const Box& c = tree.box(table.children[i]);
-    if (c.out_of_flow) cx.register_absolute(table.children[i], id, table.content_left(), table.content_top());
+    if (c.out_of_flow) cx.register_absolute(table.children[i], id, table.content_left() + (rtl ? content_width : LayoutUnit()), table.content_top(), rtl);
   }
   if (!init() || !measure()) {
     cx.failed_ = true;
@@ -620,7 +621,7 @@ ChildrenResult TableLayouter::run(LayoutUnit content_width, bool height_known, L
       default: break;
     }
     if (!delta.is_zero()) shift_content(tree, cell.box, delta);
-    b.x = col_x[cell.column];
+    b.x = rtl ? inner_width - col_x[cell.column] - b.width : col_x[cell.column];
     b.y = LayoutUnit();
     b.height = max(full, natural[i]);
     base[i] += delta;

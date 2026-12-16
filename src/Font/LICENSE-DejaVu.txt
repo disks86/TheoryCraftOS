@@ -1,4 +1,5 @@
-DejaVu Sans 2.37 (https://dejavu-fonts.github.io/), of which src/Font/FontDataSymbols.cpp holds a subset renamed "TCOS Symbols".
+DejaVu Sans 2.37 (https://dejavu-fonts.github.io/), of which src/Font/FontDataSymbols.cpp holds a subset renamed "TCOS Symbols"
+and src/Font/FontDataArabic.cpp one renamed "TCOS Arabic" (a few letters of it are made by scripts/make_fonts.py).
 
 Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved. 
 Bitstream Vera is a trademark of Bitstream, Inc.

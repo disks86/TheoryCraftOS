@@ -170,7 +170,8 @@ struct FlexLayout {
       const Box& b = tree.box(child);
       if (b.kind == BoxKind::Marker || b.kind == BoxKind::Text || b.kind == BoxKind::LineBreak) continue;
       if (b.out_of_flow) {
-        c.register_absolute(child, cid, box.content_left(), box.content_top());
+        const bool rtl = box.style.direction == browser::Direction::Rtl;
+        c.register_absolute(child, cid, box.content_left() + (rtl ? cw : LayoutUnit()), box.content_top(), rtl);
         continue;
       }
       Item it;
@@ -383,7 +384,7 @@ struct FlexLayout {
     row = s.flex_direction == FlexDirection::Row || s.flex_direction == FlexDirection::RowReverse;
     rev_main = (s.flex_direction == FlexDirection::RowReverse || s.flex_direction == FlexDirection::ColumnReverse) != (row && s.direction == browser::Direction::Rtl);
     wrap = s.flex_wrap != FlexWrap::NoWrap;
-    rev_cross = s.flex_wrap == FlexWrap::WrapReverse;
+    rev_cross = (s.flex_wrap == FlexWrap::WrapReverse) != (!row && s.direction == browser::Direction::Rtl);
     def_h = c.child_cb_height_known_;
     height = c.child_cb_height_;
     main_gap = row ? gap_of(s.column_gap, cw, true) : gap_of(s.row_gap, height, def_h);

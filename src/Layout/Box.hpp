@@ -62,7 +62,9 @@ struct Fragment {
   BoxId box = kNoBox;
   uint32_t text_offset = 0, text_length = 0;   // Text boxes: the part of the box's text on this line (already white-space collapsed: see Box::text)
   LayoutUnit x, y, width, height;              // relative to the border box of the block container that owns the line
-  bool starts_box = false, ends_box = false;   // Inline boxes: this fragment has the box's start (left edge) / end (right edge)
+  bool starts_box : 1 = false, ends_box : 1 = false;   // Inline boxes: this fragment has the box's start (left edge) / end (right edge)
+  bool right_to_left : 1 = false;              // Text boxes: it runs from right to left; its letters are joined to the text before and after it
+  bool join_before : 1 = false, join_after : 1 = false;
 };
 
 // One line box of a block container.
