@@ -124,6 +124,7 @@ class FakeKvm(http.server.ThreadingHTTPServer):
     def __init__(self, folder, machine, user, password, free=6_000_000_000):
         super().__init__(("127.0.0.1", 0), Handler)
         self.folder, self.machine, self.user, self.password, self.free = folder, machine, user, password, free
+        self.atx_asked = 0
         self.gl_board = True                 # (False: a PiKVM's power board)
         self.tokens = set()
         self.images = {}                  # (name: complete)
@@ -309,7 +310,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def get_atx(self):
         on = self.server.machine.on()
-        if self.server.gl_board:             # (GL.iNet's own board: the LEDs are never told, as a real GLKVM answers)
+        self.server.atx_asked += 1
+        if self.server.gl_board and self.server.atx_asked % 3 == 0:      # (now and then it says that there is no board, as a real one does)
+            self.answer({"enabled": False, "busy": False, "power": "off", "leds": {"power": False, "hdd": False}})
+        elif self.server.gl_board:             # (GL.iNet's own board: the LEDs are never told, as a real GLKVM answers)
             self.answer({"enabled": True, "busy": False, "power": "on" if on else "off", "leds": {"power": False, "hdd": False}})
         else:
             self.answer({"enabled": True, "busy": False, "leds": {"power": on, "hdd": False}})
