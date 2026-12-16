@@ -41,6 +41,7 @@ const KindName kKinds[] = {
     {Desktop::kAppAppManager, "appman"},
     {Desktop::kAppAssistant, "assistant"},
     {Desktop::kAppMaps, "maps"},
+    {Desktop::kAppBible, "bible"},
     {Desktop::kAppWriter, "writer"},
     {Desktop::kAppPresenter, "presenter"},
     {Desktop::kAppTransfer, "transfer"},
@@ -124,6 +125,7 @@ bool database_paths(const DatabaseQuery& window, String* out) {
 }  // namespace
 
 uint32_t Desktop::save_session() {
+  if (bible_.manager()) bible_.save_settings();   // (the place it is open at; a closed window has saved it)
   if (!sessions_) return 0;
   uint32_t saved = 0;
   window_.locked([&] {
@@ -347,6 +349,7 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     case kAppAppManager: return open_app_manager(into);
     case kAppAssistant: return open_assistant(into);
     case kAppMaps: return open_maps(into);
+    case kAppBible: return open_bible(into);
     case kAppMedia:   // (the file is not played again: the window just comes back)
       open_media_player(into);
       return &media_player_;

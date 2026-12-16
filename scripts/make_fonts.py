@@ -39,6 +39,9 @@ FALLBACK = [(0x20, 0x7E), (0xA0, 0x24F), (0x250, 0x2FF), (0x300, 0x36F), (0x370,
             (0x2400, 0x2426), (0x2460, 0x24FF), (0x2500, 0x25FF), (0x2600, 0x2605), (0x2660, 0x2667), (0x2700, 0x27BF),
             (0xFB00, 0xFB06), (0xFFFD, 0xFFFD)]
 
+# The languages the Bible was written in: Hebrew with its points and accents, and Greek with breathings and accents.
+SCRIPTURE = [(0x20, 0x7E), (0xA0, 0xA0), (0x300, 0x36F), (0x370, 0x3FF), (0x590, 0x5FF), (0x1F00, 0x1FFF), (0xFB1D, 0xFB4F)]
+
 
 def u16(d, o): return struct.unpack_from(">H", d, o)[0]
 def i16(d, o): return struct.unpack_from(">h", d, o)[0]
@@ -311,6 +314,7 @@ def main():
     ap.add_argument("--liberation", default="/usr/share/fonts/liberation")
     ap.add_argument("--noto", default="/usr/share/fonts/noto")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "src", "Font"))
+    ap.add_argument("--only", choices=["scripture"], help="make only src/Font/FontDataScripture.cpp (needs no Noto fonts)")
     a = ap.parse_args()
     lib_copy = "Digitized data copyright (c) 2010 Google Corporation. Copyright (c) 2012 Red Hat, Inc. Liberation is a trademark of Red Hat, Inc."
     noto_copy = "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic). Noto is a trademark of Google LLC."
@@ -321,6 +325,12 @@ def main():
                 ("Serif", "TCOS Serif", "LiberationSerif", BASIC + LATIN_EXT + GREEK_CYR + PUNCT, "Liberation Serif 2.1"),
                 ("Mono", "TCOS Mono", "LiberationMono", BASIC + LATIN_EXT + GREEK_CYR + PUNCT, "Liberation Mono 2.1")]
     total = 0
+    tabs, n, nc = subset("%s/LiberationSerif-Regular.ttf" % a.liberation, SCRIPTURE, "TCOS Scripture", "Regular", lib_copy, ofl, url, want_kern=False)
+    woff = to_woff(tabs)
+    print("TCOS Scripture glyphs", n, "codepoints", nc, "woff bytes", len(woff))
+    emit(os.path.join(a.out, "FontDataScripture.cpp"), "// Liberation Serif 2.1 Regular, Copyright (c) 2010 Google Corporation and (c) 2012 Red Hat, Inc.,\n// SIL Open Font License 1.1 (see LICENSE-Liberation.txt): Hebrew and polytonic Greek.",
+         "bundled_scripture_faces", [("kScriptureRegular", woff, "TCOS Scripture", 400, False)])
+    if a.only: return
     for key, fam, src, ranges, srcname in families:
         faces = []
         for fname, weight, italic, sname in styles:

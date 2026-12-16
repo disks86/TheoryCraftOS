@@ -27,6 +27,7 @@ constexpr StringView kSansName = "TCOS Sans";
 constexpr StringView kSerifName = "TCOS Serif";
 constexpr StringView kMonoName = "TCOS Mono";
 constexpr StringView kFallbackName = "TCOS Fallback";
+constexpr StringView kScriptureName = "TCOS Scripture";
 constexpr uint32_t kFallbackInstance = 0xFFFFFFFFu;
 constexpr uint32_t kSpecialFaceKey = 0x3FFFFE;  // glyph cache face ids of the console font (+1: the tofu box)
 constexpr uint32_t kMaxFamilies = 16;
@@ -279,6 +280,7 @@ bool FontSet::add_bundled_fonts() {
   add_bundled_family(bundled_serif_faces());
   add_bundled_family(bundled_mono_faces());
   add_bundled_family(bundled_fallback_faces());
+  add_bundled_family(bundled_scripture_faces());
   return faces_.count() != 0;
 }
 
@@ -403,6 +405,7 @@ void FontSet::rebuild_groups(Instance& instance) {
   append_family_faces(instance, generic_family_name(instance.default_generic));
   append_family_faces(instance, kSansName);
   append_family_faces(instance, kFallbackName);
+  append_family_faces(instance, kScriptureName);
   instance.ascii_face.clear();
   instance.ascii_glyph.clear();
   for (uint32_t i = 0; i < 128; ++i) {

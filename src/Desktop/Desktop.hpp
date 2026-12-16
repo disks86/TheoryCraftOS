@@ -49,6 +49,7 @@
 #include "Desktop/AppManager.hpp"
 #include "Desktop/AssistantWindow.hpp"
 #include "Desktop/MapsWindow.hpp"
+#include "Desktop/BibleReader.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
 #include "Desktop/TransferClient.hpp"
@@ -117,7 +118,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -315,6 +316,9 @@ class Desktop {
   // Opens Maps (there is one), or brings it to the front.
   MapsWindow* open_maps(gui::TabFrame* into = nullptr);
   MapsWindow& maps() { return maps_; }
+  // Opens the Bible program (docs/Bible.md; there is one: its modules and notes are open in one place), or brings it to the front.
+  BibleReader* open_bible(gui::TabFrame* into = nullptr);
+  BibleReader& bible() { return bible_; }
   AssistantApplications& assistant_applications() { return assistant_applications_; }      // (what its tools do with the other windows)
   uint32_t todo_count() const;
   // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
@@ -498,6 +502,7 @@ class Desktop {
   static void on_app_manager(void* self, gui::Control&);
   static void on_assistant(void* self, gui::Control&);
   static void on_maps(void* self, gui::Control&);
+  static void on_bible(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -668,6 +673,7 @@ class Desktop {
   AssistantWindow assistant_;
   maps::MapHost maps_host_;
   MapsWindow maps_;
+  BibleReader bible_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;
   gui::MessageDialog display_confirm_dialog_;   // "keep these display settings?"

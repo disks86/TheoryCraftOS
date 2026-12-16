@@ -83,6 +83,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       app_manager_(allocator),
       assistant_(allocator),
       maps_(allocator),
+      bible_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
       graphics_test_(allocator),
@@ -151,6 +152,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
   start_.menu().add_item("Assistant", {&Desktop::on_assistant, this});
   start_.menu().add_item("Maps", {&Desktop::on_maps, this});
+  start_.menu().add_item("Bible", {&Desktop::on_bible, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
   start_.menu().add_item("Video Viewer", {&Desktop::on_video_viewer, this});
@@ -255,6 +257,11 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   maps_.question().set_app_kind(kAppMaps);
   maps_.area_dialog().set_app_kind(kAppMaps);
   maps_.set_clock(&now_us_);
+  bible_.set_app_kind(kAppBible);
+  bible_.set_clock(&now_us_);
+  bible_.set_time_source(&Desktop::calendar_time, this);
+  bible_.set_notices(&notice_dialog_);
+  bible_.set_file_dialog(&file_dialog_);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
   file_properties_.set_notices(&notice_dialog_);
@@ -516,6 +523,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     }
   });
   media_player_.set_file_system(fs);
+  bible_.set_file_system(fs);   // (not under the lock: it waits for its thread)
   file_dialog_.set_file_system(fs);
   transfer_.set_file_system(fs);
   for (auto& t : extra_transfers_) t->set_file_system(fs);
@@ -983,6 +991,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppAppManager: d->open_app_manager(host); break;
     case kAppAssistant: d->open_assistant(host); break;
     case kAppMaps: d->open_maps(host); break;
+    case kAppBible: d->open_bible(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
   }
@@ -1211,6 +1220,22 @@ MapsWindow* Desktop::open_maps(TabFrame* into) {
 }
 
 void Desktop::on_maps(void* self, Control&) { static_cast<Desktop*>(self)->open_maps(); }
+
+BibleReader* Desktop::open_bible(TabFrame* into) {
+  BibleReader* opened = nullptr;
+  window_.locked([&] {
+    if (bible_.manager()) {
+      if (!into) bible_.activate();
+      opened = &bible_;
+      return;
+    }
+    if (place(&bible_, into)) opened = &bible_;
+  });
+  if (opened) opened->start();
+  return opened;
+}
+
+void Desktop::on_bible(void* self, Control&) { static_cast<Desktop*>(self)->open_bible(); }
 
 void Desktop::set_appman_network(appman::INetwork* network) {
   appman_network_ = network;
@@ -1864,6 +1889,7 @@ Frame* Desktop::unsaved_frame() {
   look(presenter_, presenter_.modified());
   for (auto& p : extra_presenters_) look(*p, p->modified());
   look(database_query_, database_query_.any_modified());
+  look(bible_, bible_.note_modified());
   for (auto& q : extra_queries_) look(*q, q->any_modified());
   return found;
 }
@@ -1956,6 +1982,10 @@ void Desktop::open_file(StringView file) {
     if (Presenter* presenter = presenter_for(file)) presenter->open_file(file);
     return;
   }
+  if (bible::is_module_name(file)) {   // e-Sword modules are added to the Bible program
+    if (BibleReader* reader = open_bible()) reader->add_module(file);
+    return;
+  }
   if (MediaPlayer::is_media_name(file)) {   // sound and video open in the media player
     open_media_player();
     media_player_.open_file(file);
@@ -1988,6 +2018,7 @@ void Desktop::on_terminal_path(void* self, Control& sender) {
   static_cast<Desktop*>(self)->open_path(static_cast<Terminal&>(sender).opened_path());
 }
 Desktop::~Desktop() {
+  bible_.shut_down();
   assistant_.shut_down();      // (its thread opens applications through this object)
   maps_.shut_down();
   copy_progress_.cancel();
