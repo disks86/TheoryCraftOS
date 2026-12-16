@@ -31,7 +31,7 @@ namespace hardware {
 // older vpu_<gen>_v0.0.bin where one existed). `count` is set to how many there are (0 for an unknown generation).
 const char* const* intel_npu_firmware_names(IntelNpuIp ip, uint32_t* count);
 
-// Reads the first of those files that exists in `kLinuxFirmwareIntelVpu` into `out` and says which. False if there is none, or the file is empty or implausibly large
+// Reads the first of those files that exists in `kLinuxFirmwareIntelVpu`, else in `kBootFirmwareIntelVpu` (the ones the system comes with), into `out` and says which. False if there is none, or the file is empty or implausibly large
 // (the largest firmware is a few MiB).
 bool intel_npu_read_firmware(filesystem::IFileSystem& file_system, allocators::IAllocator& allocator, IntelNpuIp ip, ByteBuffer& out, FixedString<48>* name_used);
 

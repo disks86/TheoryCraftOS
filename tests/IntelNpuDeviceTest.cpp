@@ -19,6 +19,8 @@
 
 // Host test for the Intel NPU device object: a pretend NPU with power and reset behaviour, an SMMU that walks the page tables the host built, and a firmware that
 // boots from the very boot parameters, image and mappings the host prepared, answers messages, runs job queues and reports jobs done or faults.
+#include <fstream>
+#include <iterator>
 #include <stdio.h>
 #include <atomic>
 #include <thread>
@@ -391,6 +393,24 @@ static void test_firmware_file() {
   CHECK(put_file(fs, "/Linux/lib/firmware/intel/vpu/vpu_50xx_v1.bin", {}));   // an empty file is not firmware ...
   CHECK(put_file(fs, "/Linux/lib/firmware/intel/vpu/vpu_50xx_v0.0.bin", old_fw));
   CHECK(intel_npu_read_firmware(fs, alloc, IntelNpuIp::Ip50xx, out, nullptr) && out.size() == 100);   // ... the next name is tried
+
+  // The files the system comes with (the repository's firmware folder, /EFI/firmware at run time): used when the user has none, real, and accepted by the parser.
+  for (const char* dir : {"/EFI", "/EFI/firmware", "/EFI/firmware/intel", filesystem::layout::kBootFirmwareIntelVpu}) CHECK(fs.create_directory(StringView(dir)) == filesystem::Status::Ok);
+  const struct { IntelNpuIp ip; const char* name; } shipped[] = {{IntelNpuIp::Ip37xx, "vpu_37xx_v1.bin"}, {IntelNpuIp::Ip40xx, "vpu_40xx_v1.bin"}, {IntelNpuIp::Ip50xx, "vpu_50xx_v1.bin"}, {IntelNpuIp::Ip60xx, "vpu_60xx_v1.bin"}};
+  for (const auto& s : shipped) {
+    std::ifstream in(std::string("firmware/intel/vpu/") + s.name, std::ios::binary);
+    const std::vector<uint8_t> image((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(image.size() > 500000);   // (the file itself, not an LFS pointer)
+    CHECK(put_file(fs, (std::string(filesystem::layout::kBootFirmwareIntelVpu) + "/" + s.name).c_str(), image));
+    const bool users_first = s.ip == IntelNpuIp::Ip40xx || s.ip == IntelNpuIp::Ip50xx;   // (the user's files from above)
+    CHECK(intel_npu_read_firmware(fs, alloc, s.ip, out, &used) && (out.size() == image.size()) == !users_first);
+    if (!users_first) CHECK(std::string(used.c_str()) == s.name);
+    const IntelNpuFirmware firmware = IntelNpuFirmware::parse(ConstByteView(image.data(), image.size()), s.ip);
+    if (!firmware.valid()) std::printf("%s: %s\n", s.name, intel_npu_firmware_error_name(firmware.error));
+    CHECK(firmware.valid() && firmware.image_size > 0);
+    std::printf("%s: boot API %u.%u, JSM API %u.%u, %.*s\n", s.name, firmware.api_version[0] >> 16, firmware.api_version[0] & 0xFFFF, firmware.api_version[4] >> 16,
+                firmware.api_version[4] & 0xFFFF, int(firmware.version.size() < 80 ? firmware.version.size() : 80), reinterpret_cast<const char*>(firmware.version.data()));
+  }
 }
 
 static uint64_t fake_wall(void* context) { ++*static_cast<int*>(context); return 1789000000000000ull; }

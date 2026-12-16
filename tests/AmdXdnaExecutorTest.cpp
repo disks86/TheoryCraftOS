@@ -354,6 +354,13 @@ void test_firmware_file() {
   CHECK(put("/Linux/lib/firmware/amdnpu/17f0_11/npu_7.sbin", 200, 3));
   CHECK(amd_xdna_read_firmware(files, memory, halo, firmware, certificate, &name) && firmware.size() == 200 && firmware.view()[199] == 3 && std::strcmp(name.c_str(), "17f0_11/npu_7.sbin") == 0);
   CHECK(!amd_xdna_read_firmware(files, memory, AmdXdnaIdentity(), firmware, certificate, nullptr));
+  // the files the system comes with, on the boot volume: used when the user has none for the model
+  const AmdXdnaIdentity phoenix = amd_xdna_identify(0x1502, 0x00);
+  for (const char* folder : {"/EFI", "/EFI/firmware", filesystem::layout::kBootFirmwareAmdNpu, "/EFI/firmware/amdnpu/17f0_11", "/EFI/firmware/amdnpu/1502_00"})
+    CHECK(files.create_directory(StringView(folder)) == filesystem::Status::Ok);
+  CHECK(put("/EFI/firmware/amdnpu/17f0_11/npu_7.sbin", 300, 4) && put("/EFI/firmware/amdnpu/1502_00/npu_7.sbin", 400, 5));
+  CHECK(amd_xdna_read_firmware(files, memory, halo, firmware, certificate, &name) && firmware.size() == 200);
+  CHECK(amd_xdna_read_firmware(files, memory, phoenix, firmware, certificate, &name) && firmware.size() == 400 && std::strcmp(name.c_str(), "1502_00/npu_7.sbin") == 0);
 }
 }  // namespace
 

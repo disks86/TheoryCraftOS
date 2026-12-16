@@ -123,6 +123,10 @@ static void test_failures(TestAllocator& a) {
   AmdVcnFirmware fw(a);
   CHECK(fw.load(fs, "missing.bin") == AmdFirmwareStatus::NotFound && !fw.loaded());
   CHECK(fw.load(fs, nullptr) == AmdFirmwareStatus::NotApplicable && fw.load(fs, "") == AmdFirmwareStatus::NotApplicable);
+  // The boot volume's copy is used when /firmware has none, and only then.
+  CHECK(fs.create_directory("/EFI") == filesystem::Status::Ok && fs.create_directory("/EFI/firmware") == filesystem::Status::Ok);
+  CHECK(put_file(fs, "/EFI/firmware/shipped.bin", good) && fw.load(fs, "shipped.bin") == AmdFirmwareStatus::Ok);
+  CHECK(put_file(fs, "/firmware/shipped.bin", std::vector<uint8_t>(10, 1)) && fw.load(fs, "shipped.bin") == AmdFirmwareStatus::Invalid);
   // A name that would leave the folder is never opened.
   CHECK(put_file(fs, "/outside.bin", good));
   CHECK(fw.load(fs, "../outside.bin") == AmdFirmwareStatus::NotFound && fw.load(fs, "/outside.bin") == AmdFirmwareStatus::NotFound && fw.load(fs, "a\\\\b") == AmdFirmwareStatus::NotFound);

@@ -60,7 +60,7 @@ scripts/intel-npu-check.sh
 
 It multiplies matrices of growing size through Linux's driver, compares every sum and prints the speed. `--simulate` tries the script itself without an NPU.
 
-Then this system: a normal build (`TCOS_INTEL_NPU` is on by default), and the firmware from the `linux-firmware` package in `/Linux/lib/firmware/intel/vpu`.
+Then this system: a normal build (`TCOS_INTEL_NPU` is on by default), which brings Intel's firmware with it (`firmware/intel/vpu`, on the boot volume). A file in `/Linux/lib/firmware/intel/vpu` is used instead of it.
 
 ## What is not certain
 

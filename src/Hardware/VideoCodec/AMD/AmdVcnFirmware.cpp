@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/VideoCodec/AMD/AmdVcnFirmware.hpp"
+#include "FileSystem/FirmwareFiles.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace hardware {
@@ -94,15 +95,11 @@ AmdFirmwareStatus AmdVcnFirmware::adopt(ConstByteView image) {
 AmdFirmwareStatus AmdVcnFirmware::load(filesystem::IFileSystem& file_system, const char* file_name) {
   clear();
   if (!file_name || !file_name[0]) return AmdFirmwareStatus::NotApplicable;
-  // "/firmware/" + name, built in a buffer of its own (a name with a slash in it would leave the folder: refused).
-  ByteBuffer path(allocator_);
+  // (a name with a slash in it would leave the folder: refused)
   for (const char* c = file_name; *c; ++c)
     if (*c == '/' || *c == '\\') return AmdFirmwareStatus::NotFound;
-  if (!path.append(ConstByteView(reinterpret_cast<const uint8_t*>(kFolder), StringView(kFolder).size())) ||
-      !path.append(ConstByteView(reinterpret_cast<const uint8_t*>(file_name), StringView(file_name).size()))) [[unlikely]]
-    return AmdFirmwareStatus::NoMemory;
   UniquePointer<filesystem::IFile> file;
-  const filesystem::Status opened = file_system.open_file(StringView(reinterpret_cast<const char*>(path.view().data()), path.size()), filesystem::OpenMode::Read, &file);
+  const filesystem::Status opened = filesystem::open_firmware(file_system, allocator_, StringView(file_name), &file);
   if (opened == filesystem::Status::NotFound) return AmdFirmwareStatus::NotFound;
   if (opened != filesystem::Status::Ok || !file) [[unlikely]] return AmdFirmwareStatus::ReadFailed;
   const uint64_t size = file->size();

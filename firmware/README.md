@@ -1,7 +1,9 @@
 # /firmware
 
-Microcode the OS loads at boot from `/firmware` on its root volume. The build copies this folder into the
-boot volume (`<build>/esp/firmware`); on an installed machine copy the files to `/firmware` on the system volume.
+Microcode the OS loads at boot. The build copies this folder into the boot volume (`<build>/esp/firmware`), which the running system sees as
+`/EFI/firmware`, and the installer copies that volume whole, so nothing has to be copied by hand. To use another version of a file, put it in
+`/firmware` on the primary partition (for the NPUs: `/Linux/lib/firmware/intel/vpu` and `/Linux/lib/firmware/amdnpu`): those are looked at first
+(`src/FileSystem/FirmwareFiles.hpp`).
 
 ## Contents
 
@@ -16,9 +18,13 @@ boot volume (`<build>/esp/firmware`); on an installed machine copy the files to 
 | `vcn_4_0_2.bin` | VCN 4.0.2 - Ryzen 7040/8040 "Phoenix", "Hawk Point" | Read and checked only |
 | `vcn_4_0_5.bin` | VCN 4.0.5 - Ryzen AI 300 "Strix Point", "Krackan Point" | Read and checked only |
 | `vcn_4_0_6.bin`, `vcn_4_0_6_1.bin` | VCN 4.0.6 - Ryzen AI Max "Strix Halo": first and second engine | Read and checked only (`_1` is not loaded yet) |
-| `amdnpu/1502_00/npu.sbin`, `npu_7.sbin` | AMD XDNA NPU (npu1) - Phoenix / Hawk Point (PCI 1022:1502 rev 0): firmware 1.5.2.380 and 1.5.5.391 | The driver tries `npu_7.sbin` first; `start_amd_device` takes the bytes, nothing loads them at boot yet |
-| `amdnpu/17f0_10/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu4) - Strix Point (1022:17F0 rev 0x10), and Strix Halo (npu6, rev 0x20), which the driver points at the same directory: 1.0.0.63 and 1.1.2.64 | As above |
-| `amdnpu/17f0_11/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu5) - Krackan Point (1022:17F0 rev 0x11): 1.0.0.166 and 1.1.2.65 | As above |
+| `amdnpu/1502_00/npu.sbin`, `npu_7.sbin` | AMD XDNA NPU (npu1) - Phoenix / Hawk Point (PCI 1022:1502 rev 0): firmware 1.5.2.380 and 1.5.5.391 | The driver tries `npu_7.sbin` first; loaded at boot |
+| `amdnpu/17f0_10/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu4) - Strix Point (1022:17F0 rev 0x10), and Krackan Point (npu6, rev 0x20), which the driver points at the same directory: 1.0.0.63 and 1.1.2.64 | As above |
+| `amdnpu/17f0_11/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu5) - Strix Halo, Ryzen AI Max (1022:17F0 rev 0x11): 1.0.0.166 and 1.1.2.65 | As above |
+| `intel/vpu/vpu_37xx_v1.bin` | Intel NPU - Meteor Lake, Arrow Lake | Loaded at boot |
+| `intel/vpu/vpu_40xx_v1.bin` | Intel NPU - Lunar Lake | Loaded at boot |
+| `intel/vpu/vpu_50xx_v1.bin` | Intel NPU - Panther Lake | Loaded at boot; the assistant does not compute on it yet |
+| `intel/vpu/vpu_60xx_v1.bin` | Intel NPU - Nova Lake | As above |
 | `vegam_uvd.bin` | Unified Video Decoder 6.3 - Radeon RX Vega M (PCI 1002:694C, 694E, 694F; amdgpu's VEGAM), firmware 1.130 | |
 | `vegam_vce.bin` | Video Coding Engine 3.4 (H.264 encode) - Radeon RX Vega M (PCI 1002:694C, 694E, 694F; amdgpu's VEGAM), firmware 53.21 (binary id 3) | |
 | `vegam_pfp.bin`, `vegam_me.bin`, `vegam_ce.bin` | Command processor (graphics) microcode: PFP, ME, CE - Radeon RX Vega M (amdgpu's VEGAM), versions 243, 164, 137 | Loaded by the SMC |
@@ -29,6 +35,7 @@ boot volume (`<build>/esp/firmware`); on an installed machine copy the files to 
 | `ibt-17-16-1.sfi`, `ibt-17-0-1.sfi` | Intel Bluetooth firmware (USB 8087:0aaa and relatives) for the Wireless-AC 9560 (JfP, hardware variant 0x11): the bootloader names the file `ibt-<variant>-<hardware revision>-<firmware revision>.sfi`; revision 16 is the common one, 0 the older | The Bluetooth service reads `/firmware/<name>` without the `intel/` of Linux's path; the controller's log line says which one it asks for |
 | `LICENSE.amdgpu` | The license these files are distributed under | Must stay with them |
 | `LICENSE.amdnpu` | The license the AMD NPU files (`amdnpu/`) are distributed under | Must stay with them |
+| `LICENSE.intel_vpu` | The license the Intel NPU files (`intel/vpu/`) are distributed under | Must stay with them |
 | `LICENCE.iwlwifi_firmware` | The license the Intel Wi-Fi file is distributed under | Must stay with it |
 | `LICENCE.ibt_firmware` | The license the Intel Bluetooth files are distributed under | Must stay with them |
 
@@ -97,6 +104,18 @@ a0604a0685a322e0ab2c3bd019bf862498c7b2b440ca6f515e0c8d7f849ac517  ibt-17-16-1.sf
 
 Each is a 644 byte signed header (the CSS header, an RSA public key and a signature, which the controller's bootloader checks) followed by a run of HCI commands, 2727 and 2525 of them, the last the Write Boot Params command with the boot address 0x00040800. `src/Hardware/Bluetooth/IntelBluetooth` sends the header and the commands in fragments that end on four bytes (all of them do, with at most 248 bytes) and `BluetoothTest` loads both files through a model of the bootloader, cut and damaged. The `.ddc` configuration files of the package are not used. Files for other hardware variants (the Wireless-AC 9260's ThP, `ibt-18-*`, and the rest) are not included: if the log says a controller asks for another file, add it from linux-firmware.
 
+The Intel NPU files are `firmware/bin/vpu_*_v1.bin` of Intel's Linux NPU driver (https://github.com/intel/linux-npu-driver, main branch, version 1.39.1, taken
+2026-12-15), firmware of 28 October 2026, unmodified. `LICENSE.intel_vpu` is the `COPYRIGHT` file beside them. SHA-256:
+
+```
+5e9e0460ec72120138adc209abb6dda46ac465172b1fc914039890083055d8aa  intel/vpu/vpu_37xx_v1.bin
+c9736631c9194f46b348196d838cfbdcfe5b4eb19dff603cb38eef0013a86a13  intel/vpu/vpu_40xx_v1.bin
+a45d5f1a06fb6807da012851ce96fe148ec2775ec8f323c3b74eb56d85a319e6  intel/vpu/vpu_50xx_v1.bin
+b76b4bf67982926622f4339f7df26e7d715f47ea0efdc69db5624655c8fbf7b4  intel/vpu/vpu_60xx_v1.bin
+```
+
+`IntelNpuDeviceTest` reads all four and checks that the driver's parser accepts them.
+
 ## License
 
 These files are AMD's, not part of TheoryCraftOS, and are not covered by the AGPL that covers the rest of the repository. They are redistributed
@@ -105,3 +124,5 @@ in binary form only, under `LICENSE.amdgpu` (reproduced here, as it requires). N
 The Intel file is Intel's, redistributed in binary form only under `LICENCE.iwlwifi_firmware` (reproduced here, as it requires): the copyright notice and disclaimer travel with it, Intel's name may not be used to endorse anything, and no reverse engineering, decompilation or disassembly is permitted.
 
 The Intel Bluetooth files are Intel's too, redistributed in binary form only under `LICENCE.ibt_firmware` (reproduced here), with the same conditions.
+
+The Intel NPU files are Intel's, redistributed in binary form only under `LICENSE.intel_vpu` (reproduced here), with the same conditions: unmodified, the notice and disclaimer travel with them, no endorsement, and no reverse engineering, decompilation or disassembly.

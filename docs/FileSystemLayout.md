@@ -49,8 +49,10 @@ desktop entries (`.desktop`) under `/usr/share/applications`, `/usr/local/share/
 the next time the Start menu opens; only entries whose program is a PE or ELF file on the disk are shown, and uninstallers are left out.
 
 Device firmware follows the Linux convention: `/Linux/lib/firmware` (`kLinuxFirmware`), seen by Linux processes as `/lib/firmware`. The Intel NPU driver reads
-`/Linux/lib/firmware/intel/vpu/vpu_<generation>_v1.bin` (`kLinuxFirmwareIntelVpu`; the file comes from the linux-firmware package, the OS does not carry it),
+`/Linux/lib/firmware/intel/vpu/vpu_<generation>_v1.bin` (`kLinuxFirmwareIntelVpu`),
 the AMD one `/Linux/lib/firmware/amdnpu/<id>_<revision>/npu_7.sbin` or `npu.sbin` (`kLinuxFirmwareAmdNpu`; see [AmdNpu.md](AmdNpu.md)).
+The other drivers read `/firmware/<name>` (`kFirmware`), which the user makes when one is needed. All of them fall back to the files the system comes with, in
+`/EFI/firmware` on the boot volume (`kBootFirmware`, the repository's `firmware` folder), so these folders are only for other versions and for files the system does not carry.
 
 A Linux process also sees the Windows tree at `/mnt/c` (`kLinuxWindowsDrive`), as under WSL: `/mnt/c/Users/Public` is the Windows process's
 `C:\Users\Public`, with names compared without regard to case as Windows does. It is the one place the two views overlap, so that files and unix
