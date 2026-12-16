@@ -19,6 +19,7 @@
 #include "Kernel/Interrupts.hpp"
 #include "console.hpp"
 #include "Hardware/Guest/PvPanic.hpp"
+#include "HardwareTest/HardwareTestService.hpp"
 #include "Hardware/IoPort.hpp"
 #include "Kernel/Apic.hpp"
 #include "Kernel/Thread.hpp"
@@ -230,6 +231,7 @@ void panic(const char* what, const Frame* frame) {
   }
 #endif
   hardware::PvPanic::notify_panic();  // tell the host before the machine goes quiet
+  hardware_test::restart_after_panic();   // (only in a test on a real machine)
   for (;;) __asm__ volatile("hlt");
 }
 

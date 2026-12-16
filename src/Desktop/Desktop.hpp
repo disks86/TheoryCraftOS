@@ -456,7 +456,7 @@ class Desktop {
   // (every setter is thread-safe, see UiGuard).
   // Starts the render and handler threads; false if threads are unavailable (then use step()).
   bool start();
-  // Ends both threads (what was queued still runs).
+  // Ends both threads (what was queued still runs), and those of the App Manager and the browsers. Before anything the desktop was given goes away.
   void stop();
   // Where the desktop reports trouble it can see but not fix (no screen output: the screen may be what is stuck).
   void set_diagnostic_output(void (*write)(StringView text)) { diagnostic_ = write; }

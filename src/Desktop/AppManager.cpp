@@ -157,7 +157,9 @@ AppManager::AppManager(allocators::IAllocator& allocator)
   update_controls();
 }
 
-AppManager::~AppManager() {
+AppManager::~AppManager() { stop_work(); }
+
+void AppManager::stop_work() {
   __atomic_store_n(&progress_state_.cancel, true, __ATOMIC_RELAXED);      // (a download in progress stops, and the worker ends)
   worker_.stop();
 }

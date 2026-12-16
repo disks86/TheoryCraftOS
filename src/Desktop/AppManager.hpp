@@ -59,6 +59,8 @@ class AppManager : public gui::Frame {
   static constexpr uint64_t kMaxRows = 400;      // (the list shows the best matches; typing narrows it)
 
   explicit AppManager(allocators::IAllocator& allocator);
+  // Ends the work in progress and waits for its thread; nothing is started after it. Before the network and the files it uses go (Desktop::stop).
+  void stop_work();
   ~AppManager();
 
   // Where programs are installed (the OS file system, which holds /Linux and /AppStore) and how the network is reached. Either may be null: nothing can be

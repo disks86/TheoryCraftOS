@@ -19,7 +19,8 @@
 // Makes a disk image of an installed system, for writing to a USB stick (dd) and starting a computer from it: the same installation the
 // installer application does (src/Install/DiskInstaller.hpp, docs/Installer.md), onto an image file, from the build's ESP folder and primary image.
 // The stick then installs the system on the computer's own disk with "Install TheoryCraftOS".
-// Usage: install_image <image> <size, e.g. 4G> <esp folder> <primary image>
+// Usage: install_image <image> <size, e.g. 4G> <esp folder> <primary image> [everything]
+// "everything": the whole primary image, not only the system's folders (a test's own programs: scripts/hil-run.py).
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -137,7 +138,8 @@ class Progress final : public install::IInstallObserver {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 5) { fprintf(stderr, "usage: install_image <image> <size, e.g. 4G> <esp folder> <primary image>\n"); return 2; }
+  const bool everything = argc == 6 && strcmp(argv[5], "everything") == 0;
+  if (argc != 5 && !everything) { fprintf(stderr, "usage: install_image <image> <size, e.g. 4G> <esp folder> <primary image> [everything]\n"); return 2; }
   uint64_t bytes = 0;
   if (!parse_size(argv[2], &bytes) || bytes < install::kMinimumDiskBytes) {
     fprintf(stderr, "install_image: the size %s is not one of at least 2G\n", argv[2]);
@@ -187,8 +189,14 @@ int main(int argc, char** argv) {
       {primary.get(), layout::kLinuxFirmware, install::TargetVolume::Root, layout::kLinuxFirmware, true},
   };
   const StringView skip[] = {layout::kWindowsRegistryFolder};
-  plan.items = ArrayView<const install::CopyItem>(items);
-  plan.skip = ArrayView<const StringView>(skip);
+  // ... and when it installs everything: the whole volume but what lives only while the system runs.
+  const install::CopyItem all_items[] = {
+      {&esp_source, "/", install::TargetVolume::Esp, "/", false},
+      {primary.get(), "/", install::TargetVolume::Root, "/", false},
+  };
+  const StringView all_skip[] = {layout::kLinuxRun, layout::kLinuxTmp};
+  plan.items = everything ? ArrayView<const install::CopyItem>(all_items) : ArrayView<const install::CopyItem>(items);
+  plan.skip = everything ? ArrayView<const StringView>(all_skip) : ArrayView<const StringView>(skip);
 
   Progress progress;
   install::InstallResult result(allocator);

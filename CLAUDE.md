@@ -46,6 +46,16 @@ piped into grep. The run targets open a window, read the terminal and never end 
 - A run longer than about 90 seconds goes in the background (`run_in_background`), not in a foreground command with a short timeout.
 - Example: `scripts/qemu-run.py --make --until 'autorun: ended' --grep '^forktest'`.
 
+## Running the OS on real hardware
+
+`scripts/hil-run.py run` boots a build on the real test machine through a KVM over IP (GLKVM or PiKVM), with the options, the summary and
+the exit statuses of `scripts/qemu-run.py`. See [docs/HardwareTesting.md](docs/HardwareTesting.md).
+
+- It restarts that machine, so try the change under QEMU first, and run it only when the user wants a run on the hardware.
+- Never pass `--internal-disks` unless the user asks for it: it lets the OS write to the machine's own disks.
+- The login is the user's: if the session has ended, ask them to run `scripts/hil-run.py login` in a terminal.
+- A run takes minutes (a 2 GB upload first), so start it in the background.
+
 ## Compatibility layers are implemented to completion
 
 The Windows and Linux userlands (ntdll, kernel32, user32, gdi32, the other system DLLs, Linux syscalls, the vDSO, glibc-facing
