@@ -42,6 +42,8 @@ class KnowledgeDownload {
   [[nodiscard]] Result newest(StringView id, BookOffer* out, Reporter& report);
   // A small answer, with a few tries.
   [[nodiscard]] Result fetch(StringView url, uint64_t limit, Reporter& report, String* body);
+  // Waits before the next try. False if it was cancelled.
+  bool pause(uint32_t attempt, Reporter& report);
   // After a failure: the technical reason (what the network said), or "".
   StringView detail() const { return detail_; }
 
@@ -49,7 +51,6 @@ class KnowledgeDownload {
   Result describe(KnowledgeRecord* record, Reporter& report, uint64_t* have);
   Result hash_what_is_here(const KnowledgeRecord& record, uint64_t have, crypto::Hasher* hasher, Reporter& report);
   Result fetch_archive(KnowledgeRecord* record, Reporter& report);
-  bool pause(uint32_t attempt, Reporter& report);
 
   KnowledgeStore& store_;
   INetwork& network_;

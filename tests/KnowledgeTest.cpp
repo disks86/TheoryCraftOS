@@ -30,6 +30,7 @@
 #include "Knowledge/KnowledgeStore.hpp"
 #include "Knowledge/SearchText.hpp"
 #include "KnowledgeTestData.hpp"
+#include "LabelTestData.hpp"
 
 using namespace knowledge;
 using filesystem::RamFileSystem;
@@ -344,6 +345,7 @@ void test_catalog() {
   CHECK(library_search_url("first aid & more", &url) && !url.view().contains(" ") && url.view().contains("%26") && library_versions_url("b_en_all_maxi", &url) && url.view().ends_with("name=b_en_all"));
   StringView id, version;
   CHECK(split_name("nhs.uk_en_medicines_2025-12", &id, &version) && id == "nhs.uk_en_medicines" && version == "2025-12");
+  CHECK(split_name("labels_2025-12-31", &id, &version) && id == "labels" && version == "2025-12-31" && !split_name("labels_2025-12-3x", &id, &version) && !split_name("labels_2025-12x31", &id, &version));
   for (const char* name : {"", "_", "x", "x_2025", "_2025-12", "x_2025-1b", "2025-12"}) CHECK(!split_name(name, &id, &version));
   uint64_t size = 0;
   const std::string link = knowledge_test::metalink("hello");
@@ -378,7 +380,13 @@ void test_store() {
   r.bytes = all.size(), r.part_bytes = 20000;
   String text(g_a);
   CHECK(write_record(r, &text) && parse_record(text, "guide_2026-01", &back) && back.title == r.title && back.offer == "guide" && back.bytes == all.size() && back.part_bytes == 20000);
+  CHECK(back.part_count == 0 && back.part_ends.count() == 0);
+  r.part_count = 3;
+  CHECK(r.part_ends.push_back(100) && r.part_ends.push_back(250) && write_record(r, &text) && parse_record(text, "x", &back) && back.part_count == 3 && back.part_ends.count() == 2 && back.part_ends[1] == 250);
+  CHECK(parse_record("{\"part_count\":3,\"part_ends\":[5,9,9]}", "x", &back) && back.part_ends.count() == 2 && parse_record("{\"part_ends\":[5]}", "x", &back) && back.part_ends.count() == 0);
   for (uint64_t n = 0; n < text.size(); ++n) (void)parse_record(text.view().first(n), "x", &back);
+  r.part_count = 0;
+  r.part_ends.clear();
 
   // Written in parts, with a stop in between.
   KnowledgeStore store(g_a, fs, kClock, 20000);
@@ -606,7 +614,7 @@ void test_service() {
     CHECK(offers > 60);
     CHECK(s.refresh_offers());
     s.with_offers([&](ArrayView<const UniquePointer<BookOffer>> o, auto) { offers = o.size(); });
-    CHECK(offers == 4 && changes > 0);
+    CHECK(offers == 5 && changes > 0);      // (the drug labels are always among them)
     uint32_t count = 0;
     CHECK(s.set_bytes("Medicine", Tier::Standard, &count) > 0 && count == 2);
     CHECK(s.download("first_en") && !s.download("first_en") && !s.download("no_such"));
@@ -617,6 +625,34 @@ void test_service() {
     CHECK(!state(s).failed && s.set_bytes("Medicine", Tier::Standard, &count) > 0 && count == 1 && s.download_set("Medicine", Tier::Comprehensive) == 2);
     s.with_books([&](ArrayView<const UniquePointer<KnowledgeRecord>> b) { CHECK(b.size() == 3); });
     CHECK(s.remove("second_en_2026-01") && s.remove("third_en_2026-01"));
+
+    // The drug labels: fetched from another server, and made into a library here. An update of the list says when there are newer ones.
+    label_test::publish(g_a, server, "2026-12-30", 2, 10);
+    const auto labels_offered = [&](StringView version) {
+      bool right = false;
+      s.with_offers([&](ArrayView<const UniquePointer<BookOffer>> o, auto) {
+        for (const UniquePointer<BookOffer>& one : o) right = right || (one->id == kLabelOffer && one->version == version && one->group == "Medicine");
+      });
+      return right;
+    };
+    const auto labels_here = [&](StringView version) {
+      uint32_t count = 0;
+      bool right = false;
+      s.with_books([&](ArrayView<const UniquePointer<KnowledgeRecord>> b) {
+        for (const UniquePointer<KnowledgeRecord>& one : b)
+          if (one->offer == kLabelOffer) ++count, right = one->finished && one->version == version;
+      });
+      return right && count == 1;
+    };
+    CHECK(labels_offered("2026-12-16") && s.download(kLabelOffer) && !state(s).failed && labels_here("2026-12-30"));      // (the list here was older than what the server has)
+    CHECK(s.refresh_offers() && labels_offered("2026-12-30") && !s.download(kLabelOffer));
+    label_test::publish(g_a, server, "2027-01-06", 2, 10);
+    CHECK(s.refresh_offers() && labels_offered("2027-01-06") && s.download(kLabelOffer) && labels_here("2027-01-06"));
+    CHECK(s.search("zorbine", "openfda_en_drug-labels_2027-01-06"));
+    s.with_found([&](ArrayView<const UniquePointer<FoundPage>> f) { CHECK(f.size() == 20); });
+    server.files.erase(kLabelListUrl);
+    CHECK(s.refresh_offers() && labels_offered("2027-01-06"));      // (what was known stays)
+    CHECK(s.remove("openfda_en_drug-labels_2027-01-06"));
 
     // Reading, searching, bookmarks.
     String address(g_a);

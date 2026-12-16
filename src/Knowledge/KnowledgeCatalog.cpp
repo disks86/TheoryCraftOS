@@ -204,9 +204,10 @@ bool split_name(StringView file, StringView* id, StringView* version) {
   uint64_t line = file.size();
   while (line > 0 && file[line - 1] != '_') --line;
   if (line < 2 || !plain_name(file)) return false;
-  // "2025-12", sometimes with a letter behind it
+  // "2025-12", sometimes with a letter behind it, or a whole date
   const StringView v = file.without_prefix(line);
-  if (v.size() < 7 || v.size() > 8 || v[4] != '-') return false;
+  const bool dated = v.size() == 10 && v[7] == '-' && static_cast<uint8_t>(v[8] - '0') < 10 && static_cast<uint8_t>(v[9] - '0') < 10;
+  if (v.size() < 7 || (v.size() > 8 && !dated) || v[4] != '-') return false;
   for (uint64_t i = 0; i < 7; ++i)
     if (i != 4 && static_cast<uint8_t>(v[i] - '0') >= 10) return false;
   *id = file.first(line - 1);

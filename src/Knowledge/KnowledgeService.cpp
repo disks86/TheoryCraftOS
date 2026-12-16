@@ -17,6 +17,7 @@
  */
 
 #include "Knowledge/KnowledgeService.hpp"
+#include "Knowledge/LabelDownload.hpp"
 #include "Ai/Value.hpp"
 #include "Desktop/AppMan/InstallFiles.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -88,6 +89,9 @@ void KnowledgeService::start() {
   const bool published = shared::read_text_file(*host_.files, allocator_, layout::kKnowledgeCollections, kMaxListBytes, &text) && parse_collections(allocator_, text, &offers);
   if (published && shared::read_text_file(*host_.files, allocator_, layout::kKnowledgeWikipedias, kMaxListBytes, &text)) (void)parse_wikipedias(allocator_, text, &offers);
   if (!published && !built_in_catalog(allocator_, &offers)) [[unlikely]] offers.clear();
+  LabelList labels(allocator_);
+  const bool listed = shared::read_text_file(*host_.files, allocator_, layout::kKnowledgeLabels, kMaxListBytes, &text) && parse_label_list(text, &labels);
+  (void)add_label_offer(allocator_, listed ? &labels : nullptr, &offers);
   {
     kernel::ScopedMutex guard(lock_);
     move_all(&offers, &offers_);
@@ -618,12 +622,17 @@ void KnowledgeService::renamed(void* self, StringView file) {
 }
 
 void KnowledgeService::fetch_book(Job& job) {
-  KnowledgeDownload download(store_, *host_.network);
   KnowledgeRecord& record = job.record;
   String asked(allocator_);
   if (!asked.assign(record.file)) [[unlikely]] return;
-  download.on_renamed(&KnowledgeService::renamed, this);
-  const Result r = download.run(&record, &progress_[0]);
+  String detail(allocator_);
+  const auto run = [&](auto&& download) {
+    download.on_renamed(&KnowledgeService::renamed, this);
+    const Result result = download.run(&record, &progress_[0]);
+    (void)detail.assign(download.detail());
+    return result;
+  };
+  const Result r = record.offer == kLabelOffer ? run(LabelDownload(store_, *host_.network)) : run(KnowledgeDownload(store_, *host_.network));
   bool removed = false;
   List<String> old(allocator_);
   {
@@ -640,7 +649,7 @@ void KnowledgeService::fetch_book(Job& job) {
     return;
   }
   reload();
-  finished(record.title, r, download.detail());
+  finished(record.title, r, detail);
   for (const String& file : old.view()) (void)remove(file);
 }
 
@@ -664,6 +673,13 @@ void KnowledgeService::fetch_offers() {
     return;
   }
   filesystem::IFileSystem& files = *host_.files;
+  // The drug labels have a list of their own; without an answer what was known of them stays.
+  LabelList labels(allocator_);
+  String text(allocator_), kept(allocator_);
+  bool listed = download.fetch(kLabelListUrl, kMaxLabelListBytes, report, &text) == Result::Ok && parse_label_list(text, &labels);
+  if (listed) (void)(write_label_list(labels, &kept) && shared::make_folders(files, layout::kKnowledgeFolder) && shared::write_text_file(files, layout::kKnowledgeLabels, kept));
+  else listed = shared::read_text_file(files, allocator_, layout::kKnowledgeLabels, kMaxListBytes, &text) && parse_label_list(text, &labels);
+  (void)add_label_offer(allocator_, listed ? &labels : nullptr, &offers);
   (void)(shared::make_folders(files, layout::kKnowledgeFolder) && shared::write_text_file(files, layout::kKnowledgeWikipedias, wikipedias) && shared::write_text_file(files, layout::kKnowledgeCollections, collections));
   kernel::ScopedMutex guard(lock_);
   move_all(&offers, &offers_);

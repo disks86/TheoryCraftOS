@@ -303,6 +303,56 @@ static void limits() {
   CHECK(allocator.live == 0);
 }
 
+// The compressor: what it makes must be read by the decoder here and by the zstd command, and be about as small as that command's quick settings.
+static void compressor() {
+  TestAllocator a;
+  {
+    media::ZstdCompressor z(a);
+    std::vector<Bytes> inputs = {Bytes(), Bytes(1, 'x'), Bytes(7, 'x'), Bytes(40, 'x'), Bytes(5000, 'x'), Bytes(300000, 0), random_bytes(100), random_bytes(200000)};
+    for (const uint32_t n : {2u, 9u, 33u, 63u, 64u, 65u, 255u, 1023u, 1024u, 1025u, 4095u, 4096u, 16383u, 16384u, 131071u, 131072u, 131073u, 262144u, 700001u}) {
+      inputs.push_back(text(n));
+      inputs.push_back(mixed(n));
+      inputs.push_back(pattern(n, 1 + n % 13));
+      inputs.push_back(pattern(n, 300));
+    }
+    for (int i = 0; i < 400; ++i) {
+      // Few or many different bytes, unevenly spread, with repeats near and far.
+      Bytes b;
+      const uint32_t size = static_cast<uint32_t>(next_random() % (i % 10 ? 6000 : 400000)), letters = 1 + static_cast<uint32_t>(next_random() % 256), skew = static_cast<uint32_t>(next_random() % 5);
+      while (b.size() < size) {
+        if (b.size() > 8 && next_random() % 6 == 0) {
+          const uint64_t length = 1 + next_random() % (next_random() % 20 ? 40 : 90000), distance = 1 + next_random() % (next_random() % 3 ? (b.size() < 64 ? b.size() : 64) : b.size());
+          for (uint64_t k = 0; k < length; ++k) b.push_back(b[b.size() - distance]);
+        } else {
+          uint64_t v = next_random() % letters;
+          for (uint32_t k = 0; k < skew; ++k) v = v ? next_random() % (v + 1) : 0;
+          b.push_back(static_cast<uint8_t>(v));
+        }
+      }
+      inputs.push_back(b);
+    }
+    uint64_t plain = 0, packed = 0;
+    for (const Bytes& in : inputs)
+      for (const uint32_t effort : {1u, 16u}) {
+        ByteBuffer out(a), back(a);
+        CHECK(z.compress(ConstByteView(in.data(), in.size()), &out, effort));
+        CHECK(media::zstd_decompress(out.view(), &back, in.size()) && back.size() == in.size() && (in.empty() || memcmp(back.view().data(), in.data(), in.size()) == 0));
+        CHECK(out.size() <= in.size() + 16 + (in.size() >> 17) * 3 + 3);
+        plain += in.size(), packed += out.size();
+        const std::string path = g_dir + "/ours.zst", unpacked = g_dir + "/ours";
+        CHECK(write_file(path, Bytes(out.view().data(), out.view().data() + out.size())) && system(("zstd -q -d -f -o '" + unpacked + "' '" + path + "'").c_str()) == 0);
+        Bytes theirs;
+        CHECK(read_file(unpacked, &theirs) && theirs == in);
+      }
+    ByteBuffer small(a);
+    Bytes theirs;
+    const Bytes words = text(1 << 20);
+    CHECK(z.compress(ConstByteView(words.data(), words.size()), &small) && compress(words, "-3", &theirs) && small.size() < theirs.size() * 5 / 4);
+    printf("compressor: %llu bytes to %llu; text %llu, zstd -3 makes %zu\n", (unsigned long long)plain, (unsigned long long)packed, (unsigned long long)small.size(), theirs.size());
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   const char* base = getenv("ZSTD_TEST_DIR");
   std::string root = base ? base : "/tmp/claude-1000/zstdtest";
@@ -422,6 +472,7 @@ int main() {
   }
 
   limits();
+  compressor();
 
   printf("%s: %d checks (%d zstd fixtures), %d failed\n", g_failed ? "FAILED" : "PASSED", g_checks, g_fixtures, g_failed);
   if (!g_failed) {

@@ -155,9 +155,7 @@ const ZipEntry* ZipReader::find(StringView name) const {
   return nullptr;
 }
 
-bool ZipReader::extract(const ZipEntry& entry, uint64_t max_size, ByteBuffer* out) {
-  if (entry.encrypted || (entry.method != 0 && entry.method != 8) || entry.size > max_size) return false;
-  if (entry.method == 0 && entry.compressed_size != entry.size) return false;
+bool ZipReader::data_offset(const ZipEntry& entry, uint64_t* offset) {
   // The local header says where the data starts (its name and extra field need not be as long as the directory's).
   ByteBuffer block(allocator_);
   if (!read_at(source_, entry.header_offset, kLocalSize, &block)) [[unlikely]] return false;
@@ -166,18 +164,71 @@ bool ZipReader::extract(const ZipEntry& entry, uint64_t max_size, ByteBuffer* ou
   local.skip(22);
   const uint64_t name_size = local.le16(), extra_size = local.le16();
   if (!local.ok()) [[unlikely]] return false;
-  const uint64_t data_offset = entry.header_offset + kLocalSize + name_size + extra_size;      // (three 16 bit sizes on a checked offset: cannot wrap)
+  *offset = entry.header_offset + kLocalSize + name_size + extra_size;      // (three 16 bit sizes on a checked offset: cannot wrap)
+  return true;
+}
+
+bool ZipReader::extract(const ZipEntry& entry, uint64_t max_size, ByteBuffer* out) {
+  if (entry.encrypted || (entry.method != 0 && entry.method != 8) || entry.size > max_size) return false;
+  if (entry.method == 0 && entry.compressed_size != entry.size) return false;
+  ByteBuffer block(allocator_);
+  uint64_t data_at = 0;
+  if (!data_offset(entry, &data_at)) return false;
   const uint64_t start = out->size();
   bool ok;
   if (entry.method == 0) {
-    ok = data_offset <= source_.size() && entry.size <= source_.size() - data_offset && out->put_zeros(entry.size) &&
-         source_.read(data_offset, out->writable_view().subview(start));
+    ok = data_at <= source_.size() && entry.size <= source_.size() - data_at && out->put_zeros(entry.size) &&
+         source_.read(data_at, out->writable_view().subview(start));
   } else {
-    ok = read_at(source_, data_offset, entry.compressed_size, &block) && inflate(block.view(), out, entry.size, true) && out->size() - start == entry.size;
+    ok = read_at(source_, data_at, entry.compressed_size, &block) && inflate(block.view(), out, entry.size, true) && out->size() - start == entry.size;
   }
   ok = ok && crc32(out->view().subview(start)) == entry.crc;
   if (!ok) out->truncate(start);
   return ok;
+}
+
+namespace {
+
+// A member's data on the way to a sink: counted, and its checksum taken.
+class MemberStream final : public InflateStream {
+ public:
+  MemberStream(IZipSource& source, uint64_t offset, uint64_t packed, uint64_t size, ZipReader::ISink& sink) : source_(source), sink_(sink), offset_(offset), packed_(packed), size_(size) {}
+  uint64_t read(ByteView out) override {
+    const ByteView piece = out.at_most(packed_);
+    if (piece.empty() || !source_.read(offset_, piece)) return 0;
+    offset_ += piece.size(), packed_ -= piece.size();
+    return piece.size();
+  }
+  bool write(ConstByteView bytes) override {
+    if (bytes.size() > size_) [[unlikely]] return false;
+    size_ -= bytes.size();
+    crc_ = crc32(bytes, crc_);
+    return bytes.empty() || sink_.take(bytes);
+  }
+  bool ended_with(uint32_t crc) const { return size_ == 0 && crc_ == crc; }
+
+ private:
+  IZipSource& source_;
+  ZipReader::ISink& sink_;
+  uint64_t offset_, packed_;      // what is still to be read
+  uint64_t size_;                 // and to come out
+  uint32_t crc_ = 0;
+};
+
+}  // namespace
+
+bool ZipReader::extract_to(const ZipEntry& entry, ISink& sink) {
+  if (entry.encrypted || (entry.method != 0 && entry.method != 8) || (entry.method == 0 && entry.compressed_size != entry.size)) return false;
+  uint64_t data_at = 0;
+  if (!data_offset(entry, &data_at) || data_at > source_.size() || entry.compressed_size > source_.size() - data_at) return false;
+  MemberStream stream(source_, data_at, entry.compressed_size, entry.size, sink);
+  if (entry.method == 8) return inflate_stream(stream, allocator_) && stream.ended_with(entry.crc);
+  constexpr uint64_t kPiece = 256u << 10;
+  ByteBuffer piece(allocator_);
+  if (!piece.append_unwritten(kPiece)) [[unlikely]] return false;
+  for (uint64_t got = 0; (got = stream.read(piece.writable_view())) != 0;)
+    if (!stream.write(piece.view().first(got))) return false;
+  return stream.ended_with(entry.crc);
 }
 
 // --- ZipWriter ---------------------------------------------------------------------------------------------------------------------------

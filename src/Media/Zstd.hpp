@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteBuffer.hpp"
+#include "Utility/UniquePointer.hpp"
 
 namespace media {
 
@@ -35,5 +36,23 @@ namespace media {
 // (counted from what `out` held on entry: a guard against decompression bombs). Working memory (about 12 KiB of
 // tables, plus up to 128 KiB of literals) comes from `out`'s allocator.
 [[nodiscard]] bool zstd_decompress(ConstByteView in, ByteBuffer* out, uint64_t max_output);
+
+// Compresses into one Zstandard frame (with its size and a checksum) that any decoder reads. Keeps its working memory (about 0.5 MiB, and four bytes for each
+// byte of the input) from one call to the next. One call at a time.
+class ZstdCompressor {
+ public:
+  static constexpr uint64_t kMaxInput = 64u << 20;
+  explicit ZstdCompressor(allocators::IAllocator& allocator);
+  ~ZstdCompressor();
+  ZstdCompressor(const ZstdCompressor&) = delete;
+  ZstdCompressor& operator=(const ZstdCompressor&) = delete;
+  // Appends the frame to *out. `effort`: how many earlier places each match is chosen from. False if `in` is too large or memory ran out (*out may then have
+  // the beginning of a frame).
+  [[nodiscard]] bool compress(ConstByteView in, ByteBuffer* out, uint32_t effort = 16);
+
+ private:
+  struct State;
+  UniquePointer<State> state_;
+};
 
 }  // namespace media

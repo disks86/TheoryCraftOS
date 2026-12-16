@@ -141,6 +141,7 @@ inline constexpr const char* kMapsSettings = "/AppStore/Maps/settings.json";
 inline constexpr const char* kKnowledgeFolder = "/AppStore/KnowledgeBase";
 inline constexpr const char* kKnowledgeCollections = "/AppStore/KnowledgeBase/collections.json";
 inline constexpr const char* kKnowledgeWikipedias = "/AppStore/KnowledgeBase/wikipedia.json";
+inline constexpr const char* kKnowledgeLabels = "/AppStore/KnowledgeBase/drug-labels.json";      // (which drug labels openFDA has)
 inline constexpr const char* kKnowledgeSettings = "/AppStore/KnowledgeBase/settings.json";
 inline constexpr const char* kKnowledgeSettingsNew = "/AppStore/KnowledgeBase/settings.json.new";      // (written first, then put in its place)
 inline constexpr const char* kKnowledgeOpened = "/AppStore/KnowledgeBase/Opened";

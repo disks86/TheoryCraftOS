@@ -63,7 +63,7 @@ Result file_result(filesystem::Status status);
 Result archive_result(ZimResult result);
 
 struct KnowledgeRecord {
-  explicit KnowledgeRecord(allocators::IAllocator& a) : file(a), title(a), description(a), group(a), offer(a), version(a), language(a), url(a), digest(a) {}
+  explicit KnowledgeRecord(allocators::IAllocator& a) : file(a), title(a), description(a), group(a), offer(a), version(a), language(a), url(a), digest(a), part_ends(a) {}
   String file;                 // its name without the ending: "nhs.uk_en_medicines_2025-12"
   String title, description;
   String group;                // BookOffer::group; "" for a file of the user's
@@ -72,6 +72,10 @@ struct KnowledgeRecord {
   String url, digest;          // where it is from; "sha256:..." if the server says
   uint64_t bytes = 0;          // of the whole archive; 0: not known
   uint64_t part_bytes = 0;     // how large its files are (the last one may be smaller); 0: it is in one
+  // For what is downloaded in several pieces and made into a library then (LabelDownload): how many there are (0: not known), and where in the .part file the ones
+  // end that are here and were checked.
+  uint32_t part_count = 0;
+  List<uint64_t> part_ends;
   // Found out, not written down.
   bool finished = false;
   bool broken = false;         // it is all there but cannot be read: it can only be deleted
@@ -86,8 +90,9 @@ using KnowledgeRecords = List<UniquePointer<KnowledgeRecord>>;
 class KnowledgeStore {
  public:
   static constexpr uint64_t kPartBytes = uint64_t{2} << 30;
-  // Whether the files of an archive are meant, or those of one that is not complete yet.
-  enum class State : uint8_t { Finished, Unfinished };
+  // Whether the files of an archive are meant, or those of one that is not complete yet. Made, Runs and Index: an archive that is being made here, and what is
+  // needed only for that.
+  enum class State : uint8_t { Finished, Unfinished, Made, Runs, Index };
 
   // `part_bytes`: how large the files of a split archive are.
   KnowledgeStore(allocators::IAllocator& allocator, filesystem::IFileSystem& files, const Clock& clock = {}, uint64_t part_bytes = kPartBytes)
@@ -104,8 +109,12 @@ class KnowledgeStore {
   [[nodiscard]] filesystem::Status open_source(StringView file, State state, UniquePointer<media::IByteSource>* out) const;
   [[nodiscard]] ZimResult open_book(StringView file, SharedPointer<Book>* out) const;
   [[nodiscard]] bool save(const KnowledgeRecord& record);
-  // Turns the .part files into the library, once they were seen to be an archive.
-  [[nodiscard]] Result finish(const KnowledgeRecord& record);
+  // Turns the .part files (or the ones that were made) into the library, once they were seen to be an archive.
+  [[nodiscard]] Result finish(const KnowledgeRecord& record, State from = State::Unfinished);
+  // Removes the files of an archive that have this state. False if the disk refused.
+  [[nodiscard]] bool discard(StringView file, State state) { return remove_files(file, state); }
+  // Writes over the beginning of an archive's first file.
+  [[nodiscard]] filesystem::Status write_start(StringView file, State state, ConstByteView bytes);
   // finish() of a split archive that was interrupted leaves some of its files with the names of the finished one: they get their old names again.
   [[nodiscard]] filesystem::Status undo_finish(StringView file);
   // False while it is open somewhere, or if the disk refused.
@@ -141,7 +150,8 @@ class ArchiveAppender {
  public:
   explicit ArchiveAppender(KnowledgeStore& store) : store_(store), name_(store.allocator()), file_(store.allocator()) {}
   // The first `keep` bytes stay.
-  [[nodiscard]] filesystem::Status open(const KnowledgeRecord& record, uint64_t keep);
+  [[nodiscard]] filesystem::Status open(const KnowledgeRecord& record, uint64_t keep) { return open(record.file, KnowledgeStore::State::Unfinished, record.part_bytes, keep); }
+  [[nodiscard]] filesystem::Status open(StringView file, KnowledgeStore::State state, uint64_t part_bytes, uint64_t keep);
   [[nodiscard]] filesystem::Status append(ConstByteView bytes);
   [[nodiscard]] filesystem::Status flush() { return file_.flush(); }
   uint64_t size() const { return part_ * part_bytes_ + file_.size(); }
@@ -150,6 +160,7 @@ class ArchiveAppender {
   filesystem::Status open_part(uint64_t keep);
   KnowledgeStore& store_;
   String name_;
+  KnowledgeStore::State state_ = KnowledgeStore::State::Unfinished;
   maps::FileAppender file_;
   uint64_t part_bytes_ = 0, part_ = 0;
 };

@@ -87,7 +87,7 @@ enum class ModelResult : uint8_t {
 // Plain words: what happened and what to do about it.
 StringView result_text(ModelResult result);
 
-enum class ModelPhase : uint8_t { Idle, Asking, Checking, Downloading, Copying };
+enum class ModelPhase : uint8_t { Idle, Asking, Checking, Downloading, Copying, Preparing };      // (Preparing: what was downloaded is made into something else)
 
 // How far it is, shared by the thread that works and the one that draws. The worker writes everything but `cancel`, which the other thread sets: use the
 // functions. `changed` is called on the worker's thread, at most about five times a second (and at each new phase).
