@@ -51,6 +51,7 @@ struct Token {
   bool hidden = false;               // a space that collapsed away at the start or end of a line
   bool no_break = false;             // white-space nowrap or pre: a line may not end after it
   uint8_t vertical_align = 0;        // the vertical-align of the nearest inline box that sets one (0 baseline, 1 top, 2 middle, 3 bottom)
+  LayoutUnit raise;                  // how far above its place there it is put (sub, super and lengths; below: negative)
 };
 
 struct ChildrenResult {

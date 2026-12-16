@@ -1013,6 +1013,192 @@ void Page::set_pointer(uint32_t node_serial, bool pressed) {
   if (style_sheet().uses_pointer_state()) doc_.touch();
 }
 
+// --- Pointer and mouse events ---------------------------------------------------------------------------------------------------------------
+
+// Fires one event at an element, with its place in that element's box. False: prevented.
+bool Page::fire_pointer(dom::Node* target, const char* type, const EventInit& init) {
+  EventInit at = init;
+  // (from the last layout, the one the user sees: a moving mouse must not make the page be laid out again for every event)
+  const BoxRect* box = geometry_ready_ ? geometry_.find(target->serial) : nullptr;
+  if (box) {
+    at.has_offset = true;
+    at.offset_x = init.client_x - box->x;
+    at.offset_y = init.client_y + init.scroll_y - box->y;
+  }
+  return bindings_->dispatch(target, type, at);
+}
+
+// The pointer went from one element to another (nullptr: from or to outside the page): out and leave of the old one, over and enter of the new one. Enter and
+// leave do not bubble: every element the pointer came into or left gets its own.
+void Page::pointer_crossed(dom::Node* from, dom::Node* to, EventInit init) {
+  init.button = -1;
+  init.movement_x = init.movement_y = 0;
+  const struct { const char *out, *leave, *over, *enter; } kinds[] = {{"pointerout", "pointerleave", "pointerover", "pointerenter"}, {"mouseout", "mouseleave", "mouseover", "mouseenter"}};
+  const uint32_t from_serial = from ? from->serial : 0, to_serial = to ? to->serial : 0;
+  for (const auto& kind : kinds) {
+    if (&kind == &kinds[1]) {
+      if (mouse_suppressed_) break;
+      init.button = 0;
+    }
+    EventInit still = init;      // (enter and leave)
+    still.bubbles = still.cancelable = still.composed = false;
+    // (a listener may take an element away: each is looked up anew)
+    from = doc_.by_serial(from_serial);
+    to = doc_.by_serial(to_serial);
+    List<uint32_t> chain(allocator_);
+    if (from) {
+      init.related = still.related = to;
+      for (dom::Node* n = from; n && n->is_element(); n = n->parent)
+        if (!to || !dom::contains(n, to)) chain.push_back(n->serial);
+      (void)fire_pointer(from, kind.out, init);
+      for (const uint32_t serial : chain)
+        if (dom::Node* n = doc_.by_serial(serial)) (void)fire_pointer(n, kind.leave, still);
+    }
+    from = doc_.by_serial(from_serial);
+    to = doc_.by_serial(to_serial);
+    if (to) {
+      init.related = still.related = from;
+      chain.clear();
+      for (dom::Node* n = to; n && n->is_element(); n = n->parent)
+        if (!from || !dom::contains(n, from)) chain.push_back(n->serial);
+      (void)fire_pointer(to, kind.over, init);
+      for (uint64_t i = chain.count(); i-- > 0;)
+        if (dom::Node* n = doc_.by_serial(chain[i])) (void)fire_pointer(n, kind.enter, still);
+    }
+  }
+}
+
+bool Page::pointer(const PointerInput& input) {
+  // A frame's page takes what happens in it; the page the pointer was in before hears that it left.
+  const uint64_t frame = input.kind == PointerInput::Kind::Leave ? 0 : input.node >> 24;
+  const uint64_t was_frame = pointer_frame_;
+  if (was_frame != 0 && was_frame != frame) {
+    pointer_frame_ = 0;
+    if (was_frame <= frames_.count() && frames_[was_frame - 1]->page) {
+      PointerInput left = input;
+      left.kind = PointerInput::Kind::Leave;
+      left.node = 0;
+      (void)frames_[was_frame - 1]->page->pointer(left);
+    }
+  }
+  if (frame != 0) {
+    if (was_frame != frame && pointer_seen_) {
+      PointerInput left = input;
+      left.kind = PointerInput::Kind::Leave;
+      left.node = 0;
+      (void)pointer(left);
+    }
+    pointer_frame_ = frame;
+    if (frame > frames_.count() || !frames_[frame - 1]->page) return true;
+    PointerInput inside = input;
+    inside.node &= 0xFFFFFF;
+    return frames_[frame - 1]->page->pointer(inside);
+  }
+  if (!bindings_) return true;
+  using Kind = PointerInput::Kind;
+  EventInit init;
+  init.client_x = input.x;
+  init.client_y = input.y - scroll_y_;
+  init.scroll_y = scroll_y_;
+  init.buttons = input.buttons;
+  init.ctrl = input.ctrl;
+  init.shift = input.shift;
+  init.alt = input.alt;
+  if (pointer_seen_) {
+    init.movement_x = input.x - pointer_x_;
+    init.movement_y = input.y - pointer_y_;
+  }
+  pointer_x_ = input.x;
+  pointer_y_ = input.y;
+  pointer_seen_ = input.kind != Kind::Leave;
+  bindings_->set_pointer_buttons(input.buttons);
+
+  dom::Node* under = nullptr;
+  if (input.kind != Kind::Leave) {
+    under = doc_.by_serial(input.node);
+    while (under && !under->is_element()) under = under->parent;      // (a text answers for the element it is in)
+    if (!under || !dom::is_connected(under)) under = doc_.document_element();
+    if (dom::Node* modal = modal_dialog())
+      if (under && !dom::contains(modal, under)) under = modal;      // (the page behind a modal dialog gets nothing)
+  }
+  // What a script asked for with setPointerCapture() or releasePointerCapture() since the last event takes effect.
+  const auto follow_capture = [&] {
+    const uint32_t wanted = bindings_->pointer_capture();
+    if (wanted == captured_node_) return;
+    EventInit told = init;
+    told.cancelable = false;
+    told.button = -1;
+    if (dom::Node* old = doc_.by_serial(captured_node_)) (void)fire_pointer(old, "lostpointercapture", told);
+    captured_node_ = wanted;
+    dom::Node* now = doc_.by_serial(wanted);
+    if (now && dom::is_connected(now)) {
+      (void)fire_pointer(now, "gotpointercapture", told);
+    } else if (wanted != 0) {
+      captured_node_ = 0;
+      bindings_->clear_pointer_capture();
+    }
+  };
+  follow_capture();
+  dom::Node* target = captured_node_ ? doc_.by_serial(captured_node_) : under;
+  dom::Node* over = doc_.by_serial(over_node_);
+  if (over && !dom::is_connected(over)) over = nullptr;
+  if (over != target) {
+    over_node_ = target ? target->serial : 0;
+    pointer_crossed(over, target, init);
+  }
+  bool wanted = true;
+  // (the listeners of one event may take the target away or capture the pointer: it is looked up again before the next)
+  const uint32_t serial = target ? target->serial : 0;
+  const auto fire_at_target = [&](const char* type, const EventInit& what) {
+    dom::Node* n = doc_.by_serial(serial);
+    return !n || fire_pointer(n, type, what);
+  };
+  switch (input.kind) {
+    case Kind::Move: {
+      EventInit moved = init;
+      moved.button = -1;
+      (void)fire_at_target("pointermove", moved);
+      if (!mouse_suppressed_) (void)fire_at_target("mousemove", init);
+      break;
+    }
+    case Kind::Down: {
+      init.button = input.button;
+      init.detail = input.clicks;
+      press_clicks_ = input.clicks;
+      EventInit first = init;
+      first.detail = 0;
+      // (a second button pressed while one is held is a pointermove with the button's number, as the specification of pointer events says)
+      const bool chorded = (input.buttons & (input.buttons - 1)) != 0;
+      const bool taken = fire_at_target(chorded ? "pointermove" : "pointerdown", first);
+      if (!chorded && !taken) mouse_suppressed_ = true;
+      press_prevented_ = false;
+      if (!mouse_suppressed_ && !fire_at_target("mousedown", init)) {
+        press_prevented_ = true;
+        wanted = false;
+      }
+      break;
+    }
+    case Kind::Up: {
+      init.button = input.button;
+      init.detail = input.clicks;
+      EventInit first = init;
+      first.detail = 0;
+      (void)fire_at_target(input.buttons != 0 ? "pointermove" : "pointerup", first);
+      if (!mouse_suppressed_) (void)fire_at_target("mouseup", init);
+      if (input.buttons == 0) {
+        mouse_suppressed_ = false;
+        bindings_->clear_pointer_capture();
+        follow_capture();
+      }
+      break;
+    }
+    case Kind::Leave: break;
+  }
+  deliver_object_events();
+  flush_errors();
+  return wanted;
+}
+
 void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int32_t lx, int32_t ly, uint32_t w, uint32_t h) {
   if (node_serial >> 24) {   // in a frame: its page takes it
     const uint64_t frame = (node_serial >> 24) - 1;
@@ -1030,7 +1216,11 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
     if (!dom::contains(modal, n)) return;   // (the page behind a modal dialog does not take clicks)
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->has_focus()) frames_[i]->page->blur();
-  press_focus(n);
+  struct PressEnds {      // (what the page said about the press holds until the click it made is over)
+    bool& prevented;
+    ~PressEnds() { prevented = false; }
+  } press_ends{press_prevented_};
+  if (!press_prevented_) press_focus(n);
   if (!bindings_) {   // no scripts: a click only follows a link
     if ((object == static_cast<uint8_t>(ObjectKind::Video) || object == static_cast<uint8_t>(ObjectKind::Audio)) && objects_.object_clicked(node_serial, lx, ly, w, h)) return;
     if (activate_control(n)) return;
@@ -1047,15 +1237,20 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
   }
   EventInit init;
   init.client_x = x;
-  init.client_y = y;
-  init.detail = 1;
-  if (bindings_->dispatch(n, "click", init)) {
+  init.client_y = y - scroll_y_;
+  init.scroll_y = scroll_y_;
+  init.detail = press_clicks_;
+  const bool twice = press_clicks_ == 2;
+  press_clicks_ = 1;
+  if (fire_pointer(n, "click", init)) {
     if ((object == static_cast<uint8_t>(ObjectKind::Video) || object == static_cast<uint8_t>(ObjectKind::Audio)) && objects_.object_clicked(node_serial, lx, ly, w, h)) {
       // (the control bar or the picture of a video took it)
     } else {
       bindings_->activate(n);
     }
   }
+  if (twice)
+    if (dom::Node* again = doc_.by_serial(node_serial)) (void)fire_pointer(again, "dblclick", init);
   deliver_object_events();
   if (bindings_->errors()) {
     String text(allocator_);
@@ -1910,7 +2105,7 @@ bool Page::activate_control(dom::Node* node) {
   }
   dom::Node* done = bindings_ ? bindings_->take_pre_activated() : nullptr;
   if (!c) {
-    if (focus_) set_focus(nullptr);
+    if (focus_ && !press_prevented_) set_focus(nullptr);
     return false;
   }
   if (done == c) return true;   // (a checkbox or radio button that its click event already changed)

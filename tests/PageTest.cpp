@@ -1285,6 +1285,85 @@ static void test_page_rendering() {
   CHECK(a.live == 0);
 }
 
+// What the mouse does, told to scripts: the order of the events, over and out, capture, what preventDefault() of a press means, and the numbers of an event.
+static void test_pointer_events() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><div id=o><b id=a>a</b><b id=b>b</b></div><input id=i><p id=n>n</p><u id=cmd></u><script>var got = []; addEventListener('resize', function () { console.log((0, eval)(cmd.getAttribute('data-run'))) });"
+              "function watch(id, types) { types.split(' ').forEach(function (t) { document.getElementById(id).addEventListener(t, function (e) {"
+              " got.push(id + ':' + t + (e.relatedTarget ? '<' + e.relatedTarget.id : '')); }); }); }"
+              "watch('o', 'pointerenter pointerleave mouseenter mouseleave'); watch('a', 'pointerover pointerout mouseover mouseout pointerdown mousedown pointerup mouseup click dblclick gotpointercapture lostpointercapture pointermove');"
+              "watch('b', 'pointerover pointerenter pointermove mousemove pointerup');"
+              "function take() { var s = got.join(' '); got = []; return s; }</script></body></html>");
+    HtmlDocument doc(a);
+    page.render(&doc);
+    const auto serial = [&](const char* id) { return page.document().element_by_id(id)->serial; };
+    // Runs a script in the page (its resize listener evaluates what stands in an attribute) and gives what it answers.
+    const auto run = [&](const char* script) {
+      const uint64_t before = page.log().size();
+      CHECK(dom::set_attribute(page.document().element_by_id("cmd"), "data-run", script) == dom::DomError::None);
+      media.width = media.width == 600 ? 500 : 600;
+      page.set_media(media);
+      std::string said(page.log().data() + before, page.log().size() - before);
+      while (!said.empty() && said.back() == '\n') said.pop_back();
+      return said;
+    };
+    using Kind = Page::PointerInput::Kind;
+    const auto mouse = [&](Kind kind, const char* id, int32_t x, int32_t y, uint8_t buttons, uint8_t clicks = 1) {
+      Page::PointerInput p;
+      p.kind = kind;
+      p.node = id ? serial(id) : 0;
+      p.x = x;
+      p.y = y;
+      p.buttons = buttons;
+      p.clicks = clicks;
+      return page.pointer(p);
+    };
+    CHECK(mouse(Kind::Move, "a", 1, 2, 0));
+    CHECK(run("take()") == "a:pointerover o:pointerenter a:mouseover o:mouseenter a:pointermove");
+    CHECK(mouse(Kind::Move, "b", 4, 2, 0));      // (within o: it is not left)
+    CHECK(run("take()") == "a:pointerout<b b:pointerover<a b:pointerenter<a a:mouseout<b b:pointermove b:mousemove");
+    CHECK(mouse(Kind::Move, "a", 1, 2, 0) && run("take()") != "");
+    CHECK(mouse(Kind::Down, "a", 1, 2, 1) && mouse(Kind::Up, "a", 1, 2, 0));
+    page.click(serial("a"), 1, 2);
+    CHECK(run("take()") == "a:pointerdown a:mousedown a:pointerup a:mouseup a:click");
+    CHECK(mouse(Kind::Down, "a", 1, 2, 1, 2) && mouse(Kind::Up, "a", 1, 2, 0, 2));
+    page.click(serial("a"), 1, 2);
+    CHECK(run("take()") == "a:pointerdown a:mousedown a:pointerup a:mouseup a:click a:dblclick");
+    // A captured pointer stays with its element while the button is held.
+    CHECK(run("a.setPointerCapture(1); a.hasPointerCapture(1)") == "false");
+    CHECK(run("a.addEventListener('pointerdown', function (e) { a.setPointerCapture(e.pointerId); got.push(a.hasPointerCapture(1)); }, {once: true}); 1") == "1");
+    CHECK(mouse(Kind::Down, "a", 1, 2, 1) && mouse(Kind::Move, "b", 40, 50, 1));
+    CHECK(run("take()") == "a:pointerdown true a:mousedown a:gotpointercapture a:pointermove");
+    CHECK(mouse(Kind::Up, "b", 40, 50, 0));
+    CHECK(run("take()") == "a:pointerup a:mouseup a:lostpointercapture");
+    CHECK(mouse(Kind::Move, "b", 40, 50, 0) && run("take()") == "a:pointerout<b b:pointerover<a b:pointerenter<a a:mouseout<b b:pointermove b:mousemove");
+    CHECK(run("var r; try { a.setPointerCapture(7) } catch (e) { r = e.name } r") == "NotFoundError");
+    CHECK(run("var r; try { document.createElement('b').setPointerCapture(1) } catch (e) { r = e.name } r") == "InvalidStateError");
+    // The numbers.
+    CHECK(run("b.addEventListener('mousemove', function (e) { got = [[e.clientX, e.clientY, e.pageY, e.movementX, e.movementY, e.buttons, e.button, e instanceof MouseEvent].join()]; }); take(); 1") == "1");
+    CHECK(mouse(Kind::Move, "b", 43, 49, 0) && run("take()") == "43,49,49,3,-1,0,0,true");
+    // A prevented press leaves the focus where it is; a prevented pointerdown also stops the mouse events until the release.
+    page.click(serial("i"), 0, 0);
+    CHECK(run("document.activeElement.id") == "i");
+    CHECK(run("n.addEventListener('mousedown', function (e) { e.preventDefault() }); watch('n', 'mousedown mouseup pointerup click'); 1") == "1");
+    CHECK(!mouse(Kind::Down, "n", 1, 90, 1) && mouse(Kind::Up, "n", 1, 90, 0));
+    page.click(serial("n"), 1, 90);
+    CHECK(run("take()").find("n:mousedown n:pointerup n:mouseup n:click") != std::string::npos && run("document.activeElement.id") == "i");
+    CHECK(run("n.addEventListener('pointerdown', function (e) { e.preventDefault() }); take(); 1") == "1");
+    CHECK(mouse(Kind::Down, "n", 1, 90, 1) && mouse(Kind::Up, "n", 1, 90, 0) && run("take()") == "n:pointerup");
+    // Off the page; and an element that goes away in its own listener.
+    CHECK(mouse(Kind::Move, "a", 1, 2, 0) && run("take(); 1") == "1");
+    CHECK(mouse(Kind::Leave, nullptr, 0, 0, 0) && run("take()") == "a:pointerout o:pointerleave a:mouseout o:mouseleave");
+    CHECK(run("b.addEventListener('pointerover', function () { b.remove() }); 1") == "1");
+    CHECK(mouse(Kind::Move, "b", 3, 3, 0) && mouse(Kind::Move, "a", 3, 3, 0) && page.errors() == 0);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_clicks_and_resize() {
   TestAllocator a;
   {
@@ -7781,6 +7860,7 @@ int main(int argc, char** argv) {
   test_history_api();
   test_scripts_during_load();
   test_page_rendering();
+  test_pointer_events();
   test_clicks_and_resize();
   test_external_and_errors();
   test_document_encoding();

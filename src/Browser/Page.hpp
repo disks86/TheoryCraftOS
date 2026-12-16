@@ -199,6 +199,20 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The pointer is over the node with that serial (0: over none), pressed or not: the node and its ancestors take :hover (and :active), and the page is drawn again
   // if a style rule depends on that.
   void set_pointer(uint32_t node_serial, bool pressed);
+  // What the mouse did over the page, for its scripts: pointerdown / mousedown and their friends, with over, out, enter and leave when the pointer comes to
+  // another element, and pointer capture. (x, y) is a place in the page in CSS pixels, `button` the DOM's number of the one that changed (0 left, 1 middle,
+  // 2 right), `buttons` the DOM's bits of those still held. False: the page did not want what a press does (preventDefault() of mousedown): no text is
+  // selected and the focus stays where it is. The click itself is click(), told after the Up.
+  struct PointerInput {
+    enum class Kind : uint8_t { Move, Down, Up, Leave };      // (Leave: the pointer went off the page)
+    Kind kind = Kind::Move;
+    uint8_t button = 0, buttons = 0;
+    bool ctrl = false, shift = false, alt = false;
+    uint8_t clicks = 1;      // a Down or Up: the how manieth press in a row it is
+    uint32_t node = 0;       // the serial of the node under the pointer (0: the page itself)
+    int32_t x = 0, y = 0;
+  };
+  bool pointer(const PointerInput& input);
   // Moves pictures and videos along (animated pictures, playing videos) and fires the events that follow (load, error, timeupdate, ended ...); true if
   // anything visible changed or an event was fired. Called often while objects().animating().
   bool step_objects(double now_ms);
@@ -609,6 +623,16 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   StyleSheet style_cache_;
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;
+  // Pointer events: the element the pointer is over and the one that has captured it (serials), where it was last, the frame it is in (its index + 1) ...
+  uint32_t over_node_ = 0, captured_node_ = 0;
+  uint64_t pointer_frame_ = 0;
+  int32_t pointer_x_ = 0, pointer_y_ = 0;
+  bool pointer_seen_ = false;
+  bool mouse_suppressed_ = false;      // the page prevented pointerdown: no mouse events until the button is let go
+  bool press_prevented_ = false;       // ... or mousedown: the press does not move the focus
+  uint8_t press_clicks_ = 1;           // the press that led to the next click() is the how manieth in a row
+  void pointer_crossed(dom::Node* from, dom::Node* to, EventInit init);
+  [[nodiscard]] bool fire_pointer(dom::Node* target, const char* type, const EventInit& init);
   struct Socket {
     uint32_t id = 0;
     UniquePointer<IWebSocket> socket;

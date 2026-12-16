@@ -95,6 +95,8 @@ struct DomBindings::Impl {
   String first_error;
   List<CustomValidity> custom_validity;   // setCustomValidity() messages of controls
   int32_t scroll_line = 0;
+  uint32_t pointer_capture = 0;   // the serial of the element that captured the pointer (0: none)
+  int pointer_buttons = 0;        // the mouse buttons held
   bool page_hidden = false;   // document.hidden / visibilityState: true while the page is being left
   script::JsString *k_length = nullptr;
   // Requests in flight (see NetJob). At most kMaxNetWorkers threads run at once and they exist only while there is something to send.

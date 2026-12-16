@@ -1025,7 +1025,11 @@ Value build_computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoEl
     StringView family = sheet ? sheet->text(s.font_family) : StringView();
     set("fontFamily", family.empty() ? StringView("monospace") : family);
   }
-  set("verticalAlign", s.vertical_align == 0 && element->is_tag("sub") ? "sub" : s.vertical_align == 0 && element->is_tag("sup") ? "super" : s.vertical_align == 1 ? "top" : s.vertical_align == 2 ? "middle" : s.vertical_align == 3 ? "bottom" : "baseline");
+  if (s.vertical_align == 6) {
+    t.clear();
+    length_text(s.vertical_shift, &t);
+    set("verticalAlign", t.view());
+  } else set("verticalAlign", s.vertical_align == 4 ? "sub" : s.vertical_align == 5 ? "super" : s.vertical_align == 1 ? "top" : s.vertical_align == 2 ? "middle" : s.vertical_align == 3 ? "bottom" : "baseline");
   // the box
   static const char* const kMargin[4] = {"marginTop", "marginRight", "marginBottom", "marginLeft"};
   static const char* const kPadding[4] = {"paddingTop", "paddingRight", "paddingBottom", "paddingLeft"};

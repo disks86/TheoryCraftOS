@@ -315,7 +315,8 @@ struct Style {
   Clear clear = Clear::None;
   Overflow overflow_x = Overflow::Visible, overflow_y = Overflow::Visible;
   bool text_ellipsis = false;
-  uint8_t vertical_align = 0;                  // 0 baseline, 1 top, 2 middle, 3 bottom
+  uint8_t vertical_align = 0;                  // 0 baseline, 1 top, 2 middle, 3 bottom, 4 sub, 5 super, 6 vertical_shift above the baseline
+  Length vertical_shift;                       // (a percentage is of the element's own line height)
   int32_t z_index = 0;
   bool z_index_auto = true;                    // z-index: auto (a positioned box with an integer z-index, 0 included, makes a stacking context; with auto it does not)
   Length inset[4];            // top, right, bottom, left
@@ -343,6 +344,7 @@ struct Style {
   bool table_fixed = false;
   bool caption_bottom = false;
 
+  bool on_baseline() const { return vertical_align == 0 || vertical_align > 3; }   // (a table cell: sub, super and lengths mean baseline there)
   // The style a child starts with.
   Style inherit() const {
     Style s = *this;
@@ -376,6 +378,7 @@ struct Style {
     s.overflow_x = s.overflow_y = Overflow::Visible;
     s.text_ellipsis = false;
     s.vertical_align = 0;
+    s.vertical_shift = Length();
     s.z_index = 0;
     s.z_index_auto = true;
     s.flex_direction = FlexDirection::Row;

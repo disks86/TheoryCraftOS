@@ -517,7 +517,7 @@ ChildrenResult TableLayouter::run(LayoutUnit content_width, bool height_known, L
     natural[i] = b.height;
     LayoutUnit bl;
     base[i] = first_baseline(tree, cell.box, &bl, 0) ? bl : b.border.top + b.padding.top;
-    if (cell.rowspan == 1 && b.style.vertical_align == 0) {
+    if (cell.rowspan == 1 && b.style.on_baseline()) {
       row_base[cell.row] = max(row_base[cell.row], base[i]);
       row_below[cell.row] = max(row_below[cell.row], natural[i] - base[i]);
       row_has_base[cell.row] = 1;

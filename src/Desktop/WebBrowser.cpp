@@ -468,6 +468,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   page_.on_hover_changed(Handler::immediate(&WebBrowser::on_hover, this));
   node_handler_ = {&WebBrowser::on_node_click, this};
   pointer_handler_ = {&WebBrowser::on_pointer, this};
+  mouse_handler_ = {&WebBrowser::on_mouse, this};
   resize_handler_ = {&WebBrowser::on_view_resized, this};
   scroll_handler_ = {&WebBrowser::on_view_scrolled, this};
   timer_handler_ = {&WebBrowser::on_timers, this};
@@ -476,6 +477,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   key_handler_ = {&WebBrowser::on_form_key, this};
   page_.on_node_clicked(Handler::immediate(&WebBrowser::route_node, this));
   page_.on_pointer_changed(Handler::immediate(&WebBrowser::route_pointer, this));
+  page_.on_mouse_input(Handler::immediate(&WebBrowser::route_mouse, this));
   page_.on_key_pressed(Handler::immediate(&WebBrowser::route_key, this));
   page_.on_resized(Handler::immediate(&WebBrowser::route_resize, this));
   page_.on_scrolled(Handler::immediate(&WebBrowser::route_scroll, this));
@@ -1776,6 +1778,36 @@ void WebBrowser::on_pointer(void* self, Control&) {
   if (!b->live_) return;
   b->live_->set_pointer(b->page_.pointer_node(), b->page_.pointer_pressed());
   b->settle();
+}
+
+// The page's scripts hear what the mouse does. One release at a time: the click it makes is queued right after it and comes before the next press.
+void WebBrowser::on_mouse(void* self, Control& sender) {
+  auto* b = static_cast<WebBrowser*>(self);
+  PageView::MouseInput m;
+  bool any = false;
+  while (b->page_.take_mouse(&m)) {
+    if (!b->live_) continue;
+    using From = PageView::MouseInput::Kind;
+    using To = browser::Page::PointerInput;
+    To input;
+    input.kind = m.kind == From::Down ? To::Kind::Down : m.kind == From::Up ? To::Kind::Up : m.kind == From::Leave ? To::Kind::Leave : To::Kind::Move;
+    input.button = m.button == MouseButton::Right ? 2 : m.button == MouseButton::Middle ? 1 : 0;
+    input.buttons = static_cast<uint8_t>((m.left ? 1 : 0) | (m.right ? 2 : 0) | (m.middle ? 4 : 0));
+    input.ctrl = (m.modifiers & hardware::modifier::kControl) != 0;
+    input.shift = (m.modifiers & hardware::modifier::kShift) != 0;
+    input.alt = (m.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) != 0;
+    input.clicks = m.clicks;
+    input.node = m.node;
+    input.x = m.x;
+    input.y = m.y;
+    any = true;
+    if (!b->live_->pointer(input)) b->page_.drop_press();
+    if (m.kind == From::Up) {
+      b->queue(b->mouse_handler_, sender, true);
+      break;
+    }
+  }
+  if (any) b->settle();
 }
 
 void WebBrowser::on_node_click(void* self, Control&) {

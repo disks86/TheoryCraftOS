@@ -5840,9 +5840,6 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     hide(g, 'crypto', Object.create(Crypto.prototype));
   }
   var resolved = function (v) { return Promise.resolve(v); };
-  method(EP, 'setPointerCapture', function () {});
-  method(EP, 'releasePointerCapture', function () {});
-  method(EP, 'hasPointerCapture', function () { return false; });
   method(EP, 'requestPointerLock', function () {});
   // --- Fullscreen API. The window hides its own controls and the element covers the viewport (the :fullscreen rule of the page); promises and events are here.
   var fsFire = function (target, type) {

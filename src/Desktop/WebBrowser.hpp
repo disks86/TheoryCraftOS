@@ -373,6 +373,7 @@ class WebBrowser : public gui::Frame {
   static void on_hover(void* self, gui::Control&);
   static void on_node_click(void* self, gui::Control&);
   static void on_pointer(void* self, gui::Control&);
+  static void on_mouse(void* self, gui::Control&);
   static void on_form_key(void* self, gui::Control&);
   static void on_view_resized(void* self, gui::Control&);
   static void on_timers(void* self, gui::Control&);
@@ -556,6 +557,7 @@ class WebBrowser : public gui::Frame {
   void queue(const gui::Handler& handler, gui::Control& sender, bool coalesce) { worker_.post(handler, sender, coalesce); }
   static void route_node(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->node_handler_, s, false); }
   static void route_pointer(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->pointer_handler_, s, true); }
+  static void route_mouse(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->mouse_handler_, s, true); }
   static void route_pip(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->pip_handler_, s, true); }
   static void on_pip_changed(void* self, gui::Control&);
   static void route_resize(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->resize_handler_, s, true); }
@@ -571,7 +573,7 @@ class WebBrowser : public gui::Frame {
   bool scripts_enabled_ = true, dark_ = false;
   gui::MenuItem *scripts_item_ = nullptr, *dark_item_ = nullptr, *third_party_item_ = nullptr;
   bool block_third_party_ = false;
-  gui::Handler pointer_handler_, node_handler_, resize_handler_, scroll_handler_, timer_handler_, key_handler_, caret_handler_;
+  gui::Handler pointer_handler_, mouse_handler_, node_handler_, resize_handler_, scroll_handler_, timer_handler_, key_handler_, caret_handler_;
   // The blinking caret of a focused text field: tick() flips the phase every half period (counted from the last key or click, so it stays
   // solid while typing) and queues caret_handler_, which tells the page. `caret_blinks_` is kept by the handler thread.
   static constexpr uint64_t kCaretHalfPeriodMs = 530;
