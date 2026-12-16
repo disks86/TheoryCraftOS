@@ -28,6 +28,7 @@ constexpr StringView kSerifName = "TCOS Serif";
 constexpr StringView kMonoName = "TCOS Mono";
 constexpr StringView kFallbackName = "TCOS Fallback";
 constexpr StringView kScriptureName = "TCOS Scripture";
+constexpr StringView kSymbolsName = "TCOS Symbols";
 constexpr uint32_t kFallbackInstance = 0xFFFFFFFFu;
 constexpr uint32_t kSpecialFaceKey = 0x3FFFFE;  // glyph cache face ids of the console font (+1: the tofu box)
 constexpr uint32_t kMaxFamilies = 16;
@@ -281,6 +282,7 @@ bool FontSet::add_bundled_fonts() {
   add_bundled_family(bundled_mono_faces());
   add_bundled_family(bundled_fallback_faces());
   add_bundled_family(bundled_scripture_faces());
+  add_bundled_family(bundled_symbols_faces());
   return faces_.count() != 0;
 }
 
@@ -406,6 +408,7 @@ void FontSet::rebuild_groups(Instance& instance) {
   append_family_faces(instance, kSansName);
   append_family_faces(instance, kFallbackName);
   append_family_faces(instance, kScriptureName);
+  append_family_faces(instance, kSymbolsName);
   instance.ascii_face.clear();
   instance.ascii_glyph.clear();
   for (uint32_t i = 0; i < 128; ++i) {
@@ -475,7 +478,7 @@ uint32_t FontSet::pick(const Instance& instance, uint32_t begin, uint32_t end, u
 }
 
 uint32_t FontSet::resolve(Instance& instance, uint32_t codepoint, uint32_t* glyph) {
-  const bool ascii = codepoint < 128 && instance.ascii_face.count() == 128;
+  const bool ascii = codepoint < 128 && instance.ascii_face.count() == 128 && instance.ascii_glyph.count() == 128;
   if (ascii && instance.ascii_face[codepoint] != kUnresolved) {
     *glyph = instance.ascii_glyph[codepoint];
     return instance.ascii_face[codepoint];

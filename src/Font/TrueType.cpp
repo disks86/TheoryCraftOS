@@ -93,7 +93,7 @@ bool TrueTypeFont::find_table(uint32_t t, ConstByteView* out) const {
   return false;
 }
 
-bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
+bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded) {
   valid_ = false;
   table_count_ = 0;
   kern_count_ = 0;
@@ -130,16 +130,21 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
     const uint32_t length = r.be32();
     if (!r.ok()) [[unlikely]] return false;
     ConstByteView data;
-    if (!sfnt.try_subview(offset, length, &data)) return false;  // a table that runs past the file is corrupt
+    if (!sfnt.try_subview(offset, length, &data)) {  // a table that runs past the file is corrupt
+      if (!embedded) return false;
+      data = offset < sfnt.size() ? sfnt.dropped(offset) : ConstByteView();
+    }
     tables_[table_count_].tag = t;
     tables_[table_count_].data = data;
     ++table_count_;
   }
 
   ConstByteView head, maxp, hhea, cmap;
-  if (!find_table(tag('h', 'e', 'a', 'd'), &head) || !find_table(tag('m', 'a', 'x', 'p'), &maxp) || !find_table(tag('h', 'h', 'e', 'a'), &hhea) ||
-      !find_table(tag('h', 'm', 't', 'x'), &hmtx_) || !find_table(tag('c', 'm', 'a', 'p'), &cmap) || !find_table(tag('l', 'o', 'c', 'a'), &loca_) ||
-      !find_table(tag('g', 'l', 'y', 'f'), &glyf_))
+  hmtx_ = ConstByteView();
+  const bool measured = find_table(tag('h', 'h', 'e', 'a'), &hhea) && find_table(tag('h', 'm', 't', 'x'), &hmtx_);
+  const bool mapped = find_table(tag('c', 'm', 'a', 'p'), &cmap);
+  if (!find_table(tag('h', 'e', 'a', 'd'), &head) || !find_table(tag('m', 'a', 'x', 'p'), &maxp) || !find_table(tag('l', 'o', 'c', 'a'), &loca_) ||
+      !find_table(tag('g', 'l', 'y', 'f'), &glyf_) || (!embedded && (!measured || !mapped)))
     return false;
 
   bool ok = true;
@@ -158,17 +163,20 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index) {
   if (!ok || num_glyphs_ == 0) return false;
   // loca has numGlyphs + 1 offsets
   const uint64_t loca_needed = (uint64_t{num_glyphs_} + 1) * (long_loca_ ? 4 : 2);
-  if (loca_.size() < loca_needed) return false;
+  if (loca_.size() < loca_needed && !embedded) return false;
 
-  metrics_.ascent = be16s_at(hhea, 4, &ok);
-  metrics_.descent = -be16s_at(hhea, 6, &ok);
-  metrics_.line_gap = be16s_at(hhea, 8, &ok);
-  num_hmetrics_ = be16_at(hhea, 34, &ok);
-  if (!ok || num_hmetrics_ == 0) return false;
-  if (num_hmetrics_ > num_glyphs_) num_hmetrics_ = num_glyphs_;
-  if (hmtx_.size() < uint64_t{num_hmetrics_} * 4) return false;
+  num_hmetrics_ = 0;
+  if (measured) {
+    metrics_.ascent = be16s_at(hhea, 4, &ok);
+    metrics_.descent = -be16s_at(hhea, 6, &ok);
+    metrics_.line_gap = be16s_at(hhea, 8, &ok);
+    num_hmetrics_ = be16_at(hhea, 34, &ok);
+    if (num_hmetrics_ > num_glyphs_) num_hmetrics_ = num_glyphs_;
+    if (!ok || hmtx_.size() < uint64_t{num_hmetrics_} * 4) num_hmetrics_ = 0;
+  }
+  if (num_hmetrics_ == 0 && !embedded) return false;
 
-  if (!parse_cmap(cmap)) return false;
+  if (!parse_cmap(cmap) && !embedded) return false;
   ConstByteView kern, os2, name;
   if (find_table(tag('k', 'e', 'r', 'n'), &kern)) parse_kern(kern);  // optional: a bad kern table just means no kerning
   if (find_table(tag('O', 'S', '/', '2'), &os2)) parse_os2(os2);
@@ -378,7 +386,7 @@ uint32_t TrueTypeFont::glyph_for_codepoint(uint32_t cp) const {
 }
 
 uint32_t TrueTypeFont::advance_units(uint32_t glyph) const {
-  if (!valid_ || glyph >= num_glyphs_) return 0;
+  if (!valid_ || glyph >= num_glyphs_ || num_hmetrics_ == 0) return 0;
   const uint32_t index = glyph < num_hmetrics_ ? glyph : num_hmetrics_ - 1;
   bool ok = true;
   const uint32_t advance = be16_at(hmtx_, uint64_t{index} * 4, &ok);

@@ -18,6 +18,7 @@
 
 #include "Hardware/VideoCodec/Software/Jpeg.hpp"
 #include "Hardware/VideoCodec/ColorConvert.hpp"
+#include "Utility/StringView.hpp"
 
 namespace hardware {
 
@@ -256,16 +257,17 @@ bool JpegDecoder::parse_frame_header(ConstByteView s) {
   height_ = be16(s, 1);
   width_ = be16(s, 3);
   component_count_ = s[5];
-  if (width_ == 0 || height_ == 0 || (component_count_ != 1 && component_count_ != 3) || s.size() < 6 + 3 * uint64_t{component_count_})
+  if (width_ == 0 || height_ == 0 || (any_components_ ? component_count_ < 1 || component_count_ > 4 : component_count_ != 1 && component_count_ != 3) || s.size() < 6 + 3 * uint64_t{component_count_})
     return false;
   max_h_ = max_v_ = 1;
+  const uint32_t most = any_components_ ? 4 : 2;
   for (uint32_t i = 0; i < component_count_; ++i) {
     Component& c = components_[i];
     c.id = s[6 + 3 * i];
     c.h = s[7 + 3 * i] >> 4;
     c.v = s[7 + 3 * i] & 15;
     c.quant = s[8 + 3 * i];
-    if (c.h < 1 || c.h > 2 || c.v < 1 || c.v > 2 || c.quant > 3) return false;
+    if (c.h < 1 || c.h > most || c.v < 1 || c.v > most || c.quant > 3) return false;
     if (c.h > max_h_) max_h_ = c.h;
     if (c.v > max_v_) max_v_ = c.v;
   }
@@ -451,7 +453,7 @@ bool JpegDecoder::decode_scan(ConstByteView data, uint64_t* position, const uint
   for (uint32_t i = 0; i < component_count_; ++i) components_[i].dc_prediction = 0;
   uint32_t until_restart = restart_interval_;
 
-  Component* scan[3];
+  Component* scan[4];
   for (uint32_t i = 0; i < scan_count; ++i) scan[i] = &components_[scan_components[i]];
 
   // One component per scan: its blocks in raster order (only those that cover the picture); several: MCU by MCU.
@@ -526,8 +528,10 @@ static const uint8_t kDefaultHuffmanTables[] = {
     0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7, 0xE8, 0xE9, 0xEA, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA,
 };
 
-bool JpegDecoder::decode(ConstByteView data) {
+bool JpegDecoder::decode(ConstByteView data, bool components) {
   release();
+  any_components_ = components;
+  adobe_transform_ = -1;
   for (bool& d : quant_defined_) d = false;
   for (Huffman& h : dc_) h.defined = false;
   for (Huffman& h : ac_) h.defined = false;
@@ -552,7 +556,10 @@ bool JpegDecoder::decode(ConstByteView data) {
       continue;
     }
     const uint32_t length = be16(data, at + 2);
-    if (length < 2 || at + 2 + length > data.size()) return false;
+    if (length < 2 || at + 2 + length > data.size()) {
+      if (components && scanned) break;
+      return false;
+    }
     const ConstByteView segment = data.subview(at + 4, length - 2);
     at += 2 + length;
     switch (marker) {
@@ -577,7 +584,7 @@ bool JpegDecoder::decode(ConstByteView data) {
         if (!frame_seen_ || segment.size() < 1 + 2 * uint64_t{segment[0]} + 3) return false;
         const uint32_t count = segment[0];
         if (count < 1 || count > component_count_) return false;
-        uint8_t scan[3];
+        uint8_t scan[4];
         for (uint32_t i = 0; i < count; ++i) {
           const uint32_t id = segment[1 + 2 * i];
           uint32_t found = component_count_;
@@ -589,7 +596,7 @@ bool JpegDecoder::decode(ConstByteView data) {
           components_[found].ac_table = segment[2 + 2 * i] & 15;
           if (components_[found].dc_table > 3 || components_[found].ac_table > 3 || !quant_defined_[components_[found].quant]) return false;
         }
-        if (count != 1 && count != component_count_) return false;
+        if (count != 1 && count != component_count_ && !components) return false;
         ScanParams params;
         if (progressive_) {
           const uint64_t base = 1 + 2 * uint64_t{count};
@@ -610,10 +617,16 @@ bool JpegDecoder::decode(ConstByteView data) {
           const bool need_ac = !progressive_ || params.spectral_start > 0;
           if ((need_dc && !dc_[c.dc_table].defined) || (need_ac && !ac_[c.ac_table].defined)) return false;
         }
-        if (!decode_scan(data, &at, scan, count, params)) [[unlikely]] return false;
+        if (!decode_scan(data, &at, scan, count, params)) [[unlikely]] {
+          if (!components) return false;
+          while (at + 1 < data.size() && !(data[at] == 0xFF && data[at + 1] != 0 && data[at + 1] != 0xFF && (data[at + 1] < 0xD0 || data[at + 1] > 0xD7))) ++at;
+        }
         scanned = true;
         break;
       }
+      case 0xEE:
+        if (segment.size() >= 12 && StringView(segment.first(5)).equals("Adobe")) adobe_transform_ = segment[11];
+        break;
       default: break;  // APPn, COM and the like
     }
   }
@@ -680,8 +693,15 @@ uint32_t JpegDecoder::sample(uint32_t component, uint32_t x, uint32_t y) const {
   return c.plane[uint64_t{cy} * c.blocks_x * 8 + cx];
 }
 
+bool JpegDecoder::output_components(uint32_t y, ByteView out) const {
+  if (!decoded_ || y >= height_ || out.size() < uint64_t{width_} * component_count_) [[unlikely]] return false;
+  for (uint32_t i = 0; i < component_count_; ++i)
+    for (uint32_t x = 0; x < width_; ++x) out[uint64_t{x} * component_count_ + i] = static_cast<uint8_t>(sample(i, x, y));
+  return true;
+}
+
 bool JpegDecoder::output_bgra(uint32_t* dest, uint32_t pitch) const {
-  if (!decoded_ || !dest || pitch < width_) return false;
+  if (!decoded_ || (component_count_ != 1 && component_count_ != 3) || !dest || pitch < width_) return false;
   const bool grey = component_count_ == 1;
   for (uint32_t y = 0; y < height_; ++y)
     for (uint32_t x = 0; x < width_; ++x) {
@@ -701,7 +721,7 @@ bool JpegDecoder::output_bgra(uint32_t* dest, uint32_t pitch) const {
 }
 
 bool JpegDecoder::output(const VideoFrameBuffer& out) const {
-  if (!decoded_ || !out.valid() || out.format().width != width_ || out.format().height != height_) return false;
+  if (!decoded_ || (component_count_ != 1 && component_count_ != 3) || !out.valid() || out.format().width != width_ || out.format().height != height_) return false;
   const VideoFormat& fmt = out.format();
   const bool grey = component_count_ == 1;
   if (fmt.pixel_format == PixelFormat::Bgra8888) return output_bgra(reinterpret_cast<uint32_t*>(out.plane(0).data()), width_);

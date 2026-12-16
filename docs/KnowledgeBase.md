@@ -31,8 +31,8 @@ On a page: *Find on Page* (F3) marks every place of the words and goes from one 
 Out* and *Actual Size* (Ctrl+Plus, Ctrl+Minus, Ctrl+0) lay the page out anew in that size, which is kept. Text is selected with the mouse (a double click takes the
 word) or with Shift and the arrow keys, Home and End; Ctrl+A takes the page and Ctrl+C copies. The web browser has the same, with Find on Ctrl+F.
 
-Links lead to pages of the same library. Tables, texts, sounds and other documents open in the program for them (as copies); what no program here can show, such
-as a PDF, can be saved to the Documents folder. A link to the Internet asks first and then opens in the web browser.
+Links lead to pages of the same library. Tables, texts, sounds, PDF files (in the [PDF Viewer](PdfViewer.md)) and other documents open in the program for
+them (as copies); what no program here can show can be saved to the Documents folder. A link to the Internet asks first and then opens in the web browser.
 
 ## Where things are
 
@@ -69,8 +69,8 @@ file names.
 
 ## Limits
 
-- There is no PDF viewer in the system yet. Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files: their lists
-  can be read and searched, the files themselves only saved.
+- Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files. The lists can be searched; the text of the files can be
+  searched only in the PDF Viewer, one file at a time.
 - N.O.M.A.D.'s openFDA drug data is not an archive but a database of its own, and is not offered.
 - Word forms are known in English, French, German, Spanish, Portuguese, Italian, Dutch, Swedish, Norwegian, Danish and Russian; in other languages only the exact words
   are found (without regard to case and accents).

@@ -2,8 +2,8 @@
 
 A hobby x86_64 UEFI operating system written in C++20 with a little assembly. It boots under OVMF in QEMU, lists each piece
 of hardware as it comes up, then opens a graphical desktop with a taskbar, a Start menu and a set of built-in programs
-(file explorer, web browser, media players, database query tool, [offline maps](docs/Maps.md), a [Bible study program](docs/Bible.md), an offline [knowledge base](docs/KnowledgeBase.md)
-that reads e-Sword modules, and more).
+(file explorer, web browser, media players, database query tool, [offline maps](docs/Maps.md), a [Bible study program](docs/Bible.md) that reads e-Sword modules, a [PDF viewer](docs/PdfViewer.md), an offline [knowledge base](docs/KnowledgeBase.md),
+and more).
 
 ## A Mega Kernel
 

@@ -645,7 +645,31 @@ add_executable(BOOTX64
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
   src/WordProcessor/PdfExport.cpp
+  src/Document/Pdf/PdfPages.cpp
   src/Document/Pdf/PdfWriter.cpp
+  src/Document/Pdf/Reader/CMap.cpp
+  src/Document/Pdf/Reader/CMapData.cpp
+  src/Document/Pdf/Reader/CffFont.cpp
+  src/Document/Pdf/Reader/FaxDecoder.cpp
+  src/Document/Pdf/Reader/FontNameData.cpp
+  src/Document/Pdf/Reader/FontNames.cpp
+  src/Document/Pdf/Reader/Jbig2Decoder.cpp
+  src/Document/Pdf/Reader/Jpeg2000Decoder.cpp
+  src/Document/Pdf/Reader/PageText.cpp
+  src/Document/Pdf/Reader/PdfCanvas.cpp
+  src/Document/Pdf/Reader/PdfColor.cpp
+  src/Document/Pdf/Reader/PdfContent.cpp
+  src/Document/Pdf/Reader/PdfCrypt.cpp
+  src/Document/Pdf/Reader/PdfDocument.cpp
+  src/Document/Pdf/Reader/PdfFile.cpp
+  src/Document/Pdf/Reader/PdfFilters.cpp
+  src/Document/Pdf/Reader/PdfFont.cpp
+  src/Document/Pdf/Reader/PdfFunction.cpp
+  src/Document/Pdf/Reader/PdfImage.cpp
+  src/Document/Pdf/Reader/PdfObject.cpp
+  src/Document/Pdf/Reader/PdfShading.cpp
+  src/Document/Pdf/Reader/PdfText.cpp
+  src/Document/Pdf/Reader/Type1Font.cpp
   src/Document/Pdf/TrueTypeSubset.cpp
   src/Presentation/Deck.cpp
   src/Presentation/SlidePainter.cpp
@@ -838,6 +862,7 @@ add_executable(BOOTX64
   src/Font/FontDataMono.cpp
   src/Font/FontDataFallback.cpp
   src/Font/FontDataScripture.cpp
+  src/Font/FontDataSymbols.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp
@@ -1110,6 +1135,7 @@ add_executable(BOOTX64
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
+  src/Desktop/PdfViewer.cpp
   src/Desktop/Presenter.cpp
   src/Desktop/DatabaseConnectionDialog.cpp
   src/Desktop/DatabaseNavigator.cpp
@@ -1201,6 +1227,7 @@ add_executable(BOOTX64
   src/Gui/Controls/PageView.cpp
   src/Gui/Controls/PageText.cpp
   src/Gui/Controls/MapView.cpp
+  src/Gui/Controls/PdfView.cpp
   src/Gui/Controls/PageRasterizer.cpp
   src/Gui/Controls/TextEditor.cpp
   src/Gui/Controls/ImageView.cpp
@@ -2217,6 +2244,10 @@ endif()
 set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
 if(TCOS_KNOWLEDGE_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
+endif()
+option(TCOS_PDF_SELFTEST "Open every PDF file of the Documents folder in the PDF Viewer when the kernel is up, and look through it (tests/pdf_qemu.sh)" OFF)
+if(TCOS_PDF_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_PDF_SELFTEST)
 endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)

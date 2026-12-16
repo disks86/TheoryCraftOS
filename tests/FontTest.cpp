@@ -546,7 +546,7 @@ static void test_fontset_bundled() {
   TestAllocator a;
   {
     FontSet fs(a);
-    CHECK(fs.add_bundled_fonts() && fs.face_count() == 14);
+    CHECK(fs.add_bundled_fonts() && fs.face_count() == 15);
     FontQuery q;
     q.families = "\"Helvetica Neue\", Arial, sans-serif";
     q.size = 16 * kFixedOne;
@@ -776,13 +776,18 @@ static void test_bundled_corruption() {
       }
     }
   }
-  // every bundled face decodes, parses and has the basic Latin letters
-  const ArrayView<const BundledFontInfo> families[5] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(), bundled_scripture_faces()};
+  // every bundled face decodes, parses and has the basic Latin letters (the symbols' one has dingbats)
+  const ArrayView<const BundledFontInfo> families[6] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(), bundled_scripture_faces(), bundled_symbols_faces()};
   for (const ArrayView<const BundledFontInfo>& family : families) {
     for (const BundledFontInfo& info : family) {
       ByteBuffer sfnt(a);
       TrueTypeFont f(a);
       CHECK(font_to_sfnt(info.woff, &sfnt, 4 << 20) && f.parse(sfnt.view()));
+      if (StringView(info.family).equals("TCOS Symbols")) {   // dingbats, no letters
+        Outline star(a);
+        CHECK(f.has_codepoint(0x2713) && f.has_codepoint(0x2736) && f.load_outline(f.glyph_for_codepoint(0x2736), &star) && star.points.count() > 10);
+        continue;
+      }
       CHECK(f.has_codepoint('A') && f.has_codepoint('z') && f.has_codepoint('0') && f.has_codepoint(0x20));
       Outline o(a);
       CHECK(f.load_outline(f.glyph_for_codepoint('g'), &o) && o.points.count() > 10);
@@ -815,8 +820,8 @@ static void test_font_files() {
       if (got == bytes.size() && ttf.parse(ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size())) && ttf.glyph_count() > 100) ++parsed;
     }
     const uint64_t faces = font::bundled_sans_faces().size() + font::bundled_serif_faces().size() + font::bundled_mono_faces().size() + font::bundled_fallback_faces().size() +
-                           font::bundled_scripture_faces().size();
-    CHECK(files == int(faces) && parsed == files && faces == 14);
+                           font::bundled_scripture_faces().size() + font::bundled_symbols_faces().size();
+    CHECK(files == int(faces) && parsed == files && faces == 15);
     filesystem::DirectoryEntry sans;
     CHECK(fs.stat("/Linux/usr/share/fonts/TheoryCraftOS/TCOS-Sans-BoldItalic.ttf", &sans) == filesystem::Status::Ok && sans.size > 10000);
     // again: nothing changes; a file someone put there stays
