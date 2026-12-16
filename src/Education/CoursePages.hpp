@@ -19,10 +19,10 @@
 // Hands what is in the courses to the browser's page view, as if everything in them were a web site of its own:
 //
 //   https://<number of the node>.lesson.internal/     the page made here around an exercise, a video, a recording or slides
-//   https://<number of the node>.app.internal/<path>  what is in the package of an interactive app or of a book
+//   https://<number of the node>.app.internal/<path>  what is in the package of an interactive app, of a book or of an H5P activity
 //
 // The programs in an app come from outside and are not trusted: they have an address of their own, so that they reach neither other things in the courses nor what
-// the learner has done. Only the pages made here may tell what was learned. Nothing else can be reached through this: every other address is refused, whatever a
+// the learner has done. Only the pages made here may tell what was learned, and an H5P activity that it is finished. Nothing else can be reached through this: every other address is refused, whatever a
 // page asks for, so learning never touches the network.
 #pragma once
 #include "Browser/IPageLoader.hpp"
@@ -44,7 +44,7 @@ struct Lesson {
 
 // What a learner did.
 struct Report {
-  enum class What : uint8_t { Answered, Played, Read, Used };
+  enum class What : uint8_t { Answered, Played, Read, Used, Finished };
   What what = What::Used;
   bool right = false;                    // Answered
   uint32_t seconds = 0;                  // Played, Used: more of them
@@ -104,6 +104,7 @@ class CoursePages final : public browser::IPageLoader {
   bool exercise_page(const Lesson& lesson, Package& package, browser::NetResponse* r);
   bool media_page(const Lesson& lesson, browser::NetResponse* r);
   bool app_page(const Lesson& lesson, const ContentFile& file, const Address& address, browser::NetResponse* r);
+  bool h5p_pages(const browser::NetRequest& request, const Lesson& lesson, const ContentFile& file, const Address& address, browser::NetResponse* r);
   bool book_page(const Lesson& lesson, Package& package, StringView path, browser::NetResponse* r);
   bool lesson_page(const browser::NetRequest& request, const Lesson& lesson, const Address& address, browser::NetResponse* r);
   bool take_report(const browser::NetRequest& request, const Lesson& lesson, bool answer, browser::NetResponse* r);

@@ -982,6 +982,7 @@ bool CourseService::change_study(const Lesson& lesson, void (*change)(Study&, co
 bool CourseService::report(const Lesson& lesson, const Report& report, Study* now) {
   return change_study(lesson, [](Study& s, const Lesson& l, const Report& r) {
     const Node& n = l.node();
+    if (r.what == Report::What::Finished) return s.finish();
     if (r.what == Report::What::Answered || r.what == Report::What::Used) {
       if (r.what == Report::What::Answered) s.answer(r.right, n.mastery);
       else s.used(r.seconds);

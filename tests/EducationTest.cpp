@@ -24,6 +24,7 @@
 #include <fstream>
 #include <sstream>
 #include <vector>
+#include "Education/H5p.hpp"
 #include "EducationTestData.hpp"
 #include "FileSystem/SystemLayout.hpp"
 
@@ -453,6 +454,55 @@ void pages() {
   CHECK(t.service->remove_channel(parsed(s.channel)) && t.ask(lesson(s.exercise) + "/").status == 410);
 }
 
+// H5P, with a core library made up for this. (The real one is not in the repository.)
+void activities() {
+  static const uint8_t script[] = "core", style[] = "look";
+  static const H5pFile core[] = {{"js/one.js", ConstByteView(script, 4)}, {"js/two.js", ConstByteView(script, 4)}, {"styles/h5p.css", ConstByteView(style, 4)}, {"LICENSE.txt", ConstByteView(style, 4)}};
+  CHECK(!can_show(Kind::H5p));
+  use_h5p_core(core);
+  CHECK(can_show(Kind::H5p) && !can_show(Kind::Other) && !can_show(Kind::Topic));
+  Setup t;
+  const School& s = t.school;
+  CHECK(t.add() && t.get(s.reading) && t.get(s.maths));
+  const std::string from = "https://" + s.activity + ".app.internal", done = R"({"complete": true})";
+  const ContentFile* file = nullptr;
+  String address(g_a);
+  CHECK(look_of(t.service->store(), t.lesson(s.activity), &file) == Look::Page && lesson_address(t.lesson(s.activity), &address) && text(address) == from + "/");
+  const auto g = t.ask(from + "/");
+  const auto at = [&g](const char* what) { return g.body.find(what); };
+  CHECK(g.status == 200 && has(g.body, "\"library\":\"H5P.Quiz 1.2\"") && has(g.body, "\\u003c/script>2 + 2") && has(g.body, R"("folders":{"Base-3.1":"Base-3.1.7"})") && has(g.body, "class=\"h5p-content\""));
+  // The order: the core, then each program after those that it needs, and each once.
+  CHECK(at("src=\"/h5p-core/js/one.js") < at("src=\"/h5p-core/js/two.js") && at("/h5p-core/js/two.js") < at("/package/Base-3.1.7/base.js") && at("/package/Base-3.1.7/base.js") < at("/package/Helper-1.1/help/me.js") &&
+        at("/package/Helper-1.1/help/me.js") < at("/package/H5P.Quiz-1.2/quiz.js") && at("/package/H5P.Quiz-1.2/quiz.js") != std::string::npos && at("quiz.js") == g.body.rfind("quiz.js") && !has(g.body, "LICENSE"));
+  CHECK(t.ask(from + "/h5p-core/js/one.js", from).body == "core" && has(t.ask(from + "/h5p-core/styles/h5p.css", from).headers, "text/css") && t.ask(from + "/h5p-core/none.js", from).status == 404);
+  CHECK(t.ask(from + "/package/H5P.Quiz-1.2/quiz.js", from).body == "quiz" && t.ask(from + "/package/content/images/a%20b.png", from).body == "picture" && t.ask(from + "/quiz.js", from).status == 404);
+  // What it tells counts for itself, and for nothing else.
+  CHECK(t.ask(from + "/h5p-report", "", "POST", done).status == 403 && t.ask(from + "/h5p-report", "https://" + s.app + ".app.internal", "POST", done).status == 403 && t.ask(from + "/h5p-report", from, "POST", "[").status == 400);
+  CHECK(t.ask("https://" + s.app + ".app.internal/h5p-report", "https://" + s.app + ".app.internal", "POST", done).status == 405 && t.ask(from + "/other", from, "POST", done).status == 405);
+  CHECK(!t.service->study(t.lesson(s.activity)).complete && t.ask(from + "/h5p-report", from, "POST", done).status == 200 && t.service->study(t.lesson(s.activity)).complete && !t.service->study(t.lesson(s.app)).complete);
+
+  // Packages cut short and with wrong bits: refused, or shown as far as they go.
+  for (uint32_t round = 0; round < 700; ++round) {
+    std::string bad = s.h5p;
+    if (round < 200) bad.resize(bad.size() * round / 200);
+    else for (uint32_t i = 0; i < 1 + round % 3; ++i) bad[(round * 7919u + i * 104729u) % bad.size()] ^= static_cast<char>(1u << (round + i) % 8);
+    struct Source final : media::IZipSource {
+      explicit Source(const std::string& b) : bytes(b) {}
+      uint64_t size() const override { return bytes.size(); }
+      bool read(uint64_t offset, ByteView out) override {
+        if (offset > bytes.size() || out.size() > bytes.size() - offset) return false;
+        for (uint64_t i = 0; i < out.size(); ++i) out[i] = static_cast<uint8_t>(bytes[offset + i]);
+        return true;
+      }
+      const std::string& bytes;
+    } source(bad);
+    media::ZipReader zip(g_a, source);
+    String page(g_a);
+    if (zip.open() && h5p_page(g_a, zip, "Bad", "en", &page)) CHECK(has(text(page), "h5p-content"));
+  }
+  use_h5p_core({});
+}
+
 std::string disk(const std::string& path) {
   std::ifstream f(path, std::ios::binary);
   std::stringstream s;
@@ -527,6 +577,7 @@ int main() {
   import();
   people();
   pages();
+  activities();
   if (const char* folder = getenv("TCOS_EDUCATION_SAMPLES")) samples(folder);
   CHECK(ChannelMaker::failures == 0);
   CHECK(g_a.live == 0);

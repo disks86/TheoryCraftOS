@@ -20,12 +20,11 @@
 #include "Browser/WebUrl.hpp"
 #include "Document/Xps/XpsXml.hpp"
 #include "Education/Catalog.hpp"
-#include "Knowledge/ArchivePages.hpp"
+#include "Education/H5p.hpp"
+#include "Education/PageText.hpp"
 #include "Utility/Move.hpp"
 
 namespace education {
-
-using knowledge::append_escaped;
 
 namespace {
 
@@ -104,15 +103,6 @@ bool damaged(browser::NetResponse* r) { return message(500, "This cannot be read
 
 bool not_here(browser::NetResponse* r) { return message(404, "This is not on this computer", "Download it to use it.", r); }
 
-// JSON inside a <script> element: nothing in it may end the element.
-bool append_state(const ai::Value& state, String* out) {
-  String text(out->allocator());
-  if (!ai::write_json(state, ai::JsonStyle{}, &text)) [[unlikely]] return false;
-  for (const char c : text.view())
-    if (!(c == '<' ? out->append("\\u003c") : out->push_back(c))) [[unlikely]] return false;
-  return true;
-}
-
 bool append_script(StringView path, String* out) { return out->append("<script src=\"/") && out->append(path) && out->append("\"></script>"); }
 
 double part_of(const Study& s) { return static_cast<double>(s.part) / Study::kWhole; }
@@ -180,16 +170,6 @@ bool join_path(StringView base, StringView path, String* out) {
     }
   }
   return !out->empty();
-}
-
-bool append_path(StringView path, String* out) {
-  constexpr StringView kDigits = "0123456789ABCDEF", kPlain = "-._~/!$&'()*+,;=:@";
-  for (const char c : path) {
-    const uint8_t b = static_cast<uint8_t>(c);
-    const bool plain = static_cast<uint8_t>(c - '0') < 10 || static_cast<uint8_t>((c | 0x20) - 'a') < 26 || kPlain.contains(c);
-    if (!(plain ? out->push_back(c) : out->push_back('%') && out->push_back(kDigits[b >> 4]) && out->push_back(kDigits[b & 15]))) [[unlikely]] return false;
-  }
-  return true;
 }
 
 bool address_of(const Id& node, StringView domain, String* out) { return out->assign(kScheme) && append_id(node, out) && out->append(domain) && out->push_back('/'); }
@@ -279,7 +259,7 @@ Look look_of(const CourseStore& store, const Lesson& lesson, const ContentFile**
 
 bool lesson_address(const Lesson& lesson, String* out) {
   const Kind kind = lesson.node().kind;
-  return address_of(lesson.node().id, kind == Kind::App || kind == Kind::Document ? kAppDomain : kLessonDomain, out);
+  return address_of(lesson.node().id, kind == Kind::App || kind == Kind::Document || kind == Kind::H5p ? kAppDomain : kLessonDomain, out);
 }
 
 bool CoursePages::parse(StringView text, Address* out) const {
@@ -535,6 +515,34 @@ bool CoursePages::app_page(const Lesson& lesson, const ContentFile& file, const 
   return address_of(lesson.node().id, kAppDomain, &target) && append_path(first->name, &target) && go_to(target, r);
 }
 
+bool CoursePages::h5p_pages(const browser::NetRequest& request, const Lesson& lesson, const ContentFile& file, const Address& address, browser::NetResponse* r) {
+  const StringView path = address.path;
+  if (request.method == "POST") {
+    // (Only from the activity's own page, and only about itself.)
+    if (request.initiator.empty()) return answer(403, kJson, "{}", r);
+    Report report;
+    Study now;
+    report.what = Report::What::Finished;
+    if (!ai::parse_json(allocator_, StringView(request.body)).get("complete").as_bool()) return answer(400, kJson, "{}", r);
+    return courses_.report(lesson, report, &now) ? answer(200, kJson, "{}", r) : answer(500, kJson, "{}", r);
+  }
+  if (path.starts_with(kH5pCorePath)) {
+    for (const H5pFile& f : h5p_core())
+      if (f.path == path.without_prefix(kH5pCorePath.size())) return answer(200, type_of(f.path), {}, r) && r->body.append(f.data);
+    return answer(404, "text/plain", {}, r);
+  }
+  const SharedPointer<Package> p = package(file);
+  if (!p) return courses_.store().has(file.md5) ? damaged(r) : not_here(r);      // (deleted just now)
+  if (path.starts_with(kH5pPackagePath)) return from_package(*p, path.without_prefix(kH5pPackagePath.size()), r);
+  if (!path.empty()) return answer(404, "text/plain", {}, r);
+  String page(allocator_);
+  {
+    kernel::ScopedMutex guard(p->lock);
+    if (!h5p_page(allocator_, p->zip, lesson.title(), lesson.channel->language(lesson.node().language), &page)) return damaged(r);
+  }
+  return answer(200, kHtml, page, r);
+}
+
 bool CoursePages::exchange(const browser::NetRequest& request, browser::NetResponse* r) {
   Address address(allocator_);
   Lesson lesson;
@@ -547,14 +555,15 @@ bool CoursePages::exchange(const browser::NetRequest& request, browser::NetRespo
   }
   if (!is_allowed(request, address)) return answer(403, "text/plain", {}, r);
   const bool post = request.method == "POST", head = request.method == "HEAD";
-  if ((!post || address.app) && !head && !(request.method == "GET")) return answer(405, "text/plain", {}, r);
+  const bool told = post && address.app && address.path == kH5pReport;      // (an activity says what was done with it, and an app may not)
+  if ((!post || (address.app && !told)) && !head && !(request.method == "GET")) return answer(405, "text/plain", {}, r);
   if (!courses_.lesson(address.node, &lesson)) return message(410, "The course is not here any more", "It was deleted, or a newer version without this part took its place.", r);
   if (!address.app) {
     if (!lesson_page(request, lesson, address, r)) return false;
   } else {
     const ContentFile* file = nullptr;
-    if (look_of(courses_.store(), lesson, &file) != Look::Page || !file || (file->type != FileType::Zip && file->type != FileType::Epub)) return not_here(r);
-    if (!app_page(lesson, *file, address, r)) return false;
+    if (look_of(courses_.store(), lesson, &file) != Look::Page || !file || (file->type != FileType::Zip && file->type != FileType::Epub && file->type != FileType::H5p)) return not_here(r);
+    if (!(file->type == FileType::H5p ? h5p_pages(request, lesson, *file, address, r) : told ? answer(405, "text/plain", {}, r) : app_page(lesson, *file, address, r))) return false;
   }
   if (head) r->body.clear();
   return true;

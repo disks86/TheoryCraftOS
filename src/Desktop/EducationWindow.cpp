@@ -384,7 +384,7 @@ void EducationWindow::tick(uint64_t uptime_us) {
   UiGuard lock(this);
   const uint64_t since = uptime_us > tick_us_ ? uptime_us - tick_us_ : 0;
   tick_us_ = uptime_us;
-  const bool used = lesson_.channel && lesson_.node().kind == Kind::App && look_ == Look::Page && active() && tabs_.selected_page() == kLearn;
+  const bool used = lesson_.channel && (lesson_.node().kind == Kind::App || lesson_.node().kind == Kind::H5p) && look_ == Look::Page && active() && tabs_.selected_page() == kLearn;
   constexpr uint64_t kPause = 2000000;      // (longer: the computer slept)
   if (!used || since > kPause) return;
   used_us_ += since;
@@ -500,7 +500,7 @@ bool EducationWindow::make_row(const Lesson& lesson, bool full_path, Row* row) {
   // What the box under the list says: what it is, where it is from, how much there is to download.
   const auto sentence = [&](StringView text) { return (row->about.empty() || row->about.append(row->about.view().ends_with('.') ? " " : ". ")) && row->about.append(text); };
   if (full_path && !(format_message(&a, "In the course \"%1\".", c.name()) && sentence(a))) [[unlikely]] return false;
-  if (n.kind == Kind::H5p && !sentence("H5P activities need a program library that is not part of this system.")) [[unlikely]] return false;
+  if (n.kind == Kind::H5p && !can_show(n.kind) && !sentence("H5P activities need H5P's program library, which this build of the system does not have.")) [[unlikely]] return false;
   if (n.seconds && !(format_time(n.seconds, &b) && format_message(&a, "Length: %1.", b) && sentence(a))) [[unlikely]] return false;
   if (row->missing && !(format_size(row->missing, &b) && format_message(&a, row->folder && amount.here ? "Still to download: %1." : "To download: %1.", b) && sentence(a))) [[unlikely]] return false;
   if (amount.cannot_show && row->folder && !(format_numbers(&a, amount.cannot_show == 1 ? "1 thing in it cannot be shown on this system." : "%1 things in it cannot be shown on this system.", amount.cannot_show) && sentence(a))) [[unlikely]] return false;

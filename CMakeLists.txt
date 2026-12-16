@@ -1056,6 +1056,8 @@ add_executable(BOOTX64
   src/Education/CourseService.cpp
   src/Education/CourseStore.cpp
   src/Education/Learners.cpp
+  src/Education/H5p.cpp
+  src/Education/PageText.cpp
   src/Knowledge/ArchivePages.cpp
   src/Knowledge/Book.cpp
   src/Knowledge/CompressedLength.cpp
@@ -2257,6 +2259,19 @@ endif()
 set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
 if(TCOS_KNOWLEDGE_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
+endif()
+# H5P's core library is under the GPL 3 and not in this repository: Education shows H5P activities only in a build that finds it (scripts/make_h5p_core.py).
+set(TCOS_H5P_CORE "${CMAKE_SOURCE_DIR}/build/h5p-core" CACHE PATH "The folder with H5P's core library (docs/Education.md); without it Education shows no H5P activities")
+if(EXISTS "${TCOS_H5P_CORE}/js/h5p.js")
+  file(GLOB_RECURSE TCOS_H5P_FILES CONFIGURE_DEPENDS "${TCOS_H5P_CORE}/*")
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/H5pCore.cpp"
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/make_h5p_core.py" "${TCOS_H5P_CORE}" "${CMAKE_BINARY_DIR}/H5pCore.cpp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/scripts/make_h5p_core.py" ${TCOS_H5P_FILES} VERBATIM)
+  target_sources(BOOTX64 PRIVATE "${CMAKE_BINARY_DIR}/H5pCore.cpp")
+  message(STATUS "Education: with H5P's core library from ${TCOS_H5P_CORE}")
+else()
+  target_sources(BOOTX64 PRIVATE src/Education/H5pCoreNone.cpp)
+  message(STATUS "Education: without H5P's core library (no ${TCOS_H5P_CORE})")
 endif()
 set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
 if(TCOS_EDUCATION_SELFTEST)
